@@ -1,0 +1,125 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_checked_call.aln
+;;; Machine code that calls a function with a pattern in every nonvolatile register of Windows x64 and compares the
+;;; registers after the call. win64_crypto_tls_parity_test.aln and win64_wide_simd_test.aln append this file to a program
+;;; that imports crypto as c and defines hx (bytes of a hex string), pattern (n bytes from a seed) and say (print a check).
+
+(extern-c w-alloc "VirtualAlloc" ((p i64) (n i64) (kind i32) (prot i32)) -> i64)
+
+;; ---- Machine code ----
+
+;; Copy s to memory at p and return p.
+(def- poke ((p i64) (s str)) -> i64 !ffi (progn (ffi-write-bytes p (len s) s) p))
+
+;; Executable memory that holds the bytes of a hex string.
+(def- code ((hex str)) -> i64 !ffi (poke (w-alloc 0 4096 12288 64) (hx hex)))
+
+;; v as 4 or 8 little-endian bytes in hex.
+(def- le4 ((v i64)) -> str (c/hex-encode (bytes-u32 v)))
+(def- le8 ((v i64)) -> str (cat (le4 (fxand v 4294967295)) (le4 (fxshr v 32))))
+
+;; The call block: 160 bytes for xmm6 to xmm15 and 64 for the general registers before the call, 12 arguments, the same
+;; 224 bytes of registers after the call, then result, stack pointer on entry, MXCSR before and after, flags, and the
+;; stack pointer at the call.
+(def- block-size () -> i64 584)
+(def- o-args () -> i64 224)
+(def- o-out () -> i64 320)
+(def- o-ret () -> i64 544)
+(def- o-rsp () -> i64 552)
+(def- o-mxcsr () -> i64 560)
+(def- o-flags () -> i64 568)
+(def- o-at-call () -> i64 576)
+
+;; ModR/M byte of [r11 + disp32] (rm 131) or [rsp + disp32] (rm 132) with register r, in hex.
+(def- modrm ((rm i64) (r i64)) -> str (c/hex-encode (bytes-byte (fx+ rm (fx* 8 (fxand r 7))))))
+
+;; Store (op 11) or load (op 10) xmm6 to xmm15 at the block offset o, or at the stack offset o when stack is set.
+(def- xmm-code ((i i64) (op str) (stack bool) (o i64) (acc str)) -> str
+  (if (fx= i 16)
+    acc
+    (xmm-code (fx+ i 1)
+      op
+      stack
+      (fx+ o 16)
+      (cat acc
+        (cond
+          (stack (if (fx< i 8) "40" "44"))
+          ((fx< i 8) "41")
+          (t "45"))
+        "0f"
+        op
+        (if stack (cat (modrm 132 i) "24") (modrm 131 i))
+        (le4 o)))))
+
+;; Store (op 89) or load (op 8b) the registers in rs at the block offset o.
+(def- gpr-code ((rs (list i64)) (op str) (o i64) (acc str)) -> str
+  (if (null rs) acc
+    (gpr-code (cdr rs) op (fx+ o 8) (cat acc (if (fx< (car rs) 8) "49" "4d") op (modrm 131 (car rs)) (le4 o)))))
+
+;; Copy arguments 5 to 12 from the block to the stack.
+(def- stack-args ((j i64) (acc str)) -> str
+  (if (fx= j 8) acc
+    (stack-args (fx+ j 1)
+      (cat acc "4d8b93" (le4 (fx+ (o-args) (fx+ 32 (fx* 8 j)))) "4c899424" (le4 (fx+ 32 (fx* 8 j)))))))
+
+;; Machine code of call(function rcx, block rdx): save the registers of the caller, load the patterns and arguments,
+;; call the function with an aligned stack, store what it left behind, and restore.
+(def- checked-call () -> str (checked-call-off 0))
+
+;; The same with the stack `off` (0 or 8) bytes away from the alignment that a call needs.
+(def- checked-call-off ((off i64)) -> str
+  (let ((saved (list 3 5 7 6 12 13 14 15)))
+    (cat "4889a2" (le4 (o-rsp))                      ; mov [rdx+o-rsp], rsp
+         "53555756" "4154415541564157"               ; push rbx, rbp, rdi, rsi, r12..r15
+         "4881ec" (le4 (fx+ 264 off)) "4889942400010000" ; sub rsp, 264 + off; mov [rsp+256], rdx
+         (xmm-code 6 "11" t 96 "") "4889c8" "4989d3" ; save xmm6..xmm15; mov rax, rcx; mov r11, rdx
+         (stack-args 0 "") "410fae9b" (le4 (o-mxcsr)) ; stmxcsr [r11+o-mxcsr]
+         (xmm-code 6 "10" nil 0 "") (gpr-code saved "8b" 160 "")
+         (gpr-code (list 1 2 8 9) "8b" (o-args) "") ; load rcx, rdx, r8, r9
+         "4989a3" (le4 (o-at-call)) "ffd0"          ; mov [r11+o-at-call], rsp; call rax
+         "4c8b9c2400010000" (gpr-code (list 0) "89" (o-ret) "") ; mov r11, [rsp+256]; mov [r11+o-ret], rax
+         (xmm-code 6 "11" nil (o-out) "") (gpr-code saved "89" (fx+ (o-out) 160) "")
+         "410fae9b" (le4 (fx+ (o-mxcsr) 4)) "9c415a4d8993" (le4 (o-flags)) "fc" ; stmxcsr; pushfq; pop r10; store; cld
+         "410fae93" (le4 (o-mxcsr))                 ; ldmxcsr [r11+o-mxcsr]
+         (xmm-code 6 "10" t 96 "") "4881c4" (le4 (fx+ 264 off)) "415f415e415d415c" "5e5f5d5b" "c3")))
+
+;; Write the arguments from slot i of the block b.
+(def- put-args ((b i64) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) i (progn (ffi-write-i64 b (fx+ (o-args) (fx* 8 i)) (car xs)) (put-args b (fx+ i 1) (cdr xs)))))
+
+;; Call f with arguments xs through the machine code th; returns its result.
+(def- call-checked ((th i64) (b i64) (f i64) (xs (list i64))) -> i64 !ffi
+  (ffi-memset b 0 (block-size))
+  (poke b (pattern 224 (fx+ 11 (len xs))))
+  (put-args b 0 xs)
+  (call-c-fn (c-fn (i64 i64) -> i64) th f b)
+  (ffi-read-i64 b (o-ret)))
+
+;; What the last call broke, or "". Rounding mode and exception masks of MXCSR must stay, not its status bits.
+(def- broken ((b i64)) -> str !ffi
+  (cond
+    ((not (equal (ffi-read-str b 160) (ffi-read-str (fx+ b (o-out)) 160))) "xmm6 to xmm15")
+    ((not (equal (ffi-read-str (fx+ b 160) 64) (ffi-read-str (fx+ b (fx+ (o-out) 160)) 64))) "general registers")
+    ((not (fx= (fxshr (ffi-read-u32 b (o-mxcsr)) 6) (fxshr (ffi-read-u32 b (fx+ (o-mxcsr) 4)) 6))) "MXCSR")
+    ((not (fx= (fxand (ffi-read-u32 b (o-flags)) 1024) 0)) "direction flag")
+    ((not (fx= (fxand (ffi-read-u32 b (o-rsp)) 15) 8)) "stack alignment of an outgoing call")
+    ((not (fx= (fxand (ffi-read-u32 b (o-at-call)) 15) 0)) "stack alignment of the checked call")
+    (t "")))
+
+;; ---- Register checks ----
+
+;; Machine code that breaks one rule each, and the rule.
+(def- controls () -> (list (pair str str))
+  (list (cons "c3" "") (cons "0f57f6c3" "xmm6 to xmm15") (cons "450f57ffc3" "xmm6 to xmm15") (cons "31dbc3" "general registers")
+        (cons "31f6c3" "general registers") (cons "4531ffc3" "general registers") (cons "fdc3" "direction flag")
+        ;; sub rsp, 8; mov dword [rsp], 0x7f80; ldmxcsr [rsp]; add rsp, 8; ret: rounds toward zero.
+        (cons "4883ec08c70424807f00000fae14244883c408c3" "MXCSR")))
+
+;; Each control must be found, also a stack that is 8 bytes off at the call, or the checks below prove nothing.
+(def- check-controls ((th i64) (b i64) (cs (list (pair str str))) (bad i64)) -> i64 (!io !ffi)
+  (if (null cs)
+    (progn
+      (call-checked (code (checked-call-off 8)) b (code "c3") nil)
+      (fx+ bad (say "control of the stack at the call" (equal (broken b) "stack alignment of the checked call"))))
+    (progn
+      (call-checked th b (code (car (car cs))) nil)
+      (check-controls th b (cdr cs) (fx+ bad (say (cat "control " (car (car cs))) (equal (broken b) (cdr (car cs)))))))))

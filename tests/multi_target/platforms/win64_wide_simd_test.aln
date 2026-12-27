@@ -1,0 +1,660 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_wide_simd_test.aln -- vector loops on Win64 match Linux and use its registers
+;;; Alien code once had only xmm0..xmm5 on Windows x64, so -O2 dropped the AVX2 and AVX-512 form of loops that need more
+;;; and ran the SSE2 form, whose 64-bit multiplies and shifts went through memory: a Count-Min batch took 14 times as
+;;; long at -O2 as at -O1. Checks:
+;;; 1. -O2 drops no wide loop of lib/query/sketch_fast.aln or of the fixture for Win64.
+;;; 2. fixtures/leaf_cabi/pc_win64_wide_simd.aln prints the same on Linux and Win64, at -O1 and -O2, with AVX-512, with
+;;;    AVX2 only, and with SSE2 only. It also passes seven and nine floats, more than Win64 has argument registers.
+;;; 3. In every Win64 object, `main` and the trampoline of a C callback save rbx, rbp, rdi, rsi, r12 to r15 and xmm6 to
+;;;    xmm15, and their unwind records say exactly what the machine code of their prologues does.
+;;; 4. A kernel called as a C callback uses those registers and keeps them for its caller. When it ends in an error, the
+;;;    callback returns 0 and leaves the error text.
+;;; 5. On Win64, -O2 batches take at most twice as long as -O1 ones, on a machine with AVX2 or more.
+;;; The Win64 objects are built and read on every machine. The rest of 2 to 5 on Win64 needs a linker and Wine.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_wide_simd_test.aln [--no-skip]
+;;; Env:
+;;; - WIN64_LINK: executable run as `$WIN64_LINK <obj> <exe>`. The test reads the headers of what it writes.
+;;; - WIN64_RUN: Windows program runner by path or bare name, else `wine` on PATH. It always gets a private WINEPREFIX in
+;;;   the scratch directory. The caller's own prefix is never used or stopped.
+;;; - WINESERVER: server of that prefix by path or bare name, else `wineserver` on PATH and nowhere else. The test stops the
+;;;   prefix with exactly this one, by its physical path. Wine starts it only when there is no server beside Wine itself.
+;;;   Unless both `-k` and `-w` succeed, the test fails and leaves the prefix in place.
+;;; - OBJDUMP: reads PE objects, else the MinGW or the host one.
+;;; - ALIEN_NO_SKIP, ALIEN_REQUIRE_WINE, CI: see `refused-p`. TMPDIR: parent of the scratch directory.
+;;; A tool variable that names no program fails the test before it starts. Bare names are looked up on PATH only, in
+;;; its absolute directories.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or first-exe no-skip-mode-p nul-cstr rd-u16 rd-u32 which-or-empty tally3-check tally3-skip zero-bytes))
+
+;; Exit status, output without carriage returns, and errors of a command.
+(type Run (tuple i64 str str))
+
+;; Variables to set for a command, or to unset when the value is nil.
+(type Vars (list (pair str (? str))))
+
+;; Scratch directory as a physical path, linker, Windows runner, its server and objdump ("" when missing), and the
+;; sources of the two programs.
+(struct Env (dir str) (link str) (run str) (server str) (objdump str) (src str) (abi str))
+
+(def- fix ((name str)) -> str (cat "tests/multi_target/fixtures/leaf_cabi/pc_win64_" name ".aln"))
+(def- win () -> str "x86-64-pc-windows-msvc")
+
+;; Entry point of the program for both systems.
+(def- main-src () -> str "\n(def xa-cli-main () -> i64 !io (run-mode (car (cli-args))))\n")
+
+;; Entry point of the program that calls every kernel through checked-call. Kernel 100 + k runs kernel k and then fails
+;; with its result as text. A failed callback returns 0 and leaves the text at offset 65536 of the thread context, which
+;; the code 4c89f8c3 (mov rax, r15; ret) finds. A call that does not fail must leave the text alone.
+(def- abi-src () -> str
+  (cat "\n(def- hx ((s str)) -> str (match (c/hex-decode s) ((res/Ok v) v) ((res/Err e) (error e))))\n"
+       "(def- pattern ((n i64) (seed i64)) -> str (pattern-loop 0 n seed (strbuf-new n)))\n"
+       "(def- pattern-loop ((i i64) (n i64) (x i64) (sb !strbuf)) -> str\n"
+       "  (if (fx>= i n) (strbuf-to-str sb)\n"
+       "    (pattern-loop (fx+ i 1) n (fxand (fx+ (fx* x 1103515245) 12345) 2147483647) (strbuf-push-byte! sb (fxand (fxshr x 16) 255)))))\n"
+       "(def- say ((label str) (good bool)) -> i64 !io (print (cat (if good \"ok \" \"FAIL \") label)) (if good 0 1))\n"
+       "(def called ((k i64)) -> i64 (if (fx< k 100) (kernel k) (error (cat \"kernel \" (str (kernel (fx- k 100)))))))\n"
+       "(def- last-error () -> str !ffi (or (ffi-read-cstr (fx+ 65536 (call-c-fn (c-fn () -> i64) (code \"4c89f8c3\"))) 1024) \"\"))\n"
+       "(def- check-kernels ((th i64) (b i64) (cb i64) (k i64) (bad i64)) -> i64 (!io !ffi)\n"
+       "  (if (fx>= k (kernel-count)) bad\n"
+       "    (let* ((want (kernel k)) (r (call-checked th b cb (list k))) (w1 (broken b)) (e (call-checked th b cb (list (fx+ k 100)))) (w2 (broken b)) (text (last-error)))\n"
+       "      (check-kernels th b cb (fx+ k 1)\n"
+       "        (fx+ (fx+ bad (say (cat \"kernel \" (str k) \" \" w1) (and (fx= r want) (not (fx= want 0)) (equal w1 \"\"))))\n"
+       "          (say (cat \"kernel \" (str k) \" with an error: \" w2 \" \" (str e) \" \" text) (and (fx= e 0) (equal w2 \"\") (equal text (cat \"kernel \" (str want))))))))))\n"
+       "(def xa-cli-main () -> i64 (!io !ffi)\n"
+       "  (let* ((th (code (checked-call))) (b (ffi-alloc-buf (block-size))) (n (check-controls th b (controls) 0))\n"
+       "         (bad (check-kernels th b (ffi-callback called ((k i64)) -> i64) 0 n)))\n"
+       "    (print (cat \"abi: \" (str bad) \" failed of \" (str (kernel-count)) \" kernels\")) (if (fx= bad 0) 0 1)))\n"))
+
+;; ---- Commands ----
+
+;; Run a command.
+(def- run ((vars Vars) (argv (list str))) -> Run (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 vars argv ""))) (vec (at r 0) (s/replace-all (at r 1) "\r" "") (at r 2))))
+
+(def- compile ((opt str) (src str) (args (list str))) -> Run (!fs-ro !exec)
+  (run nil (append (list "./build/alien" "--lib-dir" "lib" opt "--file" src) args)))
+
+;; Private Wine prefix.
+(def- prefix ((e Env)) -> str (cat (env-dir e) "/wine"))
+
+;; Environment of Windows programs and of the server: the private prefix, its server, the scratch directory for temporary
+;; files, no debug output, and no question about add-ons.
+(def- wine-vars ((e Env)) -> Vars
+  (list (cons "WINEPREFIX" (prefix e)) (cons "WINESERVER" (env-server e)) (cons "TMPDIR" (env-dir e)) (cons "WINEDEBUG" "-all")
+        (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")))
+
+;; Run a program of Wine for at most `secs` seconds. Wine leaves processes behind that keep the streams of the first one
+;; open, so output goes to <dir>/<name>.out and .err, two files that no other run uses, and input comes from /dev/null.
+(def- run-wine ((secs i64) (e Env) (name str) (vars Vars) (argv (list str))) -> Run (!fs-ro !exec)
+  (let* ((base (cat (env-dir e) "/" name)) (script "o=$1; shift; exec \"$@\" >\"$o.out\" 2>\"$o.err\" </dev/null")
+         (r (sh/exec-timeout secs (append vars (wine-vars e)) (append (list "/bin/sh" "-c" script "sh" base) argv) "")))
+    (vec (at r 0) (s/replace-all (contents (cat base ".out")) "\r" "") (cat (contents (cat base ".err")) (at r 2)))))
+(def- contents ((path str)) -> str !fs-ro (if (sh/file-p path) (read-file path) ""))
+
+;; Run a Windows program.
+(def- run-win ((e Env) (name str) (vars Vars) (argv (list str))) -> Run (!fs-ro !exec) (run-wine 300 e name vars (cons (env-run e) argv)))
+
+;; Record a check, with the status and the text of the command when it fails.
+(def- check ((st (list i64)) (name str) (good bool) (r Run)) -> (list i64) !io
+  (progn (if good nil (print (cat "    status " (str (at r 0)) "\n" (at r 1) (at r 2)))) (tally3-check st name good)))
+(def- passes ((st (list i64)) (name str) (r Run) (good bool)) -> (list i64) !io (check st name (and good (fx= (at r 0) 0)) r))
+
+;; ---- Wide loops ----
+
+;; Lines of xs that report a loop without its wide form.
+(def- lost ((xs (list str)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) "\n") (lost (cdr xs) (if (s/contains (car xs) "x64_wide_vec_unallocated") (cons (car xs) acc) acc))))
+
+;; -O2 for Win64 reports no loop that lost its wide form.
+(def- check-notes ((st (list i64)) (dir str) (src str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((r (compile "-O2" src (list "--lib" "--no-shake" "--target" (win) "--opt-notes" "--out-obj" (cat dir "/notes.obj"))))
+         (out (cat (at r 1) (at r 2))) (bad (lost (s/split-lines out) nil)))
+    (passes st (cat "Win64 -O2 keeps every wide loop of " (sh/basename src)) (vec (at r 0) bad (if (fx= (at r 0) 0) "" out))
+      (and (s/contains out "opt-notes:") (equal bad "")))))
+
+;; Vector units to test: all of the machine, up to AVX2, and SSE2 only. The first also undoes what the caller exported.
+(def- tiers () -> (list (pair str Vars))
+  (list (cons "every vector unit" (without nil nil)) (cons "AVX2" (without "1" nil)) (cons "SSE2" (without "1" "1"))))
+(def- without ((avx512 (? str)) (avx2 (? str))) -> Vars (list (cons "ALIEN_NO_AVX512" avx512) (cons "ALIEN_NO_AVX2" avx2)))
+
+;; Record that a run printed `want`, the hashes of all ten kernels.
+(def- same ((st (list i64)) (name str) (tier str) (want str) (r Run)) -> (list i64) !io
+  (passes st (cat name " prints the same with " tier) r (and (equal (at r 1) want) (s/contains want "\nkernel 9 "))))
+
+;; ---- COFF objects ----
+
+;; File o with the bytes at p replaced by s.
+(def- patch ((o str) (p i64) (s str)) -> str (cat (sub o 0 p) s (sub o (fx+ p (len s)) (len o))))
+
+;; Offset of the header of section `name` in object o, or -1.
+(def- section ((o str) (name str) (i i64)) -> i64
+  (let ((h (fx+ 20 (fx* i 40))))
+    (cond ((fx>= i (rd-u16 o 2)) -1) ((equal (nul-cstr (sub o h (fx+ h 8)) 0) name) h) (t (section o name (fx+ i 1))))))
+
+;; Name of the symbol record at p, in place or in the string table at `past`, or nil. In the table, it starts behind the
+;; length field, and its zero byte is inside of the length that the table declares. No byte behind that length is read.
+(def- symbol-name ((o str) (past i64) (p i64)) -> (? str)
+  (if (not (fx= (rd-u32 o p) 0)) (nul-cstr (sub o p (fx+ p 8)) 0)
+    (let* ((n (rd-u32 o (fx+ p 4))) (from (fx+ past n)) (end (if (fx< n 4) -1 (zero-at o from (fx+ past (rd-u32 o past))))))
+      (if (fx< end 0) nil (sub o from end)))))
+;; Offset of the first zero byte of o from p on and before `end`, or -1.
+(def- zero-at ((o str) (p i64) (end i64)) -> i64 (cond ((fx>= p end) -1) ((fx= (byte o p) 0) p) (t (zero-at o (fx+ p 1) end))))
+
+;; Offset of the only record of symbol `name` from record i, or -1 when there is none or more than one.
+(def- symbol ((o str) (name str) (i i64) (found i64)) -> i64
+  (let* ((table (rd-u32 o 8)) (n (rd-u32 o 12)) (p (fx+ table (fx* i 18))))
+    (cond
+      ((fx>= i n) found)
+      ((not (equal (or (symbol-name o (fx+ table (fx* n 18)) p) "") name)) (symbol o name (fx+ i (fx+ 1 (byte o (fx+ p 17)))) found))
+      ((fx>= found 0) -1)
+      (t (symbol o name (fx+ i (fx+ 1 (byte o (fx+ p 17)))) p)))))
+
+;; Offset of the header of the section that holds the symbol record at p.
+(def- home ((o str) (p i64)) -> i64 (fx+ 20 (fx* 40 (fx- (rd-u16 o (fx+ p 12)) 1))))
+;; File offset of byte n of the section with header h.
+(def- in-file ((o str) (h i64) (n i64)) -> i64 (fx+ (rd-u32 o (fx+ h 20)) n))
+
+;; Why a table, a symbol name or the data of a section of object o is not where it must be, or a relocation names no symbol,
+;; or "". Every later read of a header, a name, a symbol, a relocation or data relies on this check.
+(def- coff-fault ((o str)) -> str
+  (let* ((end (fx+ 20 (fx* 40 (rd-u16 o 2)))) (table (rd-u32 o 8)) (n (rd-u32 o 12)) (past (fx+ table (fx* 18 n))))
+    (cond ((fx> end (len o)) "section headers beyond the file")
+          ((fx> past (len o)) "a symbol table beyond the file")
+          ((not (strings-ok o past)) "a string table shorter than its length field or beyond the file")
+          (t (let ((kinds (record-kinds o table past 0 (strbuf-new n))))
+               (cond ((not (fx= (len kinds) n)) "auxiliary records beyond the symbol table")
+                     ((not (names-ok o table past kinds 0)) "a symbol name that is not in the string table")
+                     (t (sections-fault o 20 end kinds))))))))
+;; The string table at p, right behind the symbols, is in the file. Its first four bytes are its length, with themselves.
+(def- strings-ok ((o str) (p i64)) -> bool
+  (and (fx<= (fx+ p 4) (len o)) (fx>= (rd-u32 o p) 4) (fx<= (fx+ p (rd-u32 o p)) (len o))))
+;; One byte for each record from offset p to `end`: 1 for a symbol, 0 for an auxiliary record, of which `aux` come first.
+;; "" when the last symbol has more auxiliary records than there are.
+(def- record-kinds ((o str) (p i64) (end i64) (aux i64) (sb !strbuf)) -> str
+  (cond ((fx< p end) (record-kinds o (fx+ p 18) end (if (fx> aux 0) (fx- aux 1) (byte o (fx+ p 17))) (strbuf-push-byte! sb (if (fx> aux 0) 0 1))))
+        ((fx> aux 0) "")
+        (t (strbuf-to-str sb))))
+;; Every symbol from record i on has a name.
+(def- names-ok ((o str) (table i64) (past i64) (kinds str) (i i64)) -> bool
+  (or (fx>= i (len kinds))
+    (and (or (fx= (byte kinds i) 0) (not (null (symbol-name o past (fx+ table (fx* 18 i)))))) (names-ok o table past kinds (fx+ i 1)))))
+;; The data of the section with header h is behind the section headers, which end at `end`, and in the file. Only .bss and
+;; an empty section may have none, which the data offset 0 says.
+(def- data-ok ((o str) (h i64) (end i64)) -> bool
+  (let ((size (rd-u32 o (fx+ h 16))) (raw (rd-u32 o (fx+ h 20))))
+    (if (fx= raw 0) (or (fx= size 0) (equal (nul-cstr (sub o h (fx+ h 8)) 0) ".bss")) (and (fx>= raw end) (fx<= (fx+ raw size) (len o))))))
+;; The same as `coff-fault` for the data and the relocations of the sections with headers from h to `end`.
+(def- sections-fault ((o str) (h i64) (end i64) (kinds str)) -> str
+  (if (fx>= h end) ""
+    (let* ((rels (rd-u32 o (fx+ h 24))) (past (fx+ rels (fx* 10 (rd-u16 o (fx+ h 32)))))
+           (why (if (fx> past (len o)) "relocations beyond the file" (relocs-fault o rels past kinds))))
+      (cond ((not (data-ok o h end)) "section data missing, in the headers or beyond the file")
+            ((not (equal why "")) why)
+            (t (sections-fault o (fx+ h 40) end kinds))))))
+;; The same for the relocations from offset p to `end`, each of which must name a symbol and not an auxiliary record.
+(def- relocs-fault ((o str) (p i64) (end i64) (kinds str)) -> str
+  (if (fx>= p end) ""
+    (let ((i (rd-u32 o (fx+ p 4))))
+      (cond ((fx>= i (len kinds)) "a relocation that names no symbol")
+            ((fx= (byte kinds i) 0) "a relocation that names an auxiliary record")
+            (t (relocs-fault o (fx+ p 10) end kinds))))))
+
+;; Offset of relocation number k of the section with header h, and of the symbol record that it names.
+(def- reloc ((o str) (h i64) (k i64)) -> i64 (fx+ (rd-u32 o (fx+ h 24)) (fx* k 10)))
+(def- reloc-symbol ((o str) (h i64) (k i64)) -> i64 (fx+ (rd-u32 o 8) (fx* 18 (rd-u32 o (fx+ 4 (reloc o h k))))))
+
+;; File offset that word number k of .pdata, with header h, refers to. Its relocation, number k too, must be an
+;; image-relative one (3) for that word to a symbol of the section with header `sec`, and may not leave it. Else -1.
+(def- target ((o str) (h i64) (k i64) (sec i64)) -> i64
+  (if (fx>= k (rd-u16 o (fx+ h 32))) -1
+    (let* ((rel (reloc o h k)) (sym (reloc-symbol o h k)) (n (fx+ (rd-u32 o (fx+ sym 8)) (rd-u32 o (in-file o h (fx* 4 k))))))
+      (if (and (fx= (rd-u32 o rel) (fx* 4 k)) (fx= (rd-u16 o (fx+ rel 8)) 3) (fx= (home o sym) sec) (fx<= n (rd-u32 o (fx+ sec 16)))) (in-file o sec n) -1))))
+
+;; Number of the first word of the .pdata entry (begin, end, unwind record), from word k, whose function starts at file
+;; offset f in section `sec`, or -1. All 12 bytes of an entry must be in .pdata.
+(def- pdata-entry ((o str) (h i64) (sec i64) (f i64) (k i64)) -> i64
+  (cond ((fx> (fx+ (fx* 4 k) 12) (rd-u32 o (fx+ h 16))) -1) ((fx= (target o h k sec) f) k) (t (pdata-entry o h sec f (fx+ k 3)))))
+
+;; File offset of the end of the function at offset f in section `sec`: the next function symbol (type 32) from record i
+;; on, or the end of the section, which `best` is at first.
+(def- function-end ((o str) (sec i64) (f i64) (i i64) (best i64)) -> i64
+  (if (fx>= i (rd-u32 o 12)) best
+    (let* ((p (fx+ (rd-u32 o 8) (fx* i 18))) (here (and (fx= (rd-u16 o (fx+ p 14)) 32) (fx= (home o p) sec))) (g (if here (in-file o sec (rd-u32 o (fx+ p 8))) f)))
+      (function-end o sec f (fx+ i (fx+ 1 (byte o (fx+ p 17)))) (if (and (fx> g f) (fx< g best)) g best)))))
+
+;; What the unwind codes from slot k of n in the record at u say, first instruction first: "<end of instruction> <effect>".
+(def- unwind-steps ((o str) (u i64) (k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= k n) acc
+    (let* ((p (fx+ u (fx+ 4 (fx* 2 k)))) (op (fxand (byte o (fx+ p 1)) 15)) (info (fxshr (byte o (fx+ p 1)) 4)) (end (cat (str (byte o p)) " "))
+           (go (lambda ((what str) (slots i64)) -> (list str) (unwind-steps o u (fx+ k slots) n (cons (cat end what) acc)))))
+      (case op
+        (0 (go (cat "push " (str info)) 1))
+        (1 (if (fx= info 0) (go (cat "sub " (str (fx* 8 (rd-u16 o (fx+ p 2))))) 2) (go (cat "sub " (str (rd-u32 o (fx+ p 2)))) 3)))
+        (2 (go (cat "sub " (str (fx+ 8 (fx* 8 info)))) 1))
+        (3 (go (cat "frame " (str (byte o (fx+ u 3)))) 1))
+        (8 (go (cat "xmm" (str info) " " (str (fx* 16 (rd-u16 o (fx+ p 2))))) 2))
+        (else (list (cat end "unknown unwind code " (str op))))))))
+
+;; What the machine code of the prologue does, in the same form, from byte i of n at file offset f.
+(def- prologue-steps ((o str) (f i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let* ((p (fx+ f i)) (b0 (byte o p)) (b1 (byte o (fx+ p 1))) (rex (if (fx= b0 65) 1 0)) (w (rd-u16 o p)) (b2 (byte o (fx+ p 2)))
+           (q (if (fx= b1 68) (fx+ p 1) p)) (modrm (byte o (fx+ q 3)))
+           (go (lambda ((what str) (size i64)) -> (list str) (prologue-steps o f (fx+ i size) n (cons (cat (str (fx+ i size)) " " what) acc)))))
+      (cond
+        ;; push r64
+        ((fx= (fxand (byte o (fx+ p rex)) 248) 80) (go (cat "push " (str (fx+ (fx* 8 rex) (fxand (byte o (fx+ p rex)) 7)))) (fx+ rex 1)))
+        ;; sub rsp, imm8 or imm32
+        ((and (fx= w 33608) (fx= b2 236)) (go (cat "sub " (str (byte o (fx+ p 3)))) 4))
+        ((and (fx= w 33096) (fx= b2 236)) (go (cat "sub " (str (rd-u32 o (fx+ p 3)))) 7))
+        ;; mov rbp, rsp
+        ((and (fx= w 35144) (fx= b2 229)) (go "frame 5" 3))
+        ;; movdqu [rsp + disp8 or disp32], xmm
+        ((and (fx= b0 243) (fx= (byte o (fx+ q 1)) 15) (fx= (byte o (fx+ q 2)) 127) (fx= (fxand modrm 7) 4) (fx= (byte o (fx+ q 4)) 36))
+         (let ((x (cat "xmm" (str (fx+ (fxand (fxshr modrm 3) 7) (if (fx= b1 68) 8 0))) " ")) (size (fx- q p)))
+           (case (fxshr modrm 6)
+             (1 (go (cat x (str (byte o (fx+ q 5)))) (fx+ size 6)))
+             (2 (go (cat x (str (rd-u32 o (fx+ q 5)))) (fx+ size 9)))
+             (else (list "unknown movdqu")))))
+        (t (list (cat "unknown instruction at " (str i))))))))
+
+;; Every string of xs is the end of a line of ys, after its number.
+(def- all-steps ((xs (list str)) (ys (list str))) -> bool
+  (or (null xs) (and (any-step (car xs) ys) (all-steps (cdr xs) ys))))
+(def- any-step ((x str) (ys (list str))) -> bool (cond ((null ys) nil) ((s/contains (cat (car ys) " ") (cat " " x " ")) t) (t (any-step x (cdr ys)))))
+
+;; What a function that native code calls has to save. The rest of `sub` and the offsets come from the machine code.
+(def- saves () -> (list str)
+  (list "push 3" "push 5" "push 7" "push 6" "push 12" "push 13" "push 14" "push 15" "xmm6" "xmm7" "xmm8" "xmm9" "xmm10" "xmm11" "xmm12" "xmm13"
+        "xmm14" "xmm15" "frame 5"))
+
+;; Whether the section with header h holds executable code: raw data present, not .bss, CNT_CODE + MEM_EXECUTE set, and
+;; CNT_UNINITIALIZED_DATA clear.
+(def- code-section-p ((o str) (h i64)) -> bool
+  (let ((flags (rd-u32 o (fx+ h 36))))
+    (and (not (fx= (in-file o h 0) 0))
+         (not (equal (nul-cstr (sub o h (fx+ h 8)) 0) ".bss"))
+         (not (fx= (fxand flags 32) 0))
+         (not (fx= (fxand flags 536870912) 0))
+         (fx= (fxand flags 128) 0))))
+
+;; "" when the tables of object o are sound and .pdata has an entry for exactly function `name`, whose unwind record lies in
+;; .xdata, repeats the prologue and saves every register, or what is wrong.
+(def- unwind-fault ((o str) (name str)) -> str
+  (let ((why (coff-fault o))) (if (equal why "") (entry-unwind-fault o name) why)))
+(def- entry-unwind-fault ((o str) (name str)) -> str
+  (let ((h (section o ".pdata" 0)) (x (section o ".xdata" 0)) (sym (symbol o name 0 -1)))
+    (cond
+      ((or (fx< h 0) (fx< x 0)) "no .pdata or no .xdata")
+      ((not (fx= (fxmod (rd-u32 o (fx+ h 16)) 12) 0)) "a .pdata section with a part of an entry")
+      ((fx< sym 0) (cat "no single symbol " name))
+      ((or (fx= (rd-u16 o (fx+ sym 12)) 0) (fx> (rd-u16 o (fx+ sym 12)) (rd-u16 o 2))) (cat name " is in no section"))
+      ((not (code-section-p o (home o sym))) (cat name " is not in a code section"))
+      (t
+       (let* ((sec (home o sym)) (f (in-file o sec (rd-u32 o (fx+ sym 8)))) (k (pdata-entry o h sec f 0)))
+         (if (fx< k 0) (cat "no .pdata entry for " name)
+           (let ((end (target o h (fx+ k 1) sec)) (past (function-end o sec f 0 (in-file o sec (rd-u32 o (fx+ sec 16))))) (u (target o h (fx+ k 2) x))
+                 (limit (in-file o x (rd-u32 o (fx+ x 16)))))
+             (cond
+               ((fx<= end f) "the .pdata entry covers no code")
+               ((not (fx= end past)) (cat "the .pdata entry covers " (str (fx- end f)) " bytes of a function of " (str (fx- past f))))
+               ((or (fx< u 0) (fx> (fx+ u 4) limit) (fx> (fx+ u (fx+ 4 (fx* 2 (byte o (fx+ u 2))))) limit)) "the unwind record is not in .xdata")
+               (t (record-fault o u (prologue-steps o f 0 (byte o (fx+ u 1)) nil) (unwind-steps o u 0 (byte o (fx+ u 2)) nil)))))))))))
+;; The same for the record at u, which says `got`, of a prologue that does `want`.
+(def- record-fault ((o str) (u i64) (want (list str)) (got (list str))) -> str
+  (cond
+    ((not (fx= (fxand (byte o u) 7) 1)) "not version 1 of the unwind record")
+    ((not (equal want got)) (cat "prologue " (str want) ", but unwind record " (str got)))
+    ((not (all-steps (saves) got)) (cat "a register is not saved: " (str got)))
+    (t "")))
+
+;; Damaged forms of a true object o: what is wrong with the .pdata entry of `main`, the object, and part of the fault.
+;; In the first, one bit of the last unwind code is flipped, so that the record names another register. In the next three, a
+;; word of the entry and the symbol of its relocation change. Then the relocation to .xdata names a wrong record: number n of n,
+;; number 2^32 - 1, and the auxiliary record of the right symbol. The first and the last of them hold what the right record
+;; does, so that only the number tells. Next, `main` has no section, or .bss, and .pdata has 13 bytes, which hold the entry of
+;; `main`. In two more, the data offset of .pdata or .xdata is 0. Everything else fits that offset, so that only the offset
+;; tells: the last 12 bytes of the header of .text, which is at 20, are the entry of `main`, and .text has the relocations of
+;; .pdata, which are more than that needs; or the entry of `main` refers to a copy of the record right behind `main`.
+;; Then the data of .pdata starts in the last byte of the section headers, and that of .xdata ends one byte behind the file.
+;; Last, the string table is one byte longer than the file, its length does not count the length field, or it holds nothing
+;; else while the names are still behind it. Or the last name has its zero byte only behind the table, or the name of the
+;; .xdata symbol starts in the length field.
+(def- damaged ((o str)) -> (list (tuple str str str))
+  (let* ((h (section o ".pdata" 0)) (x (section o ".xdata" 0)) (sym (symbol o "main" 0 -1)) (sec (home o sym))
+         (k (pdata-entry o h sec (in-file o sec (rd-u32 o (fx+ sym 8))) 0)) (u (target o h (fx+ k 2) x)) (p (fx+ u (fx+ 3 (fx* 2 (byte o (fx+ u 2))))))
+         (word (lambda ((i i64)) -> i64 (in-file o h (fx* 4 (fx+ k i))))) (name (lambda ((i i64)) -> i64 (fx+ 4 (reloc o h (fx+ k i)))))
+         (copy (lambda ((d str) (from i64) (to i64)) -> str (patch d to (sub o from (fx+ from 4)))))
+         (n (rd-u32 o 12)) (past (fx+ (rd-u32 o 8) (fx* 18 n))) (rec (reloc-symbol o h (fx+ k 2)))
+         (to (lambda ((i i64)) -> str (patch o (name 2) (bytes-u32 i)))) (end (target o h (fx+ k 1) sec)) (tail (fx+ past (rd-u32 o past)))
+         (data-at (lambda ((d str) (s i64) (raw i64)) -> str (patch d (fx+ s 20) (bytes-u32 raw)))))
+    (list (vec "a wrong unwind record" (patch o p (bytes-byte (fxxor (byte o p) 16))) "but unwind record")
+          (vec "EndAddress = BeginAddress" (copy (copy o (word 0) (word 1)) (name 0) (name 1)) "covers no code")
+          (vec "EndAddress inside of the function" (patch o (word 1) (bytes-u32 (fx- (rd-u32 o (word 1)) 1))) "bytes of a function of")
+          (vec "an unwind record outside of .xdata" (copy o (name 0) (name 2)) "not in .xdata")
+          (vec "a relocation to a copy of the .xdata symbol behind the symbol table" (patch (to n) (fx+ past 4) (sub o (fx+ rec 4) (fx+ rec 18))) "names no symbol")
+          (vec "a relocation to a symbol beyond the file" (to 4294967295) "names no symbol")
+          (vec "a relocation to an auxiliary record" (patch (to (fx+ (rd-u32 o (name 2)) 1)) (fx+ rec 18) (sub o rec (fx+ rec 18))) "names an auxiliary record")
+          (vec "a main without a section" (patch o (fx+ sym 12) (zero-bytes 2)) "is in no section")
+          (vec "a main in .bss" (patch o (fx+ sym 12) (sub (bytes-u32 (fx/ (fx+ (section o ".bss" 0) 20) 40)) 0 2)) "not in a code section")
+          (vec "a main in a .bss section with data" (patch (patch o sec (cat ".bss" (zero-bytes 4))) (fx+ sec 36) (bytes-u32 3221225600)) "not in a code section")
+          (vec "a .pdata section at offset 0" (data-at (patch o (fx+ sec 24) (cat (sub o (fx+ h 24) (fx+ h 28)) (sub o (word 0) (word 3)))) h 0) "section data missing")
+          (vec "an .xdata section at offset 0" (data-at (patch (patch o (word 2) (bytes-u32 (fx+ (rd-u32 o (word 2)) (fx- end (fx- u (in-file o x 0)))))) end (sub o u (fx+ p 1))) x 0)
+            "section data missing")
+          (vec "a .pdata section in the headers" (data-at o h (fx+ 19 (fx* 40 (rd-u16 o 2)))) "section data missing")
+          (vec "an .xdata section beyond the file" (data-at o x (fx+ 1 (fx- (len o) (rd-u32 o (fx+ x 16))))) "section data missing")
+          (vec "a .pdata section of 13 bytes" (patch o (fx+ h 16) (bytes-u32 13)) "a part of an entry")
+          (vec "a string table beyond the file" (patch o past (bytes-u32 (fx+ 1 (fx- (len o) past)))) "a string table")
+          (vec "a string table of 3 bytes" (patch o past (bytes-u32 3)) "a string table")
+          (vec "a string table of 4 bytes before the names" (patch o past (bytes-u32 4)) "a symbol name")
+          (vec "a name that ends behind the string table" (cat (patch o (fx- tail 1) "x") (zero-bytes 1)) "a symbol name")
+          (vec "a name in the length field of the string table" (patch o rec (words (list 0 3) "")) "a symbol name"))))
+
+;; Record what the object of a program must hold: an AMD64 header and true unwind records for the functions `names`.
+(def- check-object ((st (list i64)) (label str) (obj str) (names (list str))) -> (list i64) (!io !fs-ro)
+  (let* ((o (read-file obj)) (good (and (fx> (len o) 20) (fx= (rd-u16 o 0) 34404))) (st1 (tally3-check st (cat label " is an AMD64 object") good)))
+    (if (not good) st1
+      (let ((st2 (check-unwind st1 label o names)))
+        (if (equal (unwind-fault o "main") "") (check-damaged st2 label (damaged o)) st2)))))
+(def- check-unwind ((st (list i64)) (label str) (o str) (names (list str))) -> (list i64) !io
+  (if (null names) st
+    (let* ((why (unwind-fault o (car names))) (st1 (check st (cat label ": the unwind record of " (car names) " matches its prologue") (equal why "") (vec 0 why ""))))
+      (check-unwind st1 label o (cdr names)))))
+(def- check-damaged ((st (list i64)) (label str) (ds (list (tuple str str str)))) -> (list i64) !io
+  (if (null ds) st
+    (let* ((d (car ds)) (why (unwind-fault (at d 1) "main")))
+      (check-damaged (check st (cat label ": " (at d 0) " is found out") (s/contains why (at d 2)) (vec 0 why "")) label (cdr ds)))))
+
+;; Lines of a disassembly that belong to user functions (xfn_*). A line without a tab names the next function.
+(def- user-code ((xs (list str)) (in bool) (acc (list str))) -> str
+  (cond ((null xs) (string-join acc "\n"))
+        ((s/contains (car xs) ">:") (user-code (cdr xs) (s/contains (car xs) "<xfn_") acc))
+        (t (user-code (cdr xs) in (if in (cons (car xs) acc) acc)))))
+
+;; Registers `kind`<i> to `kind`<last> that the text does not name.
+(def- unused ((text str) (kind str) (i i64) (last i64)) -> str
+  (if (fx> i last) "" (cat (if (s/contains text (cat "%" kind (str i))) "" (cat kind (str i) " ")) (unused text kind (fx+ i 1) last))))
+
+;; The user functions of the -O2 object use every 256-bit register from ymm6 to the last one that the allocator has, and
+;; 512-bit registers above zmm5 too.
+(def- check-registers ((st (list i64)) (e Env) (obj str)) -> (list i64) (!io !fs-ro !exec)
+  (let ((name "Win64 -O2 loops use ymm6 to ymm14 and zmm6 to zmm9"))
+    (if (equal (env-objdump e) "") (tally3-skip st name "objdump")
+      (let* ((r (run nil (list (env-objdump e) "-d" obj))) (text (user-code (s/split-lines (at r 1)) nil nil)) (miss (cat (unused text "ymm" 6 14) (unused text "zmm" 6 9))))
+        (passes st name (vec (at r 0) (cat "not used: " miss) (at r 2)) (equal miss ""))))))
+
+;; ---- PE images ----
+
+;; Why file o is not an AMD64 PE32+ program that can start, or "". The headers must hold the whole section table and fit in
+;; the image and the file. The file data of every section must be behind them and in the file. The entry point must be in
+;; file data of a section with code.
+(def- exe-fault ((o str)) -> str
+  (let* ((n (len o)) (pe (if (and (fx>= n 64) (equal (sub o 0 2) "MZ")) (rd-u32 o 60) -1)) (opt (fx+ pe 24)))
+    (cond
+      ((fx< pe 0) "no MZ header")
+      ((or (fx> (fx+ opt 112) n) (not (fx= (rd-u32 o pe) 17744))) "no PE header")
+      (t
+       (let* ((flags (rd-u16 o (fx+ pe 22))) (size (rd-u16 o (fx+ pe 20))) (table (fx+ opt size)) (end (fx+ table (fx* 40 (rd-u16 o (fx+ pe 6)))))
+              (entry (rd-u32 o (fx+ opt 16))) (image (rd-u32 o (fx+ opt 56))) (headers (rd-u32 o (fx+ opt 60))))
+         (cond
+           ((not (fx= (rd-u16 o (fx+ pe 4)) 34404)) "not for AMD64")
+           ((or (not (fx= (rd-u16 o opt) 523)) (fx< size 112)) "not PE32+")
+           ((not (fx= (fxand flags 8194) 2)) "a DLL or not executable")
+           ((or (fx< headers end) (fx> headers image) (fx> headers n)) "wrong SizeOfHeaders")
+           ((or (fx< entry headers) (fx>= entry image)) "wrong entry point")
+           ((not (raw-ok o table end headers)) "section data in the headers or beyond the file")
+           (t (entry-fault o table end entry))))))))
+;; The sections with headers from h to `end` have no file data, or have it behind the first `headers` bytes and in the file.
+(def- raw-ok ((o str) (h i64) (end i64) (headers i64)) -> bool
+  (or (fx>= h end)
+    (let ((size (rd-u32 o (fx+ h 16))) (raw (rd-u32 o (fx+ h 20))))
+      (and (or (fx= size 0) (and (fx>= raw headers) (fx<= (fx+ raw size) (len o)))) (raw-ok o (fx+ h 40) end headers)))))
+;; The same as `exe-fault` for the entry point, which must be in one of the sections with headers from h to `end`.
+(def- entry-fault ((o str) (h i64) (end i64) (entry i64)) -> str
+  (if (fx>= h end) "an entry point in no section"
+    (let* ((n (fx- entry (rd-u32 o (fx+ h 12)))) (size (rd-u32 o (fx+ h 16))) (mapped (rd-u32 o (fx+ h 8))))
+      (cond
+        ((or (fx< n 0) (fx>= n (if (fx= mapped 0) size mapped))) (entry-fault o (fx+ h 40) end entry))
+        ((fx= (fxand (rd-u32 o (fx+ h 36)) 536870912) 0) "an entry point that is not code")
+        ((fx>= n size) "an entry point without file data")
+        (t "")))))
+;; True when there is a program at `path`.
+(def- exe-p ((path str)) -> bool !fs-ro (equal (exe-fault (contents path)) ""))
+
+;; Small file that passes, with one section per element of `flags`. The PE header is at 64, the optional header at 88, and
+;; the section headers are from 200 on. Section i has 512 bytes of data, which follow the 512 bytes of headers and the data
+;; of the sections before it, and is mapped at 4096 * (i + 1). The entry point is the start of section `at`.
+(def- sample-exe ((flags (list i64)) (at i64)) -> str
+  (let* ((n (len flags))
+         (head (words (list 64 17744 (fx+ 34404 (fx* 65536 n)) 0 0 0 131184 523 0 0 0 (fx* 4096 (fx+ at 1)) 0 0 0 0 0 0 0 0 0 (fx* 4096 (fx+ n 1)) 512 0 0 0 0 0 0 0 0 0 0 0 0) ""))
+         (all (sample-sections flags 1 (cat "MZ" (zero-bytes 58) head))))
+    (cat all (zero-bytes (fx- (fx* 512 (fx+ n 1)) (len all))))))
+(def- sample-sections ((flags (list i64)) (i i64) (acc str)) -> str
+  (if (null flags) acc (sample-sections (cdr flags) (fx+ i 1) (words (list 0 0 512 (fx* 4096 i) 512 (fx* 512 i) 0 0 0 (car flags)) acc))))
+;; Flags of a section with code and of one with data.
+(def- code-flags () -> i64 1610612768)
+(def- data-flags () -> i64 3221225536)
+(def- words ((ws (list i64)) (acc str)) -> str (if (null ws) acc (words (cdr ws) (cat acc (bytes-u32 (car ws))))))
+
+;; Damages of that file with one section: offset, size and new value of a field, and the fault.
+(def- wrong-fields () -> (list (tuple i64 i64 i64 str))
+  (list (vec 0 2 0 "no MZ header") (vec 60 4 1000 "no PE header") (vec 64 4 1 "no PE header") (vec 68 2 332 "not for AMD64") (vec 88 2 267 "not PE32+") (vec 84 2 96 "not PE32+")
+        (vec 86 2 32 "a DLL or not executable") (vec 86 2 8226 "a DLL or not executable") (vec 148 4 239 "wrong SizeOfHeaders") (vec 144 4 511 "wrong SizeOfHeaders")
+        (vec 148 4 1025 "wrong SizeOfHeaders") (vec 104 4 511 "wrong entry point") (vec 104 4 8192 "wrong entry point") (vec 104 4 4608 "an entry point in no section")
+        (vec 70 2 0 "an entry point in no section") (vec 236 4 1073741888 "an entry point that is not code") (vec 216 4 0 "an entry point without file data")
+        (vec 220 4 256 "section data in the headers or beyond the file") (vec 220 4 513 "section data in the headers or beyond the file")))
+
+;; Damages of a file with two sections whose data section, not the one with the entry point, has its header at h.
+(def- wrong-data ((h i64)) -> (list (tuple i64 i64 i64 str))
+  (let ((why "section data in the headers or beyond the file"))
+    (list (vec (fx+ h 20) 4 0 why) (vec (fx+ h 20) 4 256 why) (vec (fx+ h 20) 4 511 why) (vec (fx+ h 20) 4 1025 why) (vec (fx+ h 20) 4 1536 why)
+          (vec (fx+ h 20) 4 4294967040 why) (vec (fx+ h 16) 4 1025 why))))
+;; What the check gets wrong for such a file, which may also have a data section without file data.
+(def- missed-data ((o str) (h i64)) -> str
+  (cat (exe-fault o) (exe-fault (patch o (fx+ h 16) (zero-bytes 8))) (missed o (wrong-data h) "") (missed-cut o 0)))
+
+;; The check of linked programs finds every damage, a file cut anywhere, and a file that is no program at all.
+(def- check-exe-faults ((st (list i64))) -> (list i64) !io
+  (let* ((o (sample-exe (list (code-flags)) 0)) (text (if (equal (exe-fault "not a PE") "") "text" ""))
+         (why (cat (exe-fault o) (missed o (wrong-fields) "") (missed-cut o 0) text))
+         (after (missed-data (sample-exe (list (code-flags) (data-flags)) 0) 240)) (before (missed-data (sample-exe (list (data-flags) (code-flags)) 1) 200)))
+    (check (check (check st "damaged Windows programs are found out" (equal why "") (vec 0 why "")) "a damaged section behind the one with the entry point is found out"
+             (equal after "") (vec 0 after "")) "a damaged section before the one with the entry point is found out" (equal before "") (vec 0 before ""))))
+(def- missed ((o str) (ws (list (tuple i64 i64 i64 str))) (acc str)) -> str
+  (if (null ws) acc
+    (let* ((w (car ws)) (why (exe-fault (patch o (at w 0) (sub (bytes-u32 (at w 2)) 0 (at w 1))))))
+      (missed o (cdr ws) (if (equal why (at w 3)) acc (cat acc "field at " (str (at w 0)) ": " (if (equal why "") "accepted" why) "\n"))))))
+(def- missed-cut ((o str) (n i64)) -> str
+  (cond ((fx= n (len o)) "") ((equal (exe-fault (sub o 0 n)) "") (cat "cut at " (str n))) (t (missed-cut o (fx+ n 1)))))
+
+;; ---- Programs ----
+
+(def- obj-of ((src str) (opt str)) -> str (cat src opt ".obj"))
+(def- exe-of ((src str) (opt str)) -> str (cat src opt ".exe"))
+
+;; Build one Win64 object and read it.
+(def- check-build ((st (list i64)) (opt str) (src str) (what str) (names (list str))) -> (list i64) (!io !fs-ro !exec)
+  (let* ((label (cat "Win64 " opt " " what)) (obj (obj-of src opt)) (r (compile opt src (list "--target" (win) "--out-obj" obj)))
+         (st1 (passes st (cat label " compiles") r t)))
+    (if (fx= (at r 0) 0) (check-object st1 label obj names) st1)))
+
+;; Build the Win64 objects of both programs at one level. This needs no tool of Windows.
+(def- check-objects ((st (list i64)) (e Env) (opt str)) -> (list i64) (!io !fs-ro !exec)
+  (let ((st1 (check-build (check-build st opt (env-src e) "program" (list "main")) opt (env-abi e) "callbacks" (list "main" "__alien_cb_0_called"))))
+    (if (and (equal opt "-O2") (sh/file-p (obj-of (env-src e) opt))) (check-registers st1 e (obj-of (env-src e) opt)) st1)))
+
+;; The Linux program at one level on each vector unit. The first output of all, "" before it, is what every run must print.
+(def- check-linux ((st (list i64)) (e Env) (opt str) (want str)) -> (pair (list i64) str) (!io !fs-ro !exec)
+  (let* ((bin (cat (env-src e) opt)) (r (compile opt (env-src e) (list "--bin" bin))) (st1 (passes st (cat "Linux " opt " compiles") r t)))
+    (if (fx= (at r 0) 0) (check-linux-tiers st1 (cat "Linux " opt) bin want (tiers)) (cons st1 want))))
+(def- check-linux-tiers ((st (list i64)) (name str) (bin str) (want str) (ts (list (pair str Vars)))) -> (pair (list i64) str) (!io !fs-ro !exec)
+  (if (null ts) (cons st want)
+    (let* ((r (run (cdr (car ts)) (list bin "--" "sums"))) (first (if (equal want "") (at r 1) want)))
+      (check-linux-tiers (same st name (car (car ts)) first r) name bin first (cdr ts)))))
+
+;; The Win64 program at one level on each vector unit.
+(def- check-win-tiers ((st (list i64)) (e Env) (opt str) (want str) (ts (list (pair str Vars)))) -> (list i64) (!io !fs-ro !exec)
+  (if (null ts) st
+    (let ((r (run-win e (cat "sums" opt "-" (s/replace-all (car (car ts)) " " "-")) (cdr (car ts)) (list (exe-of (env-src e) opt) "--" "sums"))))
+      (check-win-tiers (same st (cat "Win64 " opt) (car (car ts)) want r) e opt want (cdr ts)))))
+
+;; Link one Win64 program when its object is there. The status of the linker alone does not say that it wrote a program.
+(def- link-win ((st (list i64)) (e Env) (opt str) (src str) (what str)) -> (list i64) (!io !fs-ro !exec)
+  (if (not (sh/file-p (obj-of src opt))) st
+    (let* ((r (run nil (list (env-link e) (obj-of src opt) (exe-of src opt)))) (why (exe-fault (contents (exe-of src opt)))))
+      (passes st (cat "Win64 " opt " " what " links") (vec (at r 0) (cat why "\n" (at r 1)) (at r 2)) (equal why "")))))
+
+;; Link and run both Win64 programs at one level.
+(def- check-win ((st (list i64)) (e Env) (opt str) (want str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((st1 (link-win (link-win st e opt (env-src e) "program") e opt (env-abi e) "callbacks"))
+         (st2 (if (exe-p (exe-of (env-src e) opt)) (check-win-tiers st1 e opt want (tiers)) st1)))
+    (if (not (exe-p (exe-of (env-abi e) opt))) st2
+      (let ((r (run-win e (cat "abi" opt) nil (list (exe-of (env-abi e) opt)))))
+        (passes st2 (cat "Win64 " opt " kernels keep the registers and the stack of a native caller, and report errors") r
+          (and (s/contains (at r 1) "abi: 0 failed of 10 kernels") (s/contains (at r 1) "ok control of the stack at the call") (not (s/contains (at r 1) "FAIL"))))))))
+
+;; ---- Times ----
+
+;; Number after `key` in the lines of text, or -1.
+(def- number-of ((text str) (key str)) -> i64
+  (let ((p (string-find text (cat key " ") 0)))
+    (if (fx< p 0) -1
+      (let* ((from (fx+ p (fx+ (len key) 1))) (nl (string-find text "\n" from)) (n (string-to-number (sub text from (if (fx< nl 0) (len text) nl)))))
+        (if (fixnump n) n -1)))))
+
+;; -O2 time of `key` is at most twice the -O1 time.
+(def- check-time ((st (list i64)) (key str) (t1 str) (t2 str)) -> (list i64) !io
+  (let ((a (number-of t1 key)) (b (number-of t2 key)))
+    (tally3-check st (cat "Win64 " key " batch: " (str a) " ns at -O1, " (str b) " ns at -O2") (and (fx> a 0) (fx> b 0) (fx<= b (fx* 2 a))))))
+
+;; True when the processor has AVX2. With SSE2 alone, both levels run other code than the one that the ratio is for.
+(def- avx2-p () -> bool (!fs-ro !try) (s/contains (s/replace-all (sh/read-file-or "/proc/cpuinfo" "") "\n" " ") " avx2 "))
+
+;; Time both Win64 programs, when both are there and the processor can show the difference. Only the times of two runs that
+;; ended well count.
+(def- check-times ((st (list i64)) (e Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let ((name "Win64 batch times at -O1 and -O2") (x1 (exe-of (env-src e) "-O1")) (x2 (exe-of (env-src e) "-O2")) (vars (cdr (car (tiers)))))
+    (cond
+      ((not (and (exe-p x1) (exe-p x2))) (tally3-skip st name "a Win64 program at each level"))
+      ((not (avx2-p)) (tally3-skip st name "AVX2"))
+      (t (let* ((a (run-win e "time-O1" vars (list x1 "--" "time"))) (b (run-win e "time-O2" vars (list x2 "--" "time")))
+                (st1 (passes (passes st "Win64 -O1 timing run ends well" a t) "Win64 -O2 timing run ends well" b t)))
+           (if (not (and (fx= (at a 0) 0) (fx= (at b 0) 0))) st1
+             (check-time (check-time st1 "cms" (at a 1) (at b 1)) "bloom" (at a 1) (at b 1))))))))
+
+;; ---- Suite ----
+
+;; Everything that needs the linker and Wine. The first program makes the prefix.
+(def- check-live ((st (list i64)) (e Env) (want str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((_boot (run-win e "boot" nil (list "cmd" "/c" "exit 0"))) (st1 (check-win (check-win st e "-O1" want) e "-O2" want))) (check-times st1 e)))
+
+(def- check-all ((e Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((st0 (check-notes (check-notes (check-tools (check-exe-faults (list 0 0 0)) (cat (env-dir e) "/tools")) (env-dir e) "lib/query/sketch_fast.aln") (env-dir e) (env-src e)))
+         (l1 (check-linux st0 e "-O1" "")) (l2 (check-linux (car l1) e "-O2" (cdr l1)))
+         (st1 (check-objects (check-objects (car l2) e "-O1") e "-O2")) (gap (gap (env-link e) (env-run e))))
+    (cond ((not (equal gap "")) (tally3-skip st1 "Win64 programs" gap))
+          ((equal (env-server e) "") (tally3-skip st1 "Win64 programs" "wineserver"))
+          (t (check-live st1 e (cdr l1))))))
+
+;; The first of the two tools that hosted Linux machines may lack, for which `check-all` skips the live checks, or "".
+(def- gap ((link str) (run str)) -> str (cond ((equal link "") "WIN64_LINK") ((equal run "") "wine") (t "")))
+
+;; First program `name` in the absolute directories of a PATH, or "". Empty and relative entries are skipped. sh/which looks
+;; in system directories first and could pair Wine with the server of another one. A directory that cannot be searched has
+;; no programs.
+(def- on-path ((name str) (dirs (list str))) -> str (!fs-ro !try)
+  (if (null dirs) ""
+    (let* ((p (cat (car dirs) "/" name)) (r (xa-try (lambda () -> bool (and (s/starts-with (car dirs) "/") (sh/exec-p p))))))
+      (if (and (eq (at r 0) 'ok) (at r 1)) p (on-path name (cdr dirs))))))
+
+;; Absolute path of a tool given by path or by bare name, or "". Links in the directory are resolved, as the system does it
+;; before a `..`. When that fails, there is no tool. The last name stays, because some tools act on the name that they are
+;; called by.
+(def- tool ((name str)) -> str (!fs-ro !exec !try)
+  (cond ((equal name "") "")
+        ((s/contains name "/") (let ((dir (if (sh/exec-p name) (or (sh/realpath (sh/dirname name)) "") ""))) (if (equal dir "") "" (program (cat dir "/" (sh/basename name))))))
+        (t (on-path name (s/split-char (env-or "PATH" "") ":")))))
+
+;; The path when there is a program at it, else "".
+(def- program ((path str)) -> str !fs-ro (if (sh/exec-p path) path ""))
+;; The same as `tool`, as a physical path without any link, which is what WINESERVER is set to.
+(def- real-tool ((name str)) -> str (!fs-ro !exec !try) (program (or (sh/realpath (tool name)) "")))
+
+;; Record that tools are found where the system finds them. In the new directory `d`, link/.. is d/real and not d, `server` is
+;; in both, `top` only in d, and `alias` is a link to real/server. The PATH entry "" with the name of a file from the root on
+;; must not find that file.
+(def- check-tools ((st (list i64)) (d str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((script (cat "mkdir -p \"$1/real/deep\" && cd \"$1\" && ln -s real/deep link && ln -s real/server alias && ln -s nowhere broken || exit 1\n"
+                   "for f in server top real/server; do printf '#!/bin/sh\\n' >$f && chmod 755 $f || exit 1; done"))
+         (r (run nil (list "/bin/sh" "-c" script "sh" d))) (real (cat d "/real/server"))
+         (why (cat (other "empty PATH entry" (on-path (sub real 1 (len real)) (list "")) "") (other "relative PATH entry" (on-path "alien" (list "build")) "")
+                (other "PATH" (on-path "server" (list "" "build" (cat d "/real") d)) real) (other "server behind link/.." (real-tool (cat d "/link/../server")) real)
+                (other "no server behind link/.." (real-tool (cat d "/link/../top")) "") (other "server by a link" (real-tool (cat d "/alias")) real)
+                (other "broken link" (real-tool (cat d "/broken")) "") (other "tool behind link/.." (tool (cat d "/link/../server")) real)
+                (other "tool by a link" (tool (cat d "/alias")) (cat d "/alias")))))
+    (passes st "PATH entries and links lead to the right tools" (vec (at r 0) why (at r 2)) (equal why ""))))
+(def- other ((what str) (got str) (want str)) -> str (if (equal got want) "" (cat what ": \"" got "\", not \"" want "\"\n")))
+
+;; What is wrong with each variable in `vars` that names no program. No other tool may replace the one that it names.
+(def- wrong-tools ((vars (list str))) -> (list str) (!fs-ro !exec !try)
+  (if (null vars) nil
+    (let ((v (env-or (car vars) "")) (more (wrong-tools (cdr vars))))
+      (if (or (equal v "") (not (equal (real-tool v) ""))) more (cons (cat (car vars) " names " v ", which is not a program") more)))))
+
+;; Stop the server of the private prefix and wait until it has written its files; "" or what went wrong. `-k` returns 1
+;; when the server is gone already.
+(def- stop-wine ((e Env)) -> str (!fs-ro !exec)
+  (let* ((k (run-wine 60 e "server-k" nil (list (env-server e) "-k"))) (w (run-wine 60 e "server-w" nil (list (env-server e) "-w"))))
+    (if (and (or (fx= (at k 0) 0) (fx= (at k 0) 1)) (fx= (at w 0) 0)) ""
+      (cat (env-server e) " -k returned " (str (at k 0)) ", -w returned " (str (at w 0)) ", so " (prefix e) " is left in place\n" (at k 2) (at w 2)))))
+
+;; Run every check in the scratch directory `dir`. The private server is stopped also when an error ends the checks. The
+;; directory with the prefix is removed only when no server can use it any more.
+(def- check-in ((dir str) (link str) (run str) (server str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat dir "/wide.aln")) (abi (cat dir "/abi.aln")) (text (read-file (fix "wide_simd")))
+         (_a (write-file src (cat text (main-src)))) (_b (write-file abi (cat text (abi-src) (read-file (fix "checked_call")))))
+         (od (first-exe (list (tool (env-or "OBJDUMP" "")) (which-or-empty "x86_64-w64-mingw32-objdump") (which-or-empty "objdump"))))
+         (e (make-env dir link run server od src abi)) (r (xa-try (lambda () -> (list i64) (check-all e))))
+         (st (if (eq (at r 0) 'ok) (at r 1) (tally3-check (list 0 0 0) (cat "the checks stopped with an error: " (str (at r 1))) nil)))
+         (used (sh/dir-p (prefix e))) (why (if used (stop-wine e) "")) (st1 (if used (check st "the private Wine server stops" (equal why "") (vec 0 why "")) st)))
+    (cond ((not (equal why "")) st1) ((sh/rm-rf dir) st1) (t (tally3-check st1 (cat "the scratch directory " dir " can be removed") nil)))))
+
+;; New scratch directory as a physical path: Wine refuses a relative prefix, and TMPDIR can be relative or a link.
+(def- scratch () -> str !exec
+  (or (sh/realpath (or (sh/mktemp-dir "alien-win64-simd") (error "cannot make a scratch directory in TMPDIR"))) (error "the scratch directory in TMPDIR has no physical path")))
+
+;; True when the skips of `st` fail the run:
+;; - any skip with --no-skip or ALIEN_REQUIRE_WINE;
+;; - with CI=true, any skip but the one for a missing linker or Wine (`gap`), whether ALIEN_NO_SKIP is set or not. Hosted
+;;   Linux CI sets CI=true, and its machines may lack these two;
+;; - any skip with ALIEN_NO_SKIP or CI=1.
+(def- refused-p ((st (list i64)) (gap str)) -> bool (!io !exec)
+  (let* ((all (nth 2 st)) (other (if (equal gap "") all (fx- all 1))))
+    (cond ((or (not (null (member "--no-skip" (sys-argv)))) (not (equal (env-or "ALIEN_REQUIRE_WINE" "0") "0"))) (fx> all 0))
+          ((equal (env-or "CI" "") "true") (fx> other 0))
+          (t (and (no-skip-mode-p) (fx> all 0))))))
+
+;; Print the counts and return the exit status.
+(def- finish ((st (list i64)) (refused bool)) -> i64 !io
+  (let* ((skipped (fx> (nth 2 st) 0)) (bad (or refused (fx> (nth 1 st) 0))))
+    (print (cat "=== win64_wide_simd_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " "
+             (cond (bad "FAILED") (skipped "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
+    (if bad 1 0)))
+
+;; Record a failure for each result of `wrong-tools`.
+(def- check-names ((st (list i64)) (names (list str))) -> (list i64) !io
+  (if (null names) st (check-names (tally3-check st (car names) nil) (cdr names))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (wrong (wrong-tools (list "WIN64_LINK" "WIN64_RUN" "WINESERVER" "OBJDUMP"))))
+    (cond
+      ((not (or (null args) (equal args (list "--no-skip")))) (print-err "usage: win64_wide_simd_test.aln [--no-skip]") 2)
+      ((not (null wrong)) (finish (check-names (list 0 0 0) wrong) nil))
+      (t
+       (let* ((link (tool (env-or "WIN64_LINK" ""))) (run (tool (env-or "WIN64_RUN" "wine"))) (server (real-tool (env-or "WINESERVER" "wineserver")))
+              (st (check-in (scratch) link run server)) (refused (refused-p st (gap link run))))
+         (if refused (print "  [FAIL] skipped checks are not allowed here: see `refused-p` in this test") nil)
+         (finish st refused))))))

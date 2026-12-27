@@ -462,6 +462,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   builds its tables, under the same work and memory limits. Region and strip decodes use the same accounting, so small PNGs
   with several blocks are no longer refused. The fast decoder also builds the fixed tables once per stream instead of once
   per fixed block, which makes streams of many small fixed blocks about 50x cheaper to decode.
+- **Windows programs use all of the vector registers at `-O2`.** The allocator only handed out `xmm0` to `xmm5` on
+  Windows x64, so loops that need more lost their AVX2 and AVX-512 forms and fell back to SSE2. It now has the same 15
+  registers as on Linux, which is safe because every entry from native code already saves `xmm6` to `xmm15`. Adding five
+  million keys to a Count-Min sketch takes 16 ms instead of 1,024 ms. The SSE2 forms of 64-bit vector multiplies and of
+  vector shifts stay in registers too, on Linux as well, instead of going through the stack.
 - **Hopper `sm_90a` WGMMA grouped GEMM, FA3 D=128 barrier reduction, and cuBLASLt autotuning:**
   Upgraded `wgmma_standalone_gemm.aln` from a 3-stage TMA ring (148 KB) to a 4-stage bitwise-indexed
   ring (216 KB, `GROUP_M=16` L2 super-tile swizzle), switched consumer `mbar_empty` arrivals to

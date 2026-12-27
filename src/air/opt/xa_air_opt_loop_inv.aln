@@ -2456,10 +2456,9 @@
 (def xa-lvf-splat-cap (fn) -> i64
   (let ((at (xa-air-fn-attrs fn)))
     (cond
-      ((xa-air-v-has-attr-p at "tgt-win64") 6)
       ((xa-air-v-has-attr-p at "tgt-a64") (if (xa-air-o2-only-fn-p fn) 22 8))
       ((xa-air-v-has-attr-p at "tgt-wasm") 14)
-      ((xa-air-v-has-attr-p at "tgt-x64-sysv") 15)
+      ((or (xa-air-v-has-attr-p at "tgt-x64-sysv") (xa-air-v-has-attr-p at "tgt-win64")) 15)
       (t 14))))
 
 ;; Replace updated functions from map `upd` into module function list `fns`, preserving order.

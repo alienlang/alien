@@ -1315,7 +1315,7 @@
                      (xa-be-x64-ir-has-exact-op-p bi-sp1 '(4 11 16843009))
                      (xa-be-x64-ir-has-exact-op-p bi-sp2 '(4 11 4294967295)) sms-ok))
          (lim-ok (and (xa-be-x64-mv-off-ok-p 7) (not (xa-be-x64-mv-off-ok-p 8))
-                      (xa-be-x64-fp-ret-count-ok-p 8) (not (xa-be-x64-fp-ret-count-ok-p 9))
+                      (xa-be-x64-fp-ret-count-ok-p sh-fr 8) (not (xa-be-x64-fp-ret-count-ok-p sh-fr 9))
                       (xa-be-x64-extra-arg-slot-ok-p 1023 'gpr) (not (xa-be-x64-extra-arg-slot-ok-p 1024 'gpr))
                       (xa-be-x64-extra-arg-slot-ok-p 1022 'simd) (not (xa-be-x64-extra-arg-slot-ok-p 1023 'simd))))
          (sx-vm (xa-be-x64-sta-map "r12" 6 "sp" 5 "r13" 4 "bp" 3 "v" 2 "i" 1 "b" 0))
@@ -2286,6 +2286,226 @@
     ((not (xa-be-x64-w4rd-selftest-b)) (error "x64 selftest: w4rd-b failed"))
     (t t)))
 
+;;; Win64 -O2 register file: SSE2 lowerings on simulated registers, and the FP register limit of the internal convention
+
+;; 2^k for k up to 64.
+(def- xa-be-x64-ww-pow2 (k) (if (fx< k 32) (fxshl 1 k) (* 4294967296 (fxshl 1 (fx- k 32)))))
+
+;; Shift the unsigned `bits`-wide value v by k: "v.shl", "v.shr" (logical) or "v.sar" (arithmetic).
+(def- xa-be-x64-ww-shift (op bits v k)
+  (let ((m (xa-be-x64-ww-pow2 bits)) (p (xa-be-x64-ww-pow2 k)))
+    (cond ((equal op "v.shl") (mod (* v p) m))
+          ((or (equal op "v.shr") (< v (/ m 2))) (/ v p))
+          (t (- m (/ (+ (- m v) (- p 1)) p))))))
+
+;; Quadword q (0 or 1) of the register value x, a list of four dwords; and a register value of two quadwords.
+(def- xa-be-x64-ww-q (x q) (+ (nth (fx* 2 q) x) (* 4294967296 (nth (fx+ 1 (fx* 2 q)) x))))
+(def- xa-be-x64-ww-qq (a b) (list (mod a 4294967296) (/ a 4294967296) (mod b 4294967296) (/ b 4294967296)))
+
+;; Map f over the dwords of two register values.
+(def- xa-be-x64-ww-map2 (f a b acc)
+  (if (null a) (reverse acc) (xa-be-x64-ww-map2 f (cdr a) (cdr b) (cons (funcall f (car a) (car b)) acc))))
+
+;; New value of register d after the SSE2 instruction `ins` on d and s, or nil for an instruction that the lowerings
+;; under test must not use.
+(def- xa-be-x64-ww-sse (ins d s)
+  (let ((m64 (xa-be-x64-ww-pow2 64)))
+    (case (car ins)
+      (152 s)
+      (155 (let ((i (nth 3 ins)))
+             (list (nth (fxand i 3) s) (nth (fxand (fxshr i 2) 3) s) (nth (fxand (fxshr i 4) 3) s) (nth (fxand (fxshr i 6) 3) s))))
+      (205 (xa-be-x64-ww-qq (* (nth 0 d) (nth 0 s)) (* (nth 2 d) (nth 2 s))))
+      (192 (xa-be-x64-ww-qq (mod (+ (xa-be-x64-ww-q d 0) (xa-be-x64-ww-q s 0)) m64) (mod (+ (xa-be-x64-ww-q d 1) (xa-be-x64-ww-q s 1)) m64)))
+      (206 (list (nth 0 d) (nth 0 s) (nth 1 d) (nth 1 s)))
+      (85 (list (nth 0 d) (nth 1 d) (nth 0 s) (nth 1 s)))
+      (168 (xa-be-x64-ww-map2 (lambda (a b) (fxxor a b)) d s nil))
+      (195 (xa-be-x64-ww-map2 (lambda (a b) (fxand a b)) d s nil))
+      (199 (xa-be-x64-ww-map2 (lambda (a b) (mod (+ (- a b) 4294967296) 4294967296)) d s nil))
+      (else nil))))
+
+;; Key of the quadword at [reg + disp]: the frame is addressed below rbp (5), and the lane loop saves at and above rsp (4).
+(def- xa-be-x64-ww-mem (reg disp) (if (fx= reg 4) (fx+ 1000 disp) disp))
+(def- xa-be-x64-ww-gpr (r) (cat "r" (str r)))
+
+;; Run instructions on `regs`: XMM values by number, general registers by name and quadwords of memory by xa-be-x64-ww-mem.
+;; `mem-p` allows a detour of lanes through memory; without it the only memory access is a saved register.
+(def- xa-be-x64-ww-run (ir mem-p regs)
+  (if (null ir) regs
+    (let* ((ins (car ir)) (op (car ins)) (a (nth 1 ins)) (b (nth 2 ins)) (c (if (fx> (xa-list-len ins) 3) (nth 3 ins) 0)))
+      (xa-be-x64-ww-run (cdr ir) mem-p
+        (cond
+          ((fx= op 98) (put (put regs (xa-be-x64-ww-mem a b) (xa-be-x64-ww-q (get regs c) 0)) (fx+ 8 (xa-be-x64-ww-mem a b)) (xa-be-x64-ww-q (get regs c) 1)))
+          ((fx= op 97) (put regs a (xa-be-x64-ww-qq (get regs (xa-be-x64-ww-mem b c)) (get regs (fx+ 8 (xa-be-x64-ww-mem b c))))))
+          ((fx= op 80) (put regs (xa-be-x64-ww-gpr a) (xa-be-x64-ww-q (get regs b) 0)))
+          ((fx= op 79) (put regs a (xa-be-x64-ww-qq (get regs (xa-be-x64-ww-gpr b)) 0)))
+          ((fx= op 4) (put regs (xa-be-x64-ww-gpr a) b))
+          ((or (fx= op 34) (fx= op 35) (fx= op 36))
+           (put regs (xa-be-x64-ww-gpr a) (xa-be-x64-ww-shift (cond ((fx= op 34) "v.shl") ((fx= op 35) "v.shr") (t "v.sar")) 64 (get regs (xa-be-x64-ww-gpr a)) b)))
+          ((and mem-p (fx= op 2)) (put regs (xa-be-x64-ww-gpr a) (get regs (xa-be-x64-ww-mem b c))))
+          ((and mem-p (fx= op 3)) (put regs (xa-be-x64-ww-mem a b) (get regs (xa-be-x64-ww-gpr c))))
+          ((and mem-p (fx= op 37))
+           (put regs (xa-be-x64-ww-gpr a) (mod (* (get regs (xa-be-x64-ww-gpr a)) (get regs (xa-be-x64-ww-gpr b))) (xa-be-x64-ww-pow2 64))))
+          ((and mem-p (fx= op 18)) (put regs "pushed" (get regs (xa-be-x64-ww-gpr a))))
+          ((and mem-p (fx= op 19)) (put regs (xa-be-x64-ww-gpr a) (get regs "pushed")))
+          ((and mem-p (or (fx= op 11) (fx= op 12)) (fx= a 4)) regs)
+          (t (let ((v (xa-be-x64-ww-sse ins (get regs a) (get regs b))))
+               (if (null v) (error (cat "x64 SSE2 selftest: unexpected instruction " (format-sexp ins))) (put regs a v)))))))))
+
+;; Test values: sign and carry edges of both lane widths, one register per number.
+(def- xa-be-x64-ww-regs (i acc)
+  (if (fx= i 16) (put acc "r0" 81985529216486895)
+    (xa-be-x64-ww-regs (fx+ i 1)
+      (put acc i (case (fxmod i 4) (0 '(4294967295 4294967295 2147483648 2147483647)) (1 '(0 2147483648 1 4294967295))
+                   (2 '(2863311530 1431655765 4294967294 2147483649)) (else '(5 0 305419896 2596069104)))))))
+
+;; Every register but `dx` and the free scratch of frame `fr` holds what it held before.
+(def- xa-be-x64-ww-kept (r0 r1 i dx fr)
+  (cond ((fx= i 16) t)
+        ((or (fx= i dx) (xa-be-x64-xmm-free-p fr i) (equal (get r0 i) (get r1 i))) (xa-be-x64-ww-kept r0 r1 (fx+ i 1) dx fr))
+        (t nil)))
+
+;; True when `emit` leaves `want` in dx and keeps the other registers of a frame that uses all of them.
+(def- xa-be-x64-ww-ok (emit want dx fr)
+  (let* ((r0 (xa-be-x64-ww-regs 0 (map))) (r1 (xa-be-x64-ww-run (reverse (nth 0 (funcall emit (list nil nil (xa-cmod-new))))) nil r0)))
+    (and (equal (get r1 dx) want) (xa-be-x64-ww-kept r0 r1 0 dx fr))))
+
+;; SSE2 64-bit multiplies in frame `fr` for every way dst = `dx` can share a register with a factor.
+(def- xa-be-x64-ww-mul-ok (fr)
+  (xa-be-x64-stb-all-p
+    (lambda (c)
+      (let* ((r (xa-be-x64-ww-regs 0 (map))) (a (get r (nth 1 c))) (b (get r (nth 2 c))) (m (xa-be-x64-ww-pow2 64))
+             (want (xa-be-x64-ww-qq (mod (* (xa-be-x64-ww-q a 0) (xa-be-x64-ww-q b 0)) m) (mod (* (xa-be-x64-ww-q a 1) (xa-be-x64-ww-q b 1)) m))))
+        (xa-be-x64-ww-ok (lambda (st) (xa-be-x64-v-fast-i64-mul16 (nth 0 c) (nth 1 c) (nth 2 c) fr st)) want (nth 0 c) fr)))
+    '((0 1 2) (1 1 2) (2 1 2) (3 0 0) (1 1 1) (14 0 13) (14 14 13) (13 14 13) (0 2 3))))
+
+;; SSE2 shifts in frame `fr`, in place and to another register, of signed and unsigned lanes and by the edge counts.
+(def- xa-be-x64-ww-shift-ok (fr)
+  (xa-be-x64-stb-all-p
+    (lambda (c)
+      (let* ((op (nth 0 c)) (wide (nth 1 c)) (k (nth 2 c)) (dx (nth 3 c)) (ax (nth 4 c)) (a (get (xa-be-x64-ww-regs 0 (map)) ax)) (one (lambda (v) (xa-be-x64-ww-shift op 32 v k)))
+             (want (if wide (xa-be-x64-ww-qq (xa-be-x64-ww-shift op 64 (xa-be-x64-ww-q a 0) k) (xa-be-x64-ww-shift op 64 (xa-be-x64-ww-q a 1) k))
+                     (xa-be-x64-stb-map-list one a nil))))
+        (xa-be-x64-ww-ok (lambda (st) (xa-be-x64-v-fast-shift16 op wide k dx ax fr st)) want dx fr)))
+    (xa-be-x64-ww-shift-cases '("v.shl" "v.shr" "v.sar") nil)))
+
+;; Cases (op wide k dst src): i32 lanes by 1, 7 and 31, i64 lanes by 1, 31, 32, 33 and 63.
+(def- xa-be-x64-ww-shift-cases (ops acc)
+  (if (null ops) acc
+    (let ((add (lambda (w k more) (cons (list (car ops) w k 0 1) (cons (list (car ops) w k 1 1) (cons (list (car ops) w k 0 0) (cons (list (car ops) w k 1 2) more)))))))
+      (xa-be-x64-ww-shift-cases (cdr ops)
+        (funcall add nil 1 (funcall add nil 7 (funcall add nil 31 (funcall add t 1 (funcall add t 31 (funcall add t 32 (funcall add t 33 (funcall add t 63 acc))))))))))))
+
+;; The value v of a vreg at location `loc` (an XMM register or a 16-byte slot of the frame) in `regs`.
+(def- xa-be-x64-ww-at (loc v regs)
+  (if (eq (car loc) 'xmm) (put regs (cdr loc) v)
+    (put (put regs (cdr loc) (xa-be-x64-ww-q v 0)) (fx+ 8 (cdr loc)) (xa-be-x64-ww-q v 1))))
+
+;; SSE2 multiplies and shifts whose factors (`a`, `b`) or result (`d`) the register allocator spilled.
+(def- xa-be-x64-ww-spill-ok (fr0)
+  (let ((va '(4294967295 2147483648 1 4294967295)) (vb '(2863311530 1431655765 4294967294 2147483649)) (vt (put (put (map) "a" '(0 (vec "i64" 2))) "b" '(1 (vec "i64" 2)))))
+    (xa-be-x64-stb-all-p
+      (lambda (c)
+        (let* ((d (nth 0 c)) (a (nth 1 c)) (b (nth 2 c)) (fr (vec-set fr0 25 (put (put (map) "a" a) "b" b)))
+               (r0 (xa-be-x64-ww-at b vb (xa-be-x64-ww-at a va (xa-be-x64-ww-regs 0 (map)))))
+               (ok (lambda (st want)
+                     (let ((r1 (xa-be-x64-ww-run (reverse (nth 0 st)) t r0)))
+                       (and (equal (if (eq (car d) 'xmm) (get r1 (cdr d)) (xa-be-x64-ww-qq (get r1 (cdr d)) (get r1 (fx+ 8 (cdr d))))) want)
+                            (equal (get r1 "r0") (get r0 "r0"))
+                            (xa-be-x64-ww-kept r0 r1 0 (if (eq (car d) 'xmm) (cdr d) -1) fr)))))
+               (st (list nil nil (xa-cmod-new))) (m (xa-be-x64-ww-pow2 64))
+               (shifts (lambda (op k)
+                         (funcall ok (xa-be-x64-emit-v-i32-ext op d '(vec "i32" 4) (list '(var "a") (list 'imm-i k)) (map) (map) fr (map) st)
+                           (xa-be-x64-stb-map-list (lambda (v) (xa-be-x64-ww-shift op 32 v k)) (if (equal a b) vb va) nil)))))
+          (and (funcall ok (xa-be-x64-emit-v-binop "v.mul" d '((var "a") (var "b")) vt (map) (map) fr (map) st)
+                 (let ((x (if (equal a b) vb va)))
+                   (xa-be-x64-ww-qq (mod (* (xa-be-x64-ww-q x 0) (xa-be-x64-ww-q vb 0)) m) (mod (* (xa-be-x64-ww-q x 1) (xa-be-x64-ww-q vb 1)) m))))
+               (xa-be-x64-stb-all-p (lambda (op) (and (funcall shifts op 1) (funcall shifts op 31))) '("v.shl" "v.shr" "v.sar")))))
+      '(((xmm . 3) (mem-simd . -112) (xmm . 1)) ((xmm . 3) (xmm . 0) (mem-simd . -128)) ((mem-simd . -144) (xmm . 0) (xmm . 1))
+        ((mem-simd . -144) (mem-simd . -112) (mem-simd . -128)) ((mem-simd . -112) (mem-simd . -112) (mem-simd . -128)) ((mem-simd . -112) (mem-simd . -112) (mem-simd . -112))
+        ((xmm . 14) (mem-simd . -112) (xmm . 14)) ((xmm . 14) (xmm . 14) (mem-simd . -128))))))
+
+;; `fn` with an `(attr abi ...)` layout for seven raw floats and results `rets` on its first instruction, a call.
+(def- xa-be-x64-ww-abi (fn rets)
+  (let* ((b (vec-ref (xa-air-fn-blocks fn) 0)) (is (xa-air-blk-insts b)) (i0 (vec-ref is 0))
+         (abi (list (list "abi" (list '(raw-mv) '(params "f64" "f64" "f64" "f64" "f64" "f64" "f64") (cons 'rets rets)))))
+         (i1 (xa-air-mk-inst (xa-air-inst-dsts i0) (xa-air-inst-op i0) (xa-air-inst-args i0) nil nil abi)))
+    (xa-air-opt-rebuild-fn fn (vec (xa-air-mk-blk 0 "e" (xa-air-blk-params b) (vec-set is 0 i1) (xa-air-blk-term b) nil)))))
+
+;; Four functions that take seven raw floats. The callee `w` returns two and has no layout of its own at entry. `c` calls it
+;; through an `(attr abi ...)` layout, then the same without one, and `tail` ends in a tail call.
+(def- xa-be-x64-ww-fp7-fns ()
+  (let* ((ps "((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64))")
+         (fns (xa-air-mod-funcs (cdr (xa-air-parse-str
+                (cat "(air-module m (func w ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64)) -> (f64 f64) (block e " ps
+                     " (= (x f64) (l.fsub a g)) (= (y f64) (l.fadd b g)) (ret x y)))"
+                     "(func c " ps " -> (f64) (block e " ps " (= ((x f64) (y f64)) (call.u (sym w) g f e d c b a)) (= (z f64) (l.fsub x y)) (ret z)))"
+                     "(func tail " ps " -> (f64 f64) (block e " ps " (tailcall (sym w) g f e d c b a))))")))))
+         (w (nth 0 fns)) (c (nth 1 fns)))
+    (list (xa-air-mk-fn "w" (xa-air-fn-params w) (xa-air-fn-rets w) nil nil (xa-air-fn-blocks w) (xa-air-fn-valtbl w) (xa-air-fn-valord w) (xa-air-fn-blkidx w)
+            (list "closed-world" "raw-mv"))
+          (xa-be-x64-ww-abi c '("f64" "f64")) c (nth 2 fns))))
+
+;; MIR of `fn` compiled for Win64 when `win-p` is set, else for x86-64 with the same reserved registers.
+(def- xa-be-x64-ww-comp (fn win-p)
+  (let* ((tgt (if win-p (xa-air-ra-target-win64) (xa-air-ra-target-x64-r15))) (td (if win-p (xa-tgt-lookup "x86-64-pc-windows-msvc") nil))
+         (r (xa-be-x64-compile-fn-ra-sv-td-nhr fn (put (map) "w" (list "xfn_w" "xclo_w" 7)) (map) (xa-cmod-new) nil t tgt nil td nil nil)))
+    (if (xa-air-err-p r) (error (cat "x64 fp7 selftest: " (str (cdr r)))) (nth 0 (cdr r)))))
+
+;; On Win64 the seventh float goes through TC+512 in the callee, in both kinds of call and in a tail call, and more than
+;; six float results are refused. SysV passes seven in registers and touches no extra argument.
+(def- xa-be-x64-ww-fp7-ok () (!try)
+  (let* ((fns (xa-be-x64-ww-fp7-fns))
+         (uses (lambda (fn ops) (xa-be-x64-stb-ops-ok-p (xa-be-x64-ww-comp fn t) ops nil nil nil)))
+         (none (lambda (fn) (xa-be-x64-stb-ops-ok-p (xa-be-x64-ww-comp fn nil) nil nil '((70 11 512) (71 512 11) (150 200 0) (150 200 1)) nil)))
+         (ret7 (car (xa-air-mod-funcs (cdr (xa-air-parse-str "(air-module m (func r ((a f64)) -> (f64 f64 f64 f64 f64 f64 f64) (block e ((a f64)) (ret a a a a a a a))))")))))
+         (refused (xa-try (lambda () (xa-be-x64-ww-comp ret7 t))))
+         (mir (format-sexp (xa-be-x64-build-mir (nth 2 fns) (xa-air-ra-target-win64)))))
+    (and (funcall uses (car fns) '((70 11 512) (150 200 0)))
+         (xa-be-x64-stb-all-p (lambda (fn) (funcall uses fn '((70 11 512) (150 200 0) (71 512 11) (150 200 1)))) (cdr fns))
+         (xa-be-x64-stb-all-p none fns)
+         (fx>= (string-find mir "(fixed \"xmm5\")" 0) 0) (fx< (string-find mir "(fixed \"xmm6\")" 0) 0)
+         (eq (at refused 0) 'err) (fx>= (string-find (str (at refused 1)) "max 6 FP/SIMD return regs, got 7" 0) 0)
+         (pairp (xa-be-x64-ww-comp ret7 nil)))))
+
+;; Register constraints of the operands of the first instruction, or of the terminator when there is none, of `fn`.
+(def- xa-be-x64-ww-cons (fn tgt)
+  (let ((mi (vec-ref (xa-air-ra-mblk-minsts (vec-ref (xa-air-ra-mfn-blks (car (xa-be-x64-build-mir fn tgt))) 0)) 0)))
+    (xa-be-x64-stb-map-list (lambda (u) (vec-ref u 2)) (vec-ref mi 1) nil)))
+
+;; A float literal takes a register too: with 1.5 before six variables, the allocator wants these in xmm1 and up, and on
+;; Win64 the last one, which the code stores to TC+512, in no fixed register. So in a call with and without a layout, a
+;; tail call and a return.
+(def- xa-be-x64-ww-lit-ok ()
+  (let* ((ps "((a f64) (b f64) (c f64) (d f64) (e f64) (g f64))")
+         (fns (xa-air-mod-funcs (cdr (xa-air-parse-str
+                (cat "(air-module m (func c " ps " -> (f64) (block e " ps " (= (x f64) (call.u (sym w) (f 1.5) a b c d e g)) (ret x)))"
+                     "(func tail " ps " -> (f64) (block e " ps " (tailcall (sym w) (f 1.5) a b c d e g)))"
+                     "(func r ((a f64)) -> (f64 f64) (block e ((a f64)) (ret (f 1.5) a))))")))))
+         (calls (list (nth 0 fns) (xa-be-x64-ww-abi (nth 0 fns) '("f64")) (nth 1 fns)))
+         (win (xa-air-ra-target-win64)) (sysv (xa-air-ra-target-x64-r15))
+         (five '((fixed "xmm1") (fixed "xmm2") (fixed "xmm3") (fixed "xmm4") (fixed "xmm5"))))
+    (and (xa-be-x64-stb-all-p (lambda (fn) (equal (xa-be-x64-ww-cons fn win) (append five '(fp)))) calls)
+         (xa-be-x64-stb-all-p (lambda (fn) (equal (xa-be-x64-ww-cons fn sysv) (append five '((fixed "xmm6"))))) calls)
+         (xa-be-x64-stb-all-p (lambda (fn) (xa-be-x64-stb-ops-ok-p (xa-be-x64-ww-comp fn t) '((71 512 11) (150 200 1)) nil nil nil)) calls)
+         (xa-be-x64-stb-all-p (lambda (fn) (xa-be-x64-stb-ops-ok-p (xa-be-x64-ww-comp fn nil) nil nil '((71 512 11) (150 200 1)) nil)) calls)
+         (xa-be-x64-stb-all-p (lambda (tgt) (equal (xa-be-x64-ww-cons (nth 2 fns) tgt) '((fixed "xmm1")))) (list win sysv)))))
+
+;; Check SSE2 multiplies and shifts, then seven floats, in SysV, hosted Win64, Win64 leaf and freestanding Win64 frames.
+;; The first two may clobber only xmm15, a leaf frame nothing and a freestanding one only xmm5.
+(def xa-be-x64-win64-wide-selftest () (!try)
+  (let* ((fr0 (vec 'x64-frame nil nil 0 0 0 0 nil nil (map) -32 -48 -64 -80 96 96 (map) t (map) nil 0 0 (map) 0 0 nil 8589869056 0))
+         (frs (list (xa-be-x64-fr-with-scratch fr0 (xa-air-ra-target-x64)) (xa-be-x64-fr-with-scratch fr0 (xa-air-ra-target-win64))
+                    (xa-be-x64-fr-with-scratch fr0 (xa-be-x64-leaf-ra-tgt-win64))
+                    (xa-be-x64-fr-with-xmm-cands (xa-be-x64-fr-with-scratch fr0 (xa-air-ra-target-win64-fs)) '(5 4 3 2 1 0)))))
+    (cond
+      ((not (fx= (xa-be-x64-fr-used-xmms fr0) 65535)) (error "x64 selftest: the SSE2 frame must use every register"))
+      ((not (xa-be-x64-stb-all-p (lambda (fr) (xa-be-x64-ww-mul-ok fr)) frs)) (error "x64 selftest: SSE2 64-bit multiply"))
+      ((not (xa-be-x64-stb-all-p (lambda (fr) (xa-be-x64-ww-shift-ok fr)) frs)) (error "x64 selftest: SSE2 shift"))
+      ((not (xa-be-x64-stb-all-p (lambda (fr) (xa-be-x64-ww-spill-ok fr)) frs)) (error "x64 selftest: spilled SSE2 multiply or shift"))
+      ((not (xa-be-x64-ww-fp7-ok)) (error "x64 selftest: seventh float argument"))
+      ((not (xa-be-x64-ww-lit-ok)) (error "x64 selftest: float literal before six float arguments"))
+      (t t))))
+
 ;; Main x86-64 backend selftest suite: runs pre-checks, compiles the full AIR-L module, and combines all sub-suites.
 (def xa-be-x64-selftest () (!try)
   (let* ((_ (if (xa-be-x64-w4pa-h2-selftest) t (error "x64 selftest: dst-1 owned fix fact failed")))
@@ -2293,6 +2513,7 @@
          (_ (if (xa-be-x64-w4rd-selftest) t (error "x64 selftest: w4rd backend opts failed")))
          (_ (if (xa-be-x64-w4re-selftest) t (error "x64 selftest: w4re backend opts failed")))
          (_ (if (xa-be-x64-w4rf-selftest) t (error "x64 selftest: w4rf backend opts failed")))
+         (_ (xa-be-x64-win64-wide-selftest))
          (_ (xa-be-x64-jtbl-mask-selftest)) (_ (xa-be-x64-lsr-sw2-selftest))
          (_ (xa-be-x64-sw-live-selftest)) (_ (xa-be-x64-backedge-scrub-selftest))
          (_ (xa-be-x64-stream-fusions-selftest)) (_ (xa-be-x64-stream-fusions-edge-selftest))

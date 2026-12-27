@@ -131,7 +131,7 @@
   1)))(call-void\"rt_write_cstr\"2(data\"rt_d_nl\"))(call-void\"rt_print_backtrace\")(sys-void exit_group 1)
   (ret)))")
     (routine "rt_sb_stack_err" nil -> nil
-      (attrs noguard noreturn)
+      (attrs noguard noreturn) (impl (windows (tc-store extra-argc 0)) (portable (progn))) ; unread, and a GC would scan raw floats
       ($x16 (== (tc-load sandbox) 2) "rt_fatal_str" (data "rt_d_w2s_msg_sb_stack"))
       (let ((msg val (data "rt_d_msg_stk_ovf")))
         (impl (wasm32 (progn)) (freestanding (progn))

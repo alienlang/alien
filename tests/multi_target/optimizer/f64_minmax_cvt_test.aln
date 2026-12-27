@@ -10,8 +10,8 @@
 ;;;      the same bytes (its input signal) for 1 and 3 repetitions (--gc-stats).
 ;;;   3. AArch64 under qemu-aarch64: the same expected lines at -O1 / -O2, and fcmp + fcsel for the fused shapes
 ;;;      ([SKIP] without qemu-aarch64 or an AArch64-capable objdump).
-;;;   4. Windows x64 COFF: the min/max shapes compile to minsd / maxsd, and no user function touches xmm6 / xmm7 (only
-;;;      six raw f64 positions travel in xmm0..xmm5 there).
+;;;   4. Windows x64 COFF: the min/max shapes compile to minsd / maxsd, and calls with 8 to 12 parameters compile (only
+;;;      six raw f64 positions travel in registers there; platforms/win64_wide_simd_test.aln runs such calls).
 ;;;   5. x86-64 Linux and Android x64 (tc-r15) --lib objects linked with gcc agree at -O1 / -O2 ([SKIP] without gcc).
 ;;;   6. `alien-ir-verify --file` accepts the regression sources, for x86-64 and (`--arch aarch64`) AArch64 MIR.
 ;;;   7. Downstream consumers model l.fmin / l.fmax (x86-64 opcodes 184 / 185): `alien-air-eval` runs the fused AIR-L
@@ -321,19 +321,6 @@
                                (str (count-substr-from (at d 1) "fcsel\td" 0 0)) ")")
                  (fx>= (count-substr-from (at d 1) "fcsel\td" 0 0) 5))))))))
 
-;; Text of every `xfn_*` function (the user definitions of an object) in objdump output `dis`, concatenated: each
-;; `<xfn_N>:` header line through the blank line that ends its listing (call sites naming `<xfn_N>` are skipped).
-(def- fmt-xfn-bodies ((dis str) (i i64) (acc str)) -> str
-  (let ((p (string-find dis "<xfn_" i)))
-    (if (fx< p 0)
-      acc
-      (let* ((nl0 (string-find dis "\n" p))
-             (nl (if (fx< nl0 0) (len dis) nl0))
-             (hdr (and (fx>= nl 2) (equal (sub dis (fx- nl 2) nl) ">:")))
-             (e0 (string-find dis "\n\n" p))
-             (e (if (fx< e0 0) (len dis) e0)))
-        (if hdr (fmt-xfn-bodies dis e (cat acc (sub dis p e))) (fmt-xfn-bodies dis nl acc))))))
-
 ;; True when some single `<xfn_*>` body in objdump output `dis` (i.e. `grid`) contains all 5 fused shapes
 ;; (exact 3 `minsd` and 2 `maxsd`), so surviving standalone copies can never mask missing fusion inside `grid`.
 (def- fmt-has-grid-mm-p ((dis str) (i i64)) -> bool
@@ -351,7 +338,7 @@
           t
           (fmt-has-grid-mm-p dis (if hdr e nl)))))))
 
-;; Lane 4: Windows x64 COFF objects: minsd / maxsd, and no user function touches xmm6 / xmm7.
+;; Lane 4: Windows x64 COFF objects: minsd / maxsd, and many-parameter calls compile.
 (def- fmt-lane-win64 ((tmp str) (od (? str))) -> bool (!io !exec)
   (let* ((mo (cat tmp "/mm_w64.obj"))
          (co (cat tmp "/cc_w64.obj"))
@@ -363,15 +350,12 @@
     (if (null od)
       (and built (skip-tool "f64 min/max/cc: Windows x64 disassembly" "objdump"))
       (let* ((d1 (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" mo) "") 1))
-             (d2 (fmt-xfn-bodies (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" co) "") 1) 0 ""))
              (kmin (count-substr-from d1 "minsd" 0 0))
              (kmax (count-substr-from d1 "maxsd" 0 0))
              (k (fx+ kmin kmax)))
         (and built
              (check-ok (cat "f64 min/max: Windows x64 fused shapes are minsd/maxsd (" (str k) ", grid=3+2)")
-               (and (fmt-has-grid-mm-p d1 0) (fx>= k 5) (fx<= k 10)))
-             (check-ok "f64 cc: Windows x64 8..12-parameter helpers and callers never touch xmm6/xmm7"
-               (and (fx> (len d2) 0) (not (s/contains d2 "%xmm6")) (not (s/contains d2 "%xmm7")))))))))
+               (and (fmt-has-grid-mm-p d1 0) (fx>= k 5) (fx<= k 10))))))))
 
 ;; Alien source of the --lib objects of lane 5: an 8-parameter helper and a min/max reduction behind an export-c entry.
 (def- fmt-lib-src () -> str

@@ -1312,8 +1312,9 @@
                   (not (xa-air-int-fp-ret-reg-p la 8)) (null (xa-air-int-call-layout nil a64)))))
     (if ok bad (cons 'legacy-layout bad))))
 
-;; Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound, frame Tier-2
-;; slots, the `--fp-contract` cmod record and the XAO descriptor / stale-record hooks) onto `bad`.
+;; Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound in target slot 28
+;; and frame slot 29, the free FP scratch in frame slot 28, frame Tier-2 slots, the `--fp-contract` cmod record and the XAO
+;; descriptor / stale-record hooks) onto `bad`.
 (def xa-w13-st-hook-checks (bad) (!io !try)
   (let* ((a64 (xa-air-ra-target-a64))
          (fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str (xa-w13-st-src 0))))))
@@ -1321,12 +1322,25 @@
          (w7 (xa-air-int-arg-layout (xa-air-ra-target-win64) 'legacy (list "f64" "f64" "f64" "f64" "f64" "f64" "f64") nil))
          (fr26 (xa-air-list-to-vec (cons 'x64-frame (xa-w13-st-nils 25 nil))))
          (frs (xa-be-x64-fr-with-scratch fr26 (xa-air-ra-target-x64)))
+         (frw (xa-be-x64-fr-with-scratch fr26 (xa-air-ra-target-win64)))
+         (frl (xa-be-x64-fr-with-scratch fr26 (xa-be-x64-leaf-ra-tgt-win64)))
+         (frf (xa-be-x64-fr-with-xmm-cands (xa-be-x64-fr-with-scratch fr26 (xa-air-ra-target-win64-fs)) '(5 4 3 2 1 0)))
          (ok (and (equal (xa-air-int-arg-slot fl 0) (list 'gpr 0)) (equal (xa-air-int-arg-slot fl 2) (list 'fp "d0"))
                   (equal (xa-air-int-ret-slot fl 0) (list 'gpr "x0")) (null (xa-air-int-fn-layout fn nil))
                   (eq (xa-air-int-term-layout nil "ret" fl a64) fl) (null (xa-air-int-term-layout nil "tailcall.rt" fl a64))
                   (equal (xa-air-int-arg-slot w7 5) (list 'fp "xmm5")) (equal (xa-air-int-arg-slot w7 6) (list 'extra 0 'fp))
-                  (fx= (xa-be-x64-fr-tier2-out-bytes fr26) 0) (fx= (vec-len frs) 29) (fx= (vec-ref frs 27) 0)
+                  (fx= (xa-be-x64-fr-tier2-out-bytes fr26) 0) (fx= (vec-len frs) 30) (fx= (vec-ref frs 27) 0)
                   (fx= (xa-be-a64-fr-tier2-out-bytes fr26) 0)
+                  (fx= (vec-ref (xa-air-ra-target-win64) 28) 6) (fx= (vec-len (xa-air-ra-target-x64)) 28)
+                  (fx= (vec-ref (xa-air-ra-target-x64-for-nhr (xa-air-ra-target-win64)) 28) 6)
+                  (equal (vec-ref (xa-air-ra-target-win64) 5) (vec-ref (xa-air-ra-target-x64) 5))
+                  (fx= (xa-air-int-fp-arg-count (xa-air-ra-target-win64)) 6) (fx= (xa-air-int-fp-arg-count (xa-air-ra-target-x64)) 8)
+                  (fx= (xa-be-x64-fr-fp-args fr26) 8) (fx= (xa-be-x64-fr-fp-args frs) 8) (fx= (xa-be-x64-fr-fp-args frw) 6)
+                  (fx= (xa-be-x64-fr-fp-args frl) 6) (xa-be-x64-xmm-free-p frs 15) (xa-be-x64-xmm-free-p frw 15)
+                  (not (xa-be-x64-xmm-free-p frl 15)) (not (xa-be-x64-xmm-free-p fr26 15))
+                  (equal (vec-ref frf 28) 5) (xa-be-x64-xmm-free-p frf 5) (not (xa-be-x64-xmm-free-p frf 15)) (not (xa-be-x64-xmm-free-p frw 5))
+                  (fx= (xa-be-x64-fr-fp-args frf) 8) (equal (xa-be-x64-fr-xmm-cands frf) '(5 4 3 2 1 0))
+                  (xa-air-int-win64-p (xa-air-ra-target-win64)) (not (xa-air-int-win64-p (xa-air-ra-target-win64-fs)))
                   (equal (xa-cmod-fp-contract-key (xa-xao-cmod-fp-contract (xa-cmod-new))) "")
                   (equal (xa-nth-safe 11 (xa-xao-cflags-put11 (list 1 2) 0 "fp-contract=fast" nil)) "fp-contract=fast")
                   (equal (xa-xao-abi-desc-emit nil nil t "obj") "obj")

@@ -569,8 +569,8 @@ section plumbing), `--allow-fp-simd`.
     zero-filled. (Multi-return IPC projections remain a deferred follow-up via `let-mv`.)
 - **Required Backend and RA Fixes:**
   - Fix x86-64 `l.sys` RA fixed-uses and clobbers in
-    [`src/air/xa_air_ra.aln`](../../../src/air/xa_air_ra.aln#L897-L935) (lines 897-935) and
-    [`src/air/xa_air_ra.aln`](../../../src/air/xa_air_ra.aln#L1035) (line 1035) to reserve and clobber
+    [`src/air/xa_air_ra.aln`](../../../src/air/xa_air_ra.aln#L910-L948) (lines 910-948) and
+    [`src/air/xa_air_ra.aln`](../../../src/air/xa_air_ra.aln#L1048) (line 1048) to reserve and clobber
     `rax, rdi, rsi, rdx, r10, r8, r9, rcx, r11`.
   - Keep Linux AArch64 `l.sys` RA clobbers at `x0..x5, x8` in
     [`src/be/a64/xa_be_a64_abi.aln`](../../../src/be/a64/xa_be_a64_abi.aln#L1224-L1227) (lines 1224-1227) (matching the Linux

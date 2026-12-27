@@ -1192,6 +1192,55 @@
          (s3 (if reuse-dx s2 (->> s2 (xa-be-x64-emit (list 152 dx t1)) (xa-be-x64-emit-xmm-tmp-rest fr t1 5 tmp1)))))
     (xa-be-x64-emit-xmm-tmp-rest fr t0 5 tmp0 s3)))
 
+;; Baseline SSE2 2-wide `i64` multiply (mod 2^64): dx = ax * bx as `lo*lo + ((hi*lo + lo*hi) << 32)`, never through memory.
+;; Works in `dx` when it aliases neither input, so only `xmm15` (free scratch) is needed; else in a register the
+;; function never uses, because saving a live one would chain consecutive multiplies through its stack slot.
+(def xa-be-x64-v-fast-i64-mul16 (dx ax bx fr st)
+  (let* ((reuse-dx (and (not (fx= dx ax)) (not (fx= dx bx))))
+         (t0 (xa-be-x64-pick-xmm-temp fr (list dx ax bx)))
+         (used (if (xa-be-x64-xmm-free-p fr 15) (xa-be-x64-fr-used-xmms fr) 65535))
+         (idle (if reuse-dx dx (xa-be-x64-sdot-pick '(14 13 12 11 10 9 8 7 6 5 4 3 2 1 0) (list dx ax bx t0) used)))
+         (keep (or reuse-dx (fx= (fxand used (fxshl 1 idle)) 0)))
+         (t1 (if keep idle (xa-be-x64-pick-xmm-temp fr (list dx ax bx t0))))
+         (tmp0 (xa-be-x64-fr-tmp0 fr)) (tmp1 (xa-be-x64-fr-tmp1 fr))
+         (s0 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp0 t0 st))
+         (s1 (if keep s0 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp1 t1 s0)))
+         (s2 (xa-be-x64-emit-seq
+               (list (list 155 t0 ax 177) (list 205 t0 bx) (list 155 t1 bx 177) (list 205 t1 ax) (list 192 t0 t1)
+                     (list 155 t0 t0 8) (list 168 t1 t1) (list 206 t1 t0)
+                     (list 152 t0 ax) (list 205 t0 bx) (list 192 t1 t0)) s1))
+         (s3 (if reuse-dx s2 (xa-be-x64-emit (list 152 dx t1) s2)))
+         (s4 (if keep s3 (xa-be-x64-emit-xmm-tmp-rest fr t1 5 tmp1 s3))))
+    (xa-be-x64-emit-xmm-tmp-rest fr t0 5 tmp0 s4)))
+
+;; Baseline SSE2 `v.shr`/`v.shl`/`v.sar` of `(vec i64 2)` or `(vec i32 4)` by constant `k` (1 .. lane bits - 1): each
+;; 64-bit half shifts in `r11`, never through memory, where two 8-byte stores would stall the next 16-byte load.
+;; An `i32` shift then masks off the bits of its neighbor lane, and an `i32` `v.sar` extends the sign. A logical `i64`
+;; shift by 32 interleaves dwords with zero, and a left shift by 1 adds the value to itself.
+(def xa-be-x64-v-fast-shift16 (opstr i64-p (k i64) dx ax fr st)
+  (let* ((t0 (xa-be-x64-pick-xmm-temp fr (list dx ax))) (tmp3 (xa-be-x64-fr-tmp3 fr))
+         (lo (if (fx= dx ax) t0 dx)) (hi (if (fx= dx ax) dx t0))
+         (shl-p (equal opstr "v.shl")) (sar-p (equal opstr "v.sar"))
+         (sh (list (cond (shl-p 34) ((and sar-p i64-p) 36) (t 35)) 11 k))
+         (splat (list (list 79 t0 11) (list 155 t0 t0 0)))
+         (s0 (xa-be-x64-emit-xmm-tmp-save fr 5 tmp3 t0 st))
+         (s2 (xa-be-x64-emit-seq
+               (cond
+                 ((and i64-p shl-p (fx= k 32)) (list (list 155 t0 ax 8) (list 168 dx dx) (list 206 dx t0)))
+                 ((and i64-p (not sar-p) (fx= k 32)) (list (list 155 dx ax 13) (list 168 t0 t0) (list 206 dx t0)))
+                 ((and i64-p shl-p (fx= k 1)) (if (fx= dx ax) (list (list 192 dx dx)) (list (list 152 dx ax) (list 192 dx dx))))
+                 (t (append (list (list 80 11 ax) sh (list 79 lo 11) (list 155 hi ax 238) (list 80 11 hi) sh (list 79 hi 11)
+                                  (list 85 lo hi))
+                      (if (fx= dx lo) nil (list (list 152 dx lo))))))
+               s0))
+         (s3 (if i64-p s2
+               (->> s2 (xa-be-x64-emit (list 4 11 (if shl-p (fx- 4294967296 (fxshl 1 k)) (fxshr 4294967295 k))))
+                 (xa-be-x64-emit-seq splat) (xa-be-x64-emit (list 195 dx t0)))))
+         (s4 (if (or i64-p (not sar-p)) s3
+               (->> s3 (xa-be-x64-emit (list 4 11 (fxshl 1 (fx- 31 k)))) (xa-be-x64-emit-seq splat)
+                 (xa-be-x64-emit-seq (list (list 168 dx t0) (list 199 dx t0)))))))
+    (xa-be-x64-emit-xmm-tmp-rest fr t0 5 tmp3 s4)))
+
 ;; Scalar lane emulation step for `v.min`/`v.max` on integer lanes (`rax`, `r11`) when a vector is spilled, 64-bit or
 ;; narrower than 16 bytes: i8 / i16 / i32 lanes arrive zero-extended, so both are sign-extended first and the compare
 ;; is signed like NEON `smin`/`smax`, wasm `min_s`/`max_s` and alien-air-eval.

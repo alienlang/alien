@@ -255,7 +255,7 @@
 (def xa-be-x64-extra-arg-slot-ok-p (eidx rk)
   (let ((nq (if (eq rk 'simd) 2 1))) (fx<= (fx+ eidx nq) 1024)))
 
-;; Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM), gs:[512..]
+;; Split incoming parameters into register parcopy pairs (6 GPR, 8 XMM or 6 on Win64), gs:[512..]
 ;; overflow loads (skipping dead parameters), and `has-extra-p` so stale gs:[200] is always cleared.
 (def- xa-be-x64-entry-param-split (params gidx fidx eidx loc-map vmap live-m target reg-pairs extras)
   (if (null params)
@@ -280,7 +280,7 @@
       (cond
         (fp-or-simd
          (cond
-           ((xa-air-int-fp-arg-reg-p nil fidx)
+           ((fx< fidx (xa-air-int-fp-arg-count target))
             (xa-be-x64-entry-param-split (cdr params) gidx (fx+ fidx 1) eidx loc-map vmap live-m target
               (if (null loc) reg-pairs (cons (cons loc (nth fidx tfp)) reg-pairs))
               extras))
@@ -302,8 +302,9 @@
              reg-pairs
              (if (null loc) extras (cons (list eidx rk loc) extras)))))))))
 
-;; Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc whenever
-;; any overflow slot exists, even if all overflow parameters are dead.
+;; Load overflow parameters (>6 GPR / >8 XMM, >6 on Win64) from gs:[512..] and clear gs:[200] extra-argc whenever
+;; any overflow slot exists, even if all overflow parameters are dead. The GC scans that area as tagged values, so raw
+;; words may stay there only up to this point, before the first safepoint of the callee.
 (def xa-be-x64-load-extra-params (has-extra-p extras fr st)
   (if (not has-extra-p)
     st

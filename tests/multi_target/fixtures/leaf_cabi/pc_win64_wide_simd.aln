@@ -1,0 +1,165 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_wide_simd.aln
+;;; Loops that need more than six vector registers, or a vector multiply or shift, and calls with seven to nine floats.
+;;; win64_wide_simd_test.aln builds them for Linux and Win64 and compares the output; for Win64 it also appends pc_win64_checked_call.aln and an entry
+;;; point that calls the kernels from machine code.
+;;; Usage: <program> -- sums | time
+;;; `sums` prints one hash per kernel. `time` prints the best time of a Count-Min batch and a Bloom batch.
+
+(import crypto :as c)
+(import query.sketch :as sk)
+(import result :as res)
+(import internal_util :only (u64->fx))
+
+(def- ok ((r (res/Result i64-vec str))) -> i64-vec (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Odd multiples of a 64-bit constant, so that every bit position varies.
+(def- fill ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx>= i n) v (fill (i64-vec-set v i (u64->i64 (u64* (u64 (fx+ i 1)) 14313749767032793493))) (fx+ i 1) n)))
+(def- words () -> i64-vec (fill (i64-vec-make 71 0) 0 71))
+
+;; Hash of the elements from i.
+(def- hash ((v i64-vec) (i i64) (a i64)) -> i64
+  (if (fx>= i (i64-vec-len v)) a
+    (hash v (fx+ i 1) (u64->fx (u64-shr (u64* (u64-xor (u64 a) (u64 (i64-vec-ref v i))) 14313749767032793493) 5)))))
+
+;; Define a loop that stores `body`, an expression in x, for each element x of v, and a function that hashes the result.
+(defmacro word-loop! (name run body)
+  `(progn
+     (def- ,name ((d !i64-vec) (v &i64-vec) (i i64) (n i64)) -> !i64-vec
+       (if (fx>= i n) d (let ((x (i64-vec-ref v i))) (,name (i64-vec-set d i (u64->i64 ,body)) v (fx+ i 1) n))))
+     (def- ,run () -> i64 (hash (,name (i64-vec-make 71 0) (words) 0 71) 0 1))))
+
+;; Shifts at the edges of a lane and of its 32-bit halves, alone and mixed with multiplies.
+(word-loop! shl1 r-shl1 (u64-shl x 1))
+(word-loop! shl7 r-shl7 (u64-shl x 7))
+(word-loop! shl32 r-shl32 (u64-shl x 32))
+(word-loop! shl63 r-shl63 (u64-shl x 63))
+(word-loop! shr1 r-shr1 (u64-shr x 1))
+(word-loop! shr31 r-shr31 (u64-shr x 31))
+(word-loop! shr32 r-shr32 (u64-shr x 32))
+(word-loop! shr63 r-shr63 (u64-shr x 63))
+(word-loop! sar1 r-sar1 (u64-sar x 1))
+(word-loop! sar32 r-sar32 (u64-sar x 32))
+(word-loop! sar33 r-sar33 (u64-sar x 33))
+(word-loop! sar63 r-sar63 (u64-sar x 63))
+(word-loop! square r-square (u64* x x))
+(word-loop! mix r-mix (u64* (u64-xor x (u64-shr x 27)) (u64+ (u64-shl x 32) 10723151780598845931)))
+
+(def- shifts () -> i64
+  (hash (i64-vec-from-list (list (r-shl1) (r-shl7) (r-shl32) (r-shl63) (r-shr1) (r-shr31) (r-shr32) (r-shr63)
+                                 (r-sar1) (r-sar32) (r-sar33) (r-sar63) (r-square) (r-mix))) 0 1))
+
+;; Shift the 32-bit lanes of v both ways.
+(def- shift32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (let ((x (i32-vec-ref v i)))
+      (shift32 (put v i (fxand (fx+ (fxshr (fxand x 1073741823) 3) (fxshl (fxand x 1023) 5)) 1073741823)) (fx+ i 1) n))))
+(def- fill32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v (fill32 (put v i (fxand (fx* i 2654435) 1073741823)) (fx+ i 1) n)))
+(def- hash32 ((v i32-vec) (i i64) (a i64)) -> i64
+  (if (fx>= i (i32-vec-len v)) a (hash32 v (fx+ i 1) (fxand (fx+ (fx* a 31) (i32-vec-ref v i)) 1099511627775))))
+
+;; Define a loop that stores `body`, an expression in x, for each element x of v.
+(defmacro lane-loop! (name body)
+  `(def- ,name ((d !i32-vec) (v &i32-vec) (i i64) (n i64)) -> !i32-vec
+     (if (fx>= i n) d (let ((x (i32-vec-ref v i))) (,name (put d i ,body) v (fx+ i 1) n)))))
+
+;; Shifts of signed 32-bit lanes, by 1 and into or out of the sign bit. The four-lane form of sar-1 shifts the sign in with v.shr,
+;; so a lane that keeps a bit of its neighbor shows.
+(lane-loop! sar-1 (fxshr x 1))
+(lane-loop! sar-31 (fxshr x 31))
+(lane-loop! shl-1 (fxshl (fx- (fxand x 1023) 512) 1))
+(lane-loop! shl-22 (fxshl (fx- (fxand x 1023) 512) 22))
+(lane-loop! sign-bit (u64->fx (u64-shr (u64 x) 63)))
+
+;; Every bit pattern of both signs, with the least and the greatest value.
+(def- signed32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (cond
+    ((fx>= i n) v)
+    ((fx= i 3) (signed32 (put v i -2147483648) (fx+ i 1) n))
+    ((fx= i 6) (signed32 (put v i 2147483647) (fx+ i 1) n))
+    ((fx= i 9) (signed32 (put v i -1) (fx+ i 1) n))
+    (t (signed32 (put v i (fx- (fxand (fx* i 2654435761) 4294967295) 2147483648)) (fx+ i 1) n))))
+(def- signed-shifts () -> i64
+  (let ((v (signed32 (i32-vec-make 71 0) 0 71)))
+    (hash (i64-vec-from-list
+            (list (hash32 (sar-1 (i32-vec-make 71 0) v 0 71) 0 1) (hash32 (sar-31 (i32-vec-make 71 0) v 0 71) 0 1)
+                  (hash32 (shl-1 (i32-vec-make 71 0) v 0 71) 0 1) (hash32 (shl-22 (i32-vec-make 71 0) v 0 71) 0 1)
+                  (hash32 (sign-bit (i32-vec-make 71 0) v 0 71) 0 1))) 0 1)))
+
+;; Four squares that stay live while products of them overwrite one factor, the other, or both.
+(word-loop! products r-products
+  (let* ((a (u64-xor x 14313749767032793493)) (b (u64-xor x 7046029254386353131)) (c (u64-xor x 14029467366897019727)) (e (u64-xor x 9650029242287828579))
+         (p (u64* a a)) (q (u64* b b)) (r (u64* c c)) (s (u64* e e)))
+    (u64* (u64-xor (u64* (u64-xor (u64* (u64-xor p s) s) r) r) q) q)))
+
+;; A polynomial whose 13 coefficients, x and sum take every vector register of the allocator.
+(def- poly ((d !f64-vec) (v &f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) d
+    (let* ((x (f64-vec-ref v i))
+           (hi (f64+ -7.25 (f64* x (f64+ 0.375 (f64* x (f64+ 2.25 (f64* x (f64+ -1.125 (f64* x (f64+ 0.5 (f64* x -3.5)))))))))))
+           (p (f64+ 1.5 (f64* x (f64+ -0.25 (f64* x (f64+ 0.75 (f64* x (f64+ 3.125 (f64* x (f64+ -2.5
+                (f64* x (f64+ 0.0625 (f64* x (f64+ 5.5 (f64* x hi))))))))))))))))
+      (poly (f64-vec-set d i p) v (fx+ i 1) n))))
+(def- ramp ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v (ramp (f64-vec-set v i (f64/ (f64 (fx- i 35)) 16.0)) (fx+ i 1) n)))
+
+(def- key ((v !i64-vec) (i i64) (n i64)) -> !i64-vec (if (fx>= i n) v (key (i64-vec-set v i (fx* i 977)) (fx+ i 1) n)))
+(def- cms ((ks i64-vec)) -> i64-vec (ok (sk/cms-add-batch (ok (sk/cms-new 0.01 0.05 2026)) ks)))
+(def- bloom ((ks i64-vec)) -> i64-vec (ok (sk/bloom-add-batch (ok (sk/bloom-new 3000 0.01 2026)) ks)))
+
+(def- hash64 ((v f64-vec) (i i64) (a i64)) -> i64
+  (if (fx>= i (f64-vec-len v)) a
+    (hash64 v (fx+ i 1) (u64->fx (u64-shr (u64* (u64-xor (u64 a) (u64 (f64->bits (f64-vec-ref v i)))) 14313749767032793493) 5)))))
+
+;; Seven floats, the first number that does not fit the registers of Win64: in calls that recurse, return two floats, and
+;; in tail calls between two functions.
+(def- seven ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64)) -> f64
+  (if (fx= n 0) (f64+ a (f64* 3.0 (f64+ b (f64* 3.0 (f64+ c (f64* 3.0 (f64+ d (f64* 3.0 (f64+ e (f64* 3.0 (f64+ f (f64* 3.0 g))))))))))))
+    (f64+ (seven (fx- n 1) b c d e f g (f64+ a 0.5)) (f64* a 0.125))))
+(def- seven-two ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64)) -> (values f64 f64)
+  (if (fx= n 0) (values (f64- a g) (f64+ (f64* b c) (f64+ (f64* d e) f)))
+    (mv-let ((x f64) (y f64)) (seven-two (fx- n 1) b c d e f g (f64+ a 0.5)) (values (f64+ x g) (f64- y a)))))
+(def- seven-tail ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64)) -> f64
+  (if (fx= n 0) (seven 3 g f e d c b a) (seven-back (fx- n 1) g a b c d e f)))
+(def- seven-back ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64)) -> f64
+  (if (fx= n 0) (f64- a g) (seven-tail (fx- n 1) (f64+ a 1.0) b c d e f g)))
+(def- sevens () -> i64
+  (mv-let ((x f64) (y f64)) (seven-two 9 1.0 2.0 3.0 4.0 5.0 6.0 7.0)
+    (hash64 (f64-vec-from-list (list x y (seven 9 1.0 2.0 3.0 4.0 5.0 6.0 7.0) (seven-tail 9 1.0 2.0 3.0 4.0 5.0 6.0 7.0) (seven-tail 8 1.0 2.0 3.0 4.0 5.0 6.0 7.0))) 0 1)))
+
+;; Nine float parameters that move by one place per call. Win64 passes the first six in registers.
+(def- turn ((n i64) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64) (i f64)) -> f64
+  (if (fx= n 0) (f64+ a (f64* 3.0 (f64+ b (f64* 3.0 (f64+ c (f64* 3.0 (f64+ d (f64* 3.0 (f64+ e (f64* 3.0
+                  (f64+ f (f64* 3.0 (f64+ g (f64* 3.0 (f64+ h (f64* 3.0 i))))))))))))))))
+    (f64+ (turn (fx- n 1) b c d e f g h i (f64+ a 0.5)) (f64* a 0.125))))
+
+;; Result of kernel k, from 0 to 9. None is 0, which a failed callback returns.
+(def kernel ((k i64)) -> i64
+  (cond
+    ((fx= k 0) (hash (cms (key (i64-vec-make 3000 0) 0 3000)) 0 1))
+    ((fx= k 1) (hash (bloom (key (i64-vec-make 3000 0) 0 3000)) 0 1))
+    ((fx= k 2) (hash (ok (sk/hll-add-batch (ok (sk/hll-new 10 2026)) (key (i64-vec-make 3000 0) 0 3000))) 0 1))
+    ((fx= k 3) (shifts))
+    ((fx= k 4) (hash32 (shift32 (fill32 (i32-vec-make 71 0) 0 71) 0 71) 0 1))
+    ((fx= k 7) (signed-shifts))
+    ((fx= k 8) (r-products))
+    ((fx= k 9) (sevens))
+    ((fx= k 6) (hash64 (f64-vec-make 1 (turn 23 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0)) 0 1))
+    (t (hash64 (poly (f64-vec-make 71 0.0) (ramp (f64-vec-make 71 0.0) 0 71) 0 71) 0 1))))
+(def kernel-count () -> i64 10)
+
+(def- show ((k i64)) -> i64 !io
+  (if (fx>= k (kernel-count)) 0 (progn (print (cat "kernel " (str k) " " (str (kernel k)))) (show (fx+ k 1)))))
+
+;; Best time of `left` batches of ks, in nanoseconds.
+(def- best ((which i64) (ks i64-vec) (left i64) (least i64)) -> i64 !io
+  (if (fx= left 0) least
+    (let* ((t0 (sys-time-ns)) (v (if (fx= which 0) (cms ks) (bloom ks))) (ns (fx- (sys-time-ns) t0)))
+      (best which ks (fx- left 1) (if (and (fx> (i64-vec-len v) 0) (fx< ns least)) ns least)))))
+
+(def run-mode ((mode str)) -> i64 !io
+  (if (equal mode "time")
+    (let ((ks (key (i64-vec-make 200000 0) 0 200000)))
+      (progn (print (cat "cms " (str (best 0 ks 7 1000000000000)))) (print (cat "bloom " (str (best 1 ks 7 1000000000000)))) 0))
+    (show 0)))

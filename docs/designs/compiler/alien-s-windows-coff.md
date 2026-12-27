@@ -357,10 +357,10 @@ Win64 MS-ABI natively, so Phase W1 introduces a dedicated precomputed RA target 
   - FP/SIMD (`0xFFC0`): low 128 bits of `xmm6..xmm15`.
   - Control words: `MXCSR` control bits (`bits 6..15`: DAZ, exception masks, rounding mode, FTZ) and x87 control word.
 - **XMM temporary candidate list and frameless vs framed pools:**
-  - Every freestanding Win64 frame sets frame slot 29 (`xa-be-x64-fr-xmm-cands`,
-    [`src/be/x64/xa_be_x64.aln`](../../../src/be/x64/xa_be_x64.aln#L1154-L1161), lines 1154-1161) to the volatile-only
-    list **`'(5 4 3 2 1 0)`** and clears frame slot 28 (`xa-be-x64-xmm-free-p`, line 1204) so lowering temporaries
-    never silently pick non-volatile `xmm14`/`xmm15`.
+  - Every freestanding Win64 frame sets frame slot 30 (`xa-be-x64-fr-xmm-cands`,
+    [`src/be/x64/xa_be_x64.aln`](../../../src/be/x64/xa_be_x64.aln#L1157-L1164), lines 1157-1164) to the volatile-only
+    list **`'(5 4 3 2 1 0)`** and frame slot 28 (`xa-be-x64-xmm-free-p`, line 1208) to `5`, the free scratch `xmm5`, so
+    lowering temporaries never silently pick non-volatile `xmm14`/`xmm15`. Slot 29 holds the FP argument register count.
   - Frameless true leaves (zero calls, zero spills, zero `alloca-fixed`/`local-buf`) allocate strictly from volatile
     GPRs (`rax, rcx, rdx, r8, r9, r10`) and volatile FP/SIMD (`xmm0..xmm5`), preserving all non-volatiles with zero
     prologue/epilogue instructions and zero `.pdata`/`.xdata` entries.
@@ -827,19 +827,20 @@ below before it emits any Win64 `.obj`.
     `(xa-air-ra-target-x64)` at line 1964. It must select `xa-air-ra-target-win64-fs` from the target. The same applies to
     the module loop at line 1953.
   - `xa-air-int-win64-p` in
-    [`src/air/xa_air_lower_dual.aln`](../../../src/air/xa_air_lower_dual.aln#L1100-L1103) (lines 1100-1103) decides
-    "is Win64" by counting at most 6 allocatable FP registers. The new target allocates all 16, so this test would
-    silently classify it as SysV. It must check the target identity. Its users are in the same file (lines 1120, 1204, and
-    1207) and in `src/be/x64/xa_be_x64_leaf.aln` (lines 1367 and 1394).
-  - `xa-air-ra-target-x64-for-nhr` ([`src/air/xa_air_ra.aln`](../../../src/air/xa_air_ra.aln#L650-L657), line 655) uses
-    the same count and needs the same fix.
+    [`src/air/xa_air_lower_dual.aln`](../../../src/air/xa_air_lower_dual.aln#L1100-L1104) (lines 1100-1104) decides
+    "is hosted Win64" by at most 6 FP argument registers. Slot 28 of the register allocator's target descriptor gives that
+    number, as the hosted Win64 target allocates 15 registers too. The freestanding target has its own positional layout,
+    so the test excludes it by identity (`xa-air-ra-tgt-win64-fs-p`). The users of the test are in the same file (lines
+    1123, 1217, and 1220) and in `src/be/x64/xa_be_x64_leaf.aln` (lines 1421 and 1449).
+  - `xa-air-ra-target-x64-for-nhr` ([`src/air/xa_air_ra.aln`](../../../src/air/xa_air_ra.aln#L662-L669), line 667) uses
+    the same number.
   - Line 1802 of `xa_be_x64_api_b.aln` installs the volatile XMM candidate list only for hosted leaf clones. Extend it to
     every freestanding Win64 function.
 
 - **One mechanism for frame addressing: a total `rbp`-to-`rsp` rewrite.**
   - Instruction selection writes spills, locals, and incoming stack arguments as `[rbp + disp]`. This happens in:
     - `xa-be-x64-load-gpr`, `xa-be-x64-store-gpr`, and `xa-be-x64-load-xmm` in
-      [`src/be/x64/xa_be_x64.aln`](../../../src/be/x64/xa_be_x64.aln#L1164-L1201) (lines 1164-1201);
+      [`src/be/x64/xa_be_x64.aln`](../../../src/be/x64/xa_be_x64.aln#L1167-L1204) (lines 1167-1204);
     - `src/be/x64/xa_be_x64_isel_{a,a2,b,c}.aln`, `src/be/x64/xa_be_x64_term.aln`, and `src/be/x64/xa_be_x64_leaf.aln`;
     - `xa-be-x64-emit-bitwise-atomic` in `src/be/x64/xa_be_x64_media_leaf.aln` (lines 2913-2932).
   - Those files keep emitting that **virtual** form. On freestanding Win64 no `push rbp; mov rbp, rsp` is emitted.
@@ -923,8 +924,8 @@ below before it emits any Win64 `.obj`.
     accept `rt_prim_oob` today, and lines 698-700 accept sibling tail calls;
   - accepts op `48` only with the exact two bytes `"\x0f\x0b"`. `xa-fs-x64-op-base-p` (lines 564-569) does not list op `48`
     today, so the inline trap block would be rejected. Raw bytes in general stay forbidden.
-- **XMM temporaries (`src/be/x64/xa_be_x64.aln`, lines 1154-1161 and 1204):** set frame slot 29 to `'(5 4 3 2 1 0)` and
-  slot 28 to `nil` on every freestanding Win64 frame, so `xa-be-x64-pick-xmm-temp` never picks `xmm6..xmm15`.
+- **XMM temporaries (`src/be/x64/xa_be_x64.aln`, lines 1157-1164 and 1208):** set frame slot 30 to `'(5 4 3 2 1 0)` and
+  slot 28 to `5` on every freestanding Win64 frame, so `xa-be-x64-pick-xmm-temp` never picks `xmm6..xmm15`.
 - **Post-RA passes: parameterize or turn off.** Each needs non-volatile GPR mask `61640`, volatile GPR mask `3846`,
   volatile XMM mask `63`, and the virtual frame form. **Any pass not listed here stays disabled on freestanding Win64**
   until it is reviewed and added, so a gap in this list costs speed, not correctness.
@@ -937,7 +938,7 @@ below before it emits any Win64 `.obj`.
     - `src/be/x64/xa_be_x64_opts_a2.aln` (lines 2345 and 2550);
     - `src/be/x64/xa_be_x64_opts_b.aln` (lines 647, 1961, and 1972).
   - `xa-w4rb-try-loop` in `src/be/x64/xa_be_x64_priv.aln` (lines 1116 and 1130-1133) picks from volatile registers only
-    when frame slot 28 is `nil`, so it depends on the XMM temporaries rule above.
+    when frame slot 28 does not name `xmm15`, so it depends on the XMM temporaries rule above.
   - [`src/be/x64/xa_be_x64_api_b.aln`](../../../src/be/x64/xa_be_x64_api_b.aln#L1598-L1610) (lines 1598-1610 and 1820):
     the raw `rbp` frame matcher and the frameless retry.
   - [`src/be/x64/xa_be_x64_opts_b.aln`](../../../src/be/x64/xa_be_x64_opts_b.aln#L2438-L2444) (lines 342-425, 506-587,
@@ -1614,7 +1615,7 @@ cross-build -> Windows native artifact handoff in
     expansion before MIR verification, the `xa_fs_chkstk` fallback when `L_inline > 255`, and tests at `255` and `256` B.
 - **R2: Silent `XMM6..15` or `RDI`/`RSI` corruption via SysV-hardcoded passes or wide SIMD.**
   - *Impact:* corrupts host DAW/Win32 state intermittently under real Windows workloads.
-  - *Mitigation:* `xa-air-ra-target-win64-fs`, frame slot 29 `'(5 4 3 2 1 0)`, complete parameterization / fail-closed
+  - *Mitigation:* `xa-air-ra-target-win64-fs`, frame slot 30 `'(5 4 3 2 1 0)`, complete parameterization / fail-closed
     gating of `xa-fs-s3-scrub-rets` (`3846`) and all `xa_be_x64_{api_b,opts_b,opts_a2,peep_b,p3}` passes (Section 5.8),
     value-identity verifier invariants W1-W2, and native `windows-latest` sentinel + per-PC unwind tests.
 - **R3: MSVC `cl.exe` vs `clang-cl` divergence on generated `--emit-struct-defs` headers.**

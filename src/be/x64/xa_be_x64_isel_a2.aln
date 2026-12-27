@@ -804,8 +804,8 @@
 (def- xa-be-x64-arg-xmm ((i i64)) -> str
   (case i (0 "xmm0") (1 "xmm1") (2 "xmm2") (3 "xmm3") (4 "xmm4") (5 "xmm5") (6 "xmm6") (else "xmm7")))
 
-;; Direct fixed-arg call setup (a0..a5 -> rdi..r9, xmm0..xmm7, overflow -> gs:[512..])
-(def- xa-be-x64-split-call-args (args (gidx i64) (fidx i64) (eidx i64) vmap valtbl loc-map reg-pairs imm-regs extras)
+;; Direct fixed-arg call setup (a0..a5 -> rdi..r9, the first `nfp` floats -> xmm0.., overflow -> gs:[512..])
+(def- xa-be-x64-split-call-args (args (gidx i64) (fidx i64) (eidx i64) (nfp i64) vmap valtbl loc-map reg-pairs imm-regs extras)
   (if (null args)
     (if (fx> eidx 1024)
       (error (cat "x64 call extra-args overflow: max 1024 qwords, got " (str eidx)))
@@ -827,32 +827,32 @@
            (let ((dst-reg (xa-be-x64-arg-gpr gidx)))
              (if (eq tag 'var)
                (let ((loc (get loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op)))))
-                 (xa-be-x64-split-call-args (cdr args) (fx+ gidx 1) fidx eidx vmap valtbl loc-map
+                 (xa-be-x64-split-call-args (cdr args) (fx+ gidx 1) fidx eidx nfp vmap valtbl loc-map
                    (cons (cons dst-reg loc) reg-pairs) imm-regs extras))
-               (xa-be-x64-split-call-args (cdr args) (fx+ gidx 1) fidx eidx vmap valtbl loc-map
+               (xa-be-x64-split-call-args (cdr args) (fx+ gidx 1) fidx eidx nfp vmap valtbl loc-map
                  reg-pairs (cons (cons dst-reg op) imm-regs) extras))))
           ((not (xa-be-x64-extra-arg-slot-ok-p eidx 'gpr))
            (error (cat "x64 call extra-args overflow at slot " (str eidx))))
           (t
-           (xa-be-x64-split-call-args (cdr args) (fx+ gidx 1) fidx (fx+ eidx 1) vmap valtbl loc-map
+           (xa-be-x64-split-call-args (cdr args) (fx+ gidx 1) fidx (fx+ eidx 1) nfp vmap valtbl loc-map
              reg-pairs imm-regs (cons (list eidx 'gpr op) extras))))
         (let ((simd-p (eq rk 'simd)))
           (cond
-            ((xa-air-int-fp-arg-reg-p nil fidx)
+            ((fx< fidx nfp)
              (let ((dst-reg (xa-be-x64-arg-xmm fidx)))
                (if (eq tag 'var)
                  (let* ((loc0 (get loc-map (xa-air-ra-vmap-get vmap (xa-air-v-op-arg1 op))))
                         (loc (if (and simd-p (xa-air-ra-raw-slot-p loc0)) (list 'simd-slot (nth 1 loc0)) loc0)))
-                   (xa-be-x64-split-call-args (cdr args) gidx (fx+ fidx 1) eidx vmap valtbl loc-map
+                   (xa-be-x64-split-call-args (cdr args) gidx (fx+ fidx 1) eidx nfp vmap valtbl loc-map
                      (cons (cons dst-reg loc) reg-pairs) imm-regs extras))
-                 (xa-be-x64-split-call-args (cdr args) gidx (fx+ fidx 1) eidx vmap valtbl loc-map
+                 (xa-be-x64-split-call-args (cdr args) gidx (fx+ fidx 1) eidx nfp vmap valtbl loc-map
                    reg-pairs (cons (cons dst-reg op) imm-regs) extras))))
             ((not (xa-be-x64-extra-arg-slot-ok-p eidx rk))
              (error (cat "x64 call extra-args overflow at slot " (str eidx))))
             (t (xa-be-x64-split-call-args (cdr args) gidx (fx+ fidx 1) (fx+ eidx (if simd-p 2 1))
-                 vmap valtbl loc-map reg-pairs imm-regs (cons (list eidx rk op) extras)))))))))
+                 nfp vmap valtbl loc-map reg-pairs imm-regs (cons (list eidx rk op) extras)))))))))
 
-;; Spill >6 GPR / >8 XMM call arguments into gs:[512..] and publish the qword count in gs:[200].
+;; Spill >6 GPR / >8 XMM (>6 on Win64) call arguments into gs:[512..] and publish the qword count in gs:[200].
 (def xa-be-x64-store-extra-call-args (extras n-qwords loc-map vmap fr data-map st)
   (if (null extras)
     st
@@ -917,10 +917,10 @@
             (xa-be-x64-load-op-xmm op xid loc-map vmap fr data-map st)))))))
 
 ;; Set up all arguments for a fixed-arity direct call: overflow args to gs:[512..],
-;; cycle-free register parcopy into rdi..r9 / xmm0..xmm7, then immediate loads.
+;; cycle-free register parcopy into rdi..r9 / xmm0..xmm7 (xmm5 on Win64), then immediate loads.
 (def xa-be-x64-emit-fixed-args-setup (args extra-pairs valtbl loc-map vmap fr data-map st)
   (if (and (null args) (null extra-pairs)) st
-    (let* ((sp (xa-be-x64-split-call-args args 0 0 0 vmap valtbl loc-map nil nil nil))
+    (let* ((sp (xa-be-x64-split-call-args args 0 0 0 (xa-be-x64-fr-fp-args fr) vmap valtbl loc-map nil nil nil))
            (reg-pairs (xa-append-fast (nth 0 sp) extra-pairs))
            (imm-regs (nth 1 sp))
            (extras (nth 2 sp))
@@ -956,8 +956,8 @@
 ;; Bounds-check multi-value return index >=4 against the 4-qword thread-context mv-roots area (TC 232..263).
 (def xa-be-x64-mv-off-ok-p (idx) (fx< (fx+ 232 (fx* 8 (fx- idx 4))) 264))
 
-;; Verify FP/SIMD return count fits within the 8 XMM return registers (xmm0..xmm7).
-(def xa-be-x64-fp-ret-count-ok-p (n) (fx<= n 8))
+;; Verify FP/SIMD return count `n` fits within the XMM return registers of frame `fr` (xmm0..xmm7, xmm0..xmm5 on Win64).
+(def xa-be-x64-fp-ret-count-ok-p (fr n) (fx<= n (xa-be-x64-fr-fp-args fr)))
 
 ;; Receive multi-value return slots 4..7 from gs:[232..256], clamping missing values to nil via mv-count.
 (def- xa-be-x64-emit-recv-mv-extra-4plus (xlocs lives idx fr st)
@@ -1061,8 +1061,8 @@
            (loc (if (and (eq rk 'simd) (xa-air-ra-raw-slot-p loc0)) (list 'simd-slot (nth 1 loc0)) loc0))
            (tfp '("xmm0" "xmm1" "xmm2" "xmm3" "xmm4" "xmm5" "xmm6" "xmm7")))
       (if fp-or-simd
-        (if (not (xa-be-x64-fp-ret-count-ok-p (fx+ fidx 1)))
-          (error (cat "x64 recv FP overflow: max 8 FP/SIMD return regs, got idx " (str fidx)))
+        (if (not (xa-be-x64-fp-ret-count-ok-p fr (fx+ fidx 1)))
+          (error (cat "x64 recv FP overflow: max " (str (xa-be-x64-fr-fp-args fr)) " FP/SIMD return regs, got idx " (str fidx)))
           (let ((np (if live-p (cons (cons loc (nth fidx tfp)) fp-pairs) fp-pairs)))
             (xa-be-x64-split-recv-dsts (cdr dsts) loc-map vmap fr (fx+ fidx 1) gpr-ra gpr-xl gpr-live np)))
         (xa-be-x64-split-recv-dsts (cdr dsts) loc-map vmap fr fidx
