@@ -56,7 +56,7 @@
 (def- self-test ((idx lc/Index) (xs (list Attack)) (tmp str) (bad i64)) -> i64 (!io !fs !fs-ro !try)
   (if (null xs) bad
     (let* ((x (car xs)) (file (at x 1)) (parts (s/split-str (read-file file) (at x 2))) (copy (sh/path-join tmp "edited.aln")) (_w (sh/write-atomic copy (string-join parts (at x 3)) 420))
-           (es (complaints (put idx file (get (lc/reindex idx copy) copy)) (bu/find-suite (bu/suites) (at x 0)))) (ok (and (fx= (len parts) 2) (s/contains (string-join es "; ") (at x 4)))))
+           (es (complaints (put idx (mp/flat-path file) (get (lc/reindex idx copy) copy)) (bu/find-suite (bu/suites) (at x 0)))) (ok (and (fx= (len parts) 2) (s/contains (string-join es "; ") (at x 4)))))
       (progn (if ok (print (cat "[PASS] noticed: " (at x 4))) (print-err (cat "[FAIL] not noticed: " (at x 4) ": " (string-join es "; "))))
              (self-test idx (cdr xs) tmp (if ok bad (fx+ bad 1)))))))
 
@@ -108,7 +108,7 @@
   (if (not (pairp forms)) (string-join (reverse acc) "\n") (print-forms (cdr forms) (cons (format-sexp (car forms)) acc))))
 ;; Index in which a file has other forms.
 (def- with-forms ((idx lc/Index) (file str) (forms any) (tmp str)) -> lc/Index (!fs !fs-ro !try)
-  (let* ((copy (sh/path-join tmp "broken.aln")) (_w (sh/write-atomic copy (print-forms forms nil) 420))) (put idx file (get (lc/reindex idx copy) copy))))
+  (let* ((copy (sh/path-join tmp "broken.aln")) (_w (sh/write-atomic copy (print-forms forms nil) 420))) (put idx (mp/flat-path file) (get (lc/reindex idx copy) copy))))
 
 ;; Break each call of short in function fn of a file. Returns (edits . unnoticed).
 (def- break-calls ((idx lc/Index) (su bu/Suite) (tmp str) (file str) (fn str) (short str) (k i64) (how i64) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !try)
