@@ -498,6 +498,65 @@
       (check (equal missing (res/Err (cat "git: object not found: " hex))) "loose object missing error")
       (check (equal directory (res/Err (cat "git: not a regular file: " path))) "loose object directory error"))))
 
+;; Open the repository at dir with default limits, raising on failure.
+(def- open-or-die ((dir str)) -> gfs/GitFsRepo (!fs-ro !try)
+  (match (gfs/git-open-repo dir) ((res/Ok r) r) ((res/Err m) (error (cat dir " open: " m)))))
+
+;; Return OID lines for a walk result, or its error text so a mismatch report shows the cause.
+(def- oids-or-err ((r (res/Result (list str) str))) -> str
+  (match r ((res/Ok xs) (fmt-oids xs)) ((res/Err m) m)))
+
+;; Write file f.txt with body, then commit everything in dir at timestamp ts.
+(def- commit-file ((git-bin str) (dir str) (body str) (ts str)) -> str (!io !fs !exec)
+  (let* ((_w (write-file (sh/path-join dir "f.txt") body))
+         (_a (git-cmd git-bin dir (list "add" ".") ts "")))
+    (git-cmd git-bin dir (list "commit" "-q" "-m" body) ts "")))
+
+;; A shallow clone lists boundary commits in <commondir>/shallow; every walk must treat them as roots like git does,
+;; while reading the commit object itself still returns its unmodified bytes.
+(def- test-shallow-clone ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((up (sh/path-join td "sh_up"))
+         (cl (sh/path-join td "sh_clone"))
+         (wt (sh/path-join td "sh_wt"))
+         (_mk (sh/mkdir-p up))
+         (_i (git-cmd git-bin up (list "init" "-q" "-b" "main") "1700002000" ""))
+         (_c0 (commit-file git-bin up "0" "1700002000"))
+         (_c1 (commit-file git-bin up "1" "1700002001"))
+         (_b (git-cmd git-bin up (list "checkout" "-q" "-b" "side") "1700002001" ""))
+         (_c2 (commit-file git-bin up "2" "1700002002"))
+         (_b2 (git-cmd git-bin up (list "checkout" "-q" "main") "1700002002" ""))
+         (_c3 (commit-file git-bin up "3" "1700002003"))
+         (_cl (git-cmd git-bin td (list "clone" "-q" "--depth" "2" "--no-single-branch" (cat "file://" up) cl) "1700002004" ""))
+         (_wt (git-cmd git-bin cl (list "worktree" "add" "-q" "--detach" wt "origin/side") "1700002004" ""))
+         (rl (git-cmd git-bin cl (list "rev-list" "main" "origin/side") "1700002004" ""))
+         (tl (git-cmd git-bin cl (list "rev-list" "--topo-order" "main") "1700002004" ""))
+         (mb (git-cmd git-bin cl (list "merge-base" "--all" "main" "origin/side") "1700002004" ""))
+         (wl (git-cmd git-bin wt (list "rev-list" "HEAD") "1700002004" ""))
+         (tips (parse-hex-lines (git-cmd git-bin cl (list "rev-parse" "main" "origin/side") "1700002004" "") 0 82 nil))
+         (m (nth 0 tips))
+         (s (nth 1 tips))
+         (base (nth 0 (parse-hex-lines mb 0 (len mb) nil)))
+         (base-raw (git-cmd git-bin cl (list "cat-file" "commit" (obj/oid-to-hex base)) "1700002004" ""))
+         (repo (open-or-die cl))
+         (r-rl (oids-or-err (gfs/git-fs-rev-list repo (list m s))))
+         (r-tl (oids-or-err (gfs/git-fs-rev-list-topo repo (list m))))
+         (r-mb (oids-or-err (gfs/git-fs-merge-base repo m s)))
+         (r-wl (oids-or-err (gfs/git-fs-rev-list (open-or-die wt) (list s))))
+         (_bad (write-file (sh/path-join cl ".git/shallow") "not-an-oid\n"))
+         (r-bad (gfs/git-fs-rev-list repo (list m))))
+    (and
+      (check (fx= (len rl) 123) "shallow fixture has three commits")
+      (check (fx>= (string-find base-raw "\nparent " 0) 0) "shallow boundary commit object names a parent")
+      (check (equal r-rl rl) (cat "shallow rev-list: " r-rl))
+      (check (equal r-tl tl) (cat "shallow rev-list-topo: " r-tl))
+      (check (equal r-mb mb) (cat "shallow merge-base: " r-mb))
+      (check (equal r-wl wl) (cat "shallow linked worktree rev-list: " r-wl))
+      (check (match (gfs/git-fs-is-ancestor? repo m s) ((res/Ok b) (not b)) ((res/Err _) t)) "shallow is-ancestor siblings")
+      (check (match (gfs/git-fs-is-ancestor? repo s m) ((res/Ok b) (not b)) ((res/Err _) t)) "shallow is-ancestor reversed")
+      (check (match (gfs/git-fs-read-object repo base) ((res/Ok o) (equal (obj/gitobject-data o) base-raw)) ((res/Err _) nil))
+             "shallow boundary object bytes unchanged")
+      (check (res/err-p r-bad) "malformed shallow file returns Err"))))
+
 ;; Run all live oracle phases inside temp workspace td: loose, aggressive OFS_DELTA, REF_DELTA, multi-pack,
 ;; index v3, worktree, bare repo, merge-base, ancestor, tree diff, and hardening regressions.
 (def- run-oracle-in ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
@@ -569,8 +628,10 @@
          (_br (git-cmd git-bin td (list "clone" "-q" "--bare" r1 bare1) "1700000350" ""))
          (_p6 (verify-repo-against-git git-bin bare1 "bare-repo" nil))
          ;; Phase H: M2/M3/M4/LOW live hardening regressions
-         (_p7 (run-live-hardening git-bin td)))
-    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7)))
+         (_p7 (run-live-hardening git-bin td))
+         ;; Phase I: shallow clones
+         (_p8 (test-shallow-clone git-bin td)))
+    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7 _p8)))
 
 ;; Entry point locating system `git` (emitting [SKIP] if absent) and running all differential oracle phases.
 (def main () -> str (!io !fs !exec !try)
