@@ -4,7 +4,7 @@
 
 (module kabi_render
   (import str :as s)
-  (export lookup-int header consts macros structs locks objects protos pins struct-index leaf-drift)
+  (export decl-name lookup-int header consts macros structs locks objects protos pins struct-index leaf-drift)
 
   ;; Value of hexadecimal digit byte `c`, or -1.
   (def- hex-digit ((c i64)) -> i64
@@ -59,7 +59,7 @@
     (each-row (lambda ((r str)) -> str (cat r ";\n")) rows nil))
 
   ;; Member (or object) name of a C declaration: the last identifier before any array bounds.
-  (def- decl-name ((d str)) -> str
+  (def decl-name ((d str)) -> str
     (let* ((b (string-find d "[" 0))
            (h (if (fx< b 0) d (sub d 0 b)))
            (ws (s/split-char h " "))

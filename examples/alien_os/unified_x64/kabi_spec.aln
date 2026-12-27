@@ -308,7 +308,9 @@
          "sbscanhdr" "sb_scan+40" "mtobjhdr" "afs_obj+16" "mtfloor" "afs_floor" "mtblobhdr" "afs_blob+16"
          "mtblobhdr.blen" "len" "mtsnaphdr" "afs_snap+24" "mtspacehdr" "afs_space+88" "afsobjhdr" "afs_obj+16"
          "afsfloor" "afs_floor" "afsblobhdr" "afs_blob+16" "afsblobhdr.blen" "len" "afssnaphdr" "afs_snap+24"
-         "afsspacehdr" "afs_space+88"))
+         "afsspacehdr" "afs_space+88" "ucffx" "ufs_fx" "ucfrg" "ufs_rg" "ucfregs" "ufs_regs" "ucfspace" "afs_space"
+         "ucfcorehead" "afs_core+872" "ucfobj" "afs_obj+24" "ucfpubop" "pubop" "ucfprov" "afs_ticket_prov"
+         "ucfreq" "req" "ucffold" "fold" "ucfgrant" "cap_fs_grant_row"))
 
   ;; Size and offset index of every ABI struct, for leaf-layout-drift.
   (def leaf-layout-index () -> (map str str)
