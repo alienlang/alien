@@ -1754,6 +1754,9 @@
          (qs-data (xa-qs-data (at ir 0) (at st1 5) (reverse (at st1 2)) packed ncells mod1))
          (mod2 (xa-be-a64-cmod-set-data mod1 (xa-rev-prepend qs-data (xa-cmod-xcmdata mod1)))))
     (cons mod2 (xa-append-fast (cdr ipr) (xa-be-a64-qs-routines-ir)))))
+;; True when global-def `g` is a 5/6-field symbol tuple, not a string or a dotted `(hidden . name)` / `(cname . lname)` record.
+;; Every unresolved-global scan classifies with this first, so an ordinary dotted record fails `(pairp (cdr g))` before any length work.
+(def xa-be-a64-gdef-sym-tuple-p (g) -> bool (and (pairp g) (pairp (cdr g)) (fx>= (xa-list-len g) 5)))
 ;; Collect label names of `global-defs` entries (string, `(hidden . name)`, `(cname . lname)`, or sym tuple) into a map.
 (def xa-be-a64-gdef-lbl-set (gdefs m)
   (if (null gdefs) m
@@ -1762,7 +1765,7 @@
         (cond
           ((stringp g) (put m g t))
           ((and (pairp g) (eq (car g) 'hidden) (stringp (cdr g))) (put m (cdr g) t))
-          ((and (pairp g) (fx>= (xa-list-len g) 5) (stringp (xa-obj-sym-name g)))
+          ((and (xa-be-a64-gdef-sym-tuple-p g) (stringp (xa-obj-sym-name g)))
            (let ((o (xa-obj-sym-off g))) (put m (if (stringp o) o (xa-obj-sym-name g)) t)))
           ((and (pairp g) (stringp (cdr g))) (put m (cdr g) t))
           (t m))))))
@@ -1981,7 +1984,7 @@
   (cond
     ((pairp gdefs)
      (let ((g (car gdefs)))
-       (if (and (pairp g) (fx>= (xa-list-len g) 5) (numberp (xa-obj-sym-off g)))
+       (if (and (xa-be-a64-gdef-sym-tuple-p g) (numberp (xa-obj-sym-off g)))
          t (xa-be-a64-mc-unsafe-p forms (cdr gdefs)))))
     ((null forms) nil)
     (t (let ((f (car forms)))
@@ -2233,7 +2236,7 @@
            (hid-p (and (pairp g) (eq (car g) 'hidden) (stringp (cdr g))))
            (lname (cond (hid-p (cdr g))
                         ((stringp g) g)
-                        ((and (pairp g) (fx>= (xa-list-len g) 5))
+                        ((xa-be-a64-gdef-sym-tuple-p g)
                          (if (stringp (xa-obj-sym-off g)) (xa-obj-sym-off g) (xa-obj-sym-name g)))
                         ((pairp g) (cdr g))
                         (t nil)))

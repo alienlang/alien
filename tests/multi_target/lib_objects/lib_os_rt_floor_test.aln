@@ -569,6 +569,27 @@
         (chk (and dis-ok (equal leaks "") (equal miss ""))
              (cat "AArch64 -O2 --lib --emit-lib-rt error/unwind-only outlining verified across 43 non-error + 2 error controls (leaks=" leaks " miss=" miss ")"))))))
 
+;; Check one unchanged `--lib <opt> --target <tgt> --emit-lib-rt --out-obj <obj>` invocation and its ELF64 header.
+;; The runtime globals are dotted `(hidden . "rt_...")` records, so this catches a resolver that measures one as a tuple.
+(def- test-emit-lib-rt-case ((wd str) (tgt str) (opt str) (machine i64)) -> i64 (!io !fs !exec)
+  (let* ((obj (cat wd "/lib_rt_" tgt opt ".o"))
+         (r (sh/exec-cmd (list "./build/alien" "--lib" opt "--target" tgt "--emit-lib-rt" "--out-obj" obj) ""))
+         (b (if (fx= (at r 0) 0) (read-file obj) ""))
+         (ok (and (fx= (at r 0) 0) (fx> (len b) 65536) (fx= (byte b 0) 127) (equal (sub b 1 4) "ELF")
+                  (fx= (byte b 4) 2) (fx= (byte b 5) 1) (fx= (byte b 16) 1) (fx= (byte b 17) 0)
+                  (fx= (byte b 18) machine) (fx= (byte b 19) 0))))
+    (chk ok (cat tgt " " opt " --lib --emit-lib-rt emits a relocatable ELF64 runtime (" (str (len b)) " B) "
+                 (if ok "" (at r 2))))))
+
+;; Run the full `--emit-lib-rt` matrix at `-O1`, `-O2`, and `-Os` for AArch64 and x86-64 Linux.
+(def- test-emit-lib-rt-matrix ((wd str)) -> i64 (!io !fs !exec)
+  (fx+ (fx+ (test-emit-lib-rt-case wd "aarch64-linux" "-O1" 183)
+            (fx+ (test-emit-lib-rt-case wd "aarch64-linux" "-O2" 183)
+                 (test-emit-lib-rt-case wd "aarch64-linux" "-Os" 183)))
+       (fx+ (test-emit-lib-rt-case wd "x86-64-linux" "-O1" 62)
+            (fx+ (test-emit-lib-rt-case wd "x86-64-linux" "-O2" 62)
+                 (test-emit-lib-rt-case wd "x86-64-linux" "-Os" 62)))))
+
 ;; Entrypoint executing all Wave S8b `--lib -Os` runtime-floor & dead-literal regression checks.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (print "=== Wave S8b: --lib -Os Dead-Runtime & Literal Floor Regression Suite ===")
@@ -584,7 +605,8 @@
          (f9 (test-cstr-leaf-error-str-parity wd))
          (f10 (test-lib-shake-diet-parity wd))
          (f11 (test-a64-o2-cold-only-outlining wd))
+         (f12 (test-emit-lib-rt-matrix wd))
          (_rm (sh/rm-rf wd))
-         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ (fx+ f7 f8) (fx+ (fx+ f9 f10) f11))))))
+         (tot (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ (fx+ f7 f8) (fx+ (fx+ f9 f10) (fx+ f11 f12)))))))
     (print (cat "=== lib_os_rt_floor_test: FAIL=" (str tot) " ==="))
     (if (fx= tot 0) 0 (error (cat "lib_os_rt_floor_test failed: " (str tot))))))
