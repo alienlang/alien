@@ -27,66 +27,61 @@
     (cast-vec ((xs a)) -> b))
 
   ;; Tail loop widening f32-vec lanes into an affine f64-vec.
-  (def- f32-to-f64-loop ((xs f32-vec) (i i64) (out !f64-vec)) -> f64-vec
+  (def- f32->f64 ((xs f32-vec) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx< i (f32-vec-len xs))
-      (f32-to-f64-loop xs (fx+ i 1) (f64-vec-set out i (f32-vec-ref xs i)))
+      (f32->f64 xs (fx+ i 1) (f64-vec-set out i (f32-vec-ref xs i)))
       out))
 
   ;; Tail loop narrowing f64-vec lanes (nearest binary32) into an affine f32-vec.
-  (def- f64-to-f32-loop ((xs f64-vec) (i i64) (out !f32-vec)) -> f32-vec
+  (def- f64->f32 ((xs f64-vec) (i i64) (out !f32-vec)) -> f32-vec
     (if (fx< i (f64-vec-len xs))
-      (f64-to-f32-loop xs (fx+ i 1) (f32-vec-set out i (f64-vec-ref xs i)))
+      (f64->f32 xs (fx+ i 1) (f32-vec-set out i (f64-vec-ref xs i)))
       out))
 
   ;; Tail loop widening signed i32-vec lanes into an affine i64-vec.
-  (def- i32-to-i64-loop ((xs i32-vec) (i i64) (out !i64-vec)) -> i64-vec
+  (def- i32->i64 ((xs i32-vec) (i i64) (out !i64-vec)) -> i64-vec
     (if (fx< i (i32-vec-len xs))
-      (i32-to-i64-loop xs (fx+ i 1) (i64-vec-set out i (i32-vec-ref xs i)))
+      (i32->i64 xs (fx+ i 1) (i64-vec-set out i (i32-vec-ref xs i)))
       out))
 
   ;; Tail loop narrowing i64-vec lanes into a range-checked affine i32-vec.
-  (def- i64-to-i32-loop ((xs i64-vec) (i i64) (out !i32-vec)) -> i32-vec
+  (def- i64->i32 ((xs i64-vec) (i i64) (out !i32-vec)) -> i32-vec
     (if (fx< i (i64-vec-len xs))
-      (i64-to-i32-loop xs (fx+ i 1) (i32-vec-set out i (i64-vec-ref xs i)))
+      (i64->i32 xs (fx+ i 1) (i32-vec-set out i (i64-vec-ref xs i)))
       out))
 
   ;; Tail loop converting exact i64-vec lanes into an affine f64-vec.
-  (def- i64-to-f64-loop ((xs i64-vec) (i i64) (out !f64-vec)) -> f64-vec
+  (def- i64->f64 ((xs i64-vec) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx< i (i64-vec-len xs))
-      (i64-to-f64-loop xs (fx+ i 1) (f64-vec-set out i (f64 (i64-vec-ref xs i))))
+      (i64->f64 xs (fx+ i 1) (f64-vec-set out i (f64 (i64-vec-ref xs i))))
       out))
 
   (impl (Cast F32Vec F64Vec)
     ;; Widens each f32 lane losslessly to f64.
     (def cast-vec ((xs F32Vec)) -> F64Vec
-      (let* ((raw (f32vec-data xs))
-             ((out !f64-vec) (f64-vec-make (f32-vec-len raw) 0.0)))
-        (make-f64vec (f32-to-f64-loop raw 0 out)))))
+      (let ((raw (f32vec-data xs)))
+        (make-f64vec (f32->f64 raw 0 (f64-vec-make (f32-vec-len raw) 0.0))))))
 
   (impl (Cast F64Vec F32Vec)
     ;; Rounds each f64 lane to IEEE binary32.
     (def cast-vec ((xs F64Vec)) -> F32Vec
-      (let* ((raw (f64vec-data xs))
-             ((out !f32-vec) (f32-vec-make (f64-vec-len raw) 0.0)))
-        (make-f32vec (f64-to-f32-loop raw 0 out)))))
+      (let ((raw (f64vec-data xs)))
+        (make-f32vec (f64->f32 raw 0 (f32-vec-make (f64-vec-len raw) 0.0))))))
 
   (impl (Cast I32Vec I64Vec)
     ;; Widens each signed 32-bit lane losslessly to i64.
     (def cast-vec ((xs I32Vec)) -> I64Vec
-      (let* ((raw (i32vec-data xs))
-             ((out !i64-vec) (i64-vec-make (i32-vec-len raw) 0)))
-        (make-i64vec (i32-to-i64-loop raw 0 out)))))
+      (let ((raw (i32vec-data xs)))
+        (make-i64vec (i32->i64 raw 0 (i64-vec-make (i32-vec-len raw) 0))))))
 
   (impl (Cast I64Vec I32Vec)
     ;; Narrows each i64 lane into signed 32-bit range (raises on out-of-range lanes).
     (def cast-vec ((xs I64Vec)) -> I32Vec
-      (let* ((raw (i64vec-data xs))
-             ((out !i32-vec) (i32-vec-make (i64-vec-len raw) 0)))
-        (make-i32vec (i64-to-i32-loop raw 0 out)))))
+      (let ((raw (i64vec-data xs)))
+        (make-i32vec (i64->i32 raw 0 (i32-vec-make (i64-vec-len raw) 0))))))
 
   (impl (Cast I64Vec F64Vec)
     ;; Converts each exact integer lane to nearest IEEE f64.
     (def cast-vec ((xs I64Vec)) -> F64Vec
-      (let* ((raw (i64vec-data xs))
-             ((out !f64-vec) (f64-vec-make (i64-vec-len raw) 0.0)))
-        (make-f64vec (i64-to-f64-loop raw 0 out))))))
+      (let ((raw (i64vec-data xs)))
+        (make-f64vec (i64->f64 raw 0 (f64-vec-make (i64-vec-len raw) 0.0)))))))

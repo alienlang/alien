@@ -1,20 +1,20 @@
 ;;; lib/ml/init.aln -- Pure deterministic Philox tensor and linear-layer initializers.
 ;;;
-;;; 100% pure (--caps none). Shared leaf module depending only on ml.philox, ml.shape,
+;;; 100% pure (--caps none). Shared leaf module depending only on ml.philox, ml.shape_fast,
 ;;; and ml.tensor so neural and RecSys model modules reuse exact parameter initialization
 ;;; without pulling in Transformer/Mini-GPT code from ml.nn.
 
 (module ml.init
   (import ml.philox :as ph)
-  (import ml.shape :as sh)
+  (import ml.shape_fast :as sh)
   (import ml.tensor :as ten)
   (export fan-in-std init-normal-tensor init-linear)
 
   ;; Converts an f32-vec to a list of f64 values scaled by std in reverse accumulation.
-  (def- scale-f32-vec-loop ((v f32-vec) (i i64) (std f64) (acc (list f64))) -> (list f64)
+  (def- scale-loop ((v f32-vec) (i i64) (std f64) (acc (list f64))) -> (list f64)
     (if (fx< i 0)
       acc
-      (scale-f32-vec-loop v (fx- i 1) std (cons (f64* (f32-vec-ref v i) std) acc))))
+      (scale-loop v (fx- i 1) std (cons (f64* (f32-vec-ref v i) std) acc))))
 
   ;; Computes standard fan-in initialization scale 1 / sqrt(in-dim).
   (def fan-in-std ((in-dim i64)) -> f64
@@ -24,11 +24,11 @@
 
   ;; Initializes an f32 Tensor of the given shape with Philox normal variates scaled by std.
   (def init-normal-tensor ((key (pair i64 i64)) (shape (list i64)) (std f64)) -> ten/Tensor
-    (if (not (sh/shape-valid-p shape))
+    (if (not (sh/fast-shape-valid-p shape))
       (error "init-normal-tensor: invalid shape")
-      (let* ((n (sh/shape-numel shape))
+      (let* ((n (sh/fast-shape-numel shape))
              (v (ph/rng-normal-f32-vec key n))
-             (vals (scale-f32-vec-loop v (fx- n 1) std '())))
+             (vals (scale-loop v (fx- n 1) std '())))
         (ten/tensor-from-f32-list shape vals))))
 
   ;; Initializes a linear layer parameter map with "w" (out-dim, in-dim) and optional "b".
