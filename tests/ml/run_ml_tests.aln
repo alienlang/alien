@@ -675,8 +675,11 @@
   "      (error \"m6 pure probe failed\"))))")
 
 ;; Run the M6 suite: --caps none purity check on cuda_ops plus m6_cuda_cert_test across all modes.
-(def-simple-milestone run-m6 "m6" "cuda_ops"
-  m6-pure-probe-src "M6_PURE_CAPS_NONE_OK" "gpu" "m6_cuda_cert_test" "M6_ALL_TESTS_PASSED")
+(def- run-m6 (repo-dir alien tmp-dir tally) (!io !fs !exec !try)
+  (run-modes-entry repo-dir alien "m6_cuda_cert_test" "tests/ml/gpu/m6_cuda_cert_test.aln" nil
+                   "xa-cli-main" "M6_ALL_TESTS_PASSED" (ml-modes)
+                   (run-pure-probe repo-dir alien tmp-dir "m6" "cuda_ops" (m6-pure-probe-src)
+                                   "M6_PURE_CAPS_NONE_OK" tally)))
 
 ;; Build a pure --caps none probe source importing all 7 pure M7/Track 3 modules.
 (def-pure-probe m7-pure-probe-src
@@ -821,7 +824,7 @@
            (ml "recsys" "m9_recsys_dlrm_test" ok)
            (ml "recsys" "m9b_recsys_prod_test" ok)
            (ml "core/regressions" "m9b_bug_swarm_r5_test" all)
-           (ml "gpu" "m9_cgraph_ptx_audit_test" ok)
+           (ml "gpu" "m9_cgraph_ptx_audit_test" cli ok)
            (ml "gpu" "m9_gpuverify_r12_test" "ALL M9 GPU VERIFIER R12 TESTS PASSED"))
       (run-marker-check repo-dir "m9_cudagraph_r12_test"
         (list alien "-O1" "--lib-dir" "lib" "--file" "tests/ml/gpu/m9_cudagraph_r12_test.aln" "--run" "xa-cli-main")
@@ -2391,15 +2394,17 @@
 ;; parts are CPU-runnable CUDA and runtime suites that their milestone sections also run, each inserted at an old
 ;; cut so no old job changes part-mates: graph RPC with distributed capture at the front, Hopper before the old
 ;; pure_gpu_l jobs, and the CPU runtime selftest before the old pure_gpu_r jobs. Those places put them in cpu_c,
-;; cpu_d and cpu_e respectively, since pure_gpu only spans those shards. The table is data rather than a cond, so
+;; cpu_d and cpu_e respectively, since pure_gpu only spans those shards. The m6 suite joins the first of
+;; those parts in cpu_c, and m9 gets its own part in cpu_e, because the single-letter names leave no room
+;; for two new parts. The table is data rather than a cond, so
 ;; check-part-cuts can see a merge that keeps two entries for one section.
 (def- part-cut-table () -> (list (pair str (list i64)))
   (list (cons "cpu" '(0 23 34 48 58))
-        (cons "pure_gpu" '(0 2 22 26 29 31 37 39 40 43 44 45 47 48 49 50 51 52 53 59 60 62 63 65 67))))
+        (cons "pure_gpu" '(0 3 23 27 30 32 38 40 41 44 45 46 48 49 50 51 52 53 54 55 61 62 64 65 67 69))))
 
 ;; Sections split into parts named <base>_a, <base>_b, ...: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
-  '(("cpu" . 5) ("pure_gpu" . 25) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 5) ("train" . 3)))
+  '(("cpu" . 5) ("pure_gpu" . 26) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 5) ("train" . 3)))
 
 ;; How many rows of table name base.
 (def- count-cut-entries ((table (list (pair str (list i64)))) (base str) (n i64)) -> i64
@@ -2613,6 +2618,7 @@
 (def- run-pure-gpu ((repo-dir str) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
   (let* ((specs
            (ml-pgpu-specs
+             ("CUDA PTX catalog, mock driver parity, faults and collectives (m6_cuda_cert_test)" "gpu" "m6_cuda_cert_test" "M6_ALL_TESTS_PASSED")
              ("CUDA graph lifetimes, launch geometry and daemon RPC on a fake driver (m9_cudagraph_r12_test)" "gpu" "m9_cudagraph_r12_test" passed)
              ("Distributed capture refusal, checkpoints and autograd regressions (m12_bh3_dist_ckpt_ag_test)" "core/regressions" "m12_bh3_dist_ckpt_ag_test" "M12_BH3_ALL_TESTS_PASSED")
              ("Pure-Alien GPU lint gate (m31_pure_aln_gpu_lint_test)" "gpu" "m31_pure_aln_gpu_lint_test" ok)
@@ -2665,6 +2671,7 @@
              ("Jagged attention verb call frames against C reference traces (m18_jagged_frames)" "ffi/cuda_leaves" "m18_jagged_frames_fs_test" ok)
              ("Wave 8B CUDA Core freestanding Typed Alien-S leaves (m18_w8b_cuda_core_fs_test)" "runtime_leaves" "m18_w8b_cuda_core_fs_test" ok)
              ("Wave 8A freestanding Typed Alien-S cuBLAS/cuBLASLt/FP8/FP4 leaves (m18_w8a_cublas_fs_test)" "runtime_leaves" "m18_w8a_cublas_fs_test" ok)
+             ("CUDA Graph capture, PTX audit and strided-copy bounds (m9_cgraph_ptx_audit_test)" "gpu" "m9_cgraph_ptx_audit_test" ok)
              ("Wave 8C Distributed Suite freestanding Typed Alien-S leaves (m18_w8c_dist_suite_fs_test)" "runtime_leaves" "m18_w8c_dist_suite_fs_test" ok)
              ("SHM DMA driver-call and reducer programs: golden traces and planted faults (m18_bd2)" "runtime_leaves" "m18_bd2_dma_ops_fs_test" ok)
              ("Wave 9D dist+LLM freestanding Typed Alien-S leaves (m18_w9d_dist_llm_fs_test)" "ffi/cuda_leaves" "m18_w9d_dist_llm_fs_test" ok)
