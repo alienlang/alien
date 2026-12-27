@@ -7,8 +7,14 @@
 ;;; (2) Live /proc/self/mem scan verifying 0 residual key bytes in the native SecretSlot slab after
 ;;;     immediate wipe (DEK_atrest, PRK_atrest, K_sync, K_log) and after seal-keyring-wipe! (role PRKs).
 ;;; (2b) With a full SecretSlot table, every way to open a key ring raises and leaves no derived key and no input key.
+;;; (2c) Sealing a frame, a sync message and a log header through the C interface functions raises while the object key is
+;;;     derived, and sealing a frame also while its output is written: the error text is the one that was raised, the four
+;;;     slots of the ring are free again, the handle is dead, and a new ring works. The failed write is also tested with a log
+;;;     header, whose operation returns an updated ring. 70 failures in a row use up no handle.
+;;;     A handle that another call holds is refused and its ring stays. A full handle table answers FULL and takes no slot.
 ;;; (3) Compilation and live execution of both profile_seal.aln (Wasm32) and profile_seal_native.aln (native .o),
 ;;;     asserting adm_seal_version==1, adm_seal_suite==1, adm_seal_self_test==0, and magic/manifest detectors.
+;;; The argument --no-memory-scan leaves out (2) and runs everything else.
 
 (import result :as res)
 (import sh :as sh)
@@ -802,8 +808,140 @@
     (print "  [failing steps] each slot is given back exactly once, no slot of others, input keys wiped every time")
     t))
 
+;; Request for one log frame of n payload bytes at offset 100 with LSN 11, in foreign memory.
+(def- frame-req ((n i64)) -> int !ffi
+  (let ((raw (cat (bytes-u64 2) (seq-bytes 33 24) (bytes-u64 100) (bytes-u64 11) (bytes-u32 1) (seq-bytes 1 n))))
+    (write-raw (ffi-alloc-buf (len raw)) raw 0)))
+
+;; Open a native ring on backend be with both keys through the C interface.
+(def- open-r1 ((be sl/SealBackend)) -> i64 !ffi
+  (sf/r1-seal-keyring-open be (write-raw (ffi-alloc-buf 32) (seq-bytes 16 32) 0) 32
+                           (write-raw (ffi-alloc-buf 32) (seq-bytes 50 32) 0) 32 42
+                           (write-raw (ffi-alloc-buf 32) (seq-bytes 90 32) 0) 32))
+
+;; Seal a 64-byte frame on h.
+(def- seal-frame-64 ((h int) (dst int) (cap int)) -> i64 !ffi
+  (sf/r1-seal-log-frame-seal h (frame-req 64) 116 dst cap))
+
+;; Require h to be dead: use and close answer BAD_HANDLE.
+(def- chk-dead ((h int) (who str)) -> bool !ffi
+  (chk (and (fx= (seal-frame-64 h (ffi-alloc-buf 256) 256) (sf/SEAL-FFI-ERR-BAD-HANDLE))
+            (fx= (sf/r1-seal-keyring-close h) (sf/SEAL-FFI-ERR-BAD-HANDLE)))
+       (cat who ": the handle must be dead")))
+
+;; Require a new ring to open, to seal a frame and open it again, and to close.
+(def- chk-new-ring ((who str)) -> bool !ffi
+  (let* ((h (open-r1 (skn/seal-backend-native))) (dst (ffi-alloc-buf 256)) (n (seal-frame-64 h dst 256))
+         (req (cat (bytes-u64 2) (seq-bytes 33 24) (bytes-u64 100) (bytes-u64 11) (zeros 100) (ffi-read-str dst n)))
+         (out (ffi-alloc-buf 256))
+         (m (sf/r1-seal-log-frame-open h (write-raw (ffi-alloc-buf (len req)) req 0) (len req) out 256)))
+    (chk (and (fx= m 88) (equal (ffi-read-str (ffi-ptr-add out 24) 64) (seq-bytes 1 64))) (cat who ": a new ring must work"))
+    (chk (fx= (sf/r1-seal-keyring-close h) 0) (cat who ": a new ring must close"))))
+
+;; Operation k on h, one for each way into the ring: a byte span, a number and a byte span, and a log header.
+(def- op-k ((k i64) (h int) (dst int)) -> i64 !ffi
+  (let ((admc (mk-dummy-admc 1 42)))
+    (case k
+      (0 (seal-frame-64 h dst 256))
+      (1 (sf/r1-seal-sync-seal h 1 (write-raw (ffi-alloc-buf 92) (cat (seq-bytes 33 24) admc) 0) 92 dst 256))
+      (else (sf/r1-seal-log-header-seal h 2 11 (write-raw (ffi-alloc-buf 24) (seq-bytes 33 24) 0) dst 256)))))
+
+;; Operation k raises while it derives its key, whose label starts with label. The open gives back 3 slots and the cleanup
+;; the 4 of the ring, each exactly once.
+(def- chk-op-raises ((who str) (label str) (k i64)) -> bool (!io !try !ffi)
+  (let* ((b (step-begin)) (h (open-r1 (failing-backend "" label)))
+         (r (xa-try (lambda () (op-k k h (ffi-alloc-buf 256))))))
+    (step-end who 7 3 4 b r)
+    (chk (equal (at r 1) "injected derivation failure") (cat who ": the error text must stay the same"))
+    (chk-dead h who)))
+
+;; The write of the output of operation k raises, because dst is no address. The error is the one that such a write raises by
+;; itself.
+(def- chk-write-raises ((who str) (k i64)) -> bool (!io !try !ffi)
+  (let* ((base (free-slot-count)) (h (open-r1 (skn/seal-backend-native))) (bad 36893488147419103232)
+         (w (xa-try (lambda () (ffi-write-bytes bad 104 (zeros 104))))) (r (xa-try (lambda () (op-k k h bad)))))
+    (chk (and (eq (at w 0) 'err) (eq (at r 0) 'err) (equal (at r 1) (at w 1))) (cat who ": the error text must stay the same: " (str (at r 1))))
+    (chk (fx= (free-slot-count) base) (cat who ": loses a slot"))
+    (chk-dead h who)))
+
+;; A handle that another call holds: the same functions refuse it, and its ring stays.
+(def- chk-busy-refused () -> bool (!io !try !ffi)
+  (let* ((h (open-r1 (skn/seal-backend-native))) (base (free-slot-count)) (dst (ffi-alloc-buf 256)) (kr (ffi-handle-take h)))
+    (chk (not (null kr)) "an idle handle can be taken")
+    (chk (fx= (seal-frame-64 h dst 256) (sf/SEAL-FFI-ERR-BAD-HANDLE)) "an operation must refuse a busy handle")
+    (chk (fx= (sf/r1-seal-keyring-close h) (sf/SEAL-FFI-ERR-BAD-HANDLE)) "close must refuse a busy handle")
+    (chk (fx= (free-slot-count) base) "a refused call must not wipe the ring of another call")
+    (ffi-handle-put h kr)
+    (chk (fx= (seal-frame-64 h dst 256) 104) "the ring works after refused calls")
+    (chk (fx= (sf/r1-seal-keyring-close h) 0) "the ring closes after refused calls")
+    (chk (fx= (free-slot-count) (fx+ base 4)) "close gives back the four slots of the ring")))
+
+;; Take every free handle; returns them.
+(def- take-handles ((acc (list i64))) -> (list i64) !ffi
+  (let ((h (int (ffi-handle-new "x")))) (if (fx> h 0) (take-handles (cons h acc)) acc)))
+
+;; Free the handles hs.
+(def- free-handles ((hs (list i64))) -> bool !ffi
+  (if (null hs) t (progn (ffi-handle-free (car hs)) (free-handles (cdr hs)))))
+
+;; Opening a ring while all 62 handles of the thread are taken.
+(def- chk-full-handles () -> bool (!io !try !ffi)
+  (let* ((base (free-slot-count)) (hs (take-handles nil)) (h (open-r1 (skn/seal-backend-native))))
+    (free-handles hs)
+    (chk (fx= (length hs) 62) (cat "62 free handles before, not " (str (length hs))))
+    (chk (fx= h (sf/SEAL-FFI-ERR-FULL)) (cat "a full handle table must answer FULL, not " (str h)))
+    (chk (fx= (free-slot-count) base) "a full handle table loses a slot")))
+
+;; The native backend with a derivation of the log key that fails, and with the plain wipe.
+(def- log-key-fails-backend () -> sl/SealBackend
+  (let ((be (skn/seal-backend-native)))
+    (sl/make-sealbackend (sl/sealbackend-from-bytes be) (sl/sealbackend-hkdf-expand-32 (failing-backend "" "adme-v1-log-key"))
+      (sl/sealbackend-aead-seal be) (sl/sealbackend-aead-open be) (sl/sealbackend-ct-eq be) (sl/sealbackend-wipe! be)
+      (sl/sealbackend-live-p be) (sl/sealbackend-new-ring be))))
+
+;; Let n rings in a row fail, more than there are handles.
+(def- fail-often ((n i64) (be sl/SealBackend)) -> bool (!io !try !ffi)
+  (if (fx<= n 0) t
+    (let* ((h (open-r1 be)) (r (xa-try (lambda () (op-k 0 h (ffi-alloc-buf 256))))))
+      (chk (and (fx> h 0) (eq (at r 0) 'err) (equal (at r 1) "injected derivation failure")) (cat "repeated failure, " (str n) " left"))
+      (chk-dead h "repeated failure")
+      (fail-often (fx- n 1) be))))
+
+;; An error code is not a raise: the ring stays open after a too small buffer, with its salt history.
+(def- chk-code-keeps-ring () -> bool !ffi
+  (let ((h (open-r1 (skn/seal-backend-native))) (salt (write-raw (ffi-alloc-buf 24) (seq-bytes 33 24) 0)) (dst (ffi-alloc-buf 256)))
+    (chk (fx= (sf/r1-seal-log-header-seal h 2 11 salt dst 8) (sf/SEAL-FFI-ERR-SHORT-BUF)) "short buffer answers its code")
+    (chk (fx= (sf/r1-seal-log-header-seal h 2 11 salt dst 256) -5) "the salt of the short call counts as used")
+    (chk (fx= (seal-frame-64 h dst 256) 104) "the ring still works after a code")
+    (chk (fx= (sf/r1-seal-keyring-close h) 0) "the ring still closes after a code")))
+
+;; An operation on an open native ring raises.
+(def- test-op-raises () -> bool (!io !try !ffi)
+  (let ((base (free-slot-count)))
+    (chk-op-raises "frame" "adme-v1-log-key" 0)
+    (chk-op-raises "sync message" "adme-v1-sync-key" 1)
+    (chk-op-raises "log header" "adme-v1-log-key" 2)
+    (chk-write-raises "write" 0)
+    (chk-write-raises "write with an updated ring" 2)
+    (chk-busy-refused)
+    (chk-full-handles)
+    (fail-often 70 (log-key-fails-backend))
+    (chk-code-keeps-ring)
+    (chk-new-ring "after failures")
+    (chk (fx= (free-slot-count) base) "a raising operation loses a slot")
+    (print "  [raising operation] same error text, slots of the ring free, handle dead, 70 in a row, a new ring works")
+    (print "  [handles] a busy handle is refused and keeps its ring, a full handle table answers FULL and takes no slot")
+    t))
+
 ;; Entry point for native SecretSlot parity, slab wipe verification, and seal profile ABI tests.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !ffi)
+  (let ((args (cdr (sys-argv))))
+    (cond ((null args) (run-all t))
+          ((equal args (list "--no-memory-scan")) (run-all nil))
+          (t (error (cat "seal_native_test: unknown arguments " (str args)))))))
+
+;; Run every test, the /proc/self/mem audit only when scan? is set.
+(def- run-all ((scan? bool)) -> i64 (!io !fs !fs-ro !exec !try !ffi)
   (test-boxed-wipe-spares-slots)
   (test-native-wasm-parity)
   (test-native-crypto-regressions)
@@ -813,7 +951,8 @@
   (test-ring-full-table)
   (test-ffi-full-table 0)
   (test-each-step-fails)
-  (test-secret-slot-slab-wipe)
+  (test-op-raises)
+  (if scan? (test-secret-slot-slab-wipe) (print "[SKIP] /proc/self/mem audit: --no-memory-scan"))
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
     (if (null root)
@@ -823,6 +962,7 @@
         (test-wasm-handle-probe root wd)
         (test-native-seal-profile root wd)
         (sh/rm-rf wd))))
-  (print "PASS seal_native_test: native SecretSlot parity, slab wipe audit, and Wasm32+native profile ABIs verified")
+  (print (cat "PASS seal_native_test: native SecretSlot parity, " (if scan? "slab wipe audit, " "")
+              "and Wasm32+native profile ABIs verified"))
   (print 0)
   0)

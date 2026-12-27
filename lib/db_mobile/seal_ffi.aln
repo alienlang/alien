@@ -1,12 +1,13 @@
 ;;; Bounds-checked C-ABI and Wasm32 FFI bridge over ADME v1 (`lib/db_mobile/seal.aln`).
 ;;; Supports both per-thread native R1 handles (SecretSlot) and Wasm32 FFI state slots (Option 6A).
 ;;; Never imported by unsealed profiles (local/core/search/full); opt-in via profile_seal*.aln only.
-;;; Key-boundary note: native `open-keyring-common` reads the 32-byte input DEKs across the C-ABI boundary
-;;; via `ffi-read-str` before importing derived PRKs into non-moving wipeable SecretSlots (the caller wipes
-;;; its own C/Swift/Kotlin buffers; derived PRKs and ephemeral per-object keys live in SecretSlots and are
-;;; wiped on close). Under Wasm32 Option 6A, key wipe is logical inside the Wasm heap and physical key
-;;; erasure requires ending the Worker. The default Worker is shared and outlives a close, so use a dedicated Worker
-;;; (dedicatedWorker: true) or call disposeSharedWorker().
+;;; Key-boundary note: native `open-keyring-native-sslot` copies the two 32-byte input keys from the C-ABI boundary straight
+;;; into non-moving wipeable SecretSlots with `secret-slot-from-ffi`; no key bytes reach the GC heap, and the caller wipes
+;;; its own C/Swift/Kotlin buffers. The input keys are wiped when the ring is made. The role keys of a ring live in
+;;; SecretSlots until the ring is closed, or until an operation on it raises.
+;;; Under Wasm32 Option 6A, `open-keyring-common` reads the input keys with `ffi-read-str`, key wipe is logical inside the
+;;; Wasm heap, and physical key erasure requires ending the Worker. The default Worker is shared and outlives a close, so
+;;; use a dedicated Worker (dedicatedWorker: true) or call disposeSharedWorker().
 (module db_mobile.seal_ffi
   (export
     SEAL-FFI-ERR-BAD-HANDLE SEAL-FFI-ERR-SPAN SEAL-FFI-ERR-RANGE SEAL-FFI-ERR-FULL
@@ -134,27 +135,35 @@
                          (fxor diff (fxxor (ffi-read-u8 (ffi-ptr-add p1 i) 0)
                                            (ffi-read-u8 (ffi-ptr-add p2 i) 0))))))
 
+  ;; Wipe ring kr, which ffi-handle-take took out of h, and free h: later calls answer BAD_HANDLE. Needs no memory.
+  (def- drop-taken-ring! ((h int) (kr sl/SealKeyRing)) -> i64 !ffi
+    (sl/seal-keyring-wipe-keys! kr)
+    (ffi-handle-put h kr)
+    (ffi-handle-free h)
+    0)
+
   ;; Open a native SecretSlot SealKeyRing directly from foreign C-ABI key spans without copying DEK_atrest or
   ;; K_sync onto the GC heap; performs all span/non-zero/separation checks BEFORE allocating any SecretSlot so
-  ;; validation failures never strand a SecretSlot even on a full slab.
+  ;; validation failures never strand a SecretSlot even on a full slab. Returns a handle >= 1 or a negative error. The
+  ;; finished ring goes straight into its handle: an allocation in between could raise and lose the ring.
   (def- open-keyring-native-sslot ((be sl/SealBackend) (did-ptr int) (did-len int) (ar-ptr int) (ar-len int)
-                                   (gid int) (sy-ptr int) (sy-len int)) -> (pair i64 (? sl/SealKeyRing)) !ffi
+                                   (gid int) (sy-ptr int) (sy-len int)) -> i64 !ffi
     (let ((did-r (read-opt-key32 did-ptr did-len))
           (ar-rc (check-opt-key32-span ar-ptr ar-len))
           (sy-rc (check-opt-key32-span sy-ptr sy-len)))
       (cond
-        ((or (not (fixnump gid)) (fx< gid 0)) (cons (SEAL-FFI-ERR-RANGE) nil))
-        ((fx< (car did-r) 0) (cons -6 nil))
-        ((fx< ar-rc 0) (cons ar-rc nil))
-        ((fx< sy-rc 0) (cons sy-rc nil))
-        ((and (fx= ar-rc 0) (fx= sy-rc 0)) (cons -3 nil))
+        ((or (not (fixnump gid)) (fx< gid 0)) (SEAL-FFI-ERR-RANGE))
+        ((fx< (car did-r) 0) -6)
+        ((fx< ar-rc 0) ar-rc)
+        ((fx< sy-rc 0) sy-rc)
+        ((and (fx= ar-rc 0) (fx= sy-rc 0)) -3)
         ((and (fx= ar-rc 32)
               (let ((d (cdr did-r))) (or (null d) (not (fx= (len d) 32)) (not (sl/ct-nonzero-p d)))))
-         (cons -6 nil))
-        ((and (fx= sy-rc 32) (or (fx< gid 1) (fx> gid 1152921504606846975))) (cons -3 nil))
-        ((and (fx= ar-rc 32) (not (ffi-ptr-nonzero32-loop ar-ptr 0 0))) (cons -3 nil))
-        ((and (fx= sy-rc 32) (not (ffi-ptr-nonzero32-loop sy-ptr 0 0))) (cons -3 nil))
-        ((and (fx= ar-rc 32) (fx= sy-rc 32) (ffi-ptr-eq32-loop ar-ptr sy-ptr 0 0)) (cons -2 nil))
+         -6)
+        ((and (fx= sy-rc 32) (or (fx< gid 1) (fx> gid 1152921504606846975))) -3)
+        ((and (fx= ar-rc 32) (not (ffi-ptr-nonzero32-loop ar-ptr 0 0))) -3)
+        ((and (fx= sy-rc 32) (not (ffi-ptr-nonzero32-loop sy-ptr 0 0))) -3)
+        ((and (fx= ar-rc 32) (fx= sy-rc 32) (ffi-ptr-eq32-loop ar-ptr sy-ptr 0 0)) -2)
         (t (let ((ar-sl (if (fx= ar-rc 32) (secret-slot-from-ffi ar-ptr 32) 0)))
              ;; The key ring wipes both input slots. This cleanup is for a sync key that finds the slot table full.
              (unwind-protect
@@ -162,8 +171,10 @@
                      (sy-k (if (fx= sy-rc 32) (sl/make-sealkey (secret-slot-from-ffi sy-ptr 32) no-box-sslot) nil)))
                  (match (sl/seal-keyring-new-from-keys-prechecked be (sl/ADME-SUITE-CHACHA20-POLY1305)
                                                                   (cdr did-r) ar-k gid sy-k)
-                   ((res/Err e) (cons (neg-seal-err e) nil))
-                   ((res/Ok kr) (cons 0 kr))))
+                   ((res/Err e) (neg-seal-err e))
+                   ((res/Ok kr)
+                    (let ((h (ffi-handle-new kr)))
+                      (if (fx> h 0) h (progn (sl/seal-keyring-wipe-keys! kr) (SEAL-FFI-ERR-FULL)))))))
                (secret-slot-wipe! ar-sl)))))))
 
   ;; Open a SealKeyRing using backend be from raw C-ABI key spans (Wasm Option 6A path).
@@ -484,7 +495,13 @@
             (ffi-state-set (make-sealslottable (sealslottable-next-gen tbl) (put slots h kr1)))
             (if (fx< rc 0) rc (write-out-bytes dst cap out)))))))
 
-  ;; Execute fn on native R1 keyring handle h, commit updated ring, and write output bytes into dst[0..cap).
+  ;; Execute fn on native R1 keyring handle h, write output bytes into dst[0..cap), and commit the updated ring. When
+  ;; either of the first two raises, h is still busy: its ring is wiped, h is freed, and the same error goes on.
+  ;; The ring is taken as the first step under the cleanup. When the cleanup cannot be registered, the ring is still in h,
+  ;; which works and closes as before. h is idle until then, so a busy h in the cleanup was taken by this call; a nested
+  ;; call on h finds it busy, answers BAD_HANDLE and registers nothing.
+  ;; Wiping the ring that was taken is enough: the updated ring of an operation differs only in its salt history and always
+  ;; carries the same four keys. An operation that returns a ring with other keys must wipe them itself.
   (def- r1-with-kr ((h int) (dst int) (cap int)
                     (fn-op (fn (sl/SealKeyRing) (pair sl/SealKeyRing (pair i64 str))))) -> i64 !ffi
     (if (not (fixnump h))
@@ -492,15 +509,18 @@
       (let ((vp (ffi-handle-valid-p h)))
         (if (not (fx= vp 1))
           (SEAL-FFI-ERR-BAD-HANDLE)
-          (let ((kr (ffi-handle-take h)))
+          (let ((kr (ffi-handle-get h)))
             (if (null kr)
               (SEAL-FFI-ERR-BAD-HANDLE)
-              (let* ((res0 (funcall fn-op kr))
-                     (kr1 (car res0))
-                     (rc (car (cdr res0)))
-                     (out (cdr (cdr res0))))
-                (ffi-handle-put h kr1)
-                (if (fx< rc 0) rc (write-out-bytes dst cap out)))))))))
+              (unwind-protect
+                (progn
+                  (ffi-handle-take h)
+                  (let* ((res0 (funcall fn-op kr))
+                         (rc (car (cdr res0)))
+                         (n (if (fx< rc 0) rc (write-out-bytes dst cap (cdr (cdr res0))))))
+                    (ffi-handle-put h (car res0))
+                    n))
+                (if (fx= (ffi-handle-valid-p h) 2) (drop-taken-ring! h kr) 0))))))))
 
   ;; Open a Wasm32 keyring handle; returns handle >= 1 or negative error.
   (def wasm-seal-keyring-open ((be sl/SealBackend) (did-ptr int) (did-len int) (ar-ptr int) (ar-len int)
@@ -535,150 +555,143 @@
   ;; returns handle >= 1 or negative error.
   (def r1-seal-keyring-open ((be sl/SealBackend) (did-ptr int) (did-len int) (ar-ptr int) (ar-len int)
                              (gid int) (sy-ptr int) (sy-len int)) -> i64 !ffi
-    (let ((r (open-keyring-native-sslot be did-ptr did-len ar-ptr ar-len gid sy-ptr sy-len)))
-      (if (fx< (car r) 0)
-        (car r)
-        (let ((kr (cdr r)))
-          (if (null kr)
-            (SEAL-FFI-ERR-BAD-HANDLE)
-            (let ((h (ffi-handle-new kr)))
-              (if (fx> h 0) h (progn (sl/seal-keyring-wipe! kr) (SEAL-FFI-ERR-FULL)))))))))
+    (open-keyring-native-sslot be did-ptr did-len ar-ptr ar-len gid sy-ptr sy-len))
 
-  ;; Wipe and close a native R1 keyring handle; returns 0 or negative error.
+  ;; Wipe and close a native R1 keyring handle; returns 0 or negative error. The ring stays in h until its keys are wiped,
+  ;; so h can be closed again if the wipe raises.
   (def r1-seal-keyring-close ((h int)) -> i64 !ffi
     (if (not (fixnump h))
       (SEAL-FFI-ERR-RANGE)
       (let ((vp (ffi-handle-valid-p h)))
         (if (not (fx= vp 1))
           (SEAL-FFI-ERR-BAD-HANDLE)
-          (let ((kr (ffi-handle-take h)))
+          (let ((kr (ffi-handle-get h)))
             (if (null kr)
               (SEAL-FFI-ERR-BAD-HANDLE)
-              (progn
-                (let ((wiped (sl/seal-keyring-wipe! kr)))
-                  (ffi-handle-put h wiped))
-                (ffi-handle-free h)
-                0)))))))
+              (progn (sl/seal-keyring-wipe-keys! kr) (ffi-handle-free h) 0)))))))
 
-  ;; Dispatch a validated byte-span request over a Wasm32 (r1?=nil) or native R1 (r1?=t) keyring handle.
-  (def- dispatch-span ((r1? bool) (h int) (ptr int) (plen int) (min-n i64) (dst int) (cap int)
-                       (fn-op (fn (sl/SealKeyRing str) (pair sl/SealKeyRing (pair i64 str))))) -> i64 !ffi
-    (let ((n (check-span ptr plen min-n (SEAL-MAX-REQ-BYTES))))
-      (if (fx< n 0)
-        n
-        (let ((s (read-span-str ptr n)))
-          (if r1?
-            (r1-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (funcall fn-op kr s)))
-            (wasm-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (funcall fn-op kr s))))))))
+  ;; Dispatch a validated byte-span request over a keyring handle through with-kr, which is wasm-with-kr or r1-with-kr.
+  ;; Each gets a function of its own, so that a --wasm-no-eh module does not contain the `unwind-protect` of r1-with-kr.
+  (defmacro def-dispatch-span (name with-kr)
+    `(def- ,name ((h int) (ptr int) (plen int) (min-n i64) (dst int) (cap int)
+                  (fn-op (fn (sl/SealKeyRing str) (pair sl/SealKeyRing (pair i64 str))))) -> i64 !ffi
+      (let ((n (check-span ptr plen min-n (SEAL-MAX-REQ-BYTES))))
+        (if (fx< n 0)
+          n
+          (let ((s (read-span-str ptr n)))
+            (,with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (funcall fn-op kr s))))))))
+  (def-dispatch-span wasm-span wasm-with-kr)
+  (def-dispatch-span r1-span r1-with-kr)
 
   ;; Dispatch a validated (int-arg + byte-span) request over a Wasm32 or native R1 keyring handle.
-  (def- dispatch-i-span ((r1? bool) (h int) (arg int) (nonneg? bool) (ptr int) (plen int) (min-n i64)
-                         (dst int) (cap int)
-                         (fn-op (fn (sl/SealKeyRing i64 str) (pair sl/SealKeyRing (pair i64 str))))) -> i64 !ffi
-    (let ((n (check-span ptr plen min-n (SEAL-MAX-REQ-BYTES))))
-      (cond
-        ((or (not (fixnump arg)) (and nonneg? (fx< arg 0))) (SEAL-FFI-ERR-RANGE))
-        ((fx< n 0) n)
-        (t (let ((s (read-span-str ptr n)))
-             (if r1?
-               (r1-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (funcall fn-op kr arg s)))
-               (wasm-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (funcall fn-op kr arg s)))))))))
+  (defmacro def-dispatch-i-span (name with-kr)
+    `(def- ,name ((h int) (arg int) (nonneg? bool) (ptr int) (plen int) (min-n i64) (dst int) (cap int)
+                  (fn-op (fn (sl/SealKeyRing i64 str) (pair sl/SealKeyRing (pair i64 str))))) -> i64 !ffi
+      (let ((n (check-span ptr plen min-n (SEAL-MAX-REQ-BYTES))))
+        (cond
+          ((or (not (fixnump arg)) (and nonneg? (fx< arg 0))) (SEAL-FFI-ERR-RANGE))
+          ((fx< n 0) n)
+          (t (let ((s (read-span-str ptr n)))
+               (,with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (funcall fn-op kr arg s)))))))))
+  (def-dispatch-i-span wasm-i-span wasm-with-kr)
+  (def-dispatch-i-span r1-i-span r1-with-kr)
 
   ;; Dispatch log-header sealing over a Wasm32 or native R1 keyring handle.
-  (def- dispatch-lh-seal ((r1? bool) (h int) (log-seq int) (first-lsn int) (salt-ptr int) (dst int) (cap int)) -> i64 !ffi
-    (let ((sn (check-span salt-ptr 24 24 24)))
-      (cond
-        ((or (not (fixnump log-seq)) (not (fixnump first-lsn))) (SEAL-FFI-ERR-RANGE))
-        ((fx< sn 0) sn)
-        (t (let ((salt (ffi-read-str salt-ptr 24)))
-             (if r1?
-               (r1-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (do-log-header-seal kr log-seq first-lsn salt)))
-               (wasm-with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (do-log-header-seal kr log-seq first-lsn salt)))))))))
+  (defmacro def-dispatch-lh-seal (name with-kr)
+    `(def- ,name ((h int) (log-seq int) (first-lsn int) (salt-ptr int) (dst int) (cap int)) -> i64 !ffi
+      (let ((sn (check-span salt-ptr 24 24 24)))
+        (cond
+          ((or (not (fixnump log-seq)) (not (fixnump first-lsn))) (SEAL-FFI-ERR-RANGE))
+          ((fx< sn 0) sn)
+          (t (let ((salt (read-span-str salt-ptr sn)))
+               (,with-kr h dst cap (lambda ((kr sl/SealKeyRing)) (do-log-header-seal kr log-seq first-lsn salt)))))))))
+  (def-dispatch-lh-seal wasm-lh-seal wasm-with-kr)
+  (def-dispatch-lh-seal r1-lh-seal r1-with-kr)
 
   ;; Seal a manifest slot over a Wasm32 keyring handle.
   (def wasm-seal-manifest-seal ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span nil h req-ptr req-len 28 dst cap do-manifest-seal))
+    (wasm-span h req-ptr req-len 28 dst cap do-manifest-seal))
 
   ;; Select and open dual sealed manifest slots over a Wasm32 keyring handle.
   (def wasm-seal-manifest-select-open ((h int) (min-gen int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span nil h min-gen t req-ptr req-len 8 dst cap do-manifest-select-open))
+    (wasm-i-span h min-gen t req-ptr req-len 8 dst cap do-manifest-select-open))
 
   ;; Seal an ADMS segment over a Wasm32 keyring handle.
   (def wasm-seal-segment-seal ((h int) (seg-kind int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span nil h seg-kind nil req-ptr req-len 32 dst cap do-segment-seal))
+    (wasm-i-span h seg-kind nil req-ptr req-len 32 dst cap do-segment-seal))
 
   ;; Open a sealed ADMS segment over a Wasm32 keyring handle.
   (def wasm-seal-segment-open ((h int) (expected-kind int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span nil h expected-kind nil req-ptr req-len 4 dst cap do-segment-open))
+    (wasm-i-span h expected-kind nil req-ptr req-len 4 dst cap do-segment-open))
 
   ;; Seal a 100-byte ADML log header over a Wasm32 keyring handle.
   (def wasm-seal-log-header-seal ((h int) (log-seq int) (first-lsn int) (salt-ptr int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-lh-seal nil h log-seq first-lsn salt-ptr dst cap))
+    (wasm-lh-seal h log-seq first-lsn salt-ptr dst cap))
 
   ;; Open a 100-byte sealed ADML log header over a Wasm32 keyring handle.
   (def wasm-seal-log-header-open ((h int) (raw-ptr int) (raw-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span nil h raw-ptr raw-len 0 dst cap do-log-header-open))
+    (wasm-span h raw-ptr raw-len 0 dst cap do-log-header-open))
 
   ;; Seal one ADML log frame over a Wasm32 keyring handle.
   (def wasm-seal-log-frame-seal ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span nil h req-ptr req-len 52 dst cap do-log-frame-seal))
+    (wasm-span h req-ptr req-len 52 dst cap do-log-frame-seal))
 
   ;; Open one sealed ADML log frame over a Wasm32 keyring handle.
   (def wasm-seal-log-frame-open ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span nil h req-ptr req-len 48 dst cap do-log-frame-open))
+    (wasm-span h req-ptr req-len 48 dst cap do-log-frame-open))
 
   ;; Scan and unseal a complete sealed ADML log file over a Wasm32 keyring handle.
   (def wasm-seal-log-unseal ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span nil h req-ptr req-len 72 dst cap do-log-unseal))
+    (wasm-span h req-ptr req-len 72 dst cap do-log-unseal))
 
   ;; Seal an ADMC sync envelope over a Wasm32 keyring handle.
   (def wasm-seal-sync-seal ((h int) (dir int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span nil h dir nil req-ptr req-len 24 dst cap do-sync-seal))
+    (wasm-i-span h dir nil req-ptr req-len 24 dst cap do-sync-seal))
 
   ;; Open a sealed ADMC sync envelope over a Wasm32 keyring handle.
   (def wasm-seal-sync-open ((h int) (expected-dir int) (env-ptr int) (env-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span nil h expected-dir nil env-ptr env-len 0 dst cap do-sync-open))
+    (wasm-i-span h expected-dir nil env-ptr env-len 0 dst cap do-sync-open))
 
   ;; Seal a manifest slot over a native R1 keyring handle.
   (def r1-seal-manifest-seal ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span t h req-ptr req-len 28 dst cap do-manifest-seal))
+    (r1-span h req-ptr req-len 28 dst cap do-manifest-seal))
 
   ;; Select and open dual sealed manifest slots over a native R1 keyring handle.
   (def r1-seal-manifest-select-open ((h int) (min-gen int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span t h min-gen t req-ptr req-len 8 dst cap do-manifest-select-open))
+    (r1-i-span h min-gen t req-ptr req-len 8 dst cap do-manifest-select-open))
 
   ;; Seal an ADMS segment over a native R1 keyring handle.
   (def r1-seal-segment-seal ((h int) (seg-kind int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span t h seg-kind nil req-ptr req-len 32 dst cap do-segment-seal))
+    (r1-i-span h seg-kind nil req-ptr req-len 32 dst cap do-segment-seal))
 
   ;; Open a sealed ADMS segment over a native R1 keyring handle.
   (def r1-seal-segment-open ((h int) (expected-kind int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span t h expected-kind nil req-ptr req-len 4 dst cap do-segment-open))
+    (r1-i-span h expected-kind nil req-ptr req-len 4 dst cap do-segment-open))
 
   ;; Seal a 100-byte ADML log header over a native R1 keyring handle.
   (def r1-seal-log-header-seal ((h int) (log-seq int) (first-lsn int) (salt-ptr int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-lh-seal t h log-seq first-lsn salt-ptr dst cap))
+    (r1-lh-seal h log-seq first-lsn salt-ptr dst cap))
 
   ;; Open a 100-byte sealed ADML log header over a native R1 keyring handle.
   (def r1-seal-log-header-open ((h int) (raw-ptr int) (raw-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span t h raw-ptr raw-len 0 dst cap do-log-header-open))
+    (r1-span h raw-ptr raw-len 0 dst cap do-log-header-open))
 
   ;; Seal one ADML log frame over a native R1 keyring handle.
   (def r1-seal-log-frame-seal ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span t h req-ptr req-len 52 dst cap do-log-frame-seal))
+    (r1-span h req-ptr req-len 52 dst cap do-log-frame-seal))
 
   ;; Open one sealed ADML log frame over a native R1 keyring handle.
   (def r1-seal-log-frame-open ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span t h req-ptr req-len 48 dst cap do-log-frame-open))
+    (r1-span h req-ptr req-len 48 dst cap do-log-frame-open))
 
   ;; Scan and unseal a complete sealed ADML log file over a native R1 keyring handle.
   (def r1-seal-log-unseal ((h int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-span t h req-ptr req-len 72 dst cap do-log-unseal))
+    (r1-span h req-ptr req-len 72 dst cap do-log-unseal))
 
   ;; Seal an ADMC sync envelope over a native R1 keyring handle.
   (def r1-seal-sync-seal ((h int) (dir int) (req-ptr int) (req-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span t h dir nil req-ptr req-len 24 dst cap do-sync-seal))
+    (r1-i-span h dir nil req-ptr req-len 24 dst cap do-sync-seal))
 
   ;; Open a sealed ADMC sync envelope over a native R1 keyring handle.
   (def r1-seal-sync-open ((h int) (expected-dir int) (env-ptr int) (env-len int) (dst int) (cap int)) -> i64 !ffi
-    (dispatch-i-span t h expected-dir nil env-ptr env-len 0 dst cap do-sync-open)))
+    (r1-i-span h expected-dir nil env-ptr env-len 0 dst cap do-sync-open)))
