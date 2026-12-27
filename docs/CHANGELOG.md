@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **AAudio core policy moved to Typed Alien-S:** Callback plans, chunk and capture routing, telemetry and
+  plain lifecycle state now live in `adsp_aaudio_core_leaf_s.aln`, leaving the C file as the indirect-call
+  and atomics shell that Typed Alien-S still needs. The extra hidden object costs 4,584 bytes on Android
+  arm64 with no undefined symbols or exports, and the C shell is 12 lines smaller. The standalone suite
+  strictly verifies and ELF-audits x86-64 Linux, AArch64 Linux and Android arm64, runs 5,138 differential
+  cases plus the real adapter, and kills 14 leaf and 10 C adapter mutants.
+
 - **Zstandard compression is now a separate module:** `import zstd_compress` provides `compress`, `compress-level`, the
   reusable `CCtx` with its functions, and `zstd-compress-par` with its variants. `zstd` only decodes. Names, arguments and
   output bytes stay the same, so a caller that compresses adds the import and uses its alias. The levels 1 to 19 encoder

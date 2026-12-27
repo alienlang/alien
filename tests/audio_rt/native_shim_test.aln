@@ -293,14 +293,14 @@
           (progn (print-err (cat "[FAIL] compile bridge objects:\n" (at rb 1) (at rb 2) (at ra 1) (at ra 2) (at rt 1) (at rt 2))) nil))))))
 
 ;; Build and run Pure-Alien `native_shim_driver.o` + Typed Alien-S leaves + Pure-Alien bridge + header boundary.
-(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str) (ca-obj str) (cb-obj str) (xtra (list str))
+(def- build-and-run-shim ((clang str) (root str) (tmp str) (ksrc str) (drv-obj str) (leaf-obj str) (shim-obj str) (ca-obj str) (core-obj str) (cb-obj str) (xtra (list str))
                           (tag str) (extra-cc (list str)) (preload str)) -> i64 (!io !fs !fs-ro !exec)
   (if (and (or (equal tag "asan_ubsan") (equal tag "tsan"))
            (not (probe-sanitizer clang tmp tag extra-cc)))
     (progn (print (cat "[SKIP] native_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "shim_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
-           (srcs (list drv-obj leaf-obj shim-obj ca-obj cb-obj (sh/path-join tmp "adsp_aaudio_duplex_leaf_s.o") (at xtra 0)
+           (srcs (list drv-obj leaf-obj shim-obj ca-obj core-obj cb-obj (sh/path-join tmp "adsp_aaudio_duplex_leaf_s.o") (at xtra 0)
                        (if (equal tag "tsan") (at xtra 2) (at xtra 1))
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
@@ -399,7 +399,7 @@
     (progn (print "[SKIP] native_shim_test (swap rack zero-PLT): objdump not found") 0)))
 
 ;; Build and run `native_oboe_test.cc` (C++17 Oboe comparator host parity).
-(def- build-and-run-oboe ((clangxx str) (clang str) (root str) (tmp str) (ksrc str) (leaf-obj str) (shim-obj str) (oboe-obj str)) -> i64 (!io !fs-ro !exec)
+(def- build-and-run-oboe ((clangxx str) (clang str) (root str) (tmp str) (ksrc str) (leaf-obj str) (shim-obj str) (core-obj str) (oboe-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (o-gate (sh/path-join tmp "gate.o"))
          (o-aa (sh/path-join tmp "aa.o"))
@@ -412,7 +412,7 @@
          (r3 (sh/exec-cmd (list clang "-std=c11" "-O2" (cat "-I" inc) "-c" ksrc "-o" o-k) ""))
          (r4 (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                 (sh/path-join root "tests/audio_rt/native_oboe_test.cc")
-                                o-gate leaf-obj shim-obj oboe-obj o-aa o-k "-pthread" "-lm" "-o" bin) "")))
+                                o-gate leaf-obj shim-obj core-obj oboe-obj o-aa o-k "-pthread" "-lm" "-o" bin) "")))
     (cond
       ((or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
        (progn (print-err (cat "[FAIL] oboe_test compile:\n" (at r1 2) (at r2 2) (at r3 2) (at r4 2))) 1))
@@ -499,7 +499,7 @@
 ;; Build libaudio.so with `-shared -fPIC -Wl,-z,defs`, link a C++17 consumer against it with `-Wl,-z,lazy` at -O2,
 ;; and check all three callback shapes under LD_DEBUG=bindings. The trace format is glibc's, so other hosts and
 ;; other C libraries skip the run rather than reporting a pass they never measured.
-(def- check-lazy-elf-prebind ((clangxx str) (clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str) (oboe-obj str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-lazy-elf-prebind ((clangxx str) (clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str) (core-obj str) (oboe-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((ldd (find-tool "ldd"))
          (ver
            (if-some (p ldd)
@@ -516,7 +516,7 @@
              (r-so (sh/exec-cmd (list clang "-std=c11" "-O2" "-shared" "-fPIC" "-Wl,-z,defs" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                       (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                       (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
-                                      leaf-obj shim-obj "-pthread" "-lm" "-o" so)
+                                      leaf-obj shim-obj core-obj "-pthread" "-lm" "-o" so)
                                 ""))
              (r-bin (if (fx= (at r-so 0) 0)
                       (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp) src oboe-obj
@@ -881,6 +881,8 @@
                                    (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s"))
                         (ca-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"
                                                   "adsp_coreaudio_core_leaf_s.o"))
+                        (core-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln"
+                                                    "adsp_aaudio_core_leaf_s.o"))
                         (cb-obj (compile-cb-s-obj root abs-tmp))
                         (xtra (compile-bridge-objs root abs-tmp))
                         (r-aud (if (null shim-obj) 1 (audit-shim-leaf clang abs-tmp shim-obj)))
@@ -888,25 +890,25 @@
                                  (run-ca-absent-cap-regression clang root abs-tmp leaf-obj shim-obj ca-obj)))
                         (r-fp (if (null shim-obj) 1 (run-fp-leaf-parity clang root abs-tmp shim-obj)))
                         (r-leaves (if (null shim-obj) 1 (run-mobile-leaf-unit clang root abs-tmp shim-obj)))
-                        (r-int (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null ca-obj) (null cb-obj) (null xtra)) 1
-                                 (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj ca-obj cb-obj xtra "rt_interpose"
+                        (r-int (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null ca-obj) (null core-obj) (null cb-obj) (null xtra)) 1
+                                 (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj ca-obj core-obj cb-obj xtra "rt_interpose"
                                                      (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so-path
                                                            (cat "-Wl,-rpath," abs-tmp))
                                                      so-path)))
-                        (r-ub (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null ca-obj) (null cb-obj) (null xtra)) 1
-                                (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj ca-obj cb-obj xtra "ubsan_trap"
+                        (r-ub (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null ca-obj) (null core-obj) (null cb-obj) (null xtra)) 1
+                                (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj ca-obj core-obj cb-obj xtra "ubsan_trap"
                                                     (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
                         (r-vg (if (fx= r-ub 0) (run-valgrind (sh/path-join abs-tmp "shim_ubsan_trap")) 1))
-                        (r-asan (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null ca-obj) (null cb-obj) (null xtra)) 1
-                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj ca-obj cb-obj xtra "asan_ubsan"
+                        (r-asan (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null ca-obj) (null core-obj) (null cb-obj) (null xtra)) 1
+                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj ca-obj core-obj cb-obj xtra "asan_ubsan"
                                                       (list "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "")))
-                        (r-tsan (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null ca-obj) (null cb-obj) (null xtra)) 1
-                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj ca-obj cb-obj xtra "tsan"
+                        (r-tsan (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null ca-obj) (null core-obj) (null cb-obj) (null xtra)) 1
+                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj ca-obj core-obj cb-obj xtra "tsan"
                                                       (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer") "")))
                         (r-oboe (if-some (cxx (find-tool "clang++"))
-                                  (if (or (null leaf-obj) (null shim-obj) (null oboe-obj)) 1
-                                    (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath leaf-obj shim-obj oboe-obj)
-                                         (fx+ (check-lazy-elf-prebind cxx clang root abs-tmp leaf-obj shim-obj oboe-obj)
+                                  (if (or (null leaf-obj) (null shim-obj) (null core-obj) (null oboe-obj)) 1
+                                    (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath leaf-obj shim-obj core-obj oboe-obj)
+                                         (fx+ (check-lazy-elf-prebind cxx clang root abs-tmp leaf-obj shim-obj core-obj oboe-obj)
                                               (check-swap-rack-cxx17 cxx root abs-tmp))))
                                   (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
                         (r-sdk (probe-host-sdks root abs-tmp))
