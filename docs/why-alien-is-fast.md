@@ -271,7 +271,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 - **Scorecard & audit scope ([`bench/crypto/results.json`](../bench/crypto/results.json), [`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json), [`crypto-audit-scope.md`](designs/crypto/crypto-audit-scope.md)):**
   - **Core primitives (`13/14` wins vs OpenSSL `3.5.9`):** **1.04x-3.50x** faster with SHA-NI hardware-floor parity on SHA-256 (**1,449** vs `1,451 MB/s`, `1.00x`).
   - **TLS 1.3 SansIO, QUIC 1-RTT & Noise AESGCM (`11/11` wins):** **1.05x-2.32x** faster (`2,876 MB/s` QUIC 1-RTT 1200B `1.12x`, `8,288 MB/s` QUIC 1-RTT 16KiB `1.11x`, `7,315 MB/s` Noise AESGCM `1.05x`, `2,086 ops/s` PQ mTLS `1.81x`; steady-state setup outside timing on both arms, handshake rows pair Alien's production SansIO client against a minimal bench responder vs OpenSSL full `libssl`). The four handshake ratios compare different amounts of work, because OpenSSL runs its full server and Alien a minimal one; a client-only measurement follows. In the TLS record rows OpenSSL copied each record twice in its transport and Alien not at all, which favors Alien; the corrected runner copies once on both sides.
-  - **Protocol suite ([`bench/crypto_proto`](../bench/crypto_proto/), `6/6` wins):** **1.10x-10.70x** faster than C across 4 distinct quiet cores.
+  - **Protocol suite ([`bench/crypto_proto`](../bench/crypto_proto/), `3/3` compared workloads):** **1.10x-1.52x** faster than our own portable C on Argon2id and the Noise handshake across 4 distinct quiet cores. The comparisons with C for the 10 MiB Noise and `age` rows were withdrawn because the C side was our own portable code without hand-written vector instructions, not a library; a corrected measurement follows.
   - Faster than Go 1.27.3 on **12/13** compared workloads (**1.18x-3.97x**) and at SHA-NI hardware-floor parity on SHA-256 (**1,449** vs `1,448 MB/s`, `1.00x`).
   - Verified against 89,245+ OpenSSL / reference-oracle differential checks, **36** Lean 4.36.0 proof files (**1,682** public theorems, including **1,286** in `bench/verify/crypto/`, with `0 sorry` (zero skipped proof steps inside Lean)), and **7/7** live OpenSSL 3.5.9 `libssl` interop cases; built-in cryptography is not externally audited or FIPS 140-3 validated.
 
@@ -1214,13 +1214,13 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     `Active WIP (optimization in progress)`). (AlienOS Wireless **22/22 #1** and Verified Boot & Packages
     **5/5 matched-contract #1** are closed; inlined `bpk` `roots_5` runs **4.48 ns** vs `noinline,noipa` C
     `14.13 ns` / inlined constant-folded C `0.76 ns`.)
-  - **Resolved (wireless cryptography, 8/8 = 100% `#1` vs maximally pre-bound OpenSSL 3.5.9):** In
+  - **Resolved (wireless cryptography, 6/6 faster vs maximally pre-bound OpenSSL 3.5.9):** In
     [`bench/alien_os/results/aliennet_wl_crypto_results.json`](../bench/alien_os/results/aliennet_wl_crypto_results.json)
     ([`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln),
     reproduced via [`bench/alien_os/run_wl_crypto_bench.aln`](../bench/alien_os/run_wl_crypto_bench.aln),
     **64/64** `lib/crypto_wl.aln` + **60/60** `lib/crypto_wl_ecc.aln` dual-ISA `--ct-check-all` PASS,
     **8/8** full SHA-256 byte-exact parity across all 5 interleaved ABBA rounds vs OpenSSL 3.5.9), pure
-    Alien CT wins **8/8 #1**: `AES-128-CMAC` **0.13** vs `0.14 us` (**1.08x**), `AES-128-CCM*` (fused
+    Alien CT is faster on **6/6** vs OpenSSL and on **2/2** (SAE) vs our own code on OpenSSL's big-number functions: `AES-128-CMAC` **0.13** vs `0.14 us` (**1.08x**), `AES-128-CCM*` (fused
     single-expand AES-NI CBC-MAC+CTR32BE + branchless CT output mask) **0.58** vs `0.69 us` (**1.19x**),
     `AES-256-KW` **2.93** vs `9.08 us` (**3.10x**), `HMAC-SHA-384` (pre-bound 128-byte midstate + fused
     inner/outer AVX-512VL) **0.43** vs `0.51 us` (**1.19x**), `P-256 ECDH` (5-bit odd-signed affine + `T_lo`
