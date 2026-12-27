@@ -1,8 +1,9 @@
-;;; lib/web/server.aln -- Unified multi-acceptor SO_REUSEPORT ACR HTTP/1.1 & HTTPS server
+;;; lib/web/server.aln -- Unified multi-acceptor ACR HTTP/1.1 & HTTPS server
 ;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
 ;;; Re-exports the pure RFC 9112/9110 parser and serializer from lib/web/h1.aln alongside
 ;;; coordinated SocketBudget admission, bounded keep-alive response batching, safe HTML sink
-;;; streaming, incomplete-drain close enforcement, and zero-copy sendfile(2) manifest assets.
+;;; streaming, incomplete-drain close enforcement, and sendfile manifest assets. Listeners share a port
+;;; through SO_REUSEPORT where that is safe, and share one listener handle where it is not, as on Windows.
 
 (module web.server
   (export
@@ -68,7 +69,7 @@
   ;; Re-export split (head . body) HTTP/1.1 response serializer from web.h1.
   (def web-serialize-h1-parts ((resp wt/WebResp) (is-head bool) (keep-alive bool)) -> (res/Result (pair str str) str)
     (h1/web-serialize-h1-parts resp is-head keep-alive))
-  ;; Default hardened options (4 SO_REUSEPORT acceptors, 10k keep-alive, 5s header, 30s idle/body, 1 MiB body, empty assets).
+  ;; Default hardened options (4 acceptors, 10k keep-alive, 5s header, 30s idle/body, 1 MiB body, empty assets).
   (def default-web-opts () -> WebServerOpts
     (make-webserveropts 4 10000 5000 30000 30000 (wt/WEB-DEFAULT-BODY-BYTES) (wt/default-socket-budget) (map)))
   ;; Return a copy of opts with an operator-owned static VerifiedAsset manifest map.
@@ -121,14 +122,13 @@
     (if (fx>= i n) acc
       (let ((b (byte s i)))
         (if (and (fx>= b 48) (fx<= b 57)) (parse-dec-at s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) acc))))
-  ;; Compute Unix-epoch wall-clock offset (seconds) relative to monotonic clock from /proc/stat + /proc/uptime.
+  ;; Compute the Unix-epoch wall-clock offset in seconds from the monotonic clock, or 0 when the
+  ;; platform has no wall clock. Reading /proc here left every non-Linux server stamping requests at
+  ;; the epoch; sys-wall-seconds is the portable clock, and one sample at startup is all the
+  ;; per-request path needs.
   (def web-wall-clock-offset-s () -> i64 (!io !fs-ro)
-    (let* ((mono-s (fx/ (net/acr-monotonic-ns) 1000000000))
-           (st (if (null (sys-stat "/proc/stat")) "" (read-file "/proc/stat")))
-           (up (if (null (sys-stat "/proc/uptime")) "" (read-file "/proc/uptime")))
-           (bt-pos (string-find st "btime " 0)))
-      (if (or (fx< bt-pos 0) (fx= (len up) 0)) 0
-        (fx- (fx+ (parse-dec-at st (fx+ bt-pos 6) (len st) 0) (parse-dec-at up 0 (len up) 0)) mono-s))))
+    (let ((wall (sys-wall-seconds)))
+      (if (fx<= wall 0) 0 (fx- wall (fx/ (net/acr-monotonic-ns) 1000000000)))))
   ;; Scan NUL-delimited /proc/self/environ for integer key=value starting at index i (-1 if absent).
   (def- environ-int ((env str) (key str) (i i64)) -> i64
     (let ((p (string-find env key i)))
@@ -153,7 +153,7 @@
   (def- write-err-close ((fd i64) (st i64) (msg str)) -> bool !io
     (if (fx< (len msg) 0) (write-err-close fd st msg)
       (let ((wire (h1/build-err-wire st msg))) (write-all-loop fd wire 0 (len wire) 5000))))
-  ;; Emit a startup-manifest VerifiedAsset over TCP via zero-copy sendfile(2) after validating all headers.
+  ;; Emit a startup-manifest VerifiedAsset over TCP through the runtime sendfile after validating all headers.
   (def- send-asset-h1 ((fd i64) (resp wt/WebResp) (asset wt/VerifiedAsset) (is-head bool) (ka bool) (timeout-ms i64)
                        (h11 bool)) -> bool (!io !fs-ro)
     (let ((r-asset (wt/resp-with-header
@@ -585,20 +585,27 @@
              (let ((cfd (get am from)))
                (shutdown-drain-workers (if (null cfd) am (progn (net/acr-tcp-close cfd) (del am from))) dl-ns)))
             ((:after rem-ms) (close-remaining-fds (map-keys am) am)))))))
+  ;; End one acceptor: close its listener, kill its workers and drain them within one second.
+  (def- acceptor-shutdown ((lfd i64) (am (map (pid sym) i64))) -> bool (!io !actors)
+    (net/acr-tcp-close lfd)
+    (kill-active-workers (map-keys am))
+    (shutdown-drain-workers am (fx+ (__acr_rt_monotonic_ns 0) 1000000000)))
   ;; Acceptor loop enforcing per-acceptor SocketBudget slice (tracked in O(1) active-cnt), crash-safe FD close,
-  ;; and clean worker drain on stop.
+  ;; and clean worker drain on stop. A listener that was closed, or that failed in a way it cannot recover
+  ;; from, ends the loop the same way: its accepts would otherwise answer nil at once, forever.
   (def- (acceptor-loop !e) ((lfd i64) (active-map (map (pid sym) i64)) (active-cnt i64) (cap i64) (wall-off-s i64)
                             (join-max i64) (opts WebServerOpts) (tag str)
                             (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))) -> bool (!io !fs-ro !actors !e)
     (let* ((d1 (drain-downs-cnt active-map active-cnt tag)) (am1 (car d1)) (c1 (cdr d1)))
       (if (recv-match ('stop t) ((:after 0) nil))
-        (progn
-          (net/acr-tcp-close lfd)
-          (kill-active-workers (map-keys am1))
-          (shutdown-drain-workers am1 (fx+ (__acr_rt_monotonic_ns 0) 1000000000)))
+        (acceptor-shutdown lfd am1)
         (let ((cfd (net/acr-tcp-accept-opt lfd 250)))
           (if (null cfd)
-            (acceptor-loop lfd am1 c1 cap wall-off-s join-max opts tag handler)
+            ;; A zero-byte read only borrows the handle: "" while the listener is open, nil once it
+            ;; is closed or terminal, which is how acr_http tells a quiet port from a dead one.
+            (if (null (net/acr-tcp-read-opt lfd 0 0))
+              (acceptor-shutdown lfd am1)
+              (acceptor-loop lfd am1 c1 cap wall-off-s join-max opts tag handler))
             (let* ((d2 (if (fx>= c1 cap) (drain-downs-cnt am1 c1 tag) d1)) (am2 (car d2)) (c2 (cdr d2)))
               (if (fx>= c2 cap)
                 (progn (net/acr-tcp-close cfd) (acceptor-loop lfd am2 c2 cap wall-off-s join-max opts tag handler))
@@ -613,14 +620,27 @@
   ;; Close a list of unbound/rolled-back listener FDs cleanly (single-owner close before any acceptor spawns).
   (def- close-lfds ((lfds (list i64))) -> bool !io
     (if (null lfds) t (progn (net/acr-tcp-close (car lfds)) (close-lfds (cdr lfds)))))
-  ;; Phase 1 startup: bind ALL n SO_REUSEPORT listeners first (preserving negative-port wildcard mode), zero acceptors yet.
+  ;; n copies of one listener, so n acceptors can share it.
+  (def- repeat-lfd ((lfd i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (repeat-lfd lfd (fx- n 1) (cons lfd acc))))
+  ;; Phase 1 startup: bind ALL n SO_REUSEPORT listeners first (preserving negative-port wildcard mode), zero
+  ;; acceptors yet. Only the first bind can fail the server. Windows has no safe way to share an address
+  ;; and port between listeners, so its reuseport bind is exclusive and every later one is refused; a file
+  ;; descriptor limit can refuse a later one anywhere. Either way the acceptors then share the first
+  ;; listener, as acr_http's do by default. That loses kernel load balancing across accept queues and
+  ;; nothing else, because each connection still gets its own actor.
   (def- bind-all-lfds ((port i64) (i i64) (n i64) (lfds (list i64)) (bound-port i64))
     -> (res/Result (pair i64 (list i64)) str) !io
     (if (fx>= i n) (res/Ok (cons bound-port (reverse lfds)))
       (let* ((want-port (cond ((fx= i 0) port) ((fx< port 0) (fx- 0 bound-port)) (t bound-port)))
              (lp (net/acr-tcp-listen-reuseport-opt want-port)))
-        (if (null lp) (progn (close-lfds lfds) (h1/h1-str-err "web-server: acr-tcp-listen-reuseport-opt failed"))
-          (bind-all-lfds port (fx+ i 1) n (cons (car lp) lfds) (if (fx= i 0) (cdr lp) bound-port))))))
+        (cond
+          ((and (null lp) (fx= i 0)) (h1/h1-str-err "web-server: acr-tcp-listen-reuseport-opt failed"))
+          ((null lp)
+           (let ((first (car (reverse lfds))))
+             (close-lfds (cdr (reverse lfds)))
+             (res/Ok (cons bound-port (repeat-lfd first n nil)))))
+          (t (bind-all-lfds port (fx+ i 1) n (cons (car lp) lfds) (if (fx= i 0) (cdr lp) bound-port)))))))
   ;; Phase 2 startup: spawn one acceptor actor per already-bound listener FD.
   (def- (spawn-bound-acceptors !e) ((lfds (list i64)) (per-cap i64) (wall-off-s i64) (join-max i64) (opts WebServerOpts)
                                     (tag str) (handler (fn (wt/WebReq wt/ReqEnv) wt/WebResp !e))

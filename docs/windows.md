@@ -174,7 +174,11 @@ The lists below come from probe programs. The test compiles them for stock and A
 ### Needs `--acr`
 
 - **Actors.** `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, links and supervisors work. A crashing actor produces a `down` message instead of taking the process with it.
-- **Sockets and HTTP.** The `acr_net` TCP and UDP calls work over IPv4 and IPv6 loopback, including listeners on port 0, peer addresses and datagrams. Networking uses Winsock2 directly. An `acr-http-serve` server also answers a request, provided its listeners don't try to share a port.
+- **Sockets and HTTP.** The `acr_net` TCP and UDP calls work over IPv4 and IPv6 loopback, including listeners on port 0, peer addresses and datagrams. Networking uses Winsock2 directly. An `acr-http-serve` server also answers a request.
+- **AlienWeb and `sendfile`.** An AlienWeb server builds and runs, static assets included. `acr-net-sendfile` sends a file, or a range of one, over a TCP connection.
+  - Windows has no safe way for listeners to share an address and port. AlienWeb gives all its acceptors one listener instead. An `acr-http-start` server with `:reuseport t` and more than one acceptor still fails to start.
+  - `sendfile` reads at most 256 KiB at a time on a file worker and sends each piece as an ordinary write, so it saves memory but not the copy.
+  - Asset roots may be drive paths such as `C:/srv/assets`, written with forward slashes. The [AlienWeb guide](web.md) lists the asset names that are refused.
 - **Real parallelism.** The green-actor scheduler runs parallel work across worker threads.
 - **Subprocesses.** `sys-exec` returns the exit status, standard output and standard error of a Windows program. `proc-spawn`, `proc-write`, `proc-read-line` and `proc-wait` hold a conversation with one. The `sh/exec-cmd` wrapper works too.
   - A bare name such as `cmd.exe` resolves only in the Windows system directory, never through `PATH`. Give any other program a path.
@@ -257,7 +261,7 @@ Stock is quieter, which makes it more dangerous. A stock program usually compile
   - In stock, `realpath-m` fails closed at a link with `cannot readlink`, because it can see the link but not its target.
   - ACR reads the target and then takes an absolute one such as `C:\data` for a relative name. It can approve a path that leads out of the workspace.
 - **Name resolution stays local.** `acr-dns-resolve` handles IPv4 and IPv6 literals plus `localhost`. Any other hostname returns `nil`, because the Windows build never reads `/etc/hosts` or talks to a name server.
-- **AlienWeb doesn't build, although HTTP does.** A plain `acr-http-serve` server works, but listeners can't share an address and port on Windows, so a `SO_REUSEPORT` group of more than one fails to start. The AlienWeb server goes further and reaches sendfile, and ACR stops with `unsupported Windows user target: rt_acr_tcp_sendfile`. Signal handling is missing in the same way, as `rt_acr_signal_arm`.
+- **Signal handling is missing.** `acr-signal-arm` and `acr-signal-wait` don't build under ACR, which stops with `unsupported Windows user target` and the name of the missing routine, such as `rt_acr_signal_arm`. Stock returns `nil` for both.
 - **Distributed actors don't work.** ACR rejects `node-listen` and `make-pid` while compiling. Stock reads `ALIEN_NODE_COOKIE` from Windows now, and then fails with `Thread spawn/pool error` because it can't start the accept thread.
 - **Linux and POSIX machinery is absent.** Unix domain sockets, shared-memory rings and raw `io_uring` don't exist here. ACR rejects them while compiling, while stock returns `nil` or an unavailable handle.
 - **There's no JIT and no sandbox.** A program that needs `!jit` fails with `capability not supported on target: jit` under both runtimes.

@@ -868,6 +868,72 @@
              ((res/Ok a) (err-p (wt/validate-asset-resp-headers (wt/resp-asset-id 101 "a") a)))
              ((res/Err _) nil))))))
 
+;; First name of the list that an asset constructor accepts below root, or "" when it refuses them all.
+(def- first-accepted ((root str) (names (list str))) -> str
+  (cond ((null names) "")
+        ((ok-p (wt/verified-asset-create root (cat "/" (car names)) "text/plain" 1 "e" nil)) (car names))
+        (t (first-accepted root (cdr names)))))
+
+;; First root of the list that an asset constructor accepts, or "" when it refuses them all.
+(def- first-root ((roots (list str))) -> str
+  (cond ((null roots) "")
+        ((ok-p (wt/verified-asset-create (car roots) "/a.txt" "text/plain" 1 "e" nil)) (car roots))
+        (t (first-root (cdr roots)))))
+
+;; First name of the list that an asset constructor refuses below root, or "" when it accepts them all.
+(def- first-refused ((root str) (names (list str))) -> str
+  (cond ((null names) "")
+        ((err-p (wt/verified-asset-create root (cat "/" (car names)) "text/plain" 1 "e" nil)) (car names))
+        (t (first-refused root (cdr names)))))
+
+;; Join one name to every suffix, so each device is tried bare, with extensions, spaces and in a directory.
+(def- spellings ((n str) (acc (list str))) -> (list str)
+  (append (list n (cat n ".txt") (cat n ".tar.gz") (cat n " ") (cat n " .txt") (cat n ".") (cat n "/a.txt") (cat "d/" n)
+            (cat "d/" n ".js"))
+    acc))
+
+;; Every spelling of every name.
+(def- all-spellings ((ns (list str)) (acc (list str))) -> (list str)
+  (if (null ns) acc (all-spellings (cdr ns) (spellings (car ns) acc))))
+
+;; Paths Windows reads as a share, a device or a stream, and names it cannot hold. Refused on every host, next
+;; to names that only look like them and stay valid.
+(def- test-asset-windows-paths () -> bool
+  (let* ((none (lambda ((label str) (got str)) -> bool (chk (cat label ": " got) (equal got ""))))
+         (sup (lambda ((b i64)) -> str (cat (bytes-byte 194) (bytes-byte b))))
+         (devs (list "con" "CON" "Con" "prn" "PRN" "aux" "AUX" "nul" "NUL" "NuL" "conin$" "CONOUT$" "clock$"
+                 "com0" "COM0" "com1" "COM2" "com3" "com4" "com5" "com6" "com7" "com8" "COM9"
+                 "lpt0" "LPT0" "lpt1" "LPT2" "lpt3" "lpt4" "lpt5" "lpt6" "lpt7" "lpt8" "LPT9"
+                 (cat "com" (funcall sup 185)) (cat "COM" (funcall sup 178)) (cat "lpt" (funcall sup 179)))))
+    (and (funcall none "asset-device-name" (first-accepted "/srv" (all-spellings devs nil)))
+         (funcall none "asset-device-name-drive" (first-accepted "C:/srv" (all-spellings devs nil)))
+         (funcall none "asset-device-lookalike"
+           (first-refused "/srv" (list "console.js" "con-1.js" "xcon" "acon.txt" "aux1.css" "auxiliary" "null.bin" "nul_.txt"
+             "com.js" "com10.txt" "comx" "lpt" "lpt12" "prn1" "a.con" "a.nul.txt" "icon.png" ".con" "conin" "clock" "co")))
+         (funcall none "asset-illegal-byte"
+           (first-accepted "/srv" (list "a*b" "*" "a*" "*.js" "a?b" "a<b" "<a" "a>b" "a>" "a\"b" "\"a\"" "a|b" "|" "d*/a.js" "d/a|b/c.js")))
+         (funcall none "asset-dropped-tail"
+           (first-accepted "/srv" (list "trailing." "trailing " "a.js." "a.js " "a. " "a ." " " "d./a.js" "d /a.js" "a/b./c.js" "a/b /c.js" "a/b.")))
+         (funcall none "asset-dropped-tail-drive" (first-accepted "C:/srv" (list "trailing." "trailing " "a*b" "d./a.js")))
+         (funcall none "asset-legal-names"
+           (first-refused "/srv" (list ".hidden" "a.b.c" " lead" "a b.js" "a .js" ". a" "./a.js" "a/./b.js" "a'b(1)[2]{3}!@#$%^&=+,;~`-_.js"
+             (cat "caf" (bytes-byte 195) (bytes-byte 169) ".js"))))
+         (funcall none "asset-stream" (first-accepted "/srv" (list "a.bin:stream" "a:b" "a.bin::$DATA" "d:/x" "C:/x" "a/b:c/d" ":" "a:")))
+         (funcall none "asset-namespace-url" (first-accepted "/srv" (list "/server/share" "/?/C:/x" "/./pipe/x" "??/C:/x" "?/x" "/")))
+         (funcall none "asset-root"
+           (first-root (list "//server/share" "//server" "//" "//?/C:/srv" "//./C:/srv" "//./pipe" "/??/C:/srv" "/" ""
+             "C:" "C:srv" "C:/dir/a:b" "C:/d:/x" "/srv:x" "/srv/a:b" "CC:/srv" "1:/srv" ":/srv" "/nul" "/srv/con" "/srv/AUX.d/x"
+             "C:/com1" "C:/srv/lpt9.d" "C:/nul/x" "C:/srv/prn/" "C:/srv?" "C:\\srv" "C:/srv\\x" "C:/srv/../x"
+             "/srv*" "/s<v" "/s>v" "/s\"v" "/s|v" "/srv." "/srv " "/srv./www" "/srv /www" "/srv./" "C:/srv." "C:/srv /x" "C:/a*b" "C:/srv./")))
+         (chk "asset-dot-root" (ok-p (wt/verified-asset-create "/srv/." "/a.txt" "text/plain" 1 "e" nil)))
+         (chk "asset-drive-root"
+           (match (wt/verified-asset-create "C:/srv/assets" "/js/a.bin" "text/plain" 1 "e" nil)
+             ((res/Ok a) (equal (wt/verifiedasset-file-path a) "C:/srv/assets/js/a.bin")) ((res/Err _) nil)))
+         (chk "asset-bare-drive-root"
+           (match (wt/verified-asset-create "z:/" "/a.bin" "text/plain" 1 "e" nil)
+             ((res/Ok a) (equal (wt/verifiedasset-file-path a) "z:/a.bin")) ((res/Err _) nil)))
+         (chk "asset-short-root" (ok-p (wt/verified-asset-create "/s" "/a.txt" "text/plain" 1 "e" nil))))))
+
 ;; verified-asset-create traversal, CTL, ETag, MIME, and root corpus.
 (def- test-assets () -> bool
   (let ((va (lambda ((root str) (u str) (ct str) (etag str)) -> bool (ok-p (wt/verified-asset-create root u ct 10 etag nil)))))
@@ -1500,6 +1566,7 @@
            (test-mime-smuggling)
            (test-status-validation)
            (test-assets)
+           (test-asset-windows-paths)
            (test-numeric-misc)
            (test-live-attr-injection)
            (live-tid-loop 0 2000 271828)

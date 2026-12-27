@@ -350,14 +350,81 @@
              (valid-header-name-p (sub base 0 sl))
              (valid-header-name-p (sub base (fx+ sl 1) (len base)))))))
 
+  ;; True when s[i, e) is one of the names Windows opens as a device in every directory: con, prn, aux,
+  ;; nul, conin$, conout$, clock$, or com and lpt with one digit, plain or superscript (UTF-8 c2 b9, b2, b3).
+  ;; This is the set the Windows runtime refuses to open, so a manifest cannot name what it cannot serve.
+  (def- reserved-device-p ((s str) (i i64) (e i64)) -> bool
+    (let ((n (fx- e i)))
+      (if (or (fx< n 3) (fx> n 7)) nil
+        (let ((m (ascii-lower (sub s i e))))
+          (cond
+            ((fx= n 3) (or (equal m "con") (equal m "prn") (equal m "aux") (equal m "nul")))
+            ((or (string-eq-at m 0 "com") (string-eq-at m 0 "lpt"))
+             (let ((d (byte m 3)))
+               (or (and (fx= n 4) (fx>= d 48) (fx<= d 57))
+                   (and (fx= n 5) (fx= d 194) (or (fx= (byte m 4) 185) (fx= (byte m 4) 178) (fx= (byte m 4) 179))))))
+            (t (or (equal m "conin$") (equal m "conout$") (equal m "clock$"))))))))
+
+  ;; Index before the spaces that end s[i, e). Windows drops them, so "nul .txt" is still the null device.
+  (def- stem-end ((s str) (i i64) (e i64)) -> i64
+    (if (and (fx> e i) (fx= (byte s (fx- e 1)) 32)) (stem-end s i (fx- e 1)) e))
+
+  ;; Bytes no Windows file name can hold: a double quote, an asterisk, angle brackets, a question mark, a
+  ;; vertical bar, and a colon, which names an NTFS stream ("a.bin:stream") or a drive. Slashes, backslashes
+  ;; and control bytes are handled by the path scans.
+  (def- unnameable-byte-p ((b i64)) -> bool
+    (or (fx= b 34) (fx= b 42) (fx= b 58) (fx= b 60) (fx= b 62) (fx= b 63) (fx= b 124)))
+
+  ;; True when s[i, e) ends in a dot or a space. Windows drops both, so the name would mean another file and
+  ;; the runtime refuses it. The component "." is the directory itself and stays valid.
+  (def- dropped-tail-p ((s str) (i i64) (e i64)) -> bool
+    (and (fx> e i)
+         (or (fx= (byte s (fx- e 1)) 32) (and (fx= (byte s (fx- e 1)) 46) (fx> (fx- e i) 1)))))
+
+  ;; Reject what Windows would read as something other than a plain file below the root, or could not open at
+  ;; all: a byte that no name can hold, a component that ends in a dot or a space, and a component whose name
+  ;; up to its first dot is a device. A manifest is portable data, so the rule is the same on every host.
+  ;; seg is where the current component starts and dot its first dot, or -1.
+  (def- portable-asset-path-p ((s str) (i i64) (n i64) (seg i64) (dot i64)) -> bool
+    (let ((b (if (fx< i n) (byte s i) 47)))
+      (cond
+        ((unnameable-byte-p b) nil)
+        ((fx= b 47)
+         (cond
+           ((or (dropped-tail-p s seg i) (reserved-device-p s seg (stem-end s seg (if (fx< dot 0) i dot)))) nil)
+           ((fx>= i n) t)
+           (t (portable-asset-path-p s (fx+ i 1) n (fx+ i 1) -1))))
+        (t (portable-asset-path-p s (fx+ i 1) n seg (if (and (fx= b 46) (fx< dot 0)) i dot))))))
+
+  ;; True for one leading slash. Two begin a share ("//server/share") or a device namespace ("//?/C:/",
+  ;; "//./pipe/x") on Windows, and POSIX leaves their meaning to the host.
+  (def- one-leading-slash-p ((s str)) -> bool
+    (and (fx> (len s) 0) (fx= (byte s 0) 47) (or (fx= (len s) 1) (not (fx= (byte s 1) 47)))))
+
+  ;; True for an absolute local root: a POSIX path below "/", or a Windows drive path with forward slashes
+  ;; such as "C:/srv/assets". The drive form needs its slash, because "C:assets" is relative to a per-drive
+  ;; working directory, and backslashes stay refused by the path scan. "/" alone is refused: it would serve
+  ;; the whole file system, and joined to a URL path it spells a "//..." share.
+  (def- absolute-asset-root-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 1)
+           (or (and (one-leading-slash-p s) (portable-asset-path-p s 0 n 0 -1))
+               (and (fx>= n 3)
+                    (let ((b (byte s 0))) (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+                    (fx= (byte s 1) 58)
+                    (fx= (byte s 2) 47)
+                    (portable-asset-path-p s 2 n 2 -1))))))
+
   ;; Construct a VerifiedAsset only from a validated root prefix, canonical relative URI, and valid MIME.
+  ;; Paths that Windows would read as a share, a device or a stream, or could not open, are refused here, on every host.
   ;; make-verifiedasset is intentionally unexported to block arbitrary filesystem path fabrication.
   (def verified-asset-create ((root-dir str) (url-path str) (content-type str) (size i64) (etag str) (allow-html bool))
     -> (res/Result VerifiedAsset str)
     (cond
-      ((or (fx= (len root-dir) 0) (not (fx= (byte root-dir 0) 47)) (not (safe-asset-path-loop root-dir 0 (len root-dir))))
+      ((or (not (absolute-asset-root-p root-dir)) (not (safe-asset-path-loop root-dir 0 (len root-dir))))
        (wt-err "asset: invalid root directory"))
-      ((or (fx= (len url-path) 0) (not (fx= (byte url-path 0) 47)) (not (safe-asset-path-loop url-path 0 (len url-path))))
+      ((or (not (one-leading-slash-p url-path)) (not (safe-asset-path-loop url-path 0 (len url-path)))
+           (not (portable-asset-path-p url-path 0 (len url-path) 0 -1)))
        (wt-err "asset: invalid relative url-path"))
       ((or (not (valid-header-val-p content-type)) (not (valid-media-type-p content-type)))
        (wt-err "asset: malformed content-type"))
@@ -367,7 +434,7 @@
        (wt-err "asset: active HTML/XML/SVG mime requires explicit allow-html=t"))
       (t
        (let* ((rlen (len root-dir))
-              (rtrim (if (and (fx> rlen 1) (fx= (byte root-dir (fx- rlen 1)) 47))
+              (rtrim (if (fx= (byte root-dir (fx- rlen 1)) 47)
                        (sub root-dir 0 (fx- rlen 1))
                        root-dir)))
          (res/Ok (make-verifiedasset url-path (cat rtrim url-path) content-type size etag allow-html))))))

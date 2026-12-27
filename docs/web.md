@@ -34,7 +34,7 @@ This guide describes the checked-in APIs. The [design](designs/web/alien-web-des
 
 ## Quick Start: HTTP/1.1, JSON, and HTML
 
-Run from the repository root on Linux with `build/alien` available. This quick start doesn't build for Windows yet, because the server reaches sendfile and port-sharing listeners. See the [Windows guide](windows.md). See the [repository quickstart](../README.md#quickstart) if you need to build the compiler first. Save this as `web-demo.aln`:
+Run from the repository root on Linux with `build/alien` available. The same program also builds for Windows with `--acr --target win64 --out-obj web-demo.obj`; the [Windows guide](windows.md) shows how to link it. See the [repository quickstart](../README.md#quickstart) if you need to build the compiler first. Save this as `web-demo.aln`:
 
 ```lisp
 (import result :as res)
@@ -85,9 +85,9 @@ curl -si -X POST "http://127.0.0.1:$PORT/api/users/42"
 # 405, Allow: GET
 ```
 
-Stop the demo with Ctrl+C. [`web-server-start`](../lib/web/server.aln) creates four `SO_REUSEPORT` listeners by default, with one acceptor actor per listener, so it is not necessary to run four processes.
+Stop the demo with Ctrl+C. [`web-server-start`](../lib/web/server.aln) runs four acceptor actors by default, so it is not necessary to run four processes. Where `SO_REUSEPORT` is safe each acceptor gets its own listener on the port, and the kernel balances connections across them.
 
-On Windows, listeners cannot share the same address and port, so a `SO_REUSEPORT` group of more than one fails to start. The AlienWeb server does not build for Windows yet. Use [`acr-http-start`](../lib/acr_web_mods/acr_http.aln) without `:reuseport t`: its acceptors share one listener by default.
+Windows has no safe equivalent, because sharing an address there lets another process take the port over, so the runtime binds listeners exclusively. The server notices the refused second listener and gives all four acceptors the first one instead, which costs the kernel load balancing and nothing else. The same program therefore builds and runs on Windows, static assets included: the runtime reads a file in bounded pieces on its file worker lane there, since Windows has no `sendfile(2)` that fits a readiness reactor. Asset roots may be Windows drive paths such as `C:/srv/assets`, with forward slashes. `verified-asset-create` refuses paths that Windows would read as something other than a file below the root, and does so on every platform: a leading `//` (shares and device namespaces), a colon outside the drive (streams), device names such as `nul` or `com1.txt` in any directory, and `/` itself as a root. It also refuses names that Windows cannot hold: any with `*`, `?`, `<`, `>`, `"` or `|`, and any file or directory name that ends in a dot or a space.
 
 The handler itself is pure; the server owns networking, time and actor lifecycle. In a longer-running application, keep the handle and use `web-server-stop` to request shutdown of the acceptors.
 

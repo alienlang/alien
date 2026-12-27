@@ -190,6 +190,7 @@
     (list "t21_acr_tls_https"
           "t22_acr_wave_t7_types"
           "t26_acr_strict_libs"
+          "t_web_sendfile_live"
           "t27_recv_match_tco"
           "t27_curve_square_vectors"
           "t28_acr_tls_ca_p256"
