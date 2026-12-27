@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The audio C shims no longer carry checked-in copies of their Typed Alien-S leaf prototypes. Each build generates
+  `adsp_native_leaf_s.h`, `adsp_shim_leaf_s.h`, `adsp_plugin_leaf_s.h` and `adsp_interpose_s.h` with `--emit-header`
+  beside the object it links, so the declarations can't drift from the leaves. The Windows shims keep their inline
+  leaf copies in their own headers, behind macros only their own C files define, and the standalone Linux
+  interposer keeps its copies in its C file, below the line that disables fortification. Every compiled shim
+  object is byte-identical at `-O2`, after normalizing the four-byte COFF timestamp on Clang MinGW.
+  Its parity test compiles that whole standalone file, so an inactive copy can't stand in for the leaves it ships.
 - Dynamic embedding tables (`DYN_EMB_*`) are now managed by Typed Alien-S leaves: hash table, LRU and LFU eviction,
   row init, planning and stats. Results on valid tables are bit-identical, except that the payload and sign of a NaN may
   differ. Most lookups are faster, and most damage to a table entry is now refused with `ERR_INVALID_ARG`.

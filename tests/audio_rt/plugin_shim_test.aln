@@ -242,11 +242,11 @@
          (b-int (sh/path-join tmp "clap_atomic_rt_interpose"))
          (b-ub (sh/path-join tmp "clap_atomic_ubsan"))
          (c-int (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-parameter"
-                              (cat "-I" inc) "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
+                              (cat "-I" inc) (cat "-I" tmp) "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
                               (cat "-Wl,-rpath," tmp))
                         (append srcs (list "-pthread" "-lm" "-o" b-int))))
          (c-ub (append (list clang "-std=c11" "-O2" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                             "-Wall" "-Wextra" "-Werror" "-Wno-unused-parameter" (cat "-I" inc))
+                             "-Wall" "-Wextra" "-Werror" "-Wno-unused-parameter" (cat "-I" inc) (cat "-I" tmp))
                        (append srcs (list "-pthread" "-lm" "-o" b-ub))))
          (r1 (sh/exec-cmd c-int ""))
          (r2 (sh/exec-cmd c-ub "")))
@@ -281,7 +281,7 @@
 (def- audit-auv3-render-symbols ((clang str) (root str) (tmp str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (obj (sh/path-join tmp "adsp_auv3_render_c.o"))
-         (cr (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+         (cr (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                 "-c" (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_c.c")
                                 "-o" obj) "")))
     (if (not (fx= (at cr 0) 0))
@@ -324,6 +324,7 @@
           (progn (print-err (cat "[FAIL] compile plugin_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
 
 ;; Compile Typed Alien-S `lib/audio_rt/adsp_native_leaf_s.aln` to a relocatable host object under `--hidden --verify-ir`.
+;; Also generates `adsp_native_leaf_s.h` with `--emit-header` next to the object, for the C that links it.
 (def- compile-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
@@ -332,7 +333,7 @@
              (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
                                    "--target" tgt
                                    "--file" (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
-                                   "--out-obj" obj)
+                                   "--out-obj" obj "--emit-header" (sh/path-join tmp "adsp_native_leaf_s.h"))
                              "")))
         (if (fx= (at r 0) 0)
           obj
@@ -587,6 +588,7 @@
       nil)))
 
 ;; Compile and fail-closed audit `ext/audio_rt/native/adsp_plugin_leaf_s.aln` across host, aarch64-linux, and aarch64-apple-darwin.
+;; The host compile also generates `adsp_plugin_leaf_s.h` with `--emit-header`, for the C that links it.
 (def- compile-plugin-leaf-s-obj ((root str) (tmp str)) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
@@ -596,7 +598,8 @@
              (a64 (sh/path-join tmp "adsp_plugin_leaf_s_a64.o"))
              (mac (sh/path-join tmp "adsp_plugin_leaf_s_mac.o"))
              (al (sh/path-join root "build/alien"))
-             (r1 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt "--file" src "--out-obj" obj) ""))
+             (r1 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt "--file" src "--out-obj" obj
+                                   "--emit-header" (sh/path-join tmp "adsp_plugin_leaf_s.h")) ""))
              (r2 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" a64) ""))
              (r3 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" mac) ""))
              (nm (find-tool "nm"))
@@ -699,7 +702,9 @@
 (def- plugin-leaf-unit-source () -> str
   (cat
     "#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n#include <math.h>\n"
-    "#include \"adsp_abi.h\"\n#include \"apple/adsp_auv3.h\"\n#include \"native/adsp_plugin_leaf_s.h\"\n\n"
+    "#include \"adsp_abi.h\"\n#include \"apple/adsp_auv3.h\"\n#include <adsp_plugin_leaf_s.h>\n"
+    "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+    "#error \"plg_leaf_unit requires a little-endian target\"\n#endif\n\n"
     "static uint64_t f2b(double v) { uint64_t b = 0; memcpy(&b, &v, 8); return b; }\n"
     "extern int64_t w32_call_init_ok(int64_t sm, int64_t hv, int64_t ci, int64_t co, int64_t pf);\n"
     "extern int64_t w32_call_fifo_cap(int64_t bf);\n"
@@ -844,7 +849,7 @@
 ;; Generate a separate TU compiled with -D_WIN32 exporting wrappers for all 7 _WIN32 inline WASAPI/CLAP fallbacks.
 (def- plugin-leaf-win32-source () -> str
   (cat
-    "#define _WIN32 1\n"
+    "#define _WIN32 1\n#define ADSP_WIN32_INLINE_LEAVES 1\n"
     "#define adsp_s_plg_wasapi_init_ok w32_wasapi_init_ok\n"
     "#define adsp_s_plg_wasapi_fifo_cap w32_wasapi_fifo_cap\n"
     "#define adsp_s_plg_wasapi_avail w32_wasapi_avail\n"
@@ -852,7 +857,7 @@
     "#define adsp_s_plg_wasapi_chunk_fixup w32_wasapi_chunk_fixup\n"
     "#define adsp_s_plg_clap_ev_decode w32_clap_ev_decode\n"
     "#define adsp_s_plg_clap_sr w32_clap_sr\n"
-    "#include \"native/adsp_plugin_leaf_s.h\"\n"
+    "#include \"windows/adsp_wasapi.h\"\n#include \"clap/adsp_clap_adapter.h\"\n"
     "int64_t w32_call_init_ok(int64_t sm, int64_t hv, int64_t ci, int64_t co, int64_t pf) { return w32_wasapi_init_ok(sm, hv, ci, co, pf); }\n"
     "int64_t w32_call_fifo_cap(int64_t bf) { return w32_wasapi_fifo_cap(bf); }\n"
     "int64_t w32_call_avail(int64_t sm, int64_t bf, int64_t pad) { return w32_wasapi_avail(sm, bf, pad); }\n"
@@ -870,7 +875,7 @@
          (_w1 (write-file u-src (plugin-leaf-unit-source)))
          (_w2 (write-file w-src (plugin-leaf-win32-source)))
          (cr (sh/exec-cmd (list clang "-std=c11" "-O2" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                "-Wall" "-Wextra" "-Werror" (cat "-I" inc) plg-obj u-src w-src "-lm" "-o" u-bin) "")))
+                                "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp) plg-obj u-src w-src "-lm" "-o" u-bin) "")))
     (if (not (fx= (at cr 0) 0))
       (progn (print-err (cat "[FAIL] compile plg_leaf_unit:\n" (at cr 2))) 1)
       (let ((er (sh/exec-cmd (list u-bin) "")))
@@ -1839,7 +1844,7 @@
                         (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                         bsrc k1 k3 k5))
          (so-cmd (append (list clang "-shared" "-fPIC" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                               "-Wno-unused-parameter" (cat "-I" inc))
+                               "-Wno-unused-parameter" (cat "-I" inc) (cat "-I" tmp))
                          (append extra-cc (append so-srcs (list "-pthread" "-lm" "-o" clap-so)))))
          (r-so (sh/exec-cmd so-cmd "")))
     (cond
@@ -1856,7 +1861,7 @@
                               (sh/path-join root "tests/audio_rt/plugin_shim_test.c")
                               k1 k3 k5))
               (bin-cmd (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                     "-Wno-unused-parameter" (cat "-I" inc))
+                                     "-Wno-unused-parameter" (cat "-I" inc) (cat "-I" tmp))
                                (append extra-cc (append bin-srcs (list "-ldl" "-pthread" "-lm" "-o" bin)))))
               (r-bin (sh/exec-cmd bin-cmd "")))
          (if (not (fx= (at r-bin 0) 0))
@@ -1926,10 +1931,10 @@
                                                     "-ldl" "-pthread" "-o" iso-so) "")))
                        (if (not (fx= (at iso 0) 0))
                          (progn (print-err (cat "[FAIL] interposer compile:\n" (at iso 2))) 1)
-                         (let* ((r-sym (audit-auv3-render-symbols clang root abs-tmp))
-                                (drv-obj (compile-driver-obj root abs-tmp))
+                         (let* ((drv-obj (compile-driver-obj root abs-tmp))
                                 (leaf-obj (compile-leaf-s-obj root abs-tmp))
                                 (plg-obj (compile-plugin-leaf-s-obj root abs-tmp))
+                                (r-sym (if (null plg-obj) 1 (audit-auv3-render-symbols clang root abs-tmp)))
                                 (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj)) 1
                                          (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj "rt_interpose"
                                                              (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so

@@ -219,14 +219,59 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
 
 ## Host Integration and Full-Duplex Shims
 
+The C shims call Typed Alien-S leaves, and the compiler generates the header that declares each leaf module.
+No leaf header is checked in, so a build generates the headers it needs in the same step that compiles the
+objects, puts them in its own output directory, and adds that directory to the C include path:
+
+```bash
+# One output directory per build. <target> is x86-64-linux, aarch64-linux, aarch64-linux-android
+# (with --android-api 29), aarch64-apple-darwin (with --minos 14.0), aarch64-apple-ios or
+# aarch64-apple-ios-sim (both with --minos 17.0). Build only the modules the shim links.
+build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
+  --file lib/audio_rt/adsp_native_leaf_s.aln \
+  --out-obj <out>/adsp_native_leaf_s.o --emit-header <out>/adsp_native_leaf_s.h
+build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
+  --file ext/audio_rt/native/adsp_shim_leaf_s.aln \
+  --out-obj <out>/adsp_shim_leaf_s.o --emit-header <out>/adsp_shim_leaf_s.h
+build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
+  --file ext/audio_rt/native/adsp_plugin_leaf_s.aln \
+  --out-obj <out>/adsp_plugin_leaf_s.o --emit-header <out>/adsp_plugin_leaf_s.h
+
+# Then compile the shim against those headers, for example the Android duplex core:
+aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
+  -c ext/audio_rt/android/adsp_aaudio_duplex.c -o <out>/adsp_aaudio_duplex.o
+# The Apple check is the same shape, with xcrun and the Mach-O leaf objects:
+xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -std=c11 -O2 \
+  -Iext/audio_rt -I<out> -c ext/audio_rt/apple/adsp_auv3_render_c.c -o <out>/adsp_auv3_render_c.o
+```
+
+`--hidden` matters. Without it the generated header drops the hidden-visibility pragma, and a shared plugin
+grows PLT entries for leaves that should stay private. The shims include the generated headers with angle
+brackets, so the C compiler only finds them on the include path you give it: a build that forgot the
+`--emit-header` step stops with a missing-header error rather than picking up a stale copy that someone left
+beside the sources. Keep one output directory per build and the parallel case takes care of itself, since two
+builds never write the same header.
+
+Windows is the exception, because `--alien-s` does not emit Win64 COFF yet. A `_WIN32` build compiles no leaf
+object and needs no generated header. The FIFO, gate, hot-swap rack, CLAP adapter and WASAPI shim each define
+`ADSP_WIN32_INLINE_LEAVES` before their first include, which turns on the inline leaf copies at the end of the
+public header. Nobody else defines the macro, so a plain include of a public header stays clean C++17, and the
+hot-swap rack keeps `ADSP_SWAP_USE_SHIM_S` off. Defining `ADSP_USE_WIN64_COFF_OBJ` instead turns the copies off
+and includes the generated headers, which is how the future COFF build links the real objects. The Linux
+interposer has the same shape in miniature: a build with
+`ADSP_INTERPOSE_USE_S=1` generates `adsp_interpose_s.h` from `ext/audio_rt/native/adsp_interpose_s.aln` (the full command is at the top of
+`adsp_rt_interpose.c`), and a build without it uses the inline copies in that C file itself, below its
+`_FORTIFY_SOURCE` undef. Keeping the copies out of the public header matters, because force-including that
+header can't then pull libc in first.
+
 - **Lock-free callback gate, SPSC FIFOs & hot-swap rack
   (`ext/audio_rt/native/adsp_{gate,fifo,swap_rack}.{h,c}` + `lib/audio_rt/adsp_native_leaf_s.aln`)**:
   single-word atomic `B | C | GAP` gate guaranteeing zero slab access after close-and-wait, single-producer
   pause/resume handshake, cache-line-padded SPSC audio FIFOs, and dual-slot lock-free hot-swap rack (`C11` &
-  `C++17`). On POSIX/mobile targets, embedders link `adsp_native_leaf_s.o` compiled via
-  `build/alien --alien-s -O2 --verify-ir --target <target> --file lib/audio_rt/adsp_native_leaf_s.aln --out-obj adsp_native_leaf_s.o`
-  (0 UND, hidden visibility for 0 PLT `JUMP_SLOT` entries in shared plugins); `_WIN32` uses a temporary
-  header fallback in `adsp_native_leaf_s.h` until `--alien-s` adds Win64 COFF output.
+  `C++17`). On POSIX/mobile targets, embedders link `adsp_native_leaf_s.o` and the header the same compile
+  generates for it, as shown above (0 UND, hidden visibility for 0 PLT `JUMP_SLOT` entries in shared
+  plugins); `_WIN32` uses the temporary inline leaf copies in the shim headers until `--alien-s`
+  adds Win64 COFF output.
 - **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)**: HAL / RemoteIO render shim and full-duplex capture+render engine (`adsp_coreaudio_duplex.{h,c}`) pulling element 1 capture on the render clock, checking `mSampleTime` continuity, and driving the capture-validity bus into `W9`.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation.
 - **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_audio_dsp.aln`](../lib/browser/web_audio_dsp.aln))**:

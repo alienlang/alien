@@ -57,6 +57,8 @@
           (progn (print-err (cat "[FAIL] compile duplex_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
 
 ;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir` plus `extra` flags.
+;; Also generates the module header with `--emit-header` next to the object, so the C shims in this suite
+;; compile against prototypes from the same compile that made the object they link.
 (def- compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str) (extra (list str))) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
@@ -64,7 +66,8 @@
       (let* ((obj (sh/path-join tmp out-name))
              (fp (if (s/ends-with rel "adsp_shim_leaf_s.aln") (list "--allow-fp-simd") nil))
              (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
-                                     (append fp (append (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj)
+                                     (append fp (append (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj
+                                                              "--emit-header" (sh/path-join tmp (cat (sub out-name 0 (fx- (len out-name) 1)) "h")))
                                                         extra)))
                              "")))
         (if (fx= (at r 0) 0)
@@ -122,9 +125,9 @@
       (progn (print "[SKIP] duplex_shim_test (android-ndk-29): aarch64-linux-android29-clang not found") 0)
       (let* ((o1 (sh/path-join tmp "fifo_a29.o"))
              (o2 (sh/path-join tmp "aadup_a29.o"))
-             (r1 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+             (r1 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                     "-c" (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") "-o" o1) ""))
-             (r2 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+             (r2 (sh/exec-cmd (list ndk "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                     "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" o2) "")))
         (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
           (progn (print "[OK] duplex_shim_test (android-ndk-29): adsp_fifo + adsp_aaudio_duplex compiled clean") 0)
@@ -187,7 +190,7 @@
                  "  return 0;\n"
                  "}\n"))
          (_ (write-file src code))
-         (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+         (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                 src leaf-obj shim-obj
                                 (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                 (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
@@ -201,7 +204,7 @@
                       (progn (print "[OK] duplex_shim_test (32-bit channel-count packing regression)") 0)
                       (progn (print-err (cat "[FAIL] run dup_pack_reg rc=" (str (at rr 0)) ":\n" (at rr 2))) 1)))))
          (aa-o (sh/path-join tmp "adsp_aaudio_duplex_pic.o"))
-         (r-pic (sh/exec-cmd (list clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+         (r-pic (sh/exec-cmd (list clang "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                    "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c") "-o" aa-o) ""))
          (r-plt (if (not (fx= (at r-pic 0) 0))
                   (progn (print-err (cat "[FAIL] compile adsp_aaudio_duplex -fPIC:\n" (at r-pic 2))) 1)
@@ -240,7 +243,7 @@
              (ri (if (null ip-obj)
                    (list 1 "" "adsp_interpose_s.o failed")
                    (sh/exec-cmd (list clang "-std=c11" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-shared" "-fPIC"
-                                      (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                      (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
                                       (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
                                       ip-obj "-ldl" "-pthread" "-o" so) "")))
              (preload (if (fx= (at ri 0) 0) so ""))
@@ -248,7 +251,7 @@
              (leaf-obj (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
              (shim-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o" nil))
              (cb-obj (compile-alien-s-obj root tmp "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s.o"
-                                     (list "--allow-fp-simd" "--emit-header" (sh/path-join tmp "audio_test_cb_s.h"))))
+                                     (list "--allow-fp-simd")))
              (r1 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj)) 1
                    (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj cb-obj "rt_interpose"
                                   (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp))

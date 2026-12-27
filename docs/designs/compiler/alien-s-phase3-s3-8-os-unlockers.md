@@ -1066,16 +1066,16 @@ One file here needs nothing from S3-8, and it stays C on purpose.
 
 ### 12.3 Audio
 
-**Deletable after S3-8a with S3-1, 21 files and `3,776` lines:**
+**Deletable after S3-8a with S3-1, 19 files and `3,675` lines:**
 
-- `android/`: `adsp_aaudio.h` (202), `adsp_aaudio_core.c` (345), `adsp_aaudio_duplex.c` (286), `adsp_aaudio_duplex.h`
+- `android/`: `adsp_aaudio.h` (202), `adsp_aaudio_core.c` (349), `adsp_aaudio_duplex.c` (290), `adsp_aaudio_duplex.h`
   (166), and `adsp_aaudio_host.c` (165).
-- `apple/`: `adsp_auv3.h` (315), `adsp_auv3_render_c.c` (314), `adsp_coreaudio.h` (173), `adsp_coreaudio_core.c`
-  (261), `adsp_coreaudio_duplex.c` (192), `adsp_coreaudio_duplex.h` (99), and `adsp_coreaudio_host.c` (218).
-- `linux/`: `adsp_linux_periodic.c` (262) and `adsp_linux_periodic.h` (84).
-- `native/`: `adsp_os_media_gate.c` (150), `adsp_os_media_gate.h` (165), `adsp_os_media_gate_s.h` (27), and
-  `adsp_shim_leaf_s.h` (109).
-- Shared headers: `adsp_abi.h` (104), plus `adsp_fp_a64.h` (66) and `adsp_oracle_x64.h` (73), which also need S3-8d
+- `apple/`: `adsp_auv3.h` (316), `adsp_auv3_render_c.c` (318), `adsp_coreaudio.h` (173), `adsp_coreaudio_core.c`
+  (265), `adsp_coreaudio_duplex.c` (196), `adsp_coreaudio_duplex.h` (99), and `adsp_coreaudio_host.c` (218).
+- `linux/`: `adsp_linux_periodic.c` (266) and `adsp_linux_periodic.h` (84).
+- `native/`: `adsp_os_media_gate.c` (155) and `adsp_os_media_gate.h` (165). The leaf headers that used to sit
+  here are gone already, because each build generates them with `--emit-header` beside the object it links.
+- Shared headers: `adsp_abi.h` (109), plus `adsp_fp_a64.h` (66) and `adsp_oracle_x64.h` (73), which also need S3-8d
   (and S3-3 `isa-dispatch` for the x86-64 FMA/AVX2 probes).
 
 Conditions:
@@ -1088,21 +1088,24 @@ Conditions:
 - `adsp_linux_periodic.c` has an optional RTSan annotation with no Alien-S form. That lane must keep working from a
   test-only wrapper, or the file stays.
 
-**Also need Typed Alien-S objects for Windows x64, 12 files and `2,703` lines:**
+**Also need Typed Alien-S objects for Windows x64, 10 files and `2,698` lines:**
 
-- `native/`: `adsp_fifo.c` (58), `adsp_fifo.h` (51), `adsp_gate.c` (129), `adsp_gate.h` (232), `adsp_native_leaf_s.h`
-  (390), `adsp_plugin_leaf_s.h` (112), `adsp_swap_rack.c` (223), and `adsp_swap_rack.h` (188).
-- `clap/`: `adsp_clap_adapter.c` (592) and `adsp_clap_adapter.h` (296).
-- `windows/`: `adsp_wasapi.c` (280) and `adsp_wasapi.h` (152).
+- `native/`: `adsp_fifo.c` (67), `adsp_fifo.h` (92), `adsp_gate.c` (138), `adsp_gate.h` (293),
+  `adsp_swap_rack.c` (232), and `adsp_swap_rack.h` (278).
+- `clap/`: `adsp_clap_adapter.c` (601) and `adsp_clap_adapter.h` (501).
+- `windows/`: `adsp_wasapi.c` (289) and `adsp_wasapi.h` (207).
 
-The two leaf headers hold C copies of the Alien-S leaves for `_WIN32`, and the WASAPI and CLAP code depends on them.
+Each shim header holds C copies of the Alien-S leaves its C file calls on `_WIN32`, behind
+`ADSP_WIN32_INLINE_LEAVES`, and the WASAPI and CLAP code depends on them.
 S3-8a covers everything else these files need, so POSIX builds can switch first. The C must stay until Windows objects
 exist.
 
-**Stays C, 2 files and `407` lines:**
+**Stays C, 2 files and `465` lines:**
 
-- `linux/adsp_rt_interpose.c` (384) and `linux/adsp_rt_interpose.h` (23). The interposer must define variadic
-  functions such as `open` and `printf`, and it uses initial-exec thread-local storage in a shared library.
+- `linux/adsp_rt_interpose.c` (442) and `linux/adsp_rt_interpose.h` (23). The interposer must define variadic
+  functions such as `open` and `printf`, and it uses initial-exec thread-local storage in a shared library. The
+  C file also holds the inline leaf copies for builds that do not link the Typed Alien-S object, below its
+  `_FORTIFY_SOURCE` undef, so those copies go when that mode does.
 
 **S3-8e deletes none of these files,** because none of them converts `i16` samples.
 

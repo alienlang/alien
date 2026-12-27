@@ -517,7 +517,8 @@
     "#define _POSIX_C_SOURCE 200809L\n"
     "#include <math.h>\n#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
     "#include \"" emit-hdr "\"\n"
-    "#include \"native/adsp_native_leaf_s.h\"\n"
+    "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+    "#error \"leaf_unit requires a little-endian target\"\n#endif\n"
     "#include \"native/adsp_fifo.h\"\n"
     "#include \"native/adsp_gate.h\"\n"
     "#include \"native/adsp_swap_rack.h\"\n"
@@ -909,8 +910,8 @@
 ;; Exercise the _WIN32 header fallback under UBSan, including wraparound and aliasing.
 (def- win32-fallback-c-source ((au-tbl str)) -> str
   (cat
+    "#define ADSP_WIN32_INLINE_LEAVES 1\n"
     "#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
-    "#include \"native/adsp_native_leaf_s.h\"\n"
     "#include \"native/adsp_fifo.h\"\n"
     "#include \"native/adsp_swap_rack.h\"\n"
     "#include \"clap/adsp_clap_adapter.h\"\n"
@@ -1109,6 +1110,62 @@
             (progn (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound + strict-aliasing; UBSan skipped)") 1))
           (progn (print-err (cat "[FAIL] _WIN32 fallback run:\n" (at er 1) (at er 2))) -1))))))
 
+;; Compile one translation unit per public header with `cxx`, so a header that stops standing alone fails.
+(def- cxx-headers-ok-p ((cxx str) (flags (list str)) (inc str) (src str) (headers (list str))) -> bool (!io !fs !exec)
+  (if (null headers)
+    t
+    (let* ((_ (write-file src (cat "#include \"" (car headers) "\"\nint main() { return 0; }\n")))
+           (r (sh/exec-cmd (append (list cxx "-std=c++17" "-D_WIN32=1" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" (cat "-I" inc))
+                                   (append flags (list src))) "")))
+      (if (fx= (at r 0) 0)
+        (cxx-headers-ok-p cxx flags inc src (cdr headers))
+        (progn (print-err (cat "[FAIL] public header as C++17 with _WIN32 (" (car headers) "):\n" (at r 2))) nil)))))
+
+;; A plain _WIN32 include of every public header must stay clean C++17. Only a shim's own C file
+;; defines ADSP_WIN32_INLINE_LEAVES, so the inline leaf copies never reach an embedder who includes one.
+(def- run-cxx-header-check ((inc str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((headers (list "native/adsp_fifo.h" "native/adsp_gate.h" "native/adsp_swap_rack.h"
+                        "clap/adsp_clap_adapter.h" "windows/adsp_wasapi.h" "apple/adsp_coreaudio_duplex.h"
+                        "android/adsp_aaudio_duplex.h" "linux/adsp_rt_interpose.h"))
+         (src (sh/path-join wd "public_header.cc"))
+         (g (find-tool "g++"))
+         (c (find-tool "clang++"))
+         (r-g
+           (cond
+             ((null g) 0)
+             ((cxx-headers-ok-p g (list "-Wold-style-cast") inc src headers)
+              0)
+             (t -1)))
+         (r-c
+           (cond
+             ((null c) 0)
+             ((cxx-headers-ok-p c (list "-Wold-style-cast" "-Wpedantic") inc src headers)
+              0)
+             (t -1))))
+    (cond ((and (null g) (null c)) (progn (print "[SKIP] native_leaf_s_test (public headers as C++17): no C++ compiler found") 1))
+          ((or (fx< r-g 0) (fx< r-c 0)) -1)
+          (t (progn (print "[OK] native_leaf_s_test (public headers alone as C++17 with _WIN32)") 0)))))
+
+;; ADSP_USE_WIN64_COFF_OBJ must turn the FIFO's inline leaf copies off and leave undefined references
+;; to the generated leaves, or the future COFF build would silently keep the copies. The host
+;; compiler can show that linkage, so this check doesn't need a Windows toolchain.
+(def- run-coff-switch-check ((root str) (cc str) (inc str) (wd str)) -> i64 (!io !exec)
+  (if-some (nm (find-tool "nm"))
+    (let* ((obj (sh/path-join wd "adsp_fifo_coff_switch.o"))
+           (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-D_WIN32=1"
+                                 "-DADSP_USE_WIN64_COFF_OBJ" (cat "-I" inc) (cat "-I" wd) "-c"
+                                 (sh/path-join root "ext/audio_rt/native/adsp_fifo.c") "-o" obj) ""))
+           (u (if (fx= (at r 0) 0) (sh/exec-cmd (list nm "-u" obj) "") (list 1 "" ""))))
+      (cond ((not (fx= (at r 0) 0))
+             (progn (print-err (cat "[FAIL] adsp_fifo.c with ADSP_USE_WIN64_COFF_OBJ:\n" (at r 2))) -1))
+            ((and (fx= (at u 0) 0) (s/contains (at u 1) "adsp_s_fifo_init")
+                  (s/contains (at u 1) "adsp_s_fifo_plan"))
+             (progn (print "[OK] native_leaf_s_test (ADSP_USE_WIN64_COFF_OBJ leaves adsp_s_fifo_* undefined)") 0))
+            (t (progn (print-err (cat "[FAIL] ADSP_USE_WIN64_COFF_OBJ lost its undefined adsp_s_fifo_* references:\n"
+                                      (at u 1) (at u 2)))
+                      -1))))
+    (progn (print "[SKIP] native_leaf_s_test (ADSP_USE_WIN64_COFF_OBJ): nm not found") 1)))
+
 ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
 (def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
   (let* ((src (sh/path-join wd "san_probe.c"))
@@ -1126,7 +1183,7 @@
           ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
           (t ""))))
 
-;; Build and run C11 unit + ASan/UBSan + strict C99/C11 header parity checks; returns -1 on fail else skips (>=0).
+;; Build and run C11 unit + ASan/UBSan + strict C99 generated-header checks; returns -1 on fail else skips (>=0).
 (def- run-unit-checks ((root str) (wd str) (hdr str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((htgt (host-target)))
     (if (equal htgt "")
@@ -1141,7 +1198,7 @@
                (plg-obj (sh/path-join wd (cat "adsp_plugin_leaf_" htgt ".o")))
                (r-plg (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" htgt
                                          "--file" (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
-                                         "--out-obj" plg-obj) ""))
+                                         "--out-obj" plg-obj "--emit-header" (sh/path-join wd "adsp_plugin_leaf_s.h")) ""))
                (cfiles (list src
                              (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                              (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
@@ -1149,13 +1206,13 @@
                              (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
                              obj plg-obj))
                (b-o2 (sh/path-join wd "leaf_unit_o2"))
-               (r-o2 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+               (r-o2 (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" wd))
                                           (append cfiles (list "-pthread" "-lm" "-o" b-o2))) ""))
                (e-o2 (if (fx= (at r-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at r-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
                (r-san (if (probe-san cc wd san-fl)
                         (let* ((b-s (sh/path-join wd "leaf_unit_asan"))
-                               (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+                               (cs (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" wd))
                                                         (append san-fl (append cfiles (list "-pthread" "-lm" "-o" b-s)))) "")))
                           (if (fx= (at cs 0) 0)
                             (let ((es (sh/exec-cmd (list b-s) "")))
@@ -1171,14 +1228,16 @@
                            (progn (print "[OK] native_leaf_s_test (Valgrind 0 errors, 0 leaks)") 0)
                            (progn (print-err (cat "[FAIL] native_leaf_s_test Valgrind:\n" (at vr 1) (at vr 2))) -1)))
                        (progn (print "[SKIP] native_leaf_s_test (Valgrind): valgrind not found") 1)))
-               (r-w32 (run-win32-fallback-check cc inc wd au-tbl)))
+               (r-w32 (run-win32-fallback-check cc inc wd au-tbl))
+               (r-cxx (run-cxx-header-check inc wd))
+               (r-coff (run-coff-switch-check root cc inc wd)))
           (cond
             ((equal au-tbl "") (progn (print-err "[FAIL] native_leaf_s_test: could not extract adsp_au_midi_hz[128]") -1))
             ((not (fx= (at c99 0) 0)) (progn (print-err (cat "[FAIL] --emit-header C99:\n" (at c99 2))) -1))
             ((not (fx= (at r-plg 0) 0)) (progn (print-err (cat "[FAIL] compile adsp_plugin_leaf_s.aln:\n" (at r-plg 1) (at r-plg 2))) -1))
             ((not (fx= (at e-o2 0) 0)) (progn (print-err (cat "[FAIL] unit O2:\n" (at e-o2 1) (at e-o2 2))) -1))
-            ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-w32 0)) -1)
-            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-san (fx+ r-vg r-w32))))))
+            ((or (fx< r-san 0) (fx< r-vg 0) (fx< r-w32 0) (fx< r-cxx 0) (fx< r-coff 0)) -1)
+            (t (progn (print (s/trim (at e-o2 1))) (fx+ r-san (fx+ r-vg (fx+ r-w32 (fx+ r-cxx r-coff))))))))
         (progn (print "[SKIP] native_leaf_s_test (unit+ASan): no C compiler found") 1)))))
 
 ;; Entry point: compile & verify 9 targets (--verify-ir, 0 UND), audit atomics, and run unit + ASan/UBSan + Valgrind checks.
@@ -1204,7 +1263,7 @@
     (sh/with-temp-dir "adsp-leaf-s"
       (lambda ((tmp str)) -> i64
         (let* ((wd (if (s/starts-with tmp "/") tmp (sh/path-join (or (sh/cwd) ".") tmp)))
-               (hdr (sh/path-join wd "adsp_native_leaf_s_emit.h"))
+               (hdr (sh/path-join wd "adsp_native_leaf_s.h"))
                (s1 (run-target-specs alien src wd hdr nm lnm re specs t 0))
                (s2 (if (fx>= s1 0) (audit-disasm wd) -1))
                (s3 (if (fx>= s2 0) (run-unit-checks root wd hdr) -1)))
