@@ -1303,6 +1303,25 @@
       (expect-true (cat "wiring allowlist reason holds: " p) ok (cdr (car allow)))
       (verify-allowlist-honest! (cdr allow)))))
 
+
+;; The C fixtures that include the runtime today. Naming them means a scan that stops
+;; finding one fails here, while a deliberate removal says which name to drop.
+(def- check-named-fixtures! ((fixtures (list str))) -> bool !io
+  (let ((want (list "m10_ml_pool_stress.c" "m10_shm_ring_stress.c"
+                    "m12_bh6_cuda_flash_xform_test.c" "m12_planrun_r16_unit.c"
+                    "w3_ipc_line_fuzz.c" "m14_qdecode_hardening_test.c")))
+    (expect-true "scan found every named C fixture that includes the runtime"
+                 (null (missing-strings want fixtures))
+                 (cat "missing " (string-join (missing-strings want fixtures) ", ")
+                      "; if a fixture was removed on purpose, drop its name here"))))
+
+;; The strings of want that got doesn't hold.
+(def- missing-strings ((want (list str)) (got (list str))) -> (list str)
+  (cond
+    ((null want) nil)
+    ((has-str-p (car want) got) (missing-strings (cdr want) got))
+    (t (cons (car want) (missing-strings (cdr want) got)))))
+
 ;; Statically checks that every .aln harness under tests/, bench/ and examples/ that compiles alien_ml_rt.c or
 ;; alien_ml_rt_lib.c (directly, through an #include shim, or through a C fixture that includes it) carries a leaf link input.
 (def- verify-caller-wiring! () -> bool (!io !fs-ro)
@@ -1311,7 +1330,7 @@
          (res (scan-wiring paths fixtures (wiring-allowlist) nil nil nil))
          (callers (nth 0 res))
          (bad (nth 1 res)))
-    (expect-true (cat "scan found the C fixtures that include the runtime (got " (str (length fixtures)) ")") (fx>= (length fixtures) 8) "")
+    (check-named-fixtures! fixtures)
     (expect-true (cat "scan found at least 50 runtime-compiling harnesses (got " (str (length callers)) ")") (fx>= (length callers) 50) "")
     (check-allowlist-live! (wiring-allowlist) (nth 2 res))
     (verify-allowlist-honest! (wiring-allowlist))
