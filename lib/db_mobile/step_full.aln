@@ -648,7 +648,7 @@
                         (sstep/searchstepout-resp so) (sstep/searchstepout-poisoned so))))
 
   ;; Execute one decoded ADMQ Msg under FullState (clears stale publish metadata before non-core ops!).
-  (def full-step-msg ((st0 FullState) (msg pr/Msg)) -> FullStepOut
+  (def- run-msg ((st0 FullState) (msg pr/Msg)) -> FullStepOut
     (let* ((ss0 (fullstate-search st0))
            (c (core/core-state-clear-step-meta (sstep/searchstate-core ss0)))
            (st (make-fullstate (sstep/search-state-with-core ss0 c) (fullstate-vectors st0)
@@ -670,6 +670,17 @@
              (handle-vec-maintain st act xs)
              (wrap-search-out st (sstep/search-step-msg (fullstate-search st) msg)))))
         (t (wrap-search-out st (sstep/search-step-msg (fullstate-search st) msg))))))
+
+  ;; Restore the previous state if the response could not be encoded.
+  (def- out-or-undo ((st FullState) (out FullStepOut)) -> FullStepOut
+    (let ((resp (fullstepout-resp out)))
+      (if (ss/step-undone-p resp (fullstepout-poisoned out))
+        (make-fullstepout st resp nil)
+        out)))
+
+  ;; Execute a decoded request, restoring the previous state if its result does not fit.
+  (def full-step-msg ((st FullState) (msg pr/Msg)) -> FullStepOut
+    (out-or-undo st (run-msg st msg)))
 
   ;; Fast-path OP-VECTOR-SEARCH (`op = 21`) bypass for unfiltered non-hybrid ADMQ frames: verifies header/CRC32C,
   ;; extracts `[sid, MvList(dim MvReal), k, ef, exact, MvNull, MvNull, MvReal(rrfk)]` with zero intermediate Mv/vec allocs,
@@ -723,8 +734,8 @@
                           ((res/Err _) nil)
                           ((res/Ok hs) (vec-hits-ok st hs))))))))))))))
 
-  ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it under FullState.
-  (def full-step-raw-budget ((st FullState) (raw str) (budget i64)) -> FullStepOut
+  ;; Run one raw ADMQ request: the fast paths first, then the full decoder.
+  (def- run-raw ((st FullState) (raw str) (budget i64)) -> FullStepOut
     (let ((fast (fast-step-vector-search st raw budget)))
       (if (not (null fast))
         fast
@@ -738,7 +749,12 @@
               (core/stepout-resp fo) (core/stepout-poisoned fo))
             (match (pr/admq-decode raw budget)
               ((res/Err pe) (fail-out st (sc/status-from-proto pe) (pr/proto-err-msg pe)))
-              ((res/Ok msg) (full-step-msg st msg))))))))
+              ((res/Ok msg) (run-msg st msg))))))))
+
+  ;; Execute one raw ADMQ binary request under an explicit heap budget. A step whose result does not fit in a response
+  ;; changes nothing, here or in the indexes and vectors.
+  (def full-step-raw-budget ((st FullState) (raw str) (budget i64)) -> FullStepOut
+    (out-or-undo st (run-raw st raw budget)))
 
   ;; Decode one raw ADMQ binary request and execute it under FullState.
   (def full-step-raw ((st FullState) (raw str)) -> FullStepOut

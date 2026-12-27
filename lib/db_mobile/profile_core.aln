@@ -7,7 +7,7 @@
 (import db_mobile.step_core :as core)
 (import db_mobile.ffi_lib :as fl)
 
-;; Step callback bridging CoreState to admq-decode + core-step-msg with wasm32 total-cap enforcement
+;; Step callback using the guarded decoded entry point with wasm32 total-cap enforcement
 ;; (preserves the quarantined local OP-WRITE shortcut while omitting the heavy zero-Mv bypass decoders on wasm32).
 (def- core-step-cb ((st core/CoreState) (raw str)) -> (pair core/CoreState (pair str bool))
   (let* ((out (if (core/core-quarantined-write-p st raw)

@@ -1312,7 +1312,7 @@
   (def- local-on-create ((_rid i64) (_tbls (list val/MobileTable))) -> i64 0)
 
   ;; Execute one decoded ADMQ Msg against LocalState (PROFILE-LOCAL; rejects sync/search/vector ops).
-  (def local-step-msg ((st0 LocalState) (msg pr/Msg)) -> LocalStepOut
+  (def- run-msg ((st0 LocalState) (msg pr/Msg)) -> LocalStepOut
     (let ((st (ss/core-state-clear-step-meta st0)) (op (pr/msg-code msg)) (body (pr/msg-body msg)))
       (cond
         ((and (fx= (ss/corestate-phase st) (ss/PHASE-POISONED))
@@ -1355,6 +1355,10 @@
         ((fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (handle-ckpt-read-chunk st body))
         ((fx= op (pr/OP-CHECKPOINT-ATTACH-EXT)) (handle-ckpt-attach-ext st body))
         (t (ss/core-fail-code st (sc/STATUS-UNKNOWN-OP))))))
+
+  ;; Execute a decoded request, restoring the previous state if its result does not fit.
+  (def local-step-msg ((st LocalState) (msg pr/Msg)) -> LocalStepOut
+    (ss/core-out-or-undo st (run-msg st msg)))
 
   ;; Zero-Mv-allocation fast path for local ADMQ OP-WRITE on a READY LocalState threading VerifiedCache & quarantine.
   (def- fast-step-local-write ((st0 LocalState) (raw str) (budget i64)) -> (? LocalStepOut)
@@ -1435,8 +1439,8 @@
                                                             (en/stageresult-flush-before-publish sr) tids)))
                           (values st1 0 tot spec))))))))))))))
 
-  ;; Decode one raw ADMQ binary request under an explicit heap budget and execute it on LocalState.
-  (def local-step-raw-budget ((st LocalState) (raw str) (budget i64)) -> LocalStepOut
+  ;; Run one raw ADMQ request: the fast paths first, then the full decoder.
+  (def- run-raw ((st LocalState) (raw str) (budget i64)) -> LocalStepOut
     (let ((fast (fast-step-get st raw budget)))
       (if (not (null fast))
         fast
@@ -1448,7 +1452,11 @@
                 fo
                 (match (pr/admq-decode raw budget)
                   ((res/Err pe) (ss/core-fail-code st (sc/status-from-proto pe)))
-                  ((res/Ok msg) (local-step-msg st msg))))))))))
+                  ((res/Ok msg) (run-msg st msg))))))))))
+
+  ;; Execute one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32). A step whose
+  ;; result does not fit in a response changes nothing.
+  (def local-step-raw-budget ((st LocalState) (raw str) (budget i64)) -> LocalStepOut (ss/core-out-or-undo st (run-raw st raw budget)))
 
   ;; Decode one raw ADMQ binary request under st's heap decode budget and execute it on LocalState.
   (def local-step-raw ((st LocalState) (raw str)) -> LocalStepOut

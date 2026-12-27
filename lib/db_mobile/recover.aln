@@ -807,9 +807,9 @@
   ;; of each log) or the scan rep of the log files (end, frames, last LSN of each log) names. -1 when nobody knows what a
   ;; listed log holds:
   ;; - it has more than its header, or an unknown size, and rep did not scan it;
-  ;; - it has more than its header, and rep reports neither a frame nor a torn tail in it. A log is exempt when the next
-  ;;   one starts at the same LSN, so that it must be empty: bytes behind its end are a torn append, which a scan of a
-  ;;   closed log does not report.
+  ;; - its size is not that of a bare header, rep has no frame of it, and the scan saw no torn tail in any log (the flag is
+  ;;   for the whole scan). A log is exempt when the next one starts at the same LSN, so that it must be empty: the bytes
+  ;;   behind its end are a torn append or padding, which a scan of a closed log does not report.
   (def manifest-replay-end ((m sg/Manifest) (rep ReplayResult) (lsz (map i64 i64))) -> i64
     (let ((fr (sg/manifest-durable-frontier m)) (fin (replayresult-final-lsn rep)))
       (replay-end-loop (sg/manifest-logs m) rep lsz (frames-end (replayresult-frames rep) (if (fx> fin fr) fin fr)))))

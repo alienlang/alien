@@ -1,0 +1,212 @@
+;;; A step whose result does not fit in a response changes nothing: the host gets a protocol error and never sees the
+;;; frame, id or change that the new state would count on. Every operation that can have such a result, in every profile,
+;;; and that the next normal step works.
+;;; Pure (--caps none --strict-types). Prints 0 when every check passes.
+
+(import result :as res)
+(import db_mobile.proto :as pr)
+(import db_mobile.log :as lg)
+(import db_mobile.segment :as sg)
+(import db_mobile.validate :as val)
+(import db_mobile.engine :as en)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_state :as ss)
+(import db_mobile.step_local :as loc)
+(import db_mobile.step_core :as core)
+(import db_mobile.step_search :as srch)
+(import db_mobile.step_full :as full)
+
+;; A profile: how to run an operation on its state.
+(struct (Prof s) (name str) (st0 s) (step (fn (s str) (pair s str))))
+;; Outcome of one operation.
+(struct (Reply s) (st s) (code i64) (xs (vec pr/Mv)))
+
+;; Fail the test with the name of the case.
+(def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+;; A list value.
+(def- l ((xs (vec pr/Mv))) -> pr/Mv (pr/MvList xs))
+;; Status of a result that did not fit.
+(def- TOO-LARGE () -> i64 (sc/status-from-proto (pr/ProtoTooLarge)))
+;; Free space that a host reports.
+(def- FREE () -> i64 67108864)
+
+;; Run one operation.
+(def- (call s) ((p (Prof s)) (st s) (op i64) (args (vec pr/Mv))) -> (Reply s)
+  (match (pr/admq-encode op (l args))
+    ((res/Err _) (error "encode"))
+    ((res/Ok raw)
+     (let ((o (funcall (prof-step p) st raw)))
+       (match (pr/admr-decode (cdr o) (pr/ADMP-MAX-HEAP-BYTES))
+         ((res/Err _) (error "decode"))
+         ((res/Ok m) (let ((xs (sc/mv-as-list (pr/msg-body m)))) (make-reply (car o) (pr/msg-code m) (if (null xs) (vec) xs)))))))))
+;; The same for an operation that must succeed.
+(def- (ok s) ((p (Prof s)) (st s) (op i64) (args (vec pr/Mv))) -> (Reply s)
+  (let ((r (call p st op args)))
+    (if (fx= (reply-code r) (sc/STATUS-OK)) r (error (cat "FAIL: " (prof-name p) " op " (str op) " status " (str (reply-code r)))))))
+;; An operation whose result does not fit: the error, and the very state from before.
+(def- (undone s) ((p (Prof s)) (what str) (st s) (op i64) (args (vec pr/Mv))) -> bool
+  (let ((r (call p st op args)))
+    (and (chk (cat (prof-name p) ": " what " does not fit, status " (str (reply-code r))) (fx= (reply-code r) (TOO-LARGE)))
+         (chk (cat (prof-name p) ": " what " changes nothing") (eq (reply-st r) st)))))
+
+;; Integer, bytes and flag field i of a reply.
+(def- (r-int s) ((r (Reply s)) (i i64)) -> i64 (match (vec-ref (reply-xs r) i) ((pr/MvInt n) n) (_ (error "r-int"))))
+(def- (r-bytes s) ((r (Reply s)) (i i64)) -> str (match (vec-ref (reply-xs r) i) ((pr/MvBytes b) b) (_ "")))
+(def- (r-flag s) ((r (Reply s)) (i i64)) -> bool (match (vec-ref (reply-xs r) i) ((pr/MvBool b) b) (_ (error "r-flag"))))
+
+;; n bytes of text.
+(def- text-of ((n i64)) -> str
+  (let ((u "abcdefgh")) (if (fx<= n 8) (sub u 0 n) (let ((h (text-of (fx/ n 2)))) (cat h h (if (fx= (fxand n 1) 1) "x" ""))))))
+;; A new database with the synced table 1 (id, a text) at the given sync mode.
+(def- (new-db s) ((p (Prof s)) (gran i64) (rid i64)) -> s
+  (let* ((col (lambda ((id i64) (nm str) (ty i64) (mb i64)) -> pr/Mv
+                (l (vec (pr/MvInt id) (pr/MvStr nm) (pr/MvInt ty) (pr/MvBool nil) (pr/MvBool (fx> mb 0)) (pr/MvInt mb)
+                        (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))))
+         (tbl (l (vec (pr/MvInt 1) (pr/MvStr "t") (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
+                      (l (vec (col 1 "id" 0 0) (col 2 "a" 3 1000000)))))))
+    (reply-st (ok p (prof-st0 p) (pr/OP-CREATE)
+                  (vec (l (vec tbl)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt 67108864)
+                       (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes "salt0001") (pr/MvInt rid))))))
+;; Make the frame at LSN n durable.
+(def- (durable s) ((p (Prof s)) (st s) (n i64)) -> s
+  (reply-st (ok p (reply-st (ok p st (pr/OP-PERSISTED) (vec (pr/MvInt n)))) (pr/OP-FLUSHED) (vec (pr/MvInt n)))))
+;; Write one operation, which must get LSN n, and make it durable.
+(def- (commit s) ((p (Prof s)) (st s) (n i64) (op pr/Mv)) -> s
+  (let ((r (ok p st (pr/OP-WRITE) (vec (l (vec op)) (pr/MvInt (FREE)) (pr/MvInt (fx+ 1000 n))))))
+    (progn (chk (cat (prof-name p) ": the next frame follows the last one") (fx= (r-int r 0) n)) (durable p (reply-st r) n))))
+;; Put row pk with n bytes, and delete it.
+(def- row-op ((pk i64) (n i64)) -> pr/Mv
+  (l (vec (pr/MvInt 2) (pr/MvInt 1) (l (vec (pr/MvInt pk) (l (vec (pr/MvInt pk) (pr/MvStr (text-of n)))))))))
+(def- del-op ((pk i64)) -> pr/Mv (l (vec (pr/MvInt 4) (pr/MvInt 1) (pr/MvInt pk))))
+;; Put rows lo to hi, one frame each, from LSN n on.
+(def- (put-rows s) ((p (Prof s)) (st s) (n i64) (lo i64) (hi i64) (bytes i64)) -> s
+  (if (fx> lo hi) st (put-rows p (commit p st n (row-op lo bytes)) (fx+ n 1) (fx+ lo 1) hi bytes)))
+
+;; Query for rows lo to hi with room for 16 MB (the default stops at the limit of a response), and a subscription to it.
+(def- rows-query ((lo i64) (hi i64)) -> (vec pr/Mv)
+  (vec (pr/MvInt 1) (l (vec (pr/MvInt 1) (pr/MvInt lo) (pr/MvInt hi))) (pr/MvNull) (pr/MvNull) (pr/MvNull) (pr/MvNull)
+       (l (vec (pr/MvInt 1000000) (pr/MvInt 16777216) (pr/MvInt 10000))) (pr/MvInt 0)))
+(def- watch ((lo i64) (hi i64)) -> (vec pr/Mv) (vec (l (vec (pr/MvInt 1))) (sc/mv-list-0) (l (rows-query lo hi))))
+;; Ids that a poll reports as changed.
+(def- (changed s) ((p (Prof s)) (st s)) -> (list i64)
+  (match (sc/mv-to-i64-list (vec-ref (reply-xs (ok p st (pr/OP-POLL) (vec))) 0)) ((res/Ok xs) xs) ((res/Err _) (error "changed"))))
+
+;; Reads and subscriptions over five rows of 900,000 bytes, of which four fit in a response.
+(def- (read-cases s) ((p (Prof s))) -> bool
+  (let* ((st (put-rows p (new-db p 0 7) 1 1 4 900000)) (nm (prof-name p))
+         (sub1 (ok p st (pr/OP-SUBSCRIBE) (watch 1 9))) (id (r-int sub1 0)) (ask (vec (pr/MvInt id)))
+         (grown (commit p (reply-st sub1) 5 (row-op 5 900000)))
+         (back (commit p grown 6 (del-op 5))) (same (ok p back (pr/OP-SUBSCRIPTION-RESULT) ask))
+         (less (commit p (reply-st same) 7 (del-op 4))) (new (ok p less (pr/OP-SUBSCRIPTION-RESULT) ask)))
+    (and (undone p "a new subscription" grown (pr/OP-SUBSCRIBE) (watch 1 9))
+         (undone p "a query" grown (pr/OP-QUERY) (rows-query 1 9))
+         (chk (cat nm ": a lost subscription takes no id") (fx= (r-int (ok p grown (pr/OP-SUBSCRIBE) (watch 1 2)) 0) (fx+ id 1)))
+         (undone p "a changed result" grown (pr/OP-SUBSCRIPTION-RESULT) ask)
+         (chk (cat nm ": the change is still open") (equal (changed p grown) (list id)))
+         (chk (cat nm ": back to the last result") (and (not (r-flag same 0)) (null (changed p (reply-st same)))))
+         (chk (cat nm ": a change that fits arrives") (and (r-flag new 0) (null (changed p (reply-st new))))))))
+
+;; ---------------------------------------------------------------------------
+;; Sync steps
+;; ---------------------------------------------------------------------------
+
+;; Join or create group 5 at LSN 1.
+(def- (grouped s) ((p (Prof s)) (rid i64) (op i64)) -> s (durable p (reply-st (ok p (new-db p 1 rid) op (vec (pr/MvInt 5) (pr/MvInt (FREE))))) 1))
+;; Arguments of a step: role 0 answers a request, role 1 takes an answer.
+(def- step-args ((role i64) (wire str)) -> (vec pr/Mv)
+  (vec (pr/MvInt role) (pr/MvStr "peer") (pr/MvBytes wire) (pr/MvInt 5000) (pr/MvInt 10000) (pr/MvInt (FREE))))
+;; Persist the frame of a sync reply, if it has one.
+(def- (keep s) ((p (Prof s)) (r (Reply s))) -> s (if (fx= (r-int r 3) 0) (reply-st r) (durable p (reply-st r) (r-int r 3))))
+
+;; Run a pass of a with b until a step does not fit. 1 when the answering side b was undone, 2 for the asking side, and
+;; 0 when the pass ended. After the undone step that side writes a row at its next LSN, which is only right if the step
+;; left nothing behind.
+(def- (pass s) ((p (Prof s)) (a (Reply s)) (b s) (na i64) (nb i64) (fuel i64)) -> i64
+  (cond
+    ((fx<= fuel 0) (error "pass"))
+    ((not (fx= (r-int a 0) 1)) 0)
+    (t
+     (let* ((a1 (keep p a)) (na1 (if (fx= (r-int a 3) 0) na (fx+ na 1))) (q (step-args 0 (r-bytes a 1)))
+            (rb (call p b (pr/OP-SYNC-STEP) q)))
+       (if (not (fx= (reply-code rb) (sc/STATUS-OK)))
+         (progn (undone p "an answer" b (pr/OP-SYNC-STEP) q) (commit p (reply-st rb) nb (row-op 900 8)) 1)
+         (let* ((nb1 (if (fx= (r-int rb 3) 0) nb (fx+ nb 1))) (b1 (keep p rb)) (w (step-args 1 (r-bytes rb 0)))
+                (ra (call p a1 (pr/OP-SYNC-STEP) w)))
+           (if (not (fx= (reply-code ra) (sc/STATUS-OK)))
+             (let ((a2 (reply-st (ok p (reply-st ra) (pr/OP-SYNC-ABORT) (vec (pr/MvStr "peer"))))))
+               (progn (undone p "a next request" a1 (pr/OP-SYNC-STEP) w) (commit p a2 na1 (row-op 900 8)) 2))
+             (pass p ra b1 na1 nb1 (fx- fuel 1)))))))))
+
+;; Pass between a device with the rows of fill-a and one with those of fill-b.
+(def- (sync-case s) ((p (Prof s)) (fill-a (fn (s) (pair s i64))) (fill-b (fn (s) (pair s i64)))) -> i64
+  (let* ((a (funcall fill-a (grouped p 11 (pr/OP-SYNC-CREATE-GROUP)))) (b (funcall fill-b (grouped p 12 (pr/OP-SYNC-JOIN)))))
+    (pass p (ok p (car a) (pr/OP-SYNC-PASS) (vec (pr/MvStr "peer") (pr/MvInt 1) (pr/MvInt 40))) (car b) (cdr a) (cdr b) 40)))
+
+;; Two passes each produce a step too large for its response. The answer combines a 2.4 MB frame with three rows
+;; of 650,000 bytes. The next request follows a 3.6 MB frame for rows 3 and 10, in a leaf next to rows 17 and 20.
+(def- sync-cases ((p (Prof core/CoreState))) -> bool
+  (let* ((two (lambda ((st core/CoreState)) -> (pair core/CoreState i64) (cons (put-rows p st 2 1 2 600000) 4)))
+         (three (lambda ((st core/CoreState)) -> (pair core/CoreState i64) (cons (put-rows p st 2 3 5 650000) 5)))
+         (leaf (lambda ((st core/CoreState)) -> (pair core/CoreState i64)
+                 (cons (put-rows p (put-rows p st 2 3 3 900000) 3 10 10 900000) 4)))
+         (sizes (list (cons 2 8) (cons 9 8) (cons 16 8) (cons 17 700000) (cons 19 8) (cons 20 700000) (cons 70 8)))
+         (many (lambda ((st core/CoreState)) -> (pair core/CoreState i64) (put-runs p st 2 1 sizes))))
+    (and (chk (cat (prof-name p) ": the answering side") (fx= (sync-case p two three) 1))
+         (chk (cat (prof-name p) ": the asking side") (fx= (sync-case p many leaf) 2)))))
+;; Rows from pk on, in runs (last key . bytes), without the first row of the run after key 2 and after key 9.
+(def- put-runs ((p (Prof core/CoreState)) (st core/CoreState) (n i64) (pk i64) (runs (list (pair i64 i64)))) -> (pair core/CoreState i64)
+  (if (null runs) (cons st n)
+    (let* ((hi (car (car runs))) (lo (if (or (fx= pk 3) (fx= pk 10)) (fx+ pk 1) pk)))
+      (put-runs p (put-rows p st n lo hi (cdr (car runs))) (fx+ n (fx+ (fx- hi lo) 1)) (fx+ hi 1) (cdr runs)))))
+
+;; ---------------------------------------------------------------------------
+;; The rule itself
+;; ---------------------------------------------------------------------------
+
+;; Which outcomes are undone, and that a write or a group frame always fits.
+(def- rule-cases () -> bool
+  (let* ((s0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES))) (s1 (ss/core-state-poison s0 nil))
+         (undo? (lambda ((code i64) (pois bool)) -> bool
+                  (eq (ss/stepout-state (ss/core-out-or-undo s0 (ss/make-stepout s1 (sc/mv-err-resp code "x") pois))) s0)))
+         (tids (val-tids 1 (val/MAX-TABLES) nil)))
+    (and (chk "protocol errors are undone" (and (undo? 1 nil) (undo? 12 nil) (undo? 16 nil)))
+         (chk "other errors are not" (not (or (undo? 17 nil) (undo? 108 nil) (undo? 901 nil) (undo? 914 nil))))
+         (chk "a result is not" (not (sc/resp-proto-err-p (sc/mv-ok-resp (pr/MvInt 1)))))
+         (chk "a poisoned handle stays poisoned" (not (undo? 1 t)))
+         (chk "a list that is too long is a protocol error"
+              (sc/resp-proto-err-p (sc/mv-ok-resp (pr/MvList (vec-make (fx+ (pr/ADMP-MAX-LIST-ITEMS) 1) (pr/MvNull))))))
+         (chk "the largest write fits"
+              (fx> (sc/write-ok-resp-total (fx- (lg/ADML-MAX-FRAME-BYTES) (lg/ADML-FRAME-OVERHEAD)) tids) 0)))))
+;; Table ids lo to hi.
+(def- val-tids ((lo i64) (hi i64) (acc (list i64))) -> (list i64) (if (fx> lo hi) acc (val-tids (fx+ lo 1) hi (cons lo acc))))
+
+;; Decode the same wire request before exercising the decoded entry point.
+(def- request-msg ((raw str)) -> pr/Msg
+  (match (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES))
+    ((res/Ok msg) msg)
+    ((res/Err _) (error "request decode"))))
+
+;; The four profiles, with raw and decoded entry points where applicable.
+(def- p-local ((decoded? bool)) -> (Prof loc/LocalState)
+  (make-prof (if decoded? "local decoded" "local raw") (loc/local-state-new (pr/ADMP-MAX-HEAP-BYTES))
+             (lambda ((st loc/LocalState) (raw str)) -> (pair loc/LocalState str)
+               (let ((o (if decoded? (loc/local-step-msg st (request-msg raw)) (loc/local-step-raw st raw)))) (cons (loc/local-stepout-state o) (loc/local-stepout-resp o))))))
+(def- p-core () -> (Prof core/CoreState)
+  (make-prof "core" (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES))
+             (lambda ((st core/CoreState) (raw str)) -> (pair core/CoreState str)
+               (let ((o (core/core-step-raw st raw))) (cons (core/stepout-state o) (core/stepout-resp o))))))
+(def- p-search ((decoded? bool)) -> (Prof srch/SearchState)
+  (make-prof (if decoded? "search decoded" "search raw") (srch/search-state-new (sc/PROFILE-SEARCH) (pr/ADMP-MAX-HEAP-BYTES))
+             (lambda ((st srch/SearchState) (raw str)) -> (pair srch/SearchState str)
+               (let ((o (if decoded? (srch/search-step-msg st (request-msg raw)) (srch/search-step-raw st raw)))) (cons (srch/searchstepout-state o) (srch/searchstepout-resp o))))))
+(def- p-full ((decoded? bool)) -> (Prof full/FullState)
+  (make-prof (if decoded? "full decoded" "full raw") (full/full-state-new (pr/ADMP-MAX-HEAP-BYTES))
+             (lambda ((st full/FullState) (raw str)) -> (pair full/FullState str)
+               (let ((o (if decoded? (full/full-step-msg st (request-msg raw)) (full/full-step-raw st raw)))) (cons (full/fullstepout-state o) (full/fullstepout-resp o))))))
+
+(def main () -> i64
+  (if (and (rule-cases) (read-cases (p-core))
+           (read-cases (p-local nil)) (read-cases (p-search nil)) (read-cases (p-full nil))
+           (read-cases (p-local t)) (read-cases (p-search t)) (read-cases (p-full t))
+           (sync-cases (p-core)))
+    0 1))

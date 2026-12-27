@@ -11,7 +11,7 @@
     status-from-stored status-from-admc status-from-search status-from-search-seg status-from-vec
     mv-at mv-as-int mv-as-bool-tag mv-as-str mv-as-bytes mv-as-real mv-as-list
     mv-list-0
-    mv-ok-resp mv-err-resp
+    mv-ok-resp mv-err-resp resp-proto-err-p
     fast-decode-get-req fast-decode-write-req-vcache
     encode-get-ok-resp encode-get-body encode-query-rows-ok-resp encode-range-body encode-range-body-checked
     encode-delta-range-body encode-write-ok-resp encode-write-ok-resp-parts encode-write-ok-resp-direct
@@ -154,6 +154,10 @@
     (match (pr/admr-encode (STATUS-OK) body)
       ((res/Ok b) b)
       ((res/Err e) (mv-err-resp (status-from-proto e) "admp: message over the size limit"))))
+
+  ;; True iff an encoded response carries a protocol error (status 1 to 16) in place of a result.
+  (def resp-proto-err-p ((resp str)) -> bool
+    (and (fx>= (len resp) 16) (let ((s (bytes-u32-at resp 12))) (and (fx>= s 1) (fx<= s 16)))))
 
   ;; ---------------------------------------------------------------------------
   ;; List & Scalar Converters (100% Tail-Recursive)

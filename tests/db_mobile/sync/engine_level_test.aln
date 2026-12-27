@@ -566,6 +566,7 @@
                      (put (put (put (map) 4 100) 5 s5) 6 s6)))))
          (none (list (rc/make-closedlog (log 4 1) 0) (rc/make-closedlog (log 5 9) 0)))
          (torn4 (rc/make-replayresult nil 0 (list (rc/make-closedlog (log 4 1) 0)) t))
+         (no5 (rc/make-replayresult nil 8 (list (rc/make-closedlog (log 4 1) 8) (rc/make-closedlog (log 5 9) 8)) nil))
          (rep5 (rc/make-replayresult nil 8 (list (rc/make-closedlog (log 4 1) 8) (rc/make-closedlog (log 5 9) 12)) nil)))
     (and (chk "kept state by segment kind"
               (and (fx= (rc/manifest-kept (mk (list (seg 1 "genesis.adms") (seg 2 "seg-3-0.adms")) two 2 5)) 0)
@@ -587,6 +588,9 @@
                    (fx= (rc/manifest-replay-end (mk nil two 2 5) (rc/make-replayresult nil 0 none nil) (put lsz 4 36)) 8)
                    (fx= (rc/manifest-replay-end (mk nil two 2 5) rep (put lsz 5 37)) -1)
                    (fx= (rc/manifest-replay-end (mk nil two 2 5) torn4 (put lsz 5 37)) -1)
+                   ;; A file shorter than a header is not a bare header either, even an empty one.
+                   (fx= (rc/manifest-replay-end (mk nil two 2 5) no5 lsz) 8) (fx= (rc/manifest-replay-end (mk nil two 2 5) no5 (put lsz 5 35)) -1)
+                   (fx= (rc/manifest-replay-end (mk nil two 2 5) no5 (put lsz 5 1)) -1) (fx= (rc/manifest-replay-end (mk nil two 2 5) no5 (put lsz 5 0)) -1)
                    ;; Log 6 starts where log 5 starts, so 5 is empty. That says nothing about 4, about 6 itself, about a log
                    ;; the scan did not read, or about an end before the start.
                    (fx= (end3 8 8 8 100 36) 8) (fx= (end3 0 8 8 100 36) -1) (fx= (end3 8 8 8 100 100) -1) (fx= (end3 8 -1 8 100 36) -1)

@@ -852,7 +852,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Execute one decoded ADMQ Msg against CoreState; poisoned handles reject all ops except stats/poll.
-  (def core-step-msg ((st0 CoreState) (msg pr/Msg)) -> StepOut
+  (def- run-msg ((st0 CoreState) (msg pr/Msg)) -> StepOut
     (let ((st (ss/core-state-clear-step-meta st0)) (op (pr/msg-code msg)) (body (pr/msg-body msg)))
       (cond
         ((and (fx= (ss/corestate-phase st) (ss/PHASE-POISONED))
@@ -895,6 +895,10 @@
         ((fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (loc/handle-ckpt-read-chunk st body))
         ((fx= op (pr/OP-CHECKPOINT-ATTACH-EXT)) (loc/handle-ckpt-attach-ext st body))
         (t (ss/core-fail-code st (sc/STATUS-UNKNOWN-OP))))))
+
+  ;; Execute a decoded request, restoring the previous state if its result does not fit.
+  (def core-step-msg ((st CoreState) (msg pr/Msg)) -> StepOut
+    (ss/core-out-or-undo st (run-msg st msg)))
 
   ;; True iff raw targets the local-table OP-WRITE fast-path header on a quarantined READY CoreState.
   (def core-quarantined-write-p ((st0 CoreState) (raw str)) -> bool
@@ -990,8 +994,8 @@
   (def core-fast-step-open-select ((st CoreState) (raw str) (budget i64)) -> (? StepOut)
     (sopen/fast-step-open-select st raw budget))
 
-  ;; Decode one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32) and execute it.
-  (def core-step-raw-budget ((st CoreState) (raw str) (budget i64)) -> StepOut
+  ;; Run one raw ADMQ request: the fast paths first, then the full decoder.
+  (def- run-raw ((st CoreState) (raw str) (budget i64)) -> StepOut
     (let ((fast (loc/fast-step-get st raw budget)))
       (if (not (null fast)) fast
         (let ((fw (fast-step-core-write st raw budget)))
@@ -1000,7 +1004,11 @@
               (if (not (null fo)) fo
                 (match (pr/admq-decode raw budget)
                   ((res/Err pe) (ss/core-fail-code st (sc/status-from-proto pe)))
-                  ((res/Ok msg) (core-step-msg st msg))))))))))
+                  ((res/Ok msg) (run-msg st msg))))))))))
+
+  ;; Execute one raw ADMQ binary request under an explicit heap budget (e.g. admq-wasm-budget on wasm32). A step whose
+  ;; result does not fit in a response changes nothing.
+  (def core-step-raw-budget ((st CoreState) (raw str) (budget i64)) -> StepOut (ss/core-out-or-undo st (run-raw st raw budget)))
 
   ;; Decode one raw ADMQ binary request under st's heap decode budget and execute it cleanly.
   (def core-step-raw ((st CoreState) (raw str)) -> StepOut

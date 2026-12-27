@@ -36,7 +36,8 @@
     core-state-invalidate-struct core-state-poison core-state-clear-step-meta
     core-state-quiescent-p core-op-allowed-during-ckpt-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p core-segs-supported-p
-    patch-manifest-structs patch-manifest-ckpt core-make-out core-fail-out core-fail-code core-eng-fail core-ok-out)
+    patch-manifest-structs patch-manifest-ckpt core-make-out core-fail-out core-fail-code core-eng-fail core-ok-out
+    step-undone-p core-out-or-undo)
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
@@ -614,4 +615,14 @@
     (let ((resp (sc/mv-ok-resp body)))
       (if (fx< (len resp) 0)
         (core-ok-out st body)
-        (core-make-out st resp (fx= (corestate-phase st) (PHASE-POISONED)))))))
+        (core-make-out st resp (fx= (corestate-phase st) (PHASE-POISONED))))))
+
+  ;; True iff a finished step must be undone: its result did not fit in a response, so the host got a protocol error and
+  ;; will never see the frame, id or segment that the new state counts on. A poisoned handle stays poisoned.
+  (def step-undone-p ((resp str) (pois bool)) -> bool (and (not pois) (sc/resp-proto-err-p resp)))
+
+  ;; The outcome of a whole step on st0: out, or the error on the state before the step when out must be undone.
+  (def (core-out-or-undo r m) ((st0 (CoreState r m)) (out (StepOut (CoreState r m)))) -> (StepOut (CoreState r m))
+    (if (step-undone-p (stepout-resp out) (stepout-poisoned out))
+      (core-make-out st0 (stepout-resp out) nil)
+      out)))

@@ -76,6 +76,48 @@
       (bind "storedWide" (await (call (ref "stored") "StoredWide" (big "65536") 70 (call (field "x" "repeat") 65536)
         (ref "wideQ") (big "4607318") 1)))))
 
+  ;; Exercise oversized subscription responses through the shipped core WebAssembly ABI.
+  (def- core-response-limit () -> (list any)
+    `((bind "limitBridge" (new (ref "WasmBridge") (ref "coreWasmMod")))
+      (bind "responseLimit" (undefined))
+      (attempt
+        ((bind "run" (callback ("op" "body" "required")
+           ((return (call (field (ref "limitBridge") "exec") (field (field (ref "C") "OP") (ref "op"))
+             (ref "body") (object (entry "throwOnError" (ref "required"))))))))
+         (call (ref "run") "CREATE"
+           (array (array (array (big "1") "notes" (big "1") "id" (big "0") (big "0")
+             (array (array (big "1") "id" (big "0") (false) (false) (big "0") (false) (big "0") (big "0"))
+               (array (big "2") "title" (big "3") (false) (true) (big "1000000") (false) (big "0") (big "0")))))
+             (big "1") (big "2") (big "1") (big "67108864") (big "1048576") (big "1")
+             (call (field (new (ref "Uint8Array") 8) "fill") 7) (big "1")) (true))
+         (bind "text" (call (field "a" "repeat") 900000))
+         (bind "write" (callback ("pk")
+           ((bind "r" (call (ref "run") "WRITE"
+              (array (array (array (big "2") (big "1") (array (ref "pk") (array (ref "pk") (ref "text")))))
+                (big "67108864") (ref "pk")) (true)))
+            (bind "lsn" (field (field (ref "r") "body") 0))
+            (call (ref "run") "PERSISTED" (array (ref "lsn")) (true))
+            (call (ref "run") "FLUSHED" (array (ref "lsn")) (true)))))
+         (count ((bind "pk" (big "1"))) (lt (ref "pk") (big "5")) (set (ref "pk") (add (ref "pk") (big "1")))
+           ((call (ref "write") (ref "pk"))))
+         (bind "watch" (callback ("hi" "required")
+           ((return (call (ref "run") "SUBSCRIBE"
+              (array (array (big "1")) (array)
+                (array (big "1") (array (big "1") (big "1") (ref "hi")) (null) (null) (null) (null)
+                  (array (big "1000000") (big "16777216") (big "10000")) (big "0"))) (ref "required"))))))
+         (bind "id" (field (field (call (ref "watch") (big "9") (true)) "body") 0))
+         (call (ref "write") (big "5"))
+         (bind "bad" (call (ref "watch") (big "9") (false)))
+         (bind "next" (call (ref "watch") (big "2") (true)))
+         (bind "changed" (call (ref "run") "SUBSCRIPTION_RESULT" (array (ref "id")) (false)))
+         (bind "poll" (call (ref "run") "POLL" (array) (true)))
+         (set (ref "responseLimit")
+           (array (same (field (ref "bad") "status") 1)
+             (same (field (field (ref "next") "body") 0) (add (ref "id") (big "1")))
+             (same (field (ref "changed") "status") 1)
+             (call (ref "exact") (field (field (ref "poll") "body") 0) (array (ref "id"))))))
+        skip () ((call (field (ref "limitBridge") "dispose"))) rethrow)))
+
   ;; Live core/search/full profile workflows, platform probes, and admission limits. Part 1.
   (def- run-live-profiles-part-1 () -> (list any)
     `(
@@ -83,6 +125,7 @@
       (bind "h8" ,(wp/core-host "o8" 404 1024))
       ,@(range-and-delete)
       ,@(stored-bytes)
+      ,@(core-response-limit)
       (bind (fields ("port1" "port1") ("port2" "port2")) (new (ref "MessageChannel")))
       (bind "detach" (call (field (ref "h8") "attachPort") (ref "port1")))
       (bind "env"
@@ -153,6 +196,7 @@
                 (same (field (ref "first") "heapCharged") (big "19894")) (field (ref "first") "hasMore")
                 (same (field (ref "first") "nextPk") (big "0")) (same (field (field (ref "first") "rows") "length") 1)
                 (same (field (field (field (ref "first") "rows") 0) "pk") (big "0"))))
+              (entry "responseLimit" (ref "responseLimit"))
               (entry "stored" (array (spread (ref "stored100k")) (spread (ref "stored1m")) (spread (ref "storedWide"))))
               (entry "oversize" (ref "oversize")) (entry "missing" (ref "missing"))
               (entry "short" (ref "short")) (entry "afterD" (ref "afterD")))))
