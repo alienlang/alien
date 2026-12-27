@@ -1903,6 +1903,40 @@
            "  std::cout << \" \" << int_of(\"-9223372036854775808\") << \"\\n\";\n}\n")
       "98 99 195 bcd 12 0 -7 98 bcd 3 1 9223372036854775807 over -9223372036854775808\n")))
 
+;; Check that `str` spells nil and t the Alien way in Python and C++20. Python used to call the
+;; host `str()` directly, which produced None and True, including for the value a predicate
+;; returned. A literal nil in C++ arrives as `std::nullptr_t` and used to produce nothing at all.
+;; Symbols, strings and exact integers sit beside them as controls. Python has to spell them the same way when `str` is passed as a value,
+;; and an imported `str` wins over the helper, both when it is called and when it is passed.
+(def- xar-st-str-nil-ok (td) (!io !fs !exec)
+  (let* ((src (cat
+                "(def f (x) -> str (str x))\n"
+                "(def probe () -> str\n"
+                "  (cat (str nil) \"|\" (str t) \"|\" (f nil) \"|\" (f t) \"|\"\n"
+                "       (str (< 1 2)) (str (< 2 1)) \"|\" (str 'abc) \"|\" (str \"x\") \"|\"\n"
+                "       (str -5) \"|\" (str 9007199254740993)))\n"))
+         (want "nil|t|nil|t|tnil|abc|x|-5|9007199254740993")
+         (src2 "(def app (g x) (funcall g x))\n(def probe () -> str (cat (app str nil) \"|\" (app str t) \"|\" (app str 5)))\n")
+         (pres2 (xar-parse-lisp src2))
+         (use "(def app (g x) (funcall g x))\n(def probe () -> str (cat (str nil) \"|\" (str 5) \"|\" (app str nil)))\n")
+         (src3 (cat "(module m (export str) (def str (x) (if (null x) \"none\" \"some\")))\n(import m :only (str))\n" use))
+         (pres3 (xar-parse-lisp src3))
+         (src4 (cat "(import extm :only (str))\n" use))
+         (pres4 (xar-parse-lisp src4))
+         (pres (xar-parse-lisp src)))
+    (and (not (null (car pres)))
+         (not (null (car pres2)))
+         (not (null (car pres3)))
+         (not (null (car pres4)))
+         (xar-st-run-py td "imported str python" (xar-st-m-rs src3 (cdr pres3) "py" nil) "print(probe())" "none|some|none")
+         (let ((ext (xar-st-m-rs src4 (cdr pres4) "py" nil)))
+           (and (xar-str-contains-p ext "str(None) + \"|\" + str(5) + \"|\" + app(str, None)") (not (xar-str-contains-p ext "al_str"))))
+         (xar-st-run-py td "str nil/t python" (xar-st-m-rs src (cdr pres) "py" nil) "print(probe())" want)
+         (xar-st-run-py td "str value python" (xar-st-m-rs src2 (cdr pres2) "py" nil) "print(probe())" "nil|t|5")
+         (xar-st-cpp-exec-ok td "cpp_str_nil" src
+           (cat "\n#include <iostream>\nint main() { std::cout << probe() << \"\\n\"; }\n")
+           (cat want "\n")))))
+
 ;; Check C++20 regression text, execution under both host compilers, and deep-render time.
 (def xar-st-cpp-regress (td) (!io !fs !exec)
   (let* ((bidi-rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
@@ -1934,14 +1968,15 @@
           (bind (c-ok c-err) (xar-compile-run-cpp "clang++" cp td "CPP20_REGRESS_OK\n")
             (xar-safe-unlink cp)
             (let* ((lit-ok (xar-st-cpp-str-lit-ok td))
-                   (all-ok (and dos-ok txt-ok g-ok c-ok lit-ok)))
+                   (nil-ok (xar-st-str-nil-ok td))
+                   (all-ok (and dos-ok txt-ok g-ok c-ok lit-ok nil-ok)))
               (xar-st-report "cpp-regress" all-ok
                 (if all-ok
                   (cat "g++(-Werror)=" (xar-okstr g-ok g-err) " clang++(-Werror)=" (xar-okstr c-ok c-err)
                        ", C-C1..C-C7/C-H1..C-H9/C-M1..C-M4 exec & depth-24 O(N) ok")
                   (cat "dos=" (xar-st-m-tf dos-ok) " txt=" (xar-st-m-tf txt-ok)
                        " g++=" (xar-okstr g-ok g-err) " clang++=" (xar-okstr c-ok c-err)
-                       " str_lit=" (xar-st-m-tf lit-ok)
+                       " str_lit=" (xar-st-m-tf lit-ok) " str_nil=" (xar-st-m-tf nil-ok)
                        " ge=" g-err " ce=" c-err))))))))))
 
 ;; Verify live py/js/go parity for nil-length, IEEE NaN self-equality in scalars and shared containers,

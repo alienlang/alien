@@ -3,7 +3,7 @@
 ;;; kotlin, go, cpp and erlang output. `<<HH>>` is the raw byte 0xHH and `<<pN>>` is N letters
 ;;; p. After an intended renderer change, print fresh markers with
 ;;; `build/alien-run --lib-dir lib tests/tooling/tools_golden_test.aln --regen`.
-;;; @case exprs render 85ce95a78327 23719d0c574d ca4672d7b482 fae17f4ecacb 799e75d71355
+;;; @case exprs render 85ce95a78327 23719d0c574d ca4672d7b482 45addfdb57a0 799e75d71355
 (import base64 :as b64 :only (encode decode))
 (import hashing)
 (import (bad))
@@ -188,7 +188,7 @@
 (def _ () 1)
 (def dup-name (a-b a_b aB) (list a-b a_b aB))
 (def 9lives (x) x)
-;;; @case stmts render 9f463a3258c1 b014dd39af37 ef1e4bebf9ce b387278b07cf cb5d0d58d29f
+;;; @case stmts render 9f463a3258c1 b014dd39af37 ef1e4bebf9ce efba50563f60 cb5d0d58d29f
 (data Color Red Green (Rgb (r i64) (g i64) (b i64)))
 (data (Opt a) (Som (v a)) Non)
 (struct Seg (lo i64) (hi i64))
@@ -472,7 +472,7 @@ bare-symbol
 ;; Extern C.
 (extern-c "c_add" c-add (i64 i64) i64)
 (export-c "my_fn" noargs)
-;;; @case more render 195ddfe4e0f8 82bb30cf355f 45775125bb2d 97f689d8949f bb37d57b49d7
+;;; @case more render 195ddfe4e0f8 82bb30cf355f 45775125bb2d 914d1323b766 bb37d57b49d7
 (extern-c c-add "c_add" ((a i64)) -> i64)
 (export-c "al_add" c-add ((a i64)) -> i64)
 (struct Q4 (a i64) (b i64) (c i64) (d i64))
@@ -623,7 +623,7 @@ bare-symbol
 (def setq-in-lam (x) (let ((a 1)) (funcall (lambda () (setq a 2))) a))
 (def setq-mv (x) (bind (a b) (f x) (setq b 2) (list a b)))
 (def neg-lits () (list (- 5) (* -5 2) (+ -1.5 1) (- -5 -6)))
-;;; @case traits render 090f1077c4b8 7fc8a937fcdd aa95687820f5 c201d41da856 be49be456aea
+;;; @case traits render 090f1077c4b8 7fc8a937fcdd aa95687820f5 1697b38d6ab4 be49be456aea
 (struct Pt (x i64))
 (struct Mem (v i64))
 (struct Disk (v i64))
@@ -945,7 +945,7 @@ bare-symbol
 (def w-or-63 (x) (or "<<p63>>" x))
 (def w-ma2-73 (x)
   (map "<<p73>>" x 1 2))
-;;; @case modt render f55631d0da2c e92e0d821d13 cf8de1bac8da a8e197669efe 6b8b3729f9d6
+;;; @case modt render f55631d0da2c e92e0d821d13 cf8de1bac8da 7966087e5b0b 6b8b3729f9d6
 (module tr (export Conv conv Coll head size Show show ok-p nm P)
   (struct P (x i64))
   (data D (Da (v i64)) Db)
