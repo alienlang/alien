@@ -1,0 +1,59 @@
+;;; Four ACR workers exercise the same shared atomic counter and CAS loop.
+
+;; Retry on a lost CAS. The oracle checks the final count, which must include every increment.
+(def- cas-inc ((p int)) !ffi
+  (let* ((old (ffi-atomic-load-acq-i64 p 8))
+         (prev (ffi-atomic-cas-i64! p 8 old (+ old 1))))
+    (if (= old prev) t (cas-inc p))))
+
+;; Every worker touches both shared counters.
+(def- count-iterations ((p int) (left i64)) !ffi
+  (if (fx= left 0) nil
+    (progn (ffi-atomic-xadd-u32! p 0 1) (cas-inc p) (count-iterations p (fx- left 1)))))
+
+;; All four actors must reach the start line before any increments can complete.
+(def- ready ((p int)) !ffi
+  (if (fx= (ffi-atomic-load-acq-u32 p 4) 4) t (ready p)))
+
+;; Publish a non-atomic payload with release/acquire, then report completion to the parent.
+(def- counter-actor (parent (p int) (id i64)) (!actors !ffi)
+  (recv)
+  (ffi-atomic-xadd-u32! p 4 1)
+  (ready p)
+  (count-iterations p 4096)
+  (ffi-write-i64 p (fx+ 32 (fx* id 8)) (fx+ 100 id))
+  (ffi-atomic-fence!)
+  (ffi-atomic-store-rel-u32! p (fx+ 16 (fx* id 4)) 1)
+  (send parent id))
+
+;; Check each publication through an acquire load. A duplicate completion changes the sum.
+(def- collect ((p int) (left i64) (seen i64) (sum int)) (!actors !ffi !try)
+  (if (fx= left 0) (list seen sum)
+    (let ((id (recv)))
+      (if (and (fixnump id) (fx>= id 0) (fx< id 4) (fx= (fxand seen (fxshl 1 id)) 0)
+               (fx= (ffi-atomic-load-acq-u32 p (fx+ 16 (fx* id 4))) 1))
+        (collect p (fx- left 1) (fxor seen (fxshl 1 id))
+          (+ sum (ffi-read-i64 p (fx+ 32 (fx* id 8)))))
+        (error "invalid actor publication")))))
+
+;; Start all four actors before waiting for any of them, then check both exact totals.
+(def- actor-cases () (!io !actors !ffi !try)
+  (let* ((p (ffi-alloc-buf 64))
+         (_ (if (ffi-ptr-null? p) (error "actor buffer allocation failed") nil))
+         (me (self))
+         (a (spawn counter-actor (list me p 0)))
+         (b (spawn counter-actor (list me p 1)))
+         (c (spawn counter-actor (list me p 2)))
+         (d (spawn counter-actor (list me p 3))))
+    (send a 'go)
+    (send b 'go)
+    (send c 'go)
+    (send d 'go)
+    (let ((published (collect p 4 0 0)))
+      (print (cat "actor-counters " (format-sexp (list (ffi-atomic-load-acq-u32 p 0) (ffi-atomic-load-acq-i64 p 8) published)))))
+    (ffi-free-buf p 64)))
+
+;; Start the stress test in the parent actor.
+(def xa-cli-main () (!io !actors !ffi !try)
+  (actor-cases)
+  0)

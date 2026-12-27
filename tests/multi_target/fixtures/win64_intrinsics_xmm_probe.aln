@@ -1,0 +1,20 @@
+;;; Called through a Win64 ABI assembly probe with sentinels in xmm6 through xmm15.
+(extern-c xmm-check "win64_xmm_check" () -> i64)
+(extern-c xmm-trash "win64_xmm_trash" () -> void)
+
+;; Clobber the sentinels inside the export after evaluating the shuffle result.
+(def- shuffle () -> i64 !ffi
+  (let* ((src (u8-vec-from-list '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17)))
+         (mask (u8-vec-from-list '(15 0 16 1 255 14 2 13 3 12 4 11 5 10 6 9)))
+         ((out !u8-vec) (u8-vec-make 18 19))
+         (shuffled (u8-vec-swizzle16 out 1 src 1 mask 0))
+         (result (fx+ (fx+ (u8-vec-ref shuffled 1) (u8-vec-ref shuffled 2)) (u8-vec-ref shuffled 3))))
+    (xmm-trash)
+    result))
+
+(export-c "win64_xmm_callee" shuffle () -> i64)
+
+;; The assembly returns a bit mask to identify the exact failure.
+(def xa-cli-main () (!ffi !io)
+  (print (cat "xmm-preservation " (str (xmm-check))))
+  0)
