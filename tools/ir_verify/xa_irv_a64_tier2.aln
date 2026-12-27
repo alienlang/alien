@@ -2944,3 +2944,61 @@
 ;; Verify Tier-2, raw-mv, AIR call-vs-callee `(abi ...)`, and fail-closed MIR<->AIR binding across all AArch64 entries.
 (def xav-a64-tier2-verify-mod (fents lmod (v2-p bool)) -> (values bool str)
   (xav-tier2-verify-mod "a64" fents lmod v2-p))
+
+;; First arm of token `x` (nested `csel` arms included) that names a value no tagged lane may take, or nil.
+(def xav-a64-csp-raw-leaf (x tys (gcs map)) -> any
+  (cond
+    ((not (and (pairp x) (mapp tys))) nil)
+    ((eq (car x) 'csel) (or (xav-a64-csp-raw-leaf (nth 1 x) tys gcs) (xav-a64-csp-raw-leaf (nth 2 x) tys gcs)))
+    ((and (pairp (xav-a64-csp-tnames x)) (not (xav-a64-csp-tagged-tok-p x tys gcs 1))) x)
+    (t nil)))
+
+;; Token `t0` of a select of `a` and `b`, as a `csel` that still names a raw arm the merge would forget (a raw counter
+;; is tag-000 too). Only an arm as GC-safe as `t0` is kept, so every predicate that recurses over `csel` still agrees;
+;; the trailing `t0` tells a check of types (xav-a64-csp-gc-word-bad) that the word was GC-safe all the same.
+(def xav-a64-csp-sel-keep-raw (t0 a b tys (gcs map)) -> any
+  (let* ((ok (lambda (r) -> any (if (if (eq t0 'tag0) (xav-a64-csp-tag0-p r gcs) (xav-a64-csp-gc-safe-p r gcs)) r nil)))
+         (lost (member t0 '(tag0 fxk gcok)))
+         (ra (if lost (funcall ok (xav-a64-csp-raw-leaf a tys gcs)) nil))
+         (rb (if lost (funcall ok (xav-a64-csp-raw-leaf b tys gcs)) nil)))
+    (if (and (null ra) (null rb)) t0 (list 'csel (if (null ra) t0 ra) (if (null rb) t0 rb) t0))))
+
+;; Raw-word store that `ins` at `j` of `v` calls or tail-branches to (`b`, `bcond` and the other branch forms, or
+;; `rt_tail_guard` through an x10 that names the store), or nil. A local label never carries a store's name.
+(def- xav-a64-csp-raw-word-tgt ((v any) (j i64) (ins list)) -> (? str)
+  (let* ((t0 (if (eq (car ins) 'bl) (xav-i1 ins) (xav-a64-csp-br-tgt ins)))
+         (tgt (if (and (equal t0 "rt_tail_guard") (vecp v)) (xav-a64-blk-reg-src v (fx- j 1) 10 256 t) t0)))
+    (if (and (stringp tgt) (xav-rt-raw-word-p tgt)) tgt nil)))
+
+;; True when select `ins` in pre-state `st` picks a raw or lost word. Like a move, a select only copies one of its
+;; inputs, so no def anchor on it turns that word into a tagged value.
+(def- xav-a64-csp-sel-raw-p ((st vec) (ins list) (cx vec)) -> bool
+  (let ((bad-p (lambda (r) -> bool
+                 (let ((x (xav-a64-csp-gtok st r nil)))
+                   (or (eq x 'unk) (xav-a64-csp-dp-tok-p x) (pairp (xav-a64-csp-raw-leaf x (at cx 2) (at cx 6))))))))
+    (or (funcall bad-p (xav-i2 ins)) (funcall bad-p (xav-i3 ins)))))
+
+;; `(types . gcs)` as the raw-word store guard (xav-a64-csp-raw-word-err) reads them: a tagged name whose def anchor sits
+;; on a select of a raw word counts as a raw `i64` there. An `l.select` keeps its names, since xav-a64-csp-apply-lsel
+;; already matched its arms. The maps stay as they are in a function that calls no raw-word store.
+(def xav-a64-csp-raw-word-facts ((v vec) (cfg vec) (ins vec) (cx vec) (ax vec) (bstart map)) -> pair
+  (let ((tys (at cx 2)) (gcs (at cx 6)))
+    (if (not (and (mapp tys) (xav-a64-csp-raw-word-calls-p v 0 (vec-len v))))
+      (cons tys gcs)
+      (map-fold
+        (lambda ((acc pair) (j i64) ws) -> pair
+          (let* ((nms (if (member (car (at v j)) '(csel csneg csinc csinv))
+                        (xav-list-fold (lambda ((ns list) d) -> list
+                                         (if (and (null (get-or (at cx 7) (cdr (car d)) nil)) (xav-a64-csp-tagged-tok-p (car d) tys gcs 8))
+                                           (append (xav-a64-csp-tnames (car d)) ns) ns))
+                          nil ws)
+                        nil))
+                 (st (if (pairp nms) (xav-a64-csp-state-at v cfg ins cx ax bstart j) nil)))
+            (if (and (vecp st) (xav-a64-csp-sel-raw-p st (at v j) cx))
+              (xav-list-fold (lambda ((m pair) nm) -> pair (cons (put (car m) nm "i64") (del (cdr m) nm))) acc nms)
+              acc)))
+        (cons tys gcs) (at cx 0)))))
+
+;; True when some instruction of `v[i, n)` transfers to a raw-word store.
+(def- xav-a64-csp-raw-word-calls-p ((v vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil) ((null (xav-a64-csp-raw-word-tgt v i (at v i))) (xav-a64-csp-raw-word-calls-p v (fx+ i 1) n)) (t t)))

@@ -435,7 +435,7 @@
       ((or (eq x 'gcok) (eq x 'fxk) (eq x 'tag0) (eq x 'eroot)) nil)
       ((and (pairp x) (eq (car x) 'f0)) nil)
       ((and (pairp x) (eq (car x) 'e) (fx>= (cdr x) 19) (fx<= (cdr x) 22)) nil)
-      ((and (pairp x) (eq (car x) 'csel)) (or (xav-a64-csp-gc-word-bad (nth 1 x) vt vr) (xav-a64-csp-gc-word-bad (nth 2 x) vt vr)))
+      ((and (pairp x) (eq (car x) 'csel)) (if (nth 3 x) nil (or (xav-a64-csp-gc-word-bad (nth 1 x) vt vr) (xav-a64-csp-gc-word-bad (nth 2 x) vt vr))))
       ((and (pairp x) (eq (car x) 'k))
        (if (or (fx= (cdr x) 7) (fx= (cdr x) 15) (fx= (fxand (cdr x) 7) 0)) nil (cat "the raw constant " (str (cdr x)))))
       ((not (mapp vt)) nil)
@@ -561,7 +561,19 @@
     ((and (not (fx= (fxand m (xav-bit r)) 0)) (eq (at st (fx+ base r)) 'clob)) r)
     (t (xav-a64-csp-first-clob st m (fx+ r 1) lim base))))
 
-;; Diagnostic for instruction `ins` at `j` in pre-state `st`, or nil (`k` = `(vec nn pro-map v vt watch gc-names)`, `vt`
+;; Diagnostic when a size-compact raw-word store receives anything but a proven tagged value in one of its leading
+;; lanes, or nil, at a call and at a tail branch alike. The trailing word stays unchecked here on purpose. AIR-free
+;; dumps have no tokens, so the GC and frame checkers own those.
+(def- xav-a64-csp-raw-word-err ((st vec) (ins list) (j i64) (k vec)) -> (? str)
+  (let ((tgt (xav-a64-csp-raw-word-tgt (at k 2) j ins))
+        (bad-p (lambda ((r i64)) -> bool (not (xav-a64-csp-tagged-tok-p (at st r) (car (at k 9)) (cdr (at k 9)) 8)))))
+    (if (or (null tgt) (null (at k 3)))
+      nil
+      (let ((bad (cond ((funcall bad-p 0) 0) ((and (fx>= (xav-amir-rt-val-arg-n tgt) 2) (funcall bad-p 1)) 1) (t -1))))
+        (if (fx< bad 0) nil
+          (cat "@" (str j) ": raw/unboxed value passed in x" (str bad) " to " tgt))))))
+
+;; Diagnostic for instruction `ins` at `j` in pre-state `st`, or nil (`k` = `(vec nn pro-map v vt watch gc-names ..)`, `vt`
 ;; nil for an AIR-free dump): clobbered reads, stores through an unknown x29-derived address, prologue and body
 ;; footprint stores, loads of a frame word below x29 that no path to the load wrote (GC or raw slot), and the root and
 ;; availability watches of the safepoint calls.
@@ -574,7 +586,8 @@
          (lt (if (pairp ls) (xav-a64-csp-gtok st (car ls) t) nil))
          (lw (if (and (pairp lt) (eq (car lt) 'f)) (fx+ (cdr lt) (car (cdr ls))) nil))
          (pro (at (at k 1) j)))
-    (or (xav-a64-csp-clob-read-err st ins j (not (null (at k 3))) (at k 2))
+    (or (xav-a64-csp-raw-word-err st ins j k)
+        (xav-a64-csp-clob-read-err st ins j (not (null (at k 3))) (at k 2))
         (xav-a64-csp-dyn-addr-err st ins j (and (fx= nn 0) (null (at k 3)) (fx>= (vec-len k) 9) (not (null (at k 8)))))
         (xav-a64-csp-pp-err st ins j nn)
         (cond
@@ -1521,7 +1534,7 @@
       (xav-a64-csp-check-blks v cfg (at fx 0) cx ax bstart
         (vec nn (at k 1) v (at cx 2) watch (if (vecp af) (at ax 8) (map)) (at ax 6)
           (if (vecp af) (xav-list-fold (lambda ((m map) p) -> map (put m (xav-a64-csp-root eqv (car p) 16) t)) (map) (at af 4)) (map))
-          s-mode-p)
+          s-mode-p (xav-a64-csp-raw-word-facts v cfg (at fx 0) cx ax bstart))
         0 nb))))
 
 ;; Fresh-word names `J -> ((fresh . token) ...)` from the def anchors on register moves and frame reloads (first

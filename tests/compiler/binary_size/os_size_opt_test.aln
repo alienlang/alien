@@ -124,6 +124,32 @@
       "    0))")
     "\n"))
 
+;; Wide-u64 fixture: a past-2^60 `bytes-u64-at` word stored into a uniquely owned u8-vec and
+;; pushed into a builder, each in its own hot loop, so any BigInt boxing shows up per iteration.
+(def- u64-raw-fixture-src () -> str
+  (string-join
+    (list
+      "(def wide-src () -> str"
+      "  (let* ((sb (strbuf-new 16))"
+      "         (sb (strbuf-push-byte! sb 255)) (sb (strbuf-push-byte! sb 254))"
+      "         (sb (strbuf-push-byte! sb 253)) (sb (strbuf-push-byte! sb 252))"
+      "         (sb (strbuf-push-byte! sb 251)) (sb (strbuf-push-byte! sb 250))"
+      "         (sb (strbuf-push-byte! sb 249)) (sb (strbuf-push-byte! sb 248)))"
+      "    (strbuf-to-str sb)))"
+      "(def u8-loop ((v !u8-vec) (s str) (n i64)) -> !u8-vec"
+      "  (if (fx<= n 0) v (u8-loop (u8-vec-set-u64 v 0 (u64-xor (bytes-u64-at s 0) 255)) s (fx- n 1))))"
+      ;; Clearing before each append, never after it, keeps the capacity fixed while leaving
+      ;; the last word in place. Byte 7 is 248, so a dropped or sign-mangled bit 63 shows up.
+      "(def push-loop ((sb !strbuf) (s str) (n i64)) -> !strbuf"
+      "  (if (fx<= n 0) sb (push-loop (strbuf-push-u64! (strbuf-clear! sb) (bytes-u64-at s 0)) s (fx- n 1))))"
+      "(def main ((n i64)) -> any"
+      "  (let ((v (u8-loop (u8-vec-make 16 0) (wide-src) n)))"
+      "    (list (u8-vec-ref v 0) (u8-vec-ref v 1) (u8-vec-ref v 6) (u8-vec-ref v 7) (u8-vec-ref v 8))))"
+      "(def push-main ((n i64)) -> any"
+      "  (let ((t (strbuf-to-str (push-loop (strbuf-new 64) (wide-src) n))))"
+      "    (list (len t) (byte t 0) (byte t 1) (byte t 6) (byte t 7))))")
+    "\n"))
+
 ;; `--lib` fixture testing multi-symbol `eq` identity across ELF `.o`, Apple Mach-O `.o`, and Win64 `.obj`.
 (def- lib-sym-fixture-src () -> str
   (string-join
@@ -549,7 +575,7 @@
               "fd_prestat_get(){return 8;},fd_prestat_dir_name(){return 8;},path_open(){return 8;},random_get(){return 0;}};"
               "WebAssembly.instantiate(b,{wasi_snapshot_preview1:w}).then(r=>{m=r.instance.exports.memory;"
               "r.instance.exports._start();flush();}).catch(e=>{flush();console.error('WASM_TRAP:'+String(e));process.exit(86);});")))
-    (sh/exec-cmd (list node "-e" js wasm-path arg0) "")))
+    (sh/exec-cmd (list node "--single-threaded" "-e" js wasm-path arg0) "")))
 
 ;; Run `-O1 == -O2 == -Os == -Os GC64K` parity, GC collection verification, and qemu-aarch64 checks.
 (def- run-parity-checks ((alien str) (wd str)) -> i64 (!io !fs-ro !fs !exec)
@@ -610,6 +636,256 @@
           (and (fx= (at ra 0) 0) (equal (s/trim (at r1 1)) (s/trim ra-out)) (fx>= agc 1))
           (cat "gc=" (str agc) " o1=" (s/trim (at r1 1)) " a64=" (s/trim ra-out)) f1))
       (skip-chk "a64 -Os GC64K live qemu-aarch64 parity" "qemu-aarch64" f1))))
+
+;; One `--gc-stats` run of `fn` at `n` iterations under `pre` (empty or qemu), as `(rc out alloc)`.
+(def- u64-alloc-run ((pre (list str)) (bin str) (fn str) (n str)) -> any (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (append pre (list bin "--call" fn "--args" (cat "(" n ")") "--gc-stats")) "")))
+    (list (at r 0) (s/trim (car (s/split-lines (at r 1))))
+          (parse-kv-i64 (cat (at r 1) "\n" (at r 2)) "ALLOC_BYTES="))))
+
+;; Check that doubling the iterations of `fn` changes `ALLOC_BYTES` by exactly 0: both counts
+;; have six digits, so argument parsing allocates the same either way, and a single BigInt
+;; box per call would add millions of bytes rather than none.
+(def- chk-u64-alloc ((pre (list str)) (bin str) (fn str) (want str) (lbl str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((a (u64-alloc-run pre bin fn "100000"))
+         (b (u64-alloc-run pre bin fn "200000")))
+    (chk (cat lbl " allocates 0 B/iter (ALLOC_BYTES " (str (nth 2 a)) " at 100000, " (str (nth 2 b)) " at 200000)")
+      (and (fx= (nth 0 a) 0) (fx= (nth 0 b) 0) (equal (nth 1 a) want) (equal (nth 1 b) want)
+           (fx> (nth 2 a) 0) (fx= (nth 2 a) (nth 2 b)))
+      (cat "out=" (nth 1 a) "/" (nth 1 b) " alloc=" (str (nth 2 a)) "/" (str (nth 2 b))) fail)))
+
+;; Verify the size-compact lowering keeps a wide u64 unboxed. `-Os` makes one direct runtime
+;; call per `u8-vec-set-u64` and `strbuf-push-u64!` site instead of inlining the store, and
+;; that call used to re-box the elided word first, so a decoder paid a heap BigInt per match
+;; copy even though `-O1` and `-O2` paid nothing.
+(def- run-u64-raw-checks ((alien str) (wd str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (sh/path-join wd "u64_raw.aln"))
+         (_w (write-file src (u64-raw-fixture-src)))
+         (bx (sh/path-join wd "u64_raw_x64_os"))
+         (ba (sh/path-join wd "u64_raw_a64_os"))
+         (cx (sh/exec-cmd (list alien "--file" src "-Os" "--verify-ir" "--out-elf" bx) ""))
+         (ca (sh/exec-cmd (list alien "--file" src "-Os" "--target" "aarch64-linux" "--verify-ir" "--out-elf" ba) ""))
+         (f0 (->> 0
+               (chk "compile wide-u64 fixture x64 -Os --verify-ir" (fx= (at cx 0) 0) (at cx 2))
+               (chk "compile wide-u64 fixture a64 -Os --verify-ir" (fx= (at ca 0) 0) (at ca 2))))
+         (f1 (if (fx= (at cx 0) 0)
+               (->> f0
+                 (chk-u64-alloc nil bx "main" "(0 254 249 248 0)" "x64 -Os u8-vec-set-u64 of bytes-u64-at")
+                 (chk-u64-alloc nil bx "push-main" "(8 255 254 249 248)" "x64 -Os strbuf-push-u64! of bytes-u64-at"))
+               f0))
+         (qemu (sh/which "qemu-aarch64"))
+         (f2 (if (and (stringp qemu) (fx= (at ca 0) 0))
+               (->> f1
+                 (chk-u64-alloc (list qemu) ba "main" "(0 254 249 248 0)" "a64 -Os qemu u8-vec-set-u64 of bytes-u64-at")
+                 (chk-u64-alloc (list qemu) ba "push-main" "(8 255 254 249 248)" "a64 -Os qemu strbuf-push-u64! of bytes-u64-at"))
+               (skip-chk "a64 -Os qemu wide-u64 allocation" "qemu-aarch64" f1))))
+    (fx+ f2 (fx+ (run-u64-ir-checks alien wd src) (run-u64-parity-checks alien wd)))))
+
+;; True when `txt` names both raw-word stores, so a dump that quietly fell back to the boxed
+;; routines can't pass one of the checks below by having nothing left to verify.
+(def- u64-raw-names-p ((txt str)) -> bool
+  (and (s/contains txt "rt_fbip_u8_vec_set_u64_raw") (s/contains txt "rt_w1d_strbuf_push_raw_fbip")))
+
+;; The `(func <name> ...)` slice of an AIR-L dump, up to the next function, so a check can
+;; name the call site it means instead of the whole module. Empty when the function is absent.
+(def- u64-func-text ((txt str) (name str)) -> str
+  (let ((i (string-find txt (cat "(func " name " ") 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find txt "\n  (func " (fx+ i 1))))
+        (sub txt i (if (fx< j 0) (len txt) j))))))
+
+;; Hand-written AIR-L for the raw append at width 4, which is how the runtime pushes f32
+;; bits. The compiler only emits width 8 for a u64, so no source fixture reaches this lane.
+(def- u64-width4-air () -> str
+  (string-join
+    (list
+      "(air-module w4"
+      "  (func xa_main () -> (val val)"
+      "    (block entry ()"
+      "      (= (n val) (h.const 4))"
+      "      (= (z val) (h.const 0))"
+      "      (= (sb val) (call.rt (sym rt_b_strbuf_new) n))"
+      "      (= (w i64) (l.sub (i 0) (i 117835013)))"
+      "      (= (sb2 val) (call.rt (sym rt_w1d_strbuf_push_raw_fbip) sb w (i 4)))"
+      "      (= (sv val) (call.rt (sym rt_b_strbuf_to_str) sb2))"
+      "      (= (ln val) (call.rt (sym rt_b_len) sv))"
+      "      (= (u val) (call.rt (sym rt_b_bytes_u32_at) sv z))"
+      "      (ret ln u))))")
+    "\n"))
+
+;; Audit the same `-Os` fixture with the tools that consume compiler output rather than run it.
+;; The MIR verifier needs both raw routines in its callable, arity, leading-value and return
+;; tables, and the AIR evaluator needs a handler for each, or a perfectly good `-Os` program
+;; fails verification and traps as an unknown routine. The x86-64 dump is the production
+;; linked image, since that's the dump a real `-Os` build produces.
+(def- run-u64-ir-checks ((alien str) (wd str) (src str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((comp "build/alien-compiler")
+         (irv "build/alien-ir-verify")
+         (ev "build/alien-air-eval")
+         (xelf (sh/path-join wd "u64_raw_img"))
+         (xmir (sh/path-join wd "u64_raw_x64.mir"))
+         (amir (sh/path-join wd "u64_raw_a64.mir"))
+         (air (sh/path-join wd "u64_raw.air"))
+         (dx (sh/exec-cmd (list comp "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src
+                            "--arg" xelf "--arg" xmir "--args" "(size)") ""))
+         (da (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-os-to" "--aln-file-arg" src "--arg" amir) ""))
+         (ea (sh/exec-cmd (list alien "-Os" "--emit-air-l" "--file" src "--out" air) ""))
+         (xt (if (fx= (at dx 0) 0) (read-file xmir) ""))
+         (atxt (if (fx= (at da 0) 0) (read-file amir) ""))
+         (airt (if (fx= (at ea 0) 0) (read-file air) ""))
+         (vx (if (fx= (at dx 0) 0) (sh/exec-cmd (list irv "--image" xelf "--air-file" xmir) "") (vec 1 "" (at dx 2))))
+         (va (if (fx= (at da 0) 0) (sh/exec-cmd (list irv "--arch" "aarch64" "--air-file" amir) "") (vec 1 "" (at da 2))))
+         (r1 (if (fx= (at ea 0) 0) (sh/exec-cmd (list ev "--file" air "--call" "main" "--args" "(3)") "") (vec 1 "" (at ea 2))))
+         (r2 (if (fx= (at ea 0) 0) (sh/exec-cmd (list ev "--file" air "--call" "push-main" "--args" "(3)") "") (vec 1 "" (at ea 2))))
+         (w4 (sh/path-join wd "u64_width4.air"))
+         (_w4 (write-file w4 (u64-width4-air)))
+         (r4 (sh/exec-cmd (list ev "--file" w4 "--call" "xa_main") "")))
+    (fx+ (run-u64-csp-checks alien wd amir atxt)
+      (->> 0
+      (chk "x64 -Os production MIR calls both raw stores and passes alien-ir-verify --image"
+        (and (fx= (at dx 0) 0) (s/contains xt "\"air-m4b-os\"") (u64-raw-names-p xt)
+             (fx= (at vx 0) 0) (s/contains (at vx 1) "IR-VERIFY PASS"))
+        (cat (at dx 2) (at vx 1) (at vx 2)))
+      (chk "a64 -Os MIR calls both raw stores and passes alien-ir-verify --arch aarch64"
+        (and (fx= (at da 0) 0) (s/contains atxt "\"a64-os\"") (u64-raw-names-p atxt)
+             (fx= (at va 0) 0) (s/contains (at va 1) "IR-VERIFY PASS"))
+        (cat (at da 2) (at va 1) (at va 2)))
+      (chk "-Os AIR-L calls both raw stores and alien-air-eval returns the stored bytes"
+        (and (fx= (at ea 0) 0) (u64-raw-names-p airt)
+             (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) "(0 254 249 248 0)")
+             (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) "(8 255 254 249 248)"))
+        (cat (at ea 2) (at r1 1) (at r1 2) (at r2 1) (at r2 2)))
+      (chk "alien-air-eval raw append at width 4 keeps the high bit of the f32 bits"
+        (and (fx= (at r4 0) 0) (equal (s/trim (at r4 1)) "(values 4 4177132283)"))
+        (cat (at r4 1) (at r4 2)))))))
+
+;; Computed-offset fixture: each loop derives its store offset a different way, and every one
+;; reaches the call through `l.fix.word` of an i64 root rather than as a named `val`.
+(def- u64-computed-src () -> str
+  (string-join
+    (list
+      "(def st-add ((v !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec (if (fx<= n 0) v (st-add (u8-vec-set-u64 v (fx+ i 8) (bytes-u64-at s 0)) s i (fx- n 1))))"
+      "(def st-sub ((v !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec (if (fx<= n 0) v (st-sub (u8-vec-set-u64 v (fx- i 8) (bytes-u64-at s 0)) s i (fx- n 1))))"
+      "(def st-and ((v !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec (if (fx<= n 0) v (st-and (u8-vec-set-u64 v (fxand (fx+ i 16) 56) (bytes-u64-at s 0)) s i (fx- n 1))))"
+      "(def st-len ((v !u8-vec) (s str) (n i64)) -> !u8-vec (if (fx<= n 0) v (st-len (u8-vec-set-u64 v (fx- (len s) 8) (bytes-u64-at s 0)) s (fx- n 1))))"
+      "(def st-u32 ((v !u8-vec) (s str) (n i64)) -> !u8-vec (if (fx<= n 0) v (st-u32 (u8-vec-set-u64 v (fxand (bytes-u32-at s 0) 56) (bytes-u64-at s 0)) s (fx- n 1))))"
+      "(def main ((i i64)) -> i64 (u8-vec-ref (st-add (u8-vec-make 64 0) \"0123456789abcdef\" i 2) 0))")
+    "\n"))
+
+;; Last index of `pat` in `txt` that starts before `lim`, or -1.
+(def- u64-last-find ((txt str) (pat str) (lim i64) (from i64) (best i64)) -> i64
+  (let ((i (string-find txt pat from)))
+    (if (or (fx< i 0) (fx>= i lim)) best (u64-last-find txt pat lim (fx+ i 1) i))))
+
+;; The `-Os` fixture dump with its raw store's offset setup replaced by a copy of the raw loop
+;; counter in x24, or "" when that shape isn't there to mutate.
+(def- u64-mutate-offset ((txt str)) -> str
+  (let* ((bl (string-find txt "(bl \"rt_fbip_u8_vec_set_u64_raw\")" 0))
+         (i (if (fx< bl 0) -1 (u64-last-find txt "(movz 1 0 0)" bl 0 -1))))
+    (if (fx< i 0) "" (cat (sub txt 0 i) "(mov-rr 1 24)" (sub txt (fx+ i 12) (len txt))))))
+
+;; Verify an AArch64 dump under both the default and strict binding, as `(list ok detail)`.
+(def- u64-verify-a64 ((path str) (want-pass bool)) -> any (!fs-ro !exec)
+  (let* ((d (sh/exec-cmd (list "build/alien-ir-verify" "--arch" "aarch64" "--air-file" path) ""))
+         (v (sh/exec-cmd (list "build/alien-ir-verify" "--strict-binding" "--arch" "aarch64" "--air-file" path) ""))
+         (hit (lambda ((r any)) -> bool
+                (if want-pass
+                  (and (fx= (at r 0) 0) (s/contains (at r 1) "IR-VERIFY PASS"))
+                  (and (not (fx= (at r 0) 0))
+                       (s/contains (cat (at r 1) (at r 2)) "raw/unboxed value passed in x1 to rt_fbip_u8_vec_set_u64_raw"))))))
+    (list (and (funcall hit d) (funcall hit v)) (cat (at d 1) (at d 2) (at v 1) (at v 2)))))
+
+;; Bound-AIR CSP checks for the raw store's leading lanes. A computed offset is a proven
+;; tag-000 fixnum whose token still names its i64 root, so judging the name alone rejects real
+;; code, including the Zstandard decoder. The mutation pins the other side: a raw counter in
+;; the offset lane has no such provenance and must keep failing.
+(def- run-u64-csp-checks ((alien str) (wd str) (amir str) (atxt str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((comp "build/alien-compiler")
+         (csrc (sh/path-join wd "u64_computed.aln"))
+         (cmir (sh/path-join wd "u64_computed.mir"))
+         (_c (write-file csrc (u64-computed-src)))
+         (dc (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-os-to" "--aln-file-arg" csrc "--arg" cmir) ""))
+         (vc (if (fx= (at dc 0) 0) (u64-verify-a64 cmir t) (list nil (at dc 2))))
+         (zsrc (sh/path-join wd "zstd_caller.aln"))
+         (zflat (sh/path-join wd "zstd_flat.aln"))
+         (zmir (sh/path-join wd "zstd_os.mir"))
+         (_z (write-file zsrc "(import zstd :as zstd)\n(def main ((s str)) -> any (zstd/decompress s))\n"))
+         (fz (sh/exec-cmd (list alien "--lib-dir" "lib" "--expand-macros" "--file" zsrc "--out" zflat) ""))
+         (dz (if (fx= (at fz 0) 0)
+               (sh/exec-cmd (list comp "--call" "xa-dump-air-a64-mir-os-to" "--aln-file-arg" zflat "--arg" zmir) "")
+               (vec 1 "" (at fz 2))))
+         (zt (if (fx= (at dz 0) 0) (read-file zmir) ""))
+         (vz (if (fx= (at dz 0) 0) (u64-verify-a64 zmir t) (list nil (at dz 2))))
+         (mut (u64-mutate-offset atxt))
+         (mpath (sh/path-join wd "u64_raw_mut.mir"))
+         (_m (write-file mpath mut))
+         (vm (if (fx> (len mut) 0) (u64-verify-a64 mpath nil) (list nil "offset setup not found to mutate"))))
+    (->> 0
+      (chk "a64 -Os computed offsets (fx+, fx-, fxand, len, bytes-u32-at) pass CSP, default and strict"
+        (and (fx= (at dc 0) 0) (nth 0 vc)) (cat (at dc 2) (nth 1 vc)))
+      (chk "real zstd/decompress a64 -Os MIR passes alien-ir-verify, default and strict"
+        (and (fx= (at dz 0) 0) (s/contains zt "rt_fbip_u8_vec_set_u64_raw") (nth 0 vz))
+        (cat (at dz 2) (nth 1 vz)))
+      (chk "a64 -Os raw loop counter in the offset lane (mov-rr 1 24) fails CSP, default and strict"
+        (nth 0 vm) (nth 1 vm)))))
+
+;; Run the corpus parity case itself at `-Os`, which the corpus runner can't do. That case covers
+;; the bytes around an offset store, bit 63, an arena clone of the raw store, a builder that grows twice, and both bounds errors, and its `.expected` file is what every other mode agrees
+;; on. Wasm gets a printing entry point appended, since the case only defines `main`.
+(def- run-u64-parity-checks ((alien str) (wd str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src "tests/regress/codegen/bytes_strings_and_u8_vectors/os_u64_raw_store_parity.aln")
+         (want-raw (read-file (cat (sub src 0 (fx- (len src) 4)) ".expected")))
+         (want (s/trim want-raw))
+         (bx (sh/path-join wd "u64_parity_x64_os"))
+         (ba (sh/path-join wd "u64_parity_a64_os"))
+         (wsrc (sh/path-join wd "u64_parity_wasm.aln"))
+         (wasm (sh/path-join wd "u64_parity.wasm"))
+         (_w (write-file wsrc (cat (read-file src) "\n(def xa-cli-main () (!io !try) (print (main)) 0)\n")))
+         (cx (sh/exec-cmd (list alien "--file" src "-Os" "--verify-ir" "--out-elf" bx) ""))
+         (ca (sh/exec-cmd (list alien "--file" src "-Os" "--target" "aarch64-linux" "--verify-ir" "--out-elf" ba) ""))
+         (cw (sh/exec-cmd (list alien "--file" wsrc "-Os" "--target" "wasm32-wasi" "--wasm-compact"
+                            "--wasm-strip" "--verify-ir" "--out-obj" wasm) ""))
+         (rx (if (fx= (at cx 0) 0) (sh/exec-cmd (list bx "--call" "main") "") (vec 1 "" (at cx 2))))
+         (air (sh/path-join wd "u64_parity.air"))
+         (ea (sh/exec-cmd (list alien "-Os" "--emit-air-l" "--file" src "--out" air) ""))
+         (airt (if (fx= (at ea 0) 0) (read-file air) ""))
+         (grow-fn (u64-func-text airt "grow-loop"))
+         (store-fn (u64-func-text airt "raw-store"))
+         (re (if (fx= (at ea 0) 0) (sh/exec-cmd (list "build/alien-air-eval" "--file" air "--call" "main") "") (vec 1 "" (at ea 2))))
+         (f0 (->> 0
+               (chk "compile u64 parity case x64/a64 -Os and compact stripped wasm32"
+                 (and (fx= (at cx 0) 0) (fx= (at ca 0) 0) (fx= (at cw 0) 0))
+                 (cat (at cx 2) (at ca 2) (at cw 2)))
+               (chk "x64 -Os u64 parity case == corpus expected"
+                 (and (fx= (at rx 0) 0) (equal (s/trim (at rx 1)) want))
+                 (cat "got=" (at rx 1) (at rx 2) " want=" want))
+               ;; Name the two call sites, because the boxed entries appear elsewhere in the
+               ;; module and a whole-file search wouldn't notice either loop falling back.
+               (chk "-Os AIR-L grow-loop and raw-store call the raw routines, not the boxed ones"
+                 (and (fx= (at ea 0) 0)
+                      (s/contains grow-fn "rt_w1d_strbuf_push_raw_fbip")
+                      (not (s/contains grow-fn "rt_b_strbuf_push_u64"))
+                      (s/contains store-fn "rt_fbip_u8_vec_set_u64_raw")
+                      (not (s/contains store-fn "rt_b_u8_vec_set_u64")))
+                 (cat (at ea 2) grow-fn store-fn))
+               (chk "-Os AIR-L parity case in alien-air-eval == corpus expected, error newlines included"
+                 (and (fx= (at re 0) 0) (equal (at re 1) want-raw))
+                 (cat "got=" (at re 1) (at re 2) " want=" want))))
+         (qemu (sh/which "qemu-aarch64"))
+         (f1 (if (and (stringp qemu) (fx= (at ca 0) 0))
+               (let ((ra (sh/exec-cmd (list qemu ba "--call" "main") "")))
+                 (chk "a64 -Os qemu u64 parity case == corpus expected"
+                   (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) want))
+                   (cat "got=" (at ra 1) (at ra 2) " want=" want) f0))
+               (skip-chk "a64 -Os qemu u64 parity case" "qemu-aarch64" f0)))
+         (node (sh/which "node")))
+    (if (and (stringp node) (fx= (at cw 0) 0))
+      (let ((rw (run-wasm-node node wasm "0")))
+        (chk "compact stripped wasm32 -Os node --single-threaded u64 parity == corpus expected"
+          (and (fx= (at rw 0) 0) (equal (s/trim (at rw 1)) want))
+          (cat "got=" (at rw 1) (at rw 2) " want=" want) f1))
+      (skip-chk "compact stripped wasm32 -Os u64 parity case" "node" f1))))
 
 ;; Verify cross-target `--lib -Os --verify-ir` (ELF x64/a64, iOS Mach-O, Win64 COFF) and live linked symbol `eq`.
 (def- run-lib-target-checks ((alien str) (wd str)) -> i64 (!io !fs-ro !fs !exec)
@@ -1254,7 +1530,8 @@
              (f1 (run-lib-target-checks alien wd))
              (f2 (run-native-structural-checks alien wd))
              (f3 (run-wasm-checks alien wd))
-             (fail (fx+ (fx+ (fx+ f0 f0g) f1) (fx+ f2 f3)))
+             (f4 (run-u64-raw-checks alien wd))
+             (fail (fx+ (fx+ (fx+ f0 f0g) f1) (fx+ (fx+ f2 f3) f4)))
              (_c (sh/rm-rf wd)))
         (print (cat "=== os_size_opt_test: FAIL=" (str fail) " ==="))
         (if (fx= fail 0) 0 1)))))

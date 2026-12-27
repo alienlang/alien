@@ -2351,6 +2351,32 @@
     ("f64-fma-rdx-tc" "xfn_vscrn14" (fr (4 7 7) (4 6 7) (70 2 0) (9 "rt_b_f64_fma")) (tc "rdx" "rt_b_f64_fma"))
     ("f32-fma-rdx-fp" "xfn_vscrn15" (fr (4 7 7) (4 6 7) (14 2 5 -16) (9 "rt_b_f32_fma")) (fp "rdx" "rt_b_f32_fma"))))
 
+;; x86-64 width lane of the raw builder append `rt_w1d_strbuf_push_raw_fbip` (`rdx`): a same-block constant 4 or 8,
+;; directly or through a copy, at a call and at a tail jump.
+(def- xav-pol-pos-push-width-cases () -> list
+  (xa-irv-pol-rows "push-width-pos-" s-pos
+    ("4"      "xfn_pushwp1" (fr (4 7 7) (4 6 3) (4 2 4) (9 "rt_w1d_strbuf_push_raw_fbip")))
+    ("8"      "xfn_pushwp2" (fr (4 7 7) (4 6 3) (4 2 8) (9 "rt_w1d_strbuf_push_raw_fbip")))
+    ("8-copy" "xfn_pushwp3" (fr (4 7 7) (4 6 3) (4 8 8) (1 2 8) (9 "rt_w1d_strbuf_push_raw_fbip")))
+    ("8-jmp"  "xfn_pushwp4" ((4 7 7) (4 6 3) (4 2 8) (7 "rt_w1d_strbuf_push_raw_fbip")))))
+
+;; Any other or unproven width is refused at a call and a tail jump, and after a label that may merge two widths: most
+;; would store 2 bytes and advance the builder's length by more (a `jcc` to a routine that is no trap never gets here).
+(def- xav-pol-neg-push-width-cases () -> list
+  (xav-a64-csp-lmap
+    (lambda ((r list)) (list (nth 0 r) (nth 1 r) (nth 2 r) (cat "rt_w1d_strbuf_push_raw_fbip width in rdx is " (nth 3 r) ", not a constant 4 or 8")))
+    (xa-irv-pol-rows "push-width-neg-" s-neg
+      ("0"       "xfn_pushwn1" (fr (4 7 7) (4 6 3) (4 2 0) (9 "rt_w1d_strbuf_push_raw_fbip")) "0")
+      ("0-xor"   "xfn_pushwn2" (fr (4 7 7) (4 6 3) (163 2 2) (9 "rt_w1d_strbuf_push_raw_fbip")) "0")
+      ("1"       "xfn_pushwn3" (fr (4 7 7) (4 6 3) (4 2 1) (9 "rt_w1d_strbuf_push_raw_fbip")) "1")
+      ("neg1"    "xfn_pushwn4" (fr (4 7 7) (4 6 3) (4 2 -1) (9 "rt_w1d_strbuf_push_raw_fbip")) "-1")
+      ("7"       "xfn_pushwn5" (fr (4 7 7) (4 6 3) (4 2 7) (9 "rt_w1d_strbuf_push_raw_fbip")) "7")
+      ("1000"    "xfn_pushwn6" (fr (4 7 7) (4 6 3) (4 2 1000) (9 "rt_w1d_strbuf_push_raw_fbip")) "1000")
+      ("dynamic" "xfn_pushwn7" (fr (4 7 7) (4 6 3) (9 "rt_w1d_strbuf_push_raw_fbip")) "unproven")
+      ("add"     "xfn_pushwn8" (fr (4 7 7) (4 6 3) (4 2 8) (11 2 992) (9 "rt_w1d_strbuf_push_raw_fbip")) "unproven")
+      ("merged"  "xfn_pushwn9" (fr (4 7 7) (4 6 3) (4 2 4) (10 1 7) (5 "e" 1) (4 2 8) (0 1) (9 "rt_w1d_strbuf_push_raw_fbip")) "unproven")
+      ("jmp"     "xfn_pushwn10" ((4 7 7) (4 6 3) (4 2 1000) (7 "rt_w1d_strbuf_push_raw_fbip")) "1000"))))
+
 ;; Negative soundness regressions for raw-return GC-root forgery, Tier A pal/lib wildcards, strict-unpriv
 ;; capability bypasses (`secret_slot_random`, `make_pid`, `rt_clo_pal_*`), and raw pointers into `rt_b_map_*_raw`.
 (def- xav-pol-neg-r360-cases () -> list
@@ -2390,7 +2416,7 @@
                   (xav-pol-pos-s1-nhr-scope-cases) (xav-pol-pos-s1-nhr-fphdr-cases)
                   (xav-pol-pos-jtbl-copy-cases) (xav-pol-pos-isr-cases) (xav-pol-pos-tsv-all)
                   (xav-pol-pos-fp3-cases) (xav-pol-pos-bsx-cases) (xav-pol-pos-link-cases)
-                  (xav-pol-pos-vscr-cases) (xav-pol-pos-vscr-ext-cases))))
+                  (xav-pol-pos-vscr-cases) (xav-pol-pos-vscr-ext-cases) (xav-pol-pos-push-width-cases))))
         (negs (xav-pol-acr-neg (xav-pol-acr-internal)
                 (xa-irv-pol-cat
                   (xav-pol-neg-jtbl-cases) (xav-pol-neg-call-cases) (xav-pol-neg-v2-jtbl-cases)
@@ -2404,7 +2430,8 @@
                   (xav-pol-neg-isr-cases) (xav-pol-neg-tsv-all) (xav-pol-neg-fp3-cases)
                   (xav-pol-neg-fp3b-cases) (xav-pol-neg-bsx-cases) (xav-pol-neg-link-cases-a)
                   (xav-pol-neg-link-cases-b) (xav-pol-neg-link-adr-cases) (xav-pol-neg-vscr-cases)
-                  (xav-pol-neg-vscr-ext-cases) (xav-pol-neg-r191-low4-cases) (xav-pol-neg-r360-cases)))))
+                  (xav-pol-neg-vscr-ext-cases) (xav-pol-neg-push-width-cases) (xav-pol-neg-r191-low4-cases)
+                  (xav-pol-neg-r360-cases)))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)

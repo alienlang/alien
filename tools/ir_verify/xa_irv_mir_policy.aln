@@ -464,7 +464,7 @@
       (119 (or (equal lbl "rt_w1d_in_nursery") (equal lbl "rt_w1d_vec_writable")
                (equal lbl "rt_w1d_strbuf_writable") (equal lbl "rt_w1d_hash_seed")
                (equal lbl "rt_w1d_u64_to_val") (equal lbl "rt_w1d_i64_to_val")
-               (equal lbl "rt_w1d_val_to_low_u64") (equal lbl "rt_w1d_u8_vec_make_uninit")
+               (equal lbl "rt_w1d_val_to_low_u64") (equal lbl "rt_w1d_strbuf_push_raw_fbip") (equal lbl "rt_w1d_u8_vec_make_uninit")
                (equal lbl "rt_w1f_u8_copy_fast") (equal lbl "rt_w1f_u8_fill_avx") (equal lbl "rt_w1d_u8_move")))
       (120 (or (equal lbl "rt_x64_wr_slow") (equal lbl "rt_x64_u8_copy_fast") (equal lbl "rt_x64_sys_time_ns")))
       (else nil))))
@@ -1181,6 +1181,8 @@
     ((and (fx>= (len tgt) 14) (string-eq-at tgt 0 "rt_mut_bytes_"))
      (let ((ar (xav-amir-rt-arity-mut-bytes tgt)))
        (if (fx>= ar 0) ar 8)))
+    ;; The raw-word stores have no boxed `rt_b_*` twin to inherit arity from, so name them here.
+    ((or (equal tgt "rt_fbip_u8_vec_set_u64_raw") (equal tgt "rt_w1d_strbuf_push_raw_fbip")) 3)
     ((and (fx>= (len tgt) 9) (string-eq-at tgt 0 "rt_fbip_"))
      (cond
        ((not (xav-rt-fbip-known-p tgt)) 8)
@@ -1326,11 +1328,12 @@
   (cond
     ((or (equal tgt "rt_err_i64_val") (equal tgt "rt_err_val") (equal tgt "rt_w1d_val_to_low_u64")
          (equal tgt "rt_neg") (equal tgt "rt_f64_unbox") (equal tgt "rt_f64_from_i64_u") (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64")
-         (equal tgt "rt_fbip_reverse"))
+         (equal tgt "rt_fbip_reverse") (equal tgt "rt_w1d_strbuf_push_raw_fbip"))
      1)
     ((or (equal tgt "rt_str_append2") (equal tgt "rt_add2") (equal tgt "rt_add2_fold") (equal tgt "rt_sub2")
          (equal tgt "rt_sub2_fold") (equal tgt "rt_mul2") (equal tgt "rt_mul2_fold") (equal tgt "rt_div2")
-         (equal tgt "rt_mod2") (equal tgt "rt_cmp") (equal tgt "rt_cmp_i") (equal tgt "rt_equal_bool"))
+         (equal tgt "rt_mod2") (equal tgt "rt_cmp") (equal tgt "rt_cmp_i") (equal tgt "rt_equal_bool")
+         (equal tgt "rt_fbip_u8_vec_set_u64_raw"))
      2)
     ((or (equal tgt "rt_fbip_vec_set") (equal tgt "rt_fbip_map_put")) 3)
     ((and (fx>= (len tgt) 10) (string-eq-at tgt 0 "rt_otel_")) (let ((ar (xav-amir-rt-arity-otel tgt))) (if (fx> ar 0) ar 0)))
@@ -1394,6 +1397,18 @@
                   ((or (equal tgt "rt_b_vec2") (equal tgt "rt_b_vec_ref") (equal tgt "rt_b_vec_make")) 2)
                   ((equal tgt "rt_b_vec_set") 3) (t 0)))
        (else 0)))))
+
+;; True for the size-compact raw-word stores, whose trailing word is legitimately raw while
+;; their leading arguments are tagged values. Both backends enforce that split, and both
+;; read the count from `xav-amir-rt-val-arg-n` so the two can't drift apart.
+(def xav-rt-raw-word-p ((tgt str)) -> bool
+  (or (equal tgt "rt_fbip_u8_vec_set_u64_raw") (equal tgt "rt_w1d_strbuf_push_raw_fbip")))
+
+;; Why a transfer to `rt_w1d_strbuf_push_raw_fbip` with append width `w` (nil when unproven) in `reg` is refused, or "":
+;; the routine stores 2 bytes and still advances the length by any width but 4, 7 and 8, and code only ever emits 4 or 8.
+(def xav-rt-push-raw-width-why (w (reg str)) -> str
+  (if (and (fixnump w) (or (fx= w 4) (fx= w 8))) ""
+    (cat "rt_w1d_strbuf_push_raw_fbip width in " reg " is " (if (fixnump w) (str w) "unproven") ", not a constant 4 or 8")))
 
 ;; Reject raw (`vk == 2`) values passed into guaranteed tagged-`val` SysV argument registers of runtime routine `tgt`.
 (def- xav-amir-rt-val-arg-err ((tgt str) (vk i64) (fn-name str) (idx i64)) -> str
