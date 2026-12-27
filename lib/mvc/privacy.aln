@@ -111,8 +111,18 @@
           t
           (targets-vec-has-p xs (fx+ i 1) n tid pk)))))
 
+  ;; True iff tid is a reserved privacy/sync table (65500, 65510, 65511), the same set as
+  ;; privacy.erasure/privacy-reserved-table-p. It is spelled out here because this module does
+  ;; not import privacy.erasure: that module reaches db.storage, and the wasm32-web --caps none
+  ;; build of this file then fails on storage capabilities it never uses.
+  (def- privacy-reserved-table-p ((tid i64)) -> bool
+    (or (fx= tid 65500) (fx= tid 65510) (fx= tid 65511)))
+
   ;; Authoritatively bind a post-erasure delete (after OLTP row removal) to committed journal
-  ;; intent-id in table 65511 `_privacy_cleanup_journal`.
+  ;; intent-id in table 65511 `_privacy_cleanup_journal`. Reserved privacy/sync tables are
+  ;; refused here too: the journal decode and the warehouse cleanup already drop them, but
+  ;; this helper reads the raw journal row, so a legacy or hand-written row must not be
+  ;; able to authorize deleting one of them.
   (def mvc-privacy-load-subject-meta-for-erasure ((snap st/DbSnap) (intent-id i64)
                                                   (table-id i64) (pk i64))
       -> (res/Result pol/SubjectMeta str)
@@ -128,7 +138,8 @@
                   (ep (dbrow-i64-or r 3 0))
                   (tjson (dbrow-text-or r 5 ""))
                   (parsed (json/parse-unique tjson)))
-             (if (and (equal kind "erasure")
+             (if (and (not (privacy-reserved-table-p table-id))
+                      (equal kind "erasure")
                       (car parsed) (vecp (cdr parsed))
                       (pol/privacy-valid-id-p sid)
                       (targets-vec-has-p (cdr parsed) 0 (len (cdr parsed)) table-id pk))

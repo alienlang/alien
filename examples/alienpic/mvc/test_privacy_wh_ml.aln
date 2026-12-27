@@ -331,6 +331,21 @@
          (rank-zero (aml/ap-rank-for-you-feed snap cands qvec 0))
          (bad-res-del (era/privacy-begin-erasure-mem eng 3 (list (era/make-cleanuptarget 65510 3)) 7))
          (bad-kind-meta (mp/mvc-privacy-load-subject-meta-for-erasure snap-pend 1 (aps/AP-TBL-PHOTOS) 5))
+         ;; A legacy or hand-written journal row that names reserved tables: no supported
+         ;; writer records one, so the row goes straight into table 65511.
+         (snap-res (st/dbengine-snap
+                     (match (st/db-exec-txn eng-pend
+                              (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+                                (match (st/db-txn-put tx (era/PRIVACY-JOURNAL-TABLE-ID)
+                                         (dbt/make-dbrow 99
+                                           (vec (dbt/DbInt 99) (dbt/DbInt 3) (dbt/DbText "erasure") (dbt/DbInt 1)
+                                                (dbt/DbInt 0)
+                                                (dbt/DbText "[{\"t\":65510,\"k\":3},{\"t\":65511,\"k\":99},{\"t\":65500,\"k\":1},{\"t\":10,\"k\":4}]")
+                                                (dbt/DbInt 7) (dbt/DbInt 0))))
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+                       ((res/Ok v) (at v 0))
+                       ((res/Err e) (error (dbt/db-err-msg e))))))
          (bad-slug-pol (match (pol/privacy-policy-new "col_pol" 1 "cid"
                                 (list (pol/privacy-rule-new "a-b" 0 1 0 nil)
                                       (pol/privacy-rule-new "a_b" 0 1 0 nil)))
@@ -345,6 +360,11 @@
                         (match rank-zero ((res/Ok r) (fx= (len (ml/mlrankresult-ids r)) 0)) (_ nil))
                         (err? (pol/privacy-emit-lean-cert "CollCert" (list bad-slug-pol)))
                         (err? bad-nl-pol)) s4))
+         (s4b2 (chk "erasure binding refuses reserved privacy/sync tables from a raw journal row, ordinary target still binds"
+                    (and (err? (mp/mvc-privacy-load-subject-meta-for-erasure snap-res 99 65510 3))
+                         (err? (mp/mvc-privacy-load-subject-meta-for-erasure snap-res 99 65511 99))
+                         (err? (mp/mvc-privacy-load-subject-meta-for-erasure snap-res 99 65500 1))
+                         (ok? (mp/mvc-privacy-load-subject-meta-for-erasure snap-res 99 (aps/AP-TBL-PHOTOS) 4))) s4b))
          ;; Wave 8A DwPlan single-table AST guard checks: allow Distinct/Window over expected table,
          ;; reject foreign scans, SetOp, and CTE PlanWith fail-closed.
          (pl-ok (dwp/PlanScan "photos" (pvec-empty) nil))
@@ -355,7 +375,7 @@
                         (wh/mvc-dw-plan-single-table-p (dwp/PlanWindow pl-ok (pvec-empty)) "photos")
                         (not (wh/mvc-dw-plan-single-table-p (dwp/PlanWindow pl-bad (pvec-empty)) "photos"))
                         (not (wh/mvc-dw-plan-single-table-p (dwp/PlanSetOp (dwp/SetUnion) pl-ok pl-ok) "photos"))
-                        (not (wh/mvc-dw-plan-single-table-p (dwp/PlanWith "photos" (pvec-empty) pl-ok pl-ok) "photos"))) s4b))
+                        (not (wh/mvc-dw-plan-single-table-p (dwp/PlanWith "photos" (pvec-empty) pl-ok pl-ok) "photos"))) s4b2))
          ;; Live certificate freshness check: ap-emit-privacy-lean-cert == bench/verify/privacy/AlienPicPrivacyCert.lean
          (cert-live (match (apriv/ap-emit-privacy-lean-cert) ((res/Ok s) s) ((res/Err e) (error e))))
          (cert-disk (read-file "bench/verify/privacy/AlienPicPrivacyCert.lean"))
