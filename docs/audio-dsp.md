@@ -293,6 +293,9 @@ header can't then pull libc in first.
   adds Win64 COFF output.
 - **CoreAudio (`ext/audio_rt/apple/adsp_coreaudio*.{h,c}`)**: HAL / RemoteIO render shim and full-duplex capture+render engine (`adsp_coreaudio_duplex.{h,c}`) pulling element 1 capture on the render clock, checking `mSampleTime` continuity, and driving the capture-validity bus into `W9`.
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation.
+  Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
+  `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
+  link the object into the same executable or shared library as the adapter.
 - **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_audio_dsp.aln`](../lib/browser/web_audio_dsp.aln))**:
   - Direct zero-clang Win64 ABI & COFF `.obj` emitter with `.pdata`/`.xdata` unwind generation, independent COFF decoder, software unwind walker, and fail-closed auditor (`audit-x64-coff`, CLI `--target coff`).
   - Real-time plugin and Windows shims: CLAP v1.2 adapter (`ext/audio_rt/clap/adsp_clap_adapter.{h,c}`,

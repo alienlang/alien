@@ -1,4 +1,5 @@
 /* Oboe host parity: real signals through the Alien and C++ arms, plus teardown, GAP, counters, and zero-fill. */
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -25,20 +26,19 @@ static void setup(struct adsp_gate *g, struct adsp_shim_stats *st, bool open) {
 }
 /* Silence up to n, with the sentinel just past it intact. */
 static bool zeroed(const float *buf, int n) {
-  for (int i = 0; i < n; i++) if (buf[i] != 0.0f) return false;
-  return buf[n] == 9.0f;
+  return buf[n] == 9.0f && std::all_of(buf, buf + n, [](float x) { return x == 0.0f; });
 }
 
 /* Closed and failing callbacks still fill with silence, and a held gate still records validation. */
 static int check_fills() {
   float buf[64];
   struct adsp_gate g; struct adsp_shim_stats st; int renders = 0;
-  for (float &x : buf) x = 9.0f;
+  std::fill_n(buf, 64, 9.0f);
   setup(&g, &st, false);
   Cb closed(no_render, &renders, &g, &st, 512u, 3u);
   BAD(13, closed.dispatch(buf, 16) != ADSP_AA_CONTINUE || renders || st.callbacks_rejected_closed != 1u ||
       st.callbacks_admitted || !zeroed(buf, 16 * 3));
-  for (float &x : buf) x = 9.0f;
+  std::fill_n(buf, 64, 9.0f);
   setup(&g, &st, true);
   Cb err(bad_render, nullptr, &g, &st, 512u, 3u);
   BAD(14, err.dispatch(buf, 17) != ADSP_AA_CONTINUE || st.chunk_errors != 1u || st.frames_rendered ||
@@ -88,14 +88,12 @@ int main() {
       sc.callbacks_bad_buffers != 1u || sc.callbacks_oversized);
   BAD(9, acb.dispatch(out_a, 600) != ADSP_AA_STOP || acb.teardown_requested() != 1 ||
       cb.dispatch(out_c, 600) != ADSP_AA_STOP || sc.callbacks_oversized != 1u);
-  /* F10: invalid channels and a positive render status fail closed. */
-  Cb huge(ref_arm, &ref, &gate, &sc, 65536u, 65536u);
-  Cb none(ref_arm, &ref, &gate, &sc, 512u, 0u);
-  BAD(10, huge.dispatch(out_c, 64) != ADSP_AA_STOP || huge.teardown_requested() != 1);
-  BAD(11, none.dispatch(out_c, 64) != ADSP_AA_STOP || none.teardown_requested() != 1);
-  Cb pos(bad_render, nullptr, &gate, &sc, 512u, 2u);
-  uint64_t ce0 = sc.chunk_errors;
-  BAD(12, pos.dispatch(out_c, 16) != ADSP_AA_CONTINUE || out_c[0] != 0.0f || sc.chunk_errors != ce0 + 1u);
+  /* F10: invalid channel counts fail closed. */
+  constexpr uint32_t invalid_channels[] = {65536u, 0u};
+  for (uint32_t chans : invalid_channels) {
+    Cb invalid(ref_arm, &ref, &gate, &sc, chans ? 65536u : 512u, chans);
+    BAD(chans ? 10 : 11, invalid.dispatch(out_c, 64) != ADSP_AA_STOP || invalid.teardown_requested() != 1);
+  }
   if (int bad = check_fills()) return bad;
   adsp_aa_ctx_destroy(actx);
   adsp_slab_free(slab1, vt.slab_bytes(), ml1); adsp_slab_free(slab2, vt.slab_bytes(), ml2);

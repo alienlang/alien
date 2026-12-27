@@ -398,7 +398,7 @@
     (progn (print "[SKIP] native_shim_test (swap rack zero-PLT): objdump not found") 0)))
 
 ;; Build and run `native_oboe_test.cc` (C++17 Oboe comparator host parity).
-(def- build-and-run-oboe ((clangxx str) (clang str) (root str) (tmp str) (ksrc str) (leaf-obj str) (shim-obj str)) -> i64 (!io !fs-ro !exec)
+(def- build-and-run-oboe ((clangxx str) (clang str) (root str) (tmp str) (ksrc str) (leaf-obj str) (shim-obj str) (oboe-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
          (o-gate (sh/path-join tmp "gate.o"))
          (o-aa (sh/path-join tmp "aa.o"))
@@ -409,9 +409,9 @@
          (r2 (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                 "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") "-o" o-aa) ""))
          (r3 (sh/exec-cmd (list clang "-std=c11" "-O2" (cat "-I" inc) "-c" ksrc "-o" o-k) ""))
-         (r4 (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+         (r4 (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                 (sh/path-join root "tests/audio_rt/native_oboe_test.cc")
-                                o-gate leaf-obj shim-obj o-aa o-k "-pthread" "-lm" "-o" bin) "")))
+                                o-gate leaf-obj shim-obj oboe-obj o-aa o-k "-pthread" "-lm" "-o" bin) "")))
     (cond
       ((or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)) (not (fx= (at r4 0) 0)))
        (progn (print-err (cat "[FAIL] oboe_test compile:\n" (at r1 2) (at r2 2) (at r3 2) (at r4 2))) 1))
@@ -498,7 +498,7 @@
 ;; Build libaudio.so with `-shared -fPIC -Wl,-z,defs`, link a C++17 consumer against it with `-Wl,-z,lazy` at -O2,
 ;; and check all three callback shapes under LD_DEBUG=bindings. The trace format is glibc's, so other hosts and
 ;; other C libraries skip the run rather than reporting a pass they never measured.
-(def- check-lazy-elf-prebind ((clangxx str) (clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str)) -> i64 (!io !fs !fs-ro !exec)
+(def- check-lazy-elf-prebind ((clangxx str) (clang str) (root str) (tmp str) (leaf-obj str) (shim-obj str) (oboe-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((ldd (find-tool "ldd"))
          (ver
            (if-some (p ldd)
@@ -518,7 +518,7 @@
                                       leaf-obj shim-obj "-pthread" "-lm" "-o" so)
                                 ""))
              (r-bin (if (fx= (at r-so 0) 0)
-                      (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) src
+                      (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp) src oboe-obj
                                          (cat "-L" tmp) "-laudio" (cat "-Wl,-rpath," tmp) "-Wl,-z,lazy" "-o" bin)
                                    "")
                       (list 1 "" "libaudio.so failed"))))
@@ -562,7 +562,7 @@
          (r-ob (if (and (not (null oboe-inc)) (not (equal oboe-inc "")))
                  (if-some (cxx (find-tool "clang++"))
                    (let ((r (sh/exec-cmd (list cxx "-std=c++17" "-fsyntax-only" "-DADSP_HAS_OBOE"
-                                               (cat "-I" inc) "-isystem" oboe-inc
+                                               (cat "-I" inc) (cat "-I" tmp) "-isystem" oboe-inc
                                                (sh/path-join root "tests/audio_rt/native_oboe_test.cc")) "")))
                      (if (fx= (at r 0) 0) (progn (print "[OK] native_shim_test (ADSP_HAS_OBOE syntax)") 0)
                        (progn (print-err (cat "[FAIL] ADSP_HAS_OBOE syntax:\n" (at r 2))) 1)))
@@ -858,6 +858,8 @@
                  (let* ((drv-obj (compile-driver-obj root abs-tmp "tests/audio_rt/native_shim_driver.aln" "native_shim_driver.o"))
                         (leaf-obj (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o"))
                         (shim-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o"))
+                        (oboe-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln"
+                                                    "adsp_oboe_host_leaf_s.o"))
                         (cb-obj (compile-cb-s-obj root abs-tmp))
                         (xtra (compile-bridge-objs root abs-tmp))
                         (r-aud (if (null shim-obj) 1 (audit-shim-leaf clang abs-tmp shim-obj)))
@@ -880,9 +882,9 @@
                                   (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj cb-obj xtra "tsan"
                                                       (list "-g" "-fsanitize=thread" "-fno-omit-frame-pointer") "")))
                         (r-oboe (if-some (cxx (find-tool "clang++"))
-                                  (if (or (null leaf-obj) (null shim-obj)) 1
-                                    (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath leaf-obj shim-obj)
-                                         (fx+ (check-lazy-elf-prebind cxx clang root abs-tmp leaf-obj shim-obj)
+                                  (if (or (null leaf-obj) (null shim-obj) (null oboe-obj)) 1
+                                    (fx+ (build-and-run-oboe cxx clang root abs-tmp kpath leaf-obj shim-obj oboe-obj)
+                                         (fx+ (check-lazy-elf-prebind cxx clang root abs-tmp leaf-obj shim-obj oboe-obj)
                                               (check-swap-rack-cxx17 cxx root abs-tmp))))
                                   (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
                         (r-sdk (probe-host-sdks root abs-tmp))
