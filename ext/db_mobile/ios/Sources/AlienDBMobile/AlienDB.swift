@@ -1725,10 +1725,9 @@ public actor AlienDB {
             closeErr = error
         }
         if let s = shell {
+            shell = nil // Any error but LOCKED frees it.
             let rc = adm_shell_destroy(s)
-            if rc == Int32(ADM_OK) {
-                shell = nil
-            } else if closeErr == nil {
+            if rc != 0 && closeErr == nil {
                 closeErr = AlienDBError.fromStatus(rc)
             }
         }
