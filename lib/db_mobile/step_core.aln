@@ -853,16 +853,20 @@
 
   ;; Finalize streamed SyncReplica (RO mode or writable confirm-group) and clamp sync-bytes after OP-OPEN-END.
   ;; Preserves writable SyncReplica across PHASE-READY-DEFERRED and clears read-only explicitly on writable promotion.
+  ;; A writable open starts a new session of local row versions. A refused OP-OPEN-END changes no phase, and then neither the
+  ;; session nor the staged SyncReplica.
   (def- handle-core-open-end ((st CoreState) (body pr/Mv)) -> StepOut
     (let* ((so (sopen/handle-open-end st body))
            (st1 (ss/stepout-state so)) (ph1 (ss/corestate-phase st1))
            (e1 (ss/corestate-eng st1)) (sr0 (ss/corestate-sync-rep st1)))
-      (if (or (null e1) (null sr0) (and (not (ss/phase-readable-p ph1)) (not (fx= ph1 (ss/PHASE-OPEN-FINISHING)))))
+      (if (or (null e1) (null sr0) (fx= ph1 (ss/corestate-phase st))
+              (and (not (ss/phase-readable-p ph1)) (not (fx= ph1 (ss/PHASE-OPEN-FINISHING)))))
         so
         (let* ((sr1 (cond
                       ((fx= ph1 (ss/PHASE-READY-DEFERRED)) sr0)
                       ((en/engine-read-only e1) (sy/sync-set-read-only sr0 t))
-                      (t (let ((sr-w (sy/sync-set-read-only sr0 nil)))
+                      (t (let ((sr-w (sy/sync-start-session (sy/sync-set-read-only sr0 nil) (en/engine-active-log-seq e1)
+                                                            (en/engine-active-log-salt e1))))
                            (match (sy/sync-confirm-group sr-w) ((res/Ok r) r) ((res/Err _) sr-w))))))
                (st2 (ss/core-state-with-sync st1 sr1 sr1 (ss/corestate-sync-mgr st1)))
                (sb (sy/sync-replica-est-bytes sr1)) (cap (sync-heap-max-bytes e1))
