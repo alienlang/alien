@@ -1,4 +1,4 @@
-/* Android NDK API 29+ host adapter for adsp_aa_platform_ops, linked with libaaudio. */
+/* Android API 29+ AAudio host adapter. */
 #ifdef __ANDROID__
 
 #include "adsp_aaudio.h"
@@ -8,11 +8,7 @@
 
 /* Operation tags consumed by adsp_s_aa_host_no_stream. */
 enum { AA_NOOP = 0, AA_START = 1, AA_STATE = 2, AA_XRUNS = 3 };
-enum {
-  AA_OPEN_FAILED = -1,
-  AA_OPEN_MODE_FAILED = -2,
-  AA_RETRY_CLOSE_FAILED = -2
-};
+enum { AA_OPEN_FAILED = -1, AA_OPEN_MODE_FAILED = -2, AA_RETRY_CLOSE_FAILED = -2 };
 
 /* Verify compile-time ABI parity with Android NDK <aaudio/AAudio.h> (M5). */
 _Static_assert(ADSP_AA_CONTINUE == AAUDIO_CALLBACK_RESULT_CONTINUE, "AAUDIO_CALLBACK_RESULT_CONTINUE mismatch");
@@ -59,7 +55,10 @@ static int adsp_ndk_open_mode(struct adsp_aa_ctx *ctx, uint32_t req_rate, uint32
   AAudioStream *s = NULL;
   r = AAudioStreamBuilder_openStream(builder, &s);
   AAudioStreamBuilder_delete(builder);
-  if (!adsp_s_aa_host_handle_ok(r, s != NULL)) return AA_OPEN_MODE_FAILED;
+  if (!adsp_s_aa_host_handle_ok(r, s != NULL)) {
+    if (s) AAudioStream_close(s);
+    return AA_OPEN_MODE_FAILED;
+  }
 
   int32_t burst = AAudioStream_getFramesPerBurst(s);
   int32_t cap = AAudioStream_getBufferCapacityInFrames(s);

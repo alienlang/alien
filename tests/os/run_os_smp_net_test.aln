@@ -412,12 +412,10 @@
                                nil))
             8)))
 
-;; The C -O3 twin defines (as global text) every leaf the Alien-S wrapper exports, so both guests link the same
-;; API, and it imports no logic of its own. The second half is what keeps the comparison honest: net_c.c is the
-;; rival the Alien-S leaves in net_emit.aln are measured against, so a twin that called a leaf for its checksum,
-;; frame walk or ring arithmetic would still export all 21 names while the leaf benchmark and the security parity
-;; probe compared Alien-S against itself. Only the memory intrinsics a C compiler may emit for __builtin_memcpy
-;; may stay undefined, because the shared guest glue defines them for both images alike.
+;; The C twin defines all 21 leaves as global text so both guests link the same API. A direct call to an
+;; external Alien-S leaf already fails the C guest link with an undefined reference. The import check is a
+;; second line of defense: if a future link supplies extra symbols, it still keeps the C rival independent.
+;; The shared guest glue supplies the only allowed imports, the compiler's memory intrinsics.
 (def- check-twin-symbols ((work str)) -> sym (!fs-ro !exec !io)
   (let ((nm (sh/which "nm")) (name "C twin exports every Alien-S leaf and imports no leaf logic"))
     (if (null nm) (skip name "nm not found")
@@ -427,11 +425,19 @@
              (names (leaf-aliases (s/split-lines (read-file (cat work "/smp-net-leaves.S"))) nil))
              (miss (keep-missing names syms))
              (bad (bad-undef (s/split-lines (at u 1)) nil)))
-        (report (and (fx= (at r 0) 0) (fx= (at u 0) 0) (fx= (length names) 21) (null miss) (null bad) (bad-undef-ok-p)) name
-                (cond
-                  ((not (null miss)) (cat "missing: " (str miss)))
-                  ((not (null bad)) (cat "net_c.o is not an independent C twin, it imports: " (str bad)))
-                  (t (cat (str (length names)) "/21 leaves defined in net_c.o, no logic imported"))))))))
+        (cond
+          ((not (bad-undef-ok-p))
+           (report nil "C twin import parser self-check" "unexpected result for the symbol fixtures"))
+          ((not (fx= (at u 0) 0))
+           (report nil "C twin nm -u" (cat "exit " (str (at u 0)) " " (at u 2))))
+          ((not (fx= (at r 0) 0))
+           (report nil "C twin leaf-symbol check" (cat "nm -g --defined-only exited " (str (at r 0)) " " (at r 2))))
+          ((or (not (fx= (length names) 21)) (not (null miss)))
+           (report nil "C twin leaf-symbol check"
+                   (cat "expected 21 aliases, found " (str (length names)) ", missing definitions: " (str miss))))
+          ((not (null bad))
+           (report nil "C twin import check" (cat "net_c.o imports disallowed symbols: " (str bad))))
+          (t (report t name "21/21 leaves defined in net_c.o, no logic imported")))))))
 
 ;; Names without a ` T NAME` line in nm output `syms`.
 (def- keep-missing ((names (list str)) (syms str)) -> (list str)

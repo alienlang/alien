@@ -1070,13 +1070,12 @@ C, 2 files and `109` lines, plus the code they include:
 
 - `unified_x64/kcapstone.c` (73): S3-8a, with S3-7 atomics.
 - `unified_x64/capstone_fs/user_cap_files.c` (36): S3-8a, and S3-8b for secondary system-call results.
-- Included files, 11 and `2,355` lines, which the command above does not count:
+- Included files, 10 and `2,294` lines, which the command above does not count:
   - `unified_x64/kcapstone_afs.inc` (579).
-  - `unified_x64/capstone_ktest/`: `kcapstone_fs_tests.inc` (396), `kcapstone_w1_tests.inc` (232),
-    `kcapstone_w2_tests.inc` (123), and `kcapstone_w3_tests.inc` (349).
+  - `unified_x64/capstone_ktest/`: `kcapstone_fs_tests.inc` (395), `kcapstone_w1_tests.inc` (287),
+    `kcapstone_w2_tests.inc` (18), and `kcapstone_w3_tests.inc` (349).
   - `unified_x64/capstone_fs/`: `user_cap_files_store.inc` (175), `user_cap_files_mount.inc` (72),
     `user_cap_files_pub.inc` (119), `user_cap_files_v21.inc` (196), and `user_cap_files_rpc.inc` (104).
-  - `embedded/freestanding/result.inc` (10), which S3-2 static data already covers.
 
 Two conversions change a frame layout that `.aln` code also reads. The desktop dispatcher moves from its 160-byte
 frame to `TrapFrame`, and the boot guest's saved user registers move to `TrapFrame` order. Those readers change in the
@@ -1096,10 +1095,10 @@ One file here needs nothing from S3-8, and it stays C on purpose.
 
 ### 12.3 Audio
 
-**Deletable after S3-8a with S3-1, 19 files and `3,680` lines:**
+**Deletable after S3-8a with S3-1, 19 files and `3,679` lines:**
 
 - `android/`: `adsp_aaudio.h` (210), `adsp_aaudio_core.c` (352), `adsp_aaudio_duplex.c` (290), `adsp_aaudio_duplex.h`
-  (166), and `adsp_aaudio_host.c` (159). The host delegates request validation, buffer sizing, and retry decisions
+  (166), and `adsp_aaudio_host.c` (158). The host delegates request validation, buffer sizing, and retry decisions
   to Typed Alien-S. The C adapter owns the AAudio SDK calls and callback wiring.
 - `apple/`: `adsp_auv3.h` (316), `adsp_auv3_render_c.c` (318), `adsp_coreaudio.h` (173), `adsp_coreaudio_core.c`
   (265), `adsp_coreaudio_duplex.c` (196), `adsp_coreaudio_duplex.h` (99), and `adsp_coreaudio_host.c` (218).

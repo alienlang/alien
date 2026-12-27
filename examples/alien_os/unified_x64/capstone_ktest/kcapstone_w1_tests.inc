@@ -1,14 +1,14 @@
-/* AlienOS Capstone Wave-1 and Wave-2 live 4-vCPU KVM test effects (included by kcapstone.c only
- * under CAPSTONE_W1_TESTS, so release kernels have zero test symbols). The scripts in
- * capstone_kt_w1.aln and capstone_kt_w2.aln state every assertion. MIR-verified Typed Alien-S runs
- * them (capstone_kt_run_s.als) and plans each action (kcapstone_w1w2_leaves.aln, which documents the
- * effect codes and descriptors below). What remains here is only what Alien-S cannot name: locks
- * taken with interrupts saved, a few privileged instructions, serial output, and one call per
- * kernel entry point. The helpers also serve the Wave-3 and AlienFS test files. */
-
-_Static_assert(offsetof(struct kt_w1_ctx, rc) == offsetof(struct kt_w2_ctx, rc) &&
-                   offsetof(struct kt_w1_ctx, str_buf) == offsetof(struct kt_w2_ctx, str_buf),
-               "Wave-1 and Wave-2 contexts share a header");
+/* CAPSTONE_W1_TESTS only. capstone_kt_run_s.als runs both scripts, and
+ * kcapstone_w1w2_leaves.aln plans and documents their effects. This file handles
+ * locks, privileged instructions, serial output and kernel calls. */
+#define KT_OUT_WORD(f, n) _Static_assert(offsetof(struct kt_w1_ctx, f) == n * sizeof(u64) && \
+                                        offsetof(struct kt_w2_ctx, f) == n * sizeof(u64), #f " word")
+KT_OUT_WORD(rc, 2);
+KT_OUT_WORD(out1, 3);
+KT_OUT_WORD(out2, 4);
+KT_OUT_WORD(out3, 5);
+#undef KT_OUT_WORD
+_Static_assert(offsetof(struct kt_w1_ctx, str_buf) == offsetof(struct kt_w2_ctx, str_buf), "shared text offset");
 
 static u64 test_count_free_locked(i64 kind) {
   u64 rf = spin_lock_irqsave(&frame_lock);
