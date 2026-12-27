@@ -1043,12 +1043,9 @@
         (r/Err (rsa-exp-range-err))
         (let ((k (xrsa/make-rsakeybytes (nth 0 xs) (bytes->i64-be (nth 1 xs) 0 0) (nth 2 xs) (nth 3 xs) (nth 4 xs)
                    (nth 5 xs) (nth 6 xs) (nth 7 xs))))
-          (match (xrsa/rsa-key-check k)
+          (match (if primes? (xrsa/rsa-key-check-primes k) (xrsa/rsa-key-check k))
             ((r/Err err) (r/Err err))
-            ((r/Ok _)
-             (if (and primes? (not (xrsa/rsa-key-primes? k)))
-               (r/Err "x509: PKCS#1 RSA factors must be prime")
-               (r/Ok k))))))))
+            ((r/Ok _) (r/Ok k)))))))
 
   ;; Convert a fully validated key to its public type. This is the one step on d, p and q whose time depends on their values:
   ;; PrivRsa holds big integers. It runs last, so that no rejected input reaches it.

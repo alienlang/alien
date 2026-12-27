@@ -3,7 +3,7 @@
 ;;; Compiles with `--caps none --strict-types`. Works on the big-endian DER INTEGER contents of a PKCS#1 key.
 ;;;   - rsa-key-check, run on every key load: exact arithmetic consistency of all eight numbers, then one CRT private
 ;;;     operation per factor, on one public base, that e must undo.
-;;;   - rsa-key-primes?, run on request: Lehmann primality test of both factors, which is probabilistic.
+;;;   - rsa-key-check-primes, run on request: the same, and then a Lehmann primality test of both factors, which is probabilistic.
 ;;; Neither makes CRT signing safe by itself. rsa-key-check catches corrupted keys, but a key crafted with a composite factor
 ;;; can pass it, and a wrong CRT signature reveals a factor. Any CRT signer must check s^e = m before it releases s.
 ;;;
@@ -15,7 +15,7 @@
 (module x509_rsa
   (import result :as r)
   (import crypto :as crypto)
-  (export RsaKeyBytes make-rsakeybytes rsakeybytes-n rsakeybytes-e rsakeybytes-d rsakeybytes-p rsakeybytes-q rsa-max-private-modulus-bits rsa-max-private-prime-bits rsa-key-check rsa-key-primes?)
+  (export RsaKeyBytes make-rsakeybytes rsakeybytes-n rsakeybytes-e rsakeybytes-d rsakeybytes-p rsakeybytes-q rsa-max-private-modulus-bits rsa-max-private-prime-bits rsa-key-check rsa-key-check-primes)
 
   ;; Largest RSA modulus accepted in a private key.
   (def rsa-max-private-modulus-bits () -> i64 8192)
@@ -283,10 +283,15 @@
              (cq (lehmann-code y q (len p))))
         (lehmann-loop n p q hp hq (fx+ i 1) (fxor sp cp) (fxor sq cq) (fxor bad (fxor (zero-bit cp) (zero-bit cq)))))))
 
-  ;; True iff rsa-key-check accepts the key and both factors are probably prime. For a prime f, b ^ ((f - 1) / 2) is 1 or f - 1, and
+  ;; True iff both factors of a key that rsa-key-check accepts are probably prime. For a prime f, b ^ ((f - 1) / 2) is 1 or f - 1, and
   ;; f - 1 for half of all b. A composite either never gives f - 1 or fails at least half of all b, so 64 rounds with
   ;; bases hashed from the modulus leave an error of about 2^-64. The exponent f >> 1 needs no secret-dependent step.
-  (def rsa-key-primes? ((k RsaKeyBytes)) -> bool
+  (def- both-prime? ((k RsaKeyBytes)) -> bool
     (let ((p (rsakeybytes-p k)) (q (rsakeybytes-q k)))
-      (and (r/ok-p (rsa-key-check k))
-           (lehmann-loop (rsakeybytes-n k) p q (half p) (half q) 0 0 0 0)))))
+      (lehmann-loop (rsakeybytes-n k) p q (half p) (half q) 0 0 0 0)))
+
+  ;; rsa-key-check, and then the primality test when that accepts the key.
+  (def rsa-key-check-primes ((k RsaKeyBytes)) -> (r/Result bool str)
+    (match (rsa-key-check k)
+      ((r/Err e) (r/Err e))
+      ((r/Ok _) (if (both-prime? k) (r/Ok t) (r/Err "x509: PKCS#1 RSA factors must be prime"))))))
