@@ -77,16 +77,33 @@
     (phys-block i64)
     (last-tick i64))
 
-  ;; Per-sequence logical block table, committed length, and Radix ancestry state.
-  (struct SeqKvEntry
+  ;; Persistent AVL index of exactly the unreferenced Radix leaves, keyed by (last-tick, entry-id).
+  ;; Each live entry appears at most once and transitions unlink the old key before linking any new
+  ;; key, so the index never carries stale entries. A write batch keeps its reference on every
+  ;; cached CoW source until the batch ends, so the minimum key is always the next victim.
+  (data LruAvl (LruEmpty) (LruNode (h i64) (tick i64) (eid i64) (l LruAvl) (r LruAvl)))
+
+  ;; Node of a persistent 32-way integer trie. Nodes hold exactly their live children, so no
+  ;; snapshot reaches a slot past its own logical length.
+  (data IpvNode (IpvLeaf (xs i64-vec)) (IpvBranch (kids (vec IpvNode))))
+
+  ;; Persistent 32-way integer vector: a leaf root has shift 0 and each level above adds 5.
+  ;; Every update copies one root-to-leaf path, which keeps all older snapshots intact.
+  (struct IntPvec (root IpvNode) (shift i64) (n i64))
+
+  ;; Per-sequence block table in its internal persistent-vector form.
+  (struct SeqKvEntryRaw
     (ns CacheNamespace)
-    (blocks (list i64))
+    (blocks IntPvec)
     (written-len i64)
-    (block-entry-ids (list i64))
+    (block-entry-ids IntPvec)
     (radix-eligible bool))
 
-  ;; Complete immutable state of the PagedKV block manager and Radix prefix cache.
-  (struct KvPagerState
+  ;; Public per-sequence entry; make-seqkventry and the block accessors still speak lists.
+  (type SeqKvEntry SeqKvEntryRaw)
+
+  ;; Complete pager state plus its derived leaf index and physical-block reverse map.
+  (struct KvPagerStateRaw
     (cfg PagedKvConfig)
     (free-list (list i64))
     (seq-refs (map i64 i64))
@@ -98,7 +115,12 @@
     (tick i64)
     (seq-rev-tokens (map i64 (list i64)))
     (pending-writes (map i64 i64))
-    (hash-override-key (? str)))
+    (hash-override-key (? str))
+    (lru-index LruAvl)
+    (radix-by-phys (map i64 i64)))
+
+  ;; Public pager state; make-kvpagerstate keeps its 12 fields and derives the two indexes.
+  (type KvPagerState KvPagerStateRaw)
 
   ;; Generic list, arithmetic, and hash helpers
 
@@ -129,10 +151,6 @@
   (def- rev-ints ((xs (list i64))) -> (list i64)
     (rev-ints-into xs '()))
 
-  ;; Append two integer lists preserving order.
-  (def- append-ints ((xs (list i64)) (ys (list i64))) -> (list i64)
-    (rev-ints-into (rev-ints xs) ys))
-
   ;; Gather a bounded prefix in reverse without an intermediate forward copy.
   (def- take-ints-rev-loop ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
     (if (or (fx<= n 0) (null xs))
@@ -148,23 +166,6 @@
     (if (or (fx<= n 0) (null xs))
       xs
       (drop-ints (cdr xs) (fx- n 1))))
-
-  ;; Return the last element of a non-empty integer list, or -1 if empty.
-  (def- last-int ((xs (list i64))) -> i64
-    (cond
-      ((null xs) -1)
-      ((null (cdr xs)) (car xs))
-      (t (last-int (cdr xs)))))
-
-  ;; Tail-recursive helper replacing the final element of a non-empty integer list in one pass.
-  (def- replace-last-int-loop ((xs (list i64)) (val i64) (acc (list i64))) -> (list i64)
-    (if (null (cdr xs))
-      (rev-ints-into acc (list val))
-      (replace-last-int-loop (cdr xs) val (cons (car xs) acc))))
-
-  ;; Replace the final element of an integer list with val in one pass.
-  (def- replace-last-int ((xs (list i64)) (val i64)) -> (list i64)
-    (if (null xs) '() (replace-last-int-loop xs val '())))
 
   ;; Remove all occurrences of target from an integer list preserving order.
   (def- remove-int-loop ((xs (list i64)) (target i64) (acc (list i64))) -> (list i64)
@@ -197,6 +198,445 @@
     (if (null xs)
       acc
       (rev-write-slots-loop (cdr xs) (cons (car xs) acc))))
+
+  ;; Persistent integer vectors: O(log32 L) access, push, set and truncation, O(L) export
+
+  ;; An empty persistent integer vector.
+  (def- ipv-empty () -> IntPvec (make-intpvec (IpvLeaf (i64-vec-make 0 0)) 0 0))
+
+  ;; Read element i below node, whose children each span 2^shift elements.
+  (def- ipv-node-ref ((node IpvNode) (shift i64) (i i64)) -> i64
+    (match node
+      ((IpvLeaf xs) (i64-vec-ref xs (fxand i 31)))
+      ((IpvBranch kids) (ipv-node-ref (vec-ref kids (fxand (fxshr i shift) 31)) (fx- shift 5) i))))
+
+  ;; Read element i, which callers keep inside the logical length.
+  (def- ipv-ref ((v IntPvec) (i i64)) -> i64 (ipv-node-ref (intpvec-root v) (intpvec-shift v) i))
+
+  ;; Wrap a node in single-child branches until it reaches the height that shift names.
+  (def- ipv-chain ((node IpvNode) (shift i64)) -> IpvNode
+    (if (fx<= shift 0) node (ipv-chain (IpvBranch (vec node)) (fx- shift 5))))
+
+  ;; Append val as element i below a node that still has room, copying only its last path.
+  (def- ipv-node-push ((node IpvNode) (shift i64) (i i64) (val i64)) -> IpvNode
+    (match node
+      ((IpvLeaf xs) (IpvLeaf (vec-push xs val)))
+      ((IpvBranch kids)
+       (let ((k (fxand (fxshr i shift) 31)) (down (fx- shift 5)))
+         (IpvBranch
+           (if (fx< k (vec-len kids))
+             (vec-set kids k (ipv-node-push (vec-ref kids k) down i val))
+             (vec-push kids (ipv-chain (IpvLeaf (i64-vec-make 1 val)) down))))))))
+
+  ;; Append val in O(log32 L), adding a level when the root is full.
+  (def- ipv-push ((v IntPvec) (val i64)) -> IntPvec
+    (let ((root (intpvec-root v)) (shift (intpvec-shift v)) (n (intpvec-n v)))
+      (if (fx= n (fxshl 32 shift))
+        (make-intpvec (IpvBranch (vec root (ipv-chain (IpvLeaf (i64-vec-make 1 val)) shift)))
+                      (fx+ shift 5) (fx+ n 1))
+        (make-intpvec (ipv-node-push root shift n val) shift (fx+ n 1)))))
+
+  ;; Replace element i below node by copying its path.
+  (def- ipv-node-set ((node IpvNode) (shift i64) (i i64) (val i64)) -> IpvNode
+    (match node
+      ((IpvLeaf xs) (IpvLeaf (i64-vec-set xs (fxand i 31) val)))
+      ((IpvBranch kids)
+       (let ((k (fxand (fxshr i shift) 31)))
+         (IpvBranch (vec-set kids k (ipv-node-set (vec-ref kids k) (fx- shift 5) i val)))))))
+
+  ;; Replace element i in O(log32 L) without touching any other slot or snapshot.
+  (def- ipv-set ((v IntPvec) (i i64) (val i64)) -> IntPvec
+    (make-intpvec (ipv-node-set (intpvec-root v) (intpvec-shift v) i val)
+                  (intpvec-shift v) (intpvec-n v)))
+
+  ;; Keep the elements below node up to and including index last, dropping every later child.
+  (def- ipv-node-take ((node IpvNode) (shift i64) (last i64)) -> IpvNode
+    (let ((k (fxand (fxshr last shift) 31)))
+      (match node
+        ((IpvLeaf xs) (IpvLeaf (vec-take xs (fx+ k 1))))
+        ((IpvBranch kids)
+         (IpvBranch (vec-set (vec-take kids (fx+ k 1)) k
+                             (ipv-node-take (vec-ref kids k) (fx- shift 5) last)))))))
+
+  ;; Drop root levels that a truncation left with a single child.
+  (def- ipv-squash ((node IpvNode) (shift i64) (n i64)) -> IntPvec
+    (match node
+      ((IpvLeaf _) (make-intpvec node shift n))
+      ((IpvBranch kids)
+       (if (fx= (vec-len kids) 1)
+         (ipv-squash (vec-ref kids 0) (fx- shift 5) n)
+         (make-intpvec node shift n)))))
+
+  ;; Keep the first k elements in O(log32 L). The result cannot reach any dropped subtree, so
+  ;; those chunks die with the last older snapshot that still holds them.
+  (def- ipv-take ((v IntPvec) (k i64)) -> IntPvec
+    (cond
+      ((fx>= k (intpvec-n v)) v)
+      ((fx<= k 0) (ipv-empty))
+      (t (ipv-squash (ipv-node-take (intpvec-root v) (intpvec-shift v) (fx- k 1))
+                     (intpvec-shift v) k))))
+
+  ;; Append val k times, paying only for the k slots the caller actually adds.
+  (def- ipv-push-repeat ((v IntPvec) (k i64) (val i64)) -> IntPvec
+    (if (fx<= k 0) v (ipv-push-repeat (ipv-push v val) (fx- k 1) val)))
+
+  ;; Fill leaf slots [i, m) from xs in one pass over an exclusively owned chunk.
+  (def- ipv-fill-leaf ((xs (list i64)) (dst !i64-vec) (i i64) (m i64)) -> !i64-vec
+    (if (fx>= i m) dst (ipv-fill-leaf (cdr xs) (i64-vec-set dst i (car xs)) (fx+ i 1) m)))
+
+  ;; Cut the n elements of xs into full leaves plus one last partial leaf, newest leaf first.
+  (def- ipv-leaves ((xs (list i64)) (n i64) (acc (list IpvNode))) -> (list IpvNode)
+    (if (fx<= n 0)
+      acc
+      (let* ((m (if (fx< n 32) n 32))
+             (leaf (ipv-fill-leaf xs (i64-vec-make m 0) 0 m)))
+        (ipv-leaves (drop-ints xs m) (fx- n m) (cons (IpvLeaf leaf) acc)))))
+
+  ;; Group ordered nodes under parents of at most 32 children, newest parent first.
+  (def- ipv-parents ((nodes (list IpvNode)) (cur (vec IpvNode)) (acc (list IpvNode)))
+      -> (list IpvNode)
+    (cond
+      ((null nodes) (cons (IpvBranch cur) acc))
+      ((fx= (vec-len cur) 32) (ipv-parents (cdr nodes) (vec (car nodes)) (cons (IpvBranch cur) acc)))
+      (t (ipv-parents (cdr nodes) (vec-push cur (car nodes)) acc))))
+
+  ;; Stack parent levels over newest-first nodes until one root remains.
+  (def- ipv-build ((rev-nodes (list IpvNode)) (shift i64) (n i64)) -> IntPvec
+    (if (null (cdr rev-nodes))
+      (make-intpvec (car rev-nodes) shift n)
+      (let ((nodes (reverse rev-nodes)))
+        (ipv-build (ipv-parents (cdr nodes) (vec (car nodes)) '()) (fx+ shift 5) n))))
+
+  ;; Copy xs into a persistent vector in O(L), one whole chunk at a time.
+  (def- ipv-from-list ((xs (list i64))) -> IntPvec
+    (if (null xs) (ipv-empty) (let ((n (length xs))) (ipv-build (ipv-leaves xs n '()) 0 n))))
+
+  ;; Push leaf slots [lo, i] onto acc from the back, reading one flat chunk.
+  ;; @opt-hot
+  (def- ipv-leaf-onto ((xs i64-vec) (i i64) (lo i64) (acc (list i64))) -> (list i64)
+    (if (fx< i lo) acc (ipv-leaf-onto xs (fx- i 1) lo (cons (i64-vec-ref xs i) acc))))
+
+  ;; Push elements [lo, hi) below node onto acc, visiting each overlapping chunk exactly once.
+  (def- ipv-node-onto ((node IpvNode) (shift i64) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (if (fx>= lo hi)
+      acc
+      (match node
+        ((IpvLeaf xs) (ipv-leaf-onto xs (fx- hi 1) lo acc))
+        ((IpvBranch kids)
+         ;; Take the last child's share, then move hi down to where that child began.
+         (let* ((k (fxshr (fx- hi 1) shift))
+                (base (fxshl k shift))
+                (from (if (fx> lo base) (fx- lo base) 0)))
+           (ipv-node-onto node shift lo base
+                          (ipv-node-onto (vec-ref kids k) (fx- shift 5) from (fx- hi base) acc)))))))
+
+  ;; Materialize elements [lo, hi) in order ahead of acc, in time linear in what it returns.
+  (def- ipv-range-onto ((v IntPvec) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+    (ipv-node-onto (intpvec-root v) (intpvec-shift v) lo hi acc))
+
+  ;; Materialize the logical elements as a list for a public caller that asked for one.
+  (def- ipv-to-list ((v IntPvec)) -> (list i64) (ipv-range-onto v 0 (intpvec-n v) '()))
+
+  ;; Count the elements below node, or return -1 unless every child before the last is full.
+  (def- ipv-node-size ((node IpvNode) (shift i64)) -> i64
+    (match node
+      ((IpvLeaf xs) (if (fx= shift 0) (i64-vec-len xs) -1))
+      ((IpvBranch kids) (if (fx<= shift 0) -1 (ipv-kids-size kids shift 0 0)))))
+
+  ;; Fold ipv-node-size over children [k, len), requiring each earlier child to be full.
+  (def- ipv-kids-size ((kids (vec IpvNode)) (shift i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((fx>= k (vec-len kids)) acc)
+      ((not (fx= acc (fxshl k shift))) -1)
+      (t (let ((sz (ipv-node-size (vec-ref kids k) (fx- shift 5))))
+           (if (or (fx<= sz 0) (fx> sz (fxshl 1 shift))) -1
+             (ipv-kids-size kids shift (fx+ k 1) (fx+ acc sz)))))))
+
+  ;; True when v stores exactly its logical length under the lowest root that can hold it.
+  (def- ipv-exact-p ((v IntPvec)) -> bool
+    (let ((n (intpvec-n v)) (shift (intpvec-shift v)))
+      (and (fx= (ipv-node-size (intpvec-root v) shift) n)
+           (or (fx= shift 0) (fx> n (fxshl 1 shift))))))
+
+  ;; The evictable-leaf AVL index, ordered by (last-tick, entry-id) with exact tie-breaking
+
+  ;; Height of an index node, with the empty tree at zero.
+  (def- lru-h ((tr LruAvl)) -> i64
+    (match tr ((LruEmpty) 0) ((LruNode h _ _ _ _) h)))
+
+  ;; Build an index node with its height recomputed from both children.
+  (def- lru-mk ((tick i64) (eid i64) (l LruAvl) (r LruAvl)) -> LruAvl
+    (let ((hl (lru-h l)) (hr (lru-h r)))
+      (LruNode (fx+ 1 (if (fx> hl hr) hl hr)) tick eid l r)))
+
+  ;; Compare two (tick, entry-id) keys lexicographically, which is the eviction order itself.
+  (def- lru-cmp ((t1 i64) (e1 i64) (t2 i64) (e2 i64)) -> i64
+    (cond ((fx< t1 t2) -1) ((fx> t1 t2) 1) ((fx< e1 e2) -1) ((fx> e1 e2) 1) (t 0)))
+
+  ;; Rebalance a node whose child heights differ by at most two, as insert and delete leave it.
+  (def- lru-bal ((tick i64) (eid i64) (l LruAvl) (r LruAvl)) -> LruAvl
+    (let ((bf (fx- (lru-h l) (lru-h r))))
+      (cond
+        ((fx> bf 1)
+         (match l
+           ((LruEmpty) (lru-mk tick eid l r))
+           ((LruNode _ lt le ll lr)
+            (if (fx>= (lru-h ll) (lru-h lr))
+              (lru-mk lt le ll (lru-mk tick eid lr r))
+              (match lr
+                ((LruEmpty) (lru-mk lt le ll (lru-mk tick eid lr r)))
+                ((LruNode _ lrt lre lrl lrr)
+                 (lru-mk lrt lre (lru-mk lt le ll lrl) (lru-mk tick eid lrr r))))))))
+        ((fx< bf -1)
+         (match r
+           ((LruEmpty) (lru-mk tick eid l r))
+           ((LruNode _ rt re rl rr)
+            (if (fx>= (lru-h rr) (lru-h rl))
+              (lru-mk rt re (lru-mk tick eid l rl) rr)
+              (match rl
+                ((LruEmpty) (lru-mk rt re (lru-mk tick eid l rl) rr))
+                ((LruNode _ rlt rle rll rlr)
+                 (lru-mk rlt rle (lru-mk tick eid l rll) (lru-mk rt re rlr rr))))))))
+        (t (lru-mk tick eid l r)))))
+
+  ;; Insert one key in O(log L); re-inserting a live key replaces it, so it can never duplicate.
+  ;; @opt-hot
+  (def- lru-ins ((tr LruAvl) (tick i64) (eid i64)) -> LruAvl
+    (match tr
+      ((LruEmpty) (LruNode 1 tick eid (LruEmpty) (LruEmpty)))
+      ((LruNode h tt te l r)
+       (let ((c (lru-cmp tick eid tt te)))
+         (cond
+           ((fx< c 0) (lru-bal tt te (lru-ins l tick eid) r))
+           ((fx> c 0) (lru-bal tt te l (lru-ins r tick eid)))
+           (t (LruNode h tick eid l r)))))))
+
+  ;; Leftmost node, which holds the minimum key, or the empty tree when there is none.
+  (def- lru-min-node ((tr LruAvl)) -> LruAvl
+    (match tr
+      ((LruEmpty) tr)
+      ((LruNode _ _ _ l _) (match l ((LruEmpty) tr) ((LruNode _ _ _ _ _) (lru-min-node l))))))
+
+  ;; Remove the minimum key in O(log L) without comparing any keys.
+  (def- lru-del-min ((tr LruAvl)) -> LruAvl
+    (match tr
+      ((LruEmpty) tr)
+      ((LruNode _ tt te l r)
+       (match l ((LruEmpty) r) ((LruNode _ _ _ _ _) (lru-bal tt te (lru-del-min l) r))))))
+
+  ;; Delete one key in O(log L) and unlink it eagerly; an absent key leaves the set unchanged.
+  (def- lru-del ((tr LruAvl) (tick i64) (eid i64)) -> LruAvl
+    (match tr
+      ((LruEmpty) (LruEmpty))
+      ((LruNode _ tt te l r)
+       (let ((c (lru-cmp tick eid tt te)))
+         (cond
+           ((fx< c 0) (lru-bal tt te (lru-del l tick eid) r))
+           ((fx> c 0) (lru-bal tt te l (lru-del r tick eid)))
+           (t (match (lru-min-node r)
+                ((LruEmpty) l)
+                ((LruNode _ mt me _ _) (lru-bal mt me l (lru-del-min r))))))))))
+
+  ;; True when ent belongs in the index: a leaf that no live sequence references.
+  (def- lru-indexed-p ((ent RadixEntry) (refs (map i64 i64))) -> bool
+    (and (fx= (radixentry-child-count ent) 0) (not (get refs (radixentry-phys-block ent)))))
+
+  ;; Link ent when its current child count and refs make it an unreferenced leaf.
+  (def- lru-add ((tr LruAvl) (ent RadixEntry) (refs (map i64 i64))) -> LruAvl
+    (if (lru-indexed-p ent refs)
+      (lru-ins tr (radixentry-last-tick ent) (radixentry-entry-id ent))
+      tr))
+
+  ;; Unlink ent's old key when ent was indexed under the refs that held before a transition.
+  (def- lru-drop ((tr LruAvl) (ent RadixEntry) (refs (map i64 i64))) -> LruAvl
+    (if (lru-indexed-p ent refs)
+      (lru-del tr (radixentry-last-tick ent) (radixentry-entry-id ent))
+      tr))
+
+  ;; Link the leaf owning phys after its last sequence reference goes away, if it is a leaf.
+  (def- lru-add-phys ((tr LruAvl) (rby (map i64 RadixEntry)) (by-phys (map i64 i64)) (phys i64))
+      -> LruAvl
+    (let ((eid (get by-phys phys)))
+      (if (null eid)
+        tr
+        (let ((ent (get rby eid)))
+          (if (or (null ent) (not (fx= (radixentry-child-count ent) 0)))
+            tr
+            (lru-ins tr (radixentry-last-tick ent) eid))))))
+
+  ;; Unlink the indexed leaves among eids, which a new sequence is about to reference.
+  (def- lru-drop-eids ((tr LruAvl) (rby (map i64 RadixEntry)) (refs (map i64 i64)) (eids (list i64)))
+      -> LruAvl
+    (if (null eids)
+      tr
+      (let ((ent (get rby (car eids))))
+        (lru-drop-eids (if (null ent) tr (lru-drop tr ent refs)) rby refs (cdr eids)))))
+
+  ;; True when node a holds a key that sorts before the key in node b, or b is empty.
+  (def- lru-node-before-p ((a LruAvl) (b LruAvl)) -> bool
+    (match b
+      ((LruEmpty) t)
+      ((LruNode _ bt be _ _)
+       (match a ((LruEmpty) nil) ((LruNode _ at0 ae _ _) (fx< (lru-cmp at0 ae bt be) 0))))))
+
+  ;; Join l, one key, and r in O(height difference), given that every key in l sorts before the
+  ;; key and every key in r after it. The two trees may have any heights.
+  (def- lru-join ((l LruAvl) (tick i64) (eid i64) (r LruAvl)) -> LruAvl
+    (let ((hl (lru-h l)) (hr (lru-h r)))
+      (cond
+        ((fx> hl (fx+ hr 1))
+         (match l
+           ((LruEmpty) (lru-mk tick eid l r))
+           ((LruNode _ lt le ll lr) (lru-bal lt le ll (lru-join lr tick eid r)))))
+        ((fx> hr (fx+ hl 1))
+         (match r
+           ((LruEmpty) (lru-mk tick eid l r))
+           ((LruNode _ rt re rl rr) (lru-bal rt re (lru-join l tick eid rl) rr))))
+        (t (lru-mk tick eid l r)))))
+
+  ;; Split an index in O(log L) into the keys before and after one key, dropping that key.
+  (def- lru-split ((tr LruAvl) (tick i64) (eid i64)) -> (pair LruAvl LruAvl)
+    (match tr
+      ((LruEmpty) (cons tr tr))
+      ((LruNode _ tt te l r)
+       (let ((c (lru-cmp tick eid tt te)))
+         (cond
+           ((fx< c 0) (let ((s (lru-split l tick eid))) (cons (car s) (lru-join (cdr s) tt te r))))
+           ((fx> c 0) (let ((s (lru-split r tick eid))) (cons (lru-join l tt te (car s)) (cdr s))))
+           (t (cons l r)))))))
+
+  ;; Merge a batch of P keys into an index of L keys in O(P log(L/P + 1)), keeping one copy of
+  ;; any key both hold.
+  (def- lru-union ((few LruAvl) (tr LruAvl)) -> LruAvl
+    (match few
+      ((LruEmpty) tr)
+      ((LruNode _ tick eid l r)
+       (match tr
+         ((LruEmpty) few)
+         ((LruNode _ _ _ _ _)
+          (let ((s (lru-split tr tick eid)))
+            (lru-join (lru-union l (car s)) tick eid (lru-union r (cdr s)))))))))
+
+  ;; Build a balanced index from the first n keys of an ascending run, with the unused keys.
+  (def- lru-build ((keys (list (pair i64 i64))) (n i64)) -> (pair LruAvl (list (pair i64 i64)))
+    (if (fx<= n 0)
+      (cons (LruEmpty) keys)
+      (let* ((nl (fxshr n 1))
+             (lp (lru-build keys nl))
+             (key (car (cdr lp)))
+             (rp (lru-build (cdr (cdr lp)) (fx- (fx- n nl) 1))))
+        (cons (lru-mk (car key) (cdr key) (car lp) (car rp)) (cdr rp)))))
+
+  ;; Drop every key up to and including the one in node last, or nothing when last is empty.
+  (def- lru-drop-through ((tr LruAvl) (last LruAvl)) -> LruAvl
+    (match last
+      ((LruEmpty) tr)
+      ((LruNode _ tick eid _ _)
+       (match (lru-min-node tr)
+         ((LruEmpty) tr)
+         ((LruNode _ _ me _ _)
+          (if (fx= me eid) (lru-del-min tr) (cdr (lru-split tr tick eid))))))))
+
+  ;; Push node and its left spine, so the head of the stack is the next key in eviction order.
+  (def- lru-push-left ((tr LruAvl) (stack (list LruAvl))) -> (list LruAvl)
+    (match tr ((LruEmpty) stack) ((LruNode _ _ _ l _) (lru-push-left l (cons tr stack)))))
+
+  ;; Release the cached CoW sources a finished batch held, linking each one that is a leaf.
+  ;; held names them by entry ID, newest first, so sources in tick order form one ascending run
+  ;; that merges in a single union. A source that breaks the order merges the run so far and
+  ;; starts the next.
+  (def- release-held ((st KvPagerState) (held (list i64)) (refs (map i64 i64)) (tr LruAvl)
+                      (run (list (pair i64 i64))) (n i64)) -> (pair (map i64 i64) LruAvl)
+    (if (null held)
+      (cons refs (lru-union (car (lru-build run n)) tr))
+      (let* ((ent (get (kvpagerstate-radix-by-id st) (car held)))
+             (refs1 (del refs (radixentry-phys-block ent))))
+        (if (not (fx= (radixentry-child-count ent) 0))
+          (release-held st (cdr held) refs1 tr run n)
+          (let* ((tick (radixentry-last-tick ent))
+                 (key (cons tick (car held))))
+            (if (or (null run) (fx< (lru-cmp tick (cdr key) (car (car run)) (cdr (car run))) 0))
+              (release-held st (cdr held) refs1 tr (cons key run) (fx+ n 1))
+              (release-held st (cdr held) refs1 (lru-union (car (lru-build run n)) tr) (list key) 1)))))))
+
+  ;; Public constructors and accessors, keeping every signature the list form had
+
+  ;; Build a sequence entry from list block tables, as callers always have.
+  (def make-seqkventry ((ns CacheNamespace) (blocks (list i64)) (written-len i64)
+                        (block-entry-ids (list i64)) (radix-eligible bool)) -> SeqKvEntry
+    (make-seqkventryraw ns (ipv-from-list blocks) written-len
+                        (ipv-from-list block-entry-ids) radix-eligible))
+
+  ;; True when x is a sequence entry.
+  (def seqkventry-p ((x any)) -> bool (seqkventryraw-p x))
+  ;; Namespace of a sequence entry.
+  (def seqkventry-ns ((e SeqKvEntry)) -> CacheNamespace (seqkventryraw-ns e))
+  ;; Physical blocks as a list, materialized only for a caller that asks for one.
+  (def seqkventry-blocks ((e SeqKvEntry)) -> (list i64) (ipv-to-list (seqkventryraw-blocks e)))
+  ;; Committed length of a sequence entry.
+  (def seqkventry-written-len ((e SeqKvEntry)) -> i64 (seqkventryraw-written-len e))
+  ;; Radix entry IDs as a list, materialized only for a caller that asks for one.
+  (def seqkventry-block-entry-ids ((e SeqKvEntry)) -> (list i64)
+    (ipv-to-list (seqkventryraw-block-entry-ids e)))
+  ;; Whether a sequence may still publish Radix entries.
+  (def seqkventry-radix-eligible ((e SeqKvEntry)) -> bool (seqkventryraw-radix-eligible e))
+
+  ;; Build pager state from its 12 public fields, deriving the leaf index and reverse map from
+  ;; radix-by-id and seq-refs in one fold. Internal transitions maintain both incrementally, so
+  ;; this rebuild runs only when an outside caller hands the pager a whole snapshot.
+  (def make-kvpagerstate ((cfg PagedKvConfig) (free-list (list i64)) (seq-refs (map i64 i64))
+                          (radix-ref (map i64 bool)) (seq-tables (map i64 SeqKvEntry))
+                          (radix-nodes (map str (list i64))) (radix-by-id (map i64 RadixEntry))
+                          (next-entry-id i64) (tick i64) (seq-rev-tokens (map i64 (list i64)))
+                          (pending-writes (map i64 i64)) (hash-override-key (? str)))
+      -> KvPagerState
+    (let ((idx (map-fold
+                 (lambda ((acc (pair LruAvl (map i64 i64))) (eid i64) (ent RadixEntry))
+                     -> (pair LruAvl (map i64 i64))
+                   (cons (lru-add (car acc) ent seq-refs)
+                         (put (cdr acc) (radixentry-phys-block ent) eid)))
+                 (cons (LruEmpty) (map)) radix-by-id)))
+      (make-kvpagerstateraw cfg free-list seq-refs radix-ref seq-tables radix-nodes radix-by-id
+                            next-entry-id tick seq-rev-tokens pending-writes hash-override-key
+                            (car idx) (cdr idx))))
+
+  ;; True when x is pager state.
+  (def kvpagerstate-p ((x any)) -> bool (kvpagerstateraw-p x))
+  ;; Pool geometry of the pager.
+  (def kvpagerstate-cfg ((st KvPagerState)) -> PagedKvConfig (kvpagerstateraw-cfg st))
+  ;; Free physical blocks, in the order allocation pops them.
+  (def kvpagerstate-free-list ((st KvPagerState)) -> (list i64) (kvpagerstateraw-free-list st))
+  ;; Live sequence reference count per physical block.
+  (def kvpagerstate-seq-refs ((st KvPagerState)) -> (map i64 i64) (kvpagerstateraw-seq-refs st))
+  ;; Which physical blocks the Radix cache owns.
+  (def kvpagerstate-radix-ref ((st KvPagerState)) -> (map i64 bool) (kvpagerstateraw-radix-ref st))
+  ;; Live sequence tables by sequence ID.
+  (def kvpagerstate-seq-tables ((st KvPagerState)) -> (map i64 SeqKvEntry)
+    (kvpagerstateraw-seq-tables st))
+  ;; Radix collision buckets by structural hash key.
+  (def kvpagerstate-radix-nodes ((st KvPagerState)) -> (map str (list i64))
+    (kvpagerstateraw-radix-nodes st))
+  ;; Radix entries by entry ID.
+  (def kvpagerstate-radix-by-id ((st KvPagerState)) -> (map i64 RadixEntry)
+    (kvpagerstateraw-radix-by-id st))
+  ;; Next Radix entry ID to hand out.
+  (def kvpagerstate-next-entry-id ((st KvPagerState)) -> i64 (kvpagerstateraw-next-entry-id st))
+  ;; Current LRU clock.
+  (def kvpagerstate-tick ((st KvPagerState)) -> i64 (kvpagerstateraw-tick st))
+  ;; Committed token history per sequence, newest token first.
+  (def- kvpagerstate-seq-rev-tokens ((st KvPagerState)) -> (map i64 (list i64))
+    (kvpagerstateraw-seq-rev-tokens st))
+  ;; Prepared but uncommitted write counts per sequence.
+  (def- kvpagerstate-pending-writes ((st KvPagerState)) -> (map i64 i64)
+    (kvpagerstateraw-pending-writes st))
+  ;; Forced collision bucket key for tests, or nil for structural hashing.
+  (def- kvpagerstate-hash-override-key ((st KvPagerState)) -> (? str)
+    (kvpagerstateraw-hash-override-key st))
+  ;; The incremental unreferenced-leaf index.
+  (def- kvpagerstate-lru-index ((st KvPagerState)) -> LruAvl (kvpagerstateraw-lru-index st))
+  ;; Radix entry ID per Radix-owned physical block.
+  (def- kvpagerstate-radix-by-phys ((st KvPagerState)) -> (map i64 i64)
+    (kvpagerstateraw-radix-by-phys st))
 
   ;; Unboxed 60-bit SplitMix avalanche matching ml.num/mix60 bit-for-bit.
   (def- mix60-u ((x i64) (c1 i64) (c2 i64)) -> i64
@@ -269,16 +709,37 @@
       refs
       (seq-refs-inc-list (seq-ref-inc refs (car blocks)) (cdr blocks))))
 
-  ;; Release each block, pushing it only on the transition to no owner.
-  (def- release-blocks-loop ((blocks (list i64)) (refs (map i64 i64))
-                             (rref (map i64 bool)) (fl (list i64))) -> (pair (map i64 i64) (list i64))
+  ;; Release blocks in table order, so the free list keeps its old order. A block whose last
+  ;; reference goes away either returns to the free list or, when the cache owns a leaf there,
+  ;; joins the leaf index at its existing tick. next-eids starts at the entry ID after the first
+  ;; block. A live ID there names a cached child, so its parent cannot be a leaf and needs no lookup.
+  (def- release-blocks-loop ((st KvPagerState) (blocks (list i64)) (next-eids (list i64))
+                             (refs (map i64 i64)) (fl (list i64)) (tr LruAvl))
+      -> (tuple (map i64 i64) (list i64) LruAvl)
     (if (null blocks)
-      (cons refs fl)
-      (let* ((p (car blocks))
-             (count (get refs p))
-             (refs1 (seq-ref-dec refs p (if (null count) 0 count)))
-             (fl1 (if (and (fx= count 1) (not (get rref p))) (cons p fl) fl)))
-        (release-blocks-loop (cdr blocks) refs1 rref fl1))))
+      (vec refs fl tr)
+      (let* ((phys (car blocks))
+             (count (get refs phys))
+             (refs1 (seq-ref-dec refs phys (if (null count) 0 count)))
+             (last (fx= count 1))
+             (parent (and (not (null next-eids)) (fx>= (car next-eids) 0)))
+             (nexts (if (null next-eids) next-eids (cdr next-eids))))
+        (cond
+          ((or (not last) parent) (release-blocks-loop st (cdr blocks) nexts refs1 fl tr))
+          ((get (kvpagerstate-radix-ref st) phys)
+           (release-blocks-loop st (cdr blocks) nexts refs1 fl
+                                (lru-add-phys tr (kvpagerstate-radix-by-id st)
+                                              (kvpagerstate-radix-by-phys st) phys)))
+          (t (release-blocks-loop st (cdr blocks) nexts refs1 (cons phys fl) tr))))))
+
+  ;; Release blocks [lo, end) of a sequence, returning the new refs, free list and leaf index.
+  (def- release-seq-blocks ((st KvPagerState) (seq SeqKvEntry) (lo i64))
+      -> (tuple (map i64 i64) (list i64) LruAvl)
+    (let ((blks (seqkventryraw-blocks seq)) (eids (seqkventryraw-block-entry-ids seq)))
+      (release-blocks-loop st (ipv-range-onto blks lo (intpvec-n blks) '())
+                           (ipv-range-onto eids (fx+ lo 1) (intpvec-n eids) '())
+                           (kvpagerstate-seq-refs st) (kvpagerstate-free-list st)
+                           (kvpagerstate-lru-index st))))
 
   ;; Scan a hash collision bucket for the unique RadixEntry matching parent-id, ns, and exact-tokens.
   (def- find-radix-in-bucket ((bkt (list i64)) (rby (map i64 RadixEntry))
@@ -304,95 +765,12 @@
         (del rnodes hkey)
         (put rnodes hkey bkt))))
 
-  ;; A leaf is evictable only when neither a sequence nor this write batch needs it.
-  (def- evictable-p ((ent RadixEntry) (refs (map i64 i64)) (pinned (map i64 bool))) -> bool
-    (and (fx= (radixentry-child-count ent) 0)
-         (not (get refs (radixentry-phys-block ent)))
-         (not (get pinned (radixentry-phys-block ent)))))
-
-  ;; Strict lexicographic order on (last-tick, entry-id) matching leaf-only LRU eviction semantics.
-  (def- leaf-lt-p ((t1 i64) (id1 i64) (t2 i64) (id2 i64)) -> bool
-    (or (fx< t1 t2) (and (fx= t1 t2) (fx< id1 id2))))
-
-  ;; Finds the single oldest evictable leaf directly via map-fold without sorting keys or allocating a heap.
-  (def- find-min-evictable-leaf ((rby (map i64 RadixEntry)) (refs (map i64 i64))
-                                 (pinned (map i64 bool))) -> (? RadixEntry)
-    (map-fold
-      (lambda ((best (? RadixEntry)) (_eid i64) (ent RadixEntry)) -> (? RadixEntry)
-        (if (evictable-p ent refs pinned)
-          (if (or (null best)
-                  (leaf-lt-p (radixentry-last-tick ent) (radixentry-entry-id ent)
-                             (radixentry-last-tick best) (radixentry-entry-id best)))
-            ent
-            best)
-          best))
-      nil rby))
-
-  ;; Collects initial evictable leaves and count directly via map-fold without sorting map-keys.
-  (def- collect-evictable-leaves ((rby (map i64 RadixEntry)) (refs (map i64 i64))
-                                  (pinned (map i64 bool))) -> (pair (list RadixEntry) i64)
-    (map-fold
-      (lambda ((acc (pair (list RadixEntry) i64)) (_eid i64) (ent RadixEntry)) -> (pair (list RadixEntry) i64)
-        (if (evictable-p ent refs pinned)
-          (cons (cons ent (car acc)) (fx+ (cdr acc) 1))
-          acc))
-      (cons '() 0) rby))
-
-  ;; Fills packed min-heap buffer h[2*i]=last-tick, h[2*i+1]=entry-id from collected leaves.
-  (def- lru-heap-fill ((xs (list RadixEntry)) (h !i64-vec) (i i64)) -> !i64-vec
-    (if (null xs)
-      h
-      (let* ((ent (car xs))
-             (p (fxshl i 1))
-             ((h1 !i64-vec) (i64-vec-set (i64-vec-set h p (radixentry-last-tick ent))
-                                         (fx+ p 1) (radixentry-entry-id ent))))
-        (lru-heap-fill (cdr xs) h1 (fx+ i 1)))))
-
-  ;; Sifts node i down in packed min-heap h[0..2*sz) ordered by (last-tick, entry-id).
-  ;; @opt-hot
-  (def- lru-heap-sift-down ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
-    (let ((l (fx+ (fxshl i 1) 1)))
-      (if (fx>= l sz)
-        h
-        (let* ((r (fx+ l 1))
-               (pi (fxshl i 1))
-               (pl (fxshl l 1))
-               (ti (i64-vec-ref h pi))
-               (ei (i64-vec-ref h (fx+ pi 1)))
-               (tl (i64-vec-ref h pl))
-               (el (i64-vec-ref h (fx+ pl 1)))
-               (m1 (if (leaf-lt-p tl el ti ei) l i))
-               (tm1 (if (fx= m1 l) tl ti))
-               (em1 (if (fx= m1 l) el ei))
-               (m2 (if (fx< r sz)
-                     (let* ((pr (fxshl r 1))
-                            (tr (i64-vec-ref h pr))
-                            (er (i64-vec-ref h (fx+ pr 1))))
-                       (if (leaf-lt-p tr er tm1 em1) r m1))
-                     m1)))
-          (if (fx= m2 i)
-            h
-            (let* ((pm (fxshl m2 1))
-                   (tm (i64-vec-ref h pm))
-                   (em (i64-vec-ref h (fx+ pm 1)))
-                   ((h1 !i64-vec) (i64-vec-set (i64-vec-set h pi tm) (fx+ pi 1) em))
-                   ((h2 !i64-vec) (i64-vec-set (i64-vec-set h1 pm ti) (fx+ pm 1) ei)))
-              (lru-heap-sift-down h2 sz m2)))))))
-
-  ;; Builds packed min-heap h[0..2*sz) bottom-up in O(sz) time.
-  ;; @opt-hot
-  (def- lru-heap-build ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
-    (if (fx< i 0)
-      h
-      (let (((h1 !i64-vec) (lru-heap-sift-down h sz i)))
-        (lru-heap-build h1 sz (fx- i 1)))))
-
   ;; Rebuild one state, substituting field overrides in constructor order without intermediate copies.
   (defmacro pager-state-with (st changes)
     (let ((go (lambda (self fields pending acc)
                 (if (null fields)
                   (if (null pending)
-                    (cons (car `(make-kvpagerstate)) (reverse acc))
+                    (cons (car `(make-kvpagerstateraw)) (reverse acc))
                     (error "pager-state-with: unknown, duplicate, or out-of-order field"))
                   (let* ((field (car (car fields)))
                          (accessor (nth 1 (car fields))))
@@ -410,67 +788,71 @@
                (tick kvpagerstate-tick)
                (seq-rev-tokens kvpagerstate-seq-rev-tokens)
                (pending-writes kvpagerstate-pending-writes)
-               (hash-override-key kvpagerstate-hash-override-key))
+               (hash-override-key kvpagerstate-hash-override-key)
+               (lru-index kvpagerstate-lru-index)
+               (radix-by-phys kvpagerstate-radix-by-phys))
           changes nil)))
 
-  ;; Remove the selected leaf, decrement its parent's child count, and recycle the block.
-  (def- evict-leaf ((st KvPagerState) (victim RadixEntry)) -> KvPagerState
-    (let* ((rby (kvpagerstate-radix-by-id st))
-           (refs (kvpagerstate-seq-refs st))
-           (eid (radixentry-entry-id victim))
-               (pid (radixentry-parent-id victim))
-               (phys (radixentry-phys-block victim))
-               (hkey (radix-key-for (kvpagerstate-hash-override-key st)
-                                    (radixentry-ns victim)
-                                    pid
-                                    (radixentry-exact-tokens victim)))
-               (rnodes1 (radix-bucket-del (kvpagerstate-radix-nodes st) hkey eid))
-               (rby1 (del rby eid))
-               (rby2 (if (fx= pid -1)
-                       rby1
-                       (let ((pent (get-or rby1 pid nil)))
-                         (if (null pent)
-                           rby1
-                           (put rby1 pid
-                                (make-radixentry
-                                  (radixentry-entry-id pent)
-                                  (radixentry-parent-id pent)
-                                  (fx- (radixentry-child-count pent) 1)
-                                  (radixentry-ns pent)
-                                  (radixentry-exact-tokens pent)
-                                  (radixentry-phys-block pent)
-                                  (radixentry-last-tick pent)))))))
-               (rref1 (del (kvpagerstate-radix-ref st) phys))
-               (fl1 (cons phys (kvpagerstate-free-list st))))
-          (pager-state-with st ((free-list fl1) (seq-refs refs) (radix-ref rref1)
-                                (radix-nodes rnodes1) (radix-by-id rby2)))))
+  ;; The parent of an evicted leaf with one child fewer, or nil when the leaf was a root.
+  (def- parent-less-one ((rby (map i64 RadixEntry)) (pid i64)) -> (? RadixEntry)
+    (let ((ent (if (fx= pid -1) nil (get rby pid))))
+      (if (null ent)
+        nil
+        (make-radixentry (radixentry-entry-id ent) (radixentry-parent-id ent)
+                         (fx- (radixentry-child-count ent) 1) (radixentry-ns ent)
+                         (radixentry-exact-tokens ent) (radixentry-phys-block ent)
+                         (radixentry-last-tick ent)))))
 
-  ;; Drains the LRU frontier in O(K log L) via packed binary min-heap, pushing any newly uncovered evictable parent. Since each pop pushes at most one parent, heap size never exceeds initial L.
-  (def- evict-leaves-heap ((st KvPagerState) (shortfall i64) (pinned (map i64 bool))
-                           (h !i64-vec) (sz i64)) -> (? KvPagerState)
-    (if (fx<= sz 0)
-      nil
-      (let* ((vid (i64-vec-ref h 1))
-             (victim (get (kvpagerstate-radix-by-id st) vid))
-             (st1 (evict-leaf st victim)))
-        (if (fx= shortfall 1)
-          st1
-          (let* ((pid (radixentry-parent-id victim))
-                 (parent (if (fx= pid -1) nil (get (kvpagerstate-radix-by-id st1) pid))))
-            (if (and (not (null parent)) (evictable-p parent (kvpagerstate-seq-refs st1) pinned))
-              (let* (((h1 !i64-vec) (i64-vec-set (i64-vec-set h 0 (radixentry-last-tick parent))
-                                                 1 (radixentry-entry-id parent)))
-                     ((h2 !i64-vec) (lru-heap-sift-down h1 sz 0)))
-                (evict-leaves-heap st1 (fx- shortfall 1) pinned h2 sz))
-              (let ((nsz (fx- sz 1)))
-                (if (fx<= nsz 0)
-                  nil
-                  (let* ((last-p (fxshl nsz 1))
-                         (lt (i64-vec-ref h last-p))
-                         (le (i64-vec-ref h (fx+ last-p 1)))
-                         ((h1 !i64-vec) (i64-vec-set (i64-vec-set h 0 lt) 1 le))
-                         ((h2 !i64-vec) (lru-heap-sift-down h1 nsz 0)))
-                    (evict-leaves-heap st1 (fx- shortfall 1) pinned h2 nsz))))))))))
+  ;; Evict the k oldest leaves in one in-order walk of the index, or return nil when it runs
+  ;; out. A write batch still references every CoW source it pins, so no pinned leaf is ever in
+  ;; the index and the walk passes victims only. stack holds the rest of the walk and last its
+  ;; latest victim. A parent that turns into an unreferenced leaf waits in extra at its own
+  ;; tick, so taking the older head of the two picks exactly the leaves a full rescan would
+  ;; pick. The index then sheds its victims in one split and absorbs what is left of extra.
+  ;; Consecutive victims that share a namespace share its hash seed.
+  (def- evict-leaves-loop ((st KvPagerState) (k i64) (stack (list LruAvl))
+                           (last LruAvl) (extra LruAvl)
+                           (ns (? CacheNamespace)) (seed (pair i64 i64)) (fl (list i64))
+                           (rref (map i64 bool)) (rnodes (map str (list i64)))
+                           (rby (map i64 RadixEntry)) (by-phys (map i64 i64)))
+      -> (? KvPagerState)
+    (if (fx<= k 0)
+      (pager-state-with st ((free-list fl) (radix-ref rref) (radix-nodes rnodes) (radix-by-id rby)
+                            (lru-index (lru-union extra (lru-drop-through (kvpagerstate-lru-index st) last)))
+                            (radix-by-phys by-phys)))
+      (let* ((exposed (lru-min-node extra))
+             (walk (if (null stack) (LruEmpty) (car stack)))
+             (from-walk (lru-node-before-p walk exposed)))
+        (match (if from-walk walk exposed)
+          ((LruEmpty) nil)
+          ((LruNode _ _ eid _ right)
+           (let* ((victim (get rby eid))
+                  (pid (radixentry-parent-id victim))
+                  (phys (radixentry-phys-block victim))
+                  (toks (radixentry-exact-tokens victim))
+                  (ns1 (radixentry-ns victim))
+                  (override (kvpagerstate-hash-override-key st))
+                  (seed1 (if (and (not (null ns)) (equal ns ns1)) seed (radix-ns-seed override ns1)))
+                  (hkey (radix-key-for-segment override seed1 pid toks (length toks)))
+                  (rby1 (del rby eid))
+                  (parent (parent-less-one rby1 pid))
+                  (extra1 (if from-walk extra (lru-del-min extra))))
+             (evict-leaves-loop st (fx- k 1)
+                                (if from-walk (lru-push-left right (cdr stack)) stack)
+                                (if from-walk walk last)
+                                (if (null parent)
+                                  extra1
+                                  (lru-add extra1 parent (kvpagerstate-seq-refs st)))
+                                ns1 seed1 (cons phys fl) (del rref phys)
+                                (radix-bucket-del rnodes hkey eid)
+                                (if (null parent) rby1 (put rby1 pid parent)) (del by-phys phys))))))))
+
+  ;; Evict k blocks, leaving the caller's snapshot intact when the cache cannot supply them all.
+  (def- evict-leaves-indexed ((st KvPagerState) (k i64)) -> (? KvPagerState)
+    (evict-leaves-loop st k (lru-push-left (kvpagerstate-lru-index st) '()) (LruEmpty) (LruEmpty)
+                       nil (cons 0 0) (kvpagerstate-free-list st) (kvpagerstate-radix-ref st)
+                       (kvpagerstate-radix-nodes st) (kvpagerstate-radix-by-id st)
+                       (kvpagerstate-radix-by-phys st)))
 
   ;; Traverse at most the requested number of free-list cells.
   (def- free-shortfall ((fl (list i64)) (need i64)) -> i64
@@ -478,22 +860,13 @@
       need
       (free-shortfall (cdr fl) (fx- need 1))))
 
-  ;; Evict exactly the missing number of blocks in O(N + K log L), or return nil on OOM.
-  (def- ensure-free-blocks ((st KvPagerState) (target-free i64) (pinned (map i64 bool))) -> (? KvPagerState)
+  ;; Evict exactly the missing number of blocks from the incremental leaf index, so the usual
+  ;; one-block shortfall costs O(log L) instead of folding over every Radix entry. Returns nil
+  ;; on OOM, which leaves the caller's snapshot untouched.
+  (def- ensure-free-blocks ((st KvPagerState) (target-free i64))
+      -> (? KvPagerState)
     (let ((shortfall (free-shortfall (kvpagerstate-free-list st) target-free)))
-      (cond
-        ((fx<= shortfall 0) st)
-        ((fx= shortfall 1)
-         (let ((best (find-min-evictable-leaf (kvpagerstate-radix-by-id st) (kvpagerstate-seq-refs st) pinned)))
-           (if (null best) nil (evict-leaf st best))))
-        (t
-         (let* ((pr (collect-evictable-leaves (kvpagerstate-radix-by-id st) (kvpagerstate-seq-refs st) pinned))
-                (cnt (cdr pr)))
-           (if (fx<= cnt 0)
-             nil
-             (let* (((h0 !i64-vec) (lru-heap-fill (car pr) (i64-vec-make (fxshl cnt 1) 0) 0))
-                    ((h1 !i64-vec) (lru-heap-build h0 cnt (fx- (fxshr cnt 1) 1))))
-               (evict-leaves-heap st shortfall pinned h1 cnt))))))))
+      (if (fx<= shortfall 0) st (evict-leaves-indexed st shortfall))))
 
   ;; Reorder the first `k` newly-evicted blocks from front of `fl` to FIFO order after `old-free` (O(need)).
   (def- split-rev-prefix ((fl (list i64)) (k i64) (acc (list i64))) -> (pair (list i64) (list i64))
@@ -501,21 +874,21 @@
       (cons acc fl)
       (split-rev-prefix (cdr fl) (fx- k 1) (cons (car fl) acc))))
 
-  ;; Evict missing blocks in O(N + K log L) and order free-list as old-free ++ (evicted in exact LRU order).
-  (def- ensure-free-blocks-fifo ((st KvPagerState) (target-free i64) (pinned (map i64 bool))) -> (? KvPagerState)
+  ;; Evict missing blocks from the leaf index and order free-list as old-free ++ (evicted in exact LRU order).
+  (def- ensure-free-blocks-fifo ((st KvPagerState) (target-free i64)) -> (? KvPagerState)
     (let ((shortfall (free-shortfall (kvpagerstate-free-list st) target-free)))
       (if (fx<= shortfall 0)
         st
-        (let ((st1 (ensure-free-blocks st target-free pinned)))
+        (let ((st1 (ensure-free-blocks st target-free)))
           (if (null st1)
             nil
             (let* ((sp (split-rev-prefix (kvpagerstate-free-list st1) shortfall '()))
                    (fl-fifo (rev-ints-into (rev-ints (cdr sp)) (car sp))))
               (pager-state-with st1 ((free-list fl-fifo)))))))))
 
-  ;; Pop one exclusive free physical block (evicting a non-pinned LRU leaf if free-list is empty).
-  (def- alloc-one-block ((st KvPagerState) (pinned (map i64 bool))) -> (? (pair KvPagerState i64))
-    (let ((st1 (if (null (kvpagerstate-free-list st)) (ensure-free-blocks st 1 pinned) st)))
+  ;; Pop one exclusive free physical block (evicting the oldest LRU leaf if free-list is empty).
+  (def- alloc-one-block ((st KvPagerState)) -> (? (pair KvPagerState i64))
+    (let ((st1 (if (null (kvpagerstate-free-list st)) (ensure-free-blocks st 1) st)))
       (if (null st1)
         nil
         (let* ((fl (kvpagerstate-free-list st1))
@@ -547,7 +920,7 @@
       ((fx< block-size 1) (error "kv_pager: block-size must be >= 1"))
       ((fx< max-blocks-per-seq 1) (error "kv_pager: max-blocks-per-seq must be >= 1"))
       (t
-       (make-kvpagerstate
+       (make-kvpagerstateraw
          (make-pagedkvconfig num-blocks block-size max-blocks-per-seq)
          (range-list-loop (fx- num-blocks 1) '())
          (map)
@@ -559,7 +932,9 @@
          0
          (map)
          (map)
-         nil))))
+         nil
+         (LruEmpty)
+         (map)))))
 
   ;; Override Radix hash key generation for deterministic collision-bucket testing (nil restores hash120).
   (def pager-test-force-bucket-collision ((st KvPagerState) (forced-key (? str))) -> KvPagerState
@@ -587,7 +962,12 @@
                (tick1 (next-counter (kvpagerstate-tick st)))
                (hit1 (make-radixentry eid (radixentry-parent-id hit) (radixentry-child-count hit)
                                       (radixentry-ns hit) (radixentry-exact-tokens hit) phys tick1))
-               (st1 (pager-state-with st ((radix-by-id (put rby eid hit1)) (tick tick1)))))
+               ;; Promotion unlinks the old tick before linking the new one, and only an
+               ;; unreferenced leaf pays for either step.
+               (refs (kvpagerstate-seq-refs st))
+               (tr1 (lru-add (lru-drop (kvpagerstate-lru-index st) hit refs) hit1 refs))
+               (st1 (pager-state-with st ((radix-by-id (put rby eid hit1)) (tick tick1)
+                                          (lru-index tr1)))))
           (match-prefix-loop st1 ns seed (drop-ints rem-toks bsz) (fx- rem-blocks 1)
                              bsz eid (cons phys acc-blks) (cons eid acc-eids))))))
 
@@ -632,10 +1012,13 @@
                 (matched-eids (at mtup 1))
                 (matched-toks (at mtup 2))
                 (needed (fx- prompt-blocks (fx/ matched-toks bsz)))
-                ;; Increment seq_refs on matched blocks first so eviction cannot touch them.
+                ;; Unlink matched leaves and increment their seq_refs first, so eviction cannot
+                ;; touch the prefix this sequence is about to hold.
+                (tr1 (lru-drop-eids (kvpagerstate-lru-index st1) (kvpagerstate-radix-by-id st1)
+                                    (kvpagerstate-seq-refs st1) matched-eids))
                 (refs-attached (seq-refs-inc-list (kvpagerstate-seq-refs st1) matched-blks))
-                (st2 (pager-state-with st1 ((cfg cfg) (seq-refs refs-attached))))
-                (st3 (ensure-free-blocks st2 needed (map))))
+                (st2 (pager-state-with st1 ((cfg cfg) (seq-refs refs-attached) (lru-index tr1))))
+                (st3 (ensure-free-blocks st2 needed)))
            (if (null st3)
              (cons 'err "OOM")
              (let* ((entry (make-seqkventry ns matched-blks matched-toks matched-eids t))
@@ -672,84 +1055,98 @@
       acc
       (emit-slot-run phys (fx+ off 1) end (cons (make-writeslotop phys off) acc))))
 
-  ;; Finalize the sequence's table once after appending fresh blocks (O(num-blocks) list append at block boundaries).
-  (def- finish-seq-prepare ((st KvPagerState) (seq-id i64) (seq SeqKvEntry)
-                            (blks (list i64)) (new-blks (list i64)) (replaced bool)) -> KvPagerState
-    (if (and (null new-blks) (not replaced))
-      st
-      (let ((entry (make-seqkventry (seqkventry-ns seq)
-                                    (if (null new-blks) blks (append-ints blks (rev-ints new-blks)))
-                                    (seqkventry-written-len seq) (seqkventry-block-entry-ids seq)
-                                    (seqkventry-radix-eligible seq))))
-        (pager-state-with st ((seq-tables (put (kvpagerstate-seq-tables st) seq-id entry)))))))
+  ;; The same sequence entry over a different block table.
+  (def- seq-with-blocks ((seq SeqKvEntry) (blks IntPvec)) -> SeqKvEntry
+    (make-seqkventryraw (seqkventry-ns seq) blks (seqkventry-written-len seq)
+                        (seqkventryraw-block-entry-ids seq) (seqkventry-radix-eligible seq)))
 
-  ;; Allocate new blocks in physical allocation order and emit their slot runs.
-  (def- prepare-new-blocks ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (blks (list i64))
-                            (rem i64) (bsz i64) (pinned (map i64 bool)) (rev-copies (list CopyBlockOp))
-                            (rev-slots (list WriteSlotOp)) (new-blks (list i64)) (replaced bool))
+  ;; Publish the sequence's updated table once. The caller has already pushed or replaced the
+  ;; slots it touched, so finishing a long sequence no longer copies the table it did not touch.
+  (def- finish-seq-prepare ((st KvPagerState) (seq-id i64) (seq SeqKvEntry)
+                            (blks IntPvec) (changed bool)) -> KvPagerState
+    (if (not changed)
+      st
+      (pager-state-with st ((seq-tables (put (kvpagerstate-seq-tables st) seq-id (seq-with-blocks seq blks)))))))
+
+  ;; Allocate new blocks in physical allocation order, pushing each onto the table as it arrives
+  ;; and emitting its slot run. A later OOM simply discards this table with the prepared state.
+  (def- prepare-new-blocks ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (blks IntPvec)
+                            (rem i64) (bsz i64) (held (list i64)) (rev-copies (list CopyBlockOp))
+                            (rev-slots (list WriteSlotOp)) (changed bool))
       -> (pair sym any)
     (if (fx= rem 0)
-      (cons 'ok (vec (finish-seq-prepare st seq-id seq blks new-blks replaced)
-                     pinned rev-copies rev-slots))
-      (let ((ar (alloc-one-block st pinned)))
+      (cons 'ok (vec (finish-seq-prepare st seq-id seq blks changed) held rev-copies rev-slots))
+      (let ((ar (alloc-one-block st)))
         (if (null ar)
           (cons 'err "OOM")
           (let* ((phys (cdr ar))
                  (count (if (fx< rem bsz) rem bsz)))
-            (prepare-new-blocks (car ar) seq-id seq blks (fx- rem count) bsz pinned rev-copies
-                                (emit-slot-run phys 0 count rev-slots) (cons phys new-blks) replaced))))))
+            (prepare-new-blocks (car ar) seq-id seq (ipv-push blks phys) (fx- rem count) bsz held
+                                rev-copies (emit-slot-run phys 0 count rev-slots) t))))))
 
-  ;; Pre-evict all blocks required for `rem` tokens in one O(N + K log L) heap pass, then allocate them in exact FIFO order.
-  (def- prepare-new-blocks-batch ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (blks (list i64))
-                                  (rem i64) (bsz i64) (pinned (map i64 bool)) (rev-copies (list CopyBlockOp))
-                                  (rev-slots (list WriteSlotOp)) (new-blks (list i64)) (replaced bool))
+  ;; Pre-evict every block `rem` tokens need from the leaf index, then allocate them in exact FIFO order.
+  (def- prepare-new-blocks-batch ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (blks IntPvec)
+                                  (rem i64) (bsz i64) (held (list i64)) (rev-copies (list CopyBlockOp))
+                                  (rev-slots (list WriteSlotOp)) (changed bool))
       -> (pair sym any)
     (if (fx<= rem bsz)
-      (prepare-new-blocks st seq-id seq blks rem bsz pinned rev-copies rev-slots new-blks replaced)
-      (let ((st1 (ensure-free-blocks-fifo st (ceil-div rem bsz) pinned)))
+      (prepare-new-blocks st seq-id seq blks rem bsz held rev-copies rev-slots changed)
+      (let ((st1 (ensure-free-blocks-fifo st (ceil-div rem bsz))))
         (if (null st1)
           (cons 'err "OOM")
-          (prepare-new-blocks st1 seq-id seq blks rem bsz pinned rev-copies rev-slots new-blks replaced)))))
+          (prepare-new-blocks st1 seq-id seq blks rem bsz held rev-copies rev-slots changed)))))
 
   ;; Prepare an existing partial tail once, using CoW before emitting writes if it is not exclusive.
   (def- prepare-seq-tokens ((st KvPagerState) (seq-id i64) (seq SeqKvEntry) (rem i64) (bsz i64)
-                            (pinned (map i64 bool)) (rev-copies (list CopyBlockOp))
+                            (held (list i64)) (rev-copies (list CopyBlockOp))
                             (rev-slots (list WriteSlotOp))) -> (pair sym any)
-    (let* ((blks (seqkventry-blocks seq))
+    (let* ((blks (seqkventryraw-blocks seq))
            (off (fxmod (seqkventry-written-len seq) bsz)))
       (if (or (fx= rem 0) (fx= off 0))
-        (prepare-new-blocks-batch st seq-id seq blks rem bsz pinned rev-copies rev-slots '() nil)
-        (let* ((tail (last-int blks))
+        (prepare-new-blocks-batch st seq-id seq blks rem bsz held rev-copies rev-slots nil)
+        (let* ((tail (ipv-ref blks (fx- (intpvec-n blks) 1)))
                (refs (kvpagerstate-seq-refs st))
                (count (get-or refs tail 0))
+               (cached (if (fx= count 1) (get (kvpagerstate-radix-by-phys st) tail) nil))
                (left (fx- bsz off))
                (write-count (if (fx< rem left) rem left))
                (end-off (fx+ off write-count))
                (rem1 (fx- rem write-count)))
-          (if (and (fx= count 1) (not (get (kvpagerstate-radix-ref st) tail)))
-            (prepare-new-blocks-batch st seq-id seq blks rem1 bsz pinned rev-copies
-                                      (emit-slot-run tail off end-off rev-slots) '() nil)
-            ;; The source remains active until allocation completes, then stays pinned for the batch.
-            (let ((ar (alloc-one-block st pinned)))
-              (if (null ar)
+          (if (and (fx= count 1) (null cached))
+            (prepare-new-blocks-batch st seq-id seq blks rem1 bsz held rev-copies
+                                      (emit-slot-run tail off end-off rev-slots) nil)
+            ;; The source stays pinned for the rest of the batch. A source with one reference is
+            ;; cached here, so the batch holds that reference until it ends and no eviction in
+            ;; between can see the block. Any other source keeps references of its own.
+            (let ((st1 (if (null (kvpagerstate-free-list st)) (ensure-free-blocks st 1) st)))
+              (if (null st1)
                 (cons 'err "OOM")
-                (let* ((st1 (car ar))
-                       (dst (cdr ar))
-                       (refs1 (seq-ref-dec (kvpagerstate-seq-refs st1) tail count))
-                       (st2 (pager-state-with st1 ((seq-refs refs1)))))
-                  (prepare-new-blocks-batch st2 seq-id seq (replace-last-int blks dst) rem1 bsz
-                                            (put pinned tail t) (cons (make-copyblockop tail dst off) rev-copies)
-                                            (emit-slot-run dst off end-off rev-slots) '() t)))))))))
+                (let* ((dst (car (kvpagerstate-free-list st1)))
+                       (blks1 (ipv-set blks (fx- (intpvec-n blks) 1) dst))
+                       (refs (seq-ref-inc (kvpagerstate-seq-refs st1) dst))
+                       (refs1 (if (null cached) (seq-ref-dec refs tail count) refs))
+                       (st2 (pager-state-with st1
+                              ((free-list (cdr (kvpagerstate-free-list st1)))
+                               (seq-refs refs1)
+                               (seq-tables (put (kvpagerstate-seq-tables st1) seq-id
+                                                (seq-with-blocks seq blks1)))))))
+                  (prepare-new-blocks-batch st2 seq-id seq blks1 rem1 bsz
+                                            (if (null cached) held (cons cached held))
+                                            (cons (make-copyblockop tail dst off) rev-copies)
+                                            (emit-slot-run dst off end-off rev-slots) nil)))))))))
 
   ;; Process all (seq-id . num-new-tokens) entries in a pager-prepare-writes batch atomically.
+  ;; pending already names every sequence that writes, so seen-empty tracks only the others.
   (def- prepare-batch-loop ((st KvPagerState) (reqs (list (pair i64 i64)))
-                             (seen-seqs (map i64 bool)) (pinned (map i64 bool))
+                             (seen-empty (map i64 bool)) (held (list i64))
                              (pending (map i64 i64))
                              (rev-copies (list CopyBlockOp))
                              (rev-slots (list WriteSlotOp)))
       -> (pair sym any)
     (if (null reqs)
-      (let* ((st-final (pager-state-with st ((pending-writes pending))))
+      (let* ((rel (release-held st held (kvpagerstate-seq-refs st) (kvpagerstate-lru-index st) '() 0))
+             (st-final (pager-state-with st ((seq-refs (car rel)) (pending-writes pending)
+                                             (lru-index (cdr rel)))))
              (plan (make-kvapplyplan
                      (rev-copy-ops-loop rev-copies '())
                      (rev-write-slots-loop rev-slots '()))))
@@ -761,7 +1158,7 @@
              (bsz (pagedkvconfig-block-size cfg))
              (max-blks (pagedkvconfig-max-blocks-per-seq cfg)))
         (cond
-          ((has seen-seqs seq-id)
+          ((or (has pending seq-id) (has seen-empty seq-id))
            (cons 'err "duplicate seq_id in write reqs"))
           ((not (has (kvpagerstate-seq-tables st) seq-id))
            (cons 'err "unknown seq_id"))
@@ -777,23 +1174,25 @@
                    ((fx> next-blocks max-blks) (cons 'err "write exceeds max_blocks_per_seq"))
                    ((fx> next-blocks (pagedkvconfig-num-blocks cfg)) (cons 'err "OOM"))
                    (t
-                    (let ((sr (prepare-seq-tokens st seq-id seq num-new bsz pinned rev-copies rev-slots)))
+                    (let ((sr (prepare-seq-tokens st seq-id seq num-new bsz held rev-copies rev-slots)))
                       (if (eq (car sr) 'err)
                         sr
                         (let* ((tup (cdr sr))
                                (st1 (at tup 0))
-                               (pinned1 (at tup 1))
+                               (held1 (at tup 1))
                                (copies1 (at tup 2))
                                (slots1 (at tup 3))
-                               (pending1 (if (fx> num-new 0) (put pending seq-id num-new) pending)))
-                          (prepare-batch-loop st1 (cdr reqs) (put seen-seqs seq-id t)
-                                              pinned1 pending1 copies1 slots1))))))))))))))
+                               (writes (fx> num-new 0)))
+                          (prepare-batch-loop st1 (cdr reqs)
+                                              (if writes seen-empty (put seen-empty seq-id t)) held1
+                                              (if writes (put pending seq-id num-new) pending)
+                                              copies1 slots1))))))))))))))
 
   ;; Phase 1 of 2-phase write: allocate CoW/fresh blocks and return ('ok . (st-prepared . KvApplyPlan)) or ('err . msg).
   (def pager-prepare-writes ((st KvPagerState) (reqs (list (pair i64 i64)))) -> (pair sym any)
     (if (not (fx= (len (kvpagerstate-pending-writes st)) 0))
       (cons 'err "pending writes already open")
-      (prepare-batch-loop st reqs (map) (map) (map) '() '())))
+      (prepare-batch-loop st reqs (map) '() (map) '() '())))
 
   ;; Update cache ownership for a full block, returning its canonical ID and physical block.
   (def- cache-full-block ((st KvPagerState) (ns CacheNamespace) (seed (pair i64 i64))
@@ -817,8 +1216,17 @@
                 (free1 (if (and (fx= count 1) (not (get rref phys))) (cons phys free) free))
                 (tick (next-counter (kvpagerstate-tick st)))
                 (ent (make-radixentry eid pid (radixentry-child-count existing) (radixentry-ns existing)
-                                      (radixentry-exact-tokens existing) canonical tick)))
-           (vec (pager-state-with st ((free-list free1) (seq-refs refs1) (radix-by-id (put rby eid ent)) (tick tick)))
+                                      (radixentry-exact-tokens existing) canonical tick))
+                (rby1 (put rby eid ent))
+                ;; Deduplication can unreference the duplicate leaf and always references the
+                ;; canonical block, while promotion moves that block to a fresh tick.
+                (tr1 (lru-drop (kvpagerstate-lru-index st) existing refs))
+                (tr2 (if (fx= count 1)
+                       (lru-add-phys tr1 rby1 (kvpagerstate-radix-by-phys st) phys)
+                       tr1))
+                (tr3 (lru-add tr2 ent refs1)))
+           (vec (pager-state-with st ((free-list free1) (seq-refs refs1) (radix-by-id rby1)
+                                      (tick tick) (lru-index tr3)))
                 eid canonical)))
         ((get rref phys) (vec st -1 phys))
         (t
@@ -832,50 +1240,54 @@
                         (put rby1 pid (make-radixentry pid (radixentry-parent-id parent)
                                                      (next-counter (radixentry-child-count parent))
                                                      (radixentry-ns parent) (radixentry-exact-tokens parent)
-                                                     (radixentry-phys-block parent) (radixentry-last-tick parent))))))
+                                                     (radixentry-phys-block parent) (radixentry-last-tick parent)))))
+                ;; A parent stops being a leaf here. The new leaf joins the index only when no
+                ;; sequence holds it, which a committing sequence normally still does.
+                (tr1 (if (null parent) (kvpagerstate-lru-index st)
+                       (lru-drop (kvpagerstate-lru-index st) parent refs)))
+                (tr2 (lru-add tr1 ent refs)))
            (vec (pager-state-with st ((radix-ref (put rref phys t)) (radix-nodes (radix-bucket-add rnodes hkey eid))
-                                      (radix-by-id rby2) (next-entry-id (next-counter eid)) (tick tick)))
+                                      (radix-by-id rby2) (next-entry-id (next-counter eid)) (tick tick)
+                                      (lru-index tr2)
+                                      (radix-by-phys (put (kvpagerstate-radix-by-phys st) phys eid))))
                 eid phys))))))
 
-  ;; Walk newly full blocks once, keeping canonical IDs and replacements in reverse order.
+  ;; Walk blocks [i, end) by index, pushing each entry ID and replacing only a block that
+  ;; deduplication canonicalized. Blocks before i never move, whatever the sequence length is.
   (def- register-full-blocks-loop ((st KvPagerState) (ns CacheNamespace) (seed (pair i64 i64))
-                                   (left i64) (toks (list i64)) (blks (list i64)) (bsz i64)
-                                   (pid i64) (rev-eids (list i64)) (rev-phys (list i64)) (replaced bool))
-      -> (tuple KvPagerState (list i64) (list i64))
+                                   (i i64) (end i64) (toks (list i64)) (blks IntPvec)
+                                   (eids IntPvec) (bsz i64) (pid i64) (started bool))
+      -> (tuple KvPagerState IntPvec IntPvec)
     (cond
-      ((fx= left 0)
-       (vec st (rev-ints rev-eids) (if replaced (rev-ints-into rev-phys blks) '())))
-      ((and (fx= pid -1) (not (null rev-eids)))
+      ((fx>= i end) (vec st blks eids))
+      ((and started (fx= pid -1))
        ;; A missing parent prevents publishing this block and every descendant in this sequence.
-       (vec st (rev-ints (repeat-int-loop left -1 rev-eids))
-            (if replaced (rev-ints-into rev-phys blks) '())))
+       (vec st blks (ipv-push-repeat eids (fx- end i) -1)))
       (t
-       (let* ((phys (car blks))
+       (let* ((phys (ipv-ref blks i))
               (res (cache-full-block st ns seed pid phys toks bsz))
               (eid (at res 1))
               (phys1 (at res 2)))
-         (register-full-blocks-loop (at res 0) ns seed (fx- left 1) (drop-ints toks bsz) (cdr blks) bsz
-                                    eid (cons eid rev-eids) (cons phys1 rev-phys)
-                                    (or replaced (not (fx= phys phys1))))))))
+         (register-full-blocks-loop (at res 0) ns seed (fx+ i 1) end (drop-ints toks bsz)
+                                    (if (fx= phys phys1) blks (ipv-set blks i phys1))
+                                    (ipv-push eids eid) bsz eid t)))))
 
-  ;; Publish the sequence's updated ancestry and canonicalized block IDs once per full-block boundary (O(num-blocks)).
+  ;; Publish ancestry for the blocks that just filled. The work follows those blocks alone,
+  ;; so a decode step that crosses one boundary in a long sequence stays logarithmic in it.
   (def- register-full-blocks ((st KvPagerState) (seq-id i64) (seq SeqKvEntry)
                               (old-full i64) (new-full i64) (toks (list i64)) (bsz i64)) -> KvPagerState
-    (let* ((eids (seqkventry-block-entry-ids seq))
-           (blks (seqkventry-blocks seq))
+    (let* ((eids (seqkventryraw-block-entry-ids seq))
+           (blks (seqkventryraw-blocks seq))
            (ns (seqkventry-ns seq))
            (eligible (seqkventry-radix-eligible seq))
-           (rev-eids (rev-ints eids))
-           (pid (if (null rev-eids) -1 (car rev-eids)))
-           (left (fx- new-full old-full))
-           (res (if (and eligible (or (null rev-eids) (has (kvpagerstate-radix-by-id st) pid)))
+           (pid (if (fx= (intpvec-n eids) 0) -1 (ipv-ref eids (fx- (intpvec-n eids) 1))))
+           (res (if (and eligible (or (fx= (intpvec-n eids) 0)
+                                      (has (kvpagerstate-radix-by-id st) pid)))
                   (register-full-blocks-loop st ns (radix-ns-seed (kvpagerstate-hash-override-key st) ns)
-                                             left toks (drop-ints blks old-full) bsz pid rev-eids '() nil)
-                  (vec st (rev-ints (repeat-int-loop left -1 rev-eids)) '())))
+                                             old-full new-full toks blks eids bsz pid nil)
+                  (vec st blks (ipv-push-repeat eids (fx- new-full old-full) -1))))
            (st1 (at res 0))
-           (suffix (at res 2))
-           (blks1 (if (null suffix) blks (rev-ints-into (take-ints-rev-loop blks old-full '()) suffix)))
-           (entry (make-seqkventry ns blks1 (seqkventry-written-len seq) (at res 1) eligible)))
+           (entry (make-seqkventryraw ns (at res 1) (seqkventry-written-len seq) (at res 2) eligible)))
       (pager-state-with st1 ((seq-tables (put (kvpagerstate-seq-tables st1) seq-id entry))))))
 
   ;; Commit token lists for each prepared sequence and register newly completed full blocks.
@@ -907,11 +1319,11 @@
                   (new-full (fx/ new-len bsz))
                   (old-rev (get-or (kvpagerstate-seq-rev-tokens st) seq-id '()))
                   (new-rev (rev-ints-into toks old-rev))
-                  (seq1 (make-seqkventry
+                  (seq1 (make-seqkventryraw
                           (seqkventry-ns seq)
-                          (seqkventry-blocks seq)
+                          (seqkventryraw-blocks seq)
                           new-len
-                          (seqkventry-block-entry-ids seq)
+                          (seqkventryraw-block-entry-ids seq)
                           (seqkventry-radix-eligible seq)))
                   (rem-pending1 (del rem-pending seq-id))
                   (st1 (pager-state-with st
@@ -945,23 +1357,20 @@
            (cons 'err "invalid truncate length")
            (let* ((keep-blks-cnt (ceil-div new-len bsz))
                   (keep-full-cnt (fx/ new-len bsz))
-                  (blks (seqkventry-blocks seq))
-                  (kept-blks (take-ints-loop blks keep-blks-cnt '()))
-                  (drop-blks (drop-ints blks keep-blks-cnt))
-                  (rel (release-blocks-loop drop-blks (kvpagerstate-seq-refs st)
-                                            (kvpagerstate-radix-ref st)
-                                            (kvpagerstate-free-list st)))
-                  (refs1 (car rel))
-                  (fl1 (cdr rel))
-                  (kept-eids (take-ints-loop (seqkventry-block-entry-ids seq) keep-full-cnt '()))
-                  (seq1 (make-seqkventry (seqkventry-ns seq) kept-blks new-len kept-eids
-                                         (seqkventry-radix-eligible seq)))
+                  (blks (seqkventryraw-blocks seq))
+                  ;; Releasing visits only the dropped suffix, and keeping the prefix copies one
+                  ;; path of each vector, however long that prefix is.
+                  (rel (release-seq-blocks st seq keep-blks-cnt))
+                  (seq1 (make-seqkventryraw (seqkventry-ns seq) (ipv-take blks keep-blks-cnt) new-len
+                                            (ipv-take (seqkventryraw-block-entry-ids seq) keep-full-cnt)
+                                            (seqkventry-radix-eligible seq)))
                   (old-rev (get-or (kvpagerstate-seq-rev-tokens st) seq-id '()))
                   (new-rev (drop-ints old-rev (fx- old-len new-len)))
                   (st1 (pager-state-with st
-                         ((free-list fl1) (seq-refs refs1)
+                         ((free-list (at rel 1)) (seq-refs (at rel 0))
                           (seq-tables (put (kvpagerstate-seq-tables st) seq-id seq1))
-                          (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st) seq-id new-rev))))))
+                          (seq-rev-tokens (put (kvpagerstate-seq-rev-tokens st) seq-id new-rev))
+                          (lru-index (at rel 2))))))
              (cons 'ok st1)))))))
 
   ;; Release a sequence, decrementing seq_refs and returning non-radix zero-ref blocks to free-list.
@@ -969,16 +1378,14 @@
     (if (not (has (kvpagerstate-seq-tables st) seq-id))
       st
       (let* ((seq (get (kvpagerstate-seq-tables st) seq-id))
-             (rel (release-blocks-loop (seqkventry-blocks seq)
-                                       (kvpagerstate-seq-refs st)
-                                       (kvpagerstate-radix-ref st)
-                                       (kvpagerstate-free-list st))))
+             (rel (release-seq-blocks st seq 0)))
         (pager-state-with st
-          ((free-list (cdr rel))
-           (seq-refs (car rel))
+          ((free-list (at rel 1))
+           (seq-refs (at rel 0))
            (seq-tables (del (kvpagerstate-seq-tables st) seq-id))
            (seq-rev-tokens (del (kvpagerstate-seq-rev-tokens st) seq-id))
-           (pending-writes (del (kvpagerstate-pending-writes st) seq-id)))))))
+           (pending-writes (del (kvpagerstate-pending-writes st) seq-id))
+           (lru-index (at rel 2)))))))
 
   ;; Collect initial Radix entry IDs matching ns-pred into a set.
   (def- (collect-matching-radix-loop !e) ((eids (list i64)) (rby (map i64 RadixEntry))
@@ -1041,7 +1448,7 @@
           (seed-rem-leaves (cdr eids) rby (cons eid acc))
           (seed-rem-leaves (cdr eids) rby acc)))))
 
-  ;; Removes leaves in rem-set bottom-up via an O(N) worklist, enqueueing parents as their child_count reaches 0.
+  ;; Removes leaves in rem-set bottom-up, visiting each entry once and enqueueing exposed parents.
   (def- invalidate-bottom-up-worklist ((work (list i64)) (st KvPagerState)
                                        (rem-set (map i64 bool))) -> KvPagerState
     (if (null work)
@@ -1062,40 +1469,32 @@
                  (rby1 (del rby eid))
                  (pent (if (fx= pid -1) nil (get-or rby1 pid nil)))
                  (new-pcc (if (null pent) -1 (fx- (radixentry-child-count pent) 1)))
-                 (rby2 (if (null pent)
-                         rby1
-                         (put rby1 pid
-                              (make-radixentry
-                                (radixentry-entry-id pent)
-                                (radixentry-parent-id pent)
-                                new-pcc
-                                (radixentry-ns pent)
-                                (radixentry-exact-tokens pent)
-                                (radixentry-phys-block pent)
-                                (radixentry-last-tick pent)))))
-                 (rref1 (del (kvpagerstate-radix-ref st) phys))
+                 (pent1 (if (null pent)
+                          nil
+                          (make-radixentry (radixentry-entry-id pent) (radixentry-parent-id pent)
+                                           new-pcc (radixentry-ns pent)
+                                           (radixentry-exact-tokens pent)
+                                           (radixentry-phys-block pent)
+                                           (radixentry-last-tick pent))))
+                 (rby2 (if (null pent1) rby1 (put rby1 pid pent1)))
                  (refs (kvpagerstate-seq-refs st))
                  (fl1 (if (fx= (get-or refs phys 0) 0)
                         (cons phys (kvpagerstate-free-list st))
                         (kvpagerstate-free-list st)))
-                 (st1 (make-kvpagerstate
-                        (kvpagerstate-cfg st)
-                        fl1
-                        refs
-                        rref1
-                        (kvpagerstate-seq-tables st)
-                        rnodes1
-                        rby2
-                        (kvpagerstate-next-entry-id st)
-                        (kvpagerstate-tick st)
-                        (kvpagerstate-seq-rev-tokens st)
-                        (kvpagerstate-pending-writes st)
-                        (kvpagerstate-hash-override-key st)))
+                 ;; Unlink the removed leaf, then link a parent this removal exposes. A parent
+                 ;; that is also going away gets unlinked again on its own turn, so no entry
+                 ;; ever lingers in the index after its Radix node is gone.
+                 (tr1 (lru-drop (kvpagerstate-lru-index st) ent refs))
+                 (tr2 (if (null pent1) tr1 (lru-add tr1 pent1 refs)))
+                 (st1 (pager-state-with st
+                        ((free-list fl1) (radix-ref (del (kvpagerstate-radix-ref st) phys))
+                         (radix-nodes rnodes1) (radix-by-id rby2) (lru-index tr2)
+                         (radix-by-phys (del (kvpagerstate-radix-by-phys st) phys)))))
                  (rem1 (del rem-set eid))
                  (work1 (if (and (fx= new-pcc 0) (has rem1 pid)) (cons pid rest) rest)))
             (invalidate-bottom-up-worklist work1 st1 rem1))))))
 
-  ;; Strips all invalidated Radix nodes bottom-up in O(N) time.
+  ;; Strips all invalidated Radix nodes bottom-up, visiting each entry once.
   (def- invalidate-bottom-up-loop ((st KvPagerState) (rem-set (map i64 bool))) -> KvPagerState
     (if (fx= (len rem-set) 0)
       st
@@ -1117,15 +1516,15 @@
       stbls
       (let* ((sid (car sids))
              (seq (get stbls sid))
-             (eids (seqkventry-block-entry-ids seq))
+             (eids (seqkventryraw-block-entry-ids seq))
              (affected (or (funcall ns-pred (seqkventry-ns seq))
-                           (any-eid-in-set-p eids removed))))
+                           (any-eid-in-set-p (ipv-to-list eids) removed))))
         (if affected
-          (let ((seq1 (make-seqkventry
+          (let ((seq1 (make-seqkventryraw
                         (seqkventry-ns seq)
-                        (seqkventry-blocks seq)
+                        (seqkventryraw-blocks seq)
                         (seqkventry-written-len seq)
-                        (repeat-int-loop (length eids) -1 '())
+                        (ipv-from-list (repeat-int-loop (intpvec-n eids) -1 '()))
                         nil)))
             (disarm-active-seqs-loop (cdr sids) (put stbls sid seq1) ns-pred removed))
           (disarm-active-seqs-loop (cdr sids) stbls ns-pred removed)))))
@@ -1139,33 +1538,18 @@
            (stbls1 (disarm-active-seqs-loop (map-keys (kvpagerstate-seq-tables st1))
                                             (kvpagerstate-seq-tables st1)
                                             ns-pred full-rem)))
-      (make-kvpagerstate
-        (kvpagerstate-cfg st1)
-        (kvpagerstate-free-list st1)
-        (kvpagerstate-seq-refs st1)
-        (kvpagerstate-radix-ref st1)
-        stbls1
-        (kvpagerstate-radix-nodes st1)
-        (kvpagerstate-radix-by-id st1)
-        (kvpagerstate-next-entry-id st1)
-        (kvpagerstate-tick st1)
-        (kvpagerstate-seq-rev-tokens st1)
-        (kvpagerstate-pending-writes st1)
-        (kvpagerstate-hash-override-key st1))))
+      (pager-state-with st1 ((seq-tables stbls1)))))
 
-  ;; Gather only the requested prefix and build its padding without recounting or appending a copy.
-  (def- block-table-loop ((xs (list i64)) (left i64) (rev (list i64))) -> (list i64)
-    (cond
-      ((fx= left 0) (rev-ints rev))
-      ((null xs) (rev-ints-into rev (repeat-int-loop left -1 nil)))
-      (t (block-table-loop (cdr xs) (fx- left 1) (cons (car xs) rev)))))
-
-  ;; Return seq-id's physical block table padded with -1 to exact length max-blocks (O(max-blocks) per step).
+  ;; Return seq-id's physical block table padded with -1 to exact length max-blocks. The public
+  ;; list and its padding are unchanged, and each chunk is copied once, so export is linear.
   (def pager-seq-block-table ((st KvPagerState) (seq-id i64) (max-blocks i64)) -> (list i64)
     (if (fx<= max-blocks 0)
       nil
-      (let ((seq (get-or (kvpagerstate-seq-tables st) seq-id nil)))
-        (block-table-loop (if (null seq) nil (seqkventry-blocks seq)) max-blocks nil))))
+      (let* ((seq (get-or (kvpagerstate-seq-tables st) seq-id nil))
+             (blks (if (null seq) (ipv-empty) (seqkventryraw-blocks seq)))
+             (n (intpvec-n blks)))
+        (ipv-range-onto blks 0 (if (fx< n max-blocks) n max-blocks)
+                        (repeat-int-loop (fx- max-blocks n) -1 '())))))
 
   ;; Return seq-id's committed KV written length, or -1 if seq-id is not active.
   (def pager-seq-len ((st KvPagerState) (seq-id i64)) -> i64
@@ -1174,7 +1558,7 @@
         -1
         (seqkventry-written-len seq))))
 
-  ;; Runtime invariant checker (verifies all 7 structural and conservation invariants)
+  ;; Runtime invariant checker (verifies all 8 structural and conservation invariants)
 
   ;; Verify free-list entries are distinct, in [0, num-blocks), and have zero seq-refs and no radix-ref.
   (def- check-free-list-loop ((fl (list i64)) (num-blocks i64)
@@ -1195,27 +1579,27 @@
           (t (check-free-list-loop (cdr fl) num-blocks refs rref (put seen p t)))))))
 
   ;; Accumulate reference counts without admitting an aliased logical block within one sequence.
-  (def- accum-seq-blocks-loop ((blks (list i64)) (num-blocks i64)
+  (def- accum-seq-blocks-loop ((blks IntPvec) (i i64) (num-blocks i64)
                                (acc (map i64 i64)) (seen (map i64 bool))) -> (pair sym any)
-    (if (null blks)
+    (if (fx>= i (intpvec-n blks))
       (cons 'ok acc)
-      (let ((p (car blks)))
+      (let ((p (ipv-ref blks i)))
         (cond
           ((or (fx< p 0) (fx>= p num-blocks))
            (cons 'err (cat "inv(c): seq block out of bounds: " (str p))))
           ((has seen p) (cons 'err (cat "inv(c): duplicate phys block within sequence: " (str p))))
-          (t (accum-seq-blocks-loop (cdr blks) num-blocks (seq-ref-inc acc p) (put seen p t)))))))
+          (t (accum-seq-blocks-loop blks (fx+ i 1) num-blocks (seq-ref-inc acc p) (put seen p t)))))))
 
   ;; Verify full-block ancestry agrees with the sequence's namespace, tokens and physical table.
-  (def- check-seq-eids-loop ((eids (list i64)) (blks (list i64)) (toks (list i64))
+  (def- check-seq-eids-loop ((eids IntPvec) (blks IntPvec) (i i64) (toks (list i64))
                              (ns CacheNamespace) (bsz i64) (rby (map i64 RadixEntry))
                              (pid i64) (can-reference bool)) -> (pair sym any)
-    (if (null eids)
+    (if (fx>= i (intpvec-n eids))
       (cons 'ok t)
-      (let ((eid (car eids))
-            (phys (car blks)))
+      (let ((eid (ipv-ref eids i))
+            (phys (ipv-ref blks i)))
         (if (fx= eid -1)
-          (check-seq-eids-loop (cdr eids) (cdr blks) (drop-ints toks bsz) ns bsz rby -1 nil)
+          (check-seq-eids-loop eids blks (fx+ i 1) (drop-ints toks bsz) ns bsz rby -1 nil)
           (let ((ent (get rby eid)))
             (cond
               ((null ent)
@@ -1227,7 +1611,7 @@
                (cons 'err (cat "inv(g): block_entry_id phys mismatch for eid " (str eid))))
               ((not (same-segment-p (radixentry-exact-tokens ent) toks bsz))
                (cons 'err (cat "inv(g): block_entry_id token mismatch for eid " (str eid))))
-              (t (check-seq-eids-loop (cdr eids) (cdr blks) (drop-ints toks bsz) ns bsz rby eid t))))))))
+              (t (check-seq-eids-loop eids blks (fx+ i 1) (drop-ints toks bsz) ns bsz rby eid t))))))))
 
   ;; Verify invariant (g) across all sequences and tally exact expected seq_refs counts.
   (def- check-seqs-loop ((sids (list i64)) (st KvPagerState) (acc-refs (map i64 i64))) -> (pair sym any)
@@ -1239,31 +1623,33 @@
              (bsz (pagedkvconfig-block-size cfg))
              (max-blks (pagedkvconfig-max-blocks-per-seq cfg))
              (seq (get (kvpagerstate-seq-tables st) sid))
-             (blks (seqkventry-blocks seq))
+             (blks (seqkventryraw-blocks seq))
              (wlen (seqkventry-written-len seq))
-             (eids (seqkventry-block-entry-ids seq))
+             (eids (seqkventryraw-block-entry-ids seq))
              (pend (get-or (kvpagerstate-pending-writes st) sid 0))
              (tok-map (kvpagerstate-seq-rev-tokens st))
              (rev-toks (get tok-map sid)))
         (cond
+          ((not (and (ipv-exact-p blks) (ipv-exact-p eids)))
+           (cons 'err (cat "inv(g): block table storage mismatch on seq " (str sid))))
           ((fx< wlen 0)
            (cons 'err (cat "inv(g): negative written_len on seq " (str sid))))
           ((fx> pend (fx- 1152921504606846975 wlen))
            (cons 'err (cat "inv(g): pending length overflow on seq " (str sid))))
           ((or (not (has tok-map sid)) (not (fx= (length rev-toks) wlen)))
            (cons 'err (cat "inv(g): token history mismatch on seq " (str sid))))
-          ((not (fx= (length blks) (ceil-div (fx+ wlen pend) bsz)))
+          ((not (fx= (intpvec-n blks) (ceil-div (fx+ wlen pend) bsz)))
            (cons 'err (cat "inv(g): len(blocks) mismatch on seq " (str sid))))
-          ((fx> (length blks) max-blks)
+          ((fx> (intpvec-n blks) max-blks)
            (cons 'err (cat "inv(g): len(blocks) exceeds max_blocks_per_seq on seq " (str sid))))
-          ((not (fx= (length eids) (fx/ wlen bsz)))
+          ((not (fx= (intpvec-n eids) (fx/ wlen bsz)))
            (cons 'err (cat "inv(g): len(block_entry_ids) mismatch on seq " (str sid))))
           (t
-           (let ((ec (check-seq-eids-loop eids blks (rev-ints rev-toks) (seqkventry-ns seq) bsz
+           (let ((ec (check-seq-eids-loop eids blks 0 (rev-ints rev-toks) (seqkventry-ns seq) bsz
                                           (kvpagerstate-radix-by-id st) -1 (seqkventry-radix-eligible seq))))
              (if (eq (car ec) 'err)
                ec
-               (let ((ar (accum-seq-blocks-loop blks num-blocks acc-refs (map))))
+               (let ((ar (accum-seq-blocks-loop blks 0 num-blocks acc-refs (map))))
                  (if (eq (car ar) 'err)
                    ar
                    (check-seqs-loop (cdr sids) st (cdr ar)))))))))))
@@ -1315,6 +1701,8 @@
            (cons 'err (cat "inv(e): invalid parent_id " (str pid) " on entry " (str eid))))
           ((not (member-int-p bkt eid))
            (cons 'err (cat "inv(d): radix entry missing from radix_nodes bucket: " (str eid))))
+          ((not (fx= (get-or (kvpagerstate-radix-by-phys st) phys -1) eid))
+           (cons 'err (cat "inv(h): radix_by_phys mismatch on block " (str phys))))
           (t
            (let ((cc1 (if (fx= pid -1) exp-cc (put exp-cc pid (fx+ (get-or exp-cc pid 0) 1)))))
              (check-radix-entries-loop (cdr eids) st (put exp-rref phys t) cc1)))))))
@@ -1383,6 +1771,57 @@
       acc
       (add-keys-to-set (cdr ks) (put acc (car ks) t))))
 
+  ;; Recomputed height of the leaf index, or -1 when a stored height or balance is wrong.
+  (def- lru-shape-h ((tr LruAvl)) -> i64
+    (match tr
+      ((LruEmpty) 0)
+      ((LruNode h _ _ l r)
+       (let* ((hl (lru-shape-h l)) (hr (lru-shape-h r)) (bf (fx- hl hr)))
+         (if (or (fx< hl 0) (fx< hr 0) (fx< bf -1) (fx> bf 1)
+                 (not (fx= h (fx+ 1 (if (fx> hl hr) hl hr)))))
+           -1
+           h)))))
+
+  ;; Index keys in eviction order, ahead of acc.
+  (def- lru-keys ((tr LruAvl) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (match tr
+      ((LruEmpty) acc)
+      ((LruNode _ tick eid l r) (lru-keys l (cons (cons tick eid) (lru-keys r acc))))))
+
+  ;; Count index keys that strictly increase and each name a live unreferenced leaf at that tick,
+  ;; or return -1. Strict order plus a matching tick rules out a second key for one entry.
+  (def- check-lru-keys-loop ((ks (list (pair i64 i64))) (st KvPagerState) (first bool)
+                             (pt i64) (pe i64) (n i64)) -> i64
+    (if (null ks)
+      n
+      (let* ((k (car ks)) (ent (get (kvpagerstate-radix-by-id st) (cdr k))))
+        (if (or (and (not first) (fx>= (lru-cmp pt pe (car k) (cdr k)) 0))
+                (null ent)
+                (not (fx= (radixentry-last-tick ent) (car k)))
+                (not (lru-indexed-p ent (kvpagerstate-seq-refs st))))
+          -1
+          (check-lru-keys-loop (cdr ks) st nil (car k) (cdr k) (fx+ n 1))))))
+
+  ;; Invariant (h): the leaf index is balanced and holds exactly the unreferenced leaves, and
+  ;; the reverse map has one slot per Radix entry. Per-entry checks above pin those slots down.
+  (def- check-lru-index ((st KvPagerState)) -> (pair sym any)
+    (let* ((rby (kvpagerstate-radix-by-id st))
+           (refs (kvpagerstate-seq-refs st))
+           (want (map-fold (lambda ((n i64) (_eid i64) (ent RadixEntry)) -> i64
+                             (if (lru-indexed-p ent refs) (fx+ n 1) n))
+                           0 rby))
+           (got (check-lru-keys-loop (lru-keys (kvpagerstate-lru-index st) '()) st t 0 0 0)))
+      (cond
+        ((fx< (lru-shape-h (kvpagerstate-lru-index st)) 0)
+         (cons 'err "inv(h): lru index is not a balanced tree"))
+        ((fx< got 0)
+         (cons 'err "inv(h): lru index holds a stale, duplicated, or out-of-order leaf"))
+        ((not (fx= got want))
+         (cons 'err (cat "inv(h): lru index holds " (str got) " leaves, expected " (str want))))
+        ((not (fx= (len (kvpagerstate-radix-by-phys st)) (len rby)))
+         (cons 'err "inv(h): radix_by_phys key count mismatch"))
+        (t (cons 'ok t)))))
+
   ;; Verify physical ownership, ancestry, and conservation after validating the state header.
   (def- check-ownership ((st KvPagerState)) -> (pair sym any)
     (let* ((cfg (kvpagerstate-cfg st))
@@ -1423,14 +1862,17 @@
                                     (let ((c-bkt (check-all-buckets-loop (map-keys (kvpagerstate-radix-nodes st)) st)))
                                       (if (eq (car c-bkt) 'err)
                                         c-bkt
-                                        (let* ((owned1 (add-keys-to-set ref-ks (map)))
+                                        (let ((c-lru (check-lru-index st)))
+                                          (if (eq (car c-lru) 'err)
+                                            c-lru
+                                            (let* ((owned1 (add-keys-to-set ref-ks (map)))
                                                (owned2 (add-keys-to-set rref-ks owned1))
                                                (total-acct (fx+ (length fl) (len owned2))))
                                           (if (not (fx= total-acct num-blocks))
                                             (cons 'err (cat "inv(f): block conservation violated: free="
                                                             (str (length fl)) " owned=" (str (len owned2))
                                                             " total=" (str num-blocks)))
-                                            (cons 'ok t))))))))))))))))))))))
+                                              (cons 'ok t))))))))))))))))))))))))
 
   ;; Reject pending records that cannot belong to a prepared live sequence.
   (def- valid-pending-p ((sids (list i64)) (pending (map i64 i64))

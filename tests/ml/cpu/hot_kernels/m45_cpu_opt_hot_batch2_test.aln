@@ -77,7 +77,7 @@
              t)
         (vec "lib/ml/serve_mods/kv_pager.aln"
              (list "ml.kv_pager/emit-slot-run" "ml.kv_pager/hash120-mix-ints-ab"
-                   "ml.kv_pager/lru-heap-build" "ml.kv_pager/lru-heap-sift-down"
+                   "ml.kv_pager/ipv-leaf-onto" "ml.kv_pager/lru-ins"
                    "ml.kv_pager/same-segment-p")
              t)
         (vec "lib/ml/recsys.aln"
@@ -169,7 +169,7 @@
          (h6 (ref-hash120-mix-ints h5 toks n)))
     (cat (str (car h6)) ":" (str (cdr h6)))))
 
-;; Verifies kv_pager unboxed hash120-mix-ints-ab bit-exact vs num/hash120-mix-int, LRU heap, CoW, and invariants.
+;; Verifies kv_pager unboxed hash120-mix-ints-ab bit-exact vs num/hash120-mix-int, LRU index, CoW, and invariants.
 (def- check-kv-pager () -> bool !io
   (let* ((ns (kp/make-cachenamespace 1 "lora-a" 2 'fp16))
          (st0 (kp/pager-init 8 4 8))
@@ -184,14 +184,14 @@
          (eid0 (if (pairp bkt0) (car bkt0) -1))
          (ref-k1 (ref-radix-key ns eid0 (cdr (cdr (cdr (cdr p1)))) 4))
          (bkt1 (get rnodes ref-k1))
-         ;; Fork partial tail block -> triggers CoW replace-last-int on write.
+         ;; Fork partial tail block -> triggers a CoW tail replacement on write.
          (s3 (cdr (kp/pager-fork-seq s2 1 2)))
          (pr2 (cdr (kp/pager-prepare-writes s3 (list (cons 2 2)))))
          (s4 (cdr (kp/pager-commit-writes (car pr2) (list (cons 2 (list 999 -999))))))
          (s5 (kp/pager-free-seq (kp/pager-free-seq s4 1) 2))
          (mr (kp/pager-match-prefix s5 ns p1))
          (s6 (car mr))
-         ;; Trigger multi-block LRU heap eviction (allocate 28 tokens = 7 blocks on 8-block pool).
+         ;; Trigger multi-block LRU index eviction (allocate 28 tokens = 7 blocks on 8-block pool).
          (p3 (mk-edge-toks 0 28 500 nil))
          (s7 (cdr (kp/pager-alloc-seq s6 3 ns p3)))
          (pr3 (cdr (kp/pager-prepare-writes s7 (list (cons 3 28)))))
@@ -206,7 +206,7 @@
     (chk "kv_pager inv after CoW+evict" (eq (car (kp/pager-check-invariants s8)) 'ok))
     (chk "kv_pager inv under forced collision" (eq (car (kp/pager-check-invariants (car mr-c))) 'ok))
     (chk "kv_pager collision prefix hit == 24 tokens" (fx= (at (cdr mr-c) 2) 24))
-    (print "  [PASS] kv_pager: unboxed hash120 bit-exact vs num/hash120-mix-int, CoW, LRU heap, invariants")
+    (print "  [PASS] kv_pager: unboxed hash120 bit-exact vs num/hash120-mix-int, CoW, LRU index, invariants")
     t))
 
 ;; Builds a right-nested dotted-pair chain of n tensor leaves ending in sentinel atom "end".
