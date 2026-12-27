@@ -1,0 +1,322 @@
+;;; Deterministic wire and rendering cases for win64_rpc_obs_parity_test.aln.
+
+(import acr_proto :as proto)
+(import cli :as cli)
+(import json :as json)
+(import deflate :as deflate)
+(import jtools.jsonrpc :as rpc)
+(import otel.core :as otel)
+(import otel.context :as ctx)
+(import otel.env :as env)
+(import otel.export_grpc :as grpc)
+(import otel.export_http :as http)
+(import otel.export_unix :as unix)
+(import otel.metrics :as met)
+(import otel.proto_json :as pj)
+(import otel.proto_wire :as pw)
+(import otel.sampler :as sampler)
+(import otel.sdk :as sdk)
+(import query.graphql :as gql)
+(import result :as res)
+(import str :as s)
+(import text.template :as tpl)
+(import web.aln_rpc :as alnr)
+(import web.html :as html)
+(import web.openapi :as oa)
+(import web.ratelimit_core :as rate)
+(import web.rpc_dsl :as service)
+(import web.types :as wt)
+
+;; Reuse the same Windows path, UTF-8 code points and CRLF across text formats.
+(def- path () -> str "C:\\work\\report.txt")
+
+;; Build UTF-8 bytes explicitly so the fixture source stays ASCII.
+(def- utf8 () -> str
+  (cat "caf" (bytes-byte 195) (bytes-byte 169) " "
+       (bytes-byte 240) (bytes-byte 159) (bytes-byte 140) (bytes-byte 141)))
+
+;; Make errors fatal on either target, even when both targets would agree.
+(def- (must a e) ((r (res/Result a e))) -> a
+  (match r ((res/Ok v) v) ((res/Err msg) (error (str msg)))))
+
+;; Pin a meaningful result before recording bytes for comparison.
+(def- require-case ((name str) (ok bool)) -> bool
+  (if ok t (error (cat "parity fixture: " name))))
+
+;; Frame raw payload bytes, including protobuf NULs and embedded newlines. An empty value would match on both targets.
+(def- emit ((name str) (value str)) -> str
+  (require-case (cat name " is not empty") (fx> (len value) 0))
+  (cat name " " (str (len value)) "\n" value "\n"))
+
+;; Exercise compact RPC frames, large escaped input, a BigInt id and fractional error data.
+(def- json-rpc () -> str
+  (let* ((large (s/repeat (cat (path) " " (utf8) "\r\n") 2048))
+         (id (int "18446744073709551615"))
+         (req (rpc/encode-request id "read" (map "body" large)))
+         (p (rpc/parse-frame (cat "\r\n" req "\r\n")))
+         (err (rpc/encode-error-data (path) -32602 (utf8) (vec -0.0 1.25e-20 1.25e20)))
+         (e (rpc/parse-frame err)))
+    (require-case "JSON-RPC request round trip"
+      (and (car p) (equal (get (cdr p) "id") id)
+           (equal (get (get (cdr p) "params") "body") large)))
+    (require-case "JSON-RPC error round trip"
+      (and (car e) (get (cdr e) "is-error") (equal (get (cdr e) "id") (path))))
+    (cat (emit "jsonrpc/request" req)
+         (emit "jsonrpc/error" err))))
+
+;; Exercise binary ALN RPC framing around a UTF-8 payload with CRLF and NUL.
+(def- binary-rpc () -> str
+  (let* ((body (cat (path) "\r\n" (bytes-byte 0) (utf8)))
+         (max-frame (alnr/ALNR-DEFAULT-MAX-FRAME))
+         (frame (alnr/make-alnrframe (alnr/ALNR-K-STREAM-DATA) 0 17 (alnr/alnr-encode-stream-data body)))
+         (wire (must (alnr/alnr-encode-frame frame max-frame)))
+         (decoded (must (alnr/alnr-decode-frame wire 0 max-frame))))
+    (require-case "ALN RPC frame round trip"
+      (and (= (cdr decoded) (len wire))
+           (equal (must (alnr/alnr-decode-stream-data (alnr/alnrframe-payload (car decoded)))) body)))
+    (emit "aln-rpc/frame" wire)))
+
+;; Project an echo handler through the published JSON-RPC and gRPC service adapters.
+(def- rpc-service () -> str
+  (let* ((method (service/make-rpcmethod 1 "echo" (service/RpcUnary) (service/AuthRead) 1000 t
+                   (lambda ((payload str) (_env wt/ReqEnv)) -> (res/Result str service/RpcErr)
+                     (res/Ok payload))))
+         (svc (must (service/rpc-service-build "example.v1" "Reader" (list method))))
+         (request-env (wt/make-reqenv 1700000000 1700000000000 "" nil "" ""))
+         (value (cat (path) "\r\n" (utf8)))
+         (req (rpc/encode-request 1 "echo" (map "value" value)))
+         (reply (service/rpc-dispatch-jsonrpc svc req request-env))
+         (decoded (rpc/parse-frame reply))
+         (frame (must (proto/grpc-encode-frame nil value)))
+         (g (service/rpc-dispatch-grpc-frame svc "echo" frame request-env)))
+    (require-case "RPC dispatch preserves payload"
+      (and (car decoded) (equal (get (get (cdr decoded) "result") "value") value)
+           (= (car g) (wt/RPC-OK)) (equal (cdr g) frame)))
+    (cat (emit "rpc-service/jsonrpc" reply)
+         (emit "rpc-service/grpc" (cdr g)))))
+
+;; Parse, validate and print a named operation and fragment with UTF-8 string data.
+(def- graphql () -> str
+  (let* ((query (cat "query Find {\r\n  item(path: " (json/quote-str (path)) ", name: "
+                     (json/quote-str (utf8)) ", weight: 1.25e-20) { ...Fields }\r\n}\r\n"
+                     "fragment Fields on Item { title }\r\n"))
+         (doc (must (gql/gql-parse query)))
+         (pretty (must (gql/gql-print doc)))
+         (compact (must (gql/gql-print-compact doc))))
+    (require-case "GraphQL validation and round trip"
+      (and (null (gql/gql-validate doc)) (= (gql/gql-definition-count doc) 2)
+           (gql/gql-equal? doc (must (gql/gql-parse pretty)))
+           (gql/gql-equal? doc (must (gql/gql-parse compact)))))
+    (cat (emit "graphql/pretty" pretty)
+         (emit "graphql/compact" compact))))
+
+;; Describe a plain listing and a typed POST with a request and response schema, parameters in the path, query and
+;; header, and bearer authentication.
+(def- openapi-spec () -> oa/OpenApiSpec
+  (let* ((desc (cat "<sample> " (utf8) "\r\n" (path)))
+         (s0 (oa/openapi-add-server (oa/openapi-spec-new (utf8) "1.0" desc) "https://api.example.com/v1"))
+         (s1 (oa/openapi-add-schema s0
+               (oa/make-oaschema "NewItem" desc
+                 (list (oa/make-oafield "file" (oa/OaString) nil t (path)) (oa/make-oafield "weight" (oa/OaNumber) nil nil "")
+                       (oa/make-oafield "tags" (oa/OaString) t nil (utf8))))))
+         (s2 (oa/openapi-add-schema s1
+               (oa/make-oaschema "Item" "Stored item"
+                 (list (oa/make-oafield "id" (oa/OaInteger) nil t "") (oa/make-oafield "ready" (oa/OaBoolean) nil t "")
+                       (oa/make-oafield "source" (oa/OaRef "NewItem") nil nil "")))))
+         (s3 (oa/openapi-add-security s2 (oa/make-oasecscheme "bearer" (oa/SecBearerJwt) "JWT")))
+         (s4 (oa/openapi-add-route s3
+               (oa/make-openapiroute "GET" "/items" "listItems" "List items" desc nil nil nil nil nil))))
+    (oa/openapi-add-route s4
+      (oa/make-openapiroute "POST" "/shelves/{shelf}/items" "createItem" "Create an item" desc
+        (list (oa/make-oaparam "shelf" (oa/InPath) (oa/OaString) t "Shelf")
+              (oa/make-oaparam "dry_run" (oa/InQuery) (oa/OaBoolean) nil "")
+              (oa/make-oaparam "X-Trace" (oa/InHeader) (oa/OaString) nil (utf8)))
+        "NewItem" "Item" "bearer" nil))))
+
+;; Value at a path of object keys in parsed JSON, or nil.
+(def- dig (v (keys (list str)))
+  (cond ((null keys) v) ((mapp v) (dig (get-or v (car keys) nil) (cdr keys))) (t nil)))
+
+;; Emit the document, both generated clients and the Swagger page, after checking the typed route in the parsed document.
+(def- openapi () -> str
+  (let* ((spec (openapi-spec)) (doc (oa/openapi-spec-json spec)) (parsed (json/parse-unique doc))
+         (post (dig (cdr parsed) (list "paths" "/shelves/{shelf}/items" "post"))) (params (dig post (list "parameters")))
+         (ts (oa/openapi-ts-client spec)) (aln (oa/openapi-aln-client spec))
+         (page (html/safehtml-bytes (oa/openapi-docs-html spec "/openapi.json"))))
+    (must (oa/openapi-validate spec))
+    (require-case "OpenAPI typed POST operation"
+      (and (car parsed) (equal (dig post (list "operationId")) "createItem")
+           (equal (dig post (list "requestBody" "content" "application/json" "schema" "$ref")) "#/components/schemas/NewItem")
+           (vecp params) (= (len params) 3) (vecp (dig post (list "security")))
+           (equal (dig (cdr parsed) (list "components" "securitySchemes" "bearer" "scheme")) "bearer")
+           (equal (dig (cdr parsed) (list "components" "schemas" "Item" "properties" "source" "$ref"))
+                  "#/components/schemas/NewItem")))
+    (require-case "OpenAPI clients cover both operations"
+      (and (s/contains ts "listItems") (s/contains ts "createItem") (s/contains ts "X-Trace")
+           (s/contains aln "create-item") (s/contains page "/openapi.json")))
+    (cat (emit "openapi/json" doc)
+         (emit "openapi/typescript" ts)
+         (emit "openapi/alien" aln)
+         (emit "openapi/swagger" page))))
+
+;; Compare escaped HTML against a small golden and render a CRLF text template.
+(def- templates () -> str
+  (let* ((value (cat "<&> " (utf8) " " (path)))
+         (context (tpl/tpl-map (map "path" (tpl/tpl-str (path)) "title" (tpl/tpl-str (utf8))
+                                   "values" (tpl/tpl-list (list (tpl/tpl-int 0) (tpl/tpl-float -0.0))))))
+         (text (must (tpl/tpl-render-str "{{title}}\r\n{{path}}\r\n{{#values}}[{{.}}]{{/values}}" context)))
+         (markup (html/html-render (html/h-el 'p nil (list (html/h-text value))))))
+    (require-case "template CRLF and interpolation" (s/starts-with text (cat (utf8) "\r\n" (path) "\r\n[")))
+    (require-case "HTML text escaping" (equal markup (cat "<p>&lt;&amp;&gt; " (utf8) " " (path) "</p>")))
+    (cat (emit "template/text" text)
+         (emit "template/html" markup))))
+
+;; Parse deterministic argv tokens and exercise usage and invalid-number formatting.
+(def- cli-cases () -> str
+  (let* ((specs (list (list "path" 'str "p" "") (list "limit" 'f64 "l" 0.0)
+                      (list "tag" 'multi-str "t" nil) (list "verbose" 'flag "v" nil)))
+         (parsed (cli/parse-args (list "-p" (path) "--limit=-0.0" "-t" (utf8) "--tag=line\r\nend" "-v" "--" "-pos") specs))
+         (bad (cli/parse-args (list "--limit=1e+") specs))
+         (opts (cdr parsed)))
+    (require-case "CLI arguments and invalid float"
+      (and (cli/ok-p parsed) (eq (cli/result-tag bad) 'err) (equal (get opts "path") (path))
+           (equal (get opts "_pos") (list "-pos")) (equal (get opts "tag") (list (utf8) "line\r\nend"))))
+    (cat (emit "cli/args" (json/stringify (vec (get opts "path") (get opts "limit") (get opts "tag") (get opts "_pos"))))
+         (emit "cli/error" (cdr bad))
+         (emit "cli/usage" (cli/format-usage "read" (utf8) specs)))))
+
+;; Round-trip W3C headers and sample from a deterministic environment map.
+(def- propagation () -> str
+  (let* ((parent "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+         (bundle (must (otel/otel-bundle-parse parent "vendor=1" "region=west" t)))
+         (headers (must (otel/otel-bundle-format bundle)))
+         (cfg (must (env/otel-config-from-env-map
+                      (map "OTEL_SERVICE_NAME" (utf8)
+                           "OTEL_EXPORTER_OTLP_HEADERS" "x-file=C%3A%5Cwork"
+                           "OTEL_TRACES_SAMPLER" "parentbased_always_off"))))
+         (mode (must (env/otel-config-sampler-cfg cfg)))
+         (word (must (sampler/otel-sampler-pack-word (car mode) (cdr mode))))
+         (parent-sampled (sampler/otel-sampler-eval word t t 1 0 0))
+         (root (sampler/otel-sampler-eval word nil nil 0 0 0)))
+    (require-case "W3C propagation and parent-based sampling"
+      (and (equal headers (cons parent (cons "vendor=1" "region=west")))
+           (equal (env/otelconfig-headers cfg) (list (cons "x-file" "C:\\work")))
+           (= (sampler/sampleoutcome-decision parent-sampled) (sampler/SAMPLE-RECORD-AND-SAMPLE))
+           (= (sampler/sampleoutcome-decision root) (sampler/SAMPLE-DROP))))
+    (cat (emit "otel/propagation" (cat (car headers) "\r\n" (car (cdr headers)) "\r\n" (cdr (cdr headers))))
+         (emit "otel/config-and-sampler"
+           (json/stringify (vec (env/otelconfig-service-name cfg) (cdr (car (env/otelconfig-headers cfg)))
+                                (sampler/sampleoutcome-trace-flags parent-sampled) (sampler/sampleoutcome-trace-flags root)))))))
+
+;; Exercise deterministic OTLP exporter preparation and SDK staging without live collectors.
+(def- exporter-bytes ((payload str)) -> str
+  (let* ((compressed (http/otel-http-prepare-body payload t))
+         (frame (must (unix/otel-unix-frame-encode payload 65536)))
+         (decoded (must (unix/otel-unix-frame-decode frame 65536)))
+         (signal-http (must (http/otel-http-signal-path "traces")))
+         (signal-grpc (must (grpc/otel-grpc-signal-path "traces")))
+         (staged (sdk/otel-wasm-staging-push (sdk/otel-wasm-staging-new) payload))
+         (batch (sdk/otel-wasm-take-batch staged)))
+    (require-case "OTLP exporter and staging round trips"
+      (and (equal (must (deflate/gzip-decompress compressed)) payload)
+           (equal decoded (cons payload "")) (equal (car batch) payload)
+           (equal signal-http "/v1/traces")
+           (s/ends-with signal-grpc "TraceService/Export")))
+    (cat (emit "otlp/http-gzip" compressed)
+         (emit "otlp/unix-frame" frame)
+         (emit "otlp/signal-paths" (cat signal-http "\n" signal-grpc)))))
+
+;; Keep metric recording on both sides of a bucket boundary and exercise signed zero.
+(def- wire-metrics ((attrs (vec pw/OtelAttr)) (start pw/OtelU64) (end pw/OtelU64)) -> (vec pw/OtelWireMetric)
+  (let* ((m0 (must (met/otel-meter-register-counter (met/otel-meter-new) "requests" "" "1" 2)))
+         (m1 (must (met/otel-meter-register-gauge m0 "temp" "" "C")))
+         (m2 (must (met/otel-meter-register-histogram m1 "latency" "" "ms" 2 (vec 0.0 1.0 10.0))))
+         (m3 (must (met/otel-meter-register-exp-histogram m2 "payload" "" "By" 2 16 8)))
+         (m4 (must (met/otel-meter-record-num m3 "requests" attrs 3.0)))
+         (m5 (must (met/otel-meter-record-num m4 "temp" attrs -0.0)))
+         (m6 (must (met/otel-meter-record-hist m5 "latency" attrs 1.0)))
+         (m7 (must (met/otel-meter-record-hist m6 "latency" attrs 1.0000000000000002)))
+         (m8 (must (met/otel-meter-record-hist m7 "payload" attrs -0.001)))
+         (m9 (must (met/otel-meter-record-hist m8 "payload" attrs 1000000.0))))
+    (cdr (met/otel-meter-collect m9 start end))))
+
+;; Serialize a correlated span, structured log and metric points to OTLP JSON and protobuf.
+(def- otlp () -> str
+  (let* ((tid "4bf92f3577b34da6a3ce929d0e0e4736") (sid "00f067aa0ba902b7")
+         (c (must (ctx/otel-ctx-from-hex tid sid 1 nil)))
+         (start (pw/make-otelu64 395796564 2625175552))
+         (end (pw/make-otelu64 4294967295 4294967295))
+         (attrs (vec (pw/make-otelattr "file.path" (pw/OVStr (path)))
+                     (pw/make-otelattr "label" (pw/OVStr (utf8)))))
+         (span-attrs (vec (at attrs 0)
+                         (pw/make-otelattr "negative.zero" (pw/OVDoubleBits (met/otel-f64-to-u64 -0.0)))
+                         (pw/make-otelattr "infinite" (pw/OVDoubleBits (pw/make-otelu64 2146435072 0)))
+                         (pw/make-otelattr "nan" (pw/OVDoubleBits (pw/make-otelu64 2146959360 0)))))
+         (span (pw/make-otelrawspan (must (ctx/otel-hex-to-bytes tid)) (must (ctx/otel-hex-to-bytes sid)) (s/repeat (bytes-byte 0) 8) 1 nil nil 2 1
+                 "" "" (cat "read " (utf8)) start end 0 0 0 span-attrs
+                 (vec (pw/make-otelevent end "line\r\nend" 0 attrs)) (vec)))
+         (resource (pw/make-otelresource (vec (pw/make-otelattr "service.name" (pw/OVStr "parity"))) 0))
+         (scope (pw/make-otelscope "parity" "1.0" (vec) 0))
+         (log (met/otel-log-record-new c start end 9 "INFO" (pw/OVStr (cat (path) "\r\n" (utf8))) attrs))
+         (metrics (wire-metrics attrs start end))
+         (trace-json (pj/otel-json-encode-trace-request resource scope (vec span) ""))
+         (log-json (pj/otel-json-encode-logs-request resource scope (vec log) ""))
+         (metric-json (pj/otel-json-encode-metrics-request resource scope metrics ""))
+         (raw (must (pw/otel-raw-v1-encode span)))
+         (decoded (must (pw/otel-raw-v1-decode raw)))
+         (trace-pb (otel/otel-pb-encode-trace-request resource scope (vec span) ""))
+         (log-pb (pw/otel-pb-encode-logs-request resource scope (vec log) ""))
+         (metric-pb (pw/otel-pb-encode-metrics-request resource scope metrics "")))
+    (require-case "OTLP span and raw round trip"
+      (and (s/contains trace-json "18446744073709551615") (s/contains trace-json "Infinity")
+           (equal (pw/otelrawspan-trace-id decoded) (pw/otelrawspan-trace-id span))
+           (equal (pw/otelrawspan-name decoded) (pw/otelrawspan-name span))))
+    (require-case "OTLP correlated log and metrics"
+      (and (s/contains log-json tid) (s/contains log-json "C:\\\\work\\\\report.txt\\r\\n")
+           (= (len metrics) 4) (s/contains metric-json "exponentialHistogram")))
+    (require-case "OTLP protobuf requests carry the span, log and metrics"
+      (and (s/contains trace-pb (must (ctx/otel-hex-to-bytes tid))) (s/contains trace-pb (cat "read " (utf8)))
+           (s/contains log-pb (must (ctx/otel-hex-to-bytes tid))) (s/contains log-pb (cat (path) "\r\n" (utf8)))
+           (s/contains metric-pb "requests") (s/contains metric-pb "latency") (s/contains metric-pb "payload")))
+    (cat (emit "otel/raw-span" raw)
+         (emit "otlp/trace-json" trace-json)
+         (emit "otlp/trace-protobuf" trace-pb)
+         (exporter-bytes trace-pb)
+         (emit "otlp/log-json" log-json)
+         (emit "otlp/log-protobuf" log-pb)
+         (emit "otlp/metric-json" metric-json)
+         (emit "otlp/metric-protobuf" metric-pb))))
+
+;; Obtain a valid GCRA decision or fail before serializing it.
+(def- decide ((p (? rate/GcraParams)) (tat i64) (now i64)) -> rate/GcraDecision
+  (if (null p) (error "missing GCRA params")
+    (match (rate/gcra-decide p tat now 1)
+      ((rate/GcraDecided d) d)
+      (_ (error "invalid GCRA decision")))))
+
+;; Burst, deny and refill with an explicit clock, then serialize the 429 reply.
+(def- limiter () -> str
+  (let* ((cfg (rate/make-ratetablecfg 50 100 8 16 "0123456789abcdef0123456789abcdef"))
+         (policies (must (rate/rate-policies-validate (list (rate/make-ratepolicy "api" 2 1000 2 1 100)) cfg)))
+         (p (rate/rate-policy-params policies (must (rate/rate-policy-id policies "api"))))
+         (now 1000000000)
+         (a (decide p 0 now))
+         (b (decide p (rate/gcradecision-new-tat a) now))
+         (c (decide p (rate/gcradecision-new-tat b) now))
+         (d (decide p (rate/gcradecision-new-tat c) 1500000000))
+         (reply (rate/rate-limit-429 c)))
+    (require-case "GCRA budget and refill"
+      (and (rate/gcradecision-allowed a) (rate/gcradecision-allowed b)
+           (not (rate/gcradecision-allowed c)) (rate/gcradecision-allowed d)
+           (= (wt/webresp-status reply) 429)))
+    (cat (emit "rate-limit/headers" (str (rate/rate-limit-headers c)))
+         (match (wt/webresp-body reply)
+      ((wt/RespBytes body) (emit "rate-limit/body" body))
+      (_ (error "429 response has no byte body"))))))
+
+;; Write the original payload bytes, including embedded NULs, to stdout.
+(def xa-cli-main () -> i64 !io
+  (write-stdout
+    (cat (json-rpc) (binary-rpc) (rpc-service) (graphql) (openapi) (templates) (cli-cases)
+         (propagation) (otlp) (limiter) "complete 0\n\n"))
+  0)
