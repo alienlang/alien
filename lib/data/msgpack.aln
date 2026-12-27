@@ -603,12 +603,6 @@
               (if (or (fx<= (strbuf-len sb1) 0) (null stk)) sb1 (emit-work (car stk) (cdr stk) flags sb1))))))))
   ;; Cold-path emitter in O(1) stack returning length 0 on UTF-8 failure and 1-byte reserved 0xc1 on duplicate map key.
   (def- emit ((v MpVal) (flags i64) (sb !strbuf)) -> !strbuf (emit-work (MEWVal v) nil flags sb))
-  ;; Checks the cached expanded budget in constant time, including for shared DAGs.
-  (def- budget-error ((v MpVal) (o MpOpts)) -> str
-    (bind ((b i64) (k i64) (d i64)) (stats v)
-      (cond ((fx> b (mpopts-byte-cap o)) "msgpack: max-bytes exceeded")
-            ((fx> k (mpopts-item-cap o)) "msgpack: max-items exceeded")
-            ((fx> d (mpopts-depth-cap o)) "msgpack: max-depth exceeded") (t ""))))
   ;; Explicit work item for O(1)-stack cold structural/budget validation on Wasm32 --wasm-no-tail-call.
   (data (GuardW a)
     (GWVal (raw a) (d i64))
@@ -650,17 +644,9 @@
   ;; Checks the actual tree shape and budgets on the cold fallback path in O(1) stack.
   (def- (guard-tree a) ((raw a) (b i64) (k i64) (d i64)) -> (values i64 i64)
     (guard-tree-loop (GWVal raw d) nil b k))
-  ;; Uses cached sizes only for early rejection. The guarded walk supplies the actual encoded size.
-  (def- checked-size ((v MpVal) (o MpOpts)) -> (values i64 str)
-    (let ((err (budget-error v o)))
-      (if (fx> (string-length err) 0) (values 0 err)
-        (let ((cap (mpopts-byte-cap o)))
-          (bind ((remaining i64) (_left i64)) (guard-tree v cap (mpopts-item-cap o) (mpopts-depth-cap o))
-            (cond ((fx>= remaining 0) (values (fx- cap remaining) ""))
-                  ((fx= remaining -1) (values 0 "msgpack: invalid MessagePack value shape"))
-                  (t (values 0 (decode-error remaining)))))))))
-  ;; Non-wire conversions need the same structural checks, but not the encoded size.
-  (def- value-error ((v MpVal) (o MpOpts)) -> str (bind ((_size i64) (why str)) (checked-size v o) why))
+  ;; Converts a structural check's negative sentinel to the exact encoding error.
+  (def- guard-error ((remaining i64)) -> str
+    (if (fx= remaining -1) "msgpack: invalid MessagePack value shape" (decode-error remaining)))
 
   ;; Emits a map value after its key, verifies non-empty sb and item budget, and invokes next with (sb2 l2 k1).
   (defmacro ge-emit-val (val df l1 cend krem sb sb2 l2 k1 next)
@@ -946,11 +932,14 @@
   ;; Large-output fragment collector in O(1) stack.
   (def- large-chunks ((v MpVal) (flags i64) (acc (list str))) -> (values (list str) str)
     (large-work (MEWVal v) nil flags acc))
-  ;; Cold fallback encoder preserving exact baseline validation and error precedence for > 4 MiB, deep trees, or errors.
+  ;; Rechecks the actual tree before fallback emission; the caller has checked the root budgets.
   (def- encode-slow ((value MpVal) (o MpOpts)) -> (res/Result str str)
-    (bind ((size i64) (err str)) (checked-size value o)
-      (cond ((fx> (string-length err) 0) (res/Err err)) ((not (mpopts-canonical o)) (encode-checked value o size))
-            (t (bind ((ok bool) (v MpVal)) (canon value) (if ok (encode-checked v o size) (res/Err "msgpack: duplicate canonical map key")))))))
+    (let ((cap (mpopts-byte-cap o)))
+      (bind ((remaining i64) (_left i64)) (guard-tree value cap (mpopts-item-cap o) (mpopts-depth-cap o))
+        (cond ((fx< remaining 0) (res/Err (guard-error remaining)))
+              ((not (mpopts-canonical o)) (encode-checked value o (fx- cap remaining)))
+              (t (bind ((ok bool) (v MpVal)) (canon value)
+                   (if ok (encode-checked v o (fx- cap remaining)) (res/Err "msgpack: duplicate canonical map key"))))))))
   ;; Encodes with explicit limits; canonical ordering is optional and recursive (depth > 16 uses O(1)-stack encode-slow).
   (def (mp-encode-opts a) ((raw a) (o MpOpts)) -> (res/Result str str)
     (cond
@@ -970,18 +959,23 @@
                       (let (((out !strbuf) (mp-tape-emit-top src tv tlen 0 sz f (mpopts-depth-cap o) kc (strbuf-new sz))))
                         (if (fx= (strbuf-len out) sz) (res/Ok (strbuf-to-str out)) (encode-slow (narrow raw) o)))
                       (encode-slow (narrow raw) o)))))))))
-      ((not (shape? raw)) (res/Err "msgpack: expected a MessagePack value"))
       (t
-       (let* (((value MpVal) (narrow raw)) (err (budget-error value o)))
-         (if (fx> (string-length err) 0) (res/Err err)
-           (bind ((size i64) (_k i64) (dep i64)) (stats value)
-             (if (and (fx<= size 4194304) (fx<= dep 16))
-               (let* ((canon? (mpopts-canonical o))
-                      (flags (fxor (if (mpopts-utf8 o) 1 0) (if canon? 4 (if (mpopts-unique-keys o) 2 0))))
-                      (df (fxor (fxshl (mpopts-depth-cap o) 3) flags))
-                      ((out !strbuf) (guard-emit value df 0 size (strbuf-new size))))
-                 (if (fx= (strbuf-len out) size) (res/Ok (strbuf-to-str out)) (encode-slow value o)))
-               (encode-slow value o))))))))
+       ;; Validate the root and extract all cached budgets in one dispatch.
+       (bind ((size i64) (items i64) (dep i64)) (shape-stats raw)
+         (cond
+           ((fx< size 0) (res/Err "msgpack: expected a MessagePack value"))
+           ((fx> size (mpopts-byte-cap o)) (res/Err "msgpack: max-bytes exceeded"))
+           ((fx> items (mpopts-item-cap o)) (res/Err "msgpack: max-items exceeded"))
+           ((fx> dep (mpopts-depth-cap o)) (res/Err "msgpack: max-depth exceeded"))
+           (t
+            (let (((value MpVal) (narrow raw)))
+              (if (and (fx<= size 4194304) (fx<= dep 16))
+                (let* ((canon? (mpopts-canonical o))
+                       (flags (fxor (if (mpopts-utf8 o) 1 0) (if canon? 4 (if (mpopts-unique-keys o) 2 0))))
+                       (df (fxor (fxshl (mpopts-depth-cap o) 3) flags))
+                       ((out !strbuf) (guard-emit value df 0 size (strbuf-new size))))
+                  (if (fx= (strbuf-len out) size) (res/Ok (strbuf-to-str out)) (encode-slow value o)))
+                (encode-slow value o)))))))))
   ;; Encodes one value using minimal sizes, preserving map order and explicit IEEE width.
   (def (mp-encode a) ((v a)) -> (res/Result str str) (mp-encode-opts v (mp-default-opts)))
 
@@ -1638,16 +1632,20 @@
                 (if (fx< b1 0) (values (narrow nil) b1 0) (to-json-loop 1 raw sv b1 k1 d ks)))))))))
   ;; Converts to a native json value; unsupported values are errors rather than lossy coercions.
   (def (mp-to-json a b) ((raw a)) -> (res/Result b str)
-    (if (not (shape? raw)) (res/Err "msgpack: expected a MessagePack value")
-      (let* (((v MpVal) (narrow raw)) (o (mp-default-opts)) (berr (budget-error v o)))
-        (if (fx> (string-length berr) 0) (res/Err berr)
-          (bind ((_sz i64) (_kc i64) (dep i64)) (stats v)
-            (bind (jv (rem i64) (_left i64))
-              (if (fx<= dep 16)
-                (guard-to-json raw 67108864 200000 128)
-                (to-json-loop 0 raw (narrow nil) 67108864 200000 128 nil))
-              (if (fx>= rem 0) (res/Ok jv)
-                (let ((err (value-error v o))) (if (fx> (string-length err) 0) (res/Err err) (res/Err (json-error rem)))))))))))
+    (bind ((sz i64) (kc i64) (dep i64)) (shape-stats raw)
+      (cond
+        ((fx< sz 0) (res/Err "msgpack: expected a MessagePack value"))
+        ((fx> sz 67108864) (res/Err "msgpack: max-bytes exceeded"))
+        ((fx> kc 200000) (res/Err "msgpack: max-items exceeded"))
+        ((fx> dep 128) (res/Err "msgpack: max-depth exceeded"))
+        (t
+         (bind (jv (rem i64) (_left i64))
+           (if (fx<= dep 16)
+             (guard-to-json raw 67108864 200000 128)
+             (to-json-loop 0 raw (narrow nil) 67108864 200000 128 nil))
+           (if (fx>= rem 0) (res/Ok jv)
+             (bind ((grem i64) (_gleft i64)) (guard-tree raw 67108864 200000 128)
+               (res/Err (if (fx< grem 0) (guard-error grem) (json-error rem))))))))))
   ;; Reads the cached depth of a converted JSON child (0 for scalars).
   (def- child-depth ((v MpVal)) -> i64 (match v ((MArray _ _ _ _ d) d) ((MMap _ _ _ _ d) d) (_ 0)))
   ;; Bounds the conversion of JSON text before scanning its bytes.
