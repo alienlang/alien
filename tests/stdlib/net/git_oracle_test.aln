@@ -512,6 +512,23 @@
          (_a (git-cmd git-bin dir (list "add" ".") ts "")))
     (git-cmd git-bin dir (list "commit" "-q" "-m" body) ts "")))
 
+;; Run git in dir and return its stdout, or "ERR" when it exits nonzero, for cases where git may refuse the input.
+(def- git-or-err ((git-bin str) (dir str) (args (list str))) -> str (!io !exec)
+  (let* ((env (list (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_GLOBAL" "/dev/null")))
+         (r (sh/exec-in-dir dir env (cons git-bin args) "")))
+    (if (fx= (at r 0) 0) (at r 1) "ERR")))
+
+;; Return "yes" or "no" for an ancestry answer, or the error text.
+(def- anc-text ((r (res/Result bool str))) -> str
+  (match r ((res/Ok b) (if b "yes" "no")) ((res/Err m) m)))
+
+;; Compare git-fs-is-ancestor? with `git merge-base --is-ancestor`, which exits 0 for yes and 1 for no.
+(def- check-ancestor-match ((git-bin str) (dir str) (repo gfs/GitFsRepo) (a str) (b str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-in-dir dir nil (list git-bin "merge-base" "--is-ancestor" (obj/oid-to-hex a) (obj/oid-to-hex b)) ""))
+         (want (cond ((fx= (at r 0) 0) "yes") ((fx= (at r 0) 1) "no") (t "ERR")))
+         (got (anc-text (gfs/git-fs-is-ancestor? repo a b))))
+    (check (equal got want) (cat dir " is-ancestor " (obj/oid-to-hex a) " " (obj/oid-to-hex b) ": got " got " want " want))))
+
 ;; A shallow clone lists boundary commits in <commondir>/shallow; every walk must treat them as roots like git does,
 ;; while reading the commit object itself still returns its unmodified bytes.
 (def- test-shallow-clone ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
@@ -542,6 +559,9 @@
          (r-tl (oids-or-err (gfs/git-fs-rev-list-topo repo (list m))))
          (r-mb (oids-or-err (gfs/git-fs-merge-base repo m s)))
          (r-wl (oids-or-err (gfs/git-fs-rev-list (open-or-die wt) (list s))))
+         (_anc (and (check-ancestor-match git-bin cl repo m s) (check-ancestor-match git-bin cl repo s m)
+                    (check-ancestor-match git-bin cl repo base m) (check-ancestor-match git-bin cl repo m base)
+                    (check-ancestor-match git-bin cl repo base base)))
          (_bad (write-file (sh/path-join cl ".git/shallow") "not-an-oid\n"))
          (r-bad (gfs/git-fs-rev-list repo (list m))))
     (and
@@ -551,8 +571,7 @@
       (check (equal r-tl tl) (cat "shallow rev-list-topo: " r-tl))
       (check (equal r-mb mb) (cat "shallow merge-base: " r-mb))
       (check (equal r-wl wl) (cat "shallow linked worktree rev-list: " r-wl))
-      (check (match (gfs/git-fs-is-ancestor? repo m s) ((res/Ok b) (not b)) ((res/Err _) t)) "shallow is-ancestor siblings")
-      (check (match (gfs/git-fs-is-ancestor? repo s m) ((res/Ok b) (not b)) ((res/Err _) t)) "shallow is-ancestor reversed")
+      _anc
       (check (match (gfs/git-fs-read-object repo base) ((res/Ok o) (equal (obj/gitobject-data o) base-raw)) ((res/Err _) nil))
              "shallow boundary object bytes unchanged")
       (check (res/err-p r-bad) "malformed shallow file returns Err"))))
@@ -574,9 +593,7 @@
 (def- check-revs-match ((git-bin str) (dir str) (repo gfs/GitFsRepo) (names (list str))) -> bool (!io !fs !exec !try)
   (if (null names)
     t
-    (let* ((env (list (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_GLOBAL" "/dev/null")))
-           (r (sh/exec-in-dir dir env (list git-bin "rev-parse" "--verify" "-q" (car names)) ""))
-           (want (if (fx= (at r 0) 0) (chomp (at r 1)) "ERR"))
+    (let* ((want (chomp (git-or-err git-bin dir (list "rev-parse" "--verify" "-q" (car names)))))
            (got (match (gfs/git-fs-resolve-rev repo (car names)) ((res/Ok o) (obj/oid-to-hex o)) ((res/Err _) "ERR"))))
       (and (check (equal got want) (cat dir " " (car names) ": got " got " want " want))
            (check-revs-match git-bin dir repo (cdr names))))))
