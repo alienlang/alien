@@ -1,0 +1,726 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare diagnostics, module resolution and runtime errors for LF and CRLF sources, on Linux and in Windows programs.
+;;; Run from the repository root with build/alien-run and the library roots in the shebang.
+;;; The Wine part also needs the native tools. This builds them into build/windows-host (minutes, about 10 GiB):
+;;;   make windows-host WINDOWS_HOST_FLAGS="--linker <lld-link> --lib-path <import library directory>"
+;;; Tools: OBJDUMP (DWARF line checks), ALIEN_WINE, WINESERVER (default: next to wine, then next to the file behind its
+;;; links, then PATH), ALIEN_WIN64_COMPILER and ALIEN_WIN64_DRIVER (default: build/windows-host/alien/bin/*.exe), then
+;;; ALIEN_WIN64_LINK, a linker wrapper taking OBJ EXE, or LLD_LINK (lld-link, lld or lld-VERSION) with WIN64_IMPORT_LIBS
+;;; (space-separated import libraries).
+;;; An empty override turns its tool off. Any other override that does not resolve fails the suite, and so does one with a
+;;; ".." segment: folding it away would hide a missing directory, and resolving links would rename lld-link.
+;;; Missing Windows tools fail with --no-skip, ALIEN_REQUIRE_WINE=1 or ALIEN_NO_SKIP=1. They are visible skips otherwise.
+;;; ALIEN_NO_SKIP=1 does not count when CI is exactly "true", the value that hosted Linux CI sets, since that has no Wine.
+;;; With any other value of CI, such as 1, it does. A missing objdump fails with --no-skip, ALIEN_NO_SKIP=1 or CI=1.
+;;; Wine always runs in a private prefix. The caller's WINEPREFIX and its server are never used or stopped. The private
+;;; prefix is kept, and its path printed, when stopping its server or waiting for it fails.
+
+(import json :as json)
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (enc-u16 no-skip-mode-p rd-u16 rd-u32 tally3-check tally3-skip-reason zero-bytes))
+
+(type Tally (list i64))
+(type Run (tuple i64 str str))
+
+(struct Diagnostic (name str) (source str) (line i64) (col i64) (code str) (message str) (snippet str))
+(struct Wine (exe str) (server str) (root str) (prefix str) (env (list (pair str str))))
+(struct Tools (dump str) (wine str) (server str) (compiler str) (driver str) (wrapper str) (lld str) (libs (list str)))
+
+;; Keep the suite itself ASCII while exercising UTF-8 source and filesystem bytes.
+(def- cafe () -> str (cat "caf" (bytes-byte 195) (bytes-byte 169)))
+
+;; Include UTF-8 before the failing call to pin the compiler's byte column.
+(def- diagnostics () -> (list Diagnostic)
+  (let ((head (cat ";; " (cafe) "\n"))
+        (main "(def main () -> i64\n")
+        (arity (cat "  (progn \"" (cafe) "\" (takes-one)))")))
+    (list
+      (make-diagnostic "parse" (cat head main "  42))\n") 3 6 "parse_error" "Unexpected ')'" "")
+      (make-diagnostic "type" (cat head main "  \"" (cafe) "\")\n") 2 6 "type_error"
+        "Type error in main: return expected i64, got str" "  2 | (def main () -> i64\n    |      ^^^^\n")
+      (make-diagnostic "effect" (cat head main "  (progn (print \"" (cafe) "\") 0))\n") 2 6 "capability_error"
+        "Capability error in main: requires !io (functions are pure by default; annotate !io if intended)" "")
+      (make-diagnostic "arity" (cat head "(def takes-one ((x i64)) -> i64 x)\n" main arity "\n") 4 19 "arity_error"
+        "Arity mismatch: takes-one expects 1 argument, got 0" (cat "  4 | " arity "\n    |                   ^^^^^^^^^\n"))
+      (make-diagnostic "name" (cat head main "  missing-value)\n") 3 3 "name_error"
+        "Unbound variable: missing-value" "  3 |   missing-value)\n    |   ^^^^^^^^^^^^^\n"))))
+
+;; Materialize encodings at runtime so Git and the formatter cannot normalize the fixtures.
+(def- encoded ((text str) (eol str)) -> str
+  (if (equal eol "LF") text (s/replace-all text "\n" "\r\n")))
+
+;; The UTF-8 byte-order mark that some Windows editors put first.
+(def- bom () -> str (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+
+;; Valid programs whose first token follows the mark directly. The reader takes the mark as part of that token. The error
+;; has no position after a shebang.
+(def- bom-gaps () -> (list Diagnostic)
+  (let ((main "(def main () -> i64\n  42)\n"))
+    (list (make-diagnostic "bom-code" main 1 1 "name_error" (cat "Unbound variable: " (bom)) "")
+          (make-diagnostic "bom-shebang" (cat "#!/usr/bin/env alien-run\n" main) 0 0 "name_error"
+            (cat "Unbound variable: " (bom) "#!/usr/bin/env") ""))))
+
+;; Capture commands uniformly with an upper bound, including when a compiler stalls. A relative TMPDIR of the caller would not
+;; exist from dir, which is absolute, so temporary files go there.
+(def- run ((dir str) (args (list str))) -> Run !exec
+  (sh/exec-in-dir dir (list (cons "TMPDIR" dir)) (append (list "timeout" "-k" "5" "30") args) ""))
+
+;; Include the actual exit status and unmodified stdout and stderr in failure output.
+(def- check ((label str) (ok bool) (r Run) (st Tally)) -> Tally !io
+  (if ok nil (print-err (cat label " (exit " (str (at r 0)) ")\n" (at r 1) (at r 2))))
+  (tally3-check st label ok))
+
+;; Report a missing dependency, as a failure when the caller requires it.
+(def- unavailable ((st Tally) (required bool) (label str) (reason str)) -> Tally !io
+  (if required (tally3-check st (cat label ": " reason) nil) (tally3-skip-reason st label reason)))
+
+;; True when an environment switch is set to anything but 0.
+(def- switch-p ((env str)) -> bool !exec
+  (null (member (sh/getenv-or env "") (list "" "0"))))
+
+;; ALIEN_NO_SKIP counts unless CI is exactly "true": the hosted Linux job exports both without installing Wine.
+(def- wine-required-p () -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv))))
+      (switch-p "ALIEN_REQUIRE_WINE")
+      (and (switch-p "ALIEN_NO_SKIP") (not (equal (sh/getenv-or "CI" "") "true")))))
+
+;; True when offset h of b holds an AMD64 COFF header (machine 0x8664) with at least one section, and the optional header
+;; and the section table behind it (40 bytes per section) are complete.
+(def- amd64-header-p ((b str) (h i64)) -> bool
+  (and (fx<= (fx+ h 20) (len b)) (fx= (rd-u16 b h) 34404) (fx> (rd-u16 b (fx+ h 2)) 0)
+       (fx<= (fx+ (fx+ h 20) (fx+ (rd-u16 b (fx+ h 16)) (fx* 40 (rd-u16 b (fx+ h 2))))) (len b))))
+
+;; True when b is an AMD64 COFF object, which has no optional header, and contains text.
+(def- coff-text-p ((b str) (text str)) -> bool
+  (and (amd64-header-p b 0) (fx= (rd-u16 b 16) 0) (s/contains b text)))
+
+;; True when path holds an AMD64 COFF object that contains text.
+(def- coff-with-p ((path str) (text str)) -> bool (!fs-ro !try)
+  (coff-text-p (sh/read-file-or path "") text))
+
+;; The hosted compiler and its Windows counterpart both support the object entry point.
+(def- compiler-args ((src str) (obj str)) -> (list str)
+  (list "--call" "xa-compile-air-obj-cli" "--" "--target" "x86-64-pc-windows-msvc"
+        "-O1" "--file" src "--out-obj" obj))
+
+;; Match the actual compiler error and reject a stray carriage return anywhere in its output.
+(def- compiler-error-p ((r Run) (message str)) -> bool
+  (and (fx= (at r 0) 1) (equal (at r 1) "")
+       (s/starts-with (at r 2) (cat "LispError: " message "\n"))
+       (not (s/contains (at r 2) "\r"))))
+
+;; Parse the complete diagnostic envelope and assert the exact decoded payload.
+(def- json-error-p ((r Run) (file str) (d Diagnostic)) -> bool
+  (let* ((parsed (json/parse-unique (at r 1)))
+         (doc (cdr parsed))
+         (entries (if (mapp doc) (get doc "diagnostics") nil)))
+    (and (fx= (at r 0) 1) (equal (at r 2) "") (not (s/contains (at r 1) "\r")) (car parsed) (mapp doc)
+         (eq (get doc "ok") 'json-false) (vecp entries) (fx= (vec-len entries) 1)
+         (let ((row (at entries 0)))
+           (and (equal (json/get-str row "file" "") file)
+                (equal (json/get-str row "severity" "") "error")
+                (equal (json/get-str row "code" "") (diagnostic-code d))
+                (equal (json/get-str row "message" "") (diagnostic-message d))
+                (fx= (json/get-int row "line" -1) (diagnostic-line d))
+                (fx= (json/get-int row "col" -1) (diagnostic-col d)))))))
+
+;; Pin snippets for the error classes with rich rendering. Check clean text for all classes.
+(def- rich-error-p ((r Run) (plain Run) (file str) (d Diagnostic)) -> bool
+  (let* ((text (at r 2))
+         (snippet (diagnostic-snippet d))
+         (span (cat "  --> " file ":" (str (diagnostic-line d)) ":" (str (diagnostic-col d)) "\n")))
+    (and (compiler-error-p r (diagnostic-message d)) (s/starts-with text (at plain 2))
+         (or (equal snippet "") (s/contains text (cat span snippet))))))
+
+;; Run one case in each encoding. Use the same source argument to compare complete rich text against LF.
+(def- check-diagnostic ((root str) (bin str) (d Diagnostic) (encodings (list str)) (lf-rich str) (st Tally))
+    -> Tally (!fs !io !exec)
+  (if (null encodings) st
+    (let* ((eol (car encodings))
+           (dir (cat root "/" eol))
+           (file (cat (diagnostic-name d) ".aln"))
+           (tag (cat eol " " (diagnostic-name d)))
+           (_w (write-file (cat dir "/" file) (encoded (diagnostic-source d) eol)))
+           (raw (run dir (cons (cat bin "/alien-compiler") (compiler-args file "diagnostic.obj"))))
+           (cli (list (cat bin "/alien") "--target" "x86-64-pc-windows-msvc" "--file" file "--out-obj" "diagnostic.obj"))
+           (plain (run dir (append cli (list "--diag-format=plain"))))
+           (rich (run dir (append cli (list "--diag-format=rich"))))
+           (jp (run dir (append cli (list "--error-format=json" "--diag-format=plain"))))
+           (jr (run dir (append cli (list "--error-format=json" "--diag-format=rich"))))
+           (base (if (equal eol "LF") (at rich 2) lf-rich))
+           (msg (diagnostic-message d)))
+      (check-diagnostic root bin d (cdr encodings) base
+        (->> st
+          (check (cat tag " cross compiler error") (compiler-error-p raw msg) raw)
+          (check (cat tag " plain diagnostic") (and (compiler-error-p plain msg) (not (s/contains (at plain 2) "  --> "))) plain)
+          (check (cat tag " rich diagnostic") (and (rich-error-p rich plain file d) (equal (at rich 2) base)) rich)
+          (check (cat tag " JSON diagnostic") (json-error-p jp file d) jp)
+          (check (cat tag " JSON with rich formatting") (and (json-error-p jr file d) (equal (at jp 1) (at jr 1))) jr))))))
+
+;; Run every diagnostic even when a previous error class broke.
+(def- check-diagnostics ((root str) (bin str) (cases (list Diagnostic)) (encodings (list str)) (st Tally))
+    -> Tally (!fs !io !exec)
+  (if (null cases) st
+    (check-diagnostics root bin (cdr cases) encodings (check-diagnostic root bin (car cases) encodings "" st))))
+
+;; Known gap, pinned rather than claimed as parity: a source that starts with a byte-order mark is rejected. The same
+;; source without the mark compiles. Once the reader skips the mark, turn these into acceptance checks.
+(def- check-bom-gaps ((dir str) (bin str) (gaps (list Diagnostic)) (st Tally)) -> Tally (!fs !io !exec !try)
+  (if (null gaps) st
+    (let* ((d (car gaps))
+           (name (diagnostic-name d))
+           (file (cat name ".aln"))
+           (bare (cat name "-without.aln"))
+           (text (encoded (diagnostic-source d) "CRLF"))
+           (_w (write-file (cat dir "/" file) (cat (bom) text)))
+           (_b (write-file (cat dir "/" bare) text))
+           (raw (run dir (cons (cat bin "/alien-compiler") (compiler-args file "bom-raw.obj"))))
+           (cli (list (cat bin "/alien") "--target" "x86-64-pc-windows-msvc" "--error-format=json"))
+           (js (run dir (append cli (list "--file" file "--out-obj" "bom-json.obj"))))
+           (ok (run dir (append cli (list "--file" bare "--out-obj" (cat name ".obj"))))))
+      (check-bom-gaps dir bin (cdr gaps)
+        (->> st
+          (check (cat "CRLF " name " compiles without the mark")
+            (and (fx= (at ok 0) 0) (coff-with-p (cat dir "/" name ".obj") "")) ok)
+          (check (cat "known gap: CRLF " name " is rejected by the cross compiler")
+            (and (compiler-error-p raw (diagnostic-message d)) (not (sh/file-p (cat dir "/bom-raw.obj")))) raw)
+          (check (cat "known gap: CRLF " name " is rejected in JSON")
+            (and (json-error-p js file d) (not (sh/file-p (cat dir "/bom-json.obj")))) js))))))
+
+;; A literal POSIX basename with Windows spelling makes the public JSON driver serialize backslashes.
+(def- check-json-path ((dir str) (alien str) (d Diagnostic) (st Tally)) -> Tally (!io !fs !exec)
+  (let* ((file "C:\\dir\\foo.aln")
+         (_w (write-file (cat dir "/" file) (encoded (diagnostic-source d) "CRLF")))
+         (r (run dir (list alien "--target" "x86-64-pc-windows-msvc" "--file" file "--out-obj" "path.obj" "--error-format=json"))))
+    (check "JSON Windows path escapes round-trip"
+      (and (json-error-p r file d) (s/contains (at r 1) "\"file\":\"C:\\\\dir\\\\foo.aln\"")) r st)))
+
+;; Put sources in separate trees with an import root that requires both UTF-8 and space handling.
+(def- write-modules ((dir str) (eol str)) !fs
+  (let* ((header "#!/usr/bin/env alien-run\n;; module resolution fixture\n")
+         (libs (cat dir "/lib " (cafe)))
+         (entry (cat dir "/" (cafe) " app.aln")))
+    (write-file entry (encoded (cat header "(import outer :as m)\n(def xa-cli-main () -> i64 !io (progn (print (m/text)) 0))\n") eol))
+    (write-file (cat libs "/outer.aln")
+      (encoded (cat header "(module outer (export text) (import inner :as i) (def text () -> str (i/text)))\n") eol))
+    (write-file (cat libs "/inner.aln")
+      (encoded (cat header "(module inner (export text) (def text () -> str (let ((|" (cafe) "| \"" (cafe) "\")) |" (cafe) "|)))\n") eol))
+    (write-file (cat dir "/missing.aln") (encoded (cat header "(import absent)\n(def main () -> i64 0)\n") eol))
+    (write-file (cat dir "/cycle.aln") (encoded (cat header "(import cycle-a)\n(def main () -> i64 0)\n") eol))
+    (write-file (cat libs "/cycle-a.aln") (encoded (cat header "(module cycle-a (export a) (import cycle-b) (def a () -> i64 1))\n") eol))
+    (write-file (cat libs "/cycle-b.aln") (encoded (cat header "(module cycle-b (export b) (import cycle-a) (def b () -> i64 2))\n") eol))))
+
+;; Check a rejection identifies the expected dependency problem and publishes no object.
+(def- module-error-p ((r Run) (message str) (obj str)) -> bool !fs-ro
+  (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) message)
+       (not (s/contains (at r 2) "\r")) (not (sh/file-p obj))))
+
+;; Exercise ordered dependency collection and a real COFF build through the public cross driver.
+(def- check-modules ((dir str) (alien str) (eol str) (st Tally)) -> Tally (!io !fs-ro !exec !try)
+  (let* ((cli (list alien "--target" "x86-64-pc-windows-msvc" "--lib-dir" (cat "lib " (cafe))))
+         (ok (run dir (append cli (list "--file" (cat (cafe) " app.aln") "--out-obj" "module.obj"))))
+         (missing (run dir (append cli (list "--file" "missing.aln" "--out-obj" "missing.obj"))))
+         (cycle (run dir (append cli (list "--file" "cycle.aln" "--out-obj" "cycle.obj")))))
+    (->> st
+      (check (cat eol " cross-driver imports are AMD64 COFF with UTF-8 text")
+        (and (fx= (at ok 0) 0) (coff-with-p (cat dir "/module.obj") (cafe))) ok)
+      (check (cat eol " cross-driver missing import") (module-error-p missing "module 'absent' not found" (cat dir "/missing.obj")) missing)
+      (check (cat eol " cross-driver circular import")
+        (module-error-p cycle "circular import detected: cycle-a -> cycle-b -> cycle-a" (cat dir "/cycle.obj")) cycle))))
+
+;; Line endings must not reach the generated code, so both encodings build the same bytes.
+(def- check-same ((root str) (file str) (st Tally)) -> Tally (!io !fs-ro !try)
+  (tally3-check st (cat "LF and CRLF build the same " file)
+    (sh/files-equal-p (cat root "/LF/" file) (cat root "/CRLF/" file))))
+
+;; True when every section with data in the file has it complete and behind the first headers bytes. Section headers fill b
+;; from offset i to end.
+(def- raw-data-p ((b str) (headers i64) (i i64) (end i64)) -> bool
+  (if (fx>= i end) t
+    (let ((size (rd-u32 b (fx+ i 16)))
+          (data (rd-u32 b (fx+ i 20))))
+      (if (or (fx= size 0) (and (fx>= data headers) (fx<= (fx+ data size) (len b))))
+        (raw-data-p b headers (fx+ i 40) end)
+        nil))))
+
+;; True when a section maps address rva to a byte of the file and is executable (flag 0x20000000). Section headers fill
+;; b from offset i to end. raw-data-p checks where the data is.
+(def- code-at-p ((b str) (rva i64) (i i64) (end i64)) -> bool
+  (if (fx>= i end) nil
+    (let ((off (fx- rva (rd-u32 b (fx+ i 12))))
+          (size (rd-u32 b (fx+ i 16))))
+      (if (and (fx>= off 0) (fx< off (rd-u32 b (fx+ i 8))) (fx< off size)
+               (not (fx= (fxand (rd-u32 b (fx+ i 36)) 536870912) 0)))
+        t
+        (code-at-p b rva (fx+ i 40) end)))))
+
+;; True when b is a PE32+ image for AMD64 whose PE header starts at offset e: an MZ header of 64 bytes, the signature, a
+;; complete COFF header, an optional header with its fixed 112 bytes and magic 0x20B, and an entry point in code. The
+;; headers (SizeOfHeaders) include the section table and fit in the file and in the image (SizeOfImage). The data of every
+;; section and the entry point lie behind them, so the entry point is never 0 and its code is not header bytes.
+(def- pe64-p ((b str) (e i64)) -> bool
+  (and (fx>= e 64) (amd64-header-p b (fx+ e 4)) (equal (sub b 0 2) "MZ")
+       (equal (sub b e (fx+ e 4)) (cat "PE" (zero-bytes 2)))
+       (fx>= (rd-u16 b (fx+ e 20)) 112) (fx= (rd-u16 b (fx+ e 24)) 523)
+       (let* ((entry (rd-u32 b (fx+ e 40)))
+              (image (rd-u32 b (fx+ e 80)))
+              (headers (rd-u32 b (fx+ e 84)))
+              (table (fx+ (fx+ e 24) (rd-u16 b (fx+ e 20))))
+              (end (fx+ table (fx* 40 (rd-u16 b (fx+ e 6))))))
+         (and (fx<= end headers) (fx<= headers (len b)) (fx<= headers image) (fx<= headers entry) (fx< entry image)
+              (raw-data-p b headers table end) (code-at-p b entry table end)))))
+
+;; A PE32+ image for AMD64 without its link time, or "" for anything else.
+(def- undated-pe ((b str)) -> str
+  (let ((e (if (fx< (len b) 64) 0 (rd-u32 b 60))))
+    (if (pe64-p b e) (cat (sub b 0 (fx+ e 8)) (sub b (fx+ e 12) (len b))) "")))
+
+;; Compare linked Windows programs byte for byte. Only the link time in the COFF header may differ.
+(def- check-same-exe ((root str) (file str) (st Tally)) -> Tally (!io !fs-ro !try)
+  (let ((lf (undated-pe (sh/read-file-or (cat root "/LF/" file) "")))
+        (crlf (undated-pe (sh/read-file-or (cat root "/CRLF/" file) ""))))
+    (tally3-check st (cat "LF and CRLF link the same " file) (and (not (equal lf "")) (equal lf crlf)))))
+
+;; Replace the bytes of b from offset i on by new ones.
+(def- patched ((b str) (i i64) (new str)) -> str
+  (cat (sub b 0 i) new (sub b (fx+ i (len new)) (len b))))
+
+;; An object that coff-text-p accepts for the text "text", with four bytes after its section table. The text is in the link
+;; time, so that a cut object still contains it.
+(def- tiny-coff () -> str
+  (cat (enc-u16 34404) (enc-u16 1) "text" (zero-bytes 56)))
+
+;; A small image that pe64-p accepts, with the link time "TIME". Its PE header follows the MZ header. Its section maps three
+;; of the four bytes behind the headers (offset 240) to 0x1000, readable and executable. The entry 0x1002 is a RET. The
+;; image size is 0x2000.
+(def- tiny-pe () -> str
+  (cat "MZ" (zero-bytes 58) (enc-u16 64) (zero-bytes 2) "PE" (zero-bytes 2) (enc-u16 34404) (enc-u16 1) "TIME"
+       (zero-bytes 8) (enc-u16 112) (zero-bytes 2) (enc-u16 523) (zero-bytes 14) (enc-u16 4098) (zero-bytes 38)
+       (enc-u16 8192) (zero-bytes 2) (enc-u16 240) (zero-bytes 50)
+       ".text" (zero-bytes 3) (enc-u16 3) (zero-bytes 2) (enc-u16 4096) (zero-bytes 2) (enc-u16 4) (zero-bytes 2)
+       (enc-u16 240) (zero-bytes 14) (enc-u16 32) (enc-u16 24576) (zero-bytes 2) (bytes-byte 195) (zero-bytes 1)))
+
+;; The same image with 0x400 bytes of headers, as linkers write them, and a second section that has no data.
+(def- wide-pe () -> str
+  (let ((b (tiny-pe)))
+    (patched (patched (patched (cat (sub b 0 240) (zero-bytes 784) (sub b 240 (len b))) 70 (enc-u16 2)) 148 (enc-u16 1024))
+      220 (enc-u16 1024))))
+
+;; Files that are not complete AMD64 objects. Each breaks one rule.
+(def- bad-coffs () -> (list (pair str str))
+  (let ((b (tiny-coff)))
+    (list (cons "an empty file" "") (cons "25 bytes" (sub b 0 25)) (cons "a cut section table" (sub b 0 59))
+          (cons "an i386 object" (patched b 0 (enc-u16 332))) (cons "no sections" (patched b 2 (enc-u16 0)))
+          (cons "an optional header" (patched b 16 (enc-u16 4))) (cons "other text" (patched b 4 "TEXT")))))
+
+;; Files that are not complete PE32+ images for AMD64 with an entry point in code. Each breaks at least one rule.
+(def- bad-pes () -> (list (pair str str))
+  (let ((b (tiny-pe))
+        (w (wide-pe)))
+    (list (cons "an empty file" "") (cons "text" (s/replace-all b "MZ" "#!")) (cons "a cut MZ header" (sub b 0 63))
+          (cons "a PE header inside the MZ header" (cat (sub b 0 4) (sub b 64 120) (enc-u16 4) (zero-bytes 2) (sub b 124 (len b))
+                                                        (zero-bytes 60)))
+          (cons "a PE header past the end" (patched b 62 (enc-u16 65535))) (cons "no PE signature" (patched b 64 "NE"))
+          (cons "an i386 image" (patched b 68 (enc-u16 332))) (cons "no sections" (patched b 70 (enc-u16 0)))
+          (cons "a short optional header" (patched (cat (sub b 0 199) (sub b 200 240) (zero-bytes 1) (sub b 240 (len b))) 84 (enc-u16 111)))
+          (cons "a PE32 image" (patched b 88 (enc-u16 267)))
+          (cons "a cut section table" (sub b 0 239)) (cons "an entry RVA of 0" (patched b 104 (enc-u16 0)))
+          (cons "an entry RVA of 0 inside a section" (patched (patched b 104 (enc-u16 0)) 212 (enc-u16 0)))
+          (cons "an unmapped entry RVA before the section" (patched b 104 (enc-u16 4095)))
+          (cons "an unmapped entry RVA behind the section" (patched b 104 (enc-u16 4099)))
+          (cons "an unmapped entry RVA above 64 KiB" (patched b 106 (enc-u16 1)))
+          (cons "an entry section that is not executable" (patched b 238 (enc-u16 16384)))
+          (cons "an entry section without a file offset" (patched b 220 (enc-u16 0)))
+          (cons "an entry behind the file data of its section" (patched b 216 (enc-u16 2)))
+          (cons "an entry section whose data is in the headers" (patched b 220 (enc-u16 239)))
+          (cons "an entry section whose data is cut" (sub b 0 243))
+          (cons "an entry section at 0x200 inside 0x400 bytes of headers" (patched w 220 (enc-u16 512)))
+          (cons "a second section whose data is in the headers" (patched (patched w 256 (enc-u16 4)) 260 (enc-u16 512)))
+          (cons "a second section whose data is cut" (patched (patched w 256 (enc-u16 5)) 260 (enc-u16 1024)))
+          (cons "an entry RVA in the headers" (patched (patched w 104 (enc-u16 514)) 212 (enc-u16 512)))
+          (cons "an entry RVA at the end of the image" (patched b 144 (enc-u16 4098)))
+          (cons "headers that end inside the section table" (patched b 148 (enc-u16 239)))
+          (cons "headers past the end of the file" (patched b 148 (enc-u16 245)))
+          (cons "headers larger than the image" (patched b 144 (enc-u16 239))))))
+
+;; Report every malformed file that a format check accepts.
+(def- check-rejected ((label str) (accepts (fn (str) bool)) (rows (list (pair str str))) (st Tally)) -> Tally !io
+  (if (null rows) st
+    (check-rejected label accepts (cdr rows)
+      (tally3-check st (cat label " check rejects " (car (car rows))) (not (accepts (cdr (car rows))))))))
+
+;; Both format checks accept a minimal complete file and nothing less, so a passing comparison means real programs.
+(def- check-formats ((st Tally)) -> Tally !io
+  (let ((coff (lambda ((b str)) -> bool (coff-text-p b "text")))
+        (pe (lambda ((b str)) -> bool (not (equal (undated-pe b) "")))))
+    (->> (tally3-check
+           (tally3-check (tally3-check st "COFF check accepts a complete object" (coff (tiny-coff)))
+             "PE check removes only the link time" (equal (undated-pe (tiny-pe)) (s/replace-all (tiny-pe) "TIME" "")))
+           "PE check accepts 0x400 bytes of headers and a section without data" (pe (wide-pe)))
+      (check-rejected "COFF" coff (bad-coffs))
+      (check-rejected "PE" pe (bad-pes)))))
+
+;; Run both the caught and the uncaught paths through the same raising function.
+(def- runtime-source () -> str
+  (cat ";; The same raising function has caught and uncaught callers.\n"
+       "(def boom ((v i64)) !try\n  (error \"kaboom\" v))\n"
+       "(def caught ((v i64)) !try\n  (xa-try (lambda () (boom v))))\n"
+       "(def uncaught ((v i64)) !try\n  (cons v (boom v)))\n"
+       "(def xa-cli-main () -> i64 (!io !try)\n  (if (pairp (cdr (sys-argv)))\n"
+       "    (progn (uncaught 42) 99)\n    (progn (print (caught 42)) 0)))\n"))
+
+;; Runtime backtraces carry function names. Source line numbers come from the compiled -g line table.
+(def- check-runtime ((label str) (caught Run) (uncaught Run) (st Tally)) -> Tally !io
+  (->> st
+    (check (cat label " caught xa-try error")
+      (equal caught (vec 0 "#(err \"kaboom 42\")\n" "")) caught)
+    (check (cat label " uncaught error and frame order")
+      (equal uncaught (vec 1 "" "LispError: kaboom 42\nBacktrace:\n  at boom\n  at uncaught\n  at xa-cli-main\n")) uncaught)))
+
+;; Extract only rows for the user source, dropping target-dependent instruction addresses.
+(def- line-rows ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((line (car lines))
+           (file "runtime.aln")
+           (end (string-find line file 0))
+           (row (if (fx< end 0) nil (s/split-ws (sub line (fx+ end (len file)) (len line))))))
+      (line-rows (cdr lines)
+        (if (and (pairp row) (pairp (cdr row))) (cons (car row) acc) acc)))))
+
+;; Verify each compiler maps the raise, catch and callers to the same source lines.
+(def- check-lines ((dir str) (dump str) (eol str) (st Tally)) -> Tally (!io !exec)
+  (if (equal dump "") (unavailable st (no-skip-mode-p) (cat eol " DWARF runtime source lines") "objdump not found")
+    (let* ((elf (run dir (list dump "--dwarf=decodedline" "runtime-linux.o")))
+           (coff (run dir (list dump "--dwarf=decodedline" "runtime.obj")))
+           (want (list "2" "3" "4" "5" "6" "7" "8" "9" "10" "11" "9" "4" "5" "-"))
+           (label (cat eol " runtime line table")))
+      (->> st
+        (check (cat label " ELF") (and (fx= (at elf 0) 0) (equal (line-rows (s/split-lines (at elf 1)) nil) want)) elf)
+        (check (cat label " COFF") (and (fx= (at coff 0) 0) (equal (line-rows (s/split-lines (at coff 1)) nil) want)) coff)))))
+
+;; Keep Linux execution and Windows code generation active without Wine. Debug objects record the absolute source path, so
+;; both encodings are compiled from the same pathname, one after the other, into their own output directories.
+(def- compile-runtime ((root str) (alien str) (dump str) (eol str) (st Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((src (cat root "/src"))
+         (dir (cat root "/" eol))
+         (out (cat "../" eol "/"))
+         (_w (write-file (cat src "/runtime.aln") (encoded (runtime-source) eol)))
+         (c (run src (list alien "--target" "x86-64-linux" "--file" "runtime.aln" "--bin" (cat out "runtime-linux"))))
+         (g (run src (list alien "--target" "x86-64-linux" "-g" "--file" "runtime.aln" "--out-obj" (cat out "runtime-linux.o"))))
+         (w (run src (list alien "--target" "x86-64-pc-windows-msvc" "-g" "--file" "runtime.aln" "--out-obj" (cat out "runtime.obj"))))
+         (base (->> st (check (cat eol " Linux runtime build") (fx= (at c 0) 0) c)
+                        (check (cat eol " Linux runtime debug object") (fx= (at g 0) 0) g)
+                        (check (cat eol " Windows runtime build is AMD64 COFF")
+                          (and (fx= (at w 0) 0) (coff-with-p (cat dir "/runtime.obj") "kaboom")) w))))
+    (check-lines dir dump eol
+      (if (fx= (at c 0) 0)
+        (check-runtime (cat eol " Linux") (run dir (list "./runtime-linux")) (run dir (list "./runtime-linux" "uncaught")) base)
+        base))))
+
+;; Use a private mapped drive so both drivers see real Windows paths and no host symlinks.
+(def- win-path ((relative str)) -> str
+  (cat "T:\\" (s/replace-all relative "/" "\\")))
+
+;; Run a Wine tool for at most the given seconds. Redirect to files so Wine's services and server cannot hold the capture
+;; pipes open, and read nothing. Every run gets new files, and output of the wrapper itself (say a missing shell or an
+;; unwritable directory) comes first in stderr.
+(def- file-run ((w Wine) (seconds str) (args (list str))) -> Run (!io !exec !fs-ro !try)
+  (let* ((root (wine-root w))
+         (stem (cat root "/wine-" (str (sys-time-ns)) "-" (sh/rand-hex 8)))
+         (out (cat stem ".stdout"))
+         (err (cat stem ".stderr"))
+         (r (sh/exec-in-dir root (wine-env w)
+              (append (list "timeout" "-k" "5" seconds "/bin/sh" "-c" "o=$1 e=$2; shift 2; set -C; exec \"$@\" </dev/null >\"$o\" 2>\"$e\""
+                            "_" out err) args) "")))
+    (vec (at r 0) (sh/read-file-or out "(no stdout file)\n")
+         (cat (at r 1) (at r 2) (sh/read-file-or err "(no stderr file)\n")))))
+
+;; Run a Windows program in the private prefix.
+(def- wine-run ((w Wine) (args (list str))) -> Run (!io !exec !fs-ro !try)
+  (file-run w "60" (cons (wine-exe w) args)))
+
+;; Invoke the native compiler directly over each source encoding and compare its diagnostic headline.
+(def- native-diagnostics ((w Wine) (compiler str) (eol str) (cases (list Diagnostic)) (st Tally)) -> Tally (!fs-ro !io !exec !try)
+  (if (null cases) st
+    (let* ((d (car cases))
+           (rel (cat eol "/" (diagnostic-name d) ".aln"))
+           (r (wine-run w (cons compiler (compiler-args (win-path rel) (win-path "native-diag.obj"))))))
+      (native-diagnostics w compiler eol (cdr cases)
+        (check (cat eol " " (diagnostic-name d) " native compiler error") (compiler-error-p r (diagnostic-message d)) r st)))))
+
+;; The native compiler has the same known gap for a leading byte-order mark.
+(def- native-bom-gaps ((w Wine) (compiler str) (gaps (list Diagnostic)) (st Tally)) -> Tally (!fs-ro !io !exec !try)
+  (if (null gaps) st
+    (let* ((d (car gaps))
+           (r (wine-run w (cons compiler (compiler-args (win-path (cat "CRLF/" (diagnostic-name d) ".aln")) (win-path "native-bom.obj"))))))
+      (native-bom-gaps w compiler (cdr gaps)
+        (check (cat "known gap: CRLF " (diagnostic-name d) " is rejected by the native compiler")
+          (and (compiler-error-p r (diagnostic-message d)) (not (sh/file-p (cat (wine-root w) "/native-bom.obj")))) r st)))))
+
+;; Resolve the same module graph through the native driver and its sibling compiler.
+(def- native-modules ((w Wine) (driver str) (eol str) (st Tally)) -> Tally (!io !fs-ro !exec !try)
+  (let* ((root (cat (wine-root w) "/" eol))
+         (rel (cat eol "/"))
+         (cli (list driver "--lib-dir" (win-path (cat rel "lib " (cafe)))))
+         (ok (wine-run w (append cli (list "--file" (win-path (cat rel (cafe) " app.aln"))
+                                          "--out-obj" (win-path (cat rel "native-module.obj"))))))
+         (missing (wine-run w (append cli (list "--file" (win-path (cat rel "missing.aln"))
+                                               "--out-obj" (win-path (cat rel "native-missing.obj"))))))
+         (cycle (wine-run w (append cli (list "--file" (win-path (cat rel "cycle.aln"))
+                                             "--out-obj" (win-path (cat rel "native-cycle.obj")))))))
+    (->> st
+      (check (cat eol " native-driver imports are AMD64 COFF with UTF-8 text")
+        (and (fx= (at ok 0) 0) (coff-with-p (cat root "/native-module.obj") (cafe))) ok)
+      (check (cat eol " native-driver missing import")
+        (module-error-p missing "module 'absent' not found" (cat root "/native-missing.obj")) missing)
+      (check (cat eol " native-driver circular import")
+        (module-error-p cycle "circular import detected: cycle-a -> cycle-b -> cycle-a" (cat root "/native-cycle.obj")) cycle))))
+
+;; lld picks its linker by the name it is run as. The generic names lld and lld-VERSION need the linker as an argument.
+(def- lld-flavor ((path str)) -> (list str)
+  (let ((name (sh/basename path)))
+    (if (or (equal name "lld")
+            (and (s/starts-with name "lld-") (fx> (len name) 4) (fx>= (byte name 4) 48) (fx<= (byte name 4) 57)))
+      (list "-flavor" "link") nil)))
+
+;; Use the same linker inputs as a stock Windows console program.
+(def- link-win ((dir str) (linker (list str)) (stem str)) -> Run !exec
+  (let ((obj (cat stem ".obj")) (exe (cat stem ".exe")))
+    (run dir (if (null (cdr linker)) (append linker (list obj exe))
+      (append (cons (car linker) (lld-flavor (car linker)))
+        (append (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608" (cat "/out:" exe) obj)
+          (cdr linker)))))))
+
+;; Run the cross-built program under Wine, as well as each successfully resolved module program.
+(def- wine-runtime ((w Wine) (linker (list str)) (eol str) (st Tally)) -> Tally (!io !exec !fs-ro !try)
+  (let* ((dir (cat (wine-root w) "/" eol))
+         (rel (cat eol "/"))
+         (exe (win-path (cat rel "runtime.exe")))
+         (l (link-win dir linker "runtime"))
+         (base (check (cat eol " link Windows runtime") (fx= (at l 0) 0) l st)))
+    (if (fx= (at l 0) 0)
+      (check-runtime (cat eol " Wine") (wine-run w (list exe)) (wine-run w (list exe "uncaught")) base)
+      base)))
+
+;; Link and run the module result to verify the UTF-8 identifier selected the expected string value.
+(def- wine-module ((w Wine) (linker (list str)) (eol str) (stem str) (st Tally)) -> Tally (!io !exec !fs-ro !try)
+  (let* ((dir (cat (wine-root w) "/" eol))
+         (l (link-win dir linker stem))
+         (tag (cat eol " " stem)))
+    (if (fx= (at l 0) 0)
+      (let ((r (wine-run w (list (win-path (cat eol "/" stem ".exe"))))))
+        (check (cat tag " UTF-8 output") (equal r (vec 0 (cat (cafe) "\n") "")) r st))
+      (check (cat tag " link") nil l st))))
+
+;; True for an override with a value.
+(def- override-p ((env str)) -> bool !exec
+  (not (equal (sh/getenv-or env "") "")))
+
+;; True for an empty override, which turns its tool off.
+(def- off-p ((env str)) -> bool !exec
+  (equal (sh/getenv env) ""))
+
+;; Absolute path of a tool or library named by its path, or "" when that has a ".." segment. sh/abs-path folds those
+;; without looking, so a/missing/../b would name b. Links are left alone.
+(def- plain-path ((path str)) -> str !fs-ro
+  (let (((full (? str)) (if (s/contains (cat "/" path "/") "/../") nil (sh/abs-path path))))
+    (or full "")))
+
+;; True for a regular file that this user may execute. sh/exec-p also accepts a FIFO, and a file that only others may run.
+(def- runnable-p ((path str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "test -f \"$1\" && test -x \"$1\"" "_" path) "") 0) 0))
+
+;; Absolute path of an override or of a tool on PATH, or "". Links are kept, since lld picks its linker by the name it is
+;; run as, and lld-link is often a link to lld.
+(def- tool ((env str) (name str)) -> str (!exec !fs-ro)
+  (let* (((arg str) (sh/getenv-or env name))
+         (path (if (s/contains arg "/") (plain-path arg) (or (sh/which arg) ""))))
+    (if (runnable-p path) path "")))
+
+;; Wine opens a PE file even if a zip extraction dropped its executable mode.
+(def- host-tool ((env str) (bin str) (file str)) -> str (!exec !fs-ro)
+  (let* ((installed (cat bin "/windows-host/alien/bin/" file))
+         (path (plain-path (sh/getenv-or env (if (sh/file-p installed) installed (cat bin "/" file))))))
+    (if (sh/file-p path) path "")))
+
+;; The native driver runs the compiler beside it, so it does not count without one.
+(def- host-driver ((bin str)) -> str (!exec !fs-ro)
+  (let ((driver (host-tool "ALIEN_WIN64_DRIVER" bin "alien.exe")))
+    (if (sh/file-p (cat (sh/dirname driver) "/alien-compiler.exe")) driver "")))
+
+;; Absolute paths of the import libraries, or nil when one is missing: the linker runs in another directory.
+(def- import-libs ((names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null names) (reverse acc)
+    (let ((path (plain-path (car names))))
+      (if (sh/file-p path) (import-libs (cdr names) (cons path acc)) nil))))
+
+;; The wineserver in the directory of wine, or "".
+(def- server-beside ((wine str)) -> str !exec
+  (let ((server (cat (sh/dirname wine) "/wineserver")))
+    (if (and (not (equal wine "")) (runnable-p server)) server "")))
+
+;; The first wineserver in an absolute PATH directory that passes the checks sh/which applies to its hits, or "". sh/which
+;; itself would prefer the system and home tool directories over an earlier PATH entry.
+(def- server-on-path ((dirs (list str))) -> str (!exec !fs-ro)
+  (if (null dirs) ""
+    (let ((server (if (s/starts-with (car dirs) "/") (plain-path (cat (car dirs) "/wineserver")) "")))
+      (if (sh/safe-exe-p server) server (server-on-path (cdr dirs))))))
+
+;; The server belonging to wine: an override (none if empty), else the one next to wine as named, else the one next to the
+;; file behind any links, else the one on PATH.
+(def- find-server ((wine str)) -> str (!exec !fs-ro)
+  (if (or (override-p "WINESERVER") (off-p "WINESERVER")) (tool "WINESERVER" "")
+    (let ((named (server-beside wine)))
+      (if (not (equal named "")) named
+        (let* (((real (? str)) (sh/realpath wine))
+               (behind (server-beside (or real ""))))
+          (if (not (equal behind "")) behind (server-on-path (s/split-str (sh/getenv-or "PATH" "") ":"))))))))
+
+;; Locate every tool once, before any child changes its directory.
+(def- find-tools ((bin str)) -> Tools (!exec !fs-ro)
+  (let ((wine (tool "ALIEN_WINE" "wine")))
+    (make-tools (tool "OBJDUMP" "objdump") wine (find-server wine)
+      (host-tool "ALIEN_WIN64_COMPILER" bin "alien-compiler.exe") (host-driver bin)
+      (tool "ALIEN_WIN64_LINK" "") (tool "LLD_LINK" "lld-link")
+      (import-libs (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" "")) nil))))
+
+;; An override that does not resolve must neither fall back to another tool nor become a skip.
+(def- check-overrides ((rows (list (pair str bool))) (st Tally)) -> Tally (!io !exec)
+  (if (null rows) st
+    (let ((env (car (car rows))))
+      (check-overrides (cdr rows)
+        (if (or (cdr (car rows)) (not (override-p env))) st
+          (tally3-check st (cat env " override does not resolve or has a .. segment: " (sh/getenv-or env "")) nil))))))
+
+;; Pair each override with whether its tool was found.
+(def- override-rows ((ts Tools)) -> (list (pair str bool))
+  (list (cons "OBJDUMP" (not (equal (tools-dump ts) "")))
+        (cons "ALIEN_WINE" (not (equal (tools-wine ts) "")))
+        (cons "WINESERVER" (not (equal (tools-server ts) "")))
+        (cons "ALIEN_WIN64_COMPILER" (not (equal (tools-compiler ts) "")))
+        (cons "ALIEN_WIN64_DRIVER" (not (equal (tools-driver ts) "")))
+        (cons "ALIEN_WIN64_LINK" (not (equal (tools-wrapper ts) "")))
+        (cons "LLD_LINK" (not (equal (tools-lld ts) "")))
+        (cons "WIN64_IMPORT_LIBS" (pairp (tools-libs ts)))))
+
+;; A wrapper used by local builds takes two arguments. Otherwise require lld-link and its libraries.
+(def- linker ((ts Tools)) -> (list str)
+  (cond ((not (equal (tools-wrapper ts) "")) (list (tools-wrapper ts)))
+        ((and (not (equal (tools-lld ts) "")) (pairp (tools-libs ts))) (cons (tools-lld ts) (tools-libs ts)))
+        (t nil)))
+
+;; Keep native compiler, native driver and linked-program checks independent.
+(def- wine-checks ((w Wine) (ts Tools) (st Tally)) -> Tally (!io !exec !fs-ro !try)
+  (let* ((cases (diagnostics))
+         (compiler (tools-compiler ts))
+         (driver (tools-driver ts))
+         (link (linker ts))
+         (required (wine-required-p))
+         (compiled
+           (if (equal compiler "") (unavailable st required "native diagnostics" "alien-compiler.exe not found")
+             (->> st (native-diagnostics w compiler "LF" cases) (native-diagnostics w compiler "CRLF" cases)
+                     (native-bom-gaps w compiler (bom-gaps)))))
+         (modules
+           (if (equal driver "")
+             (unavailable compiled required "native module resolution" "alien.exe and its sibling alien-compiler.exe are required")
+             (->> compiled (native-modules w driver "LF") (native-modules w driver "CRLF")
+                          (check-same (wine-root w) "native-module.obj")))))
+    (if (null link)
+      ;; Naming only the linker or only its libraries is an incomplete request, not a missing tool.
+      (unavailable modules (or required (override-p "LLD_LINK") (override-p "WIN64_IMPORT_LIBS"))
+        "Win64 runtime execution" "set ALIEN_WIN64_LINK, or both LLD_LINK and WIN64_IMPORT_LIBS")
+      (let ((r (->> modules (wine-runtime w link "LF") (wine-runtime w link "CRLF")
+                     (wine-module w link "LF" "module") (wine-module w link "CRLF" "module")
+                     (check-same-exe (wine-root w) "runtime.exe") (check-same-exe (wine-root w) "module.exe"))))
+        (if (equal driver "") r (->> r (wine-module w link "LF" "native-module") (wine-module w link "CRLF" "native-module")))))))
+
+;; Boot Wine and map a test drive before the checks.
+(def- boot-wine ((w Wine) (ts Tools) (st Tally)) -> Tally (!io !exec !fs-ro !try)
+  (let ((boot (wine-run w (list "cmd" "/c" "exit 0"))))
+    (if (not (fx= (at boot 0) 0)) (check "initialize Wine" nil boot st)
+      (let* ((root (wine-root w))
+             (drive (run root (list "ln" "-s" root (cat (wine-prefix w) "/dosdevices/t:")))))
+        (if (fx= (at drive 0) 0) (wine-checks w ts st) (check "map Wine drive" nil drive st))))))
+
+;; Send one control flag to the server of the private prefix.
+(def- wineserver ((w Wine) (flag str)) -> Run (!io !exec !fs-ro !try)
+  (file-run w "30" (list (wine-server w) flag)))
+
+;; Stop the private server, then wait until it is gone, so that nothing writes to the prefix once it is removed. -k exits 1
+;; when the server has already gone. Keep the prefix after any other failure of -k, or when the wait fails. Record both exit
+;; statuses for run-wine, because the value of a cleanup is dropped.
+(def- stop-wine ((w Wine) (log str)) (!io !fs !fs-ro !exec !try)
+  (let* ((k (wineserver w "-k"))
+         (z (wineserver w "-w"))
+         (prefix (wine-prefix w))
+         (stopped (and (or (fx= (at k 0) 0) (fx= (at k 0) 1)) (fx= (at z 0) 0)))
+         (removed (and stopped (sh/rm-rf prefix)))
+         (status (cat "-k " (str (at k 0)) " -w " (str (at z 0)) (if removed " removed\n" (cat " kept " prefix "\n")))))
+    (if removed nil (print-err (cat "private Wine prefix not removed: " status)))
+    (write-file log (cat status (at k 1) (at k 2) (at z 1) (at z 2)))))
+
+;; Physical absolute path of a new temporary directory, or "". A relative or linked TMPDIR would otherwise name another
+;; place, or none, once a child has changed its directory. A directory that does not resolve is removed: it is still empty.
+(def- canonical-dir ((raw (? str))) -> str !exec
+  (let (((path (? str)) (if (null raw) nil (sh/realpath raw))))
+    (if (and (null path) (not (null raw))) (sh/exec-cmd (list "rmdir" "--" raw) "") nil)
+    (or path "")))
+
+;; Run the Wine part in a private prefix and always stop its server. Anything that the server prints itself is shown on a
+;; failure but is not one. Wine and its server get the absolute scratch root as TMPDIR. A relative TMPDIR of the caller
+;; would name another place there, as in run.
+(def- run-wine ((root str) (ts Tools) (st Tally)) -> Tally (!io !exec !fs !fs-ro !try)
+  (let* ((log (cat root "/wine.stop"))
+         ((raw (? str)) (sh/mktemp-dir "alien-win64-diag-prefix"))
+         (prefix (canonical-dir raw)))
+    (if (equal prefix "") (tally3-check st "create a private Wine prefix" nil)
+      (let* ((w (make-wine (tools-wine ts) (tools-server ts) root prefix
+                  (list (cons "WINEPREFIX" prefix) (cons "WINEARCH" "win64") (cons "WINEDEBUG" "-all")
+                        (cons "WINESERVER" (tools-server ts)) (cons "TMPDIR" root))))
+             (done (unwind-protect (boot-wine w ts st) (stop-wine w log)))
+             ((stop str) (sh/read-file-or log "wineserver was not run\n")))
+        (check "private Wine server stopped and prefix removed"
+          (or (s/starts-with stop "-k 0 -w 0 removed\n") (s/starts-with stop "-k 1 -w 0 removed\n")) (vec 0 "" stop) done)))))
+
+;; Populate the per-encoding roots before running the compiler and both runtime legs.
+(def- suite-in ((root str) (bin str)) -> Tally (!io !fs !exec !try)
+  (let* ((alien (cat bin "/alien"))
+         (lf (cat root "/LF"))
+         (crlf (cat root "/CRLF"))
+         (ts (find-tools bin))
+         (dump (tools-dump ts))
+         (cases (diagnostics)))
+    (sh/mkdir-p (cat lf "/lib " (cafe)))
+    (sh/mkdir-p (cat crlf "/lib " (cafe)))
+    (write-modules lf "LF")
+    (write-modules crlf "CRLF")
+    (sh/mkdir-p (cat root "/src"))
+    (let* ((start (check-formats (check-overrides (override-rows ts) (list 0 0 0))))
+           (diags (check-diagnostics root bin cases (list "LF" "CRLF") start))
+           (base (->> diags (check-bom-gaps crlf bin (bom-gaps)) (check-json-path crlf alien (cadr cases))
+                       (check-modules lf alien "LF") (check-modules crlf alien "CRLF") (check-same root "module.obj")
+                       (compile-runtime root alien dump "LF") (compile-runtime root alien dump "CRLF")
+                       (check-same root "runtime-linux") (check-same root "runtime-linux.o") (check-same root "runtime.obj"))))
+      (cond ((equal (tools-wine ts) "")
+             (unavailable base (wine-required-p) "native compiler, module resolution and Win64 runtime" "Wine not found"))
+            ;; Without its server the private prefix cannot be shut down. That is a skip only when it was turned off.
+            ((equal (tools-server ts) "")
+             (unavailable base (or (wine-required-p) (not (off-p "WINESERVER"))) "Win64 checks under Wine" "wineserver not found, set WINESERVER"))
+            (t (run-wine root ts base))))))
+
+;; Resolve the scratch root before anything uses it. The caller removes the directory, also when it does not resolve.
+(def- suite ((raw str) (bin str)) -> Tally (!io !fs !exec !try)
+  (let (((root (? str)) (sh/realpath raw)))
+    (if (null root) (tally3-check (list 0 0 0) "resolve the scratch directory" nil) (suite-in root bin))))
+
+;; Exit nonzero for failed assertions and show a single explicit count of passes, failures and skips.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((bin (cat (or (sh/cwd) ".") "/build"))
+         (ready (and (runnable-p (cat bin "/alien")) (runnable-p (cat bin "/alien-compiler")) (sh/which "timeout")))
+         (st (if ready (sh/with-temp-dir "alien-win64-diag" (lambda ((root str)) (suite root bin)))
+               (tally3-check (list 0 0 0) "requires build/alien, build/alien-compiler and timeout" nil)))
+         (bad (nth 1 st))
+         (status (cond ((fx> bad 0) "FAILED") ((fx> (nth 2 st) 0) "PASSED-WITH-SKIPS") (t "PASSED"))))
+    (print (cat status " win64_diag_crlf_parity_test PASS=" (str (nth 0 st)) " FAIL=" (str bad) " SKIP=" (str (nth 2 st))))
+    (if (fx> bad 0) 1 0)))
