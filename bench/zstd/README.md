@@ -115,7 +115,7 @@ Choose a physical core whose two hardware threads are idle. The recorded run use
 
 ## Compression benchmark
 
-[`run_compress_bench.aln`](run_compress_bench.aln) sweeps six deterministic corpora across levels 1, 3, 6, 9, 12 and 19. The Alien worker is [`bench_compress.aln`](bench_compress.aln), and the C worker is [`bench_compress_libzstd.c`](bench_compress_libzstd.c). No results from it are published yet, because the encoder is still catching up with the decoder.
+[`run_compress_bench.aln`](run_compress_bench.aln) sweeps six synthetic corpora, or four synthesized real-file corpora with `--real-corpus`, across levels 1, 3, 6, 9, 12 and 19. The Alien worker is [`bench_compress.aln`](bench_compress.aln), and the C worker is [`bench_compress_libzstd.c`](bench_compress_libzstd.c). No results from it are published yet, because the encoder is still catching up with the decoder.
 
 The driver believes what the encoder declares, not what the command line asked for. That rule drives most of the design:
 
@@ -137,6 +137,21 @@ The JSON keeps every timed sample and every round median, with the median of rou
 
 Strict pinning is the default and takes exactly one CPU id. `taskset` accepts `--cpu 0-3`, but a benchmark pinned to four CPUs isn't pinned, so the driver rejects ranges and lists before it probes the kernel mask. Use `--allow-unpinned` for container tracking only, and the JSON records `"pinned": false`. Numeric flags are just as strict: rounds, iteration counts, warmups and levels take plain digits, and values such as `abc` or `2x` stop the run with the flag named.
 
+### Real-file corpora
+
+The six default corpora each stress one codec path, so they compress far better than files anyone actually has. `--real-corpus` swaps in four synthesized real-file mixes instead, at the same levels and under every rule above. Nothing is read from disk and no corpus is downloaded, which means the digests depend only on the seeds in the driver.
+
+- `realsrc` is a brace-language code base: file headers, doc comments, functions that reference their own locals, structs, constants, tests, error handling, and indentation that follows the block depth.
+- `realdoc` is Markdown documentation with headings, wrapped prose, lists, code and configuration fences, notes, links, and changelog entries.
+- `realelf` is a static library of relocatable objects. Each object carries an ELF header, x86-64-shaped code with prologues and alignment padding, rodata strings, relocated data, relocations, symbols, mangled names, debug line bytes, and section headers. It has the byte mix a linker reads rather than a valid link, and the code says so.
+- `realjson` is structured logs whose schema follows the emitting service, with advancing timestamps, trace ids, nested metrics, tags, and error stacks.
+
+Sentences come together compositionally from phrases, clauses, and measured details, because a handful of fixed templates compressed far better than real documents do. Real prose reuses words and short phrases instead, and the generator gives the encoder that same problem. Exact 1 MiB and 4 MiB sizes truncate the final unit. The self-test checks that all four stay exact, deterministic, distinct from each other, and heterogeneous, and it fails if a text corpus degenerates into mostly repeated lines or if the draw hash stops spreading 4,000 draws evenly across four buckets.
+
+Each row leads with relative numbers before it prints any throughput. A matched compression row gives speed as `Nx` with its signed percentage, then the raw/compressed ratio delta in percent and the frame-size delta that explains it. Decompression gives both frame speeds the same way, and its ratio delta is zero because both decoders read one identical frame. The JSON (schema 4) carries the same percentages beside the ratios, with `null` wherever the level rules withhold a comparison.
+
+Warm GC allocation gets measured on every row rather than assumed from the loop's shape. The driver reruns the decoder on both frames, checksum verification included, and the encoder when it ran, under `--gc-stats` at two iteration counts whose setup, verification, and printed output are identical, so for decompression (where `ARENA_PEAK` is 0) the `ALLOC_BYTES` difference is exactly what the extra warm iterations allocated; for compression it is a GC-heap lower bound that excludes the encoder's own internal per-block `with-arena` regions. The counts have equal digit widths, because the worker allocates its `--args` string and one extra digit can cross an 8-byte boundary at some temp path lengths; the self-test sweeps eight consecutive path lengths to keep that from coming back. Decompression has to come back at 0 B/iter with no arena or the run stops, since its workspace is reusable. Compression runs outside the timed loop's `with-arena`, where evacuation into the old generation wouldn't increment `ALLOC_BYTES` and hid hundreds of KiB per iteration behind a zero. The JSON therefore carries `zero_alloc_per_iter` only on the gated decompression frames. The probe doesn't format timed samples, which would otherwise swamp the difference with a few dozen bytes per sample, and it still hashes the buffer the loop left behind.
+
 ### Reproducing the compression run
 
 Run the self-test first. It needs no pinning and publishes nothing, but it does compile the workers and probe the real encoder. The ceiling probe checks both sides of the effective ceiling on a real corpus, with no bypass at level 19: the level below has to differ, while the level above and level 19 have to match where those levels exist. A ceiling declared too low fails even when a plateau ends a few levels up, and one declared inside a plateau fails because the level below it isn't distinct. Missing `cc` or a confirmed missing libzstd skips only the C checks, whereas a C worker that won't compile fails the self-test.
@@ -144,32 +159,10 @@ Run the self-test first. It needs no pinning and publishes nothing, but it does 
 ```sh
 PATH="$PWD/build:$PATH" ./bench/zstd/run_compress_bench.aln --self-test
 PATH="$PWD/build:$PATH" ./bench/zstd/run_compress_bench.aln --cpu 38 --rounds 24 --iters 5 --hi-iters 3 --warmup 2 --dec-iters 15 --dec-warmup 3 --size both --out-json bench/zstd/compress_results.json
+PATH="$PWD/build:$PATH" ./bench/zstd/run_compress_bench.aln --real-corpus --cpu 38 --rounds 24 --iters 5 --hi-iters 3 --warmup 2 --dec-iters 15 --dec-warmup 3 --size both --out-json bench/zstd/real_corpus_results.json
 cc -O3 -Wall -Wextra bench/zstd/bench_compress_libzstd.c -lzstd -o /tmp/bench_compress_c
 ```
 
+For tracking in a container, `--real-corpus --allow-unpinned --rounds 1 --iters 2 --hi-iters 1 --dec-iters 5` runs the whole real-file sweep in one command. It isn't publishable, and the JSON says why.
+
 The 24 rounds are the point of that command, since they're what balance both row shapes at once. Add `--allow-clamped` when you want the Alien ceiling arm beside the level 9, 12 and 19 reference arms. Use `--levels` and `--corpora` to cut the sweep down while iterating, and expect any shorter round count to come back labeled unbalanced where its rows don't complete whole cycles.
-
-## Cross-target profiler
-
-[`check_zstd_cross_target.aln`](check_zstd_cross_target.aln) measures what the timings above don't: whether the same codec survives three targets with its size, digests and allocation counters intact. It compiles its own callers and workers into a temporary directory, so nothing in it comes from an earlier run.
-
-- **Optimizer:** each library module compiles directly, since `checked_functions` counts functions owned by the file being compiled and a wrapper with one `main` would report 1 however many kernels the flag named. Every module runs whole under `--fail-on-opt-fallback` and again with `--opt-notes-fn` naming its hot kernels, on x86-64 and aarch64-linux, plus a real `-O2 --verify-ir` object build. A positive control comes first on each target: naming `zstd_huff/raw-to-u8` has to exit 2 with `target_bailout_count=2`, because zeros elsewhere mean nothing if the gate has stopped tripping.
-- **Sizes:** standalone `-Os` and `-O2` binaries for both native targets, plus compact stripped wasm32. Decoder binaries also get scanned for encoder and workspace symbols, and every scan carries a positive control so a missing name table can't look like a clean decoder.
-- **Parity:** seven frames covering multi-block, four-stream Huffman, RLE, predefined and compressed FSE tables, and the paired depth-9 path, along with one frame the system encoder writes itself. Stateless and workspace SHA-256 digests must match `zstd -dc` on x86-64, aarch64 under qemu and compact wasm32 under Node, and the workers report the pair-pending flag so a silent fallback can't pass as paired coverage.
-- **Allocation:** identical setup, then zero rounds against many, under `--gc-stats --gc-size 65536` at `-O1`, `-O2` and `-Os`. Equal counters are what make the claim exactly 0 B per round.
-
-```sh
-export PATH="$PWD/build:$PATH"
-./bench/zstd/check_zstd_cross_target.aln
-./bench/zstd/check_zstd_cross_target.aln --only parity --qemu /path/to/qemu-aarch64
-```
-
-Parity needs `qemu-aarch64`, `node` and the `zstd` CLI on PATH or named by flag, and the environment reaches them unchanged. A missing tool costs its own target and the run exits 77, while every target that can run still does.
-
-The profiler doesn't pretend the optimizer picture is clean. Three modules genuinely carry no fallbacks, and the rest get their exact measured counts pinned as ceilings, so a new one fails the run while a fix shows up as headroom. Named-kernel runs match the whole-module counts everywhere except `zstd_seq`, where naming `zstd_huff/raw-to-u8` surfaces both of its clones instead of the one the whole-module run reaches inlined, so that module carries a separate kernel ceiling of 2.
-
-- **Clean on both targets:** `zstd` (89 checked functions on x86-64, 91 on AArch64), `zstd_wksp` (36 and 36), and `zstd_checked` (30 and 43). `compress.zstd_huff_enc` is clean on AArch64 as well.
-- **Pinned ceilings, x86-64 then AArch64:** `compress.zstd_fse_enc` 14 and 8, `zstd_huff` 5 and 5, `zstd_fse` 2 and 1, `compress.zstd_huff_enc` 2 and 0, and `zstd_seq` 1 and 1 whole-module.
-- **Where they come from:** the FSE encoder accounts for eight PWF `proof_killed` notes on each target, two per reverse writer, where a runtime `u64` conversion call kills the writable-flag proof. Everything else is LICM `reg_pressure_cap`, which is also why the counts fall on AArch64 with its wider register file.
-
-Those are library and compiler work, not something a profiler should paper over. What the profiler owes the next person is a number that moves when the code does.
