@@ -29,9 +29,12 @@
 ;;;
 ;;; --host-tag is required live and lands next to the CPU model from /proc/cpuinfo. Tag a Genoa run
 ;;; only when it really happened there, so a container number can't pass as a Genoa 9654 number.
-;;; The zlib driver isn't checked in, so the tool states the contract it needs: it calls DRIVER TASK
-;;; LEVEL RAW_BYTES CORPUS/<row>.in, and the driver times only the codec call, verifies the round
-;;; trip, then prints "checksum=<raw sha256> verify=OK out_bytes=<n>" and "elapsed_us=<n>".
+;;; The zlib driver is bench/rattle/harnesses/zlib_driver.aln, and only the corpus stays outside the
+;;; tree. Build it with ./build/alien -O2 --strict-types --verify-ir --caps io,fs-ro --lib-dir lib
+;;; --file bench/rattle/harnesses/zlib_driver.aln --out-elf DRIVER, then pass that binary as
+;;; --zlib-driver. This tool calls DRIVER TASK LEVEL RAW_BYTES CORPUS/<row>.in, and the driver times
+;;; only the codec call, verifies the round trip, then prints "checksum=<raw sha256> verify=OK
+;;; out_bytes=<n> sha256=<raw sha256> out_sha256=<output sha256>" and "elapsed_us=<n>".
 ;;;
 ;;; A live run preflights its output, pins, sources, driver, corpus, fresh cache and toolchain
 ;;; before it creates the work directory, so a bad --out or checkout can't discard a full benchmark
@@ -259,7 +262,8 @@
        (error (cat "--work-dir has to be a fresh directory of its own, not " work)))
       ((not (equal (equal driver "") (equal corpus "")))
        (error "--zlib-driver and --corpus-dir come as a pair")) ((and (zlib-asked? (split-commas only)) (equal driver ""))
-       (error "zlib rows need --zlib-driver and --corpus-dir; neither is checked in"))
+       (error (cat "zlib rows need --zlib-driver and --corpus-dir; build the driver from "
+                    "bench/rattle/harnesses/zlib_driver.aln")))
       (t (make-cfg out (if (has m "--pin") (pin-value "--pin" (get m "--pin")) "")
                    (if (has m "--pin8") (pin-value "--pin8" (get m "--pin8")) "")
                    (uint-in "--reps" (get-or m "--reps" "7") 1 999)
@@ -863,7 +867,11 @@
        "      " (json-str (cat "measure.aln requires verify=OK, the zlib checksum, Batch: 14/14 built and a full "
                                 "stdlib unit and prelude hit in every run it makes, warmups and telemetry "
                                 "included. The warm cache starts fresh and isolated.")) ",\n"
-       "      " (json-str (if zlib-covered "zlib inputs are <corpus>/<row>.in, with the raw SHA-256 and verify=OK checked."
+       "      " (json-str (if zlib-covered
+                            (cat "zlib ran bench/rattle/harnesses/zlib_driver.aln over <corpus>/<row>.in, with the raw "
+                                 "SHA-256 and verify=OK checked. Its timer covers only the codec call, but whole-process "
+                                 "perf and peak RSS also include the driver's two in-process warmups, round-trip "
+                                 "verification and hashing.")
                             "zlib wasn't covered, because no driver and corpus were supplied.")) "\n    ]\n  }"))
 
 ;; The partial document, holding only the groups that actually ran.
