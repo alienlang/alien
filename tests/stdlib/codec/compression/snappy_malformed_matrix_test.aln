@@ -1,0 +1,709 @@
+;;; Boundary-value hostile-input matrix for raw Snappy blocks and the
+;;; Snappy framing format, covering varint and literal widths, copy lengths
+;;; and offsets, chunk types, masked CRC-32C checks, and output caps.
+;;;
+;;; The matrix builds its wire bytes directly instead of asking the encoder
+;;; for them, because an encoder never emits most of these shapes. Valid
+;;; controls sit beside the malformed cases and compare the whole output,
+;;; while hostile cases require the exact Err diagnostic. That second part
+;;; matters: rejection for the wrong reason would hide a parser that had
+;;; already lost its place, and several cases below distinguish checks
+;;; that an Err-only test would blur together, such as a chunk that is one
+;;; byte too large from one whose body simply ends early.
+;;;
+;;; Some non-canonical inputs are controls rather than faults. The decoder
+;;; accepts a size varint padded to five bytes and a short literal written
+;;; with a wide length field, so the matrix pins that acceptance instead
+;;; of assuming a strictness the format does not require here.
+;;;
+;;; Runs with --strict-types --caps none. The neighbouring
+;;; run_snappy_malformed_matrix.aln builds this suite at -O1, -O2 and -Os,
+;;; then in compact Wasm32 and on AArch64 where the tools are present.
+(import compress.snappy :as s)
+(import result :as r)
+
+;; --- Wire builders ---
+
+;; Appends byte values to a buffer in order.
+(def- bs-loop ((xs (list i64)) (out !strbuf)) -> str
+  (if (null xs) (strbuf-to-str out) (bs-loop (cdr xs) (strbuf-push-byte! out (car xs)))))
+
+;; Packs byte values into a string.
+(def- bs ((xs (list i64))) -> str (bs-loop xs (strbuf-new (length xs))))
+
+;; Appends n copies of unit, which keeps large fixtures linear and flat.
+(def- rep-loop ((unit str) (n i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (rep-loop unit (fx- n 1) (strbuf-push-str! out unit))))
+
+;; Repeats unit n times.
+(def- rep ((unit str) (n i64)) -> str (rep-loop unit n (strbuf-new (fx* n (len unit)))))
+
+;; Appends pattern bytes from i, mixing high index bits in so that a
+;; copy landing at the wrong offset rarely produces the expected bytes.
+(def- pattern-loop ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (pattern-loop (fx+ i 1) n
+      (strbuf-push-byte! out (fxand (fxxor (fx* i 37) (fxxor (fxshr i 3) (fxshr i 11))) 255)))))
+
+;; Deterministic opaque bytes of length n.
+(def- pattern ((n i64)) -> str (pattern-loop 0 n (strbuf-new n)))
+
+;; Encodes n as canonical unsigned LEB128.
+(def- uvar-loop ((n i64) (out !strbuf)) -> str
+  (if (fx< n 128) (strbuf-to-str (strbuf-push-byte! out n))
+    (uvar-loop (fxshr n 7) (strbuf-push-byte! out (fxor 128 (fxand n 127))))))
+
+;; Canonical size varint of n.
+(def- uvar ((n i64)) -> str (uvar-loop n (strbuf-new 5)))
+
+;; Writes n in exactly width LEB128 bytes, padding with continuation
+;; zeros. Callers keep n small enough for the width they ask for.
+(def- uvar-pad-loop ((n i64) (i i64) (width i64) (out !strbuf)) -> str
+  (if (fx= i (fx- width 1)) (strbuf-to-str (strbuf-push-byte! out n))
+    (uvar-pad-loop (fxshr n 7) (fx+ i 1) width
+      (strbuf-push-byte! out (fxor 128 (fxand n 127))))))
+
+;; Size varint of n in exactly width bytes.
+(def- uvar-pad ((n i64) (width i64)) -> str (uvar-pad-loop n 0 width (strbuf-new width)))
+
+;; Little-endian low width bytes of n.
+(def- le ((n i64) (width i64)) -> str (sub (bytes-u32 n) 0 width))
+
+;; Literal with an inline length, for 1 to 60 payload bytes.
+(def- lit-inline ((data str)) -> str
+  (cat (bytes-byte (fxshl (fx- (len data) 1) 2)) data))
+
+;; Literal whose length minus one sits in a field of the given width,
+;; including widths wider than the payload needs.
+(def- lit-ext ((width i64) (data str)) -> str
+  (cat (bytes-byte (fx+ 240 (fxshl (fx- width 1) 2))) (le (fx- (len data) 1) width) data))
+
+;; Literal in a convenient form for a payload of any size used here.
+(def- lit ((data str)) -> str
+  (cond ((fx<= (len data) 60) (lit-inline data))
+        ((fx<= (len data) 65536) (lit-ext 2 data))
+        (t (lit-ext 3 data))))
+
+;; One-byte-offset copy: length 4 to 11, with three offset bits in the tag.
+(def- copy1 ((k i64) (d i64)) -> str
+  (bs (list (fxor 1 (fxor (fxshl (fx- k 4) 2) (fxshl (fxshr d 8) 5))) (fxand d 255))))
+
+;; Two-byte-offset copy of length 1 to 64.
+(def- copy2 ((k i64) (d i64)) -> str
+  (cat (bytes-byte (fxor 2 (fxshl (fx- k 1) 2))) (le d 2)))
+
+;; Four-byte-offset copy of length 1 to 64.
+(def- copy4 ((k i64) (d i64)) -> str
+  (cat (bytes-byte (fxor 3 (fxshl (fx- k 1) 2))) (bytes-u32 d)))
+
+;; Raw block declaring n output bytes ahead of body.
+(def- block ((n i64) (body str)) -> str (cat (uvar n) body))
+
+;; The bytes a copy of length k at offset d appends to prefix. Overlap
+;; makes the extension periodic in the last d bytes, which is exactly
+;; what a decoder must reproduce.
+(def- grown ((prefix str) (d i64) (k i64)) -> str
+  (let ((seed (sub prefix (fx- (len prefix) d) (len prefix))))
+    (cat prefix (sub (rep seed (fx/ (fx+ (fx+ k d) -1) d)) 0 k))))
+
+;; Raw block that expands one A to n of them through 64-byte copies.
+(def- rle ((n i64)) -> str
+  (let* ((rem (fx- n 1)) (full (fx/ rem 64)) (tail (fxmod rem 64)))
+    (block n (cat (lit "A") (rep (copy2 64 1) full)
+                  (if (fx> tail 0) (copy2 tail 1) "")))))
+
+;; Stream identifier chunk, spelled out so a wrong constant in the
+;; library cannot agree with itself here.
+(def- sid () -> str (cat (bs (list 255 6 0 0)) "sNaPpY"))
+
+;; Framing chunk with an explicit declared length, which may lie.
+(def- chunk-at ((ctype i64) (clen i64) (body str)) -> str
+  (cat (bytes-u32 (fxor ctype (fxshl clen 8))) body))
+
+;; Framing chunk whose declared length matches its body.
+(def- chunk ((ctype i64) (body str)) -> str (chunk-at ctype (len body) body))
+
+;; Masked CRC-32C from the framing specification, computed here so the
+;; decoder has to agree with the spec rather than with its own encoder.
+(def- masked-crc ((data str)) -> i64
+  (let* ((crc (fxand (crc32c-str 0 data 0 (len data)) 4294967295))
+         (rot (fxand (fxor (fxshr crc 15) (fxshl (fxand crc 32767) 17)) 4294967295)))
+    (fxand (fx+ rot 2726488792) 4294967295)))
+
+;; Compressed chunk carrying raw, with the checksum of plain.
+(def- comp ((raw str) (plain str)) -> str
+  (chunk 0 (cat (bytes-u32 (masked-crc plain)) raw)))
+
+;; Uncompressed chunk carrying data with its own correct checksum.
+(def- uncomp ((data str)) -> str
+  (chunk 1 (cat (bytes-u32 (masked-crc data)) data)))
+
+;; Flips bits in one byte of s.
+(def- xor-at ((s str) (i i64) (m i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) m)) (sub s (fx+ i 1) (len s))))
+
+;; --- Verdicts and counting ---
+
+;; Requires a clean decode to exactly want, then counts one case.
+(def- ok ((label str) (got (r/Result str str)) (want str)) -> i64
+  (match got
+    ((r/Ok out)
+     (if (equal out want) 1
+       (error (cat label ": decoded " (str (len out)) " bytes, want " (str (len want))
+                   " with matching contents"))))
+    ((r/Err e) (error (cat label ": got " e ", want a clean decode")))))
+
+;; Requires the exact diagnostic, since the wrong rejection is a failure.
+(def- bad ((label str) (got (r/Result str str)) (want str)) -> i64
+  (match got
+    ((r/Ok out) (error (cat label ": decoded " (str (len out)) " bytes, want " want)))
+    ((r/Err e) (if (equal e want) 1 (error (cat label ": got " e ", want " want))))))
+
+;; Counts one boolean check for the u8-vec APIs, which signal by length.
+(def- holds ((label str) (v bool)) -> i64
+  (if v 1 (error (cat label ": check failed"))))
+
+;; Adds case counts in order.
+(def- total-loop ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total-loop (cdr xs) (fx+ acc (car xs)))))
+
+;; Sums a group of case counts. Building the list runs every case.
+(def- total ((xs (list i64))) -> i64 (total-loop xs 0))
+
+;; Runs f over lo through hi and adds what it counts.
+(def- sweep ((lo i64) (hi i64) (f (fn (i64) i64)) (acc i64)) -> i64
+  (if (fx> lo hi) acc (sweep (fx+ lo 1) hi f (fx+ acc (funcall f lo)))))
+
+;; Runs f over a list of boundary values.
+(def- each ((xs (list i64)) (f (fn (i64) i64)) (acc i64)) -> i64
+  (if (null xs) acc (each (cdr xs) f (fx+ acc (funcall f (car xs))))))
+
+;; Diagnostic for a size varint the reader cannot accept.
+(def- e-size () -> str "snappy: invalid size")
+;; Diagnostic for output past the runtime string ceiling.
+(def- e-string () -> str "String length limit exceeded (limit 67108864 bytes)")
+;; Diagnostic for output past a caller's cap.
+(def- e-cap () -> str "snappy: output limit exceeded")
+;; Diagnostic for a declared size no body of that length could produce.
+(def- e-impossible () -> str "snappy: impossible output size")
+;; Diagnostic for a literal that overruns the input or the output.
+(def- e-lit () -> str "snappy: invalid literal")
+;; Diagnostic for a copy with a bad offset or length.
+(def- e-copy () -> str "snappy: invalid copy offset or length")
+;; Diagnostic for input that ends before the declared output.
+(def- e-short () -> str "snappy: output shorter than declared")
+;; Diagnostic for bytes left over once the output is complete.
+(def- e-trailing () -> str "snappy: trailing bytes after declared output")
+;; Diagnostic for a stream that does not open with the identifier.
+(def- e-sid () -> str "snappy: invalid stream identifier")
+;; Diagnostic for a masked CRC-32C that does not match the payload.
+(def- e-crc () -> str "snappy: frame crc mismatch")
+
+;; --- Raw size varint ---
+
+;; Pins one declared size exactly: a cap one below it must bite, and a
+;; cap at it must let the empty body fail as impossible instead.
+(def- size-pair ((n i64)) -> i64
+  (fx+ (bad (cat "varint cap below " (str n)) (s/decompress-limit (uvar n) (fx- n 1)) (e-cap))
+       (bad (cat "varint cap at " (str n)) (s/decompress-limit (uvar n) n) (e-impossible))))
+
+;; Size varints at every width boundary, padded forms, overflow, caps,
+;; and the extents decompress-range accepts. Canonical five-byte sizes
+;; all pass the string ceiling, so five bytes get exercised through
+;; padded controls and through the overflow edge at 2^32.
+(def- varint-cases () -> i64
+  (let ((hello (lit "hello")) (wire5 (block 5 (lit "hello"))))
+    (total
+      (list
+        (sweep 1 5 (lambda ((wd i64)) -> i64
+                     (fx+ (ok (cat "varint zero width " (str wd)) (s/decompress (uvar-pad 0 wd)) "")
+                          (ok (cat "varint five width " (str wd))
+                              (s/decompress (cat (uvar-pad 5 wd) hello)) "hello"))) 0)
+        (each (list 1 127 128 16383 16384 2097151 2097152 67108863 67108864)
+              (lambda ((n i64)) -> i64 (size-pair n)) 0)
+        (sweep 1 5 (lambda ((n i64)) -> i64
+                     (bad (cat "varint truncated " (str n)) (s/decompress (rep (bytes-byte 128) n)) (e-size))) 0)
+        (bad "varint empty input" (s/decompress "") (e-size))
+        (bad "varint six byte zero" (s/decompress (bs (list 128 128 128 128 128 0))) (e-size))
+        (bad "varint six byte one" (s/decompress (bs (list 129 128 128 128 128 0))) (e-size))
+        (bad "varint ten byte zero" (s/decompress (cat (rep (bytes-byte 128) 9) (bytes-byte 0))) (e-size))
+        (bad "varint 2^32" (s/decompress (bs (list 128 128 128 128 16))) (e-size))
+        (bad "varint past u32 low" (s/decompress (bs (list 255 255 255 255 31))) (e-size))
+        (bad "varint past u32 high" (s/decompress (bs (list 255 255 255 255 127))) (e-size))
+        (bad "varint u32 max" (s/decompress (bs (list 255 255 255 255 15))) (e-string))
+        (bad "varint five byte minimum" (s/decompress (bs (list 128 128 128 128 1))) (e-string))
+        (bad "varint string ceiling plus one" (s/decompress (uvar 67108865)) (e-string))
+        (bad "varint ceiling beats cap" (s/decompress-limit (uvar 67108865) 4) (e-string))
+        (bad "zero with trailing byte" (s/decompress (bs (list 0 0))) (e-trailing))
+        (ok "zero at cap zero" (s/decompress-limit (bytes-byte 0) 0) "")
+        (bad "zero at negative cap" (s/decompress-limit (bytes-byte 0) -1) (e-cap))
+        (bad "five at cap zero" (s/decompress-limit wire5 0) (e-cap))
+        (bad "five at negative cap" (s/decompress-limit wire5 -1) (e-cap))
+        (ok "five at exact cap" (s/decompress-limit wire5 5) "hello")
+        ;; Two body bytes can declare 64 and fail on content, while 65
+        ;; is impossible before any tag gets read.
+        (bad "impossible boundary exact" (s/decompress (block 64 (lit "a"))) (e-short))
+        (bad "impossible boundary plus one" (s/decompress (block 65 (lit "a"))) (e-impossible))
+        (bad "bomb at string ceiling" (s/decompress (block 67108864 (lit "a"))) (e-impossible))
+        (ok "range embedded" (s/decompress-range (cat "PRE" wire5 "SUF") 3 (fx+ 3 (len wire5)) 5) "hello")
+        (bad "range negative start" (s/decompress-range wire5 -1 2 10) "snappy: invalid input extent")
+        (bad "range end before start" (s/decompress-range wire5 2 1 10) "snappy: invalid input extent")
+        (bad "range past input" (s/decompress-range wire5 0 (fx+ (len wire5) 1) 10)
+             "snappy: invalid input extent")
+        (bad "range empty" (s/decompress-range wire5 2 2 10) (e-size))
+        (bad "range cuts varint" (s/decompress-range (block 128 (lit (pattern 128))) 0 1 128) (e-size))
+        (bad "range cuts body" (s/decompress-range wire5 0 (fx- (len wire5) 1) 5) (e-lit))))))
+
+;; --- Raw literals ---
+
+;; Truncated length fields for one extended width, from no bytes of the
+;; field present to one byte short of it.
+(def- lit-header-cuts ((width i64)) -> i64
+  (sweep 0 (fx- width 1)
+         (lambda ((have i64)) -> i64
+           (bad (cat "literal header width " (str width) " have " (str have))
+                (s/decompress (block 10 (cat (bytes-byte (fx+ 240 (fxshl (fx- width 1) 2))) (pattern have))))
+                (e-lit))) 0))
+
+;; Length field with every bit set, or one high bit set, against a single
+;; payload byte. A decoder that drops a high byte would accept these.
+(def- lit-field-probe ((width i64) (field i64) (label str)) -> i64
+  (bad label
+       (s/decompress (block 1 (cat (bytes-byte (fx+ 240 (fxshl (fx- width 1) 2))) (le field width) "a")))
+       (e-lit)))
+
+;; Inline length codes 0 through 59 in full, extended widths at their edges, and literals
+;; that overrun the input, the declared output, or both.
+(def- literal-cases () -> i64
+  (total
+    (list
+      (sweep 1 60 (lambda ((n i64)) -> i64
+                    (let ((data (pattern n)))
+                      (ok (cat "literal inline " (str n)) (s/decompress (block n (lit-inline data))) data))) 0)
+      (each (list 1 2 3 59 60)
+            (lambda ((n i64)) -> i64
+              (bad (cat "literal inline truncated " (str n))
+                   (s/decompress (block n (cat (bytes-byte (fxshl (fx- n 1) 2)) (pattern (fx- n 1)))))
+                   (e-lit))) 0)
+      (sweep 1 4 (lambda ((wd i64)) -> i64
+                   (total (list (ok (cat "literal width " (str wd) " one")
+                                    (s/decompress (block 1 (lit-ext wd "a"))) "a")
+                                (let ((data (pattern 61)))
+                                  (ok (cat "literal width " (str wd) " 61")
+                                      (s/decompress (block 61 (lit-ext wd data))) data))
+                                (lit-header-cuts wd)))) 0)
+      (let ((data (pattern 256)))
+        (ok "literal width 1 max" (s/decompress (block 256 (lit-ext 1 data))) data))
+      (let ((data (pattern 257)))
+        (ok "literal width 2 past 256" (s/decompress (block 257 (lit-ext 2 data))) data))
+      (let ((data (pattern 65536)))
+        (ok "literal width 2 max" (s/decompress (block 65536 (lit-ext 2 data))) data))
+      (let ((data (pattern 65537)))
+        (fx+ (ok "literal width 3 past 65536" (s/decompress (block 65537 (lit-ext 3 data))) data)
+             (ok "literal width 4 past 65536" (s/decompress (block 65537 (lit-ext 4 data))) data)))
+      (lit-field-probe 1 255 "literal width 1 field max truncated")
+      (lit-field-probe 2 256 "literal width 2 high byte")
+      (lit-field-probe 2 65535 "literal width 2 field max truncated")
+      (lit-field-probe 3 65536 "literal width 3 high byte")
+      (lit-field-probe 3 16777215 "literal width 3 field max truncated")
+      (lit-field-probe 4 16777216 "literal width 4 high byte")
+      (lit-field-probe 4 4294967295 "literal width 4 field max truncated")
+      (bad "literal width 1 payload short"
+           (s/decompress (block 256 (cat (bs (list 240 255)) (pattern 255)))) (e-lit))
+      (bad "literal width 2 payload short"
+           (s/decompress (block 257 (cat (bytes-byte 244) (le 256 2) (pattern 256)))) (e-lit))
+      (bad "literal inline past declared" (s/decompress (block 59 (lit-inline (pattern 60)))) (e-lit))
+      (bad "literal extended past declared" (s/decompress (block 60 (lit-ext 1 (pattern 61)))) (e-lit))
+      (bad "literal second past declared"
+           (s/decompress (block 10 (cat (lit "abcdef") (lit "ghijk")))) (e-lit))
+      (bad "literal short output" (s/decompress (block 6 (lit "hello"))) (e-short))
+      (bad "literal trailing tag" (s/decompress (block 5 (cat (lit "hello") (bytes-byte 0)))) (e-trailing))
+      (bad "literal trailing copy" (s/decompress (block 5 (cat (lit "hello") (copy2 1 1)))) (e-trailing))
+      (ok "literal pair" (s/decompress (block 10 (cat (lit "abcde") (lit "fghij")))) "abcdefghij"))))
+
+;; --- Raw copies ---
+
+;; Decodes one copy form after prefix and compares the whole output.
+;; Form 1, 2 or 4 names the offset width the tag carries.
+(def- copy-ok ((label str) (form i64) (prefix str) (k i64) (d i64)) -> i64
+  (let ((tag (cond ((fx= form 1) (copy1 k d)) ((fx= form 2) (copy2 k d)) (t (copy4 k d)))))
+    (ok label (s/decompress (block (fx+ (len prefix) k) (cat (lit prefix) tag)))
+        (grown prefix d k))))
+
+;; Requires one copy form after prefix to fail as an invalid copy.
+(def- copy-bad ((label str) (form i64) (prefix str) (k i64) (d i64) (n i64)) -> i64
+  (let ((tag (cond ((fx= form 1) (copy1 k d)) ((fx= form 2) (copy2 k d)) (t (copy4 k d)))))
+    (bad label (s/decompress (block n (cat (if (fx= (len prefix) 0) "" (lit prefix)) tag))) (e-copy))))
+
+;; Every copy length each form can spell, against a one-byte history.
+(def- copy-length-cases () -> i64
+  (let ((prefix "abcd"))
+    (total
+      (list (sweep 4 11 (lambda ((k i64)) -> i64
+                          (copy-ok (cat "copy1 length " (str k)) 1 prefix k 1)) 0)
+            (sweep 1 64 (lambda ((k i64)) -> i64
+                          (fx+ (copy-ok (cat "copy2 length " (str k)) 2 prefix k 1)
+                               (copy-ok (cat "copy4 length " (str k)) 4 prefix k 1))) 0)))))
+
+;; Offsets from one through the exact start of the history, zero, one
+;; past it, and the largest value each form can carry.
+(def- copy-offset-cases () -> i64
+  (let ((prefix (pattern 16)))
+    (total
+      (list
+        (each (list 1 2 3 4 5 7 8 9 15 16)
+              (lambda ((d i64)) -> i64
+                (total (list (copy-ok (cat "copy1 offset " (str d)) 1 prefix 8 d)
+                             (copy-ok (cat "copy2 offset " (str d)) 2 prefix 20 d)
+                             (copy-ok (cat "copy4 offset " (str d)) 4 prefix 20 d)))) 0)
+        (copy-bad "copy1 offset zero" 1 prefix 8 0 24)
+        (copy-bad "copy1 offset past history" 1 prefix 8 17 24)
+        (copy-bad "copy1 offset max past history" 1 prefix 8 2047 24)
+        (copy-bad "copy2 offset zero" 2 prefix 20 0 36)
+        (copy-bad "copy2 offset past history" 2 prefix 20 17 36)
+        (copy-bad "copy2 offset max past history" 2 prefix 20 65535 36)
+        (copy-bad "copy4 offset zero" 4 prefix 20 0 36)
+        (copy-bad "copy4 offset past history" 4 prefix 20 17 36)
+        (copy-bad "copy4 offset 65536 past history" 4 prefix 20 65536 36)
+        (copy-bad "copy4 offset u32 max" 4 prefix 20 4294967295 36)
+        (copy-bad "copy1 with no history" 1 "" 4 1 4)
+        (copy-bad "copy2 with no history" 2 "" 4 1 4)
+        (copy-bad "copy4 with no history" 4 "" 4 1 4)
+        (copy-bad "copy1 past declared" 1 prefix 8 1 23)
+        (copy-bad "copy2 past declared" 2 prefix 20 1 35)
+        (copy-bad "copy4 past declared" 4 prefix 20 1 35)
+        (bad "copy1 tag truncated" (s/decompress (block 24 (cat (lit prefix) (bytes-byte 1)))) (e-copy))
+        (sweep 0 1 (lambda ((have i64)) -> i64
+                     (bad (cat "copy2 tag have " (str have))
+                          (s/decompress (block 36 (cat (lit prefix) (sub (copy2 20 1) 0 (fx+ have 1)))))
+                          (e-copy))) 0)
+        (sweep 0 3 (lambda ((have i64)) -> i64
+                     (bad (cat "copy4 tag have " (str have))
+                          (s/decompress (block 36 (cat (lit prefix) (sub (copy4 20 1) 0 (fx+ have 1)))))
+                          (e-copy))) 0)
+        (bad "copy short output" (s/decompress (block 37 (cat (lit prefix) (copy2 20 1)))) (e-short))
+        (bad "copy trailing byte"
+             (s/decompress (block 36 (cat (lit prefix) (copy2 20 1) (bytes-byte 0)))) (e-trailing))))))
+
+;; The largest offsets each form reaches, each paired with a history one
+;; byte too short. Small prefixes cannot tell a dropped high offset bit
+;; from a correct one, which is what these are for.
+(def- copy-large-cases () -> i64
+  (let* ((p2047 (pattern 2047)) (p65535 (pattern 65535)) (p65536 (pattern 65536)))
+    (total
+      (list (copy-ok "copy1 offset 255" 1 p2047 11 255)
+            (copy-ok "copy1 offset 256" 1 p2047 11 256)
+            (copy-ok "copy1 offset 1792" 1 p2047 11 1792)
+            (copy-ok "copy1 offset 2047 exact" 1 p2047 11 2047)
+            (copy-bad "copy1 offset 2047 history short" 1 (pattern 2046) 11 2047 2057)
+            (copy-ok "copy2 offset 65535 exact" 2 p65535 64 65535)
+            (copy-bad "copy2 offset 65535 history short" 2 (pattern 65534) 64 65535 65598)
+            (copy-ok "copy4 offset 65536 exact" 4 p65536 64 65536)
+            (copy-bad "copy4 offset 65537 history short" 4 p65536 64 65537 65600)
+            (copy-ok "copy4 offset small after large literal" 4 p65536 64 1)))))
+
+;; A compressible block whose bad tag sits well inside the fast inner
+;; loop's window, with a valid tail after it. Literals and lengths there
+;; cannot fail by construction, so offset checks carry this region.
+(def- fast-bad ((label str) (tag str)) -> i64
+  (bad label
+       (s/decompress (block 361 (cat (lit "0123456789") (rep (copy2 64 1) 4) (lit "Q")
+                                     tag (lit (pattern 90)))))
+       (e-copy)))
+
+;; Fast-loop offsets, copy runs, and the block sizes that select the
+;; strbuf, u8-vec and pre-validating decoders.
+(def- copy-run-cases () -> i64
+  (let* ((pre (cat (lit "A") (rep (copy2 64 1) 4)))
+         (run (cat (lit "A") (rep (copy2 64 1) 10)))
+         (run12 (cat (lit "A") (rep (copy2 64 1) 12)))
+         (big-bad (block 1048577 (cat (lit "A") (copy2 64 0) (rep (copy2 64 1) 13000))))
+         (big-bad-c1 (block 1048577 (cat (lit "A") (copy1 4 512) (rep (copy2 64 1) 13000)))))
+    (total
+      (list (ok "fast copy control"
+                (s/decompress (block 361 (cat (lit "0123456789") (rep (copy2 64 1) 4) (lit "Q")
+                                              (copy2 4 1) (lit (pattern 90)))))
+                (cat (grown "0123456789" 1 256) "QQQQQ" (pattern 90)))
+            (bad "replay-u8 literal past input"
+                 (s/decompress (block 600 (cat pre (bs (list 244 43 1)) (pattern 10)))) (e-lit))
+            (bad "replay-u8 literal past declared"
+                 (s/decompress (block 300 (cat pre (lit-ext 1 (pattern 61))))) (e-lit))
+            (bad "copy2 run budget past declared"
+                 (s/decompress (block 600 run12)) (e-copy))
+            (fast-bad "fast copy1 offset zero" (copy1 4 0))
+            (fast-bad "fast copy1 offset past history" (copy1 4 512))
+            (fast-bad "fast copy2 offset zero" (copy2 4 0))
+            (fast-bad "fast copy2 offset past history" (copy2 4 1000))
+            (fast-bad "fast copy4 offset zero" (copy4 4 0))
+            (ok "copy2 run" (s/decompress (rle 4097)) (rep "A" 4097))
+            (ok "copy2 run period three"
+                (s/decompress (block 1027 (cat (lit "abc") (rep (copy2 64 3) 16))))
+                (grown "abc" 3 1024))
+            (bad "copy2 run past declared" (s/decompress (block 600 run)) (e-copy))
+            (bad "copy2 run short" (s/decompress (block 700 run)) (e-short))
+            (bad "copy2 run trailing" (s/decompress (block 641 (cat run (bytes-byte 0)))) (e-trailing))
+            (bad "copy2 run tag truncated"
+                 (s/decompress (block 641 (sub run 0 (fx- (len run) 1))))
+                 (e-copy))
+            ;; Past a mebibyte at better than four to one, the decoder
+            ;; validates before it allocates, and it must still name the
+            ;; bad copy rather than the size.
+            (bad "high ratio bomb bad copy" (s/decompress big-bad) (e-copy))
+            (bad "high ratio bomb bad copy1" (s/decompress big-bad-c1) (e-copy))
+            (ok "high ratio valid" (s/decompress (rle 2097152)) (rep "A" 2097152))
+            (bad "high ratio cap below"
+                 (s/decompress-limit (rle 2097152) 2097151) (e-cap))))))
+
+;; The caller-buffer APIs, which report failure by returning an empty
+;; vector rather than an Err.
+(def- u8-cases () -> i64
+  (let* ((data (pattern 300))
+         (wire (block 364 (cat (lit data) (copy2 64 300))))
+         (want (grown data 300 64))
+         (pad (cat "PRE" wire "SUF"))
+         (e (fx+ 3 (len wire))))
+    (total
+      (list (holds "u8 exact"
+                   (let ((v (s/decompress-to-u8 pad 3 e 364)))
+                     (and (fx= (u8-vec-len v) 380) (equal (bytes-from-tvec v 0 364) want))))
+            (holds "u8 into caller buffer"
+                   (let (((v !u8-vec) (s/decompress-into-u8! pad 3 e 364 (u8-vec-make 380 165))))
+                     (and (fx= (u8-vec-len v) 380) (equal (bytes-from-tvec v 0 364) want))))
+            (holds "u8 cap above want"
+                   (let (((v !u8-vec) (s/decompress-to-u8-cap pad 3 e 364 400)))
+                     (and (fx= (u8-vec-len v) 416) (equal (bytes-from-tvec v 0 364) want))))
+            (holds "u8 empty block" (fx= (u8-vec-len (s/decompress-to-u8 (bytes-byte 0) 0 1 0)) 16))
+            (holds "u8 want above declared" (fx= (u8-vec-len (s/decompress-to-u8 pad 3 e 365)) 0))
+            (holds "u8 want below declared" (fx= (u8-vec-len (s/decompress-to-u8 pad 3 e 363)) 0))
+            (holds "u8 negative want" (fx= (u8-vec-len (s/decompress-to-u8 pad 3 e -1)) 0))
+            (holds "u8 bad extent" (fx= (u8-vec-len (s/decompress-to-u8 pad e 3 364)) 0))
+            (holds "u8 buffer one short"
+                   (fx= (u8-vec-len (s/decompress-into-u8! pad 3 e 364 (u8-vec-make 379 0))) 0))
+            (holds "u8 cap below want"
+                   (fx= (u8-vec-len (s/decompress-to-u8-cap pad 3 e 364 363)) 0))
+            (holds "u8 corrupt literal"
+                   (let ((w (block 300 (cat (lit "A") (rep (copy2 64 1) 4) (lit-ext 1 (pattern 61))))))
+                     (fx= (u8-vec-len (s/decompress-to-u8 w 0 (len w) 300)) 0)))
+            (holds "u8 corrupt copy"
+                   (let ((w (block 24 (cat (lit (pattern 16)) (copy2 8 17)))))
+                     (fx= (u8-vec-len (s/decompress-to-u8 w 0 (len w) 24)) 0)))
+            (holds "u8 trailing"
+                   (let ((w (cat wire (bytes-byte 0))))
+                     (fx= (u8-vec-len (s/decompress-to-u8 w 0 (len w) 364)) 0)))))))
+
+;; --- Framing ---
+
+;; Stream identifiers at the head and later, where a concatenated stream
+;; puts a second one.
+(def- sid-cases () -> i64
+  (let ((data (uncomp "hello")))
+    (total
+      (list (sweep 0 9 (lambda ((n i64)) -> i64
+                         (bad (cat "identifier prefix " (str n))
+                              (s/decompress-framed (sub (sid) 0 n)) (e-sid))) 0)
+            (sweep 0 9 (lambda ((i i64)) -> i64
+                         (bad (cat "identifier byte " (str i))
+                              (s/decompress-framed (cat (xor-at (sid) i 1) data)) (e-sid))) 0)
+            (ok "identifier alone" (s/decompress-framed (sid)) "")
+            (ok "identifier twice" (s/decompress-framed (cat (sid) (sid))) "")
+            (ok "concatenated streams"
+                (s/decompress-framed (cat (sid) data (sid) (uncomp " world"))) "hello world")
+            (bad "data before identifier" (s/decompress-framed data) (e-sid))
+            (bad "repeated identifier wrong magic"
+                 (s/decompress-framed (cat (sid) data (chunk 255 "sNaPpX"))) (e-sid))
+            (bad "repeated identifier lowercase"
+                 (s/decompress-framed (cat (sid) (chunk 255 "snappy"))) (e-sid))
+            (bad "repeated identifier short"
+                 (s/decompress-framed (cat (sid) (chunk 255 "sNaPp"))) (e-sid))
+            (bad "repeated identifier long"
+                 (s/decompress-framed (cat (sid) (chunk 255 "sNaPpYx"))) (e-sid))
+            (bad "repeated identifier empty"
+                 (s/decompress-framed (cat (sid) (chunk 255 ""))) (e-sid))))))
+
+;; Every chunk type the format reserves, plus headers and bodies that
+;; end early. Types below 128 are unskippable, and the rest skip.
+(def- chunk-cases () -> i64
+  (let ((data (uncomp "hello")))
+    (total
+      (list (sweep 1 3 (lambda ((n i64)) -> i64
+                         (bad (cat "chunk header have " (str n))
+                              (s/decompress-framed (cat (sid) (pattern n)))
+                              "snappy: truncated chunk header")) 0)
+            (sweep 2 127 (lambda ((t i64)) -> i64
+                           (bad (cat "chunk unskippable " (str t))
+                                (s/decompress-framed (cat (sid) (chunk t "")))
+                                "snappy: unsupported unskippable chunk")) 0)
+            (sweep 128 254 (lambda ((t i64)) -> i64
+                             (ok (cat "chunk skippable " (str t))
+                                 (s/decompress-framed (cat (sid) (chunk t "") data)) "hello")) 0)
+            (ok "skippable with body" (s/decompress-framed (cat (sid) (chunk 128 (pattern 300)) data)) "hello")
+            (ok "reserved skippable with body"
+                (s/decompress-framed (cat (sid) (chunk 253 (pattern 17)) data)) "hello")
+            (ok "padding zeros"
+                (s/decompress-framed (cat (sid) data (chunk 254 (rep (bytes-byte 0) 512)))) "hello")
+            (ok "padding between streams"
+                (s/decompress-framed (cat (sid) data (chunk 254 "padpad") (sid) (uncomp "!"))) "hello!")
+            (bad "skippable body truncated"
+                 (s/decompress-framed (cat (sid) (chunk-at 128 10 "abc"))) "snappy: truncated chunk body")
+            (bad "skippable body one byte short"
+                 (s/decompress-framed (cat (sid) (chunk-at 128 10 "123456789"))) "snappy: truncated chunk body")
+            (bad "padding body truncated"
+                 (s/decompress-framed (cat (sid) (chunk-at 254 10 "abc"))) "snappy: truncated chunk body")
+            ;; A body that ends early fails before the type is judged.
+            (bad "unskippable body truncated"
+                 (s/decompress-framed (cat (sid) (chunk-at 2 10 "abc"))) "snappy: truncated chunk body")
+            (bad "chunk length field max"
+                 (s/decompress-framed (cat (sid) (chunk-at 128 16777215 "")))
+                 "snappy: truncated chunk body")
+            (bad "truncated header after data"
+                 (s/decompress-framed (cat (sid) data "ab")) "snappy: truncated chunk header")
+            (bad "truncated body after data"
+                 (s/decompress-framed (cat (sid) data (chunk-at 1 100 "short")))
+                 "snappy: truncated chunk body")
+            (bad "unskippable after data"
+                 (s/decompress-framed (cat (sid) data (chunk 2 "")))
+                 "snappy: unsupported unskippable chunk")))))
+
+;; Compressed chunks: the raw errors a chunk passes through, the sizes
+;; pre-validation refuses before decoding, and checksum damage.
+(def- comp-cases () -> i64
+  (let* ((small (comp (block 5 (lit "hello")) "hello"))
+         (big-plain (rep "A" 65536))
+         (big (comp (rle 65536) big-plain)))
+    (total
+      (list (sweep 0 4 (lambda ((n i64)) -> i64
+                         (bad (cat "compressed chunk length " (str n))
+                              (s/decompress-framed (cat (sid) (chunk 0 (pattern n))))
+                              "snappy: truncated compressed chunk")) 0)
+            (sweep 0 3 (lambda ((i i64)) -> i64
+                         (bad (cat "compressed crc byte " (str i))
+                              (s/decompress-framed (xor-at (cat (sid) small) (fx+ 14 i) 1)) (e-crc))) 0)
+            (ok "compressed empty" (s/decompress-framed (cat (sid) (comp (bytes-byte 0) ""))) "")
+            (ok "compressed small" (s/decompress-framed (cat (sid) small)) "hello")
+            (ok "compressed 65536" (s/decompress-framed (cat (sid) big)) big-plain)
+            (ok "compressed cap exact" (s/decompress-framed-limit (cat (sid) big) 65536) big-plain)
+            (bad "compressed cap below" (s/decompress-framed-limit (cat (sid) big) 65535) (e-cap))
+            (bad "compressed empty bad crc"
+                 (s/decompress-framed (cat (sid) (chunk 0 (cat (bytes-u32 2726488793) (bytes-byte 0)))))
+                 (e-crc))
+            (bad "compressed payload bit flip"
+                 (let ((w (cat (sid) small)))
+                   (s/decompress-framed (xor-at w (fx- (len w) 1) 1))) (e-crc))
+            (bad "compressed varint truncated"
+                 (s/decompress-framed (cat (sid) (chunk 0 (cat (bytes-u32 0) (bytes-byte 128))))) (e-size))
+            (bad "compressed varint six bytes"
+                 (s/decompress-framed (cat (sid) (comp (bs (list 128 128 128 128 128 0)) ""))) (e-size))
+            (bad "compressed varint overflow"
+                 (s/decompress-framed (cat (sid) (comp (bs (list 128 128 128 128 16)) ""))) (e-size))
+            (bad "compressed chunk 65537"
+                 (s/decompress-framed (cat (sid) (comp (uvar 65537) "")))
+                 "snappy: chunk exceeds 65536 bytes")
+            (bad "compressed chunk at string ceiling"
+                 (s/decompress-framed (cat (sid) (comp (uvar 67108864) "")))
+                 "snappy: chunk exceeds 65536 bytes")
+            (bad "compressed zero trailing"
+                 (s/decompress-framed (cat (sid) (comp (bs (list 0 0)) ""))) (e-trailing))
+            (bad "compressed impossible"
+                 (s/decompress-framed (cat (sid) (comp (block 1000 (lit "a")) ""))) (e-impossible))
+            (bad "compressed inner literal"
+                 (s/decompress-framed (cat (sid) (comp (block 20 (bytes-byte 240)) ""))) (e-lit))
+            (bad "compressed inner copy"
+                 (s/decompress-framed (cat (sid) (comp (block 10 (cat (lit "a") (copy2 9 0))) "")))
+                 (e-copy))
+            (bad "compressed inner short"
+                 (s/decompress-framed (cat (sid) (comp (block 6 (lit "hello")) ""))) (e-short))
+            (bad "compressed inner trailing"
+                 (s/decompress-framed (cat (sid) (comp (block 5 (cat (lit "hello") (bytes-byte 0))) "")))
+                 (e-trailing))))))
+
+;; Uncompressed chunks, whose payload length is the whole story apart
+;; from the checksum.
+(def- uncomp-cases () -> i64
+  (let* ((small (uncomp "hello")) (big-plain (pattern 65536)))
+    (total
+      (list (sweep 0 3 (lambda ((n i64)) -> i64
+                         (bad (cat "uncompressed chunk length " (str n))
+                              (s/decompress-framed (cat (sid) (chunk 1 (pattern n))))
+                              "snappy: truncated uncompressed chunk")) 0)
+            (sweep 0 3 (lambda ((i i64)) -> i64
+                         (bad (cat "uncompressed crc byte " (str i))
+                              (s/decompress-framed (xor-at (cat (sid) small) (fx+ 14 i) 128)) (e-crc))) 0)
+            (ok "uncompressed empty" (s/decompress-framed (cat (sid) (uncomp ""))) "")
+            (ok "uncompressed one" (s/decompress-framed (cat (sid) (uncomp "x"))) "x")
+            (ok "uncompressed small" (s/decompress-framed (cat (sid) small)) "hello")
+            (ok "uncompressed 65536" (s/decompress-framed (cat (sid) (uncomp big-plain))) big-plain)
+            ;; The checksum is right, so only the chunk ceiling can fail it.
+            (bad "uncompressed 65537"
+                 (s/decompress-framed (cat (sid) (uncomp (pattern 65537))))
+                 "snappy: chunk exceeds 65536 bytes")
+            (bad "uncompressed empty bad crc"
+                 (s/decompress-framed (cat (sid) (chunk 1 (bytes-u32 2726488793)))) (e-crc))
+            (bad "uncompressed crc unmasked"
+                 (s/decompress-framed
+                   (cat (sid) (chunk 1 (cat (bytes-u32 (crc32c-str 0 "hello" 0 5)) "hello")))) (e-crc))
+            (bad "uncompressed payload bit flip"
+                 (let ((w (cat (sid) small)))
+                   (s/decompress-framed (xor-at w (fx- (len w) 1) 1))) (e-crc))
+            (ok "uncompressed cap exact" (s/decompress-framed-limit (cat (sid) small) 5) "hello")
+            (bad "uncompressed cap below" (s/decompress-framed-limit (cat (sid) small) 4) (e-cap))))))
+
+;; Whole-stream limits: totals across chunks, floods of empty and
+;; skippable chunks, and the parallel decoder on the same bytes.
+(def- stream-cases () -> i64
+  (let* ((big-plain (rep "A" 65536))
+         (big (comp (rle 65536) big-plain))
+         (two (cat (sid) big big))
+         (emp (uncomp ""))
+         (emp-bad (chunk 1 (bytes-u32 2726488793))))
+    (total
+      (list (ok "two chunks cap exact"
+                (s/decompress-framed-limit two 131072) (rep "A" 131072))
+            (bad "two chunks cap below" (s/decompress-framed-limit two 131071) (e-cap))
+            (bad "four chunk bomb cap"
+                 (s/decompress-framed-limit (cat (sid) (rep big 4)) 100000) (e-cap))
+            ;; 1025 full chunks declare one chunk past the string ceiling,
+            ;; and pre-validation has to refuse the total before decoding.
+            (bad "stream past string ceiling"
+                 (s/decompress-framed (cat (sid) (rep big 1025))) (e-string))
+            (bad "compressed body truncated"
+                 (s/decompress-framed (cat (sid) (chunk-at 0 100 (pattern 20))))
+                 "snappy: truncated chunk body")
+            (ok "empty flood at cap zero"
+                (s/decompress-framed-limit
+                  (cat (sid) (rep emp 4000) (rep (comp (bytes-byte 0) "") 4000)) 0) "")
+            (bad "bad empty inside flood"
+                 (s/decompress-framed-limit (cat (sid) (rep emp 100) emp-bad (rep emp 100)) 0) (e-crc))
+            (ok "skippable flood"
+                (s/decompress-framed (cat (sid) (rep (chunk 128 "") 4000) (uncomp "x"))) "x")
+            (ok "many small chunks"
+                (s/decompress-framed (cat (sid) (rep (uncomp "abc") 600))) (rep "abc" 600))
+            (ok "mixed stream"
+                (s/decompress-framed
+                  (cat (sid) big (chunk 254 "pad") (uncomp "tail") (sid) (uncomp "!")))
+                (cat big-plain "tail!"))
+            (bad "framed negative cap" (s/decompress-framed-limit (sid) -1) (e-cap))
+            (bad "framed cap zero with data"
+                 (s/decompress-framed-limit (cat (sid) (uncomp "x")) 0) (e-cap))
+            (ok "parallel two chunks" (s/decompress-framed-par two 4) (rep "A" 131072))
+            (ok "parallel one thread" (s/decompress-framed-par two 1) (rep "A" 131072))
+            (bad "parallel crc mismatch"
+                 (s/decompress-framed-par (cat (sid) big emp-bad) 4) (e-crc))
+            (bad "parallel unskippable"
+                 (s/decompress-framed-par (cat (sid) big (chunk 2 "")) 4)
+                 "snappy: unsupported unskippable chunk")
+            (bad "parallel cap below" (s/decompress-framed-limit-par two 131071 4) (e-cap))
+            (bad "parallel threads zero"
+                 (s/decompress-framed-par two 0) "snappy: threads out of allowed range")
+            (bad "parallel threads past max"
+                 (s/decompress-framed-par two 257) "snappy: threads out of allowed range")
+            (bad "parallel negative cap" (s/decompress-framed-limit-par two -1 4) (e-cap))))))
+
+;; Entry point. The exact count matters, because a group that quietly
+;; stopped contributing cases would otherwise still print a pass.
+(def main () -> str
+  (let ((n (total (list (varint-cases) (literal-cases) (copy-length-cases)
+                         (copy-offset-cases) (copy-large-cases) (copy-run-cases)
+                         (u8-cases) (sid-cases) (chunk-cases) (comp-cases)
+                         (uncomp-cases) (stream-cases)))))
+    (if (fx= n 759) (cat "SNAPPY_MALFORMED_MATRIX_OK " (str n) " cases ALL_TESTS_PASSED")
+      (error (cat "snappy malformed matrix ran " (str n) " cases, want 759")))))

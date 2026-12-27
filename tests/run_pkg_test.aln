@@ -4820,12 +4820,17 @@
       (rat run-pure-a64 "thrift_compact_w8d" "tests/stdlib/codec/thrift_compact_w8d_test.aln")
       (rat run-pure-wasm32-compact "thrift_compact_w8d" "tests/stdlib/codec/thrift_compact_w8d_test.aln")))
     ;; Section snappy: zero-caps compile check of snappy, its suite (fixtures read with fs-ro) in every mode and
-    ;; on AArch64, pure Wave-7W regression suite (native + Wasm32 compact no-tail-call), and snappy_checked.
+    ;; on AArch64, pure Wave-7W regression suite (native + Wasm32 compact no-tail-call), the raw and framed
+    ;; malformed-input boundary matrix, and snappy_checked.
     (sec "snappy" '((rat run-pdf-compiles ("compress.snappy"))
       (ra run-modes "snappy --strict-types --caps fs-ro" "tests/stdlib/codec/snappy_test.aln" ("--strict-types" "--caps" "fs-ro") "ALL_TESTS_PASSED" all)
       (ra run-modes "snappy_w7w --strict-types --caps none" "tests/stdlib/codec/snappy_w7w_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-wasm32-compact "snappy_w7w" "tests/stdlib/codec/snappy_w7w_test.aln")
       (rat run-caps-a64 "snappy" "tests/stdlib/codec/snappy_test.aln" "fs-ro")
+      (r run-line-check "snappy malformed raw and framed boundary matrix"
+        ((repo "build/alien-run") "--lib-dir" "lib"
+          "tests/stdlib/codec/compression/run_snappy_malformed_matrix.aln" alien (tmp "snappy_malformed"))
+        nil "SNAPPY_MALFORMED_RUNNER_OK")
       (rat run-pure-a64 "snappy_w7w" "tests/stdlib/codec/snappy_w7w_test.aln") (rat run-named-checked-codec "snappy_checked")))
     (only "snappy_checked" '((rat run-named-checked-codec "snappy_checked")))
     ;; Section parquet: zero-caps compile checks, the fixture/API suite in every mode and on AArch64, the native scale and
