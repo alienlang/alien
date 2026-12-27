@@ -409,6 +409,33 @@
            (c (fxand (fxxor b0 (fxshl b0 5)) 2147483647)))
       (prng-bytes (fx- n 1) c (strbuf-push-byte! sb (fxand c 255))))))
 
+;; Pins the parallel Bzip2 encoder where its boundary scan and joins are easiest to get wrong: a run split by the
+;; level 1 block limit, a short pattern whose blocks the block limit alone decides, and a large incompressible
+;; input at its exact output length and one byte short of it. The last input stays past 262,144 bytes, so the
+;; parallel path really runs instead of delegating to the sequential encoder.
+(def- check-bzip2-par-boundaries () -> bool
+  (let* ((dlim (lim/default-limits))
+         ;; 210 KiB of literals with "ZZZ" on bytes 99,999..100,001, so the 100,000-byte level 1 limit cuts inside it.
+         (zzz (cat (b/repeat-pattern "abcdefgh" 99999) "ZZZ" (b/repeat-pattern "abcdefgh" 115038)))
+         (seq-zzz (bz/bzip2-encode-opts zzz 1 dlim))
+         ;; "ABCCCCDE" 500 times under a 1,000-byte block limit, the smallest limit the parallel path accepts.
+         (small (b/repeat-pattern "ABCCCCDE" 4000))
+         (slim (lim/make-codeclimits 67108864 67108864 1000))
+         (seq-small (bz/bzip2-encode-opts small 9 slim))
+         (rand (prng-bytes 358400 2463534242 (strbuf-new 358400)))
+         (seq-rand (bz/bzip2-encode-opts rand 1 dlim))
+         (exact (match seq-rand ((res/Ok wire) (len wire)) ((res/Err _) 0))))
+    (and (fx= (len zzz) 215040)
+         (equal (sub zzz 99999 100002) "ZZZ")
+         (fx> exact 262144)
+         (equal (bz/bzip2-encode-opts-par zzz 1 dlim 4) seq-zzz)
+         (roundtrip 0 seq-zzz zzz)
+         (equal (bz/bzip2-encode-opts-par small 9 slim 4) seq-small)
+         (roundtrip 0 seq-small small)
+         (equal (bz/bzip2-encode-opts-par rand 1 (lim/make-codeclimits exact 67108864 67108864) 4) seq-rand)
+         (equal (bz/bzip2-encode-opts-par rand 1 (lim/make-codeclimits (fx- exact 1) 67108864 67108864) 4)
+                (res/Err "bzip2: output exceeds limit")))))
+
 ;; Forward Delta prefilter (distance dist in 1..256) so XZ Delta+LZMA2 blocks verify unfilter for dist=1 and dist>1.
 (def- delta-fwd ((s str) (i i64) (dist i64) (sb !strbuf)) -> str
   (if (fx>= i (len s)) (strbuf-to-str sb)
@@ -894,6 +921,7 @@
            (check-bzip2-par)
            (check-bzip2-par-mutants)
            (check-bzip2-par-r3)
+           (check-bzip2-par-boundaries)
            (check-xz-par)
            (check-xz-par-mutants)
            (check-xz-par-r3)
