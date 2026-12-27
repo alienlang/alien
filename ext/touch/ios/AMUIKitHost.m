@@ -1251,6 +1251,8 @@ static int reloadTail(AMUIKitViewController *vc, int rc) {
   if (rc == AM_OK) {
     [vc clearDevErrorHud];
     [vc dispatchCommittedEffects];
+  } else if (rc != AM_ERR_THREAD) {
+    [vc showDevErrorHud:[NSString stringWithFormat:@"reload failed (rc=%d)", rc]];
   }
   return rc;
 }

@@ -226,10 +226,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and `--debug-rt-root /al --debug-rt /al/` now writes `/al/`.
   This concerns the `--debug-*` flags of the compiler driver; the packaged Windows compiler still refuses `-g`. See the
   [rules for Windows paths](debug-info.md#7-paths--reproducible-builds---debug-prefix-map).
-- AlienTouch now fails each allocation of a turn once, in every arena and buffer, on the bytecode VM and on C11 AOT, and
-  checks the error, the committed bytes and that the retried turn gives the same patch. All C code that borrows free
-  arena space asks one checked helper for room, so the node constructor no longer writes into an arena that reports more
-  used than it has, and a tape recording can start after a turn that spent its whole work budget.
+- AlienTouch now tests selected turns with too little memory. A sweep of each arena and buffer finds the sizes where a
+  different allocation is the first to fail, on the bytecode VM and on C11 AOT, and checks the error, the committed bytes
+  and that the retried turn gives the same patch. Failures that a whole turn hides are tested on their own. All C code
+  that borrows free arena space asks one checked helper for room, so the node constructor no longer writes into an arena
+  that reports more used than it has, and a tape recording can start after a turn that spent its whole work budget.
+- An AlienTouch hot reload that migrates the app's state no longer resets it when the migration runs out of memory, work
+  or nesting levels. It returns the error with an empty report and keeps the running code and state, as any other failed
+  reload does, and UIKit shows the error on screen. `AM_RELOAD_FLAG_FORCE_RESET` still starts the state over, and so does
+  a plain differential reload (`am_app_hot_reload_diff`) to another schema whose code has no `migrate()`.
 - **AlienDB Mobile engine-level code no longer drops sync, search or vector state:** a checkpoint by an Alien program that
   imports `db_mobile.engine` directly used to lose the sync group, row versions, delete markers and index entries, so
   deleted rows could come back from other devices. It now fails with `EngProfileRequired` (status `115`, "unsupported

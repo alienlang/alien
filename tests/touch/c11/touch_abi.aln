@@ -23,7 +23,7 @@
     '(("AmArena" all 32
        ("base" 0 (* u8)) ("cap" 8 size) ("used" 16 size) ("arena_id" 24 u8))
       ("AmApp" nil 197936
-       ("magic" 0 u32) ("host_policy_mask" 4 u32) ("busy" 16 u32) ("owns_slab" 20 bool) ("gc_runs" 40 u32)
+       ("magic" 0 u32) ("host_policy_mask" 4 u32) ("owner_tid" 8 size) ("busy" 16 u32) ("owns_slab" 20 bool) ("gc_runs" 40 u32)
        ("gc_compactions" 44 u32) ("cfg.tree_snapshot_bytes" 72 u32) ("cfg.patch_buf_bytes" 64 u32)
        ("cfg.mcache_max_entries" 84 u32) ("cfg.bc_max_strs" 104 u32) ("cfg.code_str_arena_bytes" 108 u32)
        ("slab_bytes" 120 size) ("frame" 128 "AmArena") ("frame.cap" 136 size) ("frame.used" 144 size)
