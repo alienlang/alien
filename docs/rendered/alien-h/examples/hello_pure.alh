@@ -17,14 +17,11 @@ module adt.core {
   /// Optional value ADT representing either absence (`None`) or a present payload (`Some`).
   enum option<a> { none(), some(val: a) }
 
-
   /// Fallible outcome ADT representing either a success value (`Ok`) or an error message (`Err`).
   enum result<ok, err> { ok(val: ok), err(msg: err) }
 
-
   /// Generic single-field immutable wrapper struct.
   struct box<a> { val: a }
-
 
   /// Extracts a positive Some payload or falls back to preserve the >= 0 refinement postcondition.
   pub fn unwrap_or(
@@ -37,7 +34,6 @@ module adt.core {
       some(_) => fallback,
     }
   }
-
 
   /// Demonstrates nested Option/Result pattern matching with :when guards and a non-negative refinement.
   pub fn score_result(
