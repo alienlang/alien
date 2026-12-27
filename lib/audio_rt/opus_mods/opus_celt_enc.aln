@@ -797,7 +797,7 @@
                             (values (make-celtencstate ch new-pm new-im obe3 (fx+ (celtencstate-frame-count st) 1) tbl)
                                     e13))))))))))))))
 
-  ;; Encode one standalone CELT frame (`start = 0`), returning `(values frame-bytes new-state)`. Fails closed with empty bytes on invalid `lm`, `nb-bytes`, `end`, or short `pcm`.
+  ;; Encode a standalone CELT frame (`start = 0`). On invalid input or overflow, return empty bytes and the input state.
   (def celt-encode-frame ((st CeltEncState) (pcm f64-vec) (lm i64) (nb-bytes i64) (end i64))
     -> (values str CeltEncState)
     (if (or (not (valid-celt-enc-state? st))
@@ -806,5 +806,5 @@
       (values "" st)
       (let ((enc0 (rc/ec-enc-init nb-bytes)))
         (bind (st1 enc1) (celt-encode-with-ec st pcm lm nb-bytes 0 end enc0)
-          (bind (bytes _ef) (rc/ec-enc-done enc1)
-            (values bytes st1)))))))
+          (bind (bytes ef) (rc/ec-enc-done enc1)
+            (if (rc/ecenc-error ef) (values "" st) (values bytes st1))))))))

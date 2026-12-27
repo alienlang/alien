@@ -78,17 +78,19 @@
               (nb-bytes (cond ((fx< raw-b 8) 8) ((fx> raw-b 1275) 1275) (t raw-b)))
               (toc-byte (fxor (fxshl (fx+ 28 lm) 3) (if (fx= ch 2) 4 0))))
          (bind (frame enc1) (cenc/celt-encode-frame enc in-f64 lm nb-bytes 21)
-           (let* ((flen (len frame))
-                  (pkt (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new (fx+ flen 1)) toc-byte) frame)))
-                  (d0 (rc/ec-dec-init-slice pkt 1 flen)))
-             (bind (out-f64 dec1 _d1) (cdec/celt-decode-frame dec d0 flen lm 0 21 ch nil)
-               (if (fx< (f64-vec-len out-f64) nsam)
-                 -5
-                 (let ((out-bytes (f64->i16-bytes-loop out-f64 0 nsam (strbuf-new nbytes))))
-                   (progn
-                     (ffi-write-bytes out-ptr nbytes out-bytes)
-                     (ffi-state-set (vec enc1 dec1 ch br))
-                     (len pkt))))))))))))
+           (let ((flen (len frame)))
+             (if (fx= flen 0)
+               -5
+               (let* ((pkt (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-new (fx+ flen 1)) toc-byte) frame)))
+                      (d0 (rc/ec-dec-init-slice pkt 1 flen)))
+                 (bind (out-f64 dec1 _d1) (cdec/celt-decode-frame dec d0 flen lm 0 21 ch nil)
+                   (if (fx< (f64-vec-len out-f64) nsam)
+                     -5
+                     (let ((out-bytes (f64->i16-bytes-loop out-f64 0 nsam (strbuf-new nbytes))))
+                       (progn
+                         (ffi-write-bytes out-ptr nbytes out-bytes)
+                         (ffi-state-set (vec enc1 dec1 ch br))
+                         (len pkt))))))))))))))
 
 (export-c "opus_audition_init" opus-audition-init ((channels i64) (bitrate-bps i64)) -> i64)
 (export-c "opus_audition_frame" opus-audition-frame ((in-ptr c-ptr) (out-ptr c-ptr) (frame-samples i64)) -> i64)
