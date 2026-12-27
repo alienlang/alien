@@ -5500,7 +5500,11 @@
     (sec "pgwire_checked" '((rat run-checked-codec "pgwire_checked" "tests/stdlib/checked/pgwire_checked_test.aln" "PGWIRE_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section rtp_rtcp_checked: checked RFC 3550/8285/5761 RTP + RTCP codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "rtp_rtcp_checked" '((rat run-checked-codec "rtp_rtcp_checked" "tests/stdlib/checked/rtp_rtcp_checked_test.aln" "RTP_RTCP_CHECKED_OK ALL_TESTS_PASSED")))
-    (sec "brotli_checked" '((rat run-checked-codec "brotli_checked" "tests/stdlib/checked/brotli_checked_test.aln" "BROTLI_CHECKED_OK ALL_TESTS_PASSED")))
+    (sec (list "brotli" "brotli_checked") '((rat run-checked-codec "brotli_checked" "tests/stdlib/checked/brotli_checked_test.aln" "BROTLI_CHECKED_OK ALL_TESTS_PASSED")
+      (r run-line-check "brotli malformed-input, transform, and reference matrix"
+        ((repo "build/alien-run") "--lib-dir" "lib"
+          "tests/stdlib/codec/compression/run_brotli_malformed_matrix.aln" alien (tmp "."))
+        nil "BROTLI_MALFORMED_MATRIX_CI_OK")))
     ;; Section tiff_checked: checked TIFF 6.0 & EXIF IFD cycle-free hardened codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/stdlib/checked/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "mqtt_checked" '((rat run-checked-codec "mqtt_checked" "tests/stdlib/checked/mqtt_checked_test.aln" "MQTT_CHECKED_OK ALL_TESTS_PASSED")))
@@ -6027,7 +6031,7 @@
     "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "jpeg_checked" "peg"
+    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "stack_depth" "os_svc" "os_ui"))

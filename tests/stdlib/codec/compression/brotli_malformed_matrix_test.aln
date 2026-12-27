@@ -1,0 +1,701 @@
+;;; RFC 7932 Brotli hostile-input, dictionary-transform, and parity matrix.
+;;;
+;;; The neighboring suites own different ground, so this file keeps to the
+;;; decoder's wire format. tests/web/pure/w8_brotli_pure_test.aln covers
+;;; reference-encoded prose, work and auxiliary budgets, and web wiring,
+;;; while tests/stdlib/checked/brotli_checked_test.aln covers the
+;;; prefix-only checked validator and its uncompressed encoder. Here a
+;;; small bit writer builds each feature in isolation, which lets a valid
+;;; control and its malformed neighbor differ by one field rather than by
+;;; whatever a reference encoder happened to emit.
+;;;
+;;; One registry drives everything. The valid half pins empty, metadata,
+;;; uncompressed, and multi-meta-block streams, every simple prefix-code
+;;; arity, complex codes, all four literal context modes, static
+;;; dictionary words and transforms, and the distance ring across
+;;; meta-blocks. The hostile half pins exact BrotliCorrupt reasons where
+;;; the decoder diagnoses a fault, and each valid stream also has to
+;;; decode at its exact output cap, fail with BrotliOutputLimit one byte
+;;; below that cap, and report BrotliTrailing with a byte appended.
+;;; Proper prefixes of representative streams must never decode.
+;;;
+;;; A simple prefix code can't carry an illegal symbol count on the wire,
+;;; since its two-bit field stores one to four symbols by construction.
+;;; The illegal forms are therefore a repeated symbol, which leaves fewer
+;;; distinct symbols than declared, and a symbol outside its alphabet.
+;;; Likewise, a distance past the window and decoded history isn't an
+;;; error by itself in Brotli: the decoder reads it as a static dictionary
+;;; reference, so the hostile cases make that reference invalid instead.
+;;;
+;;; oracle-streams-hex exports the same registry the tests consume, with
+;;; each valid stream's output length and SHA-256, so a runner can feed
+;;; every stream to the reference brotli -dc without a second copy of
+;;; the fixtures.
+;;; Runs with --strict-types --caps none.
+(import result :as res)
+(import brotli :as br)
+
+;; One registry row: kind 0 expects exact output, kind 1 an exact
+;; BrotliCorrupt reason, and kind 2 BrotliTrailing.
+(struct MCase (name str) (wire str) (want str) (kind i64))
+
+;; Fail immediately with the case name on an assertion failure.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Repeat a string into an affine buffer.
+(def- rep-loop ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-loop s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Build k concatenated copies of s.
+(def- rep-str ((s str) (k i64)) -> str (rep-loop s k (strbuf-new (fx* (len s) k))))
+
+;; LSB-first bit writer. bb holds bits not yet flushed into bytes, which
+;; accumulates finished bytes in reverse.
+(struct Bw (bb i64) (bc i64) (bytes (list i64)))
+
+;; The empty bit writer.
+(def- bw-new () -> Bw (make-bw 0 0 nil))
+
+;; Move whole bytes out of the bit buffer.
+(def- bw-flush ((bb i64) (bc i64) (acc (list i64))) -> Bw
+  (if (fx< bc 8)
+    (make-bw bb bc acc)
+    (bw-flush (fxshr bb 8) (fx- bc 8) (cons (fxand bb 255) acc))))
+
+;; Write the low n bits of val, least significant first. A zero width
+;; writes nothing, which keeps one-symbol codes and extra fields uniform.
+(def- bw-put ((w Bw) (val i64) (n i64)) -> Bw
+  (let* ((mask (fx- (fxshl 1 n) 1))
+         (bb (fxor (bw-bb w) (fxshl (fxand val mask) (bw-bc w)))))
+    (bw-flush bb (fx+ (bw-bc w) n) (bw-bytes w))))
+
+;; Write a list of (value, width) fields in order.
+(def- bw-puts ((w Bw) (fields (list (pair i64 i64)))) -> Bw
+  (if (null fields) w
+    (bw-puts (bw-put w (car (car fields)) (cdr (car fields))) (cdr fields))))
+
+;; Write one field k times, for zero runs in code lengths and maps.
+(def- bw-rep ((w Bw) (val i64) (n i64) (k i64)) -> Bw
+  (if (fx<= k 0) w (bw-rep (bw-put w val n) val n (fx- k 1))))
+
+;; Pad with zero bits to the next byte boundary.
+(def- bw-align ((w Bw)) -> Bw
+  (if (fx= (bw-bc w) 0) w (bw-put w 0 (fx- 8 (bw-bc w)))))
+
+;; Copy bytes from s starting at i, assuming the writer is aligned.
+(def- bw-raw-loop ((w Bw) (s str) (i i64)) -> Bw
+  (if (fx>= i (len s)) w (bw-raw-loop (bw-put w (byte s i) 8) s (fx+ i 1))))
+
+;; Write s as whole bytes.
+(def- bw-raw ((w Bw) (s str)) -> Bw (bw-raw-loop w s 0))
+
+;; Drain a byte list into a buffer.
+(def- bw-bytes-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (bw-bytes-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Finish a stream with zero padding in the last byte.
+(def- bw-finish ((w Bw)) -> str
+  (let ((xs (reverse (bw-bytes (bw-align w)))))
+    (bw-bytes-loop xs (strbuf-new (len xs)))))
+
+;; Write an RFC 7932 variable-length count from 1 to 256, the encoding
+;; behind NBLTYPES and NTREES.
+(def- bw-varu8 ((w Bw) (n i64)) -> Bw
+  (cond
+    ((fx= n 1) (bw-put w 0 1))
+    ((fx= n 2) (bw-puts w (list (cons 1 1) (cons 0 3))))
+    (t (let ((k (fx- (fx- 64 (i64-clz (fx- n 1))) 1)))
+         (bw-puts w (list (cons 1 1) (cons k 3) (cons (fx- (fx- n 1) (fxshl 1 k)) k)))))))
+
+;; Write a meta-block header with a four-nibble MLEN. Only a non-last
+;; block carries ISUNCOMPRESSED, and only a last block carries ISLASTEMPTY.
+(def- bw-meta ((w Bw) (last bool) (mlen i64) (unc bool)) -> Bw
+  (let* ((w1 (if last (bw-puts w (list (cons 1 1) (cons 0 1))) (bw-put w 0 1)))
+         (w2 (bw-puts w1 (list (cons 0 2) (cons (fx- mlen 1) 16)))))
+    (if last w2 (bw-put w2 (if unc 1 0) 1))))
+
+;; Write a compressed header with one block type per category and no
+;; distance postfix or direct distances, stopping after NTREESL so the
+;; caller can insert a literal context map when it asked for several trees.
+(def- bw-comp ((w Bw) (last bool) (mlen i64) (cmode i64) (ntrees-l i64)) -> Bw
+  (let* ((w1 (bw-meta w last mlen nil))
+         (w2 (bw-varu8 (bw-varu8 (bw-varu8 w1 1) 1) 1))
+         (w3 (bw-puts w2 (list (cons 0 2) (cons 0 4) (cons cmode 2)))))
+    (bw-varu8 w3 ntrees-l)))
+
+;; Start a stream with WBITS 16, the single zero bit.
+(def- bw-start () -> Bw (bw-put (bw-new) 0 1))
+
+;; Header for a last compressed block with one literal and one distance tree.
+(def- bw-head ((mlen i64)) -> Bw (bw-varu8 (bw-comp (bw-start) t mlen 0 1) 1))
+
+;; Write simple-code symbols at the alphabet's width.
+(def- bw-syms ((w Bw) (syms (list i64)) (albits i64)) -> Bw
+  (if (null syms) w (bw-syms (bw-put w (car syms) albits) (cdr syms) albits)))
+
+;; Write a simple prefix code. The tree-shape bit appears only with four
+;; symbols, and the builders pass duplicates through on purpose.
+(def- bw-simple ((w Bw) (syms (list i64)) (albits i64) (tsel i64)) -> Bw
+  (let* ((w1 (bw-puts w (list (cons 1 2) (cons (fx- (len syms) 1) 2))))
+         (w2 (bw-syms w1 syms albits)))
+    (if (fx= (len syms) 4) (bw-put w2 tsel 1) w2)))
+
+;; Write a one-symbol simple prefix code, whose symbols cost no bits.
+(def- bw-simple1 ((w Bw) (sym i64) (albits i64)) -> Bw (bw-simple w (list sym) albits 0))
+
+;; RFC 7932 copy-length bases for codes 0 to 23.
+(def- cpy-bases () -> (vec i64)
+  #(2 3 4 5 6 7 8 9 10 12 14 18 22 30 38 54 70 102 134 198 326 582 1094 2118))
+
+;; Extra bits for each copy-length code.
+(def- cpy-extras () -> (vec i64) #(0 0 0 0 0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 7 8 9 10 24))
+
+;; Advance to the last copy-length code whose base fits cpy.
+(def- cpy-code-loop ((cpy i64) (i i64)) -> i64
+  (if (or (fx= i 23) (fx> (at (cpy-bases) (fx+ i 1)) cpy)) i (cpy-code-loop cpy (fx+ i 1))))
+
+;; Pack an insert-and-copy command for inserts up to five, which need no
+;; extra bits: symbol, then copy extra width and value above it.
+(def- cmd-pack ((ins i64) (cpy i64)) -> i64
+  (let* ((cc (cpy-code-loop cpy 0))
+         (sym (fxor (fxshl (at #(2 3 6) (fxshr cc 3)) 6)
+                    (fxor (fxshl ins 3) (fxand cc 7)))))
+    (fxor sym (fxor (fxshl (at (cpy-extras) cc) 10)
+                    (fxshl (fx- cpy (at (cpy-bases) cc)) 15)))))
+
+;; The command symbol for an insert and a copy.
+(def- cmd-sym ((ins i64) (cpy i64)) -> i64 (fxand (cmd-pack ins cpy) 1023))
+
+;; Write a command's copy-length extra bits after its symbol. The insert
+;; side stays empty because every fixture inserts at most five bytes.
+(def- bw-cmd-extra ((w Bw) (ins i64) (cpy i64)) -> Bw
+  (let ((p (cmd-pack ins cpy)))
+    (bw-put w (fxshr p 15) (fxand (fxshr p 10) 31))))
+
+;; Pack an explicit distance with no postfix and no direct range as its
+;; code, extra width, and extra value.
+(def- dist-pack ((d i64)) -> i64
+  (let* ((dp3 (fx+ d 3))
+         (nb (fx- (fx- 64 (i64-clz dp3)) 2))
+         (bit (fxand (fxshr dp3 nb) 1))
+         (code (fx+ 16 (fxor (fxshl (fx- nb 1) 1) bit))))
+    (fxor code (fxor (fxshl nb 8) (fxshl (fx- dp3 (fxshl (fx+ 2 bit) nb)) 16)))))
+
+;; Write a packed distance's extra bits.
+(def- bw-dist-extra ((w Bw) (p i64)) -> Bw (bw-put w (fxshr p 16) (fxand (fxshr p 8) 255)))
+
+;; Finish the trees of a literal-only block, then the caller writes literals.
+(def- bw-lit-tail ((w Bw) (ins i64)) -> Bw
+  (bw-simple1 (bw-simple1 w (cmd-sym ins 2) 10) 0 6))
+
+;; An uncompressed meta-block followed by the empty last block.
+(def- uncomp-stream () -> str
+  (let* ((w1 (bw-raw (bw-align (bw-meta (bw-start) nil 5 t)) "Hello"))
+         (w2 (bw-puts w1 (list (cons 1 1) (cons 1 1)))))
+    (bw-finish w2)))
+
+;; Write a metadata meta-block around pay.
+(def- bw-metadata ((w Bw) (last bool) (pay str)) -> Bw
+  (let* ((w1 (if last (bw-puts w (list (cons 1 1) (cons 0 1))) (bw-put w 0 1)))
+         (w2 (bw-puts w1 (list (cons 3 2) (cons 0 1) (cons 1 2) (cons (fx- (len pay) 1) 8)))))
+    (bw-raw (bw-align w2) pay)))
+
+;; Metadata alone, which produces no output.
+(def- metadata-stream () -> str
+  (bw-finish (bw-puts (bw-metadata (bw-start) nil "XYZ") (list (cons 1 1) (cons 1 1)))))
+
+;; Plain bytes and then a last metadata block, since Section 10 lets a
+;; metadata block end the stream instead of the empty last block.
+(def- final-metadata-stream () -> str
+  (let ((w1 (bw-raw (bw-align (bw-meta (bw-start) nil 4 t)) "ABCD")))
+    (bw-finish (bw-metadata w1 t "XYZ"))))
+
+;; Write code-length-code lengths in RFC order. The fixed prefix code for
+;; these values gives length 0 two zero bits, 2 three set bits, 1 four
+;; bits of 0111, and so on, with the least significant bit first here.
+(def- bw-cl-loop ((w Bw) (vals (list i64))) -> Bw
+  (if (null vals) w
+    (let ((v (car vals)))
+      (bw-cl-loop
+        (cond ((fx= v 0) (bw-put w 0 2)) ((fx= v 1) (bw-put w 7 4))
+              ((fx= v 2) (bw-put w 3 3)) ((fx= v 3) (bw-put w 2 2))
+              ((fx= v 4) (bw-put w 1 2)) (t (bw-put w 15 4)))
+        (cdr vals)))))
+
+;; Write a complex code's skip count and its code-length-code lengths.
+(def- bw-cl ((w Bw) (vals (list i64))) -> Bw (bw-cl-loop (bw-put w 0 2) vals))
+
+;; A complex literal code that uses both repeat symbols. Code 17 skips ten
+;; lengths, plain zeros cover 55 more, one length of 2 lands on A, and code
+;; 16 repeats it over B to D, so all four letters get two-bit codes.
+(def- complex-stream () -> str
+  (let* ((w1 (bw-cl (bw-head 5) (list 0 2 0 0 2 0 2 0 2)))
+         (w2 (bw-rep (bw-puts w1 (list (cons 3 2) (cons 7 3))) 0 2 55))
+         (w3 (bw-puts w2 (list (cons 2 2) (cons 1 2) (cons 0 2))))
+         (w4 (bw-lit-tail w3 5)))
+    (bw-finish (bw-puts w4 (list (cons 3 2) (cons 0 2) (cons 1 2) (cons 2 2) (cons 3 2))))))
+
+;; A complex code whose code-length code holds one symbol, which Section
+;; 3.5 allows to leave Kraft space unfilled. Symbols 0 to 3 each take a
+;; length of 2 without spending a bit on any of them.
+(def- complex-single-cl () -> str
+  (let* ((w1 (bw-cl (bw-head 4) (list 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)))
+         (w2 (bw-lit-tail w1 4)))
+    (bw-finish (bw-puts w2 (list (cons 3 2) (cons 0 2) (cons 2 2) (cons 1 2))))))
+
+;; One literal-only stream from a prepared literal tree and literal codes.
+(def- lit-case ((ins i64) (tree Bw) (codes (list (pair i64 i64)))) -> str
+  (bw-finish (bw-puts (bw-lit-tail tree ins) codes)))
+
+;; A last compressed block holding one copy command, with optional plain
+;; history in front of it. The distance decides whether the copy reaches
+;; the history or the static dictionary.
+(def- copy-stream ((hist str) (cpy i64) (dist i64) (mlen i64)) -> str
+  (let* ((w0 (if (fx= (len hist) 0) (bw-start)
+               (bw-raw (bw-align (bw-meta (bw-start) nil (len hist) t)) hist)))
+         (p (dist-pack dist))
+         (w1 (bw-varu8 (bw-comp w0 t mlen 0 1) 1))
+         (w2 (bw-simple1 (bw-simple1 (bw-simple1 w1 65 8) (cmd-sym 0 cpy) 10) (fxand p 255) 6)))
+    (bw-finish (bw-dist-extra (bw-cmd-extra w2 0 cpy) p))))
+
+;; NDBITS by dictionary word length, which splits a dictionary distance
+;; into a word index below and a transform above.
+(def- ndbits ((wlen i64)) -> i64
+  (at #(0 0 0 0 10 10 11 11 10 10 10 10 10 9 9 8 7 7 8 7 7 6 6 5 5) wlen))
+
+;; One static dictionary reference at the start of the stream, where a
+;; distance of one already falls past the empty history.
+(def- dict-stream ((xfid i64) (widx i64) (wlen i64) (mlen i64)) -> str
+  (copy-stream "" wlen (fx+ 1 (fxor (fxshl xfid (ndbits wlen)) widx)) mlen))
+
+;; Non-last compressed copy block followed by 32 plain bytes and empty last block,
+;; keeping dictionary copies and transforms on the fast meta-block loop (`br-dict-copy-inline!`, `br-dict-xform-u8!`).
+(def- copy-stream-fast ((hist str) (cpy i64) (dist i64) (mlen i64)) -> str
+  (let* ((w0 (if (fx= (len hist) 0) (bw-start)
+               (bw-raw (bw-align (bw-meta (bw-start) nil (len hist) t)) hist)))
+         (p (dist-pack dist))
+         (w1 (bw-varu8 (bw-comp w0 nil mlen 0 1) 1))
+         (w2 (bw-simple1 (bw-simple1 (bw-simple1 w1 65 8) (cmd-sym 0 cpy) 10) (fxand p 255) 6))
+         (w3 (bw-dist-extra (bw-cmd-extra w2 0 cpy) p)))
+    (bw-finish (bw-tail-plain w3 "0123456789ABCDEFGHIJKLMNOPQRSTUV"))))
+
+(def- dict-stream-fast ((xfid i64) (widx i64) (wlen i64) (mlen i64)) -> str
+  (copy-stream-fast "" wlen (fx+ 1 (fxor (fxshl xfid (ndbits wlen)) widx)) mlen))
+
+;; Write a 64-entry literal context map that sends two contexts to the
+;; second and third trees and everything else to the first.
+(def- bw-cmap-loop ((w Bw) (i i64) (a i64) (b i64)) -> Bw
+  (if (fx>= i 64) w
+    (bw-cmap-loop (cond ((fx= i a) (bw-put w 1 2)) ((fx= i b) (bw-put w 3 2)) (t (bw-put w 0 1)))
+                  (fx+ i 1) a b)))
+
+;; Append plain bytes and the empty last block. Thirty-two bytes here move
+;; the preceding block's commands far enough from the stream end that the
+;; decoder takes its fast meta-block loop instead of the end-of-stream one.
+(def- bw-tail-plain ((w Bw) (pay str)) -> Bw
+  (bw-puts (bw-raw (bw-align (bw-meta w nil (len pay) t)) pay) (list (cons 1 1) (cons 1 1))))
+
+;; A context-mode probe. The first byte always comes from the zero context,
+;; and the map sends only the contexts that "<" and then "z" produce to
+;; trees holding "z" and "!", so a wrong context formula repeats a byte.
+;; Plain bytes after the block keep the literals away from the stream end,
+;; and the unpadded form does the opposite on purpose.
+(def- ctx-stream ((mode i64) (a i64) (b i64) (padded bool)) -> str
+  (let* ((w1 (bw-comp (bw-start) (not padded) 3 mode 3))
+         (w2 (bw-simple (bw-put w1 0 1) (list 0 1 2) 2 0))
+         (w3 (bw-varu8 (bw-put (bw-cmap-loop w2 0 a b) 0 1) 1))
+         (w4 (bw-simple1 (bw-simple1 (bw-simple1 w3 60 8) 122 8) 33 8))
+         (w5 (bw-lit-tail w4 3)))
+    (bw-finish (if padded (bw-tail-plain w5 "0123456789ABCDEF") w5))))
+
+;; A context map written with zero runs: 31 and 2 zeros, tree 1 at context
+;; 33, and a last run whose extra field the hostile case stretches by one.
+(def- rle-stream ((last-ex i64)) -> str
+  (let* ((w1 (bw-comp (bw-start) t 2 0 2))
+         (w2 (bw-simple (bw-puts w1 (list (cons 1 1) (cons 3 4))) (list 4 1 5) 3 0))
+         (w3 (bw-puts w2 (list (cons 0 1) (cons 15 4) (cons 1 2) (cons 0 1) (cons 3 2)
+                              (cons 0 1) (cons last-ex 4) (cons 0 1))))
+         (w4 (bw-simple1 (bw-simple1 (bw-varu8 w3 1) 97 8) 122 8)))
+    (bw-finish (bw-lit-tail w4 2))))
+
+;; Write the inverse move-to-front map. Its two set entries both read 1,
+;; because the first moves tree 1 to the front and the second then reaches
+;; tree 0 behind it.
+(def- bw-imtf-loop ((w Bw) (i i64)) -> Bw
+  (if (fx>= i 64) w
+    (bw-imtf-loop (bw-put w (if (or (fx= i 33) (fx= i 34)) 1 0) 1) (fx+ i 1))))
+
+;; The same two literals through a move-to-front context map.
+(def- imtf-stream () -> str
+  (let* ((w1 (bw-comp (bw-start) t 2 0 2))
+         (w2 (bw-simple (bw-put w1 0 1) (list 0 1) 1 0))
+         (w3 (bw-simple1 (bw-simple1 (bw-varu8 (bw-put (bw-imtf-loop w2 0) 1 1) 1) 97 8) 122 8)))
+    (bw-finish (bw-lit-tail w3 2))))
+
+;; The distance ring across two compressed blocks. Plain history comes
+;; first, explicit distances 16 and 8 leave the ring at (8, 16, 4, 11),
+;; and the last block reads r3, then r1-1, then r0, and then r1. That
+;; last read matters because a code-0 distance must not push the ring. The
+;; plain tail in the fast form keeps those reads away from the stream end.
+(def- ring-stream ((fast bool)) -> str
+  (let* ((w0 (bw-raw (bw-align (bw-meta (bw-start) nil 16 t)) "0123456789ABCDEF"))
+         (w1 (bw-varu8 (bw-comp w0 nil 8 0 1) 1))
+         (w2 (bw-simple (bw-simple1 (bw-simple1 w1 65 8) (cmd-sym 0 4) 10) (list 20 18) 6 0))
+         (w3 (bw-puts w2 (list (cons 1 1) (cons 3 3) (cons 0 1) (cons 3 2))))
+         (w4 (bw-varu8 (bw-comp w3 (not fast) 16 0 1) 1))
+         (w5 (bw-simple (bw-simple1 (bw-simple1 w4 65 8) (cmd-sym 0 4) 10) (list 3 10 0 1) 6 0))
+         (w6 (bw-puts w5 (list (cons 1 2) (cons 3 2) (cons 0 2) (cons 2 2)))))
+    (bw-finish (if fast (bw-tail-plain w6 "0123456789ABCDEFGHIJKLMNOPQRSTUV") w6))))
+
+;; Two implicit-r0 commands. The command symbol itself says to reuse the
+;; ring head, which starts at 4, so no distance code appears at all.
+(def- implicit-stream () -> str
+  (let* ((w0 (bw-raw (bw-align (bw-meta (bw-start) nil 4 t)) "ABCD"))
+         (w1 (bw-varu8 (bw-comp w0 t 8 0 1) 1))
+         (w2 (bw-simple1 (bw-simple1 (bw-simple1 w1 65 8) 2 10) 0 6)))
+    (bw-finish w2)))
+
+;; A compressed block with custom distance parameters, since bw-comp fixes
+;; them at zero. The caller writes the distance tree at its own width.
+(def- dist-params-head ((hist str) (mlen i64) (npf i64) (ndir i64)) -> Bw
+  (let* ((w0 (bw-raw (bw-align (bw-meta (bw-start) nil (len hist) t)) hist))
+         (w1 (bw-meta w0 t mlen nil))
+         (w2 (bw-varu8 (bw-varu8 (bw-varu8 w1 1) 1) 1))
+         (w3 (bw-puts w2 (list (cons npf 2) (cons ndir 4) (cons 0 2))))
+         (w4 (bw-varu8 (bw-varu8 w3 1) 1)))
+    (bw-simple1 (bw-simple1 w4 65 8) (cmd-sym 0 4) 10)))
+
+;; Metadata, plain bytes, a compressed copy of those bytes, and the empty
+;; last block in one stream.
+(def- multi-stream () -> str
+  (let* ((w1 (bw-metadata (bw-start) nil "XYZ"))
+         (w2 (bw-raw (bw-align (bw-meta w1 nil 4 t)) "ABCD"))
+         (p (dist-pack 4))
+         (w3 (bw-varu8 (bw-comp w2 nil 4 0 1) 1))
+         (w4 (bw-simple1 (bw-simple1 (bw-simple1 w3 65 8) (cmd-sym 0 4) 10) (fxand p 255) 6))
+         (w5 (bw-dist-extra w4 p)))
+    (bw-finish (bw-puts w5 (list (cons 1 1) (cons 1 1))))))
+
+;; A transform that omits more than the word holds, followed by "time". The
+;; first command emits nothing, and the block still has to make progress.
+(def- zero-dict-stream () -> str
+  (let* ((p1 (dist-pack (fx+ 1 (fxshl 64 10))))
+         (p2 (dist-pack 1))
+         (w1 (bw-simple (bw-simple1 (bw-simple1 (bw-head 4) 65 8) (cmd-sym 0 4) 10)
+                        (list (fxand p1 255) (fxand p2 255)) 6 0))
+         (w2 (bw-dist-extra (bw-put w1 1 1) p1)))
+    (bw-finish (bw-dist-extra (bw-put w2 0 1) p2))))
+
+;; Twelve bytes that expand to 64 KiB, through one literal and one copy at
+;; distance 1. A copy-length of 65535 needs the 24-bit extra field.
+(def- bomb-stream () -> str
+  (let* ((p (dist-pack 1))
+         (w1 (bw-simple1 (bw-simple1 (bw-simple1 (bw-head 65536) 65 8) (cmd-sym 1 65535) 10)
+                         (fxand p 255) 6)))
+    (bw-finish (bw-dist-extra (bw-cmd-extra w1 1 65535) p))))
+
+;; An empty stream at a chosen window, written as WBITS fields plus the
+;; empty last block.
+(def- empty-wbits ((fields (list (pair i64 i64)))) -> str
+  (bw-finish (bw-puts (bw-puts (bw-new) fields) (list (cons 1 1) (cons 1 1)))))
+
+;; The valid half of the registry. Simple codes list their symbols out of
+;; order where the shape allows it, because canonical codes follow symbol
+;; order for most shapes and listed order only for the first symbols.
+(def- valid-cases () -> (list MCase)
+  (list
+    (make-mcase "empty-wbits16" (empty-wbits (list (cons 0 1))) "" 0)
+    (make-mcase "empty-wbits10" (empty-wbits (list (cons 1 1) (cons 0 3) (cons 2 3))) "" 0)
+    (make-mcase "empty-wbits24" (empty-wbits (list (cons 1 1) (cons 7 3))) "" 0)
+    (make-mcase "uncompressed" (uncomp-stream) "Hello" 0)
+    (make-mcase "metadata" (metadata-stream) "" 0)
+    (make-mcase "final-metadata" (final-metadata-stream) "ABCD" 0)
+    (make-mcase "simple-1" (lit-case 3 (bw-simple1 (bw-head 3) 65 8) nil) "AAA" 0)
+    (make-mcase "simple-2"
+      (lit-case 4 (bw-simple (bw-head 4) (list 66 65) 8 0)
+                (list (cons 0 1) (cons 1 1) (cons 1 1) (cons 0 1))) "ABBA" 0)
+    (make-mcase "simple-3"
+      (lit-case 5 (bw-simple (bw-head 5) (list 67 66 65) 8 0)
+                (list (cons 0 1) (cons 1 2) (cons 3 2) (cons 3 2) (cons 0 1))) "CABBC" 0)
+    (make-mcase "simple-4-flat"
+      (lit-case 5 (bw-simple (bw-head 5) (list 68 65 67 66) 8 0)
+                (list (cons 0 2) (cons 2 2) (cons 1 2) (cons 3 2) (cons 1 2))) "ABCDC" 0)
+    (make-mcase "simple-4-deep"
+      (lit-case 5 (bw-simple (bw-head 5) (list 65 66 68 67) 8 1)
+                (list (cons 0 1) (cons 1 2) (cons 3 3) (cons 7 3) (cons 0 1))) "ABCDA" 0)
+    (make-mcase "complex-repeats" (complex-stream) "DACBD" 0)
+    (make-mcase "complex-single-cl" (complex-single-cl)
+      (cat (bytes-byte 3) (bytes-byte 0) (bytes-byte 1) (bytes-byte 2)) 0)
+    ;; Contexts for "<" then "z": LSB6 keeps the low six bits, MSB6 the high
+    ;; six, and UTF8 and Signed combine both previous bytes through their
+    ;; Section 7.1 tables, so no two modes share a context pair here.
+    (make-mcase "context-lsb6" (ctx-stream 0 60 58 t) "<z!0123456789ABCDEF" 0)
+    (make-mcase "context-msb6" (ctx-stream 1 15 30 t) "<z!0123456789ABCDEF" 0)
+    (make-mcase "context-utf8" (ctx-stream 2 24 61 t) "<z!0123456789ABCDEF" 0)
+    (make-mcase "context-signed" (ctx-stream 3 16 26 t) "<z!0123456789ABCDEF" 0)
+    (make-mcase "context-utf8-at-stream-end" (ctx-stream 2 24 61 nil) "<z!" 0)
+    (make-mcase "context-map-rle" (rle-stream 14) "az" 0)
+    (make-mcase "context-map-imtf" (imtf-stream) "az" 0)
+    (make-mcase "dict-time" (dict-stream 0 0 4 4) "time" 0)
+    (make-mcase "dict-down" (dict-stream 0 1 4 4) "down" 0)
+    (make-mcase "dict-domain" (dict-stream 0 1 6 6) "domain" 0)
+    (make-mcase "dict-entertainment" (dict-stream 0 0 13 13) "entertainment" 0)
+    (make-mcase "dict-script" (dict-stream 0 0 24 24) "<script type=\"text/javas" 0)
+    (make-mcase "xform-identity" (dict-stream 0 0 8 8) "position" 0)
+    (make-mcase "xform-uppercase-first" (dict-stream 9 0 8 8) "Position" 0)
+    (make-mcase "xform-uppercase-all" (dict-stream 44 0 8 8) "POSITION" 0)
+    (make-mcase "xform-uppercase-suffix" (dict-stream 4 0 8 9) "Position " 0)
+    (make-mcase "xform-omit-first-1" (dict-stream 3 0 8 7) "osition" 0)
+    (make-mcase "xform-omit-first-2" (dict-stream 11 0 8 6) "sition" 0)
+    (make-mcase "xform-omit-last-1" (dict-stream 12 0 8 7) "positio" 0)
+    (make-mcase "xform-omit-last-2" (dict-stream 27 0 8 6) "positi" 0)
+    (make-mcase "xform-omit-all-then-word" (zero-dict-stream) "time" 0)
+    (make-mcase "history-boundary-copy" (copy-stream "ABCD" 4 4 4) "ABCDABCD" 0)
+    (make-mcase "history-then-dict" (copy-stream "ABCD" 4 5 4) "ABCDtime" 0)
+    (make-mcase "dict-word-fast" (dict-stream-fast 0 0 4 4) "time0123456789ABCDEFGHIJKLMNOPQRSTUV" 0)
+    (make-mcase "dict-xform-fast" (dict-stream-fast 1 0 4 5) "time 0123456789ABCDEFGHIJKLMNOPQRSTUV" 0)
+    (make-mcase "ring-across-blocks" (ring-stream nil) "0123456789ABCDEF0123CDEFDEF0DEFDEF0DEF0D" 0)
+    (make-mcase "ring-across-blocks-fast" (ring-stream t)
+      "0123456789ABCDEF0123CDEFDEF0DEFDEF0DEF0D0123456789ABCDEFGHIJKLMNOPQRSTUV" 0)
+    (make-mcase "ring-implicit-r0" (implicit-stream) "ABCDABCDABCD" 0)
+    (make-mcase "distance-direct"
+      (bw-finish (bw-simple1 (dist-params-head "ABCD" 4 0 4) 19 7)) "ABCDABCD" 0)
+    (make-mcase "distance-postfix2"
+      (bw-finish (bw-put (bw-simple1 (dist-params-head "0123456789ABCDEF" 4 2 0) 23 8) 1 1))
+      "0123456789ABCDEF0123" 0)
+    (make-mcase "multi-meta-block" (multi-stream) "ABCDABCD" 0)
+    (make-mcase "bomb-64k" (bomb-stream) (rep-str "A" 65536) 0)))
+
+;; A stream cut short inside a plain payload, and its metadata twin.
+(def- trunc-payload ((metadata bool)) -> str
+  (if metadata
+    (bw-finish (bw-raw (bw-align (bw-puts (bw-start)
+      (list (cons 0 1) (cons 3 2) (cons 0 1) (cons 1 2) (cons 9 8)))) "ABC"))
+    (bw-finish (bw-raw (bw-align (bw-meta (bw-start) nil 10 t)) "ABC"))))
+
+;; A ring delta that goes below one. A copy at distance 1 puts 1 at the ring
+;; head, and code 8 then asks for r0-3. The fast form appends plain bytes
+;; the decoder never reaches, purely so the bad distance isn't near the end
+;; of the stream when the fast meta-block loop reads it.
+(def- nonpositive-stream ((fast bool)) -> str
+  (let* ((w0 (bw-raw (bw-align (bw-meta (bw-start) nil 4 t)) "ABCD"))
+         (p (dist-pack 1))
+         (w1 (bw-varu8 (bw-comp w0 (not fast) 8 0 1) 1))
+         (w2 (bw-simple (bw-simple1 (bw-simple1 w1 65 8) (cmd-sym 0 4) 10) (list 16 8) 6 0))
+         (w3 (bw-put (bw-dist-extra (bw-put w2 1 1) p) 0 1)))
+    (bw-finish (if fast (bw-tail-plain w3 "0123456789ABCDEFGHIJKLMNOPQRSTUV") w3))))
+
+;; The hostile half of the registry, each row next to the valid shape it
+;; breaks. Reasons name the decoder's own diagnosis.
+(def- hostile-cases () -> (list MCase)
+  (list
+    (make-mcase "empty-input" "" "eof" 1)
+    ;; 0x11 enters the large-window escape and then runs out of bits, while
+    ;; 0x91 sets the bit that escape reserves.
+    (make-mcase "wbits-truncated" (bytes-byte 17) "eof" 1)
+    (make-mcase "wbits-reserved" (cat (bytes-byte 145) (bytes-byte 10)) "invalid-wbits" 1)
+    (make-mcase "uncompressed-truncated" (trunc-payload nil) "uncomp-eof" 1)
+    (make-mcase "metadata-truncated" (trunc-payload t) "metadata-eof" 1)
+    (make-mcase "metadata-reserved"
+      (bw-finish (bw-puts (bw-start) (list (cons 0 1) (cons 3 2) (cons 1 1) (cons 0 2))))
+      "metadata-reserved" 1)
+    (make-mcase "mlen-non-shortest"
+      (bw-finish (bw-puts (bw-start) (list (cons 1 1) (cons 0 1) (cons 1 2) (cons 1 20))))
+      "mlen-non-shortest" 1)
+    (make-mcase "uncompressed-nonzero-pad"
+      (bw-finish (bw-puts (bw-raw (bw-align (bw-put (bw-meta (bw-start) nil 1 t) 1 1)) "A")
+                          (list (cons 1 1) (cons 1 1)))) "nonzero-pad" 1)
+    (make-mcase "nonzero-end-pad" (bytes-byte 14) "nonzero-pad" 1)
+    ;; Code-length-code lengths of 1, 2, and 1 cross the Kraft space, two
+    ;; lengths of 2 leave it unfilled, and eighteen zeros define no code.
+    (make-mcase "cl-oversubscribed"
+      (bw-finish (bw-cl (bw-head 4) (list 1 2 1))) "cl-oversubscribed" 1)
+    (make-mcase "cl-incomplete"
+      (bw-finish (bw-cl (bw-head 4) (list 2 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))) "cl-incomplete" 1)
+    (make-mcase "cl-empty"
+      (bw-finish (bw-cl (bw-head 4) (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))) "cl-empty" 1)
+    ;; With code lengths 0, 1, and 2 available, lengths of 1, 2, and 1
+    ;; oversubscribe the data code, and one length of 2 among 255 zeros
+    ;; leaves it incomplete at the end of the alphabet.
+    (make-mcase "sym-oversubscribed"
+      (bw-finish (bw-puts (bw-cl (bw-head 4) (list 2 2 0 0 1))
+                          (list (cons 1 2) (cons 3 2) (cons 1 2)))) "sym-oversubscribed" 1)
+    (make-mcase "sym-incomplete"
+      (bw-finish (bw-rep (bw-put (bw-cl (bw-head 4) (list 2 2 0 0 1)) 3 2) 0 1 255))
+      "sym-incomplete" 1)
+    (make-mcase "cl-repeat-past-alphabet"
+      (bw-finish (bw-puts (bw-cl (bw-head 4) (list 0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0))
+                          (list (cons 7 3) (cons 7 3) (cons 7 3)))) "cl-repeat-oob" 1)
+    (make-mcase "simple-duplicate-2"
+      (bw-finish (bw-simple (bw-head 4) (list 65 65) 8 0)) "simple-dup-sym" 1)
+    (make-mcase "simple-duplicate-3"
+      (bw-finish (bw-simple (bw-head 4) (list 65 66 65) 8 0)) "simple-dup-sym" 1)
+    (make-mcase "simple-duplicate-4"
+      (bw-finish (bw-simple (bw-head 4) (list 65 66 67 66) 8 0)) "simple-dup-sym" 1)
+    ;; This duplicate repeats the third symbol as the fourth, which is the
+    ;; last comparison the simple-code reader makes.
+    (make-mcase "simple-duplicate-4-tail"
+      (bw-finish (bw-simple (bw-head 4) (list 65 66 67 67) 8 0)) "simple-dup-sym" 1)
+    (make-mcase "simple-command-704"
+      (bw-finish (bw-simple1 (bw-simple1 (bw-head 4) 65 8) 704 10)) "simple-sym-oob" 1)
+    (make-mcase "simple-command-1023"
+      (bw-finish (bw-simple (bw-simple1 (bw-head 4) 65 8) (list 0 1023) 10 0)) "simple-sym-oob" 1)
+    (make-mcase "context-map-symbol-oob"
+      (bw-finish (bw-simple1 (bw-put (bw-comp (bw-start) t 2 0 3) 0 1) 3 2)) "simple-sym-oob" 1)
+    (make-mcase "context-map-rle-overflow" (rle-stream 15) "cmap-run-oob" 1)
+    ;; A distance past the history names a dictionary word, so these fail
+    ;; on the word length, on a transform past the 121 the RFC defines, or
+    ;; on the output the word would produce.
+    (make-mcase "dict-word-len-3" (copy-stream "" 3 1 3) "dict-word-len-oob" 1)
+    (make-mcase "dict-word-len-25" (copy-stream "" 25 1 25) "dict-word-len-oob" 1)
+    (make-mcase "dict-word-len-3-fast" (copy-stream-fast "" 3 1 3) "dict-word-len-oob" 1)
+    (make-mcase "dict-word-len-25-fast" (copy-stream-fast "" 25 1 25) "dict-word-len-oob" 1)
+    (make-mcase "dict-transform-121" (dict-stream 121 0 4 4) "dict-xform-oob" 1)
+    (make-mcase "dict-transform-121-fast" (dict-stream-fast 121 0 4 4) "dict-xform-oob" 1)
+    (make-mcase "dict-transform-500" (dict-stream 500 0 4 4) "dict-xform-oob" 1)
+    (make-mcase "distance-past-history-bad-transform"
+      (copy-stream "ABCD" 4 (fx+ 5 (fxshl 121 10)) 4) "dict-xform-oob" 1)
+    (make-mcase "dict-copy-past-mlen" (dict-stream 0 0 4 3) "dict-copy-past-mlen" 1)
+    (make-mcase "copy-past-mlen" (copy-stream "ABCD" 4 4 3) "copy-past-mlen" 1)
+    (make-mcase "insert-past-mlen"
+      (bw-finish (bw-lit-tail (bw-simple1 (bw-head 3) 65 8) 5)) "insert-past-mlen" 1)
+    (make-mcase "ring-nonpositive" (nonpositive-stream nil) "non-positive-distance" 1)
+    (make-mcase "ring-nonpositive-fast" (nonpositive-stream t) "non-positive-distance" 1)
+    (make-mcase "trailing-after-empty" (cat (bytes-byte 6) (bytes-byte 0)) "" 2)
+    (make-mcase "trailing-after-compressed"
+      (cat (lit-case 4 (bw-simple (bw-head 4) (list 66 65) 8 0)
+                     (list (cons 0 1) (cons 1 1) (cons 1 1) (cons 0 1))) (bytes-byte 255)) "" 2)))
+
+;; Decode with room for the largest fixture and any legal window.
+(def- dec ((d br/BrotliDict) (s str)) -> br/BrotliOutcome
+  (br/brotli-decompress-limits d s 131072 16777216))
+
+;; Check one row against the outcome its kind names.
+(def- check-case ((d br/BrotliDict) (c MCase)) -> bool
+  (let ((got (dec d (mcase-wire c))))
+    (chk (mcase-name c)
+         (cond ((fx= (mcase-kind c) 0) (equal got (br/BrotliOk (mcase-want c))))
+               ((fx= (mcase-kind c) 1) (equal got (br/BrotliCorrupt (mcase-want c))))
+               (t (equal got (br/BrotliTrailing)))))))
+
+;; Check every row and return how many there were, so an emptied registry
+;; can't pass by checking nothing.
+(def- check-cases ((d br/BrotliDict) (cs (list MCase)) (n i64)) -> i64
+  (cond
+    ((null cs) n)
+    ((check-case d (car cs)) (check-cases d (cdr cs) (fx+ n 1)))
+    (t -1)))
+
+;; A valid stream has to fit its exact output cap, miss a cap one byte
+;; smaller with BrotliOutputLimit rather than a truncated result, and
+;; reject a trailing byte after ISLAST.
+(def- check-caps-one ((d br/BrotliDict) (c MCase)) -> bool
+  (let ((n (len (mcase-want c))) (s (mcase-wire c)))
+    (and (chk (cat (mcase-name c) " exact output cap")
+              (equal (br/brotli-decompress-limits d s n 16777216) (br/BrotliOk (mcase-want c))))
+         (chk (cat (mcase-name c) " output cap minus one")
+              (or (fx= n 0)
+                  (equal (br/brotli-decompress-limits d s (fx- n 1) 16777216)
+                         (br/BrotliOutputLimit))))
+         (chk (cat (mcase-name c) " trailing byte")
+              (equal (dec d (cat s (bytes-byte 0))) (br/BrotliTrailing))))))
+
+;; Run the cap and trailing checks over the valid registry.
+(def- check-caps ((d br/BrotliDict) (cs (list MCase))) -> bool
+  (if (null cs) t (and (check-caps-one d (car cs)) (check-caps d (cdr cs)))))
+
+;; No proper prefix of s may decode, which covers cuts inside headers,
+;; prefix codes, context maps, payloads, and the final block.
+(def- check-prefixes ((d br/BrotliDict) (label str) (s str) (i i64)) -> bool
+  (if (fx>= i (len s)) t
+    (and (chk (cat label " prefix " (str i))
+              (match (dec d (sub s 0 i)) ((br/BrotliOk _) nil) (_ t)))
+         (check-prefixes d label s (fx+ i 1)))))
+
+;; Build n empty metadata blocks and the empty last block.
+(def- empty-flood-loop ((w Bw) (n i64)) -> Bw
+  (if (fx<= n 0) w
+    (empty-flood-loop (bw-align (bw-puts w (list (cons 0 1) (cons 3 2) (cons 0 1) (cons 0 2))))
+                      (fx- n 1))))
+
+;; A flood of empty metadata blocks, which the reference decoder accepts.
+(def- empty-flood ((n i64)) -> str
+  (bw-finish (bw-puts (empty-flood-loop (bw-start) n) (list (cons 1 1) (cons 1 1)))))
+
+;; Policy limits that the registry's wire cases can't express: window caps,
+;; malformed limits themselves, empty-block floods, and the bomb at caps
+;; far below what its twelve bytes would expand to.
+(def- check-policy ((d br/BrotliDict)) -> bool
+  (let ((w24 (empty-wbits (list (cons 1 1) (cons 7 3))))
+        (w10 (empty-wbits (list (cons 1 1) (cons 0 3) (cons 2 3))))
+        (flood (empty-flood 9)))
+    (and (chk "window 24 over a 64 KiB cap"
+              (equal (br/brotli-decompress-limits d w24 1024 65536) (br/BrotliWindowLimit)))
+         (chk "window 10 fits the smallest cap"
+              (equal (br/brotli-decompress-limits d w10 1024 1024) (br/BrotliOk "")))
+         (chk "negative output cap"
+              (equal (br/brotli-decompress-limits d w10 -1 65536) (br/BrotliUnsupported "limits")))
+         (chk "window cap below the floor"
+              (equal (br/brotli-decompress-limits d w10 1024 1023) (br/BrotliUnsupported "limits")))
+         (chk "nine metadata blocks over the empty budget"
+              (equal (br/brotli-decompress-budget d flood 1024 65536 8) (br/BrotliWorkBudget)))
+         (chk "nine metadata blocks within the empty budget"
+              (equal (br/brotli-decompress-budget d flood 1024 65536 10) (br/BrotliOk "")))
+         (chk "bomb input stays tiny" (fx= (len (bomb-stream)) 12))
+         (chk "bomb at a 1 KiB cap"
+              (equal (br/brotli-decompress-limits d (bomb-stream) 1024 16777216)
+                     (br/BrotliOutputLimit)))
+         (chk "bomb at a zero cap"
+              (equal (br/brotli-decompress-limits d (bomb-stream) 0 16777216)
+                     (br/BrotliOutputLimit))))))
+
+;; Append the lowercase hex form of s starting at i.
+(def- hex-loop ((s str) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i (len s)) sb
+    (let ((b (byte s i)) (digits "0123456789abcdef"))
+      (hex-loop s (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! sb (byte digits (fxshr b 4)))
+                           (byte digits (fxand b 15)))))))
+
+;; Append one registry row as kind, name, wire hex, output length, and
+;; output SHA-256 hex. A dash stands in for an empty stream and for a
+;; hostile row's hash, so every line keeps five fields.
+(def- oracle-loop ((cs (list MCase)) (sb !strbuf)) -> str
+  (if (null cs) (strbuf-to-str sb)
+    (let* ((c (car cs))
+           (ok (fx= (mcase-kind c) 0))
+           ((sb1 !strbuf) (strbuf-push-str! sb (cat (str (mcase-kind c)) " " (mcase-name c) " ")))
+           ((sb2 !strbuf) (if (fx= (len (mcase-wire c)) 0) (strbuf-push-byte! sb1 45)
+                            (hex-loop (mcase-wire c) 0 sb1)))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 (cat " " (str (if ok (len (mcase-want c)) 0)) " ")))
+           ((sb4 !strbuf) (if ok (hex-loop (sha256 (mcase-want c)) 0 sb3) (strbuf-push-byte! sb3 45))))
+      (oracle-loop (cdr cs) (strbuf-push-byte! sb4 10)))))
+
+;; Export the registry for a reference brotli -dc runner. Kind 0 has to
+;; decode there to the hashed output, and kinds 1 and 2 have to come back
+;; as corrupt input.
+(def oracle-streams-hex () -> str
+  (oracle-loop (append (valid-cases) (hostile-cases)) (strbuf-new 8192)))
+
+;; Run the whole matrix: registry outcomes, caps and trailing bytes for
+;; every valid stream, truncation sweeps, and policy limits.
+(def main () -> str
+  (match (br/brotli-dict-load)
+    ((res/Err msg) (error (cat "FAIL: brotli-dict-load: " msg)))
+    ((res/Ok d)
+     (let ((valid (valid-cases)) (hostile (hostile-cases)))
+       (if (and (chk "valid case count" (fx= (check-cases d valid 0) (len valid)))
+                (chk "valid registry is not empty" (fx>= (len valid) 40))
+                (chk "hostile case count" (fx= (check-cases d hostile 0) (len hostile)))
+                (chk "hostile registry is not empty" (fx>= (len hostile) 30))
+                (check-caps d valid)
+                (check-prefixes d "ring" (ring-stream nil) 0)
+                (check-prefixes d "context" (ctx-stream 2 24 61 t) 0)
+                (check-prefixes d "complex" (complex-stream) 0)
+                (check-prefixes d "multi" (multi-stream) 0)
+                (check-prefixes d "dictionary" (dict-stream 44 0 8 8) 0)
+                (check-policy d))
+         "BROTLI_MALFORMED_MATRIX_OK ALL_TESTS_PASSED"
+         (error "FAIL: brotli_malformed_matrix_test"))))))
