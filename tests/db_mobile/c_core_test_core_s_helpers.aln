@@ -345,7 +345,7 @@
          "  memset(&e, 0, sizeof(e)); e.tab = tab; e.fill = fill; e.tr = tr;\n"
          "  int64_t st = cancel(&e) ? -20 : (p[0] ? ref_sealed(&e, p) : ref_unsealed(&e, p));\n"
          "  out[0] = e.n;\n"
-         "  return (st > 0) ? -1 : st;\n"
+         "  return (st > 0) ? -1 : (st == -6 && !p[0]) ? -7 : st;\n"
          "}\n"
          (walk-bridge-c "cpw_walk" "adm_s_ckpt_persist_walk")))
 
@@ -365,7 +365,11 @@
       (57 7 "(if (= o 5) (return (if (= (bit-and fl 2) 0) 0" "(if (= o 5) (return (if (= (bit-and fl 2) 2) 0")
       (46 3 "(if (!= (call-leaf adm_s_cp_emit ws rq sealed ph) 1) (return -1))" "(call-leaf adm_s_cp_emit ws rq sealed ph)")
       (55 4 "(if (= c -1) (return (if (= b 0) 1 0)))" "(if (= c -1) (return 1))")
-      (59 7 "(if (= (call-leaf adm_s_cp_req_ok ws rq) 0) (return -1))" "(call-leaf adm_s_cp_req_ok ws rq)")))
+      (59 7 "(if (= (call-leaf adm_s_cp_req_ok ws rq) 0) (return -1))" "(call-leaf adm_s_cp_req_ok ws rq)")
+      (61 3 "(= sealed 0) (!= (call-leaf adm_s_cp_kind ws ph) 4)" "(= sealed 0)")
+      (13 4 "(= sealed 0) (!= (call-leaf adm_s_cp_kind ws ph) 4)" "(!= (call-leaf adm_s_cp_kind ws ph) 4)")
+      (62 5 "(if (and (= r -6) (= sealed 0) (!= (call-leaf adm_s_cp_kind ws ph) 4)) -7 r)" "r")
+      (8 4 "(return (if (= r -6) -7 r))" "(return r)")))
 
   ;; Thin C shim for the Wave 12O rotate-walk check: only the ASan/UBSan-instrumented adm_s_rotate_walk C-ABI bridge.
   ;; The independent legacy oracle (a transcription of the retired adm_core.c rotation plan) lives in Pure Alien in
@@ -1191,7 +1195,10 @@
       (81 "(!= (call-leaf adm_s_pu32 buf 4) 1)" "")
       (82 "(< gen 1)" "(< gen 0)")
       (83 "(= kind 11)" "(= kind 12)")
-      ("(= rc 0) 0 (call-leaf adm_s_map_status 3 rc)" (84 "(>= rc 0) 0 (call-leaf adm_s_map_status 3 rc)") (85 "(= rc 0) 0 -6"))
+      ("(= rc 0) 0 (call-leaf adm_s_map_status 3 rc)" (84 "(>= rc 0) 0 (call-leaf adm_s_map_status 3 rc)") (84 "(= rc 0) 0 -6"))
+      ("(or (= rc -1) (= rc -6))" (132 "(= rc -1)") (136 "(or (= rc -1) (= rc -6) (= rc -7))"))
+      (:p "(or (= kind 3) (= kind 5) (= kind 7))" (132 "3" "4") (134 "5" "6") (135 "7" "8"))
+      (137 "(or (= kind 3) (= kind 5) (= kind 7))" "(> kind 0)")
       (86 "(!= kind 10)" "(!= kind 12)")
       (87 "(= rc 0) (and (!= kind 10)" "(< rc 0) (and (!= kind 10)")
       (88 "(< rc 0) (return (call-leaf adm_s_map_status 3 rc))" "(< rc 0) (return -6)")

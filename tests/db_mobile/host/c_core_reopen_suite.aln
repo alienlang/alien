@@ -1,4 +1,5 @@
 ;;; tests/db_mobile/host/c_core_reopen_suite.aln -- A process opens and shuts the database down any number of times.
+;;; A failed open reports corruption for damaged files. Other failures leave the database healthy.
 ;;; Arguments: the profile level, "seal" or "plain", "san" or "mem", and a shared library of the same core (or "-").
 
 (import adm_test_ffi :as tf)
@@ -20,6 +21,9 @@
           ((sh c-ptr) (nm c-str) (rw i32) (sc c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
 (extern-c c-ro-write "adm_db_write_raw"
           ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+(extern-c c-ro-open-opts "adm_db_open_with_opts2"
+          ((sh c-ptr) (nm c-str) (opts c-ptr) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
+(extern-c c-ro-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
 (extern-c c-ro-close "adm_db_close" ((db c-ptr)) -> i32)
 (extern-c c-ro-getrlimit "getrlimit" ((what i32) (out c-ptr)) -> i32)
 (extern-c c-ro-setrlimit "setrlimit" ((what i32) (lim c-ptr)) -> i32)
@@ -221,6 +225,248 @@
     (tf/chk-ok chk (and (fx= (visit c (shell-keep c (shell-new c kind)) "a") 0) (fx= (c-ro-sh-del (ffi-read-ptr c 24)) 0))
                (cat what ": a third shell beside it"))
     (tf/chk-ok chk (and (fx= (c-ro-close db) 0) (fx= (c-ro-sh-del s2) 0)) (cat what ": the other shell ends"))))
+
+;; Keeps sh as the shell of the context.
+(def- shell-keep ((c int) (sh int)) -> int !ffi (ffi-write-ptr c 24 sh) sh)
+
+;; Opens database nm with search definitions; its handle, or the status of the call when that is not 0.
+(def- open-to ((c int) (sh int) (nm str) (defs str)) -> int !ffi
+  (let* ((out (tf/xalloc 8))
+         (fl (tf/xalloc 8))
+         (o (tf/xalloc 40))
+         (d (tf/xalloc-bytes defs)))
+    (ffi-write-i32 o 0 40)
+    (ffi-write-i32 o 4 2)
+    (ffi-write-i32 o 8 1)
+    (ffi-write-i32 o 12 0)
+    (ffi-write-ptr o 16 d)
+    (ffi-write-u64 o 24 (len defs))
+    (ffi-write-i32 o 32 0)
+    (ffi-write-i32 o 36 0)
+    (let* ((rc
+             (let ((k (ffi-read-ptr c 8)))
+               (cond
+                 ((not (= k 0))
+                  (c-ro-open-s sh nm 1 k out fl (ffi-ptr-add fl 4)))
+                 ((fx= (len defs) 0)
+                  (c-ro-open sh nm 1 out fl (ffi-ptr-add fl 4)))
+                 (t (c-ro-open-opts sh nm o out fl (ffi-ptr-add fl 4))))))
+           (db (if (fx= rc 0) (ffi-read-ptr out 0) rc)))
+      (tf/xfree out)
+      (tf/xfree fl)
+      (tf/xfree o)
+      (tf/xfree d)
+      db)))
+
+;; Creates nm with rows 1 and 2, the first one in a checkpoint and the second one, when wal is set, in the log.
+(def- first-release ((c int) (sh int) (nm str) (wal bool)) -> bool !ffi
+  (let* ((db (if (db-create c sh nm) (db-open c sh nm) 0)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8))
+         (ok (and (not (= db 0)) (fx= (db-write db 1 "one") 0) (or wal (fx= (db-write db 2 "two") 0)) (fx= (c-ro-ckpt db rp 65536 rl) 0)
+                  (or (not wal) (fx= (db-write db 2 "two") 0)) (fx= (c-ro-close db) 0))))
+    (tf/xfree rp) (tf/xfree rl)
+    ok))
+
+;; A list of open definitions that is well formed but needs more than the 12 MiB that a request may take: n lists of
+;; 60,000 nulls.
+(def- huge-defs ((n i64) (sb !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str sb) (huge-defs (fx- n 1) (strbuf-push-str! (tf/mv-list! sb 60000) (tf/repeat-byte 0 60000)))))
+
+;; True iff nm still opens, has row 1, takes a new row and closes.
+(def- healthy ((c int) (sh int) (nm str)) -> bool !ffi
+  (let ((db (db-open c sh nm)))
+    (and (not (= db 0)) (let ((ok (and (let ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+                                    (let ((got (h/op-get-pk-found db 1 rp 65536 rl)))
+                                      (tf/xfree rp) (tf/xfree rl) (and (car got) (cdr got)))) (db-use c db)))) (and (fx= (c-ro-close db) 0) ok)))))
+
+;; Runs an open of nm that must give status want and leave the database healthy. A handle is closed.
+(def- check-open ((chk int) (c int) (sh int) (nm str) (what str) (got int) (want i64)) -> bool (!io !ffi)
+  (progn
+    (if (> got 0) (c-ro-close got) 0)
+    (tf/chk-ok chk (= got want) (cat "open status: " what ": " (str got)))
+    (tf/chk-ok chk (healthy c sh nm) (cat "open status: " what ": the database is healthy"))))
+
+;; Opens nm with k as the seal keys (0: none).
+(def- open-with-keys ((c int) (sh int) (nm str) (k int)) -> int !ffi
+  (let* ((old (ffi-read-ptr c 8)) (_a (ffi-write-ptr c 8 k)) (db (open-to c sh nm "")))
+    (ffi-write-ptr c 8 old)
+    db))
+
+;; A sealed host refuses keys for a plain manifest and can open the same database without them.
+(def- open-plain-after-keys ((chk int) (sh int) (nm str) (k int) (slots i64)) -> int (!io !ffi)
+  (let* ((out (tf/xalloc 8)) (fl (tf/xalloc 8)) (d (ffi-ptr-add fl 4))
+         (what (cat nm ": " (str slots) " manifest slots"))
+         (keyed (c-ro-open-s sh nm 1 k out fl d)))
+    (if (fx= keyed 0) (c-ro-close (ffi-read-ptr out 0)) 0)
+    (tf/chk-ok chk (fx= keyed -17) (cat what " with keys: " (str keyed)))
+    (let* ((plain (c-ro-open sh nm 1 out fl d)) (db (if (fx= plain 0) (ffi-read-ptr out 0) 0)))
+      (tf/chk-ok chk (fx= plain 0) (cat what " without keys: " (str plain)))
+      (tf/xfree out) (tf/xfree fl)
+      db)))
+
+;; Check the profile refusal before and after a checkpoint adds the second manifest slot.
+(def- check-plain-with-keys ((chk int) (c int) (sh int) (nm str) (root str)) -> bool (!io !fs-ro !ffi !try)
+  (let* ((plain (ctx-new root nil)) (k (ffi-read-ptr c 8)) (made (db-create plain sh nm))
+         (dir (h/defopen-find-ed-dir (cat root "/AlienDB-Mobile-v1") nm))
+         (slot0 (cat dir "/manifest.0")) (slot1 (cat dir "/manifest.1"))
+         (rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+    (ctx-free plain)
+    (tf/chk-ok chk (and made (tf/file-exists-p slot0) (or (not (tf/file-exists-p slot1)) (tf/unlink-p slot1)))
+               (cat nm ": one manifest slot before open"))
+    (let* ((db (open-plain-after-keys chk sh nm k 1))
+           (checkpointed (and (> db 0) (fx= (db-write db 1 "one") 0) (fx= (c-ro-ckpt db rp 65536 rl) 0))))
+      (if (> db 0) (c-ro-close db) 0)
+      (tf/chk-ok chk (and checkpointed (tf/file-exists-p slot0) (tf/file-exists-p slot1))
+                 (cat nm ": checkpointed with two manifest slots")))
+    (tf/xfree rp) (tf/xfree rl)
+    (let ((db (open-plain-after-keys chk sh nm k 2)))
+      (tf/chk-ok chk (and (> db 0) (fx= (c-ro-close db) 0)) (cat nm ": plain database closes")))))
+
+;; Opens nm in a shell of its own that may use 6 MiB, or while the process can open no more files.
+(def- open-starved ((c int) (sh int) (nm str) (files bool)) -> int !ffi
+  (if files
+    (let* ((lim (tf/xalloc 16)) (old (tf/xalloc 16)) (_a (c-ro-getrlimit 7 old)) (_b (ffi-write-u64 lim 0 (tf/count-open-fds)))
+           (_c (ffi-write-u64 lim 8 (ffi-read-u64 old 8))) (_d (c-ro-setrlimit 7 lim)) (db (open-to c sh nm "")))
+      (c-ro-setrlimit 7 old) (tf/xfree lim) (tf/xfree old)
+      db)
+    (let* ((cfg (ffi-read-ptr c 0)) (_a (ffi-write-u64 cfg 16 6291456)) (s2 (shell-new c 0)) (_b (ffi-write-u64 cfg 16 0))
+           (db (open-to c s2 nm "")))
+      (c-ro-sh-del s2)
+      db)))
+
+;; Every failure of an open that says nothing about the files, in a shell of a kind.
+(def- check-statuses ((chk int) (c int) (kind i64) (root str)) -> bool (!io !fs-ro !ffi !try)
+  (let* ((sh (shell-new c kind)) (nm (if (fx= kind 0) "st_worker" "st_direct")) (defs (h/build-open-defs-mv 1 1.0)) (k (ffi-read-ptr c 8))
+         (id (tf/xalloc-bytes "fedcba9876543210FEDCBA9876543210")) (k2 (tf/xalloc 64)) (search (fx>= (c-ro-prof sh) 2)))
+    (tf/chk-ok chk (first-release c sh nm t) "open status: the database")
+    (if (= k 0)
+      (progn
+        (check-open chk c sh nm "bytes that are no value" (open-to c sh nm (tf/bytes-of (list 9 97 98 99))) -2)
+        (check-open chk c sh nm "a cut list" (open-to c sh nm (sub defs 0 (fx- (len defs) 3))) -2)
+        (check-open chk c sh nm "bytes after the list" (open-to c sh nm (cat defs (tf/bytes-of (list 0)))) -2)
+        (check-open chk c sh nm "definitions that need too much memory" (open-to c sh nm (huge-defs 30 (tf/mv-list! (strbuf-new 1900000) 30))) -11)) nil)
+    (check-open chk c sh nm "no memory for it in this process" (open-starved c sh nm nil) -11)
+    (check-open chk c sh nm "no file descriptor left" (open-starved c sh nm t) -7)
+    (tf/chk-ok chk (= (open-to c sh "st_none" "") -3) "open status: no such database")
+    (let* ((db (db-open c sh nm)) (two (open-to c sh nm "")))
+      (tf/chk-ok chk (and (= two -5) (fx= (c-ro-close db) 0)) "open status: open already"))
+    (ffi-write-ptr k2 0 (tf/xalloc-bytes "0123456789abcdef0123456789ABCDEF")) (ffi-write-u64 k2 8 32) (ffi-write-ptr k2 16 id) (ffi-write-u64 k2 24 32)
+    (if (= k 0)
+      (check-open chk c sh nm "keys for a database without a seal" (open-with-keys c sh nm k2) -17)
+      (progn
+        (check-plain-with-keys chk c sh (cat nm "_plain") root)
+        (check-open chk c sh nm "no key" (open-with-keys c sh nm 0) -17)
+        (ffi-write-u8 id 5 1)
+        (check-open chk c sh nm "a wrong key" (open-with-keys c sh nm k2) -18)
+        (ffi-write-u8 id 5 53) (ffi-write-u8 (ffi-read-ptr k2 0) 5 1)
+        (check-open chk c sh nm "the key of another database" (open-with-keys c sh nm k2) -19)))
+    (tf/xfree id) (tf/xfree (ffi-read-ptr k2 0)) (tf/xfree k2)
+    (if (and search (= k 0)) (check-index chk c sh (cat nm "_index")) t)
+    (tf/chk-ok chk (fx= (c-ro-sh-del sh) 0) "open status: the shell ends")))
+
+;; Registers version ver of a search index on table 1 of db, and whether a search with it works. rp and rl get the reply.
+(def- register ((db int) (ver i64) (rp int) (rl int)) -> bool !ffi (fx>= (h/exec-register-search db ver 1.0 t 2 t rp 65536 rl) 0))
+(def- finds ((db int) (rp int) (rl int)) -> bool !ffi (fx>= (h/exec-op-search db "one" 5 nil rp 65536 rl) 0))
+
+;; A new release has another search definition, which the open refuses. Its way out: open without definitions, register the
+;; index again, and from then on open with the new one.
+(def- check-index ((chk int) (c int) (sh int) (nm str)) -> bool (!io !ffi)
+  (let* ((made (db-create c sh nm)) (db (if made (db-open c sh nm) 0)) (rp (tf/xalloc 65536)) (rl (tf/xalloc 8)))
+    (tf/chk-ok chk (and (not (= db 0)) (register db 1 rp rl) (fx= (c-ro-ckpt db rp 65536 rl) 0) (fx= (db-write db 1 "one") 0) (fx= (c-ro-close db) 0))
+               "open status: a database with a search index")
+    (check-open chk c sh nm "another version of the search definition" (open-to c sh nm (h/build-open-defs-mv 2 1.0)) -1)
+    (let ((db (db-open c sh nm)))
+      (tf/chk-ok chk (and (not (= db 0)) (not (finds db rp rl)) (register db 2 rp rl) (finds db rp rl) (fx= (c-ro-ckpt db rp 65536 rl) 0) (fx= (c-ro-close db) 0))
+                 "open status: the index is made again"))
+    (let ((db (open-to c sh nm (h/build-open-defs-mv 2 1.0))))
+      (tf/chk-ok chk (and (> db 0) (fx= (c-ro-close db) 0)) "open status: the new search definition"))
+    (tf/xfree rp) (tf/xfree rl)
+    t))
+
+;; Writes rows pk to n - 1 of 9000 bytes.
+(def- fill-rows ((db int) (pk i64) (n i64)) -> bool !ffi
+  (or (fx>= pk n) (and (fx= (db-write db pk (tf/repeat-byte 98 9000)) 0) (fill-rows db (fx+ pk 1) n))))
+
+;; Creates nm with 150 long rows in a checkpoint and one more in the log. With a profile for it the table is synced, and the
+;; checkpoint has two files above 1 MiB, which the host reads in pieces.
+(def- damage-db ((c int) (sh int) (nm str)) -> bool !ffi
+  (let* ((sync (if (fx>= (c-ro-prof sh) 1) 1 0)) (k (ffi-read-ptr c 8)) (rp (tf/xalloc 4194304)) (rl (tf/xalloc 8))
+         (req (h/build-create-2col-ext "notes" "body" sync 0 (fx= sync 1) (fx* sync 9000) 1 1 8388608 1 "saltsalt")) (rq (tf/xalloc-bytes req))
+         (rc (if (= k 0) (c-ro-create sh nm 1 8388608 rq (len req) rp 4194304 rl) (c-ro-create-s sh nm 1 8388608 k rq (len req) rp 4194304 rl)))
+         (db (if (fx= rc 0) (db-open c sh nm) 0))
+         (ok (and (not (= db 0)) (fill-rows db 1 151) (fx= (c-ro-ckpt db rp 65536 rl) 0) (fx= (db-write db 151 "last") 0) (fx= (c-ro-close db) 0))))
+    (tf/xfree rq) (tf/xfree rp) (tf/xfree rl)
+    ok))
+
+;; The files of dir as (name . bytes), without the records of the store.
+(def- files-of ((dir str) (xs (list str))) -> (list (pair str str)) !fs-ro
+  (cond ((null xs) nil)
+        ((equal (sub (car xs) 0 1) ".") (files-of dir (cdr xs)))
+        (t (cons (cons (car xs) (read-file (cat dir "/" (car xs)))) (files-of dir (cdr xs))))))
+
+;; Makes dir hold exactly the files fs again.
+(def- restore ((dir str) (fs (list (pair str str)))) -> bool !ffi
+  (progn (remove-all dir (cdr (tf/read-dir-checked dir))) (put-files dir fs)))
+(def- remove-all ((dir str) (xs (list str))) -> bool !ffi
+  (or (null xs) (progn (if (equal (sub (car xs) 0 1) ".") nil (tf/unlink-p (cat dir "/" (car xs)))) (remove-all dir (cdr xs)))))
+(def- put-files ((dir str) (fs (list (pair str str)))) -> bool !ffi
+  (or (null fs) (and (put-one dir (car (car fs)) (cdr (car fs))) (put-files dir (cdr fs)))))
+(def- put-one ((dir str) (nm str) (b str)) -> bool !ffi
+  (let* ((p (tf/xalloc-bytes b)) (ok (tf/write-file-exact (cat dir "/" nm) p (len b)))) (tf/xfree p) ok))
+
+;; b with the byte at i changed.
+(def- flipped ((b str) (i i64)) -> str (cat (sub b 0 i) (tf/bytes-of (list (fxxor (byte b i) 65))) (sub b (fx+ i 1) (len b))))
+
+;; What the app is told about the database nm: the status of the open, or of the first checkpoint after it, for which the
+;; engine reads the rows. The engine's STATUS-CORRUPT (914) counts as "corrupt" (-6), as in every host.
+(def- told ((c int) (sh int) (nm str)) -> int !ffi
+  (let ((db (open-to c sh nm (strbuf-to-str (tf/mv-list! (strbuf-new 8) 0)))))
+    (if (< db 0) db
+      (let* ((rp (tf/xalloc 65536)) (rl (tf/xalloc 8)) (rc (c-ro-ckpt db rp 65536 rl)) (st (ffi-read-u32 rp 12)))
+        (c-ro-close db) (tf/xfree rp) (tf/xfree rl)
+        (cond ((not (fx= rc 0)) rc) ((= st 914) -6) (t st))))))
+
+;; Puts v in the place of the file f of all in dir, or removes it when it is to be "missing", and restores all after the app was told.
+(def- check-bad ((chk int) (c int) (sh int) (nm str) (dir str) (all (list (pair str str))) (f str) (what str) (v str)) -> bool (!io !fs-ro !ffi)
+  (let ((got (progn (if (equal what "missing") (tf/unlink-p (cat dir "/" f)) (put-one dir f v)) (told c sh nm))))
+    (tf/chk-ok chk (= got -6) (cat "damage: " f " " what ": " (str got)))
+    (tf/chk-ok chk (restore dir all) "damage: the files are restored")))
+
+;; The ways to damage a file with the bytes b. Only the start of a log is always damage: a bad end is what a crash leaves.
+(def- damages ((b str) (log bool)) -> (list (pair str str))
+  (let ((n (len b)))
+    (append (list (cons "missing" "") (cons "empty" "") (cons "byte 0" (flipped b 0)) (cons "byte 6" (flipped b 6))
+                  (cons "byte 8" (flipped b 8)) (cons "byte 20" (flipped b 20)))
+            (if log nil
+              (list (cons "byte in the middle" (flipped b (fx/ n 2))) (cons "last byte" (flipped b (fx- n 1)))
+                    (cons "one byte short" (sub b 0 (fx- n 1))) (cons "one byte long" (cat b "x")))))))
+
+;; Damages the files xs one by one in every way ds that is left for the first of them.
+(def- damage-each ((chk int) (c int) (sh int) (nm str) (dir str) (all (list (pair str str))) (xs (list (pair str str)))
+                   (ds (list (pair str str)))) -> bool (!io !fs-ro !ffi)
+  (cond ((not (null ds))
+         (check-bad chk c sh nm dir all (car (car xs)) (car (car ds)) (cdr (car ds)))
+         (damage-each chk c sh nm dir all xs (cdr ds)))
+        ((or (null xs) (null (cdr xs))) t)
+        (t (damage-each chk c sh nm dir all (cdr xs) (damages-of (car (cdr xs)))))))
+(def- damages-of ((f (pair str str))) -> (list (pair str str)) (damages (cdr f) (equal (sub (car f) 0 4) "log-")))
+
+;; Damaged files are always reported as such, also the parts of a sealed file that say which key and cipher it needs. The
+;; copy with the original files opens.
+(def- check-damage ((chk int) (c int) (kind i64) (root str)) -> bool (!io !fs-ro !ffi !try)
+  (let* ((sh (shell-new c kind)) (nm (if (fx= kind 0) "dm_worker" "dm_direct")) (made (damage-db c sh nm))
+         (dir (h/defopen-find-ed-dir (cat root "/AlienDB-Mobile-v1") nm)) (all (files-of dir (cdr (tf/read-dir-checked dir))))
+         (slots (keep-files all t)) (rest (keep-files all nil)))
+    (tf/chk-ok chk (and made (fx= (len slots) 2) (fx>= (len rest) (if (fx>= (c-ro-prof sh) 1) 4 3))) "damage: the database")
+    (damage-each chk c sh nm dir all rest (damages-of (car rest)))
+    (tf/chk-ok chk (and (put-one dir "manifest.0" (flipped (cdr (car slots)) 40)) (put-one dir "manifest.1" (flipped (cdr (car slots)) 40)) (= (told c sh nm) -6))
+               "damage: both manifests")
+    (tf/chk-ok chk (and (restore dir all) (= (told c sh nm) 0)) "damage: the healthy copy opens")
+    (tf/chk-ok chk (fx= (c-ro-sh-del sh) 0) "damage: the shell ends")))
+;; The manifests of fs, or the other files.
+(def- keep-files ((fs (list (pair str str))) (slots bool)) -> (list (pair str str))
+  (cond ((null fs) nil)
+        ((eq slots (equal (sub (car (car fs)) 0 4) "mani")) (cons (car fs) (keep-files (cdr fs) slots)))
+        (t (keep-files (cdr fs) slots))))
 
 ;; Keeps sh as the shell of the context.
 (def- shell-keep ((c int) (sh int)) -> int !ffi (ffi-write-ptr c 24 sh) sh)
@@ -477,6 +723,7 @@
     (check-cycles chk c mem)
     (check-two chk c 0 "worker shells")
     (check-two chk c 1 "direct shells")
+    (check-statuses chk c 0 dir) (check-statuses chk c 1 dir) (check-damage chk c 0 dir) (check-damage chk c 1 dir)
     (let* ((keys (free-keys)) (b (th/threads-start 3 thread-main)) (cs (thread-ctxs dir (equal kind "seal") 3)))
       (tf/chk-ok chk (all-ready cs) "each thread has a context with a database")
       (tf/chk-ok chk (thread-rounds b c 0 20) "threads that used the library before")

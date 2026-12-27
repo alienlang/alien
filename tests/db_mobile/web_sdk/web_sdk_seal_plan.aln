@@ -116,6 +116,10 @@
     `(
       (bind "plainErr"
         ,(wp/try-db "AlienDBMobile" "open" "PlainWebDb" '(entry "profile" "core") '(entry "seal" (ref "cfg")) (wp/host-option "h28")))
+      (bind "plainDb"
+        ,(wp/await-db "AlienDBMobile" "open" "PlainWebDb" '(entry "profile" "core") (wp/host-option "h28")))
+      (await (call (field (ref "plainDb") "close")))
+      (bind "plainReopens" (true))
       (await (call (field (ref "AlienDBMobile") "destroy") "PlainWebDb" (object (entry "host" (ref "h28")))))
       (bind "o29" (call (ref "mkOpfs")))
       (bind "h29" ,(wp/core-host "o29" 998 1024))
@@ -258,7 +262,7 @@
               (entry "g2Ok" (ref "g2Ok"))
               (entry "rbErr" (ref "rbErr"))
               (entry "g3Ok" (ref "g3Ok"))
-              (entry "plainErr" (ref "plainErr"))))
+              (entry "plainErr" (ref "plainErr")) (entry "plainReopens" (ref "plainReopens"))))
           (entry "s29"
             (object (entry "admeHdr" (ref "admeHdr")) (entry "dgErr" (ref "dgErr")) (entry "respAdme" (ref "respAdme"))
               (entry "s29Conv" (ref "s29Conv"))

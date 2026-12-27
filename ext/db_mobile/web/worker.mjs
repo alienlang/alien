@@ -312,9 +312,10 @@ export class AlienDBWorkerHost {
     }
   }
   async _openPrepareSeal(ctx, sealSnap, sealSrc, sealWasmUrl, state = {}) {
-    const slots = [ctx.slot0Bytes, ctx.slot1Bytes];
-    if (!sealSnap) return C.need(slots.some(C.isSealedManifestSlotBytes) ? null : { slots },
-      'unsupported-profile', 'sealed db requires seal key');
+    const slots = [ctx.slot0Bytes, ctx.slot1Bytes], valid = slots.filter(C.isAdmnStructurallyValid);
+    C.need(!valid.length || valid.some(C.isSealedManifestSlotBytes) === !!sealSnap || null,
+      'unsupported-profile', 'only a sealed db has a seal key');
+    if (!sealSnap) return { slots };
     const sb = (state.sealBridge = await this._resolveSealBridge(sealSrc, sealWasmUrl));
     state.sealKr = sb.openKeyring(sealSnap);
     const pk = sb.selectAndOpenManifest(state.sealKr, sealSnap.minGeneration ?? 0n, slots[0], slots[1]);
@@ -748,7 +749,7 @@ export class AlienDBWorkerHost {
         const sh = (await db.session._acquireHandle(n)).handle;
         if (sh.getSize() !== mt.length
             || !C.verifySegReader((o, d) => sh.read(d, { at: o }), mt.length, mt.crc32c >>> 0, k, fmt))
-          throw dbErr('database-corrupt', `readback ${n}`);
+          throw dbErr('persist-failed', `readback ${n}`);
       }
       return manB;
     }

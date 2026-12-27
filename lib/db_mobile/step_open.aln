@@ -350,7 +350,7 @@
              ((not op-ok) (res/Err (sc/STATUS-UNSUPPORTED-PROFILE)))
              (t
               (match (en/eng-apply-replay-frame-opt eng op lsn pay (fx<= lsn (sg/manifest-durable-frontier m0)) allow-cmp)
-                ((res/Err ee) (res/Err (sc/status-from-eng ee)))
+                ((res/Err ee) (res/Err (sc/status-from-stored (sc/status-from-eng ee))))
                 ((res/Ok eng1)
                  (let* ((sfrs1 (if (and want-sync (or (fx= op (lg/ADML-OP-WRITE)) (fx= op (lg/ADML-OP-GROUP))
                                                       (fx= op (lg/ADML-OP-SYNC-MERGE)) (fx= op (lg/ADML-OP-MIGRATE))))
@@ -651,9 +651,11 @@
                          (and is-log (or (has (ss/corestate-loaded-logs st) nm)
                                          (and (not (null ls0)) (has (car (cdr ls0)) (rc/parse-log-seq nm)))))
                          (and (not (equal cname "")) (not same?))
-                         (fx> tot max-sz) (and (not is-log) (or (null se) (not (fx= tot (sg/segentry-length se)))))
-                         (not (fx= off cbytes)) (fx> (fx+ off clen) tot))
+                         (and (not is-log) (fx> tot max-sz)) (not (fx= off cbytes)) (fx> (fx+ off clen) tot))
                      (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
+                    ;; The host passes the size of the file.
+                    ((if (null se) (fx> tot max-sz) (not (fx= tot (sg/segentry-length se))))
+                     (ss/core-fail-code st (sc/STATUS-CORRUPT)))
                     (stream-log
                      (let* ((nbytes (fx+ cbytes clen)))
                        (advance-open-logs st m0 (ss/corestate-loaded-segs st) (ss/corestate-loaded-logs st)

@@ -326,43 +326,51 @@
 ;; Section 3: Zero-GC ADMR/ABI/Seal Status Mapping, Command Packing & Tables
 ;; ---------------------------------------------------------------------------
 
+;; AdmStatus of the ADMR error status c.
+(def- adm_s_map_admr ((c i64)) -> i64
+  (return
+    (cond
+      ((and (>= c 101) (<= c 115))
+       (cond
+         ((or (= c 101) (= c 102) (= c 104)) -1)
+         ((= c 103) -3)
+         ((= c 105) -13)
+         ((<= c 108) -20)
+         ((= c 110) -10)
+         ((= c 112) -6)
+         ((= c 114) -2)
+         ((= c 115) -17)
+         (t -11)))
+      ((and (>= c 201) (<= c 207)) (cond ((<= c 202) -1) ((<= c 205) -11) ((= c 206) -20) (t -6)))
+      ((and (>= c 401) (<= c 412)) (cond ((= c 401) -1) ((or (= c 410) (= c 412)) -11) (t -6)))
+      ((and (>= c 501) (<= c 516)) (cond ((= c 515) -10) ((= c 516) -11) (t -1)))
+      ((and (>= c 651) (<= c 663)) (if (= c 651) -1 -6))
+      ((and (>= c 701) (<= c 706)) (cond ((<= c 704) -1) ((= c 705) -11) (t -6)))
+      ((or (= c 1) (= c 14)) -11)
+      ((or (= c 901) (= c 902) (= c 908)) -1)
+      ((= c 903) -5)
+      ((or (= c 904) (= c 910)) -17)
+      ((= c 905) -8)
+      ((= c 909) -13)
+      ((= c 911) -4)
+      ((= c 912) -3)
+      ((= c 913) -20)
+      ((= c 914) -6)
+      (t -2))))
+
 ;; Map ADMR status (kind 0), vec ADMR status (kind 1), engine ABI error (kind 2), or seal error (kind 3) to AdmStatus.
+;; An app may restore or delete a database on CORRUPT (-6), so only a status that proves bad stored bytes maps to it: a
+;; recovery error, a bad segment, or STATUS-CORRUPT. One that is not listed is an answer that this host cannot read (-2).
 (def adm_s_map_status ((kind i64) (c i64)) -> i64
   (if (and (= c 0) (u<= kind 1)) (return 0))
   (let ((k i64 kind))
     (if (= k 1)
       (progn
-        (if (and (>= c 701) (<= c 706))
-          (progn (if (<= c 704) (return -1)) (if (= c 705) (return -11)) (return -6)))
-        (if (or (= c 1) (= c 111)) (return -11))
-        (if (= c 110) (return -10))
-        (if (or (= c 103) (= c 908) (= c 912)) (return -3))
-        (if (or (= c 104) (= c 106) (= c 902)) (return -1))
-        (set! k 0)))
-    (if (= k 0)
-      (progn
-        (if (>= c 900)
-          (progn
-            (if (= c 901) (return -1))
-            (if (= c 904) (return -12))
-            (if (= c 905) (return -8))
-            (if (= c 909) (return -13))
-            (if (= c 912) (return -3))
-            (if (= c 913) (return -20))
-            (return -6)))
         (if (= c 1) (return -11))
-        (if (= c 115) (return -17))
-        (if (and (>= c 101) (<= c 113))
-          (progn
-            (if (or (= c 101) (= c 102) (= c 104)) (return -1))
-            (if (= c 103) (return -3))
-            (if (= c 105) (return -13))
-            (if (<= c 108) (return -20))
-            (if (= c 110) (return -10))
-            (if (or (= c 109) (= c 111) (= c 113)) (return -11))
-            (return -6)))
-        (if (and (>= c 201) (<= c 205)) (return (if (<= c 202) -1 -11)))
-        (return -6)))
+        (if (or (= c 103) (= c 908)) (return -3))
+        (if (= c 106) (return -1))
+        (set! k 0)))
+    (if (= k 0) (return (call-leaf adm_s_map_admr c)))
     (if (= k 2)
       (progn
         (if (or (= c -1) (= c -2) (= c -4)) (return -1))
@@ -378,10 +386,11 @@
         (if (or (= c -1) (= c -18)) (return -17))
         (if (or (= c -2) (= c -3) (= c -6) (= c -19)) (return -19))
         (if (or (= c -7) (= c -8) (= c -20)) (return -18))
-        (if (or (= c -104) (= c -105)) (return -11))
+        (if (or (= c -23) (= c -104) (= c -105)) (return -11))
         (if (or (= c -101) (= c -102) (= c -103)) (return -1))
-        (return -6)))
-    (return -6)))
+        ;; Bad salt, length through slot conflict, or a truncated or corrupt log.
+        (if (or (= c -4) (and (>= c -17) (<= c -9)) (= c -21) (= c -22)) (return -6))))
+    (return -2)))
 
 ;; Vector binding is optional only for the transport's explicit unsupported reply.
 (def adm_s_open_bind_reply ((direct i64) (st i64) (rc i64)) -> i64
@@ -389,9 +398,11 @@
   (if (= rc 0) (return 1))
   (return (if (= rc (if (!= direct 0) -15 -4)) 0 (call-leaf adm_s_map_status 2 rc))))
 
-;; A keyring open returns a handle, close returns zero, and buffer operations return a bounded byte count.
+;; A keyring open returns a handle, close returns zero, and buffer operations return a bounded byte count. The manifest
+;; has proved the keys before a segment (3) or a log (5, 7) is opened, so another suite or id in its header is damage (-6).
 (def adm_s_seal_reply ((kind i64) (rc i64) (cap i64)) -> i64
   (if (= kind 11) (return (if (= rc 0) 0 (call-leaf adm_s_map_status 3 rc))))
+  (if (and (or (= rc -1) (= rc -6)) (or (= kind 3) (= kind 5) (= kind 7))) (return -6))
   (if (< rc 0) (return (call-leaf adm_s_map_status 3 rc)))
   (if (or (= rc 0) (and (!= kind 10) (> rc cap))) (return -13))
   (return (if (and (= kind 0) (!= rc cap)) -6 0)))

@@ -296,7 +296,8 @@ const mapWasmErr = (k, def) => (rc, ctx) => {
   const n = Number(rc), p = wcErrStr(k, isI32(n) ? n : def).split('|');
   return dbErr(p[0], `${ctx}: ${p[1]} (${rc})`, n);
 };
-export const mapAbiError = mapWasmErr(2, -99), mapSealError = mapWasmErr(3, -999);
+export const mapAbiError = mapWasmErr(2, -99);
+export const mapSealError = (rc, fn) => mapWasmErr(/segment_open|log_header_open|unseal/.test(fn) ? 8 : 3, -999)(rc, fn);
 const wcCtlI = (k, a, b = 0) => wcCall((w) => w.e.adm_web_ctl_i(k, a, b));
 export const admqWasmBudget = (rl, b = ADMP_WASM_TOTAL_CAP) => (!Number.isSafeInteger(rl) || rl < 0
   || !Number.isSafeInteger(b) || b < 0 ? 0

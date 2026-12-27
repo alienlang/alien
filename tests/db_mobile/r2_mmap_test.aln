@@ -423,7 +423,7 @@
       ((not (fx= (cdr sh-fail) cap-err)) 8)
       ((not (fx= (cdr v2-fail) cap-err)) 9)
       ((not (fx= (cdr host-log) cap-err)) 10)
-      ((not (fx= (cdr host-tot) bad-req)) 11)
+      ((not (fx= (cdr host-tot) (sc/STATUS-CORRUPT))) 11)
       ((not (and (fx= (cdr lo-c0) 0) (fx= (cdr lo-il) bad-req) (fx= (cdr lo-if) bad-req)
                  (fx= (cdr lo-ic) bad-req) (fx= lo-le bad-req) (fx= (cdr lo-c1) 0))) 12)
       (t 0))))
@@ -640,7 +640,7 @@
                              (pr/MvList (vec (pr/MvStr "log-1.adml") (pr/MvInt 0) (pr/MvInt (len l1-b))
                                              (pr/MvBytes l1-b) (pr/MvBool nil)))))
          (late-seg (exec-full (car oo3) (pr/OP-LOAD) (pr/MvList (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes gen-b) (pr/MvBool nil)))))
-         ;; Hostile tot > 16 MiB on OP-LOAD-CHUNK -> 901.
+         ;; A log file of more than 16 MiB on OP-LOAD-CHUNK is damaged -> 914.
          (over-16m (exec-full (car oo1) (pr/OP-LOAD-CHUNK)
                               (pr/MvList (vec (pr/MvStr "log-1.adml") (pr/MvInt 0) (pr/MvInt 16777217)
                                               (pr/MvBytes "abcd") (pr/MvBool nil)))))
@@ -693,7 +693,7 @@
       ((not (and (fx= (cdr oo2) 0) (fx= (cdr oo3) 0) (fx= (cdr oo4) 0) (fx= (cdr oo5) 0))) 1)
       ((not (and (equal (get-col1-str (cdr oog1)) "row-one-alpha") (equal (get-col1-str (cdr oog2)) "row-two-beta"))) 2)
       ((not (and (fx= (cdr dup-log) bad-req) (fx= (cdr dup-chk) bad-req) (fx= (cdr late-seg) bad-req)
-                 (fx= (cdr over-16m) bad-req) (fx= (cdr mc3) 0) (fx= (cdr late-pruned) bad-req))) 3)
+                 (fx= (cdr over-16m) (sc/STATUS-CORRUPT)) (fx= (cdr mc3) 0) (fx= (cdr late-pruned) bad-req))) 3)
       ((not (and (fx= (cdr h-bud) cap-err) (fx= (cdr h-20m) cor-err))) 4)
       ((not (and (fx= (cdr h-tr1) tr-err) (fx= h-tr2 tr-err) (fx= (cdr h-tr-cut) tr-err))) 5)
       (t 0))))
