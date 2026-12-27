@@ -3,7 +3,8 @@
 ;;; End-to-end Pure-Alien FFI + whitebox host test suite for ALDW streaming dataloader
 ;;; (ext/ml/rt_dw_stream.h / ext/ml/rt_dw_stream.c).
 ;;; Replaces ext/ml/test_rt_dw_stream.c with full CPU + live-CUDA (honoring RT_DW_REQUIRE_CUDA=1),
-;;; custom-source, and whitebox faulted-CUDA-cleanup/zero-length-RAW-decode coverage.
+;;; custom-source, and whitebox faulted-CUDA-cleanup/zero-length-RAW-decode coverage. On Linux a mock libcuda.so.1
+;;; that emulates the three kernels also drives the CUDA backend and fails every driver call in turn.
 
 (import sh :as sh)
 (import str :as s)
@@ -148,6 +149,7 @@
       "#include <stdio.h>"
       "#include <sched.h>"
       "#include <time.h>"
+      "extern int32_t dw_fs_decode_column(uint8_t *dst, uint64_t n, uint32_t w, uint32_t tag, int32_t flt, const uint8_t *src, uint64_t sn);"
       "#define CK(x) do { if (!(x)) { fprintf(stderr, \"FAIL whitebox %d: %s\\n\", __LINE__, #x); return 1; } } while (0)"
       "static double wb_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }"
       "static unsigned mf_slabs, mf_stage, mf_host, sd_calls, mu_calls, ed_calls;"
@@ -168,15 +170,6 @@
       "  CK(dw_fs_decode_column(NULL, 1, 4, RT_DW_RAW, 0, r4, 4) == 0);"
       "  CK(dw_fs_decode_column(ro, 1, 4, RT_DW_RAW, 0, NULL, 4) == 0);"
       "  CK(dw_fs_decode_column(ro, 1, 0, RT_DW_RAW, 0, r4, 0) == 0);"
-      "  /* A failed open returns no source, sets errno and leaves no descriptor open. */"
-      "  int dg[2], low = dup(0); CK(low >= 0 && close(low) == 0 && socketpair(AF_UNIX, SOCK_DGRAM, 0, dg) == 0);"
-      "  int next = dup(0); CK(next >= 0 && close(next) == 0);"
-      "#define REFUSED(open, err) do { errno = 0; rt_dw_source_t s_ = (open); int e_ = errno, d_ = dup(0); \\"
-      "    CK(!s_.read_batch && !s_.close && !s_.ctx && e_ == (err) && d_ == next && close(d_) == 0); } while (0)"
-      "  REFUSED(rt_dw_source_file_open(NULL), EINVAL); REFUSED(rt_dw_source_file_open(\"/\"), EINVAL);"
-      "  REFUSED(rt_dw_source_file_open(\"/no/such/file\"), ENOENT); REFUSED(rt_dw_source_fd_open(-1), EBADF);"
-      "  REFUSED(rt_dw_source_fd_open(dg[0]), EINVAL); REFUSED(rt_dw_source_mem_open(NULL, 1), EINVAL);"
-      "  close(dg[0]); close(dg[1]);"
       "  uint8_t zf[RT_DW_HEADER_BYTES + 4] = {0};"
       "  rt_dw_stream_config_t c = {.batch_size=2, .backend=RT_DW_CPU, .sparse_offset_dtype=RT_FFI_I32, .max_frame_bytes=sizeof(zf)};"
       "  put_le(zf+0, RT_DW_MAGIC, 4); put_le(zf+4, 1, 4); put_le(zf+8, RT_DW_HEADER_BYTES, 4);"
@@ -214,6 +207,173 @@
       "  }"
       "  puts(\"[PASS] faulted CUDA release/destroy quarantine & zero-len RAW decode\"); return 0; }")
     "\n"))
+
+;; Mock libcuda.so.1: checks call arguments, counts live objects, emulates the ALDW kernels and fails one chosen call.
+(def- dw-mock-cuda-src () -> str
+  (string-join
+    (list
+      "#include <math.h>"
+      "#include <pthread.h>"
+      "#include <stdint.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#define EX __attribute__((visibility(\"default\")))"
+      "static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static pthread_t main_t; static uintptr_t next_h; static int cnt[2][24], f_sym, f_k, f_role;"
+      "/* Live allocations, live handles, and whether the selected call failed. */"
+      "EX int mock_state[3];"
+      "/* Fails call k of driver symbol sym on the thread that called this (role 0) or on any other thread (role 1). */"
+      "EX void mock_reset(int sym, int k, int role) { main_t = pthread_self(); next_h = 0x1000; memset(cnt, 0, sizeof(cnt)); memset(mock_state, 0, sizeof(mock_state)); f_sym = sym; f_k = k; f_role = role; }"
+      "static int hit(int sym) { int r = !pthread_equal(pthread_self(), main_t); pthread_mutex_lock(&mu); int bad = cnt[r][sym]++ == f_k && sym == f_sym && r == f_role; mock_state[2] |= bad; pthread_mutex_unlock(&mu); return bad; }"
+      "static void add(int i, int n) { pthread_mutex_lock(&mu); mock_state[i] += n; pthread_mutex_unlock(&mu); }"
+      "static int mem(int sym, void **p, size_t n) { if (hit(sym) || posix_memalign(p, 256, n)) return 1; memset(*p, 0xee, n); add(0, 1); return 0; }"
+      "static int drop(int sym, void *p) { free(p); add(0, -1); return hit(sym); }"
+      "static int make(int sym, void **h) { if (hit(sym)) return 1; add(1, 1); *h = (void *)next_h++; return 0; }"
+      "static int gone(int sym) { add(1, -1); return hit(sym); }"
+      "#define PTR(x) ((void *)(uintptr_t)(x))"
+      "EX int cuInit(unsigned f) { return hit(0) || f; }"
+      "EX int cuCtxGetCurrent(void **c) { *c = PTR(0xc7); return hit(1); }"
+      "EX int cuCtxGetDevice(int *d) { *d = 3; return hit(2); }"
+      "EX int cuDeviceGetAttribute(int *v, int a, int d) { *v = 8; return hit(3) || a != 75 || d != 3; }"
+      "EX int cuCtxPushCurrent_v2(void *c) { return hit(4) || c != PTR(0xc7); }"
+      "EX int cuCtxPopCurrent_v2(void **c) { *c = PTR(0xc7); return hit(5); }"
+      "EX int cuMemHostAlloc(void **p, size_t n, unsigned f) { return f != 5 || mem(6, p, n); }"
+      "EX int cuMemFreeHost(void *p) { return drop(7, p); }"
+      "EX int cuMemAlloc_v2(uint64_t *p, size_t n) { void *q = NULL; int r = mem(8, &q, n); if (!r) *p = (uintptr_t)q; return r; }"
+      "EX int cuMemFree_v2(uint64_t p) { return drop(9, PTR(p)); }"
+      "EX int cuMemcpyHtoD_v2(uint64_t d, const void *s, size_t n) { if (hit(10)) return 1; memcpy(PTR(d), s, n); return 0; }"
+      "EX int cuMemcpyHtoDAsync_v2(uint64_t d, const void *s, size_t n, void *q) { if (hit(11) || !q || !n) return 1; memcpy(PTR(d), s, n); return 0; }"
+      "EX int cuModuleLoadDataEx(void **m, const void *i, unsigned n, void *o, void **v) { return !i || n || o || v || make(12, m); }"
+      "EX int cuModuleUnload(void *m) { return !m || gone(13); }"
+      "EX int cuModuleGetFunction(void **f, void *m, const char *n) { static const char *const k[3] = {\"dw_stream_dense_preproc_bf16\", \"dw_stream_jagged_hash_mod\", \"dw_stream_uhm_trunc_pad\"};"
+      "  if (hit(14) || !m) return 1;"
+      "  for (int i = 0; i < 3; ++i) if (!strcmp(n, k[i])) { *f = PTR(0xd0 + i); return 0; }"
+      "  return 1; }"
+      "EX int cuStreamCreate(void **s, unsigned f) { return f != 1 || make(15, s); }"
+      "EX int cuStreamDestroy_v2(void *s) { return !s || gone(16); }"
+      "EX int cuStreamSynchronize(void *s) { return hit(17) || !s; }"
+      "EX int cuStreamWaitEvent(void *s, void *e, unsigned f) { return hit(18) || !s || !e || f; }"
+      "EX int cuEventCreate(void **e, unsigned f) { return f != 2 || make(19, e); }"
+      "EX int cuEventDestroy_v2(void *e) { return !e || gone(20); }"
+      "EX int cuEventRecord(void *e, void *s) { return hit(21) || !e || !s; }"
+      "EX int cuEventSynchronize(void *e) { return hit(22) || !e; }"
+      "static uint16_t dense(float x, float m, float iv) { x = !isfinite(x) || x < 0 ? 0 : x > 1e6f ? 1e6f : x; float s = ((float)log1p((double)x) - m) * iv; s = !(s >= -10.0f) ? -10.0f : s > 10.0f ? 10.0f : s;"
+      "  uint32_t u; memcpy(&u, &s, 4); return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16); }"
+      "static uint64_t mur(uint64_t x, uint64_t rows) { x ^= x >> 33; x *= 0xff51afd7ed558ccdu; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53u; x ^= x >> 33; return x % rows; }"
+      "/* Emulates the three kernels from their PTX parameter order; each last parameter is a null fault cell. */"
+      "EX int cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sh, void *s, void **pv, void **ex) {"
+      "  int k = (int)((uintptr_t)f - 0xd0), n = k == 0 ? 9 : k == 1 ? 12 : 8; uint64_t v[12] = {0};"
+      "  if (hit(23) || !gx || gy != 1 || gz != 1 || bx != 256 || by != 1 || bz != 1 || sh || !s || ex) return 1;"
+      "  for (int i = 0; i < n; ++i) memcpy(&v[i], pv[i], k == 1 && i == 10 ? 4 : 8);"
+      "  if (v[n - 1]) return 1;"
+      "#define AT(T, i) ((T *)PTR(v[i]))"
+      "#define OFF(i) (v[10] ? AT(uint64_t, 2)[i] : AT(uint32_t, 2)[i])"
+      "  if (k == 0) for (uint64_t i = 0; i < v[1]; ++i) AT(uint16_t, 6)[i] = dense(AT(float, 0)[i], AT(float, 2)[i % v[3]], AT(float, 4)[i % v[5]]);"
+      "  if (k == 1) for (uint64_t t = 0; t < v[5]; ++t) for (uint64_t i = OFF(t * v[8]); i < OFF((t + 1) * v[8]); ++i) AT(uint64_t, 6)[i] = mur(AT(uint64_t, 0)[i] ^ v[9], AT(uint64_t, 4)[t]);"
+      "  if (k == 2) for (uint64_t r = 0; r + 1 < v[1]; ++r) { uint64_t a = AT(uint64_t, 0)[r], z = AT(uint64_t, 0)[r + 1], take = z - a < v[6] ? z - a : v[6];"
+      "    for (uint64_t c = 0; c < v[6]; ++c) AT(uint64_t, 4)[r * v[6] + c] = c < take ? AT(uint64_t, 2)[z - take + c] : 0; }"
+      "  return 0; }")
+    "\n"))
+
+;; Streams through the mock driver, comparing every batch with the CPU backend and every failure with its unwinding.
+(def- dw-mock-probe-src () -> str
+  (string-join
+    (list
+      "#ifndef _GNU_SOURCE"
+      "#define _GNU_SOURCE"
+      "#endif"
+      "#include \"rt_dw_stream.h\""
+      "#include <dlfcn.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <time.h>"
+      "#include <unistd.h>"
+      "#define CK(x) do { if (!(x)) { fprintf(stderr, \"FAIL mock CUDA line %d: %s (shape %d backend %u fail %d.%d.%d)\\n\", __LINE__, #x, at[0], (unsigned)at[1], at[2], at[3], at[4]); exit(1); } } while (0)"
+      "enum { BATCHES = 6 };"
+      "typedef struct { uint32_t B, D, T, S, M, L; int i32; } Shape;"
+      "static int at[5]; static uint8_t shard[1 << 15]; static size_t slen; static uint64_t rs = 88172645463325252u, gold[BATCHES];"
+      "static uint64_t rnd(uint64_t n) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return rs % n; }"
+      "static void put(uint8_t *p, uint64_t v, size_t w) { for (size_t i = 0; i < w; ++i) p[i] = (uint8_t)(v >> (8 * i)); }"
+      "static void frame(const Shape *h) {"
+      "  uint8_t *f = shard + slen; uint64_t ns = h->T ? rnd(9) : 0, nu = 0, prev = 0, lens[16]; size_t o = 120, w = h->i32 ? 4 : 8; int c = 0;"
+      "  for (uint32_t i = 0; i < h->B * h->S; ++i) nu += lens[i] = rnd(5);"
+      "#define COL put(f + 64 + 8 * c++, o, 8)"
+      "  COL; for (uint32_t i = 0; i < h->B * h->D; ++i, o += 4) { float x = (float)rnd(10000) / 7.0f - 100.0f; memcpy(f + o, &x, 4); }"
+      "  COL; for (uint32_t i = 0; i <= h->B * h->T; ++i, o += w) { if (i) prev = i == h->B * h->T ? ns : prev + rnd(ns - prev + 1); put(f + o, prev, w); }"
+      "  COL; for (uint64_t i = 0; i < ns; ++i, o += 8) put(f + o, rnd(UINT64_MAX), 8);"
+      "  COL; for (uint32_t i = 0; i < h->B * h->S; ++i, o += 4) put(f + o, lens[i], 4);"
+      "  COL; for (uint64_t i = 0; i < nu; ++i, o += 8) put(f + o, rnd(UINT64_MAX), 8);"
+      "  for (int k = 0; k < 2; ++k) { COL; for (uint32_t i = 0; i < h->B * h->L; ++i, o += 4) put(f + o, rnd(UINT32_MAX), 4); }"
+      "  uint32_t head[10] = {RT_DW_MAGIC, 1, 120, h->i32 ? RT_DW_OFFSET_I32 : 0, h->B, h->D, h->T, h->S, h->M, h->L};"
+      "  for (int i = 0; i < 10; ++i) put(f + 4 * i, head[i], 4);"
+      "  put(f + 40, ns, 8); put(f + 48, nu, 8); put(f + 56, o, 8); slen += o; }"
+      "static uint64_t digest(const rt_dw_gpu_slab_t *v, int i32) { static const size_t sz[6] = {2, 8, 8, 8, 4, 4}; uint64_t d = v->sequence + 1;"
+      "  for (int i = 0; i < 6; ++i) { const uint8_t *p = (const uint8_t *)(uintptr_t)v->args[i].dev_ptr; for (size_t j = 0; j < (i == 1 && i32 ? 4 : sz[i]) * (size_t)v->args[i].numel; ++j) d = (d ^ p[j]) * 1099511628211u; }"
+      "  return d; }"
+      "/* Streams every batch, checking contents against the CPU backend. Returns the create status; *end is the last acquire's. */"
+      "static int run(const Shape *h, uint32_t backend, int *end, int *closed, uint32_t *used) {"
+      "  static const uint64_t rows[3] = {17, 1000000007, (UINT64_C(1) << 61) + 5}; static const float mean[4] = {-2, -1, 0, 1}, inv[4] = {0.25f, 0.5f, 0.75f, 1.0f};"
+      "  rt_dw_stream_config_t c = {h->B, h->D, h->T, h->S, h->M, h->L, backend, 0, h->i32 ? RT_FFI_I32 : RT_FFI_I64, h->T ? 9 : 0, h->S ? 4 * h->B * h->S : 0, 8192, rows, 0xfeedfacecafebeefu, mean, inv};"
+      "  rt_dw_stream_t *st = NULL; rt_dw_source_t src = rt_dw_source_mem_open(shard, slen); rt_dw_gpu_slab_t v; *end = *closed = 0; *used = 0;"
+      "  uint64_t q = backend == RT_DW_CPU ? 0 : 0x77; int n = 0, rc = rt_dw_stream_create(&st, src, &c);"
+      "  if (rc) { CK(!st); src.close(src.ctx); return rc; }"
+      "  CK(rt_dw_stream_start(st) == RT_DW_OK && rt_dw_stream_start(st) == RT_DW_INVALID);"
+      "  for (;; ++n) {"
+      "    time_t dl = time(NULL) + 20;"
+      "    /* After an AUTO fallback the CPU backend refuses a compute stream. */"
+      "    while ((rc = rt_dw_stream_acquire_gpu_batch(st, q, &v)) == RT_DW_AGAIN || (rc == RT_DW_INVALID && q)) { CK(time(NULL) < dl); if (rc < 0) q = 0; usleep(50); }"
+      "    if (rc) break;"
+      "    *used = v.backend; uint64_t d = digest(&v, h->i32);"
+      "    if (backend == RT_DW_CPU) gold[n] = d;"
+      "    CK(n < BATCHES && v.sequence == (uint64_t)n && d == gold[n] && (n != 1 || at[2] == 1 || rt_dw_stream_destroy(st) == RT_DW_BUSY));"
+      "    if ((rc = rt_dw_stream_release_gpu_batch(st, &v))) break;"
+      "    CK(rt_dw_stream_release_gpu_batch(st, &v) == RT_DW_INVALID);"
+      "  }"
+      "  *end = rc; CK(rc != RT_DW_EOF || n == BATCHES);"
+      "  /* A failed context query leaves the stream intact, so the caller can retry. */"
+      "  if ((*closed = rt_dw_stream_destroy(st)) == RT_DW_INVALID) { CK(rt_dw_stream_destroy(st) == RT_DW_OK); }"
+      "  return 0; }"
+      "int main(void) {"
+      "  static const Shape shapes[4] = {{3, 4, 2, 2, 3, 2, 0}, {2, 3, 3, 1, 2, 1, 1}, {2, 0, 3, 0, 0, 0, 1}, {1, 1, 0, 1, 2, 0, 0}};"
+      "  void *lib = dlopen(\"libcuda.so.1\", RTLD_NOW | RTLD_LOCAL), *p = lib ? dlsym(lib, \"mock_reset\") : NULL; void (*reset)(int, int, int); int *state = lib ? dlsym(lib, \"mock_state\") : NULL;"
+      "  if (!p || !state) { fprintf(stderr, \"FAIL mock CUDA driver not loaded\\n\"); return 1; }"
+      "  memcpy(&reset, &p, sizeof(p)); int hits = 0, end, closed; uint32_t used;"
+      "  for (int s = 0; s < 4; ++s) {"
+      "    slen = 0; for (int i = 0; i < BATCHES; ++i) frame(&shapes[s]);"
+      "    memset(at, 0, sizeof(at)); at[0] = s; at[1] = 1; CK(run(&shapes[s], RT_DW_CPU, &end, &closed, &used) == 0 && end == RT_DW_EOF && !closed);"
+      "    for (int sym = -1; sym < 24; ++sym) for (int role = 0; role < 2; ++role) for (uint32_t be = 0; be < 3; be += 2) for (int k = 0;; ++k) {"
+      "      at[1] = (int)be; at[2] = sym; at[3] = k; at[4] = role; reset(sym, k, role);"
+      "      int rc = run(&shapes[s], be, &end, &closed, &used), failed = state[2], open = sym <= 3 && !k, faulted = sym == 21 && !role && failed;"
+      "      if (!failed) { CK(!rc && end == RT_DW_EOF && !closed && used == RT_DW_CUDA && !state[0] && !state[1]); break; }"
+      "      ++hits;"
+      "      if (role) CK(!rc && end == RT_DW_CUDA_ERROR && !closed);"
+      "      else if (open) CK(be ? rc == RT_DW_UNAVAILABLE : !rc && used == RT_DW_CPU);"
+      "      else if (sym == 6 || sym == 8 || sym == 10 || sym == 12 || sym == 14 || sym == 15 || sym == 19) CK(rc == RT_DW_CUDA_ERROR);"
+      "      else CK(!rc && closed == (sym == 1 ? RT_DW_INVALID : sym == 17 || sym == 21 || sym == 22 ? RT_DW_CUDA_ERROR : 0));"
+      "      /* Only a failed consumed-event record keeps memory: the slab ring and that output's two events. */"
+      "      CK(state[0] == faulted && state[1] == 2 * faulted); } }"
+      "  CK(hits > 700); printf(\"[PASS] mock CUDA: batches equal the CPU backend; %d injected driver failures unwind without leaks\\n\", hits); return 0; }")
+    "\n"))
+
+;; Builds the mock driver as tmp/mock/libcuda.so.1 and runs the probe against it.
+(def- run-mock-cuda! ((cc-flags (list str)) (tmp str) (leaves-o str)) -> bool (!io !fs !exec)
+  (let* ((dir (sh/path-join tmp "mock"))
+         (_mk (sh/mkdir-p dir))
+         (mock-c (sh/path-join dir "mock_cuda.c"))
+         (probe-c (sh/path-join dir "mock_probe.c"))
+         (probe-bin (sh/path-join dir "mock_probe"))
+         (_w1 (write-file mock-c (cat (dw-mock-cuda-src) "\n")))
+         (_w2 (write-file probe-c (cat (dw-mock-probe-src) "\n")))
+         (warn (list "-std=c11" "-D_GNU_SOURCE" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror")))
+    (and (run-step! "build mock libcuda.so.1"
+                    (append cc-flags (append warn (list "-shared" "-fPIC" "-fvisibility=hidden" mock-c
+                                                        "-o" (sh/path-join dir "libcuda.so.1") "-lm" "-pthread")))
+                    nil nil)
+         (run-step! "build mock CUDA probe"
+                    (append cc-flags (append warn (list "-Iext/ml" probe-c "ext/ml/rt_dw_stream.c" leaves-o
+                                                        "-o" probe-bin "-pthread" "-ldl" "-lm")))
+                    nil nil)
+         (run-step! "run mock CUDA probe" (list probe-bin) (list (cons "LD_LIBRARY_PATH" dir)) t))))
 
 ;; Resolves prebuilt libalien_ml_rt (.so on both Linux and Darwin per Makefile, or .dylib fallback).
 ;; Fails closed if ALIEN_ML_RT_LIBDIR is explicitly set but the library is missing.
@@ -316,7 +476,10 @@
                                      nil nil)))
              (ok-wbr (and ok-wbc
                           (run-step! "run rt_dw_stream whitebox probe" (list wb-bin) nil t))))
-        ok-wbr))))
+        (and ok-wbr
+             (if is-darwin
+               (progn (print "[SKIP] mock CUDA: requires Linux") t)
+               (run-mock-cuda! (append cc-cmd eff-cf) tmp leaves-o)))))))
 
 ;; Entrypoint: runs the ALDW Pure-Alien FFI + whitebox verification suite (failing closed if RT_DW_REQUIRE_CUDA=1).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
