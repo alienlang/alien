@@ -1451,7 +1451,7 @@
         ((res/Err e) (res/Err e))
         ((res/Ok c) (br-enc-batch-seq inputs (fx+ i 1) n (vec-set out i c))))))
 
-  ;; Worker compressing inputs[lo..hi) into a local (vec str) (per-64 KiB meta-block with-arena runs inside br-encode-str).
+  ;; Worker compressing inputs[lo..hi) into a local (vec str) (br-encode-str runs each input in one arena of its own).
   (def- br-enc-batch-worker ((inputs (vec str)) (lo i64) (hi i64) (k i64) (dst (!vec str))) -> (res/Result (vec str) str)
     (if (fx>= lo hi) (res/Ok dst)
       (match (bh/br-encode-str (vec-ref inputs lo))
@@ -1470,7 +1470,7 @@
            (br-enc-batch-collect inputs n next-idx nc ranges parts (fx+ k 1) active
                                  (br-unpack-str chunk 0 (vec-len chunk) lo out)))))))
 
-  ;; Wave loop for parallel batch Brotli compression (<= 8 MiB input per wave, per-64 KiB meta-block with-arena).
+  ;; Wave loop for parallel batch Brotli compression (<= 8 MiB input per wave, one arena per input).
   (def- br-enc-batch-waves ((inputs (vec str)) (n i64) (idx i64) (nc i64) (out (!vec str))) -> (res/Result (vec str) str)
     (if (fx>= idx n) (res/Ok out)
       (let* ((wp (br-plan-wave inputs n idx nc (imin 8388608 (fx* nc 1048576)) 524288))
