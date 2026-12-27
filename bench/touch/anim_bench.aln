@@ -1,0 +1,162 @@
+;;; bench/touch/anim_bench.aln -- 120 Hz benchmark for ext/touch/core/am_anim.c.
+;;;
+;;; Runs 1, 16 and 64 simultaneous slots in bursts of 20 ticks at 8333 us, reseeding before every
+;;; burst so the slots stay active, and prints ns and us per frame with the share of the 8.333 ms
+;;; frame budget as JSON. bench_anim_120hz.c keeps the loops that the clock covers and the seeding
+;;; whose configs pass by value. Its workspace is opaque, so this driver reads no engine memory;
+;;; engine_stats.aln has the sorting and percentiles that the engine benches share.
+;;;
+;;; Usage:
+;;;   bench-anim-120hz [warmup-bursts sample-bursts]
+;;;
+;;; The defaults are the C driver's 200 and 2000. Samples stay whole nanoseconds until the report.
+;;; The C driver sorted ((double)dt / 20) / 1000.0 instead, but that quotient never shrinks as dt
+;;; grows, so both orders pick a sample with the same reported value. The report then repeats the
+;;; old double arithmetic in the old order.
+
+(import engine_ffi :as e)
+(import engine_stats :as st)
+
+(extern-c c-new "anim_bench_new" () -> c-ptr)
+(extern-c c-free "anim_bench_free" ((b c-ptr)) -> void)
+(extern-c c-max-slots "anim_bench_max_slots" () -> i64)
+(extern-c c-struct-bytes "anim_bench_struct_bytes" () -> i64)
+(extern-c c-seed "anim_bench_seed" ((b c-ptr) (slots u32) (phase u32)) -> void)
+(extern-c c-warm "anim_bench_warm" ((b c-ptr)) -> void)
+(extern-c c-sample "anim_bench_sample" ((b c-ptr)) -> i64)
+(extern-c c-dt "anim_bench_dt" ((b c-ptr)) -> i64)
+(extern-c c-checksum "anim_bench_checksum" ((b c-ptr)) -> i64)
+
+;; Exact fraction (num . den) of f < 1, which must not be negative; doubling f and subtracting 1 are exact.
+;; lib/num/rational.aln would do this too, but importing it adds about 120 KB to the binary.
+(def- fraction ((f f64) (num int) (den int)) -> (pair int int)
+  (cond
+    ((f64= f 0.0) (cons num den))
+    ((f64< f 0.0) (progn (error "bench_anim_120hz: negative number in the report") (cons 0 1)))
+    (t (let ((g (f64* f 2.0)))
+         (if (f64< g 1.0)
+           (fraction g (* num 2) (* den 2))
+           (fraction (f64- g 1.0) (+ (* num 2) 1) (* den 2)))))))
+
+;; 10^places as an exact integer.
+(def- pow10 ((places i64) (acc int)) -> int
+  (if (fx<= places 0) acc (pow10 (fx- places 1) (* acc 10))))
+
+;; Non-negative finite x with places decimals, rounded once from its exact binary value. Exact
+;; ties go to even, as they do in the printf calls this replaces.
+(def- fixed ((x f64) (places i64)) -> str
+  (if (not (and (fx>= places 1) (fx<= places 9) (f64= (f64- x x) 0.0) (not (f64< x 0.0))))
+    (progn (error "bench_anim_120hz: fixed needs a non-negative finite value and 1..9 places") "")
+    (let* ((whole (f64->int x))
+           (fr (fraction (f64- x (f64 whole)) 0 1))
+           (den (cdr fr))
+           (scale (pow10 places 1))
+           (num (* (+ (* whole den) (car fr)) scale))
+           (q (/ num den))
+           (twice (* 2 (- num (* q den))))
+           (n (if (or (> twice den) (and (= twice den) (= (mod q 2) 1))) (+ q 1) q)))
+      (cat (str (/ n scale)) "." (sub (str (+ scale (mod n scale))) 1 (fx+ places 1))))))
+
+;; Sum of the sampled intervals.
+(def- total-ns ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (total-ns (cdr xs) (fx+ acc (car xs)))))
+
+;; Microseconds per frame of one burst, with the divisions in the C driver's order.
+(def- sample-us ((dt i64)) -> f64 (f64/ (f64/ (f64 dt) 20.0) 1000.0))
+
+;; JSON block of one scenario. Every requested burst must have produced exactly one sample, so a
+;; lost sample cannot reach the report. Sorting is O(n log n) over at most 20,000 samples, as
+;; the C driver's qsort was, and it runs once per scenario after every timed burst.
+(def- scenario-json ((slots i64) (bursts i64) (samples (list i64)) (checksum int)) -> str
+  (if (not (and (fx> slots 0) (fx> bursts 0) (fx= (len samples) bursts)))
+    (progn (error "bench_anim_120hz: scenario needs slots and one sample per burst") "")
+    (let* ((v (st/sorted samples))
+           (mean-ns (f64/ (f64 (total-ns samples 0)) (f64 (fx* bursts 20))))
+           (mean-us (f64/ mean-ns 1000.0)))
+      (cat "    {\n"
+           "      \"active_slots\": " (str slots) ",\n"
+           "      \"mean_ns_per_frame\": " (fixed mean-ns 2) ",\n"
+           "      \"mean_ns_per_slot\": " (fixed (f64/ mean-ns (f64 slots)) 2) ",\n"
+           "      \"mean_us_per_frame\": " (fixed mean-us 4) ",\n"
+           "      \"p50_us_per_frame\": " (fixed (sample-us (st/percentile v 50)) 4) ",\n"
+           "      \"p99_us_per_frame\": " (fixed (sample-us (st/percentile v 99)) 4) ",\n"
+           "      \"pct_120hz_budget\": " (fixed (f64* (f64/ mean-us 8333.333333333334) 100.0) 5) ",\n"
+           "      \"checksum\": " (str checksum) "\n"
+           "    }"))))
+
+;; Warm-up bursts i..n-1 at phases i, adding their checksums to acc. The checksum is an exact
+;; integer, because a large burst count takes it past a fixnum.
+(def- warm-loop! ((b int) (slots i64) (i i64) (n i64) (acc int)) -> int !ffi
+  (if (fx>= i n)
+    acc
+    (progn
+      (c-seed b slots i)
+      (c-warm b)
+      (warm-loop! b slots (fx+ i 1) n (+ acc (c-checksum b))))))
+
+;; One measured burst at phase, as (nanoseconds . checksum). A failed clock read is an error, and
+;; so is an interval that no burst of 20 ticks can honestly take.
+(def- sample! ((b int) (slots i64) (phase i64)) -> (pair i64 i64) !ffi
+  (progn
+    (c-seed b slots phase)
+    (let* ((rc (c-sample b)) (dt (c-dt b)))
+      (e/check (fx= rc 0) "bench_anim_120hz: clock read failed")
+      (e/check (and (fx>= dt 0) (fx<= dt 1000000000000))
+        (cat "bench_anim_120hz: clock interval of " (str dt) " ns"))
+      (cons dt (c-checksum b)))))
+
+;; Measured bursts i..n-1 at phases i + warm, as (samples . checksum). Samples end up reversed,
+;; which the statistics do not care about because they sort.
+(def- sample-loop! ((b int) (slots i64) (warm i64) (i i64) (n i64) (samples (list i64)) (acc int))
+  -> (pair (list i64) int) !ffi
+  (if (fx>= i n)
+    (cons samples acc)
+    (let ((r (sample! b slots (fx+ i warm))))
+      (sample-loop! b slots warm (fx+ i 1) n (cons (car r) samples) (+ acc (cdr r))))))
+
+;; Warm and measure one slot count, returning its JSON block.
+(def- scenario! ((b int) (slots i64) (warm i64) (samples i64)) -> str !ffi
+  (let* ((warm-sum (warm-loop! b slots 0 warm 0))
+         (r (sample-loop! b slots warm 0 samples nil warm-sum)))
+    (scenario-json slots samples (car r) (cdr r))))
+
+;; Value of the all-digit string s[i..] after acc, or -1 for any other byte or a value past the cap.
+(def- count-loop ((s str) (i i64) (acc i64)) -> i64
+  (cond
+    ((fx> acc 20000) -1)
+    ((fx>= i (len s)) acc)
+    (t (let ((d (fx- (byte s i) 48)))
+         (if (or (fx< d 0) (fx> d 9)) -1 (count-loop s (fx+ i 1) (fx+ (fx* acc 10) d)))))))
+
+;; Burst count of 1..20000, ten times the larger default. The shared count-arg allows a million,
+;; which this driver doesn't need, because it sorts every sample it takes.
+(def- count ((s str) (what str)) -> i64
+  (let ((v (if (fx= (len s) 0) -1 (count-loop s 0 0))))
+    (if (and (fx>= v 1) (fx<= v 20000)) v (e/fail (cat what " must be 1..20000, got '" s "'")))))
+
+;; Entry point: measure the three scenarios, then print the report once.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (not (or (fx= (len args) 0) (fx= (len args) 2)))
+      (progn (print-err "usage: bench-anim-120hz [warmup-bursts sample-bursts]") 1)
+      (let* ((warm (if (fx= (len args) 0) 200 (count (nth 0 args) "bench_anim_120hz: warmup-bursts")))
+             (samples (if (fx= (len args) 0) 2000 (count (nth 1 args) "bench_anim_120hz: sample-bursts")))
+             (b (c-new))
+             (_ (e/check (not (= b 0)) "bench_anim_120hz: cannot allocate the workspace"))
+             (s1 (scenario! b 1 warm samples))
+             (s16 (scenario! b 16 warm samples))
+             (s64 (scenario! b 64 warm samples))
+             (report (cat "{\n"
+                          "  \"engine\": \"am_anim\",\n"
+                          "  \"max_slots\": " (str (c-max-slots)) ",\n"
+                          "  \"struct_bytes\": " (str (c-struct-bytes)) ",\n"
+                          "  \"frame_budget_us_120hz\": 8333.33,\n"
+                          "  \"scenarios\": [\n"
+                          s1 ",\n"
+                          s16 ",\n"
+                          s64 "\n"
+                          "  ]\n"
+                          "}")))
+        (c-free b)
+        (print report)
+        0))))

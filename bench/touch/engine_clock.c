@@ -45,18 +45,25 @@ void bench_stats(const AmApp *app, AmAppStats *out) { am_app_get_stats(app, out)
 /* Shim statuses, outside the engine (-31..2) and iOS host (-102..-100) ranges. */
 enum { BENCH_BAD_MEASURES = -200, BENCH_CLOCK_FAILED = -201 };
 
-/* Monotonic nanoseconds, or -1 when the clock cannot be read. */
+/* Monotonic nanoseconds, or -1 when the clock can't be read or represented. */
 static int64_t ns_now(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
-    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    int64_t scaled, ns;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || (uint64_t)ts.tv_nsec > 999999999U ||
+        __builtin_mul_overflow((int64_t)ts.tv_sec, (int64_t)1000000000, &scaled) ||
+        __builtin_add_overflow(scaled, (int64_t)ts.tv_nsec, &ns))
+        return -1;
+    return ns;
 }
 
 /* Close the interval opened at t0; returns rc, or BENCH_CLOCK_FAILED when either read failed. */
 static int stop(int rc, int64_t t0, int64_t *ns) {
     int64_t t1 = ns_now();
-    *ns = t1 - t0;
-    return t0 < 0 || t1 < 0 ? BENCH_CLOCK_FAILED : rc;
+    if (t0 < 0 || t1 < 0 || __builtin_sub_overflow(t1, t0, ns)) {
+        *ns = 0;
+        return BENCH_CLOCK_FAILED;
+    }
+    return rc;
 }
 
 /* Answer up to `rounds` measure batches; a malformed batch returns BENCH_BAD_MEASURES. */
