@@ -4,9 +4,10 @@
 ;;;   2. Truncated DNS responses (TC=1, flags bit 0x0200) are rejected instead of returning partial answers.
 ;;;   3. Responses with a truncated/corrupted trailing Answer RR are rejected instead of returning partial IPs.
 ;;;   4. Compression pointers targeting the 12-byte DNS header (offset < 12, e.g. 0xC0 0x08) are rejected.
+;;;   5. A and AAAA answers print in canonical decimal and RFC 5952 form, including every zero-run placement.
 
 (import acr_net :as net)
-(import acr_pure_helpers :only (u16-be u32-be skip-qname))
+(import acr_pure_helpers :only (hex u16-be u32-be skip-qname))
 (import acr_test_helpers :only (check-ok))
 
 ;; Build one valid A-record RR pointing to name-ptr with IPv4 a.b.c.d.
@@ -14,7 +15,15 @@
   (bytes-concat (list name-ptr (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
                       (bytes-byte a) (bytes-byte b) (bytes-byte c) (bytes-byte d))))
 
-;; Mock DNS server replying according to scenario tag: 'normal, 'tc, 'trunc-rr2, 'hdr-ptr.
+;; Build one AAAA-record RR pointing to name-ptr with the 16 address bytes given in hex.
+(def- mk-aaaa-rr ((name-ptr str) (addr str)) -> str
+  (bytes-concat (list name-ptr (u16-be 28) (u16-be 1) (u32-be 60) (u16-be 16) (hex addr))))
+
+;; AAAA answers with a zero run at the start, middle and end, ties, single zero groups, no zeros, and all zeros.
+(def- aaaa-rrs ((ptr str) (addrs (list str)) (acc (list str))) -> str
+  (if (null addrs) (bytes-concat (reverse acc)) (aaaa-rrs ptr (cdr addrs) (cons (mk-aaaa-rr ptr (car addrs)) acc))))
+
+;; Mock DNS server replying according to scenario tag: 'normal, 'tc, 'trunc-rr2, 'octets, 'aaaa, 'hdr-ptr.
 (def- mock-dns-one ((sfd i64) (mode sym) (parent (pid (list sym)))) -> bool (!io !actors)
   (let ((rec (net/acr-udp-recv-from-opt sfd 4096 2000)))
     (if (null rec)
@@ -48,6 +57,19 @@
                   (let ((uncomp-name (bytes-concat (list (bytes-byte 4) "evil" (bytes-byte 4) "test" (bytes-byte 0)))))
                     (bytes-concat (list txid (u16-be 33152) (u16-be 0) (u16-be 1) (u16-be 0) (u16-be 0)
                                         (mk-a-rr uncomp-name 203 0 113 66)))))
+                 ((eq mode 'octets)
+                  ;; One, two and three digit octets on both sides of each width change, with one repeated address
+                  (bytes-concat (list txid (u16-be 33152) (u16-be 1) (u16-be 4) (u16-be 0) (u16-be 0) question
+                                      (mk-a-rr ptr12 0 9 10 99) (mk-a-rr ptr12 100 199 200 255)
+                                      (mk-a-rr ptr12 0 9 10 99) (mk-a-rr ptr12 109 190 209 250))))
+                 ((eq mode 'aaaa)
+                  (bytes-concat (list txid (u16-be 33152) (u16-be 1) (u16-be 7) (u16-be 0) (u16-be 0) question
+                                      (aaaa-rrs ptr12
+                                        (list "00000000000000000000000000000001" "00000000000000000000000000000000"
+                                              "20010db8000000000001000000000001" "20010db8000000010002000300040005"
+                                              "fe800000000000000000000000000000" "0123456789abcdef0fff00ff000f1000"
+                                              "00010000000000020000000000000003")
+                                        nil))))
                  (t
                   ;; hdr-ptr: Answer RR uses compression pointer 0xC0 0x08 into 12-byte DNS header (byte 8 = 0x00)
                   (bytes-concat (list txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
@@ -100,10 +122,23 @@
              (_s5 (spawn mock-dns-one (list sfd 'qd0-spoof me)))
              (r5 (net/acr-dns-query-server "victim.alien.test" "127.0.0.1" sport 1 400))
              (fails (check-ok "reject-qdcount-0-spoof" (null r5) fails))
-             (_d5 (recv-match ((list 'srv-replied 'qd0-spoof) t) ((:after 3000) nil))))
+             (_d5 (recv-match ((list 'srv-replied 'qd0-spoof) t) ((:after 3000) nil)))
+
+             ;; 6. Canonical address text, with a non-canonical spelling of the server address and a mixed-case name
+             (_s6 (spawn mock-dns-one (list sfd 'octets me)))
+             (r6 (net/acr-dns-query-server "Octets.Alien.test" "127.000.00.001" sport 1 2000))
+             (fails (check-ok "canonical-a-text"
+                      (equal r6 (list "0.9.10.99" "100.199.200.255" "109.190.209.250")) fails))
+             (_d6 (recv-match ((list 'srv-replied 'octets) t) ((:after 3000) nil)))
+             (_s7 (spawn mock-dns-one (list sfd 'aaaa me)))
+             (r7 (net/acr-dns-query-server "aaaa.alien.test" "127.0.0.1" sport 28 2000))
+             (fails (check-ok "canonical-aaaa-text"
+                      (equal r7 (list "::1" "::" "2001:db8::1:0:0:1" "2001:db8:0:1:2:3:4:5" "fe80::"
+                                      "123:4567:89ab:cdef:fff:ff:f:1000" "1:0:0:2::3")) fails))
+             (_d7 (recv-match ((list 'srv-replied 'aaaa) t) ((:after 3000) nil))))
         (net/acr-udp-close sfd)
         (if (fx= fails 0)
           (progn
-            (print "PASS t_huntlib_net_dns: double_dot=ok tc_reject=ok trunc_rr2=ok hdr_ptr=ok")
+            (print "PASS t_huntlib_net_dns: double_dot=ok tc_reject=ok trunc_rr2=ok hdr_ptr=ok text=ok")
             0)
           (error (cat "t_huntlib_net_dns FAIL: " (str fails) " check(s) failed")))))))

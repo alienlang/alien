@@ -259,6 +259,23 @@
 ;; Phase 1: Pure JSON & HTML Escaping Unit Checks
 ;; ---------------------------------------------------------------------------
 
+;; Escape s[i..) one byte at a time, which never reaches the four-byte scan.
+(def- escape-bytewise ((s str) (i i64) (html bool) (acc (list str))) -> str
+  (if (fx= i (len s))
+    (bytes-concat (reverse acc))
+    (let ((b (sub s i (fx+ i 1))))
+      (escape-bytewise s (fx+ i 1) html (cons (if html (obs/obs-html-escape b) (obs/obs-json-escape b)) acc)))))
+
+;; Escape every byte value at every offset around the four-byte scan, alone and next to itself, and require the bytewise
+;; result.
+(def- escape-sweep ((v i64)) -> bool
+  (or (fx= v 1280)
+      (let* ((b (bytes-byte (fxand v 255))) (k (fxshr v 8))
+             (s (cat (sub "abcde" 0 k) b "fghijklmn" b b (sub "opqrs" 0 k))))
+        (assert-ok "json-escape-offsets" (equal (obs/obs-json-escape s) (escape-bytewise s 0 nil nil)))
+        (assert-ok "html-escape-offsets" (equal (obs/obs-html-escape s) (escape-bytewise s 0 t nil)))
+        (escape-sweep (fx+ v 1)))))
+
 ;; Verify RFC 8259 JSON string escaping and HTML XSS escaping edge cases.
 (def- test-escaping () -> bool
   (let* ((raw-json (cat "a\"b\\c\n\r\t" (bytes-byte 8) (bytes-byte 12) (bytes-byte 0) (bytes-byte 31)))
@@ -269,7 +286,8 @@
          (expected-html "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;"))
     (assert-ok "json-escape-exact" (equal esc-json expected-json))
     (assert-ok "html-escape-exact" (equal esc-html expected-html))
-    t))
+    (assert-ok "escape-clean" (and (equal (obs/obs-json-escape "") "") (equal (obs/obs-html-escape "plain") "plain")))
+    (escape-sweep 0)))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 2: Full Live Observer, HTTP, WebSocket, Crash Detection & Ring Buffer
