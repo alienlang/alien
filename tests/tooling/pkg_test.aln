@@ -303,6 +303,9 @@
   (assert-equal "split root" nil (path/split-segments "/"))
   (assert-equal "split multi root" nil (path/split-segments "///"))
   (assert-equal "split normal" (list "a" "b" "c") (path/split-segments "a/b/c"))
+  (assert-equal "split eight-byte directory" (list "projects" "notes.txt") (path/split-segments "projects/notes.txt"))
+  (assert-equal "split long directory" (list "documentation" "guide.txt") (path/split-segments "documentation/guide.txt"))
+  (assert-equal "split nested directories" (list "docs" "reference" "index.txt") (path/split-segments "docs/reference/index.txt"))
   (assert-equal "split with slashes" (list "a" "b" "c") (path/split-segments "/a//b///c/"))
   (assert-equal "split single" (list "one") (path/split-segments "one")))
 
