@@ -471,7 +471,7 @@
                                        (cons "vision-ops" (wasm-vision-units)))))
               (view (build-wasm-view "xa-mlm-view-src" (cat dir "/ampk_view_s.o")))
               (ops (build-wasm-view "xa-mlm-ops-src" (cat dir "/ampk_plan_s.o")))
-              (piece (build-wasm-view "xa-mlm-piece-src" (cat dir "/piece.wasm.o")))
+              (piece (build-wasm-view "xa-mlm-tokenize-view-src" (cat dir "/piece.wasm.o")))
               (layout (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                          "--verify-ir" "--file" "lib/ml_mobile/open_native.aln"
                                          "--quoted-def" "xa-mlm-wasm-src" "--out-obj" (cat dir "/layout.o")) ""))
@@ -611,7 +611,7 @@
                                        (cons "speech-ops-whisper" (a64-speech-units))
                                        (cons "vision-ops" (a64-vision-units)))))
               (piece (cat dir "/piece.a64.o"))
-              (cp (build-fs-leaf-obj "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-piece-src" "aarch64-none"
+              (cp (build-fs-leaf-obj "ext/ml_mobile/ampk_view_s.aln" "xa-mlm-tokenize-view-src" "aarch64-none"
                                      "elf64" "macos" "14.0" piece))
               (f1 (cond
                     ((not (fx= (at cp 0) 0)) (error (cat "AArch64 tokenizer piece: " (at cp 2))))

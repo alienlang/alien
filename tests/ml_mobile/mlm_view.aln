@@ -42,6 +42,8 @@
              (prefix "int64_t ampk_view_prefix(const uint8_t *p_base, int64_t p_len, int64_t observed, int64_t wasm);")
              (piece (cat "int64_t ampk_view_piece(const uint8_t *s_base, int64_t s_len, "
                          "const uint8_t *r_base, int64_t r_len, int64_t family);"))
+             (tok-args (cat "int64_t ampk_view_tokenize_args(uint64_t text, uint64_t size, int64_t flags, "
+                            "uint64_t out, int64_t cap, int64_t family, int64_t ranges, uint64_t address_max);"))
              (tok (string-join (s/split-ws (read-file "ext/ml_mobile/ampk_tok.c")) " "))
              (tail "int64_t ampk_view_tail(const uint8_t *s_base, int64_t s_len, int64_t vocab, int64_t kind);")
              (tensors "int64_t ampk_view_tensors(const uint8_t *ts_base, int64_t ts_len, int64_t weights);")
@@ -56,6 +58,7 @@
         (if (and (s/contains header structure) (s/contains plan structure)
                  (s/contains header prefix) (s/contains format prefix)
                  (s/contains header piece) (s/contains tok piece)
+                 (s/contains header tok-args) (s/contains tok tok-args)
                  (s/contains header tail) (s/contains (read-file "ext/ml_mobile/include/ampk_meta_tail.h") tail)
                  (s/contains header tensors) (s/contains format tensors)
                  (s/contains header scratch) (s/contains c scratch) (s/contains header memory) (s/contains plan memory)
@@ -84,6 +87,7 @@
           (let ((dyn (checked (list re "-Wr" "--dyn-syms" so))) (syms (checked (list re "-Ws" ops)))
                 (plan (checked (list re "-Ws" pl))) (format (checked (list re "-Ws" ten))))
             (if (and (s/contains (checked (list re "-Ws" tok)) "UND ampk_view_piece")
+                     (s/contains (checked (list re "-Ws" tok)) "UND ampk_view_tokenize_args")
                      (s/contains plan "UND ampk_view_plan") (s/contains plan "UND ampk_view_memory")
                      (s/contains format "UND ampk_view_prefix") (s/contains format "UND ampk_view_tensors")
                      (s/contains syms "UND ampk_view_scratch")
@@ -97,6 +101,7 @@
     (let ((dis (s/replace-all (checked (list od "-d" obj ops)) "0x" "#")))
       (and (s/contains dis "ampk_view_piece") (s/contains dis "ampk_view_plan") (s/contains dis "ampk_view_scratch")
            (s/contains dis "ampk_view_check") (s/contains dis "ampk_view_hit")
+           (s/contains dis "ampk_view_tokenize_args")
            (s/contains dis "ampk_plan_ops") (s/contains dis "ampk_plan_need")
            (s/contains dis "ampk_view_prefix") (s/contains dis "ampk_view_tail") (s/contains dis "ampk_view_tensors")
            (s/contains dis "ampk_view_end") (s/contains dis "ampk_view_memory") (s/contains dis "ret")
@@ -129,16 +134,17 @@
                    (equal (s/split-ws (checked (list nm "-g" "--defined-only" "--just-symbol-name" obj)))
                           (list (cat p "ampk_view_check") (cat p "ampk_view_memory")
                                 (cat p "ampk_view_piece") (cat p "ampk_view_plan") (cat p "ampk_view_prefix")
-                                (cat p "ampk_view_scratch") (cat p "ampk_view_tail") (cat p "ampk_view_tensors")))
+                                (cat p "ampk_view_scratch") (cat p "ampk_view_tail") (cat p "ampk_view_tensors")
+                                (cat p "ampk_view_tokenize_args")))
                    (equal (s/trim (checked (list nm "-u" ops))) "")
                    (equal (s/split-ws (checked (list nm "-g" "--defined-only" "--just-symbol-name" ops)))
                           (list (cat p "ampk_plan_need") (cat p "ampk_plan_ops")
                                 (cat p "ampk_view_end") (cat p "ampk_view_hit")))
-                   (or (not apple) (and (private-exports nm obj 8) (private-exports nm ops 4)))
+                   (or (not apple) (and (private-exports nm obj 9) (private-exports nm ops 4)))
                    (or x64 (regs-ok od obj ops))) 0)
              (t (error (cat "view exports or reserved registers: " target)))))))
 
-  ;; Link without runtime memory or logging imports. All twelve shipped leaves must stand alone.
+  ;; Link without runtime memory or logging imports. All shipped leaves must stand alone.
   (def- wasm ((dir str)) -> i64 (!io !fs-ro !exec)
     (let ((ld (tc/find-wasm-ld)) (out (cat dir "/view.wasm")))
       (if (null ld) (tc/skip "plan view: wasm-ld not found")
@@ -148,7 +154,7 @@
                          "--export=ampk_view_hit" "--export=ampk_view_memory"
                          "--export=ampk_view_prefix" "--export=ampk_view_tail" "--export=ampk_view_tensors"
                          "--export=ampk_view_piece" "--export=ampk_view_plan" "--export=ampk_view_scratch"
-                         "--export=ampk_plan_need" "--export=ampk_plan_ops" obj ops "-o" out))
+                         "--export=ampk_view_tokenize_args" "--export=ampk_plan_need" "--export=ampk_plan_ops" obj ops "-o" out))
           (let ((imports (wa/wasm-imports-of (read-file out))))
             (if (and (car imports) (null (cdr imports))) 0 (error "plan view: invalid wasm or imports")))))))
 
@@ -160,7 +166,7 @@
                 (audit cc dir "aarch64-linux-android" "aarch64-linux-android29")
                 (audit cc dir "aarch64-apple-darwin" "") (audit cc dir "aarch64-apple-ios" "")
                 (audit cc dir "aarch64-apple-ios-sim" "") (wasm dir))))
-      (if (= n 0) (print "[PASS] PLAN: 8 targets, 12 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
+      (if (= n 0) (print "[PASS] PLAN: 8 targets, 13 hidden leaves, no UND, x18/x28, ELF leaks or wasm imports") nil)
       n))
 
   ;; Move the former header and container mutants with their checks, including both product limits.
@@ -337,6 +343,27 @@
           (cons "(if (= family 1) 3 1)" "1") (cons "(= pair 0xbfc5)" "(= pair 0xbfc6)")
           (cons "(bit-or pair 0x2020)" "pair") (cons "(* cp 64)" "(* cp 32)")))
 
+  ;; Drop each tokenizer preflight check or change its boundary in isolation.
+  (def- tokenize-arg-mutations () -> (list (pair str str))
+    (list (cons "(if (u> flags 1) (return 1))" "")
+          (cons "(if (and (!= size 0) (= text 0)) (return 2))" "")
+          (cons "(and (!= size 0) (= text 0))" "(= text 0)")
+          (cons "(or (< cap 0) (and (> cap 0) (= out 0)))" "(and (> cap 0) (= out 0))")
+          (cons "(or (< cap 0) (and (> cap 0) (= out 0)))" "(< cap 0)")
+          (cons "(or (= family 0) (> family 3) (= ranges 0))" "(or (> family 3) (= ranges 0))")
+          (cons "(or (= family 0) (> family 3) (= ranges 0))" "(or (= family 0) (= ranges 0))")
+          (cons "(or (= family 0) (> family 3) (= ranges 0))" "(or (= family 0) (> family 3))")
+          (cons "(if (u> size 65536) (return 5))" "")
+          (cons "(u> size 65536)" "(u>= size 65536)")
+          (cons "(if (u> cap (shr address_max 2)) (return 6))" "")
+          (cons "(u> size (- address_max text))" "(= 0 1)")
+          (cons "(u> out-bytes (- address_max out))" "(= 0 1)")
+          (cons "(and (u< text (+ out out-bytes)) (u< out (+ text size)))" "(= text out)")
+          (cons "(return 7)))))" "(return 0)))))")
+          (cons "(and (u< text (+ out out-bytes)) (u< out (+ text size)))"
+                "(and (u<= text (+ out out-bytes)) (u<= out (+ text size)))")
+          (cons "(out-bytes i64 (shl cap 2))" "(out-bytes i64 cap)")))
+
   ;; Require a diagnostic and exit 1. Failed compilation, missing symbols, and crashes fail this gate.
   (def- kill ((cc str) (dir str) (objs (list str)) (args (list str)) (ms (list (pair str str)))
               (idx i64) (ops bool))
@@ -390,11 +417,11 @@
                                (cons "(> nb 1024)) 8" "(>= nb 1024)) 8") (cons "(shr buf 3)" "(shr buf 4)")
                                (cons "(u> off (- region sz))" "(u>= off (- region sz))")))
                  (ms (append guards (scratch-mutations) (storage-mutations) (byte-mutations)
-                             (tail-mutations) (piece-mutations)))
+                             (tail-mutations) (piece-mutations) (tokenize-arg-mutations)))
                  (rows (if full (kill cc dir (list rt obj) nil (row-mutations) 0 t) 0))
                  (direct (if full (kill cc dir (list rt ops) nil ms rows nil) 0))
                  (kills (if full (kill cc dir (fx/leaf-companions cc hosted dir) (list fix expected)
                                        (append (plan-mutations) (memory-mutations)) direct nil) 0)))
-            (print (cat "[PASS] plan view: 100000 row pairs, 10000 tensor cases, META tail and boundary cases"
+            (print (cat "[PASS] plan view: 100000 row pairs, 10000 tensor cases, META tail and tokenizer argument boundary cases"
                         (if full (cat ", " (str kills) " mutants killed") ""))))
           (fx+ sk (if full (whitespace dir bin) 0)))))))
