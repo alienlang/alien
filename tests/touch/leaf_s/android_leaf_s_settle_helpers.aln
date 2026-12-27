@@ -172,7 +172,7 @@
       "}\n"))
 
   ;; Event settle leaf mutants [label needle replacement code chk], each killed by its own `unit ev` vector.
-  (def- settle-leaf-mutants () -> (list (vec str))
+  (def settle-leaf-mutants () -> (list (vec str))
     (list (vec "op 27 valid bit dropped" "(call-leaf am_and_s_tv (bit-or 1024 (call-leaf am_and_s_settle_misc"
                "(call-leaf am_and_s_tv (bit-or 0 (call-leaf am_and_s_settle_misc" "540" ", 540);")
           (vec "OK rollover not reported stale" "(= st 0)) -102 st)" "(= st 0)) st st)" "541" ", 541);")

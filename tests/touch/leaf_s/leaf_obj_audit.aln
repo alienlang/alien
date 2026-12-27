@@ -88,7 +88,7 @@
               -1))))))
 
   ;; Locate SHT_SYMTAB in an ELF64 relocatable with machine `mach` and audit it.
-  (def- audit-elf ((lf (tuple str (list str))) (bs str) (mach i64)) -> i64
+  (def audit-elf ((lf (tuple str (list str))) (bs str) (mach i64)) -> i64
     (if (not (and (>= (len bs) 64) (= (rd-u32 bs 0) 1179403647) (= (byte bs 4) 2) (= (rd-u16 bs 16) 1)
                   (= (rd-u16 bs 18) mach)))
       -1
@@ -118,7 +118,7 @@
       (t (macho-cmds lf bs (+ p (let ((c (rd-u32 bs (+ p 4)))) (if (< c 8) 8 c))) (- k 1)))))
 
   ;; Find LC_SYMTAB in an arm64 MH_OBJECT and audit its symbols.
-  (def- audit-macho ((lf (tuple str (list str))) (bs str)) -> i64
+  (def audit-macho ((lf (tuple str (list str))) (bs str)) -> i64
     (if (not (and (>= (len bs) 32) (= (rd-u32 bs 0) 4277009103) (= (rd-u32 bs 4) 16777228) (= (rd-u32 bs 12) 1)))
       -1
       (macho-cmds lf bs 32 (rd-u32 bs 16))))
@@ -202,7 +202,7 @@
           (t (wasm-secs lf bs end ok rc))))))
 
   ;; Audit a Wasm32 relocatable: only wasm32 memory imports, linking v2 symtab with exactly the hidden leaf set.
-  (def- audit-wasm ((lf (tuple str (list str))) (bs str)) -> i64
+  (def audit-wasm ((lf (tuple str (list str))) (bs str)) -> i64
     (if (not (and (>= (len bs) 8) (= (rd-u32 bs 0) 1836278016) (= (rd-u32 bs 4) 1))) -1
       (wasm-secs lf bs 8 t -1)))
 
