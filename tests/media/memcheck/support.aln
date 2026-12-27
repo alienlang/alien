@@ -1,0 +1,46 @@
+;;; tests/media/memcheck/support.aln -- Shared Valgrind Memcheck setup for run_media_tests and core_leaf_s_test.
+;;; One loader suppression, and the planted faults that prove Memcheck still reports real SDK errors with it.
+;;; Also the probe run_media_tests uses to decide whether the ASan, UBSan and TSan builds can run.
+
+(module memcheck.support
+  (export ld-preload-supp! planted-faults sdk-c-san-ok)
+  (import sh :as sh)
+
+  ;; Writes the suppression file for one glibc loader false positive into dir and returns the Valgrind option for it. ld.so
+  ;; copies each preloaded library name into an uninitialised stack buffer in handle_preload_list and compares it with
+  ;; the AVX2 strcmp. At some stack alignments, which the argv and environment sizes set, strcmp reads whole vectors
+  ;; past the terminator and takes their bytewise minimum. The terminator's zero already decides the result, but
+  ;; Memcheck calls it undefined. All three functions must match, so an error in the SDK, a leaf or the C library's
+  ;; own callers still fails the run.
+  (def ld-preload-supp! ((dir str)) -> str (!fs)
+    (let ((path (sh/path-join dir "ld_preload.supp")))
+      (write-file path (cat "{\n   glibc_ld_preload_strcmp_avx2_uninit\n   Memcheck:Cond\n   fun:strcmp\n"
+                            "   fun:_dl_name_match_p\n   ...\n   fun:handle_preload_list\n}\n"))
+      (cat "--suppressions=" path)))
+
+  ;; Runs one planted-fault mode of bin under the Memcheck command pre; returns 0 only when Memcheck itself exits 42 and
+  ;; its report holds every text in wants.
+  (def- planted ((pre (list str)) (env (list any)) (bin str) (tag str) (mode str) (wants (list str))) -> i64 (!io !fs-ro !exec)
+    (let ((r (sh/exec-in-dir "." env (append pre (list bin mode)) "")))
+      (if (and (= (at r 0) 42) (holds-all (at r 2) wants))
+        0
+        (progn (print (cat "[FAIL] sdk_c " tag " " mode ": Memcheck missed the planted fault (rc=" (str (at r 0)) ")"))
+               (print (at r 1)) (print (at r 2)) 1))))
+
+  ;; True when s contains every string in wants.
+  (def- holds-all ((s str) (wants (list str))) -> bool
+    (or (null wants) (and (fx>= (string-find s (car wants) 0) 0) (holds-all s (cdr wants)))))
+
+  ;; Checks that Memcheck, with the same options as the clean runs, fails both planted faults of bin: a branch on
+  ;; uninitialised input inside the SDK and a lost block. Returns the number of faults it missed.
+  (def planted-faults ((pre (list str)) (env (list any)) (bin str) (tag str)) -> i64 (!io !fs-ro !exec)
+    (+ (planted pre env bin tag "--neg-uninit-check" (list "uninitialised value" "amm_native_execute"))
+       (planted pre env bin tag "--neg-leak-check" (list "40 bytes in 1 blocks are definitely lost"))))
+
+  ;; True when cc builds and runs a trivial C program with the given sanitizer flags (no masking of real build errors).
+  (def sdk-c-san-ok ((cc str) (wdir str) (tag str) (flags (list str))) -> bool (!fs !exec)
+    (let* ((src (sh/path-join wdir (cat "san_probe_" tag ".c")))
+           (bin (sh/path-join wdir (cat "san_probe_" tag)))
+           (_ (write-file src "int main(void) { return 0; }\n"))
+           (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+      (and (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0)))))
