@@ -1357,23 +1357,6 @@
 (def- put-u64-le! ((v !u8-vec) (o i64) (x i64)) -> !u8-vec
   (u8-vec-set-u32 (u8-vec-set-u32 v o (fxand x 4294967295)) (fx+ o 4) (fxand (fxshr x 32) 4294967295)))
 
-;; Helper: builds a minimal valid 19456-byte R5 flt=16 table (all-zero Huffman codes -> DC=0/AC=EOB, q=16).
-(def- mk-flt16-mini-tab ((i i64) (dst !u8-vec)) -> !u8-vec
-  (if (fx>= i 1024)
-    (mk-flt16-mini-q 0 dst)
-    (let* (((d0 !u8-vec) (u8-vec-set-u32 dst (fxshl i 2) 1))
-           ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ 4096 (fxshl i 2)) 1))
-           ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ 8192 (fxshl i 2)) 1)))
-      (mk-flt16-mini-tab (fx+ i 1) (u8-vec-set-u32 d2 (fx+ 12288 (fxshl i 2)) 1)))))
-
-;; Helper: fills qy/qc combined entries (q=16, zz_off=2*i) for mk-flt16-mini-tab.
-(def- mk-flt16-mini-q ((i i64) (dst !u8-vec)) -> !u8-vec
-  (if (fx>= i 64)
-    dst
-    (let* ((w (fxor (fxshl 16 16) (fxshl i 1)))
-           ((d0 !u8-vec) (u8-vec-set-u32 dst (fx+ 16384 (fxshl i 2)) w)))
-      (mk-flt16-mini-q (fx+ i 1) (u8-vec-set-u32 d0 (fx+ 16640 (fxshl i 2)) w)))))
-
 ;; Positive write-bounds canary test for flt=16 modes 1..9 (4:2:0 1/2..1/8, 4:4:4 1/1, 4:2:2, Gray, 4:4:4 1/2..1/8) with gap + tail.
 ;; Asserts done == nmcu whenever mode=0 HW is active (hw-on) so a silent no-op regression fails immediately.
 (def- test-flt16-scaled-canary ((mode i64) (tab u8-vec) (raw str) (hw-on bool)) -> i64
@@ -1481,7 +1464,7 @@
 ;; Verifies flt=16 modes 0..9, flt=15 modes 12/13, and flt=10 is_422 reject OOB cleanly & preserve mode 1..9 canaries.
 (def- test-flt16-scaled-oob () -> i64 (!try)
   (let* ((tab (u8-vec-make 19456 0))
-         (mtab (mk-flt16-mini-tab 0 (u8-vec-make 19456 0)))
+         (mtab (simd/flat-jpeg-row-table))
          (raw "abcdefgh")
          (zraw (bytes-from-tvec (u8-vec-make 32 0) 0 32))
          (p0 (u8-vec-png-unfilter-row 16 0 (u8-vec-make 448 0) 16 zraw 32 mtab 384 1))
