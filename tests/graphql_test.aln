@@ -913,6 +913,37 @@
                          (_ nil))))))))
     (and ok-q1 ok-tok ok-sdl ok-cyc ok-unk ok-ord ok-vtok ok-vcol ok-nfld ok-bom ok-str)))
 
+;; True when every cap below the length of the canonical print of doc is an Err and that length succeeds.
+(def- caps-exact? ((doc g/GqlDoc) (want str) (cap i64)) -> bool
+  (let ((r (g/gql-print-opts doc (g/gqlopts-with-max-bytes (g/gql-default-opts) cap))))
+    (if (fx>= cap (len want))
+      (match r ((res/Ok p) (equal p want)) ((res/Err _) nil))
+      (and (match r ((res/Ok _) nil) ((res/Err _) t)) (caps-exact? doc want (fx+ cap 1))))))
+
+;; Exact canonical and compact output of src, with every smaller byte cap rejected.
+(def- prints? ((src str) (want str) (compact str)) -> bool
+  (and (pc src want compact)
+    (match (g/gql-parse src) ((res/Ok doc) (caps-exact? doc want 0)) ((res/Err _) nil))))
+
+;; Shared value walkers: separators around nested values, the 80-unit wrap boundary, and caps inside argument lists.
+(def- value-walker-tests () -> bool
+  (let* ((a40 (rep "x" 40)) (acute25 (rep (cat (bytes-byte 195) (bytes-byte 169)) 25))
+         (at80 (cat "f(a: \"" a40 "\", b: \"" (rep "y" 25) "\")")) (over (cat "f(a: \"" a40 "\", b: \"" (rep "y" 26) "\")"))
+         (wide (cat "f(a: \"" a40 "\", b: \"" acute25 "\")")))
+    (and
+      (prints? "{f(a:[1 [] {} $v [E \"s\"] \"t\"] b:{x:1 y:{z:[{}]} w:null} c:true)}"
+        "{\n  f(a: [1, [], {}, $v, [E, \"s\"], \"t\"], b: {x: 1, y: {z: [{}]}, w: null}, c: true)\n}"
+        "{f(a:[1[]{}$v[E \"s\"]\"t\"]b:{x:1 y:{z:[{}]}w:null}c:true)}")
+      (prints? "{f @d(a:[[1 2] 3] b:$c) @e(k:\"v\" l:-1.5)}" "{\n  f @d(a: [[1, 2], 3], b: $c) @e(k: \"v\", l: -1.5)\n}"
+        "{f@d(a:[[1 2]3]b:$c)@e(k:\"v\" l:-1.5)}")
+      (prints? (cat "{" at80 "}") (cat "{\n  " at80 "\n}") (cat "{f(a:\"" a40 "\" b:\"" (rep "y" 25) "\")}"))
+      (prints? (cat "{" wide "}") (cat "{\n  " wide "\n}") (cat "{f(a:\"" a40 "\" b:\"" acute25 "\")}"))
+      (prints? (cat "{" over "}") (cat "{\n  f(\n    a: \"" a40 "\"\n    b: \"" (rep "y" 26) "\"\n  )\n}")
+        (cat "{f(a:\"" a40 "\" b:\"" (rep "y" 26) "\")}"))
+      (prints? "type T{f(a:X={b:[[\"\"\"p\nq\"\"\"] 1]} c:I):Y}"
+        "type T {\n  f(\n    a: X = {b: [[\"\"\"\n    p\n    q\n    \"\"\"], 1]}\n    c: I\n  ): Y\n}"
+        "type T{f(a:X={b:[[\"\"\"p\nq\"\"\"]1]}c:I):Y}"))))
+
 ;; Runs every group and names the first failing one.
 (def main () -> str
   (cond
@@ -933,4 +964,5 @@
     ((not (forged-opts-tests)) "FAIL: forged GqlOpts sanitization and hard-ceiling enforcement")
     ((not (swar-boundary-tests)) "FAIL: 0..33B SWAR boundary & hostile UTF-8 tests")
     ((not (fastpath-regression-tests)) "FAIL: lexer/parser/validator/printer fast-path regressions")
+    ((not (value-walker-tests)) "FAIL: nested value separators, wrap boundary and byte caps")
     (t "ALL_TESTS_PASSED")))
