@@ -1,0 +1,55 @@
+;;; tests/media/r5_simd/common.aln -- Shared fixtures, digest encoding, and assertions for the R5 SIMD tests.
+(module r5_simd.common
+  (export make-rand-i32 dup-u8 i32->str i64->str chk chk-err iabs clamp255 clamp-s8 chk-canary)
+
+  (import media_simd_helpers :as simd)
+
+  ;; Fill an i32-vec with deterministic pseudo-random signed 32-bit pixels.
+  (def- make-rand-i32-loop ((i i64) (n i64) (s i64) (v !i32-vec)) -> !i32-vec
+    (if (fx>= i n) v
+      (let* ((ns (simd/rng-next s)) (u (fxand ns 4294967295)))
+        (make-rand-i32-loop (fx+ i 1) n ns (i32-vec-set v i (fx- (fxxor u 2147483648) 2147483648))))))
+
+  ;; Allocate a deterministic pseudo-random i32-vec.
+  (def- make-rand-i32 ((n i64) (seed i64)) -> i32-vec (make-rand-i32-loop 0 n seed (i32-vec-make n 0)))
+
+  ;; Clone a u8-vec into a fresh unique !u8-vec.
+  (def- dup-u8 ((v u8-vec)) -> !u8-vec (let ((n (u8-vec-len v))) (u8-vec-copy (u8-vec-make n 0) 0 v 0 n)))
+
+  ;; Convert i32-vec to str (4 LE bytes per element) for digesting.
+  (def- i32->str-loop ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb) (i32->str-loop v (fx+ i 1) n (strbuf-push-u32! sb (fxand (i32-vec-ref v i) 4294967295)))))
+
+  ;; Convert i32-vec to str.
+  (def- i32->str ((v i32-vec)) -> str (let ((n (i32-vec-len v))) (i32->str-loop v 0 n (strbuf-new (fxshl n 2)))))
+
+  ;; Convert i64-vec to str (8 LE bytes per element) for whole-ws hash parity.
+  (def- i64->str-loop ((v i64-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str sb)
+      (let* ((w (i64-vec-ref v i)) ((sb1 !strbuf) (strbuf-push-u32! sb (fxand w 4294967295))))
+        (i64->str-loop v (fx+ i 1) n (strbuf-push-u32! sb1 (fxand (fxshr w 32) 4294967295))))))
+
+  ;; Convert i64-vec to str.
+  (def- i64->str ((v i64-vec)) -> str (let ((n (i64-vec-len v))) (i64->str-loop v 0 n (strbuf-new (fxshl n 3)))))
+
+  ;; Assert condition holds, else raise error.
+  (def- chk ((ok bool) (msg str)) -> i64 (if ok 0 (error (cat "r5_simd_test FAIL: " msg))))
+
+  ;; Assert thunk raises a catchable runtime error.
+  (def- (chk-err a) ((th (fn () a)) (msg str)) -> i64 (!try)
+    (if (eq (at (xa-try th) 0) 'err) 0 (error (cat "r5_simd_test expected error: " msg))))
+
+  ;; Branchless absolute value.
+  (def- iabs ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
+
+  ;; Clamp integer to [0, 255].
+  (def- clamp255 ((x i64)) -> i64 (cond ((fx< x 0) 0) ((fx> x 255) 255) (t x)))
+
+  ;; Clamp integer to [-128, 127].
+  (def- clamp-s8 ((x i64)) -> i64 (cond ((fx< x -128) -128) ((fx> x 127) 127) (t x)))
+  ;; Asserts all bytes in v[i..end) equal sentinel byte val (detects head/tail canary clobbers).
+  (def- chk-canary ((v u8-vec) (i i64) (end i64) (val i64) (msg str)) -> i64
+    (cond
+      ((fx>= i end) 0)
+      ((fx= (u8-vec-ref v i) val) (chk-canary v (fx+ i 1) end val msg))
+      (t (error (cat "r5_simd_test canary clobbered: " msg " at=" (str i)))))))
