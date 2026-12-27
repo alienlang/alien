@@ -2989,7 +2989,7 @@
 ;; Verify R1-R4 GC-root value-kind invariants across all AArch64 MIR functions using precomputed `(ap, rp, cf)`.
 (def xav-a64-gc-r14-verify-mod-fix ((mir-fns list) lmod (cfgm map) (strict-noalloc xai-str-set) (ap map) (rp xai-str-int-map) (cf xai-str-int-map)) -> (values bool str)
   (let ((ln (xav-a64-gc-local-nogc mir-fns cfgm strict-noalloc))
-        (lf (xav-t2-a64-rmv-raw-into-lf mir-fns lmod (xav-a64-gc-add-fixvecs mir-fns lmod rp))))
+        (lf (xav-t2-a64-reentrant-c-into-lf mir-fns lmod (xav-t2-a64-rmv-raw-into-lf mir-fns lmod (xav-a64-gc-add-fixvecs mir-fns lmod rp)))))
     (xav-a64-gc-verify-mod-loop mir-fns cfgm strict-noalloc ln lf ap cf)))
 
 ;; Verify R1-R4 GC-root value-kind invariants across all AArch64 MIR functions in `mir-fns`.

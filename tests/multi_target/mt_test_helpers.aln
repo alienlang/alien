@@ -23,7 +23,7 @@
     load-align-16k-p parse-hex-strict hex-prefix-value dec-prefix-value hex-nib fixture-source seh-starts-rec-p
     seh-epi-pops-p seh-wr-rsp-p seh-wr-rbp-p seh-strip-comment counted-push-p root-init-p cstr rd-u16 rd-u32 rd-u64
     u16-le nul-cstr enc-u16 zero-bytes words-to-bytes a64-movz a64-movk a64-emit a64-bl a64-movz-masked a64-load-imm
-    a64-assert-eq a64-start-s elf-find-sec count-und run-a64-nostdlib wasm-uleb missing-wasm-tools find-in-safe-dirs
+    a64-assert-eq a64-start-s a64-mini-libc-c elf-find-sec count-und run-a64-nostdlib wasm-uleb missing-wasm-tools find-in-safe-dirs
     unmap-range live-bytes page-round android-bad-needles llvm-extra-dirs vk-kernel-names section-named
     required-targets wasi-short-write-imports-js build-lib-host lib-host-call lib-host-call-flags lib-host-fill0 lib-host-link native-target)
 
@@ -1071,6 +1071,45 @@
     (cat ".globl _start\n_start:\n  mov x0, sp\n  adrp x1, g_sp0\n  str x0, [x1, :lo12:g_sp0]\n"
          "  ldr x0, [sp]\n  add x1, sp, #8\n  add x2, x1, x0, lsl #3\n  add x2, x2, #8\n  bl main\n"
          "  mov x8, #94\n  svc 0\n"))
+
+  ;; Freestanding AArch64 libc subset a hosted object imports, for use with `a64-start-s`: pthread/TLS stubs, clock_gettime
+  ;; (syscall 113), getpid (syscall 172), a lock-free bump malloc, strlen, getenv over the startup envp. `pthread_create` fails;
+  ;; `a64_thread` starts the one extra OS thread the stubs know (by its stack) through a raw clone.
+  (def a64-mini-libc-c () -> str
+    (cat "typedef unsigned long u64; typedef long i64;\n"
+         "static long sc(long n){register long x8 __asm__(\"x8\")=n;register long x0 __asm__(\"x0\");"
+         "__asm__ volatile(\"svc 0\":\"=r\"(x0):\"r\"(x8):\"memory\");return x0;}\n"
+         "static long sc2(long n,long a0,long a1){register long x8 __asm__(\"x8\")=n;register long x0 __asm__(\"x0\")=a0;"
+         "register long x1 __asm__(\"x1\")=a1;__asm__ volatile(\"svc 0\":\"+r\"(x0):\"r\"(x1),\"r\"(x8):\"memory\");return x0;}\n"
+         "int clock_gettime(int clk,void*ts){return sc2(113,clk,(long)ts)==0?0:-1;}\n"
+         "u64 g_sp0;\nstatic char g_stk1[1<<20] __attribute__((aligned(4096)));\n"
+         "static int me(void){u64 sp;__asm__ volatile(\"mov %0, sp\":\"=r\"(sp));return sp-(u64)g_stk1<=sizeof g_stk1;}\n"
+         "long a64_thread(void*(*f)(void*),void*a){u64*s=(u64*)(g_stk1+sizeof g_stk1)-2;s[0]=(u64)f;s[1]=(u64)a;"
+         "register long x8 __asm__(\"x8\")=220;register long x0 __asm__(\"x0\")=0x50f00;register u64*x1 __asm__(\"x1\")=s;"
+         "register long x2 __asm__(\"x2\")=0;register long x3 __asm__(\"x3\")=0;register long x4 __asm__(\"x4\")=0;"
+         "__asm__ volatile(\"svc 0\\ncbnz x0, 1f\\nldp x9, x0, [sp]\\nmov x29, xzr\\nblr x9\\nmov x0, #0\\nmov x8, #93\\nsvc 0\\n1:\""
+         ":\"+r\"(x0):\"r\"(x8),\"r\"(x1),\"r\"(x2),\"r\"(x3),\"r\"(x4):\"memory\",\"x9\",\"x30\",\"cc\");return x0;}\n"
+         "u64 pthread_self(void){return 1+me();}\nint pthread_getattr_np(u64 t,void*a){return 0;}\n"
+         "int pthread_attr_init(void*a){return 0;}\nint pthread_attr_setstack(void*a,void*s,u64 n){return 0;}\n"
+         "int pthread_attr_getstack(void*a,void**addr,u64*sz){if(me()){*sz=sizeof g_stk1;*addr=g_stk1;return 0;}"
+         "*sz=4ul<<20;*addr=(void*)((g_sp0&~4095ul)-(4ul<<20));return 0;}\n"
+         "int pthread_attr_destroy(void*a){return 0;}\n"
+         "int pthread_create(void*t,void*a,void*(*f)(void*),void*arg){return 11;}\n"
+         "int pthread_tryjoin_np(u64 t,void**r){return 16;}\nint pthread_join(u64 t,void**r){if(r)*r=0;return 0;}\n"
+         "static void* g_tls[2][16];static unsigned g_nk=0;\n"
+         "int pthread_key_create(unsigned*k,void(*d)(void*)){*k=g_nk++;return 0;}\nint pthread_key_delete(unsigned k){return 0;}\n"
+         "void* pthread_getspecific(unsigned k){return g_tls[me()][k];}\n"
+         "int pthread_setspecific(unsigned k,const void*v){g_tls[me()][k]=(void*)v;return 0;}\n"
+         "int getpid(void){return (int)sc(172);}\n"
+         "static char g_heap[1<<20];static u64 g_top=0;\n"
+         "static u64 xadd_top(u64 v){u64 o,n;unsigned f;__asm__ volatile(\"1: ldxr %0, [%3]\\nadd %1, %0, %4\\n\"\n"
+         "  \"stxr %w2, %1, [%3]\\ncbnz %w2, 1b\":\"=&r\"(o),\"=&r\"(n),\"=&r\"(f):\"r\"(&g_top),\"r\"(v):\"memory\");return o;}\n"
+         "void* malloc(u64 n){u64 a=(n+15)&~15ul,o=xadd_top(a);return o>sizeof g_heap||a>sizeof g_heap-o?0:g_heap+o;}\n"
+         "void free(void*p){(void)p;}\nu64 strlen(const char*s){u64 n=0;while(s[n])n++;return n;}\n"
+         "char* getenv(const char*name){i64 argc=*(i64*)g_sp0;char**envp=(char**)(g_sp0+8*(argc+2));\n"
+         "  for(;*envp;envp++){const char*e=*envp;u64 i=0;while(name[i]&&e[i]==name[i])i++;"
+         "if(!name[i]&&e[i]=='=')return (char*)e+i+1;}\n  return 0;}\n"
+         "u64 getauxval(u64 t){(void)t;return 0;}\n"))
 
   ;; ELF64 section index matching type `wty` (> 0) or name `wnm`, or -1.
   (def elf-find-sec ((b str) (shoff i64) (shnum i64) (sto i64) (ste i64) (wty i64) (wnm str) (i i64)) -> i64

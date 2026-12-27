@@ -1036,6 +1036,24 @@
 ;; clobber masks), or nil for the checker's bundles.
 (def xa-air-ra-ivinfo-clob-map (info) (if (fx> (vec-len info) 12) (vec-ref info 12) nil))
 
+;; True when every register of `regs` is in the register list `xs`.
+(def xa-air-ra-all-in-list-p (regs xs) -> bool
+  (cond ((null regs) t) ((xa-air-ra-in-list-p (car regs) xs) (xa-air-ra-all-in-list-p (cdr regs) xs)) (t nil)))
+
+;; Post-RA checker errors for each C call in MIR blocks `blks` (from block `b`, instruction `i`) that can re-enter Alien
+;; yet lacks the safepoint flag or leaves a GC root register of `roots` out of its clobbers, so a value of the function
+;; could stay in that register across it. The intervals take both from the instruction, so every MIR builder must set them.
+(def xa-air-ra-chk-reentry-calls (blks (b i64) (i i64) roots errs)
+  (let ((mis (if (fx< b (vec-len blks)) (vec-ref (vec-ref blks b) 4) nil)))
+    (cond
+      ((null mis) errs)
+      ((fx>= i (vec-len mis)) (xa-air-ra-chk-reentry-calls blks (fx+ b 1) 0 roots errs))
+      ((and (xa-air-v-reentrant-c-call-op-p (vec-ref (vec-ref mis i) 0))
+            (or (fx= (fxand (vec-ref (vec-ref mis i) 4) 1) 0) (not (xa-air-ra-all-in-list-p roots (vec-ref (vec-ref mis i) 3)))))
+       (xa-air-ra-chk-reentry-calls blks b (fx+ i 1) roots
+         (cons (cat "C re-entry call lacks the safepoint flag or a root clobber in block " (str b)) errs)))
+      (t (xa-air-ra-chk-reentry-calls blks b (fx+ i 1) roots errs)))))
+
 ;; Assign unique deterministic integer region IDs (1, 2, ...) to each arena-enter site (bid . idx)
 ;; Packs a `(bid, inst-idx)` arena-enter coordinate into a unique integer map key.
 (def xa-air-ra-arena-id-key (bid idx) (fx+ (fx* bid 65536) idx))

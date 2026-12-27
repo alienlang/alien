@@ -195,8 +195,12 @@
                 (t (->> st3 (xa-be-a64-e4 'add-i12 17 28 17) (xa-be-a64-e5 'ldp-off 27 26 17 48)
                      (xa-be-a64-emit-load-off 'x 16 31 spill-bytes 17)
                      (xa-be-a64-emit-store-off 'x 16 28 70056 17)))))
-         ;; 5. Reclaim the combined frame.
-         (st5 (if (fx> total-frame 0) (xa-be-a64-emit-add-off 31 31 total-frame 17 st4) st4)))
+         ;; 5. Reclaim the combined frame. After a call that can re-enter Alien, reload the root registers from this
+         ;; frame's counted GC slots: C put back their values from before any collection in a callback.
+         (st5a (if (fx> total-frame 0) (xa-be-a64-emit-add-off 31 31 total-frame 17 st4) st4))
+         (st5 (if (and (not raw-p) (xa-be-a64-fr-counted-p fr))
+                (xa-be-a64-restore-raw-pairs 'x (xa-be-a64-root-reg-offs (xa-be-a64-fr-saved-roots fr) 0 nil) st5a)
+                st5a)))
     ;; 6. Store optional single raw return value from x0 or d0
     (if (null dsts)
       st5

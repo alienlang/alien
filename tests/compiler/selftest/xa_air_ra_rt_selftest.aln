@@ -2308,6 +2308,138 @@
          (lgn (xa-air-ra-liveness-general mfn '(0 1 2) 0)))
     (and (equal (nth 0 lbm) (nth 0 lgn)) (equal (nth 1 lbm) (nth 1 lgn)))))
 
+;; One-block MIR function holding a call `op` with MIR `flags` that clobbers `clobs` and keeps nothing in a register
+;; across it; `sp` is the function's safepoint summary.
+(def- xa-air-ra-reentry-mfn (op clobs flags sp)
+  (xa-air-ra-mk-mfn "reentry" (vec (xa-air-ra-mk-vreg 0 "v0" "i64"))
+    (vec (xa-air-ra-mk-mblk-hc 0 "entry" nil nil nil
+           (vec (xa-air-ra-mk-minst op nil nil clobs flags) (xa-air-ra-mk-minst "ret" nil nil nil 0)) nil nil nil))
+    sp nil nil))
+
+;; Register names allocation `res` saves, in order (a counted frame keeps `(slot . reg)` pairs).
+(def- xa-air-ra-reentry-names (res)
+  (xa-air-rart-map-list (lambda (it) (if (pairp it) (cdr it) it)) (xa-air-ra-res-saved-roots res) nil))
+
+;; True when allocation `res` of `mfn` on `tgt` saves exactly the registers `want`, in a counted frame exactly when it
+;; saves any, and passes the post-RA checker.
+(def- xa-air-ra-reentry-res-ok-p (mfn tgt res want)
+  (and (equal (xa-air-ra-reentry-names res) want) (eq (xa-air-ra-res-counted-p res) (pairp want))
+       (xa-air-rart-chk-ok-p mfn tgt res)))
+
+;; True when the post-RA checker rejects allocation `res` of `mfn` on `tgt` with message `msg`.
+(def- xa-air-ra-reentry-err-p (mfn tgt res msg) (not (null (member msg (nth 1 (xa-air-ra-check-result mfn tgt res))))))
+
+;; A C call `op` that can re-enter Alien saves every GC root register of `tgt` in a counted frame under both allocators.
+;; The checker rejects a dropped root and an uncounted frame, and also a call without the safepoint flag or a root
+;; clobber, although the allocator still saves the roots for one (it goes by the opcode).
+(def- xa-air-ra-reentry-op-ok-p (op tgt)
+  (let* ((roots (xa-air-ra-tgt-root tgt)) (caller (xa-air-ra-tgt-all-caller tgt))
+         (msg "C re-entry call lacks the safepoint flag or a root clobber in block 0")
+         (mfn (xa-air-ra-reentry-mfn op (append caller roots) 3 t))
+         (bare (xa-air-ra-reentry-mfn op (append caller roots) 2 nil))
+         (noclob (xa-air-ra-reentry-mfn op caller 3 t))
+         (full (xa-air-ra-allocate mfn tgt)) (fb (xa-air-ra-allocate bare tgt)) (fn (xa-air-ra-allocate noclob tgt)))
+    (and (xa-air-ra-reentry-res-ok-p mfn tgt full roots)
+         (xa-air-ra-reentry-res-ok-p mfn tgt (xa-air-ra-allocate-fast mfn tgt) roots)
+         (equal (xa-air-ra-reentry-names fb) roots) (xa-air-ra-res-counted-p fb) (xa-air-ra-reentry-err-p bare tgt fb msg)
+         (equal (xa-air-ra-reentry-names fn) roots) (xa-air-ra-res-counted-p fn) (xa-air-ra-reentry-err-p noclob tgt fn msg)
+         (xa-air-ra-reentry-err-p mfn tgt (vec-set (xa-air-ra-allocate mfn tgt) 5 nil) "C re-entry function must have counted frame")
+         (xa-air-ra-reentry-err-p mfn tgt (vec-set full 7 (reverse (cdr (reverse (vec-ref full 7)))))
+           (cat "C re-entry root: missing saved reg " (car (reverse roots)))))))
+
+;; AIR-L function `w` whose one block runs the C call statement `call` on its parameter `p`, then the statement `tail`,
+;; and returns: it keeps nothing in a register or slot of its own, the shape of a thin wrapper around a C function.
+(def- xa-air-ra-reentry-air (call tail)
+  (xa-air-rart-parse-fn
+    (cat "(func w ((p i64)) -> () (attrs (effects read write alloc move hp trap div)) (block entry ((p i64)) " call " "
+         tail " (ret)))")))
+
+;; The generic AIR -> MIR bridge and the target's own MIR builder `build` both give the C call statement `call` the
+;; register saves `want` with a clean post-RA check.
+(def- xa-air-ra-reentry-air-ok-p (tgt build call want)
+  (let* ((f (xa-air-ra-reentry-air call "")) (m0 (xa-air-ra-from-air-fn f tgt)) (m1 (build f)))
+    (and (xa-air-ra-reentry-res-ok-p m0 tgt (xa-air-ra-allocate m0 tgt) want)
+         (xa-air-ra-reentry-res-ok-p m1 tgt (xa-air-ra-allocate m1 tgt) want))))
+
+;; Registers the machine IR `ir` stores to its frame: x86-64 `push r` and AArch64 `stur`/`stp` off `x29`.
+(def- xa-air-ra-reentry-stored (ir acc)
+  (if (null ir) acc
+    (let ((ins (car ir)))
+      (xa-air-ra-reentry-stored (cdr ir)
+        (cond
+          ((and (equal (car ins) 18) (numberp (nth 1 ins))) (cons (nth 1 ins) acc))
+          ((and (eq (car ins) 'stur-x) (equal (nth 2 ins) 29)) (cons (nth 1 ins) acc))
+          ((and (eq (car ins) 'stp-off) (equal (nth 3 ins) 29)) (cons (nth 1 ins) (cons (nth 2 ins) acc)))
+          (t acc))))))
+
+;; Registers machine IR `ir` loads from its frame (x86-64 `mov r, [rbp+off]`, AArch64 `ldur`/`ldp` off `x29`) between the
+;; call before its call of Alien function `g` and that call, or `'none` without one: the reloads after a C call.
+(def- xa-air-ra-reentry-window (ir acc)
+  (if (null ir) 'none
+    (let ((ins (car ir)))
+      (cond
+        ((or (equal ins '(9 "g")) (equal ins '(bl "g"))) acc)
+        ((or (equal (car ins) 9) (equal (car ins) 59) (eq (car ins) 'bl) (eq (car ins) 'blr)) (xa-air-ra-reentry-window (cdr ir) nil))
+        ((and (equal (car ins) 2) (equal (nth 2 ins) 5)) (xa-air-ra-reentry-window (cdr ir) (cons (nth 1 ins) acc)))
+        ((and (eq (car ins) 'ldur-x) (equal (nth 2 ins) 29)) (xa-air-ra-reentry-window (cdr ir) (cons (nth 1 ins) acc)))
+        ((and (eq (car ins) 'ldp-off) (equal (nth 3 ins) 29))
+         (xa-air-ra-reentry-window (cdr ir) (cons (nth 1 ins) (cons (nth 2 ins) acc))))
+        (t (xa-air-ra-reentry-window (cdr ir) acc))))))
+
+;; True when every register of `want` is in `stored`.
+(def- xa-air-ra-reentry-all-in-p (want stored)
+  (cond ((null want) t) ((member (car want) stored) (xa-air-ra-reentry-all-in-p (cdr want) stored)) (t nil)))
+
+;; Backend code at `-O1`, `-O2` and `-Os` for the wrapper around `call` stores every register of `want` to its frame,
+;; and with a call of `g` after the C call reloads them all from the frame before `g` can save a stale one. `isa` is
+;; `x64` (SysV), `win64` or `a64`.
+(def- xa-air-ra-reentry-emit-ok-p (isa call want)
+  (let* ((td (if (eq isa 'win64) (xa-tgt-lookup "x86-64-pc-windows-msvc") nil))
+         (tx (if (eq isa 'win64) (xa-air-ra-target-win64) (xa-air-ra-target-x64)))
+         (lbls (xa-sb-put "g" '("g") (xa-sb-put "w" '("w") (map))))
+         (ir-of (lambda (f cm)
+                  (let ((r (if (eq isa 'a64)
+                             (xa-be-a64-compile-fn-with-tgt-sv-nhr f lbls (map) cm nil nil (xa-air-ra-target-a64) (map) nil)
+                             (xa-be-x64-compile-fn-legalized f lbls (map) cm nil nil tx nil td nil 'local nil))))
+                    (if (xa-air-err-p r) nil (car (cdr r))))))
+         (ok-p (lambda (cm)
+                 (let ((ir1 (ir-of (xa-air-ra-reentry-air call "") cm))
+                       (win (xa-air-ra-reentry-window (ir-of (xa-air-ra-reentry-air call "(= (r val) (call (sym g)))") cm) nil)))
+                   (and (pairp ir1) (xa-air-ra-reentry-all-in-p want (xa-air-ra-reentry-stored ir1 nil))
+                        (not (eq win 'none)) (xa-air-ra-reentry-all-in-p want win))))))
+    (and (ok-p (xa-cmod-new)) (ok-p (xa-cmod-set-o2 (xa-cmod-new) t)) (ok-p (xa-cmod-set-o2 (xa-cmod-new) 'size)))))
+
+;; On target `tgt`, `call.ext.raw` (nogc) saves no root register in an uncounted frame and neither does an Alien call.
+(def- xa-air-ra-reentry-nogc-ok-p (tgt)
+  (let* ((caller (xa-air-ra-tgt-all-caller tgt)) (raw (xa-air-ra-reentry-mfn "call.ext.raw" caller 2 nil)))
+    (and (xa-air-ra-reentry-res-ok-p raw tgt (xa-air-ra-allocate raw tgt) nil)
+         (null (xa-air-ra-res-saved-roots (xa-air-ra-allocate (xa-air-ra-reentry-mfn "call" caller 3 t) tgt))))))
+
+;; The C call statement `call` saves every root register through the generic and target MIR builders (`bx`, `ba`) and
+;; in emitted code on both targets and Win64 (`rbx`, `r14`).
+(def- xa-air-ra-reentry-form-ok-p (tx64 ta64 bx ba call)
+  (and (xa-air-ra-reentry-air-ok-p tx64 bx call (xa-air-ra-tgt-root tx64))
+       (xa-air-ra-reentry-air-ok-p ta64 ba call (xa-air-ra-tgt-root ta64))
+       (xa-air-ra-reentry-emit-ok-p 'x64 call '(3 14 15)) (xa-air-ra-reentry-emit-ok-p 'win64 call '(3 14))
+       (xa-air-ra-reentry-emit-ok-p 'a64 call '(19 20 21 22))))
+
+;; Every C call form that can re-enter Alien saves the whole GC root class (also of the `--lib-tc=r15` and Win64 x86-64
+;; descriptors) through the hand-built, generic and target MIR paths, and emitted code at every opt level saves it and
+;; reloads it after the call; `call.ext.raw` and an Alien call save none.
+(def- xa-air-ra-reentry-roots-test (tx64 ta64)
+  (let ((bx (lambda (f) (nth 0 (xa-be-x64-build-mir f tx64))))
+        (ba (lambda (f) (nth 0 (xa-be-a64-build-mir-with-scan f ta64 nil))))
+        (t15 (xa-air-ra-target-x64-r15)) (tw (xa-air-ra-target-win64))
+        (raw "(call.ext.raw (sym c_raw) (i 0) p)"))
+    (and (xa-air-rart-all xa-air-ra-reentry-op-ok-p ("call.ext" tx64) ("call.ext.ind" tx64) ("call.ext" ta64) ("call.ext.ind" ta64)
+           ("call.ext" t15) ("call.ext.ind" t15) ("call.ext" tw) ("call.ext.ind" tw))
+         (equal (xa-air-ra-tgt-root t15) '("rbx" "r14")) (equal (xa-air-ra-tgt-root tw) '("rbx" "r14"))
+         (xa-air-ra-reentry-nogc-ok-p tx64) (xa-air-ra-reentry-nogc-ok-p ta64)
+         (xa-air-rart-all (xa-air-ra-reentry-form-ok-p tx64 ta64 bx ba)
+           ("(call.ext (sym c_call) (i 0) p)") ("(call.ext (sym c_vcall) (i 1) p p)")
+           ("(= (d f64) (call.ext (sym c_f64) (i 0) p))") ("(call.ext.ind (str \"i64->void\") (i 0) p p)"))
+         (xa-air-ra-reentry-air-ok-p tx64 bx raw nil) (xa-air-ra-reentry-air-ok-p ta64 ba raw nil))))
+
 ;; A clobber-only point inside a range is still interesting even when it clobbers only a reserved register.
 (def xa-air-ra-compact-crossing-test (target)
   (let* ((clobs (list (cons 2 (xa-air-ra-tgt-reserved target))))
@@ -3069,7 +3201,8 @@
                (remat (xa-air-ra-bs-remat tx64 ta64))
                (remat-f64 (xa-air-ra-bs-remat-f64 tx64 ta64))
                (loop-coalesce (xa-air-ra-bs-loop-coalesce tx64 ta64))
-               (csp-a64 (xa-air-ra-bs-csp-a64 ta64))))
+               (csp-a64 (xa-air-ra-bs-csp-a64 ta64))
+               (reentry-roots (xa-air-ra-reentry-roots-test tx64 ta64))))
          (all-ok (and (xa-air-rt-st-all-true-p pcs)
                       (nth 0 b-air-x64) (nth 1 b-air-x64) (nth 0 b-air-a64) (nth 1 b-air-a64)
                       (xa-air-rart-pairs-ok-p g1) (xa-air-ra-bs-csp tx64) (nth 0 fae) (xa-air-rart-pairs-ok-p g2)

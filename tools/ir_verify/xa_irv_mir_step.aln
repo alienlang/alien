@@ -1148,6 +1148,17 @@
              (t (cat fn-name "@" (str idx) ": R4 violation: trap-reaching call " tnm " while r12/r13 compact-saved")))))
         (t (cat fn-name "@" (str idx) ": R4 violation: heap-register-clobbering call " tnm " while r12/r13 borrowed"))))))
 
+;; First callee-saved GC root of `rbx`, `r14`, `r15` whose `soffs` save offset is no counted GC slot under the running
+;; count `nslots` at a GC call of a C re-entry function (`fn-name` in rt-tbls slot 35, xav-t2-reentrant-c-set), or `-1`.
+(def- xav-amir-xc-unsaved-root ((rt-tbls any) (fn-name str) soffs (framed bool) (has-pushi bool) (nslots i64)) -> i64
+  (let ((xm (xav-rt-tbl rt-tbls 35 nil)))
+    (cond
+      ((not (and (mapp xm) (has xm fn-name))) -1)
+      ((not (xav-amir-is-gc-slot-p framed has-pushi nslots (xav-amir-soffs-get soffs 3))) 3)
+      ((not (xav-amir-is-gc-slot-p framed has-pushi nslots (xav-amir-soffs-get soffs 14))) 14)
+      ((not (xav-amir-is-gc-slot-p framed has-pushi nslots (xav-amir-soffs-get soffs 15))) 15)
+      (t -1))))
+
 ;; Transfer for call (9) / call-r (59): R1 and R4 checks at the safepoint, then the post-call clobbered state.
 (def- xav-amir-step-call ((ins list) prev-ins (st xai-amir-st) (fn-name str) (idx i64) meta-ngc (rt-tbls any)
                           (l2b xai-str-int-map) (code-lbls xai-str-set) (sw i64) (f4 i64) soffs1 (am1 i64) (b1 i64) (aux1 i64))
@@ -1170,7 +1181,8 @@
          (is-ext-leaf (and (fx= op 9) (stringp tgt) (xav-rt-raw-s-p rt-tbls) (xav-rt-ext-leaf-p rt-tbls tgt)))
          (is-gc-call (and (not is-trap) (or (null tgt) (and (not (has strict-noalloc tgt)) (not is-local-nogc) (not is-ext-leaf) (not (xav-tsan-sym-p tgt))))))
          (perr (xav-amir-call-prov-err op (if (fx= op 59) (xav-i1 ins) tgt) st rt-tbls fn-name idx))
-         (nhr-cerr (xav-amir-nhr-call-err op tgt framed fpm is-trap is-local-nogc rt-tbls fn-name idx)))
+         (nhr-cerr (xav-amir-nhr-call-err op tgt framed fpm is-trap is-local-nogc rt-tbls fn-name idx))
+         (bad-xc (if is-gc-call (xav-amir-xc-unsaved-root rt-tbls fn-name (at st 7) framed has-pushi nslots) -1)))
     (cond
       ((or (fx> rsp 0) (not (fx= (fxand rsp 7) 0)))
        (values nil st (cat fn-name "@" (str idx) ": unaligned/positive rsp=" (str rsp) " at call")))
@@ -1213,6 +1225,9 @@
                 (and (xav-flag-pm f4 32) (fx= (xav-vk-get vk 15) 2))))
        (values nil st (cat fn-name "@" (str idx) ": R1 violation: raw unboxed value in callee-saved GC root reg at call "
                            (if (null tgt) "<indirect>" tgt))))
+      ((fx>= bad-xc 0)
+       (values nil st (cat fn-name "@" (str idx) ": R4 violation: C re-entry function leaves callee-saved GC root reg "
+                           (xav-reg-name bad-xc) " unsaved in a counted GC slot at call " (if (null tgt) "<indirect>" tgt))))
       ((and is-gc-call (xav-flag-pm f4 1024) framed (fx> meta-ngc 0)
             (not (equal (xav-amir-fpm-uncounted-gc-err fpm 0 nslots meta-ngc gc-lo) "")))
        (values nil st (cat fn-name "@" (str idx) ": "
@@ -2296,7 +2311,7 @@
 ;; (xav-cfe-en-p; only a reader's self transfers consult it).
 ;; Populate per-function cached slots `18..20` (`in-mir-nhr`, `in-raw-mv`, `t2-in-b`) and `25` (`rmv-ex`)
 ;; Also preserve the raw-S summaries at slot 27, the opt-in syscall dataflow policy at slot 29 and the Win64 stack objects
-;; at slot 34.
+;; at slot 34 and the C re-entry set at 35.
 (def- xav-amir-fn-rt-tbls ((rt-tbls any) (fn-name str)) -> vec
   (let* ((mnhr (xav-rt-tbl rt-tbls 5 nil)) (in-nhr (and (not (null mnhr)) (has mnhr fn-name)))
          (rm (xav-rt-tbl rt-tbls 16 nil)) (in-rm (and (not (null rm)) (has rm fn-name)))
@@ -2305,13 +2320,14 @@
          (fxr (xav-rt-tbl rt-tbls 22 nil)) (rvm (xav-rt-tbl rt-tbls 23 nil)) (rmex-m (xav-rt-tbl rt-tbls 24 nil))
          (rmex (if (and (not (null rmex-m)) (has rmex-m fn-name)) (get rmex-m fn-name) 0))
          (fxp (xav-rt-tbl rt-tbls 26 nil)) (raws (xav-rt-tbl rt-tbls 27 nil)) (strp (xav-rt-tbl rt-tbls 28 nil)) (sysp (xav-rt-tbl rt-tbls 29 nil))
-         (apriv (xav-rt-allow-priv-isa-p rt-tbls)) (hws (xav-rt-tbl rt-tbls 31 nil)) (fxs (xav-rt-tbl rt-tbls 32 nil)) (extm (xav-rt-tbl rt-tbls 33 nil)) (objm (xav-rt-w64-objs rt-tbls)))
+         (apriv (xav-rt-allow-priv-isa-p rt-tbls)) (hws (xav-rt-tbl rt-tbls 31 nil)) (fxs (xav-rt-tbl rt-tbls 32 nil)) (extm (xav-rt-tbl rt-tbls 33 nil)) (objm (xav-rt-w64-objs rt-tbls))
+         (xcm (xav-rt-tbl rt-tbls 35 nil)))
     (if (and (vecp rt-tbls) (fx>= (vec-len rt-tbls) 22))
       (vec (at rt-tbls 0) (at rt-tbls 1) (at rt-tbls 2) (at rt-tbls 3) (at rt-tbls 4) mnhr (at rt-tbls 6) (at rt-tbls 7) (at rt-tbls 8) (at rt-tbls 9)
-           (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14) t2m rm (at rt-tbls 17) in-nhr in-rm t2b (at rt-tbls 21) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extm objm)
+           (at rt-tbls 10) (at rt-tbls 11) (at rt-tbls 12) mip (at rt-tbls 14) t2m rm (at rt-tbls 17) in-nhr in-rm t2b (at rt-tbls 21) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extm objm xcm)
       (vec (xav-rt-tbl rt-tbls 0 (map)) (xav-rt-tbl rt-tbls 1 (map)) (xav-rt-tbl rt-tbls 2 (map)) (xav-rt-tbl rt-tbls 3 (map)) (xav-rt-tbl rt-tbls 4 (map)) mnhr
            (xav-rt-tbl rt-tbls 6 nil) (xav-rt-tbl rt-tbls 7 nil) (xav-rt-tbl rt-tbls 8 nil) (xav-rt-tbl rt-tbls 9 nil) (xav-rt-tbl rt-tbls 10 nil) (xav-rt-tbl rt-tbls 11 nil)
-           (xav-rt-tbl rt-tbls 12 nil) mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil) in-nhr in-rm t2b (xav-rt-tbl rt-tbls 21 nil) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extm objm))))
+           (xav-rt-tbl rt-tbls 12 nil) mip (xav-rt-tbl rt-tbls 14 nil) t2m rm (xav-rt-tbl rt-tbls 17 nil) in-nhr in-rm t2b (xav-rt-tbl rt-tbls 21 nil) fxr rvm rmex-m rmex fxp raws strp sysp apriv hws fxs extm objm xcm))))
 
 ;; Verify one x86-64 AIR MIR function entry (stack balance, R1-R4, jump tables, CFI, and closure-environment roots).
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls any) (code-lbls xai-str-set))
@@ -2596,7 +2612,8 @@
                                          (xav-t2-raw-mv-val-mask-map (nth 4 form) lmod)
                                          (xav-t2-raw-mv-extra-mask-map (nth 4 form) lmod) 0 fn-fxpar s-sum fn-strpar
                                          (if allow-sys (xav-amir-compute-sys-fns mir-fns) nil)
-                                         (xav-rt-allow-priv-isa-p rt-tbls) hw-set fx-callees (if raw-s-p ext-m nil) (xav-rt-w64-objs rt-tbls))))
+                                         (xav-rt-allow-priv-isa-p rt-tbls) hw-set fx-callees (if raw-s-p ext-m nil) (xav-rt-w64-objs rt-tbls)
+                                         (xav-t2-reentrant-c-set (nth 4 form) lmod))))
                         (bind (ok-m msg-m m-fns m-insts)
                           (cond
                             ((null mir-fns) (values t "OK" 0 0))
