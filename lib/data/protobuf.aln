@@ -280,9 +280,20 @@
       (values acc 0)
       (let ((tb (byte s p)))
         (if (and (fx>= tb 8) (fx< tb 128))
-          (bind ((acc2 (list PbField)) (q2 i64) (b2 i64))
-                (raw-tag-one s (fxshr tb 3) (fxand tb 7) (fx+ p 1) end budget groups maxd acc)
-            (if (fx< q2 0) (values acc2 q2) (raw-loop s q2 end b2 groups maxd acc2)))
+          ;; One-byte tags are the common case, so decode them here rather than packing three return values.
+          (let ((wt (fxand tb 7)))
+            (cond
+              ((fx= wt 4) (values acc -10))
+              ((fx> wt 5) (values acc -9))
+              ((fx< budget 1) (values acc -7))
+              ((fx= wt 3)
+               (if groups
+                 (bind ((q2 i64) (b2 i64)) (skip-group s (fx+ p 1) end (fxshr tb 3) 1 maxd (fx- budget 1))
+                   (if (fx< q2 0) (values acc q2) (raw-loop s q2 end b2 groups maxd acc)))
+                 (values acc -11)))
+              (t (bind ((w PbWire) (q2 i64)) (rd-wire s (fx+ p 1) end wt)
+                   (if (fx< q2 0) (values acc q2)
+                     (raw-loop s q2 end (fx- budget 1) groups maxd (cons (make-pbfield (fxshr tb 3) w) acc)))))))
           (bind ((n i64) (wt i64) (q i64)) (rd-tag s p end)
             (if (fx< q 0)
               (values acc q)
@@ -305,16 +316,6 @@
       ((WFixed64 _) 8)
       ((WLen b) (fx+ (vsize32 (len b)) (len b)))
       ((WFixed32 v) (if (or (fx< v 0) (fx> v 4294967295)) -2 4))))
-  ;; Exact encoded size of raw records, -1 for a bad field number, -2 for a bad fixed32 value, stopping past cap.
-  (def- raw-size ((fs (list PbField)) (acc i64) (cap i64)) -> i64
-    (cond
-      ((null fs) acc)
-      ((fx> acc cap) acc)
-      (t (let* ((f (car fs)) (n (pbfield-num f)) (ws (wire-size (pbfield-wire f))))
-           (cond
-             ((or (fx< n 1) (fx> n 536870911)) -1)
-             ((fx< ws 0) ws)
-             (t (raw-size (cdr fs) (fx+ acc (fx+ (vsize32 (fxshl n 3)) ws)) cap)))))))
   ;; Appends one raw value of wire type matching w.
   (def- put-wire ((sb !strbuf) (w PbWire)) -> !strbuf
     (match w
@@ -327,24 +328,27 @@
     (if (null fs) sb
       (let* ((f (car fs)) (w (pbfield-wire f)))
         (raw-emit (cdr fs) (put-wire (put-v32 sb (fxor (fxshl (pbfield-num f) 3) (pb-wire-type w))) w)))))
-  ;; Raw records of a proper list of PbField values (at most 2^28), or None for any other item or tail.
-  (def- (as-fields a) ((xs a) (acc (list PbField)) (n i64)) -> (res/Option (list PbField))
-    (cond
-      ((null xs) (res/Some (reverse acc)))
-      ((or (not (pairp xs)) (fx>= n 268435456)) (res/None))
-      (t (let* (((p (pair a a)) (pb-cast xs)) (x (car p)))
-           (if (pbfield-p x) (as-fields (cdr p) (cons (pb-cast x) acc) (fx+ n 1)) (res/None))))))
+  ;; Checks the whole list shape before sizing can read any slots of a forged PbField.
+  (def- (raw-fields? a) ((xs a) (n i64)) -> bool
+    (or (null xs)
+        (and (pairp xs) (fx< n 268435456)
+             (let (((p (pair a a)) (pb-cast xs)))
+               (and (pbfield-p (car p)) (raw-fields? (cdr p) (fx+ n 1)))))))
+  ;; Exact encoded size up to the cap, -1 for a bad field number, or -2 for a bad fixed32.
+  (def- raw-size ((fs (list PbField)) (acc i64)) -> i64
+    (if (or (null fs) (fx> acc 67108864)) acc
+      (let* ((f (car fs)) (n (pbfield-num f)) (ws (wire-size (pbfield-wire f))))
+        (cond ((or (fx< n 1) (fx> n 536870911)) -1)
+              ((fx< ws 0) ws)
+              (t (raw-size (cdr fs) (fx+ acc (fx+ (vsize32 (fxshl n 3)) ws))))))))
   ;; Encodes a proper list of raw records after checking field numbers, fixed32 ranges and the exact 64 MiB cap.
   (def (pb-encode-fields a) ((xs a)) -> (res/Result str str)
-    (match (as-fields xs nil 0)
-      ((res/None) (perr "expected a proper list of PbField records"))
-      ((res/Some fs)
-       (let ((n (raw-size fs 0 67108864)))
-         (cond
-           ((fx= n -1) (perr "field number out of range"))
-           ((fx= n -2) (perr "fixed32 value out of range"))
-           ((fx> n 67108864) (perr "output exceeds 64 MiB"))
-           (t (res/Ok (strbuf-to-str (raw-emit fs (strbuf-new n))))))))))
+    (if (not (raw-fields? xs 0)) (perr "expected a proper list of PbField records")
+      (let* (((fs (list PbField)) (pb-cast xs)) (n (raw-size fs 0)))
+        (cond ((fx= n -1) (perr "field number out of range"))
+              ((fx= n -2) (perr "fixed32 value out of range"))
+              ((fx> n 67108864) (perr "output exceeds 64 MiB"))
+              (t (res/Ok (strbuf-to-str (raw-emit fs (strbuf-new n)))))))))
 
   ;; --- Packed repeated payloads (direct unboxed codecs, zero PbVal boxing) ---
   ;; Pass 1 for pb-pack-*: validates every element and tail (up to 2^28 items), returning exact byte size, -1 bad item, -2 > 64 MiB.

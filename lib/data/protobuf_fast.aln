@@ -317,28 +317,29 @@
            -1)))))
   ;; One 8B SWAR step for pack-u32-le32 (returns bad mask given word w, prev h, prev h2; binds h and h2 in caller via macro).
   (defmacro pb-u32-step (w hp h2p m80 m7f)
-    `(let* ((__w ,w) (__h (u64-and __w ,m80)) (__hl (u64-or (u64-shl __h 8) (u64-shr ,hp 56)))
-            (__h2 (u64-and __h __hl)) (__h4 (u64-and __h2 (u64-or (u64-shl __h2 16) (u64-shr ,h2p 48))))
-            (__nz (u64-and (u64+ (u64-and __w ,m7f) ,m7f) ,m80)))
-       (values __h __h2 (u64-or __h4 (u64-and (u64-and __hl (u64-not __h)) (u64-not __nz))))))
-  ;; Straight-line zero-loop zero-BCE-prologue SWAR validator for 8..32B canonical <2^32 packed uint32 varints (1 popcnt!).
-  (def- pack-u32-le32 ((s str) (p i64) (end i64)) -> i64
-    (let ((ln (fx- end p)) (m80 (pb-msb8)) (m7f (pb-lo7f)))
-      (bind (h0 h20 b0) (pb-u32-step (bytes-u64-at s p) (u64-and 0 0) (u64-and 0 0) m80 m7f)
-        (cond
-          ((fx= ln 8) (if (u64= b0 0) (i64-popcnt h0) -1))
-          ((fx<= ln 16)
-           (bind (h1 _h21 b1) (pb-u32-step (u64-shr (bytes-u64-at s (fx- end 8)) (fxshl (fx- 16 ln) 3)) h0 h20 m80 m7f)
-             (if (u64= (u64-or b0 b1) 0) (i64-popcnt (u64-or h0 (u64-shr h1 1))) -1)))
-          (t (bind (h1 h21 b1) (pb-u32-step (bytes-u64-at s (fx+ p 8)) h0 h20 m80 m7f)
-               (let ((b01 (u64-or b0 b1)) (h01 (u64-or h0 (u64-shr h1 1))))
-                 (if (fx<= ln 24)
-                   (bind (h2 _h22 b2) (pb-u32-step (u64-shr (bytes-u64-at s (fx- end 8)) (fxshl (fx- 24 ln) 3)) h1 h21 m80 m7f)
-                     (if (u64= (u64-or b01 b2) 0) (i64-popcnt (u64-or h01 (u64-shr h2 2))) -1))
-                   (bind (h2 h22 b2) (pb-u32-step (bytes-u64-at s (fx+ p 16)) h1 h21 m80 m7f)
-                     (bind (h3 _h23 b3) (pb-u32-step (u64-shr (bytes-u64-at s (fx- end 8)) (fxshl (fx- 32 ln) 3)) h2 h22 m80 m7f)
-                       (if (u64= (u64-or (u64-or b01 b2) b3) 0)
-                         (i64-popcnt (u64-or h01 (u64-or (u64-shr h2 2) (u64-shr h3 3)))) -1)))))))))))
+    `(let* ((w# ,w) (h# (u64-and w# ,m80)) (hl# (u64-or (u64-shl h# 8) (u64-shr ,hp 56)))
+            (h2# (u64-and h# hl#)) (h4# (u64-and h2# (u64-or (u64-shl h2# 16) (u64-shr ,h2p 48))))
+            (nz# (u64-and (u64+ (u64-and w# ,m7f) ,m7f) ,m80)))
+       (values h# h2# (u64-or h4# (u64-and (u64-and hl# (u64-not h#)) (u64-not nz#))))))
+  ;; Straight-line SWAR validator for 8..32B canonical <2^32 packed uint32 varints, inlined into the leaf scanner so it does not pay a call per packed field (1 popcnt!).
+  (defmacro pack-u32-le32 (s0 p0 e0)
+    `(let ((s# ,s0) (p# ,p0) (end# ,e0))
+      (let ((ln# (fx- end# p#)) (m80# (pb-msb8)) (m7f# (pb-lo7f)))
+        (bind (h0# h20# b0#) (pb-u32-step (bytes-u64-at s# p#) (u64-and 0 0) (u64-and 0 0) m80# m7f#)
+          (cond
+            ((fx= ln# 8) (if (u64= b0# 0) (i64-popcnt h0#) -1))
+            ((fx<= ln# 16)
+             (bind (h1# _h21# b1#) (pb-u32-step (u64-shr (bytes-u64-at s# (fx- end# 8)) (fxshl (fx- 16 ln#) 3)) h0# h20# m80# m7f#)
+               (if (u64= (u64-or b0# b1#) 0) (i64-popcnt (u64-or h0# (u64-shr h1# 1))) -1)))
+            (t (bind (h1# h21# b1#) (pb-u32-step (bytes-u64-at s# (fx+ p# 8)) h0# h20# m80# m7f#)
+                 (let ((b01# (u64-or b0# b1#)) (h01# (u64-or h0# (u64-shr h1# 1))))
+                   (if (fx<= ln# 24)
+                     (bind (h2# _h22# b2#) (pb-u32-step (u64-shr (bytes-u64-at s# (fx- end# 8)) (fxshl (fx- 24 ln#) 3)) h1# h21# m80# m7f#)
+                       (if (u64= (u64-or b01# b2#) 0) (i64-popcnt (u64-or h01# (u64-shr h2# 2))) -1))
+                     (bind (h2# h22# b2#) (pb-u32-step (bytes-u64-at s# (fx+ p# 16)) h1# h21# m80# m7f#)
+                       (bind (h3# _h23# b3#) (pb-u32-step (u64-shr (bytes-u64-at s# (fx- end# 8)) (fxshl (fx- 32 ln#) 3)) h2# h22# m80# m7f#)
+                         (if (u64= (u64-or (u64-or b01# b2#) b3#) 0)
+                           (i64-popcnt (u64-or h01# (u64-or (u64-shr h2# 2) (u64-shr h3# 3)))) -1))))))))))))
   ;; Scalar fallback validating canonical <2^32 packed uint32 varints (handles 5B varints, tight budgets, and exact error codes).
   (def- pack-u32-slow ((s str) (p i64) (end i64) (bud i64)) -> i64
     (cond
@@ -411,7 +412,9 @@
     `(or (cond
            ((and (fx>= ,lb0 8) (fx<= ,lb0 16))
             (u64= (u64-and (u64-or (bytes-u64-at ,s ,a) (bytes-u64-at ,s (fx- ,b 8))) (pb-msb8)) 0))
-           ((and (fx> ,lb0 16) (fx<= ,lb0 32))
+           ((and (fx> ,lb0 16) (fx<= ,lb0 24))
+            (u64= (u64-and (u64-or (bytes-u64-at ,s ,a) (u64-or (bytes-u64-at ,s (fx+ ,a 8)) (bytes-u64-at ,s (fx- ,b 8)))) (pb-msb8)) 0))
+           ((and (fx> ,lb0 24) (fx<= ,lb0 32))
             (u64= (u64-and (u64-or (u64-or (bytes-u64-at ,s ,a) (bytes-u64-at ,s (fx+ ,a 8)))
                                    (u64-or (bytes-u64-at ,s (fx- ,b 16)) (bytes-u64-at ,s (fx- ,b 8)))) (pb-msb8)) 0))
            ((and (fx> ,lb0 32) (fx<= ,lb0 48))
@@ -1013,12 +1016,12 @@
                      (pb-k7-run-end src tv (fx+ i 2) (fx+ end 9) rcap tlim)
                      (fxor i (fxshl end 27)))))
                 (t (fxor i (fxshl end 27))))))))))
-  ;; One-way 6-param self-tail-recursive ~4 KiB soft-cap L1D-hot wire-run chunk flusher.
+  ;; One-way 6-param self-tail-recursive ~2 KiB soft-cap L1D-hot wire-run chunk flusher (the copy stays with the tape it just validated).
   (def- pb-k7-chunks! ((sb !strbuf) (src str) (tv i64-vec) (i i64) (rem i64) (tpos i64)) -> !strbuf
     (let ((tlen (fxand tpos 268435455)) (pos (fxshr tpos 28)))
       (if (fx>= i tlen) sb
         (let* ((rcap (fx+ pos rem))
-               (pk (pb-k7-run-end src tv i pos rcap (fxor tlen (fxshl (fx+ pos 4096) 28))))
+               (pk (pb-k7-run-end src tv i pos rcap (fxor tlen (fxshl (fx+ pos 2048) 28))))
                (ni (fxand pk 134217727)) (ne (fxshr pk 27)))
           (if (and (fx> ni i) (fx< ne 134217728))
             (pb-k7-chunks! (strbuf-push-slice! sb src pos ne) src tv ni (fx- rcap ne) (fxor tlen (fxshl ne 28)))

@@ -226,9 +226,57 @@
           ((res/Ok s) (and (equal (pb/pb-schema-message-names s) (list "p.B")) (equal (pb/pb-schema-enum-names s) (list "p.E"))))
           ((res/Err _) nil)))))
 
+;; Exposes the raw record representation for testing malformed field slots.
+(def- (as-raw a b) ((x a)) -> b
+  (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+;; A later list shape error must win before sizing reads an earlier field's forged number.
+(def- t-raw-field-shape ((tl th/Tally)) -> th/Tally
+  (let* ((w (pb/WVarint (pb/pb-u64 0 1)))
+         (tag (vec-ref (as-raw (th/require-ok (pb/pb-field 1 w))) 0))
+         (forged (vec tag "forged" w))
+         (err (res/Err "protobuf: expected a proper list of PbField records")))
+    (->> tl
+      (th/ck "raw fields check a later item before sizing a forged field"
+        (equal (pb/pb-encode-fields (list (as-raw forged) "not a field")) err))
+      (th/ck "raw fields check an improper tail before sizing a forged field"
+        (equal (pb/pb-encode-fields (cons forged 2)) err)))))
+
+;; Names and quoted literals retain their full text on both sides of the packed width limit (127, 128, 129 bytes).
+(def- t-token-spans ((tl th/Tally)) -> th/Tally
+  (let* ((short-name (th/rep "a" 127))
+         (long-name (cat "message" (th/rep "b" 121)))
+         (longer-name (cat "message" (th/rep "c" 122)))
+         (r125 (cat (th/rep "r" 124) "a"))
+         (r125-alt (cat (th/rep "r" 124) "b"))
+         (r126 (cat (th/rep "s" 125) "a"))
+         (r126-alt (cat (th/rep "s" 125) "b"))
+         (r127 (cat (th/rep "t" 126) "a"))
+         (r127-alt (cat (th/rep "t" 126) "b"))
+         (src (cat "syntax = \"proto3\"; option x = \"" (th/rep "x" 126) "\" '\\'" (th/rep "y" 125)
+                   "'; message " short-name " {} message " long-name " {} message " longer-name " {}"))
+         (res-src (lambda ((q str) (lit str) (fld str)) -> str
+                    (cat "syntax = \"proto3\"; message M { reserved " q lit q "; int32 " fld " = 1; }"))))
+    (->> tl
+      (th/ck "schema text across widths 127, 128, and 129"
+        (equal (pb/pb-schema-message-names (schema src)) (list short-name long-name longer-name)))
+      (th/ck "reserved 127-byte quoted literal rejects matching field"
+        (res/err-p (pb/pb-schema-parse (funcall res-src "\"" r125 r125))))
+      (th/ck "reserved 127-byte quoted literal allows last-char-different field"
+        (res/ok-p (pb/pb-schema-parse (funcall res-src "\"" r125 r125-alt))))
+      (th/ck "reserved 128-byte quoted literal rejects matching field"
+        (res/err-p (pb/pb-schema-parse (funcall res-src "\"" r126 r126))))
+      (th/ck "reserved 128-byte quoted literal allows last-char-different field"
+        (res/ok-p (pb/pb-schema-parse (funcall res-src "\"" r126 r126-alt))))
+      (th/ck "reserved 129-byte quoted literal rejects matching field"
+        (res/err-p (pb/pb-schema-parse (funcall res-src "'" r127 r127))))
+      (th/ck "reserved 129-byte quoted literal allows last-char-different field"
+        (res/ok-p (pb/pb-schema-parse (funcall res-src "'" r127 r127-alt)))))))
+
 ;; Runs every check; returns the marker or raises with the failures.
 (def main () -> str
-  (let ((tl (->> (th/make-tally 0 nil) (t-float) (t-schema) (t-model) (t-reschema) (t-lexer) (t-cross) (t-braces))))
+  (let ((tl (->> (th/make-tally 0 nil) (t-float) (t-schema) (t-model) (t-reschema) (t-lexer) (t-cross) (t-braces)
+              (t-raw-field-shape) (t-token-spans))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (th/tally-n tl)) " checks)")
       (error (cat "protobuf_conformance_test failed (" (str (length (th/tally-fails tl))) "/" (str (th/tally-n tl)) "):\n"
