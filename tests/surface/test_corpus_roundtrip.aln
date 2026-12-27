@@ -380,6 +380,17 @@
               (equal al1 al2) (not (s/contains al2 "\n\n\n")))
          (cat "module print is a fixed point, first=" al1 " second=" al2) fails)))
 
+;; A map or pair whose second argument is a union prints as a generic type, never as a refinement predicate.
+(def- test-container-union-print ((fails i64)) -> i64 (!io !try)
+  (let* ((src "(def f ((h (map str (or str (list str)))) (p (pair sym (or i64 str))) (n (i64 v (or (> v 1) (= v 0))))) 1)\n")
+         (pr (spr/from-aln src))
+         (al (if (eq (at pr 0) 'ok) (at pr 1) ""))
+         (tr (sp/transpile-al al "union.alh" "union.aln")))
+    (chk (and (s/contains al "map<str, str | list<str>>") (s/contains al "pair<sym, i64 | str>")
+              (s/contains al "(i64 as v where v > 1 || v === 0)")
+              (eq (at tr 0) 'ok) (sx/ast-exact-eq (parse-lisp src) (parse-lisp (at (at tr 1) 0))))
+         (cat "container union types print as generics, got " al) fails)))
+
 ;; Entrypoint running corpus sweep, differential execution, trivia/pragma, capped depth/comment, and property tests.
 (def main () -> i64 (!io !fs !exec !try)
   (let* ((f1 (test-corpus-sweep 0))
@@ -392,7 +403,7 @@
                    (test-r5-hoist-pragma-and-nodup td fd)))))
          (f3 (test-trivia-and-pragmas f2))
          (f4 (test-gen-prop 0 60 1337 f3))
-         (f5 (test-module-blank-fixed-point (test-option-a-roundtrip-and-wrap f4))))
+         (f5 (test-container-union-print (test-module-blank-fixed-point (test-option-a-roundtrip-and-wrap f4)))))
     (if (fx= f5 0)
       (progn (print "[PASS] test_corpus_roundtrip") 0)
       (progn (print-err (cat "[FAIL] test_corpus_roundtrip: " (str f5) " failure(s)")) 1))))
