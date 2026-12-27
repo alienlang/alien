@@ -109,6 +109,23 @@
         (6 0 "edge_audit_regress valEq")
         (8 -19 "edge_audit_regress cap-400")
         (9 0 "edge_audit_regress post-cap rollback"))
+      (:app "edge_prefix_work" "EdgePrefixWork" (edge-prefix-work-src)
+        (atsc-script (list (atsc-step (std-mount-amev) nil) (step-tap 1 1 2 1 2) (step-tap 1 2 3 2 3))))
+      (:status "edge_prefix_work"
+        (1 0 "edge_prefix_work just inside the budget")
+        (2 -5 "edge_prefix_work just past the budget"))
+      (:app "edge_slice_bounds" "EdgeSliceBounds" (edge-slice-bounds-src)
+        (atsc-script (list (atsc-step (std-mount-amev) nil) (step-tap 1 1 2 1 2) (step-tap 1 1 3 2 3) (step-tap 1 1 4 3 4) (step-tap 1 1 5 4 5)
+                           (step-tap 1 1 6 5 6) (step-tap 1 1 7 6 7) (step-tap 1 1 8 7 8) (step-tap 1 1 9 8 9))))
+      (:status "edge_slice_bounds"
+        (1 -1 "edge_slice_bounds end before start inside a character")
+        (2 -1 "edge_slice_bounds start below 0")
+        (3 -1 "edge_slice_bounds end past the text")
+        (4 -1 "edge_slice_bounds both below 0")
+        (5 -1 "edge_slice_bounds start type")
+        (6 -1 "edge_slice_bounds end type")
+        (7 -1 "edge_slice_bounds text type")
+        (8 0 "edge_slice_bounds within bounds"))
       (:app "edge_lazy_flex" "EdgeLazyFlex" (edge-lazy-flex-src) lazy-flex-script)
       (:status "edge_lazy_flex"
         (0 -1 "edge_lazy_flex pre-mount migrate")

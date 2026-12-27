@@ -599,6 +599,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   answer at the same cost, and the compiler names an argument that is not a string. Apps that don't use it do not
   change. An app that uses it needs a host from this version or later, because an older one refuses to load it. The
   [guide](touch.md#strings-search-and-deep-links) has a search and a deep link example.
+- **AlienTouch can cut a text without breaking a character:** `(str-slice-floor text start end)` moves both ends back to
+  the start of a character, so a preview of the first 80 bytes no longer ends the turn when byte 80 falls inside an
+  accented letter or an emoji. `str-slice-bytes` keeps its strict rule. The same host version rule applies.
 - **Dual-arch P1-B Batch-2A Core RecSys certification vs official PyTorch cu128 wheel `2.11.0+cu128`:** Replaced
   the provisional `2.17.0a0` eager-only offline-host scorecards across all 5 Batch-2A JSONs
   (`results_a100_p1b_b2a_pure_aln.json`, `results_h100_recsys_{cross,mmoe,loss}.json`,

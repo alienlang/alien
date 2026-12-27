@@ -1,10 +1,10 @@
 ;;; Structural equality in Wasm. Mirrors val_eq_rec in am_vm.c, including
 ;;; its work charge before the identity fast path and tail walks of lists.
-;;; Also the string prefix test, which no shared runtime import offers.
+;;; Also the string operators that no shared runtime import offers.
 ;;; Reads cur_ctx from global 3 and cur_err from global 4.
 (module touch.aot_wasm32_eq
   (import touch.aot_wasm32_enc :as w)
-  (export build-eq build-eq-immediate build-str-starts)
+  (export build-eq build-eq-immediate build-str-starts build-str-slice-floor)
 
   ;; Concatenate instruction fragments into a single Wasm body fragment.
   (def- seq ((xs (list str)) (buf !strbuf)) -> str
@@ -130,6 +130,27 @@
                           (str-byte 2 5) (str-byte 3 5) (o (w/OP-I32-NE)) (ret-if 9)
                           (g 5) (k 1) (o (w/OP-I32-ADD)) (s 5) (u (w/OP-BR) 0) (o (w/OP-END))
                           (o (w/OP-UNREACHABLE)) (o (w/OP-END))))))
+      (cat (w/u32-leb (len body)) body)))
+
+  ;; Move offset i (i64) of string p, n bytes long, down to n, 0 or the first byte of a character.
+  (def- floor-offset ((p i64) (n i64) (i i64)) -> str
+    (code (list (block (w/OP-BLOCK)) (block (w/OP-LOOP))
+                (g i) (g n) (o (w/OP-I64-EQ)) (u (w/OP-BR-IF) 1) (g i) (o (w/OP-I64-EQZ)) (u (w/OP-BR-IF) 1)
+                (g p) (g i) (o (w/OP-I32-WRAP-I64)) (o (w/OP-I32-ADD)) (mem (w/OP-I32-LOAD8-U) 0 8)
+                (k 192) (o (w/OP-I32-AND)) (k 128) (o (w/OP-I32-NE)) (u (w/OP-BR-IF) 1)
+                (g i) (q 1) (o (w/OP-I64-SUB)) (s i) (u (w/OP-BR) 0) (o (w/OP-END)) (o (w/OP-END)))))
+  ;; Emit __w_str_slice_floor(text:i64, start:i64, end:i64) -> i64, equal to am_rt_str_slice_floor. It moves offsets
+  ;; that are in range and leaves everything else, errors and the work charge included, to the core's am_rt_str_slice.
+  ;; Locals: 3=text (1 i32), 4=byte length (1 i64).
+  (def build-str-slice-floor ((chk-fx2 i64) (obj i64) (slice i64)) -> str
+    (let ((body (code (list (bytes-byte 2) (bytes-byte 1) (o (w/VAL-I32)) (bytes-byte 1) (o (w/VAL-I64))
+                          (g 1) (g 2) (u (w/OP-CALL) chk-fx2) (ret-if 1)
+                          (g 1) (q 3) (o (w/OP-I64-SHR-S)) (s 1) (g 2) (q 3) (o (w/OP-I64-SHR-S)) (s 2)
+                          (g 0) (k 2) (u (w/OP-CALL) obj) (tee 3) (block (w/OP-IF))
+                          (g 3) (mem (w/OP-I32-LOAD) 2 4) (o (w/OP-I64-EXTEND-I32-U)) (s 4)
+                          (g 1) (g 2) (o (w/OP-I64-LE-U)) (g 2) (g 4) (o (w/OP-I64-LE-U)) (o (w/OP-I32-AND)) (block (w/OP-IF))
+                          (floor-offset 3 4 1) (floor-offset 3 4 2) (o (w/OP-END)) (o (w/OP-END))
+                          (gg 3) (g 0) (g 1) (g 2) (gg 4) (u (w/OP-CALL) slice) (o (w/OP-END))))))
       (cat (w/u32-leb (len body)) body)))
 
   ;; Compare against an immediate: __w_eq_imm(a:i64, b:i64) -> i64.

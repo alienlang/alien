@@ -292,6 +292,7 @@ AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
 int   am_rt_const_str_reserve(AmExecCtx *ctx, uint32_t str_count, uint64_t str_arena_bytes);
 AmVal am_rt_str_cat(AmExecCtx *ctx, AmVal a, AmVal b, int *err);
 AmVal am_rt_str_slice(AmExecCtx *ctx, AmVal s, int64_t start, int64_t end, int *err);
+AmVal am_rt_str_slice_floor(AmExecCtx *ctx, AmVal s, int64_t start, int64_t end, int *err);
 AmVal am_rt_str_from_int(AmExecCtx *ctx, int64_t n, int *err);
 int64_t am_rt_str_byte_len(AmExecCtx *ctx, AmVal s, int *err);
 int64_t am_rt_str_codepoints(AmExecCtx *ctx, AmVal s, int *err);

@@ -165,6 +165,11 @@ for two strings it never fails: an empty prefix always matches, and a prefix lon
 cut the text to compare its beginning. `(str-slice-bytes title 0 n)` fails when `n` is past the end or inside a
 character, such as an accented letter, and then the whole turn is lost.
 
+`(str-slice-floor text start end)` is the cut for a position that you did not take from the text itself, such as the
+first 80 bytes of a message for its preview. It moves both ends down to the start of the character they fall in, so
+`(str-slice-floor body 0 80)` returns 77 to 80 bytes and never half a character. A `start` below 0, an `end` past the
+end or an `end` before `start` is still an error, so check `(str-byte-len body)` first.
+
 This app filters a list while the user types and opens a photo from a deep link:
 
 ```lisp
@@ -203,13 +208,14 @@ This app filters a list while the user types and opens a photo from a deep link:
       (v-vstack 4 (default-style) (rows (matches (State-titles s) (State-query s) 0 (vec)) 0 (vec))))))
 ```
 
-- **Types:** both arguments must be strings. The compiler reports one that it knows is not, such as `argument 2
-  (prefix) must be str, got i64`. A wrong value that only shows at run time ends the turn with `AM_ERR_INVALID`.
+- **Types:** the compiler reports an argument that it knows is of the wrong type, such as `argument 2 (prefix) must be
+  str, got i64`. A wrong value that only shows at run time ends the turn with `AM_ERR_INVALID`.
 - **Your own names win:** an app that already defines a function, a constructor or a field accessor called
-  `str-starts-with?` keeps it, and the operator is not available there.
-- **Cost:** 1 work unit, plus 1 for every full 16 bytes of the prefix unless it is longer than the text. Where the
-  two differ does not matter.
-- **Older hosts:** bytecode that uses it needs a host built from this version or later. An older one refuses the
+  `str-starts-with?` or `str-slice-floor` keeps it, and that operator is not available there.
+- **Cost:** `str-starts-with?` takes 1 work unit, plus 1 for every full 16 bytes of the prefix unless it is longer than
+  the text. Where the two differ does not matter. `str-slice-floor` costs the same as `str-slice-bytes`: 1, plus 1 for
+  every full 16 bytes of the result.
+- **Older hosts:** bytecode that uses either needs a host built from this version or later. An older one refuses the
   whole app when it loads, with `AM_ERR_VERIFY` (`-22`), and keeps running the app it has.
 
 ### Core View & Widget Primitives (`lib/touch/runtime_mods/ui.aln`, `AM_VIEW_*`)

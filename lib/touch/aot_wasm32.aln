@@ -124,7 +124,8 @@
   (def- FN-LOCAL-ADD-I () -> i64 (fx+ (FN-LOCAL-EQ-I32) 1))
   (def- FN-LOCAL-MK-EFFECT-IC () -> i64 (fx+ (FN-LOCAL-ADD-I) 1))
   (def- FN-LOCAL-STR-STARTS () -> i64 (fx+ (FN-LOCAL-MK-EFFECT-IC) 1))
-  (def- USER-FN-BASE () -> i64 (fx+ (FN-LOCAL-STR-STARTS) 1))
+  (def- FN-LOCAL-STR-SLICE-FLOOR () -> i64 (fx+ (FN-LOCAL-STR-STARTS) 1))
+  (def- USER-FN-BASE () -> i64 (fx+ (FN-LOCAL-STR-SLICE-FLOOR) 1))
 
   ;; Pool distinct string and aggregate data across the whole module.
   ;; Schema + 8B-aligned kvecs occupy [0 .. ro-off); contiguous cstr payloads follow at
@@ -548,6 +549,7 @@
        (res/Ok (cons (emit-op-u st (we/OP-GLOBAL-GET) 3) (cons (WtExpr (car args) env nil) (cons (WtTailOp 5 0 0 "" nil) rest)))))
       ((equal op "slice") (sched-into-slots args env st (WtTailOp 6 0 0 "" nil) rest))
       ((equal op "starts-with") (sched-checked-call args env st (FN-LOCAL-STR-STARTS) in-tail rest))
+      ((equal op "slice-floor") (sched-checked-call args env st (FN-LOCAL-STR-SLICE-FLOOR) in-tail rest))
       (t (res/Err (cons (p/AM-ERR-VERIFY) (cat "aot_wasm32: unsupported strop " op))))))
 
   (def- emit-tag-pred ((st WFnSt) (op str)) -> WFnSt
@@ -1349,7 +1351,8 @@
                       (cons sget-g (ws/build-local-add-i-fn (FN-LOCAL-ADD)))
                       (cons vecsig
                             (ws/build-local-mk-effect-ic-fn (FN-LOCAL-CONST-STR) (FN-LOCAL-MK-EFFECT) (FN-LOCAL-ERR)))
-                      (cons bin-j (eqw/build-str-starts trap obj)))))))
+                      (cons bin-j (eqw/build-str-starts trap obj))
+                      (cons tri-j (eqw/build-str-slice-floor (FN-LOCAL-CHK-FX2) obj (FN-STR-SLICE))))))))
 
   ;; Generate the checked arithmetic family in arith-kind order.
   (def- arith-specs ((ks (list i64)) (bin str) (acc (list (pair str str)))) -> (list (pair str str))

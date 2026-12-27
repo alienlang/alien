@@ -148,6 +148,8 @@
                     "(def- rounds ((n i64) (x str) (y str) (z str) (acc i64)) -> i64\n"
                     "  (if (<= n 0) acc (rounds (- n 1) x y z (+ acc (+ (if (str-starts-with? x y) 1 0) (if (str-starts-with? x z) 1000 0))))))\n"))
          (long "(let* ((h (dbl 11 \"0123456789abcdef\")) (g (str-slice-bytes h 0 32767)) (x (str-cat h g)) (z (str-cat g h))) ")
+         (floor-defs (cat defs "(def- cuts ((n i64) (x str) (to i64) (acc i64)) -> i64 (if (<= n 0) acc (cuts (- n 1) x to (+ acc (str-byte-len (str-slice-floor x 0 to))))))\n"))
+         (floor-work "(let ((h (dbl 11 \"0123456789abcdef\"))) (str-cat \"r=\" (int->str (+ (rounds a h h h 0) (+ (units b h 0) (+ (cuts 2 h 32767 0) (cuts 250 h 0 0)))))))")
          (work (cat long "(str-cat \"r=\" (int->str (+ (rounds a x x z 0) (+ (longer 250 h x 0) (units b x 0))))))")))
     (list
       (make-AdvCase "prefix_values" "0" "0" defs
@@ -162,6 +164,25 @@
       (make-AdvCase "prefix_long" "0" "0" defs
         (cat long (bit-label (list (cons "(str-starts-with? x x)" "1") (cons "(not (str-starts-with? h x))" "2") (cons "(not (str-starts-with? x z))" "4"))) ")")
         2 2 "r=7")
+      ;; Every pair of offsets of a text with one, two and four byte characters: the lengths and byte sums of the slices.
+      (make-AdvCase "slice_floor_values" "0" "0"
+        (cat "(def- ends ((s str) (i i64) (j i64) (acc i64)) -> i64\n  (cond ((> i 8) acc) ((> j 8) (ends s (+ i 1) (+ i 1) acc))\n"
+             "    (t (let ((r (str-slice-floor s i j))) (ends s i (+ j 1) (+ (% (* acc 7) 1000003) (+ (str-byte-len r) (* 10 (str-codepoints r)))))))))\n")
+        (cat "(let ((s \"a" e "b" (bytes-concat (list (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))) "\"))\n"
+             "  (str-cat (str-cat \"r=\" (str-slice-floor s 0 2)) (str-cat (str-slice-floor s 3 7) (int->str (ends s 0 0 0)))))") 2 2 "r=ab932637")
+      (make-AdvCase "slice_floor_past_end" "9" "0" "" "(str-slice-floor (State-label s) 0 a)" 2 -1 "")
+      (make-AdvCase "slice_floor_backwards" "2" "1" "" "(str-slice-floor (State-label s) a b)" 2 -1 "")
+      (make-AdvCase "slice_floor_backwards_inside" "3" "2" "" (cat "(str-slice-floor \"" (bytes-concat (list (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))) "\" a b)") 2 -1 "")
+      (make-AdvCase "slice_floor_negative" "-1" "1" "" "(str-slice-floor (State-label s) a b)" 2 -1 "")
+      (make-AdvCase "slice_floor_text_type" "0" "1" "" "(str-slice-floor a a b)" 2 -1 "")
+      (make-AdvCase "slice_floor_start_type" "0" "1" "" "(let ((x (State-label s))) (str-slice-floor x x b))" 2 -1 "")
+      (make-AdvCase "slice_floor_end_type" "0" "1" "" "(let ((x (State-label s))) (str-slice-floor x a x))" 2 -1 "")
+      (make-AdvCase "slice_floor_end_nil" "0" "1" "" "(let ((x (State-label s)) (z nil)) (str-slice-floor x a z))" 2 -1 "")
+      ;; A slice costs one unit and one for every full 16 bytes it returns: two of 32,767 bytes and 250 empty ones, next to 480
+      ;; prefix tests of 2049 units.
+      (make-AdvCase "slice_floor_work_left" "240" "7848" floor-defs floor-work 2 2 "r=305774")
+      (make-AdvCase "slice_floor_work_spent" "240" "8048" floor-defs floor-work 2 -5 "")
+      (make-AdvCase "slice_floor_start_nil" "0" "1" "" "(let ((x (State-label s)) (z nil)) (str-slice-floor x z b))" 2 -1 "")
       (make-AdvCase "prefix_text_type" "7" "0" defs "(if (str-starts-with? a \"7\") \"r=Y\" \"r=N\")" 2 -1 "")
       (make-AdvCase "prefix_prefix_type" "7" "0" defs "(if (str-starts-with? \"7\" a) \"r=Y\" \"r=N\")" 2 -1 "")
       (make-AdvCase "prefix_work_left" "118" "18568" defs work 2 2 "r=118")
@@ -180,11 +201,31 @@
   (cat hdr "(struct State (n i64))\n(def init () -> State (make-State " init-e "))\n(def update ((s State) (ev Event)) " upd-e ")\n"
        "(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (int->str (State-n s)))) (vec (make-bind 2 1)) nil (default-style) nil))\n"))
 
+;; An app whose first turn leaves the frame memory full of three byte characters. Its second skips the part that the
+;; first view used again and evaluates e, where (cut s) slices s from 0 to extra bytes past its end. A string of 8, 16 or
+;; 24 bytes that is the newest object has stale bytes behind it, and most of them continue a character.
+(def- stale-src ((extra str) (e str)) -> str
+  (let ((euro (bytes-concat (list (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))))
+    (w-btn-app (cat "(def- dbl ((n i64) (s str)) -> str (if (<= n 0) s (dbl (- n 1) (str-cat s s))))\n"
+                    "(def- cut ((s str)) -> i64 (str-byte-len (str-slice-floor s 0 (+ (str-byte-len s) " extra "))))\n")
+      (cat "(str-byte-len (dbl 10 \"" euro "\"))")
+      (cat "(cons (make-State (+ (* 0 (str-byte-len (dbl 7 \"0123456789abcdef\"))) " e ")) nil)"))))
+(def- cut-8 () -> str "(cut (str-cat \"abcd\" \"efgh\"))")
+(def- cut-16 () -> str "(cut (str-cat \"abcdefgh\" \"ijklmnop\"))")
+(def- cut-24 () -> str "(cut (str-cat \"abcdefghijkl\" \"mnopqrstuvwx\"))")
+
 ;; Compile Wave 14E/16D/17A/19A/19D/23B/24B extra fixtures into dir and return (name prof want-p2-st src) tuples.
 (def- compile-wave-fixtures ((dir str)) -> (list (vec any)) !fs
   (let ((cases (list
           (vec "layout_v2_dyn" 2 2 (lv2-src "0"))
           (vec "layout_v2_bad" 2 -1 (lv2-src "3"))
+          (vec "slice_floor_stale" 2 2 (stale-src "0" (cat "(+ " (cut-8) " (+ (* 100 " (cut-16) ") (* 10000 " (cut-24) ")))")))
+          (vec "slice_floor_stale_8" 2 -1 (stale-src "1" (cut-8)))
+          (vec "slice_floor_stale_16" 2 -1 (stale-src "1" (cut-16)))
+          (vec "slice_floor_stale_24" 2 -1 (stale-src "1" (cut-24)))
+          ;; The runners overwrite "~~STRAY" with two bytes that continue no character. Offsets 0 to 2 then all move to 0.
+          (vec "slice_floor_stray" 2 2 (w-btn-app "(def- cut ((s str) (i i64) (j i64)) -> i64 (+ 1 (str-byte-len (str-slice-floor s i j))))\n(def- word ((n i64)) -> str (if (< n 0) \"\" \"~~STRAY\"))\n" "(+ 40 (str-byte-len (word 1)))"
+                                         "(let ((x (word (State-n s)))) (cons (make-State (+ (cut x 0 0) (+ (* 10 (cut x 0 1)) (* 100 (cut x 1 1))))) nil))"))
           (vec "w16d_cfold" 2 2 (w-btn-app "" "(+ (mob-clamp 99 0 10) (+ (mob-abs -7) (+ (mob-min 5 9) (+ (mob-max 3 8) (+ (/ 29 5) (% 29 5))))))" "(let* ((a (if (and t (or nil t)) (case 2 (1 10) (2 20) (t 30)) 0)) (b (pack-layout-flags 1 2 1))) (cons (make-State (+ (State-n s) (+ a b))) nil))"))
           (vec "w17a_cfold" 2 2 (cat "(struct State (n i64) (tag str))\n(def init () -> State (make-State (+ (str-byte-len \"AlienTouch\") (- 0 -15)) \"ok\"))\n(def update ((s State) (ev Event)) (let* ((k (+ (str-byte-len \"\") (str-byte-len \"Kepler-442b\"))) (d (- 0 3))) (cons (make-State (+ (State-n s) (+ k d)) (str-cat (State-tag s) \"!\")) nil)))\n(def view ((s State)) (v-node 5 1 (vec (make-prop 100 (str-cat (State-tag s) (int->str (State-n s))))) (vec (make-bind 2 1)) nil (default-style) nil))\n"))
           (vec "w19a_eff_ok" 2 2 (w-btn-app "(caps log haptic)\n" "1" "(cons (make-State (+ (State-n s) 1)) (vec (make-effect 2 \"hello\") (make-effect 3 \"light\")))"))
@@ -381,7 +422,7 @@
           (verify-std-imports std-apps out-vec i2 core-set)
           (h/chk (and (fx<= pic-gz 14500) (fx<= (fx+ core-gz pic-gz) 51200)) (cat "gz9 budgets " (str core-gz) "+" (str pic-gz)))
           (print (cat "[PASS] touch_wasm32_aot_test (" (j/jget-str root "runtime" "") "): 6/6 validated, 5/5 byte-exact AMBP parity, "
-                      (str (fx+ (len adv-all) 16)) " adversarial VM/AOT cases, core+alienpic=" (str core-gz) "+" (str pic-gz)
+                      (str (fx+ (len adv-all) 21)) " adversarial VM/AOT cases, core+alienpic=" (str core-gz) "+" (str pic-gz)
                       "=" (str (fx+ core-gz pic-gz)) " B gz9 (<= 50 KiB)"))
           0)))))
 

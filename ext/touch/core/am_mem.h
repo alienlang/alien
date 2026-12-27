@@ -389,14 +389,10 @@ static inline int am_mob_div_trunc(int64_t a, int64_t b, int64_t *out) {
     return 0;
 }
 
-/* Returns 0 on OK, -3 on div-by-zero (returns 0 directly on MIN % -1). */
+/* Returns 0 on OK, -3 on div-by-zero. A 59-bit MIN % -1 is 0 in int64_t. */
 static inline int am_mob_mod_trunc(int64_t a, int64_t b, int64_t *out) {
     if (!am_i_mob_in_range(a) || !am_i_mob_in_range(b)) return -2;
     if (b == 0) return -3;
-    if (a == AM_I_MOB_MIN && b == -1) {
-        *out = 0;
-        return 0;
-    }
     *out = a % b;
     return 0;
 }
@@ -405,13 +401,8 @@ static inline int am_mob_mod_trunc(int64_t a, int64_t b, int64_t *out) {
 static inline int am_mob_shl(int64_t a, int64_t s, int64_t *out) {
     if (!am_i_mob_in_range(a)) return -2;
     if (s < 0 || s > 58) return -4;
-    if (s == 0) {
-        *out = a;
-        return 0;
-    }
-    int64_t lo = -(INT64_C(1) << (58 - s));
     int64_t hi = (INT64_C(1) << (58 - s)) - 1;
-    if (a < lo || a > hi) return -2;
+    if (a < -hi - 1 || a > hi) return -2;
     *out = a * (INT64_C(1) << s);
     return 0;
 }
@@ -420,16 +411,7 @@ static inline int am_mob_shl(int64_t a, int64_t s, int64_t *out) {
 static inline int am_mob_shr_arith(int64_t a, int64_t s, int64_t *out) {
     if (!am_i_mob_in_range(a)) return -2;
     if (s < 0 || s > 58) return -4;
-    if (s == 0) {
-        *out = a;
-        return 0;
-    }
-    if (a >= 0) {
-        *out = (int64_t)((uint64_t)a >> (unsigned)s);
-    } else {
-        uint64_t q = ((uint64_t)(-(a + 1)) >> (unsigned)s) + 1ULL;
-        *out = -(int64_t)(q - 1ULL) - 1;
-    }
+    *out = a >= 0 ? a >> s : -(-(a + 1) >> s) - 1;
     return 0;
 }
 
@@ -437,15 +419,7 @@ static inline int am_mob_shr_arith(int64_t a, int64_t s, int64_t *out) {
 static inline int am_mob_shr_log(int64_t a, int64_t s, int64_t *out) {
     if (!am_i_mob_in_range(a)) return -2;
     if (s < 0 || s > 58) return -4;
-    if (s == 0) {
-        *out = a;
-        return 0;
-    }
-    uint64_t mask59 = (1ULL << 59) - 1ULL;
-    uint64_t u59 = (a >= 0)
-        ? (uint64_t)a
-        : (((1ULL << 59) - (uint64_t)(-(a + 1)) - 1ULL) & mask59);
-    *out = (int64_t)(u59 >> (unsigned)s);
+    *out = s == 0 ? a : (int64_t)(((uint64_t)a & ((1ULL << 59) - 1ULL)) >> s);
     return 0;
 }
 
