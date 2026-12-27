@@ -49,6 +49,19 @@
         (vec "an empty folder" "mkdir y" "y: empty directory" nil)
         (vec "two tests with one file name" "cp a_ok_test.aln x/a_ok_test.aln" "x/a_ok_test.aln: same file name" nil)))
 
+;; Damage to the shard folders of the AlienDB Mobile runner.
+(def- shard-cases () -> (list Case)
+  (list (vec "a missing shard" "rm jni_leaf/jni_leaf_s_0_test.aln" "must hold exactly their wired shards" nil)
+        (vec "a missing shard folder" "rm -r engine_shards" "must hold exactly their wired shards" nil)
+        (vec "an unwired shard" "cp a_ok_test.aln engine_shards/unwired_test.aln" "must hold exactly their wired shards" nil)))
+
+;; Creates every shard file that the copied AlienDB Mobile runner wires in its (make-Sharded folder label prefix count total)
+;; forms, so the intact tree follows the runner when its shard counts change.
+(def- wire-shards () -> str
+  (cat "tr -d '\"()' < run_db_mobile_tests.aln | awk '/make-Sharded .* [0-9]+ [0-9]+$/ "
+       "{ for (k = 0; k < $(NF-1); k++) print $(NF-4) \"/\" $(NF-2) k \"_test.aln\" }' | "
+       "while read -r f; do mkdir -p ${f%/*}; cp a_ok_test.aln $f; done"))
+
 ;; Damage to a copy of tests/data/media.
 (def- golden-cases () -> (list Case)
   (list (vec "a large file named like a golden folder" "head -c 1048576 /dev/zero > png_formats/png_filters" "png_formats/png_filters: not listed" nil)
@@ -136,7 +149,7 @@
                              (runner-cases))
                        "2 passed, 0 failed")
          (fx+ (check-runner root from mini denies "db_mobile" "run_db_mobile_tests.aln" (list "--no-wasm" "--filter" "_ok_" "--jobs" "2")
-                            "" (runner-cases) "AlienDB Mobile x summary: 1 passed, 0 failed")
+                            (wire-shards) (append (shard-cases) (runner-cases)) "AlienDB Mobile x summary: 1 passed, 0 failed")
               (fx+ (check-runner root from mini denies "audio_rt" "run_audio_rt_tests.aln" (list "--jobs" "2") "" (runner-cases) "not in the manifest")
                    ;; Its folders may be of any depth and repeat names, so only the first three cases apply.
                    (check-runner root from mini denies "ml_mobile" "run_ml_mobile_tests.aln" (list "--suite" "size" (sh/path-join work "mlm"))

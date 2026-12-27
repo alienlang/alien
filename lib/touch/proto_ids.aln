@@ -103,7 +103,8 @@
           am-i-mob-in-range am-clamp-i64
           am-lazy-max-window-span-q4 am-lazy-phys-surface-q4
           am-lazy-max-rows am-lazy-worst-vis-rows am-lazy-logical-base-q4
-          am-lazy-is-viewport-covered)
+          am-lazy-is-viewport-covered
+          utf8-codepoints ascii-id-valid? bytes-have-nul?)
 
   ;; Status and error codes (matching AmStatus in am_protocol.h).
   (def AM-OK () -> i64 0)
@@ -637,4 +638,43 @@
                                            (+ logical-base-y-q4 s-phys)))))
                   (window-ok (and (>= need-start window-origin-y-q4)
                                   (<= need-end (+ window-origin-y-q4 window-span-q4)))))
-              (and surface-ok window-ok))))))))
+              (and surface-ok window-ok)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Byte-string checks shared by the wire codecs and the layout engine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count non-continuation UTF-8 lead bytes in s from i to n.
+  (def- utf8-cp-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (utf8-cp-loop s (fx+ i 1) n (if (fx= (fxand b 192) 128) acc (fx+ acc 1))))))
+
+  ;; Count Unicode scalar codepoints in valid UTF-8 byte string s (embedded NUL counts as 1).
+  (def utf8-codepoints ((s str)) -> i64
+    (let* ((n (len s))
+           (i (bytes-find-non-ascii s 0)))
+      (if (fx= i n) n (utf8-cp-loop s i n i))))
+
+  ;; Check whether every byte of s in [i, n) matches ASCII [a-z0-9._-].
+  (def- ascii-id-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 97) (fx<= c 122))
+              (and (fx>= c 48) (fx<= c 57))
+              (fx= c 46)
+              (fx= c 95)
+              (fx= c 45))
+          (ascii-id-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; Return true iff s is 1..max-len bytes matching ASCII [a-z0-9._-]+.
+  (def ascii-id-valid? ((s str) (max-len i64)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n max-len) (ascii-id-loop s 0 n))))
+
+  ;; Return true iff string s contains an embedded NUL (0x00) byte.
+  (def bytes-have-nul? ((s str)) -> bool
+    (fx>= (bytes-find-byte s 0 0) 0)))
