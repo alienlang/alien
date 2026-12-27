@@ -1,0 +1,68 @@
+;;; common test module.
+
+(module w5_camera.common
+  (import result :as res)
+  (import media_geom :as mg)
+  (import media_frame :as mf)
+  (import media_row :as mrow)
+  (import media_yuv :as myuv)
+  (import media_lut :as mlut)
+  (import media_resize :as mres)
+  (import media_filter :as mfilt)
+  (import media_pipeline :as mp)
+  (import media_par :as mpar)
+
+  (export hex-of sha256-u8 synth-u8 chk is-err? err-eq? u8v1 u8v2 u8v3)
+
+  (def hex-of ((bs str)) -> str
+    (let ((dig "0123456789abcdef"))
+      (hex-go bs 0 (len bs) dig (strbuf-new (fxshl (len bs) 1)))))
+
+  ;; Hex encoder loop.
+  (def- hex-go ((bs str) (i i64) (n i64) (dig str) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte bs i))
+             ((s1 !strbuf) (strbuf-push-byte! sb (byte dig (fxshr b 4))))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (byte dig (fxand b 15)))))
+        (hex-go bs (fx+ i 1) n dig s2))))
+
+  ;; SHA-256 hex digest of a u8-vec.
+  (def sha256-u8 ((v u8-vec)) -> str
+    (hex-of (sha256 (bytes-from-tvec v 0 (u8-vec-len v)))))
+
+  ;; Fills a deterministic synthetic buffer of length n using linear congruential bytes.
+  (def synth-u8 ((n i64) (seed i64)) -> u8-vec
+    (synth-u8-go (u8-vec-make n 0) 0 n seed))
+
+  ;; Synthetic u8-vec fill loop.
+  (def- synth-u8-go ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec
+    (if (fx>= i n)
+      v
+      (let* ((ns (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+             ((v1 !u8-vec) (u8-vec-set v i (fxand (fxshr ns 16) 255))))
+        (synth-u8-go v1 (fx+ i 1) n ns))))
+
+  ;; Helper asserting a boolean condition, appending error label on failure.
+  (def chk ((ok bool) (msg str) (errs (list str))) -> (list str)
+    (if ok errs (cons msg errs)))
+
+  ;; Helper asserting Result is Err.
+  (def is-err? ((r (res/Result a str))) -> bool
+    (res/err-p r))
+
+  ;; Helper asserting Result is Err with exact message.
+  (def err-eq? ((r (res/Result a str)) (want str)) -> bool
+    (and (res/err-p r) (equal (res/err-err r) want)))
+
+  ;; Freezes 1, 2, or 3 u8-vec buffers into a homogeneous (vec u8-vec).
+  (def u8v1 ((a u8-vec)) -> (vec u8-vec) (vec a))
+  (def u8v2 ((a u8-vec) (b u8-vec)) -> (vec u8-vec) (vec a b))
+  (def u8v3 ((a u8-vec) (b u8-vec) (c u8-vec)) -> (vec u8-vec) (vec a b c))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Frame limits, plane layouts, slot union accounting, premultiply & arena
+  ;; ---------------------------------------------------------------------------
+
+  ;; Tests FrameLimits/PipelineLimits clamping, plane layouts, slot unions, and premultiply.
+)
