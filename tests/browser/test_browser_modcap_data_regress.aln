@@ -577,8 +577,8 @@
 
 ;; Group 5: static guard preventing local se? wrappers from returning to aml_style or aml_ast.
 (def test-slim-data-static-guards ((p0 i64)) -> i64 (!io !fs-ro)
-  (let* ((as-txt (read-file "lib/browser/aml_style.aln"))
-         (aa-txt (read-file "lib/browser/aml_ast.aln"))
+  (let* ((as-txt (read-file "lib/browser/aml_mods/aml_style.aln"))
+         (aa-txt (read-file "lib/browser/aml_mods/aml_ast.aln"))
          (p (check (and (fx< (string-find as-txt "(def- se?" 0) 0)
                         (fx< (string-find as-txt "(se? " 0) 0))
                    "slim-data-aml-style-no-local-se" p0))

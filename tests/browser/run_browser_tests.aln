@@ -631,7 +631,7 @@
        "const bn=Number(we.browser_web_bidi_strip(tp,BigInt(tb.length),jp,8192n));"
        "a.strictEqual(TD.decode(new Uint8Array(we.memory.buffer,jp,bn)),\"paymoc.live.com\");"
        "})();' && "
-       "for f in lib/browser/web_media_cold.aln lib/browser/web_imgdec_core.aln lib/browser/web_wasm_bridge.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln lib/browser/js_es6_desugar.aln lib/browser/js_dom_v18.aln lib/browser/js_sched_v18.aln lib/browser/webauthn_v18.aln lib/browser/os_browser_v18.aln; do "
+       "for f in lib/browser/web_media_cold.aln lib/browser/web_imgdec_core.aln lib/browser/web_wasm_bridge.aln lib/browser/web_v18_paint.aln lib/browser/web_v18.aln lib/browser/web_v18_bidi.aln lib/browser/js_mods/js_es6_desugar.aln lib/browser/js_mods/js_dom_v18.aln lib/browser/js_mods/js_sched_v18.aln lib/browser/webauthn_v18.aln lib/browser/os_browser_v18.aln; do "
        "./build/alien --check-only --caps none --strict-types --lib-dir lib --file \"$f\" >/dev/null || exit 1; done && "
        "./build/alien --check-only --caps none --lib-dir lib --file lib/browser/webauthn_v18_autofill.aln >/dev/null && "
        "./build/alien --check-only --caps io,fs-ro,try,actors --strict-types --lib-dir lib --file lib/browser/net_ws_sse.aln >/dev/null"))
