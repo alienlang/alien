@@ -548,6 +548,66 @@
                  (and (fx= (len dv) 16) (fx= (i64-vec-ref dv 0) 1048575) (fx= (i64-vec-ref dv 7) 524288)))))
     (and d-ok p-ok w-ok)))
 
+;; Adjusted delta of stream position i at width wd (the same formula the check below replays).
+(def- delta-adj ((i i64) (wd i64)) -> i64
+  (fxand (fx* (fx+ i 1) 2654435761) (fx- (fxshl 1 wd) 1)))
+
+;; Packs miniblock values [i, i + 32) at width wd LSB-first through a bit accumulator, padding past n.
+(def- pack-delta-mini ((i i64) (stop i64) (n i64) (wd i64) (word i64) (nb i64) (sb !strbuf)) -> !strbuf
+  (cond ((fx>= nb 8) (pack-delta-mini i stop n wd (fxshr word 8) (fx- nb 8) (strbuf-push-byte! sb (fxand word 255))))
+        ((fx>= i stop) sb)
+        (t (pack-delta-mini (fx+ i 1) stop n wd
+                            (fx+ word (fxshl (if (fx< i n) (delta-adj i wd) 0) nb)) (fx+ nb wd) sb))))
+
+;; Appends the needed miniblocks of one delta block starting at stream position i.
+(def- pack-delta-minis ((i i64) (left i64) (n i64) (wd i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= left 0) sb
+    (pack-delta-minis (fx+ i 32) (fx- left 32) n wd (pack-delta-mini i (fx+ i 32) n wd 0 0 sb))))
+
+;; Appends delta blocks (128 values, four miniblocks, min delta -3) from stream position i.
+(def- pack-delta-blocks ((i i64) (n i64) (wd i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n) sb
+    (let* ((here (if (fx> (fx- n i) 128) 128 (fx- n i)))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
+                           (strbuf-push-byte! (push-uleb sb 5) wd) wd) wd) wd)))
+      (pack-delta-blocks (fx+ i here) n wd (pack-delta-minis i here n wd s1)))))
+
+;; A complete delta stream of n values at miniblock width wd, ending exactly at the string end.
+(def- delta-stream ((n i64) (wd i64)) -> str
+  (strbuf-to-str (pack-delta-blocks 1 n wd
+                   (push-uleb (push-uleb (push-uleb (push-uleb (strbuf-new 1024) 128) 4) n) 0))))
+
+;; Replays the expected delta values, wrapping to bits the way the decoder must.
+(def- delta-expect ((v i64-vec) (i i64) (n i64) (wd i64) (bits i64) (prev i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((raw (if (fx= i 0) 0 (fx+ prev (fx- (delta-adj i wd) 3))))
+           (x (if (fx= bits 32)
+                (let ((lo (fxand raw 4294967295))) (if (fx< lo 2147483648) lo (fx- lo 4294967296))) raw)))
+      (and (fx= (i64-vec-ref v i) x) (delta-expect v (fx+ i 1) n wd bits (if (fx= bits 32) (fxand raw 4294967295) raw))))))
+
+;; Exact-end delta streams at every interesting width, including a partial final miniblock, width 32,
+;; the past-32 scalar form, and one-byte truncation; plus hybrid encode/decode at widths 0..32.
+(def- delta-accum-and-encode-ok? () -> bool
+  (let* ((n 200)
+         (chk (lambda ((wd i64)) -> bool
+                (let ((s (delta-stream n wd)))
+                  (and (ok-let* ((pr (pdel/delta s 0 (len s) n (if (fx> wd 32) 64 32))))
+                         (and (fx= (car pr) (len s)) (delta-expect (cdr pr) 0 n wd (if (fx> wd 32) 64 32) 0)))
+                       (if (fx> wd 32) t
+                         (ok-let* ((pr (pdel/delta s 0 (len s) n 64)))
+                           (delta-expect (cdr pr) 0 n wd 64 0)))
+                       (or (fx= wd 0) (r/err-p (pdel/delta (sub s 0 (fx- (len s) 1)) 0 (fx- (len s) 1) n 64)))))))
+         (enc (lambda ((wd i64)) -> bool
+                (let* ((mask (if (fx>= wd 32) 4294967295 (fx- (fxshl 1 wd) 1)))
+                       (v (fill-i64 517 (lambda ((i i64)) -> int (fxand (fx* (fx+ i 1) 2654435761) mask))))
+                       (e (pb/hybrid-encode v wd)))
+                  (ok-let* ((dv (pb/hybrid e 0 (len e) wd mask 517)))
+                    (and (fx= (len dv) 517) (fx= (i64-vec-ref dv 0) (i64-vec-ref v 0))
+                         (fx= (i64-vec-ref dv 255) (i64-vec-ref v 255))
+                         (fx= (i64-vec-ref dv 516) (i64-vec-ref v 516))))))))
+    (and (all-funcall! chk 0 1 7 13 31 32 33)
+         (all-funcall! enc 0 1 2 7 8 12 20 31 32))))
+
 ;; Verifies compact Vals (I32s, Bytes32, Dict32, IntsPages/FloatsPages), Snappy direct-to-u8 numeric fast path,
 ;; hybrid-into-i32 12-bit unpack + OOB rejection, and optimized writer stats/BigInt-i32 rejection.
 (def- compact-and-fast-ok? () -> bool
@@ -1906,6 +1966,7 @@
       (:check (writer-ok?) "FAIL: writer round trip")
       (:check (float-rounding-ok?) "FAIL: writer FLOAT rounding")
       (:check (wasm-stack-ok?) "FAIL: Wasm32 O(1) stack delta/pages")
+      (:check (delta-accum-and-encode-ok?) "FAIL: delta bit accumulator exact-end widths and hybrid encode widths")
       (:check (compact-and-fast-ok?) "FAIL: Snappy u8 fast path, unpack-w12, NaN DOUBLE, writer")
       (:check (dict-bw32-ok?) "FAIL: dictionary index pages with bit width 32")
       (:check (swing234-parquet-fast-ok?) "FAIL: parallel writer, fast Snappy, and 12-bit u64 boundaries")

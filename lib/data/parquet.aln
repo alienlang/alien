@@ -1073,12 +1073,18 @@
                         (let ((col (make-column leaf g n empty empty (v/Bytes (apply vec segs)) 0
                                                 (m/chunk-stats c) (group-rows f g) (m/file-pow2 f))))
                           (read-all-sc f gs want (fx+ i 1) nbg (cons col cols) out sc 0 nil iout fout i32out))))
-                    (let* ((st0 (make-spanstate c n raw-tot nbg spans spans 0))
-                           ((sc0 !u8-vec) (if (fx= codec 0) sc (ensure-page-scratch-for sc codec mx))))
-                      (cond
-                        ((fx= ty 5) (read-all-sc f gs want i bg cols out sc0 2 st0 iout (f64-vec-make n 0.0) i32out))
-                        ((fx= ty 1) (read-all-sc f gs want i bg cols out sc0 4 st0 iout fout (i32-vec-make n 0)))
-                        (t (read-all-sc f gs want i bg cols out sc0 1 st0 (i64-vec-make n 0) fout i32out))))))))))))))
+                    (let ((one (v/uncomp-1span-vals s ty spans n)))
+                      (if (not (null one))
+                        (read-all-sc f gs want (fx+ i 1) nbg
+                                     (cons (make-column leaf g n (i64-vec-make 0 0) (i64-vec-make 0 0) one 0
+                                                        (m/chunk-stats c) (group-rows f g) (m/file-pow2 f)) cols)
+                                     out sc 0 nil iout fout i32out)
+                        (let* ((st0 (make-spanstate c n raw-tot nbg spans spans 0))
+                               ((sc0 !u8-vec) (if (fx= codec 0) sc (ensure-page-scratch-for sc codec mx))))
+                          (cond
+                            ((fx= ty 5) (read-all-sc f gs want i bg cols out sc0 2 st0 iout (f64-vec-make n 0.0) i32out))
+                            ((fx= ty 1) (read-all-sc f gs want i bg cols out sc0 4 st0 iout fout (i32-vec-make n 0)))
+                            (t (read-all-sc f gs want i bg cols out sc0 1 st0 (i64-vec-make n 0) fout i32out))))))))))))))))
 
   ;; Checks limits, projection and group selection; returns the selector and group list.
   (def- selection ((f m/File) (paths (list (list str))) (groups (list i64)) (lim Limits))
