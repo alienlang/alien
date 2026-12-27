@@ -140,6 +140,13 @@
               (s/contains (at rmj 2) "missing or invalid ALMAP1 magic"))
          "map-errors magic-first fail-safe passthrough & strict RFC 8259 UTF-8 --json-diag envelope on bad map" f7)))
 
+;; Test that a recursive loop call maps to the whole loop name in the source, not just to its first byte.
+(def- test-loop-call-span ((fails i64)) -> i64 !io
+  (let* ((src "fn f(n: i64) -> i64 {\n  loop go_next(i: i64 = n) -> i64 {\n    if i === 0 { 7 } else { go_next(i - 1) }\n  }\n}\n")
+         (tr (sp/transpile-al src "span.alh" "span.aln"))
+         (m (if (eq (at tr 0) 'ok) (sm/serialize-map (at (at tr 1) 1)) (at tr 1))))
+    (chk (s/contains m " 3 29 3 36 C \"__al_loop_f_go-next_0\"") (cat "recursive loop call spans its name, got " m) fails)))
+
 ;; Verify every non-allowlisted CLI flag fails closed on `.alh` inputs with `"not supported on .alh"` and zero `--surface-bin` leak.
 (def- check-disallowed-flags ((al-p str) (cases (list (list str))) (fails i64)) -> i64 (!io !exec)
   (if (null cases)
@@ -505,7 +512,7 @@
                      (f5 (test-sidecar-budget-200k td f4))
                      (f6 (test-r3-smap-and-cli td f5))
                      (f7 (test-r4-smap-and-budget td f6))
-                     (f8 (test-r5-smap-and-cli td f7)))
+                     (f8 (test-loop-call-span (test-r5-smap-and-cli td f7))))
                 (test-cli-security-and-routing td f8))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_e2e_cli") 0)

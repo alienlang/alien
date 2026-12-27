@@ -870,7 +870,7 @@
                     (pt/ps-with-depth (at re 1) d) (at re 2)))))))))
 
   ;; Parses a loop recursive call go(a1, ...) enforcing innermost-only, tail-position, and arity.
-  (def- parse-loop-call ((nm str) (fnm str) (lrec any) (l0 i64) (c0 i64) (lead any)
+  (def- parse-loop-call ((nm str) (fnm str) (lrec any) (l0 i64) (c0 i64) (c1 i64) (lead any)
                          (ps1 any) (env any) (acc any) (tail-p bool)) -> any
     (let ((is-inner (at lrec 0))
           (arity (at lrec 1)))
@@ -889,7 +889,7 @@
              ((not (fx= (length args) arity))
               (pt/p-fail-at l0 c0 (cat "loop '" nm "' expects " (str arity) " argument(s), got " (str (length args)))))
              (t
-              (vec (pl/p-lcall fnm args l0 c0 al1 ac1 lead atrail) ps-a (pl/acc-inc-lcall acc1)))))))))
+              (vec (pl/p-lcall fnm args l0 c0 al1 ac1 lead atrail c1) ps-a (pl/acc-inc-lcall acc1)))))))))
 
   ;; Resolves an identifier or qualified name in expression position; bare 'ident uses single-tok read + env-fast-bare-ident.
   (def- parse-ident-expr ((ps pt/ParseState) (env any) (acc any) (tail-p bool)) -> any
@@ -910,7 +910,7 @@
             (vec fast-pn ps1 acc)
             (let ((lrec (pl/env-lookup-loop env fnm)))
               (cond
-                (lrec (parse-loop-call nm fnm lrec l0 c0 lead ps1 env acc tail-p))
+                (lrec (parse-loop-call nm fnm lrec l0 c0 c1 lead ps1 env acc tail-p))
                 (forb-call
                  (pt/p-fail-at l0 c0 "use 'datum syntax or sexp(...) instead of calling quote as a function"))
                 ((and (pl/env-is-const-p env nil "" fnm fnm) (not (pl/env-lookup-local env fnm)))
@@ -938,7 +938,7 @@
                  (mem-fold (if is-qual (sx/sym-ascii-fold (at rq 3)) fnm))
                  (lrec (pl/env-lookup-loop env fnm)))
           (cond
-            (lrec (parse-loop-call nm fnm lrec l0 c0 lead ps1 env acc tail-p))
+            (lrec (parse-loop-call nm fnm lrec l0 c0 c1 lead ps1 env acc tail-p))
             ((and (not is-qual) (forbidden-quote-head-p fnm) (eq (pt/ps-kind ps1) 'lparen))
              (pt/p-fail-at l0 c0 "use 'datum syntax or sexp(...) instead of calling quote as a function"))
             ((and (pl/env-is-const-p env is-qual alias-fold mem-fold fnm) (not (pl/env-lookup-local env fnm)))

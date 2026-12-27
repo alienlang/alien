@@ -36,7 +36,7 @@
   ;; Untyped PNode (11 slots <= 12 -> inline bump-alloc): #(tag payload l0 c0 l1 c1 mk ms lead trail meta)
   ;; Tagged PNode (12 slots <= 12 -> inline bump-alloc):  #(tag payload l0 c0 l1 c1 mk ms lead trail meta fslot)
   ;;   where fslot is either ftag (when fmeta is nil) or (cons ftag fmeta).
-  ;; 'lcall (12 slots <= 12 -> inline bump-alloc):       #('lcall loop-folded args l0 c0 l1 c1 lead trail nil meta nil)
+  ;; 'lcall (12 slots <= 12 -> inline bump-alloc):       #('lcall loop-folded args l0 c0 l1 c1 lead trail name-c1 meta nil)
 
   ;; Returns the maximum of two i64 values.
   (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
@@ -166,11 +166,11 @@
              (fxand em -1048577) (if (eq k 'quote) 'quote-lit 'emit-clean)))))
 
   ;; Builds a 12-slot placeholder tail-call PNode for an enclosing loop binder (inline bump-alloc, dirty bit 20).
-  (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any)) -> any
+  (def p-lcall ((loop-folded str) (args any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (lead any) (trail any) (name-c1 i64)) -> any
     (let* ((am (max-pnode-meta args 0 0 255))
            (sc (if (or (not (null lead)) (not (null trail))) 2097152 0))
            (meta (fxor (fx+ 1 (fxand am 1048575)) (fxor 1048576 (fxor sc (fxand am 2097152))))))
-      (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail nil meta nil)))
+      (vec 'lcall loop-folded args l0 c0 l1 c1 lead trail name-c1 meta nil)))
 
   ;; Inline 1..4 element list reversal before falling back to reverse (cuts rt_b_reverse on small AST lists).
   (def- rev-emit-list ((xs (list any))) -> (list any)
@@ -1510,7 +1510,7 @@
                     (c0 (at pn 4))
                     (l1 (at pn 5))
                     (c1 (at pn 6))
-                    (h-atom (p-sym hsym l0 c0 l0 (fx+ c0 1) "C" (sx/sym-ascii-fold hsym) nil nil))
+                    (h-atom (p-sym hsym l0 c0 l0 (at pn 9) "C" (sx/sym-ascii-fold hsym) nil nil))
                     (args1 (rewrite-body-list (at pn 2) target hsym cap-args rmap sh)))
                (p-list (cons h-atom (append-pnodes cap-args args1)) l0 c0 l1 c1 "" "" (at pn 7) (at pn 8)))
              pn))
