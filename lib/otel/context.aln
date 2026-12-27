@@ -13,7 +13,7 @@
     OtelTraceparent make-oteltraceparent oteltraceparent-version oteltraceparent-trace-id
     oteltraceparent-parent-id oteltraceparent-trace-flags
     OtelPropBundle make-otelpropbundle otelpropbundle-ctx otelpropbundle-tracestate otelpropbundle-baggage
-    otel-lower-hex-val otel-byte-to-hex2 otel-bytes-to-hex otel-hex-to-bytes
+    otel-lower-hex-val otel-byte-to-hex2 otel-push-bytes-hex otel-bytes-to-hex otel-hex-to-bytes
     otel-ctx-valid-p otel-ctx-encode otel-ctx-decode
     otel-ctx-from-hex otel-ctx-trace-id-hex otel-ctx-span-id-hex otel-ctx-flags otel-ctx-remote-p
     otel-parse-traceparent otel-format-traceparent
@@ -72,18 +72,20 @@
            ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble-byte (fxand clamped 15)))))
       (strbuf-to-str sb2)))
 
-  ;; Push lowercase hex characters for bytes s[i..n) into sb.
-  (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let* ((b (byte s i))
-             ((sb1 !strbuf) (strbuf-push-byte! sb (hex-nibble-byte (fxshr b 4))))
-             ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble-byte (fxand b 15)))))
-        (bytes-to-hex-loop s (fx+ i 1) n sb2))))
+  ;; Copy one little-endian pair of lowercase hex digits per source byte.
+  (def- bytes-to-hex-loop ((sb !strbuf) (s str) (i i64)) -> !strbuf
+    (if (fx>= i (len s))
+      sb
+      (bytes-to-hex-loop (strbuf-push-u16! sb (bytes-u16-at (HEX2-LUT) (fxshl (byte s i) 1)))
+        s (fx+ i 1))))
+
+  ;; Append lowercase hex directly into the caller's output buffer.
+  (def otel-push-bytes-hex ((sb !strbuf) (s str)) -> !strbuf
+    (bytes-to-hex-loop sb s 0))
 
   ;; Convert raw byte string s to its lowercase hexadecimal representation.
   (def otel-bytes-to-hex ((s str)) -> str
-    (bytes-to-hex-loop s 0 (len s) (strbuf-new (fx* (len s) 2))))
+    (strbuf-to-str (otel-push-bytes-hex (strbuf-new (fx* (len s) 2)) s)))
 
   ;; Decode pairs of lowercase hex characters in h[i..n) into sb; returns Err on non-lowercase-hex.
   (def- hex-to-bytes-loop ((h str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
@@ -284,10 +286,9 @@
   (def- lower-hex-nonzero-p ((s str) (i i64) (end i64) (any-nz bool)) -> bool
     (if (fx>= i end)
       any-nz
-      (let ((v (otel-lower-hex-val (byte s i))))
-        (if (fx< v 0)
-          nil
-          (lower-hex-nonzero-p s (fx+ i 1) end (or any-nz (fx> v 0)))))))
+      (let ((v (byte (HEX-DEC-LUT) (byte s i))))
+        (and (fx< v 64)
+             (lower-hex-nonzero-p s (fx+ i 1) end (or any-nz (fx> v 48)))))))
 
   ;; True iff every byte in s[i..end) is printable ASCII (0x20..0x7E), allowing interior spaces in future traceparent
   ;; extensions per W3C Trace Context section 3.2.4 while rejecting CTLs, CR/LF, NUL, DEL, and non-ASCII bytes.

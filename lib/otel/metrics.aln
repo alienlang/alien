@@ -336,14 +336,17 @@
 
   ;; Compute collision-free length-prefixed canonical key for attrs (short-circuits > 128 attrs or > 1024 B with O(1) alloc).
   (def otel-canonical-attr-key ((attrs (vec pw/OtelAttr))) -> str
-    (if (fx> (len attrs) 128)
-      "__overflow__"
-      (let* ((ded (pw/otel-dedup-attrs attrs))
-             (sorted (sort-attrs (vec-to-attr-list ded (fx- (len ded) 1) nil))))
-        (bind ((ok bool) (tot i64)) (measure-sorted-attrs-key sorted 1024 0)
-          (if (not ok)
-            "__overflow__"
-            (push-sorted-attrs-key sorted (strbuf-new (if (fx= tot 0) 1 tot))))))))
+    (let ((n (len attrs)))
+      (cond
+        ((fx= n 0) "")
+        ((fx> n 128) "__overflow__")
+        (t
+         (let* ((ded (pw/otel-dedup-attrs attrs))
+                (sorted (sort-attrs (vec-to-attr-list ded (fx- (len ded) 1) nil))))
+           (bind ((ok bool) (tot i64)) (measure-sorted-attrs-key sorted 1024 0)
+             (if (not ok)
+               "__overflow__"
+               (push-sorted-attrs-key sorted (strbuf-new tot)))))))))
 
   ;; OTLP standard overflow marker attribute attached to the reserved "__overflow__" series.
   (def- overflow-attrs () -> (vec pw/OtelAttr)
@@ -374,8 +377,9 @@
   (def- explicit-bucket-idx ((bs (vec f64)) (v f64) (lo i64) (hi i64)) -> i64
     (if (fx>= lo hi)
       lo
-      (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (or (f64< v (at bs mid)) (f64= v (at bs mid)))
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (bound (at bs mid)))
+        (if (or (f64< v bound) (f64= v bound))
           (explicit-bucket-idx bs v lo mid)
           (explicit-bucket-idx bs v (fx+ mid 1) hi)))))
 
@@ -458,25 +462,20 @@
                (ln-lo (f64- s-lo (f64- ln-hi s-hi))))
           (values ln-hi ln-lo)))))
 
-  ;; Extract exact IEEE-754 unbiased binary exponent e and mantissa m in [1, 2) with ZERO BigInt allocation.
-  (def- f64-frexp-bin ((v f64)) -> (values i64 f64 bool)
-    (let* ((u (otel-f64-to-u64 v))
+  ;; Extract the IEEE-754 unbiased exponent and power-of-two flag. Build the normalized mantissa only for log2.
+  (def- f64-frexp-bin ((v f64) (scale i64)) -> (values i64 f64 bool)
+    (let* ((subnormal (f64< v 2.2250738585072014e-308))
+           (u (otel-f64-to-u64 (if subnormal (f64* v 18014398509481984.0) v)))
            (hi (pw/otelu64-hi32 u))
            (lo (pw/otelu64-lo32 u))
-           (bexp (fxand (fxshr hi 20) 2047))
-           (mhi (fxand hi 1048575)))
-      (if (fx> bexp 0)
-        (values (fx- bexp 1023) (u32s-to-f64 (fxor 1072693248 mhi) lo) (and (fx= mhi 0) (fx= lo 0)))
-        (let* ((us (otel-f64-to-u64 (f64* v 18014398509481984.0)))
-               (sh (pw/otelu64-hi32 us))
-               (sl (pw/otelu64-lo32 us))
-               (smhi (fxand sh 1048575)))
-          (values (fx- (fx- (fxand (fxshr sh 20) 2047) 1023) 54)
-            (u32s-to-f64 (fxor 1072693248 smhi) sl) (and (fx= smhi 0) (fx= sl 0)))))))
+           (e (fx- (fxand (fxshr hi 20) 2047) (if subnormal 1077 1023)))
+           (mhi (fxand hi 1048575))
+           (exact-p2 (fx= (fxor mhi lo) 0)))
+      (values e (if (or (fx<= scale 0) exact-p2) 1.0 (u32s-to-f64 (fxor 1072693248 mhi) lo)) exact-p2)))
 
   ;; Map positive finite v > 0 to its OTel ExponentialHistogram bucket index at scale using ~58-bit split log2 (OTel <= 1-bucket error bound).
   (def- exp-map-index ((v f64) (scale i64)) -> i64
-    (bind ((e i64) (m f64) (exact-p2 bool)) (f64-frexp-bin v)
+    (bind ((e i64) (m f64) (exact-p2 bool)) (f64-frexp-bin v scale)
       (cond
         ((fx<= scale 0)
          (fxshr (if exact-p2 (fx- e 1) e) (fx- 0 scale)))

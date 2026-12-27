@@ -233,16 +233,17 @@
         (res/Ok (reverse out)))
       (let* ((ef (pw/otel-pb-encode-span-field (at spans i)))
              (elen (len ef))
-             (single-sz (pw/otel-pb-trace-env-size env elen)))
-        (if (and (fx> max-bytes 0) (fx> single-sz max-bytes))
-          (res/Err "span-exceeds-wasm-staging-cap")
-          (let ((comb-sz (pw/otel-pb-trace-env-size env (fx+ cur-len elen))))
-            (if (and (fx> max-bytes 0) (fx> cur-cnt 0) (fx> comb-sz max-bytes))
-              (let ((wrapped (pw/otel-pb-trace-env-wrap env (strbuf-to-str sb)))
-                    ((nsb !strbuf) (strbuf-push-str! (strbuf-new (fx+ elen 256)) ef)))
-                (pack-pb-loop env spans (fx+ i 1) n max-bytes nsb elen 1 (cons (cons wrapped cur-cnt) acc)))
-              (pack-pb-loop env spans (fx+ i 1) n max-bytes
-                (strbuf-push-str! sb ef) (fx+ cur-len elen) (fx+ cur-cnt 1) acc)))))))
+             (next-len (fx+ cur-len elen))
+             (bounded (fx> max-bytes 0)))
+        (cond
+          ((and bounded (fx> (pw/otel-pb-trace-env-size env elen) max-bytes))
+           (res/Err "span-exceeds-wasm-staging-cap"))
+          ((and bounded (fx> cur-cnt 0) (fx> (pw/otel-pb-trace-env-size env next-len) max-bytes))
+           (let ((wrapped (pw/otel-pb-trace-env-wrap env (strbuf-to-str sb)))
+                 ((nsb !strbuf) (strbuf-push-str! (strbuf-new (fx+ elen 256)) ef)))
+             (pack-pb-loop env spans (fx+ i 1) n max-bytes nsb elen 1 (cons (cons wrapped cur-cnt) acc))))
+          (t (pack-pb-loop env spans (fx+ i 1) n max-bytes
+               (strbuf-push-str! sb ef) next-len (fx+ cur-cnt 1) acc))))))
 
   ;; Single-pass O(N) greedy JSON trace packer encoding each span once with exact prefix/suffix/comma accounting.
   (def- pack-json-loop ((pref str) (suff str) (base-ov i64) (spans (vec pw/OtelRawSpan)) (i i64) (n i64)
@@ -270,7 +271,7 @@
                 (pack-json-loop pref suff base-ov spans (fx+ i 1) n max-bytes sb2
                   (fx+ cur-len (fx+ sep elen)) (fx+ cur-cnt 1) acc))))))))
 
-  ;; Encode spans in a single O(N) pass into 1 or more OTLP trace sub-batches each <= max-bytes (0 = unbounded).
+  ;; Pack spans into OTLP requests bounded by max-bytes, or encode one unbounded request.
   (def otel-subbatch-encode ((r pw/OtelResource) (sc pw/OtelScope) (schema-url str) (fmt i64)
                              (spans (vec pw/OtelRawSpan)) (max-bytes i64))
                             -> (res/Result (list (pair str i64)) str)
@@ -280,10 +281,12 @@
         ((fx= fmt 1)
          (let* ((ps (pj/otel-json-trace-env-parts r sc schema-url))
                 (pref (car ps))
-                (suff (cdr ps))
-                (ov (fx+ (len pref) (len suff)))
-                ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ ov 256)) pref)))
-           (pack-json-loop pref suff ov spans 0 n max-bytes sb0 0 0 nil)))
+                (suff (cdr ps)))
+           (if (fx<= max-bytes 0)
+             (res/Ok (list (cons (pj/otel-json-trace-env-wrap pref suff spans) n)))
+             (let* ((ov (fx+ (len pref) (len suff)))
+                    ((sb0 !strbuf) (strbuf-push-str! (strbuf-new (fx+ ov 256)) pref)))
+               (pack-json-loop pref suff ov spans 0 n max-bytes sb0 0 0 nil)))))
         (t
          (let ((env (pw/otel-pb-trace-env-new r sc schema-url)))
            (pack-pb-loop env spans 0 n max-bytes (strbuf-new 256) 0 0 nil))))))

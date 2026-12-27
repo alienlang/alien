@@ -178,29 +178,13 @@
                      ((s3 !strbuf) (strbuf-push-byte! s2 189)))
                 (sanitize-utf8-loop s (fx+ i 1) n s3))))))))
 
-  ;; Fast SWAR ASCII/UTF-8 validator returning t with zero loop overhead for short ASCII strings.
+  ;; Reuse the short-string ASCII check before full-string SIMD non-ASCII scan or UTF-8 validation.
+  ;; s is always a complete string starting at 0, so there is no unexamined suffix beyond end.
   (def- fast-valid-utf8-p ((s str)) -> bool
-    (let ((n (len s)))
-      (cond
-        ((fx= n 0) t)
-        ((fx< n 4)
-         (cond
-           ((fx= n 1) (fx< (byte s 0) 128))
-           ((fx= n 2) (if (fx< (fxor (byte s 0) (byte s 1)) 128) t (scan/valid-utf8-p s)))
-           (t (if (fx< (fxor (fxor (byte s 0) (byte s 1)) (byte s 2)) 128) t (scan/valid-utf8-p s)))))
-        ((fx<= n 8)
-         (if (fx= (fxand (fxor (bytes-u32-at s 0) (bytes-u32-at s (fx- n 4))) 2155905152) 0)
-           t
-           (scan/valid-utf8-p s)))
-        ((fx<= n 16)
-         (if (fx= (fxand (fxor (fxor (bytes-u32-at s 0) (bytes-u32-at s 4))
-                               (fxor (bytes-u32-at s (fx- n 8)) (bytes-u32-at s (fx- n 4))))
-                         2155905152)
-                  0)
-           t
-           (scan/valid-utf8-p s)))
-        ((fx= (bytes-find-non-ascii s 0) n) t)
-        (t (scan/valid-utf8-p s)))))
+    (let ((end (len s)))
+      (or (ascii-u56-ok-p s end)
+          (fx= (bytes-find-non-ascii s 0) end)
+          (scan/valid-utf8-p s))))
 
   ;; Normalize s to valid RFC 3629 UTF-8 (zero-copy fast path when already valid; ill-formed bytes -> U+FFFD).
   (def otel-sanitize-utf8 ((s str)) -> str
@@ -1267,7 +1251,7 @@
       (u8-vec-set dst pos v)
       (pb-uv-put-v32 (u8-vec-set dst pos (fxor 128 (fxand v 127))) (fx+ pos 1) (fxshr v 7))))
 
-  ;; Grow !u8-vec buf to at least need bytes (capped at 60 MiB), copying [0..pos) via u8-vec-copy.
+  ;; Grow !u8-vec buf to at least need bytes (capped at 32 MiB), copying [0..pos) via u8-vec-copy.
   (def- pb-uv-grow ((buf !u8-vec) (pos i64) (cap i64) (need i64)) -> !u8-vec
     (let* ((dcap (fx* cap 2))
            (nc0 (if (fx> dcap need) dcap need))
@@ -1538,54 +1522,51 @@
                   (_ -1))
                 -1)))))))
 
-  ;; Full-span template hot loop for fresh-copy (str,str,int,int) 4-attr batches: 0 PWF fallbacks + exact per-span cap check.
+  ;; Patch one validated span into a copy of the cached wire template.
+  (def- pb-patch-fresh-span ((buf !u8-vec) (pos i64) (sp OtelRawSpan) (cache PbBatchCache) (m4 i64) (sflags i64)) -> !u8-vec
+    (let* ((sp-total (pbbatchcache-hot-sp-total cache))
+           (tid (otelrawspan-trace-id sp)) (sid (otelrawspan-span-id sp))
+           (sn (otelrawspan-start-ns sp)) (en (otelrawspan-end-ns sp))
+           (t0 (bytes-u64-at tid 0)) (t1 (bytes-u64-at tid 8)) (s0 (bytes-u64-at sid 0))
+           (p-sn (fx+ pos (pbbatchcache-off-sn cache))) (hi0 (pbbatchcache-hi0 cache))
+           (sn-lo (cdr sn)) (en-lo (cdr en)) (sn-hi (car sn)) (en-hi (car en))
+           (p-m4 (fx+ pos (pbbatchcache-off-m4 cache)))
+           (m4w (fxor (fxor 128 (fxand m4 127)) (fxshl (fxshr m4 7) 8)))
+           ((b1 !u8-vec) (u8-vec-copy buf pos (pbbatchcache-full-uv cache) 0 sp-total))
+           ((b2 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 b1 (fx+ pos 5) t0) (fx+ pos 13) t1) (fx+ pos 23) s0))
+           ((b3 !u8-vec)
+             (if (and (fx= sn-hi hi0) (fx= en-hi hi0))
+               (u8-vec-set-u32 (u8-vec-set-u32 b2 p-sn sn-lo) (fx+ p-sn 9) en-lo)
+               (u8-vec-set-u32 (u8-vec-set-u32
+                 (u8-vec-set-u32 (u8-vec-set-u32 b2 p-sn sn-lo) (fx+ p-sn 4) sn-hi)
+                 (fx+ p-sn 9) en-lo) (fx+ p-sn 13) en-hi))))
+      (u8-vec-set-u16 (u8-vec-set-u16 b3 p-m4 m4w) (fx+ p-m4 8) sflags)))
+
+  ;; Validate each span before passing the affine buffer to the template writer, with a per-span capacity check.
   (def- pb-encode-spans-fresh ((spans (vec OtelRawSpan)) (i i64) (n i64) (pos i64) (buf !u8-vec) (cache PbBatchCache)) -> !u8-vec
-    (let ((cap (u8-vec-len buf)))
-      (if (fx>= i n) (u8-vec-set-u32 buf (fx- cap 4) pos)
-        (let* ((sp (vec-ref spans i)) (m4 (pb-check-fresh-span sp cache))
-               (sflags (fxor (fxand (otelrawspan-trace-flags sp) 255)
-                         (fxor (if (otelrawspan-has-is-remote sp) 256 0) (if (otelrawspan-is-remote sp) 512 0)))))
-          (if (and (fx>= m4 128) (not (fx= sflags 0)))
-            (let* ((sp-total (pbbatchcache-hot-sp-total cache)) (need (fx+ pos (fx+ sp-total 64))))
-              (if (fx> need cap)
-                (if (fx> need 62914560) (u8-vec-set-u32 buf (fx- cap 4) 0)
-                  (pb-encode-spans-fresh spans i n pos (pb-uv-grow buf pos cap need) cache))
-                (let* ((tid (otelrawspan-trace-id sp)) (sid (otelrawspan-span-id sp))
-                       (sn (otelrawspan-start-ns sp)) (en (otelrawspan-end-ns sp))
-                       (t0 (bytes-u64-at tid 0)) (t1 (bytes-u64-at tid 8)) (s0 (bytes-u64-at sid 0))
-                       (p-sn (fx+ pos (pbbatchcache-off-sn cache))) (hi0 (pbbatchcache-hi0 cache))
-                       (sn-lo (cdr sn)) (en-lo (cdr en)) (sn-hi (car sn)) (en-hi (car en))
-                       (p-m4 (fx+ pos (pbbatchcache-off-m4 cache)))
-                       (m4w (fxor (fxor 128 (fxand m4 127)) (fxshl (fxshr m4 7) 8)))
-                       ((b1 !u8-vec) (u8-vec-copy buf pos (pbbatchcache-full-uv cache) 0 sp-total))
-                       ((b2 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 b1 (fx+ pos 5) t0) (fx+ pos 13) t1) (fx+ pos 23) s0))
-                       ((b3 !u8-vec)
-                         (if (and (fx= sn-hi hi0) (fx= en-hi hi0))
-                           (u8-vec-set-u32 (u8-vec-set-u32 b2 p-sn sn-lo) (fx+ p-sn 9) en-lo)
-                           (u8-vec-set-u32 (u8-vec-set-u32
-                             (u8-vec-set-u32 (u8-vec-set-u32 b2 p-sn sn-lo) (fx+ p-sn 4) sn-hi)
-                             (fx+ p-sn 9) en-lo) (fx+ p-sn 13) en-hi)))
-                       ((b4 !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 b3 p-m4 m4w) (fx+ p-m4 8) sflags)))
-                  (pb-encode-spans-fresh spans (fx+ i 1) n (fx+ pos sp-total) b4 cache))))
-            (let* (((b1 !u8-vec) (pb-encode-spans-gen spans i (fx+ i 1) pos cap buf))
-                   (npos (u8-vec-u32-at b1 (fx- (u8-vec-len b1) 4))))
-              (if (fx= npos 0)
-                b1
-                (pb-encode-spans-fresh spans (fx+ i 1) n npos b1 cache))))))))
+    (if (fx>= i n)
+      (u8-vec-set-u32 buf (fx- (u8-vec-len buf) 4) pos)
+      (let* ((sp (vec-ref spans i)) (m4 (pb-check-fresh-span sp cache))
+             (cap (u8-vec-len buf))
+             (sflags (fxor (fxand (otelrawspan-trace-flags sp) 255)
+                       (fxor (if (otelrawspan-has-is-remote sp) 256 0) (if (otelrawspan-is-remote sp) 512 0)))))
+        (if (and (fx>= m4 128) (not (fx= sflags 0)))
+          (let* ((sp-total (pbbatchcache-hot-sp-total cache)) (need (fx+ pos (fx+ sp-total 64))))
+            (if (fx> need cap)
+              (if (fx> need 62914560) (u8-vec-set-u32 buf (fx- cap 4) 0)
+                (pb-encode-spans-fresh spans i n pos (pb-uv-grow buf pos cap need) cache))
+              (pb-encode-spans-fresh spans (fx+ i 1) n (fx+ pos sp-total)
+                (pb-patch-fresh-span buf pos sp cache m4 sflags) cache)))
+          (let* (((b1 !u8-vec) (pb-encode-spans-gen spans i (fx+ i 1) pos cap buf))
+                 (npos (u8-vec-u32-at b1 (fx- (u8-vec-len b1) 4))))
+            (if (fx= npos 0)
+              b1
+              (pb-encode-spans-fresh spans (fx+ i 1) n npos b1 cache)))))))
 
   ;; General fallback encoder for ExportTraceServiceRequest when any span has events, links, >8 attrs, or invalid UTF-8.
-  (def- pb-encode-trace-request-slow ((res OtelResource) (sc OtelScope) (spans (vec OtelRawSpan))
-                                      (res-schema-url str) (scope-schema-url str)) -> str
-    (let* (((ss0 !strbuf) (strbuf-new 256))
-           ((ss1 !strbuf) (pb-submsg ss0 1 (pb-enc-scope sc)))
-           ((ss2 !strbuf) (pb-push-spans ss1 spans 0 (len spans)))
-           ((ss3 !strbuf) (pb-str-nz ss2 3 scope-schema-url))
-           ((rs0 !strbuf) (strbuf-new 256))
-           ((rs1 !strbuf) (pb-submsg rs0 1 (pb-enc-resource res)))
-           ((rs2 !strbuf) (pb-submsg rs1 2 (pb-freeze-sb ss3)))
-           ((rs3 !strbuf) (pb-str-nz rs2 3 res-schema-url))
-           ((req !strbuf) (pb-submsg (strbuf-new 256) 1 (pb-freeze-sb rs3))))
-      (pb-freeze-sb req)))
+  (def- pb-encode-trace-request-slow ((spans (vec OtelRawSpan)) (res-f str) (sc-f str) (scu-f str) (rsu-f str)) -> str
+    (otel-pb-trace-env-wrap (make-otelpbtraceenv res-f sc-f scu-f rsu-f)
+      (pb-freeze-sb (pb-push-spans (strbuf-new 256) spans 0 (len spans)))))
 
   ;; Encode an OTLP v1.3.2 ExportTraceServiceRequest into a single nursery !u8-vec with O(1) zero-copy freeze.
   (def otel-pb-encode-trace-request-ex ((res OtelResource) (sc OtelScope) (spans (vec OtelRawSpan))
@@ -1605,7 +1586,7 @@
            (slack (if (pbbatchcache-ssii-ok cache) 256 (let ((s (fxshr est-sp 4))) (if (fx> s 512) s 512))))
            (cap (fx+ spans-start (fx+ est-sp (fx+ slack (fx+ scu-fl (fx+ rsu-fl 128)))))))
       (if (or (fx> cap 62914560) (fx> n 250000))
-        (pb-encode-trace-request-slow res sc spans res-schema-url scope-schema-url)
+        (pb-encode-trace-request-slow spans res-f sc-f scu-f rsu-f)
         (let* (((b0 !u8-vec) (u8-vec-make cap 0))
                ((b1 !u8-vec)
                  (cond
@@ -1616,7 +1597,7 @@
                    (t (pb-encode-spans-gen spans 0 n spans-start cap b0))))
                (cap1 (u8-vec-len b1)) (end-pos (u8-vec-u32-at b1 (fx- cap1 4))))
           (if (fx= end-pos 0)
-            (pb-encode-trace-request-slow res sc spans res-schema-url scope-schema-url)
+            (pb-encode-trace-request-slow spans res-f sc-f scu-f rsu-f)
             (let* ((spans-bytes (fx- end-pos spans-start))
                    (ss-len (fx+ sc-fl (fx+ spans-bytes scu-fl)))
                    (rs-len (fx+ res-fl (fx+ (pb-ld-size ss-len) rsu-fl)))
@@ -1624,7 +1605,7 @@
                    (hdr-len (fx+ 1 (fx+ av-rs (fx+ res-fl (fx+ 1 (fx+ av-ss sc-fl))))))
                    (total-len (fx+ hdr-len (fx+ spans-bytes (fx+ scu-fl rsu-fl)))))
               (if (fx> (fx+ total-len 16) 62914560)
-                (pb-encode-trace-request-slow res sc spans res-schema-url scope-schema-url)
+                (pb-encode-trace-request-slow spans res-f sc-f scu-f rsu-f)
                 (let* (((b2 !u8-vec) (if (fx> (fx+ total-len 8) cap1) (pb-uv-grow b1 end-pos cap1 (fx+ total-len 16)) b1))
                        ((b3 !u8-vec) (if (or (fx= hdr-len spans-start) (fx= spans-bytes 0)) b2 (u8-vec-copy b2 hdr-len b2 spans-start spans-bytes)))
                        (o-rf (fx+ 1 av-rs)) (o-ss (fx+ o-rf res-fl)) (o-sf (fx+ o-ss (fx+ 1 av-ss))) (o-scu (fx+ hdr-len spans-bytes))
@@ -1660,11 +1641,10 @@
 
   ;; Pre-encode Resource, Scope, and schema URL fields once per drained batch.
   (def otel-pb-trace-env-new ((res OtelResource) (sc OtelScope) (schema-url str)) -> OtelPbTraceEnv
-    (make-otelpbtraceenv
-      (strbuf-to-str (pb-submsg (strbuf-new 64) 1 (pb-enc-resource res)))
-      (strbuf-to-str (pb-submsg (strbuf-new 64) 1 (pb-enc-scope sc)))
-      (strbuf-to-str (pb-str-nz (strbuf-new 32) 3 schema-url))
-      (strbuf-to-str (pb-str-nz (strbuf-new 32) 3 schema-url))))
+    (let ((resource (strbuf-to-str (pb-submsg (strbuf-new 64) 1 (pb-enc-resource res))))
+          (scope (strbuf-to-str (pb-submsg (strbuf-new 64) 1 (pb-enc-scope sc))))
+          (schema (strbuf-to-str (pb-str-nz (strbuf-new 32) 3 schema-url))))
+      (make-otelpbtraceenv resource scope schema schema)))
 
   ;; Compute exact encoded ExportTraceServiceRequest byte size for spans-bytes-len pre-encoded span bytes in O(1).
   (def otel-pb-trace-env-size ((env OtelPbTraceEnv) (spans-bytes-len i64)) -> i64
