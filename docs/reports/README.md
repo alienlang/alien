@@ -4,6 +4,7 @@ Canonical in-repo archive of substantive engineering reports, codebase audits, a
 
 ## Reports
 
+- **[AlienOS Web Glue Audit (2026-12-26)](alien-os-web-glue-audit-2026-12-26.md)**: Inventory of all 28 AlienOS `.mjs` files at a pinned commit, with Node measurements showing why none of the candidates it prototyped or screened avoids a bigger or slower page through the current Wasm bridges.
 - **[Repo-Wide Big-O Complexity Audit (2026-12-23)](repo-big-o-audit.md)**: Full AST and recursion complexity sweep across 3,282 `.aln` files (`src/`, `lib/`, `tools/`, `ext/`) and `ext/` C/C++ code at commit `a6e83fc9e`, cataloging 34 verified quadratic/super-linear issues by subsystem with complexity bounds and fix sketches.
 - **[Non-Bootstrap C-Floor & Typed Alien-S Blocker Audit (2026-12-23)](non-bootstrap-c-floor-audit.md)**: File-by-file breakdown of all 296 Typed Alien-S C-logic files, 44 exempt C files, and 205 non-C host/SDK files, plus a blocker rollup and top-40 listing of the 166 root ML headers at commit `a6e83fc9e`, toward the bootstrap-only C goal (`tools/bootstrap/stage0_vm.c`).
 - **[Codebase Size & Signal-Density Audit (2026-12-23)](codebase-size-signal-audit.md)**: Repository-wide LOC weight distribution separating hand-written source code from generated/fixture artifacts, organic growth velocity analysis, ranked compression opportunities, and strictly non-blocking soft guardrails (baseline snapshot at commit `1164f8835f`).

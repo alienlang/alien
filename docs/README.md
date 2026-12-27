@@ -111,7 +111,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 
 ## Historical Design Specs, Wave Plans & Addenda
 
-- **[Engineering Reports & Audits (`docs/reports/`)](reports/README.md)**: Canonical in-repo index of substantive engineering audits, codebase censuses, and standalone benchmark reports, including the [Repo-Wide Big-O Complexity Audit](reports/repo-big-o-audit.md), [Non-Bootstrap C-Floor & Typed Alien-S Blocker Audit](reports/non-bootstrap-c-floor-audit.md), and [Codebase Size & Signal-Density Audit](reports/codebase-size-signal-audit.md).
+- **[Engineering Reports & Audits (`docs/reports/`)](reports/README.md)**: Canonical in-repo index of substantive engineering audits, codebase censuses, and standalone benchmark reports, including the [Repo-Wide Big-O Complexity Audit](reports/repo-big-o-audit.md), [Non-Bootstrap C-Floor & Typed Alien-S Blocker Audit](reports/non-bootstrap-c-floor-audit.md), [Codebase Size & Signal-Density Audit](reports/codebase-size-signal-audit.md), and the [AlienOS Web Glue Audit](reports/alien-os-web-glue-audit-2026-12-26.md).
 - **[Design Archive Index (`docs/designs/`)](designs/README.md)**: Complete catalog of all point-in-time design specifications, versioned (`v2`/`v3`/`v4`) amendments, wave/phase plans, addenda, and audit snapshots organized by domain:
   - [`designs/os/`](designs/README.md#alienos-networking-storage-vault--wireless-docsdesignsos-30-docs),
     [`designs/ml/`](designs/README.md#alien-ml--gpu-docsdesignsml-24-docs),
