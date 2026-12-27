@@ -63,39 +63,13 @@
     (let* ((n (len s)) (lo (trim-l s 0 n)) (hi (trim-r s lo n)))
       (sub s lo hi)))
 
-  (def- b32-val ((c i64)) -> i64
-    (cond ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
-          ((and (fx>= c 97) (fx<= c 122)) (fx- c 97))
-          ((and (fx>= c 50) (fx<= c 55)) (fx+ 26 (fx- c 50)))
-          (t -1)))
-
-  ;; Strict RFC 4648 Base32 decoder for arbitrary-length normalized Base32 (no '=' padding, zero trailing pad bits).
-  (def- b32-dec-any-loop ((s str) (i i64) (n i64) (buf i64) (bits i64) (sb !strbuf)) -> (res/Result str str)
-    (cond
-      ((fx>= bits 8)
-       (let* ((nb (fx- bits 8))
-              (nbuf (if (fx= nb 0) 0 (fxand buf (fx- (fxshl 1 nb) 1)))))
-         (b32-dec-any-loop s i n nbuf nb (strbuf-push-byte! sb (fxand (fxshr buf nb) 255)))))
-      ((fx< i n)
-       (let ((v (b32-val (byte s i))))
-         (if (fx< v 0) (res/Err "invalid Base32 character")
-           (b32-dec-any-loop s (fx+ i 1) n (fxor (fxshl buf 5) v) (fx+ bits 5) sb))))
-      ((and (fx> bits 0) (not (fx= (fxand buf (fx- (fxshl 1 bits) 1)) 0)))
-       (res/Err "non-zero Base32 trailing pad bits"))
-      (t (res/Ok (strbuf-to-str sb)))))
-
-  (def- strip-b32-pad ((s str) (n i64)) -> i64
-    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 61)) (strip-b32-pad s (fx- n 1)) n))
-
+  ;; Strict RFC 4648 Base32 decoder for the output of vlt-base32-normalize. Written so that branches and memory
+  ;; addresses do not depend on the secret text. The static check in secret_codec_ct_test.aln reads compiler dumps at
+  ;; -O1 and -O2 for x86-64 and AArch64 of a copy with some parts replaced. That is close to but not the same as the
+  ;; shipped code, and -Os is not covered. This is no guarantee about timing.
   (def- b32-dec-any ((s str)) -> (res/Result str str)
-    (let* ((orig-n (len s))
-           (n (strip-b32-pad s orig-n))
-           (pads (fx- orig-n n))
-           (rem (fxmod n 8)))
-      (if (or (fx= n 0) (fx= rem 1) (fx= rem 3) (fx= rem 6)
-              (and (fx> pads 0) (or (not (fx= (fxmod orig-n 8) 0)) (fx> pads 6))))
-        (res/Err "invalid Base32 length or padding")
-        (b32-dec-any-loop s 0 n 0 0 (strbuf-new (fx/ (fx* n 5) 8))))))
+    (b32/base32-decode-ct s (fx- (len s) (b32/base32-pads-ct s)) t "invalid Base32 character"
+                          "non-zero Base32 trailing pad bits" "invalid Base32 length or padding"))
 
   ;; 20-bit kit checksum: the top bits of SHA-256("AOSVLT-RK1-CHK\0" || key[0..32)).
   (def- rk1-chk20 ((key str)) -> i64
