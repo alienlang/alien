@@ -2778,8 +2778,8 @@
                     (c1 (if gpr-ovf (xcb-seed-extra-args c1a avs 0 (xcb-nreg arch)) c1a))
                     (est0 (if (equal arch "a64") (xca-entry-state avs ps) (xcb-entry-state avs ps)))
                     (est (if gpr-ovf (xcb-seed-tc-args est0 avs 0 (xcb-nreg arch)) est0))
-                    (viols (reverse (get (xcb-rounds c1 lbl est 0) "viol"))))
-               (values (null viols) (if (null viols) "OK" (car viols)) viols))))))))))))
+                    (c2 (xcb-rounds c1 lbl est 0)) (viols (reverse (get c2 "viol"))))
+               (values (null viols) (if (null viols) (xct-range-notes c2) (car viols)) viols))))))))))))
 
 ;; Level B entry point over a dump's MIR list with explicit `rt-mode`: (values ok-p message violations).
 ;; lmod (may be nil) supplies AIR-L function names and parameter facts; want0 is `str` or `(exact . str)`.
@@ -2925,7 +2925,7 @@
                                         (xav-append-fast
                                           (if (and (null oka) (null va)) (list (cat "  error: " msga)) (xcb-viol-lines va))
                                           (if (and (null okb) (null vb)) (list (cat "  error: " msgb)) (xcb-viol-lines vb)))
-                                        (if ok nil (xcb-kind-note idxs ovr)))))))))))))))
+                                        (if ok (if (equal arch "a64") nil (xct-range-note-lines msga msgb)) (xcb-kind-note idxs ovr)))))))))))))))
 
 ;; Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
 (def xcb-opt-of ((tag str)) -> str

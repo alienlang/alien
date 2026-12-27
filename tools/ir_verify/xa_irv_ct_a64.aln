@@ -2349,8 +2349,8 @@
              (bind (c0 avs) (xct-entry-args-loop (put (put (put (put (put (xct-new-ctx declass) "rt-mode" rt-mode) "fns" fns) "dk" dk) "pfs" (map))
                                                       "rec-fns" rec-fns)
                                                  kinds 0 idxs ovr nil)
-               (let ((viols (reverse (get (xct-rounds c0 name avs 0) "viol"))))
-                 (values (null viols) (if (null viols) "OK" (car viols)) viols name))))))))))
+               (let* ((c1 (xct-rounds c0 name avs 0)) (viols (reverse (get c1 "viol"))))
+                 (values (null viols) (if (null viols) (xct-range-notes c1) (car viols)) viols name))))))))))
 
 ;; Level A entry point with explicit `rt-mode` (opt-in privileged runtime checking): check function want0 (`str` or
 ;; `(exact . str)`) of AIR-L module lmod; returns `(values ok-p message violations resolved-name)`.

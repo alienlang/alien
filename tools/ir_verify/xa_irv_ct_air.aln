@@ -1304,7 +1304,8 @@
                 (map) ln))))
 
 ;; CT summary of `i64-vec-ntt` (`rt_b_` copy, `rt_fbip_` in place): the vector pointer, mode, offset and count must be
-;; public (the runtime's loop bounds, indices and twiddles depend on nothing else); every output lane depends on every
+;; public (the runtime's loop bounds, indices and twiddles depend on nothing else). On x86-64 the AVX2 leaf also branches on
+;; whether an input lane is outside its range gate, which is not checked: secret lanes add a note. Every output lane depends on every
 ;; input lane, so the content taint joins into the whole result. Lanes outside the transformed window keep their
 ;; raw input bits, so the result is in fixnum range only when the input was; a secret vector length also fails.
 (def xct-rt-ntt ((c xai-cfg-map) (name str) (args list) (site str) (where str))
@@ -1315,15 +1316,16 @@
                            (cat "polynomial count passed to " name) where)))
     (bind (s fx) (xct-rg-read-loop c2 (xct-base-ids a0) 16 nil t)
       (let* ((ms (xct-rg-meta-sec-p c2 (xct-base-ids a0) nil))
-             (c3 (if ms (xct-viol c2 (cat where ": secret vector length or metadata passed to " name)) c2)))
+             (c3 (xct-range-note (if ms (xct-viol c2 (cat where ": secret vector length or metadata passed to " name)) c2) "ntt" s)))
         (if (equal name "rt_fbip_i64_vec_ntt")
           (values (xct-rg-write-loop c3 (xct-base-ids a0) 16 s fx) a0)
           (values (xct-rg-put c3 site nil s fx "i64vec") (xct-ptr-av site "i64vec")))))))
 
 ;; CT summary of `i64-vec-pqmul` (`rt_b_` copy, `rt_fbip_` in place): the three vector pointers and the spec (mode,
 ;; term count and polynomial indices) must be public, as must the three vector lengths; the product reads every lane of
-;; the addressed operand polynomials with data-independent control flow, so the content taint of the destination and
-;; both operands joins into the result, whose untouched lanes keep the destination's fixnum-range status.
+;; the addressed operand polynomials with data-independent control flow apart from the same unchecked range gate, so the
+;; content taint of the destination and both operands joins into the result, whose untouched lanes keep the
+;; destination's fixnum-range status.
 (def xct-rt-pqmul ((c xai-cfg-map) (name str) (args list) (site str) (where str))
   (let* ((a0 (xct-arg args 0))
          (a1 (xct-arg args 1))
@@ -1336,8 +1338,8 @@
       (let ((o-ids (xct-add-base-ids a1 (xct-base-ids a2))))
         (bind (so ofx) (xct-rg-read-loop c2 o-ids 16 nil t)
           (let* ((ms (xct-rg-meta-sec-p c2 (xct-add-base-ids a0 o-ids) nil))
-               (c3 (if ms (xct-viol c2 (cat where ": secret vector length or metadata passed to " name)) c2))
-               (taint (or s so)))
+               (taint (or s so))
+               (c3 (xct-range-note (if ms (xct-viol c2 (cat where ": secret vector length or metadata passed to " name)) c2) "mul" taint)))
           (if (equal name "rt_fbip_i64_vec_pqmul")
             (values (xct-rg-write-loop c3 (xct-base-ids a0) 16 taint fx) a0)
             (values (xct-rg-put c3 site nil taint fx "i64vec") (xct-ptr-av site "i64vec")))))))))
