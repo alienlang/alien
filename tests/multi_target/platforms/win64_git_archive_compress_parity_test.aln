@@ -1,0 +1,455 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_git_archive_compress_parity_test.aln -- bit-for-bit Win64 vs Linux x64
+;;; parity suite for pure-Alien git (obj, pack, index, rev, fs, diff) and compression/archive
+;;; (deflate, zlib, gzip, zstd, lz4, snappy, bzip2, xz, brotli, tar, tar.gz, zip, *_checked) libraries.
+;;;
+;;; Compiles every fixture under fixtures/win64_git_archive_compress_parity for both Linux x64 and Win64
+;;; at both -O1 and -O2, validates every Win64 AMD64 COFF object, runs Linux -O1 and -O2 and compares
+;;; transcripts byte-for-byte (with a negative control proving tampered output fails), and when a Win64
+;;; linker and Wine runner are available links every Win64 PE32+ executable, runs it under Wine with
+;;; isolated per-run working directories for Windows binary file I/O, and compares outputs byte-for-byte
+;;; against Linux x64. The transcripts cover selected binary results, parsed fields, and errors.
+;;; Algorithm correctness and broader input coverage live in the standalone stdlib suites, including
+;;; tests/stdlib/net/git_test.aln, tests/stdlib/text/diff_test.aln, tests/stdlib/codec/archive_test.aln,
+;;; and the corresponding codec tests under tests/stdlib/codec/.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir tests/multi_target \
+;;;     tests/multi_target/platforms/win64_git_archive_compress_parity_test.aln [--no-skip]
+;;;
+;;; Env:
+;;;   WIN64_LINK        Wrapper executable run as `$WIN64_LINK <obj> <exe>`
+;;;   LLD_LINK          Path or name of lld-link (fallback when WIN64_LINK is unset)
+;;;   WIN64_IMPORT_LIBS Space-separated import libs for lld-link (else MinGW libs)
+;;;   WIN64_RUN / ALIEN_WINE / WINE  Windows runner (else wine or wine64 on PATH)
+;;;   WINESERVER        Optional path to wineserver (else beside runner or on PATH)
+;;;   WINEPREFIX        Caller-owned prefix (kept running); when unset, uses a private prefix cleaned
+;;;                     up via `wineserver -k` + `wineserver -w`
+;;;   TMPDIR            Parent directory for scratch files
+;;;   CI                When "true" on hosted Linux CI without Wine/linker, skips Win64 link/run cleanly
+
+(import sh :as sh)
+(import str :as s)
+(import pe :as pe)
+(import result :as res)
+(import mt_test_helpers :only (first-exe mingw-import-libs no-skip-mode-p rd-u32 tally3-check tally3-skip-reason which-or-empty))
+
+;; Discovered Windows toolchain and missing-tool reasons ("" when available).
+(struct Tools
+  (runner str)
+  (server str)
+  (linker (list str))
+  (libs (list str))
+  (no-runner str)
+  (no-linker str))
+
+;; Scratch workspace, Wine prefix ("" when caller-owned or unused), and Unix deadline.
+(struct Env
+  (dir str)
+  (prefix str)
+  (until i64))
+
+;; One compilation unit: fixture stem, optimization flag, and target selector.
+(struct Build
+  (name str)
+  (opt str)
+  (win bool))
+
+;; Fixture stems under tests/multi_target/fixtures/win64_git_archive_compress_parity (heaviest first).
+(def- programs () -> (list str)
+  (list "compress_codecs" "git_parity" "archive_tar_zip" "compress_deflate"))
+
+(def- fixture-dir () -> str "tests/multi_target/fixtures/win64_git_archive_compress_parity")
+
+;; Overall wall-clock budget in seconds (leaves headroom inside 600s CI timeout for wineserver cleanup).
+(def- budget () -> i64 520)
+
+;; ---- Tool discovery ----
+
+;; Resolve an explicit path or bare PATH name to an executable path, or "".
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (cond
+    ((equal name "") "")
+    ((s/contains name "/") (first-exe (list (sh/path-join (sh/cwd) name))))
+    (t (which-or-empty name))))
+
+;; First non-empty environment variable value among vars, or "".
+(def- first-set ((vars (list str))) -> str !exec
+  (if (null vars) ""
+    (let ((v (sh/getenv-or (car vars) "")))
+      (if (equal v "") (first-set (cdr vars)) v))))
+
+;; First executable found on PATH among names, or "".
+(def- first-on-path ((names (list str))) -> str (!fs-ro !exec)
+  (if (null names) ""
+    (let ((p (tool (car names))))
+      (if (equal p "") (first-on-path (cdr names)) p))))
+
+;; Diagnostic lines for environment variables that are set but do not name an executable.
+(def- bad-tools ((vars (list str))) -> (list str) (!fs-ro !exec)
+  (if (null vars) nil
+    (let ((v (sh/getenv-or (car vars) "")) (more (bad-tools (cdr vars))))
+      (if (or (equal v "") (not (equal (tool v) "")))
+        more
+        (cons (cat (car vars) " names " v ", which is not an executable") more)))))
+
+;; Space-separated import libraries explicitly configured in WIN64_IMPORT_LIBS.
+(def- given-libs () -> (list str) !exec
+  (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" "")))
+
+;; Diagnostic lines for configured import libraries that do not exist as files.
+(def- bad-libs ((files (list str))) -> (list str) !fs-ro
+  (cond
+    ((null files) nil)
+    ((sh/file-p (car files)) (bad-libs (cdr files)))
+    (t (cons (cat "WIN64_IMPORT_LIBS names " (car files) ", which is not a file") (bad-libs (cdr files))))))
+
+;; Build the lld-link command prefix, adding `-flavor link` when invoked via an `lld*` binary.
+(def- lld-command ((path str)) -> (list str) !exec
+  (let ((lld? (lambda ((p str)) -> bool (s/starts-with (sh/basename p) "lld"))))
+    (append (list path)
+            (if (or (lld? path) (lld? (or (sh/realpath path) ""))) (list "-flavor" "link") nil)
+            (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608"))))
+
+;; Locate the wineserver paired with runner, or "".
+(def- find-wineserver ((runner str)) -> str (!fs-ro !exec)
+  (first-exe (list (tool (sh/getenv-or "WINESERVER" ""))
+                   (cat (sh/dirname runner) "/wineserver")
+                   (cat (sh/dirname (or (sh/realpath runner) runner)) "/wineserver")
+                   (which-or-empty "wineserver"))))
+
+;; Discover Win64 linker and runner tools without silently falling back past invalid explicit overrides.
+(def- find-tools () -> Tools (!fs-ro !exec)
+  (let* ((run-env (first-set (list "WIN64_RUN" "ALIEN_WINE" "WINE")))
+         (runner (if (equal run-env "") (first-on-path (list "wine" "wine64")) (tool run-env)))
+         (server (if (equal runner "") "" (find-wineserver runner)))
+         (wrapper (tool (sh/getenv-or "WIN64_LINK" "")))
+         (given-lld (first-set (list "LLD_LINK")))
+         (lld (cond ((not (equal wrapper "")) "")
+                    ((equal given-lld "") (tool "lld-link"))
+                    (t (tool given-lld))))
+         (given (given-libs))
+         (libs (cond ((equal lld "") nil)
+                     ((pairp given) given)
+                     (t (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc")
+                                           (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil)))))
+    (make-tools runner server
+                (if (equal wrapper "") (if (equal lld "") nil (lld-command lld)) (list wrapper))
+                libs
+                (cond ((equal runner "") "wine")
+                      ((equal server "") "wineserver beside runner or on PATH")
+                      (t ""))
+                (cond ((not (equal wrapper "")) "")
+                      ((equal lld "") "WIN64_LINK or lld-link")
+                      ((null libs) "WIN64_IMPORT_LIBS or MinGW import libraries")
+                      (t "")))))
+
+;; ---- Bounded subprocess execution ----
+
+;; Wrap cmd in a shell that enforces remaining wall-clock budget, chdirs into workdir, and redirects
+;; stdout/stderr to files so a background wineserver cannot hold a pipe open.
+(def- bounded ((until i64) (secs i64) (workdir str) (out str) (err str) (cmd (list str))) -> (list str)
+  (append (list "/bin/sh" "-c"
+            (cat "left=$(($1 - $(date +%s))); [ \"$left\" -lt \"$2\" ] || left=$2; wd=$3 out=$4 err=$5; shift 5; "
+                 "[ \"$left\" -gt 0 ] || { echo 'budget exhausted' >\"$err\"; exit 124; }; "
+                 "if [ -n \"$wd\" ]; then mkdir -p -- \"$wd\" || exit 1; cd -- \"$wd\" || exit 1; fi; "
+                 "exec timeout -k 5 \"$left\" \"$@\" </dev/null >\"$out\" 2>\"$err\"")
+            "sh" (str until) (str secs) workdir out err)
+          cmd))
+
+;; Run cmd with bounded timeout and file-backed stdout/stderr, returning #(rc stdout stderr).
+(def- run ((env Env) (vars (list (pair str (? str)))) (secs i64) (workdir str) (base str) (cmd (list str)))
+    -> (tuple i64 str str) (!fs-ro !exec !try)
+  (let* ((out (cat base ".out")) (err (cat base ".err"))
+         (r (sh/exec-env vars (bounded (env-until env) secs workdir out err cmd) "")))
+    (vec (at r 0) (sh/read-file-or out "") (cat (at r 2) (sh/read-file-or err "")))))
+
+(def- label ((b Build)) -> str
+  (cat (if (build-win b) "Win64 " "Linux ") (build-opt b) " " (build-name b)))
+
+(def- file-of ((env Env) (b Build) (suffix str)) -> str
+  (cat (env-dir env) "/" (build-name b) (build-opt b) (if (build-win b) "-win" "-linux") suffix))
+
+(def- builds ((names (list str)) (opt str) (win bool)) -> (list Build)
+  (if (null names) nil (cons (make-build (car names) opt win) (builds (cdr names) opt win))))
+
+(def- exit-text ((rc i64)) -> str
+  (cat "rc=" (str rc) (if (or (fx= rc 124) (fx= rc 137)) " (timeout)" "")))
+
+(def- check-run ((st (list i64)) (name str) (r (tuple i64 str str))) -> (list i64) !io
+  (progn
+    (if (fx= (at r 0) 0) nil (print (cat "    " (exit-text (at r 0)) " " (at r 1) (at r 2))))
+    (tally3-check st name (fx= (at r 0) 0))))
+
+;; Parallel compiler job specs with TMPDIR pinned inside scratch dir and single pool worker per compile.
+(def- compile-jobs ((env Env) (bs (list Build))) -> (list any)
+  (if (null bs) nil
+    (let ((b (car bs)) (fix (fixture-dir)))
+      (cons (vec (label b)
+                 (bounded (env-until env) 300 "" (file-of env b ".cc.out") (file-of env b ".cc.err")
+                   (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix (build-opt b)
+                                 "--file" (cat fix "/" (build-name b) ".aln"))
+                           (if (build-win b)
+                             (list "--target" "win64" "--out-obj" (file-of env b ".obj"))
+                             (list "--bin" (file-of env b ".exe")))))
+                 (list (cons "TMPDIR" (env-dir env)) (cons "ALIEN_POOL_MAX_WORKERS" "1"))
+                 nil nil)
+            (compile-jobs env (cdr bs))))))
+
+(def- max-compilers () -> i64 (!fs-ro !exec)
+  (let ((cores (or (sh/nproc) 1))) (if (fx> cores 4) 4 cores)))
+
+;; ---- COFF and PE32+ validation ----
+
+;; True when symbol table contains an entry point `main` in a valid section.
+(def- has-main-sym? ((syms (vec pe/PeCoffSym)) (i i64) (nsec i64)) -> bool
+  (and (fx< i (len syms))
+       (let* ((sym (at syms i)) (sec (pe/pecoffsym-section-number sym)))
+         (or (and (fx> sec 0) (fx<= sec nsec) (equal (pe/pecoffsym-name sym) "main"))
+             (has-main-sym? syms (fx+ i 1) nsec)))))
+
+;; True when at least one section holds executable code bytes.
+(def- has-code-sec? ((secs (vec pe/PeSection)) (i i64)) -> bool
+  (and (fx< i (len secs))
+       (let ((sec (at secs i)))
+         (or (and (fx> (pe/pesection-raw-ptr sec) 0)
+                  (fx> (pe/pesection-raw-size sec) 0)
+                  (not (fx= (fxand (pe/pesection-characteristics sec) 32) 0)))
+             (has-code-sec? secs (fx+ i 1))))))
+
+;; True for a complete AMD64 COFF object (machine 0x8664) with code, `main`, and exact string table end.
+(def- amd64-coff? ((obj str)) -> bool
+  (match (pe/pe-parse-coff-obj obj)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let* ((h (pe/pefile-coff f)) (secs (pe/pefile-sections f))
+            (syms (pe/pecoffheader-symtab-ptr h)) (nsyms (pe/pecoffheader-num-syms h))
+            (strs (fx+ syms (fx* nsyms 18))))
+       (and (fx= (pe/pecoffheader-machine h) 34404)
+            (fx> syms 0)
+            (fx<= (fx+ strs 4) (len obj))
+            (fx= (fx+ strs (rd-u32 obj strs)) (len obj))
+            (has-code-sec? secs 0)
+            (has-main-sym? (pe/pefile-coff-syms f) 0 (len secs)))))))
+
+;; True for a linked AMD64 PE32+ executable (not a DLL) with a non-zero entry point.
+(def- amd64-exe? ((img str)) -> bool
+  (match (pe/pe-parse img)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (match (pe/pefile-opt f)
+       ((res/None) nil)
+       ((res/Some o)
+        (let ((h (pe/pefile-coff f)))
+          (and (fx= (pe/pecoffheader-machine h) 34404)
+               (fx= (fxand (pe/pecoffheader-characteristics h) 8194) 2)
+               (pe/peoptheader-is-pe32-plus o)
+               (fx> (pe/peoptheader-entry-rva o) 0))))))))
+
+;; Record compilation results and validate each produced Win64 COFF object.
+(def- check-compiled ((st (list i64)) (env Env) (bs (list Build)) (rs (list any))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs))
+           (log (lambda ((suf str)) -> str (sh/read-file-or (file-of env b suf) "")))
+           (st1 (check-run st (cat (label b) " compiles")
+                  (vec (at r 1) (log ".cc.out") (cat (at r 3) (log ".cc.err"))))))
+      (check-compiled
+        (if (build-win b)
+          (let ((obj (sh/read-file-or (file-of env b ".obj") "")))
+            (tally3-check st1 (cat (label b) " is a valid AMD64 COFF object") (amd64-coff? obj)))
+          st1)
+        env (cdr bs) (cdr rs)))))
+
+;; ---- Byte-for-byte comparison and negative control ----
+
+;; First byte offset where a and b differ, or -1 if byte-identical.
+(def- first-diff ((a str) (b str) (i i64)) -> i64
+  (cond
+    ((and (fx>= i (len a)) (fx>= i (len b))) -1)
+    ((or (fx>= i (len a)) (fx>= i (len b)) (not (fx= (byte a i) (byte b i)))) i)
+    (t (first-diff a b (fx+ i 1)))))
+
+;; Render slice [i..n) as printable ASCII with \xx hex escapes for non-printable bytes.
+(def- escape-slice ((text str) (i i64) (n i64)) -> str
+  (if (fx>= i n) ""
+    (let ((c (byte text i)))
+      (cat (if (and (fx>= c 32) (fx< c 127)) (bytes-byte c) (cat "\\" (s/bytes-to-hex (bytes-byte c))))
+           (escape-slice text (fx+ i 1) n)))))
+
+(def- context-around ((text str) (i i64)) -> str
+  (let ((n (len text)))
+    (escape-slice text (if (fx< i 48) 0 (fx- i 48)) (if (fx> (fx+ i 48) n) n (fx+ i 48)))))
+
+;; Strict byte-for-byte match requiring the completion sentinel.
+(def- same-bytes? ((want str) (got str)) -> bool
+  (and (fx= (first-diff want got 0) -1) (s/ends-with got "\ncomplete\n")))
+
+(def- check-same ((want str) (got str)) -> bool !io
+  (let ((i (first-diff want got 0)))
+    (cond
+      ((same-bytes? want got) t)
+      ((fx>= i 0)
+       (print (cat "    first diff at byte " (str i) " (want len=" (str (len want)) ", got len=" (str (len got)) ")"
+                   "\n    want: " (context-around want i)
+                   "\n    got : " (context-around got i)))
+       nil)
+      (t (print "    output missing trailing completion sentinel") nil))))
+
+;; Negative control: tamper with a real fixture output (flip 1 byte, inject CRLF, truncate, empty)
+;; and verify that same-bytes? rejects every tampered variant and pinpoints the exact offset.
+(def- negative-control-ok? ((sample str)) -> bool
+  (let ((n (len sample)))
+    (if (fx<= n 32) nil
+      (let* ((mid (fxshr n 1))
+             (flipped (cat (sub sample 0 mid) (bytes-byte (fxxor (byte sample mid) 1)) (sub sample (fx+ mid 1) n)))
+             (nl-pos (s/index-of sample "\n"))
+             (crlf (if (fx>= nl-pos 0) (cat (sub sample 0 nl-pos) "\r\n" (sub sample (fx+ nl-pos 1) n)) (cat sample "\r\n")))
+             (trunc (sub sample 0 (fx- n 1))))
+        (and (same-bytes? sample sample)
+             (not (same-bytes? sample flipped))
+             (fx= (first-diff sample flipped 0) mid)
+             (not (same-bytes? sample crlf))
+             (not (same-bytes? sample trunc))
+             (not (same-bytes? "" ""))
+             (not (amd64-coff? ""))
+             (not (amd64-coff? "not-a-coff-object")))))))
+
+;; ---- Execution, linking, and Wine cleanup ----
+
+;; Run one compiled binary inside its own fresh scratch working directory so binary files on disk
+;; never collide across runs and never leak outside TMPDIR.
+(def- run-fixture ((env Env) (b Build) (vars (list (pair str (? str)))) (runner (list str))) -> str (!io !fs-ro !exec !try)
+  (let ((exe (file-of env b ".exe"))
+        (wd (file-of env b ".work")))
+    (if (not (sh/file-p exe)) ""
+      (let ((r (run env (cons (cons "ALIEN_POOL_MAX_WORKERS" nil) vars) 180 wd (file-of env b ".run")
+                    (append runner (list exe)))))
+        (if (and (fx= (at r 0) 0) (equal (at r 2) ""))
+          (at r 1)
+          (progn
+            (print (cat "    " (exit-text (at r 0)) " stderr=" (at r 2)))
+            ""))))))
+
+;; Run Linux -O1 reference builds and collect their exact stdout transcripts by fixture name.
+(def- run-references ((st (list i64)) (env Env) (bs (list Build)) (acc (map str str)))
+    -> (pair (list i64) (map str str)) (!io !fs-ro !exec !try)
+  (if (null bs) (cons st acc)
+    (let* ((b (car bs)) (got (run-fixture env b nil nil)) (ok (check-same got got)))
+      (run-references (tally3-check st (cat (label b) " passes all assertions") ok)
+                      env (cdr bs) (if ok (put acc (build-name b) got) acc)))))
+
+;; Run builds and compare every stdout byte against the Linux -O1 reference transcript.
+(def- compare-builds ((st (list i64)) (env Env) (bs (list Build)) (vars (list (pair str (? str))))
+                      (runner (list str)) (wants (map str str))) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (want (get-or wants (build-name b) "")) (got (run-fixture env b vars runner))
+           (ok (and (not (equal want "")) (check-same want got))))
+      (compare-builds (tally3-check st (cat (label b) " matches Linux -O1 byte-for-byte") ok)
+                      env (cdr bs) vars runner wants))))
+
+;; Link every compiled Win64 COFF object into an AMD64 PE32+ console executable.
+(def- link-all ((st (list i64)) (env Env) (bs (list Build)) (tools Tools)) -> (list i64) (!io !fs-ro !exec !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (obj (file-of env b ".obj")) (exe (file-of env b ".exe"))
+           (args (if (null (tools-libs tools))
+                   (list obj exe)
+                   (append (list (cat "/out:" exe) obj) (tools-libs tools)))))
+      (link-all
+        (if (not (sh/file-p obj)) st
+          (let ((st1 (check-run st (cat (label b) " links")
+                       (run env nil 60 "" (file-of env b ".ld") (append (tools-linker tools) args)))))
+            (tally3-check st1 (cat (label b) " is a valid AMD64 PE32+ executable")
+                          (amd64-exe? (sh/read-file-or exe "")))))
+        env (cdr bs) tools))))
+
+;; Wine environment variables for a run.
+(def- wine-vars ((env Env)) -> (list (pair str (? str))) (!fs-ro !exec)
+  (list (cons "WINEPREFIX" (if (equal (env-prefix env) "")
+                             (sh/path-join (sh/cwd) (sh/getenv-or "WINEPREFIX" ""))
+                             (env-prefix env)))
+        (cons "WINEDEBUG" "-all")
+        (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")))
+
+;; Stop the private Wine server (`wineserver -k` followed by `wineserver -w`) before scratch dir removal.
+(def- stop-private-wine ((tools Tools) (prefix str)) -> str (!fs-ro !exec !try)
+  (if (or (equal prefix "") (not (sh/dir-p prefix))) ""
+    (let* ((srv (tools-server tools))
+           (vars (list (cons "WINEPREFIX" prefix) (cons "WINEDEBUG" "-all")))
+           (rk (sh/exec-env vars (list "timeout" "-k" "5" "20" srv "-k") ""))
+           (rw (sh/exec-env vars (list "timeout" "-k" "5" "20" srv "-w") ""))
+           (k (at rk 0)) (w (at rw 0)))
+      (if (and (or (fx= k 0) (fx= k 1)) (fx= w 0))
+        ""
+        (cat "wineserver cleanup failed: -k rc=" (str k) ", -w rc=" (str w))))))
+
+;; Run the full parity suite inside env.
+(def- run-suite ((env Env) (tools Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs))
+         (l1 (builds names "-O1" nil)) (l2 (builds names "-O2" nil))
+         (w1 (builds names "-O1" t)) (w2 (builds names "-O2" t))
+         (wins (append w1 w2))
+         (all (append w2 l2 w1 l1))
+         (st0 (check-compiled (list 0 0 0) env all (sh/run-parallel (max-compilers) (compile-jobs env all))))
+         (ref (run-references st0 env l1 (map)))
+         (wants (cdr ref))
+         (sample (get-or wants (car names) ""))
+         (st1 (tally3-check (car ref) "negative control: tampered, CRLF, and truncated outputs fail"
+                            (negative-control-ok? sample)))
+         (st2 (compare-builds st1 env l2 nil nil wants))
+         (no-linker (tools-no-linker tools))
+         (no-runner (tools-no-runner tools)))
+    (if (not (equal no-linker ""))
+      (tally3-skip-reason st2 "linking and running Win64 parity binaries" (cat no-linker " not found"))
+      (let ((st3 (link-all st2 env wins tools)))
+        (if (not (equal no-runner ""))
+          (tally3-skip-reason st3 "running Win64 parity binaries under Wine" (cat no-runner " not found"))
+          (let* ((vars (wine-vars env))
+                 (st4 (compare-builds st3 env wins vars (list (tools-runner tools)) wants)))
+            (if (equal (env-prefix env) "")
+              st4
+              (let ((why (stop-private-wine tools (env-prefix env))))
+                (if (equal why "") nil (print (cat "    " why)))
+                (tally3-check st4 "private wineserver -k/-w cleanup succeeded" (equal why ""))))))))))
+
+;; True when skips are forbidden: explicit --no-skip always forbids skips; ALIEN_NO_SKIP forbids skips
+;; outside hosted no-tool Linux CI (`CI=true` when neither linker nor runner is present).
+(def- strict-no-skip? ((cli-strict bool) (tools Tools)) -> bool (!io !exec)
+  (or cli-strict
+      (and (no-skip-mode-p)
+           (not (and (equal (sh/getenv-or "CI" "") "true")
+                     (not (equal (tools-no-linker tools) ""))
+                     (not (equal (tools-no-runner tools) "")))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (cli-strict (equal args (list "--no-skip")))
+         (bad (append (bad-tools (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WIN64_LINK" "LLD_LINK" "WINESERVER"))
+                      (bad-libs (given-libs))))
+         (tools (find-tools))
+         (missing (if (equal (tools-no-linker tools) "") (tools-no-runner tools) (tools-no-linker tools))))
+    (cond
+      ((not (or (null args) cli-strict))
+       (print-err "usage: win64_git_archive_compress_parity_test.aln [--no-skip]")
+       2)
+      ((pairp bad)
+       (print-err (cat "[FAIL] win64_git_archive_compress_parity: " (string-join bad "; ")))
+       1)
+      ((and (strict-no-skip? cli-strict tools) (not (equal missing "")))
+       (print-err (cat "[FAIL] win64_git_archive_compress_parity: " missing " not found (--no-skip)"))
+       1)
+      (t
+       (sh/with-temp-dir "alien-win64-gitarch"
+         (lambda ((tmp str)) -> i64
+           (let* ((dir (sh/path-join (sh/cwd) tmp))
+                  (ready (and (equal (tools-no-linker tools) "") (equal (tools-no-runner tools) "")))
+                  (prefix (if (and ready (equal (sh/getenv-or "WINEPREFIX" "") "")) (cat dir "/wine") ""))
+                  (_ (if (equal prefix "") nil (sh/mkdir-p prefix)))
+                  (env (make-env dir prefix (fx+ (sys-wall-seconds) (budget))))
+                  (st (unwind-protect
+                        (run-suite env tools)
+                        (if (equal prefix "") nil (stop-private-wine tools prefix))))
+                  (pass (nth 0 st)) (fail (nth 1 st)) (skip (nth 2 st))
+                  (status (cond ((fx> fail 0) "FAILED") ((fx> skip 0) "PASSED-WITH-SKIPS") (t "PASSED"))))
+             (print (cat "=== win64_git_archive_compress_parity_test: PASS=" (str pass)
+                         " FAIL=" (str fail) " SKIP=" (str skip) " " status " ==="))
+             (if (fx> fail 0) 1 0))))))))
