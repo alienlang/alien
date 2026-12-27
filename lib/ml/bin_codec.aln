@@ -267,6 +267,13 @@
     (cons (unpack-u32-le-raw buf off)
           (unpack-u32-le-raw buf (fx+ off 4))))
 
+  ;; The vector packers mirror unpack-f32-vec-le's sum guard: a NaN lane always
+  ;; propagates through the total, and +Inf with -Inf (or finite partials that
+  ;; overflow to opposite infinities) also makes it NaN. The bulk copy therefore
+  ;; runs only when no lane needs NaN canonicalization, while every doubtful
+  ;; total takes the scalar loop. The guard reads values only; the copy itself
+  ;; moves stored bytes, so -0.0, subnormals, and a lone infinity keep their bits.
+
   ;; Packs elements [i, n) of f32-vec fv into affine u8-vec out in little-endian order.
   (def- pack-f32-loop ((fv f32-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
     (if (fx>= i n)
@@ -274,11 +281,28 @@
       (let (((out1 !u8-vec) (put-u32-le out (fxshl i 2) (f32-rounded-to-bits (f32-vec-ref fv i)))))
         (pack-f32-loop fv out1 (fx+ i 1) n))))
 
-  ;; Packs an f32-vec into a little-endian u8-vec of length 4 * len.
-  (def pack-f32-vec-le ((fv f32-vec)) -> u8-vec
-    (let* ((n (f32-vec-len fv))
-           ((out !u8-vec) (u8-vec-make (fxshl n 2) 0)))
+  ;; Scalar pack that canonicalizes every NaN to 0x7fc00000; also serves short vectors.
+  (def- pack-f32-scalar ((fv f32-vec) (n i64)) -> u8-vec
+    (let (((out !u8-vec) (u8-vec-make (fxshl n 2) 0)))
       (pack-f32-loop fv out 0 n)))
+
+  ;; Copies lanes [i, n) as stored bytes, 4096 lanes (16 KiB) at a time so no chunk nears the string cap.
+  (def- pack-f32-bulk-loop ((fv f32-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((k (if (fx< (fx- n i) 4096) (fx- n i) 4096))
+             ((out1 !u8-vec) (u8-vec-copy-str out (fxshl i 2) (bytes-from-tvec fv i k))))
+        (pack-f32-bulk-loop fv out1 (fx+ i k) n))))
+
+  ;; Packs an f32-vec into 4 * len little-endian bytes, bulk-copying long NaN-free vectors.
+  (def pack-f32-vec-le ((fv f32-vec)) -> u8-vec
+    (let ((n (f32-vec-len fv)))
+      (if (fx> n 16)
+        (let ((s (f32-vec-sum fv)))
+          (if (f64= s s)
+            (pack-f32-bulk-loop fv (u8-vec-make (fxshl n 2) 0) 0 n)
+            (pack-f32-scalar fv n)))
+        (pack-f32-scalar fv n))))
 
   ;; Unpacks elements [i, n) from little-endian u8-vec buf into affine f32-vec out.
   (def- unpack-f32-loop ((buf u8-vec) (out !f32-vec) (i i64) (n i64)) -> !f32-vec
@@ -316,11 +340,29 @@
       (let (((out1 !u8-vec) (put-f64-le out (fxshl i 3) (f64-vec-ref fv i))))
         (pack-f64-loop fv out1 (fx+ i 1) n))))
 
-  ;; Packs an f64-vec into a little-endian u8-vec of length 8 * len.
-  (def pack-f64-vec-le ((fv f64-vec)) -> u8-vec
-    (let* ((n (f64-vec-len fv))
-           ((out !u8-vec) (u8-vec-make (fxshl n 3) 0)))
+  ;; Scalar pack that canonicalizes every NaN to 0x7ff8000000000000; also serves short vectors.
+  (def- pack-f64-scalar ((fv f64-vec) (n i64)) -> u8-vec
+    (let (((out !u8-vec) (u8-vec-make (fxshl n 3) 0)))
       (pack-f64-loop fv out 0 n)))
+
+  ;; Copies lanes [i, n) as stored bytes, 2048 lanes (16 KiB) at a time so no chunk nears the string cap.
+  (def- pack-f64-bulk-loop ((fv f64-vec) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((k (if (fx< (fx- n i) 2048) (fx- n i) 2048))
+             ((out1 !u8-vec) (u8-vec-copy-str out (fxshl i 3) (bytes-from-tvec fv i k))))
+        (pack-f64-bulk-loop fv out1 (fx+ i k) n))))
+
+  ;; Packs an f64-vec into 8 * len little-endian bytes, bulk-copying long NaN-free vectors.
+  ;; The threshold sits above unpack's because the scalar loop already stores a word per lane.
+  (def pack-f64-vec-le ((fv f64-vec)) -> u8-vec
+    (let ((n (f64-vec-len fv)))
+      (if (fx>= n 32)
+        (let ((s (f64-vec-sum fv)))
+          (if (f64= s s)
+            (pack-f64-bulk-loop fv (u8-vec-make (fxshl n 3) 0) 0 n)
+            (pack-f64-scalar fv n)))
+        (pack-f64-scalar fv n))))
 
   ;; Unpacks elements [i, n) from little-endian u8-vec buf directly into affine f64-vec out (zero list alloc).
   ;; @opt-hot
