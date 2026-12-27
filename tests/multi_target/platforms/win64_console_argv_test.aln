@@ -6,14 +6,16 @@
 ;;; test and the runtime. That launcher passes a raw command line and an exact environment block, and it
 ;;; reports the full exit code.
 ;;;
-;;; Children always compile, and the Linux half always runs. The Windows half needs Wine and a linker, and says
+;;; Children and tools always compile and link when a linker is available. The Linux half always runs.
+;;; The Windows half needs Wine and a linker, and says
 ;;; [SKIP] without them, or fails the run when skips are forbidden (see skips-forbidden-p). Runtime bugs this suite
 ;;; found are checked the way they should behave first: a fix turns the check into an ordinary pass, while the exact
 ;;; broken answer reports [KNOWN] with the reproduction, and anything else fails.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_console_argv_test.aln [--no-skip]
 ;;; Env: ALIEN_REPO (checkout, default the working directory), ALIEN_WINE (wine executable),
 ;;; ALIEN_LLD_LINK and ALIEN_WIN_LIBS (lld-link and its import libraries; the mingw linker is the fallback),
-;;; ALIEN_NO_SKIP=1 or CI=1 (a skipped check fails the run, as --no-skip does).
+;;; ALIEN_REQUIRE_WINE=1 (require Wine coverage even on hosted CI),
+;;; ALIEN_NO_SKIP=1 or CI=1 (a skipped check fails the run, as --no-skip does). Hosted CI without Wine can skip.
 
 (import sh :as sh)
 (import str :as s)
@@ -45,22 +47,20 @@
   (print (cat "  [SKIP] " label ": " why))
   (list 0 0 1 0))
 
-;; True when a skipped check fails the run. flag is --no-skip, and strict says that --no-skip, ALIEN_NO_SKIP or
-;; CI=1 asked for it. Hosted Linux CI sets CI=true and gives ALIEN_NO_SKIP=1 to every suite, but has neither Wine nor
-;; a usable linker. There only the flag counts, while one tool without the other is still a mistake.
-(def- skips-forbidden-p ((flag bool) (strict bool) (ci str) (wine bool) (linker bool)) -> bool
-  (or flag (and strict (or (not (equal ci "true")) wine linker))))
+;; An explicit Wine requirement or --no-skip takes precedence over the hosted CI exception.
+(def- skips-forbidden-p ((required bool) (strict bool) (ci str) (wine bool)) -> bool
+  (or required (and strict (or (not (equal ci "true")) wine))))
 
 ;; Every case of that rule which differs from its neighbour, since no single host can show them all.
 (def- skip-rule () -> (list i64) !io
-  (chk "skips are forbidden by --no-skip always, and by ALIEN_NO_SKIP except on hosted CI with neither tool"
-    (and (not (skips-forbidden-p nil t "true" nil nil))
-         (skips-forbidden-p nil t "true" t nil)
-         (skips-forbidden-p nil t "true" nil t)
-         (skips-forbidden-p nil t "" nil nil)
-         (skips-forbidden-p nil t "1" nil nil)
-         (skips-forbidden-p t t "true" nil nil)
-         (not (skips-forbidden-p nil nil "" t nil)))
+  (chk "an explicit Wine requirement overrides the hosted CI exception for ALIEN_NO_SKIP"
+    (and (not (skips-forbidden-p nil t "true" nil))
+         (skips-forbidden-p nil t "true" t)
+         (skips-forbidden-p nil t "" nil)
+         (skips-forbidden-p nil t "1" nil)
+         (skips-forbidden-p t nil "true" nil)
+         (skips-forbidden-p t t "true" nil)
+         (not (skips-forbidden-p nil nil "" t)))
     "wrong answer"))
 
 ;; First bytes of a diagnostic, with its length when it was cut.
@@ -194,10 +194,10 @@
              "")))
     (if (fx= (at r 0) 0) exe (error (cat "cannot link " exe ": " (at r 1) (at r 2))))))
 
-;; Build and link one stock Windows tool.
-(def- build-tool ((rig Rig) (name str) (src str)) -> str !exec
-  (link-one rig (build-one rig (fixture rig src) "stock" "-O2" t (cat (rig-tmp rig) "/" name ".obj"))
-            (cat (rig-dir rig) "/" name ".exe")))
+;; Build one Windows tool and link it when a linker is available.
+(def- build-tool ((rig Rig) (name str) (src str) (runtime str)) -> str !exec
+  (let ((obj (build-one rig (fixture rig src) runtime "-O2" t (cat (rig-tmp rig) "/" name ".obj"))))
+    (if (equal (rig-link-kind rig) "") obj (link-one rig obj (cat (rig-dir rig) "/" name ".exe")))))
 
 ;; File stem of one variant, such as stockO1.
 (def- stem ((runtime str) (opt str)) -> str (cat runtime (sub opt 1 (len opt))))
@@ -699,33 +699,20 @@
 ;; lib/sh in an ACR program on Windows. It has to compile, because sys-exec and sys-readlink work there. The two
 ;; sys-exec checks explain the lookup: children do start, but Windows has no /usr/bin/env, and lib/sh takes that
 ;; status of 127 for an unset variable. Drive T: matters, because Wine would find the host's own env through Z:.
-;; gap is why Windows programs cannot run here, or "".
-(def- win-acr-sh ((rig Rig) (gap str)) -> (list i64) (!io !fs-ro !fs !exec)
-  (let* ((obj (cat (rig-tmp rig) "/sh-acr.obj"))
-         (r (sh/exec-cmd (list "timeout" "600" (cat (rig-repo rig) "/build/alien") "--acr"
-                               "--lib-dir" (cat (rig-repo rig) "/lib") "-O2" "--target" "win64"
-                               "--file" (fixture rig "win64_console_sh") "--out-obj" obj)
-                         ""))
-         (built (chk "windows ACR compiles a program that imports lib/sh" (fx= (at r 0) 0) (saw r))))
-    (cond
-      ((not (fx= (at r 0) 0)) built)
-      ((not (equal gap "")) (add-res built (skp "windows ACR lib/sh under Wine" gap)))
-      (t
-       (link-one rig obj (cat (rig-dir rig) "/sh-acr.exe"))
-       (let* ((x (launch rig "sh-acr.exe" "p.exe exec C:\\windows\\system32\\cmd.exe /c \"echo hi\"" nil "file" nil))
-              (n (launch rig "sh-acr.exe" "p.exe exec /usr/bin/env -0" nil "file" nil))
-              (e (launch rig "sh-acr.exe" "p.exe env" (env-block) "file" nil))
-              (grade (grade-sh-env e)))
-         (->> built
-           (add-res (chk "windows ACR sys-exec returns what a nested child printed"
-                      (and (fx= (at x 0) 0) (equal (at x 1) "(0 \"hi\\r\\n\" \"\")\n") (equal (at x 2) "")) (saw x)))
-           (add-res (chk "windows ACR sys-exec gives 127 for /usr/bin/env, which Windows does not have"
-                      (and (fx= (at n 0) 0) (equal (at n 2) "")
-                           (equal (at n 1) "(127 \"\" \"sys-exec: cannot execute '/usr/bin/env'\\n\")\n"))
-                      (saw n)))
-           (add-res (chk-known "windows ACR lib/sh getenv reads the environment" (eq grade 'right) (eq grade 'lost)
-                      "runtime and lib: sh/getenv execs /usr/bin/env -0 and then printenv, Windows has neither, and lib/sh reads the 127 as an unset variable. Every name is nil and sh/getenv-or answers its fallback without an error. A runtime builtin over GetEnvironmentVariableW that ACR accepts too is the fix"
-                      (saw e)))))))))
+(def- win-acr-sh ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((x (launch rig "sh-acr.exe" "p.exe exec C:\\windows\\system32\\cmd.exe /c \"echo hi\"" nil "file" nil))
+         (n (launch rig "sh-acr.exe" "p.exe exec /usr/bin/env -0" nil "file" nil))
+         (e (launch rig "sh-acr.exe" "p.exe env" (env-block) "file" nil))
+         (grade (grade-sh-env e)))
+    (->> (chk "windows ACR sys-exec returns what a nested child printed"
+           (and (fx= (at x 0) 0) (equal (at x 1) "(0 \"hi\\r\\n\" \"\")\n") (equal (at x 2) "")) (saw x))
+      (add-res (chk "windows ACR sys-exec gives 127 for /usr/bin/env, which Windows does not have"
+                 (and (fx= (at n 0) 0) (equal (at n 2) "")
+                      (equal (at n 1) "(127 \"\" \"sys-exec: cannot execute '/usr/bin/env'\\n\")\n"))
+                 (saw n)))
+      (add-res (chk-known "windows ACR lib/sh getenv reads the environment" (eq grade 'right) (eq grade 'lost)
+                 "runtime and lib: sh/getenv execs /usr/bin/env -0 and then printenv, Windows has neither, and lib/sh reads the 127 as an unset variable. Every name is nil and sh/getenv-or answers its fallback without an error. A runtime builtin over GetEnvironmentVariableW that ACR accepts too is the fix"
+                 (saw e))))))
 
 ;;; A real console -------------------------------------------------------------------------------------
 
@@ -796,15 +783,12 @@
       ((and (not (equal ld "")) (pairp libs)) (list "mingw" ld libs ""))
       (t (list "" "" nil "")))))
 
-;; Link the Windows tools, boot a private Wine prefix with drive T: and share \\srv\share, and run every
+;; Boot a private Wine prefix with drive T: and share \\srv\share, and run every
 ;; Windows check. Whatever happens after the first Wine process starts, its server is stopped.
 (def- win-half ((rig Rig) (baseline str)) -> (list i64) (!io !fs-ro !fs !exec !try)
   (let* ((dir (rig-dir rig))
          (dos (cat (cdr (car (rig-env rig))) "/dosdevices"))
          (server (cat (sh/dirname (or (sh/realpath (rig-wine rig)) (rig-wine rig))) "/wineserver")))
-    (build-tool rig "launcher" "win64_console_launcher")
-    (build-tool rig "probe" "win64_console_probe")
-    (build-tool rig "sh" "win64_console_sh")
     (sh/mkdir-p (cat dir "/sub/deep"))
     (sh/mkdir-p (cdr (car (rig-env rig))))
     (unwind-protect
@@ -818,7 +802,7 @@
             (add-res (win-variant rig baseline (variants) (list 0 0 0 0)))
             (add-res (win-env rig))
             (add-res (win-sh rig))
-            (add-res (win-acr-sh rig ""))
+            (add-res (win-acr-sh rig))
             (add-res (win-console rig)))))
       (sh/exec-in-dir dir (rig-env rig) (list server "-k") ""))))
 
@@ -837,13 +821,21 @@
                   (add-res (linux-sh rig "stock"))
                   (add-res (linux-sh rig "acr"))))
          (_w (build-variants rig "child" child t (variants)))
+         (_launcher (build-tool rig "launcher" "win64_console_launcher" "stock"))
+         (_probe (build-tool rig "probe" "win64_console_probe" "stock"))
+         (_sh (build-tool rig "sh" "win64_console_sh" "stock"))
+         (_sh-acr (build-tool rig "sh-acr" "win64_console_sh" "acr"))
          (built (chk "windows stock and ACR children compile at -O1 and -O2" t ""))
+         (tools (chk (if (equal (rig-link-kind rig) "")
+                       "windows launcher, probe and lib/sh compile"
+                       "windows launcher, probe and lib/sh compile and link") t ""))
          (gap (win-gap rig)))
     (add-res linux
-      (add-res built
+      (add-res (add-res built tools)
         (if (equal gap "")
           (win-half rig baseline)
-          (add-res (win-acr-sh rig gap) (skp "windows console, argv and environment under Wine" gap)))))))
+          (add-res (skp "windows ACR lib/sh under Wine" gap)
+                   (skp "windows console, argv and environment under Wine" gap)))))))
 
 ;; Entry point: one private scratch directory and one private Wine prefix.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
@@ -857,13 +849,15 @@
                               (list (cons "WINEPREFIX" (cat tmp "/prefix")) (cons "WINEDEBUG" "-all"))
                               (nth 0 linker) (nth 1 linker) (nth 2 linker) (nth 3 linker)))
                (tot (run-all rig))
+               (required (or (equal (sh/getenv "ALIEN_REQUIRE_WINE") "1")
+                             (not (null (member "--no-skip" (sys-argv))))))
                (refused (and (fx> (nth 2 tot) 0)
-                             (skips-forbidden-p (not (null (member "--no-skip" (sys-argv)))) (no-skip-mode-p) (sh/getenv-or "CI" "")
-                                                (sh/exec-p wine) (not (equal (nth 0 linker) "")))))
+                             (skips-forbidden-p required (no-skip-mode-p) (sh/getenv-or "CI" "")
+                                                (sh/exec-p wine))))
                (bad (or refused (fx> (nth 1 tot) 0))))
           (print (cat "=== SUMMARY: PASS=" (str (nth 0 tot)) " FAIL=" (str (nth 1 tot))
                       " SKIP=" (str (nth 2 tot)) " KNOWN=" (str (nth 3 tot)) " ==="))
-          (if refused (print "[FAIL] --no-skip, ALIEN_NO_SKIP or CI forbids skipping the checks above") nil)
+          (if refused (print "[FAIL] --no-skip, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP or CI forbids skipping the checks above") nil)
           (print (cat (cond (bad "FAILED")
                             ((fx> (nth 2 tot) 0) "PASSED-WITH-SKIPS")
                             (t "PASSED"))

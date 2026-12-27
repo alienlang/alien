@@ -201,6 +201,7 @@
     (note bad was "unlinked open file: positional, sequential and append I/O, stat, truncate and flush")))
 
 ;; Positional I/O leaves the shared offset alone; sizes, truncation, flushes, and stale descriptors.
+;; The parity driver stages fd in the link directory with mode 0644. The native Windows runner lets fd-open create it.
 (def- check-fd ((bad int) (d str)) -> bool (!io !fs !ffi !try !dyn)
   (let* ((p (cat d "/fd")) (fd (fd-open p 6 420)))
     (same bad "fd-write-append" (fd-write-append fd "0123456789") 10)
@@ -387,7 +388,7 @@
          (group bad "rename" (lambda () (check-rename bad d)))
          (group bad "dots" (lambda () (check-dots bad d)))
          (group bad "unlinked" (lambda () (check-unlinked bad d)))
-         (group bad "descriptors" (lambda () (check-fd bad d)))
+         (group bad "descriptors" (lambda () (check-fd bad (nth 2 av))))
          (group bad "long paths" (lambda () (check-long bad d)))
          (group bad "clock" (lambda () (check-clock bad d)))
          (group bad "links" (lambda () (check-links bad (nth 2 av))))

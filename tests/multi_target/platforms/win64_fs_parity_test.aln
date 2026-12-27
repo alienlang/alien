@@ -25,10 +25,13 @@
   (if (equal run "") "ln -s nowhere dang && ln -s real/in deep && ln -s foo./bar dot && ln -s real dlink && ln -s real jlink && ln -s real/keep flink && ln real/keep hard"
     (cat (sh-single-quote run) " cmd /c 'mklink dang nowhere && mklink /D deep real\\in && mklink /D dot foo.\\bar && mklink /D dlink real && mklink /J jlink real && mklink flink real\\keep && mklink /H hard real\\keep' >/dev/null")))
 
-;; Run shell-quoted command `cmd` on a fresh directory; returns its output when it passes, else nil.
+;; Run shell-quoted command `cmd` on a fresh directory with known metadata for the symlink target.
 (def- run-files ((cmd str) (run str) (dir str) (tag str)) -> (? str) (!io !exec)
   (let* ((d (cat dir "/" tag))
-         (r (exec-sh (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d) " && mkdir -p data links/real/in && printf keep >links/real/keep && echo r >links/ro1 && echo r >links/ro2 && chmod 444 links/ro1 links/ro2 && "
+         (r (exec-sh (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d)
+                       " && mkdir -p data links/real/in && chmod g-s links/real && chmod 0755 links/real"
+                       " && touch links/fd && chmod 0644 links/fd"
+                       " && printf keep >links/real/keep && echo r >links/ro1 && echo r >links/ro2 && chmod 444 links/ro1 links/ro2 && "
                        "(cd links && " (mk-links run) ") && " cmd " -- files data links")))
          (out (s/replace-all (nth 1 r) "\r" "")))
     (if (and (fx= (nth 0 r) 0) (s/ends-with out "PASS win64_fs_parity: files\n")) out

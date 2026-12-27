@@ -152,7 +152,8 @@ wine actors.exe
   - `-g`, `--check-contracts` and a `--caps` list other than `all` give one shared error naming all three.
   - `--lib`, `--hidden`, `--freestanding`, `--otel` and the other object shapes give `--acr on x86-64-pc-windows-msvc supports --file, --out-obj, --link-exe, --gc-size, --strict-types, --fp-contract and -O2`.
 - **Debug information is DWARF, not PDB.** A stock `-g` object carries eight `.debug_*` sections, so LLVM tools can read it and the Visual Studio debugger cannot use it as native symbols. `-g` with `--link-exe` is an error that points at `lld-link /debug:dwarf`. See [Debug Info](debug-info.md).
-- **Typed Alien-S doesn't target Windows.** `--alien-s` is rejected for this target, as are `--hidden` and `--function-sections`.
+- **Typed Alien-S.** `--alien-s --target win64 --out-obj` compiles freestanding Typed Alien-S leaves to AMD64 COFF. The compiler refuses hosted programs with `--alien-s`.
+- **Unsupported object flags.** The Windows target rejects `--hidden` and `--function-sections`.
 
 ## What Works
 
