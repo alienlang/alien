@@ -7,6 +7,38 @@ Embeddable C11, Apple (iOS/macOS), Android 15, and zero-import Web/Wasm32 SDK fo
 - **Decode-only (`AMM_PROFILE=0`, default):** PNG, WebP (lossless, VP8 lossy, animated), JPEG, GIF, BMP decoding plus unified EXIF orientation and lossless D4 auto-orient. Zero transitive dependency on encoders or camera-pipeline modules.
 - **Full (`AMM_PROFILE=1`):** Adds PNG, WebP lossless, WebP VP8 lossy, and Baseline JPEG encoding, NV21 camera grading, header-only container probing (`amm_probe`), stored-orientation region decoding (`amm_decode_region`, supporting PNG and single-scan `SOF0`/`SOF1` JPEG), aspect-preserving thumbnail decoding (`amm_decode_thumbnail`), and ICC/EXIF/XMP metadata extraction (`amm_extract_meta`).
 
+## Phone photo thumbnails
+
+With default limits, baseline JPEG gives 256 px and 512 px thumbnails in the
+12 MP and 48 MP tests for 4:2:0 with EXIF orientation, grouped 4:4:4
+(`1x2, 1x2, 1x2`), and grouped 4:2:2 (`2x2, 1x2, 1x2`). Ordinary baseline
+4:4:4 (`1x1, 1x1, 1x1`) works in the 12 MP control. Baseline 4:2:2 with
+`2x1, 1x1, 1x1` factors can also use scaled decoding. At phone sizes,
+progressive JPEG, PNG, and lossy and lossless WebP can exceed the 16 MiB
+working-memory budget. PNG also exceeds the 536,870,912-unit work budget in
+these tests, including screenshots with small compressed files. HEIC is
+unsupported.
+
+The SDK reports `AMM_ERR_LIMIT_EXCEEDED` for all 24 rejections out of 38
+requests. Support for more layouts and row-wise or reduced-size decoding is in
+progress under the same budgets. For now, try a full decode and resize the
+pixels.
+
+- **C11 and Swift** use native full-decode defaults of 16,777,216 pixels and
+  64 MiB. The 12 MP progressive JPEG fixture requires a higher `max_bytes`
+  (80,000,000 works). For 48 MP, raise both `max_pixels` and `max_bytes` in
+  `AmmLimits` when calling C11 `amm_decode` or Swift `AlienMedia.decode`.
+  A full WebP decode is capped at 33,554,432 pixels whatever limits you pass.
+  Use a platform decoder for 48 MP WebP.
+- **Web** needs higher decode limits and a larger constructor `outCap` for a
+  12 MP image. The default 16 MiB output buffer stays fixed through
+  `decode()`. Use tight exchange buffers as in the
+  [tested example](../../docs/media.md#full-decode-in-the-web-sdk). Use a native
+  or platform decoder for 48 MP full rasters and for PNGs that hit the Wasm
+  module's 256 MiB linear-memory limit.
+- **Kotlin** uses native defaults and its decode API has no limits argument.
+  Use a platform decoder for files that exceed those limits or a codec ceiling.
+
 ## Swift, Kotlin & Web/TypeScript SDK Wrappers
 
 - **Apple Swift (`ext/media_mobile/ios/Sources/AlienMedia/AlienMedia.swift`):**
@@ -28,7 +60,7 @@ Embeddable C11, Apple (iOS/macOS), Android 15, and zero-import Web/Wasm32 SDK fo
 - `0` (`AMM_OK`): Success.
 - `1` (`AMM_ERR_INVALID_ARG`): Invalid pointer, span, struct size, scalar, or overlapping buffer.
 - `2` (`AMM_ERR_UNSUPPORTED_FORMAT`): Unknown or unsupported container format.
-- `3` (`AMM_ERR_LIMIT_EXCEEDED`): Dimension, pixel, byte, frame, input, or output limit exceeded.
+- `3` (`AMM_ERR_LIMIT_EXCEEDED`): Dimension, pixel, byte, frame, input, output, working-memory, or work limit exceeded.
 - `4` (`AMM_ERR_CORRUPT_INPUT`): Malformed container, EXIF, or codec bitstream.
 - `5` (`AMM_ERR_OOM`): Output allocation failure.
 - `6` (`AMM_ERR_ENCODE_FAILED`): Encoder failure.
@@ -77,5 +109,5 @@ Other targets:
 - **Apple XCFramework (3 arm64 slices):** `./ext/media_mobile/ios/build_xcframework.aln` (decode-only) or `./ext/media_mobile/ios/build_xcframework.aln full` (`AMM_PROFILE=1`; prints `[SKIP]` off macOS or without Xcode).
 - **Android 15 (16 KiB-aligned JNI `.so`):** `./ext/media_mobile/android/build_aar.aln` (decode-only) or `./ext/media_mobile/android/build_aar.aln full` (`AMM_PROFILE=1`; prints `[SKIP]` without Android NDK).
 - **Web / Wasm32 (zero-import):** `./ext/media_mobile/web/build_web.aln <out_dir>` and `./tests/media/web_sdk_suite.aln <out_dir>`.
-  - **Build flag note (`--wasm-strip --wasm-compact`):** Release Wasm32 artifacts use `--wasm-strip --wasm-compact` (192 KiB Wasm shadow stack, verified on Node + Bun via `tests/media/web_sdk_suite.aln` and 1080p VP8/JPEG/PNG/WebP-LL decode & encode stress after eliminating macro-unrolled VP8 stack frames; `--wasm-no-eh` is omitted because `xa-try` traps require Wasm EH). Measured sizes reported by `build_web.aln` are `433,178 B` raw / `183,203 B` `gzip -9n` for decode-only and `809,864 B` raw / `337,942 B` `gzip -9n` for full.
+  - **Build flags (`--wasm-strip --wasm-compact`):** Release modules use a 192 KiB Wasm shadow stack, exercised by the SDK suite with 1080p VP8, JPEG, PNG, and WebP lossless encode and decode cases. Recoverable `xa-try` traps require Wasm EH. `build_web.aln` prints raw and `gzip -9n` sizes for both profiles.
   - **Live Wasm linear-memory OOB contract:** Static invalid spans (`ptr == 0`, `len <= 0`, `ptr + len > 2^32 - 1`, overlapping buffers) return `-1` (`-AMM_ERR_INVALID_ARG`). Spans that pass static range checks but exceed live `memory.size` fail closed via `rt_ffi_ptr_add_raw` -> `export-c` `0` recoverable trap sentinel BEFORE any read or write occurs (because `wasm32-web` forbids `!try` and exposes no user-level `memory.size` builtin), and `AlienMediaWasm` poisons and discards the instance on any `0` sentinel.
