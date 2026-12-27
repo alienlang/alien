@@ -231,8 +231,8 @@
     (let ((sz (elf/elfshdr-size sh))) (if (fixnump sz) sz -1)))
 
   ;; Decode entries i..cnt of relocation section rsh onto acc, valuing each symbol by its st_value in the
-  ;; symbol table section ssh. SHT_REL keeps its addend in the field itself, and there and in ELF32 a
-  ;; negative addend looks like a large unsigned one, so those sums wrap once. Type 0 is R_*_NONE.
+  ;; symbol table section ssh. SHT_RELA addends are signed. SHT_REL keeps its addend in the field itself,
+  ;; where a negative one looks like a large unsigned number, so those sums wrap once. Type 0 is R_*_NONE.
   (def- read-debug-relas ((s str) (dl str) (mach i64) (is64 bool) (be bool) (rsh elf/ElfShdr) (ssh elf/ElfShdr)
                           (i i64) (cnt i64) (acc (list DebugRela))) -> (r/Result (list DebugRela) str)
     (if (fx>= i cnt)
@@ -256,9 +256,9 @@
                   (add (cond
                          (rel (word-at dl off (fx= width 8) be))
                          (is64 (w/i64-at s (fx+ o 16) be))
-                         (t (w/u32-at s (fx+ o 8) be))))
+                         (t (w/i32-at s (fx+ o 8) be))))
                   (sum (+ sv add))
-                  (val (if (and (or rel (not is64)) (>= sum lim)) (- sum lim) sum)))
+                  (val (if (and rel (>= sum lim)) (- sum lim) sum)))
              (if (or (< val 0) (>= val lim))
                (r/Err "elf: .debug_line relocation value out of range")
                (read-debug-relas s dl mach is64 be rsh ssh (fx+ i 1) cnt
