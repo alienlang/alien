@@ -160,9 +160,10 @@
       0
       (fx- (byte "22222222211111222222222222222222122222222222222200000000002222222000000000000000000000000002222020000000000000000000000000022222" b) 48)))
 
-  ;; End of the token of class k starting at i: runs for words and whitespace, a single byte otherwise.
+  ;; End of the run of class k (word or whitespace) continuing at i. Callers end other bytes after one
+  ;; byte themselves, so this loop doesn't retest the class on every byte it scans.
   (def- word-end ((s str) (i i64) (n i64) (k i64)) -> i64
-    (if (or (fx= k 2) (fx>= i n) (not (fx= (byte-class (byte s i)) k))) i (word-end s (fx+ i 1) n k)))
+    (if (or (fx>= i n) (not (fx= (byte-class (byte s i)) k))) i (word-end s (fx+ i 1) n k)))
 
   ;; Word tokens of s: runs of word bytes, runs of whitespace and single other bytes; they concatenate back to s.
   (def split-words ((s str)) -> (vec str)
@@ -174,14 +175,15 @@
     (if (fx>= i n)
       (if (fx= cnt 0) (vec) (fill-rev-str (cdr acc) (vec-make cnt (car acc)) (fx- cnt 2)))
       (let* ((k (byte-class (byte s i)))
-             (e (word-end s (fx+ i 1) n k)))
+             (e (if (fx= k 2) (fx+ i 1) (word-end s (fx+ i 1) n k))))
         (split-words-loop s e n (cons (sub s i e) acc) (fx+ cnt 1)))))
 
   ;; Number of word tokens of s[i..n), counted without allocating.
   (def- count-words ((s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n)
       acc
-      (count-words s (word-end s (fx+ i 1) n (byte-class (byte s i))) n (fx+ acc 1))))
+      (let ((k (byte-class (byte s i))))
+        (count-words s (if (fx= k 2) (fx+ i 1) (word-end s (fx+ i 1) n k)) n (fx+ acc 1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Edit scripts and change boxes from marks

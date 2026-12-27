@@ -217,6 +217,15 @@
       (make-parse (parse-tokens p) (parse-refs p) 0 (parse-peak p)
         (fx+ (parse-bytes p) bytes) (fx+ (parse-steps p) 1))))
 
+  ;; Accounts for the literal of the given length that precedes a tag (none when it's empty) and the tag
+  ;; itself, in one record. Parse is rebuilt on every tag, so chaining the two updates would allocate a
+  ;; record that nothing reads.
+  (def- parse-token ((p Parse) (bytes i64)) -> Parse
+    (let ((root (fx= (parse-depth p) 0)))
+      (make-parse (fx+ (parse-tokens p) 1) (parse-refs p) (parse-depth p) (parse-peak p)
+        (if root (fx+ (parse-bytes p) bytes) (parse-bytes p))
+        (if (and root (fx> bytes 0)) (fx+ (parse-steps p) 1) (parse-steps p)))))
+
   ;; Reads literal runs in a flat self-tail-recursive loop, using explicit frames for nested tags.
   (def- parse-loop ((s str) (opts TplOpts) (i i64) (frames (list Frame))
                     (code (list Instr)) (p Parse)) -> (res/Result Template str)
@@ -232,10 +241,9 @@
              (if (fx< stop 0) (syntax-error "unclosed tag" open)
               (let* ((end (if left? (ws-right s i open) open))
                      (code1 (if (fx< i end) (cons (Literal (sub s i end)) code) code))
-                     (p1 (if (fx< i end) (parse-root p (fx- end i)) p))
                      (lo (ws-left s start stop))
                      (hi (ws-right s lo stop))
-                     (p2 (parse-with-tokens p1 (fx+ (parse-tokens p1) 1))))
+                     (p2 (parse-token p (fx- end i))))
                 (cond ((fx= lo hi) (syntax-error "empty tag" open))
                       ((and (not raw?) (fx= (byte s lo) 33))
                        (parse-loop s opts next frames code1 p2))
@@ -260,10 +268,10 @@
              (match (read-path expr 0 0 where)
                ((res/Err e) (values nil e frames code p))
                ((res/Ok path)
-                (let ((q (parse-root p 0)))
-                  (values t ""
-                    (cons (make-frame (if if? "if" name) path (cond (if? 'if) ((fx= sig 94) 'not) (t 'section)) code (vec) nil) frames)
-                    nil (parse-with-peak (parse-with-depth q d) (max d (parse-peak q))))))))))
+                (values t ""
+                  (cons (make-frame (if if? "if" name) path (cond (if? 'if) ((fx= sig 94) 'not) (t 'section)) code (vec) nil) frames)
+                  nil (make-parse (parse-tokens p) (parse-refs p) d (max d (parse-peak p)) (parse-bytes p)
+                        (if (fx= (parse-depth p) 0) (fx+ (parse-steps p) 1) (parse-steps p)))))))))
         ((and (not raw) (fx= sig 47))
          (if (null frames)
            (values nil (tag-err "unexpected block close" where) frames code p)
@@ -287,13 +295,15 @@
          (if (or (null frames) (not (eq (frame-mode (car frames)) 'if)) (frame-else? (car frames)))
            (values nil (tag-err "unexpected else" where) frames code p)
            (let ((f (car frames)))
-             (values t "" (cons (frame-with-else? (frame-with-yes f (code-vec code)) t) (cdr frames)) nil p))))
+             (values t "" (cons (make-frame (frame-name f) (frame-path f) (frame-mode f) (frame-parent f) (code-vec code) t) (cdr frames)) nil p))))
         ((and (not raw) (fx= sig 62))
          (let ((name (trim (sub tag 1 (len tag)))))
            (if (not (ident? name 0 (len name)))
              (values nil (tag-err "invalid partial name" where) frames code p)
              (values t "" frames (cons (Include name) code)
-               (parse-with-refs (parse-root p 0) (cons (make-ref name (null frames)) (parse-refs p)))))))
+               (make-parse (parse-tokens p) (cons (make-ref name (null frames)) (parse-refs p)) (parse-depth p)
+                 (parse-peak p) (parse-bytes p)
+                 (if (fx= (parse-depth p) 0) (fx+ (parse-steps p) 1) (parse-steps p)))))))
         (t (let ((amp (and (not raw) (fx= sig 38))))
              (match (read-emit (if amp (trim (sub tag 1 (len tag))) tag) (or amp raw) where)
                ((res/Err e) (values nil e frames code p))

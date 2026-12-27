@@ -618,12 +618,13 @@
       ;; offsets only to report the limit, and it runs out of memory under a small Wasm32 cap.
       ((or (lines-over a ml) (lines-over b ml)) (res/Err "diff: input exceeds max-lines"))
       ((fx= (fx+ (len a) (len b)) 0) (res/Ok ""))
+      ;; Identical inputs keep the line-limit error above, but neither side needs an offset vector.
+      ((equal a b) (res/Ok ""))
       (t
        (let* ((oa (scan-line-offs a ml))
               (na (i32-vec-ref oa (fx- (i32-vec-len oa) 1))))
          (cond
            ((fx> na ml) (res/Err "diff: input exceeds max-lines"))
-           ((equal a b) (res/Ok ""))
            (t
             (let* ((ob (scan-line-offs b ml))
                    (nb (i32-vec-ref ob (fx- (i32-vec-len ob) 1))))

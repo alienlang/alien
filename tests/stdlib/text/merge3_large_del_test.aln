@@ -1,0 +1,33 @@
+;;; tests/stdlib/text/merge3_large_del_test.aln -- Native-only >64 MiB theirs-deletion cap regression test.
+
+(import text.diff :as df)
+(import text.merge3 :as m3)
+(import result :as r)
+
+;; Appends n copies of byte b into sb.
+(def- push-byte-n ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-byte-n (strbuf-push-byte! sb b) b (fx- n 1))))
+
+;; Appends n copies of string s into sb.
+(def- push-str-n ((sb !strbuf) (s str) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-str-n (strbuf-push-str! sb s) s (fx- n 1))))
+
+;; Verifies >64 MiB deletion by theirs with tight max-output-bytes = (len want) succeeds cleanly and one byte less rejects.
+(def main () -> str
+  (let* ((line1m (strbuf-to-str (strbuf-push-byte! (push-byte-n (strbuf-new 1048576) 97 1048575) 10)))
+         (big-base (strbuf-to-str (strbuf-push-str! (push-str-n (strbuf-new 1048576) line1m 70)
+                                                    "keep-a\nkeep-b\nkeep-c\ntail-old\n")))
+         (big-ours (strbuf-to-str (strbuf-push-str! (push-str-n (strbuf-new 1048576) line1m 70)
+                                                    "keep-a\nkeep-b\nkeep-c\ntail-new-ours\n")))
+         (big-theirs "keep-a\nkeep-b\nkeep-c\ntail-old\n")
+         (want "keep-a\nkeep-b\nkeep-c\ntail-new-ours\n")
+         (d (m3/merge3-default-opts))
+         (exact (m3/mergeopts-with-limits d (df/make-difflimits 10000 10000 (len want) 100000000)))
+         (short (m3/mergeopts-with-limits d (df/make-difflimits 10000 10000 (fx- (len want) 1) 100000000)))
+         (ok1 (match (m3/merge3-with exact big-base big-ours big-theirs)
+                ((r/Ok mm) (and (equal (m3/mergeresult-text mm) want) (fx= (m3/mergeresult-conflicts mm) 0)))
+                ((r/Err _e) nil)))
+         (ok2 (match (m3/merge3-with short big-base big-ours big-theirs)
+                ((r/Ok _m) nil)
+                ((r/Err e) (equal e "merge3: output exceeds max-output-bytes")))))
+    (if (and ok1 ok2) "ALL_TESTS_PASSED" (error "FAIL: merge3_large_del_test"))))
