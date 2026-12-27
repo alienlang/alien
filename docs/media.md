@@ -221,6 +221,9 @@ run it with `alien-run`:
   - **Encode:** Lossless DEFLATE + adaptive Paeth/Sub/Up/Average row filtering (`png/png-encode`).
 - **WebP ([`lib/webp_mods/webp.aln`](../lib/webp_mods/webp.aln), [`lib/webp_mods/webp_vp8_decode.aln`](../lib/webp_mods/webp_vp8_decode.aln), [`lib/webp_mods/webp_vp8_enc.aln`](../lib/webp_mods/webp_vp8_enc.aln), [`lib/webp_mods/webp_encode.aln`](../lib/webp_mods/webp_encode.aln)):**
   - **Decode:** Lossless VP8L (RFC 9649), lossy VP8 keyframes (RFC 6386), animated `ANIM`/`ANMF`/`ALPH` canvas compositing with `O(1)`-stack span blending and fast Huffman/transform paths, and embedded `EXIF` chunk orientation.
+  - **Thumbnails of large still pictures (`media_tile/media-decode-thumbnail`):** a picture whose pixels do not fit the working-memory limit (16 MiB by default), or that has an `ALPH` plane, is decoded row by row into the thumbnail. The pixels equal those of a full decode, EXIF turn and bilinear resize.
+    - Lossy: 64 KiB, about 1.5 KiB per 16 pixels of width, and the thumbnail. The default work limit allows 4 units per pixel and 8 per byte, for example 48 megapixels in 42 MB.
+    - Lossless, and lossless alpha: 4 bytes for each of the last 1,048,456 pixels (a back-reference reaches no further), so about 4.3 MiB, plus the file's own tables: 4 bytes per transform or prefix-group tile, per Huffman table entry, and 512 bytes per prefix group. A file whose tables do not fit fails with `tile: working memory budget exceeded`. At 48 megapixels that takes two tables with 4x4 tiles. Pictures of about 66 megapixels fit the default work limit.
   - **Encode:** Lossless VP8L with palette, predictor/color/subtract-green transforms, LZ77, and color cache
     (`webp_encode/encode`), plus lossy VP8 keyframe encoding (`webp_vp8_enc/webp-encode-vp8`,
     `webp_vp8_enc/webp-encode-vp8-opts`) with `I4x4` (`B_PRED`) 10-mode intra prediction, content-adaptive
@@ -330,16 +333,16 @@ and applies EXIF orientation. Ordinary baseline
 `2x1, 1x1, 1x1` factors can use scaled decoding.
 
 Progressive JPEG exceeds the 16 MiB working-memory budget with its coefficient
-buffers. Lossy and lossless WebP exceed it while preparing full-resolution pixels.
-PNG files that are not interlaced are decoded row by row into the thumbnail, so all
-six PNG fixtures work; an interlaced PNG of this size still needs its full raster.
+buffers. WebP files and PNG files that are not interlaced are decoded row by row into
+the thumbnail, so all four WebP and all six PNG fixtures work; an interlaced PNG of
+this size still needs its full raster.
 On the web, a file larger than the 16 MiB input buffer needs a larger `inCap`.
 HEIC is unsupported.
 
 The [thumbnail test](../tests/media/photo_thumbnail_test.aln) runs all 38 requests at the original
-12 MP and 48 MP sizes. Twenty-six work. All 12 rejections report
-`AMM_ERR_LIMIT_EXCEEDED` with a working-memory diagnostic. Row-wise decoding
-of progressive JPEG and WebP is in progress within the same budgets.
+12 MP and 48 MP sizes. Thirty-four work. The four rejections, all for progressive
+JPEG, report `AMM_ERR_LIMIT_EXCEEDED` with a working-memory diagnostic. Row-wise
+decoding of progressive JPEG is in progress within the same budgets.
 
 For images that hit these limits, try a full decode and resize the decoded pixels.
 

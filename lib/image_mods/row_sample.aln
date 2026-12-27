@@ -1,0 +1,100 @@
+;;; lib/image_mods/row_sample.aln -- Bilinear thumbnails from a stream of rows: keeps the taps of two rows and the output.
+;;; Pixels equal turning the whole image by its EXIF orientation and resizing it with media_resize/ResizeBilinear.
+
+(module row_sample
+  (export RowSample rowsample-cols row-sample-plan row-taps-size row-sample-taps row-sample-out
+          row-need? row-next row-tap-off row-tap-set! row-tap-behind! row-done!)
+
+  (import media_geom :as mg)
+
+  ;; Sampling plan. A line is one output row, or one output column when turn swaps the axes.
+  ;; cols and lines pack, per output position, its two stored columns or rows (20 bits each) and the Q14 weight of the second.
+  ;; flip says that the lines come last to first in the order of the stored rows. Channels lo..hi-1 of a tight RGBA output are
+  ;; written; with lo 3 the output is a tight alpha plane.
+  (struct RowSample (cols i64-vec) (lines i64-vec) (turn bool) (flip bool) (lo i64) (hi i64))
+
+  ;; Fills the taps of n output positions over w stored ones, mirrored when flip.
+  (def- fill-taps ((w i64) (n i64) (flip bool) (j i64) (v !i64-vec)) -> i64-vec
+    (if (fx>= j n) v
+      (let* ((a (mg/bilinear-x0 j w n)) (b (mg/bilinear-x1 j w n)) (m (fx- w 1))
+             (e (fxor (if flip (fx- m a) a) (fxor (fxshl (if flip (fx- m b) b) 20) (fxshl (mg/bilinear-w1 j w n) 40)))))
+        (fill-taps w n flip (fx+ j 1) (i64-vec-set v j e)))))
+
+  ;; Plan for a w x h image turned by EXIF orientation ori (1..8) and resized to tw x th, writing channels lo..hi-1.
+  (def row-sample-plan ((w i64) (h i64) (tw i64) (th i64) (ori i64) (lo i64) (hi i64)) -> RowSample
+    (let* ((turn (fx>= ori 5)) (n (if turn th tw)) (m (if turn tw th)) (flip (or (fx= ori 3) (fx= ori 4) (fx= ori 6) (fx= ori 7))))
+      (make-rowsample (fill-taps w n (or (fx= ori 2) (fx= ori 3) (fx= ori 7) (fx= ori 8)) 0 (i64-vec-make n 0))
+                      (fill-taps h m flip 0 (i64-vec-make m 0)) turn flip lo hi)))
+
+  ;; Bytes of two rows of tap pairs: two RGBA words per column.
+  (def row-taps-size ((pl RowSample)) -> i64 (fxshl (i64-vec-len (rowsample-cols pl)) 4))
+
+  ;; Buffer of the tap pairs, with room for extra bytes behind them.
+  (def row-sample-taps ((pl RowSample) (extra i64)) -> !u8-vec (u8-vec-make (fx+ (row-taps-size pl) extra) 0))
+
+  ;; Fresh output, opaque or with the given alpha plane.
+  (def row-sample-out ((pl RowSample) (alpha u8-vec)) -> !u8-vec
+    (let* ((n (fx* (i64-vec-len (rowsample-cols pl)) (i64-vec-len (rowsample-lines pl))))
+           ((v !u8-vec) (u8-vec-make (if (fx= (rowsample-lo pl) 0) (fxshl n 2) n) 255)))
+      (if (fx= (u8-vec-len alpha) n) (u8-vec-png-unfilter-row 12 4 v 0 alpha 0 alpha 0 n) v)))
+
+  ;; Taps of the k-th line in the order of the stored rows.
+  (def- line-at ((pl RowSample) (k i64)) -> i64
+    (let ((v (rowsample-lines pl)))
+      (i64-vec-ref v (if (rowsample-flip pl) (fx- (fx- (i64-vec-len v) 1) k) k))))
+
+  ;; True when stored row y is a tap of line k, the first one that needs row y or a later one, or of a line after it.
+  (def row-need? ((pl RowSample) (k i64) (y i64)) -> bool
+    (and (fx< k (i64-vec-len (rowsample-lines pl)))
+         (let* ((e (line-at pl k)) (a (fxand e 1048575)) (b (fxand (fxshr e 20) 1048575))) (fx<= (if (fx< a b) a b) y))))
+
+  ;; The first line from k on whose later row is not y.
+  (def row-next ((pl RowSample) (k i64) (y i64)) -> i64
+    (if (fx>= k (i64-vec-len (rowsample-lines pl))) k
+      (let* ((e (line-at pl k)) (a (fxand e 1048575)) (b (fxand (fxshr e 20) 1048575)))
+        (if (fx= (if (fx> a b) a b) y) (row-next pl (fx+ k 1) y) k))))
+
+  ;; Byte offset of the tap pairs of stored row y.
+  (def row-tap-off ((pl RowSample) (y i64)) -> i64
+    (fxshl (fx* (fxand y 1) (i64-vec-len (rowsample-cols pl))) 3))
+
+  ;; Stores the RGBA words of column j's two taps at pair offset o.
+  (def row-tap-set! ((tp !u8-vec) (o i64) (j i64) (a i64) (b i64)) -> !u8-vec
+    (let ((p (fx+ o (fxshl j 3)))) (u8-vec-set-u32 (u8-vec-set-u32 tp p a) (fx+ p 4) b)))
+
+  ;; Stores the tap pairs at pair offset o from the row of RGBA words behind the tap pairs.
+  (def row-tap-behind! ((pl RowSample) (tp !u8-vec) (o i64) (j i64)) -> !u8-vec
+    (let ((cols (rowsample-cols pl)))
+      (if (fx>= j (i64-vec-len cols)) tp
+        (let* ((e (i64-vec-ref cols j)) (r (row-taps-size pl)) (a (u8-vec-u32-at tp (fx+ r (fxshl (fxand e 1048575) 2))))
+               (b (u8-vec-u32-at tp (fx+ r (fxshl (fxand (fxshr e 20) 1048575) 2)))))
+          (row-tap-behind! pl (row-tap-set! tp o j a b) o (fx+ j 1))))))
+
+  ;; Writes channels c..hi-1 of the output pixel whose channel 0 is at o: a horizontal Q8 pass over (p00 p01) and (p10 p11),
+  ;; then a vertical one.
+  (def- blend! ((p00 i64) (p01 i64) (p10 i64) (p11 i64) (wx i64) (wy i64) (c i64) (hi i64) (out !u8-vec) (o i64)) -> !u8-vec
+    (if (fx>= c hi) out
+      (let* ((s (fxshl c 3)) (ux (fx- 16384 wx))
+             (h0 (mg/bilinear-h-q8 ux (fxand (fxshr p00 s) 255) wx (fxand (fxshr p01 s) 255)))
+             (h1 (mg/bilinear-h-q8 ux (fxand (fxshr p10 s) 255) wx (fxand (fxshr p11 s) 255))))
+        (blend! p00 p01 p10 p11 wx wy (fx+ c 1) hi (u8-vec-set out (fx+ o c) (mg/bilinear-v-u8 (fx- 16384 wy) h0 wy h1)) o))))
+
+  ;; Blends output line li from the tap pairs at ra and rb with second weight wr.
+  ;; When the axes are swapped the stored rows are the horizontal taps of the turned image.
+  (def- blend-line! ((pl RowSample) (out !u8-vec) (tp &u8-vec) (ra i64) (rb i64) (wr i64) (li i64) (j i64)) -> !u8-vec
+    (let ((n (i64-vec-len (rowsample-cols pl))))
+      (if (fx>= j n) out
+        (let* ((wc (fxshr (i64-vec-ref (rowsample-cols pl) j) 40)) (q (fxshl j 3)) (turn (rowsample-turn pl)) (lo (rowsample-lo pl)) (hi (rowsample-hi pl))
+               (i (if turn (fx+ (fx* j (i64-vec-len (rowsample-lines pl))) li) (fx+ (fx* li n) j))) (o (if (fx= lo 0) (fxshl i 2) (fx- i lo)))
+               (a (u8-vec-u32-at tp (fx+ ra q))) (b (u8-vec-u32-at tp (fx+ (fx+ ra q) 4)))
+               (c (u8-vec-u32-at tp (fx+ rb q))) (d (u8-vec-u32-at tp (fx+ (fx+ rb q) 4)))
+               ((o1 !u8-vec) (if turn (blend! a c b d wr wc lo hi out o) (blend! a b c d wc wr lo hi out o))))
+          (blend-line! pl o1 tp ra rb wr li (fx+ j 1))))))
+
+  ;; Blends lines k..e-1 after their later row was tapped.
+  (def row-done! ((pl RowSample) (out !u8-vec) (tp &u8-vec) (k i64) (e i64)) -> !u8-vec
+    (if (fx>= k e) out
+      (let ((v (line-at pl k)))
+        (row-done! pl (blend-line! pl out tp (row-tap-off pl (fxand v 1048575)) (row-tap-off pl (fxand (fxshr v 20) 1048575)) (fxshr v 40)
+                                   (if (rowsample-flip pl) (fx- (fx- (i64-vec-len (rowsample-lines pl)) 1) k) k) 0)
+                   tp (fx+ k 1) e)))))

@@ -1,0 +1,135 @@
+;;; lib/webp_mods/webp_rows.aln -- Lossless WebP pictures and ALPH planes decoded row by row into a thumbnail (row_sample).
+;;; Memory: a ring of the last 1,048,456 coded pixels, two rows and the taps, never the raster. Pure (--caps none --strict-types).
+
+(module webp_rows
+  (export vp8l-row-words vp8l-rows-thumb alph-rows-thumb)
+  (import result :as res)
+  (import webp_huffman :as h)
+  (import webp_pixels :as p)
+  (import webp_transform :as tr)
+  (import row_sample :as rs)
+
+  ;; Copies words so..end-1 of src to dst from o on, four at a time.
+  (def- copy-words! ((src &i32-vec) (so i64) (end i64) (dst !i32-vec) (o i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ so 4) end)
+       (let* (((d1 !i32-vec) (i32-vec-set dst o (i32-vec-ref src so)))
+              ((d2 !i32-vec) (i32-vec-set d1 (fx+ o 1) (i32-vec-ref src (fx+ so 1))))
+              ((d3 !i32-vec) (i32-vec-set d2 (fx+ o 2) (i32-vec-ref src (fx+ so 2)))))
+         (copy-words! src (fx+ so 4) end (i32-vec-set d3 (fx+ o 3) (i32-vec-ref src (fx+ so 3))) (fx+ o 4))))
+      ((fx< so end) (copy-words! src (fx+ so 1) end (i32-vec-set dst o (i32-vec-ref src so)) (fx+ o 1)))
+      (t dst)))
+
+  ;; Moves n words of buf from so to o.
+  (def- move-words! ((buf !i32-vec) (so i64) (o i64) (n i64)) -> !i32-vec
+    (if (fx<= n 0) buf (let ((v (i32-vec-ref buf so))) (move-words! (i32-vec-set buf o v) (fx+ so 1) (fx+ o 1) (fx- n 1)))))
+
+  ;; Red and blue swapped: an ARGB word as an RGBA word.
+  (def- rgba-of ((v i64)) -> i64
+    (fxor (fxand v 4278255360) (fxor (fxand (fxshr v 16) 255) (fxshl (fxand v 255) 16))))
+
+  ;; Stores the taps of the ARGB row at base.
+  (def- tap-argb! ((cols i64-vec) (tp !u8-vec) (o i64) (rb &i32-vec) (base i64) (j i64)) -> !u8-vec
+    (if (fx>= j (i64-vec-len cols)) tp
+      (let ((e (i64-vec-ref cols j)))
+        (tap-argb! cols (rs/row-tap-set! tp o j (rgba-of (i32-vec-ref rb (fx+ base (fxand e 1048575))))
+                                         (rgba-of (i32-vec-ref rb (fx+ base (fxand (fxshr e 20) 1048575))))) o rb base (fx+ j 1)))))
+
+  ;; Stores the taps of the alpha row at base in the alpha channel.
+  (def- tap-alpha! ((cols i64-vec) (tp !u8-vec) (o i64) (ab &u8-vec) (base i64) (j i64)) -> !u8-vec
+    (if (fx>= j (i64-vec-len cols)) tp
+      (let ((e (i64-vec-ref cols j)))
+        (tap-alpha! cols (rs/row-tap-set! tp o j (fxshl (u8-vec-ref ab (fx+ base (fxand e 1048575))) 24)
+                                          (fxshl (u8-vec-ref ab (fx+ base (fxand (fxshr e 20) 1048575))) 24)) o ab base (fx+ j 1)))))
+
+  ;; Green channel of n words at base as bytes at o.
+  (def- green-row! ((rb &i32-vec) (base i64) (ab !u8-vec) (o i64) (n i64)) -> !u8-vec
+    (if (fx<= n 0) ab
+      (green-row! rb (fx+ base 1) (u8-vec-set ab o (fxand (fxshr (i32-vec-ref rb base) 8) 255)) (fx+ o 1) (fx- n 1))))
+
+  ;; Unfilters alpha row y (ALPH filter filt), which lies at 0 for the first row and at w, behind the row above, for others.
+  (def- unfilter-alpha! ((ab !u8-vec) (w i64) (filt i64) (y i64)) -> !u8-vec
+    (if (fx= y 0) (tr/alph-unfilter! ab w 1 filt 0) (tr/alph-unfilter! ab w 2 filt 1)))
+
+  ;; Taps the unfiltered alpha row y when the plan needs it from line k on.
+  (def- sample-alpha! ((pl rs/RowSample) (tp !u8-vec) (ab &u8-vec) (w i64) (y i64) (k i64)) -> !u8-vec
+    (if (rs/row-need? pl k y) (tap-alpha! (rs/rowsample-cols pl) tp (rs/row-tap-off pl y) ab (if (fx= y 0) 0 w) 0) tp))
+
+  ;; Moves alpha row y to 0, where the next row finds it.
+  (def- keep-alpha! ((ab !u8-vec) (w i64) (y i64)) -> !u8-vec (if (fx= y 0) ab (u8-vec-copy ab 0 ab w w)))
+
+  ;; Rows of one VP8L image. The first k of the inverse transforms trs end with the predictor, whose rows are kw wide, and every row
+  ;; needs them; the others, rest, only the sampled rows. When lag is not 0, the first k run in the ring itself, on rows that end lag
+  ;; pixels behind the decoder, where no back-reference reaches. pw is the width of a coded row, filt the ALPH filter or -1.
+  (struct VpRows (ring p/Ring) (trs (list tr/Transform)) (rest (list tr/Transform)) (k i64) (kw i64) (lag i64)
+                 (pw i64) (w i64) (h i64) (filt i64))
+
+  ;; Decodes row by row: y is the next row to finish, k the next line to blend, pos the next pixel to decode at bit bit.
+  ;; px is the ring; rb has room for the row above at 0 and a row at w; ab holds two rows of alpha, tp the taps.
+  (def- vp8l-rows ((vr VpRows) (pl rs/RowSample) (y i64) (k i64) (pos i64) (bit i64)
+                   (px !i32-vec) (rb !i32-vec) (ab !u8-vec) (tp !u8-vec) (out !u8-vec)) -> (res/Result u8-vec str)
+    (let* ((ring (vprows-ring vr)) (pw (vprows-pw vr)) (w (vprows-w vr)) (h (vprows-h vr)) (filt (vprows-filt vr)) (lag (vprows-lag vr))
+           (all (fx* pw h)) (ready (fx+ (fx* (fx+ y 1) pw) lag)))
+      (cond
+        ((fx>= y h) (res/Ok out))
+        ((fx< pos (if (fx< ready all) ready all))
+         (let* (((p1 !i32-vec) (p/vp8l-ring-step! ring bit pos px)) (e (p/vp8l-ring-status ring p1)) (np (fx+ pos (p/vp8l-ring-count ring p1)))
+                (nb (p/vp8l-ring-bit ring p1)))
+           (cond ((fx< e 0) (res/Err (p/code-err-msg e)))
+                 ((fx> np all) (res/Err (p/code-err-msg -10)))
+                 (t (vp8l-rows vr pl y k np nb p1 rb ab tp out)))))
+        (t
+         (let* ((need (or (fx> filt 0) (rs/row-need? pl k y))) (kp (vprows-k vr)))
+           (if (and (not need) (fx= kp 0)) (vp8l-rows vr pl (fx+ y 1) k pos bit px rb ab tp out)
+             (let* ((trs (vprows-trs vr)) (n (p/ring-n ring)) (at0 (fxmod (fx* y pw) n)) (inr (fx> lag 0)) (own (and (not inr) (fx> kp 0)))
+                    ;; The first row of the ring has the row above it at the end: both go through rb.
+                    (first (and inr (fx= at0 0) (fx> y 0)))
+                    ((r1 !i32-vec) (if first (tr/vp8l-undo-row! (copy-words! px 0 pw (copy-words! px (fx- n pw) n rb 0) pw) trs kp y pw) rb))
+                    ((x1 !i32-vec) (cond (first (copy-words! r1 pw (fx* 2 pw) px 0)) (inr (tr/vp8l-undo-row! px trs kp y at0)) (t px)))
+                    ((r2 !i32-vec) (if (or need own) (copy-words! x1 at0 (fx+ at0 pw) r1 w) r1))
+                    ;; Outside the ring the predictor finds the row above in front of w.
+                    ((r3 !i32-vec) (if own (move-words! (tr/vp8l-undo-row! r2 trs kp y w) w (fx- w (vprows-kw vr)) (vprows-kw vr)) r2)))
+               (if (not need) (vp8l-rows vr pl (fx+ y 1) k pos bit x1 r3 ab tp out)
+                 (let* (((r4 !i32-vec) (tr/vp8l-undo-row! r3 (vprows-rest vr) 4 y w)) (k1 (rs/row-next pl k y))
+                        ((a1 !u8-vec) (if (fx< filt 0) ab (unfilter-alpha! (green-row! r4 w ab (if (fx= y 0) 0 w) w) w filt y)))
+                        ((t1 !u8-vec) (if (fx< filt 0) (tap-argb! (rs/rowsample-cols pl) tp (rs/row-tap-off pl y) r4 w 0) (sample-alpha! pl tp a1 w y k)))
+                        ((o1 !u8-vec) (rs/row-done! pl out t1 k k1)))
+                   (vp8l-rows vr pl (fx+ y 1) k1 pos bit x1 r4 (if (fx< filt 0) a1 (keep-alpha! a1 w y)) t1 o1))))))))))
+
+  ;; Words of 4 bytes that vp8l-rows-thumb needs for a w x h image besides its budget: ring, color cache, trailer and rows.
+  (def vp8l-row-words ((w i64) (h i64)) -> i64
+    (let ((n (fx* w h)) (ring (fx+ 1052552 (fx* 4 w)))) (fx+ (fx+ 2051 (fxshl w 2)) (if (fx< n ring) n ring))))
+
+  ;; Samples the VP8L stream at bit0 of a w x h image by plan pl and returns the output. filt >= 0 takes the green channel as an
+  ;; ALPH plane with that filter. mem words of 4 bytes pay for tile images and Huffman tables, work for building them.
+  (def vp8l-rows-thumb ((in h/BitInput) (bit0 i64) (w i64) (h i64) (filt i64) (pl rs/RowSample) (mem i64) (work i64)) -> (res/Result u8-vec str)
+    (match (tr/vp8l-read-transforms in bit0 w h mem work)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tl)
+       (let* ((pw (tr/trlist-w tl)) (trs (tr/trlist-trs tl)) (e8 (u8-vec-make 0 0)) (d (tr/vp8l-pred-depth trs 1)) (k (car d)))
+         (match (p/vp8l-ring-open in (tr/trlist-bit tl) pw h (tr/trlist-rem-lut tl) (tr/trlist-rem-work tl))
+           ((res/Err e) (res/Err e))
+           ;; A bundled palette in front of the predictor makes its rows wider than those of the ring.
+           ((res/Ok r) (vp8l-rows (make-vprows r trs (tr/vp8l-drop-transforms trs k) k (cdr d) (if (fx= (cdr d) pw) 1048456 0) pw w h filt) pl 0 0 0
+                                  (p/ring-bit r) (p/vp8l-ring-vec r) (i32-vec-make (fxshl w 1) 0) (u8-vec-make (if (fx< filt 0) 0 (fxshl w 1)) 0)
+                                  (rs/row-sample-taps pl 0) (rs/row-sample-out pl e8))))))))
+
+  ;; Samples the raw ALPH plane s[at0..at0 + w*h) with filter filt. zero is a row of zeros.
+  (def- raw-alpha-rows ((s str) (at0 i64) (w i64) (h i64) (filt i64) (pl rs/RowSample) (y i64) (k i64) (zero u8-vec)
+                        (ab !u8-vec) (tp !u8-vec) (out !u8-vec)) -> u8-vec
+    (if (fx>= y h) out
+      (let* (((a1 !u8-vec) (unfilter-alpha! (u8-vec-byte-op 0 ab (if (fx= y 0) 0 w) zero 0 s (fx+ at0 (fx* y w)) w) w filt y))
+             ((t1 !u8-vec) (sample-alpha! pl tp a1 w y k)) (k1 (rs/row-next pl k y)) ((o1 !u8-vec) (rs/row-done! pl out t1 k k1)))
+        (raw-alpha-rows s at0 w h filt pl (fx+ y 1) k1 zero (keep-alpha! a1 w y) t1 o1))))
+
+  ;; Samples the ALPH chunk s[a0..a1) of a w x h image by plan pl; budgets as in vp8l-rows-thumb.
+  (def alph-rows-thumb ((s str) (a0 i64) (a1 i64) (w i64) (h i64) (pl rs/RowSample) (mem i64) (work i64)) -> (res/Result u8-vec str)
+    (let* ((hd (byte s a0)) (filt (fxand (fxshr hd 2) 3)))
+      (cond
+        ((not (fx= (fxshr hd 6) 0)) (res/Err "webp: non-zero ALPH reserved bits"))
+        ((fx> (fxand (fxshr hd 4) 3) 1) (res/Err "webp: invalid ALPH preprocessing"))
+        ((fx> (fxand hd 3) 1) (res/Err "webp: invalid ALPH compression"))
+        ((fx= (fxand hd 3) 1) (vp8l-rows-thumb (h/make-bitinput s (fxshl a1 3)) (fxshl (fx+ a0 1) 3) w h filt pl mem work))
+        ((not (fx= (fx- (fx- a1 a0) 1) (fx* w h))) (res/Err "webp: invalid raw ALPH length"))
+        (t (let ((e8 (u8-vec-make 0 0)))
+             (res/Ok (raw-alpha-rows s (fx+ a0 1) w h filt pl 0 0 (u8-vec-make w 0) (u8-vec-make (fxshl w 1) 0) (rs/row-sample-taps pl 0) (rs/row-sample-out pl e8)))))))))

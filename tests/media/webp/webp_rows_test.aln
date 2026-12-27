@@ -1,0 +1,563 @@
+;;; tests/media/webp/webp_rows_test.aln -- WebP thumbnails from rows against full decode, EXIF turn and resize-frame.
+;;; Covers every VP8L predictor and transform order, bundled palettes, a wrapped pixel ring, VP8 with and without loop filter and
+;;; with damaged modes and tokens, all ALPH forms, the 8 orientations, default limits at 12 and 48 megapixels, and exact budgets.
+
+(import result :as res)
+(import image :as img)
+(import image_codec :as c)
+(import media_frame :as mf)
+(import media_image :as mi)
+(import media_resize :as mr)
+(import media_tile :as mt)
+(import row_sample :as rs)
+(import webp :as webp)
+(import webp_huffman :as wh)
+(import webp_rows :as wr)
+(import webp_transform :as wtr)
+(import webp_vp8_decode :as vd)
+(import webp_vp8_enc :as vp8e)
+
+;; Fails the test with msg unless ok.
+(def- check ((ok bool) (msg str)) -> i64 (!io) (if ok 0 (progn (print (cat "FAIL: " msg)) (error msg))))
+
+;; Unwraps Ok or fails with msg.
+(def- (unwrap a) ((r (res/Result a str)) (msg str)) -> a (!io)
+  (match r ((res/Ok v) v) ((res/Err e) (progn (check nil (cat msg ": " e)) (error e)))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- rnd ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; A value in 0..n-1 from state s.
+(def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 8) n))
+
+(def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; ---------------------------------------------------------------------------
+;; VP8L stream writer: a list of fields x | n (n bits of x, least significant first), kept in reverse
+;; ---------------------------------------------------------------------------
+
+;; Appends an n-bit field to the reversed list.
+(def- bits ((x i64) (n i64) (acc (list i64))) -> (list i64) (cons (fxor (fxshl x 6) n) acc))
+
+;; Total length of the fields in bits.
+(def- bits-len ((xs (list i64)) (n i64)) -> i64 (if (null xs) n (bits-len (cdr xs) (fx+ n (fxand (car xs) 63)))))
+
+;; Writes the reversed fields from bit p down.
+(def- bits-fill! ((xs (list i64)) (p i64) (v !u8-vec)) -> !u8-vec
+  (if (null xs) v
+    (let* ((q (fx- p (fxand (car xs) 63))) (o (fxshr q 3)) (x (fxor (u8-vec-u32-at v o) (fxshl (fxshr (car xs) 6) (fxand q 7)))))
+      (bits-fill! (cdr xs) q (u8-vec-set-u32 v o x)))))
+
+;; The fields as bytes, with 40 zero bytes behind them.
+(def- bits-str ((xs (list i64))) -> str
+  (let* ((n (bits-len xs 0)) (v (bits-fill! xs n (u8-vec-make (fx+ (fxshr (fx+ n 7) 3) 40) 0)))) (bytes-from-tvec v 0 (u8-vec-len v))))
+
+;; The low n bits of x reversed.
+(def- rev ((x i64) (n i64) (acc i64)) -> i64 (if (fx= n 0) acc (rev (fxshr x 1) (fx- n 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+;; A prefix code with the single symbol s (no bits per symbol).
+(def- tree-one ((s i64) (acc (list i64))) -> (list i64) (bits s 8 (bits 5 3 acc)))
+
+;; Code lengths of symbols i..n-1: 8 below n8, 9 for the four symbols of nines, else 0.
+(def- tree-lens ((i i64) (n i64) (n8 i64) (nines (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((fx>= i n) acc)
+        ((fx< i n8) (tree-lens (fx+ i 1) n n8 nines (bits 1 2 acc)))
+        ((and (pairp nines) (fx= i (car nines))) (tree-lens (fx+ i 1) n n8 (cdr nines) (bits 3 2 acc)))
+        (t (tree-lens (fx+ i 1) n n8 nines (bits 0 1 acc)))))
+
+;; A prefix code over n symbols: n8 symbols of 8 bits, then those of nines with 9 bits (n8 = 256 without them, 254 with four).
+(def- tree-full ((n i64) (n8 i64) (nines (list i64)) (acc (list i64))) -> (list i64)
+  (let* ((a (bits 9 4 (bits 0 1 acc))) (b (bits 0 9 (bits 1 3 (bits 0 6 a)))) (d (bits 0 15 b)))
+    (tree-lens 0 n n8 nines (bits 0 1 (bits 2 3 (bits 2 3 d))))))
+
+;; The 8-bit code of symbol s, and the 9-bit code of the k-th longer symbol.
+(def- sym8 ((s i64) (acc (list i64))) -> (list i64) (bits (rev s 8 0) 8 acc))
+(def- sym9 ((k i64) (acc (list i64))) -> (list i64) (bits (rev (fx+ 508 k) 9 0) 9 acc))
+
+;; n random pixels: green below g, and red, blue and alpha when rba.
+(def- pixels ((n i64) (g i64) (rba bool) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc
+    (let* ((s1 (rnd s)) (a (sym8 (pick s1 g) acc)) (s2 (rnd s1)) (s3 (rnd s2)) (s4 (rnd s3)))
+      (pixels (fx- n 1) g rba s4 (if rba (sym8 (pick s4 256) (sym8 (pick s3 256) (sym8 (pick s2 256) a))) a)))))
+
+;; The prefix codes of an image whose greens, or whole pixels when rba, are free.
+(def- trees ((rba bool) (acc (list i64))) -> (list i64)
+  (let ((g (tree-full 280 256 nil acc)))
+    (tree-one 0 (if rba (tree-full 256 256 nil (tree-full 256 256 nil (tree-full 256 256 nil g))) (tree-one 255 (tree-one 9 (tree-one 40 g)))))))
+
+;; An image of n random pixels inside a transform (no color cache).
+(def- sub-image ((n i64) (g i64) (rba bool) (s i64) (acc (list i64))) -> (list i64) (pixels n g rba s (trees rba (bits 0 1 acc))))
+
+;; Ceil(n / 2^k).
+(def- up ((n i64) (k i64)) -> i64 (fxshr (fx+ n (fx- (fxshl 1 k) 1)) k))
+
+;; Writes the transforms named by the characters of ops (p, c, g, or 1..4 for a palette of 2, 4, 16, 200 colours) for a w-wide image,
+;; then the main image. Tiles have 2^tb pixels. lead is 1 for a full stream and 0 for an ALPH one.
+(def- stream ((ops str) (i i64) (w i64) (h i64) (tb i64) (s i64) (acc (list i64))) -> str
+  (if (fx= i (len ops))
+    (bits-str (pixels (fx* w h) 256 t s (trees t (bits 0 2 (bits 0 1 acc)))))
+    (let* ((k (byte ops i)) (s1 (rnd (fx+ s i))) (tiles (fx* (up w tb) (up h tb))) (a (bits 1 1 acc)))
+      (cond
+        ((fx= k 112) (stream ops (fx+ i 1) w h tb s1 (sub-image tiles 14 nil s1 (bits (fx- tb 2) 3 (bits 0 2 a)))))
+        ((fx= k 99) (stream ops (fx+ i 1) w h tb s1 (sub-image tiles 256 t s1 (bits (fx- tb 2) 3 (bits 1 2 a)))))
+        ((fx= k 103) (stream ops (fx+ i 1) w h tb s1 (bits 2 2 a)))
+        (t (let ((n (cond ((fx= k 49) 2) ((fx= k 50) 4) ((fx= k 51) 16) (t 200))))
+             (stream ops (fx+ i 1) (up w (wtr/bundle-bits n)) h tb s1 (sub-image n 256 t s1 (bits (fx- n 1) 8 (bits 3 2 a))))))))))
+
+;; VP8L header fields of a w x h image.
+(def- ll-head ((w i64) (h i64)) -> (list i64) (bits 0 3 (bits 1 1 (bits (fx- h 1) 14 (bits (fx- w 1) 14 (bits 47 8 nil))))))
+
+;; One RIFF chunk with its padding, and a WebP file of chunks.
+(def- chunk ((tag str) (p str)) -> str (cat tag (bytes-u32 (len p)) p (if (fx= (fxand (len p) 1) 1) (bytes-byte 0) "")))
+(def- riff ((p str)) -> str (cat "RIFF" (bytes-u32 (fx+ 4 (len p))) "WEBP" p))
+
+;; A VP8X chunk with flags fl for a w x h canvas.
+(def- vp8x ((fl i64) (w i64) (h i64)) -> str
+  (chunk "VP8X" (cat (bytes-u32 fl) (sub (bytes-u32 (fx- w 1)) 0 3) (sub (bytes-u32 (fx- h 1)) 0 3))))
+
+;; An EXIF chunk with orientation ori.
+(def- exif ((ori i64)) -> str
+  (chunk "EXIF" (cat "II" (sub (bytes-u32 42) 0 2) (bytes-u32 8) (sub (bytes-u32 1) 0 2) (sub (bytes-u32 274) 0 2) (sub (bytes-u32 3) 0 2)
+                     (bytes-u32 1) (bytes-u32 ori) (bytes-u32 0))))
+
+;; ---------------------------------------------------------------------------
+;; Rows against the whole picture
+;; ---------------------------------------------------------------------------
+
+;; Offset of the first chunk tag from p on, or 0.
+(def- find-chunk ((s str) (tag str) (p i64)) -> i64
+  (cond ((fx> (fx+ p 8) (len s)) 0) ((string-eq-at s p tag) p)
+        (t (let ((n (bytes-u32-at s (fx+ p 4)))) (find-chunk s tag (fx+ (fx+ p 8) (fx+ n (fxand n 1))))))))
+
+;; Decodes s by rows into a tw x th thumbnail turned by ori.
+(def- by-rows ((s str) (w i64) (h i64) (tw i64) (th i64) (ori i64)) -> (res/Result u8-vec str)
+  (let* ((v (find-chunk s "VP8 " 12)) (l (find-chunk s "VP8L" 12)) (a (find-chunk s "ALPH" 12)) (none (u8-vec-make 0 0)) (big 1000000000000)
+         (e (fx+ (fx+ v 8) (bytes-u32-at s (fx+ v 4)))))
+    (cond
+      ((fx> l 0) (wr/vp8l-rows-thumb (wh/make-bitinput s (fxshl (fx+ (fx+ l 8) (bytes-u32-at s (fx+ l 4))) 3)) (fxshl (fx+ l 13) 3) w h -1
+                                      (rs/row-sample-plan w h tw th ori 0 4) 8388608 big))
+      ((fx= a 0) (vd/vp8-rows-thumb s (fx+ v 8) e (rs/row-sample-plan w h tw th ori 0 3) none))
+      (t (match (wr/alph-rows-thumb s (fx+ a 8) (fx+ (fx+ a 8) (bytes-u32-at s (fx+ a 4))) w h (rs/row-sample-plan w h tw th ori 3 4) 8388608 big)
+           ((res/Err x) (res/Err x))
+           ((res/Ok al) (vd/vp8-rows-thumb s (fx+ v 8) e (rs/row-sample-plan w h tw th ori 0 3) al)))))))
+
+(def- wide-lim () -> mf/FrameLimits (mf/frame-limits 32768 32768 67108864 268435456))
+(def- wide-plim () -> mf/PipelineLimits (mf/pipeline-limits 1073741824 100000000000))
+(def- bytes-of ((f mf/Frame)) -> u8-vec (mf/frame-buffer f 0))
+
+;; Decodes the whole picture.
+(def- whole ((s str)) -> (res/Result img/Image str)
+  (webp/webp-decode-opts s (c/codec-limits-webp 16384 16384 33554432 268435456 268435456 4096 524288)))
+
+;; Compares one size.
+(def- same-size ((msg str) (s str) (im img/Image) (f mf/Frame) (ori i64) (tw i64) (th i64)) -> i64 (!io)
+  (let ((want (if (and (fx= (mf/frame-width f) tw) (fx= (mf/frame-height f) th)) f
+                (unwrap (mr/resize-frame f tw th (mr/ResizeBilinear) (wide-lim) (wide-plim)) "resize"))))
+    (check (equal (unwrap (by-rows s (img/image-width im) (img/image-height im) tw th ori) msg) (bytes-of want))
+           (cat msg " orientation " (str ori) " to " (str tw) "x" (str th)))))
+
+;; Compares orientations ori..8 at the full size, a third, 7/9 by 1/5, 2/3 and one pixel.
+(def- same-all ((msg str) (s str) (im img/Image) (ori i64)) -> i64 (!io)
+  (if (fx> ori 8) 0
+    (let* ((f (unwrap (mf/frame-orient (unwrap (mi/image-to-frame im (wide-lim)) "frame") ori (wide-lim) (wide-plim)) "orient"))
+           (w (mf/frame-width f)) (h (mf/frame-height f)))
+      (same-size msg s im f ori w h)
+      (same-size msg s im f ori (imax 1 (fx/ w 3)) (imax 1 (fx/ h 3)))
+      (same-size msg s im f ori (imax 1 (fx/ (fx* w 7) 9)) (imax 1 (fx/ h 5)))
+      (same-size msg s im f ori (imax 1 (fx/ (fx* w 2) 3)) (imax 1 (fx/ (fx* h 2) 3)))
+      (same-size msg s im f ori 1 1)
+      (same-all msg s im (fx+ ori 1)))))
+
+(def- same ((msg str) (s str)) -> i64 (!io) (same-all msg s (unwrap (whole s) msg) 1))
+
+;; The committed lossless files, which the reference encoder wrote.
+(def- test-fixtures ((fs (list str))) -> i64 (!io !fs-ro)
+  (if (null fs) 0 (progn (same (car fs) (read-file (cat "tests/data/media/vp8l_" (car fs) ".webp"))) (test-fixtures (cdr fs)))))
+
+;; Random streams for each transform list, in three odd sizes and with small and large tiles.
+(def- test-transforms ((ops (list str)) (n i64)) -> i64 (!io)
+  (if (null ops) 0
+    (let* ((w (cond ((fx= n 0) 37) ((fx= n 1) 1) (t 70))) (h (cond ((fx= n 0) 29) ((fx= n 1) 31) (t 5))) (tb (if (fx= n 0) 2 3)))
+      (same (cat "transforms " (car ops)) (riff (chunk "VP8L" (stream (car ops) 0 w h tb (fx+ 7 (fx* n 977)) (ll-head w h)))))
+      (if (fx= n 2) (test-transforms (cdr ops) 0) (test-transforms ops (fx+ n 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Ring: back-references of up to 1,048,456 pixels that start before and end behind the end of the ring
+;; ---------------------------------------------------------------------------
+
+;; Fields of a match of ml in 3073..4096 pixels at distance dist > 786312, with the 9-bit symbol 279 (the second one).
+(def- far-ref ((ml i64) (dist i64) (acc (list i64))) -> (list i64) (bits (fx- (fx+ dist 119) 786432) 18 (bits (fx- ml 3073) 10 (sym9 1 acc))))
+
+;; Pixels from i to n: literals, then far matches, and now and then a literal or a color-cache symbol. When col is not 0, the
+;; matches have 4,096 pixels and start at the last pixel of every eighth col-wide row, which runs as far ahead of the rows as
+;; possible. The last match ends with the picture.
+(def- ring-body ((i i64) (n i64) (col i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc
+    (let ((s1 (rnd s)) (left (fx- n i)))
+      (cond
+        ((and (fx>= i 1048500) (fx> left 3072) (fx<= left 4096)) (far-ref left (fx- 1048456 (pick s1 5000)) acc))
+        ((or (fx< i 1048500) (fx< left 8192)) (ring-body (fx+ i 1) n col s1 (sym8 (pick s1 254) acc)))
+        ((fx> col 0) (if (fx< (fxmod i (fx* 8 col)) (fx- (fx* 8 col) 1)) (ring-body (fx+ i 1) n col s1 (sym8 (pick s1 254) acc))
+                       (ring-body (fx+ i 4096) n col s1 (far-ref 4096 (fx- 1048456 (pick (rnd s1) 5000)) acc))))
+        ((fx= (pick s1 4) 0) (ring-body (fx+ i 1) n col s1 (sym9 (fx+ 2 (pick (rnd s1) 2)) acc)))
+        ((fx= (pick s1 4) 1) (ring-body (fx+ i 1) n col s1 (sym8 (pick (rnd s1) 254) acc)))
+        (t (let ((ml (fx+ 3073 (pick (rnd s1) 1024)))) (ring-body (fx+ i ml) n col s1 (far-ref ml (fx- 1048456 (pick (rnd (rnd s1)) 5000)) acc))))))))
+
+;; A w x h image with a 2-entry color cache, one prefix group and far matches (col as in ring-body), with a predictor and a colour
+;; transform when tr.
+(def- ring-file ((w i64) (h i64) (tr bool) (col i64)) -> str
+  (let* ((hd (if tr (sub-image (fx* (up w 5) (up h 5)) 256 t 9 (bits 3 3 (bits 1 2 (bits 1 1 (sub-image (fx* (up w 4) (up h 4)) 14 nil 8 (bits 2 3 (bits 0 2 (bits 1 1 (ll-head w h))))))))) (ll-head w h)))
+         (a (bits 0 1 (bits 1 4 (bits 1 1 (bits 0 1 hd))))) (g (tree-full 282 254 (list 254 279 280 281) a))
+         (d (bits 39 8 (bits 5 3 (tree-one 255 (tree-one 9 (tree-one 40 g)))))))
+    (riff (chunk "VP8L" (bits-str (ring-body 0 (fx* w h) col 5 d))))))
+
+;; Pictures longer than the ring, whose later rows come from the previous lap.
+(def- test-ring () -> i64 (!io)
+  (progn
+    (ring-same (ring-file 1000 1300 nil 0) 1000)
+    (ring-same (ring-file 1000 1300 t 0) 1000)
+    (ring-same (ring-file 1100 1180 t 1100) 1100)
+    (test-far-errors)))
+
+;; Compares a file longer than the ring at two sizes.
+(def- ring-same ((s str) (w i64)) -> i64 (!io)
+  (let* ((im (unwrap (whole s) "ring")) (f (unwrap (mi/image-to-frame im (wide-lim)) "frame")))
+    (same-size "ring" s im f 1 97 (mf/frame-height f))
+    (same-size "ring" s im f 1 w 71)))
+
+;; One distance before the first pixel and one match behind the last one.
+(def- test-far-errors () -> i64 (!io)
+  (progn
+    (let* ((a (bits 0 1 (bits 0 1 (bits 0 1 (ll-head 1000 1300))))) (g (tree-full 280 254 (list 254 255 278 279) a))
+           (tr (tree-one 39 (tree-one 255 (tree-one 9 (tree-one 40 g)))))
+           (lit (ring-lits 800000 3 tr))
+           (bad (riff (chunk "VP8L" (bits-str (bits (fx- 800121 786433) 18 (bits 0 10 (sym9 3 lit)))))))
+           (end (riff (chunk "VP8L" (bits-str (long-end 1300000 lit))))))
+      (check (equal (err-of (by-rows bad 1000 1300 10 10 1)) "webp: invalid backward reference") "a distance before the first pixel is refused")
+      (check (equal (err-of (by-rows end 1000 1300 10 10 1)) "webp: invalid backward reference") "a match behind the last pixel is refused")
+      (check (res/err-p (whole bad)) "full decode refuses it too")
+      (check (res/err-p (whole end)) "full decode refuses it too"))))
+
+;; n literals.
+(def- ring-lits ((n i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (ring-lits (fx- n 1) (rnd s) (sym8 (pick s 254) acc))))
+
+;; Matches of 4096 pixels at distance 790,000 from pixel 800,000 past the last pixel n.
+(def- long-end ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx< n 795904) acc (long-end (fx- n 4096) (bits (fx- 790120 786433) 18 (bits 1023 10 (sym9 3 acc))))))
+
+;; The error text, or "ok".
+(def- (err-of a) ((r (res/Result a str))) -> str (match r ((res/Err e) e) ((res/Ok _) "ok")))
+
+;; ---------------------------------------------------------------------------
+;; Small pictures: the ring holds all of them and is shorter than the longest match (4,096 pixels)
+;; ---------------------------------------------------------------------------
+
+;; Tokens from pixel i to n: literals, short matches (25 to 32 pixels) and rare long ones (3,073 to 4,096), at distances of 1 to 8
+;; pixels and rarely of up to 7 rows. A match may start before the first pixel or end behind the last one. cc: with symbols of a 2-entry color cache.
+(def- small-body ((i i64) (n i64) (cc bool) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc
+    (let* ((s1 (rnd s)) (s2 (rnd s1)) (s3 (rnd s2)) (d (if (fx= (pick s1 900) 1) (pick s2 32) (fx+ 24 (pick s2 8)))) (q (pick s1 500)))
+      (cond
+        ((fx= q 0) (small-body (fx+ i 4096) n cc s3 (bits d 5 (bits (pick s3 1024) 10 (sym9 (if cc 2 3) acc)))))
+        ((fx< q (if (or (fx< i 8) (fx< (fx- n i) 32)) 5 70)) (let ((l (pick s3 8))) (small-body (fx+ i (fx+ 25 l)) n cc s3 (bits d 5 (bits l 3 (sym9 1 acc))))))
+        ((and cc (fx< q 170)) (small-body (fx+ i 1) n cc s3 (sym9 3 acc)))
+        (t (small-body (fx+ i 1) n cc s3 (sym8 (pick s2 254) acc)))))))
+
+;; The main image of such a picture, behind acc; without the padding when tail, so that the checked reader decodes it.
+(def- small-stream ((n i64) (cc bool) (tail bool) (s i64) (acc (list i64))) -> str
+  (let* ((a (bits 0 1 (if cc (bits 1 4 (bits 1 1 acc)) (bits 0 1 acc)))) (g (tree-full (if cc 282 280) 254 (if cc (list 254 265 279 281) (list 254 265 278 279)) a))
+         (r (bits-str (small-body 0 n cc s (tree-one 13 (tree-one 255 (tree-one 9 (tree-one 40 g))))))))
+    (if tail (sub r 0 (fx- (len r) 40)) r)))
+
+;; Both decoders refuse s with the same error, or give the same pixels: 1 when they decode it.
+(def- same-answer ((msg str) (s str) (w i64) (h i64)) -> i64 (!io)
+  (match (whole s)
+    ((res/Err e) (check (equal (err-of (by-rows s w h w h 1)) e) (cat msg ": " e ", rows: " (err-of (by-rows s w h w h 1)))))
+    ((res/Ok im) (fx+ 1 (check (equal (unwrap (by-rows s w h w h 1) msg) (img/image-bytes im)) (cat msg ": the same pixels"))))))
+
+;; Random small pictures as VP8L files and as the alpha of a lossy picture, with and without color cache, for the fast and the
+;; checked reader. Returns how many of them decode.
+(def- test-small ((n i64) (s i64) (good i64)) -> i64 (!io)
+  (if (fx= n 0) good
+    (let* ((s1 (rnd s)) (s2 (rnd s1)) (w (fx+ 1 (pick s1 70))) (h (fx+ 1 (pick s2 58))) (cc (fx= (fxand n 1) 1)) (tail (fx= (fxand n 2) 2)) (m (cat "small picture " (str n)))
+           (g1 (same-answer m (riff (chunk "VP8L" (small-stream (fx* w h) cc tail s2 (bits 0 1 (ll-head w h))))) w h))
+           (g2 (same-answer (cat m " as alpha") (with-alpha (tiny-lossy) 10 10 1 (small-stream 100 cc tail (rnd s2) (bits 0 1 nil)) "") 10 10)))
+      (test-small (fx- n 1) (rnd (fx+ s2 n)) (fx+ good (fx+ g1 g2))))))
+(def- tiny-lossy () -> str (!io) (lossy 10 10 50 0 0))
+
+;; One literal and one match of 4,096 pixels at distance 1 in a 10x10 picture, behind acc.
+(def- long-match ((cc bool) (tail bool) (acc (list i64))) -> str
+  (let* ((a (bits 0 1 (if cc (bits 1 4 (bits 1 1 acc)) (bits 0 1 acc)))) (g (tree-full (if cc 282 280) 254 (if cc (list 254 265 279 281) (list 254 265 278 279)) a))
+         (r (bits-str (bits 24 5 (bits 1023 10 (sym9 (if cc 2 3) (sym8 77 (tree-one 13 (tree-one 255 (tree-one 9 (tree-one 40 g)))))))))))
+    (if tail (sub r 0 (fx- (len r) 40)) r)))
+
+;; The same through the public call: alpha at the default limits, VP8L at limits that only the rows meet, and matches of 4 pixels
+;; from a group that takes no bits.
+(def- test-long-match ((k i64)) -> i64 (!io)
+  (if (fx= k 4) (test-free-end)
+    (let ((cc (fx= (fxand k 1) 1)) (tail (fx> k 1)) (e "webp: invalid backward reference"))
+      (refused (riff (chunk "VP8L" (long-match cc tail (bits 0 1 (ll-head 10 10))))) (limits 100000 536870912) e (cat "a match over the end of a small picture " (str k)))
+      (refused (with-alpha (tiny-lossy) 10 10 1 (long-match cc tail (bits 0 1 nil)) "") (mt/tile-default-limits) e (cat "a match over the end of a small alpha plane " (str k)))
+      (test-long-match (fx+ k 1)))))
+
+;; A 5x1 picture: one colour in the first 4x4 tile, then a match of 4 pixels, with a color cache.
+(def- test-free-end () -> i64 (!io)
+  (let* ((hd (bits 0 1 (bits 0 3 (bits 1 1 (bits 1 4 (bits 1 1 (bits 0 1 (ll-head 5 1))))))))
+         (meta (sym8 1 (sym8 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-full 280 256 nil hd))))))))
+         (s (riff (chunk "VP8L" (bits-str (tree-one 1 (tree-one 0 (tree-one 0 (tree-one 0 (tree-single 282 259 (one-colour 77 3 200 meta)))))))))))
+    (check (equal (err-of (whole s)) "webp: invalid backward reference") "full decode refuses a free match over the end")
+    (check (equal (err-of (by-rows s 5 1 5 1 1)) "webp: invalid backward reference") "rows refuse a free match over the end")))
+
+;; ---------------------------------------------------------------------------
+;; Prefix groups that take no bits
+;; ---------------------------------------------------------------------------
+
+;; Group of 4x4 tile t in a picture of 16 tiles per row: the first row has free pixels, the last tile one colour, others are random.
+(def- free-tile ((t i64) (s i64)) -> i64 (cond ((fx< t 16) 3) ((fx= t 255) 0) (t (pick (rnd (fx+ s (fx* t 7919))) 4))))
+
+;; The group ids of tiles t..255.
+(def- free-tiles ((t i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx= t 256) acc (free-tiles (fx+ t 1) s (sym8 (free-tile t s) acc))))
+
+;; Pixels from i on: group 0 is one colour, with a random alpha byte when al, 1 a match of ml pixels, which takes a bit when it has 5,
+;; 2 a color-cache entry, 3 four random bytes per pixel.
+(def- free-body ((i i64) (ml i64) (al bool) (s i64) (r i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i 4096) acc
+    (let ((g (free-tile (fx+ (fx* (fxshr i 8) 16) (fxshr (fxand i 63) 2)) s)))
+      (cond
+        ((fx= g 3) (free-body (fx+ i 1) ml al s (rnd (rnd (rnd (rnd r)))) (pixels 1 256 t r acc)))
+        ((fx= g 1) (free-body (fx+ i ml) ml al s r (if (fx= ml 5) (bits 0 1 acc) acc)))
+        (t (free-body (fx+ i 1) ml al s (rnd r) (if (and al (fx= g 0)) (sym8 (pick r 256) acc) acc)))))))
+
+;; Whole tiles of groups without bits, among others, for matches of 1 to 4 pixels at the four nearest distances, and groups that
+;; differ from those in one code only.
+(def- test-free ((n i64)) -> i64 (!io)
+  (if (fx= n 20) 0
+    (let* ((ml (fx+ 1 (fxmod n 5))) (d (fxand n 3)) (al (fx= (fxmod n 3) 2)) (s (fx+ 40 n)) (hd (bits 0 1 (bits 0 3 (bits 1 1 (bits 1 4 (bits 1 1 (bits 0 1 (ll-head 64 64))))))))
+           (meta (free-tiles 0 s (tree-one 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-full 280 256 nil hd)))))))
+           (g0 (if al (tree-one 0 (tree-full 256 256 nil (tree-one 200 (tree-one 3 (tree-one 77 meta))))) (one-colour 77 3 200 meta))) (g1 (tree-one d (tree-one 0 (tree-one 0 (tree-one 0 (tree-single 282 (fx+ 255 ml) g0))))))
+           (g2 (tree-one 0 (tree-one 0 (tree-one 0 (tree-one 0 (tree-single 282 (fx+ 280 (fxand n 1)) g1))))))
+           (g3 (tree-one 0 (tree-full 256 256 nil (tree-full 256 256 nil (tree-full 256 256 nil (tree-full 282 256 nil g2)))))))
+      (same (cat "free groups " (str n)) (riff (chunk "VP8L" (bits-str (free-body 0 ml al s 5 g3)))))
+      (test-free (fx+ n 1)))))
+
+;; One alpha value for all pixels, while only red, or only blue, has one: groups of the general kind.
+(def- test-const-alpha ((red bool)) -> i64 (!io)
+  (let* ((hd (bits 0 1 (bits 0 1 (bits 0 1 (ll-head 20 9))))) (g (tree-full 280 256 nil hd)) (r (if red (tree-one 40 g) (tree-full 256 256 nil g)))
+         (s (riff (chunk "VP8L" (bits-str (two-bytes 180 3 (tree-one 0 (tree-one 200 (if red (tree-full 256 256 nil r) (tree-one 9 r)))))))))
+         (px (unwrap (by-rows s 20 9 20 9 1) "constant alpha")))
+    (check (every-4th? px 3 200) "constant alpha")
+    (check (every-4th? px (if red 0 2) (if red 40 9)) "constant colour")
+    (same "constant alpha" s)))
+(def- two-bytes ((n i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (let* ((s1 (rnd s)) (s2 (rnd s1))) (two-bytes (fx- n 1) s2 (sym8 (pick s2 256) (sym8 (pick s1 256) acc))))))
+(def- every-4th? ((v u8-vec) (i i64) (x i64)) -> bool (or (fx>= i (u8-vec-len v)) (and (fx= (u8-vec-ref v i) x) (every-4th? v (fx+ i 4) x))))
+
+;; A prefix code over n symbols with the single symbol k, which may be above 255.
+(def- tree-single ((n i64) (k i64) (acc (list i64))) -> (list i64)
+  (let ((a (bits 9 4 (bits 0 1 acc)))) (single-lens 0 n k (bits 0 1 (bits 0 15 (bits 0 12 (bits 1 3 (bits 1 3 (bits 0 6 a)))))))))
+
+;; Code lengths of symbols i..n-1: 1 for k, else 0.
+(def- single-lens ((i i64) (n i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc (single-lens (fx+ i 1) n k (bits (if (fx= i k) 1 0) 1 acc))))
+
+;; ---------------------------------------------------------------------------
+;; Lossy pictures and alpha
+;; ---------------------------------------------------------------------------
+
+;; Smooth and noisy RGB content.
+(def- fill-rgb ((i i64) (w i64) (s i64) (v !u8-vec)) -> u8-vec
+  (if (fx>= i (u8-vec-len v)) v
+    (let* ((x (fxmod (fx/ i 3) w)) (y (fx/ (fx/ i 3) w)) (c (fxmod i 3))
+           (b (cond ((fx= c 0) (fx+ (fx* x 5) y)) ((fx= c 1) (fx* 40 (fxand (fxxor (fxshr x 3) (fxshr y 3)) 5))) (t (fx- 250 (fx* y 3))))))
+      (fill-rgb (fx+ i 1) w (rnd s) (u8-vec-set v i (fxand (fx+ b (pick s (if (fx< x (fxshr w 1)) 9 90))) 255))))))
+
+;; A lossy file of w x h pixels.
+(def- lossy ((w i64) (h i64) (q i64) (strength i64) (sharp i64)) -> str (!io)
+  (unwrap (vp8e/webp-encode-vp8-u8-opts (fill-rgb 0 w 11 (u8-vec-make (fx* 3 (fx* w h)) 0)) w h 3 (vp8e/vp8-enc-opts q strength sharp 67108864 268435456)) "encode"))
+
+;; Sizes, qualities and loop filters.
+(def- test-lossy () -> i64 (!io)
+  (same "lossy 1x1" (lossy 1 1 50 -1 -1))
+  (same "lossy 16x16" (lossy 16 16 80 20 0))
+  (same "lossy 17x33" (lossy 17 33 90 63 3))
+  (same "lossy 33x15" (lossy 33 15 10 40 7))
+  (same "lossy 70x50 without filter" (lossy 70 50 60 0 0))
+  (same "lossy 95x101" (lossy 95 101 30 63 0))
+  (same "lossy 40x70 on the portable code" (slow-tokens (lossy 40 70 50 40 1))))
+
+;; s with n random bytes from offset lo on.
+(def- damage ((s str) (lo i64) (n i64) (r i64)) -> str
+  (if (fx= n 0) s
+    (let* ((r1 (rnd r)) (p (fx+ lo (pick r1 (fx- (len s) lo)))) (r2 (rnd r1)))
+      (damage (cat (sub s 0 p) (bytes-byte (pick r2 256)) (sub s (fx+ p 1) (len s))) lo (fx- n 1) r2))))
+
+;; s with its first token byte set to 255, which keeps the kernels off the rows, so that the portable code decodes them.
+(def- slow-tokens ((s str)) -> str
+  (let ((p (fx+ 30 (fxshr (fxand (bytes-u32-at s 20) 16777215) 5)))) (cat (sub s 0 p) (bytes-byte 255) (sub s (fx+ p 1) (len s)))))
+
+;; Damaged modes and tokens reach every prediction mode, segment and coefficient size; both decoders agree on each file.
+;; Every other file runs on the portable code.
+(def- test-damaged ((s str) (simple bool) (n i64) (r i64) (good i64)) -> i64 (!io)
+  (if (fx= n 0) good
+    (let* ((d1 (damage s 45 (fx+ 1 (fxand n 15)) r)) (d0 (if (fx= (fxand n 1) 0) d1 (slow-tokens d1)))
+           (d (if simple (cat (sub d0 0 20) (bytes-byte (fxor (fxand (byte d0 20) 241) 2)) (sub d0 21 (len d0))) d0)))
+      (test-damaged s simple (fx- n 1) (rnd (fx+ r n))
+                    (fx+ good (agree (cat "damaged file " (str n)) d (fxand (bytes-u32-at d 26) 16383) (fxand (fxshr (bytes-u32-at d 26) 16) 16383)))))))
+
+;; 1 when both decoders take d and give the same picture at half size, 0 when both refuse it.
+(def- agree ((msg str) (d str) (w i64) (h i64)) -> i64 (!io)
+  (match (whole d)
+    ((res/Err _) (check (res/err-p (by-rows d w h (fxshr (fx+ w 1) 1) (fxshr (fx+ h 1) 1) 1)) (cat msg " is refused by both")))
+    ((res/Ok i) (fx+ 1 (same-size msg d i (unwrap (mi/image-to-frame i (wide-lim)) "frame") 1 (fxshr (fx+ w 1) 1) (fxshr (fx+ h 1) 1))))))
+
+;; Lossless files with 1 to 4 random bytes behind the header: transforms, prefix codes, references and pixels.
+(def- test-damaged-lossless ((s str) (lo i64) (n i64) (r i64) (good i64)) -> i64 (!io)
+  (if (fx= n 0) good
+    (let ((h (bytes-u32-at s 21)) (d (damage s lo (fx+ 1 (fxand n 3)) r)))
+      (test-damaged-lossless s lo (fx- n 1) (rnd (fx+ r n))
+                             (fx+ good (agree (cat "damaged lossless file " (str n)) d (fx+ 1 (fxand h 16383)) (fx+ 1 (fxand (fxshr h 14) 16383))))))))
+
+;; All bytes of v.
+(def- tvec-str ((v u8-vec)) -> str (bytes-from-tvec v 0 (u8-vec-len v)))
+
+;; Random bytes from i to the end of v.
+(def- noise ((i i64) (s i64) (v !u8-vec)) -> str
+  (if (fx>= i (u8-vec-len v)) (tvec-str v) (noise (fx+ i 1) (rnd s) (u8-vec-set v i (pick s 256)))))
+
+;; A lossy file with an ALPH chunk of header hd and payload p.
+(def- with-alpha ((s str) (w i64) (h i64) (hd i64) (p str) (more str)) -> str
+  (riff (cat (vp8x (if (fx= (len more) 0) 16 24) w h) (chunk "ALPH" (cat (bytes-byte hd) p)) (sub s 12 (len s)) more)))
+
+;; Raw and lossless alpha with each filter.
+(def- test-alpha ((f i64)) -> i64 (!io)
+  (if (fx= f 4) 0
+    (let ((s (lossy 37 29 60 30 0)))
+      (same "raw alpha" (with-alpha s 37 29 (fxshl f 2) (noise 0 (fx+ f 3) (u8-vec-make (fx* 37 29) 0)) ""))
+      (same "lossless alpha" (with-alpha s 37 29 (fxor 17 (fxshl f 2)) (stream "" 0 37 29 2 (fx+ f 1) nil) ""))
+      (same "lossless alpha with transforms" (with-alpha s 37 29 (fxor 1 (fxshl f 2)) (stream "pg" 0 37 29 2 (fx+ f 1) nil) ""))
+      (same "lossless alpha with a palette" (with-alpha s 37 29 (fxor 1 (fxshl f 2)) (stream (if (fx< f 2) "3p" "p1") 0 37 29 2 (fx+ f 1) nil) ""))
+      (test-alpha (fx+ f 1)))))
+
+;; ---------------------------------------------------------------------------
+;; The public call: limits, budgets, container rules
+;; ---------------------------------------------------------------------------
+
+;; Default limits with other working-memory and work limits.
+(def- limits ((mem i64) (work i64)) -> mt/TileLimits (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 mem work nil))
+(def- thumb ((s str) (n i64) (lim mt/TileLimits)) -> (res/Result mt/ThumbResult str) (mt/media-decode-thumbnail-meta s n n t lim))
+
+;; Fails unless the thumbnail call gives error e.
+(def- refused ((s str) (lim mt/TileLimits) (e str) (msg str)) -> i64 (!io) (check (equal (err-of (thumb s 256 lim)) e) (cat msg ": " (err-of (thumb s 256 lim)))))
+
+;; Prefix codes of one colour (0 bits per pixel), and a stream of them without cache or meta-image.
+(def- one-colour ((g i64) (r i64) (b i64) (acc (list i64))) -> (list i64) (tree-one 0 (tree-one 255 (tree-one b (tree-one r (tree-one g acc))))))
+(def- plain ((w i64) (h i64) (trs (list i64))) -> str (riff (chunk "VP8L" (bits-str (one-colour 77 3 200 (bits 0 3 trs))))))
+
+;; A tile transform of kind k with 2^tb tiles that all hold the colour v.
+(def- tiles ((k i64) (tb i64) (v i64) (acc (list i64))) -> (list i64) (one-colour v v v (bits 0 1 (bits (fx- tb 2) 3 (bits k 2 (bits 1 1 acc))))))
+
+;; True when every pixel of the output is px.
+(def- all-px? ((v u8-vec) (i i64) (px i64)) -> bool (or (fx>= i (u8-vec-len v)) (and (fx= (u8-vec-u32-at v i) px) (all-px? v (fx+ i 4) px))))
+
+;; Default limits take 12 and 48 megapixels; the largest tables and pictures are refused by name.
+(def- test-default-limits () -> i64 (!io)
+  (let* ((lim (mt/tile-default-limits)) (pc (tiles 1 3 0 (tiles 0 3 0 (ll-head 8000 6000)))) (r (unwrap (thumb (plain 8000 6000 (ll-head 8000 6000)) 512 lim) "48 megapixels"))
+         (f (mt/thumbresult-frame r)))
+    (check (and (fx= (mf/frame-width f) 512) (fx= (mf/frame-height f) 384) (all-px? (bytes-of f) 0 4291316995)) "48 megapixels of one colour")
+    (check (equal (err-of (thumb (plain 4000 3000 (ll-head 4000 3000)) 256 lim)) "ok") "12 megapixels")
+    (check (equal (err-of (thumb (plain 8000 6000 pc) 256 lim)) "ok") "48 megapixels with 8x8 tiles")
+    (refused (plain 8000 6000 (tiles 1 2 0 (tiles 0 2 0 (ll-head 8000 6000)))) lim "tile: working memory budget exceeded" "two images of 4x4 tiles")
+    (check (equal (err-of (thumb (grouped 4000 3000 4095) 256 lim)) "ok") "4,096 prefix groups")
+    (refused (grouped 4000 3000 4096) lim "webp: prefix groups exceed limits" "4,097 prefix groups")
+    (refused (grouped 4000 3000 65535) lim "tile: working memory budget exceeded" "65,536 prefix groups")
+    (refused (plain 16384 16384 (ll-head 16384 16384)) lim "tile: work budget exceeded" "268 megapixels")))
+
+;; The n x n thumbnail of s needs exactly mem bytes and work units.
+(def- exact ((msg str) (s str) (n i64) (mem i64) (work i64)) -> i64 (!io)
+  (progn
+    (check (equal (err-of (thumb s n (limits mem work))) "ok") (cat msg ": the exact budgets are enough: " (err-of (thumb s n (limits mem work)))))
+    (check (equal (err-of (thumb s n (limits (fx- mem 4) work))) "tile: working memory budget exceeded") (cat msg ": four bytes less are not"))
+    (check (equal (err-of (thumb s n (limits mem (fx- work 1)))) "tile: work budget exceeded") (cat msg ": one unit less is not"))))
+
+;; A lossless file with a meta-image of 8x8 blocks that names g + 1 prefix groups of one colour (g < 65536).
+(def- grouped ((w i64) (h i64) (g i64)) -> str
+  (riff (chunk "VP8L" (bits-str (groups (fx+ g 1) (one-colour (fxand g 255) (fxshr g 8) 0 (bits 0 1 (bits 1 3 (bits 1 1 (bits 0 1 (bits 0 1 (ll-head w h))))))))))))
+(def- groups ((n i64) (acc (list i64))) -> (list i64) (if (fx= n 0) acc (groups (fx- n 1) (one-colour 77 3 200 acc))))
+
+;; The budgets are exact. Memory: 64 KiB, the output, 32 bytes per output column and row; lossless: ring, rows, tile images, 128 words
+;; per prefix group and its table entries, in words of 4 bytes; lossy: 1,536 bytes per macroblock column. Alpha adds one byte per
+;; output pixel. Work: 16 per output byte, 8 per lossless, 4 per lossy and 4 per alpha pixel, 8 per lossy byte, and for each prefix group
+;; 40 * (1,088 + color cache) + 4,096 and 3 per table entry.
+(def- test-budget-rules () -> i64 (!io)
+  (let* ((fixed (fx+ 65536 (fx* 32 448))) (out (fx* 256 192)) (lossy-s (lossy 640 480 40 30 0)) (vp8 (sub lossy-s 12 (len lossy-s)))
+         (raw (riff (cat (vp8x 16 640 480) (chunk "ALPH" (cat (bytes-byte 0) (noise 0 9 (u8-vec-make 307200 0)))) vp8)))
+         (lossy-work (fx+ (fx+ (fx* 64 out) (fx* 4 307200)) (fx* 8 (bytes-u32-at lossy-s 16)))))
+    (exact "tile images" (plain 4000 3000 (tiles 1 3 0 (tiles 0 4 0 (ll-head 4000 3000)))) 256
+           (fx+ (fx+ fixed (fx* 4 out)) (fxshl (fx+ (fx+ (fx+ 1052552 16000) (fx+ 2051 16000)) (fx+ (fx+ (fx* 500 375) (fx* 250 188)) (fx+ 4106 128))) 2))
+           (fx+ (fx+ 96000000 (fx* 64 out)) (fx* 3 47616)))
+    (exact "prefix groups" (grouped 4000 3000 9) 256
+           (fx+ (fx+ fixed (fx* 4 out)) (fxshl (fx+ (fx+ (fx+ 1052552 16000) (fx+ 2051 16000)) (fx+ (fx+ (fx* 500 375) 2053) 1280)) 2))
+           (fx+ (fx+ 96000000 (fx* 64 out)) (fx* 11 47616)))
+    (exact "prefix tables" (riff (chunk "VP8L" (stream "" 0 300 200 2 5 (ll-head 300 200)))) 30
+           (fx+ (fx+ 65536 (fx+ (fx* 32 50) 2400)) (fxshl (fx+ (fx+ 60000 (fx+ 2051 1200)) (fx+ 128 1024)) 2))
+           (fx+ (fx+ 480000 (fx* 16 2400)) (fx+ 47616 3072)))
+    (exact "lossy" lossy-s 256 (fx+ (fx+ fixed (fx* 4 out)) (fx* 1536 40)) lossy-work)
+    (exact "raw alpha" raw 256 (fx+ (fx+ fixed (fx* 5 out)) (fx* 1536 40)) (fx+ lossy-work (fx* 4 307200)))
+    (exact "lossless alpha" (riff (cat (vp8x 16 640 480) (chunk "ALPH" (cat (bytes-byte 1) (bits-str (one-colour 77 0 0 (bits 0 3 nil))))) vp8)) 256
+           (fx+ (fx+ fixed (fx* 5 out)) (fxshl (fx+ 307200 (fx+ 2051 (fx+ 2560 128))) 2)) (fx+ lossy-work (fx+ 47616 (fx* 4 307200))))))
+
+;; Header bytes of ALPH (reserved bits, preprocessing, filter, compression): the thumbnail has the answer of the full decoder.
+(def- test-alph-header ((hs (list i64))) -> i64 (!io)
+  (if (null hs) 0
+    (let ((s (with-alpha (tiny-lossy) 10 10 (car hs) (noise 0 9 (u8-vec-make 100 0)) "")))
+      (check (equal (err-of (thumb s 256 (mt/tile-default-limits))) (err-of (whole s))) (cat "ALPH header " (str (car hs)) ": " (err-of (whole s))))
+      (test-alph-header (cdr hs)))))
+
+;; Rows and raster give the same thumbnail through the public call, turned or not; ALPH has fixed places.
+(def- test-container () -> i64 (!io)
+  (let* ((s (lossy 640 480 40 30 0)) (vp8 (sub s 12 (len s))) (lim (mt/tile-default-limits)) (place "tile: invalid WebP ALPH chunk placement or flag") (low (limits 1048576 536870912)) (al (chunk "ALPH" (cat (bytes-byte 0) (noise 0 9 (u8-vec-make 307200 0)))))
+         (turned (riff (cat (vp8x 8 640 480) vp8 (exif 6)))) (a (unwrap (thumb turned 200 lim) "raster")) (b (unwrap (thumb turned 200 low) "rows"))
+         (e (unwrap (thumb (with-alpha s 640 480 4 (noise 0 9 (u8-vec-make 307200 0)) (exif 8)) 200 lim) "alpha")) (whole-e (unwrap (whole (with-alpha s 640 480 4 (noise 0 9 (u8-vec-make 307200 0)) "")) "alpha"))
+         (f8 (unwrap (mf/frame-orient (unwrap (mi/image-to-frame whole-e (wide-lim)) "frame") 8 (wide-lim) (wide-plim)) "orient")))
+    (check (and (fx= (mt/thumbresult-orientation b) 6) (mt/thumbresult-orient-applied b) (fx= (mf/frame-width (mt/thumbresult-frame b)) 150)
+                (equal (bytes-of (mt/thumbresult-frame a)) (bytes-of (mt/thumbresult-frame b)))) "turned rows equal the turned raster")
+    (check (equal (bytes-of (mt/thumbresult-frame e)) (bytes-of (unwrap (mr/resize-frame f8 150 200 (mr/ResizeBilinear) (wide-lim) (wide-plim)) "resize"))) "turned picture with alpha")
+    (refused s (limits 200000 536870912) "tile: working memory budget exceeded" "three macroblock rows need more")
+    (refused s (limits 1048576 1000000) "tile: work budget exceeded" "a lossy picture is charged")
+    (refused (riff (cat (vp8x 16 640 480) vp8 al)) lim place "ALPH behind the picture")
+    (refused (riff (cat (vp8x 16 640 480) al al vp8)) lim place "two ALPH chunks")
+    (refused (riff (cat (vp8x 24 640 480) al (exif 1) vp8)) lim place "a chunk between ALPH and VP8")
+    (refused (riff (cat (vp8x 16 640 480) (chunk "ALPH" "") vp8)) lim place "an empty ALPH chunk")
+    (refused (riff (cat (vp8x 0 640 480) al vp8)) lim place "ALPH without the alpha flag")
+    (refused (riff (cat (vp8x 16 10 10) (chunk "ALPH" (bytes-byte 0)) (sub (plain 10 10 (ll-head 10 10)) 12 (len (plain 10 10 (ll-head 10 10)))))) lim place "ALPH before VP8L")
+    (check (equal (err-of (thumb (riff (cat (vp8x 16 640 480) vp8)) 200 lim)) "ok") "the alpha flag without ALPH")
+    (refused (riff (cat (vp8x 2 640 480) vp8)) lim "tile: animated WebP has no thumbnail" "an animated file")
+    (test-alph-header (list 0 16 4 64 128 32 48 2 3))
+    (refused (riff (cat (vp8x 16 640 480) (chunk "ALPH" (cat (bytes-byte 0) "ab")) vp8)) lim "webp: invalid raw ALPH length" "short raw alpha")
+    (refused (riff (cat (vp8x 16 640 480) (chunk "ALPH" (cat (bytes-byte 2) "ab")) vp8)) lim "webp: invalid ALPH compression" "unknown alpha compression")
+    (check (equal (err-of (mt/media-decode-region (riff (cat (vp8x 16 640 480) al vp8)) 0 0 8 8 lim)) "tile: VP8X+ALPH and animated WebP are unsupported in region mode")
+           "regions still refuse alpha")))
+
+(def main () -> str (!io !fs-ro)
+  (test-fixtures (list "1x1" "1x29" "29x1" "alpha_m2" "alpha_m6" "cache11_len15" "colors16" "colors200" "colors2" "colors4" "huff_len15"
+                       "photo_m0" "photo_m4" "photo_m6" "tiles_m4" "tiles_m6"))
+  (test-transforms (list "" "p" "c" "g" "1" "2" "3" "4" "gpc" "cpg" "pcg" "cgp" "p1" "1p" "2c" "g3" "4pc" "pg4" "pgc2") 0)
+  (test-free 0)
+  (test-const-alpha t)
+  (test-const-alpha nil)
+  (let ((n (test-small 400 1 0))) (check (and (fx> n 200) (fx< n 600)) (cat "small pictures that decode, of 800: " (str n))))
+  (test-long-match 0)
+  (test-ring)
+  (test-lossy)
+  (let ((s (lossy 90 70 50 40 2)))
+    (check (fx> (test-damaged s nil 150 1 0) 100) "most damaged files still decode")
+    (check (fx> (test-damaged s t 60 2 0) 40) "most damaged files with the simple filter still decode"))
+  (let ((n (test-damaged-lossless (read-file "tests/data/media/vp8l_photo_m4.webp") 25 200 3 0)))
+    (check (and (fx> n 20) (fx< n 180)) (cat "damaged lossless files that still decode: " (str n))))
+  (test-alpha 0)
+  (test-default-limits)
+  (test-budget-rules)
+  (test-container)
+  "MEDIA_WEBP_ROWS_OK")

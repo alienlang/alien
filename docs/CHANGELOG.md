@@ -512,6 +512,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   a second process, and checks that a refused HTTP listener group leaves no port bound while a single listener serves.
   The hosted run fails if that attack cannot take over even a plain listener, which only Wine may skip.
   The [ACR guide](acr.md#6-native-windows-x64-x86-64-pc-windows-msvc) says what the reuseport calls do on Windows.
+- WebP photos of 12 and 48 megapixels now give thumbnails inside the default 16 MiB of working memory, native and
+  Wasm. Lossy files keep three macroblock rows, lossless ones a ring of the last 1,048,456 pixels. All rows are still
+  decoded, with their loop filter, alpha filter or predictor, but only the rows that the thumbnail samples are turned
+  into RGB. The pixels equal a full decode with the same turn and resize. Still pictures with an `ALPH` plane, which
+  had no thumbnails before, work the same way. The portable lossless decoder also
+  got faster: areas of one colour are filled at once, and pictures with noisy alpha need about a quarter fewer instructions.
 - The audio web test shims now run the live host and hand back what they saw, without judging it. Alien encodes
   each oracle event record, decodes the slab bytes that come back, checks the GC gate's processor counters and
   every worklet ordering log, and settles the live Studio page from its raw text. No check got weaker, and a few

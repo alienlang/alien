@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/media/wasm_parity_test.aln -- Mobile Media Wasm32 codec & media promotion suite (Waves 5..14).
-;;; Builds and runs all 50 promoted modules across all 4 (wasm32-wasi | wasm32-web) x (simd | nosimd) cells
+;;; Builds and runs all 52 promoted modules across all 4 (wasm32-wasi | wasm32-web) x (simd | nosimd) cells
 ;;; under explicit --wasm-max-pages 4096 on pinned Node (v24.19.0) and Bun (1.3.11), comparing canonical
 ;;; UTF-8 SHA-256 transcripts against BOTH live native x86-64 -O2 AND pinned digest constants, plus 4
 ;;; automated negative transport/version self-tests.
@@ -554,7 +554,7 @@
            "((res/Ok enc) (cat (str (len enc)) \":\" (psha enc)))))))) r)")
       "ed4ab3e69a9d0c25d697b7c64d2eae233e8adda6a8dc85d4d711392ab04648fb")))
 
-;; Promoted Wave 12..14 probes (covering webp_anim_enc_geom, webp_anim_enc, media_meta_geom, media_meta, media_tile_geom, media_tile, png_rows, jpeg_thumb, webp_vp8_tile).
+;; Promoted Wave 12..14 probes (covering webp_anim_enc_geom, webp_anim_enc, media_meta_geom, media_meta, media_tile_geom, media_tile, png_rows, jpeg_thumb, webp_vp8_tile, row_sample, webp_rows).
 (def- promoted-w12-probes () -> (list (list str))
   (probe-table
     (probe "w12_webp_anim_enc" ((result res) (image img) (webp w) (webp_anim_enc_geom waeg) (webp_anim_enc wae))
@@ -622,9 +622,37 @@
            "((res/Ok p) (let ((y (vd/vp8yuv-y (car p)))) (cat (str (vd/vp8yuv-width (car p))) \"x\" (str (vd/vp8yuv-height (car p))) \":\" (str (cdr p)) \":\" (psha (bytes-from-tvec y 0 (u8-vec-len y)))))))) "
            "(r2 (match (vt/vp8-decode-yuv-prefix raw 20 90 1 t 10) ((res/Ok _) \"bad\") ((res/Err e) e)))) "
            "(cat r1 \"|\" r2))")
-      "d6ba40d7409f3231097a6a69fdf191f0b25cb2f48a47ac767e4e3a5b4c51422b")))
+      "d6ba40d7409f3231097a6a69fdf191f0b25cb2f48a47ac767e4e3a5b4c51422b")
+    ;; Lossy and lossless WebP thumbnails under limits that only decoding from rows meets, and three 10x10 pictures (VP8L without and with
+    ;; color cache, lossless alpha) with a match of 4,096 pixels, which is an error and no trap.
+    (probe-hex "w15_webp_rows" ((result res) (image img) (webp_vp8_enc ve) (webp_lossless wl) (media_frame mf) (media_tile mt) (row_sample rs))
+      (cat "(let* ((h (psha \"rows\")) (px (u8-vec-copy-str (u8-vec-copy-str (u8-vec-copy-str (u8-vec-make 14700 120) 90 h) 5000 h) 9000 h)) "
+           "(im (match (img/image-make-cs 70 70 3 8 'rgb px) ((res/Ok x) x) ((res/Err e) (error e)))) "
+           "(qx (u8-vec-copy-str (u8-vec-copy-str (u8-vec-make 19600 120) 90 h) 9000 h)) "
+           "(iq (match (img/image-make 70 70 4 8 qx) ((res/Ok x) x) ((res/Err e) (error e)))) "
+           "(a (match (ve/webp-encode-vp8 im 40) ((res/Ok x) x) ((res/Err e) (error e)))) "
+           "(b (match (wl/webp-lossless-encode iq) ((res/Ok x) x) ((res/Err e) (error e)))) "
+           "(la (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 80000 536870912 nil)) "
+           "(lb (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 300000 536870912 nil)) "
+           "(ra (match (mt/media-decode-thumbnail a 16 16 nil la) ((res/Err e) e) ((res/Ok f) (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 1024))))) "
+           "(rb (match (mt/media-decode-thumbnail b 16 16 nil lb) ((res/Err e) e) ((res/Ok f) (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 1024))))) "
+           "(er (lambda ((l mt/TileLimits) (f str)) -> str (match (mt/media-decode-thumbnail f 16 16 nil l) ((res/Err e) e) ((res/Ok _) \"no error\"))))) "
+           "(cat (str (rs/row-taps-size (rs/row-sample-plan 70 70 16 16 1 0 4))) \":\" ra \"|\" rb \"|\" (funcall er lb (phex-dec \""
+           "524946468c000000574542505650384c800000002f094002109040000000245555555555555555555555555555555555555555555555555555555555"
+           "55555555555555555555555555555555555555555555555555555555555555555555350003c017a509fd6f83ecffff31000000000000000000000000"
+           "00000000000000000000000000000000000000000000000000000000"
+           "\")) \"|\" (funcall er lb (phex-dec \""
+           "5249464666000000574542505650384c590000002f094002100609040000405255555555555555555555555555555555555555555555555555555555"
+           "5555555555555555555555555555555555555555555555555555555555555555555555033000d8456942ffdb20fbef7f0c00"
+           "\")) \"|\" (funcall er (mt/tile-default-limits) (phex-dec \""
+           "52494646e400000057454250565038580a00000010000000090000090000414c50487d00000001060904000040525555555555555555555555555555"
+           "55555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555555033000d8456942ffdb20fb"
+           "ef7f0c0000000000000000000000000000000000000000000000000000000000000000000000000000000000565038203f0000003001009d012a0a00"
+           "0a00000080258c00037000feeb5915afffbc4f3c4c816a6d3808a4ca0936695899afbeffff6bc3b78852c9966f75e6b232be0c283743f800"
+           "\"))))")
+      "c93ed8a0c8a142e7512116d47f5559ec3f482af6f27d20930cf42b57a3484b3d")))
 
-;; All 38 promoted Wasm32 parity probes (covering 50 promoted modules).
+;; All 39 promoted Wasm32 parity probes (covering 52 promoted modules).
 (def- promoted-probes () -> (list (list str)) !fs-ro
   (append (promoted-png-webp-probes)
           (append (promoted-deflate-vp8-probes)
@@ -816,7 +844,7 @@
                  (progn (print (cat "[FAIL] wasm32 build " tag " " target " " (nth 1 cell) ": " (s/trim (cat (at b 2) (at b 1))))) 1))))
       (+ f0 (run-probe-cells alien tmp js node-st bun-st tag wasi-src web-src want (cdr cells))))))
 
-;; Runs all 38 promoted probes; returns total failure count.
+;; Runs all 39 promoted probes; returns total failure count.
 (def- run-all-probes ((alien str) (tmp str) (js str) (node-st (pair str str)) (bun-st (pair str str))
                       (ps (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
   (if (null ps)
@@ -1629,7 +1657,7 @@
         "media_filter" "media_pipeline" "media_image" "media_decode" "media_wasm_soak" "w11_decode_splits"
         "w11_media_decode_core" "w11_media_exif" "w11_webp_lossless_decode" "w11_webp_vp8_enc_bool"
         "w11_webp_vp8_enc" "w12_webp_anim_enc" "w12_media_meta" "w12_media_tile" "w13_png_rows" "w13_jpeg_thumb"
-        "w14_webp_vp8_tile"))
+        "w14_webp_vp8_tile" "w15_webp_rows"))
 
 ;; True when xs has no duplicate.
 (def- unique-strs? ((xs (list str))) -> bool
@@ -1766,7 +1794,7 @@
             (print (cond ((equal part "wasm-a") "MEDIA_WASM_PART_OK wasm-a")
                          ((equal part "wasm-b")
                           (cat "MEDIA_WASM_PART_OK wasm-b websdk=" (if (= (nth 1 f-websdk-l) 1) "rt" "build-only")))
-                         (t (cat "MEDIA_WASM_PARITY_ALL_OK modules=50 cells=4 h4=1 websdk="
+                         (t (cat "MEDIA_WASM_PARITY_ALL_OK modules=52 cells=4 h4=1 websdk="
                                  (if (= (nth 1 f-websdk-l) 1) "rt" "build-only") " neg=4"))))
             0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
