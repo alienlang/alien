@@ -780,8 +780,9 @@
           ((fx= (h1rxbuf-nodes rb) 1) (cond ((not (null (h1rxbuf-t0 rb))) (car (h1rxbuf-t0 rb)))
                                             ((not (null (h1rxbuf-t1 rb))) (car (h1rxbuf-t1 rb))) (t (car (h1rxbuf-t2 rb)))))
           (t (bytes-concat (rxbuf-chunks rb)))))
+  ;; Track the longest suffix matching a prefix of CRLFCRLF (0..3 bytes).
   ;; Remember HEAD even while a request is split or parked, so closing control replies omit the body too.
-  (struct H1RxState (head-buf H1RxBuf) (tot i64) (tail str) (phead (? H1Head))
+  (struct H1RxState (head-buf H1RxBuf) (tot i64) (tail i64) (phead (? H1Head))
     (phdr-cnt i64) (pcl i64) (pbody-got i64) (body-buf H1RxBuf) (head-only bool))
   ;; Return chronological head chunk strings currently retained in H1RxState r.
   (def h1rxstate-chunks ((r H1RxState)) -> (list str) (rxbuf-chunks (h1rxstate-head-buf r)))
@@ -789,7 +790,7 @@
   (def h1rxstate-pbody-chunks ((r H1RxState)) -> (list str) (rxbuf-chunks (h1rxstate-body-buf r)))
   ;; Construct an empty idle H1RxState.
   (def- empty-h1-rx () -> H1RxState
-    (let ((eb (make-h1rxbuf nil 0 nil 0 nil 0 0 0))) (make-h1rxstate eb 0 "" nil 0 0 0 eb nil)))
+    (let ((eb (make-h1rxbuf nil 0 nil 0 nil 0 0 0))) (make-h1rxstate eb 0 0 nil 0 0 0 eb nil)))
   ;; Pending non-blocking TX queue (`wire-tot`: unsent wire bytes; `back-tot`: retained backing+node credit bytes;
   ;; `started`: the transport accepted at least one byte of the queued response). With nothing pending, back-tot > 0 marks
   ;; a parked conn (see conn-park).
@@ -1584,7 +1585,7 @@
           (let* ((cr1 (credit-add-body cr0 c0 target how)) (freed1 (or freed0 (fx< delta 0))) (avail (fx- rx-end pos-after-head))
                  (take (if (fx> avail cl) cl avail)) (eb (make-h1rxbuf nil 0 nil 0 nil 0 0 0))
                  (bbuf (if (fx> take 0) (h1rxbuf-push eb (sub rx pos-after-head (fx+ pos-after-head take))) eb))
-                 (rxs (make-h1rxstate eb 0 "" hd n-hdrs cl take bbuf (h1rxstate-head-only (h1conn-rx c0))))
+                 (rxs (make-h1rxstate eb 0 0 hd n-hdrs cl take bbuf (h1rxstate-head-only (h1conn-rx c0))))
                  (dl (fx+ now-ns (fx* (h1opts-body-timeout-ms opts) 1000000)))
                  (c1 (conn-set-state c0 (H1-PHASE-BODY) t (h1conn-handled c0) target dl rxs (empty-h1-tx)))
                  (npos (fx+ pos-after-head take)))
@@ -1639,16 +1640,30 @@
           (cond ((fx< cr 0) -1)
                 ((and (fx= (byte rx (fx+ cr 1)) 10) (fx= (byte rx (fx+ cr 2)) 13) (fx= (byte rx (fx+ cr 3)) 10)) cr)
                 (t (find-crlfcrlf-in rx (fx+ cr 1) lim)))))))
+  ;; Advance the incomplete suffix over at most the last three bytes of a fragment.
+  (def- head-tail-after ((tail i64) (s str) (pos i64) (end i64)) -> i64
+    (if (fx>= pos end) tail
+      (let ((b (byte s pos)))
+        (head-tail-after
+          (cond ((fx= b 13) (if (fx= tail 2) 3 1)) ((fx= b 10) (fxshl (fxand tail 1) 1)) (t 0))
+          s (fx+ pos 1) end))))
+  ;; Return bytes consumed by the earliest boundary-spanning CRLFCRLF, or zero if absent.
+  (def- head-overlap-take ((tail i64) (s str) (pos i64) (avail i64)) -> i64
+    (let ((n (fx- 4 tail)))
+      (if (and (fx> tail 0) (fx>= avail n)
+               (string-eq-at s pos (cond ((fx= n 1) "\n") ((fx= n 2) "\r\n") (t "\n\r\n"))))
+        n 0)))
   ;; Check positive credit growth BEFORE materializing a retained head chunk, apply signed delta (releasing compacted
   ;; nodes on tier promotion), and propagate freed=true to wake shared-credit waiters when delta < 0.
   (def- stash-head-chunk ((conn H1Conn) (credit H1Credit) (opts H1Opts) (rx str) (pos i64) (rx-end i64) (rtot i64)
-                          (tail str) (old-hb H1RxBuf) (dl i64) (freed bool) (out (list str)) (hcalls i64))
+                          (tail i64) (old-hb H1RxBuf) (dl i64) (freed bool) (out (list str)) (hcalls i64))
     -> (tuple i64 H1Conn H1Credit i64 bool (list str) i64)
     (let* ((avail (fx- rx-end pos)) (delta (fx+ (fx* 2 avail) (fx* (rxbuf-push-node-delta old-hb avail) (H1-CHUNK-NODE-OVERHEAD)))) (how (head-credit conn credit opts delta)))
       (if (fx= how 0)
         (vec 1 (h1conn-with-backpressured conn t) credit pos freed out hcalls)
         (let* ((chunk (sub rx pos rx-end)) (cr1 (credit-add-used credit delta)) (cr2 (if (fx= how 2) (h1credit-with-solo cr1 (solo-id conn)) cr1))
-               (rxs1 (make-h1rxstate (h1rxbuf-push old-hb chunk) (fx+ rtot avail) (next-overlap-tail tail chunk) nil 0 0 0
+               (rxs1 (make-h1rxstate (h1rxbuf-push old-hb chunk) (fx+ rtot avail)
+                       (head-tail-after tail chunk (if (fx> avail 3) (fx- avail 3) 0) avail) nil 0 0 0
                        (make-h1rxbuf nil 0 nil 0 nil 0 0 0) (h1rxstate-head-only (h1conn-rx conn)))))
           (vec 1 (conn-set-state conn (H1-PHASE-HEAD) t (h1conn-handled conn)
                    (clamp0 (fx+ (h1conn-held-credit conn) delta)) dl rxs1 (empty-h1-tx))
@@ -1668,15 +1683,15 @@
           (cond
             ((fx>= hit 0) (process-found-head conn credit opts rx pos hit pos (fx+ hit 4) rx rx-off rx-end now-ns env freed out hcalls handler write-fn))
             ((fx>= avail (fx+ max-hdr 4)) (ctrl-err-7 conn credit opts now-ns 431 (wt/http-status-reason 431) rx-end rx-off freed out hcalls write-fn))
-            (t (stash-head-chunk conn credit opts rx pos rx-end 0 "" (make-h1rxbuf nil 0 nil 0 nil 0 0 0)
+            (t (stash-head-chunk conn credit opts rx pos rx-end 0 0 (make-h1rxbuf nil 0 nil 0 nil 0 0 0)
                  (fx+ now-ns (fx* (h1opts-header-timeout-ms opts) 1000000)) freed out hcalls))))
-        (let* ((tail (h1rxstate-tail rxs)) (tlen (len tail)) (pfx-n (if (fx< avail 3) avail 3))
-               (bhit (string-find (cat tail (sub rx pos (fx+ pos pfx-n))) "\r\n\r\n" 0))
-               (ihit (if (fx>= bhit 0) -1 (find-crlfcrlf-in rx pos scan-lim))))
+        (let* ((tail (h1rxstate-tail rxs)) (btake (head-overlap-take tail rx pos avail))
+               (take (if (fx> btake 0) btake
+                       (let ((hit (find-crlfcrlf-in rx pos scan-lim)))
+                         (if (fx< hit 0) 0 (fx- (fx+ hit 4) pos))))))
           (cond
-            ((or (fx>= bhit 0) (fx>= ihit 0))
-             (let* ((take (if (fx>= bhit 0) (fx- (fx+ bhit 4) tlen) (fx- (fx+ ihit 4) pos)))
-                    (hend (if (fx>= bhit 0) (fx+ (fx- rtot tlen) bhit) (fx+ rtot (fx- ihit pos)))))
+            ((fx> take 0)
+             (let ((hend (fx- (fx+ rtot take) 4)))
                (if (fx> hend max-hdr)
                  (ctrl-err-7 conn credit opts now-ns 431 (wt/http-status-reason 431) (fx+ pos take) rx-off freed out hcalls write-fn)
                  (let* ((old-hb (h1rxstate-head-buf rxs))
@@ -1699,7 +1714,7 @@
            (take (if (fx< avail need) avail need)) (npos (fx+ pos take))
            (bbuf1 (h1rxbuf-push (h1rxstate-body-buf rxs) (sub rx pos npos))) (got1 (fx+ got take)))
       (if (or (null hd) (fx< got1 cl))
-        (vec 1 (h1conn-with-rx conn (make-h1rxstate (make-h1rxbuf nil 0 nil 0 nil 0 0 0) 0 "" hd (h1rxstate-phdr-cnt rxs) cl got1 bbuf1 (h1rxstate-head-only rxs)))
+        (vec 1 (h1conn-with-rx conn (make-h1rxstate (make-h1rxbuf nil 0 nil 0 nil 0 0 0) 0 0 hd (h1rxstate-phdr-cnt rxs) cl got1 bbuf1 (h1rxstate-head-only rxs)))
              credit npos freed out hcalls)
         (let ((dres (dispatch-parsed-req conn credit opts hd "" 0 (h1rxbuf-flatten bbuf1) t now-ns env (h1conn-hc conn) out handler write-fn)))
           (if (fx= (at dres 0) 3) (vec 1 (repark conn (at dres 1) opts now-ns) credit pos freed out hcalls)

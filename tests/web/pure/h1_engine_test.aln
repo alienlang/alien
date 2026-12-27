@@ -1606,6 +1606,41 @@
       (:eq "refused HEAD 503 is head only" (late no-head) (head-error 503 "Service Unavailable"))
       (:eq "refused GET 503 keeps its body" (late no-get) (h1/build-err-wire 503 "Service Unavailable")))))
 
+;; Honor every split of the four-byte head terminator, even when more bytes are already in the backing string.
+(def- check-head-overlap ((k i64)) -> bool !try
+  (let* ((opts (test-opts)) (h (fixed-handler "ok")) (w (full-writer))
+         (req "GET / HTTP/1.1\r\nHost: h\r\nX-Extra: yes\r\n\r\n")
+         (wire (cat "skip" req req)) (n (len req)) (left (fx+ (fx- n 4) k))
+         (s1 (h1/web-h1-conn-step (mk-conn 91 91 "peer" opts) (h1/default-h1-credit) opts
+               wire 4 left nil 2000000 0 h w))
+         (mid (if (fx< k 3) 1 0)) (sent (fx+ left mid))
+         (sm (h1/web-h1-conn-step (sr@ :conn s1) (sr@ :cr s1) opts
+               wire (fx+ 4 left) mid nil 2001000 0 h w))
+         (s2 (h1/web-h1-conn-step (sr@ :conn sm) (sr@ :cr sm) opts
+               wire (fx+ 4 sent) (fx- (fx* 2 n) sent) nil 2002000 0 h w))
+         (want (oracle-wire req t h)))
+    (chk-all
+      (:= "split delimiter: incomplete slice consumed" (sr@ :n s1) left)
+      (:= "split delimiter: middle slice consumed" (sr@ :n sm) mid)
+      ("split delimiter: no early handler or output"
+        (fx= (sr@ :calls s1) 0) (fx= (sr@ :calls sm) 0) (equal (sr@ :out s1) "") (equal (sr@ :out sm) ""))
+      (:= "split delimiter: do not enter body phase early" (sr@ :phase sm) (h1/H1-PHASE-HEAD))
+      (:= "split delimiter: rest of pipeline consumed" (sr@ :n s2) (fx- (fx* 2 n) sent))
+      (:= "split delimiter: two requests dispatched" (sr@ :calls s2) 2)
+      (:eq "split delimiter: byte-exact responses" (sr@ :out s2) (cat want want)))))
+
+;; A non-LF byte invalidates a carried CR suffix without hiding the real delimiter later in the input.
+(def- check-head-overlap-miss () -> bool !try
+  (let* ((opts (test-opts)) (h (fixed-handler "unused"))
+         (wire "GET / HTTP/1.1\r\nHost: h\r\nX-Extra: yes\rX\r\n\r\n")
+         (n (fx- (len wire) 5))
+         (s1 (step-f (mk-conn 92 92 "peer" opts) (h1/default-h1-credit) opts (sub wire 0 n) 2000000 h))
+         (s2 (step-fsr s1 opts (sub wire n (len wire)) 2001000 h)))
+    (chk-all
+      (:= "delimiter miss: no early handler call" (sr@ :calls s1) 0)
+      (:= "delimiter miss: rejected at actual delimiter" (sr@ :n s2) 5)
+      ("delimiter miss: preserves malformed header error" (closed-status-p s2 "HTTP/1.1 400 ")))))
+
 ;; Run all H1 engine parity, streaming, containment, and 768-slot credit-stress tests.
 (def main () -> str !try
   (let* ((r (make-test-router))
@@ -1626,4 +1661,6 @@
     (test-idle-caches-leave-tx-room) (test-stalled-peer-blocks-nobody)
     (test-impossible-body-413) (test-credit-shares)
     (test-pinned-credit-admits-new-conns)
+    (check-head-overlap 0) (check-head-overlap 1) (check-head-overlap 2) (check-head-overlap 3)
+    (check-head-overlap-miss)
     "PASS h1_engine_test"))
