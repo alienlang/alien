@@ -261,13 +261,41 @@
         (let ((_chk (check (and ok0 (fx= a0 10) (not ok1)) "M6: FastBuffered did not truncate at first bad frame")))
           (check (fx= (w/wal-fast-close l2 b3) 0) "m6p1 final close failed"))))))
 
+;; The first PK past the capacity, a negative one and one whose slot position overflows i61 are refused by put before
+;; any write, and by replay when a well-formed record carries them; the last PK of the capacity is accepted by both.
+(def- capacity-test ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((d (cat dir "/cap")) (_m (sys-mkdir d)) (l0 (must-open (w/wal-fast-create d 16 (w/FastUnbuffered))))
+         ((b0 !u8-vec) (w/wal-fast-put l0 (w/wal-fast-state l0) 15 -4 5 6))
+         (_c (check (fx= (w/wal-fast-close l0 b0) 0) "capacity close failed"))
+         (_r (capacity-reject d (list 16 -1 46116860184273880 1152921504606846975)))
+         (l1 (must-open (w/wal-fast-open d 16 (w/FastSync)))) (b1 (w/wal-fast-state l1)))
+    (bind ((ok bool) (a i64) (b i64) (c i64)) (w/wal-fast-get l1 b1 15)
+      (let ((_v (check (and ok (fx= a -4) (fx= b 5) (fx= c 6)) "last slot of the capacity was lost")))
+        (check (fx= (w/wal-fast-close l1 b1) 0) "capacity reopen close failed")))))
+
+;; Refuse each of pks in a put, then in a log image that appends a CRC-valid record for it after the first record.
+(def- capacity-reject ((d str) (pks (list i64))) -> i64 (!fs !fs-ro !try)
+  (if (null pks) 0
+    (let* ((path (cat d "/fast.adbw")) (raw (read-file path)) (log (must-open (w/wal-fast-open d 16 (w/FastUnbuffered))))
+           (r (res/from-try (xa-try (lambda () -> i64 (len (w/wal-fast-put log (w/wal-fast-state log) (car pks) 1 2 3))))))
+           (_p (check (match r ((res/Err e) (fx>= (string-find e "key or value out of range" 0) 0)) ((res/Ok _) nil))
+                 (cat "put accepted pk " (str (car pks)))))
+           (_a (check (fx= (w/wal-fast-abort log) 0) "abort after refused put failed"))
+           (_s (check (equal (read-file path) raw) "a refused put reached the file"))
+           (rec (cat (sub raw 24 28) (bytes-u64 2) (bytes-u64 (car pks)) (bytes-u64 1) (bytes-u64 2) (bytes-u64 3)))
+           (_w (bytes-write-file (cat raw rec (bytes-u32 (crc32c-str 0 rec 0 44))) path 420))
+           (_o (check (not (w/wal-fast-open d 16 (w/FastUnbuffered))) (cat "replay accepted pk " (str (car pks)))))
+           (_b (bytes-write-file raw path 420)))
+      (capacity-reject d (cdr pks)))))
+
 ;; Exercise the disk modes and failure cases in one private directory tree.
 (def- check-disk ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((_cf (create-fault-test dir))
          (_ (kill-test dir))
          (_s (replay-tail dir "partial torn record"))
          (_c (replay-tail dir "012345678901234567890123456789012345678901234567"))
-         (_ck (checkpoint-test dir)) (_v (victim-test dir)) (_buf (buffered-test dir)) (_m6 (m6-p1-test dir)))
+         (_ck (checkpoint-test dir)) (_v (victim-test dir)) (_buf (buffered-test dir)) (_m6 (m6-p1-test dir))
+         (_cap (capacity-test dir)))
     (corrupt-checkpoint dir)))
 
 ;; Parse fixture data exactly as a supplied document or needle would be parsed.

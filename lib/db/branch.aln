@@ -69,29 +69,73 @@
     (or (eq a b) (and (not (null a)) (not (null b)) (fx= (dbt/dbrow-pk a) (dbt/dbrow-pk b))
       (let ((av (dbt/dbrow-vals a)) (bv (dbt/dbrow-vals b))) (and (fx= (len av) (len bv)) (vals-same av bv 0))))))
 
-  ;; Merge ordered PK streams, emitting only changed rows.
-  (def- diff-rows ((a (list dbt/DbRow)) (b (list dbt/DbRow)) (tid i64) (acc (list RowChange))) -> (list RowChange)
+  ;; Merge two PK lists sorted against direction up (true: ascending) onto acc, so the result is sorted along it. A PK
+  ;; in both lists is kept once.
+  (def- merge-onto ((a (list i64)) (b (list i64)) (up bool) (acc (list i64))) -> (list i64)
     (cond
-      ((and (null a) (null b)) acc)
-      ((or (null b) (and (not (null a)) (fx< (dbt/dbrow-pk (car a)) (dbt/dbrow-pk (car b)))))
-       (diff-rows (cdr a) b tid (cons (Deleted tid (car a)) acc)))
-      ((or (null a) (fx> (dbt/dbrow-pk (car a)) (dbt/dbrow-pk (car b))))
-       (diff-rows a (cdr b) tid (cons (Inserted tid (car b)) acc)))
-      (t (diff-rows (cdr a) (cdr b) tid
-           (if (branch-row-equal (car a) (car b)) acc (cons (Updated tid (car a) (car b)) acc))))))
+      ((null a) (if (null b) acc (merge-onto b a up acc)))
+      ((or (null b) (if up (fx> (car a) (car b)) (fx< (car a) (car b)))) (merge-onto (cdr a) b up (cons (car a) acc)))
+      ((fx= (car a) (car b)) (merge-onto (cdr a) b up acc))
+      (t (merge-onto a (cdr b) up (cons (car b) acc)))))
 
-  ;; Use a sorted union so diffs and conflicting writes have stable order.
+  ;; The list xs without its first n elements.
+  (def- skip ((xs (list i64)) (n i64)) -> (list i64) (if (fx= n 0) xs (skip (cdr xs) (fx- n 1))))
+
+  ;; First n PKs of xs without repeats, sorted along direction up by merge sort.
+  (def- sort-pks ((xs (list i64)) (n i64) (up bool)) -> (list i64)
+    (if (fx<= n 1)
+      (if (fx= n 0) nil (cons (car xs) nil))
+      (let ((h (fxshr n 1))) (merge-onto (sort-pks xs h (not up)) (sort-pks (skip xs h) (fx- n h) (not up)) up nil))))
+
+  ;; Count the PKs of ks absent from row map a.
+  (def- count-new ((a (map i64 dbt/DbRow)) (ks (list i64)) (n i64)) -> i64
+    (if (null ks) n (count-new a (cdr ks) (if (has a (car ks)) n (fx+ n 1)))))
+
+  ;; Push onto acc the PKs whose row object in b is not the one in a, in no particular order.
+  (def- unshared-pks ((a (map i64 dbt/DbRow)) (b (map i64 dbt/DbRow)) (acc (list i64))) -> (list i64)
+    (map-fold (lambda ((acc (list i64)) (pk i64) (y dbt/DbRow)) -> (list i64) (if (eq (get a pk) y) acc (cons pk acc)))
+              acc b))
+
+  ;; Push the change of every PK of ks from row map a to row map b onto acc, skipping rows with the same values.
+  (def- push-changes ((a (map i64 dbt/DbRow)) (b (map i64 dbt/DbRow)) (ks (list i64)) (tid i64) (acc (list RowChange)))
+      -> (list RowChange)
+    (if (null ks)
+      acc
+      (let ((x (get a (car ks))) (y (get b (car ks))))
+        (push-changes a b (cdr ks) tid
+          (cond
+            ((null x) (if (null y) acc (cons (Inserted tid y) acc)))
+            ((null y) (cons (Deleted tid x) acc))
+            ((branch-row-equal x y) acc)
+            (t (cons (Updated tid x y) acc)))))))
+
+  ;; PKs of an index tree in descending order, ahead of acc.
+  (def- tree-pks ((tree bt/OrdTree) (acc (list i64))) -> (list i64)
+    (match tree (bt/OrdEmpty acc) ((bt/OrdNode _ _ k l r) (tree-pks r (cons (bt/ordkey-pk k) (tree-pks l acc))))))
+
+  ;; Row map of an optional table.
+  (def- rows-of ((td (? st/TableData))) -> (map i64 dbt/DbRow) (if (null td) (map) (st/tabledata-rows td)))
+
+  ;; PKs of an optional table in descending order.
+  (def- pks-of ((td (? st/TableData))) -> (list i64) (if (null td) nil (tree-pks (st/tabledata-pk-ord td) nil)))
+
+  ;; Push the changes of table tid from version x to version y onto acc in ascending PK order. Versions share untouched
+  ;; rows, so one pass over y finds the few new row objects, and one over x (repeating the updated PKs) runs only when the
+  ;; counts show deletions; those PKs are sorted. Past an eighth of the rows, visit every PK in tree order instead.
+  (def- diff-rows ((x (? st/TableData)) (y (? st/TableData)) (tid i64) (acc (list RowChange))) -> (list RowChange)
+    (let* ((a (rows-of x)) (b (rows-of y)) (na (len a)) (nb (len b)) (cap (fxshr nb 3)))
+      (push-changes a b
+        (if (or (fx= na 0) (fx= nb 0) (fx> (fx- na nb) cap) (fx> (fx- nb na) cap))
+          (merge-onto (pks-of x) (pks-of y) t nil)
+          (let ((ks (unshared-pks a b nil)))
+            (if (fx> (len ks) cap)
+              (merge-onto (pks-of x) (pks-of y) t nil)
+              (let ((all (if (fx= (fx+ na (count-new a ks 0)) nb) ks (unshared-pks b a ks)))) (sort-pks all (len all) t)))))
+        tid acc)))
+
+  ;; Use a sorted union so diffs and conflicting writes have stable order (map-keys lists integers in ascending order).
   (def- table-ids ((a (map i64 st/TableData)) (b (map i64 st/TableData))) -> (list i64)
-    (bt/ord-range (id-tree (append (map-keys a) (extra-ids a (map-keys b) nil)) (bt/ord-empty))
-      (dbt/DbInt (dbt/DB-I61-MIN)) (dbt/DbInt (dbt/DB-I61-MAX)) -1))
-
-  ;; Reuse the storage tree's numeric sort order.
-  (def- id-tree ((ids (list i64)) (tree bt/OrdTree)) -> bt/OrdTree
-    (if (null ids) tree (id-tree (cdr ids) (bt/ord-insert tree (dbt/DbInt (car ids)) (car ids)))))
-
-  ;; Add only ids not already enumerated in the first map.
-  (def- extra-ids ((a (map i64 st/TableData)) (ids (list i64)) (acc (list i64))) -> (list i64)
-    (if (null ids) acc (extra-ids a (cdr ids) (if (has a (car ids)) acc (cons (car ids) acc)))))
+    (merge-onto (reverse (map-keys a)) (reverse (map-keys b)) t nil))
 
   ;; Skip shared tables completely; inspect only tables whose persistent roots differ.
   (def- diff-tables ((a st/DbSnap) (b st/DbSnap) (ids (list i64)) (acc (list RowChange))) -> (list RowChange)
@@ -99,7 +143,7 @@
       (let* ((id (car ids)) (x (get (st/dbsnap-tables a) id)) (y (get (st/dbsnap-tables b) id)))
         (diff-tables a b (cdr ids)
           (if (or (eq x y) (and (not (null x)) (not (null y)) (eq (st/tabledata-rows x) (st/tabledata-rows y))))
-            acc (diff-rows (st/db-snap-all-rows a id) (st/db-snap-all-rows b id) id acc))))))
+            acc (diff-rows x y id acc))))))
 
   ;; Compute an exact row-only diff in table-id then PK order; DDL is not a row change.
   (def branch-diff ((a st/DbSnap) (b st/DbSnap)) -> (list RowChange)
