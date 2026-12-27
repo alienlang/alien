@@ -148,3 +148,28 @@ cc -O3 -Wall -Wextra bench/zstd/bench_compress_libzstd.c -lzstd -o /tmp/bench_co
 ```
 
 The 24 rounds are the point of that command, since they're what balance both row shapes at once. Add `--allow-clamped` when you want the Alien ceiling arm beside the level 9, 12 and 19 reference arms. Use `--levels` and `--corpora` to cut the sweep down while iterating, and expect any shorter round count to come back labeled unbalanced where its rows don't complete whole cycles.
+
+## Cross-target profiler
+
+[`check_zstd_cross_target.aln`](check_zstd_cross_target.aln) measures what the timings above don't: whether the same codec survives three targets with its size, digests and allocation counters intact. It compiles its own callers and workers into a temporary directory, so nothing in it comes from an earlier run.
+
+- **Optimizer:** each library module compiles directly, since `checked_functions` counts functions owned by the file being compiled and a wrapper with one `main` would report 1 however many kernels the flag named. Every module runs whole under `--fail-on-opt-fallback` and again with `--opt-notes-fn` naming its hot kernels, on x86-64 and aarch64-linux, plus a real `-O2 --verify-ir` object build. A positive control comes first on each target: naming `zstd_huff/raw-to-u8` has to exit 2 with `target_bailout_count=2`, because zeros elsewhere mean nothing if the gate has stopped tripping.
+- **Sizes:** standalone `-Os` and `-O2` binaries for both native targets, plus compact stripped wasm32. Decoder binaries also get scanned for encoder and workspace symbols, and every scan carries a positive control so a missing name table can't look like a clean decoder.
+- **Parity:** seven frames covering multi-block, four-stream Huffman, RLE, predefined and compressed FSE tables, and the paired depth-9 path, along with one frame the system encoder writes itself. Stateless and workspace SHA-256 digests must match `zstd -dc` on x86-64, aarch64 under qemu and compact wasm32 under Node, and the workers report the pair-pending flag so a silent fallback can't pass as paired coverage.
+- **Allocation:** identical setup, then zero rounds against many, under `--gc-stats --gc-size 65536` at `-O1`, `-O2` and `-Os`. Equal counters are what make the claim exactly 0 B per round.
+
+```sh
+export PATH="$PWD/build:$PATH"
+./bench/zstd/check_zstd_cross_target.aln
+./bench/zstd/check_zstd_cross_target.aln --only parity --qemu /path/to/qemu-aarch64
+```
+
+Parity needs `qemu-aarch64`, `node` and the `zstd` CLI on PATH or named by flag, and the environment reaches them unchanged. A missing tool costs its own target and the run exits 77, while every target that can run still does.
+
+The profiler doesn't pretend the optimizer picture is clean. Three modules genuinely carry no fallbacks, and the rest get their exact measured counts pinned as ceilings, so a new one fails the run while a fix shows up as headroom. Named-kernel runs match the whole-module counts everywhere except `zstd_seq`, where naming `zstd_huff/raw-to-u8` surfaces both of its clones instead of the one the whole-module run reaches inlined, so that module carries a separate kernel ceiling of 2.
+
+- **Clean on both targets:** `zstd` (89 checked functions on x86-64, 91 on AArch64), `zstd_wksp` (36 and 36), and `zstd_checked` (30 and 43). `compress.zstd_huff_enc` is clean on AArch64 as well.
+- **Pinned ceilings, x86-64 then AArch64:** `compress.zstd_fse_enc` 14 and 8, `zstd_huff` 5 and 5, `zstd_fse` 2 and 1, `compress.zstd_huff_enc` 2 and 0, and `zstd_seq` 1 and 1 whole-module.
+- **Where they come from:** the FSE encoder accounts for eight PWF `proof_killed` notes on each target, two per reverse writer, where a runtime `u64` conversion call kills the writable-flag proof. Everything else is LICM `reg_pressure_cap`, which is also why the counts fall on AArch64 with its wider register file.
+
+Those are library and compiler work, not something a profiler should paper over. What the profiler owes the next person is a number that moves when the code does.
