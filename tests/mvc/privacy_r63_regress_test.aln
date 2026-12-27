@@ -5,10 +5,13 @@
 (import result :as res)
 (import db.types :as dbt)
 (import db.store :as st)
+(import dw.column :as dwc)
+(import dw.schema :as dws)
 (import privacy.policy :as pol)
 (import privacy.erasure :as era)
 (import mvc.privacy :as mp)
 (import mvc.dw_proj :as dwpj)
+(import mvc.warehouse :as wh)
 (import mvc.ml :as ml)
 (import mvc_test_kit :only (check err-p ok))
 
@@ -162,6 +165,110 @@
       (check "shadow snapshot keeps all four rows" (fx= (len keys) 4))
       (check "shadow snapshot keeps negative key" (fx= (dbt/dbrow-pk (car keys)) -5)))))
 
+;; Match the validation error for invalid columns with otherwise consistent owner and consent fields.
+(def- projection-columns-rejected-p ((policy pol/PrivacyPolicy) (proj dwpj/DwProjectionSpec)
+                                      (sc dws/DwSchema)) -> bool
+  (match (dwpj/mvc-dw-validate-proj-spec policy proj (dwc/dw-table-from-stripes sc (pvec-empty)))
+    ((res/Err e) (equal e "mvc-dw-validate: DwTable columns violate validated DwProjectionSpec or PrivacyPolicy"))
+    (_ nil)))
+
+;; Reject duplicate names even when the projection and table agree positionally, and reject a different live layout.
+(def- projection-column-tests () -> bool
+  (let* ((policy (ok (pol/privacy-policy-new "notes" 20 "owner"
+                       (list (pol/privacy-rule-new "id" (pol/VIS-PUBLIC) 3 0 nil)
+                             (pol/privacy-rule-new "owner" (pol/VIS-PUBLIC) 3 0 nil)
+                             (pol/privacy-rule-new "x" (pol/VIS-PUBLIC) 3 0 nil)))))
+         (x (dbt/make-coldef "x" 'i64 nil ""))
+         (src-cols (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "owner" 'i64 nil "") x))
+         (src (dbt/make-tableschema 20 "notes" 1 "id" src-cols nil 'full))
+         (duplicate-src (dbt/make-tableschema 20 "notes" 1 "id" (append src-cols (list x)) nil 'full))
+         (proj (ok (dwpj/mvc-dw-derive-schema src policy)))
+         (duplicate-proj (ok (dwpj/mvc-dw-derive-schema duplicate-src policy)))
+         (prefix (pvec-push (pvec-push (pvec-empty) (dws/make-dwcoldef "id" (dws/DwI64) nil))
+                            (dws/make-dwcoldef "owner" (dws/DwI64) nil)))
+         (cols (pvec-push prefix (dws/make-dwcoldef "x" (dws/DwI64) nil)))
+         (pk (pvec-push (pvec-empty) 0))
+         (duplicate (dws/make-dwschema "notes" (pvec-push cols (dws/make-dwcoldef "x" (dws/DwI64) nil)) pk 0))
+         (mismatch (ok (dws/dw-make-schema "notes" prefix pk)))
+         (duplicates-rejected (projection-columns-rejected-p policy duplicate-proj duplicate))
+         (mismatch-rejected (projection-columns-rejected-p policy proj mismatch)))
+    (check (cat "projection column rejection: duplicate names=" (str duplicates-rejected)
+                ", mismatched live columns=" (str mismatch-rejected))
+           (and duplicates-rejected mismatch-rejected))))
+
+;; A valid self-join runs for an admin and is explicitly refused for an owner.
+(def- warehouse-self-join-tests () -> bool
+  (let* ((policy (notes-policy))
+         (proj (ok (dwpj/mvc-dw-derive-schema (notes-schema) policy)))
+         (consent (lambda ((u i64)) -> i64 0))
+         (erased (lambda ((u i64)) -> bool nil))
+         (view (ok (wh/mvc-dw-view-open (st/dbengine-snap (seeded-engine)) proj consent erased)))
+         (query "(query :from notes :join ((inner (as notes n2) :on (= notes.id n2.id))) :select ((count *)))")
+         (admin (wh/mvc-dw-query-admin-aql view (wh/make-mvcwhconfig 1) policy
+                  (pol/make-viewerauth 8 1) consent erased query))
+         (owner (wh/mvc-dw-query-owner-aql view policy (pol/make-viewerauth 7 0) consent erased query)))
+    (and (check "admin self-join returns all four rows in the count"
+           (match admin ((res/Ok r) (equal (wh/mvc-dw-result->lines r) (list "4"))) (_ nil)))
+         (check "owner self-join is refused"
+           (match owner
+             ((res/Err e) (equal e "mvc-dw-owner-aql: joins and foreign table scans are disallowed"))
+             (_ nil))))))
+
+;; Wrap synthetic chunks as a materialized table, bypassing builders that normalize NULL payloads.
+(def- owner-test-table ((chunks (pvec dwc/DwChunk)) (rows i64)) -> dwc/DwTable
+  (let* ((cols (pvec-push (pvec-push (pvec-empty) (dws/make-dwcoldef "id" (dws/DwI64) nil))
+                         (dws/make-dwcoldef "owner" (dws/DwI64) t)))
+         (sc (ok (dws/dw-make-schema "notes" cols (pvec-push (pvec-empty) 0))))
+         (stripe (dwc/make-dwstripe rows chunks (pvec-empty) (pvec-empty) (pvec-empty))))
+    (dwc/dw-table-from-stripes sc (pvec-push (pvec-empty) stripe))))
+
+;; Give every row in a chunk the same primary key so the surviving chunk is easy to identify.
+(def- owner-test-chunk ((n i64) (pk i64) (owner dwc/DwColChunk)) -> dwc/DwChunk
+  (dwc/make-dwchunk n (pvec-push (pvec-push (pvec-empty) (dwc/ChunkI64 (i64-vec-make n pk) nil)) owner)))
+
+;; A NULL owner can retain a matching payload on disk. Wrong physical types must also be skipped.
+(def- warehouse-owner-tests () -> bool
+  (let* ((policy (notes-policy))
+         (proj (ok (dwpj/mvc-dw-derive-schema (notes-schema) policy)))
+         (empty (dwc/make-dwchunk 0 (pvec-empty)))
+         (keys (i64-vec-set (i64-vec-make 2 42) 0 41))
+         (owners (dwc/ChunkI64 (i64-vec-make 2 1) (i64-vec-make 1 2)))
+         (nullable (dwc/make-dwchunk 2 (pvec-push (pvec-push (pvec-empty) (dwc/ChunkI64 keys nil)) owners)))
+         (bools (owner-test-chunk 1 43 (dwc/ChunkBool (u8-vec-make 1 1) nil)))
+         (ints (owner-test-chunk 1 44 (dwc/ChunkI32 (i32-vec-make 1 1) nil)))
+         (chunks (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) empty) nullable) bools) ints))
+         (tbl (owner-test-table chunks 4))
+         (filtered (ok (dwpj/mvc-dw-filter-table-rows policy proj tbl 1
+                         (lambda ((u i64)) -> i64 0)
+                         (lambda ((u i64)) -> bool nil))))
+         (stripe (pvec-ref (dwc/dwtable-stripes filtered) 0))
+         (cols (dwc/dwchunk-cols (pvec-ref (dwc/dwstripe-chunks stripe) 0))))
+    (and (check "owner fence keeps only the valid i64 row" (fx= (dwc/dwtable-total-rows filtered) 1))
+         (check "owner fence keeps the expected row" (fx= (dwc/dw-col-i64-at (pvec-ref cols 0) 0) 42)))))
+
+;; Lookups on a valid owner run in erasure/consent order, even when the requested owner differs.
+(def main-owner-lookups () -> i64 (!try)
+  (let* ((policy (ok (pol/privacy-policy-new "notes" 20 "owner"
+                       (list (pol/privacy-rule-new "id" (pol/VIS-PUBLIC) 3 0 nil)
+                             (pol/privacy-rule-new "owner" (pol/VIS-PUBLIC) 3 0 t)))))
+         (proj (ok (dwpj/mvc-dw-derive-schema (notes-schema) policy)))
+         (chunk (owner-test-chunk 1 42 (dwc/ChunkI64 (i64-vec-make 1 1) nil)))
+         (tbl (owner-test-table (pvec-push (pvec-empty) chunk) 1))
+         (consent (lambda ((u i64)) -> i64 (error "owner consent lookup failed")))
+         (erasure-error
+           (res/from-try (xa-try (lambda ()
+             (dwpj/mvc-dw-filter-table-rows policy proj tbl 2 consent
+               (lambda ((u i64)) -> bool (error "owner erasure lookup failed")))))))
+         (consent-error
+           (res/from-try (xa-try (lambda ()
+             (dwpj/mvc-dw-filter-table-rows policy proj tbl 2 consent
+               (lambda ((u i64)) -> bool nil)))))))
+    (if (and (check "erasure error takes precedence over consent and owner mismatch"
+                    (match erasure-error ((res/Err e) (equal e "owner erasure lookup failed")) (_ nil)))
+             (check "consent error takes precedence over owner mismatch"
+                    (match consent-error ((res/Err e) (equal e "owner consent lookup failed")) (_ nil))))
+      42 0)))
+
 ;; The OpenAI SSE stream's first content chunk carries role "assistant", also when the stop buffer held every token.
 (def- stream-tests () -> bool
   (let ((held (ml/mvc-ai-stream-tokens "r1" 1 "m" (list "Hi") (list "<|eot_id|>")))
@@ -249,4 +356,6 @@
                   (fx= (count-occ reloaded-json "\"t\":20" 0 0) 1))))))
 
 (def main () -> i64
-  (if (and (prompt-tests) (erasure-tests) (projection-tests) (stream-tests) (consent-tests)) 42 0))
+  (if (and (prompt-tests) (erasure-tests) (projection-tests) (projection-column-tests)
+           (warehouse-owner-tests) (warehouse-self-join-tests) (stream-tests) (consent-tests))
+    42 0))
