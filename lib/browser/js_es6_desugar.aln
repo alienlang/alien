@@ -9,27 +9,26 @@
           v18-es6-desugar)
   (import result :as res)
   (import browser.limits :as lim)
+  (import browser.js_builtins :as bi)
   (import common_util :as _cu)
   (def V18-ES6-MAX-IN () -> i64 65536)
   (def V18-ES6-MAX-OUT () -> i64 131072)
   (def V18-ES6-MAX-DEPTH () -> i64 32)
   (def- ident-start? ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
-        (fx= b 95) (fx= b 36)))
-  (def- ident-ch? ((b i64)) -> bool
-    (or (ident-start? b) (and (fx>= b 48) (fx<= b 57))))
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 36)))
+  (def- ident-ch? ((b i64)) -> bool (or (ident-start? b) (bi/fg-dig? b)))
+  ;; Module-private copies of `bi/scan-ident` and `bi/skip-jws` keep the per-byte loops free of cross-module calls.
+  (def- ident-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (ident-start? b) (bi/fg-dig? b)))) (ident-end s (fx+ i 1) n) i))
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (bi/jws? (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
   ;; Skip horizontal ASCII whitespace only (space/tab; never crosses line terminators per ECMA-262 [no LineTerminator here]).
   (def- skip-hws ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (or (fx= (lim/lim-b-at s i) 32) (fx= (lim/lim-b-at s i) 9))) (skip-hws s (fx+ i 1) n) i))
-  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (_cu/ws? (lim/lim-b-at s i))) (skip-ws s (fx+ i 1) n) i))
-  ;; Find LF without scanning past the end of the current source span.
-  (def- skip-line-comment ((s str) (i i64) (n i64)) -> i64
-    (let ((lf (bytes-find-byte-in s i n 10))) (if (fx< lf 0) n lf)))
   (def- skip-block-comment ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) -1)
-      ((and (fx= (lim/lim-b-at s i) 42) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 47)) (fx+ i 2))
+      ((and (fx= (lim/lim-b-at s i) 42) (fx= (bi/b0 s (fx+ i 1) n) 47)) (fx+ i 2))
       (t (skip-block-comment s (fx+ i 1) n))))
   ;; Emit template text chunk inside JS double quotes while honoring JS backslash escapes (`\n`, `\t`, `\` -> `` ` ``, `\$` -> `$`).
   (def- push-tpl-text! ((sb !strbuf) (s str) (i i64) (end i64) (cap i64)) -> !strbuf
@@ -38,24 +37,12 @@
       (let ((b (lim/lim-b-at s i)))
         (cond
           ((and (fx= b 92) (fx< (fx+ i 1) end))
-           (let ((nx (lim/lim-b-at s (fx+ i 1))))
-             (cond
-               ((and (fx= nx 13) (fx< (fx+ i 2) end) (fx= (lim/lim-b-at s (fx+ i 2)) 10))
-                (push-tpl-text! sb s (fx+ i 3) end cap))
-               ((or (fx= nx 10) (fx= nx 13))
-                (push-tpl-text! sb s (fx+ i 2) end cap))
-               ((and (fx= nx 226) (fx< (fx+ i 3) end) (fx= (lim/lim-b-at s (fx+ i 2)) 128)
-                     (or (fx= (lim/lim-b-at s (fx+ i 3)) 168) (fx= (lim/lim-b-at s (fx+ i 3)) 169)))
-                (push-tpl-text! sb s (fx+ i 4) end cap))
-               ((or (fx= nx 96) (fx= nx 36))
-                (push-tpl-text! (strbuf-push-byte! sb nx) s (fx+ i 2) end cap))
-               (t
-                (push-tpl-text! (strbuf-push-byte! (strbuf-push-byte! sb 92) nx) s (fx+ i 2) end cap)))))
-          ((fx= b 34) (push-tpl-text! (strbuf-push-str! sb "\\\"") s (fx+ i 1) end cap))
-          ((fx= b 92) (push-tpl-text! (strbuf-push-str! sb "\\\\") s (fx+ i 1) end cap))
-          ((and (fx= b 13) (fx< (fx+ i 1) end) (fx= (lim/lim-b-at s (fx+ i 1)) 10))
-           (push-tpl-text! (strbuf-push-str! sb "\\n") s (fx+ i 2) end cap))
-          ((or (fx= b 10) (fx= b 13)) (push-tpl-text! (strbuf-push-str! sb "\\n") s (fx+ i 1) end cap))
+           (let ((nx (lim/lim-b-at s (fx+ i 1))) (lt (bi/line-term-len s (fx+ i 1) end)))
+             (push-tpl-text!
+               (cond ((fx> lt 0) sb) ((or (fx= nx 96) (fx= nx 36)) (strbuf-push-byte! sb nx)) (t (strbuf-push-byte! (strbuf-push-byte! sb 92) nx)))
+               s (fx+ (fx+ i 1) (if (fx> lt 0) lt 1)) end cap)))
+          ((or (fx= b 34) (fx= b 92)) (push-tpl-text! (strbuf-push-byte! (strbuf-push-byte! sb 92) b) s (fx+ i 1) end cap))
+          ((or (fx= b 10) (fx= b 13)) (push-tpl-text! (strbuf-push-str! sb "\\n") s (fx+ i (bi/line-term-len s i end)) end cap))
           (t (push-tpl-text! (strbuf-push-byte! sb b) s (fx+ i 1) end cap))))))
   (def- skip-quoted ((s str) (i i64) (n i64) (q i64)) -> i64
     (if (fx>= i n)
@@ -76,11 +63,8 @@
         (cond
           ((or (fx= b 10) (fx= b 13)) -1)
           ((fx= b 92) (if (fx< (fx+ i 1) n) (skip-regex-go s (fx+ i 2) n in-cls) -1))
-          ((and in-cls (fx= b 93)) (skip-regex-go s (fx+ i 1) n nil))
-          (in-cls (skip-regex-go s (fx+ i 1) n t))
-          ((fx= b 91) (skip-regex-go s (fx+ i 1) n t))
-          ((fx= b 47) (skip-regex-flags s (fx+ i 1) n))
-          (t (skip-regex-go s (fx+ i 1) n nil))))))
+          ((and (fx= b 47) (not in-cls)) (skip-regex-flags s (fx+ i 1) n))
+          (t (skip-regex-go s (fx+ i 1) n (if in-cls (not (fx= b 93)) (fx= b 91))))))))
   ;; True if a `/` at index `pos` can begin a JS regex literal based on the immediately preceding non-ws token.
   (def- prev-non-ws ((s str) (i i64)) -> i64
     (cond
@@ -89,6 +73,8 @@
       (t i)))
   (def- ident-start-back ((s str) (i i64)) -> i64
     (if (and (fx>= i 0) (ident-ch? (lim/lim-b-at s i))) (ident-start-back s (fx- i 1)) (fx+ i 1)))
+  ;; True when the last non-ws byte before `i` is a `.` (so a name at `i` is a property, not a keyword).
+  (def- after-dot? ((s str) (i i64)) -> bool (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (lim/lim-b-at s p) 46))))
   (def- regex-can-start? ((s str) (pos i64)) -> bool
     (let ((p (prev-non-ws s (fx- pos 1))))
       (if (fx< p 0) t
@@ -96,17 +82,10 @@
           (cond
             ;; Postfix `++` / `--` can never precede a JS regex literal (`a++ / b` is division).
             ((and (or (fx= b 43) (fx= b 45)) (fx> p 0) (fx= (lim/lim-b-at s (fx- p 1)) b)) nil)
-            ((or (fx= b 40) (fx= b 91) (fx= b 123) (fx= b 44) (fx= b 59) (fx= b 58)
-                 (fx= b 61) (fx= b 33) (fx= b 63) (fx= b 43) (fx= b 45) (fx= b 42)
-                 (fx= b 37) (fx= b 38) (fx= b 124) (fx= b 94) (fx= b 126) (fx= b 60) (fx= b 62)) t)
+            ((fx>= (bytes-find-byte "([{,;:=!?+-*%&|^~<>" 0 b) 0) t)
             ((ident-ch? b)
-             (let* ((st (ident-start-back s p))
-                    (pd (prev-non-ws s (fx- st 1)))
-                    (kw (sub s st (fx+ p 1))))
-               (and (not (and (fx>= pd 0) (fx= (lim/lim-b-at s pd) 46)))
-                    (or (lim/lim-se? kw "return") (lim/lim-se? kw "case") (lim/lim-se? kw "throw") (lim/lim-se? kw "in")
-                        (lim/lim-se? kw "of") (lim/lim-se? kw "typeof") (lim/lim-se? kw "void") (lim/lim-se? kw "delete")
-                        (lim/lim-se? kw "new") (lim/lim-se? kw "else")))))
+             (let ((st (ident-start-back s p)))
+               (and (not (after-dot? s st)) (lim/tbl-has? ";return;case;throw;in;of;typeof;void;delete;new;else;" (sub s st (fx+ p 1))))))
             (t nil))))))
   ;; Skip the string, comment or regex literal that starts at `i` with byte `c`: the index past it, `i` when nothing
   ;; starts here (most bytes, rejected by the first test), -1 for an unterminated comment, or -2 for a bad regex.
@@ -115,8 +94,8 @@
       ((or (fx> c 47) (fx< c 34)) i)
       ((or (fx= c 34) (fx= c 39)) (skip-quoted s (fx+ i 1) n c))
       ((not (fx= c 47)) i)
-      (t (let ((c1 (if (fx< (fx+ i 1) n) (lim/lim-b-at s (fx+ i 1)) 0)))
-           (cond ((fx= c1 47) (skip-line-comment s (fx+ i 2) n))
+      (t (let ((c1 (bi/b0 s (fx+ i 1) n)))
+           (cond ((fx= c1 47) (bi/skip-line s (fx+ i 2) n))
                  ((fx= c1 42) (skip-block-comment s (fx+ i 2) n))
                  ((not (regex-can-start? s i)) i)
                  (t (let ((e (skip-regex-go s (fx+ i 1) n nil))) (if (fx< e 0) -2 e))))))))
@@ -126,24 +105,22 @@
       ((or (fx>= i n) (fx> dep (V18-ES6-MAX-DEPTH))) n)
       ((fx= (lim/lim-b-at s i) 92) (skip-backtick s (fx+ i 2) n dep))
       ((fx= (lim/lim-b-at s i) 96) (fx+ i 1))
-      ((and (fx= (lim/lim-b-at s i) 36) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 123))
-       (let ((ex-end (find-tpl-expr-end s (fx+ i 2) n 0 (fx+ dep 1))))
+      ((and (fx= (lim/lim-b-at s i) 36) (fx= (bi/b0 s (fx+ i 1) n) 123))
+       (let ((ex-end (if (fx>= dep (V18-ES6-MAX-DEPTH)) -1 (find-close s (fx+ i 2) n 1 123 125 (fx+ dep 1)))))
          (if (fx< ex-end 0) n (skip-backtick s (fx+ ex-end 1) n dep))))
       (t (skip-backtick s (fx+ i 1) n dep))))
-  ;; Find matching `}` for a `${ ... }` template expression, honoring nested `{}`, quotes, regexes, backticks, and comments.
-  (def- find-tpl-expr-end ((s str) (i i64) (n i64) (br i64) (dep i64)) -> i64
-    (if (or (fx>= i n) (fx> dep (V18-ES6-MAX-DEPTH)))
-      -1
-      (let* ((b (byte s i)) (ni (skip-lit s i n b)))
+  ;; Index of the `cl` byte closing the `op` bracket opened before `i` (`dep` such brackets are open), honoring strings,
+  ;; regexes, comments and templates (nested in `td` others); -1 when unterminated.
+  (def- find-close ((s str) (i i64) (n i64) (dep i64) (op i64) (cl i64) (td i64)) -> i64
+    (if (fx>= i n) -1
+      (let* ((c (byte s i)) (ni (if (and (fx> c 96) (fx< c 123)) (fx+ i 1) (skip-lit s i n c))))
         (cond
-          ((and (fx= b 125) (fx= br 0)) i)
-          ((fx= b 123) (find-tpl-expr-end s (fx+ i 1) n (fx+ br 1) dep))
-          ((fx= b 125) (find-tpl-expr-end s (fx+ i 1) n (fx- br 1) dep))
+          ((fx> ni i) (find-close s ni n dep op cl td))
           ((fx< ni 0) -1)
-          ((fx> ni i) (find-tpl-expr-end s ni n br dep))
-          ((fx= b 96)
-           (find-tpl-expr-end s (skip-backtick s (fx+ i 1) n (fx+ dep 1)) n br dep))
-          (t (find-tpl-expr-end s (fx+ i 1) n br dep))))))
+          ((fx= c 96) (find-close s (skip-backtick s (fx+ i 1) n (fx+ td 1)) n dep op cl td))
+          ((fx= c op) (find-close s (fx+ i 1) n (fx+ dep 1) op cl td))
+          ((fx= c cl) (if (fx= dep 1) i (find-close s (fx+ i 1) n (fx- dep 1) op cl td)))
+          (t (find-close s (fx+ i 1) n dep op cl td))))))
   ;; True if expression contains a top-level (depth 0, outside quotes/regexes) operator with precedence <= `+` needing grouping.
   (def- expr-needs-parens? ((s str) (i i64) (n i64) (dep i64)) -> bool
     (if (fx>= i n) nil
@@ -172,12 +149,8 @@
              ((and (fx>= nx 49) (fx<= nx 57)) (vec -1 "" nil))
              ((and (fx= nx 48) (fx< (fx+ i 2) n) (fx>= (lim/lim-b-at s (fx+ i 2)) 48) (fx<= (lim/lim-b-at s (fx+ i 2)) 57))
               (vec -1 "" nil))
-             ((and (fx= nx 13) (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 2)) 10))
-              (desugar-tpl-go v18s s (fx+ i 3) n seg-st first dep cap sb))
-             ((and (fx= nx 226) (fx< (fx+ i 3) n) (fx= (lim/lim-b-at s (fx+ i 2)) 128)
-                   (or (fx= (lim/lim-b-at s (fx+ i 3)) 168) (fx= (lim/lim-b-at s (fx+ i 3)) 169)))
-              (desugar-tpl-go v18s s (fx+ i 4) n seg-st first dep cap sb))
-             (t (desugar-tpl-go v18s s (fx+ i 2) n seg-st first dep cap sb))))))
+             (t (let ((lt (bi/line-term-len s (fx+ i 1) n)))
+                  (desugar-tpl-go v18s s (fx+ (fx+ i 1) (if (fx> lt 0) lt 1)) n seg-st first dep cap sb)))))))
       ((fx= (lim/lim-b-at s i) 96)
        (if (and (not first) (fx= seg-st i))
          (vec (fx+ i 1) (strbuf-to-str sb) t)
@@ -186,8 +159,8 @@
                 ((b3 !strbuf) (push-tpl-text! b2 s seg-st i cap))
                 ((b4 !strbuf) (strbuf-push-byte! b3 34)))
            (vec (fx+ i 1) (strbuf-to-str b4) (not first)))))
-      ((and (fx= (lim/lim-b-at s i) 36) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 123))
-       (let ((ex-end (find-tpl-expr-end s (fx+ i 2) n 0 dep)))
+      ((and (fx= (lim/lim-b-at s i) 36) (fx= (bi/b0 s (fx+ i 1) n) 123))
+       (let ((ex-end (find-close s (fx+ i 2) n 1 123 125 dep)))
          (if (or (fx< ex-end 0) (fx>= dep (V18-ES6-MAX-DEPTH)))
            (vec -1 "" nil)
            (let* ((has-lit (or first (fx> i seg-st)))
@@ -207,149 +180,82 @@
       (t (desugar-tpl-go v18s s (fx+ i 1) n seg-st first dep cap sb))))
   ;; Find end of expression body for an expression arrow `=> expr` (honors quotes, regexes, backticks, comments,
   ;; balanced delimiters, and ternary `?` / `:` depth while skipping `??` and `?.`).
-  (def- find-arrow-expr-end ((s str) (i i64) (n i64) (p i64) (b i64) (k i64) (q i64) (allow-nl bool)) -> i64
+  (def- find-arrow-expr-end ((s str) (i i64) (n i64) (p i64) (b i64) (k i64) (q i64)) -> i64
     (if (fx>= i n)
       n
-      (let* ((c (byte s i)) (ni (skip-lit s i n c)))
+      (let* ((c (byte s i)) (az? (and (fx> c 96) (fx< c 123))) (ni (if az? (fx+ i 1) (skip-lit s i n c))) (top? (fx= (fx+ p (fx+ b k)) 0)))
         (cond
+          ((fx> ni i) (find-arrow-expr-end s ni n p b k q))
           ((fx< ni 0) n)
-          ((fx> ni i) (find-arrow-expr-end s ni n p b k q allow-nl))
-          ((fx= c 96)
-           (find-arrow-expr-end s (skip-backtick s (fx+ i 1) n 0) n p b k q allow-nl))
-          ((fx= c 40) (find-arrow-expr-end s (fx+ i 1) n (fx+ p 1) b k q allow-nl))
-          ((fx= c 41) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n (if (fx> p 0) (fx- p 1) 0) b k q allow-nl)))
-          ((fx= c 91) (find-arrow-expr-end s (fx+ i 1) n p (fx+ b 1) k q allow-nl))
-          ((fx= c 93) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n p (if (fx> b 0) (fx- b 1) 0) k q allow-nl)))
-          ((fx= c 123) (find-arrow-expr-end s (fx+ i 1) n p b (fx+ k 1) q allow-nl))
-          ((fx= c 125) (if (and (fx= p 0) (fx= b 0) (fx= k 0)) i (find-arrow-expr-end s (fx+ i 1) n p b (if (fx> k 0) (fx- k 1) 0) q allow-nl)))
-          ((and (fx= p 0) (fx= b 0) (fx= k 0) (fx= c 63))
-           (let ((nx (if (fx< (fx+ i 1) n) (lim/lim-b-at s (fx+ i 1)) 0)))
-             (cond
-               ((fx= nx 63) (find-arrow-expr-end s (fx+ i 2) n 0 0 0 q allow-nl))
-               ((and (fx= nx 46)
-                     (not (and (fx< (fx+ i 2) n) (fx>= (lim/lim-b-at s (fx+ i 2)) 48) (fx<= (lim/lim-b-at s (fx+ i 2)) 57))))
-                (find-arrow-expr-end s (fx+ i 2) n 0 0 0 q allow-nl))
-               (t (find-arrow-expr-end s (fx+ i 1) n 0 0 0 (fx+ q 1) allow-nl)))))
-          ((and (fx= p 0) (fx= b 0) (fx= k 0) (fx= c 58))
-           (if (fx= q 0) i (find-arrow-expr-end s (fx+ i 1) n 0 0 0 (fx- q 1) allow-nl)))
-          ((and (fx= p 0) (fx= b 0) (fx= k 0)
-                (or (fx= c 44) (fx= c 59) (and (not allow-nl) (fx= c 10)))) i)
-          (t (find-arrow-expr-end s (fx+ i 1) n p b k q allow-nl))))))
+          ((fx= c 96) (find-arrow-expr-end s (skip-backtick s (fx+ i 1) n 0) n p b k q))
+          ((fx= c 40) (find-arrow-expr-end s (fx+ i 1) n (fx+ p 1) b k q))
+          ((fx= c 91) (find-arrow-expr-end s (fx+ i 1) n p (fx+ b 1) k q))
+          ((fx= c 123) (find-arrow-expr-end s (fx+ i 1) n p b (fx+ k 1) q))
+          (top?
+           (cond
+             ((or (fx= c 41) (fx= c 93) (fx= c 125) (fx= c 44) (fx= c 59) (fx= c 10) (and (fx= c 58) (fx= q 0))) i)
+             ((fx= c 63)
+              (let* ((nx (bi/b0 s (fx+ i 1) n))
+                     (op? (or (fx= nx 63) (and (fx= nx 46) (not (and (fx< (fx+ i 2) n) (bi/fg-dig? (lim/lim-b-at s (fx+ i 2)))))))))
+                (find-arrow-expr-end s (fx+ i (if op? 2 1)) n 0 0 0 (if op? q (fx+ q 1)))))
+             (t (find-arrow-expr-end s (fx+ i 1) n 0 0 0 (if (fx= c 58) (fx- q 1) q)))))
+          (t (find-arrow-expr-end s (fx+ i 1) n (if (and (fx= c 41) (fx> p 0)) (fx- p 1) p) (if (and (fx= c 93) (fx> b 0)) (fx- b 1) b)
+               (if (and (fx= c 125) (fx> k 0)) (fx- k 1) k) q))))))
   ;; Validate strict parenthesized arrow parameter list `()` or `(id (, id)*)` and return index of closing `)`, or -1.
-  (def- match-arrow-params-go ((s str) (i0 i64) (n i64) (st i64)) -> i64
+  (def- match-arrow-params ((s str) (i0 i64) (n i64) (st i64)) -> i64
     (let ((i (skip-ws s i0 n)))
       (if (fx>= i n)
         -1
         (let ((c (lim/lim-b-at s i)))
           (cond
             ((fx= c 41) (if (fx= st 2) -1 i))
-            ((fx= c 44) (if (fx= st 1) (match-arrow-params-go s (fx+ i 1) n 2) -1))
+            ((fx= c 44) (if (fx= st 1) (match-arrow-params s (fx+ i 1) n 2) -1))
             ((and (not (fx= st 1)) (ident-start? c))
-             (match-arrow-params-go s (ident-end s i n) n 1))
+             (match-arrow-params s (ident-end s i n) n 1))
             (t -1))))))
-  (def- match-arrow-params ((s str) (i i64) (n i64)) -> i64
-    (match-arrow-params-go s i n 0))
-  (def- ident-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (ident-ch? (byte s i))) (ident-end s (fx+ i 1) n) i))
   (def- at-arrow? ((s str) (i i64) (n i64)) -> bool
     (and (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s i) 61) (fx= (lim/lim-b-at s (fx+ i 1)) 62)))
-  ;; Skip parenthesized parameter list starting at `i` (one past `(`), honoring comments, strings, regexes, and templates.
-  ;; Returns index past matching `)`, or -1 on unterminated comment/paren (fail-closed).
-  (def- skip-paren ((s str) (i i64) (n i64) (dep i64)) -> i64
-    (if (fx>= i n) -1
-      (let* ((c (byte s i)) (ni (skip-lit s i n c)))
-        (cond
-          ((fx< ni 0) -1)
-          ((fx> ni i) (skip-paren s ni n dep))
-          ((fx= c 96) (skip-paren s (skip-backtick s (fx+ i 1) n 0) n dep))
-          ((fx= c 40) (skip-paren s (fx+ i 1) n (fx+ dep 1)))
-          ((fx= c 41) (if (fx= dep 1) (fx+ i 1) (skip-paren s (fx+ i 1) n (fx- dep 1))))
-          (t (skip-paren s (fx+ i 1) n dep))))))
-  ;; Scan template literal starting at `i` (one past opening `` ` ``) for lexical `this`/`arguments`/`super`/`new.target`
-  ;; inside `${...}` interpolations; returns index past closing `` ` `` if clean, or -1 if lexical binding found / malformed.
-  (def- tpl-scan-lexical-this ((s str) (i i64) (n i64) (dep i64)) -> i64
+  ;; Scan template literal starting at `i` (one past opening `` ` ``) with `body-has?` over its `${...}` interpolations;
+  ;; returns index past closing `` ` `` if clean, or -1 if one of them matched or the template is malformed.
+  (def- tpl-scan ((s str) (i i64) (n i64) (dep i64) (clos? bool)) -> i64
     (cond
       ((or (fx>= i n) (fx> dep (V18-ES6-MAX-DEPTH))) -1)
-      ((fx= (lim/lim-b-at s i) 92) (if (fx< (fx+ i 1) n) (tpl-scan-lexical-this s (fx+ i 2) n dep) -1))
+      ((fx= (lim/lim-b-at s i) 92) (if (fx< (fx+ i 1) n) (tpl-scan s (fx+ i 2) n dep clos?) -1))
       ((fx= (lim/lim-b-at s i) 96) (fx+ i 1))
-      ((and (fx= (lim/lim-b-at s i) 36) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 123))
-       (let ((ex-end (find-tpl-expr-end s (fx+ i 2) n 0 dep)))
-         (cond
-           ((fx< ex-end 0) -1)
-           ((body-uses-lexical-this-d? s (fx+ i 2) ex-end (fx+ dep 1)) -1)
-           (t (tpl-scan-lexical-this s (fx+ ex-end 1) n dep)))))
-      (t (tpl-scan-lexical-this s (fx+ i 1) n dep))))
-  (def- body-uses-lexical-this-d? ((s str) (i i64) (n i64) (dep i64)) -> bool
+      ((and (fx= (lim/lim-b-at s i) 36) (fx= (bi/b0 s (fx+ i 1) n) 123))
+       (let ((ex-end (find-close s (fx+ i 2) n 1 123 125 dep)))
+         (if (or (fx< ex-end 0) (body-has? s (fx+ i 2) ex-end (fx+ dep 1) clos?)) -1 (tpl-scan s (fx+ ex-end 1) n dep clos?))))
+      (t (tpl-scan s (fx+ i 1) n dep clos?))))
+  ;; Token-aware scan outside strings/regexes/comments: true if `s[i..n)` creates a closure (`function` keyword or `=>`)
+  ;; when `clos?`, else if it uses lexical `this`/`arguments`/`super`/`new.target` outside nested ordinary functions.
+  (def- body-has? ((s str) (i i64) (n i64) (dep i64) (clos? bool)) -> bool
     (cond
       ((fx> dep (V18-ES6-MAX-DEPTH)) t)
       ((fx>= i n) nil)
       (t
-       (let* ((c (byte s i)) (ni (skip-lit s i n c)))
+       (let* ((c (byte s i)) (id? (ident-start? c)) (ni (cond (id? i) ((fx= c 96) (tpl-scan s (fx+ i 1) n dep clos?)) (t (skip-lit s i n c)))))
          (cond
-           ((fx< ni 0) t)
-           ((fx> ni i) (body-uses-lexical-this-d? s ni n dep))
-           ((fx= c 96)
-            (let ((ni (tpl-scan-lexical-this s (fx+ i 1) n dep)))
-              (if (fx< ni 0) t (body-uses-lexical-this-d? s ni n dep))))
-           ((ident-start? c)
-            (let* ((ie (ident-end s i n))
-                   (id (sub s i ie))
-                   (prev-dot (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (lim/lim-b-at s p) 46)))))
+           (id?
+            (let* ((ie (ident-end s i n)) (id (sub s i ie)) (fn? (lim/lim-se? id "function")))
               (cond
-                ((and (not prev-dot) (lim/lim-se? id "function"))
+                ((or (after-dot? s i) (and clos? (not fn?))) (body-has? s ie n dep clos?))
+                (clos? t)
+                (fn?
                  ;; Skip nested ordinary `function [name](...) { ... }` which binds its own `this`/`arguments` (fail-closed on malformed).
                  (let* ((p0 (skip-ws s ie n))
                         (p1 (if (and (fx< p0 n) (ident-start? (lim/lim-b-at s p0))) (skip-ws s (ident-end s p0 n) n) p0))
-                        (p2-raw (if (and (fx< p1 n) (fx= (lim/lim-b-at s p1) 40)) (skip-paren s (fx+ p1 1) n 1) -1))
-                        (p2 (if (fx>= p2-raw 0) (skip-ws s p2-raw n) -1))
-                        (rb (if (and (fx>= p2 0) (fx< p2 n) (fx= (lim/lim-b-at s p2) 123)) (find-block-close s (fx+ p2 1) n 1) -1)))
-                   (if (fx< rb 0) t (body-uses-lexical-this-d? s (fx+ rb 1) n dep))))
-                ((and (not prev-dot) (or (lim/lim-se? id "this") (lim/lim-se? id "arguments") (lim/lim-se? id "super"))) t)
-                ((and (not prev-dot) (lim/lim-se? id "new"))
-                 (let ((p0 (skip-ws s ie n)))
-                   (if (and (fx< p0 n) (fx= (lim/lim-b-at s p0) 46))
-                     (let* ((p1 (skip-ws s (fx+ p0 1) n)) (p2 (ident-end s p1 n)))
-                       (if (lim/lim-se? (sub s p1 p2) "target") t (body-uses-lexical-this-d? s p2 n dep)))
-                     (body-uses-lexical-this-d? s ie n dep))))
-                (t (body-uses-lexical-this-d? s ie n dep)))))
-           (t (body-uses-lexical-this-d? s (fx+ i 1) n dep)))))))
-  (def- body-uses-lexical-this? ((s str) (i i64) (n i64)) -> bool
-    (body-uses-lexical-this-d? s i n 0))
-  ;; Scan template literal starting at `i` (one past opening `` ` ``) for closures inside `${...}` interpolations.
-  (def- tpl-scan-closure ((s str) (i i64) (n i64) (dep i64)) -> i64
-    (cond
-      ((or (fx>= i n) (fx> dep (V18-ES6-MAX-DEPTH))) -1)
-      ((fx= (lim/lim-b-at s i) 92) (if (fx< (fx+ i 1) n) (tpl-scan-closure s (fx+ i 2) n dep) -1))
-      ((fx= (lim/lim-b-at s i) 96) (fx+ i 1))
-      ((and (fx= (lim/lim-b-at s i) 36) (fx< (fx+ i 1) n) (fx= (lim/lim-b-at s (fx+ i 1)) 123))
-       (let ((ex-end (find-tpl-expr-end s (fx+ i 2) n 0 dep)))
-         (cond
-           ((fx< ex-end 0) -1)
-           ((body-has-closure-d? s (fx+ i 2) ex-end (fx+ dep 1)) -1)
-           (t (tpl-scan-closure s (fx+ ex-end 1) n dep)))))
-      (t (tpl-scan-closure s (fx+ i 1) n dep))))
-  ;; Token-aware scan: true if `s[i..n)` creates a closure (`function` keyword or `=>`) outside strings/regexes/comments.
-  (def- body-has-closure-d? ((s str) (i i64) (n i64) (dep i64)) -> bool
-    (cond
-      ((fx> dep (V18-ES6-MAX-DEPTH)) t)
-      ((fx>= i n) nil)
-      (t
-       (let* ((c (byte s i)) (ni (skip-lit s i n c)))
-         (cond
+                        (rp (if (fx= (bi/b0 s p1 n) 40) (find-close s (fx+ p1 1) n 1 40 41 -1) -1))
+                        (p2 (if (fx>= rp 0) (skip-ws s (fx+ rp 1) n) n))
+                        (rb (if (fx= (bi/b0 s p2 n) 123) (find-close s (fx+ p2 1) n 1 123 125 -1) -1)))
+                   (if (fx< rb 0) t (body-has? s (fx+ rb 1) n dep clos?))))
+                ((or (lim/lim-se? id "this") (lim/lim-se? id "arguments") (lim/lim-se? id "super")) t)
+                ((not (lim/lim-se? id "new")) (body-has? s ie n dep clos?))
+                (t
+                 (let* ((p0 (skip-ws s ie n)) (p1 (if (fx= (bi/b0 s p0 n) 46) (skip-ws s (fx+ p0 1) n) n)) (p2 (ident-end s p1 n)))
+                   (if (lim/lim-se? (sub s p1 p2) "target") t (body-has? s (if (fx= p1 n) ie p2) n dep clos?)))))))
            ((fx< ni 0) t)
-           ((fx> ni i) (body-has-closure-d? s ni n dep))
-           ((fx= c 96)
-            (let ((ni (tpl-scan-closure s (fx+ i 1) n dep)))
-              (if (fx< ni 0) t (body-has-closure-d? s ni n dep))))
-           ((at-arrow? s i n) t)
-           ((ident-start? c)
-            (let* ((ie (ident-end s i n))
-                   (id (sub s i ie))
-                   (prev-dot (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (lim/lim-b-at s p) 46)))))
-              (if (and (not prev-dot) (lim/lim-se? id "function")) t (body-has-closure-d? s ie n dep))))
-           (t (body-has-closure-d? s (fx+ i 1) n dep)))))))
-  (def- body-has-closure? ((s str) (i i64) (n i64)) -> bool
-    (body-has-closure-d? s i n 0))
+           ((fx> ni i) (body-has? s ni n dep clos?))
+           (t (if (and clos? (at-arrow? s i n)) t (body-has? s (fx+ i 1) n dep clos?))))))))
   ;; Pre-collect all `__v18...` identifier substrings once in O(N) so `fresh-for-temps` runs in O(1) per loop.
   (def- collect-v18-idents ((src str) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
     (let ((p (string-find src "__v18" i)))
@@ -369,36 +275,13 @@
           (cons av iv)
           (fresh-for-temps v18s dep idx (fx+ salt 1))))))
   (def- emit-arrow ((v18s (map str bool)) (s str) (params str) (after-arr i64) (n i64) (dep i64) (cap i64)) -> (pair i64 str)
-    (let ((b0 (skip-ws s after-arr n)))
-      (cond
-        ((fx>= b0 n) (cons -1 ""))
-        ((fx= (lim/lim-b-at s b0) 123)
-         (let ((rb (find-block-close s (fx+ b0 1) n 1)))
-           (if (or (fx< rb 0) (body-uses-lexical-this? s (fx+ b0 1) rb))
-             (cons -1 "")
-             (match (desugar-pass v18s (sub s (fx+ b0 1) rb) (fx+ dep 2) cap)
-               ((res/Err _) (cons -1 ""))
-               ((res/Ok body-js)
-                (cons (fx+ rb 1) (cat (cat (cat (cat "function(" params) ") {") body-js) "}")))))))
-        (t
-         (let ((eend (find-arrow-expr-end s b0 n 0 0 0 0 nil)))
-           (if (body-uses-lexical-this? s b0 eend)
-             (cons -1 "")
-             (match (desugar-pass v18s (sub s b0 eend) (fx+ dep 2) cap)
-               ((res/Err _) (cons -1 ""))
-               ((res/Ok body-js)
-                (cons eend (cat (cat (cat (cat "function(" params) "){return ") body-js) ";}"))))))))))
-  ;; Match closing `}` of a block starting at `i` (one past `{`), honoring strings, regexes, templates, and comments.
-  (def- find-block-close ((s str) (i i64) (n i64) (dep i64)) -> i64
-    (if (fx>= i n) -1
-      (let* ((c (byte s i)) (ni (skip-lit s i n c)))
-        (cond
-          ((fx< ni 0) -1)
-          ((fx> ni i) (find-block-close s ni n dep))
-          ((fx= c 96) (find-block-close s (skip-backtick s (fx+ i 1) n 0) n dep))
-          ((fx= c 123) (find-block-close s (fx+ i 1) n (fx+ dep 1)))
-          ((fx= c 125) (if (fx= dep 1) i (find-block-close s (fx+ i 1) n (fx- dep 1))))
-          (t (find-block-close s (fx+ i 1) n dep))))))
+    (let* ((b0 (skip-ws s after-arr n)) (blk? (fx= (bi/b0 s b0 n) 123)) (st (if blk? (fx+ b0 1) b0))
+           (e (cond (blk? (find-close s st n 1 123 125 -1)) ((fx>= b0 n) -1) (t (find-arrow-expr-end s b0 n 0 0 0 0)))))
+      (if (or (fx< e 0) (body-has? s st e 0 nil)) (cons -1 "")
+        (match (desugar-pass v18s (sub s st e) (fx+ dep 2) cap)
+          ((res/Err _) (cons -1 ""))
+          ((res/Ok body-js)
+           (cons (if blk? (fx+ e 1) e) (cat (cat (cat (cat "function(" params) (if blk? ") {" "){return ")) body-js) (if blk? "}" ";}"))))))))
   ;; Open-paren stack frame recording index plus outer `{` and `[` depths for O(1) top-level separator marking.
   (struct PFrame (idx i64) (bd i64) (kd i64))
   ;; Precomputed O(N) bracket-close, closure-count, and paren-separator index built lazily on first `for` in a pass.
@@ -427,10 +310,9 @@
       (make-forindex btab (marks-to-prefix marks 0 n 0 (i64-vec-make (fx+ n 1) 0)) psep)
       (let* ((c (byte s i)) (ni (skip-lit s i n c)))
         (cond
-          ((fx< ni 0) (make-forindex btab (marks-to-prefix marks 0 n 0 (i64-vec-make (fx+ n 1) 0)) psep))
-          ((fx> ni i) (build-for-index-go s ni n pstk bstk bdep kdep btab marks psep))
+          ((not (fx= ni i)) (build-for-index-go s (if (fx< ni 0) n ni) n pstk bstk bdep kdep btab marks psep))
           ((fx= c 96)
-           (let* ((tc (tpl-scan-closure s (fx+ i 1) n 0))
+           (let* ((tc (tpl-scan s (fx+ i 1) n 0 t))
                   (ni (if (fx>= tc 0) tc (skip-backtick s (fx+ i 1) n 0)))
                   ((m1 !u8-vec) (if (fx< tc 0) (u8-vec-set marks i 1) marks)))
              (build-for-index-go s ni n pstk bstk bdep kdep btab m1 psep)))
@@ -463,8 +345,7 @@
            (build-for-index-go s (fx+ i 2) n pstk bstk bdep kdep btab (u8-vec-set marks i 1) psep))
           ((ident-start? c)
            (let* ((ie (ident-end s i n))
-                  (prev-dot (let ((p (prev-non-ws s (fx- i 1)))) (and (fx>= p 0) (fx= (lim/lim-b-at s p) 46))))
-                  (is-fn (and (not prev-dot) (fx= (fx- ie i) 8) (string-eq-at s i "function")))
+                  (is-fn (and (fx= (fx- ie i) 8) (string-eq-at s i "function") (not (after-dot? s i))))
                   ((m1 !u8-vec) (if is-fn (u8-vec-set marks i 1) marks)))
              (build-for-index-go s ie n pstk bstk bdep kdep btab m1 psep)))
           (t (build-for-index-go s (fx+ i 1) n pstk bstk bdep kdep btab marks psep))))))
@@ -475,54 +356,33 @@
   ;; a single `{var __v18aN=(...);for(...){...}}` block statement with collision-free temporaries.
   ;; Uses O(1) bracket/closure/separator lookups from `fi` before recursing into `desugar-pass` to prevent O(2^D)/O(N^2) DoS.
   (def- try-for-of ((v18s (map str bool)) (fi ForIndex) (s str) (i i64) (n i64) (idx i64) (dep i64) (cap i64)) -> (pair i64 str)
-    (if (not (and (fx< (fx+ i 4) n) (string-eq-at s i "for") (not (ident-ch? (lim/lim-b-at s (fx+ i 3))))))
-      (cons -1 "")
-      (let ((p0 (skip-ws s (fx+ i 3) n)))
-        (if (or (fx>= p0 n) (not (fx= (lim/lim-b-at s p0) 40)))
-          (cons -1 "")
-          (let* ((k0 (skip-ws s (fx+ p0 1) n))
-                 (k1 (ident-end s k0 n))
-                 (kw (sub s k0 k1)))
-            (if (not (or (lim/lim-se? kw "const") (lim/lim-se? kw "let") (lim/lim-se? kw "var")))
-              (cons -1 "")
-              (let* ((v0 (skip-ws s k1 n))
-                     (v1 (ident-end s v0 n))
-                     (vn (sub s v0 v1))
-                     (o0 (skip-ws s v1 n)))
-                (if (not (and (fx> (len vn) 0) (fx< (fx+ o0 2) n) (string-eq-at s o0 "of")
-                              (not (ident-ch? (lim/lim-b-at s (fx+ o0 2))))))
-                  (cons -1 "")
-                  (let* ((e0 (skip-ws s (fx+ o0 2) n))
-                         (btab (forindex-btab fi))
-                         (rp (i64-vec-ref btab p0))
-                         (lb (if (fx>= rp e0) (skip-ws s (fx+ rp 1) n) -1))
-                         (rb (if (and (fx>= lb 0) (fx< lb n) (fx= (lim/lim-b-at s lb) 123)) (i64-vec-ref btab lb) -1))
-                         (cpre (forindex-cpre fi))
-                         (has-clos (and (fx>= rb 0) (fx> (i64-vec-ref cpre rb) (i64-vec-ref cpre (fx+ lb 1))))))
-                    (cond
-                      ((fx< rb 0) (cons -1 ""))
-                      ;; Refuse lexical `const`/`let` for-of BEFORE recursing into `desugar-pass` (blocks O(2^D) blowup).
-                      ((and (or (lim/lim-se? kw "const") (lim/lim-se? kw "let")) has-clos) (cons -1 ""))
-                      ;; O(1) top-level separator/unbalanced-closer check replacing O(N) `find-arrow-expr-end` scan.
-                      ((not (fx= (u8-vec-ref (forindex-psep fi) p0) 0)) (cons -1 ""))
-                      (t
-                       (match (desugar-pass v18s (sub s e0 rp) (fx+ dep 3) cap)
-                         ((res/Err e) (cons -2 e))
-                         ((res/Ok arr-expr)
-                          (match (desugar-pass v18s (sub s (fx+ lb 1) rb) (fx+ dep 3) cap)
-                            ((res/Err e) (cons -2 e))
-                            ((res/Ok body-js)
-                             (if (and (or (lim/lim-se? kw "const") (lim/lim-se? kw "let"))
-                                      (body-has-closure? body-js 0 (len body-js)))
-                               (cons -1 "")
-                               (let ((tmps (fresh-for-temps v18s dep idx 0)))
-                                 (if (null tmps)
-                                   (cons -1 "")
-                                   (let ((av (car tmps))
-                                         (iv (cdr tmps)))
-                                     (cons (fx+ rb 1)
-                                           (cat "{var " av "=(" arr-expr ");for(var " iv "=0;" iv "<" av ".length;"
-                                                iv "=" iv "+1){var " vn "=" av "[" iv "];" body-js "}}")))))))))))))))))))))
+    (let* ((p0 (skip-ws s (fx+ i 3) n)) (k0 (if (fx= (bi/b0 s p0 n) 40) (skip-ws s (fx+ p0 1) n) n))
+           (k1 (ident-end s k0 n)) (kw (sub s k0 k1)) (lex? (or (lim/lim-se? kw "const") (lim/lim-se? kw "let")))
+           (v0 (skip-ws s k1 n)) (v1 (ident-end s v0 n)) (vn (sub s v0 v1)) (o0 (skip-ws s v1 n)))
+      (if (not (and (or lex? (lim/lim-se? kw "var")) (fx> v1 v0) (fx< (fx+ o0 2) n) (string-eq-at s o0 "of")
+                    (not (ident-ch? (lim/lim-b-at s (fx+ o0 2))))))
+        (cons -1 "")
+        (let* ((e0 (skip-ws s (fx+ o0 2) n)) (btab (forindex-btab fi)) (cpre (forindex-cpre fi))
+               (rp (i64-vec-ref btab p0)) (lb (if (fx>= rp e0) (skip-ws s (fx+ rp 1) n) n))
+               (rb (if (fx= (bi/b0 s lb n) 123) (i64-vec-ref btab lb) -1)))
+          ;; Refuse lexical `const`/`let` for-of BEFORE recursing into `desugar-pass` (blocks O(2^D) blowup), and check
+          ;; top-level separators and unbalanced closers in O(1).
+          (if (or (fx< rb 0) (and lex? (fx> (i64-vec-ref cpre rb) (i64-vec-ref cpre (fx+ lb 1))))
+                  (not (fx= (u8-vec-ref (forindex-psep fi) p0) 0)))
+            (cons -1 "")
+            (match (desugar-pass v18s (sub s e0 rp) (fx+ dep 3) cap)
+              ((res/Err e) (cons -2 e))
+              ((res/Ok arr-expr)
+               (match (desugar-pass v18s (sub s (fx+ lb 1) rb) (fx+ dep 3) cap)
+                 ((res/Err e) (cons -2 e))
+                 ((res/Ok body-js)
+                  (let ((tmps (if (and lex? (body-has? body-js 0 (len body-js) 0 t)) nil (fresh-for-temps v18s dep idx 0))))
+                    (if (null tmps)
+                      (cons -1 "")
+                      (let ((av (car tmps)) (iv (cdr tmps)))
+                        (cons (fx+ rb 1)
+                              (cat "{var " av "=(" arr-expr ");for(var " iv "=0;" iv "<" av ".length;"
+                                   iv "=" iv "+1){var " vn "=" av "[" iv "];" body-js "}}"))))))))))))))
   ;; Copy `s` to `sb` with ES6 forms rewritten. s[st, i) is pending text that stays verbatim, appended as one slice when
   ;; a rewrite lands (or not at all: a source without rewrites is returned itself). Strings, comments and regexes are
   ;; pending text too, so quotes, `/`, `=>` or backticks inside them never confuse the scan; unterminated ones fail closed.
@@ -544,7 +404,7 @@
                   (strbuf-push-str! (strbuf-push-slice! sb s st i) (if (at r 2) (cat (cat "(" out) ")") out))))))
            ;; Parenthesized arrow `(a, b) => ...`
            ((fx= b 40)
-            (let* ((rp (match-arrow-params s (fx+ i 1) n))
+            (let* ((rp (match-arrow-params s (fx+ i 1) n 0))
                    (ar (if (fx>= rp 0) (skip-hws s (fx+ rp 1) n) -1)))
               (if (and (fx>= ar 0) (at-arrow? s ar n))
                 (let ((r (emit-arrow v18s s (sub s (fx+ i 1) rp) (fx+ ar 2) n dep cap)))
