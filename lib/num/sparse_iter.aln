@@ -130,14 +130,14 @@
   (def- invert-diag ((d f64-vec) (out !f64-vec) (k i64) (n i64)) -> f64-vec
     (if (fx>= k n) out (invert-diag d (f64-vec-set out k (f64/ 1.0 (f64-vec-ref d k))) (fx+ k 1) n)))
 
-  ;; Checks every diagonal lane is non-zero (positive when pos-p) and has a finite reciprocal.
-  (def- diag-ok ((d f64-vec) (k i64) (n i64) (pos-p bool)) -> bool
+  ;; Checks every diagonal lane is positive. The caller checks the reciprocals for finiteness with
+  ;; one SIMD sum, which already rules out zero and subnormal-tiny lanes, so this scan is only
+  ;; needed when the solver requires a positive diagonal.
+  (def- diag-pos? ((d f64-vec) (k i64)) -> bool
     (cond
-      ((fx>= k n) t)
-      ((let ((v (f64-vec-ref d k)))
-         (or (f64= v 0.0) (and pos-p (f64< v 0.0)) (not (sc/finite-p (f64/ 1.0 v)))))
-       nil)
-      (t (diag-ok d (fx+ k 1) n pos-p))))
+      ((fx>= k (f64-vec-len d)) t)
+      ((not (f64> (f64-vec-ref d k) 0.0)) nil)
+      (t (diag-pos? d (fx+ k 1)))))
 
   ;; Shared non-acyclic, ret-sroa-opaque error Result builder for num.sparse_iter.
   (def- (si-err a) ((msg str)) -> (res/Result a str)
@@ -221,12 +221,13 @@
            ((fx< kind 0) (si-err "sparse: unknown preconditioner (use 'none, 'jacobi or 'sgs)"))
            ((fx= kind 0) (res/Ok (cons (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
            (t
-            (let ((d (diag-extract (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a) (sc/csrmatrix-data a)
-                                   (f64-vec-make n 0.0) 0 n)))
-              (if (diag-ok d 0 n pos-p)
-                (res/Ok (cons d (invert-diag d (f64-vec-make n 0.0) 0 n)))
+            (let* ((d (diag-extract (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a) (sc/csrmatrix-data a)
+                                    (f64-vec-make n 0.0) 0 n))
+                   (dinv (invert-diag d (f64-vec-make n 0.0) 0 n)))
+              (if (and (sc/vec-finite-p dinv) (or (not pos-p) (diag-pos? d 0)))
+                (res/Ok (cons d dinv))
                 (si-err (if pos-p "sparse: preconditioner needs a positive finite diagonal"
-                          "sparse: preconditioner needs a non-zero finite diagonal"))))))))))
+                        "sparse: preconditioner needs a non-zero finite diagonal"))))))))))
 
   ;; Convergence threshold max(rtol * ||b||, atol).
   (def- threshold ((b f64-vec) (opts SolveOpts)) -> f64
@@ -264,26 +265,26 @@
 
   ;; Scales v by 2^e in one or two exact power-of-two passes so |e| up to 2000 never overflows the factor.
   (def- scale-pow2-vec ((v f64-vec) (e i64)) -> f64-vec
-    (cond
-      ((fx= e 0) v)
-      ((fx> e 1000) (f64-vec-scale (f64-vec-scale v (pow2-mul 1000 1.0)) (pow2-mul (fx- e 1000) 1.0)))
-      ((fx< e -1000) (f64-vec-scale (f64-vec-scale v (pow2-mul -1000 1.0)) (pow2-mul (fx+ e 1000) 1.0)))
-      (t (f64-vec-scale v (pow2-mul e 1.0)))))
+    (if (fx= e 0)
+      v
+      (let ((c (cond ((fx> e 1000) 1000) ((fx< e -1000) -1000) (t e))))
+        (if (fx= c e)
+          (f64-vec-scale v (pow2-mul e 1.0))
+          (f64-vec-scale (f64-vec-scale v (pow2-mul c 1.0)) (pow2-mul (fx- e c) 1.0))))))
 
-  ;; Largest absolute entry of v[i..n).
-  (def- max-abs-scan ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
-    (if (fx>= i n)
-      best
-      (let ((x (sc/f64-absv (f64-vec-ref v i))))
-        (max-abs-scan v (fx+ i 1) n (if (f64> x best) x best)))))
+  ;; Magnitude without a cross-module bit-cast call (NaN stays NaN; the scans only compare it against
+  ;; non-negative bounds, so a negative zero behaves exactly like a positive one here).
+  (defmacro scan-abs (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
 
-  ;; Smallest strictly positive absolute entry of v[i..n), or best (0.0 when all entries are zero).
-  (def- min-nz-abs-scan ((v f64-vec) (i i64) (n i64) (best f64)) -> f64
-    (if (fx>= i n)
+  ;; Absolute-entry scan over v[i..n) for the cold scaling paths: the largest entry, or the
+  ;; smallest strictly positive one when min-p (0.0 when every entry is zero).
+  (def- abs-scan ((v f64-vec) (i i64) (best f64) (min-p bool)) -> f64
+    (if (fx>= i (f64-vec-len v))
       best
-      (let ((x (sc/f64-absv (f64-vec-ref v i))))
-        (min-nz-abs-scan v (fx+ i 1) n
-                         (if (and (f64> x 0.0) (or (f64= best 0.0) (f64< x best))) x best)))))
+      (let ((x (scan-abs (f64-vec-ref v i))))
+        (abs-scan v (fx+ i 1)
+                  (if (if min-p (and (f64> x 0.0) (or (f64= best 0.0) (f64< x best))) (f64> x best)) x best)
+                  min-p))))
 
   ;; Clamps a positive down-scaling exponent so min-nz stays >= 2^-950 while keeping scaled peaks < 2^481.
   (def- clamp-down-exp ((e i64) (min-nz f64)) -> i64
@@ -297,7 +298,7 @@
   (def- vec-underflowed? ((orig f64-vec) (scaled f64-vec) (floor f64) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) nil)
-      ((and (f64> (sc/f64-absv (f64-vec-ref orig i)) floor) (f64= (f64-vec-ref scaled i) 0.0))
+      ((and (f64> (scan-abs (f64-vec-ref orig i)) floor) (f64= (f64-vec-ref scaled i) 0.0))
        t)
       (t (vec-underflowed? orig scaled floor (fx+ i 1) n))))
 
@@ -358,21 +359,28 @@
            ((res/Ok r2) (res/Ok r2))
            ((res/Err _e2) primary))))))
 
-  ;; Non-acyclic scaled solver driver (single copy shared across CG/PCG/BiCGSTAB/GMRES).
+  ;; Non-acyclic scaled solver driver (single copy shared across CG/PCG/BiCGSTAB/GMRES). One SIMD sum
+  ;; of squares settles the matrix exponent in the ordinary case, because the largest lane lies
+  ;; between sqrt(ss / n) and sqrt(ss), and the thresholds keep a hundredfold margin inside
+  ;; scale-exp's [1e-60, 1e60] no-scale window. Anything else, including a non-finite or overflowing
+  ;; sum, takes the exact scan, so the exponent never changes.
   (def- scaled-run-ab-ni ((a sc/CsrMatrix) (b f64-vec) (xs f64-vec) (opts SolveOpts)
                           (solve (fn (sc/CsrMatrix f64-vec f64-vec SolveOpts) (res/Result SolveResult str))) (tag str))
       -> (res/Result SolveResult str)
     (if (fx< (len tag) 0)
       (scaled-run-ab-ni a b xs opts solve tag)
       (let* ((ad (sc/csrmatrix-data a))
-             (ea0 (scale-exp (max-abs-scan ad 0 (f64-vec-len ad) 0.0)))
+             (ss (f64-vec-dot ad ad))
+             (ea0 (if (and (f64< ss 1.0e118) (f64> ss (f64* (f64 (f64-vec-len ad)) 1.0e-118)))
+                    0
+                    (scale-exp (abs-scan ad 0 0.0 nil))))
              (eb0 (scale-exp (sc/vec-norm2 b))))
         (if (and (fx= ea0 0) (fx= eb0 0))
           (solve a b xs opts)
-          (let* ((ea (if (fx> ea0 0) (clamp-down-exp ea0 (min-nz-abs-scan ad 0 (f64-vec-len ad) 0.0)) ea0))
+          (let* ((ea (if (fx> ea0 0) (clamp-down-exp ea0 (abs-scan ad 0 0.0 t)) ea0))
                  (at0 (solveopts-atol opts))
                  (th (threshold b opts))
-                 (bmin0 (if (fx> eb0 0) (min-nz-abs-scan b 0 (f64-vec-len b) 0.0) 0.0))
+                 (bmin0 (if (fx> eb0 0) (abs-scan b 0 0.0 t) 0.0))
                  (bmin (if (and (f64> at0 0.0) (not (f64< at0 th)) (or (f64= bmin0 0.0) (f64< at0 bmin0))) at0 bmin0))
                  (eb (if (fx> eb0 0) (clamp-down-exp eb0 bmin) eb0)))
             (if (and (fx= ea 0) (fx= eb 0))

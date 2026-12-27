@@ -32,20 +32,6 @@
     (let ((u (f64* (absf t) 2.220446049250313e-16)))
       (f64* 10.0 (if (f64> u 4.9406564584124654e-324) u 4.9406564584124654e-324))))
 
-  ;; Checks finiteness of lanes [i, n) with a single unboxed loop.
-  (def- scan-fin ((v &f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (fin? (f64-vec-ref v i))) nil)
-      (t (scan-fin v (fx+ i 1) n))))
-
-  ;; Non-acyclic fast finiteness check for an n-lane vector (direct scan <= 16 lanes, else AVX2 sum certificate).
-  (def- vec-fin? ((v f64-vec) (n i64)) -> bool
-    (cond
-      ((fx< (f64-vec-len v) 0) (vec-fin? v n))
-      ((fx<= n 16) (scan-fin v 0 n))
-      (t (or (fin? (f64-vec-sum v)) (scan-fin v 0 n)))))
-
   ;; Shared non-acyclic, ret-sroa-opaque error Result builder for num.ode_rk.
   (def- (rk-err a) ((msg str)) -> (res/Result a str)
     (cond
@@ -59,55 +45,60 @@
   ;; Output accumulator: #(ti nrows rows ts), only rebuilt when a row is actually emitted.
   (type Out (tuple i64 i64 (list f64-vec) (list f64)))
 
-  ;; Stage 1 input y + (1/5 * k0) * h with fused finiteness check.
-  (def- stg1 ((y f64-vec) (k0 f64-vec) (h f64) (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
+  ;; Tiny stages keep the finiteness check fused into their scalar fill, because vector guards and a
+  ;; separate certificate cost more than the lanes. Larger stages use the plain fills below.
+  (defmacro call-stage (name scalar n args)
+    `(let* ((m# ,n) ((out# !f64-vec) (f64-vec-make m# 0.0)))
+       (if (fx< m# 8)
+         (,scalar ,@args out# 0 m# 0.0)
+         (,name ,@args out# 0 m#))))
+
+  ;; Stage 1 input y + (1/5 * k0) * h.
+  (defmacro stg1-lane (y k0 h i)
+    `(let* ((x (f64+ (f64-vec-ref ,y ,i) (f64* (f64+ 0.0 (f64* 0.2 (f64-vec-ref ,k0 ,i))) ,h))))
+       x))
+
+  ;; Fills the stage with a single store per lane, then certifies the vector.
+  ;; @opt-hot
+  (def- stg1 ((y f64-vec) (k0 f64-vec) (h f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      (if (oc/vec-finite-p out) out (f64-vec-make 0 0.0))
+      (stg1 y k0 h (f64-vec-set out i (stg1-lane y k0 h i)) (fx+ i 1) n)))
+
+  ;; Folds finiteness into the fill for short stages.
+  (def- stg1-scalar ((y f64-vec) (k0 f64-vec) (h f64) (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let ((x (f64+ (f64-vec-ref y i) (f64* (f64+ 0.0 (f64* 0.2 (f64-vec-ref k0 i))) h))))
-        (stg1 y k0 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
+      (let ((x (stg1-lane y k0 h i)))
+        (stg1-scalar y k0 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
 
-  ;; Stage 2 input y + (3/40 * k0 + 9/40 * k1) * h with fused finiteness check.
-  (def- stg2 ((y f64-vec) (k0 f64-vec) (k1 f64-vec) (h f64) (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
-    (if (fx>= i n)
-      (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let* ((a (f64+ (f64+ 0.0 (f64* 0.075 (f64-vec-ref k0 i))) (f64* 0.225 (f64-vec-ref k1 i))))
-             (x (f64+ (f64-vec-ref y i) (f64* a h))))
-        (stg2 y k0 k1 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
+  ;; Shared 5-term Dormand-Prince stage lane for stages 2 through 6 (y + (0.0 + sum_{0..4} c_j*k_j) * h).
+  ;; A stage with fewer terms passes zero coefficients for the rest. For finite lanes those terms are
+  ;; signed zeros, and the accumulator starts at +0.0 and never becomes -0.0, so the sum keeps its
+  ;; exact bits. A non-finite lane also stays non-finite, which rkgen-step below relies on.
+  (defmacro stg5-loop-lane (y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h i)
+    `(let* ((a0 (f64+ (f64+ 0.0 (f64* ,c0 (f64-vec-ref ,k0 ,i))) (f64* ,c1 (f64-vec-ref ,k1 ,i))))
+            (a1 (f64+ a0 (f64* ,c2 (f64-vec-ref ,k2 ,i))))
+            (a2 (f64+ a1 (f64* ,c3 (f64-vec-ref ,k3 ,i))))
+            (a (f64+ a2 (f64* ,c4 (f64-vec-ref ,k4 ,i))))
+            (x (f64+ (f64-vec-ref ,y ,i) (f64* a ,h))))
+       x))
 
-  ;; Stage 3 input y + (44/45 * k0 - 56/15 * k1 + 32/9 * k2) * h with fused finiteness check.
-  (def- stg3 ((y f64-vec) (k0 f64-vec) (k1 f64-vec) (k2 f64-vec) (h f64) (out !f64-vec) (i i64) (n i64) (ok f64))
-      -> f64-vec
-    (if (fx>= i n)
-      (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let* ((a0 (f64+ (f64+ 0.0 (f64* 0.9777777777777777 (f64-vec-ref k0 i))) (f64* -3.7333333333333334 (f64-vec-ref k1 i))))
-             (a (f64+ a0 (f64* 3.5555555555555554 (f64-vec-ref k2 i))))
-             (x (f64+ (f64-vec-ref y i) (f64* a h))))
-        (stg3 y k0 k1 k2 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
-
-  ;; Stage 4 input y + (A40*k0 + A41*k1 + A42*k2 + A43*k3) * h with fused finiteness check.
-  (def- stg4 ((y f64-vec) (k0 f64-vec) (k1 f64-vec) (k2 f64-vec) (k3 f64-vec) (h f64)
-              (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
-    (if (fx>= i n)
-      (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let* ((a0 (f64+ (f64+ 0.0 (f64* 2.9525986892242035 (f64-vec-ref k0 i)))
-                       (f64* -11.595793324188385 (f64-vec-ref k1 i))))
-             (a1 (f64+ a0 (f64* 9.822892851699436 (f64-vec-ref k2 i))))
-             (a (f64+ a1 (f64* -0.2908093278463649 (f64-vec-ref k3 i))))
-             (x (f64+ (f64-vec-ref y i) (f64* a h))))
-        (stg4 y k0 k1 k2 k3 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
-
-  ;; Shared 5-term Dormand-Prince stage loop for stages 5 and 6 (y + (0.0 + sum_{0..4} c_j*k_j) * h, exact 5 terms).
+  ;; Fills the stage with a single store per lane, then certifies the vector.
+  ;; @opt-hot
   (def- stg5-loop ((y f64-vec) (k0 f64-vec) (k1 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec)
-                   (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64) (h f64)
-                   (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
+                   (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64) (h f64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      (if (oc/vec-finite-p out) out (f64-vec-make 0 0.0))
+      (stg5-loop y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h (f64-vec-set out i (stg5-loop-lane y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h i)) (fx+ i 1) n)))
+
+  ;; Folds finiteness into the fill for short stages.
+  (def- stg5-loop-scalar ((y f64-vec) (k0 f64-vec) (k1 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec)
+                   (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64) (h f64) (out !f64-vec) (i i64) (n i64) (ok f64)) -> f64-vec
     (if (fx>= i n)
       (if (f64= ok 0.0) out (f64-vec-make 0 0.0))
-      (let* ((a0 (f64+ (f64+ 0.0 (f64* c0 (f64-vec-ref k0 i))) (f64* c1 (f64-vec-ref k1 i))))
-             (a1 (f64+ a0 (f64* c2 (f64-vec-ref k2 i))))
-             (a2 (f64+ a1 (f64* c3 (f64-vec-ref k3 i))))
-             (a (f64+ a2 (f64* c4 (f64-vec-ref k4 i))))
-             (x (f64+ (f64-vec-ref y i) (f64* a h))))
-        (stg5-loop y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
+      (let ((x (stg5-loop-lane y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h i)))
+        (stg5-loop-scalar y k0 k1 k2 k3 k4 c0 c1 c2 c3 c4 h (f64-vec-set out i x) (fx+ i 1) n (f64+ ok (f64- x x))))))
 
   ;; Non-acyclic unboxed Dormand-Prince 5(4) Butcher coefficient lookup for cold NaN-skip and subnormal error fallbacks.
   ;; Layout: A1..A5[0..15), B[15..20), E[20..26), C[26..31); returns 0.0 for any out-of-range index.
@@ -150,10 +141,20 @@
           acc
           (stg-dot ks c0 i (fx+ j 1) m (f64+ acc (f64* (dp5-coef (fx+ c0 j)) (f64-vec-ref kj i))))))))
 
-  ;; Materializes the embedded error estimate e[i] = (sum_s E_s K_s[i]) * h (cold fallback; raw-mv omits PWF twin).
-  (def- err-vec-loop ((ks (vec f64-vec)) (h f64) (out !f64-vec) (i i64) (n i64)) -> (values f64-vec i64)
-    (if (fx>= i n) (values out 0)
-      (err-vec-loop ks h (f64-vec-set out i (f64* (stg-dot ks 20 i 0 6 0.0) h)) (fx+ i 1) n)))
+  ;; Materializes the embedded error estimate e[i] = (E0 k0[i] + E1 k2[i] + ... + E5 k6[i]) * h with
+  ;; one store per lane, keeping the scalar loop's left-to-right rounding exactly. Large systems
+  ;; take the vectorized fill, and the cold fallback below doesn't need the coefficient table.
+  ;; @opt-hot
+  (def- err-vec! ((out !f64-vec) (k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
+                  (h f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (let* ((e0 (f64+ (f64+ 0.0 (f64* -0.0012326388888888888 (f64-vec-ref k0 i)))
+                       (f64* 0.0042527702905061394 (f64-vec-ref k2 i))))
+             (e1 (f64+ e0 (f64* -0.03697916666666667 (f64-vec-ref k3 i))))
+             (e2 (f64+ e1 (f64* 0.05086379716981132 (f64-vec-ref k4 i))))
+             (e3 (f64+ e2 (f64* -0.0419047619047619 (f64-vec-ref k5 i)))))
+        (err-vec! (f64-vec-set out i (f64* (f64+ e3 (f64* 0.025 (f64-vec-ref k6 i))) h))
+                  k0 k2 k3 k4 k5 k6 h (fx+ i 1) n))))
 
   ;; Fused sum of squared error ratios (e[i] / (atol + rtol * max(|y[i]|, |y1[i]|)))^2 with zero boxing and BCE.
   (def- err-sq-loop ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
@@ -175,11 +176,12 @@
   ;; Scaled RMS error norm from direct stage vectors (precomputed sqrt_n from cfg avoids per-step (f64 n) + f64sqrt).
   (def- step-err ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
                   (y f64-vec) (y1 f64-vec) (h f64) (rtol f64) (atol f64) (sqrt-n f64) (n i64)) -> f64
-    (let ((ss (err-sq-loop k0 k2 k3 k4 k5 k6 y y1 h rtol atol 0 n 0.0)))
-      (if (and (fin? ss) (f64> ss 1.0e-280))
-        (f64/ (f64sqrt ss) sqrt-n)
-        (mv-let (ev _e) (err-vec-loop (vec k0 k2 k3 k4 k5 k6) h (f64-vec-make n 0.0) 0 n)
-          (oc/err-norm ev y y1 rtol atol)))))
+    (if (fx>= n 12)
+      (oc/err-norm (err-vec! (f64-vec-make n 0.0) k0 k2 k3 k4 k5 k6 h 0 n) y y1 rtol atol)
+      (let ((ss (err-sq-loop k0 k2 k3 k4 k5 k6 y y1 h rtol atol 0 n 0.0)))
+        (if (and (fin? ss) (f64> ss 1.0e-280))
+          (f64/ (f64sqrt ss) sqrt-n)
+          (oc/err-norm (err-vec! (f64-vec-make n 0.0) k0 k2 k3 k4 k5 k6 h 0 n) y y1 rtol atol)))))
 
   ;; Non-acyclic 6-term dense-output dot product preserving exact right-nested axpy accumulation order for n < 4.
   (def- dense-q6 ((v0 f64) (v2 f64) (v3 f64) (v4 f64) (v5 f64) (v6 f64)
@@ -279,11 +281,11 @@
                             status nfev 0 0 nacc nrej))))
 
   ;; True iff the k newest output rows are finite (a dense-output row can overflow even when the step is finite).
-  (def- rows-finite-p ((rows (list f64-vec)) (k i64) (n i64)) -> bool
+  (def- rows-finite-p ((rows (list f64-vec)) (k i64)) -> bool
     (cond
       ((or (fx<= k 0) (null rows)) t)
-      ((not (vec-fin? (car rows) n)) nil)
-      (t (rows-finite-p (cdr rows) (fx- k 1) n))))
+      ((not (oc/vec-finite-p (car rows))) nil)
+      (t (rows-finite-p (cdr rows) (fx- k 1)))))
 
   ;; Non-acyclic, ret-sroa-opaque cold output-emission helper returning (status . out1): 0 = accepted, 1 = reject, 4 = cap.
   (def- rk-emit-acc ((pb Pb) (out Out) (tc f64) (tn f64) (y f64-vec) (y1 f64-vec)
@@ -302,7 +304,7 @@
            (let* ((em (emit-teval te te-len ti tc tn (f64-vec-ref cfg 1) k0 k2 k3 k4 k5 k6 y y1 n rows ts nrows))
                   (nr1 (at em 1)))
              (cond
-               ((not (rows-finite-p (at em 2) (fx- nr1 nrows) n)) (cons 1 out))
+               ((not (rows-finite-p (at em 2) (fx- nr1 nrows))) (cons 1 out))
                ((fx> (fx* nr1 n) (oc/ode-max-out)) (cons 4 out))
                (t (cons 0 em)))))))))
 
@@ -316,32 +318,35 @@
       ((fx< (len tag) -1) (rk-step-fail dfev y tag))
       (t (vec (fx- -1 dfev) y y y y y y 0.0))))
 
-  ;; Executes the 6 Dormand-Prince stages and general-n error norm for one step attempt.
+  ;; Executes the 6 Dormand-Prince stages and general-n error norm for one step attempt. Only the
+  ;; length of k1 through k5 needs a check here, because the next stage certifies its own lanes: a
+  ;; non-finite callback lane enters that stage with a non-zero coefficient, so it can't produce a
+  ;; finite stage state, and both failures report the same evaluation count.
   (def- rkgen-step ((f oc/OdeFn) (cfg f64-vec) (n i64) (tc f64) (h f64) (t5 f64) (y f64-vec) (k0 f64-vec)) -> RkStep
-    (let ((y1s (stg1 y k0 h (f64-vec-make n 0.0) 0 n 0.0)))
+    (let ((y1s (call-stage stg1 stg1-scalar n (y k0 h))))
       (if (fx= (f64-vec-len y1s) 0) (rk-step-fail 0 y "")
         (let ((k1 (f (f64+ tc (f64* 0.2 h)) y1s)))
-          (if (not (and (fx= (f64-vec-len k1) n) (vec-fin? k1 n))) (rk-step-fail 1 y "")
-            (let ((y2s (stg2 y k0 k1 h (f64-vec-make n 0.0) 0 n 0.0)))
+          (if (not (fx= (f64-vec-len k1) n)) (rk-step-fail 1 y "")
+            (let ((y2s (call-stage stg5-loop stg5-loop-scalar n (y k0 k1 k1 k1 k1 0.075 0.225 0.0 0.0 0.0 h))))
               (if (fx= (f64-vec-len y2s) 0) (rk-step-fail 1 y "")
                 (let ((k2 (f (f64+ tc (f64* 0.3 h)) y2s)))
-                  (if (not (and (fx= (f64-vec-len k2) n) (vec-fin? k2 n))) (rk-step-fail 2 y "")
-                    (let ((y3s (stg3 y k0 k1 k2 h (f64-vec-make n 0.0) 0 n 0.0)))
+                  (if (not (fx= (f64-vec-len k2) n)) (rk-step-fail 2 y "")
+                    (let ((y3s (call-stage stg5-loop stg5-loop-scalar n (y k0 k1 k2 k2 k2 0.9777777777777777 -3.7333333333333334 3.5555555555555554 0.0 0.0 h))))
                       (if (fx= (f64-vec-len y3s) 0) (rk-step-fail 2 y "")
                         (let ((k3 (f (f64+ tc (f64* 0.8 h)) y3s)))
-                          (if (not (and (fx= (f64-vec-len k3) n) (vec-fin? k3 n))) (rk-step-fail 3 y "")
-                            (let ((y4s (stg4 y k0 k1 k2 k3 h (f64-vec-make n 0.0) 0 n 0.0)))
+                          (if (not (fx= (f64-vec-len k3) n)) (rk-step-fail 3 y "")
+                            (let ((y4s (call-stage stg5-loop stg5-loop-scalar n (y k0 k1 k2 k3 k3 2.9525986892242035 -11.595793324188385 9.822892851699436 -0.2908093278463649 0.0 h))))
                               (if (fx= (f64-vec-len y4s) 0) (rk-step-fail 3 y "")
                                 (let ((k4 (f (f64+ tc (f64* 0.8888888888888888 h)) y4s)))
-                                  (if (not (and (fx= (f64-vec-len k4) n) (vec-fin? k4 n))) (rk-step-fail 4 y "")
-                                    (let ((y5s (stg5-loop y k0 k1 k2 k3 k4 2.8462752525252526 -10.757575757575758 8.906422717743473 0.2784090909090909 -0.2735313036020583 h (f64-vec-make n 0.0) 0 n 0.0)))
+                                  (if (not (fx= (f64-vec-len k4) n)) (rk-step-fail 4 y "")
+                                    (let ((y5s (call-stage stg5-loop stg5-loop-scalar n (y k0 k1 k2 k3 k4 2.8462752525252526 -10.757575757575758 8.906422717743473 0.2784090909090909 -0.2735313036020583 h))))
                                       (if (fx= (f64-vec-len y5s) 0) (rk-step-fail 4 y "")
                                         (let ((k5 (f t5 y5s)))
-                                          (if (not (and (fx= (f64-vec-len k5) n) (vec-fin? k5 n))) (rk-step-fail 5 y "")
-                                            (let ((y1 (stg5-loop y k0 k2 k3 k4 k5 0.09114583333333333 0.44923629829290207 0.6510416666666666 -0.322376179245283 0.13095238095238096 h (f64-vec-make n 0.0) 0 n 0.0)))
+                                          (if (not (fx= (f64-vec-len k5) n)) (rk-step-fail 5 y "")
+                                            (let ((y1 (call-stage stg5-loop stg5-loop-scalar n (y k0 k2 k3 k4 k5 0.09114583333333333 0.44923629829290207 0.6510416666666666 -0.322376179245283 0.13095238095238096 h))))
                                               (if (fx= (f64-vec-len y1) 0) (rk-step-fail 5 y "")
                                                 (let ((k6 (f t5 y1)))
-                                                  (if (not (and (fx= (f64-vec-len k6) n) (vec-fin? k6 n))) (rk-step-fail 6 y "")
+                                                  (if (not (and (fx= (f64-vec-len k6) n) (oc/vec-finite-p k6))) (rk-step-fail 6 y "")
                                                     (vec 0 y1 k2 k3 k4 k5 k6
                                                          (step-err k0 k2 k3 k4 k5 k6 y y1 h (f64-vec-ref cfg 2) (f64-vec-ref cfg 3)
                                                                    (f64-vec-ref cfg 6) n)))))))))))))))))))))))))))
@@ -454,15 +459,15 @@
       (let* ((vh (f64-vec-axpy hh a v))
              (q1 (f64-vec-axpy h vh q))
              (k1 (fx+ k 1)))
-        (if (not (and (vec-fin? vh n) (vec-fin? q1 n)))
+        (if (not (and (oc/vec-finite-p vh) (oc/vec-finite-p q1)))
           (verlet-stop qs vs ts ns n nfev)
           (let ((a1 (acc q1)))
-            (if (not (and (fx= (f64-vec-len a1) n) (vec-fin? a1 n)))
+            (if (not (and (fx= (f64-vec-len a1) n) (oc/vec-finite-p a1)))
               (verlet-stop qs vs ts ns n (fx+ nfev 1))
               (let ((v1 (f64-vec-axpy hh a1 vh))
                     (tk (f64+ t0 (f64* (f64 k1) h))))
                 (cond
-                  ((not (and (vec-fin? v1 n) (fin? tk))) (verlet-stop qs vs ts ns n (fx+ nfev 1)))
+                  ((not (and (oc/vec-finite-p v1) (fin? tk))) (verlet-stop qs vs ts ns n (fx+ nfev 1)))
                   ((or (fx= (fxmod k1 every) 0) (fx= k1 nsteps))
                    (verlet-loop acc q1 v1 a1 t0 h hh k1 nsteps every n (cons q1 qs) (cons v1 vs) (cons tk ts) (fx+ ns 1)
                                 (fx+ nfev 1)))
@@ -481,14 +486,14 @@
         ((fx< n 1) (rk-err "ode: verlet state must have at least one component"))
         ((fx> n (oc/ode-max-dim)) (rk-err "ode: verlet state dimension exceeds limit"))
         ((not (fx= (f64-vec-len v0) n)) (rk-err "ode: verlet q0 and v0 lengths differ"))
-        ((not (and (vec-fin? q0 n) (vec-fin? v0 n))) (rk-err "ode: verlet initial state must be finite"))
+        ((not (and (oc/vec-finite-p q0) (oc/vec-finite-p v0))) (rk-err "ode: verlet initial state must be finite"))
         ((not (and (fin? h) (fin? t0) (not (f64= h 0.0)))) (rk-err "ode: verlet step must be finite and non-zero"))
         ((or (fx< nsteps 0) (fx> nsteps 100000000)) (rk-err "ode: verlet nsteps must be in [0, 100000000]"))
         ((fx< every 1) (rk-err "ode: verlet sampling interval must be positive"))
         ((fx> (fx* (fx+ (fx/ nsteps every) 2) n) (oc/ode-max-out)) (rk-err "ode: verlet output exceeds limit"))
         (t
          (let ((a0 (acc q0)))
-           (if (not (and (fx= (f64-vec-len a0) n) (vec-fin? a0 n)))
+           (if (not (and (fx= (f64-vec-len a0) n) (oc/vec-finite-p a0)))
              (res/Ok (make-verletresult (f64-vec-make 1 t0) q0 v0 n 3 1))
              (res/Ok (verlet-loop acc q0 v0 a0 t0 h (f64* 0.5 h) 0 nsteps every n (list q0) (list v0) (list t0) 1 1))))))))
 
