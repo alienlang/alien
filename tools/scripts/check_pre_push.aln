@@ -37,7 +37,9 @@
 ;;;      Moved .aln files with unchanged bytes skip the format check (tools/scripts/pre_push/pure-moves.aln), one per deleted file
 ;;;  10. OS flash D2 pins (tools/scripts/pre_push/check-os-d2.aln): a change that touches a file the D2 manifest pins, the manifest,
 ;;;      its runner or either design verifies the row set, every row, the normative design and the outer pin (merged result for --pr)
-;;;  11. Non-blocking OSS Playground refresh step after a passing `--require-ff` main push (or standalone via
+;;;  11. Doc links (tools/scripts/pre_push/check-doc-links.aln): no change may break a documentation link, and a change to
+;;;      documentation needs every link to resolve (merged result for --pr)
+;;;  12. Non-blocking OSS Playground refresh step after a passing `--require-ff` main push (or standalone via
 ;;;      `--notify-playground-deploy --base A --head B`) touching watched inputs: one `[NOTICE]` line, or the opt-in detached
 ;;;      deployer when `ALIEN_AUTO_DEPLOY_PLAYGROUND=1` and remote `origin`, run from a trusted snapshot of origin/main (never on
 ;;;      other remotes, --staged, topic pushes, commits already on origin/main, gh-pages commits, or recursive deploy pushes)
@@ -780,6 +782,8 @@
 ;; True when any path in paths ends with ".md" (case-insensitive) or is an exempt bench data/doc artifact (so JSON-only refreshes like bench/browser/results.json still trigger trusted `sync-doc-links --check`!).
 (def- any-doc-sync-trigger-p ((paths (list str))) -> bool (cond ((null paths) nil)
     ((or (md-path-p (car paths)) (bench-data-doc-p (car paths))) t) (t (any-doc-sync-trigger-p (cdr paths)))))
+;; True when documentation changes and the trusted ref is from before check-doc-links.aln, which otherwise judges every change. Such a push still needs a clean trusted `sync-doc-links --check`.
+(def- old-doc-check-p ((trusted-sha str) (paths (list str))) -> bool (!io !fs-ro !exec !try) (and (any-doc-sync-trigger-p paths) (equal (git-tree-path-state trusted-sha "tools/scripts/pre_push/check-doc-links.aln") "absent")))
 ;; True when path p can affect any Lean extraction-drift check or manifest audit.
 (def- lean-extract-trigger-p ((p0 str)) -> bool (let* ((p (if (s/ends-with p0 ".als") (cat (sub p0 0 (fx- (len p0) 4)) ".aln") p0)) (lo (ascii-lower p)))
     (or (s/ends-with lo ".lean") (and (s/contains lo "check") (s/ends-with lo "extraction.aln"))
@@ -1702,7 +1706,7 @@
                               (print "[TRUST-DEFER] tools/lean/** / tools/xa_lean.aln extractor-source edit requires rebuilding candidate build/alien-lean (verified in linux-x64 and lean-verify CI)") nil)))
            (if (and (not need-docs) (not need-budget) (not need-gpu) (not eff-lean-ext)) (let ((_rm (sh/rm-rf td))) errs)
              (let* ((full-co (or need-docs eff-lean-ext))
-                    (rw (if full-co (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--quiet" wt head-sha))
+                    (rw (if full-co (clean-git-cmd env-pfx (list "-c" "core.sparseCheckout=false" "worktree" "add" "--detach" "--quiet" wt head-sha))
                           (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--no-checkout" "--quiet" wt head-sha)))))
                (if (not (fx= (at rw 0) 0)) (let ((_rm (sh/rm-rf td)))
                    (cons (cat "failed to materialize detached worktree at " head-sha ": " (s/trim (at rw 2))) errs))
@@ -1727,7 +1731,7 @@
                                  (budget-changed bool) (verify-lean bool) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (let* ((aln-files (drop-pure-moves trusted-sha (list "--base" mb-sha "--head" head-sha) (filter-fmt-aln live-paths layout nil) del-paths base-layout)) (e1 (run-batched-fmt-check head-sha aln-files blobs errs)) (bud "bench/perf_guard/budgets.json")
          (e2 (if (contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e1) e1))
-         (need-docs (any-doc-sync-trigger-p all-paths)) (need-gpu (any-pure-gpu-trigger-p all-paths))
+         (need-docs (old-doc-check-p trusted-sha all-paths)) (need-gpu (any-pure-gpu-trigger-p all-paths))
          (need-lean-ext (any-lean-extract-trigger-p all-paths)) (need-budget (and (not (contains-str-p del-paths bud)) budget-changed)))
     (run-detached-snapshot-checks trusted-sha bud-base-sha head-sha need-docs need-budget need-gpu need-lean-ext all-paths verify-lean e2)))
 ;; Collect (path . sha) pairs for ALL staged live paths, failing closed if any mode/SHA is missing or symlink-forbidden.
@@ -1823,34 +1827,24 @@
 ;; Step 0 bootstrap with --require-ff); post-bootstrap, authorize direct origin/main push whenever the trusted
 ;; --provenance-ratchet passes on the exact trusted base and candidate head.
 (def- provenance-gate (trusted base head direct errs) (!io !fs-ro !fs !exec !try)
-  (let* ((env (git-unset-env-prefix))
-         (probe (clean-git-cmd env (list "ls-tree" trusted "--" "bench/verify/rv_proof_value.aln")))
+  (let* ((env (git-unset-env-prefix)) (probe (clean-git-cmd env (list "ls-tree" trusted "--" "bench/verify/rv_proof_value.aln")))
          (staged (equal head ":index")))
     (cond
       ((pairp errs) errs)
-      ((or (not (fx= (at probe 0) 0)) (and direct (not (equal base trusted))))
-       (cons "cannot establish the trusted provenance base" errs))
+      ((or (not (fx= (at probe 0) 0)) (and direct (not (equal base trusted)))) (cons "cannot establish the trusted provenance base" errs))
       ((equal (at probe 1) "")
-       (let ((delta (sh/exec-cmd (if staged
-                                   (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--no-renames" "--no-ext-diff" "-z" "--name-only" base "--")
+       (let ((delta (sh/exec-cmd (if staged (list "git" "-c" "core.quotepath=false" "diff" "--cached" "--no-renames" "--no-ext-diff" "-z" "--name-only" base "--")
                                    (list "git" "-c" "core.quotepath=false" "diff" "--no-renames" "--no-ext-diff" "-z" "--name-only" base head "--")) "")))
          (cond
            ((not (fx= (at delta 0) 0)) (cons "cannot inspect pre-bootstrap Lean diff" errs))
-           ((any-lean-path-p (split-nul (at delta 1)))
-            (cons "trusted proof auditor missing: cannot change Lean files before bootstrap" errs))
+           ((any-lean-path-p (split-nul (at delta 1))) (cons "trusted proof auditor missing: cannot change Lean files before bootstrap" errs))
            (t (progn (print "[PENDING] trusted proof auditor bootstrap; no Lean changes") errs)))))
       (t
-       (let* ((cwd (or (sh/cwd) ".")) (td (or (sh/mktemp-dir "proof-trusted-") ""))
-              (ready (and (fx> (len td) 0) (extract-trusted-provenance env trusted td)
-                          (sh/mkdir-p (cat td "/build"))
-                          (link-wt-trusted-build td (resolve-trusted-bin-dir cwd) (list "alien-compiler" "alien" "alien-run"))))
-              (runner (resolve-run-bin cwd))
-              (index (and staged (sh/getenv "GIT_INDEX_FILE")))
+       (let* ((cwd (or (sh/cwd) ".")) (td (or (sh/mktemp-dir "proof-trusted-") "")) (ready (and (fx> (len td) 0) (extract-trusted-provenance env trusted td) (sh/mkdir-p (cat td "/build")) (link-wt-trusted-build td (resolve-trusted-bin-dir cwd) (list "alien-compiler" "alien" "alien-run"))))
+              (runner (resolve-run-bin cwd)) (index (and staged (sh/getenv "GIT_INDEX_FILE")))
               (args (and ready (append (if index (list (cat "GIT_INDEX_FILE=" index)) nil)
-                                 (list (cat "ALIEN_TRUSTED_TOOL_ROOT=" td) runner "--lib-dir" (cat td "/lib")
-                                       (cat td "/bench/verify/run_verify.aln") "--provenance-ratchet" base "--head" head))))
-              (r (and ready (clean-exec-in-dir env cwd (resolve-trusted-path cwd runner) args)))
-              (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
+                                 (list (cat "ALIEN_TRUSTED_TOOL_ROOT=" td) runner "--lib-dir" (cat td "/lib") (cat td "/bench/verify/run_verify.aln") "--provenance-ratchet" base "--head" head))))
+              (r (and ready (clean-exec-in-dir env cwd (resolve-trusted-path cwd runner) args))) (_rm (if (fx> (len td) 0) (sh/rm-rf td) nil)))
          (cond
            ((not r) (cons "cannot materialize trusted proof auditor" errs))
            ((not (fx= (at r 0) 0)) (cons (cat "trusted provenance ratchet failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2)) errs))
@@ -1888,7 +1882,7 @@
       (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (path-val (resolve-trusted-path repo-cwd run-abs)) (tf (cat td "/trusted.tar"))
              (ra (clean-git-cmd (ci-cov-archive-env) (append (list "archive" "--format=tar" "-o" tf trusted-sha "--" ":(glob)lib/*.aln") paths)))
              (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") ra))
-             (rr (if (fx= (at rx 0) 0) (clean-exec-in-dir nil repo-cwd path-val (append (list run-abs "--lib-dir" (cat td "/lib") (cat td "/" script)) args))
+             (rr (if (fx= (at rx 0) 0) (clean-exec-in-dir nil repo-cwd path-val (append (list run-abs "--lib-dir" (cat td "/lib")) (append (if (sh/dir-p (cat td "/tools/scripts")) (list "--lib-dir" (cat td "/tools/scripts")) nil) (cons (cat td "/" script) args))))
                    (vec 1 "" (cat "cannot archive " script " from trusted ref " trusted-sha " (run 'git fetch origin'): " (at rx 2)))))
              (_rm (sh/rm-rf td))) rr))))
 ;; Audits CI coverage of the staged index (`rev == ""`) or commit `rev` with the trusted tools/ci engine, returning its errors.
@@ -1898,8 +1892,12 @@
 ;; Runs a trusted helper of tools/scripts/pre_push/. A trusted ref from before the helper gives exit code -1, which neither blocks nor excuses anything.
 (def- run-pre-push-helper ((trusted-sha str) (name str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((p (cat "tools/scripts/pre_push/" name)) (st (git-tree-path-state trusted-sha p)))
-    (cond ((equal st "present") (run-trusted-script trusted-sha (list "tools/scripts/pre_push") p args))
+    (cond ((equal st "present") (run-trusted-script trusted-sha (if (equal name "check-doc-links.aln") (list "lib" "tools/scripts") (list "tools/scripts/pre_push")) p args))
       ((equal st "absent") (print (cat "[PENDING] " name " is not on the trusted ref yet")) (vec -1 "" "")) (t (vec 1 "" (cat "git cannot inspect " p))))))
+;; Doc links of the index, the head tree or the merged pull request, judged by the helper and checker of the trusted ref. Any problem fails a change that touches documentation; other changes fail only for problems that they cause or whose file they touch.
+(def- check-doc-links ((trusted-sha str) (args (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (if (pairp errs) errs (let* ((r (run-pre-push-helper trusted-sha "check-doc-links.aln" (append (list "--runner" (resolve-run-bin (or (sh/cwd) "."))) args))) (out (s/trim (cat (at r 1) (at r 2)))))
+    (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-doc-links: "))) (progn (if (s/contains out "[WARN] doc-links: ") (print out) nil) errs) (cons (cat "check-doc-links failed:\n" out) errs)))))
 ;; Directory density: every directory stays at 50 direct files, or at its count on the comparison commit when that is higher.
 (def- check-dir-density ((trusted-sha str) (args (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (let* ((r (run-pre-push-helper trusted-sha "check-dir-density.aln" (append args (list "--trusted" trusted-sha)))) (out (s/trim (cat (at r 1) (at r 2)))))
@@ -1998,13 +1996,13 @@
   (let* ((cwd0 (sh/cwd)) (repo-cwd (if (stringp cwd0) cwd0 ".")) (run-abs (resolve-run-bin repo-cwd)) (fmt (resolve-fmt-bin repo-cwd)) (head (resolve-commit-sha "HEAD")) (child (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1"))
          (z "0000000000000000000000000000000000000000") (mt "4b825dc642cb6eb9a060e54bf8d69288fbee4904") (hh (list "--main" "--base" head "--head" head)) (bad (list "--main" "--base" z "--head" head))
          (st (lambda ((name str) (args (list str)) (want str)) -> bool
-               (let ((r (clean-exec-in-dir nil repo-cwd (resolve-trusted-path repo-cwd run-abs) (append (list run-abs "--lib-dir" "lib" (cat "tools/scripts/pre_push/" name)) args))))
+               (let ((r (clean-exec-in-dir nil repo-cwd (resolve-trusted-path repo-cwd run-abs) (append (list run-abs "--lib-dir" "lib" "--lib-dir" "tools/scripts" (cat "tools/scripts/pre_push/" name)) args))))
                  (if (and (fx= (at r 0) 0) (s/contains (at r 1) want)) t (progn (print (cat (at r 1) (at r 2))) nil)))))
-         (f1 (if child fails (st-chk (and (st "check-dir-density.aln" (list "--self-test") "[PASS] check-dir-density self-test: ") (st "pure-moves.aln" (list "--self-test") "[PASS] pure-moves self-test") (st "check-os-d2.aln" (list "--self-test") "[PASS] check-os-d2 self-test: ") (st "check-os-d2.aln" (list "--verify-tree" "HEAD") "pinned row(s), the normative design body and the outer pin all agree"))
-                                     "directory density, pure-move and OS D2 helpers pass their self-tests, and the live D2 manifest verifies" fails)))
+         (f1 (if child fails (st-chk (and (st "check-dir-density.aln" (list "--self-test") "[PASS] check-dir-density self-test: ") (st "pure-moves.aln" (list "--self-test") "[PASS] pure-moves self-test") (st "check-doc-links.aln" (list "--self-test") "[PASS] check-doc-links self-test") (st "check-os-d2.aln" (list "--self-test") "[PASS] check-os-d2 self-test: ") (st "check-os-d2.aln" (list "--verify-tree" "HEAD") "pinned row(s), the normative design body and the outer pin all agree"))
+                                     "directory density, pure-move, doc-link and OS D2 helpers pass their self-tests, and the live D2 manifest verifies" fails)))
          (f2 (cond (child f1) ((not (sh/exec-p fmt)) (print "  [SKIP] whole-gate density and move cases: alien-fmt not found") f1)
-               (t (st-chk (st "gate-test.aln" (list run-abs fmt (cat repo-cwd "/tools/scripts/check_pre_push.aln") (cat repo-cwd "/lib")) "[PASS] pre-push gate-test: ") "the whole gate enforces directory density and the OS D2 pins and excuses only byte-identical moves" f1)))))
-    (st-chk (and (null (check-dir-density mt hh nil)) (pairp (check-dir-density z hh nil)) (null (check-os-d2 mt (list "--staged") hh nil)) (pairp (check-os-d2 mt (list "--staged") (list "bench/verify/os/flash_journal_d2_manifest.json") nil)) (pairp (check-os-d2 z (list "--staged") nil nil)) (equal (drop-pure-moves mt hh (list "a.aln") (list "b.aln") 'none) (list "a.aln")) (equal (drop-pure-moves z hh (list "a.aln") (list "b.aln") 'none) (list "a.aln"))
+               (t (st-chk (st "gate-test.aln" (list run-abs fmt (cat repo-cwd "/tools/scripts/check_pre_push.aln") (cat repo-cwd "/lib")) "[PASS] pre-push gate-test: ") "the whole gate enforces directory density, doc links and the OS D2 pins and excuses only byte-identical moves" f1)))))
+    (st-chk (and (null (check-dir-density mt hh nil)) (pairp (check-dir-density z hh nil)) (null (check-doc-links mt (list "--staged") nil)) (pairp (check-doc-links z (list "--staged") nil)) (null (check-os-d2 mt (list "--staged") hh nil)) (pairp (check-os-d2 mt (list "--staged") (list "bench/verify/os/flash_journal_d2_manifest.json") nil)) (pairp (check-os-d2 z (list "--staged") nil nil)) (equal (drop-pure-moves mt hh (list "a.aln") (list "b.aln") 'none) (list "a.aln")) (equal (drop-pure-moves z hh (list "a.aln") (list "b.aln") 'none) (list "a.aln"))
                  (or (not (equal (git-tree-path-state head "tools/scripts/pre_push/check-dir-density.aln") "present")) (and (null (check-dir-density head hh nil)) (pairp (check-dir-density head bad nil)) (or (not (equal (git-tree-path-state head "tools/scripts/pre_push/check-os-d2.aln") "present")) (and (null (check-os-d2 head (list "--base" head "--head" head) nil nil)) (pairp (check-os-d2 head (list "--base" z "--head" head) nil nil)))))))
             "trusted pre_push helpers do nothing on a ref without them and fail closed on unreadable refs" f2)))
 ;; Fast fail-closed pre-commit gate over staged index changes (`git diff --cached`). Resolves `--trusted-ref` (default `refs/remotes/origin/main`) UPFRONT before any success path or waiver, then batches `--literal-pathspecs` mode+SHA lookup (1 call) and SHA-verified `cat-file --batch` (1 call).
@@ -2044,7 +2042,7 @@
                      (e6 (check-staged-tradeoff-policy tr-sha del-paths all-paths e5))
                      (e6b (check-os-d2 tr-sha (list "--staged") all-paths (check-dir-density tr-sha (list "--staged") (pgv/cov-check-gate tr-sha "" del-paths all-paths (run-ci-coverage-check tr-sha "" del-paths all-paths e6)))))
                      (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6b))
-                     (errs (reverse (provenance-gate tr-sha "HEAD" ":index" nil e7)))) (if (null errs)
+                     (errs (reverse (check-doc-links tr-sha (list "--staged") (provenance-gate tr-sha "HEAD" ":index" nil e7))))) (if (null errs)
                   (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) (loc-advisory-step "" "" t))
                   (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len errs)) " violation(s):")) (print-errs errs)))))))))))
 ;; Complete fail-closed pre-push gate over `<base>..<head>`. Pins validator code strictly via `--trusted-ref` (default `refs/remotes/origin/main`, FAILS CLOSED if unresolved -- never falls back to `--base` or candidate code!), batches mode+SHA & blob reads, and runs history/trailer checks first.
@@ -2108,9 +2106,9 @@
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
-                       (e4c (check-os-d2 trusted-sha (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha)) all-paths (check-dir-density trusted-sha (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (at tr-d 1)))) (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b)))))
+                       (cmp (if pr (list "--pr" "--base" base0 "--head" head-sha) (list "--base" mb-sha "--head" head-sha))) (e4c (check-os-d2 trusted-sha cmp all-paths (check-dir-density trusted-sha (append (list (cond (require-ff "--main") (pr "--pr") (t "--topic")) "--base" base0 "--head" head-sha) (split-args (splits-of (at tr-d 1)))) (pgv/cov-check-gate trusted-sha head-sha del-paths all-paths (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b)))))
                        (e5 (run-committed-tool-checks trusted-sha mb-sha bud-base head-sha check-paths del-paths all-paths blobs base-layout layout run-legacy-bud verify-lean e4c))
-                       (errs (reverse (provenance-gate trusted-sha bud-base head-sha require-ff e5))))
+                       (errs (reverse (check-doc-links trusted-sha cmp (provenance-gate trusted-sha bud-base head-sha require-ff e5)))))
                   (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len all-paths)) " changed file(s), 0 violations"))
                                 (loc-advisory-step mb-sha head-sha nil)

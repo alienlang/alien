@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/pre_push/gate-test.aln -- Runs the whole check_pre_push.aln on small repositories to prove that the
-;;; directory density, pure-move, OS D2, docs/ layout, Markdown byte and `Co-authored-by:` checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
+;;; directory density, pure-move, OS D2, doc-link, docs/ layout, Markdown byte and `Co-authored-by:` checks are wired in. Run from the repository root by `check_pre_push.aln --self-test`.
 ;;; Usage: tools/scripts/pre_push/gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB
 (import sh :as sh)
 (import str :as s)
@@ -31,6 +31,7 @@
         (cons "ALIEN_DIR_DENSITY_PR" "1") (cons "ALIEN_DIR_DENSITY_REVERT" nil) (cons "ALIEN_TRUSTED_RUN" run) (cons "ALIEN_TRUSTED_FMT" fmt)))
 
 ;; Command of a case. Normally the gate with its arguments. `("hook" BASE)` feeds the real pre-push hook one update of main,
+;; `("hook" BASE REV)` one that pushes REV while another commit is checked out,
 ;; `("cache" ARG...)` runs the gate with its script cache below a path that contains `=`, `("same" ARG...)` compares the
 ;; output of a run that restarts itself with one that need not, and `("env" VAR=VALUE ARG...)` sets one variable.
 ;; `("plain" ARG...)` prints the id of the parent commit as PARENT-ID. It exits with 99 when the output holds any byte but
@@ -38,7 +39,7 @@
 (def- case-argv ((td str) (gate (list str)) (args (list str))) -> (list str)
   (cond
     ((equal (car args) "hook")
-     (list "/bin/sh" "-c" (cat "printf 'refs/heads/work %s refs/heads/main %s\\n' \"$(git rev-parse HEAD)\" \"$(git rev-parse " (cadr args) ")\" | sh '" td "/.git/oldhook/pre-push' origin x")))
+     (list "/bin/sh" "-c" (cat "printf 'refs/heads/work %s refs/heads/main %s\\n' \"$(git rev-parse " (if (null (cddr args)) "HEAD" (nth 2 args)) ")\" \"$(git rev-parse " (cadr args) ")\" | sh '" td "/.git/oldhook/pre-push' origin x")))
     ((equal (car args) "cache") (cons "/usr/bin/env" (cons (cat "ALIEN_SCRIPT_CACHE=" td "/.git/release=trial") (append gate (cdr args)))))
     ((equal (car args) "same")
      (append (list "/bin/sh" "-c" "a=$(\"$@\" 2>&1; echo x); b=$(GIT_NO_REPLACE_OBJECTS=1 GIT_GRAFT_FILE=/dev/null \"$@\" 2>&1; echo x); [ \"$a\" = \"$b\" ] && echo \"same: $a\"" "sh")
@@ -443,13 +444,134 @@
       (vec "deleting the file later does not hide it" "g rm -q docs/ml/ml-a.md; ci b" (topic "m0") 1 (cat bad "docs/ml/ml-a.md"))
       (vec "a push that deletes the layout rule fails" "new m0; g rm -q tools/scripts/pre_push/docs_layout.aln; ci \"d\\n\\n$three\"" (to-main "m0") 1 "forbidden deletion of tools/scripts/pre_push/docs_layout.aln"))))
 
+;; Doc links with the real sync-doc-links.aln. In `dl` a guide links to line 5 of one file each in lib/, src/, tools/ and bench/. `dd` adds
+;; an anchor that is already wrong, and `do` is `dl` without the helper. `lower` moves the code of a file down by one line and `sync`
+;; repairs its link. `evil` replaces the candidate's checker, helper and sh library by code that leaves a mark, and proves that they would.
+(def- doc-link-setup ((root str)) -> str
+  (cat "lower() { sed -i '1i ;; New first line.' \"$1/dl.aln\"; }; sync() { sed -i \"s|$1/dl.aln#L5|$1/dl.aln#L6|\" docs/guide.md; }; unmarked() { [ ! -e .git/mark ]; }; "
+       "evil() { e=\"(sys-exec (list \\\"/usr/bin/touch\\\" \\\"$PWD/.git/mark\\\") \\\"\\\")\"; for f in tools/scripts/sync-doc-links.aln tools/scripts/pre_push/check-doc-links.aln; do "
+       "echo \"(def xa-cli-main () -> i64 (!io !exec) (progn $e (print \\\"[PASS] check-doc-links: evil\\\") 0))\" > $f; rm -f .git/mark; \"$ALIEN_TRUSTED_RUN\" --lib-dir lib $f > /dev/null; [ -e .git/mark ]; rm .git/mark; done; echo '(module sh)' > lib/sh.aln; }; "
+       "base() { new m0; cp -R '" root "/tools/scripts/sync-doc-links.aln' '" root "/tools/scripts/sync_doc_checks' tools/scripts/; printf '# T\\n\\nSee [docs](docs/README.md). Folders: `ext/ml/` and `lib/devtools/`.\\n' > README.md; "
+       "{ printf '# Docs\\n\\n- [Guide](guide.md)\\n'; for f in $D $F $K; do echo \"- [Design](${f#docs/})\"; done; } > docs/README.md; { printf '# Guide\\n\\n'; "
+       "for d in lib src tools bench; do mkdir -p $d; printf ';; One.\\n(def %s-one () -> i64 1)\\n\\n;; Two.\\n(def %s-two () -> i64 2)\\n' $d $d > $d/dl.aln; echo \"- [\\`$d-two\\`](../$d/dl.aln#L5)\"; done; } > docs/guide.md; "
+       "ci dl; g tag -f dl; printf ';; Old.\\n(def old-fn () -> i64 1)\\n' > lib/dd.aln; echo '- [`old-fn`](../lib/dd.aln#L1)' >> docs/guide.md; ci dd; g tag -f dd; new dl; g rm -q tools/scripts/pre_push/check-doc-links.aln; ci do; g tag -f do; }; "))
+;; Gate arguments for a push of `head` while another commit is checked out, and the problem line of a shifted file.
+(def- at-rev ((base str) (head str)) -> (list str) (list "--base" base "--head" head "--trusted-ref" base "--skip-review-trailer"))
+(def- drift ((d str)) -> str
+  (cat "[DRIFT] docs/guide.md:" (cond ((equal d "lib") "3") ((equal d "src") "4") ((equal d "tools") "5") (t "6")) ": [`" d "-two`](../" d "/dl.aln#L5) -> ../" d "/dl.aln#L6"))
+(def- doc-link-cases ((root str)) -> (list any)
+  (let ((u (doc-link-setup root)))
+    (list
+      (vec "a lib/ line shift without its doc anchor fails" (cat u "base; new dl; lower lib; ci a") (topic "dl") 1 (drift "lib"))
+      (vec "and names the command that repairs it" "true" (topic "dl") 1 "run `build/alien-run --lib-dir lib tools/scripts/sync-doc-links.aln` (no flags")
+      (vec "so does the same shift when staged" "g reset -q --soft HEAD^" (staged "dl") 1 (drift "lib"))
+      (vec "with the synced anchor it passes when staged" (cat u "sync lib; g add -A") (staged "dl") 0 "0 violations")
+      (vec "and on a topic push" "ci a" (topic "dl") 0 "0 violations")
+      (vec "a src/ shift fails" (cat u "new dl; lower src; ci a") (topic "dl") 1 (drift "src"))
+      (vec "a staged src/ shift fails" "g reset -q --soft HEAD^" (staged "dl") 1 (drift "src"))
+      (vec "a tools/ shift fails" (cat u "new dl; lower tools; ci a") (topic "dl") 1 (drift "tools"))
+      (vec "a staged tools/ shift fails" "g reset -q --soft HEAD^" (staged "dl") 1 (drift "tools"))
+      (vec "a bench/ shift fails" (cat u "new dl; lower bench; ci a") (topic "dl") 1 (drift "bench"))
+      (vec "a staged bench/ shift fails" "g reset -q --soft HEAD^" (staged "dl") 1 (drift "bench"))
+      (vec "deleting a linked file fails" "new dl; g rm -q tools/dl.aln; ci a" (topic "dl") 1 "missing target 'tools/dl.aln'")
+      (vec "renaming a linked function fails" "new dl; sed -i s/src-two/src-new/ src/dl.aln; ci a" (topic "dl") 1 "unresolved symbol 'src-two'")
+      (vec "a lib/ change below every anchor passes" "new dl; printf '\\n;; Three.\\n(def lib-three () -> i64 3)\\n' >> lib/dl.aln; ci a" (topic "dl") 0 "0 violations")
+      (vec "and when staged" "g reset -q --soft HEAD^" (staged "dl") 0 "0 violations")
+      (vec "a shift in a lib/ file without anchors passes" "new dl; sed -i '1i ;; New first line.' lib/d2_pinned.aln; pair; ci a" (topic "dl") 0 "0 violations")
+      (vec "a shift repaired later in the push passes" (cat u "new dl; lower lib; ci a; sync lib; ci b") (topic "dl") 0 "0 violations")
+      ;; The working tree and the pushed commit differ, as on a machine that only relays pushes.
+      (vec "a broken commit fails while a clean one is checked out" (cat u "new dl; lower lib; ci \"a\\n\\n$three\"; g tag -f bad; sync lib; ci \"b\\n\\n$three\"; g tag -f good; new dl") (at-rev "dl" "bad") 1 (drift "lib"))
+      (vec "a clean commit passes while a broken one is checked out" "new bad" (at-rev "dl" "good") 0 "0 violations")
+      (vec "the real hook rejects the broken commit from an older checkout" "new m0; g update-ref refs/remotes/origin/main dl" (list "hook" "dl" "bad") 1 (drift "lib"))
+      (vec "and accepts the repaired one from there" "true" (list "hook" "dl" "good") 0 "0 violations")
+      (vec "a staged shift fails although the working tree has the repair" (cat u "new dl; lower lib; g add -A; sync lib") (staged "dl") 1 (drift "lib"))
+      (vec "a staged repair passes although the working tree is broken" (cat u "new dl; lower lib; sync lib; g add -A; g show dl:docs/guide.md > docs/guide.md; lower src") (staged "dl") 0 "0 violations")
+      (vec "files left out of a sparse working tree are still found" "new dl; echo '; x' >> lib/dl.aln; g add -A; g update-index --skip-worktree src/dl.aln; rm src/dl.aln" (staged "dl") 0 "0 violations")
+      ;; Problems from before the change.
+      (vec "an old wrong anchor only warns for an unrelated change" "g update-index --no-skip-worktree src/dl.aln; new dd; echo '; x' >> src/dl.aln; ci a" (topic "dd") 0 "[WARN] doc-links: already broken before this change: [DRIFT] docs/guide.md:7: [`old-fn`]")
+      (vec "and when staged" "g reset -q --soft HEAD^" (staged "dd") 0 "[WARN] doc-links: already broken before this change: [DRIFT] docs/guide.md:7: [`old-fn`]")
+      (vec "it does not hide a new one" (cat u "new dd; lower src; ci a") (topic "dd") 1 (cat "[FAIL] doc-links: " (drift "src")))
+      (vec "it fails a change to the file it names" "new dd; echo '; x' >> lib/dd.aln; ci a" (topic "dd") 1 "[FAIL] doc-links: [DRIFT] docs/guide.md:7: [`old-fn`]")
+      (vec "and any change to documentation" "new dd; echo More. >> docs/README.md; ci a" (topic "dd") 1 "[FAIL] doc-links: [DRIFT] docs/guide.md:7: [`old-fn`]")
+      ;; Only the trusted copies run.
+      (vec "a candidate cannot bring its own checker" (cat u "new dl; evil; lower lib; ci a") (topic "dl") 1 (drift "lib"))
+      (vec "nor when staged" (cat u "unmarked; g reset -q --soft HEAD^") (staged "dl") 1 (drift "lib"))
+      (vec "and its copies never run" (cat u "unmarked; new dl; echo x > note; ci a") (topic "dl") 0 "0 violations")
+      ;; A trusted ref from before the helper.
+      (vec "an earlier main without the helper does not block code" (cat u "new do; lower lib; ci a") (topic "do") 0 "[PENDING] check-doc-links.aln")
+      (vec "nor staged code" "g reset -q --soft HEAD^" (staged "do") 0 "[PENDING] check-doc-links.aln")
+      (vec "but it still checks documentation pushes" "echo More. >> docs/README.md; ci a" (topic "do") 1 (drift "lib"))
+      (vec "deleting the helper fails" "new dl; g rm -q tools/scripts/pre_push/check-doc-links.aln; ci a" (topic "dl") 1 "forbidden deletion of tools/scripts/pre_push/check-doc-links.aln"))))
+
+;; Ways around the doc-link check that a review found: trees that Git alters on the way out, paths that a problem line spells in another
+;; way, links to files outside the main code folders, a silent checker and the merge of a pull request. `dl`, `dd`, `bad` and `good` come from the cases above.
+(def- doc-link-edge-cases ((root str)) -> (list any)
+  (let ((u (doc-link-setup root)) (enc "echo 'docs/** working-tree-encoding=UTF-16LE' > ")
+        (two "two() { mkdir -p \"$(dirname \"$1\")\"; printf ';; One.\\n(def %s-one () -> i64 1)\\n\\n;; Two.\\n(def %s-two () -> i64 2)\\n' $2 $2 > \"$1\"; }; "))
+    (list
+      ;; A pull request is judged by its merge.
+      (vec "a pull request that breaks an anchor only after the merge fails"
+           (cat two "new dl; two src/pr.aln pr; ci b; g tag -f pb; echo '- [`pr-two`](../src/pr.aln#L5)' >> docs/guide.md; ci m; g tag -f pm; new pb; sed -i '1i ;; New.' src/pr.aln; ci a") (to-pr "pm" (skip)) 1 "[`pr-two`](../src/pr.aln#L5) -> ../src/pr.aln#L6")
+      (vec "the same branch passes against the base it started from" "true" (to-pr "pb" (skip)) 0 "0 violations")
+      (vec "a pull request passes when its base already repaired the anchor" "new dd; sed -i 's|dd.aln#L1|dd.aln#L2|' docs/guide.md; ci m; g tag -f df; new dd; echo '; x' >> lib/dd.aln; ci a" (to-pr "df" (skip)) 0 "0 violations")
+      ;; Main has an old wrong anchor and an edit of a document. The stale branch makes the same edit, so its merge changes one test only.
+      (vec "a stale pull request that merges to a code change only warns about an old wrong anchor"
+           "new dd; echo More. >> docs/guide.md; ci m; g tag -f sm; new dd; echo More. >> docs/guide.md; mkdir -p tests; echo '(def t () -> i64 1)' > tests/t.aln; ci a" (to-pr "sm" (skip)) 0 "[WARN] doc-links: already broken before this change: [DRIFT] docs/guide.md:7: [`old-fn`]")
+      (vec "and so does a fresh branch with that change" "new sm; mkdir -p tests; echo '(def t () -> i64 1)' > tests/t.aln; ci a" (to-pr "sm" (skip)) 0 "[WARN] doc-links: already broken before this change: [DRIFT] docs/guide.md:7: [`old-fn`]")
+      (vec "but a pull request whose merge edits a document fails for it" "new dd; echo More. >> docs/README.md; ci a" (to-pr "sm" (skip)) 1 "[FAIL] doc-links: [DRIFT] docs/guide.md:7: [`old-fn`]")
+      (vec "and one whose merge refreshes benchmark data" "new dd; mkdir -p bench/x; echo '{}' > bench/x/results.json; ci a" (to-pr "sm" (skip)) 1 "[FAIL] doc-links: [DRIFT] docs/guide.md:7: [`old-fn`]")
+      ;; Settings of the pushing repository do not change what is read.
+      (vec "a sparse checkout without docs/ hides nothing" "new dl; g config core.sparseCheckout true; printf '/*\\n!/docs/\\n' > .git/info/sparse-checkout" (at-rev "dl" "bad") 1 (drift "lib"))
+      (vec "one without src/ breaks nothing" "printf '/*\\n!/src/\\n' > .git/info/sparse-checkout" (at-rev "dl" "good") 0 "0 violations")
+      (vec "nor does one without docs/ help a documentation push to an earlier main"
+           (cat u "rm .git/info/sparse-checkout; new do; lower lib; echo More. >> docs/README.md; ci a; g config core.sparseCheckout true; printf '/*\\n!/docs/\\n' > .git/info/sparse-checkout") (topic "do") 1 (drift "lib"))
+      (vec "attributes in the working tree hide nothing" (cat "rm .git/info/sparse-checkout; new dl; " enc ".gitattributes") (at-rev "dl" "bad") 1 (drift "lib"))
+      (vec "nor when staged" (cat "new bad; g reset -q --soft HEAD^; " enc ".gitattributes") (staged "dl") 1 (drift "lib"))
+      (vec "nor do attributes of the repository" (cat "new dl; " enc ".git/info/attributes") (at-rev "dl" "bad") 1 (drift "lib"))
+      (vec "nor attributes that the change itself adds" (cat u "rm .git/info/attributes; new dl; lower lib; ci a; " enc ".gitattributes; g add .gitattributes; ci b") (topic "dl") 1 (drift "lib"))
+      (vec "attributes that the base already had hide nothing" (cat u "new dl; " enc ".gitattributes; g add .gitattributes; g commit -q -m b; g tag -f ga; lower lib; g add lib; g commit -q -m a") (topic "ga") 1 (drift "lib"))
+      (vec "when git cannot unpack a file, its own message is shown"
+           "new dl; echo only > lost.txt; ci b; g tag -f lo; echo x > note; ci a; o=$(g rev-parse HEAD:lost.txt); mv \".git/objects/${o%${o#??}}/${o#??}\" .git/lost; echo \".git/objects/${o%${o#??}}/${o#??}\" > .git/lost.path" (topic "lo") 1 ": git checkout-index failed: error: ")
+      (vec "and the same change passes when the file is back" "mv .git/lost \"$(cat .git/lost.path)\"" (topic "lo") 0 "0 violations")
+      ;; An old problem still fails when the change touches the file, however the line spells its path.
+      (vec "an old problem in a file with a space in its name fails"
+           (cat two "new dl; two 'lib/my file.aln' sp; two lib/a,b.aln co; two \"lib/it's.aln\" ap; mkdir 'docs/my dir'; "
+                "printf '# G\\n\\n- [`sp-two`](../../lib/my%%20file.aln#L1)\\n- [`co-two`](../../lib/a,b.aln#L1)\\n- [`ap-two`](../../lib/it%%27s.aln#L1)\\n- [`old-fn`](../../lib/dd.aln#L1)\\n- [gone](../../lib/no%%20file.aln)\\n' > 'docs/my dir/g.md'; "
+                "printf ';; Old.\\n(def old-fn () -> i64 1)\\n' > lib/dd.aln; ci dn; g tag -f dn; echo '; x' >> 'lib/my file.aln'; ci a") (topic "dn") 1 "[FAIL] doc-links: [DRIFT] docs/my dir/g.md:3: [`sp-two`]")
+      (vec "and when staged" "g reset -q --soft HEAD^" (staged "dn") 1 "[FAIL] doc-links: [DRIFT] docs/my dir/g.md:3: [`sp-two`]")
+      (vec "so does one with a comma" "new dn; echo '; x' >> lib/a,b.aln; ci a" (topic "dn") 1 "[FAIL] doc-links: [DRIFT] docs/my dir/g.md:4: [`co-two`]")
+      (vec "one with an encoded quote" "new dn; echo '; x' >> \"lib/it's.aln\"; ci a" (topic "dn") 1 "[FAIL] doc-links: [DRIFT] docs/my dir/g.md:5: [`ap-two`]")
+      (vec "and one named by a document in a folder with a space" "new dn; echo '; x' >> lib/dd.aln; ci a" (topic "dn") 1 "[FAIL] doc-links: [DRIFT] docs/my dir/g.md:6: [`old-fn`]")
+      (vec "none of them fails an unrelated change" "new dn; echo '; x' >> src/dl.aln; ci a" (topic "dn") 0 "[WARN] doc-links: already broken before this change: [DRIFT] docs/my dir/g.md:3: [`sp-two`]")
+      ;; Documentation may link to any file.
+      (vec "a tests/ shift fails"
+           (cat two "new dl; two tests/dl.aln te; two ext/x/dl.aln ex; two examples/x/dl.aln em; mkdir -p docs/assets; echo '<svg/>' > docs/assets/p.svg; echo top > top.txt; "
+                "printf -- '- [`te-two`](../tests/dl.aln#L5)\\n- [`ex-two`](../ext/x/dl.aln#L5)\\n- [`em-two`](../examples/x/dl.aln#L5)\\n- ![p](assets/p.svg)\\n- [top](../top.txt)\\n' >> docs/guide.md; ci dt; g tag -f dt; "
+                "sed -i '1i ;; New.' tests/dl.aln; ci a") (topic "dt") 1 "[`te-two`](../tests/dl.aln#L5) -> ../tests/dl.aln#L6")
+      (vec "and when staged" "g reset -q --soft HEAD^" (staged "dt") 1 "[`te-two`](../tests/dl.aln#L5) -> ../tests/dl.aln#L6")
+      (vec "an ext/ shift fails" "new dt; sed -i '1i ;; New.' ext/x/dl.aln; ci a" (topic "dt") 1 "[`ex-two`](../ext/x/dl.aln#L5) -> ../ext/x/dl.aln#L6")
+      (vec "an examples/ shift fails" "new dt; sed -i '1i ;; New.' examples/x/dl.aln; ci a" (topic "dt") 1 "[`em-two`](../examples/x/dl.aln#L5) -> ../examples/x/dl.aln#L6")
+      (vec "deleting a linked image fails" "new dt; g rm -q docs/assets/p.svg; ci a" (topic "dt") 1 "missing target 'docs/assets/p.svg'")
+      (vec "and when staged" "g reset -q --soft HEAD^" (staged "dt") 1 "missing target 'docs/assets/p.svg'")
+      ;; The deleted file is not named by the link to its folder, so only the comparison with the base tells that the problem is new.
+      (vec "deleting the last file of a linked folder fails" "new dt; mkdir ext/foo; echo a > ext/foo/a.txt; echo '- [foo](../ext/foo/)' >> docs/guide.md; ci df; g tag -f dg; g rm -q ext/foo/a.txt; ci a" (topic "dg") 1 "[FAIL] doc-links: [ERROR] docs/guide.md:12: missing target 'ext/foo'")
+      (vec "and when staged" "g reset -q --soft HEAD^" (staged "dg") 1 "[FAIL] doc-links: [ERROR] docs/guide.md:12: missing target 'ext/foo'")
+      (vec "deleting a linked file at the top fails" "new dt; g rm -q top.txt; ci a" (topic "dt") 1 "missing target 'top.txt'")
+      ;; A checker that says nothing has checked nothing.
+      (vec "a checker that exits 0 in silence fails" "new dl; echo '(def xa-cli-main () -> i64 0)' > tools/scripts/sync-doc-links.aln; ci q; g tag -f dq; echo '; x' >> lib/dl.aln; ci a" (topic "dq") 1 "the checker failed without a report")
+      (vec "and when staged" "g reset -q --soft HEAD^" (staged "dq") 1 "the checker failed without a report")
+      (vec "and for documentation" "new dq; echo More. >> docs/guide.md; ci a" (topic "dq") 1 "the checker failed without a report")
+      ;; A branch such as gh-pages has no documentation index to check.
+      (vec "a branch without a documentation index is left alone" "new m0; mkdir -p docs; echo '[gone](gone.md)' > docs/page.md; ci a" (topic "m0") 0 "0 violations")
+      (vec "but a change may not delete the index" "new dl; g rm -q docs/README.md; ci a" (topic "dl") 1 "[FAIL] doc-links: "))))
+
 ;; Command line entry point.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec)
   (let ((a (cdr (sys-argv))) (td (sh/mktemp-dir "gate-test-")) (root (sh/cwd)))
     (if (or (not (fx= (len a) 4)) (not (stringp td)) (not (stringp root)))
       (progn (print-err "Usage: gate-test.aln ALIEN_RUN ALIEN_FMT GATE_SCRIPT GATE_LIB") 2)
       (let* ((env (child-env (car a) (nth 1 a))) (e (sh/exec-in-dir td env (list "/bin/sh" "-c" (cat (shell-lib) (history root) "; " (old-hook root (sh/dirname (car a))))) ""))
-             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (d2-cases) (append (pr-cases) (append (docs-cases) (coauthor-cases))))))))))
+             (cases (append (move-cases) (append (large-cases) (append (density-cases) (append (revert-cases) (append (settings-cases) (append (d2-cases) (append (doc-link-cases root) (append (doc-link-edge-cases root) (append (pr-cases) (append (docs-cases) (coauthor-cases))))))))))))
              (fails (if (fx= (at e 0) 0) (run-cases env td (list (car a) "--lib-dir" (nth 3 a) (nth 2 a)) cases 0)
                       (progn (print (cat "  [FAIL] gate: history: " (at e 2))) 1)))
              (_rm (sh/rm-rf td)))

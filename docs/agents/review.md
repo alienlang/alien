@@ -135,6 +135,13 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
   - While the trusted ref has no `check-os-d2.aln`, checking the pins isn't possible at all. A change to any row of the trusted or
     candidate manifest, a pinned module name, the marker, a `_mods` path below `lib/` or the fixed inputs fails, and so does a staged
     merge while a manifest exists.
+- **Doc links:** both hooks run [`check-doc-links.aln`](../../tools/scripts/pre_push/check-doc-links.aln) and `sync-doc-links.aln` from the
+  trusted ref on every change, because documentation may link to any file. They read the index or the pushed commit byte for byte, never the
+  working tree, and `--pr` reads the merged result.
+  - A change fails for every link problem that its base does not have, and for every problem that names a file it touches. Older problems
+    elsewhere only warn. A change that touches documentation fails for any problem.
+  - Repair shifted `#L` anchors with `build/alien-run --lib-dir lib tools/scripts/sync-doc-links.aln` (no flags) and commit the docs together
+    with the code.
 - **What the hooks are for:** they catch mistakes and unreviewed pushes. They are not a defense against someone who controls their own machine, since
   `--no-verify` does the same.
 - **Moving an unformatted file:** a `.aln` file that is byte-identical to one deleted in the same change skips the format check
