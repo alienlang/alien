@@ -247,6 +247,7 @@
       "tests/stdlib/codec/compression/zstd_malformed_matrix_test.aln" "tests/stdlib/codec/compression/run_zstd_malformed_matrix.aln"
       "tests/stdlib/codec/compression/deflate_stream_matrix_test.aln" "tests/stdlib/codec/compression/run_deflate_stream_matrix.aln"
       "tests/stdlib/codec/compression/brotli_malformed_matrix_test.aln" "tests/stdlib/codec/compression/run_brotli_malformed_matrix.aln"
+      "tests/stdlib/codec/compression/lz4_malformed_matrix_test.aln" "tests/stdlib/codec/compression/run_lz4_malformed_matrix.aln"
       "tests/stdlib/codec/compression/compression_mutations_test.aln"
       "tests/crypto_test.aln" "tests/stdlib/net/crypto_mem_test.aln" "tests/stdlib/net/crypto_proto_test.aln"
       "tests/stdlib/net/crypto_proto_hostile_test.aln" "tests/webauth_test.aln" "tests/stdlib/codec/wasm_test.aln"
