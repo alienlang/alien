@@ -3,13 +3,13 @@
 ;;; Comprehensive 4-gate freestanding leaf certification test for Wave 11-Hopper-CUDA-Dist-Graph:
 ;;;   - ext/ml/kernels/rt_w11_optim_etbe_leaves.aln    (20 GLOBAL HIDDEN w11_oe_* exports)
 ;;;   - ext/ml/kernels/rt_w11_dist_graph_leaves.aln    (27 GLOBAL HIDDEN w11_dg_* exports)
-;;;   - ext/ml/kernels/rt_w11_fp8_kv_graph_leaves.aln  (19 GLOBAL HIDDEN w11_fk_* exports)
-;;; Total: 66 live exported leaves across 7 consumer headers (0 dead exports, 0 .so leaks).
+;;;   - ext/ml/kernels/rt_w11_fp8_kv_graph_leaves.aln  (18 GLOBAL HIDDEN w11_fk_* exports)
+;;; Total: 65 live exported leaves across 7 consumer headers (0 dead exports, 0 .so leaks).
 ;;;   Gate 1: Fail-closed #error guards on all 7 headers without W11 macro + prior-wave precedence.
 ;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) Pure-Alien binary
-;;;           object audit (exact 66 symset, 0 UND, 0 relocs, 0 B .data/.bss, STV_HIDDEN /
+;;;           object audit (exact 65 symset, 0 UND, 0 relocs, 0 B .data/.bss, STV_HIDDEN /
 ;;;           N_PEXT), zero dead exports across all 7 headers, zero .so dynamic symbol leaks.
-;;;   Gate 3: Direct 66-leaf C-ABI independent oracles + hostile INT64_MAX/overlap/atomicity/
+;;;   Gate 3: Direct 65-leaf C-ABI independent oracles + hostile INT64_MAX/overlap/atomicity/
 ;;;           malformed-input regressions + 256-iter canary-guarded fuzz under UBSan + Valgrind.
 ;;;   Gate 4: runtime_build w11-cuda-dist-graph selector + live CPU OPTIM_STATE round-trip +
 ;;;           real-header integration probe compiling against ext/ml/alien_ml_rt.c.
@@ -48,9 +48,9 @@
         "w11_dg_lifecycle_gate" "w11_dg_state_mut" "w11_dg_cap_plan" "w11_dg_abort_plan"
         "w11_dg_run_plan" "w11_dg_fail_action" "w11_dg_dispatch_plan" "w11_dg_os_abort_poll"))
 
-;; Exact list of the 19 exported w11_fk_* symbols in rt_w11_fp8_kv_graph_leaves.aln.
+;; Exact list of the 18 exported w11_fk_* symbols in rt_w11_fp8_kv_graph_leaves.aln.
 (def- w11-fk-syms () -> (list str)
-  (list "w11_fk_fp8_tune_gate" "w11_fk_fp8_tune_select" "w11_fk_fp8_err_code_id"
+  (list "w11_fk_fp8_tune_gate" "w11_fk_fp8_err_code_id"
         "w11_fk_fp8_probe_key" "w11_fk_fp8_free_flags" "w11_fk_fp8_entry_gate"
         "w11_fk_kvx_bounded_len" "w11_fk_kvx_nblocks" "w11_fk_kvx_wait_step"
         "w11_fk_kvx_commit_hdr_ok" "w11_fk_kvx_parse_int_batch" "w11_fk_kvx_geom_err_idx"
@@ -428,11 +428,11 @@
     (audit-macho64-obj! m-oe (w11-oe-syms))
     (audit-macho64-obj! m-dg (w11-dg-syms))
     (audit-macho64-obj! m-fk (w11-fk-syms))
-    (print "[OK] Gate 2a: All 3 leaves verified on ELF64 (STV_HIDDEN) & Mach-O64 (N_PEXT): 66 exports, 0 UND, 0 relocs, 0 B .data/.bss")
+    (print "[OK] Gate 2a: All 3 leaves verified on ELF64 (STV_HIDDEN) & Mach-O64 (N_PEXT): 65 exports, 0 UND, 0 relocs, 0 B .data/.bss")
     (let ((all-hdr (concat-files (w11-headers)))
           (all-syms (append (w11-oe-syms) (append (w11-dg-syms) (w11-fk-syms)))))
       (check-no-dead-loop! all-hdr all-syms))
-    (print "[OK] Gate 2b: All 66 Wave 11 exports have live declarations and callers across the 7 headers (65 runtime-TU + 1 header-ABI)")
+    (print "[OK] Gate 2b: All 65 Wave 11 exports have live declarations and callers across the 7 headers (64 runtime-TU + 1 header-ABI)")
     (let* ((un (sh/exec-cmd (list "uname" "-m") ""))
            (is-arm (or (s/contains (at un 1) "arm64") (s/contains (at un 1) "aarch64")))
            (os (sh/exec-cmd (list "uname" "-s") ""))
@@ -463,7 +463,7 @@
             (list a-oe a-dg a-fk)))
         (t (list o-oe o-dg o-fk))))))
 
-;; Returns C11 declarations for all 66 Wave 11 leaves (Gate 3 harness part 1).
+;; Returns C11 declarations for all 65 Wave 11 leaves (Gate 3 harness part 1).
 (def- g3-c-decls () -> str
   (string-join
     (list
@@ -521,7 +521,6 @@
       "extern int64_t w11_dg_dispatch_plan(int64_t, int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t w11_dg_os_abort_poll(int64_t, int64_t, int64_t);"
       "extern int64_t w11_fk_fp8_tune_gate(int64_t, const uint8_t *, int64_t);"
-      "extern int64_t w11_fk_fp8_tune_select(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w11_fk_fp8_err_code_id(int64_t);"
       "extern int64_t w11_fk_fp8_probe_key(int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w11_fk_fp8_free_flags(int64_t);"
@@ -723,20 +722,12 @@
       "}")
     "\n"))
 
-;; Returns C11 test_fk() + fuzz + main() covering all 19 w11_fk_* exports (Gate 3 part 4).
+;; Returns C11 test_fk() + fuzz + main() covering all 18 w11_fk_* exports (Gate 3 part 4).
 (def- g3-c-test-fk-main () -> str
   (string-join
     (list
       "static void test_fk(void) {"
       "  assert(w11_fk_fp8_tune_gate(249, (const uint8_t *)\"1\", 1) == 1 && w11_fk_fp8_tune_gate(249, (const uint8_t *)\"0\", 1) == 0);"
-      "  int32_t idx[4] = {1, 2, 3, -1}; uint32_t meds[4] = {0x40000000u, 0x3f800000u, 0x40400000u, 0u}; int64_t sel[3] = {0};"
-      "  assert(w11_fk_fp8_tune_select((const uint8_t *)idx, 16, (const uint8_t *)meds, 16, 4, 1, (uint8_t *)sel, 24) == 1);"
-      "  assert(sel[0] == 2 && sel[1] == 0x3f800000 && sel[2] == 0x40000000);"
-      "  /* NaN, +Inf, -Inf, -0.0f, negative, and > 1e30f (2e30f = 0x71C9F2CA) must not beat 1e30f initial bound */"
-      "  int32_t idx2[4] = {1, 2, 3, 4}; uint32_t meds2[4] = {0x7FC00000u, 0x7F800000u, 0x80000000u, 0x71C9F2CAu};"
-      "  assert(w11_fk_fp8_tune_select((const uint8_t *)idx2, 16, (const uint8_t *)meds2, 16, 4, 1, (uint8_t *)sel, 24) == 1 && sel[0] == 1 && sel[1] == 0x7149F2CA);"
-      "  uint32_t meds3[4] = {0xBF800000u, 0xFF800000u, 1u, 0u};"
-      "  assert(w11_fk_fp8_tune_select((const uint8_t *)idx2, 16, (const uint8_t *)meds3, 16, 4, 1, (uint8_t *)sel, 24) == 1 && sel[0] == 3 && sel[1] == 1);"
       "  assert((w11_fk_fp8_err_code_id(1) & 3) == 0 && (w11_fk_fp8_err_code_id(15) & 3) == 2 && (w11_fk_fp8_err_code_id(99) >> 8) == 8);"
       "  uint8_t pk[56]; memset(pk, 0xEE, sizeof(pk)); uint32_t pv = 0;"
       "  assert(w11_fk_fp8_probe_key(1, 3, pk, 52) == 1 && pk[52] == 0xEE);"
@@ -811,7 +802,7 @@
       "}")
     "\n"))
 
-;; Gate 3: compiles and executes the 66-leaf UBSan + Valgrind + canary fuzz harness.
+;; Gate 3: compiles and executes the 65-leaf UBSan + Valgrind + canary fuzz harness.
 (def- gate3-parity-fuzz-valgrind! ((cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((csrc (sh/path-join tmp "w11_g3_ubsan.c"))
          (exe (sh/path-join tmp "w11_g3_ubsan"))
@@ -825,7 +816,7 @@
     (let ((rr (sh/exec-cmd (list exe) "")))
       (chk! (cat "Gate 3 run failed: " (at rr 1) (at rr 2))
             (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W11_GATE3_ALL66_OK"))))
-    (print "[OK] Gate 3a: All 66 Wave 11 leaves passed oracle + boundary + 256-iter canary fuzz (trapping UBSan)")
+    (print "[OK] Gate 3a: All 65 Wave 11 leaves passed oracle + boundary + 256-iter canary fuzz (trapping UBSan)")
     (let ((vg (sh/which "valgrind")))
       (if (stringp vg)
         (let* ((vexe (sh/path-join tmp "w11_g3_vg"))
@@ -835,7 +826,7 @@
                (vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" vexe) "")))
           (chk! (cat "Gate 3 Valgrind failed: " (at vr 2))
                 (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W11_GATE3_ALL66_OK")))
-          (print "[OK] Gate 3b: Valgrind clean (0 memory errors, 0 leaks across all 66 leaves)"))
+          (print "[OK] Gate 3b: Valgrind clean (0 memory errors, 0 leaks across all 65 leaves)"))
         (print "[SKIP] Gate 3b: valgrind not installed; skipped")))
     t))
 
