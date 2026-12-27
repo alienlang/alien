@@ -438,7 +438,7 @@
 ;; Length and byte hash of each module corpus, in the order main checks it.
 ;; The corpora themselves carry an individual length and hash for every AST
 ;; and PTX variant plus structured plans, graphs, models and configs.
-(def- section-expected () -> (list any) '((842 3660099385743803) (300 2838845403037582) (491 3363078292945468) (500 762197601604032) (7590 2105015017450976) (12797 4448599243508318) (1413 3655928611681987)))
+(def- section-expected () -> (list any) '((842 3660099385743803) (300 2838845403037582) (488 1477857831588107) (500 762197601604032) (7590 2105015017450976) (12797 4448599243508318) (1413 3655928611681987)))
 
 ;; Exact errors, including which validation fires first when several inputs
 ;; are wrong at once and how dotted or empty inputs end.
