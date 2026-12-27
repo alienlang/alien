@@ -1,0 +1,65 @@
+;;; bench/touch/anim_probe.aln -- Sits between bench_anim_120hz.c and the C engine in the
+;;; `--self-check` builds of run_touch_bench.aln, which rename am_anim_tick, clock_gettime and
+;;; malloc inside the shim to the exports below. The clock delegates to engine_fake_clock.als.
+;;;
+;;; Every tick reaches the real engine and costs exactly 1 ms on that clock, so exact latencies
+;;; show which ticks ran inside a timed burst and how many of them there were. The probe also
+;;; won't run a tick at any other step or capacity than the benchmark's, so such a change
+;;; zeroes the checksums instead of passing quietly. BENCH_FAULT=<name>:<n>
+;;; plants one fault in tick n, counted from 1 over the whole process, or in the one allocation.
+;;;
+;;; Built as a `--lib` object, because the driver that calls it is an Alien program of its own.
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-call "bench_fake_call" ((cost i64) (step i64)) -> i64)
+(extern-c c-break "bench_fake_break" ((skip i64)) -> i64)
+(extern-c c-tick "am_anim_tick" ((eng c-ptr) (dt u32) (out c-ptr) (cap u32)) -> u32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-clock "bench_fake_clock" ((clock i64) (ts c-ptr)) -> i64)
+(extern-c c-reads "bench_fake_reads" () -> i64)
+
+;; Value of BENCH_FAULT, or "".
+(def- fault-env () -> str !ffi
+  (let ((p (c-getenv "BENCH_FAULT")))
+    (if (= p 0) "" (let ((s (ffi-read-cstr p 64))) (if (null s) "" s)))))
+
+;; True when the planted fault is `name` in call `n`.
+(def- fault? ((name str) (n i64)) -> bool !ffi (equal (fault-env) (cat name ":" (str n))))
+
+;; am_anim_tick at 1 ms. The clock faults fail the read that closes or opens an interval, and the
+;; other two move the interval backwards or past anything a burst can honestly take.
+(def tick ((eng int) (dt i64) (out int) (cap i64)) -> i64 !ffi
+  (let ((n (c-call 1000000 1)))
+    (if (not (and (fx= dt 8333) (fx= cap 64)))
+      0
+      (progn
+        (cond
+          ((fault? "clock" n) (c-break 0))
+          ((fault? "open-clock" n) (c-break 1))
+          ((fault? "backwards" n) (c-call -30000000 0))
+          ((fault? "huge" n) (c-call 2000000000000 0))
+          (t 0))
+        (c-tick eng dt out cap)))))
+
+;; clock_gettime on the fake clock. Read n of overflow:n gets a seconds field far enough in the
+;; past that scaling the interval to nanoseconds overflows i64, and nsec:n answers read n with
+;; the largest legal tv_nsec and the next read with one past it.
+(def probe-clock ((clock i64) (ts int)) -> i64 !ffi
+  (let* ((n (c-reads)) (rc (c-clock clock ts)))
+    (if (not (fx= rc 0))
+      rc
+      (progn
+        (cond
+          ((fault? "overflow" n) (progn (ffi-write-i64 ts 0 -18446744074) (ffi-write-i64 ts 8 0)))
+          ((fault? "nsec" n) (progn (ffi-write-i64 ts 0 0) (ffi-write-i64 ts 8 999999999)))
+          ((fault? "nsec" (fx- n 1)) (progn (ffi-write-i64 ts 0 0) (ffi-write-i64 ts 8 1000000000)))
+          (t 0))
+        0))))
+
+;; malloc, which the malloc fault makes fail. The shim allocates once, before anything is timed.
+(def probe-malloc ((n int)) -> int !ffi
+  (if (fault? "malloc" 1) 0 (c-malloc n)))
+
+(export-c "anim_probe_tick" tick ((eng c-ptr) (dt u32) (out c-ptr) (cap u32)) -> u32)
+(export-c "anim_probe_malloc" probe-malloc ((n u64)) -> c-ptr)
+(export-c "anim_probe_clock" probe-clock ((clock i32) (ts c-ptr)) -> i32)

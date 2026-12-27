@@ -664,6 +664,8 @@
       "bench/touch/run_touch_bench.aln"
       "bench/touch/bench_engine.aln"
       "bench/touch/bench_reload_iter.aln"
+      "bench/touch/anim_bench.aln"
+      "bench/touch/anim_probe.aln"
       "bench/touch/engine_fake_clock.als"
       "bench/touch/engine_ffi.aln"
       "bench/touch/engine_leaf_s.als"

@@ -2093,7 +2093,8 @@
       (build-aot-bins p out-dir rel (cdr wls) (if (null bin) acc (cons (cons wid bin) acc))))))
 
 ;; ---------------------------------------------------------------------------
-;; --self-check: the drivers against native_bench.aln, their CLI errors, the statistics and the zero-GC leaves
+;; --self-check: the drivers against native_bench.aln, the animation benchmark, their CLI errors, the statistics
+;; and the zero-GC leaves
 ;; ---------------------------------------------------------------------------
 
 ;; Print one check result; returns 1 for a failure.
@@ -2217,7 +2218,7 @@
                                   "--file" "bench/touch/engine_probe.aln" "--out-obj" probe) nil)
                r1)))
     (if (= (at r2 0) 0)
-      (list "-Dclock_gettime=bench_fake_clock" "-Dam_app_step=bench_probe_step"
+      (list "-Dclock_gettime=bench_probe_clock" "-Dam_app_step=bench_probe_step"
             "-Dam_app_provide_measures=bench_probe_measures" "-Dam_app_commit=bench_probe_commit"
             "-Dam_ios_host_apply_patch=bench_probe_apply" "-Dam_app_hot_reload_authenticated=bench_probe_reload"
             "-Dam_app_get_stats=bench_probe_stats" probe fake)
@@ -2293,7 +2294,9 @@
                     (cons "seq:3" "turn=2 patch sequence") (cons "trailing:4" "turn=3 AMBP trailing bytes")
                     (cons "empty:3" "turn=2 steady-state frame emitted 0 ops") (cons "flip:8" "patch trace diverged")
                     (cons "apply:4" "turn=3 am_ios_host_apply_patch rc=-1") (cons "reset:5" "turn=4 am_ios_host_apply_patch asked for a host reset")
-                    (cons "commit:3" "turn=2 am_app_commit rc=-1") (cons "commit-clock:10" "turn=4 am_app_commit rc=-201 (clock")) 0)
+                    (cons "commit:3" "turn=2 am_app_commit rc=-1") (cons "commit-clock:10" "turn=4 am_app_commit rc=-201 (clock")
+                    (cons "overflow:0" "turn=0 staged patch expected, rc=-201 (clock read failed)")
+                    (cons "nsec:0" "turn=0 staged patch expected, rc=-201 (clock read failed)")) 0)
             (+ (sc-faults (list reload w1 "--trials" "3") "trial_ns=1110000013\n"
                  (list (cons "reload:3" "trial 1 am_app_hot_reload_authenticated rc=-28") (cons "apply:3" "trial 1 host apply rc=-1")
                        (cons "reset:3" "trial 1 host apply rc=1") (cons "commit:3" "trial 1 post-reload commit rc=-1")
@@ -2496,6 +2499,187 @@
           (let ((hmr (run-c3-node-hmr node addon (cat out-dir "/hmr") 2)))
             (+ rejects (+ (sc-js-workloads node addon native (js-specs) 0)
                           (sc (and (CR-ok hmr) (> (CR-median-ns hmr) 0)) "node hot-reload proxy over the addon")))))))))
+;; JSON of the defaults under the fake clock. The C driver printed these bytes over the same clock.
+(def- sc-anim-want-default () -> str
+  (cat "{\n"
+       "  \"engine\": \"am_anim\",\n"
+       "  \"max_slots\": 64,\n"
+       "  \"struct_bytes\": 7192,\n"
+       "  \"frame_budget_us_120hz\": 8333.33,\n"
+       "  \"scenarios\": [\n"
+       "    {\n"
+       "      \"active_slots\": 1,\n"
+       "      \"mean_ns_per_frame\": 1000199.95,\n"
+       "      \"mean_ns_per_slot\": 1000199.95,\n"
+       "      \"mean_us_per_frame\": 1000.1999,\n"
+       "      \"p50_us_per_frame\": 1000.2001,\n"
+       "      \"p99_us_per_frame\": 1000.3961,\n"
+       "      \"pct_120hz_budget\": 12.00240,\n"
+       "      \"checksum\": 94489300649700\n"
+       "    },\n"
+       "    {\n"
+       "      \"active_slots\": 16,\n"
+       "      \"mean_ns_per_frame\": 1000599.95,\n"
+       "      \"mean_ns_per_slot\": 62537.50,\n"
+       "      \"mean_us_per_frame\": 1000.5999,\n"
+       "      \"p50_us_per_frame\": 1000.6001,\n"
+       "      \"p99_us_per_frame\": 1000.7961,\n"
+       "      \"pct_120hz_budget\": 12.00720,\n"
+       "      \"checksum\": 790275342788600\n"
+       "    },\n"
+       "    {\n"
+       "      \"active_slots\": 64,\n"
+       "      \"mean_ns_per_frame\": 1000999.95,\n"
+       "      \"mean_ns_per_slot\": 15640.62,\n"
+       "      \"mean_us_per_frame\": 1000.9999,\n"
+       "      \"p50_us_per_frame\": 1001.0001,\n"
+       "      \"p99_us_per_frame\": 1001.1961,\n"
+       "      \"pct_120hz_budget\": 12.01200,\n"
+       "      \"checksum\": 3161101369598600\n"
+       "    }\n"
+       "  ]\n"
+       "}\n"))
+
+;; JSON of 2 warm-up and 3 sampled bursts, so the sampled phases start where the warm-up left them
+;; instead of repeating them as the defaults, whose warm-up ends on a multiple of four, would allow.
+(def- sc-anim-want-small () -> str
+  (cat "{\n"
+       "  \"engine\": \"am_anim\",\n"
+       "  \"max_slots\": 64,\n"
+       "  \"struct_bytes\": 7192,\n"
+       "  \"frame_budget_us_120hz\": 8333.33,\n"
+       "  \"scenarios\": [\n"
+       "    {\n"
+       "      \"active_slots\": 1,\n"
+       "      \"mean_ns_per_frame\": 1000000.25,\n"
+       "      \"mean_ns_per_slot\": 1000000.25,\n"
+       "      \"mean_us_per_frame\": 1000.0003,\n"
+       "      \"p50_us_per_frame\": 1000.0003,\n"
+       "      \"p99_us_per_frame\": 1000.0005,\n"
+       "      \"pct_120hz_budget\": 12.00000,\n"
+       "      \"checksum\": 257698024013\n"
+       "    },\n"
+       "    {\n"
+       "      \"active_slots\": 16,\n"
+       "      \"mean_ns_per_frame\": 1000000.85,\n"
+       "      \"mean_ns_per_slot\": 62500.05,\n"
+       "      \"mean_us_per_frame\": 1000.0009,\n"
+       "      \"p50_us_per_frame\": 1000.0009,\n"
+       "      \"p99_us_per_frame\": 1000.0011,\n"
+       "      \"pct_120hz_budget\": 12.00001,\n"
+       "      \"checksum\": 1236952456470\n"
+       "    },\n"
+       "    {\n"
+       "      \"active_slots\": 64,\n"
+       "      \"mean_ns_per_frame\": 1000001.45,\n"
+       "      \"mean_ns_per_slot\": 15625.02,\n"
+       "      \"mean_us_per_frame\": 1000.0014,\n"
+       "      \"p50_us_per_frame\": 1000.0014,\n"
+       "      \"p99_us_per_frame\": 1000.0017,\n"
+       "      \"pct_120hz_budget\": 12.00002,\n"
+       "      \"checksum\": 4947809810322\n"
+       "    }\n"
+       "  ]\n"
+       "}\n"))
+
+;; Run one anim build command, printing its output when it fails.
+(def- sc-anim-build ((what str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv nil)))
+    (if (= (at r 0) 0)
+      t
+      (progn (print-err (cat "[anim] FAILED " what ": " (at r 1) (at r 2))) nil))))
+
+;; `argv` must exit 0 with exactly `want` on stdout and nothing on stderr. A signal is 128 or more
+;; and a timeout is 124, so neither can pass as a clean exit or as the exit 1 that sc-reject wants.
+(def- sc-anim-exact ((argv (list str)) (want str) (what str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd argv nil)))
+    (sc (and (= (at r 0) 0) (equal (at r 1) want) (equal (at r 2) "")) what)))
+
+;; A real-clock build must exit 0 and reproduce the checksums of the C driver for 2 warm-up and 3
+;; sampled bursts, which do not depend on time.
+(def- sc-anim-real ((bin str) (what str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list bin "2" "3") nil)))
+    (sc (and (= (at r 0) 0) (equal (at r 2) "") (s/contains (at r 1) "\"checksum\": 257698024013")
+             (s/contains (at r 1) "\"checksum\": 1236952456470")
+             (s/contains (at r 1) "\"checksum\": 4947809810322"))
+      what)))
+
+;; 104 sampled bursts put the 16-slot median on exactly 1000.03125 us, so its last digit shows
+;; whether the report rounds an exact tie to even, as printf does, or away from zero.
+(def- sc-anim-tie ((probe str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list probe "1" "104") nil)))
+    (sc (and (= (at r 0) 0) (equal (at r 2) "") (s/contains (at r 1) "\"p50_us_per_frame\": 1000.0312,"))
+      "anim probe: exact tie rounds to even")))
+
+;; The largest legal count in one position must run and reproduce the 64-slot checksum, so the
+;; cap can't drift below what the message promises.
+(def- sc-anim-limit ((bin str) (warm str) (samples str) (checksum str) (what str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list bin warm samples) nil)))
+    (sc (and (= (at r 0) 0) (equal (at r 2) "") (s/contains (at r 1) (cat "\"checksum\": " checksum))) what)))
+
+;; Build the 120 Hz animation benchmark for real, under trapping UBSan and over anim_probe.aln, then
+;; check the exact probe reports, the real checksums, bad counts and every planted clock fault. The
+;; probe renames the tick, the clock and malloc inside bench_anim_120hz.c only, so the engine it
+;; reaches is the real one.
+(def- sc-anim ((clang str) (out-dir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((tgt (host-target))
+         (alien (host-alien))
+         (c (cons clang (engine-cflags)))
+         (leaf (cat out-dir "/anim-leaf.o"))
+         (driver (cat out-dir "/anim-bench.o"))
+         (fake (cat out-dir "/anim-fake-clock.o"))
+         (probe-o (cat out-dir "/anim-probe.o"))
+         (shim (cat out-dir "/anim-shim-probe.o"))
+         (real (cat out-dir "/bench-anim-120hz"))
+         (ubsan (cat out-dir "/bench-anim-ubsan"))
+         (probe (cat out-dir "/bench-anim-probe"))
+         (built (and (not (equal tgt ""))
+                     (sc-anim-build "am_anim leaf"
+                       (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                             "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" leaf))
+                     (sc-anim-build "anim_bench.aln"
+                       (list alien "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" tgt
+                             "-O2" "--verify-ir" "--file" "bench/touch/anim_bench.aln" "--out-obj" driver))
+                     (sc-anim-build "bench-anim-120hz"
+                       (append c (list "ext/touch/core/am_anim.c" leaf "bench/touch/bench_anim_120hz.c" driver "-o" real)))
+                     (sc-anim-build "bench-anim-120hz under UBSan"
+                       (append c (list "-fsanitize=undefined" "-fsanitize-trap=undefined" "ext/touch/core/am_anim.c" leaf
+                                       "bench/touch/bench_anim_120hz.c" driver "-o" ubsan)))
+                     (sc-anim-build "engine_fake_clock.als"
+                       (list alien "--alien-s" "--hidden" "--allow-static-mut" "--target" tgt "-O2" "--verify-ir"
+                             "--file" "bench/touch/engine_fake_clock.als" "--out-obj" fake))
+                     (sc-anim-build "anim_probe.aln"
+                       (list alien "--lib" "--lib-prefix" "anim_probe_" "--lib-dir" "lib" "--strict-types"
+                             "--caps" "ffi,io" "--target" tgt "-O2" "--verify-ir"
+                             "--file" "bench/touch/anim_probe.aln" "--out-obj" probe-o))
+                     (sc-anim-build "anim shim over the probe"
+                       (append c (list "-Dclock_gettime=anim_probe_clock" "-Dam_anim_tick=anim_probe_tick"
+                                       "-Dmalloc=anim_probe_malloc" "-c" "bench/touch/bench_anim_120hz.c" "-o" shim)))
+                     (sc-anim-build "bench-anim-probe"
+                       (append c (list "ext/touch/core/am_anim.c" leaf shim probe-o fake driver "-o" probe))))))
+    (if (not built)
+      (sc nil "anim bench builds")
+      (+ (+ (sc-anim-exact (list probe) (sc-anim-want-default) "anim probe: default report")
+            (sc-anim-exact (list probe "2" "3") (sc-anim-want-small) "anim probe: small report"))
+         (+ (+ (sc-anim-tie probe)
+               (+ (sc-anim-limit real "1" "20000" "31611013690802593" "anim bench: 20000 sampled bursts")
+                  (sc-anim-limit real "20000" "1" "1786760388360" "anim bench: 20000 warm-up bursts")))
+            (+ (+ (sc-anim-real real "anim bench: C driver checksums")
+               (sc-anim-real ubsan "anim bench under UBSan: C driver checksums"))
+            (+ (+ (+ (sc-reject (list real "1") "usage: bench-anim-120hz")
+                     (sc-reject (list real "1" "2" "3") "usage: bench-anim-120hz"))
+                  (+ (sc-reject (list real "0" "3") "warmup-bursts must be 1..20000, got '0'")
+                     (sc-reject (list real "x" "3") "warmup-bursts must be 1..20000, got 'x'")))
+               (+ (+ (sc-reject (list real "2" "0") "sample-bursts must be 1..20000, got '0'")
+                     (+ (sc-reject (list real "2" "20001") "sample-bursts must be 1..20000, got '20001'")
+                        (sc-reject (list real "20001" "1") "warmup-bursts must be 1..20000, got '20001'")))
+                  (sc-faults (list probe "2" "3") ""
+                    (list (cons "clock:60" "clock read failed") (cons "open-clock:60" "clock read failed")
+                          (cons "backwards:41" "clock interval of -9999999 ns")
+                          (cons "huge:41" "clock interval of 2000020000001 ns")
+                          (cons "malloc:1" "cannot allocate the workspace")
+                          (cons "overflow:0" "clock read failed") (cons "nsec:0" "clock read failed"))
+                    0)))))))))
 
 ;; Build every driver in `out-dir` and check it; returns the number of failures.
 (def- sc-drivers ((pre Pre) (clang str) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
@@ -2523,7 +2707,7 @@
          (stats (+ (sc-stats) (+ (sc-args) (sc-js-report))))
          (fails (if (null clang)
                   (progn (print "[SKIP] engine drivers: clang not found") stats)
-                  (+ stats (sc-drivers pre clang out-dir)))))
+                  (+ stats (+ (sc-drivers pre clang out-dir) (sc-anim clang out-dir))))))
     (print (cat "[self-check] failures=" (str fails)))
     (if (= fails 0) 0 1)))
 

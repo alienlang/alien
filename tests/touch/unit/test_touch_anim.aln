@@ -272,6 +272,7 @@
       (t "x86-64-linux"))))
 
 ;; Compile and run Pure-Alien tests/touch/c11/test_anim_engine.aln under UBSan + verify freestanding zero-libc symbols.
+;; The 120 Hz benchmark isn't built here: run_touch_bench.aln --self-check builds its Alien driver and runs it.
 (def- run-c11-checks () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((clang-opt (sh/sys-which "clang")))
     (if (null clang-opt)
@@ -287,7 +288,6 @@
                  (fs-all (cat dir "/am_anim_fs_all.o"))
                  (test-o (cat dir "/test_anim_engine.o"))
                  (test-bin (cat dir "/test_anim_engine"))
-                 (bench-bin (cat dir "/bench_anim_120hz"))
                  (r-fs (sh/exec-cmd
                          (list cc "-ffreestanding" "-nostdinc" "-isystem" res-inc
                                "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
@@ -327,14 +327,8 @@
                  (r-run (sh/exec-cmd (list test-bin) ""))
                  (_ (if (> (len (at r-run 1)) 0) (print (s/trim (at r-run 1))) nil))
                  (_ (check (= (at r-run 0) 0)
-                           (cat "test_anim_engine failed: " (at r-run 2))))
-                 (r-bm (sh/exec-cmd
-                         (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                               "-Iext/touch/core" "ext/touch/core/am_anim.c" leaf-o
-                               "bench/touch/bench_anim_120hz.c" "-o" bench-bin)
-                         "")))
-            (check (= (at r-bm 0) 0)
-                   (cat "bench_anim_120hz compile failed: " (at r-bm 2)))))))))
+                           (cat "test_anim_engine failed: " (at r-run 2)))))
+            0))))))
 
 ;; Entry point: verify pure-Alien lib/touch/anim.aln and C11 am_anim.{h,c} end-to-end.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
