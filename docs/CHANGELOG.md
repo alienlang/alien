@@ -58,6 +58,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Two ml_mobile test suites pass again: the runtime suite's main function is split so that it meets the 150-line limit, and the
   speech suite's poison check builds on hosts that have GCC but no Clang.
 - The WebP VP8 test suite is split into three files, because it was 9 lines below the 2,000-line limit. Its 333 checks are the same.
+- Split the POSIX leaf and UIKit parity fixtures while preserving their import paths.
 - The OS media gate's decisions moved from C to Typed Alien-S (`ext/audio_rt/native/adsp_os_media_gate.c`:
   118 to 96 lines, and the public header didn't change). Gate steps chase the ring's stored permit pointer and
   own every argument check, authorization, frame cap, and mute around the caller callbacks, because Alien-S
