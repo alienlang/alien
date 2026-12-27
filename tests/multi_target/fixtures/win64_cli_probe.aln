@@ -1,0 +1,23 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/fixtures/win64_cli_probe.aln -- script whose arguments choose how it ends
+;;; Run by platforms/win64_cli_flags_errors_parity_test.aln through alien-run on Linux and alien-run.exe on Windows, which must
+;;; pass on the same arguments, streams and exit status.
+
+;; Print each argument with its length, so that lost quotes and split words show.
+(def- show ((xs (list str))) -> i64 !io
+  (if (null xs) 0 (progn (print (cat (str (len (car xs))) "[" (car xs) "]")) (show (cdr xs)))))
+
+;; Print a line, then fail inside a call, so that both streams are in use when the error is reported.
+(def- fail ((msg str)) -> i64 !io
+  (progn (print "before") (error msg)))
+
+;; `exit <n>`, `throw <text>`, `index`, `stdin` or `echo ...`. Anything else exits 99.
+(def xa-cli-main () -> i64 !io
+  (let* ((av (cdr (sys-argv))) (mode (if (null av) "" (car av))))
+    (cond
+      ((equal mode "exit") (print-err "leaving") (string-to-number (cadr av)))
+      ((equal mode "throw") (fail (cadr av)))
+      ((equal mode "index") (vec-ref (vec 1 2 3) (len av)) (vec-ref (vec 1) (fx+ (len av) 4)))
+      ((equal mode "stdin") (print (cat "in:" (read-line))) (print (cat "in:" (read-line))) 0)
+      ((equal mode "echo") (print-err (cat (str (len av)) " arguments")) (show (cdr av)))
+      (t 99))))
