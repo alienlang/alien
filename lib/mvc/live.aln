@@ -804,15 +804,29 @@
   (def- mvc__live-schema-ok (s) (lc/live-name-valid-p s))
 
   ;; Capitalized constructor stem of an action name (add_item -> AddItem).
-  (def- camel (s i up acc)
-    (if (>= i (len s)) acc
+  (def- camel (s i start up acc)
+    (if (>= i (len s))
+      (cond ((and (null acc) (= start 0)) s)
+            ((= start i) (if (null acc) "" (bytes-concat (reverse acc))))
+            (t (bytes-concat (reverse (cons (sub s start i) acc)))))
       (let ((b (byte s i)))
-        (if (= b 95) (camel s (+ i 1) t acc)
-          (camel s (+ i 1) nil (cat acc (if (and up (>= b 97) (<= b 122)) (bytes-byte (- b 32)) (sub s i (+ i 1)))))))))
+        (cond
+          ((= b 95)
+           (camel s (+ i 1) (+ i 1) t (if (> i start) (cons (sub s start i) acc) acc)))
+          ((and up (>= b 97) (<= b 122))
+           (camel s (+ i 1) (+ i 1) nil (cons (bytes-byte (- b 32)) (if (> i start) (cons (sub s start i) acc) acc))))
+          (t (camel s (+ i 1) start nil acc))))))
 
   ;; Action name s without underscores (case-folded constructor key since action names are [a-z0-9_]).
-  (def- strip-under (s i acc)
-    (if (>= i (len s)) acc (strip-under s (+ i 1) (if (= (byte s i) 95) acc (cat acc (sub s i (+ i 1)))))))
+  (def- strip-under (s i start acc)
+    (cond
+      ((>= i (len s))
+       (cond ((and (null acc) (= start 0)) s)
+             ((= start i) (if (null acc) "" (bytes-concat (reverse acc))))
+             (t (bytes-concat (reverse (cons (sub s start i) acc))))))
+      ((= (byte s i) 95)
+       (strip-under s (+ i 1) (+ i 1) (if (> i start) (cons (sub s start i) acc) acc)))
+      (t (strip-under s (+ i 1) start acc))))
 
   ;; Parsed actions: (name-str ctor fields) with fields ((fname-str ty-form decode-fn ctor-ty) ...).
   (def- parse-events (evs seen seen-ctors acc)
@@ -820,10 +834,10 @@
       (let ((e (car evs)))
         (if (not (and (pairp e) (= (len e) 2) (name-p (car e)) (or (null (nth 1 e)) (pairp (nth 1 e)))))
           (live-error "malformed event action")
-          (let* ((n (str (car e))) (fs (nth 1 e)) (ctor (camel n 0 t "")) (ckey (strip-under n 0 "")))
-            (if (or (not (mvc__live-schema-ok n)) (member-of n seen) (member-of ckey seen-ctors) (> (len fs) 8))
+          (let* ((n (str (car e))) (fs (nth 1 e)) (ctor (camel n 0 0 t nil)) (ckey (strip-under n 0 0 nil)))
+            (if (or (not (mvc__live-schema-ok n)) (has seen n) (has seen-ctors ckey) (> (len fs) 8))
               (live-error (cat "invalid or duplicate action " n))
-              (parse-events (cdr evs) (cons n seen) (cons ckey seen-ctors) (cons (list n ctor (parse-fields fs nil)) acc))))))))
+              (parse-events (cdr evs) (put seen n t) (put seen-ctors ckey t) (cons (list n ctor (parse-fields fs nil)) acc))))))))
 
   ;; Parsed fields of one action.
   (def- parse-fields (fs acc)
@@ -940,7 +954,7 @@
              ((and guard (not (and (name-p (nth 1 guard)) (all-names (cdr (cdr guard)))))) (live-error "(:guard g a ...) takes static names"))
              ((not (or (null sacc) (name-p sacc))) (live-error "bad :services"))
              (t
-              (let ((acts (parse-events (cdr evs) nil nil nil)))
+              (let ((acts (parse-events (cdr evs) (map) (map) nil)))
                 `(progn
                    ,@(view-defs name clauses acts mount st evname)
                    (mvc.controller/defcontroller ,(sym (cat (str name) "Ctrl")) ((,d ,dt))

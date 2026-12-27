@@ -1,0 +1,238 @@
+;;; tests/mvc/mvc_core17_test.aln -- Regression tests for CORE-17 O(N) fixes in lib/mvc/
+;;; Covers:
+;;;   1. mvc.schema defschema: 40-column schema with cross-clause/duplicate :unique-index entries
+;;;      preserving exact first-seen deduplicated order and exact IndexDef ordering.
+;;;   2. mvc.admin defadmin: 8 :table clauses and 4 :before filters preserving exact table order
+;;;      and FIFO :before execution order.
+;;;   3. mvc.live deflive: camel and strip-under underscore edge cases (single, double, trailing,
+;;;      digits) decoding to exact generated event constructors.
+;;;   4. mvc.job job-pool-start-ex: live RestartWindow queue across 5 restarts (front/back flips)
+;;;      and exact sup-max-restarts boundary at count 5.
+;;; Run with (must return 42):
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/mvc_core17_test.aln --run main
+;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/mvc_core17_test.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import web.types :as wt)
+(import web.html :as html)
+(import acr_supervisor :as sup)
+(import mvc.core :as core)
+(import mvc.types :as mvc)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.controller :as ctrl)
+(import mvc.router :as routes)
+(import mvc.app :as app)
+(import mvc.test_acr :as http)
+(import mvc.schema :as sc)
+(import mvc.admin_core :as ac)
+(import mvc.admin :as adm)
+(import mvc.live_core :as lc)
+(import mvc.live_registry :as lr)
+(import mvc.live :as live)
+(import mvc.job :as job)
+(import mvc_test_kit :only (chk))
+
+;; 40-column schema with overlapping/duplicate :unique-index clauses out of declaration order.
+(sc/defschema BigUniq
+  (:table-id 200)
+  (:pk id i64 :auto t :expose t)
+  (:col c0 i64 :permit (create) :expose t) (:col c1 i64 :permit (create) :expose t)
+  (:col c2 i64 :permit (create) :expose t) (:col c3 i64 :permit (create) :expose t)
+  (:col c4 i64 :permit (create) :expose t) (:col c5 i64 :permit (create) :expose t)
+  (:col c6 i64 :permit (create) :expose t) (:col c7 i64 :permit (create) :expose t)
+  (:col c8 i64 :permit (create) :expose t) (:col c9 i64 :permit (create) :expose t)
+  (:col c10 i64 :permit (create) :expose t) (:col c11 i64 :permit (create) :expose t)
+  (:col c12 i64 :permit (create) :expose t) (:col c13 i64 :permit (create) :expose t)
+  (:col c14 i64 :permit (create) :expose t) (:col c15 i64 :permit (create) :expose t)
+  (:col c16 i64 :permit (create) :expose t) (:col c17 i64 :permit (create) :expose t)
+  (:col c18 i64 :permit (create) :expose t) (:col c19 i64 :permit (create) :expose t)
+  (:col c20 i64 :permit (create) :expose t) (:col c21 i64 :permit (create) :expose t)
+  (:col c22 i64 :permit (create) :expose t) (:col c23 i64 :permit (create) :expose t)
+  (:col c24 i64 :permit (create) :expose t) (:col c25 i64 :permit (create) :expose t)
+  (:col c26 i64 :permit (create) :expose t) (:col c27 i64 :permit (create) :expose t)
+  (:col c28 i64 :permit (create) :expose t) (:col c29 i64 :permit (create) :expose t)
+  (:col c30 i64 :permit (create) :expose t) (:col c31 i64 :permit (create) :expose t)
+  (:col c32 i64 :permit (create) :expose t) (:col c33 i64 :permit (create) :expose t)
+  (:col c34 i64 :permit (create) :expose t) (:col c35 i64 :permit (create) :expose t)
+  (:col c36 i64 :permit (create) :expose t) (:col c37 i64 :permit (create) :expose t)
+  (:col c38 i64 :permit (create) :expose t) (:col c39 i64 :permit (create) :expose t)
+  (:unique-index c39 c0 c15 c0 c39 c20 c7)
+  (:unique-index c15 c31 c2 c7 c39 c19 c0 c11))
+
+;; Empty :unique-index edge-case schema.
+(sc/defschema EmptyUniq
+  (:table-id 201)
+  (:pk id i64 :auto t :expose t)
+  (:col name str :permit (create) :expose t)
+  (:unique-index))
+
+;; Eight small global schemas for defadmin table-ordering verification.
+(sc/defschema AdmT0 (:table-id 210) (:pk id i64 :auto t :expose t) (:col v str :permit (create) :expose t))
+(sc/defschema AdmT1 (:table-id 211) (:pk id i64 :auto t :expose t) (:col v str :permit (create) :expose t))
+(sc/defschema AdmT2 (:table-id 212) (:pk id i64 :auto t :expose t) (:col v str :permit (create) :expose t))
+(sc/defschema AdmT3 (:table-id 213) (:pk id i64 :auto t :expose t) (:col v str :permit (create) :expose t))
+(sc/defschema AdmT4 (:table-id 214) (:pk id i64 :auto t :expose t) (:col v str :permit (create) :expose t))
+(sc/defschema AdmT5 (:table-id 215) (:pk id i64 :auto t :expose t) (:col v str :permit (create) :expose t))
+(sc/defschema AdmT6 (:table-id 216) (:pk id i64 :auto t :expose t) (:col v str :permit (create) :expose t))
+(sc/defschema AdmT7 (:table-id 217) (:pk id i64 :auto t :expose t) (:col v str :permit (create) :expose t))
+
+;; Halt with tag when header hdr is "1", else continue.
+(def- halt-if-hdr ((hdr str) (tag str) (ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome
+  (if (equal (wt/req-header-get (mvc/mvcctx-req ctx) hdr) "1")
+    (mvc/mvc-halt (ctrl/render-status 403 tag))
+    (mvc/mvc-continue ctx)))
+
+;; First :before filter verifying FIFO execution order.
+(def- bef0 ((ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (halt-if-hdr "x-b0" "b0" ctx))
+;; Second :before filter verifying FIFO execution order.
+(def- bef1 ((ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (halt-if-hdr "x-b1" "b1" ctx))
+;; Third :before filter verifying FIFO execution order.
+(def- bef2 ((ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (halt-if-hdr "x-b2" "b2" ctx))
+;; Fourth :before filter verifying FIFO execution order.
+(def- bef3 ((ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (halt-if-hdr "x-b3" "b3" ctx))
+
+;; Admin console with 8 :table clauses and 4 :before clauses.
+(adm/defadmin BigAdm
+  (:audit-table-id 290)
+  (:before bef0)
+  (:before bef1)
+  (:before bef2)
+  (:before bef3)
+  (:table AdmT0 (:list v) (:global))
+  (:table AdmT1 (:list v) (:global))
+  (:table AdmT2 (:list v) (:global))
+  (:table AdmT3 (:list v) (:global))
+  (:table AdmT4 (:list v) (:global))
+  (:table AdmT5 (:list v) (:global))
+  (:table AdmT6 (:list v) (:global))
+  (:table AdmT7 (:list v) (:global)))
+
+;; Minimal state and callbacks for deflive underscore-stem tests.
+(struct CoreState (n i64))
+(struct CoreDeps (svc app/MvcServices) (reg lr/LiveRegistry))
+
+;; Stub init returning zero state.
+(def- core-init ((_svc app/MvcServices) (_ctx mvc/MvcCtx)) -> (res/Result CoreState str) (res/Ok (make-corestate 0)))
+;; Stub handler keeping state unchanged.
+(def- core-handle ((_rc lc/LiveReqCtx) (s CoreState) (_ev CoreLiveEv)) -> (res/Result CoreState str) (res/Ok s))
+;; Stub renderer emitting an empty live tree.
+(def- core-render ((_s CoreState)) -> lc/LiveTree (lc/make-livetree nil))
+
+;; Live view exercising single, double, trailing, and digit underscore action names.
+(live/deflive CoreLive
+  (:deps (d CoreDeps))
+  (:services coredeps-svc)
+  (:registry coredeps-reg)
+  (:state CoreState)
+  (:init core-init)
+  (:events (a ()) (add_item ()) (x__y_z ()) (item_2 ()) (z_ ()) (a1_b2 ()))
+  (:handle core-handle)
+  (:render core-render))
+
+;; Single-route table dispatching to BigAdm index for :before FIFO order testing.
+(routes/defroutes adm-routes ((svc app/MvcServices))
+  (:get "/admin" (BigAdm index)))
+
+;; Extract names of IndexDefs in declaration order.
+(def- index-names ((ixs (list dbt/IndexDef))) -> (list str)
+  (if (null ixs) nil (cons (dbt/indexdef-name (car ixs)) (index-names (cdr ixs)))))
+
+;; Extract table names from AdminTables in declaration order.
+(def- admin-table-names ((ts (list ac/AdminTable))) -> (list str)
+  (if (null ts) nil (cons (ac/admintablespec-name (ac/admintable-spec (car ts))) (admin-table-names (cdr ts)))))
+
+;; Verify defschema unique-index deduplication order and IndexDef ordering.
+(def- test-schema-uniq () -> bool
+  (let ((want-u (list "c39" "c0" "c15" "c20" "c7" "c31" "c2" "c19" "c11"))
+        (want-ix (list "biguniq_c0" "biguniq_c2" "biguniq_c7" "biguniq_c11" "biguniq_c15"
+                       "biguniq_c19" "biguniq_c20" "biguniq_c31" "biguniq_c39")))
+    (and
+      (chk "schema-unique-cols-order" (equal (biguniq-unique-cols) want-u))
+      (chk "schema-indexdefs-order" (equal (index-names (dbt/tableschema-indexes (biguniq-schema))) want-ix))
+      (chk "schema-empty-unique-cols" (null (emptyuniq-unique-cols)))
+      (chk "schema-empty-indexdefs" (null (dbt/tableschema-indexes (emptyuniq-schema)))))))
+
+;; Send GET /admin with headers hdrs through the local MVC app and return the response body.
+(def- req-adm-body ((h app/MvcAppHandle) (hdrs (list (pair str str)))) -> str (!io !actors !try !fs-ro !fs)
+  (http/httpreply-body (http/test-local-request h (http/http-client 0) "GET" "/admin" hdrs "" adm-routes-dispatch)))
+
+;; Verify defadmin table declaration order everywhere and FIFO :before dispatch on hosts with /proc/stat.
+(def- test-admin-clauses () -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((want (list "admt0" "admt1" "admt2" "admt3" "admt4" "admt5" "admt6" "admt7"))
+         (got (match (BigAdm-registry) ((res/Ok r) (admin-table-names (ac/adminregistry-tables r))) ((res/Err _) nil)))
+         (ord-ok (chk "admin-tables-order" (equal got want))))
+    (if (null (sys-stat "/proc/stat"))
+      (progn (print "[SKIP] admin :before live dispatch requires /proc/stat (verified on Linux CI)") ord-ok)
+      (let* ((rs (match (adm-routes) ((res/Ok x) x) ((res/Err e) (error (cat "FAIL: routes " (wt/web-err-msg e))))))
+             (h (match (app/mvc-boot-local (http/test-app-cfg nil nil nil) rs adm-routes-dispatch)
+                  ((res/Ok x) x) ((res/Err m) (error (cat "FAIL: boot " m)))))
+             (bef-ok
+               (and
+                 (chk "admin-before-0-wins" (equal (req-adm-body h (list (cons "x-b0" "1") (cons "x-b1" "1") (cons "x-b2" "1"))) "b0"))
+                 (chk "admin-before-1-wins" (equal (req-adm-body h (list (cons "x-b1" "1") (cons "x-b2" "1") (cons "x-b3" "1"))) "b1"))
+                 (chk "admin-before-2-wins" (equal (req-adm-body h (list (cons "x-b2" "1") (cons "x-b3" "1"))) "b2"))
+                 (chk "admin-before-3-wins" (equal (req-adm-body h (list (cons "x-b3" "1"))) "b3"))))
+             (_ (http/test-app-stop h 3000)))
+        (and ord-ok bef-ok)))))
+
+;; True iff corelive-decode accepts action name and matches the expected constructor tag.
+(def- decode-tag ((act str)) -> i64
+  (match (corelive-decode (lc/make-liveevent "" "" 0 act nil))
+    ((res/Ok ev)
+     (match ev
+       ((CoreLiveA) 1) ((CoreLiveAddItem) 2) ((CoreLiveXYZ) 3)
+       ((CoreLiveItem2) 4) ((CoreLiveZ) 5) ((CoreLiveA1B2) 6)))
+    ((res/Err _) -1)))
+
+;; Verify deflive camel and strip-under handle underscore and digit edge cases.
+(def- test-live-stems () -> bool
+  (and
+    (chk "live-a" (fx= (decode-tag "a") 1))
+    (chk "live-add_item" (fx= (decode-tag "add_item") 2))
+    (chk "live-x__y_z" (fx= (decode-tag "x__y_z") 3))
+    (chk "live-item_2" (fx= (decode-tag "item_2") 4))
+    (chk "live-z_" (fx= (decode-tag "z_") 5))
+    (chk "live-a1_b2" (fx= (decode-tag "a1_b2") 6))
+    (chk "live-unknown-err" (fx= (decode-tag "unknown") -1))))
+
+;; Kill worker cur and assert child-restarted increments count until max_r, then sup-max-restarts stops pool.
+(def- kill-loop ((cur sup/SupPid) (seen i64) (max-r i64)) -> bool !actors
+  (sup/exit-actor cur 'kill)
+  (recv-match
+    ((list 'child-restarted _id old next cnt)
+     (if (and (fx< seen max-r) (equal old cur) (not (equal next cur)) (fx= cnt (fx+ seen 1)))
+       (kill-loop next cnt max-r)
+       nil))
+    ((list 'sup-max-restarts _id old cnt)
+     (and (fx= seen max-r) (equal old cur) (fx= cnt max-r)))
+    ((:after 3000) nil)))
+
+;; Verify live mvc.job RestartWindow handles 5 consecutive worker restarts and stops at count 5.
+(def- test-job-pool-restarts ((repo mdl/MvcRepo)) -> bool (!io !actors !try)
+  (let* (((me (pid sup/SupNotice)) (self))
+         (pool (job/job-pool-start-ex repo "c17q" 1 5000 20 50 5
+                 (lambda ((_j job/MvcJob)) -> job/JobExecOutcome (job/JobExecOk))))
+         (spid (job/jobpool-sup pool))
+         (_ (send spid (list 'which-children me)))
+         (p0 (recv-match
+               ((list 'children cs) (if (pairp cs) (car (cdr (car cs))) nil))
+               ((:after 3000) nil)))
+         (ok (if (null p0) nil (kill-loop p0 0 5))))
+    (chk "job-pool-5-restarts-then-max" ok)))
+
+;; Entrypoint running all CORE-17 parity tests; returns 42 when every check passes.
+(def main () -> i64 (!fs !fs-ro !io !actors !try)
+  (let* ((base-ok (and (test-schema-uniq) (test-admin-clauses) (test-live-stems)))
+         (job-ok (if (null (sys-stat "/proc/stat"))
+                   (progn (print "[SKIP] live mvc.job pool requires /proc/stat (verified on Linux CI)") t)
+                   (let* ((db0 (match (mig/disk-db-create "" "c17c17c17c17c170" (mig/DurableMemory) 0)
+                                 ((res/Ok d) d) ((res/Err _) (error "FAIL: db-create"))))
+                          (db (car (mig/migrate-up! db0 nil 1700000000)))
+                          (repo (match (mdl/mvc-repo-start db nil 1 nil)
+                                  ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: repo " (core/repo-err-msg e))))))
+                          (ok (test-job-pool-restarts repo))
+                          (_ (mdl/mvc-repo-stop repo)))
+                     ok))))
+    (if (and base-ok job-ok) 42 1)))

@@ -508,9 +508,20 @@
     (if (null keys) acc
       (let ((p (car keys))) (worker-summary ps (cdr keys) (cons (cons (get-or ps p 'unknown) (list p)) acc)))))
 
-  ;; Drop old restarts from the oldest-first history before applying the sliding minute budget.
-  (def- recent-restarts ((ts (list i64)) (now i64)) -> (list i64)
-    (if (or (null ts) (fx< (fx- now (car ts)) 60000000000)) ts (recent-restarts (cdr ts) now)))
+  ;; Amortized O(1) sliding-window restart queue (oldest-first front, newest-first back, cached count).
+  (struct RestartWindow (front (list i64)) (back (list i64)) (count i64))
+
+  ;; Drop expired restarts (>= 60 s old) from the front of the queue, flipping back when front empties.
+  (def- recent-restarts ((front (list i64)) (back (list i64)) (count i64) (now i64)) -> RestartWindow
+    (cond
+      ((null front)
+       (if (null back) (make-restartwindow nil nil 0) (recent-restarts (reverse back) nil count now)))
+      ((fx< (fx- now (car front)) 60000000000) (make-restartwindow front back count))
+      (t (recent-restarts (cdr front) back (fx- count 1) now))))
+
+  ;; Append a restart timestamp to a pruned restart queue in O(1).
+  (def- push-restart ((w RestartWindow) (now i64)) -> RestartWindow
+    (make-restartwindow (restartwindow-front w) (cons now (restartwindow-back w)) (fx+ (restartwindow-count w) 1)))
 
   ;; Stop all children before notifying the requester; a forced manager kill propagates through the links.
   (def- stop-workers ((ps (map sup/SupPid sym))) -> bool !actors
@@ -518,7 +529,7 @@
 
   ;; Use the standard control messages while restarting only the failed worker.
   (def- (pool-loop !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)) (parent (pid sup/SupNotice))
-      (ps (map sup/SupPid sym)) (ts (list i64))) -> bool (!io !actors !try !e)
+      (ps (map sup/SupPid sym)) (ts RestartWindow)) -> bool (!io !actors !try !e)
     (recv-match
       ('stop (stop-workers ps) (send parent (cons 'sup-stopped (cons (self) nil))) t)
       ((list 'stop reply) (stop-workers ps) (if (pidp reply) (send reply (cons 'sup-stopped (cons (self) nil))) nil) t)
@@ -529,12 +540,14 @@
        (let ((id (get ps p)))
          (cond ((null id) (pool-loop s dispatch parent ps ts))
                ((eq why 'normal) (send parent (cons 'child-done (cons id (cons p nil)))) (pool-loop s dispatch parent (del ps p) ts))
-               (t (let* ((now (net/acr-monotonic-ns)) (past (recent-restarts ts now)) (n (len past)))
+               (t (let* ((now (net/acr-monotonic-ns))
+                         (past (recent-restarts (restartwindow-front ts) (restartwindow-back ts) (restartwindow-count ts) now))
+                         (n (restartwindow-count past)))
                     (if (fx>= n (poolsettings-max-restarts s))
                       (progn (stop-workers (del ps p)) (send parent (cons 'sup-max-restarts (cons id (cons p (cons n nil))))) nil)
                       (let ((next (start-worker s dispatch)))
                         (send parent (cons 'child-restarted (cons id (cons p (cons next (cons (fx+ n 1) nil))))))
-                        (pool-loop s dispatch parent (put (del ps p) next id) (append past (list now))))))))))))
+                        (pool-loop s dispatch parent (put (del ps p) next id) (push-restart past now)))))))))))
 
   ;; Own the links independently of the creator so the app handle can transfer to another actor.
   (def- (pool-entry !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e))
@@ -542,7 +555,7 @@
     (sup/trap-exit t)
     (let ((ps (start-workers s dispatch n (map))))
       (send parent (cons 'sup-ready (cons (self) (cons (worker-summary ps (map-keys ps) nil) nil))))
-      (pool-loop s dispatch parent ps nil)))
+      (pool-loop s dispatch parent ps (make-restartwindow nil nil 0))))
 
   ;; Reason a pool could never claim (an empty or '|' queue, or a lease outside 1..MVC-JOB-MAX-LEASE-MS), or nil.
   ;; Without this check its workers would retry failing or empty claims every poll-ms forever.

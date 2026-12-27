@@ -77,6 +77,9 @@
       (vec "deflive case-folded ctor collision"
            "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (ab ()) (a_b ())) (:init i) (:handle h) (:render r))"
            "deflive: invalid or duplicate action a_b")
+      (vec "deflive double-underscore ctor collision"
+           "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a__b ()) (ab ())) (:init i) (:handle h) (:render r))"
+           "deflive: invalid or duplicate action ab")
       (vec "deflive field type extra arg"
            "(import mvc.live :as live)\n(live/deflive Probe (:registry x) (:state S) (:events (a ((x (str 10 20))))) (:init i) (:handle h) (:render r))"
            "deflive: invalid field type")
@@ -100,7 +103,13 @@
       (vec "defadmin :role with two roles" (cat admin "(:role a b) (:table Entry (:list title) (:global)))")
            "defadmin: (:role r) takes one role symbol")
       (vec "defadmin repeated :table" (cat admin "(:table Entry (:list title) (:global)) (:table Entry (:global)))")
-           "defadmin: duplicate (:table entry)"))))
+           "defadmin: duplicate (:table entry)")
+      (vec "defadmin leftmost duplicate across later dup"
+           (cat "(import mvc.admin :as a)\n(import mvc.schema :as s)\n"
+                "(s/defschema Entry (:table-id 10) (:pk id i64 :auto t :expose t)"
+                " (:col a str :permit (create) :expose t) (:col b str :permit (create) :expose t))\n"
+                "(a/defadmin Probe (:audit-table-id 90) (:table Entry (:list a b b a) (:global)))")
+           "defadmin: duplicate column a in :list"))))
 
 ;; Exercise aliased imports, all four public macro families, and local names that could capture expansions.
 (def- smoke-source () -> str
@@ -541,6 +550,7 @@
                                    "mvc_fullstack_test" "mvc_universal_test" "fuzz_mvc_adversarial_test" "mvc_p6_perf_test"
                                    "mvc_cache_repo_acr_test") "-O2")))
       (acr-solo env dir "-O2" (acr-main dir "mvc_w8_integrated_test" "-O2" nil))
+      (acr-solo env dir "-O2" (acr-main dir "mvc_core17_test" "-O2" nil))
       (acr-solo env dir "-O2"
         (acr-main dir "mvc_w8_oidc_acr_test" "-O2" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1"))))
       (acr-group env dir "acr-o2-net" "-O2"
@@ -571,6 +581,7 @@
       (acr-solo env dir "-O1" (acr-main dir "mvc_w8_live_acr_test" "-O1" nil))
       (acr-solo env dir "-O1" (acr-main dir "mvc_w7_ext_acr_test" "-O1" nil))
       (acr-solo env dir "-O1" (acr-main dir "mvc_w8_integrated_test" "-O1" nil))
+      (acr-solo env dir "-O1" (acr-main dir "mvc_core17_test" "-O1" nil))
       (acr-solo env dir "-O1" (acr-main dir "mvc_w7_openapi_acr_test" "-O1" nil))
       (acr-group env dir "acr-o1-auth" "-O1" (acr-mains dir (list "mvc_w8_foundations_test" "mvc_w8_auth_acr_test") "-O1"))
       (acr-group env dir "acr-o1-admin" "-O1" (acr-mains dir (list "mvc_w8_admin_acr_test" "fuzz_w7_mvc_adversarial_test") "-O1"))
