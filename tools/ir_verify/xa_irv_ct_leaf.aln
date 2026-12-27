@@ -1455,39 +1455,42 @@
 (def- xcl-x64-ecc-leaf-p ((name str) emap) -> bool
   (if (mapp emap) (has emap name) (not (null (member name (xcl-x64-ecc-leaves))))))
 
+;; Policy rows (name kind max-verdicts [detail [scrub]]) of the hardware leaves of arch, less `xcl-x64-ecc-leaves`, which share one
+;; policy. Leaf names come from here alone: `xcl-known-leaves` lists these rows, so the self-test in the pin file sees each.
+(def- xcl-policy-rows ((arch str)) -> list
+  (if (equal arch "aarch64")
+    '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0)
+      ("rt_aead_aes128_ecb_hw" 1 0 (1 2 3 4 9 14))
+      ("rt_aead_aes256_ecb_hw" 1 0 (1 2 3 4 5 6 7 8 9 14))
+      ("rt_aead_aes_ecb_hw" 1 0 (1 2 3 4 5 6 7 8 9))
+      ("rt_aead_aes128_cbcmac_hw" 1 0 (1 2 3 4 9))
+      ("rt_aead_aes128_ctr_hw" 1 0 (1 2 3 4 9 13 14))
+      ("rt_aead_aes256_cbc_hw" 1 0 (1 2 3 4 5 6 7 8 9))
+      ("rt_aead_chacha20_block_hw" 1 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80) cc-blk)
+      ("rt_aead_chacha20_xor_hw" 1 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80) cc-xor)
+      ("rt_aead_aes128_gcm_hw" 1 1 (sha256 a64-aes128-gcm)) ("rt_aead_aes256_gcm_hw" 1 1 (sha256 a64-aes256-gcm))
+      ("rt_aead_chacha20_avx2" 1 1 (sha256 a64-chacha20-poly1305))
+      ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)
+      ("rt_ntt_a64" 2 0) ("rt_pqmul_a64" 2 0) ("rt_ecc_hw_probe" 0 0)
+      ("rt_x25519_ladder_hw" 2 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80)))
+    '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0) ("rt_aead_aes128_ecb_hw" 1 0)
+      ("rt_aead_aes256_ecb_hw" 1 0) ("rt_aead_aes_ecb_hw" 1 0) ("rt_aead_aes128_cbcmac_hw" 1 0) ("rt_aead_aes128_ctr_hw" 1 0) ("rt_aead_aes256_cbc_hw" 1 0)
+      ("rt_aead_chacha20_block_hw" 1 0 (0 1 2 6 7 8 9 10 11 80) cc-blk)
+      ("rt_aead_chacha20_xor_hw" 1 0 (0 1 2 6 7 8 9 10 11 80) cc-xor)
+      ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1)
+      ("rt_aead_aes128_gcm_fast_hw" 1 1 (sha256 x64-aes128-gcm-fast)) ("rt_aead_aes256_gcm_fast_hw" 1 1 (sha256 x64-aes256-gcm-fast))
+      ("rt_aead_chacha20_avx2" 1 1) ("rt_aead_chacha20_avx512" 1 1) ("rt_aead_aes256_gcm_siv_hw" 1 1)
+      ("rt_argon2_fill_block_avx512" 2 0) ("rt_argon2_fill_block_avx2" 2 0)
+      ("rt_sha512_blocks_hw" 2 0) ("rt_sha512_blocks_avx512" 2 0) ("rt_keccak1x_hw" 2 0)
+      ("rt_keccak1x_avx512" 2 0) ("rt_keccak1x_absorb_avx512" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4 (range-gate "rt_ntt_avx2"))
+      ("rt_pqmul_avx2" 2 2 (range-gate "rt_pqmul_avx2")) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)
+      ("rt_ecc_hw_probe" 0 0) ("rt_modexp_hw_probe" 0 0))))
+
 ;; Policy of a known leaf using precomputed single-source maps `(emap, smap)` when non-nil, or nil for unknown symbols.
 (def xcl-policy-with ((arch str) (name str) emap smap)
-  (let ((tbl (if (equal arch "aarch64")
-               '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0)
-                 ("rt_aead_aes128_ecb_hw" 1 0 (1 2 3 4 9 14))
-                 ("rt_aead_aes256_ecb_hw" 1 0 (1 2 3 4 5 6 7 8 9 14))
-                 ("rt_aead_aes_ecb_hw" 1 0 (1 2 3 4 5 6 7 8 9))
-                 ("rt_aead_aes128_cbcmac_hw" 1 0 (1 2 3 4 9))
-                 ("rt_aead_aes128_ctr_hw" 1 0 (1 2 3 4 9 13 14))
-                 ("rt_aead_aes256_cbc_hw" 1 0 (1 2 3 4 5 6 7 8 9))
-                 ("rt_aead_chacha20_block_hw" 1 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80) cc-blk)
-                 ("rt_aead_chacha20_xor_hw" 1 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80) cc-xor)
-                 ("rt_aead_aes128_gcm_hw" 1 1 (sha256 a64-aes128-gcm)) ("rt_aead_aes256_gcm_hw" 1 1 (sha256 a64-aes256-gcm))
-                 ("rt_aead_chacha20_avx2" 1 1 (sha256 a64-chacha20-poly1305))
-                 ("rt_sha512_blocks_hw" 2 0) ("rt_keccak1x_hw" 2 0) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)
-                 ("rt_ntt_a64" 2 0) ("rt_pqmul_a64" 2 0) ("rt_ecc_hw_probe" 0 0)
-                 ("rt_x25519_ladder_hw" 2 0 (1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 80)))
-               '(("rt_aead_hw_probe" 0 0) ("rt_sha512_hw_probe" 0 0) ("rt_pqc_hw_probe" 0 0) ("rt_aead_aes128_ecb_hw" 1 0)
-                 ("rt_aead_aes256_ecb_hw" 1 0) ("rt_aead_aes_ecb_hw" 1 0) ("rt_aead_aes128_cbcmac_hw" 1 0) ("rt_aead_aes128_ctr_hw" 1 0) ("rt_aead_aes256_cbc_hw" 1 0)
-                 ("rt_aead_chacha20_block_hw" 1 0 (0 1 2 6 7 8 9 10 11 80) cc-blk)
-                 ("rt_aead_chacha20_xor_hw" 1 0 (0 1 2 6 7 8 9 10 11 80) cc-xor)
-                 ("rt_aead_aes128_gcm_hw" 1 1) ("rt_aead_aes256_gcm_hw" 1 1)
-                 ("rt_aead_aes128_gcm_fast_hw" 1 1 (sha256 x64-aes128-gcm-fast)) ("rt_aead_aes256_gcm_fast_hw" 1 1 (sha256 x64-aes256-gcm-fast))
-                 ("rt_aead_chacha20_avx2" 1 1) ("rt_aead_chacha20_avx512" 1 1) ("rt_aead_aes256_gcm_siv_hw" 1 1)
-                 ("rt_argon2_fill_block_avx512" 2 0) ("rt_argon2_fill_block_avx2" 2 0)
-                 ("rt_sha512_blocks_hw" 2 0) ("rt_sha512_blocks_avx512" 2 0) ("rt_keccak1x_hw" 2 0)
-                 ("rt_keccak1x_avx512" 2 0) ("rt_keccak1x_absorb_avx512" 2 0) ("rt_keccak4x_hw" 2 0) ("rt_ntt_avx2" 2 4 (range-gate "rt_ntt_avx2"))
-                 ("rt_pqmul_avx2" 2 2 (range-gate "rt_pqmul_avx2")) ("rt_sha256_blocks_shani" 2 0) ("rt_sha1_blocks_shani" 2 0)))))
-    (cond
-      ((and (equal arch "x86-64") (or (equal name "rt_ecc_hw_probe") (equal name "rt_modexp_hw_probe"))) (vec 0 0))
-      ((and (equal arch "x86-64") (xcl-x64-ecc-leaf-p name emap)) (vec 3 0))
-      (t (let ((p (xcl-policy-find tbl name)))
-           (if (null p) (xcl-shim-policy-with arch name smap) p))))))
+  (if (and (equal arch "x86-64") (xcl-x64-ecc-leaf-p name emap)) (vec 3 0)
+    (let ((p (xcl-policy-find (xcl-policy-rows arch) name)))
+      (if (null p) (xcl-shim-policy-with arch name smap) p))))
 
 ;; Policy of a known leaf: (vec kind max-verdicts [(sha256 hash...), (range-gate leaf) or GPR wipe list]), or nil
 ;; for unknown symbols. Kind 0 is a probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer
@@ -1507,27 +1510,10 @@
          (t (vec (car row) (nth 1 row) (nth 2 row) (nth 3 row))))))
     (t (xcl-policy-find (cdr tbl) name))))
 
-;; Every known leaf (and C-ABI crypto shim) name of arch.
+;; Every known leaf (and C-ABI crypto shim) name of arch, taken from the tables that `xcl-policy` looks names up in.
 (def xcl-known-leaves ((arch str))
-  (xav-append-fast
-    (if (equal arch "aarch64")
-      '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw"
-        "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw" "rt_aead_aes256_cbc_hw"
-        "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw" "rt_aead_aes128_gcm_hw"
-        "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_sha512_blocks_hw" "rt_keccak1x_hw" "rt_sha256_blocks_shani"
-        "rt_sha1_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64" "rt_ecc_hw_probe" "rt_x25519_ladder_hw")
-      (xav-append-fast
-        '("rt_aead_hw_probe" "rt_sha512_hw_probe" "rt_pqc_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes256_ecb_hw"
-          "rt_aead_aes_ecb_hw" "rt_aead_aes128_cbcmac_hw" "rt_aead_aes128_ctr_hw" "rt_aead_aes256_cbc_hw"
-          "rt_aead_chacha20_block_hw" "rt_aead_chacha20_xor_hw" "rt_aead_aes128_gcm_hw"
-          "rt_aead_aes256_gcm_hw" "rt_aead_aes128_gcm_fast_hw" "rt_aead_aes256_gcm_fast_hw"
-          "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
-          "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
-          "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512" "rt_keccak1x_hw" "rt_keccak1x_avx512"
-          "rt_keccak1x_absorb_avx512" "rt_keccak4x_hw"
-          "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ecc_hw_probe" "rt_modexp_hw_probe")
-        (xcl-x64-ecc-leaves)))
-    (xcl-shim-known-names arch)))
+  (xav-append-fast (xcl-mapl (lambda (row) (car row)) (xcl-policy-rows arch))
+    (xav-append-fast (if (equal arch "x86-64") (xcl-x64-ecc-leaves) nil) (xcl-shim-known-names arch))))
 
 ;; Arch info (vec sp-key flags-key vector-keys pubm [pol arch]) for policy kind pk.
 (def xcl-av ((arch str) (pk i64))

@@ -883,6 +883,26 @@
     "  if(alien_hkdf_sha256_expand_label(okm,32,(const u8*)\"key\",3,aad,16,gdec,48)!=ALIEN_CRYPTO_ERR_RUNTIME)return 20;\n"
     "  wr(\"A64_CABI_OK FP=\"); wr_hex(g_fp); wr(\"\\n\"); return 0;\n}\n"))
 
+;; Fast shims, raw kernels and AEAD leaves that the AArch64 host program must reach.
+(def- a64-traced () -> (list str)
+  (list
+   "xa_lf_fast_alien_aes128_gcm_seal" "xa_lf_fast_alien_chacha20_poly1305_open" "xa_lf_fast_alien_sha256"
+   "xa_lf_fast_alien_hmac_sha256" "xa_lf_fast_alien_chacha20_block" "xa_lf_fast_alien_chacha20_hp_mask"
+   "xa_lf_fast_alien_chacha20_xor" "xa_lf_fast_alien_aes128_ecb_ctx_encrypt_block"
+   "xa_lf_fast_alien_aes256_gcm_ctx_seal" "xa_lf_fast_alien_hkdf_sha256_expand_label"
+   "rt_zc_aes128_gcm_seal_ctx" "rt_zc_chacha20_block_raw" "rt_zc_chacha20_hp_mask_raw"
+   "rt_zc_chacha20_xor_raw" "rt_zc_aes256_gcm_ctx_seal_ctx" "rt_zc_hkdf_sha256_expand_label_raw"
+   "rt_zc_sha256_raw" "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"))
+
+;; True when program exe exits with 0 under QEMU and its trace enters every symbol of `a64-traced`.
+(def- a64-trace-ok ((qemu str) (exe str)) -> bool !exec
+  (let ((tr (sh/exec-cmd (list qemu "-cpu" "max" "-d" "in_asm" exe) "")))
+    (and (fx= (at tr 0) 0) (a64-trace-has (at tr 2) (a64-traced)))))
+
+;; True when trace td enters every symbol of names.
+(def- a64-trace-has ((td str) (names (list str))) -> bool
+  (or (null names) (and (has-sub td (cat "IN: " (car names) "\n")) (a64-trace-has td (cdr names)))))
+
 ;; Build and execute the live AArch64 C-ABI harness under qemu-aarch64 (HW + portable + in_asm fast-path check).
 (def- check-a64-qemu ((wd str) (ref-fp str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let ((qemu (sh/find-qemu-aarch64))
@@ -909,29 +929,10 @@
              (s1 (chk st fp-ok
                    (cat "qemu-aarch64 -O1/-O2 HW + fresh prewarm + masked-portable + post-shutdown -3 matches OpenSSL FP (" fp2 ")")
                    (cat "ref=" ref-fp " o1=" fp1 " o2=" fp2 " pw=" fpp " sw=" fps)))
-             (tr (sh/exec-cmd (list qemu "-cpu" "max" "-d" "in_asm" e2) ""))
-             (td (at tr 2)))
-        (chk s1 (and (fx= (at tr 0) 0)
-                     (has-sub td "IN: xa_lf_fast_alien_aes128_gcm_seal\n")
-                     (has-sub td "IN: xa_lf_fast_alien_chacha20_poly1305_open\n")
-                     (has-sub td "IN: xa_lf_fast_alien_sha256\n")
-                     (has-sub td "IN: xa_lf_fast_alien_hmac_sha256\n")
-                     (has-sub td "IN: xa_lf_fast_alien_chacha20_block\n")
-                     (has-sub td "IN: xa_lf_fast_alien_chacha20_hp_mask\n")
-                     (has-sub td "IN: xa_lf_fast_alien_chacha20_xor\n")
-                     (has-sub td "IN: xa_lf_fast_alien_aes128_ecb_ctx_encrypt_block\n")
-                     (has-sub td "IN: xa_lf_fast_alien_aes256_gcm_ctx_seal\n")
-                     (has-sub td "IN: xa_lf_fast_alien_hkdf_sha256_expand_label\n")
-                     (has-sub td "IN: rt_zc_aes128_gcm_seal_ctx\n")
-                     (has-sub td "IN: rt_zc_chacha20_block_raw\n")
-                     (has-sub td "IN: rt_zc_chacha20_hp_mask_raw\n")
-                     (has-sub td "IN: rt_zc_chacha20_xor_raw\n")
-                     (has-sub td "IN: rt_zc_aes256_gcm_ctx_seal_ctx\n")
-                     (has-sub td "IN: rt_zc_hkdf_sha256_expand_label_raw\n")
-                     (has-sub td "IN: rt_zc_sha256_raw\n")
-                     (has-sub td "IN: rt_aead_aes128_gcm_hw\n") (has-sub td "IN: rt_aead_aes256_gcm_hw\n")
-                     (has-sub td "IN: rt_aead_chacha20_avx2\n"))
-          "qemu-aarch64 -d in_asm proves live execution of xa_lf_fast_alien_* -> rt_zc_* -> AEAD leaves" "")))))
+             (t1 (a64-trace-ok qemu e1)) (t2 (a64-trace-ok qemu e2)))
+        (chk s1 (and t1 t2)
+          "qemu-aarch64 -d in_asm proves live execution of xa_lf_fast_alien_* -> rt_zc_* -> AEAD leaves, at -O1 and -O2"
+          (cat "o1=" (if t1 "ok" "missing") " o2=" (if t2 "ok" "missing")))))))
 
 ;; C harness testing pre-expanded AES-128/256 ECB & GCM contexts + RFC 5869/8448 HKDF-SHA256 vs reusable OpenSSL 3.5.9
 ;; + fail-closed uninit/wrong-alg/wiped/stale-flags/overlap/tamper+wipe + 8-thread concurrent read-only ctx reuse.
