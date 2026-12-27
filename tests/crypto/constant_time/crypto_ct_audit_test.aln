@@ -387,19 +387,40 @@
       (cat src "\n(codec-anchor-not-unique \"" from "\")\n")
       (cat (sub src 0 k) to (sub src (fx+ k (len from)) (len src))))))
 
+;; Verdict for the word `bad` that is public but that the compiler cannot fold: it stores bad and tests the length of the
+;; stored text. A constant would let the compiler delete the code that computes bad, and the check would not see it.
+(def- public-verdict () -> str
+  (cat "(fx< (fx- (len (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) (fxand bad 65535))"
+       " (fxand (fxshr bad 16) 65535)))) 8) 0)"))
+
+;; lib/algorithms_mods/base64.aln with its two public facts replaced.
+(def- open-base64 () -> str (!fs-ro !try)
+  (swap-once (swap-once (sh/read-file-or "lib/algorithms_mods/base64.aln" "")
+                        "(def- ct-bad? ((bad i64)) -> bool (fx< bad 0))" (cat "(def- ct-bad? ((bad i64)) -> bool " (public-verdict) ")"))
+             "(if (fx= (byte s (fx- n 1)) 61) (if (fx= (byte s (fx- n 2)) 61) 2 1) 0))" "(fxmod n 3))"))
+
+;; Fixtures 4 and 5: open-base64 with a table lookup on the last group that only the check of its unused bits uses, for
+;; one and for two padding characters (mask = the bits of the group that must be zero).
+(def- leaky-base64 ((mask str)) -> str (!fs-ro !try)
+  (cat (sh/read-file-or "lib/result.aln" "") "\n"
+       (swap-once (open-base64) (cat "(fxor bad (fx- 0 (fxand w " mask ")))")
+                  (cat "(fxor bad (fx- 0 (fxor (fxand w " mask ") (byte (std-dec128) (fxand w 63)))))"))
+       "\n(import base64 :as b)\n(def xa-cli-main () -> i64 !io (progn (print (b/base64-decode-ct \"0123456789abcdef\")) 0))\n"))
+
+;; What fixtures 4 and 5 must be reported for.
+(def- leaky-findings () -> (list (list str)) (list (list "base64/base64-decode-ct:0s" "secret")))
+
 ;; Fixture 3: the hex and Base64 codecs that carry keys. A decoder makes two facts public, its verdict and the number of
-;; padding characters; here the verdict is constant and the padding count depends on the length only, so every other use
-;; of a character must be constant-time.
+;; padding characters; here both are replaced by values that do not depend on the text, so every other use of a character
+;; must be constant-time.
 (def- fixture-3 () -> str (!fs-ro !try)
   (cat (bundle (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
                      "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"))
        (inject (swap-once (sh/read-file-or "lib/crypto.aln" "")
-                          "(def- hex-bad? ((bad i64)) -> bool (fx< bad 0))" "(def- hex-bad? ((bad i64)) -> bool nil)")
+                          "(def- hex-bad? ((bad i64)) -> bool (fx< bad 0))" (cat "(def- hex-bad? ((bad i64)) -> bool " (public-verdict) ")"))
                "neg-hex-digit" "  (def neg-hex-digit ((v i64)) -> i64 (byte \"0123456789abcdef\" (fxand v 15)))\n")
        "\n"
-       (swap-once (swap-once (sh/read-file-or "lib/algorithms_mods/base64.aln" "")
-                             "(def- ct-bad? ((bad i64)) -> bool (fx< bad 0))" "(def- ct-bad? ((bad i64)) -> bool nil)")
-                  "(if (fx= (byte s (fx- n 1)) 61) (if (fx= (byte s (fx- n 2)) 61) 2 1) 0))" "(fxmod n 3))")
+       (open-base64) "\n"
        "\n(import crypto :as c)\n(import base64 :as b)\n"
        "(def xa-cli-main () -> i64 !io\n"
        "  (let ((k \"0123456789abcdef\"))\n"
@@ -590,6 +611,16 @@
                   (r2a (run-fixture ivf comp p2 "Ed25519/TLS/ChaCha20/P-256/ML-KEM/ML-DSA" (f2-pass-specs) (f2-findings) ex2 t))
                   (r3x (run-fixture ivf comp p3 "hex and Base64 codecs of keys" (f3-pass-specs) (f3-findings) nil nil))
                   (r3a (run-fixture ivf comp p3 "hex and Base64 codecs of keys" (f3-pass-specs) (f3-findings) nil t))
+                  (p4 (cat dir "/audit_f4.aln"))
+                  (_w4 (write-file p4 (leaky-base64 "255")))
+                  (p5 (cat dir "/audit_f5.aln"))
+                  (_w5 (write-file p5 (leaky-base64 "65535")))
+                  (r4x (run-fixture ivf comp p4 "leak in the unused-bits check, one pad" nil (leaky-findings) nil nil))
+                  (r4a (run-fixture ivf comp p4 "leak in the unused-bits check, one pad" nil (leaky-findings) nil t))
+                  (r5x (run-fixture ivf comp p5 "leak in the unused-bits check, two pads" nil (leaky-findings) nil nil))
+                  (r5a (run-fixture ivf comp p5 "leak in the unused-bits check, two pads" nil (leaky-findings) nil t))
+                  (leaks (append (car r4x) (append (car r4a) (append (car r5x) (car r5a)))))
+                  (n-leaks (fx+ (fx+ (cdr r4x) (cdr r4a)) (fx+ (cdr r5x) (cdr r5a))))
                   (gcm-res (check-aes-gcm-open-structure))
                   (af (annotated-files))
                   (an-res (if (null af) (list "no annotated library file found")
@@ -606,8 +637,8 @@
                                   (progn (print (cat "[FAIL] " msg)) (list msg)))))))
                   (lv-res (append (check-live comp p3 (f3-pass-specs))
                                   (append (check-live comp p1 (f1-pass-specs)) (check-live comp p2 (f2-pass-specs)))))
-                  (fails (append (car r3x) (append (car r3a) (append lv-res (append gcm-res (append an-res (append sf-res (append (car r1x) (append (car r1a) (append (car r2x) (car r2a)))))))))))
-                  (tot (fx+ (fx+ (fx+ 2 (fx+ (cdr r3x) (cdr r3a))) (fx* 2 (len af))) (fx+ (cdr r1x) (fx+ (cdr r1a) (fx+ (cdr r2x) (cdr r2a)))))))
+                  (fails (append leaks (append (car r3x) (append (car r3a) (append lv-res (append gcm-res (append an-res (append sf-res (append (car r1x) (append (car r1a) (append (car r2x) (car r2a))))))))))))
+                  (tot (fx+ (fx+ (fx+ (fx+ 2 n-leaks) (fx+ (cdr r3x) (cdr r3a))) (fx* 2 (len af))) (fx+ (cdr r1x) (fx+ (cdr r1a) (fx+ (cdr r2x) (cdr r2a)))))))
              (if (null fails)
                (progn (print (cat "CRYPTO_CT_AUDIT_PASSED " (str tot) " checks")) 0)
                1))))))))
