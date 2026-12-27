@@ -448,14 +448,14 @@
 (def- gc-size-p ((text str)) -> bool
   (and (s/digits-p text) (not (fx= (byte text 0) 48)) (fx<= (len text) 10) (fx<= (or (s/parse-uint text) 0) 4294967296)))
 
-;; The module that an option names, or a fresh build of lib/db/<profile>.aln in tmp.
+;; The module that an option names, or a fresh build of lib/db/embed_mods/<profile>.aln in tmp.
 (def- module-file ((opts (map str str)) (name str) (profile str) (caps str) (tmp str)) -> str !exec
   (let ((given (k/option opts name)) (gc (k/option opts "--gc-size")))
     (if (not (equal given "")) given
       (k/build-wasm (k/file-dir) caps
         (append (list "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16")
                 (if (equal gc "") nil (list "--gc-size" gc)))
-        (cat "lib/db/" profile ".aln") (sh/path-join tmp (cat profile ".wasm"))))))
+        (cat "lib/db/embed_mods/" profile ".aln") (sh/path-join tmp (cat profile ".wasm"))))))
 
 ;; Names to look sql.js up by, in order.
 (def- sqljs-names ((opts (map str str))) -> pj/Json !exec

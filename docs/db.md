@@ -13,18 +13,18 @@
 - **Embedded workloads** (in-process Linux, macOS, iOS, and Android `--lib` C-ABI native libraries with zero libc/FFI overhead for Alien callers).
 - **Distributed backend workloads** (multi-process `ALNR` shard clusters over TCP / mTLS with 2PC, quorum replication and online split / merge, plus 3-process loopback TCP Raft with Tier 2 `fdatasync` WAL).
 - **Unified AlienGraph entity-link workloads** (typed Objects, time-ordered Edges, `O(1)` counts, bidirectional inverses, 2-hop traversals, and opt-in SQL rendering through [`db.graph_sql`](../lib/db/graph_sql.aln)).
-- **Native typed network clients** ([`db.acr_alnr_srv`](../lib/db/acr_alnr_srv.aln): the binary `ALNR` v1 TCP RPC server, one `DiskDb` owner actor with WAL group commit, `OP_PIPELINE` batching, plus an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners).
+- **Native typed network clients** ([`db.acr_alnr_srv`](../lib/db/acr_mods/acr_alnr_srv.aln): the binary `ALNR` v1 TCP RPC server, one `DiskDb` owner actor with WAL group commit, `OP_PIPELINE` batching, plus an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners).
 - **Multi-process distributed clusters and live streams**:
   - [`db.acr_dist_alnr`](../lib/db/acr_dist_alnr.aln) + [`db.acr_dist_alnr_node`](../lib/db/acr_dist_alnr_node.aln): independent shard processes over loopback TCP with 2PC, quorum log shipping, online split / merge, and rolling `ADD_REPLICA` / `REMOVE_REPLICA` membership with snapshot-stream rejoin.
-  - [`db.acr_dist_aql_alnr`](../lib/db/acr_dist_aql_alnr.aln) & [`db.acr_dist_aql_join`](../lib/db/acr_dist_aql_join.aln): opt-in distributed AQL scan, `GROUP BY`, top-k, RRF pushdown, broadcast/co-partitioned joins, and secondary-index scatter-gather over TCP or keep-alive mTLS.
-  - [`db.acr_dist_stream`](../lib/db/acr_dist_stream.aln): exactly-once multi-shard change streams.
+  - [`db.acr_dist_aql_alnr`](../lib/db/acr_mods/acr_dist_aql_alnr.aln) & [`db.acr_dist_aql_join`](../lib/db/acr_mods/acr_dist_aql_join.aln): opt-in distributed AQL scan, `GROUP BY`, top-k, RRF pushdown, broadcast/co-partitioned joins, and secondary-index scatter-gather over TCP or keep-alive mTLS.
+  - [`db.acr_dist_stream`](../lib/db/acr_mods/acr_dist_stream.aln): exactly-once multi-shard change streams.
 - **Planning and versioning** ([`db.aql_opt`](../lib/db/aql_opt.aln): a pure cost-based AQL optimizer; [`db.branch`](../lib/db/branch.aln): O(1) copy-on-write database branches with time travel, diff and 3-way merge).
 - **Browser, edge and mobile embedding**:
-  - [`db.embed_wasm`](../lib/db/embed_wasm.aln): a pure `--caps none` `wasm32` / ARM64 AQL library with `DbSnap`, B+Tree, `ColSegment`, HNSW, BM25, and reactive views.
-  - [`db.embed_lite_wasm`](../lib/db/embed_lite_wasm.aln): `32.6 KiB` gzip lite profile built with native `--wasm-strip` (`33,387 B`, `10.08x` smaller than `sql.js`, `16`-page `1.0 MiB` startup).
+  - [`db.embed_wasm`](../lib/db/embed_mods/embed_wasm.aln): a pure `--caps none` `wasm32` / ARM64 AQL library with `DbSnap`, B+Tree, `ColSegment`, HNSW, BM25, and reactive views.
+  - [`db.embed_lite_wasm`](../lib/db/embed_mods/embed_lite_wasm.aln): `32.6 KiB` gzip lite profile built with native `--wasm-strip` (`33,387 B`, `10.08x` smaller than `sql.js`, `16`-page `1.0 MiB` startup).
   - [`db.embed_wasm_wal`](../lib/db/embed_wasm_wal.aln): opt-in pure WAL codec with `ADBW` v3 binary checkpoints and torn-tail replay for Wasm hosts.
 - **SQL rendering for external databases and exports** ([`db.sql_render`](../lib/db/sql_render.aln) emits parameterized PostgreSQL / SQLite DDL and queries from AlienDB schemas and AQL plans; it never executes SQL).
-- **Pay-for-what-you-use modularity**: a 27-module core / lite profile that never imports the 37 top-level opt-in extensions (enforced by [`tests/db/w12_lite_import_gate_test.aln`](../tests/db/w12_lite_import_gate_test.aln)), so an app needing only tables, indexes, and a WAL ships zero vector, FTS, JSONB GIN, graph, agent-memory, or cluster code ([section 2](db-internals.md#pay-for-what-you-use-core-vs-opt-in-modules)).
+- **Pay-for-what-you-use modularity**: a 27-module core / lite profile that never imports the 37 opt-in extensions (enforced by [`tests/db/w12_lite_import_gate_test.aln`](../tests/db/w12_lite_import_gate_test.aln)), so an app needing only tables, indexes, and a WAL ships zero vector, FTS, JSONB GIN, graph, agent-memory, or cluster code ([section 2](db-internals.md#pay-for-what-you-use-core-vs-opt-in-modules)).
 - **Live Zero-ETL HTAP**: opt-in [`db.dw_htap_delta`](../lib/db/dw_htap_delta.aln) streams committed OLTP micro-batches and `ADBW` WAL replay into an AlienDW `DwDeltaTable`, and [`db.dw_dist_htap`](../lib/db/dw_dist_htap.aln) merges multi-shard CDC into one table so analytical queries see every commit without a rebuild ([section 8](#opt-in-live-zero-etl-htap-into-aliendw-dwdeltatable-dbdw_htap_delta)).
 - **Online maintenance & encrypted backups**: opt-in [`db.pager_vacuum`](../lib/db/pager_vacuum.aln) compacts pager files online ([section 5](#opt-in-online-vacuum-dbpager_vacuum)), and [`db.backup_enc`](../lib/db/backup_enc.aln) seals `ADBE` v1 authenticated encrypted backups ([section 8](#opt-in-encrypted-backups-dbbackup_enc-adbe-v1)).
 - **Extracted-code proofs & self-tested apps**: 68 Lean theorems run directly over `alien-lean` extractions of 11 shipped `lib/db` modules ([section 10](db-internals.md#10-formal-verification-deterministic-chaos--differential-fuzzing)), and two full applications in `examples/db/` run in CI ([section 9](#dogfooding-apps-examplesdb)).
@@ -37,9 +37,9 @@ For full architectural rationale, binary format layouts, and formal proof tables
 
 **AlienDB Pay-For-What-You-Use Architecture:**
 
-- `lib/db/` has 64 top-level modules and one distributed helper (41,768 lines total). All compile with `--strict-types -O2`.
+- `lib/db/` has 64 modules (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and one distributed helper (41,768 lines total). All compile with `--strict-types -O2`.
   - 27 core and lite modules.
-  - 37 top-level opt-in modules.
+  - 37 opt-in modules.
 - `lib/db_mobile/` has 61 mobile storage modules (46,567 lines).
 - AlienDB executes AlienQL. It renders SQL for export only.
 
@@ -481,7 +481,7 @@ Additional opt-in layers add distributed AQL and joins (`acr_dist_aql_{alnr,push
 
 ### Real Multi-Process TCP Raft (`db.acr_raft_tcp`)
 
-[`acr_raft_tcp.aln`](../lib/db/acr_raft_tcp.aln) runs each Raft replica in an independent OS process over loopback `127.0.0.1` TCP sockets ([`lib/acr_net.aln`](../lib/acr_net.aln)) with:
+[`acr_raft_tcp.aln`](../lib/db/acr_mods/acr_raft_tcp.aln) runs each Raft replica in an independent OS process over loopback `127.0.0.1` TCP sockets ([`lib/acr_net.aln`](../lib/acr_net.aln)) with:
 - Length-prefixed CRC32C-framed RPCs (`<= 4 MiB`), monotonic deadlines, and fail-closed `fdatasync` persistence of `raft_meta.bin` (`term`, `voted_for`, `applied_idx`) and `raft_log.bin` before granting votes or acknowledging `AppendEntries`.
 - Content-CRC32C-verified `SnapReq` snapshot installation and Raft Section 6.4 ReadIndex linearizable reads.
 - Tested end-to-end in [`tests/db/distributed/raft_tcp_test.aln`](../tests/db/distributed/raft_tcp_test.aln) with real `SIGKILL` (`kill -9`) leader termination (**~327 ms** failover election, **~78 ms** restarted-leader catch-up to byte-identical CRC32C state).
@@ -572,7 +572,7 @@ Every shard replica is an independent OS process (the same binary started with `
     `da/dist-alnr-reap-online` resolves aged in-doubt prepares under live 2PC traffic. A
     primary whose WAL is full refuses writes with status `4`, so its prepares stay in doubt
     until it can write again.
-- **Keep-alive mTLS pool ([`db.acr_alnr_client`](../lib/db/acr_alnr_client.aln))**:
+- **Keep-alive mTLS pool ([`db.acr_alnr_client`](../lib/db/acr_mods/acr_alnr_client.aln))**:
   - `alnr-pool-open` with `alnr-pool-mtls-cfg` holds one TLS 1.3 session per slot (pinned Ed25519 key, PSK proof once per connection) for `alnr-pool-call` and `alnr-pool-pipeline`; `alnr-mtls-srv-start` is the matching keep-alive server adapter.
   - Requests that provably did not execute reconnect automatically; uncertain outcomes are reported without blind retry (20 connect/`PING`/close cycles verified with zero descriptor growth).
 - Verified by
@@ -625,7 +625,7 @@ AlienDB executes AlienQL only. Queries are typed Alien values (`aq/AqlPred`, `aq
 
 ### Distributed AQL over Live `ALNR` Shards (`db.acr_dist_aql_alnr`)
 
-This opt-in module runs typed AQL over the KV table `(id, val, ver)` of a live multi-process `db.acr_dist_alnr` cluster (never imported by core or lite modules). Shards evaluate pushdown ([`db.acr_dist_aql_push`](../lib/db/acr_dist_aql_push.aln)), and every result matches the single-node reference `daq/dist-aql-oracle-*` over the union of rows:
+This opt-in module runs typed AQL over the KV table `(id, val, ver)` of a live multi-process `db.acr_dist_alnr` cluster (never imported by core or lite modules). Shards evaluate pushdown ([`db.acr_dist_aql_push`](../lib/db/acr_mods/acr_dist_aql_push.aln)), and every result matches the single-node reference `daq/dist-aql-oracle-*` over the union of rows:
 
 - **Sessions**: `daq/dist-aql-open` spawns one shard client actor per replica with a keep-alive TCP or mTLS (`DaqTls`) connection. Rounds issue requests to all primaries in parallel and retry on a refreshed `HEALTH` view if a shard is migrating (`7`), no longer primary (`8`), or unreachable.
 - **`daq/dist-aql-scan`**: `SELECT * WHERE id BETWEEN lo AND hi AND pred ORDER BY id LIMIT n` via `SCAN_FILTER` (65), returning `<= n` rows per shard in `<= 4,096`-row cursor pages merged in pk order.
@@ -739,23 +739,23 @@ Cross-shard transactions run as `ALNR` 2PC with durable decisions and `da/dist-a
 
 ## 9. Embedded Mobile & C-ABI (`--lib` for iOS, macOS, Android, Linux)
 
-Compile [`lib/db/embed_c.aln`](../lib/db/embed_c.aln) (or your own `(export-c ...)` module importing `db.*`) with `--lib` to embed AlienDB natively inside Swift, Objective-C, Kotlin/JNI, C, or C++ apps with zero external assembler:
+Compile [`lib/db/embed_mods/embed_c.aln`](../lib/db/embed_mods/embed_c.aln) (or your own `(export-c ...)` module importing `db.*`) with `--lib` to embed AlienDB natively inside Swift, Objective-C, Kotlin/JNI, C, or C++ apps with zero external assembler:
 
 ```bash
 # Linux x86-64 relocatable .o + deterministic C99/C++ header + Clang modulemap
 build/alien --target x86-64-linux --lib -O2 --lib-dir lib \
-  --file lib/db/embed_c.aln --out-obj build/alndb_linux.o \
+  --file lib/db/embed_mods/embed_c.aln --out-obj build/alndb_linux.o \
   --emit-header build/alndb.h --emit-modulemap build/module.modulemap
 
 # Apple Silicon macOS / iOS / iOS Simulator Mach-O arm64 .o
 build/alien --target aarch64-apple-darwin --lib -O2 --lib-dir lib \
-  --file lib/db/embed_c.aln --out-obj build/alndb_darwin.o --emit-header build/alndb.h
+  --file lib/db/embed_mods/embed_c.aln --out-obj build/alndb_darwin.o --emit-header build/alndb.h
 build/alien --target aarch64-apple-ios --lib -O2 --lib-dir lib \
-  --file lib/db/embed_c.aln --out-obj build/alndb_ios.o --emit-header build/alndb.h
+  --file lib/db/embed_mods/embed_c.aln --out-obj build/alndb_ios.o --emit-header build/alndb.h
 
 # Android AArch64 ELF64 .o
 build/alien --target aarch64-linux-android --lib -O2 --lib-dir lib \
-  --file lib/db/embed_c.aln --out-obj build/alndb_android.o --emit-header build/alndb.h
+  --file lib/db/embed_mods/embed_c.aln --out-obj build/alndb_android.o --emit-header build/alndb.h
 ```
 
 From C / Swift / JNI, call `alien_lib_init()` once, invoke exported `alndb_*` functions directly (checking `alien_last_error()`), and tear down cleanly with `alien_lib_thread_detach()` + `alien_lib_shutdown()`.
@@ -770,7 +770,7 @@ It bundles `DbSnap` tables over `db.store`, ordered B+Tree secondary indexes, `C
 
 ```bash
 build/alien --target wasm32 --caps none --strict-types -O2 --lib-dir lib \
-  --file lib/db/embed_wasm.aln --out-obj /tmp/alndb.wasm
+  --file lib/db/embed_mods/embed_wasm.aln --out-obj /tmp/alndb.wasm
 ```
 
 [`tests/db/w10_wasm32_test.aln`](../tests/db/w10_wasm32_test.aln) compiles it and checks every export against independent JS ground-truth checksums on Node.js and Bun (each reported as `[SKIP]` when absent).
@@ -785,15 +785,15 @@ The same module builds as AOT `--lib` objects for 6 targets (`gzip`; recorded si
 
 ### Featherweight Lite Profiles (`db.embed_lite_wasm`, `db.embed_lite_c`)
 
-Both lite profiles import only core modules ([`db.types`](../lib/db/types.aln), `db.store`, [`db.embed_wasm_accounts`](../lib/db/embed_wasm_accounts.aln), and [`db.embed_lite_core`](../lib/db/embed_lite_core.aln), plus [`db.wal`](../lib/db/wal.aln) for C-ABI), shipping zero vector, FTS, JSONB, graph, or SQL-render code:
+Both lite profiles import only core modules ([`db.types`](../lib/db/types.aln), `db.store`, [`db.embed_wasm_accounts`](../lib/db/embed_wasm_accounts.aln), and [`db.embed_lite_core`](../lib/db/embed_mods/embed_lite_core.aln), plus [`db.wal`](../lib/db/wal.aln) for C-ABI), shipping zero vector, FTS, JSONB, graph, or SQL-render code:
 - **`embed_lite_wasm`**: pure `--caps none --strict-types` `wasm32` library with `DbSnap`, ordered B+Tree secondary index, `ColSegment` sums, packed `alndb_put_batch`, in-Wasm staged builds, and reactive views (10 exports). Size: **32.6 KiB** gzip (`33,387 B` gz / `84,732 B` raw with `--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`, `16`-page `1.0 MiB` startup) vs `82.3 KiB` full `embed_wasm` (`219,118 B` raw), **10.08x** smaller than `sql.js`.
 - **`embed_lite_c`**: C-ABI profile (PK lookups, B+Tree, `ColSegment`, pure WAL/checkpoint round trip, reactive aggregates) at **177.5 KiB** gzip on arm64 Darwin, **181.5 KiB** on AArch64 Linux, and **193.1 KiB** on x86-64.
 
 ```bash
 build/alien --target wasm32 --caps none --strict-types -O2 --lib --wasm-strip --wasm-min-pages 16 --lib-dir lib \
-  --file lib/db/embed_lite_wasm.aln --out-obj /tmp/alndb_lite.wasm
+  --file lib/db/embed_mods/embed_lite_wasm.aln --out-obj /tmp/alndb_lite.wasm
 build/alien --target aarch64-apple-darwin --strict-types -O2 --lib --lib-dir lib \
-  --file lib/db/embed_lite_c.aln --out-obj /tmp/alndb_lite_darwin.o
+  --file lib/db/embed_mods/embed_lite_c.aln --out-obj /tmp/alndb_lite_darwin.o
 ```
 
 ### Affine Host-Row Staging (`db.embed_wasm_host_rows`)
@@ -845,7 +845,7 @@ Two self-tested applications exercise AlienDB end to end ([`examples/db/README.m
   - `--self-test` drives live HTTP on an ephemeral port and checks recompute parity, escaping, tamper/key/rollback rejection, fresh-directory restore, and restart durability.
 - **[`offline_wasm_app.aln`](../examples/db/offline_wasm_app.aln)** with **[`offline_wasm_demo.mjs`](../examples/db/offline_wasm_demo.mjs)**: an offline-first task ledger built as `wasm32 --lib --caps none --wasm-strip --wasm-min-pages 16` over `db.embed_wasm_wal`.
   - The zero-dependency ESM host only persists bytes (portable to IndexedDB, OPFS, or `localStorage`), tearing tails, recovering committed prefixes, rejecting corruption, checkpointing to new generations, and rejecting stale ones on Node and Bun.
-- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR [`db.embed_reactive`](../lib/db/embed_reactive.aln) driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) requiring exit `0` and `lingering=0`, wired into `make test-db` (68 suites).
+- **CI**: [`tests/db/w15_dogfood_apps_test.aln`](../tests/db/w15_dogfood_apps_test.aln) builds and runs both apps (plus a non-ACR [`db.embed_reactive`](../lib/db/embed_mods/embed_reactive.aln) driver via `--link-exe`, `[SKIP]` without `cc`; Bun `[SKIP]` when absent) requiring exit `0` and `lingering=0`, wired into `make test-db` (68 suites).
 
 ```bash
 build/alien --acr --strict-types -O2 --lib-dir lib --file examples/db/notes_web_app.aln --out-elf /tmp/notes-app

@@ -111,10 +111,10 @@
                                (fmt-ratio (cdr sq) (cdr lite)))))))
     (cat "  \"wasm32\": {\n"
          "    \"embed_lite_wasm\": "
-         (json-size-obj "    " "lib/db/embed_lite_wasm.aln" lite lite-extra)
+         (json-size-obj "    " "lib/db/embed_mods/embed_lite_wasm.aln" lite lite-extra)
          ",\n"
          "    \"embed_wasm_full\": "
-         (json-size-obj "    " "lib/db/embed_wasm.aln" full full-extra)
+         (json-size-obj "    " "lib/db/embed_mods/embed_wasm.aln" full full-extra)
          ",\n"
          "    \"reduction_lite_vs_full_gzip_pct\": "
          (fmt-reduction-pct (cdr lite) (cdr full))
@@ -134,43 +134,43 @@
   (let* ((w-lite (compile-and-measure
                    (list "--target" "wasm32" "--caps" "none" "--strict-types" "-O2" "--lib"
                          "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
-                         "--wasm-min-pages" "16" "--file" "lib/db/embed_lite_wasm.aln"
+                         "--wasm-min-pages" "16" "--file" "lib/db/embed_mods/embed_lite_wasm.aln"
                          "--out-obj" (cat tmp "/embed_lite_wasm.wasm"))
                    (cat tmp "/embed_lite_wasm.wasm")))
          (w-full (compile-and-measure
                    (list "--target" "wasm32" "--caps" "none" "--strict-types" "-O2" "--lib"
                          "--lib-dir" "lib" "--wasm-strip" "--wasm-compact" "--wasm-no-eh"
-                         "--wasm-min-pages" "16" "--file" "lib/db/embed_wasm.aln"
+                         "--wasm-min-pages" "16" "--file" "lib/db/embed_mods/embed_wasm.aln"
                          "--out-obj" (cat tmp "/embed_wasm.wasm"))
                    (cat tmp "/embed_wasm.wasm")))
          (c-x64-lite (compile-and-measure
                        (list "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/db/embed_lite_c.aln"
+                             "--file" "lib/db/embed_mods/embed_lite_c.aln"
                              "--out-obj" (cat tmp "/embed_lite_c_x64.o"))
                        (cat tmp "/embed_lite_c_x64.o")))
          (c-x64-full (compile-and-measure
                        (list "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/db/embed_wasm.aln"
+                             "--file" "lib/db/embed_mods/embed_wasm.aln"
                              "--out-obj" (cat tmp "/embed_wasm_x64.o"))
                        (cat tmp "/embed_wasm_x64.o")))
          (c-arm-lite (compile-and-measure
                        (list "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/db/embed_lite_c.aln"
+                             "--file" "lib/db/embed_mods/embed_lite_c.aln"
                              "--out-obj" (cat tmp "/embed_lite_c_arm64.o"))
                        (cat tmp "/embed_lite_c_arm64.o")))
          (c-arm-full (compile-and-measure
                        (list "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/db/embed_wasm.aln"
+                             "--file" "lib/db/embed_mods/embed_wasm.aln"
                              "--out-obj" (cat tmp "/embed_wasm_arm64.o"))
                        (cat tmp "/embed_wasm_arm64.o")))
          (c-dar-lite (compile-and-measure
                        (list "--target" "aarch64-apple-darwin" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/db/embed_lite_c.aln"
+                             "--file" "lib/db/embed_mods/embed_lite_c.aln"
                              "--out-obj" (cat tmp "/embed_lite_c_darwin.o"))
                        (cat tmp "/embed_lite_c_darwin.o")))
          (c-dar-full (compile-and-measure
                        (list "--target" "aarch64-apple-darwin" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/db/embed_wasm.aln"
+                             "--file" "lib/db/embed_mods/embed_wasm.aln"
                              "--out-obj" (cat tmp "/embed_wasm_darwin.o"))
                        (cat tmp "/embed_wasm_darwin.o")))
          (e-x64-core (compile-and-measure
@@ -213,14 +213,14 @@
          wasm-sec ",\n"
          "  \"c_abi_object\": {\n"
          (render-pair-section "x86_64_linux"
-                              "embed_lite_c" "lib/db/embed_lite_c.aln" c-x64-lite
-                              "embed_wasm_full" "lib/db/embed_wasm.aln" c-x64-full) ",\n"
+                              "embed_lite_c" "lib/db/embed_mods/embed_lite_c.aln" c-x64-lite
+                              "embed_wasm_full" "lib/db/embed_mods/embed_wasm.aln" c-x64-full) ",\n"
          (render-pair-section "aarch64_linux"
-                              "embed_lite_c" "lib/db/embed_lite_c.aln" c-arm-lite
-                              "embed_wasm_full" "lib/db/embed_wasm.aln" c-arm-full) ",\n"
+                              "embed_lite_c" "lib/db/embed_mods/embed_lite_c.aln" c-arm-lite
+                              "embed_wasm_full" "lib/db/embed_mods/embed_wasm.aln" c-arm-full) ",\n"
          (render-pair-section "aarch64_apple_darwin"
-                              "embed_lite_c" "lib/db/embed_lite_c.aln" c-dar-lite
-                              "embed_wasm_full" "lib/db/embed_wasm.aln" c-dar-full) "\n"
+                              "embed_lite_c" "lib/db/embed_mods/embed_lite_c.aln" c-dar-lite
+                              "embed_wasm_full" "lib/db/embed_mods/embed_wasm.aln" c-dar-full) "\n"
          "  },\n"
          "  \"aql_standalone_elf\": {\n"
          (render-pair-section "x86_64_linux"

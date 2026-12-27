@@ -41,7 +41,7 @@ Mainstream databases pay a steep impedance tax at every boundary: schemas live i
 
 ## 2. System Architecture: One Pure Core, Two Deployment Profiles
 
-**AlienDB Pay-For-What-You-Use Architecture.** The [current module inventory](../../db-internals.md#2-module-map) separates 27 core modules from 37 top-level opt-in extensions and lists mobile storage separately. AlienQL is the execution language; SQL is rendered, never executed.
+**AlienDB Pay-For-What-You-Use Architecture.** The [current module inventory](../../db-internals.md#2-module-map) separates 27 core modules from 37 opt-in extensions and lists mobile storage separately. AlienQL is the execution language; SQL is rendered, never executed.
 
 <blockquote>
 
@@ -323,7 +323,7 @@ Wave 10 removed every SQL execution path (`sql_compat`, `sql_exec`, `sql_adv`, `
 2. **Distributed AQL (`acr_dist_aql_alnr.aln`, `acr_dist_aql_push.aln`, `acr_dist_aql_join.aln`, `--acr`)**: scan, aggregate, top-k, RRF and joins pushed down to live multi-process `ALNR` shards (§3.11, §3.13). The in-process `acr_dist_aql.aln` shard-actor cluster of Wave 10 was removed in the Tier-1 pruning.
 3. **`lib/db/sql_render.aln`** (§3.5) keeps rendering parameterized SQL for external databases and exports; nothing in AlienDB parses it back.
 4. **`lib/db/cidx.aln` (Pure, 224 LOC)**: the composite B+Tree index behind `aq/aql-cidx-*` (§3.3).
-5. **`lib/db/embed_wasm.aln` / `embed_lite_wasm.aln` / `embed_lite_c.aln` (Pure, `--caps none`, `--lib`)**: zero-JS-glue `wasm32` and C-ABI embedded profiles. `embed_lite_wasm.aln` (`32.6 KiB` gzip native `--wasm-strip` release) and `embed_lite_c.aln` provide core `DbSnap`, B+Tree, `ColSegment`, WAL, and reactive views with zero multimodal dependencies over the shared `embed_lite_core.aln` kernels, while `embed_wasm.aln` (`82.3 KiB` gzip) adds HNSW and BM25. Opt-in multimodal PITR vacuum (`pitr-vacuum-vector`, `pitr-vacuum-fts`) lives in **`lib/db/pitr_multi.aln`**.
+5. **`lib/db/embed_mods/embed_wasm.aln` / `embed_lite_wasm.aln` / `embed_lite_c.aln` (Pure, `--caps none`, `--lib`)**: zero-JS-glue `wasm32` and C-ABI embedded profiles. `embed_lite_wasm.aln` (`32.6 KiB` gzip native `--wasm-strip` release) and `embed_lite_c.aln` provide core `DbSnap`, B+Tree, `ColSegment`, WAL, and reactive views with zero multimodal dependencies over the shared `embed_lite_core.aln` kernels, while `embed_wasm.aln` (`82.3 KiB` gzip) adds HNSW and BM25. Opt-in multimodal PITR vacuum (`pitr-vacuum-vector`, `pitr-vacuum-fts`) lives in **`lib/db/pitr_multi.aln`**.
 
 ### 3.7 Native Typed Binary RPC (`acr_alnr_srv.aln`, `ALNR` v1)
 With the PostgreSQL wire servers gone, network clients reach AlienDB through one small typed binary protocol whose server is a thin `--acr` shell around the same verified `DbEngine` and `DiskDb`:
