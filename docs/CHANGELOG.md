@@ -259,6 +259,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `yuv_arm.c` (129 instead of 180). The timed loops stay in C with the codec sequences they time, every fixture
   stays byte-identical, libpng warnings now fail fixture building, and the build checks every lowered C declaration
   against the pinned headers in both the scored and sanitized flavors.
+- The native-codegen oracle and the ARM64 struct/vector parity driver now run in Pure Alien on the shared Touch ABI table, with byte-identical ATOB traces and a small freestanding C kernel left for startup and syscalls. Benchmark size, link-time and runtime rows now use app-only hosts and turn drivers of equal scope in every language, rather than the oracle or a generated parity main. Their next published numbers will therefore be smaller because the method changed, not because the app code improved.
 - The pure-Alien Zstandard encoder gained its FSE sequence writer, covering all four RFC 8878 modes in
   every combination at about 105 million sequences per second for packed blocks, with 0 bytes allocated
   per warm block and no size change for decompress-only programs. Repeat tables commit only after a block

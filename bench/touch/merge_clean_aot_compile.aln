@@ -171,6 +171,7 @@
 (struct LinuxWallBundle
   (tc LinuxToolchains)
   (methodology str)
+  (host-scope str)
   (c11-aot-only bool)
   (strip-outside bool)
   (dexdump-ok bool)
@@ -189,6 +190,7 @@
   (kotlinc str)
   (android-sdk str)
   (methodology str)
+  (host-scope str)
   (c11-aot-only bool)
   (strip-outside bool)
   (dexdump-ok bool)
@@ -497,6 +499,29 @@
         ((j/json-true-p v) 1)
         ((j/json-false-p v) 0)
         (t (error (cat "merge_clean_aot_compile: expected boolean at " ctx "." k)))))))
+
+;; The explicit host scope a Linux shard declares, or "" when it declares none.
+;; An absent field proves nothing on its own, because an app-only shard that
+;; lost the field looks exactly like an archived one, so check-linux-hosts
+;; decides what an unscoped pair may do and this function only reads.
+(def- read-linux-host-scope ((root (map str sym)) (label str) (allow-legacy bool)) -> str
+  (cond
+    ((has root "linux_host_scope")
+     (let ((v (req-str root "linux_host_scope" label)))
+       (if (equal v "c11-swift-app-only-kotlin-parity") v
+         (error (cat "merge_clean_aot_compile: unknown linux_host_scope " v " at " label)))))
+    (allow-legacy "")
+    (t
+     (error (cat "merge_clean_aot_compile: missing linux_host_scope in strict mode at " label)))))
+
+;; The Linux method text main carried before the app-only hosts, verbatim. An
+;; unscoped shard is only known to be an archived parity-oracle shard when it
+;; still carries its mode's text from that pair.
+(def- archived-linux-wall-methodology () -> str
+  "Cold-process clean AOT compilation (fresh execve per run, all output artifacts and Gradle build/.gradle directories deleted before each trial, zero hot reload, zero compiler daemon, zero incremental cache; C11 -O2 uses production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections; stripped ELF sizes measured via strip -s + /usr/bin/size -A .text + gzip -9 -n). Swift Linux release links do not take --gc-sections, so that side keeps more dead code than Alien and C11; the iOS links do dead strip both sides.")
+
+(def- archived-linux-perf-methodology () -> str
+  "Cold-process hardware retired user-space instructions (/usr/bin/perf stat -x , -e instructions:u directly around each compiler argv, summed across pipeline steps with zero shell wrapper, measured independently from wall-time runs so wall runs incur zero perf overhead) plus stripped ELF release sizes (strip -s + /usr/bin/size -A .text + gzip -9 -n). Swift Linux release links do not take --gc-sections, so that side keeps more dead code than Alien and C11; the iOS links do dead strip both sides.")
 
 ;; Return true if target equals any string in allowed.
 (def- str-in-list? ((target str) (allowed (list str))) -> bool
@@ -932,14 +957,14 @@
 
 ;; Decodes and validates all --linux input documents into one LinuxWallBundle.
 (def- ingest-linux-wall-loop ((docs (list (pair str str))) (allow-legacy bool)
-                              (has-prev bool) (prev-tc LinuxToolchains) (prev-meth str)
+                              (has-prev bool) (prev-tc LinuxToolchains) (prev-meth str) (prev-scope str)
                               (prev-aot bool) (prev-strip bool) (prev-dd bool)
                               (prev-qk bool) (prev-qmiss bool)
                               (prev-has-emb bool) (prev-ginp bool) (prev-gnoninc bool)
                               (rows (map str LinuxWallRow)) (grows (map str GradleRow))
                               (warns (list str))) -> (pair LinuxWallBundle (list str))
   (if (null docs)
-    (cons (make-linuxwallbundle prev-tc prev-meth prev-aot prev-strip prev-dd
+    (cons (make-linuxwallbundle prev-tc prev-meth prev-scope prev-aot prev-strip prev-dd
                                 prev-qk prev-qmiss prev-has-emb
                                 (if prev-has-emb prev-ginp nil) (if prev-has-emb prev-gnoninc nil)
                                 rows grows)
@@ -952,6 +977,7 @@
                 (error (cat "merge_clean_aot_compile: expected platform linux-x86_64 in " label ", got " plat))
                 0))
            (meth (req-str root "methodology" label))
+           (hostsc (read-linux-host-scope root label allow-legacy))
            (_ (check-clean-provenance meth (cat label ".methodology")))
            (rcm (resolve-canonical-methodology meth (canonical-linux-wall-methodology) "linux" label allow-legacy warns))
            (canon-ok (car rcm))
@@ -992,7 +1018,7 @@
                            (not (equal (linuxtoolchains-kotlinc tc) (linuxtoolchains-kotlinc prev-tc)))
                            (not (equal (linuxtoolchains-gradle tc) (linuxtoolchains-gradle prev-tc)))
                            (not (equal (linuxtoolchains-android-sdk tc) (linuxtoolchains-android-sdk prev-tc)))
-                           (not (equal meth prev-meth))))
+                           (not (equal meth prev-meth)) (not (equal hostsc prev-scope))))
                 (error (cat "merge_clean_aot_compile: inconsistent Linux wall provenance across shards at " label))
                 0))
            (wv (req-vec root "workloads" label))
@@ -1001,7 +1027,7 @@
                  (let ((gv (req-vec root "android_gradle_compose" label)))
                    (decode-gradle-vec gv 0 (len gv) label allow-legacy grows (cdr r1)))
                  (cons grows (cdr r1)))))
-      (ingest-linux-wall-loop (cdr docs) allow-legacy t tc meth
+      (ingest-linux-wall-loop (cdr docs) allow-legacy t tc meth hostsc
                               (if has-prev (and prev-aot aot-ok) aot-ok)
                               (if has-prev (and prev-strip strip-ok) strip-ok)
                               (if has-prev (and prev-dd dd-ok) dd-ok)
@@ -1045,13 +1071,13 @@
 
 ;; Decodes and validates all --linux-perf input documents into one LinuxPerfBundle.
 (def- ingest-linux-perf-loop ((docs (list (pair str str))) (allow-legacy bool) (has-prev bool)
-                              (p-clang str) (p-swift str) (p-kt str) (p-sdk str) (p-meth str)
+                              (p-clang str) (p-swift str) (p-kt str) (p-sdk str) (p-meth str) (p-scope str)
                               (p-aot bool) (p-strip bool) (p-dd bool)
                               (p-qk bool) (p-qmiss bool)
                               (rows (map str LinuxPerfRow))
                               (warns (list str))) -> (pair LinuxPerfBundle (list str))
   (if (null docs)
-    (cons (make-linuxperfbundle p-clang p-swift p-kt p-sdk p-meth p-aot p-strip p-dd p-qk p-qmiss rows) warns)
+    (cons (make-linuxperfbundle p-clang p-swift p-kt p-sdk p-meth p-scope p-aot p-strip p-dd p-qk p-qmiss rows) warns)
     (let* ((doc (car docs))
            (label (car doc))
            (root (parse-json-root (cdr doc) label))
@@ -1060,6 +1086,7 @@
                 (error (cat "merge_clean_aot_compile: expected platform linux-x86_64 in " label ", got " plat))
                 0))
            (meth (req-str root "methodology" label))
+           (hostsc (read-linux-host-scope root label allow-legacy))
            (_ (check-clean-provenance meth (cat label ".methodology")))
            (rcm (resolve-canonical-methodology meth (canonical-linux-perf-methodology) "linux-perf" label allow-legacy warns))
            (canon-ok (car rcm))
@@ -1084,12 +1111,12 @@
            (_ (if (and has-prev
                        (or (not (equal cl p-clang)) (not (equal sw p-swift))
                            (not (equal kt p-kt)) (not (equal sdk p-sdk))
-                           (not (equal meth p-meth))))
+                           (not (equal meth p-meth)) (not (equal hostsc p-scope))))
                 (error (cat "merge_clean_aot_compile: inconsistent Linux perf provenance across shards at " label))
                 0))
            (wv (req-vec root "workloads" label))
            (rows2 (decode-linux-perf-vec wv 0 (len wv) label rows)))
-      (ingest-linux-perf-loop (cdr docs) allow-legacy t cl sw kt sdk meth
+      (ingest-linux-perf-loop (cdr docs) allow-legacy t cl sw kt sdk meth hostsc
                               (if has-prev (and p-aot aot-ok) aot-ok)
                               (if has-prev (and p-strip strip-ok) strip-ok)
                               (if has-prev (and p-dd dd-ok) dd-ok)
@@ -1672,7 +1699,7 @@
          (ios-audited (provenancesummary-ios-audited prov))
          (note0 (cond
                   ((and aot-wall aot-perf)
-                   "Linux x86-64 wall-time runs, load-independent hardware retired instructions (perf stat -x , -e instructions:u), and stripped ELF release sizes were all captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c).")
+                   "Linux x86-64 wall-time runs, load-independent hardware retired instructions (perf stat -x , -e instructions:u), and stripped ELF release sizes were all captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c), and the C11 and Swift programs ran app-only first-frame hosts, while the Kotlin rows still contain the parity driver and are not comparable with the others.")
                   (aot-perf
                    "Linux x86-64 wall-time runs did not establish -DALIEN_TOUCH_AOT_ONLY provenance; load-independent hardware retired instructions (perf stat -x , -e instructions:u) and stripped ELF release sizes were captured under production -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,--gc-sections (omitting am_reload.c).")
                   (aot-wall
@@ -2068,10 +2095,29 @@
       (let ((c2 (string-find s "," (+ c1 1))))
         (if (< c2 0) s (sub s 0 c2))))))
 
+;; Decide whether a Linux wall and perf pair may merge at all. Within a mode
+;; the scope and the method text must already match across shards, so this
+;; pair check is the whole question, and --allow-legacy doesn't soften it.
+;; Two pairs are known to have measured the same hosts: both shards carry
+;; linux_host_scope with the same value, or neither carries it and both still
+;; carry the archived method text of main. Everything else is refused,
+;; including an archived wall shard beside an unscoped app-only perf shard,
+;; because no evidence in the files says those two measured the same thing.
+(def- check-linux-hosts ((wall-scope str) (perf-scope str)
+                         (wall-meth str) (perf-meth str)) -> i64
+  (if (or (and (> (len wall-scope) 0) (equal wall-scope perf-scope))
+          (and (equal wall-scope "") (equal perf-scope "")
+               (equal wall-meth (archived-linux-wall-methodology))
+               (equal perf-meth (archived-linux-perf-methodology))))
+    0
+    (error (cat "merge_clean_aot_compile: --linux and --linux-perf shards can't be shown to have measured the same hosts (linux_host_scope " (if (equal wall-scope "") "absent" wall-scope) " against " (if (equal perf-scope "") "absent" perf-scope) ", and an unscoped pair merges only when both carry the archived method text); rerun both with the app-only host"))))
+
 ;; Validates cross-mode Linux toolchain consistency and resolves merged LinuxToolchains.
 (def- resolve-linux-toolchains ((lb LinuxWallBundle) (pb LinuxPerfBundle)
                                 (has-gr bool) (gb GradleBundle)) -> LinuxToolchains
-  (let* ((ltc (linuxwallbundle-tc lb))
+  (let* ((_ (check-linux-hosts (linuxwallbundle-host-scope lb) (linuxperfbundle-host-scope pb)
+                                 (linuxwallbundle-methodology lb) (linuxperfbundle-methodology pb)))
+         (ltc (linuxwallbundle-tc lb))
          (cl (linuxtoolchains-clang ltc))
          (sw (linuxtoolchains-swiftc ltc))
          (kt (linuxtoolchains-kotlinc ltc))
@@ -2116,9 +2162,9 @@
          (empty-ws (make-wallstat 0 0 0 0 0 0))
          (empty-rw (make-rawwallstat empty-ws 0 nil 0 0))
          (empty-hw (make-machw "" empty-rw empty-rw empty-rw))
-         (lin-r (ingest-linux-wall-loop lin-docs allow-legacy nil empty-ltc "" nil nil nil nil nil nil nil nil (map) (map) nil))
+         (lin-r (ingest-linux-wall-loop lin-docs allow-legacy nil empty-ltc "" "" nil nil nil nil nil nil nil nil (map) (map) nil))
          (lb (car lin-r))
-         (perf-r (ingest-linux-perf-loop perf-docs allow-legacy nil "" "" "" "" "" nil nil nil nil nil (map) (cdr lin-r)))
+         (perf-r (ingest-linux-perf-loop perf-docs allow-legacy nil "" "" "" "" "" "" nil nil nil nil nil (map) (cdr lin-r)))
          (pb (car perf-r))
          (has-gr (not (null gr-docs)))
          (gr-r (ingest-gradle-loop gr-docs allow-legacy nil "" "" "" nil nil nil nil nil (map) (cdr perf-r)))
@@ -2340,6 +2386,15 @@
          (p2-bad (xa-try (lambda () (decode-perf-stat p2-bad-obj "m" "p2"))))
          (p2-ok-obj (parse-json-root "{\"m\":{\"runs\":2,\"insns_u_median\":200,\"insns_u_min\":100,\"insns_u_max\":300}}" "p2-ok"))
          (p2-ok (decode-perf-stat p2-ok-obj "m" "p2-ok"))
+         (bad-mixed-hosts (xa-try (lambda () (check-linux-hosts "c11-swift-app-only-kotlin-parity" "" (canonical-linux-wall-methodology) (archived-linux-perf-methodology)))))
+         ;; The pair that slipped through when an absent field simply meant the
+         ;; parity oracle: an archived wall shard beside an app-only perf shard
+         ;; that lost its scope. Both are unscoped, so only the method text can
+         ;; tell them apart, and it must.
+         (bad-unscoped-app-only (xa-try (lambda () (check-linux-hosts "" "" (archived-linux-wall-methodology) (canonical-linux-perf-methodology)))))
+         (bad-unscoped-unknown (xa-try (lambda () (check-linux-hosts "" "" "archived text nobody recorded" (archived-linux-perf-methodology)))))
+         (ok-same-hosts (check-linux-hosts "c11-swift-app-only-kotlin-parity" "c11-swift-app-only-kotlin-parity" (canonical-linux-wall-methodology) (canonical-linux-perf-methodology)))
+         (ok-archived-hosts (check-linux-hosts "" "" (archived-linux-wall-methodology) (archived-linux-perf-methodology)))
          (bad-strict-meth (xa-try (lambda () (resolve-canonical-methodology "The timed command ran the linker followed by strip -s." (canonical-linux-wall-methodology) "linux" "lin" nil nil))))
          (ok-canon-meth (resolve-canonical-methodology (canonical-linux-wall-methodology) (canonical-linux-wall-methodology) "linux" "lin" nil nil))
          (leg-noncanon (resolve-canonical-methodology "The timed command ran the linker followed by strip -s." (canonical-linux-wall-methodology) "linux" "lin" t nil))
@@ -2426,7 +2481,8 @@
              (str-in-list? "Derived provenance caveat: at least one archived input shard omitted the structured quick flag under --allow-legacy; non-quick full-run provenance is unverified." (metablock-notes def-qm-cav))
              (not (str-in-list? "Derived provenance caveat: at least one input shard was captured with --quick smoke settings under --allow-legacy; treat as smoke data, not a full benchmark." (metablock-notes def-fname-safe)))
              (eq (at bad-n3 0) 'err) (eq (at bad-n2 0) 'err) (eq (at p2-bad 0) 'err)
-             (eq (at bad-strict-meth 0) 'err)
+             (eq (at bad-strict-meth 0) 'err) (eq (at bad-mixed-hosts 0) 'err) (eq (at bad-unscoped-app-only 0) 'err)
+             (eq (at bad-unscoped-unknown 0) 'err) (= ok-same-hosts 0) (= ok-archived-hosts 0)
              (eq (at bad-qt-strict 0) 'err) (eq (at bad-qm-strict 0) 'err)
              (eq (at bad-lin-miss 0) 'err) (eq (at bad-lin-cnt 0) 'err)
              (eq (at bad-strip 0) 'err) (eq (at bad-dd-miss 0) 'err)

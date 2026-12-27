@@ -30,7 +30,7 @@ Alongside AlienTouch's four compiled `MIR-Mob` backends (`AMBC v1`, C11 AOT, ARM
 
 - **Options & results:** `SwiftEmitOpts` (`app-name`, `include-ui`, `include-parity-main`, `profile`, `host-policy-mask`, `cap-mask`) -> `SwiftRes`; `KotlinEmitOpts` (adds `package-name`) -> `KotlinRes`.
 - **Constant authority & drift gate:** Protocol enums (`AmStatus`, `AmProfile`, `AmViewKind`, `AmPropId`, `AmEvKind`, `AmEffKind`, `AmCap` ) come from `lib/touch/proto_ids.aln`; remaining runtime/wire limits come from `ext/touch/core/{am_protocol.h,am_val.h,am_runtime.h,am_bc_spec.h}` (`AM_PATCH_BUF_BYTES 4194304`, `AM_EFFECT_BUF_BYTES 262144`, `AM_TREE_SNAPSHOT_BYTES 6291456`, `AM_STR_MAX_BYTES 65535`, `AM_EVENT_TYPE_ID 32000`
-  , `AM_EFFECT_TYPE_ID 32256`, `AM_AMST_TYPE_ID 32512`, `AM_PENDING_ASYNC_MAX 256`, `sizeof(AmTNode) == 144`, `AM_BC_MAX_FNS 4096`, `AM_BC_MAX_ARITY 16`, `AM_BC_ENTRY_ABSENT 65535` ). `tests/touch/test_native_codegen_oracle.c --print-constants` checks 100% parity against `aot_native_common.aln`.
+  , `AM_EFFECT_TYPE_ID 32256`, `AM_AMST_TYPE_ID 32512`, `AM_PENDING_ASYNC_MAX 256`, `sizeof(AmTNode) == 144`, `AM_BC_MAX_FNS 4096`, `AM_BC_MAX_ARITY 16`, `AM_BC_ENTRY_ABSENT 65535` ). `tests/touch/c11/test_native_codegen_oracle.aln --print-constants` checks 100% parity against `aot_native_common.aln`.
 - **Strict identifier validators (`AM_ERR_INVALID = -1`):** `validate-app-name` (`^[A-Za-z][A-Za-z0-9]{0,63}$`, rejecting Swift/Kotlin/Java keywords and UI framework types); `validate-package-name` (`>= 2` dot-separated segments, `<= 255 B`, rejecting Kotlin/Java keywords and `java.*`/`kotlin.*`).
 - **Complete Direct-MIR Admission Validator (`validate-mir-mod` -> `AM_ERR_VERIFY = -22`):**
   - Bounded AST depth `<= 1,024`; valid `profile` (`0..2`) and `cap-mask`; contiguous `fn-idx 0..n-1` (`<= 4096`), valid `entry-init` (0), `entry-update` (2), `entry-view` (1), optional `entry-render-row` (2), `entry-migrate` (2).
@@ -105,7 +105,7 @@ Alongside AlienTouch's four compiled `MIR-Mob` backends (`AMBC v1`, C11 AOT, ARM
 
 Wired into `tests/touch/run_touch_tests.aln`, reporting all 5 engines separately (`AMBC v1`, `C11 AOT`, `ARM64 AOT`, `Swift 6`, `Kotlin JVM`).
 
-- **Layer A C oracle (`tests/touch/test_native_codegen_oracle.c`):** Links unmodified `ext/touch/core/`, exports `--print-constants`, and runs differential self-check against production `am_app_step` across both the common-status domain (`AM_MAX_PATCH_OPS = 65536`, `AM_PATCH_BUF_BYTES = 4 MiB`) and explicitly tagged production-only boundary cases.
+- **Layer A oracle (`tests/touch/c11/test_native_codegen_oracle.aln`):** Pure Alien on the shared Touch ABI table, linked with unmodified `ext/touch/core/` and the assertions in `tests/touch/touch_test_abi.c`; it exports `--print-constants`, and runs differential self-check against production `am_app_step` across both the common-status domain (`AM_MAX_PATCH_OPS = 65536`, `AM_PATCH_BUF_BYTES = 4 MiB`) and explicitly tagged production-only boundary cases.
 - **`ATOB v2` wire comparator:** 19-byte header (`"ATOB"`, `version == 2`, `engine_id`, `canonical_payload_len`) + canonical comparable payload (per-turn status, epochs, `AMST`, effects, recursive 126B-header `VNode` with committed scroll metadata, presentations, and up to 16 sampled lists / 64 rows), verified byte-for-byte across engines.
 - **Suites:** `bench/touch/workloads/w1_flex500..w5_chat60`, `examples/alienpic/alienpic.aln`, compiled-C constant-drift + Kotlin `.class` ceiling verifier, ported `test_r79_vnode_admission.c` & `test_r79_aot_branch_work` vectors, 4-AOT metering suite, Layer B security/URI/deep-link/AMEV tests, and Layer C eject/symlink/`openat`/`RENAME_NOREPLACE`/`RENAME_EXCHANGE` tests.
 
@@ -129,6 +129,6 @@ Automated in `bench/touch/bench_native_codegen.aln` -> `bench/touch/results_nati
 
 - **Wave 0:** Unanimous 3-model design gate (`0C/0H/0M`).
 - **Wave 1:** Implement `aot_native_common`, `aot_swift*`, `aot_kotlin*`, `native_project`, CLI/Makefile (`<= 2,000` LOC/file, `<= 150` LOC/fn, `--strict-types --caps none`).
-- **Wave 2:** Implement `test_native_codegen_oracle.c`, `test_native_codegen_parity.aln`, Kotlin `.class` checker, and Layer A/B/C conformance suites.
+- **Wave 2:** Implement the native-codegen oracle (now `tests/touch/c11/test_native_codegen_oracle.aln`), `test_native_codegen_parity.aln`, Kotlin `.class` checker, and Layer A/B/C conformance suites.
 - **Wave 3:** Execute `wave3_ios_sim_alienpic_interactions`, `wave3_android_emu_alienpic_interactions`, and `wave3_renderer_controls_matrix`.
 - **Wave 4:** Run `bench_native_codegen.aln`, prove `0 B` diff on `libalien_touch.a`/Wasm32/ARM64 AOT, update user docs, pass Phase 0 + OSS hygiene + unanimous 3-LLM audit (`0C/0H/0M`).

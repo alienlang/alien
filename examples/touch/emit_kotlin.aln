@@ -23,7 +23,7 @@
 
 ;; Generate Kotlin sources or eject a complete Android project.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (cli/parse-args (cdr (sys-argv)) (map) t)))
+  (let ((opts (cli/parse-args (cdr (sys-argv)) (map) t nil)))
     (if (or (null opts) (not (has opts "src")) (not (has opts "--out")))
       (usage 2)
       (let* ((src-path (get opts "src"))

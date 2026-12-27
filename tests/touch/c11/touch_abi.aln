@@ -54,7 +54,7 @@
        ("turn.work_mark" 195632 i64) ("turn.staged_scroll_count" 197716 u32) ("turn.staged_edit_count" 197724 u32)
        ("turn.effect_count" 197728 u32) ("turn.fast_scroll_state" 197755 u8) ("ctx" 197784 "AmExecCtx")
        ("ctx.arena" 197792 (* "AmArena")) ("ctx.fuel" 197872 i64) ("ctx.work" 197880 i64) ("ctx.trap" 197892 i32)
-       ("stats.last_patch_ops" 197920 u32))
+       ("stats.last_patch_ops" 197920 u32) ("turn" 195520 "AmTurn"))
       ("AmExecCtx" nil 120
        ("app" 0 (* "AmApp")) ("arena" 8 (* "AmArena")) ("spaces[0]" 16 (*c "AmArena")) ("nspaces" 80 u32) ("depth" 84 u32)
        ("fuel" 88 i64) ("work" 96 i64) ("trap" 108 i32) ("code_slot" 112 (* void)))
@@ -62,13 +62,50 @@
        ("tree_snapshot_bytes" 24 u32 smoke) ("code_str_arena_bytes" 60 u32))
       ("AmPw" smoke 24
        ("len" 12 u32))
-      ("AmPatchEnvelope" smoke 72
-       ("measure_env_gen" 12 u32) ("patch_bytes" 16 (*c u8)) ("patch_len" 24 u32))
+      ("AmPatchEnvelope" nil 72
+       ("pending_token" 0 u64) ("measure_env_gen" 12 u32 smoke) ("patch_bytes" 16 (*c u8) smoke)
+       ("patch_len" 24 u32 smoke))
       ("AmVNodeObj" nil 152
        ("lazy_max_overscan" 42 u16) ("scroll_target_y_q4" 48 i64) ("style" 64 "AmLayoutStyle")
-       ("props" 128 (* "AmPropEntry")))
-      ("AmLayoutStyle" nil 60)
-      ("AmBindEntry" nil 8)
+       ("props" 128 (* "AmPropEntry"))
+       ("kind" 8 u8) ("prop_count" 9 u8) ("bind_count" 10 u8) ("flags" 11 u8) ("child_count" 12 u32)
+       ("key" 16 i64) ("field_id" 24 u32) ("list_id" 28 u32) ("lazy_total_items" 32 u32)
+       ("lazy_item_h_q4" 36 i32) ("lazy_base_overscan" 40 u16) ("scroll_jump_seq" 56 u32)
+       ("binds" 136 (* "AmBindEntry")) ("children" 144 (* u64)))
+      ("AmLayoutStyle" nil 60
+       ("w_q4" 0 i32) ("h_q4" 4 i32) ("min_w_q4" 8 i32) ("max_w_q4" 12 i32) ("min_h_q4" 16 i32)
+       ("max_h_q4" 20 i32) ("pad_top_q4" 24 i32) ("pad_right_q4" 28 i32) ("pad_bot_q4" 32 i32)
+       ("pad_left_q4" 36 i32) ("gap_q4" 40 i32) ("flex_grow" 44 i32) ("flex_shrink" 48 i32)
+       ("flex_basis_q4" 52 i32) ("align_items" 56 u8) ("justify" 57 u8) ("align_self" 58 u8)
+       ("layout_flags" 59 u8))
+      ("AmBindEntry" nil 8
+       ("ev_kind" 0 u8) ("handler_id" 4 u32))
+      ("AmTurn" nil 2264
+       ("want_full_reset" 17 bool) ("staged_code_epoch" 32 u32) ("staged_code_slot" 36 u32)
+       ("staged_next_effect_id" 128 u32) ("pending_async_count" 132 u32) ("is_reload" 2233 bool))
+      ("AmCodeSlot" nil 176
+       ("loaded" 0 bool) ("is_aot" 1 bool) ("aot" 8 (*c "AmAotVTable")) ("desc" 32 (*c u8))
+       ("desc_len" 40 u32) ("hdr.entry_migrate" 104 u16))
+      ("AmPropEntry" nil 16
+       ("prop_id" 0 u16) ("is_str" 2 u8) ("i32_val" 4 i32) ("str_val" 8 u64))
+      ("AmTNode" nil 144
+       ("node_id" 8 u32) ("first_child" 16 u32) ("child_count" 20 u32) ("flags" 33 u8)
+       ("jump_seq" 96 u32) ("eff_scroll" 104 i64) ("max_scroll" 112 i64))
+      ("AmTreeHdr" nil 64
+       ("node_count" 4 u32) ("main_root" 12 u32) ("present_count" 16 u32) ("present_off" 20 u32))
+      ("AmTPresent" nil 16
+       ("root" 4 u32))
+      ("AmMeasureEnvelope" nil 32
+       ("pending_token" 0 u64) ("ammq_bytes" 16 (*c u8)) ("ammq_len" 24 u32))
+      ("AmAotVTable" nil 72
+       ("fn_init" 32 (fn i32 (* "AmExecCtx") (* u64)))
+       ("fn_update" 40 (fn i32 (* "AmExecCtx") u64 u64 (* u64)))
+       ("fn_migrate" 64 (fn i32 (* "AmExecCtx") u64 u64 (* u64))))
+      ("AmStructObj" nil 16
+       ("hdr.kind_tag" 0 u8) ("hdr.arena_id" 1 u8) ("hdr.payload_len" 4 u32)
+       ("type_tag" 8 u32) ("field_count" 12 u32))
+      ("AmPairObj" nil 24
+       ("car" 8 u64))
       ("AmReloadAuth" dev 64
        ("last_reload_seq" 48 u64))
       ("AmMockUIKit" nil 1911104
@@ -109,6 +146,21 @@
     '(("AM_ERR_INVALID" nil -1) ("AM_ERR_BUSY" nil -21) ("AM_IOS_MAX_PRESENT_DEPTH" nil 8) ("AM_MOCK_MAX_VIEWS" nil 512)
       ("AM_MOCK_MAX_CHILDREN" nil 256) ("AM_EV_KIND_MAX_UI" nil 18) ("AM_PROP_FOCUSED" all 32) ("sizeof(void *)" nil 8)
       ("sizeof(bool)" smoke 1)
+      ("AM_STATUS_MEASURE_PENDING" nil 1) ("AM_STATUS_PATCH_PENDING" nil 2) ("AM_ERR_OVERFLOW" nil -2)
+      ("AM_ERR_SHIFT" nil -4) ("AM_ERR_FUEL" nil -5) ("AM_ERR_STACK" nil -6) ("AM_ERR_OOM" nil -7)
+      ("AM_ERR_SCHEMA_MISMATCH" nil -10) ("AM_ERR_NO_ROW_RENDERER" nil -12) ("AM_ERR_EPOCH_EXHAUSTED" nil -18)
+      ("AM_PROFILE_UI_V1" all 2) ("AM_BC_MAX_BYTES" nil 4194304) ("AM_BC_ENTRY_ABSENT" nil 65535)
+      ("AM_TK_RELOAD" nil 1) ("AM_NIL" nil 1) ("AM_TAG_STRUCT" nil 4) ("AM_TAG_VNODE" nil 5) ("AM_TAG_PAIR" nil 6)
+      ("AM_VN_FLAG_HAS_JUMP" nil 1) ("AM_VIEW_SCROLL_VIEW" nil 8) ("AM_VIEW_LAZY_LIST" nil 9) ("AM_TN_ROW" nil 8)
+      ("AM_AMEF_HDR_SIZE" nil 16) ("AM_EFFECT_BUF_BYTES" nil 262144) ("AM_TREE_SNAPSHOT_BYTES" nil 6291456)
+      ("AM_PATCH_BUF_BYTES" nil 4194304) ("AM_STR_MAX_BYTES" nil 65535) ("AM_MAX_FUEL_INSTR" nil 500000)
+      ("AM_MAX_WORK_UNITS" nil 1000000) ("AM_AMST_MAX_DEPTH" nil 64) ("AM_AMST_MAX_NODES" nil 100000)
+      ("AM_AMST_MAX_BYTES" nil 4194304) ("AM_PENDING_ASYNC_MAX" nil 256) ("AM_EVENT_TYPE_ID" nil 32000)
+      ("AM_EVENT_FIELD_COUNT" nil 8) ("AM_EFFECT_TYPE_ID" nil 32256) ("AM_USER_TYPE_ID_MAX" nil 28672)
+      ("AM_AMST_TYPE_ID" nil 32512) ("AM_BC_MAX_CONSTS" nil 65536) ("AM_BC_MAX_STRS" nil 65536)
+      ("AM_BC_MAX_STR_POOL" nil 2097152) ("AM_BC_MAX_FNS" nil 4096) ("AM_BC_MAX_CODE_WORDS" nil 524288)
+      ("AM_BC_MAX_LOCALS" nil 64) ("AM_BC_MAX_ARITY" nil 16) ("AM_ROLLOVER_LIMIT" nil 4294967040)
+      ("AM_MAX_PATCH_OPS" nil 65536)
       ("AM_OK" phase0 0) ("AM_ERR_RELOAD_SEQ" phase0 -29) ("AM_I_MOB_MIN" phase0 -288230376151711744)
       ("AM_I_MOB_MAX" phase0 288230376151711743) ("AM_MAGIC_AMBP" phase0 1346522433) ("AM_MAGIC_AMEV" phase0 1447382337)
       ("AM_MAGIC_AMEF" phase0 1178946881) ("AM_MAGIC_AMMQ" phase0 1364020545) ("AM_MAGIC_AMMR" phase0 1380797761)
@@ -134,6 +186,10 @@
       ("am_pw_bind" nil void (* "AmPw") u32 u8 u32)
       ("am_app_create_with_config" nil (* "AmApp") u32 (*c "AmSlabConfig"))
       ("am_rt_const_str" nil u64 (* "AmExecCtx") u32 (*c u8) u32 (* i32))
+      ("am_engine_view" nil i32 (* "AmApp") (* "AmCodeSlot") u64 (* u64))
+      ("am_engine_render_row" nil i32 (* "AmApp") (* "AmCodeSlot") u64 u32 u32 (* u64))
+      ("am_engine_migrate" nil i32 (* "AmApp") (* "AmCodeSlot") u64 u64 (* u64))
+      ("am_engine_has_render_row" nil bool (*c "AmCodeSlot"))
       ("am_bc_apply_delta" dev i32 (*c u8) size (*c u8) size (* u8) size (* size))
       ("am_reload_auth_init" dev void (* "AmReloadAuth") (*c u8))
       ("am_reload_challenge" dev void (* "AmReloadAuth") (*c u8))

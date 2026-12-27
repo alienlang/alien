@@ -13,7 +13,7 @@
 
 ;; Print CLI usage and return the requested exit code.
 (def- usage ((rc i64)) -> i64 !io
-  (print "Usage: emit_swift.aln <app.aln> --out <PATH> [--app-name NAME] [--profile legacy|wave3|ui-v1] [--policy-mask N] [--mode codegen|eject] [--headless] [--release] [--assets-dir DIR] [--force]")
+  (print "Usage: emit_swift.aln <app.aln> --out <PATH> [--app-name NAME] [--profile legacy|wave3|ui-v1] [--policy-mask N] [--mode codegen|eject] [--headless] [--no-parity-main] [--release] [--assets-dir DIR] [--force]")
   rc)
 
 ;; Publish a standalone Swift source file atomically.
@@ -29,7 +29,7 @@
 
 ;; Generate Swift sources or eject a complete Swift project.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (cli/parse-args (cdr (sys-argv)) (map) nil)))
+  (let ((opts (cli/parse-args (cdr (sys-argv)) (map) nil t)))
     (if (or (null opts) (not (has opts "src")) (not (has opts "--out")))
       (usage 2)
       (let* ((src-path (get opts "src"))
@@ -54,7 +54,7 @@
            (progn (print-err (cat "emit_swift: source not found: " src-path)) 1))
           (t
            (let* ((src-txt (read-file src-path))
-                  (emit-opts (nc/make-swiftemitopts app-name (not headless) headless prof pol))
+                  (emit-opts (nc/make-swiftemitopts app-name (not headless) (and headless (not (has opts "--no-parity-main"))) prof pol))
                   (direct-sw (if (and eject (not headless) release)
                                (dn/aot-compile-swift-direct-eject src-txt emit-opts)
                                nil))

@@ -621,7 +621,7 @@
 ;; Compile and run a standalone Kotlin JVM driver against dep-jar, falling back to -include-runtime when stdlib is absent.
 (def- run-kt-driver ((kotlinc str) (java-bin str) (dep-jar str) (drv-src str) (out-jar str)
                      (main-cls str) (label str)) -> str (!exec !io !fs-ro)
-  (let* ((kt-std (find-kt-stdlib kotlinc))
+  (let* ((kt-std (if (equal kotlinc "") nil (find-kt-stdlib kotlinc)))
          (_ (if (null kt-std)
               (run-ok (list kotlinc "-include-runtime" "-cp" dep-jar drv-src "-d" out-jar) (cat label " compile"))
               (run-ok (list kotlinc "-cp" dep-jar drv-src "-d" out-jar) (cat label " compile"))))
@@ -774,7 +774,19 @@
       ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
       (t "x86-64-linux"))))
 
-;; Core C11 runtime source files for compiling test_native_codegen_oracle.c.
+;; Compile the Pure-Alien oracle once per scratch dir and target, returning its object.
+;; Every oracle link also takes tests/touch/touch_test_abi.c with the engine's own flags,
+;; so the C compiler asserts the ABI table the oracle reads against those headers.
+(def- oracle-obj ((dir str) (tgt str)) -> str (!io !exec !fs-ro)
+  (let ((out (cat dir "/native_codegen_oracle_" tgt ".o")))
+    (if (sh/file-p out)
+      nil
+      (run-ok (list "build/alien" "--target" tgt "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
+                    "--file" "tests/touch/c11/test_native_codegen_oracle.aln" "--out-obj" out)
+              (cat "compile oracle (" tgt ")")))
+    out))
+
+;; Core C11 runtime source files an oracle program links.
 (def- oracle-core-srcs () -> (list str)
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
@@ -1241,10 +1253,11 @@
          (c11-path (cat d "/app.c"))
          (_ (write-file c11-path c11-src))
          (oracle-c11 (cat d "/oracle_c11"))
-         (core-os (core-leaf-objs d (core-host-target)))
+         (core-os (core-leaf-objs work-dir (core-host-target)))
+         (oracle-o (oracle-obj work-dir (core-host-target)))
          (_ (run-ok (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT"
-                                  "tests/touch/test_native_codegen_oracle.c" c11-path)
-                            (append (oracle-core-srcs) (append core-os (list "-o" oracle-c11))))
+                                  oracle-o "tests/touch/touch_test_abi.c" c11-path)
+                            (append (oracle-core-srcs) (append core-os (list "-pthread" "-o" oracle-c11))))
                     (cat label " compile C11 oracle")))
          (atob-c11 (cat d "/c11.atob"))
          (_ (run-ok (list oracle-c11 "--profile" (str profile) "--policy-mask" (str policy)
@@ -1259,12 +1272,15 @@
          (sw-path (cat d "/" app-name ".swift"))
          (_ (write-file sw-path sw-src))
          (sw-bin (cat d "/" app-name "_swift"))
-         (_ (run-ok (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-Onone"
-                          sw-path "-o" sw-bin)
-                    (cat label " swiftc")))
-         (_ (run-ok (list sw-bin "--self-test") (cat label " swift --self-test")))
          (atob-sw (cat d "/swift.atob"))
-         (_ (run-ok (list sw-bin atsc-path atob-sw) (cat label " swift run")))
+         (_ (if (equal swiftc "")
+              ""
+              (progn
+                (run-ok (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-Onone"
+                              sw-path "-o" sw-bin)
+                        (cat label " swiftc"))
+                (run-ok (list sw-bin "--self-test") (cat label " swift --self-test"))
+                (run-ok (list sw-bin atsc-path atob-sw) (cat label " swift run")))))
          ;; 4. Kotlin JVM headless
          (pkg (cat "com.parity." (string-downcase app-name)))
          (kt-opts (nc/make-kotlinemitopts app-name pkg nil t profile policy))
@@ -1274,16 +1290,19 @@
                      ((kt/KotlinErr c m) (error (cat label ": Kotlin emit failed " (str c) ": " m)))))
          (kt-paths (write-kt-files (cat d "/kt") kt-files nil))
          (kt-jar (cat d "/" app-name ".jar"))
-         (kt-std (find-kt-stdlib kotlinc))
+         (kt-std (if (equal kotlinc "") nil (find-kt-stdlib kotlinc)))
          (kt-main (cat pkg "." app-name "ParityMainKt"))
-         (_ (if (null kt-std)
-              (run-ok (append (list kotlinc "-include-runtime" "-d" kt-jar) kt-paths) (cat label " kotlinc"))
-              (run-ok (append (list kotlinc "-d" kt-jar) kt-paths) (cat label " kotlinc"))))
-         (_ (check-kotlin-bytecode jar-bin kt-jar (cat d "/kt_cls") label))
          (kt-cp (if (null kt-std) kt-jar (cat kt-jar ":" kt-std)))
-         (_ (run-ok (list java-bin "-cp" kt-cp kt-main "--self-test") (cat label " kotlin --self-test")))
          (atob-kt (cat d "/kotlin.atob"))
-         (_ (run-ok (list java-bin "-cp" kt-cp kt-main atsc-path atob-kt) (cat label " kotlin run")))
+         (_ (if (or (equal kotlinc "") (equal java-bin "") (equal jar-bin ""))
+              ""
+              (progn
+                (if (null kt-std)
+                  (run-ok (append (list kotlinc "-include-runtime" "-d" kt-jar) kt-paths) (cat label " kotlinc"))
+                  (run-ok (append (list kotlinc "-d" kt-jar) kt-paths) (cat label " kotlinc")))
+                (check-kotlin-bytecode jar-bin kt-jar (cat d "/kt_cls") label)
+                (run-ok (list java-bin "-cp" kt-cp kt-main "--self-test") (cat label " kotlin --self-test"))
+                (run-ok (list java-bin "-cp" kt-cp kt-main atsc-path atob-kt) (cat label " kotlin run")))))
          ;; 5. ARM64 AOT (wired when native aarch64 host or qemu-aarch64 + cross-gcc available)
          (p-arm64
            (if (null arm64-runner)
@@ -1300,10 +1319,12 @@
                     (cc-flags (if (equal qbin "")
                                 (list acc "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT")
                                 (list acc "-static" "-std=c11" "-O2" "-Iext/touch/core" "-DAM_ORACLE_MODE_AOT")))
-                    (core-a64 (core-leaf-objs d "aarch64-linux"))
+                    (core-a64 (core-leaf-objs work-dir "aarch64-linux"))
+                    (oracle-a64-o (oracle-obj work-dir "aarch64-linux"))
                     (_ (run-ok (append cc-flags
-                                       (append (list "tests/touch/test_native_codegen_oracle.c" a-path)
-                                               (append (oracle-core-srcs) (append core-a64 (list "-o" oracle-a64)))))
+                                       (append (list oracle-a64-o "tests/touch/touch_test_abi.c" a-path)
+                                               (append (oracle-core-srcs)
+                                                       (append core-a64 (list "-pthread" "-o" oracle-a64)))))
                                (cat label " link ARM64 oracle")))
                     (atob-a64 (cat d "/arm64.atob"))
                     (run-argv (if (equal qbin "")
@@ -1317,13 +1338,16 @@
          (want-turns (rd-u32 script 4))
          (p-ambc (extract-atob-payload (read-file atob-ambc) 1 want-turns (cat label "/AMBC")))
          (p-c11 (extract-atob-payload (read-file atob-c11) 2 want-turns (cat label "/C11")))
-         (p-sw (extract-atob-payload (read-file atob-sw) 4 want-turns (cat label "/Swift")))
-         (p-kt (extract-atob-payload (read-file atob-kt) 5 want-turns (cat label "/Kotlin"))))
+         (p-sw (if (equal swiftc "") nil
+                   (extract-atob-payload (read-file atob-sw) 4 want-turns (cat label "/Swift"))))
+         (p-kt (if (or (equal kotlinc "") (equal java-bin "") (equal jar-bin "")) nil
+                   (extract-atob-payload (read-file atob-kt) 5 want-turns (cat label "/Kotlin")))))
     (assert-atob-eq label "AMBC" p-ambc "C11" p-c11)
-    (assert-atob-eq label "C11" p-c11 "Swift" p-sw)
-    (assert-atob-eq label "C11" p-c11 "Kotlin" p-kt)
+    (if (not (null p-sw)) (assert-atob-eq label "C11" p-c11 "Swift" p-sw) t)
+    (if (not (null p-kt)) (assert-atob-eq label "C11" p-c11 "Kotlin" p-kt) t)
     (if (not (null p-arm64)) (assert-atob-eq label "C11" p-c11 "ARM64" p-arm64) t)
-    (print (cat "[PASS] " (if (null p-arm64) "4" "5") "-engine ATOB v2 byte-exact parity [" label "] ("
+    (print (cat "[PASS] " (str (+ 2 (if (null p-sw) 0 1) (if (null p-kt) 0 1) (if (null p-arm64) 0 1)))
+                "-engine ATOB v2 byte-exact parity [" label "] ("
                 (str (len p-c11)) " B canonical payload)"))
     0))
 
@@ -5178,7 +5202,7 @@
 
 ;; Run core 4/5-engine parity checks (w1..w5, alienpic, edge_traps, screen_quar, audit_regress, lazy_flex).
 (def- run-parity-core-suite ((ctx ParityCtx)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((_ (check-jdk21-version (ParityCtx-java-bin ctx)))
+  (let* ((_ (if (or (equal (ParityCtx-java-bin ctx) "") (equal (ParityCtx-kotlinc ctx) "") (equal (ParityCtx-jar-bin ctx) "")) t (check-jdk21-version (ParityCtx-java-bin ctx))))
          (mount-only (atsc-script (list (atsc-step (std-mount-amev) nil))))
          ;; W3 lazy10k: root lazy-list has wireId=1, listId=42, scroll handlerId=10, initial scrollGen=0!
          (w3-script (atsc-script
@@ -5364,20 +5388,24 @@
           (:status "edge_atsc_cap_unk"
             (0 0 "edge_atsc_cap_unk mount+65row")
             (1 -1 "edge_atsc_cap_unk unknown op=99")))))
-    (check-multi-unit work-dir swiftc kotlinc)
-    (check-kotlin-wide-struct work-dir kotlinc java-bin)
-    (check-hostile-codegen-hardening work-dir swiftc kotlinc java-bin)
-    (check-audit-stress work-dir swiftc kotlinc java-bin)
-    (check-ui-store-regressions work-dir swiftc kotlinc java-bin jar-bin)
-    (check-dead-runtime-shaking work-dir swiftc kotlinc java-bin)
-    (check-punct-model-codegen work-dir swiftc kotlinc java-bin)
-    (check-kt-model-collision-codegen work-dir swiftc kotlinc java-bin)
-    (check-sw-linear-wire-reconcile work-dir swiftc)
-    (check-sw-noop-rows-boundary work-dir swiftc)
-    (check-kt-linear-wire-reconcile work-dir kotlinc java-bin)
-    (check-kt-noop-holder-lifecycle work-dir kotlinc java-bin)
-    (check-kt-full-holder-lifecycle work-dir kotlinc java-bin)
-    (check-sw-profile0-vp-dedup work-dir swiftc)
+    (if (or (equal swiftc "") (equal kotlinc "") (equal java-bin "") (equal jar-bin ""))
+      (print "[SKIP] Swift/Kotlin codegen stress checks: swiftc/kotlinc/jdk21 not all available")
+      (progn
+      (check-multi-unit work-dir swiftc kotlinc)
+      (check-kotlin-wide-struct work-dir kotlinc java-bin)
+      (check-hostile-codegen-hardening work-dir swiftc kotlinc java-bin)
+      (check-audit-stress work-dir swiftc kotlinc java-bin)
+      (check-ui-store-regressions work-dir swiftc kotlinc java-bin jar-bin)
+      (check-dead-runtime-shaking work-dir swiftc kotlinc java-bin)
+      (check-punct-model-codegen work-dir swiftc kotlinc java-bin)
+      (check-kt-model-collision-codegen work-dir swiftc kotlinc java-bin)
+      (check-sw-linear-wire-reconcile work-dir swiftc)
+      (check-sw-noop-rows-boundary work-dir swiftc)
+      (check-kt-linear-wire-reconcile work-dir kotlinc java-bin)
+      (check-kt-noop-holder-lifecycle work-dir kotlinc java-bin)
+      (check-kt-full-holder-lifecycle work-dir kotlinc java-bin)
+      (check-sw-profile0-vp-dedup work-dir swiftc)
+        0))
     0))
 
 ;; Build N i59 fields f0..f{n-1} for wide-struct codegen testing.
@@ -6104,10 +6132,11 @@
              (_ (sh/mkdir-p work-dir))
              (oracle-ambc (cat work-dir "/oracle_ambc"))
              (core-os (core-leaf-objs work-dir (core-host-target)))
+             (oracle-o (oracle-obj work-dir (core-host-target)))
              (_ (run-ok (append (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                       "-Iext/touch/core" "-DAM_ORACLE_MODE_AMBC"
-                                      "tests/touch/test_native_codegen_oracle.c")
-                                (append (oracle-core-srcs) (append core-os (list "-o" oracle-ambc))))
+                                      oracle-o "tests/touch/touch_test_abi.c")
+                                (append (oracle-core-srcs) (append core-os (list "-pthread" "-o" oracle-ambc))))
                         "compile AMBC oracle"))
              (_ (check-constants oracle-ambc))
              (_ (check-admission-gates))
@@ -6130,14 +6159,15 @@
         (if (null arm64-runner)
           (print "[SKIP] 5th engine (ARM64 AOT): Linux aarch64 host or working static (aarch64-linux-gnu-gcc + qemu-aarch64) not available")
           (print (cat "[INFO] 5th engine (ARM64 AOT) enabled via " (car arm64-runner))))
-        (if (or (null swiftc) (null kotlinc) (null java-bin) (null jar-bin))
-          (progn
-            (if own-dir (sh/rm-rf base-dir) nil)
-            (print "[SKIP] native codegen 4/5-engine parity: swiftc/kotlinc/jdk21 not all available")
-            0)
-          (let ((ctx (make-ParityCtx work-dir oracle-ambc swiftc kotlinc java-bin jar-bin arm64-runner)))
-            (run-parity-core-suite ctx)
-            (run-parity-ext-suite ctx)
-            (if own-dir (sh/rm-rf base-dir) nil)
-            (print "[PASS] test_native_codegen_parity: ALL GATES PASSED")
-            0))))))
+        ;; A missing mobile toolchain skips its own leg below. Bytecode against
+        ;; C11 needs only a C compiler, so it runs on every host that has one.
+        (if (null swiftc) (print "[SKIP] Swift parity leg: swiftc not found") nil)
+        (if (or (null kotlinc) (null java-bin) (null jar-bin))
+          (print "[SKIP] Kotlin parity leg: kotlinc/jdk21 not all available") nil)
+        (let ((ctx (make-ParityCtx work-dir oracle-ambc (or swiftc "") (or kotlinc "")
+                                   (or java-bin "") (or jar-bin "") arm64-runner)))
+          (run-parity-core-suite ctx)
+          (run-parity-ext-suite ctx)
+          (if own-dir (sh/rm-rf base-dir) nil)
+          (print "[PASS] test_native_codegen_parity: ALL GATES PASSED")
+          0)))))
