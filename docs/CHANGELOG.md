@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The compiler no longer crashes with `Expected integer` when a BigInt shift count or raw f32 constant reaches
+  the x86-64 scaled-offset fold, the `-O2` equality bitmask fold, the Wasm32 leaf multiply fold, or the AArch64
+  f32 quieting scan. Each scan now checks the fixnum range first and declines its optimization, or leaves the
+  constant unknown, so ordinary immediates keep the code they had before.
+
 - **Apple `ld-prime` works with `--opt-notes` again ([#57](https://github.com/alienlang/alien/issues/57)):**
   The probe validates the linker's `-Xlinker -v` banner and exit-1 no-objects message, because `ld-prime`
   prints an Apple banner before exiting 1 with `ld: no object files specified` when it gets no inputs.

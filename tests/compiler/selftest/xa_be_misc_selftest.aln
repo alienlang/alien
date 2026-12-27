@@ -3841,3 +3841,50 @@
     ((null ms) t)
     ((null (xa-fev-build-env (list (car ms)) nil (list (car ms)))) (xa-fev-st-all-rej-p (cdr ms)))
     (t nil)))
+
+;; One `s = l.shl x (i k)` instruction for the BigInt immediate selftest.
+(def- xa-bigint-imm-shl (k)
+  (xa-air-mk-inst (list (list "s" "i64")) "l.shl" (list (list 'var "x") (list 'imm-i k)) nil nil nil))
+
+;; Ops left by the Wasm32 multiply fold for `(l.add (l.shl x (i k)) x)`, in order.
+(def- xa-bigint-imm-wasm-ops (k)
+  (let* ((add (xa-air-mk-inst (list (list "r" "i64")) "l.add" (list (list 'var "s") (list 'var "x")) nil nil nil))
+         (out (xa-be-wasm-fold-mul2k1-insts (vec (xa-bigint-imm-shl k) add) 0 2 (map) (put (map) "s" 1) nil)))
+    (list (str (xa-air-inst-op (nth 0 out))) (str (xa-air-inst-op (nth 1 out))))))
+
+;; The `i32m` map left by the AArch64 quieting scan for `l.trunc (i k)` plus its `l.bitcast`.
+(def- xa-bigint-imm-a64-i32m (k)
+  (let* ((tr (xa-air-mk-inst (list (list "t" "i32")) "l.trunc"
+               (list (list 'imm-type "i32") (list 'imm-i k)) nil nil nil))
+         (bc (xa-air-mk-inst (list (list "f" "f32")) "l.bitcast"
+               (list (list 'imm-type "f32") (list 'var "t")) nil nil nil))
+         (r (xa-be-a64-fq-scan-insts (vec tr bc) 0 2 nil (map) (map) (map) (map))))
+    (nth 3 r)))
+
+; Arguments of a direct `l.bitcast (type f32) (i k)`.
+(def- xa-bigint-imm-bc-args (k) (list (list 'imm-type "f32") (list 'imm-i k)))
+
+;; CLI self-test (`--call xa-bigint-imm-selftest-cli`) covering backend scans that source
+;; programs cannot always reach: a BigInt shift or f32 constant must decline the fold or
+;; stay unknown, while the ordinary in-range immediate keeps the old answer.
+(def xa-bigint-imm-selftest-cli () !io
+  (let* ((big 4611686018427387908)
+         (neg -4611686018427387908)
+         (vt (put (map) "x" (list "x" "i64" nil)))
+         (ok (and (null (xa-be-x64-vsf-shl-cand (xa-bigint-imm-shl big) vt))
+                  (null (xa-be-x64-vsf-shl-cand (xa-bigint-imm-shl neg) vt))
+                  (equal (xa-be-x64-vsf-shl-cand (xa-bigint-imm-shl 2) vt) (cons "s" (cons "x" 2)))
+                  (null (xa-air-opt-af-scrut-m8-p "s" (put (map) "s" (xa-bigint-imm-shl big)) (map)))
+                  (null (xa-air-opt-af-scrut-m8-p "s" (put (map) "s" (xa-bigint-imm-shl neg)) (map)))
+                  (xa-air-opt-af-scrut-m8-p "s" (put (map) "s" (xa-bigint-imm-shl 4)) (map))
+                  (equal (xa-bigint-imm-wasm-ops big) (list "l.shl" "l.add"))
+                  (equal (xa-bigint-imm-wasm-ops neg) (list "l.shl" "l.add"))
+                  (equal (xa-bigint-imm-wasm-ops 4) (list "l.shl" "l.mul"))
+                  (fx= (xa-be-a64-fq-sf32-const-bits "l.bitcast" (xa-bigint-imm-bc-args 4611686019492741120) (map)) -1)
+                  (fx= (xa-be-a64-fq-sf32-const-bits "l.bitcast" (xa-bigint-imm-bc-args -4611686019492741120) (map)) -1)
+                  (fx= (xa-be-a64-fq-sf32-const-bits "l.bitcast" (xa-bigint-imm-bc-args 1065353216) (map)) 1065353216)
+                  (not (has (xa-bigint-imm-a64-i32m 4611686019492741120) "t"))
+                  (not (has (xa-bigint-imm-a64-i32m -4611686019492741120) "t"))
+                  (fx= (get (xa-bigint-imm-a64-i32m 1065353216) "t") 1065353216))))
+    (print (if ok "[PASS] xa-bigint-imm-selftest-cli" "[FAIL] xa-bigint-imm-selftest-cli"))
+    (if ok 0 1)))

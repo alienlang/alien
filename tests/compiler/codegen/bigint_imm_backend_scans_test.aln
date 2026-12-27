@@ -1,0 +1,86 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
+;;; BigInt integer immediates across the optimizer and all three backends.
+;;;
+;;; The shared regression fixture used to crash the compiler with
+;;; `Expected integer`: its shifted scrutinee reached a fixnum comparison in
+;;; the -O2 equality bitmask fold, its vector loop reached one in the x86-64
+;;; scaled-offset fold, and its raw f32 constants reached `fxand` in the
+;;; AArch64 quieting scan. This suite runs that fixture at -O1, -O2, and -Os
+;;; on x86-64, AArch64, and Wasm32, then calls the four guarded helpers
+;;; directly. The direct checks matter because source programs cannot
+;;; currently push a BigInt shift through the Wasm32 leaf untagger, nor a
+;;; BigInt constant into a direct f32 bitcast.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; The one fixture whose exact result every target and level must reproduce.
+(def- fixture () -> str "tests/regress/codegen/air_optimizer/air_opt_bigint_imm_backend_scans.aln")
+
+;; Report a child by exit code and, when given, by its exact trimmed stdout.
+(def- report ((tag str) (r vec) (want any)) -> i64 !io
+  (if (and (fx= (at r 0) 0) (or (null want) (equal want (s/trim (at r 1)))))
+    (progn (print (cat "[PASS] " tag)) 0)
+    (progn (print (cat "[FAIL] " tag ": rc=" (str (at r 0)) " " (at r 1) (at r 2))) 1)))
+
+;; Compile one native build and run it, keeping a compile failure distinct.
+(def- native ((alien str) (src str) (out str) (flags (list str)) (launcher (list str))
+              (want str) (tag str)) -> i64 (!exec !io)
+  (let ((n (report (cat tag " compile")
+             (sh/exec-cmd (append (list alien "--file" src "--out-elf" out) flags) "") nil)))
+    (if (fx= n 0) (report tag (sh/exec-cmd (append launcher (list out)) "") want) n)))
+
+;; Run one native target at every level, or say plainly why it was skipped.
+(def- native-levels ((alien str) (src str) (wd str) (nm str) (target (list str))
+                     (launcher (list str)) (want str) (opts (list str))) -> i64 (!exec !io)
+  (if (null opts)
+    0
+    (fx+ (native alien src (cat wd "/" nm (car opts)) (append target (list (car opts) "--verify-ir"))
+           launcher want (cat nm " " (car opts)))
+         (native-levels alien src wd nm target launcher want (cdr opts)))))
+
+;; Compile one Wasm32 level and execute it under Node WASI when Node exists.
+(def- wasm-one ((alien str) (src str) (wd str) (node any) (want str) (opt str)) -> i64 (!exec !io)
+  (let* ((out (cat wd "/wasm" opt ".wasm"))
+         (js "const fs=require('fs'),{WASI}=require('wasi');(async()=>{const b=fs.readFileSync(process.argv[1]);if(!WebAssembly.validate(b))process.exit(2);const w=new WASI({version:'preview1',args:['m']});const m=await WebAssembly.compile(b);const inst=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:w.wasiImport});w.start(inst);})();")
+         (n (report (cat "wasm32 " opt " compile")
+              (sh/exec-cmd (list alien "--file" src "--target" "wasm32-wasi" opt "--verify-ir" "--out-obj" out) "") nil)))
+    (cond
+      ((not (fx= n 0)) n)
+      ((null node) (progn (print (cat "[SKIP] wasm32 " opt " execution: node not found")) 0))
+      (t (report (cat "wasm32 " opt) (sh/exec-cmd (list node "-e" js out) "") want)))))
+
+;; Run Wasm32 at every level.
+(def- wasm-levels ((alien str) (src str) (wd str) (node any) (want str) (opts (list str))) -> i64 (!exec !io)
+  (if (null opts)
+    0
+    (fx+ (wasm-one alien src wd node want (car opts)) (wasm-levels alien src wd node want (cdr opts)))))
+
+;; Build the runnable copy, then check eval, the matrix, and the direct helpers.
+(def- run ((wd str) (alien str) (eval str)) -> i64 (!io !exec !fs)
+  (let* ((src (cat wd "/big.aln"))
+         (want (s/trim (read-file (cat (sub (fixture) 0 (fx- (len (fixture)) 4)) ".expected"))))
+         (qemu (sh/find-qemu-aarch64))
+         (node (sh/which "node"))
+         (opts (list "-O1" "-O2" "-Os")))
+    (write-file src (cat (read-file (fixture))
+                      "\n(def xa-cli-main () -> i64 !io (print (format-sexp (main))) 0)\n"))
+    (+ (report "source evaluator" (sh/exec-cmd (list eval "--eval-file" (fixture) "--call" "main") "") want)
+       (native-levels alien src wd "x86-64" nil nil want opts)
+       (if qemu
+         (native-levels alien src wd "aarch64" (list "--target" "aarch64-linux") (list qemu) want opts)
+         (progn (print "[SKIP] aarch64 levels: qemu-aarch64 not found") 0))
+       (wasm-levels alien src wd node want opts)
+       (report "direct BigInt immediate helper selftest"
+         (sh/exec-cmd (list (tk/resolve-selftest-compiler) "--call" "xa-bigint-imm-selftest-cli") "")
+         "[PASS] xa-bigint-imm-selftest-cli\n0"))))
+
+;; Require the repository tools and isolate every build in a fresh directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !try)
+  (let ((alien (sh/which "alien")) (eval (sh/which "alien-eval")))
+    (if (and alien eval)
+      (let ((fails (sh/with-temp-dir "bigint-imm" (lambda ((wd str)) (run wd alien eval)))))
+        (print (cat "=== bigint_imm_backend_scans_test: " (if (fx= fails 0) "PASS" "FAIL") " ==="))
+        (if (fx= fails 0) 0 1))
+      (progn (print "[FAIL] bigint immediate test requires alien and alien-eval") 1))))
