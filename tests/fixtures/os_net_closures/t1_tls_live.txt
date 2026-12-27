@@ -57,6 +57,7 @@ os.net_url
 os.sys
 pem
 result
+secret_slots
 str
 uri
 x509

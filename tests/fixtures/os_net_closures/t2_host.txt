@@ -89,6 +89,7 @@ pem
 quic_checked
 result
 result_io
+secret_slots
 str
 tls13_checked
 uri

@@ -60,6 +60,7 @@ os.sys
 os.time
 pem
 result
+secret_slots
 str
 uri
 x509

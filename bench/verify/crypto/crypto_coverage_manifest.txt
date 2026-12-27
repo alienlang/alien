@@ -422,6 +422,7 @@ export-group|lib/acr_tls_msg.aln|out-of-scope-non-extracted|tests/crypto/run_ver
 export-group|lib/acr_tls_pqc.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_pqc_openssl.aln|tls-pqc-keyshare-runtime-outside-pref-policy-slice|tls-record-seal,tls-record-open,tls-next-traffic,tls-mldsa-level,tls-mldsa-scheme-kind
 export-group|lib/acr_tls_pqc.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_pqc_openssl.aln|tls-pqc-keyshare-runtime-outside-pref-policy-slice|tls-mldsa-sign,tls-mldsa-verify,tls-pqc-self-check,tls-slot-alg,tls-slot-klen-tag
 export-group|lib/acr_tls_pqc.aln|out-of-scope-non-extracted|tests/crypto/openssl_diff/diff_pqc_openssl.aln|tls-pqc-keyshare-runtime-outside-pref-policy-slice|tls-slot-from-key,tls-slot-seal,tls-slot-open,tls-slot-next-traffic,tls-slot-wipe-all!
+export-group|lib/acr_tls_pqc.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|tls-pqc-keyshare-runtime-outside-pref-policy-slice|tls-app-slots
 export-group|lib/acr_tls_sansio_core.aln|probed|sansio-record-len-ok-p|wave-a-live-semantic-mutant|sansio-record-len-ok-p
 export-group|lib/acr_tls_sansio_core.aln|probed|sansio-cs-aes128-gcm|wave-i-live-semantic-mutant|SANSIO-CS-AES128-GCM
 export-group|lib/acr_tls_sansio_core.aln|probed|sansio-cs-aes256-gcm|wave-i-live-semantic-mutant|SANSIO-CS-AES256-GCM

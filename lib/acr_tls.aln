@@ -922,11 +922,10 @@
   ;; Live traffic keys (c-key, s-key) are cleared to "" on TLSConnection so zero GC copies of active AEAD keys persist.
   (def- tls-app-connection ((fd i64) (ak (map sym str)) (client bool) (cipher i64) (alpn str) (peer str)
                             (resumed bool) (res-secret str) (rbuf str) (roff i64)) -> TLSConnection
-    (let ((cks (tls-slot-from-key (get ak 'c-key))) (sks (tls-slot-from-key (get ak 's-key)))
-          (css (secret-slot-from-bytes (get ak 'c-ap))) (sss (secret-slot-from-bytes (get ak 's-ap))))
+    (let ((s (tls-app-slots (get ak 'c-key) (get ak 's-key) (get ak 'c-ap) (get ak 's-ap))))
       (make-tlsconnection fd client "" (get ak 'c-iv) "" (get ak 's-iv) (tls-seq-zero) (tls-seq-zero)
         (get ak 'c-ap) (get ak 's-ap)
-        (make-tlsconnmeta nil cipher alpn peer rbuf roff 0 0 resumed res-secret "" "" 0 0 cks sks css sss nil))))
+        (make-tlsconnmeta nil cipher alpn peer rbuf roff 0 0 resumed res-secret "" "" 0 0 (at s 0) (at s 1) (at s 2) (at s 3) nil))))
 
   ;; Send the client's second flight, then install application keys derived from the transcript through
   ;; server Finished (tr) and resumption_master_secret through client Finished.
@@ -1257,13 +1256,14 @@
 
   ;; RFC 8446 7.2: replace one direction's traffic secret with its "traffic upd" successor under the suite hash,
   ;; restart its sequence at zero, and record whether this side now owes the peer a KeyUpdate.
-  ;; When live SecretSlots are installed, derives next secret/key/IV SecretSlot -> SecretSlot and wipes old slots.
+  ;; Live SecretSlots are replaced slot to slot. If that raises, c is wiped: its epoch is spent, so nobody can close it.
   (def- tls-rotate ((c TLSConnection) (client-dir bool) (owed bool)) -> TLSConnection
     (let* ((m (tlsconnection-meta c))
            (ks (if client-dir (tlsconnmeta-c-key-slot m) (tlsconnmeta-s-key-slot m)))
            (ss (if client-dir (tlsconnmeta-c-sec-slot m) (tlsconnmeta-s-sec-slot m))))
       (if (fx> ss 0)
-        (let* ((nx (tls-slot-next-traffic (tlsconnmeta-cipher m) ss ks))
+        (let* ((nx (unwind-protect (tls-slot-next-traffic (tlsconnmeta-cipher m) ss ks)
+                     (if (secret-slot-live-p ss) (tls-wipe-conn-slots! c) nil)))
                (m1 (tlsconnmeta-with-update-owed m owed))
                (m2 (if client-dir
                      (tlsconnmeta-with-c-sec-slot (tlsconnmeta-with-c-key-slot m1 (at nx 1)) (at nx 0))
