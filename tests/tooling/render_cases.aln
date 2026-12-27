@@ -3,7 +3,7 @@
 ;;; kotlin, go, cpp and erlang output. `<<HH>>` is the raw byte 0xHH and `<<pN>>` is N letters
 ;;; p. After an intended renderer change, print fresh markers with
 ;;; `build/alien-run --lib-dir lib tests/tooling/tools_golden_test.aln --regen`.
-;;; @case exprs render 85ce95a78327 23719d0c574d ca4672d7b482 2a447dbadb86 799e75d71355
+;;; @case exprs render 85ce95a78327 23719d0c574d ca4672d7b482 fae17f4ecacb 799e75d71355
 (import base64 :as b64 :only (encode decode))
 (import hashing)
 (import (bad))
@@ -188,7 +188,7 @@
 (def _ () 1)
 (def dup-name (a-b a_b aB) (list a-b a_b aB))
 (def 9lives (x) x)
-;;; @case stmts render 9f463a3258c1 b014dd39af37 ef1e4bebf9ce 8674307996b6 cb5d0d58d29f
+;;; @case stmts render 9f463a3258c1 b014dd39af37 ef1e4bebf9ce b387278b07cf cb5d0d58d29f
 (data Color Red Green (Rgb (r i64) (g i64) (b i64)))
 (data (Opt a) (Som (v a)) Non)
 (struct Seg (lo i64) (hi i64))
@@ -472,7 +472,7 @@ bare-symbol
 ;; Extern C.
 (extern-c "c_add" c-add (i64 i64) i64)
 (export-c "my_fn" noargs)
-;;; @case more render 195ddfe4e0f8 82bb30cf355f 45775125bb2d 2cb476859a73 bb37d57b49d7
+;;; @case more render 195ddfe4e0f8 82bb30cf355f 45775125bb2d 97f689d8949f bb37d57b49d7
 (extern-c c-add "c_add" ((a i64)) -> i64)
 (export-c "al_add" c-add ((a i64)) -> i64)
 (struct Q4 (a i64) (b i64) (c i64) (d i64))
@@ -759,7 +759,7 @@ bare-symbol
 (def slash2 (x) (list |mo/| |mo.sub/| |mo//x| |/| |fx/|))
 (def nils (x) (progn NIL 1))
 (def stray (x) (list 1e999 -1e999 1.0e308))
-;;; @case more2 render a9c06fd228e7 df8417814e07 48e48256dcf9 897107f4c806 5a711c181756
+;;; @case more2 render a9c06fd228e7 df8417814e07 48e48256dcf9 9473016acec3 5a711c181756
 (data E3 (Na (f any)) Nb)
 (struct SI (n i64) (s str) (b (? bool)))
 (struct class (val any) (return i64))
@@ -850,7 +850,7 @@ bare-symbol
 (def oi-ret (x) -> i64 (oi x))
 (def or-ml (x) (or (cond (x 1)) x))
 (def or-ml2 (x) (list (or (let ((a 1)) a) x) (or x (let ((a 1)) a))))
-;;; @case guards render 526b847d21cb 9f274c8b023e 6796ee65a058 054649f57cf3 f60ba4a878fa
+;;; @case guards render 526b847d21cb 9f274c8b023e 6796ee65a058 d8b2072652ef f60ba4a878fa
 (data Col Red (Rgb (r i64) (g i64)))
 (def slow (x) (> x 1))
 (def g1 (x) (match x ((cons a b) :when (slow a) a) ((list z) :when (slow z) (let ((q z)) q))
@@ -870,7 +870,7 @@ bare-symbol
 (def g10 (__msg xar_msg) (recv-match (y y) ((:after 1) 2)))
 (def g11 (x) (list (match x ((cons a b) :when (slow a) (match b (c :when (slow c) c) (_ 1))))
                    (recv-match (1 2) ((:after 1) 2)) (recv-match (y y))))
-;;; @case dyn render 600b5c696ffe f7d201bee298 d05677b612a1 2d8fcace9a8e 9858fabcfaa4
+;;; @case dyn render 600b5c696ffe f7d201bee298 d05677b612a1 f5d10f71948a 9858fabcfaa4
 (struct Fixed (val i64))
 (struct Bias (bias i64))
 (struct Boxed (n i64))
