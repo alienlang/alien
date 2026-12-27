@@ -1053,7 +1053,7 @@
          (tr (xa-try (lambda () -> i64
                        (let* ((ck-o (build-and-audit-leaf!
                                       tmp "ext/ml/kernels/rt_cuda_kernels_leaves.aln"
-                                      "xa-ck-layout-src,xa-ck-util-src,xa-ck-str-src,xa-ck-hwcaps-src,xa-ck-ldcache-src,xa-ck-ptx-src,xa-ck-hash-src,xa-ck-ht-src,xa-ck-smem-src,xa-ck-launch-src,xa-ck-half-src,xa-ck-strided-src,xa-ck-vec-src"
+                                      "xa-ck-layout-src,xa-ck-util-src,xa-ck-str-src,xa-ck-hwcaps-src,xa-ck-ldcache-src,xa-ck-ptx-src,xa-ck-hash-src,xa-ck-ht-src,xa-ck-smem-src,xa-ck-launch-src,xa-ck-errtext-src,xa-ck-launch-err-src,xa-ck-half-src,xa-ck-strided-src,xa-ck-strided-err-src,xa-ck-vec-src"
                                       "rt_cuda_kernels_leaves.o"))
                               (xf-o (build-and-audit-leaf!
                                       tmp "ext/ml/kernels/rt_cuda_xform_leaves.aln"

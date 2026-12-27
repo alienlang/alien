@@ -1735,7 +1735,7 @@
                                           (list (list "r" "u8" wq) (list "r" "bf16" sc) (list "w" "bf16" yo)
                                                 (list "s" "i32" 16) (list "s" "i32" 16)))))
         (free-list! sess (list wq sc yo)) (rt/rt-stop sess)
-        (if (and (eq (car r) 'err) (fx>= (s/index-of (str (cdr r)) "ERR_INVALID kernel_launch validation failed") 0))
+        (if (and (eq (car r) 'err) (fx>= (s/index-of (str (cdr r)) "ERR_INVALID invalid grid/block dimensions") 0))
           (progn (print (cat "WB_HOST_TRAP_OK [" tcase "]: " (str (cdr r)) "\n")) 0)
           (error (cat "Expected anchored host CTA rejection, got: " (str r)))))
       (let* ((r0

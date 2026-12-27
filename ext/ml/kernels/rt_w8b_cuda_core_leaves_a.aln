@@ -1288,17 +1288,19 @@
     ;; io (64 B):
     ;;   op 0/1: [0]=rank, [8]=in_off, [16]=out_off, [24]=out_numel(op0), [32]=st_is_cuda, [40]=has_a, [48]=has_b.
     ;;   op 2:   [0]=kind(0..5), [8]=mode, [16]=swap, [24]=rows, [32]=cols, [40]=flags(b0=st_cuda,b1=has_a,b2=has_b,b3=has_op).
-    ;; Returns 0 ok, -1 invalid args.
+    ;; Returns 0 ok, -1 invalid args, or -2 for a half-copy slot that is not a bf16/f16 CUDA slot.
     (def w8b_ck_strided_vec_prep ((op i64) (slot_a (slice u8)) (slot_b (slice u8))
                                   (dims_in (slice u8)) (plan_out (slice u8 mut)) (io (slice u8))) -> i64
       (if (< (len io) 64) (return -1))
       (if (or (= op 0) (= op 1))
         (let ((rk i64 (load-u64 io 0)) (has_a i64 (load-u64 io 40)) (has_b i64 (load-u64 io 48)))
+          (if (and (= op 0) (or (= has_a 0) (< (len slot_a) 224))) (return -2))
           (if (or (< (len plan_out) 440) (= has_a 0) (< (len slot_a) 224) (< rk 1) (> rk 8) (< (len dims_in) (* rk 24)))
-            (return -1))
+            (return (if (and (= op 0) (or (= (at slot_a 48) 0)
+                                          (and (!= (load-u32 slot_a 20) 8) (!= (load-u32 slot_a 20) 7)))) -2 -1)))
           (let ((sa_cu i64 (at slot_a 48)) (sa_dt i64 (load-u32 slot_a 20)))
             (if (= op 0)
-              (if (or (= sa_cu 0) (and (!= sa_dt 8) (!= sa_dt 7))) (return -1))
+              (if (or (= sa_cu 0) (and (!= sa_dt 8) (!= sa_dt 7))) (return -2))
               (progn
                 (if (or (= (load-u64 io 32) 0) (= has_b 0) (< (len slot_b) 224)) (return -1))
                 (let ((sb_cu i64 (at slot_b 48)) (sb_dt i64 (load-u32 slot_b 20))

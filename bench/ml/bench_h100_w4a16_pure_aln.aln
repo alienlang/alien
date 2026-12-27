@@ -1426,7 +1426,7 @@
                                                  (list "s" "i32" 1) (list "s" "i32" 32)))))
          (m! "fr" (rt/rt-free sess g)) (m! "fr" (rt/rt-free sess o)) (rt/rt-stop sess)
          (if (and (eq (car r) 'err)
-                  (fx>= (s/index-of (str (cdr r)) "ERR_INVALID kernel_launch validation failed") 0))
+                  (fx>= (s/index-of (str (cdr r)) "ERR_INVALID invalid grid/block dimensions") 0))
            (progn (print (cat "HOST_CTA_REJECTED_OK: " (cdr r))) t)
            (error (cat "Expected anchored host CTA-shape rejection, got: " (str r))))))
       ((or (equal tcase "dev_cta") (equal tcase "ptr_wrap"))

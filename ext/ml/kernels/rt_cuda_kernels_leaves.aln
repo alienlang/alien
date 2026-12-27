@@ -1251,6 +1251,208 @@
                     (field-put! CkLaunchPlan max_t req 0 max_t)
                     (return 0)))))))))))
 
+
+;; Bounded error-text appenders and launch refusal codes.
+(def xa-ck-errtext-src ()
+  '(
+    ;; Appends the first n little-endian bytes of w at pos, always leaving room for a NUL.
+    (def- ck_append ((out (slice u8 mut)) (pos i64) (w i64) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (and (< i n) (< pos (- (len out) 1)))
+          (put! out pos (bit-and (shr w (shl i 3)) 255))
+          (set! pos (+ pos 1))
+          (set! i (+ i 1)))
+        (return pos)))
+
+    ;; Appends a signed decimal. Launch values are small, but the kernel id can be negative.
+    (def- ck_append_i64 ((out (slice u8 mut)) (pos i64) (v i64)) -> i64
+      (let ((u i64 (if (< v 0) (- 0 v) v)) (d i64 1000000000000000000) (seen i64 0))
+        (if (< v 0) (set! pos (call-leaf ck_append out pos 45 1)))
+        (while (> d 0)
+          (let ((q i64 (call-leaf ml_udiv64 u d)))
+            (if (or (!= q 0) (!= seen 0) (= d 1))
+              (progn (set! pos (call-leaf ck_append out pos (+ 48 q) 1)) (set! seen 1)))
+            (set! u (- u (* q d)))
+            (set! d (call-leaf ml_udiv64 d 10))))
+        (return pos)))
+
+    ;; Appends a NUL-terminated kernel name.
+    (def- ck_append_name ((out (slice u8 mut)) (pos i64) (name (slice u8))) -> i64
+      (let ((i i64 0))
+        (while (and (< i (len name)) (!= (at name i) 0))
+          (set! pos (call-leaf ck_append out pos (at name i) 1))
+          (set! i (+ i 1)))
+        (return pos)))
+
+
+    ;; Writes the error code of one launch refusal.
+    (def- ck_launch_code ((out (slice u8 mut)) (rc i64)) -> i64
+      (let ((p i64 0))
+        (if (= rc 1) (progn
+          (set! p (call-leaf ck_append out p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append out p 0x000000000044494c 3))))
+        (if (= rc 2) (progn
+          (set! p (call-leaf ck_append out p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append out p 0x000000000044494c 3))))
+        (if (= rc 3) (progn
+          (set! p (call-leaf ck_append out p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append out p 0x000000000044494c 3))))
+        (if (= rc 4) (progn
+          (set! p (call-leaf ck_append out p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append out p 0x004752415f44494c 7))))
+        (if (= rc 5) (progn
+          (set! p (call-leaf ck_append out p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append out p 0x004752415f44494c 7))))
+        (if (= rc 6) (progn
+          (set! p (call-leaf ck_append out p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append out p 0x004752415f44494c 7))))
+        (if (= rc 7) (progn
+          (set! p (call-leaf ck_append out p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append out p 0x004752415f44494c 7))))
+        (if (= rc 8) (progn
+          (set! p (call-leaf ck_append out p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append out p 0x004752415f44494c 7))))
+        (if (= rc 9) (progn
+          (set! p (call-leaf ck_append out p 0x41494c415f525245 8))
+          (set! p (call-leaf ck_append out p 0x54414c4f49565f53 8))
+          (set! p (call-leaf ck_append out p 0x00000000004e4f49 3))))
+        (if (= rc 10) (progn
+          (set! p (call-leaf ck_append out p 0x435f4f4e5f525245 8))
+          (set! p (call-leaf ck_append out p 0x0000000000414455 3))))
+        (if (= rc 11) (progn
+          (set! p (call-leaf ck_append out p 0x545041435f525245 8))
+          (set! p (call-leaf ck_append out p 0x0000000000455255 3))))
+        (if (= rc 12) (progn
+          (set! p (call-leaf ck_append out p 0x55534e555f525245 8))
+          (set! p (call-leaf ck_append out p 0x00444554524f5050 7))))
+        (if (= rc 13) (progn
+          (set! p (call-leaf ck_append out p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append out p 0x004752415f44494c 7))))
+        (if (> (len out) 0) (put! out p 0))
+        (return p)))))
+
+
+;; Specific launch refusal messages.
+(def xa-ck-launch-err-src ()
+  '(
+    ;; Writes the specific launch refusal text the C validator gave before the leaf port.
+    (def- ck_launch_msg_a ((out (slice u8 mut)) (req (slice u8)) (name (slice u8)) (kid i64) (rc i64)) -> i64
+      (let ((p i64 0))
+        (if (= rc 1) (progn
+          (set! p (call-leaf ck_append out p 0x2064696c61766e69 8))
+          (set! p (call-leaf ck_append out p 0x69206c656e72656b 8))
+          (set! p (call-leaf ck_append out p 0x0000000000002064 2))
+          (set! p (call-leaf ck_append_i64 out p kid))))
+        (if (= rc 2) (progn
+          (set! p (call-leaf ck_append out p 0x2064696c61766e69 8))
+          (set! p (call-leaf ck_append out p 0x6f6c622f64697267 8))
+          (set! p (call-leaf ck_append out p 0x6e656d6964206b63 8))
+          (set! p (call-leaf ck_append out p 0x000000736e6f6973 5))))
+        (if (= rc 3) (progn
+          (set! p (call-leaf ck_append out p 0x2064696c61766e69 8))
+          (set! p (call-leaf ck_append out p 0x000000736772616e 5))))
+        (if (= rc 4) (progn
+          (set! p (call-leaf ck_append out p 0x00206c656e72656b 7))
+          (set! p (call-leaf ck_append_name out p name))
+          (set! p (call-leaf ck_append out p 0x002073656b617420 7))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan cpu_nargs req 0)))
+          (set! p (call-leaf ck_append out p 0x6c202c7367726120 8))
+          (set! p (call-leaf ck_append out p 0x75732068636e7561 8))
+          (set! p (call-leaf ck_append out p 0x00206465696c7070 7))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan nargs req 0)))))
+        (if (= rc 5) (progn
+          (set! p (call-leaf ck_append out p 0x00206c656e72656b 7))
+          (set! p (call-leaf ck_append_name out p name))
+          (set! p (call-leaf ck_append out p 0x6572616c63656420 8))
+          (set! p (call-leaf ck_append out p 0x0000000000002073 2))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan ptx_nparams req 0)))
+          (set! p (call-leaf ck_append out p 0x7261702058545020 8))
+          (set! p (call-leaf ck_append out p 0x75616c202c736d61 8))
+          (set! p (call-leaf ck_append out p 0x707075732068636e 8))
+          (set! p (call-leaf ck_append out p 0x000000206465696c 5))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan supplied req 0)))
+          (if (!= (field-get CkLaunchPlan checked req 0) 0) (progn
+            (set! p (call-leaf ck_append out p 0x656b636568632820 8))
+            (set! p (call-leaf ck_append out p 0x0000000000002964 2))) (progn
+            (set! p (call-leaf ck_append out p 0x636568636e752820 8))
+            (set! p (call-leaf ck_append out p 0x000000002964656b 4))))))
+        (if (= rc 6) (progn
+          (set! p (call-leaf ck_append out p 0x2064696c61766e69 8))
+          (set! p (call-leaf ck_append out p 0x6c73206563696c73 8))
+          (set! p (call-leaf ck_append out p 0x6120726f6620746f 8))
+          (set! p (call-leaf ck_append out p 0x0000000000206772 3))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan err_i req 0)))))
+        (if (= rc 7) (progn
+          (set! p (call-leaf ck_append out p 0x20646e656b636162 8))
+          (set! p (call-leaf ck_append out p 0x686374616d73696d 8))
+          (set! p (call-leaf ck_append out p 0x6e65657774656220 8))
+          (set! p (call-leaf ck_append out p 0x206c656e72656b20 8))
+          (set! p (call-leaf ck_append out p 0x2067726120646e61 8))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan err_i req 0)))))
+        (return p)))
+
+    ;; Writes the specific launch refusal text the C validator gave before the leaf port.
+    (def- ck_launch_msg_b ((out (slice u8 mut)) (req (slice u8)) (name (slice u8)) (kid i64) (rc i64)) -> i64
+      (let ((p i64 0))
+        (if (= rc 8) (progn
+          (set! p (call-leaf ck_append out p 0x7020746f6e6e6163 8))
+          (set! p (call-leaf ck_append out p 0x6461657220737361 8))
+          (set! p (call-leaf ck_append out p 0x6d6d20796c6e6f2d 8))
+          (set! p (call-leaf ck_append out p 0x20746f6c73207061 8))
+          (set! p (call-leaf ck_append out p 0x6174697277207361 8))
+          (set! p (call-leaf ck_append out p 0x63696c7320656c62 8))
+          (set! p (call-leaf ck_append out p 0x0020677261282065 7))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan err_i req 0)))
+          (set! p (call-leaf ck_append out p 0x0000000000000029 1))))
+        (if (= rc 9) (progn
+          (set! p (call-leaf ck_append out p 0x676e697361696c61 8))
+          (set! p (call-leaf ck_append out p 0x6974616c6f697620 8))
+          (set! p (call-leaf ck_append out p 0x6577746562206e6f 8))
+          (set! p (call-leaf ck_append out p 0x2073677261206e65 8))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan err_i req 0)))
+          (set! p (call-leaf ck_append out p 0x00000020646e6120 5))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan err_j req 0)))))
+        (if (= rc 10) (progn
+          (set! p (call-leaf ck_append out p 0x746f6e2041445543 8))
+          (set! p (call-leaf ck_append out p 0x6c616974696e6920 8))
+          (set! p (call-leaf ck_append out p 0x0000000064657a69 4))))
+        (if (= rc 11) (progn
+          (set! p (call-leaf ck_append out p 0x2064656b63656863 8))
+          (set! p (call-leaf ck_append out p 0x6c206c656e72656b 8))
+          (set! p (call-leaf ck_append out p 0x20736568636e7561 8))
+          (set! p (call-leaf ck_append out p 0x6220746f6e6e6163 8))
+          (set! p (call-leaf ck_append out p 0x472d414455432065 8))
+          (set! p (call-leaf ck_append out p 0x7061632068706172 8))
+          (set! p (call-leaf ck_append out p 0x0000006465727574 5))))
+        (if (= rc 12) (progn
+          (set! p (call-leaf ck_append out p 0x2063696d616e7964 8))
+          (set! p (call-leaf ck_append out p 0x0000003d6d656d73 5))
+          (set! p (call-leaf ck_append_i64 out p (field-get CkLaunchPlan dyn_smem req 0)))
+          (set! p (call-leaf ck_append out p 0x6572697571657220 8))
+          (set! p (call-leaf ck_append out p 0x656b205854502073 8))
+          (set! p (call-leaf ck_append out p 0x000000006c656e72 4))))
+        (if (= rc 13) (progn
+          (set! p (call-leaf ck_append out p 0x6f6c622064697267 8))
+          (set! p (call-leaf ck_append out p 0x746e756f63206b63 8))
+          (set! p (call-leaf ck_append out p 0x6f6c667265766f20 8))
+          (set! p (call-leaf ck_append out p 0x63786520726f2077 8))
+          (set! p (call-leaf ck_append out p 0x6d696c2073646565 8))
+          (set! p (call-leaf ck_append out p 0x0000000000007469 2))))
+        (return p)))
+
+    ;; Reports one launch validation refusal with its original code and specific text. Callers
+    ;; match on these messages, so a numeric rc alone is not an acceptable replacement.
+    (def ck_as_launch_err ((req (slice u8)) (name (slice u8)) (kid i64)
+                           (code (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (if (< (len req) (sizeof CkLaunchPlan)) (return -1))
+      (let ((rc i64 (field-get CkLaunchPlan err_code req 0)))
+        (if (or (< rc 1) (> rc 13)) (return -1))
+        (call-leaf ck_launch_code code rc)
+        (let ((p i64 (if (< rc 8) (call-leaf ck_launch_msg_a out req name kid rc)
+                         (call-leaf ck_launch_msg_b out req name kid rc))))
+          (if (> (len out) 0) (put! out p 0))
+          (return rc))))))
+
 ;; Half-cast planner and overflow / dense-cover helpers.
 (def xa-ck-half-src ()
   '(
@@ -1501,6 +1703,108 @@
                 (return 0))))
           (if (= iter_n 0) (return 0))
           (return (call-leaf ck_plan_vec_copy_tail plan rank iter_n)))))))
+
+
+;; Specific strided-copy refusal messages.
+(def xa-ck-strided-err-src ()
+  '(
+    ;; Reports one strided-copy refusal with the text the C planner gave before the leaf port.
+    (def ck_as_strided_err ((mode i64) (rc i64) (code (slice u8 mut)) (out (slice u8 mut))) -> i64
+      (let ((p i64 0))
+        (if (>= rc (if (= mode 0) 4 5)) (progn
+          (set! p (call-leaf ck_append code p 0x4e554f425f525245 8))
+          (set! p (call-leaf ck_append code p 0x0000000000005344 2))) (progn
+          (set! p (call-leaf ck_append code p 0x41564e495f525245 8))
+          (set! p (call-leaf ck_append code p 0x004752415f44494c 7))))
+        (if (> (len code) 0) (put! code p 0))
+        (set! p 0)
+        (if (and (= mode 0) (= rc -2)) (progn
+          (set! p (call-leaf ck_append out p 0x6c61682041445543 8))
+          (set! p (call-leaf ck_append out p 0x735f79706f632066 8))
+          (set! p (call-leaf ck_append out p 0x7220646564697274 8))
+          (set! p (call-leaf ck_append out p 0x2073657269757165 8))
+          (set! p (call-leaf ck_append out p 0x3631662f36316662 8))
+          (set! p (call-leaf ck_append out p 0x6c73204144554320 8))
+          (set! p (call-leaf ck_append out p 0x000000000000746f 2))))
+        (if (and (= mode 0) (= rc -1)) (progn
+          (set! p (call-leaf ck_append out p 0x4144554320646162 8))
+          (set! p (call-leaf ck_append out p 0x6f6320666c616820 8))
+          (set! p (call-leaf ck_append out p 0x64697274735f7970 8))
+          (set! p (call-leaf ck_append out p 0x2f6b6e6172206465 8))
+          (set! p (call-leaf ck_append out p 0x0000006c656d756e 5))))
+        (if (and (!= mode 0) (< rc 0)) (progn
+          (set! p (call-leaf ck_append out p 0x4144554320646162 8))
+          (set! p (call-leaf ck_append out p 0x54535f59504f435f 8))
+          (set! p (call-leaf ck_append out p 0x33465f4445444952 8))
+          (set! p (call-leaf ck_append out p 0x0000736772612032 6))))
+        (if (and (= mode 0) (= rc 1)) (progn
+          (set! p (call-leaf ck_append out p 0x4144554320646162 8))
+          (set! p (call-leaf ck_append out p 0x6f6320666c616820 8))
+          (set! p (call-leaf ck_append out p 0x64697274735f7970 8))
+          (set! p (call-leaf ck_append out p 0x2f6b6e6172206465 8))
+          (set! p (call-leaf ck_append out p 0x0000006c656d756e 5))))
+        (if (and (= mode 0) (= rc 2)) (progn
+          (set! p (call-leaf ck_append out p 0x657669746167656e 8))
+          (set! p (call-leaf ck_append out p 0x206e69206d696420 8))
+          (set! p (call-leaf ck_append out p 0x7274735f79706f63 8))
+          (set! p (call-leaf ck_append out p 0x0000000064656469 4))))
+        (if (and (= mode 0) (= rc 3)) (progn
+          (set! p (call-leaf ck_append out p 0x7274735f79706f63 8))
+          (set! p (call-leaf ck_append out p 0x6d756e2064656469 8))
+          (set! p (call-leaf ck_append out p 0x667265766f206c65 8))
+          (set! p (call-leaf ck_append out p 0x0000000000776f6c 3))))
+        (if (and (= mode 0) (= rc 4)) (progn
+          (set! p (call-leaf ck_append out p 0x7274735f79706f63 8))
+          (set! p (call-leaf ck_append out p 0x6168732064656469 8))
+          (set! p (call-leaf ck_append out p 0x6565637865206570 8))
+          (set! p (call-leaf ck_append out p 0x6e5f74756f207364 8))
+          (set! p (call-leaf ck_append out p 0x000000006c656d75 4))))
+        (if (and (= mode 0) (= rc 5)) (progn
+          (set! p (call-leaf ck_append out p 0x7274735f79706f63 8))
+          (set! p (call-leaf ck_append out p 0x7274732064656469 8))
+          (set! p (call-leaf ck_append out p 0x7265766f20656469 8))
+          (set! p (call-leaf ck_append out p 0x00000000776f6c66 4))))
+        (if (and (= mode 0) (= rc 6)) (progn
+          (set! p (call-leaf ck_append out p 0x7274735f79706f63 8))
+          (set! p (call-leaf ck_append out p 0x646e692064656469 8))
+          (set! p (call-leaf ck_append out p 0x6f2074756f207865 8))
+          (set! p (call-leaf ck_append out p 0x73646e756f622066 8))))
+        (if (and (= mode 1) (= rc 1)) (progn
+          (set! p (call-leaf ck_append out p 0x4144554320646162 8))
+          (set! p (call-leaf ck_append out p 0x54535f59504f435f 8))
+          (set! p (call-leaf ck_append out p 0x33465f4445444952 8))
+          (set! p (call-leaf ck_append out p 0x0000736772612032 6))))
+        (if (and (= mode 1) (= rc 2)) (progn
+          (set! p (call-leaf ck_append out p 0x657669746167656e 8))
+          (set! p (call-leaf ck_append out p 0x206e69206d696420 8))
+          (set! p (call-leaf ck_append out p 0x504f435f41445543 8))
+          (set! p (call-leaf ck_append out p 0x4544495254535f59 8))
+          (set! p (call-leaf ck_append out p 0x0000003233465f44 5))))
+        (if (and (= mode 1) (= rc 3)) (progn
+          (set! p (call-leaf ck_append out p 0x504f435f41445543 8))
+          (set! p (call-leaf ck_append out p 0x4544495254535f59 8))
+          (set! p (call-leaf ck_append out p 0x766f203233465f44 8))
+          (set! p (call-leaf ck_append out p 0x0000776f6c667265 6))))
+        (if (and (= mode 1) (= rc 4)) (progn
+          (set! p (call-leaf ck_append out p 0x504f435f41445543 8))
+          (set! p (call-leaf ck_append out p 0x4544495254535f59 8))
+          (set! p (call-leaf ck_append out p 0x766f203233465f44 8))
+          (set! p (call-leaf ck_append out p 0x0000776f6c667265 6))))
+        (if (and (= mode 1) (= rc 5)) (progn
+          (set! p (call-leaf ck_append out p 0x504f435f41445543 8))
+          (set! p (call-leaf ck_append out p 0x4544495254535f59 8))
+          (set! p (call-leaf ck_append out p 0x7473203233465f44 8))
+          (set! p (call-leaf ck_append out p 0x65766f2065646972 8))
+          (set! p (call-leaf ck_append out p 0x000000776f6c6672 5))))
+        (if (and (= mode 1) (= rc 6)) (progn
+          (set! p (call-leaf ck_append out p 0x504f435f41445543 8))
+          (set! p (call-leaf ck_append out p 0x4544495254535f59 8))
+          (set! p (call-leaf ck_append out p 0x6e69203233465f44 8))
+          (set! p (call-leaf ck_append out p 0x2074756f20786564 8))
+          (set! p (call-leaf ck_append out p 0x646e756f6220666f 8))
+          (set! p (call-leaf ck_append out p 0x0000000000000073 1))))
+        (if (> (len out) 0) (put! out p 0))
+        (return rc)))))
 
 ;; Vectorized f32 elementwise, broadcast, unary, tril, softmax-row, and reduce-row op planner.
 (def xa-ck-vec-src ()
