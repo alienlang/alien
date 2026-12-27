@@ -858,14 +858,32 @@
     (cat "(" (xal-join (xal-emit-mv-tmp-binds pes 0 nil) "")
          (xal-emit-mv-vars vs 0 nvals bstr) ")")))
 
-;; Folds key-value pairs from a `(map k1 v1 ...)` literal into nested `aMapPut` calls over `aMapEmpty`.
+;; Counts complete key-value pairs in `es`, ignoring any trailing odd element.
+(def- xal-emit-map-pair-count (es n)
+  (if (and (pairp es) (pairp (cdr es)))
+    (xal-emit-map-pair-count (cddr es) (fx+ n 1))
+    n))
+
+;; Tail-recursively appends ` <k> <v>)` for every complete key-value pair in `es` onto `sb`.
+(def- xal-emit-map-lit-tail (es (sb !strbuf)) -> str
+  (if (and (pairp es) (pairp (cdr es)))
+    (let* (((sb1 !strbuf) (strbuf-push-byte! sb 32))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car es)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 32))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 (cadr es)))
+           ((sb5 !strbuf) (strbuf-push-byte! sb4 41)))
+      (xal-emit-map-lit-tail (cddr es) sb5))
+    (strbuf-to-str sb)))
+
+;; Folds key-value pairs from a `(map k1 v1 ...)` literal into nested `aMapPut` calls over `acc` in O(total bytes).
 (def xal-emit-map-lit (es acc)
-  (cond
-    ((null es) acc)
-    ((null (cdr es)) acc)
-    (t
-     (xal-emit-map-lit (cddr es)
-       (cat "(aMapPut " acc " " (car es) " " (cadr es) ")")))))
+  (let ((k (xal-emit-map-pair-count es 0)))
+    (if (fx<= k 0)
+      acc
+      (let* (((sb0 !strbuf) (strbuf-new (fx+ (len acc) (fx* k 24))))
+             ((sb1 !strbuf) (xal-sb-push-repeat sb0 "(aMapPut " k))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 acc)))
+        (xal-emit-map-lit-tail es sb2)))))
 
 ;; Maps 1-argument pure Alien builtins to their corresponding Lean `AVal` prelude function names.
 (def xal-builtin-unary (op)
@@ -1216,11 +1234,25 @@
     (reverse acc)
     (xal-emit-int-args (cdr xs) (cons (xal-emit-int-expr (car xs)) acc))))
 
-;; Left-folds an infix Lean operator string across emitted `Int` operand strings.
+;; Tail-recursively appends ` <op> <item>)` for every item in `items` onto `sb`.
+(def- xal-fold-infix-tail (sep items (sb !strbuf)) -> str
+  (if (null items)
+    (strbuf-to-str sb)
+    (let* (((sb1 !strbuf) (strbuf-push-str! sb sep))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (car items)))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 41)))
+      (xal-fold-infix-tail sep (cdr items) sb3))))
+
+;; Left-folds an infix Lean operator string across emitted `Int` operand strings in O(total bytes).
 (def xal-fold-infix (op items acc)
   (if (null items)
     acc
-    (xal-fold-infix op (cdr items) (cat "(" acc " " op " " (car items) ")"))))
+    (let* ((k (length items))
+           (sep (cat " " op " "))
+           ((sb0 !strbuf) (strbuf-new (fx+ (len acc) (fx* k (fx+ (len sep) 16)))))
+           ((sb1 !strbuf) (xal-sb-push-byte-rep sb0 40 k))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 acc)))
+      (xal-fold-infix-tail sep items sb2))))
 
 ;; Emits sequential `let*` bindings inside unboxed `Int` companion functions.
 (def xal-emit-int-let-star (binds body)
