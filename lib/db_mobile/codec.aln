@@ -19,6 +19,7 @@
     admm-encode admm-decode
     adrs-encode adrs-decode
     mig-col-limit-ok-p mig-cols-extend-ok-p mig-prefix-vecs-ok-p mt-exact-eq-p sync-gran-eq-p mobile-idxs-eq-p
+    mig-table-ok-p
     fast-validate-row-enc-bytes
     CHUNK-VEC-BYTES packed-chunk-bytes row-mv-wire-size
     PackedChunk packedchunk-data packedchunk-offs packedchunk-cnts pack-chunk-mv
@@ -889,6 +890,22 @@
                     (fx= (val/mobileindex-def-version ia) (val/mobileindex-def-version ib)))
              (mobile-idxs-eq-p (cdr a) (cdr b))
              nil)))))
+
+  ;; True iff b is table a after a migration to database version new-ver: one appended nullable column, and everything
+  ;; else equal. The table takes the database version, which need not be above the version it had.
+  (def mig-table-ok-p ((a val/MobileTable) (b val/MobileTable) (new-ver i64)) -> bool
+    (let* ((sa (val/mobiletable-schema a)) (sb (val/mobiletable-schema b)) (n (vec-len (val/mobiletable-col-ids a))))
+      (and (fx= (vec-len (val/mobiletable-col-ids b)) (fx+ n 1))
+           (fx= (dbt/tableschema-version sb) new-ver)
+           (equal (dbt/tableschema-name sa) (dbt/tableschema-name sb))
+           (equal (dbt/tableschema-pk-col sa) (dbt/tableschema-pk-col sb))
+           (sync-gran-eq-p (val/mobiletable-sync-gran a) (val/mobiletable-sync-gran b))
+           (fx= (val/mobiletable-extra-local-structs a) (val/mobiletable-extra-local-structs b))
+           (mobile-idxs-eq-p (val/mobiletable-mobile-indexes a) (val/mobiletable-mobile-indexes b))
+           (mig-prefix-vecs-ok-p (val/mobiletable-col-ids a) (val/mobiletable-col-ids b)
+                                 (val/mobiletable-limits a) (val/mobiletable-limits b) 0 n)
+           (mig-cols-extend-ok-p (dbt/tableschema-cols sa) (dbt/tableschema-cols sb)
+                                 (vec-ref (val/mobiletable-limits b) n)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Single-Pass Zero-Alloc Row Validator & 64-Slot PK-Chunk Index Helpers

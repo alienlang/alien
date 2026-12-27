@@ -361,7 +361,7 @@
                 ((res/Err ee) (res/Err (sc/status-from-eng ee)))
                 ((res/Ok eng1)
                  (let* ((sfrs1 (if (and want-sync (or (fx= op (lg/ADML-OP-WRITE)) (fx= op (lg/ADML-OP-GROUP))
-                                                      (fx= op (lg/ADML-OP-SYNC-MERGE))))
+                                                      (fx= op (lg/ADML-OP-SYNC-MERGE)) (fx= op (lg/ADML-OP-MIGRATE))))
                                  (cons (cons op (cons lsn pay)) sfrs) sfrs))
                         (cm1 (fxor (fxand cm0 3) (fxor (fxshl (fx+ (fxand (fxshr cm0 2) 8388607) 1) 2)
                                                        (fxshl (fx- (fxshr cm0 25) 1) 25))))
@@ -518,7 +518,7 @@
                                                                   (sc/PROFILE-LOCAL) mts0))))
                                               (ct-keep (cond
                                                          ((and has-sy (null (find-reg-seg-entry (sg/manifest-segs m0)))) ct)
-                                                         ((not (null (sg/manifest-structs m0))) (en/eng-strip-table-views ct))
+                                                         ((or has-sy (not (null (sg/manifest-structs m0)))) (en/eng-strip-table-views ct))
                                                          (t (map))))
                                               (cm0 (fxor (if has-sy 2 0) (fxshl (replay-frame-budget m0 0) 25)))
                                               (ls1 (cons (cons logs nil) (cons (map) (vec 0 cut cm0 -2 0 0 0)))))
