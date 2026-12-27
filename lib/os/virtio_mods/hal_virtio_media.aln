@@ -270,11 +270,10 @@
   (def le-read-i32 ((s str) (off i64)) -> i64
     (let ((u (le-read-u32 s off))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
   (def- sat-inc ((q i64)) -> i64 (if (fx>= q (FX-MAX)) (FX-MAX) (fx+ q 1)))
+  ;; Round a bounded nonnegative ratio to nearest. At a tie only an odd quotient rounds up.
   (def- round-half-even ((num i64) (den i64)) -> i64
-    (if (fx<= den 0) 0
-      (let* ((q (/ num den)) (r (mod num den)) (rem-hi (fx- den r)))
-        (cond ((fx< r rem-hi) q) ((fx> r rem-hi) (sat-inc q))
-              ((fx= (fxand q 1) 0) q) (t (sat-inc q))))))
+    (let* ((q (fx/ num den)) (r (fx- num (fx* q den))))
+      (if (fx> (fx+ r (fxand q 1)) (fx- den r)) (fx+ q 1) q)))
   (def- hex-digit ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
   (def- hex-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> str
     (if (fx>= i n) (strbuf-to-str sb)
@@ -740,17 +739,17 @@
         (cond ((fx= odd 0) (make-MulDivQR q0 r0))
               ((fx>= r0 da) (make-MulDivQR (fx+ q0 1) (fx- r0 da)))
               (t (make-MulDivQR q0 (fx+ r0 a)))))))
+  ;; Scale interior coordinates exactly. The bounded viewport keeps the fast-path product below 2^54.
   (def vinp-abs-to-fp256-range ((val i64) (abs-max i64) (viewport-dim i64)) -> i64
-    (if (or (fx<= abs-max 0) (fx<= viewport-dim 0)) 0
+    (if (or (fx<= val 0) (fx<= abs-max 0) (fx<= viewport-dim 0)) 0
       (let* ((dim (clampi viewport-dim 0 (VINP-MAX-VIEWPORT-DIM)))
-             (clamped (clampi val 0 abs-max)) (max-fp (fx- (fxshl dim 8) 1)))
+             (max-fp (fx- (fxshl dim 8) 1)))
         (cond
-          ((fx= clamped 0) 0)
-          ((fx= clamped abs-max) max-fp)
-          ((and (fx<= clamped 1073741823) (fx<= max-fp 1073741823))
-           (clampi (round-half-even (fx* clamped max-fp) abs-max) 0 max-fp))
+          ((fx>= val abs-max) max-fp)
+          ((fx<= val 1073741823)
+           (round-half-even (fx* val max-fp) abs-max))
           (t
-           (let* ((qr (mul-div-qr clamped max-fp abs-max))
+           (let* ((qr (mul-div-qr val max-fp abs-max))
                   (q (muldivqr-q qr)) (r (muldivqr-r qr)) (rem-hi (fx- abs-max r))
                   (res (cond ((fx< r rem-hi) q) ((fx> r rem-hi) (fx+ q 1))
                              ((fx= (fxand q 1) 0) q) (t (fx+ q 1)))))

@@ -221,10 +221,11 @@
            (doy (fx- (fx+ (/ (fx+ (fx* 153 (if (fx> cm 2) (fx- cm 3) (fx+ cm 9))) 2) 5) cd) 1))
            (doe (fx+ (fx- (fx+ (fx* yoe 365) (/ yoe 4)) (/ yoe 100)) doy)))
       (fx- (fx+ (fx* era 146097) doe) 719468)))
+  ;; Invert the Gregorian day index. The final day of an era needs the year-of-era correction.
   (def days-to-civil ((z i64)) -> CivilDate
     (let* ((z1 (fx+ (clamp-i64 z (MIN-DAY-NUM) (MAX-DAY-NUM)) 719468))
            (era (fdiv z1 146097)) (doe (fx- z1 (fx* era 146097)))
-           (yoe (/ (fx- (fx+ (fx- doe (/ doe 1460)) (/ doe 36524)) (/ doe 146096)) 365))
+           (yoe (/ (fx- (fx+ (fx- doe (/ doe 1460)) (/ doe 36524)) (if (fx= doe 146096) 1 0)) 365))
            (y0 (fx+ yoe (fx* era 400)))
            (doy (fx- doe (fx- (fx+ (fx* 365 yoe) (/ yoe 4)) (/ yoe 100))))
            (mp (/ (fx+ (fx* 5 doy) 2) 153))
