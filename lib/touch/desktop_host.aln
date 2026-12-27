@@ -261,17 +261,27 @@
       ((= pid (p/AM-PROP-TEXT)) (res/Ok (upd node n text (truncate-utf8 v 127))))
       ((= pid (p/AM-PROP-NATIVE-KIND))
        (let ((cur (desktopnode-native-kind n)))
-         (cond
-           ((or (not (= (desktopnode-kind n) (p/AM-VIEW-NATIVE))) (not (cod/ascii-id-valid? v 63)))
-            (res/Err (p/AM-ERR-INVALID)))
-           ((and (> (len cur) 0) (not (equal cur v))) (res/Err (p/AM-ERR-INVALID)))
-           (t (res/Ok (upd node n native-kind v))))))
+         (if (or (not (= (desktopnode-kind n) (p/AM-VIEW-NATIVE)))
+                 (not (cod/ascii-id-valid? v 63))
+                 (and (> (len cur) 0) (not (equal cur v))))
+           (res/Err (p/AM-ERR-INVALID))
+           (res/Ok (upd node n native-kind v)))))
       (t (res/Ok n))))
 
-  ;; Apply structural insert-child / remove-child / move-child / destroy ops to tree t0.
-  (def- apply-struct-op ((t0 DesktopTree) (op cod/BpOp)) -> (res/Result DesktopTree i64)
+  ;; Apply a single decoded BpOp onto shadow tree t0 under profile and view-epoch.
+  (def- apply-bp-op ((prof i64) (vep i64) (t0 DesktopTree) (op cod/BpOp)) -> (res/Result DesktopTree i64)
     (let ((ns (desktoptree-nodes t0)) (rid (desktoptree-root-id t0)))
       (match op
+        ((cod/BpCreate id kind)
+         (cond
+           ((not (p/am-profile-view-admitted-p prof kind)) (res/Err (p/AM-ERR-INVALID)))
+           ((or (<= id 0) (not (null (get ns id))) (>= (len ns) 256)) (res/Err (p/AM-ERR-OOM)))
+           (t (res/Ok (tree-put t0 (put ns id (new-node id kind)) rid)))))
+        ((cod/BpSetRoot id)
+         (if (= id 0) (res/Ok (tree-put t0 ns 0))
+           (let ((rn (get ns id)))
+             (if (or (null rn) (not (= (desktopnode-parent-id rn) 0))) (res/Err (p/AM-ERR-INVALID))
+               (res/Ok (tree-put t0 ns id))))))
         ((cod/BpInsertChild pid cid idx)
          (let ((par (get ns pid)) (ch (get ns cid)))
            (cond
@@ -305,26 +315,6 @@
                                (put ns pid (upd node par children (cdr (list-remove-val (desktopnode-children par) id))))))))
                     (ns2 (del (detach-children ns1 (desktopnode-children n)) id)))
                (res/Ok (tree-put t0 ns2 (if (= rid id) 0 rid)))))))
-        (_ (res/Ok t0)))))
-
-  ;; Apply a single decoded BpOp onto shadow tree t0 under profile and view-epoch.
-  (def- apply-bp-op ((prof i64) (vep i64) (t0 DesktopTree) (op cod/BpOp)) -> (res/Result DesktopTree i64)
-    (let ((ns (desktoptree-nodes t0)) (rid (desktoptree-root-id t0)))
-      (match op
-        ((cod/BpCreate id kind)
-         (cond
-           ((not (p/am-profile-view-admitted-p prof kind)) (res/Err (p/AM-ERR-INVALID)))
-           ((or (<= id 0) (not (null (get ns id))) (>= (len ns) 256)) (res/Err (p/AM-ERR-OOM)))
-           (t (res/Ok (tree-put t0 (put ns id (new-node id kind)) rid)))))
-        ((cod/BpSetRoot id)
-         (if (= id 0) (res/Ok (tree-put t0 ns 0))
-           (let ((rn (get ns id)))
-             (if (or (null rn) (not (= (desktopnode-parent-id rn) 0))) (res/Err (p/AM-ERR-INVALID))
-               (res/Ok (tree-put t0 ns id))))))
-        ((cod/BpInsertChild _ _ _) (apply-struct-op t0 op))
-        ((cod/BpRemoveChild _ _) (apply-struct-op t0 op))
-        ((cod/BpMoveChild _ _ _) (apply-struct-op t0 op))
-        ((cod/BpDestroy _) (apply-struct-op t0 op))
         ((cod/BpSetPropI32 id pid v)
          (let ((n (get ns id)))
            (if (or (null n) (not (p/am-profile-prop-i32-p prof pid))) (res/Err (p/AM-ERR-INVALID))
