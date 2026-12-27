@@ -75,42 +75,546 @@
                   (t ""))))
       (if (fx> (len bad) 0) bad (x64-disasm-ok dis (cdr syms))))))
 
-;; Extract the disassembly block immediately following `<fname>:` (used for Apple Mach-O `l_xa_*` fast bodies).
-(def- fn-dis-next ((dis str) (fname str)) -> str
-  (let ((i (string-find dis (cat "<" fname ">:") 0)))
-    (if (fx< i 0)
-      ""
-      (let* ((rest (sub dis i (len dis)))
-             (j (string-find rest "\n\n" 0)))
-        (if (fx< j 0)
-          ""
-          (let* ((after (sub rest (fx+ j 2) (len rest)))
-                 (k (string-find after "\n\n" 0)))
-            (if (fx< k 0) after (sub after 0 k))))))))
+;; Lowercase ASCII letters in `s` so register and sysreg checks match both GNU (`tpidr_el0`) and LLVM (`TPIDR_EL0`).
+(def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
 
-;; Verify all 8 AArch64 entry guards and fast shims are 100% TC-free and target `rt_zc_*`.
-(def- a64-disasm-ok ((dis str) (syms (list str)) (macho-p bool)) -> str
+(def- ascii-lower ((s str)) -> str
+  (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+;; True when `od` reports LLVM in `--version` (never inferred from a directory or filename substring).
+(def- is-llvm-objdump-p ((od str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-cmd (list od "--version") "")))
+    (and (fx= (at r 0) 0) (has-sub (at r 1) "LLVM"))))
+
+;; Run `oda` on an Apple Mach-O object; fail with a clear hint naming `llvm-objdump` if the tool cannot read Mach-O.
+(def- run-mac-objdump ((oda str) (mac str)) -> str (!fs-ro !exec)
+  (let* ((cmd (if (is-llvm-objdump-p oda) (list oda "--macho" "-d" "--mattr=+all" mac) (list oda "-d" mac)))
+         (r (sh/exec-cmd cmd "")))
+    (cond
+      ((fx= (at r 0) 0) (at r 1))
+      ((has-sub (cat (at r 1) (at r 2)) "file format not recognized")
+       (error (cat "od mac failed: " oda " cannot read Apple Mach-O objects; install llvm-objdump with AArch64 support")))
+      (t (error (cat "od mac failed (rc=" (str (at r 0)) "): " (at r 2) (at r 1)))))))
+
+;; Extract label name from a column-0 Mach-O label (`<name>:`) or GNU `<hex> <<name>>:` header, else `""`.
+(def- macho-parse-label-line ((line str)) -> str
+  (let ((n (len line)))
+    (if (fx<= n 1)
+      ""
+      (let ((c0 (byte line 0))
+            (ce (byte line (fx- n 1))))
+        (cond
+          ((not (fx= ce 58)) "")
+          ((and (not (fx= c0 32)) (not (fx= c0 9)) (not (has-sub line " ")) (not (has-sub line "\t")))
+           (sub line 0 (fx- n 1)))
+          (t
+           (let ((lt (string-find line "<" 0))
+                 (gt (string-find line ">:" 0)))
+             (if (and (fx>= lt 0) (fx> gt (fx+ lt 1)) (fx= (fx+ gt 2) n))
+               (sub line (fx+ lt 1) gt)
+               ""))))))))
+
+;; True when `line` is a decoded instruction line (leading space/tab and `:\t` or `: `).
+(def- macho-insn-line-p ((line str)) -> bool
+  (and (fx> (len line) 2)
+       (let ((c0 (byte line 0)))
+         (and (or (fx= c0 32) (fx= c0 9))
+              (or (has-sub line ":\t") (has-sub line ": "))))))
+
+;; Parse leading hex address (before `:`) of a decoded instruction line, or `-1`.
+(def- parse-hex-digit ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    (t -1)))
+
+(def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64) (got bool)) -> i64
+  (if (fx>= i n)
+    (if got acc -1)
+    (let ((d (parse-hex-digit (byte s i))))
+      (if (fx< d 0)
+        (if got acc -1)
+        (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) d) t)))))
+
+(def- parse-hex-u64 ((s str)) -> i64
+  (let* ((t0 (s/trim s))
+         (start (if (and (fx>= (len t0) 2) (fx= (byte t0 0) 48)
+                         (or (fx= (byte t0 1) 120) (fx= (byte t0 1) 88)))
+                  2 0)))
+    (parse-hex-loop t0 start (len t0) 0 nil)))
+
+(def- macho-line-addr ((line str)) -> i64
+  (let ((col (string-find line ":" 0)))
+    (if (fx<= col 0) -1 (parse-hex-u64 (sub line 0 col)))))
+
+;; Record every alias label in `pending` into `tbl` mapped to `(body . next-lbl)`, flagging any duplicate label name.
+(def- macho-commit-labels ((tbl any) (pending (list str)) (body str) (next-lbl str) (dup str)) -> (pair str any)
+  (if (null pending)
+    (cons dup tbl)
+    (let* ((lbl (car pending))
+           (dup1 (if (and (fx= (len dup) 0) (not (null (get tbl lbl))))
+                   (cat "duplicate Mach-O label " lbl) dup)))
+      (macho-commit-labels (map-put tbl lbl (cons body next-lbl)) (cdr pending) body next-lbl dup1))))
+
+;; Record every instruction address in `addrs` mapped to the first alias label `owner` in `atbl`.
+(def- macho-commit-addrs ((atbl any) (addrs (list i64)) (owner str)) -> any
+  (if (null addrs)
+    atbl
+    (macho-commit-addrs (map-put atbl (car addrs) owner) (cdr addrs) owner)))
+
+;; Index disassembly text once into `(dup-err lbl-tbl addr-tbl)` across both LLVM `--macho -d` and GNU formats:
+;; `lbl-tbl` maps `label -> (body . next-lbl)`; `addr-tbl` maps each instruction address -> its owning label.
+(def- macho-index-loop ((dis str) (pos i64) (n i64) (pending (list str)) (body-start i64) (addrs (list i64)) (has-insn bool) (tbl any) (atbl any) (dup str)) -> (list any)
+  (if (fx>= pos n)
+    (if (null pending)
+      (list dup tbl atbl)
+      (let ((res (macho-commit-labels tbl pending (if has-insn (sub dis body-start n) "") "" dup)))
+        (list (car res) (cdr res) (macho-commit-addrs atbl addrs (car pending)))))
+    (let* ((nl (string-find dis "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (line (sub dis pos end))
+           (lbl (macho-parse-label-line line)))
+      (cond
+        ((fx> (len lbl) 0)
+         (if has-insn
+           (let ((res (macho-commit-labels tbl pending (sub dis body-start pos) lbl dup))
+                 (atbl1 (macho-commit-addrs atbl addrs (car pending))))
+             (macho-index-loop dis nxt n (list lbl) nxt nil nil (cdr res) atbl1 (car res)))
+           (macho-index-loop dis nxt n (cons lbl pending) nxt addrs nil tbl atbl dup)))
+        ((and (not (null pending)) (macho-insn-line-p line))
+         (let* ((a (macho-line-addr line))
+                (addrs1 (if (fx>= a 0) (cons a addrs) addrs)))
+           (macho-index-loop dis nxt n pending (if has-insn body-start pos) addrs1 t tbl atbl dup)))
+        (t (macho-index-loop dis nxt n pending body-start addrs has-insn tbl atbl dup))))))
+
+(def- macho-index-dis ((dis str)) -> (list any)
+  (macho-index-loop dis 0 (len dis) nil 0 nil nil (map) (map) ""))
+
+;; True when `blk` contains at least one decoded instruction line.
+(def- macho-has-insn-loop ((blk str) (pos i64) (n i64)) -> bool
+  (if (fx>= pos n)
+    nil
+    (let* ((nl (string-find blk "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (line (sub blk pos end)))
+      (cond
+        ((macho-insn-line-p line) t)
+        ((fx< nl 0) nil)
+        (t (macho-has-insn-loop blk (fx+ nl 1) n))))))
+
+(def- macho-has-insn-p ((blk str)) -> bool
+  (macho-has-insn-loop blk 0 (len blk)))
+
+;; Strip `; ...` or `// ...` comment from an operand string and take the last comma-separated field.
+(def- macho-last-operand ((raw str)) -> str
+  (let* ((sc (string-find raw ";" 0))
+         (sl (string-find raw "//" 0))
+         (cut (cond
+                ((and (fx>= sc 0) (fx>= sl 0)) (if (fx< sc sl) sc sl))
+                ((fx>= sc 0) sc)
+                ((fx>= sl 0) sl)
+                (t (len raw))))
+         (s0 (s/trim (sub raw 0 cut)))
+         (parts (s/split-char s0 44))
+         (last (s/trim (at parts (fx- (len parts) 1))))
+         (lt (string-find last "<" 0))
+         (gt (string-find last ">" 0)))
+    (if (and (fx>= lt 0) (fx> gt (fx+ lt 1)))
+      (sub last (fx+ lt 1) gt)
+      (let* ((sp (string-find last " " 0))
+             (tb (string-find last "\t" 0))
+             (ec (cond
+                   ((and (fx>= sp 0) (fx>= tb 0)) (if (fx< sp tb) sp tb))
+                   ((fx>= sp 0) sp)
+                   ((fx>= tb 0) tb)
+                   (t (len last)))))
+        (sub last 0 ec)))))
+
+;; True when lowercased mnemonic `mn` is an AArch64 indirect branch/call.
+(def- a64-indirect-branch-p ((mn str)) -> bool
+  (not (null (member mn (list "br" "blr" "braa" "braaz" "brab" "brabz" "blraa" "blraaz" "blrab" "blrabz")))))
+
+;; True when lowercased mnemonic `mn` is a direct conditional branch or call taking a target label.
+(def- a64-direct-branch-p ((mn str)) -> bool
+  (or (equal mn "bl") (equal mn "cbz") (equal mn "cbnz") (equal mn "tbz") (equal mn "tbnz")
+      (and (fx> (len mn) 2) (fx= (byte mn 0) 98) (fx= (byte mn 1) 46))
+      (and (fx> (len mn) 3) (equal (sub mn 0 3) "bc."))))
+
+;; True when lowercased mnemonic `mn` is an undecoded word/directive (`.long`, `.word`, `<unknown>`).
+(def- a64-undecoded-p ((mn str)) -> bool
+  (or (fx= (len mn) 0) (fx= (byte mn 0) 46) (has-sub mn "unknown")))
+
+;; Classify one decoded instruction line: returns `(kind . target)` where `kind` is one of
+;; `'other`, `'ret`, `'b`, `'b-hex`, `'bne`, `'edge`, `'hex`, `'indirect`, `'bad-target`, `'undecoded`.
+(def- macho-classify-insn ((line str)) -> (pair any str)
+  (let* ((t1 (string-find line "\t" 0))
+         (t2 (if (fx< t1 0) -1 (string-find line "\t" (fx+ t1 1)))))
+    (if (fx< t2 0)
+      (cons 'other "")
+      (let* ((t3 (string-find line "\t" (fx+ t2 1)))
+             (mn (ascii-lower (s/trim (sub line (fx+ t2 1) (if (fx< t3 0) (len line) t3)))))
+             (op (if (fx< t3 0) "" (sub line (fx+ t3 1) (len line)))))
+        (cond
+          ((a64-undecoded-p mn) (cons 'undecoded mn))
+          ((a64-indirect-branch-p mn) (cons 'indirect mn))
+          ((or (equal mn "ret") (equal mn "retaa") (equal mn "retab")) (cons 'ret ""))
+          ((or (equal mn "b") (a64-direct-branch-p mn))
+           (let ((tgt (macho-last-operand op)))
+             (cond
+               ((or (fx= (len tgt) 0) (has-sub tgt "+") (has-sub tgt "-")) (cons 'bad-target tgt))
+               ((and (fx>= (len tgt) 2) (fx= (byte tgt 0) 48)
+                     (or (fx= (byte tgt 1) 120) (fx= (byte tgt 1) 88)))
+                (if (equal mn "b") (cons 'b-hex tgt) (cons 'hex tgt)))
+               ((equal mn "b") (cons 'b tgt))
+               ((equal mn "b.ne") (cons 'bne tgt))
+               (t (cons 'edge tgt)))))
+          (t (cons 'other "")))))))
+
+;; Scan one block's lines, returning `(err bnes edges falls-through)`; resolves numeric hex targets via `atbl`.
+(def- macho-scan-block-loop ((blk str) (pos i64) (n i64) (atbl any) (bnes (list str)) (edges (list str)) (last-kind any)) -> (list any)
+  (if (fx>= pos n)
+    (list "" bnes edges (and (not (eq last-kind 'ret)) (not (eq last-kind 'b)) (not (eq last-kind 'b-hex))))
+    (let* ((nl (string-find blk "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (line (sub blk pos end)))
+      (if (not (macho-insn-line-p line))
+        (macho-scan-block-loop blk nxt n atbl bnes edges last-kind)
+        (let* ((cl (macho-classify-insn line))
+               (k (car cl))
+               (tgt (cdr cl)))
+          (cond
+            ((eq k 'undecoded) (list (cat "undecoded instruction " tgt) bnes edges nil))
+            ((eq k 'indirect) (list (cat "indirect branch " tgt) bnes edges nil))
+            ((eq k 'bad-target) (list (cat "unresolvable/offset branch target " tgt) bnes edges nil))
+            ((or (eq k 'hex) (eq k 'b-hex))
+             (let* ((ha (parse-hex-u64 tgt))
+                    (hlbl (if (fx>= ha 0) (get atbl ha) nil)))
+               (if (null hlbl)
+                 (list (cat "unresolved hex branch target " tgt) bnes edges nil)
+                 (let ((e1 (if (member hlbl edges) edges (cons hlbl edges))))
+                   (macho-scan-block-loop blk nxt n atbl bnes e1 k)))))
+            ((eq k 'bne)
+             (macho-scan-block-loop blk nxt n atbl (cons tgt bnes) edges k))
+            ((or (eq k 'b) (eq k 'edge))
+             (let ((e1 (if (member tgt edges) edges (cons tgt edges))))
+               (macho-scan-block-loop blk nxt n atbl bnes e1 k)))
+            (t (macho-scan-block-loop blk nxt n atbl bnes edges k))))))))
+
+(def- macho-scan-block ((blk str) (atbl any)) -> (list any)
+  (macho-scan-block-loop blk 0 (len blk) atbl nil nil 'other))
+
+;; True when lowercased AArch64 disassembly `raw` contains any forbidden TC / sysreg / syscall / libc-TLS access.
+(def- a64-has-forbidden-tc ((raw str)) -> bool
+  (let ((lo (ascii-lower raw)))
+    (or (a64-has-reg lo "x28") (a64-has-reg lo "w28")
+        (a64-has-reg lo "x18") (a64-has-reg lo "w18")
+        (has-sub lo "tpidr_el0") (has-sub lo "tpidrro_el0") (has-sub lo "\tsvc\t")
+        (has-sub lo "rt_lib_enter") (has-sub lo "rt_lib_attach_tc")
+        (has-sub lo "pthread_getspecific"))))
+
+;; Walk consecutive label blocks from `cur` until `slow-lbl`, rejecting fall-through into `slow-lbl`
+;; and collecting concatenated body and all branch targets.
+(def- macho-collect-fast ((tbl any) (atbl any) (cur str) (slow-lbl str) (steps i64) (last-falls bool) (sb !strbuf) (edges (list str))) -> (list any)
+  (cond
+    ((equal cur slow-lbl)
+     (if last-falls
+       (list "fast body falls through into slow label" "" edges)
+       (list "" (strbuf-to-str sb) edges)))
+    ((or (fx= (len cur) 0) (fx<= steps 0)) (list "fast body did not reach slow label" "" edges))
+    (t
+     (let ((ent (get tbl cur)))
+       (if (null ent)
+         (list "missing fast block" "" edges)
+         (let* ((body (car ent))
+                (next-lbl (cdr ent))
+                (sc (macho-scan-block body atbl))
+                (serr (at sc 0))
+                (all-e (append (at sc 1) (at sc 2)))
+                (falls (at sc 3)))
+           (cond
+             ((not (macho-has-insn-p body)) (list "empty fast block" "" edges))
+             ((fx> (len serr) 0) (list serr "" edges))
+             ((a64-has-forbidden-tc body) (list "forbidden x28/x18/tpidr/svc/TC ref" "" edges))
+             (t (macho-collect-fast tbl atbl next-lbl slow-lbl (fx- steps 1) falls
+                  (strbuf-push-str! sb body) (append all-e edges))))))))))
+
+;; Verify every direct guard/fast branch target is defined locally (never exempting `_getenv` regardless of visit order).
+(def- macho-check-direct ((tbl any) (edges (list str))) -> str
+  (cond
+    ((null edges) "")
+    ((null (get tbl (car edges)))
+     (cat "unresolved direct callee " (car edges)))
+    (t (macho-check-direct tbl (cdr edges)))))
+
+;; Unbounded visited-set CFG walk over every label reachable from guard and fast body (following all branches,
+;; resolved hex targets, and fall-through into the next label). Only an undefined nested external `_getenv`
+;; may remain unresolved; defined `_getenv` is audited like any other label.
+(def- macho-walk-cfg ((tbl any) (atbl any) (wl (list str)) (vis any)) -> str
+  (if (null wl)
+    ""
+    (let* ((lbl (car wl))
+           (rest (cdr wl)))
+      (if (not (null (get vis lbl)))
+        (macho-walk-cfg tbl atbl rest vis)
+        (let ((vis1 (map-put vis lbl t))
+              (ent (get tbl lbl)))
+          (if (null ent)
+            (if (equal lbl "_getenv")
+              (macho-walk-cfg tbl atbl rest vis1)
+              (cat "unresolved callee " lbl))
+            (let* ((body (car ent))
+                   (next-lbl (cdr ent))
+                   (sc (macho-scan-block body atbl))
+                   (serr (at sc 0))
+                   (all-e (append (at sc 1) (at sc 2)))
+                   (falls (at sc 3)))
+              (cond
+                ((not (macho-has-insn-p body)) (cat "empty callee " lbl))
+                ((fx> (len serr) 0) (cat "callee " lbl ": " serr))
+                ((a64-has-forbidden-tc body) (cat "callee " lbl ": forbidden x28/x18/tpidr/svc/TC ref"))
+                (t
+                 (let* ((wl1 (append all-e rest))
+                        (wl2 (if (and falls (fx> (len next-lbl) 0)) (cons next-lbl wl1) wl1)))
+                   (macho-walk-cfg tbl atbl wl2 vis1)))))))))))
+
+;; Audit one Mach-O symbol using pre-indexed `(lbl-tbl . addr-tbl)`.
+(def- macho-audit-sym ((tbl any) (atbl any) (sym str)) -> str
+  (let ((ent (get tbl (cat "_" sym))))
+    (if (null ent)
+      (cat sym ": missing 3-symbol layout")
+      (let* ((g (car ent))
+             (after-g (cdr ent))
+             (gsc (macho-scan-block g atbl))
+             (gerr (at gsc 0))
+             (gbnes (at gsc 1))
+             (gedges (at gsc 2)))
+        (cond
+          ((not (macho-has-insn-p g)) (cat sym ": missing 3-symbol layout"))
+          ((fx> (len gerr) 0) (cat sym ": guard " gerr))
+          ((a64-has-forbidden-tc g) (cat sym ": forbidden x28/x18/tpidr/svc/TC ref"))
+          ((not (fx= (len gbnes) 1)) (cat sym ": guard must have exactly one b.ne"))
+          (t
+           (let* ((slow-lbl (car gbnes))
+                  (sent (get tbl slow-lbl)))
+             (if (or (equal after-g slow-lbl) (null sent) (not (macho-has-insn-p (car sent))))
+               (cat sym ": missing 3-symbol layout")
+               (let* ((fc (macho-collect-fast tbl atbl after-g slow-lbl 256 nil (strbuf-new 256) nil))
+                      (ferr (at fc 0))
+                      (f (at fc 1))
+                      (fedges (at fc 2))
+                      (is-frameless (not (framed-sym-p sym))))
+                 (cond
+                   ((fx> (len ferr) 0) (cat sym ": " ferr))
+                   ((not (macho-has-insn-p f)) (cat sym ": missing 3-symbol layout"))
+                   ((and is-frameless (not (has-sub f "\tb\t"))) (cat sym ": macho frameless fast shim missing tail b"))
+                   ((and (not is-frameless) (not (has-sub f "\tbl\t"))) (cat sym ": macho framed fast shim missing bl"))
+                   ((null fedges) (cat sym ": macho fast shim missing callee"))
+                   (t
+                    (let* ((direct (append gedges fedges))
+                           (derr (macho-check-direct tbl direct))
+                           (cerr (if (fx> (len derr) 0) derr (macho-walk-cfg tbl atbl direct (map)))))
+                      (if (fx> (len cerr) 0) (cat sym ": macho " cerr) "")))))))))))))
+
+(def- a64-disasm-macho-loop ((tbl any) (atbl any) (syms (list str))) -> str
+  (if (null syms)
+    ""
+    (let ((bad (macho-audit-sym tbl atbl (car syms))))
+      (if (fx> (len bad) 0) bad (a64-disasm-macho-loop tbl atbl (cdr syms))))))
+
+(def- a64-disasm-elf-loop ((dis str) (syms (list str))) -> str
   (if (null syms)
     ""
     (let* ((sym (car syms))
-           (p (if macho-p "_" ""))
-           (g (fn-dis dis (cat p sym)))
-           (f (if macho-p (fn-dis-next dis (cat p sym)) (fn-dis dis (cat "xa_lf_fast_" sym))))
-           (s (if macho-p "ok" (fn-dis dis (cat "xa_lf_slow_" sym))))
+           (g (fn-dis dis sym))
+           (f (fn-dis dis (cat "xa_lf_fast_" sym)))
+           (s (fn-dis dis (cat "xa_lf_slow_" sym)))
            (both (cat g "\n" f))
-           (is-frameless (not (framed-sym-p sym)))
            (bad (cond
                   ((or (fx= (len g) 0) (fx= (len f) 0) (fx= (len s) 0)) (cat sym ": missing 3-symbol layout"))
-                  ((or (a64-has-reg both "x28") (a64-has-reg both "w28")
-                       (a64-has-reg both "x18") (a64-has-reg both "w18")
-                       (has-sub both "tpidr_el0") (has-sub both "\tsvc\t")
-                       (has-sub both "rt_lib_enter") (has-sub both "rt_lib_attach_tc"))
-                   (cat sym ": forbidden x28/x18/tpidr/svc/TC ref"))
-                  ((and (not macho-p) (not (has-sub f "rt_zc_"))) (cat sym ": fast shim does not target rt_zc_*"))
-                  ((and macho-p is-frameless (not (has-sub f "\tb\t"))) (cat sym ": macho frameless fast shim missing tail b"))
-                  ((and macho-p (not is-frameless) (not (has-sub f "\tbl\t"))) (cat sym ": macho framed fast shim missing bl"))
+                  ((a64-has-forbidden-tc both) (cat sym ": forbidden x28/x18/tpidr/svc/TC ref"))
+                  ((not (has-sub f "rt_zc_")) (cat sym ": fast shim does not target rt_zc_*"))
                   (t ""))))
-      (if (fx> (len bad) 0) bad (a64-disasm-ok dis (cdr syms) macho-p)))))
+      (if (fx> (len bad) 0) bad (a64-disasm-elf-loop dis (cdr syms))))))
+
+;; Verify all 30 AArch64 entry guards and fast shims are 100% TC-free and target TC-free `rt_zc_*` callees.
+(def- a64-disasm-ok ((dis str) (syms (list str)) (macho-p bool)) -> str
+  (if macho-p
+    (let* ((idx (macho-index-dis dis))
+           (dup (at idx 0)))
+      (if (fx> (len dup) 0) dup (a64-disasm-macho-loop (at idx 1) (at idx 2) syms)))
+    (a64-disasm-elf-loop dis syms)))
+
+;; Build a chain `c0 -> c1 -> ... -> cN` of depth `n` ending with `mov x0, x28` to prove unbounded CFG walk.
+(def- mk-deep-chain ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx> i n)
+    (strbuf-to-str sb)
+    (let* ((line (if (fx= i n)
+                   (cat "l_deep_" (str i) ":\n  10:\te0 03 1c aa\tmov\tx0, x28\n  14:\tc0 03 5f d6\tret\n")
+                   (cat "l_deep_" (str i) ":\n  10:\t00 00 00 94\tbl\tl_deep_" (str (fx+ i 1)) "\n  14:\tc0 03 5f d6\tret\n"))))
+      (mk-deep-chain (fx+ i 1) n (strbuf-push-str! sb line)))))
+
+;; Find the last column-0 label name (`<name>`) appearing strictly before `limit` in `dis`.
+(def- macho-last-label-before-loop ((dis str) (pos i64) (limit i64) (last str)) -> str
+  (if (fx>= pos limit)
+    last
+    (let* ((nl (string-find dis "\n" pos))
+           (end (if (or (fx< nl 0) (fx> nl limit)) limit nl))
+           (lbl (macho-parse-label-line (sub dis pos end)))
+           (next-last (if (fx> (len lbl) 0) lbl last)))
+      (if (or (fx< nl 0) (fx>= nl limit)) next-last (macho-last-label-before-loop dis (fx+ nl 1) limit next-last)))))
+
+;; Replace the first occurrence of `pat` in `s` with `rep` (returns `""` if not found).
+(def- replace-first-bytes ((s str) (pat str) (rep str)) -> str
+  (let ((i (string-find s pat 0)))
+    (if (fx< i 0)
+      ""
+      (cat (sub s 0 i) rep (sub s (fx+ i (len pat)) (len s))))))
+
+;; Build a 4-byte little-endian AArch64 instruction word as raw bytes.
+(def- u32-le-bytes ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> str
+  (cat (bytes-byte b0) (cat (bytes-byte b1) (cat (bytes-byte b2) (bytes-byte b3)))))
+
+;; Build a minimal valid Mach-O disassembly template with customizable guard, fast body, and extra callees.
+(def- mk-mac-sample ((guard-body str) (fast-body str) (extra str)) -> str
+  (cat "\n_alien_sha256:\n" guard-body
+       "l_xa_fast:\n" fast-body
+       "l_xa_slow:\n  20:\tc0 03 5f d6\tret\n"
+       "l_xa_ok:\n  24:\tc0 03 5f d6\tret\n" extra))
+
+;; Additional negative self-tests covering M1-M4 & L1-L2: fast fall-through into slow, `.long` undecoded word,
+;; direct `_getenv` (both alone and after a nested `_getenv`), unresolved external symbol, resolved/unresolved hex
+;; targets, `tbz`/`tbnz`/`b.cond`/`bc.eq`, `b.ne` in fast body and callee, empty fast/callee/slow blocks, duplicate label.
+(def- check-a64-disasm-negatives-extra ((g-ok str) (f-ok str)) -> str
+  (let* ((bad-blk "l_bad:\n  90:\te0 03 1c aa\tmov\tx0, x28\n  94:\tc0 03 5f d6\tret\n")
+         (r-ffall (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 94\tbl\tl_xa_ok\n   c:\t1f 20 03 d5\tnop\n" "")
+                    (list "alien_sha256") t))
+         (r-dlong (a64-disasm-ok (mk-mac-sample g-ok (cat "   8:\t81 03 e0 f8\t.long\t0xf8e00381\n" f-ok) "")
+                    (list "alien_sha256") t))
+         (r-dgenv (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\t_getenv\n" "")
+                    (list "alien_sha256") t))
+         (r-dgo (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 94\tbl\tl_mid\n   c:\t00 00 00 14\tb\t_getenv\n"
+                                 "l_mid:\n  30:\t00 00 00 94\tbl\t_getenv\n  34:\tc0 03 5f d6\tret\n")
+                  (list "alien_sha256") t))
+         (r-unext (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                   "l_c1:\n  30:\t00 00 00 94\tbl\t_malloc\n  34:\tc0 03 5f d6\tret\n")
+                    (list "alien_sha256") t))
+         (r-hexbad (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                    "l_c1:\n  30:\t00 00 00 b5\tcbnz\tx0, 0x200\n  34:\tc0 03 5f d6\tret\nl_hbad:\n 200:\t40 d0 3b d5\tmrs\tx0, TPIDR_EL0\n 204:\tc0 03 5f d6\tret\n")
+                     (list "alien_sha256") t))
+         (r-hexunr (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                    "l_c1:\n  30:\t00 00 00 b5\tcbnz\tx0, 0xdead0\n  34:\tc0 03 5f d6\tret\n")
+                     (list "alien_sha256") t))
+         (r-tbz (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                 (cat "l_c1:\n  30:\t00 00 00 36\ttbz\tx0, #0, l_bad\n  34:\tc0 03 5f d6\tret\n" bad-blk))
+                  (list "alien_sha256") t))
+         (r-tbnz (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                  (cat "l_c1:\n  30:\t00 00 00 37\ttbnz\tx0, #0, l_bad\n  34:\tc0 03 5f d6\tret\n" bad-blk))
+                   (list "alien_sha256") t))
+         (r-bcond (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                   (cat "l_c1:\n  30:\t00 00 00 54\tb.eq\tl_bad\n  34:\tc0 03 5f d6\tret\n" bad-blk))
+                    (list "alien_sha256") t))
+         (r-bceq (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                  (cat "l_c1:\n  30:\t10 00 00 54\tbc.eq\tl_bad\n  34:\tc0 03 5f d6\tret\n" bad-blk))
+                   (list "alien_sha256") t))
+         (r-fbne (a64-disasm-ok (mk-mac-sample g-ok (cat "   8:\t41 00 00 54\tb.ne\tl_bad\n" f-ok) bad-blk)
+                   (list "alien_sha256") t))
+         (r-cbne (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                  (cat "l_c1:\n  30:\t41 00 00 54\tb.ne\tl_bad\n  34:\tc0 03 5f d6\tret\n" bad-blk))
+                   (list "alien_sha256") t))
+         (r-empf (a64-disasm-ok (cat "\nl_xa_slow:\n  20:\tc0 03 5f d6\tret\n_alien_sha256:\n" g-ok "l_xa_fast:\n")
+                   (list "alien_sha256") t))
+         (r-empc (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_empty_c\n" "l_empty_c:\n")
+                   (list "alien_sha256") t))
+         (r-dupl (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                  "l_c1:\n  30:\te0 03 1c aa\tmov\tx0, x28\n  34:\tc0 03 5f d6\tret\nl_c1:\n  38:\tc0 03 5f d6\tret\n")
+                   (list "alien_sha256") t)))
+    (if (and (has-sub r-ffall "falls through") (has-sub r-dlong "undecoded")
+             (has-sub r-dgenv "unresolved direct") (has-sub r-dgo "unresolved direct")
+             (has-sub r-unext "unresolved callee") (has-sub r-hexbad "forbidden")
+             (has-sub r-hexunr "unresolved hex") (has-sub r-tbz "forbidden")
+             (has-sub r-tbnz "forbidden") (has-sub r-bcond "forbidden") (has-sub r-bceq "forbidden")
+             (has-sub r-fbne "forbidden") (has-sub r-cbne "forbidden")
+             (has-sub r-empf "empty fast") (has-sub r-empc "empty callee")
+             (has-sub r-dupl "duplicate Mach-O label"))
+      ""
+      (cat "ffall=" r-ffall " dlong=" r-dlong " dgenv=" r-dgenv " dgo=" r-dgo " unext=" r-unext
+           " hexbad=" r-hexbad " hexunr=" r-hexunr " tbz=" r-tbz " tbnz=" r-tbnz " bcond=" r-bcond
+           " bceq=" r-bceq " fbne=" r-fbne " cbne=" r-cbne " empf=" r-empf " empc=" r-empc " dupl=" r-dupl))))
+
+;; Negative self-tests for `a64-disasm-ok`: live patched `TPIDR_EL0`, `TPIDRRO_EL0`, alias/inner labels,
+;; deep >10-call chain, branch/hex/fallthrough/undecoded/direct-_getenv/empty/duplicate-label/TC callee mutants.
+(def- check-a64-disasm-negatives ((wd str) (oda str) (a642 str) (dmac str) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((guard-16 (cat (u32-le-bytes 9 0 0 144)
+                        (cat (u32-le-bytes 41 1 0 145)
+                             (cat (u32-le-bytes 41 253 223 200) (u32-le-bytes 63 5 0 241)))))
+         (tpidr-16 (cat (u32-le-bytes 64 208 59 213) (sub guard-16 4 16)))
+         (mut-a64 (replace-first-bytes (read-file a642) guard-16 tpidr-16))
+         (mut-o (sh/path-join wd "cabi_a64_tpidr_mut.o"))
+         (_wm (if (fx> (len mut-a64) 0) (write-file mut-o mut-a64) nil))
+         (real-dis (if (fx> (len mut-a64) 0) (must-run (list oda "-d" mut-o) "od a64 tpidr mut") ""))
+         (r-live (if (and (fx> (len real-dis) 0) (has-sub (ascii-lower real-dis) "tpidr_el0"))
+                   (a64-disasm-ok real-dis (cabi-syms) nil) ""))
+         (g-ok "   0:\t41 00 00 54\tb.ne\tl_xa_slow\n")
+         (f-ok "   8:\t00 00 00 14\tb\tl_xa_ok\n")
+         (r-pos (a64-disasm-ok (mk-mac-sample g-ok f-ok "") (list "alien_sha256") t))
+         (r-tpidrro (a64-disasm-ok (mk-mac-sample (cat "   0:\t60 d0 3b d5\tmrs\tx0, TPIDRRO_EL0\n" g-ok) f-ok "") (list "alien_sha256") t))
+         (r-alias (a64-disasm-ok (mk-mac-sample (cat "l_alias:\n" g-ok) (cat "   4:\te0 03 1c aa\tmov\tx0, x28\n" f-ok) "") (list "alien_sha256") t))
+         (r-inner-f (a64-disasm-ok (mk-mac-sample g-ok (cat f-ok "l_in_f:\n   c:\te0 03 1c aa\tmov\tx0, x28\n") "") (list "alien_sha256") t))
+         (r-inner-c (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                     "l_c1:\n  30:\t1f 20 03 d5\tnop\nl_c1_in:\n  34:\t40 d0 3b d5\tmrs\tx0, TPIDR_EL0\n  38:\tc0 03 5f d6\tret\n")
+                      (list "alien_sha256") t))
+         (r-deep (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_deep_0\n" (mk-deep-chain 0 12 (strbuf-new 512)))
+                   (list "alien_sha256") t))
+         (r-cbz (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                 "l_c1:\n  30:\t00 00 00 b4\tcbz\tx0, l_bad\n  34:\tc0 03 5f d6\tret\nl_bad:\n  38:\te0 03 1c aa\tmov\tx0, x28\n  3c:\tc0 03 5f d6\tret\n")
+                  (list "alien_sha256") t))
+         (r-blr (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                 "l_c1:\n  30:\t20 01 3f d6\tblr\tx9\n  34:\tc0 03 5f d6\tret\n")
+                  (list "alien_sha256") t))
+         (r-off (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                 "l_c1:\n  30:\t00 00 00 14\tb\tl_xa_ok+0x4\n")
+                  (list "alien_sha256") t))
+         (r-guard-bl (a64-disasm-ok (mk-mac-sample (cat "   0:\t00 00 00 94\tbl\tl_bad\n" g-ok) f-ok
+                                      "l_bad:\n  30:\te0 03 1c aa\tmov\tx0, x28\n  34:\tc0 03 5f d6\tret\n")
+                       (list "alien_sha256") t))
+         (r-getenv (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                    "l_c1:\n  30:\t00 00 00 94\tbl\t_getenv\n  34:\tc0 03 5f d6\tret\n_getenv:\n  38:\te0 03 1c aa\tmov\tx0, x28\n  3c:\tc0 03 5f d6\tret\n")
+                     (list "alien_sha256") t))
+         (r-2bne (a64-disasm-ok (mk-mac-sample (cat "   0:\t41 00 00 54\tb.ne\tl_xa_fast\n" g-ok) f-ok "")
+                   (list "alien_sha256") t))
+         (r-empty (a64-disasm-ok (cat "\n_alien_sha256:\n" g-ok "l_xa_fast:\nl_xa_slow:\n  20:\tc0 03 5f d6\tret\n")
+                    (list "alien_sha256") t))
+         (r-empty-s (a64-disasm-ok (cat "\n_alien_sha256:\n" g-ok "l_xa_fast:\n" f-ok "l_xa_slow:\n")
+                      (list "alien_sha256") t))
+         (r-pth (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
+                                 "l_c1:\n  30:\t00 00 00 94\tbl\t_pthread_getspecific\n  34:\tc0 03 5f d6\tret\n")
+                  (list "alien_sha256") t))
+         (pidx (string-find dmac "bl\t_pthread_getspecific" 0))
+         (real-tc-lbl (if (fx< pidx 0) "" (macho-last-label-before-loop dmac 0 pidx "")))
+         (r-real-tc (if (fx= (len real-tc-lbl) 0) ""
+                      (a64-disasm-ok
+                        (cat dmac "\n_alien_mut_sha256:\n   0:\t41 00 00 54\tb.ne\tl_xa_mut_s\n"
+                             "l_xa_mut_f:\n   4:\t00 00 00 14\tb\t" real-tc-lbl "\n"
+                             "l_xa_mut_s:\n   8:\tc0 03 5f d6\tret\n")
+                        (list "alien_mut_sha256") t)))
+         (r-extra (check-a64-disasm-negatives-extra g-ok f-ok)))
+    (chk st (and (fx= (len r-pos) 0) (has-sub r-live "forbidden") (has-sub r-tpidrro "forbidden")
+                 (has-sub r-alias "forbidden") (has-sub r-inner-f "forbidden") (has-sub r-inner-c "forbidden")
+                 (has-sub r-deep "forbidden") (has-sub r-cbz "forbidden") (has-sub r-blr "indirect")
+                 (has-sub r-off "offset") (has-sub r-guard-bl "forbidden") (has-sub r-getenv "forbidden")
+                 (has-sub r-2bne "exactly one b.ne") (fx> (len r-empty) 0) (has-sub r-empty-s "missing 3-symbol")
+                 (has-sub r-pth "forbidden") (has-sub r-real-tc "forbidden") (fx= (len r-extra) 0))
+      "AArch64 disassembly audit rejects all 31 TPIDR/branch/hex/fallthrough/.long/direct-_getenv/empty/dup/TC mutants"
+      (cat "pos=" r-pos " live=" r-live " ro=" r-tpidrro " al=" r-alias " inf=" r-inner-f " inc=" r-inner-c
+           " deep=" r-deep " cbz=" r-cbz " blr=" r-blr " off=" r-off " gbl=" r-guard-bl " env=" r-getenv
+           " 2bne=" r-2bne " emp=" r-empty " pth=" r-pth " rtc=" r-real-tc " extra=" r-extra))))
 
 ;; Compile `lib/crypto_cabi.aln` across targets, check zero-bloat dead-stripping and no-TC disassembly.
 (def- check-targets-and-disasm ((wd str) (odx (? str)) (oda (? str)) (st (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -193,10 +697,12 @@
                (let* ((d-a1 (a64-disasm-ok (must-run (list oda "-d" a641) "od a641") (cabi-syms) nil))
                       (d-a2 (a64-disasm-ok (must-run (list oda "-d" a642) "od a642") (cabi-syms) nil))
                       (d-aa (a64-disasm-ok (must-run (list oda "-d" aand) "od aand") (cabi-syms) nil))
-                      (d-mc (a64-disasm-ok (must-run (list oda "-d" mac) "od mac") (cabi-syms) t)))
-                 (chk s3 (and (fx= (len d-a1) 0) (fx= (len d-a2) 0) (fx= (len d-aa) 0) (fx= (len d-mc) 0))
-                   "AArch64 linux/android/apple -O1/-O2 entry + fast shims have zero x28/x18/tpidr/svc/TC access"
-                   (cat d-a1 " " d-a2 " " d-aa " " d-mc)))))
+                      (dmac (run-mac-objdump oda mac))
+                      (d-mc (a64-disasm-ok dmac (cabi-syms) t))
+                      (s3b (chk s3 (and (fx= (len d-a1) 0) (fx= (len d-a2) 0) (fx= (len d-aa) 0) (fx= (len d-mc) 0))
+                             "AArch64 linux/android/apple -O1/-O2 entry + fast shims have zero x28/x18/tpidr/svc/TC access"
+                             (cat d-a1 " " d-a2 " " d-aa " " d-mc))))
+                 (check-a64-disasm-negatives wd oda a642 dmac s3b))))
          (re (sh/which "readelf")))
     (if (null re)
       (progn (print "[SKIP] ELF .note.alien.leaf + -g DWARF frame check: readelf not found") s4)

@@ -19,10 +19,14 @@
 
   ;; Run argv and return stdout; raise on non-zero exit status.
   (def must-run ((argv (list str)) (label str)) -> str (!io !exec)
-    (let ((r (sh/exec-cmd argv "")))
+    (let* ((r (sh/exec-cmd argv ""))
+           (out (cat (at r 1) (at r 2))))
       (if (fx= (at r 0) 0)
         (at r 1)
-        (error (cat label " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+        (let ((hint (if (has-sub out "file format not recognized")
+                      " (install llvm-objdump with AArch64 support for Apple Mach-O objects)"
+                      "")))
+          (error (cat label " failed (rc=" (str (at r 0)) "): " out hint))))))
 
   ;; Accumulate completed output without recursing on the call stack.
   (def- run-rows ((prefix (list str)) (rows (list CommandRow)) (rev-out (list str))) -> (list str) (!io !exec)
@@ -479,11 +483,11 @@
   (def x64-has-post-call-wipe16 ((d str) (callee str)) -> bool
     (post-call-wipe16-scan (collect-decoded-lines (s/split-char d 10) nil) nil callee "" ""))
 
-  ;; Find an objdump supporting AArch64 objects.
+  ;; Find an objdump supporting AArch64 objects (prefer llvm-objdump so Apple Mach-O objects also work).
   (def find-a64-objdump () -> (? str) (!fs-ro !exec)
     (let ((r (sh/exec-cmd
                (list "/bin/sh" "-c"
-                 "for b in /usr/local/bin/objdump llvm-objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --info 2>&1 | grep -qi aarch64; then command -v \"$b\"; exit 0; fi; fi; done")
+                 "for b in llvm-objdump /usr/local/bin/objdump aarch64-linux-gnu-objdump /usr/bin/objdump; do if command -v \"$b\" >/dev/null 2>&1; then if \"$b\" --version 2>&1 | grep -qiE '^[[:space:]]+aarch64[[:space:]]+-' || \"$b\" --info 2>&1 | grep -qi aarch64; then command -v \"$b\"; exit 0; fi; fi; done")
                "")))
       (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0)) (s/trim (at r 1)) nil)))
 )
