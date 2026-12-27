@@ -617,7 +617,7 @@
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"
       "tests/touch/leaf_s/ios_uikit_parity_refs.aln"
-      "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln"
+      "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln" "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_d.aln"
       "tests/touch/c11/ios_smoke_abi_emit.aln"
       "tests/touch/c11/test_ios_smoke.aln"
       "tests/touch/leaf_s/test_jni_leaf_s.aln"
