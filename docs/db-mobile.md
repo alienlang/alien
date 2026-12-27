@@ -444,7 +444,7 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
 - **Native & Wasm32 Test Suites (`make test-db-mobile`)** include:
   - [`c_store_conformance_suite.aln`](../tests/db_mobile/c_core/c_store_conformance_suite.aln) (`1,003` S1-S10
     checks: C core under `ASan+UBSan`, full native suite under trapping `UBSan` and `Valgrind Memcheck`),
-    [`posix_fault_test.c`](../tests/db_mobile/c_core/posix_fault_test.c) (`150` fault-injection checks under
+    [`posix_fault_suite.aln`](../tests/db_mobile/c_core/posix_fault_suite.aln) (`150` fault-injection checks under
     `ASan+UBSan`, plus `381` `full_engine_crash_matrix` checks under trapping UBSan: `ENOSPC`, short writes,
     `EIO` `fsync` quarantine, corrupt manifest fallback, `fork()`/`SIGKILL` across
     create/commit/rotate/destroy), [`platform_qual_suite.aln`](../tests/db_mobile/c_core/platform_qual_suite.aln)

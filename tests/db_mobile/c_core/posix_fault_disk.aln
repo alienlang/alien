@@ -6,23 +6,19 @@
           regular-file file-fragment flip-byte fd-count)
 
   (extern-c c-admn "adm_admn_slot_header" ((p c-ptr) (n u64) (out c-ptr)) -> i32)
-  (extern-c c-pread "adm_fault_pread" ((fd i32) (p c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)
-  (extern-c c-pwrite "adm_fault_pwrite" ((fd i32) (p c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)
-  (extern-c c-eintr "adm_fault_is_eintr" ((err i32)) -> bool)
-  (extern-c c-write-all "adm_fault_write_notification" ((fd i32) (p c-ptr) (n u64)) -> bool)
 
   ;; Recursively read until exactly n bytes arrive or fail at EOF/error.
   (def- read-exact ((fd i64) (p int) (n i64) (off int) (err int)) -> bool !ffi
     (if (fx= n 0) t
-      (let ((got (c-pread fd p n off err)))
+      (let ((got (fx/pread-at fd p n off err)))
         (cond
           ((fx> got 0) (read-exact fd (ffi-ptr-add p got) (fx- n got) (+ off got) err))
-          ((and (fx< got 0) (c-eintr (ffi-read-i32 err 0))) (read-exact fd p n off err))
+          ((and (fx< got 0) (tf/eintr-p (ffi-read-i32 err 0))) (read-exact fd p n off err))
           (t nil)))))
 
   ;; Read exact bytes without interpreting missing or truncated input as zeros.
   (def file-fragment ((path str) (off int) (n i64)) -> (? str) (!io !ffi)
-    (let ((fd (tf/fd-open path (tf/flag-id 6))))
+    (let ((fd (tf/fd-open path (tf/o-rdonly-nofollow))))
       (if (fx< fd 0) nil
         (let* ((p (fx/checked-alloc n)) (err (fx/checked-alloc 4))
                (bytes (if (read-exact fd p n off err) (ffi-read-str p n) nil))
@@ -32,12 +28,12 @@
 
   ;; Mutate one exact byte without simulating a subsequent flush.
   (def flip-byte ((path str) (off int)) -> bool (!io !ffi)
-    (let ((fd (tf/fd-open path (tf/flag-id 7))))
+    (let ((fd (tf/fd-open path (tf/o-rdwr-nofollow))))
       (if (fx< fd 0) nil
         (let* ((p (fx/checked-alloc 1)) (err (fx/checked-alloc 4))
                (ok (and (read-exact fd p 1 off err)
                         (progn (ffi-write-u8 p 0 (fxxor (ffi-read-u8 p 0) 255))
-                               (fx= (c-pwrite fd p 1 off err) 1))))
+                               (fx= (fx/pwrite-at fd p 1 off err) 1))))
                (closed (tf/fd-close fd)))
           (tf/xfree err) (tf/xfree p)
           (and ok (fx= closed 0))))))
@@ -130,16 +126,16 @@
 
   ;; Copy a file in fixed-size chunks, preserving I/O and close failures.
   (def- copy-bytes ((src i64) (dst i64) (p int) (err int) (off int)) -> bool !ffi
-    (let ((n (c-pread src p 4096 off err)))
+    (let ((n (fx/pread-at src p 4096 off err)))
       (cond
         ((fx= n 0) t)
-        ((fx> n 0) (and (c-write-all dst p n) (copy-bytes src dst p err (+ off n))))
-        ((c-eintr (ffi-read-i32 err 0)) (copy-bytes src dst p err off))
+        ((fx> n 0) (and (fx/notice-out dst p n) (copy-bytes src dst p err (+ off n))))
+        ((tf/eintr-p (ffi-read-i32 err 0)) (copy-bytes src dst p err off))
         (t nil))))
 
   ;; Do not follow symlinks or replace existing targets when cloning a fixture.
   (def- clone-file ((src str) (dst str)) -> bool (!io !ffi)
-    (let ((s (tf/fd-open src (tf/flag-id 6))))
+    (let ((s (tf/fd-open src (tf/o-rdonly-nofollow))))
       (if (fx< s 0) nil
         (let* ((d (tf/fd-open-mode dst (tf/o-create-excl-wr) 384))
                (p (fx/checked-alloc 4096)) (err (fx/checked-alloc 4))

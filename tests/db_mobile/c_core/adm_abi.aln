@@ -1,0 +1,98 @@
+;;; tests/db_mobile/c_core/adm_abi.aln -- The C ABI facts that the native db_mobile suites rely on, as one table.
+;;;
+;;; adm_abi_check.aln turns every row into C11 static assertions against ext/db_mobile/core/adm_core.h and the system headers,
+;;; so a row that no longer matches its header fails to compile. The suites also use some of these offsets as plain numbers.
+;;;
+;;; A number is either the same on every host or a triple: Linux x86-64, Linux AArch64, macOS arm64 (nil: not used there).
+
+(module adm_abi
+  (export abi-table abi-off abi-width abi-get abi-set! abi-size abi-const)
+
+  ;; Rows (struct size (member offset size) ...).
+  (def- struct-rows () -> (list any)
+    '(("AdmFaultHooks" 240 ("override_class" 0 4) ("override_free_space" 8 8) ("override_boot_mode" 16 4) ("override_boot_id" 20 129)
+       ("override_mountinfo" 152 8) ("fail_op" 160 4) ("fail_match_name" 168 8) ("fail_errno" 176 4) ("fail_countdown" 180 4)
+       ("fail_once" 184 1) ("step_hook" 192 8) ("step_hook_ctx" 200 8) ("flush_file_count" 208 8) ("flush_dir_count" 216 8)
+       ("class_probe_count" 224 8))
+      ("AdmStore" (83192 83200 83216) ("ancestry_flushed_class" 2178 1) ("faults" (82952 82960 82976) 240))
+      ("AdmStoreHandle" 4736 ("enc_name" 129 241) ("ed_id" 370 17) ("writable" 400 1) ("dur_degraded" 401 1) ("was_unstable" 402 1)
+       ("stable_valid" 403 1) ("poisoned" 417 1) ("dir_dirty" 418 1) ("ed_fd" 428 4) ("m0_fd" 432 4) ("m1_fd" 436 4)
+       ("active_log_fd" 440 4) ("active_log_seq" 448 8) ("ed_stat_valid" 456 1) ("cached_m0" 2552 8) ("cached_m0_len" 2560 8)
+       ("cached_m1" 2568 8) ("cached_m1_len" 2576 8) ("cached_eng_valid" 2586 1) ("cached_eng_cnt" 2592 8))
+      ("AdmCreateFiles" 48 ("genesis" 0 8) ("genesis_len" 8 8) ("log1_hdr" 16 8) ("log1_hdr_len" 24 8) ("manifest0" 32 8)
+       ("manifest0_len" 40 8))
+      ("AdmStoreOpenOpts" 2 ("require_writable" 0 1) ("read_only_requested" 1 1))
+      ("AdmCreationRec" 280 ("mode" 0 1) ("cls" 1 1) ("heap_budget" 8 8) ("ed_id" 16 17) ("enc_name" 33 241))
+      ("AdmDestroyRec" 260 ("mode" 0 1) ("cls" 1 1) ("ed_id" 2 17) ("enc_name" 19 241))
+      ("AdmWriteFailedRec" 388 ("boot_known" 0 1) ("boot_id" 1 129) ("ed_id" 130 17) ("enc_name" 147 241))
+      ("AdmSlotHeader" 24 ("generation" 0 8) ("dur_mode" 8 1) ("dur_class" 9 1) ("heap_budget" 16 8))
+      ("AdmEdClass" 944 ("state" 0 4) ("has_destroying" 21 1) ("evidence_of_use" 856 1))
+      ("AdmConfig" 32 ("root_dir" 0 8) ("container_dir" 8 8) ("process_budget_bytes" 16 8) ("max_open_slots" 24 4) ("reserved" 28 4))
+      ("AdmSealKeyConfig" 64 ("db_id" 0 8) ("db_id_len" 8 8) ("dek_atrest" 16 8) ("dek_atrest_len" 24 8) ("group_id" 32 8)
+       ("dek_sync" 40 8) ("dek_sync_len" 48 8) ("min_generation" 56 8))
+      ("AdmOpenOpts" 24 ("require_writable" 0 4) ("mmap_override" 4 4) ("open_defs_mv" 8 8) ("open_defs_mv_len" 16 8))
+      ("AdmOpenOptsV2" 40 ("struct_size" 0 4) ("abi_version" 4 4) ("require_writable" 8 4) ("mmap_override" 12 4) ("open_defs_mv" 16 8)
+       ("open_defs_mv_len" 24 8) ("open_verify" 32 4) ("seg_format_override" 36 4))
+      ("struct timespec" 16 ("tv_sec" 0 8) ("tv_nsec" 8 8))
+      ("struct pollfd" 8 ("fd" 0 4) ("events" 4 2) ("revents" 6 2))
+      ("struct stat" (144 128 144) ("st_dev" 0 (8 8 4)) ("st_mode" (24 16 4) (4 4 2)) ("st_nlink" (16 20 6) (8 4 2))
+       ("st_size" (48 48 96) 8))))
+
+  ;; Rows (C-expression value). In a row that ends in <= the expression may be smaller: it is the size of a part of a buffer.
+  (def- const-rows () -> (list any)
+    '(("O_RDONLY" 0) ("O_WRONLY" 1) ("O_RDWR" 2)
+      ("O_CREAT" (64 64 512)) ("O_EXCL" (128 128 2048)) ("O_TRUNC" (512 512 1024)) ("O_APPEND" (1024 1024 8))
+      ("O_CLOEXEC" (524288 524288 16777216)) ("O_NOFOLLOW" (131072 32768 256)) ("O_DIRECTORY" (65536 16384 1048576))
+      ("AT_REMOVEDIR" (512 512 128)) ("AT_FDCWD" (-100 -100 -2)) ("F_OK" 0) ("F_GETFD" 1) ("F_FULLFSYNC" (nil nil 51))
+      ("LOCK_EX | LOCK_NB" 6) ("POLLIN" 1) ("CLOCK_REALTIME" 0) ("CLOCK_MONOTONIC" (1 1 6))
+      ("ENOENT" 2) ("EINTR" 4) ("EIO" 5) ("ENOSPC" 28) ("EAGAIN" (11 11 35)) ("EWOULDBLOCK" (11 11 35)) ("SIGKILL" 9)
+      ("S_IFMT" 61440) ("S_IFLNK" 40960) ("S_IFDIR" 16384) ("S_IFREG" 32768)
+      ("WIFSIGNALED(9) && WTERMSIG(9) == 9 && !WIFSIGNALED(256)" (1 1 nil))
+      ("WIFEXITED(256) && WEXITSTATUS(256) == 1 && !WIFEXITED(9)" (1 1 nil))
+      ("W_EXITCODE(1, 0)" 256) ("W_EXITCODE(0, 9)" 9)
+      ("offsetof(struct dirent, d_reclen)" 16) ("sizeof(((struct dirent *)0)->d_reclen)" 2) ("offsetof(struct dirent, d_name)" (19 19 21)) ("offsetof(struct utsname, sysname)" 0)
+      ("offsetof(struct utsname, machine)" (260 260 nil)) ("sizeof(struct utsname)" 2048 <=)
+      ("sizeof(pthread_mutex_t)" 64 <=) ("sizeof(pthread_cond_t)" 64 <=) ("sizeof(pthread_t)" 8)
+      ("sizeof(void *)" 8) ("sizeof(size_t)" 8) ("sizeof(ssize_t)" 8) ("sizeof(off_t)" 8) ("sizeof(int)" 4) ("sizeof(bool)" 1)
+      ("sizeof(pid_t)" 4) ("sizeof(AdmStatus)" 4)
+      ("ADM_FAULT_NONE" 0) ("ADM_FAULT_FILE_WRITE" 1) ("ADM_FAULT_FILE_FLUSH" 2) ("ADM_DUR_CLASS_POWER" 2)
+      ("ADM_ADMP_MIN_BYTES" 21) ("ADM_ADMR_MAX_BYTES" 4194304) ("ADM_OK" 0) ("ADM_SEG_KIND_ROWS" 2) ("ADM_SEG_KIND_REGISTERS" 3) ("ADM_ABI_ERR_NO_RESP" -5) ("ADM_ABI_ERR_RESP_PENDING" -6)
+      ("ADM_CMD_OPEN" 1) ("ADM_CMD_EXEC" 2) ("ADM_CMD_READ" 3) ("ADM_CMD_CLOSE" 4) ("ADM_CMD_SHUTDOWN" 0)))
+
+  ;; The row of xs named n.
+  (def- row ((n any) (xs (list any))) -> any
+    (cond ((null xs) (error (cat "adm_abi: no row " (str n)))) ((equal (car (car xs)) n) (car xs)) (t (row n (cdr xs)))))
+
+  ;; The row of member m of struct s.
+  (def- member-row ((s any) (m any)) -> any (row m (cddr (row s (struct-rows)))))
+
+  ;; Code for table number v. A triple becomes a vector, out of which host-pick of adm_test_ffi.aln takes this host's number.
+  (def- num ((v any)) -> any (if (pairp v) (cons 'vec v) v))
+
+  ;; (abi-table): the two row lists as quoted data.
+  (defmacro abi-table () `'(,(struct-rows) ,(const-rows)))
+
+  ;; (abi-off "struct" "member"): the offset of the member.
+  (defmacro abi-off (s m) (num (nth 1 (member-row s m))))
+
+  ;; (abi-width "struct" "member"): the size of the member in bytes.
+  (defmacro abi-width (s m) (num (nth 2 (member-row s m))))
+
+  ;; (abi-size "struct"): the size of the struct in bytes.
+  (defmacro abi-size (s) (num (nth 1 (row s (struct-rows)))))
+
+  ;; (abi-const "C expression"): the value of the expression.
+  (defmacro abi-const (c) (num (nth 1 (row c (const-rows)))))
+
+  ;; Builtin that reads or writes a member of sz bytes. Only 1-, 4- and 8-byte members have one.
+  (def- io-op ((sz any) (b any) (w any) (q any)) -> any
+    (cond ((equal sz 1) b) ((equal sz 4) w) ((equal sz 8) q) (t (error "adm_abi: no accessor for this member size"))))
+
+  ;; (abi-get "struct" "member" p) and (abi-set! "struct" "member" p v): the member of the struct at p. 4-byte members are
+  ;; signed and 8-byte members unsigned. The calls are built with list, since a module's macro template may not name them.
+  (defmacro abi-get (s m p)
+    (let ((r (member-row s m))) (list (io-op (nth 2 r) 'ffi-read-u8 'ffi-read-i32 'ffi-read-u64) p (num (nth 1 r)))))
+
+  ;; (abi-set! "struct" "member" p v): stores v in that member, with the same builtins as abi-get.
+  (defmacro abi-set! (s m p v)
+    (let ((r (member-row s m))) (list (io-op (nth 2 r) 'ffi-write-u8 'ffi-write-i32 'ffi-write-u64) p (num (nth 1 r)) v))))

@@ -1,21 +1,16 @@
 ;;; Store-layer fork/SIGKILL recovery, mmap boundaries, and torn streaming writes.
 (module posix_fault_crash
   (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-set!))
   (import posix_fault_fixture :as fx)
   (export lifecycle torn-mmap child-require wait-for-kill reap-with-report torn-write-all)
 
   (extern-c c-pipe "pipe" ((fd c-ptr)) -> i32)
   (extern-c c-fork "fork" () -> i32)
-  (extern-c c-kill "adm_fault_kill" ((pid i32)) -> i32)
-  (extern-c c-killed "adm_fault_was_killed" ((status i32)) -> bool)
   (extern-c c-pause "pause" () -> i32)
   (extern-c c-exit "_exit" ((status i32)) -> void)
-  (extern-c c-notice-in "adm_fault_read_notification" ((fd i32) (p c-ptr) (n u64)) -> bool)
-  (extern-c c-notice-out "adm_fault_write_notification" ((fd i32) (p c-ptr) (n u64)) -> bool)
   (extern-c c-symlink "symlink" ((target c-str) (link c-str)) -> i32)
   (extern-c c-destroy-name "adm_store_destroy_name" ((st c-ptr) (name c-str)) -> i32)
-  (extern-c c-step "adm_fault_set_step"
-    ((st c-ptr) (hook (c-fn ((ctx c-ptr) (step c-ptr) (name c-ptr) (ed c-ptr)) -> void)) (ctx c-ptr)) -> void)
   (extern-c c-prep "adm_store_handle_prepare_mutation" ((h c-ptr)) -> i32)
   (extern-c c-flush "adm_store_handle_flush_file" ((h c-ptr) (name c-str)) -> i32)
   (extern-c c-delete "adm_store_handle_delete_file" ((h c-ptr) (name c-str)) -> i32)
@@ -24,11 +19,6 @@
   (extern-c c-file-size "adm_store_handle_file_size" ((h c-ptr) (name c-str) (out c-ptr)) -> i32)
   (extern-c c-mmap-seg "adm_store_handle_mmap_segment" ((h c-ptr) (name c-str) (size u64) (kind i32) (base c-ptr) (out c-ptr)) -> i32)
   (extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
-  (extern-c c-set-write "adm_fault_set_pwrite"
-    ((hook (c-fn ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)) (state c-ptr)) -> void)
-  (extern-c c-write-state "adm_fault_pwrite_state" () -> c-ptr)
-  (extern-c c-pwrite "adm_fault_pwrite" ((fd i32) (p c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)
-  (extern-c c-eintr "adm_fault_is_eintr" ((err i32)) -> bool)
 
   ;; Child errors fail the parent's bounded handshake instead of leaving a stalled process.
   (def child-require ((ok bool) (code i64)) -> i64 !ffi
@@ -40,13 +30,14 @@
   ;; Send one byte only after reaching the requested crash point.
   (def- announce ((fd i64) (signal int)) -> i64 !ffi
     (ffi-write-u8 signal 0 75)
-    (child-require (c-notice-out fd signal 1) 97)
+    (child-require (fx/notice-out fd signal 1) 97)
     (tf/fd-close fd)
     (wait-for-kill))
 
   ;; Match the lifecycle step inside the production store's callback.
   ;; The Alien-owned block contains target selector, notification FD, and signal byte.
   (def- step-hook ((ctx int) (step int) (_name int) (_ed int)) -> i64 !ffi
+    (tf/will-read ctx 12 4)
     (let ((wanted (if (fx= (ffi-read-i32 ctx 0) 0) "create.before_created" "destroy.after_barrier")))
       (if (equal (tf/read-cstr step 64) wanted) (announce (ffi-read-i32 ctx 4) (ffi-ptr-add ctx 8)) 0)))
 
@@ -55,13 +46,13 @@
     (let* ((signal (fx/checked-alloc 1)) (status (fx/checked-alloc 4))
            (ok (if (fx<= pid 0)
                  (progn (tf/fd-close fd) (tf/chk-ok chk nil "fork_sigkill: fork failed"))
-                 (let* ((got-k (and (c-notice-in fd signal 1) (fx= (ffi-read-u8 signal 0) 75)))
-                        (got-report (or (= out 0) (and got-k (c-notice-in fd out n)))))
+                 (let* ((got-k (and (fx/notice-in fd signal 1) (fx= (ffi-read-u8 signal 0) 75)))
+                        (got-report (or (= out 0) (and got-k (fx/notice-in fd out n)))))
                    (tf/fd-close fd)
                    (tf/chk-ok chk (and got-k got-report) label)
-                   (let ((rc (c-kill pid)))
+                   (let ((rc (tf/kill-child pid)))
                      (if got-k (tf/chk-ok chk (fx= rc 0) "fork_sigkill: kill(SIGKILL)") nil))
-                   (let ((killed (and (fx= (tf/waitpid-eintr pid status) pid) (c-killed (ffi-read-i32 status 0)))))
+                   (let ((killed (and (fx= (tf/waitpid-eintr pid status) pid) (tf/killed-p (ffi-read-i32 status 0)))))
                      (tf/chk-ok chk killed "fork_sigkill: waitpid confirms SIGKILL")
                      (and got-k got-report killed))))))
       (tf/xfree status) (tf/xfree signal) ok))
@@ -77,7 +68,9 @@
       (ffi-write-i32 ctx 0 step) (ffi-write-i32 ctx 4 fd)
       (if (or (fx= step 0) (fx= step 3))
         (progn
-          (c-step st (ffi-callback step-hook ((ctx c-ptr) (step c-ptr) (name c-ptr) (ed c-ptr)) -> void) ctx)
+          (abi-set! "AdmFaultHooks" "step_hook" (tf/faults st)
+                    (ffi-callback step-hook ((ctx c-ptr) (step c-ptr) (name c-ptr) (ed c-ptr)) -> void))
+          (abi-set! "AdmFaultHooks" "step_hook_ctx" (tf/faults st) ctx)
           (if (fx= step 0) (fx/create-store st name 64 165 (fx/checked-alloc 17)) (c-destroy-name st name))
           (c-exit 3) 3)
         (let ((h (fx/checked-alloc (tf/sizeof-store-handle))))
@@ -138,16 +131,16 @@
   (def torn-write-all ((fd i64) (buf int) (n int) (off int) (err int)) -> i64 !ffi
     (if (= n 0)
       0
-      (let ((rc (c-pwrite fd buf n off err)))
+      (let ((rc (fx/pwrite-at fd buf n off err)))
         (cond
           ((fx> rc 0) (torn-write-all fd (ffi-ptr-add buf rc) (- n rc) (+ off rc) err))
-          ((and (fx< rc 0) (c-eintr (ffi-read-i32 err 0))) (torn-write-all fd buf n off err))
+          ((and (fx< rc 0) (tf/eintr-p (ffi-read-i32 err 0))) (torn-write-all fd buf n off err))
           (t (child-require nil 99))))))
 
   ;; Cut the second 256-byte segment write after 73 bytes, before publication.
   (def- torn-hook ((fd i64) (name int) (buf int) (n int) (off int) (err int)) -> i64 !ffi
     (if (and (>= off 256) (tf/str-starts-with (tf/read-cstr name 64) "seg-3-"))
-      (let* ((state (c-write-state))
+      (let* ((state (fx/hook-state))
              (part
                (cond
                  ((> n 73) 73)
@@ -156,7 +149,7 @@
         (child-require (> part 0) 98)
         (torn-write-all fd buf part off err)
         (announce (ffi-read-i32 state 0) (ffi-ptr-add state 4)))
-      (c-pwrite fd buf n off err)))
+      (fx/pwrite-at fd buf n off err)))
 
   ;; Reopen in the child and stream chunks through the injection hook.
   (def- torn-child ((f fx/FaultFixture) (wr i64) (seg str)) -> i64 (!io !ffi)
@@ -166,7 +159,7 @@
       (child-require (fx= (fx/open-store st (fx/fixture-name f) t h) 0) 3)
       (child-require (fx= (c-prep h) 0) 4)
       (ffi-write-i32 state 0 wr)
-      (c-set-write (ffi-callback torn-hook ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64) state)
+      (fx/hook-writes! (ffi-callback torn-hook ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64) state)
       (child-require (fx= (fx/write-file h "seg-3-1.adms" 0 (sub seg 0 256) t) 0) 5)
       (fx/write-file h "seg-3-1.adms" 256 (sub seg 256 512) nil)
       (c-exit 5) 5))

@@ -5,12 +5,6 @@
   (import posix_fault_crash :as crash)
   (export run finish)
 
-  (extern-c c-errno "adm_fault_errno" ((quota bool)) -> i32)
-  (extern-c c-set-write "adm_fault_set_pwrite"
-    ((hook (c-fn ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)) (state c-ptr)) -> void)
-  (extern-c c-reset-write "adm_fault_clear_pwrite" () -> void)
-  (extern-c c-write-state "adm_fault_pwrite_state" () -> c-ptr)
-  (extern-c c-pwrite "adm_fault_pwrite" ((fd i32) (p c-ptr) (n u64) (off u64) (err c-ptr)) -> i64)
   (extern-c c-quarantined "adm_store_is_data_quarantined" ((st c-ptr) (enc-name c-ptr) (eid c-str)) -> bool)
   (extern-c c-prep "adm_store_handle_prepare_mutation" ((h c-ptr)) -> i32)
   (extern-c c-flush "adm_store_handle_flush_file" ((h c-ptr) (name c-str)) -> i32)
@@ -18,7 +12,6 @@
   (extern-c c-fds "adm_store_handle_open_fd_count" ((h c-ptr)) -> u32)
   (extern-c c-read "adm_store_handle_read_file"
     ((h c-ptr) (name c-str) (off u64) (p c-ptr) (n u64) (got c-ptr)) -> i32)
-  (extern-c c-active-log "adm_fault_active_log" ((h c-ptr) (seq u64)) -> bool)
   (extern-c c-encode "adm_encode_name" ((name c-ptr) (out c-ptr) (cap u64)) -> i32)
 
   ;; Fail writes to both a selected log and a selected checkpoint segment.
@@ -26,7 +19,7 @@
     (let* ((st (fx/fixture-store f)) (h (fx/fixture-handle f)) (name (fx/fixture-name f))
            (good (tf/repeat-byte 51 64)) (bad (tf/repeat-byte 119 64))
            (log (tf/xalloc-cstr "log-1.adml")) (seg (tf/xalloc-cstr "seg-1-1.adms"))
-           (err (c-errno t)))
+           (err (tf/enospc)))
       (if (or (= log 0) (= seg 0)) (fx/require chk nil "enospc: allocate filename") nil)
       (tf/chk-ok chk (fx= (fx/append-frame h 1 1 good) 0) "enospc: append good frame")
       (tf/chk-ok chk (fx/flush-log h 1 0) "enospc: flush good frame")
@@ -45,19 +38,19 @@
 
   ;; The native hook only adapts pwrite and errno; fault policy stays here.
   (def- short-write ((fd i64) (_name int) (buf int) (n int) (off int) (err int)) -> i64 !ffi
-    (let* ((state (c-write-state)) (mode (ffi-read-i32 state 0)) (prior (ffi-read-i32 state 4)))
+    (let* ((state (fx/hook-state)) (mode (ffi-read-i32 state 0)) (prior (ffi-read-i32 state 4)))
       (ffi-write-i32 state 4 (fx+ prior 1))
       (cond
         ((fx= mode 3) 0)
-        ((and (fx= mode 2) (fx> prior 0)) (ffi-write-i32 err 0 (c-errno t)) -1)
+        ((and (fx= mode 2) (fx> prior 0)) (fx/fail-with err (tf/enospc)))
         (t (let ((chunk (if (fx= mode 2) 19 7)))
-             (c-pwrite fd buf (if (< n chunk) n chunk) off err))))))
+             (fx/pwrite-at fd buf (if (< n chunk) n chunk) off err))))))
 
   ;; Select one short-write mode and reset its invocation counter.
   (def- start-short ((state int) (mode i64)) -> i64 !ffi
     (ffi-write-i32 state 0 mode)
     (ffi-write-i32 state 4 0)
-    (c-set-write (ffi-callback short-write ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64) state)
+    (fx/hook-writes! (ffi-callback short-write ((fd i32) (name c-ptr) (buf c-ptr) (n u64) (off u64) (err c-ptr)) -> i64) state)
     0)
 
   ;; Fill the two deterministic payload patterns without quadratic string copies.
@@ -78,17 +71,17 @@
       (ffi-write-i32 state 4 0)
       (tf/chk-ok chk (fx= (fx/write-file h "seg-1-1.adms" 0 seg t) 0) "short_write: 7-byte chunked segment write completes")
       (tf/chk-ok chk (fx>= (ffi-read-i32 state 4) 70) "short_write: segment exercised >= 70 short pwrite loops")
-      (c-reset-write)
+      (fx/unhook-writes!)
       (tf/chk-ok chk (equal (fx/read-exact h "log-1.adml" 36 256) payload) "short_write: log frame bytes exact after short writes")
       (tf/chk-ok chk (equal (fx/read-exact h "seg-1-1.adms" 0 512) seg) "short_write: segment bytes exact after short writes")
       (start-short state 2)
       (tf/chk-ok chk (fx= (fx/append-frame h 1 2 (tf/repeat-byte 238 128)) -10)
                  "short_write: partial write + ENOSPC returns ADM_ERR_QUOTA_FULL")
-      (c-reset-write) (fx/store-close h)
+      (fx/unhook-writes!) (fx/store-close h)
       (fx/require chk (fx= (fx/open-store st name t h) 0) "short_write: reopen fresh handle for zero-byte test")
       (start-short state 3)
       (let ((rc (fx/write-file h "seg-2-1.adms" 0 (sub seg 0 32) t)))
-        (c-reset-write)
+        (fx/unhook-writes!)
         (tf/chk-ok chk (and (fx= rc -7) (fx= (ffi-read-i32 state 4) 1))
                    "short_write: zero-byte pwrite reaches hook once and fails closed with PERSIST_FAILED"))
       (fx/store-close h)
@@ -114,7 +107,7 @@
       (tf/chk-ok chk (fx= (fx/append-frame h 1 1 f1) 0) "fsync_eio: append frame 1")
       (tf/chk-ok chk (fx/flush-log h 1 0) "fsync_eio: flush frame 1")
       (tf/chk-ok chk (fx= (fx/append-frame h 1 2 f2) 0) "fsync_eio: append frame 2")
-      (fx/arm st t log (c-errno nil))
+      (fx/arm st t log (tf/eio))
       (tf/chk-ok chk (fx/flush-log h 0 -7) "fsync_eio: flush failure returns ADM_ERR_PERSIST_FAILED")
       (tf/chk-ok chk (fx/poisoned h) "fsync_eio: handle is poisoned after failed flush")
       (tf/chk-ok chk (tf/file-exists-p (fx/fixture-path f ".write-failed")) "fsync_eio: .write-failed marker created on disk")
@@ -135,11 +128,11 @@
 
   ;; Overwrite exactly the bytes needed to invalidate a manifest slot.
   (def- corrupt ((chk int) (path str) (off i64) (val i64) (open-label str) (write-label str)) -> bool (!io !ffi)
-    (let* ((fd (tf/fd-open path (tf/flag-id 7)))
+    (let* ((fd (tf/fd-open path (tf/o-rdwr-nofollow)))
            (data (fx/checked-alloc 16)) (err (fx/checked-alloc 4)))
       (fx/require chk (fx>= fd 0) open-label)
       (tf/mem-set data val 16)
-      (let ((ok (tf/chk-ok chk (fx= (c-pwrite fd data 16 off err) 16) write-label)))
+      (let ((ok (tf/chk-ok chk (fx= (fx/pwrite-at fd data 16 off err) 16) write-label)))
         (tf/fd-close fd) (tf/xfree err) (tf/xfree data) ok)))
 
   ;; The exact 64 KiB read must contain the expected little-endian generation.
@@ -182,7 +175,7 @@
                  "trunc: append & flush 2 valid frames")
       (fx/store-close h)
       (tf/mem-set tail 204 23)
-      (let ((fd (tf/fd-open log (fxor (tf/flag-id 15) (tf/o-wronly-cloexec)))))
+      (let ((fd (tf/fd-open log (tf/o-wronly-append))))
         (tf/chk-ok chk (fx>= fd 0) "trunc: open log-1.adml for tail")
         (tf/chk-ok chk (and (fx>= fd 0) (tf/fd-write-all fd tail 0 23)) "trunc: append 23B truncated tail")
         (tf/fd-close fd))
@@ -216,10 +209,10 @@
         (tf/chk-ok chk (= (c-fds h) fds) "cache_upgrade: failed directory open does not leak/cache fd"))
       (tf/rmdir-p dir-seg)
       (tf/chk-ok chk (tf/mkdir-700 dir-log) "cache_upgrade: create directory at log-2.adml")
-      (tf/chk-ok chk (c-active-log h 1) "cache_upgrade: log-1.adml active before rotation")
+      (tf/chk-ok chk (fx/active-log h 1) "cache_upgrade: log-1.adml active before rotation")
       (tf/chk-ok chk (and (not (fx= (fx/append-frame h 2 2 frame) 0)) (not (fx/poisoned h)))
                  "cache_upgrade: append_log to corrupt log-2.adml fails cleanly")
-      (tf/chk-ok chk (c-active-log h 1) "cache_upgrade: failed rotation preserves prior active_log_fd & active_log_seq=1")
+      (tf/chk-ok chk (fx/active-log h 1) "cache_upgrade: failed rotation preserves prior active_log_fd & active_log_seq=1")
       (tf/chk-ok chk (fx= (fx/append-frame h 1 2 frame) 0) "cache_upgrade: subsequent append to preserved active log-1.adml succeeds")
       (tf/rmdir-p dir-log) (tf/xfree got) (tf/xfree rd) (tf/xfree enc) 0))
 

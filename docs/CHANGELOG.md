@@ -47,6 +47,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `alien-compiler.exe`. They have run only under Wine 11.22. There the native compiler wrote the same objects as the cross
   compiler for 1,713 of 2,050 library modules and refused 336 whose macros it cannot evaluate. No package is
   published yet. See the [host guide](multi-target.md#native-windows-x64-host-build).
+- **AlienDB Mobile native tests:** Moved most of the seven C shims of the store, engine, POSIX-fault and white-box suites to Alien, from 1,285 to 467 lines, including planted memory faults that ASan, Memcheck and an alignment check must report. One [ABI table](../tests/db_mobile/c_core/adm_abi.aln) of layouts and constants is checked against the C headers, and the concurrent callers and the mock engine run on real threads under ASan, TSan and Valgrind.
 - AArch64 ELF objects now enforce cross-module Typed Alien-S signatures with a real unreachable `JUMP26` branch in
   each calling leaf, matching Mach-O, because older LLD releases discard `R_AARCH64_NONE` and would link a mismatched
   slice. The compiler also got slightly smaller, while its multi-target checks now track the current SHA probe,

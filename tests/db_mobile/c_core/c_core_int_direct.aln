@@ -3,6 +3,7 @@
 
 (module c_core_int_direct
   (import adm_test_ffi :as tf)
+  (import c_core_int_threads :as thr)
   (import c_core_int_helpers :as h)
   (export run-direct-shell-test)
 
@@ -38,12 +39,8 @@
   (extern-c c-ext-reg "int_ext_reg" ((b c-ptr) (n u64) (tag u64) (um u32) (rid u64)) -> i64)
   (extern-c c-ext-unpin "int_ext_unpin" ((tok i64)) -> i32)
   (extern-c c-ext-rev "int_ext_revoke" ((tok i64)) -> i32)
-  (extern-c c-has-p2v "int_has_p2vec_r1" () -> i32)
-  (extern-c c-vbind "int_vec_bind_r1" ((h i64) (inc i64)) -> i64)
-  (extern-c c-vreopen "int_vec_reopen_r1" ((h i64) (m c-ptr) (ml i64) (tok i64) (dst c-ptr) (cap i64)) -> i64)
-  (extern-c c-wth "int_run_wrong_thread_direct" ((sh c-ptr) (db c-ptr) (out3 c-ptr)) -> i32)
-  (extern-c c-sc-set "int_set_self_close_cb" ((db c-ptr)) -> i32)
-  (extern-c c-sc-get "int_get_self_close_res" ((out2 c-ptr)) -> void)
+  (extern-c c-vbind "adm_vec_bind_incarnation_r1" ((h i64) (inc i64)) -> i64)
+  (extern-c c-vreopen "adm_vec_reopen_ext_r1" ((h i64) (m c-ptr) (ml i64) (tok i64) (dst c-ptr) (cap i64)) -> i64)
 
   ;; Verify direct R1 p2vec incarnation binding and ext-bytes ownership guards.
   (def- run-direct-p2vec-guards ((chk int)) -> i64 (!io !ffi)
@@ -412,11 +409,11 @@
       (tf/xfree odb) (tf/xfree ow) (tf/xfree od) (tf/xfree opts) 0))
 
   ;; Run the direct R1 shell child test suite against root and tmpdir.
-  (def run-direct-shell-test ((chk int) (root str) (tmpdir str) (flt-off i64)) -> i64 (!io !fs-ro !ffi !try)
+  (def run-direct-shell-test ((chk int) (root str) (tmpdir str) (flt-off i64)) -> i64 (!io !fs-ro !ffi !try !actors)
     (let* ((cfg (tf/xalloc 32)) (pr (tf/xalloc-cstr root)) (pt (tf/xalloc-cstr tmpdir))
            (osh (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
            (resp (tf/xalloc 262144)) (rlen (tf/xalloc 8)) (dlen (tf/xalloc 8)) (ng (tf/xalloc 8)) (nr (tf/xalloc 8))
-           (w3 (tf/xalloc 12)) (sc2 (tf/xalloc 8)))
+           (w3 (tf/xalloc 12)) (sc2 (tf/xalloc 16)))
       (ffi-write-ptr cfg 0 pr) (ffi-write-ptr cfg 8 pt)
       (tf/chk-ok chk (and (fx= (c-sh-dir cfg osh) 0) (not (= (ffi-read-ptr osh 0) 0))) "adm_shell_create_direct")
       (let* ((dsh (ffi-read-ptr osh 0))
@@ -453,13 +450,13 @@
                      "wide delta range [-2^60 .. 2^60-200] returns visible rows without strbuf trap")
           (tf/chk-ok chk (fx= (c-db-rng ddb 1 (fx- i61-min 1) 100 50 resp 262144 dlen) -1)
                      "out-of-i61 lo rejected with ADM_ERR_BAD_ARG")
-          (tf/chk-ok chk (fx= (c-wth dsh ddb w3) 1) "spawn wrong-thread direct check")
+          (tf/chk-ok chk (thr/run-wrong-thread dsh ddb w3) "spawn wrong-thread direct check")
           (tf/chk-ok chk (and (fx= (ffi-read-i32 w3 0) -5) (fx= (ffi-read-i32 w3 4) -5) (fx= (ffi-read-i32 w3 8) -5))
                      "direct shell fails closed with ADM_ERR_LOCKED on non-owner get/close/destroy")
           (tf/chk-ok chk (and (fx= (c-db-get ddb 1 42 resp 262144 dlen) 0) (> (ffi-read-u64 dlen 0) 7))
                      "direct handle remains intact on owner thread after rejected non-owner close")
-          (if (and (fx>= (c-db-prof dsh) 3) (fx= (c-has-p2v) 1)) (run-direct-p2vec-guards chk) nil)
-          (tf/chk-ok chk (fx= (c-sc-set ddb) 0) "register self-close durability-loss callback")
+          (if (fx>= (c-db-prof dsh) 3) (run-direct-p2vec-guards chk) nil)
+          (tf/chk-ok chk (fx= (thr/watch-self-close ddb sc2) 0) "register self-close durability-loss callback")
           (let* ((w43 (h/build-write-2col-row 43 "dur-loss-test" 104857600 -1))
                  (w43p (tf/xalloc-bytes w43)))
             (ffi-write-i32 st (fx+ flt-off 160) 2) (ffi-write-i32 st (fx+ flt-off 180) 0) (ffi-write-u8 st (fx+ flt-off 184) 1)
@@ -467,8 +464,7 @@
               (ffi-write-i32 st (fx+ flt-off 160) 0)
               (tf/xfree w43p)
               (tf/chk-ok chk (or (fx= wrc -15) (fx= wrc -16)) "write with fail_fsync reports durability loss")))
-          (c-sc-get sc2)
-          (tf/chk-ok chk (and (fx>= (ffi-read-i32 sc2 0) 1) (fx= (ffi-read-i32 sc2 4) -5))
+          (tf/chk-ok chk (and (fx>= (ffi-read-i32 sc2 8) 1) (fx= (ffi-read-i32 sc2 12) -5))
                      "self-close inside durability-loss callback returned ADM_ERR_LOCKED without deadlock/UAF")
           (tf/chk-ok chk (fx= (c-db-dlcb ddb 0 0) 0) "clear durability-loss callback")
           (tf/chk-ok chk (fx= (c-db-close ddb) 0) "direct shell close db")

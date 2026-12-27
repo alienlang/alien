@@ -41,7 +41,7 @@
 ;; Return current monotonic clock timestamp in nanoseconds (or 0 on failure).
 (def- monotonic-ns () -> i64 !ffi
   (let* ((ts (tf/xalloc 16))
-         (rc (c-clock-gettime (tf/flag-id 10) ts))
+         (rc (c-clock-gettime (tf/clock-monotonic) ts))
          (sec (if (fx= rc 0) (ffi-read-i64 ts 0) 0))
          (nsec (if (fx= rc 0) (ffi-read-i64 ts 8) 0)))
     (tf/xfree ts)
@@ -71,9 +71,6 @@
 ;; Build a string of cnt repetitions of ASCII byte ch.
 (def- repeat-byte ((ch i64) (cnt i64)) -> str
   (repeat-byte-loop (strbuf-new cnt) ch cnt))
-
-;; Header-derived O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC open(2) flags.
-(def- o-create-rdwr-trunc () -> i64 !ffi (tf/flag-id 5))
 
 ;; Check 1: directory flock(LOCK_EX|LOCK_NB) exclusion across open fds and forked child process with exact EWOULDBLOCK/EAGAIN check.
 (def- check-dirlock ((st int) (base-dir str)) -> i64 (!io !ffi)
@@ -168,7 +165,7 @@
     (if (not (tf/mkdir-700 dpath))
       (progn (pq-fail st "mkdir dirflush_test") 0)
       (let* ((dfd (tf/fd-open dpath (tf/o-rdonly-dir)))
-             (ffd (if (fx>= dfd 0) (tf/fd-open-mode fpath (o-create-rdwr-trunc) 384) -1))
+             (ffd (if (fx>= dfd 0) (tf/fd-open-mode fpath (tf/o-create-trunc-rdwr) 384) -1))
              (pay (tf/xalloc-cstr "ADMP_QUAL_FLUSH"))
              (wf-ok (and (fx>= dfd 0) (fx>= ffd 0) (tf/fd-write-all ffd pay 0 16) (fx= (c-fsync ffd) 0)))
              (cf-ok (if (fx>= ffd 0) (fx= (tf/fd-close ffd) 0) nil))
@@ -180,7 +177,7 @@
                  (fs1 (fx= (c-fsync dfd) 0))
                  (c-us (fx/ (fx- (monotonic-ns) t0) 1000))
                  (t1 (monotonic-ns))
-                 (ff-cmd (tf/flag-id 9))
+                 (ff-cmd (tf/f-fullfsync))
                  (ff1 (if (and (tf/is-darwin-p) (fx>= ff-cmd 0)) (fx= (tf/fcntl-cmd dfd ff-cmd) 0) t))
                  (cf-us (fx/ (fx- (monotonic-ns) t1) 1000))
                  (ul (tf/unlink-p fpath))
@@ -282,6 +279,7 @@
 
 ;; C callback invoked by adm_bridge_emit_hint: records calls, store_id, query_tag, and gen into ctx [calls@0, gen@8, sid@16, qtag@144].
 (def capture-hint-cb ((ctx int) (sid int) (qtag int) (gen int)) -> i64 !ffi
+  (tf/will-write ctx 288 8)
   (let ((n (ffi-read-i64 ctx 0)))
     (ffi-write-i64 ctx 0 (fx+ n 1))
     (ffi-write-u64 ctx 8 gen)

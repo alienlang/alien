@@ -4,6 +4,7 @@
 
 (module c_core_int_seal
   (import adm_test_ffi :as tf)
+  (import c_core_int_threads :as thr)
   (import c_core_int_helpers :as h)
   (export run-sealed-e2e-tests)
 
@@ -48,9 +49,6 @@
   (extern-c c-st-alog "adm_store_handle_append_log"
             ((h c-ptr) (ls u64) (lsn u64) (fr c-ptr) (fl u64)) -> i32)
   (extern-c c-symlink "symlink" ((tgt c-str) (lnk c-str)) -> i32)
-  (extern-c c-xthread "int_run_seal_xthread"
-            ((db c-ptr) (wq c-ptr) (wl u64) (gq c-ptr) (gl u64)
-             (admc c-ptr) (al u64) (og c-ptr) (oc u64) (ol c-ptr)) -> i32)
 
   ;; Fill 32-byte key buffer with sequential bytes starting at base.
   (def- fill-key32 ((p int) (base i64) (i i64)) -> i64 !ffi
@@ -461,7 +459,7 @@
 
   ;; Verify rejected opens (unsealed, wrong key, rollback floor, UINT64_MAX) mutate 0 disk bytes, then torn-tail + xthread.
   (def- check-sealed-reopen-and-xthread ((chk int) (sh int) (root-dir str) (scfg int) (wrong-ar int)
-                                         (mgen-ckpt int) (resp int) (rlen int)) -> i64 (!io !fs-ro !ffi !try)
+                                         (mgen-ckpt int) (resp int) (rlen int)) -> i64 (!io !fs-ro !ffi !try !actors)
     (let* ((odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
            (wcfg (tf/xalloc 64)) (rbcfg (tf/xalloc 64)) (oobcfg (tf/xalloc 64)) (okcfg (tf/xalloc 64))
            (hbef (h/hash-dir-tree root-dir)))
@@ -501,7 +499,7 @@
         (tf/chk-ok chk (seal-get-row db 1 "sealed-row-1" 10 resp 4194304 rlen) "seal: post-crash row 1")
         (tf/chk-ok chk (seal-get-row db 3 "post-ckpt-3" 30 resp 4194304 rlen) "seal: post-crash row 3")
         (tf/chk-ok chk (seal-get-row db 4 "before-crash-4" 40 resp 4194304 rlen) "seal: post-crash row 4")
-        (tf/chk-ok chk (fx= (c-xthread db w5p (len w5) g5p (len g5) admc 68 resp 4194304 oglen) 1)
+        (tf/chk-ok chk (thr/run-seal-xthread db w5p (len w5) g5p (len g5) admc 68 resp 4194304 oglen)
                    "seal: cross-thread write/sync/close succeeded")
         (let ((gl (tf/read-size-bounded oglen 4194304)))
           (tf/chk-ok chk (and (fx>= gl 21) (seal-verify-get-resp resp gl 5 "xthread-row-5" 50))
@@ -574,7 +572,7 @@
           0))))
 
   ;; Run the complete ADME v1 sealed E2E test suite on shell sh.
-  (def run-sealed-e2e-tests ((chk int) (sh int) (root-dir str) (flt-off i64)) -> i64 (!io !fs-ro !ffi !try)
+  (def run-sealed-e2e-tests ((chk int) (sh int) (root-dir str) (flt-off i64)) -> i64 (!io !fs-ro !ffi !try !actors)
     (check-tree-hash-and-rmrf-controls chk)
     (let* ((resp (tf/xalloc 4194304)) (rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
            (og0 (tf/xalloc 8)) (og1 (tf/xalloc 8))

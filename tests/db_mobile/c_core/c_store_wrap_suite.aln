@@ -2,6 +2,7 @@
 ;;; for POSIX store delete guards, overlong dirent rejection, and short pread EOF loops.
 
 (import adm_test_ffi :as tf)
+(import adm_abi :only (abi-const))
 
 (extern-c c-st-init "adm_store_init" ((st c-ptr) (root c-str) (cont c-str)) -> i32)
 (extern-c c-st-fini "adm_store_destroy" ((st c-ptr)) -> void)
@@ -13,13 +14,76 @@
 (extern-c c-st-classify "adm_store_classify_edition"
           ((st c-ptr) (nfd i32) (enm c-str) (edir c-str) (out c-ptr)) -> i32)
 (extern-c c-admd-enc "adm_admd_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
-(extern-c c-set-fstatat "adm_wrap_set_fstatat" ((tgt c-str) (ek i32) (once i32) (mx i32)) -> void)
-(extern-c c-fstatat-hits "adm_wrap_fstatat_hits" () -> i32)
-(extern-c c-fstatat-rst "adm_wrap_fstatat_reset_hits" () -> void)
-(extern-c c-set-readdir "adm_wrap_set_readdir" ((trig c-str) (llen u64)) -> void)
-(extern-c c-readdir-hits "adm_wrap_readdir_hits" () -> i32)
-(extern-c c-set-pread "adm_wrap_set_pread" ((mc u64)) -> void)
-(extern-c c-pread-hits "adm_wrap_pread_hits" () -> i32)
+(extern-c c-hooks "adm_wrap_hooks" ((fst c-ptr) (dents c-ptr)) -> void)
+
+;; State of the hooks (word 7 of the suites, 64 bytes): fstatat 0 file name to fail on (0: none), 8 errno, 16 nonzero to fail
+;; once, 24 failures, 32 failures after which the errno is EIO (0: never); getdents64 40 name to replace, 48 length of the
+;; long name, 56 replacements.
+(def- hk () -> int !ffi (tf/word 7))
+
+;; Puts name s ("" for none) at off, freeing the previous one.
+(def- set-name! ((off i64) (s str)) -> i64 !ffi
+  (tf/xfree (ffi-read-ptr (hk) off))
+  (ffi-write-ptr (hk) off (if (equal s "") 0 (tf/xalloc-cstr s)))
+  0)
+
+;; Fails fstatat of the file called target with errno e, only once if asked to; after max-hits calls (0: never) with EIO.
+(def- fail-fstatat ((target str) (e i64) (once bool) (max-hits i64)) -> i64 !ffi
+  (set-name! 0 target)
+  (ffi-write-i64 (hk) 8 e) (ffi-write-i64 (hk) 16 (if once 1 0)) (ffi-write-i64 (hk) 24 0) (ffi-write-i64 (hk) 32 max-hits)
+  0)
+
+;; Calls of fstatat that failed since fail-fstatat.
+(def- fstatat-hits () -> i64 !ffi (tf/i64-of (ffi-read-i64 (hk) 24)))
+
+;; C hook of fstatat: the errno to fail with, or 0.
+(def- on-fstatat ((path int)) -> i64 !ffi
+  (let ((want (ffi-read-ptr (hk) 0)))
+    (if (or (= want 0) (not (equal (tf/read-cstr path 4096) (tf/read-cstr want 4096))))
+      0
+      (let ((hits (fx+ (fstatat-hits) 1)) (most (ffi-read-i64 (hk) 32)))
+        (ffi-write-i64 (hk) 24 hits)
+        (cond
+          ((and (> most 0) (> hits most)) (tf/eio))
+          (t (if (= (ffi-read-i64 (hk) 16) 0) nil (set-name! 0 ""))
+             (tf/i64-of (ffi-read-i64 (hk) 8))))))))
+
+;; Replaces a directory entry called trigger ("": none) by one with a name of n bytes.
+(def- lengthen-entry ((trigger str) (n i64)) -> i64 !ffi
+  (set-name! 40 trigger) (ffi-write-i64 (hk) 48 n) (ffi-write-i64 (hk) 56 0) 0)
+
+;; Entries that were replaced since lengthen-entry.
+(def- readdir-hits () -> i64 !ffi (tf/i64-of (ffi-read-i64 (hk) 56)))
+
+;; Offset of the 2-byte length in a directory entry.
+(def- reclen-off () -> i64 (abi-const "offsetof(struct dirent, d_reclen)"))
+
+;; C hook of getdents64. On 64-bit Linux its entries are struct dirent. When the entry is among the n bytes at buf,
+;; it becomes the only one there: a record of zeros with its length and the long name.
+(def- on-dents ((buf int) (n int) (cap int)) -> int !ffi
+  (let ((want (ffi-read-ptr (hk) 40)) (long (tf/i64-of (ffi-read-i64 (hk) 48))))
+    (if (= want 0) 0 (tf/will-read buf (tf/i64-of n) 1))
+    (if (or (= want 0) (fx= long 0) (not (has-entry buf 0 n (tf/read-cstr want 256))))
+      n
+      (let ((rl (fxand (fx+ (fx+ (tf/dirent-name) long) 8) -8)))
+        (if (> rl cap)
+          n
+          (progn
+            (ffi-write-i64 (hk) 56 (fx+ (readdir-hits) 1))
+            (tf/mem-set buf 0 rl) (ffi-write-u16 buf (reclen-off) rl) (tf/mem-set (ffi-ptr-add buf (tf/dirent-name)) 76 long)
+            rl))))))
+
+;; True iff an entry from off on, of n bytes in all, is called name.
+(def- has-entry ((buf int) (off i64) (n int) (name str)) -> bool !ffi
+  (and (< off n)
+       (or (equal (tf/read-cstr (ffi-ptr-add buf (fx+ off (tf/dirent-name))) 256) name)
+           (let ((rl (ffi-read-u16 buf (fx+ off (reclen-off))))) (and (fx> rl 0) (has-entry buf (fx+ off rl) n name))))))
+
+;; Cuts every pread to n bytes (0: none); the count of cut reads restarts.
+(def- limit-pread ((n i64)) -> i64 !ffi (tf/set-word! 5 n) (tf/set-word! 6 0) 0)
+
+;; Preads that were cut since limit-pread.
+(def- pread-hits () -> i64 !ffi (tf/i64-of (tf/word 6)))
 
 ;; Create an empty file with O_CREAT|O_EXCL|O_WRONLY|O_CLOEXEC and check success.
 (def- create-empty-file ((chk int) (path str)) -> i64 (!io !ffi)
@@ -49,38 +113,38 @@
     (let* ((es1 (tf/read-cstr eid 32))
            (ed1 (cat root "/wghost/ed-" es1)))
       (create-empty-file chk (cat ed1 "/ghost_wrap.tmp"))
-      (c-set-fstatat "ghost_wrap.tmp" 1 0 8)
+      (fail-fstatat "ghost_wrap.tmp" (tf/enoent) nil 8)
       (tf/chk-ok chk (fx= (c-st-destroy st "wghost") -7) "wrap: persistent real fstatat ENOENT returns PERSIST_FAILED")
-      (let ((h1 (c-fstatat-hits)))
+      (let ((h1 (fstatat-hits)))
         (tf/chk-ok chk (and (fx>= h1 1) (fx<= h1 3)) "wrap: persistent real fstatat ENOENT does not spin"))
       (tf/chk-ok chk (tf/file-exists-p (cat ed1 "/.destroying")) "wrap: .destroying marker stays intact after zero-progress delete failure")
-      (c-fstatat-rst)
+      (ffi-write-i64 (hk) 24 0)
       (tf/chk-ok chk (fx= (c-st-destroy st "wghost") -7) "wrap: repeat persistent real fstatat ENOENT returns PERSIST_FAILED")
-      (tf/chk-ok chk (fx= (c-fstatat-hits) 1) "wrap: repeat persistent ENOENT stops after exactly 1 fstatat hit")
+      (tf/chk-ok chk (fx= (fstatat-hits) 1) "wrap: repeat persistent ENOENT stops after exactly 1 fstatat hit")
       (create-empty-file chk (cat ed1 "/sibling_wrap.tmp"))
-      (c-set-fstatat "ghost_wrap.tmp" 1 1 8)
+      (fail-fstatat "ghost_wrap.tmp" (tf/enoent) t 8)
       (tf/chk-ok chk (fx= (c-st-destroy st "wghost") 0) "wrap: transient real fstatat ENOENT with sibling completes OK")
-      (tf/chk-ok chk (fx= (c-fstatat-hits) 1) "wrap: transient ENOENT fired once"))
+      (tf/chk-ok chk (fx= (fstatat-hits) 1) "wrap: transient ENOENT fired once"))
     (tf/chk-ok chk (fx= (tf/store-create-edition st "wbatch" 0 0 4194304 cf eid 32) 0) "wrap: create wbatch")
     (let* ((es2 (tf/read-cstr eid 32))
            (ed2 (cat root "/wbatch/ed-" es2)))
       (create-empty-file chk (cat ed2 "/ghost_batch.tmp"))
       (create-batch-files ed2 0)
-      (c-set-fstatat "ghost_batch.tmp" 1 0 10)
+      (fail-fstatat "ghost_batch.tmp" (tf/enoent) nil 10)
       (tf/chk-ok chk (fx= (c-st-destroy st "wbatch") -7) "wrap: 70 real files + persistent ENOENT returns PERSIST_FAILED")
-      (let ((h2 (c-fstatat-hits)))
+      (let ((h2 (fstatat-hits)))
         (tf/chk-ok chk (and (fx>= h2 1) (fx<= h2 4)) "wrap: 70 real files + persistent ENOENT terminates without spinning"))
-      (c-set-fstatat "" 1 0 0)
+      (fail-fstatat "" (tf/enoent) nil 0)
       (tf/chk-ok chk (fx= (c-st-destroy st "wbatch") 0) "wrap: wbatch cleans up OK after clearing ENOENT hook"))
     (tf/chk-ok chk (fx= (tf/store-create-edition st "weio" 0 0 4194304 cf eid 32) 0) "wrap: create weio")
     (let* ((es3 (tf/read-cstr eid 32))
            (ed3 (cat root "/weio/ed-" es3)))
       (create-empty-file chk (cat ed3 "/eio_wrap.tmp"))
-      (c-set-fstatat "eio_wrap.tmp" 2 1 8)
+      (fail-fstatat "eio_wrap.tmp" (tf/eio) t 8)
       (tf/chk-ok chk (fx= (c-st-destroy st "weio") -7) "wrap: real fstatat EIO returns PERSIST_FAILED")
-      (tf/chk-ok chk (fx= (c-fstatat-hits) 1) "wrap: real fstatat EIO fired once")
+      (tf/chk-ok chk (fx= (fstatat-hits) 1) "wrap: real fstatat EIO fired once")
       (tf/chk-ok chk (fx= (c-st-destroy st "weio") 0) "wrap: weio cleans up OK on retry"))
-    (c-set-fstatat "" 1 0 0)
+    (fail-fstatat "" (tf/enoent) nil 0)
     (c-st-fini st)
     (tf/xfree st) (tf/xfree eid)
     0))
@@ -95,24 +159,24 @@
     (tf/chk-ok chk (fx= (tf/store-create-edition st "wlong" 0 0 4194304 cf eid 32) 0) "wrap: create wlong")
     (let ((ed1 (cat root "/wlong/ed-" (tf/read-cstr eid 32))))
       (create-empty-file chk (cat ed1 "/long_trigger.tmp"))
-      (c-set-readdir "long_trigger.tmp" 256)
+      (lengthen-entry "long_trigger.tmp" 256)
       (tf/chk-ok chk (fx= (c-st-destroy st "wlong") -6) "wrap: 256-byte d_name in edition root returns CORRUPT")
-      (let ((h1 (c-readdir-hits)))
+      (let ((h1 (readdir-hits)))
         (tf/chk-ok chk (and (fx>= h1 1) (fx<= h1 2)) "wrap: 256-byte readdir hook fired"))
-      (c-set-readdir "long_trigger.tmp" 1023)
+      (lengthen-entry "long_trigger.tmp" 1023)
       (tf/chk-ok chk (fx= (c-st-destroy st "wlong") -6) "wrap: 1023-byte d_name in edition root returns CORRUPT")
-      (tf/chk-ok chk (fx= (c-readdir-hits) 1) "wrap: 1023-byte readdir hook fired")
-      (c-set-readdir "" 0)
+      (tf/chk-ok chk (fx= (readdir-hits) 1) "wrap: 1023-byte readdir hook fired")
+      (lengthen-entry "" 0)
       (tf/chk-ok chk (fx= (c-st-destroy st "wlong") 0) "wrap: wlong destroys OK after clearing readdir hook"))
     (tf/chk-ok chk (fx= (tf/store-create-edition st "wlong_vs" 0 0 4194304 cf eid 32) 0) "wrap: create wlong_vs")
     (let* ((ed2 (cat root "/wlong_vs/ed-" (tf/read-cstr eid 32)))
            (vp (cat ed2 "/vec_staging")))
       (tf/chk-ok chk (tf/mkdir-700 vp) "wrap: mkdir vec_staging")
       (create-empty-file chk (cat vp "/vs_long_trigger.tmp"))
-      (c-set-readdir "vs_long_trigger.tmp" 256)
+      (lengthen-entry "vs_long_trigger.tmp" 256)
       (tf/chk-ok chk (fx= (c-st-destroy st "wlong_vs") -6) "wrap: 256-byte d_name in vec_staging returns CORRUPT")
-      (tf/chk-ok chk (fx= (c-readdir-hits) 1) "wrap: vec_staging readdir hook fired")
-      (c-set-readdir "" 0)
+      (tf/chk-ok chk (fx= (readdir-hits) 1) "wrap: vec_staging readdir hook fired")
+      (lengthen-entry "" 0)
       (tf/chk-ok chk (fx= (c-st-destroy st "wlong_vs") 0) "wrap: wlong_vs destroys OK after clearing readdir hook"))
     (c-st-fini st)
     (tf/xfree st) (tf/xfree eid)
@@ -151,12 +215,12 @@
            (ed-dir (cat "ed-" es)))
       (tf/mem-set expected 90 36)
       (fill-wal-pattern expected 0)
-      (tf/chk-ok chk (tf/write-file-flags logp (tf/o-wronly-cloexec) expected 136) "wrap-pread: write 136B log-1.adml fixture")
+      (tf/chk-ok chk (tf/write-file-flags logp (tf/o-wronly) expected 136) "wrap-pread: write 136B log-1.adml fixture")
       (tf/chk-ok chk (fx= (c-st-open st "wsp" oo h) 0) "wrap-pread: open wsp")
-      (c-set-pread 36)
+      (limit-pread 36)
       (let* ((rst (c-st-read-ro h "log-1.adml" 65536 rbuf 4096 osz ord))
-             (ph1 (c-pread-hits)))
-        (c-set-pread 0)
+             (ph1 (pread-hits)))
+        (limit-pread 0)
         (tf/chk-ok chk (and (fx= rst 0) (= (ffi-read-u64 osz 0) 136) (= (ffi-read-u64 ord 0) 136)
                             (tf/mem-eq rbuf expected 136) (fx>= ph1 4))
                    "wrap-pread: 36B short WAL pread reads all 136B to true EOF with 0 frame loss"))
@@ -171,17 +235,17 @@
         (tf/chk-ok chk (and (fx> dn 32) (tf/write-file-flags dp (tf/o-create-excl-wr) dbuf dn)) "wrap-pread: write .destroying"))
       (let ((nfd (tf/fd-open ndir (tf/o-rdonly-dir))))
         (tf/chk-ok chk (fx>= nfd 0) "wrap-pread: open name dir")
-        (c-set-pread 8)
+        (limit-pread 8)
         (let* ((cst (c-st-classify st nfd "wsp" ed-dir cls))
-               (ph2 (c-pread-hits)))
-          (c-set-pread 0)
+               (ph2 (pread-hits)))
+          (limit-pread 0)
           (tf/fd-close nfd)
           (tf/chk-ok chk (and (fx= cst 0) (fx= (ffi-read-i32 cls 0) 1) (not (fx= (ffi-read-u8 cls 21) 0)) (fx>= ph2 4))
                      "wrap-pread: 8B short .destroying pread classifies ADM_ED_DESTROYING cleanly")))
-      (c-set-pread 8)
+      (limit-pread 8)
       (let* ((ost (c-st-open st "wsp" oo h))
-             (ph3 (c-pread-hits)))
-        (c-set-pread 0)
+             (ph3 (pread-hits)))
+        (limit-pread 0)
         (tf/chk-ok chk (and (fx= ost -3) (fx>= ph3 4))
                    "wrap-pread: 8B short .destroying pread rejects open with ADM_ERR_NOT_FOUND (no resurrection)")))
     (c-st-fini st)
@@ -201,9 +265,13 @@
              (log-buf (tf/xalloc 36))
              (cf (tf/xalloc 48)))
         (tf/make-create-files slot0 gen-buf log-buf 0 0 4194304 cf)
+        (tf/set-word! 7 (tf/xalloc 64))
+        (c-hooks (ffi-callback on-fstatat ((path c-ptr)) -> i32) (ffi-callback on-dents ((buf c-ptr) (n i64) (cap i64)) -> i64))
         (test-wrapped-fstatat chk tmpdir cf)
         (test-wrapped-readdir chk tmpdir cf)
         (test-wrapped-short-pread chk tmpdir cf)
+        (c-hooks 0 0)
+        (tf/xfree (hk))
         (tf/xfree slot0) (tf/xfree gen-buf) (tf/xfree log-buf) (tf/xfree cf)
         (tf/chk-ok chk (tf/rm-rf-ok tmpdir) "wrap: cleanup temp dir ok")
         (tf/chk-ok chk (fx= (tf/count-open-fds) base-fds) "wrap: zero FD leaks")

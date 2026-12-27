@@ -4,6 +4,7 @@
 
 (module c_store_conformance_part2
   (import adm_test_ffi :as tf)
+  (import c_store_conformance_mock :as mock)
   (export test-oversized-manifest test-stable-evidence test-fifo-nonblocking
           test-store-boundary-regressions test-store-guard-regressions test-wave2a-exports)
 
@@ -40,7 +41,6 @@
             ((sh c-ptr) (nm c-str) (dm i32) (hb u64) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
   (extern-c c-db-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
   (extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
-  (extern-c c-mock-ops "conf_mock_ops" () -> c-ptr)
   (extern-c c-hc-mi "adm_hc_parse_mountinfo_class" ((txt c-ptr) (tlen u64) (maj u64) (min u64)) -> u32)
   (extern-c c-hc-cls "adm_hc_classify_edition_state"
             ((unr bool) (hc bool) (cm u32) (cc u32) (chb u64) (hs bool) (sm u32) (sc u32) (shb u64) (ev bool)) -> i32)
@@ -65,12 +65,6 @@
     (let ((fd (tf/fd-open-mode p (tf/o-create-excl-wr) 384)))
       (if (fx< fd 0) nil (progn (tf/fd-close fd) t))))
 
-  ;; Header-derived O_WRONLY | O_APPEND open(2) flags.
-  (def- o-wronly-append () -> i64 !ffi (tf/flag-id 15))
-
-  ;; Header-derived O_CREAT | O_TRUNC | O_WRONLY | O_CLOEXEC open(2) flags.
-  (def- o-ctw () -> i64 !ffi (tf/flag-id 13))
-
   ;; Test 8: oversized 65537B manifest.1 slot handling and reopened directory stat binding.
   (def test-oversized-manifest ((chk int) (base-dir str) (flt-off i64)) -> i64 (!io !ffi)
     (let* ((root (cat base-dir "/oversized_slot"))
@@ -82,7 +76,7 @@
            (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4)))
       (ffi-write-ptr cfg 0 pr) (ffi-write-ptr cfg 8 pb)
       (ffi-write-u64 cfg 16 16777216) (ffi-write-i32 cfg 24 2)
-      (let* ((src (c-sh-ops cfg (c-mock-ops) osh))
+      (let* ((src (c-sh-ops cfg (mock/mock-ops) osh))
              (sh (ffi-read-ptr osh 0)))
         (tf/chk-ok chk (fx= src 0) "oversized: create shell")
         (ffi-write-i32 (c-sh-st sh) flt-off 2)
@@ -91,8 +85,8 @@
           (tf/chk-ok chk (fx= (c-db-create sh "ovdb" 2 6291456 cp (len creq) resp 131072 rlen) 0) "oversized: create ovdb")
           (tf/xfree cp))
         (tf/chk-ok chk (fx= (c-st-open (c-sh-st sh) "ovdb" oo h1) 0) "oversized: initial store open")
-        (let* ((efd (ffi-read-i32 h1 (tf/offsetof-ed-fd)))
-               (fd (tf/fd-openat efd "manifest.1" (o-ctw) 384))
+        (let* ((efd (tf/handle-ed-fd h1))
+               (fd (tf/fd-openat efd "manifest.1" (tf/o-create-trunc) 384))
                (big (tf/xalloc 65537)))
           (tf/chk-ok chk (fx>= fd 0) "oversized: create manifest.1")
           (tf/chk-ok chk (not (= big 0)) "oversized: alloc 65537B")
@@ -137,7 +131,7 @@
              (efd (tf/fd-openat nfd ed-dir (tf/o-rdonly-dir) 0)))
         (tf/chk-ok chk (and (fx>= nfd 0) (fx>= efd 0)) "stable_ev: open dirs")
         (tf/mem-set extra 85 64)
-        (let ((wfd (tf/fd-openat efd "log-1.adml" (o-wronly-append) 0)))
+        (let ((wfd (tf/fd-openat efd "log-1.adml" (tf/o-wronly-append) 0)))
           (tf/chk-ok chk (and (fx>= wfd 0) (tf/fd-write-all wfd extra 0 64)) "stable_ev: append log-1.adml")
           (tf/fd-close wfd))
         (tf/mem-set cls 0 944)
@@ -146,7 +140,7 @@
         (tf/chk-ok chk (not (fx= (ffi-read-u8 cls 856) 0)) "stable_ev: public classify sets evidence_of_use=true for >36B log-1.adml")
         (tf/unlinkat-p efd "log-1.adml" nil)
         (tf/mem-set adme 170 100)
-        (let ((ufd (tf/fd-openat efd "log-1.adml" (o-ctw) 384)))
+        (let ((ufd (tf/fd-openat efd "log-1.adml" (tf/o-create-trunc) 384)))
           (tf/chk-ok chk (and (fx>= ufd 0) (tf/fd-write-all ufd adme 0 100)) "stable_ev: write 100B log-1.adml")
           (tf/fd-close ufd))
         (if (not (fx= (c-geteuid) 0))
@@ -176,7 +170,7 @@
       (tf/chk-ok chk (fx= (tf/store-create-edition st "fifodb" 2 1 4194304 cf eid 32) 0) "fifo_nb: create edition")
       (ffi-write-u8 oo 0 1)
       (tf/chk-ok chk (fx= (c-st-open st "fifodb" oo h) 0) "fifo_nb: open edition")
-      (let ((efd (ffi-read-i32 h (tf/offsetof-ed-fd))))
+      (let ((efd (tf/handle-ed-fd h)))
         (tf/chk-ok chk (fx= (c-mkfifoat efd "seg-77-0.adms" 384) 0) "fifo_nb: create segment FIFO")
         (tf/chk-ok chk (fx= (c-mkfifoat efd "log-77.adml" 384) 0) "fifo_nb: create log FIFO")
         (tf/chk-ok chk (fx= (c-st-rf h "seg-77-0.adms" 0 buf 16 got) -6) "fifo_nb: read_file rejects FIFO non-blocking with ADM_ERR_CORRUPT")
@@ -299,7 +293,7 @@
         (tf/make-valid-slot slot 2 2 1 4194304)
         (tf/chk-ok chk (fx= (c-st-wslot h 1 slot 65536) -6) "b13: O_EXCL rejects hardlink at missing manifest slot")
         (tf/chk-ok chk (fx< (ffi-read-i32 h 436) 0) "b13: m1_fd stays unpinned after hardlink refusal")
-        (let* ((rfd (tf/fd-open extp (tf/flag-id 14)))
+        (let* ((rfd (tf/fd-open extp (tf/o-rdonly)))
                (nrd (if (fx>= rfd 0) (c-read rfd sbuf 63) -1)))
           (tf/fd-close rfd)
           (tf/chk-ok chk (and (fx= nrd (len sent)) (equal (tf/read-cstr sbuf 63) sent)) "b13: hardlink target untouched on O_EXCL refusal"))
@@ -463,7 +457,7 @@
                               (fx= (c-st-rf h "log-2.adml" 0 rb 80 got) 0) (= (ffi-read-u64 got 0) 80)
                               (tf/mem-eq rb wh 64) (tf/mem-eq (ffi-ptr-add rb 64) wf 16))
                      "w5a: WAL rotate append preserves header")
-          (let ((efd (ffi-read-i32 h (tf/offsetof-ed-fd))))
+          (let ((efd (tf/handle-ed-fd h)))
             (tf/chk-ok chk (and (fx= (c-mkdirat efd "seg-999-0.adms" 448) 0)
                                 (fx= (c-st-wf h "seg-999-0.adms" 0 wf 4 nil) -7)
                                 (fx= (c-st-rf h "seg-999-0.adms" 0 rb 4 got) -6))
