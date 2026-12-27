@@ -249,7 +249,8 @@ objects, puts them in its own output directory, and adds that directory to the C
 build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
   --file lib/audio_rt/adsp_native_leaf_s.aln \
   --out-obj <out>/adsp_native_leaf_s.o --emit-header <out>/adsp_native_leaf_s.h
-build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
+# Include --emit-leaf-sigs when linking the Android duplex leaf with the shared shim leaf.
+build/alien --alien-s --hidden --allow-fp-simd --emit-leaf-sigs -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_shim_leaf_s.aln \
   --out-obj <out>/adsp_shim_leaf_s.o --emit-header <out>/adsp_shim_leaf_s.h
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
@@ -260,6 +261,14 @@ build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target>
 build/alien --alien-s --hidden -O2 --verify-ir --target <linux-target> \
   --file ext/audio_rt/linux/adsp_linux_periodic_leaf_s.aln --emit-struct-defs \
   --out-obj <out>/adsp_linux_periodic_leaf_s.o --emit-header <out>/adsp_linux_periodic_leaf_s.h
+
+# For Android duplex, compile and link this leaf alongside the two native leaves above.
+duplex_externs=adsp_s_sh_aa_dup_xrun_step:2:gpr:0,adsp_s_sh_copy_u32:5:gpr:0,adsp_s_sh_aa_dup_cap_finish:8:gpr:0
+duplex_externs=$duplex_externs,adsp_s_sh_aa_dup_cap_disconn:5:gpr:0,adsp_s_sh_deinterleave:4:gpr:0
+duplex_externs=$duplex_externs,adsp_s_sh_aa_dup_chunk_ptrs:5:gpr:0,adsp_s_sh_zero_u32:3:gpr:0
+build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
+  --allow-extern-leaf "$duplex_externs" --file ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln \
+  --out-obj <out>/adsp_aaudio_duplex_leaf_s.o --emit-header <out>/adsp_aaudio_duplex_leaf_s.h
 
 # Then compile the shim against those headers, for example the Android duplex core:
 aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
@@ -352,8 +361,11 @@ header can't then pull libc in first.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (76 suites: 39 pure and 37 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (77 suites: 39 pure and 38 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
+
+# Run the AAudio duplex leaf differential suite by itself
+build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/android/aaudio_duplex_leaf_s_test.aln --run main -O2
 
 # Run the OS media gate differential suite by itself
 build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/studio/os_media_gate_leaf_s_test.aln --run main -O2

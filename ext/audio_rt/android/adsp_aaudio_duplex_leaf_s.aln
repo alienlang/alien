@@ -1,0 +1,117 @@
+;;; AAudio duplex decisions and callback-owned state. C supplies the live buffers, runs
+;;; the SDK and kernel callbacks, and owns gate, teardown and FIFO synchronization.
+
+(extern-leaf adsp_s_sh_aa_dup_xrun_step ((state (ptr u64 mut)) (count i64)) -> i64)
+(extern-leaf adsp_s_sh_copy_u32 ((dst (ptr u32 mut)) (dst_off i64) (src (ptr u32)) (src_off i64) (n i64)) -> i64)
+(extern-leaf adsp_s_sh_aa_dup_cap_finish ((ilv (ptr u32 mut)) (last (ptr u32 mut)) (val (ptr u32 mut)) (acct (slice u8 mut)) (fr_got i64) (pos_ch i64) (gap i64)) -> i64)
+(extern-leaf adsp_s_sh_aa_dup_cap_disconn ((ilv (ptr u32 mut)) (val (ptr u32 mut)) (acct (slice u8 mut)) (fr_ch i64)) -> i64)
+(extern-leaf adsp_s_sh_deinterleave ((planar (ptr u32 mut)) (ilv (ptr u32)) (ch_h i64) (frames i64)) -> i64)
+(extern-leaf adsp_s_sh_aa_dup_chunk_ptrs ((ctx (slice u8)) (ins (ptr u64 mut)) (outs (ptr u64 mut)) (done i64)) -> i64)
+(extern-leaf adsp_s_sh_zero_u32 ((dst (ptr u32 mut)) (off i64) (n i64)) -> i64)
+
+;; Pack two unsigned 32-bit counts for the shared shim leaves.
+(def- pack-u32 ((lo i64) (hi i64)) -> i64
+  (return (bit-or lo (shl hi 32))))
+
+;; Record an optional relaxed counter. C pins the account and stats offsets.
+(def- add-count ((counters (slice u8 mut)) (off i64) (delta i64)) -> i64
+  (if (and (> delta 0) (>= (len counters) (+ off 8)))
+    (atomic-xadd-u64! counters off delta :relaxed))
+  (return 0))
+
+;; Reject a channel count that cannot fit the packed configuration before querying the kernel.
+(def adsp_s_aa_duplex_dims ((cap i64) (far i64) (spk i64) (send i64)) -> i64
+  (if (> (bit-or (bit-or cap far) (bit-or spk send)) 255) (return -1))
+  (return (bit-or (bit-or cap (shl far 8)) (bit-or (shl spk 16) (shl send 24)))))
+
+;; Bound an input read by the available space or drain budget and the scratch capacity.
+;; The ordinary read passes zero previous reads. Drain stops after sixteen attempts.
+(def adsp_s_aa_duplex_ask ((remaining i64) (limit i64) (reads i64)) -> i64
+  (if (>= reads 16) (return 0))
+  (return (if (< remaining limit) remaining limit)))
+
+;; Mark the next fresh capture frame invalid after a gate gap or resync.
+(def adsp_s_aa_duplex_gap ((ctx (slice u8 mut))) -> i64
+  (put-u32! ctx 360 1)
+  (return 0))
+
+;; Clamp an over-reporting read. Drain reads discard their result and pass an empty ctx.
+;; A negative result stays negative so C can stop reading and request teardown.
+(def adsp_s_aa_duplex_read_result ((ctx (slice u8 mut)) (acct (slice u8 mut)) (got i64) (asked i64)) -> i64
+  (if (< got 0)
+    (progn
+      (call-leaf add-count acct 104 1)
+      (if (> (len ctx) 0) (call-leaf adsp_s_aa_duplex_gap ctx))
+      (return got)))
+  (let ((used i64 (if (> got asked) asked got)))
+    (if (= (len ctx) 0)
+      (call-leaf add-count acct 56 used)
+      (if (> got asked) (call-leaf adsp_s_aa_duplex_gap ctx)))
+    (return used)))
+
+;; Publish the open probe or record a positive xrun delta using the shared baseline step.
+(def adsp_s_aa_duplex_xrun ((state (ptr u64 mut)) (acct (slice u8 mut)) (count i64) (probe i64)) -> i64
+  (if (!= probe 0)
+    (progn
+      (if (>= (len acct) 100) (put-u32! acct 96 (bit-and count 4294967295)))
+      (if (and (>= count 0) (not (ptr-null? state))) (ptr-put-u64! state 0 (call-leaf pack-u32 count 1)))
+      (return 0)))
+  (let ((delta i64 (call-leaf adsp_s_sh_aa_dup_xrun_step state count)))
+    (if (> delta 0)
+      (progn (call-leaf add-count acct 64 1)
+             (call-leaf add-count acct 72 delta)))
+    (return delta)))
+
+;; After a requested drop has been popped, account for it and prepend a remembered frame
+;; when asked. Return the number of frames prepended before the fresh FIFO pop.
+(def adsp_s_aa_duplex_capture_start ((ctx (slice u8 mut)) (acct (slice u8 mut)) (ilv (ptr u32 mut)) (last (ptr u32)) (plan i64)) -> i64
+  (if (!= (bit-and plan 1) 0)
+    (progn (call-leaf add-count acct 48 1) (call-leaf adsp_s_aa_duplex_gap ctx)))
+  (if (= (bit-and plan 2) 0) (return 0))
+  (call-leaf adsp_s_sh_copy_u32 ilv 0 last 0 (load-u32 ctx 20))
+  (call-leaf add-count acct 40 1)
+  (return 1))
+
+;; Assemble capture and validity after the FIFO pop. A negative got marks disconnection.
+;; Only a fresh frame can replace the remembered sample or consume a pending gap.
+(def adsp_s_aa_duplex_capture_end ((ctx (slice u8 mut)) (acct (slice u8 mut)) (ilv (ptr u32 mut)) (last (ptr u32 mut)) (val (ptr u32 mut)) (planar (ptr u32 mut)) (frames i64) (got i64) (out_pos i64)) -> i64
+  (let ((ch i64 (load-u32 ctx 20)))
+    (if (< got 0)
+      (call-leaf adsp_s_sh_aa_dup_cap_disconn ilv val acct (call-leaf pack-u32 frames ch))
+      (let ((fin i64 (call-leaf adsp_s_sh_aa_dup_cap_finish ilv last val acct
+                              (call-leaf pack-u32 frames got) (call-leaf pack-u32 out_pos ch)
+                              (load-u32 ctx 360))))
+        (if (>= fin 2) (put-u32! ctx 364 1))
+        (put-u32! ctx 360 (bit-and fin 1))))
+    (call-leaf add-count acct 0 frames)
+    (return (call-leaf adsp_s_sh_deinterleave planar ilv (call-leaf pack-u32 ch (load-u32 ctx 16)) frames))))
+
+;; Build the kernel channel table and account for the next bounded chunk.
+(def adsp_s_aa_duplex_chunk ((ctx (slice u8)) (acct (slice u8 mut)) (ins (ptr u64 mut)) (outs (ptr u64 mut)) (done i64) (frames i64)) -> i64
+  (let* ((left i64 (- frames done)) (limit i64 (load-u32 ctx 200))
+         (chunk i64 (if (> left limit) limit left)))
+    (call-leaf adsp_s_sh_aa_dup_chunk_ptrs ctx ins outs done)
+    (call-leaf add-count acct 8 chunk)
+    (return chunk)))
+
+;; A failed kernel call silences the rest of every speaker plane.
+(def adsp_s_aa_duplex_chunk_error ((ctx (slice u8)) (stats (slice u8 mut)) (spk (ptr u32 mut)) (done i64) (frames i64)) -> i64
+  (call-leaf add-count stats 48 1)
+  (let ((stride i64 (load-u32 ctx 16)) (chans i64 (load-u32 ctx 28)) (ch i64 0))
+    (while (< ch chans)
+      (call-leaf adsp_s_sh_zero_u32 spk (+ (* ch stride) done) (- frames done))
+      (set! ch (+ ch 1))))
+  (return 0))
+
+;; Count only the frames processed successfully as rendered or eligible to be sent.
+(def adsp_s_aa_duplex_complete ((acct (slice u8 mut)) (stats (slice u8 mut)) (frames i64) (done i64) (pushed i64)) -> i64
+  (if (>= (len acct) 112)
+    (progn
+      (if (> done pushed) (atomic-xadd-u64! acct 88 (- done pushed) :relaxed))
+      (atomic-xadd-u64! acct 24 frames :relaxed)
+      (if (> done 0) (atomic-xadd-u64! acct 16 done :relaxed))))
+  (if (>= (len stats) 96)
+    (progn
+      (atomic-xadd-u64! stats 0 1 :relaxed)
+      (if (> done 0) (atomic-xadd-u64! stats 72 done :relaxed))))
+  (return 0))

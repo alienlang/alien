@@ -1,0 +1,242 @@
+;;; Host-only differential oracle for the Android duplex leaves. Fixtures use the ABI
+;;; offsets pinned by the production C bridge. Sample comparisons are bit-for-bit.
+
+(extern-c alloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c free "free" ((p c-ptr)) -> void)
+(extern-c clear "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+(extern-c dims "adsp_s_aa_duplex_dims" ((cap i64) (far i64) (spk i64) (send i64)) -> i64)
+(extern-c ask "adsp_s_aa_duplex_ask" ((remaining i64) (limit i64) (reads i64)) -> i64)
+(extern-c read-result "adsp_s_aa_duplex_read_result" ((ctx c-ptr) (len i64) (acct c-ptr) (alen i64) (got i64) (asked i64)) -> i64)
+(extern-c xrun "adsp_s_aa_duplex_xrun" ((state c-ptr) (acct c-ptr) (alen i64) (count i64) (probe i64)) -> i64)
+(extern-c plan "adsp_s_sh_aa_dup_plan" ((limits i64) (fill i64) (frames i64) (has i64)) -> i64)
+(extern-c capture-start "adsp_s_aa_duplex_capture_start" ((ctx c-ptr) (len i64) (acct c-ptr) (alen i64) (ilv c-ptr) (last c-ptr) (p i64)) -> i64)
+(extern-c capture-end "adsp_s_aa_duplex_capture_end" ((ctx c-ptr) (len i64) (acct c-ptr) (alen i64) (ilv c-ptr) (last c-ptr)
+                                                     (val c-ptr) (planar c-ptr) (frames i64) (got i64) (pos i64)) -> i64)
+(extern-c chunk "adsp_s_aa_duplex_chunk" ((ctx c-ptr) (len i64) (acct c-ptr) (alen i64) (ins c-ptr) (outs c-ptr) (done i64) (frames i64)) -> i64)
+(extern-c chunk-error "adsp_s_aa_duplex_chunk_error" ((ctx c-ptr) (len i64) (stats c-ptr) (slen i64) (spk c-ptr) (done i64) (frames i64)) -> i64)
+(extern-c complete "adsp_s_aa_duplex_complete" ((acct c-ptr) (alen i64) (stats c-ptr) (slen i64) (frames i64) (done i64) (pushed i64)) -> i64)
+(extern-c count-race "aa_count_race" ((acct c-ptr) (stats c-ptr) (updates i64)) -> i64)
+
+;; Select the smaller host integer.
+(def- lesser ((a i64) (b i64)) -> i64 (if (fx<= a b) a b))
+;; Select the larger host integer.
+(def- greater ((a i64) (b i64)) -> i64 (if (fx>= a b) a b))
+
+;; Deterministic full-period 32-bit LCG. Higher bits select the fuzz inputs.
+(def- next ((seed i64)) -> i64
+  (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+
+;; Extract a bit field for generating bounded cases.
+(def- field ((seed i64) (off i64) (mask i64)) -> i64
+  (fxand (fxshr seed off) mask))
+
+;; Check unsigned packed channel counts, including values that cannot fit a byte.
+(def- check-dims ((seed i64) (i i64)) -> bool !ffi
+  (let* ((cap (if (fx= (fxmod i 17) 0) 4294967295 (field seed 20 511)))
+         (far (field seed 3 255)) (spk (field seed 11 255)) (send (field seed 24 255))
+         (expected (if (fx> cap 255) -1 (fx+ cap (fx+ (fx* far 256) (fx+ (fx* spk 65536) (fx* send 16777216)))))))
+    (fx= (dims cap far spk send) expected)))
+
+;; Put one count in each position while the other three stay valid. Only 255 fits its byte, and
+;; 0x1000001 also catches a check that drops the top byte. Returns the position that fails, or -1.
+(def- bad-dim-at ((count i64) (rest i64) (pos i64)) -> i64 !ffi
+  (if (fx= pos 4) -1
+    (let* ((pick (lambda ((i i64)) -> i64 (if (fx= i pos) count rest)))
+           (expected (if (fx> count 255) -1
+                       (fx+ (pick 0) (fx+ (fx* (pick 1) 256) (fx+ (fx* (pick 2) 65536) (fx* (pick 3) 16777216)))))))
+      (if (fx= (dims (pick 0) (pick 1) (pick 2) (pick 3)) expected) (bad-dim-at count rest (fx+ pos 1)) pos))))
+
+;; Check every boundary count in every position, against both zero and nonzero neighbors.
+(def- check-dim-bounds ((counts (list i64))) -> str !ffi
+  (if (null counts) ""
+    (let* ((low (bad-dim-at (car counts) 0 0)) (pos (if (fx< low 0) (bad-dim-at (car counts) 2 0) low)))
+      (if (fx< pos 0) (check-dim-bounds (cdr counts))
+        (cat (nth pos (list "capture" "far" "speaker" "send")) " count " (str (car counts)))))))
+
+;; Model the old read clamp, the drain attempt cap and the next-frame gap.
+(def- check-read ((ctx int) (acct int) (alen i64) (seed i64) (i i64)) -> bool !ffi
+  (let* ((limit (if (fx= (fxmod i 11) 0) 4096 (field seed 12 31)))
+         (remaining (if (fx= (fxmod i 13) 0) 4294967295 (field seed 19 63)))
+         (reads (fxmod i 19))
+         (asked (if (fx>= reads 16) 0 (lesser remaining limit)))
+         (got (cond ((fx= (fxmod i 7) 0) -899) ((fx= (fxmod i 7) 1) 2147483647)
+                    ((fx= (fxmod i 7) 2) 0) (t (field seed 4 63))))
+         (used (lesser asked got))
+         (gap (field seed 9 1)))
+    (ffi-write-i32 ctx 360 gap)
+    (and (fx= (ask remaining limit reads) asked)
+         (fx= (read-result ctx 400 acct alen got asked) used)
+         (fx= (ffi-read-u32 ctx 360) (if (or (fx< got 0) (fx> got asked)) 1 gap))
+         (fx= (read-result (ffi-null-ptr) 0 acct alen got asked) used)
+         (= (ffi-read-u64 acct 104) (if (and (fx> alen 0) (fx< got 0)) 2 0))
+         (= (ffi-read-u64 acct 56) (if (fx> alen 0) (greater used 0) 0)))))
+
+;; Check probe recording, unsupported reads, initial baselines, decreases and positive deltas.
+(def- check-xrun ((ctx int) (acct int) (alen i64) (seed i64) (i i64)) -> bool !ffi
+  (let* ((state (ffi-ptr-add ctx 352))
+         (probe (if (fx= (fxmod i 3) 0) -1 (field seed 15 31)))
+         (count (cond ((fx= (fxmod i 4) 0) -7) ((fx= (fxmod i 4) 1) 2147483647) (t (field seed 21 63))))
+         (delta (if (fx>= probe 0) (greater 0 (fx- count probe)) 0)))
+    (and (fx= (xrun state acct alen probe 1) 0)
+         (fx= (ffi-read-i32 acct 96) (if (fx> alen 0) probe 0))
+         (fx= (ffi-read-i32 ctx 352) (greater probe 0))
+         (fx= (ffi-read-u32 ctx 356) (if (fx>= probe 0) 1 0))
+         (fx= (xrun state acct alen count 0) delta)
+         (fx= (ffi-read-i32 ctx 352) (greater 0 (greater probe count)))
+         (fx= (ffi-read-u32 ctx 356) (if (fx>= (greater probe count) 0) 1 0))
+         (= (ffi-read-u64 acct 64) (if (and (fx> alen 0) (fx> delta 0)) 1 0))
+         (= (ffi-read-u64 acct 72) (if (fx> alen 0) delta 0)))))
+
+;; Give each sample a distinct bit pattern, including negative zero and a NaN payload.
+(def- sample ((frame i64) (ch i64)) -> i64
+  (cond
+    ((fx= frame 0) (if (fx= ch 0) 2147483648 2143289351))
+    (t (fx+ 1056964608 (fx+ (fx* frame 17) ch)))))
+
+;; Emulate only the SPSC pop: write the fresh samples after the optional repeat.
+(def- write-fresh ((ilv int) (chans i64) (pos i64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx= i (fx* chans n)) 0
+    (progn
+      (ffi-write-i32 ilv (fx* 4 (fx+ (fx* pos chans) i)) (sample (fx/ i chans) (fxmod i chans)))
+      (write-fresh ilv chans pos n (fx+ i 1)))))
+
+;; Seed the last-frame buffer with different samples from the fresh FIFO data.
+(def- write-last ((last int) (chans i64) (ch i64)) -> i64 !ffi
+  (if (fx= ch chans) 0
+    (progn (ffi-write-i32 last (fx* ch 4) (sample 99 ch))
+           (write-last last chans (fx+ ch 1)))))
+
+;; Compare every sample and the untouched tail of each planar channel.
+(def- check-capture-words ((ilv int) (planar int) (val int) (chans i64) (frames i64) (repeat i64) (fresh i64)
+                            (gap i64) (frame i64) (ch i64)) -> bool !ffi
+  (let ((expected (cond ((fx>= frame frames) 2779096485)
+                        ((fx< frame repeat) (sample 99 ch))
+                        ((fx< frame (fx+ repeat fresh)) (sample (fx- frame repeat) ch))
+                        (t 0))))
+    (and
+      (fx= (ffi-read-u32 ilv (fx* 4 (fx+ (fx* frame chans) ch))) expected)
+      (fx= (ffi-read-u32 planar (fx* 4 (fx+ (fx* ch 16) frame))) expected)
+      (fx= (ffi-read-u32 val (fx* 4 frame))
+           (cond ((fx>= frame frames) 2779096485)
+                 ((or (fx< frame repeat) (fx>= frame (fx+ repeat fresh)) (and (fx= frame repeat) (fx> gap 0))) 0)
+                 (t 1065353216)))
+      (cond ((fx< (fx+ ch 1) chans) (check-capture-words ilv planar val chans frames repeat fresh gap frame (fx+ ch 1)))
+            ((fx< (fx+ frame 1) 16) (check-capture-words ilv planar val chans frames repeat fresh gap (fx+ frame 1) 0))
+            (t t)))))
+
+;; Check the drift decision, copy/repeat, zero fill, validity, saved sample and counters.
+(def- check-capture ((ctx int) (acct int) (alen i64) (buf int) (seed i64) (i i64)) -> bool !ffi
+  (let* ((ilv buf) (planar (ffi-ptr-add buf 256)) (val (ffi-ptr-add buf 512)) (last (ffi-ptr-add buf 576))
+         (chans (fx+ 1 (field seed 22 3))) (frames (fx+ 1 (field seed 11 15)))
+         (fill (field seed 26 31)) (lo (field seed 18 7)) (hi (if (fx= (fxmod i 3) 0) 0 (fx+ lo 4)))
+         (has (field seed 10 1)) (gap (field seed 9 1)) (lost (fx= (fxmod i 9) 0))
+         (drop (if (and (not lost) (fx> hi 0) (fx> fill (greater hi frames))) 1 0))
+         (left (fx- fill drop))
+         (repeat (if (and (not lost) (fx> left 0) (fx< left lo) (fx= has 1)) 1 0))
+         (fresh (if lost 0 (lesser (fx- frames repeat) left)))
+         (zeroed (fx- frames (fx+ repeat fresh)))
+         (pending (greater gap drop)))
+    (clear buf 165 592)
+    (ffi-write-i32 ctx 16 16) (ffi-write-i32 ctx 20 chans)
+    (ffi-write-i32 ctx 360 gap) (ffi-write-i32 ctx 364 has)
+    (write-last last chans 0)
+    (and
+      (or lost
+        (let ((p (plan (fx+ lo (fx* hi 4294967296)) fill frames has)))
+          (and (fx= p (fx+ drop (fx+ (fx* repeat 2) (fx* (fx- frames repeat) 4294967296))))
+               (fx= (capture-start ctx 400 acct alen ilv last p) repeat))))
+      (progn
+        (write-fresh ilv chans repeat fresh 0)
+        (capture-end ctx 400 acct alen ilv last val planar frames (if lost -1 fresh) repeat)
+        (and (check-capture-words ilv planar val chans frames repeat fresh pending 0 0)
+             (fx= (ffi-read-u32 ctx 360) (cond (lost gap) ((fx> zeroed 0) 1) ((fx> fresh 0) 0) (t pending)))
+             (fx= (ffi-read-u32 ctx 364) (if (fx> fresh 0) 1 has))
+             (fx= (ffi-read-u32 last 0) (sample (if (fx> fresh 0) (fx- fresh 1) 99) 0))
+             (= (ffi-read-u64 acct 0) (if (fx> alen 0) frames 0))
+             (= (ffi-read-u64 acct 32) (if (fx> alen 0) zeroed 0))
+             (= (ffi-read-u64 acct 40) (if (fx> alen 0) repeat 0))
+             (= (ffi-read-u64 acct 48) (if (fx> alen 0) drop 0)))))))
+
+;; Check the chunk boundary, five-bus pointer table, speaker tail and output accounting.
+(def- check-render ((ctx int) (acct int) (alen i64) (stats int) (slen i64) (buf int) (seed i64)) -> bool !ffi
+  (let* ((spk buf) (ins (ffi-ptr-add buf 128)) (outs (ffi-ptr-add buf 176))
+         (far (ffi-ptr-add buf 224)) (val (ffi-ptr-add buf 288)) (cap (ffi-ptr-add buf 352)) (send (ffi-ptr-add buf 480))
+         (frames (fx+ 1 (field seed 8 15))) (done (fxmod (field seed 13 15) frames))
+         (limit (fx+ 1 (field seed 17 7))) (attempt (lesser limit (fx- frames done)))
+         (pushed (lesser done (field seed 25 7))) (off (fx* done 4)))
+    (clear buf 165 592)
+    (ffi-write-i32 ctx 16 16)
+    (ffi-write-i32 ctx 20 2) (ffi-write-i32 ctx 24 1) (ffi-write-i32 ctx 28 2) (ffi-write-i32 ctx 32 1)
+    (ffi-write-i32 ctx 200 limit)
+    (ffi-write-ptr ctx 288 cap) (ffi-write-ptr ctx 304 far) (ffi-write-ptr ctx 312 val)
+    (ffi-write-ptr ctx 320 spk) (ffi-write-ptr ctx 328 send)
+    (and (fx= (chunk ctx 400 acct alen ins outs done frames) attempt)
+         (= (ffi-read-ptr ins 0) (+ cap off)) (= (ffi-read-ptr ins 8) (+ cap off 64))
+         (= (ffi-read-ptr ins 16) (+ far off)) (= (ffi-read-ptr ins 24) (+ val off))
+         (= (ffi-read-ptr outs 0) (+ spk off)) (= (ffi-read-ptr outs 8) (+ spk off 64))
+         (= (ffi-read-ptr outs 16) (+ send off))
+         (progn
+           (chunk-error ctx 400 stats slen spk done frames)
+           (complete acct alen stats slen frames done pushed)
+           (and (check-speaker spk done frames 0)
+                (= (ffi-read-u64 acct 8) (if (fx> alen 0) attempt 0))
+                (= (ffi-read-u64 acct 16) (if (fx> alen 0) done 0))
+                (= (ffi-read-u64 acct 24) (if (fx> alen 0) frames 0))
+                (= (ffi-read-u64 acct 88) (if (fx> alen 0) (fx- done pushed) 0))
+                (= (ffi-read-u64 stats 0) (if (fx> slen 0) 1 0))
+                (= (ffi-read-u64 stats 48) (if (fx> slen 0) 1 0))
+                (= (ffi-read-u64 stats 72) (if (fx> slen 0) done 0)))))))
+
+;; The zeroed range on each speaker plane ends exactly at the callback frame count.
+(def- check-speaker ((buf int) (done i64) (frames i64) (i i64)) -> bool !ffi
+  (or (fx= i 32)
+      (let ((frame (fxmod i 16)))
+        (and (fx= (ffi-read-u32 buf (fx* i 4)) (if (and (fx>= frame done) (fx< frame frames)) 0 2779096485))
+             (check-speaker buf done frames (fx+ i 1))))))
+
+;; Run each group in order, reporting the first mismatch with a stable marker.
+(def- cases ((mem int) (i i64) (seed i64)) -> i64 (!io !ffi)
+  (if (fx= i 4096) 0
+    (let* ((ctx mem) (acct (ffi-ptr-add mem 400)) (stats (ffi-ptr-add mem 512)) (buf (ffi-ptr-add mem 608))
+           (alen (if (fx= (fxmod i 11) 0) 0 112)) (slen (if (fx= (fxmod i 13) 0) 0 96))
+           (_ (clear mem 0 1200))
+           (group (cond ((not (check-dims seed i)) "dimensions")
+                        ((not (check-read ctx acct alen seed i)) "read/drain")
+                        ((not (check-xrun ctx acct alen seed i)) "xrun")
+                        ((not (check-capture ctx acct alen buf seed i)) "capture")
+                        ((not (check-render ctx acct alen stats slen buf seed)) "render")
+                        (t ""))))
+      (if (equal group "") (cases mem (fx+ i 1) (next seed))
+        (progn (print (cat "MISMATCH " group " case " (str i))) 1)))))
+
+;; Compare every 64-bit word of a block. Words whose index is in hit equal want, and the rest stay zero.
+(def- bad-word ((p int) (words i64) (hit (list i64)) (want i64) (i i64)) -> i64 !ffi
+  (cond ((fx= i words) -1)
+        ((= (ffi-read-u64 p (fx* i 8)) (if (member i hit) want 0)) (bad-word p words hit want (fx+ i 1)))
+        (t i)))
+
+;; Two threads each add one to the same counters 2,000,000 times. Atomic adds give exactly 4,000,000.
+;; complete owns account words 2, 3 and 11 and stats words 0 and 9. add-count owns account word 7.
+(def- check-race ((mem int)) -> i64 (!io !ffi)
+  (clear mem 0 1200)
+  (let* ((stats (ffi-ptr-add mem 512)) (rc (count-race mem stats 2000000))
+         (a (bad-word mem 14 (list 2 3 7 11) 4000000 0)) (s (bad-word stats 12 (list 0 9) 4000000 0)))
+    (cond ((not (fx= rc 0)) (print "ERROR cannot start two threads") 2)
+          ((fx>= a 0) (print (cat "MISMATCH race account word " (str a) " is " (str (ffi-read-u64 mem (fx* a 8))))) 1)
+          ((fx>= s 0) (print (cat "MISMATCH race stats word " (str s) " is " (str (ffi-read-u64 stats (fx* s 8))))) 1)
+          (t (print "2 threads x 2000000 updates kept") 0))))
+
+;; Run the count table, the single-thread parity cases, then the race.
+(def- run-all ((mem int)) -> i64 (!io !ffi)
+  (let ((bad (check-dim-bounds (list 255 256 257 16777217 4294967295))))
+    (cond ((not (equal bad "")) (print (cat "MISMATCH dimensions " bad)) 1)
+          ((not (fx= (cases mem 0 1371561980) 0)) 1)
+          (t (print "4096 cases matched") (check-race mem)))))
+
+;; Explicit status and stdout distinguish an oracle mismatch from a failed build or trap.
+(def main () -> i64 (!io !ffi)
+  (let ((mem (alloc 1 1200)))
+    (if (= mem 0) 2
+      (let ((rc (run-all mem)))
+        (free mem)
+        rc))))

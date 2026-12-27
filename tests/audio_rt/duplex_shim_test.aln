@@ -4,8 +4,11 @@
 ;;;   1. Plain + LD_PRELOAD=libadsp_rt_interpose.so (zero malloc/lock/sleep/I/O inside every callback);
 ;;;   2. Trap-mode UBSan (-fsanitize=undefined -fsanitize-trap=undefined);
 ;;;   3. Valgrind memcheck (zero errors, zero memory leaks);
-;;;   4. ASan+UBSan and TSan (where host sanitizer runtimes are installed, else named [SKIP]);
+;;;   4. ASan+UBSan and TSan (where host sanitizer runtimes are installed, else named [SKIP]). TSan covers the C
+;;;      shims and the bridge's atomic loads, not the Alien-S leaves' own counter adds. The duplex leaf's adds are
+;;;      checked by the two-thread race in android/aaudio_duplex_leaf_s_test.aln;
 ;;;   5. Android NDK API-29 cross-compile check (`aarch64-linux-android29-clang -Wall -Wextra -Werror`).
+(import audio_rt_host_helpers :only (compile-aa-duplex-leaf))
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -64,7 +67,7 @@
     (if (equal tgt "")
       nil
       (let* ((obj (sh/path-join tmp out-name))
-             (fp (if (s/ends-with rel "adsp_shim_leaf_s.aln") (list "--allow-fp-simd") nil))
+             (fp (if (s/ends-with rel "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs") nil))
              (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
                                      (append fp (append (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj
                                                               "--emit-header" (sh/path-join tmp (cat (sub out-name 0 (fx- (len out-name) 1)) "h")))
@@ -200,7 +203,7 @@
     (progn (print (cat "[SKIP] duplex_shim_test (" tag "): sanitizer runtime unavailable")) 0)
     (let* ((bin (sh/path-join tmp (cat "dup_" tag)))
            (inc (sh/path-join root "ext/audio_rt"))
-           (srcs (list drv-obj leaf-obj shim-obj cb-obj (at xtra 0)
+           (srcs (list drv-obj leaf-obj shim-obj cb-obj (sh/path-join tmp "adsp_aaudio_duplex_leaf_s.o") (at xtra 0)
                        (if (equal tag "tsan") (at xtra 2) (at xtra 1))
                        (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                        (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
@@ -302,7 +305,7 @@
                  "}\n"))
          (_ (write-file src code))
          (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
-                                src leaf-obj shim-obj
+                                src leaf-obj shim-obj (sh/path-join tmp "adsp_aaudio_duplex_leaf_s.o")
                                 (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                 (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                                 (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex.c")
@@ -361,19 +364,21 @@
              (drv-obj (compile-driver-obj root tmp))
              (leaf-obj (compile-alien-s-obj root tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
              (shim-obj (compile-alien-s-obj root tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o" nil))
+             (dup-obj (compile-aa-duplex-leaf root tmp tgt
+                        (sh/path-join root "ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.aln") "adsp_aaudio_duplex_leaf_s"))
              (cb-obj (compile-alien-s-obj root tmp "tests/audio_rt/audio_test_cb_s.aln" "audio_test_cb_s.o"
                                      (list "--allow-fp-simd")))
              (xtra (compile-bridge-objs root tmp))
-             (r1 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1
+             (r1 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null cb-obj) (null xtra)) 1
                    (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj cb-obj xtra "rt_interpose"
                                   (list "-DADSP_USE_RT_INTERPOSE" so (cat "-Wl,-rpath," tmp))
                                   preload nil)))
-             (r2 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1
+             (r2 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null cb-obj) (null xtra)) 1
                    (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj cb-obj xtra "ubsan_trap"
                                   (list "-fsanitize=undefined" "-fsanitize-trap=undefined") "" nil)))
              (vg (find-tool "valgrind"))
              (r3 (cond
-                   ((or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1)
+                   ((or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null cb-obj) (null xtra)) 1)
                    ((null vg) (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0))
                    (t (build-and-run clang root tmp ksrc drv-obj leaf-obj shim-obj cb-obj xtra "valgrind" nil "" vg))))
              (san-env (sh/getenv "ALIEN_SANITIZER_CC"))
@@ -381,10 +386,10 @@
                           (if (sh/file-p san-env) san-env (find-tool san-env))
                           nil))
              (san-cc (if (not (null san-found)) san-found clang))
-             (r4 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1
+             (r4 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null cb-obj) (null xtra)) 1
                    (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj cb-obj xtra "asan_ubsan"
                                   (list "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "" nil)))
-             (r5 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null cb-obj) (null xtra)) 1
+             (r5 (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null cb-obj) (null xtra)) 1
                    (build-and-run san-cc root tmp ksrc drv-obj leaf-obj shim-obj cb-obj xtra "tsan"
                                   (list "-fsanitize=thread" "-fno-omit-frame-pointer") "" nil)))
              (r6 (probe-ndk root tmp))
@@ -401,7 +406,7 @@
                      (if (fx= (at cr 0) 0)
                        (progn (print "[OK] duplex_shim_test (cpp17-hdr)") 0)
                        (progn (print-err (cat "[FAIL] cpp17 header check:\n" (at cr 2))) 1)))))
-             (r8 (if (or (null leaf-obj) (null shim-obj)) 1
+             (r8 (if (or (null leaf-obj) (null shim-obj) (null dup-obj)) 1
                    (run-duplex-hardening-checks clang root tmp leaf-obj shim-obj)))
              (_ (sh/exec-cmd (list "rm" "-rf" tmp) "")))
         (if (and (fx= r1 0) (fx= r2 0) (fx= r3 0) (fx= r4 0) (fx= r5 0) (fx= r6 0) (fx= r7 0) (fx= r8 0)) 0 1))))))

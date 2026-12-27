@@ -98,7 +98,8 @@ struct adsp_aa_duplex_ctx {
   float *send_ilv_buf; /* send_chans * h_max */
   float *last_cap_fr;  /* cap_chans last real capture sample (for repeat drift control). */
 
-  /* State carried across callbacks while holding gate B. */
+  /* State carried across callbacks while holding gate B. The first two words also
+   * form the packed little-endian baseline used by the xrun leaf. */
   int32_t  last_xrun_count;
   uint32_t have_xrun_baseline;
   uint32_t pending_next_gap; /* 1 when next surviving fresh frame (even in next chunk/callback) must get 0.0. */
