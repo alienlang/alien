@@ -835,7 +835,12 @@
     (xav-amir-neg-f "air-mir-neg-u64-unbox-raw-root" "xfn_u64w_674b" 1 t
       '((12 4 8) (142 5 -16 7) (9 "rt_w1d_val_to_low_u64") (3 5 -16 0) (9 "rt_b_cons")))
     (xav-amir-neg-f "air-mir-neg-u64-raw-to-val-arg" "xfn_u64w_674c" 0 t
-      '((9 "rt_w1d_val_to_low_u64") (1 7 0) (9 "rt_w1d_val_to_low_u64")))))
+      '((9 "rt_w1d_val_to_low_u64") (1 7 0) (9 "rt_w1d_val_to_low_u64")))
+    ;; A raw-word store may hold a raw u64 only in its word lane, never in a leading tagged one.
+    (xav-amir-neg-f "air-mir-neg-u64-raw-set-raw-offset" "xfn_u64w_674d" 0 t
+      '((9 "rt_w1d_val_to_low_u64") (1 6 0) (4 7 0) (4 2 0) (9 "rt_fbip_u8_vec_set_u64_raw")))
+    (xav-amir-neg-f "air-mir-neg-u64-raw-push-raw-builder" "xfn_u64w_674e" 0 t
+      '((9 "rt_w1d_val_to_low_u64") (1 7 0) (4 6 0) (4 2 8) (9 "rt_w1d_strbuf_push_raw_fbip")))))
 
 ;; Fail-closed MIR negative tests for rep movs, syscall rcx/r11 clobbers, mul/imul high rdx, CFI abs-imm stores, and lea amask tag bounds.
 (def- xav-air-neg-soundness-cases ()

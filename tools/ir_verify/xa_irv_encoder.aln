@@ -1474,7 +1474,9 @@
     (t (xav-a64-otel-forged-arg-err tgt ar (fx+ r 1) st fn-name idx))))
 
 ;; Return the first argument GPR `r` (`0..3`) holding a raw/forged value (`rr` bit `r`) at a call/tail to
-;; `rt_err_val`/`rt_err_i64_val` or an audited public `rt_otel_*` entrypoint in the AArch64 GC worklist, or `-1`.
+;; `rt_err_val`/`rt_err_i64_val`, an audited public `rt_otel_*` entrypoint, or a size-compact raw-word store
+;; in the AArch64 GC worklist, or `-1`. Only the store's leading tagged arguments count, since its word
+;; lane holds a raw u64 on purpose.
 (def xav-a64-gc-val-arg-bad-reg ((tgt any) (st vec)) -> i64
   (if (not (stringp tgt))
     -1
@@ -1482,8 +1484,8 @@
       (cond
         ((or (equal tgt "rt_err_val") (equal tgt "rt_err_i64_val"))
          (if (not (fx= (fxand rr 1) 0)) 0 -1))
-        ((string-eq-at tgt 0 "rt_otel_")
-         (let* ((ar0 (xav-amir-rt-arity-otel tgt))
+        ((or (string-eq-at tgt 0 "rt_otel_") (xav-rt-raw-word-p tgt))
+         (let* ((ar0 (if (xav-rt-raw-word-p tgt) (xav-amir-rt-val-arg-n tgt) (xav-amir-rt-arity-otel tgt)))
                 (ar (if (fx< ar0 0) 8 ar0)))
            (if (fx<= ar 0)
              -1

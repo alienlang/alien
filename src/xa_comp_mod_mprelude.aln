@@ -2626,7 +2626,7 @@
          (er (xa-dump-air-a64-fns-ev-loop lfuncs fn-lbl-map data-map cmod0b (xa-air-ra-target-a64) sv-m
                (xa-be-a64-user-nhr-fns lfuncs cmod0b) nil nil))
          (sl (xa-air-print-mod (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod) (cdr er) (xa-air-mod-attrs lmod))))
-         (mode-str (if o2 "\"a64-o2\"" "\"a64\""))
+         (mode-str (cond ((eq o2 'size) "\"a64-os\"") (o2 "\"a64-o2\"") (t "\"a64\"")))
          (tail (if has-tgt
                  (xa-cat5 ") (a64-target \"" (xa-tgt-name td) "\" \"" (if (null mstr) "" mstr) "\"))\n")
                  "))\n")))
@@ -2650,6 +2650,11 @@
 ;; Dump `-O2` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` for independent AArch64 `-O2` auditing.
 (def xa-dump-air-a64-mir-o2-to (forms out-path) (!fs !jit !io !try)
   (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms t "" "")))
+
+;; Dump `-Os` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path`, so size-compact lowering gets
+;; the same independent MIR audit as the other levels rather than only a live run.
+(def xa-dump-air-a64-mir-os-to (forms out-path) (!fs !jit !io !try)
+  (xa-dump-air-a64-write out-path (xa-dump-air-a64-mir-sexp-core-tgt forms 'size "" "")))
 
 ;; Dump target- and minos-bound `-O1` AArch64 MIR S-expressions to `out-path` (`--target` / `--minos` in `alien-ir-verify`).
 (def xa-dump-air-a64-mir-tgt-to (forms out-path tgt-str minos-str) (!fs !jit !io !try)

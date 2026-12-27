@@ -2088,12 +2088,16 @@
                      ((equal msg "Expected pair") "pair")
                      ((equal msg "Division by zero") "div0")
                      (t "type")))
-             ;; Keep the native error payload for builders and the bit casts, including the newline seen by xa-try.
+             ;; Keep the native error payload for builders, the bit casts and the size-compact raw-word
+             ;; stores, including the newline seen by xa-try. The inline -O1 path traps with that
+             ;; newline, so stripping it here would make -Os AIR-L disagree with both.
              (bits-op (or (equal rname "rt_b_f64_to_bits") (equal rname "rt_b_bits_to_f64")
                           (equal rname "rt_b_f64_to_f32_bits") (equal rname "rt_b_f32_bits_to_f64")))
              (strbuf-op (or bits-op
                             (string-eq-at rname 0 "rt_b_strbuf_")
-                            (string-eq-at rname 0 "rt_fbip_strbuf_")))
+                            (string-eq-at rname 0 "rt_fbip_strbuf_")
+                            (equal rname "rt_fbip_u8_vec_set_u64_raw")
+                            (equal rname "rt_w1d_strbuf_push_raw_fbip")))
              ;; A virtual value reaches the host as a wrapper: name the builder (or a float append's or bit cast's
              ;; value) with its native type instead of the wrapper's.
              (prefix (cond ((not (and strbuf-op (stringp msg))) nil)

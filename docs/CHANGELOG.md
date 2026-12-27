@@ -61,6 +61,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   become a check of the sum of both sides, and mask tests get looser forms. Of 462 changes 437 fail as expected, and the
   other 25 are listed because they compute the same function.
 
+- `-Os` and compact Wasm32 no longer box a wide `u64` on every `u8-vec-set-u64` or `strbuf-push-u64!`
+  call. The size-compact lowering still makes one direct runtime call per site instead of inlining the
+  store, but that call now takes the raw 64-bit word, so a decoder's match copies allocate nothing per
+  iteration, just as they do at `-O1` and `-O2`. Standalone Zstandard decoders also got smaller on
+  AArch64 and compact Wasm32, and stayed the same size on x86-64. The compiler also gained an
+  AArch64 `-Os` MIR dump entry, which the independent verifier accepts, so a test can now audit
+  size-compact AArch64 lowering directly. The verifier's own source mode still checks `-O1` and
+  `-O2`, and the new dump has no target-bound variant yet.
 - The MoE dry-run tests prefer `TMPDIR` for private cache fixtures when the compiler accepts its ancestry
   and check that `ALIEN_SCRIPT_NO_CACHE=1` suppresses module cache writes.
 

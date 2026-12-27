@@ -2734,7 +2734,7 @@
 (def- xa-air-dsb-len-pres-rt-p ((rtn str)) -> bool
   (or (equal rtn "rt_fbip_u8_vec_set") (equal rtn "rt_fbip_u8_vec_set_u16")
       (equal rtn "rt_fbip_u8_vec_set_u32") (equal rtn "rt_fbip_u8_vec_set_u56")
-      (equal rtn "rt_fbip_u8_vec_set_u64") (equal rtn "rt_fbip_u8_vec_fill")
+      (equal rtn "rt_fbip_u8_vec_set_u64") (equal rtn "rt_fbip_u8_vec_set_u64_raw") (equal rtn "rt_fbip_u8_vec_fill")
       (equal rtn "rt_fbip_u8_vec_copy_str") (equal rtn "rt_fbip_u8_vec_copy_str_2d")
       (equal rtn "rt_fbip_i32_vec_set") (equal rtn "rt_fbip_i64_vec_set")
       (equal rtn "rt_fbip_f32_vec_set") (equal rtn "rt_fbip_f64_vec_set")

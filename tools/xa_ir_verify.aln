@@ -1004,7 +1004,7 @@
   (and (stringp mode)
        (not (null (member mode
                     (if (equal isa "aarch64")
-                      '("a64-alien-s" "a64" "a64-o2" "rt-zc-a64-o1" "rt-zc-a64-o2" "air" "a64-test" "w13b-neg")
+                      '("a64-alien-s" "a64" "a64-o2" "a64-os" "rt-zc-a64-o1" "rt-zc-a64-o2" "air" "a64-test" "w13b-neg")
                       '("x64-alien-s" "air" "air-o2" "air-m4b" "air-m4b-o2" "air-m4b-os" "air-obj" "air-obj-o2"
                         "rt-zc-o1" "rt-zc-o2" "x64-packed" "alien-s-x64-mldsa65" "alien-s-x64-smp-net"
                         "alien-s-x64-hal-a64" "x64-k1" "fs-x64" "fs-v2" "m4b" "v1pol"

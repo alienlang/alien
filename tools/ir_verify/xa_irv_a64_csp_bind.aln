@@ -614,6 +614,19 @@
             (xav-list-fold (lambda ((acc bool) nm) -> bool (and acc (not (member (get-or gcs nm nil) '(t b1))))) t ns))))
     (t nil)))
 
+;; True when token `x` can sit in a tagged lane: both arms of a `csel` (nested up to `fuel` deep) can, every name of a
+;; named token is a `val` by type or the root of one in `gcs` (how a computed offset's `l.fix.word` keeps its tag-000
+;; provenance), or `x` is an unnamed GC-safe word. A raw counter is none of these.
+(def- xav-a64-csp-tagged-tok-p (x tys (gcs map) (fuel i64)) -> bool
+  (let ((ns (xav-a64-csp-tnames x)))
+    (cond
+      ((fx<= fuel 0) nil)
+      ((and (pairp x) (eq (car x) 'csel))
+       (and (xav-a64-csp-tagged-tok-p (nth 1 x) tys gcs (fx- fuel 1)) (xav-a64-csp-tagged-tok-p (nth 2 x) tys gcs (fx- fuel 1))))
+      ((null ns) (xav-a64-csp-gc-safe-p x gcs))
+      (t (xav-list-fold (lambda ((acc bool) nm) -> bool
+                          (and acc (or (equal (get-or tys nm nil) "val") (eq (get-or gcs nm nil) t)))) t ns)))))
+
 ;; Step pure tag-000-preserving bitwise/multiply-add ops (`orr-r`, `eor-r`, `and-r`, `madd`, `msub`, `neg-r`, `lslv`)
 ;; into `tag0` when operands mathematically guarantee low 3 bits == 000 and none holds a pointer-bearing token, else nil.
 (def- xav-a64-csp-step-tag0 ((st vec) (ins list) (d any) vt (gcs map)) -> any
@@ -814,7 +827,7 @@
                       "rt_b_u64_add_carry" "rt_b_u64_sub_borrow" "rt_b_u64_and" "rt_b_u64_or" "rt_b_u64_xor"
                       "rt_b_u64_shl" "rt_b_u64_shr" "rt_b_u64_sar" "rt_b_u64_rotl" "rt_b_u64_rotr"
                       "rt_b_u64_eq" "rt_b_u64_lt" "rt_b_u64_le" "rt_b_u64_gt" "rt_b_u64_ge"
-                      "rt_w1d_u64_to_val" "rt_w1d_i64_to_val" "rt_w1d_u8_vec_make_uninit"
+                      "rt_w1d_u64_to_val" "rt_w1d_i64_to_val" "rt_w1d_u8_vec_make_uninit" "rt_fbip_u8_vec_set_u64_raw" "rt_w1d_strbuf_push_raw_fbip"
                       "rt_b_u8_vec_adc_rows" "rt_b_u8_vec_copy_str" "rt_b_u8_vec_find"
                       "rt_b_u8_vec_from_list" "rt_b_u8_vec_hamming_rows" "rt_b_u8_vec_len" "rt_b_u8_vec_make" "rt_b_u8_vec_ref"
                       "rt_b_u8_vec_set" "rt_b_u8_vec_sum" "rt_b_u8_vec_u16_at" "rt_b_u8_vec_u32_at" "rt_b_u8_vec_u56_at" "rt_b_u8_vec_u64_at" "rt_b_u8_vec_msb16_mask" "rt_b_u8_vec_eq16_mask"

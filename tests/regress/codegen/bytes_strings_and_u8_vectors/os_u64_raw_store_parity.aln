@@ -1,0 +1,55 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; A wide (past 2^60) `bytes-u64-at` word through `u64-xor` into `u8-vec-set-u64` and
+;; `strbuf-push-u64!`, plus the out-of-bounds and negative-offset errors of the same store.
+;; The size-compact `-Os` lowering used to re-box that word as a heap BigInt on every call;
+;; it now takes the raw-word entry of the shared setter. This corpus cannot run `-Os` or
+;; read `--gc-stats`, so tests/compiler/binary_size/os_size_opt_test.aln pins the
+;; allocation and the `-Os` lowering itself, while this case pins the values and errors
+;; every mode must agree on.
+
+;; Source string whose 64-bit word needs a BigInt whenever it gets boxed.
+(def- wide-src () -> str
+  (let* ((sb (strbuf-new 16))
+         (sb (strbuf-push-byte! sb 255)) (sb (strbuf-push-byte! sb 254))
+         (sb (strbuf-push-byte! sb 253)) (sb (strbuf-push-byte! sb 252))
+         (sb (strbuf-push-byte! sb 251)) (sb (strbuf-push-byte! sb 250))
+         (sb (strbuf-push-byte! sb 249)) (sb (strbuf-push-byte! sb 248)))
+    (strbuf-to-str sb)))
+
+;; One out-of-bounds u64 store, so its error can be caught.
+(def- oob-store ((v !u8-vec) (s str)) -> !u8-vec (u8-vec-set-u64 v 9 (bytes-u64-at s 0)))
+
+;; One negative-offset u64 store, so its error can be caught.
+(def- neg-store ((v !u8-vec) (s str)) -> !u8-vec (u8-vec-set-u64 v -1 (bytes-u64-at s 0)))
+
+;; The affine raw store on its own, so its `-Os` lowering can be inspected directly.
+;; Called inside an arena on a vector allocated outside it, where the receiver isn't
+;; writable and the shared setter has to clone before it stores.
+(def- raw-store ((v !u8-vec) (s str)) -> !u8-vec (u8-vec-set-u64 v 0 (bytes-u64-at s 0)))
+
+;; Append the wide word `n` times through a self-recursive affine loop. Rebinding a
+;; builder in `let*` loses the affine proof after the first append and falls back to
+;; the boxed routine, which is exactly the path this case is meant to avoid.
+(def- grow-loop ((sb !strbuf) (s str) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (grow-loop (strbuf-push-u64! sb (bytes-u64-at s 0)) s (fx- n 1))))
+
+;; Bytes around an offset-3 store, a builder that grows twice, both clone paths and both errors.
+(def main () -> any !try
+  (let* ((s (wide-src))
+         (v (u8-vec-set-u64 (u8-vec-make 16 7) 3 (u64-xor (bytes-u64-at s 0) 255)))
+         ;; `strbuf-new` clamps its capacity to 32, so nine words (72 bytes) are what it
+         ;; takes to grow twice, on the fifth append and again on the ninth.
+         (t (strbuf-to-str (grow-loop (strbuf-new 4) s 9)))
+         ((outer !u8-vec) (u8-vec-make 16 7))
+         ;; The unique vector can't also be aliased for a look at the original, so the
+         ;; bytes past the stored word are what show the clone carried the rest across.
+         ;; The shared store below pins the isolation itself, on the boxed entry.
+         (cloned (with-arena (let ((cp (raw-store outer s)))
+                               (list (u8-vec-ref cp 0) (u8-vec-ref cp 7) (u8-vec-ref cp 8) (u8-vec-ref cp 15)))))
+         (shared (u8-vec-make 16 7))
+         (copy (u8-vec-set-u64 shared 0 (bytes-u64-at s 0)))
+         (e1 (xa-try (lambda () (oob-store (u8-vec-make 16 0) s))))
+         (e2 (xa-try (lambda () (neg-store (u8-vec-make 16 0) s)))))
+    (list (u8-vec-ref v 2) (u8-vec-ref v 3) (u8-vec-ref v 4) (u8-vec-ref v 10) (u8-vec-ref v 11)
+          (len t) (byte t 0) (byte t 31) (byte t 32) (byte t 63) (byte t 64) (byte t 71)
+          cloned (u8-vec-ref shared 0) (u8-vec-ref copy 0) e1 e2)))

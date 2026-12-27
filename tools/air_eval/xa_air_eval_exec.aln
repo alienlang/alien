@@ -37,6 +37,26 @@
                       (xaire-f64-fma a b c))))
              (values t (list (xaire-wrap-arena f astk))))))))))
 
+;; Interpret the size-compact raw-word stores. Their word arrives as a raw i64 rather than a
+;; boxed value, so reify it as the unsigned 64-bit value the boxed routine would have received
+;; and delegate: the host builtin then owns every type, bounds and clone-on-write check, in
+;; the same order as the shared native setter. The append carries its byte width, which the
+;; compiler emits as 8 for a u64 and the runtime as 4 for f32 bits.
+(def- xaire-call-rt-raw-word ((rname str) (vals xaae-any-list) (st xaae-state)) !try
+  (xaire-with-rt-ctx
+    (xaire-req-arity 3 rname vals
+      (let* ((set-p (equal rname "rt_fbip_u8_vec_set_u64_raw"))
+             (w (nth (if set-p 2 1) vals))
+             (k (if set-p 8 (if (xaire-tag-head-p (nth 2 vals) 'xaire-i64) (nth 1 (nth 2 vals)) nil))))
+        (if (not (and (xaire-tag-head-p w 'xaire-i64) (numberp k) (or (= k 4) (= k 8))))
+          (xaire-trap "type" (cat rname " expects a raw i64 word" (if set-p "" " and a width of 4 or 8")))
+          (let* ((u (xaire-uwrap (nth 1 w) (* k 8)))
+                 (bv (if (xaire-fixnum-p u) u (xaire-wrap-arena u astk)))
+                 (bname (cond (set-p "rt_fbip_u8_vec_set_u64") ((= k 4) "rt_fbip_strbuf_push_u32") (t "rt_fbip_strbuf_push_u64"))))
+            ;; Keep the raw routine name so the error payload stays the native one, newline included.
+            (xaire-call-packed-rt rname (xaire-packed-rt-spec bname)
+              (if set-p (list (nth 0 vals) (nth 1 vals) bv) (list (nth 0 vals) bv)) st)))))))
+
 ;; Runtime routine fallback for call.rt / tailcall.rt: list accessors, text, futures, f64 boxing and
 ;; f64 arithmetic here, then the `xaire-call-rt-num-str` -> `-conv` -> `-map` groups for other names.
 (def xaire-call-rt ((rname str) (vals xaae-any-list) (st xaae-state)) !try
@@ -99,6 +119,8 @@
            (let ((bv (xaire-wrap-arena fv astk)))
              (xaire-call-packed-rt bname (xaire-packed-rt-spec bname)
                (if scale-p (list (car vals) bv) (cons bv (cdr vals))) st)))))
+      (("rt_fbip_u8_vec_set_u64_raw" "rt_w1d_strbuf_push_raw_fbip")
+       (xaire-call-rt-raw-word rname vals st))
       (("rt_val_to_i64" "rt_val_to_raw_i64")
        (xaire-req-arity 1 rname vals
          (xaire-ok* ((dv (xaire-deref-mem (nth 0 vals) dgen mem)))

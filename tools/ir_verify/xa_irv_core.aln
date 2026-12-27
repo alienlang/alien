@@ -2590,7 +2590,7 @@
          (inter (xav-a64-csp-tinter (xav-a64-csp-tnames a) (xav-a64-csp-tnames b)))
          (tok (cond ((or mv-ok (and a-t0 b-t0)) (if (pairp inter) (xav-a64-csp-tmk 'f0 inter) 'tag0))
                     (t (xav-a64-csp-csel-tok a b (at cx 6))))))
-    (xav-a64-csp-gset st d tok)))
+    (xav-a64-csp-gset st d (xav-a64-csp-sel-keep-raw tok a b (at cx 2) (at cx 6)))))
 
 ;; Initial entry `tmap`: assigns each GPR `r` (`0..30`) its own entry copy-ID `300+r -> r` (pure MIR, zero SSA names).
 (def xav-a64-csp-tmap-entry ((r i64) (m map)) -> map
