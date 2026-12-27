@@ -1143,7 +1143,7 @@
 ;; directories, a dangling local symlink or a local DIRECTORY named dep.aln shadowing a valid lib module, and a symlinked lib
 ;; module all fail closed (never falling through to lib); an ABSENT local candidate (or a non-directory intermediate segment)
 ;; falls through to lib; and a regular local file shadows lib.
-(def- check-walker-loader-parity ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
+(def- check-walker-loader-parity ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((c1 (stage-case fx "sym_file" "(import dep :as d)"))
          (_1 (progn (put-mod! c1 "real_dep.aln" "dep") (put-mod! c1 "libfx/dep.aln" "dep")
                     (run-in c1 (list "ln" "-s" "real_dep.aln" "dep.aln"))))
@@ -1174,12 +1174,11 @@
     (check-walker-eloop fx)))
 
 ;; An unsearchable local directory makes lstat of acc/b.aln fail with EACCES even though a VALID lib fallback libfx/acc/b.aln
-;; exists: moe_deps.aln fails closed with one clean line (skipped when running as root, which bypasses permission checks).
+;; exists: moe_deps.aln fails closed with one clean line when the process must obey DAC checks.
 ;; The compiler stops on the failed lstat as well. The mode is restored before any assertion.
-(def- check-walker-eacces ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec)
-  (let* ((c (stage-case fx "eacces" "(import acc.b :as ab)"))
-         (uid (sx/trim (at (sh/exec-timeout 15 nil (list "id" "-u") "") 1))))
-    (if (equal uid "0") 0
+(def- check-walker-eacces ((fx str)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let ((c (stage-case fx "eacces" "(import acc.b :as ab)")))
+    (if (not (fx= (dac-bypass-mask) 0)) 0
       (let* ((_1 (put-mod! c "acc/b.aln" "acc.b")) (_1b (put-mod! c "libfx/acc/b.aln" "acc.b"))
              (_2 (run-in c (list "chmod" "000" "acc")))
              (r (run-deps c "libfx" (list "root.aln"))) (a (alien-check c "root.aln"))
@@ -1256,7 +1255,7 @@
       (check-unsafe-roots fx (cdr names)))))
 
 ;; Unit-tests moe_deps.aln itself in a throwaway fixture tree: grammar (b), fail-closed paths, and linear time (c).
-(def- check-walker ((dir str)) -> i64 (!io !fs-ro !fs-rw !exec)
+(def- check-walker ((dir str)) -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let ((fx (sh/path-join dir "deps_fx")))
     (progn (check-walker-grammar fx) (check-walker-failures fx) (check-walker-unsafe-paths fx)
            (check-walker-loader-parity (sh/path-join dir "deps_loader")) (check-walker-import-syntax (sh/path-join dir "deps_syntax"))
@@ -1460,20 +1459,20 @@
 ;; would chmod it back to 0700 and populate it) and a path below a mode-555 parent (the cached runner cannot create it and fails).
 ;; Module caches: an empty mode-555 directory, a path below a mode-555 parent, and (the one that discriminates, since the compiler
 ;; would populate it) a fresh WRITABLE mode-0700 directory that must stay empty. Modes are restored before any assertion.
-(def- verify-cold-dry-run ((dir str) (built str)) -> i64 (!io !fs-ro !fs-rw !exec)
+;; The scratch TMPDIR contains a dot segment. Module cache paths instead use the compiler-accepted cache-root.
+(def- verify-cold-dry-run ((dir str) (cache-root str) (built str) (dac-bypass i64)) -> i64 (!io !fs-ro !fs-rw !exec)
   (let* ((cold (mk-dir! (sh/path-join dir "cold/ext/ml/moe")))
          (_s (check! "stage the cold tree"
                (fx= (at (sh/exec-timeout 30 nil (list "sh" "-c" (cat "cp ext/ml/moe/*.aln ext/ml/moe/*.h ext/ml/moe/*.map ext/ml/moe/Makefile '" cold "/'")) "") 0) 0)))
-         (ro1 (mk-dir! (sh/path-join dir "ro_cache"))) (par (mk-dir! (sh/path-join dir "ro_parent")))
-         (ro2 (sh/path-join par "scripts")) (scratch (mk-dir! (sh/path-join dir "dry_tmp")))
-         (mo1 (mk-dir! (sh/path-join dir "ro_mod"))) (mo2 (sh/path-join par "mods"))
-         (mw (mk-dir! (sh/path-join dir "wr_mod"))) (cmod (mk-dir! (sh/path-join dir "ctl_mod")))
-         (uid (sx/trim (at (sh/exec-timeout 15 nil (list "id" "-u") "") 1)))
+         (ro1 (mk-dir! (sh/path-join cache-root "ro_cache"))) (par (mk-dir! (sh/path-join cache-root "ro_parent")))
+         (ro2 (sh/path-join par "scripts")) (scratch (mk-dir! (cat (sh/path-join dir "dry_tmp") "/.")))
+         (mo1 (mk-dir! (sh/path-join cache-root "ro_mod"))) (mo2 (sh/path-join par "mods"))
+         (mw (mk-dir! (sh/path-join cache-root "wr_mod"))) (cmod (mk-dir! (sh/path-join cache-root "ctl_mod")))
          (_m (sh/exec-timeout 15 nil (list "chmod" "555" ro1 par mo1) ""))
          (_w (sh/exec-timeout 15 nil (list "chmod" "700" mw cmod) ""))
          (watch (list cold ro1 par mo1 mw))
          (s0 (stat-mc watch)) (l0 (ls-a cold)) (l1 (ls-a ro1)) (lp (ls-a par)) (lm1 (ls-a mo1)) (lmw (ls-a mw))
-         (rcache (sh/path-join dir "ref_cache")) (rmod (sh/path-join dir "ref_mod"))
+         (rcache (sh/path-join cache-root "ref_cache")) (rmod (sh/path-join cache-root "ref_mod"))
          (ref (cold-make cold rcache rmod scratch (list "-n" "all"))) (refp (cold-make cold rcache rmod scratch (list "-n" "ptx-check")))
          (n1 (cold-make cold ro1 mo1 scratch (list "-n" "all"))) (q1 (cold-make cold ro1 mo1 scratch (list "-q" "amoe_host_engine.o")))
          (p1 (cold-make cold ro1 mo1 scratch (list "-n" "ptx-check")))
@@ -1486,13 +1485,14 @@
          (mm1 (at (sh/exec-timeout 15 nil (list "stat" "-c" "%a" mo1) "") 1))
          (same (and (equal s0 s1) (equal (ls-a cold) l0) (equal (ls-a ro1) l1) (equal (ls-a par) lp) (equal (ls-a mo1) lm1)
                     (equal (ls-a mw) lmw) (equal (ls-a scratch) "")))
-         (top (ls-a dir))
-         (ctl (sh/exec-in-dir cold (cache-probe-env ro2 nil scratch)
-                (list (sh/path-join (sh/cwd) "build/alien-run") "--lib-dir" (sh/path-join (sh/cwd) "lib") "moe_deps.aln"
-                      (sh/path-join (sh/cwd) "lib") "amoe_host_engine.aln") ""))
-         (ctl2 (sh/exec-in-dir cold (cache-probe-env ro2 cmod scratch)
-                 (list (sh/path-join (sh/cwd) "build/alien-run") "--no-cache" "--lib-dir" (sh/path-join (sh/cwd) "lib") "moe_deps.aln"
-                       (sh/path-join (sh/cwd) "lib") "amoe_host_engine.aln") ""))
+         (top (ls-a cache-root))
+         (arun (sh/path-join (sh/cwd) "build/alien-run"))
+         (repo-lib (sh/path-join (sh/cwd) "lib"))
+         (walker-args (list "--lib-dir" repo-lib "moe_deps.aln" repo-lib "amoe_host_engine.aln"))
+         (ctl (sh/exec-in-dir cold (cache-probe-env ro2 nil scratch) (cons arun walker-args) ""))
+         (no-cache-args (cons arun (cons "--no-cache" walker-args)))
+         (ctl2 (sh/exec-in-dir cold (cache-probe-env ro2 cmod scratch) no-cache-args ""))
+         (ctl-files (ls-a cmod))
          (_r (sh/exec-timeout 15 nil (list "chmod" "755" ro1 par mo1) "")))
     (check! (cat "reference `make -n all` on the cold tree plans the engine build: " (at ref 2))
             (and (fx= (at ref 0) 0) (has? (at ref 1) "--out-obj \"amoe_host_engine.o\"") (has? (at ref 1) "-shared")
@@ -1526,12 +1526,62 @@
     (check! (cat "the fresh writable ALIEN_MOD_CACHE stayed empty after every `make -n` / `make -q` above, got `" (ls-a mw) "`")
             (and (equal lmw "") (equal (ls-a mw) "")))
     (check! "negative control: the cached runner cannot use the uncreatable script cache path (or it would write there)"
-            (or (equal uid "0") (and (fx= (at ctl 0) 1) (has? (at ctl 2) (cat "failed to create cache directory: " ro2)))))
+            (or (not (fx= (fxand dac-bypass 2) 0))
+                (and (fx= (at ctl 0) 1) (has? (at ctl 2) (cat "failed to create cache directory: " ro2)))))
     (check! (cat "negative control: `alien-run --no-cache` ALONE still lets the compiler populate a fresh writable ALIEN_MOD_CACHE "
-                 "(so ALIEN_SCRIPT_NO_CACHE=1 is what keeps the dry runs clean): " (at ctl2 2) "`" (ls-a cmod) "`")
+                 "(so ALIEN_SCRIPT_NO_CACHE=1 is what keeps the dry runs clean): " (at ctl2 2) "`" ctl-files "`")
             (and (fx= (at ctl2 0) 0) (has? (at ctl2 1) "amoe_host_engine.aln")
-                 (or (equal uid "0") (has? (ls-a cmod) ".mc1"))))
+                 (or (not (fx= dac-bypass 0)) (has? ctl-files ".mc1"))))
+    (let* ((bmod (mk-dir! (sh/path-join cache-root "bypass_mod")))
+           (_m (check! "make the bypass control's module cache private" (sh/chmod "700" bmod)))
+           (env (append (cache-probe-env ro2 bmod scratch) (list (cons "ALIEN_SCRIPT_NO_CACHE" "1"))))
+           (ctl-bypass (sh/exec-in-dir cold env no-cache-args ""))
+           (files (ls-a bmod)))
+      (check! (cat "ALIEN_SCRIPT_NO_CACHE=1 suppresses module cache writes in a fresh private cache: "
+                   (at ctl-bypass 2) "bypassed entries: " files " enabled entries: " ctl-files)
+              (and (fx= (at ctl-bypass 0) 0) (equal (at ctl-bypass 1) (at ctl2 1)) (equal files ""))))
     0))
+
+;; Match the compiler cache's CapEff mask (DAC_OVERRIDE and DAC_READ_SEARCH); root also bypasses the fixture's DAC checks.
+(def- dac-bypass-mask () -> i64 (!fs-ro !exec !try)
+  (if (equal (sx/trim (at (sh/exec-timeout 15 nil (list "id" "-u") "") 1)) "0")
+    6
+    (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+      (if (eq (at r 0) 'ok)
+        (let* ((s (at r 1))
+               (i (string-find s "\nCapEff:\t" 0))
+               (end (if (fx< i 0) -1 (bytes-find-byte s (fx+ i 9) 10))))
+          (if (and (fx>= i 0) (fx= end (fx+ i 25)))
+            (let ((digit (string-find "0123456789abcdef" (sub s (fx- end 1) end) 0)))
+              (if (fx< digit 0) 0 (fxand digit 6)))
+            0))
+        0))))
+
+;; Compile a file with imports in suite scratch and confirm the candidate cache can write metadata.
+(def- cache-root-accepted-p ((root str) (scratch str)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 30 (cache-probe-env scratch root scratch)
+             (list "build/alien" "--lib-dir" "lib" "--check-only" "--file" "ext/ml/moe/moe_deps.aln") "")))
+    (check! (cat "module cache probe failed: " (at r 2)) (fx= (at r 0) 0))
+    (has? (ls-a root) ".mc1")))
+
+;; Clean up rejected roots and test fixtures. Propagate failures other than a rejected probe or temp-dir creation failure.
+(def- try-dry-run-cache-root ((parent str) (dir str) (built str) (dac-bypass i64)) -> bool (!io !fs-ro !fs-rw !exec !try)
+  (let ((r (xa-try (lambda ()
+             (sh/with-temp-dir-in parent "m39_moe_cache"
+               (lambda ((temp str))
+                 (let ((root (sh/realpath-existing temp)))
+                   (and (stringp root) (or (not (fx= dac-bypass 0)) (cache-root-accepted-p root dir))
+                        (fx= (verify-cold-dry-run dir root built dac-bypass) 0)))))))))
+    (cond
+      ((eq (at r 0) 'ok) (at r 1))
+      ((equal (at r 1) "with-temp-dir: failed to create temporary directory") nil)
+      (t (error (at r 1))))))
+
+;; Try writable roots in order, retaining test and cleanup failures from the selected root.
+(def- try-dry-run-cache-roots ((parents (list str)) (dir str) (built str) (dac-bypass i64)) -> bool (!io !fs-ro !fs-rw !exec !try)
+  (and (not (null parents))
+       (or (try-dry-run-cache-root (car parents) dir built dac-bypass)
+           (try-dry-run-cache-roots (cdr parents) dir built dac-bypass))))
 
 ;; `make clean` after a real build removes every product, including the leaf builder's `moe_plan_leaves.o.sha256` sidecar (an untracked
 ;; leftover would dirty the checkout): the staged tree must list no object, library, sidecar, stamp, or hidden temp afterwards.
@@ -1546,7 +1596,7 @@
     0))
 
 ;; Real `make all` build: symlink-safe alias publication, exact exports, transitive import-closure rebuild, per-kernel ptxas gate.
-(def- verify-makefile ((dir str) (cc str)) -> i64 (!io !fs-ro !fs-rw !exec)
+(def- verify-makefile ((dir str) (cc str)) -> i64 (!io !fs-ro !fs-rw !exec !try)
   (let* ((moe (stage-makefile-tree dir))
          (victim-so (sh/path-join moe "victim_so.txt")) (victim-a (sh/path-join moe "victim_a.txt"))
          (so-alias (sh/path-join moe "libalien_moe.so")) (a-alias (sh/path-join moe "libalien_moe.a"))
@@ -1567,7 +1617,10 @@
     (verify-closure-rebuilds moe)
     (verify-stamp-rebuild dir cc)
     (verify-clean-all moe)
-    (verify-cold-dry-run dir moe)
+    ;; The suite's private dir already lives under TMPDIR (or /tmp when unset).
+    (let ((parents (list dir "/tmp" "/var/tmp" "/dev/shm")))
+      (check! (cat "no usable module cache fixture root; tried " (string-join parents ", "))
+              (try-dry-run-cache-roots parents dir moe (dac-bypass-mask))))
     (let* ((fp (sh/path-join dir "fake_ptxas")) (_w (write-file fp (fake-ptxas-script)))
            (_c (sh/exec-timeout 15 nil (list "chmod" "755" fp) ""))
            (good (run-fake-ptx-check moe fp "good"))
