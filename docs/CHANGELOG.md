@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **LayerNorm backward test:** The fused autograd suite no longer expects a backward hint on LayerNorm,
+  which has had its own packed backward operation for a while, and the whole suite passes again. The
+  LayerNorm cases now check the graph the derivative actually builds, one packed backward that every
+  cotangent slices, so the correction didn't cost the test its strength.
 - **`alien-lean --alien-s --slice-roots`** extracts the `--roots` closure from a leaf file that also holds raw pointers and
   constant tables, which used to block every proof about their neighbours. Without the flag, every leaf is still validated.
 - **Prefix maps for Windows debug paths:** `-g` prefix maps now apply to drive paths (`T:\sub\a.aln`, `T:/sub/a.aln`),

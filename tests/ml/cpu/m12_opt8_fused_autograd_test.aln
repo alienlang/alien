@@ -1,7 +1,11 @@
 ;;; tests/ml/cpu/m12_opt8_fused_autograd_test.aln -- Fused CPU backward hints in ml.autograd (ML-OPT8)
 ;;; Checks that reverse-mode AD annotates the cotangents of every CpuFusion-annotated f32 composite
-;;; (rmsnorm, layernorm, softmax, swiglu, rope, causal and decode SDPA, cross-entropy) with its
-;;; CPU_*_BWD verb, and that the flattened rank-2-weight matmul VJP is exact. For each case it compares
+;;; (rmsnorm, softmax, swiglu, rope, causal and decode SDPA, cross-entropy) with its CPU_*_BWD verb,
+;;; and that the flattened rank-2-weight matmul VJP is exact. LayerNorm is the exception worth naming:
+;;; standard f32 LayerNorm lowers to its own 'layer-norm op, so a cotangent carries no hint at all and
+;;; stripping the forward graph changes nothing. Those cases instead pin the graph the VJP should
+;;; build, one packed 'layer-norm-bwd that every cotangent slices, while the pure, daemon and
+;;; finite-difference comparisons below still pin the numbers. For each case it compares
 ;;; the annotated gradients against the same function with its forward hints stripped (the previous
 ;;; primitive VJP) under the pure evaluator, against the fused and the portable (CUDA-equivalent,
 ;;; hint-ignoring) daemon lowerings, and against f64 central finite differences; it also checks 2nd-order
@@ -231,13 +235,14 @@
   (let ((name (base-name full)))
     (cond
       ((equal name "rmsnorm") '(rmsnorm-bwd-dx rmsnorm-bwd-dw))
-      ((equal name "layernorm") '(layernorm-bwd-dx nil nil))
+      ;; No hint, because 'layer-norm has its own backward op; check-layernorm-bwd pins that graph instead.
+      ((equal name "layernorm") '(nil nil nil))
       ((equal name "softmax") '(softmax-bwd))
       ((equal name "swiglu") '(swiglu-bwd-gate swiglu-bwd-up))
       ((equal name "rope") '(rope-neox-bwd))
       ((or (equal name "sdpa") (equal name "decode")) '(sdpa-bwd-q sdpa-bwd-kv sdpa-bwd-kv))
       ((equal name "ce") '(ce-bwd))
-      ((equal name "layernorm-nb") '(layernorm-bwd-dx nil))
+      ((equal name "layernorm-nb") '(nil nil))
       (t '(nil nil nil)))))
 
 ;; Composite output of a case; strip removes the forward hint (the pre-OPT8 primitive VJP path).
@@ -354,6 +359,74 @@
       (check (cat name " param " (str i) (if hinted " carries " " lacks ") (str w) " (got " (str v) ")") ok)
       (check-verbs name (cdr gs) (if (pairp want) (cdr want) nil) hinted (fx+ i 1)))))
 
+;; ---------------------------------------------------------------------------
+;; LayerNorm, whose backward is a packed op rather than a hint
+;; ---------------------------------------------------------------------------
+
+;; The op symbol of x, or nil when x is not an op node.
+(def- op-of ((x ten/Tensor)) -> (? sym)
+  (let ((n (ten/tensor-node x)))
+    (if (and (pairp n) (eq (car n) 'op)) (cadr n) nil)))
+
+;; The inputs of an op node.
+(def- op-kids ((x ten/Tensor)) -> (list any)
+  (at (ten/tensor-node x) 2))
+
+;; The attributes of an op node.
+(def- op-attrs ((x ten/Tensor)) -> any
+  (at (ten/tensor-node x) 3))
+
+;; Counts distinct nodes carrying op in the graph under stack, following the lowering rule.
+(def- count-op-loop ((stack (list any)) (op sym) (seen (map str bool)) (n i64)) -> i64
+  (if (null stack)
+    n
+    (let ((x (car stack)))
+      (if (null x)
+        (count-op-loop (cdr stack) op seen n)
+        (let ((k (cat (str (ten/tensor-id-lo x)) ":" (str (ten/tensor-id-hi x)))))
+          (if (has seen k)
+            (count-op-loop (cdr stack) op seen n)
+            (count-op-loop (append (lower-kids x t) (cdr stack)) op (put seen k t)
+                           (if (eq (op-of x) op) (fx+ n 1) n))))))))
+
+;; Requires g to slice packed at [lo, hi) along its only dimension, which is how a cotangent reads its part.
+(def- check-bwd-slice ((name str) (what str) (g ten/Tensor) (packed ten/Tensor) (lo i64) (hi i64)) -> bool
+  (progn
+    (check (cat name " " what " is a slice of the packed backward") (eq (op-of g) 'slice))
+    (check (cat name " " what " slices [" (str lo) ", " (str hi) ") (got " (format-sexp (op-attrs g)) ")")
+           (equal (op-attrs g) (list 0 lo hi)))
+    (check (cat name " " what " reads the same packed backward as dx")
+           (and (fx= (ten/tensor-id-lo (car (op-kids g))) (ten/tensor-id-lo packed))
+                (fx= (ten/tensor-id-hi (car (op-kids g))) (ten/tensor-id-hi packed))))))
+
+;; Pins the LayerNorm gradient graph: one packed 'layer-norm-bwd, with dx reshaped from its head and dw
+;; (and db, when there is a bias) sliced from the tail. The bias flag in the op's attributes has to match
+;; the parameters, because a wrong flag packs a buffer of the wrong length that the slices would still read.
+(def- check-layernorm-bwd ((name str) (gs (list any))) -> bool
+  (let* ((dx (car gs))
+         (dw (cadr gs))
+         (has-b (pairp (cddr gs)))
+         (md (numel (ten/tensor-shape dx)))
+         (d (numel (ten/tensor-shape dw))))
+    (check (cat name " dx reshapes the packed backward") (eq (op-of dx) 'reshape))
+    (let* ((head (car (op-kids dx)))
+           (packed (if (eq (op-of head) 'slice) (car (op-kids head)) head)))
+      (check (cat name " has exactly one layer-norm-bwd node")
+             (fx= (count-op-loop gs 'layer-norm-bwd (make-map) 0) 1))
+      (check (cat name " the packed node is a layer-norm-bwd") (eq (op-of packed) 'layer-norm-bwd))
+      (check (cat name " the packed backward knows about the bias (attrs " (format-sexp (op-attrs packed)) ")")
+             (fx= (cadr (op-attrs packed)) (if has-b 1 0)))
+      (check (cat name " the packed buffer holds dx, dw" (if has-b " and db" ""))
+             (fx= (numel (ten/tensor-shape packed)) (fx+ md (if has-b (fx* 2 d) d))))
+      (check-bwd-slice name "dx" head packed 0 md)
+      (check-bwd-slice name "dw" dw packed md (fx+ md d))
+      (if has-b (check-bwd-slice name "db" (car (cddr gs)) packed (fx+ md d) (fx+ md (fx* 2 d))) t))))
+
+;; Returns t for the cases whose backward is the packed LayerNorm op.
+(def- layernorm-case-p ((name str)) -> bool
+  (let ((b (base-name name)))
+    (or (equal b "layernorm") (equal b "layernorm-nb"))))
+
 ;; Full parity suite for one composite case.
 (def- run-case! ((sess rt/RtSession) (name str)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((p (case-params name 'f32))
@@ -361,6 +434,7 @@
          (gs (ag/grad (lambda (q) (case-loss name q t)) p))
          (_v1 (check-verbs name gh (case-verbs name) t 0))
          (_v2 (check-verbs name gs nil nil 0))
+         (_ln (if (layernorm-case-p name) (check-layernorm-bwd name gh) t))
          (pure-h (tls gh))
          (pure-s (tls gs))
          (_p1 (assert-close-all (cat name " pure hinted vs stripped") pure-h pure-s 1.0e-5 0))
@@ -462,7 +536,8 @@
                                   (sh (ten/tensor-shape out)))
                              (ops/t-sum (ops/t-mul out (mk 'f32 sh (gen (numel sh) 77 1.0))) nil nil))))
          (g (ag/grad loss p))
-         (_v (check-verbs (cat "big " name) g (case-verbs name) t 0)))
+         (_v (check-verbs (cat "big " name) g (case-verbs name) t 0))
+         (_ln (if (layernorm-case-p name) (check-layernorm-bwd (cat "big " name) g) t)))
     (assert-close-all (cat "big " name " fused vs portable") (run-lists! sess g t) (run-lists! sess g nil) 1.0e-4 0)))
 
 ;; Runs the large-shape check for each case.
@@ -471,7 +546,7 @@
     fails
     (let ((nm (car names)))
       (run-bigs sess (cdr names)
-                (fx+ fails (run-check (cat "large-shape fused VJP " nm ": fused == portable, hints present")
+                (fx+ fails (run-check (cat "large-shape fused VJP " nm ": fused == portable, backward shape")
                                       (lambda () -> bool (run-big! sess nm))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -563,7 +638,7 @@
     fails
     (let ((nm (car names)))
       (run-cases sess (cdr names)
-                 (fx+ fails (run-check (cat "fused VJP " nm ": hints, pure/fused/portable parity, FD, op drop")
+                 (fx+ fails (run-check (cat "fused VJP " nm ": backward shape, pure/fused/portable parity, FD, op drop")
                                        (lambda () -> bool (run-case! sess nm))))))))
 
 ;; Runs the 2nd-order check for each case.
