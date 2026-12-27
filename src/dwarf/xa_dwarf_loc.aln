@@ -1627,6 +1627,36 @@
 (def xa-ffi-exps-has-cstruct-p (exps)
   (cond ((null exps) nil) ((xa-ffi-exp-has-cstruct-p (car exps)) t) (t (xa-ffi-exps-has-cstruct-p (cdr exps)))))
 
+;; True when `export-c` declaration `d` takes at least one by-value `c-struct` parameter.
+(def xa-ffi-exp-cstruct-param-p (d) (xa-ffi-ps-has-cstruct-p (xa-ffi-exp-params d)))
+
+;; Fail closed on hosted `c-struct` shapes the hosted adapter does not implement: struct returns keep
+;; requiring `--freestanding`, and struct parameters require `--lib`. Returns t when `d` is fine.
+(def xa-ffi-hosted-cstruct-check (d lib-p)
+  (cond
+    ((xa-ffi-c-struct-ty-p (xa-ffi-exp-ret d))
+     (error (cat "FFI error: c-struct return in export-c "
+              (cat (xa-ffi-exp-c-sym d) " requires --lib --freestanding on x86-64 SysV or AArch64 AAPCS64"))))
+    ((and (xa-ffi-exp-cstruct-param-p d) (not lib-p))
+     (error (cat "FFI error: c-struct by-value parameters in export-c "
+              (cat (xa-ffi-exp-c-sym d) " require --lib on x86-64 SysV or AArch64 AAPCS64"))))
+    (t t)))
+
+;; Check every export in `exps` with `xa-ffi-hosted-cstruct-check` before any hosted lowering runs.
+(def xa-ffi-hosted-cstruct-exps-check (exps lib-p)
+  (if (null exps) t
+    (let ((_ok (xa-ffi-hosted-cstruct-check (car exps) lib-p)))
+      (xa-ffi-hosted-cstruct-exps-check (cdr exps) lib-p))))
+
+;; Reserved internal label of the ordinary hosted trampoline behind a `c-struct` parameter adapter.
+(def xa-ffi-hosted-cstruct-lbl (d) (cat "__xa_hcs_" (xa-ffi-exp-c-sym d)))
+
+;; Map a hosted `c-struct` parameter export to its scalar hosted declaration under the internal label.
+(def xa-ffi-hosted-cstruct-eff (d)
+  (let ((eff (xa-fsc-exp-eff d)))
+    (xa-ffi-mk-export-err (xa-ffi-hosted-cstruct-lbl d) (xa-ffi-exp-alien-fn eff)
+      (xa-ffi-exp-params eff) (xa-ffi-exp-ret eff) (xa-ffi-exp-on-error eff))))
+
 ;; Rewrite `c-struct` parameters in `ps` to `"c-ptr"` for Alien-facing lowering/unboxing.
 (def- xa-fsc-cs-eff-ps (ps acc)
   (if (null ps) (reverse acc)
@@ -2046,6 +2076,160 @@
          (a9 (if (xa-fsc-has-i64-chk-pub eps fps norm-ps raw-ps)
                (->> a8 (xa-cl2 0 l-ovf) (xa-cl2 7 "rt_fs_trap")) a8)))
     (reverse a9)))
+
+
+;;; ============================================================================
+;;; Hosted C-Struct-by-Value Parameter Adapters (SysV AMD64 & AAPCS64)
+;;; ============================================================================
+;;; The public adapter decodes the exact C signature with the same classifiers the freestanding
+;;; trampolines use. Register-passed structs land in adapter-owned, 16-byte-aligned stack buffers,
+;;; while stack and indirect structs keep pointing at the caller's by-value copy. The adapter then
+;;; re-marshals every argument, with each struct as a `c-ptr`, and calls the unchanged ordinary
+;;; hosted trampoline under a reserved internal label. Lifecycle attach, GC slots, `extern-c`,
+;;; callbacks, errors and `:on-error` therefore keep their ordinary hosted meaning, and the frame
+;;; stays live for the whole call so reentrancy and GC cannot move or reclaim a struct buffer.
+
+;; Expand export parameters into raw ABI slots, splitting `c-bytes` family params into pointer + length.
+(def- xa-hcs-slots (ps acc)
+  (if (null ps) (reverse acc)
+    (let ((ty (cdr (car ps))))
+      (xa-hcs-slots (cdr ps)
+        (if (or (equal ty "c-bytes") (equal ty "c-bytes-view") (equal ty "c-mut-bytes"))
+          (cons "u64" (cons "c-ptr" acc))
+          (cons ty acc))))))
+
+;; Name raw ABI slots `slots` as classifier parameters, mapping structs to `c-ptr` when `eff-p`.
+(def- xa-hcs-slot-ps (slots eff-p acc)
+  (if (null slots) (reverse acc)
+    (let ((ty (car slots)))
+      (xa-hcs-slot-ps (cdr slots) eff-p
+        (cons (cons "a" (if (and eff-p (xa-ffi-c-struct-ty-p ty)) "c-ptr" ty)) acc)))))
+
+;; True when raw ABI slot `ty` travels in a floating-point register.
+(def- xa-hcs-fp-p (ty) (or (equal ty "f64") (equal ty "f32")))
+
+;; Byte size of the SysV outgoing stack argument area for effective slots `slots`.
+(def- xa-hcs-x64-out-sz (slots gi fi so)
+  (if (null slots) so
+    (let* ((fp (xa-hcs-fp-p (car slots))) (stk (if fp (fx>= fi 8) (fx>= gi 6))))
+      (xa-hcs-x64-out-sz (cdr slots)
+        (if (or fp stk) gi (fx+ gi 1)) (if (or (not fp) stk) fi (fx+ fi 1))
+        (if stk (fx+ so 8) so)))))
+
+;; Re-marshal SysV slots from classified sources into regs or `[rsp + 0..]` for the hosted trampoline.
+;; Scalars move raw, so the hosted trampoline alone narrows, tags, boxes and range-checks them.
+(def- xa-hcs-x64-marshal (slots pcls pboffs gi fi so gsave xsave acc)
+  (if (null slots) acc
+    (let* ((ty (car slots)) (c (car pcls)) (bo (car pboffs)) (fp (xa-hcs-fp-p ty))
+           (stk (if fp (fx>= fi 8) (fx>= gi 6)))
+           (dst (cond (fp fi) (stk 0) (t (nth gi '(7 6 2 1 8 9)))))
+           (a0 (cond
+                 ((eq (car c) 'cs-regs) (xa-cl4 14 0 4 bo acc))
+                 ((eq (car c) 'cs-stk) (xa-cl4 14 0 5 (fx+ 16 (nth 2 c)) acc))
+                 ((eq (car c) 'gpr) (xa-cl4 2 0 4 (fx+ gsave (fx* (nth 1 c) 8)) acc))
+                 ((eq (car c) 'xmm)
+                  (xa-cl4 (if (equal ty "f32") 114 95) 15 4 (fx+ xsave (fx* (nth 1 c) 8)) acc))
+                 ((eq (car c) 'stk)
+                  (if fp (xa-cl4 (if (equal ty "f32") 114 95) 15 5 (fx+ 16 (nth 1 c)) acc)
+                    (xa-cl4 2 0 5 (fx+ 16 (nth 1 c)) acc)))
+                 (t (error "FFI error: unsupported hosted c-struct SysV argument classification")))))
+      (xa-hcs-x64-marshal (cdr slots) (cdr pcls) (cdr pboffs)
+        (if (or fp stk) gi (fx+ gi 1)) (if (or (not fp) stk) fi (fx+ fi 1))
+        (if stk (fx+ so 8) so) gsave xsave
+        (xa-fsc-x64-cs-put-arg fp stk dst so a0)))))
+
+;; Emit the public SysV AMD64 hosted adapter for export `d`, calling its internal hosted trampoline.
+;; `<= 16B` structs use eightbyte GPR/XMM classification with atomic spill, and larger structs,
+;; including a 128-byte struct between scalar arguments, arrive in the caller's stack copy.
+(def xa-hcs-x64-adapter (d lib-p td)
+  (let* ((_ok (xa-ffi-hosted-cstruct-check d lib-p))
+         (_td (if (and (not (null td)) (xa-tgt-win64-abi-p td))
+                (error (cat "FFI error in export-c "
+                         (cat (xa-ffi-exp-c-sym d) ": c-struct by-value requires x86-64 SysV or AArch64 AAPCS64")))
+                t))
+         (cs (xa-ffi-exp-c-sym d)) (slots (xa-hcs-slots (xa-ffi-exp-params d) nil))
+         (pcls (cdr (xa-ffi-classify-sysv-cstruct (xa-hcs-slot-ps slots nil nil) "i64")))
+         (out-sz (xa-ffi-cs-align (xa-hcs-x64-out-sz slots 0 0 0) 16))
+         (gsave out-sz) (xsave (fx+ gsave 48))
+         (pplan (xa-fsc-cs-plan-pbufs pcls (fx+ xsave 64) nil))
+         (fsz (xa-ffi-cs-align (cdr pplan) 16))
+         (a0 (xa-rev-prepend '((18 5) (1 5 4)) (list (list 0 cs))))
+         (a1 (->> a0 (xa-cl3 12 4 fsz) (xa-fsc-x64-cs-spill-in gsave xsave)
+               (xa-fsc-x64-cs-mat-all pcls (car pplan) gsave xsave)
+               (xa-hcs-x64-marshal slots pcls (car pplan) 0 0 0 gsave xsave)
+               (xa-cl2 9 (xa-ffi-hosted-cstruct-lbl d)) (xa-cl3 11 4 fsz)
+               (xa-rev-prepend '((19 5) (21))))))
+    (reverse a1)))
+
+;; Byte size of the AAPCS64 outgoing stack argument area described by destination classes `dcls`.
+(def- xa-hcs-a64-out-sz (dcls mx)
+  (if (null dcls) mx
+    (let ((e (car dcls)))
+      (xa-hcs-a64-out-sz (cdr dcls)
+        (if (equal (nth 1 e) "stack")
+          (let ((end (fx+ (nth 2 e) (nth 3 e)))) (if (fx> end mx) end mx))
+          mx)))))
+
+;; Load width for a raw AAPCS64 stack scalar, exact for Apple's packed naturally-aligned slots.
+(def- xa-hcs-a64-ld-ty (ty)
+  (cond ((equal ty "f64") 'd) ((equal ty "f32") 's) ((equal ty "bool") 'b)
+        ((or (equal ty "i32") (equal ty "u32")) 'w) (t 'x)))
+
+;; Place one raw AAPCS64 argument in `x9`/`d16` at destination class `e`, preserving packed slot widths.
+(def- xa-hcs-a64-put-arg (ty e acc)
+  (let ((fp (xa-hcs-fp-p ty)) (cls (nth 1 e)) (slot (nth 2 e)))
+    (cond
+      ((equal cls "stack")
+       (xa-be-a64-emit-store-off-onto (xa-hcs-a64-ld-ty ty) (if fp 16 9) 31 slot 17 acc))
+      (fp (xa-cl3 'fmov-dd slot 16 acc))
+      (t (xa-cl3 'mov-rr slot 9 acc)))))
+
+;; Re-marshal AAPCS64 slots from classified sources into the hosted destination classes `dcls`.
+;; Scalars move raw, so the hosted trampoline alone narrows, tags, boxes and range-checks them.
+(def- xa-hcs-a64-marshal (slots pcls pboffs dcls gsave fsave acc)
+  (if (null slots) acc
+    (let* ((ty (car slots)) (c (car pcls)) (bo (car pboffs)) (fp (xa-hcs-fp-p ty))
+           (a0 (cond
+                 ((or (eq (car c) 'cs-hfa) (eq (car c) 'cs-gprs))
+                  (xa-be-a64-emit-add-off-onto 9 31 bo 17 acc))
+                 ((eq (car c) 'cs-ind-reg)
+                  (xa-be-a64-emit-load-off-onto 'x 9 31 (fx+ gsave (fx* (nth 1 c) 8)) 17 acc))
+                 ((eq (car c) 'cs-ind-stk)
+                  (xa-be-a64-emit-load-off-onto 'x 9 29 (fx+ 16 (nth 1 c)) 17 acc))
+                 ((eq (car c) 'cs-stk) (xa-be-a64-emit-add-off-onto 9 29 (fx+ 16 (nth 2 c)) 17 acc))
+                 ((eq (car c) 'gpr)
+                  (xa-be-a64-emit-load-off-onto 'x 9 31 (fx+ gsave (fx* (nth 1 c) 8)) 17 acc))
+                 ((eq (car c) 'fp)
+                  (xa-be-a64-emit-load-off-onto (if (equal ty "f32") 's 'd) 16 31
+                    (fx+ fsave (fx* (nth 1 c) 8)) 17 acc))
+                 ((eq (car c) 'stk)
+                  (xa-be-a64-emit-load-off-onto (xa-hcs-a64-ld-ty ty) (if fp 16 9) 29
+                    (fx+ 16 (nth 1 c)) 17 acc))
+                 (t (error "FFI error: unsupported hosted c-struct AAPCS64 argument classification")))))
+      (xa-hcs-a64-marshal (cdr slots) (cdr pcls) (cdr pboffs) (cdr dcls) gsave fsave
+        (xa-hcs-a64-put-arg ty (car dcls) a0)))))
+
+;; Emit the public AAPCS64 hosted adapter for export `d`, calling its internal hosted trampoline.
+;; HFAs and `<= 16B` composites materialize from registers or the stack, while larger non-HFA
+;; composites keep the caller's indirect pointer, in `x0..x7` or on the stack as classified.
+(def xa-hcs-a64-adapter (d lib-p td)
+  (let* ((_ok (xa-ffi-hosted-cstruct-check d lib-p))
+         (cs (xa-ffi-exp-c-sym d)) (slots (xa-hcs-slots (xa-ffi-exp-params d) nil))
+         (pcls (cdr (xa-ffi-classify-a64-cstruct (xa-hcs-slot-ps slots nil nil) "i64" td)))
+         (dcls (xa-be-a64-classify-args (xa-hcs-slot-ps slots t nil) td 0))
+         (out-sz (xa-ffi-cs-align (xa-hcs-a64-out-sz dcls 0) 16))
+         (gsave out-sz) (fsave (fx+ gsave 64))
+         (pplan (xa-fsc-cs-plan-pbufs pcls (fx+ fsave 64) nil))
+         (fsz (xa-ffi-cs-align (cdr pplan) 16))
+         (a0 (xa-rev-prepend '((stp-pre 29 30 31 -2) (add-i 29 31 0)) (list (list 'lbl cs))))
+         (a1 (->> a0 (xa-be-a64-emit-add-off-onto 31 31 (fx- 0 fsz) 17)
+               (xa-fsc-a64-cs-spill-in gsave fsave 0)
+               (xa-fsc-a64-cs-mat-all pcls (car pplan) gsave fsave)
+               (xa-hcs-a64-marshal slots pcls (car pplan) dcls gsave fsave)
+               (xa-cl2 'bl (xa-ffi-hosted-cstruct-lbl d))
+               (xa-be-a64-emit-add-off-onto 31 31 fsz 17)
+               (xa-rev-prepend '((ldp-post 29 30 31 2) (ret))))))
+    (reverse a1)))
 
 ;; Freestanding zero-TC IEEE-754 `f64->int` and pure bit-manipulation `f64-{floor,ceil,trunc}` helpers.
 ;; Handles +0.0, -0.0, subnormals, +/-Inf, sNaN/qNaN, |x| >= 2^52, and exact INT64_MIN bit-for-bit on baseline SSE2.

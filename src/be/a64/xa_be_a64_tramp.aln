@@ -2741,7 +2741,7 @@
     (t (xa-fsc-a64-zero-mem breg (fx+ off 1) (fx- n 1) (xa-be-a64-emit-store-off-onto 'b 31 breg off 17 acc)))))
 
 ;; Spill incoming AAPCS64 `x0..x7` to `[sp + gsave]` and `d0..d7` to `[sp + fsave]` via paired `stp-off`/`stp-d-off` when in range.
-(def- xa-fsc-a64-cs-spill-in (gsave fsave i acc)
+(def xa-fsc-a64-cs-spill-in (gsave fsave i acc)
   (cond
     ((fx>= i 8) acc)
     ((and (fx<= (fx+ fsave (fx* i 8)) 504) (fx= (fxand gsave 7) 0) (fx= (fxand fsave 7) 0))
@@ -2772,7 +2772,7 @@
       (xa-fsc-a64-cs-mat-gprs neb gi0 boff (fx+ j 1) gsave))))
 
 ;; Materialize all register-passed AAPCS64 `c-struct` param buffers (`cs-hfa` / `cs-gprs`).
-(def- xa-fsc-a64-cs-mat-all (pcls pboffs gsave fsave acc)
+(def xa-fsc-a64-cs-mat-all (pcls pboffs gsave fsave acc)
   (if (null pcls) acc
     (let ((c (car pcls)) (bo (car pboffs)))
       (xa-fsc-a64-cs-mat-all (cdr pcls) (cdr pboffs) gsave fsave
@@ -2903,7 +2903,7 @@
              (xa-ffi-a64-cls-ps (cdr ps) 8 fi (fx+ o sal) apple-p (cons (list 'stk o) acc)))))))))
 
 ;; Classify AAPCS64 C-struct export signature: returns `(cons ret-cls param-cls-list)`.
-(def- xa-ffi-classify-a64-cstruct (ps rty td)
+(def xa-ffi-classify-a64-cstruct (ps rty td)
   (let* ((apple-p (and (pairp td) (xa-tgt-apple-p td)))
          (rcls (if (not (xa-ffi-c-struct-ty-p rty)) 'scalar
                  (let ((hfa (xa-ffi-a64-hfa-loop (nth 2 rty) nil 0)) (sz (nth 3 rty)))

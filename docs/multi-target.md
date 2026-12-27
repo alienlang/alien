@@ -336,6 +336,14 @@ Static validation rules:
   - Win64: 4 positional register slots plus 32-byte shadow space and 8-byte stack slots (`[rsp+32]`, `[rsp+40]`, ...) in a single 16-byte-aligned call frame.
   - Wasm32: 0 to 64 typed `env` import parameters passed directly on the Wasm operand stack.
 - `export-c` targets must be monomorphic, non-variadic, single-return top-level `def`/`def-` functions with no affine `!T` parameters.
+- By-value `c-struct` parameters work in hosted native `--lib` exports, so a function can take a large
+  struct between scalar arguments and still allocate, call `extern-c`, or reenter Alien. The Alien target
+  receives each struct as a `c-ptr` to its by-value copy, valid only for that call, and `--emit-header`
+  emits the typedef beside the ordinary lifecycle declarations. SysV AMD64 uses eightbyte classification
+  at `<=16B` and the caller's stack copy above that; AAPCS64 uses HFAs, GPR composites, stack composites,
+  and indirect pointers for larger non-HFAs, including Apple's packed stack slots. Struct returns, Win64,
+  Wasm32, `extern-c`, and hosted exports without `--lib` fail closed, while `--freestanding` keeps the full
+  parameter-and-return support described below.
 - Optional fail-closed error sentinel:
   `(export-c "c_sym" fn ((p ty) ...) -> ret-ty :on-error <const-int|bool>)` overrides the default error
   return sentinel (`0`/`false` normally; under `--strict-c-abi`, `-1` for `i32`/`i64`, `UINT32_MAX` for

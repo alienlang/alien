@@ -5,7 +5,8 @@
 ;;   2. Wasm32 relocatable `.o` (`--wasm-reloc`): byte-level `linking` v2 + `reloc.CODE` validation,
 ;;      live `wasm-ld` link with C11 `.o`, and live execution in Node & Bun (bidirectional C <-> Alien)
 ;;   3. C struct-by-value params & returns in `export-c` (SysV AMD64 + AAPCS64 HFA/<=16B/sret/spill)
-;;      with `--emit-header` (`gcc -Wall -Wextra -Werror -std=c11`) across `-O1`, `-O2`, `-Os`
+;;      with `--emit-header` (`gcc -Wall -Wextra -Werror -std=c11`) across `-O1`, `-O2`, `-Os`, plus hosted
+;;      `--lib` struct parameters (128-byte Uid, HFA and spill cases, `extern-c`, GC, threads) on both targets
 
 (import sh :as sh)
 (import str :as s)
@@ -1096,7 +1097,7 @@
     (->> f3
       (chk-opt-detail (and (fx= (at r-anon 0) 0) (s/contains (read-file (cat wd "/d3_an.h")) "alien_cstruct_"))
         "d3 anonymous c-struct emits deterministic layout-canonical alien_cstruct_<hash8> typedef" (at r-anon 2))
-      (chk-opt-detail (not (fx= (at r-nofs 0) 0)) "d3 fail-closed: c-struct without --freestanding rejected" "")
+      (chk-opt-detail (not (fx= (at r-nofs 0) 0)) "d3 fail-closed: c-struct returns without --freestanding rejected" "")
       (chk-opt-detail (not (fx= (at r-wasm 0) 0)) "d3 fail-closed: c-struct on wasm32 rejected" "")
       (chk-opt-detail (not (fx= (at r-w64 0) 0)) "d3 fail-closed: c-struct on x86-64-windows rejected" "")
       (chk-opt-detail (not (fx= (at r-empty 0) 0)) "d3 fail-closed: empty c-struct rejected" "")
@@ -1550,6 +1551,276 @@
                  "r19 Sol M1: --emit-header with export 'std' + anon c-struct rejects fail-closed" (at r-ma-h 2)))))
     (test-r19-or-opt alien wd '("-O1" "-O2" "-Os") f1)))
 
+;; Hosted struct fixture: a 128-byte comm-init shape plus small, spilled, HFA, bytes and error cases.
+(def- hcs-src () -> str
+  (cat
+    "(extern-c c-probe \"c_host_probe\" ((x i64) (y i64)) -> i64)\n"
+    "(def churn ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (churn (fx- n 1) (fx+ acc (len (cat \"hosted-struct-gc-\" (str n)))))))\n"
+    "(def uid-sum ((p int) (i i64) (acc i64)) -> i64 !ffi\n"
+    "  (if (fx>= i 16) acc (uid-sum p (fx+ i 1) (fx+ acc (fx* (fx+ i 1) (ffi-read-i64-fx p (fx* i 8)))))))\n"
+    "(def comm-init ((comm int) (nr i64) (uid int) (rank i64)) -> i64 !ffi\n"
+    "  (let* ((g (churn 300 0)) (total (uid-sum uid 0 0)) (h (c-probe total rank)))\n"
+    "    (ffi-write-i64 comm 0 total) (ffi-write-i64 comm 8 (fx+ (fx* nr 1000) rank))\n"
+    "    (ffi-write-i64 comm 16 h) (ffi-write-i64 uid 0 -999)\n"
+    "    (if (fx> g 0) 7 -1)))\n"
+    "(def mix16 ((a i64) (m int) (b f64)) -> i64 !ffi\n"
+    "  (fx+ (fx+ a (ffi-read-i64-fx m 0)) (f64->int (f64+ (ffi-read-f64 m 8) b))))\n"
+    "(def vec3 ((v int) (s f64) (k i64)) -> i64 !ffi\n"
+    "  (fx+ k (f64->int (f64* s (f64+ (f64* 2.0 (ffi-read-f64 v 0)) (f64+ (f64* 3.0 (ffi-read-f64 v 8)) (f64* 5.0 (ffi-read-f64 v 16))))))))\n"
+    "(def spill16 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (p int) (k i64)) -> i64 !ffi\n"
+    "  (fx+ (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f g)))))) (fx+ k (fx+ (ffi-read-i64-fx p 0) (fx* 3 (ffi-read-i64-fx p 8))))))\n"
+    "(def stack-tail ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (p int) (flag bool) (k i64) (u i64)) -> i64 !ffi\n"
+    "  (fx+ (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g h)))))))\n"
+    "    (fx+ (ffi-read-i32 p 0) (fx+ (fx* 7 (ffi-read-i32 p 4)) (fx+ (if flag 100000 0) (fx+ (fx* 1000 k) u))))))\n"
+    "(def uid-stack ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (uid int) (k i64)) -> i64 !ffi\n"
+    "  (fx+ (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g h))))))) (fx+ (uid-sum uid 0 0) (fx* 100000 k))))\n"
+    "(def bytes ((p int) (s str) (b str) (k i64)) -> i64 !ffi\n"
+    "  (fx+ (ffi-read-i32 p 0) (fx+ (fx* 7 (ffi-read-i32 p 4))\n"
+    "    (fx+ (fx* 1000 (len s)) (fx+ (at s 0) (fx+ (fx* 100 (len b)) (fx+ (at b 0) (fx+ (fx* 3 (at b 3)) k))))))))\n"
+    "(def fspill ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (v int) (tail f64) (k i64)) -> i64 !ffi\n"
+    "  (fx+ k (f64->int (f64+ a (f64+ b (f64+ c (f64+ d (f64+ e (f64+ f (f64+ g (f64+ tail\n"
+    "    (f64+ (f64* 2.0 (ffi-read-f64 v 0)) (f64+ (f64* 3.0 (ffi-read-f64 v 8)) (f64* 5.0 (ffi-read-f64 v 16)))))))))))))))\n"
+    "(def maybe ((p int) (fail i64)) -> i64 !ffi\n"
+    "  (if (fx= fail 0) (fx+ (ffi-read-i32 p 0) (ffi-read-i32 p 4)) (error \"hosted struct boom\")))\n"
+    "(def small2 ((p int) (q int) (k i64)) -> i64 !ffi\n"
+    "  (fx+ (ffi-read-u8 p 0) (fx+ (ffi-read-u16 p 2) (fx+ (ffi-read-i32 p 4)\n"
+    "    (fx+ (f64->int (f64* 4.0 (f64+ (ffi-read-f32 q 0) (f64* 3.0 (ffi-read-f32 q 4))))) k)))))\n"
+    "(def mut ((a i64) (b i64) (c i64) (d i64) (e i64) (dst mut-bytes) (p int) (k i64)) -> i64 !ffi\n"
+    "  (let* ((_1 (mut-bytes-set-u8! dst 0 77)) (n (mut-bytes-len dst)))\n"
+    "    (fx+ (fx+ a (fx+ b (fx+ c (fx+ d e)))) (fx+ (fx* 1000 n) (fx+ (ffi-read-i32 p 0) (fx+ (fx* 7 (ffi-read-i32 p 4)) k))))))\n"
+    "(export-c \"comm_init_rank\" comm-init ((comm c-ptr) (nr i32) (uid (c-struct \"Uid\" (f0 u64) (f1 u64) (f2 u64) (f3 u64) (f4 u64) (f5 u64) (f6 u64) (f7 u64) (f8 u64) (f9 u64) (f10 u64) (f11 u64) (f12 u64) (f13 u64) (f14 u64) (f15 u64))) (rank i32)) -> i32)\n"
+    "(export-c \"hcs_mix16\" mix16 ((a i32) (m (c-struct \"Mix16\" (k i64) (v f64))) (b f64)) -> i64)\n"
+    "(export-c \"hcs_vec3\" vec3 ((v (c-struct \"Vec3\" (x f64) (y f64) (z f64))) (s f64) (k i32)) -> i64)\n"
+    "(export-c \"hcs_spill16\" spill16 ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (p (c-struct \"Pair16\" (lo i64) (hi i64))) (k i32)) -> i64)\n"
+    "(export-c \"hcs_stack_tail\" stack-tail ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (p (c-struct \"Pair8\" (a i32) (b i32))) (flag bool) (k i32) (u u32)) -> i64)\n"
+    "(export-c \"hcs_uid_stack\" uid-stack ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64) (g i64) (h i64) (uid (c-struct \"Uid\" (f0 u64) (f1 u64) (f2 u64) (f3 u64) (f4 u64) (f5 u64) (f6 u64) (f7 u64) (f8 u64) (f9 u64) (f10 u64) (f11 u64) (f12 u64) (f13 u64) (f14 u64) (f15 u64))) (k i32)) -> i64)\n"
+    "(export-c \"hcs_bytes\" bytes ((p (c-struct \"Pair8\" (a i32) (b i32))) (s c-str) (b c-bytes) (k i32)) -> i64)\n"
+    "(export-c \"hcs_fspill\" fspill ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (v (c-struct \"Vec3\" (x f64) (y f64) (z f64))) (tail f64) (k i32)) -> i64)\n"
+    "(export-c \"hcs_maybe\" maybe ((p (c-struct \"Pair8\" (a i32) (b i32))) (fail i32)) -> i32 :on-error -77)\n"
+    "(export-c \"hcs_small2\" small2 ((p (c-struct \"Pad8\" (a i8) (b i16) (c i32))) (q (c-struct \"F32Pair\" (a f32) (b f32))) (k i32)) -> i64)\n"
+    "(export-c \"hcs_mut\" mut ((a i64) (b i64) (c i64) (d i64) (e i64) (dst c-mut-bytes) (p (c-struct \"Pair8\" (a i32) (b i32))) (k i32)) -> i64)\n"))
+
+;; Shared C checks for the hosted struct fixture, with distinct values in every ABI slot.
+(def- hcs-c-body () -> str
+  (cat
+    "\n"
+    "int64_t c_host_probe(int64_t x, int64_t y) { return x * 3 + y + hcs_mix16(1, (Mix16){2, 3.0}, 4.0); }\n"
+    "static Uid mk_uid(uint64_t base) { Uid u; uint64_t *f = (uint64_t *)&u; for (int i = 0; i < 16; i++) f[i] = base + (uint64_t)i + 2; return u; }\n"
+    "static int64_t uid_total(uint64_t base) { int64_t t = 0; for (int i = 0; i < 16; i++) t += (i + 1) * (int64_t)(base + i + 2); return t; }\n"
+    "static int check_all(void) {\n"
+    "  if (sizeof(Uid) != 128 || sizeof(Mix16) != 16 || sizeof(Vec3) != 24) return 2;\n"
+    "  Uid u = mk_uid(0); int64_t total = uid_total(0);\n"
+    "  for (int n = 0; n < 60; n++) {\n"
+    "    int64_t out[3] = {0};\n"
+    "    if (comm_init_rank(out, 4, u, 3) != 7) return 3;\n"
+    "    if (out[0] != total || out[1] != 4003 || out[2] != total * 3 + 3 + 10) return 4;\n"
+    "    if (((uint64_t *)&u)[0] != 2) return 5;\n"
+    "  }\n"
+    "  if (hcs_mix16(5, (Mix16){40, 2.5}, 4.5) != 52) return 6;\n"
+    "  if (hcs_vec3((Vec3){1.0, 2.0, 3.0}, 2.5, 9) != 66) return 7;\n"
+    "  if (hcs_spill16(11,22,33,44,55,66,77,(Pair16){1000,2000},123) != 308+123+1000+6000) return 8;\n"
+    "  if (hcs_stack_tail(11,22,33,44,55,66,77,88,(Pair8){1000,2000},1,-3,4000000000u) != 396+1000+14000+100000-3000+4000000000LL) return 9;\n"
+    "  if (hcs_uid_stack(11,22,33,44,55,66,77,88,u,5) != 396+total+500000) return 10;\n"
+    "  const uint8_t b[4] = {10,20,30,40};\n"
+    "  if (hcs_bytes((Pair8){1000,2000},\"alien\",b,4,123) != 1000+14000+5000+97+400+10+120+123) return 11;\n"
+    "  if (hcs_fspill(1,2,3,4,5,6,7,(Vec3){10,20,30},8.5,100) != 100+36+230) return 12;\n"
+    "  if (hcs_small2((Pad8){7,300,100000},(F32Pair){1.5f,2.25f},11) != 7+300+100000+33+11) return 13;\n"
+    "  if (hcs_maybe((Pair8){20,22},0) != 42) return 14;\n"
+    "  if (hcs_maybe((Pair8){20,22},1) != -77) return 15;\n"
+    "  const char *err = alien_last_error();\n"
+    "  if (!err || !err[0]) return 16;\n"
+    "  if (hcs_maybe((Pair8){20,22},0) != 42 || alien_last_error()) return 17;\n"
+    "  uint8_t dst[8] = {0};\n"
+    "  if (hcs_mut(11,22,33,44,55,dst,8,(Pair8){1000,2000},123) != 165+8000+1000+14000+123 || dst[0] != 77) return 21;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Freestanding AArch64 libc and pthread stubs, so qemu can run the hosted runtime.
+(def- hcs-a64-pre () -> str
+  (cat
+    "#include \"hcs.h\"\n"
+    "typedef unsigned long u64; typedef long i64; u64 entry_sp; static void *tls; char **g_envp;\n"
+    "__asm__(\".text\\n.global _start\\n_start:\\n mov x0,sp\\n adrp x1,entry_sp\\n str x0,[x1,:lo12:entry_sp]\\n ldr x2,[x0]\\n add x3,x0,x2,lsl #3\\n add x3,x3,#16\\n adrp x1,g_envp\\n str x3,[x1,:lo12:g_envp]\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+    "static inline i64 sc6(u64 nr,u64 a0,u64 a1,u64 a2,u64 a3,u64 a4,u64 a5){ register u64 x0 __asm__(\"x0\")=a0,x1 __asm__(\"x1\")=a1,x2 __asm__(\"x2\")=a2,x3 __asm__(\"x3\")=a3,x4 __asm__(\"x4\")=a4,x5 __asm__(\"x5\")=a5,x8 __asm__(\"x8\")=nr; __asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x3),\"r\"(x4),\"r\"(x5),\"r\"(x8):\"memory\"); return (i64)x0;}\n"
+    "u64 pthread_self(void){return 1;} int pthread_getattr_np(u64 t,void*a){(void)t;(void)a;return 0;}\n"
+    "int pthread_attr_getstack(void*a,void**b,u64*n){(void)a;*n=4ul<<20;*b=(void*)((entry_sp&~4095ul)-*n);return 0;}\n"
+    "int pthread_attr_destroy(void*a){(void)a;return 0;} int pthread_key_create(unsigned*k,void(*d)(void*)){(void)d;*k=0;return 0;}\n"
+    "int pthread_key_delete(unsigned k){(void)k;tls=0;return 0;} void*pthread_getspecific(unsigned k){(void)k;return tls;}\n"
+    "int pthread_setspecific(unsigned k,const void*p){(void)k;tls=(void*)p;return 0;}\n"
+    "int pthread_join(u64 t,void**r){(void)t;if(r)*r=0;return 0;} u64 getauxval(u64 t){return t==16?2:0;}\n"
+    "void*mmap(void*a,size_t l,int p,int f,int fd,long o){return (void*)sc6(222,(u64)a,l,(u64)p,(u64)f,(u64)fd,(u64)o);}\n"
+    "int munmap(void*a,size_t l){return (int)sc6(215,(u64)a,l,0,0,0,0);}\n"
+    "int madvise(void*a,size_t l,int v){return (int)sc6(233,(u64)a,l,(u64)v,0,0,0);}\n"
+    "long write(int fd,const void*b,size_t n){return sc6(64,(u64)fd,(u64)b,n,0,0,0);}\n"
+    "char*getenv(const char*nm){if(!g_envp||!nm)return 0;size_t l=0;while(nm[l])l++; for(char**e=g_envp;*e;e++){size_t i=0;while(i<l&&(*e)[i]==nm[i])i++;if(i==l&&(*e)[l]=='=')return *e+l+1;}return 0;}\n"
+    "void*memset(void*d,int c,size_t n){uint8_t*p=d;for(size_t i=0;i<n;i++)p[i]=(uint8_t)c;return d;}\n"
+    "int memcmp(const void*a,const void*b,size_t n){const uint8_t*p=a,*q=b;for(size_t i=0;i<n;i++)if(p[i]!=q[i])return p[i]-q[i];return 0;}\n"))
+
+;; C host for a hosted target: x86-64 adds four worker threads, AArch64 adds freestanding stubs.
+(def- hcs-c ((hosted-p bool)) -> str
+  (if hosted-p
+    (cat "#include \"hcs.h\"\n#include <pthread.h>\n#include <stdint.h>\n" (hcs-c-body) "\nstatic void *thr(void *arg) {\n  int64_t tid = (int64_t)(uintptr_t)arg; Uid u = mk_uid((uint64_t)tid * 100); int64_t total = uid_total((uint64_t)tid * 100);\n  for (int n = 0; n < 40; n++) { int64_t out[3] = {0};\n    if (comm_init_rank(out, 8, u, (int32_t)tid) != 7 || out[0] != total || out[1] != 8000 + tid || out[2] != total * 3 + tid + 10) return (void *)(uintptr_t)20; }\n  alien_lib_thread_detach(); return 0;\n}\nint main(void) {\n  if (alien_lib_init() != 0) return 1;\n  int rc = check_all(); if (rc) return rc;\n  pthread_t th[4];\n  for (uintptr_t i = 0; i < 4; i++) if (pthread_create(&th[i], 0, thr, (void *)i)) return 18;\n  for (int i = 0; i < 4; i++) { void *r = 0; pthread_join(th[i], &r); if (r) return (int)(uintptr_t)r; }\n  alien_lib_shutdown(); return 0;\n}\n")
+    (cat (hcs-a64-pre) (hcs-c-body)
+      "int main(void){ if(alien_lib_init()!=0) return 1; int rc=check_all(); alien_lib_shutdown(); return rc; }\n")))
+
+;; Compile one hosted x86-64 object, link it with C11, and run the whole check matrix.
+(def- hcs-x64-one ((alien str) (wd str) (src str) (cc str) (tag str) (opt str) (gc-p bool) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((obj (cat wd "/hcs_" tag ".o")) (exe (cat wd "/hcs_" tag))
+         (base (list alien "--target" "x86-64-linux" "--lib" opt))
+         (cmd (append (if gc-p (append base (list "--gc-size" "65536")) base)
+                (list "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" obj)))
+         (cr (sh/exec-cmd cmd ""))
+         (lr (if (fx= (at cr 0) 0)
+               (sh/exec-cmd (list cc "-Wall" "-Wextra" "-Werror" "-std=c11" "-O2" (cat "-I" wd)
+                              (cat wd "/hcs.c") obj "-o" exe "-lm" "-lpthread") "")
+               (vec 1 "" (at cr 2))))
+         (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list exe) "") (vec 1 "" (at lr 2)))))
+    (chk-opt-detail (fx= (at rr 0) 0)
+      (cat "hosted c-struct x86-64 live " tag ": 128B Uid, small/HFA/spill/stack, extern-c reentry, GC, threads, errors")
+      (cat "rc=" (str (at rr 0)) " " (at rr 2)) fail)))
+
+;; Compile one hosted AArch64 object and, when tools exist, run the same matrix under qemu.
+(def- hcs-a64-one ((alien str) (wd str) (src str) (tag str) (opt str) (gc-p bool) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj (cat wd "/hcs_a64_" tag ".o"))
+         (base (list alien "--target" "aarch64-linux" "--lib" opt))
+         (cmd (append (if gc-p (append base (list "--gc-size" "65536")) base)
+                (list "--caps" "ffi" "--verify-ir" "--file" src "--out-obj" obj)))
+         (cr (sh/exec-cmd cmd ""))
+         (clang (sh/which "clang")) (lld (find-lld-tool "ld.lld")) (qa (find-qemu-a64)))
+    (cond
+      ((not (fx= (at cr 0) 0))
+       (chk-opt-detail nil (cat "hosted c-struct AArch64 object " tag) (at cr 2) fail))
+      ((and (stringp clang) (stringp lld) (stringp qa))
+       (let* ((exe (cat wd "/hcs_a64_" tag))
+              (lr (sh/exec-cmd (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-nostdinc"
+                                 "-fno-stack-protector" "-nostdlib" "-static" (cat "-fuse-ld=" lld) "-Wl,-e,_start"
+                                 (cat "-I" wd "/hcs_shim") (cat "-I" wd) (cat wd "/hcs_a64.c") obj "-o" exe) ""))
+              (rr (if (fx= (at lr 0) 0)
+                    (sh/exec-cmd (list "sh" "-c" "ulimit -c 0; exec \"$1\" \"$2\"" "sh" qa exe) "")
+                    (vec 1 "" (at lr 2)))))
+         (chk-opt-detail (fx= (at rr 0) 0)
+           (cat "hosted c-struct AArch64 qemu live " tag ": indirect 128B Uid, HFA, composite spill, packed tails")
+           (cat "rc=" (str (at rr 0)) " " (at rr 2)) fail)))
+      (t (progn (print (cat "  [SKIP] hosted c-struct AArch64 live " tag ": clang/ld.lld/qemu-aarch64 not found"))
+           (chk-opt-detail t (cat "hosted c-struct AArch64 object builds " tag) "" fail))))))
+
+;; Build the hosted fixture for other native targets, which pins Android and Apple packed-stack paths.
+(def- hcs-targets ((alien str) (wd str) (src str) (tgts (list str)) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (if (null tgts) fail
+    (let* ((tgt (car tgts)) (obj (cat wd "/hcs_" tgt ".o"))
+           (cr (sh/exec-cmd (list alien "--target" tgt "--lib" "-O2" "--caps" "ffi" "--verify-ir"
+                              "--file" src "--out-obj" obj) "")))
+      (hcs-targets alien wd src (cdr tgts)
+        (chk-opt-detail (fx= (at cr 0) 0) (cat "hosted c-struct parameters build for " tgt) (at cr 2) fail)))))
+
+;; Generate `n` numbered fixture fragments from `f`, joined in order.
+(def- hcs-gen ((i i64) (n i64) (f (fn (i64) str)) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "") (hcs-gen (fx+ i 1) n f (cons (f i) acc))))
+
+;; Prove the arity and size limits live: sixteen struct parameters and one 4096-byte struct.
+(def- hcs-limits ((alien str) (wd str) (cc str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat wd "/hcs_lim.aln"))
+         (ps (hcs-gen 0 16 (lambda ((i i64)) (cat "(p" (str i) " int) ")) nil))
+         (eps (hcs-gen 0 16 (lambda ((i i64)) (cat "(p" (str i) " (c-struct \"Pair8\" (a i32) (b i32))) ")) nil))
+         (sum (hcs-gen 0 16 (lambda ((i i64))
+                (cat "(fx+ (fx* " (str (fx+ i 1)) " (ffi-read-i32 p" (str i) " 0)) (fx+ (ffi-read-i32 p" (str i) " 4) ")) nil))
+         (closers (hcs-gen 0 32 (lambda ((i i64)) (if (fx>= i 0) ")" "")) nil))
+         (big (hcs-gen 0 512 (lambda ((i i64)) (cat "(f" (str i) " u64) ")) nil))
+         (_w (write-file src (cat "(def many (" ps ") -> i64 !ffi " sum "0" closers ")\n"
+                               "(def big ((k i64) (p int) (t i64)) -> i64 !ffi (fx+ k (fx+ t (fx+ (ffi-read-i64-fx p 0) (fx+ (ffi-read-i64-fx p 2040) (ffi-read-i64-fx p 4088))))))\n"
+                               "(export-c \"hcs_many\" many (" eps ") -> i64)\n"
+                               "(export-c \"hcs_big\" big ((k i32) (p (c-struct \"Big4096\" " big ")) (t i32)) -> i64)\n")))
+         (args (hcs-gen 0 16 (lambda ((i i64)) (cat (if (fx> i 0) "," "") "(Pair8){" (str (fx+ i 1)) ",100}")) nil))
+         (_c (write-file (cat wd "/hcs_lim.c")
+               (cat "#include \"hcs_lim.h\"\nint main(void){\n  if(alien_lib_init()) return 1;\n"
+                 "  if(sizeof(Big4096)!=4096) return 2;\n  if(hcs_many(" args ")!=3096) return 3;\n"
+                 "  Big4096 b={0}; uint64_t *f=(uint64_t*)&b; f[0]=11; f[255]=22; f[511]=33;\n"
+                 "  if(hcs_big(1000,b,7)!=1073) return 4;\n  return 0;\n}\n")))
+         (cr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--caps" "ffi" "--verify-ir"
+                            "--file" src "--out-obj" (cat wd "/hcs_lim.o") "--emit-header" (cat wd "/hcs_lim.h")) ""))
+         (ar (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--caps" "ffi" "--verify-ir"
+                            "--file" src "--out-obj" (cat wd "/hcs_lim_a64.o")) ""))
+         (lr (if (fx= (at cr 0) 0)
+               (sh/exec-cmd (list cc "-Wall" "-Wextra" "-Werror" "-std=c11" "-O2" (cat "-I" wd)
+                              (cat wd "/hcs_lim.c") (cat wd "/hcs_lim.o") "-o" (cat wd "/hcs_lim") "-lm" "-lpthread") "")
+               (vec 1 "" (at cr 2))))
+         (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list (cat wd "/hcs_lim")) "") (vec 1 "" (at lr 2)))))
+    (chk-opt-detail (and (fx= (at rr 0) 0) (fx= (at ar 0) 0))
+      "hosted c-struct limits: sixteen structs and a 4096-byte struct run on x86-64 and build on AArch64"
+      (cat "rc=" (str (at rr 0)) " a64=" (str (at ar 0)) " " (at rr 2) " " (at ar 2)) fail)))
+
+;; Hosted fail-closed shapes: struct returns, missing `--lib`, Win64, Wasm, `extern-c`, malformed fields.
+(def- hcs-rejects ((alien str) (wd str) (src str) (fail i64)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ret (cat wd "/hcs_ret.aln")) (ext (cat wd "/hcs_ext.aln")) (bad (cat wd "/hcs_bad.aln"))
+         (_1 (write-file ret "(def f ((o int) (p int)) !ffi (ffi-write-i32 o 0 (ffi-read-i32 p 0)))\n(export-c \"f\" f ((p (c-struct \"P\" (a i32)))) -> (c-struct \"P\" (a i32)))\n"))
+         (_2 (write-file ext "(extern-c g \"g\" ((p (c-struct \"P\" (a i32)))) -> i64)\n(def f () 0)\n"))
+         (_3 (write-file bad "(def f ((p int)) 0)\n(export-c \"f\" f ((p (c-struct \"P\" (a str)))) -> i64)\n"))
+         (r1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--caps" "ffi" "--file" ret "--out-obj" (cat wd "/hcs_ret.o")) ""))
+         (r2 (sh/exec-cmd (list alien "--target" "x86-64-linux" "-O2" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/hcs_nolib.o")) ""))
+         (r3 (sh/exec-cmd (list alien "--target" "x86-64-windows" "--lib" "-O2" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/hcs_win.obj")) ""))
+         (r4 (sh/exec-cmd (list alien "--target" "wasm32" "--lib" "-O2" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/hcs_w.wasm")) ""))
+         (r5 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--file" ext "--out-obj" (cat wd "/hcs_ext.o")) ""))
+         (r6 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--file" bad "--out-obj" (cat wd "/hcs_bad.o")) "")))
+    (->> fail
+      (chk-opt-detail (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "c-struct return"))
+        "hosted fail-closed: c-struct return still requires --freestanding" (at r1 2))
+      (chk-opt-detail (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "require --lib"))
+        "hosted fail-closed: c-struct parameters without --lib rejected" (at r2 2))
+      (chk-opt-detail (not (fx= (at r3 0) 0)) "hosted fail-closed: c-struct parameters on Win64 rejected" "")
+      (chk-opt-detail (not (fx= (at r4 0) 0)) "hosted fail-closed: c-struct parameters on wasm32 rejected" "")
+      (chk-opt-detail (not (fx= (at r5 0) 0)) "hosted fail-closed: c-struct in extern-c rejected" "")
+      (chk-opt-detail (and (not (fx= (at r6 0) 0)) (s/contains (at r6 2) "unsupported c-struct field type"))
+        "hosted fail-closed: malformed c-struct field type rejected" (at r6 2)))))
+
+;; Build hosted extras that restructure export IR: debug info, function sections and the shared runtime.
+(def- hcs-extras ((alien str) (wd str) (src str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((r1 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "-g" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/hcs_g.o")) ""))
+         (r2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "-g" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/hcs_ga.o")) ""))
+         (r3 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--function-sections" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/hcs_fs.o")) ""))
+         (r4 (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--lib-shared-rt" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/hcs_shared.o")) ""))
+         (r5 (sh/exec-cmd (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-shared-rt" "--caps" "ffi" "--file" src "--out-obj" (cat wd "/hcs_shared_a.o")) "")))
+    (chk-opt-detail (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0) (fx= (at r4 0) 0) (fx= (at r5 0) 0))
+      "hosted c-struct parameters build with -g, --function-sections and --lib-shared-rt"
+      (cat (at r1 2) " " (at r2 2) " " (at r3 2) " " (at r4 2) " " (at r5 2)) fail)))
+
+;; Hosted `--lib` struct parameters across optimizers, GC sizes, native targets and rejected shapes.
+(def- test-hosted-cstruct ((alien str) (wd str) (fail i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((src (cat wd "/hcs.aln")) (_w (write-file src (hcs-src)))
+         (_c (write-file (cat wd "/hcs.c") (hcs-c t)))
+         (_a (write-file (cat wd "/hcs_a64.c") (hcs-c nil)))
+         (_mk (sh/mkdir-p (cat wd "/hcs_shim")))
+         (_s1 (write-file (cat wd "/hcs_shim/stdint.h")
+                (cat "#pragma once\ntypedef signed char int8_t; typedef unsigned char uint8_t;\n"
+                  "typedef short int16_t; typedef unsigned short uint16_t; typedef int int32_t; typedef unsigned uint32_t;\n"
+                  "typedef long int64_t; typedef unsigned long uint64_t; typedef long intptr_t; typedef unsigned long uintptr_t;\n")))
+         (_s2 (write-file (cat wd "/hcs_shim/stddef.h") "#pragma once\ntypedef unsigned long size_t;\n#define NULL 0\n"))
+         (_s3 (write-file (cat wd "/hcs_shim/stdbool.h") "#pragma once\n#define bool _Bool\n#define true 1\n#define false 0\n"))
+         (hr (sh/exec-cmd (list alien "--target" "x86-64-linux" "--lib" "-O2" "--caps" "ffi" "--verify-ir"
+                            "--file" src "--out-obj" (cat wd "/hcs_hdr.o") "--emit-header" (cat wd "/hcs.h")) ""))
+         (hdr (if (fx= (at hr 0) 0) (read-file (cat wd "/hcs.h")) ""))
+         (f0 (chk-opt-detail (and (fx= (at hr 0) 0) (s/contains hdr "typedef struct Uid")
+                               (s/contains hdr "alien_lib_init")
+                               (s/contains hdr "comm_init_rank(void *comm, int32_t nr, Uid uid, int32_t rank)"))
+               "hosted --emit-header keeps lifecycle declarations beside the Uid typedef and prototype" (at hr 2) fail))
+         (cc (or (sh/which "gcc") (sh/which "clang")))
+         (f1 (if (stringp cc)
+               (->> f0
+                 (hcs-x64-one alien wd src cc "O1" "-O1" nil)
+                 (hcs-x64-one alien wd src cc "O2" "-O2" nil)
+                 (hcs-x64-one alien wd src cc "Os" "-Os" nil)
+                 (hcs-x64-one alien wd src cc "gc64k" "-O2" t)
+                 (hcs-limits alien wd cc))
+               (progn (print "  [SKIP] hosted c-struct x86-64 live exec: gcc/clang not found") f0))))
+    (->> f1
+      (hcs-a64-one alien wd src "O1" "-O1" nil)
+      (hcs-a64-one alien wd src "O2" "-O2" nil)
+      (hcs-a64-one alien wd src "Os" "-Os" nil)
+      (hcs-a64-one alien wd src "gc64k" "-O2" t)
+      (hcs-targets alien wd src '("x86-64-linux-android" "aarch64-linux-android" "aarch64-apple-darwin" "aarch64-apple-ios"))
+      (hcs-extras alien wd src)
+      (hcs-rejects alien wd src))))
+
 ;; Entry point running all 3 P0 Batch 2 deliverables inside an isolated temporary directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien "./build/alien")
@@ -1563,6 +1834,7 @@
                     (test-r12-seals alien wd)
                     (test-r16-seals alien wd)
                     (test-r18-seals alien wd)
-                    (test-r19-seals alien wd))))))
+                    (test-r19-seals alien wd)
+                    (test-hosted-cstruct alien wd))))))
     (print (cat "=== freestanding_batch2_test: FAIL=" (str fails) " ==="))
     (if (fx= fails 0) 0 1)))
