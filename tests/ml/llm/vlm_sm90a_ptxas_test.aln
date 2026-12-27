@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/llm/vlm_sm90a_ptxas_test.aln -- Gate S: Suffix-aware dual-toolchain (CUDA 12.8 & 13.0)
 ;;; PTXAS zero-spill, zero-warning, PAG-1/PAG-2 static resource & negative-target gate for AlienVLM.
+;;; Checks the default ptxas (PTXAS, PATH, then /usr/local/cuda*) plus any pinned 12.8 and 13.0 installs.
 
 (import str :as s)
 (import sh :as sh)
@@ -126,18 +127,8 @@
        (cat "FAIL: " ptxas " -arch=" arch " rejected with unexpected reason: " msg))
       (t ""))))
 
-(def- check-ptxas-ver ((ptxas str) (want-rel str)) -> str (!io !fs !exec)
-  (let* ((res (sh/exec-cmd (list ptxas "--version") nil))
-         (out (cat (at res 1) "\n" (at res 2))))
-    (cond
-      ((not (fx= (at res 0) 0)) (cat ptxas " --version failed"))
-      ((not (s/contains out (cat "release " want-rel)))
-       (cat ptxas " version mismatch: expected release " want-rel ", got: " (s/trim out)))
-      (t ""))))
-
 (def- check-toolchain ((ver str) (ptxas str) (tmp-dir str)) -> str (!io !fs !exec)
-  (let* ((verr (check-ptxas-ver ptxas ver))
-         (f80 (sh/path-join tmp-dir "sm80.ptx"))
+  (let* ((f80 (sh/path-join tmp-dir "sm80.ptx"))
          (f90 (sh/path-join tmp-dir "sm90.ptx"))
          (fb80 (sh/path-join tmp-dir "bench_sm80.ptx"))
          (fe90 (sh/path-join tmp-dir "sm90_ext.ptx"))
@@ -152,7 +143,6 @@
                          "k_vlm_sm90_fa3_d80_win" 255)
                     "k_vlm_sm90_decode_swiglu_fp8" 128))
          (errs (list
-                 verr
                  (run-ptxas-one ptxas "sm_80" f80 cub 38 empty-m empty-m)
                  (run-ptxas-one ptxas "sm_90" f80 cub 38 empty-m empty-m)
                  (run-ptxas-one ptxas "sm_90a" f80 cub 38 empty-m empty-m)
@@ -176,12 +166,77 @@
       (progn (print (cat "[PASS] Gate S CUDA " ver " (" ptxas "): 38+15 portable x3 targets + 3+4 sm_90a + 4 negative rejections")) "")
       first-err)))
 
-(def- resolve-ptxas ((env-key str) (def-path str)) -> str (!io !fs-ro !exec)
+;; Returns the executable named by env-key, or "" when it is unset. Any other set value, the empty string included,
+;; raises, so a bad override fails the gate instead of skipping it.
+(def- env-ptxas ((env-key str)) -> str (!fs-ro !exec)
   (let ((ev (sh/getenv env-key)))
     (cond
-      ((and (not (null ev)) (not (equal ev "")) (sh/exec-p ev)) ev)
-      ((sh/exec-p def-path) def-path)
-      (t ""))))
+      ((null ev) "")
+      ((and (not (equal ev "")) (sh/exec-p ev)) ev)
+      (t (error (cat "FATAL: " env-key " does not name an executable ptxas: '" ev "'"))))))
+
+;; Returns the greatest cuda* name in names (byte order) above best whose /usr/local/<name>/bin/ptxas is executable,
+;; else best, in one pass.
+(def- last-cuda-name ((names (list str)) (best str)) -> str !fs-ro
+  (if (null names) best
+    (let ((nm (car names)))
+      (last-cuda-name (cdr names)
+                      (if (and (s/starts-with nm "cuda") (fx> (s/cmp nm best) 0)
+                               (sh/exec-p (cat "/usr/local/" nm "/bin/ptxas")))
+                        nm best)))))
+
+;; Resolves the default ptxas: PTXAS (fail closed), then PATH, then the last-sorting /usr/local/cuda* install, or "".
+(def- default-ptxas () -> str (!fs-ro !exec)
+  (let ((ev (env-ptxas "PTXAS")))
+    (if (not (equal ev "")) ev
+      (let ((hit (sh/which "ptxas")))
+        (if (not (null hit)) hit
+          (let ((nm (if (sh/dir-p "/usr/local") (last-cuda-name (sys-readdir "/usr/local") "") "")))
+            (if (equal nm "") "" (cat "/usr/local/" nm "/bin/ptxas"))))))))
+
+;; Parses the release, such as "12.9", from ptxas --version. Raises when the tool fails or reports none.
+(def- ptxas-release ((ptxas str)) -> str !exec
+  (let* ((res (sh/exec-cmd (list ptxas "--version") nil))
+         (out (cat (at res 1) "\n" (at res 2)))
+         (ps (s/split-str out "release "))
+         (rel (if (fx>= (len ps) 2) (car (s/split-str (at ps 1) ",")) "")))
+    (if (and (fx= (at res 0) 0) (not (equal rel ""))) rel
+      (error (cat "FATAL: " ptxas " --version reported no release: " (s/trim out))))))
+
+;; True when some (release . path) toolchain has the given release.
+(def- has-release ((tcs (list (pair str str))) (rel str)) -> bool
+  (cond ((null tcs) nil) ((equal (car (car tcs)) rel) t) (t (has-release (cdr tcs) rel))))
+
+;; True when some (release . path) toolchain has the given canonical path.
+(def- has-path ((tcs (list (pair str str))) (path str)) -> bool
+  (cond ((null tcs) nil) ((equal (cdr (car tcs)) path) t) (t (has-path (cdr tcs) path))))
+
+;; Appends path to tcs unless it is "" or already listed. A pinned path must report release want ("" accepts any).
+(def- add-toolchain ((tcs (list (pair str str))) (want str) (path str)) -> (list (pair str str)) !exec
+  (if (equal path "") tcs
+    (let* ((real (str (sh/realpath path))) (rel (ptxas-release real)))
+      (cond
+        ((not (or (equal want "") (equal rel want)))
+         (error (cat "FATAL: " path " version mismatch: expected release " want ", got: " rel)))
+        ((has-path tcs real) tcs)
+        (t (append tcs (list (cons rel real))))))))
+
+;; Returns the pinned ptxas named by env-key (fail closed) or installed at def-path, or "".
+(def- pinned-ptxas ((env-key str) (def-path str)) -> str (!fs-ro !exec)
+  (let ((ev (env-ptxas env-key)))
+    (cond ((not (equal ev "")) ev) ((sh/exec-p def-path) def-path) (t ""))))
+
+;; Lists the distinct toolchains to check as (release . path): the default ptxas, then the pinned 12.8 and 13.0.
+(def- find-toolchains () -> (list (pair str str)) (!fs-ro !exec)
+  (let* ((t0 (add-toolchain nil "" (default-ptxas)))
+         (t1 (add-toolchain t0 "12.8" (pinned-ptxas "ALIEN_PTXAS_128" "/usr/local/cuda-12.8/bin/ptxas"))))
+    (add-toolchain t1 "13.0" (pinned-ptxas "ALIEN_PTXAS_130" "/usr/local/cuda-13.0/bin/ptxas"))))
+
+;; Runs the full gate on every toolchain, stopping at the first error ("" when all pass).
+(def- check-toolchains ((tcs (list (pair str str))) (tmp-dir str)) -> str (!io !fs !exec)
+  (if (null tcs) ""
+    (let ((err (check-toolchain (car (car tcs)) (cdr (car tcs)) tmp-dir)))
+      (if (equal err "") (check-toolchains (cdr tcs) tmp-dir) err))))
 
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args (sys-argv))
@@ -190,9 +245,9 @@
     (if (not (equal serr ""))
       (progn (print-err (cat "[FAIL] Gate S structural: " serr)) 1)
       (let* ((_ok (print "[PASS] Gate S structural: 38+3+15+4 entries, 0 bra.uni, 0 .local, 0 .maxnreg, PAG-2/3 directives"))
-             (p128 (resolve-ptxas "ALIEN_PTXAS_128" "/usr/local/cuda-12.8/bin/ptxas"))
-             (p130 (resolve-ptxas "ALIEN_PTXAS_130" "/usr/local/cuda-13.0/bin/ptxas")))
-        (if (and req-dual (or (equal p128 "") (equal p130 "")))
+             (tcs (find-toolchains))
+             (dual (and (has-release tcs "12.8") (has-release tcs "13.0"))))
+        (if (and req-dual (not dual))
           (progn (print-err "[FAIL] --require-dual-ptxas: missing CUDA 12.8 or CUDA 13.0 ptxas") 1)
           (let ((tmp (sh/mktemp-dir "vlm_gate_s")))
             (if (null tmp)
@@ -202,17 +257,12 @@
                 (write-file (sh/path-join tmp "sm90.ptx") (va/vlm-sm90-ptx-str))
                 (write-file (sh/path-join tmp "bench_sm80.ptx") (vb/vlm-bench-sm80-ptx-str))
                 (write-file (sh/path-join tmp "sm90_ext.ptx") (ve/vlm-sm90-ext-ptx-str))
-                (let* ((e128 (if (equal p128 "")
-                               (progn (print "[SKIP] vlm_sm90a_ptxas: ptxas (12.8) not found") "")
-                               (check-toolchain "12.8" p128 tmp)))
-                       (e130
-                         (cond
-                           ((not (equal e128 "")) e128)
-                           ((equal p130 "")
-                            (progn (print "[SKIP] vlm_sm90a_ptxas: ptxas (13.0) not found") ""))
-                           (t (check-toolchain "13.0" p130 tmp)))))
+                (let ((terr (check-toolchains tcs tmp)))
+                  (cond
+                    ((null tcs) (print "[SKIP] vlm_sm90a_ptxas: ptxas not found"))
+                    ((not dual) (print "[INFO] vlm_sm90a_ptxas: dual_ptxas=0 (certification needs 12.8 and 13.0)")))
                   (sh/rm-rf tmp)
-                  (if (equal e130 "")
+                  (if (equal terr "")
                     (let* ((gr (sh/exec-cmd (list "git" "rev-parse" "HEAD") nil))
                            (gs (sh/exec-cmd (list "git" "status" "--porcelain") nil))
                            (gt (sh/exec-cmd (list "git" "ls-tree" "-r" "HEAD") nil))
@@ -222,10 +272,10 @@
                            (dty (if (and has-g (fx= (at gs 0) 0) (fx= (len (s/trim (at gs 1))) 0)) "0" "1"))
                            (tsha (if has-g (cr/sha256-hex (at gt 1)) "unknown"))
                            (wsha (if (and has-g (fx= (at gw 0) 0)) (cr/sha256-hex (at gw 1)) "unknown"))
-                           (dp (if (and (not (equal p128 "")) (not (equal p130 ""))) "1" "0"))
+                           (dp (if dual "1" "0"))
                            (psha (cr/sha256-hex (cat (va/vlm-sm80-ptx-str) (va/vlm-sm90-ptx-str)
                                                      (vb/vlm-bench-sm80-ptx-str) (ve/vlm-sm90-ext-ptx-str)))))
                       (print (cat "[PROVENANCE] gate=S ptx_sha256=" psha " commit=" gcm " dirty=" dty
                                   " tree_sha256=" tsha " worker_sha256=" wsha " dual_ptxas=" dp))
                       (print "VLM_SM90A_PTXAS_OK") 0)
-                    (progn (print-err (cat "[FAIL] Gate S: " e130)) 1)))))))))))
+                    (progn (print-err (cat "[FAIL] Gate S: " terr)) 1)))))))))))
