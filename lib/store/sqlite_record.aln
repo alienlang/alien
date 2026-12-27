@@ -76,8 +76,10 @@
   ;; Body bytes of serial type st: 0..9 fixed, 10/11 (reserved, read as NULL by SQLite) zero,
   ;; even st >= 12 a BLOB of (st-12)/2 bytes, odd st >= 13 TEXT of (st-13)/2 bytes.
   (def serial-size ((st i64)) -> i64
-    (if (fx>= st 12) (fxshr (fx- st (if (fx= (fxand st 1) 0) 12 13)) 1)
-      (case st (1 1) (2 2) (3 3) (4 4) (5 6) (6 8) (7 8) (else 0))))
+    (cond ((fx>= st 12) (fxshr (fx- st 12) 1))
+          ((fx< st 0) 0)
+          ;; Fixed widths of serial types 0..11 as nibbles (0,1,2,3,4,6,8,8,0,0,0,0).
+          (t (fxand (fxshr 2288267792 (fxshl st 2)) 15))))
 
   ;; ---------------------------------------------------------------------------
   ;; TEXT: UTF-16 to UTF-8 exactly as SQLite's sqlite3VdbeMemTranslate (READ_UTF16xx + WRITE_UTF8)
@@ -128,7 +130,7 @@
   ;; UTF-8 of the n UTF-16 bytes at p (an odd final byte is dropped, as SQLite does); nil when the
   ;; span is invalid or the result would exceed the 64 MiB string limit.
   (def utf16-to-utf8 ((s str) (p i64) (n i64) (be bool)) -> (? str)
-    (if (or (fx< p 0) (fx< n 0) (fx> p (len s)) (fx> n (fx- (len s) p)))
+    (if (or (fx< p 0) (fx< n 0) (fx> p (string-length s)) (fx> n (fx- (string-length s) p)))
       nil
       (let* ((end (fx+ p (fxand n -2))) (total (utf16-len s p end be 0)))
         (if (fx> total (h/max-string)) nil (utf16-write s p end be (strbuf-new (if (fx< total 1) 1 total)))))))
@@ -136,7 +138,7 @@
   ;; TEXT of the n stored bytes at p in the database encoding (1 UTF-8, 2 UTF-16LE, 3 UTF-16BE).
   (def text-of ((enc i64) (s str) (p i64) (n i64)) -> (? str)
     (cond
-      ((or (fx< p 0) (fx< n 0) (fx> p (len s)) (fx> n (fx- (len s) p))) nil)
+      ((or (fx< p 0) (fx< n 0) (fx> p (string-length s)) (fx> n (fx- (string-length s) p))) nil)
       ((fx= enc 1) (sub s p (fx+ p n)))
       (t (utf16-to-utf8 s p n (fx= enc 3)))))
 
@@ -180,7 +182,7 @@
   (def- sem-value ((d Dec) (s str) (bp i64) (st i64) (n i64) (sem bool) (ipk i64) (real i64-vec) (rowid int)) -> SqliteValue
     (cond ((not sem) (field-value! d s bp st))
           ((fx= n ipk) (SqlInt rowid))
-          ((and (fx= (at real n) 1) (fx< st 10) (not (fx= st 7)) (not (fx= st 0))) (SqlReal (h/int-to-f64 (dc-pow2 d) (int-at s st bp 0))))
+          ((and (fx= (i64-vec-ref real n) 1) (fx< st 10) (not (fx= st 7)) (not (fx= st 0))) (SqlReal (h/int-to-f64 (dc-pow2 d) (int-at s st bp 0))))
           (t (field-value! d s bp st))))
 
   ;; Reads IEEE-754 directly, preserving the canonical NaN representation of the old decoder.
@@ -194,11 +196,11 @@
     (case st
       (0 (SqlNull))
       (1 (SqlInt (signed (byte s p) 8)))
-      (2 (SqlInt (signed (h/be16 s p) 16)))
-      (3 (SqlInt (signed (h/be24 s p) 24)))
+      (2 (SqlInt (signed (bytes-u16be-at s p) 16)))
+      (3 (SqlInt (signed (fxor (fxshl (bytes-u16be-at s p) 8) (byte s (fx+ p 2))) 24)))
       (4 (SqlInt (h/be32s s p)))
-      (5 (SqlInt (fxor (fxshl (signed (h/be16 s p) 16) 32) (h/be32 s (fx+ p 2)))))
-      (6 (SqlInt (h/int64-of (h/be32 s p) (h/be32 s (fx+ p 4)))))
+      (5 (SqlInt (fxor (fxshl (signed (bytes-u16be-at s p) 16) 32) (h/be32 s (fx+ p 2)))))
+      (6 (SqlInt (h/int64-of (bytes-u32be-at s p) (bytes-u32be-at s (fx+ p 4)))))
       (7 (SqlReal (real-at d s p)))
       (8 (SqlInt 0))
       (9 (SqlInt 1))
@@ -282,9 +284,9 @@
   ;; header end, or -1 offsets when the span is out of bounds or the size is truncated, smaller than its
   ;; own varint, past the payload or above SQLite's 98307-byte header bound.
   (def- header-span ((s str) (p i64) (plen i64)) -> (values i64 i64)
-    (if (or (fx< p 0) (fx< plen 0) (fx> p (len s)) (fx> plen (fx- (len s) p)))
+    (if (or (fx< p 0) (fx<= plen 0) (fx> p (string-length s)) (fx> plen (fx- (string-length s) p)))
       (values -1 -1)
-      (bind ((hsize i64) (hp i64)) (h/varint-size s p (fx+ p plen))
+      (bind ((hsize i64) (hp i64)) (let ((b (byte s p))) (if (fx< b 128) (values b (fx+ p 1)) (h/varint-size s p (fx+ p plen))))
         (if (or (fx< hp 0) (fx< hsize (fx- hp p)) (fx> hsize plen) (fx> hsize 98307)) (values -1 -1)
           (values hp (fx+ p hsize))))))
 
@@ -303,17 +305,17 @@
   (def- pad-defaults-from ((d Dec) (sh Shape) (lo i64) (c i64) (rowid int) (acc (list SqliteValue))) -> (list SqliteValue)
     (if (fx< c lo) acc
       (let* ((dv (if (fx= c (sh-ipk sh)) (SqlInt rowid) (at (sh-defaults sh) c)))
-             (v (if (fx= (at (sh-real sh) c) 1) (realify d dv) dv)))
+             (v (if (fx= (i64-vec-ref (sh-real sh) c) 1) (realify d dv) dv)))
         (pad-defaults-from d sh lo (fx- c 1) rowid (cons v acc)))))
 
   ;; Value of output column c through the field map: the rowid for the INTEGER PRIMARY KEY (field -2,
   ;; wherever it appears), NULL for an unstored column (-1), the stored field, or the default past a short
   ;; record, with REAL affinity applied.
   (def- mapped-value ((d Dec) (sh Shape) (stored (vec SqliteValue)) (c i64) (rowid int)) -> SqliteValue
-    (let ((f (at (sh-fields sh) c)))
+    (let ((f (i64-vec-ref (sh-fields sh) c)))
       (if (or (fx= f -2) (fx= c (sh-ipk sh))) (SqlInt rowid)
-        (let ((v (cond ((fx< f 0) (SqlNull)) ((fx< f (len stored)) (at stored f)) (t (at (sh-defaults sh) c)))))
-          (if (fx= (at (sh-real sh) c) 1) (realify d v) v)))))
+        (let ((v (cond ((fx< f 0) (SqlNull)) ((fx< f (vec-len stored)) (at stored f)) (t (at (sh-defaults sh) c)))))
+          (if (fx= (i64-vec-ref (sh-real sh) c) 1) (realify d v) v)))))
 
   ;; Builds mapped output columns c..ncols-1 (reversed accumulator).
   (def- mapped-loop ((d Dec) (sh Shape) (stored (vec SqliteValue)) (c i64) (rowid int)
@@ -323,11 +325,11 @@
 
   ;; True when a Shape's metadata vectors cover ncols (seals forged Shape OOB traps).
   (def- shape-valid? ((sh Shape)) -> bool
-    (let ((nc (sh-ncols sh))
-          (fl (len (sh-fields sh))))
+    (let* ((nc (sh-ncols sh)) ((fm i64-vec) (sh-fields sh)) (fl (i64-vec-len fm))
+           ((rv i64-vec) (sh-real sh)) ((dv (vec SqliteValue)) (sh-defaults sh)))
       (or (fx< nc 0)
-          (and (fx>= (len (sh-real sh)) nc)
-               (fx>= (len (sh-defaults sh)) nc)
+          (and (fx>= (i64-vec-len rv) nc)
+               (fx>= (vec-len dv) nc)
                (or (fx= fl 0) (fx>= fl nc))))))
 
   ;; Table row of the record payload [p, p+plen) under shape sh (rowid feeds an INTEGER PRIMARY KEY
@@ -335,7 +337,7 @@
   (def decode-record ((d Dec) (sh Shape) (s str) (p i64) (plen i64) (rowid int)) -> (? (vec SqliteValue))
     (cond ((not (shape-valid? sh)) nil)
           ((fx< (sh-ncols sh) 0) (decode-fields d s p plen))
-          ((fx> (len (sh-fields sh)) 0)
+          ((fx> (i64-vec-len (sh-fields sh)) 0)
            (let ((stored (decode-fields d s p plen))) (if (null stored) nil (mapped-loop d sh stored 0 rowid nil))))
           (t (bind ((hp i64) (hend i64)) (header-span s p plen)
                (if (fx< hp 0) nil
@@ -379,8 +381,8 @@
   ;; Where column c comes from: (kind st bp), kind 0 a stored field (serial type st at body offset bp),
   ;; 1 the rowid (INTEGER PRIMARY KEY), 2 NULL (unstored or out of range), 3 the column default.
   (def- column-loc ((cu SqliteCursor) (c i64)) -> (values i64 i64 i64)
-    (let* ((sh (cu-sh cu)) (nc (sh-ncols sh)) (fm (sh-fields sh))
-           (f (cond ((or (fx< c 0) (fx>= c (if (fx< nc 0) (cu-n cu) nc))) -1) ((or (fx< nc 0) (fx= (len fm) 0)) c) (t (at fm c)))))
+    (let* ((sh (cu-sh cu)) (nc (sh-ncols sh)) ((fm i64-vec) (sh-fields sh))
+           (f (cond ((or (fx< c 0) (fx>= c (if (fx< nc 0) (cu-n cu) nc))) -1) ((or (fx< nc 0) (fx= (i64-vec-len fm) 0)) c) (t (i64-vec-ref fm c)))))
       (cond ((or (fx= f -2) (and (fx>= nc 0) (fx>= c 0) (fx= c (sh-ipk sh)))) (values 1 0 0))
             ((fx< f 0) (values 2 0 0))
             ((fx< f (cu-n cu))
@@ -392,7 +394,7 @@
   ;; True when column c has REAL affinity.
   (def- real-col? ((cu SqliteCursor) (c i64)) -> bool
     (let ((sh (cu-sh cu)))
-      (and (fx>= (sh-ncols sh) 0) (fx>= c 0) (fx< c (len (sh-real sh))) (fx= (at (sh-real sh) c) 1))))
+      (and (fx>= (sh-ncols sh) 0) (fx>= c 0) (fx< c (i64-vec-len (sh-real sh))) (fx= (i64-vec-ref (sh-real sh) c) 1))))
 
   ;; Value of column c, exactly as the decoded row holds it.
   (def cursor-value ((cu SqliteCursor) (c i64)) -> SqliteValue
@@ -416,20 +418,20 @@
   ;; Stored field index of column c when it is read straight from the record (in range, not the INTEGER
   ;; PRIMARY KEY, stored, not past a short record), else -1. The fast path of the typed accessors.
   (def- stored-field ((cu SqliteCursor) (c i64)) -> i64
-    (let* ((sh (cu-sh cu)) (nc (sh-ncols sh)) (fm (sh-fields sh))
+    (let* ((sh (cu-sh cu)) (nc (sh-ncols sh)) ((fm i64-vec) (sh-fields sh))
            (f (cond ((fx< c 0) -1)
                     ((fx< nc 0) c)
                     ((or (fx>= c nc) (fx= c (sh-ipk sh))) -1)
-                    ((fx= (len fm) 0) c)
-                    (t (at fm c)))))
+                    ((fx= (i64-vec-len fm) 0) c)
+                    (t (i64-vec-ref fm c)))))
       (if (and (fx>= f 0) (fx< f (cu-n cu))) f -1)))
 
   ;; INTEGER of serial type st at bp, or default for a non-integer serial type.
   (def- int-at ((s str) (st i64) (bp i64) (default int)) -> int
     (case st
-      (1 (signed (byte s bp) 8)) (2 (signed (h/be16 s bp) 16)) (3 (signed (h/be24 s bp) 24)) (4 (h/be32s s bp))
-      (5 (fxor (fxshl (signed (h/be16 s bp) 16) 32) (h/be32 s (fx+ bp 2))))
-      (6 (h/int64-of (h/be32 s bp) (h/be32 s (fx+ bp 4)))) (8 0) (9 1) (else default)))
+      (1 (signed (byte s bp) 8)) (2 (signed (bytes-u16be-at s bp) 16)) (3 (signed (fxor (fxshl (bytes-u16be-at s bp) 8) (byte s (fx+ bp 2))) 24)) (4 (h/be32s s bp))
+      (5 (fxor (fxshl (signed (bytes-u16be-at s bp) 16) 32) (bytes-u32be-at s (fx+ bp 2))))
+      (6 (h/int64-of (bytes-u32be-at s bp) (bytes-u32be-at s (fx+ bp 4)))) (8 0) (9 1) (else default)))
 
   ;; INTEGER value of column c, or default when the column's value is not an INTEGER (no allocation for
   ;; values in the fixnum range).

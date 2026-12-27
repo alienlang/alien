@@ -1334,7 +1334,7 @@
       (values (reverse acc) rem)
       (let* ((g (car gs))
              (n (lit-int g))
-             (nrc (len rcsv)))
+             (nrc (vec-len rcsv)))
         (cond
           ((fx= n -1000000000)
            (bind (b r1) (bind-expr g cx rem)

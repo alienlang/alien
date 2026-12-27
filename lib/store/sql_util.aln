@@ -18,7 +18,7 @@
   ;; True when list xs has strictly more than k elements in O(min(len, k)) time.
   (def (list-len-gt a) ((xs (list a)) (k i64)) -> bool (cond ((null xs) nil) ((fx<= k 0) t) (t (list-len-gt (cdr xs) (fx- k 1)))))
   ;; Bytewise comparison of two strings (BINARY collation): -1, 0 or 1.
-  (def str-cmp ((a str) (b str)) -> i64 (let ((na (len a)) (nb (len b))) (str-cmp-loop a b 0 (if (fx< na nb) na nb) na nb)))
+  (def str-cmp ((a str) (b str)) -> i64 (let ((na (string-length a)) (nb (string-length b))) (str-cmp-loop a b 0 (if (fx< na nb) na nb) na nb)))
   ;; Compares bytes from i, then lengths.
   (def- str-cmp-loop ((a str) (b str) (i i64) (m i64) (na i64) (nb i64)) -> i64
     (if (fx>= i m) (cond ((fx< na nb) -1) ((fx> na nb) 1) (t 0))
