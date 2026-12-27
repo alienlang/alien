@@ -82,6 +82,27 @@
                                       (str bx) "1" "1" "0" (str (length args)))
                                 (append args (if (fx> smem-b 0) (list (cat "smem=" (str smem-b))) nil))) " ")))))
 
+  ;; Convert literal pipe separators to newlines while expanding a PTX template.
+  (def- ptx-literal-lines ((text str) (start i64) (rev (list str))) -> str
+    (let ((end (bytes-find-byte text start 124)))
+      (if (fx< end 0) (bytes-concat (reverse (cons (sub text start (len text)) rev)))
+        (ptx-literal-lines text (fx+ end 1) (cons "\n" (cons (sub text start end) rev))))))
+
+  ;; Fold adjacent literal fragments and leave interpolations in order.
+  (def- ptx-fragments ((parts (list any)) (literals (list str)) (rev (list any))) -> (list any)
+    (cond
+      ((and (pairp parts) (stringp (car parts)))
+       (ptx-fragments (cdr parts) (cons (car parts) literals) rev))
+      ((pairp literals)
+       (ptx-fragments parts nil (cons (ptx-literal-lines (bytes-concat (reverse literals)) 0 nil) rev)))
+      ((null parts) (reverse rev))
+      (t (ptx-fragments (cdr parts) nil (cons (car parts) rev)))))
+
+  ;; Emit PTX with preformatted literal lines and pipe-free runtime interpolations.
+  (defmacro ptx-block (&rest parts)
+    (let ((out (ptx-fragments parts nil nil)))
+      (if (null (cdr out)) (car out) `(cat ,@out))))
+
   (def- bfly-u64-step ((d i64)) -> (list str)
     (let ((ds (str d)))
       (u/il (cat "mov.b64 {%glo, %ghi}, %ag; mov.b64 {%hlo, %hhi}, %ah"
@@ -99,7 +120,7 @@
   ;; Emit one unrolled row step inside fast 4-row histogram loop (leaf & (g,h) already preloaded in regs).
   (def- emit-hist-row ((k i64) (lreg str) (greg str) (hreg str)) -> str
     (let ((ks (str k)) (sh (str (fx* k 8))))
-      (u/sblk (cat "  setp.lt.u32 %p1, " lreg ", %lstart; setp.ge.u32 %p2, " lreg ", %lend; or.pred %p1, %p1, %p2;|"
+      (ptx-block "  setp.lt.u32 %p1, " lreg ", %lstart; setp.ge.u32 %p2, " lreg ", %lend; or.pred %p1, %p1, %p2;|"
                    "  @%p1 bra HF_RN" ks ";|"
                    "  shr.u32 %bin, %word, " sh "; and.b32 %bin, %bin, 255; min.u32 %bin, %bin, %nbm1;|"
                    "  cvt.s64.s32 %g64, " greg "; cvt.s64.s32 %h64, " hreg ";|"
@@ -109,7 +130,7 @@
                    "  add.u32 %cidx, %wbase, %pslot; cvt.u64.u32 %off, %cidx; shl.b64 %off, %off, 4; add.u64 %sa, %sbase, %off;|"
                    "  red.shared.add.u64 [%sa], %ag; red.shared.add.u64 [%sa+8], %ah;|"
                    "HF_RL" ks ":|  mov.u32 %pslot, %slot; mov.u64 %ag, %g64; mov.u64 %ah, %h64; bra HF_RN" ks ";|"
-                   "HF_RS" ks ":|  add.u64 %ag, %ag, %g64; add.u64 %ah, %ah, %h64;|HF_RN" ks ":"))))
+                   "HF_RS" ks ":|  add.u64 %ag, %ag, %g64; add.u64 %ah, %ah, %h64;|HF_RN" ks ":")))
 
   ;; 1. Fast Histogram Builder: 64 KiB dynamic SMEM (4096 slots -> 2x-8x warp copies) + 128-bit v4 leaf & (g,h) loads.
   (def gbdt-hist-fast-ptx-for ((arch str)) -> str
@@ -120,20 +141,20 @@
       (cat hdr
         (string-join (list
           ".extern .shared .align 16 .u64 smem_dyn[];"
-          (u/sblk (cat ".visible .entry gbdt_hist_build_u8_fast(|  .param .u64 p_qmat, .param .u64 p_qmat_len,|"
+          (ptx-block ".visible .entry gbdt_hist_build_u8_fast(|  .param .u64 p_qmat, .param .u64 p_qmat_len,|"
                        "  .param .u64 p_lf, .param .u64 p_lf_len,|  .param .u64 p_gh, .param .u64 p_gh_len,|"
                        "  .param .u64 p_hist, .param .u64 p_hist_len,|  .param .u32 p_n, .param .u32 p_nw, .param .u32 p_nf,|"
-                       "  .param .u32 p_nl, .param .u32 p_nb, .param .u32 p_wpt, .param .u32 p_lc|)"))
+                       "  .param .u32 p_nl, .param .u32 p_nb, .param .u32 p_wpt, .param .u32 p_lc|)")
           (cat occ "{")
-          (u/sblk (cat "  .reg .u64 %pq, %pql, %plf, %plfl, %pgh, %pghl, %ph, %phl, %req, %off, %addr, %sbase, %sa;|"
+          (ptx-block "  .reg .u64 %pq, %pql, %plf, %plfl, %pgh, %pghl, %ph, %phl, %req, %off, %addr, %sbase, %sa;|"
                        "  .reg .u64 %g64, %h64, %old, %ag, %ah, %tg, %th;|"
                        "  .reg .u32 %n, %nw, %nf, %nl, %nb, %wpt, %lc, %f, %tile, %lstart, %lend, %lcnt, %nslots;|"
                        "  .reg .u32 %tidx, %wid, %lane, %copies, %copy_id, %tot_slots, %wbase, %r0, %r3;|"
                        "  .reg .u32 %s, %ws, %we, %w, %word, %k, %r, %lf, %lf0, %lf1, %lf2, %lf3, %bin, %slot, %nbm1, %pslot, %c, %cidx;|"
                        "  .reg .u32 %mmask, %glo, %ghi, %hlo, %hhi, %oglo, %oghi, %ohlo, %ohhi;|"
-                       "  .reg .s32 %gi, %hi, %g0, %h0, %g1, %h1, %g2, %h2, %g3, %h3;|  .reg .pred %p0, %p1, %p2, %p3, %p_al, %has_p, %all_same;"))
+                       "  .reg .s32 %gi, %hi, %g0, %h0, %g1, %h1, %g2, %h2, %g3, %h3;|  .reg .pred %p0, %p1, %p2, %p3, %p_al, %has_p, %all_same;")
           (u/guard-ntid-1d "%tidx" 256 "%p0")
-          (u/sblk (cat "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];|"
+          (ptx-block "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];|"
                        "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];|"
                        "  ld.param.u64 %pgh, [p_gh]; ld.param.u64 %pghl, [p_gh_len];|"
                        "  ld.param.u64 %ph, [p_hist]; ld.param.u64 %phl, [p_hist_len];|"
@@ -186,10 +207,10 @@
                        "  ld.global.nc.v4.u32 {%lf0, %lf1, %lf2, %lf3}, [%addr];|"
                        "  shl.b64 %off, %off, 1; add.u64 %addr, %pgh, %off;|"
                        "  ld.global.nc.v4.s32 {%g0, %h0, %g1, %h1}, [%addr];|"
-                       "  ld.global.nc.v4.s32 {%g2, %h2, %g3, %h3}, [%addr+16];"))
+                       "  ld.global.nc.v4.s32 {%g2, %h2, %g3, %h3}, [%addr+16];")
           (emit-hist-row 0 "%lf0" "%g0" "%h0") (emit-hist-row 1 "%lf1" "%g1" "%h1")
           (emit-hist-row 2 "%lf2" "%g2" "%h2") (emit-hist-row 3 "%lf3" "%g3" "%h3")
-          (u/sblk (cat "  bra HF_KFLUSH;|HF_SCALAR:|  mov.u32 %k, 0;|"
+          (ptx-block "  bra HF_KFLUSH;|HF_SCALAR:|  mov.u32 %k, 0;|"
                        "HF_SLOOP:|  setp.ge.u32 %p0, %k, 4; @%p0 bra HF_KFLUSH;|"
                        "  add.u32 %r, %r0, %k; setp.ge.u32 %p1, %r, %n; @%p1 bra HF_KFLUSH;|"
                        "  cvt.u64.u32 %off, %r; shl.b64 %off, %off, 2; add.u64 %addr, %plf, %off; ld.global.nc.u32 %lf, [%addr];|"
@@ -206,9 +227,9 @@
                        "HF_SNEXT:|  shr.u32 %word, %word, 8; add.u32 %k, %k, 1; bra HF_SLOOP;|"
                        "HF_KFLUSH:|  match.any.sync.b32 %mmask, %pslot, 0xffffffff;|"
                        "  setp.eq.u32 %all_same, %mmask, 0xffffffff; setp.ne.u32 %has_p, %pslot, 0xFFFFFFFF;|"
-                       "  and.pred %all_same, %all_same, %has_p; @!%all_same bra HF_SCAT;"))
+                       "  and.pred %all_same, %all_same, %has_p; @!%all_same bra HF_SCAT;")
           (bfly-u64-warp)
-          (u/sblk (cat "  setp.eq.u32 %p1, %lane, 0; @!%p1 bra HF_WNEXT;|"
+          (ptx-block "  setp.eq.u32 %p1, %lane, 0; @!%p1 bra HF_WNEXT;|"
                        "  add.u32 %cidx, %wbase, %pslot; cvt.u64.u32 %off, %cidx; shl.b64 %off, %off, 4; add.u64 %sa, %sbase, %off;|"
                        "  red.shared.add.u64 [%sa], %ag; red.shared.add.u64 [%sa+8], %ah; bra HF_WNEXT;|"
                        "HF_SCAT:|  @!%has_p bra HF_WNEXT;|"
@@ -225,7 +246,7 @@
                        "HF_CPD:|  or.b64 %old, %ag, %ah; setp.eq.u64 %p1, %old, 0; @%p1 bra HF_FNEXT;|"
                        "  cvt.u64.u32 %off, %s; add.u64 %off, %req, %off; shl.b64 %off, %off, 4; add.u64 %addr, %ph, %off;|"
                        "  red.global.add.u64 [%addr], %ag; red.global.add.u64 [%addr+8], %ah;|"
-                       "HF_FNEXT:|  add.u32 %s, %s, 256; bra HF_FLUSH;|HF_RET:|  ret;|}"))) "\n"))))
+                       "HF_FNEXT:|  add.u32 %s, %s, 256; bra HF_FLUSH;|HF_RET:|  ret;|}")) "\n"))))
 
   ;; Warp-shuffle exact s64 inclusive prefix scan step (lane >= d adds s64 value from lane - d).
   (def- shfl-up-s64-step ((d i64)) -> (list str)
@@ -256,25 +277,25 @@
 
   ;; Exact s64 (>= 0) -> 106-bit double-double (o0, o1); uses %u1l, %u2l, %t0, %t1 as scratch.
   (def- emit-s64-to-dd ((src str) (o0 str) (o1 str)) -> str
-    (u/sblk (cat "  mov.b64 %u1l, " src "; shr.u64 %u2l, %u1l, 32;|"
+    (ptx-block "  mov.b64 %u1l, " src "; shr.u64 %u2l, %u1l, 32;|"
                  "  cvt.rn.f64.u64 %t0, %u2l; mul.f64 %t0, %t0, 0d41F0000000000000;|"
                  "  and.b64 %u2l, %u1l, 0xFFFFFFFF; cvt.rn.f64.u64 %t1, %u2l;|"
-                 "  add.f64 " o0 ", %t0, %t1; sub.f64 " o1 ", " o0 ", %t0; sub.f64 " o1 ", %t1, " o1 ";")))
+                 "  add.f64 " o0 ", %t0, %t1; sub.f64 " o1 ", " o0 ", %t0; sub.f64 " o1 ", %t1, " o1 ";"))
 
   ;; 106-bit double-double multiply (o0, o1) = (a0, a1) * (b0, b1); outputs must not alias inputs.
   (def- emit-dd-mul ((a0 str) (a1 str) (b0 str) (b1 str) (o0 str) (o1 str)) -> str
-    (u/sblk (cat "  mul.f64 " o0 ", " a0 ", " b0 "; neg.f64 %t0, " o0 "; fma.rn.f64 " o1 ", " a0 ", " b0 ", %t0;|"
+    (ptx-block "  mul.f64 " o0 ", " a0 ", " b0 "; neg.f64 %t0, " o0 "; fma.rn.f64 " o1 ", " a0 ", " b0 ", %t0;|"
                  "  fma.rn.f64 " o1 ", " a0 ", " b1 ", " o1 "; fma.rn.f64 " o1 ", " a1 ", " b0 ", " o1 "; fma.rn.f64 " o1 ", " a1 ", " b1 ", " o1 ";|"
-                 "  add.f64 %t0, " o0 ", " o1 "; sub.f64 %t1, %t0, " o0 "; sub.f64 " o1 ", " o1 ", %t1; mov.f64 " o0 ", %t0;")))
+                 "  add.f64 %t0, " o0 ", " o1 "; sub.f64 %t1, %t0, " o0 "; sub.f64 " o1 ", " o1 ", %t1; mov.f64 " o0 ", %t0;"))
 
   ;; 106-bit double-double accumulate (%my_gain, %my_lo) += (%dg, %e0).
   (def- emit-dd-acc () -> str
-    (u/sblk (cat "  add.f64 %sl, %my_gain, %dg; sub.f64 %t0, %sl, %my_gain; sub.f64 %t1, %sl, %t0;|"
+    (ptx-block "  add.f64 %sl, %my_gain, %dg; sub.f64 %t0, %sl, %my_gain; sub.f64 %t1, %sl, %t0;|"
                  "  sub.f64 %t1, %my_gain, %t1; sub.f64 %t0, %dg, %t0; add.f64 %sr, %t1, %t0;|"
                  "  add.f64 %d0, %my_lo, %e0; sub.f64 %t0, %d0, %my_lo; sub.f64 %t1, %d0, %t0;|"
                  "  sub.f64 %t1, %my_lo, %t1; sub.f64 %t0, %e0, %t0; add.f64 %d1, %t1, %t0;|"
                  "  add.f64 %sr, %sr, %d0; add.f64 %t0, %sl, %sr; sub.f64 %t1, %t0, %sl; sub.f64 %sr, %sr, %t1; mov.f64 %sl, %t0;|"
-                 "  add.f64 %sr, %sr, %d1; add.f64 %my_gain, %sl, %sr; sub.f64 %t1, %my_gain, %sl; sub.f64 %my_lo, %sr, %t1;")))
+                 "  add.f64 %sr, %sr, %d1; add.f64 %my_gain, %sl, %sr; sub.f64 %t1, %my_gain, %sl; sub.f64 %my_lo, %sr, %t1;"))
 
   ;; Exact-s64 gain step shared by multi-warp and single-warp paths.
   ;; Precondition on raw s64 histogram inputs: all individual bins AND all inclusive left-child prefix sums,
@@ -300,7 +321,7 @@
   (def- emit-split-gain-blk ((pfx str) (next-lbl str)) -> str
     (let ((lbl-l2 (cat pfx "_L2")) (lbl-dd (cat pfx "_DDACC")))
       (string-join (list
-        (u/sblk (cat "  sub.s64 %gr64, %lg64, %g64; sub.s64 %hr64, %lh64, %h64;|"
+        (ptx-block "  sub.s64 %gr64, %lg64, %g64; sub.s64 %hr64, %lh64, %h64;|"
                      "  cvt.rn.f64.s64 %hv, %h64; mul.f64 %hv, %hv, %inv_sc;|"
                      "  cvt.rn.f64.s64 %hr, %hr64; mul.f64 %hr, %hr, %inv_sc;|"
                      "  setp.ge.f64 %p1, %hv, %minh; setp.ge.f64 %p2, %hr, %minh; and.pred %p1, %p1, %p2; @!%p1 bra " next-lbl ";|"
@@ -324,20 +345,20 @@
                      "  add.f64 %t0, %bs, %e0; sub.f64 %t1, %t0, %bs; sub.f64 %e0, %e0, %t1; mov.f64 %bs, %t0;|"
                      "  mul.f64 %gv, %bs, %bs; neg.f64 %t0, %gv; fma.rn.f64 %lg, %bs, %bs, %t0;|"
                      "  add.f64 %t0, %bs, %bs; fma.rn.f64 %lg, %t0, %e0, %lg; fma.rn.f64 %lg, %e0, %e0, %lg;|"
-                     "  add.f64 %t0, %gv, %lg; sub.f64 %t1, %t0, %gv; sub.f64 %lg, %lg, %t1; mov.f64 %gv, %t0;"))
+                     "  add.f64 %t0, %gv, %lg; sub.f64 %t1, %t0, %gv; sub.f64 %lg, %lg, %t1; mov.f64 %gv, %t0;")
         (emit-s64-to-dd "%h64" "%hl0" "%hl1")
         (emit-s64-to-dd "%hr64" "%hr0" "%hr1")
         (emit-s64-to-dd "%lh64" "%sl" "%sr")
         (emit-dd-mul "%hl0" "%hl1" "%hr0" "%hr1" "%d0" "%d1")
         (emit-dd-mul "%d0" "%d1" "%sl" "%sr" "%den" "%e1")
-        (u/sblk (cat "  div.rn.f64 %t0, %gv, %den; neg.f64 %t1, %t0;|"
+        (ptx-block "  div.rn.f64 %t0, %gv, %den; neg.f64 %t1, %t0;|"
                      "  fma.rn.f64 %sr, %t1, %den, %gv; fma.rn.f64 %sr, %t1, %e1, %sr; add.f64 %sr, %sr, %lg;|"
                      "  div.rn.f64 %sl, %sr, %den; add.f64 %d0, %t0, %sl; sub.f64 %t1, %d0, %t0; sub.f64 %d1, %sl, %t1;|"
                      "  mul.f64 %dg, %d0, %inv_sc; neg.f64 %t0, %dg; fma.rn.f64 %e0, %d0, %inv_sc, %t0; fma.rn.f64 %e0, %d1, %inv_sc, %e0;|"
                      "  add.f64 %t0, %dg, %e0; sub.f64 %t1, %t0, %dg; sub.f64 %e0, %e0, %t1; mov.f64 %dg, %t0;|"
-                     lbl-dd ":"))
+                     lbl-dd ":")
         (emit-dd-acc)
-        (u/sblk (cat "  bra " next-lbl ";|"
+        (ptx-block "  bra " next-lbl ";|"
                      lbl-l2 ":|"
                      "  cvt.rn.f64.s64 %gv, %g64; mul.f64 %gv, %gv, %inv_sc;|"
                      "  cvt.rn.f64.s64 %lg, %lg64; mul.f64 %lg, %lg, %inv_sc; cvt.rn.f64.s64 %lh, %lh64; mul.f64 %lh, %lh, %inv_sc;|"
@@ -350,13 +371,13 @@
                      "  @%p2 div.rn.f64 %sr, %gr, %den; @%p2 mul.f64 %sr, %gr, %sr;|"
                      "  add.f64 %dg, %sl, %sr; sub.f64 %dg, %dg, %bs;|"
                      "  setp.eq.f64 %p2, %l2, 0d0000000000000000; @%p2 mov.f64 %e0, 0d0000000000000000; @%p2 bra " lbl-dd ";|"
-                     "  add.f64 %my_gain, %my_gain, %dg;"))) "\n")))
+                     "  add.f64 %my_gain, %my_gain, %dg;")) "\n")))
 
   ;; 2. Exact-s64 Warp-Shuffle Split Finder (0 CTA barriers/leaf for B<=32, 2 barriers/leaf for B<=128).
   (def gbdt-split-fast-ptx-for ((arch str)) -> str
     (cat (ptx-hdr arch)
       (string-join (list
-        (u/sblk (cat ".visible .entry gbdt_find_best_split_fast(|  .param .u64 p_hist, .param .u64 p_hist_len,|"
+        (ptx-block ".visible .entry gbdt_find_best_split_fast(|  .param .u64 p_hist, .param .u64 p_hist_len,|"
                      "  .param .u64 p_cmask, .param .u64 p_cmask_len,|  .param .u64 p_bgain, .param .u64 p_bgain_len,|"
                      "  .param .u64 p_bbin, .param .u64 p_bbin_len,|  .param .u32 p_nf, .param .u32 p_nl, .param .u32 p_nb,|"
                      "  .param .u32 p_inv_scale_bits, .param .u32 p_l2_bits, .param .u32 p_minh_bits|)|.reqntid 128, 1, 1|{|"
@@ -368,9 +389,9 @@
                      "  .reg .u32 %isb, %l2b, %mhb, %glo, %ghi, %hlo, %hhi, %oglo, %oghi, %ohlo, %ohhi;|"
                      "  .reg .f32 %ft, %outg;|"
                      "  .reg .f64 %inv_sc, %l2, %minh, %my_gain, %my_lo, %gv, %hv, %og, %lg, %lh;|"
-                     "  .reg .f64 %gr, %hr, %den, %bs, %sl, %sr, %dg, %bestg, %e0, %e1, %t0, %t1, %d0, %d1, %hl0, %hl1, %hr0, %hr1;|  .reg .pred %p0, %p1, %p2, %p3, %p_w1;"))
+                     "  .reg .f64 %gr, %hr, %den, %bs, %sl, %sr, %dg, %bestg, %e0, %e1, %t0, %t1, %d0, %d1, %hl0, %hl1, %hr0, %hr1;|  .reg .pred %p0, %p1, %p2, %p3, %p_w1;")
         (u/guard-ntid-1d "%tidx" 128 "%p0")
-        (u/sblk (cat "  mov.u32 %tidx, %nctaid.y; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;|"
+        (ptx-block "  mov.u32 %tidx, %nctaid.y; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;|"
                      "  mov.u32 %tidx, %nctaid.z; setp.ne.u32 %p0, %tidx, 1; @%p0 trap;|"
                      "  ld.param.u64 %ph, [p_hist]; ld.param.u64 %phl, [p_hist_len];|"
                      "  ld.param.u64 %pcm, [p_cmask]; ld.param.u64 %pcml, [p_cmask_len];|"
@@ -404,9 +425,9 @@
                      "  mul.lo.u32 %j, %f, %nl; add.u32 %j, %j, %lf; mul.wide.u32 %off, %j, %nb;|"
                      "  cvt.u64.u32 %req, %tidx; add.u64 %off, %off, %req; shl.b64 %off, %off, 4; add.u64 %addr, %ph, %off;|"
                      "  ld.global.nc.s64 %g64, [%addr]; ld.global.nc.s64 %h64, [%addr+8];|"
-                     "FSF_MW_SCAN:"))
+                     "FSF_MW_SCAN:")
         (shfl-up-s64-warp)
-        (u/sblk (cat "  setp.eq.u32 %p1, %lane, 31; @!%p1 bra FSF_MW_B1;|"
+        (ptx-block "  setp.eq.u32 %p1, %lane, 31; @!%p1 bra FSF_MW_B1;|"
                      "  cvt.u64.u32 %off, %wid; shl.b64 %off, %off, 3;|"
                      "  add.u64 %addr, %sbg, %off; st.shared.s64 [%addr], %g64;|"
                      "  add.u64 %addr, %sbh, %off; st.shared.s64 [%addr], %h64;|"
@@ -420,9 +441,9 @@
                      "  setp.lt.u32 %p1, %j, %wid; @%p1 add.s64 %pg64, %pg64, %og64; @%p1 add.s64 %ph64, %ph64, %oh64;|"
                      "  add.u32 %j, %j, 1; bra FSF_MW_PRE;|"
                      "FSF_MW_GAIN:|  add.s64 %g64, %g64, %pg64; add.s64 %h64, %h64, %ph64;|"
-                     "  setp.lt.u32 %p1, %tidx, %nbm1; @!%p1 bra FSF_MW_NEXT;"))
+                     "  setp.lt.u32 %p1, %tidx, %nbm1; @!%p1 bra FSF_MW_NEXT;")
         (emit-split-gain-blk "FSF_MW" "FSF_MW_NEXT")
-        (u/sblk (cat "FSF_MW_NEXT:|  bar.sync 0; add.u32 %lf, %lf, 1; bra FSF_MW_LOOP;|"
+        (ptx-block "FSF_MW_NEXT:|  bar.sync 0; add.u32 %lf, %lf, 1; bra FSF_MW_LOOP;|"
                      "FSF_W1_LOOP:|  setp.ne.u32 %p0, %wid, 0; @%p0 bra FSF_RED;|"
                      "FSF_W1_IT:|  setp.ge.u32 %p0, %lf, %nl; @%p0 bra FSF_RED;|"
                      "  mov.s64 %g64, 0; mov.s64 %h64, 0;|"
@@ -430,20 +451,20 @@
                      "  mul.lo.u32 %j, %f, %nl; add.u32 %j, %j, %lf; mul.wide.u32 %off, %j, %nb;|"
                      "  cvt.u64.u32 %req, %lane; add.u64 %off, %off, %req; shl.b64 %off, %off, 4; add.u64 %addr, %ph, %off;|"
                      "  ld.global.nc.s64 %g64, [%addr]; ld.global.nc.s64 %h64, [%addr+8];|"
-                     "FSF_W1_SCAN:"))
+                     "FSF_W1_SCAN:")
         (shfl-up-s64-warp)
-        (u/sblk (cat "  mov.b64 {%glo, %ghi}, %g64; mov.b64 {%hlo, %hhi}, %h64;|"
+        (ptx-block "  mov.b64 {%glo, %ghi}, %g64; mov.b64 {%hlo, %hhi}, %h64;|"
                      "  shfl.sync.idx.b32 %oglo, %glo, %nbm1, 31, 0xffffffff; shfl.sync.idx.b32 %oghi, %ghi, %nbm1, 31, 0xffffffff;|"
                      "  shfl.sync.idx.b32 %ohlo, %hlo, %nbm1, 31, 0xffffffff; shfl.sync.idx.b32 %ohhi, %hhi, %nbm1, 31, 0xffffffff;|"
                      "  mov.b64 %lg64, {%oglo, %oghi}; mov.b64 %lh64, {%ohlo, %ohhi};|"
-                     "  setp.lt.u32 %p1, %lane, %nbm1; @!%p1 bra FSF_W1_NEXT;"))
+                     "  setp.lt.u32 %p1, %lane, %nbm1; @!%p1 bra FSF_W1_NEXT;")
         (emit-split-gain-blk "FSF_W1" "FSF_W1_NEXT")
-        (u/sblk (cat "FSF_W1_NEXT:|  add.u32 %lf, %lf, 1; bra FSF_W1_IT;|"
+        (ptx-block "FSF_W1_NEXT:|  add.u32 %lf, %lf, 1; bra FSF_W1_IT;|"
                      "FSF_RED:|  setp.lt.u32 %p1, %tidx, %nbm1; setp.eq.f64 %p2, %my_gain, %my_gain; and.pred %p1, %p1, %p2;|"
-                     "  selp.f64 %bestg, %my_gain, 0dBFF0000000000000, %p1; selp.u32 %bb, %tidx, 0, %p1;"))
+                     "  selp.f64 %bestg, %my_gain, 0dBFF0000000000000, %p1; selp.u32 %bb, %tidx, 0, %p1;")
         (string-join (append (bfly-argmax-step 16) (bfly-argmax-step 8)
                              (bfly-argmax-step 4) (bfly-argmax-step 2) (bfly-argmax-step 1)) "\n")
-        (u/sblk (cat "  setp.eq.u32 %p1, %lane, 0; @!%p1 bra FSF_R_B1;|"
+        (ptx-block "  setp.eq.u32 %p1, %lane, 0; @!%p1 bra FSF_R_B1;|"
                      "  cvt.u64.u32 %off, %wid; shl.b64 %off, %off, 3; add.u64 %addr, %srg, %off; st.shared.f64 [%addr], %bestg;|"
                      "  cvt.u64.u32 %off, %wid; shl.b64 %off, %off, 2; add.u64 %addr, %srb, %off; st.shared.u32 [%addr], %bb;|"
                      "FSF_R_B1:|  bar.sync 0; setp.ne.u32 %p0, %tidx, 0; @%p0 bra FSF_RET;|"
@@ -459,22 +480,22 @@
                      "  add.u64 %addr, %pbb, %off; st.global.u32 [%addr], %bb; bra FSF_RET;|"
                      "FSF_SKIP:|  setp.ne.u32 %p0, %tidx, 0; @%p0 bra FSF_RET;|"
                      "  cvt.u64.u32 %off, %f; shl.b64 %off, %off, 2; add.u64 %addr, %pbg, %off; st.global.f32 [%addr], 0fC0000000;|"
-                     "  add.u64 %addr, %pbb, %off; st.global.u32 [%addr], 0;|FSF_RET:|  ret;|}"))) "\n")))
+                     "  add.u64 %addr, %pbb, %off; st.global.u32 [%addr], 0;|FSF_RET:|  ret;|}")) "\n")))
 
   ;; 3. Vectorized 128-bit Leaf Advance (1 v4.u32 load + 4 bit shifts + 1 v4.u32 store).
   (def gbdt-adv-fast-ptx-for ((arch str)) -> str
     (cat (ptx-hdr arch)
       (string-join (list
-        (u/sblk (cat ".visible .entry gbdt_advance_leaf_dev_fast(|  .param .u64 p_qmat, .param .u64 p_qmat_len,|"
+        (ptx-block ".visible .entry gbdt_advance_leaf_dev_fast(|  .param .u64 p_qmat, .param .u64 p_qmat_len,|"
                      "  .param .u64 p_lf, .param .u64 p_lf_len,|  .param .u64 p_of, .param .u64 p_of_len,|"
                      "  .param .u64 p_ob, .param .u64 p_ob_len,|  .param .u32 p_n, .param .u32 p_nw, .param .u32 p_nf,|"
                      "  .param .u32 p_lvl, .param .u32 p_depth|)|.reqntid 256, 1, 1|{|"
                      "  .reg .u64 %pq, %pql, %plf, %plfl, %pof, %pofl, %pob, %pobl, %req, %off, %addr;|"
                      "  .reg .u32 %n, %nw, %nf, %lvl, %dep, %bf, %bb, %w, %tidx, %word, %k, %r, %r0, %r3, %lf, %l0, %l1, %l2, %l3, %bin, %bit;|"
-                     "  .reg .pred %p0, %p1;"))
+                     "  .reg .pred %p0, %p1;")
         (u/guard-ntid-1d "%tidx" 256 "%p0")
         (u/guard-grid-1d "%tidx" 16777215 "%p0")
-        (u/sblk (cat "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];|"
+        (ptx-block "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];|"
                      "  ld.param.u64 %plf, [p_lf]; ld.param.u64 %plfl, [p_lf_len];|"
                      "  ld.param.u64 %pof, [p_of]; ld.param.u64 %pofl, [p_of_len];|"
                      "  ld.param.u64 %pob, [p_ob]; ld.param.u64 %pobl, [p_ob_len];|"
@@ -506,7 +527,7 @@
                      "  and.b32 %bin, %word, 255; setp.gt.u32 %p1, %bin, %bb; selp.u32 %bit, 1, 0, %p1;|"
                      "  cvt.u64.u32 %off, %r; shl.b64 %off, %off, 2; add.u64 %addr, %plf, %off;|"
                      "  ld.global.u32 %lf, [%addr]; shl.b32 %lf, %lf, 1; or.b32 %lf, %lf, %bit; st.global.u32 [%addr], %lf;|"
-                     "  shr.u32 %word, %word, 8; add.u32 %k, %k, 1; bra AF_SL;|AF_RET:|  ret;|}"))) "\n")))
+                     "  shr.u32 %word, %word, 8; add.u32 %k, %k, 1; bra AF_SL;|AF_RET:|  ret;|}")) "\n")))
 
   ;; 4. SMEM-Cached 4-Rows-Per-Thread Branchless Inference (48 KiB on sm_90a, 32 KiB on sm_80).
   (def gbdt-infer-fast-ptx-for ((arch str)) -> str
@@ -515,7 +536,7 @@
            (sw-s (str sw)))
       (cat hdr
         (string-join (list
-          (u/sblk (cat ".visible .entry gbdt_oblivious_infer_u8_fast(|  .param .u64 p_qmat, .param .u64 p_qmat_len,|"
+          (ptx-block ".visible .entry gbdt_oblivious_infer_u8_fast(|  .param .u64 p_qmat, .param .u64 p_qmat_len,|"
                        "  .param .u64 p_tf, .param .u64 p_tf_len,|  .param .u64 p_tb, .param .u64 p_tb_len,|"
                        "  .param .u64 p_tl, .param .u64 p_tl_len,|  .param .u64 p_out, .param .u64 p_out_len,|"
                        "  .param .u32 p_n, .param .u32 p_nw, .param .u32 p_nf,|"
@@ -524,10 +545,10 @@
                        "  .reg .u64 %pq, %pql, %ptf, %ptfl, %ptb, %ptbl, %ptl, %ptll, %po, %pol, %req, %off, %addr, %sb, %stf, %stb, %stl;|"
                        "  .reg .u32 %n, %nw, %nf, %nt, %dep, %nl, %bb, %tidx, %w, %r0, %r3, %wpt, %tc, %t0, %cnt, %ti, %d, %s, %tot;|"
                        "  .reg .u32 %i0, %i1, %i2, %i3, %feat, %thr, %word, %bin, %bit, %v;|"
-                       "  .reg .f32 %a0, %a1, %a2, %a3, %lv;|  .reg .pred %p0, %p1, %p_w;"))
+                       "  .reg .f32 %a0, %a1, %a2, %a3, %lv;|  .reg .pred %p0, %p1, %p_w;")
           (u/guard-ntid-1d "%tidx" 256 "%p0")
           (u/guard-grid-1d "%tidx" 16777215 "%p0")
-          (u/sblk (cat "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];|"
+          (ptx-block "  ld.param.u64 %pq, [p_qmat]; ld.param.u64 %pql, [p_qmat_len];|"
                        "  ld.param.u64 %ptf, [p_tf]; ld.param.u64 %ptfl, [p_tf_len];|"
                        "  ld.param.u64 %ptb, [p_tb]; ld.param.u64 %ptbl, [p_tb_len];|"
                        "  ld.param.u64 %ptl, [p_tl]; ld.param.u64 %ptll, [p_tl_len];|"
@@ -613,7 +634,7 @@
                        "  add.u32 %r0, %r0, 1; setp.lt.u32 %p0, %r0, %n; @%p0 st.global.f32 [%addr+4], %a1;|"
                        "  add.u32 %r0, %r0, 1; setp.lt.u32 %p0, %r0, %n; @%p0 st.global.f32 [%addr+8], %a2;|"
                        "  add.u32 %r0, %r0, 1; setp.lt.u32 %p0, %r0, %n; @%p0 st.global.f32 [%addr+12], %a3;|"
-                       "IF_RET:|  ret;|}"))) "\n"))))
+                       "IF_RET:|  ret;|}")) "\n"))))
 
   ;; Returns all fast GBDT kernel specs (combining base utility kernels with fast sm_90a/sm_80 kernels) for arch.
   (def gbdt-fast-all-kernels-for ((arch str)) -> (list cg/GbdtKSpec)

@@ -629,15 +629,13 @@
                         "|L_KVNM:|add.u32 %r_st, %r_st, 1|setp.eq.u32 %p0, %r_st, 3|@%p0 mov.u32 %r_st, 0|add.s32 %r_t, %r_t, 1|bra L_KVM_LP"))
             (emit-mla192-epilogue))))
 
-  (def- join-nl-go ((xs (list str)) (sb any)) -> str
-    (if (null xs) (strbuf-to-str sb)
-      (join-nl-go (cdr xs) (strbuf-push-str! (strbuf-push-str! sb (car xs)) "\n"))))
-
+  ;; Join the emitted lines, including the final newline required by the module.
   (def p1b-fa3-sm90a-ptx-str () -> str
-    (join-nl-go
-      (pu/cat-lines
-        (list (list ".version 8.5" ".target sm_90a" ".address_size 64" "" ".extern .shared .align 1024 .b8 smem_p1b_fa3[];" "")
-              (emit-fa3-d128-causal)
-              (emit-fa3-d64-sink)
-              (emit-mla-prefill-192-128)))
-      (strbuf-new 65536))))
+    (cat (string-join
+           (pu/cat-lines
+             (list (list ".version 8.5" ".target sm_90a" ".address_size 64" "" ".extern .shared .align 1024 .b8 smem_p1b_fa3[];" "")
+                   (emit-fa3-d128-causal)
+                   (emit-fa3-d64-sink)
+                   (emit-mla-prefill-192-128)))
+           "\n")
+         "\n")))
