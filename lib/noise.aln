@@ -13,6 +13,7 @@
 
 (module noise
   (import result :as res)
+  (import secret_slots :as ssl)
   (import crypto :as c)
   (import argon2 :as a2)
   (export noise-max-message-len noise-max-transport-plaintext noise-max-prologue-len
@@ -664,7 +665,8 @@
   (def- inc-nonce-pair ((hi i64) (lo i64)) -> (pair i64 i64)
     (if (fx= lo (u32-max)) (cons (fx+ hi 1) 0) (cons hi (fx+ lo 1))))
 
-  ;; Move a completed TransportState's send and recv keys into non-moving wipeable SecretSlots.
+  ;; Move a completed TransportState's send and recv keys into non-moving wipeable SecretSlots, both or
+  ;; neither: raises when the process has no SecretSlot left.
   (def noise-transport-into-slots ((ts TransportState)) -> (res/Result NoiseSlotTransport str)
     (let* ((scs (transportstate-send-cs ts)) (rcs (transportstate-recv-cs ts))
            (sk (cipherstate-key scs)) (rk (cipherstate-key rcs))
@@ -678,11 +680,12 @@
              (not (nonce-halves-valid? (cipherstate-n-hi rcs) (cipherstate-n-lo rcs))))
          (res/Err "noise: transport nonce half out of u32 range"))
         (t
-         (res/Ok (make-noiseslottransport
-                   (secret-slot-from-bytes sk) (cipherstate-n-hi scs) (cipherstate-n-lo scs)
-                   (secret-slot-from-bytes rk) (cipherstate-n-hi rcs) (cipherstate-n-lo rcs)
-                   (transportstate-handshake-hash ts) (transportstate-remote-static ts)
-                   (transportstate-initiator ts) nil salg))))))
+         (ssl/fresh-slots ((send (secret-slot-from-bytes sk)) (recv (secret-slot-from-bytes rk)))
+           (res/Ok (make-noiseslottransport
+                     send (cipherstate-n-hi scs) (cipherstate-n-lo scs)
+                     recv (cipherstate-n-hi rcs) (cipherstate-n-lo rcs)
+                     (transportstate-handshake-hash ts) (transportstate-remote-static ts)
+                     (transportstate-initiator ts) nil salg)))))))
 
   ;; True iff both SecretSlot traffic keys remain live (not wiped/closed).
   (def noise-slot-live? ((ts NoiseSlotTransport)) -> bool
