@@ -31,12 +31,15 @@
           def-kind-p
           prefix-toks
           reserved-words
+          prelude-p
           ident-tok-p
           open-tok-p
           close-tok-p
           let-tok-p
           split-at
-          take-group)
+          take-group
+          literal-ref-toks
+          interp-hole-toks)
 
   ;; ---- Characters ----
 
@@ -117,33 +120,71 @@
       (alnum-end txt (fx+ i 1) n)
       i))
 
-  ;; End of a run of digits and `_`.
-  (def- digits-end ((txt str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (digit-p (byte txt i)) (fx= (byte txt i) 95)))
-      (digits-end txt (fx+ i 1) n)
+  ;; True iff c is a digit of base b (2, 8, 10 or 16).
+  (def- base-digit-p ((c i64) (b i64)) -> bool
+    (or (and (fx>= c 48) (fx< c (fx+ 48 (if (fx< b 10) b 10))))
+        (and (fx= b 16) (or (in-range c 97 102) (in-range c 65 70)))))
+
+  ;; End of a run of base-b digits and `_`.
+  (def- run-end ((txt str) (i i64) (n i64) (b i64)) -> i64
+    (if (and (fx< i n) (or (base-digit-p (byte txt i) b) (fx= (byte txt i) 95)))
+      (run-end txt (fx+ i 1) n b)
       i))
 
-  ;; End of a hex digit or `_` run.
-  (def- hex-end ((txt str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n)
-             (let ((c (byte txt i)))
-               (or (digit-p c) (in-range c 97 102) (in-range c 65 70) (fx= c 95))))
-      (hex-end txt (fx+ i 1) n)
-      i))
+  ;; End of a run of decimal digits and `_`.
+  (def- digits-end ((txt str) (i i64) (n i64)) -> i64 (run-end txt i n 10))
 
-  ;; End of the numeral at i. After `.` Lean reads a plain field index.
+  ;; True iff the numeral starting at i has a non-decimal base prefix (`0x`/`0X`/`0b`/`0B`/`0o`/`0O`).
+  (def- based-num-p ((txt str) (i i64) (n i64)) -> bool
+    (and (fx= (byte txt i) 48) (fx< (fx+ i 1) n)
+         (let ((c1 (byte txt (fx+ i 1))))
+           (or (fx= c1 120) (fx= c1 88) (fx= c1 98) (fx= c1 66) (fx= c1 111) (fx= c1 79)))))
+
+  ;; True iff txt at e begins `.` followed by a scientific exponent (`e`/`E`, optional `+`/`-`, then a digit), as in `1.e5`.
+  (def- dot-sci-p ((txt str) (e i64) (n i64)) -> bool
+    (and (fx< (fx+ e 2) n) (fx= (byte txt e) 46)
+         (let ((c1 (byte txt (fx+ e 1))))
+           (and (or (fx= c1 101) (fx= c1 69))
+                (let ((c2 (byte txt (fx+ e 2))))
+                  (if (or (fx= c2 43) (fx= c2 45))
+                    (and (fx< (fx+ e 3) n) (digit-p (byte txt (fx+ e 3))))
+                    (digit-p c2)))))))
+
+  ;; True iff a decimal numeral txt[i..e) stops before `.e` or `.E`. Its exponent has no digit then, which Lean refuses. After
+  ;; a fraction, as in `1.0.e5`, the same text is a field.
+  (def- no-exp-digit-p ((txt str) (i i64) (e i64) (n i64)) -> bool
+    (and (fx< (fx+ e 1) n) (fx= (byte txt e) 46) (or (fx= (byte txt (fx+ e 1)) 101) (fx= (byte txt (fx+ e 1)) 69))
+         (fx= e (digits-end txt i n))))
+
+  ;; True iff the based numeral txt[i..e) is one that Lean splits or refuses: no digit, a trailing `_`, or a digit of a
+  ;; larger base right after it, as in `0b12`, where Lean stops after `0b1` and reads `2` as a numeral of its own.
+  (def- bad-based-p ((txt str) (i i64) (e i64) (n i64)) -> bool
+    (or (fx<= e (fx+ i 2)) (fx= (byte txt (fx- e 1)) 95) (and (fx< e n) (digit-p (byte txt e)))))
+
+  ;; True iff decimal numeral txt[i..e) holds a `_` run that starts or ends beside a non-digit. Lean's
+  ;; `decimalNumberFn` takes a separator only between digits, so an exponent ends in a digit: `1.e5_0`
+  ;; and `1__0` pass, while `1.e5_`, `1.0e5_` and `1_.e5` do not.
+  (def- bad-sep-p ((txt str) (i i64) (e i64)) -> bool
+    (and (fx< i e)
+         (or (and (fx= (byte txt i) 95)
+                  (let ((b (byte txt (fx- i 1))) (a (if (fx< (fx+ i 1) e) (byte txt (fx+ i 1)) 0)))
+                    (not (and (or (digit-p b) (fx= b 95)) (or (digit-p a) (fx= a 95))))))
+             (bad-sep-p txt (fx+ i 1) e))))
+
+  ;; End of the numeral at i. After a single `.` Lean reads a plain field index. Each base takes only its own digits, and the
+  ;; exponent of a decimal may follow a bare dot.
   (def- number-end ((txt str) (i i64) (n i64)) -> i64
     (let ((c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
       (cond
-        ((and (fx= (byte txt i) 48) (or (fx= c1 120) (fx= c1 88))) (hex-end txt (fx+ i 2) n))
-        ((and (fx= (byte txt i) 48) (or (fx= c1 98) (fx= c1 66) (fx= c1 111) (fx= c1 79)))
-         (digits-end txt (fx+ i 2) n))
-        ((and (fx> i 0) (fx= (byte txt (fx- i 1)) 46)) (digits-end txt i n))
+        ((field-word-p txt i) (digits-end txt i n))
+        ((based-num-p txt i n)
+         (run-end txt (fx+ i 2) n (cond ((or (fx= c1 98) (fx= c1 66)) 2) ((or (fx= c1 111) (fx= c1 79)) 8) (t 16))))
         (t
          (let* ((e0 (digits-end txt i n))
-                (e1 (if (and (fx< (fx+ e0 1) n) (fx= (byte txt e0) 46) (digit-p (byte txt (fx+ e0 1))))
-                      (digits-end txt (fx+ e0 1) n)
-                      e0))
+                (e1 (cond
+                      ((and (fx< (fx+ e0 1) n) (fx= (byte txt e0) 46) (digit-p (byte txt (fx+ e0 1)))) (digits-end txt (fx+ e0 1) n))
+                      ((dot-sci-p txt e0 n) (fx+ e0 1))
+                      (t e0)))
                 (ex (and (fx< (fx+ e1 1) n) (or (fx= (byte txt e1) 101) (fx= (byte txt e1) 69))))
                 (sg (if (and ex (fx< (fx+ e1 2) n)
                              (or (fx= (byte txt (fx+ e1 1)) 45) (fx= (byte txt (fx+ e1 1)) 43)))
@@ -183,10 +224,6 @@
       ((fx= (byte txt i) 34) i)
       (t (str-close txt (fx+ i 1) n))))
 
-  ;; Index of the first byte at or after i that is not blank, or e.
-  (def- hole-start ((txt str) (i i64) (e i64)) -> i64
-    (if (and (fx< i e) (ws-p (byte txt i))) (hole-start txt (fx+ i 1) e) i))
-
   ;; True iff the byte at i can hide a brace or the closing quote from a brace count: a quote, an operator backslash, a
   ;; comment opener or a guillemet.
   (def- hole-hazard-p ((txt str) (i i64) (e i64)) -> bool
@@ -195,18 +232,16 @@
           (and (or (fx= c 45) (fx= c 47)) (fx= c1 45))
           (and (fx= c 194) (or (fx= c1 171) (fx= c1 187))))))
 
-  ;; Net brace depth of txt[i..e): 0 balanced, -1 never opened, -2 unbalanced or with a hazard inside a hole, so an
-  ;; interpolated reading could end somewhere else. A hole cannot start with a backslash, so `{\"` marks plain text and
-  ;; ends the check: Lean rejects that string if it is interpolated.
+  ;; Net brace depth of interpolated string body txt[i..e): 0 balanced with at least one hole, -1 no hole, -2 unbalanced
+  ;; or with a hazard inside a hole (including any `{\...`), so an interpolated reading could end somewhere else. Lean reads
+  ;; a `}` outside every hole as text.
   (def- brace-balance ((txt str) (i i64) (e i64) (d i64) (seen bool)) -> i64
     (cond
       ((fx>= i e) (cond ((not (fx= d 0)) -2) (seen 0) (t -1)))
       ((and (fx> d 0) (hole-hazard-p txt i e)) -2)
       ((fx= (byte txt i) 92) (brace-balance txt (fx+ i 2) e d seen))
-      ((fx= (byte txt i) 123)
-       (let ((h (hole-start txt (fx+ i 1) e)))
-         (if (and (fx= d 0) (fx< h e) (fx= (byte txt h) 92)) -1 (brace-balance txt (fx+ i 1) e (fx+ d 1) t))))
-      ((fx= (byte txt i) 125) (if (fx= d 0) -2 (brace-balance txt (fx+ i 1) e (fx- d 1) seen)))
+      ((fx= (byte txt i) 123) (brace-balance txt (fx+ i 1) e (fx+ d 1) t))
+      ((fx= (byte txt i) 125) (brace-balance txt (fx+ i 1) e (if (fx> d 0) (fx- d 1) 0) seen))
       (t (brace-balance txt (fx+ i 1) e d seen))))
 
   ;; End of a valid char literal opened at i, or -1 when the quote opens none.
@@ -256,8 +291,86 @@
     (and (fx> i 0)
          (let ((c (byte txt (fx- i 1)))) (or (fx= c 40) (fx= c 91) (fx= c 123) (fx= c 44)))))
 
+  ;; Commands that add their string literals as tokens to Lean's token table. All but `syntax` end their
+  ;; header at `=>`; `syntax` itself stays refused by `unreal-p`, and its scan ends at the next command.
+  (def- atom-commands () -> (list str)
+    '("macro" "notation" "infix" "infixl" "infixr" "prefix" "postfix" "syntax"))
+
+  ;; True iff the literal body txt[i..e) is a token that leaves this scanner's reading of later text alone: one word that is no
+  ;; command keyword, or symbols only. A quote, `.`, `#`, bracket, backtick, digit or letter next to a symbol could swallow
+  ;; or fake a literal, a field name, a command or a nesting level. A colon or pipe can fake a statement
+  ;; delimiter, even across adjacent tokens, as can an identifier such as `where`. Only `\\` may escape.
+  (def- safe-atom-p ((txt str) (i i64) (e i64) (res (map str bool))) -> bool
+    (let* ((a (s/trim (sub txt i e))) (n (len a)))
+      (cond
+        ((fx= n 0) t)
+        ((id-first-p a 0 n)
+         (and (fx= (ident-end a 0 n) n) (not (has res a)) (not (member a '("where" "termination_by" "decreasing_by")))))
+        ((or (s/contains a ":") (s/contains a "|")) nil)
+        (t (symbols-only-p a 0 n)))))
+
+  ;; True iff a[i..n) has no character that `safe-atom-p` refuses in a symbol.
+  (def- symbols-only-p ((a str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((c (byte a i)))
+          (cond
+            ((fx= c 92) (and (fx< (fx+ i 1) n) (fx= (byte a (fx+ i 1)) 92) (symbols-only-p a (fx+ i 2) n)))
+            ((or (id-rest-p a i n) (fx= c 34) (fx= c 35) (fx= c 46) (fx= c 96) (not (fx= (bracket-dir a i n c) 0)))
+             (and (or (fx= c 33) (fx= c 63)) (symbols-only-p a (fx+ i 1) n)))
+            (t (symbols-only-p a (fx+ i (cp-len a i n)) n))))))
+
+  ;; True iff every string literal in one atom-command header is a `safe-atom-p`. i is just past the keyword.
+  ;; A header that must end at `=>` (arrow) fails closed at the end of the file, at a non-dotted command
+  ;; keyword at bracket depth 0, or at a bare `#` at depth 0, so an incomplete `notation` can borrow
+  ;; neither the `=>` of a following `#check fun x => x` nor a `#` command glued to its last token. No
+  ;; valid header holds a bare depth-0 `#` at all (its atoms are strings, and `0#8` can stand only inside
+  ;; an option group), which is why this needs no whitespace test. A reserved word inside the header,
+  ;; such as a stray `local`, can never end the walk before a later unsafe atom either. The depth never
+  ;; drops below 0, comments and character literals are read the way `lex` reads them, and raw or
+  ;; unclosed text fails. A second atom command anywhere in the header also fails, which is what keeps
+  ;; the lookahead linear over a file: a walk that
+  ;; succeeds holds no other atom keyword and ends at its own `=>`, so the next walk starts past it, and a
+  ;; walk that fails ends the whole lex. Repeated malformed commands therefore cost O(N), not O(N^2).
+  (def- safe-atoms-p ((txt str) (i i64) (n i64) (d i64) (gap bool) (arrow bool) (res (map str bool))) -> bool
+    (let* ((c (if (fx< i n) (byte txt i) 0)) (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+      (cond
+        ((fx>= i n) (not arrow))
+        ((ws-p c) (safe-atoms-p txt (fx+ i 1) n d t arrow res))
+        ((and (or (fx= c 45) (fx= c 47)) (fx= c1 45))
+         (and gap
+              (if (fx= c 45)
+                (let ((h (bytes-find-byte txt i 10))) (if (fx< h 0) (not arrow) (safe-atoms-p txt h n d t arrow res)))
+                (let ((e (block-close txt (block-body txt i n) n 1))) (and (fx>= e 0) (safe-atoms-p txt e n d t arrow res))))))
+        ((fx= c 34)
+         (let ((q (str-close txt (fx+ i 1) n)))
+           (and (fx>= q 0) (safe-atom-p txt (fx+ i 1) q res) (safe-atoms-p txt (fx+ q 1) n d t arrow res))))
+        ((fx= c 39)
+         (let ((e (char-close txt i n)))
+           (and (fx>= e 0) (or gap (after-open-p txt i)) (safe-atoms-p txt e n d t arrow res))))
+        ((and (fx= c 35) (fx= d 0)) (not arrow))
+        ((and (fx= c 61) (fx= c1 62) (fx= d 0)) t)
+        ((id-first-p txt i n)
+         (let* ((e (ident-end txt i n)) (h (hashes-end txt e n)) (w (sub txt i e)) (field (field-word-p txt i)))
+           (cond
+             ((and (fx< h n) (fx= (byte txt h) 34)) nil)
+             ((and (not field) (not (null (member w (atom-commands))))) nil)
+             ((and (fx= d 0) (not field) (has res w)) (not arrow))
+             (t (safe-atoms-p txt e n d nil arrow res)))))
+        (t (let ((d2 (fx+ d (bracket-dir txt i n c))))
+             (safe-atoms-p txt (fx+ i (cp-len txt i n)) n (if (fx< d2 0) 0 d2) nil arrow res))))))
+
+  ;; True iff the identifier w that ends at e changes how the text behind it can be read: a string glued to a word that is no
+  ;; interpolation prefix, as in `q"`, which a macro can make one token, a command that adds an unsafe
+  ;; token, or `binder_predicate` and `declare_simp_like_tactic`. Those two teach Lean a new binder or
+  ;; tactic from a grammar this scanner does not read, and no tracked file needs either, so `strip`
+  ;; refuses them outright instead of guessing where their headers end.
+  (def- bad-word-p ((txt str) (e i64) (n i64) (w str) (dotted bool) (proj bool) (res (map str bool))) -> bool
+    (or (and (fx< e n) (fx= (byte txt e) 34) (or dotted (not (interp-prefix-p w))))
+        (and (not proj) (not (null (member w '("binder_predicate" "declare_simp_like_tactic")))))
+        (and (not dotted) (not (null (member w (atom-commands)))) (not (safe-atoms-p txt e n 0 nil (not (equal w "syntax")) res)))))
+
   ;; Lex an identifier or raw string at i.
-  (def- lex-word ((txt str) (i i64) (n i64) (p i64) (gap bool) (acc (list str))) -> (? str)
+  (def- lex-word ((txt str) (i i64) (n i64) (p i64) (gap bool) (bd i64) (fs (list i64)) (tr i64) (res (map str bool)) (acc (list str))) -> (? str)
     (let ((h (if (fx= (byte txt i) 114) (hashes-end txt (fx+ i 1) n) n)))
       (if (and (fx< h n) (fx= (byte txt h) 34))
         (let* ((close-tok (cat "\"" (sub txt (fx+ i 1) h)))
@@ -265,64 +378,328 @@
           (if (or (fx< q 0) (not (or gap (after-open-p txt i))))
             nil
             (let ((e (fx+ q (len close-tok))))
-              (lex txt e n e t (push-lit txt (fx+ h 1) q (raw-kind (sub txt (fx+ h 1) q)) nil (cons (sub txt p i) acc))))))
-        (lex txt (ident-end txt i n) n p nil acc))))
+              (lex txt e n e t nil bd (next-fs-lit nil bd fs) 0 res (push-lit txt (fx+ h 1) q (raw-kind (sub txt (fx+ h 1) q)) nil (cons (sub txt p i) acc))))))
+        (let* ((e (ident-end txt i n))
+               (w (sub txt i e))
+               (dotted (field-word-p txt i)) (proj (proj-word-p txt i)))
+          (if (bad-word-p txt e n w dotted proj res)
+            nil
+            (lex txt e n p nil
+              (next-interp-word w proj) bd (next-fs-word w dotted proj (glued-p txt i gap) bd fs res) (next-tr-word txt e n w proj tr)
+              res acc))))))
 
-  ;; Lex the string literal opened at i. Unbalanced braces mean an interpolation hole could hold the closing quote.
-  (def- lex-string ((txt str) (i i64) (n i64) (p i64) (acc (list str))) -> (? str)
-    (let* ((q (str-close txt (fx+ i 1) n))
-           (b (if (fx< q 0) -2 (brace-balance txt (fx+ i 1) q 0 nil))))
-      (if (fx= b -2)
+  ;; Lex the string literal opened at i. For interpolated strings, unbalanced braces or hole hazards fail closed;
+  ;; plain strings are inert text.
+  (def- lex-string ((txt str) (i i64) (n i64) (p i64) (interp bool) (bd i64) (fs (list i64)) (res (map str bool)) (acc (list str))) -> (? str)
+    (let ((q (str-close txt (fx+ i 1) n)))
+      (if (fx< q 0)
         nil
-        (lex txt (fx+ q 1) n (fx+ q 1) t
-          (push-lit txt (fx+ i 1) q "" (fx= b 0) (cons (sub txt p i) acc))))))
+        (let* ((is-interp (or interp (fs-message-p bd fs)))
+               (b (if is-interp (brace-balance txt (fx+ i 1) q 0 nil) -1)))
+          (if (fx= b -2)
+            nil
+            (lex txt (fx+ q 1) n (fx+ q 1) t nil bd (next-fs-lit nil bd fs) 0 res
+              (push-lit txt (fx+ i 1) q "" (fx= b 0) (cons (sub txt p i) acc))))))))
 
   ;; Lex a quote at i: a char literal at a token start, a token byte elsewhere, and a rejection when both readings fit.
-  (def- lex-quote ((txt str) (i i64) (n i64) (p i64) (gap bool) (acc (list str))) -> (? str)
+  (def- lex-quote ((txt str) (i i64) (n i64) (p i64) (gap bool) (bd i64) (fs (list i64)) (res (map str bool)) (acc (list str))) -> (? str)
     (let ((e (char-close txt i n)))
       (cond
-        ((fx< e 0) (lex txt (fx+ i 1) n p nil acc))
+        ((fx< e 0) (lex txt (fx+ i 1) n p nil nil bd (next-fs-punct txt i n 39 gap bd bd fs) 0 res acc))
         ((or gap (after-open-p txt i))
-         (lex txt e n e t (push-lit txt (fx+ i 1) (fx- e 1) "char:" nil (cons (sub txt p i) acc))))
+         (lex txt e n e t nil bd (next-fs-lit nil bd fs) 0 res (push-lit txt (fx+ i 1) (fx- e 1) "char:" nil (cons (sub txt p i) acc))))
         (t nil))))
 
-  ;; Main lexer loop. p marks the start of the pending verbatim slice; gap is Lean's `whitespace` state. Returns nil on
-  ;; any unclosed or ambiguous construct.
-  (def- lex ((txt str) (i i64) (n i64) (p i64) (gap bool) (acc (list str))) -> (? str)
-    (if (fx>= i n)
-      (bytes-concat (reverse (cons (sub txt p n) acc)))
-      (let ((c (byte txt i))
+  ;; Main lexer loop. p marks the start of the pending verbatim slice; gap is Lean's `whitespace` state; interp/bd/fs/tr
+  ;; track Lean 4.36 interpolation-prefix context (shared with `scan-interp`). Returns nil on any unclosed or ambiguous
+  ;; construct, such as a `throwErrorAt` whose reference term may end somewhere else.
+  (def- lex ((txt str) (i i64) (n i64) (p i64) (gap bool) (interp bool) (bd i64) (fs (list i64)) (tr i64) (res (map str bool)) (acc (list str))) -> (? str)
+    (cond
+      ((and (pairp fs) (fx< (car fs) 0)) nil)
+      ((fx>= i n) (bytes-concat (reverse (cons (sub txt p n) acc))))
+      (t (let ((c (byte txt i))
             (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
         (cond
-          ((ws-p c) (lex txt (fx+ i 1) n p t acc))
+          ((ws-p c) (lex txt (fx+ i 1) n p t interp bd fs tr res acc))
           ((and (or (fx= c 45) (fx= c 47)) (fx= c1 45))
            (cond
              ((not gap) nil)
              ((fx= c 45)
               (let* ((h (bytes-find-byte txt i 10)) (e (if (fx< h 0) n h)))
-                (lex txt e n e t (cons (sub txt p i) acc))))
+                (lex txt e n e t interp bd fs tr res (cons (sub txt p i) acc))))
              (t
               (let ((e (block-close txt (block-body txt i n) n 1)))
                 (if (fx< e 0)
                   nil
-                  (lex txt e n e t (push-blank txt i e (cons (sub txt p i) acc))))))))
-          ((fx= c 34) (lex-string txt i n p acc))
-          ((fx= c 39) (lex-quote txt i n p gap acc))
+                  (lex txt e n e t interp bd fs tr res (push-blank txt i e (cons (sub txt p i) acc))))))))
+          ((fx= c 34) (lex-string txt i n p interp bd fs res acc))
+          ((fx= c 39) (lex-quote txt i n p gap bd fs res acc))
           ((and (fx= c 96) (id-first-p txt (fx+ i 1) n))
            (let ((e (ident-end txt (fx+ i 1) n)))
-             (lex txt e n e nil (push-lit txt (fx+ i 1) e "name:" nil (cons (sub txt p i) acc)))))
+             (lex txt e n e nil nil bd (next-fs-lit nil bd fs) 0 res (push-lit txt (fx+ i 1) e "name:" nil (cons (sub txt p i) acc)))))
           ((digit-p c)
            (let ((e (number-end txt i n)))
-             (if (or (id-first-p txt e n) (fx<= e i)) nil (lex txt e n p nil acc))))
-          ((id-first-p txt i n) (lex-word txt i n p gap acc))
+             (if (or (id-first-p txt e n) (fx<= e i)
+                     (and (not (field-word-p txt i))
+                          (if (based-num-p txt i n) (bad-based-p txt i e n) (or (bad-sep-p txt i e) (no-exp-digit-p txt i e n)))))
+               nil
+               (lex txt e n p nil nil bd (next-fs-lit (field-word-p txt i) bd fs) 0 res acc))))
+          ((id-first-p txt i n) (lex-word txt i n p gap bd fs tr res acc))
           ((and (fx= c 194) (or (fx= c1 171) (fx= c1 187))) nil)
-          (t (lex txt (fx+ i (cp-len txt i n)) n p nil acc))))))
+          (t
+           (let ((bd2 (next-bd-punct txt i n c bd)))
+             (lex txt (fx+ i (cp-len txt i n)) n p nil
+               (and (fx= c 93) (fx= tr 3)) bd2 (next-fs-punct txt i n c gap bd bd2 fs) (if (and (fx= c 91) (fx= tr 1)) 2 0) res acc))))))))
 
   ;; Strip comments and literals from Lean source. Returns nil when Lean's reading is unclosed or ambiguous, or when the
   ;; text can show declarations that Lean never adds.
   (def strip ((raw str)) -> (? str)
-    (let ((c (lex raw 0 (len raw) 0 t nil)))
-      (if (or (null c) (unreal-p c 0 (len c) 0 (extension-kinds) "")) nil c)))
+    (let ((c (lex raw 0 (len raw) 0 t nil 0 nil 0 (reserved-words) nil)))
+      (if (or (null c) (meta-hole-p raw) (unreal-p raw c 0 (len c) 0 (extension-kinds) (extension-attrs) "" -1 nil nil)) nil c)))
+
+  ;; Collect top-level `{...}` interpolation hole body substrings of string body txt[i..e).
+  (def- collect-holes ((txt str) (i i64) (e i64) (d i64) (start i64) (acc (list str))) -> (list str)
+    (if (fx>= i e)
+      acc
+      (let ((c (byte txt i)))
+        (cond
+          ((fx= d 0)
+           (cond
+             ((fx= c 92) (collect-holes txt (fx+ i 2) e 0 -1 acc))
+             ((fx= c 123) (collect-holes txt (fx+ i 1) e 1 (fx+ i 1) acc))
+             (t (collect-holes txt (fx+ i (cp-len txt i e)) e 0 -1 acc))))
+          ((fx= c 123) (collect-holes txt (fx+ i 1) e (fx+ d 1) start acc))
+          ((fx= c 125)
+           (if (fx= d 1)
+             (collect-holes txt (fx+ i 1) e 0 -1 (cons (sub txt start i) acc))
+             (collect-holes txt (fx+ i 1) e (fx- d 1) start acc)))
+          (t (collect-holes txt (fx+ i (cp-len txt i e)) e d start acc))))))
+
+  ;; True iff an interpolation hole of raw names `run_tac` or `by_elab`. A transitive import can provide both.
+  (def- meta-hole-p ((raw str)) -> bool
+    (and (or (s/contains raw "run_tac") (s/contains raw "by_elab"))
+         (any-meta-tok-p (holes-ids (car (scan-interp raw 0 (len raw) t nil 0 nil 0 (reserved-words) nil nil)) nil))))
+
+  ;; True iff a token in ts is a `meta-tok-p`.
+  (def- any-meta-tok-p ((ts (list str))) -> bool
+    (and (pairp ts) (or (meta-tok-p (car ts)) (any-meta-tok-p (cdr ts)))))
+
+  ;; Collect identifier tokens from raw hole body txt[i..e).
+  (def- hole-body-ids ((txt str) (i i64) (e i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i e) acc)
+      ((id-first-p txt i e)
+       (let ((k (ident-end txt i e))) (hole-body-ids txt k e (cons (sub txt i k) acc))))
+      (t (hole-body-ids txt (fx+ i (cp-len txt i e)) e acc))))
+
+  ;; Collect identifier tokens from all hole bodies in hs.
+  (def- holes-ids ((hs (list str)) (acc (list str))) -> (list str)
+    (if (null hs) acc (holes-ids (cdr hs) (hole-body-ids (car hs) 0 (len (car hs)) acc))))
+
+  ;; Collect normalized token lists for each hole body in hs.
+  (def- holes-toks ((hs (list str)) (acc (list (list str)))) -> (list (list str))
+    (if (null hs) (reverse acc) (holes-toks (cdr hs) (cons (collect-toks (car hs) 0 (len (car hs)) nil) acc))))
+
+  ;; First frame phase of a keyword whose interpolated message follows other arguments, or -1. A frame of the stack fs is
+  ;; 8 * bracket depth + phase, where the phase says what comes next at that depth: 0 the message, 1 the error name,
+  ;; 2 the reference term, 3 more of the reference term or the message; 4 and 5 are 2 and 3 with an error name in between.
+  ;; A frame below 0 means that the reference term may end where this scanner cannot tell.
+  (def- frame-phase ((w str)) -> i64
+    (cond
+      ((equal w "throwErrorAt") 2)
+      ((member w '("throwNamedErrorAt" "logNamedErrorAt" "logNamedWarningAt")) 4)
+      ((member w '("throwNamedError" "logNamedError" "logNamedWarning")) 1)
+      (t -1)))
+
+  ;; Words that start a longer term in Lean 4.36's term parser table. Behind some of them, as in
+  ;; `throwErrorAt letI q := r; by assumption "{...}"`, the reference term holds words and `;` outside brackets.
+  (def- term-keywords () -> (list str)
+    '("Sort" "StateRefT" "Type" "assert!" "bif" "by" "by?" "by_elab" "calc" "dbg_trace" "debug_assert!" "do" "eval_prec" "eval_prio" "exists"
+      "f!" "for" "forall" "fun" "have" "haveI" "idbg" "if" "include_str" "inferInstanceAs" "leading_parser" "let" "letI" "let_delayed" "let_expr"
+      "let_fun" "let_tmp" "logNamedError" "logNamedErrorAt" "logNamedWarning" "logNamedWarningAt" "m!" "match" "match_expr" "max_prec" "mod_cast"
+      "nat_lit" "no_index" "nofun" "nomatch" "panic!" "println!" "register_parser_alias" "return" "s!" "show" "show_term"
+      "show_term_elab" "suffices" "throwError" "throwErrorAt" "throwNamedError" "throwNamedErrorAt" "trailing_parser" "try" "unless" "unreachable!"
+      "unsafe" "with_annotate_term" "without_expected_type"))
+
+  ;; True iff identifier w introduces a bracketed trace interpolation (`trace[id]`, `Macro.trace[id]`, `trace_goal[id]`).
+  (def- trace-interp-kw-p ((w str)) -> bool
+    (or (equal w "trace") (equal w "Macro.trace") (equal w "trace_goal")))
+
+  ;; True iff identifier w is one of Lean 4.36's built-in immediate `interpolatedStr` prefixes. The string follows at once:
+  ;; `dbg_trace ("{x}" : String)` is a plain term. `v!` belongs to Lake, whose import is refused.
+  (def- interp-prefix-p ((w str)) -> bool
+    (not (null (member w '("s!" "m!" "f!" "println!" "dbg_trace" "throwError" "reportIssue!" "reportDbgIssue!" "reportEMatchIssue!")))))
+
+  ;; Shared interpolation-context transition after identifier w. dotted means a real projection, so the
+  ;; word behind a tactic bullet, as in `.dbg_trace`, still counts as the keyword it is.
+  (def- next-interp-word ((w str) (dotted bool)) -> bool
+    (and (not dotted) (interp-prefix-p w)))
+
+  ;; Shared bracketed-trace state after identifier w ending at e: 1 when `[` is glued to a trace keyword, since `trace[` is
+  ;; one token and `trace [` is not, and 3 after the class name inside the bracket (2), where only `]` may follow.
+  (def- next-tr-word ((txt str) (e i64) (n i64) (w str) (dotted bool) (tr i64)) -> i64
+    (cond
+      ((fx= tr 2) 3)
+      ((and (not dotted) (fx< e n) (fx= (byte txt e) 91) (trace-interp-kw-p w)) 1)
+      (t 0)))
+
+  ;; 1 when the character at i opens a Lean 4.36 bracket, -1 when it closes one, else 0: ASCII, U+2039, U+27E6, U+27E8,
+  ;; U+27EA and U+2983 with their partners.
+  (def- bracket-dir ((txt str) (i i64) (n i64) (c i64)) -> i64
+    (cond
+      ((or (fx= c 40) (fx= c 91) (fx= c 123)) 1)
+      ((or (fx= c 41) (fx= c 93) (fx= c 125)) -1)
+      ((fx= c 226)
+       (let ((o (cp-at txt i n)))
+         (cond
+           ((or (fx= o 8249) (fx= o 10214) (fx= o 10216) (fx= o 10218) (fx= o 10627)) 1)
+           ((or (fx= o 8250) (fx= o 10215) (fx= o 10217) (fx= o 10219) (fx= o 10628)) -1)
+           (t 0))))
+      (t 0)))
+
+  ;; Shared bracket-depth transition after the punctuation character at i.
+  (def- next-bd-punct ((txt str) (i i64) (n i64) (c i64) (bd i64)) -> i64
+    (let ((d (fx+ bd (bracket-dir txt i n c)))) (if (fx< d 0) 0 d)))
+
+  ;; Phase of the innermost frame when it waits at bracket depth bd, else -1.
+  (def- fs-phase ((bd i64) (fs (list i64))) -> i64
+    (if (and (pairp fs) (fx= (fxshr (car fs) 3) bd)) (fxand (car fs) 7) -1))
+
+  ;; True iff a string literal that starts now is the interpolated message of the innermost frame.
+  (def- fs-message-p ((bd i64) (fs (list i64))) -> bool
+    (let ((ph (fs-phase bd fs))) (or (fx= ph 0) (fx= ph 3))))
+
+  ;; True iff no whitespace or comment separates the token at i from the one before. gap also holds after a literal.
+  (def- glued-p ((txt str) (i i64) (gap bool)) -> bool
+    (and (fx> i 0)
+         (or (not gap) (let ((c (byte txt (fx- i 1)))) (not (or (ws-p c) (fx= c 47)))))))
+
+  ;; Shared frame transition after a literal (dotted = a field index such as `.1`). It can be the whole reference term.
+  (def- next-fs-lit ((dotted bool) (bd i64) (fs (list i64))) -> (list i64)
+    (let ((ph (fs-phase bd fs)))
+      (cond
+        ((fx< ph 0) fs)
+        ((or (fx= ph 2) (fx= ph 4)) (cons (fx+ (car fs) 1) (cdr fs)))
+        ((and dotted (fx>= ph 3)) fs)
+        (t (cdr fs)))))
+
+  ;; Shared frame transition after identifier w: it starts or extends a reference term, names the error, or starts another
+  ;; message, and an error or log keyword opens a frame of its own. Reference continuation and command
+  ;; checks keep the wider field reading (dotted), while only a real projection (proj) stops a new frame,
+  ;; so `.throwErrorAt r` behind a tactic bullet still interpolates its message.
+  (def- next-fs-word ((w str) (dotted bool) (proj bool) (glued bool) (bd i64) (fs (list i64)) (res (map str bool))) -> (list i64)
+    (let* ((ph (fs-phase bd fs))
+           (cmd (and (fx>= ph 0) (not dotted) (or (has res w) (equal w "where"))))
+           (rest (cond
+                   ((fx< ph 0) fs)
+                   ((and dotted glued (or (fx= ph 3) (fx= ph 5))) fs)
+                   (cmd (cdr fs))
+                   ((or (fx= ph 1) (fx= ph 5)) (cons (fxshl bd 3) (cdr fs)))
+                   ((or (fx= ph 2) (fx= ph 4))
+                    (if (and (not dotted) (member w (term-keywords))) (list -1) (cons (fx+ (car fs) 1) (cdr fs))))
+                   (t (cdr fs))))
+           (new (if proj -1 (frame-phase w))))
+      (if (or (fx< new 0) (and (pairp rest) (fx< (car rest) 0))) rest (cons (fx+ (fxshl bd 3) new) rest))))
+
+  ;; Drop the frames deeper than bracket depth bd.
+  (def- close-frames ((bd i64) (fs (list i64))) -> (list i64)
+    (if (and (pairp fs) (fx> (fxshr (car fs) 3) bd)) (close-frames bd (cdr fs)) fs))
+
+  ;; Shared frame transition after the punctuation character at i, which moves the bracket depth from bd to bd2. In a
+  ;; reference term, a character that neither belongs to a simple term nor rules one out makes the end of the term unsure. So
+  ;; does a glued `#`, which goes on with a bit vector literal such as `0#8` and starts no command.
+  (def- next-fs-punct ((txt str) (i i64) (n i64) (c i64) (gap bool) (bd i64) (bd2 i64) (fs (list i64))) -> (list i64)
+    (let ((ph (fs-phase bd fs)) (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+      (cond
+        ((null fs) nil)
+        ((fx< bd2 bd) (close-frames bd2 fs))
+        ((fx< ph 0) fs)
+        ((or (fx= ph 2) (fx= ph 4))
+         (cond
+           ((fx> bd2 bd) (cons (fx+ (car fs) 1) (cdr fs)))
+           ((or (fx= c 46) (fx= c 64) (fx= c 36) (fx= c 96) (and (fx= c 35) (fx= c1 91))) fs)
+           ((ends-ref-p txt i n c) (cdr fs))
+           (t (list -1))))
+        ((and (or (fx= ph 3) (fx= ph 5)) (glued-p txt i gap))
+         (let ((c0 (byte txt (fx- i 1))))
+           (cond
+             ((or (fx= c 46) (fx= c 91) (and (fx= c 123) (fx= c0 46)) (and (fx= c0 93) (or (fx= c 33) (fx= c 63)))) fs)
+             ((and (not (fx= c 35)) (ends-ref-p txt i n c)) (cdr fs))
+             (t (list -1)))))
+        ((and (fx>= ph 3) (fx>= c 128) (fx= bd2 bd)) (list -1))
+        ((and (fx= c 36) (or (fx= ph 1) (fx= ph 5))) (cons (fx+ (fxshl bd 3) 1) (cdr fs)))
+        (t (cdr fs)))))
+
+  ;; True iff no Lean term starts or goes on with the punctuation character c at i without a space: the end of a clause, a
+  ;; binary operator or a `#` command.
+  (def- ends-ref-p ((txt str) (i i64) (n i64) (c i64)) -> bool
+    (or (fx= c 41) (fx= c 93) (fx= c 125) (fx= c 58) (fx= c 59) (fx= c 61) (fx= c 44) (fx= c 124) (fx= c 62) (fx= c 43) (fx= c 47)
+        (fx= c 38) (fx= c 94) (fx= c 92) (and (fx= c 35) (not (and (fx<= (fx+ i 3) n) (string-eq-at txt i "#v["))))))
+
+  ;; Walk raw Lean source like `lex` and collect `(hole-bodies . backtick-names)` from genuine interpolated strings and
+  ;; backtick name literals. Plain non-interpolated `"..."` strings (not preceded by a Lean 4.36 built-in interpolation
+  ;; prefix, `trace[...]`/`Macro.trace[...]`/`trace_goal[...]`, or the message of an error/log keyword) are skipped.
+  (def- scan-interp ((txt str) (i i64) (n i64) (gap bool) (interp bool) (bd i64) (fs (list i64)) (tr i64) (res (map str bool)) (holes (list str)) (names (list str))) -> (pair (list str) (list str))
+    (if (fx>= i n)
+      (cons (reverse holes) (reverse names))
+      (let ((c (byte txt i))
+            (c1 (if (fx< (fx+ i 1) n) (byte txt (fx+ i 1)) 0)))
+        (cond
+          ((ws-p c) (scan-interp txt (fx+ i 1) n t interp bd fs tr res holes names))
+          ((and (or (fx= c 45) (fx= c 47)) (fx= c1 45))
+           (if (fx= c 45)
+             (let* ((h (bytes-find-byte txt i 10)) (e (if (fx< h 0) n h)))
+               (scan-interp txt e n t interp bd fs tr res holes names))
+             (let ((e (block-close txt (block-body txt i n) n 1)))
+               (if (fx< e 0) (cons (reverse holes) (reverse names)) (scan-interp txt e n t interp bd fs tr res holes names)))))
+          ((fx= c 34)
+           (let ((q (str-close txt (fx+ i 1) n)))
+             (if (fx< q 0)
+               (cons (reverse holes) (reverse names))
+               (let* ((is-interp (or interp (fs-message-p bd fs)))
+                      (b (if is-interp (brace-balance txt (fx+ i 1) q 0 nil) -1)))
+                 (scan-interp txt (fx+ q 1) n t nil bd (next-fs-lit nil bd fs) 0 res
+                   (if (fx= b 0) (collect-holes txt (fx+ i 1) q 0 -1 holes) holes)
+                   names)))))
+          ((fx= c 39)
+           (let ((e (char-close txt i n)))
+             (if (and (fx>= e 0) (or gap (after-open-p txt i)))
+               (scan-interp txt e n t nil bd (next-fs-lit nil bd fs) 0 res holes names)
+               (scan-interp txt (fx+ i 1) n nil nil bd (next-fs-punct txt i n 39 gap bd bd fs) 0 res holes names))))
+          ((and (fx= c 96) (id-first-p txt (fx+ i 1) n))
+           (let ((e (ident-end txt (fx+ i 1) n)))
+             (scan-interp txt e n nil nil bd (next-fs-lit nil bd fs) 0 res holes (cons (sub txt (fx+ i 1) e) names))))
+          ((digit-p c)
+           (let ((e (number-end txt i n)))
+             (scan-interp txt (if (fx> e i) e (fx+ i 1)) n nil nil bd (next-fs-lit (field-word-p txt i) bd fs) 0 res holes names)))
+          ((id-first-p txt i n)
+           (let ((h (if (fx= c 114) (hashes-end txt (fx+ i 1) n) n)))
+             (if (and (fx< h n) (fx= (byte txt h) 34) (or gap (after-open-p txt i)))
+               (let* ((close-tok (cat "\"" (sub txt (fx+ i 1) h)))
+                      (q (string-find txt close-tok (fx+ h 1))))
+                 (if (fx< q 0)
+                   (cons (reverse holes) (reverse names))
+                   (scan-interp txt (fx+ q (len close-tok)) n t nil bd (next-fs-lit nil bd fs) 0 res holes names)))
+               (let* ((e (ident-end txt i n))
+                      (w (sub txt i e))
+                      (dotted (field-word-p txt i)) (proj (proj-word-p txt i)))
+                 (scan-interp txt e n nil
+                   (next-interp-word w proj) bd (next-fs-word w dotted proj (glued-p txt i gap) bd fs res) (next-tr-word txt e n w proj tr)
+                   res holes names)))))
+          (t
+           (let ((bd2 (next-bd-punct txt i n c bd)))
+             (scan-interp txt (fx+ i (cp-len txt i n)) n nil
+               (and (fx= c 93) (fx= tr 3)) bd2 (next-fs-punct txt i n c gap bd bd2 fs) (if (and (fx= c 91) (fx= tr 1)) 2 0)
+               res holes names)))))))
+
+  ;; Identifier tokens inside interpolated string holes `{...}` and backtick name literals of Lean source.
+  (def literal-ref-toks ((raw str)) -> (list str)
+    (let ((r (scan-interp raw 0 (len raw) t nil 0 nil 0 (reserved-words) nil nil)))
+      (append (cdr r) (holes-ids (car r) nil))))
+
+  ;; Normalized token list of each `{...}` interpolation hole inside genuine interpolated strings of Lean source.
+  (def interp-hole-toks ((raw str)) -> (list (list str))
+    (holes-toks (car (scan-interp raw 0 (len raw) t nil 0 nil 0 (reserved-words) nil nil)) nil))
 
   ;; Commands that can teach Lean a new reading of later commands, or that move the next one to another namespace.
   (def- extension-kinds () -> (map str bool)
@@ -330,53 +707,248 @@
                "initialize" "builtin_initialize" "with_weak_namespace")
              (map)))
 
-  ;; Attributes that register a parser, elaborator, macro or eliminator, so that existing text can get a new meaning.
+  ;; Distinctive extension names refused even outside attributes. Attribute position also checks
+  ;; the parser, elaborator and automation families by prefix and suffix.
   (def- extension-attrs () -> (map str bool)
     (key-set '("command_parser" "command_elab" "term_parser" "term_elab" "app_elab" "tactic_parser" "elab_as_elim" "elab_without_expected_type"
-               "builtin_command_parser" "builtin_command_elab" "builtin_term_parser" "builtin_term_elab" "builtin_macro" "category_parser")
+               "category_parser" "doElem_elab" "doElem_control_info" "grind_tactic" "try_tactic" "inductive_elab"
+               "builtin_init" "builtin_command_parser" "builtin_command_elab" "builtin_term_parser" "builtin_term_elab" "builtin_macro"
+               "builtin_tactic" "builtin_tactic_parser" "builtin_app_elab" "builtin_category_parser" "builtin_doElem_elab"
+               "builtin_doElem_control_info" "builtin_inductive_elab")
              (map)))
 
-  ;; True iff c runs or names metaprogramming code, which can change the environment once `import Lean` provides it.
-  (def- meta-code-p ((c str)) -> bool
-    (or (s/contains c "#eval") (s/contains c "Elab") (s/contains c "open Lean") (s/contains c "Lean.") (s/contains c "MetaM") (s/contains c "CoreM")))
+  ;; Number of `.` right before j, on top of k.
+  (def- dots-before ((c str) (j i64) (k i64)) -> i64
+    (if (and (fx> j 0) (fx= (byte c (fx- j 1)) 46)) (dots-before c (fx- j 1) (fx+ k 1)) k))
 
-  ;; True iff the word tk at j extends Lean: an attribute above, `macro` in an attribute list, or an import of a part of
-  ;; Lean itself. Plain `import Lean` is fine while nothing in the file uses it to run code.
-  (def- extends-lean-p ((c str) (j i64) (e i64) (n i64) (prev str)) -> bool
-    (let ((tk (sub c j e)))
-      (cond
-        ((equal tk "import")
-         (let* ((a (skip-ws c e n)) (ae (if (fx< a n) (tok-end c a n) a)) (m0 (sub c a ae))
-                (b (skip-ws c ae n)) (m (if (equal m0 "all") (sub c b (if (fx< b n) (tok-end c b n) b)) m0)))
-           (or (s/starts-with m "Lean.") (and (equal m "Lean") (meta-code-p c)))))
-        ((equal tk "macro") (not (null (member prev '("[" "," "local" "scoped")))))
-        (t (and (s/contains tk "_") (has (extension-attrs) tk))))))
+  ;; True iff the word at j is a field or dot-notation name such as `.open`. The `..` that fills in arguments and the `...` of
+  ;; a range are tokens of their own, so a word glued to them starts a command, and one glued to `....` is a field again.
+  (def- field-word-p ((c str) (j i64)) -> bool
+    (and (fx> j 0) (fx= (byte c (fx- j 1)) 46) (fx= (fxmod (dots-before c j 0) 3) 1)))
 
-  ;; True iff the code from i holds text whose declarations may not exist for Lean. `#exit` ends the file early, `#widget` is
-  ;; a command only with `import Lean`,
-  ;; `#guard_msgs` can swallow the error of a failed declaration, a declaration keyword inside brackets is syntax quoted by
-  ;; a macro, and a new command syntax or elaborator can discard the declaration after it. Tactic macros are harmless. d is
-  ;; the bracket depth and prev the token before i.
-  (def- unreal-p ((c str) (i i64) (n i64) (d i64) (exts (map str bool)) (prev str)) -> bool
+  ;; True iff the word at j is a field of the term that ends right before its `.`. Behind a space, a bracket or an operator, as in
+  ;; `by .open Lean in rfl`, the `.` can also be a tactic bullet, and the word a keyword.
+  (def- proj-word-p ((c str) (j i64)) -> bool
+    (and (fx> j 1) (field-word-p c j)
+         (let ((b (byte c (fx- j 2))))
+           (or (in-range b 97 122) (in-range b 65 90) (digit-p b) (fx= b 95) (fx= b 34) (fx= b 39) (fx= b 41) (fx= b 93) (fx= b 125)
+               (and (fx> j 3) (string-eq-at c (fx- j 4) (s/hex-to-bytes "e29fa9")))))))
+
+  ;; True iff token tk names `run_tac` or `by_elab`, bare or qualified.
+  (def- meta-tok-p ((tk str)) -> bool
+    (or (equal tk "run_tac") (s/ends-with tk ".run_tac")
+        (equal tk "by_elab") (s/ends-with tk ".by_elab")))
+
+  ;; True iff token tk names the `Lean` namespace (bare, `_root_.Lean`, or a submodule).
+  (def- lean-ns-tok-p ((tk str)) -> bool
+    (or (equal tk "Lean") (equal tk "_root_.Lean")
+        (s/starts-with tk "Lean.") (s/starts-with tk "_root_.Lean.")))
+
+  ;; True iff token tk names metaprogramming code by whole name components, so `icMetaMask` and
+  ;; `LeanModel` stay ordinary names. The one `Lean.*` family that passes is `Lean.Grind.*`, the ring and
+  ;; ordered-field mathematics that Init itself provides; it reaches no elaborator, environment or parser.
+  (def- meta-name-p ((tk str)) -> bool
+    (and (or (s/contains tk "Lean") (s/contains tk "Elab") (s/contains tk "MetaM") (s/contains tk "CoreM"))
+         (let ((ps (s/split-char tk 46)))
+           (or (not (null (member "Elab" ps))) (not (null (member "MetaM" ps))) (not (null (member "CoreM" ps)))
+               (and (fx> (len ps) 1) (not (null (member "Lean" ps)))
+                    (not (or (equal tk "Lean.Grind") (s/starts-with tk "Lean.Grind.")
+                             (equal tk "_root_.Lean.Grind") (s/starts-with tk "_root_.Lean.Grind."))))))))
+
+  ;; True iff token tk is a dotted name under `Lean`, from the root or not. Bare `Lean` stays an
+  ;; ordinary name a file may declare, and `LeanModel` was never under the namespace.
+  (def- lean-dotted-p ((tk str)) -> bool
+    (or (s/starts-with tk "Lean.") (s/starts-with tk "_root_.Lean.")))
+
+  ;; Token at or after i, or "" at the end of c, and the index just past that token.
+  (def- tok-at ((c str) (i i64) (n i64)) -> str
+    (let ((j (skip-ws c i n))) (if (fx>= j n) "" (sub c j (tok-end c j n)))))
+  (def- past-tok ((c str) (i i64) (n i64)) -> i64
+    (let ((j (skip-ws c i n))) (if (fx>= j n) n (tok-end c j n))))
+
+  ;; `prelude` suppresses the implicit Init import after the optional `module` header.
+  (def prelude-p ((c str)) -> bool
+    (let* ((n (len c)) (i (if (equal (tok-at c 0 n) "module") (past-tok c 0 n) 0)))
+      (equal (tok-at c i n) "prelude")))
+
+  ;; Index past the bracket group that opens at token i, or -1 when it has not closed within k tokens.
+  ;; A priority is a short numeric term, so the budget never touches a real one, and it keeps a file of
+  ;; nested malformed groups from turning one lookahead per declaration into quadratic work.
+  (def- priority-end ((c str) (i i64) (n i64) (d i64) (k i64)) -> i64
+    (let ((j (skip-ws c i n)))
+      (if (or (fx>= j n) (fx<= k 0))
+        -1
+        (let* ((e (tok-end c j n)) (tk (norm-tok c j e))
+               (d2 (cond ((open-tok-p tk) (fx+ d 1)) ((close-tok-p tk) (fx- d 1)) (t d))))
+          (if (fx<= d2 0) e (priority-end c e n d2 (fx- k 1)))))))
+
+  ;; True iff a declaration keyword ending before i declares a dotted name under `Lean`, as a bounded
+  ;; lookahead only, so the caller still scans every token of the declaration itself. An
+  ;; `instance (priority := 100) name` keeps its name behind the option group, an unnamed instance
+  ;; offers its first binder or its `:` instead, and a priority group past the budget fails closed.
+  (def- declared-lean-p ((c str) (i i64) (n i64)) -> bool
+    (let ((j (skip-ws c i n)))
+      (and (fx< j n)
+           (let* ((e (tok-end c j n)) (tk (sub c j e)))
+             (if (and (equal tk "(") (equal (tok-at c e n) "priority"))
+               (let ((g (priority-end c j n 0 256))) (or (fx< g 0) (declared-lean-p c g n)))
+               (lean-dotted-p tk))))))
+
+  ;; True iff the notation-style command ending before i names itself under `Lean` with an option, as in
+  ;; `notation (name := Lean.Grind.n) "tok" => Nat` or `infix:20 (name := ...) " + " => f`. Only the
+  ;; command's own optional `:prec` and its first group count, so a named argument in ordinary code,
+  ;; which is where `(name := x)` usually stands, never reaches this check.
+  (def- option-name-lean-p ((c str) (i i64) (n i64)) -> bool
+    (let* ((p (past-tok c i n))
+           (j (cond ((not (equal (tok-at c i n) ":")) i)
+                    ((equal (tok-at c p n) "(") (priority-end c p n 0 256))
+                    (t (past-tok c p n)))))
+      (or (fx< j 0)
+          (let* ((a (past-tok c j n)) (b (past-tok c a n)) (d (past-tok c b n)))
+            (and (equal (tok-at c j n) "(") (equal (tok-at c a n) "name")
+                 (equal (tok-at c b n) ":=") (lean-dotted-p (tok-at c d n)))))))
+
+  ;; True iff the command tk, which ends at e, declares a dotted name under `Lean`. The `Lean.Grind.*`
+  ;; exemption in `meta-name-p` is for using Init's mathematics, and it must not double as a licence to
+  ;; add to that namespace: `def Lean.Grind.foo` really does declare there, with no `namespace` command
+  ;; for mode 2 to catch. Using the name stays legal in every other position, so
+  ;; `instance (n : Nat) : Lean.Grind.CommRing T` and a binder of that type still pass. Structures,
+  ;; classes and (co)inductives named `Lean` also introduce names under it. Simprocs may put a phase
+  ;; marker and a bracketed simp set before the name.
+  (def- lean-decl-p ((c str) (tk str) (e i64) (n i64)) -> bool
+    (and (in-range (byte tk 0) 97 122)
+         (cond
+           ((member tk '("structure" "class" "inductive" "coinductive"))
+            (let ((name (tok-at c e n)))
+              (lean-ns-tok-p
+                (if (and (equal tk "class") (member name '("abbrev" "inductive")))
+                  (tok-at c (past-tok c e n) n)
+                  name))))
+           ((member tk '("simproc" "dsimproc" "cbv_simproc"))
+            (let* ((p (skip-ws c e n)) (o (if (fx< p n) (cp-at c p n) 0))
+                   (i (if (or (fx= o 8593) (fx= o 8595)) (past-tok c p n) p))
+                   (j (if (equal (tok-at c i n) "[") (priority-end c i n 0 256) i)))
+              (or (fx< j 0) (declared-lean-p c j n))))
+           ((or (decl-kind-p tk)
+                (member tk '("universe" "unif_hint" "simproc_decl" "dsimproc_decl" "cbv_simproc_decl")))
+            (declared-lean-p c e n))
+           ((or (member tk (atom-commands)) (equal tk "elab")) (option-name-lean-p c e n))
+           (t nil))))
+
+  ;; Scan code tokens for metaprogramming names, whatever the file imports. Mode 1 follows `open`, mode 2
+  ;; follows `export` or `namespace` (where even `Lean.Grind` may not be named, since the file could add
+  ;; names of its own to it), and mode 3 reads the module of an `import`, the one place bare `Lean` may
+  ;; stand. Whitespace means nothing here, so `open  Lean`, a split line, `open scoped Lean` and
+  ;; `open Nat Lean` all read the same, and a tactic bullet does not turn `.open` into a field.
+  (def- meta-scan-p ((c str) (i i64) (n i64) (mode i64) (kinds (map str bool)) (mods (map str bool))) -> bool
     (let ((j (skip-ws c i n)))
       (if (fx>= j n)
         nil
-        (let* ((e (tok-end c j n)) (b (byte c j)))
+        (let* ((e (tok-end c j n)) (tk (sub c j e)) (dotted (proj-word-p c j)))
           (cond
-            ((soft-word-p (sub c j e)) t)
+            ((meta-tok-p tk) t)
+            ((and (fx= mode 3) (equal tk "all")) (meta-scan-p c e n 3 kinds mods))
+            ((fx= mode 3) (or (and (meta-name-p tk) (not (equal tk "Lean"))) (meta-scan-p c e n 0 kinds mods)))
+            ((and (fx= mode 2) (lean-ns-tok-p tk)) t)
+            ((and (fx= mode 1) (equal tk "Lean")) t)
+            ((meta-name-p tk) t)
+            ((and (not dotted) (lean-decl-p c tk e n)) t)
+            ((and (not dotted) (equal tk "import")) (meta-scan-p c e n 3 kinds mods))
+            ((and (not dotted) (equal tk "open")) (meta-scan-p c e n 1 kinds mods))
+            ((and (not dotted) (or (equal tk "export") (equal tk "namespace"))) (meta-scan-p c e n 2 kinds mods))
+            ((and (fx> mode 0) (or (fx= (byte tk 0) 35)
+                                   (and (not dotted)
+                                        (or (equal tk "in") (has kinds tk) (and (has mods tk) (not (equal tk "scoped")))))))
+             (meta-scan-p c e n 0 kinds mods))
+            (t (meta-scan-p c e n mode kinds mods)))))))
+
+  ;; True iff code text c names metaprogramming code. This runs on every file, because a local import can
+  ;; provide `Lean` without a word of it in the importing file.
+  (def- meta-text-p ((c str) (kinds (map str bool)) (mods (map str bool))) -> bool
+    (meta-scan-p c 0 (len c) 0 kinds mods))
+
+  ;; True iff any interpolated string hole body in hs names metaprogramming code.
+  (def- any-meta-hole-p ((hs (list str)) (kinds (map str bool)) (mods (map str bool))) -> bool
+    (and (pairp hs) (or (meta-text-p (car hs) kinds mods) (any-meta-hole-p (cdr hs) kinds mods))))
+
+  ;; True iff c or any genuine interpolated string hole in raw names metaprogramming code, which can change the
+  ;; environment once any import, direct or transitive, provides `Lean`.
+  (def- meta-code-p ((raw str) (c str)) -> bool
+    (let* ((kinds (command-kinds)) (mods (modifiers)) (res (key-set (map-keys mods) kinds)))
+      (or (meta-text-p c kinds mods)
+          (any-meta-hole-p (car (scan-interp raw 0 (len raw) t nil 0 nil 0 res nil nil)) kinds mods))))
+
+  ;; True iff module m is or lies below a toolchain root other than `Init`, `Std` and `Lean`. The list is
+  ;; every root `.olean` Lean 4.36.0 ships beside those three, and a test reads the pinned toolchain's own
+  ;; directory to keep it complete.
+  (def- lean-host-p ((m str)) -> bool
+    (not (null (member (car (s/split-char m 46)) '("Lake" "LakeMain" "LeanChecker" "Leanc" "LeanExport" "LeanIR")))))
+
+  ;; Classify the module target of an `import` ending at e: 'sub for `Lean.*` and for `lean-host-p` modules, of which Lake also
+  ;; provides the prefix `v!`, 'lean for `Lean`, else 'none.
+  (def- import-lean-kind ((c str) (e i64) (n i64)) -> sym
+    (let* ((a (skip-ws c e n)) (ae (if (fx< a n) (tok-end c a n) a)) (m0 (sub c a ae))
+           (b (skip-ws c ae n)) (m (if (equal m0 "all") (sub c b (if (fx< b n) (tok-end c b n) b)) m0)))
+      (cond ((or (s/starts-with m "Lean.") (lean-host-p m)) 'sub) ((equal m "Lean") 'lean) (t 'none))))
+
+  ;; Refuse distinctive names anywhere and check the full extension families at the attribute
+  ;; list's own depth, so ordinary identifiers like `init` and `sym_equal` still pass.
+  (def- extends-lean-p ((tk str) (prev str) (attr bool) (attrs (map str bool))) -> bool
+    (or (and (s/contains tk "_") (has attrs tk))
+        (and attr (member prev '("[" "," "local" "scoped" "-"))
+             (or (s/ends-with tk "_parser") (s/ends-with tk "_elab") (s/ends-with tk "_tactic")
+                 (s/ends-with tk "_simproc") (s/ends-with tk "_dsimproc") (s/ends-with tk "_discharger")
+                 (s/starts-with tk "sym_") (s/starts-with tk "builtin_sym_")
+                 (member tk '("init" "builtin_init" "macro" "builtin_macro" "tactic" "builtin_tactic"
+                              "doElem_control_info" "builtin_doElem_control_info"
+                              "run_parser_attribute_hooks" "run_builtin_parser_attribute_hooks"))))))
+
+  ;; True iff token tk names Lean's interpolated-string parser alias, which a tactic macro could use to define a custom
+  ;; interpolated string prefix.
+  (def- interp-parser-tok-p ((tk str)) -> bool
+    (or (equal tk "interpolatedStr") (s/ends-with tk ".interpolatedStr")
+        (equal tk "interpolatedStrNoAntiquot") (s/ends-with tk ".interpolatedStrNoAntiquot")))
+
+  ;; True iff the code from i holds text whose declarations may not exist for Lean. `#exit` ends the file early, `#widget` is
+  ;; a command only with `import Lean`, `#guard_msgs` can swallow the error of a failed declaration, a declaration keyword
+  ;; inside brackets is syntax quoted by a macro, `interpolatedStr` can add a custom interpolation prefix, and a new command
+  ;; syntax or elaborator can discard the declaration after it. A tactic macro must take only the safe
+  ;; argument categories, and it may not share a file with a direct `import Lean` or with `#eval` under
+  ;; one; the proof-value audit applies the same rule when `Lean` arrives through a local import.
+  ;; `meta-code-p` runs once per file and without asking what the file imports. d is the bracket depth,
+  ;; at is the depth of the attribute list the walk is inside (or -1), and prev is the token before i.
+  (def- unreal-p ((raw str) (c str) (i i64) (n i64) (d i64) (exts (map str bool)) (attrs (map str bool)) (prev str) (at i64) (has-lean bool) (has-macro bool)) -> bool
+    (let ((j (skip-ws c i n)))
+      (if (fx>= j n)
+        (or (and has-lean (or has-macro (s/contains c "#eval"))) (meta-code-p raw c))
+        (let* ((e (tok-end c j n)) (b (byte c j)) (raw-tk (sub c j e)))
+          (cond
+            ((or (soft-word-p raw-tk) (interp-parser-tok-p raw-tk) (meta-tok-p raw-tk)
+                 (and (id-first-p c j n) (not (field-word-p c j))
+                      (extends-lean-p raw-tk prev (and (fx>= at 0) (fx= d at)) attrs))) t)
             ((fx= b 35)
-             (let ((tk (sub c j e))) (or (equal tk "#exit") (equal tk "#guard_msgs") (equal tk "#widget") (unreal-p c e n d exts tk))))
+             (or (equal raw-tk "#exit") (equal raw-tk "#guard_msgs") (equal raw-tk "#widget")
+                 (unreal-p raw c e n d exts attrs raw-tk at has-lean has-macro)))
             ((in-range b 97 122)
              (cond
-               ((and (fx> j 0) (fx= (byte c (fx- j 1)) 46)) (unreal-p c e n d exts "."))
-               ((extends-lean-p c j e n prev) t)
-               ((and (fx> d 0) (decl-kind-p (sub c j e))) t)
-               ((and (fx= d 0) (word-in-p exts c j e) (not (and (equal (sub c j e) "macro") (tactic-macro-p c e n ""))))
-                t)
-               (t (unreal-p c e n d exts (sub c j e)))))
+               ((field-word-p c j) (unreal-p raw c e n d exts attrs "." at has-lean has-macro))
+               ((equal raw-tk "import")
+                (let ((ik (import-lean-kind c e n)))
+                  (if (eq ik 'sub) t (unreal-p raw c e n d exts attrs raw-tk at (or has-lean (eq ik 'lean)) has-macro))))
+               ((and (fx> d 0) (decl-kind-p raw-tk)) t)
+               ((and (fx= d 0) (word-in-p exts c j e))
+                (if (and (equal raw-tk "macro") (not has-lean) (tactic-macro-p c e n))
+                  (unreal-p raw c e n d exts attrs raw-tk at has-lean t)
+                  t))
+               (t (unreal-p raw c e n d exts attrs raw-tk at has-lean has-macro))))
             (t
-             (let ((tk (norm-tok c j e)))
-               (unreal-p c e n (cond ((open-tok-p tk) (fx+ d 1)) ((close-tok-p tk) (if (fx> d 0) (fx- d 1) 0)) (t d)) exts tk))))))))
+             (let* ((tk (norm-tok c j e))
+                    (d2 (cond ((open-tok-p tk) (fx+ d 1)) ((close-tok-p tk) (if (fx> d 0) (fx- d 1) 0)) (t d)))
+                    (at2 (cond
+                           ((and (fx< at 0) (equal tk "[") (or (equal prev "@") (equal prev "attribute"))) d2)
+                           ((and (fx>= at 0) (fx< d2 at)) -1)
+                           (t at))))
+               (unreal-p raw c e n d2 exts attrs tk at2 has-lean has-macro))))))))
 
   ;; Keywords of this scanner that Lean also takes as names, so a statement could mention one and seem to end there. `lemma`
   ;; belongs to Mathlib, and the real command is spelled `reset_grind_attrs%`. A longer name that ends in one counts as well,
@@ -384,13 +956,101 @@
   (def- soft-word-p ((tk str)) -> bool
     (or (equal tk "lemma") (equal tk "reset_grind_attrs") (s/ends-with tk ".lemma") (s/ends-with tk ".reset_grind_attrs")))
 
-  ;; True iff the macro whose keyword ends at i defines a tactic: `: tactic =>` comes before its body.
-  (def- tactic-macro-p ((c str) (i i64) (n i64) (prev str)) -> bool
+  ;; Tokens of a macro header from i up to its `=>`, or nil at the end of the file. The header of a macro
+  ;; that reached this check already ended at a `=>` in `safe-atoms-p`, so a missing one means the two
+  ;; walks disagree and the file fails closed.
+  (def- macro-header ((c str) (i i64) (n i64) (acc (list str))) -> (list str)
     (let ((j (skip-ws c i n)))
       (if (fx>= j n)
         nil
         (let* ((e (tok-end c j n)) (tk (sub c j e)))
-          (if (equal tk "=>") (equal prev "tactic") (tactic-macro-p c e n tk))))))
+          (if (equal tk "=>") (reverse acc) (macro-header c e n (cons tk acc)))))))
+
+  ;; True iff tk is a precedence: a number, or one of Lean's named levels.
+  (def- macro-prec-tok-p ((tk str)) -> bool
+    (or (and (fx> (len tk) 0) (digit-p (byte tk 0))) (not (null (member tk '("max" "arg" "lead"))))))
+
+  ;; ts without a leading `:prec`, when it has one.
+  (def- macro-prec ((ts (list str))) -> (list str)
+    (if (and (pairp ts) (equal (car ts) ":") (pairp (cdr ts)) (macro-prec-tok-p (cadr ts))) (cddr ts) ts))
+
+  ;; The parser categories a tactic macro may take, as an allowlist rather than a denylist: these five
+  ;; cannot swallow a declaration, while `command`, `rawIdent`, `attr`, `declId`, `conv`, a category a
+  ;; local import declares, and every dotted parser name all stay out.
+  (def- macro-cats () -> (list str) '("term" "ident" "num" "str" "tacticSeq"))
+
+  ;; Parser combinators that pass only when everything inside their group passes too.
+  (def- macro-combs () -> (list str)
+    '("sepBy" "sepBy1" "optional" "atomic" "withPosition" "withoutPosition" "lookahead" "notFollowedBy"
+      "many" "many1" "ppIndent" "ppGroup" "ppRealGroup" "indent"))
+
+  ;; The cursor just inside the parser atom that starts ts, or 'bad when no atom starts there. A category
+  ;; is spent along with its `:prec`, a combinator must meet its `(` and leaves the cursor on it, and a
+  ;; group leaves the cursor on its own `(`. Spending the head here is what keeps `x:term:51` and
+  ;; `x:sepBy(...)` from being reread as a second binder, and it reads at most three tokens.
+  (def- macro-bind ((ts (list str))) -> any
+    (cond
+      ((null ts) 'bad)
+      ((member (car ts) (macro-cats)) (macro-prec (cdr ts)))
+      ((equal (car ts) "(") ts)
+      ((and (member (car ts) (macro-combs)) (pairp (cdr ts)) (equal (cadr ts) "(")) (cdr ts))
+      (t 'bad)))
+
+  ;; True iff ts is a sequence of macro header items at parenthesis depth d: string atoms, layout words,
+  ;; repetition punctuation, and arguments, named (`x:term`, with any binder name) or not. This is one
+  ;; tail-recursive cursor over the tokens, so it costs O(N) time and O(1) extra space however deep the
+  ;; groups nest. Copying each group out and rescanning it, as an earlier version did, made a header of
+  ;; d nested groups cost O(d^2) and held every level on the stack at once. Here `(` raises d, `)` at
+  ;; d > 0 closes one group and takes its optional `:prec`, `)` at d = 0 closes nothing and fails, and
+  ;; the end of the header must arrive at d = 0. Flattening the groups changes no verdict, because a
+  ;; group's contents were always items in their own right, and the two places that need an atom rather
+  ;; than an item still say so: a binder's `:` goes through `macro-bind`, so `x:,`, `x:)` and
+  ;; `x:sepBy:term` fail, and a bare combinator must meet its `(`. A `:prec` follows only a category or
+  ;; a closing group.
+  ;; Anything else fails closed, so `sepBy(command, ",")` and `(command <|> term)` fail with the bare
+  ;; names at any depth.
+  (def- macro-items ((ts (list str)) (d i64)) -> bool
+    (cond
+      ((null ts) (fx= d 0))
+      ((equal (car ts) "(") (macro-items (cdr ts) (fx+ d 1)))
+      ((equal (car ts) ")") (and (fx> d 0) (macro-items (macro-prec (cdr ts)) (fx- d 1))))
+      ((member (car ts) '("," "*" "+" "?" "!" "<|>" "allowTrailingSep" "colGt" "colGe" "ppSpace" "ppLine" "ppHardSpace"
+                          "ppHardLineUnlessUngrouped" "ws" "noWs" "linebreak"))
+       (macro-items (cdr ts) d))
+      ((or (s/starts-with (car ts) "\"") (and (fx> (len (car ts)) 0) (digit-p (byte (car ts) 0)))) (macro-items (cdr ts) d))
+      ((and (id-first-p (car ts) 0 (len (car ts))) (not (s/contains (car ts) ".")) (pairp (cdr ts)) (equal (cadr ts) ":"))
+       (let ((r (macro-bind (cddr ts)))) (and (not (eq r 'bad)) (macro-items r d))))
+      ((member (car ts) (macro-cats)) (macro-items (macro-prec (cdr ts)) d))
+      ((and (member (car ts) (macro-combs)) (pairp (cdr ts)) (equal (cadr ts) "(")) (macro-items (cdr ts) d))
+      (t nil)))
+
+  ;; ts without a leading `(name := x)` or `(priority := x)` option, or 'bad for any other option. An
+  ;; option is exactly five tokens, so this reads five tokens and no more, even when the header behind
+  ;; them nests thousands of groups deep. Neither half of the `:=` may be a parenthesis, which is what
+  ;; keeps `(name := ) )` from passing as an option whose value is a closing group. Anything that is not
+  ;; option-shaped goes back untouched for `macro-items` to judge, an unclosed leading group included,
+  ;; since that walk fails at the end of the header with d still above 0.
+  (def- macro-options ((ts (list str))) -> any
+    (let ((shape (and (pairp ts) (pairp (cdr ts)) (pairp (cddr ts)) (pairp (cdr (cddr ts))) (pairp (cddr (cddr ts)))
+                      (equal (car ts) "(") (equal (nth 2 ts) ":=") (equal (nth 4 ts) ")")
+                      (null (member (nth 1 ts) '("(" ")"))) (null (member (nth 3 ts) '("(" ")"))))))
+      (cond
+        ((not shape) ts)
+        ((and (member (nth 1 ts) '("name" "priority")) (not (s/contains (nth 3 ts) "."))) (cdr (cddr (cddr ts))))
+        (t 'bad))))
+
+  ;; True iff ts holds a string atom, so the tactic has a keyword of its own to start with.
+  (def- macro-atom-string-p ((ts (list str))) -> bool
+    (and (pairp ts) (or (s/starts-with (car ts) "\"") (macro-atom-string-p (cdr ts)))))
+
+  ;; True iff the macro whose keyword ends at i defines a tactic from safe arguments only: its header
+  ;; ends `: tactic =>`, starts with at most a precedence and one name or priority option, holds a string
+  ;; atom, and every argument comes from the `macro-cats` allowlist.
+  (def- tactic-macro-p ((c str) (i i64) (n i64)) -> bool
+    (let* ((h (macro-header c i n nil)) (r (reverse h)))
+      (and (fx>= (len r) 3) (equal (car r) "tactic") (equal (cadr r) ":")
+           (let ((ts (macro-options (macro-prec (reverse (cddr r))))))
+             (and (not (eq ts 'bad)) (pairp ts) (macro-atom-string-p ts) (macro-items ts 0))))))
 
   ;; ---- Tokens over stripped code ----
 
@@ -513,7 +1173,7 @@
   ;; True iff c[j..e) is a word of set ks and not a field or dot-notation name such as `.open`.
   (def- word-in-p ((ks (map str bool)) (c str) (j i64) (e i64)) -> bool
     (and (in-range (byte c j) 97 122)
-         (not (and (fx> j 0) (fx= (byte c (fx- j 1)) 46)))
+         (not (field-word-p c j))
          (has ks (sub c j e))))
 
   ;; Index past the bracket group that opens at token i.
