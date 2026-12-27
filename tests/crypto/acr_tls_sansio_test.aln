@@ -1055,6 +1055,53 @@
         fo
         (feed-native-recs-seq (tls/tlsfeedoutcome-state fo) (cdr recs) iv)))))
 
+;; True iff a key slot that native state st names is in use: its own, or from the i-th on one of the four in hs-state.
+(def- native-slot-live-p ((st tls/TlsSansIoState) (i i64)) -> bool
+  (match (tls/tlssansiostate-ctx-v2 st)
+    ((res/None) nil)
+    ((res/Some c)
+     (let* ((hs (tls/tlscryptoctx-hs-state c)) (o (fx+ 2 (fx* i 8))))
+       (if (or (fx>= i 4) (fx< (len hs) 34)) (secret-slot-live-p (tls/tlscryptoctx-slot-handle c))
+         (or (secret-slot-live-p (fxor (fxshl (tc/u24-be-at hs (fx+ o 2)) 24) (tc/u24-be-at hs (fx+ o 5))))
+             (native-slot-live-p st (fx+ i 1))))))))
+
+;; os.net_tls_native with the real provider: one compatibility ChangeCipherSpec before ServerHello and one before the encrypted
+;; flight are dropped, whatever their record version. A second one in a row, one inside the fragmented flight, one of another
+;; value and one after Finished are ERR_NET_PROTO, the state is scrubbed and no key slot of the handshake stays in use.
+(def- suite-native-ccs ((sh-rec str) (recs1 (list str)) (der str) (cli-seed str) (acc bool)) -> bool !io
+  (let* ((port (sans/acr-tls-sansio-port-v2))
+         (cfg (tls/make-tlssansioconfig 1 1 "c8.example" "h2c" (list der) nil nil nil 100))
+         (iv (abi/make-nettimeinterval 3 1700000100000 1700000200000))
+         (ccs (core/sansio-build-record 20 3 (bytes-byte 1)))
+         (ccs31 (cat (bytes-byte 20) (bytes-byte 3) (bytes-byte 1) (sub ccs 3 6)))
+         (done (lambda ((recs (list str))) -> bool
+                 (let* ((st0 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                                           port cfg 1 (prof/PROFILE-T2) nil (tls/tls-backing-bufs-new) cli-seed 11 22 1)))
+                        (fo (feed-native-recs-seq st0 recs iv)) (_s (tls/tls-sans-io-scrub (tls/tlsfeedoutcome-state fo))))
+                   (and (equal (tls/tlsfeedoutcome-err-code fo) "")
+                        (fx= (tls/tlsfeedoutcome-status fo) (tls/TLS-FEED-HANDSHAKE-DONE))))))
+         ;; Everything before the last call is accepted, and the last call is refused.
+         (refused (lambda ((recs (list str)) (bad str)) -> bool
+                    (let* ((st0 (res/ok-val (tls/os-net-tls-native-open-with-port-v2
+                                              port cfg 1 (prof/PROFILE-T2) nil (tls/tls-backing-bufs-new) cli-seed 11 22 1)))
+                           (fo (feed-native-recs-seq st0 recs iv))
+                           (fb (tls/tls-sans-io-feed-ciphertext (tls/tlsfeedoutcome-state fo) bad (len bad) nil iv)))
+                      (and (not (native-slot-live-p (tls/tlsfeedoutcome-state fo) 0))
+                           (equal (tls/tlsfeedoutcome-err-code fo) "") (equal (tls/tlsfeedoutcome-err-code fb) "ERR_NET_PROTO")
+                           (tls/tlssansiostate-scrubbed (tls/tlsfeedoutcome-state fb))))))
+         (ok (chk (and (funcall done (cons ccs (cons sh-rec (cons ccs recs1))))
+                       (funcall done (cons (cat ccs31 sh-rec ccs31) recs1)))
+                  "S8 native: one ChangeCipherSpec before ServerHello and one before the flight are dropped" acc))
+         (ok (chk (and (funcall refused (list ccs) ccs) (funcall refused nil (cat ccs ccs))
+                       (funcall refused (list sh-rec ccs) ccs) (funcall refused (list sh-rec) (cat ccs ccs)))
+                  "S8 native: two ChangeCipherSpecs in a row are refused, in one call and in two" ok))
+         (ok (chk (and (funcall refused (list sh-rec (car recs1)) ccs) (funcall refused (list sh-rec) (cat (car recs1) ccs))
+                       (funcall refused (cons sh-rec (take-list recs1 56 nil)) ccs))
+                  "S8 native: a ChangeCipherSpec inside a fragmented handshake message is refused" ok)))
+    (chk (and (funcall refused nil (core/sansio-build-record 20 3 (bytes-byte 2)))
+              (funcall refused (cons sh-rec recs1) ccs))
+         "S8 native: a ChangeCipherSpec of another value or after Finished is refused" ok)))
+
 ;; Regression C8/Codex M2: verify single-record calls (both core sansio-on-hs-record AND live os_net_tls_native)
 ;; retain structured O(log N) hs-frag-pieces with ZERO flattening or hs-state re-encoding across 56 partial records,
 ;; and fail closed on tampered hs-frag-len mismatches.
@@ -1227,6 +1274,7 @@
                   "S8 C8: 60 fragmented records (54x 1B + 15.6 KB EE + multi-msg partial tail) batch completes" acc))
          ;; 2. Same 60 records fed one-by-one in 60 separate calls (core + live os_net_tls_native + tamper check)
          (p2 (funcall start-sh))
+         (ok (suite-native-ccs sh-rec recs1 der cli-seed ok))
          (ok (suite-c8-single-record-no-flatten cfg sh-rec recs1 (car p2) der cli-seed srv-xsk cipher ed-seed ok))
          ;; 3. Exact MAX-HS-FRAG boundary (16,384 B EE split across 16,380 B + 4x 1-byte records + Cert/CV/Fin)
          (p3 (funcall start-sh))
