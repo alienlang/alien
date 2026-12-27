@@ -11,7 +11,7 @@
 
 ;; Return Lean-verified rollback ring slot for unsigned 32-bit tick.
 (def- w-rb-slot ((tick i64)) -> i64
-  (wc/wc-rb-slot (fxand tick 4294967295)))
+  (wc/wc-rb-slot (fxand tick 15)))
 
 ;; Return Lean-verified clamped rollback target tick preserving unsigned 32-bit range [0, 2^32).
 (def- w-rb-target ((confirmed i64) (current i64) (mispred i64)) -> i64
@@ -22,9 +22,9 @@
 ;; Zero-alloc FNV-1a 32-bit hash loop directly over linear memory ptr[i..n).
 (def- fnv1a-mem-loop ((ptr int) (i i64) (n i64) (h i64)) -> i64 !ffi
   (if (fx>= i n)
-    (fxand h 4294967295)
+    h
     (let* ((x (fxxor h (ffi-read-u8 ptr i)))
-           (nh (fxand (fx+ (fxshl (fxand x 255) 24) (fx* x 403)) 4294967295)))
+           (nh (fxand (fx* x 16777619) 4294967295)))
       (fnv1a-mem-loop ptr (fx+ i 1) n nh))))
 
 ;; Compute 32-bit FNV-1a hash of ptr[0..n) in Wasm linear memory with zero GC allocations.
@@ -35,7 +35,7 @@
 
 ;; Return AGDL v1 command record byte size for 32-bit header word, or 0 if invalid.
 (def- w-agdl-rec-bytes ((hdr i64)) -> i64
-  (wc/wc-agdl-rec-bytes (fxand hdr 4294967295)))
+  (wc/wc-agdl-rec-bytes hdr))
 
 ;; Check slots k=1..6 of an AGDL command record in linear memory against shared wc-agdl-cmd-mask.
 (def- check-mem-slots ((ptr int) (off i64) (mask i64) (k i64)) -> bool !ffi
@@ -66,15 +66,14 @@
 
 ;; Validate AGDL v1 binary buffer ptr[0..n) with zero GC allocations; returns 1 if valid, 0 otherwise.
 (def- w-validate-agdl ((ptr int) (n i64)) -> i64 !ffi
-  (if (or (fx< n 40) (ffi-ptr-null? ptr))
-    0
-    (let* ((vf (ffi-read-u32 ptr 4))
-           (cc (ffi-read-u32 ptr 8))
-           (total (ffi-read-u32 ptr 12)))
-      (if (and (wc/wc-agdl-hdr-ok? n (ffi-read-u32 ptr 0) (fxand vf 65535) (fxand (fxshr vf 16) 65535)
-                                   cc total (ffi-read-u32 ptr 16) (ffi-read-u32 ptr 20) (ffi-read-u32 ptr 24))
-               (mem-cmds-loop ptr 40 total cc 0))
-        1 0))))
+  (if (and (fx>= n 40) (not (ffi-ptr-null? ptr))
+           (let ((vf (ffi-read-u32 ptr 4))
+                 (cc (ffi-read-u32 ptr 8))
+                 (total (ffi-read-u32 ptr 12)))
+             (and (wc/wc-agdl-hdr-ok? n (ffi-read-u32 ptr 0) (fxand vf 65535) (fxshr vf 16)
+                                      cc total (ffi-read-u32 ptr 16) (ffi-read-u32 ptr 20) (ffi-read-u32 ptr 24))
+                  (mem-cmds-loop ptr 40 n cc 0))))
+    1 0))
 
 ;; Return audio_rt cue parameters by id.
 (def- w-cue-freq ((id i64)) -> f64 (wc/wc-cue-freq id))

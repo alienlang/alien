@@ -3,11 +3,12 @@
 ;;; AGMP v2 reactive presets, auto-parsed sliders, AudioWorklet patches, and 60Hz sparkline HUD.
 
 (module game.site_gen_studio
+  (import game.site_gen :as site)
   (export gen-studio-html)
 
   ;; Emit the HTML head and body markup for the Live .aln Studio page.
   (def- studio-markup () -> str
-    (cat "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+    (site/site-cat "<!doctype html>\n<html lang=\"en\">\n<head>\n"
          "  <meta charset=\"utf-8\" />\n"
          "  <meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover\" />\n"
          "  <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self'; img-src 'self' data:; connect-src 'self';\" />\n"
@@ -36,7 +37,7 @@
 
   ;; Emit the first half of the Studio module script (presets, sliders, synth patches, sparkline, worker).
   (def- studio-script-part1 () -> str
-    (cat "  <script type=\"module\">\n"
+    (site/site-cat "  <script type=\"module\">\n"
          "    import { AlienGameHost, FramePacer, encodeAgin, encodeAgmpShareUrl, decodeAgmpFromLocation, encodeReplayShareUrl } from '../assets/alien_game_host.mjs';\n"
          "    import { AlienAudioRtEngine } from '../assets/game_audio.mjs';\n"
          "    const ALLOWED_GAMES = new Set(['plasma_rift','hyperion_3d','aether_drift_3d','void_sentinel_3d','saucer_breaker','nebula_drop','swarm_gliese','kepler_dash','titan_defense']);\n"
@@ -87,7 +88,7 @@
 
   ;; Emit the second half of the Studio module script (worker, boot, scrubber, rAF loop).
   (def- studio-script-part2 () -> str
-    (cat "    async function ensureWorker() {\n"
+    (site/site-cat "    async function ensureWorker() {\n"
          "      if (workerReady && worker) return; if (workerInitP) return workerInitP;\n"
          "      workerInitP = (async () => {\n"
          "        if (worker) worker.terminate(); const w = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' }); worker = w;\n"
@@ -155,4 +156,4 @@
 
   ;; Generate the complete Live .aln Studio & Chaos Director HTML document.
   (def gen-studio-html () -> str
-    (cat (studio-markup) (studio-script-part1) (studio-script-part2))))
+    (site/site-cat (studio-markup) (studio-script-part1) (studio-script-part2))))
