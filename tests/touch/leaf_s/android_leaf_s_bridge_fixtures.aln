@@ -102,8 +102,10 @@
     (cat
       "static jint len_calls, fail_len, late_calls, in_copies;\n"
       "static uint8_t delta_in[2];\n"
-      "int am_bc_apply_delta(const uint8_t *b, size_t bl, const uint8_t *d, size_t dl, uint8_t *out, size_t cap,\n"
-      "                      size_t *ol) {\n"
+      "static bool checked_target;\n"
+      "int am_bc_rebuild_delta(const uint8_t *b, size_t bl, const uint8_t *d, size_t dl, uint8_t *out, size_t cap,\n"
+      "                      size_t *ol, bool check_target) {\n"
+      "  checked_target = check_target;\n"
       "  if (!b || !d || bl != 2 || dl != 2 || cap < 2) return AM_ERR_INVALID;\n"
       "  out[0] = 7;\n"
       "  out[1] = 9;\n"
@@ -155,7 +157,9 @@
       "  if (r || late_calls || len_calls != 2 || in_copies || !pending) return 83;\n"
       "  pending = len_calls = fail_len = 0;\n"
       "  r = DELTA();\n"
-      "  if (r != fresh || late_calls || len_calls != 4 || in_copies != 2 || pending) return 84;\n"
+      "  if (r != fresh || !checked_target || late_calls || len_calls != 4 || in_copies != 2 || pending) return 84;\n"
+      "  r = Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdpUnverified(&env, NULL, delta_in, delta_in + 1);\n"
+      "  if (r != fresh || checked_target || late_calls || pending) return 85;\n"
       "  return 0;\n"
       "}\n"))
 

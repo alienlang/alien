@@ -176,6 +176,8 @@ public final class AlienJniBridge {
     public static native byte[]  nativeHotReload(long handle, byte[] ambc, byte[] optViewportAmev, long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeHotReloadDiff(long handle, byte[] ambc, byte[] optViewportAmev, long[] outMeta, int[] outReceipts);
     public static native byte[]  nativeHotReloadLive(long handle, byte[] ambc, byte[] optViewportAmev, int flags, long[] outMeta, int[] outReceipts);
+    // Load these bytes before using or saving them.
+    static native byte[] nativeApplyDeltaAmdpUnverified(byte[] base, byte[] amdp);
     public static native byte[]  nativeApplyDeltaAmdp(byte[] baseAmbc, byte[] amdp);
     public static native int     nativeTapeStart(long handle);
     public static native int     nativeTapeStop(long handle);

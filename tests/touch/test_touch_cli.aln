@@ -4,7 +4,7 @@
 (import image :as img)
 (import png :as png)
 (import result :as res)
-(import touch_native_support :only (dbm-host-alien-target))
+(import touch_native_support :only (dbm-host-alien-target jni-core-link))
 
 ;; Accumulate failures so an APK setup error does not hide a broken watch loop.
 (def- check ((ok bool) (label str)) -> i64 !io
@@ -461,6 +461,276 @@
        "  }\n"
        "}\n"))
 
+;; Emit JVM checks for a hub replacement and wakeups during reconnect backoff.
+(def- java-recovery-session-checks () -> str
+  (cat
+    "    static Object clientField(AlienDevPushClient client, String name) throws Exception {\n"
+    "        java.lang.reflect.Field field = AlienDevPushClient.class.getDeclaredField(name);\n"
+    "        field.setAccessible(true);\n"
+    "        return field.get(client);\n"
+    "    }\n"
+    "\n"
+    "    static void reconnectDeadline(byte[] key) throws Exception {\n"
+    "        AlienDevPushClientLoopCheck.Peer peer = new AlienDevPushClientLoopCheck.Peer(AlienDevPushClientLoopCheck.REFUSE, 0);\n"
+    "        try (AlienDevPushClient client = new AlienDevPushClient(peer.server.getLocalPort(), key, new AlienDevPushClientLoopCheck.Recorder())) {\n"
+    "            client.start();\n"
+    "            Thread worker = (Thread) clientField(client, \"worker\");\n"
+    "            Object lock = clientField(client, \"lock\");\n"
+    "            need(AlienDevPushClientLoopCheck.until(() -> peer.count() == 3 && worker.getState() == Thread.State.TIMED_WAITING, 3000),\n"
+    "                \"worker waits on the third refusal\");\n"
+    "            synchronized (lock) { lock.notifyAll(); }\n"
+    "            need(AlienDevPushClientLoopCheck.until(() -> peer.count() == 4 && worker.getState() == Thread.State.TIMED_WAITING, 2000)\n"
+    "                && peer.gap(2) >= 350, \"a wakeup in the same generation honors the reconnect deadline\");\n"
+    "            java.lang.reflect.Method request = AlienDevPushClient.class.getDeclaredMethod(\"requestFull\", int.class, byte[].class, long.class);\n"
+    "            request.setAccessible(true);\n"
+    "            request.invoke(client, clientField(client, \"generation\"), new byte[8], 1L);\n"
+    "            need(AlienDevPushClientLoopCheck.until(() -> peer.count() >= 5, 2000)\n"
+    "                && peer.gap(3) < 700, \"a full request in a new generation interrupts the reconnect deadline\");\n"
+    "        } finally { peer.close(); }\n"
+    "    }\n"
+    "\n"
+    "    static int hubPort(Process hub) throws Exception {\n"
+    "        String ready = AlienDevPushClientLoopCheck.line(hub.getInputStream());\n"
+    "        need(ready.startsWith(\"LISTEN \"), \"session recovery hub ready\");\n"
+    "        return Integer.parseInt(ready.substring(7).trim());\n"
+    "    }\n"
+    "\n"
+    "    static void recoverAcrossSessions(String tool, String keyPath, byte[] key,\n"
+    "            AlienTouchHost host, byte[] base, byte[] delta, byte[] badFull) throws Exception {\n"
+    "        ProcessBuilder launch = new ProcessBuilder(tool, \"push-hub\", \"0\", \"--key\", keyPath)\n"
+    "            .redirectError(ProcessBuilder.Redirect.INHERIT);\n"
+    "        Process first = launch.start();\n"
+    "        try {\n"
+    "            Process second = launch.start();\n"
+    "            try {\n"
+    "                int port1 = hubPort(first), port2 = hubPort(second);\n"
+    "                String seed = \"S 0 \" + base.length + \"\\n\";\n"
+    "                need(AlienDevPushClientLoopCheck.cmd(first, seed, base).equals(\"OK 0 0\")\n"
+    "                    && AlienDevPushClientLoopCheck.cmd(second, seed, base).equals(\"OK 0 0\"), \"seed both hub sessions\");\n"
+    "                AlienDevPushClientLoopCheck.Peer peer = new AlienDevPushClientLoopCheck.Peer(AlienDevPushClientLoopCheck.RELAY, port1);\n"
+    "                AlienDevPushClient.HostListener listener = new AlienDevPushClient.HostListener(host, null, base);\n"
+    "                try (AlienDevPushClient client = new AlienDevPushClient(peer.server.getLocalPort(), key, listener)) {\n"
+    "                    long initialEpoch = host.getActiveCodeEpoch();\n"
+    "                    client.start();\n"
+    "                    need(AlienDevPushClientLoopCheck.until(() -> host.getActiveCodeEpoch() == initialEpoch + 1, 3000),\n"
+    "                        \"session 1 commits its initial full image\");\n"
+    "                    settle(first);\n"
+    "                    long epoch = host.getActiveCodeEpoch();\n"
+    "                    need(AlienDevPushClientLoopCheck.cmd(first, \"P 2 5 \" + delta.length + \" \" + badFull.length + \"\\n\", delta, badFull)\n"
+    "                        .startsWith(\"OK 1 \"), \"send refused revision 5 in session 1\");\n"
+    "                    need(AlienDevPushClientLoopCheck.until(() -> peer.count() == 2, 3000),\n"
+    "                        \"session 1 revision 5 requests a full image\");\n"
+    "                    settle(first);\n"
+    "                    peer.hubPort = port2;\n"
+    "                    AlienDevPushClientLoopCheck.closeQuietly(peer.relayed);\n"
+    "                    settle(second);\n"
+    "                    need(AlienDevPushClientLoopCheck.until(() -> host.getActiveCodeEpoch() == epoch + 1, 3000)\n"
+    "                        && peer.count() == 3, \"session 2 commits its initial full image\");\n"
+    "                    need(AlienDevPushClientLoopCheck.cmd(second, \"P 2 1 \" + delta.length + \" \" + base.length + \"\\n\", delta, base)\n"
+    "                        .startsWith(\"OK 1 \"), \"send refused revision 1 in session 2\");\n"
+    "                    need(AlienDevPushClientLoopCheck.until(() -> peer.count() == 4 && host.getActiveCodeEpoch() == epoch + 2, 3000)\n"
+    "                        && Arrays.equals(listener.lastAmbc(), base), \"session 2 revision 1 requests and commits a full image\");\n"
+    "                } finally { peer.close(); }\n"
+    "            } finally { second.destroy(); }\n"
+    "        } finally { first.destroy(); }\n"
+    "    }\n"
+    "\n"
+))
+
+;; Small JVM entry point for the Android SDK boundary. It uses the real host, JNI and reference peer.
+(def- java-recovery-harness () -> str
+  (cat
+    "import com.alien.touch.AlienTouchHost;\n"
+    "import com.alien.touch.HeadlessAndroidBackend;\n"
+    "import com.alien.touch.sdk.AlienDevPushClient;\n"
+    "import java.nio.file.Files;\n"
+    "import java.nio.file.Paths;\n"
+    "import java.util.Arrays;\n"
+    "import java.util.concurrent.CountDownLatch;\n"
+    "import java.util.concurrent.TimeUnit;\n"
+    "import android.os.Handler;\n"
+    "\n"
+    "public final class AndroidDeltaRecovery {\n"
+    "    private AndroidDeltaRecovery() {}\n"
+    "    static void need(boolean ok, String what) { AlienDevPushClientLoopCheck.need(ok, what); }\n"
+    "    static void settle(Process hub) throws Exception {\n"
+    "        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);\n"
+    "        while (!AlienDevPushClientLoopCheck.cmd(hub, \"P 5 0 0 0\\n\").startsWith(\"OK 1 \")) {\n"
+    "            if (System.nanoTime() >= deadline) throw new AssertionError(\"hub did not admit the reloaded client\");\n"
+    "            Thread.sleep(5);\n"
+    "        }\n"
+    "    }\n"
+    (java-recovery-session-checks)
+    "    public static void main(String[] args) throws Exception {\n"
+    "        byte[] base = Files.readAllBytes(Paths.get(args[2]));\n"
+    "        byte[] delta = new byte[84], badFull = base.clone();\n"
+    "        System.arraycopy(new byte[]{'A', 'M', 'D', 'P', 1}, 0, delta, 0, 5);\n"
+    "        System.arraycopy(base, base.length - 32, delta, 8, 32);\n"
+    "        System.arraycopy(delta, 8, delta, 40, 32);\n"
+    "        delta[40] ^= 1;\n"
+    "        badFull[badFull.length - 1] ^= 1;\n"
+    "        String keyPath = args[1] + \"/recovery.key\";\n"
+    "        Process hub = new ProcessBuilder(args[0], \"push-hub\", \"0\", \"--key-out\", keyPath)\n"
+    "            .redirectError(ProcessBuilder.Redirect.INHERIT).start();\n"
+    "        HeadlessAndroidBackend backend = new HeadlessAndroidBackend();\n"
+    "        try (AlienTouchHost host = new AlienTouchHost(0, backend)) {\n"
+    "            String ready = AlienDevPushClientLoopCheck.line(hub.getInputStream());\n"
+    "            need(ready.startsWith(\"LISTEN \"), \"recovery hub ready\");\n"
+    "            byte[] key = Files.readAllBytes(Paths.get(keyPath));\n"
+    "            need(AlienDevPushClientLoopCheck.cmd(hub, \"S 0 \" + base.length + \"\\n\", base).equals(\"OK 0 0\"), \"seed good image\");\n"
+    "            need(host.loadBytecode(base) == 0 && host.sendViewport(16, 390 * 16, 844 * 16, 0, 0) == 0,\n"
+    "                \"real JNI mounts the original image\");\n"
+    "            AlienDevPushClientLoopCheck.Peer peer = new AlienDevPushClientLoopCheck.Peer(AlienDevPushClientLoopCheck.RELAY, Integer.parseInt(ready.substring(7).trim()));\n"
+    "            int[] full = {0}, deltas = {0};\n"
+    "            AlienDevPushClient.HostListener listener = new AlienDevPushClient.HostListener(host, null, base);\n"
+    "            AlienDevPushClient.Listener decorator = new AlienDevPushClient.Listener() {\n"
+    "                @Override public void onFullAmbc(long seq, byte[] bytes) { listener.onFullAmbc(seq, bytes); full[0]++; }\n"
+    "                @Override public void onDeltaAmdp(long seq, byte[] bytes) { listener.onDeltaAmdp(seq, bytes); deltas[0]++; }\n"
+    "                @Override public void onDiagError(long seq, String msg) { listener.onDiagError(seq, msg); }\n"
+    "                @Override public void onReplayAmbc(long seq, byte[] bytes) { listener.onReplayAmbc(seq, bytes); full[0]++; }\n"
+    "            };\n"
+    "            try (AlienDevPushClient client = new AlienDevPushClient(peer.server.getLocalPort(), key, decorator)) {\n"
+    "                client.start();\n"
+    "                need(AlienDevPushClientLoopCheck.until(() -> full[0] == 1, 3000), \"initial full image delivered\");\n"
+    "                settle(hub);\n"
+    "                long epoch = host.getActiveCodeEpoch();\n"
+    "                need(AlienTouchHost.applyDeltaAmdp(base, delta) == null, \"standalone apply rejects the bad digest\");\n"
+    "                need(AlienDevPushClientLoopCheck.cmd(hub, \"P 2 1 \" + delta.length + \" \" + badFull.length + \"\\n\", delta, badFull)\n"
+    "                    .startsWith(\"OK 1 \"), \"send bad delta and bad recovery snapshot\");\n"
+    "                need(AlienDevPushClientLoopCheck.cmd(hub, \"P 2 2 \" + delta.length + \" \" + badFull.length + \"\\n\", delta, badFull)\n"
+    "                    .startsWith(\"OK 1 \"), \"queue another delta on the first connection\");\n"
+    "                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);\n"
+    "                while (Handler.MAIN_QUEUE.size() < 2 && System.nanoTime() < deadline) Thread.sleep(5);\n"
+    "                need(Handler.MAIN_QUEUE.size() == 2, \"two deltas queued before the first failure\");\n"
+    "                Object lock = clientField(client, \"lock\");\n"
+    "                CountDownLatch sleeping = new CountDownLatch(1), woken = new CountDownLatch(1);\n"
+    "                AlienDevPushClientLoopCheck.daemon(() -> {\n"
+    "                    synchronized (lock) {\n"
+    "                        sleeping.countDown();\n"
+    "                        try { lock.wait(); woken.countDown(); } catch (InterruptedException ignored) {}\n"
+    "                    }\n"
+    "                });\n"
+    "                need(sleeping.await(2, TimeUnit.SECONDS), \"test waiter is parked on the reconnect lock\");\n"
+    "                Thread worker = (Thread) clientField(client, \"worker\");\n"
+    "                synchronized (lock) {\n"
+    "                    need(AlienDevPushClientLoopCheck.cmd(hub, \"P 3 3 1 0\\n\", new byte[]{'x'})\n"
+    "                        .startsWith(\"OK 1 \"), \"send a diagnostic while the receive worker cannot update resume state\");\n"
+    "                    deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);\n"
+    "                    while (worker.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(5);\n"
+    "                    need(worker.getState() == Thread.State.BLOCKED, \"verified frame is waiting to update resume state\");\n"
+    "                    Handler.MAIN_QUEUE.remove().run();\n"
+    "                }\n"
+    "                need(woken.await(2, TimeUnit.SECONDS), \"a full request wakes the reconnect wait\");\n"
+    "                Handler.MAIN_QUEUE.remove().run();\n"
+    "                need(deltas[0] == 1, \"the stale queued delta does not reach the Java host\");\n"
+    "                need(host.getActiveCodeEpoch() == epoch && Arrays.equals(listener.lastAmbc(), base),\n"
+    "                    \"bad delta preserved the epoch and saved base\");\n"
+    "                need(AlienDevPushClientLoopCheck.until(() -> full[0] == 2, 3000) && peer.count() == 2, \"exactly one full-image request\");\n"
+    "                need(host.getActiveCodeEpoch() == epoch && Arrays.equals(listener.lastAmbc(), base),\n"
+    "                    \"rejected full image preserved the epoch and saved base\");\n"
+    "                need(!AlienDevPushClientLoopCheck.until(() -> full[0] > 2 || peer.count() > 2, 650), \"no retry loop\");\n"
+    "                settle(hub);\n"
+    "                byte[] good = delta.clone();\n"
+    "                good[40] ^= 1;\n"
+    "                byte[] fromBad = good.clone();\n"
+    "                fromBad[39] ^= 1;\n"
+    "                need(AlienDevPushClientLoopCheck.cmd(hub, \"P 2 4 \" + fromBad.length + \" \" + base.length + \"\\n\", fromBad, base)\n"
+    "                    .startsWith(\"OK 1 \"), \"publish a good image whose delta needs the rejected base\");\n"
+    "                need(AlienDevPushClientLoopCheck.until(() -> full[0] == 3, 3000)\n"
+    "                    && peer.count() == 3 && host.getActiveCodeEpoch() == epoch + 1\n"
+    "                    && Arrays.equals(listener.lastAmbc(), base), \"good image recovers after consecutive bad edits\");\n"
+    "                settle(hub);\n"
+    "                for (int seq = 5; seq <= 6; seq++) {\n"
+    "                    long wantEpoch = epoch + seq - 3;\n"
+    "                    need(AlienDevPushClientLoopCheck.cmd(hub, \"P 2 \" + seq + \" \" + good.length + \" \" + base.length + \"\\n\", good, base)\n"
+    "                        .startsWith(\"OK 1 \"), \"publish a good delta from the recovered base\");\n"
+    "                    need(AlienDevPushClientLoopCheck.until(() -> host.getActiveCodeEpoch() == wantEpoch, 3000)\n"
+    "                        && peer.count() == 3 && full[0] == 3, \"good delta commits on the recovery connection\");\n"
+    "                }\n"
+    "                host.invalidateMeasureEnvDeferred();\n"
+    "                int before = deltas[0];\n"
+    "                need(AlienDevPushClientLoopCheck.cmd(hub, \"P 2 7 \" + good.length + \" 0\\n\", good)\n"
+    "                    .startsWith(\"OK 1 \"), \"send a valid delta with stale measurements to a hub without a snapshot\");\n"
+    "                need(AlienDevPushClientLoopCheck.until(() -> deltas[0] >= before + 7, 3000)\n"
+    "                    && full[0] == 3 && peer.count() == 4 && host.getActiveCodeEpoch() == epoch + 3\n"
+    "                    && Arrays.equals(listener.lastAmbc(), base), \"one snapshot request, then six replayed deltas preserve the base\");\n"
+    "                need(!AlienDevPushClientLoopCheck.until(() -> peer.count() > 4, 650), \"no second full request for replayed edits\");\n"
+    "                host.sendViewport(16, 390 * 16, 844 * 16, 0, 0);\n"
+    "                need(AlienDevPushClientLoopCheck.cmd(hub, \"P 4 8 \" + base.length + \" \" + base.length + \"\\n\", base, base)\n"
+    "                    .startsWith(\"OK 1 \"), \"send a valid replay on the recovery connection\");\n"
+    "                need(AlienDevPushClientLoopCheck.until(() -> full[0] == 4, 3000)\n"
+    "                    && peer.count() == 4 && host.getActiveCodeEpoch() == epoch + 4, \"replay committed on the same connection\");\n"
+    "                need(AlienDevPushClientLoopCheck.cmd(hub, \"P 2 9 \" + delta.length + \" \" + base.length + \"\\n\", delta, base)\n"
+    "                    .startsWith(\"OK 1 \"), \"send a newer refused delta after the replay\");\n"
+    "                need(AlienDevPushClientLoopCheck.until(() -> full[0] == 5, 3000)\n"
+    "                    && peer.count() == 5 && host.getActiveCodeEpoch() == epoch + 5\n"
+    "                    && Arrays.equals(listener.lastAmbc(), base), \"newer refused delta requests another full image\");\n"
+    "            } finally { peer.close(); }\n"
+    "            recoverAcrossSessions(args[0], keyPath, key, host, base, delta, badFull);\n"
+    "            reconnectDeadline(key);\n"
+    "            delta[40] ^= 1;\n"
+    "            int reset = AlienTouchHost.RELOAD_FLAG_FORCE_RESET;\n"
+    "            need(host.hotReloadDeltaAmdp(base, delta, reset, null) == 0, \"commit with no callback\");\n"
+    "            backend.setOnNextMutationHook(host::close);\n"
+    "            need(host.hotReloadDeltaAmdp(base, delta, reset, bytes -> { throw new AssertionError(\"closed host published base\"); }) < 0\n"
+    "                && host.isClosed(), \"close during a turn does not publish a successful reload\");\n"
+    "            listener.onDeltaAmdp(4, delta);\n"
+    "            listener.onFullAmbc(4, base);\n"
+    "            listener.onReplayAmbc(4, base);\n"
+    "            need(Arrays.equals(listener.lastAmbc(), base), \"closed host ignores later image frames\");\n"
+    "            System.out.println(\"PASS_ANDROID_DELTA_RECOVERY\");\n"
+    "        } finally { hub.destroy(); }\n"
+    "    }\n"
+    "}\n"
+))
+
+;; Build and run the SDK recovery test with the same core and JNI objects as the Android host.
+(def- android-recovery-check ((dir str) (cls str) (jar str) (javac str) (java str) (tool str) (timeout str) (ambc str) (cc str))
+  -> i64 (!io !fs !fs-ro !exec)
+  (let* ((wd (cat dir "/java-push-loop"))
+         (cp (cat wd ":" cls ":" jar))
+         (home (sh/getenv-or "JAVA_HOME" ""))
+         (target (dbm-host-alien-target))
+         (jni (cat wd "/jni.o")) (host (cat wd "/host.o")) (shim (cat wd "/host.c"))
+         (harness (cat wd "/AndroidDeltaRecovery.java"))
+         (legacy (cat wd "/legacy"))
+         (dso (cat wd "/libalien_touch_jni.so")))
+    (cond
+      ((not (sh/file-p (cat home "/include/jni.h")))
+       (progn (print "[SKIP] CLI Android JNI delta recovery: JAVA_HOME must point to a JDK with include/jni.h") 0))
+      (t
+       (write-file harness (java-recovery-harness))
+       (sh/mkdir-p legacy)
+       (let* ((c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all,-options" "-Werror" "-cp" cp
+                                   "-sourcepath" "ext/touch/android/src/main/java" "-d" wd harness) ""))
+              (flags (list "build/alien" "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir" "--file"))
+              (c2 (if (= (at c1 0) 0)
+                    (sh/exec-cmd (append flags (list "lib/touch/am_jni_leaf_s.aln" "--out-obj" jni)) "") c1))
+              (c3 (if (= (at c2 0) 0)
+                    (sh/exec-cmd (append flags (list "ext/touch/android/am_android_leaf_s.aln" "--out-obj" host)) "") c2))
+              (c4 (if (= (at c3 0) 0)
+                    (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/android/gen_android_leaf_jni.aln" shim) "") c3))
+              (link-args (append (list cc "-std=c11" "-shared" "-fPIC" "-O2" "-pthread" "-Iext/touch/core"
+                                       (cat "-I" home "/include") (cat "-I" home "/include/linux")
+                                       "ext/touch/android/am_jni_bridge.c" shim jni host)
+                                 (jni-core-link wd)))
+              (link (if (= (at c4 0) 0) (sh/exec-cmd (append link-args (list "-o" dso)) "") c4))
+              (run-args (list timeout "-k" "2" "20" java "-Xcheck:jni"))
+              (r (if (= (at link 0) 0)
+                   (sh/exec-cmd (append run-args (list (cat "-Djava.library.path=" wd)
+                                "-cp" cp "AndroidDeltaRecovery" tool wd ambc)) "") link))
+              (old (if (= (at r 0) 0)
+                     (sh/exec-cmd (append link-args (list
+                        "-DJava_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdpUnverified=legacy_hidden_delta"
+                        "-o" (cat legacy "/libalien_touch_jni.so"))) "") r))
+              (compat (if (= (at old 0) 0)
+                        (sh/exec-cmd (append run-args (list (cat "-Djava.library.path=" legacy)
+                                     "-cp" cp "AndroidDeltaRecovery" tool legacy ambc)) "") old)))
+         (+ (result "Android SDK delta recovery against current JNI"
+                    r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_ANDROID_DELTA_RECOVERY")))
+            (result "Android SDK checked fallback against JNI without the new entry"
+                    compat (and (= (at compat 0) 0) (s/contains (at compat 1) "PASS_ANDROID_DELTA_RECOVERY")))))))))
+
 ;; AlienDevPushClient's own connect loop on a plain JVM, with the android.os stubs of
 ;; tests/touch/wave3_loader_test ahead of android.jar: listeners that stall the handshake lose the client
 ;; within its 5 s budget, refused connections back off, and only a verified frame restarts the backoff.
@@ -484,14 +754,14 @@
 
 ;; Compile AlienDevPushClient.java under --release 8 -Xlint:all,-options -Werror (JDK 21 calls release 8 itself
 ;; obsolete; every code lint stays an error), verify AMDV framing and, given the reference peer, run the live session.
-(def- android-push-client-check ((dir str) (tool (? str)) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
+(def- android-push-client-check ((dir str) (tool (? str)) (timeout str) (ambc str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((sdk (sh/getenv-or "ANDROID_HOME" ""))
          (jdk (sh/getenv-or "JAVA_HOME" ""))
          (jar (cat sdk "/platforms/android-35/android.jar"))
          (javac (if (equal jdk "") (sh/which "javac") (cat jdk "/bin/javac")))
          (java (if (equal jdk "") (sh/which "java") (cat jdk "/bin/java"))))
     (if (or (null javac) (not (sh/exec-p javac)) (not (sh/file-p jar)))
-      (progn (print "[SKIP] CLI AlienDevPushClient.java: javac or ANDROID_HOME SDK 35 not configured") 0)
+      (progn (print "[SKIP] CLI Android push and JNI delta recovery require javac and ANDROID_HOME with SDK 35") 0)
       (let* ((cls (cat dir "/java-push"))
              (hsrc (cat dir "/AmdvFrameCheck.java"))
              (_m (sh/mkdir-p cls))
@@ -514,7 +784,10 @@
               (+ f1 (result (if (null tool) "AlienDevPushClient pure-JVM AMDV frame parser roundtrip"
                               "AlienDevPushClient AMDV v2 live session against the push hub")
                             r2 (and (= (at c2 0) 0) (= (at r2 0) 0) (s/contains (at r2 1) want)))
-                 (if (null tool) 0 (android-push-loop-check javac java jar cls dir tool timeout))))))))))
+                 (if (null tool) 0
+                   (let ((loop (android-push-loop-check javac java jar cls dir tool timeout)))
+                     (+ loop (if (or (not (= loop 0)) (null cc)) 0
+                               (android-recovery-check dir cls jar javac java tool timeout ambc cc)))))))))))))
 
 ;; The web dev client's keyed AMDV v2 path end to end against the reference peer's push hub. The driver relays
 ;; between the two over ACR sockets, so it is a compiled --acr program like the peer.
@@ -585,7 +858,7 @@
       ((not (= (at hb 0) 0)) (result "AMDV push harness compilation" hb nil))
       (t (+ (late-peer cli app dir ambc tool timeout) (chatty-host cli app dir tool timeout)
             (push-hub-tests dir tool ambc harness timeout) (daemon-tests app dir tool harness timeout)
-            (android-push-client-check dir tool timeout) (web-push-check dir tool timeout))))))
+            (android-push-client-check dir tool timeout ambc cc) (web-push-check dir tool timeout))))))
 
 ;; Verify simultaneous multi-target fanout (native HMAC peer + Web alien-dev-v1 frame + Android AMBC).
 (def- multitarget-fanout ((cli str) (app str) (dir str) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1648,7 +1921,7 @@
              (ipd (init-pack-diag-check cli out)) (ios (ios-package-checks cli out))
              (k (apk cli app product))
              (a (a11y-lint-checks cli app out))
-             (j (if (null cc) (android-push-client-check out nil timeout) 0))
+             (j (if (null cc) (android-push-client-check out nil timeout "" nil) 0))
              (w (web-diag-hud-check))
              (vh (if (= b 0) (dev-host-vm-checks out (cat product "/reference.ambc")) 1))
              (ne (native-eject-fs-checks out timeout))

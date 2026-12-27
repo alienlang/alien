@@ -182,6 +182,26 @@ public final class AlienTouchHost implements AutoCloseable {
     public int bindEmbeddedAot()                  { checkOwnerAndOpen(); return AlienJniBridge.nativeBindEmbeddedAot(handle); }
     public static byte[] applyDeltaAmdp(byte[] baseAmbc, byte[] amdp) { return AlienJniBridge.nativeApplyDeltaAmdp(baseAmbc, amdp); }
 
+    private static volatile boolean checkedDelta;
+
+    /** Apply a development delta and publish the rebuilt bytes only after reload commits. */
+    public int hotReloadDeltaAmdp(byte[] base, byte[] amdp, int flags, java.util.function.Consumer<byte[]> accepted) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        byte[] candidate = null;
+        if (!checkedDelta) try {
+            candidate = AlienJniBridge.nativeApplyDeltaAmdpUnverified(base, amdp);
+        } catch (UnsatisfiedLinkError olderLibrary) {
+            checkedDelta = true;
+        }
+        if (checkedDelta) candidate = applyDeltaAmdp(base, amdp);
+        if (candidate == null) return AmProtocol.AM_ERR_VERIFY;
+        int rc = hotReloadLive(candidate, flags);
+        if (closed && rc == AmProtocol.AM_OK) return AmProtocol.AM_ERR_INVALID;
+        if (rc == AmProtocol.AM_OK && accepted != null) accepted.accept(candidate);
+        return rc;
+    }
+
     private int runReloadOp(int mode, byte[] ambc, byte[] optViewportAmev, int flags) {
         checkOwnerAndOpen();
         if (turnInProgress) return AmProtocol.AM_ERR_BUSY;

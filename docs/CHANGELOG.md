@@ -403,6 +403,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   slots, and how the iOS reconciler grows its arrays without overflowing or looping forever.
 - **`alien-lean --alien-s --slice-roots`** extracts the `--roots` closure from a leaf file that also holds raw pointers and
   constant tables, which used to block every proof about their neighbours. Without the flag, every leaf is still validated.
+- **Touch development reload:** Web, Android, and iOS clients hash the base and check the rebuilt target once in the VM's
+  own slot. `am_bc_apply_delta_unverified` defers the target check to load. Standalone C, Web, and Android apply
+  still check both digests. Web and Android request at most one full image per recoverable refused delta.
+  Both can recover from a newer refusal after a bad snapshot, and replayed edits cannot start another
+  request. The once-per-generation recovery guarantee applies to a single hub and excludes two hubs
+  that alternate without sending full images. Web retries a full image if a font or pixel-density
+  change invalidates its measurements.
 - JPEG encoder tests now cover the portable path on machines without native JPEG row kernels.
 - **AlienDB Mobile engine suites in shards:** The native C suite and the sealed end-to-end suite each ran in one
   process against a 300-second limit and hit it on slow machines, even alone. They now run as eight and six

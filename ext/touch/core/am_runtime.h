@@ -815,26 +815,16 @@ int am_app_hot_reload_authenticated(AmApp *app, AmReloadAuth *auth,
                                     uint8_t out_host_mac[32]);
 #endif
 
-/* ========================================================================= */
-/* Wave 10 Track B: Dev-only AMDP v1 delta patcher, structural field-name    */
-/* State migration + am_app_hot_reload_live, deterministic AMEV gesture-tape */
-/* replay. Zero bytes added to AmApp: AmDevTape and AmLiveReloadReport are   */
-/* caller-owned structs. Under -DALIEN_TOUCH_RELEASE none of these symbols   */
-/* exist (strict audit by tests/touch/run_touch_tests.aln).                  */
-/* ========================================================================= */
+/* Development-only AMDP, state migration and gesture tape APIs.
+ * Reload reports and tapes are caller-owned. Release builds omit these symbols. */
 
-/* AMDP v1 delta-patch applicator: validates the base AMBC + AMDP strictly,
- * rebuilds the full target AMBC into caller-owned out_ambc (appending new
- * consts/strings, splicing patched function code, updating pc_start/pc_end
- * and header counts, preserving AMSD descriptor verbatim, writing trailing
- * SHA-256). The output buffer must not overlap either input buffer. The
- * applicator verifies that the result matches amdp.target_sha256 before
- * returning AM_OK. Returns AM_ERR_INVALID on malformed AMDP, AM_ERR_VERIFY
- * on bad base SHA-256 or any AMBC limit violation, AM_ERR_UTF8 on invalid
- * new string, AM_ERR_OOM when out_cap is too small. */
-int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
-                      const uint8_t *amdp, size_t amdp_len,
-                      uint8_t *out_ambc, size_t out_cap, size_t *out_len);
+/* Applies an AMDP v1 patch and checks both digests. Inputs must be stable and disjoint from output. */
+int am_bc_apply_delta(const uint8_t *base, size_t len, const uint8_t *patch, size_t patch_len,
+                      uint8_t *out, size_t cap, size_t *out_len);
+/* Rebuilds an unverified target. Load it before any other use or verify with am_bc_verify_profile.
+ * Replace the saved base only after the reload has committed. The same input rules apply. */
+int am_bc_apply_delta_unverified(const uint8_t *base, size_t len, const uint8_t *patch, size_t patch_len,
+                                 uint8_t *out, size_t cap, size_t *out_len);
 
 #define AM_RELOAD_FLAG_DIFF         (1U << 0)
 #define AM_RELOAD_FLAG_AUTO_MIGRATE (1U << 1)
@@ -917,36 +907,15 @@ int  am_dev_tape_replay_reload(AmApp *app, const AmDevTape *tape,
 #endif
 #endif
 
-/* Private dev ABI. test_reload_leaf_s checks all offsets and types against --emit-header. */
+/* Private dev ABI. test_reload_leaf_s checks leaf prototypes and the C plan size and cursor. */
 #ifndef ALIEN_TOUCH_RELEASE
-typedef struct {
-    uint32_t const_count;
-    uint32_t str_count;
-    uint32_t fn_count;
-    uint32_t span_words;
-    uint32_t str_pool_bytes;
-    uint32_t str_entries_off;
-    uint32_t str_bytes_off;
-    uint32_t fn_table_off;
-    uint32_t code_off;
-    uint32_t desc_len;
-    uint32_t desc_off;
-} AmReloadLayout;
-typedef struct { /* AMDP cursor and totals, driven by am_reload_s_next */
-    AmReloadLayout base;
-    uint32_t new_consts;
-    uint32_t new_strs;
-    uint32_t growth;
-    uint32_t pos;
-    uint32_t str_idx;
-    uint32_t fixed_size;
-    uint32_t words;
-} AmReloadPlan;
+enum { AM_RELOAD_PLAN_WORDS = 18, AM_RELOAD_PLAN_POS = 14 };
 AM_CORE_LEAF_HIDDEN int64_t am_reload_s_base(const uint8_t *blob, int64_t len, uint32_t *layout);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_patch_words(const uint8_t *patch, int64_t len, int64_t pos,
-                                                 const uint8_t *fns, int64_t fns_len, int64_t count,
-                                                 int64_t base_words, uint32_t *offsets);
-AM_CORE_LEAF_HIDDEN int64_t am_reload_s_consts(const uint8_t *entries, int64_t len, int64_t out_strs);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_finish(const uint8_t *patch, int64_t patch_len, const uint8_t *base,
+                                              int64_t base_len, uint32_t *plan, int64_t cap);
+AM_CORE_LEAF_HIDDEN int64_t am_reload_s_schema_hex(uint8_t *out, int64_t hash);
+AM_CORE_LEAF_HIDDEN int am_bc_rebuild_delta(const uint8_t *base, size_t len, const uint8_t *patch,
+                                           size_t patch_len, uint8_t *out, size_t cap, size_t *out_len, bool check_target);
 AM_CORE_LEAF_HIDDEN int64_t am_reload_s_next(const uint8_t *p, int64_t len, uint32_t *plan);
 AM_CORE_LEAF_HIDDEN int64_t am_reload_s_emit(uint8_t *out, int64_t out_len, const uint8_t *base, int64_t base_len,
                                              const uint8_t *p, int64_t len, const uint32_t *plan);

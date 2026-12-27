@@ -101,3 +101,35 @@
             (return -1))))
       (set! p (+ p 12)))
     (return 0)))
+
+;; Reinterpret the first word after the shared plan as the replacement-offset table.
+(def- rl_offsets ((plan (ptr u32 mut))) -> (values (ptr u32 mut) i64)
+  (return (values (+ (ptr-addr plan) 72) 0)))
+
+;; Finish a validated cursor: index replacements, admit output size, then check new constants.
+(def am_reload_s_finish ((patch (slice u8)) (base (slice u8)) (plan (ptr u32 mut)) (cap i64)) -> i64
+  (let-mv ((offsets (ptr u32 mut)) (ignored i64)) (call-leaf rl_offsets plan)
+    (let ((fn_off i64 (ptr-load-u32 plan (shr (offsetof AmReloadBase fn_table_off) 2)))
+          (fn_count i64 (ptr-load-u32 plan (shr (offsetof AmReloadBase fn_count) 2)))
+          (span i64 (ptr-load-u32 plan (shr (offsetof AmReloadBase span_words) 2)))
+          (pos i64 (ptr-load-u32 plan 14)))
+      (slice-sub fns base fn_off (* fn_count 12))
+      (let ((words i64 (call-leaf am_reload_s_patch_words patch pos fns (load-u16 patch 80) span offsets)))
+        (if (< words 0) (return words))
+        (let ((need i64 (+ (ptr-load-u32 plan 16) (shl words 2))))
+          (if (> need 4194304) (return -1))
+          (if (> need cap) (return -7))
+          (slice-sub entries patch 84 (* (ptr-load-u32 plan 11) 12))
+          (if (!= (call-leaf am_reload_s_consts entries (+ (ptr-load-u32 plan 1) (ptr-load-u32 plan 12))) 0)
+            (return -1))
+          (ptr-put-u32! plan 17 (bit-and words 4294967295))
+          (return need))))))
+
+;; Spell the old schema hash as exactly 16 lowercase hex digits for explicit State migration.
+(def am_reload_s_schema_hex ((out (ptr u8 mut)) (hash i64)) -> i64
+  (let ((i i64 0))
+    (while (< i 16)
+      (let ((n i64 (bit-and (shr hash (- 60 (* i 4))) 15)))
+        (ptr-put-u8! out i (+ n (if (< n 10) 48 87))))
+      (set! i (+ i 1))))
+  (return 16))

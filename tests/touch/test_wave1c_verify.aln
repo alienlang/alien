@@ -272,9 +272,13 @@
       (check (= (at r 0) 0)
              (cat "Wave 1C Lean amdpHeaderValid/devTapeRecord vector parity failed: " (at r 1) (at r 2))))))
 
-;; Compile and run the C11 differential probe against unmodified am_reload.c plus two guard controls:
-;; Control A relaxes only the output `need > AM_BC_MAX_BYTES` check (must still pass via `amdp_len > AM_BC_MAX_BYTES`);
-;; Control B also relaxes `amdp_len > AM_BC_MAX_BYTES` (must fail at check 18).
+;; Substitute the rebuilt AMDP leaf object in the normal native link inputs.
+(def- replace-leaf ((paths (list str)) (old str) (new str)) -> (list str)
+  (if (null paths) nil
+    (cons (if (equal (car paths) old) new (car paths)) (replace-leaf (cdr paths) old new))))
+
+;; Control A relaxes the output limit in the leaf and the cap passed by C, leaving the input
+;; limit intact. Control B relaxes the C input size check too and must fail vector 18.
 (def- run-c11-amdp-probe ((dir str) (cc str) (base-p str) (tgt-p str) (amdp-p str)) -> i64 (!fs !exec)
   (let* ((c-p (cat dir "/amdp_tape_diff.c"))
          (bin-p (cat dir "/amdp_tape_diff"))
@@ -333,23 +337,33 @@
                    (cat "Wave 1C C11 am_bc_apply_delta/am_dev_tape_record diff probe failed (rc="
                         (str (at run 0)) "): " (at run 1) (at run 2))))
          (orig-rl (read-file "ext/touch/core/am_reload.c"))
-         (ctrl-a-src (s/replace-all orig-rl "if (need > AM_BC_MAX_BYTES) return AM_ERR_INVALID;"
-                                    "if (need > (AM_BC_MAX_BYTES + 262144U)) return AM_ERR_INVALID;"))
-         (ctrl-b-src (s/replace-all ctrl-a-src "amdp_len > AM_BC_MAX_BYTES"
-                                    "amdp_len > (AM_BC_MAX_BYTES + 262144U)")))
-    (check (not (equal orig-rl ctrl-a-src)) "am_reload.c AM_BC_MAX_BYTES output need guard must exist")
-    (check (not (equal ctrl-a-src ctrl-b-src)) "am_reload.c AM_BC_MAX_BYTES input header guard must exist")
+         (leaf-src (read-file "ext/touch/core/am_reload_leaf_s.aln"))
+         (loose-leaf (s/replace-all leaf-src "(if (> need 4194304) (return -1))"
+                                              "(if (> need 4456448) (return -1))"))
+         (loose-src (cat dir "/am_reload_loose.aln"))
+         (loose-obj (cat dir "/am_reload_loose.o"))
+         (ctrl-a-src (s/replace-all orig-rl "(out_cap < AM_BC_MAX_BYTES ? out_cap : AM_BC_MAX_BYTES)" "out_cap"))
+         (ctrl-b-src (s/replace-all ctrl-a-src "patch_len > AM_BC_MAX_BYTES"
+                                               "patch_len > (AM_BC_MAX_BYTES + 262144U)"))
+         (loose-common (replace-leaf common delta-o loose-obj)))
+    (check (not (equal leaf-src loose-leaf)) "reload leaf output limit guard must exist")
+    (check (not (equal orig-rl ctrl-a-src)) "am_reload.c output cap must exist")
+    (check (not (equal ctrl-a-src ctrl-b-src)) "am_reload.c input size guard must exist")
+    (write-file loose-src loose-leaf)
     (write-file ctrl-a-c ctrl-a-src)
     (write-file ctrl-b-c ctrl-b-src)
-    (let* ((acomp (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Iext/touch/core" c-p ctrl-a-c)
-                                       (append common (list "-o" ctrl-a-bin))) ""))
+    (let* ((loose (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
+                                     "--file" loose-src "--out-obj" loose-obj) ""))
+           (_ (check (= (at loose 0) 0) (cat "Wave 1C relaxed reload leaf compile failed: " (at loose 2))))
+           (acomp (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Iext/touch/core" c-p ctrl-a-c)
+                                       (append loose-common (list "-o" ctrl-a-bin))) ""))
            (_ (check (= (at acomp 0) 0) (cat "Wave 1C C11 Control A compile failed: " (at acomp 1) (at acomp 2))))
            (arun (sh/exec-cmd (list ctrl-a-bin base-p tgt-p amdp-p) ""))
            (_ (check (= (at arun 0) 0)
                      (cat "Wave 1C C11 Control A (input guard intact, output guard relaxed) must pass, got rc="
                           (str (at arun 0)))))
            (bcomp (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Iext/touch/core" c-p ctrl-b-c)
-                                       (append common (list "-o" ctrl-b-bin))) ""))
+                                       (append loose-common (list "-o" ctrl-b-bin))) ""))
            (_ (check (= (at bcomp 0) 0) (cat "Wave 1C C11 Control B compile failed: " (at bcomp 1) (at bcomp 2))))
            (brun (sh/exec-cmd (list ctrl-b-bin base-p tgt-p amdp-p) "")))
       (check (= (at brun 0) 18)

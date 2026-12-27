@@ -165,7 +165,7 @@
                  (dev-act (list "{\"k\":\"json\",\"v\":{\"type\":\"hello\",\"protocol\":\"alien-dev-v1\",\"sessionId\":\"a1\",\"app\":\"alienpic\",\"rev\":2}}"
                                 (kbin (w/amdv-legacy-frame 2 10)) (kbin (w/amdv-legacy-frame 2 11)) (kbin (w/amdv-legacy-frame 1 12))
                                 "{\"k\":\"busy\",\"v\":true}" (kbin (w/amdv-legacy-frame 3 13)) (kbin (w/amdv-legacy-frame 4 14))
-                                "{\"k\":\"busy\",\"v\":false}" "{\"k\":\"adv\",\"ms\":1}" "{\"k\":\"json\",\"v\":{\"type\":\"error\",\"rev\":5}}"
+                                "{\"k\":\"busy\",\"v\":false}" "{\"k\":\"adv\",\"ms\":16}" "{\"k\":\"json\",\"v\":{\"type\":\"error\",\"rev\":5}}"
                                 (kbin (w/amdv-legacy-frame 5 15)) "{\"k\":\"json\",\"v\":{\"type\":\"hello\",\"protocol\":\"alien-dev-v1\",\"sessionId\":\"b2\",\"rev\":1}}"
                                 (kbin (w/amdv-legacy-frame 1 16)) "{\"k\":\"close_sock\"}" "{\"k\":\"adv\",\"ms\":250}"
                                 (cat "{\"k\":\"bin\",\"si\":0,\"hex\":" (j/encode (w/amdv-legacy-frame 9 17)) "}") "{\"k\":\"close_cl\"}"))
@@ -218,12 +218,12 @@
                                   "{\"k\":\"close_sock\"}" "{\"k\":\"adv\",\"ms\":500}" (kbin (w/amdv-hello sid2 nh3 2)) (kbin (w/amdv-frame kc3 0 1 0 (w/bytes-of (list 7 7)) nil))))
                 dk (dev-act (list (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil))
                                   "{\"k\":\"busy\",\"v\":true}" "{\"k\":\"dlen\",\"v\":1}" (kbin (w/amdv-frame kc1 1 2 1 (w/bytes-of (list 2)) nil))
-                                  (kbin (w/amdv-frame kc1 2 2 2 (w/bytes-of (list 3)) nil)) (kbin (w/amdv-frame kc1 3 3 3 "boom" nil)) "{\"k\":\"busy\",\"v\":false}" "{\"k\":\"adv\",\"ms\":1}"))
+                                  (kbin (w/amdv-frame kc1 2 2 2 (w/bytes-of (list 3)) nil)) (kbin (w/amdv-frame kc1 3 3 3 "boom" nil)) "{\"k\":\"busy\",\"v\":false}" "{\"k\":\"adv\",\"ms\":16}"))
                 dk (dev-act (list (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil))
                                   "{\"k\":\"busy\",\"v\":true}" "{\"k\":\"dlen\",\"v\":1}" (kbin (w/amdv-frame kc1 1 2 1 (w/bytes-of (list 2)) nil))
                                   "{\"k\":\"close_sock\"}" "{\"k\":\"reconn\"}" (kbin (w/amdv-hello sid2 nh2 2))
                                   (kbin (w/amdv-frame kc-bad 0 1 9 (w/bytes-of (list 6)) nil)) (kbin (w/amdv-hello sid2 nh2 2))
-                                  "{\"k\":\"reconn\"}" "{\"k\":\"busy\",\"v\":false}" "{\"k\":\"adv\",\"ms\":1}"
+                                  "{\"k\":\"reconn\"}" "{\"k\":\"busy\",\"v\":false}" "{\"k\":\"adv\",\"ms\":16}"
                                   (kbin (w/amdv-hello sid1 nh3 2)) (kbin (w/amdv-frame kc3 0 2 2 (w/bytes-of (list 3)) nil))))
                 dk (dev-act (list (kbin (w/amdv-hello sid1 nh1 2)) (kbin (w/amdv-frame kc1 0 1 0 (w/bytes-of (list 1)) nil))
                                   (kbin (w/amdv-frame kc1 1 3 1 "boom" nil)) "{\"k\":\"close_sock\"}" "{\"k\":\"adv\",\"ms\":250}"
@@ -249,6 +249,56 @@
                            (equal (j/jget-str (j/jget-map d8 "st" (map)) "diag" "") "boom")) "DIAG_ERR resume") 1)
         (progn (h/chk-ivec (j/jget-vec d9 "rets" (vec)) (list 250 500 1000 2000 4000 4000 250 500 1000) 0 "backoff")
                (w/chk-eq-i (j/jget-int d9 "timersLen" -1) 0 "backoff timersLen") 1)) 0)))
+
+  ;; A transient core status retains the candidate without closing the socket.
+  (def- pending-without-reconnect (result) -> bool
+    (and (= (j/jget-int (j/jget-map result "st" (map)) "qLen" -1) 1)
+         (not (j/jget-bool (at (j/jget-vec result "socks" (vec)) 0) "closed" nil))))
+
+  ;; A stopped host discards the candidate without reconnecting or showing a dev error.
+  (def- unavailable-without-reconnect (result) -> bool
+    (let ((state (j/jget-map result "st" (map))))
+      (and (= (j/jget-int state "qLen" -1) 0)
+           (not (j/jget-bool (at (j/jget-vec result "socks" (vec)) 0) "closed" nil))
+           (equal (j/jget-str state "diag" "") ""))))
+
+  ;; A successful core status can represent an aborted host turn. Saved bases follow committed epochs.
+  (def- run-dev-publication-tests ((node-bin str)) -> i64 !exec
+    (let* ((key (s/repeat "A" 32)) (nh (s/repeat "N" 32)) (nc (s/repeat "C" 32))
+           (hello (kbin (w/amdv-hello "12345678" nh 2)))
+           (kc (hmac-sha256 key (cat "AMDV2 conn" nh nc)))
+           (delta (kbin (w/amdv-frame kc 0 2 1 (bytes-byte 9) nil)))
+           (setup (dev-keyed (s/bytes-to-hex key) (s/bytes-to-hex nc)))
+           (pfx (cat (sub setup 0 (fx- (len setup) 1)) ",\"bcHex\":\"010203\""))
+           (action (dev-act (list hello "{\"k\":\"dlen\",\"v\":1}" delta)))
+           (r (w/run-shim node-bin (list (cat pfx ",\"freezeEpoch\":true}") action
+                                        (cat pfx ",\"noDelta\":true}") action
+                                        (cat pfx ",\"noDelta\":true,\"oldDelta\":true}") action
+                                        (cat pfx ",\"applyRc\":-16}") action
+                                        (cat pfx ",\"loadRc\":-16}") action
+                                        (cat pfx ",\"loadRc\":-17}") action
+                                        (cat pfx ",\"faultApply\":true}") action
+                                        (cat pfx ",\"destroyCommit\":true}") action)))
+           (aborted (at r 1)) (missing (at r 3)) (older (at r 5)))
+      (h/chk-svec (j/jget-vec aborted "calls" (vec)) (list "delta:1.2.3" "hot_reload_live:4") 0 "aborted dev turn")
+      (h/chk-ivec (j/jget-vec (j/jget-map aborted "st" (map)) "lastBc" (vec)) (list 1 2 3) 0 "no base publication without commit")
+      (w/chk (and (j/jget-bool (at (j/jget-vec aborted "socks" (vec)) 0) "closed" nil)
+                  (s/contains (j/jget-str (j/jget-map aborted "st" (map)) "diag" "") "rc=0")) "aborted delta requests full image")
+      (w/chk-eq-s (j/jget-str (j/jget-map missing "st" (map)) "diag" "")
+                  "missing Wasm export am_wasm_apply_delta" "missing dev export")
+      (h/chk-svec (j/jget-vec older "calls" (vec)) (list "checked:1.2.3" "hot_reload_live:4") 0 "older dev module checks delta")
+      (h/chk-ivec (j/jget-vec (j/jget-map older "st" (map)) "lastBc" (vec)) (list 1 2 3 1) 0 "older dev module saved the commit")
+      (w/chk (and (= (len (j/jget-vec missing "calls" (vec))) 0)
+                  (not (j/jget-bool (at (j/jget-vec missing "socks" (vec)) 0) "closed" nil))) "missing export does not reconnect")
+      (h/chk-svec (j/jget-vec (at r 7) "calls" (vec)) (list "delta:1.2.3") 0 "pending apply does not reach load")
+      (h/chk-svec (j/jget-vec (at r 9) "calls" (vec)) (list "delta:1.2.3" "hot_reload_live:4") 0 "pending load retained")
+      (let ((effects (at r 11)) (faulted (at r 13)) (destroyed (at r 15)))
+        (w/chk (j/jget-bool (at (j/jget-vec effects "socks" (vec)) 0) "closed" nil) "effects pending requests full image")
+        (w/chk (pending-without-reconnect (at r 7)) "pending apply queued without reconnect")
+        (w/chk (pending-without-reconnect (at r 9)) "pending load queued without reconnect")
+        (w/chk (unavailable-without-reconnect faulted) "faulted host does not reconnect")
+        (w/chk (unavailable-without-reconnect destroyed) "destroyed host does not reconnect"))
+      8))
 
   ;; Run remaining 4 DevClient tests and return dynamic pass count.
   (def- run-dev-part-b ((node-bin str)) -> i64 !exec
@@ -284,9 +334,200 @@
         (progn (w/chk (and (fx= (j/jget-int d13r "rc" 0) -3) (fx= (j/jget-int d13r "failTurn" -1) 2)
                            (fx= (j/jget-int d13r "meta1" -1) 0) (fx= (at (j/jget-vec d13s "applied" (vec)) 0) 2)) "real host drain") 1)) 0)))
 
-  ;; Run all 13 DevClient tests and return dynamic pass count.
+  ;; Compare the actual timer schedule and final refusal for a permanently unavailable turn.
+  (def- check-dev-retries ((result any) (rc i64)) -> i64
+    (let ((label (cat "bounded dev retry rc=" (str rc)))
+          (state (j/jget-map result "st" (map))))
+      (h/chk-ivec (j/jget-vec result "delays" (vec)) (list 5000 16 32 64 128 256 512) 0 label)
+      (w/chk (and (= (len (j/jget-vec result "calls" (vec))) (if (= rc -15) 7 14))
+                  (= (j/jget-int state "qLen" -1) 0)
+                  (equal (j/jget-str state "diag" "") (cat "reload did not commit (rc=" (str rc) "), the last good version keeps running"))
+                  (not (j/jget-bool (at (j/jget-vec result "socks" (vec)) 0) "closed" nil))) label)
+      1))
+
+  ;; A resource refusal must replace the old HUD and preserve the base until a later edit commits.
+  (def- check-dev-resource ((before any) (after any) (rc i64)) -> i64
+    (let ((failed (j/jget-map before "st" (map))) (next (j/jget-map after "st" (map)))
+          (label (cat "resource refusal rc=" (str rc))))
+      (h/chk-ivec (j/jget-vec failed "lastBc" (vec)) (list 1 2 3) 0 label)
+      (h/chk-ivec (j/jget-vec next "lastBc" (vec)) (list 7) 0 label)
+      (w/chk (and (= (len (j/jget-vec before "socks" (vec))) 1)
+                  (not (j/jget-bool (at (j/jget-vec before "socks" (vec)) 0) "closed" nil))
+                  (= (j/jget-int failed "qLen" -1) 0)
+                  (equal (j/jget-str failed "lastSeq" "") "-1n")
+                  (equal (j/jget-str failed "diag" "") (cat "reload did not commit (rc=" (str rc) "), the last good version keeps running"))
+                  (equal (j/jget-str next "lastSeq" "") "2n")
+                  (equal (j/jget-str next "diag" "") "")) label)
+      1))
+
+  ;; Generate a refusal and a subsequent successful edit in each resource case.
+  (def- dev-resource-actions ((cases (list (pair i64 i64))) (prefix str) (kc str) (start (list str)) (next str)) -> (list str)
+    (if (null cases) nil
+      (let* ((case (car cases))
+             (bad (kbin (w/amdv-frame kc 1 (car case) 1 (bytes-byte 9) nil))))
+        (cons (cat prefix ",\"loadRc\":" (str (cdr case)) "}")
+          (cons (dev-act (append start (list bad)))
+            (cons (dev-act (list "{\"k\":\"set_st\",\"v\":{\"loadRc\":0}}" next))
+              (dev-resource-actions (cdr cases) prefix kc start next)))))))
+
+  ;; Check the refusal and its succeeding edit for each generated resource case.
+  (def- check-dev-resources ((results any) (i i64) (rcs (list i64))) -> i64
+    (if (null rcs) 0
+      (fx+ (check-dev-resource (at results i) (at results (fx+ i 1)) (car rcs))
+           (check-dev-resources results (fx+ i 3) (cdr rcs)))))
+
+  ;; Advance to each retry deadline, then past all remaining timers.
+  (def- dev-retry-actions ((delays (list i64))) -> (list str)
+    (if (null delays) nil
+      (cons (cat "{\"k\":\"adv\",\"ms\":" (str (car delays)) "}") (dev-retry-actions (cdr delays)))))
+
+  ;; A recovery socket can receive more deltas when the hub has no snapshot.
+  (def- run-dev-recovery-tests ((node-bin str)) -> i64 !exec
+    (let* ((key (s/repeat "A" 32)) (nh (s/repeat "N" 32)) (nc (s/repeat "C" 32))
+           (hello (kbin (w/amdv-hello "12345678" nh 2)))
+           (kc (hmac-sha256 key (cat "AMDV2 conn" nh nc)))
+           (delta (kbin (w/amdv-frame kc 0 2 1 (bytes-byte 9) nil)))
+           (full (kbin (w/amdv-frame kc 0 1 1 (bytes-byte 9) nil)))
+           (setup (dev-keyed (s/bytes-to-hex key) (s/bytes-to-hex nc)))
+           (pfx (cat (sub setup 0 (fx- (len setup) 1)) ",\"bcHex\":\"010203\""))
+           (dlen "{\"k\":\"dlen\",\"v\":1}")
+           (retry-actions (dev-retry-actions (list 16 32 64 128 256 512 4000)))
+           (diag (kbin (w/amdv-frame kc 0 3 0 "old diagnostic" nil)))
+           (next (kbin (w/amdv-frame kc 2 1 2 (bytes-byte 7) nil)))
+           (r (w/run-shim node-bin
+                (append (list
+                  (cat pfx ",\"loadRc\":-16}") (dev-act (append (list hello dlen delta) retry-actions))
+                  (cat pfx ",\"loadRc\":-21}") (dev-act (append (list hello dlen delta) retry-actions))
+                  (cat pfx ",\"loadRc\":-15}") (dev-act (append (list hello full) retry-actions))
+                  (cat pfx ",\"freezeEpoch\":true}") (dev-act (list hello full))
+                  (cat pfx ",\"oldDelta\":true,\"applyRc\":-22}") (dev-act (list dlen "{\"k\":\"h_fn\",\"fn\":\"delta\"}"))
+                  (cat pfx "}") (dev-act (list hello dlen "{\"k\":\"state\",\"v\":\"NEW\"}" delta))
+                  (cat pfx ",\"loadRc\":-22}")
+                  (dev-act (list hello dlen delta "{\"k\":\"adv\",\"ms\":250}" hello delta "{\"k\":\"adv\",\"ms\":1000}")))
+                  (dev-resource-actions (list (cons 2 -7) (cons 2 -5) (cons 2 -9)
+                                              (cons 4 -7) (cons 4 -5) (cons 4 -9)
+                                              (cons 1 -7) (cons 1 -5) (cons 1 -9))
+                                        pfx kc (list hello diag dlen) next))))
+           (frozen (j/jget-map (at r 7) "st" (map)))
+           (public (at r 9))
+           (recovery (at r 13))
+           (socks (j/jget-vec recovery "socks" (vec))))
+      (check-dev-retries (at r 1) -16)
+      (check-dev-retries (at r 3) -21)
+      (check-dev-retries (at r 5) -15)
+      (h/chk-ivec (j/jget-vec frozen "lastBc" (vec)) (list 1 2 3) 0 "uncommitted full keeps base")
+      (w/chk (and (equal (j/jget-str frozen "lastSeq" "") "-1n")
+                  (s/contains (j/jget-str frozen "diag" "") "reload did not commit (rc=0)")) "full image must change the epoch")
+      (h/chk-svec (j/jget-vec public "calls" (vec)) (list "checked:0") 0 "standalone delta calls checked export")
+      (w/chk (j/json-null-p (at (j/jget-vec public "rets" (vec)) 0)) "standalone delta refuses digest mismatch")
+      (w/chk (and (= (len (j/jget-vec (at r 11) "calls" (vec))) 0)
+                  (unavailable-without-reconnect (at r 11))) "no staging while host is NEW")
+      (h/chk-ivec (j/jget-vec (j/jget-map recovery "st" (map)) "lastBc" (vec)) (list 1 2 3) 0 "refused recovery keeps base")
+      (w/chk (and (= (len socks) 2) (not (j/jget-bool (at socks 1) "closed" nil))
+                  (= (len (j/jget-vec recovery "calls" (vec))) 4)) "no second full request for the same edit without a snapshot")
+      (fx+ 7 (check-dev-resources r 15 (list -7 -5 -9 -7 -5 -9 -7 -5 -9)))))
+
+  ;; Exercise successive recovery cycles, stale snapshots, and backoff ownership.
+  (def- run-dev-cycle-tests ((node-bin str)) -> i64 !exec
+    (let* ((key (s/repeat "A" 32)) (nh (s/repeat "N" 32)) (nc (s/repeat "C" 32))
+           (hello (kbin (w/amdv-hello "12345678" nh 2)))
+           (kc (hmac-sha256 key (cat "AMDV2 conn" nh nc)))
+           (frame (lambda ((ctr i64) (kind i64) (seq i64))
+                    (kbin (w/amdv-frame kc ctr kind seq (bytes-byte seq) nil))))
+           (delta (funcall frame 0 2 1))
+           (replay (funcall frame 0 4 2))
+           (full (funcall frame 0 1 2))
+           (delta2 (funcall frame 1 2 3))
+           (full2 (funcall frame 0 1 4))
+           (setup (dev-keyed (s/bytes-to-hex key) (s/bytes-to-hex nc)))
+           (pfx (cat (sub setup 0 (fx- (len setup) 1)) ",\"bcHex\":\"010203\""))
+           (advance "{\"k\":\"adv\",\"ms\":250}")
+           (busy "{\"k\":\"busy\",\"v\":true}")
+           (idle "{\"k\":\"busy\",\"v\":false}")
+           (results (w/run-shim node-bin (list
+             (cat pfx ",\"applyRc\":-22}")
+             (dev-act (list hello delta advance hello replay))
+             (dev-act (list delta2 advance hello full2))
+             (cat pfx ",\"applyRc\":-22,\"loadRc\":-3}")
+             (dev-act (list hello delta advance hello full delta2))
+             (dev-act (list advance hello full delta2))
+             (cat pfx "}")
+             (dev-act (list hello busy delta (funcall frame 1 2 2) (funcall frame 2 2 3)))
+             (dev-act (list idle "{\"k\":\"adv\",\"ms\":16}"))
+             (cat pfx "}")
+             (dev-act (list hello busy delta "{\"k\":\"adv\",\"ms\":1}" (funcall frame 1 1 2)
+                            idle "{\"k\":\"adv\",\"ms\":15}"))
+             (dev-act (list "{\"k\":\"adv\",\"ms\":1}"))
+             (cat pfx ",\"applyRc\":-22}")
+             (dev-act (list hello delta advance hello full delta2 advance hello full2)))))
+           (first (at results 1)) (second (at results 2)) (rejected (at results 4)) (retried (at results 5)))
+      (w/chk (and (= (len (j/jget-vec first "socks" (vec))) 2)
+                  (equal (j/jget-str (j/jget-map first "st" (map)) "lastSeq" "") "2n")
+                  (= (len (j/jget-vec second "socks" (vec))) 3)
+                  (equal (j/jget-str (j/jget-map second "st" (map)) "lastSeq" "") "4n"))
+             "committed replay permits a second full recovery on the live connection")
+      (w/chk (and (j/jget-bool (at (j/jget-vec rejected "socks" (vec)) 1) "closed" nil)
+                  (= (len (j/jget-vec retried "socks" (vec))) 3)
+                  (not (j/jget-bool (at (j/jget-vec retried "socks" (vec)) 2) "closed" nil)))
+             "newer delta requests recovery once even if a stale full image fails twice")
+      (h/chk-ivec (j/jget-vec (at results 7) "delays" (vec)) (list 5000 16) 0 "queued deltas do not spend retry budget")
+      (w/chk-eq-s (j/jget-str (j/jget-map (at results 8) "st" (map)) "lastSeq" "") "3n" "queued deltas commit after backoff")
+      (w/chk-eq-i (len (j/jget-vec (at results 10) "calls" (vec))) 0 "superseded retry cannot release the waiting full image")
+      (w/chk-eq-s (j/jget-str (j/jget-map (at results 11) "st" (map)) "lastSeq" "") "2n" "full image commits at its own deadline")
+      (w/chk-eq-s (j/jget-str (j/jget-map (at results 13) "st" (map)) "lastSeq" "") "4n" "committed full permits a second full recovery")
+      7))
+
+  ;; A replacement hub can start at a lower revision than the last refused edit.
+  (def- run-dev-session-recovery-test ((node-bin str)) -> i64 !exec
+    (let* ((key (s/repeat "A" 32)) (nh (s/repeat "N" 32)) (nc (s/repeat "C" 32))
+           (hello1 (kbin (w/amdv-hello "session1" nh 2)))
+           (hello2 (kbin (w/amdv-hello "session2" nh 2)))
+           (kc (hmac-sha256 key (cat "AMDV2 conn" nh nc)))
+           (delta5 (kbin (w/amdv-frame kc 0 2 5 (bytes-byte 5) nil)))
+           (delta1 (kbin (w/amdv-frame kc 0 2 1 (bytes-byte 1) nil)))
+           (full1 (kbin (w/amdv-frame kc 0 1 1 (bytes-byte 7) nil)))
+           (setup (dev-keyed (s/bytes-to-hex key) (s/bytes-to-hex nc)))
+           (advance "{\"k\":\"adv\",\"ms\":250}")
+           (results (w/run-shim node-bin (list
+             (cat (sub setup 0 (fx- (len setup) 1)) ",\"bcHex\":\"010203\",\"applyRc\":-22}")
+             (dev-act (list hello1 delta5))
+             (dev-act (list advance hello2 delta1))
+             (dev-act (list advance hello2))
+             (dev-act (list full1)))))
+           (first (j/jget-vec (at results 1) "socks" (vec)))
+           (second (j/jget-vec (at results 2) "socks" (vec)))
+           (third (j/jget-vec (at results 3) "socks" (vec)))
+           (committed (j/jget-map (at results 4) "st" (map))))
+      (w/chk (j/jget-bool (at first 0) "closed" nil) "session 1 revision 5 requests a full image")
+      (w/chk (j/jget-bool (at second 1) "closed" nil) "session 2 revision 1 requests a full image")
+      (let* ((auth (str (at (j/jget-vec (at third 2) "sent" (vec)) 0)))
+             (decoded (w/amdv-auth-kc key nh auth)))
+        (w/chk (and (= (len third) 3) (at decoded 0) (= (at decoded 1) 0)
+                    (equal (at decoded 2) "0000000000000000")) "session 2 requests a fresh image without resume"))
+      (w/chk-eq-s (j/jget-str committed "lastSeq" "") "1n" "session 2 full image commits at revision 1")
+      (h/chk-ivec (j/jget-vec committed "lastBc" (vec)) (list 7) 0 "session 2 full image becomes the saved base")
+      5))
+
+  ;; A snapshot can repair each of these delta refusals after a host turn.
+  (def- check-dev-recoverable-loads ((node-bin str)) -> i64 !exec
+    (let* ((key (s/repeat "A" 32)) (nh (s/repeat "N" 32)) (nc (s/repeat "C" 32))
+           (hello (kbin (w/amdv-hello "12345678" nh 2)))
+           (kc (hmac-sha256 key (cat "AMDV2 conn" nh nc)))
+           (delta (kbin (w/amdv-frame kc 0 2 1 (bytes-byte 9) nil)))
+           (setup (dev-keyed (s/bytes-to-hex key) (s/bytes-to-hex nc)))
+           (pfx (cat (sub setup 0 (fx- (len setup) 1)) ",\"bcHex\":\"010203\",\"loadRc\":"))
+           (action (dev-act (list hello "{\"k\":\"dlen\",\"v\":1}" delta)))
+           (results (w/run-shim node-bin (list (cat pfx "-1}") action (cat pfx "-15}") action (cat pfx "-24}") action))))
+      (w/chk (j/jget-bool (at (j/jget-vec (at results 1) "socks" (vec)) 0) "closed" nil) "delta rc=-1 requests a snapshot")
+      (w/chk (j/jget-bool (at (j/jget-vec (at results 3) "socks" (vec)) 0) "closed" nil) "delta rc=-15 requests a snapshot")
+      (w/chk (j/jget-bool (at (j/jget-vec (at results 5) "socks" (vec)) 0) "closed" nil) "delta rc=-24 requests a snapshot")
+      3))
+
+  ;; Run all DevClient tests and return dynamic pass count.
   (def run-dev-client-tests ((node-bin str)) -> i64 !exec
-    (fx+ (run-dev-part-a node-bin) (run-dev-part-b node-bin)))
+    (w/t-sum (list (run-dev-part-a node-bin) (run-dev-part-b node-bin) (run-dev-publication-tests node-bin)
+                   (run-dev-recovery-tests node-bin) (run-dev-cycle-tests node-bin)
+                   (run-dev-session-recovery-test node-bin) (check-dev-recoverable-loads node-bin)) 0))
 
   ;; Build release files JSON object and Pure-Alien SHA-256 manifest JSON object for generation g.
   (def- sw-rel-json ((g str)) -> (pair str str)

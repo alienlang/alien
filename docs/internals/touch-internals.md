@@ -778,6 +778,53 @@ Contiguous sections from offset `48` (checked non-overflowing offsets):
   - Serializes committed `State` to `AMST v1` (copying all strings out of retiring AMBC pools), verifies new `AMBC v1` + `cap_mask ⊆ host_policy_mask`, and compares full canonical schema descriptors (using `schema_hash` only as fast reject).
   - Runs direct validated decode or `migrate(amst_val, old_schema_hex)` and stages the first `FULL_RESET` frame (`staged_code_epoch = committed_code_epoch + 1`, `staged_view_epoch = next_view_epoch++`) through the **exact same Pass 1/Pass 2 -> `am_app_commit`** transaction.
 
+#### AMDP target verification
+
+`am_bc_apply_delta` checks both digests before returning a successful result.
+`am_bc_apply_delta_unverified` checks the caller's base and patch structure, then
+writes the expected target digest into the rebuilt AMBC trailer. Keep both inputs
+stable during apply. Load the result immediately or verify it with
+`am_bc_verify_profile` before use. Publish a replacement base only after the reload
+has committed. Each later apply checks
+both the base trailer and the patch's expected base digest against the base body.
+The VM copies it into its own inactive slot under the app guard and hashes that
+copy against its trailer before staging any code or state. The digest covers the
+AMBC body. The authenticated reload envelope retains its own checks.
+
+- UIKit and the iOS TouchKit adapter load the unverified result before returning it. A bad
+  target returns `AM_ERR_VERIFY` from that load. The host publishes the new base
+  and dispatches committed effects only after success.
+- Web and Android load unverified delta output immediately. Web can request a
+  full image after a verification failure or another refusal a snapshot can
+  repair. Android requests one on a verification or stale measure environment
+  error. Both keep the running image and saved base while reconnecting without
+  a resume session. Each request records the hub session and refused sequence.
+  Replayed deltas at or below that sequence cannot trigger another request,
+  even if the hub has no snapshot or returns a stale one. A newer refused delta
+  can request another image even if the previous full or replay image failed.
+  The once-per-generation recovery guarantee applies to a single hub and excludes
+  two hubs that alternate without sending full images.
+  Web backs off up to six times for pending or busy turns, or a full image
+  blocked by a stale measure environment. A resource failure leaves the old
+  version running and the next edit clears the HUD if it commits. Web requires a
+  changed code epoch before publishing. Older modules use checked apply, as do
+  standalone Web and Java APIs and Android's TouchKit adapter.
+  Native probes that consume public C output load it or compare it with a fixture.
+- The caller owns the base on each path (typed array and Web input staging area,
+  NSData, Java byte array and JNI copy, or a test buffer). The VM hashes only
+  its own copy on load. A bad target leaves the inactive slot invalid and may
+  overwrite its bytes. Aborting a verified staged turn discards the pending
+  publication. Both preserve committed State, code and epochs. A second load
+  while a turn is pending returns `AM_ERR_PENDING`. Once the turn is resolved
+  the next load copies and verifies its own candidate.
+
+On the 192.5 KB native apply-and-commit fixture, SHA-256 input fell from
+577,461 to 384,970 bytes per update. The median x86-64 run took 3.08 ms before
+and 2.13 ms after on the shared host. AArch64 QEMU measured 29.90 million
+and 20.72 million guest instructions for the same update. For a 191 KB image
+through the Web dev client in Node, the median apply-and-load time fell from
+4.33 ms to 3.29 ms.
+
 ---
 
 ## 6. Formal Verification (`lib/touch/runtime_mods/verify_touch.aln`)
@@ -934,11 +981,11 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - Per-`def` pure-Alien incremental compiler ([`bench/touch/bench_inc_iteration.aln`](../../bench/touch/bench_inc_iteration.aln), [`bench/touch/iteration_scaling_report.json`](../../bench/touch/iteration_scaling_report.json)): **0.03 ms** on `AlienPic`, **0.15 ms** at 10k LOC, and **0.37 ms** at 25k LOC (**155.4x** faster than cold).
   - Multi-file incremental builds (`inc-compile-modules` / `inc-update-modules`): SHA-256 hashes each module, skips unchanged files, and reuses per-`def` caches (**14.6 us** median 1-function edit in a 10-module / 30-function app).
   - Mode classification & reader guards: `State` struct/ADT edits report `INC-MODE-SCHEMA`, body/constant edits report `INC-MODE-FAST`, incomplete forms fail closed with the module's own error, and only the first module may start with `#!`.
-  - Compact `AMDP v1` delta patches (**104 B-820 B**, verified byte-exact by freestanding C11 `am_bc_apply_delta`) with stat-first Pure-Alien ACR file watch (`< 5 ms` wake, `~2%` idle CPU) and persistent `AMDV v2` TCP push.
+  - Compact `AMDP v1` delta patches (**104 B-820 B**, reconstructed by C11 `am_bc_apply_delta_unverified` and verified on load) with stat-first Pure-Alien ACR file watch (`< 5 ms` wake, `~2%` idle CPU) and persistent `AMDV v2` TCP push.
   - Structural field-name `State` auto-migration (`AM_RELOAD_FLAG_AUTO_MIGRATE`, zero view resets across `State` edits; a migration that runs short returns its error and keeps code and `State`) and non-destructive error HUD across iOS, Android, and Web (zero symbols under `-DALIEN_TOUCH_RELEASE`).
 - **Deterministic 64-Turn `AmDevTape` Gesture Replay**:
   - `touch_dev_daemon --replay` broadcasts `AMDV_KIND_REPLAY_AMBC` (4) with the full AMBC, and every dev host replays its recorded tape against it.
-  - Host entrypoints: iOS (`am_ios_host_tape_*`, `-startGestureTape`, `-hotReloadReplayTapeWithBytecodeData:flags:`), Android (`nativeTape*`, `AlienTouchHost.startGestureTape`, `hotReloadReplayTape`, `AlienDevPushClient.HostListener`), and Web (`am_wasm_tape_*`, `am_wasm_hot_reload_live`, `am_wasm_apply_delta` via `am_web_dev_client.mjs`).
+  - Host entrypoints: iOS (`am_ios_host_tape_*`, `-startGestureTape`, `-hotReloadReplayTapeWithBytecodeData:flags:`), Android (`nativeTape*`, `AlienTouchHost.startGestureTape`, `hotReloadReplayTape`, `AlienDevPushClient.HostListener`), and Web (`am_wasm_tape_*`, `am_wasm_hot_reload_live`, `am_wasm_apply_delta_unverified` via `am_web_dev_client.mjs`).
   - Only committed turns are recorded, a trapping replay rolls back cleanly to the exact prior frame, and release builds contain zero tape or reload symbols.
 - **Authenticated `AMDV v2` Push & Reconnect Catch-Up (`examples/touch/touch_dev_posix.aln` `push-hub`)**:
   - Requires a per-session 32-byte key from `--key-out KEY` (mode `0600`) or `--key KEY`, forwarded by `touch_dev_daemon`. The hub is a development tool for a trusted network, normally loopback or a forwarded device port, and it isn't a service to expose to untrusted clients. Hard limits still apply either way. The hub allows 16 live handshakes and 32 handshake records altogether, counting evicted workers until each one reports in, and it holds at most 1 unacknowledged accepted socket on the default epoll backend, though the opt-in `io_uring` backend prefetches below that: 128 queued descriptors is where it stops arming more accepts, and accepts already in flight can add to a reactor queue that holds 65,536. Each handshake has a deadline and the oldest is closed first, which also means that a keyed client that's slow to send `AUTH` can lose its slot in a flood. After promotion, while `SYNC` is still being sent, broadcasts queue behind it. The queue holds up to 64 frames and 8 MiB of payloads, not counting the batch in flight. The same limits apply while it drains after `SYNC`. A frame that would exceed either limit drops that client instead of blocking the others.

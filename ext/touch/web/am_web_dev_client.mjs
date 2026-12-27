@@ -71,10 +71,17 @@ export function hotReloadReplayTape(host, bc, flags = LIVE_FLAGS) {
 const tapeCall = (host, name) => (typeof host.x?.[name] !== "function" || host.state !== "READY" ? -1 : host.busy ? -21 : host.guard(() => host.call(name)));
 export const startGestureTape = (host) => tapeCall(host, "am_wasm_tape_start"), stopGestureTape = (host) => tapeCall(host, "am_wasm_tape_stop");
 export const gestureTapeCount = (host) => { const n = tapeCall(host, "am_wasm_tape_count"); return n < 0 ? 0 : n >>> 0; };
+function applyDelta(host, base, amdp, name) {
+  return host.guard(() => {
+    const rc = host.write(1, join(base, amdp)) ? host.call(name, base.length, amdp.length) : -1;
+    return rc || host.span(host.out());
+  });
+}
 export function applyDeltaAmdp(host, base, amdp) {
-  if (typeof host.x?.am_wasm_apply_delta !== "function" || host.state !== "READY" || host.busy) return null;
-  const r = host.guard(() => { const both = new Uint8Array(base.length + amdp.length); both.set(base); both.set(amdp, base.length); return host.write(1, both) && host.call("am_wasm_apply_delta", base.length, amdp.length) === 0 ? host.span(host.out()) : null; });
-  return r instanceof Uint8Array ? r : null;
+  const name = "am_wasm_apply_delta";
+  if (host.state !== "READY" || host.busy || !host.x?.[name]) return null;
+  const result = applyDelta(host, base, amdp, name);
+  return result instanceof Uint8Array ? result : null;
 }
 export function dispatchReplay(host, bc, flags = LIVE_FLAGS) {
   if (gestureTapeCount(host) > 0) return hotReloadReplayTape(host, bc, flags);
@@ -93,16 +100,35 @@ function drainDevQueue(ctx) {
       const done = () => { if (fromQ && st.queue[ctx.qHead] === c) st.queue[ctx.qHead++] = undefined; else if (!fromQ && st.pending === c) st.pending = null; };
       if (c.sessionId !== st.sessionId) { done(); continue; }
       if (c.amdv && c.kind === K_DIAG) { done(); ctx.showHud(c.msg); host.onDevError?.({ type:"diag_err", seq:c.seqOut, msg:c.msg }); continue; }
-      if (host.busy) { ctx.schedule(); break; }
-      if (c.amdv) { if (c.seq <= st.lastAppliedAmdvSeq) { done(); continue; } }
-      else if (c.rev !== st.highestSeenRev || c.rev <= st.lastAppliedRev) { st.pending = null; continue; }
-      if (c.amdp) { c.bc = st.lastBc && applyDeltaAmdp(host, st.lastBc, c.amdp); if (!c.bc) { done(); ctx.showHud(`delta ${c.amdv ? c.seq : c.rev} does not apply to the running AMBC`); continue; } delete c.amdp; }
-      const rc = c.kind === K_REPLAY ? dispatchReplay(host, c.bc) : c.kind === K_DELTA ? hotReloadLive(host, c.bc) : hotReload(host, c.bc);
-      if (rc === -21) { ctx.schedule(); break; }
-      if (c.amdv) st.lastAppliedAmdvSeq = c.seq; else st.lastAppliedRev = c.rev;
-      done(); st.applied.push({ rev: c.amdv ? c.seq : c.rev, rc });
-      if (rc >= 0) { st.lastBc = c.bc; ctx.clearHud(); }
-      else if (c.kind === K_REPLAY && host.devReplayFailedTurn >= 0) ctx.showHud(`gesture replay trapped at turn ${host.devReplayFailedTurn} (rc=${rc})`);
+      if (host.state !== "READY" || !host.x || (!c.amdv && c.rev !== st.highestSeenRev)) { done(); continue; }
+      if (ctx.waiting === c) break;
+      const name = host.x.am_wasm_apply_delta_unverified ? "am_wasm_apply_delta_unverified" : "am_wasm_apply_delta";
+      if (c.amdp && !host.x[name]) {
+        ctx.showHud("missing Wasm export am_wasm_apply_delta");
+        done(); continue;
+      }
+      const bc = host.busy ? -21 : c.amdp ? st.lastBc ? applyDelta(host, st.lastBc, c.amdp, name) : -22 : c.bc;
+      const epoch = host.x?.am_wasm_committed_code_epoch?.();
+      const rc = typeof bc === "number" ? bc : c.kind === K_REPLAY ? dispatchReplay(host, bc) : c.amdp ? hotReloadLive(host, bc) : hotReload(host, bc);
+      if (host.state !== "READY" || !host.x) { done(); continue; }
+      if ((rc === -21 || rc === -16 || (rc === -15 && c.kind === K_FULL)) && (c.delay ?? 8) < 512) {
+        c.delay = (c.delay ?? 8) * 2; ctx.schedule(c); break;
+      }
+      done();
+      const committed = rc >= 0 && (epoch === undefined || epoch !== host.x.am_wasm_committed_code_epoch?.());
+      if (committed) {
+        if (c.amdv) st.lastAppliedAmdvSeq = c.seq; else st.lastAppliedRev = c.rev;
+        st.applied.push({ rev: c.amdv ? c.seq : c.rev, rc }); st.lastBc = bc; ctx.clearHud();
+      } else {
+        ctx.showHud(c.kind === K_REPLAY && host.devReplayFailedTurn >= 0
+          ? `gesture replay trapped at turn ${host.devReplayFailedTurn} (rc=${rc})`
+          : `reload did not commit (rc=${rc}), the last good version keeps running`);
+        if (c.amdp && (ctx.requestSid !== st.sessionId || c.seq > ctx.requestSeq) &&
+            (rc >= 0 || [-1, -15, -17, -22, -24].includes(rc))) {
+          ctx.requestSid = st.sessionId; ctx.requestSeq = c.seq; st.amdvSid = st.sessionId = null; st.highestSeenAmdvSeq = st.lastAppliedAmdvSeq = -1n;
+          ctx.clearQ(); ctx.kill(st.socketId); break;
+        }
+      }
     }
   } finally {
     if (ctx.qHead >= st.queue.length) ctx.clearQ();
@@ -145,11 +171,11 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
   installDevApi(host);
   const url = (loc.protocol === "https:" ? "wss://" : "ws://") + loc.host + path;
   const st = { socketId:0, sessionId:null, highestSeenRev:0, lastAppliedRev:0, highestSeenAmdvSeq:0n, lastAppliedAmdvSeq:0n, pending:null, queue:[], closed:false, applied:[], diagError:null, lastBc:bc ? new Uint8Array(bc) : null, amdvSid:null, conn:null, dropped:0 };
-  const ctx = { st, host, key, rng, ws:null, retry:250, hudEl:null, qHead:0, retryPending:false, draining:false,
+  const ctx = { st, host, key, rng, ws:null, retry:250, hudEl:null, qHead:0, draining:false,
     showHud(msg) { st.diagError = String(msg ?? ""); const n = showDevErrorHud(win, st.diagError); if (n) ctx.hudEl = n; },
     clearHud() { st.diagError = null; clearDevErrorHud(win, ctx.hudEl); ctx.hudEl = null; },
     clearQ() { st.queue.length = 0; ctx.qHead = 0; },
-    schedule() { if (!ctx.retryPending && !st.closed) { ctx.retryPending = true; win.setTimeout(() => { ctx.retryPending = false; drainDevQueue(ctx); }, 0); } },
+    schedule(c) { ctx.waiting = c; win.setTimeout(() => { if (ctx.waiting === c) { ctx.waiting = null; drainDevQueue(ctx); } }, c.delay); },
     enqueue(c) { if (c.kind === K_FULL || c.kind === K_REPLAY) ctx.clearQ(); st.queue.push(c); drainDevQueue(ctx); },
     onAmdv(kind, seq, payload) {
       const seqOut = seq <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(seq) : seq;
@@ -160,8 +186,8 @@ export function connectDevClient({ host, win = globalThis.window, WS = win?.WebS
     kill(id) { st.conn = { dead:true }; ctx.ws.close(); ctx.drop(id); },
   };
   const onMsg = (id, ev) => {
-    if (id !== st.socketId) return;
-    if (key) { if (typeof ev.data !== "string" && !st.conn?.dead) handleAmdvV2(ctx, id, ev.data instanceof Uint8Array ? ev.data : new Uint8Array(ev.data)); return; }
+    if (id !== st.socketId || st.conn?.dead) return;
+    if (key) { if (typeof ev.data !== "string") handleAmdvV2(ctx, id, ev.data instanceof Uint8Array ? ev.data : new Uint8Array(ev.data)); return; }
     if (typeof ev.data === "string") {
       let m; try { m = JSON.parse(ev.data); } catch { return; }
       if (m?.type === "hello" && m.protocol === "alien-dev-v1" && typeof m.sessionId === "string" && m.sessionId !== st.sessionId) { Object.assign(st, { sessionId:m.sessionId, highestSeenRev:0, lastAppliedRev:0, highestSeenAmdvSeq:0n, lastAppliedAmdvSeq:0n, pending:null }); ctx.clearQ(); }

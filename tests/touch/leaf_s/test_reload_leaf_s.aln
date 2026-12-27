@@ -112,19 +112,12 @@
 (def- plan-fields () -> (list str)
   (list "new_consts" "new_strs" "growth" "pos" "str_idx" "fixed_size" "words"))
 
-;; Report size, alignment and field drift at compile time; function declarations must also agree.
-(def- layout-checks () -> str
-  (cat "_Static_assert(sizeof(amreloadbase) == sizeof(AmReloadLayout), \"struct size\");\n"
-       "_Static_assert(_Alignof(amreloadbase) == _Alignof(AmReloadLayout), \"struct alignment\");\n"
-       (field-checks "AmReloadLayout" "" "amreloadbase" (layout-fields) nil)))
-
-;; The same checks for the plan, and the plan with a one-entry patch table that am_reload_s_emit reads.
+;; Compare base and plan offsets and check the C cursor and scratch-size constants.
 (def- plan-checks () -> str
-  (cat "_Static_assert(sizeof(amreloadplan) == sizeof(AmReloadPlan), \"plan size\");\n"
-       "_Static_assert(_Alignof(amreloadplan) == _Alignof(AmReloadPlan), \"plan alignment\");\n"
-       (field-checks "AmReloadPlan" "base." "amreloadplan" (layout-fields) nil)
-       (field-checks "AmReloadPlan" "" "amreloadplan" (plan-fields) nil)
-       "typedef struct { AmReloadPlan p; uint32_t off[1]; } AmdpTail;\n"))
+  (cat "_Static_assert(sizeof(amreloadplan) == AM_RELOAD_PLAN_WORDS * sizeof(uint32_t), \"plan size\");\n"
+       "_Static_assert(offsetof(amreloadplan, pos) == AM_RELOAD_PLAN_POS * sizeof(uint32_t), \"plan cursor\");\n"
+       (field-checks "amreloadplan" "" "amreloadbase" (layout-fields) nil)
+       "typedef struct { amreloadplan p; uint32_t off[1]; } AmdpTail;\n"))
 
 ;; Oracle driver includes, plus the static plan layout checks.
 (def- oracle-head () -> str
@@ -137,6 +130,7 @@
        "#include <sys/wait.h>\n"
        "#include <unistd.h>\n"
        "#include \"am_runtime.h\"\n"
+       "#include \"am_reload_leaf_s.h\"\n"
        "#include \"am_core_reload_leaf_s.h\"\n"
        (plan-checks)))
 
@@ -167,7 +161,7 @@
 (def- oracle-amdp-ref () -> str
   (cat "/* Reference AMDP v1 applicator: the C code that am_reload_s_next and am_reload_s_emit replaced. */\n"
        "typedef struct { uint32_t nc, ns, pool, words, off[AM_BC_MAX_FNS]; } RefPlan;\n"
-       "static int ref_body(const uint8_t *b, const AmReloadLayout *l, const uint8_t *p, size_t n, RefPlan *pl) {\n"
+       "static int ref_body(const uint8_t *b, const amreloadbase *l, const uint8_t *p, size_t n, RefPlan *pl) {\n"
        "  pl->nc = am_rd_u32(p + 72);\n"
        "  pl->ns = am_rd_u32(p + 76);\n"
        "  pl->pool = l->str_pool_bytes;\n"
@@ -204,7 +198,7 @@
        "static int ref_apply(const uint8_t *b, size_t bn, uint8_t *p, size_t pn, uint8_t *out, size_t cap, size_t "
        "*on, int fix) {\n"
        "  static RefPlan pl;\n"
-       "  AmReloadLayout l;\n"
+       "  amreloadbase l;\n"
        "  uint8_t dg[32];\n"
        "  *on = 0;\n"
        "  if (pn < 84U || pn > AM_BC_MAX_BYTES || am_rd_u32(p) != AM_AMDP_MAGIC || am_rd_u32(p + 4) != 1U ||\n"
@@ -372,7 +366,7 @@
   (cat "/* An oversized pool must win over the malformed string after it, and a lying plan must trap or fail, never "
        "overrun. */\n"
        "static void amdp_guards(void) {\n"
-       "  AmReloadPlan pl;\n"
+       "  amreloadplan pl;\n"
        "  uint32_t *w = (uint32_t *)(void *)&pl;\n"
        "  size_t bn = mk_base(1U, 1U, 5U, 1U, 3U, 6U), n;\n"
        "  size_t pn = mk_patch(bn, 1U, 2U, 3U, 4U, 0U, 0U);\n"
@@ -386,7 +380,7 @@
        "  same(3, 6, am_reload_s_next(pb, (int64_t)pn, w), 107);\n"
        "  same(3, 7, am_reload_s_next(pb, (int64_t)pn, w), 0);\n"
        "  same(3, 8, pl.growth, 7);\n"
-       "  pl.words = pl.base.span_words;\n"
+       "  pl.words = pl.span_words;\n"
        "  (void)ref_apply(bb, bn, pb, pn, o1, BUF, &n, 1);\n"
        "  same(3, 9, (long long)pl.fixed_size + pl.words * 4U, (long long)n);\n"
        "  AmdpTail t = {pl, {0U}};\n"
@@ -402,9 +396,9 @@
        "    fflush(stdout);\n"
        "    pid_t pid = fork();\n"
        "    if (pid == 0) {\n"
-       "      if (k == 1) t.p.base.desc_len += 40U;\n"
+       "      if (k == 1) t.p.desc_len += 40U;\n"
        "      if (k == 2) t.p.new_consts = 65536U;\n"
-       "      if (k == 3) t.p.base.code_off = 0xFFFFFFFCU;\n"
+       "      if (k == 3) t.p.code_off = 0xFFFFFFFCU;\n"
        "      (void)am_reload_s_emit(o2, body - (k == 0), bb, (int64_t)bn, pb, (int64_t)pn, w);\n"
        "      _exit(0);\n"
        "    }\n"
@@ -670,7 +664,6 @@
        "static void trapped(int sig) { (void)sig; fputs(trap_msg, stderr); _Exit((int)trap_case); }\n"
        "#ifndef PROBE_PARENT\n"
        "#include \"am_reload_leaf_s.h\"\n"
-       (layout-checks)
        "static int direct(const uint8_t *b, uint32_t nb, const uint8_t *p, uint32_t np, uint32_t mode) {\n"
        "  amreloadbase layout;\n"
        "  static uint32_t offsets[4096];\n"
@@ -702,11 +695,12 @@
        "    memset(out, 0xa5, sizeof(out));\n"
        "    size_t n = 999;\n"
        "    int rc;\n"
-       "#ifndef PROBE_PARENT\n"
+       "#ifdef PROBE_PARENT\n"
+       "    rc = am_bc_apply_delta(base, nb, patch, np, out, cap, &n);\n"
+       "#else\n"
        "    if (argc == 3) rc = direct(base, nb, patch, np, cap);\n"
-       "    else\n"
+       "    else rc = am_bc_apply_delta(base, nb, patch, np, out, cap, &n);\n"
        "#endif\n"
-       "      rc = am_bc_apply_delta(base, nb, patch, np, out, cap, &n);\n"
        "    free(patch);\n"
        "    free(base);\n"
        "    if ((argc == 3 || expected != 1) && rc != expected) {\n"
@@ -1211,7 +1205,8 @@
     (vec "am_" (list "am_core_s_reload_auth_op" "am_reload_s_next" "am_reload_s_emit" "am_reload_s_hash"
                      "am_reload_s_skip_name" "am_reload_s_skip_texpr" "am_reload_s_name_eq" "am_reload_s_ctor"
                      "am_reload_s_heights" "am_reload_s_migrate"))
-    (vec "am_reload_s_" (list "am_reload_s_base" "am_reload_s_patch_words" "am_reload_s_consts"))))
+    (vec "am_reload_s_" (list "am_reload_s_base" "am_reload_s_patch_words" "am_reload_s_consts"
+                              "am_reload_s_finish" "am_reload_s_schema_hex"))))
 
 ;; Job for the shared 8-target object audit at one optimization level.
 (def- abi-job ((core bool) (opt str)) -> (tuple str str (tuple str (list str)) (list str))
@@ -1232,7 +1227,7 @@
 ;; without the visibility macro.
 (def- runtime-abi () -> str (!fs-ro)
   (let* ((h (read-file "ext/touch/core/am_runtime.h")) (c (read-file "ext/touch/core/am_reload.c"))
-         (a (string-find h "typedef struct {\n    uint32_t const_count;" 0))
+         (a (string-find h "enum { AM_RELOAD_PLAN_WORDS" 0))
          (b (if (< a 0) -1 (string-find h "#endif" a)))
          (m (string-find c "AM_CORE_LEAF_HIDDEN int64_t am_reload_s_migrate(" 0))
          (e (if (< m 0) -1 (string-find c ";" m))))
@@ -1272,12 +1267,15 @@
              "uint8_t *h_base, int64_t h_len, const uint8_t *none_base, int64_t none_len, uint8_t *st_base, "
              "int64_t st_len);")))
 
-;; The three prototypes every generated delta-leaf header must declare, verbatim and in order.
+;; The prototypes every generated delta-leaf header must declare, verbatim and in order.
 (def- delta-protos () -> (list str)
   (list "int64_t am_reload_s_base(const uint8_t *blob_base, int64_t blob_len, uint32_t *layout);"
         (cat "int64_t am_reload_s_patch_words(const uint8_t *patch_base, int64_t patch_len, int64_t pos, "
              "const uint8_t *fns_base, int64_t fns_len, int64_t count, int64_t base_words, uint32_t *offsets);")
-        "int64_t am_reload_s_consts(const uint8_t *entries_base, int64_t entries_len, int64_t out_strs);"))
+        "int64_t am_reload_s_consts(const uint8_t *entries_base, int64_t entries_len, int64_t out_strs);"
+        (cat "int64_t am_reload_s_finish(const uint8_t *patch_base, int64_t patch_len, const uint8_t *base_base, "
+             "int64_t base_len, uint32_t *plan, int64_t cap);")
+        "int64_t am_reload_s_schema_hex(uint8_t *out, int64_t hash);"))
 
 ;; Generated layout constants: the size, then one 4-byte-stride offset per field.
 (def- layout-defines ((gen str) (fields (list str)) (off i64) (acc str)) -> str
@@ -1316,7 +1314,7 @@
                       "-Wall" "-Wextra" "-Wpedantic" "-Werror" tu)))
       (readobj-exports readobj (cat stem ".o") (at sp 2) (len (at (leaf-set core) 1)))
       (need-same-header core (cat stem ".h") ref)
-      (write-file tu (cat "#include <stdint.h>\n#include \"" stem ".h\"\n" abi))
+      (write-file tu (cat "#include <stdbool.h>\n#include <stdint.h>\n#include \"" stem ".h\"\n" abi))
       (checked (append cmd (list "-std=c99")))
       (checked (append cmd (list "-std=c11")))
       (audit-headers core dir cc readobj (cdr specs) abi ref (+ done 1)))))
@@ -1464,7 +1462,7 @@
     (direct-rows bin rows nil)
     (if compare
       (let ((ref (cat od "/parent")))
-        (link-probe cc (list "-DPROBE_PARENT") src parent leaves ref)
+        (link-probe cc (list "-DPROBE_PARENT" "-include" (cat od "/am_reload_leaf_s.h")) src parent leaves ref)
         (if (equal got (checked (list ref data))) (print "[PASS] AMDP parent differential and byte-flip fuzz")
           (error "AMDP parent status/output mismatch")))
       (print "[SKIP] AMDP parent differential: no ALIEN_TOUCH_RELOAD_BASE source supplied"))

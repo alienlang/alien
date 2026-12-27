@@ -97,18 +97,6 @@ static bool slot_has_migrate(const AmCodeSlot *ns) {
            (!ns->is_aot && ns->hdr.entry_migrate != AM_BC_ENTRY_ABSENT);
 }
 
-/* Lossless 16-char lowercase hex of the old schema_hash (most significant first). */
-static AmVal schema_hex(AmExecCtx *ctx, uint64_t h, int *err) {
-    static const uint8_t digits[16] = {
-        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
-    };
-    uint8_t s[16];
-    for (uint32_t i = 0; i < 16U; ++i) {
-        s[i] = digits[(h >> (60U - 4U * i)) & 0xFU];
-    }
-    return am_rt_mk_str(ctx, s, 16, err);
-}
-
 /* Decode the optional viewport batch of a reload. Returns 1 for a [VIEWPORT, INSETS] pair with one seq and timestamp,
  * which WAVE3_V1 always needs and UI_V1 needs when it carries INSETS, AM_OK for viewports only, or an error. */
 static int reload_parse_opt_vp(AmApp *app, const uint8_t *vp, size_t len, bool insets, AmEvHdr *vh) {
@@ -191,66 +179,47 @@ _Static_assert(AM_MAGIC_AMBC == 0x43424D41U && AM_PROTO_VERSION == 1U && AM_AMBC
                AM_AMDP_MAGIC == 0x50444D41U && AM_AMDP_VERSION == 1U && AM_AMDP_HDR_SIZE == 84U &&
                AM_STR_MAX_BYTES == 65535U && AM_ERR_INVALID == -1 && AM_ERR_VERIFY == -22, "AMDP leaf protocol drift");
 
-/* The leaves read and write these records as native u32 words at the offsets of their AmReloadBase / AmReloadPlan
- * layouts. am_reload_s_emit reads the patch table right after the plan words. */
-typedef struct {
-    AmReloadPlan p;
-    uint32_t patch_off[AM_BC_MAX_FNS];
-} AmdpPlan;
-#define AMR_U32_AT(T, f, off) (offsetof(T, f) == (off) && _Generic(((T *)0)->f, uint32_t: 1, default: 0))
-_Static_assert(sizeof(AmReloadLayout) == 44U && _Alignof(AmReloadLayout) == 4U &&
-               AMR_U32_AT(AmReloadLayout, const_count, 0U) && AMR_U32_AT(AmReloadLayout, str_count, 4U) &&
-               AMR_U32_AT(AmReloadLayout, fn_count, 8U) && AMR_U32_AT(AmReloadLayout, span_words, 12U) &&
-               AMR_U32_AT(AmReloadLayout, str_pool_bytes, 16U) && AMR_U32_AT(AmReloadLayout, str_entries_off, 20U) &&
-               AMR_U32_AT(AmReloadLayout, str_bytes_off, 24U) && AMR_U32_AT(AmReloadLayout, fn_table_off, 28U) &&
-               AMR_U32_AT(AmReloadLayout, code_off, 32U) && AMR_U32_AT(AmReloadLayout, desc_len, 36U) &&
-               AMR_U32_AT(AmReloadLayout, desc_off, 40U), "AmReloadLayout ABI drift");
-_Static_assert(sizeof(AmReloadPlan) == 72U && _Alignof(AmReloadPlan) == 4U && offsetof(AmReloadPlan, base) == 0U &&
-               _Generic(((AmReloadPlan *)0)->base, AmReloadLayout: 1, default: 0) &&
-               AMR_U32_AT(AmReloadPlan, new_consts, 44U) && AMR_U32_AT(AmReloadPlan, new_strs, 48U) &&
-               AMR_U32_AT(AmReloadPlan, growth, 52U) && AMR_U32_AT(AmReloadPlan, pos, 56U) &&
-               AMR_U32_AT(AmReloadPlan, str_idx, 60U) && AMR_U32_AT(AmReloadPlan, fixed_size, 64U) &&
-               AMR_U32_AT(AmReloadPlan, words, 68U) && AMR_U32_AT(AmdpPlan, patch_off[0], 72U),
-               "AmReloadPlan ABI drift");
-#undef AMR_U32_AT
-
-int am_bc_apply_delta(const uint8_t *base_ambc, size_t base_len,
-                      const uint8_t *amdp, size_t amdp_len,
-                      uint8_t *out_ambc, size_t out_cap, size_t *out_len) {
+int am_bc_rebuild_delta(const uint8_t *base, size_t base_len, const uint8_t *patch, size_t patch_len,
+                        uint8_t *out, size_t out_cap, size_t *out_len, bool check_target) {
     if (out_len != NULL) *out_len = 0U;
-    if (base_ambc == NULL || amdp == NULL || out_ambc == NULL || amdp_len > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
-    AmdpPlan pl;
-    uint32_t *w = (uint32_t *)(void *)&pl;
-    am_memset(&pl, 0, sizeof(pl));
-    if (am_reload_s_next(amdp, (int64_t)amdp_len, w) != 0) return AM_ERR_INVALID;
+    if (base == NULL || patch == NULL || out == NULL || patch_len > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
+    uint32_t plan[AM_RELOAD_PLAN_WORDS + AM_BC_MAX_FNS];
+    am_memset(plan, 0, sizeof(plan));
+    if (am_reload_s_next(patch, (int64_t)patch_len, plan) != 0) return AM_ERR_INVALID;
     if (base_len > AM_BC_MAX_BYTES) return AM_ERR_VERIFY;
-    int64_t n = am_reload_s_base(base_ambc, (int64_t)base_len, w);
+    int64_t n = am_reload_s_base(base, (int64_t)base_len, plan);
     if (n != 0) return (int)n;
     uint8_t digest[AM_BC_SHA256_BYTES];
-    am_sha256(base_ambc, base_len - AM_BC_SHA256_BYTES, digest);
-    /* Content digests are public, so an early-exit compare leaks nothing. */
-    if (am_memcmp(digest, base_ambc + base_len - AM_BC_SHA256_BYTES, AM_BC_SHA256_BYTES) != 0 ||
-        am_memcmp(digest, amdp + 8, AM_BC_SHA256_BYTES) != 0) return AM_ERR_VERIFY;
+    am_sha256(base, base_len - AM_BC_SHA256_BYTES, digest);
+    if (am_memcmp(digest, base + base_len - AM_BC_SHA256_BYTES, sizeof(digest)) != 0 ||
+        am_memcmp(digest, patch + 8, sizeof(digest)) != 0) return AM_ERR_VERIFY;
 
-    while ((n = am_reload_s_next(amdp, (int64_t)amdp_len, w)) > 0) {
-        if (!am_utf8_valid(amdp + n, pl.p.pos - (uint32_t)n)) return AM_ERR_UTF8;
+    while ((n = am_reload_s_next(patch, (int64_t)patch_len, plan)) > 0) {
+        if (!am_utf8_valid(patch + n, plan[AM_RELOAD_PLAN_POS] - (uint32_t)n)) return AM_ERR_UTF8;
     }
-    if (n == 0) n = am_reload_s_patch_words(amdp, (int64_t)amdp_len, pl.p.pos, base_ambc + pl.p.base.fn_table_off,
-                                            pl.p.base.fn_count * 12U, am_rd_u16(amdp + 80), pl.p.base.span_words,
-                                            pl.patch_off);
     if (n < 0) return (int)n;
-    pl.p.words = (uint32_t)n;
-    size_t need = pl.p.fixed_size + (size_t)n * 4U, body = need - AM_BC_SHA256_BYTES;
-    if (need > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
-    if (need > out_cap) return AM_ERR_OOM;
-    n = am_reload_s_consts(amdp + AM_AMDP_HDR_SIZE, pl.p.new_consts * 12U, pl.p.base.str_count + pl.p.new_strs);
-    if (n != 0) return (int)n;
-    if (am_reload_s_emit(out_ambc, (int64_t)body, base_ambc, (int64_t)base_len, amdp, (int64_t)amdp_len, w) !=
-        (int64_t)body) return AM_ERR_INVALID;
-    am_sha256(out_ambc, body, out_ambc + body);
-    if (am_memcmp(out_ambc + body, amdp + 40, AM_BC_SHA256_BYTES) != 0) return AM_ERR_VERIFY;
+    n = am_reload_s_finish(patch, (int64_t)patch_len, base, (int64_t)base_len, plan,
+                           (int64_t)(out_cap < AM_BC_MAX_BYTES ? out_cap : AM_BC_MAX_BYTES));
+    if (n < 0) return (int)n;
+    size_t need = (size_t)n, body = need - AM_BC_SHA256_BYTES;
+    if (am_reload_s_emit(out, (int64_t)body, base, (int64_t)base_len, patch, (int64_t)patch_len, plan) != (int64_t)body)
+        return AM_ERR_INVALID;
+    uint8_t *trailer = out + body;
+    if (check_target) am_sha256(out, body, trailer);
+    else am_memcpy(trailer, patch + 40, sizeof(digest));
+    if (check_target && am_memcmp(trailer, patch + 40, sizeof(digest)) != 0) return AM_ERR_VERIFY;
     if (out_len != NULL) *out_len = need;
     return AM_OK;
+}
+
+int am_bc_apply_delta(const uint8_t *base, size_t len, const uint8_t *patch, size_t patch_len,
+                      uint8_t *out, size_t cap, size_t *out_len) {
+    return am_bc_rebuild_delta(base, len, patch, patch_len, out, cap, out_len, true);
+}
+
+int am_bc_apply_delta_unverified(const uint8_t *base, size_t len, const uint8_t *patch, size_t patch_len,
+                                uint8_t *out, size_t cap, size_t *out_len) {
+    return am_bc_rebuild_delta(base, len, patch, patch_len, out, cap, out_len, false);
 }
 
 /* ========================================================================= */
@@ -337,7 +306,12 @@ static int reload_migrate_state(AmApp *app, AmCodeSlot *ns, uint32_t flags, cons
         rep->mode = AM_RELOAD_MODE_SAME_SCHEMA;
     } else if (slot_has_migrate(ns)) {
         rc = am_amst_decode_amstval(ctx, amst, amst_len, &tree);
-        if (rc == AM_OK) { aux = schema_hex(ctx, old_hash, &err); rc = err; }
+        if (rc == AM_OK) {
+            uint8_t schema[16];
+            am_reload_s_schema_hex(schema, (int64_t)old_hash);
+            aux = am_rt_mk_str(ctx, schema, sizeof(schema), &err);
+            rc = err;
+        }
         if (rc == AM_OK) rc = am_engine_migrate(app, ns, tree, aux, st);
         rep->mode = AM_RELOAD_MODE_EXPLICIT_MIGRATE;
     } else if ((flags & AM_RELOAD_FLAG_AUTO_MIGRATE) != 0U) {

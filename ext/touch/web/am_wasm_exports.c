@@ -241,12 +241,17 @@ static int32_t reload_turn(uint32_t bc_len, uint32_t vp_len, bool live, uint32_t
 }
 AM_WASM_EXPORT(am_wasm_hot_reload) int32_t am_wasm_hot_reload(uint32_t bc_len, uint32_t vp_len) { return reload_turn(bc_len, vp_len, false, 0U); }
 AM_WASM_EXPORT(am_wasm_hot_reload_live) int32_t am_wasm_hot_reload_live(uint32_t bc_len, uint32_t vp_len, uint32_t flags) { return reload_turn(bc_len, vp_len, true, flags); }
-AM_WASM_EXPORT(am_wasm_apply_delta) int32_t am_wasm_apply_delta(uint32_t base_len, uint32_t amdp_len) {
+static int32_t apply_delta(uint32_t base_len, uint32_t amdp_len, bool check_target) {
     int32_t rc = admit(WASM_DELTA, base_len, amdp_len);
     if (rc != AM_OK) return rc;
     const uint8_t *ev = input(AM_WASM_BUF_AMEV); size_t len = 0U;
-    rc = am_bc_apply_delta(ev, base_len, ev + base_len, amdp_len, input(AM_WASM_BUF_BC), buf.caps[AM_WASM_BUF_BC], &len);
+    rc = am_bc_rebuild_delta(ev, base_len, ev + base_len, amdp_len, input(AM_WASM_BUF_BC), buf.caps[AM_WASM_BUF_BC], &len, check_target);
     return (int32_t)am_wasm_s_output((void *)&out, rc, 0, buf.ptrs[AM_WASM_BUF_BC], len, 0, 0);
+}
+AM_WASM_EXPORT(am_wasm_apply_delta) int32_t am_wasm_apply_delta(uint32_t b, uint32_t d) { return apply_delta(b, d, true); }
+/* Load these bytes before using or saving them. */
+AM_WASM_EXPORT(am_wasm_apply_delta_unverified) int32_t am_wasm_apply_delta_unverified(uint32_t b, uint32_t d) {
+    return apply_delta(b, d, false);
 }
 AM_WASM_EXPORT(am_wasm_tape_start) int32_t am_wasm_tape_start(void) {
     int32_t rc = admit(WASM_READY, 0, 0);

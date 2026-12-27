@@ -101,15 +101,15 @@ turn(rs,p){
 rs=rs.filter(r=>this.live(r));if(!rs.length||!this.ready())return 0;this.busy=!0;
 try{
 const b=encodeEvBatch(0,...this.applied,rs);if(!this.write(1,b))return -1;
-const rc=this.pump(this.call("step",b.length));
+const rc=this.pump(this.call("step",b.length),0);
 if(rc===2)this.transact(p);else if(rc<0)this.onCoreError?.(rc);
 return rc;
 }finally{this.busy=!1;}
 }
-pump(rc){
+pump(rc,staleRc=AM.AM_ERR_MEASURE_ENV){
 while(rc===1){
 const o=this.out();if(o.flags!==2)this.fault("m");
-if(o.meta0!==this.envGen){this.call("abort",o.token,1);this.viewport();return 0;}
+if(o.meta0!==this.envGen){this.call("abort",o.token,1);this.viewport();return staleRc;}
 const m=this.measurer.measureAmmq(this.span(o,1),this.envGen);if(!this.write(2,m))this.fault("ammr");
 rc=this.call("provide_measures",o.token,m.length);
 if(rc<0&&this.call("turn_state")===3){this.call("abort",o.token,1);return rc;}

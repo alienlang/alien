@@ -31,22 +31,17 @@ import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Arrays;
+import java.util.function.IntConsumer;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Dev-only persistent AMDV v2 TCP push client for Android over adb reverse.
- * Proves the push hub's 32-byte session key (the file touch_dev_daemon --key-out
- * writes) in an HMAC-SHA256 handshake, verifies the tag after every little-endian
- * 17-byte AMDV frame on a background thread, and dispatches payloads onto the
- * Android main Looper without polling. Any other process listening on the port
- * cannot feed it code or gesture replays: a bad tag drops the connection, and so
- * does a peer that has not sent a verified frame within 5 s of the connect, so a
- * listener that stalls the handshake cannot hold the client off the real hub. On
- * reconnect it resumes from the last frame it received, so the hub replays what
- * it missed or sends the newest full image. The reconnect backoff restarts only
- * after a verified frame.
+ * Dev-only AMDV v2 TCP push client over adb reverse. The worker authenticates
+ * with the key from touch_dev_daemon --key-out and verifies each HMAC tag before
+ * dispatching to the main Looper. A bad tag or a 5 s wait for the first verified frame
+ * drops the connection. A verified frame resets reconnect backoff. The client
+ * resumes from the last received frame unless it requests a fresh image.
  */
 public final class AlienDevPushClient implements Closeable {
     public static final int AMDV_MAGIC = 0x56444D41;
@@ -67,6 +62,7 @@ public final class AlienDevPushClient implements Closeable {
     private static final int AUTH_BYTES = 72;
 
     private static final String LOOPBACK_HOST = "127.0.0.1";
+    private static final ThreadLocal<IntConsumer> RELOAD_RESULT = new ThreadLocal<>();
     private static final String HUD_TAG = "alien_dev_error_hud";
     private static final int CONNECT_TIMEOUT_MS = 1500;
     /* Budget from the connect to the first verified frame (HELLO, AUTH and the first catch-up frame). The hub
@@ -128,6 +124,8 @@ public final class AlienDevPushClient implements Closeable {
         }
 
         private void finish(long seq, byte[] ambc, int rc, String what) {
+            IntConsumer result = RELOAD_RESULT.get();
+            if (result != null && !host.isClosed()) result.accept(rc);
             if (rc == AmProtocol.AM_OK) {
                 lastAmbc = ambc;
                 clearErrorHud(hudRoot);
@@ -138,18 +136,14 @@ public final class AlienDevPushClient implements Closeable {
 
         @Override
         public void onFullAmbc(long seq, byte[] ambc) {
-            finish(seq, ambc, host.hotReloadLive(ambc, flags), "reload");
+            if (!host.isClosed()) finish(seq, ambc, host.hotReloadLive(ambc, flags), "reload");
         }
 
         @Override
         public void onDeltaAmdp(long seq, byte[] amdp) {
-            byte[] base = lastAmbc;
-            byte[] ambc = base == null ? null : AlienTouchHost.applyDeltaAmdp(base, amdp);
-            if (ambc == null) {
-                attachErrorHud(hudRoot, "delta seq " + seq + " does not apply to the current AMBC");
-                return;
-            }
-            finish(seq, ambc, host.hotReloadLive(ambc, flags), "delta reload");
+            if (host.isClosed()) return;
+            int rc = host.hotReloadDeltaAmdp(lastAmbc, amdp, flags, ambc -> lastAmbc = ambc);
+            finish(seq, lastAmbc, rc, "delta reload");
         }
 
         @Override
@@ -159,7 +153,7 @@ public final class AlienDevPushClient implements Closeable {
 
         @Override
         public void onReplayAmbc(long seq, byte[] ambc) {
-            finish(seq, ambc, dispatchReplay(host, ambc, flags), "gesture replay");
+            if (!host.isClosed()) finish(seq, ambc, dispatchReplay(host, ambc, flags), "gesture replay");
         }
     }
 
@@ -289,9 +283,12 @@ public final class AlienDevPushClient implements Closeable {
     private Thread worker;
     private Socket activeSocket;
     private volatile boolean closed = false;
-    /* Worker-thread resume state: the hub session frames came from and the last frame's seq. */
+    /* The lock guards resume and request state. A full request invalidates queued frames. */
     private byte[] syncedSessionId;
     private long lastSeq;
+    private byte[] requestSid;
+    private long requestSeq;
+    private volatile int generation;
 
     public AlienDevPushClient(int port, byte[] key, Listener listener) {
         this(port, key, listener, new Handler(Looper.getMainLooper()));
@@ -319,15 +316,8 @@ public final class AlienDevPushClient implements Closeable {
     /** Starts the background receive and auto-reconnect loop. */
     public void start() {
         synchronized (lock) {
-            if (closed || worker != null) {
-                return;
-            }
-            worker = new Thread(new Runnable() {
-                @Override
-                public void run() {
-                    runLoop();
-                }
-            }, "alien-dev-push-" + port);
+            if (closed || worker != null) return;
+            worker = new Thread(this::runLoop, "alien-dev-push-" + port);
             worker.setDaemon(true);
             worker.start();
         }
@@ -339,9 +329,7 @@ public final class AlienDevPushClient implements Closeable {
         Socket toClose;
         Thread toJoin;
         synchronized (lock) {
-            if (closed) {
-                return;
-            }
+            if (closed) return;
             closed = true;
             toClose = activeSocket;
             activeSocket = null;
@@ -349,15 +337,13 @@ public final class AlienDevPushClient implements Closeable {
             lock.notifyAll();
         }
         closeQuietly(toClose);
-        if (toJoin != null) {
-            toJoin.interrupt();
-            if (toJoin != Thread.currentThread()) {
-                try {
-                    toJoin.join(1500L);
-                } catch (InterruptedException ignored) {
-                    Thread.currentThread().interrupt();
-                }
-            }
+        if (toJoin == null) return;
+        toJoin.interrupt();
+        if (toJoin == Thread.currentThread()) return;
+        try {
+            toJoin.join(1500L);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -365,60 +351,55 @@ public final class AlienDevPushClient implements Closeable {
         int backoffMs = INITIAL_BACKOFF_MS;
         while (!closed) {
             Socket sock = null;
+            int connected = generation;
             try {
                 sock = new Socket();
+                byte[] resumeSession;
+                long resumeSeq;
                 synchronized (lock) {
-                    if (closed) {
-                        closeQuietly(sock);
-                        return;
-                    }
+                    if (closed) return;
                     activeSocket = sock;
+                    resumeSession = syncedSessionId;
+                    resumeSeq = lastSeq;
+                    connected = generation;
                 }
                 sock.connect(new InetSocketAddress(LOOPBACK_HOST, port), CONNECT_TIMEOUT_MS);
                 sock.setTcpNoDelay(true);
                 HandshakeDeadline deadline = new HandshakeDeadline(sock, HANDSHAKE_TIMEOUT_MS);
                 InputStream in = new BufferedInputStream(deadline, 8192);
-                Session session = Session.handshake(in, sock.getOutputStream(), key, syncedSessionId, lastSeq, rng);
+                Session session = Session.handshake(in, sock.getOutputStream(), key, resumeSession, resumeSeq, rng);
                 while (!closed) {
                     Frame frame = session.readFrame(in);
-                    if (frame == null) {
-                        break;
-                    }
+                    if (frame == null) break;
                     if (deadline.armed()) {
-                        // The first verified frame proves the peer holds the key: later frames may be
-                        // minutes apart, and only now does the reconnect backoff start over.
+                        // Only a verified frame resets backoff.
                         deadline.disarm();
                         backoffMs = INITIAL_BACKOFF_MS;
                     }
-                    if (frame.kind != KIND_PING) {
+                    if (frame.kind == KIND_PING) continue;
+                    synchronized (lock) {
+                        if (closed || connected != generation) break;
                         syncedSessionId = session.sessionId;
                         lastSeq = frame.seq;
                     }
-                    dispatchFrame(frame);
+                    dispatchFrame(frame, connected, session);
                 }
             } catch (IOException ignored) {
                 // Reconnect with bounded backoff while client remains open.
             } finally {
                 synchronized (lock) {
-                    if (activeSocket == sock) {
-                        activeSocket = null;
-                    }
+                    activeSocket = null;
                 }
                 closeQuietly(sock);
             }
-            if (closed) {
-                break;
-            }
+            long retryAt = System.nanoTime() + backoffMs * 1_000_000L;
             synchronized (lock) {
-                if (closed) {
-                    break;
-                }
                 try {
-                    lock.wait(backoffMs);
+                    long remaining;
+                    while (!closed && connected == generation && (remaining = retryAt - System.nanoTime()) > 0)
+                        lock.wait(remaining / 1_000_000L, (int) (remaining % 1_000_000L));
                 } catch (InterruptedException ignored) {
-                    if (closed) {
-                        break;
-                    }
+                    // The loop exits if closed.
                 }
             }
             backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
@@ -474,34 +455,36 @@ public final class AlienDevPushClient implements Closeable {
         }
     }
 
-    private void dispatchFrame(final Frame frame) {
-        if (frame.kind == KIND_PING || closed) {
-            return;
+    private void requestFull(int connected, byte[] sid, long seq) {
+        synchronized (lock) {
+            if (closed || connected != generation
+                    || (Arrays.equals(sid, requestSid) && Long.compareUnsigned(seq, requestSeq) <= 0)) return;
+            requestSid = sid; requestSeq = seq;
+            syncedSessionId = null; lastSeq = 0;
+            generation++;
+            closeQuietly(activeSocket);
+            lock.notifyAll();
         }
-        mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                if (closed) {
-                    return;
-                }
-                switch (frame.kind) {
-                    case KIND_FULL_AMBC:
-                        listener.onFullAmbc(frame.seq, frame.payload);
-                        break;
-                    case KIND_DELTA_AMDP:
-                        listener.onDeltaAmdp(frame.seq, frame.payload);
-                        break;
-                    case KIND_DIAG_ERR:
-                        listener.onDiagError(
-                            frame.seq,
-                            new String(frame.payload, StandardCharsets.UTF_8));
-                        break;
-                    case KIND_REPLAY_AMBC:
-                        listener.onReplayAmbc(frame.seq, frame.payload);
-                        break;
-                    default:
-                        break;
-                }
+    }
+
+    private void dispatchFrame(Frame frame, int connected, Session session) {
+        mainHandler.post(() -> {
+            if (closed || connected != generation) return;
+            if (frame.kind == KIND_DIAG_ERR) {
+                listener.onDiagError(frame.seq, new String(frame.payload, StandardCharsets.UTF_8));
+                return;
+            }
+            boolean delta = frame.kind == KIND_DELTA_AMDP;
+            RELOAD_RESULT.set(rc -> {
+                if (delta && (rc == AmProtocol.AM_ERR_VERIFY || rc == AmProtocol.AM_ERR_MEASURE_ENV))
+                    requestFull(connected, session.sessionId, frame.seq);
+            });
+            try {
+                if (delta) listener.onDeltaAmdp(frame.seq, frame.payload);
+                else if (frame.kind == KIND_FULL_AMBC) listener.onFullAmbc(frame.seq, frame.payload);
+                else listener.onReplayAmbc(frame.seq, frame.payload);
+            } finally {
+                RELOAD_RESULT.remove();
             }
         });
     }
