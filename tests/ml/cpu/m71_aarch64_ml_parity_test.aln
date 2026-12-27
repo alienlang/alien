@@ -1,0 +1,446 @@
+;;; tests/ml/cpu/m71_aarch64_ml_parity_test.aln -- CPU-only cross-target ML parity gate for AArch64.
+;;; Part 1 runs alien-ir-verify --arch aarch64 over a verified clean lib/ml subset (27 modules) and
+;;; always runs, with or without qemu. Part 2 cross-compiles pure-Alien ML suites for x86-64 -O2, aarch64 -O2
+;;; and aarch64 -O1, runs the AArch64 binaries under qemu-aarch64, and requires the exit code and every
+;;; stdout byte to match. A missing qemu is an honest [SKIP]; a present one fails closed.
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/ml/cpu/m71_aarch64_ml_parity_test.aln
+
+(import sh :as sh)
+(import str :as s)
+
+;; Record one check in the (pass fail skip) tally, printing the failure detail when it fails.
+(def- check ((tally (list i64)) (label str) (ok bool) (detail str)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) (list (fx+ (nth 0 tally) 1) (nth 1 tally) (nth 2 tally)))
+    (progn
+      (print (cat "[FAIL] " label (if (fx> (len detail) 0) (cat ": " detail) "")))
+      (list (nth 0 tally) (fx+ (nth 1 tally) 1) (nth 2 tally)))))
+
+;; Record one honest skip in the tally. The runner surfaces [SKIP] lines, so a skip never looks like a pass.
+(def- skip ((tally (list i64)) (label str)) -> (list i64) !io
+  (print (cat "[SKIP] " label))
+  (list (nth 0 tally) (nth 1 tally) (fx+ (nth 2 tally) 1)))
+
+;; Index sh/run-parallel results #(id rc stdout stderr ms) by job id.
+(def- index-results ((rs (list any)) (acc (map str any))) -> (map str any)
+  (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; The result of job id, or a failing result when the job never ran, so a lost job cannot pass silently.
+(def- result ((m (map str any)) (id str)) -> any
+  (if (has m id) (get m id) (vec id 127 "" (cat "job " id " did not run") 0)))
+
+;; Exit code, stdout and stderr of one job as a bounded failure detail.
+(def- detail ((r any)) -> str
+  (let ((o (s/trim (cat (at r 2) " " (at r 3)))))
+    (cat "rc=" (str (at r 1)) (if (fx> (len o) 0) (cat " " (s/trunc o 500 "...")) ""))))
+
+;; True when one alien-ir-verify job accepted path itself, not just any file it was handed.
+(def- irv-ok-p ((path str) (r any)) -> bool
+  (and (fx= (at r 1) 0) (s/contains (at r 2) "IR-VERIFY PASS") (s/contains (at r 2) (cat "file=" path))
+       (s/contains (at r 2) "a64-o1(") (s/contains (at r 2) "a64-o2(")))
+
+;; Index of the first byte where a and b differ, the shorter length for a prefix, or -1 when they match.
+(def- first-diff ((a str) (b str) (i i64)) -> i64
+  (cond
+    ((and (fx>= i (len a)) (fx>= i (len b))) -1)
+    ((or (fx>= i (len a)) (fx>= i (len b))) i)
+    ((not (fx= (byte a i) (byte b i))) i)
+    (t (first-diff a b (fx+ i 1)))))
+
+;; True when two runs agree on the exit code and on every stdout byte, trailing bytes included.
+(def- same-run-p ((a any) (b any)) -> bool
+  (and (fx= (at a 1) (at b 1)) (equal (at a 2) (at b 2))))
+
+;; Prove both comparators reject what they must reject before either one is trusted with a real result.
+(def- gate-self-checks ((tally (list i64))) -> (list i64) !io
+  (let* ((good (vec "x" 0 "IR-VERIFY PASS (1 ms): file=lib/ml/num.aln a64-o1(x) a64-o2(y)" "" 1))
+         (a (vec "a" 0 "values 1 2 3\n" "" 1))
+         (t1 (check tally "m71 gate self-check: IR-verify comparator rejects a failure and a wrong file"
+               (and (irv-ok-p "lib/ml/num.aln" good)
+                    (not (irv-ok-p "lib/ml/num.aln" (vec "x" 1 (at good 2) "" 1)))
+                    (not (irv-ok-p "lib/ml/tensor.aln" good))
+                    (not (irv-ok-p "lib/ml/num.aln" (vec "x" 0 "IR-VERIFY FAIL" "" 1)))
+                    (not (irv-ok-p "lib/ml/num.aln"
+                                   (vec "x" 0 "IR-VERIFY PASS: file=lib/ml/num.aln a64-o1(x)" "" 1))))
+               "comparator accepted a failing or mismatched IR-verify result")))
+    (check t1 "m71 gate self-check: parity comparator rejects one flipped byte, a trailing byte and a new exit code"
+      (and (same-run-p a a)
+           (not (same-run-p a (vec "b" 0 "values 1 2 4\n" "" 1)))
+           (not (same-run-p a (vec "b" 0 "values 1 2 3\n\n" "" 1)))
+           (not (same-run-p a (vec "b" 1 "values 1 2 3\n" "" 1)))
+           (fx= (first-diff "values 1 2 3" "values 1 2 4" 0) 11))
+      "comparator accepted differing stdout or exit codes")))
+
+;; The verified clean lib/ml subset (27 modules), slowest first so the pool does not end on one long
+;; tail job. It is a subset, and not all of it is pure: runtime_build and cabi_harness carry effects,
+;; while the rest of lib/ml drives the daemon or a GPU, or has not been triaged for this gate yet.
+;; Five modules are blocked in the AArch64 compiler itself, so listing them would only make the gate
+;; permanently red: lib/ml/sampling.aln and lib/ml/serve_mods/spec_decode.aln hit the A-CSP stp-off
+;; check, lib/ml/data.aln and lib/ml/recsys_core_mods/gbdt.aln emit a forbidden static label, and
+;; lib/ml/recsys_core_mods/tabular_layers.aln hits the A-CSP cold safepoint check. Those belong in
+;; the table once the compiler accepts them, and Part 2 still exercises sampling, GBDT and tabular
+;; layers end to end under qemu. lib/ml/autograd.aln verifies cleanly but stays out for wall time:
+;; on its own it takes about 97 s, longer than any module below, and ops, autograd_index, nn and
+;; recsys_layers already verify most of its closure while the Part 2 probe runs its gradients.
+;; The tensor-closure modules at the front each take roughly 80 to 90 s, so they set Part 1's floor.
+(def- irv-modules () -> (list str)
+  (list "lib/ml/recsys_core_mods/recsys_layers.aln" "lib/ml/ops.aln" "lib/ml/nn.aln"
+        "lib/ml/autograd_index.aln" "lib/ml/tensor_pr1_kernels.aln" "lib/ml/tensor.aln"
+        "lib/ml/init.aln" "lib/ml/tensor_kernels.aln" "lib/ml/train_mods/quant_ptq.aln"
+        "lib/ml/gpu_mods/philox.aln" "lib/ml/runtime_build.aln" "lib/ml/math_pure.aln"
+        "lib/ml/cabi_harness.aln" "lib/ml/train_mods/ann.aln" "lib/ml/recsys_core_mods/dmp_shard.aln"
+        "lib/ml/serve_mods/kv_pager.aln" "lib/ml/bpe.aln" "lib/ml/cuda_ptx_util.aln" "lib/ml/gpu_ir.aln"
+        "lib/ml/shape_fast.aln" "lib/ml/bin_codec.aln" "lib/ml/shape.aln" "lib/ml/num.aln"
+        "lib/ml/recsys_core_mods/ple_cpu.aln" "lib/ml/num_cast.aln" "lib/ml/shape_rank.aln"
+        "lib/ml/kernels.aln"))
+
+;; One sh/run-parallel job spec #(id argv env cwd timeout-secs), with scratch kept in the private temp dir.
+(def- job ((id str) (argv (list str)) (repo str) (tmp str) (limit i64)) -> any
+  (vec id argv (list (cons "TMPDIR" tmp)) repo limit))
+
+;; Build one alien-ir-verify job per module.
+(def- irv-jobs ((paths (list str)) (repo str) (tmp str) (acc (list any))) -> (list any)
+  (if (null paths)
+    (reverse acc)
+    (irv-jobs (cdr paths) repo tmp
+      (cons (job (car paths) (list (cat repo "/build/alien-ir-verify") "--lib-dir" "lib" "--arch" "aarch64"
+                                   "--file" (car paths))
+                 repo tmp 900)
+            acc))))
+
+;; Fold IR-verify results into the tally in module-table order, so the report does not depend on scheduling.
+(def- fold-irv ((paths (list str)) (m (map str any)) (tally (list i64))) -> (list i64) !io
+  (if (null paths)
+    tally
+    (let ((r (result m (car paths))))
+      (fold-irv (cdr paths) m
+        (check tally (cat "m71 IR-verify --arch aarch64 " (car paths) " (" (str (at r 4)) " ms)")
+               (irv-ok-p (car paths) r) (detail r))))))
+
+;; Part 1: verify the clean lib/ml subset for AArch64. This needs only the built tools, so it never skips.
+(def- run-irv ((repo str) (tmp str) (width i64) (tally (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let ((paths (irv-modules)))
+    (print (cat "=== m71 Part 1: alien-ir-verify --arch aarch64 over the verified clean lib/ml subset ("
+                (str (len paths)) " modules), " (str width) " at a time ==="))
+    (fold-irv paths (index-results (sh/run-parallel width (irv-jobs paths repo tmp nil)) (map)) tally)))
+
+;; Print complete quoted forms as source, rather than hand-escaping a probe program into a string.
+(def- source ((forms (list any)) (acc (list str))) -> str
+  (if (null forms) (cat (string-join (reverse acc) "\n") "\n")
+    (source (cdr forms) (cons (str (car forms)) acc))))
+
+;; Probe printing computed values as bit patterns, because a pass marker alone would hide a wrong lane.
+;; The ANN, mixed-precision and Big-O suites on disk drive the host runtime daemon, so this calls the
+;; same pure library code directly: exact ANN search and k-means, f16/bf16/f64 tensor casts, and the
+;; linear sparse-batch planner behind the Big-O fixes, at 2,000 waves plus one 600-table wave.
+(def- probe-core-forms () -> (list any)
+  '(
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.ann :as ann)
+(import ml.plan_sparse_batch :as psb)
+(def- bits ((x f64)) -> str (let ((b (bc/f64-to-bits x))) (cat (str (car b)) "." (str (cdr b)))))
+(def- row ((xs (list any)) (acc str)) -> str
+  (if (null xs) acc (row (cdr xs) (cat acc " " (bits (if (f64p (car xs)) (car xs) (f64 (car xs))))))))
+(def- ev ((t ten/Tensor)) -> str (row (ops/tensor-to-list (ops/ml-eval-pure t)) ""))
+(def- fill ((v !f32-vec) (i i64) (n i64) (off i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (fill (put v i (f64/ (f64 (fx- (fxmod (fx+ (fx* (fx+ i off) 37) 11) 101) 50)) 7.0)) (fx+ i 1) n off)))
+(def- vecrow ((v f64-vec) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (vecrow v (fx+ i 1) n (cat acc " " (bits (at v i))))))
+(def- irow ((v i64-vec) (i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (irow v (fx+ i 1) n (cat acc " " (str (at v i))))))
+(def- waves ((n i64) (i i64) (reg i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (let ((p (cat "p:" (str i))))
+      (waves n (fx+ i 1) (fx+ reg 3)
+        (cons (cat "TOPK_F32 r:" (str (fx+ reg 1)) " 4")
+              (cons (cat "EMBEDDING_BAG " p " p:0 p:1 none 64 8 16 0")
+                    (cons (cat "EMBEDDING_BAG " p " p:0 p:1 none 64 8 16 0") acc)))))))
+(def- one-wave ((k i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i k) (reverse acc)
+    (one-wave k (fx+ i 1) (cons "EMBEDDING_BAG p:0 p:1 p:2 none 64 8 16 0" acc))))
+(def main () -> i64 !io
+  (let* ((a (ten/tensor-from-f32-list '(3 4) '(0.5 -1.25 2.0 0.125 1.5 0.25 -0.75 3.0 -2.0 1.0 0.0625 -0.5)))
+         (b (ten/tensor-from-f32-list '(4 2) '(1.0 -0.5 0.25 2.0 -1.5 0.75 0.125 1.25)))
+         (mm (ops/t-matmul a b))
+         (sm (ops/t-softmax mm 1))
+         (vg (ag/value-and-grad (lambda (p) (ops/t-sum (ops/t-tanh (ops/t-matmul a (get p "w"))) nil nil))
+                                (map "w" b)))
+         (x (fill (f32-vec-make 512 0.0) 0 512 0))
+         (q (fill (f32-vec-make 32 0.0) 0 32 1000))
+         (cent (ann/ann-kmeans x 64 8 4 6 77 'l2))
+         (top (ann/ann-exact-topk x 64 8 nil q 4 5 'l2 nil))
+         (topi (ann/ann-exact-topk x 64 8 nil q 4 5 'ip
+                                  (ann/ann-bitmap-from-ids '(1 3 5 7 9 11 13 15 17 19 63) 64)))
+         (r (psb/batch-sparse-plan-lines (waves 2000 0 0 nil) '(0 1 2 5998 5999)))
+         (r6 (psb/batch-sparse-plan-lines (one-wave 600 0 nil) '(0 191 192 599)))
+         (lines (psb/sparsebatchresult-lines r)))
+    (print (cat "math " (bits (mp/exp 1.25)) " " (bits (mp/log 3.5)) " "
+                (bits (mp/tanh -0.75)) " " (bits (mp/erf 0.5))))
+    (print (cat "casts " (str (bc/f16-to-bits 1.3333)) " " (str (bc/bf16-to-bits -2.71828))
+                " " (str (bc/f32-to-bits 0.1))))
+    (print (cat "matmul" (ev mm)))
+    (print (cat "softmax" (ev sm)))
+    (print (cat "relu-sum" (ev (ops/t-sum (ops/t-relu mm) 0 nil))))
+    (print (cat "autograd-val" (ev (car vg))))
+    (print (cat "autograd-grad" (ev (get (cdr vg) "w"))))
+    (print (cat "f16" (ev (ops/t-cast (ops/t-cast sm 'f16) 'f32))))
+    (print (cat "bf16" (ev (ops/t-cast (ops/t-cast sm 'bf16) 'f32))))
+    (print (cat "f64mm" (ev (ops/t-matmul (ops/t-cast a 'f64) (ops/t-cast b 'f64)))))
+    (print (cat "ann-cent0 " (bits (at cent 0)) " " (bits (at cent 7)) " " (bits (at cent 31))))
+    (print (cat "ann-l2-ids" (irow (cdr top) 0 20 "")))
+    (print (cat "ann-l2-d" (vecrow (car top) 0 20 "")))
+    (print (cat "ann-ip-ids" (irow (cdr topi) 0 20 "")))
+    (print (cat "ann-ip-d" (vecrow (car topi) 0 20 "")))
+    (print (cat "bigo " (str (psb/sparsebatchresult-fwd-batched r)) " " (str (length lines)) " "
+                (str (psb/sparsebatchresult-out-regs r)) " " (nth 2 lines)))
+    (print (cat "bigo600 " (str (psb/sparsebatchresult-fwd-batched r6)) " "
+                (str (length (psb/sparsebatchresult-lines r6))) " "
+                (str (psb/sparsebatchresult-out-regs r6))))
+    0))
+    ))
+
+;; Probe for the pure half of structured decoding, whose suite on disk also needs a GPU.
+;; It compiles a regex and a nested JSON schema to DFAs, then indexes and packs two schemas.
+(def- probe-sd-forms () -> (list any)
+  '(
+(import ml.structured_decode :as sd)
+(def- must ((r any)) -> any (if (eq (car r) 'ok) (cdr r) (error (cat "sd failed: " (str r)))))
+(def main () -> i64 !io
+  (let* ((d-re (must (sd/sd-compile-regex "^[A-Z]{3}-[0-9]{4}(-[a-z]+)?$")))
+         (sc (cat "{\"type\":\"object\",\"required\":[\"name\",\"age\",\"role\",\"tags\"],\"properties\":{"
+                  "\"name\":{\"type\":\"string\",\"minLength\":1},\"age\":{\"type\":\"integer\",\"minimum\":0},"
+                  "\"role\":{\"enum\":[\"admin\",\"editor\",\"viewer\"]},"
+                  "\"tags\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":3,\"items\":{\"type\":\"string\"}}}}"))
+         (d-prof (must (sd/sd-compile-schema sc)))
+         (voc (sd/sd-make-vocab (list "{\"a\": " "1" "2" "}" "{\"b\": " "true" "false" "" "x") (list 7)))
+         (d1 (must (sd/sd-compile-schema
+                     "{\"type\":\"object\",\"required\":[\"a\"],\"properties\":{\"a\":{\"enum\":[1,2]}}}")))
+         (d2 (must (sd/sd-compile-schema
+                     "{\"type\":\"object\",\"required\":[\"b\"],\"properties\":{\"b\":{\"type\":\"boolean\"}}}")))
+         (i1 (sd/sd-index-dfa d1 voc))
+         (i2 (sd/sd-index-dfa d2 voc))
+         (pk (sd/sd-pack-indices (list i1 i2)))
+         (off1 (nth 1 (sd/sd-idx-get pk 'offsets))))
+    (print (cat "regex " (str (sd/sd-dfa-num-states d-re)) " "
+                (str (list (sd/sd-dfa-match d-re "SKU-0429") (sd/sd-dfa-match d-re "XYZ-9999-pro")
+                           (sd/sd-dfa-match d-re "sku-0429") (sd/sd-dfa-match d-re "SKU-429")))))
+    (print (cat "schema " (str (sd/sd-dfa-num-states d-prof)) " "
+                (str (list (sd/sd-dfa-match d-prof
+                              "{\"name\": \"Ada\", \"age\": 36, \"role\": \"admin\", \"tags\": [\"ml\", \"gpu\"]}")
+                           (sd/sd-dfa-match d-prof
+                              "{\"name\": \"Ada\", \"age\": -5, \"role\": \"admin\", \"tags\": [\"ml\"]}")
+                           (sd/sd-dfa-match d-prof
+                              "{\"name\": \"Ada\", \"age\": 36, \"role\": \"root\", \"tags\": [\"ml\"]}")))))
+    (print (cat "pack " (str (sd/sd-idx-get pk 'num-states)) " " (str (sd/sd-idx-get i1 'num-states)) " "
+                (str (sd/sd-idx-get i2 'num-states)) " " (str (sd/sd-jump-at pk 0)) " "
+                (str (sd/sd-jump-at pk off1))))
+    0))
+    ))
+
+;; Suites as (name file extra-lib-dir caps marker), slowest build first. Empty lib-dir or caps means none.
+;; Real suites keep their own capability limits, and the marker proves the reference run actually passed,
+;; since three identical failures would otherwise satisfy parity on their own.
+(def- suites ((tmp str)) -> (list (list str))
+  (list (list "m21_tabular_layers" "tests/ml/recsys/m21_tabular_layers_test.aln" "" "try"
+              "M21_TABULAR_LAYERS_OK")
+        (list "m71_probe_core" (cat tmp "/probe_core.aln") "" "" "bigo600 ")
+        (list "m14_recsys_layers" "tests/ml/recsys/m14_recsys_layers_test.aln" "" "none"
+              "M14_RECSYS_LAYERS_OK")
+        (list "m71_probe_structured" (cat tmp "/probe_sd.aln") "" "" "pack ")
+        (list "m22_gbdt" "tests/ml/recsys/m22_gbdt_test.aln" "" "try" "M22_GBDT_OK")
+        (list "m9_sampling_spec" "tests/ml/llm/serving/m9_sampling_spec_test.aln" "tests/ml/llm" "none"
+              "M9_SAMPLING_SPEC_ALL_PASSED")
+        (list "m0_num" "tests/ml/core/m0_num_test.aln" "" "" "M0_ALL_TESTS_PASSED")
+        (list "m15_quant_ptq" "tests/ml/cpu/m15_quant_ptq_test.aln" "" "none" "M15_QUANT_PTQ_OK")
+        (list "m15_dmp_shard" "tests/ml/core/m15_dmp_shard_test.aln" "" "none" "M15_DMP_SHARD_OK")
+        (list "ml_num_cast" "tests/ml/core/ml_num_cast_test.aln" "" "" "ML_NUM_CAST_PASSED")))
+
+;; The three builds as (tag target optimisation), with the x86-64 reference first.
+(def- builds () -> (list (list str))
+  (list (list "x2" "x86-64" "-O2") (list "a2" "aarch64" "-O2") (list "a1" "aarch64" "-O1")))
+
+;; Compiler argv for one suite and one build, keeping the suite's own caps and helper directory.
+(def- build-argv ((repo str) (tmp str) (sp (list str)) (bd (list str))) -> (list str)
+  (append (list (cat repo "/build/alien") (nth 2 bd))
+          (append (if (equal (nth 3 sp) "") nil (list "--caps" (nth 3 sp)))
+                  (append (cons "--lib-dir" (cons "lib"
+                            (if (equal (nth 2 sp) "") nil (list "--lib-dir" (nth 2 sp)))))
+                          (list "--file" (nth 1 sp) "--target" (nth 1 bd) "--out-elf"
+                                (cat tmp "/" (nth 0 sp) "." (nth 0 bd)))))))
+
+;; Build jobs for one suite across every build, appended in front of acc.
+(def- suite-build-jobs ((repo str) (tmp str) (sp (list str)) (bds (list (list str))) (acc (list any)))
+    -> (list any)
+  (if (null bds)
+    acc
+    (suite-build-jobs repo tmp sp (cdr bds)
+      (cons (job (cat (nth 0 sp) "|" (nth 0 (car bds))) (build-argv repo tmp sp (car bds)) repo tmp 600)
+            acc))))
+
+;; Every build job, in suite order with each suite's three builds together.
+(def- build-jobs ((repo str) (tmp str) (sps (list (list str))) (acc (list any))) -> (list any)
+  (if (null sps) (reverse acc)
+    (build-jobs repo tmp (cdr sps) (suite-build-jobs repo tmp (car sps) (builds) acc))))
+
+;; True when all three builds of one suite succeeded.
+(def- built-p ((sp (list str)) (m (map str any))) -> bool
+  (and (fx= (at (result m (cat (nth 0 sp) "|x2")) 1) 0)
+       (fx= (at (result m (cat (nth 0 sp) "|a2")) 1) 0)
+       (fx= (at (result m (cat (nth 0 sp) "|a1")) 1) 0)))
+
+;; Run jobs for the suites that built. A suite that did not build reports its compiler output instead.
+(def- run-jobs ((repo str) (tmp str) (qemu str) (sps (list (list str))) (bm (map str any)) (acc (list any)))
+    -> (list any)
+  (cond
+    ((null sps) (reverse acc))
+    ((not (built-p (car sps) bm)) (run-jobs repo tmp qemu (cdr sps) bm acc))
+    (t (let ((n (nth 0 (car sps))))
+         (run-jobs repo tmp qemu (cdr sps) bm
+           (cons (job (cat n "|a1") (list qemu (cat tmp "/" n ".a1") "--call" "main") repo tmp 180)
+                 (cons (job (cat n "|a2") (list qemu (cat tmp "/" n ".a2") "--call" "main") repo tmp 180)
+                       (cons (job (cat n "|x2") (list (cat tmp "/" n ".x2") "--call" "main") repo tmp 180)
+                             acc))))))))
+
+;; Why one suite failed parity, naming the first differing byte rather than only saying the output moved.
+(def- parity-detail ((sp (list str)) (x any) (a2 any) (a1 any)) -> str
+  (cond
+    ((not (fx= (at x 1) 0)) (cat "x86-64 reference failed, " (detail x)))
+    ((not (s/contains (at x 2) (nth 4 sp)))
+     (cat "x86-64 reference is missing its success marker " (nth 4 sp) ", " (detail x)))
+    ((not (same-run-p x a2))
+     (cat "aarch64 -O2 rc=" (str (at a2 1)) " stdout " (str (len (at a2 2))) " bytes against "
+          (str (len (at x 2))) ", first difference at byte " (str (first-diff (at x 2) (at a2 2) 0))
+          ", " (detail a2)))
+    (t (cat "aarch64 -O1 rc=" (str (at a1 1)) " stdout " (str (len (at a1 2))) " bytes against "
+            (str (len (at x 2))) ", first difference at byte " (str (first-diff (at x 2) (at a1 2) 0))
+            ", " (detail a1)))))
+
+;; Fold one check per suite, so a compiler failure and a parity failure both count exactly once.
+(def- fold-parity ((sps (list (list str))) (bm (map str any)) (rm (map str any)) (tally (list i64)))
+    -> (list i64) !io
+  (if (null sps)
+    tally
+    (let* ((sp (car sps)) (n (nth 0 sp)))
+      (fold-parity (cdr sps) bm rm
+        (if (not (built-p sp bm))
+          (check tally (cat "m71 parity " n " builds for x86-64 -O2, aarch64 -O2 and aarch64 -O1") nil
+                 (cat "x2 " (detail (result bm (cat n "|x2"))) " | a2 " (detail (result bm (cat n "|a2")))
+                      " | a1 " (detail (result bm (cat n "|a1")))))
+          (let ((x (result rm (cat n "|x2"))) (a2 (result rm (cat n "|a2"))) (a1 (result rm (cat n "|a1"))))
+            (check tally
+                   (cat "m71 parity " n ": x86-64 -O2 == aarch64 -O2 == aarch64 -O1, "
+                        (str (len (at x 2))) " bytes of stdout, exit " (str (at x 1)))
+                   (and (fx= (at x 1) 0) (fx> (len (at x 2)) 0) (s/contains (at x 2) (nth 4 sp))
+                        (same-run-p x a2) (same-run-p x a1))
+                   (parity-detail sp x a2 a1))))))))
+
+;; Part 2: build every suite three ways in one pool, then run the reference and both qemu binaries.
+(def- run-parity ((repo str) (tmp str) (qemu str) (width i64) (tally (list i64)))
+    -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_c (write-file (cat tmp "/probe_core.aln") (source (probe-core-forms) nil)))
+         (_s (write-file (cat tmp "/probe_sd.aln") (source (probe-sd-forms) nil)))
+         (sps (suites tmp))
+         (_h (print (cat "=== m71 Part 2: " (str (len sps))
+                         " pure ML suites, x86-64 -O2 against aarch64 -O2 and -O1 under qemu-aarch64 ===")))
+         (bm (index-results (sh/run-parallel width (build-jobs repo tmp sps nil)) (map)))
+         (rm (index-results (sh/run-parallel width (run-jobs repo tmp qemu sps bm nil)) (map))))
+    (fold-parity sps bm rm tally)))
+
+;; True only when a small executable written under base actually runs, which a noexec mount refuses.
+;; The x86-64 reference binary has to execute from scratch, so mktemp on its own is not enough here.
+(def- exec-base-p ((base str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c"
+                              (cat "d=$(mktemp -d -- \"$1/alien_exec_probe.XXXXXX\" 2>/dev/null) || exit 1; "
+                                   "{ echo '#!/bin/sh'; echo 'exit 0'; } > \"$d/p\" 2>/dev/null && "
+                                   "chmod 700 \"$d/p\" && \"$d/p\" 2>/dev/null; rc=$?; rm -rf -- \"$d\"; exit $rc")
+                              "_" base) "") 0) 0))
+
+;; First candidate that accepts execution, or nil when none does.
+(def- pick-base ((cands (list str))) -> (? str) !exec
+  (cond
+    ((null cands) nil)
+    ((and (fx> (len (car cands)) 0) (exec-base-p (car cands))) (car cands))
+    (t (pick-base (cdr cands)))))
+
+;; Scratch parents in preference order: the caller's TMPDIR, the usual temp mounts, then the build dir.
+(def- base-candidates ((repo str)) -> (list str) !exec
+  (let ((td (sh/getenv "TMPDIR")))
+    (append (if (and (stringp td) (fx> (len td) 0)) (list td) nil)
+            (list "/tmp" "/dev/shm" (cat repo "/build")))))
+
+;; Repository root from the working directory, else by walking up from this script's own path.
+(def- resolve-repo () -> (? str) (!fs-ro !exec)
+  (let ((marker "/tests/ml/cpu/m71_aarch64_ml_parity_test.aln")
+        (wd (sh/cwd))
+        (sp (sh/getenv "ALIEN_SCRIPT_PATH")))
+    (cond
+      ((and (stringp wd) (sh/file-p (cat wd marker))) wd)
+      ((stringp sp)
+       (let ((ap (sh/abs-path sp)))
+         (if (null ap)
+           nil
+           (let ((r (sh/dirname (sh/dirname (sh/dirname (sh/dirname ap))))))
+             (if (sh/file-p (cat r marker)) r nil)))))
+      (t nil))))
+
+;; qemu-aarch64 from QEMU_AARCH64 or PATH, as (path-or-nil . explicit-error). Only an unset variable
+;; allows PATH discovery: an empty or unusable explicit value is a caller mistake worth failing on.
+(def- find-qemu () -> (pair (? str) str) (!fs-ro !exec)
+  (let ((ov (sh/getenv "QEMU_AARCH64")))
+    (cond
+      ((null ov) (cons (sh/find-qemu-aarch64) ""))
+      ((fx= (len ov) 0)
+       (cons nil "QEMU_AARCH64 is set but empty, so PATH discovery stays off; unset it or name a binary"))
+      ((sh/exec-p ov) (cons ov ""))
+      (t (cons nil (cat "QEMU_AARCH64=" ov " is not an executable file"))))))
+
+;; Pool width: half the CPUs, at most eight. Each job compiles in parallel itself and the largest
+;; IR-verify job needs well over a gigabyte, so the cpu runner's own workers need room left over.
+(def- width () -> i64 (!fs-ro !exec)
+  (let ((half (fx/ (sh/nproc) 2)))
+    (cond ((fx< half 1) 1) ((fx> half 8) 8) (t half))))
+
+;; Both parts inside one private temp dir, which sh/with-temp-dir-in removes even when a check raises.
+(def- run-all ((repo str) (base (? str)) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((w (width))
+         (t0 (sys-time-ns))
+         (t1 (gate-self-checks (list 0 0 0)))
+         (t2 (run-irv repo tmp w t1))
+         (_p (print (cat "=== m71 Part 1 finished in " (str (fx/ (fx- (sys-time-ns) t0) 1000000)) " ms ===")))
+         (q (find-qemu))
+         (t3 (sys-time-ns))
+         (t4 (cond
+               ((fx> (len (cdr q)) 0)
+                (check t2 "m71 aarch64 execution parity preflight" nil (cdr q)))
+               ((null (car q))
+                (skip t2 "m71 aarch64 execution parity: qemu-aarch64 not found"))
+               ((null base)
+                (check t2 "m71 aarch64 execution parity preflight" nil
+                       "no scratch directory accepts execution, so the x86-64 reference cannot run"))
+               (t (run-parity repo tmp (or (car q) "") w t2)))))
+    (print (cat "=== m71 Part 2 finished in " (str (fx/ (fx- (sys-time-ns) t3) 1000000)) " ms ==="))
+    t4))
+
+;; Entry point. The built compiler and verifier are requirements of this gate, so their absence fails.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((repo (resolve-repo)))
+    (cond
+      ((null repo)
+       (progn (print "[FAIL] m71: could not locate the repository root") 1))
+      ((not (and (sh/exec-p (cat repo "/build/alien")) (sh/exec-p (cat repo "/build/alien-ir-verify"))))
+       (progn (print "[FAIL] m71: build/alien or build/alien-ir-verify is missing, so IR-verify cannot run") 1))
+      (t
+       (let* ((base (pick-base (base-candidates repo)))
+              (tally (sh/with-temp-dir-in (if (null base) "/tmp" base) "m71_aarch64_ml_parity"
+                       (lambda ((tmp str)) (run-all repo base tmp)))))
+         (print (cat "=== m71 AArch64 ML parity: PASS=" (str (nth 0 tally)) " FAIL=" (str (nth 1 tally))
+                     " SKIP=" (str (nth 2 tally))
+                     (if (and (fx= (nth 1 tally) 0) (fx> (nth 2 tally) 0)) " PASSED-WITH-SKIPS ===" " ===")))
+         (if (fx> (nth 1 tally) 0)
+           1
+           (progn (print "M71_AARCH64_ML_PARITY_OK") 0)))))))

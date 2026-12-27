@@ -2422,6 +2422,33 @@
     (run-m12-tests repo-dir alien nil (m12-recsys-suites))
     (run-m12-tests repo-dir alien (m12-rt-bin repo-dir alien tmp-dir) (m12-cpu-tests))))
 
+;; True only when a small executable written under base actually runs, which a noexec mount refuses.
+;; An uncached alien-run compiles its script under TMPDIR and execs it there, so m71 needs this probe
+;; before it starts; the same probe inside m71 would come too late on a noexec TMPDIR.
+(def- ml-exec-base-p ((base str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c"
+                              (cat "d=$(mktemp -d -- \"$1/alien_exec_probe.XXXXXX\" 2>/dev/null) || exit 1; "
+                                   "{ echo '#!/bin/sh'; echo 'exit 0'; } > \"$d/p\" 2>/dev/null && "
+                                   "chmod 700 \"$d/p\" && \"$d/p\" 2>/dev/null; rc=$?; rm -rf -- \"$d\"; exit $rc")
+                              "_" base) "") 0) 0))
+
+;; First candidate that accepts execution, or nil when none does.
+(def- ml-pick-exec-base ((cands (list str))) -> (? str) !exec
+  (cond
+    ((null cands) nil)
+    ((and (fx> (len (car cands)) 0) (ml-exec-base-p (car cands))) (car cands))
+    (t (ml-pick-exec-base (cdr cands)))))
+
+;; Environment for the m71 alien-run, pointing TMPDIR at the first directory that accepts execution:
+;; the caller's TMPDIR when it works, else the usual temp mounts, else the build dir. Without any
+;; usable directory the environment stays untouched, so alien-run's own error remains visible.
+(def- m71-env ((repo-dir str)) -> (? (list (pair str str))) !exec
+  (let* ((td (sh/getenv "TMPDIR"))
+         (cands (append (if (and (stringp td) (fx> (len td) 0)) (list td) nil)
+                        (list "/tmp" "/dev/shm" (sh/path-join repo-dir "build"))))
+         (base (ml-pick-exec-base cands)))
+    (if (null base) nil (list (cons "TMPDIR" base)))))
+
 ;; Run the requested ML test section or section part, returning its tally.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !actors !try)
   (cond
@@ -2451,6 +2478,10 @@
          (("m70") (run-marker-check repo-dir "m70_pr1_istft_aliens_test"
                     (list alien "-O2" "--lib-dir" "lib" "--file" "tests/ml/cpu/m70_pr1_istft_aliens_test.aln" "--run" "main")
                     nil "M70_PR1_ISTFT_ALIENS_OK"))
+         (("m71") (run-marker-check repo-dir "m71_aarch64_ml_parity_test"
+                    (list "build/alien-run" "--lib-dir" "lib"
+                          "tests/ml/cpu/m71_aarch64_ml_parity_test.aln")
+                    (m71-env repo-dir) "M71_AARCH64_ML_PARITY_OK"))
          (("m0") (run-m0 repo-dir alien tmp-dir))
          (("m1a") (run-m1a repo-dir alien tmp-dir))
          (("m1b") (run-m1b repo-dir alien tmp-dir))
@@ -2657,14 +2688,18 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [--fast|--full] [--jobs N] [--section NAME | NAME], where NAME is [all|cpu|cpu_fuzz|serve|train|pure_gpu|m68|m70|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli|verify [--cert <path>]|cuda|p1b_frontier|vlm_sm90a|multigpu]")
+  (cat "usage: tests/ml/run_ml_tests.aln [--fast|--full] [--jobs N] [--section NAME "
+       "| NAME], where NAME is [all|cpu|cpu_fuzz|serve|train|pure_gpu|m68|m70|m71|m0|m1a|m1b|m2a"
+       "|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|m14|m14_parity|fp8|cli"
+       "|verify [--cert <path>]|cuda|p1b_frontier|vlm_sm90a|multigpu]"))
 
 ;; CPU milestone sections executed by `cpu` (fast omits slow C/Triton build benchmarks m2a & m8). m3a comes first because it
 ;; builds the cached alien-ml-rt daemon that m2b, m3b, m4 and m46 reuse; started together, each would compile its own.
 (def- cpu-ml-sections ((fast bool)) -> (list str)
   (if fast
-    (list "m3a" "train" "m1a" "m1b" "m68" "m70" "serve" "m2b" "m3b" "m4" "m0" "pure_gpu")
-    (list "m3a" "train" "m1a" "m1b" "m68" "m70" "serve" "m2b" "m3b" "m4" "m0" "pure_gpu" "m2a" "m8")))
+    (list "m3a" "train" "m1a" "m1b" "m68" "m70" "m71" "serve" "m2b" "m3b" "m4" "m0" "pure_gpu")
+    (list "m3a" "train" "m1a" "m1b" "m68" "m70" "m71" "serve" "m2b" "m3b" "m4" "m0" "pure_gpu"
+          "m2a" "m8")))
 
 ;; Part names base_a, base_b, ... for parts k..n-1.
 (def- part-names ((base str) (k i64) (n i64)) -> (list str)
@@ -2707,7 +2742,10 @@
          (fmode (at fl 1))
          (rest0 (at fl 2))
          (ferr (at fl 3))
-         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m68" "m70" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "p1b_frontier" "vlm_sm90a" "multigpu")))
+         (valid-sections (list "all" "cpu" "cpu_fuzz" "serve" "train" "pure_gpu" "m68" "m70" "m71" "m0" "m1a"
+                                "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10"
+                                "m11" "m12" "m13" "m14" "m14_parity" "fp8" "cli" "cuda" "p1b_frontier"
+                                "vlm_sm90a" "multigpu")))
     (cond
       ((not (equal ferr "")) (vec 'err "" "" jobs fmode))
       ((null rest0) (vec 'run "all" "" jobs fmode))
@@ -2811,6 +2849,7 @@
         "  m0..m12          Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)"
         "  m68              Portable Flash-HSTU Typed Alien-S numerical and C-ABI regressions"
         "  m70              CPU_ISTFT_F64 window energy, seam and extended-range Typed Alien-S kernels"
+        "  m71              AArch64 ML parity: IR-verify on a verified clean lib/ml subset (27 modules), qemu parity"
         "  m8_llama         Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main)"
         "  verify           Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)"
         "  cuda             Live physical NVIDIA GPU silicon certification (--require-gpu, + M14/M11 CUDA parity)"
