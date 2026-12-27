@@ -705,6 +705,18 @@
 (def- map-dbs ((fx str) (sqls (list str)) (acc (list str))) -> (list str)
   (if (null sqls) (reverse acc) (map-dbs fx (cdr sqls) (cons (th/sqlite-schema-db fx (car sqls)) acc))))
 
+;; Checks table_xinfo metadata for a key with one retained and one omitted repeat.
+(def- test-without-rowid-key ((fx str)) -> bool
+  (let* ((sql "CREATE TABLE w(a TEXT COLLATE NOCASE, b TEXT, c REAL, PRIMARY KEY(a, a COLLATE nocase DESC, (a) COLLATE BINARY, b)) WITHOUT ROWID")
+         (db (db-of "open WITHOUT ROWID" (sq/sqlite-open (th/sqlite-schema-db fx sql)))))
+    (check "WITHOUT ROWID key positions and nullability"
+      (match (sq/sqlite-table-info db "w")
+        ((res/Ok tb)
+         (let* ((cols (sc/sqlitetable-columns tb)) (a (at cols 0)) (b (at cols 1)) (c (at cols 2)))
+           (and (fx= (sc/sqlitecolumn-pk a) 1) (fx= (sc/sqlitecolumn-pk b) 3)
+                (sc/sqlitecolumn-not-null a) (sc/sqlitecolumn-not-null b) (not (sc/sqlitecolumn-not-null c)))))
+        (_ nil)))))
+
 ;; R58 Bug 4: GENERATED is only a generated-column constraint when followed by ALWAYS AS, else part of the type name.
 (def- test-r58-generated-type ((fx str)) -> bool
   (let* ((sql "CREATE TABLE t(a GENERATED REAL, b MY GENERATED REAL, c GENERATED ALWAYS REAL, d INT GENERATED ALWAYS AS (a+1) VIRTUAL, e GENERATED REAL GENERATED ALWAYS AS (a+2) STORED)")
@@ -982,7 +994,7 @@
 (def main ((fx str) (wdb str) (wal str) (u16 str) (rg str)) -> str
   (if (and (test-varints) (test-reals) (test-utf16) (test-records) (test-header fx) (test-affinity) (test-ddl) (test-fixture fx)
            (test-wal wdb wal) (test-utf16-db u16) (test-hostile fx) (test-sparse-wal wdb) (test-wal-frame-limit wdb wal)
-           (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-r58-generated-type fx)
+           (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-without-rowid-key fx) (test-r58-generated-type fx)
            (test-leaf-5k-stack fx) (test-bounds-wrap-guards) (test-eof-overlong-varint)
            (test-record-near-end-of-buf) (test-forged-struct-guards) (test-long-text-to-number))
     "ALL_TESTS_PASSED sqlite"

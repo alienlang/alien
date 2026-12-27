@@ -56,17 +56,28 @@
   ;; Shapes
   ;; ---------------------------------------------------------------------------
 
-  ;; Map from the ASCII-lowercased name of each column to its first index.
-  (def- name-index ((cols (list d/ColDef)) (i i64) (m (!map str i64))) -> (map str i64)
+  ;; Maps each column name to its first index and its default collating sequence.
+  (def- name-index ((cols (list d/ColDef)) (i i64) (m (!map str (pair i64 str)))) -> (map str (pair i64 str))
     (if (null cols) m
       (let ((k (schema-table-key (d/coldef-name (car cols)))))
-        (name-index (cdr cols) (fx+ i 1) (if (has m k) m (put m k i))))))
+        (name-index (cdr cols) (fx+ i 1) (if (has m k) m (put m k (cons i (d/coldef-collate (car cols)))))))))
 
-  ;; Indices of the named key columns in key order, unknown names skipped and repeats dropped (first kept).
-  (def- key-idx ((names (list str)) (ix (map str i64)) (seen (!map i64 i64)) (acc (list i64))) -> (list i64)
+  ;; Maps the column number and the effective collating sequence to one deduplication key.
+  (def- key-collation ((i i64) (explicit str) (declared str)) -> str
+    (let ((coll (if (equal explicit "") declared explicit)))
+      (cat (str i) ":" (if (equal coll "") "binary" (schema-table-key coll)))))
+
+  ;; WITHOUT ROWID keys omit repeated columns only when their collating sequences also match.
+  ;; Rowid tables keep the declaration order for PRIMARY KEY metadata.
+  (def- key-idx ((names (list str)) (colls (list str)) (ix (map str (pair i64 str))) (wr bool)
+                 (seen (!map str bool)) (acc (list i64))) -> (list i64)
     (if (null names) (reverse acc)
-      (let ((i (get-or ix (schema-table-key (car names)) -1)))
-        (if (or (fx< i 0) (has seen i)) (key-idx (cdr names) ix seen acc) (key-idx (cdr names) ix (put seen i 1) (cons i acc))))))
+      (let* ((col (get-or ix (schema-table-key (car names)) (cons -1 ""))) (i (car col)))
+        (cond ((fx< i 0) (key-idx (cdr names) (cdr colls) ix wr seen acc))
+              ((not wr) (key-idx (cdr names) (cdr colls) ix wr seen (cons i acc)))
+              (t (let ((key (key-collation i (car colls) (cdr col))))
+                   (if (has seen key) (key-idx (cdr names) (cdr colls) ix wr seen acc)
+                     (key-idx (cdr names) (cdr colls) ix wr (put seen key t) (cons i acc)))))))))
 
   ;; Columns carrying a PRIMARY KEY column constraint.
   (def- pk-cols ((cols (list d/ColDef)) (i i64) (acc (list i64))) -> (list i64)
@@ -74,10 +85,10 @@
           ((fx> (d/coldef-pk (car cols)) 0) (pk-cols (cdr cols) (fx+ i 1) (cons i acc)))
           (t (pk-cols (cdr cols) (fx+ i 1) acc))))
 
-  ;; PRIMARY KEY columns in key order (table constraint, else the column constraint), deduplicated.
-  (def- key-columns ((td d/TableDef)) -> (list i64)
+  ;; PRIMARY KEY columns in key order (table constraint, else the column constraint).
+  (def- key-columns ((td d/TableDef) (colls (list str))) -> (list i64)
     (if (pairp (d/tabledef-pk td))
-      (key-idx (d/tabledef-pk td) (name-index (d/tabledef-cols td) 0 (map)) (map) nil)
+      (key-idx (d/tabledef-pk td) colls (name-index (d/tabledef-cols td) 0 (map)) (d/tabledef-without-rowid td) (map) nil)
       (pk-cols (d/tabledef-cols td) 0 nil)))
 
   ;; INTEGER PRIMARY KEY column of a rowid table, or -1: a key of exactly one term (counting repeats, as
@@ -89,9 +100,11 @@
         (let ((c (nth (car keys) cols)))
           (if (and (d/ci= (d/coldef-decl c) "INTEGER") (not (fx= (d/coldef-pk c) 2))) (car keys) -1)))))
 
-  ;; Key position of each column (-1 for non-key columns), from the deduplicated key list.
+  ;; First key position of each column (-1 for non-key columns).
   (def- key-positions ((keys (list i64)) (k i64) (v !i64-vec)) -> i64-vec
-    (if (null keys) v (key-positions (cdr keys) (fx+ k 1) (i64-vec-set v (car keys) k))))
+    (if (null keys) v
+      (let ((i (car keys)))
+        (key-positions (cdr keys) (fx+ k 1) (if (fx< (at v i) 0) (i64-vec-set v i k) v)))))
 
   ;; Record field of each column, in one pass: for WITHOUT ROWID tables the key position, else the next
   ;; field after the key columns; for rowid tables the next stored field (-2 for the INTEGER PRIMARY KEY,
@@ -114,15 +127,17 @@
             (t (i64-vec-make 0 0)))))
 
   ;; Column metadata of column def c at index i (kp is its 0-based key position, -1 when not in the key).
-  (def- column-meta ((c d/ColDef) (kp i64)) -> SqliteColumn
+  (def- column-meta ((c d/ColDef) (kp i64) (wr bool)) -> SqliteColumn
     (let ((aff (d/affinity-of (d/coldef-decl c))))
-      (make-sqlitecolumn (d/coldef-name c) (d/coldef-decl c) (d/affinity-name aff) (d/coldef-not-null c)
+      (make-sqlitecolumn (d/coldef-name c) (d/coldef-decl c) (d/affinity-name aff)
+                         (or (d/coldef-not-null c) (and wr (fx>= kp 0)))
                          (d/default-value (d/coldef-default c) aff) (fx+ kp 1)
                          (case (d/coldef-gen c) (1 2) (2 3) (else 0)))))
 
   ;; Column metadata of cols from index i (reversed accumulator).
-  (def- columns-meta ((cols (list d/ColDef)) (i i64) (kpos i64-vec) (acc (list SqliteColumn))) -> (list SqliteColumn)
-    (if (null cols) (reverse acc) (columns-meta (cdr cols) (fx+ i 1) kpos (cons (column-meta (car cols) (at kpos i)) acc))))
+  (def- columns-meta ((cols (list d/ColDef)) (i i64) (kpos i64-vec) (wr bool) (acc (list SqliteColumn))) -> (list SqliteColumn)
+    (if (null cols) (reverse acc)
+      (columns-meta (cdr cols) (fx+ i 1) kpos wr (cons (column-meta (car cols) (at kpos i) wr) acc))))
 
   ;; Default values of the columns, in order.
   (def- defaults-of ((ms (list SqliteColumn)) (acc (list r/SqliteValue))) -> (list r/SqliteValue)
@@ -133,11 +148,11 @@
     (if (null ms) (reverse acc) (real-flags (cdr ms) (cons (if (equal (sqlitecolumn-affinity (car ms)) "REAL") 1 0) acc))))
 
   ;; Builds the table record for a parsed CREATE TABLE (linear in the number of columns).
-  (def- table-of ((td d/TableDef) (root i64) (sql str)) -> SqliteTable
-    (let* ((keys (key-columns td))
+  (def- table-of ((td d/TableDef) (colls (list str)) (root i64) (sql str)) -> SqliteTable
+    (let* ((keys (key-columns td colls))
            (ncols (length (d/tabledef-cols td)))
            (kpos (key-positions keys 0 (i64-vec-make ncols -1)))
-           (metas (columns-meta (d/tabledef-cols td) 0 kpos nil))
+           (metas (columns-meta (d/tabledef-cols td) 0 kpos (d/tabledef-without-rowid td) nil))
            (ipk (ipk-of td keys))
            (sh (r/make-shape (length metas) ipk (apply vec (defaults-of metas nil)) (i64-vec-from-list (real-flags metas nil))
                              (field-map td keys kpos ipk))))
@@ -189,10 +204,12 @@
       (cond ((null sql) (res/Err (cat "sqlite: table " (sqliteschemaentry-name e) " has no CREATE statement")))
             ((virtual-sql? sql) (res/Err (cat "sqlite: virtual table " (sqliteschemaentry-name e) " has no B-tree")))
             ((fx< (sqliteschemaentry-rootpage e) 1) (res/Err (cat "sqlite: table " (sqliteschemaentry-name e) " has an invalid root page")))
-            (t (match (d/parse-create-table sql)
+            (t (match (d/parse-create-layout sql)
                  ((res/Err m) (res/Err m))
-                 ((res/Ok td) (if (fx> (length (d/tabledef-cols td)) maxcols) (res/Err "sqlite: column limit exceeded")
-                                (res/Ok (table-of td (sqliteschemaentry-rootpage e) sql)))))))))
+                 ((res/Ok layout)
+                  (let ((td (d/createlayout-table layout)))
+                    (if (fx> (length (d/tabledef-cols td)) maxcols) (res/Err "sqlite: column limit exceeded")
+                      (res/Ok (table-of td (d/createlayout-collations layout) (sqliteschemaentry-rootpage e) sql))))))))))
 
   ;; Adds the table entries of es to the table map (later duplicates are ignored).
   (def- tables-loop ((es (list SqliteSchemaEntry)) (maxcols i64) (m (map str (res/Result SqliteTable str))))
