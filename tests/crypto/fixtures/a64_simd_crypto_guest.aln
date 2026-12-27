@@ -1,5 +1,6 @@
 ;;; Guest transcript for tests/crypto/a64_simd_crypto_test.aln.
 (import crypto :as c)
+(import result :as r)
 
 ;; Vary bytes between batches, not just within a block, so reordered batches change the transcript.
 (def- pattern ((n i64) (i i64) (buf !strbuf)) -> str
@@ -11,11 +12,34 @@
 (def- forge ((s str) (i i64)) -> str
   (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
 
-;; Exercise every tag byte across a four-block batch and a partial final block.
-(def- reject-tags ((k str) (iv str) (a str) (cc str) (i i64)) -> bool
-  (or (fx= i (len cc))
-    (and (null (bytes-chacha20-poly1305-open k iv a (forge cc i)))
-      (reject-tags k iv a cc (fx+ i 1)))))
+;; Require `open` to refuse the sealed message s with any one of its bytes from i on (the tag) changed.
+(def- reject-tags ((open (fn (str) (? str))) (s str) (i i64)) -> bool
+  (or (fx= i (len s)) (and (null (open (forge s i))) (reject-tags open s (fx+ i 1)))))
+
+;; Open s through fresh SecretSlots, first with tag byte i changed and then intact, for every i up to 15. The first open is
+;; the one that fills the leaf's key cache.
+(def- slot-cold ((alg i64) (k str) (iv str) (a str) (p str) (s str) (i i64)) -> bool
+  (or (fx= i 16)
+    (let* ((h (secret-slot-from-bytes k)) (bad (secret-slot-aead-open alg h iv a (forge s (fx+ (len p) i))))
+           (good (secret-slot-aead-open alg h iv a s)) (_w (secret-slot-wipe! h)))
+      (and (null bad) (equal p good) (slot-cold alg k iv a p s (fx+ i 1))))))
+
+;; AES-GCM through a SecretSlot must match the direct call and check all 16 tag bytes, whether the open fills the key cache
+;; or finds it filled.
+(def- slot-gcm ((alg i64) (k str) (iv str) (a str) (p str) (s str)) -> bool
+  (let* ((h (secret-slot-from-bytes k)) (sealed (secret-slot-aead-seal alg h iv a p)) (opened (secret-slot-aead-open alg h iv a s))
+         (rejected (reject-tags (lambda ((x str)) -> (? str) (secret-slot-aead-open alg h iv a x)) s (len p))) (_w (secret-slot-wipe! h)))
+    (and (equal s sealed) (equal p opened) rejected (slot-cold alg k iv a p s 0))))
+
+;; AES-GCM known answers: test cases 4 (AES-128) and 16 (AES-256) of the GCM specification, sealed and opened.
+(def- gcm-kat () -> bool
+  (let* ((k "feffe9928665731c6d6a8f9467308308") (x (lambda ((s str)) -> str (match (c/hex-decode s) ((r/Ok b) b) ((r/Err _) "")))) (iv (x "cafebabefacedbaddecaf888"))
+         (a (x "feedfacedeadbeeffeedfacedeadbeefabaddad2"))
+         (p (x "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39"))
+         (s1 (x "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e0915bc94fbc3221a5db94fae95ae7121a47"))
+         (s2 (x "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f66276fc6ece0f4e1768cddf8853bb2d551b")))
+    (and (equal s1 (bytes-aes128-gcm-seal (x k) iv a p)) (equal p (bytes-aes128-gcm-open (x k) iv a s1))
+         (equal s2 (bytes-aes256-gcm-seal (x (cat k k)) iv a p)) (equal p (bytes-aes256-gcm-open (x (cat k k)) iv a s2)))))
 
 ;; Test opens and tag rejection for both AES key sizes and ChaCha20, then commit each sealed result to the transcript.
 (def- aead-case ((buf !strbuf) (input str) (n i64)) -> !strbuf
@@ -27,8 +51,13 @@
           (equal p (bytes-aes256-gcm-open k iv a g2)) (equal p (bytes-chacha20-poly1305-open k iv a cc))
           (null (bytes-aes128-gcm-open k16 iv a (forge g1 i)))
           (null (bytes-aes256-gcm-open k iv a (forge g2 i)))
-          (if (fx= n 257) (reject-tags k iv a cc n)
-            (null (bytes-chacha20-poly1305-open k iv a (forge cc i)))))
+          (null (bytes-chacha20-poly1305-open k iv a (forge cc i)))
+          ;; Every tag byte, after no data, one partial block, and four-block batches with a partial final block.
+          (or (not (or (fx= n 0) (fx= n 17) (fx= n 257)))
+            (and (reject-tags (lambda ((x str)) -> (? str) (bytes-aes128-gcm-open k16 iv a x)) g1 n)
+              (reject-tags (lambda ((x str)) -> (? str) (bytes-aes256-gcm-open k iv a x)) g2 n)
+              (reject-tags (lambda ((x str)) -> (? str) (bytes-chacha20-poly1305-open k iv a x)) cc n)
+              (slot-gcm 1 k16 iv a p g1) (slot-gcm 2 k iv a p g2))))
       (strbuf-push-str! buf (cat (sha256 g1) (sha256 g2) (sha256 cc)))
       (error (cat "a64_simd_crypto: AEAD open/tamper at length " (str n))))))
 
@@ -78,6 +107,7 @@
     (if (not (equal (c/hex-encode s3) "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532"))
       (error "a64_simd_crypto: SHA3-256 abc KAT") nil)
     (if (not (ecb-kat)) (error "a64_simd_crypto: AES-128 ECB KAT") nil)
+    (if (not (gcm-kat)) (error "a64_simd_crypto: AES-GCM KAT") nil)
     (cat "A64_CRYPTO "
       (c/hex-encode (sha256 (cat (strbuf-to-str buf) (pq) (bytes-sha512 input) (bytes-sha384 input)
                               (bytes-keccak-sponge input 136 31 513)))))))

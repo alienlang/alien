@@ -24,6 +24,16 @@
     ;; (executables), cabi_zero_copy_test.aln (objects).
     ((a64-chacha20-poly1305)
      (list "0e8dec9ec6aa526fb7ca4592a57ca75bfe18d5e45120187d9cd9e7ccc00dc7b8" "5f077465a2e77d9039f087132a864574b66afc34aefdeb808bcd1190ac3591f9"))
+    ;; Executables, then objects, for each key size; they differ only in ten merged pairs of loads or stores. Open hashes the
+    ;; AAD and the ciphertext, ORs all 128 bits of the tag difference into one register and branches on it once, and only the
+    ;; match edge leads to decryption. Before it, the leaf writes its frame and, when it fills the key cache, the expanded key
+    ;; there. With ctx[96] = 3 it only expands the key and returns 1 without a tag check; rt_zc_aes_gcm_ctx_init_k alone sets
+    ;; that, with is_decrypt = 0 and no data. Tests, on AArch64: tests/crypto/a64_simd_crypto_test.aln (executables),
+    ;; cabi_zero_copy_test.aln (objects); both check GCM test cases 4 and 16 and forge every tag byte.
+    ((a64-aes128-gcm)
+     (list "1ae96d869343f01ff7a4197f3f1831ccee4c1ab829544524b6a3bfe336af8f7d" "3588621fbe44493887a159747dac616652743ad2ccb41bae1b77f700cfa24fcf"))
+    ((a64-aes256-gcm)
+     (list "a52cb11235b59d6fd904df5a97e8e1b1dd3044883f0a06b29b034de7bcd592f8" "c5071bac261a0ce29b4d36f493817b93b3c670123766b890f3da0b9038e57e8c"))
     (else nil)))
 
 ;; True when the third policy element x pins the leaf: `(sha256 leaf-or-hash...)`, whether or not the leaf name is known.
@@ -265,7 +275,12 @@
          (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c001c03d c0035fd6") "secret left in v0")
          (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 68ffffb4 c0035fd6") "more than the declared 1")
          (null (xcl-unreviewed "abc" "x86-64" (list "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))
-         (fx= (len (xcl-reviewed 'a64-chacha20-poly1305)) 2) (not (xcl-pinned-p '(1 2 3)))
+         (fx= (len (xcl-reviewed 'a64-chacha20-poly1305)) 2) (fx= (len (xcl-reviewed 'a64-aes128-gcm)) 2) (fx= (len (xcl-reviewed 'a64-aes256-gcm)) 2) (not (xcl-pinned-p '(1 2 3)))
+         ;; Every AArch64 hardware leaf that may branch on a verdict is pinned.
+         (xav-list-fold (lambda ((ok bool) (nm str)) -> bool
+                          (let ((pol (xcl-policy "aarch64" nm)))
+                            (and ok (or (null pol) (fx>= (at pol 0) 4) (fx= (at pol 1) 0) (and (fx> (len pol) 2) (xcl-pinned-p (at pol 2)))))))
+           t (xcl-known-leaves "aarch64"))
          ;; An unknown or missing pin name must not switch the check off.
          (says (aud a (vec 1 1 '(sha256 no-such-leaf))) fix) (says (aud a (vec 1 1 '(sha256))) fix))))
 

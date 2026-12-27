@@ -323,7 +323,7 @@
 
 ;; Synthetic machine-code units (arch hex expect-pass needle): secret branches, secret addresses, divides, missing
 ;; register / stack zeroization, unknown opcodes, calls, literal pools, partial-width writes, verdict loops and their
-;; zeroized or public twins (an optional fifth element names the leaf policy).
+;; zeroized or public twins (an optional fifth element names the leaf policy, or is a list of its first two elements).
 (def xcl-unit-cases ()
   (list
     (list "x86-64" "488b07 4885c0 7400 c3" nil "conditional branch on secret data")
@@ -380,15 +380,15 @@
     (list "aarch64" "ff4300d1 610000b4 ff0300f9 02000014 01000014 e20340f9 220000b4 ff430091 c0035fd6" nil "conditional branch on secret data")
     (list "x86-64" "4883ec10 4885ff 740d f30f6f07 f30f7f0424 660fefc0 eb00 4883c410 c3" nil "stack cells hold secret")
     (list "aarch64" "010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6"
-          nil "verdict branch inside a loop" "rt_aead_aes128_gcm_hw")
-    (list "aarch64" "010440f9 240040f9 250440f9 840005aa 240000b4 c0035fd6" t "" "rt_aead_aes128_gcm_hw")
+          nil "verdict branch inside a loop" '(1 1))
+    (list "aarch64" "010440f9 240040f9 250440f9 840005aa 240000b4 c0035fd6" t "" '(1 1))
     ;; Neither the ORR nor the branch may discard any bits of a tag difference.
-    (list "aarch64" "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
-    (list "aarch64" "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
-    (list "aarch64" "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
-    (list "aarch64" "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
+    (list "aarch64" "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6" nil "conditional branch on secret data" '(1 1))
+    (list "aarch64" "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6" nil "conditional branch on secret data" '(1 1))
+    (list "aarch64" "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6" nil "conditional branch on secret data" '(1 1))
+    (list "aarch64" "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6" nil "conditional branch on secret data" '(1 1))
     ;; A jump directly to CBZ x4 can bypass the previous instruction's full-width ORR.
-    (list "aarch64" "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
+    (list "aarch64" "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6" nil "conditional branch on secret data" '(1 1))
     (list "aarch64" "0000c03d 2028a14e c0035fd6" nil "secret left in v0")
     (list "aarch64" "0000c03d 2040a14e c0035fd6" nil "secret left in v0")
     (list "aarch64" "0000c03d 038c65ce 00e4006f c0035fd6" nil "secret left in v3")
@@ -478,7 +478,8 @@
 (def xcl-selftest-loop (cases (n i64) emap smap)
   (if (null cases) (cons t (cat (str n) "/" (str n)))
     (let* ((c (car cases)) (code (xcl-unhex (nth 1 c) 0 nil))
-           (pol (if (fx> (xav-list-len c) 4) (xcl-policy-with (nth 0 c) (nth 4 c) emap smap) (vec 2 0)))
+           (pol (cond ((fx<= (xav-list-len c) 4) (vec 2 0)) ((stringp (nth 4 c)) (xcl-policy-with (nth 0 c) (nth 4 c) emap smap))
+                      (t (vec (car (nth 4 c)) (cadr (nth 4 c))))))
            (r (xcl-audit code 0 (len code) 4194304 (nth 0 c) "unit" pol))
            (ok (if (nth 2 c) (at r 0) (and (not (at r 0)) (xcl-errs-has (at r 1) (nth 3 c))))))
       (if ok (xcl-selftest-loop (cdr cases) (fx+ n 1) emap smap) (cons nil (cat (nth 0 c) " " (nth 1 c)))))))

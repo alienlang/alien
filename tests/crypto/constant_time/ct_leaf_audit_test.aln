@@ -380,8 +380,10 @@
           "01000010 0000c03d 2000803d 00e4006f c0035fd6" "F" "may alias context or global memory")
     (list "a64 early-exit tag compare loop"
           "010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6" "F"
-          "verdict branch inside a loop" "rt_aead_aes128_gcm_hw")
-    (list "a64 single OR-fold verdict" "010440f9 240040f9 250440f9 840005aa 240000b4 c0035fd6" "P" "" "rt_aead_aes128_gcm_hw")
+          "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
+    ;; The shape of a verdict is not enough on AArch64: the leaf must be a reviewed build (`xcl-reviewed`).
+    (list "a64 single OR-fold verdict in unreviewed code" "010440f9 240040f9 250440f9 840005aa 240000b4 c0035fd6" "F" "not a reviewed build of the leaf"
+          "rt_aead_aes128_gcm_hw")
     (list "a64 ldrsb scales its offset by the memory width" "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6" "F" "conditional branch on secret data")
     (list "a64 ldrsb sign extension drops the unsigned bound"
           "ff0304d1 021080d2 e20300f9 e1038039 0000c03d e06ba13c 00e4006f e003803d e007803d e00b803d e00f803d e013803d e017803d e01b803d e01f803d e023803d ff030491 c0035fd6" "F" "unbounded offset")
