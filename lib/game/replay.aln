@@ -155,25 +155,24 @@
                                           t (fx+ (replayrecorder-total-ticks rec) 1)
                                           (replayrecorder-max-spans rec)))))))))
 
-  ;; Copy reversed list of RleSpans into a pre-sized affine vector in O(n) with zero resizes.
+  ;; Write two completed spans at a time into descending slots of a fresh vector.
   (def- fill-span-vec-rev ((xs (list RleSpan)) (idx i64) (out (!vec RleSpan))) -> (vec RleSpan)
     (if (null xs)
       out
-      (fill-span-vec-rev (cdr xs) (fx- idx 1) (vec-set out idx (car xs)))))
+      (let ((rest (cdr xs)))
+        (if (null rest)
+          (vec-set out idx (car xs))
+          (fill-span-vec-rev (cdr rest) (fx- idx 2)
+            (vec-set (vec-set out idx (car xs)) (fx- idx 1) (car rest)))))))
 
-  ;; Flush the active RLE run and freeze all spans into an ordered vector.
+  ;; Seed the final slot with the active run before writing completed spans.
   (def recorder-finish ((rec ReplayRecorder)) -> (vec RleSpan)
-    (let* ((rev0 (replayrecorder-rev-spans rec))
-           (has-c (replayrecorder-has-cur rec))
-           (rev1 (if has-c
-                   (cons (make-rlespan (replayrecorder-cur-repeat rec) (replayrecorder-cur-buttons rec)
-                                       (replayrecorder-cur-tx rec) (replayrecorder-cur-ty rec))
-                         rev0)
-                   rev0))
-           (cnt (recorder-span-count rec)))
-      (if (fx= cnt 0)
-        (vec)
-        (fill-span-vec-rev rev1 (fx- cnt 1) (vec-make cnt (car rev1))))))
+    (if (not (replayrecorder-has-cur rec))
+      (vec)
+      (let ((closed (replayrecorder-span-count rec))
+            (last (make-rlespan (replayrecorder-cur-repeat rec) (replayrecorder-cur-buttons rec)
+                                (replayrecorder-cur-tx rec) (replayrecorder-cur-ty rec))))
+        (fill-span-vec-rev (replayrecorder-rev-spans rec) (fx- closed 1) (vec-make (fx+ closed 1) last)))))
 
   ;; Sum total ticks across spans, returning -1 if any span is invalid. The caller caps n at REPLAY-MAX-SPANS-DEFAULT,
   ;; so valid spans of at most 255 ticks can never exceed REPLAY-MAX-TICKS.
@@ -191,19 +190,25 @@
 
   ;; 6-Byte RLE Binary & Lowercase Hex Wire Codec (O(n) via !strbuf)
 
+  ;; Pack a validated span into its six wire bytes, or return zero on error.
+  (def- pack-span ((sp RleSpan)) -> i64
+    (if (rle-span-valid? sp)
+      (fxor (fxor (rlespan-repeat sp) (fxshl (rlespan-buttons sp) 8))
+            (fxor (fxshl (rlespan-tx sp) 16) (fxshl (rlespan-ty sp) 32)))
+      0))
+
+  ;; Append one packed record after its source fields have been read.
+  (def- push-record! ((sb !strbuf) (word i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-u16! sb (fxand word 65535)) (fxshr word 16)))
+
   ;; Append encoded 6-byte records for spans[i..n) into sb.
   (def- encode-bytes-loop ((spans (vec RleSpan)) (i i64) (n i64) (sb !strbuf)) -> (res/Result str ReplayErr)
     (if (fx>= i n)
       (res/Ok (strbuf-to-str sb))
-      (let ((sp (at spans i)))
-        (if (not (rle-span-valid? sp))
+      (let ((word (pack-span (at spans i))))
+        (if (fx= word 0)
           (res/Err (ReplayBadInput "cannot encode invalid RleSpan"))
-          (encode-bytes-loop spans (fx+ i 1) n
-            (strbuf-push-u16!
-              (strbuf-push-u16!
-                (strbuf-push-byte! (strbuf-push-byte! sb (rlespan-repeat sp)) (rlespan-buttons sp))
-                (rlespan-tx sp))
-              (rlespan-ty sp)))))))
+          (encode-bytes-loop spans (fx+ i 1) n (push-record! sb word))))))
 
   ;; Encode spans into packed 6-byte little-endian binary records.
   (def replay-encode-bytes ((spans (vec RleSpan))) -> (res/Result str ReplayErr)

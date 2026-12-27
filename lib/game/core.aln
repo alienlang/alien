@@ -121,17 +121,15 @@
         nil
         (bytes-eq-loop a 0 b 0 0 na))))
 
-  ;; Pure fixnum IEEE-754 bit inspection (zero BigInt / rt_divmod_big!).
-  (def- f64-to-bytes8 ((x f64)) -> str
-    (let* (((sb0 !strbuf) (strbuf-new 8))
-           ((sb1 !strbuf) (strbuf-push-f64! sb0 x)))
-      (strbuf-to-str sb1)))
-
+  ;; Extract the high word of the IEEE-754 representation without allocating.
   (def ag-f64-hi32 ((x f64)) -> i64
-    (u32-at (f64-to-bytes8 x) 4))
+    (let ((word (u64-shr (f64->bits x) 32)))
+      (if (fixnump word) word 0)))
 
+  ;; Extract the low word of the IEEE-754 representation without allocating.
   (def ag-f64-lo32 ((x f64)) -> i64
-    (u32-at (f64-to-bytes8 x) 0))
+    (let ((word (u64-and (f64->bits x) 4294967295)))
+      (if (fixnump word) word 0)))
 
   ;; True iff x is finite (not NaN, not +/-Inf) via zero-alloc IEEE-754 self-difference (`x - x == 0.0`).
   (def ag-f64-finite? ((x f64)) -> bool
@@ -139,8 +137,9 @@
 
   ;; True iff x is finite and NOT negative zero (-0.0).
   (def ag-f64-canonical? ((x f64)) -> bool
-    (let ((b (f64-to-bytes8 x)))
-      (gguard/agmp-sanitize-f64-unchanged? (u32-at b 4) (u32-at b 0))))
+    (let ((bits (f64->bits x)))
+      (and (u64< (u64-and bits 9223372036854775807) 9218868437227405312)
+           (not (u64= bits 9223372036854775808)))))
 
   ;; Fast finite check using IEEE self-equality (x - x == 0.0 iff finite).
   (def- fast-finite? ((x f64)) -> bool
