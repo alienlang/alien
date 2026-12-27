@@ -142,8 +142,10 @@
   (let* ((a (funcall fill-a (grouped p 11 (pr/OP-SYNC-CREATE-GROUP)))) (b (funcall fill-b (grouped p 12 (pr/OP-SYNC-JOIN)))))
     (pass p (ok p (car a) (pr/OP-SYNC-PASS) (vec (pr/MvStr "peer") (pr/MvInt 1) (pr/MvInt 40))) (car b) (cdr a) (cdr b) 40)))
 
-;; Two passes each produce a step too large for its response. The answer combines a 2.4 MB frame with three rows
-;; of 650,000 bytes. The next request follows a 3.6 MB frame for rows 3 and 10, in a leaf next to rows 17 and 20.
+;; Two passes with a step that did not fit in a response until each side chose what it merges and sends by the size of the
+;; whole response; now they end. The answer: two pushed rows of 600,000 bytes are a frame of 2.4 MB beside three rows of
+;; 650,000 bytes. The next request: rows 3 and 10 share a leaf of the fingerprint tree and arrive as a frame of 3.6 MB,
+;; while the leaves beside it start with row 17 or 20.
 (def- sync-cases ((p (Prof core/CoreState))) -> bool
   (let* ((two (lambda ((st core/CoreState)) -> (pair core/CoreState i64) (cons (put-rows p st 2 1 2 600000) 4)))
          (three (lambda ((st core/CoreState)) -> (pair core/CoreState i64) (cons (put-rows p st 2 3 5 650000) 5)))
@@ -151,8 +153,8 @@
                  (cons (put-rows p (put-rows p st 2 3 3 900000) 3 10 10 900000) 4)))
          (sizes (list (cons 2 8) (cons 9 8) (cons 16 8) (cons 17 700000) (cons 19 8) (cons 20 700000) (cons 70 8)))
          (many (lambda ((st core/CoreState)) -> (pair core/CoreState i64) (put-runs p st 2 1 sizes))))
-    (and (chk (cat (prof-name p) ": the answering side") (fx= (sync-case p two three) 1))
-         (chk (cat (prof-name p) ": the asking side") (fx= (sync-case p many leaf) 2)))))
+    (and (chk (cat (prof-name p) ": the answering side") (fx= (sync-case p two three) 0))
+         (chk (cat (prof-name p) ": the asking side") (fx= (sync-case p many leaf) 0)))))
 ;; Rows from pk on, in runs (last key . bytes), without the first row of the run after key 2 and after key 9.
 (def- put-runs ((p (Prof core/CoreState)) (st core/CoreState) (n i64) (pk i64) (runs (list (pair i64 i64)))) -> (pair core/CoreState i64)
   (if (null runs) (cons st n)

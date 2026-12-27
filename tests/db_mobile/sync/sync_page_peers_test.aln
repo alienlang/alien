@@ -1,0 +1,60 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/sync/sync_page_peers_test.aln -- Runs sync_page_peers.aln: sync between this build and the last build
+;;; whose pages only counted message bytes. The old modules come from the git history, so a checkout without that commit
+;;; skips the test. Prints the compiler's output and 1 on failure, 0 on pass.
+(import sh :as sh)
+(import str :as s)
+
+;; Last commit with the old page rule.
+(def- old-commit () -> str "59c2a4b9bf590622bf6002503f78429ec7675468")
+
+;; Checkout root at or above dir, or nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "tests/db_mobile/sync/sync_page_peers.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Copy the .aln modules `paths` of tmp/lib/db_mobile to tmp/dbm_old, with every db_mobile module renamed to dbm_old.
+(def- rename-modules ((tmp str) (paths (list str))) -> bool (!fs !fs-ro !try)
+  (cond
+    ((null paths) t)
+    ((not (s/ends-with (car paths) ".aln")) (rename-modules tmp (cdr paths)))
+    (t (let ((text (sh/read-file-or (sh/path-join tmp (car paths)) "")))
+         (if (equal text "")
+           nil
+           (progn (write-file (sh/path-join (sh/path-join tmp "dbm_old") (sh/basename (car paths)))
+                              (s/replace-all text "db_mobile." "dbm_old."))
+                  (rename-modules tmp (cdr paths))))))))
+
+;; Extract the old modules into tmp/dbm_old; false when anything fails.
+(def- extract-old ((root str) (tmp str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((tar (sh/path-join tmp "old.tar"))
+         (ls (sh/exec-cmd (list "git" "-C" root "ls-tree" "--name-only" (old-commit) "lib/db_mobile/") ""))
+         (ra (sh/exec-cmd (list "git" "-C" root "archive" "--format=tar" "-o" tar (old-commit) "lib/db_mobile") "")))
+    (and (fx= (at ls 0) 0) (fx= (at ra 0) 0) (fx= (at (sh/exec-cmd (list "tar" "-xf" tar "-C" tmp) "") 0) 0)
+         (sh/mkdir-p (sh/path-join tmp "dbm_old")) (rename-modules tmp (s/split-lines (s/rstrip-nl (at ls 1)))))))
+
+;; Compile and run the program against both builds; it must print exactly 0.
+(def- run-peers ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (extract-old root tmp))
+    (progn (print "[FAIL] sync_page_peers_test: cannot extract the old modules") (print "1") 1)
+    (let* ((r (sh/exec-timeout 240 nil
+                (list (sh/path-join root "build/alien") "-O2" "--caps" "none" "--strict-types"
+                      "--lib-dir" (sh/path-join root "lib") "--lib-dir" tmp
+                      "--file" (sh/path-join root "tests/db_mobile/sync/sync_page_peers.aln") "--run" "main")
+                ""))
+           (lines (s/split-lines (s/rstrip-nl (at r 1)))))
+      (if (and (fx= (at r 0) 0) (not (null lines)) (equal (car (reverse lines)) "0"))
+        (progn (print "0") 0)
+        (progn (print (cat (at r 1) (at r 2))) (print "1") 1)))))
+
+;; Skip without the old commit, otherwise run in a private directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((root (or (find-root (sh/dirname (sh/getenv "ALIEN_SCRIPT_PATH"))) (find-root (sh/cwd)))))
+    (cond
+      ((null root) (progn (print-err "sync_page_peers_test: checkout root not found") 1))
+      ((not (fx= (at (sh/exec-cmd (list "git" "-C" root "cat-file" "-e" (cat (old-commit) "^{commit}")) "") 0) 0))
+       (progn (print "[SKIP] sync between old and new builds: old commit not in this checkout") (print "0") 0))
+      (t (let ((rc (sh/with-temp-dir "alien-dbm-peers" (lambda ((tmp str)) (run-peers root tmp))))) (if (null rc) 1 rc))))))

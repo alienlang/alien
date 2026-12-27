@@ -23,7 +23,10 @@
     row-gran-join row-gran-read row-gran-read-pk row-gran-validate row-gran-validate-pk
     RowDigest make-rowdigest rowdigest-hi60 rowdigest-lo60 rowdigest-zero digest-xor digest-eq
     cell-row-digest row-gran-digest
-    MixedKey make-mixedkey mixedkey-hi31 mixedkey-lo30 mix-pk unmix-pk mixedkey-cmp mixedkey-digit)
+    MixedKey make-mixedkey mixedkey-hi31 mixedkey-lo30 mix-pk unmix-pk mixedkey-cmp mixedkey-digit
+    cell-cols-est-bytes vec-vals-est-bytes highest-hlc-of-cellrow build-cell-cols extract-nonkey-vals
+    livereg-eq-p fold-stamp-info fold-all-cell-ok fold-changed-cell-cols regver-near-ceiling-p
+    changed-cell-cols-near-ceiling-p)
 
   (import result :as res)
   (import db_mobile.scalar :as sl)
@@ -764,4 +767,156 @@
         ((fx= lvl 15) (fxand lo 1))
         ((fx<= lvl 6) (fxand (fxshr hi (fx- 27 (fxshl lvl 2))) 15))
         ((fx= lvl 7) (fxor (fxshl (fxand hi 7) 1) (fxshr lo 29)))
-        (t (fxand (fxshr lo (fx- 25 (fxshl (fx- lvl 8) 2))) 15))))))
+        (t (fxand (fxshr lo (fx- 25 (fxshl (fx- lvl 8) 2))) 15)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Size, equality and clock rules of single register rows for db_mobile.sync
+  ;; ---------------------------------------------------------------------------
+
+  ;; Conservative encoded byte size of one DbVal.
+  (def- dbval-est-bytes ((v dbt/DbVal)) -> i64
+    (match v
+      ((dbt/DbNull) 1) ((dbt/DbBool _) 2) ((dbt/DbInt _) 9) ((dbt/DbReal _) 9)
+      ((dbt/DbText s) (fx+ 5 (len s))) ((dbt/DbBytes s) (fx+ 5 (len s)))))
+
+  ;; Sum encoded bytes across CellRow column registers, counting `eb` for an erased value (100% tail-recursive).
+  (def cell-cols-est-bytes ((cids (list i64)) (cols (map i64 CellReg)) (eb i64) (acc i64)) -> i64
+    (if (null cids)
+      acc
+      (let* ((cr (get cols (car cids)))
+             (vb (match (cellreg-val cr) ((CellValErased) eb) ((CellValVal v) (dbval-est-bytes v)))))
+        (cell-cols-est-bytes (cdr cids) cols eb (fx+ acc (fx+ 21 vb))))))
+
+  ;; Sum encoded bytes across a RowGranRow value tuple (100% tail-recursive).
+  (def vec-vals-est-bytes ((vs (vec dbt/DbVal)) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (vec-vals-est-bytes vs (fx+ i 1) n (fx+ acc (dbval-est-bytes (vec-ref vs i))))))
+
+  ;; Highest Hlc across a CellRow's liveness + all column registers (100% tail-recursive).
+  (def- max-hlc-cell-cols ((cids (list i64)) (cols (map i64 CellReg)) (has-h bool) (best Hlc))
+      -> (pair bool Hlc)
+    (if (null cids)
+      (cons has-h best)
+      (let ((v (cellreg-ver (get cols (car cids)))))
+        (if (regver-bottom-p v)
+          (max-hlc-cell-cols (cdr cids) cols has-h best)
+          (match (hlc-unpack (regver-hlc v))
+            ((res/Err _) (max-hlc-cell-cols (cdr cids) cols has-h best))
+            ((res/Ok h)
+             (if (or (not has-h) (fx> (hlc-cmp h best) 0))
+               (max-hlc-cell-cols (cdr cids) cols t h)
+               (max-hlc-cell-cols (cdr cids) cols has-h best))))))))
+
+  ;; Highest Hlc across a CellRow (liveness + every column register).
+  (def highest-hlc-of-cellrow ((cr CellRow)) -> (pair bool Hlc)
+    (let* ((lv (livereg-ver (cellrow-live cr)))
+           (p0 (if (regver-bottom-p lv)
+                 (cons nil (hlc-zero))
+                 (match (hlc-unpack (regver-hlc lv))
+                   ((res/Ok h) (cons t h)) ((res/Err _) (cons nil (hlc-zero)))))))
+      (max-hlc-cell-cols (map-keys (cellrow-cols cr)) (cellrow-cols cr) (car p0) (cdr p0))))
+
+  ;; Build CellReg map setting every non-PK column in mt to its validated row value (or CellValErased if erase=t).
+  (def build-cell-cols ((cids (vec i64)) (vals (vec dbt/DbVal)) (pki i64) (i i64) (n i64) (ver RegVer)
+                         (erase bool) (acc (map i64 CellReg))) -> (map i64 CellReg)
+    (cond
+      ((fx>= i n) acc)
+      ((fx= i pki) (build-cell-cols cids vals pki (fx+ i 1) n ver erase acc))
+      (t (let* ((cid (vec-ref cids i))
+                (cv (if erase (CellValErased) (CellValVal (vec-ref vals i)))))
+           (build-cell-cols cids vals pki (fx+ i 1) n ver erase (put acc cid (make-cellreg ver cv)))))))
+
+  ;; Extract non-PK values from validated DbRow into RowGranRow non-key tuple (100% tail-recursive).
+  (def extract-nonkey-vals ((vals (vec dbt/DbVal)) (pki i64) (i i64) (n i64) (o i64) (out (!vec dbt/DbVal)))
+      -> (vec dbt/DbVal)
+    (cond
+      ((fx>= i n) out)
+      ((fx= i pki) (extract-nonkey-vals vals pki (fx+ i 1) n o out))
+      (t (extract-nonkey-vals vals pki (fx+ i 1) n (fx+ o 1) (vec-set out o (vec-ref vals i))))))
+
+  ;; True iff two DbVal values are equal in canonical register semantics.
+  (def- dbval-eq-p ((a dbt/DbVal) (b dbt/DbVal)) -> bool
+    (match a
+      ((dbt/DbNull) (match b ((dbt/DbNull) t) (_ nil)))
+      ((dbt/DbBool ba) (match b ((dbt/DbBool bb) (eq ba bb)) (_ nil)))
+      ((dbt/DbInt ia) (match b ((dbt/DbInt ib) (fx= ia ib)) (_ nil)))
+      ((dbt/DbReal ra) (match b ((dbt/DbReal rb) (and (f64= ra rb) (eq (sl/dbm-neg-zero-p ra) (sl/dbm-neg-zero-p rb)))) (_ nil)))
+      ((dbt/DbText sa) (match b ((dbt/DbText sb) (equal sa sb)) (_ nil)))
+      ((dbt/DbBytes xa) (match b ((dbt/DbBytes xb) (equal xa xb)) (_ nil)))))
+
+  ;; True iff two LiveRegs have identical version AND liveness state (detects equal-version delete tie-break wins!).
+  (def livereg-eq-p ((a LiveReg) (b LiveReg)) -> bool
+    (and (fx= (regver-cmp (livereg-ver a) (livereg-ver b)) 0)
+         (match (livereg-state a)
+           ((LiveAlive) (match (livereg-state b) ((LiveAlive) t) (_ nil)))
+           ((LiveDeleted) (match (livereg-state b) ((LiveDeleted) t) (_ nil))))))
+
+  ;; True iff two CellRegs have identical version AND canonical CellVal (detects equal-version value/ERASED wins!).
+  (def- cellreg-eq-p ((a CellReg) (b CellReg)) -> bool
+    (and (fx= (regver-cmp (cellreg-ver a) (cellreg-ver b)) 0)
+         (match (cellreg-val a)
+           ((CellValErased) (match (cellreg-val b) ((CellValErased) t) (_ nil)))
+           ((CellValVal va) (match (cellreg-val b) ((CellValVal vb) (dbval-eq-p va vb)) (_ nil))))))
+
+  ;; Inspect HLC stamp of one incoming version relative to pt + ms, updating `(max-ok? . saw-q)` (non-acyclic).
+  (def fold-stamp-info ((v RegVer) (pt i64) (ms i64) (mo (? Hlc)) (sq bool)) -> (pair (? Hlc) bool)
+    (cond
+      ((fx< ms 0) (fold-stamp-info v pt ms mo sq))
+      ((regver-bottom-p v) (cons mo sq))
+      (t (match (hlc-unpack (regver-hlc v))
+           ((res/Err _) (cons mo sq))
+           ((res/Ok h)
+            (let ((lim (sl/dbm-add-u60 pt ms)))
+              (cond
+                ((and (fx>= lim 0) (fx> (hlc-ms h) lim)) (cons mo t))
+                ((or (null mo) (fx> (hlc-cmp h mo) 0)) (cons h sq))
+                (t (cons mo sq)))))))))
+
+  ;; Fold non-quarantined max-ok across ALL registers of a CellRow (single-value return avoids _rmv .data entry).
+  (def fold-all-cell-ok ((cids (list i64)) (cols (map i64 CellReg)) (pt i64) (ms i64) (mo (? Hlc))) -> (? Hlc)
+    (if (null cids)
+      mo
+      (let ((pr (fold-stamp-info (cellreg-ver (get cols (car cids))) pt ms mo nil)))
+        (fold-all-cell-ok (cdr cids) cols pt ms (car pr)))))
+
+  ;; Fold stamp info across CellRow registers that actually changed (comparing FULL CellReg state, tail-rec).
+  (def fold-changed-cell-cols ((cids (list i64)) (old-c (map i64 CellReg)) (new-c (map i64 CellReg))
+                                (pt i64) (ms i64) (mo (? Hlc)) (sq bool)) -> (pair (? Hlc) bool)
+    (if (null cids)
+      (cons mo sq)
+      (let* ((cid (car cids))
+             (nr (get new-c cid))
+             (changed (if (not (has old-c cid))
+                        (not (regver-bottom-p (cellreg-ver nr)))
+                        (not (cellreg-eq-p (get old-c cid) nr)))))
+        (if (not changed)
+          (fold-changed-cell-cols (cdr cids) old-c new-c pt ms mo sq)
+          (let ((pr (fold-stamp-info (cellreg-ver nr) pt ms mo sq)))
+            (fold-changed-cell-cols (cdr cids) old-c new-c pt ms (car pr) (cdr pr)))))))
+
+  ;; True iff a RegVer carries an unsupersedable ceiling-boundary HLC (ms >= HLC-CEILING-MS - 1 when quarantined,
+  ;; where hlc-succ can exhaust and permanently freeze/tombstone a row), preserving non-strict quarantine for all
+  ;; supersedable stamps per Design section 9.4!
+  (def regver-near-ceiling-p ((v RegVer) (pt i64) (ms i64)) -> bool
+    (if (regver-bottom-p v)
+      nil
+      (match (hlc-unpack (regver-hlc v))
+        ((res/Err _) t)
+        ((res/Ok h)
+         (let ((lim (sl/dbm-add-u60 pt ms))
+               (hms (hlc-ms h)))
+           (and (fx>= lim 0) (fx> hms lim) (fx>= hms (fx- (HLC-CEILING-MS) 1))))))))
+
+  ;; True iff any column register that CHANGED between old-c and new-c carries a quarantined near-ceiling HLC
+  ;; (unchanged pre-existing near-ceiling columns never block unrelated column merges!).
+  (def changed-cell-cols-near-ceiling-p ((cids (list i64)) (old-c (map i64 CellReg))
+                                          (new-c (map i64 CellReg)) (pt i64) (ms i64)) -> bool
+    (if (null cids)
+      nil
+      (let* ((cid (car cids))
+             (nr (get new-c cid))
+             (changed (if (not (has old-c cid))
+                        (not (regver-bottom-p (cellreg-ver nr)))
+                        (not (cellreg-eq-p (get old-c cid) nr)))))
+        (if (and changed (regver-near-ceiling-p (cellreg-ver nr) pt ms))
+          t
+          (changed-cell-cols-near-ceiling-p (cdr cids) old-c new-c pt ms))))))

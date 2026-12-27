@@ -1,0 +1,29 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/sync/sync_page_all_test.aln -- Native run of the scenarios in sync_page_test.aln (main-all) that one
+;;; 256 MiB Wasm instance cannot run one after another. Prints 0 on pass; the compiler's output and 1 on failure.
+(import sh :as sh)
+(import str :as s)
+
+;; Checkout root at or above dir, or nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "tests/db_mobile/sync/sync_page_test.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Compile and run main-all; it must print exactly 0.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((root (or (find-root (sh/dirname (sh/getenv "ALIEN_SCRIPT_PATH"))) (find-root (sh/cwd)))))
+    (if (null root)
+      (progn (print-err "sync_page_all_test: checkout root not found") 1)
+      (let* ((r (sh/exec-timeout 240 nil
+                  (list (sh/path-join root "build/alien") "-O2" "--caps" "none" "--strict-types"
+                        "--lib-dir" (sh/path-join root "lib")
+                        "--file" (sh/path-join root "tests/db_mobile/sync/sync_page_test.aln") "--run" "main-all")
+                  ""))
+             (lines (s/split-lines (s/rstrip-nl (at r 1))))
+             (ok (and (fx= (at r 0) 0) (not (null lines)) (equal (car (reverse lines)) "0"))))
+        (if ok
+          (progn (print "0") 0)
+          (progn (print (cat (at r 1) (at r 2))) (print "1") 1))))))
