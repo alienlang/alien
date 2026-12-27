@@ -102,6 +102,7 @@
   (list "leaf_cabi_test.aln"
         "acr_lib_mobile_test.aln"
         "freestanding_lib_and_air_opt_test.aln"
+        "win64_web_net_parity_test.aln"
         "macos_host_test.aln"
         "e2e_multi_target_test.aln"
         "compiler_concat_test.aln"

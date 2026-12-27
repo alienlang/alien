@@ -296,6 +296,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     `fd-open`. Its stat calls now agree with stock ones on links, read-only directories, and files that refuse to open.
   - [`win64_fs_parity_test.aln`](../tests/multi_target/platforms/win64_fs_parity_test.aln) requires the same output from
     one program on Linux and Win64.
+- **Win64 web and network parity test:** One program for the HTTP, HPACK, DNS, WebSocket, URI, JWT and CORS libraries and
+  one for live ACR HTTP/1.1, HTTP/2 and WebSocket loopback print the same bytes on Linux and, under Wine, on Win64.
+  [`win64_web_net_parity_test.aln`](../tests/multi_target/platforms/win64_web_net_parity_test.aln) links stock and ACR
+  programs under their separate contracts, and checks the COFF objects on machines without Wine too.
 - Self-tail loops now keep [`u64`](designs/compiler/alien-u64-design.md) parameters in raw 64-bit registers at any
   number of parameters and blocks, on every target and at `-Os`. Before, loops above 32 AIR blocks boxed high-bit values
   on every iteration unless the source masked them to 60 bits. The caller-buffer Inflate kernels drop those masks and run

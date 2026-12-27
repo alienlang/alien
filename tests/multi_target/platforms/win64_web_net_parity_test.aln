@@ -1,0 +1,360 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare deterministic web wire and ACR loopback transcripts at -O1 and -O2 on Linux and Win64.
+;;; Both link contracts start the program at main without a C runtime. Each has its own wrapper, run as WRAPPER OBJ EXE,
+;;; and both wrappers must reserve the 8 MiB stack that Alien programs expect (/stack:8388608), because the default of
+;;; Windows linkers is 1 MiB:
+;;;   WIN64_LINK      stock objects only: kernel32, ws2_32 and bcrypt, with /stack:8388608. No synchronization.lib and no
+;;;                   /cetcompat, because stock programs import no address waits and must not claim shadow-stack
+;;;                   compatibility.
+;;;   WIN64_ACR_LINK  --acr objects only: the same libraries plus synchronization.lib, with /stack:8388608 and /cetcompat.
+;;; A kind without a wrapper is linked by lld-link or lld, plain or versioned (lld-link-19), or else by
+;;; x86_64-w64-mingw32-ld, with the import libraries of x86_64-w64-mingw32-gcc. GNU ld cannot set /cetcompat, so ACR
+;;; programs that it links do not carry the mark.
+;;; WIN64_RUN runs a Windows program (default: wine on PATH). Wine always gets a new prefix below TMPDIR; a WINEPREFIX of
+;;; the caller is never touched. WINESERVER names its server (default: wineserver beside the runner, else on PATH). Wine
+;;; starts, and the test stops, exactly that program. If it does not stop, the test fails and leaves its directory in place.
+;;; The Linux runs, the COFF checks and the self-test of the PE check always run. Without a linker or Wine the live checks
+;;; are skipped. --no-skip, ALIEN_REQUIRE_WINE=1, ALIEN_NO_SKIP=1 or CI=1 makes every skip a failure. CI=true lifts that for
+;;; ALIEN_NO_SKIP=1 alone, which run-mt-ci.aln --no-skip sets on hosted Linux machines that have neither.
+
+(import sh :as sh)
+(import str :as s)
+(import pe :as pe)
+(import result :as r)
+(import mt_test_helpers :only (env-or exec-argv mingw-import-libs no-skip-mode-p safe-override tally3-check tally3-skip
+                               which-or-empty))
+
+;; Command line that links an object into an executable.
+(type Linker (fn (str str) (list str)))
+
+;; Exit status, output and diagnostics of a finished command.
+(struct Outcome (status i64) (out str) (err str))
+
+;; Run args with a limit, which bounds a hung compiler and is long enough for the first Wine run to fill its prefix.
+(def- bounded ((args (list str))) -> Outcome !exec
+  (let ((res (exec-argv (append (list "timeout" "-k" "5s" "120s") args))))
+    (make-outcome (nth 0 res) (nth 1 res) (nth 2 res))))
+
+;; Output of args when their outcome is a success, else nil after a report of the exit status and diagnostics.
+(def- success ((args (list str)) (o Outcome)) -> (? str) !io
+  (if (fx= (outcome-status o) 0) (outcome-out o)
+    (progn
+      (print (cat "    exit " (str (outcome-status o)) ": " (format-sexp args)))
+      (print (cat (outcome-out o) (outcome-err o)))
+      nil)))
+
+;; Run an external command and report its failure.
+(def- command ((args (list str))) -> (? str) (!io !exec) (success args (bounded args)))
+
+;; Compile one target and mode.
+(def- compile-probe ((fixture str) (mode (list str)) (opt str) (output (list str))) -> bool (!io !exec)
+  (not (null (command (append (list "./build/alien" "--lib-dir" "lib" opt
+                                    "--file" (cat "tests/multi_target/fixtures/web_net/" fixture ".aln"))
+                         (append mode output))))))
+
+;; Contents of a file, or "" when there is none.
+(def- contents ((path str)) -> str !fs-ro (if (sh/file-p path) (read-file path) ""))
+
+;; Run args with no input and their output in the files base.out and base.err. Wine's processes inherit the output and can
+;; outlive the program, so a pipe would stay open.
+(def- bounded-to-files ((base str) (args (list str))) -> Outcome (!fs-ro !exec)
+  (let* ((out-path (cat base ".out"))
+         (err-path (cat base ".err"))
+         (o (bounded (append (list "/bin/sh" "-c" "out=$1; err=$2; shift 2; \"$@\" </dev/null >\"$out\" 2>\"$err\"" "sh"
+                                   out-path err-path) args))))
+    (make-outcome (outcome-status o) (contents out-path) (cat (outcome-err o) (contents err-path)))))
+
+;; Output of a program that must exit with zero after the fixture's final line. Its output files are new ones beside exe.
+(def- transcript ((exe str) (args (list str)) (marker str)) -> (? str) (!io !fs-ro !exec)
+  (let* ((base (or (sh/mktemp-file (sh/dirname exe) "run") (error (cat "cannot create an output file beside " exe))))
+         (o (bounded-to-files base args))
+         (out (success args o)))
+    (cond
+      ((null out) nil)
+      ((s/ends-with out (cat "\n" marker "\n")) out)
+      (t (print (cat "    missing final marker " marker "\n" out (outcome-err o))) nil))))
+
+;; Compare the actual complete output, including every hex-encoded byte and line ending.
+(def- same-transcript ((actual (? str)) (expected (? str))) -> bool !io
+  (cond
+    ((or (null actual) (null expected)) nil)
+    ((equal actual expected) t)
+    (t (print (cat "    expected:\n" expected "    actual:\n" actual)) nil)))
+
+;; Names of the external symbols from index i on that an object leaves undefined: section 0, class 2, no common size.
+(def- undefined-names ((syms (vec pe/PeCoffSym)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len syms)) acc
+    (let ((y (at syms i)))
+      (undefined-names syms (fx+ i 1)
+        (if (and (fx= (pe/pecoffsym-section-number y) 0) (fx= (pe/pecoffsym-storage-class y) 2) (fx= (pe/pecoffsym-value y) 0))
+          (cons (pe/pecoffsym-name y) acc)
+          acc)))))
+
+;; Imports of a well-formed AMD64 (0x8664) COFF object, or the reason why data is not one.
+(def- coff-imports ((data str)) -> (r/Result (list str) str)
+  (match (pe/pe-parse-coff-obj data)
+    ((r/Err e) (r/Err e))
+    ((r/Ok f)
+     (let ((machine (pe/pecoffheader-machine (pe/pefile-coff f))))
+       (cond
+         ((not (fx= machine 34404)) (r/Err (cat "machine is " (pe/pe-machine-name machine))))
+         ((fx= (len (pe/pefile-sections f)) 0) (r/Err "no sections"))
+         (t (r/Ok (undefined-names (pe/pefile-coff-syms f) 0 nil))))))))
+
+;; Elements of names that are absent from have.
+(def- absent ((names (list str)) (have (list str))) -> (list str)
+  (cond
+    ((null names) nil)
+    ((member (car names) have) (absent (cdr names) have))
+    (t (cons (car names) (absent (cdr names) have)))))
+
+;; Check the emitted object. An ACR server needs Winsock and address waits; a stock program must link without the latter,
+;; under either name that a linker accepts for an import.
+(def- coff-ok ((obj str) (acr bool)) -> bool (!io !fs-ro)
+  (match (coff-imports (contents obj))
+    ((r/Err e) (print (cat "    not an AMD64 COFF object: " e)) nil)
+    ((r/Ok imports)
+     (let* ((needs (if acr (list "WaitOnAddress" "WakeByAddressSingle" "WSAStartup" "WSAEventSelect" "socket" "bind" "listen"
+                                 "accept" "connect" "send" "recv")
+                     (list "ExitProcess" "WriteFile")))
+            (waits (list "WaitOnAddress" "WakeByAddressSingle" "WakeByAddressAll" "__imp_WaitOnAddress"
+                         "__imp_WakeByAddressSingle" "__imp_WakeByAddressAll"))
+            (lacking (absent needs imports))
+            (extra (if acr nil (absent waits (absent waits imports))))
+            (ok (and (null lacking) (null extra))))
+       (if ok nil
+         (print (cat "    " (str (len imports)) " imports, missing " (format-sexp lacking) ", unwanted " (format-sexp extra))))
+       ok))))
+
+;; Sections from index i on that hold code (IMAGE_SCN_MEM_EXECUTE).
+(def- code-sections ((secs (vec pe/PeSection)) (i i64) (acc (list pe/PeSection))) -> (vec pe/PeSection)
+  (if (fx>= i (len secs)) (apply vec (reverse acc))
+    (let ((sec (at secs i)))
+      (code-sections secs (fx+ i 1)
+        (if (fx= (fxand (pe/pesection-characteristics sec) 536870912) 0) acc (cons sec acc))))))
+
+;; True when the file data of every section from index i on lies between the headers and the end of the file. A section
+;; without data has size or offset zero.
+(def- data-in-body-p ((secs (vec pe/PeSection)) (i i64) (headers i64) (size i64)) -> bool
+  (if (fx>= i (len secs)) t
+    (let* ((sec (at secs i)) (start (pe/pesection-raw-ptr sec)) (n (pe/pesection-raw-size sec)))
+      (and (or (fx= n 0) (fx= start 0) (and (fx>= start headers) (fx<= (fx+ start n) size)))
+           (data-in-body-p secs (fx+ i 1) headers size)))))
+
+;; Why a parsed image in a file of size bytes is not a runnable AMD64 PE32+ program, or "". Of the file flags,
+;; IMAGE_FILE_EXECUTABLE_IMAGE (2) must be set and IMAGE_FILE_DLL (8192) clear. The headers must hold the section table (24
+;; bytes of signature and file header, the optional header, and 40 bytes for each section) and fit in the image and the file.
+;; The entry point must be code behind the headers, in memory and in the file.
+(def- program-defect ((f pe/PeFile) (o pe/PeOptHeader) (size i64)) -> str
+  (let* ((coff (pe/pefile-coff f))
+         (secs (pe/pefile-sections f))
+         (entry (pe/peoptheader-entry-rva o))
+         (image (pe/peoptheader-size-of-image o))
+         (headers (pe/peoptheader-size-of-headers o))
+         (table-end (fx+ (fx+ (pe/pefile-lfanew f) 24) (fx+ (pe/pecoffheader-opt-hdr-size coff) (fx* 40 (len secs)))))
+         (offset (pe/pe-rva-to-offset (code-sections secs 0 nil) entry)))
+    (cond
+      ((not (and (fx= (pe/pecoffheader-machine coff) 34404) (pe/peoptheader-is-pe32-plus o))) "another machine")
+      ((not (fx= (fxand (pe/pecoffheader-characteristics coff) 8194) 2)) "a DLL or not executable")
+      ((fx= (len secs) 0) "no sections")
+      ((fx< headers table-end) "headers without the whole section table")
+      ((or (fx> headers image) (fx> headers size)) "headers beyond the image or the file")
+      ((or (fx< entry headers) (fx>= entry image)) "an entry point in the headers or beyond the image")
+      ((not (data-in-body-p secs 0 headers size)) "section data in the headers or beyond the file")
+      ((or (fx< offset headers) (fx>= offset size)) "no code at the entry point")
+      (t ""))))
+
+;; Why the bytes of a file are not a runnable AMD64 program, or "".
+(def- image-defect ((data str)) -> str
+  (match (pe/pe-parse data)
+    ((r/Err e) e)
+    ((r/Ok f)
+     (match (pe/pefile-opt f)
+       ((r/None) "an object file")
+       ((r/Some o) (program-defect f o (len data)))))))
+
+;; Check the linker's output instead of trusting its exit status.
+(def- exe-ok ((exe str)) -> bool (!io !fs-ro)
+  (let ((why (image-defect (contents exe))))
+    (if (equal why "") t
+      (progn (print (cat "    the linker wrote no AMD64 program: " why)) nil))))
+
+;; Little-endian 32-bit words, one after the other.
+(def- words ((ws (list i64))) -> str (if (null ws) "" (cat (bytes-u32 (car ws)) (words (cdr ws)))))
+
+;; File of 1024 bytes with one executable section of 512 bytes. Its section table ends at 240: DOS header, signature and file
+;; header at 64, optional header at 88, section header at 200.
+(def- sample-image ((headers i64) (image i64) (entry i64) (rva i64) (raw i64)) -> str
+  (let ((head (cat "MZ" (s/repeat "\0" 58)
+                (words (list 64 17744 99940 0 0 0 131184
+                             523 512 0 0 entry rva 4194304 0 4096 512 6 0 6 0 image headers 0 3 0 0 0 0 0 0 0 0 0 0
+                             2019914798 116 512 rva 512 raw 0 0 0 1610612768)))))
+    (cat head (s/repeat "\0" (fx- 1024 (len head))))))
+
+;; Expect exactly this verdict on a sample image: another reason would hide a missing check.
+(def- verdict ((st (list i64)) (name str) (data str) (want str)) -> (list i64) !io
+  (let* ((why (image-defect data)) (ok (equal why want)))
+    (if ok nil (print (cat "    verdict: " (format-sexp why))))
+    (tally3-check st (cat "PE check: " name) ok)))
+
+;; Self-test of the PE check: one good image, and images that differ from it in one or two header fields.
+(def- image-checks ((st (list i64))) -> (list i64) !io
+  (let* ((st1 (verdict st "a program passes" (sample-image 512 8192 4096 4096 512) ""))
+         (st2 (verdict st1 "a code section that claims a header address fails" (sample-image 512 8192 256 0 512)
+                "an entry point in the headers or beyond the image"))
+         (st3 (verdict st2 "code mapped to header bytes of the file fails" (sample-image 512 8192 4096 4096 256)
+                "section data in the headers or beyond the file"))
+         (st4 (verdict st3 "an entry point at the image size fails" (sample-image 512 4096 4096 4096 512)
+                "an entry point in the headers or beyond the image"))
+         (st5 (verdict st4 "headers that cut the section table fail" (sample-image 239 8192 4096 4096 512)
+                "headers without the whole section table"))
+         (st6 (verdict st5 "headers beyond the image fail" (sample-image 512 511 4096 4096 512)
+                "headers beyond the image or the file")))
+    (verdict st6 "headers beyond the file fail" (sample-image 1025 8192 4096 4096 512) "headers beyond the image or the file")))
+
+;; Always check the Win64 COFF object. Link and compare only when a linker and a runner are available.
+(def- windows-case ((st (list i64)) (dir str) (fixture str) (mode (list str)) (opt str)
+                     (link (? Linker)) (run (list str)) (marker str) (linux (? str))) -> (list i64) (!io !fs-ro !exec)
+  (let* ((label (cat "Win64 " fixture " " opt))
+         (obj (cat dir "/" fixture opt ".obj"))
+         (exe (cat dir "/" fixture opt ".exe"))
+         (built (and (compile-probe fixture mode opt (list "--target" "win64" "--out-obj" obj))
+                     (coff-ok obj (not (null mode)))))
+         (st1 (tally3-check st (cat label " compiles to AMD64 COFF with its imports") built)))
+    (cond
+      ((not built) st1)
+      ((null link)
+       (tally3-skip st1 (cat label " link and parity")
+         (cat (if (null mode) "WIN64_LINK" "WIN64_ACR_LINK") ", lld-link, lld or x86_64-w64-mingw32-ld with import libraries")))
+      (t
+       (let* ((linked (and (not (null (command (funcall link obj exe)))) (exe-ok exe)))
+              (st2 (tally3-check st1 (cat label " links") linked)))
+         (cond
+           ((not linked) st2)
+           ((null run) (tally3-skip st2 (cat label " parity") "wine or WIN64_RUN"))
+           (t (tally3-check st2 (cat label " transcript equals Linux")
+                (same-transcript (transcript exe (append run (list exe)) marker) linux)))))))))
+
+;; Run both Linux optimization levels against the same expectations, then compare their Win64 counterparts.
+(def- fixture-case ((st (list i64)) (dir str) (fixture str) (mode (list str)) (marker str) (link (? Linker)) (run (list str)))
+  -> (list i64) (!io !fs-ro !exec)
+  (let* ((o1-bin (cat dir "/" fixture "-O1"))
+         (o2-bin (cat dir "/" fixture "-O2"))
+         (o1 (if (compile-probe fixture mode "-O1" (list "--bin" o1-bin)) (transcript o1-bin (list o1-bin) marker) nil))
+         (st1 (tally3-check st (cat "Linux " fixture " -O1 fixture") (not (null o1))))
+         (o2 (if (compile-probe fixture mode "-O2" (list "--bin" o2-bin)) (transcript o2-bin (list o2-bin) marker) nil))
+         (st2 (tally3-check st1 (cat "Linux " fixture " -O2 fixture") (not (null o2))))
+         (st3 (tally3-check st2 (cat "Linux " fixture " -O1 and -O2 transcripts agree") (same-transcript o2 o1)))
+         (st4 (windows-case st3 dir fixture mode "-O1" link run marker o1)))
+    (windows-case st4 dir fixture mode "-O2" link run marker o2)))
+
+;; Executable that the environment variable name selects, else fallback on PATH. A value that names no usable program is
+;; an error, because a typo must not turn into a skip.
+(def- tool ((name str) (fallback str)) -> (? str) (!fs-ro !exec)
+  (let ((value (env-or name "")))
+    (if (equal value "") (sh/which fallback)
+      (or (safe-override value) (error (cat name " is not a usable executable: " value))))))
+
+;; Names of the versioned lld programs from version v down to 11, the first with /cetcompat.
+(def- lld-names ((v i64)) -> (list str)
+  (if (fx< v 11) nil (cons (cat "lld-link-" (str v)) (cons (cat "lld-" (str v)) (lld-names (fx- v 1))))))
+
+;; First of names that sh/which finds, or nil.
+(def- first-tool ((names (list str))) -> (? str) (!fs-ro !exec)
+  (if (null names) nil (or (sh/which (car names)) (first-tool (cdr names)))))
+
+;; Linker that needs no wrapper, or nil without one or without import libraries. Every lld is told to act as lld-link:
+;; lld-link can be a link to the generic program.
+(def- fallback-linker ((acr bool)) -> (? Linker) (!fs-ro !exec)
+  (let* ((libs (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc")
+                 (append (list "kernel32" "ws2_32" "bcrypt") (if acr (list "synchronization") nil)) nil))
+         (lld (if (null libs) nil (first-tool (append (list "lld-link" "lld") (lld-names 40)))))
+         (ld (if (or (null libs) lld) nil (sh/which "x86_64-w64-mingw32-ld"))))
+    (cond
+      (lld (lambda ((obj str) (exe str)) -> (list str)
+             (append (list lld "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib"
+                           "/stack:8388608" (cat "/out:" exe) obj)
+               (append (if acr (list "/cetcompat") nil) libs))))
+      (ld (lambda ((obj str) (exe str)) -> (list str)
+            (append (list ld "-e" "main" "--subsystem" "console" "--stack" "8388608" "-o" exe obj) libs)))
+      (t nil))))
+
+;; Linker for stock or ACR objects under the contracts in the file header, or nil. An explicit wrapper wins before any
+;; other linker is looked for.
+(def- select-linker ((acr bool)) -> (? Linker) (!fs-ro !exec)
+  (let ((wrapper (tool (if acr "WIN64_ACR_LINK" "WIN64_LINK") "")))
+    (if (null wrapper) (fallback-linker acr)
+      (lambda ((obj str) (exe str)) -> (list str) (list wrapper obj exe)))))
+
+;; Program that stops the Wine server behind run: wineserver beside run, or beside the file that run links to, else on
+;; PATH. Nil when there is none, as beside a runner other than Wine.
+(def- wine-server ((run str)) -> (? str) (!fs-ro !exec)
+  (or (safe-override (cat (sh/dirname run) "/wineserver"))
+      (safe-override (cat (sh/dirname (or (sh/realpath run) run)) "/wineserver"))
+      (sh/which "wineserver")))
+
+;; Start of a command line in the private prefix. Wine gets the server that stop-wine stops; without one, the caller's
+;; WINESERVER is dropped.
+(def- wine-env ((server (? str)) (prefix str)) -> (list str)
+  (append (if (null server) (list "env" "-u" "WINESERVER") (list "env" (cat "WINESERVER=" server)))
+    (list (cat "WINEPREFIX=" prefix) "WINEDEBUG=-all")))
+
+;; Stop the server of the private prefix and wait until it has left. Exit 1 of -k means that none was running. True only
+;; when nothing can use the prefix any more, also because a runner other than Wine made none.
+(def- stop-wine ((server (? str)) (prefix str)) -> bool (!io !fs-ro !exec)
+  (cond
+    ((not (sh/dir-p prefix)) t)
+    ((null server) (print "    no wineserver to stop: set WINESERVER") nil)
+    (t
+     (let* ((kill (append (wine-env server prefix) (list server "-k")))
+            (wait (append (wine-env server prefix) (list server "-w")))
+            (killed (bounded-to-files (cat prefix "-kill") kill)))
+       (and (or (fx= (outcome-status killed) 1) (not (null (success kill killed))))
+            (not (null (success wait (bounded-to-files (cat prefix "-wait") wait)))))))))
+
+;; Run the self-test of the PE check, then compare both fixtures, each with the linker of its kind.
+(def- fixtures ((dir str) (run (list str)) (stock (? Linker)) (acr (? Linker))) -> (list i64) (!io !fs-ro !exec)
+  (fixture-case
+    (fixture-case (image-checks (list 0 0 0)) dir "pure" nil "WEB_NET_PURE_OK" stock run)
+    dir "loopback" (list "--acr") "WEB_NET_LOOPBACK_OK" acr run))
+
+;; New directory for the whole suite as an absolute path, because Wine rejects a relative prefix and TMPDIR can be one. The
+;; path is the physical one: removing ".." from the text names another directory when a link precedes it. When it cannot be
+;; found, the empty directory is removed again.
+(def- suite-dir () -> str !exec
+  (let ((made (or (sh/mktemp-dir "alien-win64-web-net") (error "cannot create a directory below TMPDIR"))))
+    (or (sh/realpath made)
+        (let ((gone (fx= (outcome-status (bounded (list "rmdir" "--" made))) 0)))
+          (error (cat "cannot resolve the new directory " made (if gone "" ", which is left")))))))
+
+;; Check the named tools, then run the suite with a Wine prefix of its own. The server is stopped however the suite ends,
+;; and the directory is removed only after that is certain.
+(def- suite () -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((run (tool "WIN64_RUN" "wine"))
+         (server (or (tool "WINESERVER" "") (if (null run) nil (wine-server run))))
+         (stock (select-linker nil))
+         (acr (select-linker t))
+         (dir (suite-dir))
+         (prefix (cat dir "/wineprefix"))
+         (cmd (if (null run) nil (append (wine-env server prefix) (list run))))
+         (res (xa-try (lambda () (fixtures dir cmd stock acr))))
+         (stopped (stop-wine server prefix))
+         (removed (and stopped (sh/rm-rf dir))))
+    (if (eq (at res 0) 'ok)
+      (if removed (at res 1)
+        (tally3-check (at res 1) (cat (if stopped "remove " "stop the Wine server of ") dir) nil))
+      (error (if removed (at res 1) (cat (str (at res 1)) " (and " dir " is left)"))))))
+
+;; Show skips in the overall result. The file header tells when they fail it.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((st (suite))
+         (passed (nth 0 st))
+         (failed (nth 1 st))
+         (skipped (nth 2 st))
+         (strict (or (not (null (member "--no-skip" (sys-argv)))) (not (equal (env-or "ALIEN_REQUIRE_WINE" "0") "0"))
+                     (and (no-skip-mode-p) (not (equal (env-or "CI" "") "true")))))
+         (bad (or (fx> failed 0) (and strict (fx> skipped 0))))
+         (status (cond (bad "FAILED") ((fx> skipped 0) "PASSED-WITH-SKIPS") (t "PASSED"))))
+    (print (cat status " win64_web_net_parity: " (str passed) " passed, " (str failed) " failed, " (str skipped) " skipped"
+                (if (and strict (fx> skipped 0)) ", but this run requires every check" "")))
+    (if bad 1 0)))
