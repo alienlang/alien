@@ -128,11 +128,14 @@
 
   ;; FieldNodes a field occupies in a record batch (a dictionary-encoded field has one: its indices).
   (def count-nodes ((f Field)) -> i64
-    (walk-counts (vec f) 0 nil t 0))
+    (if (or (not (null (field-dict f))) (fx= (len (field-children f)) 0)) 1
+      (walk-counts (vec f) 0 nil t 0)))
 
   ;; Buffers a field occupies in a record batch.
   (def count-buffers ((f Field)) -> i64
-    (walk-counts (vec f) 0 nil nil 0))
+    (cond ((not (null (field-dict f))) 2)
+          ((fx= (len (field-children f)) 0) (own-buffers (field-type f)))
+          (t (walk-counts (vec f) 0 nil nil 0))))
 
   ;; Buffers of the field itself, excluding children.
   (def- own-buffers ((ty DType)) -> i64

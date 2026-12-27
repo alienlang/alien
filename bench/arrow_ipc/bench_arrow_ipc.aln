@@ -5,7 +5,7 @@
 ;;; read-bytes (read every batch from bytes already in memory with O(1) structural validation), read-bytes-validate
 ;;; (the same plus full schema, monotonic-offset, dictionary, strict UTF-8, and bitmap null-count validation via
 ;;; validate-table-full, matching pyarrow Table.validate(full=True)), write and write-lz4 (write the table loaded
-;;; from the file to an in-memory IPC file via write-file-parts, copying all ~104 MiB into fresh <= 8 MiB chunks
+;;; from the file to an in-memory IPC file via write-file-parts, copying all ~104 MiB into fresh <= 4 MiB chunks
 ;;; because single Alien str values cap at 64 MiB and all loaded batch buffers are sub-slices of the input file).
 ;;; Exits non-zero on any error without printing a RESULT line.
 ;;; Usage: build/alien-run -O2 bench/arrow_ipc/bench_arrow_ipc.aln <mode> <file.arrow> [iterations]
