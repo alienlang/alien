@@ -178,6 +178,20 @@
     (lambda ()
       (xa-obj-coff-emit (xa-obj-mk-bundle "x86-64" "windows" "coff" nil "" 0 0 '(195) nil 0 nil nil nil
                           (list (xa-obj-mk-sym "badsec" 'bogus 0 1 'obj)) nil))))
+  ;; 12. A --lib COFF bundle exports .rdata as data, and names a linker directive cannot carry fail closed here,
+  ;; in process, because a NUL cannot travel through the compiler --call argument the COFF suite uses.
+  (ws3-assert "coff-drectve-rodata"
+    (equal (xa-obj-coff-drectve-loop (list (xa-obj-mk-sym "r" 'rodata 0 8 'obj) (xa-obj-mk-sym "f" 'text 0 1 'func)) nil)
+           " -export:\"r\",data -export:\"f\""))
+  (let ((lib (lambda (nm)
+               (xa-obj-coff-emit (xa-obj-mk-bundle "x86-64" "windows" "coff" t "" 0 0 '(195) nil 0 nil nil nil
+                                   (list (xa-obj-mk-sym nm 'text 0 1 'func)) nil)))))
+    (ws3-assert-err "coff-drectve-nul" "cannot be written in .drectve"
+      (lambda () (lib (cat "a" (bytes-byte 0) "b"))))
+    (ws3-assert-err "coff-drectve-quote" "cannot be written in .drectve"
+      (lambda () (lib "a\"b")))
+    (ws3-assert-err "coff-drectve-non-ascii" "cannot be written in .drectve"
+      (lambda () (lib (cat "a" (bytes-byte 195) (bytes-byte 169) "b")))))
   t)
 
 ;; Regression tests for DWARF align-prefixed peephole, Mach-O param loc relocs, RA trap-in-catch spill safety, and Win64 FP args.

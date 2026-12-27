@@ -47,7 +47,8 @@
 #   win64-stock-crossbuild    downloads `linux-x64-build`: compiles the stock Win64 COFF objects and uploads
 #                             `win64-stock-objs` for `windows-x64-stock`.
 #   windows-x64-stock         `windows-2025`: links the stock Win64 COFF programs with `link.exe` (no CRT) and `lld-link`
-#                             (static CRT) and the `--lib` object into a C host, runs them, and tests `install.ps1`
+#                             (static CRT), links the `--lib` objects into a C host and into DLLs whose
+#                             exports come only from the objects' own `.drectve`, runs them, and tests `install.ps1`
 #                             under Windows PowerShell 5.1 and PowerShell 7. Green actors: `windows-acr.yml`.
 #   ci-summary                single rollup gate confirming all required jobs passed AND independently extracting
 #                             `build/{alien-compiler,alien,alien-run}` from `linux-x64-build.tar.zst` to assert
@@ -1796,8 +1797,9 @@ jobs:
           #include <stdio.h>
           #include "lib.h"
           int main(void) {
-            if (alien_lib_init() != 0 || alien_fib(10) != 55 || alien_fib(20) != 6765) return 1;
-            if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 2;
+            if (alien_abi_version() != 1 || alien_lib_init() != 0) return 1;
+            if (alien_fib(10) != 55 || alien_fib(20) != 6765 || alien_last_error() != NULL) return 2;
+            if (alien_lib_thread_trim() != 0 || alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 3;
             return puts("WIN64_C_OK") < 0;
           }
           EOF
@@ -1809,7 +1811,9 @@ jobs:
           for tool in tool late; do
             build/alien --target win64 --lib-dir lib --file "$W/$tool.aln" --out-obj "$W/$tool.obj"
           done
-          build/alien --target win64 --lib --file "$W/lib.aln" --out-obj "$W/lib.obj" --emit-header "$W/lib.h"
+          for opt in 1 2; do
+            build/alien --target win64 --lib "-O$opt" --file "$W/lib.aln" --out-obj "$W/lib_O$opt.obj" --emit-header "$W/lib.h"
+          done
 
       - name: Upload Windows x64 objects
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1820,7 +1824,7 @@ jobs:
           retention-days: 1
 
   windows-x64-stock:
-    name: Windows x64 stock COFF (link.exe & lld-link, live run, C host) & install.ps1
+    name: Windows x64 stock COFF (link.exe & lld-link, live run, C host and DLL) & install.ps1
     runs-on: windows-2025
     needs: [win64-stock-crossbuild]
     timeout-minutes: 20
@@ -1859,7 +1863,26 @@ jobs:
             link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:msvc\%%f.exe %%f.obj %SYSLIBS% || exit /b 1
             lld-link.exe /nologo /subsystem:console /out:lld\%%f.exe %%f.obj %SYSLIBS% libcmt.lib || exit /b 1
           )
-          cl.exe /nologo /std:c11 /O2 /W4 /WX /MT host.c lib.obj %SYSLIBS% /Fe:host.exe || exit /b 1
+          cl.exe /nologo /std:c11 /O2 /W4 /WX /MT host.c lib_O1.obj %SYSLIBS% /Fe:host.exe || exit /b 1
+          rem A --lib object carries -export: directives for its lifecycle entries and export-c symbols, so a
+          rem DLL link needs no /export flag and no .def file. The export count is what catches a regression
+          rem here: without the directives both linkers succeed and export nothing at all.
+          cl.exe /nologo /std:c11 /O2 /W4 /WX /MT /c host.c /Fo:host.obj || exit /b 1
+          for %%o in (O1 O2) do (
+            link.exe /nologo /dll /noentry /out:msvc\alien_fib_%%o.dll lib_%%o.obj %SYSLIBS% || exit /b 1
+            lld-link.exe /nologo /dll /noentry /out:lld\alien_fib_%%o.dll lib_%%o.obj %SYSLIBS% || exit /b 1
+            link.exe /nologo /subsystem:console /out:msvc\host_dll_%%o.exe host.obj msvc\alien_fib_%%o.lib || exit /b 1
+            lld-link.exe /nologo /subsystem:console /out:lld\host_dll_%%o.exe host.obj lld\alien_fib_%%o.lib || exit /b 1
+            for %%d in (msvc lld) do (
+              dumpbin.exe /nologo /exports %%d\alien_fib_%%o.dll > %%d\exports_%%o.txt || exit /b 1
+              type %%d\exports_%%o.txt
+              findstr /c:" 7 number of functions" %%d\exports_%%o.txt >nul || exit /b 1
+              findstr /c:" 7 number of names" %%d\exports_%%o.txt >nul || exit /b 1
+              for %%s in (alien_abi_version alien_lib_init alien_lib_thread_detach alien_lib_thread_trim alien_lib_shutdown alien_last_error alien_fib) do (
+                findstr /r /c:" %%s$" %%d\exports_%%o.txt >nul || exit /b 1
+              )
+            )
+          )
 
       - name: Run the linked programs
         shell: pwsh
@@ -1888,6 +1911,11 @@ jobs:
             }
           }
           Test-Program 'host.exe' @() 0 @('WIN64_C_OK')
+          foreach ($linker in 'msvc', 'lld') {
+            foreach ($opt in 'O1', 'O2') {
+              Test-Program "$linker\host_dll_$opt.exe" @() 0 @('WIN64_C_OK')
+            }
+          }
           if ($script:bad) { throw "$script:bad program(s) failed" }
 
       - name: Test install.ps1 under Windows PowerShell 5.1 and PowerShell 7

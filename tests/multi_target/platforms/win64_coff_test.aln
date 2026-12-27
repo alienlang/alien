@@ -6,8 +6,10 @@
 
 (import sh :as sh)
 (import str :as s)
+(import pe :as pe)
+(import result :as res)
 (import runner_fixtures :only (count-substr-from has-substr-p))
-(import mt_test_helpers :only (exec-argv exec-sh first-exe mingw-import-libs wine-run hex-nib seh-epi-pops-p seh-starts-rec-p
+(import mt_test_helpers :only (exec-argv exec-sh first-exe mingw-import-libs wine-run hex-nib rd-u16 rd-u32 seh-epi-pops-p seh-starts-rec-p
                                seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p tally3-check
                                tally3-skip text-after))
 
@@ -1632,6 +1634,346 @@
              (_ (if ok nil (print (cat "    " (nth 2 c1) (nth 2 c2) (nth 2 k1) (nth 2 k2) "rc=" (str (nth 0 r)) " " (nth 1 r) (nth 2 r))))))
         (tally3-check st label ok)))))
 
+;; Raw 40-byte COFF section header named want, as (index vsize vaddr rawsz rawptr relptr lineptr nrel nline chars),
+;; or nil when no such section exists. This reads the bytes directly rather than trusting a parser's decoding.
+(def w4-coff-sec-loop ((b str) (want str) (i i64) (n i64)) -> any
+  (if (fx>= i n)
+    nil
+    (let ((o (fx+ 20 (fx* i 40))))
+      (if (and (equal (sub b o (fx+ o (len want))) want)
+               (or (fx= (len want) 8) (fx= (byte b (fx+ o (len want))) 0)))
+        (list i (rd-u32 b (fx+ o 8)) (rd-u32 b (fx+ o 12)) (rd-u32 b (fx+ o 16)) (rd-u32 b (fx+ o 20))
+              (rd-u32 b (fx+ o 24)) (rd-u32 b (fx+ o 28)) (rd-u16 b (fx+ o 32)) (rd-u16 b (fx+ o 34))
+              (rd-u32 b (fx+ o 36)))
+        (w4-coff-sec-loop b want (fx+ i 1) n)))))
+
+;; Raw COFF section header named want in object bytes b, or nil.
+(def w4-coff-sec ((b str) (want str)) -> any
+  (if (fx< (len b) 20) nil (w4-coff-sec-loop b want 0 (rd-u16 b 2))))
+
+;; True when every byte of s is printable ASCII, so a linker directive holds no NUL or control byte.
+(def w4-printable-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (and (fx>= (byte s i) 32) (fx<= (byte s i) 126) (w4-printable-p s (fx+ i 1)))))
+
+;; True when object bytes b end with a well-formed .drectve holding exactly want: no virtual size or address,
+;; no relocations or line numbers, and IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | IMAGE_SCN_ALIGN_1BYTES.
+(def w4-drectve-ok-p ((b str) (want str)) -> bool
+  (let ((sec (w4-coff-sec b ".drectve")))
+    (and (pairp sec)
+         (fx= (nth 0 sec) (fx- (rd-u16 b 2) 1))
+         (fx= (nth 1 sec) 0) (fx= (nth 2 sec) 0)
+         (fx= (nth 3 sec) (len want)) (fx> (nth 4 sec) 0)
+         (fx<= (fx+ (nth 4 sec) (nth 3 sec)) (len b))
+         (fx= (nth 5 sec) 0) (fx= (nth 6 sec) 0) (fx= (nth 7 sec) 0) (fx= (nth 8 sec) 0)
+         (fx= (nth 9 sec) 1051136)
+         (w4-printable-p want 0)
+         (equal (sub b (nth 4 sec) (fx+ (nth 4 sec) (nth 3 sec))) want))))
+
+;; Names of the defined external symbols among COFF symbols syms from index i on, in symbol table order.
+(def w4-coff-exts-loop (syms (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len syms))
+    (reverse acc)
+    (let ((y (at syms i)))
+      (w4-coff-exts-loop syms (fx+ i 1)
+        (if (and (fx= (pe/pecoffsym-storage-class y) 2) (fx> (pe/pecoffsym-section-number y) 0))
+          (cons (pe/pecoffsym-name y) acc)
+          acc)))))
+
+;; Names of the defined external symbols of COFF object bytes b, decoded by the independent lib/pe parser.
+(def w4-coff-exts ((b str)) -> (list str)
+  (let ((r (pe/pe-parse-coff-obj b)))
+    (if (res/ok-p r) (w4-coff-exts-loop (pe/pefile-coff-syms (res/ok-val r)) 0 nil) nil)))
+
+;; Exported names among PE export records exps from index i on.
+(def w4-pe-exports-loop (exps (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len exps))
+    acc
+    (w4-pe-exports-loop exps (fx+ i 1) (cons (pe/peexportfn-name (at exps i)) acc))))
+
+;; Sorted names in the export directory of PE image bytes b, or nil when it has no export directory.
+(def w4-pe-exports ((b str)) -> (list str)
+  (let ((r (pe/pe-parse b)))
+    (if (not (res/ok-p r))
+      nil
+      (let ((ed (pe/pefile-exports (res/ok-val r))))
+        (if (res/some-p ed)
+          (s/sort-strings (w4-pe-exports-loop (pe/peexportdir-exports (res/some-val ed)) 0 nil))
+          nil)))))
+
+;; True when bytes b contain each name in names, plain and with the __imp_ prefix an import library uses.
+(def w4-implib-names-p ((b str) (names (list str))) -> bool
+  (or (null names)
+      (and (has-substr-p b (cat "__imp_" (car names))) (w4-implib-names-p b (cdr names)))))
+
+;; Library fixture for the DLL export checks. The list sum keeps the full runtime in the object, so the checks
+;; can tell library exports apart from the hundreds of local runtime symbols beside them.
+(def w4-dll-lib-src () -> str
+  (cat "(def mk ((n i64) (acc (list i64))) -> (list i64) (if (<= n 0) acc (mk (- n 1) (cons n acc))))\n"
+       "(def suml ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (suml (cdr xs) (+ acc (car xs)))))\n"
+       "(def gc-sum ((n i64)) -> i64 (suml (mk n nil) 0))\n"
+       "(def add2 ((x i64)) -> i64 (+ x 2))\n"
+       "(def mix ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64 (+ (+ (+ a b) (+ c d)) e))\n"
+       "(def boom ((x i64)) -> i64 (if (< x 0) (error \"boom\") x))\n"
+       "(export-c \"al_gc_sum\" gc-sum ((n i64)) -> i64)\n"
+       "(export-c \"al_add2\" add2 ((x i64)) -> i64)\n"
+       "(export-c \"al_mix5\" mix ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)\n"
+       "(export-c \"al_boom\" boom ((x i64)) -> i64 :on-error -7)\n"))
+
+;; Zero-import pure-leaf library fixture, which lld-link can turn into a DLL without any Windows import library.
+(def w4-dll-pure-src () -> str
+  (cat "(def leaf-i32-only ((x i64) (y i64)) -> i64 (fx- (fx* x 5) y))\n"
+       "(def leaf-f64-only ((a f64) (b f64)) -> f64 (f64+ (f64* a b) b))\n"
+       "(def kw-data ((x i64)) -> i64 (fx+ x 42))\n"
+       "(export-c \"leaf_i32_only\" leaf-i32-only ((x i32) (y i32)) -> i64 :on-error -9)\n"
+       "(export-c \"leaf_f64_only\" leaf-f64-only ((a f64) (b f64)) -> f64)\n"
+       ;; data is a valid C identifier and a GNU .def keyword, so an unquoted directive loses it silently.
+       "(export-c \"data\" kw-data ((x i32)) -> i64 :on-error -9)\n"))
+
+;; Host program that drives a DLL through its whole lifecycle, including an error and the call after it.
+(def w4-dll-host-src () -> str
+  (cat "(extern-c abi \"d_alien_abi_version\" () -> i64)\n"
+       "(extern-c dll-init \"d_alien_lib_init\" () -> i64)\n"
+       "(extern-c detach \"d_alien_lib_thread_detach\" () -> i64)\n"
+       "(extern-c trim \"d_alien_lib_thread_trim\" () -> i64)\n"
+       "(extern-c shutdown \"d_alien_lib_shutdown\" () -> i64)\n"
+       "(extern-c last-err \"d_alien_last_error\" () -> c-ptr)\n"
+       "(extern-c gc-sum \"al_gc_sum\" ((n i64)) -> i64)\n"
+       "(extern-c add2 \"al_add2\" ((x i64)) -> i64)\n"
+       "(extern-c mix5 \"al_mix5\" ((a i64) (b i64) (c i64) (d i64) (e i64)) -> i64)\n"
+       "(extern-c boom \"al_boom\" ((x i64)) -> i64)\n"
+       "(def main () (!io !ffi)\n"
+       "  (let* ((a (abi)) (i (dll-init)) (g (gc-sum 1000)) (r (add2 40)) (m (mix5 1 2 3 4 5))\n"
+       "         (t2 (gc-sum 100)) (bm (boom -1)) (e (last-err)) (ok2 (add2 1)) (e2 (last-err))\n"
+       "         (tr (trim)) (d (detach)) (s (shutdown)))\n"
+       "    (print (list a i g r m t2 bm (if (= e 0) 0 1) ok2 e2 tr d s))\n    0))\n"))
+
+;; The whole public surface of the d_ prefixed library fixture, in bundle order.
+(def w4-dll-names () -> (list str)
+  (list "d_alien_abi_version" "d_alien_lib_init" "d_alien_lib_thread_detach" "d_alien_lib_thread_trim"
+        "d_alien_lib_shutdown" "d_alien_last_error" "al_gc_sum" "al_add2" "al_mix5" "al_boom"))
+
+;; Exact .drectve contents of the library fixture.
+(def w4-dll-directive () -> str
+  (cat " -export:\"d_alien_abi_version\" -export:\"d_alien_lib_init\" -export:\"d_alien_lib_thread_detach\""
+       " -export:\"d_alien_lib_thread_trim\" -export:\"d_alien_lib_shutdown\" -export:\"d_alien_last_error\""
+       " -export:\"al_gc_sum\" -export:\"al_add2\" -export:\"al_mix5\" -export:\"al_boom\""))
+
+;; Compile with build/alien and the given arguments, writing the object to out.
+(def w4-dll-compile ((args (list str)) (out str)) -> (list any) !exec
+  (exec-argv (append (list "./build/alien") (append args (list "--out-obj" out)))))
+
+;; Bytes of path when compile result r succeeded, else "".
+(def w4-dll-bytes ((r (list any)) (path str)) -> str !fs-ro
+  (if (fx= (nth 0 r) 0) (read-file path) ""))
+
+;; A --lib COFF object must carry its own DLL export directives, because PE/COFF gives link.exe and lld-link no
+;; default export rule. Only the GNU linker exported anything before, so --link-shared produced an empty DLL.
+(def w4-test-dll-exports ((st (list i64)) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/dllx_lib.aln")) (psrc (cat dir "/dllx_pure.aln")) (esrc (cat dir "/dllx_exe.aln"))
+         (_w (write-file src (w4-dll-lib-src)))
+         (_p (write-file psrc (w4-dll-pure-src)))
+         (_e (write-file esrc (cat "(def add2 ((x i64)) -> i64 (+ x 2))\n"
+                                   "(export-c \"al_add2\" add2 ((x i64)) -> i64)\n"
+                                   "(def main () -> i64 !io (progn (print (add2 40)) 0))\n")))
+         (win (list "--target" "x86-64-pc-windows-msvc"))
+         (o1 (cat dir "/dllx_O1.obj")) (o2 (cat dir "/dllx_O2.obj")) (os (cat dir "/dllx_Os.obj"))
+         (og (cat dir "/dllx_g.obj")) (op (cat dir "/dllx_pure.obj")) (oo (cat dir "/dllx_otel.obj"))
+         (oe (cat dir "/dllx_exe.obj")) (o2b (cat dir "/dllx_O2b.obj"))
+         (lib (append win (list "--lib" "--lib-prefix" "d_" "--file" src)))
+         (c1 (w4-dll-compile (append lib (list "-O1")) o1))
+         (c2 (w4-dll-compile (append lib (list "-O2")) o2))
+         (cs (w4-dll-compile (append lib (list "-Os")) os))
+         (cg (w4-dll-compile (append lib (list "-O2" "-g")) og))
+         (co (w4-dll-compile (append lib (list "--otel")) oo))
+         (cp (w4-dll-compile (append win (list "--lib" "-O2" "--lib-prefix" "pl_" "--file" psrc)) op))
+         (ce (w4-dll-compile (append win (list "--file" esrc)) oe))
+         (c2b (w4-dll-compile (append lib (list "-O2")) o2b))
+         (b1 (w4-dll-bytes c1 o1)) (b2 (w4-dll-bytes c2 o2)) (bs (w4-dll-bytes cs os)) (bg (w4-dll-bytes cg og))
+         (bo (w4-dll-bytes co oo)) (bp (w4-dll-bytes cp op)) (be (w4-dll-bytes ce oe)) (b2b (w4-dll-bytes c2b o2b))
+         (s1 (tally3-check st "win64 DLL exports: stock -O1/-O2/-Os, -g, --otel, pure-leaf and program objects compile"
+               (and (fx> (len b1) 0) (fx> (len b2) 0) (fx> (len bs) 0) (fx> (len bg) 0)
+                    (fx> (len bo) 0) (fx> (len bp) 0) (fx> (len be) 0))))
+         (s2 (tally3-check s1 "win64 DLL exports: -O1/-O2/-Os .drectve holds the prefixed lifecycle and every export-c, in order"
+               (and (w4-drectve-ok-p b1 (w4-dll-directive)) (w4-drectve-ok-p b2 (w4-dll-directive))
+                    (w4-drectve-ok-p bs (w4-dll-directive)))))
+         (s3 (tally3-check s2 "win64 DLL exports: the directives name exactly the defined externals, so no rt_ local can leak"
+               (and (equal (w4-coff-exts b1) (w4-dll-names)) (equal (w4-coff-exts b2) (w4-dll-names))
+                    (has-substr-p b2 "rt_lib_init") (has-substr-p b2 "rt_gc_run"))))
+         (s4 (tally3-check s3 "win64 DLL exports: -g keeps its eight DWARF sections and puts .drectve after .alienlf"
+               (and (fx= (rd-u16 bg 2) 16) (w4-drectve-ok-p bg (w4-dll-directive))
+                    (pairp (w4-coff-sec bg ".alienlf"))
+                    (fx= (nth 0 (w4-coff-sec bg ".alienlf")) 14)
+                    (has-substr-p bg ".debug_info") (has-substr-p bg ".debug_line"))))
+         (s5 (tally3-check s4 "win64 DLL exports: --otel also exports alien_otel_after_fork"
+               (w4-drectve-ok-p bo (cat " -export:\"d_alien_otel_after_fork\"" (w4-dll-directive)))))
+         (s6 (tally3-check s5 "win64 DLL exports: the zero-GC pure-leaf library carries the same six lifecycle exports"
+               (w4-drectve-ok-p bp
+                 (cat " -export:\"pl_alien_abi_version\" -export:\"pl_alien_lib_init\" -export:\"pl_alien_lib_thread_detach\""
+                      " -export:\"pl_alien_lib_thread_trim\" -export:\"pl_alien_lib_shutdown\" -export:\"pl_alien_last_error\""
+                      " -export:\"leaf_i32_only\" -export:\"leaf_f64_only\" -export:\"data\""))))
+         (s7 (tally3-check s6 "win64 DLL exports: a program object with main and an export-c gets no .drectve"
+               (and (equal (w4-coff-exts be) (list "main" "al_add2"))
+                    (null (w4-coff-sec be ".drectve")) (not (has-substr-p be "-export:")))))
+         (s8 (tally3-check s7 "win64 DLL exports: recompiling -O2 gives byte-identical output"
+               (and (fx> (len b2) 0) (equal b2 b2b)))))
+    (w4-test-dll-other-targets s8 dir src)))
+
+;; The directives belong to COFF alone. ELF, Mach-O and Wasm already record their exports in their own symbol
+;; tables, and a stray .drectve string in any of them would mean the COFF path had leaked into a shared emitter.
+(def w4-test-dll-other-targets ((st (list i64)) (dir str) (src str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((args (list "--lib" "-O2" "--lib-prefix" "d_" "--file" src))
+         (eo (cat dir "/dllx_elf.o")) (mo (cat dir "/dllx_macho.o")) (wo (cat dir "/dllx.wasm"))
+         (ce (w4-dll-compile (append (list "--target" "x86-64-linux") args) eo))
+         (cm (w4-dll-compile (append (list "--target" "aarch64-apple-darwin") args) mo))
+         (cw (w4-dll-compile (append (list "--target" "wasm32-web") args) wo))
+         (be (w4-dll-bytes ce eo)) (bm (w4-dll-bytes cm mo)) (bw (w4-dll-bytes cw wo)))
+    (tally3-check st "win64 DLL exports: Linux ELF, macOS Mach-O and Wasm libraries keep their exports and gain no .drectve"
+      (and (fx> (len be) 0) (fx> (len bm) 0) (fx> (len bw) 0)
+           (has-substr-p be "d_alien_lib_init") (has-substr-p be "al_gc_sum")
+           (has-substr-p bm "d_alien_lib_init") (has-substr-p bm "al_gc_sum")
+           (has-substr-p bw "d_alien_lib_init") (has-substr-p bw "al_gc_sum")
+           (not (has-substr-p be ".drectve")) (not (has-substr-p be "-export:"))
+           (not (has-substr-p bm ".drectve")) (not (has-substr-p bm "-export:"))
+           (not (has-substr-p bw ".drectve")) (not (has-substr-p bw "-export:"))))))
+
+;; Emit a one-off --lib COFF bundle whose globals are globals, through the compiler's own entry point.
+(def w4-emit-lib-bundle ((globals str)) -> (list any) !exec
+  (w4-compiler-call "xa-obj-coff-emit"
+    (cat "((\"x86-64\" \"windows\" \"coff64\" t \"\" 0 0 (195 195) (1 2 3 4 5 6 7 8) 16 nil nil "
+         "((\"f\" text 0 1 func) (\"v\" data 0 8 obj) (\"b\" bss 0 8 obj)) (" globals ") nil))")))
+
+;; Direct bundle checks for the cases a compiled --lib object never produces: data globals, hidden globals, an
+;; empty surface, and names no linker directive can carry. The compiler prints its binary result as a quoted
+;; string, so the directive quotes show up escaped in these substrings.
+(def w4-test-dll-bundle ((st (list i64))) -> (list i64) (!io !exec)
+  (let* ((ok (w4-emit-lib-bundle "(\"f\" text 0 1 func) (\"v\" data 0 8 obj) (\"b\" bss 0 8 obj) (\"h\" text 1 1 func hidden)"))
+         (s1 (tally3-check st "win64 DLL exports: data and bss globals export with ,data, and a hidden global stays private"
+               (and (fx= (nth 0 ok) 0) (has-substr-p (nth 1 ok) " -export:\\\"f\\\" -export:\\\"v\\\",data -export:\\\"b\\\",data")
+                    (not (has-substr-p (nth 1 ok) "-export:\\\"h\\\"")))))
+         (none (w4-emit-lib-bundle ""))
+         (hid (w4-emit-lib-bundle "(\"h\" text 1 1 func hidden)"))
+         (s2 (tally3-check s1 "win64 DLL exports: a library with nothing to export gets no empty .drectve"
+               (and (fx= (nth 0 none) 0) (not (has-substr-p (nth 1 none) ".drectve"))
+                    (fx= (nth 0 hid) 0) (not (has-substr-p (nth 1 hid) ".drectve")))))
+         (odd (w4-emit-lib-bundle "(\"a.b$c?d@e-f\" text 0 1 func)"))
+         (s3 (tally3-check s2 "win64 DLL exports: COFF symbol punctuation inside the quotes still exports"
+               (and (fx= (nth 0 odd) 0) (has-substr-p (nth 1 odd) " -export:\\\"a.b$c?d@e-f\\\""))))
+         (bad "cannot be written in .drectve")
+         (s4 (tally3-check s3 "win64 DLL exports: spaces, quotes, controls and directive punctuation fail closed"
+               (and (w4-rejects-p (w4-emit-lib-bundle "(\"a b\" text 0 1 func)") bad)
+                    (w4-rejects-p (w4-emit-lib-bundle "(\"a,b\" text 0 1 func)") bad)
+                    (w4-rejects-p (w4-emit-lib-bundle "(\"a=b\" text 0 1 func)") bad)
+                    (w4-rejects-p (w4-emit-lib-bundle "(\"a/b\" text 0 1 func)") bad)
+                    (w4-rejects-p (w4-emit-lib-bundle "(\"a\\\"b\" text 0 1 func)") bad)
+                    (w4-rejects-p (w4-emit-lib-bundle "(\"a'b\" text 0 1 func)") bad)
+                    (w4-rejects-p (w4-emit-lib-bundle "(\"a\nb\" text 0 1 func)") bad)
+                    (w4-rejects-p (w4-emit-lib-bundle "(\"a\tb\" text 0 1 func)") bad)
+                    (w4-rejects-p (w4-emit-lib-bundle "(\"\" text 0 1 func)") bad)))))
+    (tally3-check s4 "win64 DLL exports: a duplicate global is refused before it can become a duplicate export"
+      (w4-rejects-p (w4-emit-lib-bundle "(\"f\" text 0 1 func) (\"f\" text 1 1 func)") "duplicate global symbol: f"))))
+
+;; lld-link, from $LLD_LINK, PATH or the usual LLVM directory. Every lld binary accepts a leading -flavor.
+(def w4-lld-link () -> str (!fs-ro !exec)
+  (first-exe (list (sh/getenv "LLD_LINK") (sh/which "lld-link") "/opt/llvm/bin/lld-link" (sh/which "lld"))))
+
+;; Link the zero-import pure-leaf object into a DLL with no /export flag and no .def file, then read the export
+;; directory and the import library back. This needs only lld-link, so it runs where Wine does not.
+(def w4-test-dll-lld ((st (list i64)) (dir str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((label "win64 DLL exports: lld-link /dll with no /export and no .def exports the pure-leaf surface, keyword data included")
+         (lld (w4-lld-link)))
+    (if (equal lld "")
+      (tally3-skip st label "lld-link")
+      (let* ((dll (cat dir "/dllxpure.dll")) (imp (cat dir "/dllxpure.lib"))
+             (k (exec-argv (list lld "-flavor" "link" "/nologo" "/dll" "/noentry" (cat "/out:" dll)
+                                 (cat dir "/dllx_pure.obj"))))
+             (b (w4-dll-bytes k dll)) (i (w4-dll-bytes k imp))
+             (want (list "data" "leaf_f64_only" "leaf_i32_only" "pl_alien_abi_version" "pl_alien_last_error"
+                         "pl_alien_lib_init" "pl_alien_lib_shutdown" "pl_alien_lib_thread_detach"
+                         "pl_alien_lib_thread_trim"))
+             (ok (and (equal (w4-pe-exports b) want) (w4-implib-names-p i want)
+                      (not (has-substr-p i "rt_")) (not (has-substr-p b ".drectve"))))
+             (_ (if ok nil (print (cat "    " (nth 2 k) " exports=" (str (w4-pe-exports b)))))))
+        (tally3-check st label ok)))))
+
+;; Link one stock DLL and its host at opt, with no /export flag and no .def file, and check what the DLL exports.
+;; Returns (state dll exe linked-p), where linked-p says whether the host is ready to run.
+(def w4-dll-link-stock ((st (list i64)) (dir str) (lld str) (libs (list str)) (opt str)) -> (list any)
+    (!io !fs-ro !exec)
+  (let* ((dll (cat dir (cat "/dllx" (cat opt ".dll")))) (imp (cat dir (cat "/dllx" (cat opt ".lib"))))
+         (exe (cat dir (cat "/dllxhost" (cat opt ".exe"))))
+         (k1 (exec-argv (append (list lld "-flavor" "link" "/nologo" "/dll" "/noentry" (cat "/out:" dll)
+                                      (cat dir (cat "/dllx_" (cat opt ".obj"))))
+                                libs)))
+         (b (w4-dll-bytes k1 dll)) (i (w4-dll-bytes k1 imp))
+         (k2 (exec-argv (append (list lld "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main"
+                                      "/nodefaultlib" "/stack:8388608" (cat "/out:" exe)
+                                      (cat dir "/dllx_host.obj") imp)
+                                libs)))
+         (ok (and (fx= (nth 0 k2) 0) (equal (w4-pe-exports b) (s/sort-strings (w4-dll-names)))
+                  (w4-implib-names-p i (w4-dll-names)) (not (has-substr-p i "rt_"))
+                  (not (has-substr-p b ".drectve"))))
+         (_ (if ok nil (print (cat "    " (nth 2 k1) (nth 2 k2) " exports=" (str (w4-pe-exports b)))))))
+    (list (tally3-check st (cat "win64 DLL exports: -" opt " /dll exports ten symbols and no runtime local, and the host links against its .lib") ok)
+          dll exe ok)))
+
+;; Run a linked host under Wine and check the exact lifecycle transcript.
+(def w4-dll-wine ((st (list i64)) (dir str) (wine str) (label str) (linked (list any))) -> (list i64) (!io !exec)
+  (let* ((r (if (nth 3 linked) (wine-run wine dir (nth 2 linked)) (list 1 "" "the host did not link")))
+         (ok (and (fx= (nth 0 r) 0) (equal (nth 1 r) "(1 0 500500 42 15 5050 -7 1 3 0 0 0 0)\n")))
+         (_ (if ok nil (print (cat "    rc=" (str (nth 0 r)) " " (nth 1 r) (nth 2 r))))))
+    (tally3-check st label ok)))
+
+;; GNU ld reads .drectve as a .def file and calls the slash spelling corrupt, which fails the whole link under
+;; --fatal-warnings. The dash spelling is the one all three linkers accept, so pin it with the strict flag.
+(def w4-test-dll-gnu ((st (list i64)) (dir str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((label "win64 DLL exports: GNU ld --fatal-warnings -shared exports the pure-leaf surface, keyword data included")
+         (ld (w4-find-tool (list "x86_64-w64-mingw32-ld"))))
+    (if (equal ld "")
+      (tally3-skip st label "x86_64-w64-mingw32-ld")
+      (let* ((dll (cat dir "/dllxgnu.dll")) (imp (cat dir "/dllxgnu.a"))
+             (k (exec-argv (list ld "--fatal-warnings" "-shared" "-e" "0" "--out-implib" imp "-o" dll
+                                 (cat dir "/dllx_pure.obj"))))
+             (b (w4-dll-bytes k dll))
+             (want (list "data" "leaf_f64_only" "leaf_i32_only" "pl_alien_abi_version" "pl_alien_last_error"
+                         "pl_alien_lib_init" "pl_alien_lib_shutdown" "pl_alien_lib_thread_detach"
+                         "pl_alien_lib_thread_trim"))
+             (ok (and (fx= (nth 0 k) 0) (equal (w4-pe-exports b) want)))
+             (_ (if ok nil (print (cat "    " (nth 1 k) (nth 2 k) " exports=" (str (w4-pe-exports b)))))))
+        (tally3-check st label ok)))))
+
+;; The live half: stock DLLs at -O1 and -O2, hosts linked only against the import libraries lld-link wrote, and
+;; the same library object linked straight into a program, since a .drectve in an executable must stay harmless.
+(def w4-test-dll-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((label "win64 DLL live: stock -O1/-O2 DLL hosts and a statically linked host under wine")
+         (lld (w4-lld-link))
+         (libs (mingw-import-libs (w4-find-tool (list "x86_64-w64-mingw32-gcc")) (list "kernel32" "ws2_32" "bcrypt") nil))
+         (why (cond ((equal lld "") "lld-link") ((null libs) "mingw import libraries") (t ""))))
+    (if (not (equal why ""))
+      (tally3-skip st label why)
+      (let* ((hsrc (cat dir "/dllx_host.aln"))
+             (_h (write-file hsrc (w4-dll-host-src)))
+             (ch (w4-dll-compile (list "--target" "x86-64-pc-windows-msvc" "--file" hsrc) (cat dir "/dllx_host.obj")))
+             (s0 (tally3-check st "win64 DLL live: the host program compiles" (fx= (nth 0 ch) 0)))
+             (l1 (w4-dll-link-stock s0 dir lld libs "O1"))
+             (l2 (w4-dll-link-stock (nth 0 l1) dir lld libs "O2"))
+             (exe (cat dir "/dllxstatic.exe"))
+             (k (exec-argv (append (list lld "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main"
+                                         "/nodefaultlib" "/stack:8388608" (cat "/out:" exe)
+                                         (cat dir "/dllx_host.obj") (cat dir "/dllx_O2.obj"))
+                                   libs)))
+             (s2 (tally3-check (nth 0 l2) "win64 DLL exports: the library object also links straight into a program"
+                   (fx= (nth 0 k) 0)))
+             (s3 (list s2 "" exe (fx= (nth 0 k) 0)))
+             (wine (first-exe (list (sh/getenv "WINE") (sh/which "wine")))))
+        (if (equal wine "")
+          (tally3-skip s2 label "wine")
+          (w4-dll-wine
+            (w4-dll-wine
+              (w4-dll-wine s2 dir wine "win64 DLL live: -O1 host calls the DLL through init, GC, an error, detach and shutdown" l1)
+              dir wine "win64 DLL live: -O2 host calls the DLL through init, GC, an error, detach and shutdown" l2)
+            dir wine "win64 DLL live: the same library object linked into a program still runs" s3))))))
+
 ;; Entrypoint running all W4 Win64 COFF, tc-r15, and SysV FFI v2 verification suites.
 (def xa-cli-main () (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-w4-coff"
@@ -1654,7 +1996,12 @@
              (st12a (w4-test-coff-bounds st11))
              (st12b (w4-test-coff-fail-closed st12a))
              (st12c (w4-test-win64-otel-lib st12b dir))
-             (st12 (w4-test-otel-dll-live st12c dir))
+             (st12d (w4-test-otel-dll-live st12c dir))
+             (st12e (w4-test-dll-exports st12d dir))
+             (st12f (w4-test-dll-bundle st12e))
+             (st12g (w4-test-dll-lld st12f dir))
+             (st12h (w4-test-dll-gnu st12g dir))
+             (st12 (w4-test-dll-live st12h dir))
              (p (nth 0 st12))
              (f (nth 1 st12))
              (sk (nth 2 st12)))
