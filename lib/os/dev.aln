@@ -60,11 +60,11 @@
   ;; True iff o is exactly a four-element payload with an i64 tag in 0..3, a str token and an i64 diag;
   ;; DevOk has an empty token, and every error tag a registry token and value nil.
   (def os-dev-outcome-valid-p ((o any)) -> bool
-    (and (vecp o) (fx= (len o) 4) (fixnump (at o 0)) (stringp (at o 1)) (fixnump (at o 3))
-         (fx>= (at o 0) 0) (fx<= (at o 0) 3)
-         (if (fx= (at o 0) 0)
-           (equal (at o 1) "")
-           (and (sys/os-err-known-p (at o 1)) (equal (sys/os-err-code (at o 1)) (at o 1)) (null (at o 2))))))
+    (and (vecp o) (fx= (len o) 4)
+         (let ((tag (at o 0)) (token (at o 1)))
+           (and (fixnump tag) (stringp token) (fixnump (at o 3)) (fx= (fxand tag -4) 0)
+                (if (fx= tag 0) (equal token "")
+                  (and (sys/os-err-known-p token) (equal (sys/os-err-code token) token) (null (at o 2))))))))
 
   ;; Project Root 23's class r onto a DevOutcome. 0 gives DevOk; 1 gives DevErrClean (DevErrReset when a
   ;; consent cap was burned) with refusal or ERR_DEV_TIMEOUT; for mutations 2 gives DevErrIndeterminate with
