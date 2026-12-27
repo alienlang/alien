@@ -27,8 +27,8 @@
   ;; Workbook formula indexing, column indices, and segment-tree range deps (H4/H5)
   ;; ---------------------------------------------------------------------------
 
-  ;; Indexed formula cell node ready for dependency extraction and topological evaluation.
-  (struct FNode (sidx i64) (row i64) (col i64) (ast (? p/FExpr)) (parse-err (? str)))
+  ;; Indexed formula cell on sheet sidx with its AST, or nil when the formula does not parse.
+  (struct FNode (sidx i64) (ast (? p/FExpr)))
 
   ;; Build ASCII-lowercase sheet-name -> 0-based index lookup map.
   (def- build-sheet-map ((sheets (vec t/XlsxSheet)) (i i64) (n i64) (acc (map str i64))) -> (map str i64)
@@ -49,9 +49,9 @@
   ;; Scan one sheet's column-sorted cells for formulas, parsing each once under max-depth.
   (def- collect-sheet-formulas ((sidx i64) (ccells (vec t/XlsxCell)) (i i64) (n i64) (max-d i64)
                                 (st CollectState) (skeys-rev (list (pair i64 i64))))
-    -> (pair CollectState (vec (pair i64 i64)))
+    -> (values CollectState (vec (pair i64 i64)))
     (if (fx>= i n)
-      (cons st (apply vec (reverse skeys-rev)))
+      (values st (apply vec (reverse skeys-rev)))
       (let* ((c (at ccells i)) (form (t/xlsxcell-formula c)))
         (if (null form)
           (collect-sheet-formulas sidx ccells (fx+ i 1) n max-d st skeys-rev)
@@ -60,9 +60,7 @@
                  (fid (collectstate-next-fid st))
                  (ck (t/xlsx-col-key row col))
                  (gk (lk/global-cell-key sidx row col))
-                 (node (match (p/xlsx-parse-formula-ast form max-d)
-                         ((r/Ok expr) (make-fnode sidx row col expr nil))
-                         ((r/Err e) (make-fnode sidx row col nil e))))
+                 (node (make-fnode sidx (match (p/xlsx-parse-formula-ast form max-d) ((r/Ok expr) expr) ((r/Err _) nil))))
                  (st2 (make-collectstate (put (collectstate-fmap st) gk fid)
                                          (cons node (collectstate-nodes-rev st))
                                          (fx+ fid 1))))
@@ -71,18 +69,18 @@
   ;; Collect formula cells across all sheets from column-major col-sheets.
   (def- collect-all-formulas ((col-sheets (vec (vec t/XlsxCell))) (sidx i64) (ns i64) (max-d i64)
                               (st CollectState) (all-skeys-rev (list (vec (pair i64 i64)))))
-    -> (pair CollectState (vec (vec (pair i64 i64))))
+    -> (values CollectState (vec (vec (pair i64 i64))))
     (if (fx>= sidx ns)
-      (cons st (apply vec (reverse all-skeys-rev)))
-      (let* ((ccells (at col-sheets sidx))
-             (res (collect-sheet-formulas sidx ccells 0 (len ccells) max-d st nil)))
-        (collect-all-formulas col-sheets (fx+ sidx 1) ns max-d (car res) (cons (cdr res) all-skeys-rev)))))
+      (values st (apply vec (reverse all-skeys-rev)))
+      (let ((ccells (at col-sheets sidx)))
+        (bind (st2 skeys) (collect-sheet-formulas sidx ccells 0 (len ccells) max-d st nil)
+          (collect-all-formulas col-sheets (fx+ sidx 1) ns max-d st2 (cons skeys all-skeys-rev))))))
 
-  ;; Compute segment-tree base node ID per sheet (nodes nf..total-1) and return (cons seg-bases total-nodes).
+  ;; Compute segment-tree base node ID per sheet (nodes nf..total-1) and return (values seg-bases total-nodes).
   (def- compute-seg-bases ((skeys (vec (vec (pair i64 i64)))) (i i64) (ns i64) (next-id i64) (acc (list i64)))
-    -> (pair (vec i64) i64)
+    -> (values (vec i64) i64)
     (if (fx>= i ns)
-      (cons (apply vec (reverse acc)) next-id)
+      (values (apply vec (reverse acc)) next-id)
       (let* ((m (len (at skeys i)))
              (internal (if (fx>= m 2) (fx- m 1) 0)))
         (compute-seg-bases skeys (fx+ i 1) ns (fx+ next-id internal) (cons next-id acc)))))
@@ -118,10 +116,10 @@
 
   ;; Add O(log m) segment-tree dependency edges covering contiguous leaf interval [l .. r) in fk.
   (def- seg-query-deps ((fk (vec (pair i64 i64))) (base i64) (m i64) (l i64) (r i64)
-                        (edge-rem i64) (acc (list i64))) -> (pair (list i64) i64)
+                        (edge-rem i64) (acc (list i64))) -> (values (list i64) i64)
     (cond
-      ((fx<= edge-rem 0) (cons acc -1))
-      ((fx>= l r) (cons acc edge-rem))
+      ((fx<= edge-rem 0) (values acc -1))
+      ((fx>= l r) (values acc edge-rem))
       (t (let* ((l-odd (fx= (fxand l 1) 1))
                 (acc1 (if l-odd (cons (seg-node-id fk base m l) acc) acc))
                 (rem1 (if l-odd (fx- edge-rem 1) edge-rem))
@@ -131,44 +129,28 @@
                 (acc2 (if r-odd (cons (seg-node-id fk base m r1) acc1) acc1))
                 (rem2 (if r-odd (fx- rem1 1) rem1)))
            (if (fx< rem2 0)
-             (cons acc2 -1)
+             (values acc2 -1)
              (seg-query-deps fk base m (fxshr l1 1) (fxshr r1 1) rem2 acc2))))))
 
   ;; Collect O(log m) range dependency edges per populated formula column inside [r1..r2, c1..c2].
   (def- collect-range-seg-deps ((fk (vec (pair i64 i64))) (base i64) (i i64) (m i64)
                                 (r1 i64) (r2 i64) (c2 i64) (edge-rem i64) (acc (list i64)))
-    -> (pair (list i64) i64)
+    -> (values (list i64) i64)
     (cond
-      ((fx<= edge-rem 0) (cons acc -1))
-      ((fx>= i m) (cons acc edge-rem))
+      ((fx<= edge-rem 0) (values acc -1))
+      ((fx>= i m) (values acc edge-rem))
       (t (let* ((ck (car (at fk i)))
                 (cc (fxshr ck 21))
                 (rr (fxand ck 2097151)))
            (cond
-             ((fx> cc c2) (cons acc edge-rem))
-             ((fx< rr r1)
-              (collect-range-seg-deps fk base (cfkeys-lb fk (t/xlsx-col-key r1 cc) i m) m r1 r2 c2 edge-rem acc))
-             ((fx> rr r2)
-              (collect-range-seg-deps fk base (cfkeys-lb fk (t/xlsx-col-key r1 (fx+ cc 1)) i m) m r1 r2 c2 edge-rem acc))
-             (t (let* ((end-key (if (fx>= r2 1048576) (t/xlsx-col-key 1 (fx+ cc 1)) (t/xlsx-col-key (fx+ r2 1) cc)))
-                       (hi (cfkeys-lb fk end-key i m))
-                       (res (seg-query-deps fk base m (fx+ i m) (fx+ hi m) edge-rem acc)))
-                  (if (fx< (cdr res) 0)
-                    res
-                    (let ((nxt (cfkeys-lb fk (t/xlsx-col-key r1 (fx+ cc 1)) hi m)))
-                      (collect-range-seg-deps fk base nxt m r1 r2 c2 (cdr res) (car res)))))))))))
-
-  ;; Check range area bound against max-range-cells before adding range dependency edges.
-  (def- range-fits? ((r1 i64) (c1 i64) (r2 i64) (c2 i64) (cap i64)) -> bool
-    (let ((rows (fx+ (fx- r2 r1) 1)) (cols (fx+ (fx- c2 c1) 1)))
-      (and (fx> rows 0) (fx> cols 0) (fx<= rows cap) (fx<= cols cap) (fx<= rows (fx/ cap cols)))))
-
-  ;; Resolve optional sheet name against sheet-map (nil -> cur-sidx, unknown -> -1).
-  (def- resolve-sidx ((smap (map str i64)) (cur-sidx i64) (sh (? str))) -> i64
-    (if (null sh) cur-sidx
-      (match (r/map-get-opt smap (t/xlsx-ascii-lower sh))
-        ((r/Some idx) idx)
-        ((r/None) -1))))
+             ((fx> cc c2) (values acc edge-rem))
+             ((or (fx< rr r1) (fx> rr r2))
+              (collect-range-seg-deps fk base (cfkeys-lb fk (t/xlsx-col-key r1 (if (fx< rr r1) cc (fx+ cc 1))) i m)
+                                      m r1 r2 c2 edge-rem acc))
+             (t (let ((hi (cfkeys-lb fk (t/xlsx-col-key (fx+ r2 1) cc) i m)))
+                  (bind (acc1 rem1) (seg-query-deps fk base m (fx+ i m) (fx+ hi m) edge-rem acc)
+                    (if (fx< rem1 0) (values acc1 rem1)
+                      (collect-range-seg-deps fk base hi m r1 r2 c2 rem1 acc1))))))))))
 
   ;; Extract optional sheet name and inclusive (r1 c1 r2 c2) bounds from a range or single-cell reference AST node.
   (def- expr-range-bounds ((e p/FExpr)) -> (values (? str) i64 i64 i64 i64 bool)
@@ -186,7 +168,7 @@
           (bind (ssh sr1 sc1 _sr2 _sc2 ok2) (expr-range-bounds a2)
             (cond
               ((not (and ok0 ok2)) (append args rest))
-              ((not (range-fits? cr1 cc1 cr2 cc2 rcap)) (cons a0 (cons a1 rest)))
+              ((not (lk/range-fits? cr1 cc1 cr2 cc2 rcap)) (cons a0 (cons a1 rest)))
               (t (let* ((r20 (fx+ sr1 (fx- cr2 cr1)))
                         (c20 (fx+ sc1 (fx- cc2 cc1)))
                         (sr2 (if (fx> r20 1048576) 1048576 r20))
@@ -194,65 +176,49 @@
                    (cons a0 (cons a1 (cons (p/FRangeExpr ssh sr1 sc1 sr2 sc2) rest)))))))))
       (append args rest)))
 
-  ;; Extract static formula and segment-tree dependencies over an explicit AST worklist (O(1) Wasm32 stack).
+  ;; Extract static formula and segment-tree dependencies over an explicit AST worklist (O(1) Wasm32 stack), returning
+  ;; the edge budget left, or a negative one once it is spent.
   (def- expr-deps-work ((work (list p/FExpr)) (cur-sidx i64) (smap (map str i64)) (fmap (map i64 i64))
                         (skeys (vec (vec (pair i64 i64)))) (bases (vec i64)) (rcap i64) (edge-rem i64) (acc (list i64)))
-    -> (pair (list i64) i64)
+    -> (values (list i64) i64)
     (cond
-      ((fx< edge-rem 0) (cons acc -1))
-      ((null work) (cons acc edge-rem))
+      ((fx< edge-rem 0) (values acc -1))
+      ((null work) (values acc edge-rem))
       (t (let ((rest (cdr work)))
            (match (car work)
-             ((p/FLit _) (expr-deps-work rest cur-sidx smap fmap skeys bases rcap edge-rem acc))
-             ((p/FEmptyArg) (expr-deps-work rest cur-sidx smap fmap skeys bases rcap edge-rem acc))
              ((p/FRefExpr rf)
-              (let ((si (resolve-sidx smap cur-sidx (p/fref-sheet rf))))
-                (if (fx< si 0)
-                  (expr-deps-work rest cur-sidx smap fmap skeys bases rcap edge-rem acc)
-                  (match (r/map-get-opt fmap (lk/global-cell-key si (p/fref-row rf) (p/fref-col rf)))
-                    ((r/Some dep)
-                     (if (fx<= edge-rem 0)
-                       (cons acc -1)
-                       (expr-deps-work rest cur-sidx smap fmap skeys bases rcap (fx- edge-rem 1) (cons dep acc))))
-                    ((r/None) (expr-deps-work rest cur-sidx smap fmap skeys bases rcap edge-rem acc))))))
+              (let* ((si (lk/find-sheet smap cur-sidx (p/fref-sheet rf)))
+                     (dep (if (fx< si 0) nil (get fmap (lk/global-cell-key si (p/fref-row rf) (p/fref-col rf))))))
+                (cond
+                  ((null dep) (expr-deps-work rest cur-sidx smap fmap skeys bases rcap edge-rem acc))
+                  ((fx<= edge-rem 0) (values acc -1))
+                  (t (expr-deps-work rest cur-sidx smap fmap skeys bases rcap (fx- edge-rem 1) (cons dep acc))))))
              ((p/FRangeExpr sh r1 c1 r2 c2)
-              (let ((si (resolve-sidx smap cur-sidx sh)))
-                (if (or (fx< si 0) (fx>= si (len skeys)) (not (range-fits? r1 c1 r2 c2 rcap)))
-                  (expr-deps-work rest cur-sidx smap fmap skeys bases rcap edge-rem acc)
-                  (let* ((fk (at skeys si)) (m (len fk)))
-                    (if (fx= m 0)
-                      (expr-deps-work rest cur-sidx smap fmap skeys bases rcap edge-rem acc)
-                      (let* ((st (cfkeys-lb fk (t/xlsx-col-key r1 c1) 0 m))
-                             (res (collect-range-seg-deps fk (at bases si) st m r1 r2 c2 edge-rem acc)))
-                        (expr-deps-work rest cur-sidx smap fmap skeys bases rcap (cdr res) (car res))))))))
-             ((p/FUnary _ a) (expr-deps-work (cons a rest) cur-sidx smap fmap skeys bases rcap edge-rem acc))
-             ((p/FPostfixPct a) (expr-deps-work (cons a rest) cur-sidx smap fmap skeys bases rcap edge-rem acc))
-             ((p/FBin _ l r) (expr-deps-work (cons l (cons r rest)) cur-sidx smap fmap skeys bases rcap edge-rem acc))
-             ((p/FCall name args)
-              (expr-deps-work (call-dep-args name args rcap rest) cur-sidx smap fmap skeys bases rcap edge-rem acc)))))))
+              (let* ((si (lk/find-sheet smap cur-sidx sh))
+                     (fk (if (and (fx>= si 0) (fx< si (len skeys)) (lk/range-fits? r1 c1 r2 c2 rcap)) (at skeys si) (vec)))
+                     (m (len fk)))
+                (bind (acc1 rem1)
+                    (if (fx= m 0) (values acc edge-rem)
+                      (collect-range-seg-deps fk (at bases si) (cfkeys-lb fk (t/xlsx-col-key r1 c1) 0 m) m r1 r2 c2 edge-rem acc))
+                  (expr-deps-work rest cur-sidx smap fmap skeys bases rcap rem1 acc1))))
+             (e (let ((more (match e
+                              ((or (p/FUnary _ a) (p/FPostfixPct a)) (cons a rest))
+                              ((p/FBin _ l r) (cons l (cons r rest)))
+                              ((p/FCall name args) (call-dep-args name args rcap rest))
+                              (_ rest))))
+                  (expr-deps-work more cur-sidx smap fmap skeys bases rcap edge-rem acc))))))))
 
-  ;; Extract static formula and segment-tree dependencies from one FExpr AST node (returns rem < 0 on cap).
-  (def- expr-deps ((expr p/FExpr) (cur-sidx i64) (smap (map str i64)) (fmap (map i64 i64))
-                   (skeys (vec (vec (pair i64 i64)))) (bases (vec i64)) (rcap i64) (edge-rem i64) (acc (list i64)))
-    -> (pair (list i64) i64)
-    (expr-deps-work (list expr) cur-sidx smap fmap skeys bases rcap edge-rem acc))
-
-  ;; Build complete adjacency vector for all nf formula nodes plus segment-tree internal nodes (fail-closed on edge cap).
+  ;; Build complete adjacency vector for all nf formula nodes plus segment-tree internal nodes, or nil once the edge
+  ;; budget is spent.
   (def- build-adj-loop ((nodes (vec FNode)) (i i64) (nf i64) (smap (map str i64)) (fmap (map i64 i64))
                         (skeys (vec (vec (pair i64 i64)))) (bases (vec i64)) (rcap i64) (edge-rem i64)
-                        (acc (list (list i64)))) -> (r/Result (vec (list i64)) str)
+                        (acc (list (list i64)))) -> (? (vec (list i64)))
     (cond
-      ((fx< edge-rem 0) (r/Err "xlsx: formula dependency graph exceeds edge budget"))
-      ((fx>= i nf)
-       (let ((all-rev (build-all-seg-adj skeys bases 0 (len skeys) acc)))
-         (r/Ok (apply vec (reverse all-rev)))))
+      ((fx< edge-rem 0) nil)
+      ((fx>= i nf) (apply vec (reverse (build-all-seg-adj skeys bases 0 (len skeys) acc))))
       (t (let* ((nd (at nodes i)) (ast (fnode-ast nd)))
-           (if (null ast)
-             (build-adj-loop nodes (fx+ i 1) nf smap fmap skeys bases rcap edge-rem (cons nil acc))
-             (let ((res (expr-deps ast (fnode-sidx nd) smap fmap skeys bases rcap edge-rem nil)))
-               (if (fx< (cdr res) 0)
-                 (r/Err "xlsx: formula dependency graph exceeds edge budget")
-                 (build-adj-loop nodes (fx+ i 1) nf smap fmap skeys bases rcap (cdr res) (cons (car res) acc)))))))))
+           (bind (deps rem1) (expr-deps-work (if (null ast) nil (list ast)) (fnode-sidx nd) smap fmap skeys bases rcap edge-rem nil)
+             (build-adj-loop nodes (fx+ i 1) nf smap fmap skeys bases rcap rem1 (cons deps acc)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Iterative Tarjan SCC topological sort and exact cycle detection (O(1) stack)
@@ -261,12 +227,12 @@
   ;; Explicit iterative Tarjan DFS frame: node u and remaining unvisited neighbor list.
   (struct TarjanFrame (u i64) (rem (list i64)))
 
-  ;; Pop one complete SCC rooted at u off tstack, returning (cons scc-nodes remaining-tstack).
-  (def- pop-scc-nodes ((u i64) (tstack (list i64)) (acc (list i64))) -> (pair (list i64) (list i64))
+  ;; Pop one complete SCC rooted at u off tstack, returning (values scc-nodes remaining-tstack).
+  (def- pop-scc-nodes ((u i64) (tstack (list i64)) (acc (list i64))) -> (values (list i64) (list i64))
     (if (null tstack)
-      (cons acc nil)
+      (values acc nil)
       (let ((w (car tstack)) (acc1 (cons (car tstack) acc)))
-        (if (fx= w u) (cons acc1 (cdr tstack)) (pop-scc-nodes u (cdr tstack) acc1)))))
+        (if (fx= w u) (values acc1 (cdr tstack)) (pop-scc-nodes u (cdr tstack) acc1)))))
 
   ;; Clear on-stack bit (bit 1) and optionally set cyclic bit (bit 2 = 4) for every node in scc-nodes in-place.
   (def- finish-scc-flags ((xs (list i64)) (is-cyc bool) (flags !i64-vec)) -> !i64-vec
@@ -286,19 +252,17 @@
   (def- tarjan-all ((adj (vec (list i64))) (root i64) (n i64) (nf i64) (clk i64)
                     (stack (list TarjanFrame)) (tstack (list i64))
                     (disc !i64-vec) (low !i64-vec) (flags !i64-vec) (topo-rev (list i64)))
-    -> (pair (list i64) i64-vec)
+    -> (values (list i64) i64-vec)
     (if (null stack)
       (cond
-        ((fx>= root n) (cons (reverse topo-rev) flags))
+        ((fx>= root n) (values (reverse topo-rev) flags))
         ((fx= (i64-vec-ref disc root) 0)
-         (let ((c1 (fx+ clk 1)))
-           (tarjan-all adj (fx+ root 1) n nf c1
-                       (list (make-tarjanframe root (at adj root)))
-                       (cons root tstack)
-                       (i64-vec-set disc root c1)
-                       (i64-vec-set low root c1)
-                       (i64-vec-set flags root 3)
-                       topo-rev)))
+         (let* ((c1 (fx+ clk 1))
+                ((disc1 !i64-vec) (i64-vec-set disc root c1))
+                ((low1 !i64-vec) (i64-vec-set low root c1))
+                ((flags1 !i64-vec) (i64-vec-set flags root 3)))
+           (tarjan-all adj (fx+ root 1) n nf c1 (list (make-tarjanframe root (at adj root))) (cons root tstack)
+                       disc1 low1 flags1 topo-rev)))
         (t (tarjan-all adj (fx+ root 1) n nf clk nil tstack disc low flags topo-rev)))
       (let* ((top (car stack)) (u (tarjanframe-u top)) (rem (tarjanframe-rem top)))
         (if (null rem)
@@ -309,31 +273,22 @@
                     (let* ((par (tarjanframe-u (car rest))) (lp (i64-vec-ref low par)))
                       (if (fx< lu lp) (i64-vec-set low par lu) low)))))
             (if (fx= lu (i64-vec-ref disc u))
-              (let* ((popped (pop-scc-nodes u tstack nil))
-                     (scc (car popped))
-                     (tstack2 (cdr popped))
-                     (is-cyc (or (not (null (cdr scc))) (_cu/in-list-i u (at adj u))))
-                     ((f1 !i64-vec) (finish-scc-flags scc is-cyc flags)))
-                (tarjan-all adj root n nf clk rest tstack2 disc low1 f1 (push-scc-topo scc nf topo-rev)))
+              (bind (scc tstack2) (pop-scc-nodes u tstack nil)
+                (let* ((is-cyc (or (not (null (cdr scc))) (_cu/in-list-i u (at adj u))))
+                       ((f1 !i64-vec) (finish-scc-flags scc is-cyc flags)))
+                  (tarjan-all adj root n nf clk rest tstack2 disc low1 f1 (push-scc-topo scc nf topo-rev))))
               (tarjan-all adj root n nf clk rest tstack disc low1 flags topo-rev)))
-          (let* ((v (car rem))
-                 (stack1 (cons (make-tarjanframe u (cdr rem)) (cdr stack)))
-                 (dv (i64-vec-ref disc v)))
-            (cond
-              ((fx= dv 0)
-               (let ((c1 (fx+ clk 1)))
-                 (tarjan-all adj root n nf c1
-                             (cons (make-tarjanframe v (at adj v)) stack1)
-                             (cons v tstack)
-                             (i64-vec-set disc v c1)
-                             (i64-vec-set low v c1)
-                             (i64-vec-set flags v 3)
-                             topo-rev)))
-              ((not (fx= (fxand (i64-vec-ref flags v) 2) 0))
-               (let* ((lu (i64-vec-ref low u))
-                      ((low1 !i64-vec) (if (fx< dv lu) (i64-vec-set low u dv) low)))
-                 (tarjan-all adj root n nf clk stack1 tstack disc low1 flags topo-rev)))
-              (t (tarjan-all adj root n nf clk stack1 tstack disc low flags topo-rev))))))))
+          (let* ((v (car rem)) (dv (i64-vec-ref disc v)))
+            (if (fx= dv 0)
+              (let* ((c1 (fx+ clk 1))
+                     ((disc1 !i64-vec) (i64-vec-set disc v c1))
+                     ((low1 !i64-vec) (i64-vec-set low v c1))
+                     ((flags1 !i64-vec) (i64-vec-set flags v 3)))
+                (tarjan-all adj root n nf c1 (cons (make-tarjanframe v (at adj v)) (cons (make-tarjanframe u (cdr rem)) (cdr stack)))
+                            (cons v tstack) disc1 low1 flags1 topo-rev))
+              (let (((low1 !i64-vec) (if (and (not (fx= (fxand (i64-vec-ref flags v) 2) 0)) (fx< dv (i64-vec-ref low u)))
+                                       (i64-vec-set low u dv) low)))
+                (tarjan-all adj root n nf clk (cons (make-tarjanframe u (cdr rem)) (cdr stack)) tstack disc low1 flags topo-rev))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Budgeted topological evaluation and workbook reconstruction
@@ -343,31 +298,27 @@
   (def- make-empty-pvec ((n i64) (acc (pvec t/XlsxCellVal))) -> (pvec t/XlsxCellVal)
     (if (fx<= n 0) acc (make-empty-pvec (fx- n 1) (pvec-push acc (t/XEmpty)))))
 
-  ;; Evaluate formula nodes in topological order under workbook string-byte (srem) and cell-visit (vrem) budgets.
+  ;; Error text for a spent string-byte (srem < 0) or cell-visit (vrem < 0) budget, or nil.
+  (def- budget-err ((srem i64) (vrem i64)) -> (? str)
+    (cond
+      ((fx< srem 0) "xlsx: formula string memory budget exceeded")
+      ((fx< vrem 0) "xlsx: formula cell-visit budget exceeded")
+      (t nil)))
+
+  ;; Evaluate formula nodes in topological order under workbook string-byte (srem) and cell-visit (vrem) budgets,
+  ;; returning the budgets left. Cyclic formulas become #REF! and unparsable ones #VALUE!.
   (def- eval-topo-loop ((order (list i64)) (nodes (vec FNode)) (state i64-vec) (wb t/XlsxWorkbook)
                         (smap (map str i64)) (fmap (map i64 i64)) (col-sheets (vec (vec t/XlsxCell)))
                         (lim t/XlsxLimits) (vals (pvec t/XlsxCellVal)) (srem i64) (vrem i64))
-    -> (r/Result (pvec t/XlsxCellVal) str)
-    (cond
-      ((fx< srem 0) (r/Err "xlsx: formula string memory budget exceeded"))
-      ((fx< vrem 0) (r/Err "xlsx: formula cell-visit budget exceeded"))
-      ((null order) (r/Ok vals))
-      (t (let* ((fid (car order)) (nd (at nodes fid)))
-           (cond
-             ((not (fx= (fxand (i64-vec-ref state fid) 4) 0))
-              (eval-topo-loop (cdr order) nodes state wb smap fmap col-sheets lim (pvec-set vals fid (t/XErr "#REF!")) srem vrem))
-             ((not (null (fnode-parse-err nd)))
-              (eval-topo-loop (cdr order) nodes state wb smap fmap col-sheets lim (pvec-set vals fid (t/XErr "#VALUE!")) srem vrem))
-             (t (let ((ast (fnode-ast nd)))
-                  (if (null ast)
-                    (eval-topo-loop (cdr order) nodes state wb smap fmap col-sheets lim (pvec-set vals fid (t/XEmpty)) srem vrem)
-                    (let ((ctx (lk/make-evalctx wb (fnode-sidx nd) smap fmap vals col-sheets lim)))
-                      (bind (v sr1 vr1) (ev/xlsx-eval-ast ctx ast srem vrem)
-                        (cond
-                          ((fx< sr1 0) (r/Err "xlsx: formula string memory budget exceeded"))
-                          ((fx< vr1 0) (r/Err "xlsx: formula cell-visit budget exceeded"))
-                          (t (eval-topo-loop (cdr order) nodes state wb smap fmap col-sheets lim
-                                             (pvec-set vals fid v) sr1 vr1)))))))))))))
+    -> (values (pvec t/XlsxCellVal) i64 i64)
+    (if (or (null order) (fx< srem 0) (fx< vrem 0)) (values vals srem vrem)
+      (let* ((fid (car order)) (nd (at nodes fid)) (ast (fnode-ast nd)))
+        (bind (v sr1 vr1)
+            (cond
+              ((not (fx= (fxand (i64-vec-ref state fid) 4) 0)) (values (t/XErr "#REF!") srem vrem))
+              ((null ast) (values (t/XErr "#VALUE!") srem vrem))
+              (t (ev/xlsx-eval-ast (lk/make-evalctx wb (fnode-sidx nd) smap fmap vals col-sheets lim) ast srem vrem)))
+          (eval-topo-loop (cdr order) nodes state wb smap fmap col-sheets lim (pvec-set vals fid v) sr1 vr1)))))
 
   ;; Patch one sheet's formula cells with their freshly evaluated values from vals.
   (def- apply-sheet-vals ((sidx i64) (cells (vec t/XlsxCell)) (i i64) (n i64) (fmap (map i64 i64))
@@ -378,10 +329,9 @@
         (if (null form)
           (apply-sheet-vals sidx cells (fx+ i 1) n fmap vals (cons c acc))
           (let* ((gk (lk/global-cell-key sidx (t/xlsxcell-row c) (t/xlsxcell-col c)))
-                 (nc (match (r/map-get-opt fmap gk)
-                       ((r/Some fid) (t/make-xlsxcell (t/xlsxcell-row c) (t/xlsxcell-col c)
-                                                      (pvec-ref vals fid) form (t/xlsxcell-style c)))
-                       ((r/None) c))))
+                 (fid (get fmap gk))
+                 (nc (if (null fid) c
+                       (t/make-xlsxcell (t/xlsxcell-row c) (t/xlsxcell-col c) (pvec-ref vals fid) form (t/xlsxcell-style c)))))
             (apply-sheet-vals sidx cells (fx+ i 1) n fmap vals (cons nc acc)))))))
 
   ;; Patch every sheet in workbook with evaluated formula values.
@@ -397,46 +347,32 @@
                                     ncells (t/xlsxsheet-merges sh))))
         (apply-wb-vals sheets (fx+ i 1) n fmap vals (cons nsh acc)))))
 
-  ;; Result bundle of full workbook DAG evaluation (evaluated wb + precomputed evaluation maps/indices).
-  (struct EvalBundle
-    (wb t/XlsxWorkbook)
-    (fmap (map i64 i64))
-    (vals (pvec t/XlsxCellVal))
-    (smap (map str i64))
-    (col-sheets (vec (vec t/XlsxCell))))
-
   ;; Evaluate all formula cells in wb in topological order, failing closed on edge, string, or visit budget exhaustion.
-  (def- eval-wb-core ((wb t/XlsxWorkbook) (lim t/XlsxLimits)) -> (r/Result EvalBundle str)
+  ;; Returns the context for formulas on sheet sidx of the evaluated workbook, or nil and an error text.
+  (def- eval-wb-core ((wb t/XlsxWorkbook) (lim t/XlsxLimits) (sidx i64)) -> (values (? lk/EvalCtx) str)
     (let* ((sheets (t/xlsxworkbook-sheets wb))
            (ns (len sheets))
-           (smap0 (let (((m (map str i64)) (map))) m))
+           ((smap0 (map str i64)) (map))
+           ((fmap0 (map i64 i64)) (map))
            (smap (build-sheet-map sheets 0 ns smap0))
-           (col-sheets (build-col-sheets sheets 0 ns nil))
-           (fmap0 (let (((m (map i64 i64)) (map))) m))
-           (res (collect-all-formulas col-sheets 0 ns (t/xlsxlimits-max-formula-depth lim)
-                                      (make-collectstate fmap0 nil 0) nil))
-           (st (car res))
-           (skeys (cdr res))
-           (fmap (collectstate-fmap st))
-           (nf (collectstate-next-fid st)))
-      (if (fx= nf 0)
-        (r/Ok (make-evalbundle wb fmap (pvec-empty) smap col-sheets))
-        (let* ((nodes (apply vec (reverse (collectstate-nodes-rev st))))
-               (sb (compute-seg-bases skeys 0 ns nf nil))
-               (bases (car sb))
-               (tot-nodes (cdr sb)))
-          (match (build-adj-loop nodes 0 nf smap fmap skeys bases (t/xlsxlimits-max-range-cells lim) (max-dep-edges) nil)
-            ((r/Err e) (r/Err e))
-            ((r/Ok adj)
-             (let ((ts (tarjan-all adj 0 tot-nodes nf 0 nil nil
-                                   (i64-vec-make tot-nodes 0) (i64-vec-make tot-nodes 0) (i64-vec-make tot-nodes 0) nil)))
-               (match (eval-topo-loop (car ts) nodes (cdr ts) wb smap fmap col-sheets lim
-                                      (make-empty-pvec nf (pvec-empty)) (default-str-budget) (default-visit-budget))
-                 ((r/Err e) (r/Err e))
-                 ((r/Ok vals)
-                  (let* ((nsheets (apply-wb-vals sheets 0 ns fmap vals nil))
-                         (nwb (t/make-xlsxworkbook nsheets (t/xlsxworkbook-date1904 wb) (t/xlsxworkbook-styles wb))))
-                    (r/Ok (make-evalbundle nwb fmap vals smap col-sheets))))))))))))
+           (col-sheets (build-col-sheets sheets 0 ns nil)))
+      (bind (st skeys) (collect-all-formulas col-sheets 0 ns (t/xlsxlimits-max-formula-depth lim) (make-collectstate fmap0 nil 0) nil)
+        (let ((fmap (collectstate-fmap st)) (nf (collectstate-next-fid st)) (nodes (apply vec (reverse (collectstate-nodes-rev st)))))
+          (bind (bases tot-nodes) (compute-seg-bases skeys 0 ns nf nil)
+            (let ((adj (build-adj-loop nodes 0 nf smap fmap skeys bases (t/xlsxlimits-max-range-cells lim) (max-dep-edges) nil)))
+              (cond
+                ((fx= nf 0) (values (lk/make-evalctx wb sidx smap fmap (pvec-empty) col-sheets lim) ""))
+                ((null adj) (values nil "xlsx: formula dependency graph exceeds edge budget"))
+                (t (bind (order state) (tarjan-all adj 0 tot-nodes nf 0 nil nil (i64-vec-make tot-nodes 0)
+                                                   (i64-vec-make tot-nodes 0) (i64-vec-make tot-nodes 0) nil)
+                     (bind (vals srem vrem) (eval-topo-loop order nodes state wb smap fmap col-sheets lim
+                                                            (make-empty-pvec nf (pvec-empty)) (default-str-budget) (default-visit-budget))
+                       (let ((err (budget-err srem vrem)))
+                         (if (not (null err)) (values nil err)
+                           (values (lk/make-evalctx
+                                     (t/make-xlsxworkbook (apply-wb-vals sheets 0 ns fmap vals nil)
+                                                          (t/xlsxworkbook-date1904 wb) (t/xlsxworkbook-styles wb))
+                                     sidx smap fmap vals col-sheets lim) "")))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public Formula API
@@ -456,51 +392,39 @@
     (if (null work) nil
       (let ((rest (cdr work)))
         (match (car work)
-          ((p/FLit _) (ast-has-refs-work rest))
-          ((p/FEmptyArg) (ast-has-refs-work rest))
-          ((p/FRefExpr _) t)
-          ((p/FRangeExpr _ _ _ _ _) t)
-          ((p/FUnary _ a) (ast-has-refs-work (cons a rest)))
-          ((p/FPostfixPct a) (ast-has-refs-work (cons a rest)))
+          ((or (p/FLit _) (p/FEmptyArg)) (ast-has-refs-work rest))
+          ((or (p/FRefExpr _) (p/FRangeExpr _ _ _ _ _)) t)
+          ((or (p/FUnary _ a) (p/FPostfixPct a)) (ast-has-refs-work (cons a rest)))
           ((p/FBin _ l r) (ast-has-refs-work (cons l (cons r rest))))
           ((p/FCall _ args) (ast-has-refs-work (append args rest)))))))
 
-  ;; True iff AST references any cell or range (pure literal/math formulas need no workbook DAG evaluation).
-  (def- ast-has-refs? ((expr p/FExpr)) -> bool
-    (ast-has-refs-work (list expr)))
+  ;; Evaluate an ad-hoc formula string in the context of sheet-name, returning its value and an error text or nil. A
+  ;; formula without references does not need the workbook evaluated.
+  (def- eval-formula ((wb t/XlsxWorkbook) (sheet-name str) (formula str) (limits t/XlsxLimits))
+    -> (values t/XlsxCellVal (? str))
+    (let ((lim (t/xlsx-clamp-limits limits)))
+      (match (p/xlsx-parse-formula-ast formula (t/xlsxlimits-max-formula-depth lim))
+        ((r/Err e) (values (t/XEmpty) e))
+        ((r/Ok ast)
+         (let* ((sheets (t/xlsxworkbook-sheets wb))
+                ((smap0 (map str i64)) (map))
+                ((fmap0 (map i64 i64)) (map))
+                (smap (build-sheet-map sheets 0 (len sheets) smap0))
+                (sidx (lk/find-sheet smap -1 sheet-name)))
+           (bind (ctx err)
+               (cond
+                 ((fx< sidx 0) (values nil (cat "xlsx: unknown worksheet: " sheet-name)))
+                 ((ast-has-refs-work (list ast)) (eval-wb-core wb lim sidx))
+                 (t (values (lk/make-evalctx wb sidx smap fmap0 (pvec-empty) (vec) lim) "")))
+             (if (null ctx) (values (t/XEmpty) err)
+               (bind (v srem vrem) (ev/xlsx-eval-ast ctx ast (default-str-budget) (default-visit-budget))
+                 (values v (budget-err srem vrem))))))))))
 
   ;; Evaluate an ad-hoc formula string in the context of sheet-name under explicit XlsxLimits.
   (def xlsx-eval-formula-with ((wb t/XlsxWorkbook) (sheet-name str) (formula str) (limits t/XlsxLimits))
     -> (r/Result t/XlsxCellVal str)
-    (let ((lim (t/xlsx-clamp-limits limits)))
-      (match (p/xlsx-parse-formula-ast formula (t/xlsxlimits-max-formula-depth lim))
-        ((r/Err e) (r/Err e))
-        ((r/Ok ast)
-         (let* ((sheets (t/xlsxworkbook-sheets wb))
-                (smap0 (let (((m (map str i64)) (map))) m))
-                (smap (build-sheet-map sheets 0 (len sheets) smap0)))
-           (match (r/map-get-opt smap (t/xlsx-ascii-lower sheet-name))
-             ((r/None) (r/Err (cat "xlsx: unknown worksheet: " sheet-name)))
-             ((r/Some sidx)
-              (if (not (ast-has-refs? ast))
-                (let* (((empty-fm (map i64 i64)) (map))
-                       (ctx (lk/make-evalctx wb sidx smap empty-fm (pvec-empty) (vec) lim)))
-                  (bind (v sr vr) (ev/xlsx-eval-ast ctx ast (default-str-budget) (default-visit-budget))
-                    (cond
-                      ((fx< sr 0) (r/Err "xlsx: formula string memory budget exceeded"))
-                      ((fx< vr 0) (r/Err "xlsx: formula cell-visit budget exceeded"))
-                      (t (r/Ok v)))))
-                (match (eval-wb-core wb lim)
-                  ((r/Err e) (r/Err e))
-                  ((r/Ok bnd)
-                   (let ((ctx (lk/make-evalctx (evalbundle-wb bnd) sidx (evalbundle-smap bnd)
-                                               (evalbundle-fmap bnd) (evalbundle-vals bnd)
-                                               (evalbundle-col-sheets bnd) lim)))
-                     (bind (v sr vr) (ev/xlsx-eval-ast ctx ast (default-str-budget) (default-visit-budget))
-                       (cond
-                         ((fx< sr 0) (r/Err "xlsx: formula string memory budget exceeded"))
-                         ((fx< vr 0) (r/Err "xlsx: formula cell-visit budget exceeded"))
-                         (t (r/Ok v)))))))))))))))
+    (bind (v err) (eval-formula wb sheet-name formula limits)
+      (if (null err) (r/Ok v) (r/Err err))))
 
   ;; Evaluate an ad-hoc formula string against sheet-name using xlsx-default-limits.
   (def xlsx-eval-formula ((wb t/XlsxWorkbook) (sheet-name str) (formula str)) -> (r/Result t/XlsxCellVal str)
@@ -509,9 +433,8 @@
   ;; Evaluate all formula cells across all sheets of wb in topological dependency order under explicit XlsxLimits.
   (def xlsx-eval-workbook-with ((wb t/XlsxWorkbook) (limits t/XlsxLimits)) -> (r/Result t/XlsxWorkbook str)
     (let ((lim (t/xlsx-clamp-limits limits)))
-      (match (eval-wb-core wb lim)
-        ((r/Err e) (r/Err e))
-        ((r/Ok bnd) (r/Ok (evalbundle-wb bnd))))))
+      (bind (ctx err) (eval-wb-core wb lim 0)
+        (if (null ctx) (r/Err err) (r/Ok (lk/evalctx-wb ctx))))))
 
   ;; Evaluate all formula cells across all sheets of wb in topological dependency order using xlsx-default-limits.
   (def xlsx-eval-workbook ((wb t/XlsxWorkbook)) -> (r/Result t/XlsxWorkbook str)
