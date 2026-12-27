@@ -781,10 +781,11 @@
 (def- rep-list-i64 ((x i64) (n i64)) -> (list i64)
   (lmap (lambda (i) x) (range-list 0 n)))
 
-;; f32 SDPA scores [0, -90] with V [0, 1e38] and dout 1e38: P == 0 lanes give exact-zero ds.
+;; f32 SDPA scores [0, -110] with V [0, 1e38] and dout 1e38: exp flushes to P == 0 below -104, and
+;; such keys give exact-zero ds.
 (def- test-sdpa-zero-p-overflow! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((hq (up! sess 'f32 (list 1.0)))
-         (hk (up! sess 'f32 (list 0.0 -90.0)))
+         (hk (up! sess 'f32 (list 0.0 -110.0)))
          (hv (up! sess 'f32 (list 0.0 1.0e38)))
          (hdo (up! sess 'f32 (list 1.0e38)))
          (dims " 1 1 2 1 0 1.0")
@@ -794,16 +795,20 @@
          (dq (run1! sess 'f32 (cat "CPU_SDPA_BWD_Q " bargs)))
          (dk (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " bargs " 0")))
          (dv (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " bargs " 1"))))
-    (assert-close "sdpa [0,-90] V [0,1e38] fwd" y (list 0.0) 0.0)
-    (assert-close "sdpa [0,-90] V [0,1e38] dq" dq (list 0.0) 0.0)
-    (assert-close "sdpa [0,-90] V [0,1e38] dk" dk (list 0.0 0.0) 0.0)
-    (assert-close "sdpa [0,-90] V [0,1e38] dv" dv (list 1.0e38 0.0) 1.0e-7)
+    (assert-close "sdpa [0,-110] V [0,1e38] fwd" y (list 0.0) 0.0)
+    (assert-close "sdpa [0,-110] V [0,1e38] dq" dq (list 0.0) 0.0)
+    (assert-close "sdpa [0,-110] V [0,1e38] dk" dk (list 0.0 0.0) 0.0)
+    (assert-close "sdpa [0,-110] V [0,1e38] dv" dv (list 1.0e38 0.0) 1.0e-7)
     (free-all! sess (list hq hk hv hdo ho))))
 
-;; f32 SDPA scores [0, -90] with dout 1e38: forward, dQ, dK and dV agree that P = [1, 0].
-(def- test-sdpa-p-agreement! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((hq (up! sess 'f32 (list 1.0)))
-         (hk (up! sess 'f32 (list 0.0 -90.0)))
+;; f32 SDPA scores [0, k1] with V [1, 2] and dout 1e38: forward, dQ, dK and dV use the same P. At
+;; k1 = -110 it is [1, 0]. At -90 it is [1, e^-90], a subnormal f32, so key 1 has
+;; ds = 1e38 * e^-90 = 0.0819401. Key 0 has ds = 0 because the f32 forward output rounds to V[0] = 1.
+(def- test-sdpa-p-agreement! ((sess rt/RtSession) (k1 f64) (ds f64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((tag (cat "sdpa [0," (str k1) "]"))
+         (tol (if (f64= ds 0.0) 0.0 1.0e-6))
+         (hq (up! sess 'f32 (list 1.0)))
+         (hk (up! sess 'f32 (list 0.0 k1)))
          (hv (up! sess 'f32 (list 1.0 2.0)))
          (hdo (up! sess 'f32 (list 1.0e38)))
          (dims " 1 1 2 1 0 1.0")
@@ -813,11 +818,21 @@
          (dq (run1! sess 'f32 (cat "CPU_SDPA_BWD_Q " bargs)))
          (dk (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " bargs " 0")))
          (dv (run1! sess 'f32 (cat "CPU_SDPA_BWD_KV " bargs " 1"))))
-    (assert-close "sdpa [0,-90] fwd" y (list 1.0) 0.0)
-    (assert-close "sdpa [0,-90] dq" dq (list 0.0) 0.0)
-    (assert-close "sdpa [0,-90] dk" dk (list 0.0 0.0) 0.0)
-    (assert-close "sdpa [0,-90] dv" dv (list 1.0e38 0.0) 1.0e-7)
+    (assert-close (cat tag " fwd") y (list 1.0) 0.0)
+    (assert-close (cat tag " dq") dq (list (f64* k1 ds)) tol)
+    (assert-close (cat tag " dk") dk (list 0.0 ds) tol)
+    (assert-close (cat tag " dv") dv (list 1.0e38 ds) 1.0e-6)
     (free-all! sess (list hq hk hv hdo ho))))
+
+;; The forward keeps a subnormal probability: scores [0, -90] over V [0, 1e38] give 1e38 * e^-90. With
+;; V [1, 2] above, the f32 output rounds to 1 with or without it.
+(def- test-sdpa-subnormal-fwd! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hq (up! sess 'f32 (list 1.0)))
+         (hk (up! sess 'f32 (list 0.0 -90.0)))
+         (hv (up! sess 'f32 (list 0.0 1.0e38)))
+         (y (run1! sess 'f32 (cat "CPU_SDPA_FWD " (hr hq) " " (hr hk) " " (hr hv) " 1 1 2 1 0 1.0"))))
+    (assert-close "sdpa [0,-90] V [0,1e38] fwd" y (list 0.0819401) 1.0e-6)
+    (free-all! sess (list hq hk hv))))
 
 ;; A standalone (non-batch) V1 request runs the same verb and returns one handle.
 (def- test-standalone! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -957,7 +972,9 @@
     (run-dtype! sess 'f32)
     (run-dtype! sess 'f64)
     (test-softmax-edges! sess 'f32)
-    (test-sdpa-p-agreement! sess)
+    (test-sdpa-p-agreement! sess -110.0 0.0)
+    (test-sdpa-p-agreement! sess -90.0 0.0819401)
+    (test-sdpa-subnormal-fwd! sess)
     (test-sdpa-zero-p-overflow! sess)
     (test-review4-regressions! sess)
     (test-errors! sess)
