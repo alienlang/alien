@@ -2197,3 +2197,44 @@
          (xa-a64a-err-p (lambda () (xa-be-a64-p3-resolve-short-rel 'adr21-add "d_al4" (cons 0 2) 4194304 tbl-rel (map))))
          (xa-a64a-err-p (lambda () (xa-be-a64-p3-resolve-short-rel 'adr21-add "d_al8" (cons 0 8) 4194304 tbl-rel (map))))
          (xa-be-a64-selftest-lane6-r4-ok))))
+
+;; Pin dotted global records through every unresolved-global scan, with `xa-list-len` counting pairs at any length.
+;; `(hidden . "rt_...")` and `("cname" . "lname")` are ordinary `--lib` globals, and measuring one as if its tail were
+;; nil once raised `Expected pair` for every AArch64 `--emit-lib-rt`, so the exact resolved records matter here.
+(def xa-be-a64-gdef-dotted-selftest () -> bool
+  (let* ((text-lbls (xa-a64a-map "rt_hidden_fn" (cons 16 t) "xfn_export" (cons 32 t) "plain_fn" (cons 48 t)
+                                 "xfn_named" (cons 80 t)))
+         (data-lbls (xa-a64a-map "rt_hidden_data" (cons 8 nil) "x_data" (cons 24 nil)))
+         (bss-lbls (xa-a64a-map "x_bss" 40))
+         (prebuilt (list "prebuilt" 'text 64 12 'func))
+         (prebuilt6 (list "prebuilt6" 'data 96 4 'obj 'hidden))
+         (gdefs (list (cons 'hidden "rt_hidden_fn") (cons "c_export" "xfn_export") "plain_fn"
+                      (cons 'hidden "rt_hidden_data") (cons "c_data" "x_data") (cons "c_bss" "x_bss")
+                      prebuilt (list "named_tuple" 'text "xfn_named" 0 'func) prebuilt6))
+         (resolved (xa-be-a64-obj-resolve-globals gdefs text-lbls data-lbls bss-lbls nil))
+         (want (list (list "rt_hidden_fn" 'text 16 0 'func 'hidden) (list "c_export" 'text 32 0 'func)
+                     (list "plain_fn" 'text 48 0 'func) (list "rt_hidden_data" 'data 8 0 'obj 'hidden)
+                     (list "c_data" 'data 24 0 'obj) (list "c_bss" 'bss 40 0 'obj) prebuilt
+                     (list "named_tuple" 'text 80 0 'func) prebuilt6))
+         (gset (xa-be-a64-gdef-lbl-set gdefs (map)))
+         (roots (car (xa-be-a64-mc-ext-roots
+                       (list (cons 'hidden "rt_hidden_fn") (cons "c_export" "xfn_export") "plain_fn"
+                             (list "named_tuple" 'text "xfn_named" 0 'func))
+                       (xa-a64a-map "rt_hidden_fn" 0 "xfn_export" 1 "plain_fn" 2 "xfn_named" 3) (map) nil)))
+         (ok (and (equal resolved want)
+                  (xa-a64a-fx-rows (xa-list-len _)
+                    (nil 0) ('(a . "tail") 1) ('(a b . "tail") 2) ('(a b c . "long-tail") 3)
+                    ('(a b c d . "tail") 4) ('(a b c d e f g . "tail") 7) ('(a b c d e f g h) 8) ('(a b c) 3))
+                  (not (xa-be-a64-gdef-sym-tuple-p (cons 'hidden "rt_hidden_fn")))
+                  (not (xa-be-a64-gdef-sym-tuple-p (cons "c_export" "xfn_export")))
+                  (not (xa-be-a64-gdef-sym-tuple-p '(a b . "tail")))
+                  (not (xa-be-a64-gdef-sym-tuple-p '(a b c d))) (xa-be-a64-gdef-sym-tuple-p prebuilt)
+                  (xa-be-a64-gdef-sym-tuple-p prebuilt6)
+                  (has gset "rt_hidden_fn") (has gset "xfn_export") (has gset "plain_fn")
+                  (has gset "rt_hidden_data") (has gset "x_data") (has gset "x_bss") (has gset "prebuilt")
+                  (has gset "xfn_named") (not (has gset "c_export")) (not (has gset "c_data"))
+                  (equal roots '(0 1 2 3))
+                  (null (xa-be-a64-mc-unsafe-p nil
+                          (list (cons 'hidden "rt_hidden_fn") (cons "c_export" "xfn_export") "plain_fn")))
+                  (xa-be-a64-mc-unsafe-p nil (list (cons 'hidden "rt_hidden_fn") prebuilt)))))
+    (if ok t (error (cat "a64 dotted gdef selftest failed: " (format-sexp (list 'resolved resolved 'roots roots)))))))

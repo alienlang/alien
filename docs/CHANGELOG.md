@@ -306,6 +306,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   26-measurement program builds unchanged for both systems, with actors and with the stock runtime, and a
   manual workflow runs it on hosted machines and ranks Windows time over Linux time. No number can fail
   that workflow, and calls a runtime lacks appear as named skips rather than disappearing.
+- Fixed every AArch64 `--lib --emit-lib-rt`, which had begun failing with `Expected pair` while resolving the
+  runtime's hidden globals. The compiler now tells a dotted global record from a symbol tuple before it measures
+  either one, and its list counter stops at an improper tail instead of assuming `nil`.
+
 - Hosted `--lib` exports can now take C structs by value on x86-64 SysV and AArch64 AAPCS64, including a
   128-byte struct between pointer and integer arguments in a function that also calls back into C. A small
   adapter decodes the exact C signature and then calls the ordinary hosted trampoline, so GC, threads,

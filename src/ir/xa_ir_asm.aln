@@ -42,11 +42,22 @@
 (def xa-rev-prepend ((xs list) acc) (if (null acc) (reverse xs) (xa-rev-prepend-pairs xs acc)))
 ;; Append two lists, copying only the first rather than building and then copying its reversal.
 (def xa-append-fast ((xs list) (ys list)) -> list (append xs ys))
-;; Count a proper compiler list: lists of up to three elements inline, longer ones by the native unrolled traversal.
-(def xa-list-len ((xs list)) -> i64
-  (if (null xs) 0
+;; Count the pairs from `xs` on, added to `n`, four at a time. Nil and an improper tail both end the count, so a
+;; dotted record measures the pairs in front of its tail and never reaches `cdr` on that tail.
+(def- xa-list-len-go (xs (n i64)) -> i64
+  (if (not (pairp xs)) n
     (let ((a (cdr xs)))
-      (if (null a) 1 (let ((b (cdr a))) (if (null b) 2 (let ((c (cdr b))) (if (null c) 3 (fx+ 3 (length c))))))))))
+      (if (not (pairp a)) (fx+ n 1)
+        (let ((b (cdr a)))
+          (if (not (pairp b)) (fx+ n 2)
+            (let ((c (cdr b))) (if (not (pairp c)) (fx+ n 3) (xa-list-len-go (cdr c) (fx+ n 4))))))))))
+;; Count the pairs in a compiler list, up to three inline and the rest by the tail loop above, so short lists still
+;; skip the runtime call. Dotted records keep native `length` meaning: the count stops at the tail, in Stage-0 too.
+(def xa-list-len ((xs list)) -> i64
+  (if (not (pairp xs)) 0
+    (let ((a (cdr xs)))
+      (if (not (pairp a)) 1
+        (let ((b (cdr a))) (if (not (pairp b)) 2 (let ((c (cdr b))) (if (not (pairp c)) 3 (xa-list-len-go c 3)))))))))
 ;; Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
 (def- xa-op-id-bad ((op str)) -> i64 (error (cat "Unknown IR opcode: " op)))
 ;; Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
