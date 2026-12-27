@@ -144,6 +144,23 @@
        (let ((p (bits->f64 1)))
          (equal (s/gamma-ppf p 1.0 1e300) (res/Ok (f64* p 1e300))))))
 
+;; Subnormal unit quantiles above shape one, against 90-digit Decimal inversions, and the smallest-normal seam.
+(def review-gamma-subnormal-quantile () -> bool
+  (let ((u (bits->f64 1)))
+    (and (relative (s/gamma-ppf u 1.01 1e300) 7.882574435844316e-21 2e-13)
+         (relative (s/gamma-ppf u 1.001 1e300) 1.0398039391072954e-23 2e-13)
+         (relative (s/gamma-ppf 1e-320 1.02 1e300) 1.8974048599345867e-14 2e-13)
+         (equal (s/chi2-ppf u 2.02) (res/Ok (bits->f64 3191)))
+         ;; At shape 0.01 the unit quantile crosses the smallest normal between these probabilities.
+         (relative (s/gamma-ppf 0.0008432274068068663 0.01 1.0) 2.225073858507166e-308 2e-13)
+         (relative (s/gamma-ppf 0.0008432274068068667 0.01 1.0) 2.2250738585072804e-308 2e-13)
+         (ulp-monotone (lambda ((p f64)) -> (res/Result f64 str) (s/gamma-ppf p 0.01 1.0))
+           0.000843227406806861 100 0.0)
+         (ulp-monotone (lambda ((p f64)) -> (res/Result f64 str) (s/gamma-ppf p 0.10587183705302684 1.0))
+           2.8247331270459484e-33 100 0.0)
+         (ulp-monotone (lambda ((p f64)) -> (res/Result f64 str) (s/gamma-ppf p 1.001 1.0))
+           1.0952367879946974e-308 100 0.0))))
+
 ;; T-tests only need second moments, even when fourth moments of finite data overflow.
 (def review-t-scale () -> bool
   (let ((x (f64-vec-from-list (list 1e80 2e80 3e80 4e80)))
@@ -949,6 +966,7 @@
     ((not (review-gamma-argument-underflow)) (error "gamma CDF unit-scale argument underflow"))
     ((not (review-gamma-subnormal-argument)) (error "gamma CDF subnormal unit-scale argument"))
     ((not (review-gamma-quantile-underflow)) (error "gamma quantile underflow before scaling"))
+    ((not (review-gamma-subnormal-quantile)) (error "gamma quantile subnormal at unit scale"))
     ((not (review-t-scale)) (error "unneeded higher moments in t-test"))
     ((not (review-radius-underflow)) (error "KD radius underflow"))
     ((not (review-kmeans-budget)) (error "k-means iteration budget"))

@@ -798,13 +798,16 @@
        (res/Err "gamma-ppf: need p in [0,1), positive shape and scale"))
       ((f64= p 0.0) (res/Ok 0.0))
       (t (let* ((upper (f64> p 0.5)) (q (if upper (f64- 1.0 p) p))
-                (x (grow (lambda ((u f64)) -> f64 (gamma-tail shape u upper))
-                     q 0.0 (n/max-f 1.0 shape) (not upper))))
+                ;; log x for P(a,x) = x^a / Gamma(1+a), exact to working precision below the smallest normal x.
+                (lx (f64/ (f64+ (m/log p) (lg1p shape)) shape)) (tiny 2.2250738585072014e-308))
+           ;; Each method stays on its own side of tiny, so the quantile is monotone where they meet.
            (n/finite-result
-             (if (and (f64< shape 1.0) (f64< x 2.2250738585072014e-308))
-               ;; P(a,x) = x^a / Gamma(1+a) to working precision here.
-               (m/exp (f64+ (m/log scale) (f64/ (f64+ (m/log p) (lg1p shape)) shape)))
-               (f64* x scale)))))))
+             (cond
+               ((not (f64< lx -708.3964185322641))
+                (f64* scale (n/max-f tiny (grow (lambda ((u f64)) -> f64 (gamma-tail shape u upper))
+                                            q 0.0 (n/max-f 1.0 shape) (not upper)))))
+               ((f64= shape 1.0) (f64* p scale))
+               (t (n/min-f (f64* tiny scale) (m/exp (f64+ (m/log scale) lx))))))))))
 
   ;; Returns the chi-squared quantile using the gamma inverse.
   (def chi2-ppf ((p f64) (df f64)) -> (res/Result f64 str)
