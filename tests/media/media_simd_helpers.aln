@@ -1,7 +1,28 @@
 ;;; Deterministic fixture buffers and digest encoding shared by the SIMD suites.
 
 (module media_simd_helpers
-  (export rng-next make-rand-u8-loop make-rand-u8 u8->str to-hex-loop put-i64-le! fill-m1f-qzz)
+  (export rng-next make-rand-u8-loop make-rand-u8 u8->str to-hex-loop put-i64-le! fill-m1f-qzz flat-jpeg-row-table)
+
+  ;; Helper: builds a minimal valid 19456-byte R5 flt=16 table (all-zero Huffman codes -> DC=0/AC=EOB, q=16).
+  (def- fill-flat-jpeg-huffman ((i i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i 1024)
+      (fill-flat-jpeg-quant 0 dst)
+      (let* (((d0 !u8-vec) (u8-vec-set-u32 dst (fxshl i 2) 1))
+             ((d1 !u8-vec) (u8-vec-set-u32 d0 (fx+ 4096 (fxshl i 2)) 1))
+             ((d2 !u8-vec) (u8-vec-set-u32 d1 (fx+ 8192 (fxshl i 2)) 1)))
+        (fill-flat-jpeg-huffman (fx+ i 1) (u8-vec-set-u32 d2 (fx+ 12288 (fxshl i 2)) 1)))))
+
+  ;; Helper: fills qy/qc combined entries (q=16, zz_off=2*i) for fill-flat-jpeg-huffman.
+  (def- fill-flat-jpeg-quant ((i i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= i 64)
+      dst
+      (let* ((w (fxor (fxshl 16 16) (fxshl i 1)))
+             ((d0 !u8-vec) (u8-vec-set-u32 dst (fx+ 16384 (fxshl i 2)) w)))
+        (fill-flat-jpeg-quant (fx+ i 1) (u8-vec-set-u32 d0 (fx+ 16640 (fxshl i 2)) w)))))
+
+  ;; Builds a grayscale-compatible decode table whose only entropy code is zero.
+  (def flat-jpeg-row-table () -> !u8-vec
+    (fill-flat-jpeg-huffman 0 (u8-vec-make 19456 0)))
 
   ;; Deterministic PRNG (xorshift64*) for reproducible test buffers.
   (def rng-next ((s i64)) -> i64
