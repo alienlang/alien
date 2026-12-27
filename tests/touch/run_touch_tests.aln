@@ -1743,6 +1743,10 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_sdk_leaf_s.aln")))
          (f8d (+ (run "Android Typed Alien-S host leaf 4-target/header/sanitizer/fuzz suite"
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "tests/tooling" "tests/touch/leaf_s/test_android_leaf_s.aln"))
+      "tests/touch/leaf_s/android_cases/common.aln"
+      "tests/touch/leaf_s/android_cases/native.aln"
+      "tests/touch/leaf_s/android_cases/packaging.aln"
+      "tests/touch/leaf_s/android_cases/jvm.aln"
                  (run "Android Typed Alien-S reconciler wire planning and mutation suite"
                    (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/leaf_s/test_android_reconciler_leaf_s.aln"))))
          (f23 (wave3-suite (cat root "/wave3") assets))

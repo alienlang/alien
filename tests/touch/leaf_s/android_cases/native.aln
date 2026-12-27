@@ -1,0 +1,1230 @@
+;;; ELF, generated JNI wrapper, and native C unit and fuzz checks for the Android host leaf.
+(module android_cases.native
+  (import sh :as sh)
+  (import str :as s)
+  (import android_leaf_s_helpers :as alh)
+  (import android_leaf_s_bridge_fixtures :as bridge)
+  (import android_leaf_s_settle_helpers :as alsh)
+  (import android_leaf_s_track_helpers :as tr)
+  (import android_cases.common)
+  (export count-leaf-defs run-wrapper-checks run-targets audit-a64 run-host-checks)
+
+  ;; Count `(def am_and_s_` leaf definitions in the module source text.
+  (def count-leaf-defs ((text str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find text "(def am_and_s_" pos)))
+      (if (< i 0) acc (count-leaf-defs text (+ i 1) (+ acc 1)))))
+
+  ;; Audit `readelf -sW` lines: 0 named UND symbols and every am_and_s_* symbol GLOBAL + HIDDEN; returns leaf count or -1.
+  (def- audit-sym-lines ((ls (list str)) (acc i64)) -> i64
+    (if (null ls)
+      acc
+      (let* ((ln (car ls))
+             (toks (s/split-ws ln))
+             (nm (if (>= (len toks) 8) (at toks 7) "")))
+        (cond
+          ((and (s/contains ln " UND ") (not (equal nm ""))) -1)
+          ((s/starts-with nm "am_and_s_")
+           (if (and (s/contains ln " GLOBAL ") (s/contains ln " HIDDEN ")) (audit-sym-lines (cdr ls) (+ acc 1)) -1))
+          (t (audit-sym-lines (cdr ls) acc))))))
+
+  ;; Compile every `(tgt extra)` spec with --verify-ir and audit its symbol table; returns -1 on failure, else 0.
+  (def run-targets ((alien str) (src str) (wd str) (re str) (want i64) (xs (list (vec any)))) -> i64 (!io !fs-ro !exec)
+    (if (null xs)
+      0
+      (let* ((sp (car xs))
+             (tgt (at sp 0))
+             (obj (sh/path-join wd (cat "am_android_leaf_s_" tgt ".o")))
+             (rc (sh/exec-cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
+                                      (append (at sp 1) (list "--file" src "--out-obj" obj))) ""))
+             (rs (if (= (at rc 0) 0) (sh/exec-cmd (list re "-sW" obj) "") (list 1 "" (at rc 2))))
+             (n (if (= (at rs 0) 0) (audit-sym-lines (s/split-lines (at rs 1)) 0) -1)))
+        (if (= n want)
+          (progn
+            (log-ok (cat "target " tgt " (" (str (len (read-file obj))) " B, 0 UND, " (str n) " hidden)"))
+            (run-targets alien src wd re want (cdr xs)))
+          (log-fail (cat "test_android_leaf_s target " tgt ": leaves=" (str n) " want=" (str want) "\n"
+                         (at rc 2) (at rs 2)))))))
+
+  ;; Collapse runs of whitespace to single spaces and drop the hidden-visibility macro.
+  (def- norm-proto ((p str)) -> str
+    (s/join-nonempty (s/split-ws (s/replace-all p "AM_AND_LEAF_HIDDEN " "")) " "))
+
+  ;; Collect hidden prototypes from the generated host wrapper or the private bridge header.
+  (def- header-protos ((ls (list str)) (cur str) (acc (list str))) -> (list str)
+    (if (null ls)
+      (reverse acc)
+      (let* ((ln (car ls))
+             (in (or (not (equal cur "")) (s/starts-with ln "AM_AND_LEAF_HIDDEN int64_t")))
+             (nxt (if in (cat cur " " ln) "")))
+        (cond
+          ((not in) (header-protos (cdr ls) "" acc))
+          ((s/ends-with (s/trim ln) ";") (header-protos (cdr ls) "" (cons (norm-proto nxt) acc)))
+          (t (header-protos (cdr ls) nxt acc))))))
+
+  ;; Substring needle audits for forbidden and strictly ordered occurrences.
+  (def- has-all? ((hay str) (xs (list str))) -> bool (null (missing-needles hay xs)))
+  (def- first-present ((hay str) (xs (list str))) -> str
+    (cond ((null xs) "") ((s/contains hay (car xs)) (car xs)) (t (first-present hay (cdr xs)))))
+  (def- has-none? ((hay str) (xs (list str))) -> bool (equal (first-present hay xs) ""))
+  (def- in-order? ((hay str) (xs (list str)) (pos i64)) -> bool
+    (if (null xs) t (let ((i (string-find hay (car xs) 0))) (and (> i pos) (in-order? hay (cdr xs) i)))))
+
+  ;; 0 iff every wrapper prototype appears verbatim (whitespace-normalized) in the --emit-header output.
+  (def- check-header-parity ((priv str) (emitted str)) -> i64 (!io !fs-ro)
+    (let* ((text (s/replace-all (read-file priv) "AM_JNI_LEAF_HIDDEN " "AM_AND_LEAF_HIDDEN "))
+           (ps (header-protos (s/split-lines text) "" nil))
+           (em (norm-proto (s/replace-all (read-file emitted) "\n" " ")))
+           (missing (missing-needles em ps)))
+      (cond
+        ((< (len ps) 3) (log-fail "test_android_leaf_s: wrapper C has < 3 prototypes"))
+        ((null missing) (log-ok* (cat "--emit-header parity: " (str (len ps)) " protos")))
+        (t (log-fail (cat "test_android_leaf_s header drift: " (car missing)))))))
+
+  ;; Generated C text of the function starting at sig, up to its closing "\n}\n" ("" when absent).
+  (def- c-fn-body ((src str) (sig str)) -> str
+    (let ((i (string-find src sig 0)))
+      (if (< i 0) "" (let ((j (string-find src "\n}\n" i))) (if (< j 0) "" (sub src i j))))))
+
+  ;; Index of the first pin or region read in generated function text body (-1 if none).
+  (def- first-pin ((body str)) -> i64
+    (let* ((p (string-find body "leaf_pin(" 0))
+           (r (string-find body "leaf_run(env, op," 0))
+           (g (string-find body "leaf_stage(env, op," 0))
+           (pr (if (or (< p 0) (and (>= r 0) (< r p))) r p)))
+      (if (or (< pr 0) (and (>= g 0) (< g pr))) g pr)))
+
+  ;; op 8 (AMBP header gate) must be a column 4 op sized by the leaf's am_and_s_plan alone: the generated C carries no
+  ;; op 8 branch or AMBP header / tape size, and leaf_stage runs a header-only op on its GetByteArrayRegion header copy
+  ;; (never pinning the packet); aliased arrays must reject before any pin; returns 0 ok, -1 on failure.
+  (def- check-op8-region ((jc str)) -> i64 (!io !fs-ro)
+    (let* ((c (read-file jc))
+           (stage (c-fn-body c "static int64_t leaf_stage("))
+           (call (c-fn-body c "AM_LEAF_FN(jlong, nativeLeafCall)("))
+           (al (string-find call "(b && c && (*env)->IsSameObject(env, b, c))" 0)))
+      (gate! (and (s/contains c "{1, 2, 0, 1, 1}, /* 8 ambp header */")
+                  (has-all? stage (list "GetByteArrayRegion(env, (jbyteArray)a, aoff, nh, (jbyte *)hdr);"
+                                        "uint8_t *const in = ext[2] <= nh ? hdr : NULL;"))
+                  (has-none? c (list "op == 8" "leaf_ambp_hdr" "tape["))
+                  (> al 0) (> (first-pin call) al))
+             "(op 8 AMBP header: plan-staged header copy, 0 op branches / pins)"
+             "test_android_leaf_s: op 8 must stage only its header via am_and_s_plan")))
+
+  ;; nativeLeafAmev must check the mode, the 65,535-byte payload cap and the destination size (-need, also for a
+  ;; dst == str alias) before its alias guard and first array transfer and move bytes only via Get/SetByteArrayRegion
+  ;; (0 GetPrimitiveArrayCritical); returns 0 ok, -1 failure.
+  (def- check-amev-region ((jc str)) -> i64 (!io !fs-ro)
+    (let ((body (c-fn-body (read-file jc) "AM_LEAF_FN(jint, nativeLeafAmev)(")))
+      (gate! (and (in-order? body (list "sl > 65535) return -1;" "if (dl < need) return -need;"
+                                        "IsSameObject(env, dst, str)" "GetByteArrayRegion") 0)
+                  (s/contains body "SetByteArrayRegion")
+                  (has-none? body (list "GetPrimitiveArrayCritical" "leaf_pin")))
+             "(AMEV: cap + destination checks before transfer, 0 critical regions)"
+             "test_android_leaf_s: AMEV must bounds-check before Get/SetByteArrayRegion")))
+
+  ;; (calls . unchecked) over JNI array/string region copies in ls; unchecked when next line lacks ExceptionCheck.
+  (def- region-stats ((ls (list str)) (calls i64) (bad i64)) -> (pair i64 i64)
+    (if (null ls) (cons calls bad)
+      (let* ((ln (car ls))
+             (hit (or (s/contains ln "ArrayRegion(env") (s/contains ln "StringRegion(env")))
+             (ok (and (not (null (cdr ls))) (s/contains (car (cdr ls)) "ExceptionCheck(env)"))))
+        (region-stats (cdr ls) (if hit (+ calls 1) calls) (if (and hit (not ok)) (+ bad 1) bad)))))
+
+  ;; First nativeLeaf* entry point of ns lacking an unconditional trailing `return (*env)->ExceptionCheck(env) ? ...`.
+  (def- no-trailing-check ((c str) (ns (list str))) -> str
+    (if (null ns) ""
+      (let* ((ls (s/split-lines (c-fn-body c (cat ", " (car ns) ")("))))
+             (last (if (null ls) "" (s/trim (car (reverse ls))))))
+        (if (s/starts-with last "return (*env)->ExceptionCheck(env) ?") (no-trailing-check c (cdr ns)) (car ns)))))
+
+  ;; First of xs absent from hay before index lim ("" when every one occurs earlier).
+  (def- first-late ((hay str) (xs (list str)) (lim i64)) -> str
+    (cond ((null xs) "")
+          ((let ((i (string-find hay (car xs) 0))) (and (>= i 0) (< i lim))) (first-late hay (cdr xs) lim))
+          (t (car xs))))
+
+  ;; First column 4 staging violation of generated wrapper text c ("" when none): leaf_stage returns the leaf's
+  ;; am_and_s_plan reject before any NewLongArray or staged run, stages on a 20 KiB jlong[] (C11 effective type) or a
+  ;; heap stage held via GetLongArrayElements (never a critical region) and reads a plan input extent inside its header
+  ;; copy from that copy; leaf_staged copies b / c in with leaf_xfer before pinning only a and back only on success;
+  ;; leaf_xfer moves exactly k = extent elements; nativeLeafCall routes column 4 ops through leaf_stage.
+  (def- staging-diag ((c str)) -> str
+    (let* ((body (c-fn-body c "AM_LEAF_FN(jlong, nativeLeafCall)("))
+           (plan (c-fn-body c "static int64_t leaf_stage("))
+           (stg (c-fn-body c "static int64_t leaf_staged("))
+           (xfer (c-fn-body c "static bool leaf_xfer("))
+           (rj (string-find plan "return pl < 0 ? pl : -1;" 0))
+           (cin (string-find stg "!leaf_xfer(env, c, esz[2], sc, ext[1], false) ||" 0))
+           (pa (string-find stg "(!in && !leaf_pin(env, a, aoff, alen, esz[0], &pa)))" 0)))
+      (first-diag!
+        ((or (< rj 0) (< (string-find plan "NewLongArray(" 0) rj) (< (string-find plan "leaf_staged(" 0) rj)
+             (not (s/contains plan "am_and_s_plan(op, hdr, nh, alen, bc, cc,")))
+         "leaf_stage: am_and_s_plan reject not returned before staging")
+        ((or (not (s/contains plan "(*env)->GetLongArrayElements(env, big, NULL)"))
+             (not (has-none? plan (list "leaf_pin(" "Critical("))))
+         "leaf_stage: heap stage not held via GetLongArrayElements")
+        ((or (not (s/contains plan "  jlong small[2560];\n")) (s/contains plan "uint8_t small["))
+         "leaf_stage: stack stage not a 20 KiB jlong[] (C11 effective type)")
+        ((or (not (has-all? plan (list "(ext[2] != alen && (ext[2] < 0 || ext[2] > nh)))\n    return pl < 0 ? pl : -1;"
+                                       "uint8_t *const in = ext[2] <= nh ? hdr : NULL;")))
+             (not (s/contains stg "AmLeafPin pa = {NULL, NULL, in, ext[2]};")))
+         "leaf_stage: plan input extent not read from the header copy")
+        ((or (< cin 0) (< pa cin)
+             (not (has-all? stg (list "!leaf_xfer(env, b, esz[1], stg, ext[0], false) ||"
+                                      "  if (r >= 0 && !(leaf_xfer(env, b, esz[1], stg, ext[0], true) &&")))
+             (not (= (string-find stg "leaf_pin(" 0) (+ pa 9))) (>= (string-find stg "leaf_pin(" (+ pa 10)) 0))
+         "leaf_staged: outputs not staged with bounded region copies (in, then back only on success)")
+        ((or (not (has-all? xfer (list "const jsize k = (jsize)(esz == 1 ? n : n / 8);"
+                                       "SetByteArrayRegion(env, (jbyteArray)arr, 0, k,"
+                                       "GetByteArrayRegion(env, (jbyteArray)arr, 0, k,"
+                                       "SetLongArrayRegion(env, (jlongArray)arr, 0, k,"
+                                       "GetLongArrayRegion(env, (jlongArray)arr, 0, k,")))
+             (s/contains xfer "Critical("))
+         "leaf_xfer: region copy not bounded to the extent")
+        ((not (s/contains body "? leaf_stage(env, op, a, aoff, alen, b, c, esz, (int64_t)bl * eb, (int64_t)cl * ec, s)"))
+         "nativeLeafCall: column 4 ops not routed through leaf_stage"))))
+
+  ;; First JNI hardening violation of generated wrapper text c ("" when none): 8 region copies each followed by an
+  ;; ExceptionCheck, a trailing ExceptionCheck ending every nativeLeaf* entry point, jint-contract results range-checked
+  ;; before any write-back (leaf_res in leaf_run / leaf_staged), column 4 staging (staging-diag), no op-specific
+  ;; branch or hand-written AMBP / AMMQ / AMEF header or sizing rule, all 3 IsSameObject alias pairs rejected before
+  ;; nativeLeafCall's first pin or region read, and the nativeLeafAmev alias guard before its first region read.
+  (def- jni-hardening-diag ((c str)) -> str
+    (let* ((rs (region-stats (s/split-lines c) 0 0))
+           (body (c-fn-body c "AM_LEAF_FN(jlong, nativeLeafCall)("))
+           (run (c-fn-body c "static int64_t leaf_run("))
+           (stg (c-fn-body c "static int64_t leaf_staged("))
+           (amev (c-fn-body c "AM_LEAF_FN(jint, nativeLeafAmev)("))
+           (res (s/contains (c-fn-body c "static int64_t leaf_res(")
+                            "return (leaf_kinds[op][3] && (r < INT32_MIN || r > INT32_MAX)) ? -1 : r;"))
+           (sd (staging-diag c))
+           (rule (first-present c (list "0x50424d41" "0x514d4d41" "0x46454d41" "0x50424D41" "0x514D4D41" "0x46454D41"
+                                        "op == 1" "op == 2" "op == 4" "op == 5" "op == 8" "op == 9" "leaf_extent"
+                                        "leaf_ambp_hdr" "op ==")))
+           (late (first-late body (list "(a && b && (*env)->IsSameObject(env, a, b))"
+                                        "(a && c && (*env)->IsSameObject(env, a, c))"
+                                        "(b && c && (*env)->IsSameObject(env, b, c))")
+                             (first-pin body)))
+           (aa (string-find amev "if (dst && str && (*env)->IsSameObject(env, dst, str)) return -1;" 0))
+           (miss (no-trailing-check c (list "nativeLeafScalar" "nativeLeafAmev" "nativeLeafCall" "nativeLeafUri"))))
+      (first-diag!
+        ((or (not (= (car rs) 8)) (not (= (cdr rs) 0)))
+         (cat "unchecked array/string region copy (" (str (cdr rs)) " of " (str (car rs)) ")"))
+        ((not (equal miss "")) (cat miss ": no trailing ExceptionCheck"))
+        ((or (not res)
+             (not (in-order? run (list "      leaf_res(op, am_and_s_call(op, pa.p, pa.n, pb.p, pb.n, pc.p, pc.n,"
+                                       "leaf_unpin(env, &pc, r >= 0 ? 0 : JNI_ABORT);") -1))
+             (not (in-order? stg (list "  int64_t r = leaf_res(op, am_and_s_call(op, pa.p, pa.n, stg, ext[0], sc, ext[1],"
+                                       "leaf_xfer(env, b, esz[1], stg, ext[0], true)") -1)))
+         "leaf_run / leaf_staged: no jint range check before write-back")
+        ((not (equal sd "")) sd)
+        ((not (equal rule "")) (cat "hand-written AMBP / AMMQ / AMEF header or sizing rule in C: " rule))
+        ((not (equal late "")) "nativeLeafCall: IsSameObject alias check missing or after the first pin")
+        ((or (< aa 0) (< (string-find amev "ArrayRegion(env" 0) aa))
+         "nativeLeafAmev: IsSameObject alias check missing or after the first region read"))))
+
+  ;; Every JNI mutant [label needle replacement diag] must match exactly once in c and be killed by jni-hardening-diag
+  ;; with exactly diag; returns the number of surviving or drifted mutants.
+  (def- jni-mutants ((c str) (ms (list (vec str))) (bad i64)) -> i64 !io
+    (if (null ms) bad
+      (let* ((m (car ms)) (i (string-find c (at m 1) 0))
+             (once (and (>= i 0) (< (string-find c (at m 1) (+ i 1)) 0)))
+             (d (if once (jni-hardening-diag (cat (sub c 0 i) (at m 2) (sub c (+ i (len (at m 1))) (len c)))) "")))
+        (if (and once (equal d (at m 3)))
+          (progn (log-ok (cat "JNI mutant killed: " (at m 0) " (" d ")")) (jni-mutants c (cdr ms) bad))
+          (progn (log-fail (cat "test_android_leaf_s JNI mutant survived: " (at m 0) " -> '" d "'"))
+                 (jni-mutants c (cdr ms) (+ bad 1)))))))
+
+  ;; JNI hardening gate over the generated wrappers jc plus 16 exact-diagnostic mutants; returns 0 ok, -1 failure.
+  (def- check-jni-hardening ((jc str)) -> i64 (!io !fs-ro)
+    (let* ((c (read-file jc)) (d (jni-hardening-diag c)))
+      (if (not (equal d ""))
+        (log-fail (cat "test_android_leaf_s JNI hardening: " d))
+        (progn
+          (log-ok* (cat "JNI hardening: 8/8 region copies exception-checked, 4/4 trailing ExceptionCheck, jint range"
+                        " before write-back, column 4 outputs staged by bounded region copies after the leaf's"
+                        " am_and_s_plan rejects (0 op branches / header / sizing rules), 3 IsSameObject alias pairs"
+                        " before the first pin + nativeLeafAmev alias guard before its first region read"))
+          (if (= (jni-mutants c (append (alh/jni-base-mutants) (alh/jni-staging-mutants)) 0) 0) 0 -1)))))
+
+  ;; Compile the generated JNI wrapper C with -Wall -Wextra -Werror against real jni.h (when a JDK is found) and the
+  ;; off-NDK shim; returns 0 ok, 1 when no C compiler is available, -1 on failure.
+  (def- check-wrapper-compiles ((root str) (wd str) (jc str)) -> i64 (!io !exec !fs-ro)
+    (let* ((cc (or (alh/find-tool "clang") (alh/find-tool "gcc")))
+           (jh (alh/java-home))
+           (base (list "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-c"
+                       (cat "-I" root "/ext/touch/android") (cat "-I" (sh/path-join root "ext/touch/core"))))
+           (shim (if (null cc) nil
+                   (sh/exec-cmd (append (cons cc base) (list "-DALIEN_TOUCH_ANDROID_SHIM" jc "-o"
+                                                             (sh/path-join wd "jni_shim.o"))) "")))
+           (real (if (or (null cc) (equal jh "")) nil
+                   (sh/exec-cmd (append (cons cc base)
+                                        (list (cat "-I" jh "/include") (cat "-I" jh "/include/linux") jc "-o"
+                                              (sh/path-join wd "jni_real.o"))) ""))))
+      (cond
+        ((null cc) (log-skip "(wrapper compile): no C compiler found"))
+        ((not (= (at shim 0) 0)) (log-fail (cat "wrapper shim compile:\n" (at shim 2))))
+        ((null real) (log-skip "(wrapper jni.h compile): no JDK jni.h found"))
+        ((not (= (at real 0) 0)) (log-fail (cat "wrapper jni.h compile:\n" (at real 2))))
+        (t (log-ok* "generated JNI wrappers: jni.h + off-NDK shim, -Werror")))))
+
+  ;; Audit the emitted header and wrapper text before compiling the wrapper with both JNI headers.
+  (def run-wrapper-checks ((root str) (wd str) (jc str) (hdr str)) -> i64 (!io !exec !fs-ro)
+    (if (= (chain-zero! (check-header-parity jc hdr) (check-op8-region jc)
+                         (check-amev-region jc) (check-jni-hardening jc)) 0)
+      (check-wrapper-compiles root wd jc) -1))
+
+  ;; Plain `objdump` when its BFD build lists an aarch64 target, else nil.
+  (def- find-gnu-a64-objdump () -> (? str) !exec
+    (let ((od (alh/find-tool "objdump")))
+      (if (null od) nil
+        (let ((ir (sh/exec-cmd (list od "--info") "")))
+          (if (and (= (at ir 0) 0) (s/contains (at ir 1) "aarch64")) od nil)))))
+
+  ;; Audit AArch64 disassembly for 0 x18/x28 register tokens; returns 0 ok, 1 skip, -1 fail.
+  (def audit-a64 ((wd str)) -> i64 (!io !exec)
+    (let ((od (or (alh/find-tool "llvm-objdump") (alh/find-tool "aarch64-linux-gnu-objdump") (find-gnu-a64-objdump))))
+      (if (null od) (log-skip "(AArch64 disasm): no AArch64-capable objdump found")
+        (let* ((r (sh/exec-cmd (list od "-d" (sh/path-join wd "am_android_leaf_s_aarch64-linux.o")) ""))
+               (txt (at r 1)))
+          (gate! (and (= (at r 0) 0) (has-none? txt (list " x18" ",x18" " w18" " x28" ",x28" " w28")))
+                 "(AArch64 disasm: 0 x18/x28)"
+                 "test_android_leaf_s: AArch64 disassembly touches x18/x28")))))
+
+  ;; Unit C source part 1: harness macros, scalar geometry/prop/gesture math, strict UTF-8 and AMEV layout.
+  (def-text! unit-c-part1
+    "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>"
+    "#include \"am_android_leaf_s.h\""
+    (:join "#define CHK(c, k) do { if (!(c)) { fprintf(stderr, \"UNIT FAIL "
+           "%d line %d\\n\", (k), __LINE__); return (k); } } while (0)")
+    (:join "static int64_t S(int64_t op, int64_t a, int64_t b, int64_t c, "
+           "int64_t d) { return am_and_s_scalar(op, a, b, c, d, 0, 0, 0); }")
+    "/* am_and_s_call with input bytes a[0, an) of a region of alen elements (header-only ops see a prefix). */"
+    "static int64_t CA(int op, const void *a, int64_t an, int64_t alen, void *b, int64_t bn, void *c, int64_t cn,"
+    "                  int64_t s0, int64_t s1, int64_t s2, int64_t s3) {"
+    "  return am_and_s_call(op, (const uint8_t *)a, an, (uint8_t *)b, bn, (uint8_t *)c, cn, alen, s0, s1, s2, s3, 0,"
+    "                       0);\n}"
+    "static int64_t C(int op, const void *a, int64_t an, void *b, int64_t bn, void *c, int64_t cn,"
+    "                 int64_t s0, int64_t s1, int64_t s2, int64_t s3) {"
+    "  return CA(op, a, an, an, b, bn, c, cn, s0, s1, s2, s3);\n}"
+    "static void w16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }"
+    "static void w32(uint8_t *p, uint32_t v) { w16(p, v & 0xFFFF); w16(p + 2, v >> 16); }"
+    "static void w64(uint8_t *p, uint64_t v) { w32(p, (uint32_t)v); w32(p + 4, (uint32_t)(v >> 32)); }"
+    (:join "static uint32_t r32(const uint8_t *p) { return (uint32_t)p[0] | "
+           "((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }")
+    "static int test_scalar(void) {"
+    (:chk-fn "S" "" ""
+      (1 (0 3 16 0 0 1) (0 3 15 0 0 0) (0 22 7 0 0 1) (0 22 8 0 0 0))
+      (2 (0 22 -1 0 0 0) (0 26 -5760 0 0 1) (0 99 0 0 0 0) (0 1 -1 0 0 1))
+      (3 (1 3 0 0 0 224) (1 23 0 0 0 256) (1 50 0 0 0 0))
+      (4 (2 "INT64_MAX" 1 0 0 "INT64_MAX") (2 "INT64_MIN" -1 0 0 "INT64_MIN"))
+      (5 (3 "INT64_MIN" 1 0 0 "INT64_MIN") (3 5 7 0 0 -2))
+      (6 (4 16 0 0 0 33554432) (4 0 0 0 0 0) (5 16 16 0 0 256))
+      (7 (5 128 65536 0 0 64) (5 16 0 0 0 0))
+      (8 (6 50000000 1000 100000000 128 45806196) (6 0 1000 5000 128 0)))
+    "  CHK(am_and_s_scalar(7, 0, 1000, 500, 0, 8388608, 0, 1000) == 1, 9);"
+    "  CHK(am_and_s_scalar(7, 600, 1000, 500, 0, 8388608, 0, 1000) == 0, 10);"
+    (:chk-fn "S" "" ""
+      (11 (8 160 0 0 5 "(480 | ((int64_t)200 << 32))") (8 160 200 2 5 "(200 | ((int64_t)400 << 32))"))
+      (12 (9 -1000 10 0 0 1) (9 1000 10 0 0 2) (9 10 -1000 0 0 3) (9 0 0 0 0 4))
+      (13 (10 1000 0 2 100 1) (10 1000 0 1 100 0) (10 700 0 2 100 0))
+      (14 (10 1000 600 2 100 0) (11 1024 0 0 0 1) (11 1023 0 0 0 0))
+      (15 (12 2 0 12 0 1) (12 1 0 12 0 0) (12 0 1 17 0 1) (12 0 1 18 0 0))
+      (16 (12 1 2 107 0 1) (12 1 2 108 0 0) (12 2 1 32 0 1) (12 3 0 0 0 0))
+      (16 (12 0 2 100 0 1) (12 0 3 100 0 0) (12 0 -1 100 0 0))
+      (18 (13 100 32 0 0 800) (13 800 32 1 0 100) (13 -7 32 0 0 -56))
+      (18 (13 1 48 0 0 5) (13 -1 48 0 0 -5) (13 24 128 1 0 12))
+      (18 (13 100 15 0 0 "((INT64_C(1) << 40) | 1)") (13 500000000 16 0 0 "((INT64_C(1) << 40) | 3)"))
+      (18 (13 "INT64_MAX / 128" 16 0 0 "((INT64_C(1) << 40) | 2)"))
+      (18 (13 536870912 16 1 0 "((INT64_C(1) << 40) | 2)") (13 536870911 128 1 0 268435456)))
+    (:chk-fn "am_and_s_scalar" "14, " ""
+      (19 (0 900 1080 1280 1080 1280 0 380))
+      (19 (40 900 1040 1280 1080 1280 0 0))
+      (19 (-1 900 1080 1280 1080 1280 0 -2))
+      (19 (0 0 0 380 1080 1280 1 380) (0 5 0 380 1080 1280 1 0))
+      (19 (0 0 0 1281 1080 1280 1 -3) (0 0 0 0 0 1280 1 -1)))
+    "  CHK(S(99, 0, 0, 0, 0) == 0, 17);\n  return 0;\n}\nstatic int test_utf8_amev(void) {"
+    (:chk-fn "C" "0, " ", NULL, 0, NULL, 0, 0, 0, 0, 0"
+      (20 ("\"\\xF0\\x9F\\x91\\xBD\"" 4 1) ("\"\\xC0\\x80\"" 2 0))
+      (21 ("\"\\xED\\xA0\\x80\"" 3 0) ("\"\\xF4\\x90\\x80\\x80\"" 4 0))
+      (22 ("\"\\xE2\\x82\"" 2 0) ("\"abc\"" 3 1))
+      (23 ("NULL" 0 1) (:raw "C(99, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1")))
+    "  int64_t f[13] = {9, 8, 0x10001, 2, 77, 66, 1234, -5, -1, 2, 3, 4, 55}; uint8_t d[128];"
+    "  CHK(am_and_s_amev(d, 80, (const uint8_t *)\"hi\", 2, (const uint8_t *)f, sizeof(f), 1) == 66, 24);"
+    (:join "  CHK(memcmp(d, \"AMEV\", 4) == 0 && d[4] == 1 && d[6] == 1 "
+           "&& d[7] == 0 && r32(d + 8) == 9 && r32(d + 16) == 1, 25);")
+    "  CHK(d[20] == 2 && d[22] == 2 && r32(d + 24) == 77 && r32(d + 28) == 66 && r32(d + 32) == 1234, 26);"
+    (:join "  CHK(r32(d + 36) == 0xFFFFFFFBu && r32(d + 40) == 0xFFFFFFFFu "
+           "&& r32(d + 44) == 0xFFFFFFFFu && r32(d + 60) == 55, 27);")
+    "  CHK(d[64] == 'h' && d[65] == 'i', 28);"
+    "  CHK(am_and_s_amev(d, 60, (const uint8_t *)\"hi\", 2, (const uint8_t *)f, sizeof(f), 1) == -66, 29);"
+    "  uint8_t *big = (uint8_t *)calloc(1, 65536); CHK(big != NULL, 30);"
+    "  CHK(am_and_s_amev(d, 128, big, 65536, (const uint8_t *)f, sizeof(f), 1) == -1, 31); free(big);"
+    "  int64_t g[13] = {3, 4, 0, 999, 32, 100, 200, 10, 20, 30, 40, 50, 6};"
+    "  CHK(am_and_s_amev(d, 128, NULL, 0, (const uint8_t *)g, sizeof(g), 2) == 108, 32);"
+    (:join "  CHK(r32(d + 16) == 2 && d[20] == 1 && r32(d + 36) == 32 && r32(d "
+           "+ 44) == 100 && r32(d + 56) == 20 && r32(d + 60) == 6, 33);")
+    (:join "  CHK(d[64] == 13 && r32(d + 80) == 0 && r32(d + 88) == 30 && "
+           "r32(d + 92) == 40 && r32(d + 96) == 50 && r32(d + 104) == 6, 34);")
+    (:chk-fn "am_and_s_amev" "d, " ""
+      (35 (19 "NULL" 0 "(const uint8_t *)g" "sizeof(g)" 0 -20) (20 "NULL" 0 "(const uint8_t *)g" "sizeof(g)" 0 20))
+      (36 (128 "NULL" 0 "(const uint8_t *)g" 96 0 -1) (128 "NULL" 0 "(const uint8_t *)g" "sizeof(g)" 3 -1)))
+    "  return 0;\n}")
+
+  ;; Unit C source part 2: AMEF scan, AMBP header/op tape, gesture classifier and AMMQ pre-pass.
+  (def-text! unit-c-part2
+    "static int test_amef_ambp(void) {"
+    "  uint8_t p[40]; memset(p, 0, sizeof(p)); memcpy(p, \"AMEF\", 4); w16(p + 4, 1); w32(p + 8, 7); w32(p + 12, 2);"
+    (:join "  w32(p + 16, 5); p[20] = 2; w16(p + 22, 3); memcpy(p + "
+           "24, \"abc\", 3); w32(p + 27, 6); p[31] = 4; int64_t o[5];")
+    "  CHK(C(1, p, 35, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == 2 && o[0] == 7 && o[1] == 5 && o[3] == 6, 40);"
+    "  CHK(o[2] == (2 | (24 << 8) | ((int64_t)3 << 40)) && o[4] == (4 | (35 << 8)), 41);"
+    (:chk-fn "C" "1, p, " ", o, sizeof(o), NULL, 0, 0, 0, 0, 0"
+      (42 (36 -9) (:raw "C(1, p, 35, o, 24, NULL, 0, 0, 0, 0, 0) == -5")))
+    "  p[21] = 1; CHK(C(1, p, 35, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == -7, 43); p[21] = 0;"
+    (:join "  p[24] = 0xC0; p[25] = 0x80; CHK(C(1, p, 35, o, sizeof(o), "
+           "NULL, 0, 0, 0, 0, 0) == -8, 44); p[24] = 'a'; p[25] = 'b';")
+    "  w32(p + 12, 300); CHK(C(1, p, 35, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == -4, 45); w32(p + 12, 2);"
+    (:join "  p[0] = 'X'; CHK(C(1, p, 35, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == "
+           "-2 && C(1, p, 15, o, sizeof(o), NULL, 0, 0, 0, 0, 0) == -1, 46);")
+    (:join "  uint8_t b[160]; memset(b, 0, sizeof(b)); memcpy(b, \"AMBP\", 4); w16(b "
+           "+ 4, 1); w16(b + 6, 1); w32(b + 8, 1); w32(b + 12, 1); w32(b + 16, 4);")
+    "  uint8_t *q = b + 20; q[0] = 1; w32(q + 1, 1); q[5] = 1; q += 6; q[0] = 2; w32(q + 1, 1); q += 5;"
+    (:join "  q[0] = 12; w32(q + 1, 1); w32(q + 13, 100); w32(q + 17, 200); q += "
+           "21; q[0] = 8; w32(q + 1, 1); w16(q + 5, 3); w32(q + 7, 224); q += 11;")
+    "  int64_t t[64]; int64_t n = (int64_t)(q - b);"
+    "  CHK(n == 63 && C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == 4, 47);"
+    "/* H8: op 8 over input bytes b[0, an) of an n8-byte packet into tape tb of tn bytes at display scale sc. */"
+    "#define H8(an, n8, tb, tn, sc) CA(8, b, an, n8, tb, tn, NULL, 0, sc, 0, 0, 0)"
+    (:chk-fn "H8" "" ""
+      (47 (n n t 32 16 4) (:raw "t[3] == 4") (n n t 24 16 -9))
+      (47 (n n t 32 15 -1) (n n "NULL" 0 16 -9)))
+    "  /* op 8 sees only the 20-byte header (JNI stages its plan input extent) and checks the exact length alen. */"
+    (:chk-fn "H8" "" ""
+      (47 (20 n t 32 16 4) (20 28 t 32 16 4))
+      (47 (20 27 t 32 16 -6) (20 19 t 32 16 -2))
+      (47 (21 20 t 32 16 -2) (19 n t 32 16 -2))
+      (47 (20 4194305 t 32 16 -2) (n 0 t 32 16 -2)))
+    "#undef H8"
+    (:join "  CHK(t[0] == 1 && t[1] == 1 && t[2] == 1 && t[3] == 4 && t[4] == (1 | "
+           "(1 << 8) | ((int64_t)1 << 32)) && t[5] == (2 | ((int64_t)1 << 32)), 48);")
+    (:join "  CHK(t[6] == (12 | ((int64_t)1 << 32)) && t[7] == 0 && t[8] == (100 | ((int64_t)200 "
+           "<< 32)) && t[9] == (8 | (3 << 8) | ((int64_t)1 << 32)) && t[10] == 224, 49);")
+    (:join "  CHK(C(2, b, n + 1, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -(25 | "
+           "(4 << 8)) && C(2, b, n, t, 40, NULL, 0, 0, 16, 0, 0) == -26, 50);")
+    (:chk-fn "C" "2, b, n, t, sizeof(t), NULL, 0, 0, " ""
+      (51 (15 0 0 -1) (16 1 0 -7)))
+    "  w32(q - 4, 5); CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -(16 | (3 << 8)), 52); w32(q - 4, 224);"
+    (:join "  w16(b + 6, 0); CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) "
+           "== -8 && C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 1, 5) == -8, 53);")
+    "  w32(b + 12, 2); CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 1, 1) == 4, 54); w16(b + 6, 1); w32(b + 12, 1);"
+    "  b[20] = 0x20; CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -11, 55); b[20] = 1; b[25] = 12;"
+    "  CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -12, 56); b[25] = 1;"
+    (:join "  memset(b + 20, 0, 140); w32(b + 16, 2); q = b + 20; q[0] = 1; w32(q "
+           "+ 1, 2); q[5] = 9; q += 6; q[0] = 13; w32(q + 1, 2); w32(q + 5, 7);")
+    (:join "  w32(q + 9, 100); w32(q + 17, 10); w32(q + 21, 64); w64(q + 25, "
+           "6400); w32(q + 49, 3); w32(q + 53, 4); q += 57; n = (int64_t)(q - b);")
+    (:join "  CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == 2 && t[5] == "
+           "(13 | ((int64_t)2 << 32)) && t[6] == (7 | ((int64_t)100 << 32)), 57);")
+    (:join "  CHK(t[7] == ((int64_t)10 << 32) && t[8] == 64 && t[9] == "
+           "6400 && t[12] == (3 | ((int64_t)4 << 32)) && t[13] == 0, 58);")
+    "  w64(b + 20 + 6 + 25, 6401); CHK(C(2, b, n, t, sizeof(t), NULL, 0, 0, 16, 0, 0) == -(22 | (1 << 8)), 59);"
+    "  return 0;\n}"
+    "static int test_gesture_ammq(void) {"
+    "  int64_t s[8] = {0, 0, 1000, 1, 2000, 0, 1100, 1 | ((int64_t)1 << 32)}, o[6];"
+    (:chk-fn "C" "3, " ""
+      (60 (s "sizeof(s)" o "sizeof(o)" "NULL" 0 0 9 0 0 1) (:raw "o[0] == 1") (:raw "o[1] == 9") (:raw "o[2] == 2")
+        (:raw "o[3] == 2000") (:raw "o[5] == 100"))
+      (61 (s "sizeof(s)" o "sizeof(o)" "NULL" 0 0 9 0 2 3) (:raw "o[0] == 3") (:raw "o[5] == 0")))
+    "  int64_t lp[8] = {0, 0, 0, 1, 10, 10, 600, 1 | ((int64_t)1 << 32)};"
+    "  CHK(C(3, lp, sizeof(lp), o, sizeof(o), NULL, 0, 5, 0, 0, 0) == 0 && o[1] == 5 && o[5] == 600, 62);"
+    "  int64_t rf[8] = {0, 0, 0, 1, 0, 2000, 300, 1 | ((int64_t)1 << 32)};"
+    "  CHK(C(3, rf, sizeof(rf), o, sizeof(o), NULL, 0, 0, 0, 3, 0) == 2 && o[1] == 3 && o[3] == 2000, 63);"
+    "  CHK(am_and_s_call(3, (const uint8_t *)rf, sizeof(rf), (uint8_t *)o, sizeof(o), NULL, 0, 8, 0, 0, 3, 0, 0,"
+    "                    1) == 3, 64);"
+    "  rf[7] |= (int64_t)1 << 33; CHK(C(3, rf, sizeof(rf), o, sizeof(o), NULL, 0, 0, 0, 3, 0) == 3, 65);"
+    (:join "  rf[7] = 2 | ((int64_t)1 << 32); CHK(C(3, rf, sizeof(rf), o, sizeof(o), NULL, 0, "
+           "0, 0, 3, 0) == 3 && C(3, rf, sizeof(rf), o, 40, NULL, 0, 0, 0, 3, 0) == -1, 66);")
+    (:join "  uint8_t m[46]; memset(m, 0, sizeof(m)); memcpy(m, \"AMMQ\", 4); "
+           "w16(m + 4, 1); w16(m + 6, 2); w64(m + 8, 0x1122334455667788ull);")
+    (:join "  w32(m + 16, 5); w32(m + 20, 1); w32(m + 24, 9); w16(m + 28, "
+           "1); w16(m + 30, 400); w32(m + 32, 224); w32(m + 36, 1000);")
+    "  w16(m + 40, 3); w16(m + 42, 2); m[44] = 'h'; m[45] = 'i'; uint8_t r[40]; int64_t rec[3];"
+    "  CHK(C(4, m, 46, r, sizeof(r), rec, sizeof(rec), 0x1122334455667788ll, 2, 5, 5) == 1, 67);"
+    (:join "  CHK(r32(r) == 0x524D4D41u && r[6] == 2 && r32(r + 8) == 0x55667788u "
+           "&& r32(r + 16) == 5 && r32(r + 20) == 1 && r32(r + 24) == 9, 68);")
+    (:join "  CHK(rec[0] == (9 | ((int64_t)44 << 32)) && rec[1] == (1 | (400 << 16) | ((int64_t)3 "
+           "<< 32) | ((int64_t)2 << 48)) && rec[2] == (224 | ((int64_t)1000 << 32)), 69);")
+    (:chk-fn "C" "4, m, " ""
+      (70 (46 r "sizeof(r)" rec "sizeof(rec)" "0x1122334455667788ll" 2 6 5 -5)
+        (46 r "sizeof(r)" rec "sizeof(rec)" "0x1122334455667788ll" 2 5 6 -5))
+      (71 (46 r "sizeof(r)" rec "sizeof(rec)" 1 2 5 5 -4)
+        (45 r "sizeof(r)" rec "sizeof(rec)" "0x1122334455667788ll" 2 5 5 -9))
+      (72 (46 r 30 rec "sizeof(rec)" "0x1122334455667788ll" 2 5 5 -6)
+        (46 r "sizeof(r)" rec 16 "0x1122334455667788ll" 2 5 5 -7)))
+    "  return 0;\n}")
+
+  ;; Unit C source part 4: image LRU ledger op vectors (reserve/evict/commit/pin/LRU) and waiting-queue order.
+  (def-text! unit-c-part4
+    "static uint64_t nx(void);\nstatic int64_t LG[1640];"
+    "static int64_t I(int64_t op, int64_t s, int64_t a, int64_t b, int64_t c) {"
+    "  return am_and_s_call(9, NULL, 0, (uint8_t *)LG, sizeof(LG), NULL, 0, 0, op, s, a, b, c, 0);\n}"
+    "static int64_t A(int64_t gen) { return I(0, 0, gen, 0, 0) - 1; }"
+    "static int64_t R(int64_t s, int64_t f) { return LG[210 + 11 * s + f]; }"
+    "/* 1 iff the role counts, byte budgets, job count, the gen-ordered duplicate-free queue and the doubly"
+    " * linked LRU list (exactly the CACHED slots, consistent head / tail / prev / next, strictly increasing"
+    " * access) all agree. */\nstatic int img_inv(void) {"
+    "  int64_t c = 0, f = 0, w = 0, px = 0, enc = 0, k = 0, p = 0, acc = 0;\n  char seen[130] = {0};"
+    "  for (int64_t s = 0; s < 130; ++s) {\n    int64_t r = R(s, 0);"
+    "    if (!(r & 1) && (R(s, 9) || R(s, 10))) return 0;\n    if (r & 1) { c++; px += R(s, 1); }"
+    "    if (r & 2) { f++; px += R(s, 5); enc += R(s, 6); }\n    if (r & 8) w++;\n  }"
+    "  if (c != LG[7] || f != LG[8] || w != LG[9] || c + f > 64 || w > 64 || LG[5] != f || LG[0] != px) return 0;"
+    "  if (LG[1] != enc || LG[0] > 16777216 || LG[1] > 8388608 || LG[5] > 2) return 0;"
+    "  for (int64_t i = 0; i < w; ++i) {\n    int64_t q = LG[16 + i];"
+    "    if (q < 0 || q >= 130 || !(R(q, 0) & 8) || (i > 0 && R(LG[15 + i], 8) > R(q, 8)) || seen[q]++) return 0;"
+    "  }\n  for (int64_t s = LG[11]; s; s = R(s - 1, 10), ++k) {"
+    "    if (s < 1 || s > 130 || k >= c || !(R(s - 1, 0) & 1) || R(s - 1, 9) != p || R(s - 1, 3) <= acc) return 0;"
+    "    p = s;\n    acc = R(s - 1, 3);\n  }\n  return k == c && LG[12] == p && acc <= LG[2];\n}"
+    "/* 1 iff the report list names each slot at most once. */\nstatic int rep_uniq(void) {\n  char seen[130] = {0};"
+    "  for (int64_t i = 0; i < LG[10]; ++i) if (LG[80 + i] < 0 || LG[80 + i] >= 130 || seen[LG[80 + i]]++) return 0;"
+    "  return 1;\n}"
+    "/* O(n) eviction walks the LRU list from the head skipping pinned entries; snapshot walks head to tail. */"
+    "static int test_img_lru(void) {\n  int64_t s[5];\n  memset(LG, 0, sizeof(LG));\n  for (int i = 0; i < 4; ++i) {"
+    "    s[i] = A(1);\n    CHK(I(1, s[i], 4 << 20, 0, i) == 1 && I(2, s[i], 1, 0, 0) == 1, 210);\n  }"
+    "  CHK(LG[0] == 16 << 20 && I(3, s[0], 0, 0, 0) == 1 && I(4, s[1], 1, 0, 0) == 1 && img_inv(), 211);"
+    "  CHK(LG[11] == s[2] + 1 && LG[12] == s[1] + 1 && R(s[1], 10) == 0 && R(s[0], 10) == s[1] + 1, 212);"
+    "  s[4] = A(1);"
+    (:chk-fn "I" "" ""
+      (213 (1 "s[4]" "8 << 20" 0 9 1) (:raw "LG[10] == 2") (:raw "LG[80] == s[2]") (:raw "LG[81] == s[3]")
+        (:raw "img_inv()"))
+      (214 (11 0 0 0 0 2) (:raw "LG[80] == s[0]") (:raw "LG[81] == s[1]") (:raw "rep_uniq()"))
+      (215 (2 "s[4]" 1 0 0 1) (11 0 0 0 0 3) (:raw "LG[82] == s[4]") (:raw "img_inv()"))
+      (216 (4 "s[1]" 0 0 0 1) (6 "s[1]" 0 0 0 1) (:raw "LG[11] == s[0] + 1") :br (:raw "R(s[4], 9) == s[0] + 1"))
+      (217 (10 0 0 0 0 2) (:raw "LG[11] == 0") (:raw "LG[12] == 0") (:raw "img_inv()") (:raw "rep_uniq()")))
+    "  /* A WAITING bit with no queue entry fails UNWAIT without touching the queue or its count. */"
+    "  memset(LG, 0, sizeof(LG));\n  s[0] = A(1);"
+    "  CHK(I(7, s[0], 1, 0, 0) == 1 && (s[1] = A(1)) == 1 && I(7, s[1], 2, 0, 0) == 1 && (s[2] = A(1)) == 2, 218);"
+    "  LG[210 + 11 * s[2]] = 8;"
+    "  CHK(I(8, s[2], 0, 0, 0) == 0 && LG[9] == 2 && LG[16] == s[0] && LG[17] == s[1] && R(s[2], 0) == 8, 219);"
+    "  return 0;\n}\nstatic int test_img_basics(void) {\n  memset(LG, 0, sizeof(LG));\n  int64_t k1 = A(1), k2, k3;"
+    "  CHK(k1 == 0 && I(1, k1, 1 << 20, 4 << 20, 1) == 1 && I(1, k1, 1 << 20, 0, 2) == 0, 130);"
+    "  k2 = A(1); CHK(k2 == 1 && I(1, k2, 1 << 20, 4 << 20, 3) == 1, 131);"
+    "  k3 = A(1); CHK(k3 == 2 && I(1, k3, 1 << 20, 0, 4) == 0 && LG[10] == 1 && LG[80] == 2 && R(k3, 0) == 0, 132);"
+    (:chk-fn "I" "" ""
+      (133 (5 k2 1 0 0 1) (:raw "LG[5] == 2") (:raw "LG[0] == 2 << 20") (5 k2 0 999 0 1) (:raw "R(k2, 7) == 999"))
+      (134 (5 k2 1 0 0 1) (2 k2 1 0 0 0) (:raw "LG[5] == 1") (:raw "LG[10] == 1") (:raw "LG[80] == k2"))
+      (135 (3 k2 0 0 0 0) (5 k2 0 1000 0 0) (:raw "LG[3] == 2") (:raw "LG[4] == 1") (:raw "img_inv()"))
+      (136 (:raw "A(1) == k2") (1 k2 "1 << 20" 512 5 1) (5 k2 1 0 0 1) (5 k2 0 1001 0 1))
+      (137 (2 k2 1 0 0 1) (:raw "R(k2, 0) == 1") (:raw "R(k2, 1) == 1 << 20") (3 k2 0 0 0 1))
+      (138 (6 k2 0 0 0 1) (:raw "LG[10] == 1") (2 k1 1 0 0 1) (4 k1 1 0 0 1) (:raw "R(k1, 2) == 1")))
+    "  for (int i = 0; i < 63; ++i) {\n    int64_t s = A(1);"
+    "    CHK(s >= 0 && I(1, s, 4096, 100, 10 + i) == 1 && I(2, s, 1, 0, 0) == 1, 139);\n  }\n  int64_t k65 = A(1);"
+    (:chk-fn "I" "" ""
+      (140 (:raw "LG[7] == 64") (:raw "k65 == 64") (1 k65 4096 100 99 1) (:raw "LG[10] == 1") (:raw "LG[80] != k1"))
+      (141 (2 k65 1 0 0 1) (:raw "LG[7] == 64") (3 k1 0 0 0 1) (:raw "img_inv()"))
+      (142 (4 k1 0 0 0 1) (4 k1 0 0 0 0) (6 k1 0 0 0 1) (:raw "LG[7] == 63"))
+      (143 (11 0 0 0 0 63) (:raw "LG[10] == 63")))
+    "  for (int i = 1; i < 63; ++i) CHK(R(LG[79 + i], 3) < R(LG[80 + i], 3), 144);"
+    "  /* A cached-only slot re-reserved for a re-decode keeps its pins and replaces its bytes on commit. */"
+    "  int64_t c0 = LG[80];"
+    (:chk-fn "I" "" ""
+      (145 (4 c0 1 0 0 1) (1 c0 8192 0 7 1) (2 c0 1 0 0 1)))
+    "  CHK(R(c0, 0) == 1 && R(c0, 1) == 8192 && R(c0, 2) == 1 && img_inv(), 146);\n  return 0;\n}"
+    "static int test_img_queue(void) {\n  memset(LG, 0, sizeof(LG));\n  int64_t g[6] = {5, 3, 5, 1, 9, 3}, s[6];"
+    "  for (int i = 0; i < 6; ++i) { s[i] = A(i < 3 ? 1 : 2); CHK(s[i] == i && I(7, s[i], g[i], 0, 0) == 1, 150); }"
+    (:join "  CHK(LG[9] == 6 && LG[16] == 3 && LG[17] == 1 && LG[18] "
+           "== 5 && LG[19] == 0 && LG[20] == 2 && LG[21] == 4, 151);")
+    (:chk-fn "I" "" ""
+      (152 (7 "s[1]" 0 0 0 1) (:raw "LG[17] == 1") (:raw "R(s[1], 8) == 3") (:raw "img_inv()"))
+      (153 (8 "s[5]" 0 0 0 1) (:raw "LG[9] == 5") (:raw "LG[18] == 0") (:raw "LG[10] == 1") (8 "s[5]" 0 0 0 0))
+      (154 (1 "s[0]" 4096 0 1 1) (2 "s[0]" 1 0 0 1) (:raw "R(s[0], 0) == 9") (:raw "img_inv()"))
+      (155 (9 0 1 0 0 0) (:raw "LG[9] == 3") (:raw "LG[16] == 1") (:raw "LG[17] == 0") (:raw "LG[18] == 2")
+        (:raw "img_inv()"))
+      (156 (9 0 2 0 0 1) (:raw "LG[7] == 0") (:raw "LG[9] == 0") (:raw "LG[10] == 3") (:raw "rep_uniq()")
+        (:raw "img_inv()")))
+    "  memset(LG, 0, sizeof(LG));\n  for (int i = 0; i < 70; ++i) {\n    int64_t q = A(1);"
+    "    CHK(q >= 0 && I(7, q, 100 - i, 0, 0) == (i < 64), 157);\n  }"
+    "  CHK(LG[9] == 64 && R(LG[16], 8) == 37 && img_inv(), 158);"
+    (:chk-fn "I" "" ""
+      (159 (1 "A(1)" 8192 50 1 1) (10 0 0 0 0 1) (:raw "LG[6] == 1") (:raw "LG[3] == LG[4]") (:raw "LG[9] == 0"))
+      (160 (:raw "LG[10] == 65") (:raw "LG[0] == 0") (:raw "LG[1] == 0") (:raw "LG[5] == 0") (10 0 0 0 0 0)
+        (:raw "img_inv()"))
+      (161 (1 "A(1)" 4096 0 1 0) (7 "A(1)" 1 0 0 0) (:raw "LG[10] == 1")))
+    "  return 0;\n}")
+
+  ;; Unit C source part 5: draw-rect/decode-side/lazy-check/a11y/nav vectors, ledger C-ABI rejects and ledger fuzz.
+  (def-text! unit-c-part5
+    "static int test_img_geom(void) {\n  int64_t o[4], q[3];"
+    "  CHK(C(10, NULL, 0, o, 32, NULL, 0, 1600, 1600, 400, 200) == 0 && o[0] == 0 && o[1] == 400 && o[2] == 1600 &&"
+    "      o[3] == 800, 170);"
+    (:chk-fn "am_and_s_call" "10, NULL, 0, (uint8_t *)o, 32, NULL, 0, 0, " ""
+      (171 (1600 1600 400 200 1 0 0) :br (:raw "o[0] == -800") (:raw "o[2] == 3200") (:raw "o[3] == 1600"))
+      (172 (1000000 1000000 4096 1 1 0 0) :br (:raw "o[0] == -2047500000") (:raw "o[2] == 4096000000")
+        (:raw "o[3] == 1000000"))
+      (173 (1600 800 100 100 2 0 0) (:raw "o[0] == 0") :br (:raw "o[2] == 1600") (:raw "o[3] == 800")))
+    (:join "  CHK(C(10, NULL, 0, o, 32, NULL, 0, 0, 100, 100, 100) == 0 "
+           "&& o[2] == 0 && C(10, NULL, 0, o, 24, NULL, 0, 1, 1, 1, 1)")
+    "      == -1, 174);"
+    "  CHK(S(15, 0, 100, 16, 0) == 0 && S(15, 1600, 800, 32, 0) == 200 && S(15, 32000, 1600, 48, 0) == 1024, 175);"
+    "  CHK(S(15, INT64_MAX, 1, 16, 0) == 1024 && S(15, 1, INT64_MAX, 128, 0) == 1024 &&"
+    "      S(15, 16383, 1, 16, 0) == 1024 &&"
+    "      S(15, 16000, 1, 16, 0) == 1000 && am_and_s_scalar(15, INT64_MAX, 1, 16, 300, 7, 1, 0) == 300, 175);"
+    "  CHK(S(15, 100, 100, 0, 0) == 7 && am_and_s_scalar(15, 1600, 1600, 48, 80, 60, 1, 0) == 80 &&"
+    "      am_and_s_scalar(15, 1600, 1600, 48, 0, -1, 1, 0) == 0, 176);"
+    "  CHK(S(16, 4096, 4096, 0, 0) == 1 && S(16, 4097, 100, 0, 0) == 0 && S(16, 0, 100, 0, 0) == 0, 177);"
+    (:join "  CHK(am_and_s_scalar(17, 10, 64, 16, 0, 6400, 500, 0) == "
+           "0 && am_and_s_scalar(17, 10, 64, 16, 0, 6400, 500, 200)")
+    "      == -2, 178);"
+    (:join "  CHK(am_and_s_scalar(17, 256, 65536, 128, 0, 0, 0, 0) == "
+           "-1 && am_and_s_scalar(17, 8, 64, 16, -1, 64, 64, 0) == 0,")
+    "      178);"
+    (:join "  CHK(S(18, 5, 1, 0, 0) == 129 && S(18, 6, 1, 0, 0) == 128 "
+           "&& S(18, 4, 3, 0, 0) == 147 && S(18, 4, 0, 2, 0) == 160,")
+    "      179);"
+    (:join "  CHK(S(18, 4, 1, 4, 0) == 64 && S(18, 4, 1, 8, 0) == 0 && "
+           "S(18, 4, -1, 0, 0) == 0 && S(18, 4, 7, 0, 0) == 0, 179);")
+    "  int64_t push[9] = {1, 10, 1, 1, 10, 1, 2, 20, 1}, pop[9] = {1, 10, 1, 2, 20, 1, 1, 10, 1};"
+    "  CHK(C(11, push, 72, q, 24, NULL, 0, 1, 5, 2, 0) == 1 && q[0] == 2 && q[1] == 10 && q[2] == 20, 180);"
+    "  CHK(C(11, pop, 72, q, 24, NULL, 0, 2, 5, 0, 1) == 2 && q[0] == 1 && q[1] == 20 && q[2] == 10, 181);"
+    "  CHK(C(11, push + 6, 24, q, 24, NULL, 0, 0, 5, 1, 0) == 1 && q[1] == 5 && q[2] == 20, 182);"
+    "  CHK(C(11, pop + 3, 24, q, 24, NULL, 0, 1, 5, 0, 2) == 2 && q[1] == 20 && q[2] == 5, 183);"
+    (:chk-fn "C" "11, push, 72, q, 24, NULL, 0, " ""
+      (184 (1 5 0 0 0) (:raw "C(11, push, 48, q, 24, NULL, 0, 1, 5, 2, 0) == 0")))
+    "  push[8] = 2; CHK(C(11, push, 72, q, 24, NULL, 0, 1, 5, 2, 0) == 0, 185); push[8] = 1; push[4] = 11;"
+    (:chk-fn "C" "11, push, 72, q, 24, NULL, 0, " ""
+      (186 (1 5 2 0 0) (:raw "C(11, push, 71, q, 24, NULL, 0, 1, 5, 2, 0) == -1"))
+      (187 (:raw "C(11, push, 72, q, 16, NULL, 0, 1, 5, 2, 0) == -1") (4 5 2 0 -1)))
+    "  /* out aliasing the pushed entry: every input word is read before out is written. */"
+    "  int64_t al[9] = {1, 10, 1, 1, 10, 1, 2, 20, 1};"
+    "  CHK(C(11, al, 72, al + 6, 24, NULL, 0, 1, 5, 2, 0) == 1 && al[6] == 2 && al[7] == 10 && al[8] == 20, 188);"
+    "  int64_t al2[9] = {1, 10, 1, 1, 10, 1, 2, 20, 1};"
+    (:join "  CHK(C(11, al2, 72, al2 + 1, 24, NULL, 0, 1, 5, 2, 0) == "
+           "1 && al2[1] == 2 && al2[2] == 10 && al2[3] == 20, 189);")
+    "  /* i64 extremes: exact 128-bit aspect compare, overflow-free floor / ceil, saturating cover. */"
+    (:chk-fn "am_and_s_call" "10, NULL, 0, (uint8_t *)o, 32, NULL, 0, 0, " ""
+      (189 ("INT64_MAX" 1 4 2 0 0 0) :br (:raw "o[0] == (INT64_MAX - 2) / 2") (:raw "o[1] == 0") (:raw "o[2] == 2")
+        (:raw "o[3] == 1"))
+      (189 ("INT64_MAX" 1 4 2 1 0 0) (:raw "o[0] == 0") :br (:raw "o[1] == -2305843009213693952LL")
+        (:raw "o[2] == INT64_MAX") (:raw "o[3] == 4611686018427387904LL"))
+      (189 (1 "INT64_MAX" 4 1 1 0 0) :br (:raw "o[0] == -4611686018427387903LL") (:raw "o[1] == 0")
+        (:raw "o[2] == INT64_MAX") (:raw "o[3] == INT64_MAX"))
+      (189 (100 100 "2147483648LL" 1 0 0 0) :br (:raw "o[2] == 0") :br
+        (:raw "am_and_s_muldiv(INT64_MAX, 2, 4, 1) == 4611686018427387904LL")
+        (:raw "am_and_s_muldiv(7, 0, 3, 0) == 0")))
+    "  return 0;\n}"
+    "static int test_img_bad(void) {\n  uint8_t *z = NULL, *lg = (uint8_t *)LG; int64_t o[4];"
+    (:chk-pfx "am_and_s_"
+      (190 (img (z 13120 0 0 1 0 0) -1) (img (lg 13112 0 0 1 0 0) -1))
+      (191 (img (lg 13120 12 0 0 0 0) -1) (img (lg 13120 -1 0 0 0 0) -1))
+      (192 (img (lg 13120 1 130 1 0 0) -1) (img (lg 13120 8 -1 0 0 0) -1))
+      (193 (img_ok (z 13120) 0) (img_ok (lg -13120) 0) (img_report (z 8 0) -1))
+      (194 (img_clear (lg 13120 130 1) -1) (img_uncache (z 0 0) -1))
+      (195 (img_fits (z 13120 0 0) 0) (img_evict (z 13120 0 0) 0))
+      (196 (img_reserve (lg 13120 200 1 0 0) 0) (img_release (z 13120 0 1) 0))
+      (197 (img_slot (lg 13120 3 -5 0 0) 0) (img_wait (z 13120 7 0 0) 0))
+      ((:bk 198) (img_purge (z 13120 0) 0) (img_teardown (z 13120) 0) (img_lru (z 1) 0))
+      (199 (img_alloc (lg 8 0) 0) (draw_rect ("NULL" 32 1 1 1 1 0) -1))
+      (199 (img_link (z 13120 88) -1) (img_link (lg 13120 13113) -1) :br (img_link (lg 13120 -8) -1)
+        (img_unlink (z 13120 0) -1))
+      (199 (img_unlink (lg 13120 130) -1) (img_mru (lg 13120 -1) -1))
+      ((:bk 199) (nav (z 24 "(uint8_t *)o" 32 0 0 1 1) -1) (nav (lg 24 "NULL" 24 0 0 1 1) -1)))
+    (:join "  CHK(C(9, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1 && "
+           "C(16, NULL, 0, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1, 199);")
+    "  return 0;\n}"
+    "/* A slot holding role bit m, scanning from a random start (s when none does). */"
+    "static int64_t pick(int64_t m, int64_t s) {"
+    (:join "  for (int64_t i = 0, o = (int64_t)(nx() % 130); i < 130; "
+           "++i) if (R((o + i) % 130, 0) & m) return (o + i) % 130;")
+    "  return s;\n}"
+    (:join "/* Random ledger op sequences (incl. ops on role-free and "
+           "never-claimed slots; rare teardowns) keep every invariant. */")
+    "static int fuzz_img(void) {\n  int64_t hits = 0, peak = 0;\n  for (int it = 0; it < 200000; ++it) {"
+    "    int64_t op = (int64_t)(nx() % 12), s = (int64_t)(nx() % 130), bit = (int64_t)(nx() & 1), r;"
+    (:join "    int64_t a = (op == 1) ? 1 + (int64_t)(nx() % 200000) : "
+           "(op == 2 || op == 4 || op == 5) ? bit : (int64_t)(nx() % 3);")
+    "    if (it % 20000 == 0) memset(LG, 0, sizeof(LG));"
+    "    if ((op == 10 && nx() % 512) || (op == 9 && nx() % 64) || (op == 6 && nx() % 8)) op = 3;"
+    "    if (op == 2 || op == 5) a = (nx() % 4 != 0), s = (nx() % 4) ? pick(2, s) : s;"
+    "    if (op == 3 || op == 4 || op == 6) s = (nx() % 4) ? pick(1, s) : s;"
+    "    if (op == 8) s = (nx() % 4) ? pick(8, s) : s;"
+    "    r = I(op, s, a, (int64_t)(nx() % 3000000), (int64_t)(nx() % 64));"
+    "    CHK(r >= 0 && img_inv() && rep_uniq() && (op != 11 || r == LG[7]), 200);"
+    "    hits += (r > 0 && op >= 1 && op <= 8);\n    if (LG[7] > peak) peak = LG[7];\n  }"
+    "  CHK(hits > 10000 && peak >= 40, 201);\n  return 0;\n}")
+
+  ;; Unit C part 6: reference models of the Java insets tracker and deep-link FIFO, and their ledger fuzzers.
+  (def-text! unit-c-part6
+    "/* Reference models of the original Java AlienInsetsTracker and AlienDeepLinkQueue for the ledger fuzzers. */"
+    "#define LIM 0xFFFFFF00LL\ntypedef struct { int64_t g[8], gen; int has; } MEnv;\nstatic MEnv mc, mp;"
+    "static int64_t mng;\nstatic int mforce;\nstatic int m_valid(const int64_t *g, int64_t gen) {"
+    "  if (gen <= 0 || gen >= LIM || g[0] < 16 || g[0] > 128) return 0;"
+    "  for (int k = 1; k < 8; ++k) if (g[k] < 0 || g[k] > 536870911) return 0;\n  return 1;\n}"
+    "static int64_t m_ins(int op, const int64_t *g, int64_t v) {"
+    "  if (op == 0 && !mforce && mc.has && !memcmp(mc.g, g, 64)) { mp = mc; return 0; }"
+    "  if (op == 0 && !m_valid(g, mng)) return -1;"
+    "  if (op == 0) { memcpy(mp.g, g, 64); mp.gen = mng; mp.has = 1; return 0; }"
+    "  if (op == 1 && (!mc.has || mforce) && mng + 1 >= LIM) return -2;"
+    "  if (op == 1 && !(!mc.has || mforce) && mng >= LIM) return -2;"
+    "  if (op == 1) { mng += (!mc.has || mforce); mforce = 1; if (mp.has) mp.gen = mng; return mng; }"
+    "  if (op == 2 && v <= 0) return 0;\n  if (op == 2 && v >= LIM) return -2;\n  if (op == 2 && v > mng) mng = v;"
+    "  if (op == 2 && mc.has && v > mc.gen) mforce = 1;\n  if (op == 2 && mp.has && mp.gen < mng) mp.gen = mng;"
+    "  if (op == 2) return 0;\n  if (op == 3 && !mp.has) return mc.has ? 0 : -3;"
+    "  if (op == 3 && !mforce && mc.has && !memcmp(mp.g, mc.g, 64)) { mp.has = 0; return 0; }"
+    "  if (op == 3 && mng >= LIM) return -2;"
+    "  if (op == 3) { mforce = 0; mc = mp; mc.gen = mng++; mp.has = 0; return 0; }"
+    "  if (!m_valid(g, g[8])) return -1;"
+    "  return (mc.has && (g[8] < mc.gen || (g[8] == mc.gen && memcmp(g, mc.g, 64)))) ? -15 : 0;\n}"
+    "static int m_same(const int64_t *st) {"
+    "  if (st[9] != mc.has || st[19] != mp.has || st[20] != mng || st[21] != mforce) return 0;"
+    "  if (mc.has && (memcmp(st, mc.g, 64) || st[8] != mc.gen)) return 0;"
+    "  return !mp.has || (!memcmp(st + 10, mp.g, 64) && st[18] == mp.gen);\n}"
+    "static void m_reset(int64_t *st) { memset(st, 0, 176); st[20] = 1; mng = 1; mforce = 0; mc.has = mp.has = 0; }"
+    "/* Random tracker ops (invalid envs, rollover edges, a aliasing st) match the Java model word for word. */"
+    "static int fuzz_ins(void) {\n  int64_t st[22], a[9];\n  m_reset(st);\n  for (int it = 0; it < 400000; ++it) {"
+    "    int op = (int)(nx() % 5);"
+    "    int64_t v = (nx() % 4 == 0) ? LIM - 1 + (int64_t)(nx() % 3) : (int64_t)(nx() % 8) - 1, *src = a, r, b4[22];"
+    "    a[0] = (nx() % 8) ? 16 + (int64_t)(nx() % 3) : (int64_t)(nx() % 200);\n    for (int k = 1; k < 8; ++k) {"
+    "      uint64_t z = nx() % 16;\n      a[k] = z == 0 ? -1 : z == 1 ? 536870912 : (int64_t)(nx() % 4);\n    }"
+    "    a[8] = (int64_t)(nx() % 6);\n    if (it % 50000 == 0) m_reset(st);"
+    "    if (nx() % 2000 == 0) st[20] = mng = LIM - 2 + (int64_t)(nx() % 3);"
+    "    if (op == 4 && mc.has && (nx() & 1)) { memcpy(a, st, 64); a[8] = st[8] + (int64_t)(nx() % 3) - 1; }"
+    "    if (op == 0 && nx() % 8 == 0) { src = st + ((nx() & 1) ? 0 : 10); memcpy(a, src, 64); }"
+    "    memcpy(b4, st, sizeof(b4));"
+    "    r = am_and_s_ins((const uint8_t *)src, (op == 0) ? 64 : 72, (uint8_t *)st, 176, op, v);"
+    "    CHK(r == m_ins(op, a, v) && m_same(st) && (r >= 0 || !memcmp(b4, st, sizeof(b4))), 210);\n  }\n  return 0;"
+    "}\ntypedef struct { int64_t id, ep, route; } MDl;\nstatic MDl dq[16];"
+    "static int64_t dn, dce, dnid, dcnt[4], dmnt, dtorn, ddrop[16], dnd, dwhy;\nstatic int64_t d_adv(int64_t e) {"
+    "  int64_t w = 0;\n  if (dtorn) return 0;\n  if (e <= 0) return -1;\n  if (dce > 0 && e < dce) return -2;"
+    "  dce = e;\n  for (int64_t i = 0; dmnt && i < dn; ++i) {"
+    "    if (dq[i].ep == e || dq[i].ep == -1) { dq[i].ep = e; dq[w++] = dq[i]; }"
+    "    else { dcnt[1]++; ddrop[dnd++] = dq[i].route; }\n  }\n  if (dmnt) dn = w;\n  return 0;\n}"
+    "static int64_t d_op(int op, int64_t v, int64_t route) {"
+    "  if (op == 0 && dtorn) { dcnt[3]++; dwhy = 0; return 0; }"
+    "  if (op == 0 && !v) { dcnt[2]++; dwhy = 1; return 0; }"
+    "  if (op == 0 && dn >= 16) { dcnt[0]++; dwhy = 2; return 0; }"
+    "  if (op == 0) { dq[dn].id = dnid++; dq[dn].ep = dmnt ? dce : -1; dq[dn++].route = route; return dnid - 1; }"
+    "  if (op == 1 && !dtorn && dmnt) return (v != dce) ? d_adv(v) : 0;"
+    "  if (op == 1 && !dtorn && (v <= 0 || (dce > 0 && v < dce))) return (v <= 0) ? -1 : -2;"
+    "  if (op == 1 && !dtorn) { dmnt = 1; dce = v; }"
+    "  for (int64_t i = 0; op == 1 && !dtorn && i < dn; ++i) if (dq[i].ep == -1) dq[i].ep = v;"
+    "  if (op == 1) return 0;\n  if (op == 2) return d_adv(v);"
+    "  if (op == 3) return (dtorn || !dmnt || dn == 0 || dq[0].ep != dce || dce <= 0) ? -1 : dq[0].route;"
+    "  if (op == 4 && (dtorn || dn == 0 || dq[0].id != v)) return -1;"
+    "  if (op == 4) { route = dq[0].route; memmove(dq, dq + 1, (size_t)(dn - 1) * sizeof(MDl)); dn--; return route; }"
+    "  if (dtorn) return 0;\n  dtorn = 1; dmnt = 0; v = dn; dn = 0;\n  return v;\n}"
+    "static void d_reset(int64_t *lg) {\n  memset(lg, 0, 600); lg[1] = -1; lg[2] = 1;"
+    "  dn = dmnt = dtorn = 0; dce = -1; dnid = 1; memset(dcnt, 0, sizeof(dcnt));\n}"
+    "/* Random FIFO ops (enqueue / mount / advance / peek / pop / rare teardown) match the model + drop order. */"
+    "static int fuzz_dl(void) {\n  int64_t lg[75], b4[75], routes[16] = {0}, rc = 1;\n  d_reset(lg);"
+    "  for (int it = 0; it < 400000; ++it) {\n    int op = (int)(nx() % 6);"
+    "    int64_t v = (int64_t)(nx() % 6) - 1 + (dce > 0 ? dce : 0) - (int64_t)(nx() % 2), r, want;"
+    "    if (op == 5 && nx() % 64) op = 0;\n    if (op == 0) v = (nx() % 8) != 0;"
+    "    if (op == 4) v = (dn && (nx() & 1)) ? dq[0].id : (int64_t)(nx() % 50);"
+    "    if (it % 100000 == 0) d_reset(lg);\n    dnd = 0;\n    memcpy(b4, lg, sizeof(b4));"
+    "    r = am_and_s_dl((uint8_t *)lg, 600, op, v);\n    want = d_op(op, v, rc);"
+    "    CHK(r >= 0 || !memcmp(b4, lg, sizeof(b4)), 216);\n    CHK(op != 0 || r > 0 || lg[11] == dwhy, 217);"
+    "    if (op == 0 && r > 0) routes[lg[11]] = rc;\n    if ((op == 3 || op == 4) && r >= 0) r = routes[r];"
+    "    rc++;"
+    "    CHK(r == want && lg[0] == dn && lg[1] == dce && lg[2] == dnid && lg[7] == dmnt && lg[8] == dtorn, 211);"
+    "    CHK(lg[3] == dcnt[0] && lg[4] == dcnt[1] && lg[5] == dcnt[2] && lg[6] == dcnt[3], 212);"
+    "    for (int64_t i = 0; i < dn; ++i) {"
+    "      int64_t s = lg[27 + ((((uint64_t)lg[9] >> 16) + (uint64_t)i) & 15u)];"
+    "      CHK(lg[43 + s] == dq[i].id && lg[59 + s] == dq[i].ep && routes[s] == dq[i].route, 213);\n    }"
+    "    CHK(((op != 1 && op != 2) || r < 0 || lg[10] == dnd) && (op != 5 || lg[10] == 0), 214);"
+    "    for (int64_t i = 0; (op == 1 || op == 2) && i < dnd; ++i) CHK(routes[lg[11 + i]] == ddrop[i], 215);\n  }"
+    "  return 0;\n}")
+
+  ;; Unit C part 7: insets / env / root, deep-link, Wave 3 gate, role / ASCII id and point-rounding vectors.
+  (def-text! unit-c-part7
+    "static int64_t INS(const int64_t *a, int64_t an, int64_t *st, int64_t op, int64_t v) {"
+    "  return C(12, a, an, st, 176, NULL, 0, op, v, 0, 0);\n}"
+    "static int64_t UM(const char *s, int64_t m) { return am_and_s_uri((const uint8_t *)s, (int64_t)strlen(s), m); }"
+    "static int64_t DB(double d) { int64_t b; memcpy(&b, &d, 8); return b; }"
+    "static int64_t P(double d, int64_t mode) { return am_and_s_scalar(20, DB(d), mode, 0, 0, 0, 0, 0); }"
+    "static int64_t W3(int64_t k, int64_t f, int64_t t, int64_t r) { return S(19, k, f, t, r); }"
+    "/* Reference: floor(|x| * 16 + 0.5) in C doubles, saturated at 2^31, -1 for NaN / infinity. */"
+    "static int64_t ref_q4(int64_t b) {\n  uint64_t u = (uint64_t)b & ~(1ULL << 63);\n  double x;"
+    "  memcpy(&x, &u, 8);\n  if (u >= 0x7FF0000000000000ULL) return -1;\n  volatile double y = x * 16.0, s = y + 0.5;"
+    "  return (s >= 2147483648.0) ? 2147483648LL : (int64_t)s;\n}"
+    "/* Insets tracker, env / offered root, deep-link FIFO, Wave 3 node gate, role / ASCII id grammars, rounding. */"
+    "static int test_host3(void) {"
+    "  int64_t st[22] = {0}, g[9] = {32, 6000, 12000, 100, 100, 0, 0, 0, 1}, e[9], o[4], lg[75] = {0};"
+    "  const int64_t E = 1LL << 40;\n  uint8_t *L8 = (uint8_t *)lg;\n  st[20] = 1;"
+    "  g[8] = 0; CHK(INS(g, 72, st, 4, 0) == -1, 220); g[8] = LIM; CHK(INS(g, 72, st, 4, 0) == -1, 220); g[8] = 1;"
+    "  CHK(INS(NULL, 0, st, 3, 0) == -3 && INS(g, 64, st, 0, 0) == 0 && st[19] == 1 && st[18] == 1, 221);"
+    "  g[7] = 2400;"
+    (:chk-fn "INS" "" ""
+      (222 (g 64 st 0 0 0) ("NULL" 0 st 3 0 0) (:raw "st[8] == 1") (:raw "st[7] == 2400"))
+      (223 (g 64 st 0 0 0) (:raw "st[18] == 1") ("NULL" 0 st 3 0 0)))
+    "  CHK(st[8] == 1 && st[20] == 2, 223);"
+    "  memcpy(e, g, sizeof(e)); e[7] = 0; CHK(INS(e, 72, st, 4, 0) == -15 && INS(g, 72, st, 4, 0) == 0, 224);"
+    "  e[8] = 2; CHK(INS(e, 72, st, 4, 0) == 0 && INS(e, 71, st, 4, 0) == -1 && INS(g, 64, st, 0, 0) == 0, 224);"
+    (:chk-fn "INS" "" ""
+      (225 ("NULL" 0 st 1 0 2) (:raw "st[18] == 2") ("NULL" 0 st 3 0 0) (:raw "st[8] == 2"))
+      (226 ("NULL" 0 st 2 8 0) (:raw "st[21] == 1") (g 64 st 0 0 0) (:raw "st[18] == 8"))
+      (226 ("NULL" 0 st 3 0 0) (:raw "st[8] == 8") (:raw "st[20] == 9") ("NULL" 0 st 2 0 0))
+      (227 ("NULL" 0 st 2 "LIM" -2) (:raw "C(12, NULL, 0, st, 168, NULL, 0, 3, 0, 0, 0) == -1")))
+    "  st[20] = LIM - 1; CHK(INS(NULL, 0, st, 1, 0) == LIM - 1 && INS(NULL, 0, st, 1, 0) == -2, 227);"
+    "  g[1] = 536870912;"
+    (:chk-fn "INS" "" ""
+      (228 (g 64 st 0 0 -1) (g 63 st 0 0 -1) (g 64 st 9 0 -1)))
+    "  int64_t rr[9] = {32, 6000, 12000, 400, 300, 100, 200, 3000, 1}, ng[9] = {16, -50, -20, 10, 10, 10, 10, 10, 1};"
+    "  CHK(C(13, rr, 72, NULL, 0, NULL, 0, 0, 0, 0, 0) == 1, 229);"
+    "  CHK(C(13, ng, 72, NULL, 0, NULL, 0, 0, 0, 0, 0) == 0, 229);"
+    (:chk-fn "C" "13, " ", NULL, 0, 1, 0, 0, 0"
+      (230 (rr 72 o 32 0) (:raw "o[0] == 100") (:raw "o[1] == 400") (:raw "o[2] == 5700") :br (:raw "o[3] == 8600"))
+      (231 (ng 72 o 32 0) (:raw "!o[0]") (:raw "!o[1]") (:raw "!o[2]") (:raw "!o[3]"))
+      (232 (rr 72 o 24 -1) (rr 56 o 32 -1))
+      (233 (rr 72 "rr + 5" 32 0) (:raw "rr[5] == 100") (:raw "rr[6] == 400") (:raw "rr[7] == 5700") :br
+        (:raw "rr[8] == 8600")))
+    "  int64_t big[8] = {16, INT64_MAX, INT64_MAX, INT64_MIN, INT64_MAX, INT64_MAX, INT64_MIN, INT64_MIN};"
+    "  CHK(am_and_s_root((const uint8_t *)big, 64, (uint8_t *)o, 32) == 0 && o[0] == 2147483647 && !o[1] && !o[2] &&"
+    "      !o[3], 234);"
+    "  lg[1] = -1; lg[2] = 1;"
+    "  for (int i = 0; i < 20; ++i) CHK(am_and_s_dl(L8, 600, 0, 1) == (i < 16 ? i + 1 : 0), 235);"
+    "  CHK(lg[11] == 2 && lg[10] == 0, 235);"
+    (:chk-fn "am_and_s_dl" "L8, 600, " ""
+      (236 (:raw "lg[0] == 16") (:raw "lg[3] == 4") (3 0 -1))
+      (237 (1 0 -1) (1 -1 -1))
+      (238 (1 1 0) (:raw "lg[59 + am_and_s_dl(L8, 600, 3, 0)] == 1"))
+      (239 (4 999 -1) (:raw "am_and_s_dl(L8, 600, 4, 1) >= 0")))
+    (:join "  CHK(am_and_s_dl(L8, 600, 4, 2) >= 0 && lg[0] == 14 && lg[43 "
+           "+ lg[27 + (((uint64_t)lg[9] >> 16) & 15u)]] == 3, 239);")
+    "  int64_t bad_id[75] = {0}; bad_id[2] = -1;"
+    "  CHK(am_and_s_dl((uint8_t *)bad_id, 600, 0, 1) == -1 && bad_id[0] == 0 && bad_id[9] == 0, 2391);"
+    (:chk-fn "am_and_s_dl" "L8, 600, " ""
+      (240 (2 2 0) (:raw "lg[0] == 0") (:raw "lg[4] == 14") (:raw "lg[10] == 14"))
+      (241 (2 1 -2) (2 0 -1))
+      (242 (0 0 0) (:raw "lg[11] == 1") (:raw "lg[5] == 1") (0 1 17))
+      (243 (5 0 1) (5 0 0))
+      (244 (0 1 0) (:raw "lg[11] == 0") (:raw "lg[6] == 1") (:raw "am_and_s_dl(L8, 599, 0, 1) == -3")))
+    (:chk-fn "W3" "" ""
+      (245 (7 0 0 0 0) (0 1 0 0 1) (7 10 0 0 2) (7 2 0 0 3))
+      (246 (7 32 0 0 4) (7 8 0 0 5) (7 28 0 0 0) (4 128 0 0 6))
+      (247 (8 384 0 0 0) (9 128 0 0 6) (4 512 0 0 7))
+      (248 (4 1536 0 0 0) (4 0 8 0 8) (6 2048 0 1 9))
+      (249 (6 2048 0 0 0) (5 2048 7 1 0) (5 2048 0 -1 9) (5 0 0 -1 0)))
+    (:chk-str "UM" "" ""
+      (250 ("" 7 1) ("button" 7 2) ("image" 7 3) ("header" 7 4))
+      (251 ("link" 7 5) ("text" 7 6) ("progress" 7 7))
+      (252 ("progressbar" 7 7) ("Button" 7 0) ("progressba" 7 0))
+      (252 ("texts" 7 0) ("progresses" 7 0) ("a" 9 0))
+      (253 ("a.b_c-9" 8 1) ("A" 8 0) ("" 8 0) ("a b" 8 0)))
+    (:chk-fn "P" "" ""
+      (254 ("10.5" 0 168) ("-10.5" 1 -168) ("-0.0" 0 0) ("-0.0" 1 0))
+      (255 ("-1.0" 0 "(E | 1)") ("40000000.0" 0 "(E | 2)") ("33554432.0" 1 "(E | 3)"))
+      (256 ("-33554432.0" 1 -536870912) ("2.75" 2 44) ("0.0" 2 "(E | 1)") ("1e9" 2 128))
+      (257 ("0.1" 2 16) ("1.0" 3 "(E | 1)") ("-2.0" 2 "(E | 1)") ("1e300" 1 "(E | 2)")))
+    "  CHK(am_and_s_scalar(20, 0x7FF8000000000000LL, 1, 0, 0, 0, 0, 0) == (E | 1), 258);"
+    "  CHK(am_and_s_q4_round(DB(0.03125 - 0x1p-58)) == 1 && am_and_s_q4_round(DB(0x1.ffffffffffffep-6)) == 0, 259);"
+    "  for (int it = 0; it < 1000000; ++it) {\n    uint64_t k = nx() % 3, ex = 1000 + nx() % 60;"
+    "    int64_t b = (int64_t)nx();"
+    "    if (k == 1) b = DB((double)(nx() % 2000000000) / 16.0 + (double)((int64_t)(nx() % 3) - 1) * 0x1p-40);"
+    "    if (k == 2) b = (int64_t)((ex << 52) | (nx() & 0xFFFFFFFFFFFFFULL) | (nx() << 63));"
+    "    CHK(am_and_s_q4_round(b) == ref_q4(b), 260);\n  }\n  return 0;\n}")
+
+  ;; Unit C part 8: UTF-16 byte counter vs a C port of the original Java countUtf8Seg (whole and chunked as
+  ;; AmProtocol streams it), Wave 3 prop policy, viewport plan and receipt gate vs the original Java formulas.
+  (def-text! unit-c-part8
+    "#define PEND (1LL << 62)\nstatic int64_t ref_u16(const uint16_t *u, int64_t n, int64_t st, int64_t max) {"
+    "  int64_t b = st & (PEND - 1); int pend = (int)(st >> 62);\n  for (int64_t i = 0; i < n; ++i) {"
+    "    uint16_t c = u[i]; int lo = c >= 0xDC00 && c <= 0xDFFF, hi = c >= 0xD800 && c <= 0xDBFF;"
+    "    if (pend) { pend = 0; if (lo) { b += 4; if (b > max) break; continue; } b += 1; if (b > max) break; }"
+    "    if (c < 0x80) b += 1; else if (c < 0x800) b += 2; else if (hi) pend = 1; else if (lo) b += 1; else b += 3;"
+    "    if (b > max) break;\n  }\n  return b | ((int64_t)pend << 62);\n}"
+    "/* AmProtocol.countUtf8Seg: chunks of k units while the state is valid and the count stays <= max. */"
+    "static int64_t drive_u16(const uint16_t *u, int64_t n, int64_t st, int64_t max, int64_t k) {"
+    "  for (int64_t i = 0; i < n && st >= 0 && (st & ~PEND) <= max; i += k) {"
+    "    int64_t m = (n - i < k) ? n - i : k;\n    st = C(15, u + i, 2 * m, NULL, 0, NULL, 0, st, max, 0, 0);\n  }"
+    "  return st;\n}\nstatic int64_t ref_w3p(int64_t mode, int64_t p, int64_t kind, int64_t val) {"
+    "  int i32 = p == 18 || p == 19 || p == 20 || p == 21 || p == 22 || p == 11;"
+    "  int str = p == 102 || p == 106 || p == 107 || p == 103 || p == 104, img = p == 18 || p == 19 || p == 102"
+    "            || p == 106 || p == 107;"
+    "  if (mode < 0 || mode > 2 || (mode == 0 && !i32) || (mode == 1 && !str) || (!i32 && !str)) return 0;"
+    "  if (mode < 2 && img && kind != 7) return (1LL << 40) | 1;"
+    "  if (mode == 0 && p == 20 && kind != 8 && kind != 9) return (1LL << 40) | 2;"
+    "  return (1LL << 32) | (uint32_t)(mode == 0 ? val : (mode == 2 && p == 11) ? 1 : 0);\n}"
+    "static int64_t ref_vp(int64_t ep, int64_t cs, int64_t s, int64_t g, int64_t cg, int64_t bump) {"
+    "  int sc = ep > 0 && cs != s;\n  int64_t gen = (bump == 1 && sc && g <= cg) ? g + 1 : g;"
+    "  if (gen < 0 || gen >= LIM) return -1;\n  return gen * 2 + (ep > 0 && (sc || g != cg));\n}"
+    "static int64_t ref_rcpt(int64_t c, int64_t t, int64_t s, int64_t rl) {"
+    "  if (c < 0 || c > 1024 || t < 0 || t > 1024 || s < 0 || s > 1024) return 1;"
+    "  return (c + t + s > 1024 || (rl >= 0 && 2 * c + 2 * t + 3 * s > rl)) ? 2 : 0;\n}"
+    "static int64_t VP(int64_t ep, int64_t cs, int64_t s, int64_t g, int64_t cg, int64_t b) {"
+    "  return am_and_s_scalar(22, ep, cs, s, g, cg, b, 0);\n}\nstatic int test_host4(void) {"
+    "  static uint16_t u[1200];"
+    "  const uint16_t al[3] = {0xD83D, 0xDC7D, 'a'}, bad[3] = {0xDC00, 0xD800, 'b'}, mix[3] = {0xE9, 0x20AC, 0xD800};"
+    "  const uint8_t *a8 = (const uint8_t *)al;"
+    (:chk-fn "am_and_s_u16" "" ""
+      (300 (a8 6 0 100 5) (a8 2 0 100 "PEND"))
+      (300 ("a8 + 2" 4 "PEND" 9 5)))
+    "  CHK(am_and_s_u16((const uint8_t *)bad, 6, 0, 100) == 3 && am_and_s_u16((const uint8_t *)mix, 6, 0, 100)"
+    "      == (5 | PEND), 301);"
+    (:chk-fn "am_and_s_u16" "" ""
+      (302 (a8 6 0 3 4) (a8 6 0 4 5) (a8 6 0 0 4))
+      (303 ("a8 + 4" 2 "PEND" 1 2) ("a8 + 4" 2 "PEND" 0 1))
+      (304 ("NULL" 2 0 9 -1) (a8 3 0 9 -1) (a8 -2 0 9 -1)))
+    "  CHK(am_and_s_u16(a8, 2, -1, 9) == -1 && am_and_s_u16(a8, 2, 0, -1) == -1 && am_and_s_u16(a8, 2, 1LL << 61, 9)"
+    "      == -1, 305);"
+    (:chk-fn "am_and_s_u16" "" ""
+      (306 ("NULL" 0 "7 | PEND" 9 "(7 | PEND)") (a8 6 0 "INT64_MAX" 5)))
+    "  CHK(C(15, a8, 6, NULL, 0, NULL, 0, 0, 100, 0, 0) == 5, 307);"
+    "  CHK(C(15, a8, 6, NULL, 0, NULL, 0, 0, -1, 0, 0) == -1, 307);"
+    "  for (int it = 0; it < 200000; ++it) {"
+    "    int64_t n = (int64_t)(nx() % 1200), max = (int64_t)(nx() % 4000), k = 1 + (int64_t)(nx() % 300);"
+    "    int64_t st = (nx() % 4) ? 0 : (int64_t)(nx() % 50) | (int64_t)(nx() & 1) << 62;"
+    "    for (int64_t i = 0; i < n; ++i) {\n      uint64_t z = nx() % 10;"
+    "      u[i] = (uint16_t)(z < 3 ? nx() % 128 : z < 5 ? 128 + nx() % 1920 : z < 7 ? 0xD800 + nx() % 2048 : nx());"
+    "    }\n    if (nx() % 8 == 0) max = INT32_MAX;"
+    "    CHK(am_and_s_u16((const uint8_t *)u, 2 * n, st, max) == ref_u16(u, n, st, max), 308);"
+    "    CHK((st & ~PEND) > max || drive_u16(u, n, st, max, k) == ref_u16(u, n, st, max), 309);\n  }"
+    "  const int64_t ks[] = {-1, 0, 4, 6, 7, 8, 9, 10, 12, 13}, vs[] = {0, 1, -5, 4096, INT32_MIN};"
+    "  for (int64_t m = -1; m <= 3; ++m)\n    for (int64_t p = -1; p <= 130; ++p)"
+    "      for (int ki = 0; ki < 10; ++ki)\n        for (int vi = 0; vi < 5; ++vi)"
+    "          CHK(am_and_s_scalar(21, m, p, ks[ki], vs[vi], 0, 0, 0) == ref_w3p(m, p, ks[ki], vs[vi]), 310);"
+    (:chk-fn "S" "21, " ""
+      (311 (2 11 4 0 "((1LL << 32) | 1)") (0 18 4 1 "((1LL << 40) | 1)"))
+      (311 (0 20 4 1 "((1LL << 40) | 2)") (1 103 4 0 "(1LL << 32)") (0 3 4 1 0)))
+    (:chk-fn "VP" "" ""
+      (312 (1 16 32 5 5 1 13) (1 16 32 5 5 0 11) (0 16 32 5 4 1 10))
+      (312 (1 16 16 6 5 1 13) (1 16 16 5 5 1 10))
+      (313 (1 16 32 "LIM - 1" "LIM" 1 -1) (1 16 16 "LIM" "LIM" 1 -1)))
+    "  for (int it = 0; it < 200000; ++it) {"
+    "    int64_t ep = (int64_t)(nx() % 3) - 1, cs = 16 + (int64_t)(nx() % 3), s = 16 + (int64_t)(nx() % 3);"
+    "    int64_t g = (nx() & 1) ? (int64_t)(nx() % 8) - 1 : LIM - 3 + (int64_t)(nx() % 5);"
+    "    int64_t cg = g + (int64_t)(nx() % 5) - 2, b = (int64_t)(nx() % 3);"
+    "    CHK(VP(ep, cs, s, g, cg, b) == ref_vp(ep, cs, s, g, cg, b), 314);"
+    "    int64_t c = (int64_t)(nx() % 1100) - 20, t = (int64_t)(nx() % 1100) - 20, a = (int64_t)(nx() % 1100) - 20;"
+    "    int64_t rl = (nx() % 4) ? (int64_t)(nx() % 3200) - 1 : 3072;"
+    "    if (nx() & 1) { c %= 400; t %= 400; a %= 300; }"
+    "    CHK(S(23, c, t, a, rl) == ref_rcpt(c, t, a, rl), 315);\n  }"
+    (:chk-fn "S" "23, " ""
+      (316 (1024 0 0 -1 0) (1025 0 0 -1 1) (0 0 342 1026 0))
+      (316 (0 0 342 1025 2) (600 425 0 -1 2) (-1 0 0 0 1)))
+    "  return 0;\n}")
+
+  ;; Unit C part 9: LongTable rehash kernel vs a C port of the pre-port Java rehash loop (home slot, layout, slot map),
+  ;; fail-closed rejects with untouched outputs, and a 20,000-table fuzz with tombstones, duplicates and full tables.
+  (def-text! unit-c-part9
+    "#define TE INT64_MIN\n#define TD (INT64_MIN + 1)\nstatic int64_t ref_home(int64_t k, int64_t m) {"
+    "  uint64_t x = (uint64_t)k * 0x9E3779B97F4A7C15ull;\n  return (int64_t)(int32_t)(uint32_t)(x ^ (x >> 32)) & m;"
+    "}\n/* The removed AmProtocol Long*Map / LongSet rehash loop: live keys in old slot order, linear probing. */"
+    "static int64_t ref_tbl(const int64_t *old, int64_t n, int64_t *nk, int64_t cap, int64_t *mp) {"
+    "  int64_t live = 0;\n  for (int64_t i = 0; i < cap; ++i) nk[i] = TE;\n  for (int64_t i = 0; i < n; ++i) {"
+    "    int64_t k = old[i], s;\n    if (k == TE || k == TD) { mp[i] = -1; continue; }"
+    "    for (s = ref_home(k, cap - 1); nk[s] != TE; s = (s + 1) & (cap - 1)) {}\n    nk[s] = k; mp[i] = s; ++live;"
+    "  }\n  return live;\n}\nstatic int same_fill(const void *p, size_t n, int b) {"
+    "  for (size_t i = 0; i < n; ++i) if (((const uint8_t *)p)[i] != (uint8_t)b) return 0;\n  return 1;\n}"
+    "static int test_tbl(void) {\n  static int64_t old[256], nk[512], mp[256], rk[512], rm[256];"
+    "  const int64_t hk[6] = {0, 1, -1, INT64_MAX, TD + 1, 0x123456789ALL};\n  for (int i = 0; i < 6; ++i)"
+    (:join "    CHK(am_and_s_tbl_home(hk[i], 7) == ref_home(hk[i], 7) && "
+           "am_and_s_tbl_home(hk[i], 1023) == ref_home(hk[i], 1023), 400);")
+    "  for (int i = 0; i < 16; ++i) old[i] = i * 7 + 1;"
+    "  memset(nk, 0x5A, sizeof(nk)); memset(mp, 0x5A, sizeof(mp));"
+    "  const uint8_t *o8 = (const uint8_t *)old; uint8_t *k8 = (uint8_t *)nk, *m8 = (uint8_t *)mp;"
+    (:chk-fn "am_and_s_tbl" "" ""
+      (401 (o8 128 k8 96 m8 128 -1) (o8 128 k8 32 m8 128 -1))
+      (401 (o8 128 k8 130 m8 128 -1) (o8 127 k8 256 m8 127 -1))
+      (401 (o8 128 k8 256 m8 120 -1) (o8 128 k8 128 m8 128 -1)))
+    (:join "  CHK(C(16, NULL, 128, k8, 256, m8, 128, 0, 0, 0, 0) == -1 && "
+           "C(16, o8, 128, NULL, 256, m8, 128, 0, 0, 0, 0) == -1, 401);")
+    (:chk-fn "am_and_s_tbl" "" ""
+      (401 ("NULL" 128 k8 256 m8 128 -1) (o8 128 "NULL" 256 m8 128 -1) :br (o8 128 k8 256 "NULL" 128 -1))
+      ((:bk 401) (o8 -8 k8 256 m8 -8 -1) (o8 "INT64_MIN" k8 256 m8 "INT64_MIN" -1))
+      (401 (o8 128 k8 -8 m8 128 -1) (o8 128 k8 "INT64_MIN" m8 128 -1) :br (o8 128 k8 256 m8 -8 -1)
+        (o8 128 k8 256 m8 "INT64_MIN" -1)))
+    "  CHK(same_fill(nk, sizeof(nk), 0x5A) && same_fill(mp, sizeof(mp), 0x5A), 402);"
+    (:join "  CHK(am_and_s_tbl(NULL, 0, k8, 64, NULL, 0) == 0 && nk[0] "
+           "== TE && nk[7] == TE && nk[8] == 0x5A5A5A5A5A5A5A5ALL, 403);")
+    "  CHK(C(16, o8, 128, k8, 512, m8, 128, 0, 0, 0, 0) == 16 && ref_tbl(old, 16, rk, 64, rm) == 16, 404);"
+    "  CHK(memcmp(nk, rk, 512) == 0 && memcmp(mp, rm, 128) == 0, 404);"
+    "  /* Overlapping operands (no JNI caller can pass them): mp == nk turns slots 0..7 into -1 before the live"
+    "   * key at old slot 8 probes, so only the cap-step backstop ends that probe; old == nk must also return. */"
+    "  for (int i = 0; i < 16; ++i) rk[i] = i < 8 ? TD : i == 8 ? 42 : TE;"
+    "  CHK(am_and_s_tbl((const uint8_t *)rk, 128, (uint8_t *)rk, 64, (uint8_t *)rk, 128) == -1, 408);"
+    "  for (int i = 0; i < 8; ++i) rk[i] = i < 4 ? i + 1 : TD;"
+    "  int64_t ra = am_and_s_tbl((const uint8_t *)rk, 64, (uint8_t *)rk, 64, m8, 64);"
+    "  CHK(ra >= -1 && ra < 8, 408);"
+    "  /* A 60-key same-home run interleaved with tombstones and other keys keeps the exact reference layout. */"
+    "  for (int64_t k = 1, j = 0; j < 60; ++k)"
+    "    if (ref_home(k, 127) == ref_home(1, 127)) old[2 * j] = k, old[2 * j + 1] = j % 3 ? (int64_t)nx() : TD, ++j;"
+    "  CHK(am_and_s_tbl(o8, 960, k8, 1024, m8, 960) == ref_tbl(old, 120, rk, 128, rm), 409);"
+    "  CHK(memcmp(nk, rk, 1024) == 0 && memcmp(mp, rm, 960) == 0, 409);"
+    "  /* Interleaved alternating homes (0, 1, 0, 1, ...) stay O(N) via [rlo..rhi] jump with exact layout. */"
+    "  for (int64_t k = 1, j = 0; j < 60; ++k)\n    if (ref_home(k, 127) == (j & 1)) old[j++] = k;"
+    "  CHK(am_and_s_tbl(o8, 480, k8, 1024, m8, 480) == ref_tbl(old, 60, rk, 128, rm), 409);"
+    "  CHK(memcmp(nk, rk, 1024) == 0 && memcmp(mp, rm, 480) == 0, 409);\n  for (int it = 0; it < 20000; ++it) {"
+    "    int64_t n = (int64_t)8 << (nx() % 6), cap = (int64_t)8 << (nx() % 7), live = 0;"
+    "    int64_t pool = 1 + (int64_t)(nx() % 300);\n    for (int64_t i = 0; i < n; ++i) {"
+    "      uint64_t z = nx() % 8;"
+    "      old[i] = z < 3 ? TE : z == 3 ? TD : z == 4 ? (int64_t)nx() : (int64_t)(nx() % (uint64_t)pool) - pool / 2;"
+    "      live += old[i] != TE && old[i] != TD;\n    }"
+    "    memset(nk, 0x5A, sizeof(nk)); memset(mp, 0x5A, sizeof(mp));"
+    "    int64_t r = am_and_s_tbl(o8, 8 * n, k8, 8 * cap, m8, 8 * n);\n    if (live >= cap) {"
+    "      CHK(r == -1 && same_fill(nk, sizeof(nk), 0x5A) && same_fill(mp, sizeof(mp), 0x5A), 405);\n      continue;"
+    "    }\n    CHK(r == live && ref_tbl(old, n, rk, cap, rm) == live, 406);"
+    "    CHK(memcmp(nk, rk, (size_t)(8 * cap)) == 0 && memcmp(mp, rm, (size_t)(8 * n)) == 0, 407);\n  }\n  return 0;"
+    "}")
+
+  ;; Unit C part 10: C port of the pre-port AlienTouchHost.send* admission gates and AMEV argument packing, plus the
+  ;; boundary-biased random host event generator shared by the op 17 differential fuzz.
+  (def-text! unit-c-part10
+    "/* C port of the pre-port AlienTouchHost.send* admission checks and AMEV argument packing (Java int casts). */"
+    "static int ref_bound(const int64_t *e, int need) {"
+    "  return e[2] > 0 && e[3] == e[2] && e[6] >= 0 && e[5] != 0 && (!need || (e[6] & 256)) && e[7] != 0"
+    "         && e[7] == e[5];\n}\nstatic int64_t ref_ev(const int64_t *e, int64_t *o) {"
+    "  int64_t k = e[0], ce = e[2], og = e[3], h = e[5], st = e[6], ts = 0, a0 = 0;\n  const int64_t *x = e + 9;"
+    "  int nk = st < 0 ? -1 : (int)(st & 255), w3 = e[1] == 1, scr = nk == 8 || nk == 9;"
+    "  int32_t a1 = 0, a2 = 0, a4 = 0;\n  switch (k) {\n  case 2: case 3:"
+    "    if (!ref_bound(e, k == 3 || w3)) return -102;\n    break;\n  case 4:"
+    "    if (!ref_bound(e, 0) || nk != 6) return -102;\n    if (x[0] >= 0xFFFFFF00LL) return 1;"
+    "    if (e[14] & 2) return -1;\n    a1 = (int32_t)x[0];\n    break;\n  case 5:"
+    "    if (!ref_bound(e, w3) || nk != 10) return -102;\n    a1 = (int32_t)x[0];\n    break;\n  case 6:"
+    "    if (og != ce || !scr || x[3] != e[8] || (h != 0 && e[7] != h)"
+    "        || (x[4] != 0 && e[15] != 0 && x[4] != e[15])) return 2;"
+    "    a0 = x[0]; a1 = (int32_t)x[1]; a2 = (int32_t)x[2]; a4 = (int32_t)x[3];\n    break;\n  case 7:"
+    "    if (ce <= 0 || og != ce) return -102;\n    a1 = (int32_t)x[0];\n    break;\n  case 10:"
+    "    if (ce <= 0 || og != ce || nk != 6 || (e[7] == 0 && h == 0)) return -102;\n    break;\n  case 9:"
+    "    if (e[14] & 2) return -1;\n    a1 = (int32_t)x[0]; a2 = (int32_t)x[1];\n    break;\n  case 11:"
+    "    if (!S(10, x[0], x[1], x[2], x[3])) return -1;\n    if (!ref_bound(e, 1)) return -102;"
+    "    a0 = x[0]; a1 = (int32_t)x[2]; a2 = (int32_t)x[1]; a4 = (int32_t)x[3];\n    break;\n  case 12:"
+    "    if (x[0] < 1024 || x[0] > 536870911) return -1;"
+    "    if (!ref_bound(e, 1) || (st & 512) || !scr) return -102;\n    if (e[14] & 1) return -21;\n    a0 = x[0];"
+    "    break;\n  case 14:\n    if (ce <= 0) return -1;\n    break;\n  case 15: case 16: case 17: case 18:"
+    "    if (og != ce) return -102;\n    if (k == 18 && (e[14] & 2)) return -1;\n    a0 = x[0];"
+    "    a1 = k == 16 ? ((x[4] == 0 || x[4] == 3) ? 0 : (int32_t)(((uint32_t)(x[2] & 0xFFFF) << 16)"
+    "                                                         | (uint32_t)(x[3] & 0xFFFF)))"
+    "       : k == 17 ? 0 : (int32_t)x[1];\n    a2 = (int32_t)(k == 15 || k == 18 ? x[2] : x[1]);"
+    "    a4 = (int32_t)(k == 15 ? x[3] : k == 16 ? x[4] : 0);\n    break;\n  case 19:"
+    "    if (x[0] < 0 || x[0] > 4 || ce <= 0) return -1;\n    ts = x[1]; a0 = x[0];\n    break;\n  default:"
+    "    return -1;\n  }"
+    "  o[0] = e[4]; o[1] = h; o[2] = ts; o[3] = a0; o[4] = a1; o[5] = a2; o[6] = (int32_t)og; o[7] = a4; o[8] = 0;"
+    "  return 0;\n}\nstatic const int64_t ev_kinds[16] = {2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19};"
+    "static const int64_t ev_edge[12] = {0, 1, -1, 3, 1023, 1024, 536870911, 536870912, 0xFFFFFEFELL,"
+    "                                    0xFFFFFF00LL, INT64_MIN, INT64_MAX};"
+    "static int64_t ev_pick(void) { return (nx() & 1) ? ev_edge[nx() % 12] : (int64_t)(nx() % 9) - 2; }"
+    "/* One random host event biased toward the admission boundaries (live / stale epochs, bindings, kinds). */"
+    "static void ev_rand(int64_t *e) {\n  int64_t ce = (nx() & 3) ? 1 + (int64_t)(nx() % 3) : ev_pick();"
+    "  e[0] = (nx() % 16) ? ev_kinds[nx() % 16] : ev_pick();\n  e[1] = (int64_t)(nx() % 4);\n  e[2] = ce;"
+    "  e[3] = (nx() % 5) ? ce : ev_pick();\n  e[4] = (int64_t)(nx() % 50);"
+    "  e[5] = (nx() % 5) ? 1 + (int64_t)(nx() % 3) : ev_pick();"
+    "  e[6] = (nx() % 7) ? ((int64_t)(nx() % 13) | (int64_t)(nx() & 3) << 8) : -1 - (int64_t)(nx() % 2);"
+    "  e[7] = (nx() % 4) ? e[5] : ev_pick();\n  e[8] = (int64_t)(nx() % 3);"
+    "  for (int i = 9; i < 14; ++i) e[i] = (nx() & 1) ? ev_pick() : (int64_t)nx();\n  if (nx() & 1) e[12] = e[8];"
+    "  e[14] = (int64_t)(nx() % 4);\n  e[15] = (nx() & 1) ? e[13] : ev_pick();\n  if (e[0] == 11 && (nx() & 1)) {"
+    "    int64_t m = 768 + (int64_t)(nx() % 2000), s = (nx() % 400) - 200;"
+    "    int vert = (int)(nx() & 1), neg = (int)(nx() & 1);"
+    "    e[9] = vert ? s : (neg ? -m : m); e[10] = vert ? (neg ? -m : m) : s;"
+    "    e[11] = (nx() % 8) ? S(9, e[9], e[10], 0, 0) : (int64_t)(nx() % 6);"
+    "    e[12] = (nx() % 8) ? 1 + (int64_t)(nx() % 500) : ev_pick();\n  }\n  if (e[0] == 12 && (nx() & 1)) {"
+    "    e[9] = 1024 + (int64_t)(nx() % 100000);"
+    "    e[6] = (8 + (int64_t)(nx() % 2)) | 256 | ((nx() % 4) ? 0 : 512);\n  }\n}")
+
+  ;; Unit C part 11: host event leaf vectors (tap / pan / text rollover), fail-closed rejects with out untouched, the
+  ;; e / out alias order and a 1,000,000-event differential against the pre-port reference (`unit ev` runs only it).
+  (def-text! unit-c-part11
+    "#define EV(p, n, q, m) am_and_s_ev((const uint8_t *)(p), (n), (uint8_t *)(q), (m))\nstatic int test_ev(void) {"
+    "  int64_t e[16], o[9], r[9], g[18];\n  memset(e, 0, sizeof e);"
+    "  e[0] = 2; e[1] = 1; e[2] = 5; e[3] = 5; e[4] = 9; e[5] = 7; e[6] = 5 | 256; e[7] = 7;"
+    "  CHK(EV(e, 128, o, 72) == 0 && o[0] == 9 && o[1] == 7 && o[6] == 5, 460);\n  e[6] = 5;"
+    "  CHK(EV(e, 128, o, 72) == -102, 460);\n  e[1] = 0;\n  CHK(EV(e, 128, o, 72) == 0, 460);"
+    "  /* PAN: (int) origin epoch, vx << 16 | vy velocity packing (Java int wrap), phase in arg4. */"
+    "  e[0] = 16; e[9] = -3; e[10] = 4; e[11] = -1; e[12] = 2; e[13] = 1; e[3] = 0x1FFFFFFFFLL; e[2] = e[3];"
+    "  int64_t pr = EV(e, 128, o, 72);"
+    "  CHK(pr == 0 && o[3] == -3 && o[4] == (int32_t)0xFFFF0002u && o[5] == 4 && o[6] == -1 && o[7] == 1, 466);"
+    "  /* TEXT_CHANGE: rev rollover at 0xFFFFFF00 (reset turn), then the AMEV cap, then the (int) rev. */"
+    "  e[0] = 4; e[3] = 5; e[2] = 5; e[6] = 6; e[9] = 0xFFFFFF00LL;\n  CHK(EV(e, 128, o, 72) == 1, 467);"
+    "  e[9] = 0xFFFFFEFELL; e[14] = 2;\n  CHK(EV(e, 128, o, 72) == -1, 467);\n  e[14] = 0;"
+    "  CHK(EV(e, 128, o, 72) == 0 && o[4] == (int32_t)0xFFFFFEFEu, 467);"
+    "  /* Bad operands (NULL / negative / short / long regions, unknown kinds) fail closed with out untouched. */"
+    "  memset(o, 0x5A, sizeof o);"
+    (:chk-fn "EV" "" ""
+      (461 ("NULL" 128 o 72 -1) (e 128 "NULL" 72 -1) (e 120 o 72 -1))
+      (461 (e 136 o 72 -1) (e 128 o 64 -1) (e -128 o 72 -1))
+      (461 (e "INT64_MIN" o 72 -1) (e 128 o "INT64_MIN" -1) (e 128 o 80 -1)))
+    "  CHK(am_and_s_ev_gate(NULL, 128) == -1 && am_and_s_ev_args((const uint8_t *)e, 128, NULL, 72) == -1, 461);"
+    "  CHK(am_and_s_ev_bound(NULL, 128, 0) == 0 && am_and_s_ev_bound((const uint8_t *)e, 64, 0) == 0, 461);"
+    "  CHK(same_fill(o, sizeof o, 0x5A), 461);"
+    (:join "  CHK(C(17, e, 128, o, 72, NULL, 0, 0, 0, 0, 0) == 0 && "
+           "C(17, e, 128, NULL, 72, NULL, 0, 0, 0, 0, 0) == -1, 461);")
+    "  memset(o, 0x5A, sizeof o);\n  e[0] = 8;\n  CHK(EV(e, 128, o, 72) == -1 && same_fill(o, sizeof o, 0x5A), 461);"
+    "  /* e aliasing out (no JNI caller can pass it): every input word is read before any write. */"
+    "  memcpy(g, e, sizeof e);\n  g[0] = 15; g[9] = 11; g[10] = 12; g[11] = 13; g[12] = 14;"
+    "  CHK(EV(g, 128, g, 72) == 0 && g[0] == 9 && g[3] == 11 && g[4] == 12 && g[5] == 13 && g[7] == 14, 462);"
+    "  for (int it = 0; it < 1000000; ++it) {\n    ev_rand(e);\n    memset(o, 0x5A, sizeof o);"
+    "    int64_t want = ref_ev(e, r);\n    CHK(EV(e, 128, o, 72) == want, 463);"
+    "    CHK(want == 0 ? memcmp(o, r, sizeof o) == 0 : same_fill(o, sizeof o, 0x5A), 464);"
+    "    CHK(am_and_s_ev_gate((const uint8_t *)e, 128) == want, 465);\n  }\n  return 0;\n}")
+
+  ;; Unit C source part 3: native-service flat JSON, https_url and Wave 3 URI grammars, fuzz loop and main.
+  (def-text! unit-c-part3
+    "static int64_t J(const char *body, int64_t svc, uint8_t *dst, int64_t *o) {"
+    "  return C(5, body, (int64_t)strlen(body), dst, 512, o, 48, svc, 0, 0, 0);\n}"
+    (:join "static int64_t U(const char *s, int64_t mode) { return C(7, "
+           "s, (int64_t)strlen(s), NULL, 0, NULL, 0, mode, 0, 0, 0); }")
+    "static int64_t L(const char *s) { return C(6, s, (int64_t)strlen(s), NULL, 0, NULL, 0, 0, 0, 0, 0); }"
+    "/* 1 iff streaming p through am_and_s_path_step in two chunks split at every index matches am_and_s_path_ok. */"
+    "static int split_eq(const char *p, int64_t dots) {\n  const uint8_t *b = (const uint8_t *)p;"
+    "  int64_t n = (int64_t)strlen(p), want = am_and_s_path_ok(b, n, 0, n, dots);"
+    "  for (int64_t k = 0; k <= n; ++k) {\n    int64_t st = am_and_s_path_step(b, k, 0, dots);"
+    "    if (st >= 0) st = am_and_s_path_step(b + k, n - k, st, dots);"
+    "    if ((st < 0 ? 0 : am_and_s_path_end(st, dots)) != want) return 0;\n  }\n  return 1;\n}"
+    "static int test_json_uri(void) {\n  uint8_t d[512]; int64_t o[6];"
+    (:join "  CHK(J(\"{\\\"title\\\":\\\"T\\\\u00e9\\\","
+           "\\\"text\\\":\\\"x\\\\uD83D\\\\uDC7D\\\",\\\"url\\\":\\\"https://a.example/p\\\"}\", 1, d, o) == 0, 80);")
+    (:join "  CHK(o[1] == 3 && memcmp(d + o[0], \"T\\xC3\\xA9\", 3) == 0 && o[3] "
+           "== 5 && memcmp(d + o[2], \"x\\xF0\\x9F\\x91\\xBD\", 5) == 0, 81);")
+    "  CHK(o[5] == 19 && memcmp(d + o[4], \"https://a.example/p\", 19) == 0, 82);"
+    (:chk-str "J" "" ", d, o"
+      (83 ("{\\\"text\\\":\\\"a\\\",\\\"text\\\":\\\"b\\\"}" 1 -26)
+        ("{\\\"title\\\":\\\"a\\\",\\\"text\\\":\\\"b\\\"}" 2 -26))
+      (84 ("{}" 1 -26) ("{\\\"text\\\":\\\"\\\"}" 2 -26) ("{\\\"url\\\":\\\"http://x.com/\\\"}" 3 -26))
+      (85 ("{\\\"text\\\":\\\"\\\\u0000\\\"}" 1 -26) ("{\\\"text\\\":\\\"\\\\uDC00\\\"}" 1 -26))
+      (86 ("{\\\"text\\\":\\\"a\\\"} x" 1 -26) (" { \\\"url\\\" : \\\"https://ab.cd/\\\" } " 3 0) (:raw "o[0] == -1"))
+      (87 ("{\\\"t\\\\u0065xt\\\":\\\"\\\\n\\\\\\\"\\\"}" 2 0) (:raw "o[3] == 2") (:raw "d[o[2]] == 10")
+        (:raw "d[o[2] + 1] == 34"))
+      (88 ("{\\\"text\\\":\\\"a\\\"}" 4 -26) ("{\\\"text\\\":\\\"a\\x01\\\"}" 1 -26)))
+    (:chk-str "L" "" ""
+      (89 ("https://a.example/p" 1) ("https://Example.com/" 0) ("https://a.b" 1) ("https://1.2/" 0))
+      (90 ("https://ex.com/%zz" 0) ("https://ex.com/%2F" 1) ("https://u@ex.com/" 0) ("http://ex.com/" 0)))
+    (:chk-str "U" "" ""
+      (91 ("abc_1" 0 1) ("ABC" 0 0) ("bundle://abc" 1 1) ("bundle://" 1 0))
+      (92 ("cdn.example" 2 1) ("-a.com" 2 0) ("/a/b.png" 3 1) ("/a/../b" 3 0) ("/a/" 3 0))
+      (93 ("/a/b" 4 1) ("/a.b" 4 0) ("https://cdn.example/a.png" 5 19) ("https://cdn.example/a.png" 6 0))
+      (93 ("https://cdn.example/ab" 6 19) ("https://cdn.example/ab" 7 0) ("https://cdn.example/ab" -1 0)))
+    "  char ids[70]; memset(ids, 'a', 65); ids[65] = 0; CHK(U(ids, 0) == 0 && U(ids + 1, 0) == 1, 94);"
+    "  const char *ps[] = {\"/\", \"/a/b.png\", \"/a/../b\", \"/a/\", \"/.\", \"/..\", \"/...\", \"/a/./b\", \"//\","
+    "                      \"\", \"a/b\", \"/a.b\", \"/.a/..b\", \"/A-z_9\", \"/a//b\", \"/a/b/\", \"/a?\"};"
+    "  for (size_t i = 0; i < sizeof(ps) / sizeof(ps[0]); ++i)"
+    "    CHK(split_eq(ps[i], 1) && split_eq(ps[i], 0), 95);\n  const uint8_t *sl = (const uint8_t *)\"/\";"
+    "  CHK(am_and_s_path_step(NULL, 1, 0, 1) == -1 && am_and_s_path_step(sl, 1, -1, 1) == -1, 96);"
+    (:join "  CHK(am_and_s_path_step(sl, 1, 32, 1) == -1 && "
+           "am_and_s_path_end(0, 1) == 0 && am_and_s_path_end(32, 1) == 0, 96);")
+    "  return 0;\n}"
+    "static int test_bad_slices(void) {"
+    "  const uint8_t *z = NULL, *abc = (const uint8_t *)\"abc\"; uint8_t d[128]; int64_t f[13] = {0}, t[64], o[6];"
+    "  const uint8_t *fb = (const uint8_t *)f;"
+    (:chk-pfx "am_and_s_"
+      (110 (ok (z 0) 1) (ok (z 1) 0) (ok (abc -1) 0) (ok (abc 3) 1))
+      (111 (utf8_ok (z 4) 0) (utf8_ok (abc -1) 0) (utf8_ok (z 0) 1))
+      (112 (ascii_id (z 3 64) 0) (ascii_id (abc -3 64) 0))
+      (113 (amev ("NULL" 128 z 0 fb "sizeof(f)" 0) -1) (amev (d -5 z 0 fb "sizeof(f)" 0) -1))
+      (114 (amev (d 128 z 4 fb "sizeof(f)" 1) -1) (amev (d 128 abc -2 fb "sizeof(f)" 1) -1))
+      (115 (amev (d 128 z 0 "NULL" 104 0) -1) (amev (d 128 z 0 fb -104 0) -1))
+      (116 (amev_rec ("NULL" 44 0 1 0 0 0 0 0 0 0 0 0 0) -1))
+      (117 (amef (z 16 "(uint8_t *)o" 48) -1) (amef (abc -3 "(uint8_t *)o" 48) -1))
+      (117 (amef (abc 3 "NULL" 48) -1))
+      (118 (ambp_hdr (z 20 "(uint8_t *)t" 512 20 16 0 0) -2) (ambp_hdr (abc -20 "(uint8_t *)t" 512 20 16 0 0) -2))
+      (118 (ambp_hdr (abc 3 "NULL" 32 20 16 0 0) -2) (ambp (z 20 "(uint8_t *)t" 512 0 16 0 0) -2))
+      (119 (ambp_tree (z 9 "(uint8_t *)t" 512 0 4 1 0) -10) (ambp_prop (z 9 "(uint8_t *)t" 512 0 4 8 0) -10))
+      (119 (ambp_geom (abc -1 "(uint8_t *)t" 512 0 4 12 0 16) -10))
+      (120 (within (z 32 0 0 128) 0) (gesture (z 64 "(uint8_t *)o" 48 1 2 3 0 0 0) -1))
+      (120 (gesture (fb -32 "(uint8_t *)o" 48 1 2 3 0 0 0) -1) (gesture (fb 32 "NULL" 48 1 2 3 0 0 0) -1))
+      (121 (ammq (z 24 d 128 "(uint8_t *)t" 512 0 0 0 0) -1) (ammq (abc 3 d -1 "(uint8_t *)t" 512 0 0 0 0) -1))
+      (122 (hex4 (z 4 0) -1) (put_utf8 ("NULL" 4 0 65) -1) (ws (z 3 0) -1))
+      (122 (json_str (z 3 d 8 0 0) -1) (json_str (abc 3 "NULL" 8 0 0) -1))
+      (123 (url_ok (z 20) 0) (key_id (z 5 0 5) 0) (uri (z 12 5) 0))
+      (123 (path_ok (z 1 0 1 0) 0) (host_ok (z 5 0 5) 0) (asset_ok (z 3 0 3) 0))
+      (124 (svc_json (z 2 d 128 "(uint8_t *)o" 48 1) -26) (svc_json (abc 3 d -1 "(uint8_t *)o" 48 1) -26)))
+    (:join "  CHK(C(0, NULL, 5, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1 && "
+           "C(0, abc, -1, NULL, 0, NULL, 0, 0, 0, 0, 0) == -1, 125);")
+    "  CHK(C(1, abc, 3, NULL, 8, NULL, 0, 0, 0, 0, 0) == -1 && C(4, abc, 3, d, 64, NULL, 24, 0, 0, 0, 0) == -1, 125);"
+    "  return 0;\n}"
+    "static uint64_t rng = 0x9E3779B97F4A7C15ull;"
+    "static uint64_t nx(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }"
+    "static int fuzz(void) {\n  uint8_t buf[320], dst[320], r[6400]; int64_t tape[176], o[520], rec[1536];"
+    "  for (int it = 0; it < 20000; ++it) {\n    int64_t n = (int64_t)(nx() % 321);"
+    "    for (int64_t i = 0; i < n; ++i) buf[i] = (uint8_t)((nx() & 3) ? (nx() % 16) : nx());"
+    (:join "    if (n >= 20 && (it & 1)) { memcpy(buf, \"AMBP\", 4); w16(buf "
+           "+ 4, 1); w16(buf + 6, 1); w32(buf + 8, 1); w32(buf + 12, 1);")
+    "      w32(buf + 16, (uint32_t)(nx() % (uint64_t)((n - 20) / 2 + 1))); }"
+    (:join "    int64_t a = C(2, buf, n, tape, sizeof(tape), NULL, 0, "
+           "(int64_t)(nx() % 3), 16 + (int64_t)(nx() % 113), 0, 0);")
+    "    CHK(a >= -((int64_t)26 | ((int64_t)65536 << 8)) && a <= 65536, 100);"
+    (:join "    if (n >= 16 && (it & 2)) { memcpy(buf, \"AMEF\", 4); w16(buf + "
+           "4, 1); w16(buf + 6, 0); w32(buf + 12, (uint32_t)(nx() % 4)); }")
+    "    CHK(C(1, buf, n, o, sizeof(o), NULL, 0, 0, 0, 0, 0) >= -9, 101);"
+    (:join "    if (n >= 24 && (it & 4)) { memcpy(buf, \"AMMQ\", 4); w16(buf + 4, 1); "
+           "w64(buf + 8, 7); w32(buf + 16, 1); w32(buf + 20, (uint32_t)(nx() % 4)); }")
+    "    CHK(C(4, buf, n, r, sizeof(r), rec, sizeof(rec), 7, buf[6] | (n > 7 ? buf[7] << 8 : 0), 1, 1) >= -11, 102);"
+    "    if (n >= 1 && (it & 8)) buf[0] = '{';"
+    "    CHK(C(5, buf, n, dst, n, o, 48, 1 + (int64_t)(nx() % 3), 0, 0, 0) >= -26, 103);"
+    (:join "    CHK(C(7, buf, n, NULL, 0, NULL, 0, (int64_t)(nx() % 7), 0, 0, "
+           "0) >= 0 && C(6, buf, n, NULL, 0, NULL, 0, 0, 0, 0, 0) >= 0, 104);")
+    "    CHK(C(3, buf, n & ~(int64_t)31, o, 48, NULL, 0, 1, 2, 3, (int64_t)(nx() % 3)) >= 0, 105);"
+    "    CHK(C(0, buf, n, NULL, 0, NULL, 0, 0, 0, 0, 0) >= 0, 106);\n  }\n  return 0;\n}")
+
+  ;; Probe whether compiler `cc` has a working sanitizer runtime for `flags`.
+  (def- probe-san ((cc str) (wd str) (flags (list str))) -> bool (!fs !exec)
+    (let* ((src (sh/path-join wd "san_probe.c")) (bin (sh/path-join wd "san_probe"))
+           (_ (write-file src "int main(void) { return 0; }\n"))
+           (r (sh/exec-cmd (append (list cc "-std=c11") (append flags (list src "-o" bin))) "")))
+      (if (= (at r 0) 0) (= (at (sh/exec-cmd (list bin) "") 0) 0) nil)))
+
+  ;; Build + run the unit binary with `extra` flags; returns 0 ok or -1 (prints diagnostics).
+  (def- build-run ((cc str) (label str) (src str) (obj str) (inc str) (bin str) (extra (list str))) -> i64 (!io !exec)
+    (let* ((cb (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc))
+                                    (append extra (list src obj "-o" bin))) ""))
+           (er (if (= (at cb 0) 0) (sh/exec-cmd (list bin) "") (list 1 "" (at cb 2)))))
+      (gate! (= (at er 0) 0) (cat "(" label ")") (cat "test_android_leaf_s " label ":\n" (at er 1) (at er 2)))))
+
+  ;; Link a -nostdlib shared object around the freestanding leaf: 0 exported am_and_s_* and 0 JUMP_SLOT relocations.
+  (def- check-shared ((cc str) (re str) (wd str) (obj str) (inc str)) -> i64 (!io !fs !exec)
+    (let* ((c (sh/path-join wd "use_leaf.c")) (so (sh/path-join wd "libuse_leaf.so"))
+           (_ (write-file c (cat "#include <stdint.h>\n#include \"am_android_leaf_s.h\"\n"
+                                 "int64_t use_leaf(int64_t a) { return am_and_s_scalar(2, a, 1, 0, 0, 0, 0, 0); }\n")))
+           (cb (sh/exec-cmd (list cc "-std=c11" "-shared" "-fPIC" "-nostdlib" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+                                  c obj "-o" so) ""))
+           (ds (if (= (at cb 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at cb 2))))
+           (rl (if (= (at ds 0) 0) (sh/exec-cmd (list re "-rW" so) "") ds)))
+      (gate! (and (= (at rl 0) 0) (not (s/contains (at ds 1) "am_and_s_")) (s/contains (at ds 1) "use_leaf")
+                  (not (s/contains (at rl 1) "JUMP_SLOT")))
+             "(shared -fPIC .so: 0 exported am_and_s_*, 0 JUMP_SLOT)"
+             (cat "test_android_leaf_s shared visibility / PLT:\n" (at ds 1) (at rl 1) (at rl 2)))))
+
+  ;; Check the exact production prototypes and compile every plan variant with IR verification enabled.
+  (def- check-bridge-plans ((root str) (wd str) (cc str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((inc (cat root "/ext/touch/android")) (hdr (cat wd "/bridge_emit.h")) (obj (cat wd "/bridge.o"))
+           (src (read-file (cat root "/lib/touch/am_jni_leaf_s.aln"))) (leaf (cat wd "/bridge.aln"))
+           (csrc (read-file (cat inc "/am_jni_bridge.c"))) (cfile (cat wd "/am_jni_bridge.c"))
+           (host (read-file (cat wd "/am_android_leaf_jni.c"))) (host-file (cat wd "/host_probe.c"))
+           (_host (write-file host-file host)) (killed "leaf mutant killed: JNI bridge")
+           (cmd (list (cat root "/build/alien") "--alien-s" "--hidden" "--verify-ir" "--target" htgt "-O2"
+                      "--emit-header" hdr "--file" leaf "--out-obj" obj))
+           (probe (cat wd "/bridge_probe.c")) (_ (write-file probe (bridge/bridge-plan-c)))
+           (link (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-ffunction-sections"
+                       "-fdata-sections" "-Wl,--gc-sections" (cat "-I" inc) (cat "-I" root "/ext/touch/core")
+                       probe obj (cat wd "/am_android_leaf_s_" htgt ".o") "-o" (cat wd "/bridge_probe"))))
+      (chain-zero!
+        (bridge/bridge-plan-runs cmd link wd leaf src killed (list (vec "baseline" "" "0")))
+        (check-header-parity (cat inc "/am_jni_leaf_s.h") hdr)
+        (bridge/bridge-plan-runs cmd link wd host-file host "JNI wrapper mutant killed: pending exception"
+                                 (bridge/wrapper-mutants))
+        (bridge/bridge-plan-runs cmd link wd cfile csrc "JNI bridge mutant killed:" (bridge/bridge-guard-mutants))
+        (bridge/bridge-plan-runs cmd link wd leaf src killed (bridge/bridge-plan-mutants)))))
+
+  ;; Host C11 checks: shared visibility, O2 unit run, ASan/UBSan run and Valgrind Memcheck.
+  (def run-host-checks ((root str) (wd str) (re str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (or (alh/find-tool "clang") (alh/find-tool "gcc"))))
+      (if (null cc) (log-skip "(host C11 checks): no C compiler found")
+        (let* ((obj (sh/path-join wd (cat "am_android_leaf_s_" htgt ".o")))
+               (src (sh/path-join wd "am_android_leaf_unit.c"))
+               (_ (write-file src (cat (unit-c-part1) (unit-c-part2) (unit-c-part4) (unit-c-part5) (unit-c-part6)
+                                       (unit-c-part7) (unit-c-part8) (unit-c-part9) (unit-c-part10) (unit-c-part11)
+                                       (unit-c-part3) (alh/unit-c-plan) (alh/unit-c-plan-fuzz)
+                                       (alh/unit-c-overlap) (alh/unit-c-turn) (alh/unit-c-commit)
+                                       (alsh/unit-c-settle) (tr/unit-c-track) (tr/unit-c-main))))
+               (bin (sh/path-join wd "unit_o2"))
+               (san (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined"
+                          "-fno-omit-frame-pointer"))
+               (vg (alh/find-tool "valgrind")))
+          (chain-ok!
+            (check-bridge-plans root wd cc htgt)
+            (check-shared cc re wd obj wd)
+            (build-run cc "O2 unit + fuzz" src obj wd bin nil)
+            (if (probe-san cc wd san)
+              (build-run cc "ASan + UBSan" src obj wd (sh/path-join wd "unit_san") san)
+              (log-skip "(ASan+UBSan): sanitizer runtime unavailable"))
+            (if (null vg) (log-skip "(Valgrind): valgrind not found")
+              (let ((ev (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "-q" bin) "")))
+                (gate! (= (at ev 0) 0) "(Valgrind Memcheck: 0 errors, 0 leaks)"
+                       (cat "Valgrind:\n" (at ev 1) (at ev 2)))))))))))

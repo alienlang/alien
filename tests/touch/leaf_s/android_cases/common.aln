@@ -1,0 +1,166 @@
+;;; Status, short-circuit checks, and fixture text generation for the Android host leaf suite.
+(module android_cases.common
+  (import str :as s)
+  (export log-ok log-ok* log-skip log-fail gate! chain-ok! chain-zero! first-diag! def-text! missing-needles)
+
+  ;; Uniform [OK] / [SKIP] / [FAIL] status reporters returning 0, 1, or -1.
+  (def log-ok ((msg str)) -> i64 !io (progn (print (cat "[OK] test_android_leaf_s " msg)) 0))
+  (def log-ok* ((msg str)) -> i64 !io (log-ok (cat "(" msg ")")))
+  (def log-skip ((msg str)) -> i64 !io (progn (print (cat "[SKIP] test_android_leaf_s " msg)) 1))
+  (def log-fail ((msg str)) -> i64 !io (progn (print-err (cat "[FAIL] " msg)) -1))
+
+  ;; Single-eval check returning 0 with [OK] on success or -1 with [FAIL] on failure.
+  (defmacro gate! (pred ok-msg fail-msg) `(if ,pred (log-ok ,ok-msg) (log-fail ,fail-msg)))
+
+  ;; Macro-time folds for chain-ok! (short-circuit < 0, sum skips) and chain-zero! (short-circuit != 0).
+  (def- m-chain-ok (r acc xs)
+    (if (null xs) acc
+      (list 'let (list (list r (car xs)))
+            (list 'if (list '< r 0) -1 (list 'let (list (list acc (list '+ acc r))) (m-chain-ok r acc (cdr xs)))))))
+  (defmacro chain-ok! (&rest steps)
+    (if (null steps) (error "chain-ok!: empty steps")
+      (let ((r `r#) (acc `acc#)) (list 'let (list (list acc 0)) (m-chain-ok r acc steps)))))
+
+  (def- m-chain-zero (r xs)
+    (if (null (cdr xs)) (list 'if (list '= (car xs) 0) 0 -1)
+      (list 'let (list (list r (car xs))) (list 'if (list '= r 0) (m-chain-zero r (cdr xs)) -1))))
+  (defmacro chain-zero! (&rest steps)
+    (if (null steps) (error "chain-zero!: empty steps")
+      (let ((r `r#)) (m-chain-zero r steps))))
+
+  ;; Fail-closed diagnostic table: returns first matching (pred msg) string or "" when none triggers.
+  (def- m-diag (cs acc)
+    (if (null cs) (reverse (cons '(t "") acc))
+      (let ((cl (car cs)))
+        (if (and (pairp cl) (pairp (cdr cl)) (null (cdr (cdr cl))))
+          (m-diag (cdr cs) (cons cl acc))
+          (error (cat "first-diag!: bad clause " (str cl)))))))
+  (defmacro first-diag! (&rest clauses)
+    (if (null clauses) (error "first-diag!: empty clauses") (cons 'cond (m-diag clauses nil))))
+
+  ;; Macro-time O(N) token, arity, and list helpers for def-text! (no nth, no quadratic cat, fail-closed).
+  (def- m-tok (x)
+    (cond ((stringp x) x) ((or (numberp x) (symbolp x)) (str x)) (t (error (cat "def-text!: bad token " (str x))))))
+  (def- m-len= (xs n) (cond ((= n 0) (null xs)) ((pairp xs) (m-len= (cdr xs) (- n 1))) (t nil)))
+  (def- m-strs? (xs n)
+    (cond ((= n 0) (pairp xs)) ((and (pairp xs) (stringp (car xs))) (m-strs? (cdr xs) (- n 1))) (t nil)))
+  (def- m-split-last (xs acc)
+    (cond ((not (pairp xs)) (error (cat "def-text!: expected non-empty list " (str xs))))
+          ((null (cdr xs)) (cons (reverse acc) (car xs)))
+          (t (m-split-last (cdr xs) (cons (car xs) acc)))))
+  (def- m-join-toks (xs sep acc)
+    (cond ((null xs) (string-join (reverse acc) sep))
+          ((pairp xs) (m-join-toks (cdr xs) sep (cons (m-tok (car xs)) acc)))
+          (t (error (cat "def-text!: improper arg list " (str xs))))))
+
+  ;; Format one C CHK conjunct (:raw, :chk-pfx, :chk-str, or :chk-fn).
+  (def- m-chk-item (mode fn pre suf it)
+    (cond
+      ((not (pairp it)) (error (cat "def-text!: bad chk item " (str it))))
+      ((eq (car it) ':raw) (if (and (m-len= it 2) (stringp (cadr it))) (cadr it) (error "def-text!: bad :raw")))
+      ((eq mode 'pfx)
+       (let ((args (cadr it)) (want (car (cdr (cdr it)))))
+         (if (and (m-len= it 3) (or (null args) (pairp args)))
+           (cat fn (m-tok (car it)) "(" (m-join-toks args ", " nil) ") == " (m-tok want))
+           (error (cat "def-text!: bad :chk-pfx " (str it))))))
+      (t (let* ((sp (m-split-last it nil)) (as (car sp)) (w (m-tok (cdr sp)))
+                (astr (cond ((null as) "")
+                            ((eq mode 'str)
+                             (if (not (stringp (car as))) (error "def-text!: :chk-str expects string")
+                               (let ((s0 (cat "\"" (car as) "\"")) (rs (m-join-toks (cdr as) ", " nil)))
+                                 (if (equal rs "") s0 (cat s0 ", " rs)))))
+                            (t (m-join-toks as ", " nil)))))
+           (cat fn "(" pre astr suf ") == " w)))))
+
+  ;; Join CHK conjuncts with " && " (or " &&\n      " at :br) and emit `  CHK(..., code);\n` rows.
+  (def- m-chk-conj (mode fn pre suf items acc)
+    (cond
+      ((null items) (string-join (reverse acc) ""))
+      ((eq (car items) ':br)
+       (if (or (null acc) (null (cdr items))) (error "def-text!: misplaced :br")
+         (m-chk-conj mode fn pre suf (cdr items) (cons " &&\n      " acc))))
+      (t (let ((s (m-chk-item mode fn pre suf (car items))))
+           (m-chk-conj mode fn pre suf (cdr items)
+             (if (or (null acc) (equal (car acc) " &&\n      ")) (cons s acc) (cons s (cons " && " acc))))))))
+
+  (def- m-chk-rows (mode fn pre suf rows acc)
+    (cond
+      ((null rows) (string-join (reverse acc) ""))
+      ((and (pairp (car rows)) (pairp (cdr (car rows))))
+       (let* ((r (car rows)) (c0 (car r))
+              (bk (and (pairp c0) (eq (car c0) ':bk) (m-len= c0 2)))
+              (cs (if bk (cat ",\n      " (m-tok (cadr c0))) (cat ", " (m-tok c0)))))
+         (m-chk-rows mode fn pre suf (cdr rows)
+           (cons (cat "  CHK(" (m-chk-conj mode fn pre suf (cdr r) nil) cs ");\n") acc))))
+      (t (error (cat "def-text!: bad chk row " (str (car rows)))))))
+
+  ;; Java :j-calls and :j-rej formatters.
+  (def- m-jcall-list (specs sep acc)
+    (if (null specs) (string-join (reverse acc) sep)
+      (let ((sp (car specs)))
+        (if (not (m-len= sp 8)) (error (cat "def-text!: bad :j-calls tuple " (str sp)))
+          (let* ((o0 (car sp)) (op (if (stringp o0) (cat "AlienJniBridge.LEAF_" o0) (m-tok o0)))
+                 (sl (m-split-last (cdr sp) nil)))
+            (m-jcall-list (cdr specs) sep
+              (cons (cat "call(" op ", " (m-join-toks (car sl) ", " nil) ") == " (m-tok (cdr sl))) acc)))))))
+
+  (def- m-jcall-rows (ind rows acc)
+    (cond
+      ((null rows) (string-join (reverse acc) ""))
+      ((and (pairp (car rows)) (stringp (car (car rows))) (pairp (cdr (car rows))))
+       (let* ((r (car rows)) (cs (cdr r)) (andp (eq (car cs) ':and)) (ss (if andp (cdr cs) cs)))
+         (if (null ss) (error "def-text!: empty :j-calls row")
+           (m-jcall-rows ind (cdr rows)
+             (cons (cat ind "chk(" (m-jcall-list ss (if andp " && " (cat "\n" ind "    && ")) nil)
+                        ", \"" (car r) "\");\n") acc)))))
+      (t (error (cat "def-text!: bad :j-calls row " (str (car rows)))))))
+
+  (def- m-jrej-items (op xs acc)
+    (cond
+      ((null xs) (reverse acc))
+      ((and (pairp (car xs)) (eq (car (car xs)) ':raw) (m-len= (car xs) 2) (stringp (cadr (car xs))))
+       (m-jrej-items op (cdr xs) (cons (cadr (car xs)) acc)))
+      ((and (pairp (car xs)) (m-len= (car xs) 6))
+       (m-jrej-items op (cdr xs)
+         (cons (cat "call(AlienJniBridge.LEAF_" op ", " (m-join-toks (car xs) ", " nil) ") == -1L") acc)))
+      (t (error (cat "def-text!: bad :j-rej item " (str (car xs)))))))
+
+  ;; Expand one def-text! item into a compile-time string fragment; fail-closed on unknown tags or bad arity.
+  (def- m-text-item (it)
+    (cond
+      ((stringp it) (cat it "\n"))
+      ((not (pairp it)) (error (cat "def-text!: unexpected item " (str it))))
+      ((eq (car it) ':join)
+       (if (null (cdr it)) (error "def-text!: empty :join") (cat (m-join-toks (cdr it) "" nil) "\n")))
+      ((or (eq (car it) ':chk-fn) (eq (car it) ':chk-str))
+       (let ((rs (cdr it)))
+         (if (m-strs? rs 3)
+           (m-chk-rows (if (eq (car it) ':chk-str) 'str 'fn)
+                       (car rs) (cadr rs) (car (cdr (cdr rs))) (cdr (cdr (cdr rs))) nil)
+           (error (cat "def-text!: bad " (str (car it)) " form")))))
+      ((eq (car it) ':chk-pfx)
+       (if (m-strs? (cdr it) 1) (m-chk-rows 'pfx (cadr it) "" "" (cdr (cdr it)) nil) (error "def-text!: bad :chk-pfx")))
+      ((eq (car it) ':j-calls)
+       (if (m-strs? (cdr it) 1) (m-jcall-rows (cadr it) (cdr (cdr it)) nil) (error "def-text!: bad :j-calls")))
+      ((eq (car it) ':j-rej)
+       (let ((rs (cdr it)))
+         (if (and (m-len= rs 5) (m-strs? rs 4) (pairp (car (cdr (cdr (cdr (cdr rs)))))))
+           (let* ((ind (car rs)) (op (cadr rs)) (msg (car (cdr (cdr rs)))) (msep (car (cdr (cdr (cdr rs)))))
+                  (ps (m-jrej-items op (car (cdr (cdr (cdr (cdr rs))))) nil)))
+             (cat ind "chk(" (string-join ps (cat "\n" ind "    && ")) msep "\"" msg "\");\n"))
+           (error "def-text!: bad :j-rej"))))
+      (t (error (cat "def-text!: unknown tag " (str (car it)))))))
+
+  (def- m-text-all (xs acc)
+    (if (null xs) (string-join (reverse acc) "") (m-text-all (cdr xs) (cons (m-text-item (car xs)) acc))))
+
+  ;; Define a private fixture function whose body is compile-time folded into one string literal.
+  (defmacro def-text! (name &rest items)
+    (if (null items)
+      (error (cat "def-text!: empty body for " (str name)))
+      `(def- ,name () -> str ,(m-text-all items nil))))
+
+  ;; List needles absent from the source text, in the order they were requested.
+  (def missing-needles ((hay str) (xs (list str))) -> (list str)
+    (cond ((null xs) nil) ((s/contains hay (car xs)) (missing-needles hay (cdr xs)))
+          (t (cons (car xs) (missing-needles hay (cdr xs)))))))
