@@ -218,22 +218,6 @@
       ((and is-attr (fx= b 10)) "&#xA;")
       (t "")))
 
-  ;; True iff s is valid UTF-8 containing only legal XML 1.0 Fifth Edition Char scalars. An ST_Xstring (xstr) may
-  ;; also hold C0 controls, U+FFFE and U+FFFF, because the writer spells those _xHHHH_.
-  (def- xml-text-safe-loop ((s str) (i i64) (n i64) (xstr bool)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (if (fx< b 128)
-          (if (or xstr (fx>= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
-            (xml-text-safe-loop s (fx+ i 1) n xstr)
-            nil)
-          (let ((sz (utf8/utf8-len s i n)))
-            (if (or (fx= sz 0)
-                    (and (not xstr) (fx= sz 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191)
-                         (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 190) (fx= b2 191)))))
-              nil
-              (xml-text-safe-loop s (fx+ i sz) n xstr)))))))
-
   ;; Sum total byte lengths of a chunk list before calling bytes-concat (guarantees zero 64 MiB runtime raises).
   (def- chunks-byte-len ((xs (list str)) (acc i64)) -> i64
     (if (null xs) acc (chunks-byte-len (cdr xs) (fx+ acc (len (car xs))))))
@@ -242,6 +226,21 @@
   ;; It leaves out '_' and 239, the first byte of U+FFFE and U+FFFF, because they may start an ST_Xstring escape.
   (def- plain-text-byte? ((b i64)) -> bool
     (or (and (fx> b 62) (not (fx= b 95)) (not (fx= b 239))) (and (fx> b 39) (fx< b 60)) (fx= b 32)))
+
+  ;; Per-lane bit 7 of the result is 1 iff the masked lane of l (0..127) differs from byte c.
+  (defmacro swar8-ne (l c) `(u64+ (u64-xor ,l ,(* c 72340172838076673)) 9187201950435737471))
+
+  ;; True iff every byte of word w is ASCII that text copies as it is: no C0 control, '&', '<', '>' or '_'. Each lane is
+  ;; exact because no addition carries out of its lane.
+  (defmacro plain-xml-word? (w)
+    `(let* ((_w# ,w) (_l# (u64-and _w# 9187201950435737471)))
+       (u64= (u64-and (u64-or _w# (u64-not (u64-and (u64-and (u64+ _l# 6944656592455360608) (swar8-ne _l# 38))
+                                                    (u64-and (swar8-ne (u64-or _l# 144680345676153346) 62) (swar8-ne _l# 95)))))
+                      9259542123273814144) 0)))
+
+  ;; Skip whole plain words of text from i and return the start of the first word that needs a byte scan.
+  (def- skip-plain-words ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx>= (fx- n i) 8) (plain-xml-word? (bytes-u64-at s i))) (skip-plain-words s (fx+ i 8) n) i))
 
   ;; Push cp as the four uppercase hex digits of an ST_Xstring escape, starting at bit sh.
   (def- push-hex4 ((out !strbuf) (cp i64) (sh i64)) -> !strbuf
@@ -266,19 +265,28 @@
 
   ;; Push XML-escaped string s into out, encoding it as an ST_Xstring when xstr is set.
   (def- push-xml-escaped ((out !strbuf) (s str) (is-attr bool) (xstr bool)) -> !strbuf
-    (push-xml-esc-loop s 0 (len s) 0 is-attr xstr out))
+    (let ((n (len s)))
+      (push-xml-esc-loop s (if (or is-attr (fx< n 8)) 0 (skip-plain-words s 0 n)) n 0 is-attr xstr out)))
 
-  ;; Byte length push-xml-escaped would write for element text s, computed without building it. The scan stops once
-  ;; the length passes max-part-bytes, which already fails every preflight check.
-  (def- xml-escaped-len-loop ((s str) (i i64) (n i64) (xstr bool) (acc i64)) -> i64
-    (cond
-      ((or (fx>= i n) (fx> acc (max-part-bytes))) acc)
-      ((plain-text-byte? (byte s i)) (xml-escaped-len-loop s (fx+ i 1) n xstr (fx+ acc 1)))
-      (t
-       (let ((w (xml-esc-word (byte s i) nil)) (cp (if xstr (t/xlsx-xstring-escape-cp s i n) -1)))
-         (if (fx>= cp 0)
-           (xml-escaped-len-loop s (fx+ i (if (fx> cp 65533) 3 1)) n xstr (fx+ acc 7))
-           (xml-escaped-len-loop s (fx+ i 1) n xstr (fx+ acc (if (fx= (len w) 0) 1 (len w)))))))))
+  ;; Validate and measure text in one pass over s[i .. n). acc starts at n and grows by what each escape adds. The result
+  ;; is the escaped byte length L, or -1 - L when s is not valid UTF-8 or holds a character XML 1.0 forbids. An
+  ;; ST_Xstring (xstr) may hold C0 controls, U+FFFE and U+FFFF, because the writer spells those _xHHHH_.
+  (def- xml-scan-loop ((s str) (i i64) (n i64) (xstr bool) (ok bool) (acc i64)) -> i64
+    (if (fx>= i n) (if ok acc (fx- -1 acc))
+      (let* ((b (byte s i)) (sz (if (fx< b 128) 1 (utf8/utf8-len s i n))))
+        (if (and (plain-text-byte? b) (fx> sz 0)) (xml-scan-loop s (fx+ i sz) n xstr ok acc)
+          (let ((w (len (xml-esc-word b nil))))
+            (if (fx> w 0) (xml-scan-loop s (fx+ i 1) n xstr ok (fx+ acc (fx- w 1)))
+              (let ((cp (t/xlsx-xstring-escape-cp s i n)))
+                (xml-scan-loop s (fx+ i (if (fx= sz 0) 1 sz)) n xstr (and ok (fx> sz 0) (or xstr (fx< cp 0) (fx= cp 95)))
+                  (cond ((or (not xstr) (fx< cp 0)) acc) ((fx> cp 65533) (fx+ acc 4)) (t (fx+ acc 6)))))))))))
+
+  ;; Scan all of s, skipping plain words first when s is at least a word long. See xml-scan-loop for the result.
+  (def- xml-scan ((s str) (xstr bool)) -> i64
+    (let ((n (len s))) (xml-scan-loop s (if (fx< n 8) 0 (skip-plain-words s 0 n)) n xstr t n)))
+
+  ;; Escaped byte length out of an xml-scan result.
+  (def- scan-len ((r i64)) -> i64 (if (fx< r 0) (fx- -1 r) r))
 
   ;; Push ST_Xstring s as a <t>...</t> element with automatic xml:space="preserve" when whitespace needs preservation.
   (def- push-t-elem ((out !strbuf) (s str)) -> !strbuf
@@ -292,8 +300,8 @@
   ;; Deduplicated sharedStrings.xml collector and emitter
   ;; ---------------------------------------------------------------------------
 
-  ;; Shared string table builder state: string->index map, unique strings reversed, unique count, total count.
-  (struct SstState (idx-map (map str i64)) (strs-rev (list str)) (uniq i64) (total i64))
+  ;; Shared string table builder state: string->index map, unique strings reversed, escaped lengths reversed, unique count, total count.
+  (struct SstState (idx-map (map str i64)) (strs-rev (list str)) (lens-rev (list i64)) (uniq i64) (total i64))
 
   ;; Intern all plain XStr cell values from one sheet's cell vector into st, or return nil on text that is not a valid
   ;; ST_Xstring.
@@ -304,14 +312,15 @@
           (collect-sheet-sst cells (fx+ i 1) n st)
           (match (t/xlsxcell-val c)
             ((t/XStr sv)
-             (if (not (xml-text-safe-loop sv 0 (len sv) t)) nil
-               (let ((m (sststate-idx-map st)) (tot (fx+ (sststate-total st) 1)))
-                 (if (has m sv)
-                   (collect-sheet-sst cells (fx+ i 1) n
-                                      (make-sststate m (sststate-strs-rev st) (sststate-uniq st) tot))
-                   (let ((u (sststate-uniq st)))
+             (let ((m (sststate-idx-map st)) (tot (fx+ (sststate-total st) 1)))
+               (if (has m sv)
+                 (collect-sheet-sst cells (fx+ i 1) n
+                                    (make-sststate m (sststate-strs-rev st) (sststate-lens-rev st) (sststate-uniq st) tot))
+                 (let ((sr (xml-scan sv t)) (u (sststate-uniq st)))
+                   (if (fx< sr 0) nil
                      (collect-sheet-sst cells (fx+ i 1) n
-                                        (make-sststate (put m sv u) (cons sv (sststate-strs-rev st)) (fx+ u 1) tot)))))))
+                                        (make-sststate (put m sv u) (cons sv (sststate-strs-rev st))
+                                                       (cons sr (sststate-lens-rev st)) (fx+ u 1) tot)))))))
             (_ (collect-sheet-sst cells (fx+ i 1) n st)))))))
 
   ;; Intern all shared strings across all worksheets in tab order, or return nil on invalid text.
@@ -326,23 +335,23 @@
       (if (fx> (chunks-byte-len all 0) (max-part-bytes)) nil (bytes-concat (reverse all)))))
 
   ;; Emit all <si><t>...</t></si> entries in nursery-sized 64 KiB strbuf pages to avoid LOS copy amplification, or
-  ;; return nil when the part would pass max-part-bytes.
-  (def- emit-sst-items ((xs (list str)) (out !strbuf) (chunks (list str)) (tot i64)) -> (? str)
+  ;; return nil when the part would pass max-part-bytes. ls holds the escaped length of each string in xs.
+  (def- emit-sst-items ((xs (list str)) (ls (list i64)) (out !strbuf) (chunks (list str)) (tot i64)) -> (? str)
     (if (null xs)
       (join-part (strbuf-to-str (strbuf-push-str! out "</sst>")) chunks)
       (let* ((s (car xs))
-             (need (fx+ (xml-escaped-len-loop s 0 (len s) t 0) 48))
+             (need (fx+ (car ls) 48))
              (cur-len (fx+ tot (strbuf-len out))))
         (cond
           ((fx> (fx+ cur-len need) (max-part-bytes)) nil)
           ((fx>= (strbuf-len out) 60000)
            (let ((chunk (strbuf-to-str out)))
-             (emit-sst-items xs (strbuf-new 65536) (cons chunk chunks) (fx+ tot (len chunk)))))
+             (emit-sst-items xs ls (strbuf-new 65536) (cons chunk chunks) (fx+ tot (len chunk)))))
           (t
            (let* (((o1 !strbuf) (strbuf-push-str! out "<si>"))
                   ((o2 !strbuf) (push-t-elem o1 s))
                   ((o3 !strbuf) (strbuf-push-str! o2 "</si>")))
-             (emit-sst-items (cdr xs) o3 chunks tot)))))))
+             (emit-sst-items (cdr xs) (cdr ls) o3 chunks tot)))))))
 
   ;; Serialize xl/sharedStrings.xml from collected SstState using 64 KiB paged buffers, or nil past max-part-bytes.
   (def- emit-sst-xml ((st SstState)) -> (? str)
@@ -350,7 +359,7 @@
                      "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\""
                      (str (sststate-total st)) "\" uniqueCount=\"" (str (sststate-uniq st)) "\">"))
            ((sb !strbuf) (strbuf-push-str! (strbuf-new 65536) hdr)))
-      (emit-sst-items (reverse (sststate-strs-rev st)) sb nil 0)))
+      (emit-sst-items (reverse (sststate-strs-rev st)) (reverse (sststate-lens-rev st)) sb nil 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; Package metadata XML emitters ([Content_Types], _rels, workbook, styles)
@@ -483,12 +492,11 @@
         ((t/XDate ser) (if (or (fx= s 6) (fx= s 7)) s (date-style ser)))
         (_ (if (and (fx>= s 0) (fx<= s 8)) s 0)))))
 
-  ;; Emit the cell reference and optional s/t attributes, then append the caller's combined tag suffix.
-  (def- push-cell-open ((out !strbuf) (col-str str) (row-str str) (sty i64) (t-attr str) (suffix str)) -> !strbuf
+  ;; Emit the cell reference and optional s attribute, then append the caller's suffix (t attribute and opening tags).
+  (def- push-cell-open ((out !strbuf) (col-str str) (row-str str) (sty i64) (suffix str)) -> !strbuf
     (let* (((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! out "<c r=\"") col-str) row-str))
-           ((o2 !strbuf) (if (fx> sty 0) (strbuf-push-i64! (strbuf-push-str! o1 "\" s=\"") sty) o1))
-           ((o3 !strbuf) (if (fx> (len t-attr) 0) (strbuf-push-str! (strbuf-push-str! o2 "\" t=\"") t-attr) o2)))
-      (strbuf-push-str! o3 suffix)))
+           ((o2 !strbuf) (if (fx> sty 0) (strbuf-push-i64! (strbuf-push-str! o1 "\" s=\"") sty) o1)))
+      (strbuf-push-str! o2 suffix)))
 
   ;; Push a finite f64 into out using zero-alloc strbuf-push-i64! for exact integers and f64->str otherwise.
   (def- push-f64-val ((out !strbuf) (x f64)) -> !strbuf
@@ -507,27 +515,30 @@
           (raw-cell-coords-ok? cells (fx+ i 1) n)))))
 
   ;; Validate all cells and merge ranges ms, and bound the XML size est including <row r="N">...</row> wrappers.
-  ;; Returns an error text or nil.
+  ;; Returns an error text or nil. A shared string needs no scan here, because collect-sheet-sst validated it.
   (def- validate-sheet-cells ((cells (vec t/XlsxCell)) (i i64) (n i64) (prev-row i64) (use-sst bool) (sst-map (map str i64))
                               (ms (list t/XlsxRange)) (est i64)) -> (? str)
     (if (fx>= i n) (validate-sheet-merges ms est)
       (let* ((c (at cells i))
              (rnum (t/xlsxcell-row c))
              (form (t/xlsxcell-formula c))
-             (nest (fx+ est (fx+ (if (fx= rnum prev-row) 0 24) (cell-xml-bound c use-sst))))
+             (v (t/xlsxcell-val c))
+             (fscan (if (null form) 0 (xml-scan form nil)))
+             (vscan (match v ((t/XStr sv) (if (and use-sst (null form)) 0 (xml-scan sv t))) ((t/XErr ec) (xml-scan ec nil)) (_ 0)))
+             (nest (fx+ est (fx+ (if (fx= rnum prev-row) 0 24)
+                                 (cell-xml-bound v use-sst (if (null form) -1 (scan-len fscan)) (scan-len vscan)))))
              (err (cond
                     ((fx> nest (max-part-bytes)) "xlsx: worksheet XML exceeds 64 MiB limit")
-                    ((and (not (null form)) (not (xml-text-safe-loop form 0 (len form) nil)))
-                     "xlsx: invalid UTF-8 or XML 1.0 character in formula")
-                    (t (match (t/xlsxcell-val c)
+                    ((fx< fscan 0) "xlsx: invalid UTF-8 or XML 1.0 character in formula")
+                    (t (match v
                          ((t/XNum x) (if (t/xlsx-f64-finite? x) nil "xlsx: non-finite float cannot be written to XML"))
                          ((t/XDate x) (if (t/xlsx-f64-finite? x) nil "xlsx: non-finite date serial cannot be written to XML"))
                          ((t/XStr sv)
                           (cond
-                            ((not (xml-text-safe-loop sv 0 (len sv) t)) "xlsx: invalid UTF-8 or XML 1.0 character in string cell")
+                            ((fx< vscan 0) "xlsx: invalid UTF-8 or XML 1.0 character in string cell")
                             ((and use-sst (null form) (not (has sst-map sv))) "xlsx: internal sharedStrings index missing")
                             (t nil)))
-                         ((t/XErr ec) (if (xml-text-safe-loop ec 0 (len ec) nil) nil "xlsx: invalid UTF-8 or XML 1.0 character in error cell"))
+                         ((t/XErr _) (if (fx< vscan 0) "xlsx: invalid UTF-8 or XML 1.0 character in error cell" nil))
                          (_ nil))))))
         (if (not (null err)) err
           (validate-sheet-cells cells (fx+ i 1) n rnum use-sst sst-map ms nest)))))
@@ -543,21 +554,24 @@
           "xlsx: invalid merge range on write"
           (validate-sheet-merges (cdr ms) (fx+ est 48))))))
 
+  ;; Push the text of one validated value as it stands inside <v>...</v>.
+  (def- push-cell-val ((out !strbuf) (v t/XlsxCellVal)) -> !strbuf
+    (match v
+      ((t/XEmpty) out)
+      ((or (t/XNum x) (t/XDate x)) (push-f64-val out x))
+      ((t/XBool b) (strbuf-push-byte! out (if b 49 48)))
+      ((or (t/XStr sv) (t/XErr sv)) (push-xml-escaped out sv nil (t/xstr-p v)))))
+
   ;; Emit one validated formula cell (<c ...><f>...</f>[<v>...</v>]</c>) using 100% FBIP in-place strbuf writes.
   (def- emit-formula-cell ((out !strbuf) (col-str str) (row-str str) (sty i64) (form str) (v t/XlsxCellVal)) -> !strbuf
-    (let* ((cf (clean-formula form))
-           (t-attr (match v ((t/XStr _) "str") ((t/XBool _) "b") ((t/XErr _) "e") (_ "")))
-           ((o1 !strbuf) (push-cell-open out col-str row-str sty t-attr "\"><f>"))
-           ((o1b !strbuf) (push-xml-escaped o1 cf nil nil))
-           ((o2 !strbuf) (strbuf-push-str! o1b "</f>")))
-      (match v
-        ((t/XEmpty) (strbuf-push-str! o2 "</c>"))
-        ((or (t/XNum x) (t/XDate x))
-         (strbuf-push-str! (push-f64-val (strbuf-push-str! o2 "<v>") x) "</v></c>"))
-        ((t/XBool b)
-         (strbuf-push-str! o2 (if b "<v>1</v></c>" "<v>0</v></c>")))
-        ((or (t/XStr sv) (t/XErr sv))
-         (strbuf-push-str! (push-xml-escaped (strbuf-push-str! o2 "<v>") sv nil (t/xstr-p v)) "</v></c>")))))
+    (let* ((open (match v
+                   ((t/XStr _) "\" t=\"str\"><f>")
+                   ((t/XBool _) "\" t=\"b\"><f>")
+                   ((t/XErr _) "\" t=\"e\"><f>")
+                   (_ "\"><f>")))
+           ((o1 !strbuf) (push-xml-escaped (push-cell-open out col-str row-str sty open) (clean-formula form) nil nil)))
+      (if (t/xempty-p v) (strbuf-push-str! o1 "</f></c>")
+        (strbuf-push-str! (push-cell-val (strbuf-push-str! o1 "</f><v>") v) "</v></c>"))))
 
   ;; Emit one validated non-formula cell into out using sharedStrings when use-sst is true (100% FBIP writes).
   (def- emit-value-cell ((out !strbuf) (col-str str) (row-str str) (sty i64) (v t/XlsxCellVal)
@@ -565,33 +579,29 @@
     (match v
       ((t/XEmpty) out)
       ((or (t/XNum x) (t/XDate x))
-       (strbuf-push-str! (push-f64-val (push-cell-open out col-str row-str sty "" "\"><v>") x) "</v></c>"))
+       (strbuf-push-str! (push-f64-val (push-cell-open out col-str row-str sty "\"><v>") x) "</v></c>"))
       ((t/XBool b)
-       (push-cell-open out col-str row-str sty "b" (if b "\"><v>1</v></c>" "\"><v>0</v></c>")))
+       (push-cell-open out col-str row-str sty (if b "\" t=\"b\"><v>1</v></c>" "\" t=\"b\"><v>0</v></c>")))
       ((t/XErr ec)
-       (let (((o1 !strbuf) (push-cell-open out col-str row-str sty "e" "\"><v>")))
-         (strbuf-push-str! (push-xml-escaped o1 ec nil nil) "</v></c>")))
+       (strbuf-push-str! (push-xml-escaped (push-cell-open out col-str row-str sty "\" t=\"e\"><v>") ec nil nil) "</v></c>"))
       ((t/XStr sv)
        (if use-sst
-         (let ((idx (get sst-map sv)) ((o1 !strbuf) (push-cell-open out col-str row-str sty "s" "\"><v>")))
+         (let ((idx (get sst-map sv)) ((o1 !strbuf) (push-cell-open out col-str row-str sty "\" t=\"s\"><v>")))
            (strbuf-push-str! (strbuf-push-i64! o1 (if (null idx) 0 idx)) "</v></c>"))
-         (let* (((o2 !strbuf) (push-cell-open out col-str row-str sty "inlineStr" "\"><is>"))
+         (let* (((o2 !strbuf) (push-cell-open out col-str row-str sty "\" t=\"inlineStr\"><is>"))
                 ((o3 !strbuf) (push-t-elem o2 sv)))
            (strbuf-push-str! o3 "</is></c>"))))))
 
-  ;; Compute tight safe upper bound for one cell's XML bytes (exact for formulas/inline strings, tight for scalars).
-  (def- cell-xml-bound ((c t/XlsxCell) (use-sst bool)) -> i64
-    (let* ((f (t/xlsxcell-formula c))
-           (flen (if (null f) 0 (fx+ (xml-escaped-len-loop f 0 (len f) nil 0) 12)))
-           (vlen (match (t/xlsxcell-val c)
-                   ((t/XEmpty) 8)
-                   ((or (t/XNum _) (t/XDate _)) 32)
-                   ((t/XBool _) 16)
-                   ((t/XStr sv)
-                    (if (and use-sst (null f)) 20
-                      (fx+ (xml-escaped-len-loop sv 0 (len sv) t 0) 48)))
-                   ((t/XErr ec) (fx+ (xml-escaped-len-loop ec 0 (len ec) nil 0) 16)))))
-      (fx+ 32 (fx+ flen vlen))))
+  ;; Upper bound for one cell's XML bytes, tight for scalars and exact in the text part of formulas and inline strings.
+  ;; flen is the escaped length of its formula, or -1 for none, and vlen that of its text value.
+  (def- cell-xml-bound ((v t/XlsxCellVal) (use-sst bool) (flen i64) (vlen i64)) -> i64
+    (fx+ (if (fx< flen 0) 32 (fx+ flen 44))
+      (match v
+        ((t/XEmpty) 8)
+        ((t/XBool _) 16)
+        ((t/XErr _) (fx+ vlen 16))
+        ((t/XStr _) (if (and use-sst (fx< flen 0)) 20 (fx+ vlen 48)))
+        (_ 32))))
 
   ;; Stream validated sorted sheet cells in 64 KiB nursery-resident strbuf pages (zero LOS copy amplification).
   (def- emit-sheet-cells ((cells (vec t/XlsxCell)) (i i64) (n i64) (cur-row i64) (row-str str)
@@ -683,7 +693,7 @@
            (lvl (cond ((fx< lvl0 0) 0) ((fx> lvl0 9) 9) (t lvl0)))
            ((sst0 (map str i64)) (map))
            (st (if (not (null name-err)) nil
-                 (collect-wb-sst sheets 0 (if (xlsxwriteopts-use-shared-strings opts) nsheets 0) (make-sststate sst0 nil 0 0)))))
+                 (collect-wb-sst sheets 0 (if (xlsxwriteopts-use-shared-strings opts) nsheets 0) (make-sststate sst0 nil nil 0 0)))))
       (cond
         ((not (null name-err)) (values "" name-err))
         ((null st) (values "" "xlsx: invalid UTF-8 or XML 1.0 character in string cell"))

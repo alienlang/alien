@@ -261,8 +261,13 @@
          (wb1 (mk-wb (list (xw/xlsx-make-sheet "S1" (vec (xw/xlsx-str-cell 1 1 bad-utf8)) nil))))
          (wb2 (mk-wb (list (xw/xlsx-make-sheet "S1" (vec (xw/xlsx-str-cell 1 1 u-fffe)) nil))))
          (wb3 (mk-wb (list (xw/xlsx-make-sheet "S1" (vec (xw/xlsx-str-cell 1 1 u-surr)) nil))))
-         (wb4 (xw/xlsx-make-workbook (list (xw/xlsx-make-sheet (cat "Bad" (bytes-byte 255)) (vec) nil)))))
+         (wb4 (xw/xlsx-make-workbook (list (xw/xlsx-make-sheet (cat "Bad" (bytes-byte 255)) (vec) nil))))
+         (wb5 (mk-wb (list (xw/xlsx-make-sheet "A \"b's\" & <c>_x0041_" (vec) nil)))))
     (and
+      (chk "M3-escape-sheet-name"
+           (match (xw/xlsx-write-opts wb5 (xw/make-xlsxwriteopts 0 t))
+             ((r/Ok raw) (fx>= (string-find raw "name=\"A &quot;b&apos;s&quot; &amp; &lt;c&gt;_x005F_x0041_\"" 0) 0))
+             ((r/Err _) nil)))
       (chk "M3-reject-invalid-utf8-sst" (r/err-p (xw/xlsx-write wb1)))
       (chk "M3-reject-invalid-utf8-inline" (r/err-p (xw/xlsx-write-opts wb1 (xw/make-xlsxwriteopts 0 nil))))
       (chk "M3-escape-u-fffe" (r/ok-p (xw/xlsx-write wb2)))
@@ -293,6 +298,15 @@
                             ((r/Err e) e))))))))
     (if (and (vecp tr) (eq (vec-ref tr 0) 'ok)) (str (vec-ref tr 1)) "raise")))
 
+;; True iff an inline cell with n copies of u is written and one with n + 1 copies is over the part limit. The preflight
+;; counts 360 bytes of markup, so n is the largest count whose escaped text fits in 66,999,640 bytes.
+(def- limit-exact? ((u str) (n i64)) -> bool
+  (let ((write (lambda ((k i64)) -> (r/Result str str)
+                 (xw/xlsx-write-opts (mk-wb (list (xw/xlsx-make-sheet "S1" (vec (xw/xlsx-str-cell 1 1 (rep-dbl u k))) nil)))
+                                     (xw/make-xlsxwriteopts 0 nil)))))
+    (and (r/ok-p (write n))
+         (match (write (fx+ n 1)) ((r/Err e) (equal e "xlsx: worksheet XML exceeds 64 MiB limit")) (_ nil)))))
+
 ;; Each U+0001 takes 7 bytes in the package, so 9,571,429 of them pass the 67,000,000-byte part limit. The writer
 ;; must see that before it builds the escaped text, which for 40,000,000 passes the runtime string limit and raised.
 (def- test-xstring-limit () -> bool (!io !try)
@@ -302,6 +316,9 @@
                          (chk (cat "XSTR-40m-" name) (equal (write-controls mode 40000000) "err")))))
         (long-name (xa-try (lambda () -> bool (r/err-p (xw/xlsx-make-workbook (list (xw/xlsx-make-sheet (rep-dbl "n" 67108860) (vec) nil))))))))
     (and (mode-ok? 0 "shared") (mode-ok? 1 "inline") (mode-ok? 2 "formula")
+         (chk "XSTR-limit-plain" (limit-exact? "a" 66999640)) (chk "XSTR-limit-amp" (limit-exact? "&" 13399928))
+         (chk "XSTR-limit-literal-escape" (limit-exact? "_x0041_" 5153818))
+         (chk "XSTR-limit-noncharacter" (limit-exact? (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 190)) 9571377))
          (chk "XSTR-long-sheet-name" (and (vecp long-name) (eq (vec-ref long-name 0) 'ok) (not (null (vec-ref long-name 1))))))))
 
 ;; M4: Shared formulas (<f t="shared" ref="..." si="0">) translate relative refs cleanly to followers and round-trip.
@@ -773,7 +790,51 @@
       (chk "SUMIF-oversized-crit-no-false-cycle-xfd5" (cell-is? ev-overcap "S1" "XFD5" (xt/XNum 7.0)))
       (chk "SUMIF-oversized-crit-no-false-cycle-c7" (cell-is? ev-overcap "S1" "C7" (xt/XNum 8.0))))))
 
-;; Run all 20 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
+;; (raw . written) pairs for a cached string: text that needs an escape, and look-alikes the writer copies as they are.
+(def- lane-specials () -> (list (pair str str))
+  (let ((nonchar (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 191))) (bom (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191)))
+        (acc (cat (bytes-byte 195) (bytes-byte 169))))
+    (list (cons "&" "&amp;") (cons "<" "&lt;") (cons ">" "&gt;") (cons (bytes-byte 13) "&#xD;") (cons (bytes-byte 1) "_x0001_")
+          (cons (bytes-byte 31) "_x001F_") (cons nonchar "_xFFFF_") (cons "_x0041_" "_x005F_x0041_") (cons "_" "_") (cons bom bom)
+          (cons (bytes-byte 10) (bytes-byte 10)) (cons "\"" "\"") (cons "'" "'") (cons "~" "~") (cons acc acc))))
+
+;; True iff a string cell, a cached string and a formula holding a ++ special ++ z are written exactly as expected.
+(def- lane-written? ((a str) (z str) (ps (list (pair str str)))) -> bool
+  (if (null ps) t
+    (let* ((v (cat a (car (car ps)) z)) (w (cat a (cdr (car ps)) z)) (f (cat a "&<_x0041_>" z))
+           (wb (mk-wb (list (xw/xlsx-make-sheet "S1" (vec (xw/xlsx-str-cell 1 1 v) (xw/xlsx-formula-cell 1 2 f (xt/XStr v))) nil))))
+           (exp (cat "t=\"str\"><f>" a "&amp;&lt;_x0041_&gt;" z "</f><v>" w "</v></c>")))
+      (and (match (xw/xlsx-write-opts wb (xw/make-xlsxwriteopts 0 nil))
+             ((r/Ok raw) (and (fx>= (string-find raw (cat ">" w "</t></is>") 0) 0) (fx>= (string-find raw exp 0) 0)))
+             ((r/Err _) nil))
+           (match (xw/xlsx-write-opts wb (xw/make-xlsxwriteopts 0 t))
+             ((r/Ok raw) (fx>= (string-find raw (cat ">" w "</t></si>") 0) 0))
+             ((r/Err _) nil))
+           (lane-written? a z (cdr ps))))))
+
+;; True iff the writer rejects cell c with an error that ends in part, whether or not strings are shared.
+(def- lane-rejected? ((c xt/XlsxCell) (part str)) -> bool
+  (let ((wb (mk-wb (list (xw/xlsx-make-sheet "S1" (vec (xw/xlsx-str-cell 1 1 "ok") c) nil))))
+        (msg (cat "xlsx: invalid UTF-8 or XML 1.0 character in " part)))
+    (and (match (xw/xlsx-write-opts wb (xw/make-xlsxwriteopts 0 nil)) ((r/Err e) (equal e msg)) (_ nil))
+         (match (xw/xlsx-write-opts wb (xw/make-xlsxwriteopts 0 t)) ((r/Err e) (equal e msg)) (_ nil)))))
+
+;; Put every special text at offset p of a string with q bytes after it, so it lands in every lane of the 8-byte word
+;; scan and in the scalar tail. A bad byte there must be rejected in each kind of cell.
+(def- test-escape-lanes ((p i64) (q i64)) -> bool !io
+  (cond
+    ((fx> p 17) t)
+    ((fx> q 9) (test-escape-lanes (fx+ p 1) 0))
+    (t (let* ((a (sub "abcdefgh 12345.ijk" 0 p)) (z (sub "XYZ;(9)=?m" 0 q)) (bad (cat a (bytes-byte 255) z)) (ctl (cat a (bytes-byte 1) z)))
+         (and (chk (cat "escape-lanes " (str p) "/" (str q)) (lane-written? a z (lane-specials)))
+              (chk (cat "reject-lanes " (str p) "/" (str q))
+                   (and (lane-rejected? (xw/xlsx-str-cell 1 2 bad) "string cell") (lane-rejected? (xw/xlsx-err-cell 1 2 ctl) "error cell")
+                        (lane-rejected? (xw/xlsx-formula-cell 1 2 bad (xt/XEmpty)) "formula")
+                        (lane-rejected? (xw/xlsx-formula-cell 1 2 ctl (xt/XStr "v")) "formula")
+                        (lane-rejected? (xw/xlsx-formula-cell 1 2 "A1" (xt/XStr bad)) "string cell")))
+              (test-escape-lanes p (fx+ q 1)))))))
+
+;; Run all 21 runtime/semantic review regressions under timing scale factor tscale (1 native, 10 under QEMU).
 (def- run-all ((tscale i64)) -> str (!io !try)
   (let* ((r1 (test-c1)) (r2 (test-c2)) (r3 (test-h1)) (r4 (test-h2 tscale))
          (r5 (test-h3)) (r6 (test-h4)) (r7 (test-h5 tscale)) (r8 (test-m2))
@@ -781,8 +842,8 @@
          (r13 (test-xml-stream)) (r14 (test-sec-wc-depth tscale))
          (r15 (test-slice-iso-cross-sheet)) (r16 (test-power-round-extremes))
          (r17 (test-round-shortest-decimal)) (r18 (and (test-xml-stream-spec) (test-xml-stream-spec-pins)))
-         (r19 (test-sumif-deps-and-errors)) (r20 (test-xstring-limit)))
-    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20)
+         (r19 (test-sumif-deps-and-errors)) (r20 (test-xstring-limit)) (r21 (test-escape-lanes 0 0)))
+    (if (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11 r12 r13 r14 r15 r16 r17 r18 r19 r20 r21)
       "ALL_TESTS_PASSED"
       (error "REGRESSION_SUITE_FAILED"))))
 

@@ -213,6 +213,15 @@
          (_ (assert-eq (match r5 ((r/Err msg) (equal msg "xlsx: formula exceeds max token count")) (_ nil)) "tok8193")))
     0))
 
+;; True iff "=<name>(1)" parses as one call, so the identifier scan did not stop inside name.
+(def- one-call? ((name str)) -> bool
+  (match (xfp/xlsx-parse-formula-ast (cat "=" name "(1)") 64) ((r/Ok (xfp/FCall _ args)) (fx= (length args) 1)) (_ nil)))
+
+;; Verify that '.', a digit and a letter continue an identifier at its second, third and fourth byte.
+(def- check-short-idents () -> i64
+  (assert-eq (and (one-call? "A.B") (one-call? "AB.C") (one-call? "ABC.D") (one-call? "AB1") (one-call? "ABC") (one-call? "AB"))
+             "short identifier boundary"))
+
 ;; Compute the golden SHA-256 parity digest and exact runtime case count across all corpus categories.
 (def- compute-golden () -> (values str i64)
   (let* ((pairs (vec (cons 127 128) (cons 255 127) (cons 255 255) (cons 128 127) (cons 127 127)
@@ -230,7 +239,7 @@
 
 ;; Entrypoint executing all Wave-8P SWAR, carry-trap, boundary, O(1)-stack, and golden-digest assertions.
 (def main () -> str
-  (let ((_ (check-o1-stack)))
+  (let* ((_ (check-o1-stack)) (_s (check-short-idents)))
     (bind (got cnt) (compute-golden)
       (let* ((_1 (assert-eq (fx= cnt 12520) (cat "count mismatch: got " (str cnt))))
              (_2 (assert-eq (equal got "058514ac9a99197c2bcb13878abe4fed7b5fe63b782802edea3054a6d3a7ed84")
