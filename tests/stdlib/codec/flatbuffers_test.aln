@@ -254,6 +254,16 @@
               (_ nil)))
            (_ nil)))))
 
+;; An unset union has no value reference even when the helper receives a target.
+(def- unset-union? () -> bool
+  (match (fb/finish (fb/table-obj (fb/union-slots 0 0 (fb/table-obj nil))))
+    ((r/Ok b) (let ((root (tab (fb/root b 0 (len b)))))
+                (and (not (null root)) (not (fb/has? root 1))
+                     (match (fb/get-union root 0)
+                       ((r/Ok u) (and (fx= (car u) 0) (null (cdr u))))
+                       (_ nil)))))
+    (_ nil)))
+
 ;; Runs every check.
 (def main () -> str
   (cond
@@ -261,6 +271,7 @@
     ((not (scalars?)) "FAIL: scalar round trip")
     ((not (vectors?)) "FAIL: strings and vectors")
     ((not (unions?)) "FAIL: unions and nested tables")
+    ((not (unset-union?)) "FAIL: NONE union carries a value reference")
     ((not (hostile?)) "FAIL: hostile tables")
     ((not (hostile-refs?)) "FAIL: hostile references")
     ((not (match (fb/finish (vector-obj)) ((r/Ok b) (truncation? b (len b))) (_ nil))) "FAIL: truncation sweep")
