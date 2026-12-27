@@ -518,6 +518,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   into RGB. The pixels equal a full decode with the same turn and resize. Still pictures with an `ALPH` plane, which
   had no thumbnails before, work the same way. The portable lossless decoder also
   got faster: areas of one colour are filled at once, and pictures with noisy alpha need about a quarter fewer instructions.
+- Lossy WebP pictures with much detail decode faster where the kernel is missing, as in Wasm: large coefficients are read
+  in registers, which makes a picture of noise about 3 times as fast at quality 95 to 100 and 1.5 times at 75. Thumbnails
+  now pay 32 work units per byte of the lossy picture data, so the default limit refuses a 32 MB file of noise before it
+  is decoded, while a 48-megapixel photo may take up to 10.6 MB. Full lossy decode admission also counts padded
+  macroblocks and cropped pixels. PNG and WebP thumbnails share one sampler.
 - The audio web test shims now run the live host and hand back what they saw, without judging it. Alien encodes
   each oracle event record, decodes the slab bytes that come back, checks the GC gate's processor counters and
   every worklet ordering log, and settles the live Studio page from its raw text. No check got weaker, and a few

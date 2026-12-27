@@ -184,6 +184,8 @@
     ;; A window smaller than the image goes to the standard decoder: stored blocks, then Huffman blocks with short distances.
     (let ((small (cat (bytes-byte 8) (bytes-byte 29))) (flat (rep (cat (bytes-byte 0) (rep "abcdefg" 73 nil) "abcdef") 900 nil)))
       (one-stream (stored raw 65535 small) h 4096 "small window, stored")
+      (let ((p (png-of 517 301 8 2 nil (stored (sub raw 0 (fx- (len raw) 1552)) 65535 small) 4096 nil)))
+        (check (equal (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 100000000)) "png: decompressed scanline byte count mismatch") "small window, one row missing"))
       (let* ((z (defl/zlib-compress flat)) (p (png-of 517 900 8 0 nil (cat (bytes-byte 88) (bytes-byte 9) (sub z 2 (len z))) 50 nil))) (same p (full p "8 KiB window") 60 60 8 "8 KiB window")))
     ;; Rows longer than the window, and a single row, column and pixel.
     (let* ((r (raw-of 20001 5 16 6 1 nil 255)) (p (png-of 20001 5 16 6 nil (defl/zlib-compress-level r 1) 4096 nil))) (same p (full p "wide") 300 3 1 "wide") (same p (full p "wide") 3 300 7 "wide"))
@@ -268,8 +270,8 @@
     (check (mf/frame-equal? (mt/thumbresult-frame u) (mt/thumbresult-frame s)) "large thumbnail without eXIf")
     (check (and (fx= (mt/thumbresult-orientation u) 1) (not (mt/thumbresult-orient-applied u))) "large thumbnail without eXIf reports no turn")
     (check (equal (err-text (mt/media-decode-thumbnail lace 256 256 t dl)) mem-err) "large interlaced picture")
-    ;; Window, tables and pages, six rows, two outputs, taps and 4 KiB.
-    (let* ((b (budget p)) (out (fx* (fx* 211 256) 3)) (need (fx+ (mdc/pngbudget-rows-bytes b) (fx+ (fx+ 4096 (fx* 2 out)) (fx* 8 256))))
+    ;; Window, tables and pages, six rows, the output, 32 bytes per output column and row, and 4 KiB.
+    (let* ((b (budget p)) (out (fx* (fx* 211 256) 3)) (need (fx+ (mdc/pngbudget-rows-bytes b) (fx+ (fx+ 4096 out) (fx* 32 (fx+ 211 256)))))
            (run (lambda ((mem i64) (work i64)) -> str (err-text (mt/media-decode-thumbnail p 256 256 t (lim-of mem work))))))
       (check (and (fx> need 589824) (fx< need 1200000)) (cat "rows memory " (str need)))
       ;; 168 bytes per IDAT chunk and 1 KiB of headers; the walk plus one unit per input byte.
@@ -501,7 +503,7 @@
 (def main-heap () -> str (!io !fs-ro)
   (let* ((p (read-file (car (cli-args)))) (b (budget p)) (out (fx* (fx* 256 256) 4)))
     (check (equal (err-text (mt/media-decode-thumbnail p 256 256 t (mt/tile-default-limits))) "png: zlib: adler-32 mismatch") "heap file")
-    (cat "MEDIA_PNG_ROWS_HEAP input=" (str (len p)) " admitted=" (str (fx+ (mdc/pngbudget-rows-bytes b) (fx+ 4096 (fx+ (fx* 2 out) 2048)))))))
+    (cat "MEDIA_PNG_ROWS_HEAP input=" (str (len p)) " admitted=" (str (fx+ (mdc/pngbudget-rows-bytes b) (fx+ 4096 (fx+ out (fx* 32 512))))))))
 
 ;; Runs every group and returns the marker.
 (def main () -> str (!io)
@@ -512,6 +514,7 @@
   (test-charges)
   (test-arguments)
   (test-damage)
+  (check (pr/png-rows-blend-error-selftest) "finished PNG lines are not blended after a filter error")
   (test-late-errors)
   (test-details)
   (test-many-chunks)

@@ -8,7 +8,7 @@
           vp8-load-part-st! vp8-store-part-st! vp8-parse-mb-res! vp8-clear-mb-coeffs!
           vp8-recon-mb-y! vp8-recon-mb-uv! vp8-store-lf-meta! vp8-p0-min-ok?
           vp8-decode-yuv-limits vp8-decode-rgba-stream vp8-decode-rgba-stream-opts
-          vp8-decode-rgba-stream-alpha vp8-decode-rgba-stream-alpha-tbl vp8-make-tables vp8-rows-thumb)
+          vp8-decode-rgba-stream-alpha vp8-decode-rgba-stream-alpha-tbl vp8-make-tables vp8-rows-thumb vp8-slow-bytes)
   (import result :as res)
   (import media_geom :as mg)
   (import webp_vp8_tables :as tbl)
@@ -38,7 +38,7 @@
   ;; Immutable per-frame decode tables bundled for compact parameter passing.
   (struct Vp8Tables
     (norm u8-vec) (norm256 u8-vec) (zz u8-vec) (bands33 u8-vec) (bm-probs u8-vec) (bm-tree i64-vec)
-    (c3 u8-vec) (c4 u8-vec) (c5 u8-vec) (c6 u8-vec))
+    (c1 u8-vec) (c2 u8-vec) (c3 u8-vec) (c4 u8-vec) (c5 u8-vec) (c6 u8-vec))
 
   ;; Builds immutable shared VP8 lookup tables once per frame or animation (reusing norm256[0..127] as norm).
   (def vp8-make-tables () -> Vp8Tables
@@ -46,7 +46,7 @@
       (make-vp8tables n256 n256
                       (tbl/vp8-zigzag) (tbl/vp8-bands-33)
                       (tbl/vp8-b-mode-probs) (tbl/vp8-b-mode-tree)
-                      (tbl/vp8-cat3-probs) (tbl/vp8-cat4-probs)
+                      (u8-vec-make 1 159) (u8-vec-set (u8-vec-make 2 165) 1 145) (tbl/vp8-cat3-probs) (tbl/vp8-cat4-probs)
                       (tbl/vp8-cat5-probs) (tbl/vp8-cat6-probs))))
 
   ;; Internal alias keeping single-frame callers concise.
@@ -574,14 +574,60 @@
            (mag (i64-vec-ref sm 6)))
       (tok-op! s sm (fx- -1 mag) norm)))
 
-  ;; Decodes sign bit for a known magnitude in registers (exact upstream libwebp VP8GetSigned unconditional 1-bit shift).
-  (def- finish-mag-sign! ((st !i64-vec) (pos i64) (val i64) (rng i64) (bits i64) (mag i64)) -> !i64-vec
-    (let* ((sp (fxshr (fx+ rng 1) 1))
-           (bsp (fxshl sp bits))
-           (neg (fx>= val bsp))
-           (r1 (if neg (fx- rng sp) sp))
-           (v1 (if neg (fx- val bsp) val)))
-      (store-bool-st! st pos v1 (fxshl r1 1) (fx- bits 1) 0 (if neg (fx- 0 mag) mag))))
+  ;; Decodes the sign of magnitude mag in registers (exact upstream libwebp VP8GetSigned unconditional 1-bit shift).
+  (defmacro mag-signed (pos val rng bits mag)
+    `(let* ((r0# ,rng) (v0# ,val) (b0# ,bits) (sp# (fxshr (fx+ r0# 1) 1)) (bsp# (fxshl sp# b0#)))
+       (if (fx>= v0# bsp#)
+         (values (fx- 0 ,mag) ,pos (fx- v0# bsp#) (fxshl (fx- r0# sp#) 1) (fx- b0# 1))
+         (values ,mag ,pos v0# (fxshl sp# 1) (fx- b0# 1)))))
+
+  ;; Decodes extra bits tab[i..] of a magnitude that starts at base, then its sign, in registers. Returns the signed magnitude
+  ;; and the new state, or magnitude 0 when the last bytes of the partition are left to the EOF-safe decoder.
+  (def- cat-mag ((s str) (end i64) (tab u8-vec) (norm256 u8-vec) (base i64) (i i64) (acc i64)
+                 (pos i64) (val i64) (rng i64) (bits i64)) -> (values i64 i64 i64 i64 i64)
+    (cond
+      ((fx< bits 0)
+       (if (fx<= (fx+ pos 4) end)
+         (cat-mag s end tab norm256 base i acc (fx+ pos 4) (fxor (fxshl val 32) (bytes-u32be-at s pos)) rng (fx+ bits 32))
+         (values 0 pos val rng bits)))
+      ((fx>= i (u8-vec-len tab)) (let ((m (fx+ base acc))) (mag-signed pos val rng bits m)))
+      (t (if-bool-bit-nr! v1 r1 b1 val rng bits (u8-vec-ref tab i) norm256
+           (cat-mag s end tab norm256 base (fx+ i 1) (fxshl acc 1) pos v1 r1 b1)
+           (cat-mag s end tab norm256 base (fx+ i 1) (fxor (fxshl acc 1) 1) pos v1 r1 b1)))))
+
+  ;; Decodes a coefficient of magnitude >= 5 (after p[3] == 1) and its sign in registers; returns as cat-mag. A decision takes up to
+  ;; 7 bits and needs bits >= 0 before it, so at least 14 pay for the three here.
+  (def- mag-ge5 ((s str) (end i64) (probs u8-vec) (pbase i64) (t0 Vp8Tables)
+                 (pos i64) (val i64) (rng i64) (bits i64)) -> (values i64 i64 i64 i64 i64)
+    (let ((norm256 (vp8tables-norm256 t0)))
+      (if-bool-bit-nr! v1 r1 b1 val rng bits (u8-vec-ref probs (fx+ pbase 6)) norm256
+        (if-bool-bit-nr! v2 r2 b2 v1 r1 b1 (u8-vec-ref probs (fx+ pbase 7)) norm256
+          (cat-mag s end (vp8tables-c1 t0) norm256 5 0 0 pos v2 r2 b2)
+          (cat-mag s end (vp8tables-c2 t0) norm256 7 0 0 pos v2 r2 b2))
+        (if-bool-bit-nr! v2 r2 b2 v1 r1 b1 (u8-vec-ref probs (fx+ pbase 8)) norm256
+          (if-bool-bit-nr! v3 r3 b3 v2 r2 b2 (u8-vec-ref probs (fx+ pbase 9)) norm256
+            (cat-mag s end (vp8tables-c3 t0) norm256 11 0 0 pos v3 r3 b3)
+            (cat-mag s end (vp8tables-c4 t0) norm256 19 0 0 pos v3 r3 b3))
+          (if-bool-bit-nr! v3 r3 b3 v2 r2 b2 (u8-vec-ref probs (fx+ pbase 10)) norm256
+            (cat-mag s end (vp8tables-c5 t0) norm256 35 0 0 pos v3 r3 b3)
+            (cat-mag s end (vp8tables-c6 t0) norm256 67 0 0 pos v3 r3 b3))))))
+
+  ;; Decodes a coefficient of magnitude >= 2 (after p[2] == 1) and its sign in registers; returns as cat-mag.
+  (def- mag-ge2 ((s str) (end i64) (probs u8-vec) (pbase i64) (t0 Vp8Tables)
+                 (pos i64) (val i64) (rng i64) (bits i64)) -> (values i64 i64 i64 i64 i64)
+    (let ((norm256 (vp8tables-norm256 t0)))
+      (cond
+        ((fx>= bits 21)
+         (if-bool-bit-nr! v1 r1 b1 val rng bits (u8-vec-ref probs (fx+ pbase 3)) norm256
+           (if-bool-bit-nr! v2 r2 b2 v1 r1 b1 (u8-vec-ref probs (fx+ pbase 4)) norm256
+             (mag-signed pos v2 r2 b2 2)
+             (if-bool-bit-nr! v3 r3 b3 v2 r2 b2 (u8-vec-ref probs (fx+ pbase 5)) norm256
+               (mag-signed pos v3 r3 b3 3)
+               (mag-signed pos v3 r3 b3 4)))
+           (mag-ge5 s end probs pbase t0 pos v1 r1 b1)))
+        ((fx<= (fx+ pos 4) end)
+         (mag-ge2 s end probs pbase t0 (fx+ pos 4) (fxor (fxshl val 32) (bytes-u32be-at s pos)) rng (fx+ bits 32)))
+        (t (values 0 pos val rng bits)))))
 
   ;; EOF-safe magnitude >= 2 + sign bit decoder operating on st[0..6].
   (def- decode-mag-ge2-slow! ((s str) (st !i64-vec) (probs u8-vec) (pbase i64) (t0 Vp8Tables)) -> !i64-vec
@@ -597,24 +643,6 @@
                (mag (i64-vec-ref sm 6)))
           (tok-op! s sm (fx- -1 mag) norm))
         (decode-mag-ge5-signed! s s1 probs pbase t0))))
-
-  ;; Decodes coefficient magnitude >= 2 (after p[2] == 1) + sign bit in registers (eof == 0), leaving signed coeff in st[6].
-  (def- decode-mag-ge2! ((s str) (st !i64-vec) (probs u8-vec) (pbase i64) (t0 Vp8Tables)
-                         (pos i64) (val i64) (rng i64) (bits i64)) -> !i64-vec
-    (let ((norm256 (vp8tables-norm256 t0)))
-      (if (fx>= bits 21)
-        (if-bool-bit-nr! v1 r1 bi1 val rng bits (u8-vec-ref probs (fx+ pbase 3)) norm256
-          (if-bool-bit-nr! v2 r2 bi2 v1 r1 bi1 (u8-vec-ref probs (fx+ pbase 4)) norm256
-            (finish-mag-sign! st pos v2 r2 bi2 2)
-            (if-bool-bit-nr! v3 r3 bi3 v2 r2 bi2 (u8-vec-ref probs (fx+ pbase 5)) norm256
-              (finish-mag-sign! st pos v3 r3 bi3 3)
-              (finish-mag-sign! st pos v3 r3 bi3 4)))
-          (decode-mag-ge5-signed! s (store-bool-st! st pos v1 r1 bi1 0 0) probs pbase t0))
-        (let ((end (i64-vec-ref st 1)))
-          (if (fx<= (fx+ pos 4) end)
-            (decode-mag-ge2! s st probs pbase t0 (fx+ pos 4)
-                             (fxor (fxshl val 32) (bytes-u32be-at s pos)) rng (fx+ bits 32))
-            (decode-mag-ge2-slow! s (store-bool-st! st pos val rng bits 0 0) probs pbase t0))))))
 
   ;; Exact EOF-safe slow loop operating on Boolean state in mbst[0..6] (last 0..3 bytes of partition).
   (def- get-coeffs-slow-st! ((s str) (mbst !i64-vec) (probs u8-vec) (t0 Vp8Tables)
@@ -737,11 +765,11 @@
        (parse-mb-blocks-fast! ,s m1# ,probs ,norm256 ,t0 ndq#
                               (fxor (fx+ ,bidx 1) (fxor (fxshl nf# 8) 4259840)) ,pos ,val ,rng ,bits)))
 
-  ;; Non-recursive cold step handler for coefficient magnitude >= 2 + sign (returns updated mbst for O(1) Wasm32 stack).
+  ;; EOF-safe step for a coefficient of magnitude >= 2 and its sign (returns updated mbst for O(1) Wasm32 stack).
   (def- parse-mb-ge2-step! ((s str) (mbst !i64-vec) (probs u8-vec) (t0 Vp8Tables)
                             (dq-f i64) (bidx i64) (n i64) (pbase i64)
                             (pos i64) (val i64) (rng i64) (bits i64)) -> !i64-vec
-    (let* (((sv !i64-vec) (decode-mag-ge2! s mbst probs pbase t0 pos val rng bits))
+    (let* (((sv !i64-vec) (decode-mag-ge2-slow! s (store-bool-st! mbst pos val rng bits 0 0) probs pbase t0))
            (smag (i64-vec-ref sv 6))
            (dq (if (fx> n 0) (fxand (fxshr dq-f 16) 65535) (fxand dq-f 65535)))
            (c (pred/vp8-s16 (fx* smag dq)))
@@ -764,14 +792,21 @@
            (parse-mb-blocks-fast! ,s (i64-vec-set ,mbst (fx+ dst# (zz-inl ,n)) c#) ,probs ,norm256 ,t0 ,dq-f
                                   (fxor ,bidx (fxor (fxshl (fx+ ,n 1) 8) 1507328))
                                   ,pos v4# (fxshl r4# 1) (fx- bi3# 1)))
-         (let* (((m1# !i64-vec) (parse-mb-ge2-step! ,s ,mbst ,probs ,t0 ,dq-f ,bidx ,n ,pbase ,pos v3# r3# bi3#))
-                (ef# (i64-vec-ref m1# 5)))
-           (if (fx= ef# 0)
-             (let ((p6# (fx+ (i64-vec-ref m1# 0) 0)) (v6# (fx+ (i64-vec-ref m1# 2) 0))
-                   (r6# (fx+ (i64-vec-ref m1# 3) 0)) (bi6# (fx+ (i64-vec-ref m1# 4) 0)))
-               (parse-mb-blocks-fast! ,s m1# ,probs ,norm256 ,t0 ,dq-f
+         (bind ((mag# i64) (p6# i64) (v6# i64) (r6# i64) (bi6# i64))
+               (mag-ge2 ,s (i64-vec-ref ,mbst 1) ,probs ,pbase ,t0 ,pos v3# r3# bi3#)
+           (if (not (fx= mag# 0))
+             (let ((dq# (if (fx> ,n 0) (fxand (fxshr ,dq-f 16) 65535) (fxand ,dq-f 65535)))
+                   (dst# (if (fx= ,bidx 24) 8 (fx+ 64 (fxshl ,bidx 4)))))
+               (parse-mb-blocks-fast! ,s (i64-vec-set ,mbst (fx+ dst# (zz-inl ,n)) (pred/vp8-s16 (fx* mag# dq#))) ,probs ,norm256 ,t0 ,dq-f
                                       (fxor ,bidx (fxor (fxshl (fx+ ,n 1) 8) 2949120)) p6# v6# r6# bi6#))
-             m1#)))))
+             (let* (((m1# !i64-vec) (parse-mb-ge2-step! ,s ,mbst ,probs ,t0 ,dq-f ,bidx ,n ,pbase ,pos v3# r3# bi3#))
+                    (ef# (i64-vec-ref m1# 5)))
+               (if (fx= ef# 0)
+                 (let ((p7# (fx+ (i64-vec-ref m1# 0) 0)) (v7# (fx+ (i64-vec-ref m1# 2) 0))
+                       (r7# (fx+ (i64-vec-ref m1# 3) 0)) (bi7# (fx+ (i64-vec-ref m1# 4) 0)))
+                   (parse-mb-blocks-fast! ,s m1# ,probs ,norm256 ,t0 ,dq-f
+                                          (fxor ,bidx (fxor (fxshl (fx+ ,n 1) 8) 2949120)) p7# v7# r7# bi7#))
+                 m1#)))))))
 
   ;; Cold tail-called EOF fallback for mid-block slow residual decoding (keeps parse-mb-blocks-fast! 100% call-free!).
   (def- parse-mb-eof-slow! ((s str) (mbst !i64-vec) (probs u8-vec) (t0 Vp8Tables)
@@ -1865,6 +1900,21 @@
                     ((m4 !i64-vec) (if has-nz (clear-mb-coeffs! m3 0) m3)))
                (decode-mbs-rows! s p0st parts m4 hdr t0 v8tab (fx+ xyf 2) y4 lf-prev pl y k tp out))))))))
 
+  ;; Bytes that the slow bit reader takes in the keyframe s[start..end): those of the token partitions that start with byte 255 and
+  ;; carry a macroblock row. No encoder writes them. 0 when the header is damaged, which decoding reports.
+  (def vp8-slow-bytes ((s str) (start i64) (end i64)) -> i64
+    (match (vp8-parse-frame-hdr s start end)
+      ((res/Err _) 0)
+      ((res/Ok ph)
+       (let* ((hdr (car (car ph))) (n (vp8hdr-n-parts hdr)) (mb-h (vp8hdr-mb-h hdr)))
+         (sum-slow-parts s (vp8hdr-part-starts hdr) (vp8hdr-part-ends hdr) (if (fx< n mb-h) n mb-h) 0)))))
+
+  ;; Adds the sizes of partitions 0..n-1 that start with byte 255 to acc.
+  (def- sum-slow-parts ((s str) (starts i64-vec) (ends i64-vec) (n i64) (acc i64)) -> i64
+    (if (fx<= n 0) acc
+      (let* ((p (i64-vec-ref starts (fx- n 1))) (k (fx- (i64-vec-ref ends (fx- n 1)) p)))
+        (sum-slow-parts s starts ends (fx- n 1) (if (and (fx> k 0) (fx= (byte s p) 255)) (fx+ acc k) acc)))))
+
   ;; Samples the VP8 keyframe s[start..end) by plan pl and returns the output, with the alpha plane given (empty = opaque).
   ;; Needs less than 1,536 bytes per macroblock column.
   (def vp8-rows-thumb ((s str) (start i64) (end i64) (pl rs/RowSample) (alpha u8-vec)) -> (res/Result u8-vec str)
@@ -1873,8 +1923,7 @@
       ((res/Ok ph)
        (let* ((hdr (car (car ph))) (t0 (cdr (car ph))) (mb-w (vp8hdr-mb-w hdr)) (n (vp8hdr-n-parts hdr))
               (starts (vp8hdr-part-starts hdr)) (ends (vp8hdr-part-ends hdr)))
-         (if (not (vp8-p0-min-ok? (cdr ph) (fx* mb-w (vp8hdr-mb-h hdr))))
-           (vp8-err "webp: premature end of VP8 partition 0")
+         (if (not (vp8-p0-min-ok? (cdr ph) (fx* mb-w (vp8hdr-mb-h hdr)))) (vp8-err "webp: premature end of VP8 partition 0")
            (let* (((p0-init !i64-vec) (copy-i64! (cdr ph) 0 (i64-vec-make (fx+ 11 (fx* mb-w 24)) 0) 0 0 7))
                   ((parts !i64-vec) (mark-ff-parts! s starts ends 0 n (vp8-init-parts-flat! starts ends 0 n (i64-vec-make (fx* n 7) 0))))
                   ((v8t !u8-vec) (build-v8-r5-tab hdr t0 p0-init)))
