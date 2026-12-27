@@ -2597,6 +2597,7 @@
              ("Wave 4D freestanding Typed Alien-S leaves (m18_w4d_vlm_qmm_fa4_vk_fs_test)" "ffi/host_leaves" "m18_w4d_vlm_qmm_fa4_vk_fs_test" "M18_W4D_FS_LEAVES_PASSED")
              ("Wave 4E freestanding Typed Alien-S leaves (m18_w4e_metal_ffi_lora_fs_test)" "ffi/host_leaves" "m18_w4e_metal_ffi_lora_fs_test" ok)
              ("Wave 7A freestanding Typed Alien-S Parquet + DynEmb leaves (m18_w7a)" "ffi/host_leaves" "m18_w7a_parquet_dynemb_fs_test" ok)
+             ("Parquet and Arrow reader programs: golden traces, failing steps and planted faults (m18_parquet_programs)" "ffi/host_leaves" "m18_parquet_programs_fs_test" ok)
              ("Wave 7B freestanding Typed Alien-S Hybrid-TBE + Flash-HSTU leaves (m18_w7b)" "ffi/host_leaves" "m18_w7b_hybrid_tbe_hstu_fs_test" ok)
              ("Wave 7C CPU PR #1 freestanding Typed Alien-S leaves (m18_w7c_cpu_pr1_fs_test)" "runtime_leaves" "m18_w7c_cpu_pr1_fs_test" ok)
              ("Wave 9B CUDA KV quant + xfer freestanding Typed Alien-S leaves (m18_w9b)" "ffi/cuda_leaves" "m18_w9b_cuda_kv_fs_test" ok)

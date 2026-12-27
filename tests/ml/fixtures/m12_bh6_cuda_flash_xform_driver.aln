@@ -1392,7 +1392,7 @@
 (def- optim-gnorm-ok ((fn-body str)) -> bool
   (and (fx> (len fn-body) 0) (optim-gnorm-scan (s/split-lines fn-body) "" 0)))
 
-;; rt_st_slots_overlap: same slot, distinct overlapping DLPack views, and adjacency.
+;; st_as_slots_overlap: same slot, distinct overlapping DLPack views, and adjacency.
 (def- st-overlap! ((st int)) -> bool (!io !ffi)
   (let ((ov (lambda ((a i64) (b i64)) (list a 64 b 64 0))))
     (ck! (fx= (call! st 9 (list 65536 64 65536 64 1)) 1) "overlap(&a, &a): the same slot")

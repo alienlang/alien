@@ -117,13 +117,6 @@ static const RtStDtypeInfo rt_st_dtypes[] = {
 static int rt_st_float_code(RtDtype dt) {
     return (int)st_as_float_code(dt);
 }
-/* True iff two live CUDA slots refer to the same slot or overlapping byte ranges (incl. distinct DLPack views). */
-static inline bool rt_st_slots_overlap(const RtSlot *a, const RtSlot *b) {
-    if (!a || !b) return false;
-    return st_as_slots_overlap((uintptr_t)a, (int64_t)(uint64_t)a->dev_ptr, (int64_t)(uint64_t)a->nbytes,
-        (uintptr_t)b, (int64_t)(uint64_t)b->dev_ptr, (int64_t)(uint64_t)b->nbytes) != 0;
-}
-
 /* State */
 typedef struct {
     char *name;

@@ -82,7 +82,7 @@
       (let ((n i64 (len m)))
         (if (or (u> pos n) (u> 4 (- n pos))) (return 0))
         (let* ((u i64 (load-u32 m pos))
-               (sh i64 (call-leaf ml_sext32 u)))
+               (sh i64 (sar (shl u 32) 32)))
           (if (or (= sh 0) (and (> sh 0) (u> sh pos))) (return 0))
           (let ((base i64 (if (> sh 0) (- pos sh) (+ pos (- 0 sh)))))
             (if (or (u> base n) (u> 4 (- n base))) (return 0))
@@ -111,13 +111,16 @@
           (return (+ pos off)))))
 
     ;; Reads scalar FlatBuffers field (default 0 when absent) into sc[out_off]; packed = (toff<<16)|(idx<<8)|w.
+    ;; Most fields are scalars, so this repeats the checks of pqa_fb_field to stay call-free.
     ;; Returns 1 ok or 0 invalid.
     (def- pqa_fb_num ((m (slice u8)) (sc (slice u8 mut)) (packed i64) (out_off i64)) -> i64
-      (let* ((toff i64 (shr packed 16)) (idx_w i64 (bit-and packed 65535))
-             (w i64 (bit-and idx_w 255))
-             (fp i64 (call-leaf pqa_fb_field m sc toff idx_w)))
-        (if (< fp 0) (return 0))
-        (put-u64! sc out_off (if (!= fp 0) (call-leaf pqa_le m fp w) 0))
+      (let* ((toff i64 (shr packed 16)) (w i64 (bit-and packed 255)) (vi i64 (+ 4 (shr (bit-and packed 65280) 7)))
+             (obj_len i64 (load-u64 sc (+ toff 16))) (off i64 0) (fp i64 0))
+        (if (u< vi (load-u64 sc (+ toff 8))) (set! off (load-u16 m (+ (load-u64 sc toff) vi))))
+        (if (= off 0) (progn (put-u64! sc out_off 0) (return 1)))
+        (if (or (< off 4) (u> off obj_len) (u> w (- obj_len off))) (return 0))
+        (set! fp (+ (load-u64 sc (+ toff 24)) off))
+        (put-u64! sc out_off (if (= w 2) (load-u16 m fp) (if (= w 1) (at m fp) (if (= w 4) (load-u32 m fp) (load-u64 m fp)))))
         (return 1)))
 
     ;; Reads FlatBuffers uoffset reference field into sc[out_off] (0 if absent); packed = (toff<<16)|(idx<<8)|4.
@@ -133,20 +136,17 @@
 
     ;; Reads FlatBuffers vector field into sc[out_off]=data_off, sc[out_off+8]=byte_len; packed = (toff<<16)|(idx<<8)|w.
     (def- pqa_fb_vec ((m (slice u8)) (sc (slice u8 mut)) (packed i64) (out_off i64)) -> i64
-      (let* ((toff i64 (shr packed 16)) (idx i64 (bit-and (shr packed 8) 255))
-             (w i64 (bit-and packed 255))
-             (ok i64 (call-leaf pqa_fb_ref m sc (bit-or (shl toff 16) (bit-or (shl idx 8) 4)) out_off)))
-        (if (= ok 0) (return 0))
-        (let ((x i64 (load-u64 sc out_off)) (n i64 (len m)))
-          (if (= x 0) (progn (put-u64! sc (+ out_off 8) 0) (return 1)))
-          (if (or (u> x n) (u> 4 (- n x))) (return 0))
-          (let ((cnt i64 (load-u32 m x)) (dpos i64 (+ x 4)))
-            (if (!= (umulh cnt w) 0) (return 0))
-            (let ((blen i64 (* cnt w)))
-              (if (u> blen (- n dpos)) (return 0))
-              (put-u64! sc out_off dpos)
-              (put-u64! sc (+ out_off 8) blen)
-              (return 1))))))
+      (let* ((w i64 (bit-and packed 255)) (idx_w i64 (bit-or (bit-and packed 65280) 4)) (n i64 (len m))
+             (fp i64 (call-leaf pqa_fb_field m sc (shr packed 16) idx_w)))
+        (if (< fp 0) (return 0))
+        (if (= fp 0) (progn (put-u64! sc out_off 0) (put-u64! sc (+ out_off 8) 0) (return 1)))
+        (let ((x i64 (call-leaf pqa_fb_target m fp)))
+          (if (or (< x 0) (u> x n) (u> 4 (- n x))) (return 0))
+          (let ((blen i64 (* (load-u32 m x) w)))
+            (if (u> blen (- n (+ x 4))) (return 0))
+            (put-u64! sc out_off (+ x 4))
+            (put-u64! sc (+ out_off 8) blen)
+            (return 1)))))
 
     ;; Parses Arrow IPC Message FlatBuffer in buf into io (208 B: [0..80) PqaMsgOut, [80..208) scratch).
     ;; Also parses RecordBatch fields (rows, compress, variadic, nodes, bufs) into PqaMsgOut when kind == 3.
@@ -197,35 +197,6 @@
                         (field-put! PqaMsgOut bufs_len io 0 (if (!= bok 0) (load-u64 io 168) -1))
                         (field-put! PqaMsgOut rec_status io 0 0))))))))
           (return 0))))
-
-    ;; Validates Parquet/Arrow file header/footer framing.
-    ;; stage=0 (tail len 0): returns 1=file(tail at out[0] len out[1]), 2=Arrow stream(data_end=size), -1=PQ_INVALID.
-    ;; stage=1 (tail present): writes [data_end, meta_len] to out; returns 0=ok, -1=PQ_INVALID, -12=PQ_META_LIMIT.
-    (def pqa_as_open_probe ((arrow i64) (fsize i64) (head (slice u8)) (tail (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (slice-null? head) (slice-null? out) (< (len out) 16) (< fsize 0)) (return -1))
-      (let* ((magic i64 (if (!= arrow 0) 6 4)) (minsz i64 (if (!= arrow 0) 18 12)))
-        (if (or (< (len head) magic) (u< fsize (if (!= arrow 0) magic minsz))) (return -1))
-        (let ((is_arw1 i64 (if (and (!= arrow 0) (= (call-leaf pqa_le head 0 6) 54251062710849)) 1 0)))
-          (if (or (slice-null? tail) (= (len tail) 0))
-            (if (and (!= arrow 0) (= is_arw1 0))
-              (progn (put-u64! out 0 fsize) (put-u64! out 8 0) (return 2))
-              (progn
-                (if (u< fsize minsz) (return -1))
-                (put-u64! out 0 (- (- fsize magic) 4))
-                (put-u64! out 8 (+ magic 4))
-                (return 1))))
-          (if (or (< (len tail) (+ magic 4)) (u< fsize minsz)) (return -1))
-          (let ((i i64 0))
-            (while (< i magic)
-              (if (!= (at tail (+ 4 i)) (at head i)) (return -1))
-              (set! i (+ i 1))))
-          (if (and (= arrow 0) (!= (load-u32 head 0) 827474256)) (return -1))
-          (let ((n i64 (load-u32 tail 0)))
-            (if (or (= n 0) (u> n (- fsize minsz))) (return -1))
-            (if (u> n 67108864) (return -12))
-            (put-u64! out 0 (- (- (- fsize magic) 4) n))
-            (put-u64! out 8 n)
-            (return 0)))))
 
     ;; Parses 4-byte or 8-byte (0xFFFFFFFF continuation) Arrow IPC message length prefix.
     ;; out[3 x i64]: [start, msg_len, body_at]. Returns 1=has_msg, 0=EOS(len==0), -1=PQ_INVALID, -12=PQ_META_LIMIT.
@@ -484,9 +455,17 @@
              (w i64 (shr w_cnt 32)) (cnt i64 (bit-and w_cnt 4294967295)))
         (if (and (= cnt 0) (= blen 0)) (return 1))
         (if (u> (* (+ cnt 1) w) blen) (return 0))
-        (let ((last i64 (call-leaf pqa_le body off w)))
+        (let ((last i64 (call-leaf pqa_le body off w)) (i i64 1))
           (if (u> last max_v) (return 0))
-          (let ((i i64 1))
+          (if (= w 4)
+            (progn
+              (slice-sub offs body off blen)
+              (while (<= i cnt)
+                (let ((x i64 (load-u32 offs (shl i 2))))
+                  (if (or (< x last) (> x max_v)) (return 0))
+                  (set! last x))
+                (set! i (+ i 1)))))
+          (progn
             (while (<= i cnt)
               (let ((x i64 (call-leaf pqa_le body (+ off (* i w)) w)))
                 (if (or (u< x last) (u> x max_v)) (return 0))
@@ -646,11 +625,6 @@
 ;; Feature hashing (Murmur32/Murmur128/XXH64) and unsigned bucket reduction.
 (def xa-pqa-hash-src ()
   '(
-    ;; Rotates 32-bit unsigned value x left by n bits (1..31).
-    (def- pqa_rot32 ((x i64) (n i64)) -> i64
-      (let ((u i64 (bit-and x 4294967295)))
-        (return (bit-and (bit-or (shl u n) (shr u (- 32 n))) 4294967295))))
-
     ;; Rotates 64-bit value x left by n bits (1..63).
     (def- pqa_rot64 ((x i64) (n i64)) -> i64
       (return (bit-or (shl x n) (shr x (- 64 n)))))
@@ -661,15 +635,17 @@
       (if (= (bit-and buckets (- buckets 1)) 0) (return (bit-and h (- buckets 1))))
       (return (urem h buckets)))
 
-    ;; MurmurHash3-32 32-bit key mixer matching rt_featprep_ops.h bit-for-bit.
+    ;; MurmurHash3-32 32-bit key mixer matching rt_featprep_ops.h bit-for-bit. The low half of a
+    ;; product only depends on the low halves of its factors, so one mask per product is enough. The
+    ;; halves of a rotate are added: joined by bit-or they become a 32-bit rotate, which leaves lack.
     (def- pqa_m32_key ((x i64)) -> i64
-      (let ((k i64 (bit-and (* (bit-and x 4294967295) 3432918353) 4294967295)))
-        (return (bit-and (* (call-leaf pqa_rot32 k 15) 461845907) 4294967295))))
+      (let ((k i64 (bit-and (* x 3432918353) 4294967295)))
+        (return (bit-and (* (+ (shl k 15) (shr k 17)) 461845907) 4294967295))))
 
     ;; MurmurHash3-32 4-byte block accumulator step matching rt_featprep_ops.h bit-for-bit.
     (def- pqa_m32_block ((h i64) (x i64)) -> i64
-      (let ((r i64 (call-leaf pqa_rot32 (bit-xor h (call-leaf pqa_m32_key x)) 13)))
-        (return (bit-and (+ (* r 5) 3864292196) 4294967295))))
+      (let ((r i64 (bit-xor (bit-and h 4294967295) (call-leaf pqa_m32_key x))))
+        (return (bit-and (+ (* (+ (shl r 13) (shr r 19)) 5) 3864292196) 4294967295))))
 
     ;; MurmurHash3-32 avalanche finalizer matching rt_featprep_ops.h bit-for-bit.
     (def- pqa_m32_final ((h i64)) -> i64
@@ -692,12 +668,13 @@
 
     ;; XXH64 accumulator lane round function matching rt_featprep_ops.h bit-for-bit.
     (def- pqa_xround ((h i64) (k i64)) -> i64
-      (return (* (call-leaf pqa_rot64 (+ h (* k -4417276706812531889)) 31) -7046029288634856825)))
+      (set! h (+ h (* k -4417276706812531889)))
+      (return (* (bit-or (shl h 31) (shr h 33)) -7046029288634856825)))
 
     ;; XXH64 8-byte tail word mixer matching rt_featprep_ops.h bit-for-bit.
     (def- pqa_xword ((h i64) (k i64)) -> i64
-      (let ((r i64 (call-leaf pqa_xround 0 k)))
-        (return (+ (* (call-leaf pqa_rot64 (bit-xor h r) 27) -7046029288634856825) -8796714831421723037))))
+      (set! h (bit-xor h (call-leaf pqa_xround 0 k)))
+      (return (+ (* (bit-or (shl h 27) (shr h 37)) -7046029288634856825) -8796714831421723037)))
 
     ;; XXH64 avalanche finalizer matching rt_featprep_ops.h bit-for-bit.
     (def- pqa_xfinal ((h i64)) -> i64
@@ -723,17 +700,21 @@
         (if (= alg 0)
           (let ((h i64 (bit-and seed 4294967295)))
             (while (<= (+ i 4) n)
-              (set! h (call-leaf pqa_m32_block h (load-u32 p i)))
+              ;; One pqa_m32_block without the calls.
+              (let ((k i64 (bit-and (* (load-u32 p i) 3432918353) 4294967295)))
+                (set! h (bit-xor h (bit-and (* (+ (shl k 15) (shr k 17)) 461845907) 4294967295)))
+                (set! h (bit-and (+ (* (+ (shl h 13) (shr h 19)) 5) 3864292196) 4294967295)))
               (set! i (+ i 4)))
             (let ((tail i64 (if (< i n) (call-leaf pqa_le p i (- n i)) 0)))
               (set! res (call-leaf pqa_m32_final (bit-xor (bit-xor h (call-leaf pqa_m32_key tail)) (bit-and n 4294967295))))))
           (if (= alg 1)
             (let ((a i64 seed) (b i64 seed))
               (while (<= (+ i 16) n)
-                (set! a (bit-xor a (* (call-leaf pqa_rot64 (* (load-u64 p i) -8663945395140668459) 31) 5545529020109919103)))
-                (set! a (+ (* (+ (call-leaf pqa_rot64 a 27) b) 5) 1390208809))
-                (set! b (bit-xor b (* (call-leaf pqa_rot64 (* (load-u64 p (+ i 8)) 5545529020109919103) 33) -8663945395140668459)))
-                (set! b (+ (* (+ (call-leaf pqa_rot64 b 31) a) 5) 944331445))
+                (let ((x i64 (* (load-u64 p i) -8663945395140668459)) (y i64 (* (load-u64 p (+ i 8)) 5545529020109919103)))
+                  (set! a (bit-xor a (* (bit-or (shl x 31) (shr x 33)) 5545529020109919103)))
+                  (set! a (+ (* (+ (bit-or (shl a 27) (shr a 37)) b) 5) 1390208809))
+                  (set! b (bit-xor b (* (bit-or (shl y 33) (shr y 31)) -8663945395140668459)))
+                  (set! b (+ (* (+ (bit-or (shl b 31) (shr b 33)) a) 5) 944331445)))
                 (set! i (+ i 16)))
               (let ((tl i64 (- n i)))
                 (if (> tl 0)
@@ -749,10 +730,15 @@
                       (v1 i64 (+ seed -4417276706812531889)) (v2 i64 seed)
                       (v3 i64 (- seed -7046029288634856825)))
                   (while (<= (+ i 32) n)
-                    (set! v0 (call-leaf pqa_xround v0 (load-u64 p i)))
-                    (set! v1 (call-leaf pqa_xround v1 (load-u64 p (+ i 8))))
-                    (set! v2 (call-leaf pqa_xround v2 (load-u64 p (+ i 16))))
-                    (set! v3 (call-leaf pqa_xround v3 (load-u64 p (+ i 24))))
+                    ;; One pqa_xround per lane, without the calls.
+                    (set! v0 (+ v0 (* (load-u64 p i) -4417276706812531889)))
+                    (set! v0 (* (bit-or (shl v0 31) (shr v0 33)) -7046029288634856825))
+                    (set! v1 (+ v1 (* (load-u64 p (+ i 8)) -4417276706812531889)))
+                    (set! v1 (* (bit-or (shl v1 31) (shr v1 33)) -7046029288634856825))
+                    (set! v2 (+ v2 (* (load-u64 p (+ i 16)) -4417276706812531889)))
+                    (set! v2 (* (bit-or (shl v2 31) (shr v2 33)) -7046029288634856825))
+                    (set! v3 (+ v3 (* (load-u64 p (+ i 24)) -4417276706812531889)))
+                    (set! v3 (* (bit-or (shl v3 31) (shr v3 33)) -7046029288634856825))
                     (set! i (+ i 32)))
                   (set! h (+ (+ (+ (call-leaf pqa_rot64 v0 1) (call-leaf pqa_rot64 v1 7))
                                 (call-leaf pqa_rot64 v2 12)) (call-leaf pqa_rot64 v3 18)))
@@ -772,7 +758,10 @@
               (while (< i n)
                 (set! h (* (call-leaf pqa_rot64 (bit-xor h (* (at p i) 2870177450012600261)) 11) -7046029288634856825))
                 (set! i (+ i 1)))
-              (set! res (call-leaf pqa_xfinal h)))))
+              ;; pqa_xfinal without the call.
+              (set! h (* (bit-xor h (shr h 33)) -4417276706812531889))
+              (set! h (* (bit-xor h (shr h 29)) 1609587929392839161))
+              (set! res (bit-xor h (shr h 32))))))
         (return (call-leaf pqa_bucket res buckets))))))
 
 ;; CSR offset emitter and int projection (with pow2 Euclidean mod fast path).
@@ -855,11 +844,10 @@
         (if (>= pos end) (return 0))
         (let ((acc i64 0) (i i64 pos))
           (while (< i end)
-            (let ((c i64 (at tok i)))
-              (if (or (< c 48) (> c 57)) (return 0))
-              (let ((d i64 (- c 48)))
-                (if (or (u> acc 1844674407370955161) (and (= acc 1844674407370955161) (> d 5))) (return 0))
-                (set! acc (+ (* acc 10) d))))
+            (let ((d i64 (- (at tok i) 48)))
+              (if (u> d 9) (return 0))
+              (if (u>= acc 1844674407370955161) (if (or (!= acc 1844674407370955161) (> d 5)) (return 0)))
+              (set! acc (+ (* acc 10) d)))
             (set! i (+ i 1)))
           (put-u64! out val_off acc)
           (return 1))))
@@ -878,9 +866,401 @@
         (if (= mag 0) (return 0))
         (return (if (< d 0) (- 0 mag) mag))))))
 
+;; Leaves that only the C executor calls: Snappy blocks and buffer growth.
+(def- xa-pqa-buffers ()
+  '(
+    ;; Copies n bytes within dst from dst[soff..soff+n) to dst[doff..doff+n) (non-overlapping).
+    (def- pqw_copy_self ((dst (slice u8 mut)) (doff i64) (soff i64) (n i64)) -> i64
+      (let ((i i64 0))
+        (while (<= (+ i 8) n)
+          (put-u64! dst (+ doff i) (load-u64 dst (+ soff i)))
+          (set! i (+ i 8)))
+        (while (< i n)
+          (put! dst (+ doff i) (at dst (+ soff i)))
+          (set! i (+ i 1)))
+        (return 1)))
+
+    ;; Decodes a raw Snappy block from in into out (exact length out.len); returns 1 ok or 0 invalid.
+    (def pq_as_snappy ((in (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((in_len i64 (len in)) (out_len i64 (len out)) (pos i64 0) (v i64 0) (sh i64 0) (vok i64 0))
+        (if (or (< in_len 0) (< out_len 0)
+                (and (slice-null? in) (> in_len 0)) (and (slice-null? out) (> out_len 0)))
+          (return 0))
+        (while (and (< sh 64) (< pos in_len))
+          (let ((b i64 (at in pos)))
+            (set! pos (+ pos 1))
+            (if (and (= sh 63) (> b 1)) (return 0))
+            (set! v (bit-or v (shl (bit-and b 127) sh)))
+            (if (= (bit-and b 128) 0) (progn (set! vok 1) (break))))
+          (set! sh (+ sh 7)))
+        (if (or (= vok 0) (!= v out_len)) (return 0))
+        (let ((used i64 0))
+          (while (< pos in_len)
+            (let* ((tag i64 (at in pos))
+                   (kind i64 (bit-and tag 3))
+                   (cnt i64 (shr tag 2))
+                   (off i64 0))
+              (set! pos (+ pos 1))
+              (if (= kind 0)
+                (progn
+                  (if (>= cnt 60)
+                    (let ((w i64 (- cnt 59)))
+                      (if (u> w (- in_len pos)) (return 0))
+                      (set! cnt (call-leaf pqa_le in pos w))
+                      (set! pos (+ pos w))))
+                  (set! cnt (+ cnt 1))
+                  (if (or (u> cnt (- in_len pos)) (u> cnt (- out_len used))) (return 0))
+                  (let ((ci i64 0))
+                    (while (<= (+ ci 8) cnt)
+                      (put-u64! out (+ used ci) (load-u64 in (+ pos ci)))
+                      (set! ci (+ ci 8)))
+                    (while (< ci cnt)
+                      (put! out (+ used ci) (at in (+ pos ci)))
+                      (set! ci (+ ci 1))))
+                  (set! pos (+ pos cnt)))
+                (progn
+                  (if (= kind 1)
+                    (progn
+                      (if (>= pos in_len) (return 0))
+                      (set! off (bit-or (shl (bit-and tag 224) 3) (at in pos)))
+                      (set! pos (+ pos 1))
+                      (set! cnt (+ (bit-and (shr tag 2) 7) 4)))
+                    (let ((w i64 (if (= kind 2) 2 4)))
+                      (if (u> w (- in_len pos)) (return 0))
+                      (set! off (call-leaf pqa_le in pos w))
+                      (set! pos (+ pos w))
+                      (set! cnt (+ cnt 1))))
+                  (if (or (= off 0) (u> off used) (u> cnt (- out_len used))) (return 0))
+                  (if (= off 1)
+                    (let ((rep_b i64 (at out (- used 1))) (i i64 0))
+                      (while (< i cnt)
+                        (put! out (+ used i) rep_b)
+                        (set! i (+ i 1))))
+                    (if (u<= cnt off)
+                      (call-leaf pqw_copy_self out used (- used off) cnt)
+                      (let ((base i64 (- used off)) (made i64 0) (left i64 cnt))
+                        (while (> left 0)
+                          (let* ((avail i64 (+ off made))
+                                 (step i64 (if (u< left avail) left avail)))
+                            (call-leaf pqw_copy_self out (+ used made) base step)
+                            (set! made (+ made step))
+                            (set! left (- left step)))))))))
+              (set! used (+ used cnt))))
+          (return (if (= used out_len) 1 0)))))
+
+    ;; Buffer growth capacity planner within PQ_MEMORY (256 MiB) and prefetch ceiling.
+    ;; Returns 0 (already fits), new_cap (> cap), or -1 on limit/overflow.
+    (def pq_as_grow_cap ((n i64) (cap i64) (used i64) (extra i64) (ceiling i64)) -> i64
+      (if (or (< n 0) (< cap 0) (< used 0) (< extra 0) (< ceiling 0)
+              (u> n 268435456) (u> used 268435456) (u> extra (- 268435456 n)))
+        (return -1))
+      (let ((need i64 (+ n extra)))
+        (if (u<= need cap) (return 0))
+        (let ((nc i64 (if (!= cap 0) (shl cap 1) 64)))
+          (if (u< nc need) (set! nc need))
+          (if (and (u<= cap ceiling) (u> nc ceiling))
+            (set! nc (if (u> need ceiling) need ceiling)))
+          (if (u> (- nc cap) (- 268435456 used)) (set! nc need))
+          (if (u> (- nc cap) (- 268435456 used)) (return -1))
+          (return nc))))))
+
 ;; Projection token parser, hex path decoder, row-group binary search, and RPC verb classifier.
 (def xa-pqa-proj-b-src ()
-  (append (xa-pqa-tokens) (xa-pqa-batches) (xa-pqa-csr)))
+  (append (xa-pqa-buffers) (xa-pqa-tokens) (xa-pqa-names) (xa-pqa-requests) (xa-pqa-batches) (xa-pqa-csr)
+          (xa-pqa-messages) (xa-pqa-program) (xa-pqa-open)))
+
+;; The open program of both formats. See rt_parquet_wire_leaves.aln for the operations it returns.
+(def- xa-pqa-messages ()
+  '(
+    ;; PqReader up to the column table at 72. The views start at 30792.
+    (struct-layout PqaReader
+      (arrow u64) (rows u64) (cols u64) (ngroups u64) (capgroups u64)
+      (data_end u64) (file_size u64) (input_at u64) (indexed u64))
+
+    ;; PqWork: request and operands, message and block cursors, then the parser scratch at 464.
+    (struct-layout PqaWork
+      (state u64) (index u64) (begin u64) (need u64) (end u64) (prefetch u64)
+      (row u64) (rows u64) (meta_off u64) (meta_len u64)
+      (skip u64) (keep u64) (at u64) (n u64) (buf u64) (dict u64) (word u64) (base u64)
+      (vals_buf u64) (vals u64) (vals_n u64) (levels_buf u64) (levels u64) (levels_n u64)
+      (bytes0 u64) (bytes1 u64) (bytes2 u64)
+      (msg_at u64) (msg_next u64) (then u64) (hdr0 u64) (hdr1 u64) (body_at u64)
+      (block u64) (blocks_off u64) (blocks_len u64) (last u64) (block_at u64) (file u64))
+
+    ;; Read n bytes at a file position into the 24-byte buffer, then continue in state s.
+    (def- pqa_peek ((w (slice u8 mut)) (to i64) (pos i64) (n i64) (s i64)) -> i64
+      (field-put! PqaWork skip w 0 to) (field-put! PqaWork at w 0 pos)
+      (field-put! PqaWork n w 0 n) (field-put! PqaWork state w 0 s)
+      ;; If the read is skipped, these bytes are no magic and no length.
+      (if (= to 4) (put-u32! w (+ (offsetof PqaWork bytes0) 4) 4294967295) (put-u64! w (+ (offsetof PqaWork bytes0) to) -1))
+      (return 2))
+
+    ;; Replace a buffer (0 metadata, 1 input, 2 message) with n file bytes, then continue in state s.
+    (def- pqa_load ((w (slice u8 mut)) (buf i64) (pos i64) (n i64) (s i64)) -> i64
+      (field-put! PqaWork buf w 0 buf) (field-put! PqaWork skip w 0 0) (field-put! PqaWork keep w 0 0)
+      (field-put! PqaWork at w 0 pos) (field-put! PqaWork n w 0 n) (field-put! PqaWork state w 0 s)
+      (field-put! PqaWork base w 0 0) ;; C sets it when the bytes are there
+      (return 1))
+
+    ;; Start reading the message at pos. State s receives it.
+    (def- pqa_message ((rd (slice u8)) (w (slice u8 mut)) (pos i64) (s i64)) -> i64
+      (let ((end i64 (field-get PqaReader data_end rd 0)))
+        (if (or (u> pos end) (u< (- end pos) 4)) (return -1))
+        (field-put! PqaWork msg_at w 0 pos)
+        (field-put! PqaWork then w 0 s)
+        (return (call-leaf pqa_peek w 0 pos 4 10))))
+
+    ;; Read the rest of a prefix, then the message. A zero length leaves kind 0. Returns 0 when ready.
+    (def- pqa_prefix ((rd (slice u8)) (w (slice u8 mut)) (s i64)) -> i64
+      (let ((end i64 (field-get PqaReader data_end rd 0)) (pos i64 (field-get PqaWork msg_at w 0)))
+        (slice-sub pfx w (offsetof PqaWork bytes0) 8)
+        (if (and (= s 10) (= (load-u32 pfx 0) 4294967295))
+          (progn
+            (if (u< (- end pos) 8) (return -1))
+            (return (call-leaf pqa_peek w 4 (+ pos 4) 4 11))))
+        (slice-sub used pfx 0 (if (= s 10) 4 8))
+        (slice-sub hdr w (offsetof PqaWork msg_next) 32)
+        (local-buf ho 24)
+        (let ((rc i64 (call-leaf pqa_as_arrow_msg_hdr used pos end ho)))
+          (if (< rc 0) (return rc))
+          (put-u64! hdr 0 (load-u64 ho 0))
+          (field-put! PqaWork body_at w 0 (load-u64 ho 16))
+          ;; The parser sets the whole message record. Without a message its kind is 0.
+          (if (= rc 0) (progn (slice-memset! w 464 0 80) (return 0)))
+          (return (call-leaf pqa_load w (if (= (field-get PqaWork then w 0) 13) 0 2) (load-u64 ho 0) (load-u64 ho 8) 12)))))
+
+    ;; Append one row group of the current block, asking for room when the table is full.
+    (def- pqa_group ((rd (slice u8 mut)) (w (slice u8 mut)) (groups (slice u8 mut)) (rows i64)) -> i64
+      (let ((n i64 (field-get PqaReader ngroups rd 0)) (cap i64 (field-get PqaReader capgroups rd 0))
+            (row i64 (field-get PqaReader rows rd 0)))
+        (if (or (u> rows (- 9223372036854775807 row)) (u>= n 65536)) (return -11))
+        (if (or (u> n cap) (u> cap (shr (len groups) 5))) (return -1))
+        (if (= n cap)
+          (progn
+            (field-put! PqaWork n w 0 (if (= cap 0) 16 (shl cap 1)))
+            (field-put! PqaWork state w 0 15)
+            (return 7)))
+        (let ((o i64 (shl n 5)))
+          (put-u64! groups o row)
+          (put-u64! groups (+ o 8) rows)
+          (put-u64! groups (+ o 16) (field-get PqaWork block_at w 0))
+          (put-u64! groups (+ o 24) 0))
+        (field-put! PqaReader ngroups rd 0 (+ n 1))
+        (field-put! PqaReader rows rd 0 (+ row rows))
+        (return 0)))))
+
+;; Framing, schema and record batches.
+(def- xa-pqa-program ()
+  '(
+    ;; Check the magic at both ends and the metadata length between them. Files continue with their
+    ;; footer. An Arrow stream has no magic and starts with its schema message.
+    (def- pqa_frame ((rd (slice u8 mut)) (w (slice u8 mut)) (s i64)) -> i64
+      (let* ((arrow i64 (field-get PqaReader arrow rd 0)) (size i64 (field-get PqaReader file_size rd 0))
+             (magic i64 (if (!= arrow 0) 6 4)) (least i64 (if (!= arrow 0) 18 12)) (b i64 (offsetof PqaWork bytes0))
+             (tail i64 (- size (+ magic 4))) (n i64 (load-u32 w (+ b 8))) (i i64 0))
+        (if (or (< size 0) (< size (if (!= arrow 0) magic least))) (return -1))
+        (if (= s 0) (return (call-leaf pqa_peek w 0 0 magic 1)))
+        (if (!= (field-get PqaWork n w 0) (if (= s 1) magic (+ magic 4))) (return -1))
+        (if (= s 1)
+          (progn
+            (if (and (!= arrow 0) (!= (bit-and (load-u64 w b) 281474976710655) 54251062710849))
+              (progn (field-put! PqaReader data_end rd 0 size) (return (call-leaf pqa_message rd w 0 13))))
+            (if (< size least) (return -1))
+            (return (call-leaf pqa_peek w 8 tail (+ magic 4) 2))))
+        (while (< i magic)
+          (if (!= (at w (+ b (+ 12 i))) (at w (+ b i))) (return -1))
+          (set! i (+ i 1)))
+        (if (if (= arrow 0) (!= (load-u32 w b) 827474256) (!= (bit-and (load-u64 w b) 281474976710655) 54251062710849))
+          (return -1))
+        (if (or (= n 0) (> n (- size least))) (return -1))
+        (if (> n 67108864) (return -12))
+        (field-put! PqaReader data_end rd 0 (- tail n))
+        (return (call-leaf pqa_load w 0 (- tail n) n 3))))
+
+    ;; Index the Arrow schema from a footer (state 3) or the first stream message (state 13).
+    (def- pqa_schema ((rd (slice u8 mut)) (w (slice u8 mut)) (meta (slice u8)) (s i64)) -> i64
+      (slice-sub io w 672 6400)
+      (field-put! PqaWork last w 0 8)
+      (if (= s 13)
+        (progn
+          (if (or (!= (field-get PqaMsgOut kind w 464) 1) (!= (field-get PqaMsgOut body_size w 464) 0)) (return -1))
+          (field-put! PqaSchemaIO schema_pos io 0 (field-get PqaMsgOut header_pos w 464))
+          (field-put! PqaWork last w 0 (field-get PqaWork msg_next w 0))))
+      (let ((rc i64 (if (= s 3) (call-leaf pqa_as_arrow_parse_footer meta io) (call-leaf pqa_as_arrow_parse_schema meta io)))
+            (nc i64 (field-get PqaSchemaIO ncols io 0)))
+        (if (!= rc 0) (return (neg rc)))
+        (if (u> nc 64) (return -1))
+        (field-put! PqaReader cols rd 0 nc)
+        (slice-memcpy! rd 72 io 256 (* nc (sizeof PqaColDesc)))
+        (if (= s 3)
+          (progn
+            (field-put! PqaWork blocks_off w 0 (field-get PqaSchemaIO blocks_off io 0))
+            (field-put! PqaWork blocks_len w 0 (field-get PqaSchemaIO blocks_len io 0))))
+        (return 0)))
+
+    ;; Read the next record batch message: files follow their block list, streams run to the end.
+    ;; Returns 0 when none is left.
+    (def- pqa_next_block ((rd (slice u8)) (w (slice u8 mut)) (meta (slice u8))) -> i64
+      (let ((pos i64 (field-get PqaWork last w 0)) (len_b i64 (field-get PqaWork blocks_len w 0)) (b i64 (field-get PqaWork block w 0)))
+        (if (= len_b 0)
+          (if (or (= (field-get PqaWork file w 0) 1) (>= pos (field-get PqaReader file_size rd 0))) (return 0))
+          (progn
+            (if (>= b len_b) (return 0))
+            (slice-sub out w (offsetof PqaWork block_at) 8)
+            (if (< (call-leaf pqa_as_arrow_block_check meta (+ (field-get PqaWork blocks_off w 0) b) 0 pos
+                              (field-get PqaReader data_end rd 0) 0 0 out) 0) (return -1))
+            (set! pos (field-get PqaWork block_at w 0))))
+        (field-put! PqaWork block_at w 0 pos)
+        (return (call-leaf pqa_message rd w pos 14))))
+
+    ;; Check one record batch against its block and add its row group. Returns 8 at an end-of-stream mark.
+    (def- pqa_block ((rd (slice u8 mut)) (w (slice u8 mut)) (meta (slice u8)) (groups (slice u8 mut))) -> i64
+      (let ((file i64 (field-get PqaWork file w 0)) (next i64 (field-get PqaWork msg_next w 0))
+            (b i64 (field-get PqaWork block w 0)) (rec i64 (field-get PqaMsgOut rec_status w 464)))
+        (if (= (field-get PqaMsgOut kind w 464) 0)
+          (return (if (and (= file 0) (= next (field-get PqaReader file_size rd 0)) (u>= (field-get PqaWork last w 0) 8)) 8 -1)))
+        (slice-sub none w (offsetof PqaWork block_at) 8)
+        (if (and (!= file 0)
+                 (< (call-leaf pqa_as_arrow_block_check meta (+ (field-get PqaWork blocks_off w 0) b) 1 0 0
+                               (- (field-get PqaWork body_at w 0) (field-get PqaWork msg_at w 0))
+                               (field-get PqaMsgOut body_size w 464) none) 0)) (return -1))
+        (if (!= rec 0) (return (neg rec)))
+        (let ((rc i64 (call-leaf pqa_group rd w groups (field-get PqaMsgOut rows w 464))))
+          (if (!= rc 0) (return rc)))
+        (field-put! PqaWork last w 0 next)
+        (field-put! PqaWork block w 0 (+ b 24))
+        (return 0)))))
+
+;; Record-batch views, entry checks and the open program.
+(def- xa-pqa-open ()
+  '(
+    ;; Publish validated views as addresses in the input buffer. The leaf never dereferences them.
+    (def- pqa_views ((rd (slice u8 mut)) (w (slice u8 mut)) (body (slice u8)) (raw (slice u8)) (nc i64)) -> i64
+      (let ((i i64 0) (base i64 (field-get PqaWork base w 0)))
+        (slice-sub cols rd 72 (* nc (sizeof PqaColDesc)))
+        (slice-sub io w 672 6208)
+        (field-put! PqaViewsReq nodes_off io 0 (field-get PqaMsgOut nodes_off w 464))
+        (field-put! PqaViewsReq nodes_len io 0 (field-get PqaMsgOut nodes_len w 464))
+        (field-put! PqaViewsReq bufs_off io 0 (field-get PqaMsgOut bufs_off w 464))
+        (field-put! PqaViewsReq bufs_len io 0 (field-get PqaMsgOut bufs_len w 464))
+        (field-put! PqaViewsReq ncols io 0 nc)
+        (field-put! PqaViewsReq g_rows io 0 (field-get PqaWork rows w 0))
+        (while (< i nc)
+          (slice-sub c cols (* i (sizeof PqaColDesc)) (sizeof PqaColDesc))
+          (slice-sub o io (+ 64 (* i (sizeof PqaColMini))) (sizeof PqaColMini))
+          (field-put! PqaColMini type_id o 0 (field-get PqaColDesc type_id c 0))
+          (field-put! PqaColMini list_w o 0 (field-get PqaColDesc list_w c 0))
+          (field-put! PqaColMini depth o 0 (field-get PqaColDesc depth c 0))
+          (field-put! PqaColMini arrow_null o 0 (field-get PqaColDesc arrow_null c 0))
+          (field-put! PqaColMini bits o 0 (field-get PqaColDesc bits c 0))
+          (set! i (+ i 1)))
+        (if (!= (call-leaf pqa_as_arrow_validate_views raw body io) 0) (return -1))
+        (set! i 0)
+        (slice-sub from io 1600 (* nc (sizeof PqaViewOut)))
+        (slice-sub to rd 30792 (* nc (sizeof PqaViewOut)))
+        (while (< i nc)
+          (if (= (field-get PqaColDesc arrow_null cols (* i (sizeof PqaColDesc))) 0)
+            (let ((v i64 (* i (sizeof PqaViewOut))))
+              (slice-sub a from v (sizeof PqaViewOut))
+              (slice-sub b to v (sizeof PqaViewOut))
+              (put-u64! b 0 (+ base (load-u64 a 0))) (put-u64! b 8 (load-u64 a 8))
+              (put-u64! b 16 (+ base (load-u64 a 16))) (put-u64! b 24 (load-u64 a 24))
+              (put-u64! b 32 (+ base (load-u64 a 32))) (put-u64! b 40 (load-u64 a 40))
+              (put-u64! b 48 (load-u64 a 48)) (put-u64! b 56 (load-u64 a 56)) (put-u64! b 64 (load-u64 a 64))))
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Check what the step before state 3, 12 or 15 must have left behind. Returns 0 for stale and empty
+    ;; records and for states that never ask C for anything. have is the length of the buffer that C was to
+    ;; load. pqa_open checks states 0..2, 10 and 11 where it uses their bytes.
+    (def- pqa_resumed ((rd (slice u8)) (w (slice u8)) (s i64) (have i64)) -> i64
+      (let ((n i64 (field-get PqaWork n w 0)) (then i64 (field-get PqaWork then w 0)))
+        (if (= s 3) (return (if (and (!= n 0) (= n have)) (field-get PqaWork base w 0) 0)))
+        (if (= (field-get PqaReader arrow rd 0) 0) (return 0))
+        (if (= s 12)
+          (progn
+            ;; A schema message comes first. Record batches follow it.
+            (if (= then 14)
+              (let ((last i64 (field-get PqaWork last w 0)))
+                (if (or (u< last 8) (u< (field-get PqaWork msg_at w 0) last)) (return 0)))
+              (if (or (!= then 13) (!= (field-get PqaWork msg_at w 0) 0)) (return 0)))
+            (return (if (and (!= n 0) (= n have) (= (field-get PqaWork body_at w 0) (+ (field-get PqaWork at w 0) n)))
+                      (field-get PqaWork base w 0) 0))))
+        ;; Only a record batch grows the group table.
+        (return (if (and (= s 15) (= then 14) (= (field-get PqaMsgOut kind w 464) 3) (= (field-get PqaMsgOut rec_status w 464) 0)
+                         (!= n 0) (= n (field-get PqaReader capgroups rd 0))
+                         (= (field-get PqaReader ngroups rd 0) (if (= n 16) 0 (shr n 1)))) 1 0))))
+
+    ;; Load the views of one record batch of an open Arrow file, from the message at meta_off. States: 30
+    ;; start, 10..11 prefix, 12 message, 32 body. Each checks what the step before it must have left behind.
+    (def pqa_batch ((rd (slice u8 mut)) (w (slice u8 mut)) (meta (slice u8)) (body (slice u8))
+                    (raw (slice u8)) (groups (slice u8 mut))) -> i64
+      (if (or (slice-null? rd) (slice-null? w) (< (len rd) 35400) (< (len w) 7072)) (return -1))
+      (let ((s i64 (field-get PqaWork state w 0)) (nc i64 (field-get PqaReader cols rd 0)) (n i64 (field-get PqaWork n w 0)))
+        (if (or (= (field-get PqaReader arrow rd 0) 0) (u> (- nc 1) 63)) (return -1))
+        (cond
+          ((u<= (- s 10) 1)
+           (if (!= (+ (field-get PqaWork skip w 0) n) (shl (- s 9) 2)) (return -1))
+           (let ((rc i64 (call-leaf pqa_prefix rd w s)))
+             (return (if (= rc 0) -1 rc))))
+          ((= s 32)
+           (if (or (!= (field-get PqaMsgOut kind w 464) 3) (!= (field-get PqaMsgOut rec_status w 464) 0)
+                   (!= (field-get PqaMsgOut rows w 464) (field-get PqaWork rows w 0))
+                   (!= n (len body)) (!= n (field-get PqaMsgOut body_size w 464))
+                   (and (= (field-get PqaWork base w 0) 0) (!= n 0))) (return -1))
+           (return (call-leaf pqa_views rd w body raw nc)))
+          ((= s 12)
+           (if (or (= n 0) (!= n (len raw)) (= (field-get PqaWork base w 0) 0)
+                   (!= (field-get PqaWork body_at w 0) (+ (field-get PqaWork at w 0) n))) (return -1))
+           (slice-sub msg w 464 208)
+           (let ((rc i64 (call-leaf pqa_as_arrow_parse_msg raw (field-get PqaReader data_end rd 0) (field-get PqaWork body_at w 0) msg)))
+             (if (!= rc 0) (return (neg rc))))
+           (if (!= (field-get PqaMsgOut rec_status w 464) 0) (return (neg (field-get PqaMsgOut rec_status w 464))))
+           (if (or (!= (field-get PqaMsgOut rows w 464) (field-get PqaWork rows w 0))
+                   (= (field-get PqaMsgOut nodes_off w 464) -1) (= (field-get PqaMsgOut bufs_off w 464) -1)) (return -1))
+           (return (call-leaf pqa_load w 1 (field-get PqaWork body_at w 0) (field-get PqaMsgOut body_size w 464) 32)))
+          ((= s 30) (return (call-leaf pqa_message rd w (field-get PqaWork meta_off w 0) 31))))
+        (return -1)))
+
+    ;; Open a file. States: 0..2 framing, 3 footer, 10..12 message, 13 stream schema, 14 record batch,
+    ;; 15 group table grown.
+    (def pqa_open ((rd (slice u8 mut)) (w (slice u8 mut)) (meta (slice u8)) (body (slice u8))
+                   (raw (slice u8)) (groups (slice u8 mut))) -> i64
+      (if (or (slice-null? rd) (slice-null? w) (< (len rd) 35400) (< (len w) 7072)
+              (< (len groups) 0) (and (slice-null? groups) (!= (len groups) 0))) (return -1))
+      (let ((s i64 (field-get PqaWork state w 0)) (rc i64 0) (then i64 (field-get PqaWork then w 0)))
+        ;; States 13 and 14 follow a message within one call.
+        (if (and (u>= s 3) (u> (- s 10) 1))
+          (if (= (call-leaf pqa_resumed rd w s (if (or (= s 3) (= then 13)) (len meta) (len raw))) 0)
+            (return -1)))
+        (if (< s 3) (return (call-leaf pqa_frame rd w s)))
+        (if (and (= s 3) (= (field-get PqaReader arrow rd 0) 0)) (progn (field-put! PqaWork state w 0 0) (return 0)))
+        (if (u<= (- s 10) 1)
+          (progn
+            ;; Four prefix bytes were read, after the first four in state 11. A zero length goes on without a message.
+            (if (or (= (field-get PqaReader arrow rd 0) 0)
+                    (!= (+ (field-get PqaWork skip w 0) (field-get PqaWork n w 0)) (shl (- s 9) 2))) (return -1))
+            (set! rc (call-leaf pqa_prefix rd w s))
+            (if (or (!= rc 0) (and (!= then 13) (!= then 14))) (return (if (= rc 0) -1 rc)))
+            (set! s then)))
+        (if (= s 12)
+          (progn
+            (set! s then)
+            (slice-sub msg w 464 208)
+            (let ((at_body i64 (field-get PqaWork body_at w 0)) (end i64 (field-get PqaReader data_end rd 0)))
+              (set! rc (if (= s 13) (call-leaf pqa_as_arrow_parse_msg meta end at_body msg)
+                         (call-leaf pqa_as_arrow_parse_msg raw end at_body msg)))
+              (if (!= rc 0) (return (neg rc)))
+              (field-put! PqaWork msg_next w 0 (+ at_body (field-get PqaMsgOut body_size w 464))))))
+        (if (or (= s 3) (= s 13))
+          (progn
+            (set! rc (call-leaf pqa_schema rd w meta s))
+            (if (!= rc 0) (return rc))
+            (field-put! PqaWork file w 0 (if (= s 3) 1 0)))
+          (progn
+            (set! rc (call-leaf pqa_block rd w meta groups))
+            (if (!= rc 0) (return (if (= rc 8) 0 rc)))))
+        (return (call-leaf pqa_next_block rd w meta))))))
 
 ;; CSR range and emission share one request: PqaOffReq, then PqaIntProjReq.
 (def- xa-pqa-csr ()
@@ -960,27 +1340,7 @@
         (put-u64! out 24 dense)
         ;; At most 64 distinct columns: the smallest share is 1 MiB.
         (put-u64! out 32 (if (<= wide 8) 8388608 (udiv 67108864 wide)))
-        (return ix)))
-
-    ;; Marshal the validated record and schema directly into the existing views verifier.
-    (def pqa_record_views ((hdr (slice u8)) (body (slice u8)) (cols (slice u8)) (msg (slice u8))
-                           (io (slice u8 mut))) -> i64
-      (if (or (slice-null? hdr) (slice-null? cols) (slice-null? msg) (slice-null? io)
-              (and (slice-null? body) (!= (len body) 0))
-              (< (len io) 6208) (< (len msg) 80) (< (len cols) 0) (> (len cols) 6144)) (return 1))
-      (let ((nc i64 (udiv (len cols) (sizeof PqaColDesc))) (i i64 0))
-        (slice-memmove! io 0 msg (offsetof PqaMsgOut nodes_off) 32)
-        (field-put! PqaViewsReq ncols io 0 nc)
-        (field-put! PqaViewsReq g_rows io 0 (field-get PqaMsgOut rows msg 0))
-        (while (< i nc)
-          (let ((c i64 (* i (sizeof PqaColDesc))) (o i64 (+ 64 (* i (sizeof PqaColMini)))))
-            (field-put! PqaColMini type_id io o (field-get PqaColDesc type_id cols c))
-            (field-put! PqaColMini list_w io o (field-get PqaColDesc list_w cols c))
-            (field-put! PqaColMini depth io o (field-get PqaColDesc depth cols c))
-            (field-put! PqaColMini arrow_null io o (field-get PqaColDesc arrow_null cols c))
-            (field-put! PqaColMini bits io o (field-get PqaColDesc bits cols c)))
-          (set! i (+ i 1)))
-        (return (call-leaf pqa_as_arrow_validate_views hdr body io))))))
+        (return ix)))))
 
 ;; Shared token grammar for compact metadata and full schema descriptors.
 (def- xa-pqa-tokens ()
@@ -1015,15 +1375,20 @@
                  (m0 i64 (+ c0 1)) (m1 i64 (call-leaf pqa_next_comma tok m0))
                  (mlen i64 (- m1 m0)) (mode i64 -1) (alg i64 0))
             (if (= cty 0) (progn (field-put! PqaProjOut status out 0 6) (return 6)))
-            (if (and (= mlen 3) (= (call-leaf pqa_le tok m0 3) 7823730)) (set! mode 0))
-            (if (and (= mlen 5) (= (load-u32 tok m0) 1936614756) (= (at tok (+ m0 4)) 101)) (set! mode 1))
-            (if (and (= mlen 4) (= (load-u32 tok m0) 1885696624)) (set! mode 2))
-            (if (and (= mlen 3) (= (call-leaf pqa_le tok m0 3) 7562345)) (set! mode 3))
-            (if (and (= mlen 3) (= (call-leaf pqa_le tok m0 3) 6582125)) (set! mode 4))
-            (if (and (= mlen 8) (= (load-u64 tok m0) 3617360774381598061)) (progn (set! mode 5) (set! alg 0)))
-            (if (and (= mlen 9) (= (load-u64 tok m0) 3616797824428176749) (= (at tok (+ m0 8)) 56))
-              (progn (set! mode 5) (set! alg 1)))
-            (if (and (= mlen 5) (= (call-leaf pqa_le tok m0 5) 224251115640)) (progn (set! mode 5) (set! alg 2)))
+            (cond
+              ((= mlen 3) ;; raw, ids, mod
+               (let ((m i64 (bit-or (load-u16 tok m0) (shl (at tok (+ m0 2)) 16))))
+                 (set! mode (if (= m 7823730) 0 (if (= m 7562345) 3 (if (= m 6582125) 4 -1))))))
+              ((= mlen 4) (if (= (load-u32 tok m0) 1885696624) (set! mode 2))) ;; prep
+              ((= mlen 5) ;; dense, xxh64
+               (let ((m i64 (load-u32 tok m0)) (c i64 (at tok (+ m0 4))))
+                 (if (and (= m 1936614756) (= c 101)) (set! mode 1))
+                 (if (and (= m 912816248) (= c 52)) (progn (set! mode 5) (set! alg 2)))))
+              ((= mlen 8) (if (= (load-u64 tok m0) 3617360774381598061) (set! mode 5))) ;; murmur32
+              ((= mlen 9) ;; murmur128
+               (if (and (= (load-u64 tok m0) 3616797824428176749) (= (at tok (+ m0 8)) 56))
+                 (progn (set! mode 5) (set! alg 1))))
+              (else (return 1)))
             (if (< mode 0) (return 1))
             (field-put! PqaProjOut mode out 0 mode) (field-put! PqaProjOut alg out 0 alg)
             (let ((pos i64 m1))
@@ -1076,8 +1441,11 @@
                 (if (and (!= cty 1) (!= cty 2)) (return 1))
                 (if (or (!= clw 0) (= cty 5)) (return 1))))
             (field-put! PqaProjOut status out 0 0)
-            (return 0)))))
+            (return 0)))))))
 
+;; Paths, row-group search and verbs.
+(def- xa-pqa-names ()
+  '(
     ;; Decodes non-empty even hex path with zero NUL bytes into out (NUL-terminated). Returns byte length or -1.
     (def pqa_as_parse_hex_path ((hex (slice u8)) (out (slice u8 mut))) -> i64
       (if (or (slice-null? hex) (slice-null? out)) (return -1))
@@ -1118,7 +1486,7 @@
       (let ((n i64 (len verb)) (base i64 0) (off i64 0))
         (if (and (>= n 8) (= (load-u64 verb 0) 6869191564385730896))
           (progn (set! base 0) (set! off 8))
-          (if (and (>= n 6) (= (call-leaf pqa_le verb 0 6) 104828597588545))
+          (if (and (= (load-u32 verb 0) 1330795073) (= (load-u16 verb 4) 24407))
             (progn (set! base 4) (set! off 6))
             (return 0)))
         (let ((rem i64 (- n off)))
@@ -1127,8 +1495,11 @@
           (if (and (= rem 5) (= (load-u32 verb off) 1397705795) (= (at verb (+ off 4)) 69)) (return (+ base 3)))
           (if (and (= rem 10) (= (load-u64 verb off) 6071206749606593874) (= (load-u16 verb (+ off 8)) 18499))
             (return (+ base 4)))
-          (return 0))))
+          (return 0))))))
 
+;; Schema replies, error codes and request arguments.
+(def- xa-pqa-requests ()
+  '(
     ;; Formats PARQUET_SCHEMA / ARROW_SCHEMA reply string into out (NUL-terminated). Returns length or -1.
     (def pqa_as_format_schema ((rows i64) (cols (slice u8)) (ncols i64) (meta (slice u8))
                                (out (slice u8 mut))) -> i64
@@ -1194,7 +1565,7 @@
           (let ((s i64 i))
             (while (< i n)
               (let ((c i64 (at rest i)))
-                (if (or (= c 0) (= c 32) (= c 9)) (break)))
+                (if (<= c 32) (if (or (= c 0) (= c 32) (= c 9)) (break))))
               (set! i (+ i 1)))
             (if (= nt 0) (progn (set! t0s s) (set! t0e i))
               (if (= nt 1) (progn (set! t1s s) (set! t1e i))
