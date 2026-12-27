@@ -42,12 +42,9 @@
             (nd# (u64+ (u64-xor l7# (h2-splat8 45)) (h2-splat8 127))))
        (u64-and (u64-or n8# (u64-and az# nd#)) (h2-splat8 128))))
 
-  ;; True for an RFC 9110 tchar that is not an uppercase letter, via two compact bitmasks (33..63 and 94..126).
+  ;; Looks up lowercase RFC 9110 token membership for an octet already read from a string.
   (def- name-byte-ok ((b i64)) -> bool
-    (cond
-      ((and (fx>= b 94) (fx<= b 126)) (not (fx= (fxand 5905580031 (fxshl 1 (fx- b 94))) 0)))
-      ((and (fx>= b 33) (fx<= b 63)) (not (fx= (fxand 33535613 (fxshl 1 (fx- b 33))) 0)))
-      (t nil)))
+    (fx= (byte "0000000000000000000000000000000001011111001101101111111111000000000000000000000000000000000000111111111111111111111111111110101000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" b) 49))
 
   ;; Scalar fallback validating lowercase RFC 9110 token octets in s[i..n).
   (def- name-scalar ((s str) (i i64) (n i64)) -> bool

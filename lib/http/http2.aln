@@ -184,7 +184,7 @@
   ;; streams counting toward concurrency, reset tombstones, the peer's GOAWAY last-stream id, the last-stream id of
   ;; our own GOAWAY (peer streams above it are ignored), the highest id of a pruned tombstone, reserved (remote)
   ;; streams, peer streams opened, resets the peer caused, and the current runs of empty frames and of frames
-  ;; without progress.
+  ;; without progress. closed-ids indexes exactly the reset tombstones in the stream map.
   (struct H2Ids
     (last-peer i64)
     (next-local i64)
@@ -198,7 +198,8 @@
     (opened i64)
     (resets i64)
     (empty i64)
-    (idle i64))
+    (idle i64)
+    (closed-ids (list i64)))
 
   ;; In-progress header block: stream (0 when none), kind (1 HEADERS, 5 PUSH_PROMISE), END_STREAM of the HEADERS
   ;; frame, promised stream, priority dependency, fragments (newest first), octets and CONTINUATION count.
@@ -417,7 +418,7 @@
            (dec0 (hp/hpack-decoder-new-limits (dec-limits eff lim)))
            (dec (hp/hpack-decoder-set-max-table-size dec0 (h2settings-header-table-size eff)))
            (c (make-h2conn server (if server 0 1) (in-empty) eff acked (pendq-single s) proto lim (hp/hpack-encoder-new) dec (map)
-                           (make-h2win 65535 cw 0) (make-h2ids 0 (if server 2 1) 0 0 0 2147483647 2147483647 0 0 0 0 0 0)
+                           (make-h2win 65535 cw 0) (make-h2ids 0 (if server 2 1) 0 0 0 2147483647 2147483647 0 0 0 0 0 0 nil)
                            (no-block) 0))
            (out (cat (if server "" (fr/h2-preface)) (fr/h2-encode-settings (h2-settings-params s server))
                      (if (fx> cw 65535) (fr/h2-encode-window-update 0 (fx- cw 65535)) ""))))
@@ -516,23 +517,19 @@
   (defmacro active-state (s)
     `(let ((as# ,s)) (and (fx>= as# 3) (fx<= as# 5))))
 
-  ;; Drops every reset tombstone once more than max-closed have accumulated; returns the pruned table and the highest
-  ;; pruned stream id (late frames up to it may belong to a stream we reset).
+  ;; Deletes the recorded tombstones without walking live streams and updates the highest pruned identifier.
   (def- prune-loop ((m (map i64 H2Stream)) (ks (list i64)) (hi i64)) -> (values (map i64 H2Stream) i64)
     (if (null ks)
       (values m hi)
-      (let ((st (get m (car ks))))
-        (if (and (not (null st)) (fx= (h2stream-state st) 6))
-          (prune-loop (del m (car ks)) (cdr ks) (_cu/imax hi (car ks)))
-          (prune-loop m (cdr ks) hi)))))
+      (let ((sid (car ks)))
+        (prune-loop (del m sid) (cdr ks) (_cu/imax hi sid)))))
 
-  ;; Prunes tombstones when they exceed the limit.
-  (def- maybe-prune ((c H2Conn)) -> H2Conn
+  ;; Clears the tombstone index and table entries when the caller reaches the pruning threshold.
+  (def- prune-tombstones ((c H2Conn)) -> H2Conn
     (let ((ids (h2conn-ids c)))
-      (if (fx<= (h2ids-tombstones ids) (h2limits-max-closed (h2conn-limits c)))
-        c
-        (bind ((m (map i64 H2Stream)) (hi i64)) (prune-loop (h2conn-streams c) (map-keys (h2conn-streams c)) (h2ids-pruned ids))
-          (h2conn-with-ids (h2conn-with-streams c m) (h2ids-with-pruned (h2ids-with-tombstones ids 0) hi))))))
+      (bind ((m (map i64 H2Stream)) (hi i64)) (prune-loop (h2conn-streams c) (h2ids-closed-ids ids) (h2ids-pruned ids))
+        (h2conn-with-ids (h2conn-with-streams c m)
+                        (h2ids-with-pruned (h2ids-with-tombstones (h2ids-with-closed-ids ids nil) 0) hi)))))
 
   ;; Updates enc, streams, win, and ids on c in one H2Conn allocation.
   (def- conn-update ((c H2Conn) (enc hp/HpackEncoder) (streams (map i64 H2Stream)) (win H2Win) (ids H2Ids)) -> H2Conn
@@ -541,9 +538,10 @@
                  streams win ids (h2conn-hb c) (h2conn-goaway c)))
 
   ;; Updates stream-count/id fields on ids in one H2Ids allocation.
-  (def- ids-update ((ids H2Ids) (lp i64) (nl i64) (po i64) (lo i64) (tomb i64) (r i64) (op i64) (idle i64)) -> H2Ids
+  (def- ids-update ((ids H2Ids) (lp i64) (nl i64) (po i64) (lo i64) (tomb i64) (r i64) (op i64) (idle i64)
+                    (closed-ids (list i64))) -> H2Ids
     (make-h2ids lp nl po lo tomb (h2ids-goaway-last ids) (h2ids-sent-goaway-last ids) (h2ids-pruned ids)
-                r op (h2ids-resets ids) (h2ids-empty ids) idle))
+                r op (h2ids-resets ids) (h2ids-empty ids) idle closed-ids))
 
   ;; Updates receive-side state/window/pending/remaining on st in one H2Stream allocation.
   (def- stream-update-recv ((st H2Stream) (state i64) (rw i64) (rp i64) (rem i64)) -> H2Stream
@@ -557,9 +555,8 @@
 
   ;; Stores stream st for sid, keeping concurrency and reservation counters in step in a single H2Conn/H2Ids update;
   ;; a closed stream is removed unless we reset it (then a tombstone stays so late frames are ignored).
-  (def- set-stream ((c H2Conn) (sid i64) (st H2Stream)) -> H2Conn
+  (def- replace-stream ((c H2Conn) (sid i64) (old (? H2Stream)) (st H2Stream)) -> H2Conn
     (let* ((streams (h2conn-streams c))
-           (old (get streams sid))
            (was (if (null old) 0 (h2stream-state old)))
            (now (h2stream-state st))
            (ids (h2conn-ids c))
@@ -578,14 +575,21 @@
            (po (if (and is-peer (not (fx= d 0))) (fx+ po0 d) po0))
            (lo (if (and (not is-peer) (not (fx= d 0))) (fx+ lo0 d) lo0))
            (keep-tomb (and (fx= now 6) (h2stream-reset-local st)))
+           (new-tomb (and keep-tomb (not (fx= was 6))))
            (tomb0 (h2ids-tombstones ids))
-           (tomb (if (and keep-tomb (not (fx= was 6))) (fx+ tomb0 1) tomb0))
+           (tomb (if new-tomb (fx+ tomb0 1) tomb0))
            (new-ids (if (and (fx= r r0) (fx= op op0) (fx= po po0) (fx= lo lo0) (fx= tomb tomb0))
                       ids
-                      (ids-update ids (h2ids-last-peer ids) (h2ids-next-local ids) po lo tomb r op (h2ids-idle ids))))
+                      (let ((ks (h2ids-closed-ids ids)))
+                        (ids-update ids (h2ids-last-peer ids) (h2ids-next-local ids) po lo tomb r op (h2ids-idle ids)
+                                    (if new-tomb (cons sid ks) ks)))))
            (new-streams (if (or (not (fx= now 6)) keep-tomb) (put streams sid st) (del streams sid)))
            (c2 (conn-update c (h2conn-enc c) new-streams (h2conn-win c) new-ids)))
-      (if (and keep-tomb (fx> tomb (h2limits-max-closed (h2conn-limits c)))) (maybe-prune c2) c2)))
+      (if (and keep-tomb (fx> tomb (h2limits-max-closed (h2conn-limits c)))) (prune-tombstones c2) c2)))
+
+  ;; Updates a stream when the caller has yet to look up its previous state.
+  (def- set-stream ((c H2Conn) (sid i64) (st H2Stream)) -> H2Conn
+    (replace-stream c sid (get (h2conn-streams c) sid) st))
 
   ;; State after receiving END_STREAM.
   (def- after-remote-end ((s i64)) -> i64
@@ -616,12 +620,11 @@
             (cons (fr/h2-encode-goaway (goaway-id c) code (if (fx> (len msg) 256) (sub msg 0 256) msg)) out)))
 
   ;; Stream error primitive: RST_STREAM, EvStreamError, stream closed with a tombstone so late frames are ignored.
-  (def- reset-raw ((c H2Conn) (sid i64) (code i64) (msg str) (ev (list H2Event)) (out (list str))) -> Step
-    (let* ((old (get (h2conn-streams c) sid))
-           (st (if (null old) (new-stream c 6) old))
+  (def- reset-raw ((c H2Conn) (sid i64) (old (? H2Stream)) (code i64) (msg str) (ev (list H2Event)) (out (list str))) -> Step
+    (let* ((st (if (null old) (new-stream c 6) old))
            (ids (h2conn-ids c))
            (c1 (if (and (peer-id c sid) (fx> sid (h2ids-last-peer ids))) (h2conn-with-ids c (h2ids-with-last-peer ids sid)) c)))
-      (values (set-stream c1 sid (h2stream-with-reset-local (h2stream-with-state st 6) t))
+      (values (replace-stream c1 sid old (h2stream-with-reset-local (h2stream-with-state st 6) t))
               (cons (EvStreamError sid code msg) ev)
               (cons (fr/h2-encode-rst-stream sid code) out))))
 
@@ -639,7 +642,7 @@
 
   ;; Stream error caused by the peer: reset-raw, charged to the rapid-reset budget.
   (def- reset-stream ((c H2Conn) (sid i64) (code i64) (msg str) (ev (list H2Event)) (out (list str))) -> Step
-    (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (reset-raw c sid code msg ev out)
+    (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (reset-raw c sid (get (h2conn-streams c) sid) code msg ev out)
       (charge-reset c2 sid ev2 out2)))
 
   ;; ---------------------------------------------------------------------------
@@ -654,31 +657,22 @@
         (values (fx+ win inc) 0 inc)
         (values win p 0))))
 
-  ;; Returns received octets to the connection window when auto-window is on and the pending total reaches half; the
-  ;; increment is never zero and never takes the window past 2^31-1.
-  (def- conn-replenish ((c H2Conn) (n i64) (out (list str))) -> (values H2Conn (list str))
-    (if (not (h2limits-auto-window (h2conn-limits c)))
-      (values c out)
-      (let ((w (h2conn-win c))
-            (thresh (fxshr (_cu/imax (h2limits-conn-window (h2conn-limits c)) 65535) 1)))
-        (bind ((nw i64) (np i64) (inc i64)) (calc-replenish (h2win-pending w) (h2win-recv w) n thresh t)
-          (values (h2conn-with-win c (make-h2win (h2win-send w) nw np))
-                  (if (fx> inc 0) (cons (fr/h2-encode-window-update 0 inc) out) out))))))
+  ;; Credits consumed or discarded octets, returning the window for the caller to store with its other updates.
+  (def- conn-replenish ((c H2Conn) (n i64) (out (list str))) -> (values H2Win (list str))
+    (let ((w (h2conn-win c))
+          (thresh (fxshr (_cu/imax (h2limits-conn-window (h2conn-limits c)) 65535) 1)))
+      (bind ((nw i64) (np i64) (inc i64)) (calc-replenish (h2win-pending w) (h2win-recv w) n thresh t)
+        (values (make-h2win (h2win-send w) nw np)
+                (if (fx> inc 0) (cons (fr/h2-encode-window-update 0 inc) out) out)))))
 
   ;; Same for a stream that can still receive DATA (open or half-closed (local)), with the same increment bounds.
   (def- stream-replenish ((c H2Conn) (sid i64) (st H2Stream) (n i64) (out (list str))) -> (values H2Stream (list str))
-    (if (not (h2limits-auto-window (h2conn-limits c)))
-      (values st out)
-      (let ((st0 (h2stream-state st))
-            (thresh (_cu/imax 1 (fxshr (h2settings-initial-window-size (h2conn-local c)) 1))))
-        (bind ((nw i64) (np i64) (inc i64))
-              (calc-replenish (h2stream-recv-pending st) (h2stream-recv-window st) n thresh (or (fx= st0 3) (fx= st0 4)))
-          (values (stream-update-recv st st0 nw np (h2stream-remaining st))
-                  (if (fx> inc 0) (cons (fr/h2-encode-window-update sid inc) out) out))))))
-
-  ;; Inline helper returning c with auto-window enabled.
-  (defmacro auto-on (c)
-    `(let ((ac# ,c)) (h2conn-with-limits ac# (h2limits-with-auto-window (h2conn-limits ac#) t))))
+    (let ((st0 (h2stream-state st))
+          (thresh (_cu/imax 1 (fxshr (h2settings-initial-window-size (h2conn-local c)) 1))))
+      (bind ((nw i64) (np i64) (inc i64))
+            (calc-replenish (h2stream-recv-pending st) (h2stream-recv-window st) n thresh (or (fx= st0 3) (fx= st0 4)))
+        (values (stream-update-recv st st0 nw np (h2stream-remaining st))
+                (if (fx> inc 0) (cons (fr/h2-encode-window-update sid inc) out) out)))))
 
   ;; With auto-window off, returns n received octets the application never sees (DATA the state machine drops, and
   ;; padding) to the connection window, batched like auto-window: the application only consumes the data it receives,
@@ -687,8 +681,8 @@
   (def- conn-discard ((c H2Conn) (n i64) (out (list str))) -> (values H2Conn (list str))
     (if (or (h2limits-auto-window (h2conn-limits c)) (fx<= n 0))
       (values c out)
-      (bind ((c1 H2Conn) (out1 (list str))) (conn-replenish (auto-on c) n out)
-        (values (h2conn-with-limits c1 (h2conn-limits c)) out1))))
+      (bind ((win H2Win) (out1 (list str))) (conn-replenish c n out)
+        (values (h2conn-with-win c win) out1))))
 
   ;; ---------------------------------------------------------------------------
   ;; DATA
@@ -716,7 +710,7 @@
            (po (if is-peer (fx- (h2ids-peer-open ids) 1) (h2ids-peer-open ids)))
            (lo (if is-peer (h2ids-local-open ids) (fx- (h2ids-local-open ids) 1)))
            (ids2 (ids-update ids (h2ids-last-peer ids) (h2ids-next-local ids) po lo (h2ids-tombstones ids)
-                             (h2ids-reserved ids) (h2ids-opened ids) (if clear-idle 0 (h2ids-idle ids)))))
+                             (h2ids-reserved ids) (h2ids-opened ids) (if clear-idle 0 (h2ids-idle ids)) (h2ids-closed-ids ids))))
       (conn-update c (h2conn-enc c) (del (h2conn-streams c) sid) w2 ids2)))
 
   ;; Applies a DATA frame to an existing receiving stream (merging connection window w2 in one H2Conn allocation):
@@ -824,7 +818,7 @@
            (let* ((st (make-h2stream (if es 5 3) (h2settings-initial-window-size (h2conn-remote c))
                                      (h2settings-initial-window-size (h2conn-local c)) 0 clen 2 nil nil nil))
                   (ids2 (ids-update ids sid (h2ids-next-local ids) (fx+ (h2ids-peer-open ids) 1) (h2ids-local-open ids)
-                                    (h2ids-tombstones ids) (h2ids-reserved ids) (fx+ (h2ids-opened ids) 1) (h2ids-idle ids)))
+                                    (h2ids-tombstones ids) (h2ids-reserved ids) (fx+ (h2ids-opened ids) 1) (h2ids-idle ids) (h2ids-closed-ids ids)))
                   (c2 (conn-update c (h2conn-enc c) (put (h2conn-streams c) sid st) (h2conn-win c) ids2)))
              (values c2 (cons (EvHeaders sid fs es) ev) out)))))))
 
@@ -923,7 +917,7 @@
            (fail c 1 "http2: PUSH_PROMISE with an invalid promised stream identifier" ev out))
           ((not (or (reset-assoc c sid st) (assoc-open st))) (fail c 1 "http2: PUSH_PROMISE on a stream that is not open" ev out))
           ((above-goaway c promised) (values c ev out))
-          ((reset-assoc c sid st) (reset-raw c promised 8 "http2: push promised on a stream we reset" ev out))
+          ((reset-assoc c sid st) (reset-raw c promised (get (h2conn-streams c) promised) 8 "http2: push promised on a stream we reset" ev out))
           (t (let ((c1 (h2conn-with-ids c (h2ids-with-last-peer ids promised))))
                (cond
                  ((reserve-full c) (reset-stream c1 promised 7 "http2: reserved (remote) streams exceed SETTINGS_MAX_CONCURRENT_STREAMS" ev out))
@@ -1105,7 +1099,7 @@
       (cond
         ((null st) (if (and (idle-id c sid) (not (above-goaway c sid))) (fail c 1 "http2: RST_STREAM on an idle stream" ev out) (values c ev out)))
         ((or (h2stream-reset-local st) (fx= (h2stream-state st) 6)) (values c ev out))
-        (t (charge-reset (set-stream c sid (h2stream-with-state st 6)) sid (cons (EvReset sid code) ev) out)))))
+        (t (charge-reset (replace-stream c sid st (h2stream-with-state st 6)) sid (cons (EvReset sid code) ev) out)))))
 
   ;; GOAWAY from the peer: its last-stream id (about our streams) is kept apart from the one we announced.
   (def- on-goaway ((c H2Conn) (last i64) (code i64) (debug str) (ev (list H2Event)) (out (list str))) -> Step
@@ -1377,7 +1371,7 @@
                                            (equal meth "HEAD") t nil))
                         (ids2 (ids-update ids (h2ids-last-peer ids) (fx+ sid 2) (h2ids-peer-open ids)
                                           (fx+ (h2ids-local-open ids) 1) (h2ids-tombstones ids)
-                                          (h2ids-reserved ids) (h2ids-opened ids) 0))
+                                          (h2ids-reserved ids) (h2ids-opened ids) 0 (h2ids-closed-ids ids)))
                         (c2 (conn-update c enc (put (h2conn-streams c) sid st) (h2conn-win c) ids2)))
                    (res/Ok (cons c2 wire)))))))))))
 
@@ -1488,10 +1482,13 @@
 
   ;; Resets stream sid with code (no-op bytes on a closed connection or an idle id); late frames on it are then ignored.
   (def h2-send-rst-stream ((c H2Conn) (sid i64) (code i64)) -> (pair H2Conn str)
-    (if (or (fx= (h2conn-phase c) 3) (fx<= sid 0) (and (null (get (h2conn-streams c) sid)) (idle-id c sid)))
+    (if (or (fx= (h2conn-phase c) 3) (fx<= sid 0))
       (cons c "")
-      (bind ((c1 H2Conn) (_ev (list H2Event)) (out (list str))) (reset-raw c sid code "" nil nil)
-        (cons c1 (if (null out) "" (car out))))))
+      (let ((st (get (h2conn-streams c) sid)))
+        (if (and (null st) (idle-id c sid))
+          (cons c "")
+          (bind ((c1 H2Conn) (_ev (list H2Event)) (out (list str))) (reset-raw c sid st code "" nil nil)
+            (cons c1 (if (null out) "" (car out))))))))
 
   ;; A PING frame carrying 8 octets of data (padded or cut).
   (def h2-send-ping ((c H2Conn) (d str)) -> str
@@ -1532,14 +1529,15 @@
     (let ((n (_cu/imin n0 2147483647)))
       (if (or (fx<= n 0) (fx= (h2conn-phase c) 3))
         (cons c "")
-        (let ((lim (h2conn-limits c)))
-          (bind ((c1 H2Conn) (out1 (list str))) (conn-replenish (auto-on c) n nil)
-            (let ((st (get (h2conn-streams c1) sid)))
-              (if (null st)
-                (cons (h2conn-with-limits c1 lim) (if (null out1) "" (car out1)))
-                (bind ((s2 H2Stream) (out2 (list str))) (stream-replenish c1 sid st n out1)
-                  (cons (h2conn-with-limits (set-stream c1 sid s2) lim)
-                        (cond ((null out2) "") ((null (cdr out2)) (car out2)) (t (bytes-concat (reverse out2)))))))))))))
+        (bind ((win H2Win) (out1 (list str))) (conn-replenish c n nil)
+          (let* ((streams (h2conn-streams c))
+                 (st (get streams sid)))
+            (if (null st)
+              (cons (h2conn-with-win c win) (if (null out1) "" (car out1)))
+              (bind ((s2 H2Stream) (out2 (list str))) (stream-replenish c sid st n out1)
+                ;; Crediting changes no stream state, so the concurrency and tombstone counts still apply.
+                (cons (conn-update c (h2conn-enc c) (put streams sid s2) win (h2conn-ids c))
+                      (cond ((null out2) "") ((null (cdr out2)) (car out2)) (t (bytes-concat (reverse out2))))))))))))
 
   ;; The local settings last announced in O(1) (the newest pending value, else the acknowledged one).
   (def- last-sent ((c H2Conn)) -> H2Settings
