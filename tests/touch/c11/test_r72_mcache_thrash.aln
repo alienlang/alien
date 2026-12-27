@@ -1,5 +1,6 @@
 ;;; tests/touch/c11/test_r72_mcache_thrash.aln -- Pure-Alien R72 regression:
 ;;; mcache thrash fails closed with AM_ERR_OOM and capacity-flush detector is turn-scoped.
+;;; A second fixture pins a layout that resumes after each measurement batch.
 
 (import touch_ffi_core :as fc)
 
@@ -59,7 +60,7 @@
       (fc/xfree ammr) (fc/xfree me) (fc/xfree pe) (fc/ev-free e)
       (make-turnout rc rnd meas plen dig))))
 
-;; Insert 2*cap distinct keys into mcache, asserting AM_OK each time.
+;; Insert distinct keys into mcache, asserting AM_OK each time.
 (def- mcache-fill-loop ((app int) (k int) (i i64) (lim i64) (nw i64)) -> i64 (!io !ffi)
   (if (fx>= i lim)
     nw
@@ -68,16 +69,121 @@
       (fc/require! (fx= (fc/c-am-mcache-insert app k 16 16) 0) "mcache insert")
       (mcache-fill-loop app k (fx+ i 1) lim (fx+ nw 16)))))
 
-;; Entrypoint: argv[1] = path to r72_mcache_thrash.ambc.
+;; Fill the feed cache on the width reply, then evict those widths on the
+;; height reply. The resumed turn must ask for widths again before patching.
+(def- check-resume-eviction ((bc int) (nbc i64)) -> i64 (!io !ffi)
+  (let* ((app (fc/c-am-create-cfg 0 (fc/c-slab-preset 2)))
+         (e (fc/ev-new 128)) (pe (fc/xalloc 72)) (me (fc/xalloc 32))
+         (txt (fc/alloc-bytes-from-str "a")) (k (fc/xalloc 32)))
+    (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app bc nbc) 0)) "eviction load")
+    (ffi-write-ptr k 16 txt)
+    (fc/wr-u16! k 24 1)
+    (fc/c-am-mcache-flush app 1)
+    (mcache-fill-loop app k 0 (fx- (fc/c-app-get app 67) 288) 16)
+    (fc/ev-begin! e 0 0 0)
+    (fc/ev-viewport! e 48 1600 13504 1)
+    (fc/require! (and (fx= (fc/c-am-step app (fc/ev-buf e) (fc/ev-len e) pe me) 1)
+                      (fx= (fc/rd-u16 me 12) 1)
+                      (fx= (fc/rd-u32 (ffi-read-ptr me 16) 20) 288)) "eviction initial widths")
+    (let ((width-bytes (fc/rd-u32 me 24)))
+      (fc/require! (and (fx= (fc/measure-cell app pe me t) 1)
+                        (fx= (fc/rd-u16 me 12) 2)
+                        (fx= (fc/c-app-get app 66) (fc/c-app-get app 67))) "eviction height request")
+      (fc/require! (and (fx= (fc/measure-cell app pe me t) 1)
+                        (fx= (fc/rd-u16 me 12) 1)
+                        (fx= (fc/rd-u32 me 24) width-bytes)
+                        (fx= (fc/rd-u32 (ffi-read-ptr me 16) 20) 288))
+                   "eviction must request the discarded widths again"))
+    (fc/require! (and (fx= (fc/measure-cell app pe me t) 2)
+                      (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0)) "eviction commit")
+    (fc/c-am-destroy app)
+    (fc/xfree k) (fc/xfree txt) (fc/xfree me) (fc/xfree pe) (fc/ev-free e)
+    0))
+
+;; One resumed turn's requests, patch and metering, folded into a running digest.
+(struct ResumeOut (rounds i64) (digest str))
+
+;; Answer every batch with the wrapping cell metrics, hashing each request first.
+(def- resume-pump ((app int) (pe int) (me int) (rc i64) (out ResumeOut)) -> ResumeOut (!io !ffi)
+  (if (not (fx= rc 1))
+    (progn (fc/require! (fx= rc 2) "resume patch") out)
+    (let* ((qb (ffi-read-ptr me 16))
+           (ql (fc/rd-u32 me 24))
+           (dig (cat (resumeout-digest out) "mq" (str (fc/rd-u16 me 12)) "/"
+                     (str (fc/rd-u32 qb 20)) "/" (fc/sha256-hex-buf qb ql) ";")))
+      (fc/require! (fx< (resumeout-rounds out) 16) "resume rounds")
+      (resume-pump app pe me (fc/measure-cell app pe me t)
+                   (make-resumeout (fx+ (resumeout-rounds out) 1) dig)))))
+
+;; Step one event, answer its measurements, hash the patch with the remaining
+;; work and fuel, and commit. The metering catches a resume that charges a
+;; pass twice, and the hashes catch any request or patch that changes.
+(def- resume-turn ((app int) (e int) (acc str)) -> str (!io !ffi)
+  (let* ((pe (fc/xalloc 72)) (me (fc/xalloc 32))
+         (out (resume-pump app pe me (fc/c-am-step app (fc/ev-buf e) (fc/ev-len e) pe me)
+                           (make-resumeout 0 acc)))
+         (plen (fc/rd-u32 pe 24))
+         (dig (cat (resumeout-digest out) "p" (str (resumeout-rounds out)) "/" (str plen) "/"
+                   (fc/sha256-hex-buf (ffi-read-ptr pe 16) plen) "/"
+                   (str (fc/c-app-get app 47)) "/" (str (fc/c-app-get app 46)) ";")))
+    (fc/require! (fx= (fc/c-am-commit app (fc/rd-u64 pe 0)) 0) "resume commit")
+    (fc/xfree me) (fc/xfree pe)
+    dig))
+
+;; A viewport, a tap that renames every label, a scroll into new rows and
+;; another tap. Each frame suspends more than once, in the label batches, the
+;; wrapped heights and the lazy rows.
+(def- resume-digest ((bc int) (nbc i64)) -> str (!io !ffi)
+  (let* ((app (fc/c-am-create 0)) (e (fc/ev-new 256)))
+    (fc/require! (and (not (= app 0)) (fx= (fc/c-am-load-bc app bc nbc) 0)) "resume load")
+    (fc/ev-begin! e 0 0 0)
+    (fc/ev-viewport! e 16 6240 13504 1)
+    (let ((d1 (resume-turn app e "")))
+      (fc/ev-sync! e app 0)
+      (fc/ev-ui! e 2 (fc/rd-u32 (fc/find-node app 5 9999) 8) 1 0 0 (fc/c-am-ve app))
+      (let ((d2 (resume-turn app e d1)))
+        (fc/ev-sync! e app 0)
+        (fc/ev-scroll-lazy-h! e (fc/rd-u32 (fc/find-node app 9 9002) 8) 0 7040 (fc/c-am-ve app) 0 1)
+        (let ((d3 (resume-turn app e d2)))
+          (fc/ev-sync! e app 0)
+          (fc/ev-ui! e 2 (fc/rd-u32 (fc/find-node app 5 9999) 8) 1 0 0 (fc/c-am-ve app))
+          (let ((d4 (resume-turn app e d3)))
+            (fc/c-am-destroy app)
+            (fc/ev-free e)
+            d4))))))
+
+;; The digest the restarting layout produced for the same four frames.
+(def- resume-want () -> str
+  (cat
+    "mq1/512/d4ebfd90d60126d1ab422590cd6935b22bdda724136b7012e96436c463e5c40f;mq1/109/63314b4cbff5ec6"
+    "20eff84bafccfe34bb6792910966b18f6bc82bf7b5bc438e9;mq2/20/78312af32ea2c889ca0f9becc3e1eea8cb96ea9"
+    "344382cd49cc7d94563eed40e;mq1/19/527785c2c284e281270b56f067f895da13e47c24db5818658bdbb6f24f18aba"
+    "8;mq2/9/15bbe28b61df51a00998b9a1dedeacab8f56f37cb8cb2250e0d489c7bf65d5c9;p5/45169/73b627c24439f5"
+    "94497feb147962566e5af3096f6166c8e382e748587cf10f19/964235/460433;mq1/512/c89129039663f3e57fa2dab"
+    "3ad567924d3ed903a54e2cd044657542fa2c11788;mq1/108/884c72aa62562acf2430f96e7ed6de4966972fc95de8b7"
+    "d613b287ddcde94c73;mq2/20/2c39519ab0e5bf5f8db68e68b06110ba4f96e4856d9dcfe87628467949bcc31d;mq1/1"
+    "9/e2bdde34af357088dfc082bab702457dc1d95f22234c5330043ed16c0e7a530c;mq2/9/8c809f9b8a8e8c669663e38"
+    "449805297debff97178cbf2dc56c4dc747caf30cd;p5/18125/b87192a15d70dc2d83a3789f60bb437debaac692c1a22"
+    "d7202cb9d3c3019097f/962873/460410;mq1/11/767caa9b7831eda3c2c6d387650b4519b72a69059d6325f767cfaa8"
+    "d96517bed;mq2/11/c076b5c00246248e809eea9cc37687ef52ddbfd73b133cfa4be762d02e64cdd3;p2/1568/99a86d"
+    "819c4e5a846ada8c940f70b74a7f248f3fffdc5191565349049c65039a/962801/460349;mq1/512/acdbf77e62d81ca"
+    "331ae22ff942d23b95e55ce7000a4477491b1eadf95b77404;mq1/108/de1d58e0c3e6d2e8d03f685357c9ae496e7e81"
+    "81d06f1afa7fc765675643a12d;mq2/20/6d3723896b1e92d6ec5ed47fa0479dbb55bf60c8507ec5feeaf00eff75561e"
+    "d5;mq1/21/c932b8ebd1ea2ef15b07f156ae2237b492613ee0b710284c5b27fc98d23e1f87;mq2/20/3808933e171046"
+    "7e697884aa34ea6ea0fd2d2d3c4a43d508e4cd81500e2953f3;p5/18264/2f7f6e879fdc3dddade6c50f4aa03ab826d6"
+    "09f4d3feee31db794cb5a7ec3b7c/962783/460326;"))
+
+;; Entrypoint: argv[1] = r72_mcache_thrash.ambc, argv[2] = measure_resume.ambc.
 (def main () -> i64 (!io !fs-ro !ffi)
   (let ((args (sys-argv)))
-    (fc/require! (= (len args) 2) "usage: test_r72_mcache_thrash <fixture.ambc>")
+    (fc/require! (= (len args) 3) "usage: test_r72_mcache_thrash <r72.ambc> <resume.ambc>")
     (let* ((sl (fc/slurp-file-bytes (nth 1 args)))
            (bc (car sl)) (nbc (cdr sl)))
       (fc/require! (and (not (= bc 0)) (fx> nbc 0) (fx<= nbc 65536)) "slurp")
       (let ((tmax (run-viewport-turn bc nbc 3))
             (tfeed (run-viewport-turn bc nbc 2))
             (tcmp (run-viewport-turn bc nbc 1)))
+        (check-resume-eviction bc nbc)
         (fc/xfree bc)
         (fc/require! (and (fx= (turnout-rc tmax) 2) (fx<= (turnout-rounds tmax) 3)) "max ok")
         (fc/require! (and (fx= (turnout-rc tfeed) 2)
@@ -109,5 +215,9 @@
         (fc/c-am-turn-rollback app)
         (fc/c-am-destroy app)
         (fc/xfree k) (fc/xfree txt))
+      (let* ((sl2 (fc/slurp-file-bytes (nth 2 args))) (dig (resume-digest (car sl2) (cdr sl2))))
+        (fc/xfree (car sl2))
+        (if (not (equal dig (resume-want))) (print (cat "resume digest: " dig)) nil)
+        (fc/require! (equal dig (resume-want)) "resumed layout requests, patches and metering"))
       (print "[PASS] R72 mcache thrash regression suite")
       0)))

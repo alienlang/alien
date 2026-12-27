@@ -175,7 +175,8 @@
           (b/s-push "regs" (b/jcat (list (b/r "_rc") "," (b/r "_p") "," (b/r "_c"))))
           (b/s-call0 (list "rx" "am_wasm_destroy") nil))))))
 
-  ;; Call commit and abort from inside the imports of a real app whose rows are also rendered during a measure round.
+  ;; Call commit and abort from inside the imports of a real app on the widget slab. Two far scrolls fill its
+  ;; measurement cache and then evict it, so the last reply restarts layout and renders rows in the measure state.
   ;; `cbs` collects each distinct `import/turn-state call status record`, where the record is `kept` or its 32 bytes.
   (def- callback-steps ((app-path str)) -> (list any)
     (let ((call (lambda ((op str) (args (list any))) -> (list any)
@@ -184,11 +185,13 @@
                         (b/s-set "cbs" (b/jcat (list (b/r "nm") "/" (b/r "_st") " " op " " (b/r "_rc") " "
                                                      (b/jcond (b/jeq (b/r "_a") (b/r "_b")) "kept" (b/r "_a")))) 1))))
           (hook (lambda ((nm str) (ps (list str))) -> any
-                  (cons nm (b/jfn ps (list (b/s-call0 "cbProbe" (list nm))
-                                           (b/s-call "_r" (list "cba" nm) (map-refs ps nil))) (b/r "_r"))))))
+                  (cons nm (b/jfn ps (append (if (equal nm "render_row") (list (b/s-inc "cbRows" 1)) nil)
+                                       (list (b/s-call0 "cbProbe" (list nm))
+                                             (b/s-call "_r" (list "cba" nm) (map-refs ps nil)))) (b/r "_r"))))))
       (list
         (b/s-read "cbApp" app-path "bin") (b/s-let "cbx" (b/jn)) (b/s-let "cba" (b/jn)) (b/s-let "cbs" (b/jmap nil))
         (b/s-let "cbTok" (b/bi 1))
+        (b/s-let "cbRows" 0) (b/s-let "cbRowReplies" 0)
         (b/s-let "cbRec" (b/jfn nil (list (b/s-call "_p" (list "cbx" "am_wasm_out_ptr") nil)
           (b/s-new "_u" "Uint8Array" (list (b/rp (list "cbx" "memory" "buffer")) (b/r "_p") 32))) (b/hexof (b/r "_u"))))
         (b/s-let "cbProbe" (b/jfn (list "nm") (append (list (b/s-call "_st" (list "cbx" "am_wasm_turn_state") nil))
@@ -208,10 +211,29 @@
         ;; The token of a measure round reaches the callbacks through the reply that resumes it.
         (b/s-let "cbHost" (b/jspread (list (b/r "cbx") (b/jmap (list (cons "am_wasm_provide_measures"
           (b/jfn (list "t" "n") (list (b/s-mut "cbTok" (b/r "t"))
+            (b/s-if (b/jgt (b/r "cbRows") 0) (list (b/s-inc "cbRowReplies" 1)))
             (b/s-call "_r" (list "cbx" "am_wasm_provide_measures") (list (b/r "t") (b/r "n")))) (b/r "_r"))))))))
-        (b/s-call0 (list "cbx" "am_wasm_init") (list 2 63 2)) (b/s-call "cbReg" (list "cbx" "am_wasm_register_aot") nil)
+        (b/s-let "cbWindow" (b/jfn (list "st") (list
+          (b/s-call "_d" (list "cd" "decodeAmbp") (list (b/rp (list "st" "patch")) 2)))
+          (b/jfind (b/rp (list "_d" "ops")) "o" (b/jeq (b/rp (list "o" "op")) 13))))
+        (b/s-let "cbScroll" (b/jfn (list "st" "y" "seq") (list
+          (b/s-call "_w" "cbWindow" (list (b/r "st")))
+          (b/s-call "_ve" (list "cbx" "am_wasm_committed_view_epoch") nil)
+          (b/s-call "_fs" (list "cbx" "am_wasm_committed_frame_seq") nil)
+          (b/s-call "_ev" (list "cd" "encodeEvBatch") (list 0 (b/r "_ve") (b/r "_fs") (b/jlist (list (b/jmap (list
+            (cons "kind" (b/rp (list "pr" "AM_EV_SCROLL"))) (cons "target" (b/rp (list "_w" "id"))) (cons "handler" 0)
+            (cons "ts" 0) (cons "arg0" (b/bi (b/r "y"))) (cons "arg1" 1600) (cons "arg2" 0) (cons "arg3" (b/r "_ve"))
+            (cons "arg4" (b/rp (list "_w" "scrollGen"))) (cons "aux" (b/r "seq"))))))))
+          (b/s-call "_r" "stepRaw" (list (b/r "cbHost") (b/rp (list "cbx" "memory")) (b/r "_ev")))) (b/r "_r")))
+        (b/s-call0 (list "cbx" "am_wasm_init") (list 2 63 0)) (b/s-call "cbReg" (list "cbx" "am_wasm_register_aot") nil)
         (b/s-call "_ev" "vpEv" (list (b/r "cbHost")))
-        (b/s-call "cbStep" "stepRaw" (list (b/r "cbHost") (b/rp (list "cbx" "memory")) (b/r "_ev")))
+        (b/s-call "_s1" "stepRaw" (list (b/r "cbHost") (b/rp (list "cbx" "memory")) (b/r "_ev")))
+        ;; The initial viewport suspends for row measurements with an empty cache.
+        (b/s-call "cbInitialWindow" "cbWindow" (list (b/r "_s1")))
+        (b/s-let "cbInitialRows" (b/r "cbRows")) (b/s-let "cbInitialReplies" (b/r "cbRowReplies"))
+        (b/s-let "cbMountedRows" (b/jsub (b/rp (list "cbInitialWindow" "end")) (b/rp (list "cbInitialWindow" "first"))))
+        (b/s-call "_s2" "cbScroll" (list (b/r "_s1") 100000 1))
+        (b/s-call "cbStep" "cbScroll" (list (b/r "_s2") 200000 2))
         (b/s-let "cbLog" (b/jmap-arr (b/jentries (b/r "cbs")) "e" (b/rp (list "e" 0)))) (b/s-call0 (list "cbLog" "sort") nil))))
 
   ;; References to a list of bound names.
@@ -257,6 +279,8 @@
                 (cons "runtime" (b/jcat (list "Node " (b/r "NODE_VERSION"))))
                 (cons "coreValid" (b/r "coreValid")) (cons "coreExports" (b/r "coreExports")) (cons "regs" (b/r "regs"))
                 (cons "cbReg" (b/r "cbReg")) (cons "cbStatus" (b/rp (list "cbStep" "status"))) (cons "cbLog" (b/r "cbLog"))
+                (cons "cbInitialRows" (b/r "cbInitialRows")) (cons "cbInitialReplies" (b/r "cbInitialReplies"))
+                (cons "cbMountedRows" (b/r "cbMountedRows"))
                 (cons "coreGz9" (b/gz9-of (b/r "coreBytes"))) (cons "picGz9" (b/r "picGz9"))
                 (cons "proto" (b/jmap (list
                   (cons "profLegacy" (b/rp (list "pr" "AM_PROFILE_LEGACY_V1"))) (cons "profUi" (b/rp (list "pr" "AM_PROFILE_UI_V1")))

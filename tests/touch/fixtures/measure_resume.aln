@@ -1,0 +1,70 @@
+;;; tests/touch/fixtures/measure_resume.aln -- A frame that suspends layout for
+;;; text measurements in every phase: more than one 512-request batch of unique
+;;; labels, a narrow column whose labels then need wrapped heights, and lazy
+;;; rows with their own new labels. Every tap renames the labels, so the next
+;;; frame asks again. Compiled to AMBC by run_touch_tests.aln for
+;;; tests/touch/c11/test_r72_mcache_thrash.aln.
+(struct State (tick i64))
+
+;; The first frame uses tick 0.
+(def init () -> State (make-State 0))
+
+;; One tap on handler 1 renames every label.
+(def update ((s State) (ev Event))
+  (cons (if (and (= (ev-kind ev) 2) (= (ev-handler-id ev) 1))
+          (make-State (+ (State-tick s) 1))
+          s)
+        nil))
+
+;; Fixed-height label cells, so only their widths need measuring.
+(def- cell-style () -> Style
+  (make-style -1 48 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 3 0 255))
+
+;; A narrow padded column. Its labels wrap, so heights need a second round.
+(def- narrow-style () -> Style
+  (make-style 1600 -1 0 536870911 0 536870911 16 16 16 16 8 0 0 -1 3 0 255))
+
+;; The lazy list shares the root's height with the columns above it.
+(def- list-style () -> Style
+  (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 3 0 255))
+
+;; Build the 20 unique labels of one row.
+(def- build-cells ((tick i64) (row i64) (col i64) (acc (vec VNode))) -> (vec VNode)
+  (if (>= col 20)
+    acc
+    (build-cells tick row (+ col 1)
+      (vec-push acc
+        (v-text (+ 100 (+ (* row 20) col)) (cell-style)
+                (str-cat "label " (str-cat (int->str (+ (* row 20) col))
+                                           (str-cat " frame " (int->str tick)))))))))
+
+;; Build 30 label rows, which is 600 measurements in the first round alone.
+(def- build-rows ((tick i64) (row i64) (acc (vec VNode))) -> (vec VNode)
+  (if (>= row 30)
+    acc
+    (build-rows tick (+ row 1)
+      (vec-push acc (v-hstack (+ 2 row) (default-style) (build-cells tick row 0 (vec)))))))
+
+;; Build the wrapping messages of the narrow column.
+(def- build-msgs ((tick i64) (i i64) (acc (vec VNode))) -> (vec VNode)
+  (if (>= i 20)
+    acc
+    (build-msgs tick (+ i 1)
+      (vec-push acc
+        (v-text (+ 1000 i) (narrow-style)
+                (str-cat "a message long enough to wrap in this column, item "
+                         (str-cat (int->str i) (str-cat " frame " (int->str tick)))))))))
+
+;; Button, label grid, wrapping column and a lazy list.
+(def view ((s State))
+  (v-vstack 1 (default-style)
+    (vec (v-button 9999 (cell-style) "Bump" 1)
+         (v-vstack 9000 (default-style) (build-rows (State-tick s) 0 (vec)))
+         (v-vstack 9001 (make-style 1600 1600 0 536870911 0 536870911 16 16 16 16 8 0 0 -1 3 0 255) (build-msgs (State-tick s) 0 (vec)))
+         (v-lazy-list 9002 (list-style) 42 1000 640 2 4 0 0 10))))
+
+;; Each visible row carries a new label after a tap or a scroll.
+(def render-row ((s State) (list-id i64) (idx i64))
+  (v-text idx (narrow-style)
+          (str-cat "row text that also wraps several times, index "
+                   (str-cat (int->str idx) (str-cat " frame " (int->str (State-tick s)))))))

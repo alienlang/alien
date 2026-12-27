@@ -3,7 +3,9 @@
 ;;; fixed views at the scratch limit and at overflows that a work limit precedes.
 ;;; Each family hashes every status, remaining work, trap and measurement request, and after a success the staged tree
 ;;; and patch. The pinned digests come from the recursive C passes that the leaf replaced (am_layout.c of 2b87c48d31)
-;;; run by this same driver. test_layout_leaf_s.aln builds, links and mutates it.
+;;; run by this same driver. The lazy-list family was repinned once its row field ids stopped depending on how
+;;; often layout asks for a row; restarting and resuming layout gave the same eight digests for this driver.
+;;; test_layout_leaf_s.aln builds, links and mutates it.
 ;;; One family uses scratch arenas that are often too small. The replaced C also counted the scratch that ancestors
 ;;; held, so that family's pin comes from the same C with each stack limited to 53 bytes per child, as in the leaf. The
 ;;; two C versions differ only in views that ran out of memory.
@@ -140,9 +142,12 @@
     (if (= (family) 2) (fc/c-app-set (fc/c-slot-get-u64 7) 6 (draw 3000)) 0)
     (fc/rd-i32 (errs) 0)))
 
-;; render-row(): the row depends only on the case, list and index, because each measurement round renders it again.
+;; render-row(): the row depends only on the case, list and index, as it must in an app. The field ids get a
+;; block of their own for each row, so they don't depend on how often layout asks for the row either. Lists
+;; number below the views' 6,244 nodes, indexes below 300 and fields in a row below its 1,561 nodes.
 (def- cb-row ((ctx int) (st int) (lid i64) (idx i64) (out int)) -> i64 (!io !ffi)
   (fc/c-slot-set 8 0)
+  (fc/c-slot-set 5 (+ 10000 (* (+ (* lid 300) idx) 1600)))
   (reseed! (+ (seed) (* 7 lid)) (+ 1 idx))
   (ffi-write-u64 out 0 (node ctx (kind-of 2) (draw 3)))
   (fc/rd-i32 (errs) 0))
@@ -306,7 +311,7 @@
 
 ;; Digests of the recursive C passes, by family: five of random views, the limits, views with little scratch and views
 ;; with insets.
-(def- pins () -> (vec i64) (vec 1604305555 1852424027 1831460308 380299125 76665472 1981239025 270055207 639834755))
+(def- pins () -> (vec i64) (vec 1604305555 1852424027 1831460308 1697342258 76665472 1981239025 270055207 639834755))
 
 ;; Run each family against its pin, or print all digests.
 (def- run-all ((vt int) (slab int) (size int) (patch int) (mq int) (f i64) (dump bool)) -> i64 (!io !ffi)

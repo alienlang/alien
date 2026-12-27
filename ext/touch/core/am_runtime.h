@@ -737,7 +737,7 @@ uint32_t am_mcache_lookup(AmApp *app, const AmMKey *k, int32_t *w, int32_t *h);
 void am_mcache_flush(AmApp *app, uint32_t env_gen);
 /* Caches one host measurement. AM_ERR_OOM when the text exceeds cfg.mcache_pool_bytes, or when a
  * second capacity flush in the same turn shows the frame's measurement working set exceeds the
- * slab tier's cache (restarted layout rounds would only evict and re-request their own entries). */
+ * slab tier's cache (the restarted layout would only evict and re-request its own entries). */
 int  am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h);
 
 /* LIS move planner (TOUCH 4.2). old_pos[k] = old relative index of
@@ -773,6 +773,8 @@ int  am_viewport_admit(AmApp *app, const AmEvRec *r);
 int  am_insets_admit(AmApp *app, const AmEvRec *vp_rec, const AmEvRec *in_rec);
 int  am_ev_to_val(AmExecCtx *ctx, const AmEvRec *r, AmVal *out);
 uint32_t *am_alloc_ht32(AmArena *s, uint32_t n, uint32_t *out_cap);
+int       am_index_old_lists(AmApp *app, uint8_t *ob, uint32_t **ht, uint32_t *cap);
+uint32_t  am_old_list(uint8_t *ob, const uint32_t *ht, uint32_t cap, uint32_t list_id);
 uint32_t *am_staged_ht_slot(AmApp *app, uint32_t **htp, uint32_t cap, int kind, uint32_t key);
 int       am_staged_ht_build(AmApp *app, int kind, uint32_t **out_ht, uint32_t *out_cap);
 uint32_t  am_staged_ht_find(const AmApp *app, const uint32_t *ht, uint32_t cap, int kind, uint32_t key);

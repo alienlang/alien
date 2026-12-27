@@ -262,37 +262,6 @@ static int rec_match(Rec *R) {
     return AM_OK;
 }
 
-static int rec_index_old_lists(Rec *R) {
-    R->list_cap = 0;
-    if (R->ob == NULL) return AM_OK;
-    uint32_t lists = 0;
-    for (uint32_t i = 0; i < R->oh->node_count; ++i)
-        if (R->on[i].kind == AM_VIEW_LAZY_LIST) lists += 1U;
-    if (lists == 0U) return AM_OK;
-    uint32_t cap = 0;
-    R->list_ht = am_alloc_ht32(&R->app->scratch, lists, &cap);
-    if (R->list_ht == NULL) return AM_ERR_OOM;
-    R->list_cap = cap;
-    for (uint32_t i = 0; i < R->oh->node_count; ++i) {
-        if (R->on[i].kind != AM_VIEW_LAZY_LIST) continue;
-        uint32_t s = (R->on[i].list_id * 2654435761U) & (cap - 1U);
-        while (R->list_ht[s] != 0U) s = (s + 1U) & (cap - 1U);
-        R->list_ht[s] = i + 1U;
-    }
-    return AM_OK;
-}
-
-static const AmTNode *rec_old_list(const Rec *R, uint32_t list_id) {
-    if (R->list_cap == 0U) return NULL;
-    uint32_t s = (list_id * 2654435761U) & (R->list_cap - 1U);
-    for (uint32_t p = 0; p < R->list_cap; ++p) {
-        uint32_t v = R->list_ht[(s + p) & (R->list_cap - 1U)];
-        if (v == 0U) return NULL;
-        if (R->on[v - 1U].list_id == list_id) return &R->on[v - 1U];
-    }
-    return NULL;
-}
-
 /* ========================================================================= */
 /* Tree traversal helper (pre-order and post-order)                          */
 /* ========================================================================= */
@@ -432,7 +401,8 @@ static void rec_finalize_node(Rec *R, const RecStagedIdx *si, AmTNode *n, bool f
         }
         if (rp != NULL) rp->i32 = am_u32_to_i32(n->text_rev);
     } else if (n->kind == AM_VIEW_LAZY_LIST) {
-        const AmTNode *ol = rec_old_list(R, n->list_id);
+        uint32_t ov = am_old_list(R->ob, R->list_ht, R->list_cap, n->list_id);
+        const AmTNode *ol = ov != 0U ? &R->on[ov - 1U] : NULL;
         bool bumped = ((n->flags & AM_TN_GEN_BUMP) != 0U) || (ol != NULL && o == NULL);
         uint32_t sample = ol != NULL ? ol->last_sample_seq : 0U;
         uint32_t si_k = am_staged_ht_find(app, si->ht[0], si->cap[0], 0, n->list_id);
@@ -842,7 +812,7 @@ int am_reconcile_emit(AmApp *app) {
     int rc = rec_check_dups(&R);
     if (rc != AM_OK) return rc;
     if ((rc = rec_match(&R)) != AM_OK) return rc;
-    if ((rc = rec_index_old_lists(&R)) != AM_OK) return rc;
+    if ((rc = am_index_old_lists(app, R.ob, &R.list_ht, &R.list_cap)) != AM_OK) return rc;
 
     bool want_full = t->want_full_reset || R.ob == NULL ||
                      app->committed_frame_seq + 1U >= AM_ROLLOVER_LIMIT;

@@ -277,6 +277,8 @@ typedef struct {
     int (*fn_init)(AmExecCtx *ctx, AmVal *out_state);
     int (*fn_update)(AmExecCtx *ctx, AmVal state, AmVal ev, AmVal *out_pair);
     int (*fn_view)(AmExecCtx *ctx, AmVal state, AmVal *out_vnode);
+    /* Pure and deterministic. May run in am_app_step or am_app_provide_measures.
+     * A measurement cache eviction can rerender a row within the same turn. */
     int (*fn_render_row)(AmExecCtx *ctx, AmVal state, int64_t list_id,
                          int64_t row_idx, AmVal *out_vnode); /* NULL if no LazyList */
     int (*fn_migrate)(AmExecCtx *ctx, AmVal old_amst, AmVal old_schema_hex,

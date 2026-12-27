@@ -68,8 +68,9 @@
            (+ (run "emit alienpic.ambc" (list eb "examples/touch/alienpic.aln" (cat dir "/alienpic.ambc")))
               (+ (run "emit r15_textfield.ambc" (list eb "tests/touch/fixtures/r15_textfield.aln" (cat dir "/r15_textfield.ambc")))
                  (+ (run "emit r72_mcache_thrash.ambc" (list eb "tests/touch/fixtures/r72_mcache_thrash.aln" (cat dir "/r72_mcache_thrash.ambc")))
+                    (+ (run "emit measure_resume.ambc" (list eb "tests/touch/fixtures/measure_resume.aln" (cat dir "/measure_resume.ambc")))
                     (run "emit ui_v1_native_fixture.ambc"
-                      (list eb "tests/touch/fixtures/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))))
+                      (list eb "tests/touch/fixtures/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc"))))))))))))
 
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
@@ -622,6 +623,7 @@
       "tests/touch/leaf_s/android_leaf_s_tree_helpers.aln"
       "tests/touch/fixtures/r15_textfield.aln"
       "tests/touch/fixtures/r72_mcache_thrash.aln"
+      "tests/touch/fixtures/measure_resume.aln"
       "tests/touch/c11/touch_ffi_core.aln"
       "tests/touch/c11/touch_bc_builder.aln"
       "tests/touch/c11/diff_reload_common.aln"
@@ -841,7 +843,7 @@
 ;; instead of thrashing it (trapping UBSan + Valgrind, plus a release-mode run).
 (def- r72-mcache-suite ((dir str) (assets str)) -> i64 (!io !exec !fs-ro)
   (let ((clang-opt (find-clang))
-        (fixture (cat assets "/r72_mcache_thrash.ambc")))
+        (fixture (cat assets "/r72_mcache_thrash.ambc")) (resume (cat assets "/measure_resume.ambc")))
     (if (null clang-opt)
       (progn (print "[SKIP] R72 mcache thrash suite: clang not found") 0)
       (let* ((r72-o (cat dir "/r72_mcache_thrash.o"))
@@ -849,7 +851,7 @@
              (r72-srcs (cons r72-o (cons "tests/touch/touch_test_abi.c" (core-link dir))))
              (f1 (if (= f1a 0)
                    (ubsan-valgrind clang-opt "R72 mcache thrash" (cat dir "/r72-ubsan")
-                     r72-srcs nil (list fixture))
+                     r72-srcs nil (list fixture resume))
                    1))
              (rel (cat dir "/r72-release"))
              (f2 (if (= f1a 0)
@@ -858,7 +860,7 @@
                                    "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core")
                              (append (release-srcs r72-srcs) (list "-o" rel))))
                    1))
-             (f3 (if (= f2 0) (run "R72 mcache thrash release run" (list rel fixture)) 1)))
+             (f3 (if (= f2 0) (run "R72 mcache thrash release run" (list rel fixture resume)) 1)))
         (+ f1 (+ f2 f3))))))
 
 ;; Slice M1 AM_PROFILE_UI_V1 gate: DSL golden vectors + Core C11 UBSan/Valgrind/Release.

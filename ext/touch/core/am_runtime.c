@@ -764,6 +764,36 @@ uint32_t *am_alloc_ht32(AmArena *s, uint32_t n, uint32_t *out_cap) {
     return ht;
 }
 
+/* Index the committed tree's lists by list_id in scratch. No tree or list, no table. */
+int am_index_old_lists(AmApp *app, uint8_t *ob, uint32_t **ht, uint32_t *cap) {
+    *cap = 0; *ht = NULL;
+    if (ob == NULL) return AM_OK;
+    AmTNode *on = am_tree_nodes(ob);
+    uint32_t n = am_tree_hdr(ob)->node_count, lists = 0;
+    for (uint32_t i = 0; i < n; ++i) lists += on[i].kind == AM_VIEW_LAZY_LIST;
+    if (lists == 0U) return AM_OK;
+    if ((*ht = am_alloc_ht32(&app->scratch, lists, cap)) == NULL) return AM_ERR_OOM;
+    uint32_t mask = *cap - 1U;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (on[i].kind != AM_VIEW_LAZY_LIST) continue;
+        uint32_t s = nidx_hash(on[i].list_id, mask);
+        while ((*ht)[s] != 0U) s = (s + 1U) & mask;
+        (*ht)[s] = i + 1U;
+    }
+    return AM_OK;
+}
+
+uint32_t am_old_list(uint8_t *ob, const uint32_t *ht, uint32_t cap, uint32_t list_id) {
+    if (cap == 0U) return 0;
+    uint32_t s = nidx_hash(list_id, cap - 1U);
+    for (uint32_t p = 0; p < cap; ++p) {
+        uint32_t v = ht[(s + p) & (cap - 1U)];
+        if (v == 0U) return 0;
+        if (am_tree_nodes(ob)[v - 1U].list_id == list_id) return v;
+    }
+    return 0;
+}
+
 static int nidx_build(AmApp *app, NodeIdx *ix) {
     ix->tb = app->tree_buf[app->tree_active];
     AmTreeHdr *h = am_tree_hdr(ix->tb);
