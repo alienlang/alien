@@ -240,9 +240,8 @@
             (parse-retry-ms-loop s (fx+ i 1) n next-acc))))))
 
   ;; Validates and parses a WHATWG retry field value (non-empty ASCII digits only), returning ms or -1 if invalid.
-  (def- parse-retry-ms ((val str)) -> i64
-    (let ((n (len val)))
-      (if (fx= n 0) -1 (parse-retry-ms-loop val 0 n 0))))
+  (def- parse-retry-ms ((s str) (start i64) (end i64)) -> i64
+    (if (fx>= start end) -1 (parse-retry-ms-loop s start end 0)))
 
   ;; Checks in O(K) with zero allocations whether a list of fixnum keys is already in non-decreasing ascending order.
   (def- int-list-sorted-p ((xs (list i64))) -> bool
@@ -295,9 +294,15 @@
   ;; WHATWG Server-Sent Events (SSE) parser
   ;; ---------------------------------------------------------------------------
 
-  ;; Bounds the colon search to this field's line; scanning the rest of the stream for each bare field is quadratic.
-  (def- find-field-colon ((s str) (i i64) (end i64)) -> i64
-    (if (fx>= i end) -1 (bytes-find-byte-in s i end 58)))
+  ;; Returns the start of a known field's value, skipping its colon and at most one ASCII space.
+  (def- field-start ((s str) (field-end i64) (eol i64)) -> i64
+    (if (fx>= field-end eol) eol
+      (let ((start (fx+ field-end 1)))
+        (if (and (fx< start eol) (fx= (byte s start) 32)) (fx+ start 1) start))))
+
+  ;; Gets a known field's value, which is empty when the field has no colon.
+  (def- field-value ((s str) (field-end i64) (eol i64)) -> str
+    (sub s (field-start s field-end eol) eol))
 
   ;; Classifies a UTF-8-decoded, line-ending-stripped SSE slice s[pos..eol) into a tagged (kind . val) pair.
   (def- (parse-clean-slice v) ((s str) (pos i64) (eol i64)) -> (pair sym v)
@@ -305,15 +310,10 @@
       ((fx>= pos eol) (cons 'blank (sse-node "")))
       ((fx= (byte s pos) 58) (cons 'comment (sse-node (sub s (fx+ pos 1) eol))))
       (t
-       (let* ((colon (find-field-colon s pos eol))
-              (has-colon (fx>= colon 0))
-              (field (sub s pos (if has-colon colon eol)))
-              (val (if has-colon
-                     (let ((vstart (fx+ colon 1)))
-                       (if (and (fx< vstart eol) (fx= (byte s vstart) 32))
-                         (sub s (fx+ vstart 1) eol)
-                         (sub s vstart eol)))
-                     "")))
+       (let* ((colon (bytes-find-byte-in s pos eol 58))
+              (end (if (fx< colon 0) eol colon))
+              (field (sub s pos end))
+              (val (field-value s end eol)))
          (cond
            ((equal field "data") (cons 'data (sse-node val)))
            ((equal field "event") (cons 'event (sse-node val)))
@@ -371,23 +371,23 @@
                (ev (cdr flushed))
                (last-evs (if (null ev) nil (list ev))))
           (cons (put (put st "sse" (sse-node flushed-sse)) "last-events" (sse-node last-evs)) (sse-node ev)))
-        (let ((flushed (sse-flush-line-state st)))
-          (cons (car flushed) (sse-node (cdr flushed)))))))
-
-  ;; Gets a known field's value after dropping at most one ASCII space after its colon.
-  ;; field-end is eol for a field with no colon.
-  (def- field-value ((s str) (field-end i64) (eol i64)) -> str
-    (if (fx>= field-end eol)
-      ""
-      (let ((start (fx+ field-end 1)))
-        (if (and (fx< start eol) (fx= (byte s start) 32))
-          (sub s (fx+ start 1) eol)
-          (sub s start eol)))))
+        (sse-node (sse-flush-line-state st)))))
 
   ;; Checks whether a known field name ends at the line boundary or exactly at the colon.
   (def- field-end-p ((s str) (end i64) (eol i64)) -> bool
     (or (fx= end eol) (and (fx< end eol) (fx= (byte s end) 58))))
 
+  ;; Builds an event from the default type and last ID, replacing the type only when explicitly set.
+  (def- sse-event ((tmpl EventMap) (ev-type str) (data str)) -> EventMap
+    (put (if (fx= (len ev-type) 0) tmpl (put tmpl "event" ev-type)) "data" data))
+
+  ;; Applies the id field without allocating when it repeats or contains NUL.
+  (def- update-event-id ((tmpl EventMap) (s str) (start i64) (end i64)) -> EventMap
+    (let ((last-id (get tmpl "id")))
+      (if (or (and (fx= (fx- end start) (len last-id)) (string-eq-at s start last-id))
+              (fx>= (bytes-find-byte-in s start end 0) 0))
+        tmpl
+        (put tmpl "id" (sub s start end)))))
   ;; Updates incremental state from one nonblank decoded slice without copying unknown fields or allocating a result pair.
   (def- (sse-update-line v) ((st (SseMap v)) (s str) (pos i64) (eol i64)) -> (SseMap v)
     (case (byte s pos)
@@ -410,7 +410,7 @@
       (114
        (let ((end (fx+ pos 5)))
          (if (and (field-end-p s end eol) (string-eq-at s pos "retry"))
-           (let ((ms (parse-retry-ms (field-value s end eol))))
+           (let ((ms (parse-retry-ms s (field-start s end eol) eol)))
              (if (fx>= ms 0) (put st "retry" (sse-node ms)) st))
            st)))
       (else st)))
@@ -458,11 +458,11 @@
            (s (strip-line-ending clean-bom))
            (n (len s)))
       (if (or (fx= n 0) (fx< (bytes-find-byte s 0 13) 0))
-        (let ((step (sse-feed-clean-slice st1 s 0 n)))
-          (cons (car step) (sse-node (cdr step))))
+        (sse-node (sse-feed-clean-slice st1 s 0 n))
         (let* ((res (feed-cr-segments-loop s 0 n st1 nil))
-               (ev-rev (cdr res)))
-          (cons (car res) (sse-node (if (null ev-rev) nil (car ev-rev))))))))
+               (ev-rev (cdr res))
+               (last-event (if (null ev-rev) nil (car ev-rev))))
+          (cons (car res) (sse-node last-event))))))
 
   ;; Feeds one pre-chomped line from an LF-based reader, splitting any remaining CR as a WHATWG CR terminator.
   (def (sse-feed-lf-line v) ((st (SseMap v)) (line str)) -> (pair (SseMap v) (list EventMap))
@@ -495,7 +495,7 @@
                                        ((fx> (strbuf-len data) (max-str-bytes)) (str-limit-error))
                                        (t (strbuf-to-str data))))
                        ((cleared !strbuf) (if (fx= lines 1) data (strbuf-clear! data)))
-                       (ev-m (if (fx= (len ev-type) 0) (put tmpl "data" data-str) (put (put tmpl "event" ev-type) "data" data-str))))
+                       (ev-m (sse-event tmpl ev-type data-str)))
                   (parse-events-scan cleared s next-pos n lf cr 0 0 0 "" tmpl (cons ev-m acc))))
               (case (byte s pos)
                 ((100)
@@ -506,15 +506,13 @@
                      ((and (fx= lines 0) (not use-cr) (fx< next-pos n) (fx= (byte s next-pos) 10))
                       (let ((ds (sub s start eol)))
                         (parse-events-scan data s (fx+ next-pos 1) n next-pos cr 0 0 0 "" tmpl
-                                           (cons (if (fx= (len ev-type) 0) (put tmpl "data" ds) (put (put tmpl "event" ev-type) "data" ds)) acc))))
+                                           (cons (sse-event tmpl ev-type ds) acc))))
                      ((fx= lines 0) (parse-events-scan data s next-pos n lf cr 1 start eol ev-type tmpl acc))
                      (t (let (((db !strbuf) (if (fx= lines 1) (strbuf-push-byte! (strbuf-push-slice! data s d0 d1) 10) (strbuf-push-byte! data 10))))
                           (parse-events-scan (if (fx< start eol) (strbuf-push-slice! db s start eol) db) s next-pos n lf cr 2 0 0 ev-type tmpl acc))))))
                 ((105)
                  (let ((tmpl1 (if (and (field-end-p s (fx+ pos 2) eol) (fx= (bytes-u16-at s pos) 25705))
-                                (let* ((st (field-start s (fx+ pos 2) eol)) (vl (fx- eol st)) (last-id (get tmpl "id")))
-                                  (cond ((and (fx= vl (len last-id)) (string-eq-at s st last-id)) tmpl)
-                                        ((fx< (bytes-find-byte-in s st eol 0) 0) (put tmpl "id" (sub s st eol))) (t tmpl)))
+                                (update-event-id tmpl s (field-start s (fx+ pos 2) eol) eol)
                                 tmpl)))
                    (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type tmpl1 acc)))
                 ((101) (parse-events-scan data s next-pos n lf cr lines d0 d1
@@ -549,7 +547,9 @@
       ((fx< i end) (oa-u8-copy-loop! (u8-vec-set out o (byte s i)) (fx+ o 1) s (fx+ i 1) end))
       (t out)))
 
-  ;; Parses raw WHATWG SSE bytes into a list of event maps, decoding UTF-8, stripping BOM, and discarding EOF tails.
+  ;; Parses raw WHATWG SSE bytes into a list of event maps after UTF-8 replacement.
+  ;; Strips an initial BOM and dispatches only events terminated by a blank line.
+  ;; An unterminated line or a pending event at EOF is discarded.
   (def parse-events ((raw-text str)) -> (list EventMap)
     (if (fx= (len raw-text) 0)
       nil
@@ -565,7 +565,7 @@
 
   ;; Creates an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF.
   (def (sse-chunk-state-init v) () -> (SseMap v)
-    (map "sse" (sse-node (put (sse-state-init) "seen-line" (sse-node t)))
+    (map "sse" (sse-node (pack-sse-state nil "" "" nil))
          "utf8-pending" (sse-node "")
          "line-parts" (sse-node nil)
          "pending-cr" (sse-node nil)
@@ -582,7 +582,7 @@
          "last-id" (sse-node last-id) "retry" (sse-node retry) "seen-line" (sse-node t)))
 
   ;; Folds this chunk's data lines onto the parts carried in from earlier chunks as one more part.
-  (def- chunk-data-parts ((prev (list str)) (lines i64) (first str) (data !strbuf)) -> (list str)
+  (def- chunk-data-parts ((prev (list str)) (lines i64) (first str) (data &strbuf)) -> (list str)
     (cond
       ((fx= lines 0) prev)
       ((fx= lines 1) (cons first prev))
@@ -591,16 +591,16 @@
              (let ((cut (bytes-find-byte all 0 10))) (cons (sub all (fx+ cut 1) (len all)) (cons (sub all 0 cut) prev))))))))
 
   ;; Joins the pending event's data from earlier chunks' parts and this chunk's lines, separated by LF.
-  (def- chunk-event-data ((prev (list str)) (lines i64) (first str) (data !strbuf)) -> str
-    (let ((parts (chunk-data-parts prev lines first data)))
-      (if (null (cdr parts)) (car parts) (string-join (reverse parts) "\n"))))
+  (def- chunk-event-data ((prev (list str)) (lines i64) (first str) (data &strbuf)) -> str
+    (cond
+      ((and (null prev) (fx= lines 1)) first)
+      ((and (null prev) (fx>= lines 2) (fx<= (strbuf-len data) (max-str-bytes))) (strbuf-to-str data))
+      (t (let ((parts (chunk-data-parts prev lines first data)))
+           (if (null (cdr parts)) (car parts) (string-join (reverse parts) "\n"))))))
 
-  ;; Start of a known field's value after dropping at most one ASCII space after its colon (eol when it has none).
-  (def- field-start ((s str) (field-end i64) (eol i64)) -> i64
-    (if (fx>= field-end eol) eol
-      (let ((start (fx+ field-end 1))) (if (and (fx< start eol) (fx= (byte s start) 32)) (fx+ start 1) start))))
-
-  ;; Scans one decoded chunk slice with monotonic CR/LF cursors, shared `tmpl` map, and register-threaded SSE state.
+  ;; Scans a decoded chunk with monotonic CR/LF cursors and a template for event type and ID.
+  ;; Line fragments are carried independently from data lines awaiting an event boundary.
+  ;; A trailing CR terminates its line immediately, even when its optional LF arrives later.
   (def- (scan-chunk-loop v) ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
                              (prev (list str)) (lines i64) (first str) (data !strbuf) (ev-type str) (tmpl EventMap)
                              (retry (? i64)) (line-parts (list str)) (ev-rev (list EventMap)))
@@ -623,25 +623,24 @@
                  (lpos (if (null line-parts) pos 0))
                  (leol (if (null line-parts) eol (len ls))))
             (cond
-              ((and (fx>= lpos leol) (null prev) (fx= lines 0))
-               (if trail-cr
-                 (values (pack-sse-state nil "" (get tmpl "id") retry) nil t ev-rev)
-                 (scan-chunk-loop s next-pos n lf cr nil 0 "" data "" tmpl retry nil ev-rev)))
-              ((and (fx>= lpos leol) (null prev) (fx= lines 1))
-               (let ((ev-rev1 (cons (if (fx= (len ev-type) 0) (put tmpl "data" first) (put (put tmpl "event" ev-type) "data" first)) ev-rev)))
-                 (if trail-cr (values (pack-sse-state nil "" (get tmpl "id") retry) nil t ev-rev1)
-                   (scan-chunk-loop s next-pos n lf cr nil 0 "" data "" tmpl retry nil ev-rev1))))
               ((fx>= lpos leol)
-               (let* ((ds (chunk-event-data prev lines first data))
-                      (ev-rev1 (cons (if (fx= (len ev-type) 0) (put tmpl "data" ds) (put (put tmpl "event" ev-type) "data" ds)) ev-rev)))
-                 (if trail-cr (values (pack-sse-state nil "" (get tmpl "id") retry) nil t ev-rev1)
-                   (scan-chunk-loop s next-pos n lf cr nil 0 "" (strbuf-new 0) "" tmpl retry nil ev-rev1))))
-              ((and (fx= (byte ls lpos) 100) (field-end-p ls (fx+ lpos 4) leol) (fx= (bytes-u32-at ls lpos) 1635017060))
+               (let* ((ev-rev1 (if (and (null prev) (fx= lines 0))
+                                 ev-rev
+                                 (let ((payload (chunk-event-data prev lines first data)))
+                                   (cons (sse-event tmpl ev-type payload) ev-rev))))
+                      ((cleared !strbuf) (if (fx< lines 2) data (strbuf-clear! data))))
+                 (if trail-cr
+                   (values (pack-sse-state nil "" (get tmpl "id") retry) nil t ev-rev1)
+                   (scan-chunk-loop s next-pos n lf cr nil 0 "" cleared "" tmpl retry nil ev-rev1))))
+              ((and (fx= (byte ls lpos) 100)
+                    (field-end-p ls (fx+ lpos 4) leol)
+                    (fx= (bytes-u32-at ls lpos) 1635017060))
                (let ((start (field-start ls (fx+ lpos 4) leol)))
                  (cond
-                   ((and (null line-parts) (null prev) (fx= lines 0) (not use-cr) (fx< next-pos n) (fx= (byte s next-pos) 10))
+                   ((and (null line-parts) (null prev) (fx= lines 0)
+                         (not use-cr) (fx< next-pos n) (fx= (byte s next-pos) 10))
                     (scan-chunk-loop s (fx+ next-pos 1) n next-pos cr nil 0 "" data "" tmpl retry nil
-                                     (cons (let ((ds (sub s start eol))) (if (fx= (len ev-type) 0) (put tmpl "data" ds) (put (put tmpl "event" ev-type) "data" ds))) ev-rev)))
+                                     (cons (sse-event tmpl ev-type (sub s start eol)) ev-rev)))
                    ((and (fx= lines 0) trail-cr)
                     (values (pack-sse-state (cons (sub ls start leol) prev) ev-type (get tmpl "id") retry) nil t ev-rev))
                    ((fx= lines 0)
@@ -654,16 +653,17 @@
                         (scan-chunk-loop s next-pos n lf cr prev 2 "" d1 ev-type tmpl retry nil ev-rev)))))))
               (t
                (let* ((b (byte ls lpos))
-                      (et1 (if (and (fx= b 101) (field-end-p ls (fx+ lpos 5) leol) (fx= (bytes-u32-at ls lpos) 1852143205) (fx= (byte ls (fx+ lpos 4)) 116))
+                      (et1 (if (and (fx= b 101) (field-end-p ls (fx+ lpos 5) leol)
+                                    (fx= (bytes-u32-at ls lpos) 1852143205)
+                                    (fx= (byte ls (fx+ lpos 4)) 116))
                              (field-value ls (fx+ lpos 5) leol)
                              ev-type))
                       (tmpl1 (if (and (fx= b 105) (field-end-p ls (fx+ lpos 2) leol) (fx= (bytes-u16-at ls lpos) 25705))
-                               (let* ((st (field-start ls (fx+ lpos 2) leol)) (vl (fx- leol st)) (last-id (get tmpl "id")))
-                                 (cond ((and (fx= vl (len last-id)) (string-eq-at ls st last-id)) tmpl)
-                                       ((fx< (bytes-find-byte-in ls st leol 0) 0) (put tmpl "id" (sub ls st leol))) (t tmpl)))
+                               (update-event-id tmpl ls (field-start ls (fx+ lpos 2) leol) leol)
                                tmpl))
-                      (r1 (if (and (fx= b 114) (field-end-p ls (fx+ lpos 5) leol) (fx= (bytes-u32-at ls lpos) 1920230770) (fx= (byte ls (fx+ lpos 4)) 121))
-                            (let ((ms (parse-retry-ms (field-value ls (fx+ lpos 5) leol))))
+                      (r1 (if (and (fx= b 114) (field-end-p ls (fx+ lpos 5) leol)
+                                   (fx= (bytes-u32-at ls lpos) 1920230770) (fx= (byte ls (fx+ lpos 4)) 121))
+                            (let ((ms (parse-retry-ms ls (field-start ls (fx+ lpos 5) leol) leol)))
                               (if (fx>= ms 0) ms retry))
                             retry)))
                  (if trail-cr
@@ -1734,41 +1734,43 @@
   (def- oa-u8-to-sb ((out !u8-vec) (olen i64)) -> !strbuf
     (if (fx<= olen 0) (strbuf-new 256) (strbuf-push-str! (strbuf-new (fx+ olen 256)) (oa-freeze-u8 out olen))))
 
-  ;; Non-recursive cold miss step for `parse-openai-fast` (non-acyclic: keeps 1 compact copy; strict O(1) Wasm32 stack).
-  (def- (oa-fast-miss-step v) ((s str) (pos i64) (n i64) (ctail str) (tc-map (map i64 (SseMap v)))) -> (vec any)
+  ;; Cold step for parse-openai-fast. The returned string is the cached tail, or the error/content for tags -1/3.
+  (def- (oa-fast-miss-step v) ((s str) (pos i64) (n i64) (ctail str) (tc-map (map i64 (SseMap v))))
+    -> (values i64 i64 str (map i64 (SseMap v)) i64 i64 bool)
     (if (fx< pos 0) (oa-fast-miss-step s 0 n ctail tc-map)
       (let ((b0 (byte s pos)))
         (cond
-          ((fx= b0 10) (vec 1 (fx+ pos 1) ctail tc-map))
-          ((fx= b0 13) (vec 1 (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 10)) (fx+ pos 2) (fx+ pos 1)) ctail tc-map))
+          ((fx= b0 10) (values 1 (fx+ pos 1) ctail tc-map 0 0 nil))
+          ((fx= b0 13) (values 1 (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 10)) (fx+ pos 2) (fx+ pos 1)) ctail tc-map 0 0 nil))
           ((and (fx<= (fx+ pos 6) n) (fx= (bytes-u16-at s (fx+ pos 4)) 8250) (fx= (bytes-u32-at s pos) 1635017060))
            (if (and (fx<= (fx+ pos 77) n) (fx= (byte s (fx+ pos 6)) 123))
              (bind ((ft i64) (fcs i64) (fce i64) (fesc bool) (fnx i64)) (oa-fast-chunk s (fx+ pos 6) n t)
                (cond
                  ((fx= ft 2)
                   (let* ((nx1 (fx+ fce 1)) (tl (fx- fnx nx1)))
-                    (vec 2 fnx (if (and (fx>= tl 37) (fx<= tl 512)) (sub s (fx+ nx1 8) fnx) ctail) tc-map fcs fce fesc)))
+                    (values 2 fnx (if (and (fx>= tl 37) (fx<= tl 512)) (sub s (fx+ nx1 8) fnx) ctail) tc-map fcs fce fesc)))
                  ((fx>= ft 4)
                   (let* ((nx1 (fx+ fce 14)) (tl (fx- fnx nx1)))
-                    (vec 1 fnx (if (and (fx>= tl 37) (fx<= tl 512)) (sub s (fx+ nx1 8) fnx) ctail) (merge-tc-args-fast tc-map (fx- ft 4) s fcs fce fesc))))
-                 ((fx= ft 1) (vec 1 fnx ctail tc-map))
-                 (t (oa-fast-slow-vec s pos n ctail tc-map))))
-             (oa-fast-slow-vec s pos n ctail tc-map)))
+                    (values 1 fnx (if (and (fx>= tl 37) (fx<= tl 512)) (sub s (fx+ nx1 8) fnx) ctail) (merge-tc-args-fast tc-map (fx- ft 4) s fcs fce fesc) 0 0 nil)))
+                 ((fx= ft 1) (values 1 fnx ctail tc-map 0 0 nil))
+                 (t (oa-fast-slow-step s pos n ctail tc-map))))
+             (oa-fast-slow-step s pos n ctail tc-map)))
           ((not (and (fx<= (fx+ pos 4) n) (fx= (bytes-u32-at s pos) 1635017060)))
-           (let ((nx (oa-skip-ignored-lf s pos n))) (if (fx> nx 0) (vec 1 nx ctail tc-map) (vec -2 pos ctail tc-map))))
-          (t (vec -2 pos ctail tc-map))))))
+           (let ((nx (oa-skip-ignored-lf s pos n))) (if (fx> nx 0) (values 1 nx ctail tc-map 0 0 nil) (values -2 pos ctail tc-map 0 0 nil))))
+          (t (values -2 pos ctail tc-map 0 0 nil))))))
 
-  ;; Single-line LF `data: ...` fallback step returning packed miss vec (non-acyclic: keeps 1 compact copy; O(1) Wasm32 stack).
-  (def- (oa-fast-slow-vec v) ((s str) (pos i64) (n i64) (ctail str) (tc-map (map i64 (SseMap v)))) -> (vec any)
-    (if (fx< pos 0) (oa-fast-slow-vec s 0 n ctail tc-map)
+  ;; Single-line LF `data: ...` fallback step returning tagged miss result (non-acyclic: keeps 1 compact copy; O(1) Wasm32 stack).
+  (def- (oa-fast-slow-step v) ((s str) (pos i64) (n i64) (ctail str) (tc-map (map i64 (SseMap v))))
+    -> (values i64 i64 str (map i64 (SseMap v)) i64 i64 bool)
+    (if (fx< pos 0) (oa-fast-slow-step s 0 n ctail tc-map)
       (let ((lf (bytes-find-byte s (fx+ pos 6) 10)))
         (if (and (fx>= lf 0) (fx< (fx+ lf 1) n) (fx= (byte s (fx+ lf 1)) 10) (fx< (bytes-find-byte-in s (fx+ pos 6) lf 13) 0))
           (bind ((tag i64) (cs i64) (ce i64) (cesc bool) (added str) (tc1 (map i64 (SseMap v))) (emsg str))
                 (stream-eval-data s (fx+ pos 6) lf tc-map)
             (let ((nx (fx+ lf 2)))
-              (cond ((fx= tag 0) (vec 0 nx ctail tc1)) ((fx< tag 0) (vec -1 0 ctail tc1 emsg))
-                    ((fx= tag 1) (vec 1 nx ctail tc1)) ((fx= tag 2) (vec 2 nx ctail tc1 cs ce cesc)) (t (vec 3 nx ctail tc1 added)))))
-          (vec -2 pos ctail tc-map)))))
+              (cond ((fx= tag 0) (values 0 nx ctail tc1 0 0 nil)) ((fx< tag 0) (values -1 0 emsg tc1 0 0 nil))
+                    ((fx= tag 1) (values 1 nx ctail tc1 0 0 nil)) ((fx= tag 2) (values 2 nx ctail tc1 cs ce cesc)) (t (values 3 nx added tc1 0 0 nil)))))
+          (values -2 pos ctail tc-map 0 0 nil)))))
 
   ;; Strictly self-tail-recursive OpenAI stream fast loop (`O(1)` Wasm32 stack under `--wasm-no-tail-call`).
   (def- (parse-openai-fast v r) ((s str) (pos i64) (ctail str) (out !u8-vec) (olen i64)
@@ -1811,25 +1813,26 @@
                         (if (fx> nx 0) (parse-openai-fast s nx ctail o1 ol1 tc-map tcb tblen)
                           (parse-openai-scan s p1 n -2 0 0 0 (strbuf-new 64) (oa-u8-to-sb o1 ol1) (oa-flush-tcb tcb tblen tc-map))))
                       (parse-openai-fast s p1 "" o1 ol1 tc-map tcb tblen))))))
-             (let* ((tc0 (if (fx> tblen 0) (oa-flush-tcb tcb tblen tc-map) tc-map))
-                    (mv (oa-fast-miss-step s pos n ctail tc0)) ((mt i64) (vec-ref mv 0)) ((mnx i64) (vec-ref mv 1))
-                    ((mct str) (vec-ref mv 2)) ((mtc (map i64 (SseMap v))) (vec-ref mv 3)))
-               (cond
-                 ((fx= mt 1) (parse-openai-fast s mnx mct out olen mtc tcb 0))
-                 ((fx= mt 2)
-                  (let* (((cs i64) (vec-ref mv 4)) ((ce i64) (vec-ref mv 5)) ((esc bool) (vec-ref mv 6)) (ln (fx- ce cs)))
-                    (if esc
-                      (let* ((ds (strbuf-to-str (push-unescaped-into! (strbuf-new ln) s cs ce))) (dn (len ds)))
-                        (parse-openai-fast s mnx mct (oa-u8-copy-slice! out olen ds 0 dn) (fx+ olen dn) mtc tcb 0))
-                      (parse-openai-fast s mnx mct (oa-u8-copy-slice! out olen s cs ce) (fx+ olen ln) mtc tcb 0))))
-                 ((fx= mt 0)
-                  (cons t (sse-node (list (sse-node (oa-freeze-u8 out olen))
-                                          (sse-node (finalize-tool-calls-loop mtc (sort-int-keys (map-keys mtc)) nil))))))
-                 ((fx= mt -1) (cons nil (sse-node (vec-ref mv 4))))
-                 ((fx= mt 3)
-                  (let* (((maux str) (vec-ref mv 4)) (an (len maux)))
-                    (parse-openai-fast s mnx mct (if (fx> an 0) (oa-u8-copy-slice! out olen maux 0 an) out) (fx+ olen an) mtc tcb 0)))
-                 (t (parse-openai-scan s pos n -2 0 0 0 (strbuf-new 64) (oa-u8-to-sb out olen) mtc))))))))))
+             (let ((tc0 (if (fx> tblen 0) (oa-flush-tcb tcb tblen tc-map) tc-map)))
+               (bind ((mt i64) (mnx i64) (mct str) (mtc (map i64 (SseMap v)))
+                      (cs i64) (ce i64) (esc bool))
+                     (oa-fast-miss-step s pos n ctail tc0)
+                 (cond
+                   ((fx= mt 1) (parse-openai-fast s mnx mct out olen mtc tcb 0))
+                   ((fx= mt 2)
+                    (let ((ln (fx- ce cs)))
+                      (if esc
+                        (let* ((ds (strbuf-to-str (push-unescaped-into! (strbuf-new ln) s cs ce))) (dn (len ds)))
+                          (parse-openai-fast s mnx mct (oa-u8-copy-slice! out olen ds 0 dn) (fx+ olen dn) mtc tcb 0))
+                        (parse-openai-fast s mnx mct (oa-u8-copy-slice! out olen s cs ce) (fx+ olen ln) mtc tcb 0))))
+                   ((fx= mt 0)
+                    (cons t (sse-node (list (sse-node (oa-freeze-u8 out olen))
+                                            (sse-node (finalize-tool-calls-loop mtc (sort-int-keys (map-keys mtc)) nil))))))
+                   ((fx= mt -1) (cons nil (sse-node mct)))
+                   ((fx= mt 3)
+                    (let ((an (len mct)))
+                      (parse-openai-fast s mnx ctail (if (fx> an 0) (oa-u8-copy-slice! out olen mct 0 an) out) (fx+ olen an) mtc tcb 0)))
+                   (t (parse-openai-scan s pos n -2 0 0 0 (strbuf-new 64) (oa-u8-to-sb out olen) mtc)))))))))))
 
   ;; Compact 6-arg strictly self-tail-recursive loop for arbitrary-order OpenAI top-level metadata fields.
   (def- oa-scan-top-loop ((s str) (i i64) (end i64) (flags i64) (cs i64) (ce i64)) -> (values i64 i64 i64 bool i64)
