@@ -9,6 +9,9 @@
 # Hosted machines may lack hardware shadow stacks. The runner then prints a [SKIP] line, and a separate native
 # run with --require-cet is still needed. That notice is the only skip the workflow accepts for a case. The runner
 # prints the size of its own case table, so this file never needs the number of cases.
+#
+# --require-takeover makes the runner fail when SO_REUSEADDR cannot take over a plain listener. The port sharing case
+# may skip its takeover on Wine only, and the log check below refuses that skip as well.
 name: Windows ACR live suite
 
 on:
@@ -57,6 +60,7 @@ jobs:
             tests/acr/win64/win64_fault_paths.aln
             tests/acr/win64/win64_subproc.aln
             tests/acr/win64/win64_winsock_reactor.aln
+            tests/acr/win64/win64_port_sharing.aln
             tests/acr/t01_basic_ping_pong.aln
             tests/acr/t02_cpu_hog_fairness.aln
             tests/acr/t03_forced_budget1_stress.aln
@@ -177,6 +181,8 @@ jobs:
             $cet = @($lines | Where-Object { $_ -ceq $cetLine }).Count
             $bad = @($lines | Where-Object { $_ -cmatch '^\[FAIL\]' -or ($_ -cmatch '^\[SKIP\]' -and $_ -cne $cetLine -and -not $_.StartsWith('[SKIP] not covered: ') -and -not $_.StartsWith('[SKIP] child of ')) })
             if ($bad.Count -ne 0 -or $cet -gt 1) { return $false }
+            # Only Wine may skip the takeover, and this is Windows.
+            if (@($lines | Where-Object { $_.StartsWith('[SKIP] child of winsock/port-sharing: ') }).Count -ne 0) { return $false }
             $records = @($lines | Where-Object { $_ -cmatch '^\[PASS\] ' -and -not $_.StartsWith('[PASS] runner self-check (') }).Count
             if ($records -ne $passed) { return $false }
             if ($failed -ne 0 -or $passed -eq 0 -or $expected -eq 0) { return $false }
@@ -201,6 +207,7 @@ jobs:
             @{ Name = 'a nonzero exit status'; Code = 1; Want = $false; Lines = @('[PASS] a', (New-Final 3 0 0 3)) }
             @{ Name = 'a filtered case'; Code = 0; Want = $false; Lines = @('[SKIP] a: not selected by --only', (New-Final 2 0 1 3)) }
             @{ Name = 'a skip a child reported'; Code = 0; Want = $false; Lines = @('[SKIP] child item (a)', (New-Final 3 0 0 3)) }
+            @{ Name = 'a takeover skip, which only Wine may report'; Code = 0; Want = $false; Lines = @('[PASS] a', '[PASS] b', '[PASS] c', '[SKIP] child of winsock/port-sharing: win64_port_sharing takeover: x', (New-Final 3 0 0 3)) }
             @{ Name = 'a shadow stack skip in other words'; Code = 0; Want = $false; Lines = @('[SKIP] fiber-abi/strict-cet: shadow stacks are off', (New-Final 2 0 1 3)) }
             @{ Name = 'a skip counted with no notice'; Code = 0; Want = $false; Lines = @('[PASS] a', '[PASS] b', (New-Final 2 0 1 3)) }
             @{ Name = 'the exact notice with no skip counted'; Code = 0; Want = $false; Lines = @($cetLine, (New-Final 3 0 0 3)) }
@@ -212,7 +219,7 @@ jobs:
           }
           # A native nonzero status must reach the checks below, not stop the script before the summary.
           $PSNativeCommandUseErrorActionPreference = $false
-          .\stage\win64_acr_live.exe -- stage 2>&1 | Tee-Object -FilePath live.log
+          .\stage\win64_acr_live.exe -- stage --require-takeover 2>&1 | Tee-Object -FilePath live.log
           $code = $LASTEXITCODE
           $lines = @(Get-Content -LiteralPath live.log)
           $notes = @($lines | Where-Object { $_ -match '^(\[SKIP\]|\[NOTE\]|\[FAIL\]|PASSED|FAILED|win64_acr_live:|  linker:|  sdk:)' })

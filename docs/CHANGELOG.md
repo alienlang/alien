@@ -134,6 +134,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   without Wine still links the programs and checks that each is an AMD64 PE32+ image. Hosted CI has neither the import
   libraries nor Wine, so it checks the Linux run and the Win64 imports only. The Win64 program has run under Wine 11.22,
   not yet on real Windows.
+- **Windows ACR port tests:** The Windows live suite now attacks the ports of `acr-tcp-listen-reuseport` listeners from
+  a second process, and checks that a refused HTTP listener group leaves no port bound while a single listener serves.
+  The hosted run fails if that attack cannot take over even a plain listener, which only Wine may skip.
+  The [ACR guide](acr.md#6-native-windows-x64-x86-64-pc-windows-msvc) says what the reuseport calls do on Windows.
 - The audio web test shims now run the live host and hand back what they saw, without judging it. Alien encodes
   each oracle event record, decodes the slab bytes that come back, checks the GC gate's processor counters and
   every worklet ordering log, and settles the live Studio page from its raw text. No check got weaker, and a few
