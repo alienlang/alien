@@ -1,7 +1,8 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/platforms/win64_native_host_test.aln -- native Windows x64 tools: package build and driver behavior
 ;;; Always: tools/scripts/prepare_windows_host.aln adapts every tool source, compiles alien, alien-run and alien-fmt to
-;;; COFF, and refuses bad options and a shared source that no longer matches the Windows overrides.
+;;; COFF, and refuses bad options and a shared source that no longer matches the Windows overrides. A package linked by
+;;; stand-ins shows that --check-package notices each changed input.
 ;;; With Wine: runs the three programs against a stand-in compiler and linker (fixtures/win64_host_stub.aln). It checks the
 ;;; exact command lines of both steps, exit statuses, output identity, argument passing and cleanup.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_native_host_test.aln
@@ -144,7 +145,7 @@
     (fx+ (check-usage repo tmp "bad tag" (list "--out" (cat tmp "/x") "--tag" "v1.02.3") 2 "--tag must be")
       (fx+ (check-usage repo tmp "unknown tool" (list "--out" (cat tmp "/x") "--tools" "alien,alien-lsp") 2 "unknown or repeated tool")
         (fx+ (check-usage repo tmp "existing output" (list "--out" tmp "--sources") 1 "output already exists")
-          (fx+ (check-modes repo tmp) (fx+ (check-publish repo tmp) (check-drifts repo tmp))))))))
+          (fx+ (check-modes repo tmp) (fx+ (check-publish repo tmp) (fx+ (check-reuse repo tmp) (fx+ (check-parity-gates repo) (check-drifts repo tmp))))))))))
 
 ;; Option combinations that would build something else than asked for.
 (def- check-modes ((repo str) (tmp str)) -> i64 (!io !fs !exec !try)
@@ -154,8 +155,16 @@
         (fx+ (check-usage repo tmp "--builder with --linker" (list "--builder" "24" "--linker" "/bin/true" "--out" out) 2 "--builder builds nothing else")
           (fx+ (check-usage repo tmp "--sources with --linker" (list "--sources" "--linker" "/bin/true" "--out" out) 2 "--sources builds nothing to link")
             (fx+ (check-usage repo tmp "--lib-path without --linker" (list "--lib-path" "/tmp" "--out" out) 2 "--lib-path needs --linker")
-              (fx+ (check-usage repo tmp "compiler that writes nothing" (list "--compiler" "/bin/true" "--tools" "alien" "--out" out) 1 "wrote no AMD64 object")
-                (check "no refused build leaves an output" (null (sys-lstat out)) out)))))))))
+              (fx+ (check-reuse-modes repo tmp out)
+                (fx+ (check-usage repo tmp "compiler that writes nothing" (list "--compiler" "/bin/true" "--tools" "alien" "--out" out) 1 "wrote no AMD64 object")
+                  (check "no refused build leaves an output" (null (sys-lstat out)) out))))))))))
+
+;; Build options next to --check-package, which only reads.
+(def- check-reuse-modes ((repo str) (tmp str) (out str)) -> i64 (!io !exec)
+  (let ((want "--check-package cannot be combined with build options"))
+    (fx+ (check-usage repo tmp "--check-package with --tag" (list "--check-package" "--tag" "v0.0.0-rc.0" "--out" out) 2 want)
+      (fx+ (check-usage repo tmp "--check-package with --linker" (list "--check-package" "--linker" "/bin/true" "--out" out) 2 want)
+        (check-usage repo tmp "--check-package with --lib-path" (list "--check-package" "--lib-path" "/tmp" "--out" out) 2 want)))))
 
 ;; Replace the output at `out` with freshly adapted sources.
 (def- again ((repo str) (out str)) !exec (prepare repo repo (list "--sources" "--tools" "alien,alien-run" "--replace" "--out" out)))
@@ -185,6 +194,86 @@
       (and (fx= (at first 0) 0) (fx= (at c 0) 0) (fx= (at r 0) 1) (s/contains (out-of r) "refusing to replace") (s/contains (out-of r) want)
            (equal (at (sh/exec-cmd list-all "") 1) before))
       (cat (out-of first) (out-of c) (out-of r)))))
+
+;;; Package reuse ----------------------------------------------------------------------------------------------
+
+;; Lay out a private checkout in the working directory. Its compiler and linker are stand-ins that write only file headers, so a
+;; whole package takes seconds and every input can be changed. $1 is the real checkout.
+(def- stand-in-script () -> str
+  (cat "set -e; mkdir -p build lib/devtools tools/cli tools/run tools/scripts tc/libs tc/other\n"
+       "cp \"$1\"/build/xa_fmt_all.aln \"$1\"/build/xa_compiler_all.aln build/\n"
+       "cp \"$1\"/lib/devtools/mod_path.aln lib/devtools/; cp \"$1\"/tools/run/xa_run_core.aln tools/run/; echo ';; Library.' > lib/unused.aln\n"
+       "cp \"$1\"/tools/cli/xa_windows_*.aln tools/cli/; cp \"$1\"/tools/scripts/prepare_windows_host.aln tools/scripts/\n"
+       "cp \"$1\"/README.md \"$1\"/LICENSE-APACHE \"$1\"/LICENSE-MIT .\n"
+       "for l in kernel32 ws2_32 bcrypt; do echo $l > tc/libs/$l.lib; echo other > tc/other/$l.lib; done\n"
+       "cat > tc/compiler <<'EOF'\n#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case $1 in\n    --out-elf) cp \"$0\" \"$2\" ;;\n"
+       "    --out-obj) { printf '\\144\\206\\001\\000'; head -c 60 /dev/zero; } > \"$2\" ;;\n  esac\n  shift\ndone\nEOF\n"
+       "cat > tc/lld-link <<'EOF'\n#!/bin/sh\nfor a; do\n  case $a in\n    /out:*) { printf MZ; head -c 58 /dev/zero\n"
+       "      printf '\\100\\000\\000\\000PE\\000\\000\\144\\206'; head -c 64 /dev/zero; } > \"${a#/out:}\" ;;\n  esac\ndone\nEOF\n"
+       "chmod +x tc/compiler tc/lld-link; cp tc/lld-link tc/other/lld-link; echo '# other' >> tc/other/lld-link\n"))
+
+;; Run the package script in the private checkout with its own compiler, whatever linker the caller of this test chose.
+(def- stand-in ((repo str) (root str) (linker str) (libs str) (args (list str))) !exec
+  (sh/exec-in-dir root (list (cons "ALIEN_LLD_LINK" linker) (cons "ALIEN_WIN_LIBS" libs) (cons "LIB" ""))
+    (append (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") (cat repo "/tools/scripts/prepare_windows_host.aln") "--"
+                  "--compiler" "tc/compiler" "--out" "pkg")
+            args)
+    ""))
+
+;; Expect --check-package to refuse after `change`, a shell command on the file $1, which is put back afterwards.
+(def- check-stale ((repo str) (root str) (file str) (change str) (want str)) -> i64 (!io !exec)
+  (let* ((c (sh/exec-in-dir root nil (list "/bin/sh" "-c" (cat "cp -p \"$1\" saved && { " change "; }") "_" file) ""))
+         (r (stand-in repo root "" "" (list "--check-package")))
+         (b (sh/exec-in-dir root nil (list "/bin/sh" "-c" "mv -f saved \"$1\"" "_" file) "")))
+    (check (cat "--check-package refuses after `" change "` on " file)
+      (and (fx= (at c 0) 0) (fx= (at r 0) 1) (s/contains (out-of r) want) (fx= (at b 0) 0)) (cat (out-of c) (out-of r) (out-of b)))))
+
+;; Expect --check-package to refuse each changed file: (file message).
+(def- check-stales ((repo str) (root str) (cases (list (list str)))) -> i64 (!io !exec)
+  (if (null cases) 0
+    (fx+ (check-stale repo root (car (car cases)) "echo >> \"$1\"" (cadr (car cases))) (check-stales repo root (cdr cases)))))
+
+;; Expect a status of --check-package with this current linker and library directory.
+(def- check-current ((repo str) (root str) (label str) (linker str) (libs str) (rc i64) (want str)) -> i64 (!io !exec)
+  (let ((r (stand-in repo root linker libs (list "--check-package")))) (check label (and (fx= (at r 0) rc) (s/contains (out-of r) want)) (out-of r))))
+
+;; Expect a status and a message from the parity suite on a host without Wine. It ends before it builds anything.
+(def- check-parity-gate ((repo str) (label str) (env (list (pair str str))) (args (list str)) (rc i64) (want str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-in-dir repo (append (list (cons "ALIEN_WINE" "/nonexistent/wine")) env)
+             (append (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/tests/multi_target")
+                           (cat repo "/tests/multi_target/toolchain/win64_host_tools_parity_test.aln"))
+                     args)
+             "")))
+    (check label (and (fx= (at r 0) rc) (s/contains (out-of r) want)) (out-of r))))
+
+;; A bare linker name that is not on PATH is an error, because the suite once checked the recorded linker instead. ALIEN_NO_SKIP
+;; forbids a missing Wine except on hosted CI, which sets it for every suite, and --no-skip forbids it there too.
+(def- check-parity-gates ((repo str)) -> i64 (!io !exec)
+  (let ((env (lambda ((lld str) (ci str) (strict str)) (list (cons "ALIEN_LLD_LINK" lld) (cons "CI" ci) (cons "ALIEN_NO_SKIP" strict)))))
+    (fx+ (check-parity-gate repo "parity suite refuses a bare ALIEN_LLD_LINK that is not on PATH" (env "alien-no-such-lld-link" "" "") nil 1
+           "ALIEN_LLD_LINK not found on PATH: alien-no-such-lld-link")
+      (fx+ (check-parity-gate repo "parity suite skips without Wine on hosted CI" (env "" "true" "1") nil 0 "PASSED-WITH-SKIPS")
+        (fx+ (check-parity-gate repo "parity suite fails without Wine under ALIEN_NO_SKIP" (env "" "" "1") nil 1 "FAILED")
+          (check-parity-gate repo "parity suite fails without Wine under --no-skip" (env "" "true" "1") (list "--no-skip") 1 "FAILED"))))))
+
+;; A linked package may be used again only while every input of its programs is unchanged.
+(def- check-reuse ((repo str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((root (cat tmp "/reuse")) (_m (sh/mkdir-p root)) (a (sh/exec-in-dir root nil (list "/bin/sh" "-c" (stand-in-script) "_" repo) ""))
+         (b (if (fx= (at a 0) 0) (stand-in repo root "" "" (list "--linker" "tc/lld-link" "--lib-path" "tc/libs")) a)) (stale "build input is stale: "))
+    (if (not (fx= (at b 0) 0)) (check "package from stand-in tools" nil (out-of b))
+      (fx+ (check-current repo root "--check-package accepts a fresh package" "" "" 0 "")
+        (fx+ (check-stales repo root
+               (list (list "tc/lld-link" (cat stale "linker")) (list "tc/libs/kernel32.lib" (cat stale "kernel32.lib"))
+                     (list "tc/libs/ws2_32.lib" (cat stale "ws2_32.lib")) (list "tc/libs/bcrypt.lib" (cat stale "bcrypt.lib"))
+                     (list "tc/compiler" (cat stale "compiler")) (list "tools/scripts/prepare_windows_host.aln" (cat stale "compiler"))
+                     (list "tools/cli/xa_windows_run.aln" "adapted sources are stale") (list "lib/devtools/mod_path.aln" "adapted sources are stale")
+                     (list "lib/unused.aln" "checking Windows host library failed")
+                     (list "pkg/alien/bin/alien.exe" "did not write alien/bin/alien.exe") (list "pkg/build-inputs" "did not write build-inputs")))
+          (fx+ (check-stale repo root "tc/libs/bcrypt.lib" "rm \"$1\"" (cat stale "bcrypt.lib"))
+            (fx+ (check-current repo root "--check-package refuses another ALIEN_LLD_LINK" "tc/other/lld-link" "" 1 (cat stale "linker"))
+              (fx+ (check-current repo root "--check-package refuses other ALIEN_WIN_LIBS" "" "tc/other" 1 (cat stale "kernel32.lib"))
+                ;; Every change was undone, so only contents count, not times.
+                (check-current repo root "--check-package accepts the restored inputs" "tc/lld-link" "tc/libs" 0 "")))))))))
 
 ;;; Under Wine -------------------------------------------------------------------------------------------------
 

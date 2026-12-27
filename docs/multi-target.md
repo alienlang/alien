@@ -1040,6 +1040,33 @@ The compiler object is built by a temporary compiler that optimizes 2,048 functi
 
 **Checking it on Windows:** [`.github/workflows/windows-host.yml`](../.github/workflows/windows-host.yml) runs only when someone starts it or pushes a `win-host-live-*` branch. A Linux job runs `make windows-host`, checks the staged copy against `.alien-windows-host`, and ships the objects with the library and the runner. A Windows job then links the four tools with each of `link.exe` and `lld-link.exe` in turn, and [`win64_host_live.aln`](../tests/multi_target/platforms/win64_host_live.aln) drives them there. It compiles computation, file and environment, and multi-module programs to objects, links each object with both linkers, runs stock and actor programs that the driver linked itself, runs scripts with their arguments and input, and formats line-feed, CRLF and mixed files in directories whose names hold spaces. The suite first checks its own verdicts on children that are known to fail, and it requires an exact pass count. There is no `alien-run.exe --self-test` in it, because the closed driver option set refuses one with status 2; the runner pins that refusal instead.
 
+The [host tools parity suite](../tests/multi_target/toolchain/win64_host_tools_parity_test.aln) runs the four
+Windows tools under Wine 11.22 and compares them with the Linux tools. It covers CRLF and LF formatting,
+in-place rewrite guards, Unicode paths and arguments, COFF byte parity, diagnostics, script I/O, and native linking.
+Run it from the repository root after building the Linux tools.
+
+```bash
+make tools
+build/alien-run --lib-dir lib --lib-dir tests/multi_target \
+  tests/multi_target/toolchain/win64_host_tools_parity_test.aln --no-skip
+```
+
+- `ALIEN_WINE` selects Wine (default `wine` on `PATH`). For a wrapper script without `wineserver` beside it,
+  the suite uses `WINESERVER` or `wineserver` on `PATH`. It starts and stops its own private Wine prefix.
+- `ALIEN_REPO` selects the checkout (default the working directory). `ALIEN_WINDOWS_HOST_DIR` selects the
+  installed tree of a local Windows host build (default `build/windows-host/alien` beneath that checkout).
+  Before reuse, the suite checks the package manifest, sources, library, compiler, linker, and import libraries.
+  If the package is missing or stale, it cross-builds in a temporary directory.
+- `ALIEN_LLD_LINK` selects the Linux cross-linker (default `lld-link` on `PATH`). The suite exits 1 if it is set to a
+  bare name that is not on `PATH`. `ALIEN_WIN_LIBS` points to
+  `kernel32.lib`, `ws2_32.lib` and `bcrypt.lib`. The actor link case also requires `synchronization.lib`.
+- `ALIEN_WIN_LLD_LINK` points to the Windows `lld-link.exe` for the run and link cases.
+  `ALIEN_WIN_LLD_PATH` supplies any additional `WINEPATH` entries.
+- `ALIEN_NO_SKIP=1` has the same effect as `--no-skip`, except that a missing Wine stays a skip with `CI=true`,
+  because hosted CI sets both variables and has no Wine. Without strict mode, skipped cases are listed and the
+  summary reads `PASSED-WITH-SKIPS` if every executed case passes. The `Z:\var\tmp` cases require a writable
+  `/var/tmp` on the root filesystem.
+
 ## 5. Runnable Quickstart: Linux x86-64 C + Alien `.a` / `.so`
 
 Save the Alien library as `calc.aln`:

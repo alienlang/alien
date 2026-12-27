@@ -27,6 +27,9 @@
 ;;;                          The earlier one is deleted, so it must hold exactly the files of its own manifest, unchanged
 ;;;     --builder <n>        Build only the temporary compiler, with n functions per part, as <new-dir>/builder (tests)
 ;;;     --compiler <path>    Cross compiler (default: build/alien-compiler)
+;;;     --check-package      Verify that the linked package at <new-dir> is intact and that its compiler, sources, library, linker
+;;;                          and import libraries are unchanged. ALIEN_LLD_LINK and ALIEN_WIN_LIBS (a directory) name the current
+;;;                          linker and libraries. Without them the recorded paths are read again
 ;;;
 ;;; Everything is built in a private directory `.alien-windows.*` beside <new-dir>. It is removed at the end, also after an
 ;;; error, but a signal (Ctrl+C) leaves it behind. Such a directory can be deleted when no build is running.
@@ -371,6 +374,9 @@
 (def- lib-options ((dirs (list str)) (acc (list str))) -> (list str)
   (if (null dirs) (reverse acc) (lib-options (cdr dirs) (cons (cat "/libpath:" (car dirs)) acc))))
 
+;; Import libraries of every tool, in link order.
+(def- import-libs () -> (list str) (list "kernel32.lib" "ws2_32.lib" "bcrypt.lib"))
+
 ;; Same recipe as xawd-link-args for stock programs, with a larger stack reserve: the tools recurse over source nesting and
 ;; Windows would otherwise give them an eighth of the Linux default.
 (def- link-tools ((linker str) (dirs (list str)) (out str) (tools (list Tool))) -> bool (!io !fs-ro !exec)
@@ -380,7 +386,7 @@
         (append (list linker "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib"
                       (if (equal name "alien-compiler") "/stack:268435456" "/stack:16777216"))
                 (lib-options dirs nil)
-                (list (cat "/out:" exe) (cat out "/obj/" name ".obj") "kernel32.lib" "ws2_32.lib" "bcrypt.lib")))
+                (cons (cat "/out:" exe) (cons (cat out "/obj/" name ".obj") (import-libs)))))
       (ensure (pe-p exe) (cat "the linker reported success but wrote no AMD64 program for " name))
       (print (cat "[OK] " name ".exe (" (str (sh/file-size exe)) " B)"))
       (link-tools linker dirs out (cdr tools)))))
@@ -463,6 +469,78 @@
           ((not (fx= (map-len have) (map-len want))) "some of its files are missing")
           (t nil))))))
 
+;; Digest of the compiler, builder and script. The adapted sources are already published under src/.
+(def- tools-line ((root str) (compiler str) (builder str)) -> str !fs-ro
+  (cat "tools " (s/bytes-to-hex (sha256 (cat (sha256 (read-file compiler))
+                                            (sha256 builder)
+                                            (sha256 (read-file (cat root "/tools/scripts/prepare_windows_host.aln"))))))))
+
+;; Linker that a path or a bare name on PATH stands for. Links stay, because lld takes its mode from the name it is started by.
+(def- resolve-linker ((linker str)) -> str (!fs-ro !exec)
+  (if (s/contains linker "/") (or (sh/abs-path linker) linker) (or (sh/which linker) linker)))
+
+;; File that the linker takes for an import library: it looks in the working directory, then in each directory in order. "" if
+;; none has it, as when a linker wrapper brings its own.
+(def- find-lib ((name str) (dirs (list str))) -> str !fs-ro
+  (if (null dirs) ""
+    (let ((path (cat (if (equal (car dirs) "") "." (car dirs)) "/" name)))
+      (if (sh/file-p path) (or (sh/abs-path path) path) (find-lib name (cdr dirs))))))
+
+;; SHA-256 of a file by sha256sum, because a linker can be too large for one string.
+(def- file-hash ((path str)) -> str !exec
+  (sub (run (cat "hashing " path) (list "/bin/sh" "-c" "exec sha256sum <\"$1\"" "_" path)) 0 64))
+
+;; Line `<name> <sha256> <path>` of one link input. A file that was not found never matches later.
+(def- input-line ((name str) (path str)) -> str (!fs-ro !exec)
+  (cat name " " (if (sh/file-p path) (file-hash path) "missing") " " path "\n"))
+
+;; Lines of the import libraries.
+(def- lib-lines ((names (list str)) (dirs (list str)) (acc (list str))) -> str (!fs-ro !exec)
+  (if (null names) (bytes-concat (reverse acc))
+    (lib-lines (cdr names) dirs (cons (input-line (car names) (find-lib (car names) dirs)) acc))))
+
+;; Everything that determines the linked programs and that no other published file shows.
+(def- build-inputs ((root str) (compiler str) (builder str) (linker str) (dirs (list str))) -> str (!fs-ro !exec)
+  (cat (tools-line root compiler builder) "\n" (input-line "linker" linker)
+       (lib-lines (import-libs) (cons "." (append dirs (s/split-char (sh/getenv-or "LIB" "") ";"))) nil)))
+
+;; Current file for a recorded link input.
+(def- current-input ((name str) (recorded str)) -> str (!fs-ro !exec)
+  (let ((linker (sh/getenv-or "ALIEN_LLD_LINK" "")) (libs (sh/getenv-or "ALIEN_WIN_LIBS" "")))
+    (cond
+      ((equal name "linker") (if (equal linker "") recorded (resolve-linker linker)))
+      ((equal libs "") recorded)
+      (t (cat libs "/" name)))))
+
+;; First link input whose current file differs from its recorded line, or "". The path follows the name and 64 digits.
+(def- stale-input ((names (list str)) (lines (list str))) -> str (!fs-ro !exec)
+  (cond
+    ((null names) "")
+    ((null lines) (car names))
+    (t
+     (let* ((name (car names)) (line (car lines)) (i (fx+ (len name) 66))
+            (path (current-input name (if (fx> (len line) i) (sub line i (len line)) ""))))
+       (if (and (sh/file-p path) (s/starts-with line (cat name " " (file-hash path) " "))) (stale-input (cdr names) (cdr lines)) name)))))
+
+;; Compare each recorded adapted source against what this checkout would compile now.
+(def- current-sources-p ((root str) (out str) (tools (list Tool))) -> bool !fs-ro
+  (or (null tools)
+      (and (equal (read-file (cat out "/src/" (tool-name (car tools)) ".aln")) (tool-source root (car tools)))
+           (current-sources-p root out (cdr tools)))))
+
+;; An intact manifest alone could describe a build from another checkout or with another linker.
+(def- check-package ((root str) (out str) (compiler str)) -> i64 (!fs-ro !exec)
+  (let ((why (not-ours out)) (inputs (cat out "/build-inputs")))
+    (ensure (null why) (str why))
+    (ensure (sh/file-p inputs) "Windows host build inputs are missing")
+    (let* ((lines (s/split-lines (read-file inputs))) (odd (stale-input (cons "linker" (import-libs)) (if (null lines) nil (cdr lines)))))
+      (ensure (equal odd "") (cat "Windows host build input is stale: " odd))
+      (ensure (equal (car lines) (tools-line root compiler (tool-source root (builder-tool))))
+        "Windows host build input is stale: compiler, builder or packaging script"))
+    (ensure (current-sources-p root out (all-tools)) "Windows host adapted sources are stale")
+    (run "checking Windows host library" (list "diff" "-qr" "--" (cat root "/lib") (cat out "/alien/lib")))
+    0))
+
 ;; Require that `out` is free or, with `replace`, an unchanged earlier output of this script. Anything else must not be deleted.
 (def- check-out ((out str) (replace bool)) -> bool !fs-ro
   (let ((st (sys-lstat out)))
@@ -479,19 +557,24 @@
   (ensure (fx= (if (null (sys-lstat out)) (sys-rename-noreplace stage out) (sys-rename-exchange stage out)) 0) (cat "cannot create output: " out)))
 
 ;; Build in a private sibling directory and publish the result, so that a failed build changes nothing.
-(def- prepare ((root str) (out str) (tag str) (compiler str) (linker str) (dirs (list str)) (tools (list Tool)) (part i64) (replace bool))
+(def- prepare ((root str) (out str) (tag str) (compiler str) (linker0 str) (dirs (list str)) (tools (list Tool)) (part i64) (replace bool))
   -> bool (!io !fs-ro !fs !exec !try)
   (check-out out replace)
   (ensure (or (equal compiler "") (sh/exec-p compiler)) (cat "cross compiler not found: " compiler))
   (ensure (sh/mkdir-p (sh/dirname out)) (cat "cannot create the parent of " out))
   (sh/with-temp-dir-in (sh/dirname out) ".alien-windows"
     (lambda ((work str))
-      (let ((stage (cat work "/out")))
+      (let ((stage (cat work "/out")) (linker (if (equal linker0 "") "" (resolve-linker linker0))))
+        (ensure (or (equal linker "") (sh/exec-p linker)) (cat "linker not found: " linker))
         (ensure (and (sh/mkdir-p (cat stage "/src")) (sh/mkdir-p (cat stage "/obj"))) "cannot create the build directory")
         ;; Report a stale builder before the slow steps, also when only sources are wanted.
-        (tool-source root (builder-tool))
-        (if (fx> part 0) (build-builder root compiler (cat stage "/builder") part) (build-objects root compiler work stage tools))
-        (if (equal linker "") nil (package root stage tag linker dirs tools))
+        (let* ((builder (tool-source root (builder-tool))) (inputs (if (equal linker "") "" (build-inputs root compiler builder linker dirs))))
+          (if (fx> part 0) (build-builder root compiler (cat stage "/builder") part) (build-objects root compiler work stage tools))
+          (if (equal linker "") nil
+            (progn
+              (package root stage tag linker dirs tools)
+              ;; Taken before the build, so that an input that changed meanwhile makes the package stale.
+              (write-file (cat stage "/build-inputs") inputs))))
         (write-manifest stage)
         (publish stage out replace)
         (print (cat "[OK] Windows host prepared in " out))))))
@@ -499,14 +582,18 @@
 ;; Command-line options.
 (def- specs ()
   '(("out" str nil nil "new output directory")
-    ("tag" str nil "v0.0.0-rc.0" "release tag written to VERSION")
+    ("tag" str nil nil "release tag written to VERSION (default: v0.0.0-rc.0)")
     ("linker" str nil nil "lld-link or link.exe compatible linker; also builds the installed tree")
     ("lib-path" multi-str nil nil "import library directory for the linker (repeatable)")
     ("tools" str nil nil "comma-separated subset: alien, alien-run, alien-fmt, alien-compiler")
     ("sources" flag nil nil "write only the adapted sources")
     ("replace" flag nil nil "exchange an earlier output at --out for the new one, once that is complete")
     ("builder" int nil nil "build only the temporary compiler, with this many functions per part (tests)")
-    ("compiler" str nil "build/alien-compiler" "cross compiler")))
+    ("compiler" str nil "build/alien-compiler" "cross compiler")
+    ("check-package" flag nil nil "check the existing package at --out against current build inputs")))
+
+;; Release tag, given or default. The option has no default of its own, so that --check-package can tell whether it was given.
+(def- tag-of ((opts (map str any))) -> str (or (get-or opts "tag" nil) "v0.0.0-rc.0"))
 
 ;; First option that was given an empty value, as an unset shell variable does, or nil. Taking it for "not given" would build
 ;; something else than was asked for and still report success.
@@ -524,7 +611,10 @@
       ((not (and (stringp (get-or opts "out" nil)) (fx> (len (get-or opts "out" nil)) 0))) "--out <new-dir> is required")
       ((not (null (get-or opts "_pos" nil))) "unexpected positional argument")
       ((empty-option opts (list "linker" "tools" "compiler")) (empty-option opts (list "linker" "tools" "compiler")))
-      ((not (tag-p (get-or opts "tag" ""))) "--tag must be vX.Y.Z or vX.Y.Z-rc.N")
+      ((not (tag-p (tag-of opts))) "--tag must be vX.Y.Z or vX.Y.Z-rc.N")
+      ((and (get-or opts "check-package" nil)
+            (or linker picked sources part (get-or opts "tag" nil) (get-or opts "lib-path" nil) (get-or opts "replace" nil)))
+       "--check-package cannot be combined with build options")
       ((and picked (not (fx= (len tools) (len names)))) "--tools names an unknown or repeated tool")
       ((and picked linker) "--linker builds the whole package and cannot be combined with --tools")
       ((and sources linker) "--sources builds nothing to link")
@@ -536,11 +626,15 @@
 ;; Validate the options and build. Returns the process exit status.
 (def- main-with ((opts (map str any))) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((picked (get-or opts "tools" nil)) (names (if picked (s/split-char picked ",") nil)) (tools (if picked (pick-tools (all-tools) names nil) (all-tools)))
-         (bad (conflict opts tools names)))
+         (bad (conflict opts tools names))
+         (out (get-or opts "out" ""))
+         (compiler (get-or opts "compiler" "")))
     (if bad (progn (print-err (cat "prepare_windows_host: " bad)) 2)
       (let ((r (xa-try (lambda ()
-                 (prepare "." (get-or opts "out" "") (get-or opts "tag" "") (if (get-or opts "sources" nil) "" (get-or opts "compiler" ""))
-                   (or (get-or opts "linker" nil) "") (get-or opts "lib-path" nil) tools (or (get-or opts "builder" nil) 0) (get-or opts "replace" nil))))))
+                 (if (get-or opts "check-package" nil)
+                   (check-package "." out compiler)
+                   (prepare "." out (tag-of opts) (if (get-or opts "sources" nil) "" compiler)
+                     (or (get-or opts "linker" nil) "") (get-or opts "lib-path" nil) tools (or (get-or opts "builder" nil) 0) (get-or opts "replace" nil)))))))
         (if (eq (at r 0) 'ok) 0
           (progn (print-err (cat "prepare_windows_host: " (if (stringp (at r 1)) (at r 1) (format-sexp (at r 1))))) 1))))))
 
