@@ -65,43 +65,43 @@
 
   ;; Append oid to the list stored at key k in an i64-keyed postings map (skipping adjacent dupes).
   (def- add-i64-posting ((m (map i64 (list i64))) (k i64) (oid i64)) -> (map i64 (list i64))
-    (let ((cur (get-or m k nil)))
-      (if (and (not (null cur)) (fx= (car cur) oid)) m (put m k (cons oid cur)))))
+    (let ((cur (map-get m k)))
+      (if (and (not (null cur)) (fx= (car cur) oid)) m (map-put m k (cons oid cur)))))
 
   ;; Index all tags of an object into the by-tag postings map.
   (def- index-tags ((m (map str (list i64))) (ts (list str)) (oid i64)) -> (map str (list i64))
     (if (null ts) m
-      (let* ((k (car ts)) (cur (get-or m k nil)))
-        (index-tags (if (and (not (null cur)) (fx= (car cur) oid)) m (put m k (cons oid cur))) (cdr ts) oid))))
+      (let* ((k (car ts)) (cur (map-get m k)))
+        (index-tags (if (and (not (null cur)) (fx= (car cur) oid)) m (map-put m k (cons oid cur))) (cdr ts) oid))))
 
-  ;; Reverse every postings list in a string-keyed map once at build time so lists are strictly ascending.
   ;; Reverse every postings list in an i64-keyed map once at build time so lists are strictly ascending.
   (def- rev-i64-postings ((m (map i64 (list i64)))) -> (map i64 (list i64))
     (map-fold (lambda ((a (map i64 (list i64))) (k i64) (v (list i64))) -> (map i64 (list i64))
-                (put a k (reverse v)))
+                (map-put a k (reverse v)))
               (map) m))
 
   ;; Fold sorted object IDs of a Space into ascending, deduplicated postings maps.
   (def- build-idx-loop ((ids (list i64)) (sp SpaceState)
                         (bt (map str (list i64))) (bty (map i64 (list i64)))
-                        (bc (map i64 (list i64))) (bl (map str i64)) (all (list i64)) (cnt i64)) -> QueryIndex
+                        (bc (map i64 (list i64))) (bl (map str i64)) (all (list i64))) -> QueryIndex
     (if (null ids)
       (make-queryindex (spacestate-space-id sp) (spacestate-space-gen sp)
-                       (spacestate-root-cid sp) cnt
-                       (map-fold (lambda ((a (map str (list i64))) (k str) (v (list i64))) -> (map str (list i64)) (put a k (reverse v))) (map) bt)
-                       (rev-i64-postings bty) (rev-i64-postings bc) bl (reverse all))
+                       (spacestate-root-cid sp) (map-len (spacestate-entries sp))
+                       (map-fold (lambda ((a (map str (list i64))) (k str) (v (list i64))) -> (map str (list i64)) (map-put a k (reverse v))) (map) bt)
+                       (rev-i64-postings bty) (rev-i64-postings bc) bl all)
       (let* ((oid (car ids))
-             (om (os-fs-overlay-read-meta (get (spacestate-entries sp) oid) sp))
+             (om (os-fs-overlay-read-meta (map-get (spacestate-entries sp) oid) sp))
              (bt1 (index-tags bt (objectmeta-tags om) oid))
              (bty1 (add-i64-posting bty (objectmeta-type-bit om) oid))
              (bc1 (add-i64-posting bc (objectmeta-conf-cls om) oid))
              (lbl (objectmeta-label om))
-             (bl1 (if (fx> (len lbl) 0) (put bl (os-fs-label-key (objectmeta-owner-dom om) lbl) oid) bl)))
-        (build-idx-loop (cdr ids) sp bt1 bty1 bc1 bl1 (cons oid all) (fx+ cnt 1)))))
+             (bl1 (if (fx> (len lbl) 0) (map-put bl (os-fs-label-key (objectmeta-owner-dom om) lbl) oid) bl)))
+        (build-idx-loop (cdr ids) sp bt1 bty1 bc1 bl1 all))))
 
-  ;; Build an opt-in inverted index over a SpaceState returning candidate obj_ids only.
+  ;; Reuse the canonical ascending keys as both the build input and the all-IDs posting.
   (def os-fs-query-build-index ((sp SpaceState)) -> QueryIndex
-    (build-idx-loop (map-keys (spacestate-entries sp)) sp (map) (map) (map) (map) nil 0))
+    (let ((ids (map-keys (spacestate-entries sp))))
+      (build-idx-loop ids sp (map) (map) (map) (map) ids)))
 
   ;; Prepend reversed prefix rev onto tail in O(1) stack.
   (def- rev-append-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
@@ -129,12 +129,12 @@
           ((fx> x y) (intersect-sorted-i64 a (cdr b) acc))
           (t (intersect-sorted-i64 (cdr a) (cdr b) (cons x acc)))))))
 
-  ;; Collect sorted, deduplicated candidate obj_ids matching any set bit in masked tmask (bits 1..2048).
-  (def- type-mask-loop ((bty (map i64 (list i64))) (tmask i64) (bit i64) (acc (list i64))) -> (list i64)
-    (if (fx> bit 2048)
+  ;; Merge postings in ascending bit order by isolating and clearing the lowest set bit.
+  (def- type-mask-loop ((bty (map i64 (list i64))) (tmask i64) (acc (list i64))) -> (list i64)
+    (if (fx= tmask 0)
       acc
-      (let ((p (if (not (fx= (fxand tmask bit) 0)) (get-or bty bit nil) nil)))
-        (type-mask-loop bty tmask (fx* bit 2)
+      (let ((p (map-get bty (fxand tmask (fx- 0 tmask)))))
+        (type-mask-loop bty (fxand tmask (fx- tmask 1))
           (cond ((null p) acc) ((null acc) p) (t (merge-sorted-i64 acc p nil)))))))
 
   ;; Read-only loop-invariant environment for 6-register-arg eval-cands-tag-fast (0 TLS arg spills).
@@ -152,15 +152,15 @@
     (let* ((tag (queryspec-tag spec))
            (tmask (queryspec-type-mask spec))
            (has-tag (fx> (string-length tag) 0))
-           (c0 (if has-tag (get (queryindex-by-tag idx) tag) (queryindex-all-ids idx))))
+           (c0 (if has-tag (map-get (queryindex-by-tag idx) tag) (queryindex-all-ids idx))))
       (cond
         ((fx<= tmask 0) c0)
         ((null c0) nil)
         (t
          (let* ((tm (fxand tmask 4095)) (bty (queryindex-by-type idx))
                 (tc (cond ((fx= tm 0) nil)
-                          ((fx= (fxand tm (fx- tm 1)) 0) (get bty tm))
-                          (t (type-mask-loop bty tm 1 nil)))))
+                          ((fx= (fxand tm (fx- tm 1)) 0) (map-get bty tm))
+                          (t (type-mask-loop bty tm nil)))))
            (if (not has-tag) tc (intersect-sorted-i64 c0 tc nil)))))))
 
   ;; ---------------------------------------------------------------------------

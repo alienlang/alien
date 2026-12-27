@@ -160,13 +160,10 @@
 
   ;; 1. Canonical Manifest & SyncDelta Wire Codecs + Strict Validators
 
-  ;; Append a 32-bit little-endian integer to a string buffer.
-  (def- sb-u32 ((sb !strbuf) (v i64)) -> !strbuf
-    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
-      (fxand (fxshr v 8) 255)) (fxand (fxshr v 16) 255)) (fxand (fxshr v 24) 255)))
-
-  ;; Append a 64-bit little-endian integer to a string buffer.
-  (def- sb-u64 ((sb !strbuf) (v i64)) -> !strbuf (sb-u32 (sb-u32 sb (fxand v 4294967295)) (fxshr v 32)))
+  ;; Append a little-endian u32 to the owned buffer.
+  (def- sb-u32 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u32! sb v))
+  ;; Append a little-endian u64 to the owned buffer.
+  (def- sb-u64 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u64! sb v))
 
   ;; Append a length-prefixed byte string (u32_le len || bytes) to a string buffer.
   (def- sb-str ((sb !strbuf) (s str)) -> !strbuf (strbuf-push-str! (sb-u32 sb (len s)) s))
@@ -181,7 +178,7 @@
   ;; Append a list of SyncExportEntry records canonically to a string buffer.
   (def- sb-entries ((sb !strbuf) (es (list SyncExportEntry))) -> !strbuf
     (if (null es) sb
-      (let* ((e (car es)) (aks (os-fs-sort-str (map-keys (syncexportentry-attrs e)))))
+      (let* ((e (car es)) (aks (map-keys (syncexportentry-attrs e))))
         (sb-entries (sb-attrs (sb-u32 (sb-str-list (sb-u32 (sb-str (sb-u64 (sb-u64 (sb-u64 (sb-u64 (sb-u64
           (sb-str (sb-u64 sb (syncexportentry-remote-obj-id e)) (syncexportentry-cid e))
           (syncexportentry-type-bit e)) (syncexportentry-conf-cls e)) (syncexportentry-allowed-sinks e))
@@ -194,9 +191,9 @@
       (let ((d (car ds)))
         (sb-deletes (sb-u64 (sb-u64 sb (syncdeletetombstone-remote-obj-id d)) (syncdeletetombstone-deleted-at-seq d)) (cdr ds)))))
 
-  ;; Canonical deterministic encoding of a SyncManifest for channel-bound SHA-256 digests.
+  ;; Encode a SyncManifest for channel-bound SHA-256, using the byte order of map-keys.
   (def os-fs-sync-encode-manifest ((mf SyncManifest)) -> str
-    (let ((rcids (os-fs-sort-str (map-keys (syncmanifest-reachable-cids mf)))))
+    (let ((rcids (map-keys (syncmanifest-reachable-cids mf))))
       (strbuf-to-str (sb-str-list (sb-u32 (sb-deletes (sb-u32 (sb-entries (sb-u32
         (sb-u64 (sb-u64 (sb-u64 (sb-u64 (strbuf-push-str! (strbuf-new 256) "AOSSYNC1")
           (syncmanifest-peer-id mf)) (syncmanifest-source-space-id mf))
@@ -208,10 +205,8 @@
   ;; Compute the 32-byte SHA-256 digest of the canonical encoded SyncManifest.
   (def os-fs-sync-manifest-digest ((mf SyncManifest)) -> str (sha256 (os-fs-sync-encode-manifest mf)))
 
-  ;; Read a 32-bit little-endian integer at byte offset off.
-  (def- rd-u32 ((b str) (off i64)) -> i64
-    (fxor (byte b off) (fxor (fxshl (byte b (fx+ off 1)) 8)
-      (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24)))))
+  ;; Read a little-endian u32 at a checked offset.
+  (def- rd-u32 ((b str) (off i64)) -> i64 (bytes-u32-at b off))
 
   ;; Read a 64-bit little-endian integer and validate it fits in the exact 52-bit counter range.
   (def- rd-u64-52 ((b str) (off i64)) -> (res/Result i64 str)
@@ -724,13 +719,13 @@
                             (dom (get (fsstore-domains st1) caller-dom))
                             (ctx (os-fs-make-ctx-for st1 cap now-ms (spacestate-obj-epoch sp)))
                             (tsink (synctransportauth-sink-bit tauth))
-                            (sids (os-fs-sort-i64 (map-keys (spacestate-entries sp))))
+                            (sids (map-keys (spacestate-entries sp)))
                             (prior-objs (syncoutboundledger-exported-objs ledger))
                             (rc (collect-export-entries sids sp cap ctx tsink
                                   (os-fs-store-node-getter st1) nil (map) dom (map))))
                        (if (res/err-p rc) (res/Err (res/err-err rc))
                          (let* ((v (res/ok-val rc))
-                                (rdel (collect-erase-tombstones (os-fs-sort-str (map-keys (spacestate-fences sp)))
+                                (rdel (collect-erase-tombstones (map-keys (spacestate-fences sp))
                                         sp tsink cap ctx prior-objs (at v 2) nil)))
                            (if (res/err-p rdel) (res/Err (res/err-err rdel))
                              (let* ((td (res/ok-val rdel)) (fdom (cdr td))
@@ -865,7 +860,7 @@
   ;; Compute the sorted list of manifest CIDs missing from live authority-scoped zero-taint reuse in scap's Space.
   (def os-fs-sync-diff-cids ((local-st FsStore) (tauth SyncTransportAuth) (scap SyncCap)
                              (caller-dom i64) (now-ms i64) (mf SyncManifest)) -> (list str)
-    (let* ((all (os-fs-sort-str (map-keys (syncmanifest-reachable-cids mf))))
+    (let* ((all (map-keys (syncmanifest-reachable-cids mf)))
            (rp (check-sync-cap-live local-st tauth scap caller-dom now-ms nil))
            (auth (if (res/err-p rp) (map)
                    (let* ((sp (res/ok-val rp))
@@ -1284,7 +1279,7 @@
                  (sps1 (put (fsstore-spaces st-cur) sid sp1))
                  (rbud (os-fs-check-snap-budgets sps1 (fsstore-wiped-spaces st-cur) (fsstore-tier st-cur))))
             (if (res/err-p rbud) (res/Err (res/err-err rbud))
-              (let ((rrec (collect-reclaimed-nodes (os-fs-sort-str (map-keys seen1)) seen1 st-cur blobs-in nodes1)))
+              (let ((rrec (collect-reclaimed-nodes (map-keys seen1) seen1 st-cur blobs-in nodes1)))
                 (if (res/err-p rrec) (res/Err (res/err-err rrec))
                   (let ((stage-nodes (res/ok-val rrec)))
                     (if (fx> (len stage-nodes) (os-fs-profile-max-blobs (fsstore-tier st-cur)))
