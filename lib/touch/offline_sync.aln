@@ -47,27 +47,21 @@
     (needs-resync bool)
     (next-client-seq i64))
 
+  ;; Required column without default or foreign key.
+  (def- col ((name str) (ty sym)) -> dbt/ColDef (dbt/make-coldef name ty nil ""))
+
   ;; Lightweight local-only AlienDB table schemas (no secondary index bloat needed).
   (def offline-outbox-schema () -> dbt/TableSchema
     (dbt/make-tableschema (TOUCH-TBL-OUTBOX) "touch_outbox" 1 "seq"
-      (list (dbt/make-coldef "seq" 'i64 nil "")
-            (dbt/make-coldef "op-id" 'str nil "")
-            (dbt/make-coldef "kind" 'str nil "")
-            (dbt/make-coldef "target-id" 'i64 nil "")
-            (dbt/make-coldef "user-id" 'i64 nil "")
-            (dbt/make-coldef "value" 'i64 nil "")
-            (dbt/make-coldef "body" 'str nil "")
-            (dbt/make-coldef "synced" 'bool nil ""))
+      (list (col "seq" 'i64) (col "op-id" 'str) (col "kind" 'str) (col "target-id" 'i64)
+            (col "user-id" 'i64) (col "value" 'i64) (col "body" 'str) (col "synced" 'bool))
       nil 'local))
 
   ;; Persist both the server resume point and the next local client sequence.
   (def offline-cursor-schema () -> dbt/TableSchema
     (dbt/make-tableschema (TOUCH-TBL-CURSOR) "touch_cursor" 1 "id"
-      (list (dbt/make-coldef "id" 'i64 nil "")
-            (dbt/make-coldef "channel" 'str nil "")
-            (dbt/make-coldef "last-seq" 'i64 nil "")
-            (dbt/make-coldef "needs-resync" 'bool nil "")
-            (dbt/make-coldef "next-client-seq" 'i64 nil ""))
+      (list (col "id" 'i64) (col "channel" 'str) (col "last-seq" 'i64) (col "needs-resync" 'bool)
+            (col "next-client-seq" 'i64))
       nil 'local))
 
   ;; Create both offline tables and seed the singleton cursor row (pk=1) inside tx.
@@ -221,19 +215,12 @@
                   ((res/Some c) c)
                   ((res/None) (make-offlinecursor "" 0 nil 1))))
            (last (offlinecursor-last-seq cur)))
-      (cond
-        ((offlinecursor-needs-resync cur) (res/Ok (cons tx nil)))
-        ((<= server-seq last) (res/Ok (cons tx nil)))
-        ((> server-seq (fx+ last 1))
-         (match (offline-put-cursor tx (make-offlinecursor (offlinecursor-channel cur) last t
-                                                           (offlinecursor-next-client-seq cur)))
-           ((res/Err e) (res/Err e))
-           ((res/Ok t1) (res/Ok (cons t1 nil)))))
-        (t
-         (match (offline-put-cursor tx (make-offlinecursor (offlinecursor-channel cur) server-seq nil
-                                                           (offlinecursor-next-client-seq cur)))
-           ((res/Err e) (res/Err e))
-           ((res/Ok t1) (res/Ok (cons t1 t))))))))
+      (if (or (offlinecursor-needs-resync cur) (<= server-seq last))
+        (res/Ok (cons tx nil))
+        (let ((hit (= server-seq (fx+ last 1))))
+          (let-result ((t1 (offline-put-cursor tx (make-offlinecursor (offlinecursor-channel cur) (if hit server-seq last)
+                                                                      (not hit) (offlinecursor-next-client-seq cur)))))
+            (res/Ok (cons t1 hit)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Durable Cold-Restart JSON Export & Hydrate (for iOS/Android/Web local store)
@@ -269,21 +256,18 @@
            ",\"next_client_seq\":" (str (offlinecursor-next-client-seq cur))
            ",\"outbox\":" (ops->json-loop ops t (strbuf-push-byte! (strbuf-new 256) 91)) "}")))
 
-  ;; Read required v1 cursor members without defaulting corrupt values.
+  ;; Read required v1 cursor members without defaulting missing or corrupt values.
   (def- (json->cursor v) ((obj (map str v))) -> (res/Result OfflineCursor dbt/DbErr)
-    (if (and (has obj "channel") (has obj "last_seq")
-             (has obj "needs_resync") (has obj "next_client_seq"))
-      (let ((channel (get obj "channel"))
-            (last (get obj "last_seq"))
-            (resync (get obj "needs_resync"))
-            (next (get obj "next_client_seq")))
-        (if (and (stringp channel) (json/json-bool-p resync)
-                 (fixnump last) (fixnump next)
-                 (valid-cursor-seqs? (erase last) (erase next)))
-          (res/Ok (make-offlinecursor (erase channel) (erase last)
-                                      (json/json-true-p resync) (erase next)))
-          (res/Err (dbt/DbErrConstraint "offline_sync: malformed cursor"))))
-      (res/Err (dbt/DbErrConstraint "offline_sync: malformed cursor"))))
+    (let ((channel (get obj "channel"))
+          (last (get obj "last_seq"))
+          (resync (get obj "needs_resync"))
+          (next (get obj "next_client_seq")))
+      (if (and (stringp channel) (json/json-bool-p resync)
+               (fixnump last) (fixnump next)
+               (valid-cursor-seqs? (erase last) (erase next)))
+        (res/Ok (make-offlinecursor (erase channel) (erase last)
+                                    (json/json-true-p resync) (erase next)))
+        (res/Err (dbt/DbErrConstraint "offline_sync: malformed cursor")))))
 
   ;; Reject malformed rows rather than turning them into different mutations.
   (def- (json->op v) ((row v) (next i64)) -> (res/Result OutboxOp dbt/DbErr)
@@ -293,13 +277,11 @@
              (target (at rv 3)) (user (at rv 4)) (value (at rv 5))
              (body (at rv 6)) (synced (at rv 7)))
         (if (and (fixnump seq) (fixnump target) (fixnump user) (fixnump value)
-                 (stringp oid) (stringp kind) (stringp body) (json/json-bool-p synced))
-          (let ((seq-i (erase seq)))
-            (if (and (> seq-i 0) (< seq-i next))
-              (res/Ok (make-outboxop seq-i (erase oid) (erase kind) (erase target)
-                                     (erase user) (erase value) (erase body)
-                                     (json/json-true-p synced)))
-              (res/Err (dbt/DbErrConstraint "offline_sync: invalid outbox fields"))))
+                 (stringp oid) (stringp kind) (stringp body) (json/json-bool-p synced)
+                 (> (erase seq) 0) (< (erase seq) next))
+          (res/Ok (make-outboxop (erase seq) (erase oid) (erase kind) (erase target)
+                                 (erase user) (erase value) (erase body)
+                                 (json/json-true-p synced)))
           (res/Err (dbt/DbErrConstraint "offline_sync: invalid outbox fields"))))
       (res/Err (dbt/DbErrConstraint "offline_sync: malformed outbox row"))))
 
@@ -319,14 +301,12 @@
 
   ;; Return the staged cursor and outbox only if the whole snapshot is valid.
   (def- (hydrate-v1 v) ((tx st/DbTxn) (obj (map str v))) -> (res/Result st/DbTxn dbt/DbErr)
-    (if (not (has obj "outbox"))
-      (res/Err (dbt/DbErrConstraint "offline_sync: outbox must be array"))
-      (let ((rows (get obj "outbox")))
-        (if (not (vecp rows))
-          (res/Err (dbt/DbErrConstraint "offline_sync: outbox must be array"))
-          (let-result ((cur (json->cursor obj)))
-            (let-result ((t1 (hydrate-ops-loop tx (erase rows) 0 (offlinecursor-next-client-seq cur) (map) (map))))
-              (offline-put-cursor t1 cur)))))))
+    (let ((rows (get obj "outbox")))
+      (if (not (vecp rows))
+        (res/Err (dbt/DbErrConstraint "offline_sync: outbox must be array"))
+        (let-result ((cur (json->cursor obj)))
+          (let-result ((t1 (hydrate-ops-loop tx (erase rows) 0 (offlinecursor-next-client-seq cur) (map) (map))))
+            (offline-put-cursor t1 cur))))))
 
   ;; Restore a v1 snapshot into freshly initialized local tables or return a typed error.
   (def offline-hydrate-json ((tx st/DbTxn) (raw str)) -> (res/Result st/DbTxn dbt/DbErr)
@@ -336,10 +316,8 @@
              (ok (car pr))
              (obj (cdr pr)))
         (if (and ok (mapp obj))
-          (if (not (has (erase obj) "v"))
-            (res/Err (dbt/DbErrConstraint "offline_sync: unsupported version"))
-            (let ((version (get (erase obj) "v")))
-              (if (and (fixnump version) (= (erase version) 1))
-                (hydrate-v1 tx (erase obj))
-                (res/Err (dbt/DbErrConstraint "offline_sync: unsupported version")))))
+          (let ((version (get (erase obj) "v")))
+            (if (and (fixnump version) (= (erase version) 1))
+              (hydrate-v1 tx (erase obj))
+              (res/Err (dbt/DbErrConstraint "offline_sync: unsupported version"))))
           (res/Err (dbt/DbErrConstraint "offline_sync: invalid JSON")))))))

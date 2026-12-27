@@ -133,6 +133,11 @@ fileprivate final class " app-name "NavAnimTracker: @unchecked Sendable {\n  var
         .frame(maxWidth: .infinity, maxHeight: .infinity)\n        .background(Color.white)\n        .contentShape(Rectangle())
         .environment(\\.amRouteActive_" app-name ", scActive)\n        .allowsHitTesting(scActive)\n        .accessibilityHidden(!scActive)\n        .transition(tr)\n      }\n    }
     .animation(navAnim, value: bgScreens.map(\\.screenId))\n  }\n"))
+  ;; Viewport observers closing the root container.
+  (def- sw-geo-observers () -> str
+    "        .onChange(of: geo.size) { _, ns in reportGeo(ns, geo.safeAreaInsets) }\n        .onChange(of: geo.safeAreaInsets) { _, ins in reportGeo(geo.size, ins) }
+        .onChange(of: displayScale) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
+        .onChange(of: sysLayoutDir) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }\n    }\n")
   ;; Emit SwiftUI RootView modal/sheet/alert body tailored to reachable presentation kinds in mf.
   (def- swift-ui-views-pres-body ((app-name str) (mf nf/MirFeatures)) -> str
     (let ((has-sheet (nf/mf-has-pres-kind? mf 2)) (has-alert (nf/mf-has-pres-kind? mf 3)))
@@ -171,9 +176,7 @@ fileprivate final class " app-name "NavAnimTracker: @unchecked Sendable {\n  var
             _modalPresent.wrappedValue = false\n            Task { @MainActor in\n              let cur = store.snapshot.screens.last
               _modalPresent.wrappedValue = (cur?.presKind == 2)\n            }\n          } else { _modalPresent.wrappedValue = true }\n        }\n")
              "        .onAppear { reportGeo(geo.size, geo.safeAreaInsets) }\n")
-           "        .onChange(of: geo.size) { _, ns in reportGeo(ns, geo.safeAreaInsets) }\n        .onChange(of: geo.safeAreaInsets) { _, ins in reportGeo(geo.size, ins) }
-        .onChange(of: displayScale) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
-        .onChange(of: sysLayoutDir) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }\n    }\n")))
+           (sw-geo-observers))))
   ;; Emit declarative SwiftUI RootView shell tailored to reachable presentations and slots.
   (def- swift-ui-views ((app-name str) (mf nf/MirFeatures)) -> str
     (let ((has-pres (nf/mirfeatures-has-present mf)) (has-img (nf/mf-has-vnode? mf 7)))
@@ -181,8 +184,8 @@ fileprivate final class " app-name "NavAnimTracker: @unchecked Sendable {\n  var
 public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {\n  @Environment(\\.displayScale) private var displayScale\n  @Environment(\\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\\.layoutDirection) private var sysLayoutDir\n"
            (if has-pres
-             (cat "  private var _modalPresent = SwiftUI.State<Swift.Bool>(initialValue: false)\n"
-                  "  private var _navTracker = SwiftUI.State<" app-name "NavAnimTracker>(initialValue: " app-name "NavAnimTracker())\n")
+             (cat "  private var _modalPresent = SwiftUI.State<Swift.Bool>(initialValue: false)
+  private var _navTracker = SwiftUI.State<" app-name "NavAnimTracker>(initialValue: " app-name "NavAnimTracker())\n")
              "")
            "  public let store: " app-name "Store
   public let nativeSlot: Slot\n"
@@ -205,10 +208,7 @@ public struct " app-name "RootView<Slot: " app-name "NativeViewSlot>: View {\n  
            (if has-pres (swift-ui-views-pres-body app-name mf)
              (cat "    GeometryReader { geo in\n      Group {\n        if let root = snap.mainRoot {
           renderNode(root, rowInstanceId: nil, rowBindInc: nil, tightW: true, tightH: true)\n            .environment(\\.amRouteActive_" app-name ", true)\n        }\n      }\n      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)\n        #if canImport(UIKit)\n        .background(" app-name "HostWindowAnchor(onWindow: { store.bindHostWindow($0) }, onKeyboard: { store.updateKeyboardBottom($0) }))\n        #endif
-        .onAppear { reportGeo(geo.size, geo.safeAreaInsets) }\n        .onChange(of: geo.size) { _, ns in reportGeo(ns, geo.safeAreaInsets) }
-        .onChange(of: geo.safeAreaInsets) { _, ins in reportGeo(geo.size, ins) }
-        .onChange(of: displayScale) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }
-        .onChange(of: sysLayoutDir) { _, _ in reportGeo(geo.size, geo.safeAreaInsets) }\n    }\n"))
+        .onAppear { reportGeo(geo.size, geo.safeAreaInsets) }\n" (sw-geo-observers)))
            "  }\n")))
   ;; Emit SwiftUI RootView static color, property, and handler lookup helpers.
   (def- swift-ui-views-helpers ((app-name str)) -> str
@@ -411,10 +411,10 @@ extension " app-name "RootView {
              "    let op = Swift.Double(Self.i32Prop(vn, 8)) / 255.0\n    let scQ8 = Self.i32Prop(vn, 23); let txQ4 = Self.i32Prop(vn, 24); let tyQ4 = Self.i32Prop(vn, 25); let rotQ4 = Self.i32Prop(vn, 26)\n    let styled = bgStyled.scaleEffect(CGFloat(scQ8 > 0 ? scQ8 : 256) / 256.0).rotationEffect(.degrees(Swift.Double(rotQ4) / 16.0)).offset(x: CGFloat(txQ4) / 16.0, y: CGFloat(tyQ4) / 16.0).opacity(op)\n"
              "    let styled = bgStyled\n")
            (if has-gest
-             (cat "    let ve = store.snapshot.viewEpoch; let me = store.snapshot.mountEpoch; let ce = store.snapshot.codeEpoch\n"
-                  "    let binc = rowInstanceId.flatMap { store.rowBindingIncarnation(rowInstanceId: $0, wireId: wireId) }\n"
-                  "      ?? store.baseBindingIncarnation(wireId: wireId) ?? rowBindInc\n"
-                  "    let gestured = applyGestures(styled, vn: vn, wireId: wireId, ve: ve, me: me, ce: ce, rowInstanceId: rowInstanceId, binc: binc)\n")
+             (cat "    let ve = store.snapshot.viewEpoch; let me = store.snapshot.mountEpoch; let ce = store.snapshot.codeEpoch
+    let binc = rowInstanceId.flatMap { store.rowBindingIncarnation(rowInstanceId: $0, wireId: wireId) }
+      ?? store.baseBindingIncarnation(wireId: wireId) ?? rowBindInc
+    let gestured = applyGestures(styled, vn: vn, wireId: wireId, ve: ve, me: me, ce: ce, rowInstanceId: rowInstanceId, binc: binc)\n")
              "    let gestured = styled\n")
            (if has-a11y "    applyAccessibility(gestured, vn: vn)\n" "    gestured\n")
            (if has-lay
@@ -457,40 +457,43 @@ extension " app-name "RootView {
     let minIHQ4: Swift.Int64 = vn.style.minHQ4 > 0 ? Swift.max(0, Swift.Int64(vn.style.minHQ4) - Swift.Int64(vn.style.padTopQ4) - Swift.Int64(vn.style.padBottomQ4)) : 0
     let padRQ4: Swift.Int64 = Swift.Int64(vn.style.padRightQ4)\n    switch vn.kind {\n"
                   (if has-ovr
-                    (cat "    case 0, 3:\n      " app-name "OverlayLayout(alignItems: vn.style.alignItems, tightW: tightW, tightH: tightH, rtl: rtl, sysRtl: sysRtl, minWQ4: minIWQ4, minHQ4: minIHQ4, padRightQ4: padRQ4) {\n"
-                         "        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inOverlayParent: true, parentAlign: vn.style.alignItems, tightW: tightW, tightH: tightH)\n      }\n")
+                    (cat "    case 0, 3:\n      " app-name "OverlayLayout(alignItems: vn.style.alignItems, tightW: tightW, tightH: tightH, rtl: rtl, sysRtl: sysRtl, minWQ4: minIWQ4, minHQ4: minIHQ4, padRightQ4: padRQ4) {
+        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inOverlayParent: true, parentAlign: vn.style.alignItems, tightW: tightW, tightH: tightH)
+      }\n")
                     "")
                   (if has-v
                     (cat "    case 1:\n"
                          (if has-flow
-                           (cat "      let wmV = vn.style.layoutFlags & 3\n      let acV = (vn.style.layoutFlags >> 2) & 7\n"
-                                "      if (wmV == 1 || wmV == 2) && vn.style.hQ4 >= 0 {\n"
-                                "        " app-name "FlowLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
-                                "          alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: acV,\n"
-                                "          reverseLines: wmV == 2, tightMain: tightH, tightCross: tightW, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {\n"
-                                "          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)\n        }\n      } else {\n"
-                                "        " app-name "FlexLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
-                                "          alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightH, tightCross: tightW, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {\n"
-                                "          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)\n        }\n      }\n")
-                           (cat "      " app-name "FlexLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
-                                "        alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightH, tightCross: tightW, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {\n"
-                                "        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)\n      }\n")))
+                           (cat "      let wmV = vn.style.layoutFlags & 3\n      let acV = (vn.style.layoutFlags >> 2) & 7
+      if (wmV == 1 || wmV == 2) && vn.style.hQ4 >= 0 {\n        " app-name "FlowLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),
+          alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: acV,
+          reverseLines: wmV == 2, tightMain: tightH, tightCross: tightW, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {
+          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)
+        }\n      } else {\n        " app-name "FlexLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),
+          alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightH, tightCross: tightW, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {
+          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)
+        }\n      }\n")
+                           (cat "      " app-name "FlexLayout(axisIsVertical: true, gapQ4: Swift.Int64(vn.style.gapQ4),
+        alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightH, tightCross: tightW, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIHQ4, minCrossQ4: minIWQ4, padRightQ4: padRQ4) {
+        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: true, parentAlign: vn.style.alignItems)
+      }\n")))
                     "")
                   (if has-h
                     (cat "    case 2:\n"
                          (if has-flow
-                           (cat "      let wmH = vn.style.layoutFlags & 3\n      let acH = (vn.style.layoutFlags >> 2) & 7\n"
-                                "      if wmH == 1 || wmH == 2 {\n"
-                                "        " app-name "FlowLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
-                                "          alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: acH,\n"
-                                "          reverseLines: wmH == 2, tightMain: tightW, tightCross: tightH, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {\n"
-                                "          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)\n        }\n      } else {\n"
-                                "        " app-name "FlexLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
-                                "          alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightW, tightCross: tightH, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {\n"
-                                "          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)\n        }\n      }\n")
-                           (cat "      " app-name "FlexLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),\n"
-                                "        alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightW, tightCross: tightH, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {\n"
-                                "        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)\n      }\n")))
+                           (cat "      let wmH = vn.style.layoutFlags & 3\n      let acH = (vn.style.layoutFlags >> 2) & 7
+      if wmH == 1 || wmH == 2 {\n        " app-name "FlowLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),
+          alignItems: vn.style.alignItems, justify: vn.style.justify, alignContent: acH,
+          reverseLines: wmH == 2, tightMain: tightW, tightCross: tightH, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {
+          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)
+        }\n      } else {\n        " app-name "FlexLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),
+          alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightW, tightCross: tightH, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {
+          renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)
+        }\n      }\n")
+                           (cat "      " app-name "FlexLayout(axisIsVertical: false, gapQ4: Swift.Int64(vn.style.gapQ4),
+        alignItems: vn.style.alignItems, justify: vn.style.justify, tightMain: tightW, tightCross: tightH, isScrollContent: false, rtl: rtl, sysRtl: sysRtl, minMainQ4: minIWQ4, minCrossQ4: minIHQ4, padRightQ4: padRQ4) {
+        renderChildren(vn, wireKids, rowInstanceId, rowBindInc, inFlexParent: true, parentVert: false, parentAlign: vn.style.alignItems)
+      }\n")))
                     "")
                   "    default: EmptyView()\n    }\n  }\n")
              "")
@@ -508,13 +511,12 @@ extension " app-name "RootView {
              "    let binc = rowInstanceId.flatMap { store.rowBindingIncarnation(rowInstanceId: $0, wireId: wireId) }\n      ?? store.baseBindingIncarnation(wireId: wireId) ?? rowBindInc\n"
              "")
            (if (and has-slide has-cont)
-             (cat "    let navTrans = Self.i32Prop(vn, 21)\n"
-                  "    if allowPaneSlide && vn.kind <= 3 && (navTrans == 1 || navTrans == 2) && vn.children.count == 1,\n"
-                  "       case .vnodeVal(let onlyKid) = vn.children[0] {\n"
-                  "      " app-name "SlidePaneHost(trans: navTrans, durMs: Self.i32Prop(vn, 27), curve: Self.optI32Prop(vn, 28) ?? 1,\n"
-                  "        rtl: rtl, paneKey: onlyKid.key) {\n"
-                  "        renderContainerKind(vn: vn, wireKids: wireKids, rowInstanceId: rowInstanceId, rowBindInc: rowBindInc,\n"
-                  "                            tightW: tightW, tightH: tightH, rtl: rtl)\n      }\n    } else {\n")
+             (cat "    let navTrans = Self.i32Prop(vn, 21)
+    if allowPaneSlide && vn.kind <= 3 && (navTrans == 1 || navTrans == 2) && vn.children.count == 1,
+       case .vnodeVal(let onlyKid) = vn.children[0] {\n      " app-name "SlidePaneHost(trans: navTrans, durMs: Self.i32Prop(vn, 27), curve: Self.optI32Prop(vn, 28) ?? 1,
+        rtl: rtl, paneKey: onlyKid.key) {
+        renderContainerKind(vn: vn, wireKids: wireKids, rowInstanceId: rowInstanceId, rowBindInc: rowBindInc,
+                            tightW: tightW, tightH: tightH, rtl: rtl)\n      }\n    } else {\n")
              "")
            "    switch vn.kind {\n"
            (if has-cont
@@ -635,6 +637,17 @@ fileprivate struct " app-name "OverlayLayout: SwiftUI.Layout {\n  let alignItems
       let yQ4: Swift.Int64 = al == 1 ? Swift.max(0, (outH - hs[i]) / 2) : (al == 2 ? Swift.max(0, outH - hs[i]) : 0)
       subviews[i].place(at: CGPoint(x: bounds.minX + xPt, y: bounds.minY + CGFloat(yQ4) / 16.0),
                         anchor: .topLeading, proposal: ProposedViewSize(width: CGFloat(ws[i]) / 16.0, height: CGFloat(hs[i]) / 16.0))\n    }\n  }\n}\n"))
+  ;; Main-axis Q4 bounds of child style st.
+  (def- sw-main-bounds () -> str
+    "      let mnQ = st == nil ? 0 : (axisIsVertical ? st!.minHQ4 : st!.minWQ4)
+      let mxQ = st == nil ? 536870911 : (axisIsVertical ? st!.maxHQ4 : st!.maxWQ4)\n      minL[i] = mnQ > 0 ? Swift.Int64(mnQ) : 0
+      maxL[i] = mxQ < 536870911 ? Swift.max(minL[i], Swift.Int64(mxQ)) : Swift.Int64(536870911)\n      let fq = st == nil ? -1 : (axisIsVertical ? st!.hQ4 : st!.wQ4)
+")
+  ;; Per-child flex solver inputs.
+  (def- sw-line-arrays () -> str
+    "    var minL = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var maxL = Swift.Array(repeating: Swift.Int64(536870911), count: n)
+    var grow = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var shrink = Swift.Array(repeating: Swift.Int64(1), count: n)
+")
   ;; Emit SwiftUI C-matched FlexLayout part 1 (honoring kind==9, flexBasis, flexGrow, flexShrink, min/max, justify, align).
   (def- swift-ui-flex-layout-a ((app-name str)) -> str
     (cat "
@@ -662,14 +675,9 @@ fileprivate struct " app-name "FlexLayout: SwiftUI.Layout {\n  let axisIsVertica
         let cl = Swift.min(mxC, Swift.max(mnC, w))\n        vertNatW[i] = cl\n        let cap = pcQ4 != nil ? Swift.min(cl, pcQ4!) : cl
         if cap > lc { lc = cap }\n      }\n      effVertCrossQ4 = (tightCross && pcQ4 != nil) ? pcQ4! : Swift.max(lc, minCrossEff)\n    }
     var base = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var nat = Swift.Array(repeating: Swift.Int64(0), count: n)
-    var minL = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var maxL = Swift.Array(repeating: Swift.Int64(536870911), count: n)
-    var grow = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var shrink = Swift.Array(repeating: Swift.Int64(1), count: n)
-    var natSum: Swift.Int64 = totalGapQ4\n    for i in 0..<n {\n      let meta = metas[i]; let st = meta?.style; let kind = meta?.kind ?? 0
+" (sw-line-arrays) "    var natSum: Swift.Int64 = totalGapQ4\n    for i in 0..<n {\n      let meta = metas[i]; let st = meta?.style; let kind = meta?.kind ?? 0
       grow[i] = isScrollContent ? 0 : Swift.max(0, Swift.Int64(st?.flexGrow ?? 0))
-      shrink[i] = isScrollContent ? 0 : Swift.max(0, Swift.Int64(st?.flexShrink ?? 1))\n      let mnQ = st == nil ? 0 : (axisIsVertical ? st!.minHQ4 : st!.minWQ4)
-      let mxQ = st == nil ? 536870911 : (axisIsVertical ? st!.maxHQ4 : st!.maxWQ4)\n      minL[i] = mnQ > 0 ? Swift.Int64(mnQ) : 0
-      maxL[i] = mxQ < 536870911 ? Swift.max(minL[i], Swift.Int64(mxQ)) : Swift.Int64(536870911)\n      let fq = st == nil ? -1 : (axisIsVertical ? st!.hQ4 : st!.wQ4)
-      func probeNat() -> Swift.Int64 {\n        if fq >= 0 { return Swift.Int64(fq) }\n        if kind == 9 { return 0 }\n        if axisIsVertical {
+      shrink[i] = isScrollContent ? 0 : Swift.max(0, Swift.Int64(st?.flexShrink ?? 1))\n" (sw-main-bounds) "      func probeNat() -> Swift.Int64 {\n        if fq >= 0 { return Swift.Int64(fq) }\n        if kind == 9 { return 0 }\n        if axisIsVertical {
           let cw = crossSizeQ4(st, vertNatW[i], effVertCrossQ4)
           return Self.toQ4(subviews[i].sizeThatFits(ProposedViewSize(width: CGFloat(cw) / 16.0, height: nil)).height)\n        }\n        let hHint: CGFloat?
         if let st = st, st.hQ4 >= 0 {\n          let mnH = Swift.max(0, st.minHQ4)\n          let mxH = st.maxHQ4 < 536870911 ? Swift.max(mnH, st.maxHQ4) : 536870911
@@ -678,6 +686,11 @@ fileprivate struct " app-name "FlexLayout: SwiftUI.Layout {\n  let axisIsVertica
       if !isScrollContent, let st = st, st.flexBasisQ4 >= 0 {\n        base[i] = Swift.Int64(st.flexBasisQ4)
         nat[i] = (!tightMain || pmQ4 == nil) ? probeNat() : base[i]\n      } else {\n        let nv = probeNat()\n        nat[i] = nv; base[i] = nv\n      }
       natSum += Swift.min(maxL[i], Swift.max(minL[i], nat[i]))\n    }\n"))
+  ;; Outer size result and the placeSubviews header shared by the flex and flow layouts.
+  (def- sw-size-and-place () -> str
+    "    return axisIsVertical ? CGSize(width: CGFloat(outC) / 16.0, height: CGFloat(outM) / 16.0)
+                          : CGSize(width: CGFloat(outM) / 16.0, height: CGFloat(outC) / 16.0)\n  }\n
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {\n")
   ;; Emit SwiftUI FlexLayout size resolution and subview placement.
   (def- swift-ui-flex-layout-b ((app-name str)) -> str
     (cat "    let mainSizes: [Swift.Int64]\n    if let pm = pmQ4 {\n      let allocMain = tightMain ? pm : Swift.min(pm, Swift.max(natSum, minMainEff))\n      mainSizes = " app-name "Runtime.flexResolve(n, allocMain, totalGapQ4, base, minL, maxL, grow, shrink)\n    } else {
@@ -694,9 +707,7 @@ fileprivate struct " app-name "FlexLayout: SwiftUI.Layout {\n  let axisIsVertica
       for i in 0..<n { crossSizes[i] = crossSizeQ4(metas[i]?.style, natH[i], effH) }\n      outCrossQ4 = effH\n    }
     let contentMain = mainSizes.reduce(0, +) + totalGapQ4\n    let outMainQ4 = (tightMain && pmQ4 != nil) ? pmQ4! : Swift.max(contentMain, minMainEff)
     return (mainSizes, crossSizes, outMainQ4, outCrossQ4)\n  }\n\n  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    let (_, _, outM, outC) = solve(proposal, subviews)\n    return axisIsVertical ? CGSize(width: CGFloat(outC) / 16.0, height: CGFloat(outM) / 16.0)
-                          : CGSize(width: CGFloat(outM) / 16.0, height: CGFloat(outC) / 16.0)\n  }\n
-  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {\n    let n = subviews.count\n    if n == 0 { return }
+    let (_, _, outM, outC) = solve(proposal, subviews)\n" (sw-size-and-place) "    let n = subviews.count\n    if n == 0 { return }
     let effW: CGFloat? = (proposal.width != nil && proposal.width!.isFinite) ? bounds.width : nil
     let effH: CGFloat? = (proposal.height != nil && proposal.height!.isFinite) ? bounds.height : nil\n    let effProp = ProposedViewSize(width: effW, height: effH)
     let (mainSizes, crossSizes, sOutM, sOutC) = solve(effProp, subviews)\n    let bM = Self.toQ4(axisIsVertical ? bounds.height : bounds.width)
@@ -715,6 +726,12 @@ fileprivate struct " app-name "FlexLayout: SwiftUI.Layout {\n  let axisIsVertica
       let physX = rtl ? Swift.max(-CGFloat(padRightQ4) / 16.0, outWPt - rawX - wPt) : rawX\n      let fx = sysRtl ? (bounds.width - physX - wPt) : physX
       subviews[i].place(at: CGPoint(x: bounds.minX + fx, y: bounds.minY + rawY), anchor: .topLeading, proposal: ProposedViewSize(width: wPt, height: hPt))
       mainPos += Swift.Double(mainSizes[i] + gapQ4) + stepExtra\n    }\n  }\n}\n"))
+  ;; Cross-axis Q4 bounds of child style st.
+  (def- sw-cross-bounds () -> str
+    "        let mnC = st == nil ? 0 : Swift.Int64(axisIsVertical ? st!.minWQ4 : st!.minHQ4)
+        let rMx = st == nil ? 536870911 : (axisIsVertical ? st!.maxWQ4 : st!.maxHQ4)
+        let mxC = rMx < 536870911 ? Swift.max(mnC, Swift.Int64(rMx)) : Swift.Int64(536870911)\n        let fc = st == nil ? -1 : (axisIsVertical ? st!.wQ4 : st!.hQ4)
+")
   ;; Emit SwiftUI FlowLayout part 1 (Q4 greedy wrap + per-line flexResolve).
   (def- swift-ui-flow-layout-a ((app-name str)) -> str
     (cat "
@@ -723,14 +740,9 @@ fileprivate struct " app-name "FlowLayout: SwiftUI.Layout {\n  let axisIsVertica
   var rtl: Swift.Bool = false\n  var sysRtl: Swift.Bool = false\n  var minMainQ4: Swift.Int64 = 0\n  var minCrossQ4: Swift.Int64 = 0
   var padRightQ4: Swift.Int64 = 0\n\n" (eu/swift-to-q4 t) "\n  private func solveFlow(_ subviews: Subviews, _ limQ4: Swift.Int64?) -> ([[Swift.Int]], [Swift.Int64], [Swift.Int64], [Swift.Int64], Swift.Int64?) {
     let n = subviews.count; if n == 0 { return ([], [], [], [], nil) }\n    var base = Swift.Array(repeating: Swift.Int64(0), count: n)
-    var minL = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var maxL = Swift.Array(repeating: Swift.Int64(536870911), count: n)
-    var grow = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var shrink = Swift.Array(repeating: Swift.Int64(1), count: n)
-    var bw = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var natM = Swift.Array(repeating: Swift.Int64(0), count: n)
+" (sw-line-arrays) "    var bw = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var natM = Swift.Array(repeating: Swift.Int64(0), count: n)
     var natSumQ4: Swift.Int64 = n > 1 ? gapQ4 * Swift.Int64(n - 1) : 0\n    for i in 0..<n {\n      let meta = subviews[i][" app-name "FlexItemKey.self]; let st = meta?.style\n      grow[i] = Swift.max(0, Swift.Int64(st?.flexGrow ?? 0))
-      shrink[i] = Swift.max(0, Swift.Int64(st?.flexShrink ?? 1))\n      let mnQ = st == nil ? 0 : (axisIsVertical ? st!.minHQ4 : st!.minWQ4)
-      let mxQ = st == nil ? 536870911 : (axisIsVertical ? st!.maxHQ4 : st!.maxWQ4)\n      minL[i] = mnQ > 0 ? Swift.Int64(mnQ) : 0
-      maxL[i] = mxQ < 536870911 ? Swift.max(minL[i], Swift.Int64(mxQ)) : Swift.Int64(536870911)\n      let fq = st == nil ? -1 : (axisIsVertical ? st!.hQ4 : st!.wQ4)
-      let natQ4: Swift.Int64\n      if fq >= 0 { natQ4 = Swift.Int64(fq) }\n      else if meta?.kind == 9 { natQ4 = 0 }\n      else {
+      shrink[i] = Swift.max(0, Swift.Int64(st?.flexShrink ?? 1))\n" (sw-main-bounds) "      let natQ4: Swift.Int64\n      if fq >= 0 { natQ4 = Swift.Int64(fq) }\n      else if meta?.kind == 9 { natQ4 = 0 }\n      else {
         let sz = subviews[i].sizeThatFits(.unspecified)\n        natQ4 = Self.toQ4(axisIsVertical ? sz.height : sz.width)\n      }
       base[i] = (st != nil && st!.flexBasisQ4 >= 0) ? Swift.Int64(st!.flexBasisQ4) : natQ4\n      bw[i] = Swift.min(maxL[i], Swift.max(minL[i], base[i]))
       let nm = Swift.min(maxL[i], Swift.max(minL[i], natQ4))\n      natM[i] = nm; natSumQ4 += nm\n    }
@@ -742,10 +754,7 @@ fileprivate struct " app-name "FlowLayout: SwiftUI.Layout {\n  let axisIsVertica
       } else { for k in 0..<ln { resM[s + k] = natM[s + k] } }\n    }\n    for i in 0..<n {\n      if i > start, let lim = effLimQ4, curQ4 + gapQ4 + bw[i] > lim {
         flush(start, i); start = i; curQ4 = bw[i]\n      } else {\n        curQ4 = i == start ? bw[i] : curQ4 + gapQ4 + bw[i]\n      }\n    }\n    flush(start, n)
     var natC = Swift.Array(repeating: Swift.Int64(0), count: n)\n    var lineC = Swift.Array(repeating: Swift.Int64(0), count: lines.count)
-    for li in 0..<lines.count {\n      var lc: Swift.Int64 = 0\n      for i in lines[li] {\n        let meta = subviews[i][" app-name "FlexItemKey.self]; let st = meta?.style\n        let mnC = st == nil ? 0 : Swift.Int64(axisIsVertical ? st!.minWQ4 : st!.minHQ4)
-        let rMx = st == nil ? 536870911 : (axisIsVertical ? st!.maxWQ4 : st!.maxHQ4)
-        let mxC = rMx < 536870911 ? Swift.max(mnC, Swift.Int64(rMx)) : Swift.Int64(536870911)\n        let fc = st == nil ? -1 : (axisIsVertical ? st!.wQ4 : st!.hQ4)
-        let rawC: Swift.Int64 = fc >= 0 ? Swift.Int64(fc) : (meta?.kind == 9 ? 0 : {\n          let mPt = CGFloat(resM[i]) / 16.0
+    for li in 0..<lines.count {\n      var lc: Swift.Int64 = 0\n      for i in lines[li] {\n        let meta = subviews[i][" app-name "FlexItemKey.self]; let st = meta?.style\n" (sw-cross-bounds) "        let rawC: Swift.Int64 = fc >= 0 ? Swift.Int64(fc) : (meta?.kind == 9 ? 0 : {\n          let mPt = CGFloat(resM[i]) / 16.0
           let prop = axisIsVertical ? ProposedViewSize(width: nil, height: mPt) : ProposedViewSize(width: mPt, height: nil)
           let sz = subviews[i].sizeThatFits(prop)\n          return Self.toQ4(axisIsVertical ? sz.width : sz.height)\n        }())
         let cl = Swift.min(mxC, Swift.max(mnC, rawC))\n        natC[i] = cl; if cl > lc { lc = cl }\n      }\n      lineC[li] = lc\n    }
@@ -761,10 +770,7 @@ fileprivate struct " app-name "FlowLayout: SwiftUI.Layout {\n  let axisIsVertica
     let minCrossEff = crossQ4 != nil ? Swift.min(minCrossQ4, crossQ4!) : minCrossQ4
     let outM = (tightMain && limQ4 != nil) ? limQ4! : (effLimQ4 != nil ? Swift.max(maxM, effLimQ4!) : Swift.max(maxM, minMainEff))
     let outC = (tightCross && crossQ4 != nil) ? crossQ4! : Swift.max(sumC, minCrossEff)
-    return axisIsVertical ? CGSize(width: CGFloat(outC) / 16.0, height: CGFloat(outM) / 16.0)
-                          : CGSize(width: CGFloat(outM) / 16.0, height: CGFloat(outC) / 16.0)\n  }\n
-  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    let limQ4 = Self.toQ4(axisIsVertical ? bounds.height : bounds.width)\n    let crossAvail = Self.toQ4(axisIsVertical ? bounds.width : bounds.height)
+" (sw-size-and-place) "    let limQ4 = Self.toQ4(axisIsVertical ? bounds.height : bounds.width)\n    let crossAvail = Self.toQ4(axisIsVertical ? bounds.width : bounds.height)
     let propLim = axisIsVertical ? proposal.height : proposal.width\n    let solveLimQ4: Swift.Int64? = (propLim != nil && propLim!.isFinite) ? limQ4 : nil
     let (lines, resM, natC, lineC, _) = solveFlow(subviews, solveLimQ4)\n    let nl = lines.count; if nl == 0 { return }
     var lsz = lineC; var lpos = Swift.Array(repeating: Swift.Int64(0), count: nl)\n    let usedC = lineC.reduce(0, +) + gapQ4 * Swift.Int64(nl - 1)
@@ -781,10 +787,7 @@ fileprivate struct " app-name "FlowLayout: SwiftUI.Layout {\n  let axisIsVertica
       case 4: mp = Swift.Double(exM) / Swift.Double(2 * ln); stepM = Swift.Double(exM) / Swift.Double(ln)
       case 5: mp = Swift.Double(exM) / Swift.Double(ln + 1); stepM = Swift.Double(exM) / Swift.Double(ln + 1)\n      default: mp = 0; stepM = 0\n      }
       for i in idxs {\n        let st = subviews[i][" app-name "FlexItemKey.self]?.style\n        let al = (st != nil && st!.alignSelf != 255) ? st!.alignSelf : alignItems
-        let mnC = st == nil ? 0 : Swift.Int64(axisIsVertical ? st!.minWQ4 : st!.minHQ4)
-        let rMx = st == nil ? 536870911 : (axisIsVertical ? st!.maxWQ4 : st!.maxHQ4)
-        let mxC = rMx < 536870911 ? Swift.max(mnC, Swift.Int64(rMx)) : Swift.Int64(536870911)\n        let fc = st == nil ? -1 : (axisIsVertical ? st!.wQ4 : st!.hQ4)
-        let cSz = fc >= 0 ? Swift.min(mxC, Swift.max(mnC, Swift.Int64(fc))) : (al == 3 ? Swift.min(mxC, Swift.max(mnC, lsz[li])) : natC[i])
+" (sw-cross-bounds) "        let cSz = fc >= 0 ? Swift.min(mxC, Swift.max(mnC, Swift.Int64(fc))) : (al == 3 ? Swift.min(mxC, Swift.max(mnC, lsz[li])) : natC[i])
         let co: Swift.Int64 = al == 1 ? Swift.max(0, (lsz[li] - cSz) / 2) : (al == 2 ? Swift.max(0, lsz[li] - cSz) : 0)
         let cpPt = CGFloat(lpos[li] + co) / 16.0; let mpPt = CGFloat(Foundation.floor(mp + 0.5)) / 16.0
         let wPt = CGFloat(axisIsVertical ? cSz : resM[i]) / 16.0; let hPt = CGFloat(axisIsVertical ? resM[i] : cSz) / 16.0
