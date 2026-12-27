@@ -54,20 +54,20 @@ Alien's core design invariant is **zero external dependencies** across compilati
 
 Measured on AMD EPYC Genoa x86-64 (pinned core 91, 1 thread/core, 11 interleaved rounds, OpenSSL 3.5.9, Go 1.27.3 `GOFIPS140=off`, Alien `-O2`), with **16/16 SHA-256 bit-exact digest parity with OpenSSL 3.5.9** (15/16 Go with 1 SKIP for ChaCha20-Poly1305). See [`bench/crypto/results.json`](../bench/crypto/results.json), [`bench/crypto/tls_results.json`](../bench/crypto/tls_results.json), and [`bench/crypto/README.md`](../bench/crypto/README.md).
 
-Without the withdrawn comparisons, Alien is **faster than OpenSSL 3.5.9 on 13 of 14 workloads (`1.04x-3.50x`) and faster than Go 1.27.3 on 12 of 13 (`1.18x-3.97x`), with SHA-NI hardware-floor parity on `sha256_64k`** (`1,449` MB/s Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`):
+Without the withdrawn comparisons, Alien is **faster than OpenSSL 3.5.9 on 10 of 11 workloads (`1.04x-3.50x`) and faster than Go 1.27.3 on 10 of 11 (`1.18x-3.97x`), with SHA-NI hardware-floor parity on `sha256_64k`** (`1,449` MB/s Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`):
 
-- **Post-Quantum (5/5 faster than OpenSSL, 4/4 faster than Go):**
+- **Post-Quantum (3/3 faster than OpenSSL, 4/4 faster than Go):**
   - `mlkem768_encaps`: **73,392 ops/s** (`+-0.8%`) vs OpenSSL 29,296 (**2.51x**). The comparison with Go was withdrawn because the Go loop used a test-only entry point that loads the key for every call; a corrected measurement follows.
   - `mlkem768_decaps`: **47,822 ops/s** (`+-1.8%`) vs OpenSSL 19,397 (**2.47x**) vs Go 14,848 (**3.22x**)
-  - `mlkem768_keygen`: **39,628 ops/s** (`+-1.4%`) vs OpenSSL 20,013 (**1.98x**) vs Go 14,967 (**2.65x**)
+  - `mlkem768_keygen`: **39,628 ops/s** (`+-1.4%`) vs Go 14,967 (**2.65x**). The comparison with OpenSSL was withdrawn because the OpenSSL loop created a new context for every operation; a corrected measurement follows.
   - `mldsa65_verify`: **18,943 ops/s** (`+-1.3%`) vs OpenSSL 5,416 (**3.50x**) vs Go 4,769 (**3.97x**), for a key that is kept; when the key arrives as bytes the advantage is smaller
-  - `mldsa65_sign`: **1,907 ops/s** (`+-1.4%`) vs OpenSSL 1,006 (**1.90x**) vs Go 1,377 (**1.38x**)
-- **Elliptic-Curve Cryptography (3/3 faster than OpenSSL, 4/4 faster than Go):**
+  - `mldsa65_sign`: **1,907 ops/s** (`+-1.4%`) vs Go 1,377 (**1.38x**). The comparison with OpenSSL was withdrawn because the OpenSSL loop created a new context for every operation; a corrected measurement follows.
+- **Elliptic-Curve Cryptography (2/2 faster than OpenSSL, 2/2 faster than Go):**
   - `ed25519_sign`: **63,670 ops/s** (`+-0.9%`) vs OpenSSL 30,720 (**2.07x**) vs Go 46,307 (**1.37x**)
   - `ed25519_verify`: **23,168 ops/s** (`+-1.3%`) vs OpenSSL 11,478 (**2.02x**) vs Go 19,585 (**1.18x**)
   - `x25519`: The X25519 comparison was withdrawn because the OpenSSL and Go loops also loaded a new private key for every multiplication and computed its public key; a corrected measurement follows.
-  - `p256_sign`: **54,920 ops/s** (`+-2.4%`) vs Go 37,111 (**1.48x**). The comparison with OpenSSL was withdrawn because OpenSSL was forced into deterministic nonces and decoded each signature again; a corrected measurement follows.
-  - `p256_verify`: **19,779 ops/s** (`+-0.9%`) vs OpenSSL 17,050 (**1.16x**) vs Go 14,602 (**1.35x**)
+  - `p256_sign`: **54,920 ops/s** (`+-2.4%`). The comparison with OpenSSL was withdrawn because OpenSSL was forced into deterministic nonces and decoded each signature again, and the comparison with Go because the Go loop decoded each signature again; a corrected measurement follows.
+  - `p256_verify`: **19,779 ops/s** (`+-0.9%`). The comparison with OpenSSL was withdrawn because the Alien loop started from an already decoded signature, while OpenSSL decoded it in every call, and the comparison with Go because the Go loop encoded the signature again for every call; a corrected measurement follows.
 - **Hashes & AEAD (5/6 faster than OpenSSL, 4/5 faster than Go, plus SHA-NI hardware-floor parity on SHA-256; AEAD rows time 16 KiB seal + open pairs with pre-expanded keys and reused buffers):**
   - `aes128gcm_16k`: **8,503 MB/s** (`+-1.1%`) vs OpenSSL 7,476 (**1.14x**) vs Go 2,316 (**3.67x**)
   - `aes256gcm_16k`: **7,187 MB/s** (`+-1.1%`) vs OpenSSL 6,557 (**1.10x**) vs Go 2,129 (**3.38x**)
