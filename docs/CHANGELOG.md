@@ -148,6 +148,37 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   byte. The other 24 scripts reviewed with them stay, because their own code, a script they import from, or a
   recorded hash check still expects them in `bench/ml/`. The RecSys merge script writes the new paths into its
   reproduce commands, and a test checks that every `bench/ml/` file those commands name exists.
+
+- **Cryptography leaf audit:** The AArch64 AES-GCM leaves, the short-message x86-64 AES-GCM leaves and the x86-64
+  AES-256-GCM-SIV leaf may now branch on a tag verdict only in reviewed encodings, which the audit pins by SHA-256.
+  The post-quantum NTT and multiplication leaves got a named range-gate policy instead. When secret lanes reach
+  their builtins, `--ct-check` prints range notes for x86-64 only, and it doesn't check that the lanes stay within
+  those bounds. The C-ABI object test requires every AEAD leaf that each object must define by name, so a missing
+  leaf can't pass by omission. `--open-paths` walks each path of the x86-64 AES-256-GCM-SIV open leaf and checks
+  the tag decision, the writes and the wipe on a mismatch. Four x86-64 AEAD leaves remain unpinned, so this isn't
+  yet a check of every leaf.
+- **X25519 ladder:** All 255 ladder steps and the final swap now run in one leaf on x86-64 and on AArch64, where the
+  portable loop stays as the fallback and each result keeps the same bits. The tests start the ladder from states that
+  reach its rare second corrections, which random points practically never do, and they cover the inputs from `p` up
+  and the low-order points. The AArch64 leaf was run in an emulator and only compiled for Apple targets, so there's
+  no timing claim for it yet.
+- **SecretSlot ownership in TLS and Noise:** Each step of a handshake or a key update, and a Noise transport, now
+  takes the `SecretSlot`s it needs as a set or not at all, and short-lived slots are wiped however a call ends.
+  Whoever owns a TLS connection also wipes its keys and closes its socket when a call raises, and the split reader can ask its writer
+  to send the fatal alert that bad framing calls for. The new tests meet each entry point with every number of free
+  slots below its need, along with live connections whose handshake or key update finds the table full.
+- **Secret codecs:** TOTP secrets and recovery keys now share one Base32 module, and the checked PEM code gained
+  private-key entry points. The decoder works on the block in a bounded window, although that window can still read
+  up to 8 bytes past the END line or the size limit. Both codecs say plainly what they treat as public, such as a
+  text's length and its final verdict. For Base32, the static checks read compiler dumps of instrumented copies of
+  selected code, covering the codec and parts of the code that joins it to its callers, for x86-64 and AArch64 at
+  `-O1` and `-O2`. That still isn't a guarantee about timing.
+- **Mach-O disassembly in the C-ABI test:** The test prefers `llvm-objdump` for AArch64 Mach-O objects when it's
+  installed with AArch64 support. Without it, an AArch64-capable GNU objdump can still be picked, and the Mach-O
+  step then stops with an error asking for `llvm-objdump` instead of reading the object. When the tool runs, the
+  test indexes the disassembly once and walks the entry guards and fast paths only, following calls, conditional
+  branches, resolved hex targets and fall-through into inner labels. The slow blocks after a valid guard aren't
+  walked. Negative self-tests cover each term the audit forbids, so dropping any one term fails the test.
 - Touch browser exports now share verified Typed Alien-S turn, buffer, animation handle, and AOT metadata checks.
   The Wasm engines grew 1.5% to 1.8% gzipped, and a small full turn took about 3% longer.
 

@@ -490,7 +490,12 @@
 
 ;; Additional negative self-tests covering M1-M4 & L1-L2: fast fall-through into slow, `.long` undecoded word,
 ;; direct `_getenv` (both alone and after a nested `_getenv`), unresolved external symbol, resolved/unresolved hex
-;; targets, `tbz`/`tbnz`/`b.cond`/`bc.eq`, `b.ne` in fast body and callee, empty fast/callee/slow blocks, duplicate label.
+;; targets, `tbz`/`tbnz`/`b.cond`/`bc.eq`, `b.ne` in fast body and callee, empty fast/callee blocks, duplicate label.
+;; The last six each carry exactly one term of `a64-has-forbidden-tc` (`svc #0`, `x18`, `w18`, `w28`, `rt_lib_enter`,
+;; `rt_lib_attach_tc`). Together with the `x28`, `tpidr_el0`, `tpidrro_el0` and `pthread_getspecific` mutants around
+;; them, they make every forbidden term necessary for the rejection this test expects. For `_rt_lib_enter` and
+;; `_rt_lib_attach_tc`, only the term gives the "forbidden" message: without it, the audit still fails, but as
+;; "unresolved callee". The `_pthread_getspecific` mutant behaves the same way.
 (def- check-a64-disasm-negatives-extra ((g-ok str) (f-ok str)) -> str
   (let* ((bad-blk "l_bad:\n  90:\te0 03 1c aa\tmov\tx0, x28\n  94:\tc0 03 5f d6\tret\n")
          (r-ffall (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 94\tbl\tl_xa_ok\n   c:\t1f 20 03 d5\tnop\n" "")
@@ -534,7 +539,25 @@
                    (list "alien_sha256") t))
          (r-dupl (a64-disasm-ok (mk-mac-sample g-ok "   8:\t00 00 00 14\tb\tl_c1\n"
                                   "l_c1:\n  30:\te0 03 1c aa\tmov\tx0, x28\n  34:\tc0 03 5f d6\tret\nl_c1:\n  38:\tc0 03 5f d6\tret\n")
-                   (list "alien_sha256") t)))
+                   (list "alien_sha256") t))
+         (r-svc (a64-disasm-ok (mk-mac-sample g-ok "   8:\t0a 00 00 14\tb\tl_c1\n"
+                                 "l_c1:\n  30:\t01 00 00 d4\tsvc\t#0\n  34:\tc0 03 5f d6\tret\n")
+                  (list "alien_sha256") t))
+         (r-x18 (a64-disasm-ok (mk-mac-sample g-ok "   8:\t0a 00 00 14\tb\tl_c1\n"
+                                 "l_c1:\n  30:\te0 03 12 aa\tmov\tx0, x18\n  34:\tc0 03 5f d6\tret\n")
+                  (list "alien_sha256") t))
+         (r-w18 (a64-disasm-ok (mk-mac-sample g-ok "   8:\t0a 00 00 14\tb\tl_c1\n"
+                                 "l_c1:\n  30:\te0 03 12 2a\tmov\tw0, w18\n  34:\tc0 03 5f d6\tret\n")
+                  (list "alien_sha256") t))
+         (r-w28 (a64-disasm-ok (mk-mac-sample g-ok "   8:\t0a 00 00 14\tb\tl_c1\n"
+                                 "l_c1:\n  30:\te0 03 1c 2a\tmov\tw0, w28\n  34:\tc0 03 5f d6\tret\n")
+                  (list "alien_sha256") t))
+         (r-enter (a64-disasm-ok (mk-mac-sample g-ok "   8:\t0a 00 00 14\tb\tl_c1\n"
+                                   "l_c1:\n  30:\t00 00 00 94\tbl\t_rt_lib_enter\n  34:\tc0 03 5f d6\tret\n")
+                    (list "alien_sha256") t))
+         (r-attach (a64-disasm-ok (mk-mac-sample g-ok "   8:\t0a 00 00 14\tb\tl_c1\n"
+                                    "l_c1:\n  30:\t00 00 00 94\tbl\t_rt_lib_attach_tc\n  34:\tc0 03 5f d6\tret\n")
+                     (list "alien_sha256") t)))
     (if (and (has-sub r-ffall "falls through") (has-sub r-dlong "undecoded")
              (has-sub r-dgenv "unresolved direct") (has-sub r-dgo "unresolved direct")
              (has-sub r-unext "unresolved callee") (has-sub r-hexbad "forbidden")
@@ -542,11 +565,14 @@
              (has-sub r-tbnz "forbidden") (has-sub r-bcond "forbidden") (has-sub r-bceq "forbidden")
              (has-sub r-fbne "forbidden") (has-sub r-cbne "forbidden")
              (has-sub r-empf "empty fast") (has-sub r-empc "empty callee")
-             (has-sub r-dupl "duplicate Mach-O label"))
+             (has-sub r-dupl "duplicate Mach-O label") (has-sub r-svc "forbidden")
+             (has-sub r-x18 "forbidden") (has-sub r-w18 "forbidden") (has-sub r-w28 "forbidden")
+             (has-sub r-enter "forbidden") (has-sub r-attach "forbidden"))
       ""
       (cat "ffall=" r-ffall " dlong=" r-dlong " dgenv=" r-dgenv " dgo=" r-dgo " unext=" r-unext
            " hexbad=" r-hexbad " hexunr=" r-hexunr " tbz=" r-tbz " tbnz=" r-tbnz " bcond=" r-bcond
-           " bceq=" r-bceq " fbne=" r-fbne " cbne=" r-cbne " empf=" r-empf " empc=" r-empc " dupl=" r-dupl))))
+           " bceq=" r-bceq " fbne=" r-fbne " cbne=" r-cbne " empf=" r-empf " empc=" r-empc " dupl=" r-dupl
+           " svc=" r-svc " x18=" r-x18 " w18=" r-w18 " w28=" r-w28 " enter=" r-enter " attach=" r-attach))))
 
 ;; Negative self-tests for `a64-disasm-ok`: live patched `TPIDR_EL0`, `TPIDRRO_EL0`, alias/inner labels,
 ;; deep >10-call chain, branch/hex/fallthrough/undecoded/direct-_getenv/empty/duplicate-label/TC callee mutants.
@@ -611,7 +637,7 @@
                  (has-sub r-off "offset") (has-sub r-guard-bl "forbidden") (has-sub r-getenv "forbidden")
                  (has-sub r-2bne "exactly one b.ne") (fx> (len r-empty) 0) (has-sub r-empty-s "missing 3-symbol")
                  (has-sub r-pth "forbidden") (has-sub r-real-tc "forbidden") (fx= (len r-extra) 0))
-      "AArch64 disassembly audit rejects all 31 TPIDR/branch/hex/fallthrough/.long/direct-_getenv/empty/dup/TC mutants"
+      "AArch64 disassembly audit rejects all 38 TPIDR/svc/x18/w18/w28/branch/hex/fallthrough/.long/direct-_getenv/empty/dup/TC mutants"
       (cat "pos=" r-pos " live=" r-live " ro=" r-tpidrro " al=" r-alias " inf=" r-inner-f " inc=" r-inner-c
            " deep=" r-deep " cbz=" r-cbz " blr=" r-blr " off=" r-off " gbl=" r-guard-bl " env=" r-getenv
            " 2bne=" r-2bne " emp=" r-empty " pth=" r-pth " rtc=" r-real-tc " extra=" r-extra))))
