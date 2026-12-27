@@ -1,0 +1,99 @@
+;;; Checked image, audio and video container validators for win64_media_audio_image_parity_test.aln.
+
+(import bmp :as bmp)
+(import bmp_checked :as bmpc)
+(import ebml_checked :as eb)
+(import gif_checked :as gifc)
+(import jpeg_checked :as jpgc)
+(import mp4_checked :as mp4)
+(import mp_image :as m)
+(import mp_show :as w)
+(import ogg_checked :as ogg)
+(import png_checked :as pngc)
+(import rtp_rtcp_checked :as rtp)
+(import wav_checked :as wavc)
+(import webp_checked :as webc)
+
+;; Copy bytes i to n, flipping one bit at at when it is in range.
+(def- copy-go ((dst !u8-vec) (src u8-vec) (i i64) (n i64) (at i64) (mask i64)) -> u8-vec
+  (if (fx>= i n) dst
+    (copy-go (u8-vec-set dst i (if (fx= i at) (fxxor (u8-vec-ref src i) mask) (u8-vec-ref src i))) src (fx+ i 1) n at mask)))
+
+;; Copy with one bit flipped.
+(def- mutated ((src u8-vec) (at i64) (mask i64)) -> u8-vec
+  (copy-go (u8-vec-make (u8-vec-len src) 0) src 0 (u8-vec-len src) at mask))
+
+;; Validator answers for flips of the bits of mask and above in byte i, then of all eight bits of every later byte.
+(def- flips ((check (fn (u8-vec i64) i64)) (src u8-vec) (i i64) (mask i64) (acc (list i64))) -> (list i64)
+  (cond ((fx>= i (u8-vec-len src)) (reverse acc))
+    ((fx> mask 128) (flips check src (fx+ i 1) 1 acc))
+    (t (flips check src i (fx* mask 2) (cons (funcall check (mutated src i mask) (u8-vec-len src)) acc)))))
+
+;; Validator answers for every truncation from i on.
+(def- cuts ((check (fn (u8-vec i64) i64)) (src u8-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx> i (u8-vec-len src)) (reverse acc)
+    (cuts check src (fx+ i 1) (cons (funcall check src i) acc))))
+
+;; One container whole (want -1 means the validator returns the length), then the answers of its validator to a flip of each
+;; of the eight bits of every byte, from the lowest bit up, and to every truncation.
+(def- sweep ((name str) (want i64) (src u8-vec) (check (fn (u8-vec i64) i64))) -> str
+  (cat (w/line (cat name " bytes") src)
+    (w/check (cat name " valid") (funcall check src (u8-vec-len src)) (if (fx< want 0) (u8-vec-len src) want))
+    (w/line (cat name " flips") (flips check src 0 1 nil))
+    (w/line (cat name " cuts") (cuts check src 0 nil))))
+
+;; Bytes of a string.
+(def- str-go ((dst !u8-vec) (s str) (i i64)) -> u8-vec
+  (if (fx>= i (len s)) dst (str-go (u8-vec-set dst i (byte s i)) s (fx+ i 1))))
+
+;; String as a byte buffer.
+(def- as-bytes ((s str)) -> u8-vec (str-go (u8-vec-make (len s) 0) s 0))
+
+;; Minimal still images and audio from the checked encoders, plus a real BMP.
+(def- still-cases () -> str
+  (let* ((pay (w/pixels 40 5 1 4242))
+         (wavsize (wavc/wav-encode-pcm16-size 2 50)))
+    (cat (sweep "checked png" -1 (pngc/png-encode-1x1-rgba-into 12 200 77 130 (u8-vec-make 73 0) 0)
+           (lambda ((b u8-vec) (n i64)) -> i64 (pngc/png-validate b 0 n 0 16384 16777216 67108864 1024 33554432 1048576)))
+      (sweep "checked jpeg" 0 (jpgc/jpeg-encode-1x1-gray-into 173 (u8-vec-make 146 0) 0)
+        (lambda ((b u8-vec) (n i64)) -> i64 (jpgc/jpeg-validate b 0 n 0 16384 16777216 67108864 64 1048576)))
+      (sweep "checked gif" -1 (gifc/gif-encode-1x1-into 200 30 90 (u8-vec-make 35 0) 0)
+        (lambda ((b u8-vec) (n i64)) -> i64 (gifc/gif-validate b 0 n 0 16384 16777216 1024 67108864 33554432 1048576)))
+      (sweep "checked webp" -1 (webc/webp-encode-vp8l-1x1-into 9 250 3 128 (u8-vec-make 32 0) 0)
+        (lambda ((b u8-vec) (n i64)) -> i64 (webc/webp-validate b 0 n 0 16384 16777216 1024 67108864 1024)))
+      (sweep "checked bmp" -1 (as-bytes (w/must (bmp/bmp-encode (m/gray))))
+        (lambda ((b u8-vec) (n i64)) -> i64 (bmpc/bmp-validate b 0 n 0 16384 16777216 67108864)))
+      (sweep "checked wav" -1 (wavc/wav-encode-pcm16-into 2 48000 50 pay 0 (u8-vec-make wavsize 0) 0)
+        (lambda ((b u8-vec) (n i64)) -> i64 (wavc/wav-validate b 0 n 0 64 384000 16777216 67108864 1024))))))
+
+;; MP4 boxes, an Ogg page, WebM and Matroska blocks, and an RTP packet.
+(def- video-cases () -> str
+  (let* ((pay (w/pixels 40 5 1 5151))
+         (webm-size (eb/ebml-encode-webm-single-block-size 1 1 64))
+         (mkv-size (eb/ebml-encode-webm-single-block-size 2 2 64))
+         (ebcheck (lambda ((b u8-vec) (n i64)) -> i64 (eb/ebml-validate b 0 n 0 1024 64 16 1048576))))
+    (cat (sweep "mp4" -1 (mp4/mp4-encode-min pay 0 128)
+           (lambda ((b u8-vec) (n i64)) -> i64 (mp4/mp4-validate b 0 n 0 1024 16)))
+      ;; Every flag is valid, and two boxes or one level of nesting are too few (-5).
+      (let ((b (mp4/mp4-encode-min pay 0 128)))
+        (w/check "mp4 flags and limits"
+          (list (mp4/mp4-flags-valid? 63) (mp4/mp4-validate b 0 (u8-vec-len b) 63 1024 16) (mp4/mp4-validate b 0 (u8-vec-len b) 0 2 16)
+            (mp4/mp4-validate b 0 (u8-vec-len b) 0 1024 1))
+          (list t (u8-vec-len b) -5 -5)))
+      (w/line "mp4 limit message" (mp4/mp4-err-msg -5))
+      (sweep "ogg page" -1 (ogg/ogg-encode-page 6 960 0 777 0 pay)
+        (lambda ((b u8-vec) (n i64)) -> i64 (ogg/ogg-validate b 0 n 0 1024 67108864)))
+      (sweep "webm" 0 (eb/ebml-encode-webm-single-block-into (u8-vec-make webm-size 0) 0 1 1 pay 0 64) ebcheck)
+      (sweep "matroska" 0 (eb/ebml-encode-webm-single-block-into (u8-vec-make mkv-size 0) 0 2 2 pay 0 64) ebcheck)
+      (sweep "rtp" 1 (rtp/rtp-encode 1 96 40000 123456789 3735928559 pay 0 100)
+        (lambda ((b u8-vec) (n i64)) -> i64 (rtp/rtp-rtcp-validate b 0 n 0 4096 255 64 65536)))
+      ;; A sender report of one word is too short for its fields (-8), and no bytes are no packet (-2).
+      (w/check "rtcp junk"
+        (list (rtp/rtp-rtcp-validate (u8-vec-from-list (list 128 200 0 1 0 0 0 1 0 0 0 0)) 0 12 0 4096 255 64 65536)
+          (rtp/rtp-rtcp-validate (u8-vec-make 0 0) 0 0 0 4096 255 64 65536))
+        (list -8 -2))
+      (w/line "rtp cut message" (rtp/rtp-err-msg -2)))))
+
+;; Every container sweep, then the end marker.
+(def xa-cli-main () -> i64 (!io !exec !actors !try)
+  (w/finish (cat (still-cases) (video-cases))))

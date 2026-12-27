@@ -1,0 +1,137 @@
+;;; JPEG, GIF, BMP and PNM encode and decode cases for win64_media_audio_image_parity_test.aln.
+
+(import bmp :as bmp)
+(import gif :as gif)
+(import image :as img)
+(import image_codec :as c)
+(import jpeg :as jd)
+(import jpeg_enc :as je)
+(import jpeg_thumb :as jth)
+(import mp_image :as m)
+(import mp_show :as w)
+(import result :as res)
+
+;; Decoded JPEG with the facts its header carried.
+(def- jpeg-line ((name str) (data str)) -> str
+  (let ((d (w/must (jd/jpeg-decode data))))
+    (w/line name (list (jd/jpegdecoded-orientation d) (jd/jpegdecoded-progressive d) (jd/jpegdecoded-subsampling d)
+                   (jd/jpegdecoded-adobe-transform d) (m/describe (jd/jpegdecoded-image d))))))
+
+;; Parallel encoder against the serial one, then both decoders on that file: the bytes, and a digest of the pixels.
+(def- jpeg-par-case ((name str) (im img/Image) (opts je/JpegEncOpts)) -> str
+  (let* ((par (w/must (je/jpeg-encode-opts-par im opts 4))) (one (jd/jpegdecoded-image (w/must (jd/jpeg-decode par))))
+         (two (jd/jpegdecoded-image (w/must (jd/jpeg-decode-par par 4)))))
+    (cat (w/bytes-line (cat name " encode") par)
+      (w/check (cat name " encode equals serial") (equal par (w/must (je/jpeg-encode-opts im opts))) t)
+      (w/check (cat name " decode equals serial") (m/same-image? two one) t)
+      (w/line (cat name " pixels digest") (w/digest (w/show (m/describe two)))))))
+
+;; One JPEG setting: the file whole, its markers, and every decoded pixel.
+(def- jpeg-case ((name str) (data str)) -> str
+  (cat (w/bytes-line name data)
+    (w/check (cat name " markers") (list (w/hex (sub data 0 2)) (w/hex (sub data (fx- (len data) 2) (len data)))) (list "ffd8" "ffd9"))
+    (jpeg-line (cat name " pixels") data)))
+
+;; Qualities, subsampling, Huffman modes, restarts, scaled decode and damaged files.
+(def- jpeg-cases () -> str
+  (let* ((rgb (m/rgb)) (gray (m/gray)) (flat (m/flat))
+         (big (w/must (img/image-make 129 97 3 8 (w/pixels 129 97 3 13579))))
+         (base (w/must (je/jpeg-encode big 82))))
+    (cat (jpeg-case "jpeg q10" (w/must (je/jpeg-encode rgb 10)))
+      (jpeg-case "jpeg q50 fast" (w/must (je/jpeg-encode-fast rgb 50)))
+      (jpeg-case "jpeg q85" (w/must (je/jpeg-encode rgb 85)))
+      (jpeg-case "jpeg q100" (w/must (je/jpeg-encode rgb 100)))
+      (jpeg-case "jpeg 444" (w/must (je/jpeg-encode-opts rgb (je/jpeg-enc-opts 80 'y444 t 0 67108864))))
+      (jpeg-case "jpeg 420 annex" (w/must (je/jpeg-encode-opts rgb (je/jpeg-enc-opts 80 'y420 nil 0 67108864))))
+      (jpeg-case "jpeg restarts" (w/must (je/jpeg-encode-opts big (je/jpeg-enc-opts 75 'y420 t 3 67108864))))
+      (jpeg-case "jpeg gray" (w/must (je/jpeg-encode-opts gray (je/jpeg-enc-opts 88 'gray t 0 67108864))))
+      (jpeg-case "jpeg flat" (w/must (je/jpeg-encode flat 92)))
+      (jpeg-case "jpeg big" base)
+      ;; The parallel encoder needs 64 MCUs, and this image has 16 by 13. The parallel decoder splits at restart markers that
+      ;; end a row of MCUs, so the file with an interval of 16 reaches it, and the one without markers takes the serial path.
+      (let ((wide (w/must (img/image-make 250 195 3 8 (w/pixels 250 195 3 97531)))))
+        (cat (jpeg-par-case "jpeg parallel" wide (je/jpeg-enc-opts 82 'y420 t 0 67108864))
+          (jpeg-par-case "jpeg parallel restarts" wide (je/jpeg-enc-opts 82 'y420 t 16 67108864))))
+      (m/decoded-line "jpeg scaled 2" (jth/jpeg-decode-scaled base 2 (img/image-default-limits)))
+      (m/decoded-line "jpeg scaled 4" (jth/jpeg-decode-scaled base 4 (img/image-default-limits)))
+      (m/decoded-line "jpeg scaled 8" (jth/jpeg-decode-scaled base 8 (img/image-default-limits)))
+      (let* ((hp (w/must (jd/jpeg-parse-header base 16384 16384 536870912 1099511627776))) (h (car hp)))
+        (w/line "jpeg header" (list (jd/jpegheader-progressive h) (jd/jpegheader-w h) (jd/jpegheader-h h) (jd/jpegheader-ncomp h)
+                                (jd/jpegheader-max-h h) (jd/jpegheader-max-v h) (jd/jpegheader-mcu-cols h) (jd/jpegheader-mcu-rows h)
+                                (jd/jpegheader-dri h) (jd/jpegheader-saw-jfif h) (cdr hp))))
+      ;; Without its end marker a file is damaged, and only the lenient decoder reads it, to the same pixels.
+      (let ((cut (sub base 0 (fx- (len base) 2))))
+        (cat (w/expect-err "jpeg without end marker" (jd/jpeg-decode cut))
+          (w/check "jpeg lenient equals whole"
+            (m/same-image? (jd/jpegdecoded-image (w/must (jd/jpeg-decode-lenient cut))) (jd/jpegdecoded-image (w/must (jd/jpeg-decode base)))) t)))
+      (w/expect-err "jpeg empty" (jd/jpeg-decode ""))
+      (w/expect-err "jpeg junk" (jd/jpeg-decode "ffd8 but not really"))
+      (w/expect-err "jpeg cut in the header" (jd/jpeg-decode (sub base 0 40)))
+      (w/expect-err "jpeg cut in the scan" (jd/jpeg-decode (sub base 0 (fx/ (len base) 2))))
+      (w/expect-err "jpeg bad signature" (jd/jpeg-decode (w/tamper base 0)))
+      (w/expect-err "jpeg bad first marker" (jd/jpeg-decode (w/tamper base 2)))
+      (w/expect-err "jpeg lenient cut in the header" (jd/jpeg-decode-lenient (sub base 0 40)))
+      (w/expect-err "jpeg quality 0" (je/jpeg-encode rgb 0))
+      (w/expect-err "jpeg quality 101" (je/jpeg-encode rgb 101))
+      (w/expect-err "jpeg unknown subsampling" (je/jpeg-encode-opts rgb (je/jpeg-enc-opts 80 'y999 t 0 67108864))))))
+
+;; Frames of an animation with their timing, rectangles and pixels.
+(def- gif-frames ((fs (list gif/GifFrame))) -> any
+  (if (null fs) nil
+    (let ((f (car fs)))
+      (cons (list (gif/gifframe-delay f) (gif/gifframe-disposal f) (gif/gifframe-left f) (gif/gifframe-top f)
+              (gif/gifframe-width f) (gif/gifframe-height f) (m/describe (gif/gifframe-image f)))
+        (gif-frames (cdr fs))))))
+
+;; GIF palettes with and without dither, animation, BMP rows and PNM text and binary forms.
+(def- still-cases () -> str
+  (let* ((rgb (m/rgb)) (rgba (m/rgba)) (flat (m/flat)) (gray (m/gray))
+         (frame2 (w/must (img/image-make 29 19 3 8 (w/pixels 29 19 3 777))))
+         (anim (w/must (gif/gif-encode-anim (list flat frame2 flat) (list 7 13 250) 3)))
+         (gifdata (w/must (gif/gif-encode flat))))
+    (cat (w/bytes-line "gif flat" gifdata)
+      (w/check "gif magic" (sub gifdata 0 6) "GIF89a")
+      (m/decoded-line "gif flat pixels" (gif/gif-decode gifdata))
+      (let ((d (w/must (gif/gif-encode-opts rgb t (c/codec-default-limits)))))
+        (cat (w/bytes-line "gif dithered" d) (m/decoded-line "gif dithered pixels" (gif/gif-decode d))))
+      (let ((d (w/must (gif/gif-encode-opts rgb nil (c/codec-default-limits)))))
+        (cat (w/bytes-line "gif quantized" d) (m/decoded-line "gif quantized pixels" (gif/gif-decode d))))
+      (w/bytes-line "gif animation" anim)
+      (let ((a (w/must (gif/gif-decode-frames anim))))
+        (w/line "gif animation frames" (list (gif/gifanimation-loop-count a) (gif-frames (gif/gifanimation-frames a)))))
+      ;; Odd widths make BMP pad every row, in both pixel sizes.
+      (let ((d (w/must (bmp/bmp-encode rgb))))
+        (cat (w/bytes-line "bmp 24" d) (w/check "bmp magic" (sub d 0 2) "BM")
+          (m/decoded-line "bmp 24 pixels" (bmp/bmp-decode d))
+          (w/check "bmp 24 round trip" (match (bmp/bmp-decode d) ((res/Ok out) (m/same-image? (w/must (img/image-to-rgb out)) rgb)) ((res/Err _) nil)) t)))
+      (let ((d (w/must (bmp/bmp-encode-opts rgba t (c/codec-default-limits)))))
+        (cat (w/bytes-line "bmp 32" d) (m/decoded-line "bmp 32 pixels" (bmp/bmp-decode d))))
+      (let ((d (w/must (bmp/bmp-encode gray))))
+        (cat (w/bytes-line "bmp gray" d) (m/decoded-line "bmp gray pixels" (bmp/bmp-decode d))))
+      (let ((d (w/must (img/pnm-encode rgb))))
+        (cat (w/bytes-line "pnm rgb" d)
+          (w/check "pnm rgb round trip" (match (img/pnm-decode d) ((res/Ok out) (m/same-image? out rgb)) ((res/Err _) nil)) t)))
+      (let ((d (w/must (img/pnm-encode (w/must (img/image-to-16bit gray))))))
+        (cat (w/bytes-line "pnm 16bit gray" d) (m/decoded-line "pnm 16bit pixels" (img/pnm-decode d))))
+      ;; Hand-built headers reach the ASCII forms and the comment and whitespace rules.
+      (m/decoded-line "pnm p1" (img/pnm-decode "P1\n# comment\n5 3\n0 1 0 1 0 1 0 1 0 1 1 1 0 0 1\n"))
+      (m/decoded-line "pnm p2" (img/pnm-decode "P2 4 2 15 0 5 10 15 15 10 5 0"))
+      (m/decoded-line "pnm p3" (img/pnm-decode "P3\r\n2 2\r\n255\r\n255 0 0 0 255 0 0 0 255 12 34 56"))
+      (m/decoded-line "pnm p4" (img/pnm-decode (cat "P4\n10 3\n" (bytes-byte 170) (bytes-byte 192) (bytes-byte 85) (bytes-byte 64) (bytes-byte 255) (bytes-byte 128))))
+      (m/decoded-line "pnm p5" (img/pnm-decode (cat "P5 3 2 65535\n" (bytes-byte 0) (bytes-byte 0) (bytes-byte 128) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)
+                                                  (bytes-byte 18) (bytes-byte 52) (bytes-byte 86) (bytes-byte 120) (bytes-byte 254) (bytes-byte 220))))
+      (w/expect-err "gif empty" (gif/gif-decode ""))
+      ;; The local palette starts at byte 31.
+      (w/expect-err "gif cut in the palette" (gif/gif-decode (sub gifdata 0 40)))
+      (w/expect-err "gif cut in the pixels" (gif/gif-decode (sub gifdata 0 (fx- (len gifdata) 12))))
+      (w/expect-err "gif bad signature" (gif/gif-decode (w/tamper gifdata 2)))
+      (w/expect-err "bmp header alone" (bmp/bmp-decode "BM"))
+      (w/expect-err "bmp bad compression" (bmp/bmp-decode (w/tamper (w/must (bmp/bmp-encode rgb)) 30)))
+      (w/expect-err "bmp cut" (bmp/bmp-decode (sub (w/must (bmp/bmp-encode rgb)) 0 1000)))
+      (w/expect-err "pnm unknown kind" (img/pnm-decode "P9 1 1 255 x"))
+      (w/expect-err "pnm cut" (img/pnm-decode "P6 4 4 255 short"))
+      (w/expect-err "pnm sample too large" (img/pnm-decode "P3 1 1 255 999 0 0")))))
+
+;; Every JPEG, GIF, BMP and PNM case, then the end marker.
+(def xa-cli-main () -> i64 (!io !exec !actors !try)
+  (w/finish (cat (jpeg-cases) (still-cases))))

@@ -106,6 +106,7 @@
         "win64_gc_exc_stack_stress_test.aln"
         "acr_lib_mobile_test.aln"
         "freestanding_lib_and_air_opt_test.aln"
+        "win64_media_audio_image_parity_test.aln"
         "win64_web_net_parity_test.aln"
         "macos_host_test.aln"
         "e2e_multi_target_test.aln"

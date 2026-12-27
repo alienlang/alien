@@ -1,0 +1,177 @@
+;;; Camera frames, YUV, filters, LUT, pipeline and routed decode for win64_media_audio_image_parity_test.aln.
+
+(import jpeg_enc :as je)
+(import media_decode :as md)
+(import media_exif :as mex)
+(import media_filter :as mfilt)
+(import media_frame :as mf)
+(import media_lut :as mlut)
+(import media_par :as mpar)
+(import media_pipeline :as mp)
+(import media_resize :as mres)
+(import media_yuv :as myuv)
+(import mp_image :as m)
+(import mp_show :as w)
+(import png :as png)
+(import result :as res)
+
+;; Frame limits every case shares.
+(def- fl () -> mf/FrameLimits (mf/frame-default-limits))
+
+;; Pipeline limits every case shares.
+(def- pl () -> mf/PipelineLimits (mf/pipeline-default-limits))
+
+;; One packed frame whole: shape, format and every byte.
+(def- frame-line ((name str) (r (res/Result mf/Frame str))) -> str
+  (let ((f (w/must r)))
+    (w/line name (list (mf/frame-width f) (mf/frame-height f) (mf/frame-format f) (mf/frame-buffer f 0)))))
+
+;; RGBA frame with alpha on both rails.
+(def- rgba-frame () -> mf/Frame
+  (w/must (mf/frame-make-packed 53 37 'rgba8 (w/pixels 53 37 4 909090) (fl))))
+
+;; NV21 frame in one buffer, as a camera hands it over.
+(def- nv21 () -> mf/Frame
+  (let ((buf (w/pixels 64 72 1 121212)))
+    (w/must (mf/frame-make 64 48 'nv21 (vec buf)
+              (vec (mf/plane-make 0 0 64 1 64 48 1) (mf/plane-make 0 3072 64 2 32 24 2)) (fl)))))
+
+;; I420 frame with odd dimensions and padded rows.
+(def- i420 () -> mf/Frame
+  (w/must (mf/frame-make 33 21 'i420 (vec (w/pixels 40 21 1 1) (w/pixels 20 11 1 2) (w/pixels 20 11 1 3))
+            (vec (mf/plane-make 0 0 40 1 33 21 1) (mf/plane-make 1 0 20 1 17 11 1) (mf/plane-make 2 0 20 1 17 11 1)) (fl))))
+
+;; NV12 with the same odd shape, chroma interleaved.
+(def- nv12 () -> mf/Frame
+  (w/must (mf/frame-make 33 21 'nv12 (vec (w/pixels 40 21 1 1) (w/pixels 40 11 1 4))
+            (vec (mf/plane-make 0 0 40 1 33 21 1) (mf/plane-make 1 0 40 2 17 11 2)) (fl))))
+
+;; YUV conversion in every reference mode, premultiply, orientation and packed resize.
+(def- frame-cases () -> str
+  (let* ((f (rgba-frame)) (nv (nv21))
+         (modes (list (cons "601 limited" (myuv/YuvRef (myuv/RefBt601Limited)))
+                  (cons "601 full" (myuv/YuvRef (myuv/RefBt601Full)))
+                  (cons "709 limited" (myuv/YuvRef (myuv/RefBt709Limited)))
+                  (cons "709 full" (myuv/YuvRef (myuv/RefBt709Full)))
+                  (cons "libyuv" (myuv/YuvLibyuvBt601)))))
+    (cat (convert-modes "nv21" nv modes)
+      (convert-modes "i420" (i420) modes)
+      (convert-modes "nv12" (nv12) modes)
+      (w/line "yuv pixels"
+        (list (w/ok (myuv/yuv-pixel-ref 81 90 240 (myuv/RefBt601Limited))) (w/ok (myuv/yuv-pixel-ref 145 54 34 (myuv/RefBt709Full)))
+          (w/ok (myuv/yuv-pixel-ref 0 0 255 (myuv/RefBt709Limited))) (w/ok (myuv/yuv-pixel-ref 255 255 0 (myuv/RefBt601Full)))
+          (w/ok (myuv/yuv-pixel-libyuv 81 90 240))))
+      ;; Limited range puts opaque black at luma 16 and white at 235.
+      (w/check "yuv black" (myuv/yuv-pixel-ref 16 128 128 (myuv/RefBt601Limited)) (res/Ok 4278190080))
+      (w/check "yuv white" (myuv/yuv-pixel-ref 235 128 128 (myuv/RefBt601Limited)) (res/Ok 4294967295))
+      (w/check "yuv black libyuv" (myuv/yuv-pixel-libyuv 16 128 128) (res/Ok 4278190080))
+      (w/expect-err "yuv sample out of range" (myuv/yuv-pixel-libyuv 300 0 0))
+      (frame-line "premultiply" (mf/premultiply f (fl) (pl)))
+      (frame-line "orient 3" (mf/frame-orient f 3 (fl) (pl)))
+      (frame-line "orient 6" (mf/frame-orient f 6 (fl) (pl)))
+      (frame-line "orient 8" (mf/frame-orient f 8 (fl) (pl)))
+      (frame-line "resize bilinear down" (mres/resize-frame f 19 11 (mres/ResizeBilinear) (fl) (pl)))
+      (frame-line "resize bilinear up" (mres/resize-frame f 101 73 (mres/ResizeBilinear) (fl) (pl)))
+      (frame-line "resize area" (mres/resize-frame f 17 9 (mres/ResizeArea) (fl) (pl)))
+      (w/check "resize bands equal serial"
+        (equal (mf/frame-buffer (w/must (mres/resize-frame-bands f 19 11 (mres/ResizeArea) 4 (fl) (pl))) 0)
+          (mf/frame-buffer (w/must (mres/resize-frame f 19 11 (mres/ResizeArea) (fl) (pl))) 0)) t))))
+
+;; Convert one YUV frame in each mode.
+(def- convert-modes ((label str) (src mf/Frame) (modes (list (pair str myuv/YuvMode)))) -> str
+  (if (null modes) ""
+    (cat (frame-line (cat label " " (car (car modes))) (myuv/yuv-to-rgba src (cdr (car modes)) (fl) (pl)))
+      (convert-modes label src (cdr modes)))))
+
+;; Filter stages alone and fused, presets, 3D LUTs and a parsed .cube.
+(def- grade-cases () -> str
+  (let* ((f (rgba-frame))
+         (stage (lambda ((name str) (s mfilt/FilterStage)) -> str (frame-line name (mfilt/filter-frame f (list s) (fl) (pl)))))
+         (cube (cat "TITLE \"parity\"\nLUT_3D_SIZE 2\n0 0 0\n0.25 0 0.5\n0 0.75 0\n1 0.5 0.25\n"
+                 "0 0 1\n0.5 0.25 1\n0.125 1 0.75\n1 1 1\n")))
+    (cat (stage "brightness" (mfilt/FilterBrightness 37))
+      (stage "brightness down" (mfilt/FilterBrightness -80))
+      (stage "contrast" (mfilt/FilterContrast 384))
+      (stage "contrast soft" (mfilt/FilterContrast 128))
+      (stage "saturation 0" (mfilt/FilterSaturation 0))
+      (stage "saturation high" (mfilt/FilterSaturation 512))
+      (stage "colour matrix" (mfilt/color-matrix-stage 274 10 0 0 0 260 6 0 0 0 236 0))
+      (stage "vignette" (mfilt/FilterVignette 200 32 256))
+      (stage "grain" (mfilt/FilterGrain 24 424242))
+      (frame-line "fused stages" (mfilt/filter-frame f
+                                    (list (mfilt/FilterSaturation 346) (mfilt/FilterContrast 282) (mfilt/FilterBrightness 6)
+                                      (mfilt/FilterVignette 90 96 256) (mfilt/FilterGrain 8 99)) (fl) (pl)))
+      (frame-line "identity stages" (mfilt/filter-frame f
+                                       (list (mfilt/FilterBrightness 0) (mfilt/FilterContrast 256) (mfilt/FilterSaturation 256)
+                                         (mfilt/FilterVignette 0 64 256) (mfilt/FilterGrain 0 42)) (fl) (pl)))
+      (w/check "identity stages keep pixels"
+        (equal (mf/frame-buffer (w/must (mfilt/filter-frame f (list (mfilt/FilterBrightness 0) (mfilt/FilterContrast 256)) (fl) (pl))) 0)
+          (mf/frame-buffer f 0)) t)
+      (frame-line "preset warm-film" (mfilt/filter-frame f (w/must (mp/preset-stages "warm-film" 12345)) (fl) (pl)))
+      (frame-line "preset mono" (mfilt/filter-frame f (w/must (mp/preset-stages "mono" 0)) (fl) (pl)))
+      (frame-line "preset vivid" (mfilt/filter-frame f (w/must (mp/preset-stages "vivid" 0)) (fl) (pl)))
+      (frame-line "preset vignette" (mfilt/filter-frame f (w/must (mp/preset-stages "vignette" 0)) (fl) (pl)))
+      (frame-line "lut reference 33" (mlut/lut-apply-frame f (mlut/lut-g5-reference-33) (fl) (pl)))
+      (frame-line "lut identity 17" (mlut/lut-apply-frame f (w/must (mlut/lut-identity 17)) (fl) (pl)))
+      (let ((lut (w/must (mlut/lut-parse-cube cube (pl)))))
+        (cat (w/line "cube lut" (list (mlut/lut-size lut) (mlut/lut-entries lut)))
+          (frame-line "cube applied" (mlut/lut-apply-frame f lut (fl) (pl)))))
+      (w/expect-err "preset unknown" (mp/preset-stages "nope" 0))
+      (w/expect-err "preset negative seed" (mp/preset-stages "mono" -1))
+      (w/expect-err "lut too small" (mlut/lut-identity 1))
+      (w/expect-err "cube without entries" (mlut/lut-parse-cube "LUT_3D_SIZE 65\n" (pl)))
+      (w/expect-err "brightness out of range" (mfilt/filter-frame f (list (mfilt/FilterBrightness 256)) (fl) (pl))))))
+
+;; Full camera pipeline: serial in both orders, banded and parallel only with grading first. Then routed decode and thumbnails.
+(def- pipeline-cases () -> str
+  (let* ((nv (nv21)) (f (rgba-frame))
+         (spec (lambda ((order mp/PipeOrder)) -> mp/PipeSpec
+                 (mp/pipe-spec order (myuv/YuvLibyuvBt601) (res/Some (mlut/lut-g5-reference-33))
+                   (w/must (mp/preset-stages "warm-film" 777)) (mp/DoResize 41 29 (mres/ResizeArea)))))
+         (pngdata (w/must (png/png-encode (m/rgba))))
+         (jpgdata (w/must (je/jpeg-encode (m/rgb) 85))))
+    (cat (frame-line "pipeline grade first" (mp/pipeline-run nv (spec (mp/OrderGradeThenResize)) (fl) (pl)))
+      (frame-line "pipeline resize first" (mp/pipeline-run nv (spec (mp/OrderResizeThenGrade)) (fl) (pl)))
+      (frame-line "pipeline bands" (mp/pipeline-run-bands nv (spec (mp/OrderGradeThenResize)) 5 (fl) (pl)))
+      (w/check "pipeline bands equal serial"
+        (equal (mf/frame-buffer (w/must (mp/pipeline-run-bands nv (spec (mp/OrderGradeThenResize)) 5 (fl) (pl))) 0)
+          (mf/frame-buffer (w/must (mp/pipeline-run nv (spec (mp/OrderGradeThenResize)) (fl) (pl))) 0)) t)
+      (w/check "pipeline parallel equals serial"
+        (equal (mf/frame-buffer (w/must (mpar/par-run-bands nv (spec (mp/OrderGradeThenResize)) 4 (fl) (pl))) 0)
+          (mf/frame-buffer (w/must (mp/pipeline-run nv (spec (mp/OrderGradeThenResize)) (fl) (pl))) 0)) t)
+      (frame-line "pipeline no resize" (mp/pipeline-run f
+                                          (mp/pipe-spec (mp/OrderGradeThenResize) (myuv/YuvLibyuvBt601) (res/None)
+                                            (w/must (mp/preset-stages "vivid" 0)) (mp/NoResize)) (fl) (pl)))
+      ;; Only PNG has a budget, so JPEG goes through the decoder that bounds the raster alone, and its thumbnail is that
+      ;; frame scaled down: 37 by 23 pixels fit 16 by 9 as 14 by 9.
+      (frame-line "decode png routed" (md/decode-image pngdata (md/media-default-limits)))
+      (frame-line "decode jpeg routed" (md/decode-image-raster-limits-only jpgdata (md/media-default-limits)))
+      (frame-line "thumbnail png" (md/thumbnail pngdata 11 11 (md/media-default-limits)))
+      (frame-line "thumbnail jpeg"
+        (mres/resize-frame (w/must (md/decode-image-raster-limits-only jpgdata (md/media-default-limits))) 14 9 (mres/ResizeArea) (fl) (pl)))
+      (w/expect-err "decode jpeg without a budget" (md/decode-image jpgdata (md/media-default-limits)))
+      (w/expect-err "thumbnail jpeg without a budget" (md/thumbnail jpgdata 16 9 (md/media-default-limits)))
+      ;; Hand-built TIFF in both byte orders, carrying orientation 6 and 3.
+      (let ((le (cat "II" (bytes-byte 42) (bytes-byte 0) (bytes-u32 8) (bytes-byte 1) (bytes-byte 0)
+                  (bytes-byte 18) (bytes-byte 1) (bytes-byte 3) (bytes-byte 0) (bytes-u32 1) (bytes-byte 6) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-u32 0)))
+            (be (cat "MM" (bytes-byte 0) (bytes-byte 42) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 8)
+                  (bytes-byte 0) (bytes-byte 1) (bytes-byte 1) (bytes-byte 18) (bytes-byte 0) (bytes-byte 3)
+                  (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 3) (bytes-byte 0) (bytes-byte 0)
+                  (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
+        (cat (w/check "exif little endian" (mex/exif-parse-tiff-orientation le 0 (len le)) (res/Ok 6))
+          (w/check "exif big endian" (mex/exif-parse-tiff-orientation be 0 (len be)) (res/Ok 3))
+          (w/expect-err "exif bad magic" (mex/exif-parse-tiff-orientation (w/tamper le 2) 0 (len le)))
+          (w/expect-err "exif cut" (mex/exif-parse-tiff-orientation (sub le 0 12) 0 12))
+          (w/expect-err "exif junk" (mex/exif-parse-tiff-orientation "junk" 0 4))))
+      (w/line "exif absent" (list (mex/exif-sniff-orientation pngdata) (mex/exif-sniff-orientation jpgdata)
+                               (w/ok (mex/exif-jpeg-orientation jpgdata)) (mex/exif-sniff-orientation "junk")))
+      (w/expect-err "decode junk" (md/decode-image "junk" (md/media-default-limits)))
+      (w/expect-err "raster decode junk" (md/decode-image-raster-limits-only "junk" (md/media-default-limits)))
+      (w/expect-err "raster decode cut jpeg" (md/decode-image-raster-limits-only (sub jpgdata 0 (fx/ (len jpgdata) 2)) (md/media-default-limits)))
+      (w/expect-err "thumbnail without width" (md/thumbnail pngdata 0 9 (md/media-default-limits)))
+      (w/expect-err "yuv from rgba" (myuv/yuv-to-rgba f (myuv/YuvLibyuvBt601) (fl) (pl)))
+      (w/expect-err "premultiply twice" (mf/premultiply (w/must (mf/premultiply f (fl) (pl))) (fl) (pl))))))
+
+;; Every frame, grade and pipeline case, then the end marker.
+(def xa-cli-main () -> i64 (!io !exec !actors !try)
+  (w/finish (cat (frame-cases) (grade-cases) (pipeline-cases))))

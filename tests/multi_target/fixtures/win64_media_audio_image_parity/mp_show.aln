@@ -1,0 +1,160 @@
+;;; Lossless text form and fixed media inputs, for win64_media_audio_image_parity_test.aln.
+
+(module mp_show
+  (export must ok show line expect-err check nonzero hex digest bytes-line pixels signal ints samples tamper finish)
+  (import result :as res)
+
+  ;; A result that must be Ok, still wrapped, for a list of cases.
+  (def (ok a) ((r (res/Result a str))) -> (res/Result a str) (res/Ok (must r)))
+
+  ;; Value of a call that must succeed.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x)
+       (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in key order.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; True when bytes i and later of s are printable ASCII.
+  (def- printable? ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 32) (fx< (byte s i) 127) (printable? s (fx+ i 1)))))
+
+  ;; Append x at any depth. An Err ends the program, so no case and no list element that should succeed can become an
+  ;; error on both targets unseen; expect-err prints those that must fail.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (error (cat "unexpected error: " (str e))))
+      (_ (put-plain! b x))))
+
+  ;; Append x: strings carry their byte length and are in hex unless they are printable, f64 values carry their IEEE
+  ;; bits, and map keys are sorted.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (strbuf-push-str! (strbuf-push-str! b (str (len x))) (if (printable? x 0) (cat ":" x) (cat ":hex:" (hex x)))))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (f32-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render any value in ASCII.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named case that succeeded.
+  (def line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; One named case that must fail, with its error. A success ends the program.
+  (def (expect-err a) ((name str) (r (res/Result a str))) -> str
+    (match r
+      ((res/Ok _) (error (cat name " must fail, but it succeeded")))
+      ((res/Err e) (cat name " = Err " (show e) "\n"))))
+
+  ;; Record a case whose answer is known independently, and stop the program when it is wrong.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (line name got)
+      (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Number of values of v from i on that are not zero, added to n.
+  (def- nonzero-go ((v f64-vec) (i i64) (n i64)) -> i64
+    (if (fx>= i (len v)) n (nonzero-go v (fx+ i 1) (if (f64= (f64-vec-ref v i) 0.0) n (fx+ n 1)))))
+
+  ;; Number of values of v that are not zero.
+  (def nonzero ((v f64-vec)) -> i64 (nonzero-go v 0 0))
+
+  ;; Append bytes i to n as lowercase hex.
+  (def- hex-go ((b !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (let* ((dig "0123456789abcdef") (c (byte s i))
+             ((b1 !strbuf) (strbuf-push-byte! b (byte dig (fxshr c 4)))))
+        (hex-go (strbuf-push-byte! b1 (byte dig (fxand c 15))) s (fx+ i 1) n))))
+
+  ;; Every byte of s in hex, so binary output reaches the comparison whole and stays printable.
+  (def hex ((s str)) -> str (strbuf-to-str (hex-go (strbuf-new (fx* 2 (len s))) s 0 (len s))))
+
+  ;; SHA-256 of s in hex.
+  (def digest ((s str)) -> str (hex (sha256 s)))
+
+  ;; Encoded file whole: its length, its SHA-256, and then every byte, so no hash collision can hide a difference.
+  (def bytes-line ((name str) (s str)) -> str
+    (cat name " len=" (str (len s)) " sha256=" (digest s) " hex=" (hex s) "\n"))
+
+  ;; Next state of a 31-bit linear congruential generator.
+  (def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; Fill bytes i to n with a gradient, sharp edges and generated detail. A smooth
+  ;; image alone would let predictors, transforms and quantizers stay on easy paths.
+  (def- pixels-go ((v !u8-vec) (i i64) (n i64) (s i64) (w i64) (ch i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let* ((ns (lcg s)) (px (fx/ i ch)) (c (fxmod i ch)) (x (fxmod px w)) (y (fx/ px w))
+             (edge (if (or (fx= (fxmod x 9) 0) (fx= (fxmod y 7) 0) (fx< (fx+ (fx* (fx- x 11) (fx- x 11)) (fx* (fx- y 8) (fx- y 8))) 50)) 235 0))
+             (val (fxand (fx+ edge (fx+ (fx* x (fx+ 3 c)) (fx+ (fx* y (fx+ 5 (fx* c 2))) (fxand (fxshr ns 13) 63)))) 255))
+             ;; Alpha keeps corners at both ends and varies in between.
+             (out (if (and (fx= ch 4) (fx= c 3))
+                    (cond ((fx= px 0) 0) ((fx= (fxmod px 13) 0) 255) (t (fx+ 40 (fxand (fxshr ns 9) 191))))
+                    val)))
+        (pixels-go (u8-vec-set v i out) (fx+ i 1) n ns w ch))))
+
+  ;; Fixed w by h image bytes with ch channels at eight bits.
+  (def pixels ((w i64) (h i64) (ch i64) (seed i64)) -> u8-vec
+    (pixels-go (u8-vec-make (fx* w (fx* h ch)) 0) 0 (fx* w (fx* h ch)) seed w ch))
+
+  ;; Fill samples i to n with generated values in [-0.875, 0.875], quiet and loud stretches included.
+  (def- signal-go ((v !f64-vec) (i i64) (n i64) (s i64)) -> f64-vec
+    (if (fx>= i n) v
+      (let* ((ns (lcg s)) (u (f64/ (f64 (fx- (fxand (fxshr ns 7) 16383) 8192)) 8192.0))
+             (gain (cond ((fx< (fxmod i 512) 64) 0.00390625) ((fx< (fxmod i 512) 128) 0.875) (t 0.4375)))
+             ;; A slow ramp rides on the noise, so filters see energy at both ends of the band.
+             (ramp (f64* 0.125 (f64/ (f64 (fx- (fxmod i 97) 48)) 48.0))))
+        (signal-go (f64-vec-set v i (f64+ (f64* gain u) ramp)) (fx+ i 1) n ns))))
+
+  ;; Fixed signal of n samples.
+  (def signal ((n i64) (seed i64)) -> f64-vec (signal-go (f64-vec-make n 0.0) 0 n seed))
+
+  ;; Push the next n generated integers in [0, m) onto acc, then put them in order.
+  (def- ints-onto ((seed i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) (reverse acc)
+      (let ((s (lcg seed))) (ints-onto s (fx- n 1) m (cons (fxmod (fxshr s 8) m) acc)))))
+
+  ;; n generated integers in [0, m).
+  (def ints ((seed i64) (n i64) (m i64)) -> (list i64) (ints-onto seed n m nil))
+
+  ;; Fill interleaved integer PCM. Channels differ, stretches go silent, and a few
+  ;; samples sit on the rails, which is where LPC, Rice coding and resampling can slip.
+  (def- samples-go ((v !i64-vec) (i i64) (n i64) (s i64) (ch i64) (rail i64)) -> i64-vec
+    (if (fx>= i n) v
+      (let* ((ns (lcg s)) (frame (fx/ i ch)) (c (fxmod i ch))
+             (raw (fx- (fxand (fxshr ns 5) (fx- (fx* rail 2) 1)) rail))
+             (val (cond ((fx< (fxmod frame 700) 40) 0)
+                        ((fx= (fxmod frame 613) 100) (fx- rail 1))
+                        ((fx= (fxmod frame 613) 101) (fx- 0 rail))
+                        (t (fx+ (fx/ raw (if (fx= c 0) 1 3)) (fx* c 17))))))
+        (samples-go (i64-vec-set v i val) (fx+ i 1) n ns ch rail))))
+
+  ;; Fixed interleaved PCM of n frames, ch channels and the given bit depth.
+  (def samples ((n i64) (ch i64) (bits i64) (seed i64)) -> i64-vec
+    (samples-go (i64-vec-make (fx* n ch) 0) 0 (fx* n ch) seed ch (fxshl 1 (fx- bits 1))))
+
+  ;; Copy of s with one bit flipped at i, or s itself when i is outside it.
+  (def tamper ((s str) (i i64)) -> str
+    (if (or (fx< i 0) (fx>= i (len s))) s
+      (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 64)) (sub s (fx+ i 1) (len s)))))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases) (write-stdout "complete\n") 0)))
