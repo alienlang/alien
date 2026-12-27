@@ -102,7 +102,8 @@
   (def valid-ref-name? ((name str)) -> bool
     (valid-ref-span? name 0 (len name)))
 
-  ;; Parse the contents of a Git loose ref or HEAD file ("ref: <name>" or 40-char hex OID).
+  ;; Parse the contents of a Git loose ref or HEAD file ("ref: <name>" or 40-char hex OID). Like git, ignores data after
+  ;; whitespace that follows the OID: FETCH_HEAD annotates each line and an octopus MERGE_HEAD lists several OIDs.
   (def parse-ref-text ((text str)) -> (res/Result GitRefTarget str)
     (let* ((end (trim-right-ws text 0 (len text)))
            (start (skip-hspace text 0 end))
@@ -115,7 +116,7 @@
            (if (valid-ref-span? text tstart end)
              (res/Ok (SymRef (sub text tstart end)))
              (res/Err "git: invalid symbolic ref target"))))
-        ((fx= n 40)
+        ((or (fx= n 40) (and (fx> n 40) (fx= (trim-right-ws text start (fx+ start 41)) (fx+ start 40))))
          (match (obj/oid-from-hex-span text start)
            ((res/Err m) (res/Err m))
            ((res/Ok oid) (res/Ok (DirectRef oid)))))

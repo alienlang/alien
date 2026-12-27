@@ -570,6 +570,51 @@
                 ((res/Err m) m))))
     (check (equal got want) (cat "index.skipHash index: " got))))
 
+;; Compare git-fs-resolve-rev with `git rev-parse --verify` for every name; both must fail or agree on the OID.
+(def- check-revs-match ((git-bin str) (dir str) (repo gfs/GitFsRepo) (names (list str))) -> bool (!io !fs !exec !try)
+  (if (null names)
+    t
+    (let* ((env (list (cons "GIT_CONFIG_NOSYSTEM" "1") (cons "GIT_CONFIG_GLOBAL" "/dev/null")))
+           (r (sh/exec-in-dir dir env (list git-bin "rev-parse" "--verify" "-q" (car names)) ""))
+           (want (if (fx= (at r 0) 0) (chomp (at r 1)) "ERR"))
+           (got (match (gfs/git-fs-resolve-rev repo (car names)) ((res/Ok o) (obj/oid-to-hex o)) ((res/Err _) "ERR"))))
+      (and (check (equal got want) (cat dir " " (car names) ": got " got " want " want))
+           (check-revs-match git-bin dir repo (cdr names))))))
+
+;; Create n branches b<i> at HEAD so a later fetch writes a FETCH_HEAD larger than one page.
+(def- make-branches ((git-bin str) (dir str) (i i64) (n i64)) -> bool (!io !exec)
+  (if (fx>= i n)
+    t
+    (let ((_b (git-cmd git-bin dir (list "branch" (cat "b" (str i))) "1700004000" "")))
+      (make-branches git-bin dir (fx+ i 1) n))))
+
+;; FETCH_HEAD (annotated lines) and an octopus MERGE_HEAD (several OIDs) resolve to their first OID, and a linked
+;; worktree never sees the pseudo refs of the main worktree.
+(def- test-pseudo-refs ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((r (sh/path-join td "repo_pseudo"))
+         (wt (sh/path-join td "wt_pseudo"))
+         (names (list "HEAD" "ORIG_HEAD" "FETCH_HEAD" "MERGE_HEAD"))
+         (_mk (sh/mkdir-p r))
+         (_i (git-cmd git-bin r (list "init" "-q" "-b" "main") "1700004000" ""))
+         (_c0 (commit-file git-bin r "0" "1700004000"))
+         (_n1 (git-cmd git-bin r (list "commit" "-q" "--allow-empty" "-m" "x") "1700004001" ""))
+         (_n2 (git-cmd git-bin r (list "branch" "x") "1700004001" ""))
+         (_n3 (git-cmd git-bin r (list "reset" "-q" "--hard" "HEAD~1") "1700004001" ""))
+         (_n4 (git-cmd git-bin r (list "commit" "-q" "--allow-empty" "-m" "y") "1700004002" ""))
+         (_n5 (git-cmd git-bin r (list "branch" "y") "1700004002" ""))
+         (_n6 (git-cmd git-bin r (list "reset" "-q" "--hard" "HEAD~1") "1700004002" ""))
+         (_n7 (git-cmd git-bin r (list "commit" "-q" "--allow-empty" "-m" "z") "1700004003" ""))
+         (_mb (make-branches git-bin r 0 100))
+         (_f (git-cmd git-bin r (list "fetch" "-q" "." "x" "refs/heads/*:refs/remotes/o/*") "1700004004" ""))
+         (_m (git-cmd git-bin r (list "merge" "-q" "--no-commit" "--no-ff" "x" "y") "1700004004" ""))
+         (_wt (git-cmd git-bin r (list "worktree" "add" "-q" "--detach" wt "x") "1700004004" ""))
+         (_rm (sh/rm-rf (sh/path-join r ".git/worktrees/wt_pseudo/ORIG_HEAD"))))
+    (and
+      (check (fx> (len (read-file (sh/path-join r ".git/FETCH_HEAD"))) 4096) "FETCH_HEAD fixture exceeds 4096 bytes")
+      (check (fx= (len (read-file (sh/path-join r ".git/MERGE_HEAD"))) 82) "MERGE_HEAD fixture holds two OIDs")
+      (check-revs-match git-bin r (open-or-die r) names)
+      (check-revs-match git-bin wt (open-or-die wt) names))))
+
 ;; Run all live oracle phases inside temp workspace td: loose, aggressive OFS_DELTA, REF_DELTA, multi-pack,
 ;; index v3, worktree, bare repo, merge-base, ancestor, tree diff, and hardening regressions.
 (def- run-oracle-in ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
@@ -642,10 +687,11 @@
          (_p6 (verify-repo-against-git git-bin bare1 "bare-repo" nil))
          ;; Phase H: M2/M3/M4/LOW live hardening regressions
          (_p7 (run-live-hardening git-bin td))
-         ;; Phase I: shallow clones and index.skipHash
+         ;; Phase I: shallow clones, index.skipHash, and pseudo refs
          (_p8 (test-shallow-clone git-bin td))
-         (_p9 (test-skip-hash-index git-bin td)))
-    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7 _p8 _p9)))
+         (_p9 (test-skip-hash-index git-bin td))
+         (_p10 (test-pseudo-refs git-bin td)))
+    (and _p1 _chk-meta _p2 _p3 _p4 _chk-v3 _p5 _p6 _p7 _p8 _p9 _p10)))
 
 ;; Entry point locating system `git` (emitting [SKIP] if absent) and running all differential oracle phases.
 (def main () -> str (!io !fs !exec !try)

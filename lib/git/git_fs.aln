@@ -395,8 +395,8 @@
   ;; Reference Resolution and Enumeration
   ;; ---------------------------------------------------------------------------
 
-  ;; Read a loose ref file at path: returns Ok None if absent or a directory, Err on permission/ELOOP/parse error.
-  (def- read-loose-ref-file ((path str)) -> (res/Result (res/Option g/GitRefTarget) str) (!fs-ro !try)
+  ;; Read a loose ref file of at most cap bytes at path: Ok None if absent or a directory, Err on permission/ELOOP/parse error.
+  (def- read-loose-ref-file ((path str) (cap i64)) -> (res/Result (res/Option g/GitRefTarget) str) (!fs-ro !try)
     (match (try-stat path)
       ((res/Err m) (res/Err m))
       ((res/Ok st)
@@ -404,7 +404,7 @@
          ((null st) (res/Ok (res/None)))
          ((stat-is-dir? st) (res/Ok (res/None)))
          (t
-          (match (read-statted-file path st 4096)
+          (match (read-statted-file path st cap)
             ((res/Err m) (res/Err m))
             ((res/Ok txt)
              (match (g/parse-ref-text txt)
@@ -426,8 +426,11 @@
       (t
        (let* ((gd (gitfsrepo-gitdir repo))
               (cd (gitfsrepo-commondir repo))
-              (p1 (path-join gd name)))
-         (match (read-loose-ref-file p1)
+              (p1 (path-join gd name))
+              ;; Root refs belong to one worktree and never fall back to commondir; FETCH_HEAD holds a line per fetched ref.
+              (root (worktree-root-ref? name))
+              (cap (if root 67108864 4096)))
+         (match (read-loose-ref-file p1 cap)
            ((res/Err m) (res/Err m))
            ((res/Ok opt1)
             (match opt1
@@ -436,8 +439,8 @@
                  ((g/DirectRef oid) (res/Ok oid))
                  ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (cons name seen)))))
               ((res/None)
-               (let ((p2 (if (equal gd cd) p1 (path-join cd name))))
-                 (match (if (equal p1 p2) (res/Ok (res/None)) (read-loose-ref-file p2))
+               (let ((p2 (if (or root (equal gd cd)) p1 (path-join cd name))))
+                 (match (if (equal p1 p2) (res/Ok (res/None)) (read-loose-ref-file p2 cap))
                    ((res/Err m) (res/Err m))
                    ((res/Ok opt2)
                     (match opt2

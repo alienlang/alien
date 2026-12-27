@@ -1211,6 +1211,25 @@
       (check (is-git-err? (g/index-parse (with-trailer raw (cat (bytes-byte 1) (sub zeros 0 19)))))
              "index trailer with nonzero first byte rejected"))))
 
+;; Return the hex OID of a direct ref file body, "SYM" for a symbolic ref, or "ERR" when the body is malformed.
+(def- ref-text-hex ((text str)) -> str
+  (match (g/parse-ref-text text)
+    ((res/Ok r) (match r ((g/DirectRef oid) (g/oid-to-hex oid)) ((g/SymRef _) "SYM")))
+    ((res/Err _) "ERR")))
+
+;; FETCH_HEAD and octopus MERGE_HEAD carry data after the first OID; whitespace must separate it, as in git.
+(def- test-ref-text-trailing-data () -> bool
+  (let ((h1 "1111111111111111111111111111111111111111")
+        (h2 "2222222222222222222222222222222222222222"))
+    (and
+      (check (equal (ref-text-hex (cat h1 "\t\tbranch 'main' of ../up\n")) h1) "FETCH_HEAD for-merge line")
+      (check (equal (ref-text-hex (cat h1 "\tnot-for-merge\tbranch 'a' of ../up\n" h2 "\t\tx\n")) h1) "FETCH_HEAD two lines")
+      (check (equal (ref-text-hex (cat h1 "\n" h2 "\n")) h1) "octopus MERGE_HEAD")
+      (check (equal (ref-text-hex h1) h1) "ref file without newline")
+      (check (equal (ref-text-hex (cat h1 "2\n")) "ERR") "41 hex digits rejected")
+      (check (equal (ref-text-hex (cat h1 "x\n")) "ERR") "OID followed by a letter rejected")
+      (check (equal (ref-text-hex (cat (sub h1 0 39) "\tx\n")) "ERR") "39 hex digits rejected"))))
+
 ;; Entry point running all pure --caps none unit and synthetic binary checks.
 (def main () -> str
   (if (and (test-sha1-and-loose)
@@ -1225,6 +1244,7 @@
            (test-leftist-heap-revwalk)
            (test-wasm32-o1-stack-and-delta-hint)
            (test-r1103-obj-bounds-and-commit-parity)
-           (test-index-skip-hash))
+           (test-index-skip-hash)
+           (test-ref-text-trailing-data))
     "ALL_TESTS_PASSED"
     (error "git_test failed")))
