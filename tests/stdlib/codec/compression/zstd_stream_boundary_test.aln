@@ -1,0 +1,418 @@
+;;; Zstandard frame-boundary contract for consumers that receive a stream in chunks.
+;;;
+;;; The library decoders take complete ranges rather than incremental feeds, so a
+;;; chunked consumer buffers bytes and retries the range it holds. This suite pins
+;;; exactly what that consumer can rely on: a buffered prefix decodes if and only
+;;; if it ends on a frame boundary, and then it yields precisely the content of
+;;; the frames it contains. Every byte offset of two mixed streams gets checked,
+;;; which covers cuts inside magic numbers, frame headers, block headers, entropy
+;;; bodies and trailing checksums, and a larger stream covers the chunk sizes a
+;;; network or file reader would actually deliver.
+;;;
+;;; Coverage that lives elsewhere stays there. tests/stdlib/codec/zstd_test.aln
+;;; owns entropy tables, budgets, prepared formatted dictionaries and parallel
+;;; framing, zstd_checked_test.aln owns header validation codes, and the mutation
+;;; corpus flips bits in single frames. Here the new ground is the boundary
+;;; property itself, all sixteen skippable magics in one stream, dictionary and
+;;; plain frames side by side, range alignment, and workspace reuse across
+;;; alternating good and bad streams. The neighbouring
+;;; run_zstd_stream_boundary.aln feeds the dictionary-free streams below to
+;;; the reference zstd -dc.
+;;;
+;;; Runs with --strict-types --caps none.
+(import zstd :as z)
+(import zstd_wksp :as zw)
+(import compress_bytes :as b)
+(import result :as res)
+
+;; Encodes a 24-bit little-endian integer as three bytes.
+(def- le24 ((w i64)) -> str (sub (bytes-u32 w) 0 3))
+
+;; Builds a block header from its kind (0 raw, 1 RLE, 3 reserved), regenerated
+;; size and last-block bit.
+(def- blk ((kind i64) (n i64) (last i64)) -> str
+  (le24 (fxor last (fxor (fxshl kind 1) (fxshl n 3)))))
+
+;; Wraps blocks in a frame with an explicit window descriptor, no content size,
+;; and a content checksum only when chk asks for one.
+(def- frame ((wd i64) (blocks str) (plain str) (chk bool)) -> str
+  (cat (bytes-u32 4247762216) (bytes-byte (if chk 4 0)) (bytes-byte wd) blocks
+       (if chk (bytes-u32 (bytes-xxh64-low plain 0 (len plain) 0)) "")))
+
+;; Wraps short content in a single-segment frame, so the one-byte content size
+;; doubles as the window and the header shape differs from frame above.
+(def- single ((blocks str) (plain str) (chk bool)) -> str
+  (cat (bytes-u32 4247762216) (bytes-byte (if chk 36 32)) (bytes-byte (len plain)) blocks
+       (if chk (bytes-u32 (bytes-xxh64-low plain 0 (len plain) 0)) "")))
+
+;; Builds skippable frame i, whose magic is 0x184D2A50 plus i, around pay.
+(def- skip ((i i64) (pay str)) -> str
+  (cat (bytes-u32 (fx+ 407710288 i)) (bytes-u32 (len pay)) pay))
+
+;; Converts one lowercase hex nibble.
+(def- hex-nib ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Materializes a short hex fixture in an affine buffer.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 2)
+      (strbuf-push-byte! out (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))))
+
+;; Reads the even-length hexadecimal constant used for the dictionary frame.
+(def- hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fxshr (len s) 1))))
+
+;; Returns Ok content, or stops the suite with the decoder diagnostic.
+(def- ok ((label str) (r (res/Result str str))) -> str
+  (match r ((res/Ok s) s) ((res/Err e) (error (cat label ": " e)))))
+
+;; Requires an exact diagnostic, since a boundary rejection for the wrong
+;; reason would hide a parser that had already lost its place in the stream.
+(def- reject ((label str) (r (res/Result str str)) (want str)) -> bool
+  (match r
+    ((res/Ok s) (error (cat label ": unexpected success (" (str (len s)) " bytes)")))
+    ((res/Err e) (if (equal e want) t (error (cat label ": got " e ", want " want))))))
+
+;; Requires decoded bytes to match the oracle exactly, length included.
+(def- expect ((label str) (r (res/Result str str)) (want str)) -> bool
+  (let ((got (ok label r)))
+    (if (equal got want) t
+      (error (cat label ": " (str (len got)) " bytes, want " (str (len want)))))))
+
+;; A stream is a list of (wire . content) segments in wire order. Keeping the
+;; segments, rather than only the joined bytes, is what lets the boundary
+;; checks derive their oracle from the construction instead of from a decoder.
+
+;; Joins one side of every segment, wire when w holds and content otherwise.
+(def- join ((segs (list (pair str str))) (w bool) (acc !strbuf)) -> str
+  (if (null segs) (strbuf-to-str acc)
+    (join (cdr segs) w (strbuf-push-str! acc (if w (car (car segs)) (cdr (car segs)))))))
+
+;; Sizes the strbuf join needs so large streams are built in one allocation.
+(def- total ((segs (list (pair str str))) (w bool) (n i64)) -> i64
+  (if (null segs) n
+    (total (cdr segs) w (fx+ n (len (if w (car (car segs)) (cdr (car segs))))))))
+
+;; Returns the joined wire bytes of a stream.
+(def- wire-of ((segs (list (pair str str)))) -> str (join segs t (strbuf-new (total segs t 0))))
+
+;; Returns the joined content of a stream.
+(def- plain-of ((segs (list (pair str str)))) -> str (join segs nil (strbuf-new (total segs nil 0))))
+
+;; Accumulates (wire offset . content length) for the end of every frame.
+(def- bounds-loop ((segs (list (pair str str))) (w i64) (p i64) (acc (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+  (if (null segs) acc
+    (let ((w1 (fx+ w (len (car (car segs))))) (p1 (fx+ p (len (cdr (car segs))))))
+      (bounds-loop (cdr segs) w1 p1 (cons (cons w1 p1) acc)))))
+
+;; Lists every frame boundary of a stream, in no particular order.
+(def- bounds-of ((segs (list (pair str str)))) -> (list (pair i64 i64)) (bounds-loop segs 0 0 nil))
+
+;; Returns the content length a prefix ending at p owes, or -1 when p falls
+;; inside a frame. Offset zero is not a boundary, because an empty range holds
+;; no frame at all.
+(def- boundary-plain ((bs (list (pair i64 i64))) (p i64)) -> i64
+  (cond ((null bs) -1)
+        ((fx= (car (car bs)) p) (cdr (car bs)))
+        (t (boundary-plain (cdr bs) p))))
+
+;; Holds one buffered prefix to the whole contract. A boundary prefix must
+;; decode to its exact content, while any other prefix must fail, since a
+;; consumer that mistook a partial frame for a finished one would drop bytes.
+(def- check-prefix ((label str) (decode (fn (i64) (res/Result str str)))
+                    (bs (list (pair i64 i64))) (plain str) (p i64)) -> bool
+  (let ((k (boundary-plain bs p)))
+    (match (funcall decode p)
+      ((res/Ok got)
+       (cond ((fx< k 0) (error (cat label ": prefix " (str p) " ends inside a frame but decoded")))
+             ((equal got (sub plain 0 k)) t)
+             (t (error (cat label ": prefix " (str p) " gave " (str (len got)) " bytes, want " (str k))))))
+      ((res/Err e)
+       (if (fx< k 0) t (error (cat label ": prefix " (str p) " ends on a boundary but failed: " e)))))))
+
+;; Walks prefixes from p to n inclusive, one byte at a time.
+(def- every-byte ((label str) (decode (fn (i64) (res/Result str str)))
+                  (bs (list (pair i64 i64))) (plain str) (p i64) (n i64)) -> bool
+  (if (fx> p n) t
+    (and (check-prefix label decode bs plain p) (every-byte label decode bs plain (fx+ p 1) n))))
+
+;; Delivers the stream in chunks of c bytes and retries the decoder after each
+;; delivery, exactly as a buffering reader would. The last chunk is short
+;; whenever c does not divide the stream.
+(def- chunked ((label str) (decode (fn (i64) (res/Result str str)))
+               (bs (list (pair i64 i64))) (plain str) (p i64) (c i64) (n i64)) -> bool
+  (let ((q (b/min-size n (fx+ p c))))
+    (and (check-prefix (cat label " chunk " (str c)) decode bs plain q)
+         (if (fx= q n) t (chunked label decode bs plain q c n)))))
+
+;; Runs every listed chunk size over one stream.
+(def- chunk-sizes ((label str) (decode (fn (i64) (res/Result str str)))
+                   (bs (list (pair i64 i64))) (plain str) (cs (list i64)) (n i64)) -> bool
+  (if (null cs) t
+    (and (chunked label decode bs plain 0 (car cs) n)
+         (chunk-sizes label decode bs plain (cdr cs) n))))
+
+;; Pairs skippable magic i, carrying i payload bytes, with a content frame.
+;; Checksums alternate, and so does the block kind, so neighbouring frames
+;; rarely share a shape.
+(def- magic-segs ((i i64)) -> (list (pair str str))
+  (if (fx= i 16) nil
+    (let* ((chk (fx= (fxand i 1) 0))
+           (run (b/repeat-byte (fx+ 65 i) (fx+ i 1)))
+           (text (b/repeat-pattern "boundary!" (fx+ i 3)))
+           (seg (if chk
+                  (cons (single (cat (blk 1 (len run) 1) (bytes-byte (fx+ 65 i))) run t) run)
+                  (cons (frame 64 (cat (blk 0 (len text) 1) text) text nil) text))))
+      (cons (cons (skip i (b/repeat-byte i i)) "") (cons seg (magic-segs (fx+ i 1)))))))
+
+;; The dictionary every dictionary case shares. Only its tail matters, because
+;; the history frame below copies three bytes from three bytes back.
+(def- dict-text () -> str "0123456789XYZ")
+
+;; One compressed block holding no literals and a single sequence that copies
+;; three bytes at distance three. Without a dictionary there is no history to
+;; copy from, which makes the frame unusable rather than merely unlabelled.
+(def- history-frame () -> str (hex "28b52ffd00383d000000015400020006"))
+
+;; Compresses content with the library encoder, so the mixed stream contains
+;; real entropy-coded blocks and not only shapes this file can build by hand.
+(def- encoded ((plain str) (fsz i64)) -> str
+  (ok "encoder" (z/zstd-compress-opts-par plain 3 fsz 1)))
+
+;; Builds the mixed stream. With dict? set, the history frame sits between an
+;; empty checksummed frame and an entropy-coded one. Without it, a raw frame
+;; carrying the same three bytes takes that slot, which keeps the surrounding
+;; structure identical for the reference decoder.
+(def- mixed-segs ((dict? bool)) -> (list (pair str str))
+  (let* ((text (b/repeat-pattern "the quick brown fox 0123456789 " 4096))
+         (multi "RAW_QQQQQQQend")
+         (run (b/repeat-byte 90 300))
+         (tail (b/repeat-byte 33 17)))
+    (list (cons (skip 0 "") "")
+          (cons (frame 0 (blk 0 0 1) "" nil) "")
+          (cons (single (cat (blk 0 3 1) "abc") "abc" nil) "abc")
+          (cons (skip 9 "metadata!") "")
+          (cons (frame 0 (blk 0 0 1) "" t) "")
+          (cons (if dict? (history-frame) (single (cat (blk 0 3 1) "XYZ") "XYZ" t)) "XYZ")
+          (cons (encoded text 4096) text)
+          (cons (frame 64 (cat (blk 1 300 1) "Z") run nil) run)
+          (cons (frame 64 (cat (blk 0 4 0) "RAW_" (blk 1 7 0) "Q" (blk 0 0 0) (blk 0 3 1) "end")
+                       multi t)
+                multi)
+          (cons (skip 3 (b/repeat-byte 46 137)) "")
+          (cons (frame 64 (cat (blk 1 17 1) "!") tail t) tail))))
+
+;; Builds a stream at the scale readers actually buffer. Its blocks hit the
+;; 131072 regenerated ceiling in both raw and RLE form, its skippable payloads
+;; straddle 4096 and 65536, and an entropy-coded frame sits among them.
+(def- large-segs () -> (list (pair str str))
+  (let* ((a (b/repeat-pattern "0123456789abcdef" 131072))
+         (q (b/repeat-byte 81 131072))
+         (c (b/repeat-pattern "trailing bytes off alignment " 137))
+         (first (cat a q c))
+         (d (b/repeat-pattern "second-frame/raw " 65536))
+         (e (b/repeat-byte 69 4096))
+         (second (cat d e))
+         (text (b/repeat-pattern (b/repeat-pattern "entropy coded payload with some variety 0123456789 " 997) 16384))
+         (last (b/repeat-byte 76 131072)))
+    (list (cons (skip 10 (b/repeat-byte 115 4093)) "")
+          (cons (frame 64 (cat (blk 0 131072 0) a (blk 1 131072 0) "Q" (blk 0 (len c) 1) c) first t) first)
+          (cons (skip 11 (b/repeat-byte 116 65535)) "")
+          (cons (frame 64 (cat (blk 0 65536 0) d (blk 1 4096 1) "E") second nil) second)
+          (cons (frame 0 (blk 0 0 1) "" t) "")
+          (cons (encoded text 16384) text)
+          (cons (skip 12 "") "")
+          (cons (frame 56 (cat (blk 1 131072 1) "L") last t) last))))
+
+;; Prepares the shared dictionary, or stops the suite.
+(def- prepared () -> z/Dictionary
+  (match (z/prepare-dict (dict-text)) ((res/Ok d) d) ((res/Err e) (error e))))
+
+;; Proves the boundary property at every offset of the magic sweep and the
+;; mixed dictionary stream, then replays both at the small chunk sizes. One
+;; byte chunks already cover the rest, but naming them keeps the reader sizes
+;; honest if the exhaustive walk ever gets trimmed.
+(def- boundary-sweeps () -> bool
+  (let* ((ms (magic-segs 0)) (mw (wire-of ms)) (mp (plain-of ms)) (mb (bounds-of ms))
+         (xs (mixed-segs t)) (xw (wire-of xs)) (xp (plain-of xs)) (xb (bounds-of xs))
+         (pd (prepared))
+         (dm (lambda ((p i64)) -> (res/Result str str) (z/decompress-range mw 0 p 1048576 8388608)))
+         (dx (lambda ((p i64)) -> (res/Result str str)
+               (z/decompress-prepared-range xw 0 p pd 1048576 8388608))))
+    (and (fx= (length ms) 32)
+         (every-byte "skippable magics" dm mb mp 0 (len mw))
+         (every-byte "mixed dictionary" dx xb xp 0 (len xw))
+         (chunk-sizes "skippable magics" dm mb mp (list 1 3 7 137 4096 65536 131072) (len mw))
+         (chunk-sizes "mixed dictionary" dx xb xp (list 1 3 7 137 4096 65536 131072) (len xw)))))
+
+;; Delivers the large stream at reader-sized chunks. Most cuts land inside a
+;; frame, so the check is that the decoder reports them as incomplete rather
+;; than returning partial content, while cuts on a boundary give exact
+;; bytes. Nothing here bounds the work a retry does, and a retry may well
+;; regenerate the ceiling blocks that precede its cut.
+(def- large-chunks () -> bool
+  (let* ((segs (large-segs)) (w (wire-of segs)) (p (plain-of segs)) (bs (bounds-of segs))
+         (d (lambda ((q i64)) -> (res/Result str str) (z/decompress-range w 0 q 1048576 8388608))))
+    (and (expect "large stream" (z/decompress w) p)
+         (chunk-sizes "large" d bs p (list 137 4096 65536 131072) (len w)))))
+
+;; Flips one bit at offset i, leaving every other byte alone.
+(def- flip ((s str) (i i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; Pins the diagnostic for each structural cut and corruption a chunked reader
+;; can present. Four of the nineteen cases put a valid frame after the fault,
+;; since a decoder that resynchronized onto it would return content instead
+;; of refusing.
+(def- exact-errors () -> bool
+  (let* ((sk (skip 5 "abc"))
+         (raw (frame 64 (cat (blk 0 5 1) "hello") "hello" t))
+         (rle (frame 64 (cat (blk 1 12 1) "Z") (b/repeat-byte 90 12) nil))
+         (pd (prepared))
+         (inflated (cat (bytes-u32 407710293) (bytes-u32 4) "abc"))
+         (id-frame (hex "28b52ffd213700010000")))
+    (and (reject "no bytes buffered" (z/decompress "") "zstd: missing frame")
+         (reject "magic cut at two bytes" (z/decompress (sub raw 0 2)) "zstd: truncated frame magic")
+         (reject "skippable size cut" (z/decompress (sub sk 0 6)) "zstd: truncated skippable frame")
+         (reject "skippable payload cut" (z/decompress (sub sk 0 (fx- (len sk) 1)))
+                 "zstd: truncated skippable frame")
+         (reject "magic only" (z/decompress (sub raw 0 4)) "zstd: missing frame descriptor")
+         (reject "descriptor only" (z/decompress (sub raw 0 5)) "zstd: truncated frame header")
+         (reject "header only" (z/decompress (sub raw 0 6)) "zstd: truncated block header")
+         (reject "block header cut" (z/decompress (sub raw 0 8)) "zstd: truncated block header")
+         (reject "raw payload cut" (z/decompress (sub raw 0 (fx- (len raw) 5))) "zstd: invalid block size")
+         (reject "checksum cut" (z/decompress (sub raw 0 (fx- (len raw) 1)))
+                 "zstd: truncated content checksum")
+         (reject "bad checksum before a valid frame" (z/decompress (cat (flip raw (fx- (len raw) 1)) rle))
+                 "zstd: content checksum mismatch")
+         (reject "bad magic in the second frame"
+                 (z/decompress (cat rle (flip raw 3))) "zstd: invalid frame magic")
+         (reject "reserved descriptor bit"
+                 (z/decompress (cat (bytes-u32 4247762216) (bytes-byte 8) (bytes-byte 0) (blk 0 0 1) rle))
+                 "zstd: reserved frame descriptor bit")
+         (reject "reserved block type" (z/decompress (cat (frame 64 (blk 3 0 1) "" nil) rle))
+                 "zstd: reserved block type")
+         (reject "skippable size swallows the next magic" (z/decompress (cat inflated raw))
+                 "zstd: invalid frame magic")
+         (reject "one trailing byte" (z/decompress (cat rle "!")) "zstd: truncated frame magic")
+         (reject "four trailing bytes" (z/decompress (cat rle "!!!!")) "zstd: invalid frame magic")
+         (reject "history frame without its dictionary" (z/decompress (cat rle (history-frame)))
+                 "zstd: offset exceeds window or available history")
+         (reject "dictionary ID the raw dictionary cannot answer"
+                 (z/decompress-prepared-dict (cat rle id-frame) pd 1024 8388608)
+                 "zstd: missing or mismatched dictionary ID"))))
+
+;; Embeds the mixed stream at one alignment inside junk and checks the exact
+;; range plus both off-by-one ends. A reader that keeps a rolling buffer hands
+;; the decoder ranges like these, rarely at offset zero.
+(def- range-at ((w str) (p str) (pd z/Dictionary) (off i64)) -> bool
+  (let* ((buf (cat (b/repeat-byte 33 off) w (b/repeat-byte 63 19)))
+         (end (fx+ off (len w))))
+    (and (expect (cat "range at " (str off)) (z/decompress-prepared-range buf off end pd 1048576 8388608) p)
+         (reject (cat "range at " (str off) " short by one")
+                 (z/decompress-prepared-range buf off (fx- end 1) pd 1048576 8388608)
+                 "zstd: truncated content checksum")
+         (reject (cat "range at " (str off) " starting late")
+                 (z/decompress-prepared-range buf (fx+ off 1) end pd 1048576 8388608)
+                 "zstd: invalid frame magic")
+         (if (fx= off 0) t
+           (reject (cat "range at " (str off) " starting early")
+                   (z/decompress-prepared-range buf (fx- off 1) end pd 1048576 8388608)
+                   "zstd: invalid frame magic")))))
+
+;; Sweeps range alignments, including offsets that share no factor with any
+;; frame length in the stream.
+(def- ranges ((w str) (p str) (pd z/Dictionary) (offs (list i64))) -> bool
+  (if (null offs) t
+    (and (range-at w p pd (car offs)) (ranges w p pd (cdr offs)))))
+
+;; Runs the alignment sweep over the mixed dictionary stream.
+(def- range-alignments () -> bool
+  (let ((segs (mixed-segs t)))
+    (ranges (wire-of segs) (plain-of segs) (prepared) (list 0 1 3 7 137 4096 65536))))
+
+;; Sequential workspace runner over (wire start end dict output window ok? want)
+;; rows. The same five vectors serve every row, which is the point: a truncated
+;; or corrupt stream must not leave entropy tables, cursors or output bytes that
+;; the next stream can see.
+(zw/def-zctx-wksp-runner wksp-rows!
+  ((rows (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))) (k i64))
+  -> bool ()
+  (zctx ftab fscr htab htab2)
+  ((at (car rows) 0) (at (car rows) 1) (at (car rows) 2) (at (car rows) 3) (at (car rows) 4) (at (car rows) 5))
+  (null rows) t
+  (z1 ft1 fs1 ht1 ht2)
+  (let* ((row (car rows)) (want (at row 7)) (n (z/zctx-decoded-len z1))
+         (got (if (fx> n 0) (bytes-from-tvec (z/zctx-output z1) 0 n) ""))
+         (pass? (if (at row 6)
+                  (and (fx= n (len want)) (equal (z/zctx-err z1) "") (equal got want))
+                  (and (fx< n 0) (equal (z/zctx-err z1) want)))))
+    (if (not pass?)
+      (error (cat "workspace row " (str k) ": len " (str n) ", err " (z/zctx-err z1)
+                  ", want " (if (at row 6) (cat (str (len want)) " bytes") want)))
+      (wksp-rows! (cdr rows) (fx+ k 1) z1 ft1 fs1 ht1 ht2))))
+
+;; Repeats a row cycle n times without rebuilding its strings.
+(def- repeat-rows ((rows (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))) (n i64))
+    -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (if (fx<= n 0) nil (append rows (repeat-rows rows (fx- n 1)))))
+
+;; Places the large row at both ends of twelve cycles of the small rows.
+(def- all-rows ((cycle (list (tuple str i64 i64 z/Dictionary i64 i64 bool str)))
+                (big (tuple str i64 i64 z/Dictionary i64 i64 bool str)))
+    -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (cons big (append (repeat-rows cycle 12) (list big))))
+
+;; Alternates valid, truncated and checksum-bad streams on one workspace, with
+;; the large stream at both ends so the output buffer grows, serves small rows,
+;; and then has to be exact at scale again. Dictionary and plain rows alternate
+;; too, since borrowed dictionary history is state like any other.
+(def workspace-reuse () -> str
+  (let* ((ed (z/empty-dictionary)) (pd (prepared))
+         (ms (magic-segs 0)) (mw (wire-of ms)) (mp (plain-of ms))
+         (xs (mixed-segs t)) (xw (wire-of xs)) (xp (plain-of xs))
+         (ls (large-segs)) (lw (wire-of ls)) (lp (plain-of ls))
+         (bad (flip xw (fx- (len xw) 1)))
+         (rows (all-rows (list (vec xw 0 (len xw) pd 1048576 8388608 t xp)
+                      (vec xw 0 (fx- (len xw) 1) pd 1048576 8388608 nil "zstd: truncated content checksum")
+                      (vec mw 0 (len mw) ed 1048576 8388608 t mp)
+                      (vec bad 0 (len bad) pd 1048576 8388608 nil "zstd: content checksum mismatch")
+                      (vec xw 0 2 pd 1048576 8388608 nil "zstd: truncated frame magic")
+                      (vec (skip 7 "only") 0 12 ed 1048576 8388608 t "")
+                      (vec xw 0 (len xw) ed 1048576 8388608 nil
+                           "zstd: offset exceeds window or available history")
+                      (vec mw 0 (len mw) ed 1048576 8388608 t mp))
+                         (vec lw 0 (len lw) ed 1048576 8388608 t lp))))
+    (if (wksp-rows! rows 0 (z/make-zctx 0) (zw/make-zctx-ftab) (zw/make-zctx-fscr)
+                    (zw/make-zctx-htab) (zw/make-zctx-htab))
+      "ZSTD_STREAM_BOUNDARY_OK workspace" "FAIL workspace")))
+
+;; Appends one stream to the reference batch as its wire length, the SHA-256 of
+;; its content, and then the wire bytes themselves.
+(def- oracle-one ((segs (list (pair str str))) (acc !strbuf)) -> !strbuf
+  (let ((w (wire-of segs)))
+    (strbuf-push-str! (strbuf-push-str! (strbuf-push-u32! acc (len w)) (sha256 (plain-of segs))) w)))
+
+;; Hex-encodes the batch, since the runner reads it from standard output.
+(def- to-hex ((s str) (i i64) (acc !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str acc)
+    (let ((digits "0123456789abcdef") (c (byte s i)))
+      (to-hex s (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! acc (byte digits (fxshr c 4)))
+                           (byte digits (fxand c 15)))))))
+
+;; Exports the three dictionary-free streams for the live zstd -dc check in
+;; run_zstd_stream_boundary.aln. The dictionary stream cannot join them,
+;; because this batch format carries no dictionary, so its raw twin stands in.
+(def oracle-streams-hex () -> str
+  (let* (((a !strbuf) (oracle-one (magic-segs 0) (strbuf-new 1048576)))
+         ((c !strbuf) (oracle-one (mixed-segs nil) a))
+         (batch (strbuf-to-str (oracle-one (large-segs) c))))
+    (to-hex batch 0 (strbuf-new (fxshl (len batch) 1)))))
+
+;; Entry point: boundary sweeps, reader-sized chunks, exact diagnostics, range
+;; alignment and workspace reuse.
+(def main () -> str
+  (if (and (boundary-sweeps) (large-chunks) (exact-errors) (range-alignments)
+           (equal (workspace-reuse) "ZSTD_STREAM_BOUNDARY_OK workspace"))
+    "ZSTD_STREAM_BOUNDARY_OK ALL_TESTS_PASSED" "FAIL zstd_stream_boundary"))
