@@ -1,0 +1,35 @@
+;;; tests/multi_target/fixtures/win64_acr_otp/lanes.aln -- priority lanes of the acr_qos scheduler
+;;; win64_acr_otp_parity_test.aln runs it on Linux and Win64 and compares the transcripts.
+
+(import acr_qos :as qos)
+(import acr_parity :only (chk await-tag leftover in-green))
+
+;; Report task n to boss. Task 0 first waits for open.
+(def- work ((boss pid) (n i64)) -> i64 !actors
+  (if (fx= n 0) (progn (send boss (list 'at-gate (self))) (recv-match ('open 0)))
+    (progn (send boss (list 'ran n)) (fx* n n))))
+
+;; Payloads of the next k (ran n) messages.
+(def- runs ((k i64) acc) !actors
+  (if (fx= k 0) (reverse acc) (runs (fx- k 1) (cons (await-tag 'ran) acc))))
+
+;; Value of a finished task.
+(def- value (s (id i64)) (!io !actors)
+  (match (qos/qos-await s id 60000) ((qos/QosDone _ _ _ v _ _) v) (_ 'other)))
+
+;; With its only worker held, a scheduler queues one task in each lane and then runs them by priority.
+(def- run-all () (!io !fs-ro !exec !actors !try)
+  (let* ((me (self)) (s (qos/qos-sched-start-opts 1 0 1000000 8 (lambda ((n i64)) -> i64 (work me n)))) (g (qos/qos-submit s ':normal 0)))
+    (let* ((gate (await-tag 'at-gate)) (a (qos/qos-submit s ':low 3)) (b (qos/qos-submit s ':normal 2)) (c (qos/qos-submit s ':high 1)))
+      (chk "lanes ids" "(1 2 3 4)" (list g a b c))
+      (send gate 'open)
+      (chk "lanes run by priority" "(1 2 3)" (runs 3 nil))
+      (chk "lanes values" "(0 9 4 1)" (list (value s g) (value s a) (value s b) (value s c))))
+    (chk "lanes stop" "(t -1)" (list (qos/qos-sched-stop s) (qos/qos-submit s ':high 1)))
+    (chk "lanes leave no mail" "none" (leftover))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !dyn !try)
+  (run-all)
+  (in-green run-all)
+  (print "PASS lanes")
+  0)

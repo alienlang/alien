@@ -1,0 +1,497 @@
+;;; tests/multi_target/fixtures/win64_acr_otp/supervision.aln -- gen-server, supervisors, links, monitors and exit signals
+;;; Built for Linux and Win64 by win64_acr_otp_parity_test.aln, which compares the two transcripts.
+
+(import acr_otp :as otp)
+(import acr_supervisor :as sup)
+(import acr_parity :only (chk alive demonitor pause poll-deadline check-deadline await-down await-tag leftover in-green))
+
+;; Send m to an actor whose static protocol does not list it.
+(def- post ((p pid) m) !actors (send p m))
+
+;;; gen-server ---------------------------------------------------------------------------------------------
+
+;; hold blocks until a bare release message, so a caller's timeout does not depend on speed.
+(def- counter-call ((n i64) (req str)) -> (pair i64 str) !actors
+  (cond
+    ((equal req "inc") (cons (fx+ n 1) (str (fx+ n 1))))
+    ((equal req "get") (cons n (str n)))
+    ((equal req "hold") (recv-match ('release (cons n "late"))))
+    (t (error "deliberate server crash"))))
+
+;; Every step depends on the order of the casts.
+(def- counter-cast ((n i64) (d i64)) -> i64 (fx+ (fx* n 2) d))
+
+;; Make n inc calls and report how many were answered.
+(def- client ((parent pid) srv (n i64) (ok i64)) (!io !actors)
+  (if (fx= n 0) (send parent (list 'client ok))
+    (client parent srv (fx- n 1) (if (null (otp/gen-call srv "inc" 60000)) ok (fx+ ok 1)))))
+
+;; Start k clients of 25 calls each.
+(def- start-clients ((parent pid) srv (k i64)) (!io !actors)
+  (if (fx= k 0) t
+    (progn (spawn (lambda () (client parent srv 25 0)) nil) (start-clients parent srv (fx- k 1)))))
+
+;; Sum the payloads of k (tag n) messages.
+(def- sum-tag ((tag sym) (k i64) (acc i64)) -> i64 !actors
+  (if (fx= k 0) acc (sum-tag tag (fx- k 1) (fx+ acc (await-tag tag)))))
+
+;; Calls, casts, a timeout with a late reply, a crash during a call, and a server that is gone.
+(def- test-gen-server () (!io !actors !dyn)
+  (let ((srv (otp/gen-start 1 counter-call counter-cast)))
+    (otp/gen-cast srv 1) (otp/gen-cast srv 0) (otp/gen-cast srv 5)
+    (chk "gen-server casts run in order before a call" "\"17\"" (otp/gen-call srv "get" 60000))
+    (chk "gen-server call times out" "nil" (otp/gen-call srv "hold" 20))
+    (otp/gen-cast srv 1)
+    (post srv 'release)
+    (chk "gen-server drops the late reply" "\"36\"" (otp/gen-call srv "inc" 60000))
+    (chk "gen-server ignores unknown mail" "\"36\"" (progn (post srv 'noise) (otp/gen-call srv "get" 60000)))
+    (start-clients (self) srv 8)
+    (chk "gen-server answers 8 clients" "200" (sum-tag 'client 8 0))
+    (chk "gen-server final state" "\"236\"" (otp/gen-call srv "get" 60000))
+    (monitor srv)
+    (chk "gen-server crash during a call" "nil" (otp/gen-call srv "crash" 60000))
+    (chk "gen-server crash reason" "error" (await-down srv))
+    (chk "gen-server dead call" "nil" (otp/gen-call srv "get" 60000))
+    (chk "gen-server dead stop" "t" (otp/gen-stop srv 60000)))
+  (let ((srv (otp/gen-start 1 counter-call counter-cast)))
+    (monitor srv)
+    (chk "gen-server stop" "t" (otp/gen-stop srv 60000))
+    (chk "gen-server stop reason" "normal" (await-down srv))
+    (chk "gen-server leaves no mail" "none" (leftover))))
+
+;;; Supervisors --------------------------------------------------------------------------------------------
+
+;; Supervised child: reports (up id pid), then waits for one command.
+(def- child ((boss pid) (id sym)) !actors
+  (send boss (list 'up id (self)))
+  (child-loop boss id))
+
+;; crash and quit end the child. Any other message is echoed.
+(def- child-loop ((boss pid) (id sym)) !actors
+  (let ((m (recv)))
+    (cond
+      ((eq m 'crash) (error "deliberate child crash"))
+      ((eq m 'quit) 'done)
+      (t (send boss (list 'echo (list id m))) (child-loop boss id)))))
+
+;; Pid of the next child that reports as id.
+(def- await-up ((id sym)) !actors
+  (recv-match
+    ((list 'up i p) :when (eq i id) p)
+    ((:after 30000) (error (cat "no start of " (str id))))))
+
+;; Await every id and monitor its pid. The caller is then the first watcher of each child. A supervisor stops its children
+;; one at a time and waits for the DOWN of each, which the first watcher gets before it, so the caller sees those deaths
+;; in order. A child that ends by itself is different: its links hear of it before its watchers do, so the supervisor may
+;; already be stopping the others. Take the DOWN of that child by its pid.
+(def- watch-up ((ids (list sym)) acc) !actors
+  (if (null ids) (reverse acc)
+    (let ((p (await-up (car ids))))
+      (monitor p)
+      (watch-up (cdr ids) (cons (list (car ids) p) acc)))))
+
+;; Id under which pid p is listed, or nil.
+(def- id-of (roster p)
+  (cond ((null roster) nil) ((equal (nth 1 (car roster)) p) (car (car roster))) (t (id-of (cdr roster) p))))
+
+;; Pid listed under id.
+(def- pid-of (roster (id sym))
+  (cond ((null roster) (error "unknown child")) ((eq (car (car roster)) id) (nth 1 (car roster))) (t (pid-of (cdr roster) id))))
+
+;; Ids and reasons of the next n deaths, in order of arrival.
+(def- deaths (roster (n i64) acc) !actors
+  (if (fx= n 0) (reverse acc)
+    (deaths roster (fx- n 1)
+      (cons (recv-match
+              ((list 'down p why) :when (not (null (id-of roster p))) (list (id-of roster p) why))
+              ((:after 30000) 'lost)) acc))))
+
+;; Crash the monitored child p and return the reason in its DOWN.
+(def- crash-child (p) !actors
+  (post p 'crash)
+  (await-down p))
+
+;; Crash the child that next reports as id, which nobody watches yet.
+(def- crash-next ((id sym)) !actors
+  (let ((p (await-up id)))
+    (monitor p)
+    (crash-child p)))
+
+;; Each id of the current roster with whether it still has its old pid.
+(def- compare (now old acc)
+  (if (null now) (reverse acc)
+    (let ((e (car now)))
+      (compare (cdr now) old
+        (cons (list (car e) (if (equal (nth 1 e) (pid-of old (car e))) 'kept 'new)) acc)))))
+
+;; Ask a supervisor for its ((id pid) ...) roster.
+(def- roster-of (s) !actors
+  (post s (list 'which-children (self)))
+  (await-tag 'children))
+
+;; Next supervisor notice without its pids: tag and restart count, or tag alone.
+(def- notice () !actors
+  (recv-match
+    ((list 'child-restarted id _ _ n) (list 'child-restarted id n))
+    ((list 'children-restarted how id _ _ n) (list how id n))
+    ((list 'child-done id _) (list 'child-done id))
+    ((list 'sup-max-restarts id _ n) (list 'max-restarts id n))
+    ((list 'sup-stopped _) 'stopped)
+    ((:after 30000) 'lost)))
+
+;; Typed specs for children a, b and c that report to boss.
+(def- specs ((boss pid)) !actors
+  (list (sup/acr-child-spec 'a (lambda () (child boss 'a)))
+        (sup/acr-child-spec 'b (lambda () (child boss 'b)))
+        (sup/acr-child-spec 'c (lambda () (child boss 'c)))))
+
+;; Crash b, then stop the supervisor. extra is the number of siblings that the strategy stops and restarts along with b.
+(def- test-strategy ((how sym) (extra i64) (killed str) (told str) (after str)) (!io !actors !dyn)
+  (let* ((name (cat (str how) " ")) (s (sup/start-supervisor-typed how (specs (self)) 5))
+         (_r (recv-match ((list 'sup-ready _ xs) xs)))
+         (old (watch-up '(a b c) nil)) (b (pid-of old 'b)))
+    (chk (cat name "crash reason") "error" (crash-child b))
+    (chk (cat name "siblings stopped") killed (deaths old extra nil))
+    (chk (cat name "notice") told (notice))
+    (let ((now (roster-of s)))
+      (chk (cat name "roster") after (compare now old nil))
+      (cond ((fx= extra 0) (watch-up '(b) nil)) ((fx= extra 1) (watch-up '(b c) nil)) (t (watch-up '(a b c) nil)))
+      (post (pid-of now 'c) 7)
+      (chk (cat name "restarted child works") "(c 7)" (await-tag 'echo))
+      (monitor s)
+      (post s 'stop)
+      (chk (cat name "stop order") "((c error) (b error) (a error))" (deaths now 3 nil))
+      (chk (cat name "stop notice") "stopped" (notice))
+      (chk (cat name "supervisor exit") "normal" (await-down s)))
+    (chk (cat name "leaves no mail") "none" (leftover))))
+
+;; Crash b until the supervisor gives up: two restarts are allowed, the third crash ends all three children.
+(def- test-intensity () (!io !actors !dyn)
+  (let* ((s (sup/start-supervisor-opts 'one-for-one
+              (list (list 'a child (list (self) 'a)) (list 'b child (list (self) 'b)) (list 'c child (list (self) 'c))) 2 1000))
+         (old (watch-up '(a b c) nil)))
+    (recv-match ((list 'sup-ready _ _) t))
+    (monitor s)
+    (chk "intensity first crash" "error" (crash-child (pid-of old 'b)))
+    (chk "intensity first restart" "(child-restarted b 1)" (notice))
+    (chk "intensity second crash" "error" (crash-next 'b))
+    (chk "intensity second restart" "(child-restarted b 2)" (notice))
+    (chk "intensity third crash" "error" (crash-next 'b))
+    (chk "intensity gives up" "((c error) (a error))" (deaths old 2 nil))
+    (chk "intensity notice" "(max-restarts b 2)" (notice))
+    (chk "intensity supervisor exit" "normal" (await-down s))
+    (chk "intensity leaves no mail" "none" (leftover))))
+
+;; A child that returns is not restarted, and a zero budget allows no crash.
+(def- test-normal-child () (!io !actors !dyn)
+  (let* ((s (sup/start-supervisor-typed 'one-for-one (specs (self)) 0)) (old (watch-up '(a b c) nil)))
+    (recv-match ((list 'sup-ready _ _) t))
+    (post (pid-of old 'b) 'quit)
+    (chk "normal exit reason" "normal" (await-down (pid-of old 'b)))
+    (chk "normal exit notice" "(child-done b)" (notice))
+    (chk "normal exit roster" "((a kept) (c kept))" (compare (roster-of s) old nil))
+    (monitor s)
+    (chk "zero budget crash" "error" (crash-child (pid-of old 'a)))
+    (chk "zero budget stops the rest" "((c error))" (deaths old 1 nil))
+    (chk "zero budget notice" "(max-restarts a 0)" (notice))
+    (chk "zero budget supervisor exit" "normal" (await-down s))))
+
+;; Own a supervisor whose children report to boss, and end as told.
+(def- owner ((boss pid)) (!io !actors)
+  (let ((s (sup/start-supervisor-typed 'one-for-one (specs boss) 5)))
+    (sup/link s)
+    (send boss (list 'owned s))
+    (if (eq (recv-match ('quit 'quit) ('crash 'crash)) 'quit) 'done (error "deliberate owner crash"))))
+
+;; The end of its linked owner takes a supervisor and all its children down, last child first.
+(def- test-owner ((cmd sym) (sup-why str)) (!io !actors)
+  (let* ((me (self)) (o (spawn (lambda () (owner me)) nil)) (s (await-tag 'owned)) (kids (watch-up '(a b c) nil)))
+    (monitor s)
+    (post o cmd)
+    (chk (cat "owner " (str cmd) " tears down") "((c error) (b error) (a error))" (deaths kids 3 nil))
+    (chk (cat "owner " (str cmd) " supervisor exit") sup-why (await-down s))))
+
+;; Invalid supervisor arguments fail in the caller, before anything starts.
+(def- test-bad-supervisors () (!io !actors !dyn !try)
+  (let ((why (lambda (f) (let ((r (xa-try f))) (if (eq (at r 0) 'err) (at r 1) 'accepted)))) (me (self)))
+    (chk "supervisor strategy" "\"supervisor: unsupported strategy: all-for-none\""
+      (funcall why (lambda () (sup/start-supervisor-typed 'all-for-none (specs me) 1))))
+    (chk "supervisor duplicate id" "\"supervisor: duplicate child id: a\""
+      (funcall why (lambda () (sup/start-supervisor-typed 'one-for-one (append (specs me) (specs me)) 1))))
+    (chk "supervisor budget" "\"supervisor: max-restarts must be >= 0, got: -1\""
+      (funcall why (lambda () (sup/start-supervisor-typed 'one-for-one (specs me) -1))))
+    (chk "supervisor failures start nothing" "none" (leftover))))
+
+;; Ids of a dynamic supervisor's children.
+(def- dyn-ids (s) (!io !actors !dyn) (map-list car (otp/dyn-sup-which-children s) nil))
+
+;; Apply f to each element.
+(def- map-list (f xs acc) !dyn
+  (if (null xs) (reverse acc) (map-list f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Start, crash, terminate and list children by id, then exceed the budget.
+(def- test-dyn-sup () (!io !actors !dyn)
+  (let* ((me (self)) (s (otp/dyn-sup-start 2 1000 (lambda ((id sym)) (child me id)))))
+    (monitor s)
+    (otp/dyn-sup-start-child s 'x) (otp/dyn-sup-start-child s 'y) (otp/dyn-sup-start-child s 'z)
+    (chk "dyn-sup children" "(x y z)" (dyn-ids s))
+    (chk "dyn-sup taken id" "nil" (otp/dyn-sup-start-child s 'x))
+    (let ((old (watch-up '(x y z) nil)))
+      (chk "dyn-sup terminate" "t" (otp/dyn-sup-terminate-child s 'y))
+      (chk "dyn-sup terminated reason" "error" (await-down (pid-of old 'y)))
+      (chk "dyn-sup terminate again" "nil" (otp/dyn-sup-terminate-child s 'y))
+      (chk "dyn-sup crash reason" "error" (crash-child (pid-of old 'x)))
+      (let ((x2 (await-up 'x)))
+        (chk "dyn-sup restart has a new pid" "nil" (equal x2 (pid-of old 'x)))
+        (chk "dyn-sup after a restart" "(x z)" (dyn-ids s))
+        (post (pid-of old 'z) 'quit)
+        (chk "dyn-sup normal reason" "normal" (await-down (pid-of old 'z)))
+        (post x2 'crash)
+        (post (await-up 'x) 'crash)
+        (chk "dyn-sup gives up" "normal" (await-down s))
+        (chk "dyn-sup dead call" "nil" (otp/dyn-sup-start-child s 'q)))))
+  (let* ((me (self)) (s (otp/dyn-sup-start 2 1000 (lambda ((id sym)) (child me id)))))
+    (otp/dyn-sup-start-child s 'x) (otp/dyn-sup-start-child s 'y)
+    (let ((kids (watch-up '(x y) nil)))
+      (chk "dyn-sup stop" "t" (otp/dyn-sup-stop s))
+      (chk "dyn-sup stop kills" "(error error)" (list (await-down (pid-of kids 'x)) (await-down (pid-of kids 'y)))))
+    (chk "dyn-sup leaves no mail" "none" (leftover))))
+
+;;; Links, monitors and exit signals -----------------------------------------------------------------------
+
+;; Answer pings, and forward trapped exits to boss as (trapped reason). trap says whether to trap.
+(def- target ((boss pid) (trap bool)) !actors
+  (sup/trap-exit trap)
+  (send boss (list 'ready t))
+  (target-loop boss))
+
+;; Commands link, unlink, crash and quit act on this actor. join is a link without an answer, for one that may end it.
+(def- target-loop ((boss pid)) !actors
+  (recv-match
+    ((list 'exit _ why) (send boss (list 'trapped why)) (target-loop boss))
+    ((list 'link p) (sup/link p) (send boss (list 'ready t)) (target-loop boss))
+    ((list 'join p) (sup/link p) (target-loop boss))
+    ((list 'unlink p) (sup/unlink p) (send boss (list 'ready t)) (target-loop boss))
+    ('ping (send boss (list 'pong t)) (target-loop boss))
+    ('crash (error "deliberate target crash"))
+    ('quit 'done)))
+
+;; Start a monitored target.
+(def- new-target ((trap bool)) !actors
+  (let* ((me (self)) (p (spawn (lambda () (target me trap)) nil)))
+    (monitor p)
+    (await-tag 'ready)
+    p))
+
+;; Run command m on target p and wait until it took effect.
+(def- tell ((p pid) m) !actors (send p m) (await-tag 'ready))
+
+;; alive after answering a ping, or the reason p died with.
+(def- probe ((p pid)) !actors
+  (send p 'ping)
+  (recv-match ((list 'pong _) 'alive) ((list 'down q why) :when (equal q p) why) ((:after 30000) 'lost)))
+
+;; Kill a target that is still alive and take its DOWN.
+(def- end-target ((p pid)) !actors
+  (if (alive p) (progn (sup/exit-actor p 'kill) (await-down p)) nil))
+
+;; Check that p survives, and end it, when want is alive. Else wait for its DOWN and check the reason: a ping proves nothing
+;; about a target that has to die, because it may still answer one before the signal takes effect.
+(def- check-fate ((p pid) (name str) (want str)) (!io !actors)
+  (if (equal want "alive") (progn (chk name want (probe p)) (end-target p)) (chk name want (await-down p))))
+
+;; What signal why does to a target.
+(def- test-signal ((trap bool) why (want str)) (!io !actors)
+  (let ((p (new-target trap)) (name (cat "signal " (str why) (if trap " trapped" " not trapped"))))
+    (sup/exit-actor p why)
+    (if (and trap (not (eq why 'kill))) (chk (cat name " message") (format-sexp why) (await-tag 'trapped)) t)
+    (check-fate p name want)))
+
+;; What the end of one linked actor does to the other. cmd ends the first.
+(def- test-link ((trap bool) (cmd sym) (want str)) (!io !actors)
+  (let ((a (new-target nil)) (b (new-target trap)) (name (cat "link " (str cmd) (if trap " trapped" " not trapped"))))
+    ;; Link from either side: the link must work in both directions.
+    (if trap (tell a (list 'link b)) (tell b (list 'link a)))
+    (if (eq cmd 'kill) (sup/exit-actor a 'kill) (send a cmd))
+    (chk (cat name " first") (if (eq cmd 'quit) "normal" "error") (await-down a))
+    (if trap (chk (cat name " message") (if (eq cmd 'quit) "normal" "error") (await-tag 'trapped)) t)
+    (check-fate b name want)))
+
+;; Unlinking, links to the dead, and a link made twice.
+(def- test-link-edges () (!io !actors)
+  (let ((a (new-target nil)) (b (new-target nil)) (dead (new-target nil)))
+    (send dead 'quit)
+    (chk "dead target" "normal" (await-down dead))
+    (tell a (list 'link b)) (tell a (list 'link b)) (tell b (list 'unlink a))
+    (send a 'crash)
+    (chk "unlinked first" "error" (await-down a))
+    (chk "unlinked peer" "alive" (probe b))
+    (send b (list 'join dead))
+    (chk "link to the dead" "error" (await-down b)))
+  (let ((c (new-target t)) (dead (new-target nil)))
+    (send dead 'quit)
+    (await-down dead)
+    (send c (list 'join dead))
+    (chk "trapped link to the dead" "noproc" (await-tag 'trapped))
+    (sup/exit-actor c 'kill)
+    (chk "killed trapper" "error" (await-down c)))
+  (chk "links leave no mail" "none" (leftover)))
+
+;; Node of a linked tree: spawn-link kids nodes below, down to depth, and report every pid.
+(def- node ((boss pid) (depth i64) (kids i64) (trap bool)) !actors
+  (sup/trap-exit (and trap (fx= depth 1)))
+  (node-kids boss depth kids kids trap)
+  (send boss (list 'node (list depth (self))))
+  (target-loop boss))
+
+;; Start the k remaining children of a node.
+(def- node-kids ((boss pid) (depth i64) (k i64) (kids i64) (trap bool)) !actors
+  (if (or (fx= depth 0) (fx= k 0)) t
+    (progn (sup/spawn-link (lambda () (node boss (fx- depth 1) kids trap))) (node-kids boss depth (fx- k 1) kids trap))))
+
+;; Collect and monitor n (depth pid) reports.
+(def- tree-nodes ((n i64) acc) !actors
+  (if (fx= n 0) acc
+    (let ((e (await-tag 'node))) (monitor (nth 1 e)) (tree-nodes (fx- n 1) (cons e acc)))))
+
+;; First reported pid at depth.
+(def- at-depth (nodes (depth i64))
+  (if (fx= (car (car nodes)) depth) (nth 1 (car nodes)) (at-depth (cdr nodes) depth)))
+
+;; Number of nodes whose next DOWN reports error.
+(def- count-errors (nodes (acc i64)) !actors
+  (if (null nodes) acc
+    (count-errors (cdr nodes) (if (eq (await-down (nth 1 (car nodes))) 'error) (fx+ acc 1) acc))))
+
+;; A crash anywhere ends the whole tree of 40 actors, unless the actors one above the leaves trap exits.
+(def- test-tree () (!io !actors)
+  (let* ((me (self)) (_r (spawn (lambda () (node me 3 3 nil)) nil)) (nodes (tree-nodes 40 nil)))
+    (send (at-depth nodes 0) 'crash)
+    (chk "tree leaf crash ends every node" "40" (count-errors nodes 0)))
+  (let* ((me (self)) (_r (spawn (lambda () (node me 3 3 nil)) nil)) (nodes (tree-nodes 40 nil)))
+    (sup/exit-actor (at-depth nodes 3) 'kill)
+    (chk "tree root kill ends every node" "40" (count-errors nodes 0)))
+  (let* ((me (self)) (r (spawn (lambda () (node me 2 2 t)) nil)) (nodes (tree-nodes 7 nil)))
+    (send (at-depth nodes 0) 'crash)
+    (chk "tree trap boundary" "error" (await-tag 'trapped))
+    (chk "tree root survives" "alive" (probe r))
+    (sup/exit-actor r 'kill)
+    ;; Both trapping nodes hear of the root and live on, with the three leaves that are left.
+    (chk "tree traps the root's end" "(error error)" (list (await-tag 'trapped) (await-tag 'trapped)))
+    (chk "tree second level survives" "alive" (probe (at-depth nodes 1)))
+    (kill-depth nodes 1)
+    (chk "tree without its traps ends" "7" (count-errors nodes 0)))
+  (chk "trees leave no mail" "none" (leftover)))
+
+;; Kill every node at depth.
+(def- kill-depth (nodes (depth i64)) !actors
+  (cond
+    ((null nodes) t)
+    ((fx= (car (car nodes)) depth) (sup/exit-actor (nth 1 (car nodes)) 'kill) (kill-depth (cdr nodes) depth))
+    (t (kill-depth (cdr nodes) depth))))
+
+;; One DOWN per monitor, noproc for the dead, and a flush that leaves nothing behind.
+(def- test-monitors () (!io !actors)
+  (let ((p (new-target nil)))
+    (monitor p) (monitor p)
+    (chk "monitored pid is alive" "t" (alive p))
+    (send p 'quit)
+    (chk "one DOWN for each monitor" "(normal normal normal)" (list (await-down p) (await-down p) (await-down p)))
+    (chk "no further DOWN" "none" (leftover))
+    (chk "dead pid" "nil" (alive p))
+    (send p 'ping)
+    (chk "send to the dead is dropped" "none" (leftover))
+    (monitor p)
+    (chk "monitor of the dead" "noproc" (await-down p))
+    (chk "signal to the dead" "nil" (progn (sup/exit-actor p 'kill) (alive p))))
+  ;; Local monitors cannot be cancelled: demonitor accepts the call, the DOWN still comes, and a flush removes it.
+  (let ((p (new-target nil)))
+    (chk "demonitor without a reference" "(t t)" (list (demonitor 0) (demonitor 1073741823)))
+    (send p 'crash)
+    (chk "DOWN after demonitor" "error" (await-down p))
+    (chk "flushed" "none" (leftover))))
+
+;;; Registry -----------------------------------------------------------------------------------------------
+
+;; Names of live actors. A name goes away with its owner's DOWN.
+(def- registry (names) !actors
+  (recv-match
+    ((list 'register from name p)
+     (let ((free (null (get-or names name nil))))
+       (if free (monitor p) nil)
+       (send from (list 'registered free))
+       (registry (if free (put names name p) names))))
+    ((list 'whereis from name) (send from (list 'found (get-or names name nil))) (registry names))
+    ((list 'down p _) (registry (drop-pid names (map-keys names) p)))
+    ('stop 'done)))
+
+;; Remove every name of pid p.
+(def- drop-pid (names (ks (list str)) p)
+  (if (null ks) names (drop-pid (if (equal (get names (car ks)) p) (del names (car ks)) names) (cdr ks) p)))
+
+;; Register p under name, trying again until deadline while a dead owner still holds it.
+(def- claim ((reg pid) (name str) p (deadline i64)) (!io !actors)
+  (send reg (list 'register (self) name p))
+  (if (await-tag 'registered) t
+    (progn (check-deadline deadline (cat "the name " name)) (pause 1) (claim reg name p deadline))))
+
+;; Supervised service that registers itself before it reports.
+(def- service ((reg pid) (boss pid) (name str)) (!io !actors)
+  (claim reg name (self) (poll-deadline))
+  (child boss (sym name)))
+
+;; Pid registered as name, or nil.
+(def- whereis ((reg pid) (name str)) !actors
+  (send reg (list 'whereis (self) name))
+  (await-tag 'found))
+
+;; A restarted service takes its name back, and callers reach it by name.
+(def- test-registry () (!io !actors !dyn)
+  (let* ((me (self)) (reg (spawn (lambda () (registry (make-map))) nil))
+         (s (sup/start-supervisor-typed 'one-for-one
+              (list (sup/acr-child-spec 'db (lambda () (service reg me "db")))
+                    (sup/acr-child-spec 'web (lambda () (service reg me "web")))) 5))
+         (_r (recv-match ((list 'sup-ready _ _) t)))
+         (db (await-up 'db)) (web (await-up 'web)))
+    (chk "registry finds both" "(t t)" (list (equal (whereis reg "db") db) (equal (whereis reg "web") web)))
+    (send reg (list 'register me "db" me))
+    (chk "registry refuses a taken name" "nil" (await-tag 'registered))
+    (chk "registry unknown name" "nil" (whereis reg "none"))
+    (post (whereis reg "db") 'crash)
+    (let ((db2 (await-up 'db)))
+      (chk "registry new owner" "(t nil)" (list (equal (whereis reg "db") db2) (equal db db2)))
+      (chk "registry keeps the sibling" "t" (equal (whereis reg "web") web))
+      (chk "registry restart notice" "(child-restarted db 1)" (notice))
+      (post (whereis reg "db") 42)
+      (chk "registry routes by name" "(db 42)" (await-tag 'echo)))
+    (post s 'stop)
+    (chk "registry supervisor stop" "stopped" (notice))
+    (send reg 'stop)))
+
+;; All sections, from a green actor and from the native main thread.
+(def- run-all ((from str)) (!io !actors !dyn !try)
+  (print (cat "--- from " from))
+  (test-gen-server)
+  (test-strategy 'one-for-one 0 "nil" "(child-restarted b 1)" "((a kept) (b new) (c kept))")
+  (test-strategy 'rest-for-one 1 "((c error))" "(rest-for-one b 1)" "((a kept) (b new) (c new))")
+  (test-strategy 'one-for-all 2 "((c error) (a error))" "(one-for-all b 1)" "((a new) (b new) (c new))")
+  (test-intensity)
+  (test-normal-child)
+  (test-owner 'quit "normal")
+  (test-owner 'crash "error")
+  (test-bad-supervisors)
+  (test-dyn-sup)
+  (test-signal nil 'normal "alive") (test-signal nil 'shutdown "error") (test-signal nil 'kill "error")
+  (test-signal t 'normal "alive") (test-signal t 'shutdown "alive") (test-signal t 'kill "error")
+  (test-link nil 'quit "alive") (test-link nil 'crash "error") (test-link nil 'kill "error")
+  (test-link t 'quit "alive") (test-link t 'crash "alive") (test-link t 'kill "alive")
+  (test-link-edges)
+  (test-tree)
+  (test-monitors)
+  (test-registry))
+
+(def xa-cli-main () -> i64 (!io !actors !dyn !try)
+  (run-all "main")
+  (in-green (lambda () (run-all "green")))
+  (print "PASS supervision")
+  0)

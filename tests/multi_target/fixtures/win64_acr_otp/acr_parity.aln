@@ -1,0 +1,64 @@
+;;; tests/multi_target/fixtures/win64_acr_otp/acr_parity.aln -- Transcript helpers for the Win64 ACR OTP parity fixtures
+;;; Every line states a label and a value that no schedule may change. A value other than the expected one ends the
+;;; program, so a mistake that both targets share cannot pass as parity.
+
+(module acr_parity
+  (export chk alive demonitor pause poll-deadline check-deadline await-down await-tag leftover in-green)
+
+  ;; Hook stub that the ACR pass rewrites to rt_acr_pid_alive.
+  (def- __acr_rt_pid_alive ((p pid)) -> bool !actors
+    (let ((me (self))) (if (eq p me) t (pidp p))))
+
+  ;; Hook stub that the ACR pass rewrites to rt_acr_demonitor.
+  (def- __acr_rt_demonitor ((ref i64)) -> bool !actors
+    (let ((me (self))) (if (pidp me) (fx>= ref 0) nil)))
+
+  ;; True while p is running.
+  (def alive ((p pid)) -> bool !actors (__acr_rt_pid_alive p))
+
+  ;; Cancel monitor ref. A local monitor has no reference and stays in place.
+  (def demonitor ((ref i64)) -> bool !actors (__acr_rt_demonitor ref))
+
+  ;; Print label and value, or fail when the value is not written as want. Never pass a pid: its number varies.
+  (def (chk a) ((label str) (want str) (got a)) -> bool !io
+    (let ((g (format-sexp got)))
+      (if (equal g want) (progn (print (cat label " " g)) t)
+        (progn
+          (print (cat "MISMATCH " label ": got " g ", want " want))
+          (error (cat "parity mismatch: " label))))))
+
+  ;; Let ms milliseconds pass without taking any message.
+  (def pause ((ms i64)) -> bool !actors
+    (recv-match ('acr-parity-never nil) ((:after ms) t)))
+
+  ;; Time at which a poll loop that starts now has to give up: 30 seconds from now.
+  (def poll-deadline () -> i64 !io (fx+ (sys-time-ns) 30000000000))
+
+  ;; Fail once deadline has passed. what names the thing that the poll loop waits for.
+  (def check-deadline ((deadline i64) (what str)) -> bool !io
+    (if (fx> (sys-time-ns) deadline) (error (cat "timed out waiting for " what)) t))
+
+  ;; Reason in the next DOWN of p, or lost after 30 seconds.
+  (def await-down ((p pid)) -> sym !actors
+    (recv-match
+      ((list 'down q why) :when (equal q p) why)
+      ((:after 30000) 'lost)))
+
+  ;; Payload x of the next (tag x) message, or lost after 30 seconds.
+  (def await-tag ((tag sym)) !actors
+    (recv-match
+      ((list tg x) :when (eq tg tag) x)
+      ((:after 30000) 'lost)))
+
+  ;; none when the mailbox is empty, else its first message, which then shows up in the mismatch.
+  (def leftover () !actors
+    (recv-match (m m) ((:after 0) 'none)))
+
+  ;; Run body in a green actor and wait for it. Its failure fails the caller. The actor starts only once it is monitored,
+  ;; because the monitor of an actor that has already ended reports noproc.
+  (def in-green (body) -> bool (!actors !dyn)
+    (let ((p (spawn (lambda () (progn (recv-match ('go t)) (funcall body))) nil)))
+      (monitor p)
+      (send p 'go)
+      (if (eq (recv-match ((list 'down q why) :when (equal q p) why)) 'normal) t
+        (error "green section failed")))))

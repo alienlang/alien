@@ -1,0 +1,40 @@
+;;; tests/multi_target/fixtures/win64_acr_otp/names.aln -- the acr_cluster name registry on one node
+;;; win64_acr_otp_parity_test.aln runs it on Linux with ALIEN_NODE_COOKIE set. While Win64 refuses node-listen, the test
+;;; checks that refusal instead.
+
+(import acr_cluster :as cluster)
+(import acr_parity :only (chk await-down pause poll-deadline check-deadline leftover))
+
+;; Crash when told to.
+(def- service () !actors (recv-match ('crash (error "deliberate service crash"))))
+
+;; Try ports until one is free.
+(def- start ((port i64) (tries i64)) (!net !actors !try)
+  (let ((r (xa-try (lambda () (cluster/cluster-start 7 port)))))
+    (cond ((eq (at r 0) 'ok) (at r 1)) ((fx= tries 0) (error (at r 1))) (t (start (fx+ port 13) (fx- tries 1))))))
+
+;; Wait until name is free again, but not beyond deadline.
+(def- await-free (c (name str) (deadline i64)) (!io !actors)
+  (if (null (cluster/cluster-whereis c name)) 'free
+    (progn (check-deadline deadline "a free name") (pause 1) (await-free c name deadline))))
+
+;; A name follows its owner, and is free again once the owner is dead.
+(def- run-all (c) (!io !actors)
+  (let ((a (spawn service nil)) (b (spawn service nil)))
+    (chk "names register" "t" (cluster/cluster-register c "db" a))
+    (chk "names lookup" "(t nil)" (list (equal (cluster/cluster-whereis c "db") a) (cluster/cluster-whereis c "none")))
+    (monitor a)
+    (send a 'crash)
+    (chk "names owner crash" "error" (await-down a))
+    (chk "names free after a crash" "free" (await-free c "db" (poll-deadline)))
+    (chk "names register again" "t" (cluster/cluster-register c "db" b))
+    (chk "names new owner" "t" (equal (cluster/cluster-whereis c "db") b))
+    (chk "names unregister" "(t nil)" (list (cluster/cluster-unregister c "db") (cluster/cluster-whereis c "db")))
+    (chk "names nodes" "(7)" (cluster/cluster-nodes c))
+    (chk "names stop" "t" (cluster/cluster-stop c))
+    (chk "names leave no mail" "none" (leftover))))
+
+(def xa-cli-main () -> i64 (!io !net !actors !try)
+  (run-all (start (fx+ 20000 (mod (fx/ (sys-time-ns) 1000) 30000)) 50))
+  (print "PASS names")
+  0)

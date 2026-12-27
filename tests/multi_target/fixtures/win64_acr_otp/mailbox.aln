@@ -1,0 +1,289 @@
+;;; tests/multi_target/fixtures/win64_acr_otp/mailbox.aln -- selective receive, timers, large messages and full mailboxes
+;;; Built for Linux and Win64 by win64_acr_otp_parity_test.aln, which compares the two transcripts.
+;;; With the argument cap it runs only the full mailbox checks, which need ALIEN_ACR_MAX_MBOX=8.
+
+(import acr_linear :as lin)
+(import acr_supervisor :as sup)
+(import acr_parity :only (chk alive pause poll-deadline check-deadline await-down await-tag leftover in-green))
+
+;; Text of the error that f raises, or ok.
+(def- outcome (f) (!try !dyn)
+  (let ((r (xa-try f))) (if (eq (at r 0) 'err) (at r 1) 'ok)))
+
+;;; Selective receive --------------------------------------------------------------------------------------
+
+;; Every message now in the mailbox, in the order recv returns them.
+(def- drain (acc) !actors
+  (let ((m (recv-timeout 0))) (if (null m) (reverse acc) (drain (cons (cdr m) acc)))))
+
+;; Messages taken out of order leave the others in their order of arrival.
+(def- test-selective () (!io !actors)
+  (let ((me (self)))
+    (send me '(tag 1 "a")) (send me '(tag 2 "b")) (send me 'plain) (send me '(tag 3 "c")) (send me nil)
+    (send me '(tag 4 "d")) (send me 2.5) (send me '(other 9))
+    (chk "select by guard" "\"c\"" (recv-match ((list 'tag n s) :when (fx= n 3) s)))
+    (chk "select oldest match" "\"b\"" (recv-match ((list 'tag n s) :when (fx= (fxand n 1) 0) s)))
+    (chk "select nil" "matched" (recv-match (nil 'matched)))
+    (chk "select with a timeout keeps the mail" "late" (recv-match ('never 'found) ((:after 5) 'late)))
+    (chk "select with a poll keeps the mail" "empty" (recv-match ('never 'found) ((:after 0) 'empty)))
+    (send me 'last)
+    (chk "skipped messages keep their order" "((tag 1 \"a\") plain (tag 4 \"d\") 2.5 (other 9) last)" (drain nil))
+    ;; A receive inside the body of another receive sees what the outer one skipped.
+    (send me 'x) (send me '(outer 1)) (send me 'y) (send me '(inner 2)) (send me 'z)
+    (chk "nested receive" "(1 2 x)" (recv-match ((list 'outer a) (recv-match ((list 'inner b) (list a b (recv)))))))
+    (chk "nested receive leaves the rest" "(y z)" (drain nil))
+    ;; Urgent mail first, then the rest in order.
+    (send me '(job 1)) (send me '(job 2)) (send me '(urgent 3)) (send me '(job 4)) (send me '(urgent 5))
+    (chk "urgent first" "((urgent 3) (urgent 5) (job 1) (job 2) (job 4))" (by-priority nil))))
+
+;; Take urgent messages before all others until none is left.
+(def- by-priority (acc) !actors
+  (let ((m (recv-match ((list 'urgent n) (list 'urgent n)) ((:after 0) (recv-match (m m) ((:after 0) nil))))))
+    (if (null m) (reverse acc) (by-priority (cons m acc)))))
+
+;; Send (from i) for i up to n.
+(def- count-up ((to pid) (from i64) (i i64) (n i64)) !actors
+  (if (fx= i n) t (progn (send to (list from i)) (count-up to from (fx+ i 1) n))))
+
+;; Start senders k down to 1 with n messages each.
+(def- start-senders ((to pid) (k i64) (n i64)) !actors
+  (if (fx= k 0) t (progn (spawn (lambda () (count-up to k 0 n)) nil) (start-senders to (fx- k 1) n))))
+
+;; How many of sender from's n messages arrive in the order it sent them.
+(def- in-order ((from i64) (i i64) (n i64) (ok i64)) !actors
+  (if (fx= i n) ok
+    (let ((got (recv-match ((list f x) :when (equal f from) x) ((:after 30000) -1))))
+      (in-order from (fx+ i 1) n (if (fx= got i) (fx+ ok 1) ok)))))
+
+;; In-order messages of senders k down to 1, one sender at a time.
+(def- each-in-order ((k i64) (n i64) (acc i64)) !actors
+  (if (fx= k 0) acc (each-in-order (fx- k 1) n (fx+ acc (in-order k 0 n 0)))))
+
+;; Eight senders interleave as they like. Reading one sender at a time stashes everyone else's messages.
+(def- test-senders () (!io !actors)
+  (start-senders (self) 8 250)
+  (chk "each sender keeps its order" "2000" (each-in-order 8 250 0))
+  (count-up (self) 1 0 3000)
+  (send (self) 'needle)
+  (chk "match behind 3000 messages" "found" (recv-match ('needle 'found)))
+  (chk "stash of 3000 keeps its order" "3000" (in-order 1 0 3000 0))
+  (chk "senders leave no mail" "none" (leftover)))
+
+;;; Timers -------------------------------------------------------------------------------------------------
+
+;; Run f and report its value with whether at least ms milliseconds went by.
+(def- timed ((ms i64) f) (!io !dyn)
+  (let* ((t0 (sys-time-ns)) (v (funcall f))) (list v (fx>= (fx- (sys-time-ns) t0) (fx* ms 1000000)))))
+
+;; Send noise until told to stop.
+(def- noise ((to pid)) !actors
+  (send to 'noise)
+  (recv-match ('stop 'done) ((:after 1) (noise to))))
+
+;; Take any noise in the mailbox.
+(def- drop-noise () !actors
+  (recv-match ('noise (drop-noise)) ((:after 0) t)))
+
+;; Sleep for i mod 13 ms, report i, and start the next sleeper.
+(def- start-sleepers ((boss pid) (i i64)) !actors
+  (if (fx= i 0) t
+    (progn (spawn (lambda () (pause (mod i 13)) (send boss (list 'woke i))) nil) (start-sleepers boss (fx- i 1)))))
+
+;; Sum of n (woke i) reports.
+(def- sum-woke ((n i64) (acc i64)) !actors
+  (if (fx= n 0) acc (sum-woke (fx- n 1) (fx+ acc (await-tag 'woke)))))
+
+;; Echo a message after ms milliseconds.
+(def- later ((to pid) (ms i64) m) !actors
+  (spawn (lambda () (pause ms) (send to m)) nil))
+
+;; Timeouts never fire early, mail beats a long timeout, and unmatched mail does not extend one.
+(def- test-timers () (!io !actors !dyn)
+  (let ((me (self)))
+    (chk "poll of an empty mailbox" "nil" (recv-timeout 0))
+    (send me nil)
+    (chk "poll finds nil" "(ok)" (recv-timeout 0))
+    (chk "timeout is not early" "(late t)" (timed 30 (lambda () (recv-match ('never 'found) ((:after 30) 'late)))))
+    (chk "recv-timeout is not early" "(nil t)" (timed 15 (lambda () (recv-timeout 15))))
+    (chk "timeouts add up" "(t t)" (timed 40 (lambda () (progn (pause 10) (pause 10) (pause 10) (pause 10)))))
+    (later me 10 '(mail 7))
+    (chk "mail beats a timeout" "7" (recv-match ((list 'mail x) x) ((:after 60000) 'late)))
+    (later me 10 'wake)
+    (chk "mail wakes a plain receive" "wake" (recv))
+    ;; The wait above ended early, so its timer must not disturb this one.
+    (chk "no stale timer" "(late t)" (timed 25 (lambda () (recv-match ('never 'found) ((:after 25) 'late)))))
+    (let ((n (spawn (lambda () (noise me)) nil)))
+      (monitor n)
+      (chk "noise does not extend a timeout" "(late t)" (timed 40 (lambda () (recv-match ('never 'found) ((:after 40) 'late)))))
+      (send n 'stop)
+      (chk "noise ends" "normal" (await-down n))
+      (drop-noise))
+    (start-sleepers me 400)
+    (chk "400 sleepers wake once each" "80200" (sum-woke 400 0))
+    (chk "timers leave no mail" "none" (leftover))))
+
+;;; Large messages -----------------------------------------------------------------------------------------
+
+;; Pass each message on to next, or stop.
+(def- relay ((next pid)) !actors
+  (let ((m (recv))) (if (eq m 'stop) 'done (progn (send next m) (relay next)))))
+
+;; Send m around a ring of three actors and return what comes back.
+(def- around (m) !actors
+  (let* ((me (self)) (c (spawn relay (list me))) (b (spawn relay (list c))) (a (spawn relay (list b))))
+    (send a (list 'ring m))
+    (let ((got (await-tag 'ring))) (send a 'stop) (send b 'stop) (send c 'stop) got)))
+
+;; Repeat s 2^k times.
+(def- double ((s str) (k i64)) -> str (if (fx= k 0) s (double (cat s s) (fx- k 1))))
+
+;; List of n small records.
+(def- records ((n i64) acc) (if (fx= n 0) acc (records (fx- n 1) (cons (list n (str n) (f64 n)) acc))))
+
+;; Nest a value n lists deep.
+(def- nest ((n i64) acc) (if (fx= n 0) acc (nest (fx- n 1) (list acc))))
+
+;; Map from the names of 1 to n to their squares.
+(def- squares ((n i64) m) (if (fx= n 0) m (squares (fx- n 1) (put m (str n) (fx* n n)))))
+
+;; Drop many short-lived lists, so that queued messages live through collections.
+(def- churn ((n i64) acc) (if (fx= n 0) (len acc) (churn (fx- n 1) (if (fx= (fxand n 63) 0) nil (cons (list n n n) acc)))))
+
+;; Send n strings of 64 KiB.
+(def- flood ((to pid) (n i64) (s str)) !actors
+  (if (fx= n 0) t (progn (send to (list 'block (cat s (str n)))) (flood to (fx- n 1) s))))
+
+;; Total length of n (block s) messages, with garbage made between them.
+(def- sum-blocks ((n i64) (acc i64)) !actors
+  (if (fx= n 0) acc
+    (let ((s (await-tag 'block))) (churn 300 nil) (sum-blocks (fx- n 1) (fx+ acc (len s))))))
+
+;; Values of every kind arrive equal, whatever their size.
+(def- test-large () (!io !actors !try !dyn)
+  (let ((s (double "0123456789abcdef" 17)) (r (records 20000 nil)) (m (squares 3000 (make-map))) (d (nest 250 'core)))
+    (chk "2 MiB string digest" "(158 92 15 98)"
+      (let ((h (sha256 (around s)))) (list (byte h 0) (byte h 1) (byte h 30) (byte h 31))))
+    (chk "20000 records" "t" (equal (around r) r))
+    (chk "map of 3000" "t" (equal (around m) m))
+    (chk "250 nested lists" "t" (equal (around d) d))
+    (chk "mixed values"
+      "(-1152921504606846976 1152921504606846975 123456789012345678901234567890 -0.0 0.1 #(1 \"two\" (3)) sym \"\" nil t)"
+      (around (list -1152921504606846976 1152921504606846975 123456789012345678901234567890 -0.0 0.1 (vec 1 "two" '(3)) 'sym "" nil t)))
+    (chk "string with NUL and UTF-8" "t" (let ((x (cat "a" (bytes-byte 0) (bytes-byte 195) (bytes-byte 169)))) (equal (around x) x)))
+    (chk "send refuses 300 nested lists" "\"Unserializable message value\\n\"" (outcome (lambda () (send (self) (nest 300 'core)))))
+    (chk "send refuses a closure" "\"Unserializable message value\\n\"" (outcome (lambda () (send (self) (lambda () m)))))
+    (let ((me (self)) (b (double "0123456789abcdef" 12)))
+      (spawn (lambda () (flood me 60 b)) nil)
+      (chk "60 queued blocks survive collections" "3932271" (sum-blocks 60 0)))
+    (chk "large messages leave no mail" "none" (leftover))))
+
+;; Fill lanes with 3 * i.
+(def- fill ((v !i64-vec) (i i64)) -> !i64-vec
+  (if (fx= i (len v)) v (fill (i64-vec-set v i (fx* i 3)) (fx+ i 1))))
+
+;; Add one to lane i.
+(def- bump ((v !i64-vec) (i i64)) -> !i64-vec
+  (let ((x (at v i))) (i64-vec-set v i (fx+ x 1))))
+
+;; Sum of all lanes.
+(def- lanes ((v &i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx= i (len v)) acc (lanes v (fx+ i 1) (fx+ acc (at v i)))))
+
+;; Take a moved vector, bump a lane and move it back, n times.
+(def- bouncer ((boss (pid i64-vec)) (n i64)) !actors
+  (if (fx= n 0) t
+    (let (((v !i64-vec) (lin/recv-i64-vec 30000)))
+      (let (((w !i64-vec) (bump v n))) (send boss w))
+      (bouncer boss (fx- n 1)))))
+
+;; The other half of the exchange.
+(def- bounce ((p (pid i64-vec)) (v !i64-vec) (n i64)) -> !i64-vec !actors
+  (if (fx= n 0) v
+    (progn
+      (let (((w !i64-vec) (bump v 0))) (send p w))
+      (churn 200 nil)
+      (bounce p (lin/recv-i64-vec 30000) (fx- n 1)))))
+
+;; f64 partner: take a moved vector and move it back with lane 1 changed.
+(def- bouncer-f64 ((boss (pid f64-vec))) !actors
+  (let (((v !f64-vec) (lin/recv-f64-vec 30000))) (send boss (f64-vec-set v 1 2.75))))
+
+;; Length and a few lanes of an f64 vector.
+(def- f64-lanes ((v &f64-vec)) (list (len v) (at v 0) (at v 1) (at v 65535)))
+
+;; Vectors of 1 MiB move to and fro without losing a lane, and one sent to a dead actor is dropped.
+(def- test-moves () (!io !actors)
+  (let* (((me (pid i64-vec)) (self)) ((p (pid i64-vec)) (spawn (lambda () (bouncer me 24)) nil))
+         ((v !i64-vec) (bounce p (fill (i64-vec-make 131072 0) 0) 24)))
+    (monitor p)
+    (chk "moved lanes" "25769607216" (lanes v 0 0))
+    (await-down p)
+    (send p v)
+    (chk "moved to the dead" "nil" (alive p)))
+  (let* (((me (pid f64-vec)) (self)) ((p (pid f64-vec)) (spawn (lambda () (bouncer-f64 me)) nil)))
+    (send p (f64-vec-set (f64-vec-make 65536 0.5) 0 1.25))
+    (let (((v !f64-vec) (lin/recv-f64-vec 30000)))
+      (chk "moved f64 lanes" "(65536 1.25 2.75 0.5)" (f64-lanes v))))
+  (chk "moves leave no mail" "none" (leftover)))
+
+;;; Full mailbox -------------------------------------------------------------------------------------------
+
+;; Crash when told to.
+(def- fuse () !actors (recv-match ('crash (error "deliberate crash"))))
+
+;; End once both a and b are dead. boss hears from a and b first: it became a watcher of a before this actor did, and the
+;; links of an actor hear of its end before its watchers do. So once this actor has ended, boss has both notices.
+(def- witness ((boss pid) (a pid) (b pid)) (!io !actors)
+  (monitor a)
+  (monitor b)
+  (send boss '(watching t))
+  (chk "witness hears of both" "(error error)" (list (await-down a) (await-down b))))
+
+;; Fill the mailbox, let a and b crash, and read the mail only when witness w proves that both notices are in it too. The
+;; caller monitors w, whose DOWN tells whether its own check passed.
+(def- test-full ((me pid) (a pid) (b pid) (w pid)) (!io !actors !try !dyn)
+  (count-up me 0 0 8)
+  (chk "send to a full mailbox" "\"ACR actor mailbox capacity exceeded\\n\"" (outcome (lambda () (send me 'ninth))))
+  (chk "signal to a full mailbox" "\"ACR actor mailbox capacity exceeded\\n\"" (outcome (lambda () (sup/exit-actor me 'nudge))))
+  (send a 'crash)
+  (send b 'crash)
+  (wait-dead w (poll-deadline))
+  (chk "full mailbox keeps its order" "((0 0) (0 1) (0 2) (0 3) (0 4) (0 5) (0 6) (0 7))" (take-ints 8 nil))
+  (chk "DOWN passes a full mailbox" "error" (await-down a))
+  (chk "exit passes a full mailbox" "error" (recv-match ((list 'exit p why) :when (equal p b) why) ((:after 30000) 'lost)))
+  (chk "witness passes its own check" "normal" (await-down w)))
+
+;; Ordinary mail stops at the cap. DOWN and trapped exits still arrive, behind the mail that was there first.
+(def- test-cap () (!io !actors !try !dyn)
+  (let* ((me (self)) (a (spawn fuse nil)) (b (spawn fuse nil)))
+    (sup/trap-exit t)
+    (monitor a)
+    (sup/link b)
+    (let ((w (spawn (lambda () (witness me a b)) nil)))
+      (monitor w)
+      (chk "witness watches" "t" (await-tag 'watching))
+      (test-full me a b w))
+    (count-up me 0 0 8)
+    (chk "drained mailbox fills again" "\"ACR actor mailbox capacity exceeded\\n\"" (outcome (lambda () (send me 'ninth))))
+    (chk "refilled mailbox keeps its order" "8" (in-order 0 0 8 0))
+    (chk "full mailbox leaves no mail" "none" (leftover))
+    (sup/trap-exit nil)))
+
+;; Next n messages in order.
+(def- take-ints ((n i64) acc) !actors
+  (if (fx= n 0) (reverse acc) (take-ints (fx- n 1) (cons (recv) acc))))
+
+;; Spin until p is gone or deadline has passed, without a receive that would make room in the mailbox.
+(def- wait-dead ((p pid) (deadline i64)) (!io !actors)
+  (if (alive p) (progn (check-deadline deadline "the end of an actor") (wait-dead p deadline)) t))
+
+;; All sections, from a green actor and from the native main thread.
+(def- run-all ((from str)) (!io !actors !dyn !try)
+  (print (cat "--- from " from))
+  (test-selective) (test-senders) (test-timers) (test-large) (test-moves))
+
+(def xa-cli-main () -> i64 (!io !actors !dyn !try)
+  (if (equal (cli-args) '("cap"))
+    (progn (test-cap) (in-green test-cap) (print "PASS mailbox cap"))
+    (progn (run-all "main") (in-green (lambda () (run-all "green"))) (print "PASS mailbox")))
+  0)

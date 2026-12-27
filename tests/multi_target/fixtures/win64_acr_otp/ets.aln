@@ -1,0 +1,61 @@
+;;; tests/multi_target/fixtures/win64_acr_otp/ets.aln -- sharded ETS tables under concurrent writers
+;;; win64_acr_otp_parity_test.aln runs it on Linux and Win64 and compares the transcripts.
+
+(import acr_ets :as ets)
+(import acr_parity :only (chk pause poll-deadline check-deadline await-tag leftover in-green))
+
+;; Count key hits up n times and put, read and delete keys of this writer, then report the good reads.
+(def- writer ((boss pid) tab (w i64) (i i64) (ok i64)) (!io !actors)
+  (if (fx= i 0) (send boss (list 'wrote ok))
+    (let ((k (cat (str w) "/" (str i))) (v (str (fx* w i))))
+      (ets/ets-update-counter tab "hits" 1)
+      (ets/ets-put tab k v)
+      (let ((good (equal (ets/ets-get tab k) v)))
+        (if (fx= (fxand i 1) 0) (ets/ets-del tab k) t)
+        (writer boss tab w (fx- i 1) (if good (fx+ ok 1) ok))))))
+
+;; Start k writers of 40 rounds each.
+(def- start-writers ((boss pid) tab (k i64)) (!io !actors)
+  (if (fx= k 0) t (progn (spawn (lambda () (writer boss tab k 40 0)) nil) (start-writers boss tab (fx- k 1)))))
+
+;; Sum of k (wrote n) reports.
+(def- sum-wrote ((k i64) (acc i64)) !actors
+  (if (fx= k 0) acc (sum-wrote (fx- k 1) (fx+ acc (await-tag 'wrote)))))
+
+;; Wait until key is gone, but not beyond deadline.
+(def- await-expiry (tab (key str) (deadline i64)) (!io !actors)
+  (if (ets/ets-has tab key) (progn (check-deadline deadline "an expiry") (pause 1) (await-expiry tab key deadline)) 'expired))
+
+;; Values of ks in a bulk answer.
+(def- values-of (m (ks (list str)) acc)
+  (cond ((null m) nil) ((null ks) (reverse acc)) (t (values-of m (cdr ks) (cons (get m (car ks)) acc)))))
+
+;; Eight writers, bulk calls, expiry and both kinds of table.
+(def- run-all () (!io !actors)
+  (let ((tab (ets/ets-new 4)))
+    (start-writers (self) tab 8)
+    (chk "ets good reads" "320" (sum-wrote 8 0))
+    (chk "ets counter" "\"320\"" (ets/ets-get tab "hits"))
+    (chk "ets size" "161" (ets/ets-size tab))
+    (chk "ets keys" "161" (len (ets/ets-keys tab)))
+    (chk "ets put-many" "t" (ets/ets-put-many tab (list (cons "a" "1") (cons "b" "2"))))
+    (chk "ets get-many" "(\"1\" \"2\" \"273\")" (values-of (ets/ets-get-many tab (list "a" "b" "7/39")) (list "a" "b" "7/39") nil))
+    (chk "ets lifetimes" "(-1 -2)" (list (ets/ets-ttl tab "a") (ets/ets-ttl tab "none")))
+    (chk "ets put with a long lifetime" "t" (ets/ets-put-ttl tab "long" "y" 60000))
+    (chk "ets long lifetime" "(\"y\" t)" (list (ets/ets-get tab "long") (fx> (ets/ets-ttl tab "long") 0)))
+    (chk "ets put with a brief lifetime" "t" (ets/ets-put-ttl tab "brief" "x" 5))
+    (chk "ets expiry" "expired" (await-expiry tab "brief" (poll-deadline)))
+    (chk "ets size after expiry" "164" (progn (ets/ets-expire-now tab) (ets/ets-size tab)))
+    (ets/ets-delete-table tab))
+  (let ((tab (ets/ets-i64-new 2)))
+    (ets/ets-i64-put tab 5 50)
+    (chk "ets i64 counter" "(50 57)" (list (ets/ets-i64-get tab 5) (ets/ets-i64-incr tab 5 7)))
+    (chk "ets i64 lookups" "(t nil 1)" (list (ets/ets-i64-has tab 5) (ets/ets-i64-get tab 6) (ets/ets-i64-size tab)))
+    (ets/ets-i64-delete-table tab))
+  (chk "ets leaves no mail" "none" (leftover)))
+
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (run-all)
+  (in-green run-all)
+  (print "PASS ets")
+  0)

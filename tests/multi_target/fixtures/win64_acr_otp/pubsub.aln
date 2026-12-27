@@ -1,0 +1,43 @@
+;;; tests/multi_target/fixtures/win64_acr_otp/pubsub.aln -- topics, unsubscribing and a killed subscriber of the acr_otp broker
+;;; win64_acr_otp_parity_test.aln runs it on Linux and Win64 and compares the transcripts. The killed subscriber
+;;; shows that the broker goes on and the other subscribers still get their events. It does not show that the broker has
+;;; forgotten the dead one: the broker also drops events that it cannot deliver.
+
+(import acr_otp :as otp)
+(import acr_supervisor :as sup)
+(import acr_parity :only (chk await-down await-tag leftover in-green))
+
+;; Collect events as (topic payload), and report them when the payload is end.
+(def- subscriber ((boss pid) (id sym) acc) !actors
+  (recv-match
+    ((otp/PsEvent topic x)
+     (if (equal x "end") (send boss (list id (reverse acc))) (subscriber boss id (cons (list topic x) acc))))))
+
+;; Start a subscriber that reports under id.
+(def- new-subscriber ((boss pid) (id sym)) !actors
+  (spawn (lambda () (subscriber boss id nil)) nil))
+
+;; The broker handles subscriptions and events of one sender in order, so every list below is exact.
+(def- run-all () (!io !actors !try)
+  (let* ((me (self)) (ps (otp/pubsub-start)) (a (new-subscriber me 'a)) (b (new-subscriber me 'b)) (c (new-subscriber me 'c)))
+    (otp/pubsub-subscribe ps 'news a) (otp/pubsub-subscribe ps 'news b) (otp/pubsub-subscribe ps 'news c)
+    (otp/pubsub-subscribe ps 'sport a) (otp/pubsub-subscribe ps 'news a)
+    (otp/pubsub-publish ps 'news "one") (otp/pubsub-publish ps 'sport "two") (otp/pubsub-publish ps 'none "lost")
+    (otp/pubsub-unsubscribe ps 'news b)
+    (otp/pubsub-publish ps 'news "three")
+    (monitor c)
+    (sup/exit-actor c 'kill)
+    (chk "pubsub killed subscriber" "error" (await-down c))
+    (otp/pubsub-publish ps 'news "four")
+    (otp/pubsub-subscribe ps 'last a) (otp/pubsub-subscribe ps 'last b)
+    (otp/pubsub-publish ps 'last "end")
+    (chk "pubsub two topics" "((news \"one\") (sport \"two\") (news \"three\") (news \"four\"))" (await-tag 'a))
+    (chk "pubsub unsubscribed" "((news \"one\"))" (await-tag 'b))
+    (chk "pubsub stop" "(t nil)" (list (otp/pubsub-stop ps) (otp/pubsub-stop ps)))
+    (chk "pubsub leaves no mail" "none" (leftover))))
+
+(def xa-cli-main () -> i64 (!io !actors !dyn !try)
+  (run-all)
+  (in-green run-all)
+  (print "PASS pubsub")
+  0)
