@@ -128,9 +128,9 @@
            (_ (width dt)) (ds (int-array (get m "shape") 1 16777216)))
       (make-desc k dt ds (extent ds 1))))
 
-  ;; Converts a bounded metadata vector to a list in wire order.
-  (def- vec-to-list ((xs (vec any))) -> (list any)
-    (vec-list xs (fx- (len xs) 1) nil))
+  ;; Converts a bounded JSON array to a list in wire order.
+  (def- array-list ((v any) (max-len i64)) -> (list any)
+    (let ((xs (array v max-len))) (vec-list xs (fx- (len xs) 1) nil)))
 
   ;; Walks backward to preserve order without copying the list a second time.
   (def- vec-list ((xs (vec any)) (i i64) (acc (list any))) -> (list any)
@@ -158,7 +158,7 @@
     (if (null xs) (reverse acc)
       (let* ((m (object (car xs))) (_ (keys m (list "id" "dtype" "shape" "op" "args" "attrs")))
              (n (make-node (descriptor m) (text (get m "op"))
-                      (ids (vec-to-list (array (get m "args") 128)) nil)
+                      (ids (array-list (get m "args") 128) nil)
                       (object (get m "attrs")))))
         (nodes (cdr xs) (cons n acc)))))
 
@@ -263,9 +263,9 @@
   (def- emit ((st Emit) (dt str) (ds Dims) (line str) (work i64) (cpu bool)) -> Lowered
     (let* ((r (emission-next st)) (n (extent ds 1)) (ops (fx+ work (fx+ n (emission-work st))))
            (nb (fx+ (fx* n (width dt)) (emission-bytes st)))
-           (_ (need (and (fx< r 8192) (fx<= ops 4294967296) (fx<= nb 268435456)) "compiled plan budget exceeded")))
-      (cons (packed dt ds (cat "r:" (str r)) r)
-            (make-emission (fx+ r 1) (cons line (emission-rev st)) ops nb (or cpu (emission-cpu-only st))))))
+           (p (cons (packed dt ds (cat "r:" (str r)) r)
+                    (make-emission (fx+ r 1) (cons line (emission-rev st)) ops nb (or cpu (emission-cpu-only st))))))
+      (if (and (fx< r 8192) (fx<= ops 4294967296) (fx<= nb 268435456)) p (error "fx: compiled plan budget exceeded"))))
 
   ;; Encodes a bounded list of exact dimensions as a daemon CSV token.
   (def- csv ((ds Dims)) -> str
@@ -282,6 +282,11 @@
   ;; Leaves already packed values alone, including daemon input slots.
   (def- dense ((v Value) (st Emit)) -> Lowered
     (if (dense-p v) (cons v st) (materialize v st)))
+
+  ;; Packs an optional operand of shape ds, returning its daemon token, or "none" when it is absent.
+  (def- optional ((v (? Value)) (ds Dims) (msg str) (st Emit)) -> (values str Emit)
+    (if (null v) (values "none" st)
+      (let* ((_ (need (equal (value-shape v) ds) msg)) (p (dense v st))) (values (value-ref (car p)) (cdr p)))))
 
   ;; Obtains the trailing cell of a nonempty dimension list.
   (def- last-dim ((ds Dims)) -> Dims
@@ -399,35 +404,31 @@
            (_inner (need (fx= (car (last-dim a)) k) "linear inner dimension mismatch"))
            (px (dense x st))
            (pw (matrix-input w (cdr px)))
-           (bias (if (null (cddr xs)) (cons "none" (cdr pw))
-                   (let* ((v (nth 2 xs)) (_ (need (equal (value-shape v) (list n)) "invalid linear bias shape"))
-                          (p (dense v (cdr pw)))) (cons (value-ref (car p)) (cdr p)))))
-           (ds (append (prefix a (fx- r 1)) (list n)))
-           (rr (if res (let* ((_ (need (equal ds (value-shape res)) "residual shape mismatch"))
-                               (p (dense res (cdr bias))))
-                           (cons (value-ref (car p)) (cdr p))) (cons "none" (cdr bias)))))
-      (emit (cdr rr) "f32" ds
-            (cat "GEMM_EPI " act " " (value-ref (car px)) " " (value-ref (car pw)) " " (car bias)
-                 " " (car rr) " " (str m) " " (str n) " " (str k) " 0 " (trans-token (car pw) t))
-            (dot-work 1 m n k) nil)))
+           (ds (append (prefix a (fx- r 1)) (list n))))
+      (bind (bias st1) (optional (nth 2 xs) (list n) "invalid linear bias shape" (cdr pw))
+        (bind (rr st2) (optional res ds "residual shape mismatch" st1)
+          (emit st2 "f32" ds
+                (cat "GEMM_EPI " act " " (value-ref (car px)) " " (value-ref (car pw)) " " bias
+                     " " rr " " (str m) " " (str n) " " (str k) " 0 " (trans-token (car pw) t))
+                (dot-work 1 m n k) nil)))))
 
   ;; Lowers rank-1 vector and rank-2/3+ batched matmul, preserving batch broadcasting.
   (def- matmul ((a Value) (b Value) (is-bmm bool) (st Emit)) -> Lowered
-    (let* ((sa (value-shape a)) (sb (value-shape b)) (ar (len sa)) (br (len sb))
-           (_ (need (and (fx>= ar 1) (fx>= br 1) (or (not is-bmm) (and (fx= ar 3) (fx= br 3))))
+    (let* ((va (fx= (len (value-shape a)) 1)) (vb (fx= (len (value-shape b)) 1))
+           ;; Vectors join as a one-row left or one-column right matrix, dropped again from the output shape.
+           (aa (if va (view a (cons 1 (value-shape a)) (value-off a) (cons 0 (value-stride a))) a))
+           (bb (if vb (view b (append (value-shape b) (list 1)) (value-off b) (append (value-stride b) (list 1))) b))
+           (sa (value-shape aa)) (sb (value-shape bb)) (ar (fx- (len sa) 2)) (br (fx- (len sb) 2))
+           (_ (need (and (fx>= ar 0) (fx>= br 0) (or (not is-bmm) (and (fx= ar 1) (fx= br 1))))
                     "invalid matmul rank"))
-           (ap (if (fx= ar 1) nil (prefix sa (fx- ar 2))))
-           (bp (if (fx= br 1) nil (prefix sb (fx- br 2))))
+           (ap (prefix sa ar)) (bp (prefix sb br))
            (_batch (need (or (not is-bmm) (equal ap bp)) "bmm batch mismatch"))
            (batch (broadcast ap bp)) (nb (extent batch 1))
-           (m (if (fx= ar 1) 1 (nth (fx- ar 2) sa))) (k (car (last-dim sa)))
-           (n (if (fx= br 1) 1 (car (last-dim sb))))
-           (_inner (need (fx= k (if (fx= br 1) (car sb) (nth (fx- br 2) sb))) "matmul inner dimension mismatch"))
-           (aa (if (fx= ar 1) (view a (list 1 k) (value-off a) (cons 0 (value-stride a))) a))
-           (bb (if (fx= br 1) (view b (list k 1) (value-off b) (append (value-stride b) (list 1))) b))
+           (m (nth ar sa)) (k (nth (fx+ ar 1) sa)) (n (nth (fx+ br 1) sb))
+           (_inner (need (fx= k (nth br sb)) "matmul inner dimension mismatch"))
            (pa (matrix-input (expand aa (append batch (list m k))) st))
            (pb (matrix-input (expand bb (append batch (list k n))) (cdr pa)))
-           (out (append batch (append (if (fx= ar 1) nil (list m)) (if (fx= br 1) nil (list n)))))
+           (out (append batch (append (if va nil (list m)) (if vb nil (list n)))))
            (pre (if (null batch) "GEMM " "BMM ")) (batch-tok (if (null batch) "" (cat (str nb) " "))))
       (emit (cdr pb) "f32" out
             (cat pre (value-ref (car pa)) " " (value-ref (car pb)) " " batch-tok (str m) " " (str n) " " (str k)
@@ -445,18 +446,18 @@
       (binary "add" (car p) (car xs) (cdr p))))
 
   ;; Concatenates dimensions by folding validated chunks over a bounded axis.
-  (def- concat-loop ((a Value) (more (list Value)) (axis i64) (st Emit)) -> Lowered
-    (if (null more) (cons a st)
-      (let* ((b (car more)) (sa (value-shape a)) (sb (value-shape b)) (dt (value-dtype a))
+  (def- concat-loop ((p Lowered) (more (list Value)) (axis i64)) -> Lowered
+    (if (null more) p
+      (let* ((a (car p)) (b (car more)) (sa (value-shape a)) (sb (value-shape b)) (dt (value-dtype a))
              (_ (need (and (equal dt (value-dtype b)) (fx= (len sa) (len sb))
                            (equal (replace-dim sa axis 1) (replace-dim sb axis 1))) "incompatible cat shapes or dtypes"))
              (da (nth axis sa)) (db (nth axis sb)) (rows (extent (prefix sa axis) 1))
              (inner (extent (drop-dims sa (fx+ axis 1)) 1))
-             (pa (dense a st)) (pb (dense b (cdr pa)))
-             (p (emit (cdr pb) dt (replace-dim sa axis (fx+ da db))
-                      (cat "CONCAT2 " (value-ref (car pa)) " " (value-ref (car pb)) " " (str rows)
-                           " " (str (fx* da inner)) " " (str (fx* db inner))) 0 t)))
-        (concat-loop (car p) (cdr more) axis (cdr p)))))
+             (pa (dense a (cdr p))) (pb (dense b (cdr pa))))
+        (concat-loop (emit (cdr pb) dt (replace-dim sa axis (fx+ da db))
+                           (cat "CONCAT2 " (value-ref (car pa)) " " (value-ref (car pb)) " " (str rows)
+                                " " (str (fx* da inner)) " " (str (fx* db inner))) 0 t)
+                     (cdr more) axis))))
 
   ;; Validates a normalized, nonempty positive-step slice and builds its view.
   (def- slice-value ((a Value) (attrs Obj)) -> Value
@@ -492,15 +493,15 @@
           ((member i axes) (squeeze-axes (cdr ds) axes (fx+ i 1)))
           (t (cons (car ds) (squeeze-axes (cdr ds) axes (fx+ i 1))))))
 
-  ;; Reduces one named dimension at a time and tracks the mean divisor.
-  (def- reduce-loop ((v Value) (axes Dims) (st Emit) (count i64) (op str)) -> (pair i64 Lowered)
-    (if (null axes) (cons count (cons v st))
-      (let* ((ax (car axes)) (ds (value-shape v)) (d (nth ax ds))
-             (outer (extent (prefix ds ax) 1)) (inner (extent (drop-dims ds (fx+ ax 1)) 1))
-             (p (emit st "f32" (replace-dim ds ax 1)
-                      (cat "REDUCE_AXIS " op " " (value-ref v) " " (str outer) " " (str d) " " (str inner))
-                      (value-extent v) t)))
-        (reduce-loop (car p) (cdr axes) (cdr p) (fx* count d) op))))
+  ;; Reduces one named dimension at a time, keeping the rank fixed.
+  (def- reduce-loop ((p Lowered) (axes Dims) (op str)) -> Lowered
+    (if (null axes) p
+      (let* ((v (car p)) (ax (car axes)) (ds (value-shape v)) (d (nth ax ds))
+             (outer (extent (prefix ds ax) 1)) (inner (extent (drop-dims ds (fx+ ax 1)) 1)))
+        (reduce-loop (emit (cdr p) "f32" (replace-dim ds ax 1)
+                           (cat "REDUCE_AXIS " op " " (value-ref v) " " (str outer) " " (str d) " " (str inner))
+                           (value-extent v) t)
+                     (cdr axes) op))))
 
   ;; Formats finite f32 scalars as exact daemon bit tokens.
   (def- f32-token ((x f64)) -> str
@@ -520,11 +521,11 @@
            (axes (if (null axes0) (axes-all r nil) axes0))
            (_unique (need (axes-unique axes 0) "duplicate reduction axis"))
            (keep (bounded (get attrs "keepdim") 0 1))
-           (pa (dense a st)) (pr (reduce-loop (car pa) axes (cdr pa) 1 "sum"))
-           (p (cdr pr)) (v (car p))
-           (scaled (if (and (equal op "mean") (fx> (car pr) 1))
+           (p (reduce-loop (dense a st) axes "sum")) (v (car p))
+           (count (fx/ (extent ds 1) (extent (value-shape v) 1)))
+           (scaled (if (and (equal op "mean") (fx> count 1))
                      (emit (cdr p) "f32" (value-shape v)
-                           (cat "EW_CHAIN " (value-ref v) " 1 divs:" (f32-token (f64 (car pr)))) 0 t) p))
+                           (cat "EW_CHAIN " (value-ref v) " 1 divs:" (f32-token (f64 count))) 0 t) p))
            (src (car scaled)) (_packed (need (dense-p src) "reduction result must be packed"))
            (out (if (fx= keep 1) (value-shape src) (squeeze-axes (value-shape src) axes 0))))
       (cons (view src out 0 (strides out)) (cdr scaled))))
@@ -533,10 +534,10 @@
   (def- softmax ((a Value) (attrs Obj) (st Emit)) -> Lowered
     (let* ((_ (keys attrs (list "axis")))
            (axis (bounded (get attrs "axis") 0 (fx- (len (value-shape a)) 1)))
-           (pa (dense a st)) (mx (cdr (reduce-loop (car pa) (list axis) (cdr pa) 1 "max")))
+           (pa (dense a st)) (mx (reduce-loop pa (list axis) "max"))
            (shift (binary "sub" (car pa) (car mx) (cdr mx)))
            (ex (emit (cdr shift) "f32" (value-shape a) (cat "EW_UNARY exp " (value-ref (car shift))) 0 t))
-           (sz (cdr (reduce-loop (car ex) (list axis) (cdr ex) 1 "sum"))))
+           (sz (reduce-loop ex (list axis) "sum")))
       (binary "div" (car ex) (car sz) (cdr sz))))
 
   ;; Uses a single daemon normalization over the normalized suffix, with optional affine terms.
@@ -551,13 +552,11 @@
            (n (extent ns 1)) (pa (dense a st))
            (pw (if (null (cdr xs)) (emit (cdr pa) "f32" ns (cat "FILL f32 " (str n) " 0x3f800000") 0 nil)
                    (let ((_ (need (equal ns (value-shape (cadr xs))) "invalid layer_norm weight shape")))
-                     (dense (cadr xs) (cdr pa)))))
-           (bias (if (null (cddr xs)) (cons "none" (cdr pw))
-                   (let* ((_ (need (equal ns (value-shape (nth 2 xs))) "invalid layer_norm bias shape"))
-                          (p (dense (nth 2 xs) (cdr pw)))) (cons (value-ref (car p)) (cdr p))))))
-      (emit (cdr bias) "f32" ds
-            (cat "LAYERNORM_FWD " (value-ref (car pa)) " " (value-ref (car pw)) " " (car bias) " "
-                 (str (fx/ (extent ds 1) n)) " " (str n) " " (f32-token eps)) 0 t)))
+                     (dense (cadr xs) (cdr pa))))))
+      (bind (bias st1) (optional (nth 2 xs) ns "invalid layer_norm bias shape" (cdr pw))
+        (emit st1 "f32" ds
+              (cat "LAYERNORM_FWD " (value-ref (car pa)) " " (value-ref (car pw)) " " bias " "
+                   (str (fx/ (extent ds 1) n)) " " (str n) " " (f32-token eps)) 0 t))))
 
   ;; Sparse index slots carry signed integers of either supported width.
   (def- index-p ((v Value)) -> bool
@@ -577,26 +576,14 @@
            (pw (dense w st)) (pi (dense i (cdr pw))) (po (dense o (cdr pi)))
            (p (if (fx= last 1) po
                 (let* ((dt (value-dtype o)) (e (emit (cdr po) dt (list 1) (cat "FILL " dt " 1 " (str nnz)) 0 t)))
-                  (concat-loop (car po) (list (car e)) 0 (cdr e)))))
-           (samp (if (null (cdr (cddr xs))) (cons "none" (cdr p))
-                   (let* ((a (nth 3 xs)) (_ (need (and (equal mode "sum") (equal (value-dtype a) "f32")
-                                                      (equal (value-shape a) (list nnz))) "invalid bag sample weights"))
-                          (pp (dense a (cdr p)))) (cons (value-ref (car pp)) (cdr pp))))))
-      (emit (cdr samp) "f32" (list nb d)
-            (cat "EMBEDDING_BAG " (value-ref (car pw)) " " (value-ref (car pi)) " " (value-ref (car p)) " "
-                 (car samp) " " (str v) " " (str nb) " " (str d) " " (if (equal mode "sum") "0" "1"))
-            (dot-work 1 1 nnz d) nil)))
-
-  ;; View lowering avoids copies until an operation needs dense storage.
-  (def- view-op ((op str) (a Value) (n Node) (st Emit)) -> Lowered
-    (let ((attrs (node-attrs n)))
-      (cond ((equal op "slice") (cons (slice-value a attrs) st))
-            ((equal op "permute") (cons (permute a attrs) st))
-            (t (let* ((_ (keys attrs nil)) (d (node-desc n)) (ds (desc-shape d)))
-                 (if (equal op "expand") (cons (expand a ds) st)
-                   (let* ((_ (need (fx= (extent (value-shape a) 1) (desc-size d)) "reshape changes tensor extent"))
-                          (p (dense a st)))
-                     (cons (view (car p) ds 0 (strides ds)) (cdr p)))))))))
+                  (concat-loop (cons (car po) (cdr e)) (list (car e)) 0))))
+           (a (nth 3 xs))
+           (_samp (need (or (null a) (and (equal mode "sum") (equal (value-dtype a) "f32"))) "invalid bag sample weights")))
+      (bind (samp st1) (optional a (list nnz) "invalid bag sample weights" (cdr p))
+        (emit st1 "f32" (list nb d)
+              (cat "EMBEDDING_BAG " (value-ref (car pw)) " " (value-ref (car pi)) " " (value-ref (car p)) " "
+                   samp " " (str v) " " (str nb) " " (str d) " " (if (equal mode "sum") "0" "1"))
+              (dot-work 1 1 nnz d) nil))))
 
   ;; Unary activation is either an alias of a sole-use linear epilogue or a checked plan op.
   (def- unary ((op str) (xs (list Value)) (attrs Obj) (folded bool) (st Emit)) -> Lowered
@@ -611,18 +598,25 @@
       (cond
         ((equal op "linear") (let ((_ (keys attrs nil))) (linear xs act res st)))
         ((equal op "addmm") (let ((_ (keys attrs nil))) (addmm xs st)))
-        ((or (equal op "matmul") (equal op "bmm"))
-         (let ((_ (keys attrs nil)) (_count (arity xs 2 2)) (_fp (float-args xs)))
-           (matmul (car xs) (cadr xs) (equal op "bmm") st)))
         ((or (epi-p op) (equal op "tanh") (equal op "exp")) (unary op xs attrs folded st))
-        ((or (equal op "add") (equal op "sub") (equal op "mul") (equal op "div"))
+        ((or (equal op "matmul") (equal op "bmm") (equal op "add") (equal op "sub") (equal op "mul") (equal op "div"))
          (let ((_ (keys attrs nil)) (_count (arity xs 2 2)) (_fp (float-args xs)))
-           (if folded (cons (car xs) st) (binary op (car xs) (cadr xs) st))))
+           (cond ((or (equal op "matmul") (equal op "bmm")) (matmul (car xs) (cadr xs) (equal op "bmm") st))
+                 (folded (cons (car xs) st))
+                 (t (binary op (car xs) (cadr xs) st)))))
         ((equal op "cat") (let* ((_ (arity xs 1 128)) (_attrs (keys attrs (list "axis")))
                                   (ax (bounded (get attrs "axis") 0 (fx- (len (value-shape (car xs))) 1))))
-                             (concat-loop (car xs) (cdr xs) ax st)))
+                             (concat-loop (cons (car xs) st) (cdr xs) ax)))
+        ;; View lowering avoids copies until an operation needs dense storage.
         ((or (equal op "slice") (equal op "permute") (equal op "reshape") (equal op "expand"))
-         (let ((_ (arity xs 1 1))) (view-op op (car xs) n st)))
+         (let* ((_ (arity xs 1 1)) (a (car xs)) (d (node-desc n)) (ds (desc-shape d)))
+           (cond ((equal op "slice") (cons (slice-value a attrs) st))
+                 ((equal op "permute") (cons (permute a attrs) st))
+                 ((equal op "expand") (let ((_ (keys attrs nil))) (cons (expand a ds) st)))
+                 (t (let* ((_ (keys attrs nil))
+                           (_ext (need (fx= (extent (value-shape a) 1) (desc-size d)) "reshape changes tensor extent"))
+                           (p (dense a st)))
+                      (cons (view (car p) ds 0 (strides ds)) (cdr p)))))))
         ((equal op "layer_norm") (layer-norm xs attrs st))
         ((equal op "embedding_bag") (embedding xs attrs st))
         ((or (equal op "sum") (equal op "mean") (equal op "softmax"))
@@ -678,21 +672,21 @@
 
   ;; Compiles in topological order. No unresolved reference can reach the daemon.
   (def- lower-all ((ns (list Node)) (idx (map str Node)) (us (map str str))
-                   (vs (map str Value)) (fused (map str str)) (st Emit)) -> (pair (map str Value) Emit)
-    (if (null ns) (cons vs st)
-      (let* ((n (car ns)) (d (node-desc n)) (k (desc-id d))
+                   (q (pair (map str Value) Emit)) (fused (map str str))) -> (pair (map str Value) Emit)
+    (if (null ns) q
+      (let* ((vs (car q)) (n (car ns)) (d (node-desc n)) (k (desc-id d))
              (_ (need (not (has vs k)) "duplicate value identifier"))
              (xs (lookup (node-args n) vs nil)) (act (select-epi n us idx)) (res (select-residual n k us idx vs))
-             (p (lower n xs act res (equal (get-or fused k "") (node-op n)) st)) (_meta (same-desc (car p) d))
+             (p (lower n xs act res (equal (get-or fused k "") (node-op n)) (cdr q))) (_meta (same-desc (car p) d))
              ;; Linear has one eligible consumer: either a right residual addition or an activation.
              (fs (cond (res (put fused (get us k) "add"))
                        ((not (equal act "none")) (put fused (get us k) act)) (t fused))))
-        (lower-all (cdr ns) idx us (put vs k (car p)) fs (cdr p)))))
+        (lower-all (cdr ns) idx us (cons (put vs k (car p)) (cdr p)) fs))))
 
   ;; Produces distinct owned PLAN_RUN output registers, even for aliased identities and views.
   (def- outputs ((ds (list Desc)) (vs (map str Value)) (st Emit) (seen (map str bool))
-                  (regs (map i64 bool)) (acc (list i64))) -> (pair (list i64) Emit)
-    (if (null ds) (cons (reverse acc) st)
+                  (regs (map i64 bool)) (acc (list i64))) -> (values (list i64) Emit)
+    (if (null ds) (values (reverse acc) st)
       (let* ((d (car ds)) (k (desc-id d))
              (_ (need (and (has vs k) (not (has seen k))) "missing or duplicate graph output"))
              (v (get vs k)) (_meta (same-desc v d)) (r (value-reg v))
@@ -704,23 +698,26 @@
   (def- compile-checked ((raw str) (weights str)) -> FxPlan
     (let* ((m (object (json-decode raw 4194304))) (_ (keys m (list "version" "inputs" "weights" "nodes" "outputs")))
            (_version (bounded (get m "version") 1 1))
-           (ins (descriptors (vec-to-list (array (get m "inputs") 1024)) nil))
-           (ws (descriptors (vec-to-list (array (get m "weights") 1024)) nil))
-           (os (descriptors (vec-to-list (array (get m "outputs") 1024)) nil))
+           (ins (descriptors (array-list (get m "inputs") 1024) nil))
+           (ws (descriptors (array-list (get m "weights") 1024) nil))
+           (os (descriptors (array-list (get m "outputs") 1024) nil))
            (_count (need (and (fx<= (fx+ (len ins) (len ws)) 1024) (not (null os))) "invalid graph I/O count"))
            (_io (and (io-budget ins 134217728) (io-budget os 134217728)))
-           (ns (nodes (vec-to-list (array (get m "nodes") 4096)) nil))
+           (ns (nodes (array-list (get m "nodes") 4096) nil))
            (idx (node-index ns (map))) (us (output-users os (users ns (map))))
            (vs (input-values (append ins ws) 0 (map))) (bs (tensors weights)) (_weights (matching ws bs))
-           (p (lower-all ns idx us vs (map) (make-emission 0 nil 0 0 nil)))
-           (q (outputs os (car p) (cdr p) (map) (map) nil)) (st (cdr q)))
-      (make-fxplan ins ws os bs (car q) (reverse (emission-rev st)) (emission-cpu-only st)
-                   (s/bytes-to-hex (sha256 weights)))))
+           (p (lower-all ns idx us (cons vs (make-emission 0 nil 0 0 nil)) (map))))
+      (bind (regs st) (outputs os (car p) (cdr p) (map) (map) nil)
+        (make-fxplan ins ws os bs regs (reverse (emission-rev st)) (emission-cpu-only st)
+                     (s/bytes-to-hex (sha256 weights))))))
+
+  ;; Unwraps an xa-try result into (ok . value) or (err . text).
+  (def- settle ((p (vec any))) -> (pair sym any)
+    (if (eq (at p 0) 'ok) (cons 'ok (at p 1)) (cons 'err (str (at p 1)))))
 
   ;; Compiles in memory without file I/O or a daemon, returning (err . reason) for invalid data.
   (def fx-compile ((graph str) (weights str)) -> (pair sym any) !try
-    (let ((p (xa-try (lambda () -> FxPlan (compile-checked graph weights)))))
-      (if (eq (at p 0) 'ok) (cons 'ok (at p 1)) (cons 'err (str (at p 1))))))
+    (settle (xa-try (lambda () -> FxPlan (compile-checked graph weights)))))
 
   ;; Exposes ordered PLAN_CREATE op lines for inspection and tests.
   (def fx-lines ((p FxPlan)) -> (list str)
@@ -760,16 +757,14 @@
 
   ;; Validates the two fixed bundle members before compiling.
   (def fx-load ((dir str)) -> (pair sym any) (!fs-ro !try)
-    (let ((p (xa-try (lambda () -> FxPlan
+    (settle (xa-try (lambda () -> FxPlan
                       (compile-checked (bundle-read dir "fx_graph.json" 4194304)
                                        (bundle-read dir "weights.safetensors" 134217728))))))
-      (if (eq (at p 0) 'ok) (cons 'ok (at p 1)) (cons 'err (str (at p 1))))))
 
   ;; Reads only the two supported optional fixture tensor sets, never an arbitrary filename.
   (def fx-load-data ((dir str) (kind str)) -> (pair sym any) (!fs-ro !try)
     (if (not (or (equal kind "inputs") (equal kind "golden"))) (err "expected inputs or golden")
-      (let ((p (xa-try (lambda () -> Blobs (tensors (bundle-read dir (cat kind ".safetensors") 134217728))))))
-        (if (eq (at p 0) 'ok) (cons 'ok (at p 1)) (cons 'err (str (at p 1)))))))
+      (settle (xa-try (lambda () -> Blobs (tensors (bundle-read dir (cat kind ".safetensors") 134217728)))))))
 
   ;; Attempts every free even after a daemon error, retaining the first failure.
   (def- free-all ((sess rt/RtSession) (hs (list i64)) (first (pair sym any))) -> (pair sym any) (!io !net !try)
@@ -817,8 +812,7 @@
 
   ;; Validates caller data before any daemon allocation.
   (def- check-data ((ds (list Desc)) (bs Blobs)) -> (pair sym any) !try
-    (let ((p (xa-try (lambda () -> bool (and (matching ds bs) (check-payloads ds bs))))))
-      (if (eq (at p 0) 'ok) (cons 'ok (at p 1)) (cons 'err (str (at p 1))))))
+    (settle (xa-try (lambda () -> bool (and (matching ds bs) (check-payloads ds bs))))))
 
   ;; Downloads ordered output slots without transferring their ownership to the caller.
   (def- download ((sess rt/RtSession) (hs (list i64)) (ds (list Desc)) (acc (list str))) -> (pair sym any) (!io !fs-ro !net !try)

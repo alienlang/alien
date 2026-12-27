@@ -73,284 +73,190 @@
 
   ;; Internal UTF-8, validation, and JSON extraction helpers
 
-  ;; Returns t iff v is absent or JSON null.
-  (def- json-absent-or-null-p ((obj (map str any)) (key str)) -> bool
-    (let ((v (get obj key))) (or (null v) (j/json-null-p v))))
+  ;; Returns t iff field value v is absent or JSON null.
+  (def- absent-p ((v any)) -> bool (or (null v) (j/json-null-p v)))
 
   ;; Leaves missing and null fields at their default; validates a present value in the caller's binding.
   (defmacro parse-optional-field (obj key fallback value validate)
-    `(if (json-absent-or-null-p ,obj ,key)
-       (cons 'ok ,fallback)
-       (let ((,value (get ,obj ,key))) ,validate)))
+    `(let ((,value (get ,obj ,key))) (if (absent-p ,value) ,fallback ,validate)))
 
-  ;; Reject non-finite numbers uniformly, including after promotion from an exact integer.
-  (def- finite-field-result ((key str) (v f64)) -> (pair sym any)
-    (if (num/f64-finite-p v)
-      (cons 'ok v)
-      (cons 'err (cat "parameter '" key "' must be a finite number"))))
+  ;; Formats the (err . msg) pair of a field whose value is not a want. The scalar parsers below return either such
+  ;; a pair or the bare value, which is never a pair.
+  (def- type-err ((key str) (want str)) -> (pair sym any) (cons 'err (cat "parameter '" key "' must be a " want)))
 
-  ;; Extracts an optional finite f64 field; fixnum checks reject JSON BigInts, so fx work cannot trap.
-  (def- parse-opt-f64 ((obj (map str any)) (key str) (default-val f64)) -> (pair sym any)
+  ;; Extracts an optional finite f64 field (finite also after promotion from a fixnum; JSON BigInts are rejected).
+  (def- parse-opt-f64 ((obj (map str any)) (key str) (default-val f64)) -> any
     (parse-optional-field obj key default-val v
-      (cond
-        ((f64p v) (finite-field-result key v))
-        ((fixnump v) (finite-field-result key (f64 v)))
-        (t (cons 'err (cat "parameter '" key "' must be a number"))))))
+      (if (not (or (f64p v) (fixnump v)))
+        (type-err key "number")
+        (let ((x (if (f64p v) v (f64 v)))) (if (num/f64-finite-p x) x (type-err key "finite number"))))))
 
-  ;; Extracts an optional integer representable by the engine's fixnum fields.
-  (def- parse-opt-int ((obj (map str any)) (key str) (default-val i64)) -> (pair sym any)
+  ;; Extracts an optional string field (is-str = t), or an integer representable by the engine's fixnum fields.
+  (def- parse-opt ((obj (map str any)) (key str) (default-val any) (is-str bool)) -> any
     (parse-optional-field obj key default-val v
-      (if (fixnump v)
-        (cons 'ok v)
-        (cons 'err (cat "parameter '" key "' must be a supported integer")))))
+      (if (if is-str (stringp v) (fixnump v)) v (type-err key (if is-str "string" "supported integer")))))
 
   ;; Extracts an optional boolean field from obj, rejecting non-booleans.
-  (def- parse-opt-bool ((obj (map str any)) (key str) (default-val bool)) -> (pair sym any)
-    (parse-optional-field obj key default-val v
-      (cond
-        ((or (j/sjtrue-p v) (eq v t)) (cons 'ok t))
-        ((j/sjfalse-p v) (cons 'ok nil))
-        (t (cons 'err (cat "parameter '" key "' must be a boolean"))))))
+  (def- parse-opt-bool ((obj (map str any)) (key str)) -> any
+    (parse-optional-field obj key nil v
+      (cond ((or (j/sjtrue-p v) (eq v t)) t) ((j/sjfalse-p v) nil) (t (type-err key "boolean")))))
 
-  ;; Extracts an optional string field from obj, rejecting non-strings.
-  (def- parse-opt-str ((obj (map str any)) (key str) (default-val str)) -> (pair sym any)
-    (parse-optional-field obj key default-val v
-      (if (stringp v)
-        (cons 'ok v)
-        (cons 'err (cat "parameter '" key "' must be a string")))))
+  ;; Returns t iff v is absent, null, or the integer 1.
+  (def- one-p ((v any)) -> bool (or (absent-p v) (and (fixnump v) (fx= v 1))))
 
-  ;; Rejects unsupported OpenAI parameters (n != 1, logprobs, top_logprobs, tools, functions).
-  (def- check-unsupported-fields ((obj (map str any))) -> (pair sym any)
-    (cond
-      ((and (not (json-absent-or-null-p obj "n"))
-            (let ((nv (get obj "n")))
-              (or (not (fixnump nv)) (not (= nv 1)))))
-       (cons 'err "unsupported parameter: n must be 1"))
-      ((and (not (json-absent-or-null-p obj "logprobs"))
-            (not (j/sjfalse-p (get obj "logprobs"))))
-       (cons 'err "unsupported parameter: logprobs"))
-      ((not (json-absent-or-null-p obj "top_logprobs"))
-       (cons 'err "unsupported parameter: top_logprobs"))
-      ((not (json-absent-or-null-p obj "tools"))
-       (cons 'err "unsupported parameter: tools"))
-      ((not (json-absent-or-null-p obj "functions"))
-       (cons 'err "unsupported parameter: functions"))
-      ((not (json-absent-or-null-p obj "tool_choice"))
-       (cons 'err "unsupported parameter: tool_choice"))
-      ((and (not (json-absent-or-null-p obj "best_of"))
-            (let ((bv (get obj "best_of")))
-              (or (not (fixnump bv)) (not (= bv 1)))))
-       (cons 'err "unsupported parameter: best_of must be 1"))
-      (t (cons 'ok t))))
+  ;; Returns an error for unsupported OpenAI parameters (n or best_of != 1, logprobs, top_logprobs, tools, functions,
+  ;; tool_choice), else nil.
+  (def- check-unsupported-fields ((obj (map str any))) -> (? (pair sym any))
+    (let ((bad (cond
+                 ((not (one-p (get obj "n"))) "n must be 1")
+                 ((not (or (absent-p (get obj "logprobs")) (j/sjfalse-p (get obj "logprobs")))) "logprobs")
+                 ((not (absent-p (get obj "top_logprobs"))) "top_logprobs")
+                 ((not (absent-p (get obj "tools"))) "tools")
+                 ((not (absent-p (get obj "functions"))) "functions")
+                 ((not (absent-p (get obj "tool_choice"))) "tool_choice")
+                 ((not (one-p (get obj "best_of"))) "best_of must be 1")
+                 (t nil))))
+      (if (null bad) nil (cons 'err (cat "unsupported parameter: " bad)))))
 
-  ;; Parses a vector of up to 4 non-empty stop strings.
-  (def- parse-stop-vec-loop ((v (vec any)) (i i64) (n i64) (acc (list str))) -> (pair sym any)
+  ;; Collects v[i..n) as non-empty strings, returning the not-str or empty error on any other entry.
+  (def- parse-strs-loop ((v (vec any)) (i i64) (n i64) (acc (list str)) (not-str (pair sym any)) (empty (pair sym any)))
+    -> (pair sym any)
     (if (fx>= i n)
       (cons 'ok (reverse acc))
       (let ((item (at v i)))
         (cond
-          ((not (stringp item))
-           (cons 'err "parameter 'stop' entries must be strings"))
-          ((fx= (len item) 0)
-           (cons 'err "parameter 'stop' entries must be non-empty"))
-          (t (parse-stop-vec-loop v (fx+ i 1) n (cons item acc)))))))
+          ((not (stringp item)) not-str)
+          ((fx= (len item) 0) empty)
+          (t (parse-strs-loop v (fx+ i 1) n (cons item acc) not-str empty))))))
 
   ;; Parses optional OpenAI stop field (null, single non-empty string, or array of <= 4 strings).
   (def- parse-stop-field ((obj (map str any))) -> (pair sym any)
-    (if (json-absent-or-null-p obj "stop")
-      (cons 'ok nil)
-      (let ((sv (get obj "stop")))
-        (cond
-          ((stringp sv)
-           (if (fx= (len sv) 0)
-             (cons 'err "parameter 'stop' must be non-empty")
-             (cons 'ok (list sv))))
-          ((vecp sv)
-           (let ((n (len sv)))
-             (if (fx> n 4)
-               (cons 'err "parameter 'stop' supports at most 4 sequences")
-               (parse-stop-vec-loop sv 0 n nil))))
-          (t (cons 'err "parameter 'stop' must be a string or array of strings"))))))
+    (parse-optional-field obj "stop" (cons 'ok nil) sv
+      (cond
+        ((stringp sv) (if (fx= (len sv) 0) (cons 'err "parameter 'stop' must be non-empty") (cons 'ok (list sv))))
+        ((not (vecp sv)) (cons 'err "parameter 'stop' must be a string or array of strings"))
+        ((fx> (len sv) 4) (cons 'err "parameter 'stop' supports at most 4 sequences"))
+        (t (parse-strs-loop sv 0 (len sv) nil (cons 'err "parameter 'stop' entries must be strings")
+                            (cons 'err "parameter 'stop' entries must be non-empty"))))))
 
   ;; Parses optional stream_options object returning include_usage boolean.
-  (def- parse-stream-options ((obj (map str any))) -> (pair sym any)
-    (if (json-absent-or-null-p obj "stream_options")
-      (cons 'ok nil)
-      (let ((so (get obj "stream_options")))
-        (if (not (mapp so))
-          (cons 'err "parameter 'stream_options' must be an object")
-          (parse-opt-bool so "include_usage" nil)))))
+  (def- parse-stream-options ((obj (map str any))) -> any
+    (parse-optional-field obj "stream_options" nil so
+      (if (mapp so) (parse-opt-bool so "include_usage") (cons 'err "parameter 'stream_options' must be an object"))))
 
   ;; Parses optional response_format object, returning t for json_object and nil for text/absent.
-  (def- parse-response-format ((obj (map str any))) -> (pair sym any)
-    (if (json-absent-or-null-p obj "response_format")
-      (cons 'ok nil)
-      (let ((rf (get obj "response_format")))
-        (if (not (mapp rf))
-          (cons 'err "parameter 'response_format' must be an object")
-          (let ((rt (get-or rf "type" nil)))
-            (cond
-              ((equal rt "text") (cons 'ok nil))
-              ((equal rt "json_object") (cons 'ok t))
-              (t (cons 'err "parameter 'response_format.type' must be 'text' or 'json_object'"))))))))
+  (def- parse-response-format ((obj (map str any))) -> any
+    (parse-optional-field obj "response_format" nil rf
+      (if (not (mapp rf))
+        (cons 'err "parameter 'response_format' must be an object")
+        (let ((rt (get rf "type")))
+          (cond
+            ((equal rt "text") nil)
+            ((equal rt "json_object") t)
+            (t (cons 'err "parameter 'response_format.type' must be 'text' or 'json_object'")))))))
 
-  ;; Parses and validates all shared OpenAI sampling, stream, stop, and adapter fields.
-  (def- parse-common-fields ((obj (map str any)) (default-model str) (eos-ids (list i64))) -> (pair sym any)
+  ;; Parses and validates the shared OpenAI fields, then the chat messages (chat = t) or the completion prompt.
+  (def- parse-fields ((obj (map str any)) (default-model str) (eos-ids (list i64)) (chat bool)) -> (pair sym any)
     (let ((ru (check-unsupported-fields obj)))
-      (if (eq (car ru) 'err)
-        ru
-        (let ((rm (parse-opt-str obj "model" default-model))
-              (rmax (parse-opt-int obj "max_tokens" 128))
+      (if ru ru
+        (let ((rm (parse-opt obj "model" default-model t))
+              (rmax (parse-opt obj "max_tokens" 128 nil))
               (rtemp (parse-opt-f64 obj "temperature" 1.0))
               (rtopp (parse-opt-f64 obj "top_p" 1.0))
-              (rtopk (parse-opt-int obj "top_k" 0))
+              (rtopk (parse-opt obj "top_k" 0 nil))
               (rminp (parse-opt-f64 obj "min_p" 0.0))
               (rrep (parse-opt-f64 obj "repetition_penalty" 1.0))
               (rfreq (parse-opt-f64 obj "frequency_penalty" 0.0))
               (rpres (parse-opt-f64 obj "presence_penalty" 0.0))
-              (rseed (parse-opt-int obj "seed" 42))
-              (rstream (parse-opt-bool obj "stream" nil))
+              (rseed (parse-opt obj "seed" 42 nil))
+              (rstream (parse-opt-bool obj "stream"))
               (rusage (parse-stream-options obj))
               (rjson (parse-response-format obj))
-              (radapt (parse-opt-str obj "adapter_id" ""))
+              (radapt (parse-opt obj "adapter_id" "" t))
               (rstop (parse-stop-field obj)))
           (cond
-            ((eq (car rm) 'err) rm)
-            ((fx= (len (cdr rm)) 0) (cons 'err "parameter 'model' must be non-empty"))
-            ((eq (car rmax) 'err) rmax)
-            ((or (fx< (cdr rmax) 1) (fx> (cdr rmax) 65536))
+            ((pairp rm) rm)
+            ((fx= (len rm) 0) (cons 'err "parameter 'model' must be non-empty"))
+            ((pairp rmax) rmax)
+            ((or (fx< rmax 1) (fx> rmax 65536))
              (cons 'err "parameter 'max_tokens' must be in [1, 65536]"))
-            ((eq (car rtemp) 'err) rtemp)
-            ((f64> (cdr rtemp) 2.0) (cons 'err "parameter 'temperature' must be in [0, 2]"))
-            ((eq (car rtopp) 'err) rtopp)
-            ((eq (car rtopk) 'err) rtopk)
-            ((eq (car rminp) 'err) rminp)
-            ((eq (car rrep) 'err) rrep)
-            ((eq (car rfreq) 'err) rfreq)
-            ((eq (car rpres) 'err) rpres)
-            ((eq (car rseed) 'err) rseed)
-            ((eq (car rstream) 'err) rstream)
-            ((eq (car rusage) 'err) rusage)
-            ((and (cdr rusage) (not (cdr rstream)))
+            ((pairp rtemp) rtemp)
+            ((f64> rtemp 2.0) (cons 'err "parameter 'temperature' must be in [0, 2]"))
+            ((pairp rtopp) rtopp)
+            ((pairp rtopk) rtopk)
+            ((pairp rminp) rminp)
+            ((pairp rrep) rrep)
+            ((pairp rfreq) rfreq)
+            ((pairp rpres) rpres)
+            ((pairp rseed) rseed)
+            ((pairp rstream) rstream)
+            ((pairp rusage) rusage)
+            ((and rusage (not rstream))
              (cons 'err "stream_options.include_usage requires stream=true"))
-            ((eq (car rjson) 'err) rjson)
-            ((eq (car radapt) 'err) radapt)
-            ((and (fx> (len (cdr radapt)) 0) (not (valid-adapter-id-p (cdr radapt))))
+            ((pairp rjson) rjson)
+            ((pairp radapt) radapt)
+            ((and (fx> (len radapt) 0) (not (valid-adapter-id-p radapt)))
              (cons 'err "parameter 'adapter_id' must be 1..128 characters in [A-Za-z0-9._-] and not . or .."))
             ((eq (car rstop) 'err) rstop)
             (t
-             (let* ((scfg (samp/make-samplingconfig
-                            (cdr rtemp)
-                            (cdr rtopk)
-                            (cdr rtopp)
-                            (cdr rminp)
-                            (cdr rrep)
-                            (cdr rfreq)
-                            (cdr rpres)
-                            (cdr rseed)
-                            eos-ids
-                            (cdr rstop)))
+             (let* ((scfg (samp/make-samplingconfig rtemp rtopk rtopp rminp rrep rfreq rpres rseed eos-ids (cdr rstop)))
                     (vc (samp/sampling-validate-config scfg)))
-               (if (eq (car vc) 'err)
-                 vc
-                 (cons 'ok (vec (cdr rm) (cdr rmax) scfg (cdr rstream)
-                                (cdr rusage) (cdr rjson) (cdr radapt) (cdr rstop)))))))))))
+               (if (eq (car vc) 'err) vc
+                 (let (((body any) (if chat (parse-messages (get obj "messages")) (parse-prompt (get obj "prompt")))))
+                   (if (stringp body) (cons 'err body)
+                     (cons 'ok (make-openaireq
+                                 (if chat 'chat 'completions) rm (if chat body nil) (if chat "" (car body))
+                                 rmax scfg rstream rusage rjson radapt
+                                 (cdr rstop)))))))))))))
 
-  ;; Validates and converts the JSON messages array into a list of ChatMessage structs.
-  (def- parse-messages-loop ((mv (vec any)) (i i64) (n i64) (acc (list ChatMessage))) -> (pair sym any)
+  ;; Converts the JSON messages in mv[i..n) into a list of ChatMessage structs, or returns an error message.
+  (def- parse-messages-loop ((mv (vec any)) (i i64) (n i64) (acc (list ChatMessage))) -> any
     (if (fx>= i n)
-      (cons 'ok (reverse acc))
+      (reverse acc)
       (let ((item (at mv i)))
         (if (not (mapp item))
-          (cons 'err "messages entries must be JSON objects")
-          (let ((role (get-or item "role" nil))
-                (content (get-or item "content" nil)))
+          "messages entries must be JSON objects"
+          (let ((role (get item "role")) (content (get item "content")))
             (cond
-              ((not (stringp role))
-               (cons 'err "message.role must be a string"))
+              ((not (stringp role)) "message.role must be a string")
               ((not (or (equal role "system") (equal role "user") (equal role "assistant")))
-               (cons 'err (cat "unsupported message.role: " role)))
-              ((not (stringp content))
-               (cons 'err "message.content must be a string"))
-              (t
-               (parse-messages-loop mv (fx+ i 1) n (cons (make-chatmessage role content) acc)))))))))
+               (cat "unsupported message.role: " role))
+              ((not (stringp content)) "message.content must be a string")
+              (t (parse-messages-loop mv (fx+ i 1) n (cons (make-chatmessage role content) acc)))))))))
+
+  ;; Converts the required messages field, a non-empty JSON array, into chat turns or an error message.
+  (def- parse-messages ((mv any)) -> any
+    (cond
+      ((absent-p mv) "missing required parameter 'messages'")
+      ((not (vecp mv)) "parameter 'messages' must be an array")
+      ((fx= (len mv) 0) "parameter 'messages' must be non-empty")
+      (t (parse-messages-loop mv 0 (len mv) nil))))
+
+  ;; Wraps the required prompt field, a non-empty string, in a one-element list or returns an error message.
+  (def- parse-prompt ((pv any)) -> any
+    (cond
+      ((absent-p pv) "missing required parameter 'prompt'")
+      ((not (stringp pv)) "parameter 'prompt' must be a string")
+      ((fx= (len pv) 0) "parameter 'prompt' must be non-empty")
+      (t (list pv))))
+
+  ;; Decodes a request body that must be a JSON object.
+  (def- decode-body ((raw-body str)) -> (pair sym any)
+    (let ((dec (j/decode raw-body)))
+      (cond
+        ((not (eq (car dec) 'ok)) (cons 'err (cat "invalid JSON body: " (str (cdr dec)))))
+        ((not (mapp (cdr dec))) (cons 'err "request body must be a JSON object"))
+        (t dec))))
 
   ;; Parses and validates a POST /v1/chat/completions JSON body into ('ok . OpenAiReq) or ('err . msg).
   (def parse-chat-request ((raw-body str) (default-model str) (eos-ids (list i64))) -> (pair sym any)
-    (let ((dec (j/decode raw-body)))
-      (cond
-        ((not (eq (car dec) 'ok))
-         (cons 'err (cat "invalid JSON body: " (str (cdr dec)))))
-        ((not (mapp (cdr dec)))
-         (cons 'err "request body must be a JSON object"))
-        (t
-         (let* ((obj (cdr dec))
-                (rc (parse-common-fields obj default-model eos-ids)))
-           (cond
-             ((eq (car rc) 'err) rc)
-             ((json-absent-or-null-p obj "messages")
-              (cons 'err "missing required parameter 'messages'"))
-             (t
-              (let ((mv (get obj "messages")))
-                (cond
-                  ((not (vecp mv))
-                   (cons 'err "parameter 'messages' must be an array"))
-                  ((fx= (len mv) 0)
-                   (cons 'err "parameter 'messages' must be non-empty"))
-                  (t
-                   (let ((rms (parse-messages-loop mv 0 (len mv) nil)))
-                     (if (eq (car rms) 'err)
-                       rms
-                       (let ((c (cdr rc)))
-                         (cons 'ok (make-openaireq
-                                     'chat
-                                     (at c 0)
-                                     (cdr rms)
-                                     ""
-                                     (at c 1)
-                                     (at c 2)
-                                     (at c 3)
-                                     (at c 4)
-                                     (at c 5)
-                                     (at c 6)
-                                     (at c 7))))))))))))))))
+    (let ((dec (decode-body raw-body)))
+      (if (eq (car dec) 'err) dec (parse-fields (cdr dec) default-model eos-ids t))))
 
   ;; Parses and validates a POST /v1/completions JSON body into ('ok . OpenAiReq) or ('err . msg).
   (def parse-completions-request ((raw-body str) (default-model str) (eos-ids (list i64))) -> (pair sym any)
-    (let ((dec (j/decode raw-body)))
-      (cond
-        ((not (eq (car dec) 'ok))
-         (cons 'err (cat "invalid JSON body: " (str (cdr dec)))))
-        ((not (mapp (cdr dec)))
-         (cons 'err "request body must be a JSON object"))
-        (t
-         (let* ((obj (cdr dec))
-                (rc (parse-common-fields obj default-model eos-ids)))
-           (cond
-             ((eq (car rc) 'err) rc)
-             ((json-absent-or-null-p obj "prompt")
-              (cons 'err "missing required parameter 'prompt'"))
-             (t
-              (let ((pv (get obj "prompt")))
-                (cond
-                  ((not (stringp pv))
-                   (cons 'err "parameter 'prompt' must be a string"))
-                  ((fx= (len pv) 0)
-                   (cons 'err "parameter 'prompt' must be non-empty"))
-                  (t
-                   (let ((c (cdr rc)))
-                     (cons 'ok (make-openaireq
-                                 'completions
-                                 (at c 0)
-                                 nil
-                                 pv
-                                 (at c 1)
-                                 (at c 2)
-                                 (at c 3)
-                                 (at c 4)
-                                 (at c 5)
-                                 (at c 6)
-                                 (at c 7))))))))))))))
+    (let ((dec (decode-body raw-body)))
+      (if (eq (car dec) 'err) dec (parse-fields (cdr dec) default-model eos-ids nil))))
 
   ;; Chat prompt templates (Llama-3 and ChatML)
 
@@ -459,24 +365,18 @@
                (utf8-valid-end s (fx+ pos 4) n)
                pos)))))))
 
+  ;; U+FFFD as three literal UTF-8 bytes, built at macro-expansion time.
+  (defmacro fffd () (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))))
+
   ;; Replaces ill-formed UTF-8 bytes in s[pos..n) with U+FFFD so sjson/encode never traps on raw BPE bytes.
-  (def- utf8-sanitize-loop ((s str) (pos i64) (n i64) (fffd str) (acc (list str))) -> str
-    (let ((j (utf8-valid-end s pos n)))
-      (if (fx>= j n)
-        (if (null acc)
-          s
-          (bytes-concat (reverse (if (fx> j pos) (cons (sub s pos j) acc) acc))))
-        (let ((acc1 (if (fx> j pos) (cons (sub s pos j) acc) acc)))
-          (utf8-sanitize-loop s (fx+ j 1) n fffd (cons fffd acc1))))))
+  (def- utf8-sanitize-loop ((s str) (pos i64) (n i64) (acc (list str))) -> str
+    (let* ((j (utf8-valid-end s pos n)) (acc1 (if (fx> j pos) (cons (sub s pos j) acc) acc)))
+      (if (fx>= j n) (bytes-concat (reverse acc1)) (utf8-sanitize-loop s (fx+ j 1) n (cons (fffd) acc1)))))
 
   ;; Replaces any invalid UTF-8 bytes in s with U+FFFD, returning s zero-copy when already valid.
   (def utf8-sanitize ((s str)) -> str
-    (let* ((n (len s))
-           (j (utf8-valid-end s 0 n)))
-      (if (fx>= j n)
-        s
-        (let ((fffd (bytes-concat (list (bytes-byte 239) (bytes-byte 191) (bytes-byte 189)))))
-          (utf8-sanitize-loop s (fx+ j 1) n fffd (if (fx> j 0) (list fffd (sub s 0 j)) (list fffd)))))))
+    (let* ((n (len s)) (j (utf8-valid-end s 0 n)))
+      (if (fx>= j n) s (utf8-sanitize-loop s j n (if (fx> j 0) (list (sub s 0 j)) nil)))))
 
   ;; Initializes an empty UTF-8-aware stop-string trailing byte buffer for stop-strings.
   (def stop-buffer-init ((stop-strings (list str))) -> StopBufferState
@@ -491,10 +391,7 @@
              (max-sb (stopbufferstate-max-stop-bytes st))
              (hit (if (null stops) nil (find-earliest-stop-loop buf stops -1 ""))))
         (if (not (null hit))
-          (let* ((hit-idx (car hit))
-                 (emit-raw (if (fx> hit-idx 0) (sub buf 0 hit-idx) ""))
-                 (next-st (make-stopbufferstate "" max-sb stops t (cdr hit))))
-            (cons next-st (utf8-sanitize emit-raw)))
+          (cons (make-stopbufferstate "" max-sb stops t (cdr hit)) (utf8-sanitize (sub buf 0 (car hit))))
           (let* ((blen (len buf))
                  (hold (if (fx> max-sb 1) (fx- max-sb 1) 0))
                  (raw-cut (if (fx> blen hold) (fx- blen hold) 0))
@@ -581,53 +478,33 @@
       (and (fx> n 0) (fx<= n 128) (not (equal id ".")) (not (equal id ".."))
            (valid-adapter-id-loop id 0 n))))
 
-  ;; Parses optional target_suffixes array of strings for adapter registration.
-  (def- parse-suffixes-vec-loop ((v (vec any)) (i i64) (n i64) (acc (list str))) -> (pair sym any)
-    (if (fx>= i n)
-      (cons 'ok (reverse acc))
-      (let ((item (at v i)))
-        (if (and (stringp item) (fx> (len item) 0))
-          (parse-suffixes-vec-loop v (fx+ i 1) n (cons item acc))
-          (cons 'err "target_suffixes entries must be non-empty strings")))))
-
   ;; Parses and validates a POST /v1/adapters JSON payload into ('ok . AdapterRegReq) or ('err . msg).
   (def parse-adapter-register-request ((raw-body str)) -> (pair sym any)
-    (let ((dec (j/decode raw-body)))
-      (cond
-        ((not (eq (car dec) 'ok))
-         (cons 'err (cat "invalid JSON body: " (str (cdr dec)))))
-        ((not (mapp (cdr dec)))
-         (cons 'err "request body must be a JSON object"))
-        (t
-         (let* ((obj (cdr dec))
-                (raid (parse-opt-str obj "adapter_id" ""))
-                (rpath (parse-opt-str obj "path" ""))
-                (rrank (parse-opt-int obj "rank" 4))
-                (ralpha (parse-opt-f64 obj "alpha" 8.0))
-                (def-sufs '(".self_attn.q_proj.weight" ".self_attn.v_proj.weight"))
-                (rsufs (if (json-absent-or-null-p obj "target_suffixes")
-                         (cons 'ok def-sufs)
-                         (let ((sv (get obj "target_suffixes")))
-                           (if (and (vecp sv) (fx> (len sv) 0))
-                             (parse-suffixes-vec-loop sv 0 (len sv) nil)
-                             (cons 'err "target_suffixes must be a non-empty array of strings"))))))
-           (cond
-             ((eq (car raid) 'err) raid)
-             ((not (valid-adapter-id-p (cdr raid)))
-              (cons 'err "adapter_id must be 1..128 characters in [A-Za-z0-9._-] and not . or .."))
-             ((eq (car rpath) 'err) rpath)
-             ((fx= (len (cdr rpath)) 0)
-              (cons 'err "missing required parameter 'path'"))
-             ((eq (car rrank) 'err) rrank)
-             ((fx<= (cdr rrank) 0)
-              (cons 'err "parameter 'rank' must be >= 1"))
-             ((eq (car ralpha) 'err) ralpha)
-             ((f64< (cdr ralpha) 0.0)
-              (cons 'err "parameter 'alpha' must be >= 0.0"))
-             ((eq (car rsufs) 'err) rsufs)
-             (t
-              (cons 'ok (make-adapterregreq (cdr raid) (cdr rpath) (cdr rrank)
-                                            (cdr ralpha) (cdr rsufs))))))))))
+    (let ((dec (decode-body raw-body)))
+      (if (eq (car dec) 'err) dec
+        (let* ((obj (cdr dec))
+               (raid (parse-opt obj "adapter_id" "" t))
+               (rpath (parse-opt obj "path" "" t))
+               (rrank (parse-opt obj "rank" 4 nil))
+               (ralpha (parse-opt-f64 obj "alpha" 8.0))
+               (bad-suf (cons 'err "target_suffixes entries must be non-empty strings"))
+               (rsufs (parse-optional-field obj "target_suffixes"
+                        (cons 'ok (list ".self_attn.q_proj.weight" ".self_attn.v_proj.weight")) sv
+                        (if (and (vecp sv) (fx> (len sv) 0))
+                          (parse-strs-loop sv 0 (len sv) nil bad-suf bad-suf)
+                          (cons 'err "target_suffixes must be a non-empty array of strings")))))
+          (cond
+            ((pairp raid) raid)
+            ((not (valid-adapter-id-p raid))
+             (cons 'err "adapter_id must be 1..128 characters in [A-Za-z0-9._-] and not . or .."))
+            ((pairp rpath) rpath)
+            ((fx= (len rpath) 0) (cons 'err "missing required parameter 'path'"))
+            ((pairp rrank) rrank)
+            ((fx<= rrank 0) (cons 'err "parameter 'rank' must be >= 1"))
+            ((pairp ralpha) ralpha)
+            ((f64< ralpha 0.0) (cons 'err "parameter 'alpha' must be >= 0.0"))
+            ((eq (car rsufs) 'err) rsufs)
+            (t (cons 'ok (make-adapterregreq raid rpath rrank ralpha (cdr rsufs)))))))))
 
   ;; OpenAI JSON response and SSE chunk formatters
 
@@ -690,27 +567,27 @@
     (let ((choice (map "index" 0 "text" (utf8-sanitize text) "finish_reason" (utf8-sanitize finish-reason))))
       (openai-response-envelope req-id created model "text_completion" (vec choice) prompt-toks comp-toks)))
 
-  ;; Quotes a possibly absent SSE field without allocating a JSON null sentinel.
+  ;; Quotes a possibly absent string without allocating a JSON null sentinel.
   (def- sse-json-field ((v (? str))) -> str
     (if (null v) "null" (j/encode (utf8-sanitize v))))
 
   ;; Formats a chat delta directly in the generic JSON encoder's sorted-key order.
   (def format-chat-sse-chunk ((req-id str) (created i64) (model str)
                               (role (? str)) (content (? str)) (finish-reason (? str))) -> str
-    (let ((role-field (if (null role) "" (cat "\"role\":" (j/encode (utf8-sanitize role)))))
-          (text-field (if (null content) "" (cat "\"content\":" (j/encode (utf8-sanitize content))))))
+    (let ((role-field (if (null role) "" (cat "\"role\":" (sse-json-field role))))
+          (text-field (if (null content) "" (cat "\"content\":" (sse-json-field content)))))
       (bytes-concat (list "data: {\"choices\":[{\"delta\":{" text-field
         (if (and (not (null role)) (not (null content))) "," "") role-field
         "},\"finish_reason\":" (sse-json-field finish-reason) ",\"index\":0}],\"created\":"
-        (str created) ",\"id\":" (j/encode (utf8-sanitize req-id)) ",\"model\":" (j/encode (utf8-sanitize model))
+        (str created) ",\"id\":" (sse-json-field req-id) ",\"model\":" (sse-json-field model)
         ",\"object\":\"chat.completion.chunk\"}\n\n"))))
 
   ;; Formats a text-completion SSE chunk without building or sorting temporary JSON objects.
   (def format-completions-sse-chunk ((req-id str) (created i64) (model str)
                                      (text str) (finish-reason (? str))) -> str
     (bytes-concat (list "data: {\"choices\":[{\"finish_reason\":" (sse-json-field finish-reason)
-      ",\"index\":0,\"text\":" (j/encode (utf8-sanitize text)) "}],\"created\":" (str created)
-      ",\"id\":" (j/encode (utf8-sanitize req-id)) ",\"model\":" (j/encode (utf8-sanitize model)) ",\"object\":\"text_completion\"}\n\n")))
+      ",\"index\":0,\"text\":" (sse-json-field text) "}],\"created\":" (str created)
+      ",\"id\":" (sse-json-field req-id) ",\"model\":" (sse-json-field model) ",\"object\":\"text_completion\"}\n\n")))
 
   ;; Formats an optional final OpenAI SSE usage chunk when stream_options.include_usage is true.
   (def format-sse-usage-chunk ((req-id str) (created i64) (model str) (is-chat bool)

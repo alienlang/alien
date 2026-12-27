@@ -60,10 +60,8 @@
 
   ;; Byte size of a fixed-width metadata value type, or 0 for strings and arrays.
   (def- value-size ((ty i64)) -> i64
-    (cond ((or (fx= ty 0) (fx= ty 1) (fx= ty 7)) 1) ((or (fx= ty 2) (fx= ty 3)) 2)
-          ((or (fx= ty 4) (fx= ty 5) (fx= ty 6)) 4) ((or (fx= ty 10) (fx= ty 11) (fx= ty 12)) 8)
-          ((or (fx= ty 8) (fx= ty 9)) 0)
-          (t (error (cat "gguf: unknown metadata value type " (str ty))))))
+    (cond ((or (fx< ty 0) (fx> ty 12)) (error (cat "gguf: unknown metadata value type " (str ty))))
+          ((or (fx< ty 2) (fx= ty 7)) 1) ((fx< ty 4) 2) ((fx< ty 7) 4) ((fx< ty 10) 0) (t 8)))
 
   ;; Decodes a fixed-width scalar of type ty at p.
   (def- rd-scalar ((buf str) (p i64) (ty i64)) -> any
@@ -101,11 +99,9 @@
         (t
          (let* ((vs (value-size ty))
                 (_c (if (and (fx<= p0 (len buf)) (fx<= count (fx/ (fx- (len buf) p0) vs))) t
-                      (error "gguf: truncated or malformed file")))
-                (nbytes (fx* count vs))
-                (_n (need buf p0 nbytes)))
+                      (error "gguf: truncated or malformed file"))))
            (cons (make-ggufarray ty count (if (fx<= count 4096) (rd-items buf p0 ty count nil) nil))
-                 (fx+ p0 nbytes)))))))
+                 (fx+ p0 (fx* count vs))))))))
 
   ;; Reads one metadata value of type ty at p, returning (value . next offset).
   (def- rd-value ((buf str) (p i64) (ty i64)) -> (pair any i64)
@@ -145,7 +141,7 @@
           ((or (fx< (car dims) 1) (> (* acc (car dims)) 1099511627776)) (error "gguf: bad tensor dims"))
           (t (dims-numel (cdr dims) (* acc (car dims))))))
 
-  ;; Byte size of a tensor of type ty with dims, requiring non-empty dims and whole-block rows.
+  ;; Byte size of a tensor of type ty with dims, requiring non-empty dims and rows of whole (power-of-two sized) blocks.
   (def gguf-tensor-bytes ((ty i64) (dims (list i64))) -> i64
     (if (null dims)
       (error "gguf: bad tensor dims")
@@ -153,7 +149,7 @@
             (n (dims-numel dims 1)))
         (cond
           ((null tb) (error (cat "gguf: unsupported tensor type " (str ty))))
-          ((not (fx= (fxmod (car dims) (car tb)) 0)) (error "gguf: tensor row is not a whole number of blocks"))
+          ((not (fx= (fxand (car dims) (fx- (car tb) 1)) 0)) (error "gguf: tensor row is not a whole number of blocks"))
           (t (fx* (fx/ n (car tb)) (cdr tb)))))))
 
   ;; Reads n_dims u64 extents at p, returning (values dims next-offset).
@@ -177,18 +173,17 @@
     -> (pair (list (pair i64 i64)) (list (pair i64 i64)))
     (if (null xs) (cons a b) (split-spans (cdr xs) b (cons (car xs) a))))
 
-  ;; Merges two ascending (start . end) span lists in O(|a| + |b|).
+  ;; Merges two span lists ascending by start in O(|a| + |b|). Spans are never empty, so equal starts always overlap.
   (def- merge-spans ((a (list (pair i64 i64))) (b (list (pair i64 i64))) (acc (list (pair i64 i64))))
     -> (list (pair i64 i64))
     (cond
       ((null a) (append (reverse acc) b))
       ((null b) (append (reverse acc) a))
-      ((or (fx< (car (car a)) (car (car b)))
-           (and (fx= (car (car a)) (car (car b))) (fx<= (cdr (car a)) (cdr (car b)))))
+      ((fx<= (car (car a)) (car (car b)))
        (merge-spans (cdr a) b (cons (car a) acc)))
       (t (merge-spans a (cdr b) (cons (car b) acc)))))
 
-  ;; Sorts (start . end) spans ascending by start then end in O(T log T) without pulling i64-vec templates.
+  ;; Sorts (start . end) spans ascending by start in O(T log T) without pulling i64-vec templates.
   (def- sort-spans ((xs (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (or (null xs) (null (cdr xs))) xs
       (let ((p (split-spans xs nil nil))) (merge-spans (sort-spans (car p)) (sort-spans (cdr p)) nil))))
@@ -220,9 +215,7 @@
         (cond
           ((not (fx= (fxmod rel align) 0)) (error (cat "gguf: misaligned tensor " nm)))
           ;; base <= size, rel <= size - base and nbytes <= size - abs, by subtraction (no wraparound).
-          ((or (fx> base size) (fx> rel (fx- size base)))
-           (error (cat "gguf: tensor past end of file " nm)))
-          ((fx> nb (fx- size (fx+ base rel)))
+          ((or (fx> base size) (fx> rel (fx- size base)) (fx> nb (fx- size (fx+ base rel))))
            (error (cat "gguf: tensor past end of file " nm)))
           ((has m nm) (error (cat "gguf: duplicate tensor " nm)))
           (t (let* ((abs (fx+ base rel))
@@ -279,12 +272,11 @@
         (let* ((r (xa-try (lambda () (gguf-parse path (cdr rb) size))))
                (cap (if (fx< size (max-header-bytes)) size (max-header-bytes)))
                (n4 (if (fx< (fx* n 4) cap) (fx* n 4) cap)))
-          (cond
-            ((eq (at r 0) 'ok) (cons 'ok (at r 1)))
-            ((and (fx< n cap) (s/contains (str (at r 1)) "truncated")) (open-rt-loop sess path size n4))
-            ((and (fx< cap size) (s/contains (str (at r 1)) "truncated"))
-             (cons 'err (cat "gguf-open-rt " path ": header exceeds the " (str cap) "-byte prefix cap")))
-            (t (cons 'err (cat "gguf-open-rt " path ": " (str (at r 1))))))))))
+          (if (eq (at r 0) 'ok) (cons 'ok (at r 1))
+            (let* ((msg (str (at r 1))) (cut (s/contains msg "truncated")))
+              (if (and cut (fx< n cap)) (open-rt-loop sess path size n4)
+                (cons 'err (cat "gguf-open-rt " path ": "
+                                (if (and cut (fx< cap size)) (cat "header exceeds the " (str cap) "-byte prefix cap") msg))))))))))
 
   ;; True when every byte of path[i..n) is printable non-whitespace ASCII or UTF-8 (safe for daemon FILE_READ tokens).
   ;; @opt-hot
@@ -347,17 +339,16 @@
                        ((fixnump v) (fx+ 20 (len k)))
                        (t (error (cat "gguf-encode: unsupported metadata value for " k)))))
                  ((s1 (!map str bool)) (put seen k t)))
-            (cond
-              ((fx> nb 67108864) (str-big-err!))
-              ((or ovf (fx> (fx+ (strbuf-len sb) nb) 67108864)) (enc-kvs! sb (cdr kvs) s1 t))
-              (t (enc-kvs!
-                   (cond
-                     ((stringp v) (enc-str! (strbuf-push-u32! (enc-str! sb k) 8) v))
-                     ((f64p v) (strbuf-push-u32! (strbuf-push-u32! (enc-str! sb k) 6)
-                                                 (if (f64= v v) (f64->f32-bits v) 2143289344)))
-                     ((and (fx>= v 0) (fx< v 4294967296)) (strbuf-push-u32! (strbuf-push-u32! (enc-str! sb k) 4) v))
-                     (t (strbuf-push-u64! (strbuf-push-u32! (enc-str! sb k) 11) v)))
-                   (cdr kvs) s1 nil))))))))
+            (if (or ovf (fx> nb 67108864) (fx> (fx+ (strbuf-len sb) nb) 67108864))
+              (if (fx> nb 67108864) (str-big-err!) (enc-kvs! sb (cdr kvs) s1 t))
+              (let (((s2 !strbuf) (enc-str! sb k)))
+                (enc-kvs!
+                  (cond
+                    ((stringp v) (enc-str! (strbuf-push-u32! s2 8) v))
+                    ((f64p v) (strbuf-push-u32! (strbuf-push-u32! s2 6) (if (f64= v v) (f64->f32-bits v) 2143289344)))
+                    ((and (fx>= v 0) (fx< v 4294967296)) (strbuf-push-u32! (strbuf-push-u32! s2 4) v))
+                    (t (strbuf-push-u64! (strbuf-push-u32! s2 11) v)))
+                  (cdr kvs) s1 nil))))))))
 
   ;; Validates and extracts general.alignment from metadata pairs (default 32, power of 2 in 1..16777216).
   (def- (kv-alignment a) ((kvs (list a))) -> i64
@@ -420,7 +411,7 @@
   (def gguf-encode ((kvs (list any)) (tensors (list (list any)))) -> str
     (let* ((nt (length tensors)) (nk (length kvs))
            (head (strbuf-to-str
-                   (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 24) "GGUF") 3) nt) nk)))
+                   (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 24) 1179993927) 3) nt) nk)))
            ((seen-k (!map str bool)) (map))
            (meta (strbuf-to-str (enc-kvs! (strbuf-new (fx+ 64 (fx* nk 32))) kvs seen-k nil)))
            (align (kv-alignment kvs))
@@ -450,11 +441,11 @@
 
   ;; True when GGUF dims represent a 1-D vector (exact 1-D, or GGML-padded with trailing 1s).
   (def- dims-1d-p ((dims (list i64))) -> bool
-    (and (fx>= (length dims) 1) (dims-all-ones-p (cdr dims))))
+    (and (pairp dims) (dims-all-ones-p (cdr dims))))
 
   ;; True when GGUF dims represent a 2-D matrix (exact 2-D, or GGML-padded with trailing 1s).
   (def- dims-2d-p ((dims (list i64))) -> bool
-    (and (fx>= (length dims) 2) (dims-all-ones-p (cdr (cdr dims)))))
+    (and (pairp (cdr dims)) (dims-all-ones-p (cddr dims))))
 
   ;; Derives the InferModelConfig of a Llama-architecture GGUF, returning (ok . cfg) or (err . msg).
   (def gguf-llama-config ((g GgufFile)) -> (pair sym any)
@@ -484,34 +475,30 @@
                        (gguf-kv-int g "tokenizer.ggml.bos_token_id" 1) (eos-ids g)
                        (not (has (gguffile-tensors g) "output.weight"))))))))
 
-  ;; Maps a per-layer GGUF tensor suffix to its HF key suffix, or nil.
-  (def- layer-suffix ((sfx str)) -> (? str)
-    (cond
-      ((equal sfx "attn_norm.weight") ".input_layernorm.weight")
-      ((equal sfx "ffn_norm.weight") ".post_attention_layernorm.weight")
-      ((equal sfx "attn_q.weight") ".self_attn.q_proj.weight")
-      ((equal sfx "attn_k.weight") ".self_attn.k_proj.weight")
-      ((equal sfx "attn_v.weight") ".self_attn.v_proj.weight")
-      ((equal sfx "attn_output.weight") ".self_attn.o_proj.weight")
-      ((equal sfx "ffn_gate.weight") ".mlp.gate_proj.weight")
-      ((equal sfx "ffn_up.weight") ".mlp.up_proj.weight")
-      ((equal sfx "ffn_down.weight") ".mlp.down_proj.weight")
-      (t nil)))
-
   ;; Maps a GGUF Llama tensor name to the HF key the forward reads, or nil for tensors it ignores.
   (def- hf-key ((name str)) -> (? str)
-    (cond
-      ((equal name "token_embd.weight") "model.embed_tokens.weight")
-      ((equal name "output_norm.weight") "model.norm.weight")
-      ((equal name "output.weight") "lm_head.weight")
-      ((equal name "rope_freqs.weight") "rope_freqs.weight")
-      ((s/starts-with name "blk.")
-       (let* ((rest (sub name 4 (len name)))
-              (dot (s/index-of rest ".")))
-         (if (fx<= dot 0) nil
-           (let ((ls (layer-suffix (sub rest (fx+ dot 1) (len rest)))))
-             (if (null ls) nil (cat "model.layers." (sub rest 0 dot) ls))))))
-      (t nil)))
+    (let* ((s (if (s/ends-with name ".weight") (sub name 0 (fx- (len name) 7)) ""))
+           (rest (if (s/starts-with s "blk.") (sub s 4 (len s)) "")) (dot (s/index-of rest "."))
+           (l (if (fx<= dot 0) s (sub rest (fx+ dot 1) (len rest))))
+           (k (cond
+                ((fx<= dot 0)
+                 (cond ((equal l "token_embd") "model.embed_tokens")
+                       ((equal l "output_norm") "model.norm")
+                       ((equal l "output") "lm_head")
+                       ((equal l "rope_freqs") l)
+                       (t nil)))
+                ((equal l "attn_norm") "input_layernorm")
+                ((equal l "ffn_norm") "post_attention_layernorm")
+                ((equal l "attn_q") "self_attn.q_proj")
+                ((equal l "attn_k") "self_attn.k_proj")
+                ((equal l "attn_v") "self_attn.v_proj")
+                ((equal l "attn_output") "self_attn.o_proj")
+                ((equal l "ffn_gate") "mlp.gate_proj")
+                ((equal l "ffn_up") "mlp.up_proj")
+                ((equal l "ffn_down") "mlp.down_proj")
+                (t nil))))
+      (if (null k) nil
+        (cat (if (fx<= dot 0) "" (cat "model.layers." (sub rest 0 dot) ".")) k ".weight"))))
 
   ;; RoPE head count whose row permutation llama.cpp applied to key's weight (0 for none).
   (def- unpermute-heads ((cfg mdl/InferModelConfig) (key str)) -> i64
@@ -535,46 +522,38 @@
   ;; t iff a permuted (heads > 0) tensor is 2-D (incl. GGML trailing-1 padding) with whole, even-width heads.
   (def- perm-geometry-ok-p ((dims (list i64)) (heads i64)) -> bool
     (or (fx= heads 0)
-        (and (fx> heads 0) (dims-2d-p dims) (fx>= (nth 1 dims) heads) (fx= (fxmod (nth 1 dims) heads) 0)
-             (fx= (fxmod (fx/ (nth 1 dims) heads) 2) 0))))
+        (and (fx> heads 0) (dims-2d-p dims) (fx> (nth 1 dims) 0) (fx= (fxmod (nth 1 dims) (fx* heads 2)) 0))))
 
-  ;; Reads a float tensor into an f32 [rows, cols] handle in HF row order (FILE_READ + optional CAST + optional row GATHER).
+  ;; Reads a checked float tensor into an f32 [rows, cols] handle in HF row order (FILE_READ + optional CAST + optional row GATHER).
   (def- load-float! ((sess rt/RtSession) (g GgufFile) (ti GgufTensor) (heads i64)) -> (pair sym any)
     (!io !fs !net !try)
-    (let ((dims (gguftensor-dims ti)))
-      (if (not (perm-geometry-ok-p dims heads))
-        (cons 'err (cat "gguf: tensor rows are not whole even-width heads: " (gguftensor-name ti)))
-        (let* ((ty (gguftensor-type ti)) (n (dims-numel dims 1)) (rows (if (fx> (length dims) 1) (nth 1 dims) 1))
-               (read (cat "FILE_READ " (gguffile-path g) " " (str (gguftensor-offset ti)) " "
-                          (cond ((fx= ty 0) "f32") ((fx= ty 1) "f16") (t "bf16")) " " (str n)))
-               (ops (if (fx= ty 0) (list read) (list read "CAST f32 r:0")))
-               (rp (if (fx= heads 0) (cons 'ok 0)
-                     (let ((hd (fx/ rows heads)))
-                       (rt/rt-upload-i32 sess (perm-rows-fill (i32-vec-make rows 0) 0 rows hd (fxshr hd 1))))))
-               (ops2 (if (fx= heads 0) ops
-                       (append ops (list (cat "GATHER r:" (str (fx- (length ops) 1)) " h:" (str (cdr rp)) " "
-                                              (str rows) " " (str (car dims)))))))
-               (r (if (eq (car rp) 'err) rp (rt/rt-batch-run sess nil (list (fx- (length ops2) 1)) ops2))))
-          (if (and (eq (car rp) 'ok) (fx> (cdr rp) 0)) (free-all! sess (list (cdr rp))) t)
-          (if (eq (car r) 'err) r (cons 'ok (cadr r)))))))
+    (let* ((dims (gguftensor-dims ti)) (ty (gguftensor-type ti)) (n (dims-numel dims 1))
+           (rows (if (fx> (length dims) 1) (nth 1 dims) 1))
+           (read (cat "FILE_READ " (gguffile-path g) " " (str (gguftensor-offset ti)) " "
+                      (cond ((fx= ty 0) "f32") ((fx= ty 1) "f16") (t "bf16")) " " (str n)))
+           (ops (if (fx= ty 0) (list read) (list read "CAST f32 r:0")))
+           (rp (if (fx= heads 0) (cons 'ok 0)
+                 (let ((hd (fx/ rows heads)))
+                   (rt/rt-upload-i32 sess (perm-rows-fill (i32-vec-make rows 0) 0 rows hd (fxshr hd 1))))))
+           (ops2 (if (fx= heads 0) ops
+                   (append ops (list (cat "GATHER r:" (str (fx- (length ops) 1)) " h:" (str (cdr rp)) " "
+                                          (str rows) " " (str (car dims)))))))
+           (r (if (eq (car rp) 'err) rp (rt/rt-batch-run sess nil (list (fx- (length ops2) 1)) ops2))))
+      (if (and (eq (car rp) 'ok) (fx> (cdr rp) 0)) (free-all! sess (list (cdr rp))) t)
+      (if (eq (car r) 'err) r (cons 'ok (cadr r)))))
 
-  ;; Packs a Q8_0 / Q4_0 tensor directly from the GGUF file in one single-pass mmap round trip, returning (ok . QuantWeight).
+  ;; Packs a checked 2-D Q8_0 / Q4_0 tensor directly from the GGUF file in one single-pass mmap round trip, returning (ok . QuantWeight).
   (def- load-quant! ((sess rt/RtSession) (g GgufFile) (ti GgufTensor) (heads i64)) -> (pair sym any)
     (!io !fs !net !try)
-    (let* ((dims (gguftensor-dims ti)) (scheme (if (fx= (gguftensor-type ti) 8) 'ggml_q8_0 'ggml_q4_0)))
-      (cond
-        ((not (dims-2d-p dims)) (cons 'err (cat "gguf: quantized tensor must be 2-D: " (gguftensor-name ti))))
-        ((not (perm-geometry-ok-p dims heads))
-         (cons 'err (cat "gguf: tensor rows are not whole even-width heads: " (gguftensor-name ti))))
-        (t
-         (let* ((n (nth 1 dims)) (k (car dims)) (p (fx/ (fx+ n 15) 16))
-                (sc-n (fx* (fx* (fx+ p (fxand p 1)) (fx/ k 32)) 16))
-                (r (rt/rt-batch-run sess nil (list 1 0)
-                                    (list (cat "ALLOC f16 " (str sc-n) " UNINIT")
-                                          (cat "CPU_QD_PACK_FILE " (symbol-to-string scheme) " " (gguffile-path g) " "
-                                               (str (gguftensor-offset ti)) " " (str n) " " (str k) " " (str heads) " r:0")))))
-           (if (eq (car r) 'err) r
-             (cons 'ok (quant/make-quantweight scheme n k 32 (nth 0 (cdr r)) (nth 1 (cdr r)) (gguftensor-nbytes ti)))))))))
+    (let* ((dims (gguftensor-dims ti)) (scheme (if (fx= (gguftensor-type ti) 8) 'ggml_q8_0 'ggml_q4_0))
+           (n (nth 1 dims)) (k (car dims)) (p (fx/ (fx+ n 15) 16))
+           (sc-n (fx* (fx* (fx+ p (fxand p 1)) (fx/ k 32)) 16))
+           (r (rt/rt-batch-run sess nil (list 1 0)
+                               (list (cat "ALLOC f16 " (str sc-n) " UNINIT")
+                                     (cat "CPU_QD_PACK_FILE " (symbol-to-string scheme) " " (gguffile-path g) " "
+                                          (str (gguftensor-offset ti)) " " (str n) " " (str k) " " (str heads) " r:0")))))
+      (if (eq (car r) 'err) r
+        (cons 'ok (quant/make-quantweight scheme n k 32 (nth 0 (cdr r)) (nth 1 (cdr r)) (gguftensor-nbytes ti))))))
 
   ;; Accumulated loader state: fp handles, quantized weights, and every handle created so far.
   (struct LoadAcc (fp (map str i64)) (q (map str quant/QuantWeight)) (created (list i64)) (qmode sym))
@@ -584,60 +563,52 @@
     (or (equal key "model.norm.weight") (equal key "rope_freqs.weight")
         (s/ends-with key ".input_layernorm.weight") (s/ends-with key ".post_attention_layernorm.weight")))
 
-  ;; True when dims match key's expected Llama tensor rank and extents (allowing GGML trailing-1 padding).
-  (def- tensor-shape-ok-p ((cfg mdl/InferModelConfig) (key str) (dims (list i64))) -> bool
+  ;; True when dims match key's expected Llama tensor rank (1-D when vector) and extents (allowing GGML trailing-1 padding).
+  (def- tensor-shape-ok-p ((cfg mdl/InferModelConfig) (key str) (vector bool) (dims (list i64)))
+    -> bool
     (let* ((d (mdl/infermodelconfig-d-model cfg)) (hd (mdl/infermodelconfig-head-dim cfg))
-           (q-out (fx* (mdl/infermodelconfig-n-heads cfg) hd)) (kv-out (fx* (mdl/infermodelconfig-n-kv-heads cfg) hd))
-           (ff (mdl/infermodelconfig-d-ff cfg)) (vocab (mdl/infermodelconfig-vocab-size cfg)))
-      (cond
-        ((or (equal key "model.embed_tokens.weight") (equal key "lm_head.weight"))
-         (and (dims-2d-p dims) (fx= (car dims) d) (fx= (nth 1 dims) vocab)))
-        ((or (equal key "model.norm.weight") (s/ends-with key ".input_layernorm.weight")
-             (s/ends-with key ".post_attention_layernorm.weight")) (and (dims-1d-p dims) (fx= (car dims) d)))
-        ((equal key "rope_freqs.weight") (and (dims-1d-p dims) (fx= (car dims) (fx/ hd 2))))
-        ((s/ends-with key ".q_proj.weight") (and (dims-2d-p dims) (fx= (car dims) d) (fx= (nth 1 dims) q-out)))
-        ((or (s/ends-with key ".k_proj.weight") (s/ends-with key ".v_proj.weight"))
-         (and (dims-2d-p dims) (fx= (car dims) d) (fx= (nth 1 dims) kv-out)))
-        ((s/ends-with key ".o_proj.weight") (and (dims-2d-p dims) (fx= (car dims) q-out) (fx= (nth 1 dims) d)))
-        ((or (s/ends-with key ".gate_proj.weight") (s/ends-with key ".up_proj.weight"))
-         (and (dims-2d-p dims) (fx= (car dims) d) (fx= (nth 1 dims) ff)))
-        ((s/ends-with key ".down_proj.weight") (and (dims-2d-p dims) (fx= (car dims) ff) (fx= (nth 1 dims) d)))
-        (t nil))))
+           (q-out (fx* (mdl/infermodelconfig-n-heads cfg) hd)) (ff (mdl/infermodelconfig-d-ff cfg))
+           (o (s/ends-with key ".o_proj.weight")) (down (s/ends-with key ".down_proj.weight")))
+      (if vector
+        (and (dims-1d-p dims) (fx= (car dims) (if (equal key "rope_freqs.weight") (fx/ hd 2) d)))
+        (and (dims-2d-p dims) (fx= (car dims) (cond (o q-out) (down ff) (t d)))
+             (fx= (nth 1 dims)
+                  (cond ((or o down) d)
+                        ((s/ends-with key ".q_proj.weight") q-out)
+                        ((or (s/ends-with key ".k_proj.weight") (s/ends-with key ".v_proj.weight"))
+                         (fx* (mdl/infermodelconfig-n-kv-heads cfg) hd))
+                        ((or (s/ends-with key ".gate_proj.weight") (s/ends-with key ".up_proj.weight")) ff)
+                        (t (mdl/infermodelconfig-vocab-size cfg))))))))
 
   ;; Loads one tensor under key into acc, epoch-pinning its handles; returns (ok . LoadAcc) or err.
   (def- load-one! ((sess rt/RtSession) (g GgufFile) (cfg mdl/InferModelConfig) (ti GgufTensor) (key str) (acc LoadAcc))
     -> (pair sym any) (!io !fs !net !try)
-    (let ((ty (gguftensor-type ti)) (dims (gguftensor-dims ti)) (heads (unpermute-heads cfg key)))
+    (let* ((ty (gguftensor-type ti)) (dims (gguftensor-dims ti)) (nm (gguftensor-name ti))
+           (heads (unpermute-heads cfg key)) (quant (or (fx= ty 8) (fx= ty 2))) (vector (vector-role-p key)))
       (cond
-        ((or (fx= ty 8) (fx= ty 2))
-         (cond
-           ((or (vector-role-p key) (not (dims-2d-p dims)))
-            (cons 'err (cat "gguf: quantized tensor must be 2-D: " (gguftensor-name ti))))
-           ((not (perm-geometry-ok-p dims heads))
-            (cons 'err (cat "gguf: tensor rows are not whole even-width heads: " (gguftensor-name ti))))
-           ((not (tensor-shape-ok-p cfg key dims))
-            (cons 'err (cat "gguf: unexpected tensor shape for " (gguftensor-name ti))))
-           (t (let ((rq (load-quant! sess g ti heads)))
-                (if (eq (car rq) 'err) rq
-                  (let* ((qw (cdr rq)) (hs (list (quant/quantweight-w-handle qw) (quant/quantweight-s-handle qw)))
-                         (rk (rt/rt-epoch-keep! sess (car hs))) (rk2 (rt/rt-epoch-keep! sess (cadr hs))))
-                    (if (or (eq (car rk) 'err) (eq (car rk2) 'err))
-                      (let ((_f (free-all! sess hs))) (if (eq (car rk) 'err) rk rk2))
-                      (cons 'ok (make-loadacc (loadacc-fp acc) (put (loadacc-q acc) key qw) (append hs (loadacc-created acc))
-                                              (quant/quantweight-scheme qw))))))))))
-        ((or (fx= ty 0) (fx= ty 1) (fx= ty 30))
-         (cond
-           ((not (perm-geometry-ok-p dims heads))
-            (cons 'err (cat "gguf: tensor rows are not whole even-width heads: " (gguftensor-name ti))))
-           ((not (tensor-shape-ok-p cfg key dims))
-            (cons 'err (cat "gguf: unexpected tensor shape for " (gguftensor-name ti))))
-           (t (let ((rf (load-float! sess g ti heads)))
-                (if (eq (car rf) 'err) rf
-                  (let ((rk (rt/rt-epoch-keep! sess (cdr rf))))
-                    (if (eq (car rk) 'err) (let ((_f (free-all! sess (list (cdr rf))))) rk)
-                      (cons 'ok (make-loadacc (put (loadacc-fp acc) key (cdr rf)) (loadacc-q acc)
-                                              (cons (cdr rf) (loadacc-created acc)) (loadacc-qmode acc))))))))))
-        (t (cons 'err (cat "gguf: unsupported tensor type " (str ty) " for " (gguftensor-name ti)))))))
+        ((not (or quant (fx= ty 0) (fx= ty 1) (fx= ty 30)))
+         (cons 'err (cat "gguf: unsupported tensor type " (str ty) " for " nm)))
+        ((and quant (or vector (not (dims-2d-p dims))))
+         (cons 'err (cat "gguf: quantized tensor must be 2-D: " nm)))
+        ((not (perm-geometry-ok-p dims heads))
+         (cons 'err (cat "gguf: tensor rows are not whole even-width heads: " nm)))
+        ((not (tensor-shape-ok-p cfg key vector dims)) (cons 'err (cat "gguf: unexpected tensor shape for " nm)))
+        (quant
+         (let ((rq (load-quant! sess g ti heads)))
+           (if (eq (car rq) 'err) rq
+             (let* ((qw (cdr rq)) (hs (list (quant/quantweight-w-handle qw) (quant/quantweight-s-handle qw)))
+                    (rk (rt/rt-epoch-keep! sess (car hs))) (rk2 (rt/rt-epoch-keep! sess (cadr hs)))
+                    (rb (if (eq (car rk) 'err) rk rk2)))
+               (if (eq (car rb) 'err) (let ((_f (free-all! sess hs))) rb)
+                 (cons 'ok (make-loadacc (loadacc-fp acc) (put (loadacc-q acc) key qw) (append hs (loadacc-created acc))
+                                         (quant/quantweight-scheme qw))))))))
+        (t
+         (let ((rf (load-float! sess g ti heads)))
+           (if (eq (car rf) 'err) rf
+             (let ((rk (rt/rt-epoch-keep! sess (cdr rf))))
+               (if (eq (car rk) 'err) (let ((_f (free-all! sess (list (cdr rf))))) rk)
+                 (cons 'ok (make-loadacc (put (loadacc-fp acc) key (cdr rf)) (loadacc-q acc)
+                                         (cons (cdr rf) (loadacc-created acc)) (loadacc-qmode acc)))))))))))
 
   ;; Loads every mapped tensor in file order; on failure frees all handles created so far.
   (def- load-all! ((sess rt/RtSession) (g GgufFile) (cfg mdl/InferModelConfig) (names (list str)) (acc LoadAcc))

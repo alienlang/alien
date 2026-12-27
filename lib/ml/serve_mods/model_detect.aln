@@ -40,44 +40,23 @@
         ((not (mapp (cdr dec))) (cons nil (cat what ": root must be a JSON object")))
         (t (cons t (cdr dec))))))
 
-  ;; True when key is present in map m with a non-nil, non-JSON-null value.
-  (def- present-nonnull-p ((m any) (key str)) -> bool
-    (and (mapp m) (has m key)
-         (let ((v (get m key))) (and (not (null v)) (not (j/json-null-p v))))))
+  ;; Value at key in map m, or nil when m is not a map or the value is absent or JSON null.
+  (def- field ((m any) (key str)) -> any
+    (let ((v (if (mapp m) (get m key) nil))) (if (j/json-null-p v) nil v)))
+
+  ;; Like field, falling back to the nested text_config.
+  (def- cfg-field ((m any) (key str)) -> any
+    (let ((v (field m key))) (if (null v) (field (j/jget-map m "text_config" nil) key) v)))
 
   ;; Lowercased string at key, or "" when absent or not a string.
   (def- jstr-lc ((m any) (key str)) -> str
     (if (mapp m) (string-downcase (j/jget-str m key "")) ""))
 
-  ;; Fixnum at key in m, dflt when absent or JSON null, or -1 when present with a non-fixnum value.
-  (def- jint-strict ((m any) (key str) (dflt i64)) -> i64
-    (if (not (present-nonnull-p m key))
-      dflt
-      (let ((v (get m key))) (if (fixnump v) v -1))))
+  ;; A field's fixnum value, dflt when absent, or -1 for a non-fixnum value.
+  (def- as-int ((v any) (dflt i64)) -> i64 (cond ((null v) dflt) ((fixnump v) v) (t -1)))
 
-  ;; Integer at key in m, falling back to the nested text_config; returns -1 for non-fixnum values.
-  (def- cfg-int ((m any) (key str) (dflt i64)) -> i64
-    (if (present-nonnull-p m key)
-      (let ((v (get m key))) (if (fixnump v) v -1))
-      (let (((tc any) (j/jget-map m "text_config" nil)))
-        (if (null tc) dflt (jint-strict tc key dflt)))))
-
-  ;; Boolean at key in m, falling back to text_config, else dflt.
-  (def- cfg-bool ((m any) (key str) (dflt bool)) -> bool
-    (if (present-nonnull-p m key)
-      (j/jget-bool m key dflt)
-      (let (((tc any) (j/jget-map m "text_config" nil)))
-        (if (null tc) dflt (j/jget-bool tc key dflt)))))
-
-  ;; True when key is present and non-null in m or in its nested text_config map.
-  (def- cfg-present-p ((m any) (key str)) -> bool
-    (or (present-nonnull-p m key)
-        (let (((tc any) (j/jget-map m "text_config" nil)))
-          (and (not (null tc)) (present-nonnull-p tc key)))))
-
-  ;; Narrows a JSON number to a fixnum, or dflt for BigInts, floats and non-numbers.
-  (def- as-fix ((v any) (dflt i64)) -> i64
-    (if (fixnump v) v dflt))
+  ;; Integer at key in m or in its text_config, by the as-int rule.
+  (def- cfg-int ((m any) (key str) (dflt i64)) -> i64 (as-int (cfg-field m key) dflt))
 
   ;; First string of the "architectures" array, lowercased, or "".
   (def- first-arch ((m any)) -> str
@@ -122,29 +101,17 @@
 
   ;; Format of an AWQ / GPTQ config: 4-bit only (rejects non-integer, BigInt or float bits).
   (def- int4-format ((qc any) (name str)) -> (pair bool str)
-    (if (not (present-nonnull-p qc "bits"))
-      (cons t (cat name "-int4"))
-      (let ((bv (get qc "bits")))
-        (if (and (fixnump bv) (fx= bv 4))
-          (cons t (cat name "-int4"))
-          (cons nil (cat "unsupported " name " bit width " (str bv) " (only 4-bit is served)"))))))
+    (let ((bv (or (field qc "bits") 4)) (ok (cons t (cat name "-int4"))))
+      (if (and (fixnump bv) (fx= bv 4)) ok
+        (cons nil (cat "unsupported " name " bit width " (str bv) " (only 4-bit is served)")))))
 
-  ;; Format named by a ModelOpt quant_algo ("NVFP4", "FP8").
-  (def- algo-format ((algo str)) -> (pair bool str)
+  ;; Format named by a ModelOpt quant_algo or compressed-tensors format string f; fp8 is its FP8 spelling.
+  (def- named-format ((f str) (fp8 str) (what str)) -> (pair bool str)
     (cond
-      ((s/contains algo "nvfp4") (cons t "nvfp4"))
-      ((s/contains algo "mxfp4") (cons t "mxfp4"))
-      ((s/contains algo "fp8") (cons t "fp8"))
-      (t (cons nil (cat "unsupported modelopt quant_algo '" algo "'")))))
-
-  ;; Format of a compressed-tensors config from its format string.
-  (def- ct-format ((qc any)) -> (pair bool str)
-    (let ((f (jstr-lc qc "format")))
-      (cond
-        ((s/contains f "nvfp4") (cons t "nvfp4"))
-        ((s/contains f "mxfp4") (cons t "mxfp4"))
-        ((s/contains f "float-quantized") (cons t "fp8"))
-        (t (cons nil (cat "unsupported compressed-tensors format '" f "'"))))))
+      ((s/contains f "nvfp4") (cons t "nvfp4"))
+      ((s/contains f "mxfp4") (cons t "mxfp4"))
+      ((s/contains f fp8) (cons t "fp8"))
+      (t (cons nil (cat "unsupported " what " '" f "'")))))
 
   ;; Format of a quantization_config object.
   (def- qc-format ((qc any)) -> (pair bool str)
@@ -155,41 +122,28 @@
         ((or (equal qm "fp8") (equal qm "fbgemm_fp8")) (cons t "fp8"))
         ((equal qm "mxfp4") (cons t "mxfp4"))
         ((equal qm "nvfp4") (cons t "nvfp4"))
-        ((equal qm "modelopt") (algo-format (jstr-lc qc "quant_algo")))
-        ((equal qm "compressed-tensors") (ct-format qc))
+        ((equal qm "modelopt") (named-format (jstr-lc qc "quant_algo") "fp8" "modelopt quant_algo"))
+        ((equal qm "compressed-tensors")
+         (named-format (jstr-lc qc "format") "float-quantized" "compressed-tensors format"))
         (t (cons nil (cat "unsupported quant_method '" qm "'"))))))
 
-  ;; Reads one dtype string field: (t . lowercased) when absent/null/string, (nil . msg) when non-string.
-  (def- read-dtype ((m any) (key str)) -> (pair bool str)
-    (if (not (present-nonnull-p m key))
-      (cons t "")
-      (let ((v (get m key)))
-        (if (stringp v) (cons t (string-downcase v)) (cons nil (cat "unsupported dtype '" (str v) "'"))))))
-
-  ;; First non-empty dtype across (m key) pairs; fails closed on any non-string dtype value.
-  (def- first-dtype ((pairs (list (pair any str)))) -> (pair bool str)
-    (if (null pairs)
-      (cons t "")
-      (let ((r (read-dtype (car (car pairs)) (cdr (car pairs)))))
-        (cond
-          ((not (car r)) r)
-          ((fx> (len (cdr r)) 0) r)
-          (t (first-dtype (cdr pairs)))))))
+  ;; First torch_dtype, then dtype, value across the maps ms that is neither absent, null nor "", else "".
+  (def- first-dtype ((ms (list any)) (torch bool)) -> any
+    (if (null ms) ""
+      (let* ((k (if torch "torch_dtype" "dtype")) (v (or (field (car ms) k) "")))
+        (if (equal v "") (first-dtype (if torch ms (cdr ms)) (not torch)) v))))
 
   ;; Dense dtype format from torch_dtype / dtype (top level or text_config); bf16 when absent.
   (def- dtype-format ((m any)) -> (pair bool str)
     (let* ((tc (j/jget-map m "text_config" nil))
-           (ps (cons (cons m "torch_dtype") (cons (cons m "dtype")
-                     (if (null tc) nil (list (cons tc "torch_dtype") (cons tc "dtype"))))))
-           (dr (first-dtype ps)))
-      (if (not (car dr))
-        dr
-        (let ((d (cdr dr)))
-          (cond
-            ((or (fx= (len d) 0) (equal d "bfloat16")) (cons t "bf16"))
-            ((equal d "float16") (cons t "fp16"))
-            ((equal d "float32") (cons t "fp32"))
-            (t (cons nil (cat "unsupported dtype '" d "'"))))))))
+           (v (first-dtype (if (null tc) (list m) (list m tc)) t))
+           (d (if (stringp v) (string-downcase v) (str v))))
+      (cond
+        ((not (stringp v)) (cons nil (cat "unsupported dtype '" d "'")))
+        ((or (fx= (len d) 0) (equal d "bfloat16")) (cons t "bf16"))
+        ((equal d "float16") (cons t "fp16"))
+        ((equal d "float32") (cons t "fp32"))
+        (t (cons nil (cat "unsupported dtype '" d "'"))))))
 
   ;; True when a lowercased name has ext and is not an adapter, sharing one downcase.
   (def- weight-cand-p ((lc str) (ext str)) -> bool
@@ -201,19 +155,20 @@
     (if (null fs) acc
       (count-ext (cdr fs) ext (if (weight-cand-p (string-downcase (car (car fs))) ext) (fx+ acc 1) acc))))
 
+  ;; True when key holds a non-null value that is not a JSON object.
+  (def- bad-obj-p ((m any) (key str)) -> bool (let ((v (field m key))) (not (or (null v) (mapp v)))))
+
   ;; Detects the weight format from the config, hf_quant_config.json (hfq, may be nil) and file list: (t . format) or (nil . message). Rejects non-object quantization_config / text_config / hfq.
   (def md-quant-format ((m any) (hfq any) (fs (list (pair str i64)))) -> (pair bool str)
-    (let ((bad-qc (and (present-nonnull-p m "quantization_config") (not (mapp (get m "quantization_config")))))
-          (bad-tc (and (present-nonnull-p m "text_config") (not (mapp (get m "text_config")))))
-          (qc (j/jget-map m "quantization_config" nil))
+    (let ((qc (j/jget-map m "quantization_config" nil))
           (hq (if (mapp hfq) (j/jget-map hfq "quantization" nil) nil)))
       (cond
-        (bad-qc (cons nil "quantization_config must be a JSON object"))
-        (bad-tc (cons nil "text_config must be a JSON object"))
+        ((bad-obj-p m "quantization_config") (cons nil "quantization_config must be a JSON object"))
+        ((bad-obj-p m "text_config") (cons nil "text_config must be a JSON object"))
         ((and (mapp hfq) (null hq)) (cons nil "hf_quant_config.json: missing or invalid quantization object"))
         ((and (fx= (count-ext fs ".safetensors" 0) 0) (fx> (count-ext fs ".gguf" 0) 0)) (cons t "gguf"))
         ((not (null qc)) (qc-format qc))
-        ((not (null hq)) (algo-format (jstr-lc hq "quant_algo")))
+        ((not (null hq)) (named-format (jstr-lc hq "quant_algo") "fp8" "modelopt quant_algo"))
         (t (dtype-format m)))))
 
   ;; Shards and sizes
@@ -241,18 +196,11 @@
       (let ((b (byte s i)))
         (if (or (fx= b 0) (fx= b 47) (fx= b 92)) nil (clean-basename-p s (fx+ i 1) n)))))
 
-  ;; True when name is a safe basename with a non-empty stem before ext.
-  (def- valid-shard-name-p ((name str) (ext str)) -> bool
-    (and (fx> (len name) (len ext)) (clean-basename-p name 0 (len name))))
-
-  ;; Validates candidate shard names: safe basenames with non-empty stems.
-  (def- validate-cands ((cs (list (pair str i64))) (ext str)) -> (pair bool str)
-    (if (null cs)
-      (cons t "")
+  ;; First candidate whose name is not a safe basename with a non-empty stem before ext, or "".
+  (def- first-bad-name ((cs (list (pair str i64))) (ext str)) -> str
+    (if (null cs) ""
       (let ((nm (car (car cs))))
-        (if (not (valid-shard-name-p nm ext))
-          (cons nil (cat "invalid weight shard name '" nm "'"))
-          (validate-cands (cdr cs) ext)))))
+        (if (and (fx> (len nm) (len ext)) (clean-basename-p nm 0 (len nm))) (first-bad-name (cdr cs) ext) nm))))
 
   ;; Returns the first duplicate filename in ps, or "" when all names are distinct.
   (def- first-dup-name ((ps (list (pair str i64))) (seen (!map str bool))) -> str
@@ -261,7 +209,7 @@
 
   ;; Fixnum value of a 1..9 digit run, else -1 (longer runs would be BigInts).
   (def- small-digits ((d str)) -> i64
-    (if (and (fx> (len d) 0) (fx<= (len d) 9) (s/digits-p d)) (as-fix (int d) -1) -1))
+    (if (and (fx> (len d) 0) (fx<= (len d) 9) (s/digits-p d)) (as-int (int d) -1) -1))
 
   ;; Parses "<prefix>-<k>-of-<N><ext>" case-insensitively: (prefix k N); nil when no "-of-"; ("" -1 -1) if malformed.
   (def- parse-indexed ((name str) (ext str)) -> (? (list any))
@@ -276,27 +224,23 @@
                (kk (if (fx<= j 0) -1 (small-digits (sub before (fx+ j 1) (len before))))))
           (if (or (fx< nn 1) (fx< kk 1) (fx> kk nn)) (list "" -1 -1) (list (sub before 0 j) kk nn))))))
 
-  ;; Splits candidates into indexed rows (name size prefix k N) and plain files; a malformed index fails.
+  ;; Splits candidates into indexed rows ((name . size) prefix k N) and plain files, or returns the first malformed name.
   (def- split-indexed ((cs (list (pair str i64))) (ext str) (ix (list (list any))) (plain (list (pair str i64))))
-    -> (pair bool any)
+    -> (or str (pair (list (list any)) (list (pair str i64))))
     (if (null cs)
-      (cons t (cons (reverse ix) (reverse plain)))
+      (cons (reverse ix) (reverse plain))
       (let ((pi (parse-indexed (car (car cs)) ext)))
         (cond
           ((null pi) (split-indexed (cdr cs) ext ix (cons (car cs) plain)))
-          ((fx< (nth 1 pi) 1) (cons nil (cat "malformed -of-N shard name '" (car (car cs)) "'")))
-          (t (split-indexed (cdr cs) ext (cons (list (car (car cs)) (cdr (car cs)) (nth 0 pi) (nth 1 pi) (nth 2 pi)) ix)
-                            plain))))))
+          ((fx< (nth 1 pi) 1) (car (car cs)))
+          (t (split-indexed (cdr cs) ext (cons (cons (car cs) pi) ix) plain))))))
 
-  ;; True when every indexed row shares the first row's prefix and N.
-  (def- same-set-p ((ix (list (list any))) (prefix str) (n i64)) -> bool
-    (cond ((null ix) t)
-          ((and (equal (nth 2 (car ix)) prefix) (fx= (nth 4 (car ix)) n)) (same-set-p (cdr ix) prefix n))
+  ;; Shard indices of the indexed rows, or nil when a row's prefix or N differs from prefix and n.
+  (def- same-set-ks ((ix (list (list any))) (prefix str) (n i64) (acc (list i64))) -> (list i64)
+    (cond ((null ix) acc)
+          ((and (equal (nth 1 (car ix)) prefix) (fx= (nth 3 (car ix)) n))
+           (same-set-ks (cdr ix) prefix n (cons (nth 2 (car ix)) acc)))
           (t nil)))
-
-  ;; Shard indices of indexed rows.
-  (def- indices ((ix (list (list any))) (acc (list i64))) -> (list i64)
-    (if (null ix) acc (indices (cdr ix) (cons (nth 3 (car ix)) acc))))
 
   ;; True when sorted ks is exactly 1..n starting at k.
   (def- run-p ((ks (list i64)) (k i64) (n i64)) -> bool
@@ -304,7 +248,7 @@
 
   ;; (name . size) pairs of indexed rows.
   (def- ix-files ((ix (list (list any))) (acc (list (pair str i64)))) -> (list (pair str i64))
-    (if (null ix) (reverse acc) (ix-files (cdr ix) (cons (cons (nth 0 (car ix)) (nth 1 (car ix))) acc))))
+    (if (null ix) (reverse acc) (ix-files (cdr ix) (cons (car (car ix)) acc))))
 
   ;; Collects canonical plain files ("model.safetensors" or "diffusion_pytorch_model.safetensors", case-insensitive).
   (def- canonical-plains ((ps (list (pair str i64))) (acc (list (pair str i64)))) -> (list (pair str i64))
@@ -319,13 +263,12 @@
   ;; Picks shards from plain (non-indexed) candidates: exactly one, or a unique canonical one (no duplicate names).
   (def- select-plain ((ps (list (pair str i64))) (ext str)) -> (pair bool any)
     (if (null ps) (cons nil (cat "zero weight shards (" ext ")"))
-      (let* (((seen (!map str bool)) (make-map)) (dup (first-dup-name ps seen)))
+      (let* (((seen (!map str bool)) (make-map)) (dup (first-dup-name ps seen))
+             (cs (if (null (cdr ps)) ps (canonical-plains ps nil))) (one (cons t cs)))
         (cond
           ((fx> (len dup) 0) (cons nil (cat "duplicate weight shard name '" dup "'")))
-          ((null (cdr ps)) (cons t ps))
-          (t (let ((cs (canonical-plains ps nil)))
-               (if (and (not (null cs)) (null (cdr cs))) (cons t cs)
-                 (cons nil (cat "ambiguous weight files: " (str (length ps)) " non-indexed " ext " files")))))))))
+          ((and (pairp cs) (null (cdr cs))) one)
+          (t (cons nil (cat "ambiguous weight files: " (str (length ps)) " non-indexed " ext " files")))))))
 
   ;; Selects the weight shards for a format: one complete "-of-N" set (distinct indices 1..N, one prefix; plain
   ;; duplicates such as consolidated.safetensors ignored), else exactly one plain file; adapters never count.
@@ -333,20 +276,19 @@
   (def md-select-shards ((fs (list (pair str i64))) (fmt str)) -> (pair bool any)
     (let* ((ext (shard-ext fmt))
            (cands (weight-cands fs ext nil))
-           (vc (validate-cands cands ext)))
-      (if (not (car vc))
-        vc
-        (let ((sp (split-indexed cands ext nil nil)))
-          (if (not (car sp))
-            sp
-            (let ((ix (car (cdr sp))) (plain (cdr (cdr sp))))
-              (cond
-                ((null ix) (select-plain plain ext))
-                ((not (same-set-p ix (nth 2 (car ix)) (nth 4 (car ix))))
-                 (cons nil "inconsistent -of-N shard sets (mixed prefixes or totals)"))
-                ((not (run-p (s/sort-i64s (indices ix nil)) 1 (nth 4 (car ix))))
-                 (cons nil (cat "incomplete -of-N shard set (need indices 1.." (str (nth 4 (car ix))) ")")))
-                (t (cons t (ix-files ix nil))))))))))
+           (bad (first-bad-name cands ext))
+           (sp (if (equal bad "") (split-indexed cands ext nil nil) "")))
+      (cond
+        ((not (equal bad "")) (cons nil (cat "invalid weight shard name '" bad "'")))
+        ((stringp sp) (cons nil (cat "malformed -of-N shard name '" sp "'")))
+        ((null (car sp)) (select-plain (cdr sp) ext))
+        (t
+         (let* ((ix (car sp)) ((n i64) (nth 3 (car ix))) (ks (same-set-ks ix (nth 1 (car ix)) n nil)))
+           (cond
+             ((null ks) (cons nil "inconsistent -of-N shard sets (mixed prefixes or totals)"))
+             ((not (run-p (s/sort-i64s ks) 1 n))
+              (cons nil (cat "incomplete -of-N shard set (need indices 1.." (str n) ")")))
+             (t (cons t (ix-files ix nil)))))))))
 
   ;; Sum of selected shard sizes: >0 when all sizes are positive and sum <= 2^56, 0 when all sizes are 0 (synthetic unknown), or -2 when any size is negative, mixed with 0, or exceeds 2^56 (must fail closed).
   ;; @opt-hot
@@ -368,30 +310,28 @@
 
   ;; Decoder-only transformer parameter estimate (dense or MoE), computed exactly with BigInt-safe `*`.
   (def- decoder-params ((m any)) -> i64
-    (let* (((h int) (cfg-int m "hidden_size" 0)) ((nl int) (cfg-int m "num_hidden_layers" 0))
-           ((v int) (cfg-int m "vocab_size" 0)) ((nh int) (cfg-int m "num_attention_heads" 0))
-           ((nkv int) (cfg-int m "num_key_value_heads" (cfg-int m "num_attention_heads" 0)))
-           ((hd int) (cfg-int m "head_dim" (if (> nh 0) (as-fix (/ h nh) 0) 0)))
-           ((ffn int) (cfg-int m "intermediate_size" 0))
-           ((ne0 i64) (cfg-int m "num_experts" 0))
-           ((ne int) (cond ((fx< ne0 0) ne0) ((fx> ne0 0) ne0) (t (cfg-int m "num_local_experts" 0))))
-           ((mffn int) (cfg-int m "moe_intermediate_size" (cfg-int m "intermediate_size" 0)))
-           (tie (cfg-bool m "tie_word_embeddings" nil))
-           ((attn int) (+ (* 2 (* h (* nh hd))) (* 2 (* h (* nkv hd)))))
-           ((mlp int) (if (> ne 0) (+ (* 3 (* h (* mffn ne))) (* h ne)) (* 3 (* h ffn)))))
-      (if (or (<= h 0) (<= nl 0) (<= v 0) (< nh 0) (< nkv 0) (< hd 0) (< ffn 0) (< ne 0) (< mffn 0))
+    (let* ((h (cfg-int m "hidden_size" 0)) (nl (cfg-int m "num_hidden_layers" 0))
+           (v (cfg-int m "vocab_size" 0)) (nh (cfg-int m "num_attention_heads" 0))
+           (nkv (cfg-int m "num_key_value_heads" nh)) (hd (cfg-int m "head_dim" (if (fx> nh 0) (fx/ h nh) 0)))
+           (ffn (cfg-int m "intermediate_size" 0)) (ne0 (cfg-int m "num_experts" 0))
+           (ne (if (fx= ne0 0) (cfg-int m "num_local_experts" 0) ne0)) (mffn (cfg-int m "moe_intermediate_size" ffn))
+           (tv (cfg-field m "tie_word_embeddings")) (tie (or (j/sjtrue-p tv) (eq tv t))))
+      (if (or (fx<= h 0) (fx<= nl 0) (fx<= v 0) (fx< nh 0) (fx< nkv 0) (fx< hd 0) (fx< ffn 0) (fx< ne 0) (fx< mffn 0))
         0
-        (bounded-count (+ (* nl (+ attn mlp)) (* v (* h (if tie 1 2))))))))
+        (let* (((hb int) h)
+               ((attn int) (* 2 (* hd (+ nh nkv))))
+               ((mlp int) (if (fx> ne 0) (* ne (+ (* 3 mffn) 1)) (* 3 ffn))))
+          (bounded-count (* hb (+ (* nl (+ attn mlp)) (* v (if tie 1 2)))))))))
 
   ;; Whisper encoder-decoder parameter estimate, BigInt-safe.
   (def- whisper-params ((m any)) -> i64
-    (let* (((d int) (jint-strict m "d_model" 0)) ((el int) (jint-strict m "encoder_layers" 0))
-           ((dl int) (jint-strict m "decoder_layers" 0)) ((v int) (jint-strict m "vocab_size" 0))
-           ((ffn int) (if (present-nonnull-p m "encoder_ffn_dim") (jint-strict m "encoder_ffn_dim" 0) (* 4 d)))
-           ((blk int) (+ (* 4 (* d d)) (* 2 (* d ffn)))))
-      (if (or (<= d 0) (<= (+ el dl) 0) (< el 0) (< dl 0) (< v 0) (< ffn 0))
+    (let* ((d (as-int (field m "d_model") 0)) (el (as-int (field m "encoder_layers") 0))
+           (dl (as-int (field m "decoder_layers") 0)) (v (as-int (field m "vocab_size") 0))
+           (fv (field m "encoder_ffn_dim")) ((ffn int) (if (null fv) (* 4 d) (as-int fv 0))))
+      (if (or (fx<= d 0) (fx< el 0) (fx< dl 0) (<= (+ el dl) 0) (fx< v 0) (< ffn 0))
         0
-        (bounded-count (+ (* (+ el dl) blk) (+ (* dl (* 4 (* d d))) (* v d)))))))
+        (let* (((db int) d) ((blk int) (* db (+ (* 4 d) (* 2 ffn)))))
+          (bounded-count (+ (* (+ el dl) blk) (* db (+ (* dl (* 4 d)) v))))))))
 
   ;; Parameter-count estimate for a family (0 when the config does not determine it).
   (def md-estimate-params ((m any) (arch str)) -> i64
@@ -413,14 +353,10 @@
   ;; Weight bytes: exact selected-shard sizes when positive, else BigInt-safe params x storage cost when all shard sizes are 0 (unknown); -1 on negative, mixed-zero, oversized (> 2^56) or unknown sizes.
   (def- weight-bytes-of ((exact i64) (fmt str) (params i64)) -> i64
     (cond
-      ((fx> exact 0) exact) ((fx< exact 0) -1)
-      ((fx> params 0)
-       (let ((qb (quarter-bits fmt)))
-         (if (fx> qb 0)
-           (let (((est int) (/ (* params qb) 32)))
-             (if (and (fixnump est) (> est 0) (<= est 72057594037927936)) est -1))
-           -1)))
-      (t -1)))
+      ((fx> exact 0) exact)
+      ((or (fx< exact 0) (fx<= params 0)) -1)
+      (t (let (((est int) (/ (* params (quarter-bits fmt)) 32)))
+           (if (and (fixnump est) (> est 0) (<= est 72057594037927936)) est -1)))))
 
   ;; Weight bytes of shards, by the shard-bytes rule above.
   (def md-weight-bytes ((shards (list (pair str i64))) (fmt str) (params i64)) -> i64
@@ -441,29 +377,6 @@
   (def md-recommend-tp ((bytes i64) (vram-gib i64) (nheads i64)) -> i64
     (if (or (fx<= bytes 0) (fx<= vram-gib 0)) 0 (first-fit-tp (list 1 2 4 8) bytes vram-gib nheads)))
 
-  ;; True for the 16/32-bit dense formats the safetensors loader converts (f32/bf16/f16).
-  (def- dense-p ((fmt str)) -> bool
-    (or (equal fmt "bf16") (equal fmt "fp16") (equal fmt "fp32")))
-
-  ;; Engine for an int4 checkpoint given the memory TP: (engine . tp) or (nil . message) via "" engine.
-  (def- int4-engine ((arch str) (fmt str) (mem-tp i64)) -> (pair str i64)
-    (cond
-      ((and (or (equal arch "llama") (equal arch "qwen3")) (fx= mem-tp 1)) (cons "awq-gptq-serve" 1))
-      ((and (equal arch "llama") (equal fmt "awq-int4") (fx<= mem-tp 4)) (cons "tp4-awq" 4))
-      ((and (equal arch "qwen3_moe") (equal fmt "gptq-int4") (fx<= mem-tp 4)) (cons "tp4-qwen3" 4))
-      (t (cons "" 0))))
-
-  ;; Single-GPU engine for a family and format, or "".
-  (def- single-engine ((arch str) (fmt str)) -> str
-    (cond
-      ((and (equal arch "llama") (dense-p fmt)) "llama3-serve")
-      ((and (or (equal arch "qwen3") (equal arch "qwen3_moe")) (dense-p fmt)) "qwen3-serve")
-      ((and (equal arch "gemma4") (equal fmt "nvfp4")) "gemma4-nvfp4")
-      ((and (equal arch "gpt_oss") (equal fmt "mxfp4")) "gpt-oss-mxfp4")
-      ((and (equal arch "whisper") (dense-p fmt)) "whisper-serve")
-      ((and (equal arch "flux") (dense-p fmt)) "flux-serve")
-      (t "")))
-
   ;; Recommended (engine . tp) for a family, format and minimum memory TP: the returned tp is the engine's
   ;; own GPU count (4 for the fixed tp4-* engines, 1 for single-GPU engines and the gguf CPU engine);
   ;; ("" . 0) when no engine serves that combination at that TP.
@@ -471,8 +384,22 @@
     (cond
       ((fx<= mem-tp 0) (cons "" 0))
       ((equal fmt "gguf") (if (equal arch "llama") (cons "gguf-cpu" 1) (cons "" 0)))
-      ((or (equal fmt "awq-int4") (equal fmt "gptq-int4")) (int4-engine arch fmt mem-tp))
-      (t (let ((e (single-engine arch fmt))) (if (and (fx> (len e) 0) (fx= mem-tp 1)) (cons e 1) (cons "" 0))))))
+      ((or (equal fmt "awq-int4") (equal fmt "gptq-int4"))
+       (cond ((and (fx= mem-tp 1) (or (equal arch "llama") (equal arch "qwen3"))) (cons "awq-gptq-serve" 1))
+             ((fx> mem-tp 4) (cons "" 0))
+             ((and (equal arch "llama") (equal fmt "awq-int4")) (cons "tp4-awq" 4))
+             ((and (equal arch "qwen3_moe") (equal fmt "gptq-int4")) (cons "tp4-qwen3" 4))
+             (t (cons "" 0))))
+      ((not (fx= mem-tp 1)) (cons "" 0))
+      ((or (equal fmt "bf16") (equal fmt "fp16") (equal fmt "fp32"))
+       (cond ((equal arch "llama") (cons "llama3-serve" 1))
+             ((or (equal arch "qwen3") (equal arch "qwen3_moe")) (cons "qwen3-serve" 1))
+             ((equal arch "whisper") (cons "whisper-serve" 1))
+             ((equal arch "flux") (cons "flux-serve" 1))
+             (t (cons "" 0))))
+      ((and (equal arch "gemma4") (equal fmt "nvfp4")) (cons "gemma4-nvfp4" 1))
+      ((and (equal arch "gpt_oss") (equal fmt "mxfp4")) (cons "gpt-oss-mxfp4" 1))
+      (t (cons "" 0))))
 
   ;; Native GPU count of an engine (0 for unknown or the CPU engine).
   (def md-engine-gpus ((engine str)) -> i64
@@ -483,18 +410,22 @@
 
   ;; Detection pipeline
 
+  ;; Err with the module's message prefix.
+  (def- fail ((msg str)) -> any (res/Err (cat "model_detect: " msg)))
+
   ;; Why no engine was found for arch/fmt at mem-tp.
   (def- no-engine-msg ((arch str) (fmt str) (mem-tp i64)) -> str
     (cond
-      ((equal fmt "fp8") "model_detect: FP8 safetensors serving is not wired yet (the loader converts f32/bf16/f16 only)")
-      ((fx> mem-tp 1) (cat "model_detect: no " arch " / " fmt " engine runs at tp " (str mem-tp)))
-      (t (cat "model_detect: no serving engine for " arch " / " fmt))))
+      ((equal fmt "fp8") "FP8 safetensors serving is not wired yet (the loader converts f32/bf16/f16 only)")
+      ((fx> mem-tp 1) (cat "no " arch " / " fmt " engine runs at tp " (str mem-tp)))
+      (t (cat "no serving engine for " arch " / " fmt))))
+
+  ;; True when key is set, in m or its text_config, to a value v that is not positive.
+  (def- bad-count-p ((m any) (key str) (v i64)) -> bool (and (fx<= v 0) (not (null (cfg-field m key)))))
 
   ;; Builds the info map once arch, format and the shard selection have passed.
   (def- finish-detect ((m any) (arch str) (fmt str) (shards (list (pair str i64))) (vram-gib i64)) -> any
-    (let* ((nh-set (cfg-present-p m "num_attention_heads"))
-           (nheads (cfg-int m "num_attention_heads" 0))
-           (nkv-set (cfg-present-p m "num_key_value_heads"))
+    (let* ((nheads (cfg-int m "num_attention_heads" 0))
            (nkv (cfg-int m "num_key_value_heads" 0))
            (sbytes (shard-bytes shards 0 nil nil))
            (params (md-estimate-params m arch))
@@ -505,16 +436,16 @@
            (ename (car eng))
            (etp (cdr eng)))
       (cond
-        ((and nh-set (fx<= nheads 0)) (res/Err "model_detect: num_attention_heads must be a positive integer"))
-        ((and nkv-set (fx<= nkv 0)) (res/Err "model_detect: num_key_value_heads must be a positive integer"))
-        ((fx< sbytes 0) (res/Err "model_detect: invalid, empty, or oversized weight shard size"))
-        ((fx<= bytes 0) (res/Err "model_detect: weight size unknown (no shard sizes and no parameter estimate)"))
-        ((fx= mem-tp 0) (res/Err (cat "model_detect: " (str bytes) " weight bytes exceed 8 x " (str vram-gib) " GiB")))
-        ((fx= (len ename) 0) (res/Err (no-engine-msg arch fmt mem-tp)))
+        ((bad-count-p m "num_attention_heads" nheads) (fail "num_attention_heads must be a positive integer"))
+        ((bad-count-p m "num_key_value_heads" nkv) (fail "num_key_value_heads must be a positive integer"))
+        ((fx< sbytes 0) (fail "invalid, empty, or oversized weight shard size"))
+        ((fx<= bytes 0) (fail "weight size unknown (no shard sizes and no parameter estimate)"))
+        ((fx= mem-tp 0) (fail (cat (str bytes) " weight bytes exceed 8 x " (str vram-gib) " GiB")))
+        ((fx= (len ename) 0) (fail (no-engine-msg arch fmt mem-tp)))
         ((and (fx> etp 1) (fx> nheads 0) (not (fx= (fxmod nheads etp) 0)))
-         (res/Err (cat "model_detect: " ename " requires num_attention_heads (" (str nheads) ") divisible by tp " (str etp))))
+         (fail (cat ename " requires num_attention_heads (" (str nheads) ") divisible by tp " (str etp))))
         ((and (equal ename "tp4-awq") (fx> nkv 0) (not (fx= (fxmod nkv 4) 0)))
-         (res/Err (cat "model_detect: tp4-awq requires num_key_value_heads (" (str nkv) ") divisible by 4")))
+         (fail (cat "tp4-awq requires num_key_value_heads (" (str nkv) ") divisible by 4")))
         (t (res/Ok (map 'arch arch 'quant fmt 'model-type (jstr-lc m "model_type") 'shards (length shards)
                         'weight-bytes bytes 'weight-gib (f64/ (f64 bytes) (f64 (gib)))
                         'params params 'mem-tp mem-tp 'tp etp 'engine ename
@@ -525,22 +456,22 @@
     (let ((sel (md-select-shards fs fmt)))
       (if (car sel)
         (finish-detect m arch fmt (cdr sel) vram-gib)
-        (res/Err (cat "model_detect: " (cdr sel))))))
+        (fail (cdr sel)))))
 
   ;; Detects from config.json text, hf_quant_config.json text ("" when absent), (name . bytes) weight files and the per-GPU VRAM in GiB: res/Ok info map or res/Err message.
   (def md-detect-hf ((cfg-src str) (hfq-src str) (fs (list (pair str i64))) (vram-gib i64)) -> any
     (let ((dc (decode-obj cfg-src "config.json"))
           (dq (if (fx= (len hfq-src) 0) (cons t nil) (decode-obj hfq-src "hf_quant_config.json"))))
       (cond
-        ((or (fx<= vram-gib 0) (fx> vram-gib 1048576)) (res/Err "model_detect: target VRAM must be in [1, 1048576] GiB"))
-        ((not (car dc)) (res/Err (cat "model_detect: " (cdr dc))))
-        ((not (car dq)) (res/Err (cat "model_detect: " (cdr dq))))
+        ((or (fx<= vram-gib 0) (fx> vram-gib 1048576)) (fail "target VRAM must be in [1, 1048576] GiB"))
+        ((not (car dc)) (fail (cdr dc)))
+        ((not (car dq)) (fail (cdr dq)))
         (t
          (let* ((m (cdr dc)) (arch (md-arch-family m)) (qf (md-quant-format m (cdr dq) fs)))
            (cond
              ((fx= (len arch) 0)
-              (res/Err (cat "model_detect: unsupported architecture '" (jstr-lc m "model_type") "'")))
-             ((not (car qf)) (res/Err (cat "model_detect: " (cdr qf))))
+              (fail (cat "unsupported architecture '" (jstr-lc m "model_type") "'")))
+             ((not (car qf)) (fail (cdr qf)))
              (t (detect-shards m arch (cdr qf) fs vram-gib))))))))
 
   ;; Detects from config.json text and the weight file list (no hf_quant_config.json).
@@ -565,19 +496,15 @@
       (reverse acc)
       (let* ((nm (car names))
              (p (sh/path-join dir nm))
-             (sr (xa-try (lambda () -> any (sys-stat p)))))
+             (sr (xa-try (lambda () -> any (sys-stat p))))
+             (ok (eq (at sr 0) 'ok))
+             (st (if ok (at sr 1) nil)))
         (cond
-          ((not (eq (at sr 0) 'ok))
-           (if (weight-name-p nm)
-             (error (cat "cannot stat weight file " nm ": " (str (at sr 1))))
-             (list-files dir (cdr names) acc)))
-          ((null (at sr 1))
-           (if (weight-name-p nm)
-             (error (cat "broken weight symlink " nm))
-             (list-files dir (cdr names) acc)))
-          ((reg-stat-p (at sr 1))
-           (let ((sz (car (at sr 1))))
-             (list-files dir (cdr names) (cons (cons nm (if (fx= sz 0) -1 sz)) acc))))
+          ((reg-stat-p st)
+           (list-files dir (cdr names) (cons (cons nm (if (fx= (car st) 0) -1 (car st))) acc)))
+          ((and (null st) (weight-name-p nm))
+           (error (if ok (cat "broken weight symlink " nm)
+                    (cat "cannot stat weight file " nm ": " (str (at sr 1))))))
           (t (list-files dir (cdr names) acc))))))
 
   ;; Reads a regular JSON config file up to max-config-bytes; raises with a clear message on oversize/non-regular.
@@ -592,8 +519,8 @@
   ;; Reads config.json, optional hf_quant_config.json (fail-closed if present as a broken symlink/dir/empty) and regular top-level file sizes of dir, then detects (may raise on I/O errors).
   (def- detect-dir-raw ((dir str) (cfg str) (hfq str) (vram-gib i64)) -> any (!fs-ro !try)
     (cond
-      ((not (sh/dir-p dir)) (res/Err (cat "model_detect: not a directory: " dir)))
-      ((not (sh/file-p cfg)) (res/Err (cat "model_detect: missing config.json in " dir)))
+      ((not (sh/dir-p dir)) (fail (cat "not a directory: " dir)))
+      ((not (sh/file-p cfg)) (fail (cat "missing config.json in " dir)))
       (t
        (let* ((cfg-src (read-bounded-json cfg "config.json"))
               (hfq-present (not (null (sys-lstat hfq))))
@@ -607,7 +534,7 @@
            (r (xa-try (lambda () -> any (detect-dir-raw dir cfg hfq vram-gib)))))
       (if (eq (at r 0) 'ok)
         (at r 1)
-        (res/Err (cat "model_detect: cannot read " dir ": " (str (at r 1)))))))
+        (fail (cat "cannot read " dir ": " (str (at r 1)))))))
 
   ;; One-line human summary of an info map.
   (def md-summary ((info any)) -> str
