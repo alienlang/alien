@@ -69,20 +69,19 @@
   (def- adj-key ((id1 i64) (atype sym)) -> str (cat (str id1) ":" (str atype)))
 
   ;; Build the canonical directed edge key for (id1, atype, id2).
-  (def- edge-key ((id1 i64) (atype sym) (id2 i64)) -> str (cat (str id1) ":" (str atype) ":" (str id2)))
+  (def- edge-key ((ak str) (id2 i64)) -> str (cat ak ":" (str id2)))
 
   ;; Return monotonic version counter for object id (0 if never written).
   (def graph-obj-version ((st GraphStore) (id i64)) -> i64
-    (if (has (graphstore-obj-vers st) id) (get (graphstore-obj-vers st) id) 0))
+    (get-or (graphstore-obj-vers st) id 0))
 
   ;; Return monotonic version counter for adjacency list (id1, atype) (0 if never written).
   (def graph-list-version ((st GraphStore) (id1 i64) (atype sym)) -> i64
-    (let ((ak (adj-key id1 atype))) (if (has (graphstore-list-vers st) ak) (get (graphstore-list-vers st) ak) 0)))
+    (get-or (graphstore-list-vers st) (adj-key id1 atype) 0))
 
   ;; Return tracked versioned edge state for (id1, atype, id2), or nil if never written.
   (def graph-edge-state ((st GraphStore) (id1 i64) (atype sym) (id2 i64)) -> (? GraphEdgeState)
-    (let ((ek (edge-key id1 atype id2)))
-      (if (has (graphstore-edge-states st) ek) (get (graphstore-edge-states st) ek) nil)))
+    (get (graphstore-edge-states st) (cat (str id1) ":" (str atype) ":" (str id2))))
 
   ;; Collect all edge-state values from a map for anti-entropy synchronization.
   (def- collect-edge-states ((m (map str GraphEdgeState)) (ks (list str)) (acc (list GraphEdgeState)))
@@ -141,47 +140,48 @@
   ;; == 2. Edge CRUD, Bidirectional Inverses, O(1) Count & Time-Ordered Ranges ==
 
   ;; Insert or overwrite one directed edge in the edges map without touching edge-states.
-  (def- edge-map-put ((edges (map str EdgeList)) (id1 i64) (atype sym) (id2 i64) (time i64) (data str))
+  (def- edge-map-put ((edges (map str EdgeList)) (ak str) (id1 i64) (atype sym) (id2 i64) (time i64) (data str))
       -> (map str EdgeList)
-    (let* ((ak (adj-key id1 atype)) (el (if (has edges ak) (get edges ak) (make-edgelist (map) (bt/iord-empty))))
+    (let* ((prev (get edges ak))
+           (el (if (null prev) (make-edgelist (map) (bt/iord-empty)) prev))
            (m0 (edgelist-by-id2 el))
+           (old (get m0 id2))
            (t0 (edgelist-by-time el))
-           (t1 (if (has m0 id2) (bt/iord-delete t0 (graphedge-time (get m0 id2)) id2) t0))
+           (t1 (if (null old) t0 (bt/iord-delete t0 (graphedge-time old) id2)))
            (edge (make-graphedge id1 atype id2 time data))
            (el2 (make-edgelist (put m0 id2 edge) (bt/iord-insert t1 time id2))))
       (put edges ak el2)))
 
   ;; Delete one directed edge from the edges map if present.
-  (def- edge-map-del ((edges (map str EdgeList)) (id1 i64) (atype sym) (id2 i64))
+  (def- edge-map-del ((edges (map str EdgeList)) (ak str) (id2 i64))
       -> (map str EdgeList)
-    (let ((ak (adj-key id1 atype)))
-      (if (not (has edges ak))
-        edges
-        (let* ((el (get edges ak)) (m0 (edgelist-by-id2 el)))
-          (if (not (has m0 id2))
-            edges
-            (let* ((old (get m0 id2)) (m1 (del m0 id2))
+    (let ((el (get edges ak)))
+      (if (null el) edges
+        (let* ((m0 (edgelist-by-id2 el)) (old (get m0 id2)))
+          (if (null old) edges
+            (let* ((m1 (del m0 id2))
                    (t1 (bt/iord-delete (edgelist-by-time el) (graphedge-time old) id2)))
               (if (fx= (len m1) 0) (del edges ak) (put edges ak (make-edgelist m1 t1)))))))))
 
   ;; Return next monotonic version for directed edge (id1, atype, id2).
   (def- next-edge-ver ((st GraphStore) (ek str)) -> i64
-    (if (has (graphstore-edge-states st) ek) (fx+ (graphedgestate-ver (get (graphstore-edge-states st) ek)) 1) 1))
+    (let ((old (get (graphstore-edge-states st) ek)))
+      (if (null old) 1 (fx+ (graphedgestate-ver old) 1))))
 
   ;; Insert or overwrite one directed edge (id1, atype, id2, time, data) maintaining exact O(1) count and version.
   (def graph-edge-add-single ((st GraphStore) (id1 i64) (atype sym) (id2 i64) (time i64) (data str)) -> GraphStore
-    (let* ((ak (adj-key id1 atype)) (ek (edge-key id1 atype id2)) (ever (next-edge-ver st ek))
-           (lver (fx+ (graph-list-version st id1 atype) 1))
-           (edges1 (edge-map-put (graphstore-edges st) id1 atype id2 time data))
+    (let* ((ak (adj-key id1 atype)) (ek (edge-key ak id2)) (ever (next-edge-ver st ek))
+           (lver (fx+ (get-or (graphstore-list-vers st) ak 0) 1))
+           (edges1 (edge-map-put (graphstore-edges st) ak id1 atype id2 time data))
            (es1 (put (graphstore-edge-states st) ek (make-graphedgestate id1 atype id2 ever nil time data t))))
       (make-graphstore (graphstore-objs st) edges1 (graphstore-inverses st) (fx+ (graphstore-op-seq st) 1)
                        (graphstore-obj-vers st) (put (graphstore-list-vers st) ak lver) es1)))
 
   ;; Delete one directed edge (id1, atype, id2), recording a monotonic tombstone and bumping list version.
   (def graph-edge-del-single ((st GraphStore) (id1 i64) (atype sym) (id2 i64)) -> GraphStore
-    (let* ((ak (adj-key id1 atype)) (ek (edge-key id1 atype id2)) (ever (next-edge-ver st ek))
-           (lver (fx+ (graph-list-version st id1 atype) 1))
-           (edges1 (edge-map-del (graphstore-edges st) id1 atype id2))
+    (let* ((ak (adj-key id1 atype)) (ek (edge-key ak id2)) (ever (next-edge-ver st ek))
+           (lver (fx+ (get-or (graphstore-list-vers st) ak 0) 1))
+           (edges1 (edge-map-del (graphstore-edges st) ak id2))
            (es1 (put (graphstore-edge-states st) ek (make-graphedgestate id1 atype id2 ever t 0 "" t))))
       (make-graphstore (graphstore-objs st) edges1 (graphstore-inverses st) (fx+ (graphstore-op-seq st) 1)
                        (graphstore-obj-vers st) (put (graphstore-list-vers st) ak lver) es1)))
@@ -189,17 +189,18 @@
   ;; Idempotently apply a versioned replicated edge (or tombstone), ignoring stale versions.
   (def graph-edge-apply-versioned ((st GraphStore) (id1 i64) (atype sym) (id2 i64) (ver i64)
                                    (tombstone bool) (time i64) (data str)) -> GraphStore
-    (let* ((ek (edge-key id1 atype id2)) (es (graphstore-edge-states st))
-           (stale (if (has es ek)
-                    (let* ((old (get es ek)) (ov (graphedgestate-ver old)))
+    (let* ((ak (adj-key id1 atype)) (ek (edge-key ak id2)) (es (graphstore-edge-states st))
+           (old (get es ek))
+           (stale (if old
+                    (let ((ov (graphedgestate-ver old)))
                       (or (fx< ver ov) (and (fx= ver ov) (or (not tombstone) (graphedgestate-tombstone old)))))
                     nil)))
       (if stale
         st
-        (let* ((ak (adj-key id1 atype)) (lver (fx+ (graph-list-version st id1 atype) 1))
+        (let* ((lver (fx+ (get-or (graphstore-list-vers st) ak 0) 1))
                (edges1 (if tombstone
-                         (edge-map-del (graphstore-edges st) id1 atype id2)
-                         (edge-map-put (graphstore-edges st) id1 atype id2 time data)))
+                         (edge-map-del (graphstore-edges st) ak id2)
+                         (edge-map-put (graphstore-edges st) ak id1 atype id2 time data)))
                (es1 (put es ek (make-graphedgestate id1 atype id2 ver tombstone time data nil))))
           (make-graphstore (graphstore-objs st) edges1 (graphstore-inverses st) (fx+ (graphstore-op-seq st) 1)
                            (graphstore-obj-vers st) (put (graphstore-list-vers st) ak lver) es1)))))
@@ -216,22 +217,22 @@
 
   ;; Return exact O(1) count of edges in (id1, atype).
   (def graph-edge-count ((st GraphStore) (id1 i64) (atype sym)) -> i64
-    (let ((ak (adj-key id1 atype)))
-      (if (has (graphstore-edges st) ak) (bt/iord-size (edgelist-by-time (get (graphstore-edges st) ak))) 0)))
+    (let ((el (get (graphstore-edges st) (adj-key id1 atype))))
+      (if (null el) 0 (bt/iord-size (edgelist-by-time el)))))
 
   ;; Probe a list of candidate id2 values against by-id2 map in O(k log32 D).
   (def- edge-get-loop ((m (map i64 GraphEdge)) (id2s (list i64)) (acc (list GraphEdge))) -> (list GraphEdge)
     (if (null id2s)
       (reverse acc)
-      (let ((k (car id2s)))
-        (if (has m k) (edge-get-loop m (cdr id2s) (cons (get m k) acc)) (edge-get-loop m (cdr id2s) acc)))))
+      (let ((edge (get m (car id2s))))
+        (edge-get-loop m (cdr id2s) (if (null edge) acc (cons edge acc))))))
 
   ;; Fetch existing edges matching (id1, atype, id2) for each id2 in id2s.
   (def graph-edge-get ((st GraphStore) (id1 i64) (atype sym) (id2s (list i64))) -> (list GraphEdge)
-    (let ((ak (adj-key id1 atype)))
-      (if (not (has (graphstore-edges st) ak))
+    (let ((el (get (graphstore-edges st) (adj-key id1 atype))))
+      (if (null el)
         nil
-        (edge-get-loop (edgelist-by-id2 (get (graphstore-edges st) ak)) id2s nil))))
+        (edge-get-loop (edgelist-by-id2 el) id2s nil))))
 
   ;; Materialize GraphEdge records for a list of id2s in order.
   (def- fetch-edges-loop ((m (map i64 GraphEdge)) (id2s (list i64)) (acc (list GraphEdge))) -> (list GraphEdge)
@@ -239,27 +240,26 @@
 
   ;; Return up to limit edges in (id1, atype) ordered by (time DESC, id2 DESC) starting at pos (overflow-safe).
   (def graph-edge-range ((st GraphStore) (id1 i64) (atype sym) (pos i64) (limit i64)) -> (list GraphEdge)
-    (let ((ak (adj-key id1 atype)))
-      (if (or (fx<= limit 0) (not (has (graphstore-edges st) ak)))
+    (let ((el (get (graphstore-edges st) (adj-key id1 atype))))
+      (if (or (fx<= limit 0) (null el))
         nil
-        (let* ((el (get (graphstore-edges st) ak)) (sz (bt/iord-size (edgelist-by-time el)))
+        (let* ((tr (edgelist-by-time el)) (sz (bt/iord-size tr))
                (p0 (if (fx> pos 0) pos 0)))
           (if (fx>= p0 sz)
             nil
             (let* ((rem-avail (fx- sz p0)) (take-n (if (fx< limit rem-avail) limit rem-avail))
                    (need (fx+ p0 take-n))
-                   (pks (bt/iord-top-desc (edgelist-by-time el) need))
+                   (pks (bt/iord-top-desc tr need))
                    (sliced (if (fx> p0 0) (_cu/drop-n-2 pks p0) pks)))
               (fetch-edges-loop (edgelist-by-id2 el) sliced nil)))))))
 
   ;; Return up to limit edges in (id1, atype) with low-time <= time <= high-time in descending order.
   (def graph-edge-time-range ((st GraphStore) (id1 i64) (atype sym) (high-t i64) (low-t i64) (limit i64))
       -> (list GraphEdge)
-    (let ((ak (adj-key id1 atype)))
-      (if (or (fx<= limit 0) (fx< high-t low-t) (not (has (graphstore-edges st) ak)))
+    (let ((el (get (graphstore-edges st) (adj-key id1 atype))))
+      (if (or (fx<= limit 0) (fx< high-t low-t) (null el))
         nil
-        (let* ((el (get (graphstore-edges st) ak))
-               (pks (bt/iord-range-desc (edgelist-by-time el) low-t high-t limit)))
+        (let ((pks (bt/iord-range-desc (edgelist-by-time el) low-t high-t limit)))
           (fetch-edges-loop (edgelist-by-id2 el) pks nil)))))
 
   ;; Accumulate unique 2nd-hop neighbor IDs across 1st-hop edges (2-hop graph traversal).
