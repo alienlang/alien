@@ -1412,6 +1412,67 @@
             t3)
           t3)))))
 
+;; Builds and runs each (id pages label marker) diff memory case at opt in a fresh Node WASI instance. Every case gets
+;; its own module because --wasm-max-pages is a compile-time ceiling, and a missing module fails instead of skipping.
+(def- run-diff-wasm-mem-cases (repo-dir alien tmp-dir node runner wsrc opt tag cases tally) (!io !fs-ro !exec)
+  (if (null cases)
+    tally
+    (let* ((c (car cases))
+           (id (nth 0 c))
+           (pages (nth 1 c))
+           (label (nth 2 c))
+           (marker (nth 3 c))
+           (wasm (sh/path-join tmp-dir (cat "diff_mem_" tag "_" id ".wasm")))
+           (desc (cat "diff_mem " label " compact/no-tail-call --wasm-max-pages " pages " " opt))
+           (built (run-marker-check repo-dir (cat desc " build")
+                    (list alien opt "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                          "--wasm-max-pages" pages "--strict-types" "--caps" "io" "--lib-dir" "lib"
+                          "--file" wsrc "--out-obj" wasm)
+                    nil nil tally))
+           (ran (if (sh/file-p wasm)
+                  (run-strict-marker-check repo-dir (cat desc " (node wasi)") (list node runner wasm id) nil marker built)
+                  (progn
+                    (print (cat "[FAIL] " desc " (node wasi): missing compiled wasm " wasm))
+                    (cons (car built) (fx+ (cdr built) 1))))))
+      (run-diff-wasm-mem-cases repo-dir alien tmp-dir node runner wsrc opt tag (cdr cases) ran))))
+
+;; Runs the four bounded-memory diff shapes under tight compact Wasm32 page caps at -O1 and -O2. The caps make the
+;; bounds observable: sizing either interner table by tokens, the patience anchors by the larger side, or an offset
+;; vector before the max-lines check runs out of memory, while the returned markers pin the exact answers.
+(def- run-diff-wasm-mem (repo-dir alien tmp-dir tally) (!io !fs !exec)
+  (let ((node (sh/sys-which "node")))
+    (if (null node)
+      (progn
+        (print "[SKIP] diff_mem compact/no-tail-call --wasm-max-pages cases: node not found")
+        tally)
+      (let* ((src (read-file (sh/path-join repo-dir "tests/stdlib/text/diff_mem_test.aln")))
+             (wrap (cat (s/replace-all src "(def main () -> str" "(def wasm-test-main () -> str")
+                        "\n(def wasm-diff-mem-case ((id i64)) -> i64 !io\n"
+                        "  (let ((res (diff-mem-case id)))\n"
+                        "    (progn (print res) (if (fx= (string-find res \"DIFF_MEM_OK \" 0) 0) 0 1))))\n"
+                        "(export-c \"diff_mem_case\" wasm-diff-mem-case ((id i64)) -> i64)\n"
+                        "(def main () -> i64 !io 0)\n"))
+             (wsrc (sh/path-join tmp-dir "diff_mem_wasi.aln"))
+             (runner (sh/path-join tmp-dir "run_diff_mem_wasi.cjs"))
+             (cases (list (list "0" "32" "1048577 linefeeds reject before offsets" "DIFF_MEM_OK lines-over")
+                          (list "1" "96" "low-8-bit collisions plus 65456 blank lines" "DIFF_MEM_OK fast-table")
+                          (list "2" "96" "196610 identical tokens" "DIFF_MEM_OK intern-all")
+                          (list "3" "128" "patience 196608 copies against 2" "DIFF_MEM_OK patience")))
+             (_w1 (write-file wsrc wrap))
+             (_w2 (write-file runner
+                    (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2],id=BigInt(process.argv[3]);"
+                         "const w=new WASI({version:'preview1',args:[p],env:{}});"
+                         "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                         ".then(({instance})=>{w.start(instance);const e=instance.exports;"
+                         "const rc=Number(e.diff_mem_case(id));"
+                         "const lp=e.alien_last_error?e.alien_last_error():0;"
+                         "if(lp){const m=new Uint8Array(e.memory.buffer);"
+                         "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+                         "process.exitCode=rc;})"
+                         ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n"))))
+        (run-diff-wasm-mem-cases repo-dir alien tmp-dir node runner wsrc "-O2" "o2" cases
+          (run-diff-wasm-mem-cases repo-dir alien tmp-dir node runner wsrc "-O1" "o1" cases tally))))))
+
 ;; Build an AArch64 -O2 ELF binary with `extra-flags` and run `call-fn` under qemu-aarch64 when available.
 (def- run-a64-file ((repo-dir str) (alien str) (tmp-dir str) (fast-skip bool) (skip-msg str)
                     (bin-name str) (build-desc str) (extra-flags (list str)) (file str)
@@ -4322,21 +4383,24 @@
     (ra run-modes "template_bomb partial and truncate budgets --strict-types --caps io" "tests/stdlib/formats/template_bomb_time.aln"
       ("--strict-types" "--caps" "io") "TPL_BOMB_OK" (o1 o2)))))
 
-;; Section diff: text.diff compiles with zero caps, its pure suite in every mode and on AArch64, and the wall-clock
-;; guard (10000-line files with 100 edits diffed in under 50 ms, adversarial inputs bounded by the limits).
+;; Section diff: text.diff compiles with zero caps, its pure suite in every mode and on AArch64, the wall-clock
+;; guard (10000-line files with 100 edits diffed in under 50 ms, adversarial inputs bounded by the limits), and
+;; the bounded-memory shapes under tight compact Wasm32 --wasm-max-pages caps.
 (def- sec-diff () (!io !fs !exec !dyn)
-  (sec "diff" '((ra run-opt-fallback-dual-pinned "text.diff_myers (15 @opt-hot)" "lib/text/diff_myers.aln"
+  (sec "diff" '((ra run-opt-fallback-dual-pinned "text.diff_myers (19 @opt-hot)" "lib/text/diff_myers.aln"
                   "text.diff_myers/run-mm-box,text.diff_myers/lis-loop"
                   "text.diff_myers/run-mm-box,text.diff_myers/lis-loop"
                   "\"text.diff_myers/pat-uniq-fill\",\"text.diff_myers/run-mm-box\"")
     (rat run-pdf-compiles ("text.diff"))
-    (ra run-opt-fallback-dual-pinned "text.diff_fast (12 @opt-hot)" "lib/text/diff_fast.aln"
+    (ra run-opt-fallback-dual-pinned "text.diff_fast (13 @opt-hot)" "lib/text/diff_fast.aln"
       "text.diff_fast/body-bytes,text.diff_fast/intern-a-fast,text.diff_fast/intern-b-fast,text.diff_fast/match-bytes-u64,text.diff_fast/range-eq-u56"
       "text.diff_fast/body-bytes,text.diff_fast/intern-a-fast,text.diff_fast/intern-b-fast,text.diff_fast/match-bytes-u64,text.diff_fast/range-eq-u56"
       "\"targets\":[\"text.diff_fast/body-bytes\"")
     (ra run-modes "diff --strict-types --caps none" "tests/stdlib/text/diff_test.aln" strict "ALL_TESTS_PASSED" all)
     (ra run-modes "diff_wasi --strict-types --caps none" "tests/stdlib/text/diff_wasi_test.aln" strict "ALL_TESTS_PASSED" all)
     (rat run-pure-wasm32-compact "diff_wasi" "tests/stdlib/text/diff_wasi_test.aln")
+    (ra run-modes "diff_mem --strict-types --caps none" "tests/stdlib/text/diff_mem_test.aln" strict "ALL_TESTS_PASSED" (o1 o2))
+    (rat run-diff-wasm-mem)
     (rat run-a64-file nil "[SKIP] diff aarch64 -O2: qemu-aarch64 not found" "diff_a64" "diff build aarch64 -O2"
       ("-O2" "--target" "aarch64-linux" "--strict-types" "--caps" "none") "tests/stdlib/text/diff_test.aln" "diff aarch64 -O2 (qemu-aarch64)" "main"
       "ALL_TESTS_PASSED")

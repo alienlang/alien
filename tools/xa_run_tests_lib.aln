@@ -256,7 +256,7 @@
       "tests/stdlib/codec/cbor_scale_test.aln"
       "tests/stdlib/data/graph_comm_test.aln" "tests/stdlib/data/graph_comm_edge_test.aln"
       "tests/stdlib/data/graph_comm_review_test.aln"
-      "tests/stdlib/data/graph_test.aln" "tests/stdlib/text/diff_test.aln" "tests/stdlib/text/diff_scale_test.aln"))
+      "tests/stdlib/data/graph_test.aln" "tests/stdlib/text/diff_test.aln" "tests/stdlib/text/diff_mem_test.aln" "tests/stdlib/text/diff_scale_test.aln"))
 
   ;; Test source formatter manifest, part 2 (plain repository-relative paths only).
   (def- xrt-fmt-check-test-files-b () -> (list str)

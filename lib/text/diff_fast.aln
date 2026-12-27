@@ -1,11 +1,43 @@
 ;;; lib/text/diff_fast.aln -- Zero-substring offset scanning, open-addressed interning, and direct unified diff rendering
-;;; Macro-free internal helper sub-module imported by lib/text/diff.aln (not a public API).
+;;; Internal helper sub-module imported by lib/text/diff.aln (not a public API).
 
 (module text.diff_fast
-  (export unified-format-fast hash-range)
+  (export unified-format-fast hash-range count-lines-lim)
   (import result :as res)
   (import common_util :as _cu)
   (import text.diff_myers :as dm)
+
+  ;; Carry-free lane-exact 8-byte u64 zero-byte detector: bit 7 set in lane k iff byte k == 0.
+  (defmacro swar-zero8 (w)
+    `(let* ((__sz ,w) (__c7f 9187201950435737471))
+       (u64-not (u64-or (u64+ (u64-and __sz __c7f) __c7f) (u64-or __sz __c7f)))))
+
+  ;; Newlines in the 8 bytes of s at i, via the carry-free SWAR zero-byte detector.
+  (defmacro nl8 (s i)
+    `(i64-popcnt (u64->i64 (u64-shr (swar-zero8 (u64-xor (bytes-u64-at ,s ,i) 723401728380766730)) 7))))
+
+  ;; Counts lines in s[i..n) without allocating, 64 bytes at a time, returning -1 once the count passes lim.
+  ;; The count is the linefeeds plus one for an unterminated final line, matching split-lines.
+  ;; @opt-hot
+  (def count-lines-lim ((s str) (i i64) (n i64) (lim i64) (acc i64)) -> i64
+    (cond
+      ((fx> acc lim) -1)
+      ((fx<= 64 (fx- n i))
+       (count-lines-lim s (fx+ i 64) n lim
+                        (fx+ acc (fx+ (fx+ (fx+ (nl8 s i) (nl8 s (fx+ i 8)))
+                                           (fx+ (nl8 s (fx+ i 16)) (nl8 s (fx+ i 24))))
+                                      (fx+ (fx+ (nl8 s (fx+ i 32)) (nl8 s (fx+ i 40)))
+                                           (fx+ (nl8 s (fx+ i 48)) (nl8 s (fx+ i 56))))))))
+      ((fx<= 8 (fx- n i)) (count-lines-lim s (fx+ i 8) n lim (fx+ acc (nl8 s i))))
+      ((fx< i n)
+       (count-lines-lim s (fx+ i 1) n lim (if (fx= (byte s i) 10) (fx+ acc 1) acc)))
+      (t
+       (let ((tot (if (and (fx> n 0) (not (fx= (byte s (fx- n 1)) 10))) (fx+ acc 1) acc)))
+         (if (fx> tot lim) -1 tot)))))
+
+  ;; True when s has more than ml lines. A text no longer than ml bytes cannot, so that case costs O(1).
+  (def- lines-over ((s str) (ml i64)) -> bool
+    (and (fx> (len s) ml) (fx< (count-lines-lim s 0 (len s) ml 0) 0)))
 
   ;; @opt-hot Copies src[i..n) into dst[i..n) in place (dst at param 0 -> __pwf).
   (def- copy-i32 ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
@@ -191,20 +223,35 @@
         (i32-vec-set (i32-vec-set ht2 off ref) (fx+ off 1) h)
         (rehash-ins ht2 mask2 (fxand (fx+ slot 1) mask2) ref h))))
 
-  ;; @opt-hot Walk pairs directly with ht2 at param 0 (__pwf): old lane count is the new slot count after doubling.
-  (def- rehash-loop ((ht2 !i32-vec) (ht i32-vec) (off i64) (end i64) (mask2 i64)) -> !i32-vec
-    (if (fx>= off end)
-      ht2
-      (let ((ref (i32-vec-ref ht off)))
-        (if (fx= ref 0)
-          (rehash-loop ht2 ht (fx+ off 2) end mask2)
-          (let ((h (i32-vec-ref ht (fx+ off 1))))
-            (rehash-loop (rehash-ins ht2 mask2 (fxand h mask2) ref h) ht (fx+ off 2) end mask2))))))
+  ;; Moves the pair at ht[off..off+2) into ht2 when the slot is live.
+  (def- rehash-one ((ht2 !i32-vec) (ht i32-vec) (off i64) (mask2 i64)) -> !i32-vec
+    (let ((ref (i32-vec-ref ht off)))
+      (if (fx= ref 0)
+        ht2
+        (let ((h (i32-vec-ref ht (fx+ off 1))))
+          (rehash-ins ht2 mask2 (fxand h mask2) ref h)))))
 
-  ;; Doubles open-addressed hash table ht from cap to 2*cap slots.
+  ;; Walk pairs directly with ht2 at param 0 (__pwf): four slots at a time.
+  ;; @opt-hot
+  (def- rehash-loop ((ht2 !i32-vec) (ht i32-vec) (off i64) (end i64) (mask2 i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ off 8) end)
+       (let* (((t1 !i32-vec) (rehash-one ht2 ht off mask2))
+              ((t2 !i32-vec) (rehash-one t1 ht (fx+ off 2) mask2))
+              ((t3 !i32-vec) (rehash-one t2 ht (fx+ off 4) mask2)))
+         (rehash-loop (rehash-one t3 ht (fx+ off 6) mask2) ht (fx+ off 8) end mask2)))
+      ((fx>= off end) ht2)
+      (t (rehash-loop (rehash-one ht2 ht off mask2) ht (fx+ off 2) end mask2))))
+
+  ;; Slots after a rehash: small tables quadruple, since rehashing a few hundred entries costs far
+  ;; more in allocation than the table itself, and larger ones double to stay close to the distinct count.
+  (def- grow-cap ((cap i64)) -> i64
+    (if (fx< cap 16384) (fxshl cap 2) (fxshl cap 1)))
+
+  ;; Grows open-addressed hash table ht from cap to (grow-cap cap) slots.
   (def- rehash-ht ((ht i32-vec) (cap i64)) -> !i32-vec
-    (let ((ncap (fxshl cap 1)))
-      (rehash-loop (i32-vec-make (fxshl ncap 1) 0) ht 0 ncap (fx- ncap 1))))
+    (let ((ncap (grow-cap cap)))
+      (rehash-loop (i32-vec-make (fxshl ncap 1) 0) ht 0 (fxshl cap 1) (fx- ncap 1))))
 
   ;; 6-GP-param zero-TLS ro-fn probe for side-a (pw = pa|(wa<<28), sl = slot|(left<<28); preserves PWF in intern-a-fast!).
   (def- probe-a ((a str) (oa i32-vec) (ht &i32-vec) (h i64) (pw i64) (sl i64)) -> i64
@@ -261,6 +308,12 @@
        (match-bytes-u64 a (fx+ pa 1) b (fx+ pb 1) lim8 lim))
       (t pa)))
 
+  ;; True when a spent probe budget is worth a larger table. Lines that merely share low hash bits
+  ;; spread out as the table grows, while true collisions do not, so the bound keeps the table
+  ;; close to the distinct count and still reaches the sort fallback for hostile hashes.
+  (def- resize-worth? ((cap i64) (next i64)) -> bool
+    (and (fx< cap 262144) (fx< cap (fxshl (fx+ next 16) 6))))
+
   ;; Interns side a[i..na) with ids at param 0 (__pwf), fast s0 hit/empty paths (zero double ht load), and
   ;; sb bundling (b, ob, edit region) out of the hot loop; tail-calls intern-b-fast when done.
   ;; @opt-hot
@@ -274,32 +327,38 @@
          (intern-a-fast ids (rehash-ht ht cap) a oa na i pa next sb))
         (t
          (let* ((ea (i32-vec-ref oa (fx+ i 1)))
-                (wa (fx- ea pa))
-                (h (hash-range a pa wa))
-                (mask (fx- cap 1))
-                (s0 (fxand h mask))
-                (o0 (fxshl s0 1))
-                (r0 (i32-vec-ref ht o0)))
-           (cond
-             ((fx= r0 0)
-              (intern-a-fast (i32-vec-set ids i next)
-                             (i32-vec-set (i32-vec-set ht o0 (fx+ i 1)) (fx+ o0 1) h)
-                             a oa na (fx+ i 1) ea (fx+ next 1) sb))
-             ((and (fx= (i32-vec-ref ht (fx+ o0 1)) h)
-                   (let* ((pos (fx- r0 1)) (p0 (i32-vec-ref oa pos)))
-                     (and (fx= (fx- (i32-vec-ref oa (fx+ pos 1)) p0) wa) (range-eq? a p0 a pa wa))))
-              (intern-a-fast (i32-vec-set ids i (i32-vec-ref ids (fx- r0 1))) ht a oa na (fx+ i 1) ea next sb))
-             (t
-              (let ((slot (probe-a a oa ht h (fxor pa (fxshl wa 28)) (fxor (fxand (fx+ s0 1) mask) (fxshl 63 28)))))
-                (if (fx< slot 0)
-                  (i32-vec-set ids 0 -1)
-                  (let* ((off (fxshl slot 1)) (ref (i32-vec-ref ht off)))
-                    (if (fx= ref 0)
-                      (intern-a-fast (i32-vec-set ids i next)
-                                     (i32-vec-set (i32-vec-set ht off (fx+ i 1)) (fx+ off 1) h)
-                                     a oa na (fx+ i 1) ea (fx+ next 1) sb)
-                      (intern-a-fast (i32-vec-set ids i (i32-vec-ref ids (fx- ref 1)))
-                                     ht a oa na (fx+ i 1) ea next sb))))))))))))
+                (wa (fx- ea pa)))
+           (if (and (fx> i 0) (fx<= wa 14)
+                    (let ((pp (i32-vec-ref oa (fx- i 1))))
+                      (and (fx= (fx- pa pp) wa) (range-eq? a pp a pa wa))))
+             (intern-a-fast (i32-vec-set ids i (i32-vec-ref ids (fx- i 1))) ht a oa na (fx+ i 1) ea next sb)
+             (let* ((h (hash-range a pa wa))
+                    (mask (fx- cap 1))
+                    (s0 (fxand h mask))
+                    (o0 (fxshl s0 1))
+                    (r0 (i32-vec-ref ht o0)))
+               (cond
+                 ((fx= r0 0)
+                  (intern-a-fast (i32-vec-set ids i next)
+                                 (i32-vec-set (i32-vec-set ht o0 (fx+ i 1)) (fx+ o0 1) h)
+                                 a oa na (fx+ i 1) ea (fx+ next 1) sb))
+                 ((and (fx= (i32-vec-ref ht (fx+ o0 1)) h)
+                       (let* ((pos (fx- r0 1)) (p0 (i32-vec-ref oa pos)))
+                         (and (fx= (fx- (i32-vec-ref oa (fx+ pos 1)) p0) wa) (range-eq? a p0 a pa wa))))
+                  (intern-a-fast (i32-vec-set ids i (i32-vec-ref ids (fx- r0 1))) ht a oa na (fx+ i 1) ea next sb))
+                 (t
+                  (let ((slot (probe-a a oa ht h (fxor pa (fxshl wa 28)) (fxor (fxand (fx+ s0 1) mask) (fxshl 63 28)))))
+                    (if (fx< slot 0)
+                      (if (resize-worth? cap next)
+                        (intern-a-fast ids (rehash-ht ht cap) a oa na i pa next sb)
+                        (i32-vec-set ids 0 -1))
+                      (let* ((off (fxshl slot 1)) (ref (i32-vec-ref ht off)))
+                        (if (fx= ref 0)
+                          (intern-a-fast (i32-vec-set ids i next)
+                                         (i32-vec-set (i32-vec-set ht off (fx+ i 1)) (fx+ off 1) h)
+                                         a oa na (fx+ i 1) ea (fx+ next 1) sb)
+                          (intern-a-fast (i32-vec-set ids i (i32-vec-ref ids (fx- ref 1)))
+                                         ht a oa na (fx+ i 1) ea next sb))))))))))))))
 
   ;; Counts matched lines oa[ai..ailim) whose end offset <= pe and copies ids[ai..] into ids[na+j..] (ids at param 0 -> __pwf).
   (def- copy-ids-match ((ids !i32-vec) (oa i32-vec) (j i64) (jlim i64) (na i64) (ai i64) (pe i64)) -> !i32-vec
@@ -343,7 +402,7 @@
                  (intern-b-fast ids1 ht a oa na b ob nb jend (i32-vec-ref ob jend) next cap align))
                (intern-b-fast ids0 ht a oa na b ob nb j1 eb next (if (fx< (fxand cs 7) 2) (fx+ cs 1) cs) align))))
           ((fx>= next (fxshr cap 1))
-           (intern-b-fast ids (rehash-ht ht cap) a oa na b ob nb j pb next (fxshl cap 1) align))
+           (intern-b-fast ids (rehash-ht ht cap) a oa na b ob nb j pb next (grow-cap cap) align))
           (t
            (let* ((mask (fx- cap 1))
                   (h (hash-range b pb wb))
@@ -355,7 +414,9 @@
                           s0
                           (probe-b a oa b ob pb wb h ht mask (fxand (fx+ s0 1) mask) 63))))
              (if (fx< slot 0)
-               (i32-vec-set ids 0 -1)
+               (if (resize-worth? cap next)
+                 (intern-b-fast ids (rehash-ht ht cap) a oa na b ob nb j pb next (grow-cap cap) align)
+                 (i32-vec-set ids 0 -1))
                (let* ((off (fxshl slot 1)) (ref (i32-vec-ref ht off)))
                  (if (fx= ref 0)
                    (intern-b-fast (i32-vec-set ids (fx+ na j) next)
@@ -367,7 +428,7 @@
                      (intern-b-fast (i32-vec-set ids (fx+ na j) id) ht
                                     a oa na b ob nb (fx+ j 1) eb next cap al1)))))))))))
 
-  ;; Lines [i..n) of s as substrings (cold fallback input for the HAMT interner).
+  ;; Lines [i..n) of s as substrings (cold fallback input for the token interner).
   (def- offs-lines ((s str) (offs i32-vec) (i i64) (n i64) (dst (!vec str))) -> (vec str)
     (if (fx>= i n)
       (let ((done dst)) done)
@@ -552,6 +613,10 @@
       ((or (lf? old-label) (lf? new-label))
        (res/Err "diff: label contains newline"))
       ((or (fx< ml 0) (fx< md 0) (fx< mw 0) (fx< cap 0)) (res/Err "diff: negative limit"))
+      ;; An input over max-lines is rejected by the allocation-free line counter, before any offset
+      ;; vector exists. A file of linefeeds just past the cap would otherwise need megabytes of
+      ;; offsets only to report the limit, and it runs out of memory under a small Wasm32 cap.
+      ((or (lines-over a ml) (lines-over b ml)) (res/Err "diff: input exceeds max-lines"))
       ((fx= (fx+ (len a) (len b)) 0) (res/Ok ""))
       (t
        (let* ((oa (scan-line-offs a ml))
@@ -565,7 +630,11 @@
               (if (fx> nb ml)
                 (res/Err "diff: input exceeds max-lines")
                 (let* ((n (fx+ na nb))
-                       (hcap (_cu/next-pow2 (_cu/imin (fxshl na 1) 8192) 64))
+                       ;; The table starts small and grows in intern-a-fast and
+                       ;; intern-b-fast only as distinct lines cross half its slots (or a
+                       ;; bounded probe budget runs out), so a
+                       ;; huge file of blank lines does not pay for a table sized by lines.
+                       (hcap (_cu/next-pow2 (_cu/imin n 256) 64))
                        ((sb (tuple str i32-vec dm/DBox)) (vec b ob (dm/make-dbox 0 na 0 nb)))
                        (ids0 (intern-a-fast (i32-vec-make (fx+ n 1) 0) (i32-vec-make (fxshl hcap 1) 0)
                                             a oa na 0 0 0 sb))

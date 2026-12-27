@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Faster diff and 3-way merge, with lower peak memory on distinct lines:** Myers, patience, GNU and merge
+  paths on 100,000-line files run `1.7x` to `2.1x` faster, and unified formatting runs `1.14x` faster. Compact
+  Wasm32 peak memory on 20,000 unique lines falls from `96` to `72` pages for unified formatting and from `192`
+  to `104` pages for Myers, patience and GNU, while an 18,000-line block swap falls from `224` to `144` pages
+  for patience and GNU and from `112` to `72` pages for patience unified formatting. Interner tables now grow
+  with distinct content, patience anchors are bounded by the smaller side, and the fast unified path checks
+  `max-lines` before it builds offset vectors. Repetitive short-token cycles aren't a uniform win, because
+  Myers runs `0.815x..1.067x` and unified formatting runs `0.938x..0.954x` there. A representative stripped
+  `-Os` program is `1.1%` smaller natively and `4.3%` smaller as compact Wasm32.
 - **Faster BM25 Boolean and single-term search, exact scores:** common single-term top-10 runs about `1.5x` faster,
   and Boolean AND, parsed OR/AND and NOT run `1.4x` to `1.5x` faster in pinned interleaved A/B. Boolean terms now
   merge directly from the flat posting arrays, while a multi-term `QTerm` clause still sums its own terms first, so

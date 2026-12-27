@@ -28,18 +28,124 @@
   ;; Packed i32 token interning with offset-tracked fast path on side b
   ;; ---------------------------------------------------------------------------
 
-  ;; Interns a[i..na) into tab (packing position in upper bits) and tail-calls intern-b when done.
+  ;; Folds a wrapping 61-bit hash accumulator into 30 well-mixed bits (addition stands in for xor).
+  (def- tok-fin ((h i64)) -> i64
+    (let* ((h1 (fx* (fx+ h (fxshr (fxand h 1152921504606846975) 29)) 6287452849190777)))
+      (fxand (fx+ h1 (fxshr (fxand h1 1152921504606846975) 29)) 1073741823)))
+
+  ;; Hashes the 7-byte words of s[i..lim] (lim is the last full-word start).
+  (def- tok-hash-words ((s str) (i i64) (lim i64) (h i64)) -> i64
+    (if (fx<= i lim)
+      (tok-hash-words s (fx+ i 7) lim (fx* (fx+ h (bytes-u56-at s i)) 712544676207699905))
+      h))
+
+  ;; Hashes the bytes of a token shorter than 7 bytes.
+  (def- tok-hash-bytes ((s str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx< i n) (tok-hash-bytes s (fx+ i 1) n (fx* (fx+ h (byte s i)) 712544676207699905)) h))
+
+  ;; 30-bit hash covering every byte of a token: overlapping words up to 28 bytes, a word loop past that.
+  (def- tok-hash ((s str)) -> i64
+    (let ((n (string-length s)))
+      (tok-fin (cond
+                 ((fx< n 4) (tok-hash-bytes s 0 n n))
+                 ((fx< n 7)
+                  (fx+ (fx+ (fx* (bytes-u32-at s 0) 712544676207699905)
+                            (fx* (bytes-u32-at s (fx- n 4)) 54802606901941483)) n))
+                 ((fx<= n 14)
+                  (fx+ (fx+ (fx* (bytes-u56-at s 0) 712544676207699905)
+                            (fx* (bytes-u56-at s (fx- n 7)) 54802606901941483)) n))
+                 ((fx<= n 28)
+                  (fx+ (fx+ (fx+ (fx* (bytes-u56-at s 0) 712544676207699905)
+                                 (fx* (bytes-u56-at s 7) 54802606901941483))
+                            (fx+ (fx* (bytes-u56-at s (fx- n 14)) 6287452849190777)
+                                 (fx* (bytes-u56-at s (fx- n 7)) 37695426727686831))) n))
+                 (t (fx+ (tok-hash-words s 0 (fx- n 7) n)
+                         (fx* (bytes-u56-at s (fx- n 7)) 54802606901941483)))))))
+
+  ;; Open-addressed token table ht (!i32-vec, 2 lanes per slot): ref 0 empty, +(i+1) a[i], -(j+1) b[j]; then hash30.
+  ;; The probe itself lives in intern-a and intern-b, for the proof reason intern-a gives.
+
+  ;; Inserts one (ref, h) pair into the fresh table ht2 during a rehash.
+  (def- ht-rehash-ins ((ht2 !i32-vec) (mask2 i64) (slot i64) (ref i64) (h i64)) -> !i32-vec
+    (let ((off (fxshl slot 1)))
+      (if (fx= (i32-vec-ref ht2 off) 0)
+        (i32-vec-set (i32-vec-set ht2 off ref) (fx+ off 1) h)
+        (ht-rehash-ins ht2 mask2 (fxand (fx+ slot 1) mask2) ref h))))
+
+  ;; Moves the pair at ht[off..off+2) into ht2 when the slot is live.
+  (def- ht-rehash-one ((ht2 !i32-vec) (ht i32-vec) (off i64) (mask2 i64)) -> !i32-vec
+    (let ((ref (i32-vec-ref ht off)))
+      (if (fx= ref 0)
+        ht2
+        (let ((h (i32-vec-ref ht (fx+ off 1))))
+          (ht-rehash-ins ht2 mask2 (fxand h mask2) ref h)))))
+
+  ;; Moves every live pair of ht[off..end) into ht2, four slots at a time.
+  (def- ht-rehash-loop ((ht2 !i32-vec) (ht i32-vec) (off i64) (end i64) (mask2 i64)) -> !i32-vec
+    (cond
+      ((fx<= (fx+ off 8) end)
+       (let* (((t1 !i32-vec) (ht-rehash-one ht2 ht off mask2))
+              ((t2 !i32-vec) (ht-rehash-one t1 ht (fx+ off 2) mask2))
+              ((t3 !i32-vec) (ht-rehash-one t2 ht (fx+ off 4) mask2)))
+         (ht-rehash-loop (ht-rehash-one t3 ht (fx+ off 6) mask2) ht (fx+ off 8) end mask2)))
+      ((fx>= off end) ht2)
+      (t (ht-rehash-loop (ht-rehash-one ht2 ht off mask2) ht (fx+ off 2) end mask2))))
+
+  ;; Mask after a rehash: small tables quadruple, since rehashing a few hundred entries costs far
+  ;; more in allocation than the table itself, and larger ones double to stay close to the distinct count.
+  (def- grow-mask ((mask i64)) -> i64
+    (let ((cap (fx+ mask 1)))
+      (fx- (if (fx< cap 16384) (fxshl cap 2) (fxshl cap 1)) 1)))
+
+  ;; Grows the token table, so it starts small on repetitive inputs and grows with distinct tokens.
+  (def- ht-rehash ((ht i32-vec) (mask i64)) -> !i32-vec
+    (let ((cap (fx+ mask 1)) (m2 (grow-mask mask)))
+      (ht-rehash-loop (i32-vec-make (fxshl (fx+ m2 1) 1) 0) ht 0 (fxshl cap 1) m2)))
+
+  ;; Interns a[i..na) into the flat table ht and tail-calls intern-b when done. The probe for a
+  ;; colliding token runs in this same loop (sl packs slot and the remaining budget, -1 when no
+  ;; probe is live), because token-vector reads are not proven read-only leaves and a probe call
+  ;; between writes would kill the in-place write proof. Self-recursion also keeps Wasm stack O(1).
   ;; @opt-hot
-  (def- intern-a ((a (vec str)) (b (vec str)) (i i64) (na i64) (nb i64) (tab (!map str i64)) (next i64)
-                  (out !i32-vec)) -> !i32-vec
-    (if (fx>= i na)
-      (intern-b a b na nb 0 0 tab next out)
-      (let* ((tok (vec-ref a i))
-             (packed (get-or tab tok -1)))
-        (if (fx>= packed 0)
-          (intern-a a b (fx+ i 1) na nb tab next (i32-vec-set out i (fxand packed 16777215)))
-          (let (((out1 !i32-vec) (i32-vec-set out i next)))
-            (intern-a a b (fx+ i 1) na nb (put tab tok (fxor (fxshl i 24) next)) (fx+ next 1) out1))))))
+  (def- intern-a ((a (vec str)) (b (vec str)) (i i64) (na i64) (nb i64) (ht !i32-vec) (mask i64) (next i64)
+                  (out !i32-vec) (h i64) (sl i64)) -> !i32-vec
+    (cond
+      ((fx>= sl 0)
+       (let* ((slot (fxand sl 268435455)) (left (fxshr sl 28)) (off (fxshl slot 1))
+              (ref (i32-vec-ref ht off)) (tok (vec-ref a i)))
+         (cond
+           ((fx= ref 0)
+            (intern-a a b (fx+ i 1) na nb (i32-vec-set (i32-vec-set ht off (fx+ i 1)) (fx+ off 1) h)
+                      mask (fx+ next 1) (i32-vec-set out i next) 0 -1))
+           ((and (fx> ref 0) (fx<= ref na) (fx= (i32-vec-ref ht (fx+ off 1)) h)
+                 (let* ((sa (vec-ref a (fx- ref 1))) (la (string-length tok)))
+                   (or (eq tok sa) (and (fx= la (string-length sa)) (str-eq-loop tok sa 0 la)))))
+            (intern-a a b (fx+ i 1) na nb ht mask next (i32-vec-set out i (i32-vec-ref out (fx- ref 1))) 0 -1))
+           ((fx<= left 0)
+            (if (and (fx< (fx+ mask 1) 262144) (fx< (fx+ mask 1) (fxshl (fx+ next 16) 6)))
+              (intern-a a b i na nb (ht-rehash ht mask) (grow-mask mask) next out 0 -1)
+              (i32-vec-set out 0 -1)))
+           (t (intern-a a b i na nb ht mask next out h
+                        (fxor (fxand (fx+ slot 1) mask) (fxshl (fx- left 1) 28)))))))
+      ((fx>= i na) (intern-b a b na nb 0 0 ht mask next out 0 -1))
+      ((fx>= next (fxshr (fx+ mask 1) 1))
+       (intern-a a b i na nb (ht-rehash ht mask) (grow-mask mask) next out 0 -1))
+      (t (let ((tok (vec-ref a i)))
+           (if (and (fx> i 0) (fx<= (string-length tok) 14)
+                    (let* ((pv (vec-ref a (fx- i 1))) (la (string-length tok)))
+                      (or (eq tok pv) (and (fx= la (string-length pv)) (str-eq-loop tok pv 0 la)))))
+             (intern-a a b (fx+ i 1) na nb ht mask next (i32-vec-set out i (i32-vec-ref out (fx- i 1))) 0 -1)
+(let* ((hh (tok-hash tok)) (o0 (fxshl (fxand hh mask) 1)) (r0 (i32-vec-ref ht o0)))
+               (cond
+                 ((fx= r0 0)
+                  (intern-a a b (fx+ i 1) na nb (i32-vec-set (i32-vec-set ht o0 (fx+ i 1)) (fx+ o0 1) hh)
+                            mask (fx+ next 1) (i32-vec-set out i next) 0 -1))
+                 ((and (fx> r0 0) (fx<= r0 na) (fx= (i32-vec-ref ht (fx+ o0 1)) hh)
+                       (let* ((sa (vec-ref a (fx- r0 1))) (la (string-length tok)))
+                         (or (eq tok sa) (and (fx= la (string-length sa)) (str-eq-loop tok sa 0 la)))))
+                  (intern-a a b (fx+ i 1) na nb ht mask next (i32-vec-set out i (i32-vec-ref out (fx- r0 1))) 0 -1))
+                 (t (intern-a a b i na nb ht mask next out hh
+                              (fxor (fxand (fx+ (fxand hh mask) 1) mask) (fxshl 95 28)))))))))))
 
   ;; Pure 7-byte-word string equality loop for equal-length strings a, b of length n (PWF-safe ro-fn).
   (def- str-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
@@ -48,52 +154,157 @@
       ((fx>= i n) t)
       (t (and (fx= (char-code-at a i) (char-code-at b i)) (str-eq-loop a b (fx+ i 1) n)))))
 
-  ;; Interns b[j..nb) using a sliding alignment offset against a to bypass HAMT lookups on unchanged runs.
+  ;; Interns b[j..nb) using a sliding alignment offset against a to bypass table probes on unchanged
+  ;; runs, with the collision probe in this same loop for the reason intern-a gives.
   ;; @opt-hot
-  (def- intern-b ((a (vec str)) (b (vec str)) (na i64) (nb i64) (j i64) (off i64) (tab (!map str i64))
-                  (next i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= j nb)
-      (i32-vec-set out (fx+ na nb) next)
-      (let* ((tok (vec-ref b j))
-             (ai (fx+ j off)))
-        (if (and (fx>= ai 0) (fx< ai na)
+  (def- intern-b ((a (vec str)) (b (vec str)) (na i64) (nb i64) (j i64) (off i64) (ht !i32-vec) (mask i64)
+                  (next i64) (out !i32-vec) (h i64) (sl i64)) -> !i32-vec
+    (cond
+      ((fx>= sl 0)
+       (let* ((slot (fxand sl 268435455)) (left (fxshr sl 28)) (o2 (fxshl slot 1))
+              (ref (i32-vec-ref ht o2)) (tok (vec-ref b j)))
+         (cond
+           ((fx= ref 0)
+            (intern-b a b na nb (fx+ j 1) off
+                      (i32-vec-set (i32-vec-set ht o2 (fx- 0 (fx+ j 1))) (fx+ o2 1) h)
+                      mask (fx+ next 1) (i32-vec-set out (fx+ na j) next) 0 -1))
+           ((and (fx= (i32-vec-ref ht (fx+ o2 1)) h)
+                 (or (and (fx> ref 0) (fx<= ref na)
+                          (let* ((sa (vec-ref a (fx- ref 1))) (la (string-length tok)))
+                            (or (eq tok sa) (and (fx= la (string-length sa)) (str-eq-loop tok sa 0 la)))))
+                     (and (fx< ref 0) (fx<= (fx- 0 ref) nb)
+                          (let* ((sa (vec-ref b (fx- -1 ref))) (la (string-length tok)))
+                            (or (eq tok sa) (and (fx= la (string-length sa)) (str-eq-loop tok sa 0 la)))))))
+            (if (fx> ref 0)
+              (intern-b a b na nb (fx+ j 1) (fx- (fx- ref 1) j) ht mask next
+                        (i32-vec-set out (fx+ na j) (i32-vec-ref out (fx- ref 1))) 0 -1)
+              (intern-b a b na nb (fx+ j 1) off ht mask next
+                        (i32-vec-set out (fx+ na j) (i32-vec-ref out (fx+ na (fx- -1 ref)))) 0 -1)))
+           ((fx<= left 0)
+            (if (and (fx< (fx+ mask 1) 262144) (fx< (fx+ mask 1) (fxshl (fx+ next 16) 6)))
+              (intern-b a b na nb j off (ht-rehash ht mask) (grow-mask mask) next out 0 -1)
+              (i32-vec-set out 0 -1)))
+           (t (intern-b a b na nb j off ht mask next out h
+                        (fxor (fxand (fx+ slot 1) mask) (fxshl (fx- left 1) 28)))))))
+      ((fx>= j nb) (i32-vec-set out (fx+ na nb) next))
+      (t
+       (let* ((tok (vec-ref b j))
+              (ai (fx+ j off)))
+         (cond
+           ((and (fx>= ai 0) (fx< ai na)
                  (let ((sa (vec-ref a ai)))
                    (or (eq tok sa)
                        (let ((la (string-length tok)))
                          (and (fx= la (string-length sa)) (str-eq-loop tok sa 0 la))))))
-          (intern-b a b na nb (fx+ j 1) off tab next (i32-vec-set out (fx+ na j) (i32-vec-ref out ai)))
-          (let ((packed (get-or tab tok -1)))
-            (if (fx>= packed 0)
-              (let ((id (fxand packed 16777215))
-                    (pos (fxshr packed 24)))
-                (intern-b a b na nb (fx+ j 1) (if (fx< pos na) (fx- pos j) off) tab next
-                          (i32-vec-set out (fx+ na j) id)))
-              (let (((out1 !i32-vec) (i32-vec-set out (fx+ na j) next)))
-                (intern-b a b na nb (fx+ j 1) off (put tab tok (fxor (fxshl na 24) next)) (fx+ next 1) out1))))))))
+            (intern-b a b na nb (fx+ j 1) off ht mask next (i32-vec-set out (fx+ na j) (i32-vec-ref out ai)) 0 -1))
+           ((fx>= next (fxshr (fx+ mask 1) 1))
+            (intern-b a b na nb j off (ht-rehash ht mask) (grow-mask mask) next out 0 -1))
+(t (let* ((hh (tok-hash tok)) (o0 (fxshl (fxand hh mask) 1)) (r0 (i32-vec-ref ht o0)))
+                (if (fx= r0 0)
+                  (intern-b a b na nb (fx+ j 1) off
+                            (i32-vec-set (i32-vec-set ht o0 (fx- 0 (fx+ j 1))) (fx+ o0 1) hh)
+                            mask (fx+ next 1) (i32-vec-set out (fx+ na j) next) 0 -1)
+                  (intern-b a b na nb j off ht mask next out hh (fxor (fxand hh mask) (fxshl 96 28)))))))))))
 
-  ;; Plain interning loop fallback when total tokens reach 2^24.
-  ;; @opt-hot
-  (def- intern-plain ((a (vec str)) (b (vec str)) (na i64) (i i64) (n i64) (tab (!map str i64)) (next i64)
-                      (out !i32-vec)) -> !i32-vec
+  ;; Smallest power of two at least want, starting from c.
+  (def- ht-cap ((c i64) (want i64)) -> i64
+    (if (fx>= c want) c (ht-cap (fxshl c 1) want)))
+
+  ;; Token at combined index i (a first, then b).
+  (def- tok-at ((a (vec str)) (b (vec str)) (na i64) (i i64)) -> str
+    (if (fx< i na) (vec-ref a i) (vec-ref b (fx- i na))))
+
+  ;; Sign of the first differing byte of x and y below n, or 0 when that prefix matches.
+  (def- tok-cmp-bytes ((x str) (y str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
-      (i32-vec-set out n next)
-      (let* ((tok (if (fx< i na) (vec-ref a i) (vec-ref b (fx- i na))))
-             (hit (get-or tab tok -1))
-             ((out1 !i32-vec) (i32-vec-set out i (if (fx>= hit 0) hit next))))
-        (if (fx>= hit 0)
-          (intern-plain a b na (fx+ i 1) n tab next out1)
-          (intern-plain a b na (fx+ i 1) n (put tab tok next) (fx+ next 1) out1)))))
+      0
+      (let ((d (fx- (byte x i) (byte y i))))
+        (if (fx= d 0) (tok-cmp-bytes x y (fx+ i 1) n) d))))
 
-  ;; Ids of a at [0, na), b at [na, na + nb), and the distinct token count at na + nb.
+  ;; True when token x sorts before token y bytewise.
+  (def- tok-less ((x str) (y str)) -> bool
+    (let* ((nx (string-length x)) (ny (string-length y))
+           (d (tok-cmp-bytes x y 0 (_cu/imin nx ny))))
+      (if (fx= d 0) (fx< nx ny) (fx< d 0))))
+
+  ;; Fills v[i..n) with the identity index order.
+  (def- idx-init ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) v (idx-init (i32-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Merges sorted v[i..mid) and v[j..hi) into the scratch half at n + k onwards, stably.
+  (def- idx-merge ((v !i32-vec) (a (vec str)) (b (vec str)) (na i64) (n i64)
+                   (i i64) (mid i64) (j i64) (hi i64) (k i64)) -> !i32-vec
+    (cond
+      ((and (fx< i mid)
+            (or (fx>= j hi)
+                (not (tok-less (tok-at a b na (i32-vec-ref v j)) (tok-at a b na (i32-vec-ref v i))))))
+       (idx-merge (i32-vec-set v (fx+ n k) (i32-vec-ref v i)) a b na n (fx+ i 1) mid j hi (fx+ k 1)))
+      ((fx< j hi)
+       (idx-merge (i32-vec-set v (fx+ n k) (i32-vec-ref v j)) a b na n i mid (fx+ j 1) hi (fx+ k 1)))
+      (t v)))
+
+  ;; Copies the scratch half v[n + i..n + hi) back over v[i..hi).
+  (def- idx-copy ((v !i32-vec) (n i64) (i i64) (hi i64)) -> !i32-vec
+    (if (fx>= i hi) v (idx-copy (i32-vec-set v i (i32-vec-ref v (fx+ n i))) n (fx+ i 1) hi)))
+
+  ;; Stable mergesort of token indices v[lo..hi); recursion depth is log2(n), scratch lives in v[n..2n).
+  (def- idx-sort ((v !i32-vec) (a (vec str)) (b (vec str)) (na i64) (n i64) (lo i64) (hi i64)) -> !i32-vec
+    (if (fx< (fx- hi lo) 2)
+      v
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             ((v1 !i32-vec) (idx-sort v a b na n lo mid))
+             ((v2 !i32-vec) (idx-sort v1 a b na n mid hi)))
+        (idx-copy (idx-merge v2 a b na n lo mid mid hi lo) n lo hi))))
+
+  ;; Writes each token's first-occurrence index into out by walking equal groups of the sorted order.
+  (def- sort-groups ((out !i32-vec) (a (vec str)) (b (vec str)) (na i64) (v i32-vec)
+                     (pos i64) (n i64) (rep i64)) -> !i32-vec
+    (if (fx>= pos n)
+      out
+      (let* ((i (i32-vec-ref v pos))
+             (x (tok-at a b na i))
+             (y (tok-at a b na rep))
+             (r (if (or (eq x y)
+                             (let ((lx (string-length x)))
+                               (and (fx= lx (string-length y)) (str-eq-loop x y 0 lx))))
+                  rep
+                  i)))
+        (sort-groups (i32-vec-set out i r) a b na v (fx+ pos 1) n r))))
+
+  ;; Assigns ids to first occurrences in order into mp, with the distinct count at mp[n].
+  (def- sort-ids ((mp !i32-vec) (out &i32-vec) (i i64) (n i64) (next i64)) -> !i32-vec
+    (cond
+      ((fx>= i n) (i32-vec-set mp n next))
+      ((fx= (i32-vec-ref out i) i) (sort-ids (i32-vec-set mp i next) out (fx+ i 1) n (fx+ next 1)))
+      (t (sort-ids mp out (fx+ i 1) n next))))
+
+  ;; Rewrites first-occurrence indices in out[i..n) to their ids, count at out[n].
+  (def- sort-finish ((out !i32-vec) (mp i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n)
+      (i32-vec-set out n (i32-vec-ref mp n))
+      (sort-finish (i32-vec-set out i (i32-vec-ref mp (i32-vec-ref out i))) mp (fx+ i 1) n)))
+
+  ;; Sort-based interning for hostile hash collisions: O(n log n) comparisons, exact first-occurrence ids.
+  (def- intern-sorted ((a (vec str)) (b (vec str)) (na i64) (n i64) (out !i32-vec)) -> !i32-vec
+    (let* ((v (idx-sort (idx-init (i32-vec-make (fxshl n 1) 0) 0 n) a b na n 0 n))
+           ((o1 !i32-vec) (sort-groups out a b na v 0 n (i32-vec-ref v 0)))
+           (mp (sort-ids (i32-vec-make (fx+ n 1) 0) o1 0 n 0)))
+      (sort-finish o1 mp 0 n)))
+
+  ;; Ids of a at [0, na), b at [na, na + nb), and the distinct token count at na + nb. A probe-limit
+  ;; overflow (out[0] = -1) falls back to sort-based interning, so hostile collisions stay bounded.
   (def intern-all ((a (vec str)) (b (vec str))) -> i32-vec
     (let* ((na (len a))
            (nb (len b))
-           (n (fx+ na nb))
-           ((tab (!map str i64)) (map))
-           ((out !i32-vec) (i32-vec-make (fx+ n 1) 0)))
-      (if (fx>= n 16777216)
-        (intern-plain a b na 0 n tab 0 out)
-        (intern-a a b 0 na nb tab 0 out))))
+           (n (fx+ na nb)))
+      (cond
+        ((fx= n 0) (i32-vec-make 1 0))
+        ;; The table starts small and grows only as distinct tokens cross half
+        ;; its slots, so many copies of a few tokens stay cheap in memory.
+        (t (let* ((cap (ht-cap 16 (_cu/imin n 256)))
+                  ((ids !i32-vec) (intern-a a b 0 na nb (i32-vec-make (fxshl cap 1) 0)
+                                            (fx- cap 1) 0 (i32-vec-make (fx+ n 1) 0) 0 -1)))
+             (if (fx< (i32-vec-ref ids 0) 0) (intern-sorted a b na n ids) ids))))))
 
   ;; 2x-unrolled occurrence counter (cnt at param 0 -> __pwf, 2-way MLP, combined bitwise range check).
   ;; @opt-hot
@@ -851,12 +1062,19 @@
       ((fx>= i end) acc)
       (t (count-zeros mk (fx+ i 1) end (if (fx= (u8-vec-ref mk i) 0) (fx+ acc 1) acc)))))
 
-  ;; Verifies every token id in ids[i..n) lies in [0, k).
+  ;; Verifies every token id in ids[i..n) lies in [0, k] (k is the cap minus one; 4-wide combined sign check).
+  ;; @opt-hot
   (def- ids-in-range? ((ids i32-vec) (i i64) (n i64) (k i64)) -> bool
     (cond
+      ((fx<= (fx+ i 4) n)
+       (let ((a (i32-vec-ref ids i)) (b (i32-vec-ref ids (fx+ i 1)))
+             (c (i32-vec-ref ids (fx+ i 2))) (d (i32-vec-ref ids (fx+ i 3))))
+         (and (fx>= (fxor (fxor (fxor a (fx- k a)) (fxor b (fx- k b)))
+                          (fxor (fxor c (fx- k c)) (fxor d (fx- k d)))) 0)
+              (ids-in-range? ids (fx+ i 4) n k))))
       ((fx>= i n) t)
-      ((let ((v (i32-vec-ref ids i))) (or (fx< v 0) (fx>= v k))) nil)
-      (t (ids-in-range? ids (fx+ i 1) n k))))
+      (t (let ((v (i32-vec-ref ids i)))
+           (and (fx>= (fxor v (fx- k v)) 0) (ids-in-range? ids (fx+ i 1) n k))))))
 
   ;; Validates (ids, na, nb) layout and distinct-token cap header without scanning ids.
   (def- valid-dims? ((ids i32-vec) (na i64) (nb i64)) -> bool
@@ -868,7 +1086,7 @@
   ;; Validates (ids, na, nb) layout and distinct-token cap before allocating or indexing.
   (def- valid-marks-args? ((ids i32-vec) (na i64) (nb i64)) -> bool
     (and (valid-dims? ids na nb)
-         (let ((n (fx+ na nb))) (ids-in-range? ids 0 n (i32-vec-ref ids n)))))
+         (let ((n (fx+ na nb))) (ids-in-range? ids 0 n (fx- (i32-vec-ref ids n) 1)))))
 
   ;; Shifts runs of a against b, then runs of b against a, inside region rg (no-op on invalid/unbalanced bounds).
   (def shift-all ((ids i32-vec) (na i64) (rg DBox) (mk !u8-vec)) -> !u8-vec
@@ -905,17 +1123,13 @@
           (split-kept-a (i32-vec-make n 0) (i32-vec-make n 0) (u8-vec-make (fx+ n 5) 0)
                         ids cnt na 0 0 (make-mmcfg maxd maxw nb))))))
 
-  ;; True when a[x] equals b[y].
-  (def- tok-eq ((ids i32-vec) (na i64) (x i64) (y i64)) -> bool
-    (fx= (i32-vec-ref ids x) (i32-vec-ref ids (fx+ na y))))
-
-  ;; End x of the equal prefix of a[x..x1) and b[y..y1).
+  ;; End x of the equal prefix of a[x..x1) and b[y..y1), via the unrolled Myers snake.
   (def- pslide-fwd ((ids i32-vec) (na i64) (x i64) (x1 i64) (y i64) (y1 i64)) -> i64
-    (if (and (fx< x x1) (fx< y y1) (tok-eq ids na x y)) (pslide-fwd ids na (fx+ x 1) x1 (fx+ y 1) y1) x))
+    (slide-fwd ids x (_cu/imin x1 (fx+ x (fx- y1 y))) (fx+ na y)))
 
-  ;; Start x of the equal suffix of a[x0..x) and b[y0..y).
+  ;; Start x of the equal suffix of a[x0..x) and b[y0..y), via the unrolled Myers snake.
   (def- pslide-bwd ((ids i32-vec) (na i64) (x0 i64) (x i64) (y0 i64) (y i64)) -> i64
-    (if (and (fx> x x0) (fx> y y0) (tok-eq ids na (fx- x 1) (fx- y 1))) (pslide-bwd ids na x0 (fx- x 1) y0 (fx- y 1)) x))
+    (slide-bwd ids x (_cu/imax x0 (fx- x (fx- y y0))) (fx+ na y)))
 
   ;; Records unique positions in ids[off+i..off+e) into stamp-tagged tab (4 lanes per token id), or -2 on repeat.
   ;; @opt-hot
@@ -929,50 +1143,56 @@
           (pat-uniq-fill ids off (fx+ i 1) e side st
                          (i32-vec-set (i32-vec-set tab slot st) (fx+ slot 1) i))))))
 
-  ;; Anchor candidates (x, y) in increasing x: tokens unique in a[x..x1) and in b's range at stamp st, as reversed lists.
-  (def- pat-cands ((ids i32-vec) (tab &i32-vec) (st i64) (x i64) (x1 i64) (cx (list i64))
-                   (cy (list i64))) -> (values (list i64) (list i64))
+  ;; Anchor candidates in increasing x into flat xy: xs at [0..k), ys at [cap..cap+k), k at xy[2cap].
+  (def- pat-cands ((xy !i32-vec) (ids i32-vec) (tab &i32-vec) (st i64) (x i64) (x1 i64) (cap i64) (k i64))
+                   -> !i32-vec
     (if (fx>= x x1)
-      (values cx cy)
+      (i32-vec-set xy (fxshl cap 1) k)
       (let* ((id (i32-vec-ref ids x))
              (base (fxshl id 2)))
         (if (and (fx= (i32-vec-ref tab base) st)
                  (fx= (i32-vec-ref tab (fx+ base 1)) x)
                  (fx= (i32-vec-ref tab (fx+ base 2)) st)
                  (fx>= (i32-vec-ref tab (fx+ base 3)) 0))
-          (pat-cands ids tab st (fx+ x 1) x1 (cons x cx) (cons (i32-vec-ref tab (fx+ base 3)) cy))
-          (pat-cands ids tab st (fx+ x 1) x1 cx cy)))))
+          (pat-cands (i32-vec-set (i32-vec-set xy k x) (fx+ cap k) (i32-vec-ref tab (fx+ base 3)))
+                     ids tab st (fx+ x 1) x1 cap (fx+ k 1))
+          (pat-cands xy ids tab st (fx+ x 1) x1 cap k)))))
+
+  ;; First pile in [lo, hi) whose top is at least y.
+  (def- lis-find ((xy i32-vec) (cap i64) (v &i32-vec) (y i64) (lo i64) (hi i64)) -> i64
+    (if (fx< lo hi)
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (i32-vec-ref xy (fx+ cap (i32-vec-ref v mid))) y)
+          (lis-find xy cap v y (fx+ mid 1) hi)
+          (lis-find xy cap v y lo mid)))
+      lo))
 
   ;; Patience sorting over ys[0..k): pile tops at [0, k), predecessors at [k, 2k), pile count at 2k.
+  ;; In-order anchors (the usual case) extend the last pile directly, without a binary search.
   ;; @opt-hot
-  (def- lis-loop ((ys i32-vec) (k i64) (v !i32-vec) (idx i64) (lo i64) (hi i64)) -> !i32-vec
-    (cond
-      ((fx>= idx k) v)
-      ((fx< lo hi)
-       (let ((mid (fxshr (fx+ lo hi) 1)))
-         (if (fx< (i32-vec-ref ys (i32-vec-ref v mid)) (i32-vec-ref ys idx))
-           (lis-loop ys k v idx (fx+ mid 1) hi)
-           (lis-loop ys k v idx lo mid))))
-      (t
-       (let* ((ln (i32-vec-ref v (fx* 2 k)))
-              (pr (if (fx> lo 0) (i32-vec-ref v (fx- lo 1)) -1))
-              ((v1 !i32-vec) (i32-vec-set v (fx+ k idx) pr))
-              ((v2 !i32-vec) (i32-vec-set v1 lo idx))
-              (nl (if (fx= lo ln) (fx+ ln 1) ln)))
-         (lis-loop ys k (i32-vec-set v2 (fx* 2 k) nl) (fx+ idx 1) 0 nl)))))
+  (def- lis-loop ((xy i32-vec) (cap i64) (k i64) (v !i32-vec) (idx i64) (ln i64)) -> !i32-vec
+    (if (fx>= idx k)
+      (i32-vec-set v (fxshl k 1) ln)
+      (let* ((y (i32-vec-ref xy (fx+ cap idx)))
+             (lo (if (or (fx= ln 0) (fx< (i32-vec-ref xy (fx+ cap (i32-vec-ref v (fx- ln 1)))) y))
+                   ln
+                   (lis-find xy cap v y 0 ln)))
+             (pr (if (fx> lo 0) (i32-vec-ref v (fx- lo 1)) -1)))
+        (lis-loop xy cap k (i32-vec-set (i32-vec-set v (fx+ k idx) pr) lo idx)
+                  (fx+ idx 1) (if (fx= lo ln) (fx+ ln 1) ln)))))
 
   ;; Candidate indices of the longest increasing run in order.
   (def- lis-chain ((v i32-vec) (k i64) (c i64) (acc (list i64))) -> (list i64)
     (if (fx< c 0) acc (lis-chain v k (i32-vec-ref v (fx+ k c)) (cons c acc))))
 
   ;; Pushes gaps between consecutive anchors onto todo, skipping empty gaps.
-  (def- pat-gaps ((xs i32-vec) (ys i32-vec) (chain (list i64)) (px i64) (py i64) (x1 i64) (y1 i64)
+  (def- pat-gaps ((xy i32-vec) (cap i64) (chain (list i64)) (px i64) (py i64) (x1 i64) (y1 i64)
                   (todo (list DBox))) -> (list DBox)
     (if (null chain)
       (if (and (fx= px x1) (fx= py y1)) todo (cons (make-dbox px x1 py y1) todo))
-      (let ((ax (i32-vec-ref xs (car chain)))
-            (ay (i32-vec-ref ys (car chain))))
-        (pat-gaps xs ys (cdr chain) (fx+ ax 1) (fx+ ay 1) x1 y1
+      (let ((ax (i32-vec-ref xy (car chain)))
+            (ay (i32-vec-ref xy (fx+ cap (car chain)))))
+        (pat-gaps xy cap (cdr chain) (fx+ ax 1) (fx+ ay 1) x1 y1
                   (if (and (fx= px ax) (fx= py ay)) todo (cons (make-dbox px ax py ay) todo))))))
 
   ;; Patience phase: trims each range and splits at the LIS of unique common tokens using reusable stamp-tagged tab.
@@ -995,18 +1215,18 @@
          (if (or (fx= x0 x1) (fx= y0 y1))
            (pat-run ids na (cdr todo) (if (and (fx= x0 x1) (fx= y0 y1)) out (cons (make-dbox x0 x1 y0 y1) out)) w2 maxw tab st)
            (let* (((t1 !i32-vec) (pat-uniq-fill ids 0 x0 x1 0 st tab))
-                  ((t2 !i32-vec) (pat-uniq-fill ids na y0 y1 2 st t1)))
-             (bind ((cx (list i64)) (cy (list i64)))
-                   (pat-cands ids t2 st x0 x1 nil nil)
-               (if (null cx)
-                 (pat-run ids na (cdr todo) (cons (make-dbox x0 x1 y0 y1) out) w2 maxw t2 (fx+ st 1))
-                 (let* ((xs (i32-vec-from-list (reverse cx)))
-                        (ys (i32-vec-from-list (reverse cy)))
-                        (k (len xs))
-                        (v (lis-loop ys k (i32-vec-make (fx+ (fx* 2 k) 1) 0) 0 0 0))
-                        (top (i32-vec-ref v (fx- (i32-vec-ref v (fx* 2 k)) 1))))
-                   (pat-run ids na (pat-gaps xs ys (lis-chain v k top nil) x0 y0 x1 y1 (cdr todo)) out
-                            (fx+ w2 (fx* 2 k)) maxw t2 (fx+ st 1)))))))))))
+                  ((t2 !i32-vec) (pat-uniq-fill ids na y0 y1 2 st t1))
+                  ;; Unique common tokens cannot outnumber either side, so the
+                  ;; smaller side bounds the anchor buffer.
+                  (cap (_cu/imin (fx- x1 x0) (fx- y1 y0)))
+                  (xy (pat-cands (i32-vec-make (fx+ (fxshl cap 1) 1) 0) ids t2 st x0 x1 cap 0))
+                  (k (i32-vec-ref xy (fxshl cap 1))))
+             (if (fx= k 0)
+               (pat-run ids na (cdr todo) (cons (make-dbox x0 x1 y0 y1) out) w2 maxw t2 (fx+ st 1))
+               (let* ((v (lis-loop xy cap k (i32-vec-make (fx+ (fxshl k 1) 1) 0) 0 0))
+                      (top (i32-vec-ref v (fx- (i32-vec-ref v (fxshl k 1)) 1))))
+                 (pat-run ids na (pat-gaps xy cap (lis-chain v k top nil) x0 y0 x1 y1 (cdr todo)) out
+                          (fx+ w2 (fxshl k 1)) maxw t2 (fx+ st 1))))))))))
 
   ;; Marks the ids occurring in ids[off+i..off+e) with stamp st on side parity side of seen.
   (def- pat-stamp ((ids i32-vec) (off i64) (side i64) (st i64) (i i64) (e i64) (seen !i32-vec)) -> !i32-vec
@@ -1066,15 +1286,11 @@
   ;; GNU diff compatibility (used by diff-lines-gnu-with and merge3)
   ;; ---------------------------------------------------------------------------
 
-  ;; Number of equal leading lines of a and b.
-  (def- common-prefix ((ids i32-vec) (na i64) (nb i64) (k i64)) -> i64
-    (if (and (fx< k na) (fx< k nb) (fx= (i32-vec-ref ids k) (i32-vec-ref ids (fx+ na k)))) (common-prefix ids na nb (fx+ k 1)) k))
-
   ;; Number of equal trailing lines of a and b whose bytes fit in cap.
   (def- common-suffix ((a (vec str)) (ids i32-vec) (na i64) (nb i64) (k i64) (used i64) (cap i64)) -> i64
-    (if (and (fx< k na) (fx< k nb) (fx= (i32-vec-ref ids (fx- (fx- na 1) k)) (i32-vec-ref ids (fx+ na (fx- (fx- nb 1) k))))
-             (fx<= (fx+ used (len (vec-ref a (fx- (fx- na 1) k)))) cap))
-      (common-suffix a ids na nb (fx+ k 1) (fx+ used (len (vec-ref a (fx- (fx- na 1) k)))) cap)
+    (if (and (fx< k na) (fx< k nb) (fx= (i32-vec-ref ids (fx- (fx- na 1) k)) (i32-vec-ref ids (fx+ na (fx- (fx- nb 1) k)))))
+      (let ((u (fx+ used (len (vec-ref a (fx- (fx- na 1) k))))))
+        (if (fx<= u cap) (common-suffix a ids na nb (fx+ k 1) u cap) k))
       k))
 
   ;; True unless the last line of v lacks its newline.
@@ -1090,7 +1306,7 @@
           (hc (_cu/imax 0 h)))
       (if (or (fx> na 16777215) (fx> nb (fx- 16777215 na)) (fx< (i32-vec-len ids) (fx+ na nb)))
         (make-dbox 0 na 0 nb)
-        (let* ((pe (_cu/imax 0 (fx- (common-prefix ids na nb 0) hc)))
+        (let* ((pe (_cu/imax 0 (fx- (slide-fwd ids 0 (_cu/imin na nb) na) hc)))
                (cap (fx- (_cu/imin (bytes-range a 0 na 0) (bytes-range b 0 nb 0)) (bytes-range a 0 pe 0)))
                (s (if (eq (ends-nl a) (ends-nl b)) (common-suffix a ids na nb 0 0 cap) 0))
                (ss (_cu/imax 0 (fx- s hc))))
@@ -1100,88 +1316,107 @@
   (def- many-loop ((tem i64) (m i64)) -> i64
     (if (fx> tem 0) (many-loop (fxshr tem 2) (fx* m 2)) m))
 
-  ;; Initial discard codes of ids[i..e): 1 unmatched, 2 frequent (> mny), 0 normal.
-  (def- dcl-init ((ids i32-vec) (cnt i32-vec) (side i64) (i i64) (e i64) (mny i64) (acc (list i64))) -> (list i64)
-    (if (fx>= i e)
-      (reverse acc)
-      (let ((nm (i32-vec-ref cnt (fx+ (fx* 2 (i32-vec-ref ids i)) side))))
-        (dcl-init ids cnt side (fx+ i 1) e mny (cons (cond ((fx= nm 0) 1) ((fx> nm mny) 2) (t 0)) acc)))))
+  ;; Initial discard codes of ids[i0..i0+L) into zeroed ds[0..L): 1 unmatched, 2 frequent (> mny), 0 normal.
+  ;; @opt-hot
+  (def- dcl-init ((ds !u8-vec) (ids i32-vec) (cnt i32-vec) (side i64) (i i64) (k i64) (l i64) (mny i64)) -> !u8-vec
+    (if (fx>= k l)
+      ds
+      (let ((nm (i32-vec-ref cnt (fx+ (fxshl (i32-vec-ref ids i) 1) side))))
+        (dcl-init (cond ((fx= nm 0) (u8-vec-set ds k 1)) ((fx> nm mny) (u8-vec-set ds k 2)) (t ds))
+                  ids cnt side (fx+ i 1) (fx+ k 1) l mny))))
 
-  ;; Pushes elements of src onto dst in reverse.
-  (def- rev-onto ((src (list i64)) (dst (list i64))) -> (list i64)
-    (if (null src) dst (rev-onto (cdr src) (cons (car src) dst))))
+  ;; End of the maximal nonzero run at i (bounded by l).
+  (def- dcl-run-end ((ds &u8-vec) (i i64) (l i64)) -> i64
+    (if (and (fx< i l) (not (fx= (u8-vec-ref ds i) 0))) (dcl-run-end ds (fx+ i 1) l) i))
 
-  ;; Pushes k copies of v onto acc.
-  (def- push-n ((v i64) (k i64) (acc (list i64))) -> (list i64)
-    (if (fx<= k 0) acc (push-n v (fx- k 1) (cons v acc))))
+  ;; End of the maximal run of 2s at i (bounded by l).
+  (def- dcl-two-end ((ds &u8-vec) (i i64) (l i64)) -> i64
+    (if (and (fx< i l) (fx= (u8-vec-ref ds i) 2)) (dcl-two-end ds (fx+ i 1) l) i))
 
-  ;; Strips leading 2s from xs, returning (count . remainder).
-  (def- strip-lead2 ((xs (list i64)) (k i64)) -> (pair i64 (list i64))
-    (if (and (pairp xs) (fx= (car xs) 2)) (strip-lead2 (cdr xs) (fx+ k 1)) (cons k xs)))
+  ;; Core end c with trailing 2s of a run ending at c stripped (the run starts with 1, so c stays past it).
+  (def- dcl-trim2 ((ds &u8-vec) (c i64)) -> i64
+    (if (fx= (u8-vec-ref ds (fx- c 1)) 2) (dcl-trim2 ds (fx- c 1)) c))
 
-  ;; Number of elements of xs equal to v.
-  (def- count-eq ((xs (list i64)) (v i64) (k i64)) -> i64
-    (if (null xs) k (count-eq (cdr xs) v (if (fx= (car xs) v) (fx+ k 1) k))))
-
-  ;; Maximal run of nonzero codes at the head of xs (returned reversed) paired with what follows it.
-  (def- take-run ((xs (list i64)) (acc (list i64))) -> (pair (list i64) (list i64))
-    (if (and (pairp xs) (not (fx= (car xs) 0))) (take-run (cdr xs) (cons (car xs) acc)) (cons acc xs)))
-
-  ;; Clears every maximal subrun of at least mn provisional codes.
-  (def- cancel-subruns ((xs (list i64)) (mn i64) (k i64) (acc (list i64))) -> (list i64)
-    (if (and (pairp xs) (fx= (car xs) 2))
-      (cancel-subruns (cdr xs) mn (fx+ k 1) acc)
-      (let ((acc2 (push-n (if (fx>= k mn) 0 2) k acc)))
-        (if (null xs) (reverse acc2) (cancel-subruns (cdr xs) mn 0 (cons (car xs) acc2))))))
-
-  ;; GNU's front scan over a discard run.
-  (def- front-scan ((xs (list i64)) (j i64) (consec i64) (acc (list i64))) -> (list i64)
-    (if (null xs)
-      (reverse acc)
-      (let ((x (car xs)))
-        (if (and (fx>= j 8) (fx= x 1))
-          (rev-onto acc xs)
-          (let ((nc (if (fx= x 1) (fx+ consec 1) 0))
-                (nx (if (fx= x 2) 0 x)))
-            (if (fx= nc 3) (rev-onto acc (cons nx (cdr xs))) (front-scan (cdr xs) (fx+ j 1) nc (cons nx acc))))))))
-
-  ;; Settles one firm-bracketed discard run.
-  (def- dcl-run ((core (list i64))) -> (list i64)
-    (let ((n (length core))
-          (prov (count-eq core 2 0)))
-      (if (fx> (fx* prov 4) n)
-        (cancel-subruns core 1 0 nil)
-        (let ((c2 (front-scan (cancel-subruns core (fx+ (many-loop (fxshr (fxshr n 2) 2) 1) 1) 0 nil) 0 0 nil)))
-          (reverse (front-scan (reverse c2) 0 0 nil))))))
-
-  ;; GNU discard_confusing_lines over one side's codes.
-  (def- dcl-side ((xs (list i64)) (acc (list i64))) -> (list i64)
+  ;; Number of 2s in ds[i..c) plus acc, 16 bytes at a time where possible.
+  (def- dcl-count2 ((ds &u8-vec) (i i64) (c i64) (acc i64)) -> i64
     (cond
-      ((null xs) (reverse acc))
-      ((fx= (car xs) 1)
-       (let* ((tr (take-run xs nil))
-              (sl (strip-lead2 (car tr) 0)))
-         (dcl-side (cdr tr) (push-n 0 (car sl) (rev-onto (dcl-run (reverse (cdr sl))) acc)))))
-      (t (dcl-side (cdr xs) (cons 0 acc)))))
+      ((fx<= (fx+ i 16) c) (dcl-count2 ds (fx+ i 16) c (fx+ acc (i64-popcnt (u8-vec-eq16-mask ds i 2)))))
+      ((fx>= i c) acc)
+      (t (dcl-count2 ds (fx+ i 1) c (if (fx= (u8-vec-ref ds i) 2) (fx+ acc 1) acc)))))
 
-  ;; Original positions of kept lines from ds.
-  (def- kept-idx ((ds (list i64)) (i i64) (acc (list i64))) -> (list i64)
-    (if (null ds) (reverse acc) (kept-idx (cdr ds) (fx+ i 1) (if (fx= (car ds) 0) (cons i acc) acc))))
+  ;; Clears every maximal subrun of at least mn provisional codes in ds[i..c), in place.
+  (def- cancel-subruns ((ds !u8-vec) (i i64) (c i64) (mn i64)) -> !u8-vec
+    (cond
+      ((fx>= i c) ds)
+      ((fx= (u8-vec-ref ds i) 2)
+       (let ((e (dcl-two-end ds (fx+ i 1) c)))
+         (cancel-subruns (if (fx>= (fx- e i) mn) (u8-vec-fill ds i (fx- e i) 0) ds) e c mn)))
+      (t (cancel-subruns ds (fx+ i 1) c mn))))
 
-  ;; Marks mk[base + k] for every discarded code in ds.
-  (def- mark-codes ((ds (list i64)) (base i64) (mk !u8-vec)) -> !u8-vec
-    (if (null ds) mk (mark-codes (cdr ds) (fx+ base 1) (if (fx= (car ds) 0) mk (u8-vec-set mk base 1)))))
+  ;; GNU's front scan from pos towards end (exclusive) by step: clears 2s until the third consecutive 1
+  ;; (inclusive) or a 1 at distance 8 or more (exclusive); the rest stays untouched.
+  (def- front-scan ((ds !u8-vec) (pos i64) (end i64) (step i64) (j i64) (consec i64)) -> !u8-vec
+    (if (fx= pos end)
+      ds
+      (let ((x (u8-vec-ref ds pos)))
+        (if (and (fx>= j 8) (fx= x 1))
+          ds
+          (let ((nc (if (fx= x 1) (fx+ consec 1) 0)))
+            (if (fx= nc 3)
+              ds
+              (front-scan (if (fx= x 2) (u8-vec-set ds pos 0) ds) (fx+ pos step) end step (fx+ j 1) nc)))))))
 
-  ;; Gathers ids[off + xi[i]] into out[dst + i].
-  (def- ids-at-off ((ids i32-vec) (off i64) (xi i32-vec) (i i64) (dst i64) (out !i32-vec)) -> !i32-vec
-    (if (fx>= i (len xi))
-      out
-      (ids-at-off ids off xi (fx+ i 1) dst
-                  (i32-vec-set out (fx+ dst i) (i32-vec-ref ids (fx+ off (i32-vec-ref xi i)))))))
+  ;; Settles one firm-bracketed discard run ds[i..c) exactly as GNU does, in place.
+  (def- dcl-run ((ds !u8-vec) (i i64) (c i64)) -> !u8-vec
+    (let ((n (fx- c i)))
+      (if (fx> (fx* (dcl-count2 ds i c 0) 4) n)
+        (cancel-subruns ds i c 1)
+        (let* (((d1 !u8-vec) (cancel-subruns ds i c (fx+ (many-loop (fxshr n 4) 1) 1)))
+               ((d2 !u8-vec) (front-scan d1 i c 1 0 0)))
+          (front-scan d2 (fx- c 1) (fx- i 1) -1 0 0)))))
+
+  ;; GNU discard_confusing_lines over ds[i..l) in place: 2s outside a 1-started run clear, runs settle via dcl-run.
+  ;; @opt-hot
+  (def- dcl-side ((ds !u8-vec) (i i64) (l i64)) -> !u8-vec
+    (cond
+      ((fx>= i l) ds)
+      ((and (fx<= (fx+ i 16) l) (fx= (u8-vec-eq16-mask ds i 0) 65535)) (dcl-side ds (fx+ i 16) l))
+      ((fx= (u8-vec-ref ds i) 1)
+       (let* ((r (dcl-run-end ds (fx+ i 1) l))
+              (c (dcl-trim2 ds r))
+              ((d1 !u8-vec) (dcl-run ds i c)))
+         (dcl-side (if (fx< c r) (u8-vec-fill d1 c (fx- r c) 0) d1) r l)))
+      (t (dcl-side (if (fx= (u8-vec-ref ds i) 0) ds (u8-vec-set ds i 0)) (fx+ i 1) l))))
+
+  ;; Marks mk[mb + k] for every discarded (nonzero) code in ds[k..l), skipping 16 clear bytes at a time.
+  (def- mark-codes ((mk !u8-vec) (ds u8-vec) (mb i64) (k i64) (l i64)) -> !u8-vec
+    (cond
+      ((fx>= k l) mk)
+      ((and (fx<= (fx+ k 16) l) (fx= (u8-vec-eq16-mask ds k 0) 65535)) (mark-codes mk ds mb (fx+ k 16) l))
+      (t (mark-codes (if (fx= (u8-vec-ref ds k) 0) mk (u8-vec-set mk (fx+ mb k) 1)) ds mb (fx+ k 1) l))))
+
+  ;; Gathers ids[ioff + k] for kept codes ds[k..l) into out[dst..] in order.
+  ;; @opt-hot
+  (def- dcl-xyv ((out !i32-vec) (ds u8-vec) (ids i32-vec) (ioff i64) (k i64) (l i64) (dst i64)) -> !i32-vec
+    (cond
+      ((fx>= k l) out)
+      ((fx= (u8-vec-ref ds k) 0)
+       (dcl-xyv (i32-vec-set out dst (i32-vec-ref ids (fx+ ioff k))) ds ids ioff (fx+ k 1) l (fx+ dst 1)))
+      (t (dcl-xyv out ds ids ioff (fx+ k 1) l dst))))
+
+  ;; Gathers original positions base + k for kept codes ds[k..l) into out[dst..] in order.
+  ;; @opt-hot
+  (def- dcl-xyi ((out !i32-vec) (ds u8-vec) (base i64) (k i64) (l i64) (dst i64)) -> !i32-vec
+    (cond
+      ((fx>= k l) out)
+      ((fx= (u8-vec-ref ds k) 0)
+       (dcl-xyi (i32-vec-set out dst (fx+ base k)) ds base (fx+ k 1) l (fx+ dst 1)))
+      (t (dcl-xyi out ds base (fx+ k 1) l dst))))
 
   ;; Computes settled GNU discard codes for ids[i..e) using opposite-side counts in cnt.
-  (def- dcl-for ((ids i32-vec) (cnt i32-vec) (side i64) (i i64) (e i64)) -> (list i64)
-    (dcl-side (dcl-init ids cnt side i e (many-loop (fxshr (fx/ (fx- e i) 64) 2) 5) nil) nil))
+  (def- dcl-for ((ids i32-vec) (cnt i32-vec) (side i64) (i i64) (e i64)) -> u8-vec
+    (let ((l (fx- e i)))
+      (dcl-side (dcl-init (u8-vec-make l 0) ids cnt side i 0 l (many-loop (fxshr (fx/ l 64) 2) 5)) 0 l)))
 
   ;; GNU diff marks inside region rg (fails closed on invalid ids or forged DBox).
   (def gnu-marks ((maxd i64) (maxw i64) (ids i32-vec) (na i64) (nb i64) (rg DBox)) -> !u8-vec
@@ -1199,11 +1434,13 @@
                                 ids p0 e0 0 k))
                (da (dcl-for ids cnt 1 p0 e0))
                (db (dcl-for ids cnt 0 (fx+ na p1) (fx+ na e1)))
-               (xi (i32-vec-from-list (kept-idx da p0 nil)))
-               (yi (i32-vec-from-list (kept-idx db p1 nil)))
-               (cn (len xi))
-               (cm (len yi))
-               ((mk !u8-vec) (mark-codes db (fx+ (fx+ na 3) p1) (mark-codes da (fx+ 1 p0) (u8-vec-make (fx+ n 5) 0))))
-               (xyv (ids-at-off ids na yi 0 cn (ids-at-off ids 0 xi 0 0 (i32-vec-make (fx+ cn cm) 0))))
-               (xyi (copy-i32 yi 0 cm cn (copy-i32 xi 0 cn 0 (i32-vec-make (fx+ cn cm) 0)))))
+               (la (fx- e0 p0))
+               (lb (fx- e1 p1))
+               (cn (count-zeros da 0 la 0))
+               (cm (count-zeros db 0 lb 0))
+               ((mk !u8-vec) (mark-codes (mark-codes (u8-vec-make (fx+ n 5) 0) da (fx+ 1 p0) 0 la)
+                                         db (fx+ (fx+ na 3) p1) 0 lb))
+               (xyv (dcl-xyv (dcl-xyv (i32-vec-make (fx+ cn cm) 0) da ids p0 0 la 0)
+                             db ids (fx+ na p1) 0 lb cn))
+               (xyi (dcl-xyi (dcl-xyi (i32-vec-make (fx+ cn cm) 0) da p0 0 la 0) db p1 0 lb cn)))
           (run-mm-box xyv xyi (i32-vec-make 0 0) cn cn cm (fx+ na 3) maxd maxw 0 cn 0 cm mk 0))))))
