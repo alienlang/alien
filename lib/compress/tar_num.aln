@@ -56,15 +56,13 @@
              (res/Err "archive: tar trailing garbage in octal field")))
           (t (res/Err "archive: tar invalid octal digit"))))))
 
-  ;; Collapse seven low three-bit digits, in wire order, into one 21-bit value.
+  ;; Collapse seven low three-bit digits, in wire order, into one 21-bit value via 2-step SWAR multiply.
   (def octal-word7 ((w i64)) -> i64
     (let* ((x (fxand w 1978051601041159))
-           (a (fxor (fxand x 7) (fxand (fxshr x 5) 56)))
-           (b (fxor (fxand (fxshr x 16) 7) (fxand (fxshr x 21) 56)))
-           (c (fxor (fxand (fxshr x 32) 7) (fxand (fxshr x 37) 56))))
-      (fxor (fxor (fxshl (fxor (fxshl (fxand a 7) 3) (fxshr a 3)) 15)
-                  (fxshl (fxor (fxshl (fxand b 7) 3) (fxshr b 3)) 9))
-            (fxor (fxshl (fxor (fxshl (fxand c 7) 3) (fxshr c 3)) 3) (fxshr x 48)))))
+           (u (u64-or x 0))
+           (a (u64-and (u64-shr (u64+ u (u64-shl u 11)) 8) 270587068479))
+           (hi (u64-and (u64-shr (u64* a 17592190238721) 29) 2097144)))
+      (fxor (if (fixnump hi) hi 0) (fxshr x 48))))
 
   ;; Accept a 7-digit or 11-digit SWAR octal prefix directly when every lane is ASCII '0'..'7'.
   (def- tar-octal-start ((s str) (i i64) (end i64)) -> (res/Result i64 str)
@@ -76,9 +74,9 @@
             ((fx<= (fx+ i7 4) end)
              (let ((w4 (bytes-u32-at s i7)))
                (if (fx= (fxand w4 4177066232) 808464432)
-                 (let* ((d4 (fxor (fxshl (fxand w4 7) 9)
-                                  (fxor (fxshl (fxand (fxshr w4 8) 7) 6)
-                                        (fxor (fxshl (fxand (fxshr w4 16) 7) 3) (fxand (fxshr w4 24) 7)))))
+                 (let* ((x4 (fxand w4 117901063))
+                        (p4 (fxand (fxshr (fx+ x4 (fxshl x4 11)) 8) 4128831))
+                        (d4 (fxor (fxshl (fxand p4 63) 6) (fxshr p4 16)))
                         (v11 (fxor (fxshl v7 12) d4))
                         (i11 (fx+ i7 4)))
                    (if (and (fx= (fx+ i11 1) end) (let ((b (byte s i11))) (or (fx= b 0) (fx= b 32))))
@@ -143,8 +141,9 @@
       (let ((b (byte s i)))
         (if (and (fx>= b 48) (fx<= b 57))
           (let ((d (fx- b 48)))
-            (if (or (fx> acc 115292150460684697)
-                    (and (fx= acc 115292150460684697) (fx> d 5)))
+            (if (and (fx>= digits 17)
+                     (or (fx> acc 115292150460684697)
+                         (and (fx= acc 115292150460684697) (fx> d 5))))
               (res/Err "archive: decimal integer overflow")
               (parse-dec-nonneg s (fx+ i 1) end (fx+ (fx* acc 10) d) (fx+ digits 1))))
           (res/Err "archive: invalid decimal digit")))))

@@ -9,6 +9,7 @@
   (import compress_output :as out)
   (import compress.lzma_model :as m)
   (import compress.lzma_chunks :as c)
+  (import compress.lzma_range :as rc)
 
   ;; Allocates a freshly initialized LZMA probability model (all probabilities = 1024, state = 0, reps = 0).
   ;; Pads standard props (8006) to 8192 so (fxand idx 8191) proves 0-BCE on every literal prob access.
@@ -18,38 +19,6 @@
            ((v !i32-vec) (i32-vec-make n 1024))
            ((v !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set v 4 0) 5 0) 6 0)))
       (i32-vec-set (i32-vec-set (i32-vec-set v 7 0) 8 0) 12 0)))
-
-  ;; An empty stream can only contain a new match with the all-ones end distance.
-  ;; Stages: match/rep (0..1), length (2..11), slot (12..17), direct (18..43), align (44..47).
-  (def- end-phase ((phase i64) (bit i64)) -> i64
-    (cond ((fx= phase 0) (if (fx= bit 1) 1 -1))
-          ((fx= phase 1) (if (fx= bit 0) 2 -1))
-          ((fx= phase 2) (if (fx= bit 0) 9 3))
-          ((fx= phase 3) (if (fx= bit 0) 9 4))
-          ((or (fx< phase 12) (fx= bit 1)) (fx+ phase 1))
-          (t -1)))
-
-  ;; The first symbol never visits the same probability twice. Use the initial probability
-  ;; directly and validate the complete range flush without allocating a model or dictionary.
-  (def- empty-end ((s str) (p i64) (end i64) (range i64) (code i64) (phase i64)) -> bool
-    (if (fx= phase 48) (and (fx= p end) (fx= code 0))
-      (let* ((direct? (and (fx>= phase 18) (fx< phase 44)))
-             (split (if direct? (fxshr range 1) (fxshl (fxshr range 11) 10)))
-             (bit (if (fx< code split) 0 1)) (next (end-phase phase bit))
-             (r (if (or direct? (fx= bit 0)) split (fx- range split)))
-             (c (if (fx= bit 0) code (fx- code split))))
-        (and (fx>= next 0) (fx< c r)
-             (if (fx< r 16777216)
-               (and (fx< p end) (empty-end s (fx+ p 1) end (fxshl r 8) (fxor (fxshl c 8) (byte s p)) next))
-               (empty-end s p end r c next))))))
-
-  ;; Accepts a fully flushed known-empty LZMA-Alone payload, with or without any valid end marker.
-  (def- empty-alone? ((s str) (start i64)) -> bool
-    (let ((p (fx+ start 5)) (end (len s)))
-      (and (fx>= start 0) (fx<= p end) (fx= (byte s start) 0)
-           (let ((code (bytes-u32be-at s (fx+ start 1))))
-             (if (fx= p end) (fx= code 0)
-               (and (fx< code 4294967295) (empty-end s p end 4294967295 code 0)))))))
 
   ;; Source and boundaries of a validated range payload, plus the decoded output contract.
   ;; When flat is t, ring IS the full output buffer of exact length n (rpos == olen; zero strbuf/flush copies!).
@@ -1028,7 +997,7 @@
                           ((res/None) (res/Err "lzma: invalid properties"))
                           ((res/Some prop)
                            (if (fx= n 0)
-                             (if (empty-alone? s 13) (res/Ok "") (res/Err "lzma: invalid empty payload"))
+                             (if (rc/empty-alone? s 13) (res/Ok "") (res/Err "lzma: invalid empty payload"))
                              (let ((code0 (bytes-u32be-at s 14)))
                                (if (fx= code0 4294967295)
                                  (res/Err "lzma: invalid or truncated range payload")
