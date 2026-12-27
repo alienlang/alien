@@ -355,17 +355,22 @@
       ((fx= idx 0) (if (null acc) (cdr xs) (remove-nth-member (cdr xs) -1 acc)))
       (t (remove-nth-member (cdr xs) (fx- idx 1) (cons (car xs) acc)))))
 
+  ;; Select up to k pseudo-random distinct members from a pool of plen, returning (cons picked next-rng).
+  ;; Carrying the length keeps a fanout that covers the whole membership from re-walking the pool each pick.
+  (def- pick-k-go ((pool (list SwimMember)) (plen i64) (k i64) (rng i64)
+                    (acc (list SwimMember))) -> (pair (list SwimMember) i64)
+    (if (or (fx<= k 0) (fx= plen 0))
+      (cons acc rng)
+      (let* ((r1 (next-rng rng))
+             (idx (fxmod (fx/ r1 65536) plen))
+             (chosen (nth-member pool idx))
+             (rest (remove-nth-member pool idx nil)))
+        (pick-k-go rest (fx- plen 1) (fx- k 1) r1 (cons chosen acc)))))
+
   ;; Select up to k pseudo-random distinct members from pool, returning (cons picked next-rng).
   (def- pick-k-members ((pool (list SwimMember)) (k i64) (rng i64)
                         (acc (list SwimMember))) -> (pair (list SwimMember) i64)
-    (let ((plen (len pool)))
-      (if (or (fx<= k 0) (fx= plen 0))
-        (cons acc rng)
-        (let* ((r1 (next-rng rng))
-               (idx (fxmod (fx/ r1 65536) plen))
-               (chosen (nth-member pool idx))
-               (rest (remove-nth-member pool idx nil)))
-          (pick-k-members rest (fx- k 1) r1 (cons chosen acc))))))
+    (pick-k-go pool (len pool) k rng acc))
 
   ;; Send a SwimMsg to each member in xs.
   (def- send-to-members ((xs (list SwimMember)) (msg SwimMsg)) -> bool !actors
@@ -490,45 +495,52 @@
                                       (swimconfig-gossip-fanout (swimstate-cfg st2)))))
           (with-rng st2 rng2)))))
 
-  ;; Remove DEAD records (other than self) that have been dead for at least retention-ns.
+  ;; Remove DEAD records (other than self) that have been dead for at least retention-ns, collecting the
+  ;; tombstones that remain as (id . since-ns) pairs so the cap below needs no second walk of the table.
   (def- drop-expired-dead ((ks (list str)) (m (map str SwimMember)) (my-id str)
-                           (now i64) (retention-ns i64)) -> (map str SwimMember)
+                           (now i64) (retention-ns i64) (dead (list (pair str i64))))
+      -> (pair (map str SwimMember) (list (pair str i64)))
     (if (null ks)
+      (cons m dead)
+      (let* ((k (car ks)) (mb (get m k)))
+        (cond
+          ((not (eq (swimmember-status mb) 'dead))
+           (drop-expired-dead (cdr ks) m my-id now retention-ns dead))
+          ((and (not (equal k my-id)) (fx>= (fx- now (swimmember-since-ns mb)) retention-ns))
+           (drop-expired-dead (cdr ks) (del m k) my-id now retention-ns dead))
+          (t
+           (drop-expired-dead (cdr ks) m my-id now retention-ns
+             (cons (cons k (swimmember-since-ns mb)) dead)))))))
+
+  ;; Find the tombstone with the oldest since-ns, keeping the earlier one on a tie.
+  (def- oldest-dead ((dead (list (pair str i64))) (best (pair str i64))) -> (pair str i64)
+    (cond
+      ((null dead) best)
+      ((fx< (cdr (car dead)) (cdr best)) (oldest-dead (cdr dead) (car dead)))
+      (t (oldest-dead (cdr dead) best))))
+
+  ;; Drop one tombstone by id from the collected list.
+  (def- drop-tombstone ((dead (list (pair str i64))) (id str) (acc (list (pair str i64))))
+      -> (list (pair str i64))
+    (cond
+      ((null dead) (reverse acc))
+      ((equal (car (car dead)) id) (drop-tombstone (cdr dead) id acc))
+      (t (drop-tombstone (cdr dead) id (cons (car dead) acc)))))
+
+  ;; Retire the oldest tombstones until at most swim-dead-cap remain. Only the tombstone list is walked
+  ;; again per retirement, never the whole membership table, and the common case under the cap ends here.
+  (def- cap-dead ((m (map str SwimMember)) (dead (list (pair str i64))) (cnt i64)) -> (map str SwimMember)
+    (if (fx<= cnt (swim-dead-cap))
       m
-      (let* ((k (car ks))
-             (mb (get m k)))
-        (drop-expired-dead (cdr ks)
-          (if (and (not (equal k my-id))
-                   (eq (swimmember-status mb) 'dead)
-                   (fx>= (fx- now (swimmember-since-ns mb)) retention-ns))
-            (del m k)
-            m)
-          my-id now retention-ns))))
-
-  ;; Find the DEAD record with the oldest since-ns over ks, returning (count . oldest-id).
-  (def- oldest-dead-loop ((ks (list str)) (m (map str SwimMember)) (cnt i64)
-                          (best-id str) (best-ns i64)) -> (pair i64 str)
-    (if (null ks)
-      (cons cnt best-id)
-      (let ((mb (get m (car ks))))
-        (if (eq (swimmember-status mb) 'dead)
-          (if (or (fx= cnt 0) (fx< (swimmember-since-ns mb) best-ns))
-            (oldest-dead-loop (cdr ks) m (fx+ cnt 1) (car ks) (swimmember-since-ns mb))
-            (oldest-dead-loop (cdr ks) m (fx+ cnt 1) best-id best-ns))
-          (oldest-dead-loop (cdr ks) m cnt best-id best-ns)))))
-
-  ;; Retire the oldest DEAD records until at most swim-dead-cap tombstones remain.
-  (def- cap-dead ((m (map str SwimMember))) -> (map str SwimMember)
-    (let ((r (oldest-dead-loop (map-keys m) m 0 "" 0)))
-      (if (fx<= (car r) (swim-dead-cap))
-        m
-        (cap-dead (del m (cdr r))))))
+      (let ((victim (car (oldest-dead (cdr dead) (car dead)))))
+        (cap-dead (del m victim) (drop-tombstone dead victim nil) (fx- cnt 1)))))
 
   ;; Retire expired DEAD records and enforce the tombstone cap so gossip snapshots stay bounded.
   (def- retire-dead ((st SwimState) (now i64)) -> SwimState
     (let* ((m (swimstate-members st))
-           (m2 (cap-dead (drop-expired-dead (map-keys m) m (swimstate-id st) now
-                                            (swim-dead-retention-ns (swimstate-cfg st))))))
+           (r (drop-expired-dead (map-keys m) m (swimstate-id st) now
+                (swim-dead-retention-ns (swimstate-cfg st)) nil))
+           (m2 (cap-dead (car r) (reverse (cdr r)) (len (cdr r)))))
       (if (fx= (len m2) (len m)) st (with-members st m2))))
 
   ;; Keep only relays whose deadline has not passed.

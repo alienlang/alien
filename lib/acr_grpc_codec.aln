@@ -45,12 +45,12 @@
               (q (fx/ diff 1000000)))
          (if (fx= (fxmod diff 1000000) 0) q (fx+ q 1))))))
 
-  ;; Encode v as 4 big-endian bytes.
+  ;; Encode v as 4 big-endian bytes in one allocation, byte-swapping the low word.
   (def u32-be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 24) 255))
-         (bytes-byte (fxand (fxshr v 16) 255))
-         (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand v 255))))
+    (bytes-u32
+      (fxor (fxand (fxshr v 24) 255)
+        (fxor (fxshl (fxand (fxshr v 16) 255) 8)
+          (fxor (fxshl (fxand (fxshr v 8) 255) 16) (fxshl (fxand v 255) 24))))))
 
   ;; Encode v as 2 big-endian bytes.
   (def u16-be ((v i64)) -> str
@@ -61,80 +61,135 @@
   (def rd-u16 ((s str) (off i64)) -> i64
     (if (or (fx< off 0) (fx> off (fx- (len s) 2)))
       0
-      (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1)))))
+      (bytes-u16be-at s off)))
 
   ;; Read a big-endian 32-bit integer at off (returns 0 if out of range).
   (def rd-u32 ((s str) (off i64)) -> i64
     (if (or (fx< off 0) (fx> off (fx- (len s) 4)))
       0
-      (fxor (fxshl (byte s off) 24)
-            (fxor (fxshl (byte s (fx+ off 1)) 16)
-                  (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3)))))))
+      (bytes-u32be-at s off)))
 
-  ;; True when s begins with prefix.
+  ;; True when s begins with prefix, compared in place without slicing.
   (def starts-with ((s str) (prefix str)) -> bool
-    (and (fx>= (len s) (len prefix)) (equal (sub s 0 (len prefix)) prefix)))
+    (and (fx>= (len s) (len prefix)) (string-eq-at s 0 prefix)))
 
-  ;; True when s ends with suffix.
+  ;; True when s ends with suffix, compared in place without slicing.
   (def ends-with ((s str) (suffix str)) -> bool
     (let ((n (len s)) (k (len suffix)))
-      (and (fx>= n k) (equal (sub s (fx- n k) n) suffix))))
+      (and (fx>= n k) (string-eq-at s (fx- n k) suffix))))
 
-  ;; Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding), plus a leading
-  ;; or trailing space, which RFC 9113 Section 8.2.1 forbids at the edges of a field value.
-  (def- pct-enc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((c (byte s i)))
-        (pct-enc-loop s (fx+ i 1) n
-          (cons (if (or (fx< c 32) (fx> c 126) (fx= c 37) (and (fx= c 32) (or (fx= i 0) (fx= i (fx- n 1)))))
-                  (cat "%" (_cu/hex-char (fxshr c 4)) (_cu/hex-char (fxand c 15)))
-                  (sub s i (fx+ i 1)))
-                acc)))))
+  ;; True when every lane of a 7-byte word is visible ASCII (32..126). With the high bits clear, neither
+  ;; subtracting 0x20 after setting them nor adding 1 can carry between lanes, so the tests stay exact.
+  (def- visible-word-p ((w i64)) -> bool
+    (let ((high 36170086419038336))
+      (and (fx= (fxand w high) 0)
+           (fx= (fxand (fx- (fxor w high) 9042521604759584) high) high)
+           (fx= (fxand (fx+ w 282578800148737) high) 0))))
 
-  ;; Percent-encode a status message for the grpc-message header.
+  ;; End of the percent-plain run starting at i, bounded by lim (the caller passes n - 1, because a trailing
+  ;; space needs an escape). A leading space ends the run at once, and a scalar step decides any mixed word.
+  (def- pct-plain-end ((s str) (i i64) (lim i64)) -> i64
+    (cond
+      ((fx>= i lim) i)
+      ((and (fx= i 0) (fx= (byte s 0) 32)) 0)
+      ((and (fx<= (fx+ i 7) lim)
+            (let* ((w (bytes-u56-at s i)) (x (fxxor w 10455415605503269)))
+              (and (visible-word-p w)
+                   (fx= (fxand (fxand (fx- x 282578800148737) (fxxor x -1)) 36170086419038336) 0))))
+       (pct-plain-end s (fx+ i 7) lim))
+      ((let ((c (byte s i))) (and (fx>= c 32) (fx<= c 126) (not (fx= c 37))))
+       (pct-plain-end s (fx+ i 1) lim))
+      (t i)))
+
+  ;; Append one %XX escape for byte c to sb.
+  (def- pct-escape! ((sb !strbuf) (c i64)) -> !strbuf
+    (strbuf-push-byte!
+      (strbuf-push-u16! sb (fxor 37 (fxshl (byte "0123456789ABCDEF" (fxshr c 4)) 8)))
+      (byte "0123456789ABCDEF" (fxand c 15))))
+
+  ;; True when the last byte needs no escape: printable, not '%', and not a trailing space.
+  (def- pct-last-plain-p ((c i64)) -> bool
+    (and (fx>= c 33) (fx<= c 126) (not (fx= c 37))))
+
+  ;; Copy plain runs of s[i..n) into sb and escape the rest, in one buffer with no per-byte chunks.
+  (def- pct-enc-sb ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i (fx- n 1))
+      (let ((c (byte s (fx- n 1))))
+        (strbuf-to-str (if (pct-last-plain-p c) (strbuf-push-byte! sb c) (pct-escape! sb c))))
+      (let ((j (pct-plain-end s i (fx- n 1))))
+        (if (fx> j i)
+          (pct-enc-sb s j n (strbuf-push-slice! sb s i j))
+          (pct-enc-sb s (fx+ i 1) n (pct-escape! sb (byte s i)))))))
+
+  ;; Percent-encode a status message for the grpc-message header: bytes outside printable ASCII and '%',
+  ;; plus a leading or trailing space (RFC 9113 Section 8.2.1). A clean message comes back as itself.
   (def grpc-pct-encode ((s str)) -> str
-    (pct-enc-loop s 0 (len s) nil))
+    (let ((n (len s)))
+      (if (fx= n 0)
+        s
+        (let ((j (pct-plain-end s 0 (fx- n 1))))
+          (if (and (fx= j (fx- n 1)) (pct-last-plain-p (byte s j)))
+            s
+            (let (((sb !strbuf) (strbuf-new (if (fx< n 65536) (fx+ n 32) 65536))))
+              (pct-enc-sb s j n (if (fx> j 0) (strbuf-push-slice! sb s 0 j) sb))))))))
 
-  ;; Decode %XX escapes; malformed escapes are kept verbatim as the gRPC spec requires.
-  (def- pct-dec-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((c (byte s i)))
-        (if (and (fx= c 37) (fx< (fx+ i 2) n)
-                 (fx>= (_cu/hex-val (byte s (fx+ i 1))) 0) (fx>= (_cu/hex-val (byte s (fx+ i 2))) 0))
-          (pct-dec-loop s (fx+ i 3) n
-            (cons (bytes-byte (fxor (fxshl (_cu/hex-val (byte s (fx+ i 1))) 4) (_cu/hex-val (byte s (fx+ i 2))))) acc))
-          (pct-dec-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))))
+  ;; Decode %XX escapes from i into sb, copying the text between escapes as slices. A malformed escape
+  ;; keeps its '%' verbatim and the scan resumes after it, exactly as the gRPC spec requires.
+  (def- pct-dec-sb ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i n) (strbuf-to-str sb))
+      ((fx= (byte s i) 37)
+       (let ((h1 (if (fx< (fx+ i 2) n) (_cu/hex-val (byte s (fx+ i 1))) -1))
+             (h2 (if (fx< (fx+ i 2) n) (_cu/hex-val (byte s (fx+ i 2))) -1)))
+         (if (and (fx>= h1 0) (fx>= h2 0))
+           (pct-dec-sb s (fx+ i 3) n (strbuf-push-byte! sb (fxor (fxshl h1 4) h2)))
+           (pct-dec-sb s (fx+ i 1) n (strbuf-push-byte! sb 37)))))
+      (t
+       (let* ((j (bytes-find-byte s i 37)) (e (if (fx< j 0) n j)))
+         (pct-dec-sb s e n (strbuf-push-slice! sb s i e))))))
 
-  ;; Decode a percent-encoded grpc-message value.
+  ;; Decode a percent-encoded grpc-message value; text with no '%' at all comes back as itself.
   (def grpc-pct-decode ((s str)) -> str
-    (pct-dec-loop s 0 (len s) nil))
+    (let* ((n (len s)) (j (bytes-find-byte s 0 37)))
+      (if (fx< j 0)
+        s
+        (let (((sb !strbuf) (strbuf-new (if (fx< n 65536) n 65536))))
+          (pct-dec-sb s j n (if (fx> j 0) (strbuf-push-slice! sb s 0 j) sb))))))
 
-  ;; The standard Base64 alphabet.
-  (def- b64-alpha () -> str
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+  ;; One Base64 output byte for a 6-bit value, read from the standard alphabet in place.
+  (def- b64-byte ((v i64)) -> i64
+    (byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" v))
 
-  ;; One Base64 output character for a 6-bit value.
-  (def- b64-char ((v i64)) -> str
-    (sub (b64-alpha) v (fx+ v 1)))
+  ;; Pack four Base64 output bytes into one little-endian word for a single buffer write.
+  (def- b64-word ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (fxor a (fxor (fxshl b 8) (fxor (fxshl c 16) (fxshl d 24)))))
 
-  ;; Padded Base64 encoding, three input bytes per step.
-  (def- b64-enc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let* ((r (fx- n i))
-             (b0 (byte s i))
-             (b1 (if (fx> r 1) (byte s (fx+ i 1)) 0))
-             (b2 (if (fx> r 2) (byte s (fx+ i 2)) 0))
-             (chunk (cat (b64-char (fxshr b0 2)) (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))
-                         (if (fx> r 1) (b64-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))) "=")
-                         (if (fx> r 2) (b64-char (fxand b2 63)) "="))))
-        (b64-enc-loop s (fx+ i 3) n (cons chunk acc)))))
+  ;; Padded Base64 encoding into sb, three input bytes and one 32-bit write per step.
+  (def- b64-enc-sb ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (let ((r (fx- n i)))
+      (cond
+        ((fx>= r 3)
+         (let ((b0 (byte s i)) (b1 (byte s (fx+ i 1))) (b2 (byte s (fx+ i 2))))
+           (b64-enc-sb s (fx+ i 3) n
+             (strbuf-push-u32! sb
+               (b64-word (b64-byte (fxshr b0 2))
+                         (b64-byte (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))
+                         (b64-byte (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6)))
+                         (b64-byte (fxand b2 63)))))))
+        ((fx= r 0) (strbuf-to-str sb))
+        (t
+         (let* ((b0 (byte s i)) (b1 (if (fx> r 1) (byte s (fx+ i 1)) 0)))
+           (strbuf-to-str
+             (strbuf-push-u32! sb
+               (b64-word (b64-byte (fxshr b0 2))
+                         (b64-byte (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))
+                         (if (fx> r 1) (b64-byte (fxshl (fxand b1 15) 2)) 61)
+                         61))))))))
 
-  ;; Base64-encode binary metadata ("-bin" header values).
+  ;; Base64-encode binary metadata ("-bin" header values) into one right-sized buffer.
   (def grpc-base64-encode ((s str)) -> str
-    (b64-enc-loop s 0 (len s) nil))
+    (let* ((n (len s)) (cap (fx* 4 (fx/ (fx+ n 2) 3))))
+      (if (fx= n 0) s (b64-enc-sb s 0 n (strbuf-new (if (fx< cap 65536) cap 65536))))))
 
   ;; Value of a standard RFC 4648 Base64 character, or -1.
   (def- b64-val ((c i64)) -> i64
@@ -146,21 +201,34 @@
       ((fx= c 47) 63)
       (t -1)))
 
-  ;; Decode Base64 sextets from i, accumulating bits; nil on any invalid character.
-  (def- b64-dec-loop ((s str) (i i64) (n i64) (bits i64) (nbits i64) (acc (list str))) -> (? str)
-    (if (fx>= i n)
-      (if (or (fx>= nbits 6) (not (fx= (fxand bits (fx- (fxshl 1 nbits) 1)) 0)))
-        nil
-        (bytes-concat (reverse acc)))
-      (let ((v (b64-val (byte s i))))
-        (if (fx< v 0)
-          nil
-          (let ((b (fxand (fxor (fxshl bits 6) v) 4095))
-                (nb (fx+ nbits 6)))
-            (if (fx>= nb 8)
-              (b64-dec-loop s (fx+ i 1) n b (fx- nb 8)
-                (cons (bytes-byte (fxand (fxshr b (fx- nb 8)) 255)) acc))
-              (b64-dec-loop s (fx+ i 1) n b nb acc)))))))
+  ;; Decode four sextets at a time into sb, then the 2- or 3-sextet tail. Nil on any invalid character,
+  ;; and the tail must leave its unused low bits zero, so non-canonical encodings stay rejected.
+  (def- b64-dec-sb ((s str) (i i64) (n i64) (sb !strbuf)) -> (? str)
+    (let ((r (fx- n i)))
+      (cond
+        ((fx>= r 4)
+         (let ((v0 (b64-val (byte s i))) (v1 (b64-val (byte s (fx+ i 1))))
+               (v2 (b64-val (byte s (fx+ i 2)))) (v3 (b64-val (byte s (fx+ i 3)))))
+           (if (or (fx< v0 0) (fx< v1 0) (fx< v2 0) (fx< v3 0))
+             nil
+             (let ((x (fxor (fxshl v0 18) (fxor (fxshl v1 12) (fxor (fxshl v2 6) v3)))))
+               (b64-dec-sb s (fx+ i 4) n
+                 (strbuf-push-byte!
+                   (strbuf-push-u16! sb (fxor (fxshr x 16) (fxshl (fxand (fxshr x 8) 255) 8)))
+                   (fxand x 255)))))))
+        ((fx= r 0) (strbuf-to-str sb))
+        ((fx= r 2)
+         (let ((v0 (b64-val (byte s i))) (v1 (b64-val (byte s (fx+ i 1)))))
+           (if (or (fx< v0 0) (fx< v1 0) (not (fx= (fxand v1 15) 0)))
+             nil
+             (strbuf-to-str (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4)))))))
+        ((fx= r 3)
+         (let ((v0 (b64-val (byte s i))) (v1 (b64-val (byte s (fx+ i 1)))) (v2 (b64-val (byte s (fx+ i 2)))))
+           (if (or (fx< v0 0) (fx< v1 0) (fx< v2 0) (not (fx= (fxand v2 3) 0)))
+             nil
+             (let ((x (fxor (fxshl v0 10) (fxor (fxshl v1 4) (fxshr v2 2)))))
+               (strbuf-to-str (strbuf-push-u16! sb (fxor (fxshr x 8) (fxshl (fxand x 255) 8))))))))
+        (t nil))))
 
   ;; Strip trailing '=' padding (at most two) before decoding.
   (def- b64-unpadded-len ((s str) (n i64) (k i64)) -> i64
@@ -173,9 +241,10 @@
     (let* ((n (b64-unpadded-len s (len s) 0))
            (r (fxmod n 4))
            (pad (fx- (len s) n)))
-      (if (or (fx= r 1) (and (fx> pad 0) (or (fx< r 2) (not (fx= pad (fx- 4 r))))))
-        nil
-        (b64-dec-loop s 0 n 0 0 nil))))
+      (cond
+        ((or (fx= r 1) (and (fx> pad 0) (or (fx< r 2) (not (fx= pad (fx- 4 r)))))) nil)
+        ((fx= n 0) "")
+        (t (b64-dec-sb s 0 n (strbuf-new (if (fx< n 65536) n 65536)))))))
 
   ;; Inner loop parsing validated decimal digits s[i..n) into a 61-bit fixnum; -1 on non-digit or overflow.
   (def- parse-digits-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -251,11 +320,13 @@
   (def- md-name-ok ((s str)) -> bool
     (and (fx> (len s) 0) (md-name-loop s 0 (len s))))
 
-  ;; Check every byte of an ASCII metadata value from i (printable ASCII and space only).
+  ;; Check every byte of an ASCII metadata value from i (printable ASCII and space only), seven bytes
+  ;; at a time while the word is visible and one exact byte at a time when it is not.
   (def- md-value-loop ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((and (fx>= (byte s i) 32) (fx<= (byte s i) 126)) (md-value-loop s (fx+ i 1) n))
+      ((and (fx<= (fx+ i 7) n) (visible-word-p (bytes-u56-at s i))) (md-value-loop s (fx+ i 7) n))
+      ((let ((c (byte s i))) (and (fx>= c 32) (fx<= c 126))) (md-value-loop s (fx+ i 1) n))
       (t nil)))
 
   ;; True for a printable-ASCII metadata value.
@@ -339,10 +410,14 @@
   (def pairs-to-map ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
     (if (null ps) acc (pairs-to-map (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
 
-  ;; True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params").
+  ;; True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params"). The
+  ;; lowercase spellings peers actually send match in place, and only the rest pays for a downcase copy.
   (def grpc-content-type-p ((ct str)) -> bool
-    (let ((c (string-downcase ct)))
-      (or (equal c "application/grpc") (starts-with c "application/grpc+") (starts-with c "application/grpc;"))))
+    (or (equal ct "application/grpc") (starts-with ct "application/grpc+")
+        (starts-with ct "application/grpc;")
+        (let ((c (string-downcase ct)))
+          (or (equal c "application/grpc") (starts-with c "application/grpc+")
+              (starts-with c "application/grpc;")))))
 
   ;; ---------------------------------------------------------------------------
   ;; HTTP/2 Header Validation & Bounded HPACK Decoding
@@ -381,9 +456,11 @@
         (equal k "transfer-encoding") (equal k "upgrade")))
 
   ;; True when a header value holds only RFC 9110 field-content bytes (HTAB, SP, VCHAR, obs-text; no CTL/DEL).
+  ;; A visible 7-byte word passes at once, and HTAB, obs-text, or a control byte takes the exact byte test.
   (def- hv-ok-loop ((v str) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
+      ((and (fx<= (fx+ i 7) n) (visible-word-p (bytes-u56-at v i))) (hv-ok-loop v (fx+ i 7) n))
       ((let ((c (byte v i))) (or (and (fx< c 32) (not (fx= c 9))) (fx= c 127))) nil)
       (t (hv-ok-loop v (fx+ i 1) n))))
 
@@ -440,10 +517,10 @@
 
   ;; True for a valid RFC 9113 Section 8.3.1 :path (visible non-space ASCII; starts with '/' or '*' for OPTIONS).
   (def- pseudo-path-ok ((method str) (scheme str) (path str)) -> bool
-    (let ((n (len path))
-          (sl (string-downcase scheme)))
+    (let ((n (len path)))
       (and (fx> n 0) (_cu/path-ok-loop path 0 n)
-           (or (not (or (equal sl "http") (equal sl "https")))
+           (or (not (or (equal scheme "http") (equal scheme "https")
+                        (let ((sl (string-downcase scheme))) (or (equal sl "http") (equal sl "https")))))
                (fx= (byte path 0) 47)
                (and (equal method "OPTIONS") (equal path "*"))))))
 
@@ -523,7 +600,8 @@
              ((and (has ps ":authority") (not (pseudo-authority-ok (get ps ":authority"))))
               (gsreqhdrs-with-err r "invalid :authority pseudo-header"))
              ((and (has ps ":authority") (has hs "host")
-                   (not (equal (string-downcase (get ps ":authority")) (string-downcase (get hs "host")))))
+                   (not (or (equal (get ps ":authority") (get hs "host"))
+                            (equal (string-downcase (get ps ":authority")) (string-downcase (get hs "host"))))))
               (gsreqhdrs-with-err r "conflicting :authority and host"))
              (t r)))))))
 
