@@ -478,6 +478,73 @@
     (fx= (len (wire/encode-ws-frame 1 t t "ab" "hi")) 8))
   t)
 
+;; Return t if byte i of s exists and lies in lo..hi.
+(def- in-range ((s str) (i i64) (lo i64) (hi i64)) -> bool
+  (and (fx< i (len s)) (fx>= (byte s i) lo) (fx<= (byte s i) hi)))
+
+;; Byte-at-a-time UTF-8 reference written from RFC 3629 section 4, one grammar rule per row.
+(def- ref-utf8 ((s str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len s)) t)
+    ((in-range s i 0 127) (ref-utf8 s (fx+ i 1)))
+    ((and (in-range s i 194 223) (in-range s (fx+ i 1) 128 191)) (ref-utf8 s (fx+ i 2)))
+    ((and (in-range s (fx+ i 2) 128 191)
+          (or (and (in-range s i 224 224) (in-range s (fx+ i 1) 160 191))
+              (and (or (in-range s i 225 236) (in-range s i 238 239)) (in-range s (fx+ i 1) 128 191))
+              (and (in-range s i 237 237) (in-range s (fx+ i 1) 128 159))))
+     (ref-utf8 s (fx+ i 3)))
+    ((and (in-range s (fx+ i 2) 128 191) (in-range s (fx+ i 3) 128 191)
+          (or (and (in-range s i 240 240) (in-range s (fx+ i 1) 144 191))
+              (and (in-range s i 241 243) (in-range s (fx+ i 1) 128 191))
+              (and (in-range s i 244 244) (in-range s (fx+ i 1) 128 143))))
+     (ref-utf8 s (fx+ i 4)))
+    (t nil)))
+
+;; Bytes on either side of every range limit in the UTF-8 grammar.
+(def- utf8-limits () -> (list i64)
+  (list 0 127 128 143 144 159 160 191 192 193 194 223 224 225 236 237 238 239 240 241 243 244 245 255))
+
+;; Compare the validator with the reference on pre + m + post for every m made of k more limit bytes.
+(def- utf8-agrees ((pre str) (m str) (post str) (k i64) (bs (list i64))) -> bool
+  (cond
+    ((fx= k 0) (let ((s (cat pre m post))) (eq (wire/ws-valid-utf8-p s) (ref-utf8 s 0))))
+    ((null bs) t)
+    ((utf8-agrees pre (cat m (bytes-byte (car bs))) post (fx- k 1) (utf8-limits)) (utf8-agrees pre m post k (cdr bs)))
+    (t nil)))
+
+;; Check that a header value holding byte b at offset i is refused exactly when b is a control byte other than HTAB.
+(def- ctl-agrees ((b i64) (i i64)) -> bool
+  (cond
+    ((fx>= b 256) t)
+    ((fx>= i 16) (ctl-agrees (fx+ b 1) 0))
+    (t (let* ((pad "0123456789abcdef")
+              (raw (cat "A: x" (sub pad 0 i) (bytes-byte b) (sub pad i 16) "x"))
+              (bad (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127))))
+         (if (eq bad (null (wire/parse-headers-loop raw 0 (len raw) (map)))) (ctl-agrees b (fx+ i 1)) nil)))))
+
+;; Test 11b: the word-at-a-time wire scanners agree with byte-at-a-time rules at every alignment and tail length.
+(def- test-wire-scanner-limits () -> bool
+  (let ((run70 "0123456789012345678901234567890123456789012345678901234567890123456789"))
+    (check "utf8 limits alone" (utf8-agrees "" "" "" 3 (utf8-limits)))
+    (check "utf8 limits before a tail" (utf8-agrees "" "" "z" 3 (utf8-limits)))
+    (check "utf8 limits at offset 3" (utf8-agrees "abc" "" "wxyz" 3 (utf8-limits)))
+    (check "utf8 limits in 4 bytes" (utf8-agrees "" "" "" 4 (list 0 194 224 237 240 244 245)))
+    (check "utf8 limits after a long ASCII run" (utf8-agrees run70 "" "" 3 (utf8-limits)))
+    (check "utf8 long ASCII" (and (wire/ws-valid-utf8-p run70) (not (wire/ws-valid-utf8-p (cat run70 (bytes-byte 255)))))))
+  (check "header control bytes at every offset" (ctl-agrees 0 0))
+  (check "base64 RFC 4648 vectors"
+    (and (equal (wire/acr-ws-base64-encode "") "") (equal (wire/acr-ws-base64-encode "f") "Zg==")
+         (equal (wire/acr-ws-base64-encode "fo") "Zm8=") (equal (wire/acr-ws-base64-encode "foo") "Zm9v")
+         (equal (wire/acr-ws-base64-encode "foob") "Zm9vYg==") (equal (wire/acr-ws-base64-encode "fooba") "Zm9vYmE=")
+         (equal (wire/acr-ws-base64-encode (cat (bytes-byte 251) (bytes-byte 255) (bytes-byte 191))) "+/+/")))
+  (check "token list matches whole tokens only"
+    (and (wire/header-has-token-ci "keep-alive ,\tUpGrade " "upgrade") (not (wire/header-has-token-ci "upgraded, upgrad" "upgrade"))
+         (not (wire/header-has-token-ci "" "upgrade")) (not (wire/header-has-token-ci "up grade" "upgrade"))))
+  (let ((m (wire/parse-headers-loop "B: 1\r\nA: x\r\nb: 2\r\nB: 3" 0 24 (put (map) "a" "seed"))))
+    (check "repeated headers join onto a seeded map"
+      (and (not (null m)) (fx= (len m) 2) (equal (get m "a") "seed, x") (equal (get m "b") "1, 2, 3"))))
+  t)
+
 ;; Write s to fd in step-byte slices to exercise incremental header gatherers.
 (def- write-stepped ((fd i64) (s str) (pos i64) (step i64)) -> bool !io
   (if (fx>= pos (len s))
@@ -566,5 +633,6 @@
 (test-ws-ping-flood-peer-never-reads)
 (test-ws-handshake-host-and-101-ctl)
 (test-ws-dead-actor-and-wss-poll0)
+(test-wire-scanner-limits)
 (test-ws-linear-hdr-and-frame-cursor)
 (print "PASS t_w8f_ws_hardening")

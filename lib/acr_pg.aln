@@ -79,123 +79,107 @@
   ;; Internal startup state accumulated between authentication and ReadyForQuery.
   (struct PgStartupState ((pid i64) (secret i64) (params (list (pair str str))) (buf str)))
 
-  ;; Mask an integer to unsigned 32-bit range (0 .. 4294967295).
-  (def- u32 ((x i64)) -> i64 (fxand x 4294967295))
+  ;; Little-endian word whose 4 stored bytes are the low 32 bits of v in big-endian order.
+  (def- be32 ((v i64)) -> i64
+    (fxor (fxor (fxand (fxshr v 24) 255) (fxand (fxshr v 8) 65280))
+          (fxor (fxshl (fxand v 65280) 8) (fxshl (fxand v 255) 24))))
 
-  ;; Wrapping unsigned 32-bit addition.
-  (def- u32+ ((a i64) (b i64)) -> i64 (u32 (fx+ a b)))
+  ;; Append the low 16 bits of v as 2 big-endian bytes.
+  (def- push-i16-be ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u16! sb (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))))
 
-  ;; Unsigned 32-bit left rotation by n bits (1 <= n <= 31).
-  (def- u32-rotl ((v i64) (n i64)) -> i64 (u32 (fxor (fxshl v n) (fxshr (u32 v) (fx- 32 n)))))
+  ;; Append the low 32 bits of v as 4 big-endian bytes.
+  (def- push-i32-be ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-u32! sb (be32 v)))
 
-  ;; Encode an integer as 2 big-endian bytes via a single bytes-u32 slice.
-  (def- encode-i16-be ((v i64)) -> str
-    (sub (bytes-u32 (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))) 0 2))
+  ;; Start an exact-sized frame builder holding the 5-byte header (tag byte + 4-byte BE length of 4 + blen).
+  (def- new-msg ((tag i64) (blen i64)) -> !strbuf
+    (push-i32-be (strbuf-push-byte! (strbuf-new (fx+ blen 5)) tag) (fx+ blen 4)))
 
-  ;; Encode an integer as 4 big-endian bytes in one allocation via bytes-u32.
-  (def- encode-i32-be ((v i64)) -> str
-    (bytes-u32 (fxor (fxand (fxshr v 24) 255)
-                 (fxor (fxshl (fxand (fxshr v 16) 255) 8)
-                   (fxor (fxshl (fxand (fxshr v 8) 255) 16) (fxshl (fxand v 255) 24))))))
+  ;; Append s followed by its terminating NUL byte.
+  (def- push-cstr ((sb !strbuf) (s str)) -> !strbuf (strbuf-push-byte! (strbuf-push-str! sb s) 0))
 
-  ;; Encode the 5-byte PostgreSQL message header (tag byte + 4-byte BE length) via bytes-u64.
-  (def- encode-msg-hdr ((tag i64) (mlen i64)) -> str
-    (sub (bytes-u64 (fxor (fxand tag 255)
-                      (fxor (fxshl (fxand (fxshr mlen 24) 255) 8)
-                        (fxor (fxshl (fxand (fxshr mlen 16) 255) 16)
-                          (fxor (fxshl (fxand (fxshr mlen 8) 255) 24) (fxshl (fxand mlen 255) 32))))))
-         0 5))
-
-  ;; Decode an unsigned 16-bit big-endian integer at pos.
-  (def- decode-u16-be ((s str) (pos i64)) -> i64 (fxor (fxshl (byte s pos) 8) (byte s (fx+ pos 1))))
+  ;; Freeze a finished frame builder as an Ok result.
+  (def- ok-msg ((sb !strbuf)) -> (Result str str) (Ok (strbuf-to-str sb)))
 
   ;; Decode a signed 16-bit big-endian integer at pos.
   (def- decode-i16-be ((s str) (pos i64)) -> i64
-    (let ((u (decode-u16-be s pos))) (if (fx>= u 32768) (fx- u 65536) u)))
-
-  ;; Decode an unsigned 32-bit big-endian integer at pos.
-  (def- decode-u32-be ((s str) (pos i64)) -> i64
-    (fxor (fxshl (byte s pos) 24) (fxor (fxshl (byte s (fx+ pos 1)) 16)
-      (fxor (fxshl (byte s (fx+ pos 2)) 8) (byte s (fx+ pos 3))))))
+    (let ((u (bytes-u16be-at s pos))) (if (fx>= u 32768) (fx- u 65536) u)))
 
   ;; Decode a signed 32-bit big-endian integer at pos.
   (def- decode-i32-be ((s str) (pos i64)) -> i64
-    (let ((u (decode-u32-be s pos))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+    (let ((u (bytes-u32be-at s pos))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
 
-  ;; Decode an unsigned 32-bit little-endian integer at pos.
-  (def- decode-u32-le ((s str) (pos i64)) -> i64
-    (fxor (byte s pos) (fxor (fxshl (byte s (fx+ pos 1)) 8)
-      (fxor (fxshl (byte s (fx+ pos 2)) 16) (fxshl (byte s (fx+ pos 3)) 24)))))
+  ;; Build the MD5 step table as one compile-time string, 8 bytes per step i: the sine constant as a little-endian
+  ;; 32-bit word, the left rotation, 4 times the message word index (i, 5i+1, 3i+5 or 7i mod 16 by round), and two zeros.
+  (defmacro md5-step-table (rots &rest ks)
+    (let ((go (lambda (self i xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (let ((q (/ i 16)))
+                    (self self (+ i 1) (cdr xs)
+                      (cons (bytes-u32 (+ (nth (+ (* 4 q) (mod i 4)) rots)
+                                          (* 1024 (mod (+ (* (nth q '(1 5 3 7)) i) (nth q '(0 1 5 0))) 16))))
+                            (cons (bytes-u32 (car xs)) acc))))))))
+      (go go 0 ks nil)))
 
-  ;; Return the 64-entry RFC 1321 MD5 sine constant table.
-  (def- md5-k-table () -> (vec i64)
-    (vec 3614090360 3905402710 606105819 3250441966 4118548399 1200080426 2821735955 4249261313
-         1770035416 2336552879 4294925233 2304563134 1804603682 4254626195 2792965006 1236535329
-         4129170786 3225465664 643717713 3921069994 3593408605 38016083 3634488961 3889429448
-         568446438 3275163606 4107603335 1163531501 2850285829 4243563512 1735328473 2368359562
-         4294588738 2272392833 1839030562 4259657740 2763975236 1272893353 4139469664 3200236656
-         681279174 3936430074 3572445317 76029189 3654602809 3873151461 530742520 3299628645
-         4096336452 1126891415 2878612391 4237533241 1700485571 2399980690 4293915773 2240044497
-         1873313359 4264355552 2734768916 1309151649 4149444226 3174756917 718787259 3951481745))
+  ;; The 64 RFC 1321 steps: sine constants, with each round's four rotations repeating through it.
+  (def- md5-steps () -> str
+    (md5-step-table (7 12 17 22 5 9 14 20 4 11 16 23 6 10 15 21)
+      3614090360 3905402710 606105819 3250441966 4118548399 1200080426 2821735955 4249261313
+      1770035416 2336552879 4294925233 2304563134 1804603682 4254626195 2792965006 1236535329
+      4129170786 3225465664 643717713 3921069994 3593408605 38016083 3634488961 3889429448
+      568446438 3275163606 4107603335 1163531501 2850285829 4243563512 1735328473 2368359562
+      4294588738 2272392833 1839030562 4259657740 2763975236 1272893353 4139469664 3200236656
+      681279174 3936430074 3572445317 76029189 3654602809 3873151461 530742520 3299628645
+      4096336452 1126891415 2878612391 4237533241 1700485571 2399980690 4293915773 2240044497
+      1873313359 4264355552 2734768916 1309151649 4149444226 3174756917 718787259 3951481745))
 
-  ;; Return the 64-entry RFC 1321 MD5 per-round rotation shift counts.
-  (def- md5-s-table () -> (vec i64)
-    (vec 7 12 17 22 7 12 17 22 7 12 17 22 7 12 17 22
-         5 9 14 20 5 9 14 20 5 9 14 20 5 9 14 20
-         4 11 16 23 4 11 16 23 4 11 16 23 4 11 16 23
-         6 10 15 21 6 10 15 21 6 10 15 21 6 10 15 21))
+  ;; Run MD5 steps i..63 on the 64-byte block blk; table entry e holds the step's constant, rotation and word offset.
+  ;; Taking a block of its own instead of an offset keeps every loop value in a register on x86-64.
+  (def- md5-rounds ((blk str) (i i64) (a i64) (b i64) (c i64) (d i64)) -> (values i64 i64 i64 i64)
+    (if (fx= i 64) (values a b c d)
+      (let* ((e (bytes-u56-at (md5-steps) (fxshl i 3)))
+             (s (fx+ (fx+ a e) (bytes-u32-at blk (fxshr e 40))))
+             (x (fxand (fx+ s (cond
+                                ((fx< i 16) (fxxor d (fxand b (fxxor c d))))
+                                ((fx< i 32) (fxxor c (fxand d (fxxor b c))))
+                                ((fx< i 48) (fxxor b (fxxor c d)))
+                                (t (fxxor c (fxor b (fxxor d 4294967295))))))
+                       4294967295))
+             (r (fxand (fxshr e 32) 31)))
+        (md5-rounds blk (fx+ i 1) d
+          (fxand (fx+ b (fxor (fxshl x r) (fxshr x (fx- 32 r)))) 4294967295) b c))))
 
-  ;; Produce a string of count zero bytes.
-  (def- zero-bytes ((count i64) (acc (list str))) -> str
-    (if (fx<= count 0) (bytes-concat acc) (zero-bytes (fx- count 1) (cons (bytes-byte 0) acc))))
+  ;; Fold every whole 64-byte block of blk from off onto the running state, starting at (a b c d).
+  (def- md5-blocks ((blk str) (off i64) (a i64) (b i64) (c i64) (d i64)) -> (values i64 i64 i64 i64)
+    (if (fx> off (fx- (len blk) 64)) (values a b c d)
+      (bind ((ra i64) (rb i64) (rc i64) (rd i64)) (md5-rounds (sub blk off (fx+ off 64)) 0 a b c d)
+        (md5-blocks blk (fx+ off 64) (fxand (fx+ a ra) 4294967295) (fxand (fx+ b rb) 4294967295)
+          (fxand (fx+ c rc) 4294967295) (fxand (fx+ d rd) 4294967295)))))
 
-  ;; Pad input bytes per RFC 1321 (0x80 + zeros to 56 mod 64 + 64-bit LE bit length).
-  (def- md5-pad ((msg str)) -> str
-    (let* ((n (len msg)) (rem (fxmod (fx+ n 1) 64))
-           (pad-zeros (if (fx<= rem 56) (fx- 56 rem) (fx- 120 rem))))
-      (bytes-concat (list msg (bytes-byte 128) (zero-bytes pad-zeros nil)
-                          (bytes-u32 (u32 (fxshl n 3))) (bytes-u32 (u32 (fxshr n 29)))))))
+  ;; Append n zero bytes.
+  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
 
-  ;; Execute the 64 MD5 compression rounds on one 64-byte block at block-off.
-  (def- md5-rounds ((blk str) (off i64) (ktab (vec i64)) (stab (vec i64))
-                    (i i64) (a i64) (b i64) (c i64) (d i64)) -> (tuple i64 i64 i64 i64)
-    (if (fx= i 64) (vec a b c d)
-      (let* ((f (cond
-                  ((fx< i 16) (u32 (fxor (fxand b c) (fxand (fxxor b 4294967295) d))))
-                  ((fx< i 32) (u32 (fxor (fxand d b) (fxand (fxxor d 4294967295) c))))
-                  ((fx< i 48) (u32 (fxxor b (fxxor c d))))
-                  (t (u32 (fxxor c (fxor b (fxxor d 4294967295)))))))
-             (g (cond ((fx< i 16) i) ((fx< i 32) (fxmod (fx+ (fx* 5 i) 1) 16))
-                      ((fx< i 48) (fxmod (fx+ (fx* 3 i) 5) 16)) (t (fxmod (fx* 7 i) 16))))
-             (tmp (u32+ a (u32+ f (u32+ (vec-ref ktab i) (decode-u32-le blk (fx+ off (fx* g 4)))))))
-             (nb (u32+ b (u32-rotl tmp (vec-ref stab i)))))
-        (md5-rounds blk off ktab stab (fx+ i 1) d nb b c))))
+  ;; Final RFC 1321 blocks of msg: its last n mod 64 bytes, 0x80, zeros to 56 mod 64, and the 64-bit LE bit length.
+  (def- md5-tail ((msg str) (n i64)) -> str
+    (let* ((r (fxand n 63))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-slice! (strbuf-new 128) msg (fx- n r) n) 128)))
+      (strbuf-to-str (strbuf-push-u64! (push-zeros sb (fxand (fx- 55 r) 63)) (fxshl n 3)))))
 
-  ;; Process all 64-byte blocks of the padded message sequentially.
-  (def- md5-blocks ((padded str) (n i64) (off i64) (ktab (vec i64)) (stab (vec i64))
-                    (a i64) (b i64) (c i64) (d i64)) -> (tuple i64 i64 i64 i64)
-    (if (fx>= off n) (vec a b c d)
-      (let ((r (md5-rounds padded off ktab stab 0 a b c d)))
-        (md5-blocks padded n (fx+ off 64) ktab stab
-          (u32+ a (at r 0)) (u32+ b (at r 1)) (u32+ c (at r 2)) (u32+ d (at r 3))))))
+  ;; Append the low 4 bytes of w as lowercase hex, least significant byte first (n nibble pairs remain).
+  (def- push-hex-u32 ((sb !strbuf) (w i64) (n i64)) -> !strbuf
+    (if (fx= n 0) sb
+      (let ((h "0123456789abcdef"))
+        (push-hex-u32
+          (strbuf-push-u16! sb (fxor (byte h (fxand (fxshr w 4) 15)) (fxshl (byte h (fxand w 15)) 8)))
+          (fxshr w 8) (fx- n 1)))))
 
-  ;; Convert a 4-bit nibble (0..15) to its lowercase ASCII hex character.
-  (def- hex-nibble ((v i64)) -> str (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
-
-  ;; Convert a byte string to lowercase hexadecimal.
-  (def- bytes-to-hex-loop ((s str) (n i64) (i i64) (acc (list str))) -> str
-    (if (fx= i n) (bytes-concat (reverse acc))
-      (let ((b (byte s i)))
-        (bytes-to-hex-loop s n (fx+ i 1) (cons (hex-nibble (fxand b 15)) (cons (hex-nibble (fxshr b 4)) acc))))))
-
-  ;; Compute the lowercase 32-character RFC 1321 MD5 hex digest of msg.
+  ;; Compute the lowercase 32-character RFC 1321 MD5 hex digest of msg (one 64-byte block at a time).
   (def pg-md5-hex ((msg str)) -> str
-    (let* ((padded (md5-pad msg))
-           (st (md5-blocks padded (len padded) 0 (md5-k-table) (md5-s-table)
-                 1732584193 4023233417 2562383102 271733878))
-           (raw (bytes-concat (list (bytes-u32 (at st 0)) (bytes-u32 (at st 1))
-                                    (bytes-u32 (at st 2)) (bytes-u32 (at st 3))))))
-      (bytes-to-hex-loop raw 16 0 nil)))
+    (bind ((a0 i64) (b0 i64) (c0 i64) (d0 i64)) (md5-blocks msg 0 1732584193 4023233417 2562383102 271733878)
+      (bind ((a i64) (b i64) (c i64) (d i64)) (md5-blocks (md5-tail msg (len msg)) 0 a0 b0 c0 d0)
+        (strbuf-to-str
+          (push-hex-u32 (push-hex-u32 (push-hex-u32 (push-hex-u32 (strbuf-new 32) a 4) b 4) c 4) d 4)))))
 
   ;; Compute the PostgreSQL MD5 authentication password string: "md5" + md5(md5(pw + user) + salt).
   (def pg-md5-password ((user str) (password str) (salt str)) -> str
@@ -232,11 +216,11 @@
            (if (or (fx> klen limit) (fx> vlen limit)) (fx+ limit 1)
              (startup-params-size (cdr ps) (fx+ (fx+ (fx+ acc klen) vlen) 2) limit))))))
 
-  ;; Encode a list of (key . val) startup parameter pairs as NUL-terminated C-strings.
-  (def- encode-startup-params ((ps (list (pair str str))) (acc (list str))) -> str
-    (if (null ps) (bytes-concat (reverse acc))
+  ;; Append (key . val) startup parameter pairs as NUL-terminated C-strings.
+  (def- push-startup-params ((ps (list (pair str str))) (sb !strbuf)) -> !strbuf
+    (if (null ps) sb
       (let ((kv (car ps)))
-        (encode-startup-params (cdr ps) (cons (bytes-byte 0) (cons (cdr kv) (cons (bytes-byte 0) (cons (car kv) acc))))))))
+        (push-startup-params (cdr ps) (push-cstr (push-cstr sb (car kv)) (cdr kv))))))
 
   ;; Encode a PostgreSQL v3.0 StartupMessage frame (int32 len + int32 version + params + NUL).
   (def pg-encode-startup ((user str) (database str) (params (list (pair str str)))) -> (Result str str)
@@ -249,14 +233,8 @@
         (t (let* ((base (cons (cons "user" user) (if has-db (cons (cons "database" database) params) params)))
                   (total (startup-params-size base 9 10000)))
              (if (fx> total 10000) (Err "limit: Postgres StartupMessage exceeds 10000 bytes")
-               (Ok (bytes-concat (list (encode-i32-be total) (encode-i32-be 196608)
-                                       (encode-startup-params base nil) (bytes-byte 0))))))))))
-
-  ;; Encode a typed PostgreSQL message: tag(1) + int32(4 + len(body)) + body.
-  (def- encode-tagged-msg ((tag i64) (body str)) -> (Result str str)
-    (let ((blen (len body)))
-      (if (fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB")
-        (Ok (cat (encode-msg-hdr tag (fx+ 4 blen)) body)))))
+               (ok-msg (strbuf-push-byte!
+                         (push-startup-params base (push-i32-be (push-i32-be (strbuf-new total) total) 196608)) 0))))))))
 
   ;; Encode a tagged message whose body is one NUL-terminated C-string in a single copy.
   (def- encode-cstr-msg ((tag i64) (s str) (what str)) -> (Result str str)
@@ -264,7 +242,7 @@
       (cond
         ((has-nul s) (Err (cat "protocol: NUL byte in Postgres " what)))
         ((fx> slen 16777211) (Err "limit: Postgres message body exceeds 16 MiB"))
-        (t (Ok (cat (encode-msg-hdr tag (fx+ 5 slen)) s (bytes-byte 0)))))))
+        (t (ok-msg (push-cstr (new-msg tag (fx+ slen 1)) s))))))
 
   ;; Encode a PostgreSQL PasswordMessage ('p') with NUL-terminated secret.
   (def pg-encode-password ((secret str)) -> (Result str str) (encode-cstr-msg 112 secret "password"))
@@ -273,21 +251,21 @@
   (def pg-encode-query ((sql str)) -> (Result str str) (encode-cstr-msg 81 sql "simple-query SQL"))
 
   ;; Encode a PostgreSQL Terminate ('X') message.
-  (def pg-encode-terminate () -> str (encode-msg-hdr 88 4))
+  (def pg-encode-terminate () -> str (strbuf-to-str (new-msg 88 0)))
 
   ;; Encode a frontend CopyFail ('f') message refusing a server CopyIn/CopyBoth request.
   (def pg-encode-copy-fail ((reason str)) -> (Result str str) (encode-cstr-msg 102 reason "CopyFail reason"))
 
   ;; Encode a backend AuthenticationOk ('R', code=0) message.
-  (def pg-encode-auth-ok () -> str (cat (encode-msg-hdr 82 8) (bytes-u32 0)))
+  (def pg-encode-auth-ok () -> str (strbuf-to-str (strbuf-push-u32! (new-msg 82 4) 0)))
 
   ;; Encode a backend AuthenticationCleartextPassword ('R', code=3) message.
-  (def pg-encode-auth-cleartext () -> str (cat (encode-msg-hdr 82 8) (encode-i32-be 3)))
+  (def pg-encode-auth-cleartext () -> str (strbuf-to-str (push-i32-be (new-msg 82 4) 3)))
 
   ;; Encode a backend AuthenticationMD5Password ('R', code=5) message; salt must be exactly 4 bytes.
   (def pg-encode-auth-md5 ((salt str)) -> (Result str str)
     (if (not (fx= (len salt) 4)) (Err "protocol: AuthenticationMD5Password salt must be 4 bytes")
-      (Ok (cat (encode-msg-hdr 82 12) (encode-i32-be 5) salt))))
+      (ok-msg (strbuf-push-str! (push-i32-be (new-msg 82 8) 5) salt))))
 
   ;; Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value.
   (def pg-encode-param-status ((name str) (val str)) -> (Result str str)
@@ -295,12 +273,12 @@
       (cond
         ((or (has-nul name) (has-nul val)) (Err "protocol: NUL byte in Postgres ParameterStatus"))
         ((fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
-        (t (Ok (cat (encode-msg-hdr 83 (fx+ 4 blen)) name (bytes-byte 0) val (bytes-byte 0)))))))
+        (t (ok-msg (push-cstr (push-cstr (new-msg 83 blen) name) val))))))
 
   ;; Encode a backend BackendKeyData ('K') message; pid and secret must fit signed 32 bits.
   (def pg-encode-backend-key ((pid i64) (secret i64)) -> (Result str str)
     (if (and (i32-p pid) (i32-p secret))
-      (Ok (cat (encode-msg-hdr 75 12) (encode-i32-be pid) (encode-i32-be secret)))
+      (ok-msg (push-i32-be (push-i32-be (new-msg 75 8) pid) secret))
       (Err "protocol: BackendKeyData pid/secret outside signed 32-bit range")))
 
   ;; Encode a backend ReadyForQuery ('Z') message; status must be 73 ('I'), 84 ('T'), or 69 ('E').
@@ -324,18 +302,22 @@
                  (if (or (fx> blen 16777212) (fx> nlen 16777212)) 16777213 (fx+ blen (fx+ nlen 19)))))
              (cons -1 0))))))
 
-  ;; Push all PgColDesc wire chunks onto reversed list acc for a single-pass bytes-concat.
-  (def- push-col-descs ((cols (list PgColDesc)) (acc (list str))) -> (list str)
-    (if (null cols) acc
+  ;; Append every PgColDesc in wire form.
+  (def- push-col-descs ((cols (list PgColDesc)) (sb !strbuf)) -> !strbuf
+    (if (null cols) sb
       (let ((c (car cols)))
         (push-col-descs (cdr cols)
-          (cons (encode-i16-be (pgcoldesc-fmt-code c))
-            (cons (encode-i32-be (pgcoldesc-type-mod c))
-              (cons (encode-i16-be (pgcoldesc-type-size c))
-                (cons (encode-i32-be (pgcoldesc-type-oid c))
-                  (cons (encode-i16-be (pgcoldesc-attr-num c))
-                    (cons (encode-i32-be (pgcoldesc-table-oid c))
-                      (cons (bytes-byte 0) (cons (pgcoldesc-name c) acc))))))))))))
+          (push-i16-be
+            (push-i32-be
+              (push-i16-be
+                (push-i32-be
+                  (push-i16-be
+                    (push-i32-be (push-cstr sb (pgcoldesc-name c)) (pgcoldesc-table-oid c))
+                    (pgcoldesc-attr-num c))
+                  (pgcoldesc-type-oid c))
+                (pgcoldesc-type-size c))
+              (pgcoldesc-type-mod c))
+            (pgcoldesc-fmt-code c))))))
 
   ;; Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns.
   (def pg-encode-row-desc ((cols (list PgColDesc))) -> (Result str str)
@@ -344,7 +326,7 @@
         ((fx= cnt -2) (Err "limit: RowDescription exceeds 4096 columns"))
         ((fx= cnt -1) (Err "protocol: invalid RowDescription column descriptor"))
         ((fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
-        (t (Ok (bytes-concat (reverse (push-col-descs cols (cons (encode-i16-be cnt) (list (encode-msg-hdr 84 (fx+ 4 blen))))))))))))
+        (t (ok-msg (push-col-descs cols (push-i16-be (new-msg 84 blen) cnt)))))))
 
   ;; Count DataRow fields and compute total body byte length in one pass.
   (def- data-row-measure ((fields (list (? str))) (cnt i64) (blen i64)) -> (pair i64 i64)
@@ -355,12 +337,12 @@
            (data-row-measure (cdr fields) (fx+ cnt 1)
              (if (or (fx> blen 16777212) (fx> flen 16777212)) 16777213 (fx+ blen (fx+ 4 flen))))))))
 
-  ;; Push all DataRow field chunks onto reversed list acc for a single-pass bytes-concat.
-  (def- push-row-fields ((fields (list (? str))) (acc (list str))) -> (list str)
-    (if (null fields) acc
+  ;; Append every DataRow field as its length (-1 for SQL NULL) and bytes.
+  (def- push-row-fields ((fields (list (? str))) (sb !strbuf)) -> !strbuf
+    (if (null fields) sb
       (let ((f (car fields)))
         (push-row-fields (cdr fields)
-          (if (null f) (cons (bytes-u32 4294967295) acc) (cons f (cons (encode-i32-be (len f)) acc)))))))
+          (if (null f) (strbuf-push-u32! sb 4294967295) (strbuf-push-str! (push-i32-be sb (len f)) f))))))
 
   ;; Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields in a single copy.
   (def pg-encode-data-row ((fields (list (? str)))) -> (Result str str)
@@ -368,7 +350,7 @@
       (cond
         ((fx= cnt -2) (Err "limit: DataRow exceeds 4096 fields"))
         ((fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
-        (t (Ok (bytes-concat (reverse (push-row-fields fields (cons (encode-i16-be cnt) (list (encode-msg-hdr 68 (fx+ 4 blen))))))))))))
+        (t (ok-msg (push-row-fields fields (push-i16-be (new-msg 68 blen) cnt)))))))
 
   ;; Encode a backend CommandComplete ('C') message.
   (def pg-encode-cmd-complete ((tag str)) -> (Result str str) (encode-cstr-msg 67 tag "CommandComplete tag"))
@@ -386,19 +368,20 @@
       (t (let ((vlen (len (cdr (car fields)))))
            (if (fx> vlen limit) (fx+ limit 1) (err-fields-body-size (cdr fields) (fx+ (fx+ acc 2) vlen) limit))))))
 
-  ;; Encode error/notice field pairs followed by a terminating NUL byte.
-  (def- encode-err-fields ((fields (list (pair i64 str))) (acc (list str))) -> str
-    (if (null fields) (bytes-concat (reverse (cons (bytes-byte 0) acc)))
+  ;; Append error/notice field pairs followed by a terminating NUL byte.
+  (def- push-err-fields ((fields (list (pair i64 str))) (sb !strbuf)) -> !strbuf
+    (if (null fields) (strbuf-push-byte! sb 0)
       (let ((kv (car fields)))
-        (encode-err-fields (cdr fields) (cons (bytes-byte 0) (cons (cdr kv) (cons (bytes-byte (car kv)) acc)))))))
+        (push-err-fields (cdr fields) (push-cstr (strbuf-push-byte! sb (car kv)) (cdr kv))))))
 
   ;; Encode a backend ErrorResponse ('E') message from at most PG-MAX-ERR-FIELDS (code . text) pairs.
   (def pg-encode-error ((fields (list (pair i64 str)))) -> (Result str str)
     (cond
       ((fx> (len fields) 256) (Err "limit: ErrorResponse exceeds 256 fields"))
       ((not (err-fields-ok-p fields)) (Err "protocol: invalid ErrorResponse field code or NUL in text"))
-      ((fx> (err-fields-body-size fields 1 16777212) 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
-      (t (encode-tagged-msg 69 (encode-err-fields fields nil)))))
+      (t (let ((blen (err-fields-body-size fields 1 16777212)))
+           (if (fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB")
+             (ok-msg (push-err-fields fields (new-msg 69 blen))))))))
 
   ;; Unwrap Result bindings sequentially, short-circuiting immediately on Err.
   (defmacro let-ok (bnds &rest body)
@@ -441,8 +424,8 @@
                    (if (not (fmt-code-p fmt))
                      (Err "protocol: invalid RowDescription format code")
                      (decode-row-desc-cols buf (fx+ p 18) end (fx- rem 1)
-                       (cons (make-pgcoldesc (sub buf pos nul) (decode-u32-be buf p)
-                               (decode-i16-be buf (fx+ p 4)) (decode-u32-be buf (fx+ p 6))
+                       (cons (make-pgcoldesc (sub buf pos nul) (bytes-u32be-at buf p)
+                               (decode-i16-be buf (fx+ p 4)) (bytes-u32be-at buf (fx+ p 6))
                                (decode-i16-be buf (fx+ p 10))
                                (decode-i32-be buf (fx+ p 12)) fmt) acc)))))))))))
 
@@ -466,8 +449,10 @@
         (cond
           ((fx= code 0) (if (fx= (fx+ pos 1) end) (Ok (reverse acc)) (Err "protocol: trailing bytes in ErrorResponse")))
           ((fx>= count 256) (Err "limit: ErrorResponse exceeds 256 fields"))
-          (t (let-ok ((sp (read-cstr buf (fx+ pos 1) end)))
-               (decode-err-fields buf (cdr sp) end (fx+ count 1) (cons (cons code (car sp)) acc))))))))
+          ((fx= (fx+ pos 1) end) (Err "protocol: missing NUL terminator in Postgres string"))
+          (t (let ((nul (bytes-find-byte buf (fx+ pos 1) 0)))
+               (if (or (fx< nul 0) (fx>= nul end)) (Err "protocol: unterminated C-string in Postgres message")
+                 (decode-err-fields buf (fx+ nul 1) end (fx+ count 1) (cons (cons code (sub buf (fx+ pos 1) nul)) acc)))))))))
 
   ;; Decode a framed backend message body given its tag byte and body bounds [bstart, bend).
   (def- decode-pg-body ((tag i64) (buf str) (bstart i64) (bend i64)) -> (Result PgMsg str)

@@ -160,6 +160,8 @@
   (assert-ok "cpulist overflow rejected" (null (qos/qos-parse-cpu-list "99999999999999999999")))
   (assert-ok "cpulist wide range kept" (fx= (len (qos/qos-parse-cpu-list "0-8191")) 8192))
   (assert-ok "cpulist sorted + dedup" (equal (qos/qos-parse-cpu-list "3,1,1,2,0-1") (list 0 1 2 3)))
+  (assert-ok "cpulist repeat of the last id" (equal (qos/qos-parse-cpu-list "0-2,2") (list 0 1 2)))
+  (assert-ok "cpulist descending input" (equal (qos/qos-parse-cpu-list "9,5,2-3") (list 2 3 5 9)))
   (assert-ok "cpulist format" (equal (qos/qos-format-cpu-list (list 0 2 7)) "0,2,7"))
   (assert-ok "syscall table x86-64" (and (fx= (qos/qos-affinity-syscall-nr ':x86-64 ':sched_setaffinity) 203)
                                          (fx= (qos/qos-affinity-syscall-nr ':x86-64 ':sched_getaffinity) 204)
