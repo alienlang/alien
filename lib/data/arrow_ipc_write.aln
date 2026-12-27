@@ -409,11 +409,10 @@
                (let-result ((nxt (check-one-field vf (at cs i) (fx+ depth 1) t t1 seen)))
                  (check-work-loop (car nxt) (cdr nxt))))))))))
 
-  ;; Checks every batch structurally against the schema (plus full nested dictionary chunk validation), then validates
-  ;; all offsets and dictionary indices in full (parallelized across large multi-batch tables).
+  ;; Checks batch structure and nested dictionary chunks, returning whether any batch uses a dictionary.
   (def- check-batches-struct ((sc m/Schema) (bs (list m/Batch)) (seen (map int rd/DictSeen)))
     -> (r/Result bool str)
-    (if (null bs) (r/Ok t)
+    (if (null bs) (r/Ok (fx> (len seen) 0))
       (let* ((b (car bs)) (fs (m/schema-fields sc)) (cs (m/batch-columns b)))
         (cond ((not (fx= (len cs) (len fs))) (r/Err "arrow: batch column count does not match the schema"))
               ((or (fx< (m/batch-length b) 0) (not (lengths-ok? cs 0 (m/batch-length b)))) (r/Err "arrow: column length differs from the batch length"))
@@ -422,7 +421,9 @@
 
   ;; Checks every batch: schema match, lengths, full nested dictionary chunks, and parallel offset/index validation.
   (def- check-batches ((sc m/Schema) (bs (list m/Batch))) -> (r/Result bool str)
-    (let-result ((_s (check-batches-struct sc bs (map)))) (rd/validate-batches-parallel bs nil)))
+    (let-result ((dicts? (check-batches-struct sc bs (map)))
+                 (_v (rd/validate-batches-parallel bs nil)))
+      (r/Ok dicts?)))
 
   ;; True when every column has length n.
   (def- lengths-ok? ((cs (vec m/Array)) (i i64) (n i64)) -> bool
@@ -447,12 +448,12 @@
           nil))))
 
   ;; Validates a schema's parameter bounds in O(1) stack, then encodes and decodes it back with the reader.
-  (def- check-schema ((sc m/Schema)) -> (r/Result bool str)
+  (def- check-schema ((sc m/Schema)) -> (r/Result str str)
     (if (not (schema-fields-ok? (m/schema-fields sc) 0 nil))
       (r/Err "arrow: schema contains out-of-range type or dictionary parameters")
       (let-result ((bytes (fb/finish (m/message-fb 1 (m/schema-fb sc) 0 nil))) (msg (m/parse-message bytes 0 (len bytes) (m/default-limits)))
                (_s (m/parse-schema (m/message-header msg) (m/default-limits))))
-        (r/Ok t))))
+        (r/Ok bytes))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bodies and messages
@@ -474,21 +475,19 @@
       (let* ((a (at as i)) (i1 (fx+ i 1))
              (v (if (fx= (m/array-nulls a) 0) (m/empty-buf) (m/array-validity a)))
              (nodes (cons (cons (m/array-length a) (m/array-nulls a)) (flat-nodes acc)))
-             (bs (flat-bufs acc))
-             (stk1 (if (fx< i1 (len as)) (cons (cons as i1) stk) stk)))
+             (bs (flat-bufs acc)))
         (if (not (null (m/array-dict a)))
           (flatten-loop as i1 stk (make-flat nodes (cons (m/array-b1 a) (cons v bs))))
           (match (m/array-type a)
             ((m/TNull) (flatten-loop as i1 stk (make-flat nodes bs)))
-            (_ (case (layout-kind (m/array-type a))
-                 ((0) (flatten-loop as i1 stk (make-flat nodes (cons (m/array-b1 a) (cons v bs)))))
-                 ((1) (flatten-loop as i1 stk (make-flat nodes (cons (m/array-b2 a) (cons (m/array-b1 a) (cons v bs))))))
-                 ((2) (flatten-loop (m/array-children a) 0 stk1 (make-flat nodes (cons (m/array-b1 a) (cons v bs)))))
-                 (else (flatten-loop (m/array-children a) 0 stk1 (make-flat nodes (cons v bs)))))))))))
-
-  ;; Flattens arrays in order.
-  (def- flatten-all ((as (vec m/Array)) (i i64) (acc Flat)) -> Flat
-    (flatten-loop as i nil acc))
+            (_ (let ((kind (layout-kind (m/array-type a))))
+                 (case kind
+                   ((0) (flatten-loop as i1 stk (make-flat nodes (cons (m/array-b1 a) (cons v bs)))))
+                   ((1) (flatten-loop as i1 stk (make-flat nodes (cons (m/array-b2 a) (cons (m/array-b1 a) (cons v bs))))))
+                   (else (let ((resume (if (fx< i1 (len as)) (cons (cons as i1) stk) stk))
+                               (bufs (cons v bs)))
+                           (flatten-loop (m/array-children a) 0 resume
+                                         (make-flat nodes (if (fx= kind 2) (cons (m/array-b1 a) bufs) bufs)))))))))))))
 
   ;; Appends k 8-byte zero words into sb.
   (def- push-z64! ((sb !strbuf) (k i64)) -> str
@@ -660,40 +659,34 @@
             ((and (fx> (m/buf-len fz) 0) (fx< (m/buf-len fz) n)) (lay-prefixed l n fz align z))
             (t (lay-prefixed l -1 b align z)))))
 
-  ;; Lays out buffers (in depth-first order) with their frames (frames from index k on; nil frames: uncompressed);
-  ;; a buffer whose frame could not be built is stored raw (length -1), as is one its frame does not shrink.
-  (def- lay-all ((bs (list m/Buf)) (zs (? (vec (r/Result m/Buf str)))) (k i64) (l Laid) (align i64) (z str)) -> (r/Result Laid str)
-    (cond ((null bs) (r/Ok l))
-          ((null zs) (lay-all (cdr bs) zs k (lay-buffer l (car bs) nil align z) align z))
-          (t (match (at zs k)
-               ((r/Err _e) (lay-all (cdr bs) zs (fx+ k 1) (if (fx= (m/buf-len (car bs)) 0) (lay-buffer l (car bs) nil align z)
-                                                               (lay-prefixed l -1 (car bs) align z)) align z))
-               ((r/Ok fz) (lay-all (cdr bs) zs (fx+ k 1) (lay-buffer l (car bs) fz align z) align z))))))
+  ;; Lays out buffers in depth-first order, storing any frame that failed compression as raw bytes.
+  (def- lay-all ((bs (list m/Buf)) (zs (? (vec (r/Result m/Buf str)))) (k i64) (l Laid) (align i64) (z str)) -> Laid
+    (if (null bs) l
+      (let ((frame (if (null zs) nil
+                     (match (at zs k) ((r/Ok f) f) ((r/Err _e) (m/empty-buf))))))
+        (lay-all (cdr bs) zs (fx+ k 1) (lay-buffer l (car bs) frame align z) align z))))
 
   ;; One encapsulated message: its pieces in order, metadata length (prefix and padding included) and body length.
   (struct Encoded (pieces (list m/Buf)) (meta i64) (body i64))
 
-  ;; Encapsulates a Message flatbuffer and its body: continuation marker, padded metadata length, metadata, body.
-  (def- encapsulate ((msg fb/Fb) (body (list m/Buf)) (blen i64) (align i64) (z str)) -> (r/Result Encoded str)
-    (let-result ((bytes (fb/finish msg)))
-      (let* ((pad (pad-to (fx+ 8 (len bytes)) align)) (ml (fx+ (len bytes) pad))
-             (hdr (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) 4294967295) ml))))
-        (r/Ok (make-encoded (cons (m/make-buf hdr 0 8) (cons (m/make-buf bytes 0 (len bytes)) (cons (m/make-buf z 0 pad) body)))
-                            (fx+ 8 ml) blen)))))
+  ;; Frames serialized Message metadata with its continuation marker, padding and body.
+  (def- encapsulate ((bytes str) (body (list m/Buf)) (blen i64) (align i64) (z str)) -> Encoded
+    (let* ((pad (pad-to (fx+ 8 (len bytes)) align)) (ml (fx+ (len bytes) pad))
+           (hdr (bytes-u64 (fxor (fxshl ml 32) 4294967295))))
+      (make-encoded (cons (m/make-buf hdr 0 8) (cons (whole bytes) (cons (m/make-buf z 0 pad) body)))
+                    (fx+ 8 ml) blen)))
 
-  ;; The buffers of arrays in depth-first order.
-  (def- buffers-of ((as (vec m/Array))) -> (list m/Buf) (reverse (flat-bufs (flatten-all as 0 (make-flat nil nil)))))
-
-  ;; Encodes the arrays of one record batch (or a dictionary batch when dict gives its id and delta flag) as a
-  ;; message; zs holds the LZ4 frames of its buffers when the body is compressed (computed here when nil).
-  (def- batch-message ((as (vec m/Array)) (rows i64) (dict (? (pair int bool))) (o Options) (zs (? (vec (r/Result m/Buf str)))) (z str))
-    -> (r/Result Encoded str)
-    (let* ((fl (flatten-all as 0 (make-flat nil nil))) (codec (options-codec o)) (bs (reverse (flat-bufs fl)))
-           (frs (cond ((fx< codec 0) nil) ((null zs) (frames (apply vec bs))) (t zs))))
-      (let-result ((l (lay-all bs frs 0 (make-laid nil nil 0) (options-align o) z)))
-        (let* ((rb (m/record-batch-fb rows (reverse (flat-nodes fl)) (reverse (laid-meta l)) codec))
-               (hdr (if (null dict) rb (m/dictionary-batch-fb (car dict) rb (cdr dict)))))
-          (encapsulate (m/message-fb (if (null dict) 3 2) hdr (laid-size l) nil) (reverse (laid-pieces l)) (laid-size l) (options-align o) z)))))
+  ;; Encodes a flattened batch; zs holds precomputed LZ4 frames beginning at k when present.
+  (def- batch-message ((fl Flat) (rows i64) (dict (? (pair int bool))) (o Options)
+                       (zs (? (vec (r/Result m/Buf str)))) (k i64) (z str)) -> (r/Result Encoded str)
+    (let* ((codec (options-codec o))
+           (bs (reverse (flat-bufs fl)))
+           (frs (cond ((fx< codec 0) nil) ((null zs) (frames (apply vec bs))) (t zs)))
+           (l (lay-all bs frs k (make-laid nil nil 0) (options-align o) z))
+           (rb (m/record-batch-fb rows (reverse (flat-nodes fl)) (reverse (laid-meta l)) codec))
+           (hdr (if (null dict) rb (m/dictionary-batch-fb (car dict) rb (cdr dict)))))
+      (let-result ((bytes (fb/finish (m/message-fb (if (null dict) 3 2) hdr (laid-size l) nil))))
+        (r/Ok (encapsulate bytes (reverse (laid-pieces l)) (laid-size l) (options-align o) z)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Dictionaries
@@ -821,82 +814,47 @@
   ;; Writes dictionary batches for planned chunks.
   (def- write-chunks ((plan (list (pair m/Array bool))) (id int) (p Prog) (o Options) (z str)) -> (r/Result Prog str)
     (if (null plan) (r/Ok p)
-      (let ((c (car (car plan))))
-        (let-result ((e (batch-message (vec c) (m/array-length c) (cons id (cdr (car plan))) o nil z)))
+      (let* ((c (car (car plan))) (fl (flatten-loop (vec c) 0 nil (make-flat nil nil))))
+        (let-result ((e (batch-message fl (m/array-length c) (cons id (cdr (car plan))) o nil 0 z)))
           (write-chunks (cdr plan) id (add-msg p e 1) o z)))))
 
-  ;; The precomputed frames of one batch: results k .. k + count - 1 of the shared vector.
-  (def- slice-frames ((zs (vec (r/Result m/Buf str))) (k i64) (count i64) (acc (list (r/Result m/Buf str)))) -> (vec (r/Result m/Buf str))
-    (if (fx<= count 0) (apply vec (reverse acc)) (slice-frames zs (fx+ k 1) (fx- count 1) (cons (at zs k) acc))))
-
   ;; Writes each batch after the dictionaries it needs, using the shared frames vector from index k on.
-  (def- write-batches ((bs (list m/Batch)) (p Prog) (o Options) (file? bool) (zs (? (vec (r/Result m/Buf str)))) (k i64) (z str))
+  (def- write-batches ((bs (list m/Batch)) (p Prog) (o Options) (file? bool) (dicts? bool)
+                       (zs (? (vec (r/Result m/Buf str)))) (k i64) (z str))
     -> (r/Result Prog str)
     (if (null bs) (r/Ok p)
-      (let* ((b (car bs)) (n (len (buffers-of (m/batch-columns b)))) (mine (if (null zs) nil (slice-frames zs k n nil))))
-        (let-result ((ds (used-dicts (m/batch-columns b))) (p1 (write-dicts ds p o file? z))
-                 (e (batch-message (m/batch-columns b) (m/batch-length b) nil o mine z)))
-          (write-batches (cdr bs) (add-msg p1 e 2) o file? zs (fx+ k n) z)))))
-
-  ;; Prepends buffer list xs onto acc in reverse order.
-  (def- rev-onto-bufs ((xs (list m/Buf)) (acc (list m/Buf))) -> (list m/Buf)
-    (if (null xs) acc (rev-onto-bufs (cdr xs) (cons (car xs) acc))))
+      (let* ((b (car bs)) (fl (flatten-loop (m/batch-columns b) 0 nil (make-flat nil nil))))
+        (let-result ((p1 (if dicts?
+                          (let-result ((ds (used-dicts (m/batch-columns b)))) (write-dicts ds p o file? z))
+                          (r/Ok p)))
+                 (e (batch-message fl (m/batch-length b) nil o zs k z)))
+          (write-batches (cdr bs) (add-msg p1 e (if file? 2 0)) o file? dicts? zs
+                         (if (null zs) 0 (fx+ k (len (flat-bufs fl)))) z)))))
 
   ;; Every buffer of every batch in output order, collected in linear time and O(1) stack.
   (def- all-buffers ((bs (list m/Batch)) (acc (list m/Buf))) -> (vec m/Buf)
-    (if (null bs) (apply vec (reverse acc)) (all-buffers (cdr bs) (rev-onto-bufs (buffers-of (m/batch-columns (car bs))) acc))))
+    (if (null bs) (apply vec (reverse acc))
+      (all-buffers (cdr bs) (flat-bufs (flatten-loop (m/batch-columns (car bs)) 0 nil (make-flat nil acc))))))
 
   ;; Encodes the schema message and every batch, starting at output position start.
   (def- encode-all ((sc m/Schema) (bs (list m/Batch)) (o Options) (file? bool) (start i64) (z str)) -> (r/Result Prog str)
     (cond ((not (or (fx= (options-codec o) -1) (fx= (options-codec o) 0))) (r/Err "arrow: the writer supports only UNCOMPRESSED and LZ4_FRAME"))
           ((not (or (fx= (options-align o) 8) (fx= (options-align o) 64))) (r/Err "arrow: alignment must be 8 or 64"))
-          (t (let-result ((_s (check-schema sc)) (_b (check-batches sc bs)) (e (encapsulate (m/message-fb 1 (m/schema-fb sc) 0 nil) nil 0 (options-align o) z))
-                      (p0 (let ((p (add-msg (make-prog nil start nil nil (map)) e 0)))
-                            (if file? (let-result ((ds (final-dicts bs))) (write-dicts ds p o t z)) (r/Ok p)))))
-               (write-batches bs p0 o file? (if (fx< (options-codec o) 0) nil (frames (all-buffers bs nil))) 0 z)))))
+          (t (let-result ((bytes (check-schema sc)) (dicts? (check-batches sc bs))
+                      (p0 (let* ((e (encapsulate bytes nil 0 (options-align o) z))
+                                 (p (add-msg (make-prog nil start nil nil (map)) e 0)))
+                            (if (and file? dicts?) (let-result ((ds (final-dicts bs))) (write-dicts ds p o t z)) (r/Ok p)))))
+               (write-batches bs p0 o file? dicts? (if (fx< (options-codec o) 0) nil (frames (all-buffers bs nil))) 0 z)))))
 
   ;; Every piece of the encoded messages, in output order.
   (def- msg-pieces ((es (list Encoded)) (acc (list m/Buf))) -> (list m/Buf)
-    (if (null es) acc (msg-pieces (cdr es) (rev-onto-bufs (reverse (encoded-pieces (car es))) acc))))
+    (if (null es) acc (msg-pieces (cdr es) (append (encoded-pieces (car es)) acc))))
 
   ;; Total bytes of pieces.
   (def- pieces-size ((ps (list m/Buf)) (acc i64)) -> i64 (if (null ps) acc (pieces-size (cdr ps) (fx+ acc (m/buf-len (car ps))))))
 
   ;; True when a view covers its whole string.
   (def- whole? ((x m/Buf)) -> bool (and (fx= (m/buf-off x) 0) (fx= (m/buf-len x) (len (m/buf-src x)))))
-
-  ;; Measures the exact byte length of the next packed part (<= cap, stopping before an own >= big whole string).
-  (def- next-part-size ((ps (list m/Buf)) (cap i64) (big i64) (acc i64)) -> i64
-    (if (null ps) acc
-      (let* ((x (car ps)) (n (m/buf-len x)))
-        (cond ((fx= n 0) (next-part-size (cdr ps) cap big acc))
-              ((and (fx>= n big) (whole? x)) acc)
-              ((fx<= (fx+ acc n) cap) (next-part-size (cdr ps) cap big (fx+ acc n)))
-              (t acc)))))
-
-  ;; Fills one exact-sized part buffer from ps until full or an own whole-string piece, then freezes it in place
-  ;; (zero-copy rt_fbip_strbuf_to_str: b is consumed exclusively at return, never held live across strbuf-new).
-  (def- fill-part ((ps (list m/Buf)) (cap i64) (big i64) (used i64) (b !strbuf)) -> (pair str (list m/Buf))
-    (if (null ps) (cons (strbuf-to-str b) nil)
-      (let* ((x (car ps)) (n (m/buf-len x)))
-        (cond ((fx= n 0) (fill-part (cdr ps) cap big used b))
-              ((and (fx>= n big) (whole? x)) (cons (strbuf-to-str b) ps))
-              ((fx<= (fx+ used n) cap)
-               (fill-part (cdr ps) cap big (fx+ used n)
-                          (strbuf-push-slice! b (m/buf-src x) (m/buf-off x) (fx+ (m/buf-off x) n))))
-              (t (cons (strbuf-to-str b) ps))))))
-
-  ;; Copies pieces into exact-sized parts of at most cap bytes each; whole strings of at least big bytes become parts
-  ;; of their own without being copied, and every packed part freezes its builder in place with zero copy.
-  (def- emit ((ps (list m/Buf)) (cap i64) (big i64) (parts (list str))) -> (list str)
-    (if (null ps) (reverse parts)
-      (let* ((x (car ps)) (n (m/buf-len x)))
-        (cond ((fx= n 0) (emit (cdr ps) cap big parts))
-              ((and (fx>= n big) (whole? x)) (emit (cdr ps) cap big (cons (m/buf-src x) parts)))
-              ((fx> n cap) (emit (cdr ps) cap big (cons (raw-of x) parts)))
-              (t (let* ((plen (next-part-size ps cap big 0))
-                        (res (fill-part ps cap big 0 (strbuf-new plen))))
-                   (emit (cdr res) cap big (cons (car res) parts))))))))
 
   ;; End-of-stream marker.
   (def- eos () -> m/Buf (m/make-buf (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) 4294967295) 0)) 0 8))
@@ -936,14 +894,13 @@
       (let ((p (car ps)))
         (collect-copy-plans (cdr ps) (if (null (partplan-raw p)) (cons p acc) acc)))))
 
-  ;; Splices parallel-packed copy parts back with main-thread zero-copy whole/raw strings in O(parts),
-  ;; preserving pointer identity (eq out-part whole-str) on whole strings >= 1 MiB.
-  (def- splice-parts ((ps (list PartPlan)) (rs (vec str)) (k i64) (acc (list str))) -> (list str)
+  ;; Emits parts in order, using pre-packed copies from rs when present and borrowing whole strings.
+  (def- splice-parts ((ps (list PartPlan)) (rs (? (vec str))) (k i64) (acc (list str))) -> (list str)
     (if (null ps) (reverse acc)
-      (let ((rw (partplan-raw (car ps))))
-        (if (not (null rw))
-          (splice-parts (cdr ps) rs k (cons (if (whole? rw) (m/buf-src rw) (raw-of rw)) acc))
-          (splice-parts (cdr ps) rs (fx+ k 1) (cons (at rs k) acc))))))
+      (let* ((p (car ps)) (raw (partplan-raw p)))
+        (cond ((not (null raw)) (splice-parts (cdr ps) rs k (cons (raw-of raw) acc)))
+              ((null rs) (splice-parts (cdr ps) rs k (cons (pack-part-plan p) acc)))
+              (t (splice-parts (cdr ps) rs (fx+ k 1) (cons (at rs k) acc)))))))
 
   ;; Partitions pieces into <= cap byte copy PartPlans while keeping >= big whole strings (zero-copy) and > cap
   ;; oversized non-whole slices (direct raw-of copy) as main-thread raw plans (n = 0, excluded from pmap-vec),
@@ -982,14 +939,14 @@
             (let* ((cps (collect-copy-plans plans nil))
                    (rs (pmap-vec pack-part-plan (apply vec cps))))
               (r/Ok (splice-parts plans rs 0 nil)))
-            (r/Ok (emit xs 4194304 1048576 nil)))))))
+            (r/Ok (splice-parts plans nil 0 nil)))))))
 
   ;; Emits pieces as one string (at most 64 MiB and the size limit).
   (def- to-string ((ps (r/Result (list m/Buf) str)) (o Options)) -> (r/Result str str)
     (let-result ((xs ps))
       (let ((n (pieces-size xs 0)))
         (if (or (fx> n (options-limit o)) (fx> n 67108864)) (r/Err "arrow: output exceeds the size limit")
-          (let ((parts (emit xs 67108864 134217728 nil))) (r/Ok (if (fx= (len parts) 1) (car parts) (bytes-concat parts))))))))
+          (r/Ok (pack-slices! xs (strbuf-new n)))))))
 
   ;; Writes a Streaming-format IPC buffer: schema, dictionary batches, record batches, end-of-stream marker.
   (def write-stream ((sc m/Schema) (bs (list m/Batch)) (o Options)) -> (r/Result str str) (to-string (stream-pieces sc bs o (zeros)) o))
