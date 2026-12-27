@@ -113,11 +113,13 @@
 ;; Note instruction i in the fact set k of c.
 (def- xol-note (c (k str) (i i64)) (put c k (put (get c k) i t)))
 
-;; Continue at instruction j in phase p with state st.
+;; Continue at instruction j in phase p with state st. The stack offset is never merged: 0 is a real offset, not "unknown".
 (def- xol-push (c (j i64) (p i64) st)
   (let* ((k (fx+ (fx* j 8) p)) (old (get (get c "st") k)) (nw (if (null old) st (xol-meet old st))))
-    (if (and (not (null old)) (xol-same-p nw old)) c
-      (put (put c "st" (put (get c "st") k nw)) "wl" (cons k (get c "wl"))))))
+    (cond
+      ((and (not (null old)) (not (fx= (get-or old 99 0) (get-or st 99 0)))) (xol-err c (if (fx< j (get c "n")) j 0) "paths meet with different stack offsets"))
+      ((and (not (null old)) (xol-same-p nw old)) c)
+      (t (put (put c "st" (put (get c "st") k nw)) "wl" (cons k (get c "wl")))))))
 
 ;; Effect of the store or `rep stosb` of instruction x at i: (vec c st p).
 (def- xol-store (c x (i i64) (p i64) st)
@@ -273,6 +275,12 @@
            (bad "488b7f30" "488b7f38" 1 "neither in the frame nor to the output")
            (bad "ebe7" "c390" 1 "returns without a tag check")
            (bad "4883c440" "4883c438" 2 "unbalanced stack at ret")
+           (bad "4831c0f3" "740090f3" 1 "second tag check")
+           (bad "7410488b" "7210488b" 1 "tag check with another condition than equal or not equal")
+           (bad "f30f7f442410" "f30f7f442448" 1 "store above the frame, too far below it, or of unknown size")
+           (bad "4d31db" "4889c4" 1 "stack pointer set in a way that is not followed")
+           (bad "4c330a" "44330a" 1 "returns without a tag check")
+           (bad "4883c601" "56909090" 1 "paths meet with different stack offsets")
            (bad "4883c4405bc3" "4883c45050c3" 2 "push above the frame")
            ;; Loads at offsets that no field and no frame word has: [context + 6001], [context + 6000], [context - 1997] and
            ;; [context + 2048], then the frame offset that would number the constant 1, and two that would number a and b xor the tag.
