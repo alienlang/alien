@@ -33,7 +33,7 @@
   ;; Compiler flags that select a probe's target and language; jni-dir holds jni.h.
   (def- probe-flags ((p ap/Probe) (jni-dir str)) -> (list str) (!io !fs-ro !exec)
     (append
-      (if (equal (ap/probe-lang p) "c++") (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile") (tc/base-flags))
+      (if (equal (ap/probe-lang p) "c++") (list "-std=c++17" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include") (tc/base-flags))
       (cond
         ((equal (ap/probe-target p) "a64")
          (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc"))

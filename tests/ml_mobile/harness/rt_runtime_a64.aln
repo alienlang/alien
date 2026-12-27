@@ -7,7 +7,7 @@
 (import ml.bin_codec :as bc)
 (import rt_a64_common :as a)
 
-;; Direct AMPK runtime & fenv C API declarations (ext/ml_mobile/ampk_fenv.h, ampk_kernels.h, ampk_rt_internal.h).
+;; Direct AMPK runtime & fenv C API declarations (ext/ml_mobile/include/ampk_fenv.h, ampk_kernels.h, ampk_rt_internal.h).
 (extern-c x-fenv-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
 (extern-c x-fenv-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
 (extern-c x-q4-l1-sc "ampk_dot_q4_0_l1_a8_32_scalar" ((q c-ptr) (s c-ptr) (a c-ptr) (nb u64) (out c-ptr)) -> void)

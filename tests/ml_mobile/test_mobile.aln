@@ -155,7 +155,7 @@
   (if (null defs)
     (reverse acc)
     (let* ((d (car defs))
-           (r (sh/exec-cmd (append (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile")
+           (r (sh/exec-cmd (append (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include")
                                    (append (if (equal d "") nil (list d)) (list "-fsyntax-only" gate))) "")))
       (gate-syntax-errors cl gate (cdr defs) (if (fx= (at r 0) 0) acc (cons (cat (if (equal d "") "FULL" d) (cat ": " (at r 2))) acc))))))
 
@@ -287,7 +287,7 @@
 ;; Compile the bridge and the ABI pins under the same flags. Linux archive members may have absolute relocations.
 (def- link-jni-bin ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs-ro !exec)
   (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
-                                (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
+                                (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
                                       (input-of "jni-shim") (input-of "jni-test") rt-obj)
                                 (jni-leaf-objs (sh/dirname rt-obj)) (list liba)
                                 (tc/host-link-libs) (list "-lm" "-o" out-bin))) ""))
@@ -317,11 +317,11 @@
 (def- run-jni-faults ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs-ro !exec)
   (let* ((bridge (cat out-bin ".o"))
          (c1 (sh/exec-cmd (cons cc (append flags (fault-defines (bridge-calls) nil)
-                                           (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
+                                           (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
                                                  "-c" (input-of "jni-shim") "-o" bridge))) ""))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
-                                             (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
+                                             (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
                                                    "-rdynamic" bridge (input-of "jni-test") rt-obj)
                                              (jni-leaf-objs (sh/dirname rt-obj)) (list liba) (tc/host-link-libs)
                                              (list "-lm" "-o" out-bin))) "")
@@ -572,7 +572,7 @@
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-D_POSIX_C_SOURCE=200809L" "-DAMPK_BENCH_LIB_MAIN"
                                                    "-include" drv-h "-Wall" "-Wextra" "-Werror"
-                                                   "-Wmissing-prototypes" "-Wstrict-prototypes" "-Iext/ml_mobile"
+                                                   "-Wmissing-prototypes" "-Wstrict-prototypes" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                                    drv-o (input-of "bench-drv") liba "-o" drv-bin)
                                              plat-link)) "")
                c1)))
@@ -655,16 +655,16 @@
                                                       plat-link)) "")
                         ca))
                 (c1 (if (fx= (at c-ao 0) 0)
-                      (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                      (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                                           drv-obj (input-of "bench-drv") liba "-o" drv) plat-link)) "")
                       c-ao))
                 (c2 (if (fx= (at c1 0) 0)
                       (sh/exec-cmd (cons cl (append (list "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                                           drv-obj (input-of "bench-drv") liba "-o" drv-ub) plat-link)) "")
                       c1))
                 (c3 (if (or (null gc) is-mac) (vec 0 "" "")
-                      (sh/exec-cmd (list gc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                      (sh/exec-cmd (list gc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                          drv-obj (input-of "bench-drv") liba "-pthread" "-lm" "-o" drv-gc) "")))
                 (ra (if (fx= (at c-ao 0) 0) (sh/exec-cmd (list drv-ao) "") (vec 1 "" (at c-ao 2))))
                 ;; 10-token prompt (> P=8) verifies multi-chunk prefill_chunks == 2 + sampled_10ms!
@@ -744,7 +744,7 @@
                 (hs (cat dir "/ampk_timing_host_s.o"))
                 (cl-s (if (fx= (at cs 0) 0) (build-leaf "aarch64-apple-darwin" (input-of "apple-host-s") hs nil) cs))
                 (ch (if (fx= (at cl-s 0) 0)
-                      (sh/exec-cmd (list cl "-arch" "arm64" "-O2" "-Iext/ml_mobile" (input-of "apple-host")
+                      (sh/exec-cmd (list cl "-arch" "arm64" "-O2" "-Iext/ml_mobile" "-Iext/ml_mobile/include" (input-of "apple-host")
                                          hs liba ap-o "-framework" "Foundation" "-o" hb) "")
                       (vec 1 "" (at cl-s 2))))
                 (rh (if (fx= (at ch 0) 0) (sh/exec-cmd (list hb model-path "--threads" "2") "") (vec 1 "" (at ch 2))))

@@ -27,9 +27,13 @@
 ;; The include flag for that directory.
 (def- mlm-include-flag () -> str (cat "-I" (mlm-include-dir)))
 
+;; The include flag for the runtime's internal headers, which only the runtime's own sources need.
+(def- mlm-internal-flag () -> str (cat "-I" (mlm-include-dir) "/include"))
+
 ;; Base C11 production flags.
 (def- base-flags () -> (list str)
-  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror" (mlm-include-flag)))
+  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror" (mlm-include-flag)
+        (mlm-internal-flag)))
 
 ;; Freestanding AArch64 component specs (ampk_open/pool/ffi hosted paths are measured separately via hosted -Os).
 (def- a64-components () -> (list (pair str (list (list str))))
@@ -863,7 +867,7 @@
 ;; reads FunctionDecl tokens rather than making allowances for escapes around them.
 (def- gate-ast ((cl str) (args (list str)) (input str)) -> (? str) !exec
   (let ((r (sh/exec-cmd (cons cl (append (list "-fsyntax-only" "-Xclang" "-ast-dump" "-fno-color-diagnostics"
-                                               "-std=c11" (mlm-include-flag)) args)) input)))
+                                               "-std=c11" (mlm-include-flag) (mlm-internal-flag)) args)) input)))
     (if (fx= (at r 0) 0) (at r 1) nil)))
 
 ;; The AST reading against the shapes that used to fool a text parser. Comments of both kinds, disabled
@@ -961,7 +965,7 @@
          (cm (if (fx= (at ca 0) 0)
                (sh/exec-cmd (cons cl (append sdk-flags
                                              (list "-Oz" "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
-                                                   "-fobjc-abi-version=2" (mlm-include-flag)
+                                                   "-fobjc-abi-version=2" (mlm-include-flag) (mlm-internal-flag)
                                   "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_metal.m" "-o" mtl-obj))) "")
                ca))
          (lib-t (cat dir (cat "/libampk_text_" (cat tag ".a"))))

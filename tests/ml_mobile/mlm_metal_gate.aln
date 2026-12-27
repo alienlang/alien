@@ -335,7 +335,7 @@
   ;; Link the C caller of the plan gate with its leaves into a shared image that must not export or import a leaf.
   (def- shared-ok ((cc str) (ld str) (nm str) (triple str) (leaves (list str)) (base str)) -> bool !exec
     (checked (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-fPIC" "-Oz" "-Wall" "-Wextra" "-Werror"
-                   "-Iext/ml_mobile" "-c" "ext/ml_mobile/ampk_metal_meta.c" "-o" (cat base ".caller.o")))
+                   "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" "ext/ml_mobile/ampk_metal_meta.c" "-o" (cat base ".caller.o")))
     (checked (append (elf-driver ld) (append (list "-shared" (cat base ".caller.o") "-o" (cat base ".so")) leaves)))
     (let ((dyn (checked (list nm "-D" (cat base ".so")))) (und (checked (list nm "-u" (cat base ".caller.o")))))
       (and (s/contains und "ampk_mtl_plan_gate") (s/contains und "ampk_mtl_str_op")

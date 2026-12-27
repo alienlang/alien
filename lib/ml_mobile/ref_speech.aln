@@ -1,7 +1,7 @@
 ;;; lib/ml_mobile/ref_speech.aln -- Normative pure-Alien bit-exact reference for AMPK speech and VAD ops
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.2, 5.5, 5.6, 6.1, 7.2, 9.2 and 9.3).
 ;;;
-;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/ampk_math.h, ext/ml_mobile/ampk_speech_abi.h
+;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/include/ampk_math.h, ext/ml_mobile/include/ampk_speech_abi.h
 ;;; and ext/ml_mobile/ampk_ops_text.c bit for bit using single-rounded IEEE-754 binary32 operations.
 (module ml_mobile.ref_speech
   (import ml.math_pure :as mp)
@@ -103,7 +103,7 @@
             (p3# (f32-round (f64+ (f32-bits->f64 1051372203) (f32-round (f64* t2# (f32-round (f64+ (f32-bits->f64 1045220557) (f32-round (f64* t2# p1#)))))))))
             (lnf# (f32-round (f64* (f32-round (f64* 2.0 tv#)) (f32-round (f64+ 1.0 (f32-round (f64* t2# p3#))))))) (ef# (f32-round (f64 e#))))
        (f32-round (f64+ (f32-round (f64+ (f32-round (f64* ef# (f32-bits->f64 1060205056))) lnf#)) (f32-round (f64* ef# (f32-bits->f64 901758606)))))))
-  ;; Binary32 natural logarithm matching ext/ml_mobile/ampk_speech_abi.h AMPK_LOG_* constants bit for bit (0 cons on normals!).
+  ;; Binary32 natural logarithm matching ext/ml_mobile/include/ampk_speech_abi.h AMPK_LOG_* constants bit for bit (0 cons on normals!).
   (def log32 ((x0 f64)) -> f64
     (let* ((x (rn/r32 x0)) (u (f64->f32-bits x)))
       (cond ((fx= (fxand u 2147483647) 0) (ninf32))

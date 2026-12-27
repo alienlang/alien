@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure (--caps none). Mirrors ext/ml_mobile/ampk_plan.c rule for rule and in the same order (Sections 6.1 to 6.3,
 ;;; Appendix A.5 and A.6), for a package whose prefix and TENSORS section lib/ml_mobile/ampk_check.aln accepted:
-;;; for a package with one defect both report the same AMPK_CHK_* id of ext/ml_mobile/ampk_plan.h and the same
+;;; for a package with one defect both report the same AMPK_CHK_* id of ext/ml_mobile/include/ampk_plan.h and the same
 ;;; location. Verdicts are lib/ml_mobile/ampk_check.aln's.
 
 (module ml_mobile.ampk_plan_check

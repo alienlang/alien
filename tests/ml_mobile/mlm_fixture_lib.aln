@@ -27,7 +27,7 @@
           validator-srcs build-hosted run-native run-ubsan run-asan run-aarch64 run-wasm run-archive
           run-c-mutations run-hdr-mutations leaf-companions ops-companions)
 
-  ;; Container validation rule names and ids (ext/ml_mobile/ampk_format.h).
+  ;; Container validation rule names and ids (ext/ml_mobile/include/ampk_format.h).
   (def format-rule-ids () -> (list (pair str i64))
     (list (cons "OK" 0) (cons "MAGIC" 1) (cons "VERSION" 2) (cons "HEADER_SIZE" 3) (cons "SECTION_COUNT" 4)
           (cons "FILE_SIZE" 5) (cons "FILE_LIMIT" 6) (cons "HEADER_FLAGS" 7) (cons "PACKER_ID" 8)
@@ -41,7 +41,7 @@
           (cons "TENSOR_ALIGN" 65) (cons "TENSOR_SPAN" 66) (cons "SPAN_TABLE" 67) (cons "TENSOR_RESERVED" 68)
           (cons "TENSOR_OVERLAP" 69)))
 
-  ;; PLAN and MEMPLAN validation rule names and ids (ext/ml_mobile/ampk_plan.h).
+  ;; PLAN and MEMPLAN validation rule names and ids (ext/ml_mobile/include/ampk_plan.h).
   (def plan-rule-ids () -> (list (pair str i64))
     (list (cons "PLAN_HEADER" 80) (cons "PROGRAM" 81) (cons "PROGRAM_COVER" 82) (cons "PROGRAM_SET" 83)
           (cons "VIEW" 84) (cons "VIEW_TARGET" 85) (cons "VIEW_ROWS" 86) (cons "VIEW_BYTES" 87) (cons "OP_RECORD" 88)
@@ -878,7 +878,7 @@
          (if (null (cdr ao)) (compile-companions cc (cdr srcs) dir (cons (car ao) acc)) (cons nil (cdr ao)))))
       (t
        (let* ((o (cat dir (cat "/cmp-" (cat (sh/basename (car srcs)) ".o"))))
-              (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-c" (car srcs) "-o" o) "")))
+              (c (sh/exec-cmd (list cc "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" (car srcs) "-o" o) "")))
          (if (fx= (at c 0) 0) (compile-companions cc (cdr srcs) dir (cons o acc)) (cons nil c))))))
 
   ;; Mutation tests replace one validator object and keep the other production object intact.
@@ -914,7 +914,7 @@
                     (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
                     (let* ((msrc (cat dir "/mutant.c")) (bin (cat dir "/mutant")) (_ (write-file msrc m))
                            (ltail (append objs (append (tc/host-link-libs) (list "-lm" "-o" bin))))
-                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" "-Iext/ml_mobile" msrc) ltail)) "")))
+                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" "-Iext/ml_mobile" "-Iext/ml_mobile/include" msrc) ltail)) "")))
                       (if (not (fx= (at c 0) 0))
                         (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
                         (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))
@@ -946,7 +946,7 @@
                     (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
                     (let* ((mhdr (cat mdir (cat "/" (sh/basename hdr)))) (bin (cat mdir "/mutant")) (_ (write-file mhdr m))
                            (ltail (append objs (append (tc/host-link-libs) (list "-lm" "-o" bin))))
-                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" (cat "-I" mdir) "-Iext/ml_mobile" tcopy) ltail)) "")))
+                           (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" (cat "-I" mdir) "-Iext/ml_mobile" "-Iext/ml_mobile/include" tcopy) ltail)) "")))
                       (if (not (fx= (at c 0) 0))
                         (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
                         (tc/mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))

@@ -34,7 +34,7 @@ All symbols below are implemented and verified across the runtime, FFI, Wasm, an
   - `AMPK_MTL_PROF_NONE = 0`: Metal inactive (CPU or WebAssembly execution, or after CPU fallback).
   - `AMPK_MTL_PROF_STRICT = 1` (`"metal-strict-v1"`): unchanged v38 Section 8.4 contract.
   - `AMPK_MTL_PROF_FTZ_V1 = 2` (`"metal-ftz-v1"`): bounded-FTZ profile defined in Sections 3 to 7.
-  - Public query `uint32_t ampk_metal_active_profile(const ampk_model *m)` is defined and exported on ALL targets (Apple, Linux, Android via `ampk_android.map`, and freestanding WebAssembly; returns `AMPK_MTL_PROF_NONE` when `m == NULL`, off Apple, or after CPU fallback). Internal `ampk_metal_open_stats.profile` ([`ext/ml_mobile/ampk_metal.h`](../../../ext/ml_mobile/ampk_metal.h)) mirrors the same value.
+  - Public query `uint32_t ampk_metal_active_profile(const ampk_model *m)` is defined and exported on ALL targets (Apple, Linux, Android via `ampk_android.map`, and freestanding WebAssembly; returns `AMPK_MTL_PROF_NONE` when `m == NULL`, off Apple, or after CPU fallback). Internal `ampk_metal_open_stats.profile` ([`ext/ml_mobile/include/ampk_metal.h`](../../../ext/ml_mobile/include/ampk_metal.h)) mirrors the same value.
 - **Public profile policy & ABI transition (`ext/ml_mobile/ampk.h`):**
   - Append `uint32_t metal_profile_policy` at the end of `ampk_open_opts` with distinct enum prefix `AMPK_METAL_POLICY_*`:
     - `AMPK_METAL_POLICY_ANY = 0` (**default** for zero-initialized `ampk_open_opts` and `opts == NULL`): permits either `metal-strict-v1` (preferred when both qualify) or a qualified `metal-ftz-v1` entry when Metal is selected. Callers requiring v38 strict subnormal preservation opt into `AMPK_METAL_POLICY_STRICT_ONLY = 1`.
