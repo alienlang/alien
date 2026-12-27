@@ -286,6 +286,7 @@
       (check (res/ok-p r-list-loop) "M2 list-refs survives loop->. and ELOOP symlinks")
       (check (res/err-p r-eloop-ref) "M2 resolve-ref on ELOOP returns Err")
       (check (res/err-p r-bad-gd) "LOW gitdir: /etc rejected")
+      (test-loose-ref-read repo heads-dir a-oid b-oid)
       (test-r58-loose-overhead git-bin r2)
       (test-r61-deep-repack-oracle git-bin td)
       (test-r65-fs-loose-base-parity git-bin td))))
@@ -441,6 +442,27 @@
 (def- repeat-byte-str ((b i64) (n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (repeat-byte-str b (fx- n 1) (strbuf-push-byte! sb b))))
 
+;; Check loose ref size, parse errors, and fallback when a loose path names a directory.
+(def- test-loose-ref-read ((repo gfs/GitFsRepo) (heads-dir str) (packed str) (loose str)) -> bool (!io !fs !exec !try)
+  (let* ((name "refs/heads/main")
+         (path (sh/path-join heads-dir "main"))
+         (at-cap (cat (obj/oid-to-hex loose) (repeat-byte-str 32 4056 (strbuf-new 4056))))
+         (_write (write-file path at-cap))
+         (at-limit (gfs/git-fs-resolve-ref repo name))
+         (_large (write-file path (cat at-cap " ")))
+         (oversized (gfs/git-fs-resolve-ref repo name))
+         (_empty (write-file path ""))
+         (malformed (gfs/git-fs-resolve-ref repo name))
+         (_remove (sh/rm-rf path))
+         (made-dir (sh/mkdir-p path))
+         (fallback (gfs/git-fs-resolve-ref repo name))
+         (_cleanup (sh/rm-rf path)))
+    (and
+      (check (equal at-limit (res/Ok loose)) "loose ref accepts exactly 4096 bytes")
+      (check (equal oversized (res/Err "git: file exceeds size limit")) "loose ref rejects 4097 bytes")
+      (check (equal malformed (res/Err "git: empty ref file")) "malformed loose ref returns parse error")
+      (check (and made-dir (equal fallback (res/Ok packed))) "loose ref directory falls back to packed ref"))))
+
 ;; R58 Bug 5: loose object whose valid zlib framing exceeds max-object-bytes + 4096 must still read under max-object-bytes.
 (def- test-r58-loose-overhead ((git-bin str) (r2 str)) -> bool (!io !fs !exec !try)
   (let* ((payload (repeat-byte-str 90 65450 (strbuf-new 65450)))
@@ -450,17 +472,31 @@
          ;; 851 stored blocks of 77 bytes -> 65461 + 851*5 + 6 = 69722 B (> 65536 + 4096 = 69632 B)
          (zbytes (zlib-stored-chunked raw 77))
          (dir2 (sh/path-join (sh/path-join r2 ".git/objects") (sub hex 0 2)))
+         (path (sh/path-join dir2 (sub hex 2 40)))
          (_mk (sh/mkdir-p dir2))
-         (_wr (write-file (sh/path-join dir2 (sub hex 2 40)) zbytes))
+         (_wr (write-file path zbytes))
          (git-sz (chomp (git-cmd git-bin r2 (list "cat-file" "-s" hex) "1700000700" "")))
          (lim (obj/limits-with-max-object-bytes (g/default-limits) 65536))
-         (repo (match (gfs/git-open-repo-with r2 lim) ((res/Ok r) r) ((res/Err m) (error m)))))
+         (repo (match (gfs/git-open-repo-with r2 lim) ((res/Ok r) r) ((res/Err m) (error m))))
+         (valid (gfs/git-fs-read-object repo oid))
+         (_truncated (write-file path (sub zbytes 0 (fx- (len zbytes) 1))))
+         (truncated (gfs/git-fs-read-object repo oid))
+         (_oversized (write-file path (repeat-byte-str 0 69889 (strbuf-new 69889))))
+         (oversized (gfs/git-fs-read-object repo oid))
+         (_remove (sh/rm-rf path))
+         (missing (gfs/git-fs-read-object repo oid))
+         (_mkdir (sh/mkdir-p path))
+         (directory (gfs/git-fs-read-object repo oid)))
     (and
       (check (fx> (len zbytes) (fx+ 65536 4096)) "R58 Bug5 fixture exceeds +4096 overhead")
       (check (equal git-sz "65450") "R58 Bug5 git accepts loose object")
-      (check (match (gfs/git-fs-read-object repo oid)
+      (check (match valid
                ((res/Ok o) (and (fx= (obj/gitobject-size o) 65450) (equal (obj/gitobject-data o) payload)))
-               ((res/Err _) nil)) "R58 Bug5 git-fs-read-object reads valid >+4096-overhead loose object"))))
+               ((res/Err _) nil)) "R58 Bug5 git-fs-read-object reads valid >+4096-overhead loose object")
+      (check (res/err-p truncated) "truncated loose object returns parse error")
+      (check (equal oversized (res/Err "git: file exceeds size limit")) "loose object rejects input over size limit")
+      (check (equal missing (res/Err (cat "git: object not found: " hex))) "loose object missing error")
+      (check (equal directory (res/Err (cat "git: not a regular file: " path))) "loose object directory error"))))
 
 ;; Run all live oracle phases inside temp workspace td: loose, aggressive OFS_DELTA, REF_DELTA, multi-pack,
 ;; index v3, worktree, bare repo, merge-base, ancestor, tree diff, and hardening regressions.
