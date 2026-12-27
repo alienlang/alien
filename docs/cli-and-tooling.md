@@ -680,7 +680,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     (`max-meta-blocks` up to `2^60 - 1` never overflows 61-bit fixnums), error-slot clearing, `flac-valid?`,
     and error-unchanged canonical silent encoder destination safety from 4 concrete witness theorems;
     validates framing, metadata chain & first frame sync header/CRC-8 while
-    [`lib/flac.aln`](../lib/flac.aln) handles full multi-frame LPC/Rice decoding, MD5, and per-frame CRC-16;
+    [`lib/sound_mods/flac.aln`](../lib/sound_mods/flac.aln) handles full multi-frame LPC/Rice decoding, MD5, and per-frame CRC-16;
     rejecting `sample_rate == 0` / `frame_samples == 0` are strict audio-only policies beyond RFC 9639).
   - `verify-jpeg-checked` pins Lean 4.36.0 and verifies zero-drift mechanical `alien-lean` extraction (73/73
     typed roots; companion `*Proof.lean` carries `0` `AValModel` and `0 eval*_eq`, while generated
