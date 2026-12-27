@@ -70,15 +70,33 @@
         (chk-out-ch ctx ch (at got ch) (at want ch) 0)
         (chk-outs ctx got want (fx+ ch 1)))))
 
-  ;; Verify one memory region's observed elements against expected hex strings (with NaN canonicalization).
-  (def- chk-reg-elems ((ctx str) (rname str) (elem str) (got (vec any)) (want (vec any)) (i i64)) -> bool
+  ;; Byte width of element tag `elem`, or 0 for an unknown tag.
+  (def- elem-bytes ((elem str)) -> i64
+    (cond ((or (equal elem "f32") (equal elem "i32")) 4)
+          ((or (equal elem "f64") (equal elem "i64")) 8)
+          ((equal elem "i16") 2)
+          (t 0)))
+
+  ;; Read the little-endian element at byte `off` of hex bytes `h` as big-endian hex.
+  ;; `n` counts the bytes still to place, starting from the most significant one.
+  (def- le-elem-hex ((h str) (off i64) (n i64) (acc str)) -> str
+    (if (fx<= n 0) acc
+      (let ((b (fx+ off (fx- n 1))))
+        (le-elem-hex h off (fx- n 1) (cat acc (sub h (fx* b 2) (fx* (fx+ b 1) 2)))))))
+
+  ;; Verify one memory region's raw hex bytes against expected element hex (with NaN canonicalization).
+  (def- chk-reg-elems ((ctx str) (rname str) (elem str) (got str) (want (vec any)) (i i64)) -> bool
     (if (fx>= i (len want))
       t
-      (let* ((raw (str (at got i)))
+      (let* ((sz (elem-bytes elem))
+             (_k (chk (fx> sz 0) ctx (cat "unknown elem " elem)))
+             (_l (chk (fx= (len got) (fx* (fx* (len want) sz) 2)) ctx
+                      (cat "region " rname " byte length: got=" (str (len got))
+                           " want=" (str (fx* (fx* (len want) sz) 2)))))
+             (raw (le-elem-hex got (fx* i sz) sz ""))
              (g (cond ((equal elem "f32") (canon-f32-hex raw))
                       ((equal elem "f64") (canon-f64-hex raw))
-                      ((or (equal elem "i32") (equal elem "i64") (equal elem "i16")) raw)
-                      (t (error (cat "[FAIL] " ctx ": unknown elem " elem))))))
+                      (t raw))))
         (chk-eq-s ctx (cat "region " rname "[" (str i) "] (" elem ")") g (str (at want i)))
         (chk-reg-elems ctx rname elem got want (fx+ i 1)))))
 

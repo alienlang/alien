@@ -15,7 +15,6 @@ const WEB_DIR = path.join(REPO_ROOT, "ext/audio_rt/web");
 const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8", ".wasm": "application/wasm" };
 const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const isoHdrs = (iso, ct) => ({ "Cache-Control": "no-store", ...(ct ? { "Content-Type": ct } : {}), ...(iso ? { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp", "Cross-Origin-Resource-Policy": "same-origin" } : {}) });
-const isWasmMagic = (b) => b.length >= 4 && b[0] === 0 && b[1] === 97 && b[2] === 115 && b[3] === 109;
 const listen = (fn) => new Promise((res, rej) => { const s = http.createServer(fn); s.on("error", rej); s.listen(0, "127.0.0.1", () => res({ server: s, port: s.address().port })); });
 
 function startBundleServer(spec, iso) {
@@ -54,9 +53,9 @@ async function runHeadlessContract(spec) {
     const xn = Float32Array.from(cfg.eqNoise), n = xn.length, variants = {};
     const loadB = (k) => [JSON.parse(fs.readFileSync(spec[k].manifest, "utf8")), new Uint8Array(fs.readFileSync(spec[k].shared)), new Uint8Array(fs.readFileSync(spec[k].unshared))];
     for (const fv of ["shared", "unshared"]) {
-      let badProcName = false;
+      const procNames = [];
       const makeNode = (_c, name, opts) => {
-        if (name !== "adsp-audio-worklet") badProcName = true;
+        procNames.push(name);
         const [mp, pp] = makePortPair(); nextPort = pp;
         const proc = new ProcCls({ processorOptions: opts.processorOptions }); nextPort = null;
         return { port: mp, proc, connect() {}, disconnect() {}, addEventListener() {} };
@@ -88,17 +87,15 @@ async function runHeadlessContract(spec) {
       studio.sendParamEvents(synB, [{ target: 5, value: 440 / 48000, offset: 0 }, { target: 69, value: 0.8, offset: 0 }]);
       const pkNote = await peakOf(synB, 32); await synB.retire();
       const [m64, s64, u64] = loadB("gain_mix_64");
-      if (!m64 || m64.max_frames !== 64 || !isWasmMagic(s64) || !isWasmMagic(u64)) throw new Error("invalid gain_mix_64 fixture");
       let rej64 = false, rej64Msg = "";
       try { await createAdspWorklet(fakeCtx, m64, { wasmShared: s64, wasmUnshared: u64 }, { crossOriginIsolated: fv === "shared", forceVariant: fv, createWorkletNode: makeNode }); }
       catch (e) { rej64 = true; rej64Msg = String(e?.message || e); }
-      variants[fv] = { badProcName, picked: picked?.variant || "", gmHasIn, gmOut, brc, yFlat, eqBank, eqAdm, eqRc, yEq, prc, pkBoot, pkNote, rej64, rej64Msg };
+      variants[fv] = { procNames, picked: picked?.variant || "", gmHasIn, gmOut, brc, yFlat, eqBank, eqAdm, eqRc, yEq, prc, pkBoot, pkNote, rej64, rej64Msg, fix64: [m64?.max_frames ?? null, Array.from(s64.slice(0, 4)), Array.from(u64.slice(0, 4))] };
     }
     const fakeTbl = Array.from({ length: 4 }, (_, id) => ({ id, length: 1056 }));
     const convTbls = studio.buildConvolverSetupTables("hall", fakeTbl), cvOpt = studio.studioBundleOptions("convolver_1s", { tables: fakeTbl }, 48000, "hall");
-    const convOk = convTbls.length === 4 && convTbls.every((t, i) => t.id === i && t.values.length === 1056 && Number.isFinite(t.values[0]));
-    const convMatch = Array.isArray(cvOpt.setupTables) && cvOpt.setupTables.length === 4 && cvOpt.setupTables.every((t, i) => t.id === convTbls[i].id && t.values.length === convTbls[i].values.length && t.values.every((v, k) => v === convTbls[i].values[k]));
-    return { variants, convOk, convMatch };
+    const tbls = (xs) => Array.isArray(xs) ? xs.map((t) => [t.id, Array.from(t.values)]) : null;
+    return { variants, conv: tbls(convTbls), cvSetup: tbls(cvOpt.setupTables) };
   } finally { fs.rmSync(tmpDir, { recursive: true, force: true }); }
 }
 
@@ -112,19 +109,18 @@ async function runPlaywright(urls, studioUrls, eng) {
       await p.goto(u, { waitUntil: "domcontentloaded" });
       await p.waitForFunction(() => Boolean(globalThis.__ADSP_CERT_RESULT__), null, { timeout: 60000 });
       const res = await p.evaluate(() => globalThis.__ADSP_CERT_RESULT__);
-      if (errs.length) res.errors.push(...errs); results.push({ engine: eng, ...res }); await p.close();
+      results.push({ engine: eng, ...res, pageErrors: errs }); await p.close();
     }
     for (const st of studioUrls) {
       const p = await browser.newPage({ viewport: { width: 390, height: 844 } }), errs = []; p.on("pageerror", (e) => errs.push(String(e)));
       await p.goto(st.url, { waitUntil: "networkidle" });
-      const ov = await p.evaluate(() => document.documentElement.scrollWidth - window.innerWidth), expTr = st.mode === "shared" ? "SharedArrayBuffer" : "MessagePort";
+      const ov = await p.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       await p.click("#btn-start"); await p.waitForFunction(() => document.getElementById("m-rtf")?.textContent?.trim() === "19 / 19", null, { timeout: 60000 });
-      const trText = (await p.textContent("#m-transport")) || "";
+      const trText = (await p.textContent("#m-transport")) || "", rtfText = ((await p.textContent("#m-rtf")) || "").trim();
       await p.click('.ir-btn[data-ir="plate"]'); await p.waitForFunction(() => (document.getElementById("status-pill")?.textContent || "").includes("1s Convolver IR active: plate") && Boolean(document.querySelector('.ir-btn[data-ir="plate"].active')), null, { timeout: 30000 });
       await p.click("#btn-voice-run");
-      const statusText = (await p.textContent("#status-pill")) || "", trOk = trText.includes(expTr), stErr = /error:/i.test(statusText);
-      const ok = errs.length === 0 && ov <= 0 && trOk && !stErr;
-      results.push({ engine: eng, mode: `studio-${st.mode}`, ok, checks: [`studio 19/19 (${st.mode}, ${trText})`, `390px overflow=${ov}px`, `status=${statusText}`], rtf: {}, errors: ok ? [] : [...errs, ...(ov > 0 ? [`overflow: ${ov}px`] : []), ...(trOk ? [] : [`transport mismatch: ${trText}`]), ...(stErr ? [`status error: ${statusText}`] : [])] });
+      const statusText = (await p.textContent("#status-pill")) || "";
+      results.push({ engine: eng, mode: `studio-${st.mode}`, studio: [errs, ov, rtfText, trText, statusText] });
       await p.close();
     }
   } finally { await browser.close(); }
@@ -156,7 +152,7 @@ async function runChromeCdp(chromeBin, urls, studioUrls) {
       ws.close(); return null;
     };
     for (const u of urls) { const c = await openEval(u, "globalThis.__ADSP_CERT_RESULT__ ? JSON.stringify(globalThis.__ADSP_CERT_RESULT__) : ''"); if (!c) throw new Error("CDP cert timeout " + u); results.push({ engine: "chromium-cdp", ...c }); }
-    for (const st of studioUrls) { const expTr = st.mode === "shared" ? "SharedArrayBuffer" : "MessagePort"; const c = await openEval(st.url, `(()=>{const byId=id=>document.getElementById(id);if(document.readyState==='complete'&&!window.__cs){const b=byId('btn-start');b?.click();window.__cs=!!b;}const r=byId('m-rtf'),st=byId('status-pill')?.textContent||'',tr=byId('m-transport')?.textContent||'';if(r&&r.textContent.trim()==='19 / 19'&&!window.__ir){window.__ir=1;document.querySelector('.ir-btn[data-ir="plate"]')?.click();}if(window.__ir&&st.includes('1s Convolver IR active: plate')&&document.querySelector('.ir-btn[data-ir="plate"].active')){const ok=tr.includes(${JSON.stringify(expTr)})&&!/error:/i.test(st);return JSON.stringify({ok,mode:'studio-${st.mode}',checks:['studio 19/19 (${st.mode}, '+tr+')',st],rtf:{},errors:ok?[]:['mismatch: '+tr+' / '+st]});}return ''})()`); if (!c) throw new Error("CDP studio timeout " + st.url); results.push({ engine: "chromium-cdp", ...c }); }
+    for (const st of studioUrls) { const c = await openEval(st.url, `(()=>{const byId=id=>document.getElementById(id);if(document.readyState==='complete'&&!window.__cs){const b=byId('btn-start');b?.click();window.__cs=!!b;}const r=byId('m-rtf'),st=byId('status-pill')?.textContent||'',tr=byId('m-transport')?.textContent||'';if(r&&r.textContent.trim()==='19 / 19'&&!window.__ir){window.__ir=1;document.querySelector('.ir-btn[data-ir="plate"]')?.click();}if(window.__ir&&st.includes('1s Convolver IR active: plate')&&document.querySelector('.ir-btn[data-ir="plate"].active')){return JSON.stringify({mode:'studio-${st.mode}',studio:[null,null,r?r.textContent.trim():'',tr,st]});}return ''})()`); if (!c) throw new Error("CDP studio timeout " + st.url); results.push({ engine: "chromium-cdp", ...c }); }
   } finally { proc.kill("SIGTERM"); }
   return results;
 }
@@ -175,7 +171,7 @@ try {
     if (stuStd && stuIso) {
       const shaHex = async (u8) => Array.from(new Uint8Array(await webcrypto.subtle.digest("SHA-256", u8)), (x) => x.toString(16).padStart(2, "0")).join("");
       const [rH, rI, rM] = await Promise.all([fetch(stuStd.url), fetch(stuIso.url), fetch(`http://127.0.0.1:${stuStd.port}/studio_manifest.json`)]);
-      const checks = await Promise.all((cfg.studioFetchList || []).map(async (f) => { const r = await fetch(`http://127.0.0.1:${stuStd.port}/${f}`), b = new Uint8Array(await r.arrayBuffer()); return [r.ok, isWasmMagic(b), await shaHex(b)]; }));
+      const checks = await Promise.all((cfg.studioFetchList || []).map(async (f) => { const r = await fetch(`http://127.0.0.1:${stuStd.port}/${f}`), b = new Uint8Array(await r.arrayBuffer()); return [r.ok, Array.from(b.slice(0, 4)), await shaHex(b)]; }));
       out.studio = { htmlOk: rH.ok, html: await rH.text(), manifestOk: rM.ok, manifestText: await rM.text(), isoCoop: rI.headers.get("cross-origin-opener-policy") || "", isoCoep: rI.headers.get("cross-origin-embedder-policy") || "", checks };
     }
     process.stdout.write(JSON.stringify(out) + "\n");
