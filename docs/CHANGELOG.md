@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Unicode scans use in-bounds word checks before continuing long ASCII runs, with a separate entry scan for whole
+  strings. Word segmentation batches ASCII letters and digits and consumes the following space when it is already
+  in the loaded word.
+
 - **Context-Parallel Ring Attention backward workspace reclamation & live 2x A100 certification:**
   Released the full BF16 layer weight slab (`w-lay`) and pre-attention RMSNorm activation (`h1`)
   prior to `ring-attn-alloc-bwd!` in `lib/ml/train_mods/cp_train_8gpu.aln` (re-casting only the

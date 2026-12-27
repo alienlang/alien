@@ -12,9 +12,9 @@
     ((fx= (fxand n 1) 0) (rep (cat s s) (fxshr n 1)))
     (t (cat s (rep (cat s s) (fxshr n 1))))))
 
-;; Verifies zero-alloc strict-slice valid-to and count-cps across 0..35B lengths with poison bytes right at hi < len(s).
+;; Verifies zero-alloc strict-slice valid-to and count-cps across 0..97B lengths with poison bytes right at hi < len(s).
 (def- utf8-slice-boundary-ok? ((k i64)) -> bool
-  (if (fx> k 35)
+  (if (fx> k 97)
     t
     (let* ((pad (rep "a" k))
            (ff (bytes-byte 255))
@@ -63,10 +63,29 @@
          (fx= (u8/bad-len bad 5 9) 2)
          (match (u8/sanitize bad) ((res/Ok s) (equal s want)) (_ nil)))))
 
+;; Counts a complete input without presuming a valid ASCII prefix.
+(def- checked-count ((s str)) -> i64
+  (u8/valid-count s 0 (len s)))
+
+;; Counts all UTF-8 widths in one scan and identifies the first malformed byte.
+(def- utf8-valid-count-ok? () -> bool
+  (let* ((prefix (rep "a" 65))
+         (tail (cat (bytes-byte 194) (bytes-byte 128)
+                    (bytes-byte 224) (bytes-byte 160) (bytes-byte 128)
+                    (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191)))
+         (s (cat prefix tail)))
+    (and (fx= (checked-count "") 0)
+         (fx= (checked-count s) 68)
+         (fx= (u8/valid-count s (len prefix) (len s)) 68)
+         (fx= (checked-count (cat s (bytes-byte 192) (bytes-byte 175) tail)) -75)
+         (fx= (checked-count (cat prefix (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))) -66)
+         (fx= (checked-count (cat prefix (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))) -66))))
+
 ;; Runs all pure UTF-8 strict-slice, stack-safety, and codec checks.
 (def main () -> str
   (cond
     ((not (utf8-slice-boundary-ok? 0)) "FAIL: utf8 strict-slice boundaries")
     ((not (utf8-slice-stack-ok?)) "FAIL: utf8 alternating strict-slice stack safety")
+    ((not (utf8-valid-count-ok?)) "FAIL: UTF-8 validating count")
     ((not (utf8-codec-ok?)) "FAIL: utf8 codec and sanitize checks")
     (t "ALL_TESTS_PASSED")))

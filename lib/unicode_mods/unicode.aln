@@ -114,16 +114,16 @@
           ((pairp xs) (enc-loop xs (strbuf-new 64) 0))
           (t (res/Err "unicode: expected a list of code points"))))
 
-  ;; Number of scalars in x (single SIMD scan for pure ASCII, zero redundant prefix scans on mixed text).
+  ;; Counts scalars and reports the first malformed byte in one validating pass.
   (def (utf8-count a) ((x a)) -> (res/Result i64 str)
     (with-str x s
-      (let* ((n (len s)) (p (bytes-find-non-ascii s 0)))
-        (if (fx>= p n)
-          (res/Ok n)
-          (let ((j (u/valid-to s p n)))
-            (if (fx>= j n)
-              (res/Ok (u/count-cps s p n p))
-              (res/Err (cat "unicode: invalid UTF-8 at byte " (str j)))))))))
+      (let* ((n (len s)) (i (u/ascii-start s n)))
+        (if (fx= i n)
+          (res/Ok i)
+          (let ((k (u/valid-count s i n)))
+            (if (fx>= k 0)
+              (res/Ok k)
+              (res/Err (cat "unicode: invalid UTF-8 at byte " (str (fx- -1 k))))))))))
 
   ;; True when i is an exact integer index into string x.
   (def- (index-in? a b) ((x a) (i b)) -> bool

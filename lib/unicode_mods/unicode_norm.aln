@@ -64,30 +64,47 @@
              0))
           (t (let ((d (u/dec s i n))) (if (and (fx> d 0) (clean-supp? f (fxshr d 3))) 4 0)))))))
 
-  ;; Skips the code points from byte i that are boundaries under form f: ASCII runs (the SIMD scanner after 16
-  ;; bytes; run counts the ASCII bytes just passed), and two- and three-byte scalars below lo or with the form's quick
-  ;; bit, decided inline; four-byte scalars go through clean-len. Returns the offset of the first code point that is
-  ;; not a boundary (or is ill-formed), or n.
-  (def- skip-clean ((s str) (n i64) (f i64) (lo i64) (bit i64) (i i64) (run i64)) -> i64
+  ;; True when the two-byte scalar at the start of a word is a clean boundary.
+  ;; U+00C0 through U+00FF have class zero and no compatibility decomposition.
+  (def- clean-pair? ((w i64) (lo i64) (bit i64)) -> bool
+    (and (u/w2? w) (fx> (fxand w 30) 0)
+         (let ((cp (u/cp2 (fxand w 255) (fxshr w 8))))
+           (or (fx< cp lo)
+               (and (fx>= cp 192) (fx< cp 256) (fx> (fxand bit 5) 0))
+               (fx> (fxand (nd/norm-qbits cp) bit) 0)))))
+
+  ;; Skips normalization boundaries using word loads for ASCII runs and quick checks for multibyte scalars.
+  ;; Returns the first byte offset that is not a boundary (or is ill-formed), or n.
+  (def- skip-clean ((s str) (n i64) (f i64) (lo i64) (bit i64) (i i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (byte s i)))
+      (let* ((word? (fx<= (fx+ i 7) n))
+             (w (if word? (bytes-u56-at s i) (byte s i)))
+             (b (fxand w 255)))
         (cond
           ((fx< b 128)
-           (if (fx< run 16)
-             (skip-clean s n f lo bit (fx+ i 1) (fx+ run 1))
-             (skip-clean s n f lo bit (bytes-find-non-ascii s i) 0)))
+           (cond
+             ((not word?) (skip-clean s n f lo bit (fx+ i 1)))
+             ((and (fx> (fxand w 32768) 0) (clean-pair? (fxshr w 8) lo bit)) (skip-clean s n f lo bit (fx+ i 3)))
+             (t
+              (let ((m (fxand w 36170086419038336)))
+                (if (fx= m 0)
+                  (skip-clean s n f lo bit (u/ascii-step7 s n i w))
+                  (let* ((k (fxshr (i64-ctz m) 3))
+                         (j (fx+ i k)))
+                    (skip-clean s n f lo bit
+                      (if (clean-pair? (fxshr w (fxshl k 3)) lo bit) (fx+ j 2) j))))))))
           ((and (fx< b 224) (fx>= b 194) (fx< (fx+ i 1) n))
-           (let ((c (byte s (fx+ i 1))))
+           (let ((c (if word? (fxand (fxshr w 8) 255) (byte s (fx+ i 1)))))
              (if (and (fx= (fxand c 192) 128) (let ((cp (u/cp2 b c))) (or (fx< cp lo) (fx> (fxand (nd/norm-qbits cp) bit) 0))))
-               (skip-clean s n f lo bit (fx+ i 2) 0)
+               (skip-clean s n f lo bit (fx+ i 2))
                i)))
           ((and (fx>= b 224) (fx< b 240) (fx< (fx+ i 2) n))
            (let ((c1 (byte s (fx+ i 1))) (c2 (byte s (fx+ i 2))))
              (if (and (fx= (fxand c2 192) 128) (u/ok3 b c1) (fx> (fxand (nd/norm-qbits (u/cp3 b c1 c2)) bit) 0))
-               (skip-clean s n f lo bit (fx+ i 3) 0)
+               (skip-clean s n f lo bit (fx+ i 3))
                i)))
-          ((fx>= b 240) (let ((k (clean-len s n f lo bit i))) (if (fx= k 0) i (skip-clean s n f lo bit (fx+ i k) 0))))
+          ((fx>= b 240) (let ((k (clean-len s n f lo bit i))) (if (fx= k 0) i (skip-clean s n f lo bit (fx+ i k)))))
           (t i)))))
 
   ;; Scalar of the well-formed four-byte sequence in the low bytes of word w.
@@ -155,7 +172,7 @@
   ;; or 6-24B 3-byte clean runs (CJK/Hangul/Devanagari/Kana), trailing ASCII, and in-order quick-check Yes marks.
   (def- skip-nfc ((s str) (n i64) (i i64) (last i64)) -> i64
     (if (fx> (fx+ i 7) n)
-      (skip-clean s n 0 768 1 i 0)
+      (skip-clean s n 0 768 1 i)
       (let ((w (bytes-u56-at s i)))
         (cond
           ((fx= (fxand w 128) 0)
@@ -163,7 +180,7 @@
              (skip-nfc s n
                (if (fx= m 0)
                  (if (and (fx<= (fx+ i 14) n) (fx= (fxand (bytes-u56-at s (fx+ i 7)) 36170086419038336) 0))
-                   (bytes-find-non-ascii s (fx+ i 14))
+                   (u/ascii-skip s (fx+ i 14) n)
                    (fx+ i 7))
                  (fx+ i (fxshr (i64-ctz m) 3)))
                0)))
@@ -230,7 +247,7 @@
   ;; or two 3-byte clean boundaries per load, trailing ASCII, and in-order quick-check Yes combining marks.
   (def- skip-nfd ((s str) (n i64) (i i64) (last i64)) -> i64
     (if (fx> (fx+ i 7) n)
-      (skip-clean s n 1 192 2 i 0)
+      (skip-clean s n 1 192 2 i)
       (let ((w (bytes-u56-at s i)))
         (cond
           ((fx= (fxand w 128) 0)
@@ -238,7 +255,7 @@
              (skip-nfd s n
                (if (fx= m 0)
                  (if (and (fx<= (fx+ i 14) n) (fx= (fxand (bytes-u56-at s (fx+ i 7)) 36170086419038336) 0))
-                   (bytes-find-non-ascii s (fx+ i 14))
+                   (u/ascii-skip s (fx+ i 14) n)
                    (fx+ i 7))
                  (fx+ i (fxshr (i64-ctz m) 3)))
                0)))
@@ -327,7 +344,7 @@
     (case f
       (0 (skip-nfc s n i last))
       (1 (skip-nfd s n i last))
-      (else (skip-clean s n f (clean-below f) (fxshl 1 f) i 0))))
+      (else (skip-clean s n f (clean-below f) (fxshl 1 f) i))))
 
   ;; u/dec of the code point at byte j, decoding well-formed two- and three-byte sequences straight from the word
   ;; read there (overlong forms and surrogates go through u/dec, which rejects them).
@@ -865,7 +882,7 @@
   (def- scan-compat ((s str) (n i64) (f i64) (i i64) (seg i64) (copied i64) (out !strbuf)) -> (res/Result str str)
     (if (fx>= i n)
       (finish-clean s n copied out)
-      (let ((j (skip-clean s n f (clean-below f) (fxshl 1 f) i 0)))
+      (let ((j (skip-clean s n f (clean-below f) (fxshl 1 f) i)))
         (if (fx>= j n)
           (finish-clean s n copied out)
           (let* ((s0 (if (fx= j i) seg (seg-before s copied j)))
@@ -1111,10 +1128,10 @@
   ;; Maybe segment before proving it unchanged, so the result is checked against s), Err for ill-formed UTF-8 or a
   ;; result over 64 MiB.
   (def normalize ((s str) (f i64)) -> (res/Result str str)
-    (let ((n (len s)))
-      (if (fx>= (bytes-find-non-ascii s 0) n)
+    (let* ((n (len s)) (i (u/ascii-start s n)))
+      (if (fx>= i n)
         (res/Ok s)
-        (let ((j (skip s n f 0 0)))
+        (let ((j (skip s n f i 0)))
           (if (fx>= j n)
             (res/Ok s)
             (let* ((p (if (fx= j 0) 0 (seg-before s 0 j)))
