@@ -5,7 +5,7 @@
 
 (module sh
   (export getenv getenv-or getenv-many
-          dirname basename path-join cwd realpath realpath-existing abs-path
+          dirname basename path-join cwd realpath realpath-existing abs-path win-abs-path
           exists-p file-p dir-p exec-p symlink-p file-size
           files-equal-p read-file-or write-atomic
           mkdir-p rm-rf rm-rf-allowed-p safe-scratch-dir-p resolve-scratch-dir cp-file copy-tree chmod hardlink
@@ -503,6 +503,9 @@
 
   ;; Return the process's physical current working directory via sys-getcwd (zero forks), or nil if CWD is unlinked/too long.
   ;; Windows spells it C:\work or \\server\share\work. Where /proc is absent, an unlinked CWD raises instead.
+  ;; The link text is looked up, not judged by its spelling: getcwd still names the /proc directory of an ended process.
+  ;; That costs the same however large the directory is. A parent that cannot be searched raises, and so does a text that
+  ;; names some other directory while getcwd fails.
   (def cwd () -> (? str) !fs-ro
     (let* ((st (sys-lstat "/proc/self/cwd"))
            (rl (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960)) (or (sys-readlink "/proc/self/cwd") "") nil)))
@@ -600,20 +603,22 @@
   (def- win-norm-below ((r (? (pair str i64))) (s str) (pos i64)) -> (? str)
     (if (null r) nil (win-norm-loop (car r) s pos (len s) nil)))
 
-  ;; Absolute Windows path for path under working directory d. C:name is relative to d only when d is on C:, since
-  ;; the directories of the other drives live in variables this module cannot read, so those return nil.
-  (def- win-abs-path ((path str) (d str)) -> (? str)
-    (let* ((abs (or (win-drive-root-p path) (win-two-sep-p path)))
-           (r (win-root (if abs path d))))
-      (cond
-        ((null r) nil)
-        (abs (win-norm-below r path (cdr r)))
-        ((win-sep-p (at path 0)) (win-norm-below r path 1))
-        ((win-drive-p path)
-         (if (and (win-drive-root-p d) (fx= (fxand (at path 0) 223) (fxand (at d 0) 223)))
-           (win-norm-below r (cat d "\\" (sub path 2 (len path))) (cdr r))
-           nil))
-        (t (win-norm-below r (cat d "\\" path) (cdr r))))))
+  ;; Absolute Windows path for path under working directory d, by lexical rules that need no Windows host. Only an
+  ;; absolute path may have a nil d. C:name is relative to d only when d is on C:, since the directories of the other
+  ;; drives live in variables this module cannot read, so those return nil. So does a NUL in either string.
+  (def win-abs-path ((path (? str)) (d (? str))) -> (? str)
+    (if (not (and (stringp path) (valid-nonempty-str-p path) (or (null d) (valid-nonempty-str-p d))))
+      nil
+      (let* ((abs (or (win-drive-root-p path) (win-two-sep-p path))) (dir (or d "")) (r (win-root (if abs path dir))))
+        (cond
+          ((null r) nil)
+          (abs (win-norm-below r path (cdr r)))
+          ((win-sep-p (at path 0)) (win-norm-below r path 1))
+          ((win-drive-p path)
+           (if (and (win-drive-root-p dir) (fx= (fxand (at path 0) 223) (fxand (at dir 0) 223)))
+             (win-norm-below r (cat dir "\\" (sub path 2 (len path))) (cdr r))
+             nil))
+          (t (win-norm-below r (cat dir "\\" path) (cdr r)))))))
 
   ;; Double s until it is 4 KiB long.
   (def- grow-4k ((s str)) -> str (if (fx>= (len s) 4096) s (grow-4k (cat s s))))

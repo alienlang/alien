@@ -1,0 +1,80 @@
+;;; Actor and networking workload for the Windows parity suite, built with --acr.
+;;; Ports and timings stay out of the output, so Linux and Windows runs can be compared byte for byte.
+
+(import acr_net :as net)
+
+;; Fail with a label when a step does not hold.
+(def- need ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "acr fixture FAIL: " label))))
+
+;; Square one value for the parallel map.
+(def- square ((n i64)) -> i64 (fx* n n))
+
+;; Echo actor that answers three messages and then stops.
+(def- echo ((parent pid) (left i64)) !actors
+  (if (fx<= left 0)
+    (send parent 'echo-done)
+    (let ((m (recv)))
+      (send parent (list 'echo m))
+      (echo parent (fx- left 1)))))
+
+;; Timer actor whose reply proves the reactor woke it.
+(def- tick ((parent pid)) !actors
+  (recv-match ((:after 20) (send parent 'ticked))))
+
+;; Collect messages until the echo actor and the timer have both reported.
+(def- collect ((seen (list any)) (want i64)) -> (list any) !actors
+  (if (fx>= (len seen) want)
+    seen
+    (let ((m (recv-match (x x) ((:after 10000) 'timeout))))
+      (collect (cons m seen) want))))
+
+;; Count echo replies, whose order against the timer is not fixed.
+(def- count-echoes ((msgs (list any)) (n i64)) -> i64
+  (if (null msgs)
+    n
+    (count-echoes (cdr msgs) (if (and (pairp (car msgs)) (eq (car (car msgs)) 'echo)) (fx+ n 1) n))))
+
+;; Read exactly want bytes, so TCP segmentation cannot change the result.
+(def- read-exact ((fd i64) (want i64) (acc str)) -> str !io
+  (if (fx>= (len acc) want)
+    acc
+    (let ((chunk (net/acr-tcp-read fd (fx- want (len acc)) 10000)))
+      (if (and (stringp chunk) (fx> (len chunk) 0))
+        (read-exact fd want (cat acc chunk))
+        (error "acr fixture FAIL: short TCP read")))))
+
+;; Server actor for one loopback connection.
+(def- serve ((lfd i64) (parent pid)) (!io !actors)
+  (let ((cfd (net/acr-tcp-accept lfd 10000)))
+    (need "accept" (not (null cfd)))
+    (let ((got (read-exact cfd 11 "")))
+      (need "server write" (fx= (net/acr-tcp-write cfd (cat "re:" got) 10000) 14))
+      (net/acr-tcp-close cfd)
+      (send parent (list 'served got)))))
+
+;; Run the actor, timer, parallel, and TCP loopback cases.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((me (self))
+         (e (spawn echo (list me 3)))
+         (_t (spawn tick (list me)))
+         (_1 (send e 42))
+         (_2 (send e "text"))
+         (_3 (send e (vec 1 "two" (list 3))))
+         (msgs (collect nil 5))
+         (echoes (count-echoes msgs 0))
+         (ticked (not (null (member 'ticked msgs))))
+         (lp (net/acr-tcp-listen 0)))
+    (need "listen" (not (null lp)))
+    (spawn serve (list (car lp) me))
+    (let* ((cfd (net/acr-tcp-connect "127.0.0.1" (cdr lp) 10000))
+           (_n (need "connect" (not (null cfd))))
+           (_w (need "client write" (fx= (net/acr-tcp-write cfd "hello alien" 10000) 11)))
+           (reply (read-exact cfd 14 ""))
+           (_c (net/acr-tcp-close cfd))
+           (served (recv-match (x x) ((:after 10000) 'timeout)))
+           (_l (net/acr-tcp-close (car lp))))
+      (print (list 'acr echoes ticked (pmap-vec square (vec 1 2 3 4 5 6 7 8))
+                   (par-let ((a (square 7)) (b (square 8))) (fx+ a b))
+                   reply served))
+      0)))

@@ -421,6 +421,14 @@
 (def helper-deleted-cwd-rooted () (!io !fs-ro)
   (print (format-sexp (list (sh/abs-path "/a/../b") (sh/abs-path "/") (sh/abs-path "//x/./y")))))
 
+;; Subprocess helper printing sh/cwd and sh/abs-path in whatever directory the caller chose.
+(def helper-print-cwd () (!io !fs-ro)
+  (print (format-sexp (list (sh/cwd) (sh/abs-path "rel")))))
+
+;; Subprocess helper that does list the working directory, so a trace without a listing means something.
+(def helper-list-cwd () (!io !fs-ro)
+  (print (pairp (sys-readdir "."))))
+
 ;; Exercise pure path manipulation and physical/lexical path resolution in sh.
 (def test-sh-paths (acc) (!io !fs-ro !exec)
   (let* ((cur (sh/cwd))
@@ -449,9 +457,60 @@
       (eq "zero-fork !fs-ro helper cwd + abs-path" (at zf 1) (sh/path-join cur "b"))
       (table sh/abs-path
         ("abs-path collapses .." "/a/c/d" "/a/b/../c/./d")
-        ("abs-path relative" (sh/path-join cur "leaf") "sub/../leaf"))
+        ("abs-path relative" (sh/path-join cur "leaf") "sub/../leaf")
+        ("abs-path // is the POSIX root" "/etc/passwd" "//tmp/x/../../etc/passwd")
+        ("abs-path drive-like name is relative" (sh/path-join cur "A:/foo") "A:/foo")
+        ("abs-path drive-like name with backslashes" (sh/path-join cur "A:\\x\\..\\y") "A:\\x\\..\\y")
+        ("abs-path share-like name is relative" (sh/path-join cur "\\\\srv\\share\\a") "\\\\srv\\share\\a")
+        ("abs-path keeps backslashes in a rooted name" "/a\\b\\..\\c" "/a\\b\\..\\c")
+        ("abs-path drops a segment that holds backslashes" "/d" "/a\\b/../d"))
       (eq "realpath /tmp" (sh/dir-p (sh/realpath "/tmp")) t)
       (eq "realpath rejects NUL" (sh/realpath (cat "/tmp" (bytes-byte 0) "x")) nil))))
+
+;; Windows path rules, checked on every host because sh/win-abs-path is pure: the root of a drive or a share never pops, and a malformed share is nil rather than a path on the current drive.
+(def test-sh-win-paths (acc) !io
+  (run-checks acc
+    (table sh/win-abs-path
+      ("win drive slashes" "Z:\\a\\c" "Z:/a/b/../c" nil)
+      ("win drive backslashes" "Z:\\a\\c" "Z:\\a\\b\\.\\..\\\\c\\" nil)
+      ("win drive root clamps .." "z:\\" "z:/../.." nil)
+      ("win relative" "Z:\\w\\b" "a\\..\\b" "Z:\\w")
+      ("win relative clamps .." "Z:\\b" "..\\..\\..\\b" "Z:\\w")
+      ("win relative on a drive root" "Z:\\b" "b" "Z:\\")
+      ("win dot is the directory" "Z:\\w" "." "Z:\\w\\")
+      ("win leading slash" "Z:\\a\\c" "/a\\b\\..\\c" "Z:\\w")
+      ("win leading backslash" "Z:\\c" "\\a\\..\\..\\c" "Z:\\w")
+      ("win drive-relative on the same drive" "Z:\\w\\a" "Z:a" "Z:\\w")
+      ("win drive-relative ignores letter case" "Z:\\w\\a" "z:a" "Z:\\w")
+      ("win bare drive is its directory" "Z:\\w" "Z:" "Z:\\w")
+      ("win drive-relative on another drive is nil" nil "Y:a" "Z:\\w")
+      ("win drive-relative under a share is nil" nil "Z:a" "\\\\srv\\share\\w"))
+    (table sh/win-abs-path
+      ("win share" "\\\\srv\\share\\a" "\\\\srv\\share\\a" "Z:\\w")
+      ("win share clamps .." "\\\\srv\\share\\b" "//srv/share/a/../../b" "Z:\\w")
+      ("win share root" "\\\\srv\\share\\" "\\\\srv\\share" "Z:\\w")
+      ("win leading slash on a share" "\\\\srv\\share\\a" "/a" "\\\\srv\\share\\w")
+      ("win relative on a share clamps .." "\\\\srv\\share\\b" "..\\..\\..\\b" "\\\\srv\\share\\w")
+      ("win server alone is nil" nil "\\\\srv" "Z:\\w")
+      ("win server without a share is nil" nil "\\\\srv\\" "Z:\\w")
+      ("win empty share is nil" nil "//srv//share/a" "Z:\\w")
+      ("win share named .. is nil" nil "\\\\srv\\..\\a" "Z:\\w")
+      ("win share named . is nil" nil "\\\\srv\\.\\a" "Z:\\w")
+      ("win three separators are nil" nil "\\\\\\srv\\share" "Z:\\w")
+      ("win two separators are nil" nil "//" "Z:\\w")
+      ("win verbatim path is nil" nil "\\\\?\\C:\\a" "Z:\\w")
+      ("win device is nil" nil "\\\\.\\NUL" "Z:\\w"))
+    (table sh/win-abs-path
+      ("win relative without a directory is nil" nil "a" nil)
+      ("win relative on a POSIX directory is nil" nil "a" "/w")
+      ("win leading slash on a POSIX directory is nil" nil "/a" "/w")
+      ("win relative on a drive without a root is nil" nil "a" "Z:")
+      ("win empty is nil" nil "" "Z:\\w")
+      ("win empty directory is nil" nil "a" "")
+      ("win nil is nil" nil nil "Z:\\w")
+      ("win NUL in the path is nil" nil (cat "Z:/a" (bytes-byte 0)) "Z:\\w")
+      ("win NUL in the directory is nil" nil "a" (cat "Z:\\w" (bytes-byte 0) "x"))
+      ("win NUL in an unused directory is nil" nil "Z:/a" (cat "Z:\\w" (bytes-byte 0))))))
 
 ;; Actor worker running sh/with-temp-dir with a failing thunk to verify cleanup and error re-raise without nested xa-try.
 (def wtd-err-worker (err-log) (!fs !exec !try !dyn)
@@ -548,6 +607,92 @@
           (ok "rm-rf unlinks bare symlink & preserves target"
               (and (sh/rm-rf sym-dir) (not (sh/symlink-p sym-dir)) (sh/file-p keep-file)))
           (call test-sh-fs-wtd td (car (sys-argv))))))))
+
+;; Check how sh/cwd tells a lost working directory from a live one: a directory that grew large before it was emptied and deleted, the /proc directory of an ended child, which getcwd still names, a live one whose name ends as the kernel marks deleted ones, and /proc, which is live, always has size 0 and must never be listed. A parent that cannot be searched must raise rather than read as lost.
+(def test-sh-cwd-lost (acc) (!io !fs !exec !try)
+  (sh/with-temp-dir "w12-cwd"
+    (lambda (td)
+      (with-subpaths td
+        ((big "big" mkdir) (odd "odd (deleted)" mkdir) (shut "shut" mkdir) (inner "shut/inner" mkdir) (log "trace.txt"))
+        (let* ((self-bin (car (sys-argv)))
+               (sh-in (lambda (dir script)
+                        (sh/exec-cmd (list "/bin/sh" "-c" (cat "cd -- \"$1\" && " script) "_" dir self-bin log) "")))
+               (fill "seq -f %0200g 3000 | xargs touch -- && [ \"$(ls | wc -l)\" -eq 3000 ]")
+               (big-r (sh-in big (cat fill " && find . -type f -delete && rmdir -- \"$1\" && exec \"$2\" --call helper-print-cwd")))
+               ;; Without a /proc that shows this process, sh/cwd raises in a deleted directory and no child starts here.
+               ;; The child names its own /proc directory, whose number differs from $! when a new PID namespace inherits
+               ;; /proc, and it never holds the output pipes. The trap kills and reaps it on every way out but the last,
+               ;; which has already done so before exec. A child that cannot open the FIFO leaves the shell waiting for a
+               ;; writer, so each run has a limit in seconds, and the second run gets a FIFO that nobody may write to.
+               (proc-ok (sh/dir-p "/proc/self/task"))
+               (dead-in (lambda (limit mode base)
+                         (sh/exec-env (list (cons "W12_CWD_RUN" td))
+                           (list "timeout" "-k" "1" limit "/bin/sh" "-c"
+                                 (cat "cd / && mkfifo -m \"$3\" -- \"$2.fifo\" || exit 9; trap 'kill -9 $!; wait $!' EXIT; trap 'exit 9' HUP INT TERM; "
+                                      "(cd -P /proc/self/task && pwd -P && exec sleep 60 >/dev/null) >\"$2.fifo\" 2>/dev/null & "
+                                      "read -r d <\"$2.fifo\" && cd \"$d\" || exit 9; kill -9 $!; wait $!; trap - EXIT; "
+                                      "[ ! -e \"$d\" ] && exec \"$1\" --call helper-print-cwd")
+                                 "_" self-bin (sh/path-join td base) mode) "")))
+               (dead-r (if proc-ok (dead-in "10" "600" "live") nil))
+               (stuck-r (if proc-ok (dead-in "2" "444" "stuck") nil))
+               (stuck-st (sys-stat (sh/path-join td "stuck.fifo")))
+               ;; Every process of both runs has the mark in its environment, and so does this scan, which must find
+               ;; only itself.
+               (marked (at (sh/exec-env (list (cons "W12_CWD_RUN" td))
+                             (list "/bin/sh" "-c" "exec grep -lsF -- \"W12_CWD_RUN=$1\" /proc/[0-9]*/environ" "_" td) "") 1))
+               (odd-r (sh-in odd "exec \"$2\" --call helper-print-cwd"))
+               (odd-gone-r (sh-in odd "rmdir -- \"$1\" && exec \"$2\" --call helper-print-cwd"))
+               (shut-r (sh-in inner "chmod 0 ..; [ -e \"$1\" ] && echo searchable; \"$2\" --call helper-print-cwd; r=$?; chmod 700 \"${1%/inner}\"; exit $r"))
+               (proc-r (sh-in "/proc" "exec \"$2\" --call helper-print-cwd"))
+               (strace (sh/which "strace"))
+               (traced (lambda (dir call)
+                         (at (sh/exec-in-dir dir nil (list strace "-f" "-o" log "-e" "trace=getcwd,getdents64" self-bin "--call" call) "") 0)))
+               (traces (and (stringp strace) (fx= (traced "/proc" "helper-list-cwd") 0)
+                            (has-sub-p (sh/read-file-or log "") "getdents64(")))
+               (trace-rc (if traces (traced "/proc" "helper-print-cwd") -1))
+               (trace (sh/read-file-or log "")))
+          (run-checks acc
+            (skip-unless proc-ok "[SKIP] cwd in a deleted directory and in the /proc directory of an ended child: no Linux /proc"
+              (ok "cwd/abs-path are nil in a deleted directory that had 3,000 entries" (rc-out-has-p big-r "(nil nil)"))
+              (ok "cwd/abs-path are nil in the /proc task directory of an ended child" (rc-out-has-p dead-r "(nil nil)"))
+              (ok-dac (dac-write-enforced-p) "a child that cannot open its FIFO fails the run within its limit"
+                (and (not (null stuck-st)) (fx= (fxand (nth 2 stuck-st) 511) 292)
+                     (fx= (at stuck-r 0) 124) (equal (at stuck-r 1) "")))
+              (ok "neither run leaves a process behind"
+                (and (has-sub-p marked "/environ\n") (fx= (string-find marked "\n" 0) (fx- (len marked) 1))))
+              (ok "cwd is nil once a directory called odd (deleted) is deleted" (rc-out-has-p odd-gone-r "(nil nil)")))
+            (ok "cwd names a live directory called odd (deleted)" (rc-out-has-p odd-r "/odd (deleted)\" "))
+            (ok "cwd raises below a directory that cannot be searched, and works there for root"
+              (if (has-sub-p (at shut-r 1) "searchable")
+                (rc-out-has-p shut-r "/shut/inner\" ")
+                (and (not (fx= (at shut-r 0) 0)) (equal (at shut-r 1) "") (has-sub-p (at shut-r 2) "I/O error"))))
+            (ok "cwd names the live, size-0 /proc" (rc-out-has-p proc-r "(\"/proc\" \"/proc/rel\")"))
+            (skip-unless traces "[SKIP] cwd never lists /proc: no strace that can trace a child"
+              (ok "cwd never lists /proc"
+                (and (fx= trace-rc 0) (has-sub-p trace "getcwd(") (not (has-sub-p trace "getdents64(")))))))))))
+
+;; Check that sh/cwd is nil when mounts or a chroot put the working directory out of reach: a lazy unmount, a mount over a parent, and a root that does not hold it. getcwd fails in the first and last, and still names the old path in the second.
+(def test-sh-cwd-unreachable (acc) (!io !fs !exec !try)
+  (sh/with-temp-dir "w12-ns"
+    (lambda (td)
+      (with-subpaths td
+        ((mnt "mnt" mkdir) (root "root" mkdir) (_rproc "root/proc" mkdir) (out "out" mkdir))
+        (let* ((ush (unshare-ok-p (list "-Urm")))
+               (in-ns (lambda (script)
+                        (if ush (sh/exec-cmd (list ush "-Urm" "/bin/sh" "-c" script "_" mnt root out (car (sys-argv))) "") (vec 1 "" ""))))
+               (mounted "mount -t tmpfs none \"$1\" && mkdir \"$1/sub\" && cd \"$1/sub\"")
+               (mounts (fx= (at (in-ns mounted) 0) 0))
+               (jail "cp \"$4\" \"$2/prog\" && mount --rbind /proc \"$2/proc\" && exec nsenter --root=\"$2\" --wd=\"$3\" /prog --call ")
+               (jails (fx= (at (in-ns (cat jail "helper-list-cwd")) 0) 0)))
+          (run-checks acc
+            (skip-unless mounts "[SKIP] cwd below an unmounted or hidden mount: unshare -Urm cannot mount"
+              (ok "cwd/abs-path are nil in a lazily unmounted directory"
+                (rc-out-has-p (in-ns (cat mounted " && umount -l \"$1\" && exec \"$4\" --call helper-print-cwd")) "(nil nil)"))
+              (ok "cwd/abs-path are nil when a mount hides the directory"
+                (rc-out-has-p (in-ns (cat mounted " && mount -t tmpfs none \"$1\" && exec \"$4\" --call helper-print-cwd")) "(nil nil)")))
+            (skip-unless jails "[SKIP] cwd outside a chroot: nsenter cannot start a program there"
+              (ok "cwd/abs-path are nil in a directory outside the chroot"
+                (rc-out-has-p (in-ns (cat jail "helper-print-cwd")) "(nil nil)")))))))))
 
 ;; Exercise dash-dir mktemp, deleted-CWD nil handling, non-deleting rm-rf root guards, and with-temp-dir cleanup.
 (def test-sh-fs-wtd (td self-bin acc) (!io !fs !exec !actors !try !dyn)
@@ -2114,7 +2259,7 @@
 ;; Run every sh, bench, and testkit test group and raise an error on any failure.
 (def main () (!io !fs !exec !actors !try !dyn)
   (let* ((res (run-suite (cons 0 0)
-                test-sh-env test-sh-paths test-sh-fs test-sh-discovery test-sh-exec
+                test-sh-env test-sh-paths test-sh-win-paths test-sh-cwd-lost test-sh-cwd-unreachable test-sh-fs test-sh-discovery test-sh-exec
                 test-sh-parallel test-bench test-testkit test-wave1-os test-lib-audit-os
                 test-sh-equals-env test-sh-mktemp-hardening test-sh-env-precedence
                 test-testkit-failclosed test-sh-argv-over-256 test-bench-runners-dangling-out-json
