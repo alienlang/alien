@@ -17,6 +17,7 @@
 
 (import result :as res)
 (import crypto :as cr)
+(import base32 :as b32)
 (import os.vault_access :as va)
 (import os.vault_ui_abi :as ui)
 (import os.vault_abi :as abi)
@@ -859,19 +860,7 @@
                                 (wasmvaultstate-next-rcpt-id st) (wasmvaultstate-receipts st))))
                      (write-out (commit-json (cat ",\"entry_id\":" (i64-str eid)) be1 s1 t) out-b out-cap)))))))))))))
 
-;; Base32 & RFC 4180 CSV helpers for Worker-internal live vault backup export (ZERO UI plaintext!).
-(def- b32-enc-loop ((b str) (i i64) (n i64) (buf i64) (bits i64) (sb !strbuf)) -> str
-  (let ((alpha "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"))
-    (cond
-      ((fx>= bits 5)
-       (let ((nb (fx- bits 5)))
-         (b32-enc-loop b i n buf nb (strbuf-push-byte! sb (byte alpha (fxand (fxshr buf nb) 31))))))
-      ((fx< i n)
-       (b32-enc-loop b (fx+ i 1) n (fxor (fxshl buf 8) (byte b i)) (fx+ bits 8) sb))
-      ((fx> bits 0)
-       (strbuf-to-str (strbuf-push-byte! sb (byte alpha (fxand (fxshl buf (fx- 5 bits)) 31)))))
-      (t (strbuf-to-str sb)))))
-
+;; RFC 4180 CSV helpers for Worker-internal live vault backup export (ZERO UI plaintext!).
 (def- csv-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n) (strbuf-to-str (strbuf-push-byte! sb 34))
     (let ((c (byte s i)))
@@ -901,7 +890,7 @@
                                    (t (cat "SH" "A1"))))
                       (totp-uri (if is-totp
                                   (cat "otpauth://totp/AlienKey?secret="
-                                       (b32-enc-loop (abi/vaultplainentry-secret ent) 0 (len (abi/vaultplainentry-secret ent)) 0 0 (strbuf-new 64))
+                                       (b32/base32-encode-ct (abi/vaultplainentry-secret ent) nil)
                                        "&algorithm=" alg-s
                                        "&digits=" (i64-str (abi/vaultplainentry-totp-digits ent))
                                        "&period=" (i64-str (abi/vaultplainentry-totp-period ent))) ""))
