@@ -328,6 +328,8 @@
       "tests/media/vp8l_mutants_test.aln" "tests/media/routing_scale_test.aln"
       "tests/media/w5_camera_test.aln" "tests/media/w5_admission_test.aln" "tests/media/wasm_parity_test.aln"
       "tests/media/wasm_web_sdk_checks.aln"
+      "tests/media/jpeg_thumb_test.aln" "tests/media/jpeg_thumb/fixtures.aln" "tests/media/jpeg_thumb/scaled.aln"
+      "tests/media/jpeg_thumb/parity.aln" "tests/media/jpeg_thumb/regressions.aln"
       "tests/media/webp_vp8_test.aln" "tests/media/webp_vp8/build.aln" "tests/media/webp_vp8/golden_checks.aln"
       "tests/stdlib/net/raft_test.aln" "tests/stdlib/net/raft_hostile_test.aln"
       "tests/stdlib/text/rope_crdt_test.aln" "tests/stdlib/text/rope_crdt_hostile_test.aln"
