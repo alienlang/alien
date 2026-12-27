@@ -90,6 +90,43 @@
                   ((res/Ok _) (res/Err (cat "chosen t+1 vector miscorrected n=" (str n) " i=" (str i))))
                   (_ (rs-trials c n k (fx+ i 1) (step r) (strbuf-push-str! rs-out w)))))))))))))
 
+;; Horner evaluation through gf-mul alone, high coefficient first when dir is 1 and last when it is -1.
+(def- eval-ref ((f g/GfField) (p str) (x i64) (j i64) (dir i64) (v i64)) -> i64
+  (if (or (fx< j 0) (fx>= j (len p))) v (eval-ref f p x (fx+ j dir) dir (fxxor (g/gf-mul f v x) (byte p j)))))
+
+;; True when the word vanishes at the roots alpha^(fcr + j), j < nsym, which defines the code without the codec's tables.
+(def- codeword? ((f g/GfField) (w str) (fcr i64) (j i64) (nsym i64)) -> bool
+  (or (fx>= j nsym) (and (fx= (eval-ref f w (g/gf-alpha f (fx+ fcr j)) 0 1 0) 0) (codeword? f w fcr (fx+ j 1) nsym))))
+
+;; Encodes n - nsym random bytes and repairs nsym erasures, then nsym / 2 errors.
+(def- rs-width? ((f g/GfField) (c rs/RsCodec) (fcr i64) (nsym i64) (n i64)) -> bool
+  (let ((data (random-bytes (fx+ 7 (fx* n nsym)) (fx- n nsym) (strbuf-new n))))
+    (match (rs/rs-encode-with c data)
+      ((res/Ok w)
+       (let ((er (damaged w (fx+ n nsym) 0 nsym)) (bad (damaged w (fx+ 3 nsym) (fxshr nsym 1) 0)))
+         (and (equal (sub w 0 (fx- n nsym)) data) (codeword? f w fcr 0 nsym)
+              (match (rs/rs-decode-with c w (i64-vec-make 0 0)) ((res/Ok p) (equal p data)) (_ nil))
+              (match (rs/rs-decode-with c (car er) (cdr er)) ((res/Ok p) (equal p data)) (_ nil))
+              (match (rs/rs-decode-with c (car bad) (cdr bad)) ((res/Ok p) (equal p data)) (_ nil)))))
+      (_ nil))))
+
+;; Every parity width around the 8-byte step and the 32-byte table group, at the shortest, a middle and the full length.
+(def- rs-widths? ((ws (list i64))) -> bool
+  (or (null ws)
+      (let ((s (car ws)))
+        (match (g/gf-field 391)
+          ((res/Ok f)
+           (match (rs/rs-codec f s (fxmod (fx* s 31) 255))
+             ((res/Ok c)
+              (and (rs-width? f c (fxmod (fx* s 31) 255) s (fx+ s 1)) (rs-width? f c (fxmod (fx* s 31) 255) s (fxshr (fx+ s 256) 1))
+                   (rs-width? f c (fxmod (fx* s 31) 255) s 255) (rs-widths? (cdr ws))))
+             (_ nil)))
+          (_ nil)))))
+
+;; gf-poly-eval agrees with Horner through gf-mul at every element, also for zero coefficients and the zero element.
+(def- gf-eval? ((f g/GfField) (p str) (x i64)) -> bool
+  (or (fx> x 255) (and (fx= (g/gf-poly-eval f p x) (eval-ref f p x (fx- (len p) 1) -1 0)) (gf-eval? f p (fx+ x 1)))))
+
 ;; Uses all four dimensions and exercises both fields and first roots across the campaign.
 (def- rs-groups ((i i64) (groups-out !strbuf)) -> (res/Result str str)
   (if (fx= i 4)
@@ -233,6 +270,8 @@
   (cond
     ((not (gf-known)) "FAIL GF known answer")
     ((not (rs-known)) "FAIL RS known answer")
+    ((not (rs-widths? '(1 2 7 8 9 15 16 17 31 32 33 63 64 65 100 200 253 254))) "FAIL RS parity widths")
+    ((not (gf-eval? (g/gf-default) (cat (random-bytes 77 300 (strbuf-new 300)) (bytes-byte 0) (bytes-byte 0) "x") 0)) "FAIL GF evaluation")
     ((not (qr-known)) "FAIL QR known answer or render")
     ((not (eci?)) "FAIL ECI fixture")
     (t (match (rs-groups 0 (strbuf-new 128))

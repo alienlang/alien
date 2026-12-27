@@ -629,6 +629,98 @@
     (u64-xor (hash-i64-vec pm-asc 0 2000 0)
              (u64-xor (hash-i64-vec pbi-desc 0 1000 0) (hash-i64-vec sl1 0 700 0)))))
 
+;; Fill n composite keys: category i mod 256 in the top byte, zeros at bits 40..55, and 40 random low bits.
+(def- gen-composite64 ((v !i64-vec) (i i64) (n i64) (s int)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((ns (sm64-step s)))
+      (gen-composite64 (i64-vec-set v i (u64->i64 (u64-or (u64-shl (fxand i 255) 56) (u64-shr (sm64-mix ns) 24)))) (fx+ i 1) n ns))))
+
+;; Fill keys just below a 2^56 boundary c, with two keys just above it at unsampled indices. The keys share a sign and
+;; span less than 2^48, so they must not take the narrow mixed-sign shift, which would overflow or encode a negative shift.
+(def- gen-cross64 ((v !i64-vec) (i i64) (n i64) (s int) (c int)) -> i64-vec
+  (if (fx>= i n) v
+    (let* ((ns (sm64-step s)) (r (fxmod (u64->fx (u64-and (sm64-mix ns) 1152921504606846975)) 1000000))
+           (x (cond ((fx= i 1) (u64+ c 1234567)) ((fx= i 2) (u64+ c 76543)) (t (u64- c (fx+ 500000 r))))))
+      (gen-cross64 (i64-vec-set v i (u64->i64 x)) (fx+ i 1) n ns c))))
+
+;; Fill 256 top-byte buckets of reversed keys whose next byte equals the top byte, in bucket blocks of per keys.
+;; Each marginal histogram looks uniform, but every joint cell holds a whole bucket.
+(def- gen-corr64 ((v !i64-vec) (i i64) (n i64) (per i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let* ((b (fx/ i per)) (r (fx- (fx- per 1) (fxmod i per))))
+      (gen-corr64 (i64-vec-set v i (u64->i64 (u64-or (u64-shl b 56) (u64-or (u64-shl b 48) (u64-or (u64-shl r 40) (u64* r 2654435761)))))) (fx+ i 1) n per))))
+
+;; The same correlated keys interleaved across buckets, so no prefix of the input reveals the correlation at once.
+(def- gen-corr64-i ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let* ((b (fxmod i 256)) (r (fx- 254 (fx/ i 256))))
+      (gen-corr64-i (i64-vec-set v i (u64->i64 (u64-or (u64-shl b 56) (u64-or (u64-shl b 48) (u64-or (u64-shl r 40) (u64* r 2654435761)))))) (fx+ i 1) n))))
+
+;; Correlated i32 keys: 256 top-byte buckets of per reversed keys whose next byte equals the top byte.
+(def- gen-corr32 ((v !i32-vec) (i i64) (n i64) (per i64)) -> i32-vec
+  (if (fx>= i n) v
+    (let* ((b (fx/ i per)) (r (fx- (fx- per 1) (fxmod i per))) (w (fx+ (fxshl b 24) (fx+ (fxshl b 16) (fx+ (fxshl r 8) r)))))
+      (gen-corr32 (i32-vec-set v i (if (fx>= w 2147483648) (fx- w 4294967296) w)) (fx+ i 1) n per))))
+
+;; Descending i32 keys, strictly when d is 1 and with paired ties when d is 2.
+(def- gen-rev32 ((v !i32-vec) (i i64) (n i64) (d i64)) -> i32-vec
+  (if (fx>= i n) v (gen-rev32 (i32-vec-set v i (fx* (fx- n (fx/ i d)) 1000003)) (fx+ i 1) n d)))
+
+;; Reversed i32 keys with the last pair swapped, so the input is nearly descending but not non-increasing.
+(def- gen-swap32 ((n i64)) -> i32-vec
+  (let (((v !i32-vec) (clone-i32 (gen-rev32 (i32-vec-make n 0) 0 n 1) (i32-vec-make n 0) 0 n)))
+    (i32-vec-set (i32-vec-set v (fx- n 2) 1000003) (fx- n 1) 2000006)))
+
+;; Check every i64 entry point on keys v against the reference sort and exact stability.
+(def- check-keys64 ((v i64-vec) (label str)) -> int
+  (let* ((n (i64-vec-len v)) (h (check-sort64-vs-ref v label)) (p (rs/radix-argsort-i64 v)) (idx (fill-iota64 (i64-vec-make n 0) 0 n))
+         (idx32 (fill-iota32 (i32-vec-make n 0) 0 n)) (q (rs/radix-sort-pairs-i64 v idx)) (q32 (rs/radix-sort-pairs-i64-i32 v idx32))
+         ((sl !i64-vec) (rs/radix-argsort-slice-i64! (fill-iota64 (i64-vec-make n 0) 0 n) v 0 n t)))
+    (check-argsort64 v p nil (cat label ": argsort"))
+    (check-argsort64 v (rs/radix-argsort-i64-desc v) t (cat label ": argsort desc"))
+    (check-argsort64 v sl t (cat label ": slice desc"))
+    (assert-true (check-pairs64-match v idx p (car q) (cdr q) 0 n) (cat label ": pairs64"))
+    (assert-true (check-pairs32-match v idx32 p (car q32) (cdr q32) 0 n) (cat label ": pairs32"))
+    (assert-true (eq-i64-vec (rs/radix-argsort-pair-i64 v idx nil) p) (cat label ": two-key"))
+    h))
+
+;; Check every i32 entry point on keys v against the reference sort and exact stability.
+(def- check-keys32 ((v i32-vec) (label str)) -> int
+  (let ((h (check-sort32-vs-ref v label))) (check-argsort32 v (rs/radix-argsort-i32 v) (cat label ": argsort32")) h))
+
+;; Test buckets of 33..255 elements, which are sorted by their next byte first, keys of both signs in a narrow range, whose
+;; top bytes are only 0 and 255, keys with a constant second byte, correlated top and next bytes, same-sign keys crossing
+;; 2^56 boundaries, and reversed small i32 inputs.
+(def- test-bucket-shapes () -> int
+  (let ((h (->> (check-keys64 (gen-rand64 (i64-vec-make 10000 0) 0 10000 601) "medium wide")
+             (u64-xor (check-keys64 (gen-range64 (i64-vec-make 300 0) 0 300 602 -1000000000 2000000000) "mixed signs n=300"))
+             (u64-xor (check-keys64 (gen-range64 (i64-vec-make 5000 0) 0 5000 603 -1000000000 2000000000) "mixed signs n=5000"))
+             (u64-xor (check-keys64 (gen-range64 (i64-vec-make 3000 0) 0 3000 604 -70368744177664 140737488355328) "mixed signs 2^47"))
+             (u64-xor (check-keys64 (gen-exact-span64 400 605 -200 399) "mixed signs dense"))
+             (u64-xor (check-keys64 (gen-range64 (i64-vec-make 700 0) 0 700 606 5000000000 100000000) "medium 27-bit"))
+             (u64-xor (check-keys64 (gen-composite64 (i64-vec-make 12000 0) 0 12000 607) "composite"))
+             (u64-xor (check-keys64 (i64-vec-set (clone-i64 (gen-range64 (i64-vec-make 900 0) 0 900 608 -5000 10000) (i64-vec-make 900 0) 0 900) 517 -9223372036854775808) "outlier"))
+             (u64-xor (check-keys64 (gen-corr64-i (i64-vec-make 65280 0) 0 65280) "correlated i64 n=65280"))
+             (u64-xor (check-keys64 (gen-corr64 (i64-vec-make 32768 0) 0 32768 128) "correlated kv n=32768"))
+             (u64-xor (check-keys64 (gen-cross64 (i64-vec-make 640 0) 0 640 621 72057594037927936) "cross +2^56"))
+             (u64-xor (check-keys64 (gen-cross64 (i64-vec-make 640 0) 0 640 622 8142508126285856768) "cross 0x7100"))
+             (u64-xor (check-keys64 (gen-cross64 (i64-vec-make 640 0) 0 640 623 9151314442816847872) "cross near +2^63"))
+             (u64-xor (check-keys64 (gen-cross64 (i64-vec-make 640 0) 0 640 624 -9151314442816847872) "cross -0x7f00"))))
+        (g (->> (check-keys32 (gen-full32 (i32-vec-make 10000 0) 0 10000 611) "medium i32")
+             (u64-xor (check-keys32 (gen-range32 (i32-vec-make 3000 0) 0 3000 612 -500000000 1000000000) "medium i32 30-bit"))
+             (u64-xor (check-keys32 (gen-range32 (i32-vec-make 600 0) 0 600 613 7000000 90000000) "medium i32 27-bit"))
+             (u64-xor (check-keys32 (gen-full32 (i32-vec-make 50 0) 0 50 614) "i32 n=50"))
+             (u64-xor (check-keys32 (gen-range32 (i32-vec-make 90 0) 0 90 615 -100 200) "i32 one byte"))
+             (u64-xor (check-keys32 (gen-corr32 (i32-vec-make 65280 0) 0 65280 255) "correlated i32 n=65280"))
+             (u64-xor (check-keys32 (gen-rev32 (i32-vec-make 64 0) 0 64 1) "i32 reversed n=64"))
+             (u64-xor (check-keys32 (gen-rev32 (i32-vec-make 64 0) 0 64 2) "i32 reversed ties n=64"))
+             (u64-xor (check-keys32 (gen-rev32 (i32-vec-make 48 0) 0 48 2) "i32 reversed ties n=48"))
+             (u64-xor (check-keys32 (gen-swap32 48) "i32 swapped last pair n=48"))
+             (u64-xor (check-keys32 (gen-swap32 64) "i32 swapped last pair n=64"))
+             (u64-xor (check-keys32 (gen-full32 (i32-vec-make 48 0) 0 48 616) "i32 random n=48"))
+             (u64-xor (check-keys32 (gen-full32 (i32-vec-make 64 0) 0 64 617) "i32 random n=64")))))
+    (u64-xor h (u64-shl g 1))))
+
 ;; ---------------------------------------------------------------------------
 ;; 5. Fail-Closed Error Triggers & >16M / >33M Split-Buffer Stress Entrypoints
 ;; ---------------------------------------------------------------------------
@@ -827,6 +919,7 @@
          (h2 (test-i32-all))
          (h3 (test-i64-100k))
          (h4 (test-argsort-stability))
-         (h5 (test-pairs-slice-and-twokey)))
+         (h5 (test-pairs-slice-and-twokey))
+         (h6 (test-bucket-shapes)))
     (cat "ALL_TESTS_PASSED radix_sort h1=" (str h1) " h2=" (str h2)
-         " h3=" (str h3) " h4=" (str h4) " h5=" (str h5))))
+         " h3=" (str h3) " h4=" (str h4) " h5=" (str h5) " h6=" (str h6))))

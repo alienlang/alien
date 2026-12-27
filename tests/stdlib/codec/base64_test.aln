@@ -178,7 +178,7 @@
        (null (b64/base64-decode-ct "UGx.")) (null (b64/base64-decode-ct "UGx?")) (null (b64/base64-decode-ct "TWFuU"))
        (null (b64/base64-decode-ct "====")) (null (b64/base64-decode-ct "UA==UA=="))
        (ct-prefix-sweep 0 (b64/base64-encode (make-bytes-loop 0 150 9 (strbuf-new 150))))
-       (ct-size-sweep 0 200) (ct-size-sweep 1022 1026) (ct-size-sweep 4094 4098) (ct-size-sweep 65534 65538)
+       (ct-size-sweep 0 200) (ct-size-sweep 1022 1026) (ct-size-sweep 2046 2086) (ct-size-sweep 4094 4098) (ct-size-sweep 65534 65538)
        (b64/pem-secret-label? "PRIVATE KEY") (b64/pem-secret-label? "EC PRIVATE KEY")
        (not (b64/pem-secret-label? "PUBLIC KEY")) (not (b64/pem-secret-label? "CERTIFICATE")) (not (b64/pem-secret-label? ""))))
 

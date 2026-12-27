@@ -4229,6 +4229,8 @@
   (list
     ;; Cross-checks independent conformance transcripts and runs the malformed-input campaign under both heaps.
     (sec "eccqr" '((ra run-modes "ecc_qr conformance" "tests/stdlib/media/ecc_qr_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-opt-fallback-dual "gf256" "lib/algorithms_mods/gf256.aln")
+      (ra run-opt-fallback-dual "reed_solomon" "lib/algorithms_mods/reed_solomon.aln")
       (ra run-modes "ecc_qr 50k malformed" "tests/stdlib/media/ecc_qr_edge_test.aln" strict "MALFORMED=50000" (o2 o2gc))
       (rat run-pure-a64 "ecc_qr" "tests/stdlib/media/ecc_qr_test.aln")))
     ;; Section pkg: json/path/jsonl and sse/jsonrpc in every mode, Lean 4 path extraction, and heap bounds.
@@ -4641,6 +4643,7 @@
     ;; Section base64: standalone RFC 4648 Base64/Base64url codec across all optimization and GC modes.
     (sec "base64" '((rat run-pdf-compiles ("base64"))
       (ra run-modes "base64 --strict-types --caps none" "tests/stdlib/codec/base64_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-opt-fallback-dual "base64" "lib/algorithms_mods/base64.aln")
       (rat run-pure-a64 "base64" "tests/stdlib/codec/base64_test.aln")))
     ;; Section csv: strict codec and table conformance across backends, plus native parser throughput.
     (sec "csv" '((rat run-pdf-compiles ("data.csv" "data.csv_par"))
@@ -5073,10 +5076,10 @@
     (sec (list "dw" "dw_codec") '((ra run-modes "dw_nimble_codec round-trip, jagged CSR & 500-mutant fuzz --strict-types --caps none" "tests/dw/dw_nimble_codec_test.aln" strict
         "DW_NIMBLE_OK ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dw_nimble_codec" "tests/dw/dw_nimble_codec_test.aln")
-      (r run-marker-check "radix_sort x86-64 -O2 --fail-on-opt-fallback (37 @opt-hot)"
+      (r run-marker-check "radix_sort x86-64 -O2 --fail-on-opt-fallback (34 @opt-hot)"
         (alien "-O2" "--target" "x86-64-linux" "--caps" "none" "--strict-types" "--check-only" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file"
           "lib/algorithms_mods/radix_sort.aln") nil nil)
-      (r run-marker-check "radix_sort aarch64 -O2 --fail-on-opt-fallback (37 @opt-hot)"
+      (r run-marker-check "radix_sort aarch64 -O2 --fail-on-opt-fallback (34 @opt-hot)"
         (alien "-O2" "--target" "aarch64-linux" "--caps" "none" "--strict-types" "--check-only" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file"
           "lib/algorithms_mods/radix_sort.aln") nil nil)
       (ra run-modes "radix_sort linear-time i64/i32/argsort/pair-sort --strict-types --caps none" "tests/core/radix_sort_test.aln" strict
