@@ -228,7 +228,7 @@
               (w/utf8 (list 128512 128512)) (w/utf8 (list 233 233 233)))))
     (w/line "uri templates"
       (let ((env (map "count" '("one" "two" "three") "dom" '("example" "com") "hello" "Hello World!" "half" "50%"
-                      "var" "value" "who" "fred" "base" "http://example.com/home/" "path" "/foo/bar"
+                      "var" "value" "who" "fred" "base" "http://example.com/root/" "path" "/foo/bar"
                       "list" '("red" "green" "blue") "keys" (map "semi" ";" "dot" "." "comma" ",")
                       "x" "1024" "y" "768" "empty" "" "undef" nil "win" "C:\\a b")))
         (w/each (lambda ((x str)) -> any
