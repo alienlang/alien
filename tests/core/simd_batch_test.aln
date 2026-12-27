@@ -443,7 +443,7 @@
                        (equal (sb/bloom64-words bf-hw2) hw)
                        (equal u-hw hw)
                        (equal i-hw hw)) t3))
-         ;; Byte-bitset union!, and!, popcount at every length through the short-word, vector and tail paths
+         ;; Byte-bitset union!, and!, popcount at every length, through the word steps and every tail
          (bu-ok (and (let-check-bu8 0 140) (check-bu8-dirty-dst 0 140)))
          (t5 (chk "bu8-lengths-0-140" bu-ok t4)))
     t5))
@@ -550,7 +550,8 @@
               (check-cnt-lengths ls (cdr gs)))))))
 
 ;; One hit every g bytes for each g in gs, and 40 hits, a gap of 11 * g bytes, 40 hits, a gap of g bytes, 40 hits: dense
-;; and sparse stretches in one string. Checked at every start and end offset 0..8.
+;; and sparse stretches in one string. The first string is checked whole and the second as one slice, from byte 5 to 3
+;; bytes before its end.
 (def- check-cnt-strides ((gs (list i64))) -> bool
   (if (null gs) t
     (let* ((g (car gs))

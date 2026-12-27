@@ -440,38 +440,46 @@
     (let ((n (i32-vec-len idxs)))
       (bu8-probe-loop bits idxs (u8-vec-make n 0) 0 n (fxshl (u8-vec-len bits) 3))))
 
-  ;; Bitwise AND (m = 0) or OR (m = all ones) of bytes [0, e + 4) in 32-bit words from the end down, for e >= 0: the first
-  ;; word overlaps the second when e is no multiple of 4. The operands are never dst, so shared bytes get the same value
-  ;; twice.
-  (def- bu8-short! ((dst !u8-vec) (a u8-vec) (b u8-vec) (e i64) (m i64)) -> !u8-vec
-    (let* ((x (u8-vec-u32-at a e)) (y (u8-vec-u32-at b e))
-           ((d !u8-vec) (u8-vec-set-u32 dst e (fxor (fxand x y) (fxand (fxxor x y) m)))))
-      (if (fx<= e 0) d (bu8-short! d a b (if (fx< e 4) 0 (fx- e 4)) m))))
+  ;; Store the u64 word w at byte i of dst as two 4-byte halves. Both halves are fixnums, so -Os does not box them and
+  ;; compact Wasm32 programs do not link the BigInt runtime.
+  (defmacro bu8-set8! (dst i w)
+    `(u8-vec-set-u32 (u8-vec-set-u32 ,dst ,i (u64->fx (u64-and ,w 4294967295))) (fx+ ,i 4) (u64->fx (u64-shr ,w 32))))
 
-  ;; Single-latch bytewise OR of u8-vec bitsets into dst (vectorized at -O2).
+  ;; Bitwise OR of u8-vec bitsets into dst in steps of 8 bytes, then 4 and 1 for the tail. Whole words keep -O1 and -Os
+  ;; fast: only -O2 vectorizes a byte loop, and it does not vectorize this one.
   (def- bu8-or-loop ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n) dst
-      (bu8-or-loop (u8-vec-set dst i (fxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((w (u64-or (u8-vec-u64-at a i) (u8-vec-u64-at b i))))
+         (bu8-or-loop (bu8-set8! dst i w) a b (fx+ i 8) n)))
+      ((fx<= (fx+ i 4) n)
+       (bu8-or-loop (u8-vec-set-u32 dst i (fxor (u8-vec-u32-at a i) (u8-vec-u32-at b i))) a b (fx+ i 4) n))
+      ((fx>= i n) dst)
+      (t (bu8-or-loop (u8-vec-set dst i (fxor (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n))))
 
   (def bitset-u8-union! ((dst !u8-vec) (a u8-vec) (b u8-vec)) -> !u8-vec
     (let ((n (u8-vec-len a)))
       (cond
         ((or (not (fx= (u8-vec-len b) n)) (not (fx= (u8-vec-len dst) n)))
          (error "simd_batch: bitset-u8-union! length mismatch"))
-        ((and (fx< n 16) (fx>= n 4)) (bu8-short! dst a b (fx- n 4) 4294967295))
         (t (bu8-or-loop dst a b 0 n)))))
 
-  ;; Single-latch bytewise AND of u8-vec bitsets into dst (vectorized at -O2).
+  ;; Bitwise AND of u8-vec bitsets into dst, with the same steps as bu8-or-loop.
   (def- bu8-and-loop ((dst !u8-vec) (a u8-vec) (b u8-vec) (i i64) (n i64)) -> !u8-vec
-    (if (fx>= i n) dst
-      (bu8-and-loop (u8-vec-set dst i (fxand (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n)))
+    (cond
+      ((fx<= (fx+ i 8) n)
+       (let ((w (u64-and (u8-vec-u64-at a i) (u8-vec-u64-at b i))))
+         (bu8-and-loop (bu8-set8! dst i w) a b (fx+ i 8) n)))
+      ((fx<= (fx+ i 4) n)
+       (bu8-and-loop (u8-vec-set-u32 dst i (fxand (u8-vec-u32-at a i) (u8-vec-u32-at b i))) a b (fx+ i 4) n))
+      ((fx>= i n) dst)
+      (t (bu8-and-loop (u8-vec-set dst i (fxand (u8-vec-ref a i) (u8-vec-ref b i))) a b (fx+ i 1) n))))
 
   (def bitset-u8-and! ((dst !u8-vec) (a u8-vec) (b u8-vec)) -> !u8-vec
     (let ((n (u8-vec-len a)))
       (cond
         ((or (not (fx= (u8-vec-len b) n)) (not (fx= (u8-vec-len dst) n)))
          (error "simd_batch: bitset-u8-and! length mismatch"))
-        ((and (fx< n 16) (fx>= n 4)) (bu8-short! dst a b (fx- n 4) 0))
         (t (bu8-and-loop dst a b 0 n)))))
 
   ;; Tail bytewise hardware popcount after the 8-byte word loop.
