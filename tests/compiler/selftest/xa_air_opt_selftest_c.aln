@@ -2209,7 +2209,8 @@
               (xa-air-opt-p2-st-checks m-full "p2-full")
               (xa-air-opt-p2-r2-reg-checks)
               (xa-air-opt-u64-ct-reg-checks)
-              (xa-air-opt-h3-audit-checks)))
+              (xa-air-opt-h3-audit-checks)
+              (xa-air-opt-bigo-p1-checks)))
           nil)))))
 
 ;; Count instructions with opcode `op` inside the named block `bnm` of function `fn` (-1 if block absent).
@@ -2443,3 +2444,151 @@
       (if (null (car v1))
         (error (cat "verify-err: " (str (nth 1 v1))))
         (progn (write-file out-path (xa-air-print-mod m1)) "OK")))))
+
+;; Repeat string `pat` `n` times in O(n) via `string-join`.
+(def- xa-airopt-bigo-rep (pat (n i64) acc)
+  (if (fx<= n 0) (string-join acc "") (xa-airopt-bigo-rep pat (fx- n 1) (cons pat acc))))
+
+;; Map `xa-air-blk-name` over a block list in forward order.
+(def- xa-airopt-bigo-bnames (bs acc)
+  (if (null bs) (reverse acc) (xa-airopt-bigo-bnames (cdr bs) (cons (xa-air-blk-name (car bs)) acc))))
+
+;; Map `xa-air-blk-name` over a block vector from `i` to `n` in forward order.
+(def- xa-airopt-bigo-vbnames (bv (i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc) (xa-airopt-bigo-vbnames bv (fx+ i 1) n (cons (xa-air-blk-name (vec-ref bv i)) acc))))
+
+;; Check CORE-06 (`xa-obj-sanitize-modname-loop`, `xa-obj-modmap-name`) and CORE-07 (`xa-nt-strip-struct-pfx`).
+(def- xa-air-opt-bigo-str-checks ()
+  (let* ((alt (xa-airopt-bigo-rep "a-" 2000 nil))
+         (alt-want (xa-airopt-bigo-rep "a_" 2000 nil))
+         (pfx-s (xa-airopt-bigo-rep "struct:Alpha," 500 nil))
+         (pfx-want (xa-airopt-bigo-rep "Alpha," 500 nil))
+         (no-pfx "PlainType"))
+    (list
+      (xa-air-opt-licm-st-check (equal (xa-obj-sanitize-modname-loop "" 0 0 0 nil) "") "bigo-c06-empty")
+      (xa-air-opt-licm-st-check (equal (xa-obj-sanitize-modname-loop ".h" 0 2 0 nil) "") "bigo-c06-dot0")
+      (xa-air-opt-licm-st-check (equal (xa-obj-sanitize-modname-loop "Foo_9" 0 5 0 nil) "Foo_9") "bigo-c06-valid")
+      (xa-air-opt-licm-st-check (equal (xa-obj-sanitize-modname-loop "a-b+c.h" 0 7 0 nil) "a_b_c") "bigo-c06-mixed")
+      (xa-air-opt-licm-st-check (equal (xa-obj-sanitize-modname-loop "-a--b." 0 6 0 nil) "_a__b") "bigo-c06-runs")
+      (xa-air-opt-licm-st-check (equal (xa-obj-sanitize-modname-loop "abc---" 0 6 0 nil) "abc___") "bigo-c06-trail")
+      (xa-air-opt-licm-st-check (equal (xa-obj-sanitize-modname-loop "a.b-c.d" 0 7 0 nil) "a") "bigo-c06-first-dot")
+      (xa-air-opt-licm-st-check (equal (xa-obj-sanitize-modname-loop alt 0 (len alt) 0 nil) alt-want) "bigo-c06-long")
+      (xa-air-opt-licm-st-check
+        (and (equal (xa-obj-modmap-name "lib_" "/tmp/my-mod.h") "my_mod")
+             (equal (xa-obj-modmap-name "lib_" "/tmp/.h") "lib"))
+        "bigo-c06-modmap")
+      (xa-air-opt-licm-st-check (equal (xa-nt-strip-struct-pfx "") "") "bigo-c07-empty")
+      (xa-air-opt-licm-st-check (eq (xa-nt-strip-struct-pfx no-pfx) no-pfx) "bigo-c07-fast-eq")
+      (xa-air-opt-licm-st-check (equal (xa-nt-strip-struct-pfx "struct:") "") "bigo-c07-only")
+      (xa-air-opt-licm-st-check (equal (xa-nt-strip-struct-pfx "Foo:struct:") "Foo:") "bigo-c07-trail")
+      (xa-air-opt-licm-st-check (equal (xa-nt-strip-struct-pfx "struct:struct:Foo") "Foo") "bigo-c07-consec")
+      (xa-air-opt-licm-st-check (equal (xa-nt-strip-struct-pfx "strstruct:uct:Foo") "struct:Foo") "bigo-c07-nonoverlap")
+      (xa-air-opt-licm-st-check (equal (xa-nt-strip-struct-pfx "strucstruct:t:") "struct:") "bigo-c07-partial")
+      (xa-air-opt-licm-st-check (equal (xa-nt-strip-struct-pfx pfx-s) pfx-want) "bigo-c07-long"))))
+
+;; Check CORE-08 (`xa-air-opt-l-sl-tl-scan`) ordering across non-tail and tailcall loop splices.
+(def- xa-air-opt-bigo-c08-checks ()
+  (let* ((cf-b0 (xa-air-mk-blk 0 "e" nil (vec) (xa-air-mk-term "jump" (list (xa-air-bref "x" nil)) nil nil) nil))
+         (cf-b1 (xa-air-mk-blk 1 "x" nil (vec) (xa-air-mk-term "ret" (list '(imm-i 1)) nil nil) nil))
+         (cfn (xa-air-mk-fn "cal" nil '("i64") nil nil (vec cf-b0 cf-b1) (map) nil (put (put (map) "e" 0) "x" 1) nil))
+         (b0 (xa-air-mk-blk 0 "b0" nil
+               (vec (xa-air-mk-inst '(("r0" "i64")) "call" (list '(imm-sym cal)) nil nil nil))
+               (xa-air-mk-term "jump" (list (xa-air-bref "b1" nil)) nil nil) nil))
+         (b1 (xa-air-mk-blk 1 "b1" nil (vec) (xa-air-mk-term "tailcall" (list '(imm-sym cal)) nil nil) nil))
+         (b2 (xa-air-mk-blk 2 "b2" nil (vec) (xa-air-mk-term "ret" (list '(imm-i 0)) nil nil) nil))
+         (blks (vec b0 b1 b2))
+         (caller (xa-air-mk-fn "main" nil '("i64") nil nil blks (map) nil (put (put (put (map) "b0" 0) "b1" 1) "b2" 2) nil))
+         (lc (put (map) "cal" (list cfn t nil (map) 'none)))
+         (res (xa-air-opt-l-sl-tl-scan caller blks 0 3 lc "main" (map) (map) (map) "i64" "_p" 3 0 nil nil nil nil))
+         (upds (xa-airopt-bigo-bnames (nth 0 res) nil))
+         (apps (xa-airopt-bigo-bnames (nth 1 res) nil)))
+    (list
+      (xa-air-opt-licm-st-check (equal upds '("b2" "b1" "b0")) "bigo-c08-upd-rev")
+      (xa-air-opt-licm-st-check
+        (equal apps '("_p0_b_e" "_p0_b_x" "_p0__cont" "_p1_b_e" "_p1_b_x"))
+        "bigo-c08-app-order"))))
+
+;; Build one mini clone record `(vec blks bmap vmap taken)` for CORE-09 unroll ordering checks.
+(def- xa-airopt-bigo-uclone (hn ln)
+  (let* ((hb (xa-air-mk-blk -1 hn nil (vec) (xa-air-mk-term "br" (list '(imm-i 1) (xa-air-bref ln nil) (xa-air-bref "ex" nil)) nil nil) nil))
+         (lb (xa-air-mk-blk -1 ln nil (vec) (xa-air-mk-term "jump" (list (xa-air-bref hn nil)) nil nil) nil)))
+    (vec (list hb lb) (put (put (map) "h" hn) "l" ln) (map) (map))))
+
+;; Check CORE-09 (`xa-air-opt-loop-unroll-all`) ordering and copy-0 guard placement.
+(def- xa-air-opt-bigo-c09-checks ()
+  (let* ((lp (vec 0 1 '("h" "l") 1 'pre "h"))
+         (iv (vec nil nil nil '(var "i") nil 1 nil nil 'add nil nil nil nil nil nil nil))
+         (fx (vec (vec (xa-air-mk-blk 0 "h" nil (vec) (xa-air-mk-term "ret" nil nil nil) nil)
+                       (xa-air-mk-blk 1 "l" nil (vec) (xa-air-mk-term "ret" nil nil nil) nil))
+                  (put (put (map) "h" 0) "l" 1) (map)))
+         (cls (list (xa-airopt-bigo-uclone "h0" "l0") (xa-airopt-bigo-uclone "h1" "l1") (xa-airopt-bigo-uclone "h2" "l2")))
+         (empty (xa-air-opt-loop-unroll-all nil nil "h0" lp iv fx '(imm-i 9) "lv_cu" 0 nil))
+         (out (xa-air-opt-loop-unroll-all cls '("h0" "h1" "h2") "h0" lp iv fx '(imm-i 9) "lv_cu" 0 nil))
+         (h0-op (xa-air-term-op (xa-air-blk-term (nth 0 out))))
+         (h1-op (xa-air-term-op (xa-air-blk-term (nth 2 out))))
+         (l1-tgt (nth 1 (car (xa-air-term-args (xa-air-blk-term (nth 3 out))))))
+         (l2-tgt (nth 1 (car (xa-air-term-args (xa-air-blk-term (nth 5 out)))))))
+    (list
+      (xa-air-opt-licm-st-check (null empty) "bigo-c09-empty")
+      (xa-air-opt-licm-st-check
+        (equal (xa-airopt-bigo-bnames out nil) '("h0" "l0" "h1" "l1" "h2" "l2"))
+        "bigo-c09-order")
+      (xa-air-opt-licm-st-check
+        (and (equal h0-op "br") (equal h1-op "jump") (equal l1-tgt "h2") (equal l2-tgt "h0"))
+        "bigo-c09-chain-cu"))))
+
+;; Check CORE-10 (`xa-air-opt-cp-rw-blks`) block + writeback ordering in RO and RMW modes.
+(def- xa-air-opt-bigo-c10-checks ()
+  (let* ((b0 (xa-air-mk-blk -1 "b0" nil (vec) (xa-air-mk-term "jump" (list (xa-air-bref "ex0" nil)) nil nil) nil))
+         (b1 (xa-air-mk-blk -1 "b1" nil (vec) (xa-air-mk-term "jump" (list (xa-air-bref "ex1" nil)) nil nil) nil))
+         (fx (vec (vec) (map) (map)))
+         (cands (list (vec "k0" nil nil "i64" 8 '(const 0))))
+         (matm (put (map) "k0" (cons '(var "p") nil)))
+         (ro (xa-air-opt-cp-rw-blks (list b0 b1) nil (map) cands '(t) nil '((var "v0")) matm "b0" "h" fx (map) (map) nil nil))
+         (rw (xa-air-opt-cp-rw-blks (list b0 b1) t (map) cands '(t) nil '((var "v0")) matm "b0" "h" fx (map) (map) nil nil))
+         (t0 (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 0))))))
+         (t1 (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 1)))))))
+    (list
+      (xa-air-opt-licm-st-check (equal (xa-airopt-bigo-vbnames ro 0 (vec-len ro) nil) '("b0" "b1")) "bigo-c10-ro-order")
+      (xa-air-opt-licm-st-check
+        (and (fx= (vec-len rw) 4)
+             (equal (xa-airopt-bigo-vbnames rw 0 4 nil) (list "b0" "b1" t0 t1))
+             (not (equal t0 t1)))
+        "bigo-c10-rmw-wb-order"))))
+
+;; Check CORE-11 (`xa-air-ra-bridge-hcase-refs-insts`) ordering with empty and non-nil initial accumulators.
+(def- xa-air-opt-bigo-c11-checks ()
+  (let* ((bmap (put (put (put (map) "t0" 0) "t1" 1) "t2" 2))
+         (bpvids (vec '(10) '(11) '(12)))
+         (vmap (put (put (map) "a" 20) "b" 21))
+         (insts (vec (xa-air-mk-inst nil 'h.case (list (xa-air-bref "t0" '((var "a")))) nil nil nil)
+                     (xa-air-mk-inst nil "l.add" nil nil nil nil)
+                     (xa-air-mk-inst nil "h.case" (list (xa-air-bref "t1" '((var "b")))) nil nil nil)
+                     (xa-air-mk-inst nil "l.sub" nil nil nil nil)
+                     (xa-air-mk-inst nil 'h.case (list (list 'sw-arm 1 (xa-air-bref "t2" '((var "a"))))) nil nil nil)))
+         (r-empty (xa-air-ra-bridge-hcase-refs-insts (vec) 0 0 bmap bpvids vmap nil nil))
+         (r-init-e (xa-air-ra-bridge-hcase-refs-insts (vec) 0 0 bmap bpvids vmap '(9) '((9 ((1 . 2))))))
+         (r-nil (xa-air-ra-bridge-hcase-refs-insts insts 0 5 bmap bpvids vmap nil nil))
+         (r-seed (xa-air-ra-bridge-hcase-refs-insts insts 0 5 bmap bpvids vmap '(8 9) '((8 ((1 . 2)))))))
+    (list
+      (xa-air-opt-licm-st-check (and (null (car r-empty)) (null (cdr r-empty))) "bigo-c11-empty")
+      (xa-air-opt-licm-st-check
+        (and (equal (car r-init-e) '(9)) (equal (cdr r-init-e) '((9 ((1 . 2))))))
+        "bigo-c11-empty-seed")
+      (xa-air-opt-licm-st-check
+        (and (equal (car r-nil) '(0 1 2))
+             (equal (cdr r-nil) '((0 ((10 . 20))) (1 ((11 . 21))) (2 ((12 . 20))))))
+        "bigo-c11-order")
+      (xa-air-opt-licm-st-check
+        (and (equal (car r-seed) '(8 9 0 1 2))
+             (equal (cdr r-seed) '((8 ((1 . 2))) (0 ((10 . 20))) (1 ((11 . 21))) (2 ((12 . 20))))))
+        "bigo-c11-seeded-order"))))
+
+;; Combined regression checks for P1 compiler Big-O fixes CORE-06 through CORE-11.
+(def- xa-air-opt-bigo-p1-checks ()
+  (xa-airopt-stc-append
+    (xa-air-opt-bigo-str-checks)
+    (xa-air-opt-bigo-c08-checks)
+    (xa-air-opt-bigo-c09-checks)
+    (xa-air-opt-bigo-c10-checks)
+    (xa-air-opt-bigo-c11-checks)))

@@ -2227,10 +2227,10 @@
 ;; their blocks.
 (def- xa-air-opt-loop-unroll-all (cls hs h0 lp iv fx lm cu (j i64) acc)
   (if (null cls)
-    acc
+    (reverse acc)
     (let ((next (if (null (cdr hs)) h0 (nth 1 hs))))
       (xa-air-opt-loop-unroll-all (cdr cls) (cdr hs) h0 lp iv fx lm cu (fx+ j 1)
-        (append acc (xa-air-opt-loop-unroll-copy (car cls) next lp iv fx lm (if (fx= j 0) cu nil)))))))
+        (xa-rev-prepend (xa-air-opt-loop-unroll-copy (car cls) next lp iv fx lm (if (fx= j 0) cu nil)) acc)))))
 ;; Copy header names of the clone list.
 (def- xa-air-opt-loop-copy-hns (cls hn acc)
   (if (null cls) (reverse acc) (xa-air-opt-loop-copy-hns (cdr cls) hn (cons (get (vec-ref (car cls) 1) hn) acc))))

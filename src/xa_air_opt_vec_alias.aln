@@ -538,7 +538,7 @@
 ;; Rewrite cloned blocks `blks` for Mode RO (`rmw-p = nil`) or Mode RMW (`rmw-p = t`), applying fixed-point `subst`.
 (def- xa-air-opt-cp-rw-blks (blks rmw-p in-set cands unconds cdescs v0s matm fh-nm hnm fx taken subst acc wbs)
   (if (null blks)
-    (let ((v0 (xa-air-list-to-vec (append (reverse acc) wbs))))
+    (let ((v0 (xa-air-list-to-vec (xa-rev-prepend acc (reverse wbs)))))
       (if rmw-p (xa-air-opt-cp-subst-fix v0 subst 8) (xa-air-opt-apply-subst-blks v0 0 (vec-len v0) subst nil)))
     (let* ((blk (car blks)) (insts (xa-air-blk-insts blk)) (fh-p (equal (xa-air-blk-name blk) fh-nm)))
       (if (not rmw-p)
@@ -569,7 +569,7 @@
                (at (if fh-p (cons "lv-cp-fh" (if (xa-air-v-has-attr-p bat "lv-wfh") bat (cons "lv-wfh" bat))) bat)))
           (xa-air-opt-cp-rw-blks (cdr blks) t in-set cands unconds cdescs v0s matm fh-nm hnm fx (nth 2 r2) (nth 3 rw)
             (cons (xa-air-mk-blk -1 (xa-air-blk-name blk) (append (xa-air-blk-params blk) (nth 0 bp)) (nth 0 rw) nt at) acc)
-            (append wbs (nth 1 r2))))))))
+            (xa-rev-prepend (nth 1 r2) wbs)))))))
 
 ;; Small list/vector helper (`'pred`, `'set`, `'dirty`, or vector-to-list).
 (def- xa-air-opt-cp-util (xs mode aux acc)

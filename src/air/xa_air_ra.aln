@@ -1092,19 +1092,26 @@
                 (if (null pairs) ec-acc (cons (list sbid pairs) ec-acc))))))
         (xa-air-ra-bridge-blk-refs-loop (cdr xs) bmap bpvids vmap succs-acc ec-acc)))))
 
-;; Scans block body instructions for `h.case` dispatch ops to collect their target successors and edge copies.
-(def xa-air-ra-bridge-hcase-refs-insts (insts (i i64) (n i64) bmap bpvids vmap succs-acc ec-acc)
+;; Tail loop accumulating `h.case` target successors and edge copies in reversed lists.
+(def- xa-air-ra-bridge-hcase-refs-loop (insts (i i64) (n i64) bmap bpvids vmap succs-rev ec-rev)
   (if (fx>= i n)
-    (cons succs-acc ec-acc)
+    (cons (reverse succs-rev) (reverse ec-rev))
     (let* ((ins (xa-air-v-inst-at insts i))
            (op0 (if (vecp ins) (vec-ref ins 2) (xa-air-inst-op ins))))
       (if (or (eq op0 'h.case) (and (stringp op0) (equal op0 "h.case")))
         (let ((refs (xa-air-ra-bridge-blk-refs-loop (xa-air-inst-args ins) bmap bpvids vmap nil nil)))
-          (xa-air-ra-bridge-hcase-refs-insts
+          (xa-air-ra-bridge-hcase-refs-loop
             insts (fx+ i 1) n bmap bpvids vmap
-            (xa-append-fast succs-acc (car refs))
-            (xa-append-fast ec-acc (cdr refs))))
-        (xa-air-ra-bridge-hcase-refs-insts insts (fx+ i 1) n bmap bpvids vmap succs-acc ec-acc)))))
+            (xa-rev-prepend (car refs) succs-rev)
+            (xa-rev-prepend (cdr refs) ec-rev)))
+        (xa-air-ra-bridge-hcase-refs-loop insts (fx+ i 1) n bmap bpvids vmap succs-rev ec-rev)))))
+
+;; Scans block body instructions for `h.case` dispatch ops to collect their target successors and edge copies.
+(def xa-air-ra-bridge-hcase-refs-insts (insts (i i64) (n i64) bmap bpvids vmap succs-acc ec-acc)
+  (xa-air-ra-bridge-hcase-refs-loop
+    insts i n bmap bpvids vmap
+    (if (null succs-acc) nil (reverse succs-acc))
+    (if (null ec-acc) nil (reverse ec-acc))))
 
 ;; Compute catch handler targets & active catch stack per block on air-fn
 ;; Simulates `h.catch.enter`/`h.catch.exit` stack updates across a block and records abnormal edges to active handlers.
