@@ -1,0 +1,615 @@
+;;; RFC 1950/1951/1952 streaming boundary and hostile-input matrix.
+;;;
+;;; The library has no flush argument, so this suite is careful about what it
+;;; claims. A non-final deflate-compress-chunk call ends a block and hands
+;;; back 0..7 pending bits; that is the flush boundary a caller gets. The
+;;; sync-flush cases below append the RFC 1951 empty stored block
+;;; (00 00 FF FF after byte alignment) to those pending bits exactly as a
+;;; caller must, and finish means an empty or data-bearing final chunk.
+;;; The pending-bit sweep proves it reaches every residue from 0 through 7
+;;; before it tries a stored continuation, a sync flush, and a bare finish,
+;;; because a sweep that happened to visit one residue would prove little.
+;;;
+;;; Existing suites keep their ground: deflate_stream_test.aln owns slice
+;;; splits, history wraparound, NeedOut, budgets and the CINFO distance
+;;; edge, while deflate_test.aln owns ratio and bomb coverage.
+;;; The new ground here is the systematic cross product -- feed sizes from
+;;; 0 B to 262144 B across stored, fixed, dynamic and multi-block output,
+;;; all 32 defined gzip flag combinations, every zlib CM, CINFO, FCHECK,
+;;; FDICT and FLEVEL value, and a mutant differential that requires the
+;;; resumable and one-shot inflaters to agree byte for byte and message
+;;; for message. The neighbouring
+;;; run_deflate_stream_matrix.aln sends the chunked streams to Python's
+;;; zlib and the gzip streams to both gzip -dc and Python.
+;;;
+;;; Runs with --strict-types --caps none.
+(import result :as res)
+(import deflate :as df)
+(import deflate_stream :as ds)
+
+;; Counts one check, or stops the suite naming the case that failed.
+(def- ck ((ok bool) (label str)) -> i64
+  (if ok 1 (error (cat "ASSERT_FAIL: " label))))
+
+;; Requires a decoder result to hold exactly the expected bytes.
+(def- ck-ok ((r (res/Result str str)) (want str) (label str)) -> i64
+  (ck (match r ((res/Ok s) (equal s want)) ((res/Err _) nil)) label))
+
+;; Requires a decoder result to fail with one exact diagnostic.
+(def- ck-err ((r (res/Result str str)) (msg str) (label str)) -> i64
+  (ck (match r ((res/Err m) (equal m msg)) ((res/Ok _) nil))
+      (cat label " (want error: " msg ")")))
+
+;; Sums check counts, so sections read as a list rather than nested adds.
+(def- total ((xs (list i64)) (n i64)) -> i64
+  (if (null xs) n (total (cdr xs) (fx+ n (car xs)))))
+
+;; Smaller of two fixnums.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Deterministic payload generator. Kind 1 is letter text with a patterned
+;; body and an LCG letter every eleventh byte, so matches exist but blocks
+;; don't collapse; kind 2 is the full LCG, which doesn't compress.
+(def- gen-loop ((n i64) (i i64) (s i64) (kind i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295)))
+      (gen-loop n (fx+ i 1) s1 kind
+        (strbuf-push-byte! sb
+          (cond ((fx= kind 2) (fxshr s1 24))
+                ((fx= kind 0) 0)
+                ((fx= (fxmod i 11) 0) (fx+ 97 (fxmod (fxshr s1 24) 26)))
+                (t (fx+ 97 (fxmod (fx+ (fx* i 7) (fxshr i 5)) 26)))))))))
+
+;; Builds an n-byte payload of the given kind from a fixed seed.
+(def- gen ((n i64) (kind i64)) -> str (gen-loop n 0 12345 kind (strbuf-new n)))
+
+;; Replaces the byte at i, which is how the hostile cases corrupt one field.
+(def- set-byte ((s str) (i i64) (v i64)) -> str
+  (cat (sub s 0 i) (bytes-byte v) (sub s (fx+ i 1) (len s))))
+
+;; Flips the low bit of the byte at i.
+(def- flip ((s str) (i i64)) -> str (set-byte s i (fxxor (byte s i) 1)))
+
+;; Little-endian 16-bit field.
+(def- le16 ((v i64)) -> str (sub (bytes-u32 v) 0 2))
+
+;; Big-endian 32-bit field, which the zlib trailer needs.
+(def- be32 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; One byte-aligned stored block for data, which must fit in 65535 bytes.
+(def- stored-blk ((data str) (final bool)) -> str
+  (cat (bytes-byte (if final 1 0)) (le16 (len data)) (le16 (fxxor (len data) 65535)) data))
+
+;; The empty non-final stored block that a sync flush ends with, starting
+;; byte-aligned: three header bits and padding, then LEN 0 and NLEN FFFF.
+(def- sync-mark () -> str
+  (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)))
+
+;; Bit writer for the hand-built fixed blocks, keeping blocks unaligned.
+(struct BW (bs str) (bb i64) (bc i64))
+
+;; Flushes whole bytes out of the bit buffer.
+(def- bw-flush ((bs str) (bb i64) (bc i64)) -> BW
+  (if (fx< bc 8) (make-bw bs bb bc)
+    (bw-flush (cat bs (bytes-byte (fxand bb 255))) (fxshr bb 8) (fx- bc 8))))
+
+;; Puts n LSB-first bits into the writer.
+(def- bw-put ((w BW) (v i64) (n i64)) -> BW
+  (bw-flush (bw-bs w) (fxor (bw-bb w) (fxshl (fxand v (fx- (fxshl 1 n) 1)) (bw-bc w)))
+            (fx+ (bw-bc w) n)))
+
+;; Reverses the low n bits of v, since Huffman codes go out MSB first.
+(def- bit-rev ((v i64) (n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (bit-rev (fxshr v 1) (fx- n 1) (fxor (fxshl acc 1) (fxand v 1)))))
+
+;; Puts one n-bit Huffman code into the writer.
+(def- bw-code ((w BW) (code i64) (n i64)) -> BW (bw-put w (bit-rev code n 0) n))
+
+;; Pads the final byte with zeros and returns the stream.
+(def- bw-done ((w BW)) -> str
+  (if (fx> (bw-bc w) 0) (cat (bw-bs w) (bytes-byte (fxand (bw-bb w) 255))) (bw-bs w)))
+
+;; Appends fixed literal codes for ASCII text, whose codes are 48+b in 8 bits.
+(def- bw-lits ((w BW) (s str) (i i64)) -> BW
+  (if (fx>= i (len s)) w (bw-lits (bw-code w (fx+ 48 (byte s i)) 8) s (fx+ i 1))))
+
+;; Appends one fixed block of ASCII literals and its end-of-block code.
+(def- fixed-blk ((w BW) (s str) (final bool)) -> BW
+  (bw-code (bw-lits (bw-put w (if final 3 2) 3) s 0) 0 7))
+
+;; RFC 1950 header for cmf with the given level and dictionary bits, with
+;; FCHECK chosen so the two bytes divide by 31.
+(def- zlib-hdr ((cmf i64) (flevel i64) (fdict bool)) -> str
+  (let* ((base (fxor (fxshl flevel 6) (if fdict 32 0)))
+         (chk (fxmod (fx- 31 (fxmod (fx+ (fx* cmf 256) base) 31)) 31)))
+    (cat (bytes-byte cmf) (bytes-byte (fx+ base chk)))))
+
+;; Wraps a raw stream in the default zlib header and an Adler-32 trailer.
+(def- wrap-zlib ((raw str) (plain str)) -> str
+  (cat (zlib-hdr 120 0 nil) raw (be32 (df/adler32 plain))))
+
+;; Builds one gzip member whose defined flag bits are exactly flg. The
+;; extra, name and comment fields appear only when their bit asks for them,
+;; and FHCRC covers whatever header the other bits produced.
+(def- gz-member ((flg i64) (extra str) (name str) (comment str) (mtime i64) (xfl i64) (os i64)
+                 (raw str) (plain str)) -> str
+  (let* ((h0 (cat (bytes-byte 31) (bytes-byte 139) (bytes-byte 8) (bytes-byte flg)
+                  (bytes-u32 mtime) (bytes-byte xfl) (bytes-byte os)
+                  (if (fx> (fxand flg 4) 0) (cat (le16 (len extra)) extra) "")
+                  (if (fx> (fxand flg 8) 0) (cat name (bytes-byte 0)) "")
+                  (if (fx> (fxand flg 16) 0) (cat comment (bytes-byte 0)) "")))
+         (h (if (fx> (fxand flg 2) 0) (cat h0 (le16 (df/crc32 h0))) h0)))
+    (cat h raw (bytes-u32 (df/crc32 plain)) (bytes-u32 (len plain)))))
+
+;; A plain gzip member with no optional fields.
+(def- wrap-gzip ((raw str) (plain str)) -> str
+  (gz-member 0 "" "" "" 0 0 255 raw plain))
+
+;; Drives the resumable zlib inflater to a verdict. Success also has to
+;; account for every byte after the two header bytes, because a decoder
+;; that silently dropped input could still return the right prefix.
+(def- drain-loop ((s ds/ZlibStream) (tot i64) (si i64) (so i64) (sb !strbuf) (ct i64) (k i64))
+    -> (res/Result str str)
+  (if (fx<= k 0)
+    (res/Err "test: drain iteration limit")
+    (let* (((s1 ds/ZlibStream) (ds/zlib-stream-step! s si so))
+           (o (ds/zlib-stream-out s1)) (code (ds/zlibstep-status o))
+           (ct1 (fx+ ct (ds/zlibstep-consumed o)))
+           ((sb1 !strbuf) (if (fx> (ds/zlibstep-produced o) 0)
+                            (strbuf-push-str! sb (ds/zlibstep-bytes o)) sb)))
+      (cond ((fx= code 1) (if (fx= ct1 (fx- tot 2)) (res/Ok (strbuf-to-str sb1))
+                            (res/Err "test: consumed does not cover the stream")))
+            ((fx= code -1) (res/Err (ds/zlibstep-err-msg o)))
+            ((fx= code 2) (res/Err "test: unexpected NeedOut"))
+            (t (drain-loop s1 tot si so sb1 ct1 (fx- k 1)))))))
+
+;; Decodes a zlib stream through deflate_stream with the given step sizes and cap.
+(def- stream-dec-cap ((z str) (si i64) (so i64) (cap i64)) -> (res/Result str str)
+  (drain-loop (ds/zlib-stream-init z 0 (len z) cap) (len z) si so (strbuf-new 4096) 0 500000))
+
+;; Decodes a zlib stream through deflate_stream under a roomy cap.
+(def- stream-dec ((z str) (si i64) (so i64)) -> (res/Result str str)
+  (stream-dec-cap z si so 1048576))
+
+;; One named raw stream and the bytes it must produce.
+(struct Case (label str) (wire str) (plain str))
+
+;; Feeds data to the chunk encoder in chunk-sized pieces. An empty
+;; non-final chunk goes in before every piece and must change nothing,
+;; which is the 0 B row of the matrix at every level and boundary.
+(def- feed-loop ((data str) (pos i64) (chunk i64) (lv i64) (pb i64) (pc i64)
+                 (acc !strbuf) (fin-empty bool)) -> str
+  (cond
+    ((fx>= pos (len data))
+     (if (or fin-empty (fx= (len data) 0))
+       (let ((c (df/deflate-compress-chunk "" lv t pb pc)))
+         (if (fx= (df/deflatechunk-pending-cnt c) 0)
+           (strbuf-to-str (strbuf-push-str! acc (df/deflatechunk-bytes c)))
+           (error "ASSERT_FAIL: final empty chunk left pending bits")))
+       (strbuf-to-str acc)))
+    (t (let* ((e (df/deflate-compress-chunk "" lv nil pb pc))
+              (end (imin (len data) (fx+ pos chunk)))
+              (final (and (fx= end (len data)) (not fin-empty)))
+              (c (df/deflate-compress-chunk (sub data pos end) lv final pb pc))
+              (pc1 (df/deflatechunk-pending-cnt c)))
+         (if (and (equal (df/deflatechunk-bytes e) "")
+                  (fx= (df/deflatechunk-pending-bits e) pb)
+                  (fx= (df/deflatechunk-pending-cnt e) pc)
+                  (fx>= pc1 0) (fx<= pc1 7) (or (not final) (fx= pc1 0)))
+           (feed-loop data end chunk lv (df/deflatechunk-pending-bits c) pc1
+                      (strbuf-push-str! acc (df/deflatechunk-bytes c)) fin-empty)
+           (error "ASSERT_FAIL: empty chunk or pending-bit contract"))))))
+
+;; The full raw stream for one feed size and level.
+(def- chunked ((data str) (chunk i64) (lv i64)) -> str
+  (feed-loop data 0 chunk lv 0 0 (strbuf-new 4096) (fx= (fxmod (fx+ chunk lv) 2) 0)))
+
+;; Cases for one payload across its feed sizes and all four levels.
+(def- chunk-rows ((data str) (tag str) (chunks (list i64)) (levels (list i64))
+                  (all (list i64)) (acc (list Case))) -> (list Case)
+  (cond ((null chunks) acc)
+        ((null levels) (chunk-rows data tag (cdr chunks) all all acc))
+        (t (let ((c (car chunks)) (lv (car levels)))
+             (chunk-rows data tag chunks (cdr levels) all
+               (cons (make-case (cat tag " chunk=" (str c) " level=" (str lv))
+                                (chunked data c lv) data) acc))))))
+
+;; Every chunked case, regenerated identically for the native checks and
+;; for the live-oracle batch so the two can't drift apart.
+(def- chunk-cases () -> (list Case)
+  (let* ((small (gen 521 1)) (med (gen 70001 1)) (big (gen 300001 1))
+         (rand (gen 70001 2)) (zeros (gen 70001 0)) (lvs (list 0 1 6 9)))
+    (chunk-rows small "text521" (list 1 3 17) lvs lvs
+      (chunk-rows med "text70001" (list 4096 65536) lvs lvs
+        (chunk-rows big "text300001" (list 262144) lvs lvs
+          (chunk-rows "" "empty" (list 17) lvs lvs
+            (list (make-case "random70001 chunk=4096 level=6" (chunked rand 4096 6) rand)
+                  (make-case "random70001 chunk=65536 level=1" (chunked rand 65536 1) rand)
+                  (make-case "random70001 chunk=262144 level=9" (chunked rand 262144 9) rand)
+                  (make-case "zeros70001 chunk=4096 level=6" (chunked zeros 4096 6) zeros))))))))
+
+;; Checks one chunked stream as raw DEFLATE and again through the
+;; resumable zlib inflater, using small steps on small streams.
+(def- ck-chunk-cases ((cs (list Case)) (n i64)) -> i64
+  (if (null cs)
+    n
+    (let* ((c (car cs)) (raw (case-wire c)) (plain (case-plain c))
+           (small (fx< (len plain) 2000)) (z (wrap-zlib raw plain)))
+      (ck-chunk-cases (cdr cs)
+        (fx+ n (fx+ (ck-ok (df/deflate-decompress-limit raw 1048576) plain (case-label c))
+                    (ck-ok (stream-dec z (if small 3 4096) (if small 17 8192)) plain
+                           (cat (case-label c) " via deflate_stream"))))))))
+
+;; First block type and final bit of a byte-aligned stream.
+(def- blk-ty ((s str)) -> i64 (fxand (fxshr (byte s 0) 1) 3))
+
+;; Final bit of the first block.
+(def- blk-fin ((s str)) -> i64 (fxand (byte s 0) 1))
+
+;; Pins that the matrix really contains stored, fixed, dynamic and
+;; multi-block output. The encoder picks block types itself, so if its
+;; heuristics change, the payloads here need retuning rather than deleting.
+(def- block-shapes () -> i64
+  (let* ((d (gen 300001 1)) (r (gen 70001 2)))
+    (fx+ (ck (and (fx= (blk-ty (df/deflate-compress-level (sub d 0 521) 0)) 0)
+                  (fx= (blk-fin (df/deflate-compress-level (sub d 0 521) 0)) 1)) "stored single block")
+      (fx+ (ck (fx= (blk-ty (df/deflate-compress-level (sub d 0 17) 1)) 1) "fixed block at level 1")
+        (fx+ (ck (fx= (blk-ty (df/deflate-compress-level (sub d 0 17) 6)) 1) "fixed block at level 6")
+          (fx+ (ck (fx= (blk-ty (df/deflate-compress-level (sub d 0 4096) 6)) 2) "dynamic block")
+            (fx+ (ck (and (fx= (blk-ty (df/deflate-compress-level (sub d 0 65536) 0)) 0)
+                          (fx= (blk-fin (df/deflate-compress-level (sub d 0 65536) 0)) 0))
+                     "stored multi-block past 65535 bytes")
+              (fx+ (ck (and (fx= (blk-ty (df/deflate-compress-level (sub d 0 262144) 1)) 2)
+                            (fx= (blk-fin (df/deflate-compress-level (sub d 0 262144) 1)) 0))
+                       "dynamic multi-block at level 1")
+                (fx+ (ck (and (fx= (blk-ty (df/deflate-compress-level (sub d 0 262144) 9)) 2)
+                              (fx= (blk-fin (df/deflate-compress-level (sub d 0 262144) 9)) 0))
+                         "dynamic multi-block at level 9")
+                     (ck (fx= (blk-ty (df/deflate-compress-level r 6)) 0)
+                         "incompressible data falls back to stored at level 6"))))))))))
+
+;; Appends a sync flush to a non-final chunk: three zero header bits at the
+;; pending position, padding to the byte boundary, then 00 00 FF FF.
+(def- sync-after ((c df/DeflateChunk)) -> str
+  (cat (df/deflatechunk-bytes c) (bytes-byte (df/deflatechunk-pending-bits c))
+       (if (fx>= (df/deflatechunk-pending-cnt c) 6) (bytes-byte 0) "")
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)))
+
+;; One pending-bit residue, continued three ways. The stored continuation
+;; makes the encoder align its own pending bits, the sync flush aligns
+;; them by hand, and the bare finish closes a stream that has no more data.
+(def- pending-one ((d str) (n i64) (mask i64) (count i64)) -> (pair i64 i64)
+  (let* ((pre (sub d 0 n)) (c (df/deflate-compress-chunk pre 6 nil 0 0))
+         (pb (df/deflatechunk-pending-bits c)) (pc (df/deflatechunk-pending-cnt c))
+         (tail "stored continuation after pending bits, stored continuation")
+         (st (df/deflate-compress-chunk tail 0 t pb pc))
+         (sy (df/deflate-compress-chunk "after the sync flush" 6 t 0 0))
+         (fin (df/deflate-compress-chunk "" 6 t pb pc))
+         (lab (cat "pending=" (str pc) " n=" (str n))))
+    (cons (fxor mask (fxshl 1 pc))
+      (fx+ count
+        (fx+ (ck-ok (df/deflate-decompress-limit
+                      (cat (df/deflatechunk-bytes c) (df/deflatechunk-bytes st)) 1048576)
+                    (cat pre tail) (cat lab " into stored"))
+          (fx+ (ck-ok (stream-dec (wrap-zlib (cat (sync-after c) (df/deflatechunk-bytes sy))
+                                             (cat pre "after the sync flush")) 7 31)
+                      (cat pre "after the sync flush") (cat lab " sync flush via deflate_stream"))
+               (ck-ok (df/deflate-decompress-limit
+                        (cat (df/deflatechunk-bytes c) (df/deflatechunk-bytes fin)) 1048576)
+                      pre (cat lab " bare finish"))))))))
+
+;; Dynamic chunks of 96 neighbouring lengths, which must between them
+;; leave every pending residue.
+(def- pending-sweep ((d str) (i i64) (mask i64) (count i64)) -> i64
+  (if (fx>= i 96)
+    (fx+ count (ck (fx= mask 255) "pending sweep reached all residues 0..7"))
+    (let ((r (pending-one d (fx+ 1000 i) mask count)))
+      (pending-sweep d (fx+ i 1) (car r) (cdr r)))))
+
+;; The sync-flushed stream the live oracle also checks, built once here so
+;; the native and reference checks see the same bytes.
+(def- sync-case () -> Case
+  (let* ((d (gen 20001 1)) (a (sub d 0 12345)) (b (sub d 12345 20001))
+         (c (df/deflate-compress-chunk a 6 nil 0 0))
+         (e (df/deflate-compress-chunk b 9 t 0 0)))
+    (make-case "sync flush between dynamic chunks"
+               (cat (sync-after c) (df/deflatechunk-bytes e)) d)))
+
+;; Hand-built block boundaries the encoder won't produce on its own, plus
+;; the hostile raw shapes.
+(def- wire-boundaries () -> i64
+  (let* ((syncs (cat (stored-blk "abc" nil) (sync-mark) (sync-mark)
+                     (stored-blk "" nil) (sync-mark) (stored-blk "xyz" t)))
+         (lead (cat (sync-mark) (stored-blk "data" t)))
+         (tail-sync (cat (stored-blk "data" nil) (sync-mark) (stored-blk "" t)))
+         (fixed (bw-done (fixed-blk (fixed-blk (fixed-blk (fixed-blk (make-bw "" 0 0)
+                        "hello " nil) "" nil) "world" nil) "!" t)))
+         (sc (sync-case))
+         (empty-fixed (cat (bytes-byte 3) (bytes-byte 0)))
+         (pad-bits (cat (bytes-byte 3) (bytes-byte 252)))
+         (reserved (cat (bytes-byte 7) (bytes-byte 0) (bytes-byte 0)))
+         (bad-nlen (cat (bytes-byte 1) (le16 3) (le16 0) "abc")))
+    (fx+ (ck-ok (stream-dec (wrap-zlib syncs "abcxyz") 1 1) "abcxyz"
+                "repeated sync flushes and an empty stored block, one byte per step")
+      (fx+ (ck-ok (df/deflate-decompress lead) "data" "sync flush before any data")
+        (fx+ (ck-ok (df/deflate-decompress tail-sync) "data" "sync flush then empty final stored block")
+          (fx+ (ck-ok (stream-dec (wrap-zlib fixed "hello world!") 2 3) "hello world!"
+                      "unaligned fixed blocks including an empty one")
+            (fx+ (ck-ok (stream-dec (wrap-zlib (case-wire sc) (case-plain sc)) 4096 8192)
+                        (case-plain sc) (case-label sc))
+              (fx+ (ck-ok (df/deflate-decompress empty-fixed) "" "empty final fixed block")
+                (fx+ (ck-ok (df/deflate-decompress (stored-blk "" t)) "" "empty final stored block")
+                  (fx+ (ck-ok (stream-dec (wrap-zlib pad-bits "") 1 1) ""
+                              "nonzero padding bits accepted, as in zlib")
+                    (fx+ (ck-err (stream-dec (wrap-zlib reserved "") 4 4)
+                                 "deflate: invalid block type" "reserved BTYPE 3")
+                      (fx+ (ck-err (df/deflate-decompress reserved) "deflate: invalid block type"
+                                   "reserved BTYPE 3 one-shot")
+                        (fx+ (ck-err (stream-dec (wrap-zlib bad-nlen "abc") 4 4)
+                                     "deflate: invalid stored block lengths" "LEN does not complement NLEN")
+                             (ck-err (stream-dec (cat (zlib-hdr 120 0 nil) (bytes-byte 1)
+                                                      (le16 100) (le16 (fxxor 100 65535)) "abc") 4 4)
+                                     "deflate: unexpected end of stream"
+                                     "stored LEN past the end of the stream"))))))))))))))
+
+;; Dynamic header with the given HLIT and HDIST fields and nothing useful
+;; after it, so only the field limits can decide the diagnostic.
+(def- dyn-hdr-stream ((hlit i64) (hdist i64)) -> str
+  (let ((w (bw-put (bw-put (bw-put (bw-put (make-bw "" 0 0) 5 3) hlit 5) hdist 5) 0 4)))
+    (cat (zlib-hdr 120 0 nil) (bw-done w) (gen 16 0))))
+
+;; HLIT and HDIST at and past their limits in the resumable inflater. The
+;; largest legal fields have to get further than the limits check, which
+;; the all-zero code lengths then stop.
+(def- dyn-limits () -> i64
+  (fx+ (ck-err (stream-dec (dyn-hdr-stream 30 0) 4 4)
+               "deflate: too many length or distance codes" "HLIT 287")
+    (fx+ (ck-err (stream-dec (dyn-hdr-stream 31 0) 4 4)
+                 "deflate: too many length or distance codes" "HLIT 288")
+      (fx+ (ck-err (stream-dec (dyn-hdr-stream 0 30) 4 4)
+                   "deflate: too many length or distance codes" "HDIST 31")
+        (fx+ (ck-err (stream-dec (dyn-hdr-stream 0 31) 4 4)
+                     "deflate: too many length or distance codes" "HDIST 32")
+             (ck-err (stream-dec (dyn-hdr-stream 29 29) 4 4)
+                     "deflate: invalid code length code lengths"
+                     "HLIT 286 and HDIST 30 pass the limits check"))))))
+
+;; One zlib header field swept over its whole range. Kind selects which
+;; field moves; the body is stored, so no distance can confound a verdict.
+(def- zlib-sweep ((kind i64) (i i64) (hi i64) (raw str) (plain str) (n i64)) -> i64
+  (if (fx> i hi)
+    n
+    (let* ((hdr (cond ((fx= kind 0) (zlib-hdr (fxor (fxshl i 4) 8) 0 nil))
+                      ((fx= kind 1) (zlib-hdr (fxor 112 i) 0 nil))
+                      ((fx= kind 2) (zlib-hdr (fxor (fxshl (fx+ i 8) 4) 8) 0 nil))
+                      ((fx= kind 3) (cat (bytes-byte 120) (bytes-byte i)))
+                      ((fx= kind 4) (zlib-hdr 120 i t))
+                      (t (zlib-hdr 120 i nil))))
+           (z (cat hdr raw (be32 (df/adler32 plain))))
+           (lab (cat "zlib header kind=" (str kind) " value=" (str i))))
+      (zlib-sweep kind (fx+ i 1) hi raw plain
+        (fx+ n (cond ((and (fx= kind 1) (fx= i 8)) 0)
+                     ((or (fx= kind 0) (fx= kind 5) (and (fx= kind 3) (fx= i 1)))
+                      (fx+ (ck-ok (stream-dec z 5 7) plain lab)
+                           (ck-ok (df/zlib-decompress z) plain (cat lab " one-shot"))))
+                     ((fx= kind 1) (ck-err (stream-dec z 5 7) "zlib: unsupported compression method" lab))
+                     ((fx= kind 2) (ck-err (stream-dec z 5 7) "zlib: invalid window size" lab))
+                     ((fx= kind 3) (ck-err (stream-dec z 5 7) "zlib: header check failed" lab))
+                     (t (ck-err (stream-dec z 5 7) "zlib: preset dictionary not supported" lab))))))))
+
+;; Corrupt each Adler-32 byte in turn, in both decoders.
+(def- adler-flips ((z str) (i i64) (n i64)) -> i64
+  (if (fx>= i 4)
+    n
+    (let ((bad (flip z (fx- (len z) (fx- 4 i)))))
+      (adler-flips z (fx+ i 1)
+        (fx+ n (fx+ (ck-err (stream-dec bad 5 7) "zlib: adler-32 mismatch"
+                            (cat "adler byte " (str i) " flipped"))
+                    (ck-err (df/zlib-decompress bad) "zlib: adler-32 mismatch"
+                            (cat "adler byte " (str i) " flipped one-shot"))))))))
+
+;; The whole RFC 1950 header space, trailer corruption and truncation.
+(def- zlib-matrix () -> i64
+  (let* ((plain "zlib header matrix payload, stored on purpose")
+         (raw (stored-blk plain t)) (z (wrap-zlib raw plain)))
+    (fx+ (zlib-sweep 0 0 7 raw plain 0)
+      (fx+ (zlib-sweep 1 0 15 raw plain 0)
+        (fx+ (zlib-sweep 2 0 7 raw plain 0)
+          (fx+ (zlib-sweep 3 0 31 raw plain 0)
+            (fx+ (zlib-sweep 4 0 3 raw plain 0)
+              (fx+ (zlib-sweep 5 0 3 raw plain 0)
+                (fx+ (adler-flips z 0 0)
+                  (fx+ (ck-err (stream-dec "" 1 1) "zlib: truncated header" "empty zlib input")
+                    (fx+ (ck-err (stream-dec (sub z 0 1) 1 1) "zlib: truncated header" "one header byte")
+                      (fx+ (ck-err (stream-dec (sub z 0 (fx- (len z) 1)) 5 7)
+                                   "zlib: truncated adler-32 trailer" "trailer one byte short")
+                        (fx+ (ck-err (stream-dec (cat z "x") 5 7)
+                                     "zlib: trailing data after stream" "byte after the trailer")
+                             (ck-err (stream-dec (cat (zlib-hdr 247 0 nil) raw (be32 (df/adler32 plain))) 5 7)
+                                     "zlib: unsupported compression method"
+                                     "bad CM reported before bad CINFO"))))))))))))))
+
+;; All 32 combinations of the defined flag bits, each around the same
+;; dynamic stream, plus the reserved bits.
+(def- gzip-flags ((flg i64) (raw str) (plain str) (n i64)) -> i64
+  (if (fx>= flg 32)
+    n
+    (gzip-flags (fx+ flg 1) raw plain
+      (fx+ n (ck-ok (df/gzip-decompress
+                      (gz-member flg "AB\x02\x00hiCD\x00\x00" "name.txt" "a comment" 1700000000 0 3 raw plain))
+                    plain (cat "gzip FLG=" (str flg)))))))
+
+;; Reserved flag bits, alone and mixed with every defined bit.
+(def- gzip-reserved ((xs (list i64)) (raw str) (plain str) (n i64)) -> i64
+  (if (null xs)
+    n
+    (gzip-reserved (cdr xs) raw plain
+      (fx+ n (ck-err (df/gzip-decompress (gz-member (car xs) "AB\x00\x00" "n" "c" 0 0 255 raw plain))
+                     "gzip: reserved flag bits set" (cat "gzip FLG=" (str (car xs))))))))
+
+;; Gzip headers, members and trailers, hostile shapes included.
+(def- gzip-matrix () -> i64
+  (let* ((plain (gen 4097 1)) (raw (df/deflate-compress-level plain 6))
+         (good (wrap-gzip raw plain))
+         (full (gz-member 31 "AB\x02\x00hi" "name.txt" "a comment" 1700000000 2 3 raw plain))
+         (empty (wrap-gzip (stored-blk "" t) ""))
+         (second (wrap-gzip (df/deflate-compress-level "second member" 0) "second member"))
+         (multi (cat empty full second empty))
+         (want (cat plain "second member"))
+         (hdr10 (sub good 0 10)))
+    (fx+ (gzip-flags 0 raw plain 0)
+      (fx+ (gzip-reserved (list 32 64 128 224 255 33) raw plain 0)
+        (fx+ (ck-ok (df/gzip-decompress (gz-member 4 "" "" "" 0 0 255 raw plain)) plain
+                    "FEXTRA with XLEN 0")
+          (fx+ (ck-ok (df/gzip-decompress
+                        (gz-member 4 (bytes-from-tvec (u8-vec-make 65535 65) 0 65535) "" "" 0 0 255 raw plain))
+                      plain "FEXTRA with XLEN 65535")
+            (fx+ (ck-ok (df/gzip-decompress (gz-member 24 "" "" "" 0 0 255 raw plain)) plain
+                        "empty FNAME and FCOMMENT")
+              (fx+ (ck-ok (df/gzip-decompress (gz-member 0 "" "" "" 4294967295 255 0 raw plain)) plain
+                          "largest MTIME, unknown XFL and OS")
+                (fx+ (ck-ok (df/gzip-decompress multi) want
+                            "empty, all-flags dynamic, stored and empty members")
+                  (fx+ (ck-ok (df/gzip-decompress-limit multi (len want)) want
+                              "multi-member output exactly at the cap")
+                    (fx+ (ck-err (df/gzip-decompress-limit multi (fx- (len want) 1))
+                                 "deflate: output exceeds limit" "members together past the cap")
+                      (gzip-hostile good full empty second hdr10 raw plain))))))))))))
+
+;; The gzip rejections, each with its exact diagnostic.
+(def- gzip-hostile ((good str) (full str) (empty str) (second str) (hdr10 str)
+                    (raw str) (plain str)) -> i64
+  (let* ((crc-at (fx- (len good) 8)) (isz-at (fx- (len good) 4))
+         (name-hdr (cat (set-byte hdr10 3 8) "unterminated"))
+         (comment-hdr (cat (set-byte hdr10 3 16) "unterminated"))
+         (extra-hdr (cat (set-byte hdr10 3 4) (le16 1000) "short")))
+    (fx+ (ck-err (df/gzip-decompress (flip good crc-at)) "gzip: crc-32 mismatch" "corrupt CRC32")
+      (fx+ (ck-err (df/gzip-decompress (flip good isz-at)) "gzip: isize mismatch" "corrupt ISIZE")
+        (fx+ (ck-err (df/gzip-decompress (cat empty (flip second (fx- (len second) 8))))
+                     "gzip: crc-32 mismatch" "corrupt CRC32 in the second member")
+          (fx+ (ck-err (df/gzip-decompress (cat good (flip second (fx- (len second) 4))))
+                       "gzip: isize mismatch" "corrupt ISIZE in the second member")
+            (fx+ (ck-err (df/gzip-decompress (sub good 0 (fx- (len good) 1)))
+                         "gzip: truncated trailer" "trailer one byte short")
+              (fx+ (ck-err (df/gzip-decompress (sub good 0 9)) "gzip: truncated header" "nine header bytes")
+                (fx+ (ck-err (df/gzip-decompress "") "gzip: truncated header" "empty gzip input")
+                  (fx+ (ck-err (df/gzip-decompress (set-byte good 0 30)) "gzip: bad magic" "first magic byte")
+                    (fx+ (ck-err (df/gzip-decompress (set-byte good 1 140)) "gzip: bad magic" "second magic byte")
+                      (fx+ (ck-err (df/gzip-decompress (set-byte good 2 7))
+                                   "gzip: unsupported compression method" "CM 7")
+                        (fx+ (ck-err (df/gzip-decompress (set-byte good 2 9))
+                                     "gzip: unsupported compression method" "CM 9")
+                          (fx+ (ck-err (df/gzip-decompress extra-hdr) "gzip: truncated header"
+                                       "XLEN past the end of the input")
+                            (fx+ (ck-err (df/gzip-decompress (cat (set-byte hdr10 3 4) "x"))
+                                         "gzip: truncated header" "half an XLEN")
+                              (fx+ (ck-err (df/gzip-decompress name-hdr) "gzip: truncated header"
+                                           "FNAME without its NUL")
+                                (fx+ (ck-err (df/gzip-decompress comment-hdr) "gzip: truncated header"
+                                             "FCOMMENT without its NUL")
+                                  (fx+ (ck-err (df/gzip-decompress (cat (set-byte hdr10 3 2) "x"))
+                                               "gzip: truncated header" "half an FHCRC")
+                                    (fx+ (ck-err (df/gzip-decompress (flip full 37))
+                                                 "gzip: header crc mismatch" "corrupt FHCRC")
+                                      (fx+ (ck-err (df/gzip-decompress (cat good "x"))
+                                                   "gzip: truncated header" "one trailing byte")
+                                           (ck-err (df/gzip-decompress (cat good (sub second 0 5)))
+                                                   "gzip: truncated header"
+                                                   "second member cut inside its header")))))))))))))))))))))
+
+;; True when two decoder verdicts agree on the bytes and on the exact
+;; diagnostic, which is the parity the resumable inflater promises.
+(def- same-verdict ((a (res/Result str str)) (b (res/Result str str))) -> bool
+  (match a
+    ((res/Ok x) (match b ((res/Ok y) (equal x y)) ((res/Err _) nil)))
+    ((res/Err x) (match b ((res/Err y) (equal x y)) ((res/Ok _) nil)))))
+
+;; Mutates one position of z. Kind 0 truncates there, kind 1 flips the low
+;; bit, and kind 2 writes a position-derived byte over it.
+(def- mutant ((z str) (kind i64) (i i64)) -> str
+  (cond ((fx= kind 0) (sub z 0 i))
+        ((fx= kind 1) (flip z i))
+        (t (set-byte z i (fxmod (fx* i 37) 256)))))
+
+;; Requires the resumable and one-shot inflaters to agree on every mutant
+;; of one kind, stepping the resumable one 13 bytes in and 64 out so
+;; mutants also die across step boundaries rather than only inside them.
+(def- mut-sweep ((z str) (kind i64) (cap i64) (i i64) (hi i64) (n i64)) -> i64
+  (if (fx> i hi)
+    n
+    (let ((m (mutant z kind i)))
+      (mut-sweep z kind cap (fx+ i 1) hi
+        (fx+ n (ck (same-verdict (stream-dec-cap m 13 64 cap) (df/zlib-decompress-limit m cap))
+                   (cat "mutant kind=" (str kind) " cap=" (str cap) " at=" (str i))))))))
+
+;; The hostile differential. A dynamic stream gets every truncation, every
+;; low-bit flip and every overwritten byte, and its flips run again under a
+;; zero cap where error precedence gets decided; fixed and stored streams
+;; get every flip and truncation.
+(def- mutation-matrix () -> i64
+  (let* ((d (gen 4097 1)) (dyn (df/zlib-compress-level d 6))
+         (fixed (df/zlib-compress-level (sub d 0 521) 1))
+         (stored (df/zlib-compress-level (sub d 0 300) 0)))
+    (total (list (mut-sweep dyn 0 16384 0 (len dyn) 0)
+                 (mut-sweep dyn 1 16384 0 (fx- (len dyn) 1) 0)
+                 (mut-sweep dyn 2 16384 0 (fx- (len dyn) 1) 0)
+                 (mut-sweep dyn 1 0 0 (fx- (len dyn) 1) 0)
+                 (mut-sweep fixed 0 16384 0 (len fixed) 0)
+                 (mut-sweep fixed 1 16384 0 (fx- (len fixed) 1) 0)
+                 (mut-sweep stored 0 16384 0 (len stored) 0)
+                 (mut-sweep stored 1 16384 0 (fx- (len stored) 1) 0)) 0)))
+
+;; One oracle record: kind byte, wire length, content digest, wire bytes.
+;; Kind 0 is zlib and kind 1 is gzip, which the runner checks twice.
+(def- oracle-rec ((acc !strbuf) (kind i64) (wire str) (plain str)) -> !strbuf
+  (let* (((a1 !strbuf) (strbuf-push-byte! acc kind))
+         ((a2 !strbuf) (strbuf-push-u32! a1 (len wire)))
+         ((a3 !strbuf) (strbuf-push-str! a2 (sha256 plain))))
+    (strbuf-push-str! a3 wire)))
+
+;; Adds every chunked case to the oracle batch as a zlib stream.
+(def- oracle-chunked ((cs (list Case)) (acc !strbuf)) -> !strbuf
+  (if (null cs)
+    acc
+    (oracle-chunked (cdr cs)
+      (oracle-rec acc 0 (wrap-zlib (case-wire (car cs)) (case-plain (car cs)))
+                  (case-plain (car cs))))))
+
+;; Hex-encodes the batch, since the runner reads it from standard output.
+(def- to-hex ((s str) (i i64) (acc !strbuf)) -> str
+  (if (fx= i (len s))
+    (strbuf-to-str acc)
+    (let ((digits "0123456789abcdef") (c (byte s i)))
+      (to-hex s (fx+ i 1)
+        (strbuf-push-byte! (strbuf-push-byte! acc (byte digits (fxshr c 4)))
+                           (byte digits (fxand c 15)))))))
+
+;; Exports the live-oracle batch for run_deflate_stream_matrix.aln: every
+;; chunked stream as zlib, the sync-flush and unaligned-fixed streams, and
+;; gzip members covering all flags, concatenation, stored data and empty.
+(def oracle-streams-hex () -> str
+  (let* ((sc (sync-case)) (med (gen 70001 1)) (rand (gen 70001 2))
+         (plain (gen 4097 1)) (raw (df/deflate-compress-level plain 6))
+         (empty (wrap-gzip (stored-blk "" t) ""))
+         (multi (cat empty (gz-member 31 "AB\x02\x00hi" "name.txt" "a comment" 1700000000 2 3 raw plain)
+                     (wrap-gzip (df/deflate-compress-level "second member" 0) "second member") empty))
+         (fixed (bw-done (fixed-blk (fixed-blk (make-bw "" 0 0) "hello " nil) "world!" t)))
+         ((a !strbuf) (oracle-chunked (chunk-cases) (strbuf-new 1048576)))
+         ((b !strbuf) (oracle-rec a 0 (wrap-zlib (case-wire sc) (case-plain sc)) (case-plain sc)))
+         ((c !strbuf) (oracle-rec b 0 (wrap-zlib fixed "hello world!") "hello world!"))
+         ((d !strbuf) (oracle-rec c 1 (wrap-gzip (case-wire sc) (case-plain sc)) (case-plain sc)))
+         ((e !strbuf) (oracle-rec d 1 (wrap-gzip (chunked med 4096 6) med) med))
+         ((f !strbuf) (oracle-rec e 1 (wrap-gzip (chunked rand 65536 1) rand) rand))
+         ((g !strbuf) (oracle-rec f 1 multi (cat plain "second member")))
+         (batch (strbuf-to-str (oracle-rec g 1 empty ""))))
+    (to-hex batch 0 (strbuf-new (fxshl (len batch) 1)))))
+
+;; Runs the whole matrix and reports how many checks it made.
+(def main () -> str
+  (let ((n (total (list (ck-chunk-cases (chunk-cases) 0) (block-shapes)
+                        (pending-sweep (gen 4097 1) 0 0 0) (wire-boundaries)
+                        (dyn-limits) (zlib-matrix) (gzip-matrix) (mutation-matrix)) 0)))
+    (cat "ALL_TESTS_PASSED DEFLATE_STREAM_MATRIX_OK " (str n))))

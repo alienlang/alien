@@ -1,0 +1,171 @@
+#!/usr/bin/env alien-run
+;;; Builds the RFC 1950/1951/1952 streaming matrix at -O1, -O2 and -Os,
+;;; runs each build with a normal nursery and a 64 KiB one plus compact
+;;; Wasm32 without tail calls at -O1 and -O2, and then sends the suite's
+;;; streams to reference decoders. Every stream also goes back with its
+;;; trailer corrupted, and that copy must earn a clean refusal. Python's zlib.decompress
+;;; gets every zlib stream. The gzip streams go to both gzip -dc and
+;;; Python, where a decompressobj loop over unused_data handles
+;;; concatenation, because a single zlib.decompress call with wbits 31
+;;; silently returns only the first member. The suite itself compiles
+;;; with --caps none, so this script is where processes get started.
+;;;
+;;; Usage: run_deflate_stream_matrix.aln ALIEN SCRATCH
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Runs one bounded command and requires exit zero, plus the exact stdout
+;; line marker when one is given.
+(def- check ((argv (list str)) (marker (? str))) -> str (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (if (and (fx= (at r 0) 0) (or (null marker) (tk/has-output-line (at r 1) marker)))
+      (at r 1)
+      (error (cat "deflate stream matrix failed: " (format-sexp argv) "\n" (at r 1) (at r 2))))))
+
+;; The Python reference decoder. It refuses trailing bytes and truncated
+;; members itself, so a stream can't pass by decoding a prefix.
+(def- python-script () -> str
+  (cat "import sys,zlib\n"
+       "d=sys.stdin.buffer.read(); w=int(sys.argv[1])\n"
+       "if w==15:\n"
+       "    o=zlib.decompressobj(); o.decompress(d)\n"
+       "    if not o.eof or o.unused_data: raise SystemExit('trailing or truncated')\n"
+       "    sys.stdout.buffer.write(zlib.decompress(d))\n"
+       "else:\n"
+       "    out=b''\n"
+       "    while d:\n"
+       "        o=zlib.decompressobj(31); out+=o.decompress(d); out+=o.flush()\n"
+       "        if not o.eof: raise SystemExit('truncated member')\n"
+       "        d=o.unused_data\n"
+       "    sys.stdout.buffer.write(out)\n"))
+
+;; Sends one stream to one reference command and compares the digest of
+;; what came back.
+(def- reference-one ((argv (list str)) (wire str) (digest str) (label str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 60 nil argv wire)))
+    (if (and (fx= (at r 0) 0) (equal (sha256 (at r 1)) digest))
+      t
+      (error (cat "deflate stream matrix oracle " label ": rc=" (str (at r 0)) " " (at r 2))))))
+
+;; Requires a clean refusal of a corrupted stream. Exit zero would mean
+;; the reference accepted it, 124 is the timeout, and 128 or more is a
+;; signal, so none of those counts as a decoder saying no.
+(def- reference-rejects ((argv (list str)) (wire str) (label str)) -> bool (!fs-ro !exec)
+  (let* ((bad (cat (sub wire 0 (fx- (len wire) 1))
+                   (bytes-byte (fxxor (byte wire (fx- (len wire) 1)) 1))))
+         (r (sh/exec-timeout 60 nil argv bad)) (rc (at r 0)))
+    (if (and (not (fx= rc 0)) (not (fx= rc 124)) (fx< rc 128) (fx> rc 0))
+      t
+      (error (cat "deflate stream matrix oracle " label " corrupted trailer: rc=" (str rc))))))
+
+;; Checks one record with whichever reference tools exist. A zlib record
+;; only has Python to answer to, while a gzip record answers to both.
+(def- oracle-record ((gzip (? str)) (python (? str)) (kind i64) (wire str) (digest str)
+                     (n i64)) -> bool (!fs-ro !exec)
+  (let ((label (cat "record " (str n) " kind " (str kind))))
+    (and (if (or (null python) (fx= kind 1)) t
+           (and (reference-one (list python "-c" (python-script) "15") wire digest label)
+                (reference-rejects (list python "-c" (python-script) "15") wire label)))
+         (if (fx= kind 0) t
+           (and (if (null gzip) t
+                  (and (reference-one (list gzip "-dc") wire digest label)
+                       (reference-rejects (list gzip "-dc") wire label)))
+                (if (null python) t
+                  (and (reference-one (list python "-c" (python-script) "31") wire digest label)
+                       (reference-rejects (list python "-c" (python-script) "31") wire label))))))))
+
+;; Walks the exported batch. A short batch or a stream left over at the
+;; end is a failure, because either one means streams went unchecked.
+(def- oracle ((gzip (? str)) (python (? str)) (data str) (pos i64) (n i64)) -> i64 (!fs-ro !exec)
+  (cond
+    ((fx= pos (len data)) n)
+    ((fx> (fx+ pos 37) (len data)) (error "deflate stream matrix oracle batch is truncated"))
+    (t (let* ((kind (byte data pos)) (flen (bytes-u32-at data (fx+ pos 1)))
+              (fend (fx+ (fx+ pos 37) flen)))
+         (if (or (fx> fend (len data)) (fx> kind 1))
+           (error (cat "deflate stream matrix oracle record " (str n) " overruns the batch"))
+           (let ((_ok (oracle-record gzip python kind (sub data (fx+ pos 37) fend)
+                                     (sub data (fx+ pos 5) (fx+ pos 37)) n)))
+             (oracle gzip python data fend (fx+ n 1))))))))
+
+;; Exports the batch from bin and requires all 39 records, so an empty or
+;; shortened export can't pass by checking nothing.
+(def- reference ((bin str) (gzip (? str)) (python (? str))) -> bool (!fs-ro !exec)
+  (let* ((text (s/trim (check (list bin "--call" "oracle-streams-hex") nil)))
+         (hex (if (and (fx>= (len text) 2) (fx= (byte text 0) 34)) (sub text 1 (fx- (len text) 1)) ""))
+         (data (s/hex-to-bytes hex)))
+    (if (and (not (null data)) (fx= (oracle gzip python data 0 0) 39)) t
+      (error "deflate stream matrix oracle didn't check exactly 39 streams"))))
+
+;; Runs one build's main with both nursery sizes. The check count isn't
+;; pinned here, because the mutant count follows the encoder's output size.
+(def- profile ((bin str)) -> bool (!fs-ro !exec)
+  (and (s/contains (check (list bin "--call" "main") nil) "ALL_TESTS_PASSED DEFLATE_STREAM_MATRIX_OK ")
+       (s/contains (check (list bin "--gc-size" "65536" "--call" "main") nil)
+                   "ALL_TESTS_PASSED DEFLATE_STREAM_MATRIX_OK ")))
+
+;; The Node WASI driver, forwarding fd_write through a JS wrapper the way
+;; the package runner does, since Node otherwise takes a fast-callback
+;; path that can crash in its own garbage collector.
+(def- wasi-js () -> str
+  (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2];"
+       "const w=new WASI({version:'preview1',args:[p],env:{}});"
+       "const imps=w.getImportObject(),fw=imps.wasi_snapshot_preview1.fd_write;"
+       "imps.wasi_snapshot_preview1={...imps.wasi_snapshot_preview1,fd_write:(fd,iv,n,nw)=>fw(fd,iv,n,nw)};"
+       "WebAssembly.instantiate(fs.readFileSync(p),imps)"
+       ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
+       "const lp=e.alien_last_error?e.alien_last_error():0;"
+       "if(lp){const m=new Uint8Array(e.memory.buffer);"
+       "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
+       "process.exitCode=rc;})"
+       ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});\n"))
+
+;; Builds the suite for compact Wasm32 without tail calls at one level and
+;; runs it under a single-threaded Node.
+(def- wasm-profile ((alien str) (node str) (dir str) (src str) (opt str)) -> bool (!fs !fs-ro !exec)
+  (let* ((wsrc (sh/path-join dir "wasi.aln")) (runner (sh/path-join dir "run_wasi.cjs"))
+         (out (sh/path-join dir (cat "w" (sub opt 1 3) ".wasm")))
+         (_w (write-file wsrc (cat (s/replace-all (read-file src) "(def main () -> str"
+                                     "(def wasm-test-main () -> str")
+                                "\n(def main () -> i64 !io (progn (print (wasm-test-main)) 0))\n")))
+         (_r (write-file runner (wasi-js)))
+         (_b (check (list alien opt "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call"
+                          "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" wsrc
+                          "--out-obj" out) nil)))
+    (s/contains (check (list node "--single-threaded" runner out) nil)
+                "ALL_TESTS_PASSED DEFLATE_STREAM_MATRIX_OK ")))
+
+;; Compiles the three profiles and checks them, using the -O2 build for
+;; the reference streams.
+(def- suite ((alien str) (dir str) (gzip (? str)) (python (? str)) (node (? str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src "tests/stdlib/codec/compression/deflate_stream_matrix_test.aln")
+         (args (list "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin"))
+         (b1 (sh/path-join dir "o1")) (b2 (sh/path-join dir "o2")) (bs (sh/path-join dir "os"))
+         (_b1 (check (append (list alien "-O1") args (list b1)) nil))
+         (_b2 (check (append (list alien "-O2") args (list b2)) nil))
+         (_bs (check (append (list alien "-Os") args (list bs)) nil)))
+    (and (profile b1) (profile b2) (profile bs)
+         (if (null node) t
+           (and (wasm-profile alien node dir src "-O1") (wasm-profile alien node dir src "-O2")))
+         (if (and (null gzip) (null python)) t (reference b2 gzip python)))))
+
+;; Resolves Python from ALIEN_PYTHON_BIN, else python3 on PATH.
+(def- python-bin () -> (? str) (!fs-ro !exec)
+  (let ((e (sh/getenv "ALIEN_PYTHON_BIN")))
+    (if (and (stringp e) (fx> (len e) 0)) e (sh/which "python3"))))
+
+;; CLI entry point. A missing reference tool prints [SKIP] and downgrades
+;; the verdict, rather than letting the native checks speak for it.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (gzip (sh/which "gzip")) (python (python-bin)) (node (sh/sys-which "node")))
+    (cond ((not (fx= (len args) 2)) (progn (print "usage: run_deflate_stream_matrix.aln ALIEN SCRATCH") 2))
+          ((null (sh/which "timeout")) (progn (tk/skip-suite! "deflate stream matrix" "timeout not found") 0))
+          (t (let* ((_g (if (null gzip) (print "[SKIP] gzip -dc oracle: gzip not found") nil))
+                    (_p (if (null python) (print "[SKIP] Python zlib oracle: python3 not found") nil))
+                    (_n (if (null node) (print "[SKIP] compact Wasm32: node not found") nil))
+                    (_m (sh/mkdir-p (car (cdr args))))
+                    (ok (sh/with-temp-dir-in (car (cdr args)) "deflate-stream-matrix"
+                          (lambda ((dir str)) (suite (car args) dir gzip python node)))))
+               (if ok (progn (print (if (and gzip python node) "PASSED" "PASSED-WITH-SKIPS"))
+                             (print "DEFLATE_STREAM_MATRIX_RUNNER_OK") 0) 1))))))
