@@ -272,12 +272,41 @@
 ;; Portable GHASH helpers and buffer wipe (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_gcm_tag_sw`, `rt_w1d_aead_zero_buf`).
 (def- xa-air-rt-w1d-aead-ghash-sw ()
   '(
-    (parse-s "rt_w1d_ghash_mul_sw" ((x ptr) (h ptr)) nil (attrs noguard no-tc)
-      "(routine\"rt_w1d_ghash_mul_sw\"((x ptr)(h ptr))->()(attrs noguard no-tc)($x8(xh(load i64 x 0)xl(load
-  i64 x 8)vh(load i64 h 0)vl(load i64 h 8)zh 0 zl 0 i 0)(while(< i 128)($x8(bit(if(< i 64)($x21 xh(- 63 i)1)
-  ($x21 xl(- 127 i)1))mask(- 0 bit))($x10 zh(xor zh(and vh mask))zl(xor zl(and vl mask)))($x8(lsb(and vl 1)
-  rm(- 0 lsb))($x10 vl($x20(shr vl 1)vh 63)vh(xor(shr vh 1)(and rm -2233785415175766016)))))($x23 i 1))($x3
-  x 0 zh 8 zl)))")
+    ;; Low 64 bits of the carry-less product of `x` and `y`: 16 integer products of every-4th-bit parts. A column sums at
+    ;; most 16 ones, so a carry reaches a kept bit only past bit 63. No table or branch; `x` and `y` may be secret.
+    (routine "rt_w1d_clmul64_lo" (($x7 x y)) -> (i64) (attrs noguard no-tc noinline)
+      (let* (($x2 m0 1229782938247303441 m1 (shl m0 1) m2 (shl m0 2) m3 (shl m0 3)
+                  x0 (and x m0) x1 (and x m1) x2 (and x m2) x3 (and x m3)
+                  y0 (and y m0) y1 (and y m1) y2 (and y m2) y3 (and y m3)))
+        (ret (or (or (and (xor (xor (* x0 y0) (* x1 y3)) (xor (* x2 y2) (* x3 y1))) m0)
+                     (and (xor (xor (* x0 y1) (* x1 y0)) (xor (* x2 y3) (* x3 y2))) m1))
+                 (or (and (xor (xor (* x0 y2) (* x1 y1)) (xor (* x2 y0) (* x3 y3))) m2)
+                     (and (xor (xor (* x0 y3) (* x1 y2)) (xor (* x2 y1) (* x3 y0))) m3))))))
+    ;; Reverse the 64 bits of `v`.
+    (routine "rt_w1d_rev64" ((v i64)) -> (i64) (attrs noguard no-tc noinline)
+      (let* (($x2 m0 1229782938247303441 m5 (or m0 (shl m0 2)) m3 (or m0 (shl m0 1)) mf 1085102592571150095
+                  a (or (and (shr v 1) m5) (shl (and v m5) 1))
+                  b (or (and (shr a 2) m3) (shl (and a m3) 2))
+                  c (or (and (shr b 4) mf) (shl (and b mf) 4))))
+        (ret (bswap64 c))))
+    ;; GHASH product `x := x * h` in GF(2^128) (both as two big-endian-loaded words, high first). Karatsuba over three
+    ;; 64x64 products; the high half of each comes from the bit-reversed operands. Then the shift-and-fold reduction.
+    (routine "rt_w1d_ghash_mul_sw" ((x ptr) (h ptr)) -> () (attrs noguard no-tc)
+      (let* (($x2 y1 (load i64 x 0) y0 (load i64 x 8) h1 (load i64 h 0) h0 (load i64 h 8)
+                  y1r (call "rt_w1d_rev64" y1) y0r (call "rt_w1d_rev64" y0)
+                  h1r (call "rt_w1d_rev64" h1) h0r (call "rt_w1d_rev64" h0)
+                  l0 (call "rt_w1d_clmul64_lo" y0 h0) l1 (call "rt_w1d_clmul64_lo" y1 h1)
+                  l2 (xor (call "rt_w1d_clmul64_lo" (xor y0 y1) (xor h0 h1)) (xor l0 l1))
+                  r0 (call "rt_w1d_clmul64_lo" y0r h0r) r1 (call "rt_w1d_clmul64_lo" y1r h1r)
+                  r2 (xor (call "rt_w1d_clmul64_lo" (xor y0r y1r) (xor h0r h1r)) (xor r0 r1))
+                  u1 (xor (shr (call "rt_w1d_rev64" r0) 1) l2) u2 (xor l1 (shr (call "rt_w1d_rev64" r2) 1))
+                  u3 (shr (call "rt_w1d_rev64" r1) 1)
+                  v3 (or (shl u3 1) (shr u2 63)) v2 (or (shl u2 1) (shr u1 63)) v1 (or (shl u1 1) (shr l0 63)) v0 (shl l0 1)
+                  w2 (xor v2 (xor (xor v0 (shr v0 1)) (xor (shr v0 2) (shr v0 7))))
+                  w1 (xor v1 (xor (shl v0 63) (xor (shl v0 62) (shl v0 57))))
+                  t1 (xor v3 (xor (xor w1 (shr w1 1)) (xor (shr w1 2) (shr w1 7))))
+                  t0 (xor w2 (xor (shl w1 63) (xor (shl w1 62) (shl w1 57))))))
+        ($x3 x 0 t1 8 t0)))
     (routine "rt_w1d_ghash_update_sw" ((x ptr) (h ptr) ($x7 bp blen))
       ->
       ()
