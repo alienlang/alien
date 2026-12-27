@@ -9,9 +9,9 @@
 
   ;; Sampling plan. A line is one output row, or one output column when turn swaps the axes.
   ;; cols and lines pack, per output position, its two stored columns or rows (20 bits each) and the Q14 weight of the second.
-  ;; flip says that the lines come last to first in the order of the stored rows. Channels lo..hi-1 of a tight RGBA output are
-  ;; written; with lo 3 the output is a tight alpha plane.
-  (struct RowSample (cols i64-vec) (lines i64-vec) (turn bool) (flip bool) (lo i64) (hi i64))
+  ;; flip says that the lines come last to first in the order of the stored rows. Channels lo..hi-1 of the RGBA taps are written
+  ;; to an output of step bytes per pixel, where they start at byte 0 (an alpha plane has lo 3 and step 1).
+  (struct RowSample (cols i64-vec) (lines i64-vec) (turn bool) (flip bool) (lo i64) (hi i64) (step i64))
 
   ;; Fills the taps of n output positions over w stored ones, mirrored when flip.
   (def- fill-taps ((w i64) (n i64) (flip bool) (j i64) (v !i64-vec)) -> i64-vec
@@ -20,11 +20,11 @@
              (e (fxor (if flip (fx- m a) a) (fxor (fxshl (if flip (fx- m b) b) 20) (fxshl (mg/bilinear-w1 j w n) 40)))))
         (fill-taps w n flip (fx+ j 1) (i64-vec-set v j e)))))
 
-  ;; Plan for a w x h image turned by EXIF orientation ori (1..8) and resized to tw x th, writing channels lo..hi-1.
-  (def row-sample-plan ((w i64) (h i64) (tw i64) (th i64) (ori i64) (lo i64) (hi i64)) -> RowSample
+  ;; Plan for a w x h image turned by EXIF orientation ori (1..8) and resized to tw x th; lo, hi and step as in RowSample.
+  (def row-sample-plan ((w i64) (h i64) (tw i64) (th i64) (ori i64) (lo i64) (hi i64) (step i64)) -> RowSample
     (let* ((turn (fx>= ori 5)) (n (if turn th tw)) (m (if turn tw th)) (flip (or (fx= ori 3) (fx= ori 4) (fx= ori 6) (fx= ori 7))))
       (make-rowsample (fill-taps w n (or (fx= ori 2) (fx= ori 3) (fx= ori 7) (fx= ori 8)) 0 (i64-vec-make n 0))
-                      (fill-taps h m flip 0 (i64-vec-make m 0)) turn flip lo hi)))
+                      (fill-taps h m flip 0 (i64-vec-make m 0)) turn flip lo hi step)))
 
   ;; Bytes of two rows of tap pairs: two RGBA words per column.
   (def row-taps-size ((pl RowSample)) -> i64 (fxshl (i64-vec-len (rowsample-cols pl)) 4))
@@ -32,10 +32,10 @@
   ;; Buffer of the tap pairs, with room for extra bytes behind them.
   (def row-sample-taps ((pl RowSample) (extra i64)) -> !u8-vec (u8-vec-make (fx+ (row-taps-size pl) extra) 0))
 
-  ;; Fresh output, opaque or with the given alpha plane.
+  ;; Fresh output, all bytes 255; a full alpha plane goes into byte 3 of its RGBA pixels.
   (def row-sample-out ((pl RowSample) (alpha u8-vec)) -> !u8-vec
     (let* ((n (fx* (i64-vec-len (rowsample-cols pl)) (i64-vec-len (rowsample-lines pl))))
-           ((v !u8-vec) (u8-vec-make (if (fx= (rowsample-lo pl) 0) (fxshl n 2) n) 255)))
+           ((v !u8-vec) (u8-vec-make (fx* n (rowsample-step pl)) 255)))
       (if (fx= (u8-vec-len alpha) n) (u8-vec-png-unfilter-row 12 4 v 0 alpha 0 alpha 0 n) v)))
 
   ;; Taps of the k-th line in the order of the stored rows.
@@ -85,7 +85,7 @@
     (let ((n (i64-vec-len (rowsample-cols pl))))
       (if (fx>= j n) out
         (let* ((wc (fxshr (i64-vec-ref (rowsample-cols pl) j) 40)) (q (fxshl j 3)) (turn (rowsample-turn pl)) (lo (rowsample-lo pl)) (hi (rowsample-hi pl))
-               (i (if turn (fx+ (fx* j (i64-vec-len (rowsample-lines pl))) li) (fx+ (fx* li n) j))) (o (if (fx= lo 0) (fxshl i 2) (fx- i lo)))
+               (i (if turn (fx+ (fx* j (i64-vec-len (rowsample-lines pl))) li) (fx+ (fx* li n) j))) (o (fx- (fx* i (rowsample-step pl)) lo))
                (a (u8-vec-u32-at tp (fx+ ra q))) (b (u8-vec-u32-at tp (fx+ (fx+ ra q) 4)))
                (c (u8-vec-u32-at tp (fx+ rb q))) (d (u8-vec-u32-at tp (fx+ (fx+ rb q) 4)))
                ((o1 !u8-vec) (if turn (blend! a c b d wr wc lo hi out o) (blend! a b c d wc wr lo hi out o))))

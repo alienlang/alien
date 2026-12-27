@@ -637,7 +637,7 @@
            "(ra (match (mt/media-decode-thumbnail a 16 16 nil la) ((res/Err e) e) ((res/Ok f) (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 1024))))) "
            "(rb (match (mt/media-decode-thumbnail b 16 16 nil lb) ((res/Err e) e) ((res/Ok f) (psha (bytes-from-tvec (mf/frame-buffer f 0) 0 1024))))) "
            "(er (lambda ((l mt/TileLimits) (f str)) -> str (match (mt/media-decode-thumbnail f 16 16 nil l) ((res/Err e) e) ((res/Ok _) \"no error\"))))) "
-           "(cat (str (rs/row-taps-size (rs/row-sample-plan 70 70 16 16 1 0 4))) \":\" ra \"|\" rb \"|\" (funcall er lb (phex-dec \""
+           "(cat (str (rs/row-taps-size (rs/row-sample-plan 70 70 16 16 1 0 4 4))) \":\" ra \"|\" rb \"|\" (funcall er lb (phex-dec \""
            "524946468c000000574542505650384c800000002f094002109040000000245555555555555555555555555555555555555555555555555555555555"
            "55555555555555555555555555555555555555555555555555555555555555555555350003c017a509fd6f83ecffff31000000000000000000000000"
            "00000000000000000000000000000000000000000000000000000000"

@@ -1729,8 +1729,8 @@
   (def- thumb-png-rows ((data str) (bud mdc/PngBudget) (tw i64) (th i64) (ori i64) (turn bool)
                         (lim TileLimits)) -> (res/Result ThumbResult str)
     (let* ((ch (mdc/pngbudget-norm-ch bud)) (out (fx* (fx* tw th) ch)) (mwrk (tilelimits-max-work lim))
-           ;; Two copies of the output and one packed tap per column; 16 units per sampled byte.
-           (mem (fx+ (mdc/pngbudget-rows-bytes bud) (fx+ 4096 (fx+ (fxshl out 1) (fxshl (imax tw th) 3)))))
+           ;; Output, taps, headers; 16 units per sampled byte.
+           (mem (fx+ (mdc/pngbudget-rows-bytes bud) (fx+ 4096 (fx+ out (fxshl (fx+ tw th) 5)))))
            (wrk (fx+ (mdc/pngbudget-rows-work bud) (fxshl out 4))))
       (cond
         ((fx> mem (tilelimits-max-working-bytes lim)) (err-r "tile: working memory budget exceeded"))
@@ -1777,6 +1777,10 @@
                     ;; An error of this route names the limit that keeps the picture from it, which may be another one than in ad.
                     (t (thumb-png-rows data bud tw th ori (and auto-orient (fx> ori 1)) lim)))))))))))
 
+  ;; Work for the bytes of the lossy picture data[s0..e0): 32 per byte, and 480 more for those that the slow bit reader takes.
+  (def- vp8-bytes-work ((data str) (s0 i64) (e0 i64)) -> i64
+    (fx+ (fxshl (fx- e0 s0) 5) (fx* 480 (vp8d/vp8-slow-bytes data s0 e0))))
+
   ;; Decodes a WebP thumbnail from rows. Memory: three macroblock rows (lossy), or 4 bytes for each of the last 1,048,456 pixels,
   ;; which a back-reference may name, plus the file's tile images and Huffman tables (lossless and lossless alpha); never the raster.
   ;; Alpha comes first and leaves one byte per output pixel, so that its memory and that of the colours do not add up.
@@ -1786,9 +1790,9 @@
            ;; Output with alpha, taps, headers; then the words that are left for the tables of a lossless stream.
            (mem (fx- (tilelimits-max-working-bytes lim) (fx+ (fx+ 65536 (if (fx> ap 0) (fx* 5 (fx* tw th)) out)) (fxshl (fx+ tw th) 5))))
            (words (fx- (fxshr mem 2) (wr/vp8l-row-words w h)))
-           ;; Units per pixel: 4 for lossy colours, which also pay 8 per byte, 8 for lossless ones, 4 for alpha.
-           (work (fx- (tilelimits-max-work lim) (fx+ (fx+ (fxshl out 4) (if is-vp8 (fx+ (fxshl px 2) (fxshl (fx- e0 s0) 3)) (fxshl px 3))) (if (fx> ap 0) (fxshl px 2) 0))))
-           (pl (rs/row-sample-plan w h tw th (if turn ori 1) 0 (if is-vp8 3 4))))
+           ;; Units per pixel: 4 for lossy colours, which also pay for their bytes, 8 for lossless ones, 4 for alpha.
+           (work (fx- (tilelimits-max-work lim) (fx+ (fx+ (fxshl out 4) (if is-vp8 (fx+ (fxshl px 2) (vp8-bytes-work data s0 e0)) (fxshl px 3))) (if (fx> ap 0) (fxshl px 2) 0))))
+           (pl (rs/row-sample-plan w h tw th (if turn ori 1) 0 (if is-vp8 3 4) 4)))
       (cond
         ((or (fx< mem (if is-vp8 (fx* 1536 (fxshr (fx+ w 15) 4)) 0)) (and (or (not is-vp8) (and (fx> ap 0) (fx= (fxand (byte data a0) 3) 1))) (fx< words 0)))
          (err-r "tile: working memory budget exceeded"))
@@ -1798,7 +1802,7 @@
                        ((not is-vp8)
                         (wr/vp8l-rows-thumb (wh/make-bitinput data (fxshl e0 3)) (fxshl (fx+ s0 5) 3) w h -1 pl wd work))
                        ((fx= ap 0) (vp8d/vp8-rows-thumb data s0 e0 pl (u8-vec-make 0 0)))
-                       (t (match (wr/alph-rows-thumb data a0 a1 w h (rs/row-sample-plan w h tw th (if turn ori 1) 3 4) wd work)
+                       (t (match (wr/alph-rows-thumb data a0 a1 w h (rs/row-sample-plan w h tw th (if turn ori 1) 3 4 1) wd work)
                             ((res/Err e) (err-r e))
                             ((res/Ok al) (vp8d/vp8-rows-thumb data s0 e0 pl al)))))))
              (match r
@@ -1838,12 +1842,17 @@
                                 (fx+ (fx+ (fx* (if may-unb 8 4) (fx* w h))
                                           (fx+ (fx* 12 (fx* (fx/ (fx+ w 3) 4) (fx/ (fx+ h 3) 4))) 655360))
                                      dec-out)))
-                      (dec-wrk (fx* (fx* w h) 8)))
+                      ;; The VP8 prefix decoder charges 384 per padded macroblock, then the crop charges 4 per pixel.
+                      (dec-work (if is-vp8 (fx+ (fx* (fx* mb-w mb-h) 384) dec-out) (fx* (fx* w h) 8)))
+                      (adm (lambda ((bytes-work i64)) -> (res/Result i64 str)
+                             (thumb-admit-composed dw dh tw th 4 (fx+ dec-wb ori-c) (fx+ (fx+ dec-work bytes-work) ori-c) mwrk lim))))
                  (cond
                    ((not (mtg/roi-admit? tw th 4 (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
                     (err-r "tile: thumbnail exceeds pixel or byte limit"))
                    (t (let ((ad (if (and dec-ok (fx= (webpchunk-alph ck) 0))
-                                  (thumb-admit-composed dw dh tw th 4 (fx+ dec-wb ori-c) (fx+ dec-wrk ori-c) mwrk lim)
+                                  ;; Only a picture that does not fit with the slow bit reader for all bytes needs a look at its partitions.
+                                  (let ((a (funcall adm (if is-vp8 (fxshl (fx- e0 s0) 9) 0))))
+                                    (if (and is-vp8 (res/err-p a)) (funcall adm (vp8-bytes-work data s0 e0)) a))
                                   (err-r "tile: working memory budget exceeded"))))
                         (if (res/err-p ad) (thumb-webp-rows data ck w h tw th (and auto-orient (fx> ori 1)) lim)
                           (let* ((rlim (make-tilelimits (tilelimits-max-input-bytes lim) (tilelimits-max-img-w lim)
