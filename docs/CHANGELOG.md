@@ -26,6 +26,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   transfer guards, FP operation ordering, and execution on x86-64 and AArch64. `alien-ir-verify` follows save buffers
   as values, so static, local, and sliced buffers, loops, branches, and any form of length check verify, while edited
   machine code that skips a guard does not. A module cannot import an AArch64 transfer leaf as an ordinary function.
+- PNG output no longer links the DEFLATE encoders it can't use. The filtered encoder has its own block loop again, so the
+  full media Wasm bundle drops from 792,985 to 780,320 bytes. Output bytes and native instruction counts are effectively
+  unchanged in the measured cases, and the web SDK audit now fails if PNG output reaches one of those encoders again.
 - Hyper-dual sine keeps its four lanes unboxed and shares one large-angle reduction
   across the sine and cosine kernels. The autodiff benchmark checks allocation on
   both sine ranges and the Hessian workload.

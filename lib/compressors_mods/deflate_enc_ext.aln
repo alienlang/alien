@@ -755,8 +755,8 @@
     `(fxor ,fbit (fxor (h/u8-next-bb ,o) (fxshl (h/u8-next-bc ,o) 8))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Unified cold outer block loops for dense (mode=0), multi (mode=1), filt (mode=-1), 2way (mode=2), 2way+esc (mode=3)
-  ;; Runs once per 16K..65K-symbol block so sharing eliminates 5 duplicate cold loops at -Os with 0% -O2 cost.
+  ;; Unified cold outer block loops for dense (mode=0), multi (mode=1), 2way (mode=2), 2way+esc (mode=3).
+  ;; Runs once per 16K..65K-symbol block so sharing eliminates 4 duplicate cold loops at -Os with 0% -O2 cost.
   ;; ---------------------------------------------------------------------------
 
   ;; Scans and Huffman-plans one block for the active encoder mode, leaving [i2, ns2, p2] in w[0..2] and be in w[12].
@@ -764,7 +764,6 @@
     (let* (((w1 !i32-vec)
             (cond
               ((fx>= mode 2) (s2-run s (h/zero-range! w 16 332) i 0 n))
-              ((fx< mode 0) (scan-filt s w i 0 pend cfg))
               (t (let* ((pad (if (fx= mode 0) 12 53))
                         ((wa !i32-vec) (cond
                                          ((fx> i (fx- n pad)) (scan-tail s n w i 0 pend 16384))
@@ -785,7 +784,7 @@
          (h/huff-plan-tallied-u8! w1 ns2 bs be nil (and done fin)))
         (t (h/huff-plan-u8! s w1 ns2 bs be nil (and done fin))))))
 
-  ;; Unified outer block loop emitting directly into affine !u8-vec out across all 5 encoder modes.
+  ;; Unified outer block loop emitting directly into affine !u8-vec out across all 4 encoder modes.
   ;; bbc packs bb(0..7) | bc(8..10) | fin(11) to cut call-site overhead at -Os.
   (def- enc-blks-u8 ((s str) (n i64) (w !i32-vec) (i i64) (bs i64) (pend i64) (cfg i64) (mode i64)
                     (out !u8-vec) (opos i64) (bbc i64) (suffix str)) -> !u8-vec
@@ -953,7 +952,23 @@
                      (scan-filt s (i32-vec-set w2 (fx+ 4608 ns) (byte s (if hp (fx- i 1) i)))
                                 (fx+ i 1) (fx+ ns 1) (if hp b 0) cfg))))))))))
 
+  ;; Chunked outer block loop for Z_FILTERED input (flushes <= 256 KiB nursery chunks at entry like enc-blks-str).
+  ;; Stays apart from the shared loops: one mode switch there would link all other encoders into PNG-only bundles.
+  (def- filt-blks-str ((s str) (n i64) (w !i32-vec) (i i64) (bs i64) (pend i64) (cfg i64)
+                       (out !u8-vec) (opos i64) (chunks (list str)) (bbc i64) (suffix str)) -> str
+    (if (fx>= opos 196608)
+      (filt-blks-str s n w i bs pend cfg (u8-vec-make 262144 0) 0 (cons (h/tvec->str out opos) chunks) bbc suffix)
+      (let* (((w1 !i32-vec) (scan-filt s w i 0 pend cfg))
+             (i2 (i32-vec-ref w1 0)) (ns2 (i32-vec-ref w1 1)) (p2 (i32-vec-ref w1 2))
+             (done (fx>= i2 n)) (be (cond (done n) ((fx> (fxshr p2 16) 0) (fx- i2 1)) (t i2)))
+             ((w2 !i32-vec) (h/huff-plan-u8! s w1 ns2 bs be nil done))
+             ((o1 !u8-vec) (h/emit-planned-u8! s w2 out opos (fxand bbc 255) (fxand (fxshr bbc 8) 7))))
+        (if done (finish-u8-chunks o1 chunks suffix)
+          (let ((op1 (h/u8-written o1)) (nbc (u8-bbc o1 0)))
+            (filt-blks-str s n w2 i2 be p2 cfg o1 op1 chunks nbc suffix))))))
+
   ;; Encodes filtered residual data s at level lv with framing prefix and suffix, returning the encoded string.
   (def enc-filt-run ((s str) (lv i64) (mask i64) (prefix str) (suffix str)) -> str
-    (enc-start-str s (i32-vec-set (i32-vec-set (i32-vec-make (fx+ 53761 mask) 0) 3 (len s)) 4 mask)
-                   (h/level-cfg lv) -1 prefix suffix)))
+    (let* ((n (len s)) (cap (h/imax 256 (h/imin (fx+ n 128) 262144))))
+      (filt-blks-str s n (i32-vec-set (i32-vec-set (i32-vec-make (fx+ 53761 mask) 0) 3 n) 4 mask) 0 0 0 (h/level-cfg lv)
+                     (str-init-u8 cap prefix suffix) (len prefix) nil 0 suffix))))

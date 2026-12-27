@@ -405,9 +405,8 @@
   ;; VP8L Huffman tree header writer (Simple 1/2-sym, Normal singleton, RLE CL)
   ;; ---------------------------------------------------------------------------
 
-  ;; RFC 9649 code-length alphabet permutation (19 bytes).
-  (def- cl-order () -> str
-    (cat (bytes-u64 361417177238082065) (bytes-u64 867798387104613904) (sub (bytes-u32 986637) 0 3)))
+  ;; RFC 9649 code-length alphabet permutation (17 18 0 1 2 3 4 5 16 6 .. 15), stored as letters from A = 0.
+  (def- cl-ord ((j i64)) -> i64 (fx- (byte "RSABCDEFQGHIJKLMNOP" j) 65))
 
   ;; Scans lens[0..n) returning (tuple active s0 s1 last-nz).
   (def- scan-active ((lens u8-vec) (i i64) (n i64) (act i64) (s0 i64) (s1 i64) (last i64)) -> (tuple i64 i64 i64 i64)
@@ -454,18 +453,18 @@
        (ensure-cl-go! h (fx+ i 1) (fx+ act 1) i))
       (t (ensure-cl-go! h (fx+ i 1) act sole))))
 
-  ;; Finds the number of CL code lengths to emit (>= 4) in RFC 9649 cl-order.
-  (def- cl-num-codes ((cl-lens u8-vec) (ord str) (j i64)) -> i64
+  ;; Finds the number of CL code lengths to emit (>= 4) in RFC 9649 cl-ord order.
+  (def- cl-num-codes ((cl-lens u8-vec) (j i64)) -> i64
     (cond
       ((fx<= j 3) 4)
-      ((fx> (u8-vec-ref cl-lens (byte ord j)) 0) (fx+ j 1))
-      (t (cl-num-codes cl-lens ord (fx- j 1)))))
+      ((fx> (u8-vec-ref cl-lens (cl-ord j)) 0) (fx+ j 1))
+      (t (cl-num-codes cl-lens (fx- j 1)))))
 
   ;; Writes num-cl 3-bit code-length code lengths in RFC 9649 order.
-  (def- write-cl-lens ((bw BitW) (cl-lens u8-vec) (ord str) (j i64) (num-cl i64)) -> BitW
+  (def- write-cl-lens ((bw BitW) (cl-lens u8-vec) (j i64) (num-cl i64)) -> BitW
     (if (fx>= j num-cl)
       bw
-      (write-cl-lens (bitw-put bw (u8-vec-ref cl-lens (byte ord j)) 3) cl-lens ord (fx+ j 1) num-cl)))
+      (write-cl-lens (bitw-put bw (u8-vec-ref cl-lens (cl-ord j)) 3) cl-lens (fx+ j 1) num-cl)))
 
   ;; Writes all RLE tokens using canonical CL codes (preserving repeat extra bits even for singleton CL trees).
   (def- write-rle-tokens ((bw BitW) (rle i32-vec) (i i64) (cnt i64) (cl-codes i32-vec)) -> BitW
@@ -494,10 +493,9 @@
            (cl-hist (ensure-cl-go! (hist-rle! (i32-vec-make 19 0) rle 0 cnt) 0 0 0))
            (cl-lens (build-code-lengths cl-hist 0 19 7))
            (cl-codes (build-canonical-codes cl-lens 19))
-           (ord (cl-order))
-           (num-cl (cl-num-codes cl-lens ord 18))
+           (num-cl (cl-num-codes cl-lens 18))
            (bw1 (bitw-put bw (fxshl (fx- num-cl 4) 1) 5))
-           (bw2 (write-cl-lens bw1 cl-lens ord 0 num-cl))
+           (bw2 (write-cl-lens bw1 cl-lens 0 num-cl))
            (bw3 (if use-max
                   (let* ((cap (fx- cnt 2))
                          (sel (cap-selector cap 0)))
