@@ -141,9 +141,14 @@
        (let ((wd (xa-try (lambda () (sys-getcwd)))))
          (not (and (eq (at wd 0) 'ok) (stringp (at wd 1)) (fx> (len (at wd 1)) 0) (fx= (byte (at wd 1) 0) 47))))))
 
+;; A path of sensible length without control bytes. Enough for the input file of `import` and `restore`: the user names it, and
+;; links to it are followed, so the spellings that hide a link from the walk below gain nothing.
+(def- input-path-p ((p str)) -> bool
+  (let ((n (len p))) (and (fx>= n 1) (fx<= n 1024) (not (path-ctrl-p p 0 n)))))
+
+;; A path that may name the store or an output file, where links are refused.
 (def- safe-path-p ((p str)) -> bool (!fs-ro !try)
-  (let ((n (len p)))
-    (and (fx>= n 1) (fx<= n 1024) (not (path-ctrl-p p 0 n)) (not (win-unsafe-p p)))))
+  (and (input-path-p p) (not (win-unsafe-p p))))
 
 ;; Split path p on '/' into non-empty segments in order.
 (def- split-segs ((p str) (i i64) (n i64) (acc (list str))) -> (list str)
@@ -206,25 +211,31 @@
   (let ((lr (lstat-try p)))
     (or (not (eq (car lr) 'ok)) (not (null (cdr lr))))))
 
-;; Read a regular file capped at max-bytes (refusing symlinks/ancestors when no-sym is t, FIFOs, dirs, and oversize files).
-(def- read-reg-capped ((p str) (max-bytes i64) (no-sym bool)) -> (res/Result str str) (!fs-ro !try)
+;; Read p, whose stat probe gave sr: a regular file of at most max-bytes (no FIFO, no directory).
+(def- read-stated ((p str) (sr (pair sym (? (list i64)))) (max-bytes i64)) -> (res/Result str str) (!fs-ro !try)
+  (cond
+    ((not (eq (car sr) 'ok)) (res/Err (cat "ERR_IO: cannot stat " p)))
+    ((null (cdr sr)) (res/Err (cat "ERR_NOENT: file not found: " p)))
+    ((not (fx= (fxand (nth 2 (cdr sr)) 61440) 32768))
+     (res/Err (cat "ERR_ARG: not a regular file: " p)))
+    ((fx> (nth 0 (cdr sr)) max-bytes)
+     (res/Err (cat "ERR_SIZE: file exceeds " (str max-bytes) " byte cap: " p)))
+    (t
+     (let ((rr (xa-try (lambda () (read-file p)))))
+       (if (and (eq (at rr 0) 'ok) (stringp (at rr 1)) (fx<= (len (at rr 1)) max-bytes))
+         (res/Ok (at rr 1))
+         (res/Err (cat "ERR_IO: cannot read " p)))))))
+
+;; Read a file of the store, refusing a symlink as the file or any ancestor.
+(def- read-reg-capped ((p str) (max-bytes i64)) -> (res/Result str str) (!fs-ro !try)
   (cond
     ((not (safe-path-p p)) (res/Err "ERR_ARG: invalid file path"))
-    ((and no-sym (symlink-ancestor-p p)) (res/Err (cat "ERR_PERM: refusing symlink path " p)))
-    (t
-     (let ((sr (if no-sym (lstat-try p) (stat-try p))))
-       (cond
-         ((not (eq (car sr) 'ok)) (res/Err (cat "ERR_IO: cannot stat " p)))
-         ((null (cdr sr)) (res/Err (cat "ERR_NOENT: file not found: " p)))
-         ((not (fx= (fxand (nth 2 (cdr sr)) 61440) 32768))
-          (res/Err (cat "ERR_ARG: not a regular file: " p)))
-         ((fx> (nth 0 (cdr sr)) max-bytes)
-          (res/Err (cat "ERR_SIZE: file exceeds " (str max-bytes) " byte cap: " p)))
-         (t
-          (let ((rr (xa-try (lambda () (read-file p)))))
-            (if (and (eq (at rr 0) 'ok) (stringp (at rr 1)) (fx<= (len (at rr 1)) max-bytes))
-              (res/Ok (at rr 1))
-              (res/Err (cat "ERR_IO: cannot read " p))))))))))
+    ((symlink-ancestor-p p) (res/Err (cat "ERR_PERM: refusing symlink path " p)))
+    (t (read-stated p (lstat-try p) max-bytes))))
+
+;; Read the input file of `import` or `restore`, following symlinks.
+(def- read-input-capped ((p str)) -> (res/Result str str) (!fs-ro !try)
+  (if (input-path-p p) (read-stated p (stat-try p) (vimp/VLT-IMPORT-MAX-BYTES)) (res/Err "ERR_ARG: invalid file path")))
 
 ;; Best-effort unlink of a temporary file.
 (def- unlink-quiet ((p str)) -> bool (!fs !try)
@@ -314,7 +325,7 @@
            (p1 (sh/path-join dir "slot1.aosvlt1")))
        (if (not (entry-exists-p pa))
          (res/Err (cat "ERR_NOENT: no AlienKey store at " dir))
-         (match (read-reg-capped pa 4096 t)
+         (match (read-reg-capped pa 4096)
            ((res/Err e) (res/Err e))
            ((res/Ok anc-raw)
             (let* ((ls (s/split-lines anc-raw))
@@ -323,8 +334,8 @@
                    (sha-r (from-hex (arg-at ls 2)))
                    (tkdf (equal (s/trim (arg-at ls 3)) "1"))
                    (uuid-r (from-hex (arg-at ls 4)))
-                   (r0 (if (entry-exists-p p0) (read-reg-capped p0 (abi/AOSVLT1-MAX-WIRE-BYTES) t) (res/Ok "")))
-                   (r1 (if (entry-exists-p p1) (read-reg-capped p1 (abi/AOSVLT1-MAX-WIRE-BYTES) t) (res/Ok ""))))
+                   (r0 (if (entry-exists-p p0) (read-reg-capped p0 (abi/AOSVLT1-MAX-WIRE-BYTES)) (res/Ok "")))
+                   (r1 (if (entry-exists-p p1) (read-reg-capped p1 (abi/AOSVLT1-MAX-WIRE-BYTES)) (res/Ok ""))))
               (cond
                 ((res/err-p r0) (res/Err (res/err-err r0)))
                 ((res/err-p r1) (res/Err (res/err-err r1)))
@@ -602,13 +613,13 @@
 
 (def- cmd-restore ((in-file str) (dir str) (test-kdf bool) (force bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (cond
-    ((or (not (safe-path-p in-file)) (not (safe-path-p dir)))
+    ((or (not (input-path-p in-file)) (not (safe-path-p dir)))
      (print-err "ERR_ARG: restore requires <in-file> <dir>") 1)
     ((symlink-ancestor-p dir) (print-err "ERR_PERM: refusing symlink store directory or ancestor") 1)
     ((and (not force) (entry-exists-p (sh/path-join dir "anchor.txt")))
      (print-err (cat "ERR_EXIST: destination store already exists at " dir " (pass --force to overwrite)")) 1)
     (t
-     (match (read-reg-capped in-file (vimp/VLT-IMPORT-MAX-BYTES) nil)
+     (match (read-input-capped in-file)
        ((res/Err e) (print-err e) 1)
        ((res/Ok raw-bk)
         (match (require-pass "ALIENKEY_PASS")
@@ -768,10 +779,10 @@
 
 (def- cmd-import ((dir str) (fmt str) (in-file str)) -> i64 (!io !fs !fs-ro !exec !try)
   (cond
-    ((or (not (safe-path-p dir)) (not (safe-path-p in-file)))
+    ((or (not (safe-path-p dir)) (not (input-path-p in-file)))
      (print-err "ERR_ARG: import requires <dir> <csv|bitwarden|1pux|keepass> <file>") 1)
     (t
-     (match (read-reg-capped in-file (vimp/VLT-IMPORT-MAX-BYTES) nil)
+     (match (read-input-capped in-file)
        ((res/Err e) (print-err e) 1)
        ((res/Ok raw)
         (if (fx= (len raw) 0)
