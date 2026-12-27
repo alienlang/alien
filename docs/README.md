@@ -116,7 +116,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
   - [`designs/os/`](designs/README.md#alienos-networking-storage-vault--wireless-docsdesignsos-30-docs),
     [`designs/ml/`](designs/README.md#alien-ml--gpu-docsdesignsml-24-docs),
     [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-34-docs),
-    [`designs/media/`](designs/README.md#mobile-media--codecs-docsdesignsmedia-12-docs),
+    [`designs/media/`](designs/README.md#mobile-media--codecs-docsdesignsmedia-13-docs),
     [`designs/web/`](designs/README.md#alienweb-alienmvc-browser--opentelemetry-docsdesignsweb-8-docs),
     [`designs/touch/`](designs/README.md#alientouch--ui-docsdesignstouch-9-docs),
     [map canvas and tile cache](designs/touch/map-canvas.md),
@@ -124,6 +124,8 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
     [`designs/audio/`](designs/README.md#audio-dsp-docsdesignsaudio-3-docs),
     [`designs/crypto/`](designs/README.md#cryptography--audit-scopes-docsdesignscrypto-3-docs),
     [`designs/games/`](designs/README.md#aliengames-docsdesignsgames-1-docs)
+- **[Zstd Dictionary Compression Intake (draft)](designs/media/zstd-dict-compression-intake.md)**:
+  Measured 4 KiB dictionary gains, caller boundaries, and the proposed opt-in compressor API.
 - **[Lean Proof Coupling (draft)](designs/compiler/lean-coupling-remediation-design.md)**:
   File decisions, production mutation gates, replacement tests and reporting rules.
 - **[Freestanding Windows x64 Typed Alien-S to COFF (draft)](designs/compiler/alien-s-windows-coff.md)**:
