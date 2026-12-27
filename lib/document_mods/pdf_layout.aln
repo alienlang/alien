@@ -40,17 +40,19 @@
       (let* ((v (i64-vec-ref tb (byte s i))) (a (fx+ acc (if (fx> v 0) v 0))))
         (if (and (fx> a lim) (fx> acc 0)) i (fit-bytes tb s (fx+ i 1) j lim a)))))
 
+  ;; Adds the pending line [i, j) to acc unless none is pending (i < 0).
+  (def- flush-line ((s str) (i i64) (j i64) (acc (list str))) -> (list str) (if (fx>= i 0) (cons (sub s i j) acc) acc))
+
   ;; Greedy line filling over one hard line [p, e): words separated by spaces, lim units per line. A candidate line is measured with its actual inter-word spacing (runs of spaces included). Lines are accumulated in reverse.
   (def- fill-lines ((tb i64-vec) (s str) (p i64) (e i64) (lim i64) (cur-start i64) (cur-end i64) (cur-w i64) (acc (list str))) -> (list str)
     (let ((q (skip-spaces s p e)))
-      (if (fx>= q e) (if (fx>= cur-start 0) (cons (sub s cur-start cur-end) acc) acc)
+      (if (fx>= q e) (flush-line s cur-start cur-end acc)
         (let* ((we (let ((k (bytes-find-byte-in s q e 32))) (if (fx< k 0) e k))) (ww (span-w tb s q we 0))
                (joined (if (fx>= cur-start 0) (fx+ (fx+ cur-w (span-w tb s cur-end q 0)) ww) 0)))
-          (cond
-            ((and (fx>= cur-start 0) (fx<= joined lim)) (fill-lines tb s we e lim cur-start we joined acc))
-            ((fx<= ww lim) (fill-lines tb s we e lim q we ww (if (fx>= cur-start 0) (cons (sub s cur-start cur-end) acc) acc)))
-            (t (let* ((acc2 (if (fx>= cur-start 0) (cons (sub s cur-start cur-end) acc) acc)) (pieces (split-word tb s q we lim nil)))
-                 (fill-lines tb s we e lim -1 -1 0 (append pieces acc2)))))))))
+          (if (and (fx>= cur-start 0) (fx<= joined lim)) (fill-lines tb s we e lim cur-start we joined acc)
+            (let ((acc2 (flush-line s cur-start cur-end acc)))
+              (if (fx<= ww lim) (fill-lines tb s we e lim q we ww acc2)
+                (fill-lines tb s we e lim -1 -1 0 (append (split-word tb s q we lim nil) acc2)))))))))
 
   ;; Skips spaces.
   (def- skip-spaces ((s str) (p i64) (e i64)) -> i64 (if (and (fx< p e) (fx= (byte s p) 32)) (skip-spaces s (fx+ p 1) e) p))
@@ -68,14 +70,14 @@
   (def wrap-lines ((tb i64-vec) (size f64) (width f64) (s str)) -> (list str)
     (let* ((ntb (norm-width-table tb))
            (raw (if (and (f64> size 0.0) (f64> width 0.0)) (f64* (f64/ width size) 1000.0) 0.0))
-           (lim (cond ((not (f64= raw raw)) 0) ((not (f64< raw 1.0e15)) 1000000000000000) ((f64> raw 0.0) (f64->int raw)) (t 0))))
-      (reverse (hard-lines ntb s 0 (len s) lim nil))))
+           (lim (cond ((f64< raw 1.0e15) (f64->int raw)) ((f64= raw raw) 1000000000000000) (t 0))))
+      (reverse (hard-lines ntb s 0 (len s) (if (fx< lim 1) 1 lim) nil))))
 
   ;; Processes hard lines separated by LF.
   (def- hard-lines ((tb i64-vec) (s str) (p i64) (n i64) (lim i64) (acc (list str))) -> (list str)
     (if (fx> p n) acc
       (let* ((e (let ((k (bytes-find-byte-in s p n 10))) (if (fx< k 0) n k)))
-             (acc2 (fill-lines tb s p e (if (fx< lim 1) 1 lim) -1 -1 0 acc))
+             (acc2 (fill-lines tb s p e lim -1 -1 0 acc))
              (acc3 (if (eq acc2 acc) (cons "" acc2) acc2)))
         (if (fx>= e n) acc3 (hard-lines tb s (fx+ e 1) n lim acc3)))))
 
@@ -96,9 +98,7 @@
 
   ;; Ensures h points remain above the bottom margin on the current page, else opens a new page.
   (def ensure-space ((h f64) (w pw/Writer)) -> pw/Writer
-    (cond ((not (pw/writer-open w)) (pw/add-page (pw/writer-page-width w) (pw/writer-page-height w) w))
-          ((f64< (f64- (pw/writer-y w) h) (pw/writer-margin-bottom w)) (new-page w))
-          (t w)))
+    (if (or (not (pw/writer-open w)) (f64< (f64- (pw/writer-y w) h) (pw/writer-margin-bottom w))) (new-page w) w))
 
   ;; Moves the cursor down by h points.
   (def spacer ((h f64) (w pw/Writer)) -> pw/Writer (pw/writer-with-y w (f64- (pw/writer-y w) h)))
@@ -107,38 +107,41 @@
   (def- count-spaces ((s str) (i i64) (acc i64)) -> i64
     (if (fx>= i (len s)) acc (count-spaces s (fx+ i 1) (if (fx= (byte s i) 32) (fx+ acc 1) acc))))
 
-  ;; Emits one encoded line at the cursor's baseline with alignment; left-aligned lines skip span-w and space counts.
-  (def- emit-line ((ln str) (st ParaStyle) (tb i64-vec) (x0 f64) (width f64) (last bool) (w pw/Writer)) -> pw/Writer
-    (let ((al (parastyle-align st)) (y (pw/writer-y w)))
+  ;; Width in points of an encoded line at a font size.
+  (def- line-width ((tb i64-vec) (ln str) (size f64)) -> f64 (f64/ (f64* (f64 (span-w tb ln 0 (len ln) 0)) size) 1000.0))
+
+  ;; Left edge of an item in alignment al when it leaves slack points of the space starting at x unused.
+  (def- align-x ((al sym) (x f64) (slack f64)) -> f64
+    (cond ((eq al 'center) (f64+ x (f64/ slack 2.0))) ((eq al 'right) (f64+ x slack)) (t x)))
+
+  ;; Emits one encoded line at baseline y with alignment; left-aligned lines skip span-w and space counts.
+  (def- emit-line ((ln str) (st ParaStyle) (tb i64-vec) (x0 f64) (y f64) (width f64) (last bool) (w pw/Writer)) -> pw/Writer
+    (let ((al (parastyle-align st)))
       (if (eq al 'left)
         (pw/text-raw x0 y ln w)
-        (let* ((size (parastyle-size st)) (lw (f64/ (f64* (f64 (span-w tb ln 0 (len ln) 0)) size) 1000.0)))
-          (cond
-            ((eq al 'center) (pw/text-raw (f64+ x0 (f64/ (f64- width lw) 2.0)) y ln w))
-            ((eq al 'right) (pw/text-raw (f64+ x0 (f64- width lw)) y ln w))
-            ((and (eq al 'justify) (not last) (f64> width lw))
-             (let ((k (count-spaces ln 0 0)))
-               (if (fx> k 0) (pw/text-spaced x0 y ln (f64/ (f64- width lw) (f64 k)) w) (pw/text-raw x0 y ln w))))
-            (t (pw/text-raw x0 y ln w)))))))
+        (let* ((slack (f64- width (line-width tb ln (parastyle-size st))))
+               (k (if (and (eq al 'justify) (not last) (f64> slack 0.0)) (count-spaces ln 0 0) 0)))
+          (if (fx> k 0) (pw/text-spaced x0 y ln (f64/ slack (f64 k)) w) (pw/text-raw (align-x al x0 slack) y ln w))))))
 
-  ;; Flows lines, opening pages as needed, reusing pre-fetched font width table tb.
-  (def- flow-lines ((lines (list str)) (st ParaStyle) (tb i64-vec) (w pw/Writer)) -> pw/Writer
+  ;; Flows lines of the text column at x0, opening pages as needed (they keep the page size and margins).
+  (def- flow-lines ((lines (list str)) (st ParaStyle) (tb i64-vec) (x0 f64) (width f64) (w pw/Writer)) -> pw/Writer
     (if (null lines) w
-      (let* ((w1 (ensure-space (parastyle-leading st) w))
-             (w2 (pw/writer-with-y w1 (f64- (pw/writer-y w1) (parastyle-size st))))
-             (x0 (pw/writer-margin-left w2)) (width (f64- (f64- (pw/writer-page-width w2) x0) (pw/writer-margin-right w2)))
-             (w3 (emit-line (car lines) st tb x0 width (null (cdr lines)) w2)))
-        (flow-lines (cdr lines) st tb (pw/writer-with-y w3 (f64- (pw/writer-y w3) (f64- (parastyle-leading st) (parastyle-size st))))))))
+      (let* ((lead (parastyle-leading st)) (size (parastyle-size st)) (w1 (ensure-space lead w)) (y (f64- (pw/writer-y w1) size))
+             (w2 (emit-line (car lines) st tb x0 y width (null (cdr lines)) (pw/writer-with-y w1 y))))
+        (flow-lines (cdr lines) st tb x0 width (pw/writer-with-y w2 (f64- y (f64- lead size)))))))
+
+  ;; Selects a font, opening a page first when none is open; returns the writer, the font index and its width table.
+  (def- use-font ((name str) (size f64) (w0 pw/Writer)) -> (values pw/Writer i64 i64-vec)
+    (let* ((w (pw/set-font name size (if (pw/writer-open w0) w0 (new-page w0)))) (font (pw/writer-font w)))
+      (values w font (pw/font-width-table font w))))
 
   ;; A word-wrapped paragraph at the cursor in the style's font, color and alignment.
   (def paragraph ((s str) (st ParaStyle) (w0 pw/Writer)) -> pw/Writer
-    (let* ((w (pw/set-font (parastyle-font st) (parastyle-size st) (if (pw/writer-open w0) w0 (new-page w0))))
-           (font (pw/writer-font w)) (tb (pw/font-width-table font w))
-           (width (f64- (f64- (pw/writer-page-width w) (pw/writer-margin-left w)) (pw/writer-margin-right w)))
-           (lines (wrap-lines tb (parastyle-size st) width (pw/winansi font s)))
-           (w2 (pw/set-fill-rgb (parastyle-r st) (parastyle-g st) (parastyle-b st) w))
-           (w3 (flow-lines lines st tb w2)))
-      (spacer (parastyle-after st) (pw/set-fill-gray 0.0 w3))))
+    (bind ((w pw/Writer) (font i64) (tb i64-vec)) (use-font (parastyle-font st) (parastyle-size st) w0)
+      (let* ((x0 (pw/writer-margin-left w)) (width (f64- (f64- (pw/writer-page-width w) x0) (pw/writer-margin-right w)))
+             (lines (wrap-lines tb (parastyle-size st) width (pw/winansi font s)))
+             (w2 (pw/set-fill-rgb (parastyle-r st) (parastyle-g st) (parastyle-b st) w)))
+        (spacer (parastyle-after st) (pw/set-fill-gray 0.0 (flow-lines lines st tb x0 width w2))))))
 
   ;; A bold heading (level 1: 18 pt, 2: 14 pt, else 12 pt) with an outline entry at its position.
   (def heading ((s str) (level i64) (w0 pw/Writer)) -> pw/Writer
@@ -159,28 +162,30 @@
   ;; Helvetica 9 pt cells with a bold header, 4 pt padding, gray borders, light header and zebra fills, repeated header.
   (def default-table () -> TableStyle (make-tablestyle "Helvetica" "Helvetica-Bold" 9.0 4.0 0.55 0.5 0.85 0.95 t))
 
-  ;; Wraps every cell of a row into its column using pre-fetched width table tb.
-  (def- row-lines ((cells (list str)) (cols (list Column)) (font i64) (tb i64-vec) (st TableStyle) (acc (list (list str)))) -> (list (list str))
+  ;; Wrapped lines of each cell of a row, or of the column titles when head? holds; missing cells are empty.
+  (def- row-lines ((cells (list str)) (cols (list Column)) (head? bool) (font i64) (tb i64-vec) (st TableStyle) (acc (list (list str)))) -> (list (list str))
     (if (null cols) (reverse acc)
-      (row-lines (if (null cells) nil (cdr cells)) (cdr cols) font tb st
-                 (cons (wrap-lines tb (tablestyle-size st) (f64- (column-width (car cols)) (f64* 2.0 (tablestyle-pad st)))
-                                   (pw/winansi font (if (null cells) "" (car cells))))
-                       acc))))
+      (let ((col (car cols)))
+        (row-lines (if (null cells) nil (cdr cells)) (cdr cols) head? font tb st
+                   (cons (wrap-lines tb (tablestyle-size st) (f64- (column-width col) (f64* 2.0 (tablestyle-pad st)))
+                                     (pw/winansi font (cond (head? (column-title col)) ((null cells) "") (t (car cells)))))
+                         acc)))))
 
   ;; Height of a wrapped row.
   (def- row-height ((ls (list (list str))) (st TableStyle)) -> f64
     (f64+ (f64* (f64 (max-len ls 1)) (f64* (tablestyle-size st) 1.25)) (f64* 2.0 (tablestyle-pad st))))
 
-  ;; Largest line count.
-  (def- max-len ((ls (list (list str))) (acc i64)) -> i64
+  ;; Largest length of the lists in ls, at least acc.
+  (def- (max-len a) ((ls (list (list a))) (acc i64)) -> i64
     (if (null ls) acc (max-len (cdr ls) (let ((k (length (car ls)))) (if (fx> k acc) k acc)))))
 
   ;; Draws the fills and borders of a row at the cursor (top y) and returns the writer.
   (def- row-boxes ((cols (list Column)) (x f64) (y f64) (h f64) (fillg f64) (st TableStyle) (w pw/Writer)) -> pw/Writer
     (if (null cols) w
       (let* ((cw (column-width (car cols)))
-             (w1 (if (f64< fillg 0.0) w (pw/rect x (f64- y h) cw h 'fill (pw/set-fill-gray fillg w))))
-             (w2 (pw/rect x (f64- y h) cw h 'stroke (pw/set-line-width (tablestyle-line-w st) (pw/set-stroke-gray (tablestyle-border st) w1)))))
+             (yb (f64- y h))
+             (w1 (if (f64< fillg 0.0) w (pw/rect x yb cw h 'fill (pw/set-fill-gray fillg w))))
+             (w2 (pw/rect x yb cw h 'stroke (pw/set-line-width (tablestyle-line-w st) (pw/set-stroke-gray (tablestyle-border st) w1)))))
         (row-boxes (cdr cols) (f64+ x cw) y h fillg st w2))))
 
   ;; Writes the cell lines of a row.
@@ -193,13 +198,8 @@
   (def- cell-lines ((ls (list str)) (col Column) (x f64) (y f64) (tb i64-vec) (st TableStyle) (w pw/Writer)) -> pw/Writer
     (if (null ls) w
       (let* ((size (tablestyle-size st)) (pad (tablestyle-pad st)) (al (column-align col))
-             (tx (if (eq al 'left)
-                   (f64+ x pad)
-                   (let* ((lw (f64/ (f64* (f64 (span-w tb (car ls) 0 (len (car ls)) 0)) size) 1000.0))
-                          (inner (f64- (column-width col) (f64* 2.0 pad))))
-                     (cond ((eq al 'right) (f64+ (f64+ x pad) (f64- inner lw)))
-                           ((eq al 'center) (f64+ (f64+ x pad) (f64/ (f64- inner lw) 2.0)))
-                           (t (f64+ x pad)))))))
+             (tx (if (eq al 'left) (f64+ x pad)
+                   (align-x al (f64+ x pad) (f64- (f64- (column-width col) (f64* 2.0 pad)) (line-width tb (car ls) size))))))
         (cell-lines (cdr ls) col x (f64- y (f64* size 1.25)) tb st (pw/text-raw tx y (car ls) w)))))
 
   ;; Draws one already-wrapped row (fills, borders, text) at the cursor and moves the cursor below it.
@@ -209,41 +209,28 @@
            (w1 (pw/set-fill-gray 0.0 (row-boxes cols x y h fillg st w))))
       (pw/writer-with-y (row-texts cols ls x y tb st w1) (f64- y h))))
 
-  ;; Draws one row (fills, borders, text) at the cursor and moves the cursor below it.
-  (def- draw-row ((cells (list str)) (cols (list Column)) (font-name str) (fillg f64) (st TableStyle) (w0 pw/Writer)) -> pw/Writer
-    (let* ((w (pw/set-font font-name (tablestyle-size st) w0)) (font (pw/writer-font w)) (tb (pw/font-width-table font w))
-           (ls (row-lines cells cols font tb st nil)))
-      (draw-row-lines ls (row-height ls st) cols tb fillg st w)))
-
-  ;; Column titles.
-  (def- titles ((cols (list Column)) (acc (list str))) -> (list str)
-    (if (null cols) (reverse acc) (titles (cdr cols) (cons (column-title (car cols)) acc))))
-
   ;; Body rows: wraps each row once for both page-break check and drawing; odd rows get the zebra fill.
   (def- body-rows ((rows (list (list str))) (cols (list Column)) (st TableStyle) (k i64) (w pw/Writer)) -> pw/Writer
     (if (null rows) w
-      (let* ((wf (pw/set-font (tablestyle-font st) (tablestyle-size st) w))
-             (font (pw/writer-font wf)) (tb (pw/font-width-table font wf))
-             (ls (row-lines (car rows) cols font tb st nil)) (h (row-height ls st))
-             (w1 (if (f64< (f64- (pw/writer-y wf) h) (pw/writer-margin-bottom wf))
-                   (let ((wn (new-page wf)))
-                     (pw/set-font (tablestyle-font st) (tablestyle-size st)
-                       (if (tablestyle-repeat st) (header-row cols st wn) wn)))
-                   wf)))
-        (body-rows (cdr rows) cols st (fx+ k 1)
-                   (draw-row-lines ls h cols tb (if (fx= (fxand k 1) 1) (tablestyle-zebra st) -1.0) st w1)))))
+      (bind ((wf pw/Writer) (font i64) (tb i64-vec)) (use-font (tablestyle-font st) (tablestyle-size st) w)
+        (let* ((ls (row-lines (car rows) cols nil font tb st nil)) (h (row-height ls st))
+               (w1 (if (f64< (f64- (pw/writer-y wf) h) (pw/writer-margin-bottom wf))
+                     (let ((wn (new-page wf)))
+                       (pw/set-font (tablestyle-font st) (tablestyle-size st)
+                         (if (tablestyle-repeat st) (header-row cols st nil wn) wn)))
+                     wf)))
+          (body-rows (cdr rows) cols st (fx+ k 1)
+                     (draw-row-lines ls h cols tb (if (fx= (fxand k 1) 1) (tablestyle-zebra st) -1.0) st w1))))))
 
-  ;; The header row.
-  (def- header-row ((cols (list Column)) (st TableStyle) (w pw/Writer)) -> pw/Writer
-    (draw-row (titles cols nil) cols (tablestyle-bold st) (tablestyle-head-fill st) st w))
+  ;; The header row; first? starts a new page unless two rows of its height fit.
+  (def- header-row ((cols (list Column)) (st TableStyle) (first? bool) (w0 pw/Writer)) -> pw/Writer
+    (bind ((w pw/Writer) (font i64) (tb i64-vec)) (use-font (tablestyle-bold st) (tablestyle-size st) w0)
+      (let* ((ls (row-lines nil cols t font tb st nil)) (h (row-height ls st)))
+        (draw-row-lines ls h cols tb (tablestyle-head-fill st) st (if first? (ensure-space (f64* h 2.0) w) w)))))
 
   ;; A table at the cursor: header row, then body rows with borders, zebra striping and header repeat across pages.
-  (def table ((cols (list Column)) (rows (list (list str))) (st TableStyle) (w0 pw/Writer)) -> pw/Writer
-    (let* ((w (pw/set-font (tablestyle-bold st) (tablestyle-size st) (if (pw/writer-open w0) w0 (new-page w0))))
-           (font (pw/writer-font w)) (tb (pw/font-width-table font w))
-           (hls (row-lines (titles cols nil) cols font tb st nil)) (hh (row-height hls st))
-           (w1 (ensure-space (f64* hh 2.0) w)))
-      (spacer 6.0 (body-rows rows cols st 0 (draw-row-lines hls hh cols tb (tablestyle-head-fill st) st w1)))))
+  (def table ((cols (list Column)) (rows (list (list str))) (st TableStyle) (w pw/Writer)) -> pw/Writer
+    (spacer 6.0 (body-rows rows cols st 0 (header-row cols st t w))))
 
   ;; Charts
 
@@ -259,12 +246,16 @@
     (cond ((not (f64> v p)) p) ((not (f64> v (f64* 2.0 p))) (f64* 2.0 p)) ((not (f64> v (f64* 5.0 p))) (f64* 5.0 p)) (t (f64* 10.0 p))))
 
   ;; Largest value of a list (0 when empty or all negative).
-  (def- max-of ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (max-of (cdr xs) (if (f64> (car xs) acc) (car xs) acc))))
+  (def- max-of ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (let ((v (car xs))) (max-of (cdr xs) (if (f64> v acc) v acc)))))
 
   ;; Axes and four horizontal grid lines with value labels for a chart box.
   (def- chart-frame ((x f64) (y f64) (cw f64) (ch f64) (top f64) (w pw/Writer)) -> pw/Writer
     (let ((w1 (->> w (pw/set-line-width 0.5) (pw/set-stroke-gray 0.8) (pw/set-font "Helvetica" 7.0) (pw/set-fill-gray 0.3))))
       (pw/line x y x (f64+ y ch) (pw/set-stroke-gray 0.0 (pw/line x y (f64+ x cw) y (pw/set-line-width 1.0 (grid x y cw ch top 1 w1)))))))
+
+  ;; Writes a chart title over the box and ends the chart's graphics state.
+  (def- chart-title ((x f64) (y f64) (title str) (w pw/Writer)) -> pw/Writer
+    (pw/restore-state (pw/text x (f64+ y 8.0) title (pw/set-font "Helvetica-Bold" 9.0 (pw/set-fill-gray 0.0 w)))))
 
   ;; Grid lines 1..4.
   (def- grid ((x f64) (y f64) (cw f64) (ch f64) (top f64) (k i64) (w pw/Writer)) -> pw/Writer
@@ -275,10 +266,10 @@
   ;; Bars and category labels.
   (def- bars ((vals (list f64)) (labels (list str)) (x f64) (y f64) (bw f64) (gap f64) (ch f64) (top f64) (i i64) (w pw/Writer)) -> pw/Writer
     (if (null vals) w
-      (let* ((v (if (f64> (car vals) 0.0) (car vals) 0.0)) (bh (f64/ (f64* ch v) top)) (bx (f64+ x (f64+ gap (f64* (f64 i) (f64+ bw gap)))))
-             (hue (fxmod i 3))
-             (w1 (pw/rect bx y bw bh 'fill (pw/set-fill-rgb (if (fx= hue 0) 0.2 (if (fx= hue 1) 0.9 0.3)) (if (fx= hue 1) 0.5 0.4) (if (fx= hue 2) 0.3 0.7) w)))
-             (w2 (pw/text bx (f64+ (f64+ y bh) 3.0) (po/fmt-real (car vals)) (pw/set-font "Helvetica" 7.0 (pw/set-fill-gray 0.0 w1))))
+      (let* ((v (car vals)) (bh (f64/ (f64* ch (if (f64> v 0.0) v 0.0)) top)) (bx (f64+ x (f64+ gap (f64* (f64 i) (f64+ bw gap)))))
+             (w0 (case (fxmod i 3) ((0) (pw/set-fill-rgb 0.2 0.4 0.7 w)) ((1) (pw/set-fill-rgb 0.9 0.5 0.7 w)) (else (pw/set-fill-rgb 0.3 0.4 0.3 w))))
+             (w1 (pw/rect bx y bw bh 'fill w0))
+             (w2 (pw/text bx (f64+ (f64+ y bh) 3.0) (po/fmt-real v) (pw/set-font "Helvetica" 7.0 (pw/set-fill-gray 0.0 w1))))
              (w3 (if (null labels) w2 (pw/text bx (f64- y 10.0) (car labels) w2))))
         (bars (cdr vals) (if (null labels) nil (cdr labels)) x y bw gap ch top (fx+ i 1) w3))))
 
@@ -288,7 +279,7 @@
            (bw (if (fx= n 0) 0.0 (f64/ (f64- cw (f64* gap (f64 (fx+ n 1)))) (f64 n))))
            (w1 (chart-frame x y cw ch top (pw/save-state w)))
            (w2 (bars vals labels x y bw gap ch top 0 w1)))
-      (pw/restore-state (pw/text x (f64+ (f64+ y ch) 8.0) title (pw/set-font "Helvetica-Bold" 9.0 (pw/set-fill-gray 0.0 w2))))))
+      (chart-title x (f64+ y ch) title w2)))
 
   ;; Points of one series scaled into the chart box.
   (def- series-pts ((vals (list f64)) (x f64) (y f64) (dx f64) (ch f64) (top f64) (i i64) (acc (list (pair f64 f64)))) -> (list (pair f64 f64))
@@ -310,13 +301,10 @@
   ;; Largest value over all series.
   (def- series-max ((ss (list (list f64))) (acc f64)) -> f64 (if (null ss) acc (series-max (cdr ss) (max-of (car ss) acc))))
 
-  ;; Longest series length.
-  (def- series-len ((ss (list (list f64))) (acc i64)) -> i64 (if (null ss) acc (series-len (cdr ss) (let ((k (length (car ss)))) (if (fx> k acc) k acc)))))
-
   ;; A vector line chart of several series in the box (x, y, width, height) with a title and grid.
   (def line-chart ((x f64) (y f64) (cw f64) (ch f64) (title str) (ss (list (list f64))) (w pw/Writer)) -> pw/Writer
-    (let* ((top (nice-max (series-max ss 0.0))) (n (series-len ss 0)) (dx (if (fx> n 1) (f64/ cw (f64 (fx- n 1))) cw))
+    (let* ((top (nice-max (series-max ss 0.0))) (n (max-len ss 0)) (dx (if (fx> n 1) (f64/ cw (f64 (fx- n 1))) cw))
            (w1 (chart-frame x y cw ch top (pw/save-state w)))
            (w2 (series-lines ss x y dx ch top 0 w1)))
-      (pw/restore-state (pw/text x (f64+ (f64+ y ch) 8.0) title (pw/set-font "Helvetica-Bold" 9.0 (pw/set-fill-gray 0.0 w2))))))
+      (chart-title x (f64+ y ch) title w2)))
   )
