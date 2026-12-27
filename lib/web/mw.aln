@@ -28,6 +28,7 @@
   (import result :as res)
   (import macros :only (let-result))
   (import crypto :as crypto)
+  (import base64 :as b64)
   (import json :as json)
   (import json_scan :as scan)
   (import webauth :as webauth)
@@ -507,11 +508,17 @@
          (let* ((exp-u (fx+ now-unix ma)) (framed (cat (str exp-u) "|" payload))
                 (cname (cookiecfgcached-wire-name cfg)))
            (let-result ((ct (crypto/chacha20-poly1305-seal (car ka) nonce12 (cdr ka) framed)))
-             (let ((val (cat kid "." (crypto/base64url-nopad-encode (cat nonce12 ct)))))
+             (let ((val (cat kid "." (b64/base64url-nopad-encode-ct (cat nonce12 ct)))))
                (if (fx> (len val) 3800)
                  (res/Err "cookie: encoded value exceeds 4096 B browser cap")
                  (res/Ok (cat cname "=" val "; Path=/; HttpOnly" (if (cookiecfg-tls cfg) "; Secure" "")
                               "; SameSite=" ss "; Max-Age=" (str ma)))))))))))
+
+  ;; Decode a sealed cookie value, which is a login credential, with the codec for secrets (see base64 for its design
+  ;; intent and what was checked; this function itself is not checked). A text that it refuses goes through crypto once
+  ;; more, for the error.
+  (def- cookie-frame ((text str)) -> (res/Result str str)
+    (let ((raw (b64/base64url-nopad-decode-ct text))) (if (null raw) (crypto/base64url-nopad-decode text) (res/Ok raw))))
 
   ;; Open and authenticate a sealed cookie value, returning (exp-unix . payload) on success.
   (def cookie-open-with-exp ((cfg CookieCfg) (val str) (now-unix i64)) -> (res/Result (pair i64 str) str)
@@ -521,7 +528,7 @@
           (res/Err "cookie: malformed sealed token")
           (let ((ka (if (fx<= dot 64) (get (cookiecfgcached-seal-keys cfg) (sub val 0 dot)) nil)))
             (if (null ka) (res/Err "cookie: invalid or unknown key-id")
-              (let-result ((raw (crypto/base64url-nopad-decode (sub val (fx+ dot 1) (len val)))))
+              (let-result ((raw (cookie-frame (sub val (fx+ dot 1) (len val)))))
                 (if (fx< (len raw) 28) (res/Err "cookie: truncated AEAD frame")
                   ;; Keep native AEAD rather than switch to the portable span API to avoid a copy.
                   (let-result ((framed (crypto/chacha20-poly1305-open (car ka) (sub raw 0 12) (cdr ka) (sub raw 12 (len raw)))))
@@ -581,23 +588,9 @@
   ;; Compact single-block AEAD session payload (sid, uid, epoch, absolute expiry).
   (struct SessionPayload (sid str) (uid i64) (epoch i64) (abs-exp i64))
 
-  ;; True iff byte b is in the RFC 4648 Section 5 base64url alphabet ([A-Za-z0-9_-]).
-  (def- b64u-char-p ((b i64)) -> bool
-    (or (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (and (fx>= b 48) (fx<= b 57))
-        (fx= b 45) (fx= b 95)))
-
-  ;; True iff every byte in s[i..end) is a valid base64url alphabet character.
-  (def- b64u-chars-loop ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end) t (and (b64u-char-p (byte s i)) (b64u-chars-loop s (fx+ i 1) end))))
-
-  ;; Zero-allocation exact check for a canonical 22-char base64url-nopad 16-byte session ID.
-  (def session-sid-valid-p ((sid str)) -> bool
-    (and (fx= (len sid) 22)
-         (let ((c21 (byte sid 21)))
-           (and (or (fx= c21 65) (fx= c21 81) (fx= c21 103) (fx= c21 119))
-                (b64u-chars-loop sid 0 21)))))
+  ;; True when sid is the unpadded Base64url text of 16 bytes. The ID is a login credential, so this uses the codec for
+  ;; secrets (see base64 for its design intent and what was checked; this call itself is not checked).
+  (def session-sid-valid-p ((sid str)) -> bool (b64/base64url-id16-ct? sid))
 
   ;; True iff n fits a canonical 1..18 digit non-negative decimal field.
   (def- dec18-p ((n i64)) -> bool
@@ -677,7 +670,7 @@
       (t
        (let* ((mac (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id)))
               (frame (strbuf-to-str (push-xor32! (strbuf-push-str! (strbuf-new 64) mask32) mask32 0 mac 0))))
-         (res/Ok (crypto/base64url-nopad-encode frame))))))
+         (res/Ok (b64/base64url-nopad-encode-ct frame))))))
 
   ;; XOR 32 bytes a[ao..ao+32) with b[bo..bo+32) into sb using 4x 7-byte u56 + 1x 4-byte u32 stores (5 ops vs 32).
   (def- push-xor32! ((sb !strbuf) (a str) (ao i64) (b str) (bo i64)) -> !strbuf
@@ -692,22 +685,19 @@
 
   ;; Decode and compare in constant time, retaining the computed MAC only on success.
   (def csrf-verify-mac ((secret str) (session-id str) (token str)) -> (? CsrfVerified)
-    (if (or (fx< (len secret) 32) (fx= (len session-id) 0))
+    (if (or (fx< (len secret) 32) (fx= (len session-id) 0) (not (fx= (len token) 86)))
       nil
-      (match (crypto/base64url-nopad-decode token)
-        ((res/Err _) nil)
-        ((res/Ok raw)
-         (if (not (fx= (len raw) 64))
-           nil
-           (let* ((unmasked (strbuf-to-str (push-xor32! (strbuf-new 32) raw 0 raw 32)))
-                  (expected (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id))))
-             (if (crypto/ct-eq unmasked expected) (make-csrfverified expected) nil)))))))
+      (let ((raw (b64/base64url-nopad-decode-ct token)))
+        (if (null raw) nil
+          (let* ((unmasked (strbuf-to-str (push-xor32! (strbuf-new 32) raw 0 raw 32)))
+                 (expected (crypto/hmac-sha256 secret (cat "aw-csrf-v1|" session-id))))
+            (if (crypto/ct-eq unmasked expected) (make-csrfverified expected) nil))))))
 
   ;; Materialize a verified CSRF token under this response's independent BREACH mask.
   (def csrf-remask ((v CsrfVerified) (mask32 str)) -> str
     (if (not (fx= (len mask32) 32)) (error "csrf: mask must be 32 bytes")
       (let ((frame (strbuf-to-str (push-xor32! (strbuf-push-str! (strbuf-new 64) mask32) mask32 0 (csrfverified-mac v) 0))))
-        (crypto/base64url-nopad-encode frame))))
+        (b64/base64url-nopad-encode-ct frame))))
 
   ;; Verify a masked CSRF token and immediately build a replacement when an eager token is required.
   (def csrf-verify-and-remask ((secret str) (session-id str) (token str) (new-mask32 str)) -> (? str)

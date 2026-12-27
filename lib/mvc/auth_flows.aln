@@ -34,6 +34,7 @@
   (import result :as res)
   (import acr_net :as net)
   (import crypto :as crypto)
+  (import base64 :as b64)
   (import json :as json)
   (import db.types :as dbt)
   (import db.store :as dbs)
@@ -1272,7 +1273,7 @@
 
   ;; base64url(32 CSPRNG bytes), or nil.
   (def- rand-token () -> (? str) (!fs-ro !try)
-    (let ((b (as/st-rand 32))) (if (null b) nil (crypto/base64url-nopad-encode b))))
+    (let ((b (as/st-rand 32))) (if (null b) nil (b64/base64url-nopad-encode-ct b))))
 
   ;; POST /auth/oidc/:provider/start (intent "" or login, or link; return_to): seal the v3 flow into the oidc:<id> row
   ;; and answer 303 to the authorization URL. Any other intent (there is no stepup intent) is 400. link needs a fresh
