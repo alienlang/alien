@@ -567,31 +567,32 @@
                  `(progn ,p0 ,p1)))))
         (t (error (cat "plan_ln_wide: unsupported streaming dX dtype pair " (str dt) "/" (str wdt)))))))
 
+  ;; Evaluates a 2-element coalesced pair at (col0+o0, col0+o1) with hoisted loads.
+  (def- stream-dx-scalar-pair ((swish bool) (dt sym) (wdt sym) (sb bool) (sa-add bool) (nat bool)
+                               (out-sym sym) (store-p bool) (o0 i64) (o1 i64) (k0 i64)) -> any
+    (let* ((c0 (if (fx= o0 0) 'col0 `(+ col0 (cast i64 ,o0))))
+           (c1 `(+ col0 (cast i64 ,o1)))
+           (i0 (if (fx= o0 0) 'j0 `(+ j0 (cast i64 ,o0))))
+           (i1 `(+ j0 (cast i64 ,o1)))
+           (e0 (stream-dx-elem swish sb sa-add nat store-p 'dy0 'x0 'w0 'b0 'pr0 k0))
+           (e1 (stream-dx-elem swish sb sa-add nat store-p 'dy1 'x1 'w1 'b1 'pr1 (fx+ k0 1))))
+      `(let ((dy0 f32 ,(sln/load-f32 dt 'dy i0)) (dy1 f32 ,(sln/load-f32 dt 'dy i1))
+             (x0 f32 ,(sln/load-f32 dt 'x i0)) (x1 f32 ,(sln/load-f32 dt 'x i1))
+             (w0 f32 ,(sln/load-f32 wdt 'w c0)) (w1 f32 ,(sln/load-f32 wdt 'w c1))
+             ,@(if sb `((b0 f32 ,(sln/load-f32 wdt 'b c0)) (b1 f32 ,(sln/load-f32 wdt 'b c1))) nil)
+             ,@(if sa-add `((pr0 f32 ,(sln/load-f32 dt 'prev i0)) (pr1 f32 ,(sln/load-f32 dt 'prev i1))) nil))
+         ,(if store-p
+            `(progn ,(sln/store-f32 dt out-sym i0 e0) ,(sln/store-f32 dt out-sym i1 e1))
+            `(progn ,e0 ,e1)))))
+
   ;; Coalesced stride-128 scalar fallback for streaming dX Pass 3 / Pass 4: 1x stride-128 for plain LN dX (keeps <= 32 regs / 100% occupancy on sm_80 & sm_90a) and 4x-unrolled 2-wide hoisted pairs for SwishLN dX.
   (def- stream-dx-scalar-pass ((swish bool) (dt sym) (wdt sym) (biased bool) (has-add bool) (nat bool)
                                (out-sym sym) (store-p bool)) -> (list any)
     (let* ((sb (and swish biased)) (sa-add (and swish has-add store-p))
-           ;; Evaluates a 2-element coalesced pair at (col0+o0, col0+o1) with hoisted loads for ILP and 0 register spills.
-           (mk-pair
-             (lambda ((o0 i64) (o1 i64) (k0 i64))
-               (let* ((c0 (if (fx= o0 0) 'col0 `(+ col0 (cast i64 ,o0))))
-                      (c1 `(+ col0 (cast i64 ,o1)))
-                      (i0 (if (fx= o0 0) 'j0 `(+ j0 (cast i64 ,o0))))
-                      (i1 `(+ j0 (cast i64 ,o1)))
-                      (e0 (stream-dx-elem swish sb sa-add nat store-p 'dy0 'x0 'w0 'b0 'pr0 k0))
-                      (e1 (stream-dx-elem swish sb sa-add nat store-p 'dy1 'x1 'w1 'b1 'pr1 (fx+ k0 1))))
-                 `(let ((dy0 f32 ,(sln/load-f32 dt 'dy i0)) (dy1 f32 ,(sln/load-f32 dt 'dy i1))
-                        (x0 f32 ,(sln/load-f32 dt 'x i0)) (x1 f32 ,(sln/load-f32 dt 'x i1))
-                        (w0 f32 ,(sln/load-f32 wdt 'w c0)) (w1 f32 ,(sln/load-f32 wdt 'w c1))
-                        ,@(if sb `((b0 f32 ,(sln/load-f32 wdt 'b c0)) (b1 f32 ,(sln/load-f32 wdt 'b c1))) nil)
-                        ,@(if sa-add `((pr0 f32 ,(sln/load-f32 dt 'prev i0)) (pr1 f32 ,(sln/load-f32 dt 'prev i1))) nil))
-                    ,(if store-p
-                       `(progn ,(sln/store-f32 dt out-sym i0 e0) ,(sln/store-f32 dt out-sym i1 e1))
-                       `(progn ,e0 ,e1))))))
            (sc4
              `(let* ((col0 i64 (cast i64 c)) (j0 i64 (+ base col0)))
-                ,(funcall mk-pair 0 128 8)
-                ,(funcall mk-pair 256 384 10)))
+                ,(stream-dx-scalar-pair swish dt wdt sb sa-add nat out-sym store-p 0 128 8)
+                ,(stream-dx-scalar-pair swish dt wdt sb sa-add nat out-sym store-p 256 384 10)))
            (e1 (stream-dx-elem swish sb sa-add nat store-p
                  (sln/load-f32 dt 'dy 'idx) (sln/load-f32 dt 'x 'idx) (sln/load-f32 wdt 'w 'c64)
                  (if sb (sln/load-f32 wdt 'b 'c64) 0.0) (if sa-add (sln/load-f32 dt 'prev 'idx) 0.0) 12))

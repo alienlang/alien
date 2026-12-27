@@ -394,7 +394,7 @@
 
   ;; Opens checkpoint path, pushes an epoch, calls body-fn(fid), closes fid, and keeps handles-fn(model).
   (def (load-ckpt-common! !e) ((sess rt/RtSession) (path str) (body-fn (fn (i64) (pair sym any) !e))
-                               (handles-fn (fn (any) (list i64))))
+                               (handles-fn (fn (any) (list i64) !e)))
     -> (pair sym any) (!io !net !try !e)
     (let ((o (open-ckpt! sess path)))
       (if (eq (car o) 'err) o
@@ -405,7 +405,7 @@
             (let ((_p (rt/rt-epoch-pop sess nil))) r))))))
 
   ;; Reads config.json, resolves model.safetensors[.index.json], parses config, and invokes load-fn(cfg, ckpt-path).
-  (def (load-dir-common! !e) ((fn-name str) (dir str) (parse-fn (fn (str) (pair sym any)))
+  (def (load-dir-common! !e) ((fn-name str) (dir str) (parse-fn (fn (str) (pair sym any) !e))
                               (load-fn (fn (any str) (pair sym any) !e)))
     -> (pair sym any) (!fs-ro !try !e)
     (let* ((cfg-path (sh/path-join dir "config.json"))
@@ -422,7 +422,7 @@
                (if (eq (car parsed) 'err) parsed (funcall load-fn (cdr parsed) ckpt-path)))))))))
 
   ;; Wraps engine creation in an epoch keeping handles-fn(eng) on success.
-  (def (engine-new-epoch! !e) ((sess rt/RtSession) (build-fn (fn () any !e)) (handles-fn (fn (any) (list i64))))
+  (def (engine-new-epoch! !e) ((sess rt/RtSession) (build-fn (fn () any !e)) (handles-fn (fn (any) (list i64) !e)))
     -> (pair sym any) (!io !net !try !e)
     (let* ((_e (rt/rt-epoch-push sess))
            (r (xa-try (lambda () (funcall build-fn)))))
@@ -533,7 +533,7 @@
     (if (fx<= n 0) t (progn (funcall ops-fn) (decode-steps-eager-common! (fx- n 1) ops-fn))))
 
   ;; Steps slot 0 up to rem tokens stopping at stop-p(tok), using step-fn().
-  (def (gen-steps-common! !e) ((rem i64) (stop-p (fn (i64) bool)) (step-fn (fn () (list i64) !e)) (acc (list i64)))
+  (def (gen-steps-common! !e) ((rem i64) (stop-p (fn (i64) bool !e)) (step-fn (fn () (list i64) !e)) (acc (list i64)))
     -> (list i64) !e
     (if (fx<= rem 0) (reverse acc)
       (let ((tk (car (funcall step-fn))))
@@ -616,12 +616,12 @@
     t)
 
   ;; Numerically stable softplus(x) = log(1 + exp(x)).
-  (def- softplus ((x f64) (log-fn (fn (f64) f64)) (exp-fn (fn (f64) f64))) -> f64
+  (def- (softplus !e) ((x f64) (log-fn (fn (f64) f64 !e)) (exp-fn (fn (f64) f64 !e))) -> f64 !e
     (if (f64> x 0.0) (f64+ x (funcall log-fn (f64+ 1.0 (funcall exp-fn (f64- 0.0 x)))))
       (funcall log-fn (f64+ 1.0 (funcall exp-fn x)))))
 
   ;; Numerically stable sigmoid(x) = 1 / (1 + exp(-x)).
-  (def- sigmoid ((x f64) (exp-fn (fn (f64) f64))) -> f64
+  (def- (sigmoid !e) ((x f64) (exp-fn (fn (f64) f64 !e))) -> f64 !e
     (if (not (f64< x 0.0)) (f64/ 1.0 (f64+ 1.0 (funcall exp-fn (f64- 0.0 x))))
       (let ((e (funcall exp-fn x))) (f64/ e (f64+ 1.0 e)))))
 
@@ -647,9 +647,9 @@
         (fill-seq-weight tgts w1 (fx+ i 1) end w))))
 
   ;; Accumulates DPO loss, rewards, margin, accuracy, and per-token CE weights across n-pairs.
-  (def- dpo-pairs-go ((lpt f32-vec) (lpr f32-vec) (tv i64-vec) (wv !f32-vec) (p i64) (n-pairs i64)
-                      (seq i64) (beta f64) (log-fn (fn (f64) f64)) (exp-fn (fn (f64) f64))
-                      (sloss f64) (srw f64) (srl f64) (smarg f64) (sacc f64)) -> (list any)
+  (def- (dpo-pairs-go !e) ((lpt f32-vec) (lpr f32-vec) (tv i64-vec) (wv !f32-vec) (p i64) (n-pairs i64)
+                      (seq i64) (beta f64) (log-fn (fn (f64) f64 !e)) (exp-fn (fn (f64) f64 !e))
+                      (sloss f64) (srw f64) (srl f64) (smarg f64) (sacc f64)) -> (list any) !e
     (if (fx>= p n-pairs)
       (let ((inv (f64/ 1.0 (f64 (_cu/imax 1 n-pairs)))))
         (list (f64* sloss inv) (f64* srw inv) (f64* srl inv) (f64* smarg inv) (f64* sacc inv) wv))
@@ -666,8 +666,8 @@
   ;; Computes exact DPO loss, chosen/rejected rewards, margin, accuracy, and per-token weights.
   ;; Requires finite non-negative beta, positive n-pairs/seq with 2*n-pairs*seq <= 2^31-1 (via safe-mul),
   ;; and lpt/lpr/targets each having length >= 2*n-pairs*seq.
-  (def dpo-pair-weights ((lpt f32-vec) (lpr f32-vec) (targets (list i64)) (seq i64) (n-pairs i64) (beta f64)
-                         (log-fn (fn (f64) f64)) (exp-fn (fn (f64) f64))) -> (list any)
+  (def (dpo-pair-weights !e) ((lpt f32-vec) (lpr f32-vec) (targets (list i64)) (seq i64) (n-pairs i64) (beta f64)
+                         (log-fn (fn (f64) f64 !e)) (exp-fn (fn (f64) f64 !e))) -> (list any) !e
     (if (or (not (f64= (f64- beta beta) 0.0)) (f64< beta 0.0))
       (error "dpo-pair-weights: beta must be finite and non-negative")
       (let ((need (safe-mul "dpo-pair-weights" "2*n-pairs*seq" (safe-mul "dpo-pair-weights" "2*n-pairs" 2 n-pairs) seq)))
