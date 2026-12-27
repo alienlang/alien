@@ -377,6 +377,9 @@
       (list (cat "  add.u32 " s-out ", " s-in ", 1; mov.u32 " p-out ", " p-in ";")
             (cat "  setp.eq.u32 %p0, " s-out ", 3; @%p0 mov.u32 " s-out ", 0; @%p0 xor.b32 " p-out ", " p-out ", 1;"))))
 
+  ;; Emits one warpgroup-leader mbarrier arrival on %r_mb_cur.
+  (def- arrive-lt0 () -> str "  @%p_lt0 mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")
+
   ;; Emits one unrolled ping-pong KV pipeline step for D=128 FA3.
   (def push-d128-step! ((sb !strbuf) (tag str) (pv-src str) (pk-dst str) (is-fp8 bool) (s-csv str) (o-csv str) (gap str)) -> !strbuf
     (let* ((mb-kf (if is-fp8 16 32))
@@ -414,14 +417,14 @@
                     "  @%p_is_wg1  bar.arrive 1, 256;"
                     "  wgmma.wait_group.sync.aligned 1;"
                     (cat "  shl.b32 %r_t1, %r_stg2, 3; add.u32 %r_mb_cur, %r_mb, " (str mb-ke) "; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")
-                    "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];"
+                    (arrive-lt0)
                     "  mul.lo.u64 %rd_k1, %rd_tnxt, 128;")))
            ((sb13 !strbuf) (push-d128-sm1-and-pack! sb12 tag "%rd_k1" pk-dst is-fp8))
            ((sb14 !strbuf)
             (c/push-lines! sb13
               (list "  wgmma.wait_group.sync.aligned 0;"
                     (cat "  shl.b32 %r_t1, %r_stg, 3; add.u32 %r_mb_cur, %r_mb, " (str mb-ve) "; add.u32 %r_mb_cur, %r_mb_cur, %r_t1;")
-                    "  mbarrier.arrive.shared::cta.b64 _, [%r_mb_cur];")))
+                    (arrive-lt0))))
            ((sb15 !strbuf) (if is-fp8 (push-d128-rescale-only! sb14 tag) sb14)))
       (c/push-lines! sb15
         (list (cat (if is-fp8 "" gap) "  mov.u64 %rd_tile, %rd_tnxt;")

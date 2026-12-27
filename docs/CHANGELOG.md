@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Hopper `sm_90a` WGMMA grouped GEMM, FA3 D=128 barrier reduction, and cuBLASLt autotuning:**
+  Upgraded `wgmma_standalone_gemm.aln` from a 3-stage TMA ring (148 KB) to a 4-stage bitwise-indexed
+  ring (216 KB, `GROUP_M=16` L2 super-tile swizzle), switched consumer `mbar_empty` arrivals to
+  2 warpgroup leaders (`@%p_lt0`), and added an 18 KB warp-private SMEM-staged 128-byte coalesced
+  `st.global.cs.v4.b32` BF16 fast epilogue (0 spills, 4-tool `compute-sanitizer` 0/0/0/0 on H100).
+  Switched Hopper FA3 D=128 (`emit_sm90a_wgmma_attn_d128*.aln`) consumer `Ke`/`Ve`/`Qe` releases to
+  warpgroup leaders, ratcheting `ext/ml/` raw PTX bytes down from `47,046` to `46,998`. Enabled
+  `"sm_90a"` in `sk_as_abba_eligible` and expanded `n_samples=3` in `lt_as_plain_tune_cfg` up to
+  `2.5e12` FMAs across GPU architectures to reduce single-sample autotuning jitter.
 - The audio web test shims now run the live host and hand back what they saw, without judging it. Alien encodes
   each oracle event record, decodes the slab bytes that come back, checks the GC gate's processor counters and
   every worklet ordering log, and settles the live Studio page from its raw text. No check got weaker, and a few

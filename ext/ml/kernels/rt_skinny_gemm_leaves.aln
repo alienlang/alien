@@ -154,9 +154,10 @@
       (if (!= (call-leaf ml_work_ge m n k 150000000001) 0) (return 5))
       (return 10))
 
-    ;; Returns 1 iff BF16 sm_90 prefill GEMM qualifies for A-B-B-A head-to-head tuning (M*N*K >= 3.2e10).
+    ;; Returns 1 iff BF16 sm_90/sm_90a prefill GEMM qualifies for A-B-B-A head-to-head tuning (M*N*K >= 3.2e10).
     (def sk_as_abba_eligible ((dt i64) (arch (slice u8)) (m i64) (n i64) (k i64)) -> i64
-      (if (or (!= dt 8) (slice-null? arch) (!= (len arch) 5)) (return 0))
+      (if (or (!= dt 8) (slice-null? arch) (< (len arch) 5) (> (len arch) 6)) (return 0))
+      (if (and (= (len arch) 6) (!= (at arch 5) 97)) (return 0))
       (if (or (!= (at arch 0) 115) (!= (at arch 1) 109) (!= (at arch 2) 95)
               (!= (at arch 3) 57) (!= (at arch 4) 48))
         (return 0))
