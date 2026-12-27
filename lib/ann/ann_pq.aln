@@ -1,8 +1,8 @@
 ;;; lib/ann/ann_pq.aln -- Pure SIMD Product Quantization (PQ-ADC) & Inverted-File PQ (IVF-PQ).
 ;;;
 ;;; 100% pure (`--caps none --strict-types`). Trains M orthogonal subspace codebooks (K <= 256 centroids per
-;;; subspace) via deterministic k-means++ and Lloyd's iterations with centered, power-of-two-scaled f32
-;;; slabs and exact f64 argmin verification (zero wrong codes on offset-dominated or tiny-scale data),
+;;; subspace) via deterministic k-means++ and Lloyd's iterations with exact column-major f64 scans for small tables
+;;; and centered, power-of-two-scaled f32 slabs plus exact f64 verification for large ones (zero wrong codes),
 ;;; compresses D-dim vectors (D % M == 0) to compact M-byte codes, scans codes via native u8-vec-adc-rows with
 ;;; exact f64 lookup tables (M = 16 batches through an exact early-abandon scan), reranks survivors in exact f64,
 ;;; and provides residual IVF-PQ over CSR lists.
@@ -39,7 +39,7 @@
   ;; Trained Product Quantization index with f64 codebooks, compact M-byte codes, and optional raw data for rerank.
   (struct PqIndex
     (n int) (dim int) (stride int) (m int) (dsub int) (ksub int)
-    (centroids f64-vec) (codes u8-vec) (raw-slab f32-vec) (norms2 f64-vec) (limits h/AnnLimits))
+    (centroids f64-vec) (codes u8-vec) (raw-slab f32-vec) (norms2 f64-vec) (limits h/AnnLimits) (soa f64-vec))
 
   ;; Configuration for Inverted-File Product Quantization (coarse k-means + residual PQ).
   (struct IvfPqConfig
@@ -50,11 +50,11 @@
     (n int) (dim int) (stride int) (nlist int) (m int) (dsub int) (ksub int)
     (coarse-cents f64-vec) (coarse-slab f32-vec) (coarse-center f64-vec) (coarse-scale f64)
     (pq-cents f64-vec) (list-off i32-vec) (list-ids i32-vec) (list-codes u8-vec)
-    (vec-list i32-vec) (vec-pos i32-vec) (raw-slab f32-vec) (norms2 f64-vec) (limits h/AnnLimits))
+    (vec-list i32-vec) (vec-pos i32-vec) (raw-slab f32-vec) (norms2 f64-vec) (limits h/AnnLimits) (soa f64-vec))
 
-  ;; Centered, exact power-of-two scaled centroid slab used for exact-certified fast nearest-centroid assignment.
+  ;; Nearest-centroid table: exact column-major soa (small k * d, else empty) and centered power-of-two scaled slab.
   (struct CentSlab
-    (cents f64-vec) (slab f32-vec) (center f64-vec) (scale f64) (rmax f64) (k i64) (d i64) (stride i64))
+    (cents f64-vec) (soa f64-vec) (slab f32-vec) (center f64-vec) (scale f64) (rmax f64) (k i64) (d i64) (stride i64))
 
   ;; 1. Shared helpers, validation, centered centroid slab, and k-means++ / Lloyd
 
@@ -180,29 +180,130 @@
       (f64-copy-span! src soff (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j)))
         doff (fx+ j 1) d)))
 
-  ;; Extracts training samples for one subspace slice [sub-off..sub-off+dsub) into a contiguous f64-vec.
-  (def- extract-train-sub! ((data f32-vec) (n i64) (dim i64) (sub-off i64) (dsub i64)
-                            (i i64) (tn i64) (j i64) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx>= i tn) out)
-      ((fx>= j dsub) (extract-train-sub! data n dim sub-off dsub (fx+ i 1) tn 0 out))
-      (t
-       (let* ((src-row (fx/ (fx* i n) tn))
-              (v (f32-vec-ref data (fx+ (fx+ (fx* src-row dim) sub-off) j))))
-         (extract-train-sub! data n dim sub-off dsub i tn (fx+ j 1)
-           (f64-vec-set out (fx+ (fx* i dsub) j) v))))))
+  ;; Widens d f32 lanes from src[soff..] into dst[doff..] in place.
+  (def- f32-to-f64-span! ((src &f32-vec) (soff i64) (dst !f64-vec) (doff i64) (j i64) (d i64)) -> !f64-vec
+    (if (fx>= j d)
+      dst
+      (f32-to-f64-span! src soff (f64-vec-set dst (fx+ doff j) (f32-vec-ref src (fx+ soff j))) doff (fx+ j 1) d)))
 
-  ;; Extracts training samples from flat f64-vec residuals[0..n*dim) for subspace [sub-off..sub-off+dsub).
-  (def- extract-train-f64! ((data f64-vec) (n i64) (dim i64) (sub-off i64) (dsub i64)
-                            (i i64) (tn i64) (j i64) (out !f64-vec)) -> !f64-vec
+  ;; Copies d lanes from f32 a32 (when non-empty) or f64 a64 at soff into dst[doff..] in place.
+  (def- load-span! ((a32 f32-vec) (a64 f64-vec) (soff i64) (dst !f64-vec) (doff i64) (d i64)) -> !f64-vec
+    (if (fx> (f32-vec-len a32) 0)
+      (f32-to-f64-span! a32 soff dst doff 0 d)
+      (f64-copy-span! a64 soff dst doff 0 d)))
+
+  ;; Extracts tn evenly-spaced training rows of subspace [off..off+dsub) from a32 or a64 into contiguous f64 rows.
+  (def- extract-train! ((a32 f32-vec) (a64 f64-vec) (n i64) (dim i64) (off i64) (dsub i64)
+                        (i i64) (tn i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i tn)
+      out
+      (extract-train! a32 a64 n dim off dsub (fx+ i 1) tn
+        (load-span! a32 a64 (fx+ (fx* (fx/ (fx* i n) tn) dim) off) out (fx* i dsub) dsub))))
+
+  ;; Transposes m blocks of k rows x d columns into column-major blocks: out[s*k*d + j*k + c] = a[(s*k + c)*d + j].
+  (def- soa-fill! ((a &f64-vec) (m i64) (k i64) (d i64) (s i64) (c i64) (j i64) (out !f64-vec)) -> f64-vec
     (cond
-      ((fx>= i tn) out)
-      ((fx>= j dsub) (extract-train-f64! data n dim sub-off dsub (fx+ i 1) tn 0 out))
+      ((fx>= s m) out)
+      ((fx>= c k) (soa-fill! a m k d (fx+ s 1) 0 0 out))
+      ((fx>= j d) (soa-fill! a m k d s (fx+ c 1) 0 out))
       (t
-       (let* ((src-row (fx/ (fx* i n) tn))
-              (v (f64-vec-ref data (fx+ (fx+ (fx* src-row dim) sub-off) j))))
-         (extract-train-f64! data n dim sub-off dsub i tn (fx+ j 1)
-           (f64-vec-set out (fx+ (fx* i dsub) j) v))))))
+       (let ((b (fx* (fx* s k) d)))
+         (soa-fill! a m k d s c (fx+ j 1)
+           (f64-vec-set out (fx+ b (fx+ (fx* j k) c)) (f64-vec-ref a (fx+ b (fx+ (fx* c d) j)))))))))
+
+  ;; Allocates the column-major copy of m blocks of k rows x d columns.
+  (def- soa-of ((a f64-vec) (m i64) (k i64) (d i64)) -> f64-vec
+    (soa-fill! a m k d 0 0 0 (f64-vec-make (fx* (fx* m k) d) 0.0)))
+
+  ;; Zero-fills out[i..end).
+  (def- f64-zero! ((out !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) out (f64-zero! (f64-vec-set out i 0.0) (fx+ i 1) end)))
+
+  ;; @opt-hot As soa-acc4! starting from zero (first column group).
+  (def- soa-set4! ((out !f64-vec) (oo i64) (soa &f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
+                   (q0 f64) (q1 f64) (q2 f64) (q3 f64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k)
+      out
+      (let* ((d0 (f64- q0 (f64-vec-ref soa (fx+ o0 i))))
+             (d1 (f64- q1 (f64-vec-ref soa (fx+ o1 i))))
+             (d2 (f64- q2 (f64-vec-ref soa (fx+ o2 i))))
+             (d3 (f64- q3 (f64-vec-ref soa (fx+ o3 i))))
+             (v (f64+ (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64* d2 d2)) (f64* d3 d3))))
+        (soa-set4! (f64-vec-set out (fx+ oo i) v) oo soa o0 o1 o2 o3 q0 q1 q2 q3 (fx+ i 1) k))))
+
+  ;; @opt-hot Adds 4 squared column differences to out[oo..oo+k) in exact left-to-right order (SIMD across rows).
+  (def- soa-acc4! ((out !f64-vec) (oo i64) (soa &f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
+                   (q0 f64) (q1 f64) (q2 f64) (q3 f64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k)
+      out
+      (let* ((x (fx+ oo i))
+             (d0 (f64- q0 (f64-vec-ref soa (fx+ o0 i))))
+             (d1 (f64- q1 (f64-vec-ref soa (fx+ o1 i))))
+             (d2 (f64- q2 (f64-vec-ref soa (fx+ o2 i))))
+             (d3 (f64- q3 (f64-vec-ref soa (fx+ o3 i))))
+             (v (f64+ (f64+ (f64+ (f64+ (f64-vec-ref out x) (f64* d0 d0)) (f64* d1 d1)) (f64* d2 d2)) (f64* d3 d3))))
+        (soa-acc4! (f64-vec-set out x v) oo soa o0 o1 o2 o3 q0 q1 q2 q3 (fx+ i 1) k))))
+
+  ;; @opt-hot As soa-acc4! with the pairwise ((d0+d1)+(d2+d3)) order pinned by dsub 4/8, ksub 256 PQ lookup tables.
+  (def- soa-acc4p! ((out !f64-vec) (oo i64) (soa &f64-vec) (o0 i64) (o1 i64) (o2 i64) (o3 i64)
+                    (q0 f64) (q1 f64) (q2 f64) (q3 f64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k)
+      out
+      (let* ((x (fx+ oo i))
+             (d0 (f64- q0 (f64-vec-ref soa (fx+ o0 i))))
+             (d1 (f64- q1 (f64-vec-ref soa (fx+ o1 i))))
+             (d2 (f64- q2 (f64-vec-ref soa (fx+ o2 i))))
+             (d3 (f64- q3 (f64-vec-ref soa (fx+ o3 i))))
+             (v (f64+ (f64-vec-ref out x) (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3))))))
+        (soa-acc4p! (f64-vec-set out x v) oo soa o0 o1 o2 o3 q0 q1 q2 q3 (fx+ i 1) k))))
+
+  ;; @opt-hot Adds one squared column difference to out[oo..oo+k).
+  (def- soa-acc1! ((out !f64-vec) (oo i64) (soa &f64-vec) (o0 i64) (q0 f64) (i i64) (k i64)) -> !f64-vec
+    (if (fx>= i k)
+      out
+      (let ((x (fx+ oo i)) (d0 (f64- q0 (f64-vec-ref soa (fx+ o0 i)))))
+        (soa-acc1! (f64-vec-set out x (f64+ (f64-vec-ref out x) (f64* d0 d0))) oo soa o0 q0 (fx+ i 1) k))))
+
+  ;; Reads point lane i from f32 p32 (when non-empty) or f64 p64.
+  (defmacro pt-ref (p32 p64 i)
+    `(if (fx> (f32-vec-len ,p32) 0) (f32-vec-ref ,p32 ,i) (f64-vec-ref ,p64 ,i)))
+
+  ;; Accumulates columns [j..d) of soa block so into out[oo..oo+k) for point lanes [po..po+d).
+  (def- soa-cols! ((out !f64-vec) (oo i64) (soa &f64-vec) (so i64) (p32 &f32-vec) (p64 &f64-vec) (po i64)
+                   (k i64) (d i64) (pw bool) (j i64)) -> !f64-vec
+    (if (fx>= j d)
+      out
+      (let* ((o (fx+ so (fx* j k))) (pj (fx+ po j)) (q0 (pt-ref p32 p64 pj)))
+        (if (fx> (fx+ j 4) d)
+          (soa-cols! (soa-acc1! out oo soa o q0 0 k) oo soa so p32 p64 po k d pw (fx+ j 1))
+          (let* ((o1 (fx+ o k)) (o2 (fx+ o1 k)) (o3 (fx+ o2 k))
+                 (q1 (pt-ref p32 p64 (fx+ pj 1)))
+                 (q2 (pt-ref p32 p64 (fx+ pj 2)))
+                 (q3 (pt-ref p32 p64 (fx+ pj 3)))
+                 ((out1 !f64-vec) (cond
+                                    (pw (soa-acc4p! out oo soa o o1 o2 o3 q0 q1 q2 q3 0 k))
+                                    ((fx= j 0) (soa-set4! out oo soa o o1 o2 o3 q0 q1 q2 q3 0 k))
+                                    (t (soa-acc4! out oo soa o o1 o2 o3 q0 q1 q2 q3 0 k)))))
+            (soa-cols! out1 oo soa so p32 p64 po k d pw (fx+ j 4)))))))
+
+  ;; Writes exact f64 squared L2 from one point to all k rows of a column-major block into out[oo..oo+k).
+  (def- soa-dists! ((out !f64-vec) (oo i64) (soa &f64-vec) (so i64) (p32 &f32-vec) (p64 &f64-vec) (po i64)
+                    (k i64) (d i64) (pw bool)) -> !f64-vec
+    (soa-cols! (if (or pw (fx< d 4)) (f64-zero! out oo (fx+ oo k)) out) oo soa so p32 p64 po k d pw 0))
+
+  ;; @opt-hot Bitmask of the lanes s[b..b+w) not above v (w <= 56).
+  (def- le-mask ((s &f64-vec) (b i64) (i i64) (w i64) (v f64) (m i64)) -> i64
+    (if (fx>= i w)
+      m
+      (le-mask s b (fx+ i 1) w v (if (f64< v (f64-vec-ref s (fx+ b i))) m (fxor m (fxshl 1 i))))))
+
+  ;; Records at asgn[i] the first index in s[j..k) not above v (0 when absent).
+  (def- put-first-le! ((s &f64-vec) (j i64) (k i64) (v f64) (i i64) (asgn !i32-vec)) -> !i32-vec
+    (let ((m (le-mask s j 0 (imin 56 (fx- k j)) v 0)))
+      (cond
+        ((not (fx= m 0)) (i32-vec-set asgn i (fx+ j (i64-ctz m))))
+        ((fx>= (fx+ j 56) k) (i32-vec-set asgn i 0))
+        (t (put-first-le! s (fx+ j 56) k v i asgn)))))
 
   ;; Accumulates centroid rows [0..k) into mean vector mu[0..d).
   (def- cents-mean-loop! ((cents f64-vec) (k i64) (d i64) (c i64) (j i64) (mu !f64-vec)) -> !f64-vec
@@ -212,8 +313,8 @@
       (t (cents-mean-loop! cents k d c (fx+ j 1)
            (f64-vec-set mu j (f64+ (f64-vec-ref mu j) (f64-vec-ref cents (fx+ (fx* c d) j))))))))
 
-  ;; Divides f64-vec v[0..d) by denom in place.
-  (def- div-vec! ((v !f64-vec) (denom f64) (j i64) (d i64)) -> f64-vec
+  ;; Divides f64-vec v[j..d) by denom in place.
+  (def- div-vec! ((v !f64-vec) (denom f64) (j i64) (d i64)) -> !f64-vec
     (if (fx>= j d) v (div-vec! (f64-vec-set v j (f64/ (f64-vec-ref v j) denom)) denom (fx+ j 1) d)))
 
   ;; Finds max ||cents[c] - mu||^2 across c in [0..k).
@@ -236,20 +337,22 @@
          (build-cslab-rows! cents mu scale k d stride c (fx+ j 1) (f64+ sq (f64* v v))
            (f32-vec-set out (fx+ (fx* c stride) j) v))))))
 
-  ;; Constructs a centered, exact power-of-two scaled CentSlab for fast exact-certified nearest-centroid lookup.
-  (def- make-cent-slab ((cents f64-vec) (k i64) (d i64)) -> CentSlab
+  ;; Builds the nearest-centroid table: soa when the exact column scan beats the slab scan, slab otherwise or on request.
+  (def- make-cent-slab ((cents f64-vec) (k i64) (d i64) (want-slab bool)) -> CentSlab
     (let* ((stride (h/ann-row-stride d))
-           (mu (if (fx> k 0)
-                 (div-vec! (cents-mean-loop! cents k d 0 0 (f64-vec-make d 0.0)) (f64 k) 0 d)
-                 (f64-vec-make d 0.0)))
-           (mx2 (cents-max-n2 cents mu k d 0 0.0))
-           (sc (h/ann-pow2-scale mx2))
-           (rmax (f64sqrt (f64* mx2 (f64* sc sc))))
-           (slab (build-cslab-rows! cents mu sc k d stride 0 0 0.0 (f32-vec-make (fx* k stride) 0.0))))
-      (make-centslab cents slab mu sc rmax k d stride)))
+           (use-soa (or (fx<= k 48) (fx<= (fx* k d) 32768)))
+           (soa (if use-soa (soa-of cents 1 k d) (f64-vec-make 0 0.0))))
+      (if (and use-soa (not want-slab))
+        (make-centslab cents soa (f32-vec-make 0 0.0) soa 1.0 0.0 k d stride)
+        (let* ((mu (div-vec! (cents-mean-loop! cents k d 0 0 (f64-vec-make d 0.0)) (f64 k) 0 d))
+               (mx2 (cents-max-n2 cents mu k d 0 0.0))
+               (sc (h/ann-pow2-scale mx2))
+               (rmax (f64sqrt (f64* mx2 (f64* sc sc))))
+               (slab (build-cslab-rows! cents mu sc k d stride 0 0 0.0 (f32-vec-make (fx* k stride) 0.0))))
+          (make-centslab cents soa slab mu sc rmax k d stride)))))
 
   ;; Exact f64 argmin over all k centroids for f64 point pts[poff..poff+d).
-  (def- argmin-f64-exact ((pts f64-vec) (poff i64) (cents f64-vec) (k i64) (d i64)
+  (def- argmin-f64-exact ((pts &f64-vec) (poff i64) (cents f64-vec) (k i64) (d i64)
                           (c i64) (best-id i64) (best-d f64)) -> i64
     (if (fx>= c k)
       best-id
@@ -258,18 +361,8 @@
           (argmin-f64-exact pts poff cents k d (fx+ c 1) c d2)
           (argmin-f64-exact pts poff cents k d (fx+ c 1) best-id best-d)))))
 
-  ;; Exact f64 argmin over all k centroids for f32 point data[poff..poff+d).
-  (def- argmin-f32-exact ((data f32-vec) (poff i64) (cents f64-vec) (k i64) (d i64)
-                          (c i64) (best-id i64) (best-d f64)) -> i64
-    (if (fx>= c k)
-      best-id
-      (let ((d2 (f32-f64-l2-at data poff (fx+ poff d) cents (fx* c d) 0.0)))
-        (if (f64< d2 best-d)
-          (argmin-f32-exact data poff cents k d (fx+ c 1) c d2)
-          (argmin-f32-exact data poff cents k d (fx+ c 1) best-id best-d)))))
-
   ;; Fills centered+scaled query form qf[0..stride) from f64 point pts[off..off+d) and writes ||x'||^2 into qf[stride-1].
-  (def- fill-f64-qf-cent! ((pts f64-vec) (off i64) (mu f64-vec) (sc f64) (d i64) (stride i64)
+  (def- fill-f64-qf-cent! ((pts &f64-vec) (off i64) (mu f64-vec) (sc f64) (d i64) (stride i64)
                            (j i64) (qf !f32-vec)) -> !f32-vec
     (cond
       ((fx>= j stride) qf)
@@ -310,96 +403,61 @@
            (tau (f64* mag (f64* (f64 (fx+ d 8)) 2.220446049250313e-16))))
       (and (h/ann-finite? lb) (h/ann-finite? tau) (f64> lb (f64+ dk-s tau)))))
 
-  ;; Verifies top-m beam candidates in exact f64 for f64 point pts[poff..), writing (best-d, best-id) to s[540..541] (zero boxing).
-  (def- verify-cands-f64 ((s !f64-vec) (pts f64-vec) (poff i64) (cents f64-vec) (d i64)
-                          (j i64) (m i64) (best-id i64) (best-d f64)) -> !f64-vec
-    (if (fx>= j m)
-      (f64-vec-set (f64-vec-set s 540 best-d) 541 (f64 best-id))
-      (let* ((cid (f64->int (f64-vec-ref s (fx+ 525 (fx* 2 j)))))
-             (d2 (f64-l2-at pts poff (fx+ poff d) cents (fx* cid d) 0.0)))
-        (if (or (f64< d2 best-d) (and (f64= d2 best-d) (fx< cid best-id)))
-          (verify-cands-f64 s pts poff cents d (fx+ j 1) m cid d2)
-          (verify-cands-f64 s pts poff cents d (fx+ j 1) m best-id best-d)))))
+  ;; Verifies the 8 sorted beam candidates in exact f64 until no unverified centroid can beat or tie the best, falling back
+  ;; to the full exact scan (j >= 8), and records the nearest centroid at asgn[i].
+  (def- put-certified! ((s &f64-vec) (p &f64-vec) (cs CentSlab) (qn2 f64) (s2 f64) (j i64) (bid i64) (bd f64)
+                        (i i64) (asgn !i32-vec)) -> !i32-vec
+    (let ((d (centslab-d cs)) (cents (centslab-cents cs)))
+      (if (fx>= j 8)
+        (i32-vec-set asgn i (argmin-f64-exact p 0 cents (centslab-k cs) d 0 0 1.0e308))
+        (let* ((cid (f64->int (f64-vec-ref s (fx+ 525 (fx* 2 j)))))
+               (d2 (f64-l2-at p 0 d cents (fx* cid d) 0.0))
+               (better (or (f64< d2 bd) (and (f64= d2 bd) (fx< cid bid))))
+               (nid (if better cid bid))
+               (nd (if better d2 bd)))
+          (if (cert-accept? qn2 (f64-vec-ref s (fx+ 524 (fx* 2 (imin (fx+ j 1) 7)))) nd s2 (centslab-rmax cs) d)
+            (i32-vec-set asgn i nid)
+            (put-certified! s p cs qn2 s2 (fx+ j 1) nid nd i asgn))))))
 
-  ;; Verifies top-m beam candidates in exact f64 for f32 point data[poff..), writing (best-d, best-id) to s[540..541] (zero boxing).
-  (def- verify-cands-f32 ((s !f64-vec) (data f32-vec) (poff i64) (cents f64-vec) (d i64)
-                          (j i64) (m i64) (best-id i64) (best-d f64)) -> !f64-vec
-    (if (fx>= j m)
-      (f64-vec-set (f64-vec-set s 540 best-d) 541 (f64 best-id))
-      (let* ((cid (f64->int (f64-vec-ref s (fx+ 525 (fx* 2 j)))))
-             (d2 (f32-f64-l2-at data poff (fx+ poff d) cents (fx* cid d) 0.0)))
-        (if (or (f64< d2 best-d) (and (f64= d2 best-d) (fx< cid best-id)))
-          (verify-cands-f32 s data poff cents d (fx+ j 1) m cid d2)
-          (verify-cands-f32 s data poff cents d (fx+ j 1) m best-id best-d)))))
+  ;; Exact nearest-centroid assignment of rows [i..n) (lanes i*row+off) by full column-major scan.
+  (def- assign-soa! ((a32 f32-vec) (a64 f64-vec) (row i64) (off i64) (soa f64-vec) (k i64) (d i64) (i i64) (n i64)
+                     (s !f64-vec) (asgn !i32-vec)) -> i32-vec
+    (if (fx>= i n)
+      asgn
+      (let* (((s1 !f64-vec) (soa-dists! s 0 soa 0 a32 a64 (fx+ (fx* i row) off) k d nil))
+             ((asgn1 !i32-vec) (put-first-le! s1 0 k (lut-sub-min s1 0 k 1.0e308) i asgn)))
+        (assign-soa! a32 a64 row off soa k d (fx+ i 1) n s1 asgn1))))
 
-  ;; Shared macro for exact-certified CentSlab nearest-centroid step (binds poff# once; dedups 4 assign/encode loops -> -70 LOC!).
-  (defmacro cslab-assign-step (pts poff cs d s qf ei eu l2-fn argmin-fn qf-fn ver-fn s3-v qf1-v cid-v rec-exact rec-fast)
-    `(let* ((k# (centslab-k ,cs)) (cents# (centslab-cents ,cs)) (poff# ,poff))
-       (if (fx<= k# 16)
-         (let ((,cid-v (,argmin-fn ,pts poff# cents# k# ,d 0 0 1.0e308))) ,rec-exact)
-         (let* ((sc# (centslab-scale ,cs)) (s2# (f64* sc# sc#))
-                (qn2# (f64* (,l2-fn ,pts poff# (fx+ poff# ,d) (centslab-center ,cs) 0 0.0) s2#)))
-           (if (or (not (h/ann-finite? qn2#)) (f64> qn2# 1.0e30))
-             (let ((,cid-v (,argmin-fn ,pts poff# cents# k# ,d 0 0 1.0e308))) ,rec-exact)
-             (let* ((stride# (centslab-stride ,cs)) (topm# (imin k# 8))
-                    ((,qf1-v !f32-vec) (,qf-fn ,pts poff# (centslab-center ,cs) sc# ,d stride# 0 ,qf))
-                    ((s0# !f64-vec) (f64-beam-reset ,s 520 topm# 0))
-                    ((s1# !f64-vec) (scan-cslab-beam! ,qf1-v (centslab-slab ,cs) stride# k# 0 s0# ,ei ,eu))
-                    ((s2b# !f64-vec) (f64-beam-sort s1# 520 topm#))
-                    (kw# (f64-vec-ref s2b# (fx+ 524 (fx* 2 (fx- topm# 1)))))
-                    ((,s3-v !f64-vec) (,ver-fn s2b# ,pts poff# cents# ,d 0 topm# 0 1.0e308))
-                    (,cid-v (if (cert-accept? qn2# kw# (f64-vec-ref ,s3-v 540) s2# (centslab-rmax ,cs) ,d)
-                              (f64->int (f64-vec-ref ,s3-v 541))
-                              (,argmin-fn ,pts poff# cents# k# ,d 0 0 1.0e308))))
-               ,rec-fast))))))
+  ;; Exact-certified nearest-centroid assignment of rows [i..n) by centered f32 slab scan plus f64 verification.
+  (def- assign-slab! ((a32 f32-vec) (a64 f64-vec) (row i64) (off i64) (cs CentSlab) (i i64) (n i64) (ei i32-vec) (eu u8-vec)
+                      (p !f64-vec) (s !f64-vec) (qf !f32-vec) (asgn !i32-vec)) -> i32-vec
+    (if (fx>= i n)
+      asgn
+      (let* ((k (centslab-k cs)) (d (centslab-d cs)) (stride (centslab-stride cs)) (sc (centslab-scale cs)) (s2 (f64* sc sc))
+             ((p1 !f64-vec) (load-span! a32 a64 (fx+ (fx* i row) off) p 0 d))
+             (qn2 (f64* (f64-l2-at p1 0 d (centslab-center cs) 0 0.0) s2))
+             (ok (and (h/ann-finite? qn2) (not (f64> qn2 1.0e30))))
+             ((qf1 !f32-vec) (fill-f64-qf-cent! p1 0 (centslab-center cs) sc d stride 0 qf))
+             ((s1 !f64-vec) (f64-beam-sort (scan-cslab-beam! qf1 (centslab-slab cs) stride k 0 (f64-beam-reset s 520 8 0) ei eu) 520 8))
+             ((asgn1 !i32-vec) (put-certified! s1 p1 cs qn2 s2 (if ok 0 8) 0 1.0e308 i asgn)))
+        (assign-slab! a32 a64 row off cs (fx+ i 1) n ei eu p1 s1 qf1 asgn1))))
 
-  ;; Exact-certified nearest centroid step for f64 points pts[0..tn*d) (reuses affine s and qf, zero per-point alloc!).
-  (def- assign-f64-i32! ((pts f64-vec) (cs CentSlab) (tn i64) (d i64) (i i64)
-                         (s !f64-vec) (qf !f32-vec) (ei i32-vec) (eu u8-vec) (asgn !i32-vec)) -> i32-vec
-    (if (fx>= i tn) asgn
-      (cslab-assign-step pts (fx* i d) cs d s qf ei eu f64-l2-at argmin-f64-exact fill-f64-qf-cent! verify-cands-f64
-        s3 qf1 cid
-        (assign-f64-i32! pts cs tn d (fx+ i 1) s qf ei eu (i32-vec-set asgn i cid))
-        (assign-f64-i32! pts cs tn d (fx+ i 1) s3 qf1 ei eu (i32-vec-set asgn i cid)))))
+  ;; Assigns n rows (lanes i*row+off of a32 or a64) to their exact nearest centroid (ties to the lowest id).
+  (def- assign-rows ((a32 f32-vec) (a64 f64-vec) (row i64) (off i64) (cs CentSlab) (n i64)) -> i32-vec
+    (let ((k (centslab-k cs)) (d (centslab-d cs)) (soa (centslab-soa cs)))
+      (if (fx> (f64-vec-len soa) 0)
+        (assign-soa! a32 a64 row off soa k d 0 n (f64-vec-make k 0.0) (i32-vec-make n 0))
+        (assign-slab! a32 a64 row off cs 0 n (i32-vec-make 0 0) (u8-vec-make 0 0) (f64-vec-make d 0.0)
+          (f64-vec-make 548 0.0) (f32-vec-make (centslab-stride cs) 0.0) (i32-vec-make n 0)))))
 
-  ;; Exact-certified nearest centroid encoder for f64 residual subspace sub across all n points (reuses affine s and qf).
-  (def- encode-sub-f64-loop! ((res-vecs f64-vec) (cs CentSlab) (n i64) (dim i64) (m i64) (dsub i64)
-                              (sub i64) (i i64) (s !f64-vec) (qf !f32-vec)
-                              (ei i32-vec) (eu u8-vec) (codes !u8-vec)) -> !u8-vec
-    (if (fx>= i n) codes
-      (cslab-assign-step res-vecs (fx+ (fx* i dim) (fx* sub dsub)) cs dsub s qf ei eu
-        f64-l2-at argmin-f64-exact fill-f64-qf-cent! verify-cands-f64 s3 qf1 cid
-        (encode-sub-f64-loop! res-vecs cs n dim m dsub sub (fx+ i 1) s qf ei eu (u8-vec-set codes (fx+ (fx* i m) sub) cid))
-        (encode-sub-f64-loop! res-vecs cs n dim m dsub sub (fx+ i 1) s3 qf1 ei eu (u8-vec-set codes (fx+ (fx* i m) sub) cid)))))
-
-  ;; Exact-certified nearest centroid assigner for f32 points data[0..n*d) (reuses affine s and qf, zero per-point alloc).
-  (def- assign-f32-i32! ((data f32-vec) (cs CentSlab) (n i64) (d i64) (i i64)
-                         (s !f64-vec) (qf !f32-vec) (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
-    (if (fx>= i n) out
-      (cslab-assign-step data (fx* i d) cs d s qf ei eu f32-f64-l2-at argmin-f32-exact fill-f32-qf-cent! verify-cands-f32
-        s3 qf1 cid
-        (assign-f32-i32! data cs n d (fx+ i 1) s qf ei eu (i32-vec-set out i cid))
-        (assign-f32-i32! data cs n d (fx+ i 1) s3 qf1 ei eu (i32-vec-set out i cid)))))
-
-  ;; Exact-certified nearest centroid encoder for f32 subspace sub across all n points (reuses affine s and qf).
-  (def- encode-sub-f32-loop! ((data f32-vec) (cs CentSlab) (n i64) (dim i64) (m i64) (dsub i64)
-                              (sub i64) (i i64) (s !f64-vec) (qf !f32-vec)
-                              (ei i32-vec) (eu u8-vec) (codes !u8-vec)) -> !u8-vec
-    (if (fx>= i n) codes
-      (cslab-assign-step data (fx+ (fx* i dim) (fx* sub dsub)) cs dsub s qf ei eu
-        f32-f64-l2-at argmin-f32-exact fill-f32-qf-cent! verify-cands-f32 s3 qf1 cid
-        (encode-sub-f32-loop! data cs n dim m dsub sub (fx+ i 1) s qf ei eu (u8-vec-set codes (fx+ (fx* i m) sub) cid))
-        (encode-sub-f32-loop! data cs n dim m dsub sub (fx+ i 1) s3 qf1 ei eu (u8-vec-set codes (fx+ (fx* i m) sub) cid)))))
-
-  ;; Updates minimum squared distance d2[i] against newly chosen center pts[pick*d..], storing total in lane tn.
-  (def- kmpp-upd! ((pts f64-vec) (pick i64) (tn i64) (d i64)
-                   (i i64) (d2 !f64-vec) (tot f64)) -> !f64-vec
+  ;; Lowers d2[i] to dist[i] where smaller and stores the left-to-right total in lane tn.
+  (def- kmpp-min! ((dist &f64-vec) (tn i64) (i i64) (d2 !f64-vec) (tot f64)) -> !f64-vec
     (if (fx>= i tn)
       (f64-vec-set d2 tn tot)
-      (let* ((dist (f64-l2-at pts (fx* i d) (fx+ (fx* i d) d) pts (fx* pick d) 0.0))
+      (let* ((v (f64-vec-ref dist i))
              (old (f64-vec-ref d2 i))
-             (best (if (f64< dist old) dist old)))
-        (kmpp-upd! pts pick tn d (fx+ i 1) (f64-vec-set d2 i best) (f64+ tot best)))))
+             (best (if (f64< v old) v old)))
+        (kmpp-min! dist tn (fx+ i 1) (f64-vec-set d2 i best) (f64+ tot best)))))
 
   ;; Walks borrowed d2[i..tn-1] to pick the k-means++ weighted center index without mutual recursion.
   (def- kmpp-pick-idx ((d2 &f64-vec) (tn i64) (i i64) (rem f64)) -> i64
@@ -408,80 +466,72 @@
         i
         (kmpp-pick-idx d2 tn (fx+ i 1) (f64- rem w)))))
 
-  ;; Runs deterministic k-means++ seeding in O(1) call stack to populate k centroids of dim d into cents[0..k*d).
-  (def- kmpp-seed-loop ((pts f64-vec) (tn i64) (d i64) (k i64) (c i64) (rng i64)
-                        (d2 !f64-vec) (cents !f64-vec)) -> f64-vec
-    (if (fx>= c k)
-      cents
-      (let* ((tot (f64-vec-ref d2 tn))
-             (st (h/ann-rng-unit rng))
-             (pick (if (f64> tot 0.0) (kmpp-pick-idx d2 tn 0 (f64* (cdr st) tot)) (fxmod c tn)))
-             ((cents1 !f64-vec) (f64-copy-span! pts (fx* pick d) cents (fx* c d) 0 d)))
-        (if (fx>= (fx+ c 1) k)
-          cents1
-          (let* (((d2-1 !f64-vec) (kmpp-upd! pts pick tn d 0 d2 0.0)))
-            (kmpp-seed-loop pts tn d k (fx+ c 1) (car st) d2-1 cents1))))))
+  ;; Fills centroid slots [c..k) with k-means++ picks in O(1) stack; pick is the row chosen for slot c.
+  (def- kmpp-seed-loop ((pts f64-vec) (soa f64-vec) (tn i64) (d i64) (k i64) (c i64) (pick i64) (rng i64) (e32 f32-vec)
+                        (dist !f64-vec) (d2 !f64-vec) (cents !f64-vec)) -> f64-vec
+    (let (((cents1 !f64-vec) (f64-copy-span! pts (fx* pick d) cents (fx* c d) 0 d)) (c1 (fx+ c 1)))
+      (if (fx>= c1 k)
+        cents1
+        (let* (((dist1 !f64-vec) (soa-dists! dist 0 soa 0 e32 pts (fx* pick d) tn d nil))
+               ((d2-1 !f64-vec) (kmpp-min! dist1 tn 0 d2 0.0))
+               (tot (f64-vec-ref d2-1 tn))
+               (st (h/ann-rng-unit rng))
+               (np (if (f64> tot 0.0) (kmpp-pick-idx d2-1 tn 0 (f64* (cdr st) tot)) (fxmod c1 tn))))
+          (kmpp-seed-loop pts soa tn d k c1 np (car st) e32 dist1 d2-1 cents1)))))
 
   ;; Seeds k centroids from tn points of dim d using deterministic k-means++ initialization.
   (def- kmpp-init ((pts f64-vec) (tn i64) (d i64) (k i64) (seed i64)) -> f64-vec
-    (let* ((st (h/ann-rng-step seed))
-           (p0 (fxmod (cdr st) tn))
-           ((c0 !f64-vec) (f64-copy-span! pts (fx* p0 d) (f64-vec-make (fx* k d) 0.0) 0 0 d)))
-      (if (fx<= k 1)
-        c0
-        (let* (((d2-0 !f64-vec) (f64-vec-make (fx+ tn 1) 1.0e308))
-               ((d2-1 !f64-vec) (kmpp-upd! pts p0 tn d 0 d2-0 0.0)))
-          (kmpp-seed-loop pts tn d k 1 (car st) d2-1 c0)))))
+    (let ((st (h/ann-rng-step seed)))
+      (kmpp-seed-loop pts (if (fx> k 1) (soa-of pts 1 tn d) pts) tn d k 0 (fxmod (cdr st) tn) (car st) (f32-vec-make 0 0.0)
+        (f64-vec-make tn 0.0) (f64-vec-make (fx+ tn 1) 1.0e308) (f64-vec-make (fx* k d) 0.0))))
 
-  ;; Assigns all tn f64 points pts[0..tn*d) to exact nearest centroid via CentSlab (reuses ONE scratch s + qf).
-  (def- assign-all-pts! ((pts f64-vec) (cs CentSlab) (tn i64) (d i64)
-                         (ei i32-vec) (eu u8-vec) (asgn !i32-vec)) -> i32-vec
-    (assign-f64-i32! pts cs tn d 0 (f64-vec-make 548 0.0) (f32-vec-make (centslab-stride cs) 0.0) ei eu asgn))
-
-  ;; Accumulates pts[poff..poff+d) into sums[soff..soff+d) for Lloyd's M-step.
-  (def- accum-point! ((pts f64-vec) (poff i64) (sums !f64-vec) (soff i64) (j i64) (d i64)) -> !f64-vec
-    (if (fx>= j d)
+  ;; Accumulates pts[j..end) into sums at lane offset +delta for Lloyd's M-step.
+  (def- accum-point! ((pts f64-vec) (j i64) (end i64) (delta i64) (sums !f64-vec)) -> !f64-vec
+    (if (fx>= j end)
       sums
-      (accum-point! pts poff
-        (f64-vec-set sums (fx+ soff j) (f64+ (f64-vec-ref sums (fx+ soff j)) (f64-vec-ref pts (fx+ poff j))))
-        soff (fx+ j 1) d)))
+      (let ((x (fx+ j delta)))
+        (accum-point! pts (fx+ j 1) end delta
+          (f64-vec-set sums x (f64+ (f64-vec-ref sums x) (f64-vec-ref pts j)))))))
 
-  ;; Builds cluster counts array cnts[0..k) from assignments asgn[0..tn).
-  (def- count-clusters! ((asgn i32-vec) (i i64) (tn i64) (cnts !i32-vec)) -> i32-vec
-    (if (fx>= i tn)
+  ;; Builds cluster counts array cnts[0..k) from all assignments.
+  (def- count-clusters! ((asgn i32-vec) (i i64) (cnts !i32-vec)) -> i32-vec
+    (if (fx>= i (i32-vec-len asgn))
       cnts
       (let ((c (i32-vec-ref asgn i)))
-        (count-clusters! asgn (fx+ i 1) tn (i32-vec-set cnts c (fx+ (i32-vec-ref cnts c) 1))))))
+        (count-clusters! asgn (fx+ i 1) (i32-vec-set cnts c (fx+ (i32-vec-ref cnts c) 1))))))
 
   ;; Accumulates point coordinates into sums[0..k*d) using assignments asgn.
-  (def- sum-clusters! ((pts f64-vec) (asgn i32-vec) (i i64) (tn i64) (d i64) (sums !f64-vec)) -> !f64-vec
-    (if (fx>= i tn)
+  (def- sum-clusters! ((pts f64-vec) (asgn i32-vec) (i i64) (d i64) (sums !f64-vec)) -> !f64-vec
+    (if (fx>= i (i32-vec-len asgn))
       sums
-      (let ((c (i32-vec-ref asgn i)))
-        (sum-clusters! pts asgn (fx+ i 1) tn d (accum-point! pts (fx* i d) sums (fx* c d) 0 d)))))
+      (let ((o (fx* i d)))
+        (sum-clusters! pts asgn (fx+ i 1) d
+          (accum-point! pts o (fx+ o d) (fx* (fx- (i32-vec-ref asgn i) i) d) sums)))))
 
-  ;; Finalizes centroids: divides non-empty cluster sums by count; keeps previous centroid if empty.
-  (def- finalize-cents! ((sums f64-vec) (old f64-vec) (cnts i32-vec) (k i64) (d i64)
-                         (c i64) (j i64) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx>= c k) out)
-      ((fx>= j d) (finalize-cents! sums old cnts k d (fx+ c 1) 0 out))
-      (t
-       (let* ((cnt (i32-vec-ref cnts c))
-              (idx (fx+ (fx* c d) j))
-              (v (if (fx> cnt 0) (f64/ (f64-vec-ref sums idx) (f64 cnt)) (f64-vec-ref old idx))))
-         (finalize-cents! sums old cnts k d c (fx+ j 1) (f64-vec-set out idx v))))))
+  ;; Turns cluster sums into centroids in place: divides non-empty clusters by count; keeps the previous centroid if empty.
+  (def- finalize-cents! ((old f64-vec) (cnts i32-vec) (d i64) (c i64) (sums !f64-vec)) -> f64-vec
+    (if (fx>= c (i32-vec-len cnts))
+      sums
+      (let ((cnt (i32-vec-ref cnts c)) (o (fx* c d)))
+        (finalize-cents! old cnts d (fx+ c 1)
+          (if (fx> cnt 0) (div-vec! sums (f64 cnt) o (fx+ o d)) (f64-copy-span! old o sums o 0 d))))))
 
-  ;; Runs iters Lloyd's k-means iterations over tn points of dim d starting from seeded centroids cents.
+  ;; True iff a[i..n) and b[i..n) are equal lane by lane.
+  (def- f64-span-eq? ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (f64= (f64-vec-ref a i) (f64-vec-ref b i)) (f64-span-eq? a b (fx+ i 1) n))))
+
+  ;; One Lloyd iteration: exact nearest-centroid assignment of all tn points, then the recomputed centroids.
+  (def- lloyd-step ((pts f64-vec) (tn i64) (d i64) (k i64) (cents f64-vec)) -> f64-vec
+    (let* ((asgn (assign-rows (f32-vec-make 0 0.0) pts d 0 (make-cent-slab cents k d nil) tn))
+           ((sums !f64-vec) (sum-clusters! pts asgn 0 d (f64-vec-make (fx* k d) 0.0))))
+      (finalize-cents! cents (count-clusters! asgn 0 (i32-vec-make k 0)) d 0 sums)))
+
+  ;; Runs up to rem >= 1 Lloyd iterations over tn points of dim d, stopping early at an exact fixed point.
   (def- lloyd-loop ((pts f64-vec) (tn i64) (d i64) (k i64) (rem i64) (cents f64-vec)) -> f64-vec
-    (if (fx<= rem 0)
-      cents
-      (let* ((cs (make-cent-slab cents k d))
-             (asgn (assign-all-pts! pts cs tn d (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make tn 0)))
-             (cnts (count-clusters! asgn 0 tn (i32-vec-make k 0)))
-             (sums (sum-clusters! pts asgn 0 tn d (f64-vec-make (fx* k d) 0.0)))
-             (next (finalize-cents! sums cents cnts k d 0 0 (f64-vec-make (fx* k d) 0.0))))
-        (lloyd-loop pts tn d k (fx- rem 1) next))))
+    (if (fx<= rem 1)
+      (lloyd-step pts tn d k cents)
+      (let ((next (lloyd-step pts tn d k cents)))
+        (if (f64-span-eq? next cents 0 (fx* k d)) next (lloyd-loop pts tn d k (fx- rem 1) next)))))
 
   ;; Trains k centroids of dim d via deterministic k-means++ + Lloyd's iterations.
   (def- train-kmeans ((pts f64-vec) (tn i64) (d i64) (k i64) (iters i64) (seed i64)) -> f64-vec
@@ -532,34 +582,32 @@
                   (or (and (fx= (f32-vec-len (pqindex-raw-slab idx)) 0) (fx= (f64-vec-len (pqindex-norms2 idx)) 0))
                       (and (fx= (f32-vec-len (pqindex-raw-slab idx)) (fx* n d)) (fx= (f64-vec-len (pqindex-norms2 idx)) n))))))))
 
-  ;; Trains all M orthogonal subspace codebooks from flat f32-vec data into centroids[0..m*ksub*dsub).
-  (def- train-pq-f32-loop ((data f32-vec) (n i64) (dim i64) (m i64) (dsub i64) (ksub i64)
-                            (iters i64) (seed i64) (tn i64) (s i64) (out !f64-vec)) -> f64-vec
+  ;; Trains all M subspace codebooks from a32 or a64 rows (per-subspace seeds derived with odd multiplier mul).
+  (def- train-pq-loop ((a32 f32-vec) (a64 f64-vec) (n i64) (dim i64) (m i64) (dsub i64) (ksub i64) (iters i64)
+                       (seed i64) (mul i64) (tn i64) (s i64) (out !f64-vec)) -> f64-vec
     (if (fx>= s m)
       out
-      (let* ((pts (extract-train-sub! data n dim (fx* s dsub) dsub 0 tn 0 (f64-vec-make (fx* tn dsub) 0.0)))
-             (sseed (fxand (fxxor seed (fx* (fx+ s 1) 2654435761)) 1152921504606846975))
+      (let* ((pts (extract-train! a32 a64 n dim (fx* s dsub) dsub 0 tn (f64-vec-make (fx* tn dsub) 0.0)))
+             (sseed (fxand (fxxor seed (fx* (fx+ s 1) mul)) 1152921504606846975))
              (subc (train-kmeans pts tn dsub ksub iters sseed))
              ((out1 !f64-vec) (f64-copy-span! subc 0 out (fx* (fx* s ksub) dsub) 0 (fx* ksub dsub))))
-        (train-pq-f32-loop data n dim m dsub ksub iters seed tn (fx+ s 1) out1))))
+        (train-pq-loop a32 a64 n dim m dsub ksub iters seed mul tn (fx+ s 1) out1))))
 
-  ;; Encodes one subspace s across all n vectors in data using exact-certified CentSlab assignment (zero per-point alloc).
-  (def- encode-sub-f32! ((data f32-vec) (cs CentSlab) (n i64) (dim i64) (m i64) (dsub i64)
-                         (s i64) (ei i32-vec) (eu u8-vec) (codes !u8-vec)) -> !u8-vec
-    (encode-sub-f32-loop! data cs n dim m dsub s 0 (f64-vec-make 548 0.0)
-      (f32-vec-make (centslab-stride cs) 0.0) ei eu codes))
+  ;; Writes subspace s's assignments as code bytes codes[i*m + s].
+  (def- put-codes! ((asgn i32-vec) (m i64) (s i64) (i i64) (n i64) (codes !u8-vec)) -> !u8-vec
+    (if (fx>= i n)
+      codes
+      (put-codes! asgn m s (fx+ i 1) n (u8-vec-set codes (fx+ (fx* i m) s) (i32-vec-ref asgn i)))))
 
-  ;; Encodes all M subspaces of flat f32-vec data into n*m compact u8 codes.
-  (def- encode-all-f32! ((data f32-vec) (cents f64-vec) (n i64) (dim i64) (m i64) (dsub i64)
-                         (ksub i64) (s i64) (codes !u8-vec)) -> u8-vec
+  ;; Encodes all M subspaces of a32 or a64 rows into n*m compact u8 codes.
+  (def- encode-all! ((a32 f32-vec) (a64 f64-vec) (cents f64-vec) (n i64) (dim i64) (m i64) (dsub i64)
+                     (ksub i64) (s i64) (codes !u8-vec)) -> u8-vec
     (if (fx>= s m)
       codes
-      (let* ((sub-off (fx* (fx* s ksub) dsub))
-             (subc (f64-copy-span! cents sub-off (f64-vec-make (fx* ksub dsub) 0.0) 0 0 (fx* ksub dsub)))
-             (cs (make-cent-slab subc ksub dsub))
-             ((codes1 !u8-vec) (encode-sub-f32! data cs n dim m dsub s
-                                 (i32-vec-make 0 0) (u8-vec-make 0 0) codes)))
-        (encode-all-f32! data cents n dim m dsub ksub (fx+ s 1) codes1))))
+      (let* ((cl (fx* ksub dsub))
+             (subc (f64-copy-span! cents (fx* s cl) (f64-vec-make cl 0.0) 0 0 cl))
+             (asgn (assign-rows a32 a64 dim (fx* s dsub) (make-cent-slab subc ksub dsub nil) n)))
+        (encode-all! a32 a64 cents n dim m dsub ksub (fx+ s 1) (put-codes! asgn m s 0 n codes)))))
 
   ;; Trains M orthogonal PQ codebooks and encodes contiguous f32-vec data (n * dim lanes) to M-byte codes.
   (def pq-build ((data f32-vec) (dim int) (cfg PqConfig)) -> (res/Result PqIndex str)
@@ -585,15 +633,14 @@
                      (res/Err "pq: allocation exceeds AnnLimits max-lanes"))
                     ((fx= n 0)
                      (res/Ok (make-pqindex 0 d stride m dsub ks (f64-vec-make clanes 0.0) (u8-vec-make 0 0)
-                               (f32-vec-make 0 0.0) (f64-vec-make 0 0.0) lim)))
+                               (f32-vec-make 0 0.0) (f64-vec-make 0 0.0) lim (f64-vec-make clanes 0.0))))
                     (t
                      (let* ((norms2 (fill-raw-norms! data 0 n d (f64-vec-make n 0.0)))
                             (tn (imin n (imax (fx* ks 16) 4096)))
-                            (cents (train-pq-f32-loop data n d m dsub ks iters seed tn 0
-                                     (f64-vec-make clanes 0.0)))
-                            (codes (encode-all-f32! data cents n d m dsub ks 0
-                                     (u8-vec-make (fx* n m) 0))))
-                       (res/Ok (make-pqindex n d stride m dsub ks cents codes data norms2 lim))))))))))))))
+                            (e64 (f64-vec-make 0 0.0))
+                            (cents (train-pq-loop data e64 n d m dsub ks iters seed 2654435761 tn 0 (f64-vec-make clanes 0.0)))
+                            (codes (encode-all! data e64 cents n d m dsub ks 0 (u8-vec-make (fx* n m) 0))))
+                       (res/Ok (make-pqindex n d stride m dsub ks cents codes data norms2 lim (soa-of cents m ks dsub)))))))))))))))
 
   ;; Validated constructor for a codes-only PqIndex from pre-trained f64 centroids and M-byte codes (no raw rerank).
   (def pq-from-codes ((n int) (dim int) (m int) (ksub int) (centroids f64-vec)
@@ -634,7 +681,7 @@
                     (res/Err "pq: code byte >= ksub"))
                    (t
                     (res/Ok (make-pqindex ni d (h/ann-row-stride d) mi dsub ks centroids codes
-                              (f32-vec-make 0 0.0) (f64-vec-make 0 0.0) limits))))))))))))
+                              (f32-vec-make 0 0.0) (f64-vec-make 0 0.0) limits (soa-of centroids mi ks dsub)))))))))))))
 
   ;; Returns total compact PQ code storage in bytes (n * M).
   (def pq-code-bytes ((idx PqIndex)) -> (res/Result int str)
@@ -666,83 +713,18 @@
             (h/ann-fix (pqindex-ksub idx)) 0
             (f64-vec-make (h/ann-fix (pqindex-dim idx)) 0.0))))))
 
-  ;; Exact f64 squared L2 between f32-vec q[qoff..qend) and f64 centroid cents[coff..) (6 params -> unboxed f64!).
-  (def- sub-l2-f32-f64 ((q &f32-vec) (qoff i64) (qend i64) (cents f64-vec) (coff i64) (acc f64)) -> f64
-    (if (fx>= qoff qend)
-      acc
-      (let ((df (f64- (f32-vec-ref q qoff) (f64-vec-ref cents coff))))
-        (sub-l2-f32-f64 q (fx+ qoff 1) qend cents (fx+ coff 1) (f64+ acc (f64* df df))))))
-
-  ;; Register-hoisted #505-BCE LUT filler for dsub == 8, ksub == 256 (zero q reloads, zero inner bounds checks).
-  (def- fill-lut-d8-256-loop! ((q0 f64) (q1 f64) (q2 f64) (q3 f64) (q4 f64) (q5 f64) (q6 f64) (q7 f64)
-                               (cents &f64-vec) (co0 i64) (lb i64) (c i64) (lut !f64-vec)) -> !f64-vec
-    (if (fx>= c 256)
+  ;; Populates M x 256 ADC lookup table lut[s*256 + c] from point lanes [po..po+m*dsub) of p32 or p64.
+  (def- fill-lut! ((p32 &f32-vec) (p64 &f64-vec) (po i64) (soa &f64-vec) (m i64) (dsub i64) (ksub i64) (pw bool)
+                   (s i64) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= s m)
       lut
-      (let* ((co (fx+ co0 (fxshl c 3)))
-             (d0 (f64- q0 (f64-vec-ref cents co)))
-             (d1 (f64- q1 (f64-vec-ref cents (fx+ co 1))))
-             (d2 (f64- q2 (f64-vec-ref cents (fx+ co 2))))
-             (d3 (f64- q3 (f64-vec-ref cents (fx+ co 3))))
-             (d4 (f64- q4 (f64-vec-ref cents (fx+ co 4))))
-             (d5 (f64- q5 (f64-vec-ref cents (fx+ co 5))))
-             (d6 (f64- q6 (f64-vec-ref cents (fx+ co 6))))
-             (d7 (f64- q7 (f64-vec-ref cents (fx+ co 7))))
-             (acc (f64+ (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3)))
-                        (f64+ (f64+ (f64* d4 d4) (f64* d5 d5)) (f64+ (f64* d6 d6) (f64* d7 d7))))))
-        (fill-lut-d8-256-loop! q0 q1 q2 q3 q4 q5 q6 q7 cents co0 lb (fx+ c 1)
-          (f64-vec-set lut (fx+ lb c) acc)))))
+      (let ((so (fx* s dsub)))
+        (fill-lut! p32 p64 po soa m dsub ksub pw (fx+ s 1)
+          (soa-dists! lut (fxshl s 8) soa (fx* so ksub) p32 p64 (fx+ po so) ksub dsub pw)))))
 
-  ;; Fast hoisted LUT filler for dsub == 8, ksub == 256 (loads q[qo..qo+7] once into XMM registers).
-  (def- fill-lut-d8-256! ((q &f32-vec) (qo i64) (cents f64-vec) (co i64) (li i64) (lut !f64-vec)) -> !f64-vec
-    (fill-lut-d8-256-loop! (f32-vec-ref q qo) (f32-vec-ref q (fx+ qo 1))
-      (f32-vec-ref q (fx+ qo 2)) (f32-vec-ref q (fx+ qo 3))
-      (f32-vec-ref q (fx+ qo 4)) (f32-vec-ref q (fx+ qo 5))
-      (f32-vec-ref q (fx+ qo 6)) (f32-vec-ref q (fx+ qo 7))
-      cents co li 0 lut))
-
-  ;; Register-hoisted #505-BCE LUT filler for dsub == 4, ksub == 256 (zero q reloads, zero inner bounds checks).
-  (def- fill-lut-d4-256-loop! ((q0 f64) (q1 f64) (q2 f64) (q3 f64)
-                               (cents &f64-vec) (co0 i64) (lb i64) (c i64) (lut !f64-vec)) -> !f64-vec
-    (if (fx>= c 256)
-      lut
-      (let* ((co (fx+ co0 (fxshl c 2)))
-             (d0 (f64- q0 (f64-vec-ref cents co)))
-             (d1 (f64- q1 (f64-vec-ref cents (fx+ co 1))))
-             (d2 (f64- q2 (f64-vec-ref cents (fx+ co 2))))
-             (d3 (f64- q3 (f64-vec-ref cents (fx+ co 3))))
-             (acc (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3)))))
-        (fill-lut-d4-256-loop! q0 q1 q2 q3 cents co0 lb (fx+ c 1)
-          (f64-vec-set lut (fx+ lb c) acc)))))
-
-  ;; Fast hoisted LUT filler for dsub == 4, ksub == 256 (loads q[qo..qo+3] once into XMM registers).
-  (def- fill-lut-d4-256! ((q &f32-vec) (qo i64) (cents f64-vec) (co i64) (li i64) (lut !f64-vec)) -> !f64-vec
-    (fill-lut-d4-256-loop! (f32-vec-ref q qo) (f32-vec-ref q (fx+ qo 1))
-      (f32-vec-ref q (fx+ qo 2)) (f32-vec-ref q (fx+ qo 3))
-      cents co li 0 lut))
-
-  ;; Populates M x 256 ADC distance lookup table lut[s*256 + c] in place from f32 query q[qoff..qoff+dim).
-  (def- fill-lut-f32! ((q &f32-vec) (qoff i64) (cents f64-vec) (m i64) (dsub i64) (ksub i64)
-                       (s i64) (c i64) (lut !f64-vec)) -> !f64-vec
-    (cond
-      ((fx>= s m) lut)
-      ((and (fx= dsub 8) (fx= ksub 256) (fx= c 0))
-       (let* ((qs (fx+ qoff (fxshl s 3)))
-              (co (fxshl (fxshl s 8) 3))
-              (lb (fxshl s 8))
-              ((lut1 !f64-vec) (fill-lut-d8-256! q qs cents co lb lut)))
-         (fill-lut-f32! q qoff cents m dsub ksub (fx+ s 1) 0 lut1)))
-      ((and (fx= dsub 4) (fx= ksub 256) (fx= c 0))
-       (let* ((qs (fx+ qoff (fxshl s 2)))
-              (co (fxshl (fxshl s 8) 2))
-              (lb (fxshl s 8))
-              ((lut1 !f64-vec) (fill-lut-d4-256! q qs cents co lb lut)))
-         (fill-lut-f32! q qoff cents m dsub ksub (fx+ s 1) 0 lut1)))
-      ((fx>= c ksub) (fill-lut-f32! q qoff cents m dsub ksub (fx+ s 1) 0 lut))
-      (t
-       (let* ((qs (fx+ qoff (fx* s dsub)))
-              (d2 (sub-l2-f32-f64 q qs (fx+ qs dsub) cents (fx* (fx+ (fx* s ksub) c) dsub) 0.0)))
-         (fill-lut-f32! q qoff cents m dsub ksub s (fx+ c 1)
-           (f64-vec-set lut (fx+ (fx* s 256) c) d2))))))
+  ;; Populates the PQ lookup table for f32 query lanes [qo..) (dsub 4/8, ksub 256 tables keep pairwise summation order).
+  (def- fill-lut-f32! ((q &f32-vec) (qo i64) (soa &f64-vec) (m i64) (dsub i64) (ksub i64) (lut !f64-vec)) -> !f64-vec
+    (fill-lut! q soa qo soa m dsub ksub (and (fx= ksub 256) (or (fx= dsub 4) (fx= dsub 8))) 0 lut))
 
   ;; Builds the M x 256 f64 ADC distance lookup table for query vector q against idx's PQ codebooks.
   (def pq-build-lut ((idx PqIndex) (query f32-vec)) -> (res/Result f64-vec str)
@@ -754,8 +736,8 @@
           ((not (fx= (f32-vec-len query) d)) (res/Err "pq: query dimension mismatch"))
           ((not (h/ann-vec-finite? query)) (res/Err "pq: non-finite query entry"))
           (t
-           (res/Ok (fill-lut-f32! query 0 (pqindex-centroids idx) m (h/ann-fix (pqindex-dsub idx))
-                     (h/ann-fix (pqindex-ksub idx)) 0 0 (f64-vec-make (fx* m 256) 0.0))))))))
+           (res/Ok (fill-lut-f32! query 0 (pqindex-soa idx) m (h/ann-fix (pqindex-dsub idx))
+                     (h/ann-fix (pqindex-ksub idx)) (f64-vec-make (fx* m 256) 0.0))))))))
 
   ;; Sums M subspace table lookups for code row id in exact f64.
   (def- adc-dist-loop ((codes u8-vec) (lut f64-vec) (id i64) (m i64) (s i64) (acc f64)) -> f64
@@ -823,49 +805,8 @@
           hi))
       t1))
 
-  ;; Ball-partitioned 16-subspace PQ code table: contiguous 16B/row u8-vec cb (direct movzbl, 0 shift/mask!), f32 radii, transposed centroids.
-  (struct PqBucket (nb i64) (boff i32-vec) (cb u8-vec) (oid i32-vec) (mus f32-vec) (rads f64-vec) (rr f32-vec) (ct (vec f64-vec)))
-
-  ;; Transposes one coordinate column (subspace s, offset t0) across 256 centroids for auto-vectorized LUT loops.
-  (def- pq-trans-col! ((cents f64-vec) (s i64) (t0 i64) (c i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= c 256) out
-      (pq-trans-col! cents s t0 (fx+ c 1)
-        (f64-vec-set out c (f64-vec-ref cents (fx+ (fx+ (fxshl s 11) (fxshl c 3)) t0))))))
-
-  ;; Builds 128 transposed length-256 centroid columns for 16-subspace dsub=8 ksub=256 codebooks.
-  (def- pq-trans-cents! ((cents f64-vec) (idx i64) (out (!vec f64-vec))) -> (vec f64-vec)
-    (if (fx>= idx 128) out
-      (pq-trans-cents! cents (fx+ idx 1)
-        (vec-set out idx (pq-trans-col! cents (fxshr idx 3) (fxand idx 7) 0 (f64-vec-make 256 0.0))))))
-
-  ;; Auto-vectorizable dsub=8 ksub=256 LUT builder over transposed centroid columns c0..c7 (AVX-512/AVX2 on x86-64).
-  (def- fill-lut-zmm! ((lut !f64-vec) (lb i64)
-                       (c0 &f64-vec) (c1 &f64-vec) (c2 &f64-vec) (c3 &f64-vec)
-                       (c4 &f64-vec) (c5 &f64-vec) (c6 &f64-vec) (c7 &f64-vec)
-                       (q0 f64) (q1 f64) (q2 f64) (q3 f64)
-                       (q4 f64) (q5 f64) (q6 f64) (q7 f64) (i i64) (end i64)) -> !f64-vec
-    (if (fx>= i end) lut
-      (let* ((d0 (f64- q0 (f64-vec-ref c0 i))) (d1 (f64- q1 (f64-vec-ref c1 i)))
-             (d2 (f64- q2 (f64-vec-ref c2 i))) (d3 (f64- q3 (f64-vec-ref c3 i)))
-             (d4 (f64- q4 (f64-vec-ref c4 i))) (d5 (f64- q5 (f64-vec-ref c5 i)))
-             (d6 (f64- q6 (f64-vec-ref c6 i))) (d7 (f64- q7 (f64-vec-ref c7 i)))
-             (s0 (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64+ (f64* d2 d2) (f64* d3 d3))))
-             (s1 (f64+ (f64+ (f64* d4 d4) (f64* d5 d5)) (f64+ (f64* d6 d6) (f64* d7 d7)))))
-        (fill-lut-zmm! (f64-vec-set lut (fx+ lb i) (f64+ s0 s1)) lb
-          c0 c1 c2 c3 c4 c5 c6 c7 q0 q1 q2 q3 q4 q5 q6 q7 (fx+ i 1) end))))
-
-  ;; Populates s..send (6 for ball clustering, 16 for full scan) x 256 LUT entries for dsub=8 via fill-lut-zmm!.
-  (def- fill-lut-all-zmm! ((qs &f32-vec) (qoff i64) (ct (vec f64-vec)) (s i64) (send i64) (lut !f64-vec)) -> !f64-vec
-    (if (fx>= s send) lut
-      (let* ((qo (fx+ qoff (fxshl s 3))) (b (fxshl s 3))
-             ((l1 !f64-vec) (fill-lut-zmm! lut (fxshl s 8)
-                              (vec-ref ct b) (vec-ref ct (fx+ b 1)) (vec-ref ct (fx+ b 2)) (vec-ref ct (fx+ b 3))
-                              (vec-ref ct (fx+ b 4)) (vec-ref ct (fx+ b 5)) (vec-ref ct (fx+ b 6)) (vec-ref ct (fx+ b 7))
-                              (f32-vec-ref qs qo) (f32-vec-ref qs (fx+ qo 1))
-                              (f32-vec-ref qs (fx+ qo 2)) (f32-vec-ref qs (fx+ qo 3))
-                              (f32-vec-ref qs (fx+ qo 4)) (f32-vec-ref qs (fx+ qo 5))
-                              (f32-vec-ref qs (fx+ qo 6)) (f32-vec-ref qs (fx+ qo 7)) 0 256)))
-        (fill-lut-all-zmm! qs qoff ct (fx+ s 1) send l1))))
+  ;; Ball-partitioned 16-subspace PQ code table: contiguous 16B/row u8-vec cb (direct movzbl, 0 shift/mask!) and f32 radii.
+  (struct PqBucket (nb i64) (boff i32-vec) (cb u8-vec) (oid i32-vec) (mus f32-vec) (rads f64-vec) (rr f32-vec))
 
   ;; Adds w * cents[coff..coff+dsub) into dst[doff..doff+dsub) (hoists code-word decode out of inner dsub loop!).
   (def- add-sub-scaled! ((cents &f64-vec) (coff i64) (dst !f64-vec) (doff i64) (w f64) (j i64) (dsub i64)) -> !f64-vec
@@ -921,12 +862,10 @@
           mlut widx sh (fx+ i 1) cs lim))))
 
   ;; Selects nb (8 or 16) farthest-first centers from f32 samps and populates 4x15-bit SWAR sclut (48 KiB, 0 f64 clut!).
-  (def- select-sclut! ((samps f32-vec) (cents f64-vec) (ct (vec f64-vec)) (ns i64) (d i64) (dsub i64)
+  (def- select-sclut! ((samps f32-vec) (soa f64-vec) (ns i64) (d i64) (dsub i64)
                        (b i64) (nb i64) (pick i64) (cs f64) (mind !f64-vec) (mlut !f64-vec) (sclut !i64-vec)) -> i64-vec
     (let* ((po (fx* pick d))
-           ((l1 !f64-vec) (if (fx= (vec-len ct) 128)
-                            (fill-lut-all-zmm! samps po ct 0 6 mlut)
-                            (fill-lut-f32! samps po cents 6 dsub 256 0 0 mlut)))
+           ((l1 !f64-vec) (fill-lut-f32! samps po soa 6 dsub 256 mlut))
            (cs1 (if (fx= b 0)
                   (let ((mx (lut-max-fin l1 0 1536 0.0)))
                     (if (and (f64> mx 1.0e-100) (f64< mx 1.0e100)) (f64/ 2730.0 mx) 0.0))
@@ -936,7 +875,7 @@
       (if (fx>= (fx+ b 1) nb) s1
         (let* (((m1 !f64-vec) (ff-update-mind! samps po d 0 ns mind 0 -1.0))
                (np (f64->int (f64-vec-ref m1 ns))))
-          (select-sclut! samps cents ct ns d dsub (fx+ b 1) nb np cs1 m1 l1 s1)))))
+          (select-sclut! samps soa ns d dsub (fx+ b 1) nb np cs1 m1 l1 s1)))))
 
   ;; Sums 6 subspaces across 4 balls packed in 4x15-bit zero-carry SWAR word w (sum <= 6*5460 = 32760 < 32768).
   (defmacro swar6-sum (sc k0 k1 k2 k3 k4 k5 w)
@@ -1019,46 +958,39 @@
               (rv (cond ((and (f64> d2 0.0) (f64< d2 1.0e280)) (f64sqrt d2)) ((f64= d2 0.0) 0.0) (t (adc16-inf)))))
          (fill-ball-rads! (f32-vec-set rr r rv) cb mlut (fx+ r 1) hi mx-idx (if (f64> rv mx) rv mx))))))
 
-  ;; Copies cnt f32 values from src[soff..] into dst[0..cnt) as f64.
-  (def- f32-to-f64-span! ((src &f32-vec) (soff i64) (dst !f64-vec) (i i64) (cnt i64)) -> f64-vec
-    (if (fx>= i cnt) dst (f32-to-f64-span! src soff (f64-vec-set dst i (f32-vec-ref src (fx+ soff i))) (fx+ i 1) cnt)))
-
   ;; @opt-hot Computes f32 ball centers mus[0..nb*d), f32 per-row radii rr[0..n), and max radii rr[n..n+nb) (0 PWF fallbacks!).
-  (def- finish-balls! ((boff &i32-vec) (cb &u8-vec) (cents f64-vec) (ct (vec f64-vec)) (n i64) (d i64) (dsub i64)
+  (def- finish-balls! ((boff &i32-vec) (cb &u8-vec) (cents f64-vec) (soa f64-vec) (n i64) (d i64) (dsub i64)
                        (b i64) (nb i64) (mus !f32-vec) (rr !f32-vec) (mlut !f64-vec))
       -> (pair f32-vec f32-vec)
     (if (fx>= b nb) (cons mus rr)
       (let ((lo (i32-vec-ref boff b)) (hi (i32-vec-ref boff (fx+ b 1))))
         (if (fx>= lo hi)
-          (finish-balls! boff cb cents ct n d dsub (fx+ b 1) nb mus rr mlut)
+          (finish-balls! boff cb cents soa n d dsub (fx+ b 1) nb mus rr mlut)
           (let* ((cnt (fx- hi lo)) (ns (imin 32 cnt)) (mo (fx* b d))
                  (m0a (avg-ball-samps! cb cents lo cnt dsub ns 0 (f64/ 1.0 (f64 ns)) (f64-vec-make d 0.0)))
                  ((m1 !f32-vec) (copy-f64-to-f32! m0a mus mo 0 d))
-                 ((l1 !f64-vec) (if (fx= (vec-len ct) 128)
-                                  (fill-lut-all-zmm! m1 mo ct 0 16 mlut)
-                                  (fill-lut-f32! m1 mo cents 16 dsub 256 0 0 mlut)))
+                 ((l1 !f64-vec) (fill-lut-f32! m1 mo soa 16 dsub 256 mlut))
                  ((r1 !f32-vec) (fill-ball-rads! rr cb l1 lo hi (fx+ n b) 0.0)))
-            (finish-balls! boff cb cents ct n d dsub (fx+ b 1) nb m1 r1 l1))))))
+            (finish-balls! boff cb cents soa n d dsub (fx+ b 1) nb m1 r1 l1))))))
 
   ;; Builds a 16-ball (or 8-ball for small n) partitioned PqBucket directly from u8-vec codes (0 cw alloc, 48 KiB SWAR!).
   (def- build-pq-bucket ((idx PqIndex) (n i64) (dsub i64)) -> PqBucket
     (let* ((d (fxshl dsub 4)) (nb (if (fx>= n 2048) 16 8)) (ns (imin 128 n))
-           (codes (pqindex-codes idx)) (cents (pqindex-centroids idx))
-           (ct (if (fx= dsub 8) (pq-trans-cents! cents 0 (vec-make 128 (f64-vec-make 0 0.0))) (vec)))
+           (codes (pqindex-codes idx)) (cents (pqindex-centroids idx)) (soa (pqindex-soa idx))
            (samps (build-samps! codes cents n d dsub 0 ns (f32-vec-make (fx* ns d) 0.0)))
-           (sclut (select-sclut! samps cents ct ns d dsub 0 nb 0 0.0
+           (sclut (select-sclut! samps soa ns d dsub 0 nb 0 0.0
                     (f64-vec-make (fx+ ns 1) 1.0e308) (f64-vec-make 4096 0.0) (i64-vec-make 6144 0)))
            (ap (assign-all-balls! codes sclut nb 0 n (i32-vec-make n 0) (i32-vec-make nb 0)))
            (boff (prefix-list-off! (cdr ap) 0 nb 0 (i32-vec-make (fx+ nb 1) 0)))
            (sc (scatter-balls! codes (car ap) 0 n (copy-i32-prefix! boff 0 nb (i32-vec-make nb 0))
                  (i32-vec-make n 0) (u8-vec-make (fxshl n 4) 0)))
            (cb (cdr sc))
-           (fb (finish-balls! boff cb cents ct n d dsub 0 nb
+           (fb (finish-balls! boff cb cents soa n d dsub 0 nb
                  (f32-vec-make (fx* nb d) 0.0)
                  (f32-vec-make (fx+ n nb) 0.0) (f64-vec-make 4096 0.0)))
            (rr (cdr fb))
-           (rads (f32-to-f64-span! rr n (f64-vec-make nb 0.0) 0 nb)))
-      (make-pqbucket nb boff cb (car sc) (car fb) rads rr ct)))
+           (rads (f32-to-f64-span! rr n (f64-vec-make nb 0.0) 0 0 nb)))
+      (make-pqbucket nb boff cb (car sc) (car fb) rads rr)))
 
   ;; Conservative exact-f32 widening (sign=-1 -> down, +1 -> up) so rad-mask-56 hits 8-wide AVX2 vcmpltps 100% of the time.
   (def- f32-widen ((x f64) (sgn f64)) -> f64
@@ -1295,20 +1227,17 @@
       (cond
         ((fx= cur-b -2)
          (if (fx>= qi (pqbatchctx-nq ctx)) (reverse acc)
-           (let* ((ct (pqbucket-ct pb)) (d (pqbatchctx-d ctx)) (qo (fx* qi d))
-                  (nb (pqbucket-nb pb)) (queries (pqbatchctx-queries ctx))
-                  ((lut1 !f64-vec) (if (fx= (vec-len ct) 128)
-                                     (fill-lut-all-zmm! queries qo ct 0 16 lut)
-                                     (fill-lut-f32! queries qo (pqindex-centroids (pqbatchctx-idx ctx)) 16 (pqbatchctx-dsub ctx) 256 0 0 lut)))
+           (let* ((d (pqbatchctx-d ctx)) (qo (fx* qi d)) (nb (pqbucket-nb pb)) (queries (pqbatchctx-queries ctx))
+                  ((lut1 !f64-vec) (fill-lut-f32! queries qo (pqindex-soa (pqbatchctx-idx ctx)) 16 (pqbatchctx-dsub ctx) 256 lut))
                   ((s0 !f64-vec) (fill-lut-mins! lut1 (f64-beam-reset s (adc-beam) (pqbatchctx-cand ctx) 0) (fx+ dqo 32) 0 0.0 0.0 t))
                   ((s1 !f64-vec) (fill-query-balls! queries qo (pqbucket-mus pb) (pqbucket-rads pb) d 0 nb dqo s0)))
              (pq-c0-batch-loop s1 surv lut1 qlut -1 -1 0 ctx qi acc))))
         ((fx< cur-b 0)
          (let ((nb2 (pick-next-ball s dqo (pqbucket-nb pb) mask 0 -1 1.0e308)))
            (if (fx< nb2 0)
-             (let* (((s3 !f64-vec) (f64-beam-sort s (adc-beam) (pqbatchctx-cand ctx)))
-                    (hits (pq-batch-extract s3 (pqindex-raw-slab (pqbatchctx-idx ctx)) (pqbatchctx-queries ctx)
-                            qi (pqbatchctx-d ctx) (pqbatchctx-ki ctx) (pqbatchctx-cand ctx) (pqbatchctx-do-rerank ctx) 0 nil)))
+             (let* (((s3 !f64-vec) (finish-beam! s (pqindex-raw-slab (pqbatchctx-idx ctx)) (pqbatchctx-queries ctx)
+                                     qi (pqbatchctx-d ctx) (pqbatchctx-ki ctx) (pqbatchctx-do-rerank ctx)))
+                    (hits (h/ann-beam-hits s3 (adc-beam) (pqbatchctx-ki ctx))))
                (pq-c0-batch-loop s3 surv lut qlut -2 -1 0 ctx (fx+ qi 1) (cons hits acc)))
              (pq-c0-batch-loop s surv lut qlut nb2 -1 (fxor mask (fxshl 1 nb2)) ctx qi acc))))
         (t
@@ -1370,19 +1299,22 @@
   ;; Positive infinity: the admission bound while the beam is still filling.
   (def- adc16-inf () -> f64 (f64/ 1.0 0.0))
 
-  ;; Merges cnt chunk scores s[0..cnt) into beam b in canonical (dist asc, id asc) order (fast skip on d > w).
-  (def- merge-adc-chunk! ((s !f64-vec) (ids i32-vec) (start i64) (i i64) (cnt i64) (b i64) (w f64)) -> !f64-vec
-    (if (fx>= i cnt)
-      s
-      (let ((d (f64-vec-ref s i)))
-        (if (f64< w d)
-          (merge-adc-chunk! s ids start (fx+ i 1) cnt b w)
-          (let* ((id (if (fx> (i32-vec-len ids) 0) (i32-vec-ref ids (fx+ start i)) (fx+ start i)))
-                 ((s1 !f64-vec) (beam-push-tie! s b d id))
-                 (nw (if (f64< (f64-vec-ref s1 (fx+ b 3)) (f64-vec-ref s1 b))
-                       (adc16-inf)
-                       (f64-vec-ref s1 (fx+ b 4)))))
-            (merge-adc-chunk! s1 ids start (fx+ i 1) cnt b nw))))))
+  ;; Merges chunk scores s[0..cnt) into beam b in canonical (dist asc, id asc) order, skipping 56-lane blocks above w;
+  ;; m holds the unvisited candidate lanes of block bs.
+  (def- merge-adc-chunk! ((s !f64-vec) (ids i32-vec) (start i64) (bs i64) (m i64) (cnt i64) (b i64) (w f64)) -> !f64-vec
+    (cond
+      ((not (fx= m 0))
+       (let* ((i (fx+ bs (i64-ctz m))) (m1 (fxand m (fx- m 1))) (d (f64-vec-ref s i)))
+         (if (f64< w d)
+           (merge-adc-chunk! s ids start bs m1 cnt b w)
+           (let* ((id (if (fx> (i32-vec-len ids) 0) (i32-vec-ref ids (fx+ start i)) (fx+ start i)))
+                  ((s1 !f64-vec) (beam-push-tie! s b d id))
+                  (nw (if (f64< (f64-vec-ref s1 (fx+ b 3)) (f64-vec-ref s1 b)) (adc16-inf) (f64-vec-ref s1 (fx+ b 4)))))
+             (merge-adc-chunk! s1 ids start bs m1 cnt b nw)))))
+      ((fx>= (fx+ bs 56) cnt) s)
+      (t
+       (let* ((nb (fx+ bs 56)) (nm (le-mask s nb 0 (imin 56 (fx- cnt nb)) w 0)))
+         (merge-adc-chunk! s ids start nb nm cnt b w)))))
 
   ;; Scans PQ code rows [start..end) using native u8-vec-adc-rows in L1-sized chunks, merging into beam b.
   (def- scan-adc-range! ((s !f64-vec) (codes u8-vec) (m i64) (lut &f64-vec) (ids i32-vec)
@@ -1394,12 +1326,8 @@
              (w (if (f64< (f64-vec-ref s1 (fx+ b 3)) (f64-vec-ref s1 b))
                   (adc16-inf)
                   (f64-vec-ref s1 (fx+ b 4)))))
-        (scan-adc-range! (merge-adc-chunk! s1 ids start 0 cnt b w) codes m lut ids
+        (scan-adc-range! (merge-adc-chunk! s1 ids start -56 0 cnt b w) codes m lut ids
           (fx+ start cnt) end b))))
-
-  ;; Takes the first ki entries of a sorted hit vector.
-  (def- take-top-hits ((v (vec h/AnnHit)) (i i64) (ki i64) (acc (list h/AnnHit))) -> (vec h/AnnHit)
-    (if (fx>= i ki) (apply vec (reverse acc)) (take-top-hits v (fx+ i 1) ki (cons (vec-ref v i) acc))))
 
   ;; Searches PqIndex via ADC table scan and optional exact top-rerank-k f64 L2 rescoring (0 = pure ADC).
   (def pq-search ((idx PqIndex) (query f32-vec) (k int) (rerank-k int)) -> (res/Result (vec h/AnnHit) str)
@@ -1411,23 +1339,20 @@
          ((res/Err e) (res/Err e))
          ((res/Ok batch) (res/Ok (vec-ref batch 0)))))))
 
-  ;; Extracts top-k hits for query i from borrowed beam s (strictly self-tail, O(1) stack).
-  (def- pq-batch-extract ((s &f64-vec) (raw f32-vec) (queries f32-vec) (i i64) (d i64) (ki i64) (cand i64)
-                          (do-rerank bool) (j i64) (hacc (list h/AnnHit))) -> (vec h/AnnHit)
-    (let ((lim (if do-rerank cand ki)))
-      (if (fx>= j lim)
-        (let ((sorted (h/ann-sort-hits hacc)))
-          (if do-rerank (take-top-hits sorted 0 (imin ki (len sorted)) nil) sorted))
-        (let ((v (f64-vec-ref s (fx+ (adc-beam) (fx+ 4 (fx* 2 j))))))
-          (if (not (f64< v 1.0e299))
-            (let ((sorted (h/ann-sort-hits hacc)))
-              (if do-rerank (take-top-hits sorted 0 (imin ki (len sorted)) nil) sorted))
-            (let* ((id (f64->int (f64-vec-ref s (fx+ (adc-beam) (fx+ 5 (fx* 2 j))))))
-                   (dist (if do-rerank
-                           (h/ann-exact-l2-at queries (fx* i d) raw (fx* id d) 0 d 0.0)
-                           v)))
-              (pq-batch-extract s raw queries i d ki cand do-rerank (fx+ j 1)
-                (cons (h/make-annhit id dist) hacc))))))))
+  ;; Overwrites the keys of the first cnt beam results with exact f64 L2 distances to raw rows.
+  (def- rescore-raw! ((s !f64-vec) (raw f32-vec) (queries f32-vec) (qo i64) (d i64) (j i64) (cnt i64)) -> !f64-vec
+    (if (fx>= j cnt)
+      s
+      (let ((o (fx+ (adc-beam) (fx+ 4 (fxshl j 1)))))
+        (if (fx<= (fx+ j 4) cnt)
+          (rescore-raw! (h/ann-exact-l2x4! s o queries qo raw d d) raw queries qo d (fx+ j 4) cnt)
+          (let ((v (f32-l2-at queries qo raw (fx* d (f64->int (f64-vec-ref s (fx+ o 1)))) d)))
+            (rescore-raw! (f64-vec-set s o v) raw queries qo d (fx+ j 1) cnt))))))
+
+  ;; Finishes query i: optional exact rerank of every beam result, then the ki best in (dist asc, id asc) order.
+  (def- finish-beam! ((s !f64-vec) (raw f32-vec) (queries f32-vec) (i i64) (d i64) (ki i64) (do-rerank bool)) -> !f64-vec
+    (let ((cnt (if do-rerank (f64->int (f64-vec-ref s (fx+ (adc-beam) 3))) 0)))
+      (f64-beam-sort (rescore-raw! s raw queries (fx* i d) d 0 cnt) (adc-beam) ki)))
 
   ;; Runs a batch of PQ queries reusing one affine scratch s and one affine LUT (strictly self-tail, O(1) stack).
   (def- pq-batch-loop ((s !f64-vec) (lut !f64-vec) (idx PqIndex) (queries f32-vec)
@@ -1437,12 +1362,12 @@
       (reverse acc)
       (let* ((n (h/ann-fix (pqindex-n idx)))
              (m (h/ann-fix (pqindex-m idx)))
-             ((lut1 !f64-vec) (fill-lut-f32! queries (fx* i d) (pqindex-centroids idx) m
-                                (h/ann-fix (pqindex-dsub idx)) (h/ann-fix (pqindex-ksub idx)) 0 0 lut))
+             ((lut1 !f64-vec) (fill-lut-f32! queries (fx* i d) (pqindex-soa idx) m
+                                (h/ann-fix (pqindex-dsub idx)) (h/ann-fix (pqindex-ksub idx)) lut))
              ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0))
-             ((s1 !f64-vec) (f64-beam-sort (scan-adc-range! s0 (pqindex-codes idx) m lut1 ei 0 n (adc-beam))
-                              (adc-beam) cand))
-             (hits (pq-batch-extract s1 (pqindex-raw-slab idx) queries i d ki cand do-rerank 0 nil)))
+             ((s1 !f64-vec) (finish-beam! (scan-adc-range! s0 (pqindex-codes idx) m lut1 ei 0 n (adc-beam))
+                              (pqindex-raw-slab idx) queries i d ki do-rerank))
+             (hits (h/ann-beam-hits s1 (adc-beam) ki)))
         (pq-batch-loop s1 lut1 idx queries (fx+ i 1) nq d ki cand do-rerank ei (cons hits acc)))))
 
   ;; Builds nq empty hit vectors for empty-index batch queries.
@@ -1604,11 +1529,6 @@
                   (fx= (f32-vec-len (ivfpqindex-raw-slab idx)) (fx* n d))
                   (fx= (f64-vec-len (ivfpqindex-norms2 idx)) n))))))
 
-  ;; Assigns all n f32 vectors to their exact nearest coarse centroid via CentSlab (reuses ONE scratch s + qf).
-  (def- assign-coarse-all! ((data f32-vec) (cs CentSlab) (n i64) (d i64)
-                            (ei i32-vec) (eu u8-vec) (out !i32-vec)) -> i32-vec
-    (assign-f32-i32! data cs n d 0 (f64-vec-make 548 0.0) (f32-vec-make (centslab-stride cs) 0.0) ei eu out))
-
   ;; Computes exact f64 residuals r[i, j] = data[i, j] - coarse-cents[vec-list[i], j] for all n vectors.
   (def- compute-residuals! ((data f32-vec) (ccents f64-vec) (vlist i32-vec) (n i64) (d i64)
                             (i i64) (j i64) (out !f64-vec)) -> f64-vec
@@ -1619,35 +1539,6 @@
        (let* ((cid (i32-vec-ref vlist i))
               (v (f64- (f32-vec-ref data (fx+ (fx* i d) j)) (f64-vec-ref ccents (fx+ (fx* cid d) j)))))
          (compute-residuals! data ccents vlist n d i (fx+ j 1) (f64-vec-set out (fx+ (fx* i d) j) v))))))
-
-  ;; Trains all M orthogonal subspace codebooks over flat f64 residuals[0..n*dim).
-  (def- train-pq-f64-loop ((res-vecs f64-vec) (n i64) (dim i64) (m i64) (dsub i64) (ksub i64)
-                            (iters i64) (seed i64) (tn i64) (s i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= s m)
-      out
-      (let* ((pts (extract-train-f64! res-vecs n dim (fx* s dsub) dsub 0 tn 0 (f64-vec-make (fx* tn dsub) 0.0)))
-             (sseed (fxand (fxxor seed (fx* (fx+ s 1) 2246822519)) 1152921504606846975))
-             (subc (train-kmeans pts tn dsub ksub iters sseed))
-             ((out1 !f64-vec) (f64-copy-span! subc 0 out (fx* (fx* s ksub) dsub) 0 (fx* ksub dsub))))
-        (train-pq-f64-loop res-vecs n dim m dsub ksub iters seed tn (fx+ s 1) out1))))
-
-  ;; Encodes one subspace s across all n f64 residual vectors using exact-certified CentSlab (reuses ONE scratch s + qf).
-  (def- encode-sub-f64! ((res-vecs f64-vec) (cs CentSlab) (n i64) (dim i64) (m i64) (dsub i64)
-                         (s i64) (ei i32-vec) (eu u8-vec) (codes !u8-vec)) -> !u8-vec
-    (encode-sub-f64-loop! res-vecs cs n dim m dsub s 0 (f64-vec-make 548 0.0)
-      (f32-vec-make (centslab-stride cs) 0.0) ei eu codes))
-
-  ;; Encodes all M subspaces of f64 residuals into raw codes[0..n*m).
-  (def- encode-all-f64! ((res-vecs f64-vec) (cents f64-vec) (n i64) (dim i64) (m i64) (dsub i64)
-                         (ksub i64) (s i64) (codes !u8-vec)) -> u8-vec
-    (if (fx>= s m)
-      codes
-      (let* ((sub-off (fx* (fx* s ksub) dsub))
-             (subc (f64-copy-span! cents sub-off (f64-vec-make (fx* ksub dsub) 0.0) 0 0 (fx* ksub dsub)))
-             (cs (make-cent-slab subc ksub dsub))
-             ((codes1 !u8-vec) (encode-sub-f64! res-vecs cs n dim m dsub s
-                                 (i32-vec-make 0 0) (u8-vec-make 0 0) codes)))
-        (encode-all-f64! res-vecs cents n dim m dsub ksub (fx+ s 1) codes1))))
 
   ;; Exclusive prefix sum of coarse list counts into list-off[0..nlist+1).
   (def- prefix-list-off! ((cnts i32-vec) (i i64) (nlist i64) (acc i64) (off !i32-vec)) -> i32-vec
@@ -1713,26 +1604,27 @@
                      (res/Ok (make-ivfpqindex 0 d stride nl m dsub ks (f64-vec-make (fx* nl d) 0.0)
                                (f32-vec-make (fx* nl stride) 0.0) (f64-vec-make d 0.0) 1.0 (f64-vec-make clanes 0.0)
                                (i32-vec-make (fx+ nl 1) 0) (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make 0 0)
-                               (i32-vec-make 0 0) (f32-vec-make 0 0.0) (f64-vec-make 0 0.0) lim)))
+                               (i32-vec-make 0 0) (f32-vec-make 0 0.0) (f64-vec-make 0 0.0) lim (f64-vec-make clanes 0.0))))
                     (t
                      (let* ((norms2 (fill-raw-norms! data 0 n d (f64-vec-make n 0.0)))
                             (tn-c (imin n (imax (fx* nl 32) 4096)))
-                            (cpts (extract-train-sub! data n d 0 d 0 tn-c 0 (f64-vec-make (fx* tn-c d) 0.0)))
-                            (ccents (train-kmeans cpts tn-c d nl ci seed)) (ccs (make-cent-slab ccents nl d))
-                            (vlist (assign-coarse-all! data ccs n d (i32-vec-make 0 0) (u8-vec-make 0 0) (i32-vec-make n 0)))
+                            (e32 (f32-vec-make 0 0.0)) (e64 (f64-vec-make 0 0.0))
+                            (cpts (extract-train! data e64 n d 0 d 0 tn-c (f64-vec-make (fx* tn-c d) 0.0)))
+                            (ccents (train-kmeans cpts tn-c d nl ci seed)) (ccs (make-cent-slab ccents nl d t))
+                            (vlist (assign-rows data e64 d 0 ccs n))
                             (resv (compute-residuals! data ccents vlist n d 0 0 (f64-vec-make (fx* n d) 0.0)))
                             (tn-p (imin n (imax (fx* ks 16) 4096)))
                             (pqseed (fxand (fxxor seed 999999937) 1152921504606846975))
-                            (pcents (train-pq-f64-loop resv n d m dsub ks pi pqseed tn-p 0 (f64-vec-make clanes 0.0)))
-                            (rcodes (encode-all-f64! resv pcents n d m dsub ks 0 (u8-vec-make (fx* n m) 0)))
-                            (cnts (count-clusters! vlist 0 n (i32-vec-make nl 0)))
+                            (pcents (train-pq-loop e32 resv n d m dsub ks pi pqseed 2246822519 tn-p 0 (f64-vec-make clanes 0.0)))
+                            (rcodes (encode-all! e32 resv pcents n d m dsub ks 0 (u8-vec-make (fx* n m) 0)))
+                            (cnts (count-clusters! vlist 0 (i32-vec-make nl 0)))
                             (loff (prefix-list-off! cnts 0 nl 0 (i32-vec-make (fx+ nl 1) 0)))
                             (vpos (scatter-csr-ids! vlist 0 n (copy-i32-prefix! loff 0 nl (i32-vec-make nl 0)) (i32-vec-make n 0)))
                             (lids (fill-csr-ids! vpos 0 n (i32-vec-make n 0)))
                             (lcodes (fill-csr-codes! rcodes vpos 0 n m (u8-vec-make (fx* n m) 0))))
                        (res/Ok (make-ivfpqindex n d stride nl m dsub ks ccents (centslab-slab ccs)
                                  (centslab-center ccs) (centslab-scale ccs) pcents
-                                 loff lids lcodes vlist vpos data norms2 lim))))))))))))))
+                                 loff lids lcodes vlist vpos data norms2 lim (soa-of pcents m ks dsub)))))))))))))))
 
   ;; Returns total compact residual PQ code storage in bytes (n * M).
   (def ivfpq-code-bytes ((idx IvfPqIndex)) -> (res/Result int str)
@@ -1782,65 +1674,6 @@
       rq
       (fill-query-res! q qoff ccents lid d (fx+ j 1)
         (f64-vec-set rq j (f64- (f32-vec-ref q (fx+ qoff j)) (f64-vec-ref ccents (fx+ (fx* lid d) j)))))))
-
-  ;; Register-hoisted exact left-to-right f64 LUT filler for dsub == 4 (zero rq reloads, exact IEEE-754 parity).
-  (def- fill-lut-f64-d4! ((q0 f64) (q1 f64) (q2 f64) (q3 f64) (pcents &f64-vec)
-                          (co0 i64) (lb i64) (c i64) (ksub i64) (lut !f64-vec)) -> !f64-vec
-    (if (fx>= c ksub)
-      lut
-      (let* ((co (fx+ co0 (fxshl c 2)))
-             (d0 (f64- q0 (f64-vec-ref pcents co)))
-             (d1 (f64- q1 (f64-vec-ref pcents (fx+ co 1))))
-             (d2 (f64- q2 (f64-vec-ref pcents (fx+ co 2))))
-             (d3 (f64- q3 (f64-vec-ref pcents (fx+ co 3))))
-             (acc (f64+ (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64* d2 d2)) (f64* d3 d3))))
-        (fill-lut-f64-d4! q0 q1 q2 q3 pcents co0 lb (fx+ c 1) ksub (f64-vec-set lut (fx+ lb c) acc)))))
-
-  ;; Register-hoisted exact left-to-right f64 LUT filler for dsub == 8 (zero rq reloads, exact IEEE-754 parity).
-  (def- fill-lut-f64-d8! ((q0 f64) (q1 f64) (q2 f64) (q3 f64) (q4 f64) (q5 f64) (q6 f64) (q7 f64)
-                          (pcents &f64-vec) (co0 i64) (lb i64) (c i64) (ksub i64) (lut !f64-vec)) -> !f64-vec
-    (if (fx>= c ksub)
-      lut
-      (let* ((co (fx+ co0 (fxshl c 3)))
-             (d0 (f64- q0 (f64-vec-ref pcents co)))
-             (d1 (f64- q1 (f64-vec-ref pcents (fx+ co 1))))
-             (d2 (f64- q2 (f64-vec-ref pcents (fx+ co 2))))
-             (d3 (f64- q3 (f64-vec-ref pcents (fx+ co 3))))
-             (d4 (f64- q4 (f64-vec-ref pcents (fx+ co 4))))
-             (d5 (f64- q5 (f64-vec-ref pcents (fx+ co 5))))
-             (d6 (f64- q6 (f64-vec-ref pcents (fx+ co 6))))
-             (d7 (f64- q7 (f64-vec-ref pcents (fx+ co 7))))
-             (s4 (f64+ (f64+ (f64+ (f64* d0 d0) (f64* d1 d1)) (f64* d2 d2)) (f64* d3 d3)))
-             (acc (f64+ (f64+ (f64+ (f64+ s4 (f64* d4 d4)) (f64* d5 d5)) (f64* d6 d6)) (f64* d7 d7))))
-        (fill-lut-f64-d8! q0 q1 q2 q3 q4 q5 q6 q7 pcents co0 lb (fx+ c 1) ksub (f64-vec-set lut (fx+ lb c) acc)))))
-
-  ;; Populates M x 256 ADC LUT for f64 query residual rq against residual PQ codebooks.
-  (def- fill-lut-f64! ((rq &f64-vec) (pcents f64-vec) (m i64) (dsub i64) (ksub i64)
-                       (s i64) (c i64) (lut !f64-vec)) -> !f64-vec
-    (cond
-      ((fx>= s m) lut)
-      ((and (fx= dsub 4) (fx= c 0))
-       (let* ((rs (fxshl s 2))
-              (co0 (fxshl (fx* s ksub) 2))
-              ((lut1 !f64-vec) (fill-lut-f64-d4! (f64-vec-ref rq rs) (f64-vec-ref rq (fx+ rs 1))
-                                 (f64-vec-ref rq (fx+ rs 2)) (f64-vec-ref rq (fx+ rs 3))
-                                 pcents co0 (fxshl s 8) 0 ksub lut)))
-         (fill-lut-f64! rq pcents m dsub ksub (fx+ s 1) 0 lut1)))
-      ((and (fx= dsub 8) (fx= c 0))
-       (let* ((rs (fxshl s 3))
-              (co0 (fxshl (fx* s ksub) 3))
-              ((lut1 !f64-vec) (fill-lut-f64-d8! (f64-vec-ref rq rs) (f64-vec-ref rq (fx+ rs 1))
-                                 (f64-vec-ref rq (fx+ rs 2)) (f64-vec-ref rq (fx+ rs 3))
-                                 (f64-vec-ref rq (fx+ rs 4)) (f64-vec-ref rq (fx+ rs 5))
-                                 (f64-vec-ref rq (fx+ rs 6)) (f64-vec-ref rq (fx+ rs 7))
-                                 pcents co0 (fxshl s 8) 0 ksub lut)))
-         (fill-lut-f64! rq pcents m dsub ksub (fx+ s 1) 0 lut1)))
-      ((fx>= c ksub) (fill-lut-f64! rq pcents m dsub ksub (fx+ s 1) 0 lut))
-      (t
-       (let* ((rs (fx* s dsub))
-              (d2 (f64-l2-at rq rs (fx+ rs dsub) pcents (fx* (fx+ (fx* s ksub) c) dsub) 0.0)))
-         (fill-lut-f64! rq pcents m dsub ksub s (fx+ c 1)
-           (f64-vec-set lut (fx+ (fx* s 256) c) d2))))))
 
   ;; Scores all nl coarse centroids in exact f64 and collects sorted (lid . d2) hits.
   (def- score-coarse-f64 ((q f32-vec) (qoff i64) (ccents f64-vec) (d i64) (c i64) (nl i64)
@@ -1897,7 +1730,7 @@
   ;; Unified self-tail-recursive IVF-PQ batch loop (p < 0 starts query qi; p >= 0 probes list p; O(1) Wasm32 stack).
   (def- ivfpq-batch-run ((s !f64-vec) (rq !f64-vec) (lut !f64-vec) (idx IvfPqIndex) (queries f32-vec)
                          (qi i64) (nq i64) (d i64) (ki i64) (np i64) (cand i64) (do-rerank bool)
-                         (probes i32-vec) (p i64) (ei i32-vec) (eu u8-vec)
+                         (probes i32-vec) (p i64) (ei i32-vec) (eu u8-vec) (e32 f32-vec)
                          (acc (list (vec h/AnnHit)))) -> (list (vec h/AnnHit))
     (cond
       ((fx< p 0)
@@ -1905,24 +1738,24 @@
          (reverse acc)
          (let* ((pr (select-probes idx queries (fx* qi d) np ei eu))
                 ((s0 !f64-vec) (f64-beam-reset s (adc-beam) cand 0)))
-           (ivfpq-batch-run s0 rq lut idx queries qi nq d ki np cand do-rerank pr 0 ei eu acc))))
+           (ivfpq-batch-run s0 rq lut idx queries qi nq d ki np cand do-rerank pr 0 ei eu e32 acc))))
       ((fx>= p np)
-       (let* (((s2 !f64-vec) (f64-beam-sort s (adc-beam) cand))
-              (hits (pq-batch-extract s2 (ivfpqindex-raw-slab idx) queries qi d ki cand do-rerank 0 nil)))
-         (ivfpq-batch-run s2 rq lut idx queries (fx+ qi 1) nq d ki np cand do-rerank probes -1 ei eu (cons hits acc))))
+       (let* (((s2 !f64-vec) (finish-beam! s (ivfpqindex-raw-slab idx) queries qi d ki do-rerank))
+              (hits (h/ann-beam-hits s2 (adc-beam) ki)))
+         (ivfpq-batch-run s2 rq lut idx queries (fx+ qi 1) nq d ki np cand do-rerank probes -1 ei eu e32 (cons hits acc))))
       (t
        (let* ((lid (i32-vec-ref probes p))
               (lo (i32-vec-ref (ivfpqindex-list-off idx) lid))
               (hi (i32-vec-ref (ivfpqindex-list-off idx) (fx+ lid 1))))
          (if (fx>= lo hi)
-           (ivfpq-batch-run s rq lut idx queries qi nq d ki np cand do-rerank probes (fx+ p 1) ei eu acc)
+           (ivfpq-batch-run s rq lut idx queries qi nq d ki np cand do-rerank probes (fx+ p 1) ei eu e32 acc)
            (let* ((m (h/ann-fix (ivfpqindex-m idx)))
                   ((rq1 !f64-vec) (fill-query-res! queries (fx* qi d) (ivfpqindex-coarse-cents idx) lid d 0 rq))
-                  ((lut1 !f64-vec) (fill-lut-f64! rq1 (ivfpqindex-pq-cents idx) m
-                                     (h/ann-fix (ivfpqindex-dsub idx)) (h/ann-fix (ivfpqindex-ksub idx)) 0 0 lut))
+                  ((lut1 !f64-vec) (fill-lut! e32 rq1 0 (ivfpqindex-soa idx) m
+                                     (h/ann-fix (ivfpqindex-dsub idx)) (h/ann-fix (ivfpqindex-ksub idx)) nil 0 lut))
                   ((s1 !f64-vec) (scan-adc-range! s (ivfpqindex-list-codes idx) m lut1
                                    (ivfpqindex-list-ids idx) lo hi (adc-beam))))
-             (ivfpq-batch-run s1 rq1 lut1 idx queries qi nq d ki np cand do-rerank probes (fx+ p 1) ei eu acc)))))))
+             (ivfpq-batch-run s1 rq1 lut1 idx queries qi nq d ki np cand do-rerank probes (fx+ p 1) ei eu e32 acc)))))))
 
   ;; Searches IvfPqIndex by probing nprobe nearest coarse lists with residual PQ ADC and optional exact f64 rerank.
   (def ivfpq-search ((idx IvfPqIndex) (query f32-vec) (k int) (nprobe int) (rerank-k int))
@@ -1965,7 +1798,7 @@
                                 (let ((ei (i32-vec-make 0 0)))
                                   (ivfpq-batch-run (f64-vec-make slanes 0.0) (f64-vec-make d 0.0)
                                     (f64-vec-make (fx* m 256) 0.0) idx queries lo hi d ki np cand (fx> rk 0)
-                                    ei -1 ei (u8-vec-make 0 0) nil)))))))))))))))
+                                    ei -1 ei (u8-vec-make 0 0) (f32-vec-make 0 0.0) nil)))))))))))))))
 
   ;; Batch IVF-PQ search over flat queries[0..nq*dim).
   (def ivfpq-search-batch ((idx IvfPqIndex) (queries f32-vec) (k int) (nprobe int) (rerank-k int)) -> (res/Result (vec (vec h/AnnHit)) str)
