@@ -25,6 +25,9 @@
   ;; Lookup map from normalized flag names to option specification tuples.
   (type SpecMap (map str SpecEntry))
 
+  ;; Short flags are single ASCII bytes, so attached values need no string key.
+  (type ShortSpecMap (map i64 SpecEntry))
+
   ;; Map of parsed flag names to decoded option values.
   (type ValMap (map str OptVal))
 
@@ -217,14 +220,14 @@
            (t (values nil nil)))))))
 
   ;; Validates and indexes option specs in-place via unique maps, then either parses args or returns (ok by-long).
-  (def- index-specs-loop (specs (by-long (!map str SpecEntry)) (by-short (!map str SpecEntry))
+  (def- index-specs-loop (specs (by-long (!map str SpecEntry)) (by-short (!map i64 SpecEntry))
                           (vals (!map str OptVal)) (parse-p bool) (args (list str))) -> CliResult
     (cond
       ((null specs)
        (if parse-p
          (let (((v0 (!map str OptVal)) (if (has vals "help") vals (put vals "help" nil)))
                ((bl SpecMap) by-long)
-               ((bs SpecMap) by-short))
+               ((bs ShortSpecMap) by-short))
            (parse-args-loop args bl bs v0 (map) nil))
          (let (((bl SpecMap) by-long))
            (ok bl))))
@@ -253,7 +256,7 @@
                     (bind (serr sh) (normalize-short short-raw name)
                       (cond
                         ((not (null serr)) (err serr))
-                        ((and sh (has by-short sh)) (err (cat "duplicate short flag: " sh)))
+                        ((and sh (has by-short (byte sh 1))) (err (cat "duplicate short flag: " sh)))
                         (t
                          (bind (dok dv) (valid-default kind default)
                            (if (not dok)
@@ -261,7 +264,7 @@
                              (let ((entry (vec name kind sh dv)))
                                (index-specs-loop (cdr specs)
                                                  (put by-long name entry)
-                                                 (if sh (put by-short sh entry) by-short)
+                                                 (if sh (put by-short (byte sh 1) entry) by-short)
                                                  (if parse-p (put vals name dv) vals)
                                                  parse-p args)))))))))))))))))
 
@@ -316,9 +319,9 @@
         entry)))
 
   ;; Looks up a short option entry, synthesizing built-in "-h" only when neither "-h" nor "help" is user-defined.
-  (def- lookup-short ((sh str) (by-short SpecMap) (by-long SpecMap)) -> (? SpecEntry)
-    (let ((entry (get by-short sh)))
-      (if (and (null entry) (equal sh "-h") (not (has by-long "help")))
+  (def- lookup-short ((ch i64) (by-short ShortSpecMap) (by-long SpecMap)) -> (? SpecEntry)
+    (let ((entry (get by-short ch)))
+      (if (and (null entry) (fx= ch 104) (not (has by-long "help")))
         (vec "help" 'flag "-h" nil)
         entry)))
 
@@ -329,7 +332,7 @@
 
   ;; Tests whether tok is "--" or names a known option (declared or built-in --long[=v], --no-<flag>, or -x[...]),
   ;; so a value-taking option never swallows the next option as its separate-token value.
-  (def- option-token-p ((tok str) (by-long SpecMap) (by-short SpecMap)) -> bool
+  (def- option-token-p ((tok str) (by-long SpecMap) (by-short ShortSpecMap)) -> bool
     (let ((nt (len tok)))
       (cond
         ((or (fx< nt 2) (not (fx= (byte tok 0) 45))) nil)
@@ -341,11 +344,10 @@
              (or (not (null (lookup-long name by-long)))
                  (and (s/starts-with name "no-") (negatable-flag-p (sub name 3 (len name)) by-long))))))
         (t
-         (let ((sh (if (fx= nt 2) tok (sub tok 0 2))))
-           (not (null (lookup-short sh by-short by-long))))))))
+         (not (null (lookup-short (byte tok 1) by-short by-long)))))))
 
   ;; Decodes one dash-prefixed token without touching unique maps: returns (values err-msg name val multi-p next-args).
-  (def- decode-dash-tok ((tok str) (nt i64) (rest (list str)) (by-long SpecMap) (by-short SpecMap))
+  (def- decode-dash-tok ((tok str) (nt i64) (rest (list str)) (by-long SpecMap) (by-short ShortSpecMap))
     -> (values (? str) str OptVal bool (list str))
     (if (fx= (byte tok 1) 45)
       (let ((eq-i (bytes-find-byte tok 2 61)))
@@ -375,8 +377,9 @@
                (let ((k (at entry 1)))
                  (bind (de dv) (decode-opt-val name t k (car rest))
                    (values de name dv (eq k 'multi-str) (cdr rest)))))))))
-      (let* ((sh (if (fx= nt 2) tok (sub tok 0 2)))
-             (entry (lookup-short sh by-short by-long)))
+      (let* ((entry (lookup-short (byte tok 1) by-short by-long))
+             (short (if (null entry) nil (at entry 2)))
+             (sh (if (stringp short) short "")))
         (cond
           ((null entry) (values (cat "unknown option: " tok) "" nil nil rest))
           ((fx= nt 2)
@@ -397,7 +400,7 @@
                (values de (at entry 0) dv (eq k 'multi-str) rest))))))))
 
   ;; Self-tail-recursive argument scanner updating unique vals/multi-rev in-place (O(1) stack on native and Wasm32).
-  (def- parse-args-loop ((args (list str)) (by-long SpecMap) (by-short SpecMap)
+  (def- parse-args-loop ((args (list str)) (by-long SpecMap) (by-short ShortSpecMap)
                          (vals (!map str OptVal)) (multi-rev (!map str (list str))) (pos-rev (list str))) -> CliResult
     (if (null args)
       (finish-parse vals multi-rev pos-rev)
