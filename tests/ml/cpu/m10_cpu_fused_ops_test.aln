@@ -3,7 +3,8 @@
 ;;; against the decomposed lib/ml reference (ops.aln forward compositions, autograd
 ;;; value-and-vjp gradients, optim.aln clip + AdamW) evaluated by the pure evaluator:
 ;;; f32 within 1e-5 and f64 within 1e-10 (scaled by max(1, |ref|)), plus NaN/Inf/empty
-;;; edge cases, error paths, a standalone (non-batch) call, and zero leaked handles.
+;;; edge cases, error paths, a standalone (non-batch) call, and zero leaked handles. SDPA rows without a
+;;; finite max also run in Clang daemons that trap FP exceptions.
 ;;;
 ;;; Run from repo root (set ALIEN_ML_FUSED_ASAN=1 to run against the ASan+UBSan daemon, or
 ;;; ALIEN_ML_FUSED_RT=<path> to test a prebuilt daemon such as a -mno-avx512f scalar build):
@@ -13,15 +14,17 @@
 (import sh :as sh)
 (import ml.num :as num)
 (import ml.bin_codec :as bc)
+(import ml.cabi_harness :as ch)
 (import ml.math_pure :as mp)
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
 (import ml.autograd :as ag)
 (import ml.optim :as opt)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml_cpu_test_helpers :only (assert-true fabs))
 (import ml_cpu_num_pure_helpers :only (gen-loop))
-(import ml_cpu_pure_helpers :only (hr range-list))
+(import ml_cpu_pure_helpers :only (hr range-list trap-wrapper-with-include))
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure helpers
@@ -834,6 +837,65 @@
     (assert-close "sdpa [0,-90] V [0,1e38] fwd" y (list 0.0819401) 1.0e-6)
     (free-all! sess (list hq hk hv))))
 
+;; SDPA forward rows without a finite max: a quiet NaN key gives NaN, and scores that are all -Inf give +0.
+(def- test-sdpa-nonfinite-max! ((sess rt/RtSession) (tag str) (dt sym)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((hq (up! sess dt (list 1.0)))
+         (hn (up! sess dt (list (num/f64-nan) 0.5)))
+         (hi (up! sess dt (list (num/f64-ninf) (num/f64-ninf))))
+         (hv (up! sess dt (list 1.0 2.0)))
+         (fwd (lambda (hk) (cat "CPU_SDPA_FWD " (hr hq) " " (hr hk) " " (hr hv) " 1 1 2 1 0 1.0")))
+         (yn (run1! sess dt (funcall fwd hn)))
+         (yi (run1! sess dt (funcall fwd hi))))
+    (assert-close (cat tag " sdpa " (str dt) " NaN key") yn (list (num/f64-nan)) 0.0)
+    (assert-true (cat tag " sdpa " (str dt) " all -Inf scores give +0 bits") (equal (fhex (car yi)) (fhex 0.0)))
+    (free-all! sess (list hq hn hi hv))))
+
+;; Wraps the runtime so that its daemon traps FP exceptions.
+(def- trap-wrapper-src () -> str (trap-wrapper-with-include "#include \"alien_ml_rt.c\""))
+
+;; Builds a Clang daemon with leaf flags lf that traps FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO. -O1 is enough for Clang to turn a
+;; select on m == -Inf into a compare that raises FE_INVALID on NaN.
+(def- clang-trap-daemon! ((clang str) (isa (list str)) (lf (list str)) (dir str) (tag str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "rt_fptrap.c"))
+         (out (sh/path-join dir (cat "rt-fptrap-" tag)))
+         (_w (write-file src (trap-wrapper-src)))
+         (rc (sh/exec-cmd (append (append (list clang "-std=c11" "-O1") isa)
+                                  (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                                                "-I" (sh/abs-path "ext/ml") src)
+                                          (append lf (list "-o" out "-pthread" "-ldl" "-lm")))) "")))
+    (assert-true (cat "Clang trapping daemon (" tag ") builds: " (at rc 2)) (fx= (at rc 0) 0))
+    out))
+
+;; Masked rows raise no FP exception in a Clang daemon built with isa. sqrt(-1) then proves the traps are live.
+(def- test-masked-traps! ((clang str) (isa (list str)) (lf (list str)) (dir str) (tag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((ts (assert-ok (cat "start " tag " trapping daemon") (rt/rt-start (clang-trap-daemon! clang isa lf dir tag) "cpu"))))
+    (test-sdpa-nonfinite-max! ts (cat "trapping " tag) 'f32)
+    (test-sdpa-nonfinite-max! ts (cat "trapping " tag) 'f64)
+    (let* ((h (up! ts 'f32 (list -1.0)))
+           (ctl (xa-try (lambda () (rt/rt-ew-unary ts "sqrt" h))))
+           (st (xa-try (lambda () (rt/rt-stop ts)))))
+      (assert-true (cat "control: sqrt(-1) kills the " tag " trapping daemon")
+                   (not (and (eq (at ctl 0) 'ok) (pairp (at ctl 1)) (eq (car (at ctl 1)) 'ok))))
+      (assert-true (cat "control: the " tag " daemon ended with SIGFPE, got " (format-sexp (at st 1)))
+                   (and (eq (at st 0) 'ok) (pairp (at st 1)) (equal (cdr (at st 1)) 136)))
+      (print (cat "  [PASS] SDPA NaN-key and all -Inf rows raise no FP exception (Clang, " tag ")"))
+      t)))
+
+;; Runs the trap checks on a portable and a native Clang build, whose f32 rows take different code. The compiler is
+;; $CLANG or the clang on PATH.
+(def- test-clang-traps! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((ev (sh/getenv "CLANG"))
+         (clang (ch/resolve-exe-path (if (and (stringp ev) (fx> (len ev) 0)) ev "clang"))))
+    (if (null clang)
+      (progn (print "[SKIP] SDPA masked rows under Clang FP traps: clang not found") t)
+      (let* ((dir (sh/mktemp-dir "m10-fused-trap"))
+             (r (xa-try (lambda ()
+                          (let ((lf (rb/w2-leaf-flags "." dir)))
+                            (test-masked-traps! clang nil lf dir "portable")
+                            (test-masked-traps! clang (list "-march=native") lf dir "native"))))))
+        (sh/rm-rf dir)
+        (assert-true (cat "Clang FP trap checks: " (format-sexp r)) (eq (at r 0) 'ok))))))
+
 ;; A standalone (non-batch) V1 request runs the same verb and returns one handle.
 (def- test-standalone! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let* ((xs (list 1.0 2.0 -3.0 0.5))
@@ -976,6 +1038,8 @@
     (test-sdpa-p-agreement! sess -90.0 0.0819401)
     (test-sdpa-subnormal-fwd! sess)
     (test-sdpa-zero-p-overflow! sess)
+    (test-sdpa-nonfinite-max! sess "daemon" 'f32)
+    (test-sdpa-nonfinite-max! sess "daemon" 'f64)
     (test-review4-regressions! sess)
     (test-errors! sess)
     (test-standalone! sess)
@@ -983,6 +1047,7 @@
       (assert-true (cat "zero leaked handles (" (str h0) " -> " (str h1) ")") (fx= h0 h1))
       (print "  [PASS] active_handles unchanged (zero leaked handles)"))
     (assert-ok "rt-stop" (rt/rt-stop sess))
+    (test-clang-traps!)
     (test-cuda-reject! rt-bin)
     (print "M10_CPU_FUSED_OPS_ALL_TESTS_PASSED")
     0))

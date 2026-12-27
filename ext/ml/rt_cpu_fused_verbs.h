@@ -1883,6 +1883,15 @@ static inline __m512 rt_cfo_sdpa_score16_f32(const float *q, const float *K, int
 }
 #endif
 
+/* Output of a row whose max m is not finite: 0 when every score is -Inf (fully masked), else NaN.
+ * Clang turns m == -INFINITY, and the same test on its bits, into a compare that raises FE_INVALID
+ * on NaN, so the empty asm hides that the integer came from a float. */
+static inline float rt_cfo_masked_row_f32(float m) {
+    uint32_t u = rt_f32_bits(m);
+    __asm__("" : "+r"(u));
+    return u == 0xff800000u ? 0.0f : (float)NAN;
+}
+
 /* Fills p[0..jn) with the normalized probabilities exp(score - m) * (1/sum) and returns 1/sum,
  * or NaN when the row is nonfinite. Normalizing before touching V keeps sum_j p_j v_j finite
  * whenever the values are (e.g. two equal 3e38 values average to 3e38, not Inf). p must have
@@ -3058,7 +3067,7 @@ static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r
                     if (jn == 0) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
                     float *p = pb + t * pst, m = 0.0f;
                     double inv = rt_cfo_sdpa_probs_f32(a, (const float *)a->x + (r + t) * D, K, jn, p, &m);
-                    if (isnan(inv)) { rt_cfo_fill_f32(o, D, m == -INFINITY ? 0.0f : (float)NAN); continue; }
+                    if (isnan(inv)) { rt_cfo_fill_f32(o, D, rt_cfo_masked_row_f32(m)); continue; }
                     pr[nv] = p; jr[nv] = jn; orow[nv] = o; ++nv;
                 }
             }
@@ -3078,7 +3087,7 @@ static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r
             if (jn == 0) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
             float m = 0.0f;
             double inv = rt_cfo_sdpa_probs_f32(a, q, K, jn, p, &m);
-            if (isnan(inv)) { rt_cfo_fill_f32(o, D, m == -INFINITY ? 0.0f : (float)NAN); continue; }
+            if (isnan(inv)) { rt_cfo_fill_f32(o, D, rt_cfo_masked_row_f32(m)); continue; }
             rt_cfo_fill_f32(acc, D, 0.0f);
             for (int64_t j = 0; j < jn; ++j) rt_cfo_axpy_f32(acc, p[j], V + j * D, D);
             for (int64_t d = 0; d < D; ++d) {
@@ -3100,7 +3109,7 @@ static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r
             if (jn == 0) { rt_cfo_fill_f64(o, D, 0.0); continue; }
             double m = 0.0;
             double inv = rt_cfo_sdpa_probs_f64(a, q, K, jn, p, &m);
-            if (isnan(inv)) { rt_cfo_fill_f64(o, D, m == -INFINITY ? 0.0 : (double)NAN); continue; }
+            if (isnan(inv)) { rt_cfo_fill_f64(o, D, (double)rt_cfo_masked_row_f32((float)m)); continue; }
             rt_cfo_fill_f64(acc, D, 0.0);
             for (int64_t j = 0; j < jn; ++j) {
                 const double *v = V + j * D;
