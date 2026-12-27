@@ -57,12 +57,6 @@
         ((fx= (byte base (fx- nb 1)) 47) (cat base rel))
         (t (cat base "/" rel)))))
 
-  ;; Resolve a possibly relative path rel against base directory lexically without filesystem syscalls.
-  (def- resolve-rel ((base str) (rel str)) -> str
-    (if (and (fx> (len rel) 0) (fx= (byte rel 0) 47))
-      (ep/normalize-lexical rel)
-      (ep/normalize-lexical (path-join base rel))))
-
   ;; True iff s contains a NUL byte (bounded SIMD scan, zero byte-by-byte loop).
   (def- has-nul? ((s str)) -> bool
     (fx>= (bytes-find-byte-in s 0 (len s) 0) 0))
@@ -255,7 +249,8 @@
                (match (g/parse-gitdir-file txt)
                  ((res/Err m) (res/Err m))
                  ((res/Ok target)
-                  (let ((gd (resolve-rel norm target)))
+                  ;; Keep ".." for the kernel to resolve: norm may be a symlink, whose parent is not its textual parent.
+                  (let ((gd (path-join norm target)))
                     (if (valid-gitdir-p gd)
                       (res/Ok gd)
                       (res/Err "git: resolved gitdir is not a valid git directory"))))))))
@@ -278,7 +273,7 @@
               (let ((rel (trim-right-nl txt)))
                 (if (or (fx= (len rel) 0) (has-nul? rel))
                   (res/Err "git: invalid commondir file")
-                  (let ((cd (resolve-rel gitdir rel)))
+                  (let ((cd (path-join gitdir rel)))
                     (if (and (dir-exists-p cd) (dir-exists-p (path-join cd "objects")))
                       (res/Ok cd)
                       (res/Err "git: resolved commondir is not a valid git directory"))))))))))))
