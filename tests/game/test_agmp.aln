@@ -307,7 +307,7 @@
       (t 0))))
 
 ;; Entry point executing all AGMP parser, evaluator, compiler, and auditor tests.
-(def main () -> i64
+(def- run-agmp-tests () -> i64
   (let ((r1 (test-eval-and-compile)))
     (if (not (fx= r1 0)) r1
       (let ((r2 (test-audit-rejections)))
@@ -318,3 +318,15 @@
                 (if (not (fx= r4 0)) r4
                   (let ((r5 (test-r472-dos-hardening)))
                     (if (not (fx= r5 0)) r5 (test-agmp-o1-stack-ast-walks))))))))))))
+
+;; Equal decimal literals and quotients choose the same gameplay branch.
+(def- test-decimal-rounding () -> i64
+  (let ((zero (f64-vec-make 64 0.0)))
+    (match (geval/agmp-eval-source "(set-param 0 (if (= 1.14 (/ 114 100)) 7 9))" zero zero 1)
+      ((r/Err _) 701)
+      ((r/Ok agov) (if (f64= (bytes-f64-at agov 16) 7.0) 0 702)))))
+
+;; Runs the AGMP suite and its decimal literal regression.
+(def main () -> i64
+  (let ((rc (run-agmp-tests)))
+    (if (fx= rc 0) (test-decimal-rounding) rc)))
