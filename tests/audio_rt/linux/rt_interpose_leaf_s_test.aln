@@ -366,9 +366,12 @@
 
 ;; Build the unmodified interposer as a shared library in one mode, then replay the same probe
 ;; against each single-site fault in that mode.
+;; The flag keeps calls to exported functions in the PLT. Clang inlines them even under -fPIC, and
+;; the planted PLT recursion then can't happen, so no probe could catch it.
 (def- check-wrapper-mode ((cc str) (tdir str) (src str) (mode str) (leaf-args (list str))) -> i64 (!fs !fs-ro !exec)
   (let* ((bin (sh/path-join tdir "wrapper_probe"))
-         (base (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared"
+         (base (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC"
+                             "-fsemantic-interposition" "-shared"
                              "-D_FORTIFY_SOURCE=2" "-Wl,-z,defs" "-Wl,--wrap=dlsym" (cat "-I" (sh/dirname src)))
                        leaf-args))
          (so (build-preload base tdir mode src)))
