@@ -41,27 +41,19 @@
         (error (cat "nn: missing parameter key: " k))
         v)))
 
-  ;; Computes standard fan-in initialization scale 1 / sqrt(in-dim).
-  (def- fan-in-std ((in-dim i64)) -> f64
-    (minit/fan-in-std in-dim))
-
   ;; Validates all MiniGptCfg hyperparameters including even head_dim for NeoX RoPE.
   (def- validate-minigpt-cfg ((cfg MiniGptCfg)) -> bool
-    (let* ((v (minigptcfg-vocab-size cfg))
-           (d (minigptcfg-d-model cfg))
+    (let* ((d (minigptcfg-d-model cfg))
            (nh (minigptcfg-n-heads cfg))
-           (nl (minigptcfg-n-layers cfg))
-           (dff (minigptcfg-d-ff cfg))
-           (ms (minigptcfg-max-seq cfg))
            (rb (minigptcfg-rope-base cfg))
            (eps (minigptcfg-eps cfg)))
       (cond
-        ((fx<= v 0) (error "minigpt: vocab-size must be positive"))
+        ((fx<= (minigptcfg-vocab-size cfg) 0) (error "minigpt: vocab-size must be positive"))
         ((fx<= d 0) (error "minigpt: d-model must be positive"))
         ((fx<= nh 0) (error "minigpt: n-heads must be positive"))
-        ((fx< nl 0) (error "minigpt: n-layers must be non-negative"))
-        ((fx<= dff 0) (error "minigpt: d-ff must be positive"))
-        ((fx<= ms 0) (error "minigpt: max-seq must be positive"))
+        ((fx< (minigptcfg-n-layers cfg) 0) (error "minigpt: n-layers must be non-negative"))
+        ((fx<= (minigptcfg-d-ff cfg) 0) (error "minigpt: d-ff must be positive"))
+        ((fx<= (minigptcfg-max-seq cfg) 0) (error "minigpt: max-seq must be positive"))
         ((not (and (f64> rb 0.0) (f64= (f64- rb rb) 0.0)))
          (error "minigpt: rope-base must be finite and positive"))
         ((not (and (f64> eps 0.0) (f64= (f64- eps eps) 0.0)))
@@ -93,18 +85,33 @@
     (put (put (map) "w" (ten/tensor-ones (list d-model) 'f32))
          "b" (ten/tensor-zeros (list d-model) 'f32)))
 
+  ;; Initializes one (out-dim in-dim) weight per shape at its fan-in scale, splitting key by position from i.
+  (def- init-weights ((key (pair i64 i64)) (shapes (list (list i64))) (i i64)) -> (list ten/Tensor)
+    (if (null shapes)
+      nil
+      (cons (init-normal-tensor (ph/rng-split key i) (car shapes) (minit/fan-in-std (cadr (car shapes))))
+            (init-weights key (cdr shapes) (fx+ i 1)))))
+
+  ;; Shapes of the w_gate, w_up, and w_down SwiGLU weights.
+  (def- swiglu-shapes ((d-model i64) (d-ff i64)) -> (list (list i64))
+    (let ((up (list d-ff d-model))) (list up up (list d-model d-ff))))
+
+  ;; Shapes of the wq, wk, wv, and wo attention weights.
+  (def- mha-shapes ((d-model i64)) -> (list (list i64))
+    (let ((w (list d-model d-model))) (list w w w w)))
+
+  ;; Inserts tensors vs into params under keys prefix + ks[i].
+  (def- put-all ((params (map str ten/Tensor)) (prefix str) (ks (list str)) (vs (list ten/Tensor))) -> (map str ten/Tensor)
+    (if (null vs)
+      params
+      (put-all (map-put params (cat prefix (car ks)) (car vs)) prefix (cdr ks) (cdr vs))))
+
   ;; Initializes a SwiGLU MLP parameter map with "w_gate", "w_up", and "w_down".
   (def init-swiglu ((key (pair i64 i64)) (d-model i64) (d-ff i64)) -> (map str ten/Tensor)
     (cond
       ((fx<= d-model 0) (error "init-swiglu: d-model must be positive"))
       ((fx<= d-ff 0) (error "init-swiglu: d-ff must be positive"))
-      (t
-       (let* ((std-in (fan-in-std d-model))
-              (std-ff (fan-in-std d-ff))
-              (w-gate (init-normal-tensor (ph/rng-split key 0) (list d-ff d-model) std-in))
-              (w-up (init-normal-tensor (ph/rng-split key 1) (list d-ff d-model) std-in))
-              (w-down (init-normal-tensor (ph/rng-split key 2) (list d-model d-ff) std-ff)))
-         (put (put (put (map) "w_gate" w-gate) "w_up" w-up) "w_down" w-down)))))
+      (t (put-all (map) "" (list "w_gate" "w_up" "w_down") (init-weights key (swiglu-shapes d-model d-ff) 0)))))
 
   ;; Initializes a causal multi-head attention parameter map with "wq", "wk", "wv", "wo".
   (def init-causal-mha ((key (pair i64 i64)) (d-model i64) (n-heads i64)) -> (map str ten/Tensor)
@@ -117,49 +124,29 @@
        (error "init-causal-mha: d-model must be divisible by n-heads"))
       ((not (fx= (fxmod (fx/ d-model n-heads) 2) 0))
        (error "init-causal-mha: head_dim (d-model / n-heads) must be even for RoPE"))
-      (t
-       (let* ((std (fan-in-std d-model))
-              (wq (init-normal-tensor (ph/rng-split key 0) (list d-model d-model) std))
-              (wk (init-normal-tensor (ph/rng-split key 1) (list d-model d-model) std))
-              (wv (init-normal-tensor (ph/rng-split key 2) (list d-model d-model) std))
-              (wo (init-normal-tensor (ph/rng-split key 3) (list d-model d-model) std)))
-         (put (put (put (put (map) "wq" wq) "wk" wk) "wv" wv) "wo" wo)))))
+      (t (put-all (map) "" (list "wq" "wk" "wv" "wo") (init-weights key (mha-shapes d-model) 0)))))
 
-  ;; Inserts all canonical flat parameter keys for transformer block li into params.
-  (def- init-minigpt-blocks-loop ((cfg MiniGptCfg) (key (pair i64 i64))
-                                  (li i64) (n-layers i64)
+  ;; Inserts all canonical flat parameter keys for transformer blocks li .. n-layers - 1 into params.
+  (def- init-minigpt-blocks-loop ((cfg MiniGptCfg) (key (pair i64 i64)) (li i64)
                                   (params (map str ten/Tensor))) -> (map str ten/Tensor)
-    (if (fx>= li n-layers)
+    (if (fx>= li (minigptcfg-n-layers cfg))
       params
-      (let* ((d-model (minigptcfg-d-model cfg))
-             (n-heads (minigptcfg-n-heads cfg))
-             (d-ff (minigptcfg-d-ff cfg))
-             (p (cat "blocks." (str li)))
+      (let* ((d (minigptcfg-d-model cfg))
              (lkey (ph/rng-split key (fx+ 10 li)))
-             (mha (init-causal-mha (ph/rng-split lkey 0) d-model n-heads))
-             (mlp (init-swiglu (ph/rng-split lkey 1) d-model d-ff))
-             (p1 (put params (cat p ".norm1.w") (init-rmsnorm d-model)))
-             (p2 (put p1 (cat p ".attn.wq") (param-get mha "wq")))
-             (p3 (put p2 (cat p ".attn.wk") (param-get mha "wk")))
-             (p4 (put p3 (cat p ".attn.wv") (param-get mha "wv")))
-             (p5 (put p4 (cat p ".attn.wo") (param-get mha "wo")))
-             (p6 (put p5 (cat p ".norm2.w") (init-rmsnorm d-model)))
-             (p7 (put p6 (cat p ".mlp.w_gate") (param-get mlp "w_gate")))
-             (p8 (put p7 (cat p ".mlp.w_up") (param-get mlp "w_up")))
-             (p9 (put p8 (cat p ".mlp.w_down") (param-get mlp "w_down"))))
-        (init-minigpt-blocks-loop cfg key (fx+ li 1) n-layers p9))))
+             (norm (init-rmsnorm d))
+             (mlp (init-weights (ph/rng-split lkey 1) (swiglu-shapes d (minigptcfg-d-ff cfg)) 0))
+             (mha (init-weights (ph/rng-split lkey 0) (mha-shapes d) 0)))
+        (init-minigpt-blocks-loop cfg key (fx+ li 1)
+          (put-all params (cat "blocks." (str li)) (block-suffixes) (cons norm (append mha (cons norm mlp))))))))
 
   ;; Initializes a flat canonical string-keyed parameter map for Mini-GPT.
   (def init-minigpt ((cfg MiniGptCfg) (key (pair i64 i64))) -> (map str ten/Tensor)
     (let* ((_ (validate-minigpt-cfg cfg))
            (v (minigptcfg-vocab-size cfg))
-           (d (minigptcfg-d-model cfg))
-           (n-layers (minigptcfg-n-layers cfg))
-           (tok-emb (init-embedding (ph/rng-split key 0) v d))
-           (ln-f (init-rmsnorm d))
-           (lm-head (init-normal-tensor (ph/rng-split key 1) (list v d) (fan-in-std d)))
-           (base (put (put (put (map) "tok_emb" tok-emb) "ln_f.w" ln-f) "lm_head.w" lm-head)))
-      (init-minigpt-blocks-loop cfg key 0 n-layers base)))
+           (d (minigptcfg-d-model cfg)))
+      (init-minigpt-blocks-loop cfg key 0
+        (put (put (put (map) "tok_emb" (init-embedding (ph/rng-split key 0) v d)) "ln_f.w" (init-rmsnorm d))
+             "lm_head.w" (car (init-weights key (list (list v d)) 1))))))
 
   ;; Forward layer functions
 
@@ -191,12 +178,16 @@
   ;; Applies causal multi-head self-attention with NeoX RoPE on x of shape (B, S, D).
   (def causal-mha-fwd ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor) (wo ten/Tensor)
                        (n-heads i64) (rope-base f64) (x ten/Tensor)) -> ten/Tensor
-    (linear-fwd wo nil (causal-mha-merged wq wk wv n-heads rope-base x)))
+    (linear-fwd wo nil (at (causal-mha-merged wq wk wv n-heads rope-base x nil) 0)))
 
-  ;; Computes the merged (B, S, D) attention heads, optionally reusing (rope-cache . sdpa-cache) across stacked layers.
-  (def- causal-mha-merged-cached ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor)
-                                  (n-heads i64) (rope-base f64) (x ten/Tensor) (caches any))
-    -> (pair ten/Tensor any)
+  ;; Projects x of shape (B, S, D) with w and splits it into (B, H, S, Dh) heads.
+  (def- split-heads ((w ten/Tensor) (x ten/Tensor) (hsh (list i64))) -> ten/Tensor
+    (ten/t-transpose (ten/t-reshape (linear-fwd w nil x) hsh) 1 2))
+
+  ;; Computes #(merged (B, S, D) attention heads, rope cache, sdpa cache), optionally reusing the caches of such a
+  ;; result across stacked layers.
+  (def- causal-mha-merged ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor)
+                           (n-heads i64) (rope-base f64) (x ten/Tensor) (caches (? vec))) -> vec
     (let* ((xsh (ten/tensor-shape x)))
       (cond
         ((not (fx= (ten/tensor-rank x) 3))
@@ -205,100 +196,52 @@
          (error "causal-mha-fwd: n-heads must be positive"))
         ((not (and (f64> rope-base 0.0) (f64= (f64- rope-base rope-base) 0.0)))
          (error "causal-mha-fwd: rope-base must be finite and positive"))
+        ((not (fx= (fxmod (_cu/nth-i64 xsh 2) n-heads) 0))
+         (error "causal-mha-fwd: d-model must be divisible by n-heads"))
         (t
-         (let* ((b (_cu/nth-i64 xsh 0))
-                (s (_cu/nth-i64 xsh 1))
-                (d (_cu/nth-i64 xsh 2)))
-           (cond
-             ((not (fx= (fxmod d n-heads) 0))
-              (error "causal-mha-fwd: d-model must be divisible by n-heads"))
-             ((not (fx= (fxmod (fx/ d n-heads) 2) 0))
-              (error "causal-mha-fwd: head_dim (d-model / n-heads) must be even for RoPE"))
-             (t
-              (let* ((dh (fx/ d n-heads))
-                     (q-proj (linear-fwd wq nil x))
-                     (k-proj (linear-fwd wk nil x))
-                     (v-proj (linear-fwd wv nil x))
-                     (q (ten/t-transpose (ten/t-reshape q-proj (list b s n-heads dh)) 1 2))
-                     (k (ten/t-transpose (ten/t-reshape k-proj (list b s n-heads dh)) 1 2))
-                     (v (ten/t-transpose (ten/t-reshape v-proj (list b s n-heads dh)) 1 2))
-                     (rr (ops/t-rope-pair-offset-cached q k rope-base 0 (if (pairp caches) (car caches) nil)))
-                     (rot (car rr))
-                     (ar (ops/t-causal-sdpa-cached (car rot) (cdr rot) v (if (pairp caches) (cdr caches) nil)))
-                     (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose (car ar) 1 2))
-                                            (list b s d))))
-                (cons merged (cons (cdr rr) (cdr ar)))))))))))
+         (let ((dh (fx/ (_cu/nth-i64 xsh 2) n-heads)))
+           (if (not (fx= (fxmod dh 2) 0))
+             (error "causal-mha-fwd: head_dim (d-model / n-heads) must be even for RoPE")
+             (let* ((hsh (list (car xsh) (cadr xsh) n-heads dh))
+                    (rr (ops/t-rope-pair-offset-cached (split-heads wq x hsh) (split-heads wk x hsh) rope-base 0
+                                                       (if (null caches) nil (at caches 1))))
+                    (ar (ops/t-causal-sdpa-cached (car (car rr)) (cdr (car rr)) (split-heads wv x hsh)
+                                                  (if (null caches) nil (at caches 2)))))
+               (vec (ten/t-reshape (ten/t-contiguous (ten/t-transpose (car ar) 1 2)) xsh) (cdr rr) (cdr ar)))))))))
 
-  ;; Computes the merged (B, S, D) attention heads of causal-mha-fwd before the output projection.
-  (def- causal-mha-merged ((wq ten/Tensor) (wk ten/Tensor) (wv ten/Tensor)
-                           (n-heads i64) (rope-base f64) (x ten/Tensor)) -> ten/Tensor
-    (car (causal-mha-merged-cached wq wk wv n-heads rope-base x nil)))
+  ;; Parameter key suffixes of one Transformer block, in canonical block order.
+  (def- block-suffixes () -> (list str)
+    (list ".norm1.w" ".attn.wq" ".attn.wk" ".attn.wv" ".attn.wo" ".norm2.w" ".mlp.w_gate" ".mlp.w_up" ".mlp.w_down"))
 
-  ;; Compile-time key list for one Mini-GPT block (zero per-step string cat allocations for layers 0..7).
-  (def- minigpt-block-keys ((li i64)) -> (list str)
-    (case li
-      (0 '("blocks.0.norm1.w" "blocks.0.attn.wq" "blocks.0.attn.wk" "blocks.0.attn.wv" "blocks.0.attn.wo"
-           "blocks.0.norm2.w" "blocks.0.mlp.w_gate" "blocks.0.mlp.w_up" "blocks.0.mlp.w_down"))
-      (1 '("blocks.1.norm1.w" "blocks.1.attn.wq" "blocks.1.attn.wk" "blocks.1.attn.wv" "blocks.1.attn.wo"
-           "blocks.1.norm2.w" "blocks.1.mlp.w_gate" "blocks.1.mlp.w_up" "blocks.1.mlp.w_down"))
-      (2 '("blocks.2.norm1.w" "blocks.2.attn.wq" "blocks.2.attn.wk" "blocks.2.attn.wv" "blocks.2.attn.wo"
-           "blocks.2.norm2.w" "blocks.2.mlp.w_gate" "blocks.2.mlp.w_up" "blocks.2.mlp.w_down"))
-      (3 '("blocks.3.norm1.w" "blocks.3.attn.wq" "blocks.3.attn.wk" "blocks.3.attn.wv" "blocks.3.attn.wo"
-           "blocks.3.norm2.w" "blocks.3.mlp.w_gate" "blocks.3.mlp.w_up" "blocks.3.mlp.w_down"))
-      (4 '("blocks.4.norm1.w" "blocks.4.attn.wq" "blocks.4.attn.wk" "blocks.4.attn.wv" "blocks.4.attn.wo"
-           "blocks.4.norm2.w" "blocks.4.mlp.w_gate" "blocks.4.mlp.w_up" "blocks.4.mlp.w_down"))
-      (5 '("blocks.5.norm1.w" "blocks.5.attn.wq" "blocks.5.attn.wk" "blocks.5.attn.wv" "blocks.5.attn.wo"
-           "blocks.5.norm2.w" "blocks.5.mlp.w_gate" "blocks.5.mlp.w_up" "blocks.5.mlp.w_down"))
-      (6 '("blocks.6.norm1.w" "blocks.6.attn.wq" "blocks.6.attn.wk" "blocks.6.attn.wv" "blocks.6.attn.wo"
-           "blocks.6.norm2.w" "blocks.6.mlp.w_gate" "blocks.6.mlp.w_up" "blocks.6.mlp.w_down"))
-      (7 '("blocks.7.norm1.w" "blocks.7.attn.wq" "blocks.7.attn.wk" "blocks.7.attn.wv" "blocks.7.attn.wo"
-           "blocks.7.norm2.w" "blocks.7.mlp.w_gate" "blocks.7.mlp.w_up" "blocks.7.mlp.w_down"))
-      (else
-       (let ((p (cat "blocks." (str li))))
-         (list (cat p ".norm1.w") (cat p ".attn.wq") (cat p ".attn.wk") (cat p ".attn.wv") (cat p ".attn.wo")
-               (cat p ".norm2.w") (cat p ".mlp.w_gate") (cat p ".mlp.w_up") (cat p ".mlp.w_down"))))))
+  ;; Looks up the required parameters prefix + ks[i] in order.
+  (def- block-params ((params (map str ten/Tensor)) (prefix str) (ks (list str))) -> (list ten/Tensor)
+    (if (null ks) nil (cons (param-get params (cat prefix (car ks))) (block-params params prefix (cdr ks)))))
+
+  ;; Applies one pre-norm Transformer block to x, returning #(output, rope cache, sdpa cache).
+  (def- block-fwd ((params (map str ten/Tensor)) (prefix str) (n-heads i64) (rope-base f64) (eps f64)
+                   (x ten/Tensor) (caches (? vec))) -> vec
+    (let* ((ps (block-params params prefix (block-suffixes)))
+           (mr (causal-mha-merged (nth 1 ps) (nth 2 ps) (nth 3 ps) n-heads rope-base
+                                  (rmsnorm-fwd (car ps) eps x) caches))
+           ;; Residual adds use ops/t-proj: the same primitive graph plus one GEMM_EPI on CPU.
+           (x1 (ops/t-proj (at mr 0) (nth 4 ps) nil x t))
+           (h2 (rmsnorm-fwd (nth 5 ps) eps x1)))
+      (vec (ops/t-proj (swiglu-hidden (nth 6 ps) (nth 7 ps) h2) (nth 8 ps) nil x1 t) (at mr 1) (at mr 2))))
 
   ;; Applies one pre-norm Transformer block (RMSNorm + CausalMHA + RMSNorm + SwiGLU).
   (def transformer-block-fwd ((params (map str ten/Tensor)) (prefix str)
                               (n-heads i64) (rope-base f64) (eps f64)
                               (x ten/Tensor)) -> ten/Tensor
-    (let* ((norm1-w (param-get params (cat prefix ".norm1.w")))
-           (wq (param-get params (cat prefix ".attn.wq")))
-           (wk (param-get params (cat prefix ".attn.wk")))
-           (wv (param-get params (cat prefix ".attn.wv")))
-           (wo (param-get params (cat prefix ".attn.wo")))
-           (norm2-w (param-get params (cat prefix ".norm2.w")))
-           (w-gate (param-get params (cat prefix ".mlp.w_gate")))
-           (w-up (param-get params (cat prefix ".mlp.w_up")))
-           (w-down (param-get params (cat prefix ".mlp.w_down")))
-           (h1 (rmsnorm-fwd norm1-w eps x))
-           ;; Residual adds use ops/t-proj: the same primitive graph plus one GEMM_EPI on CPU.
-           (x1 (ops/t-proj (causal-mha-merged wq wk wv n-heads rope-base h1) wo nil x t))
-           (h2 (rmsnorm-fwd norm2-w eps x1)))
-      (ops/t-proj (swiglu-hidden w-gate w-up h2) w-down nil x1 t)))
+    (at (block-fwd params prefix n-heads rope-base eps x nil) 0))
 
-  ;; Applies transformer blocks li .. n-layers - 1 sequentially, sharing static keys and RoPE/SDPA caches across layers.
-  (def- minigpt-blocks-fwd-loop ((cfg MiniGptCfg) (params (map str ten/Tensor))
-                                 (li i64) (n-layers i64) (x ten/Tensor) (caches any)) -> ten/Tensor
-    (if (fx>= li n-layers)
+  ;; Applies transformer blocks li .. n-layers - 1 sequentially, sharing RoPE/SDPA caches across layers.
+  (def- minigpt-blocks-fwd-loop ((cfg MiniGptCfg) (params (map str ten/Tensor)) (li i64)
+                                 (x ten/Tensor) (caches (? vec))) -> ten/Tensor
+    (if (fx>= li (minigptcfg-n-layers cfg))
       x
-      (let* ((ks (minigpt-block-keys li))
-             (norm1-w (param-get params (car ks))) (ks (cdr ks))
-             (wq (param-get params (car ks))) (ks (cdr ks))
-             (wk (param-get params (car ks))) (ks (cdr ks))
-             (wv (param-get params (car ks))) (ks (cdr ks))
-             (wo (param-get params (car ks))) (ks (cdr ks))
-             (norm2-w (param-get params (car ks))) (ks (cdr ks))
-             (w-gate (param-get params (car ks))) (ks (cdr ks))
-             (w-up (param-get params (car ks))) (ks (cdr ks))
-             (w-down (param-get params (car ks)))
-             (eps (minigptcfg-eps cfg))
-             (h1 (rmsnorm-fwd norm1-w eps x))
-             (mr (causal-mha-merged-cached wq wk wv (minigptcfg-n-heads cfg) (minigptcfg-rope-base cfg) h1 caches))
-             (x1 (ops/t-proj (car mr) wo nil x t))
-             (h2 (rmsnorm-fwd norm2-w eps x1))
-             (nx (ops/t-proj (swiglu-hidden w-gate w-up h2) w-down nil x1 t)))
-        (minigpt-blocks-fwd-loop cfg params (fx+ li 1) n-layers nx (cdr mr)))))
+      (let ((r (block-fwd params (cat "blocks." (str li)) (minigptcfg-n-heads cfg) (minigptcfg-rope-base cfg)
+                          (minigptcfg-eps cfg) x caches)))
+        (minigpt-blocks-fwd-loop cfg params (fx+ li 1) (at r 0) r))))
 
   ;; Runs Mini-GPT forward pass on input-ids (B, S) returning logits (B, S, V).
   (def minigpt-forward ((cfg MiniGptCfg) (params (map str ten/Tensor))
@@ -314,7 +257,7 @@
                 (ln-f-w (param-get params "ln_f.w"))
                 (lm-head-w (param-get params "lm_head.w"))
                 (x0 (embedding-fwd tok-emb input-ids))
-                (x-out (minigpt-blocks-fwd-loop cfg params 0 (minigptcfg-n-layers cfg) x0 nil))
+                (x-out (minigpt-blocks-fwd-loop cfg params 0 x0 nil))
                 (h (rmsnorm-fwd ln-f-w (minigptcfg-eps cfg) x-out)))
            (linear-fwd lm-head-w nil h))))))
 
@@ -328,12 +271,7 @@
       ((not (equal (ten/tensor-shape input-ids) (ten/tensor-shape target-ids)))
        (error "minigpt-loss: target-ids shape must match input-ids shape (B, S)"))
       (t
-       (let* ((logits (minigpt-forward cfg params input-ids))
-              (lsh (ten/tensor-shape logits))
-              (b (_cu/nth-i64 lsh 0))
-              (s (_cu/nth-i64 lsh 1))
-              (v (_cu/nth-i64 lsh 2))
-              (bs (fx* b s))
-              (flat-logits (ten/t-reshape logits (list bs v)))
-              (flat-targets (ten/t-reshape target-ids (list bs))))
-         (ops/t-cross-entropy flat-logits flat-targets ignore-index))))))
+       (let ((logits (minigpt-forward cfg params input-ids))
+             (n (ten/tensor-numel target-ids)))
+         (ops/t-cross-entropy (ten/t-reshape logits (list n (_cu/nth-i64 (ten/tensor-shape logits) 2)))
+                              (ten/t-reshape target-ids (list n)) ignore-index))))))

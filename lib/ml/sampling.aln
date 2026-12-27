@@ -51,7 +51,7 @@
     (allow-mask u8-vec)
     (trans (pvec (list (pair i64 i64))))
     (min-dist i64-vec)
-    ;; Per-state static budgets, plus one trailing lane for vocabulary number-marker bits.
+    ;; Vocabulary number-marker bits, read from the lane after the last state.
     (max-cap i64-vec)
     (mask-cache (map (pair i64 i64) (list bool)))
     (state-keys (pvec i64))
@@ -92,31 +92,26 @@
 
   ;; Canonical 9-stage sampling pipeline
 
-  ;; Validate all numeric hyperparameters of SamplingConfig, failing closed on non-finite or out-of-range values.
-  (def sampling-validate-config ((cfg SamplingConfig)) -> (pair sym any)
+  ;; Return why a hyperparameter of cfg is non-finite or out of range, or nil when all are valid.
+  (def- config-error ((cfg SamplingConfig)) -> (? str)
     (let ((temp (samplingconfig-temperature cfg))
-          (top-k (samplingconfig-top-k cfg))
           (top-p (samplingconfig-top-p cfg))
           (min-p (samplingconfig-min-p cfg))
-          (rep (samplingconfig-rep-penalty cfg))
-          (freq (samplingconfig-freq-penalty cfg))
-          (pres (samplingconfig-pres-penalty cfg)))
+          (rep (samplingconfig-rep-penalty cfg)))
       (cond
-        ((or (not (num/f64-finite-p temp)) (f64< temp 0.0))
-         (cons 'err "sampling: temperature must be finite and >= 0.0"))
-        ((fx< top-k 0)
-         (cons 'err "sampling: top_k must be >= 0"))
-        ((or (not (num/f64-finite-p top-p)) (num/f64-le top-p 0.0) (f64> top-p 1.0))
-         (cons 'err "sampling: top_p must be finite and in (0.0, 1.0]"))
-        ((or (not (num/f64-finite-p min-p)) (f64< min-p 0.0) (f64> min-p 1.0))
-         (cons 'err "sampling: min_p must be finite and in [0.0, 1.0]"))
-        ((or (not (num/f64-finite-p rep)) (f64< rep 1.0))
-         (cons 'err "sampling: rep_penalty must be finite and >= 1.0"))
-        ((not (num/f64-finite-p freq))
-         (cons 'err "sampling: freq_penalty must be finite"))
-        ((not (num/f64-finite-p pres))
-         (cons 'err "sampling: pres_penalty must be finite"))
-        (t (cons 'ok t)))))
+        ((or (not (num/f64-finite-p temp)) (f64< temp 0.0)) "sampling: temperature must be finite and >= 0.0")
+        ((fx< (samplingconfig-top-k cfg) 0) "sampling: top_k must be >= 0")
+        ((or (not (f64> top-p 0.0)) (f64> top-p 1.0)) "sampling: top_p must be finite and in (0.0, 1.0]")
+        ((or (not (num/f64-finite-p min-p)) (f64< min-p 0.0) (f64> min-p 1.0)) "sampling: min_p must be finite and in [0.0, 1.0]")
+        ((or (not (num/f64-finite-p rep)) (f64< rep 1.0)) "sampling: rep_penalty must be finite and >= 1.0")
+        ((not (num/f64-finite-p (samplingconfig-freq-penalty cfg))) "sampling: freq_penalty must be finite")
+        ((not (num/f64-finite-p (samplingconfig-pres-penalty cfg))) "sampling: pres_penalty must be finite")
+        (t nil))))
+
+  ;; Validate all numeric hyperparameters of SamplingConfig, failing closed on non-finite or out-of-range values.
+  (def sampling-validate-config ((cfg SamplingConfig)) -> (pair sym any)
+    (let ((why (config-error cfg)))
+      (if (null why) (cons 'ok t) (cons 'err why))))
 
   ;; Applies repetition, frequency, and presence penalties to one finite unmasked logit.
   (def- apply-penalties ((x f64) (idx i64) (seen (? (map i64 i64))) (rep f64) (freq f64) (pres f64)) -> f64
@@ -183,16 +178,23 @@
                  (lid-f (f64-vec-ref heap (fx+ l2 1))))
             (topk-heap-drain nsz (topk-sift-down 0 nsz (f64->int lid-f) lid-f lv heap) nacc))))))
 
+  ;; Turn a finished size-sz heap into ('onehot . id) for k = 1, ('ranked . best-first pairs), or an empty-mask error.
+  (def- heap-result ((k i64) (sz i64) (heap !f64-vec)) -> (pair sym any)
+    (cond
+      ((fx= sz 0) (cons 'err "grammar mask empty"))
+      ((fx= k 1) (cons 'onehot (f64->int (f64-vec-ref heap 1))))
+      (t (cons 'ranked (topk-heap-drain sz heap nil)))))
+
   ;; Single-pass zero-alloc 4-param greedy argmax returning raw i64 (>=0 best-id, -1 empty, -2 NaN, -3 +Inf).
   (def- greedy-scan-fast ((xs (list f64)) (idx i64) (best-id i64) (best-v f64)) -> i64
     (if (null xs)
       best-id
       (let ((x (car xs)))
         (cond
-          ((f64> x best-v)
-           (if (f64= (f64- x x) 0.0) (greedy-scan-fast (cdr xs) (fx+ idx 1) idx x) -3))
-          ((f64= x x) (greedy-scan-fast (cdr xs) (fx+ idx 1) best-id best-v))
-          (t -2)))))
+          ((num/f64-le x best-v) (greedy-scan-fast (cdr xs) (fx+ idx 1) best-id best-v))
+          ((not (f64= x x)) -2)
+          ((f64= (f64- x x) 0.0) (greedy-scan-fast (cdr xs) (fx+ idx 1) idx x))
+          (t -3)))))
 
   ;; Conservative lower bound raw-lo such that any finite x < raw-lo satisfies x / temp <= root-v (temp in (1e-100, 1e100)).
   (def- fast-raw-lo ((root-v f64) (temp f64) (unit-t bool)) -> f64
@@ -204,17 +206,14 @@
          (if (f64< p -1.0e-290) (f64* p 1.00000000000001) (num/f64-ninf))))
       (t 0.0)))
 
-  ;; Lean unmasked unpenalized top-k heap scanner: 99.5% of finite logits skip f64/ and heap access via (neg-lim <= x < raw-lo). NaN and +Inf fail (f64< x raw-lo); -Inf fails (f64>= x neg-lim); all fall through to exact validation.
+  ;; Lean unmasked unpenalized top-k heap scanner: 99.5% of finite logits skip f64/ and heap access via (neg-lim < x < raw-lo). NaN and +Inf fail (f64< x raw-lo); -Inf fails (f64> x neg-lim); all fall through to exact validation.
   (def- stage123-heap-fast ((logits (list f64)) (idx i64) (temp f64) (unit-t bool) (k i64)
                             (sz i64) (root-v f64) (raw-lo f64) (neg-lim f64) (heap !f64-vec)) -> (pair sym any)
     (if (null logits)
-      (cond
-        ((fx= sz 0) (cons 'err "grammar mask empty"))
-        ((fx= k 1) (cons 'onehot (f64->int (f64-vec-ref heap 1))))
-        (t (cons 'ok (topk-heap-drain sz heap nil))))
+      (heap-result k sz heap)
       (let ((x (car logits)))
         (cond
-          ((and (f64< x raw-lo) (num/f64-ge x neg-lim))
+          ((and (f64< x raw-lo) (f64> x neg-lim))
            (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k sz root-v raw-lo neg-lim heap))
           ((not (f64= (f64- x x) 0.0))
            (cond
@@ -225,16 +224,14 @@
            (let ((sv (if unit-t x (f64/ x temp))))
              (cond
                ((and (not unit-t) (not (f64= (f64- sv sv) 0.0))) (cons 'overflow nil))
-               ((fx< sz k)
-                (let* (((h1 !f64-vec) (topk-sift-up sz idx (f64 idx) sv heap))
-                       (nsz (fx+ sz 1))
-                       (nrv (f64-vec-ref h1 0))
-                       (nlo (if (fx>= nsz k) (fast-raw-lo nrv temp unit-t) (num/f64-ninf))))
-                  (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k nsz nrv nlo neg-lim h1)))
-               ((f64> sv root-v)
-                (let* (((h1 !f64-vec) (topk-sift-down 0 k idx (f64 idx) sv heap))
+               ((or (fx< sz k) (f64> sv root-v))
+                (let* (((h1 !f64-vec) (if (fx< sz k)
+                                        (topk-sift-up sz idx (f64 idx) sv heap)
+                                        (topk-sift-down 0 k idx (f64 idx) sv heap)))
+                       (nsz (if (fx< sz k) (fx+ sz 1) k))
                        (nrv (f64-vec-ref h1 0)))
-                  (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k k nrv (fast-raw-lo nrv temp unit-t) neg-lim h1)))
+                  (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k nsz nrv
+                                      (if (fx= nsz k) (fast-raw-lo nrv temp unit-t) (num/f64-ninf)) neg-lim h1)))
                (t (stage123-heap-fast (cdr logits) (fx+ idx 1) temp unit-t k k root-v raw-lo neg-lim heap)))))))))
 
   ;; Unified single-pass stages 1-5: collects all candidates (k=0), tracks greedy argmax (k=1), or maintains a size-k min-heap (k>=2).
@@ -247,52 +244,35 @@
        (cond
          ((not (null mask)) (cons 'err "sampling: valid-mask length exceeds logits length"))
          ((fx= k 0) (if (null acc) (cons 'err "grammar mask empty") (cons 'collect (reverse acc))))
-         ((fx= sz 0) (cons 'err "grammar mask empty"))
-         ((fx= k 1) (cons 'onehot (f64->int (f64-vec-ref heap 1))))
-         (t (cons 'ok (topk-heap-drain sz heap nil)))))
+         (t (heap-result k sz heap))))
       (t
-       (let ((x (car logits)))
+       (let* ((x (car logits))
+              (fin (num/f64-finite-p x))
+              (masked-out (if (null mask) nil (not (car mask))))
+              (next-mask (if (null mask) nil (cdr mask))))
          (cond
-           ((num/f64-nan-p x) (cons 'err "ERR NON_FINITE: NaN in logits"))
-           ((f64= x (num/f64-inf)) (cons 'err "ERR NON_FINITE: +Inf in logits"))
-           (t
-            (let* ((masked-out (if (null mask) nil (not (car mask))))
-                   (next-mask (if (null mask) nil (cdr mask))))
-              (if (or masked-out (f64= x (num/f64-ninf)))
-                (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k sz heap acc)
-                (let ((x2 (apply-penalties x idx seen rep freq pres)))
-                  (cond
-                    ((or (num/f64-nan-p x2) (f64= x2 (num/f64-inf)))
-                     (cons 'err "ERR NON_FINITE: penalty produced non-finite logit"))
-                    ((f64= x2 (num/f64-ninf))
-                     (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k sz heap acc))
-                    ((fx= k 0)
-                     (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp 0 0 heap (cons (cons idx x2) acc)))
-                    (t
-                     (let ((sv (if (f64= temp 1.0) x2 (f64/ x2 temp))))
-                       (cond
-                         ((not (num/f64-finite-p sv)) (cons 'overflow nil))
-                         ((and (fx>= sz k) (f64< sv (f64-vec-ref heap 0)))
-                          (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k k heap acc))
-                         ((fx< sz k)
-                          (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k (fx+ sz 1)
-                                         (topk-sift-up sz idx (f64 idx) sv heap) acc))
-                         ((heap-worse-p (f64->int (f64-vec-ref heap 1)) (f64-vec-ref heap 0) idx sv)
-                          (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k k
-                                         (topk-sift-down 0 k idx (f64 idx) sv heap) acc))
-                         (t
-                          (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k k heap acc)))))))))))))))
-
-  ;; Find the lowest token_id achieving the maximum score among non-empty (id . val) candidates.
-  (def- best-candidate-loop ((xs (list (pair i64 f64))) (best-id i64) (best-v f64)) -> i64
-    (if (null xs)
-      best-id
-      (let* ((p (car xs))
-             (id (car p))
-             (v (cdr p)))
-        (if (or (f64> v best-v) (and (f64= v best-v) (fx< id best-id)))
-          (best-candidate-loop (cdr xs) id v)
-          (best-candidate-loop (cdr xs) best-id best-v)))))
+           ((and fin (not masked-out))
+            (let* ((x2 (apply-penalties x idx seen rep freq pres))
+                   (sv (if (f64= temp 1.0) x2 (f64/ x2 temp))))
+              (cond
+                ((num/f64-finite-p sv)
+                 (cond
+                   ((fx< sz k)
+                    (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k (fx+ sz 1)
+                                   (topk-sift-up sz idx (f64 idx) sv heap) acc))
+                   ((fx= k 0)
+                    (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp 0 0 heap (cons (cons idx x2) acc)))
+                   (t
+                    ;; IDs ascend, so a later candidate displaces the heap root only with a strictly larger value.
+                    (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k k
+                                   (if (f64> sv (f64-vec-ref heap 0)) (topk-sift-down 0 k idx (f64 idx) sv heap) heap) acc))))
+                ((num/f64-finite-p x2) (cons 'overflow nil))
+                ((f64< x2 0.0)
+                 (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k sz heap acc))
+                (t (cons 'err "ERR NON_FINITE: penalty produced non-finite logit")))))
+           ((or fin (f64< x 0.0))
+            (stage123-scan (cdr logits) next-mask (fx+ idx 1) seen rep freq pres temp k sz heap acc))
+           (t (cons 'err (if (f64= x x) "ERR NON_FINITE: +Inf in logits" "ERR NON_FINITE: NaN in logits"))))))))
 
   ;; Build a one-hot probability list of length n with 1.0 at target-id and 0.0 elsewhere.
   (def- build-onehot-loop ((i i64) (target-id i64) (acc (list f64))) -> (list f64)
@@ -301,32 +281,16 @@
       (build-onehot-loop (fx- i 1) target-id
                          (cons (if (fx= i target-id) 1.0 0.0) acc))))
 
-  ;; Return the maximum f64 value in a non-empty list of (id . val) candidates.
-  (def- max-cand-val ((xs (list (pair i64 f64))) (cur f64)) -> f64
-    (if (null xs)
-      cur
-      (let ((v (cdr (car xs))))
-        (max-cand-val (cdr xs) (if (f64> v cur) v cur)))))
-
-  ;; Scale candidate logits by 1/temperature, returning nil if any scaled entry overflows to +/-inf.
-  (def- scale-by-temp-try ((xs (list (pair i64 f64))) (temp f64)
-                           (acc (list (pair i64 f64)))) -> (? (list (pair i64 f64)))
-    (if (null xs)
-      (reverse acc)
-      (let* ((p (car xs))
-             (sv (f64/ (cdr p) temp)))
-        (if (not (num/f64-finite-p sv))
-          nil
-          (scale-by-temp-try (cdr xs) temp (cons (cons (car p) sv) acc))))))
-
-  ;; Scale max-shifted logits (x - m) / temperature as overflow-safe fallback for extreme tiny temperatures.
-  (def- scale-shifted-temp ((xs (list (pair i64 f64))) (m f64) (temp f64)
-                            (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  ;; Map every candidate value v to (v - m) / temp, returning nil when strict and a quotient overflows.
+  (def- scale-cands-loop ((xs (list (pair i64 f64))) (m f64) (temp f64) (strict bool)
+                          (acc (list (pair i64 f64)))) -> (? (list (pair i64 f64)))
     (if (null xs)
       (reverse acc)
       (let* ((p (car xs))
              (sv (f64/ (f64- (cdr p) m) temp)))
-        (scale-shifted-temp (cdr xs) m temp (cons (cons (car p) sv) acc)))))
+        (if (and (not (num/f64-finite-p sv)) strict)
+          nil
+          (scale-cands-loop (cdr xs) m temp strict (cons (cons (car p) sv) acc))))))
 
   ;; Order candidates by higher value first, breaking ties deterministically by lowest token_id.
   (def- cand-better-p ((a (pair i64 f64)) (b (pair i64 f64))) -> bool
@@ -362,33 +326,44 @@
            (merge-cands-loop (cdr xs) ys next (cons (car xs) acc))
            (merge-cands-loop xs (cdr ys) next (cons (car ys) acc)))))))
 
+  ;; Merge two ascending token-ID sorted candidate lists.
+  (def- merge-by-id ((xs (list (pair i64 f64))) (ys (list (pair i64 f64)))
+                     (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (cond
+      ((null xs) (prepend-reversed acc ys))
+      ((null ys) (prepend-reversed acc xs))
+      ((fx< (car (car xs)) (car (car ys))) (merge-by-id (cdr xs) ys (cons (car xs) acc)))
+      (t (merge-by-id xs (cdr ys) (cons (car ys) acc)))))
+
   ;; Seed bottom-up merge sort with adjacent ordered pairs, avoiding a singleton-run pass.
-  (def- make-runs-loop ((xs (list (pair i64 f64)))
+  (def- make-runs-loop ((xs (list (pair i64 f64))) (by-id bool)
                         (acc (list (list (pair i64 f64))))) -> (list (list (pair i64 f64)))
     (cond
       ((null xs) acc)
       ((null (cdr xs)) (cons xs acc))
       (t
        (let ((a (car xs)) (b (car (cdr xs))))
-         (make-runs-loop (cdr (cdr xs))
-                         (cons (if (cand-better-p a b) (list a b) (list b a)) acc))))))
+         (make-runs-loop (cdr (cdr xs)) by-id
+                         (cons (if (if by-id (fx< (car a) (car b)) (cand-better-p a b)) (list a b) (list b a)) acc))))))
 
-  ;; Pairwise-merge sorted runs, retaining only the prefix relevant to top-k.
-  (def- merge-runs-pass ((runs (list (list (pair i64 f64)))) (k i64)
+  ;; Pairwise-merge sorted runs in ascending token-ID order (by-id), or best first retaining only a top-k prefix.
+  (def- merge-runs-pass ((runs (list (list (pair i64 f64)))) (by-id bool) (k i64)
                          (acc (list (list (pair i64 f64))))) -> (list (list (pair i64 f64)))
     (cond
       ((null runs) acc)
       ((null (cdr runs)) (cons (car runs) acc))
       (t
-       (let ((m (merge-cands-loop (car runs) (car (cdr runs)) k nil)))
-         (merge-runs-pass (cdr (cdr runs)) k (cons m acc))))))
+       (let ((m (if by-id
+                  (merge-by-id (car runs) (car (cdr runs)) nil)
+                  (merge-cands-loop (car runs) (car (cdr runs)) k nil))))
+         (merge-runs-pass (cdr (cdr runs)) by-id k (cons m acc))))))
 
   ;; Repeatedly merge runs until a single sorted top-k prefix remains.
-  (def- merge-runs-all ((runs (list (list (pair i64 f64)))) (k i64)) -> (list (pair i64 f64))
+  (def- merge-runs-all ((runs (list (list (pair i64 f64)))) (by-id bool) (k i64)) -> (list (pair i64 f64))
     (cond
       ((null runs) nil)
       ((null (cdr runs)) (car runs))
-      (t (merge-runs-all (merge-runs-pass runs k nil) k))))
+      (t (merge-runs-all (merge-runs-pass runs by-id k nil) by-id k))))
 
   ;; Scatter and normalize surviving probabilities by token ID without HAMT allocation or probing.
   ;; @opt-hot
@@ -405,45 +380,26 @@
       acc
       (dense-probs-to-list v (fx- i 1) (cons (at v i) acc))))
 
-  ;; Compute unnormalized exp(logit - max_logit) weights and their sum.
-  (def- softmax-weights-loop ((xs (list (pair i64 f64))) (m f64)
-                              (sum-w f64) (acc (list (pair i64 f64))))
-    -> (pair f64 (list (pair i64 f64)))
+  ;; Compute unnormalized exp(logit - max_logit) weights of a non-empty list, returning ((0 . sum) . weights). Returning an empty
+  ;; acc as is (never reached) keeps ret-sroa from cloning the loop.
+  (def- softmax-weights ((xs (list (pair i64 f64))) (m f64) (sum-w f64) (acc (list (pair i64 f64))))
+    -> (list (pair i64 f64))
     (if (null xs)
-      (cons sum-w (reverse acc))
+      (if (null acc) acc (cons (cons 0 sum-w) (reverse acc)))
       (let* ((p (car xs))
              (w (mp/exp (f64- (cdr p) m))))
-        (softmax-weights-loop (cdr xs) m (f64+ sum-w w) (cons (cons (car p) w) acc)))))
+        (softmax-weights (cdr xs) m (f64+ sum-w w) (cons (cons (car p) w) acc)))))
 
-  ;; Divide every candidate weight by total sum to produce normalized probabilities.
-  (def- normalize-cands-loop ((xs (list (pair i64 f64))) (z f64)
-                              (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (null xs)
+  ;; Normalize descending weights by z, keeping probabilities >= thresh up to and including the one whose cumulative mass
+  ;; reaches top-p. The top candidate always survives.
+  (def- filter-nucleus-loop ((xs (list (pair i64 f64))) (z f64) (thresh f64) (top-p f64)
+                             (cum f64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (or (null xs) (num/f64-ge cum top-p))
       (reverse acc)
-      (let ((p (car xs)))
-        (normalize-cands-loop (cdr xs) z (cons (cons (car p) (f64/ (cdr p) z)) acc)))))
-
-  ;; Apply min_p filter keeping candidate 0 plus all candidates with prob >= min_p * p0.
-  (def- filter-min-p-loop ((xs (list (pair i64 f64))) (thresh f64)
-                           (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (null xs)
-      (reverse acc)
-      (let ((p (car xs)))
-        (if (num/f64-ge (cdr p) thresh)
-          (filter-min-p-loop (cdr xs) thresh (cons p acc))
-          (filter-min-p-loop (cdr xs) thresh acc)))))
-
-  ;; Apply top_p nucleus filter in descending probability order, always retaining top-1 and the crossing token.
-  (def- filter-top-p-loop ((xs (list (pair i64 f64))) (top-p f64)
-                           (cum f64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (null xs)
-      (reverse acc)
-      (let* ((p (car xs))
-             (ncum (f64+ cum (cdr p)))
-             (nacc (cons p acc)))
-        (if (num/f64-ge ncum top-p)
-          (reverse nacc)
-          (filter-top-p-loop (cdr xs) top-p ncum nacc)))))
+      (let* ((p (f64/ (cdr (car xs)) z)))
+        (if (num/f64-ge p thresh)
+          (filter-nucleus-loop (cdr xs) z thresh top-p (f64+ cum p) (cons (cons (car (car xs)) p) acc))
+          (filter-nucleus-loop (cdr xs) z thresh top-p cum acc)))))
 
   ;; Sum the probability values of a candidate list.
   (def- sum-cands-loop ((xs (list (pair i64 f64))) (acc f64)) -> f64
@@ -451,69 +407,15 @@
       acc
       (sum-cands-loop (cdr xs) (f64+ acc (cdr (car xs))))))
 
-  ;; Filter ranked candidates through softmax, min_p, and top_p, returning (z . surviving-pairs).
-  (def- ranked-after-topp ((after-k (list (pair i64 f64))) (cfg SamplingConfig)) -> (pair f64 (list (pair i64 f64)))
-    (let* ((m (cdr (car after-k)))
-           (sm-pair (softmax-weights-loop after-k m 0.0 nil))
-           (probs0 (normalize-cands-loop (cdr sm-pair) (car sm-pair) nil))
-           (min-p (samplingconfig-min-p cfg))
-           (after-minp (if (f64> min-p 0.0)
-                         (let* ((hd (car probs0))
-                                (thresh (f64* min-p (cdr hd))))
-                           (cons hd (filter-min-p-loop (cdr probs0) thresh nil)))
-                         probs0))
-           (top-p (samplingconfig-top-p cfg))
-           (after-topp (if (f64< top-p 1.0)
-                         (let ((hd (car after-minp)))
-                           (if (num/f64-ge (cdr hd) top-p)
-                             (list hd)
-                             (filter-top-p-loop (cdr after-minp) top-p (cdr hd) (list hd))))
-                         after-minp))
-           (z (sum-cands-loop after-topp 0.0)))
-      (cons z after-topp)))
+  ;; Filter ranked candidates through softmax, min_p, and top_p, returning the surviving pairs.
+  (def- ranked-after-topp ((after-k (list (pair i64 f64))) (cfg SamplingConfig)) -> (list (pair i64 f64))
+    (let* ((ws (softmax-weights after-k (cdr (car after-k)) 0.0 nil))
+           (z (cdr (car ws)))
+           (top-p (samplingconfig-top-p cfg)))
+      (filter-nucleus-loop (cdr ws) z (f64* (samplingconfig-min-p cfg) (f64/ (cdr (car (cdr ws))) z))
+                           (if (f64< top-p 1.0) top-p 2.0) 0.0 nil)))
 
-  ;; Convert ranked candidates into a dense filtered f64-vec distribution without changing summation order.
-  (def- ranked-probs-vec ((after-k (list (pair i64 f64))) (cfg SamplingConfig) (vocab-size i64)) -> f64-vec
-    (let* ((zp (ranked-after-topp after-k cfg))
-           ((out !f64-vec) (f64-vec-make vocab-size 0.0)))
-      (scatter-probs (cdr zp) (car zp) out)))
-
-  ;; Merge two ascending token-ID sorted candidate lists.
-  (def- merge-by-id ((xs (list (pair i64 f64))) (ys (list (pair i64 f64)))
-                     (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (cond
-      ((null xs) (prepend-reversed acc ys))
-      ((null ys) (prepend-reversed acc xs))
-      ((fx< (car (car xs)) (car (car ys))) (merge-by-id (cdr xs) ys (cons (car xs) acc)))
-      (t (merge-by-id xs (cdr ys) (cons (car ys) acc)))))
-
-  ;; Seed bottom-up merge sort by ascending token ID.
-  (def- make-id-runs ((xs (list (pair i64 f64))) (acc (list (list (pair i64 f64)))))
-    -> (list (list (pair i64 f64)))
-    (cond
-      ((null xs) acc)
-      ((null (cdr xs)) (cons xs acc))
-      (t
-       (let ((a (car xs)) (b (car (cdr xs))))
-         (make-id-runs (cdr (cdr xs))
-                       (cons (if (fx< (car a) (car b)) (list a b) (list b a)) acc))))))
-
-  ;; Pairwise-merge ascending-ID runs.
-  (def- merge-id-pass ((runs (list (list (pair i64 f64)))) (acc (list (list (pair i64 f64)))))
-    -> (list (list (pair i64 f64)))
-    (cond
-      ((null runs) acc)
-      ((null (cdr runs)) (cons (car runs) acc))
-      (t (merge-id-pass (cdr (cdr runs)) (cons (merge-by-id (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Sort surviving (id . weight) candidates by ascending token ID in O(m log m) without vocab-sized allocation.
-  (def- sort-cands-by-id ((runs (list (list (pair i64 f64))))) -> (list (pair i64 f64))
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (sort-cands-by-id (merge-id-pass runs nil)))))
-
-  ;; Draw from ascending-ID surviving (id . weight) pairs divided by z, bit-exact with dense sample-from-probs-f64v.
+  ;; Draw from ascending-ID surviving (id . weight) pairs divided by z, bit-exact with the dense walk of sample-from-probs.
   (def- sample-from-sparse-ids ((xs (list (pair i64 f64))) (z f64) (u f64) (cum f64) (last-pos i64)) -> (pair sym any)
     (if (null xs)
       (if (fx>= last-pos 0) (cons 'ok last-pos) (cons 'err "sampling: probability vector has zero total mass"))
@@ -523,17 +425,18 @@
             (if (f64> ncum u) (cons 'ok id) (sample-from-sparse-ids (cdr xs) z u ncum id)))
           (sample-from-sparse-ids (cdr xs) z u cum last-pos)))))
 
-  ;; Convert ranked candidates into a dense, filtered probability list without changing summation order.
-  (def- ranked-probs ((after-k (list (pair i64 f64))) (cfg SamplingConfig) (vocab-size i64)) -> (list f64)
-    (dense-probs-to-list (ranked-probs-vec after-k cfg vocab-size) (fx- vocab-size 1) nil))
+  ;; Keep the best k candidates (0 means all) in rank order.
+  (def- rank-cands ((cands (list (pair i64 f64))) (k i64)) -> (list (pair i64 f64))
+    (merge-runs-all (make-runs-loop cands nil nil) nil (if (fx= k 0) -1 k)))
 
-  ;; Scale before non-greedy ranking, preserving ties introduced by floating-point rounding.
+  ;; Scale before non-greedy ranking, preserving ties introduced by floating-point rounding. Extreme tiny temperatures
+  ;; fall back to overflow-safe scaling of max-shifted logits.
   (def- scale-cands ((cands (list (pair i64 f64))) (temp f64)) -> (list (pair i64 f64))
     (if (f64= temp 1.0)
       cands
-      (let ((scaled (scale-by-temp-try cands temp nil)))
+      (let ((scaled (scale-cands-loop cands 0.0 temp t nil)))
         (if (null scaled)
-          (scale-shifted-temp cands (max-cand-val (cdr cands) (cdr (car cands))) temp nil)
+          (scale-cands-loop cands (cdr (car (rank-cands cands 1))) temp nil nil)
           scaled))))
 
   ;; Shared 9-stage core with input validation, returning ('onehot . best-id), ('ranked . after-k), or ('err . msg). Fast-paths unmasked, unpenalized greedy (temp == 0.0) and top-k heap scan without dense vocab allocation.
@@ -545,8 +448,8 @@
       ((and (not (null valid-mask)) (not (fx= (len valid-mask) vocab-size)))
        (cons 'err "sampling: valid-mask length mismatch"))
       (t
-       (let ((vc (sampling-validate-config cfg)))
-         (if (not (eq (car vc) 'ok)) vc
+       (let ((why (config-error cfg)))
+         (if (not (null why)) (cons 'err why)
            (let* ((rep (samplingconfig-rep-penalty cfg))
                   (freq (samplingconfig-freq-penalty cfg))
                   (pres (samplingconfig-pres-penalty cfg))
@@ -562,8 +465,7 @@
                    ((fx= gid -3) (cons 'err "ERR NON_FINITE: +Inf in logits"))
                    (t (cons 'err "grammar mask empty"))))
                (let* ((k (samplingconfig-top-k cfg))
-                      (use-heap (or (f64= temp 0.0) (and (fx>= k 1) (fx<= k 512)
-                                                         (or (fx> k 1) (f64= temp 1.0)))))
+                      (use-heap (or (f64= temp 0.0) (and (fx>= k 1) (fx<= k 512))))
                       (hk (if (f64= temp 0.0) 1 k))
                       (ht (if (f64= temp 0.0) 1.0 temp))
                       (hr (cond
@@ -576,19 +478,15 @@
                              (stage123-scan logits valid-mask 0 history rep freq pres ht hk 0
                                             (f64-vec-make (fxshl hk 1) 0.0) nil)))))
                  (cond
-                   ((or (eq (car hr) 'onehot) (eq (car hr) 'err)) hr)
-                   ((eq (car hr) 'ok) (cons 'ranked (cdr hr)))
+                   ((not (eq (car hr) 'overflow)) hr)
                    (t
                     (let ((s123 (stage123-scan logits valid-mask 0 history rep freq pres 1.0 0 0 (f64-vec-make 0 0.0) nil)))
                       (if (not (eq (car s123) 'collect))
                         s123
-                        (let ((scaled (scale-cands (cdr s123) temp)))
-                          (if (or (fx= k 1) (null (cdr scaled)))
-                            (let ((first (car scaled)))
-                              (cons 'onehot (best-candidate-loop (cdr scaled) (car first) (cdr first))))
-                            (let ((after-k (merge-runs-all (make-runs-loop scaled nil)
-                                                           (if (fx= k 0) -1 k))))
-                              (cons 'ranked after-k))))))))))))))))
+                        (let ((top (rank-cands (scale-cands (cdr s123) temp) k)))
+                          (if (or (fx= k 1) (null (cdr top)))
+                            (cons 'onehot (car (car top)))
+                            (cons 'ranked top)))))))))))))))
 
   ;; Execute the canonical 9-stage pipeline and return ('ok . probs) of length vocab_size, or ('err . msg).
   (def sample-probs ((logits (list f64)) (cfg SamplingConfig)
@@ -598,7 +496,9 @@
       (cond
         ((eq (car core) 'onehot) (cons 'ok (build-onehot-loop (fx- vocab-size 1) (cdr core) nil)))
         ((eq (car core) 'ranked)
-         (cons 'ok (dense-probs-to-list (ranked-probs-vec (cdr core) cfg vocab-size) (fx- vocab-size 1) nil)))
+         (let* ((ps (ranked-after-topp (cdr core) cfg))
+                ((out !f64-vec) (f64-vec-make vocab-size 0.0)))
+           (cons 'ok (dense-probs-to-list (scatter-probs ps (sum-cands-loop ps 0.0) out) (fx- vocab-size 1) nil))))
         (t core))))
 
   ;; Compare against a non-NaN incumbent so later NaNs cannot displace it; ties keep the earlier ID.
@@ -651,18 +551,6 @@
        (cons 'err "sampling: uniform variate u must be in [0.0, 1.0)"))
       (t (sample-from-probs-loop probs 0 u 0.0 -1 -1))))
 
-  ;; Walks a validated normalized f64-vec distribution directly (zero list conversion) to sample by u.
-  (def- sample-from-probs-f64v ((v f64-vec) (idx i64) (n i64) (u f64) (cum f64) (last-pos i64)) -> (pair sym any)
-    (if (fx>= idx n)
-      (if (fx>= last-pos 0) (cons 'ok last-pos) (cons 'err "sampling: probability vector has zero total mass"))
-      (let ((p (f64-vec-ref v idx)))
-        (if (f64> p 0.0)
-          (let ((ncum (f64+ cum p)))
-            (if (f64> ncum u)
-              (cons 'ok idx)
-              (sample-from-probs-f64v v (fx+ idx 1) n u ncum idx)))
-          (sample-from-probs-f64v v (fx+ idx 1) n u cum last-pos)))))
-
   ;; Run the full 9-stage pipeline and draw a deterministic token ID using Philox(seed, stream-id, step). Draws directly from ascending-ID surviving candidates (zero vocab-size allocation or full-vocab scan).
   (def sample-token ((logits (list f64)) (cfg SamplingConfig)
                      (seen (map i64 i64)) (valid-mask (? (list bool)))
@@ -672,9 +560,8 @@
       (cond
         ((eq (car core) 'onehot) (cons 'ok (cdr core)))
         ((eq (car core) 'ranked)
-         (let* ((zp (ranked-after-topp (cdr core) cfg))
-                (sorted (sort-cands-by-id (make-id-runs (cdr zp) nil))))
-           (sample-from-sparse-ids sorted (car zp)
+         (let ((ps (ranked-after-topp (cdr core) cfg)))
+           (sample-from-sparse-ids (merge-runs-all (make-runs-loop ps t nil) t -1) (sum-cands-loop ps 0.0)
                                    (philox-uniform-draw (samplingconfig-seed cfg) stream-id step) 0.0 -1)))
         (t core))))
 
@@ -715,7 +602,7 @@
                          cache (pvec-empty) 0 0 0 0 nil nil))))))))
 
   ;; Bounded-depth RFC 8259 JSON object PDA + token-level reverse BFS
-  ;; Packed PDA state key (40 bits): mode 6b | depth 4b | stack 12b | fields 8b | active byte length 10b.
+  ;; Packed PDA state key (40 bits): mode 6b | depth 4b | stack 12b (LSB=0 obj, LSB=1 arr) | fields 8b | active byte length 10b.
   ;; Modes 0..31 preserve the structural layout below; 32..63 are split Unicode escape phases.
   ;;   0=START, 1=OBJ_FIRST, 2=OBJ_NEXT, 3=KEY_STR, 4=KEY_ESC, 5=COLON,
   ;;   6=VAL, 7=ARR_FIRST, 8=VAL_STR, 9=VAL_ESC,
@@ -725,28 +612,34 @@
   ;;   20=NUM_NEG, 21=NUM_ZERO, 22=NUM_INT, 23=NUM_DOT, 24=NUM_FRAC,
   ;;   25=NUM_EXP, 26=NUM_ESIGN, 27=NUM_EDIG, 29=AFTER_VAL, 30=ACCEPT, 31=DONE.
 
-  ;; Pack the 5 JSON PDA state coordinates into a single non-negative fixnum key.
-  (def- pda-pack ((mode i64) (depth i64) (stk i64) (fields i64) (sub i64)) -> i64
-    (fxor mode
-          (fxor (fxshl depth 6)
-                (fxor (fxshl stk 10)
-                      (fxor (fxshl fields 22)
-                            (fxshl sub 30))))))
-
   ;; Extract the mode code from a packed PDA state key.
   (def- pda-mode ((k i64)) -> i64 (fxand k 63))
 
   ;; Extract container nesting depth (0..15) from a packed PDA state key.
   (def- pda-depth ((k i64)) -> i64 (fxand (fxshr k 6) 15))
 
-  ;; Extract container stack bitmask (LSB=0 obj, LSB=1 arr) from a packed PDA state key.
-  (def- pda-stk ((k i64)) -> i64 (fxand (fxshr k 10) 4095))
-
   ;; Extract total field/element count from a packed PDA state key.
   (def- pda-fields ((k i64)) -> i64 (fxand (fxshr k 22) 255))
 
-  ;; Extract active string or number byte length from a packed PDA state key.
-  (def- pda-sub ((k i64)) -> i64 (fxand (fxshr k 30) 1023))
+  ;; Enter mode m from state key k with the same containers and field count and an empty lexeme.
+  (defmacro pda-to (k m)
+    `(fxor (fxand ,k 1073741760) ,m))
+
+  ;; Enter mode m from state key k with one more byte in the active lexeme.
+  (defmacro pda-more (k m)
+    `(fx+ (fxor (fxand ,k -64) ,m) 1073741824))
+
+  ;; Count one more object field or array element in state key k.
+  (defmacro pda-count (k)
+    `(fx+ ,k 4194304))
+
+  ;; Pack the bounds max-depth 4b | max-fields 8b | max-str 10b | max-num 10b into one fixnum.
+  (def- pda-limits ((md i64) (mf i64) (ms i64) (mn i64)) -> i64
+    (fxor (fxor md (fxshl mf 4)) (fxor (fxshl ms 12) (fxshl mn 22))))
+
+  ;; Return t iff another field or element fits the max-fields bound of lim.
+  (defmacro pda-room-p (k lim)
+    `(fx< (pda-fields ,k) (fxand (fxshr ,lim 4) 255)))
 
   ;; Return t iff byte b is a valid single-character JSON escape after backslash.
   (def- esc-char-p ((b i64)) -> bool
@@ -761,200 +654,126 @@
       ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
       (t -1)))
 
-  ;; Advance an escaped Unicode scalar, retaining only digit-count and surrogate class in the PDA.
+  ;; Advance an escaped Unicode scalar, retaining only digit-count and surrogate class in the PDA. Phases 1..4 read a
+  ;; plain code unit, 5..12 a surrogate pair, and 15 completes the scalar.
   (def- unicode-phase ((phase i64) (b i64) (sub i64) (max-str i64)) -> i64
     (let ((h (hex-nibble b)))
-      (case phase
-        (0 (cond ((fx= h 13) 1) ((fx>= h 0) 2) (t -1)))
-        (1 (cond ((fx< h 0) -1) ((fx< h 8) 3)
-                 ((and (fx< h 12) (fx<= (fx+ sub 9) max-str)) 5) (t -1)))
-        (2 (if (fx>= h 0) 3 -1))
-        (3 (if (fx>= h 0) 4 -1))
-        (4 (if (fx>= h 0) 15 -1))
-        (5 (if (fx>= h 0) 6 -1))
-        (6 (if (fx>= h 0) 7 -1))
-        (7 (if (fx= b 92) 8 -1))
-        (8 (if (fx= b 117) 9 -1))
-        (9 (if (fx= h 13) 10 -1))
-        (10 (if (fx>= h 12) 11 -1))
-        (11 (if (fx>= h 0) 12 -1))
-        (12 (if (fx>= h 0) 15 -1))
-        (else -1))))
+      (cond
+        ((fx= phase 7) (if (fx= b 92) 8 -1))
+        ((fx= phase 8) (if (fx= b 117) 9 -1))
+        ((fx< h 0) -1)
+        ((fx= phase 0) (if (fx= h 13) 1 2))
+        ((fx= phase 1) (cond ((fx< h 8) 3) ((and (fx< h 12) (fx<= (fx+ sub 9) max-str)) 5) (t -1)))
+        ((fx= phase 9) (if (fx= h 13) 10 -1))
+        ((fx= phase 10) (if (fx>= h 12) 11 -1))
+        ((or (fx= phase 4) (fx= phase 12)) 15)
+        (t (fx+ phase 1)))))
 
-  ;; Complete either a short escape or the u marker preceding a four-digit code unit.
-  (def- step-escaped ((b i64) (normal i64) (unicode-base i64) (depth i64) (stk i64)
-                      (fields i64) (sub i64) (max-str i64)) -> i64
-    (cond
-      ((esc-char-p b) (pda-pack normal depth stk fields (fx+ sub 1)))
-      ((and (fx= b 117) (fx<= (fx+ sub 5) max-str))
-       (pda-pack unicode-base depth stk fields (fx+ sub 1)))
-      (t -1)))
+  ;; Pop one container level on '}' or ']', transitioning to ACCEPT (30) at depth 0 or AFTER_VAL (29).
+  (def- pda-close ((k i64)) -> i64
+    (let ((d (fxand k 960)))
+      (if (fx= d 64)
+        30
+        (fxor (fxor 29 (fx- d 64)) (fxor (fxand (fxshr k 1) 2096128) (fxand k 1069547520))))))
 
-  ;; Pop one container level on '}' or ']', transitioning to DONE (30) at depth 0 or AFTER_VAL (29).
-  (def- pda-close-container ((depth i64) (stk i64) (fields i64)) -> i64
-    (let ((nd (fx- depth 1)))
-      (if (fx= nd 0)
-        (pda-pack 30 0 0 0 0)
-        (pda-pack 29 nd (fxshr stk 1) fields 0))))
-
-  ;; Advance one byte inside a JSON key (normal=3) or string value (normal=8) body.
-  (def- step-str-body ((b i64) (normal i64) (esc i64) (done-mode i64) (depth i64) (stk i64)
-                       (fields i64) (sub i64) (max-str i64)) -> i64
-    (cond
-      ((fx= b 34) (pda-pack done-mode depth stk fields 0))
-      ((and (fx= b 92) (fx<= (fx+ sub 2) max-str))
-       (pda-pack esc depth stk fields (fx+ sub 1)))
-      ((and (fx>= b 32) (fx<= b 126) (not (fx= b 92)) (fx< sub max-str))
-       (pda-pack normal depth stk fields (fx+ sub 1)))
-      (t -1)))
+  ;; Push one container level, where top holds the new mode and its array bit (1 for '{', 7 | 1 << 10 for '[').
+  (def- pda-open ((k i64) (top i64)) -> i64
+    (fxor (fxor top (fx+ (fxand k 960) 64)) (fxor (fxshl (fxand k 4193280) 1) (fxand k 1069547520))))
 
   ;; Transition from AFTER_VAL (or delimiter terminating a complete number) on byte b.
-  (def- step-after-val ((b i64) (depth i64) (stk i64) (fields i64) (max-fields i64)) -> i64
-    (let ((top-arr (fx= (fxand stk 1) 1)))
+  (def- step-after-val ((k i64) (b i64) (lim i64)) -> i64
+    (let ((top-arr (fx= (fxand k 1024) 1024)))
       (cond
-        ((_cu/ws? b) (pda-pack 29 depth stk fields 0))
-        ((and (not top-arr) (fx= b 125)) (pda-close-container depth stk fields))
-        ((and (not top-arr) (fx= b 44) (fx< fields max-fields))
-         (pda-pack 2 depth stk fields 0))
-        ((and top-arr (fx= b 93)) (pda-close-container depth stk fields))
-        ((and top-arr (fx= b 44) (fx< fields max-fields))
-         (pda-pack 6 depth stk (fx+ fields 1) 0))
+        ((_cu/ws? b) (pda-to k 29))
+        ((fx= b (if top-arr 93 125)) (pda-close k))
+        ((and (fx= b 44) (pda-room-p k lim))
+         (if top-arr (pda-count (pda-to k 6)) (pda-to k 2)))
         (t -1))))
 
   ;; Transition from value-start position (VAL or ARR_FIRST value) on byte b.
-  (def- step-val-start ((b i64) (depth i64) (stk i64) (fields i64)
-                        (max-depth i64) (max-num i64)) -> i64
-    (cond
-      ((and (fx= b 123) (fx< depth max-depth))
-       (pda-pack 1 (fx+ depth 1) (fxshl stk 1) fields 0))
-      ((and (fx= b 91) (fx< depth max-depth))
-       (pda-pack 7 (fx+ depth 1) (fxor (fxshl stk 1) 1) fields 0))
-      ((fx= b 34) (pda-pack 8 depth stk fields 0))
-      ((and (fx= b 45) (fx>= max-num 2)) (pda-pack 20 depth stk fields 1))
-      ((and (fx= b 48) (fx>= max-num 1)) (pda-pack 21 depth stk fields 1))
-      ((and (fx>= b 49) (fx<= b 57) (fx>= max-num 1)) (pda-pack 22 depth stk fields 1))
-      ((fx= b 116) (pda-pack 10 depth stk fields 0))
-      ((fx= b 102) (pda-pack 13 depth stk fields 0))
-      ((fx= b 110) (pda-pack 17 depth stk fields 0))
-      (t -1)))
+  (def- step-val-start ((k i64) (b i64) (lim i64)) -> i64
+    (let ((mn (fxshr lim 22)))
+      (cond
+        ((and (or (fx= b 123) (fx= b 91)) (fx< (pda-depth k) (fxand lim 15)))
+         (pda-open k (if (fx= b 123) 1 1031)))
+        ((fx= b 34) (pda-to k 8))
+        ((and (fx= b 45) (fx>= mn 2)) (pda-more k 20))
+        ((and (_cu/digit? b) (fx>= mn 1)) (pda-more k (if (fx= b 48) 21 22)))
+        ((fx= b 116) (pda-to k 10))
+        ((fx= b 102) (pda-to k 13))
+        ((fx= b 110) (pda-to k 17))
+        (t -1))))
+
+  ;; Advance one byte inside a number whose lexeme already has sub bytes.
+  (def- step-num ((k i64) (b i64) (mode i64) (sub i64) (lim i64)) -> i64
+    (let* ((mn (fxshr lim 22)) (more-p (fx< (fx+ sub 1) mn)))
+      (cond
+        ((and (_cu/digit? b) (fx< sub mn) (not (fx= mode 21)))
+         (pda-more k (cond ((fx= mode 20) (if (fx= b 48) 21 22)) ((fx= mode 22) 22) ((fx< mode 25) 24) (t 27))))
+        ((fx= mode 25) (if (and (or (fx= b 43) (fx= b 45)) more-p) (pda-more k 26) -1))
+        ((or (fx= mode 20) (fx= mode 23) (fx= mode 26)) -1)
+        ((and (fx= b 46) (fx< mode 23) more-p) (pda-more k 23))
+        ((and (or (fx= b 101) (fx= b 69)) (fx< mode 25) more-p) (pda-more k 25))
+        (t (step-after-val k b lim)))))
 
   ;; Advance one byte through the bounded-depth RFC 8259 JSON PDA, returning -1 if illegal.
-  (def- pda-step-byte ((skey i64) (b i64) (max-depth i64) (max-fields i64)
-                       (max-str i64) (max-num i64)) -> i64
-    (let ((mode (pda-mode skey))
-          (depth (pda-depth skey))
-          (stk (pda-stk skey))
-          (fields (pda-fields skey))
-          (sub (pda-sub skey)))
+  (def- pda-step-byte ((k i64) (b i64) (lim i64)) -> i64
+    (let ((mode (pda-mode k))
+          (sub (fxshr k 30))
+          (ms (fxand (fxshr lim 12) 1023)))
       (case mode
         (0
          (cond
-           ((_cu/ws? b) skey)
-           ((fx= b 123) (pda-pack 1 1 0 0 0))
+           ((_cu/ws? b) k)
+           ((fx= b 123) 65)
            (t -1)))
-        (1
+        ((1 2)
          (cond
-           ((_cu/ws? b) skey)
-           ((fx= b 125) (pda-close-container depth stk fields))
-           ((and (fx= b 34) (fx< fields max-fields))
-            (pda-pack 3 depth stk (fx+ fields 1) 0))
+           ((_cu/ws? b) k)
+           ((and (fx= b 125) (fx= mode 1)) (pda-close k))
+           ((and (fx= b 34) (pda-room-p k lim)) (pda-count (pda-to k 3)))
            (t -1)))
-        (2
+        ((3 8)
          (cond
-           ((_cu/ws? b) skey)
-           ((and (fx= b 34) (fx< fields max-fields))
-            (pda-pack 3 depth stk (fx+ fields 1) 0))
+           ((fx= b 34) (pda-to k (if (fx= mode 3) 5 29)))
+           ((fx= b 92) (if (fx<= (fx+ sub 2) ms) (pda-more k (fx+ mode 1)) -1))
+           ((and (fx>= b 32) (fx<= b 126) (fx< sub ms)) (pda-more k mode))
            (t -1)))
-        (3 (step-str-body b 3 4 5 depth stk fields sub max-str))
-        (4 (step-escaped b 3 32 depth stk fields sub max-str))
+        ;; Complete either a short escape or the u marker preceding a four-digit code unit.
+        ((4 9)
+         (cond
+           ((esc-char-p b) (pda-more k (fx- mode 1)))
+           ((and (fx= b 117) (fx<= (fx+ sub 5) ms)) (pda-more k (if (fx= mode 4) 32 48)))
+           (t -1)))
         (5
          (cond
-           ((_cu/ws? b) skey)
-           ((fx= b 58) (pda-pack 6 depth stk fields 0))
+           ((_cu/ws? b) k)
+           ((fx= b 58) (pda-to k 6))
            (t -1)))
         (6
-         (if (_cu/ws? b)
-           skey
-           (step-val-start b depth stk fields max-depth max-num)))
+         (if (_cu/ws? b) k (step-val-start k b lim)))
         (7
          (cond
-           ((_cu/ws? b) skey)
-           ((fx= b 93) (pda-close-container depth stk fields))
-           ((fx< fields max-fields)
-            (step-val-start b depth stk (fx+ fields 1) max-depth max-num))
+           ((_cu/ws? b) k)
+           ((fx= b 93) (pda-close k))
+           ((pda-room-p k lim) (step-val-start (pda-count k) b lim))
            (t -1)))
-        (8 (step-str-body b 8 9 29 depth stk fields sub max-str))
-        (9 (step-escaped b 8 48 depth stk fields sub max-str))
-        (10 (if (fx= b 114) (pda-pack 11 depth stk fields 0) -1))
-        (11 (if (fx= b 117) (pda-pack 12 depth stk fields 0) -1))
-        (12 (if (fx= b 101) (pda-pack 29 depth stk fields 0) -1))
-        (13 (if (fx= b 97) (pda-pack 14 depth stk fields 0) -1))
-        (14 (if (fx= b 108) (pda-pack 15 depth stk fields 0) -1))
-        (15 (if (fx= b 115) (pda-pack 16 depth stk fields 0) -1))
-        (16 (if (fx= b 101) (pda-pack 29 depth stk fields 0) -1))
-        (17 (if (fx= b 117) (pda-pack 18 depth stk fields 0) -1))
-        (18 (if (fx= b 108) (pda-pack 19 depth stk fields 0) -1))
-        (19 (if (fx= b 108) (pda-pack 29 depth stk fields 0) -1))
-        (20
+        ;; Modes 10..19 expect the rest of "true", "false" or "null"; 'e' and the last 'l' complete the literal.
+        ((10 11 12 13 14 15 16 17 18 19)
          (cond
-           ((and (fx= b 48) (fx< sub max-num)) (pda-pack 21 depth stk fields (fx+ sub 1)))
-           ((and (fx>= b 49) (fx<= b 57) (fx< sub max-num))
-            (pda-pack 22 depth stk fields (fx+ sub 1)))
-           (t -1)))
-        (21
-         (cond
-           ((and (fx= b 46) (fx< (fx+ sub 1) max-num))
-            (pda-pack 23 depth stk fields (fx+ sub 1)))
-           ((and (or (fx= b 101) (fx= b 69)) (fx< (fx+ sub 1) max-num))
-            (pda-pack 25 depth stk fields (fx+ sub 1)))
-           (t (step-after-val b depth stk fields max-fields))))
-        (22
-         (cond
-           ((and (_cu/digit? b) (fx< sub max-num))
-            (pda-pack 22 depth stk fields (fx+ sub 1)))
-           ((and (fx= b 46) (fx< (fx+ sub 1) max-num))
-            (pda-pack 23 depth stk fields (fx+ sub 1)))
-           ((and (or (fx= b 101) (fx= b 69)) (fx< (fx+ sub 1) max-num))
-            (pda-pack 25 depth stk fields (fx+ sub 1)))
-           (t (step-after-val b depth stk fields max-fields))))
-        (23
-         (if (and (_cu/digit? b) (fx< sub max-num))
-           (pda-pack 24 depth stk fields (fx+ sub 1))
-           -1))
-        (24
-         (cond
-           ((and (_cu/digit? b) (fx< sub max-num))
-            (pda-pack 24 depth stk fields (fx+ sub 1)))
-           ((and (or (fx= b 101) (fx= b 69)) (fx< (fx+ sub 1) max-num))
-            (pda-pack 25 depth stk fields (fx+ sub 1)))
-           (t (step-after-val b depth stk fields max-fields))))
-        (25
-         (cond
-           ((and (or (fx= b 43) (fx= b 45)) (fx< (fx+ sub 1) max-num))
-            (pda-pack 26 depth stk fields (fx+ sub 1)))
-           ((and (_cu/digit? b) (fx< sub max-num))
-            (pda-pack 27 depth stk fields (fx+ sub 1)))
-           (t -1)))
-        (26
-         (if (and (_cu/digit? b) (fx< sub max-num))
-           (pda-pack 27 depth stk fields (fx+ sub 1))
-           -1))
-        (27
-         (cond
-           ((and (_cu/digit? b) (fx< sub max-num))
-            (pda-pack 27 depth stk fields (fx+ sub 1)))
-           (t (step-after-val b depth stk fields max-fields))))
-        (29 (step-after-val b depth stk fields max-fields))
-        (30 (if (_cu/ws? b) skey -1))
+           ((not (fx= b (byte "ruealseull" (fx- mode 10)))) -1)
+           ((or (fx= b 101) (fx= mode 19)) (pda-to k 29))
+           (t (pda-to k (fx+ mode 1)))))
+        ((20 21 22 23 24 25 26 27) (step-num k b mode sub lim))
+        (29 (step-after-val k b lim))
+        (30 (if (_cu/ws? b) k -1))
         (else
-         (if (and (fx>= mode 32) (fx< sub max-str))
-           (let ((phase (unicode-phase (fxand mode 15) b sub max-str)))
-             (if (fx< phase 0)
-               -1
-               (pda-pack (if (fx= phase 15)
-                           (if (fx< mode 48) 3 8)
-                           (fxor (fxand mode 48) phase))
-                         depth stk fields (fx+ sub 1))))
+         (if (and (fx>= mode 32) (fx< sub ms))
+           (let ((phase (unicode-phase (fxand mode 15) b sub ms)))
+             (cond
+               ((fx< phase 0) -1)
+               ((fx= phase 15) (pda-more k (if (fx< mode 48) 3 8)))
+               (t (pda-more k (fxor (fxand mode 48) phase)))))
            -1)))))
 
   ;; Flat vocabulary trie node: (byte . child) edges and non-EOS token IDs ending here.
@@ -963,10 +782,10 @@
   ;; Share a token's prefixes while indexing; the construction-only edge map makes insertion linear in bytes.
   (def- trie-insert ((s str) (i i64) (n i64) (tid i64) (node i64)
                      (nodes (pvec VocabTrieNode)) (edges (map i64 i64)))
-    -> (pair (pvec VocabTrieNode) (map i64 i64))
+    -> (tuple (pvec VocabTrieNode) (map i64 i64))
     (if (fx>= i n)
       (let ((entry (pvec-ref nodes node)))
-        (cons (pvec-set nodes node (cons (car entry) (cons tid (cdr entry)))) edges))
+        (vec (pvec-set nodes node (cons (car entry) (cons tid (cdr entry)))) edges))
       (let* ((b (byte s i))
              (key (fxor (fxshl node 8) b))
              (found (map-get-or edges key -1)))
@@ -987,7 +806,7 @@
         (if (or (fx= i eos) (fx= width 0))
           (build-vocab-trie vocab (fx+ i 1) n eos nodes edges)
           (let ((next (trie-insert s 0 width i 0 nodes edges)))
-            (build-vocab-trie vocab (fx+ i 1) n eos (car next) (cdr next)))))))
+            (build-vocab-trie vocab (fx+ i 1) n eos (at next 0) (at next 1)))))))
 
   ;; Look up or register a PDA state key in the dense forward-BFS table, returning (next-id id-to-key key-to-id).
   (def- intern-pda-state ((nkey i64) (id-to-key (pvec i64)) (key-to-id (map i64 i64)))
@@ -1000,13 +819,12 @@
 
   ;; Queue only trie children whose shared prefix survives the next PDA byte.
   (def- live-trie-children ((children (list (pair i64 i64))) (skey i64)
-                            (md i64) (mf i64) (ms i64) (mn i64)
-                            (todo (list (pair i64 i64)))) -> (list (pair i64 i64))
+                            (lim i64) (todo (list (pair i64 i64)))) -> (list (pair i64 i64))
     (if (null children)
       todo
       (let* ((child (car children))
-             (nk (pda-step-byte skey (car child) md mf ms mn)))
-        (live-trie-children (cdr children) skey md mf ms mn
+             (nk (pda-step-byte skey (car child) lim)))
+        (live-trie-children (cdr children) skey lim
                             (if (fx< nk 0) todo (cons (cons (cdr child) nk) todo))))))
 
   ;; Duplicate vocabulary spellings share the parse result but retain distinct mask slots.
@@ -1057,19 +875,17 @@
     (if (fx<= depth 0) acc (empty-key-frames (fx- depth 1) (cons (map) acc))))
 
   ;; Reject intrinsic violations while treating any incoming partial key or number as unknown.
-  (def- static-terminal-ok-p ((scan VocabScan) (tid i64) (source i64)
-                              (md i64) (mf i64) (ms i64) (mn i64)) -> bool
+  (def- static-terminal-ok-p ((scan VocabScan) (tid i64) (source i64) (lim i64)) -> bool
     (or (fx= (at (at scan 1) tid) 0)
         (let* ((tok (at (at scan 0) tid))
                (mode (pda-mode source))
                (opaque (or (key-mode-p mode) (num-mode-p mode))))
-          (not (null (dyn-step-bytes-loop source tok 0 (len tok) md mf ms mn
+          (not (null (dyn-step-bytes-loop source tok 0 (len tok) lim
                        (empty-key-frames (pda-depth source) nil) nil (if opaque -2 -1)))))))
 
   ;; Traverse legal trie prefixes once per state; screen a terminal once for all identical spellings.
   (def- expand-state-trie ((todo (list (pair i64 i64))) (trie (pvec VocabTrieNode)) (sid i64)
-                           (source i64) (scan VocabScan)
-                           (md i64) (mf i64) (ms i64) (mn i64)
+                           (source i64) (scan VocabScan) (lim i64)
                            (id-to-key (pvec i64)) (key-to-id (map i64 i64))
                            (rev-adj (map i64 (list i64))) (cur-trans (list (pair i64 i64))))
     -> (tuple (pvec i64) (map i64 i64) (map i64 (list i64)) (list (pair i64 i64)))
@@ -1079,21 +895,20 @@
              (node (pvec-ref trie (car work)))
              (skey (cdr work))
              (ids (cdr node))
-             (next (live-trie-children (car node) skey md mf ms mn (cdr todo))))
-        (if (or (null ids) (not (static-terminal-ok-p scan (car ids) source md mf ms mn)))
-          (expand-state-trie next trie sid source scan md mf ms mn id-to-key key-to-id rev-adj cur-trans)
+             (next (live-trie-children (car node) skey lim (cdr todo))))
+        (if (or (null ids) (not (static-terminal-ok-p scan (car ids) source lim)))
+          (expand-state-trie next trie sid source scan lim id-to-key key-to-id rev-adj cur-trans)
           (let* ((ir (intern-pda-state skey id-to-key key-to-id))
                  (nid (at ir 0))
                  (prev (map-get-or rev-adj nid nil))
                  (rev (if (and (not (null prev)) (fx= (car prev) sid))
                         rev-adj
                         (put rev-adj nid (cons sid prev)))))
-            (expand-state-trie next trie sid source scan md mf ms mn (at ir 1) (at ir 2) rev
+            (expand-state-trie next trie sid source scan lim (at ir 1) (at ir 2) rev
                                (record-terminal-ids ids nid cur-trans)))))))
 
   ;; Forward BFS explores vocabulary-reachable states and emits token and reverse state edges.
-  (def- forward-bfs-loop ((sid i64) (eos-id i64) (trie (pvec VocabTrieNode)) (scan VocabScan)
-                          (max-depth i64) (max-fields i64) (max-str i64) (max-num i64)
+  (def- forward-bfs-loop ((sid i64) (eos-id i64) (trie (pvec VocabTrieNode)) (scan VocabScan) (lim i64)
                           (id-to-key (pvec i64)) (key-to-id (map i64 i64))
                           (trans (pvec (list (pair i64 i64))))
                           (rev-adj (map i64 (list i64)))
@@ -1105,32 +920,14 @@
       ((fx>= sid (pvec-len id-to-key))
        (vec id-to-key trans rev-adj accept-id done-id))
       (t
-       (let* ((skey (pvec-ref id-to-key sid))
-              (mode (pda-mode skey)))
-         (cond
-           ((fx= mode 31)
-            (forward-bfs-loop (fx+ sid 1) eos-id trie scan
-                              max-depth max-fields max-str max-num
-                              id-to-key key-to-id
-                              (pvec-push trans nil) rev-adj accept-id sid))
-           ((fx= mode 30)
-            (let* ((done-key (pda-pack 31 0 0 0 0))
-                   (ir (intern-pda-state done-key id-to-key key-to-id))
-                   (did (at ir 0)))
-              (forward-bfs-loop (fx+ sid 1) eos-id trie scan
-                                max-depth max-fields max-str max-num
-                                (at ir 1) (at ir 2)
-                                (pvec-push trans (list (cons eos-id did)))
-                                (put rev-adj did (list sid)) sid did)))
-           (t
-            (let ((r (expand-state-trie (list (cons 0 skey)) trie sid skey scan
-                                        max-depth max-fields max-str max-num
-                                        id-to-key key-to-id rev-adj nil)))
-              (forward-bfs-loop (fx+ sid 1) eos-id trie scan
-                                max-depth max-fields max-str max-num
-                                (at r 0) (at r 1)
-                                (pvec-push trans (at r 3))
-                                (at r 2) accept-id done-id))))))))
+       ;; ACCEPT emits its single EOS edge to DONE and DONE has none, so both skip the trie walk.
+       (let* ((skey (pvec-ref id-to-key sid)) (acc-p (fx= skey 30)) (done-p (fx= skey 31))
+              (ir (if acc-p (intern-pda-state 31 id-to-key key-to-id) (vec 0 id-to-key key-to-id)))
+              (r (expand-state-trie (if (or acc-p done-p) nil (list (cons 0 skey))) trie sid skey scan lim (at ir 1) (at ir 2)
+                                    (if acc-p (put rev-adj (at ir 0) (list sid)) rev-adj)
+                                    (if acc-p (list (cons eos-id (at ir 0))) nil))))
+         (forward-bfs-loop (fx+ sid 1) eos-id trie scan lim (at r 0) (at r 1) (pvec-push trans (at r 3)) (at r 2)
+                           (if acc-p sid accept-id) (if done-p sid done-id))))))
 
   ;; Reverse BFS from DONE computing exact shortest-path token distance min_tokens_to_accept(s) via flat !i64-vec queue.
   (def- rev-bfs-loop ((q-idx i64) (q-len i64) (q !i64-vec) (rev-adj (map i64 (list i64)))
@@ -1149,32 +946,24 @@
 
   ;; Drop dead edges and place a shortest structural completion first for the dynamic key check.
   (def- prune-state-trans ((ts (list (pair i64 i64))) (dist i64-vec)
-                           (acc (list (pair i64 i64))) (mcap i64)
-                           (best (? (pair i64 i64))) (best-d i64))
-    -> (pair (list (pair i64 i64)) i64)
+                           (acc (list (pair i64 i64))) (best (? (pair i64 i64))) (best-d i64)) -> (list (pair i64 i64))
     (if (null ts)
-      (cons (if (null best) acc (cons best acc)) mcap)
+      (if (null best) acc (cons best acc))
       (let* ((e (car ts))
-             (d (at dist (cdr e)))
-             (need (fx+ d 1)))
+             (d (at dist (cdr e))))
         (cond
-          ((fx< d 0) (prune-state-trans (cdr ts) dist acc mcap best best-d))
+          ((fx< d 0) (prune-state-trans (cdr ts) dist acc best best-d))
           ((or (null best) (fx< d best-d))
-           (prune-state-trans (cdr ts) dist (if (null best) acc (cons best acc))
-                              (if (fx> need mcap) need mcap) e d))
-          (t
-           (prune-state-trans (cdr ts) dist (cons e acc) (if (fx> need mcap) need mcap) best best-d))))))
+           (prune-state-trans (cdr ts) dist (if (null best) acc (cons best acc)) e d))
+          (t (prune-state-trans (cdr ts) dist (cons e acc) best best-d))))))
 
-  ;; Prune dead transitions across all states and populate the per-state max-cap budget vector.
-  (def- prune-all-trans ((sid i64) (n i64) (raw-trans (pvec (list (pair i64 i64))))
-                         (dist i64-vec) (out-trans (pvec (list (pair i64 i64))))
-                         (mcap !i64-vec)) -> (pair (pvec (list (pair i64 i64))) i64-vec)
+  ;; Prune dead transitions across all states.
+  (def- prune-all-trans ((sid i64) (n i64) (raw-trans (pvec (list (pair i64 i64)))) (dist i64-vec)
+                         (out-trans (pvec (list (pair i64 i64))))) -> (pvec (list (pair i64 i64)))
     (if (fx>= sid n)
-      (cons out-trans mcap)
-      (let ((pr (prune-state-trans (pvec-ref raw-trans sid) dist nil 0 nil 0)))
-        (prune-all-trans (fx+ sid 1) n raw-trans dist
-                         (pvec-push out-trans (car pr))
-                         (put mcap sid (cdr pr))))))
+      out-trans
+      (prune-all-trans (fx+ sid 1) n raw-trans dist
+                       (pvec-push out-trans (prune-state-trans (pvec-ref raw-trans sid) dist nil nil 0)))))
 
   ;; Compile a bounded-depth RFC 8259 JSON object PDA over vocab and compute exact reverse-BFS distances to DONE.
   (def grammar-json-init ((vocab (list str)) (eos-id i64)
@@ -1198,12 +987,8 @@
                 (scan (scan-vocab vocab-vec 0 vsize eos-id (u8-vec-make vsize 0) 0))
                 (trie (build-vocab-trie vocab-vec 0 vsize eos-id
                                         (pvec-push (pvec-empty) (cons nil nil)) (map)))
-                (start-key (pda-pack 0 0 0 0 0))
-                (id-to-key0 (pvec-push (pvec-empty) start-key))
-                (key-to-id0 (put (map) start-key 0))
-                (fwd (forward-bfs-loop 0 eos-id trie scan
-                                       max-depth max-fields max-str-len max-num-len
-                                       id-to-key0 key-to-id0
+                (fwd (forward-bfs-loop 0 eos-id trie scan (pda-limits max-depth max-fields max-str-len max-num-len)
+                                       (pvec-push (pvec-empty) 0) (put (map) 0 0)
                                        (pvec-empty) (map) -1 -1))
                 (id-to-key (at fwd 0))
                 (raw-trans (at fwd 1))
@@ -1223,14 +1008,13 @@
                      (dist (rev-bfs-loop 0 1 q0 rev-adj nil 0 dist1)))
                 (if (fx< (at dist 0) 0)
                   (cons 'err "grammar unreachable for supplied vocab")
-                  (let* (((mcap0 !i64-vec) (i64-vec-make (fx+ num-states 1) (at scan 2)))
-                         (pruned (prune-all-trans 0 num-states raw-trans dist (pvec-empty) mcap0))
-                         (gs (make-grammarstate
-                               'json vsize eos-id 0 accept-id done-id
-                               vocab-vec (u8-vec-make 0 0)
-                               (car pruned) dist (cdr pruned) (map)
-                               id-to-key max-depth max-fields max-str-len max-num-len
-                               nil nil)))
+                  (let ((gs (make-grammarstate
+                              'json vsize eos-id 0 accept-id done-id
+                              vocab-vec (u8-vec-make 0 0)
+                              (prune-all-trans 0 num-states raw-trans dist (pvec-empty))
+                              dist (i64-vec-make (fx+ num-states 1) (at scan 2)) (map)
+                              id-to-key max-depth max-fields max-str-len max-num-len
+                              nil nil)))
                     (if (fx< (grammar-min-close gs) 0)
                       (cons 'err "grammar unreachable for supplied vocab")
                       (cons 'ok gs))))))))))))
@@ -1239,6 +1023,15 @@
 
   ;; Carry one immutable key map per container and a pending raw key or number across token boundaries.
   (type JsonHistory (pair (list (map str bool)) (? str)))
+
+  ;; Return the packed PDA key of state sid. Masking a key to its own 40 bits keeps the lookup out of guarded tail position.
+  (def- state-key ((gs GrammarState) (sid i64)) -> i64
+    (fxand (pvec-ref (grammarstate-state-keys gs) sid) 1099511627775))
+
+  ;; Return the live token edges of state sid, a shortest completion first.
+  (def- state-edges ((gs GrammarState) (sid i64)) -> (list (pair i64 i64))
+    (let ((es (pvec-ref (grammarstate-trans gs) sid)))
+      (if (null es) nil es)))
 
   ;; Identify all states that can continue a key lexeme, including split surrogate pairs.
   (def- key-mode-p ((mode i64)) -> bool
@@ -1286,8 +1079,7 @@
     (or (fx= mode 23) (fx= mode 24) (fx= mode 25)))
 
   ;; Replay token bytes: -1 is outside a lexeme, -2 is opaque, and -3 requires a negative exponent.
-  (def- dyn-step-bytes-loop ((skey i64) (s str) (i i64) (n i64)
-                             (md i64) (mf i64) (ms i64) (mn i64)
+  (def- dyn-step-bytes-loop ((skey i64) (s str) (i i64) (n i64) (lim i64)
                              (ks (list (map str bool))) (buf (? str)) (from i64))
     -> (? JsonHistory)
     (if (fx>= i n)
@@ -1296,7 +1088,7 @@
           nil
           (cons ks raw)))
       (let* ((b (byte s i))
-             (nk (pda-step-byte skey b md mf ms mn))
+             (nk (pda-step-byte skey b lim))
              (pd (pda-depth skey))
              (nd (pda-depth nk))
              (mode (pda-mode nk))
@@ -1306,26 +1098,26 @@
           ((fx< nk 0) nil)
           ((fx= from -3)
            (cond
-             ((oversized-decimal-mode-p mode) (dyn-step-bytes-loop nk s next n md mf ms mn ks1 buf -3))
+             ((oversized-decimal-mode-p mode) (dyn-step-bytes-loop nk s next n lim ks1 buf -3))
              ((and (fx= mode 26) (fx= b 45) (not (null buf)))
-              (dyn-step-bytes-loop nk s next n md mf ms mn ks1 (cat buf "e-") next))
+              (dyn-step-bytes-loop nk s next n lim ks1 (cat buf "e-") next))
              (t nil)))
           ((fx= from -2)
-           (dyn-step-bytes-loop nk s next n md mf ms mn ks1 nil
+           (dyn-step-bytes-loop nk s next n lim ks1 nil
                                 (if (or (key-mode-p mode) (num-mode-p mode)) -2 -1)))
           ((fx< from 0)
-           (dyn-step-bytes-loop nk s next n md mf ms mn ks1 nil
+           (dyn-step-bytes-loop nk s next n lim ks1 nil
                                 (cond ((fx= mode 3) next) ((num-mode-p mode) i) (t -1))))
           ((or (key-mode-p mode) (num-mode-p mode))
-           (dyn-step-bytes-loop nk s next n md mf ms mn ks1 buf from))
+           (dyn-step-bytes-loop nk s next n lim ks1 buf from))
           ((fx= mode 5)
            (let ((key (decoded-key (append-lexeme buf s from i))))
              (if (has (car ks1) key)
                nil
-               (dyn-step-bytes-loop nk s next n md mf ms mn
+               (dyn-step-bytes-loop nk s next n lim
                                     (cons (put (car ks1) key t) (cdr ks1)) nil -1))))
           ((finite-json-number-p (append-lexeme buf s from i))
-           (dyn-step-bytes-loop nk s next n md mf ms mn ks1 nil -1))
+           (dyn-step-bytes-loop nk s next n lim ks1 nil -1))
           (t nil)))))
 
   ;; Replay one edge without forgetting keys that open after an opaque lexeme closes.
@@ -1333,7 +1125,7 @@
     -> (? JsonHistory)
     (if (fx= tid (grammarstate-eos-id gs))
       history
-      (let* ((skey (pvec-ref (grammarstate-state-keys gs) sid))
+      (let* ((skey (state-key gs sid))
              (mode (pda-mode skey))
              (tok (at (grammarstate-vocab gs) tid))
              (buf (cdr history))
@@ -1341,9 +1133,10 @@
                                (abstract-decimal-p buf)) -3)
                          ((or (key-mode-p mode) (num-mode-p mode)) (if (null buf) -2 0))
                          (t -1))))
-        (dyn-step-bytes-loop skey tok 0 (len tok) (grammarstate-max-depth gs)
-                             (grammarstate-max-fields gs) (grammarstate-max-str gs)
-                             (grammarstate-max-num gs) (car history) buf from))))
+        (dyn-step-bytes-loop skey tok 0 (len tok)
+                             (pda-limits (grammarstate-max-depth gs) (grammarstate-max-fields gs)
+                                         (grammarstate-max-str gs) (grammarstate-max-num gs))
+                             (car history) buf from))))
 
   ;; Test whether any blocked spelling can match the decoded prefix after it is extended.
   (def- blocked-prefix-p ((keys (list str)) (prefix str)) -> bool
@@ -1358,7 +1151,7 @@
 
   ;; Project equal integer histories exactly; a relaxed probe forgets only its focused key, not future keys.
   (def- search-history ((gs GrammarState) (sid i64) (hist JsonHistory) (focus i64)) -> JsonHistory
-    (let* ((skey (pvec-ref (grammarstate-state-keys gs) sid))
+    (let* ((skey (state-key gs sid))
            (mode (pda-mode skey))
            (raw (cdr hist))
            (ks (car hist)))
@@ -1378,7 +1171,7 @@
 
   ;; A known oversized decimal is dead if no token can extend its exponent before a delimiter.
   (def- dead-decimal-p ((gs GrammarState) (sid i64) (hist JsonHistory)) -> bool
-    (let ((raw (cdr hist)) (mode (pda-mode (pvec-ref (grammarstate-state-keys gs) sid))))
+    (let ((raw (cdr hist)) (mode (pda-mode (state-key gs sid))))
       ;; In NUM_EXP the marker has already been consumed, even if no token starts with one.
       (and (or (fx= mode 23) (fx= mode 24))
            (not (null raw)) (fx>= (len raw) 310)
@@ -1387,8 +1180,7 @@
 
   ;; Re-probe when a new pending key or known key set makes further branching redundant.
   (def- new-key-context-p ((gs GrammarState) (sid i64) (nid i64) (hist JsonHistory) (next JsonHistory)) -> bool
-    (let* ((keys (grammarstate-state-keys gs))
-           (before (pvec-ref keys sid)) (after (pvec-ref keys nid)))
+    (let ((before (state-key gs sid)) (after (state-key gs nid)))
       (or (and (key-mode-p (pda-mode after)) (fx> (pda-fields after) (pda-fields before)))
           (and (not (equal (car hist) (car next))) (any-used-keys-p (car next))))))
 
@@ -1396,7 +1188,7 @@
   (def- json-shortest-witness ((gs GrammarState) (sid i64) (hist JsonHistory)) -> bool
     (if (fx= sid (grammarstate-done-state gs))
       t
-      (let ((edges (pvec-ref (grammarstate-trans gs) sid)))
+      (let ((edges (state-edges gs sid)))
         (if (null edges)
           nil
           (let* ((edge (car edges))
@@ -1446,18 +1238,18 @@
                         (json-can-close-loop gs dist pending (put failed key left) focus))
                        (t
                         (json-can-close-loop gs dist
-                          (cons (vec nid normalized left (pvec-ref (grammarstate-trans gs) nid)) pending)
+                          (cons (vec nid normalized left (state-edges gs nid)) pending)
                           failed focus)))))))))))))
 
   ;; A probe may forget its active key or number, but retains subsequent keys for duplicate checks.
   (def- json-search-close ((gs GrammarState) (dist i64-vec) (sid i64) (hist JsonHistory)
                            (remaining i64) (relaxed bool)) -> bool
-    (let* ((skey (pvec-ref (grammarstate-state-keys gs) sid))
+    (let* ((skey (state-key gs sid))
            (focus (cond ((not relaxed) -1)
                         ((key-mode-p (pda-mode skey)) (pda-fields skey))
                         (t 256)))
            (start (search-history gs sid hist focus)))
-      (json-can-close-loop gs dist (list (vec sid start remaining (pvec-ref (grammarstate-trans gs) sid)))
+      (json-can-close-loop gs dist (list (vec sid start remaining (state-edges gs sid)))
                             (map) focus)))
 
   ;; Reverse-BFS distances bound exact search. A positive result from the relaxation is never sufficient.
@@ -1532,7 +1324,7 @@
             (let* (((m0 !u8-vec) (u8-vec-make vsize 0))
                    (m1 (if (fx< rem (at (grammarstate-min-dist gs) sid))
                          m0
-                         (mark-valid-json (pvec-ref (grammarstate-trans gs) sid)
+                         (mark-valid-json (state-edges gs sid)
                                           gs sid history (fx- rem 1) m0)))
                    (mask (u8-mask-to-bool-list m1 last nil)))
               (cons (if cacheable (grammar-state-at gs sid history (put cache key mask)) gs) mask)))))))
@@ -1556,7 +1348,7 @@
            (cons 'err "grammar-advance: token disallowed by allow-set grammar")))
         (t
          (let* ((sid (grammarstate-cur-state gs))
-                (nid (find-trans-next (pvec-ref (grammarstate-trans gs) sid) tok-id)))
+                (nid (find-trans-next (state-edges gs sid) tok-id)))
            (if (fx< nid 0)
              (cons 'err "grammar-advance: token disallowed in current JSON grammar state")
              (let ((history (transition-history gs sid tok-id
