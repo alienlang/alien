@@ -1,0 +1,305 @@
+# Alien on Windows x64
+
+Alien can build 64-bit Windows console programs. The supported route still starts on Linux, even though native Windows tools now exist in the repository.
+
+You compile on Linux, or in a Linux environment such as WSL 2. The compiler writes a Windows object file. A Windows linker then turns that object into an `.exe`.
+
+This guide says what works today. A test compiles every example and a probe program for each group of runtime features, under both runtimes, so the guide and the compiler cannot drift apart quietly. That test is [`win64_guide_test.aln`](../tests/multi_target/platforms/win64_guide_test.aln).
+
+[Docs Index](README.md), [Install](install.md), [Multi-Target Guide](multi-target.md), [ACR Reference](acr.md), [CLI & Tooling](cli-and-tooling.md)
+
+## The Short Version
+
+- **Native Windows tools have run under Wine.** Bare `make windows-host` cross-builds COFF `.obj` files. Pass `WINDOWS_HOST_FLAGS='--linker ... --lib-path ...'` to also link `alien.exe`, `alien-run.exe`, `alien-fmt.exe` and `alien-compiler.exe`. The Windows installer refuses to run because no package is published. See [Install Alien](install.md) and [Native Tools](#native-tools).
+- **The compiler never writes an `.exe` by itself.** `--out-obj` writes a COFF `.obj`, and `link.exe` or `lld-link` does the rest.
+- **Choose the runtime by what the program does.**
+  - The default runtime is called **stock**. It suits a plain single-threaded program, and it is the only choice for a C library.
+  - `--acr` selects the **ACR** green-actor runtime. Actors and sockets need it, because stock actor threads don't run on Windows. Stock parallelism returns the right answer on one thread instead of failing.
+- **Neither runtime can start a subprocess.** That one gap also takes out environment variables, since `sh/getenv` reads them by running `env`.
+- **Files, console I/O, clocks, random bytes, hashes and pure computation work in both.** Stock has the wider file-descriptor surface, while ACR rejects much of it while compiling.
+
+## Before You Start
+
+- Install Alien on Linux, or build it from source. The commands below use `build/alien` from a repository checkout, and they work the same way with an installed `alien`.
+- To link on Windows, install Visual Studio with the C++ tools and use an **x64 Native Tools** prompt. That prompt puts `link.exe` and the Windows SDK libraries on the path. `lld-link` comes with LLVM, or with the Visual Studio C++ Clang tools.
+- To link and run without Windows, install LLVM, the MinGW-w64 x86-64 import libraries and Wine instead.
+- Only x64 console programs exist. There's no 32-bit target, no ARM64 Windows target and no GUI subsystem support.
+- The project does not claim a minimum Windows version. Its own checks run on hosted Windows machines, as [How Windows Is Tested](#how-windows-is-tested) explains.
+
+## A Stock Program
+
+Save this as `hello.aln`. The program prints one line and exits with status 0.
+
+<!-- guide-test: file hello.aln -->
+```aln
+(def xa-cli-main () -> i64 !io
+  (print "Hello, Windows!")
+  0)
+```
+
+Compile it on Linux. The compiler needs no Windows tools for this step, and `--target win64` is short for `x86-64-pc-windows-msvc`.
+
+<!-- guide-test: compile-hello -->
+```sh
+build/alien --target win64 --file hello.aln --out-obj hello.obj
+```
+
+Copy `hello.obj` to Windows and link it there. With Microsoft's linker, the program carries no C runtime at all, so you name the entry point yourself.
+
+<!-- guide-test: link-hello-msvc -->
+```bat
+link.exe /nologo /subsystem:console /entry:main /nodefaultlib ^
+  /out:hello.exe hello.obj kernel32.lib ws2_32.lib bcrypt.lib
+.\hello.exe
+```
+
+With `lld-link`, link the static C runtime instead. It provides the entry point, so you must not add `/entry:main` or `/nodefaultlib` here.
+
+<!-- guide-test: link-hello-lld -->
+```bat
+lld-link.exe /nologo /subsystem:console /out:hello.exe hello.obj ^
+  kernel32.lib ws2_32.lib bcrypt.lib libcmt.lib
+.\hello.exe
+```
+
+Both print `Hello, Windows!`. Continuous integration runs both recipes on real Windows, and the guide test checks these lines against the workflow that runs them.
+
+- Always link all three system libraries. The Alien runtime imports from `kernel32`, `ws2_32` and `bcrypt` even when your program only prints.
+- Do not add `/cetcompat` to a stock program. Stock code makes no shadow-stack promise, and only actor programs claim that compatibility.
+- `--bin` and `--out-elf` don't apply to Windows. The compiler says so and names `--out-obj` as the alternative.
+- `--link-exe` compiles and links in one step when `lld-link` or `link.exe` is on the path and the linker can find the SDK libraries plus `libcmt.lib`. On a Linux machine without those libraries, `--out-obj` is the reliable route.
+
+### Link and Run It Without Windows
+
+`lld-link` also runs on Linux, and the MinGW-w64 import libraries stand in for the SDK ones. Wine then runs the result.
+
+Set `WIN64_LIBS` if your distribution keeps those libraries somewhere else.
+
+<!-- guide-test: wine-hello -->
+```sh
+WIN64_LIBS=${WIN64_LIBS:-/usr/x86_64-w64-mingw32/lib}
+lld-link /nologo /subsystem:console /entry:main /nodefaultlib \
+  /out:hello.exe hello.obj \
+  "$WIN64_LIBS/libkernel32.a" "$WIN64_LIBS/libws2_32.a" \
+  "$WIN64_LIBS/libbcrypt.a"
+wine hello.exe
+```
+
+Wine is a reimplementation of Windows, not Windows itself. It's good for a quick check, but a program that matters should also run on a real Windows machine.
+
+## An Actor Program
+
+Actors need `--acr`. Save this as `actors.aln`. The program spawns one actor, sends it a message and prints the reply.
+
+<!-- guide-test: file actors.aln -->
+```aln
+(def echo ((parent pid)) !actors
+  (send parent (recv)))
+
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((worker (spawn echo (list (self))))
+         (_ (send worker "ping")))
+    (print (recv))
+    0))
+```
+
+Compile it on Linux with `--acr`. Add `--lib-dir lib` when the program imports a library, as the socket examples in the test do.
+
+<!-- guide-test: compile-actors -->
+```sh
+build/alien --acr --target win64 \
+  --file actors.aln --out-obj actors.obj
+```
+
+Actor programs need three things that stock programs don't. They need `synchronization.lib`, an 8 MiB main stack and `/cetcompat`, which marks the image as safe for hardware shadow stacks.
+
+<!-- guide-test: link-actors-msvc -->
+```bat
+link.exe /nologo /subsystem:console /entry:main /nodefaultlib ^
+  /cetcompat /stack:8388608 /out:actors.exe actors.obj ^
+  kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib
+.\actors.exe
+```
+
+<!-- guide-test: link-actors-lld -->
+```bat
+lld-link.exe /nologo /subsystem:console /cetcompat ^
+  /stack:8388608 /out:actors.exe actors.obj kernel32.lib ^
+  ws2_32.lib bcrypt.lib synchronization.lib libcmt.lib
+.\actors.exe
+```
+
+Both print `ping`. The same program cross-links on Linux and runs under Wine.
+
+<!-- guide-test: wine-actors -->
+```sh
+WIN64_LIBS=${WIN64_LIBS:-/usr/x86_64-w64-mingw32/lib}
+lld-link /nologo /subsystem:console /entry:main /nodefaultlib \
+  /cetcompat /stack:8388608 /out:actors.exe actors.obj \
+  "$WIN64_LIBS/libkernel32.a" "$WIN64_LIBS/libws2_32.a" \
+  "$WIN64_LIBS/libbcrypt.a" "$WIN64_LIBS/libsynchronization.a"
+wine actors.exe
+```
+
+- Green actors run on Windows fibers, and worker threads wait with `WaitOnAddress`. The [ACR Reference](acr.md#6-native-windows-x64-x86-64-pc-windows-msvc) covers the runtime's internals.
+- Set `ALIEN_ACR_WORKERS` in the environment of the running program to choose how many worker threads it starts. The `--acr-workers` flag doesn't apply to a Windows object, and the compiler rejects it.
+
+## Compiler Flags
+
+- **Stock** accepts `-O0`, `-O1`, `-O2` and `-Os`. It also accepts `-g`, `--caps`, `--check-contracts`, `--otel` and `--verify-ir`.
+- **ACR** accepts `--file`, `--out-obj`, `--link-exe`, `--gc-size`, `--strict-types`, `--fp-contract`, `--caps all`, `--opt-notes`, `-O1` and `-O2`. Almost everything else fails closed.
+  - `-O0` and `-Os` give `--acr on x86-64-pc-windows-msvc supports -O1 and -O2 only`.
+  - `-g`, `--check-contracts` and a `--caps` list other than `all` give one shared error naming all three.
+  - `--lib`, `--hidden`, `--freestanding`, `--otel` and the other object shapes give `--acr on x86-64-pc-windows-msvc supports --file, --out-obj, --link-exe, --gc-size, --strict-types, --fp-contract and -O2`.
+- **Debug information is DWARF, not PDB.** A stock `-g` object carries eight `.debug_*` sections, so LLVM tools can read it and the Visual Studio debugger cannot use it as native symbols. `-g` with `--link-exe` is an error that points at `lld-link /debug:dwarf`. See [Debug Info](debug-info.md).
+- **Typed Alien-S doesn't target Windows.** `--alien-s` is rejected for this target, as are `--hidden` and `--function-sections`.
+
+## What Works
+
+The lists below come from probe programs. The test compiles them for stock and ACR and runs the successful builds under Wine when the tools are available. Calls that ACR rejects are compiled individually.
+
+### Works in Both Runtimes
+
+- **Pure computation.** Lists, maps, vectors, exact integers, strings, `f64` arithmetic and packed vectors behave as they do on Linux. The garbage collector and `xa-try` error handling work too.
+- **Console I/O.** `print` writes to standard output and `print-err` to standard error. `read-line` strips LF or CRLF, returns `""` for an empty line and returns a final unterminated line as it is.
+- **Arguments, clocks and randomness.** `sys-argv`, `sys-time-ns`, `sys-wall-seconds` and `sys-random-bytes` all work. Randomness comes from `BCryptGenRandom`.
+- **Whole-file operations.** `read-file`, `write-file`, `append-file`, `sys-stat`, `sys-lstat`, `sys-mkdir`, `sys-rename`, `sys-rename-noreplace`, `sys-unlink` and `sys-getcwd` work. Directory listing works too, through both `sys-readdir` and `sys-readdir-result`.
+- **A small file-descriptor surface.** `fd-open` with exclusive creation, `fd-close`, `fd-fsync`, `fd-fdatasync`, `sys-fd-read-bytes` and `sys-fd-write-bytes` work in both.
+- **Timers for the calling actor.** `recv-timeout` and the `:after` clause of `recv-match` honour their deadlines in both runtimes, although only ACR gives you another actor to hear from.
+- **Parallel forms return correct results.** `par-let`, `future` and `force`, `pmap`, `pmap-vec` and `pfold` keep their order in both. Only ACR spreads the work over threads, because the stock pool can't start a worker and falls back to the calling thread.
+- **Hashes and ciphers.** SHA-256, HMAC-SHA256, HKDF, SHA-1, SHA-384, SHA-512, BLAKE2b, Keccak, CRC32 and CRC32C give the same answers as on Linux. ChaCha20-Poly1305 and AES-GCM seal and open correctly. See the [cryptography audit scope](designs/crypto/crypto-audit-scope.md), because none of this is externally audited or FIPS validated.
+- **Pure libraries.** A library that only computes, such as `json`, works unchanged. Libraries break when they reach an operating system call that Windows doesn't have yet.
+
+### Needs `--acr`
+
+- **Actors.** `spawn`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, links and supervisors work. A crashing actor produces a `down` message instead of taking the process with it.
+- **Sockets and HTTP.** The `acr_net` TCP and UDP calls work over IPv4 and IPv6 loopback, including listeners on port 0, peer addresses and datagrams. Networking uses Winsock2 directly. An `acr-http-serve` server also answers a request, provided its listeners don't try to share a port.
+- **Real parallelism.** The green-actor scheduler runs parallel work across worker threads.
+
+### Stock Only
+
+- **C libraries and foreign calls.** `--lib`, `export-c` and `extern-c` belong to stock, as [Libraries and C](#libraries-and-c) explains.
+- **Memory-mapped files.** `mmap-file` reads the file. ACR rejects it while compiling.
+- **The wider descriptor surface.** Positional reads and writes, `fd-fstat`, `fd-fstatat`, `fd-size`, `fd-ftruncate`, `fd-write-append`, `fd-renameat2`, `fd-unlinkat` including directory removal, `fd-openat` from the current directory and `sys-eaccess-x` work in stock. ACR rejects them while compiling.
+
+## What Doesn't Work, and What You See
+
+The two runtimes fail in different ways, and you should know that before you debug anything.
+
+ACR checks the program while compiling. An unsupported call stops the build with a message that names the runtime routine behind it.
+
+<!-- guide-test: file subprocess.aln -->
+```aln
+(def xa-cli-main () -> i64 (!io !exec)
+  (print (sys-exec (list "cmd.exe" "/c" "echo hi") ""))
+  0)
+```
+
+<!-- guide-test: unsupported-acr -->
+```sh
+build/alien --acr --target win64 --file subprocess.aln \
+  --out-obj subprocess.obj
+```
+
+That command fails, on purpose.
+
+<!-- guide-test: output unsupported-acr -->
+```text
+LispError: acr-coff: unsupported Windows user target: rt_acr_io_sys_exec
+```
+
+Stock is quieter, which makes it more dangerous. A stock program usually compiles, and the missing piece shows up while the program runs, as `-38`, as `nil`, or as an error.
+
+- **Subprocesses don't work in either runtime.**
+  - ACR rejects `sys-exec` and `proc-spawn` while compiling.
+  - Stock compiles them and raises `File I/O error` at run time.
+  - `sh/getenv` fails for the same reason, so a Windows program can't read its own environment through the standard library. The runtime still reads its own variables, such as `ALIEN_ACR_WORKERS`, directly from Windows.
+- **Stock actor threads don't run.** `spawn` raises `Thread spawn/pool error`, so actors, links, supervisors, sockets and distributed nodes all stop there. Parallel forms don't raise, because an empty pool makes them compute on the calling thread. That keeps the answer right, but it also means a stock benchmark measures one thread whatever the program asked for. Use `--acr` when the work itself matters.
+- **Some descriptor calls aren't there in either runtime.** Reading a directory through a descriptor, `fd-mkdirat`, `fd-fsync-dir`, `fd-fallocate`, `fd-flock`, descriptor memory mapping and `sys-rename-exchange` don't work. Stock returns `-38`, and ACR rejects them while compiling.
+  - `fd-open` also refuses the `NONBLOCK`, `NOFOLLOW`, `REGONLY` and `DIRECTORY` flags with `-38`, so you can't open a directory. Exclusive creation does work.
+  - Positional I/O, metadata through a descriptor and truncation belong to stock alone, as the list above says.
+- **Symlinks can't be inspected.** ACR rejects `sys-readlink` while compiling, and stock returns `nil`. The `fs_safe` library needs that call, so it doesn't build under ACR, and its canonicalization reports that the current directory isn't reachable in stock.
+- **Name resolution stays local.** `acr-dns-resolve` handles IPv4 and IPv6 literals plus `localhost`. Any other hostname returns `nil`, because the Windows build never reads `/etc/hosts` or talks to a name server.
+- **AlienWeb doesn't build, although HTTP does.** A plain `acr-http-serve` server works, but listeners can't share an address and port on Windows, so a `SO_REUSEPORT` group of more than one fails to start. The AlienWeb server goes further and reaches sendfile, and ACR stops with `unsupported Windows user target: rt_acr_tcp_sendfile`. Signal handling is missing in the same way, as `rt_acr_signal_arm`.
+- **Distributed actors don't work.** ACR rejects `node-listen` and `make-pid` while compiling. Stock reads `ALIEN_NODE_COOKIE` from Windows now, and then fails with `Thread spawn/pool error` because it can't start the accept thread.
+- **Linux and POSIX machinery is absent.** Unix domain sockets, shared-memory rings and raw `io_uring` don't exist here. ACR rejects them while compiling, while stock returns `nil` or an unavailable handle.
+- **There's no JIT and no sandbox.** A program that needs `!jit` fails with `capability not supported on target: jit` under both runtimes.
+
+Nothing in this section comes with a date. Treat it as the current state and check the probe test if you need to know whether it changed.
+
+## Libraries and C
+
+Stock can build a C library. Save this as `fib.aln`.
+
+<!-- guide-test: file fib.aln -->
+```aln
+(def fib ((n i64) (a i64) (b i64)) -> i64
+  (if (<= n 0) a (fib (- n 1) b (+ a b))))
+
+(def entry ((n i64)) -> i64 (fib n 0 1))
+
+(export-c "alien_fib" entry ((n i64)) -> i64)
+```
+
+Compile the object and its header together.
+
+<!-- guide-test: compile-lib -->
+```sh
+build/alien --target win64 --lib --file fib.aln \
+  --out-obj fib.obj --emit-header fib.h
+```
+
+Link `fib.obj` into a C or C++ host with the same three system libraries. The host calls `alien_lib_init()` first, detaches each calling thread with `alien_lib_thread_detach()`, and calls `alien_lib_shutdown()` last. Continuous integration builds exactly that shape with `cl.exe` and runs it.
+
+- The header declares your exports plus six lifecycle functions. The POSIX `ext-bytes` host-mapping exports aren't part of a Windows library.
+- `extern-c` works in stock, so a program can call `GetCurrentProcessId` or any other Win32 function you declare. Raw-pointer `ffi-*` forms also compile in stock.
+- ACR refuses all of it. `extern-c` gives `acr-coff: unsupported instrumentation or foreign interface`, and `--lib` isn't an accepted flag.
+- A DLL needs explicit exports. Link one with `/dll /noentry` and pass `/export:` for each lifecycle function and each of your own, because a COFF object doesn't mark them for you. `--link-shared` doesn't add those exports today, so the DLL it produces exports nothing.
+- When you unload a DLL, join every thread that called into it first. Then shut the library down and unload it.
+
+The [Multi-Target Guide](multi-target.md) owns the full C ABI, including argument limits, error sentinels and callbacks.
+
+## How Windows Differs From Linux
+
+- **Paths belong to Windows.** Alien sends UTF-8 strings to the wide Win32 entry points as UTF-16, so a path doesn't depend on the console code page, and long paths get the prefix Windows needs. Both separators work in the paths you pass, while `sys-getcwd` and the first entry of `sys-argv` come back with backslashes and a drive letter. A component that Windows would quietly change, such as one ending in a dot or a space, is refused instead. The [API reference](api-reference.md) has the full path rules, including what a concurrent change can redirect.
+- **Text stays bytes.** `write-file` writes exactly what you gave it and `print` ends a line with LF, with no CRLF translation anywhere. `read-line` is the one exception, and it strips a trailing CRLF for you.
+- **Arguments keep their shape.** The runtime parses the Windows command line itself, so arguments with spaces, quotes, a trailing backslash, an empty argument and non-ASCII text all arrive intact. Continuous integration checks that on real Windows.
+- **Permission bits are a summary.** Windows doesn't store POSIX modes, so `sys-stat` reports `0100644` for an ordinary file and `0100444` for a read-only one. Don't build a security check on that number.
+- **Error numbers are translated.** Descriptor calls return negative POSIX-style numbers, so a missing file is `-2` and an unsupported call is `-38`. The original Win32 error doesn't reach your program.
+- **Errors are often blunt.** Several missing stock features raise `File I/O error` with no detail. When you see that on Windows and not on Linux, suspect this guide's missing list before you suspect your code.
+- **Deep recursion ends cleanly.** A program that recurses too far raises a catchable `Stack overflow` instead of crashing the process, in both runtimes.
+- **Hashes run in software.** The Windows runtime leaves out the System V SHA-NI and SSE4.2 leaves, so SHA-256, SHA-1 and CRC32C take portable paths. Results match Linux, but don't carry a Linux hash benchmark over to Windows.
+- **A compiled program can't shell out.** It also can't read its environment through `sh` or use the JIT, whatever tools sit beside it. Programs that lean on `lib/sh.aln` need real changes, not a flag.
+
+## Native Tools
+
+On Linux, bare `make windows-host` cross-builds COFF `.obj` files. Pass `WINDOWS_HOST_FLAGS='--linker ... --lib-path ...'` to also link `alien.exe`, `alien-run.exe`, `alien-fmt.exe` and `alien-compiler.exe`. The tools have run only under Wine, and no package is published.
+
+- The driver accepts a closed set of options. It compiles one file to an object, links a console program through `link.exe` or `lld-link.exe`, runs scripts and formats them.
+- Libraries, other targets, `-O0`, `-Os`, debug information and `--caps` aren't in that set. Some macros aren't either, because Windows has no in-process sandbox for the compiler to evaluate them in.
+- Cross-compile anything you intend to ship. The [native host build](multi-target.md#native-windows-x64-host-build) owns the build commands, the linking contract and the exact limits.
+
+## How Windows Is Tested
+
+Real Windows decides what ships, and the two runtimes don't get the same amount of it. You should know that difference before you rely on either one.
+
+- **Stock runs on code changes.** The `windows-x64-stock` job in [`multi-target.yml`](../.github/workflows/multi-target.yml) runs for code changes pushed to `main` or opened as pull requests. Eligible docs and image-only changes go through `docs-fast`. The stock job links programs at `-O1`, `-O2` and `-Os` with both linkers, runs them on Windows 2025, links a `--lib` object into a C host, and checks that the disabled installer still refuses to run.
+- **ACR runs when someone asks for it.** [`windows-acr.yml`](../.github/workflows/windows-acr.yml) starts from a manual dispatch or a `win-acr-live-*` branch, not from an ordinary merge. It cross-builds 18 actor programs on Linux, links them with both linkers at `-O1` and `-O2`, and runs the live suite on a hosted Windows machine. The same job runs a stock file test there, because Wine doesn't enforce the Windows path limit.
+- **Strict CET requires active shadow stacks.** When strict shadow stacks are inactive, the runner prints a specific skip line for `fiber-abi/strict-cet`. The CI job checks the log against the runner's case count. Every counted case must pass except for that one exact skip. Coverage notes and reported child skips stay outside the case count.
+- **The native tools have no real Windows coverage at all.** Their suite adapts the tool sources and compiles three of them on Linux, and it drives them under Wine when Wine is present.
+- **Objects get checked on Linux too.** The multi-target suites validate COFF structure, unwind records and DWARF sections with LLVM tools, and they run some linked programs under Wine when Wine and the MinGW import libraries are installed. Those Wine checks print a skip line in continuous integration, because that image doesn't install Wine.
+- **This guide has its own test.** [`win64_guide_test.aln`](../tests/multi_target/platforms/win64_guide_test.aln) extracts the commands above, runs the Linux and Wine ones, checks the Windows link lines against the two workflows, and compiles the feature probes for both runtimes. It runs with the other multi-target suites, where the Wine steps skip visibly.
+
+Wine deserves one more warning. Its fibers, sockets and scheduling aren't the real thing, and the project has seen Wine-only timeouts and CPU-share failures in programs that pass on Windows. A Wine failure is a reason to test on Windows. It isn't proof by itself.
+
+## Reporting a Problem
+
+Open an issue at [github.com/alienlang/alien/issues](https://github.com/alienlang/alien/issues). A Windows report is much easier to act on when it answers these questions.
+
+- **Which runtime, and which link recipe?** Stock or `--acr`, `link.exe` or `lld-link`, and the exact compiler and linker commands. Optimization level matters too.
+- **What did the program look like?** The smallest `.aln` file that still shows the problem.
+- **What happened, word for word?** The full error, the exit status and any output. For a compile failure, the first `unsupported Windows user target` line is the useful part.
+- **Real Windows or Wine?** The Windows version, or the Wine version, plus whether the same program works on Linux.
+- **Which Alien?** The release, or the commit of the checkout you built from.
+
+If a feature in the missing list blocks you, say which program needs it. That carries more weight than a request for the feature in the abstract.

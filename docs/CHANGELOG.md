@@ -234,6 +234,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **Training VRAM:** Reduce the static arena with split master weights, lifetime-based workspace reuse and smaller
   FP8 buffers. Preserve exact FP32 bits at BF16 midpoint ties, reject shared-region size overflow, and check W1-W4
   planner sizes against fresh typed Lean extraction.
+- **A Windows x64 guide that a test keeps honest:** [`docs/windows.md`](windows.md) now holds the whole story in one place, from cross-compiling on Linux and linking with `link.exe` or `lld-link` to what each runtime supports. Actors and sockets need `--acr`, because stock actor threads don't run on Windows, and neither runtime can start a subprocess. A new suite extracts the guide's commands, runs the Linux and Wine ones, checks the Windows link lines against the workflows that run them, and compiles a probe for each group of runtime features under both runtimes.
 - **ML runtime daemon request path in Typed Alien-S:** Argument and state checks of the control verbs, their error replies,
   `KERNEL_LOAD` checks and the whole `KERNEL_LIST` reply now come from the daemon leaves, and request parsers read the
   tokens in place instead of copying them. This removes about 320 lines of C from `ext/ml/alien_ml_rt.c`. Replies are

@@ -4,7 +4,7 @@ Choose one method below. The [prebuilt toolchains](https://github.com/alienlang/
 
 - **Linux:** x86-64 or ARM64.
 - **macOS:** Apple Silicon, macOS 14 or later. Install the Xcode Command Line Tools to link programs. The shell installer detects Apple Silicon even under Rosetta.
-- **Windows and Intel Macs:** no native packages. On Windows, use a supported Linux environment such as WSL 2. You can also [cross-compile Windows x64 programs](multi-target.md#optional-host-link-convenience-flags-alien-cli) from Linux or macOS. The Windows installer is disabled until [native tools pass their release checks](designs/compiler/release-distribution.md#windows-promotion-checklist). See [Windows file access](https://github.com/alienlang/alien/issues/16) and [Unicode paths](https://github.com/alienlang/alien/issues/17).
+- **Windows and Intel Macs:** no native packages. On Windows, use a supported Linux environment such as WSL 2. You can also [cross-compile Windows x64 programs](windows.md) from Linux or macOS. The Windows guide says which runtime features work there. The Windows installer is disabled until [native tools pass their release checks](designs/compiler/release-distribution.md#windows-promotion-checklist). See [Windows file access](https://github.com/alienlang/alien/issues/16) and [Unicode paths](https://github.com/alienlang/alien/issues/17).
 
 ## Shell Installer
 

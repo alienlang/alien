@@ -34,7 +34,7 @@ This guide describes the checked-in APIs. The [design](designs/web/alien-web-des
 
 ## Quick Start: HTTP/1.1, JSON, and HTML
 
-Run from the repository root on Linux with `build/alien` available. See the [repository quickstart](../README.md#quickstart) if you need to build the compiler first. Save this as `web-demo.aln`:
+Run from the repository root on Linux with `build/alien` available. This quick start doesn't build for Windows yet, because the server reaches sendfile and port-sharing listeners. See the [Windows guide](windows.md). See the [repository quickstart](../README.md#quickstart) if you need to build the compiler first. Save this as `web-demo.aln`:
 
 ```lisp
 (import result :as res)

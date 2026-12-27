@@ -54,7 +54,7 @@ Alien supports **16 canonical targets**: 12 hosted native/WebAssembly/AlienOS ta
   - **Accepted Aliases:** `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64`
   - **Object Format:** `COFF64`
   - **Symbol Prefix:** *(none)*
-  - **Default Mode & Target Restrictions:** `.obj` for host linking with the Win64 ABI (supports `-g` DWARF 4 debug sections and compact 8B/cell lazy static-quote DAG unpacking into zero-on-disk `.bss`); no `--out-elf`
+  - **Default Mode & Target Restrictions:** `.obj` for host linking with the Win64 ABI (supports `-g` DWARF 4 debug sections and compact 8B/cell lazy static-quote DAG unpacking into zero-on-disk `.bss`); no `--out-elf`, and stock actor threads don't run, so actors and sockets need `--acr` ([Windows guide](windows.md))
 - **`wasm32-unknown-unknown`:**
   - **Accepted Aliases:** `wasm32`, `wasm32-web`
   - **Object Format:** `WebAssembly`
@@ -262,12 +262,7 @@ The `alien` CLI can emit a temporary `.o` and invoke host `cc` or `ar` directly 
 
 For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`) for CLI linking. `--android-api` defaults to 26. For COFF objects, use a Win64-compatible toolchain and link the required Windows import libraries. Neither WebAssembly target takes `--link-*` flags.
 
-**Windows x64 linking:** build `app.obj` on Linux or macOS with `alien --target win64 --file app.aln --out-obj app.obj`. In an x64 Native Tools prompt on Windows, use either recipe. `lld-link` comes with LLVM or the Visual Studio C++ Clang tools. CI runs both.
-
-```bat
-link.exe /subsystem:console /entry:main /nodefaultlib app.obj kernel32.lib ws2_32.lib bcrypt.lib
-lld-link.exe /subsystem:console app.obj kernel32.lib ws2_32.lib bcrypt.lib libcmt.lib
-```
+**Windows x64 linking:** see the [Windows guide](windows.md). It carries the `link.exe` and `lld-link` recipes for stock and actor programs, which differ in stack size, shadow-stack marking and system libraries, plus what each runtime supports. Stock recipes don't cover actors, and a DLL needs explicit `/export:` flags that `--link-shared` doesn't add yet.
 
 **Linux host linking contract:**
 
