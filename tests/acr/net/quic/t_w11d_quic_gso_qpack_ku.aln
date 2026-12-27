@@ -144,9 +144,44 @@
 ;; 2. RFC 9204 QPACK Dynamic Table Unit, Security & Live HTTP/3 Tests
 ;; ============================================================================
 
+;; Lowest static index from i up that has this name.
+(def- qpack-first-name ((name str) (i i64)) -> i64
+  (if (equal (qp/qpack-static-name i) name) i (qpack-first-name name (fx+ i 1))))
+
+;; Static entries i .. 98: a pair is found at its own index, a name alone at the first entry of that name, and a name
+;; with another ending or middle nowhere; both encoders use the index.
+(def- qpack-static-lookups ((i i64)) -> bool
+  (if (fx> i 98) t
+    (let* ((e (qp/qpack-static-entry i)) (nm (car e)) (m (fxshr (len nm) 1)) (hs (list e)))
+      (check "QPACK static pair" (fx= (qp/qpack-static-find nm (cdr e) t) i))
+      (check "QPACK static name" (fx= (qp/qpack-static-find nm "no such value" nil) (qpack-first-name nm 0)))
+      (check "QPACK static miss"
+        (and (fx= (qp/qpack-static-find nm "no such value" t) -1) (fx= (qp/qpack-static-find (cat nm "x") "" nil) -1)
+             (fx= (qp/qpack-static-find (cat (sub nm 0 m) "_" (sub nm m (len nm))) "" nil) -1)))
+      (check "QPACK static field line"
+        (and (equal (qp/qpack-encode-field-section-static hs) (cat (bytes-byte 0) (bytes-byte 0) (qp/qpack-encode-int 192 6 i)))
+             (equal (qp/qpack-decode-field-section-static (qp/qpack-encode-field-section-static hs)) hs)))
+      (qpack-static-lookups (fx+ i 1)))))
+
+;; A decoder table has no reverse maps until its first encoder-side insert, which must index the entries before it too. A
+;; name reference past the 4-bit prefix (content-type, 44) takes a continuation byte.
+(def- qpack-late-index () -> bool
+  (let* ((ht (huff/acr-huff-build-table)) (t0 (qp/qpack-table-set-cap (qp/qpack-table-new 256 4) 256))
+         (ins (cat (qp/qpack-enc-insert-literal "x-a" "1" nil ht) (qp/qpack-enc-insert-literal "x-b" "2" nil ht)))
+         (t1 (if (null t0) nil (qp/qpack-table-insert (qp/qpackstreamres-tbl (qp/qpack-apply-encoder-stream t0 ins)) "x-a" "3")))
+         (hs (list (cons "content-type" "application/json; charset=utf-8"))) (w (qp/qpack-encode-field-section-static hs)))
+    (check "QPACK late index"
+      (and (not (null t1)) (fx= (qp/qpack-table-find t1 "x-a" "1" t) 0) (fx= (qp/qpack-table-find t1 "x-b" "" nil) 1)
+           (fx= (qp/qpack-table-find t1 "x-a" "" nil) 2)))
+    (check "QPACK long name reference"
+      (and (equal (sub w 0 4) (cat (bytes-byte 0) (bytes-byte 0) (qp/qpack-encode-int 80 4 44)))
+           (equal (qp/qpack-decode-field-section-static w) hs)))))
+
 ;; Test QPACK dynamic table FIFO, eviction, RIC coding, encoder/decoder streams, Huffman & rejections.
 (def- test-qpack-units () -> i64
   (let* ((t0 (qp/qpack-table-new 256 4))
+         (_s0 (qpack-static-lookups 0))
+         (_s1 (qpack-late-index))
          (t1 (qp/qpack-table-set-cap t0 128))
          (_c0 (check "QPACK set-cap <= max-cap ok" (not (null t1))))
          (_c1 (check "QPACK set-cap > max-cap rejected" (null (qp/qpack-table-set-cap t0 257))))

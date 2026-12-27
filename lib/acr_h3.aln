@@ -78,36 +78,54 @@
     (let ((e (q/quic-vlq-encode v)))
       (if (null e) (error "acr_h3: varint out of range") e)))
 
-  ;; Encode SETTINGS identifier/value pairs.
-  (def- enc-settings ((ps (list (pair i64 i64))) (acc (list str))) -> str
-    (if (null ps) (bytes-concat (reverse acc))
-      (enc-settings (cdr ps) (cons (cat (vlq (car (car ps))) (vlq (cdr (car ps)))) acc))))
+  ;; Append v as a varint; only values past two bytes need the shared encoder.
+  (def- push-vlq ((sb !strbuf) (v i64)) -> !strbuf
+    (cond
+      ((or (fx< v 0) (fx>= v 16384)) (strbuf-push-str! sb (vlq v)))
+      ((fx< v 64) (strbuf-push-byte! sb v))
+      (t (strbuf-push-u16! sb (fxor (fxor 64 (fxshr v 8)) (fxshl (fxand v 255) 8))))))
+
+  ;; Append SETTINGS identifier/value pairs.
+  (def- enc-settings ((sb !strbuf) (ps (list (pair i64 i64)))) -> !strbuf
+    (if (null ps) sb
+      (enc-settings (push-vlq (push-vlq sb (car (car ps))) (cdr (car ps))) (cdr ps))))
 
   ;; Frame type and payload of a frame.
   (def- frame-parts ((f H3Frame)) -> (pair i64 str)
     (match f
       ((H3Data d) (cons 0 d))
       ((H3Headers b) (cons 1 b))
-      ((H3Settings ps) (cons 4 (enc-settings ps nil)))
+      ((H3Settings ps) (cons 4 (strbuf-to-str (enc-settings (strbuf-new 32) ps))))
       ((H3Goaway id) (cons 7 (vlq id)))
       ((H3CancelPush id) (cons 3 (vlq id)))
       ((H3MaxPushId id) (cons 13 (vlq id)))
       ((H3Unknown ft p) (cons ft p))))
 
+  ;; Buffer size for an n-byte payload behind a one-byte type: exact, so that a large body is written once.
+  (def- frame-size ((n i64)) -> i64
+    (fx+ n (cond ((fx< n 64) 2) ((fx< n 16384) 3) ((fx< n 1073741824) 5) (t 9))))
+
+  ;; Buffer size for all frames of fs, a guess for the small control frames.
+  (def- frames-cap ((fs (list H3Frame)) (acc i64)) -> i64
+    (if (null fs) acc
+      (frames-cap (cdr fs)
+        (fx+ acc (match (car fs) ((H3Data d) (frame-size (len d))) ((H3Headers b) (frame-size (len b))) (_ 48))))))
+
+  ;; Append type varint, length varint and payload of a frame.
+  (def- push-parts ((sb !strbuf) (p (pair i64 str))) -> !strbuf
+    (strbuf-push-str! (push-vlq (push-vlq sb (car p)) (len (cdr p))) (cdr p)))
+
+  ;; Append each frame of fs.
+  (def- push-frames ((sb !strbuf) (fs (list H3Frame))) -> !strbuf
+    (if (null fs) sb (push-frames (push-parts sb (frame-parts (car fs))) (cdr fs))))
+
   ;; Wire encoding: type varint, length varint, payload.
-  (def h3-encode-frame ((f H3Frame)) -> str
-    (let ((p (frame-parts f)))
-      (cat (vlq (car p)) (vlq (len (cdr p))) (cdr p))))
+  (def h3-encode-frame ((f H3Frame)) -> str (let ((p (frame-parts f)))
+      (strbuf-to-str (push-parts (strbuf-new (frame-size (len (cdr p)))) p))))
 
-  ;; Append type varint, length varint, and payload of each frame into a single reversed chunk list.
-  (def- h3-enc-parts ((fs (list H3Frame)) (acc (list str))) -> (list str)
-    (if (null fs) (reverse acc)
-      (let ((p (frame-parts (car fs))))
-        (h3-enc-parts (cdr fs) (cons (cdr p) (cons (vlq (len (cdr p))) (cons (vlq (car p)) acc)))))))
-
-  ;; Concatenated wire encoding of several frames in a single bytes-concat allocation.
+  ;; Concatenated wire encoding of several frames in a single buffer.
   (def h3-encode-frames ((fs (list H3Frame))) -> str
-    (if (null fs) "" (bytes-concat (h3-enc-parts fs nil))))
+    (strbuf-to-str (push-frames (strbuf-new (frames-cap fs 0)) fs)))
 
   ;; True for identifiers reserved for greasing (0x1f * N + 0x21).
   (def- reserved-id ((v i64)) -> bool (and (fx>= v 33) (fx= (fxmod (fx- v 33) 31) 0)))
@@ -239,38 +257,28 @@
   (def- control-preface ((qcap i64) (qblocked i64)) -> str
     (cat (bytes-byte 0) (h3-encode-frame (our-settings qcap qblocked)) (h3-encode-frame (H3Unknown 33 "grease"))))
 
-  ;; Lowercase ASCII header names (RFC 9114 Section 4.2 requires lowercase field names).
-  (def- lower-loop ((s str) (i i64) (acc (list str))) -> str
-    (if (fx>= i (len s)) (bytes-concat (reverse acc))
-      (let ((c (byte s i)))
-        (lower-loop s (fx+ i 1) (cons (bytes-byte (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)) acc)))))
-
-  ;; Lowercase every header name.
+  ;; Lowercase every ASCII header name (RFC 9114 Section 4.2 requires lowercase field names).
   (def- lower-headers ((hs (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null hs) (reverse acc) (lower-headers (cdr hs) (cons (cons (lower-loop (car (car hs)) 0 nil) (cdr (car hs))) acc))))
+    (if (null hs) (reverse acc) (lower-headers (cdr hs) (cons (cons (bytes-ascii-downcase (car (car hs))) (cdr (car hs))) acc))))
 
-  ;; True for an RFC 9110 tchar that may appear in an HTTP/3 field name: lowercase letters, digits and
-  ;; !#$%&'*+-.^_`|~ (uppercase is malformed in HTTP/3, RFC 9114 Section 4.2).
-  (def- tchar-lower ((c i64)) -> bool
-    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
-        (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38) (fx= c 39) (fx= c 42) (fx= c 43)
-        (fx= c 45) (fx= c 46) (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 124) (fx= c 126)))
+  ;; Return t when c is an RFC 9110 tchar byte other than an upper-case letter.
+  (def- lower-tchar-p ((c i64)) -> bool
+    (and (h1x/tchar? c) (or (fx< c 65) (fx> c 90))))
 
-  ;; True when s[i..] is non-empty and made only of lowercase tchar bytes (an RFC 9110 token).
+  ;; True when s[i..] holds only lowercase RFC 9110 tchar bytes (uppercase is malformed in an HTTP/3 field name, RFC 9114
+  ;; Section 4.2).
   (def- token-lower ((s str) (i i64)) -> bool
     (cond
-      ((fx>= i (len s)) (fx> i 0))
-      ((tchar-lower (byte s i)) (token-lower s (fx+ i 1)))
+      ((fx>= i (len s)) t)
+      ((lower-tchar-p (byte s i))
+       (token-lower s (fx+ i 1)))
       (t nil)))
 
-  ;; True for any RFC 9110 tchar byte (including uppercase letters, used to validate :method).
-  (def- tchar ((c i64)) -> bool (or (and (fx>= c 65) (fx<= c 90)) (tchar-lower c)))
-
-  ;; True when s[i..] is non-empty and made only of RFC 9110 tchar bytes.
+  ;; True when s[i..] is non-empty and made only of RFC 9110 tchar bytes of either case (used to validate :method).
   (def- token-ok ((s str) (i i64)) -> bool
     (cond
       ((fx>= i (len s)) (fx> i 0))
-      ((tchar (byte s i)) (token-ok s (fx+ i 1)))
+      ((h1x/tchar? (byte s i)) (token-ok s (fx+ i 1)))
       (t nil)))
 
   ;; True for an ASCII letter (A-Z or a-z).
@@ -307,7 +315,7 @@
 
   ;; True when n is a valid field name: a lowercase token, or ':' followed by one for pseudo-headers.
   (def- name-ok ((n str)) -> bool
-    (if (pseudo-p n) (and (fx> (len n) 1) (token-lower (sub n 1 (len n)) 0)) (token-lower n 0)))
+    (let ((i (if (pseudo-p n) 1 0))) (and (fx> (len n) i) (token-lower n i))))
 
   ;; True for a byte allowed in a field value: HTAB, SP, VCHAR or obs-text (RFC 9110 Section 5.5).
   (def- value-byte ((b i64)) -> bool (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128)))
@@ -322,7 +330,7 @@
   ;; True when s is not a valid field-content sequence: a control byte (NUL, CR, LF and other CTLs, DEL)
   ;; or leading/trailing SP/HTAB makes the field malformed (RFC 9114 Sections 4.2 and 10.3).
   (def- has-ctl ((s str)) -> bool
-    (or (not (value-bytes s 0))
+    (or (not (value-bytes s (h1x/skip-printable-ascii s 0 (len s))))
         (and (fx> (len s) 0) (or (ows-byte (byte s 0)) (ows-byte (byte s (fx- (len s) 1)))))))
 
   ;; True when field names are lowercase RFC 9110 tokens, every value is valid field-content and every
@@ -342,8 +350,13 @@
   ;; True for connection-specific fields that make an HTTP/3 message malformed (RFC 9114 Section 4.2);
   ;; te is allowed only with the value "trailers".
   (def- conn-specific ((n str) (v str)) -> bool
-    (or (equal n "connection") (equal n "keep-alive") (equal n "proxy-connection") (equal n "transfer-encoding")
-        (equal n "upgrade") (and (equal n "te") (not (equal v "trailers")))))
+    (case (len n)
+      (2 (and (equal n "te") (not (equal v "trailers"))))
+      (7 (equal n "upgrade"))
+      (10 (or (equal n "connection") (equal n "keep-alive")))
+      (16 (equal n "proxy-connection"))
+      (17 (equal n "transfer-encoding"))
+      (t nil)))
 
   ;; True when every pseudo-header is one of allowed and appears once, no connection-specific field is present,
   ;; and te: trailers appears at most once and only when allow-te is t (requests only, RFC 9114 Sections 4.2 and 4.3).
@@ -364,20 +377,22 @@
   (def- count-field ((fs (list (pair str str))) (name str) (acc i64)) -> i64
     (if (null fs) acc (count-field (cdr fs) name (if (equal (car (car fs)) name) (fx+ acc 1) acc))))
 
-  ;; True when :authority and host headers (when present) are valid and consistent (RFC 9114 Section 4.3.1).
-  (def- host-authority-ok ((fs (list (pair str str)))) -> bool
-    (let ((ac (count-field fs ":authority" 0))
-          (hc (count-field fs "host" 0))
-          (au (h3-header-get fs ":authority"))
-          (ho (h3-header-get fs "host")))
-      (and (fx<= hc 1)
-           (or (fx= ac 0) (authority-ok au))
-           (or (fx= hc 0) (and (authority-ok ho)
-                               (or (fx= ac 0) (equal (lower-loop au 0 nil) (lower-loop ho 0 nil))))))))
+  ;; True when :authority and host headers (when present) are valid and consistent and host is not repeated (RFC 9114
+  ;; Section 4.3.1), in one pass; au and ho hold the values seen so far.
+  (def- host-authority-ok ((fs (list (pair str str))) (au (? str)) (ho (? str))) -> bool
+    (if (null fs)
+      (and (or (null au) (authority-ok au))
+           (or (null ho) (and (authority-ok ho)
+                              (or (null au) (equal au ho) (equal (bytes-ascii-downcase au) (bytes-ascii-downcase ho))))))
+      (let ((n (car (car fs))))
+        (cond
+          ((equal n "host") (if (null ho) (host-authority-ok (cdr fs) au (cdr (car fs))) nil))
+          ((and (null au) (equal n ":authority")) (host-authority-ok (cdr fs) (cdr (car fs)) ho))
+          (t (host-authority-ok (cdr fs) au ho))))))
 
   ;; True when :path is valid for the request scheme and method (RFC 9114 Section 4.3.1).
   (def- path-ok ((m str) (sc str) (p str)) -> bool
-    (let ((sl (lower-loop sc 0 nil)))
+    (let ((sl (bytes-ascii-downcase sc)))
       (and (fx> (len p) 0) (not (has-ws p))
            (or (not (or (equal sl "http") (equal sl "https")))
                (fx= (byte p 0) 47)
@@ -390,7 +405,7 @@
           (sc (h3-header-get fs ":scheme"))
           (p (h3-header-get fs ":path")))
       (and (fields-valid fs nil) (fields-allowed fs (list ":method" ":scheme" ":authority" ":path") nil t)
-           (token-ok m 0) (host-authority-ok fs)
+           (token-ok m 0) (host-authority-ok fs nil nil)
            (if (equal m "CONNECT")
              (and (fx= (count-field fs ":scheme" 0) 0) (fx= (count-field fs ":path" 0) 0)
                   (fx= (count-field fs ":authority" 0) 1) (has-port-p (h3-header-get fs ":authority")))
