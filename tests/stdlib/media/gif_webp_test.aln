@@ -1326,6 +1326,37 @@
 (def webp-alloc-ctl-cc () -> str (alloc-case (photo-256) 3 nil 1))
 (def webp-alloc-cc () -> str (alloc-case (photo-256) 3 nil 1895207))
 
+;; Appends k copies of chunk s to affine !strbuf sb (tail-recursive).
+(def- rep-chunk! ((sb !strbuf) (s str) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (rep-chunk! (strbuf-push-str! sb s) s (fx- k 1))))
+
+;; Builds a 64-item batch: one truncated VP8L followed by 63 references to a 2,048-frame WebP animation.
+(def- seq1-batch () -> (vec str)
+  (let* ((bad (cat "RIFF" (hex "12000000") "WEBPVP8L" (hex "050000002f0000000000")))
+         (anmf (cat "ANMF" (hex "1800000000000000000000000000000000000000") "VP8L" (hex "00000000")))
+         ((sb !strbuf) (strbuf-push-str! (strbuf-new 66000)
+                                         (cat "RIFF" (hex "24000100")
+                                              "WEBPVP8X" (hex "0a00000002000000000000000000")
+                                              "ANIM" (hex "06000000000000000000"))))
+         (anim (strbuf-to-str (rep-chunk! sb anmf 2048)))
+         (v (vec-make 64 anim)))
+    (vec-set v 0 bad)))
+
+;; Checks that single-thread batch decode returns the exact error on input 0 without parsing later headers.
+(def- seq1-err-ok? ((xs (vec str)) (th i64)) -> bool
+  (match (wa/webp-decode-batch-par xs th)
+    ((res/Err e) (equal e "webp: truncated transform list"))
+    ((res/Ok _) nil)))
+
+;; Single-thread batch-decode allocation guard for threads 1, 0, and -7 (checked by tests/run_pkg_test.aln).
+(def webp-alloc-ctl-seq1 () -> str
+  (if (fx= (vec-len (seq1-batch)) 64) "WEBP_ALLOC_CASE_OK" "WEBP_ALLOC_CASE_BAD_CTL"))
+(def webp-alloc-seq1 () -> str
+  (let ((xs (seq1-batch)))
+    (if (and (seq1-err-ok? xs 1) (seq1-err-ok? xs 0) (seq1-err-ok? xs -7))
+      "WEBP_ALLOC_CASE_OK"
+      "WEBP_ALLOC_CASE_BAD_SEQ1")))
+
 ;; Fills 143x1 opaque grayscale row (0..126 then 16 copies of 126) for tight max-out-bytes match-tail check.
 (def- fill-tight-cap-143! ((i i64) (buf !u8-vec)) -> !u8-vec
   (if (fx>= i 143) buf

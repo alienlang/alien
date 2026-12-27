@@ -11,7 +11,7 @@
           emit-op-exact-sb emit-op-exact-sb-at emit-alpha-exact-sb emit-alpha-exact-sb-at
           emit-pal-fused-riff
           emit-tokens-meta-sb emit-tokens-meta-hb-sb emit-subimage-bw
-          hist-tokens-single! build-meta-huff build-meta-huff-opts)
+          hist-tokens-single! build-meta-huff build-meta-huff-opts opaque)
 
   ;; Append-only header/sub-image bit writer tracking byte count against payload_cap (written < 0 on cap overflow).
   (struct BitW (acc (list str)) (written i64) (cap i64) (bb i64) (nb i64))
@@ -127,6 +127,10 @@
   ;; ---------------------------------------------------------------------------
   ;; BitWriter (headers & sub-images) and !strbuf transfer
   ;; ---------------------------------------------------------------------------
+
+  ;; Returns fresh record x through a one-element vec. On one path of a cold function this keeps -Os from also emitting
+  ;; an unboxed-return clone of the whole function.
+  (defmacro opaque (x) `(at (vec ,x) 0))
 
   ;; Creates an empty header bit writer bounded by payload byte cap.
   (def bitw-new ((cap i64)) -> BitW
@@ -254,6 +258,10 @@
       acc
       (count-nz freqs (fx+ i 1) end (if (fx> (i32-vec-ref freqs i) 0) (fx+ acc 1) acc))))
 
+  ;; Finds the first nonzero index in freqs[off..off+n).
+  (def- find-sole-nz ((freqs i32-vec) (off i64) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx> (i32-vec-ref freqs (fx+ off i)) 0)) i (find-sole-nz freqs off (fx+ i 1) n)))
+
   ;; Collects nonzero (freq << 16) | sym entries into out[0..m) for deterministic sorting.
   (def- collect-nz! ((freqs i32-vec) (off i64) (i i64) (n i64) (k i64) (out !i64-vec)) -> !i64-vec
     (if (fx>= i n)
@@ -331,10 +339,6 @@
       out
       (scatter-lens! leaves dep (fx+ i 1) m
                      (u8-vec-set out (fxand (i64-vec-ref leaves i) 65535) (i32-vec-ref dep i)))))
-
-  ;; Finds the first nonzero index in freqs[off..off+n).
-  (def- find-sole-nz ((freqs i32-vec) (off i64) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (fx> (i32-vec-ref freqs (fx+ off i)) 0)) i (find-sole-nz freqs off (fx+ i 1) n)))
 
   ;; Computes length-limited Kraft-complete code lengths (<= max-bits in 1..15) for freqs[off..off+n).
   ;; Fails closed to all-zero lengths on OOB slices, n > 65536, invalid max-bits, or m > 2^max-bits.
@@ -425,17 +429,16 @@
     (if (fx>= i limit)
       (i32-vec-set rle limit k)
       (let* ((v (u8-vec-ref lens i))
-             (run (count-run lens i limit v 0))
-             (take (cond
-                     ((and (fx= v 0) (fx>= run 11)) (if (fx> run 138) 138 run))
-                     ((and (fx= v 0) (fx>= run 3)) run)
-                     ((and (not (fx= v 0)) (fx= v prev) (fx>= run 3)) (if (fx> run 6) 6 run))
-                     (t 1)))
+             ;; A token covers at most 138 zeros or 6 repeats, so the scan stops there and stays linear overall.
+             (end (fx+ i (if (fx= v 0) 138 6)))
+             (run (count-run lens i (if (fx< end limit) end limit) v 0))
+             (rep? (and (fx>= run 3) (or (fx= v 0) (fx= v prev))))
+             (take (if rep? run 1))
              (w (cond
-                  ((and (fx= v 0) (fx>= run 11)) (fxor 18 (fxshl (fx- take 11) 5)))
-                  ((and (fx= v 0) (fx>= run 3)) (fxor 17 (fxshl (fx- take 3) 5)))
-                  ((and (not (fx= v 0)) (fx= v prev) (fx>= run 3)) (fxor 16 (fxshl (fx- take 3) 5)))
-                  (t v))))
+                  ((not rep?) v)
+                  ((not (fx= v 0)) (fxor 16 (fxshl (fx- run 3) 5)))
+                  ((fx>= run 11) (fxor 18 (fxshl (fx- run 11) 5)))
+                  (t (fxor 17 (fxshl (fx- run 3) 5))))))
         (rle-encode-fast! lens (fx+ i take) limit (if (fx= v 0) prev v) (fx+ k 1) (i32-vec-set rle k w)))))
 
   ;; Counts frequencies of actual RLE-encoded CL symbols (0..18) across rle[0..cnt).
@@ -488,8 +491,9 @@
            (rle0 (rle-encode-fast! lens 0 lim0 8 0 (i32-vec-make (fx+ lim0 1) 0)))
            (cnt0 (i32-vec-ref rle0 lim0))
            (use-max (and (fx< lim0 n) (fx>= cnt0 2) (fx<= cnt0 n)))
-           (rle (if use-max rle0 (rle-encode-fast! lens 0 n 8 0 (i32-vec-make (fx+ n 1) 0))))
-           (cnt (if use-max cnt0 (i32-vec-ref rle n)))
+           (done? (or use-max (fx= lim0 n)))
+           (rle (if done? rle0 (rle-encode-fast! lens 0 n 8 0 (i32-vec-make (fx+ n 1) 0))))
+           (cnt (if done? cnt0 (i32-vec-ref rle n)))
            (cl-hist (ensure-cl-go! (hist-rle! (i32-vec-make 19 0) rle 0 cnt) 0 0 0))
            (cl-lens (build-code-lengths cl-hist 0 19 7))
            (cl-codes (build-canonical-codes cl-lens 19))
@@ -506,14 +510,16 @@
   ;; Writes one VP8L Huffman tree (simple 1/2-symbol or normal code) to bw.
   (def write-huff-tree ((bw BitW) (lens u8-vec) (n i64)) -> BitW
     (let* ((sc (scan-active lens 0 n 0 0 0 0))
-           (act (vec-ref sc 0)) (s0 (vec-ref sc 1)) (s1 (vec-ref sc 2)) (last-nz (vec-ref sc 3)))
+           (act (vec-ref sc 0))
+           (s0 (vec-ref sc 1))
+           (s1 (vec-ref sc 2))
+           (last-nz (vec-ref sc 3))
+           (sm (fx< s0 2)))
       (cond
         ((fx= act 0) (bitw-put bw 1 4))
-        ((and (fx= act 1) (fx< s0 256))
-         (let ((sm (fx< s0 2))) (bitw-put bw (fxor (if sm 1 5) (fxshl s0 3)) (if sm 4 11))))
+        ((and (fx= act 1) (fx< s0 256)) (bitw-put bw (fxor (if sm 1 5) (fxshl s0 3)) (if sm 4 11)))
         ((and (fx= act 2) (fx< s0 256) (fx< s1 256))
-         (let ((sm (fx< s0 2)))
-           (bitw-put bw (fxor (if sm 3 7) (fxor (fxshl s0 3) (fxshl s1 (if sm 4 11)))) (if sm 12 19))))
+         (bitw-put bw (fxor (if sm 3 7) (fxor (fxshl s0 3) (fxshl s1 (if sm 4 11)))) (if sm 12 19)))
         (t (write-normal-tree bw lens n last-nz)))))
 
   ;; ---------------------------------------------------------------------------
@@ -537,7 +543,7 @@
                                 (build-canonical-codes bl 256)
                                 (build-canonical-codes al 256)
                                 (build-canonical-codes dl 40))))
-      (cons bw5 gc)))
+      (opaque (cons bw5 gc))))
 
   ;; Inner loop for hist-tokens-single!: accumulates literal alpha=0 count in register a0 to avoid per-pixel RMW on h[1048].
   (def- hist-s1-loop! ((tok-a i32-vec) (tok-b i32-vec) (i i64) (ntok i64) (h !i32-vec) (a0 i64)) -> i32-vec
