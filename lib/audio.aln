@@ -436,11 +436,11 @@
                                                (f64/ 1.0 (f64 (fxshl 1 (fx- (pcm/pcm-bits p) 1)))))
                                      (pcm/pcm-mask p)))))))
 
-  ;; Inline unboxed half-away-from-zero rounding and clipping to [lo, hi] (NaN -> 0), bit-identical to m/f64-round-int; tests the common in-range band (flo < x < fhi) first so NaN and out-of-range share one cold path.
+  ;; Inline unboxed half-away-from-zero rounding and clipping to [lo, hi] (NaN -> 0), bit-identical to m/f64-round-int; tests the common in-range band (flo < x < fhi) first so NaN and out-of-range share one cold path. Adds the largest f64 below 0.5, not 0.5, for the reason given there.
   (defmacro quant-in (x lo hi flo fhi)
     `(let ((qx# ,x))
        (if (and (f64> qx# ,flo) (f64< qx# ,fhi))
-         (if (f64< qx# 0.0) (fx- 0 (f64->int (f64+ (f64* qx# -1.0) 0.5))) (f64->int (f64+ qx# 0.5)))
+         (if (f64< qx# 0.0) (fx- 0 (f64->int (f64+ (f64* qx# -1.0) 0.49999999999999994))) (f64->int (f64+ qx# 0.49999999999999994)))
          (cond ((not (f64= qx# qx#)) 0)
                ((not (f64< qx# ,fhi)) ,hi)
                (t ,lo)))))

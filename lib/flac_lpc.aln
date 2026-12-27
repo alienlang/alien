@@ -32,9 +32,10 @@
       (t (let* ((t0 (f64->int x)) (t1 (if (fixnump t0) t0 0)))
            (if (and (f64< x 0.0) (not (f64= (f64 t1) x))) (fx- t1 1) t1)))))
 
-  ;; Round half away from zero, as an integer, for |x| below 2^52.
+  ;; Round half away from zero, as an integer, for |x| below 2^52. Adding the largest f64 below 0.5 is exact there:
+  ;; halves still round up to the next integer, and that value itself stays at 0, where x + 0.5 would round to 1.0.
   (def f64-round-int ((x f64)) -> i64
-    (if (f64< x 0.0) (fx- (f64-floor-int (f64+ (f64* x -1.0) 0.5))) (f64-floor-int (f64+ x 0.5))))
+    (if (f64< x 0.0) (fx- (f64-floor-int (f64+ (f64* x -1.0) 0.49999999999999994))) (f64-floor-int (f64+ x 0.49999999999999994))))
 
   ;; Scales step upward by powers of two until 2*step would overflow or exceed finite a.
   (def- cos-red-up ((a f64) (step f64)) -> f64
