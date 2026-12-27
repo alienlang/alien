@@ -400,14 +400,15 @@
     (if (not (= z1 0)) (c-free z1))
     0))
 
-;; Mock CoreAudio create. In race mode it also publishes the context and starts
-;; the audio thread before reporting success.
+;; Mock CoreAudio create. Mode 1 changes the rate; mode 2 reports an oversized slice.
+;; Race mode publishes the context and starts the audio thread before reporting success.
 (def- mca-create ((e int) (c int) (sr i64) (hm i64) (es int) (eh int) (oh int)) -> i64 !ffi
   (if (not (fx= (ffi-read-i32 e 8) 0))
     (progn (ffi-write-ptr oh 0 0) -100)
-    (progn
-      (ffi-write-i32 es 0 (if (not (fx= (ffi-read-i32 e 0) 0)) (fxand (fx+ sr 1000) 4294967295) sr))
-      (ffi-write-i32 eh 0 hm) (ffi-write-ptr oh 0 c)
+    (let ((mode (ffi-read-i32 e 0)))
+      (ffi-write-i32 es 0 (if (fx= mode 1) (fxand (fx+ sr 1000) 4294967295) sr))
+      (ffi-write-i32 eh 0 (if (fx= mode 2) (fx+ hm 1) hm))
+      (ffi-write-ptr oh 0 c)
       (if (and (not (fx= (ffi-read-i32 e 24) 0)) (not (fx= (race-start e c) 0))) -1 0))))
 
 ;; Publish c and start the race thread; 0 on success.

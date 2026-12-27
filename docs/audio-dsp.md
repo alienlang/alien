@@ -359,6 +359,8 @@ per outside-callback `malloc`/`free` pair with the new linked dispatch leaves ve
   For iOS use `aarch64-apple-ios` and for iOS Simulator use `aarch64-apple-ios-sim`, both with
   `--minos 17.0`. Put the generated header on the include path and link the leaf object with
   `adsp_coreaudio_host.c`.
+  The host validates readback before starting the unit. The restart manager checks the returned
+  status, sample rate and maximum slice after `create_and_start` and before opening the gate.
 
   The core render and lifecycle policy lives in verified Typed Alien-S
   ([`adsp_coreaudio_core_leaf_s.aln`](../ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln)): buffer silencing,

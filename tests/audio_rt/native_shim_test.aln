@@ -72,6 +72,69 @@
             (progn (print-err (cat "[FAIL] run mobile leaf unit:\n" (at r 1) (at r 2))) 1)))))
     1))
 
+;; The negative duplex count sits in the far slot, because unchecked packing there wouldn't also produce -1.
+(def- run-host-policy-unit ((cc str) (root str) (tmp str) (objects (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (sh/path-join tmp "host_policy_unit.aln"))
+         (bin (sh/path-join tmp "host_policy_unit"))
+         (_ (write-file src
+              (cat
+                "(extern-c request \"adsp_s_aa_host_request_ok\" ((ctx i64) (r i64) (c i64) (h i64) (max-chans i64)) -> i64)\n"
+                "(extern-c buffer \"adsp_s_aa_host_buffer_request\" ((c i64) (b i64) (h i64)) -> i64)\n"
+                "(extern-c retry \"adsp_s_aa_host_retry_shared\" ((status i64) (info i64) (a i64) (r i64)) -> i64)\n"
+                "(extern-c dims \"adsp_s_aa_duplex_dims\" ((c i64) (f i64) (s i64) (d i64)) -> i64)\n"
+                "(extern-c format-ok \"adsp_s_cah_format_ok\" ((c i64) (b i64) (f i64) (e i64)) -> i64)\n"
+                "(extern-c readback \"adsp_s_cah_readback\" ((c f64) (d f64) (status i64) (r i64) (n i64) (h i64) (out c-ptr) (slice c-ptr)) -> i64)\n"
+                "(def- effective ((client f64) (device f64) (expected i64)) -> bool !ffi\n"
+                "  (= (readback client device 0 expected 256 256 (ffi-null-ptr) (ffi-null-ptr)) (if (= expected -1) -10 0)))\n"
+                "(def- stream-ok ((client f64) (requested i64) (frames i64)) -> i64 !ffi\n"
+                "  (readback client 0.0 0 requested frames 256 (ffi-null-ptr) (ffi-null-ptr)))\n"
+                "(def main () -> i64 !ffi\n"
+                "  (let ((nan (bits->f64 9221120237041090560))\n"
+                "        (pinf (bits->f64 9218868437227405312))\n"
+                "        (ninf (bits->f64 18442240474082181120)))\n"
+                "  (cond\n"
+                "    ((not (and (= (request 1 2147483647 32 2147483647 32) 1) (= (request 1 1 1 1 32) 1)\n"
+                "               (= (request 1 2147483648 2 256 32) 0) (= (request 1 0 2 256 32) 0)\n"
+                "               (= (request 1 48000 33 256 32) 0) (= (request 1 48000 0 256 32) 0)\n"
+                "               (= (request 1 48000 2 2147483648 32) 0) (= (request 1 48000 2 0 32) 0))) 1)\n"
+                "    ((not (and (= (buffer 256 128 256) 256) (= (buffer 257 128 257) 256)\n"
+                "               (= (buffer 255 128 256) 255) (= (buffer 256 -1 256) 256)\n"
+                "               (= (buffer 256 0 256) 256) (= (buffer -1 128 256) -3)\n"
+                "               (= (buffer 257 128 256) -3) (= (buffer 0 128 256) -3))) 2)\n"
+                "    ((not (and (= (retry -2 1 48000 48000) 1)\n"
+                "               (= (retry 0 1 44100 48000) 1) (= (retry 0 1 48000 44100) 1) (= (retry 0 1 48000 48000) 0))) 3)\n"
+                "    ((not (and (= (dims 1 2 3 4) 67305985) (= (dims 256 2 3 4) -1)\n"
+                "               (= (dims 256 0 0 0) -1) (= (dims 0 256 0 0) -1)\n"
+                "               (= (dims 0 0 256 0) -1) (= (dims 0 0 0 256) -1)\n"
+                "               (= (dims 255 0 0 0) 255) (= (dims 0 255 0 0) 65280)\n"
+                "               (= (dims 0 0 255 0) 16711680) (= (dims 0 0 0 255) 4278190080)\n"
+                "               (= (dims 0 -1 0 0) -1)\n"
+                "               (= (dims 1 256 3 4) -1) (= (dims 1 2 256 4) -1) (= (dims 1 2 3 256) -1))) 4)\n"
+                "    ((not (and (= (format-ok 2 32 41 2) 1) (= (format-ok 1 32 33 2) 0)\n"
+                "               (= (format-ok 3 32 33 2) 0) (= (format-ok 2 16 33 2) 0)\n"
+                "               (= (format-ok 2 64 33 2) 0) (= (format-ok 2 32 32 2) 0)\n"
+                "               (= (format-ok 2 32 1 2) 0))) 5)\n"
+                "    ((not (and (effective 44100.0 47999.5 48000) (effective 48000.49 0.0 48000)\n"
+                "               (effective 48000.0 -1.0 48000) (effective 4294967295.0 0.0 4294967295)\n"
+                "               (effective nan 0.0 -1) (effective pinf 0.0 -1) (effective ninf 0.0 -1)\n"
+                "               (effective 48000.0 nan 48000) (effective 48000.0 pinf -1)\n"
+                "               (effective 48000.0 ninf 48000) (effective -0.4 0.0 -1)\n"
+                "               (effective -1.0 0.0 -1) (effective 4294967295.5 0.0 -1)\n"
+                "               (effective 48000.0 4294967296.0 -1) (effective 0.0 0.0 -1))) 6)\n"
+                "    ((not (and (= (stream-ok 48000.0 48000 256) 0) (= (stream-ok 48000.0 48000 128) 0)\n"
+                "               (= (stream-ok 44100.0 48000 256) -12) (= (stream-ok 48000.0 44100 256) -12)\n"
+                "               (= (stream-ok 48000.0 48000 257) -12))) 7)\n"
+                "    (t 0))))\n"))))
+    (if-some (driver (compile-driver-obj root tmp src "host_policy_unit.o"))
+      (let ((link (sh/exec-cmd (append (list cc driver "-o" bin) objects) "")))
+        (if (not (fx= (at link 0) 0))
+          (progn (print-err (cat "[FAIL] link host policy unit:\n" (at link 2))) 1)
+          (let ((r (sh/exec-cmd (list bin) "")))
+            (if (fx= (at r 0) 0)
+              (progn (print "[OK] native_shim_test (AAudio and CoreAudio host policy boundaries)") 0)
+              (progn (print-err (cat "[FAIL] host policy unit case group " (str (at r 0)) ":\n" (at r 2))) 1)))))
+      1)))
+
 ;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
 ;; Also generates the module header with `--emit-header` next to the object, so the C shims in this suite
 ;; compile against prototypes from the same compile that made the object they link.
@@ -657,6 +720,50 @@
      (car lines))
     (t (first-defined-dynsym (cdr lines)))))
 
+;; Return the first GLOBAL or WEAK symbol row that is undefined or lacks HIDDEN visibility.
+(def- first-invalid-external ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((let ((toks (s/split-ws (car lines))))
+       (and (dynsym-row-p toks) (or (equal (tok-at toks 4) "GLOBAL") (equal (tok-at toks 4) "WEAK"))
+            (or (equal (tok-at toks 6) "UND") (not (equal (tok-at toks 5) "HIDDEN")))))
+     (car lines))
+    (t (first-invalid-external (cdr lines)))))
+
+;; Audit one host policy object, so a missing leaf can't pass just because nothing else escaped either.
+(def- audit-policy-obj ((re str) (obj str) (want (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list re "-sW" obj) "")))
+    (if (not (fx= (at r 0) 0))
+      (progn (print-err (cat "[FAIL] readelf -sW " obj ":\n" (at r 2))) 1)
+      (let* ((lines (s/split-lines (at r 1)))
+             (bad (first-invalid-external lines))
+             (miss (first-missing-sym lines want)))
+        (cond
+          ((not (equal bad "")) (progn (print-err (cat "[FAIL] undefined or non-HIDDEN external symbol in " obj ": " bad)) 1))
+          ((not (equal miss "")) (progn (print-err (cat "[FAIL] missing GLOBAL HIDDEN symbol in " obj ": " miss)) 1))
+          (t 0))))))
+
+;; Audit both host objects and verify hidden visibility for the duplex dimension packer.
+(def- audit-host-policy-vis ((aa-host str) (ca-host str) (aa-duplex str)) -> i64 (!io !fs-ro !exec)
+  (let ((re (or (find-tool "readelf") (find-tool "llvm-readelf"))))
+    (if-some (re-p re)
+      (let* ((bad (fx+ (audit-policy-obj re-p aa-host (list "adsp_s_aa_host_request_ok" "adsp_s_aa_host_handle_ok"
+                                                          "adsp_s_aa_host_buffer_request" "adsp_s_aa_host_buffer_set_ok"
+                                                          "adsp_s_aa_host_retry_shared" "adsp_s_aa_host_no_stream"))
+                       (audit-policy-obj re-p ca-host (list "adsp_s_cah_pcm_format" "adsp_s_cah_format_ok"
+                                                          "adsp_s_cah_readback" "adsp_s_cah_create_ok" "adsp_s_cah_init_ok"
+                                                          "adsp_s_cah_live" "adsp_s_cah_stop_action" "adsp_s_cah_cleanup_error"))))
+             (duplex (sh/exec-cmd (list re-p "-sW" aa-duplex) ""))
+             (dims-hidden (and (fx= (at duplex 0) 0)
+                               (has-hidden-sym (s/split-lines (at duplex 1)) "adsp_s_aa_duplex_dims"))))
+        (cond
+          ((not dims-hidden)
+           (progn (print-err (cat "[FAIL] missing GLOBAL HIDDEN duplex dimension symbol in " aa-duplex ": " (at duplex 2))) 1))
+          ((fx= bad 0)
+           (progn (print "[OK] native_shim_test (host policy leaves: 14 defined GLOBAL HIDDEN, 0 undefined or non-HIDDEN external symbols; duplex packer GLOBAL HIDDEN)") 0))
+          (t 1)))
+      (progn (print "[SKIP] native_shim_test (host policy hidden vis): readelf not found") 0))))
+
 ;; Audit `adsp_shim_leaf_s.o`: 0 UND, all listed leaves GLOBAL HIDDEN, leaf-DSO 0 JUMP_SLOT & 0 defined .dynsym exports.
 (def- audit-shim-leaf ((clang str) (tmp str) (obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((nm (find-tool "nm"))
@@ -882,6 +989,10 @@
                  (let* ((drv-obj (compile-driver-obj root abs-tmp "tests/audio_rt/bridges/native_shim_driver.aln" "native_shim_driver.o"))
                         (leaf-obj (compile-alien-s-obj root abs-tmp "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s.o" nil))
                         (shim-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_shim_leaf_s.aln" "adsp_shim_leaf_s.o" nil))
+                        (aa-host (compile-alien-s-obj root abs-tmp "ext/audio_rt/android/adsp_aaudio_host_leaf_s.aln"
+                                                     "adsp_aaudio_host_leaf_s.o" nil))
+                        (ca-host (compile-alien-s-obj root abs-tmp "ext/audio_rt/apple/adsp_coreaudio_host_leaf_s.aln"
+                                                     "adsp_coreaudio_host_leaf_s.o" (list "--allow-fp-simd")))
                         (oboe-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln"
                                                     "adsp_oboe_host_leaf_s.o" nil))
                         (dup-obj (compile-aa-duplex-leaf root abs-tmp (host-alien-target)
@@ -896,6 +1007,10 @@
                         (r-cap (if (or (null leaf-obj) (null shim-obj) (null ca-obj)) 1
                                  (run-ca-absent-cap-regression clang root abs-tmp leaf-obj shim-obj ca-obj)))
                         (r-fp (if (null shim-obj) 1 (run-fp-leaf-parity clang root abs-tmp shim-obj)))
+                        (r-policy (if (or (null aa-host) (null ca-host) (null dup-obj) (null shim-obj)) 1
+                                    (run-host-policy-unit clang root abs-tmp (list aa-host ca-host dup-obj shim-obj))))
+                        (r-vis (if (or (null aa-host) (null ca-host) (null dup-obj)) 1
+                                 (audit-host-policy-vis aa-host ca-host dup-obj)))
                         (r-leaves (if (null shim-obj) 1 (run-mobile-leaf-unit clang root abs-tmp shim-obj)))
                         (r-int (if (or (null drv-obj) (null leaf-obj) (null shim-obj) (null dup-obj) (null ca-obj) (null core-obj) (null cb-obj) (null xtra)) 1
                                  (build-and-run-shim clang root abs-tmp kpath drv-obj leaf-obj shim-obj ca-obj core-obj cb-obj xtra "rt_interpose"
@@ -920,5 +1035,5 @@
                                   (progn (print "[SKIP] native_oboe_test: clang++ not found") 0)))
                         (r-sdk (probe-host-sdks root abs-tmp))
                         (r-plt (check-swap-rack-zero-plt clang root abs-tmp)))
-                   (fx+ r-plt (fx+ r-aud (fx+ r-cap (fx+ (fx+ r-fp r-leaves) (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-asan (fx+ r-tsan (fx+ r-oboe r-sdk)))))))))))))))))
+                   (fx+ r-plt (fx+ r-aud (fx+ r-cap (fx+ (fx+ (fx+ r-policy r-vis) (fx+ r-fp r-leaves)) (fx+ r-int (fx+ r-ub (fx+ r-vg (fx+ r-asan (fx+ r-tsan (fx+ r-oboe r-sdk)))))))))))))))))
       (progn (print "[SKIP] native_shim_test: clang not found") 0)))))
