@@ -2,26 +2,35 @@
  * CAPSTONE_W1_TESTS so release unified.elf carries zero test symbols). All 13 modes (193..200,
  * 208..212, V1 and V2.1), Section 2.2 authority suites, SMP Cut-1 handshakes, wait loops and output
  * banners are the script tables of capstone_kt_afs_{drv,ops,v21,auth,smp}.aln, run by MIR-verified
- * Typed Alien-S (capstone_kt_run_s.als); this file holds only the compact C effect executor and
- * spinlock/atomic/HW primitives. */
+ * Typed Alien-S (capstone_kt_run_s.als). The pure plans, snapshot copies, frame building and
+ * checks an executor needs live in kcapstone_w3fs_leaves.aln, which leaves this file the compact
+ * C effect executor and its spinlock/atomic/HW primitives. */
 
 static u8 g_afs_rep[4096];
-#define AFS_SEND_ERR(rc) (0x10000u + (u32)(-(rc)))
-#define KT_SL(x) ((u8 *)&(x)), (i64)sizeof(x)
+
+/* BEGIN w3fs layout lock: AlienFS half. */
+KT_F(kt_afs_kb, mo, 880, 32); KT_F(kt_afs_kb, next_tok, 944, 8); KT_F(kt_afs_kb, now_ns, 952, 8);
+KT_F(kt_afs_kb, blk_gen, 960, 8); KT_F(kt_afs_kb, slots_packed, 968, 8);
+KT_F(kt_afs_kb, fence_cut1, 976, 8); KT_F(kt_afs_kb, meta, 1200, 96);
+KT_F(kt_afs_kb, resv, 1296, 184); KT_F(kt_afs_kb, sp, 1480, 40); KT_F(kt_afs_kb, slot_ep, 1520, 512);
+_Static_assert(sizeof(struct kt_afs_kb) == 2032 && AFS_SP_LEN == 36 &&
+                   sizeof g_space_mut_owner_gen == 32 && sizeof g_ticket_slot_ep == 512 &&
+                   ST_CPU(0) == 4096 && ST_CPU(1) - ST_CPU(0) == 256 && P_CUR == 0 &&
+                   DS_RUNNABLE == 1 && DS_RUNNING == 2 && DOM_FILES == 3u && DOM_BLK_DRV == 40u &&
+                   BLK_OP_READ == 0 && BLK_OP_WRITE == 1 && sizeof(((struct dom *)0)->ring32) == 528,
+               "kt_w3fs drift");
+/* END w3fs layout lock */
 
 /* Strict prov_lock(1) -> frame_lock(2) -> permit_lock(4) -> sched_lock(8) transition. */
 static void afs_locks(u8 *h, u64 lf[3], u8 w) {
   static volatile u32 *const lks[3] = {&frame_lock, &permit_lock, &sched_lock};
-  u8 add = (u8)(w & ~*h), drop = (u8)(*h & ~w);
-  if (add)
-    drop |= (u8)(*h & (u8)(~((add & (u8)-add) - 1u)));
+  i64 p = kt_w3fs_lock_plan(*h, w);
+  u8 drop = (u8)p, add = (u8)(p >> 8);
   for (int i = 2; i >= 0; --i)
     if (drop & (2u << i))
       spin_unlock_irqrestore(lks[i], lf[i]);
   if (drop & 1)
     spin_unlock(&prov_lock);
-  *h &= (u8)~drop;
-  add = (u8)(w & ~*h);
   if (add & 1)
     spin_lock(&prov_lock);
   for (int i = 0; i < 3; ++i)
@@ -31,18 +40,22 @@ static void afs_locks(u8 *h, u64 lf[3], u8 w) {
 }
 
 static void afs_fault(u64 fk, u64 fv, int on) {
-  u64 v = on ? fv : 0;
-  if (fk == 1 || fk == 7) {
-    g_test_files_cut_flush = v & 0xffffu;
-    g_test_files_cut_mask = (fk == 7 && on) ? (0x100u | (v >> 16)) : 0;
-  } else if (fk >= 2 && fk <= 4)
-    g_test_hst[fk == 2 ? 1 : (fk + 1)] = v;
-  else if (fk == 5 || fk == 6)
-    *(fk == 5 ? &g_test_afs_bump_writer : &g_test_afs_expire_after_end) = on;
+  u64 d[3];
+  KT_SZ(d, 24);
+  kt_w3fs_fault_plan(KT_SL(d), (i64)fk, (i64)fv, on);
+  if (d[0] == 1) {
+    g_test_files_cut_flush = d[1];
+    g_test_files_cut_mask = d[2];
+  } else if (d[0] == 2)
+    g_test_hst[d[1]] = d[2];
+  else if (d[0])
+    *(d[0] == 5 ? &g_test_afs_bump_writer : &g_test_afs_expire_after_end) = (int)d[1];
 }
 
 /* Section 2.2 locked kernel authority effect executor (ops 18..21). */
-static void afs_exec_auth_op(i64 kind, u64 *a, u8 *pl, struct kt_afs_kb *kb, const int sl[5]) {
+static void afs_exec_auth_op(i64 kind, u64 *a, u8 *pl, struct kt_afs_kb *kb, const i64 sl[5]) {
+  u64 d[8];
+  KT_SZ(d, 64);
   unsigned fsl = (unsigned)sl[3], bs = (unsigned)sl[4];
   i64 rc = 0;
   if (kind == 18) {
@@ -53,6 +66,7 @@ static void afs_exec_auth_op(i64 kind, u64 *a, u8 *pl, struct kt_afs_kb *kb, con
          : a[1] == 4 ? afs_ready_commit_locked(fsl, g_afs_store_gen, g_afs_root3)
                      : (afs_fence_latch_locked(a[2]), 0);
   } else if (kind == 19) {
+    kt_w3fs_auth_ticket(KT_SL(d), a, 128, (i64)g_afs_recover_id);
     if (a[1] == 0) {
       if (a[5] && afs_request_gate_locked(fsl, &doms[bs], (u16)a[3], a[4], 1, 1, 1) != 0)
         rc = -1;
@@ -72,16 +86,13 @@ static void afs_exec_auth_op(i64 kind, u64 *a, u8 *pl, struct kt_afs_kb *kb, con
           capstone_afs_dev_complete_locked(tok, resv, a[3], a[2], (int)a[6], 1);
       }
     } else if (a[1] == 2) {
-      struct reply_ticket *t = &g_tickets[a[2] & 0xffu];
-      capstone_afs_dev_complete_locked(t->reply_tok, (a[2] >> 32) ? 0 : g_afs_recover_id,
-                                       (a[2] >> 32) ? BLK_OP_READ : BLK_OP_WRITE, t->dst_dom_gen,
-                                       (int)a[3], (int)a[4]);
+      struct reply_ticket *t = &g_tickets[d[0]];
+      capstone_afs_dev_complete_locked(t->reply_tok, d[1], d[2], t->dst_dom_gen, (int)a[3],
+                                       (int)a[4]);
     } else if (a[1] == 3) {
-      int ti = (int)((a[2] >> 16) & 0xffffu) - 1;
-      unsigned ds = (unsigned)((a[2] >> 8) & 0xffu);
-      rc = afs_reply_gate_locked((unsigned)(a[2] & 0xffu), (int)ds, &doms[ds],
-                                 ti < 0 ? &kb->t_loc : &g_tickets[ti], a[3], a[4],
-                                 (a[2] >> 32) ? (u64)(uintptr_t)pl : 0, &kb->fo);
+      rc = afs_reply_gate_locked((unsigned)d[2], (int)d[1], &doms[d[1]],
+                                 (i64)d[0] < 0 ? &kb->t_loc : &g_tickets[(i64)d[0]], a[3], a[4],
+                                 d[3] ? (u64)(uintptr_t)pl : 0, &kb->fo);
     } else
       rc = a[1] == 4 ? afs_kernel_reply_gate_locked(fsl, a[2])
                      : afs_request_gate_locked(fsl, &doms[bs], (u16)a[2], 0, 0, 0, 0);
@@ -98,19 +109,20 @@ static void afs_exec_auth_op(i64 kind, u64 *a, u8 *pl, struct kt_afs_kb *kb, con
       nb_test_set_tx_owner_locked(0u, (u32)a[2], a[3], (int)a[4]);
     else if (a[1] == 1) {
       a[10] = sl[3] >= 0 ? __atomic_load_n(&doms[fsl].svc_ready, __ATOMIC_SEQ_CST) : 0;
-      if ((i64)a[2] >= 0) {
-        __atomic_store_n(&g_afs_fence, (u8)a[2], __ATOMIC_RELEASE);
-        if (a[2] & 0x100u)
-          g_afs_frontier_poison = (u8)(a[2] >> 16);
+      kt_w3fs_cut1_plan(KT_SL(d), a, 128);
+      if (d[0]) {
+        __atomic_store_n(&g_afs_fence, (u8)d[1], __ATOMIC_RELEASE);
+        if (d[2])
+          g_afs_frontier_poison = (u8)d[3];
       }
-      if (a[3] & (1ull << 63))
-        __atomic_and_fetch(&g_afs_cut1_mask, ~(u32)a[3], __ATOMIC_SEQ_CST);
-      else if (a[3] & (1ull << 62))
-        __atomic_store_n(&g_afs_cut1_mask, (u32)a[3], __ATOMIC_SEQ_CST);
-      else if (a[3])
-        __atomic_or_fetch(&g_afs_cut1_mask, (u32)a[3], __ATOMIC_SEQ_CST);
-      if ((i64)a[4] >= 0)
-        __atomic_store_n(&doms[fsl].svc_ready, (u32)a[4], __ATOMIC_SEQ_CST);
+      if (d[4] == 1)
+        __atomic_and_fetch(&g_afs_cut1_mask, ~(u32)d[5], __ATOMIC_SEQ_CST);
+      else if (d[4] == 2)
+        __atomic_store_n(&g_afs_cut1_mask, (u32)d[5], __ATOMIC_SEQ_CST);
+      else if (d[4] == 3)
+        __atomic_or_fetch(&g_afs_cut1_mask, (u32)d[5], __ATOMIC_SEQ_CST);
+      if (d[6])
+        __atomic_store_n(&doms[fsl].svc_ready, (u32)d[7], __ATOMIC_SEQ_CST);
     } else if (a[1] == 2) {
       u64 ss = spin_lock_irqsave(&sched_lock);
       afs_cut1_halt(fsl, DOM_FILES);
@@ -147,15 +159,14 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
   static struct kt_afs_kb kb;
   static const u8 req1[4] = {'r', 'e', 'q', '1'};
   u8 which[6] = {0}, held = 0;
-  int sp = 0, sl[5] = {0, 0, 0, -1, -1};
-  u64 lf[3] = {0};
-  memset(st_s, 0, sizeof st_s);
-  memset(act_s, 0, sizeof act_s);
-  memset(&kb, 0, sizeof kb);
+  int sp = 0;
+  i64 sl[5] = {0, 0, 0, -1, -1};
+  u64 lf[3] = {0}, d[4];
+  KT_SZ(st_s, 1536); KT_SZ(st_s[0], 256); KT_SZ(act_s, 768); KT_SZ(act_s[0], 128);
+  KT_SZ(pl, 4096); KT_SZ(kb, 2032); KT_SZ(sl, 40); KT_SZ(d, 32);
+  kt_w3fs_afs_init(KT_SL(st_s), KT_SL(act_s), KT_SL(kb), (i64)mode, afs_is_v21_tpm_mode(),
+                   (i64)ncpu);
   (void)cap_sha256(req1, 4, kb.req1_dig, 32, g_afs_sha_scratch, sizeof g_afs_sha_scratch);
-  p64(st_s[0], 0, mode);
-  p64(st_s[0], 16, (u64)afs_is_v21_tpm_mode());
-  p64(st_s[0], 24, ncpu);
   for (;;) {
     u64 *a = (u64 *)act_s[sp];
     memset(a, 0, 64);
@@ -163,32 +174,18 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
     if (which[sp] != 3)
       kind = fns[which[sp]](KT_SL(st_s[sp]), KT_SL(act_s[sp]), KT_SL(pl), KT_SL(g_afs_rep));
     else {
-      kb.next_tok = g_next_reply_tok;
-      kb.now_ns = clock_ns();
-      kb.blk_gen = afs_live_blk_gen();
-      kb.slots_packed = (u64)(u8)sl[0] | ((u64)(u8)sl[1] << 8) | ((u64)(u8)sl[2] << 16) |
-                        ((u64)(u8)sl[3] << 24) | ((u64)(u8)sl[4] << 32);
-      kb.fence_cut1 =
-          (u64)g_afs_fence | ((u64)g_afs_frontier_poison << 8) | ((u64)g_afs_cut1_mask << 32);
-      memcpy(&kb.meta, &g_afs_meta, 96);
-      memcpy(&kb.resv, &g_afs_resv, 184);
-      memcpy(kb.sp, AFS_SP_SLICE, 36);
-      if (held & 2) {
-        memcpy(kb.mo, g_space_mut_owner_gen, 32);
-        memcpy(kb.slot_ep, g_ticket_slot_ep, 512);
-      }
+      u64 now = clock_ns();
+      kt_w3fs_kb_scalars(KT_SL(kb), KT_SL(sl), (i64)g_next_reply_tok, (i64)now,
+                         (i64)afs_live_blk_gen(), g_afs_fence, g_afs_frontier_poison,
+                         g_afs_cut1_mask);
+      kt_w3fs_kb_in(KT_SL(kb), KT_SL(g_afs_meta), KT_SL(g_afs_resv), AFS_SP_SLICE, AFS_SP_LEN,
+                    KT_SL(g_space_mut_owner_gen), KT_SL(g_ticket_slot_ep), held);
       kind = kt_afs_auth_step(KT_SL(st_s[sp]), KT_SL(act_s[sp]), KT_SL(pl), KT_SL(kb),
                               KT_SL(g_tickets), KT_SL(doms));
-      if (held & 2) {
+      if (held & 2)
         g_next_reply_tok = kb.next_tok;
-        memcpy(&g_afs_meta, &kb.meta, 96);
-        memcpy(&g_afs_resv, &kb.resv, 184);
-        memcpy(g_ticket_slot_ep, kb.slot_ep, 512);
-        if (held & 4) {
-          memcpy(AFS_SP_SLICE, kb.sp, 36);
-          memcpy(g_space_mut_owner_gen, kb.mo, 32);
-        }
-      }
+      kt_w3fs_kb_out(KT_SL(kb), KT_SL(g_afs_meta), KT_SL(g_afs_resv), AFS_SP_SLICE, AFS_SP_LEN,
+                     KT_SL(g_space_mut_owner_gen), KT_SL(g_ticket_slot_ep), held);
     }
     if (kind <= 1) {
       afs_locks(&held, lf, 0);
@@ -199,65 +196,50 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
         print((const char *)pl);
         poweroff(0);
       }
-      memcpy((u64 *)act_s[--sp] + 8, a + 1, 56);
+      int dst = --sp;
+      kt_w3fs_afs_pop(KT_SL(act_s[dst]), a, 128);
     } else if (kind == 2) {
-      unsigned s = (unsigned)sl[a[1] < 3 ? a[1] : 0];
-      u64 g0 = g_afs_store_gen, fgen0 = sl[3] >= 0 ? doms[sl[3]].dom_gen : 0, pva = 0, oc = 0xffffu;
-      u32 err = 0xffffu;
+      unsigned s = (unsigned)kt_w3fs_afs_slot(a, 128, KT_SL(sl), 0);
+      u64 g0 = g_afs_store_gen, fgen0 = sl[3] >= 0 ? doms[sl[3]].dom_gen : 0, o[4];
+      KT_SZ(o, 32);
       memset(g_afs_rep, 0, sizeof g_afs_rep);
       afs_fault(a[5], a[6], 1);
-      i64 rep = w3_rpc_env(s, CAP_EP_FILES, DOM_FILES, (u16)a[2], 0, pl, (u16)a[3], a[4], &pva,
-                           &err, &oc, 0, 15000);
+      i64 rep = w3_rpc_env(s, CAP_EP_FILES, DOM_FILES, (u16)a[2], 0, pl, (u16)a[3], a[4], o, 15000);
       afs_fault(a[5], a[6], 0);
-      if (rep >= 0 && pva) {
-        (void)dom_copy_from_user(s, g_afs_rep, pva, sizeof g_afs_rep);
-        (void)sys_mem_cap(s, SYS_MEM_UNMAP, pva, 1);
+      if (rep >= 0 && o[0]) {
+        (void)dom_copy_from_user(s, g_afs_rep, o[0], sizeof g_afs_rep);
+        (void)sys_mem_cap(s, SYS_MEM_UNMAP, o[0], 1);
       }
-      a[8] = rep < 0 ? AFS_SEND_ERR(rep) : err;
-      a[9] = rep < 0 ? 0 : oc;
-      a[10] = rep < 0 ? 0 : (((u64)rep >> 32) & 0xffffu);
-      a[11] = g_afs_store_gen;
-      a[12] = fgen0;
-      a[13] = g0;
+      kt_w3fs_afs_rpc_pack(a, 128, KT_SL(o), rep, (i64)g_afs_store_gen, (i64)fgen0, (i64)g0);
     } else if (kind == 6 || kind == 11) {
-      u64 w = kind == 6 ? 0 : (a[1] & 0xffu), su = kind == 6 ? 900 : a[2];
       sp++;
-      which[sp] = (u8)w;
-      memset(st_s[sp], 0, 256);
-      p64(st_s[sp], w == 3 ? 248 : 0, su);
-      memcpy(st_s[sp] + 16, kind == 6 ? a + 1 : a + 3, kind == 6 ? 48 : 40);
-      if (kind == 6 || (a[1] >> 8))
-        memcpy(st_s[sp] + 96, pl, 64);
+      which[sp] = (u8)kt_w3fs_afs_push(KT_SL(st_s[sp]), a, 128, KT_SL(pl), kind);
     } else if (kind == 12) {
       u64 sub = a[1];
       if (sub == 0) {
-        unsigned r0 = 0, r1 = 0;
-        w3_boot_core_svcs(&r0, &sl[4], 0, &sl[3], &r1);
-        sl[0] = (int)r0;
-        sl[1] = (int)r1;
-        a[8] = (u64)(i64)sl[3];
+        i64 b[5];
+        KT_SZ(b, 40);
+        w3_boot_core_svcs(b);
+        kt_w3fs_afs_boot_pack(a, 128, KT_SL(sl), KT_SL(b));
       } else if (sub == 1) {
-        unsigned s = w1_spawn_parked((u32)a[3], (i64)a[4] == -2 ? sl[0] : (int)(i64)a[4]);
+        unsigned s = w1_spawn_parked((u32)a[3], (int)kt_w3fs_afs_slot(a, 128, KT_SL(sl), 2));
         if (a[5]) {
           __atomic_store_n(&doms[s].svc_ready, 1u, __ATOMIC_SEQ_CST);
           doms[s].ready_ver = 1ull;
         }
-        if (a[2] < 3)
-          sl[a[2]] = (int)s;
-        a[8] = s;
+        kt_w3fs_afs_spawn_pack(a, 128, KT_SL(sl), s);
       } else if (sub == 2)
-        a[8] = (u64)spawn_from_snapshot((u32)a[2], sl[0]);
+        a[8] = (u64)spawn_from_snapshot((u32)a[2], (int)sl[0]);
       else if (sub == 3)
         test_start_smp_timer();
       else if (sub == 4 || sub == 5) {
         int s =
             sub == 4 ? test_wait_svc_ready((u32)a[2], a[3]) : find_live_slot_by_dom_id((u32)a[2]);
-        if (s >= 0 && (a[2] == DOM_FILES || a[2] == DOM_BLK_DRV))
-          sl[a[2] == DOM_FILES ? 3 : 4] = s;
-        a[8] = (u64)(i64)s;
-        a[9] = (sub == 5 && a[3] && s >= 0) ? kkeystore_test_mint_files_cap(doms[s].dom_gen) : 0;
+        i64 mint = kt_w3fs_afs_ready_note(a, 128, KT_SL(sl), s);
+        a[9] = (sub == 5 && mint) ? kkeystore_test_mint_files_cap(doms[s].dom_gen) : 0;
       } else if (sub == 6)
-        a[8] = (u64)sys_cap32_op((unsigned)sl[a[4] ? a[4] - 1 : 3], (u32)a[2], a[3], 0);
+        a[8] =
+            (u64)sys_cap32_op((unsigned)kt_w3fs_afs_slot(a, 128, KT_SL(sl), 3), (u32)a[2], a[3], 0);
       else if (sub == 7)
         a[8] = cap_ticket_ttl_ns(DOM_FILES, a[2]);
       else if (sub == 8) {
@@ -273,9 +255,10 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
         spin_unlock_irqrestore(&sched_lock, ss);
       } else if (sub == 9)
         a[8] = (u64)afs_keystore_gate((unsigned)sl[3], (u32)a[2]);
-      else if (sub == 10)
-        afs_fault(a[3] ? 7 : 2, a[3] ? (a[2] | ((a[3] & 0xffu) << 16)) : a[2],
-                  a[2] != 0 || a[3] != 0);
+      else if (sub == 10) {
+        kt_w3fs_fault_act(KT_SL(d), a, 128);
+        afs_fault(d[0], d[1], (int)d[2]);
+      }
       else if (sub == 11) {
         afs_locks(&held, lf, 2);
         int sfl = g_blk_inflight_r3_flush, swr = g_blk_inflight_r3_write;
@@ -293,7 +276,8 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
         g_blk_inflight_r3_write = swr;
         afs_locks(&held, lf, 0);
       } else if (sub == 12) {
-        int tgt = a[2] == 0 ? sl[3] : a[2] == 3 ? (int)a[3] : find_live_slot_by_dom_id(DOM_BLK_DRV);
+        int tgt =
+            a[2] == 0 ? (int)sl[3] : a[2] == 3 ? (int)a[3] : find_live_slot_by_dom_id(DOM_BLK_DRV);
         u64 ss = spin_lock_irqsave(&sched_lock);
         cut1_end_locked((unsigned)tgt, END_FAULT, -1);
         spin_unlock_irqrestore(&sched_lock, ss);
@@ -305,7 +289,7 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
       }
     } else if (kind == 13) {
       u64 sub = a[1];
-      unsigned s = a[2] >= 16 ? (unsigned)(a[2] - 16) : (unsigned)sl[a[2] < 5 ? a[2] : 0];
+      unsigned s = (unsigned)kt_w3fs_afs_slot(a, 128, KT_SL(sl), 1);
       if (sub == 0)
         a[8] = (u64)sys_mem_cap(s, a[3], a[4], a[5]);
       else if (sub == 1)
@@ -328,14 +312,12 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
         u8 sc[512];
         a[8] = (u64)cap_aosb1_leaf(pl, a[2], pl + 64, 32, sc, sizeof sc);
       } else if (sub == 5) {
-        a[8] = clock_ns() / 1000000ull;
-        a[9] = doms[sl[2]].dom_gen;
-        a[10] = g_ev_m_gen;
-        a[11] = g_live_egress_epoch;
-        a[12] = g_space_epoch[2];
+        u64 ms = clock_ns() / 1000000ull;
+        kt_w3fs_gen_pack(a, 128, (i64)ms, (i64)doms[sl[2]].dom_gen, (i64)g_ev_m_gen,
+                         (i64)g_live_egress_epoch, (i64)g_space_epoch[2]);
       } else if (sub == 6) {
         __atomic_store_n(&g_test_afs_cut1_entered, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&g_test_afs_cut1_slot, sl[3], __ATOMIC_RELEASE);
+        __atomic_store_n(&g_test_afs_cut1_slot, (int)sl[3], __ATOMIC_RELEASE);
         __atomic_store_n(&g_test_afs_cut1_pause, 1, __ATOMIC_RELEASE);
       } else if (sub == 7) {
         a[8] = (u64)__atomic_load_n(&g_test_afs_cut1_entered, __ATOMIC_ACQUIRE);
@@ -349,13 +331,12 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
         g_test_recv_held_bits = g_test_recv_seq_gate = 0;
         g_test_recv_seq_map = 1;
         g_test_recv_seq_fold = 2;
-        __atomic_store_n(&g_test_recv_ser_slot, sl[3], __ATOMIC_RELEASE);
+        __atomic_store_n(&g_test_recv_ser_slot, (int)sl[3], __ATOMIC_RELEASE);
       } else if (sub == 11) {
-        a[8] = (__atomic_load_n(&g_test_recv_ser_slot, __ATOMIC_ACQUIRE) < 0);
-        a[9] = g_test_recv_held_bits;
-        a[10] = (g_test_recv_seq_gate == g_test_recv_seq_map &&
-                 g_test_recv_seq_gate == g_test_recv_seq_fold &&
-                 __atomic_load_n(&g_test_sched_lock_seq, __ATOMIC_ACQUIRE) > g_test_recv_seq_fold);
+        int ser = __atomic_load_n(&g_test_recv_ser_slot, __ATOMIC_ACQUIRE);
+        u64 seq = __atomic_load_n(&g_test_sched_lock_seq, __ATOMIC_ACQUIRE);
+        kt_w3fs_recv_check(a, 128, ser, g_test_recv_held_bits, (i64)g_test_recv_seq_gate,
+                           (i64)g_test_recv_seq_map, (i64)g_test_recv_seq_fold, (i64)seq);
       } else if (sub == 12)
         memcpy(pl, g_consent_tickets, sizeof g_consent_tickets);
       else if (sub == 13) {
@@ -371,21 +352,17 @@ _Noreturn void capstone_run_afs_test(u64 mode) {
         u64 f = spin_lock_irqsave(&sched_lock);
         i64 dy = kcore_leaf_dom_table_op((u8 *)doms, sizeof doms, st, ST_LEN, 4, 0);
         spin_unlock_irqrestore(&sched_lock, f);
-        a[8] = (find_live_slot_by_dom_id(DOM_FILES) < 0 &&
-                __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) < 0 && !dy);
+        i64 live = find_live_slot_by_dom_id(DOM_FILES);
+        i64 deferred =
+            live < 0 ? __atomic_load_n(&g_deferred_files_slot, __ATOMIC_ACQUIRE) : -1;
+        kt_w3fs_deferred_check(a, 128, live, deferred, dy);
       } else if (sub == 15) {
         u64 f = spin_lock_irqsave(&sched_lock);
         u32 stv = __atomic_load_n((u32 *)(st + ST_DOM(s) + D_STATE), __ATOMIC_ACQUIRE);
-        int on = 0;
-        for (unsigned c = 0; c < ncpu; ++c)
-          on |= ((i64)g64(st, ST_CPU(c) + P_CUR) == (i64)s);
+        kt_w3fs_dom_quiesced(a, 128, KT_SL(st), s, stv, (i64)ncpu);
         spin_unlock_irqrestore(&sched_lock, f);
-        a[8] = (stv != DS_RUNNING && stv != DS_RUNNABLE && !on);
-        a[9] = ((u64)stv << 8) | (u64)on;
       } else {
-        a[8] = rdtsc();
-        a[9] = tsc_khz;
-        a[10] = (g32(doms[sl[0]].ring32, 4) != g32(doms[sl[0]].ring32, 0));
+        kt_w3fs_clock_pack(a, 128, KT_SL(doms[sl[0]].ring32), (i64)rdtsc(), (i64)tsc_khz);
       }
     } else if (kind == 16)
       afs_locks(&held, lf, (u8)a[1]);

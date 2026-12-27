@@ -714,7 +714,8 @@
         (vec "capstone_ktest/capstone_kt_run_s.als" "capstone-kt-run-s" "kt.run.s")
         (vec "capstone_ktest/kcapstone_w1w2_leaves.aln" "kcapstone-w1w2-leaves" "kt.w1w2.s")
         (vec "capstone_ktest/capstone_kt_w3_s.als" "capstone-kt-w3-s" "kt.w3.s")
-        (vec "capstone_ktest/capstone_kt_w3b_s.als" "capstone-kt-w3b-s" "kt.w3b.s")))
+        (vec "capstone_ktest/capstone_kt_w3b_s.als" "capstone-kt-w3b-s" "kt.w3b.s")
+        (vec "capstone_ktest/kcapstone_w3fs_leaves.aln" "kcapstone-w3fs-leaves" "kt.w3fs")))
 
 ;; Ordered auxiliary leaf emitter specs: #(stem emit-fn).
 (def- aux-emit-specs () -> (list (pair str str))
@@ -1503,6 +1504,7 @@
 (def- kcap-test-leaf-objs () -> (list str)
   (list "x64_kcap_test_shims.o" "x64_kcap_test2.o" "x64_kcap_test3.o"
         "capstone-kcap-test-leaves.o" "capstone-kt-run-s.o" "kcapstone-w1w2-leaves.o" "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o"
+        "kcapstone-w3fs-leaves.o"
         "x64_r3_bench.o"))
 
 ;; Kernel C units (with the policy header generated before the Ring-3 services), assembly entry, embedded bench image
@@ -2206,7 +2208,7 @@
     (write-file (cat work "/kernel_leaves.h")
       (cat (leaf-protos work (list "capstone-kafs-s") "#pragma once\n#include <stdint.h>\n")
            "#ifdef CAPSTONE_W1_TESTS\n"
-           (leaf-protos work (list "capstone-kt-run-s" "kcapstone-w1w2-leaves" "capstone-kt-w3-s" "capstone-kt-w3b-s") "")
+           (leaf-protos work (list "capstone-kt-run-s" "kcapstone-w1w2-leaves" "capstone-kt-w3-s" "capstone-kt-w3b-s" "kcapstone-w3fs-leaves") "")
            "#endif\n"))
     t))
 

@@ -1,0 +1,378 @@
+;;; AlienOS Capstone Wave-3 and AlienFS live-test pure leaves.
+;;; The test scripts and their assertions already live in capstone_kt_{w3,w3b,run}_s.als and the
+;;; capstone_kt_afs_*.aln tables. This module takes the pure decoding, validation and buffer work
+;;; that was left in their C effect executors (kcapstone_w3_tests.inc and kcapstone_fs_tests.inc):
+;;; lock-order and fault-injection plans, RPC result packing, the authority snapshot copies in and
+;;; out of kt_afs_kb, script frame push and pop, slot selection, and the quiescence checks. C keeps
+;;; only the effects themselves, because it owns the spinlocks, atomics, port I/O and kernel calls.
+;;; Linked strictly into the test kernels, so the release image carries none of these symbols.
+;;; Zero GC, zero SIMD or x87, zero external symbols.
+;;;
+;;; Offsets come from the kabi_*.aln tables, as they do in capstone_kt_w3_s.als: w3_ctx has r[32]
+;;; at 0, a[8] at 256 and res[6] at 320; kt_afs_kb has mo at 880, its scalars at 944..976,
+;;; meta at 1200, resv at 1296, sp at 1480 and slot_ep at 1520. A script action is u64[16], with
+;;; arguments in a[0..7] and results in a[8..13]. The kabi tables don't prove numbers copied
+;;; into this file, so both C executors lock every offset and size here with _Static_assert
+;;; beside their calls. Slice accesses are bounds checked too, so a caller that hands over a
+;;; short buffer traps rather than quietly doing half the work.
+
+;; Seeds one RPC exchange: out[3] and the caller's u64[4] result (pva, err, outcome, stage) get
+;; their 0xffff sentinels, and the transmit page is U_HEAP + 102 pages.
+(def kt_w3fs_rpc_init ((o (slice u8 mut)) (out (slice u8 mut))) -> i64
+  (put-u64! o 0 0)
+  (put-u64! o 8 0xffff)
+  (put-u64! o 16 0xffff)
+  (put-u64! o 24 0xffff)
+  (put-u64! out 0 0xffff)
+  (put-u64! out 8 0xffff)
+  (put-u64! out 16 0xffff)
+  (return (+ 1074790400 (* 102 4096))))
+
+;; Packs a validated RPC reply into the caller's u64[4] result. The error keeps its u32 width,
+;; which is what the C out-parameter used to truncate it to.
+(def kt_w3fs_rpc_reply_pack ((o (slice u8 mut)) (out (slice u8)) (pva i64)) -> i64
+  (put-u64! o 0 pva)
+  (put-u64! o 8 (bit-and (load-u64 out 0) 0xffffffff))
+  (put-u64! o 16 (load-u64 out 8))
+  (put-u64! o 24 (load-u64 out 16))
+  (return 0))
+
+;; Records the five core-service slots the boot sequence produced (init, blk, nic, files, display).
+;; A service that doesn't exist in this mode keeps its -1.
+(def kt_w3fs_boot_set ((b (slice u8 mut)) (init i64) (blk i64) (nic i64) (files i64) (disp i64)) -> i64
+  (put-u64! b 0 init)
+  (put-u64! b 8 blk)
+  (put-u64! b 16 nic)
+  (put-u64! b 24 files)
+  (put-u64! b 32 disp)
+  (return 0))
+
+;; Zeroes a Wave-3 context, records the mode in r[1], and says whether Part B drives it.
+;; Modes 177, 184 and 191 are Part B; everything else runs Part A.
+(def kt_w3fs_w3_init ((ctx (slice u8 mut)) (mode i64)) -> i64
+  (slice-memset! ctx 0 0 (len ctx))
+  (put-u64! ctx 8 mode)
+  (return (cond ((or (= mode 177) (= mode 184) (= mode 191)) 1) (else 0))))
+
+;; Puts the booted service slots where the Wave-3 scripts read them, in r[2..6].
+(def kt_w3fs_w3_boot_pack ((ctx (slice u8 mut)) (b (slice u8))) -> i64
+  (put-u64! ctx 16 (load-u64 b 0))
+  (put-u64! ctx 24 (load-u64 b 8))
+  (put-u64! ctx 32 (load-u64 b 16))
+  (put-u64! ctx 40 (load-u64 b 24))
+  (put-u64! ctx 48 (load-u64 b 32))
+  (return 0))
+
+;; The payload length of an ACT_RPC_ENV action, which travels in the low half of a[5].
+(def kt_w3fs_w3_plen ((ctx (slice u8))) -> i64
+  (return (bit-and (load-u64 ctx 296) 0xffff)))
+
+;; Packs an RPC exchange into the Wave-3 results: res[0] reply, res[1] error, res[2] outcome,
+;; res[3] stage and res[4] reply page.
+(def kt_w3fs_w3_rpc_pack ((ctx (slice u8 mut)) (o (slice u8)) (rep i64)) -> i64
+  (put-u64! ctx 320 rep)
+  (put-u64! ctx 328 (load-u64 o 8))
+  (put-u64! ctx 336 (load-u64 o 16))
+  (put-u64! ctx 344 (load-u64 o 24))
+  (put-u64! ctx 352 (load-u64 o 0))
+  (return 0))
+
+;; Records the Ring-3 benchmark stub length in res[0] and admits it only when it fits one page.
+;; The executor copies the stub only on a 1 here, so a zero or oversized stub fails the script's
+;; own length assertion instead of overrunning the fresh frame.
+(def kt_w3fs_w3_bench_admit ((ctx (slice u8 mut)) (clen i64)) -> i64
+  (put-u64! ctx 320 clen)
+  (return (cond ((and (u> clen 0) (u<= clen 4096)) 1) (else 0))))
+
+;; Writes the trap context an ACT_CAP_LOCK_OP 14 action asks for into the scheduler table, and
+;; returns the slot. Sub-op 3 also sets RDI and RSP; sub-op 0 leaves them as the scheduler had them.
+;; A domain row is 256 bytes, its context starts at 80, and RIP, RDI and RSP are frame words
+;; 17, 9 and 20.
+(def kt_w3fs_w3_trap_ctx ((st (slice u8 mut)) (ctx (slice u8))) -> i64
+  (let ((slot i64 (load-u64 ctx 272)))
+    (put-u64! st (+ (* slot 256) 216) (load-u64 ctx 280))
+    (if (= (load-u64 ctx 264) 3)
+      (progn
+        (put-u64! st (+ (* slot 256) 152) (load-u64 ctx 288))
+        (put-u64! st (+ (* slot 256) 240) (load-u64 ctx 296))))
+    (return slot)))
+
+;; Plans one strict lock transition and returns drop | (add << 8). The order is prov (1), then
+;; frame (2), permit (4) and sched (8), so taking a lock first releases everything held at or
+;; below it. That's what keeps a script from inverting the order, and it's worth keeping exact:
+;; the low set bit of the locks being added decides how much of the held set has to go first.
+;; Both arguments are u8 values in C, so every step here stays inside eight bits.
+(def kt_w3fs_lock_plan ((held i64) (w i64)) -> i64
+  (let* ((h i64 (bit-and held 255))
+         (want i64 (bit-and w 255))
+         (add i64 (bit-and want (bit-and (bit-not h) 255)))
+         (drop i64 (bit-and h (bit-and (bit-not want) 255))))
+    (if (!= add 0)
+      (let ((low i64 (bit-and add (bit-and (- 256 add) 255))))
+        (set! drop (bit-or drop (bit-and h (bit-and (bit-not (- low 1)) 255))))))
+    (let ((kept i64 (bit-and h (bit-and (bit-not drop) 255))))
+      (return (bit-or drop (shl (bit-and want (bit-and (bit-not kept) 255)) 8))))))
+
+;; Decodes one fault-injection request into d[0..3]. Action 1 sets the cut flush and mask, 2 writes
+;; g_test_hst[d[1]], and 5 and 6 toggle the two writer flags; any other kind plans nothing.
+;; Turning a fault off zeroes its value, and only an armed kind 7 carries a mask, with the
+;; 0x100 marker that tells the store a mask is present at all.
+(def kt_w3fs_fault_plan ((d (slice u8 mut)) (fk i64) (fv i64) (on i64)) -> i64
+  (let ((v i64 (cond ((!= on 0) fv) (else 0))))
+    (put-u64! d 0 0)
+    (put-u64! d 8 0)
+    (put-u64! d 16 0)
+    (cond
+      ((or (= fk 1) (= fk 7))
+       (progn
+         (put-u64! d 0 1)
+         (put-u64! d 8 (bit-and v 0xffff))
+         (put-u64! d 16 (cond ((and (= fk 7) (!= on 0)) (bit-or 256 (shr v 16))) (else 0)))))
+      ((and (u>= fk 2) (u<= fk 4))
+       (progn
+         (put-u64! d 0 2)
+         (put-u64! d 8 (cond ((= fk 2) 1) (else (+ fk 1))))
+         (put-u64! d 16 v)))
+      ((or (= fk 5) (= fk 6))
+       (progn
+         (put-u64! d 0 fk)
+         (put-u64! d 8 on)))
+)
+    (return (load-u64 d 0))))
+
+;; Turns a kind 12 sub-op 10 action into the fault request it encodes, in d[0..2] as kind, value
+;; and on. A mask byte in a[3] makes it the masked cut, and an all-zero action turns the fault off.
+(def kt_w3fs_fault_act ((d (slice u8 mut)) (a (slice u8))) -> i64
+  (let ((a2 i64 (load-u64 a 16)) (a3 i64 (load-u64 a 24)))
+    (put-u64! d 0 (cond ((!= a3 0) 7) (else 2)))
+    (put-u64! d 8 (cond ((!= a3 0) (bit-or a2 (shl (bit-and a3 255) 16))) (else a2)))
+    (put-u64! d 16 (cond ((or (!= a2 0) (!= a3 0)) 1) (else 0)))
+    (return 0)))
+
+;; Zeroes the AlienFS script frames, actions and authority snapshot, then seeds the first frame
+;; with the mode, whether this boot requires a V2.1 TPM, and the CPU count.
+(def kt_w3fs_afs_init ((sts (slice u8 mut)) (acts (slice u8 mut)) (kb (slice u8 mut)) (mode i64)
+                       (v21 i64) (cpus i64)) -> i64
+  (slice-memset! sts 0 0 (len sts))
+  (slice-memset! acts 0 0 (len acts))
+  (slice-memset! kb 0 0 (len kb))
+  (put-u64! sts 0 mode)
+  (put-u64! sts 16 v21)
+  (put-u64! sts 24 cpus)
+  (return 0))
+
+;; Fills the scalar half of an authority snapshot. The five slots travel one byte each, so a
+;; slot that doesn't exist yet reads as 255, and the fence byte, poison byte and Cut-1 mask
+;; share one word in that order.
+(def kt_w3fs_kb_scalars ((kb (slice u8 mut)) (sl (slice u8)) (next_tok i64) (now_ns i64)
+                         (blk_gen i64) (fence i64) (poison i64) (cut1 i64)) -> i64
+  (put-u64! kb 944 next_tok)
+  (put-u64! kb 952 now_ns)
+  (put-u64! kb 960 blk_gen)
+  (put-u64! kb 968
+    (bit-or (bit-and (load-u64 sl 0) 255)
+      (bit-or (shl (bit-and (load-u64 sl 8) 255) 8)
+        (bit-or (shl (bit-and (load-u64 sl 16) 255) 16)
+          (bit-or (shl (bit-and (load-u64 sl 24) 255) 24) (shl (bit-and (load-u64 sl 32) 255) 32))))))
+  (put-u64! kb 976 (bit-or fence (bit-or (shl poison 8) (shl cut1 32))))
+  (return 0))
+
+;; Copies kernel authority state into the snapshot a Section 2.2 step runs against. Meta, the
+;; reservation and the space epochs always travel; the mutation owners and ticket endpoints only
+;; do under frame_lock, because they're meaningless to read without it. The epoch slice is 36
+;; bytes of a wider kernel array, which is why the copy isn't the snapshot field's full width.
+(def kt_w3fs_kb_in ((kb (slice u8 mut)) (meta (slice u8)) (resv (slice u8)) (sp (slice u8))
+                    (mo (slice u8)) (slot_ep (slice u8)) (held i64)) -> i64
+  (slice-memcpy! kb 1200 meta 0 96)
+  (slice-memcpy! kb 1296 resv 0 184)
+  (slice-memcpy! kb 1480 sp 0 36)
+  (if (!= (bit-and held 2) 0)
+    (progn
+      (slice-memcpy! kb 880 mo 0 32)
+      (slice-memcpy! kb 1520 slot_ep 0 512)))
+  (return 0))
+
+;; Writes a finished authority snapshot back, returning 1 only when frame_lock let it. The
+;; executor has already adopted the next reply token under that lock, before these copies, so
+;; it doesn't need the return value. Space epochs and mutation owners need permit_lock on top
+;; of frame_lock too, which matches how the live kernel guards them.
+(def kt_w3fs_kb_out ((kb (slice u8)) (meta (slice u8 mut)) (resv (slice u8 mut)) (sp (slice u8 mut))
+                     (mo (slice u8 mut)) (slot_ep (slice u8 mut)) (held i64)) -> i64
+  (if (= (bit-and held 2) 0)
+    (return 0))
+  (slice-memcpy! meta 0 kb 1200 96)
+  (slice-memcpy! resv 0 kb 1296 184)
+  (slice-memcpy! slot_ep 0 kb 1520 512)
+  (if (!= (bit-and held 4) 0)
+    (progn
+      (slice-memcpy! sp 0 kb 1480 36)
+      (slice-memcpy! mo 0 kb 880 32)))
+  (return 1))
+
+;; Packs one Files RPC into a[8..13]. A send that never left reports 0x10000 plus the errno, so a
+;; script can tell it apart from every error the service itself can return, and the outcome and
+;; domain word stay zero in that case rather than carrying a stale reply.
+(def kt_w3fs_afs_rpc_pack ((a (slice u8 mut)) (o (slice u8)) (rep i64) (store_gen i64)
+                           (fgen0 i64) (g0 i64)) -> i64
+  (put-u64! a 64 (cond ((< rep 0) (+ 65536 (- 0 rep))) (else (load-u64 o 8))))
+  (put-u64! a 72 (cond ((< rep 0) 0) (else (load-u64 o 16))))
+  (put-u64! a 80 (cond ((< rep 0) 0) (else (bit-and (shr rep 32) 0xffff))))
+  (put-u64! a 88 store_gen)
+  (put-u64! a 96 fgen0)
+  (put-u64! a 104 g0)
+  (return 0))
+
+;; Builds the frame a nested script runs in, and returns which script that is. Kind 6 enters the
+;; driver script at step 900 with six argument words; kind 11 names its script and step and
+;; carries five. The authority script keeps its step at the end of the frame instead of the
+;; start, and a caller that sets the high byte of a[1] hands over 64 bytes of payload as well.
+(def kt_w3fs_afs_push ((st (slice u8 mut)) (a (slice u8)) (pl (slice u8)) (kind i64)) -> i64
+  (let ((w i64 (cond ((= kind 6) 0) (else (bit-and (load-u64 a 8) 255)))))
+    (slice-memset! st 0 0 256)
+    (put-u64! st (cond ((= w 3) 248) (else 0)) (cond ((= kind 6) 900) (else (load-u64 a 16))))
+    (if (= kind 6)
+      (slice-memcpy! st 16 a 8 48)
+      (slice-memcpy! st 16 a 24 40))
+    (if (or (= kind 6) (!= (shr (load-u64 a 8) 8) 0))
+      (slice-memcpy! st 96 pl 0 64))
+    (return w)))
+
+;; Hands a finished script's seven result words to the frame that called it.
+(def kt_w3fs_afs_pop ((dst (slice u8 mut)) (src (slice u8))) -> i64
+  (slice-memcpy! dst 64 src 8 56)
+  (return 0))
+
+;; Resolves the domain slot an action names. What 0 is an RPC caller, 1 the kind 13 subject
+;; (where 16 and up name a slot outright), 2 a spawn parent with -2 meaning init, and 3 the
+;; cap32 subject, which defaults to Files. The first two fall back to init for an index the
+;; slot table doesn't have. What 3 doesn't range-check its index, because the C executor
+;; didn't either, although the bounds-checked slice now traps instead of reading past it.
+(def kt_w3fs_afs_slot ((a (slice u8)) (sl (slice u8)) (what i64)) -> i64
+  (cond
+    ((= what 0)
+     (let ((i i64 (load-u64 a 8)))
+       (return (load-u64 sl (cond ((u< i 3) (* i 8)) (else 0))))))
+    ((= what 1)
+     (let ((i i64 (load-u64 a 16)))
+       (return (cond ((u>= i 16) (- i 16)) (else (load-u64 sl (cond ((u< i 5) (* i 8)) (else 0))))))))
+    ((= what 2) (return (cond ((= (load-u64 a 32) -2) (load-u64 sl 0)) (else (load-u64 a 32)))))
+    (else
+     (let ((i i64 (load-u64 a 32)))
+       (return (load-u64 sl (cond ((!= i 0) (* (- i 1) 8)) (else 24))))))))
+
+;; Puts the booted services into the AlienFS slot table, which is ordered init, display, client,
+;; files, block driver, and reports the Files slot as the action's result.
+(def kt_w3fs_afs_boot_pack ((a (slice u8 mut)) (sl (slice u8 mut)) (b (slice u8))) -> i64
+  (put-u64! sl 0 (load-u64 b 0))
+  (put-u64! sl 32 (load-u64 b 8))
+  (put-u64! sl 24 (load-u64 b 24))
+  (put-u64! sl 8 (load-u64 b 32))
+  (put-u64! a 64 (load-u64 b 24))
+  (return 0))
+
+;; Records a spawned domain, in the slot table too when the action asked for one of the three
+;; script-owned entries. Files and the block driver aren't script-owned, so they're excluded.
+(def kt_w3fs_afs_spawn_pack ((a (slice u8 mut)) (sl (slice u8 mut)) (s i64)) -> i64
+  (if (u< (load-u64 a 16) 3)
+    (put-u64! sl (* (load-u64 a 16) 8) s))
+  (put-u64! a 64 s)
+  (return 0))
+
+;; Notes a service that came up or was found live, and says whether the caller owes a Files
+;; capability. Only Files (3) and the block driver (40) have table entries to update, and a
+;; service that never appeared leaves the previous, dead slot in place on purpose: several
+;; suites assert against exactly that stale slot.
+(def kt_w3fs_afs_ready_note ((a (slice u8 mut)) (sl (slice u8 mut)) (s i64)) -> i64
+  (let ((dom i64 (load-u64 a 16)))
+    (if (and (>= s 0) (or (= dom 3) (= dom 40)))
+      (put-u64! sl (cond ((= dom 3) 24) (else 32)) s))
+    (put-u64! a 64 s)
+    (return (cond ((and (!= (load-u64 a 24) 0) (>= s 0)) 1) (else 0)))))
+
+;; Decodes the packed ticket word of a kind 19 action into d[0..3]. Sub-op 2 completes a device
+;; request, so it carries the ticket, the reservation and whether this was a read; sub-op 3 gates
+;; a reply, so it carries the ticket (with -1 for the snapshot's own), the destination slot, the
+;; caller slot and whether a payload came with it.
+(def kt_w3fs_auth_ticket ((d (slice u8 mut)) (a (slice u8)) (recover_id i64)) -> i64
+  (let ((a2 i64 (load-u64 a 16)))
+    (if (= (load-u64 a 8) 3)
+      (progn
+        (put-u64! d 0 (- (bit-and (shr a2 16) 0xffff) 1))
+        (put-u64! d 8 (bit-and (shr a2 8) 255))
+        (put-u64! d 16 (bit-and a2 255))
+        (put-u64! d 24 (cond ((!= (shr a2 32) 0) 1) (else 0))))
+      (progn
+        (put-u64! d 0 (bit-and a2 255))
+        (put-u64! d 8 (cond ((!= (shr a2 32) 0) 0) (else recover_id)))
+        (put-u64! d 16 (cond ((!= (shr a2 32) 0) 0) (else 1)))
+        (put-u64! d 24 0)))
+    (return 0)))
+
+;; Plans the fence, poison, Cut-1 mask and ready-flag writes a kind 21 sub-op 1 action asks for,
+;; in d[0..7]. A negative word means "leave it alone", which is how one action writes only the
+;; field a suite cares about. The mask word picks its own operation: bit 63 clears bits, bit 62
+;; replaces the mask, anything else sets bits. C still performs every atomic.
+(def kt_w3fs_cut1_plan ((d (slice u8 mut)) (a (slice u8))) -> i64
+  (let ((a2 i64 (load-u64 a 16)) (a3 i64 (load-u64 a 24)) (a4 i64 (load-u64 a 32)))
+    (put-u64! d 0 (cond ((>= a2 0) 1) (else 0)))
+    (put-u64! d 8 (bit-and a2 255))
+    (put-u64! d 16 (cond ((!= (bit-and a2 256) 0) 1) (else 0)))
+    (put-u64! d 24 (bit-and (shr a2 16) 255))
+    (put-u64! d 32
+      (cond
+        ((!= (bit-and a3 0x8000000000000000) 0) 1)
+        ((!= (bit-and a3 0x4000000000000000) 0) 2)
+        ((!= a3 0) 3)
+        (else 0)))
+    (put-u64! d 40 (bit-and a3 0xffffffff))
+    (put-u64! d 48 (cond ((>= a4 0) 1) (else 0)))
+    (put-u64! d 56 (bit-and a4 0xffffffff))
+    (return 0)))
+
+;; Checks the receive-serialization witness. The gate, map and fold sequence numbers have to
+;; agree, and a scheduler-lock sequence past the fold is what proves the whole receive ran inside
+;; one lock hold rather than three that happened to interleave kindly.
+(def kt_w3fs_recv_check ((a (slice u8 mut)) (ser i64) (held i64) (gate i64) (map i64) (fold i64)
+                         (seq i64)) -> i64
+  (put-u64! a 64 (cond ((< ser 0) 1) (else 0)))
+  (put-u64! a 72 held)
+  (put-u64! a 80 (cond ((and (= gate map) (= gate fold) (u> seq fold)) 1) (else 0)))
+  (return 0))
+
+;; Checks that Files is really gone: no live slot, no deferred slot, and no dying row left in the
+;; domain table for a later spawn to trip over.
+(def kt_w3fs_deferred_check ((a (slice u8 mut)) (live i64) (deferred i64) (dying i64)) -> i64
+  (put-u64! a 64 (cond ((and (< live 0) (< deferred 0) (= dying 0)) 1) (else 0)))
+  (return 0))
+
+;; Checks that a domain is quiesced, meaning it is neither running (2) nor runnable (1) and no
+;; CPU still has it current. The caller reads the state under sched_lock and passes the table in
+;; with the lock still held, so the per-CPU scan sees one consistent moment. CPU rows start at
+;; 4096 and run 256 bytes each, with the current domain in the first word.
+(def kt_w3fs_dom_quiesced ((a (slice u8 mut)) (st (slice u8)) (slot i64) (stv i64) (cpus i64)) -> i64
+  (let ((c i64 0) (on i64 0))
+    (while (< c cpus)
+      (if (= (load-u64 st (+ 4096 (* c 256))) slot)
+        (set! on 1))
+      (set! c (+ c 1)))
+    (put-u64! a 64 (cond ((and (!= stv 2) (!= stv 1) (= on 0)) 1) (else 0)))
+    (put-u64! a 72 (bit-or (shl stv 8) on))
+    (return 0)))
+
+;; Reports the timestamp counter with its rate, plus whether init's IPC ring has moved. A ring
+;; whose tail still equals its head is how a wait loop tells that nothing arrived.
+(def kt_w3fs_clock_pack ((a (slice u8 mut)) (ring (slice u8)) (tsc i64) (khz i64)) -> i64
+  (put-u64! a 64 tsc)
+  (put-u64! a 72 khz)
+  (put-u64! a 80 (cond ((!= (load-u32 ring 4) (load-u32 ring 0)) 1) (else 0)))
+  (return 0))
+
+;; Reports the generations a consent suite binds its tickets against, with the millisecond clock
+;; it measured them at.
+(def kt_w3fs_gen_pack ((a (slice u8 mut)) (ms i64) (gen i64) (ev i64) (egress i64) (space i64)) -> i64
+  (put-u64! a 64 ms)
+  (put-u64! a 72 gen)
+  (put-u64! a 80 ev)
+  (put-u64! a 88 egress)
+  (put-u64! a 96 space)
+  (return 0))
