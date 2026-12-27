@@ -1061,7 +1061,7 @@
     (assert-ok "stop faulting CUDA" (rt/rt-stop sess))
     (let ((trace (read-file (sh/path-join tmpdir "m6_sync_fail.cuda"))))
       (assert-eq "failed sync destroys timer events" 2 (count-substr trace "cuEventDestroy_v2"))
-      (assert-contains "failed sync releases backing buffer" trace "cuMemFree_v2")))
+      (assert-eq "failed sync quarantines backing buffer" 0 (count-substr trace "cuMemFree_v2"))))
   ;; Standalone KERNEL_LAUNCH, pool-full FREE, pool-full EPOCH_POP, and pool-drain FILL must report ERR_SESSION_POISONED.
   (let* ((launch (mock-fault-launcher! tmpdir rt-bin cuda-so cublas-so "m6_kl_sync_fail" "ALIEN_ML_MOCK_CUDA_FAIL_SYNC"))
          (sess (assert-ok "start standalone kl sync-fault CUDA" (rt/rt-start launch "cuda")))
@@ -1296,8 +1296,10 @@
     (test-mock-dist-sync-case! launcher "nccl" 'broadcast "after ncclBroadcast")
     (test-mock-dist-sync-case! launcher "nccl" 'barrier "after NCCL barrier")
     (let ((trace (read-file log)))
-      (assert-eq "all six faulted sessions released their input and result buffers"
-                 12 (count-substr trace "cuMemFree_v2")))
+      (assert-eq "all six faulted sessions allocated input and result buffers"
+                 12 (count-substr trace "cuMemAlloc_v2"))
+      (assert-eq "all six faulted sessions quarantined their buffers"
+                 0 (count-substr trace "cuMemFree_v2")))
     (print "  [OK] CUDA sync faults poison TCP staging and all five NCCL collectives")))
 
 ;; Runs Gate M6-2: --device 2, mock CUDA + cuBLAS parity, async BATCH_RUN, fuse_rt, and ERR_NO_CUDA.
