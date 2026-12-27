@@ -1,0 +1,109 @@
+;;; tests/multi_target/fixtures/win64_frames_host.aln
+;;; Windows program that win64_gc_exc_stack_stress_test.aln links with win64_frames_lib.aln. It runs every frame case on
+;;; a thread of its own, first one after another and then all together, and once more on its main thread. The case lines
+;;; are the ones the Linux build prints. With the argument `skip` a thread writes past its guard page, which must fault.
+;;; The main thread needs the 8 MiB stack that the linker is told to give it, since `fr_run` needs up to 1.5 MiB for a
+;;; case and, to run out, all of the rest. The linker also has to export `fr_thread` and `k_alien_lib_thread_detach`,
+;;; which are looked up by name to start threads with.
+
+(extern-c c-init "k_alien_lib_init" () -> i32)
+(extern-c c-cases "fr_cases" () -> i64)
+(extern-c c-run "fr_run" ((i i64)) -> i64)
+(extern-c c-mixed "fr_mixed" ((a i64) (b f64) (c i64) (d f64) (e i64) (f f64) (g i64) (h f64) (i i64) (j f64)) -> f64)
+(extern-c c-clobber "fr_clobber" ((k i64) (x f64)) -> f64)
+(extern-c c-need "fr_need" ((i i64)) -> i64)
+(extern-c c-detach "k_alien_lib_thread_detach" () -> i32)
+(extern-c c-shutdown "k_alien_lib_shutdown" () -> i32)
+(extern-c c-module "GetModuleHandleA" ((name i64)) -> i64)
+(extern-c c-proc "GetProcAddress" ((image i64) (name c-str)) -> i64)
+(extern-c c-thread "CreateThread" ((sa i64) (size i64) (f i64) (arg i64) (flags i32) (tid i64)) -> i64)
+(extern-c c-wait "WaitForSingleObject" ((h i64) (ms u32)) -> u32)
+(extern-c c-queue "QueueUserAPC" ((f i64) (h i64) (arg i64)) -> u32)
+(extern-c c-resume "ResumeThread" ((h i64)) -> u32)
+(extern-c c-exit-code "GetExitCodeThread" ((h i64) (code i64)) -> i32)
+(extern-c c-close "CloseHandle" ((h i64)) -> i32)
+(extern-c c-error-mode "SetErrorMode" ((mode u32)) -> u32)
+
+;; Start case i on a thread with 4 MiB of reserved stack (flag 65536 makes the size a reservation), or 256 KiB for the
+;; last two cases, which have to run out. fns holds the thread body and the library's detach function. The body is
+;; queued before the thread runs (flag 4), so it goes first; then the thread detaches and exits with what that returned.
+;; Returns the handle and the thread's record of 40 bytes.
+(def- start ((fns (pair i64 i64)) (i i64) (n i64)) -> (pair i64 i64) !ffi
+  (let* ((p (ffi-alloc-buf 40)) (h (c-thread 0 (if (fx>= i (fx- n 2)) 262144 4194304) (cdr fns) 0 65540 0)))
+    (ffi-write-i64 p 0 i)
+    (ffi-write-i64 p 32 0)
+    (c-queue (car fns) h p)
+    (c-resume h)
+    (cons h p)))
+
+;; What a started case left: its result, whether its stack grew as it should, and whether its thread detached; or an
+;; error text. The stack has to start with less than 64 KiB above a guard page, add at least what the case needs, and
+;; still end in a guard page. A thread that never finished may still write to its record, so only then is that kept.
+(def- finish ((th (pair i64 i64))) -> any !ffi
+  (let ((w (c-wait (car th) 60000)) (p (cdr th)))
+    (if (not (fx= w 0)) "the thread did not finish"
+      (let* ((i (ffi-read-i64 p 0)) (value (ffi-read-i64 p 8)) (before (ffi-read-i64 p 16)) (after (ffi-read-i64 p 24))
+             (ended (fx= (ffi-read-i64 p 32) 1)) (known (c-exit-code (car th) p)) (code (ffi-read-u32 p 0)))
+        (c-close (car th))
+        (ffi-free-buf p 40)
+        (if (not ended) "the thread did not reach its end"
+          (list value (and (fx> before 0) (fx< before 65536) (fx>= after (fx+ before (c-need i))))
+                (and (not (fx= known 0)) (fx= code 0))))))))
+
+;; Results of cases i and up, one thread at a time.
+(def- one-by-one ((fns (pair i64 i64)) (i i64) (n i64) (acc (list any))) -> (list any) !ffi
+  (if (fx>= i n) (reverse acc) (one-by-one fns (fx+ i 1) n (cons (finish (start fns i n)) acc))))
+
+;; Threads for cases i and up.
+(def- start-all ((fns (pair i64 i64)) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64)) !ffi
+  (if (fx>= i n) (reverse acc) (start-all fns (fx+ i 1) n (cons (start fns i n) acc))))
+
+;; Results of started threads.
+(def- finish-all ((ths (list (pair i64 i64))) (acc (list any))) -> (list any) !ffi
+  (if (null ths) (reverse acc) (finish-all (cdr ths) (cons (finish (car ths)) acc))))
+
+;; Print the result of each case.
+(def- show ((rs (list any)) (i i64)) -> any !io
+  (if (null rs) nil
+    (let ((r (car rs))) (print (cat "case " (str i) ": " (str (if (pairp r) (car r) r)))) (show (cdr rs) (fx+ i 1)))))
+
+;; How many of the first n results say yes at position k.
+(def- yes ((rs (list any)) (k i64) (n i64) (sum i64)) -> i64
+  (if (or (null rs) (fx<= n 0)) sum
+    (yes (cdr rs) k (fx- n 1) (if (and (pairp (car rs)) (nth k (car rs))) (fx+ sum 1) sum))))
+
+;; Results of cases i and up on this thread.
+(def- on-main ((i i64) (n i64) (acc (list any))) -> (list any) !ffi
+  (if (fx>= i n) (reverse acc) (on-main (fx+ i 1) n (cons (c-run i) acc))))
+
+;; Results without what they say about the stack.
+(def- values-of ((rs (list any)) (acc (list any))) -> (list any)
+  (if (null rs) (reverse acc) (values-of (cdr rs) (cons (if (pairp (car rs)) (car (car rs)) (car rs)) acc))))
+
+;; Twelve floats held in this frame across a call into the library, which may write to the 32 bytes below them that
+;; Windows reserves for it. The sum weighs each one by its place.
+;; For x = 7 the sum is 4823.
+(def- held-floats ((x f64)) -> f64 !ffi
+  (let* ((a (f64* x 1.5)) (b (f64* x 2.5)) (c (f64* x 3.5)) (d (f64* x 4.5)) (e (f64* x 5.5)) (f (f64* x 6.5))
+         (g (f64* x 7.5)) (h (f64* x 8.5)) (i (f64* x 9.5)) (j (f64* x 10.5)) (k (f64* x 11.5)) (l (f64* x 12.5))
+         (r (c-clobber 3 x)))
+    (f64+ (f64+ (f64+ a (f64* 2.0 b)) (f64+ (f64* 3.0 c) (f64* 4.0 d)))
+          (f64+ (f64+ (f64+ (f64* 5.0 e) (f64* 6.0 f)) (f64+ (f64* 7.0 g) (f64* 8.0 h)))
+                (f64+ (f64+ (f64* 9.0 i) (f64* 10.0 j)) (f64+ (f64* 11.0 k) (f64+ (f64* 12.0 l) (f64* 0.0 r))))))))
+
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((_p (print "begin")) (_ (c-error-mode 3)) (rc (c-init)) (n (c-cases))
+         (fns (cons (c-proc (c-module 0) "fr_thread") (c-proc (c-module 0) "k_alien_lib_thread_detach"))))
+    (cond
+      ((or (not (fx= rc 0)) (fx= (car fns) 0) (fx= (cdr fns) 0)) (print "the library did not start") 1)
+      ((not (null (cli-args))) (print "skipping the guard page") (finish (start fns -1 n)) (print "survived") 0)
+      (t
+       (let* ((rs (one-by-one fns 0 n nil)) (_1 (show rs 0)) (again (finish-all (start-all fns 0 n nil) nil)) (m (fx- n 2)))
+         (print (cat "mixed: " (f64->str (c-mixed 1 2.5 3 4.5 5 6.5 7 8.5 9 10.5))))
+         (print (cat "stacks grown: " (str (yes rs 1 m 0)) " of " (str m) ", stacks used up: " (str (fx- (yes rs 1 n 0) (yes rs 1 m 0)))
+                     " of 2, same together: " (str (equal rs again))
+                     ", same on the main thread: " (str (equal (on-main 0 n nil) (values-of rs nil)))
+                     ", held floats: " (f64->str (held-floats (f64* 0.5 (f64 n))))))
+         (print (cat "threads detached: " (str (fx+ (yes rs 2 n 0) (yes again 2 n 0))) " of " (str (fx* 2 n))
+                     ", main thread: " (str (fx= (c-detach) 0)) ", library shut down: " (str (fx= (c-shutdown) 0))))
+         0)))))

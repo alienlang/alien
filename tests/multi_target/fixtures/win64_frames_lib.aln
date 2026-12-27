@@ -1,0 +1,58 @@
+;;; tests/multi_target/fixtures/win64_frames_lib.aln
+;;; Windows end of the frame checks of win64_gc_exc_stack_stress_test.aln, compiled as a library after the generated
+;;; functions `run` (result of case i), `need` (stack bytes it must use), `cases`, `mixed` and `clobber`.
+;;; Each case runs on a thread that win64_frames_host.aln creates. Windows commits the first pages of such a stack and
+;;; adds one more each time the guard page below them is touched, so a frame that skips the guard page faults.
+
+(extern-c c-query "VirtualQuery" ((p i64) (info i64) (n i64)) -> i64)
+(extern-c c-free "VirtualFree" ((p i64) (n i64) (kind i32)) -> i32)
+(extern-c c-protect "VirtualProtect" ((p i64) (n i64) (prot i32) (old i64)) -> i32)
+(extern-c c-limits "GetCurrentThreadStackLimits" ((lo i64) (hi i64)) -> void)
+(extern-c c-context "RtlCaptureContext" ((ctx i64)) -> void)
+
+;; What a region of a stack is: 0 reserved, 1 the committed guard page, 2 committed and usable, 3 anything else. info is a
+;; MEMORY_BASIC_INFORMATION, with the state at 32 and the protection at 36.
+(def- kind ((info i64)) -> i64 !ffi
+  (let ((state (ffi-read-u32 info 32)) (prot (ffi-read-u32 info 36)))
+    (cond ((fx= state 8192) 0) ((and (fx= state 4096) (fx= prot 260)) 1) ((and (fx= state 4096) (fx= prot 4)) 2) (t 3))))
+
+;; Usable bytes at the top of the stack that goes from p to hi, or -1 unless a guard page with reserved memory below it
+;; comes right before them. last and older are the kinds of the two regions below p, and from is where the usable bytes
+;; that end at p start.
+(def- usable ((info i64) (p i64) (hi i64) (last i64) (older i64) (from i64)) -> i64 !ffi
+  (cond
+    ((fx>= p hi) (if (and (fx= last 2) (fx> from 0)) (fx- hi from) -1))
+    ((fx= (c-query p info 48) 0) -1)
+    (t (let ((k (kind info)))
+         (usable info (fx+ (ffi-read-i64 info 0) (ffi-read-i64 info 24)) hi k last
+           (cond ((not (fx= k 2)) -1) ((fx= last 2) from) ((and (fx= last 1) (fx= older 0)) p) (t -1)))))))
+
+;; Wine commits a whole stack at once. Give this thread the stack Windows would: decommit it from lo + 8 KiB up to
+;; three pages below the stack pointer and guard the page above. buf has room for a CONTEXT, whose Rsp is at 152.
+;; Returns whether each step worked.
+(def- shrink ((buf i64) (lo i64)) -> bool !ffi
+  (c-query (fx+ lo 65536) buf 48)
+  (or (fx= (kind buf) 0)
+      (let* ((ctx (fxand (fx+ buf 15) -16)) (_ (c-context ctx)) (p (fx- (fxand (ffi-read-i64 ctx 152) -4096) 12288)))
+        (and (not (fx= (c-free (fx+ lo 8192) (fx- p (fx+ lo 8192)) 16384) 0)) (not (fx= (c-protect p 4096 260 buf) 0))))))
+
+;; Thread body. p holds the case number, then room for its result, for the usable stack bytes before and after it, each
+;; -1 when the guard page was not in place, and for a 1 that says the thread got to its end. A negative case writes below
+;; the guard page, as a large frame without probes would, but only when that page is in place.
+(def- on-thread ((p i64)) -> i64 (!ffi !try)
+  (let* ((buf (ffi-alloc-buf 1300)) (_ (c-limits (fx+ buf 1280) (fx+ buf 1288)))
+         (lo (ffi-read-i64 buf 1280)) (hi (ffi-read-i64 buf 1288)) (i (ffi-read-i64 p 0))
+         (before (if (shrink buf lo) (usable buf lo hi 3 3 -1) -1)))
+    (ffi-write-i64 p 16 before)
+    (cond ((fx>= i 0) (ffi-write-i64 p 8 (run i))) ((fx> before 0) (ffi-write-i64 (fx+ lo 70000) 0 1)) (t nil))
+    (ffi-write-i64 p 24 (usable buf lo hi 3 3 -1))
+    (ffi-free-buf buf 1300)
+    (ffi-write-i64 p 32 1)
+    0))
+
+(export-c "fr_thread" on-thread ((p i64)) -> i64)
+(export-c "fr_need" need ((i i64)) -> i64)
+(export-c "fr_cases" cases () -> i64)
+(export-c "fr_run" run ((i i64)) -> i64)
+(export-c "fr_mixed" mixed ((a i64) (b f64) (c i64) (d f64) (e i64) (f f64) (g i64) (h f64) (i i64) (j f64)) -> f64)
+(export-c "fr_clobber" clobber ((k i64) (x f64)) -> f64)

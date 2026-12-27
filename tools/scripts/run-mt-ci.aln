@@ -101,6 +101,7 @@
 (def- heavy-names () -> (list str)
   (list "leaf_cabi_test.aln"
         "win64_ml_cpu_parity_test.aln"
+        "win64_gc_exc_stack_stress_test.aln"
         "acr_lib_mobile_test.aln"
         "freestanding_lib_and_air_opt_test.aln"
         "win64_web_net_parity_test.aln"
@@ -230,7 +231,9 @@
                   (cur-path (sh/getenv-or "PATH" "/usr/bin:/bin"))
                   ;; ALIEN_NO_SKIP demands host tools. CI builds no second compiler, so BASE_ALIEN checks stay visible skips.
                   (env0 (list (cons "PATH" (cat (sh/path-join cwd "build") ":" cur-path))
-                              (cons "REQUIRE_BASE" (sh/getenv-or "REQUIRE_BASE" "0"))))
+                              (cons "REQUIRE_BASE" (sh/getenv-or "REQUIRE_BASE" "0"))
+                              ;; Suites that run memory-hungry commands of their own run fewer of them beside other suites.
+                              (cons "ALIEN_MT_JOBS" (str jobs))))
                   (env (if no-skip (cons (cons "ALIEN_NO_SKIP" "1") env0) env0))
                   (job-list (make-jobs-loop selected runner dir env cwd tsecs nil)))
              (if (null job-list)
