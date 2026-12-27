@@ -1,0 +1,800 @@
+;;; Streaming Inflate boundary contract for consumers that receive DEFLATE in chunks.
+;;;
+;;; inflate_stream decodes raw RFC 1951 DEFLATE, so this suite supplies the
+;;; thin gzip and zlib framing a consumer would write and drives every layer
+;;; through the same strict chunk cursor. The cursor presents each input
+;;; slice exactly once, apart from the unconsumed remainder of the slice a
+;;; step paused inside, and it rebuilds the remaining stream from the
+;;; inflater tail plus that remainder when a stream ends. Nothing slides the
+;;; next slice backwards to hide a consumed-count bug.
+;;;
+;;; The fixtures come from Python zlib, and the gzip stream also matches
+;;; gzip -dc. Stored, fixed, dynamic, sync-flushed multi-block, multi-member
+;;; gzip and zlib streams must give byte-identical output and the pinned
+;;; SHA-256 at 1, 2, 3, 7, 13 and 251 byte inputs crossed with small and
+;;; large output rooms. Streams that fit one step must also finish in one
+;;; step, because a chunk cursor hides a decoder that pauses with input left.
+;;; Hostile cases cover truncated headers and trailers,
+;;; bad checksums, reserved block types, malformed Huffman tables, distances
+;;; past the window and the output, work and empty-block budgets. Every
+;;; proper prefix of a dynamic stream, a gzip member and a zlib stream must
+;;; fail cleanly rather than finish early.
+;;;
+;;; Runs with --strict-types --caps none.
+
+(import result :as res)
+(import macros :only (let-result))
+(import deflate :as df)
+(import inflate_stream :as is)
+
+;; Requires cond, or stops the suite naming label.
+(def- chk ((label str) (cond bool)) -> bool
+  (if cond t (error (cat "inflate_stream_boundary: " label))))
+
+;; Requires an exact error, since rejecting for the wrong reason usually means
+;; the decoder had already lost its place in the stream.
+(def- reject ((label str) (r (res/Result str str)) (want str)) -> bool
+  (match r
+    ((res/Ok s) (error (cat "inflate_stream_boundary: " label ": unexpected success (" (str (len s)) " bytes)")))
+    ((res/Err e) (chk (cat label ": got " e ", want " want) (equal e want)))))
+
+;; Converts one lowercase hex nibble.
+(def- hex-nib ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Materializes a hex fixture in an affine buffer.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 2)
+      (strbuf-push-byte! out (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))))
+
+;; Reads an even-length hexadecimal constant.
+(def- hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fxshr (len s) 1))))
+
+;; Appends s k times to sb.
+(def- rep-loop ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-loop s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Repeats s k times in one sized allocation.
+(def- rep ((s str) (k i64)) -> str (rep-loop s k (strbuf-new (fx* (len s) k))))
+
+;; Builds the deterministic semi-compressible pattern the fixtures encode.
+(def- semi-loop ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (semi-loop (fx+ i 1) n
+      (strbuf-push-byte! sb (fxand (fx+ (fx+ (fx* i 31) (fxshr i 4)) (fx* (fxshr i 9) 7)) 255)))))
+
+;; The first n pattern bytes, whose matches cross the 32 KiB window.
+(def- semi ((n i64)) -> str (semi-loop 0 n (strbuf-new n)))
+
+;; Plaintext behind the Python fixed, dynamic, sync and zlib fixtures.
+(def- text-plain () -> str
+  (cat (rep "The quick brown fox jumps over the lazy dog. " 400) (semi 5000)
+       (rep "Pack my box with five dozen liquor jugs! " 200)))
+
+;; Plaintext behind the four gzip members.
+(def- gzip-plain () -> str (cat (rep "first member " 100) (semi 8000) (rep "tail" 500)))
+
+;; Formats a SHA-256 digest as lowercase hex.
+(def- sha-loop ((d str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len d)) (strbuf-to-str sb)
+    (let* ((b (byte d i)) (hi (fxshr b 4)) (lo (fxand b 15))
+           ((sb1 !strbuf) (strbuf-push-byte! sb (fx+ hi (if (fx< hi 10) 48 87)))))
+      (sha-loop d (fx+ i 1) (strbuf-push-byte! sb1 (fx+ lo (if (fx< lo 10) 48 87)))))))
+
+;; SHA-256 of s as lowercase hex, for comparison with the Python digests.
+(def- sha-hex ((s str)) -> str (sha-loop (sha256 s) 0 (strbuf-new 64)))
+
+;; Requires the exact bytes, length and pinned SHA-256 of a decoded stream.
+(def- expect ((label str) (r (res/Result str str)) (want str) (sha str)) -> bool
+  (match r
+    ((res/Err e) (error (cat "inflate_stream_boundary: " label ": " e)))
+    ((res/Ok got)
+     (chk (cat label ": " (str (len got)) " bytes sha " (sha-hex got))
+          (and (equal got want) (equal (sha-hex got) sha))))))
+
+;; Python zlib raw DEFLATE, level 6 dynamic Huffman, for text-plain.
+(def- text-dyn-wire () -> str (hex (cat "ed976d788d751cc731caa830f254f11f158a19d5a8cc43358a61ea4c310f6de79c6de7ece1d8393bdbce4cda2863aacd"
+  "d318b51163d44619431b6a8cdaa8c6a88d6a8c322a8c327a7a71bbafebf77db777baaeefabfbc5fd79f3f95f9f17bfaf"
+  "21dcac629c1663840ab1dbe2a355a82d41599d51b31cca1667b6abd8ff7e470627ba94c916e6a50c840913264c983061"
+  "c2840913264c983061c2840913264c983061c2840913264c983061c2840913264c983061c2840913264c983061c28409"
+  "13264c983061c2840913264c983061c2840913264cf84e859bf51c3e3d69f5eeeffeece21318bbf4936f2eb71f38216a"
+  "f1962f7f69dd67b479fe879fd736572366cc59b3e7fb1b5d874c762efbb4f24a07ef89d1ef7cf4d505f7be6342df5a5f"
+  "7aa685e7c8996fbcff597563b7a1afc62d2f3c76d5635080eddd8fcbebdbf47b31eceddc0367dd7a8d7a7dee07c53537"
+  "bb3ffd5a7ce68ee30d1d074f9af55e7ec5c5b68fbd149ebaf1605dcbdecf05bf995d72ead603cf4c71addc5975add313"
+  "2fc7a4171cb974cfe363ad0b37959d6bf5f0f321c9397b4ffff5e0b34189ab8a4e5cbfffc957ec195b8ffe7a6f7fff88"
+  "457987cedff5c80bc694b5fb7ef8fb21df69b3b3769dfca3f35306c7926d5fff769fd7f8c8b4cd877fbefb513fd3bc75"
+  "fb7ffc07747f07dd9f40f75bd0fd0274b783ee06d05d01ba0b403701742da03b1574c781ee30d01d00ba3d40b71de836"
+  "bbfdbdfd2e9ab69e81a6ad67a069eb1968da7a069ab69e81a6ad67a069eb1968da7a069ab69e81a6ad67a069eb1968da"
+  "7a069ab69e81a6ad6700ba5d40b735e8de00dd0ba05b0dbae5a05b0cbaf9a09b0dbae9a09b0cba76d03582ae0174fd40"
+  "d70774fb400e3d65fd97dbcbfa6b9bcbfa2bafc8fa4bcfc8fa0b8fc9fa730fc8fa3377c8fa5337cafa5d2b65fdd685b2"
+  "fea04459bf7f84acdf779aacdf6b3ce80e07dd81a0ab40b703e8b600ddaba07b16748f83ee41d0dd09ba9b407715e82e"
+  "02ddd9a01b09bad3417702e4305ad6df7588acdfbdafacbfb19bacbfbe8dacbfe6a6acbfe2a2acbfe494acbfe088ac3f"
+  "67afac3f63abac3f65adacdfb144d66f9a27eb0f8c055d33e84e06dd31a03b1474fb816e77d06d0bbab740f712e89e06"
+  "dda3a0bb0f74b781ee3ad05d0abaf341d7093944c9fa47cc90f57b4f94f57b8e94f57b0c92f5bbf592f5377494f5d7b5"
+  "94f5575d93f5979d93f5179d90f5e71d92f567ed92f5a76d96f527ad06ddc5a03b0774a3417726e80680ee28d01d0cba"
+  "bd41b713e8b602ddeba07b1e744f82ee61d0dd0dba5b40770de4b06c3b1c781be0c05b0107de0238f012e0c0b3c08137"
+  "150ebc7170e00d83036f001c783de0c06b07071eefd9a6ddb390c39e6a38f0cae1c02b86032f1f0ebc6c38f0d2e1c04b"
+  "8603cf0e079e110e3c031c787e70e0f9c081c77bb669f72ce4500bf3a612e64d29cc9b429837b9306f3261dea4c2bc71"
+  "c1bcb1c2bc098279e30ff3c617e68d17efd9a6ddb390833bcc9b469837f5306f6a60de54c0bc2981795300f32607e64d"
+  "06cc9b1498370e983726983781bc679b76cf420ede306f3c61de78c0bc718379d300f3a60ee64d15cc9b32983745306f"
+  "f260de64c1bc49837993f47fbd6703828d112acaa5426c092ade121bae422d716665b2259aa355a425c669b32bab33cc"
+  "e1a90812244890204182040912244890204182040912244890204182040912244890204182773cf82f")))
+
+;; Python zlib raw DEFLATE with Z_FIXED for text-plain.
+(def- text-fixed-wire () -> str (hex (cat "0bc94855282ccd4cce56482aca2fcf5348cbaf50c82acd2d2856c82f4b2d5228014ae72456552aa4e4a7eb29848c2a1e"
+  "553caa7854f1a8e251c5a38a47158f2a1e553caa7854f1a8e251c5a38a47158f2a1e553caa7854f1a8e251c5a38a4715"
+  "8f2a1e553caa7854f1a8e251c5a38a47158f2a1e553caa7854f1a8e251c5a38a47158f2a1e553caa7854f1a8e251c5a3"
+  "8a47158f2a1e553caa7854f1a8e251c5a38a47158f2a1e553caa7854f1a8e251c5a38a47158f2a1e553caa7854f1a8e2"
+  "c1aa9841de2eb666f6ae9b3fc4cd424b266fbaf85140df2fb767f5a9971cea6ea92d8b0f3d6254b08fab9db3fbd64f09"
+  "f3b0d2299b2f7f1234f0cfeb5d73fa15a7867b5aeb92238f99141de2ebe6eeb9fd4bd222bc6cead62b9f850c03f2fbd6"
+  "9e79cda5e991deb6ece8136625c784fa797beffc96b28c289fbeedea1761a3c082fe7567df706b7966742c3ff69445d9"
+  "29b161febebb7fa4ad222b676cbff655c438a870c2fa736f79b4bdb23a571c7fc6aae29cd4b860ffbdbf32d6d1553377"
+  "5cff266a125c3471c3f977bc3a3ed95d2b4f3c675375496e5a78e0fe3f59db98ea593b6f7c17330d299eb4f1c27b3e3d"
+  "df9cee55275fb0abb9a6342f3af8e03f9a773fa079f7219a772fa179f7309a77b7a07977299a77a7a179b71dcdbb1568"
+  "decd44f36e149a77bdd1bc6b83e65d5d34efcaa179971fcdbb0c301a162e506fc39301d4dbf06400f5363c1940bd0d4f"
+  "06506fc39301d4dbf06400f5363c1940bd0d4f06506fc39301d4dbf06400f5363c1940bd0d4f06506fc39301d4dbf064"
+  "80e65d7134ef72a079f7279a775fa179f7369a77cfa079772f9a77d7a179773e9a7727a079b711cdbb4568de4d46f36e"
+  "089a775dd1bc6b86e65d75b4e4208f9afa3f0aa0a6fe478ca8a9fff227d4d47fe4316aeadf7a0535f52f3b8a9afaa76f"
+  "434dfd1dcb51537fe50cd4d49fd5899afaa3ab5053bf4f366aeab78d414dfd7abe68deb543f3ae3e9a7715d0bc2b88e6"
+  "5d2634ef7e46f3ee1334ef5e45f3ee3134ef6e47f3ee0a34efce44f36e179a77abd1bc9b83e6dd5834effaa1250737d4"
+  "d42f618e9afa39355053ff2f49d4d4ff9a0b35f5dff98d9afacfbe414dfdfbeea2a6fef5e75053ff82fda8a97fe206d4"
+  "d4dfb41035f5174f424dfd29cda8a93fb404cdbba968de0d43f3ae3b9a772dd0bcab89e65d2934ef72a379f70f9a77df"
+  "a279f71e9a77cfa379f7009a7737a27977119a7727a379b705cdbba568c9211735f5dbc7a1a67e037fd4d4afe8809afa"
+  "850c51533fb3126aeaff228c9afa9fb2a0a6fe6b5f5153fff167a8a97fc775d4d4bff2046aea9fb51335f577af424dfd"
+  "35b3d1bcdb83e6dd5a34efe6a179371ecdbb0168de7544f3ae119a7795d1bc2b82e65d5634ef7e43f3ee7334efde40f3"
+  "ee4934efee42f3ee6a34efce414b0e53b6a035f096a235f0a6a135f0dad11a7815680dbc4cb4065e145a03cf1bad8167"
+  "83d6c0d3456be0c9a135f0f8d11a78a3ed59d2dab368c961f76db406de19b406de5eb406de3ab406de7cb406de04b406"
+  "5e235a03af08ad81978cd6c00b416be0b9a235f0ccd01a78a3ed59d2dab368c9e1115af7e6325af7e6085af7662b5af7"
+  "66195af7663a5af7a603ad7b5389d6bdc942ebde44a3756f7cd0ba37b668dd1bbdd1f62c69ed59b4e4c089d6bdf985d6"
+  "bd798dd6bdb983d6bd398bd6bdd987d6bd598fd6bd5980d6bd9988d6bd6942ebde14a3756f52d0ba37a1a3ed59d2dab3"
+  "68c9c100ad7ba388d6bd1142ebde30a3756fbea0756f9ea2756faea1756f8ea3756f76a0756f56a2756f66a1756fbad1"
+  "ba373543b53d1b90989cad905ba990945fa1509e5992a190965996aa90925f959aa7909359589a5fa490559a5eaca830"
+  "aa7054e1a8c25185a30a47158e2a1c5538aa7054e1a8c25185a30a47158e2a1c5538aa7054e1a8c25185a30a47158e2a"
+  "1c5538aa7054e1a8c25185a30a47158e2a1cf40a01")))
+
+;; Python zlib raw DEFLATE for text-plain with a sync flush every 4099 bytes, so block and empty stored boundaries land inside the stream.
+(def- text-sync-wire () -> str (hex (cat "ecca571180301445412b57016a628092d07921109a7ab0c1ccf9de759dd79afb7a5495ec5c14ecd290e7b8c90e9fb47f"
+  "3c95cfadc6da428e4c2693c96432994c2693c964f24ff30b0000ffffecca210100000080a0ffaf1d2264645996655996"
+  "65599665595ee4000000ffffecca210100000080a0ffaf1d226464599665599665599665595ee4000000ffffecca2101"
+  "00000080a0ffaf1d226464599665599665599665595ee4000000ffffecd257588f0118c6612d1a468b86d14265348cca"
+  "68a1325aa88c16ca6a1895d142032d345084065a68a085b25a28a185ca6852196950e6c9d7775def73e8f87ff49e3c27"
+  "f77bfd3863ce9833e68c3963cef87fc7c364746c7d626fbdfa21a161e91175fd79b7b0aaa96bd895c71ff9150d37075e"
+  "7cd0c425ab6be77beef6eb01494dab3d276f547d135133db71ecea930e0125a32d872f153573cbe9d91f387fa77e504a"
+  "6bcdde53d9d53da2eae63b8f5f2bef14545ebaf54852710b8fbcfe8683170a1a7e4acf5bbb2f3aa7a6576cd6ca5d27d2"
+  "2bba84a62ddb16945cd2caabb068e3a1b8c2c65fe3e7aff38cc9aded139fbd6a7778c6d34f23a72f770a4e296de39bbc"
+  "78935ffcdd37bf272cb0f63a9357d73f76ce6ab788cccacfa366183b87a496b50f9fb2c4c13fe1dedb3f13b56dbccfe6"
+  "bffc3e6eae857b64d6b32fa3554c5c42d31e7d1831d5c03120f1febbbfc0fd0adcf7c07d01dc87c0bd09dccbc03d0ddc"
+  "a3c0dd0fdcedc05d0fdc15c05d08dc99c09d04dc31c01d367487fec2b0d90c18369b01c3663360d86c060c9bcd8061b3"
+  "19306c360386cd66c0b0d90c18369b01c3663360d86c060c9bcd8061b319005702b8fcc01d006e0770eb815b0edc02e0"
+  "a603370eb8e1c0f503ae1b701d806b015c03e06a0057117290a1f5770bd3fa9bb868fd55df68fd45cdb4feec6a5a7f52"
+  "31ad3f3a87d61f944cebf78ca1f53b05d3faadbd68fdc6ceb47e6d1b5abf8a09707580ab0a5c59e08a00971bb83dc06d"
+  "016e0d704b809b0bdc14e09e016e0870bd81eb025c5be09a420e86b47e494d5abf8012ad7f508ad6df2948eb6ff849eb"
+  "afe8a2f51736d2fa339ed2fae3efd2fa233269fdfe09b47ef7485abf6300addfd203b89b816b055c23e06a015719b8d2"
+  "c01502ee2fe07e02ee1be05602f71e70b3809b08dc28e00602770fe4e04aebd7b5a3f5ab99d1fae5f468fda2eab47e1e"
+  "795a7faf18adbf9597d65fdb47eb2f6da3f5e7d5d1fa53cb68fd67f369fda169b47e9f58e08601d717b83b806b0f5c73"
+  "e0ea0377167015802b0e5c3ee0f603b71db8ff000000ffffecd7b12b84711cc7f1c16452fe00fdee0f209389d1c46060"
+  "61e2eef0dce1c99de34e1616ca42899262a1a458281193926252524cca64359994f1b53da3faed9fe55bdfe1fd7ae5dc"
+  "07cebde2dc13cedde31db6ce09bc43026f9bc05b25f0ea045e42e00d13787d045e3781d74ee0b511782d045eecd96c3d"
+  "cb3b5cbf11788f04de0d81774ae0ed13781b04de32815721f0f204de2081d74be0751178b167b3f52ceff0016f9ee1cd"
+  "1dbcb9803747f06607deacc19b06bc29c19b1178d30f6f7ae04d47ecd96c3dcb3b34c39b1f78f3056fdee1cd13bcb985"
+  "3767f0e600de6cc29b1578538537057833147b365bcff20e9df026076f5ae14d13bcf986379ff0e605dedcc39b4b7873"
+  "0c6f76e1cd3abc59faaf3d3b309a2f87e946184beb6121999b0ce3c97c3114d2c5e24c984a666b6925946a13d55c88c3"
+  "388cc3388cc338fc1bfe020000ffffecca210100000080a0ffaf1d226444511445511445511445515cc4000000ffff1a"
+  "5538aa7054e1a8c25185a30a47158e2a1c5538641502000000ffff0300")))
+
+;; Four gzip members: optional extra, name, comment and header CRC, then dynamic, empty stored and fixed members. Python gzip and gzip -dc agree on gzip-plain.
+(def- gzip-wire () -> str (hex (cat "1f8b081e15cd5b0700ff0800414204007778797a6e616d652e747874006120636f6d6d656e7400af2d4bcb2c2a2e51c8"
+  "4dcd4d4a2d52481be58c724639a39c91cd010012251840140500001f8b080015cd5b0700ffed98575488711887232b5b"
+  "42b6ec99accc6465865019d9656597151965454659915142649415196545465991515664654556e6cde73be77deebe1b"
+  "e774ce77f5bf7efee7b9f83daf41c5d6833c371ebff7ad94a5c394d5076f6414addf63fcb23d975fe5abd171c4826d67"
+  "537354b21e3c7bd389fbdf4d9b3a4e5d7328f163318b9e1396efbdf2daa866a7910bb7c73ecd69d666c89ccd2793b34a"
+  "37eb3b6d6de4ad4fc60dec26aed8179f9ebf56e7518b42cf3f33acdc76e8dc2dd1293fca34ef373de0c8edcce20d7b4d"
+  "5a199ef0a640ed2ea37d765e48cb55a5ddb07941310f7e966dd1df63fdd1a4cf268d7a4ff68bb8fab6609daeae4b76c5"
+  "3dcf5db5fd70afe0530f7f956be9347343d49d2f251af771f3df7fed5da1bab66397865d7c91a75a0767efada71ffd2e"
+  "6f357056e0b1bb5f4b36b1775f75e0fafbc2e6ddc7f9eebef4326f751b97f921671eff01ee07e03e01ee4de09e03ee61"
+  "e0ee00ee3ae02e06ee0ce08e01ee00e076036e2be0d6036e05e01601aec1bff7dfbf28d8aa060ab6aa8182ad6aa060ab"
+  "1a28d8aa060ab6aa8182ad6aa060ab1a28d8aa060ab6aa8182ad6aa060ab1a28d8aa060ab6aa01704b01371f70bf03f7"
+  "357093811b0fdc68e086033708b87ec0f502ae1b709d816b0f5c1be05a02b70674a828edcf282aed4fcd21ed4ffc28ed"
+  "8f7d2aed8fbc25ed0f3d2fed0f3822edf7d929edf7582fed775d22ed779a29edb71d2bedb71a28ed37ef0edcd6c0ad0f"
+  "dc4ac02d06dc9cc0fd04dc67c0bd0ddc0bc03d0adc5dc0dd00dca5c09d05dc71c01d04dc1ed0a1a3b4dfb4a9b4dfa8a6"
+  "b43fabb4b43f3dbfb43fe587b43fe18db43fe681b43fe2aab43ff894b4df7fbfb4df7babb4df7d95b4df65beb4df610a"
+  "704700d711b89d80db0cb8b5805b06b80580fb13b86f81fb10b8d7807b1ab807801b02dcd5c05d00dca9d061bcb4df7a"
+  "b0b4dfa2a7b4dfac8db4dfb881b4dfb0b2b43fb3b8b43f2d97b43fe9b3b43feeb9b43fea8eb43feca2b43ff098b4df77"
+  "b7b4df73237097017736702700770870ed80db16b80d815b05b826c0cd0ddc2fc07d01dcbbc0bd04dce3c0dd03dc4dd0"
+  "61cd610cbc1d1878eb30f01663e0cdc0c01b8381370003af1b065e2b0cbc7a18781530f08a60e019e87b56d39e850e27"
+  "9231f0e231f0a231f0c231f08230f0fc30f0bc30f0dc30f09c31f0ec31f06c30f02c31f0f43dab6dcf428754e44d22f2"
+  "2616791389bc0945de04206f7c90371ec81b57e48d13f2c616796385bc31d7f7acb63d0b1d8c903759c89b74e44d0af2"
+  "2601791383bc8940de04236ffc9137dec81b77e48d0bf2c641dfb3daf62c74b040de98216f8c913786c89b4ce44d1af2"
+  "2609791387bc8942de84216f029137bec81b4f7dcf6adbb3d0a12ff2a633f2a639f2a636f2a62cf2a620f2e617f2e61d"
+  "f2e611f2e63af2e60cf2e620f2669bbe67b5ed59e8300779331179331479d30b79d30e79d30879531579530279930779"
+  "f31579f31279730f797359dfb3daf66c76bf5f236f32f43dab6dcf66f7fb35f2c654dfb3daf66c76bf5f236facf53dab"
+  "6dcf66f7fb35f266e4ffdeb37f01b5fde703401f00001f8b080015cd5b0700ff010000ffff00000000000000001f8b08"
+  "0015cd5b0700ff2b49cccc2919c5a378148fe2513c8a47f190c60061b266efd0070000")))
+
+;; Python zlib raw DEFLATE for 100000 zero bytes, the output-cap bomb.
+(def- zeros-wire () -> str (hex (cat "edc13101000000c2a0f54f6d0d0fa0000000000000000000000000000000000000000000000000000000000000000000"
+  "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  "000000000000000000000000000000805703")))
+
+;; Python zlib stream for text-plain.
+(def- zlib-wire () -> str (hex (cat "789ced976d788d751cc731caa830f254f11f158a19d5a8cc43358a61ea4c310f6de79c6de7ece1d8393bdbce4cda2863"
+  "aacdd318b51163d44619431b6a8cdaa8c6a88d6a8c322a8c327a7a71bbafebf77db777baaeefabfbc5fd79f3f95f9f17"
+  "bfaf21dcac629c1663840ab1dbe2a355a82d41599d51b31cca1667b6abd8ff7e470627ba94c916e6a50c840913264c98"
+  "3061c2840913264c983061c2840913264c983061c2840913264c983061c2840913264c983061c2840913264c983061c2"
+  "840913264c983061c2840913264c983061c2840913264cf84e859bf51c3e3d69f5eeeffeece21318bbf4936f2eb71f38"
+  "216af1962f7f69dd67b479fe879fd736572366cc59b3e7fb1b5d874c762efbb4f24a07ef89d1ef7cf4d505f7be6342df"
+  "5a5f7aa685e7c8996fbcff597563b7a1afc62d2f3c76d5635080eddd8fcbebdbf47b31eceddc0367dd7a8d7a7dee07c5"
+  "3537bb3ffd5a7ce68ee30d1d074f9af55e7ec5c5b68fbd149ebaf1605dcbdecf05bf995d72ead603cf4c71addc5975ad"
+  "d3132fc7a4171cb974cfe363ad0b37959d6bf5f0f321c9397b4ffff5e0b34189ab8a4e5cbfffc957ec195b8ffe7a6f7f"
+  "ff88457987cedff5c80bc694b5fb7ef8fb21df69b3b3769dfca3f35306c7926d5fff769fd7f8c8b4cd877fbefb513fd3"
+  "bc75fb7ffc07747f07dd9f40f75bd0fd0274b783ee06d05d01ba0b403701742da03b1574c781ee30d01d00ba3d40b71d"
+  "e836bbfdbdfd2e9ab69e81a6ad67a069eb1968da7a069ab69e81a6ad67a069eb1968da7a069ab69e81a6ad67a069eb19"
+  "68da7a069ab69e81a6ad6700ba5d40b735e8de00dd0ba05b0dbae5a05b0cbaf9a09b0dbae9a09b0cba76d03582ae0174"
+  "fd40d70774fb400e3d65fd97dbcbfa6b9bcbfa2bafc8fa4bcfc8fa0b8fc9fa730fc8fa3377c8fa5337cafa5d2b65fdd6"
+  "85b2fea04459bf7f84acdf779aacdf6b3ce80e07dd81a0ab40b703e8b600ddaba07b16748f83ee41d0dd09ba9b407715"
+  "e82e02ddd9a01b09bad3417702e4305ad6df7588acdfbdafacbfb19bacbfbe8dacbfe6a6acbfe2a2acbfe494acbfe088"
+  "ac3f67afac3f63abac3f65adacdfb144d66f9a27eb0f8c055d33e84e06dd31a03b1474fb816e77d06d0bbab740f712e8"
+  "9e06dda3a0bb0f74b781ee3ad05d0abaf341d7093944c9fa47cc90f57b4f94f57b8e94f57b0c92f5bbf592f5377494f5"
+  "d7b594f5575d93f5979d93f5179d90f5e71d92f567ed92f5a76d96f527ad06ddc5a03b0774a3417726e80680ee28d01d"
+  "0cbabd41b713e8b602ddeba07b1e744f82ee61d0dd0dba5b40770de4b06c3b1c781be0c05b0107de0238f012e0c0b3c0"
+  "8137150ebc7170e00d83036f001c783de0c06b07071eefd9a6ddb390c39e6a38f0cae1c02b86032f1f0ebc6c38f0d2e1"
+  "c04b8603cf0e079e110e3c031c787e70e0f9c081c77bb669f72ce4500bf3a612e64d29cc9b429837b9306f3261dea4c2"
+  "bc71c1bcb1c2bc098279e30ff3c617e68d17efd9a6ddb390833bcc9b469837f5306f6a60de54c0bc2981795300f32607"
+  "e64d06cc9b1498370e983726983781bc679b76cf420ede306f3c61de78c0bc718379d300f3a60ee64d15cc9b32983745"
+  "306ff260de64c1bc49837993f47fbd6703828d112acaa5426c092ade121bae422d716665b2259aa355a425c669b32bab"
+  "33cce1a90812244890204182040912244890204182040912244890204182040912244890204182773cf82f03e36d0f")))
+
+;; The strict chunk cursor. off applies to the head chunk only, and normalize
+;; drops exhausted heads before anyone looks at the cursor.
+
+;; Remaining input as the delivered chunks plus an offset into the first one.
+(struct Cur (chunks (list str)) (off i64))
+
+;; Drops exhausted head chunks so an empty cursor really means end of input.
+(def- normalize ((c Cur)) -> Cur
+  (cond
+    ((null (cur-chunks c)) c)
+    ((fx< (cur-off c) (len (car (cur-chunks c)))) c)
+    (t (normalize (make-cur (cdr (cur-chunks c)) 0)))))
+
+;; True once no delivered byte remains.
+(def- cur-empty-p ((c Cur)) -> bool (null (cur-chunks (normalize c))))
+
+;; Takes exactly n bytes across chunk boundaries, or reports what truncated.
+(def- take ((c Cur) (n i64) (what str)) -> (res/Result (pair str Cur) str)
+  (let ((c1 (normalize c)))
+    (cond
+      ((fx<= n 0) (res/Ok (cons "" c1)))
+      ((null (cur-chunks c1)) (res/Err (cat "truncated " what)))
+      (t (let* ((h (car (cur-chunks c1))) (avail (fx- (len h) (cur-off c1))))
+           (if (fx<= n avail)
+             (res/Ok (cons (sub h (cur-off c1) (fx+ (cur-off c1) n))
+                           (make-cur (cur-chunks c1) (fx+ (cur-off c1) n))))
+             (let-result ((rest (take (make-cur (cdr (cur-chunks c1)) 0) (fx- n avail) what)))
+               (res/Ok (cons (cat (sub h (cur-off c1) (len h)) (car rest)) (cdr rest))))))))))
+
+;; Reads a zero-terminated gzip field one delivered byte at a time.
+(def- take-cstr ((c Cur) (acc str)) -> (res/Result (pair str Cur) str)
+  (let-result ((p (take c 1 "gzip header")))
+    (if (fx= (byte (car p) 0) 0) (res/Ok (cons (cat acc (car p)) (cdr p)))
+      (take-cstr (cdr p) (cat acc (car p))))))
+
+;; Slices data into delivered chunks of n bytes, with a short final chunk.
+(def- chunks-loop ((data str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos (len data)) (reverse acc)
+    (let ((e (if (fx< (len data) (fx+ pos n)) (len data) (fx+ pos n))))
+      (chunks-loop data e n (cons (sub data pos e) acc)))))
+
+;; The cursor a consumer delivering n bytes at a time would hold.
+(def- cursor-of ((data str) (n i64)) -> Cur (make-cur (chunks-loop data 0 n nil) 0))
+
+;; Names a structural decoder error without losing the corrupt message.
+(def- err-str ((e df/DeflateErr)) -> str
+  (match e
+    ((df/DeflateOutputLimit) "output-limit")
+    ((df/DeflateWorkBudget) "work-budget")
+    ((df/DeflateTrailing) "trailing")
+    ((df/DeflateCorrupt m) m)))
+
+;; Rebuilds the bytes after a finished stream: the inflater tail first, then
+;; whatever the current slice still held, then the undelivered chunks.
+(def- after-done ((tail str) (chunk str) (off i64) (rest (list str))) -> Cur
+  (let* ((rem (sub chunk off (len chunk)))
+         (cs (if (fx> (len rem) 0) (cons rem rest) rest)))
+    (make-cur (if (fx> (len tail) 0) (cons tail cs) cs) 0)))
+
+;; Drains buffered output after the input runs out. A step with no output and
+;; no finish is a truncated stream, not a reason to keep asking.
+(def- inflate-drain ((inf is/InflateStream) (out-step i64) (sb !strbuf))
+    -> (res/Result (pair str Cur) str)
+  (let (((s1 is/InflateStream) (is/inflate-stream-step! inf "" 0 out-step)))
+    (match (is/inflate-stream-out s1)
+      ((res/Err e) (res/Err (err-str e)))
+      ((res/Ok step)
+       (match step
+         ((is/InflateStep out _ done)
+          (let (((sb1 !strbuf) (strbuf-push-str! sb out)))
+            (cond
+              (done (res/Ok (cons (strbuf-to-str sb1) (after-done (is/inflate-stream-tail s1) "" 0 nil))))
+              ((fx= (len out) 0) (res/Err "truncated deflate"))
+              (t (inflate-drain s1 out-step sb1))))))))))
+
+;; Feeds delivered chunks until the stream finishes or the input does. A step
+;; that neither consumes nor produces while bytes remain is a decoder bug, so
+;; the harness reports it instead of looping.
+(def- inflate-loop ((inf is/InflateStream) (c Cur) (out-step i64) (sb !strbuf))
+    -> (res/Result (pair str Cur) str)
+  (let ((c1 (normalize c)))
+    (if (null (cur-chunks c1)) (inflate-drain inf out-step sb)
+      (let* ((h (car (cur-chunks c1))) (off (cur-off c1))
+             ((s1 is/InflateStream) (is/inflate-stream-step! inf h off out-step)))
+        (match (is/inflate-stream-out s1)
+          ((res/Err e) (res/Err (err-str e)))
+          ((res/Ok step)
+           (match step
+             ((is/InflateStep out consumed done)
+              (let (((sb1 !strbuf) (strbuf-push-str! sb out)))
+                (cond
+                  (done (res/Ok (cons (strbuf-to-str sb1)
+                                      (after-done (is/inflate-stream-tail s1) h (fx+ off consumed)
+                                                  (cdr (cur-chunks c1))))))
+                  ((and (fx= consumed 0) (fx= (len out) 0)) (res/Err "decoder made no progress"))
+                  (t (inflate-loop s1 (make-cur (cur-chunks c1) (fx+ off consumed)) out-step sb1))))))))))))
+
+;; Inflates one raw stream from a cursor under explicit budgets.
+(def- inflate-cur ((c Cur) (out-step i64) (cap i64) (work i64) (empty i64))
+    -> (res/Result (pair str Cur) str)
+  (inflate-loop (is/inflate-stream-new cap work empty) c out-step (strbuf-new 256)))
+
+;; Decodes a complete raw stream and rejects bytes after its final block.
+(def- raw-decode-budgets ((data str) (in-step i64) (out-step i64) (cap i64) (work i64) (empty i64))
+    -> (res/Result str str)
+  (let-result ((p (inflate-cur (cursor-of data in-step) out-step cap work empty)))
+    (if (cur-empty-p (cdr p)) (res/Ok (car p)) (res/Err "trailing"))))
+
+;; Decodes a raw stream with generous work and empty-block budgets.
+(def- raw-decode ((data str) (in-step i64) (out-step i64) (cap i64)) -> (res/Result str str)
+  (raw-decode-budgets data in-step out-step cap 100000000 64))
+
+;; Gzip framing, written the way a streaming consumer has to write it. The
+;; header bytes accumulate as they arrive because the header CRC covers them.
+
+;; Consumes the optional gzip extra field when FLG asks for one.
+(def- gz-extra ((c Cur) (hdr str) (flg i64)) -> (res/Result (pair Cur str) str)
+  (if (fx= (fxand flg 4) 0) (res/Ok (cons c hdr))
+    (let-result ((p (take c 2 "gzip header")))
+      (let-result ((q (take (cdr p) (bytes-u16-at (car p) 0) "gzip header")))
+        (res/Ok (cons (cdr q) (cat hdr (car p) (car q))))))))
+
+;; Consumes one zero-terminated gzip field when its FLG bit is present.
+(def- gz-field ((c Cur) (hdr str) (flg i64) (bit i64)) -> (res/Result (pair Cur str) str)
+  (if (fx= (fxand flg bit) 0) (res/Ok (cons c hdr))
+    (let-result ((p (take-cstr c ""))) (res/Ok (cons (cdr p) (cat hdr (car p)))))))
+
+;; Checks the optional gzip header CRC against every header byte before it.
+(def- gz-hcrc ((c Cur) (hdr str) (flg i64)) -> (res/Result Cur str)
+  (if (fx= (fxand flg 2) 0) (res/Ok c)
+    (let-result ((p (take c 2 "gzip header")))
+      (if (fx= (bytes-u16-at (car p) 0) (fxand (df/crc32 hdr) 65535)) (res/Ok (cdr p))
+        (res/Err "gzip: header crc mismatch")))))
+
+;; Parses and validates one gzip header, returning the cursor at its body.
+(def- gz-header ((c Cur)) -> (res/Result Cur str)
+  (let-result ((p (take c 10 "gzip header")))
+    (let ((h (car p)) (c1 (cdr p)))
+      (cond
+        ((not (and (fx= (byte h 0) 31) (fx= (byte h 1) 139))) (res/Err "gzip: bad magic"))
+        ((not (fx= (byte h 2) 8)) (res/Err "gzip: bad method"))
+        ((not (fx= (fxand (byte h 3) 224) 0)) (res/Err "gzip: reserved flags"))
+        (t (let ((flg (byte h 3)))
+             (let-result ((a (gz-extra c1 h flg))
+                          (b (gz-field (car a) (cdr a) flg 8))
+                          (d (gz-field (car b) (cdr b) flg 16)))
+               (gz-hcrc (car d) (cdr d) flg))))))))
+
+;; Decodes gzip members until the cursor empties. Members share one output
+;; cap, so a later member cannot spend budget an earlier one already used.
+(def- gz-members ((c Cur) (out-step i64) (cap i64) (sb !strbuf) (done i64)) -> (res/Result str str)
+  (if (cur-empty-p c)
+    (if (fx> done 0) (res/Ok (strbuf-to-str sb)) (res/Err "truncated gzip header"))
+    (let-result ((c1 (gz-header c))
+                 (p (inflate-cur c1 out-step cap 100000000 64))
+                 (tr (take (cdr p) 8 "gzip trailer")))
+      (let ((out (car p)) (t1 (car tr)))
+        (cond
+          ((not (fx= (bytes-u32-at t1 0) (df/crc32 out))) (res/Err "gzip: crc-32 mismatch"))
+          ((not (fx= (bytes-u32-at t1 4) (fxand (len out) 4294967295))) (res/Err "gzip: isize mismatch"))
+          (t (gz-members (cdr tr) out-step (fx- cap (len out)) (strbuf-push-str! sb out) (fx+ done 1))))))))
+
+;; Decodes a complete, possibly multi-member, gzip stream.
+(def- gzip-decode ((data str) (in-step i64) (out-step i64) (cap i64)) -> (res/Result str str)
+  (gz-members (cursor-of data in-step) out-step cap (strbuf-new 256) 0))
+
+;; Decodes one zlib stream, checking its header, Adler-32 and exact end.
+(def- zlib-decode ((data str) (in-step i64) (out-step i64) (cap i64)) -> (res/Result str str)
+  (let-result ((h (take (cursor-of data in-step) 2 "zlib header")))
+    (let ((cmf (byte (car h) 0)) (flg (byte (car h) 1)))
+      (cond
+        ((not (fx= (fxand cmf 15) 8)) (res/Err "zlib: bad method"))
+        ((fx> (fxshr cmf 4) 7) (res/Err "zlib: bad window"))
+        ((not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0)) (res/Err "zlib: header check failed"))
+        ((not (fx= (fxand flg 32) 0)) (res/Err "zlib: preset dictionary"))
+        (t (let-result ((p (inflate-cur (cdr h) out-step cap 100000000 64))
+                        (tr (take (cdr p) 4 "zlib trailer")))
+             (cond
+               ((not (cur-empty-p (cdr tr))) (res/Err "trailing"))
+               ((not (fx= (bytes-u32be-at (car tr) 0) (df/adler32 (car p)))) (res/Err "zlib: adler-32 mismatch"))
+               (t (res/Ok (car p))))))))))
+
+;; Input and output rooms worth crossing. The primes keep block, header and
+;; trailer boundaries from settling into one repeated alignment.
+(def- combos () -> (list (pair i64 i64))
+  (list (cons 1 1) (cons 1 65536) (cons 2 7) (cons 3 13) (cons 7 3) (cons 13 251)
+        (cons 251 7) (cons 65536 65536)))
+
+;; Runs one decoder at every chunk combination against the same oracle.
+(def- splits ((label str) (decode (fn (i64 i64) (res/Result str str))) (want str) (sha str)
+              (cs (list (pair i64 i64)))) -> bool
+  (if (null cs) t
+    (let ((i (car (car cs))) (o (cdr (car cs))))
+      (and (expect (cat label " in=" (str i) " out=" (str o)) (funcall decode i o) want sha)
+           (splits label decode want sha (cdr cs))))))
+
+;; A stored block with its LEN and complemented NLEN, final when fin holds.
+(def- stored-block ((data str) (fin bool)) -> str
+  (let ((n (len data)))
+    (cat (bytes-byte (if fin 1 0)) (sub (bytes-u32 n) 0 2) (sub (bytes-u32 (fxxor n 65535)) 0 2) data)))
+
+;; Empty, one-byte and large stored blocks in one stream, so stored data and
+;; its headers meet every chunk boundary the other fixtures cannot reach.
+(def- stored-wire () -> str
+  (let ((d (semi 40000)))
+    (cat (stored-block "" nil) (stored-block (sub d 0 10000) nil) (stored-block (sub d 10000 10001) nil)
+         (stored-block (sub d 10001 39999) nil) (stored-block (sub d 39999 40000) t))))
+
+;; A small LSB-first bit writer for streams no compressor would emit.
+
+;; Finished bytes, newest first, plus the pending bits.
+(struct Bw (acc (list str)) (b i64) (n i64))
+
+;; Moves whole bytes out of the pending bits.
+(def- bflush ((w Bw)) -> Bw
+  (if (fx< (bw-n w) 8) w
+    (bflush (make-bw (cons (bytes-byte (bw-b w)) (bw-acc w)) (fxshr (bw-b w) 8) (fx- (bw-n w) 8)))))
+
+;; Appends the k low bits of v, least significant first.
+(def- bput ((w Bw) (v i64) (k i64)) -> Bw
+  (bflush (make-bw (bw-acc w) (fxor (bw-b w) (fxshl (fxand v (fx- (fxshl 1 k) 1)) (bw-n w))) (fx+ (bw-n w) k))))
+
+;; Reverses the low k bits of x.
+(def- brev ((x i64) (k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc (brev (fxshr x 1) (fx- k 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+;; Appends a Huffman code, which travels most significant bit first.
+(def- bcode ((w Bw) (code i64) (k i64)) -> Bw (bput w (brev code k 0) k))
+
+;; Pads the final byte with zeros and joins the stream.
+(def- bdone ((w Bw)) -> str
+  (bytes-concat (reverse (bw-acc (bput w 0 (fxand (fx- 8 (bw-n w)) 7))))))
+
+;; Appends one fixed-Huffman literal or length symbol.
+(def- fx-lit ((w Bw) (sym i64)) -> Bw
+  (cond
+    ((fx< sym 144) (bcode w (fx+ 48 sym) 8))
+    ((fx< sym 256) (bcode w (fx+ 400 (fx- sym 144)) 9))
+    ((fx< sym 280) (bcode w (fx- sym 256) 7))
+    (t (bcode w (fx+ 192 (fx- sym 280)) 8))))
+
+;; Appends fixed symbols in order.
+(def- fx-syms ((w Bw) (xs (list i64))) -> Bw
+  (if (null xs) w (fx-syms (fx-lit w (car xs)) (cdr xs))))
+
+;; Appends a fixed block header, final when fin holds.
+(def- fx-start-at ((w Bw) (fin bool)) -> Bw (bput (bput w (if fin 1 0) 1) 1 2))
+
+;; Starts a stream with a fixed block, final when fin holds.
+(def- fx-start ((fin bool)) -> Bw (fx-start-at (make-bw nil 0 0) fin))
+
+;; Appends k empty fixed blocks, each ten bits: the header and a seven-bit end of block.
+(def- fx-empties ((w Bw) (k i64)) -> Bw
+  (if (fx<= k 0) w (fx-empties (fx-lit (fx-start-at w nil) 256) (fx- k 1))))
+
+;; Appends a dynamic header from its raw HLIT, HDIST and HCLEN fields.
+(def- dyn-raw-at ((w Bw) (fin bool) (hlit i64) (hdist i64) (hclen i64)) -> Bw
+  (bput (bput (bput (bput (bput w (if fin 1 0) 1) 2 2) hlit 5) hdist 5) hclen 4))
+
+;; Starts a stream with a final dynamic header.
+(def- dyn-raw ((hlit i64) (hdist i64) (hclen i64)) -> Bw (dyn-raw-at (make-bw nil 0 0) t hlit hdist hclen))
+
+;; Appends three-bit code-length lengths.
+(def- put3 ((w Bw) (xs (list i64))) -> Bw
+  (if (null xs) w (put3 (bput w (car xs) 3) (cdr xs))))
+
+;; Appends lengths through the four-bit code-length code dyn-head declares.
+(def- put-lens ((w Bw) (xs (list i64))) -> Bw
+  (if (null xs) w (put-lens (bcode w (car xs) 4) (cdr xs))))
+
+;; Builds n code lengths that stay zero outside the given symbol pairs.
+(def- lens-loop ((i i64) (n i64) (pairs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (let ((hit (assoc i pairs)))
+      (lens-loop (fx+ i 1) n pairs (cons (if (null hit) 0 (cdr hit)) acc)))))
+
+;; The code-length list for a sparse dynamic tree.
+(def- lens ((n i64) (pairs (list (pair i64 i64)))) -> (list i64) (lens-loop 0 n pairs nil))
+
+;; Appends a dynamic tree whose code-length symbols 0..15 each take four bits, so all 19 code-length lengths are present.
+(def- dyn-head-at ((w Bw) (fin bool) (ll (list i64)) (dl (list i64))) -> Bw
+  (put-lens (put-lens (put3 (dyn-raw-at w fin (fx- (length ll) 257) (fx- (length dl) 1) 15)
+                            '(0 0 0 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4)) ll) dl))
+
+;; Starts a stream with a final dynamic tree.
+(def- dyn-head ((ll (list i64)) (dl (list i64))) -> Bw (dyn-head-at (make-bw nil 0 0) t ll dl))
+
+;; Appends a small dynamic block for "AAAAA": two literals, then a length-3 match at distance 1.
+(def- dyn-a5 ((w Bw) (fin bool)) -> Bw
+  (let ((h (dyn-head-at w fin (lens 258 (list (cons 65 1) (cons 256 2) (cons 257 2))) '(1))))
+    (bcode (bcode (bcode (bcode (bcode h 0 1) 0 1) 3 2) 0 1) 2 2)))
+
+;; Stored, fixed, dynamic and fixed blocks in one stream, with a match in every compressed block. The second fixed block
+;; has to find both fixed tables the first one built.
+(def- mixed-wire () -> str
+  (let* ((f1 (fx-lit (bcode (fx-syms (fx-start nil) '(97 98 257)) 1 5) 256))
+         (f2 (fx-start-at (dyn-a5 f1 nil) t)))
+    (cat (stored-block "xyz" nil) (bdone (fx-syms (bput (bcode (fx-lit f2 258) 4 5) 0 1) '(122 256))))))
+
+;; A stored prefix followed by a fixed length-5 match at distance 32768.
+(def- far-wire ((n i64)) -> str
+  (cat (stored-block (semi n) nil)
+       (bdone (fx-lit (bput (bcode (fx-lit (fx-start t) 259) 29 5) 8191 13) 256))))
+
+;; Ten-bit literal and end-of-block codes with a seven-bit distance code, so
+;; both lookups leave the root table for a subtable.
+(def- long-codes () -> str
+  (let ((w (dyn-head (lens 258 (list (cons 0 1) (cons 1 2) (cons 2 3) (cons 3 4) (cons 4 5) (cons 5 6)
+                                     (cons 6 7) (cons 7 8) (cons 257 9) (cons 65 10) (cons 256 10)))
+                     '(7 1 2 3 4 5 6 7))))
+    (bdone (bcode (bcode (bcode (bcode w 1022 10) 510 9) 126 7) 1023 10))))
+
+;; The valid streams, each at the exact output cap its plaintext needs.
+(def- valid () -> bool
+  (let ((t1 (text-plain)) (g (gzip-plain)) (d (semi 40000))
+        (far (cat (semi 32768) (sub (semi 32768) 0 5))))
+    (and
+      (splits "stored" (lambda ((i i64) (o i64)) -> (res/Result str str) (raw-decode (stored-wire) i o 40000))
+              d "364cbf6d20dd42a6fe06d94e32876a2c83f47bb4cc5f66039de90ea2273d54a1" (combos))
+      (splits "fixed" (lambda ((i i64) (o i64)) -> (res/Result str str) (raw-decode (text-fixed-wire) i o 31200))
+              t1 "b5f9dd9f9ad9b658ff0eefc6a7864a496c65583885fba369ca937942e2730c7b" (combos))
+      (splits "dynamic" (lambda ((i i64) (o i64)) -> (res/Result str str) (raw-decode (text-dyn-wire) i o 31200))
+              t1 "b5f9dd9f9ad9b658ff0eefc6a7864a496c65583885fba369ca937942e2730c7b" (combos))
+      (splits "sync multi-block" (lambda ((i i64) (o i64)) -> (res/Result str str) (raw-decode (text-sync-wire) i o 31200))
+              t1 "b5f9dd9f9ad9b658ff0eefc6a7864a496c65583885fba369ca937942e2730c7b" (combos))
+      (splits "gzip multi-member" (lambda ((i i64) (o i64)) -> (res/Result str str) (gzip-decode (gzip-wire) i o 11300))
+              g "ffb786bbd85f3763aca9561140085fb7f7e765a0aad132d96627d3a166da04a8" (combos))
+      (splits "zlib" (lambda ((i i64) (o i64)) -> (res/Result str str) (zlib-decode (zlib-wire) i o 31200))
+              t1 "b5f9dd9f9ad9b658ff0eefc6a7864a496c65583885fba369ca937942e2730c7b" (combos))
+      (splits "distance 32768" (lambda ((i i64) (o i64)) -> (res/Result str str) (raw-decode (far-wire 32768) i o 32773))
+              far "0d9256771e0569084eb0f98fdd38b7757b99126fa8ade18a699ad221cf8b6fad" (combos))
+      (chk "empty fixed and stored streams"
+           (and (equal (raw-decode (hex "0300") 1 1 0) (res/Ok ""))
+                (equal (raw-decode (hex "010000ffff") 1 1 0) (res/Ok ""))))
+      (chk "second-level Huffman tables at 1 and 251 bytes"
+           (and (equal (raw-decode (long-codes) 1 1 4) (res/Ok "AAAA"))
+                (equal (raw-decode (long-codes) 251 251 4) (res/Ok "AAAA"))))
+      (chk "overlapping match split inside the copy"
+           (equal (raw-decode (bdone (fx-lit (bcode (fx-syms (fx-start t) '(120 121 122 261)) 2 5) 256)) 1 3 10)
+                  (res/Ok "xyzxyzxyzx"))))))
+
+;; Replaces one byte, which is how the wrapper mutations stay readable.
+(def- patch ((s str) (i i64) (b i64)) -> str (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+;; Runs each hand-built case at two deliveries, since an error that only
+;; appears at one alignment is exactly what this suite exists to catch.
+(def- hostile-cases ((cs (list (pair (pair str str) str)))) -> bool
+  (if (null cs) t
+    (let ((label (car (car (car cs)))) (wire (cdr (car (car cs)))) (want (cdr (car cs))))
+      (and (reject (cat label " in=1") (raw-decode wire 1 7 100000) want)
+           (reject (cat label " in=251") (raw-decode wire 251 1 100000) want)
+           (hostile-cases (cdr cs))))))
+
+;; Hand-built raw rejections, checked at a one-byte and a prime delivery.
+(def- hostile-raw () -> bool
+  (let* ((cl (dyn-raw 0 0 0))
+         (cases
+           (list
+             (cons (cons "reserved block type" (bytes-byte 7)) "deflate: invalid block type")
+             (cons (cons "stored LEN not complemented" (hex "010500000061"))
+                   "deflate: invalid stored block lengths")
+             (cons (cons "fixed length symbol 286" (bdone (fx-lit (fx-start t) 286)))
+                   "deflate: invalid length symbol")
+             (cons (cons "fixed distance symbol 30"
+                         (bdone (bcode (fx-syms (fx-start t) '(97 98 99 257)) 30 5)))
+                   "deflate: invalid distance symbol")
+             (cons (cons "distance past output"
+                         (bdone (bcode (fx-syms (fx-start t) '(97 257)) 1 5)))
+                   "deflate: distance beyond window")
+             (cons (cons "oversubscribed literal tree"
+                         (bdone (dyn-head (lens 257 (list (cons 0 1) (cons 1 1) (cons 256 1))) '(1))))
+                   "deflate: oversubscribed Huffman tree")
+             (cons (cons "incomplete literal tree"
+                         (bdone (dyn-head (lens 257 (list (cons 0 2) (cons 256 2))) '(1))))
+                   "deflate: incomplete Huffman tree")
+             (cons (cons "missing end of block"
+                         (bdone (dyn-head (lens 257 (list (cons 0 1) (cons 1 1))) '(1))))
+                   "deflate: missing end-of-block symbol")
+             (cons (cons "oversubscribed distance tree"
+                         (bdone (dyn-head (lens 257 (list (cons 0 1) (cons 256 1))) '(1 1 1))))
+                   "deflate: oversubscribed Huffman tree")
+             (cons (cons "incomplete distance tree"
+                         (bdone (dyn-head (lens 257 (list (cons 0 1) (cons 256 1))) '(2))))
+                   "deflate: incomplete Huffman tree")
+             (cons (cons "HLIT past 286" (bdone (dyn-raw 30 0 15))) "deflate: invalid dynamic header counts")
+             (cons (cons "HDIST past 30" (bdone (dyn-raw 0 30 15))) "deflate: invalid dynamic header counts")
+             (cons (cons "repeat 16 at start"
+                         (bdone (bput (bcode (put3 cl '(1 0 0 1)) 1 1) 0 2)))
+                   "deflate: repeat code 16 at start")
+             (cons (cons "repeat past the lengths"
+                         (bdone (bput (bcode (bput (bcode (put3 cl '(0 1 1 0)) 1 1) 127 7) 1 1) 127 7)))
+                   "deflate: repeat past end")
+             (cons (cons "incomplete code-length tree" (bdone (put3 cl '(0 0 1 0))))
+                   "deflate: incomplete Huffman tree")
+             (cons (cons "empty code-length tree" (bdone (put3 cl '(0 0 0 0))))
+                   "deflate: empty Huffman tree")
+             (cons (cons "oversubscribed code-length tree" (bdone (put3 cl '(1 1 1 0))))
+                   "deflate: oversubscribed Huffman tree")
+             (cons (cons "unused half of a lone end-of-block code"
+                         (bdone (bcode (dyn-head (lens 257 (list (cons 256 1))) '(0)) 1 1)))
+                   "deflate: invalid literal/length code")
+             (cons (cons "length code without a distance tree"
+                         (bdone (bcode (bcode (dyn-head (lens 258 (list (cons 65 1) (cons 256 2) (cons 257 2)))
+                                                        '(0)) 0 1) 3 2)))
+                   "deflate: invalid distance code")
+             (cons (cons "trailing byte" (cat (hex "0300") "x")) "trailing"))))
+    (and (hostile-cases cases)
+         (reject "distance 32768 from 32767 bytes" (raw-decode (far-wire 32767) 7 251 40000)
+                 "deflate: distance beyond window"))))
+
+;; Every proper prefix must fail. The delivery is one chunk here because the
+;; split checks above already prove alignment cannot change a verdict.
+(def- prefixes ((label str) (decode (fn (str) (res/Result str str))) (data str) (k i64)) -> bool
+  (if (fx>= k (len data)) t
+    (and (match (funcall decode (sub data 0 k))
+           ((res/Err _) t)
+           ((res/Ok _) (error (cat "inflate_stream_boundary: " label " prefix " (str k) " decoded"))))
+         (prefixes label decode data (fx+ k 1)))))
+
+;; Wrapper mutations and truncations, including the optional gzip fields.
+(def- hostile-wrappers () -> bool
+  (let* ((g (gzip-wire)) (z (zlib-wire)) (gn (len g)) (zn (len z)))
+    (and
+      (prefixes "dynamic" (lambda ((s str)) -> (res/Result str str) (raw-decode s 65536 65536 100000))
+                (text-dyn-wire) 0)
+      (prefixes "gzip member" (lambda ((s str)) -> (res/Result str str) (gzip-decode s 65536 65536 100000))
+                (sub g 0 75) 0)
+      (prefixes "zlib" (lambda ((s str)) -> (res/Result str str) (zlib-decode s 65536 65536 100000)) z 0)
+      (reject "gzip bad magic in=1" (gzip-decode (patch g 0 30) 1 7 11300) "gzip: bad magic")
+      (reject "gzip bad method" (gzip-decode (patch g 2 7) 3 13 11300) "gzip: bad method")
+      (reject "gzip reserved flag" (gzip-decode (patch g 3 62) 7 3 11300) "gzip: reserved flags")
+      (reject "gzip bad header crc" (gzip-decode (patch g 39 (fxxor (byte g 39) 1)) 7 251 11300)
+              "gzip: header crc mismatch")
+      (reject "gzip bad crc in=1" (gzip-decode (patch g (fx- gn 8) (fxxor (byte g (fx- gn 8)) 1)) 1 65536 11300)
+              "gzip: crc-32 mismatch")
+      (reject "gzip bad isize" (gzip-decode (patch g (fx- gn 1) (fxxor (byte g (fx- gn 1)) 1)) 251 7 11300)
+              "gzip: isize mismatch")
+      (reject "gzip trailer short by one" (gzip-decode (sub g 0 (fx- gn 1)) 7 7 11300) "truncated gzip trailer")
+      (reject "gzip trailer missing" (gzip-decode (sub g 0 (fx- gn 8)) 13 7 11300) "truncated gzip trailer")
+      (reject "gzip trailing junk" (gzip-decode (cat g "x") 7 7 11300) "truncated gzip header")
+      (reject "gzip empty" (gzip-decode "" 1 1 0) "truncated gzip header")
+      (reject "zlib truncated header" (zlib-decode (sub z 0 1) 1 1 31200) "truncated zlib header")
+      (reject "zlib bad method" (zlib-decode (patch z 0 121) 1 7 31200) "zlib: bad method")
+      (reject "zlib bad window" (zlib-decode (patch z 0 136) 3 7 31200) "zlib: bad window")
+      (reject "zlib bad header check" (zlib-decode (patch z 1 157) 7 7 31200) "zlib: header check failed")
+      (reject "zlib preset dictionary" (zlib-decode (patch z 1 187) 7 7 31200) "zlib: preset dictionary")
+      (reject "zlib bad adler in=1" (zlib-decode (patch z (fx- zn 1) (fxxor (byte z (fx- zn 1)) 1)) 1 65536 31200)
+              "zlib: adler-32 mismatch")
+      (reject "zlib trailer short" (zlib-decode (sub z 0 (fx- zn 3)) 13 7 31200) "truncated zlib trailer")
+      (reject "zlib trailing junk" (zlib-decode (cat z "x") 251 7 31200) "trailing"))))
+
+;; Budget edges. The bomb is 114 compressed bytes for 100000 output bytes, so
+;; the cap has to stop it from the decoded lengths rather than the input size.
+(def- budgets () -> bool
+  (let* ((flood (cat (rep (stored-block "" nil) 100) (stored-block "" t)))
+         ((bad is/InflateStream) (is/inflate-stream-new -1 100 8))
+         ((s0 is/InflateStream) (is/inflate-stream-step! (is/inflate-stream-new 10 1000 8) "abc" 0 0))
+         ((s1 is/InflateStream) (is/inflate-stream-step! (is/inflate-stream-new 10 1000 8) "abc" 4 7))
+         ((s2 is/InflateStream) (is/inflate-stream-step! (is/inflate-stream-new 10 1000 8) "abc" 0 65537)))
+    (and
+      (expect "bomb at its exact cap" (raw-decode (zeros-wire) 7 251 100000) (rep (bytes-byte 0) 100000)
+              "9192c25b734fcbadbe32dadc28089c60db0e39f90cc20ce2e5733f57261acc0c")
+      (reject "bomb one byte over, in=1" (raw-decode (zeros-wire) 1 65536 99999) "output-limit")
+      (reject "bomb one byte over, out=1" (raw-decode (zeros-wire) 251 1 99999) "output-limit")
+      (reject "bomb against a tiny cap" (raw-decode (zeros-wire) 251 251 16) "output-limit")
+      (reject "stored stream one byte over" (raw-decode (stored-wire) 251 251 39999) "output-limit")
+      (reject "gzip members share the cap" (gzip-decode (gzip-wire) 251 251 11299) "output-limit")
+      (reject "dynamic tables need work" (raw-decode-budgets (text-dyn-wire) 251 251 31200 64 64) "work-budget")
+      (reject "matches need work" (raw-decode-budgets (zeros-wire) 251 251 100000 2048 64) "work-budget")
+      (reject "empty-block flood" (raw-decode-budgets flood 1 7 0 100000 8) "work-budget")
+      (chk "empty blocks within budget" (equal (raw-decode-budgets flood 1 7 0 100000 101) (res/Ok "")))
+      (chk "negative limits close the stream"
+           (equal (is/inflate-stream-out bad) (res/Err (df/DeflateCorrupt "inflate: invalid limits"))))
+      (chk "zero chunk, stray offset and oversized chunk all fail cleanly"
+           (and (equal (is/inflate-stream-out s0) (res/Err (df/DeflateCorrupt "inflate: invalid step arguments")))
+                (equal (is/inflate-stream-out s1) (res/Err (df/DeflateCorrupt "inflate: invalid step arguments")))
+                (equal (is/inflate-stream-out s2) (res/Err (df/DeflateCorrupt "inflate: invalid step arguments"))))))))
+
+;; Handcrafted RFC 1951 stream exercising worst-case refill widths: 19 HCLEN 3-bit CL codes,
+;; 7-bit CL sym 18 + 7 extra bits (14 bits), 15-bit literal "A", and 48-bit matches
+;; (15-bit sym 284 + 5 extra + 15-bit dsym 29 + 13 extra) across 64 bit-alignment phases.
+(def- maxbits-wire () -> str (hex (cat
+  "721a05a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251"
+  "300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360"
+  "148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c1281805a360148c8251300a46c128"
+  "1805a360148c8251300a46c1281805a360148c0240797fff2349922c4bcf80a87964f5ecb9ff03ff95f7ffffa79e3fe4"
+  "a5a87964f5ecb9cf7ff0befe7fff7fffff0700fcfffefffeffdf00f0fffbfffbffbf0680ffdfffdfffff4f00f8fffdff"
+  "fdff9f0600ffbfffbfffff0701c0ffefffefffff4e00e0fff7fff7ffff2d00e0fff7fff7ff7f3400c0ffefffefffff75"
+  "0000ffbfffbfffff0b0200f8fffdfffdffff110080ffdfffdfffff390100f0fffbfffbff7f2a0000fcfffefffeff6f0b"
+  "0000fe7fff7fffff1f060000fe7fff7fffff8706fe7fff7fffffef06fcfffefffeffaf0ef0fffbfffbffff3d80ffdfff"
+  "dfffff0902f8fffdfffdff3f2200ffbfffbfffff7b04c0ffefffefffff2b01e0fff7fff7ff7f9c00e0fff7fff7ffffa2"
+  "00c0ffefffefffff520100ffbfffbfffff7f0500f8fffdfffdff9f2d0080ffdfffdffffff30200f0fffbfffbffbf6100"
+  "00fcfffefffeff3f190000fe7fff7fffff070d0000fe7fff7fffff6f0dfe7fff7fffffd70dfcfffefffeff7f1cf0fffb"
+  "fffbff3f7580ffdfffdfffffc303f8fffdfffdffdf3d00ffbfffbfffffef07c0ffefffefffff0802e0fff7fff7ffff0a"
+  "01e0fff7fff7ff7f1101c0ffefffefffff2f0200ffbfffbffffff30800f8fffdfffdff3f490080ffdfffdfffffad0400"
+  "f0fffbfffbffff980000fcfffefffeff0f270000fe7fff7fffffef130000fe7fff7fffff5714fe7fff7fffffbf14fcff"
+  "fefffeff4f2af0fffbfffbff7fac80ffdfffdfffff7d05f8fffdfffdff7f5900ffbfffbfffff630bc0ffefffefffffe5"
+  "02e0fff7fff7ff7f7901e0fff7fff7ffff7f01c0ffefffefffff0c0300ffbfffbfffff670c00f8fffdfffdffdf640080"
+  "ffdfffdfffff67c6ff07")))
+
+;; Decodes maxbits-wire at each split against the 42,863 bytes and SHA-256 Python zlib.decompress(w, -15) gives.
+(def- maxbits-splits ((w str) (cs (list (pair i64 i64)))) -> bool
+  (if (null cs) t
+    (let* ((i (car (car cs))) (o (cdr (car cs))) (label (cat "maxbits in=" (str i) " out=" (str o))))
+      (match (raw-decode w i o 42863)
+        ((res/Err e) (error (cat "inflate_stream_boundary: " label ": " e)))
+        ((res/Ok got)
+         (and (chk (cat label ": " (str (len got)) " bytes sha " (sha-hex got))
+                   (and (fx= (len got) 42863)
+                        (equal (sha-hex got) "b6a51168b5180c6d780b62b5e131f5315bf4fbadcd8cbc04dde269ffc4cb5035")))
+              (maxbits-splits w (cdr cs))))))))
+
+;; Decodes wire in one unsplit step, which must finish it and consume every byte. A refill that gives up too early only
+;; pauses, and any caller that loops would hide that by asking again.
+(def- one-step ((label str) (wire str) (want-len i64) (want (? str))) -> bool
+  (let (((s is/InflateStream) (is/inflate-stream-step! (is/inflate-stream-new want-len 100000000 64) wire 0 65536)))
+    (match (is/inflate-stream-out s)
+      ((res/Err e) (error (cat "inflate_stream_boundary: " label " in one step: " (err-str e))))
+      ((res/Ok step)
+       (match step
+         ((is/InflateStep out consumed done)
+          (chk (cat label " in one step: consumed " (str consumed) " of " (str (len wire)) ", done=" (if done "t" "nil"))
+               (and done (fx= consumed (len wire)) (fx= (len out) want-len) (equal (is/inflate-stream-tail s) "")
+                    (or (null want) (equal out want))))))))))
+
+;; Puts k..8 empty fixed blocks before a small dynamic block. Ten bits per prefix walk its 19 code-length reads through
+;; different bit phases, including the ones that reach a refill with exactly two bits buffered.
+(def- prefix-sweep ((k i64)) -> bool
+  (if (fx> k 8) t
+    (and (one-step (cat (str k) " empty fixed blocks before a dynamic block")
+                   (bdone (dyn-a5 (fx-empties (make-bw nil 0 0) k) t)) 5 "AAAAA")
+         (prefix-sweep (fx+ k 1)))))
+
+;; Refill thresholds and lazily built tables: every stream here fits one step, so stopping short is always a bug.
+(def- refills () -> bool
+  (let ((t1 (text-plain)) (mixed "xyzababaAAAAAAAAAz"))
+    (and
+      (prefix-sweep 0)
+      (maxbits-splits (maxbits-wire) (list (cons 2 65536) (cons 3 65536) (cons 7 251) (cons 13 13) (cons 65536 65536)))
+      (one-step "maxbits" (maxbits-wire) 42863 nil)
+      (one-step "stored" (stored-wire) 40000 (semi 40000))
+      (one-step "fixed" (text-fixed-wire) 31200 t1)
+      (one-step "dynamic" (text-dyn-wire) 31200 t1)
+      (one-step "sync multi-block" (text-sync-wire) 31200 t1)
+      (one-step "stored, fixed, dynamic, fixed" (mixed-wire) 18 mixed)
+      (chk "mixed blocks at one-byte and prime deliveries"
+           (and (equal (raw-decode (mixed-wire) 1 1 18) (res/Ok mixed))
+                (equal (raw-decode (mixed-wire) 7 5 18) (res/Ok mixed)))))))
+
+;; Entry point for the boundary, hostile-input and budget checks.
+(def main () -> str
+  (if (and (valid) (refills) (hostile-raw) (hostile-wrappers) (budgets))
+    "INFLATE_STREAM_BOUNDARY_OK ALL_TESTS_PASSED"
+    "FAIL inflate_stream_boundary"))

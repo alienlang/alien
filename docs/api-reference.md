@@ -3444,15 +3444,15 @@ Pure, resumable O(1)-memory RFC 1951 DEFLATE inflater (`--caps none --strict-typ
   - **Signature:** Types
   - **Cap:** `pure`
   - **Description:** Step outcome `(InflateStep bytes consumed done)` and affine `!record` streaming inflater handle.
-- **[`inflate-stream-new`](../lib/compressors_mods/inflate_stream.aln#L269) / [`inflate-stream-init`](../lib/compressors_mods/inflate_stream.aln#L281):**
+- **[`inflate-stream-new`](../lib/compressors_mods/inflate_stream.aln#L267) / [`inflate-stream-init`](../lib/compressors_mods/inflate_stream.aln#L277):**
   - **Signature:** `(inflate-stream-new max-out max-work max-empty)`
   - **Cap:** `pure`
   - **Description:** Create an affine streaming inflater enforcing cumulative output, unified work, and zero-output block limits.
-- **[`inflate-stream-step!`](../lib/compressors_mods/inflate_stream.aln#L720):**
+- **[`inflate-stream-step!`](../lib/compressors_mods/inflate_stream.aln#L723):**
   - **Signature:** `(inflate-stream-step! s input off max-chunk)`
   - **Cap:** `pure`
   - **Description:** Consume `s` and advance decoding from `input[off..]` up to `max-chunk` (`<= 65536`) output bytes, returning the updated handle.
-- **[`inflate-stream-out`](../lib/compressors_mods/inflate_stream.aln#L285) / [`inflate-stream-tail`](../lib/compressors_mods/inflate_stream.aln#L290) / [`inflate-stream-done-p`](../lib/compressors_mods/inflate_stream.aln#L294):**
+- **[`inflate-stream-out`](../lib/compressors_mods/inflate_stream.aln#L281) / [`inflate-stream-tail`](../lib/compressors_mods/inflate_stream.aln#L286) / [`inflate-stream-done-p`](../lib/compressors_mods/inflate_stream.aln#L290):**
   - **Signature:** Borrowed accessors
   - **Cap:** `pure`
   - **Description:** Read the last `(res/Result InflateStep DeflateErr)`, unread byte-aligned tail bytes after stream completion, or completion flag without consuming the handle.
