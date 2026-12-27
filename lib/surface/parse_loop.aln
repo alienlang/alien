@@ -1673,7 +1673,7 @@
                     (all-params (p-list (append-pnodes cap-params loop-params) l0 c0 l0 (fx+ c0 1) "" "" nil nil))
                     (lp-shadow (shadow-param-list loop-params (map)))
                     (body1 (rewrite-body-list body-pnodes (sx/sym-ascii-fold loop-orig) hname cap-self-args cap-rmap lp-shadow))
-                    (after-ret (if eff-en (cons (p-emit eff-en) body1) body1))
+                    (after-ret (if eff-en (cons (p-emit (strip-en-comments eff-en)) body1) body1))
                     (helper-items (cons (p-atom "def-" l0 c0 l0 (fx+ c0 4) "" "" nil nil)
                                         (cons hdr-pn
                                               (cons all-params
