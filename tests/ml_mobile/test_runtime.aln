@@ -960,9 +960,8 @@
       obj
       (progn (print-err (cat "[FAIL] " (cat label (cat " object build: " (cat (at r 1) (at r 2)))))) ""))))
 
-;; Build a pure-Alien runtime harness binary linked against runtime C units, extra C bridges, and optional --wrap
-;; interposer.
-(def- build-alien-rt-harness ((cc str) (opt str) (extra (list str)) (extra-srcs (list str)) (wrap bool)
+;; Build an Alien runtime harness binary with the runtime C units, extra link inputs, and optional allocation wrappers.
+(def- build-alien-rt-harness ((cc str) (opt str) (extra (list str)) (extra-link (list str)) (wrap bool)
                               (aobj str) (dir str) (tag str))
   -> (pair bool str) (!io !fs-ro !exec)
   (let* ((base (append (tc/prod-flags) (cons opt (append (tc/host-isa nil) extra))))
@@ -987,7 +986,7 @@
                    "-Wl,--wrap=posix_memalign" "-Wl,--wrap=mmap" "-Wl,--wrap=munmap"
                    "-Wl,--wrap=mprotect" "-Wl,--wrap=pthread_create")
              nil))
-         (base-srcs (append (runtime-c-units) extra-srcs))
+         (base-srcs (append (runtime-c-units) extra-link))
          (srcs (if wrap
                  (append base-srcs (list (input-of "interpose") (tc/counters-obj (input-of "counters")
                                                                                  (tc/host-alien-target) dir)))
@@ -1206,6 +1205,109 @@
 ;; Run one command and verify exit 0 + `[PASS]` output; returns (ok . stdout).
 (def- run-expect-pass ((label str) (argv (list str))) -> (pair bool str) (!io !exec)
   (run-expect-marker label "[PASS]" argv))
+
+;; Use Linux syscalls because the hosted FFI has no variadic fcntl binding.
+(def- sealed-fd-syscalls ((a64 bool)) -> (list any)
+  `((def ampk_test_memfd ((name (ptr u8))) -> i64
+      (return (linux-syscall ,(if a64 279 319) name 3))) ;; MFD_CLOEXEC | MFD_ALLOW_SEALING
+    (def ampk_test_seal_fd ((fd i64)) -> i64
+      (return (linux-syscall ,(if a64 25 72) fd 1033 14))))) ;; F_ADD_SEALS: WRITE | SHRINK | GROW
+
+;; Linux host program linked only for this check, so the wrapper and memfd APIs stay out of the other binaries.
+(def- sealed-fd-source () -> (list any)
+  '((import rt_ffi_common :as fc)
+    (extern-c c-memfd-create "ampk_test_memfd" ((name c-str)) -> i64)
+    (extern-c c-seal-fd "ampk_test_seal_fd" ((fd i64)) -> i64)
+    (extern-c c-open-fd "ampk_open_fd" ((fd i32) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+    (extern-c c-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
+    (extern-c c-decode "ampk_decode" ((m c-ptr) (sampling c-ptr) (out-token c-ptr) (err c-ptr)) -> i32)
+    (extern-c c-real-mmap "__real_mmap"
+      ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+
+    ;; Some kernels accept either mapping flag for a sealed memfd. Observe the real mmap arguments on all kernels.
+    (def- wrap-mmap ((addr int) (len int) (prot i64) (flags i64) (fd i64) (off i64)) -> int (!io !ffi)
+      (if (fx>= fd 0)
+        (if (and (fx= prot 1) (fx= flags 2)) ;; PROT_READ, MAP_PRIVATE
+          (print "[PASS] sealed fd weights mmap: PROT_READ, MAP_PRIVATE")
+          (print (cat "[FAIL] sealed fd weights mmap: prot=" (str prot) " flags=" (str flags))))
+        nil)
+      (c-real-mmap addr len prot flags fd off))
+
+    (export-c "ampk_test_wrap_mmap" wrap-mmap
+      ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+
+    ;; Open from the sealed descriptor, prefill one token, and decode against the mapped weights.
+    (def- check-model ((fd i64)) -> i64 (!io !ffi)
+      (let ((buf (fc/xalloc 140))) ;; open options, model pointer, error, sampling, token
+        (if (= buf 0)
+          (progn (print-err "[FAIL] sealed fd: allocation failed") 1)
+          (let ((out (ffi-ptr-add buf 64)) (err (ffi-ptr-add buf 72))
+                (sampling (ffi-ptr-add buf 88)) (token (ffi-ptr-add buf 136)))
+            (defer (fc/xfree buf))
+            (defer (fc/close-if-open out))
+            (fc/write-open-opts buf 1 1 268435456 1)
+            (fc/write-sampling sampling 0.0 0 1.0 0.0 1.0 0)
+            (let* ((rc (c-open-fd fd buf out err)) (m (ffi-read-ptr out 0)))
+              (cond
+                ((or (not (fx= rc 0)) (= m 0))
+                 (print-err (cat "[FAIL] sealed fd open: " (fc/err-msg err))) 1)
+                ((or (not (fx= (c-append m 3 err) 0)) (not (fx= (c-decode m sampling token err) 0)))
+                 (print-err (cat "[FAIL] sealed fd decode: " (fc/err-msg err))) 1)
+                (t (print "[PASS] sealed fd decode") 0)))))))
+
+    ;; Copy the existing runtime fixture into a memfd and seal all writes and size changes before open.
+    (def xa-cli-main () -> i64 (!io !fs !ffi)
+      (let ((pkg (read-file (at (sys-argv) 1)))
+            (fd (c-memfd-create "ampk-weights-test")))
+        (if (fx< fd 0)
+          (if (fx= fd -38) ;; ENOSYS: a kernel or sandbox without memfd_create
+            (progn (print "[SKIP] sealed fd: memfd_create is not available") 0)
+            (progn (print-err (cat "[FAIL] sealed fd: memfd_create returned " (str fd))) 1))
+          (progn
+            (defer (fc/fd-close fd))
+            (cond
+              ((not (fx= (sys-fd-write-bytes fd pkg 0 (len pkg)) (len pkg)))
+               (print-err "[FAIL] sealed fd: write failed") 1)
+              ((not (fx= (c-seal-fd fd) 0))
+               (print-err "[FAIL] sealed fd: F_ADD_SEALS failed") 1)
+              (t (check-model fd)))))))))
+
+;; Pass only on the exact two lines; a kernel without memfd_create reports a skip that the totals count.
+(def- sealed-fd-verdict ((rc i64) (out str) (err str)) -> (pair bool str) (!io)
+  (cond
+    ((and (fx= rc 0) (equal out "[PASS] sealed fd weights mmap: PROT_READ, MAP_PRIVATE\n[PASS] sealed fd decode"))
+     (print out)
+     (cons t out))
+    ((and (fx= rc 0) (equal out "[SKIP] sealed fd: memfd_create is not available"))
+     (cons t "[SKIP]"))
+    (t
+     (print-err (cat "[FAIL] sealed fd (rc=" (str rc) "): " out err))
+     (cons nil ""))))
+
+;; Require the observed mmap flags as well as successful inference and process exit.
+(def- run-sealed-fd ((cc str) (tgt str) (dir str) (pkg str)) -> (pair bool str) (!io !fs !fs-ro !exec)
+  (let* ((a64 (equal tgt "aarch64-linux"))
+         (sys-src (cat dir "/rt_sealed_syscalls.aln"))
+         (sys-obj (cat dir "/rt_sealed_syscalls.o"))
+         (src (cat dir "/rt_sealed_fd.aln"))
+         (_s (write-file sys-src (format-program (sealed-fd-syscalls a64))))
+         (_w (write-file src (format-program (sealed-fd-source))))
+         (obj (cat dir "/rt_sealed_fd.o"))
+         (s (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-syscall" "-O2" "--verify-ir"
+                               "--target" tgt "--file" sys-src "--out-obj" sys-obj) ""))
+         (c (if (fx= (at s 0) 0)
+              (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" (sh/dirname (input-of "rt-e2e"))
+                                 "--strict-types" "-O2" "--verify-ir" "--caps" "ffi,io,fs"
+                                 "--target" tgt "--file" src "--out-obj" obj) "")
+              s)))
+    (if (not (fx= (at c 0) 0))
+      (progn (print-err (cat "[FAIL] sealed fd object build: " (at c 1) (at c 2))) (cons nil ""))
+      (let ((bin (build-alien-rt-harness cc "-O2" nil
+                   (list "-Wl,--wrap=mmap,--defsym=__wrap_mmap=ampk_test_wrap_mmap" sys-obj) nil obj dir "sealed_fd")))
+        (if (car bin)
+          (let ((run (sh/exec-cmd (list (cdr bin) pkg) "")))
+            (sealed-fd-verdict (at run 0) (s/trim (at run 1)) (at run 2)))
+          bin)))))
 
 ;; Verify E2E run matches expected signature `ref-sig`.
 (def- check-e2e-sig ((label str) (argv (list str)) (ref-sig str)) -> i64 (!io !exec)
@@ -1557,12 +1659,13 @@
                  "--admission" llama-p)) (cons t "")))
              (r-hot (if has-hot (run-expect-marker "hot-alloc" "[PASS] hot-interval zero-alloc:" (list hbin
                  "--hot-alloc" llama-p)) (cons t "")))
+             (r-sealed (if has-hot (run-sealed-fd cl tgt dir llama-p) (cons t "")))
              (f-hot-skip (cond
                            (has-hot 0)
                            ((not is-linux) (tc/skip
-                               "hot-interval zero-alloc: GNU ld --wrap not available on this OS"))
+                               "hot-interval zero-alloc and sealed fd: GNU ld --wrap not available on this OS"))
                            (t (tc/skip
-                               "hot-interval zero-alloc: unsupported host target for Alien native object link"))))
+                               "hot-interval zero-alloc and sealed fd: unsupported host target for Alien native object link"))))
              (f-al-skip (if has-al 0 (tc/skip
                  (cat "state machine, admission, pool-audit, runtime E2E, opt-level, gqa5,"
                       " AArch64, evidence, cgroup & negatives: unsupported host target for Alien"
@@ -1626,14 +1729,16 @@
                      0))
              (fcg (if has-al (run-cgroup-evidence abin llama-p) 0))
              (fxh (xh/runtime dir (input-of "nolibc") (input-of "mem") (input-of "io")))
+             (f-sealed-skip
+               (if (equal (cdr r-sealed) "[SKIP]") (tc/skip "sealed fd: memfd_create is not available") 0))
              (base-fails
                (fx+ (fx+ (car rg5) (fx+ f-aneg (fx+ f-touch (tc/fails-of f-ev))))
                     (count-failed-runs
-                      (list r-st r-st-ub r-adm r-adm-ub r-hot r-pa r-pa-ub r-ea r-eb r-ek) 0)))
+                      (list r-st r-st-ub r-adm r-adm-ub r-hot r-sealed r-pa r-pa-ub r-ea r-eb r-ek) 0)))
              (tot-f (fx+ (fx+ base-fails (fx+ f-tail (tc/fails-of fxh)))
                          (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
              (tot-s (fx+ (fx+ (tc/skips-of (fx+ fw2 fxh)) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))
-                         (fx+ (tc/skips-of f-hot-skip)
+                         (fx+ (fx+ (tc/skips-of f-hot-skip) (tc/skips-of f-sealed-skip))
                               (fx+ (tc/skips-of f-gcc-skip) (fx+ (tc/skips-of fa64) (tc/skips-of fcg)))))))
         (if (fx= tot-f 0)
           (if (fx> tot-s 0)
