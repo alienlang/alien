@@ -776,7 +776,7 @@
       (list "lib/os/whole_mods/whole_access.aln" "lib/os/whole_mods/whole_ceilings.aln"
             "lib/os/whole_mods/whole_audit_v2.aln" "lib/os/whole_mods/whole_audit_v3.aln" "lib/os/whole_mods/whole_audit_v4.aln"
             "lib/os/access_cert.aln" "lib/os/boot_mods/boot_cert.aln"
-            "lib/os/dev_cert.aln" "lib/os/net_mods/net_cert.aln" "lib/os/ui_cert.aln")
+            "lib/os/dev_cert.aln" "lib/os/net_mods/net_cert.aln" "lib/os/ui_mods/ui_cert.aln")
       (list "bench/verify/os/AlienOsWholeSystemCert.lean")
       "build/alien-run --lib-dir lib tools/os_whole_audit.aln --canonical --emit-lean bench/verify/os/AlienOsWholeSystemCert.lean")))
 
