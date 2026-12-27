@@ -1,0 +1,91 @@
+;;; Lossless text form of any library result, for win64_wire_schema_diff_parity_test.aln.
+
+(module ws_show
+  (export must show line check utf8 hex unhex u8s rep each finish)
+  (import result :as res)
+  (import str :as s)
+  (import unicode :as u)
+
+  ;; Value of a call that must succeed.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Append bytes i to n, escaping every byte that is not plain printable ASCII as a backslash and two hex digits.
+  (def- put-bytes! ((b !strbuf) (x str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b
+      (let ((c (byte x i)))
+        (put-bytes! (strbuf-push-str! b (if (and (fx>= c 32) (fx< c 127) (not (fx= c 92))) (bytes-byte c) (cat "\\" (s/bytes-to-hex (bytes-byte c))))) x (fx+ i 1) n))))
+
+  ;; Append every element of an indexable value between delimiters.
+  (def- put-items! ((b !strbuf) (x any) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) b (put-items! (put! (strbuf-push-str! b (if (fx= i 0) "" " ")) (at x i)) x (fx+ i 1) n)))
+
+  ;; Append list elements and an improper tail.
+  (def- put-list! ((b !strbuf) (x any) (first bool)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b ")"))
+      ((pairp x) (put-list! (put! (strbuf-push-str! b (if first "" " ")) (car x)) (cdr x) nil))
+      (t (strbuf-push-str! (put! (strbuf-push-str! b " . ") x) ")"))))
+
+  ;; Append map entries in canonical key order.
+  (def- put-keys! ((b !strbuf) (m any) (ks any)) -> !strbuf
+    (if (null ks) (strbuf-push-str! b "}")
+      (put-keys! (strbuf-push-str! (put! (strbuf-push-str! (put! b (car ks)) "=") (get m (car ks))) ";") m (cdr ks))))
+
+  ;; Append x: strings carry their byte length and keep every byte, f64 values carry their IEEE bits, and map keys are
+  ;; in canonical order, so two runs cannot agree on a value that differs in a byte, a sign or a NaN payload.
+  (def- put! ((b !strbuf) (x any)) -> !strbuf
+    (match x
+      ((res/Ok v) (put! (strbuf-push-str! b "Ok ") v))
+      ((res/Err e) (put! (strbuf-push-str! b "Err ") e))
+      ((res/Some v) (put! (strbuf-push-str! b "Some ") v))
+      ((res/None) (strbuf-push-str! b "None"))
+      (_ (put-plain! b x))))
+
+  ;; Append a value that is not an Ok, Err, Some or None.
+  (def- put-plain! ((b !strbuf) (x any)) -> !strbuf
+    (cond
+      ((null x) (strbuf-push-str! b "nil"))
+      ((stringp x) (put-bytes! (strbuf-push-str! (strbuf-push-str! b (str (len x))) ":") x 0 (len x)))
+      ((f64p x) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! b (str x)) "/") (str (f64->bits x))))
+      ((pairp x) (put-list! (strbuf-push-str! b "(") x t))
+      ((or (vecp x) (pvecp x) (i64-vecp x) (i32-vecp x) (f64-vecp x) (f32-vecp x) (u8-vecp x))
+       (strbuf-push-str! (put-items! (strbuf-push-str! b "#(") x 0 (len x)) ")"))
+      ((mapp x) (put-keys! (strbuf-push-str! b "{") x (map-keys x)))
+      (t (strbuf-push-str! b (str x)))))
+
+  ;; Render any value; Ok, Err, Some and None are named so that a failure is readable in a diff.
+  (def show ((x any)) -> str (strbuf-to-str (put! (strbuf-new 256) x)))
+
+  ;; One named case.
+  (def line ((name str) (x any)) -> str (cat name " = " (show x) "\n"))
+
+  ;; Record a case whose answer is known independently, and stop the program when it is wrong.
+  (def check ((name str) (got any) (want any)) -> str
+    (if (equal got want) (line name got) (error (cat "wrong " name ": " (show got) ", expected " (show want)))))
+
+  ;; Encode code points, so that this source stays ASCII.
+  (def utf8 ((cps (list i64))) -> str (res/result-unwrap-or (u/utf8-from-code-points cps) ""))
+
+  ;; Lowercase hex of wire bytes.
+  (def hex ((x str)) -> str (s/bytes-to-hex x))
+
+  ;; Wire bytes of a hex literal that this file writes, so a bad literal stops the program.
+  (def unhex ((x str)) -> str (let ((v (s/hex-to-bytes x))) (if (stringp v) v (error (cat "bad hex " x)))))
+
+  ;; Fill an affine byte vector from a string.
+  (def- fill! ((out !u8-vec) (x str) (i i64)) -> !u8-vec
+    (if (fx>= i (len x)) out (fill! (u8-vec-set out i (byte x i)) x (fx+ i 1))))
+
+  ;; Byte vector with the same bytes as a string, for the checked validators.
+  (def u8s ((x str)) -> u8-vec (fill! (u8-vec-make (len x) 0) x 0))
+
+  ;; Text repeated n times by doubling.
+  (def rep ((x str) (n i64)) -> str
+    (cond ((fx<= n 0) "") ((fx= n 1) x) ((fx= (fxmod n 2) 0) (rep (cat x x) (fx/ n 2))) (t (cat x (rep (cat x x) (fx/ n 2))))))
+
+  ;; Results of f over a list, each beside its input.
+  (def (each a) ((f (fn (a) any)) (xs (list a))) -> str
+    (if (null xs) "" (cat (show (car xs)) " -> " (show (f (car xs))) "; " (each f (cdr xs)))))
+
+  ;; Print the cases and a last line that shows that nothing is missing.
+  (def finish ((cases str)) -> i64 (!io !exec) (progn (write-stdout cases) (write-stdout "complete\n") 0)))
