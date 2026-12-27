@@ -459,9 +459,9 @@
       ((cur? st (TK-EOF)) (emit4 st (OP-HALT) 0 0 0))
       (t (comp-all-stmts (comp-stmt st 0)))))
 
-  ;; Convert list of words into flat `i64-vec` in O(N).
-  (def- list-to-i64vec! ((xs (list i64)) (v !i64-vec) (i i64)) -> i64-vec
-    (if (null xs) v (list-to-i64vec! (cdr xs) (i64-vec-set v i (car xs)) (fx+ i 1))))
+  ;; Write directly from the reversed emission list into the final bytecode order.
+  (def- rev-list-to-i64vec! ((xs (list i64)) (v !i64-vec) (i i64)) -> i64-vec
+    (if (null xs) v (rev-list-to-i64vec! (cdr xs) (i64-vec-set v (fx- i 1) (car xs)) (fx- i 1))))
 
   ;; Compile eligible Legacy JS source into raw `(code n-ins n-regs var-names var-regs strs)`, or `nil` on fallback.
   (def compile-to-raw ((src str)) -> (? (tuple i64-vec i64 i64 (vec str) i64-vec (vec str)))
@@ -473,10 +473,10 @@
           (if (not (cstate-ok st1))
             nil
             (let* ((n-ins (cstate-n-ins st1))
-                   (words (reverse (cstate-ins st1)))
-                   (cv (list-to-i64vec! words (i64-vec-make (fxshl n-ins 2) 0) 0))
+                   (n-words (fxshl n-ins 2))
+                   (cv (rev-list-to-i64vec! (cstate-ins st1) (i64-vec-make n-words 0) n-words))
                    (vnames (apply vec (reverse (cstate-var-list st1))))
-                   (vrl (reverse (cstate-var-reg-list st1)))
-                   (vrv (list-to-i64vec! vrl (i64-vec-make (len vnames) 0) 0)))
+                   (nv (len vnames))
+                   (vrv (rev-list-to-i64vec! (cstate-var-reg-list st1) (i64-vec-make nv 0) nv)))
               (vec cv n-ins (cstate-n-regs st1) vnames vrv
                    (apply vec (reverse (cstate-strs st1)))))))))))

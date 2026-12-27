@@ -2,7 +2,7 @@
 ;;; Decodes PNG, JPEG, GIF, lossless WebP, BMP, and sanitized inline SVG into verified
 ;;; compositor BitmapAssets, parses TrueType (.ttf) fonts, and decodes bounded HTTP Content-Encoding
 ;;; bodies (identity, gzip, deflate, RFC 8878 zstd, RFC 7932 Brotli) under strict BrowserLimits.
-;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §4.4.
+;;; 100% pure (--caps none --strict-types), zero !dyn. See docs/ALIEN-BROWSER-DESIGN.md section 4.4.
 
 (module browser.decode
   (export decode-sniff-image-format decode-image-bytes decode-font-bytes decode-content-encoding decode-brotli-bytes decode-zstd-body)
@@ -44,10 +44,14 @@
          "bmp")
         (t
          (let ((i (_cu/sri-skip-ws raw 0 n)))
-           (cond
-             ((and (fx<= (fx+ i 4) n) (se? (bytes-ascii-downcase (sub raw i (fx+ i 4))) "<svg")) "svg")
-             ((and (fx<= (fx+ i 5) n) (se? (bytes-ascii-downcase (sub raw i (fx+ i 5))) "<?xml")) "svg")
-             (t "")))))))
+           (if (fx< (fx- n i) 4) ""
+             ;; Fold only the letters in the little-endian "<svg" and "<?xm" prefixes.
+             (let ((p (bytes-u32-at raw i)))
+               (if (or (fx= (fxor p 538976256) 1735815996)
+                       (and (fx> (fx- n i) 4)
+                            (fx= (fxor p 538968064) 1836597052)
+                            (fx= (fxor (byte raw (fx+ i 4)) 32) 108)))
+                 "svg" ""))))))))
 
   ;; Convert any decoded image/Image into 8-bit RGBA and register as an owned compositor BitmapAsset.
   (def- register-decoded-image ((im img/Image) (asset-id i64) (owner-dom str) (owner-gen i64)
