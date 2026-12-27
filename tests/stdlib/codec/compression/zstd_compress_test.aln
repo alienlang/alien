@@ -332,6 +332,31 @@
       (if (need (and ok1 ok2 (fx< n 240000) (fx< k 12000)) (cat "repeated noise L" (str lv) ": " (str n) " and " (str k))) (repeated-noise x2 (fx+ lv 1))
         (error "repeated noise")))))
 
+;; Fresh runs and copies in turn. At first the runs lie on both sides of each limit of the level 1 to 3 scanners and the
+;; copies have every length from 5 to 330 twice, then runs of 1 to 4 bytes meet every length from 5 to 84. The first ten
+;; copies start at the first bytes of the input. The others have distances from 4000 to 3999 + spread, so with spread 1
+;; they are repeat matches.
+(def- edge-lengths ((i i64) (spread i64) (x i64) (out !strbuf)) -> str
+  (if (fx>= i 972) (strbuf-to-str out)
+    (let* ((run (if (fx< i 652) (vec-ref #(1 2 3 4 5 8 9 32 33 63 64 1023 1024) (fxmod i 13)) (fx+ 1 (fxand i 3)))) ((o1 !strbuf) (letters x run 256 out))
+           (m (fx+ 5 (if (fx< i 652) (fxmod (fx* i 7) 326) (fxmod (fxshr i 2) 80))))
+           (d (if (fx< i 10) (fx- (strbuf-len o1) i) (fx+ 4000 (fxmod (fx* i 97) spread)))))
+      (edge-lengths (fx+ i 1) spread (lcg (fx+ x 55)) (strbuf-push-backref! o1 d m)))))
+
+;; Text with two words that have the same table slot and tag at level lv but no equal byte among their first four. The
+;; first word starts at the second byte of the input, where the scanner leaves its loop to compare them. It must go on
+;; with its old repeat offsets then, although the words end alike and the same bytes follow them.
+(def- false-hit ((lv i64)) -> str
+  (let* ((w (case lv ((1) "wnzyingqgmiing") ((2) "y238on1r0gon") (else "uytolinghbhpling"))) (k (fxshr (len w) 1)) (a (payload 0 300 lv)))
+    (cat "." (sub w 0 k) (sub a 0 240) (sub a 40 200) (sub w k (len w)) (sub a 0 40) (sub a 240 300))))
+
+;; Levels 1 to 3 must find almost all of the copies, which make up 123,000 of 246,000 bytes, and end each one exactly.
+(def- edges ((x z/CCtx) (spread i64) (lv i64)) -> z/CCtx
+  (if (fx> lv 3) x
+    (let* ((s (edge-lengths 0 spread 9 (letters 3 8000 256 (strbuf-new 260000))))
+           ((x1 z/CCtx) (check-levels (check-levels x (false-hit lv) lv lv "false hit") s lv lv "edge lengths")) (n (z/cctx-compressed-len x1)))
+      (if (need (fx< n 128000) (cat "edge lengths L" (str lv) ": " (str n))) (edges x1 spread (fx+ lv 1)) (error "edge lengths")))))
+
 ;; Length k of the 42 match lengths of a first block, from 5 up, without `skip`: more codes than 32 table slots.
 (def- length-at ((k i64) (skip i64)) -> i64
   (let ((m (if (fx< k 30) (fx+ 5 k) (vec-ref #(35 37 39 41 43 47 51 59 67 83 99 131) (fx- k 30))))) (if (fx= m skip) 5 m)))
@@ -499,7 +524,7 @@
          ((xb z/CCtx) (check-levels (check-levels xa (short-tail-rep 2) 16 19 "short-tail-rep 2") (short-tail-rep 3) 16 19 "short-tail-rep 5"))
          (sp (sparse-zeros-loop 7 1048576 (strbuf-new 1048576)))
          ((xc z/CCtx) (sparse-ratio-ok? (sparse-ratio-ok? (sparse-ratio-ok? xb sp 12 10000) sp 16 10000) sp 19 10000)))
-    (fx> (z/cctx-compressed-len xc) 0)))
+    (fx> (z/cctx-compressed-len (edges (edges xc 3000 1) 1 1)) 0)))
 
 ;; Runs the differential, reuse, parallel and hostile cases in all native and WASI modes.
 (def main () -> str
