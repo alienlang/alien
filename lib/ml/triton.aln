@@ -114,9 +114,11 @@
     (and (pairp r) (eq (car r) 'ok)))
 
   ;; Finds the conflict degree of a stride in bank words from its lowest set bit.
+  ;; Set bit 5 so a stride divisible by 32 has degree 32 without a branch.
+  ;; @opt-hot
   (def- bank-degree ((words i64)) -> i64
-    (let ((r (fxand words 31)))
-      (if (fx= r 0) 32 (fxand r (fx- 0 r)))))
+    (let ((r (fxor words 32)))
+      (fxand r (fx- 0 r))))
 
   ;; Computes ceiling division ceil(a / b) for positive a and b, returning 1 when a <= 0 or b <= 0
   ;; so grid helpers never divide by zero or return non-positive grid dimensions for invalid configs.
@@ -186,8 +188,7 @@
 
   ;; Returns the static 32-bank conflict degree gcd(stride * words_per_elem, 32).
   (def smem-bank-conflict-degree ((stride i64) (elem-ty sym)) -> i64
-    (let* ((bytes (max-i64 4 (ir/ty-bytes elem-ty)))
-           (words (max-i64 1 (fx/ bytes 4)))
+    (let* ((words (max-i64 1 (fx/ (ir/ty-bytes elem-ty) 4)))
            (word-stride (fx* (fxand (max-i64 1 stride) 31) words)))
       (bank-degree word-stride)))
 
@@ -195,13 +196,14 @@
   (def- aligned-f32-smem-bytes ((elems i64)) -> i64
     (fx* (fx+ elems (fxand elems 1)) 4))
 
-  ;; Chooses the smallest requested-or-larger pad with an odd stride, when padding is needed.
+  ;; Only even positive strides increase the conflict degree above that of one element.
+  ;; Whole-bank strides per element already have the maximum degree for every stride.
+  ;; @opt-hot
   (def smem-optimal-pad ((stride i64) (elem-ty sym) (requested-pad i64)) -> i64
-    (let ((words (max-i64 1 (fx/ (ir/ty-bytes elem-ty) 4))))
-      (cond
-        ((fx<= requested-pad 0) 0)
-        ((fx= (smem-bank-conflict-degree stride elem-ty) (bank-degree words)) 0)
-        (t (fx+ requested-pad (fx- 1 (fxand requested-pad 1)))))))
+    (cond
+      ((or (fx<= requested-pad 0) (fx<= stride 1) (fx= (fxand stride 1) 1)) 0)
+      ((fx= (fxand (max-i64 1 (fx/ (ir/ty-bytes elem-ty) 4)) 31) 0) 0)
+      (t (fxor requested-pad 1))))
 
   ;; Tile spec construction & recognizer adapters (scanners live in ml.triton_pat)
 
@@ -682,6 +684,14 @@
 
   ;; Lowering 5: Generic 1D Fused Tile Kernel Lowerer (arbitrary user deftile!)
 
+  ;; Detects either reserved lane symbol in one walk, including dotted tails.
+  ;; @opt-hot
+  (def- reserved-lane-symbol-p ((ast any)) -> bool
+    (if (pairp ast)
+      (or (reserved-lane-symbol-p (car ast))
+          (reserved-lane-symbol-p (cdr ast)))
+      (or (eq ast '_tile-off) (eq ast '_tile-gid))))
+
   ;; Lowers an arbitrary generic 1D fused tile kernel written with deftile. BLOCK_N always names the
   ;; configured block size, so no parameter or binding may reuse it, and bindings may not shadow parameters.
   (def- lower-generic-tile ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
@@ -696,10 +706,8 @@
          (err "tile-generic requires block-n in [1, 2147483647]"))
         ((or (fx<= raw-warps 0) (fx> raw-warps 32))
          (err "tile-generic requires num-warps in [1, 32]"))
-        ((or (ast-contains-sym-p (tilespec-params spec) '_tile-off)
-             (ast-contains-sym-p (tilespec-params spec) '_tile-gid)
-             (ast-contains-sym-p (tilespec-body spec) '_tile-off)
-             (ast-contains-sym-p (tilespec-body spec) '_tile-gid))
+        ((or (reserved-lane-symbol-p (tilespec-params spec))
+             (reserved-lane-symbol-p (tilespec-body spec)))
          (err "tile-generic: _tile-off and _tile-gid are reserved lane variables"))
         ((not (null (member 'BLOCK_N pnames)))
          (unsupported-tile spec "parameter BLOCK_N collides with the generic block-size name"))

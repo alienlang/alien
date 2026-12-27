@@ -357,6 +357,7 @@
         (list "m0_num" "tests/ml/core/m0_num_test.aln" "" "" "M0_ALL_TESTS_PASSED")
         (list "m15_quant_ptq" "tests/ml/cpu/m15_quant_ptq_test.aln" "" "none" "M15_QUANT_PTQ_OK")
         (list "m15_dmp_shard" "tests/ml/core/m15_dmp_shard_test.aln" "" "none" "M15_DMP_SHARD_OK")
+        (list "triton_schedule" "tests/ml/cpu/triton_schedule_test.aln" "" "none" "TRITON_SCHEDULE_OK")
         (list "ml_num_cast" "tests/ml/core/ml_num_cast_test.aln" "" "" "ML_NUM_CAST_PASSED")))
 
 ;; The three builds as (tag target optimisation), with the x86-64 reference first.
