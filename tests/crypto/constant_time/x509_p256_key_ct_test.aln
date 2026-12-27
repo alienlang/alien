@@ -3,14 +3,16 @@
 ;;;
 ;;; 1. Loads SEC1 and PKCS#8 keys with full-length, short, over-long, zero and out-of-range scalars, and compares the scalar
 ;;;    bytes and the public key.
-;;; 2. Runs alien-ir-verify --ct-check (AIR-L and post-RA MIR, -O1 and -O2) on x86-64 and AArch64:
+;;; 2. Runs alien-ir-verify --ct-check (AIR-L and post-RA MIR) on x86-64 and AArch64, and judges -O1 and -O2 separately:
 ;;;    - the three steps on the scalar (padding, range check, public-key derivation) must pass;
-;;;    - with the scalar secret, x509/p256-key-at, which joins them, may only branch on whether the scalar is in range;
-;;;    - with the whole DER secret, x509/parse-sec1-p256 must pass the scalar to that function, and nothing derived from the DER
-;;;      may reach x509_crypto, where the big-integer conversions are. The checker cannot mark one field of a string as secret,
-;;;      so it also reports the header parsing there, which only reads tags and lengths.
-;;;    Four mutants that bring the big integer back must fail on both targets: inside the padding, after it, in the parser with
-;;;    the helper left unused, and in the parser after the helper.
+;;;    - with the scalar secret, x509/p256-key-at, which joins them, may only branch on whether the scalar is in range. In
+;;;      AIR-L that is one branch, inside crypto_p256/p256-public-key, and none in x509/p256-key-at itself;
+;;;    - with the whole DER secret, x509/parse-sec1-p256 must pass the scalar to that function and compare the stored public
+;;;      key with crypto/ct-eq, and nothing derived from the DER may reach x509_crypto, where the big-integer conversions are,
+;;;      or big-integer arithmetic outside the OID decoder. The checker cannot mark one field of a string as secret, so it
+;;;      also reports the header parsing there, which only reads tags and lengths.
+;;;    lib/x509.aln must name p256-public-key once, in x509/p256-key-at, because a second call beside it looks the same above.
+;;;    Ten mutants must fail on both targets.
 ;;; PEM decoding is outside this suite.
 
 (import crypto :as crypto)
@@ -110,9 +112,10 @@
 ;; One library to check: want-ok for the shipped loader, or a mutant that must be refused.
 (struct Case (label str) (lib-dir str) (want-ok bool))
 
-;; What the checker reported for one library and target: steps that passed, and the functions with a violation when the scalar
-;; (key-fns) or the whole DER (der-fns) is secret.
-(struct Report (steps i64) (key-fns (list str)) (der-fns (list str)))
+;; What the checker reported for one library, target and optimization level: steps that passed, the functions with a level A
+;; (key-a) or level B (key-b) violation when the scalar is secret, and with the whole DER secret the functions with a
+;; violation (der-fns) and those that do big-integer arithmetic (der-big).
+(struct Report (steps i64) (key-a (list str)) (key-b (list str)) (der-fns (list str)) (der-big (list str)))
 
 ;; Function named by a checker line "violation: [A] <fn>: ..." or "violation: [B] <fn> (...", or "" for any other line.
 (def- violating-fn ((line str)) -> str
@@ -122,21 +125,39 @@
       (let* ((st (fx+ i 15)) (e (string-find line " " st)) (name (sub line st (if (fx< e 0) (len line) e))))
         (if (s/ends-with name ":") (sub name 0 (fx- (len name) 1)) name)))))
 
-;; Fold checker output into rp. Each "CT-CHECK PASS" or "CT-CHECK FAIL" line starts the section of one function, sec.
-(def- read-report ((lines (list str)) (sec str) (rp Report)) -> Report
+;; True when line names one of the runtime helpers that big-integer arithmetic calls.
+(def- big-int-call? ((line str) (helpers (list str))) -> bool
+  (cond ((null helpers) nil) ((s/contains line (car helpers)) t) (t (big-int-call? line (cdr helpers)))))
+
+;; Add the violation on line, in function f, to the section sec of rp.
+(def- add-violation ((rp Report) (sec str) (line str) (f str)) -> Report
+  (let ((n (report-steps rp)) (ka (report-key-a rp)) (kb (report-key-b rp)) (df (report-der-fns rp)) (db (report-der-big rp)))
+    (cond
+      ((equal sec "der")
+       (make-report n ka kb (cons f df)
+         (if (big-int-call? line (list "rt_mul2" "rt_add2" "rt_sub2" "rt_b_num_eq")) (cons f db) db)))
+      ((not (equal sec "key")) rp)
+      ((s/contains line "violation: [A] ") (make-report n (cons f ka) kb df db))
+      (t (make-report n ka (cons f kb) df db)))))
+
+;; Fold the checker output for optimization level opt, such as "-O1", into rp. Each "CT-CHECK PASS" or "CT-CHECK FAIL" line
+;; starts the section of one function, sec.
+(def- read-report ((lines (list str)) (opt str) (sec str) (rp Report)) -> Report
   (if (null lines)
     rp
-    (let* ((ln (car lines)) (f (violating-fn ln)))
+    (let* ((ln (car lines)) (f (violating-fn ln)) (ours (s/contains ln (cat " opt=" opt " "))))
       (cond
         ((s/starts-with ln "CT-CHECK PASS")
-         (read-report (cdr lines) "" (make-report (fx+ (report-steps rp) 1) (report-key-fns rp) (report-der-fns rp))))
+         (read-report (cdr lines) opt ""
+           (if ours
+             (make-report (fx+ (report-steps rp) 1) (report-key-a rp) (report-key-b rp) (report-der-fns rp) (report-der-big rp))
+             rp)))
         ((s/starts-with ln "CT-CHECK FAIL")
-         (read-report (cdr lines)
-           (cond ((s/contains ln " fn=x509/p256-key-at ") "key") ((s/contains ln " fn=x509/parse-sec1-p256 ") "der") (t "")) rp))
-        ((equal f "") (read-report (cdr lines) sec rp))
-        ((equal sec "key") (read-report (cdr lines) sec (make-report (report-steps rp) (cons f (report-key-fns rp)) (report-der-fns rp))))
-        ((equal sec "der") (read-report (cdr lines) sec (make-report (report-steps rp) (report-key-fns rp) (cons f (report-der-fns rp)))))
-        (t (read-report (cdr lines) sec rp))))))
+         (read-report (cdr lines) opt
+           (cond ((not ours) "") ((s/contains ln " fn=x509/p256-key-at ") "key") ((s/contains ln " fn=x509/parse-sec1-p256 ") "der") (t ""))
+           rp))
+        ((equal f "") (read-report (cdr lines) opt sec rp))
+        (t (read-report (cdr lines) opt sec (add-violation rp sec ln f)))))))
 
 ;; First name outside allowed, or "".
 (def- outside ((names (list str)) (allowed (list str))) -> str
@@ -146,53 +167,105 @@
 (def- with-prefix ((names (list str)) (prefix str)) -> str
   (cond ((null names) "") ((s/starts-with (car names) prefix) (car names)) (t (with-prefix (cdr names) prefix))))
 
-;; Why a loader with this report is not constant-time, or "" when all three rules hold.
+;; First name outside the OID decoder of asn1, or "". Its numbers come from the curve OID, not from the key.
+(def- outside-asn1 ((names (list str))) -> str
+  (cond
+    ((null names) "")
+    ((or (s/starts-with (car names) "asn1/") (s/starts-with (car names) "__air_lam_asn1/")) (outside-asn1 (cdr names)))
+    (t (car names))))
+
+;; Why a loader with this report is not constant-time, or "" when every rule holds.
 (def- problem ((rp Report)) -> str
-  (let ((bad (outside (report-key-fns rp) (list "x509/p256-key-at" "crypto_p256/p256-public-key")))
-        (big (with-prefix (report-der-fns rp) "x509_crypto/")))
+  (let ((a (outside (report-key-a rp) (list "crypto_p256/p256-public-key")))
+        (b (outside (report-key-b rp) (list "x509/p256-key-at" "crypto_p256/p256-public-key")))
+        (xc (with-prefix (report-der-fns rp) "x509_crypto/")) (big (outside-asn1 (report-der-big rp))))
     (cond
-      ((not (fx= (report-steps rp) 6)) (cat "only " (str (report-steps rp)) " of 6 checks of the steps on the scalar pass"))
-      ((null (report-key-fns rp)) "p256-key-at shows no accept-bit branch: it is missing or the output was not understood")
-      ((not (equal bad "")) (cat "p256-key-at: the scalar affects " bad))
-      ((not (equal big "")) (cat "parse-sec1-p256: key bytes reach " big))
+      ((not (fx= (report-steps rp) 3)) (cat (str (report-steps rp)) " instead of 3 checks of the steps on the scalar pass"))
+      ((not (equal a "")) (cat "p256-key-at: secret-dependent step in " a))
+      ((not (fx= (len (report-key-a rp)) 1))
+       (cat "p256-key-at: " (str (len (report-key-a rp))) " instead of 1 accept branch in p256-public-key"))
+      ((not (equal b "")) (cat "p256-key-at: the scalar affects " b))
+      ((not (equal xc "")) (cat "parse-sec1-p256: key bytes reach " xc))
+      ((not (equal big "")) (cat "parse-sec1-p256: big-integer arithmetic in " big))
+      ((not (member "x509/p256-key-at" (report-der-fns rp))) "parse-sec1-p256 does not use p256-key-at")
       ((not (member "x509/pad-scalar32" (report-der-fns rp))) "parse-sec1-p256 does not use pad-scalar32")
+      ((not (member "crypto/ct-eq" (report-der-fns rp))) "parse-sec1-p256 does not compare the public key with crypto/ct-eq")
       (t ""))))
 
-;; Checker job for one case and target, as a sh/run-parallel spec whose id is (label want-ok).
-(def- job ((ivf str) (comp str) (dir str) (c Case) (target str)) -> any
-  (vec (cons (cat (case-label c) " " target) (case-want-ok c))
+;; problem for level opt of the checker output out, naming the level.
+(def- level-problem ((out str) (opt str)) -> str
+  (let ((p (problem (read-report (s/split-lines out) opt "" (make-report 0 nil nil nil nil))))) (if (equal p "") "" (cat opt ": " p))))
+
+;; Why the checker run with this stdout and stderr does not show a constant-time loader, or "".
+(def- run-problem ((out str) (err str)) -> str
+  (let ((p1 (level-problem out "-O1")))
+    (cond
+      ((not (s/contains out "CT-CHECK SUMMARY")) (cat "the checker did not finish: " out err))
+      ((or (s/contains out "function not found") (s/contains err "function not found")) "the checker did not find every function")
+      ((equal p1 "") (level-problem out "-O2"))
+      (t p1))))
+
+;; Number of times needle occurs in s.
+(def- count-of ((s str) (needle str) (from i64) (n i64)) -> i64
+  (let ((i (string-find s needle from))) (if (fx< i 0) n (count-of s needle (fx+ i (len needle)) (fx+ n 1)))))
+
+;; Checker job for one case and target, as a sh/run-parallel spec whose id is (label want-ok . calls of p256-public-key).
+(def- job ((ivf str) (comp str) (dir str) (c Case) (target str)) -> any !fs-ro
+  (vec (cons (cat (case-label c) " " target)
+             (cons (case-want-ok c) (count-of (read-file (cat (case-lib-dir c) "/x509.aln")) "p256-public-key" 0 0)))
     (list ivf "--compiler" comp "--target" target "--lib-dir" (case-lib-dir c) "--lib-dir" "lib" "--file" (cat dir "/probe.aln")
           "--ct-check" (cat "x509/pad-scalar32:0s,crypto_p256/sn-in-range:0s,crypto_p256/p256-public-key-core:0s,"
                             "x509/p256-key-at:0s,x509/parse-sec1-p256:0s"))
     nil nil 900))
 
 ;; Jobs for every case on x86-64 and on AArch64.
-(def- jobs ((ivf str) (comp str) (dir str) (cs (list Case)) (acc (list any))) -> (list any)
+(def- jobs ((ivf str) (comp str) (dir str) (cs (list Case)) (acc (list any))) -> (list any) !fs-ro
   (if (null cs)
     (reverse acc)
     (jobs ivf comp dir (cdr cs)
       (cons (job ivf comp dir (car cs) "aarch64-linux") (cons (job ivf comp dir (car cs) "x86-64-linux") acc)))))
 
-;; Judge every result and count failures. A run without the checker's summary line is a failure, also for a mutant.
+;; Whether run-problem refuses two changed copies of the output of an accepted run: one without results for -O2, and one that
+;; also reports a function as not found.
+(def- judges-all? ((out str) (err str)) -> bool
+  (and (not (equal (run-problem (s/replace-all out " opt=-O2 " " opt=-O3 ") err) ""))
+       (not (equal (run-problem (cat out "  error: function not found: x509/p256-key-at\n") err) ""))))
+
+;; Judge every result and count failures. A run that did not finish is a failure, also for a mutant.
 (def- judge ((rs (list any)) (fails i64)) -> i64 !io
   (if (null rs)
     fails
-    (let* ((r (car rs)) (id (at r 0)) (want-ok (cdr id)) (out (at r 2))
-           (ran (s/contains out "CT-CHECK SUMMARY"))
-           (p (if ran (problem (read-report (s/split-lines out) "" (make-report 0 nil nil))) (cat "the checker did not finish: " out (at r 3))))
+    (let* ((r (car rs)) (id (at r 0)) (want-ok (cadr id)) (ran (s/contains (at r 2) "CT-CHECK SUMMARY")) (p0 (run-problem (at r 2) (at r 3)))
+           (p (cond
+                ((not (equal p0 "")) p0)
+                ((not (fx= (cddr id) 1)) "x509.aln names p256-public-key outside p256-key-at")
+                ((not (judges-all? (at r 2) (at r 3))) "a missing -O2 result or function would not be noticed")
+                (t "")))
            (ok (and ran (eq (equal p "") want-ok))))
       (print (cat (if ok "[PASS] " "[FAIL] ") (car id) (cond ((and ok want-ok) "") (ok (cat " (" p ")")) (t (cat ": " p)))))
       (judge (cdr rs) (if ok fails (fx+ fails 1))))))
 
-;; Write lib/x509.aln with the only occurrence of old replaced by new into dir/name, as a case that must be refused.
-(def- mutant ((dir str) (name str) (old str) (new str) (label str)) -> Case !fs
-  (let* ((src (read-file "lib/x509.aln")) (i (string-find src old 0)) (d (cat dir "/" name)))
-    (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0))
+;; src with the only occurrence of old replaced by new.
+(def- swap-once ((src str) (old str) (new str) (label str)) -> str
+  (let ((i (string-find src old 0)))
+    (if (not (fx= (count-of src old 0 0) 1))
       (error (cat "x509_p256_key_ct_test: mutation site not found once: " label))
-      (progn
-        (sh/mkdir-p d)
-        (write-file (cat d "/x509.aln") (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))
-        (make-case (cat "mutant refused: " label) d nil)))))
+      (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))))
+
+;; Write lib/x509.aln with two replacements, each of a text that occurs once, into dir/name, as a case that must be refused.
+(def- mutant2 ((dir str) (name str) (old1 str) (new1 str) (old2 str) (new2 str) (label str)) -> Case (!fs !fs-ro)
+  (let ((d (cat dir "/" name)))
+    (sh/mkdir-p d)
+    (write-file (cat d "/x509.aln") (swap-once (swap-once (read-file "lib/x509.aln") old1 new1 label) old2 new2 label))
+    (make-case (cat "mutant refused: " label) d nil)))
+
+;; mutant2 with one replacement.
+(def- mutant ((dir str) (name str) (old str) (new str) (label str)) -> Case (!fs !fs-ro)
+  (mutant2 dir name old new "(module x509" "(module x509" label))
+
+;; Definition of a big integer read from s[i..e) with ordinary arithmetic, for mutants that do not use x509_crypto.
+(def- local-int () -> str
+  "  (def- acc-int ((s str) (i i64) (e i64) (a int)) -> int (if (fx>= i e) a (acc-int s (fx+ i 1) e (+ (* a 256) (byte s i)))))\n\n")
 
 ;; Source that turns the string expression e into 32 bytes through a big integer.
 (def- via-int ((e str)) -> str
@@ -213,17 +286,32 @@
            (let* ((_w (write-file (cat dir "/probe.aln") (probe-src)))
                   (site "(p256-key-at der (tlv-val-start ktlv) (tlv-val-end ktlv))")
                   (pad "(strbuf-to-str (push-bytes (push-zeros (strbuf-new 32) (fx- 32 (fx- ve vs))) s vs ve))")
+                  (pad-call "(let ((priv32 (pad-scalar32 s vs ve)))")
+                  (join "  (def- p256-key-at (")
                   (derive "(match (xcrypto/p256-public-key d) ((r/Err e) (r/Err e)) ((r/Ok pub) (r/Ok (cons d pub))))")
                   (cases (list
                            (make-case "P-256 key load" "lib" t)
                            (mutant dir "m1" pad (via-int "(sub s vs ve)") "big integer in the padding")
-                           (mutant dir "m2" "(let ((priv32 (pad-scalar32 s vs ve)))" (cat "(let ((priv32 " (via-int "(pad-scalar32 s vs ve)") "))")
+                           (mutant dir "m2" pad-call (cat "(let ((priv32 " (via-int "(pad-scalar32 s vs ve)") "))")
                              "big integer after the padding")
                            (mutant dir "m3" site (cat "(let ((d " (via-int "(sub der (tlv-val-start ktlv) (tlv-val-end ktlv))") ")) " derive ")")
                              "big integer in the parser, helper unused")
                            (mutant dir "m4" site
                              (cat "(match " site " ((r/Err e) (r/Err e)) ((r/Ok kp) (let ((d " (via-int "(car kp)") ")) " derive ")))")
-                             "big integer in the parser after the helper")))
+                             "big integer in the parser after the helper")
+                           (mutant dir "m5" pad-call "(let ((priv32 (pad-scalar32 (if (equal (sub s vs ve) \"0123\") \"abcd\" s) vs ve)))"
+                             "extra comparison of the scalar in the helper")
+                           (mutant2 dir "m6" join (cat (local-int) join) pad-call "(let ((priv32 (if (= (acc-int s vs ve 0) 77) \"\" (pad-scalar32 s vs ve))))"
+                             "local big-integer code in the helper")
+                           (mutant2 dir "m7" join (cat (local-int) join) site
+                             (cat "(if (= (acc-int der (tlv-val-start ktlv) (tlv-val-end ktlv) 0) 77) (r/Err \"x\") " site ")")
+                             "local big-integer code in the parser")
+                           (mutant dir "m8" site (cat "(let ((d (pad-scalar32 der (tlv-val-start ktlv) (tlv-val-end ktlv)))) " derive ")")
+                             "parser derives the public key itself, helper unused")
+                           (mutant dir "m9" site
+                             (cat "(match (xcrypto/p256-public-key (pad-scalar32 der (tlv-val-start ktlv) (tlv-val-end ktlv))) ((r/Err e) (r/Err e)) ((r/Ok _) " site "))")
+                             "parser derives the public key itself and uses the helper")
+                           (mutant dir "m10" "(if (crypto/ct-eq raw-pub pub)" "(if (equal raw-pub pub)" "public key compared with equal")))
                   (fails (judge (sh/run-parallel 5 (jobs ivf comp dir cases nil)) 0)))
              (if (fx= fails 0)
                (progn (print "X509_P256_KEY_CT_PASSED") 0)

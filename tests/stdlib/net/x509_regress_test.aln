@@ -15,6 +15,7 @@
 (import x509_verify :as xverify)
 (import x509 :as x509)
 (import x509_rsa :as xrsa)
+(import x509_pqc :as pqc)
 
 ;; Record a failed check message onto fails when ok is false.
 (def- chk ((ok bool) (msg str) (fails (list str))) -> (list str)
@@ -910,6 +911,83 @@
       (chk (equal (v1-pem-verdict (v1-ec-pems) (h2b "2a8648ce3d040302") (h2b "2a8648ce3d040309")) no-ca)
         "v1-keys: P-256 root declaring an unknown algorithm cannot issue"))))
 
+;; Chain verdict for leaf under a v1 root named cn that holds the key spki and declares the AlgorithmIdentifier alg. The root
+;; is built by hand, with a signature that nothing checks.
+(def- v1-alg-verdict ((leaf xext/X509Cert) (cn str) (spki str) (alg str)) -> str
+  (let* ((name (dn-cn 12 cn))
+         (tbs (tlv1 48 (cat (tlv1 2 (bytes-byte 5)) alg name (tlv1 48 (cat (tlv1 23 "231114000000Z") (tlv1 23 "330518000000Z"))) name spki)))
+         (root (parse-list (tlv1 48 (cat tbs alg (tlv1 3 (cat (bytes-byte 0) (rep-byte 1 64))))))))
+    (if (null root)
+      "root parse failed"
+      (match (xverify/x509-verify-chain leaf nil root (xverify/x509-verify-opts 1750000000)) ((r/Ok _) "ok") ((r/Err e) e)))))
+
+;; Certificate number i of pems.
+(def- pem-cert ((pems str) (i i64)) -> xext/X509Cert
+  (match (x509/x509-parse-pem-bundle pems) ((r/Ok certs) (nth i certs)) ((r/Err e) (error e))))
+
+;; The SubjectPublicKeyInfo of c, n bytes long and starting with head.
+(def- spki-of ((c xext/X509Cert) (head str) (n i64)) -> str
+  (let* ((raw (xext/x509cert-raw-der c)) (i (string-find raw head 0))) (if (fx< i 0) "" (sub raw i (fx+ i n)))))
+
+;; Verdict for a v1 ML-DSA root of level that declares the algorithm of level alg-level, over a leaf it signed.
+(def- v1-mldsa-verdict ((level i64) (alg-level i64)) -> str
+  (match (pqc/mldsa-key-from-seed level (rep-byte 7 32))
+    ((r/Err e) e)
+    ((r/Ok key)
+     (let* ((ed (mk-ed-key (rep-byte 8 32)))
+            (spec (x509/x509-cert-spec 6 (list (cons "CN" "leaf.pq.example")) (list (cons "CN" "V1 PQ Root")) 1700000000 2000000000))
+            (leaf (parse-list (build-der spec (ed-pub ed) (x509/PrivMldsa key)))))
+       (match (pqc/mldsa-spki-encode level (pqc/mldsaprivkey-pk key))
+         ((r/Err e) e)
+         ((r/Ok spki) (if (null leaf) "leaf build failed" (v1-alg-verdict (car leaf) "V1 PQ Root" spki (pqc/mldsa-alg-id-der alg-level)))))))))
+
+;; Check that a root declaring each of algs, AlgorithmIdentifiers in hex, gets the verdict want.
+(def- chk-algs ((verdict (fn (str) str)) (algs (list str)) (want str) (what str) (fails (list str))) -> (list str)
+  (if (null algs)
+    fails
+    (let ((got (funcall verdict (h2b (car algs)))))
+      (chk-algs verdict (cdr algs) want what (chk (equal got want) (cat "v1-algs: " what " " (car algs) ": " got) fails)))))
+
+;; Every signature algorithm that a v1 root may declare for its own key type lets it issue, and none of them does for the
+;; other key type.
+(def- test-v1-root-algs ((fails (list str))) -> (list str)
+  (let* ((no-ca "x509: root certificate is not a CA; recreate it with basicConstraints=critical,CA:TRUE")
+         (rsa-key (spki-of (pem-cert (v1-rsa-pems) 0) (h2b "30820122300d06092a864886f70d010101") 294))
+         (ec-key (spki-of (pem-cert (v1-ec-pems) 0) (h2b "3059301306072a8648ce3d0201") 91))
+         ;; The same RSA key marked as usable for RSA-PSS only.
+         (pss-key (tlv1 48 (cat (h2b "300b06092a864886f70d01010a") (sub rsa-key 19 294))))
+         ;; Past the issuing rule, that key then refuses the PKCS#1 v1.5 signature on the leaf.
+         (pss-leaf "x509: id-RSASSA-PSS key forbids non-PSS signature algorithm")
+         (rsa-leaf (pem-cert (v1-rsa-pems) 1))
+         (ec-leaf (pem-cert (v1-ec-pems) 1))
+         (rsa-root (lambda ((alg str)) -> str (v1-alg-verdict rsa-leaf "V1 RSA Root" rsa-key alg)))
+         (pss-root (lambda ((alg str)) -> str (v1-alg-verdict rsa-leaf "V1 RSA Root" pss-key alg)))
+         (ec-root (lambda ((alg str)) -> str (v1-alg-verdict ec-leaf "V1 EC Root" ec-key alg)))
+         ;; MD2, MD4, MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA-224, SHA3-224 to SHA3-512, RIPEMD-160, the OIW names of MD5
+         ;; and SHA-1 (two), and RSA-PSS with SHA-256.
+         (rsa-algs (list "300d06092a864886f70d0101020500" "300d06092a864886f70d0101030500" "300d06092a864886f70d0101040500"
+                         "300d06092a864886f70d0101050500" "300d06092a864886f70d01010b0500" "300d06092a864886f70d01010c0500"
+                         "300d06092a864886f70d01010d0500" "300d06092a864886f70d01010e0500" "300d060960864801650304030d0500"
+                         "300d060960864801650304030e0500" "300d060960864801650304030f0500" "300d06096086480165030403100500"
+                         "300a06062b24030301020500" "300906052b0e0302030500" "300906052b0e03020f0500" "300906052b0e03021d0500"
+                         "304106092a864886f70d01010a3034a00f300d06096086480165030402010500a11c301a06092a864886f70d010108300d06096086480165030402010500a203020120"))
+         ;; ECDSA with SHA-1, SHA-224 to SHA-512 and SHA3-224 to SHA3-512.
+         (ec-algs (list "300906072a8648ce3d0401" "300a06082a8648ce3d040301" "300a06082a8648ce3d040302" "300a06082a8648ce3d040303"
+                        "300a06082a8648ce3d040304" "300b0609608648016503040309" "300b060960864801650304030a" "300b060960864801650304030b"
+                        "300b060960864801650304030c")))
+    (->> fails
+      (chk-algs rsa-root rsa-algs "ok" "RSA root")
+      (chk-algs ec-root ec-algs "ok" "P-256 root")
+      (chk-algs rsa-root (cons "300506032b6570" ec-algs) no-ca "RSA root refused with")
+      (chk-algs ec-root (cons "300506032b6570" rsa-algs) no-ca "P-256 root refused with")
+      (chk-algs rsa-root (list "30080604550803640500" "300d06092a864886f70d0101010500") no-ca "RSA root refused with")
+      (chk (equal (funcall pss-root (h2b (nth 16 rsa-algs))) pss-leaf) (cat "v1-algs: RSA-PSS key: " (funcall pss-root (h2b (nth 16 rsa-algs)))))
+      (chk (equal (funcall pss-root (h2b "300d06092a864886f70d01010b0500")) no-ca) "v1-algs: RSA-PSS key declaring PKCS#1 v1.5 cannot issue")
+      (chk (equal (v1-mldsa-verdict 44 44) "ok") (cat "v1-algs: ML-DSA-44 root: " (v1-mldsa-verdict 44 44)))
+      (chk (equal (v1-mldsa-verdict 65 65) "ok") "v1-algs: ML-DSA-65 root issues")
+      (chk (equal (v1-mldsa-verdict 87 87) "ok") "v1-algs: ML-DSA-87 root issues")
+      (chk (equal (v1-mldsa-verdict 44 65) no-ca) "v1-algs: ML-DSA-44 root declaring ML-DSA-65 cannot issue"))))
+
 ;; RSA private keys as hex numbers n, e, d, p, q, dP, dQ, qInv. This one is valid, with 256-bit primes.
 (def- rsa-good () -> (list str)
   (list "7ef6584034fd37a784c382474e0d9538cd790af2e0a4bacdffc1827deee9a5c0e5457b5152a548053ec7144387083ecc22c9fd8a8f8f36ea61c4e0c629d4efff"
@@ -1030,10 +1108,14 @@
         "rsa-each: composite q rejected by the primality test"))))
 
 ;; Verdict of the exported module functions on a key given directly: rsa-key-check's error or "ok", then the primality result.
+;; rsa-key-check-primes must pass on that same error, so any other error of it is shown.
 (def- rsa-direct ((e i64) (xs (list str))) -> str
-  (let ((k (xrsa/make-rsakeybytes (h2b (nth 0 xs)) e (h2b (nth 1 xs)) (h2b (nth 2 xs)) (h2b (nth 3 xs)) (h2b (nth 4 xs))
-             (h2b (nth 5 xs)) (h2b (nth 6 xs)))))
-    (cat (match (xrsa/rsa-key-check k) ((r/Ok _) "ok") ((r/Err m) m)) (if (r/ok-p (xrsa/rsa-key-check-primes k)) " prime" " not-prime"))))
+  (let* ((k (xrsa/make-rsakeybytes (h2b (nth 0 xs)) e (h2b (nth 1 xs)) (h2b (nth 2 xs)) (h2b (nth 3 xs)) (h2b (nth 4 xs))
+              (h2b (nth 5 xs)) (h2b (nth 6 xs))))
+         (base (match (xrsa/rsa-key-check k) ((r/Ok _) "ok") ((r/Err m) m))))
+    (cat base (match (xrsa/rsa-key-check-primes k)
+                ((r/Ok _) " prime")
+                ((r/Err m) (if (equal m base) " not-prime" (cat " but with primes: " m)))))))
 
 ;; The exported x509_rsa functions reject what the DER parser would never pass them, and never raise. Numbers are n, d, p, q,
 ;; dP, dQ, qInv of the toy key 61 * 53.
@@ -1133,6 +1215,7 @@
                  (test-pinned-root-may-issue)
                  (test-v1-root-names)
                  (test-v1-root-keys)
+                 (test-v1-root-algs)
                  (test-rsa-key-each-check)
                  (test-rsa-direct-input)
                  (test-rsa-key-load slack))))
