@@ -610,54 +610,22 @@
         ((fx> cons-in 0) (finish-out st sb1 0 cons-in 0 si pos rpos bb bc 7 0 rl1 rem-d to1))
         (t (done-out st (make-zlibstep "" 0 0 2 ""))))))
 
-  ;; Decodes length+distance fields of a backreference match without touching sb, returning
-  ;; (kind ln dist b4 c4 msg) where kind 0=ok, 1=need-in, 2=need-out, -1=err.
-  (def- decode-codes-match ((cfg ZlibCfg) (dt i32-vec) (rpos i64) (bb i64) (bc i64) (tot-out i64) (in-rem i64)
-                            (out-rem i64) (prod i64) (e0 i64) (l0 i64)) -> (values i64 i64 i64 i64 i64 str)
-    (let* ((sym (fxand (fxshr e0 4) 511)))
-      (if (fx> sym 285)
-        (values -1 0 0 0 0 "deflate: invalid literal/length code")
-        (let ((lx (fxshr e0 22)))
-          (if (fx> (fx+ l0 lx) bc)
-            (if (and (fx<= in-rem 0) (fx< rpos (zlibcfg-tot-in cfg)))
-              (values 1 0 0 0 0 "")
-              (values -1 0 0 0 0 (eof-msg (zlibcfg-large-compat cfg))))
-            (let* ((b1 (fxshr bb l0))
-                   (ln (fx+ (fxand (fxshr e0 13) 511) (fxand b1 (fx- (fxshl 1 lx) 1))))
-                   (b2 (fxshr b1 lx)) (c2 (fx- bc (fx+ l0 lx)))
-                   (de (huff-dec dt b2 9))
-                   (dl (fxand de 15)) (ds (fxand (fxshr de 4) 31))
-                   (dx (fxshr de 24)) (need-bits (fx+ dl dx)))
-              (cond
-                ((and (fx= de 0) (fx< c2 15) (fx<= in-rem 0) (fx< rpos (zlibcfg-tot-in cfg))) (values 1 0 0 0 0 ""))
-                ((fx= de 0) (values -1 0 0 0 0 "deflate: invalid distance code"))
-                ((fx> dl c2)
-                 (if (and (fx<= in-rem 0) (fx< rpos (zlibcfg-tot-in cfg))) (values 1 0 0 0 0 "") (values -1 0 0 0 0 (eof-msg (zlibcfg-large-compat cfg)))))
-                ((fx> ds 29) (values -1 0 0 0 0 "deflate: invalid distance code"))
-                ((fx> need-bits c2)
-                 (if (and (fx<= in-rem 0) (fx< rpos (zlibcfg-tot-in cfg))) (values 1 0 0 0 0 "") (values -1 0 0 0 0 (eof-msg (zlibcfg-large-compat cfg)))))
-                (t
-                 (let* ((b3 (fxshr b2 dl))
-                        (dist (fx+ (fxand (fxshr de 9) 32767) (fxand b3 (fx- (fxshl 1 dx) 1))))
-                        (b4 (fxshr b3 dx)) (c4 (fx- c2 need-bits)))
-                   (cond
-                     ((or (fx> dist tot-out) (fx> dist (zlibcfg-max-win cfg)))
-                      (values -1 0 0 0 0 "deflate: invalid distance too far back"))
-                     ((fx> ln (fx- (zlibcfg-max-out cfg) tot-out)) (values -1 0 0 0 0 "deflate: output exceeds limit"))
-                     ((and (fx<= out-rem 0) (fx= prod 0)) (values 2 0 0 0 0 ""))
-                     (t (values 0 ln dist b4 c4 ""))))))))))))
-
   ;; Main Huffman symbol decode loop (phase 6), strictly self-tail-recursive for O(1) Wasm32 stack.
+  ;; A match refills only when one of its fields crosses the buffered bits, rather than
+  ;; topping the buffer past 48 bits before every match. Bits above bc are zero, and
+  ;; replicated table entries ignore them whenever the real code fits, so the length and
+  ;; distance fields below decode exactly as long as every field stays inside c1. Refilling
+  ;; below 20 bits (the longest literal/length code plus its extra bits) at the top keeps
+  ;; those in-match refills rare without paying for a wasted decode on every refill.
   (def- step-codes ((st ZlibSt) (cfg ZlibCfg) (lt i32-vec) (dt i32-vec) (hist Hist8) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64)
                     (tot-out i64) (in-rem i64) (cons-in i64) (out-rem i64) (prod i64)
                     (sb !strbuf)) -> CtrlOut
     (if (and (fx<= out-rem 0) (fx> prod 0))
       (finish-out st sb prod cons-in 0 si pos rpos bb bc 6 0 0 0 tot-out)
       (bind ((s1 i64) (p1 i64) (r1 i64) (b1 i64) (c1 i64) (ir1 i64) (ci1 i64))
-          (if (fx>= bc 15)
+          (if (fx>= bc 20)
             (values si pos rpos bb bc in-rem cons-in)
-            (refill-step cfg
-                         si pos rpos bb bc in-rem cons-in))
+            (refill-step cfg si pos rpos bb bc in-rem cons-in))
           (let* ((e (huff-dec lt b1 10))
                  (l (fxand e 15))
                  (sym (fxand (fxshr e 4) 511)))
@@ -682,31 +650,60 @@
                                 (fx+ tot-out 1) ir1 ci1 (fx- out-rem 1) (fx+ prod 1) sb1)))))
               ((fx= sym 256)
                (block-out st sb prod s1 p1 r1 (fxshr b1 l) (fx- c1 l) tot-out ir1 ci1 out-rem))
-              ((and (fx<= c1 48) (fx> ir1 0) (fx< s1 (zlibcfg-ns cfg)))
-               (bind ((s2 i64) (p2 i64) (r2 i64) (b2 i64) (c2 i64) (ir2 i64) (ci2 i64))
-                 (refill-step cfg
-                              s1 p1 r1 b1 c1 ir1 ci1)
-                 (step-codes st cfg lt dt hist s2 p2 r2 b2 c2 tot-out ir2 ci2 out-rem prod sb)))
               (t
-               (bind ((kind i64) (ln i64) (dist i64) (b4 i64) (c4 i64) (em str))
-                 (decode-codes-match cfg dt r1 b1 c1 tot-out ir1 out-rem prod e l)
+               (let* ((lx (fxshr e 22))
+                      (c2 (fx- c1 (fx+ l lx)))
+                      (bl (fxshr b1 l))
+                      (bd (fxshr bl lx))
+                      (de (huff-dec dt bd 9))
+                      (dl (fxand de 15))
+                      (dx (fxshr de 24))
+                      (can (and (fx> ir1 0) (fx< s1 (zlibcfg-ns cfg))))
+                      (pause (and (fx<= ir1 0) (fx< r1 (zlibcfg-tot-in cfg)))))
                  (cond
-                   ((fx< kind 0) (fail-out st ci1 em))
-                   ((fx= kind 1) (finish-out st sb prod ci1 0 s1 p1 r1 b1 c1 6 0 0 0 tot-out))
-                   ((fx= kind 2)
-                    (if (fx> ci1 0)
-                      (pause-out st s1 p1 r1 b1 c1 6 ci1)
-                      (done-out st (make-zlibstep "" 0 0 2 ""))))
+                   ((fx> sym 285) (fail-out st ci1 "deflate: invalid literal/length code"))
+                   ;; One field crosses the buffered bits, in the original precedence: an
+                   ;; invalid distance symbol still beats its extra bits, and a short zero
+                   ;; distance entry is only short when more input may yet arrive.
+                   ((or (fx< c2 0)
+                        (and (fx= de 0) (fx< c2 15) (or can pause))
+                        (and (fx> de 0)
+                             (or (fx> dl c2)
+                                 (and (fx<= (fxand (fxshr de 4) 31) 29) (fx> (fx+ dl dx) c2)))))
+                    (cond
+                      (can
+                       (bind ((s2 i64) (p2 i64) (r2 i64) (b2 i64) (cc i64) (ir2 i64) (ci2 i64))
+                         (refill-step cfg s1 p1 r1 b1 c1 ir1 ci1)
+                         (step-codes st cfg lt dt hist s2 p2 r2 b2 cc tot-out ir2 ci2 out-rem prod sb)))
+                      (pause (finish-out st sb prod ci1 0 s1 p1 r1 b1 c1 6 0 0 0 tot-out))
+                      (t (fail-out st ci1 (eof-msg (zlibcfg-large-compat cfg))))))
+                   ((or (fx= de 0) (fx> (fxand (fxshr de 4) 31) 29))
+                    (fail-out st ci1 "deflate: invalid distance code"))
                    (t
-                    (let* ((copied (if (fx<= out-rem 0) 0 (imin ln out-rem)))
-                           (rl1 (fx- ln copied)) (to1 (fx+ tot-out copied))
-                           (or1 (fx- out-rem copied)) (pr1 (fx+ prod copied))
-                           ((sb1 !strbuf) (if (fx> copied 0) (copy-match-bytes hist copied dist prod sb) sb)))
+                    (let* ((ln (fx+ (fxand (fxshr e 13) 511) (fxand bl (fx- (fxshl 1 lx) 1))))
+                           (b3 (fxshr bd dl))
+                           (dist (fx+ (fxand (fxshr de 9) 32767) (fxand b3 (fx- (fxshl 1 dx) 1))))
+                           (b4 (fxshr b3 dx))
+                           (c4 (fx- c2 (fx+ dl dx))))
                       (cond
-                        ((fx= rl1 0) (step-codes st cfg lt dt hist s1 p1 r1 b4 c4 to1 ir1 ci1 or1 pr1 sb1))
-                        ((fx> pr1 0) (finish-out st sb1 pr1 ci1 0 s1 p1 r1 b4 c4 7 0 rl1 dist to1))
-                        ((fx> ci1 0) (finish-out st sb1 0 ci1 0 s1 p1 r1 b4 c4 7 0 rl1 dist to1))
-                        (t (done-out st (make-zlibstep "" 0 0 2 ""))))))))))))))
+                        ((or (fx> dist tot-out) (fx> dist (zlibcfg-max-win cfg)))
+                         (fail-out st ci1 "deflate: invalid distance too far back"))
+                        ((fx> ln (fx- (zlibcfg-max-out cfg) tot-out))
+                         (fail-out st ci1 "deflate: output exceeds limit"))
+                        ((and (fx<= out-rem 0) (fx= prod 0))
+                         (if (fx> ci1 0)
+                           (pause-out st s1 p1 r1 b1 c1 6 ci1)
+                           (done-out st (make-zlibstep "" 0 0 2 ""))))
+                        (t
+                         (let* ((copied (if (fx<= out-rem 0) 0 (imin ln out-rem)))
+                                (rl1 (fx- ln copied)) (to1 (fx+ tot-out copied))
+                                (or1 (fx- out-rem copied)) (pr1 (fx+ prod copied))
+                                ((sb1 !strbuf) (cond ((fx<= copied 0) sb) ((fx<= dist prod) (strbuf-push-backref! sb dist copied)) (t (copy-match-bytes hist copied dist prod sb)))))
+                           (cond
+                             ((fx= rl1 0) (step-codes st cfg lt dt hist s1 p1 r1 b4 c4 to1 ir1 ci1 or1 pr1 sb1))
+                             ((fx> pr1 0) (finish-out st sb1 pr1 ci1 0 s1 p1 r1 b4 c4 7 0 rl1 dist to1))
+                             ((fx> ci1 0) (finish-out st sb1 0 ci1 0 s1 p1 r1 b4 c4 7 0 rl1 dist to1))
+                             (t (done-out st (make-zlibstep "" 0 0 2 "")))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Control phases (0=block-hdr, 1=stored-hdr, 3=dyn-hdr, 4=dyn-cl, 5=dyn-sym, 8=trailer)
