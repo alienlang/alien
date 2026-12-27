@@ -334,7 +334,7 @@
   (ten/tensor-to-list (ten/ml-eval-pure x)))
 
 ;; Runs the autograd checks.
-(def- test-autograd () -> bool !io
+(def- test-autograd () -> bool (!io !try)
   (print "[2] autograd: iterative topological sort, diamonds, broadcasting, IEEE edges")
   ;; 30000 affine steps (60001 nodes): the recursive DFS overflowed the native stack here.
   (let* ((a (ten/tensor-scalar-f64 1.0001))
@@ -371,6 +371,12 @@
                        (ops/t-sum (ag/grad-tagged (lambda (y) (ops/t-mul y (ops/t-mul y y))) x "inner") nil nil))
                      (ten/tensor-scalar-f64 2.0))))
     (assert-eq "second derivative of x^3 at 2" '(12.0) (vals g2)))
+  ;; Raw view nodes can bypass forward permutation validation.
+  (let* ((sh '(1 1 1 1 1 1 1 1 1))
+         (x (ten/tensor-ones sh 'f64))
+         (bad (lambda (p) (ten/make-view-tensor 'permute p sh sh 0 '((0 1 2 3 4 5 6 7 7))))))
+    (assert-throws "duplicate axis rejected in backward" "autograd: invalid permutation"
+                   (xa-try (lambda () (ag/value-and-vjp bad x x)))))
   (print "  [PASS] autograd deep-chain, diamond, broadcast, IEEE, nested-tree, and nested-AD checks")
   t)
 
