@@ -6,6 +6,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **ML CPU decode burst and W7 daemon hardening:** Eliminate per-step daemon decode RPC overhead in
+  `lib/ml/serve_mods/{infer_engine,spec_fast}.aln`, `lib/ml/plan_mods/static_plan.aln`, and
+  `lib/ml/models_mods/hf_gpt2.aln` via donated BATCH_INLINE verify descriptors, `!strbuf`-formatted
+  `PLAN_DECODE_GREEDY`, lazy scalar GPT-2 inputs/cached causal SDPA constants, and adaptive greedy
+  CPU decode bursts on both the FP32 and quantized arms (`burst-target-ms = 10000`,
+  `burst-max-k = 32`). Growth at most doubles per measured chunk (`1 -> 2 -> 4 -> ... -> 32`) and
+  step 0 of each burst can shrink its own tail, which bounds expected RPC time without promising
+  that a spike inside an RPC already sent stays under the timeout. The bursts also get
+  pre-reservation eligibility and KV safety preflights, partial-tail/fallback non-retry, `[0, vocab)`
+  EOS filtering with unwind-safe descriptor cleanup, live RPC, slow-latency, and spike coverage in
+  `tests/ml/llm/m14_spec_fast_kv_commit_test.aln`, and invalid-separator batch-ref coverage in
+  `tests/ml/runtime_leaves/m18_w7_rt_daemon_fs_test.aln`.
 - Documented why the Web AudioWorklet code in [`ext/audio_rt/web/`](../ext/audio_rt/web/README.md) stays JavaScript
 - Self-tail loops now keep [`u64`](designs/compiler/alien-u64-design.md) parameters in raw 64-bit registers at any
   number of parameters and blocks, on every target and at `-Os`. Before, loops above 32 AIR blocks boxed high-bit values

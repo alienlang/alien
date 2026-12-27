@@ -147,7 +147,7 @@
       ((and (numberp next-token-id) (not (f64p next-token-id)))
        (if (not (fx= batch-size 1))
          (error "hf_gpt2: scalar next-token-id requires batch-size 1")
-         (ten/tensor-from-i64-list (list 1 1) (list next-token-id))))
+         (ten/tensor-full '(1 1) 'i64 next-token-id)))
       ((pairp next-token-id)
        (if (not (fx= (length next-token-id) batch-size))
          (error "hf_gpt2: next-token-id list length must match batch-size")
@@ -401,10 +401,11 @@
 
   ;; Full-sequence GPT-2 forward pass and cross-entropy loss
 
-  ;; Runs one GPT-2 Transformer block on x (B, T, D), returning (next-x (k-cache . v-cache) . gelu-cache). gelu-cache comes from the previous layer (nil first) so stacked layers share the GELU constants.
+  ;; Runs one GPT-2 Transformer block on x (B, T, D), returning (next-x (k-cache . v-cache) . caches).
+  ;; caches is (sdpa-cache . gelu-cache) from the previous layer (nil first) so stacked layers share constants.
   (def- gpt2-block-prefill ((params (map str ten/Tensor)) (li i64) (x ten/Tensor)
                             (d i64) (nh i64) (dh i64) (eps f64) (conv1d bool)
-                            (qkv-sh (list i64)) (out-sh (list i64)) (gelu-cache any))
+                            (qkv-sh (list i64)) (out-sh (list i64)) (caches any))
     -> (pair ten/Tensor (pair (pair ten/Tensor ten/Tensor) any))
     (let* ((ks (layer-keys li))
            (ln1-w (param-get params (car ks))) (ks (cdr ks))
@@ -427,13 +428,14 @@
            (qh (ten/t-transpose (ten/t-reshape q qkv-sh) 1 2))
            (kh (ten/t-contiguous (ten/t-transpose (ten/t-reshape k qkv-sh) 1 2)))
            (vh (ten/t-contiguous (ten/t-transpose (ten/t-reshape v qkv-sh) 1 2)))
-           (attn (ops/t-causal-sdpa qh kh vh))
-           (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) out-sh))
+           (ar (ops/t-causal-sdpa-cached qh kh vh (if (pairp caches) (car caches) nil)))
+           (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose (car ar) 1 2)) out-sh))
            (x1 (proj-res-fwd x merged c-proj-w c-proj-b conv1d))
            (h2 (ops/t-layer-norm x1 ln2-w ln2-b eps))
-           (gr (ops/t-gelu-tanh-cached (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d) gelu-cache))
+           (gr (ops/t-gelu-tanh-cached (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)
+                                       (if (pairp caches) (cdr caches) nil)))
            (x2 (proj-res-fwd x1 (car gr) mlp-proj-w mlp-proj-b conv1d)))
-      (cons x2 (cons (cons kh vh) (cdr gr)))))
+      (cons x2 (cons (cons kh vh) (cons (cdr ar) (cdr gr))))))
 
   ;; Sequentially applies all GPT-2 blocks for full/prefill sequence, collecting per-layer KV caches.
   (def- gpt2-blocks-prefill-loop ((params (map str ten/Tensor)) (li i64) (n-layer i64) (x ten/Tensor)
