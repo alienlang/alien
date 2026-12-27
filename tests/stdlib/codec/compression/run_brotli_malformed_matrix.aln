@@ -10,6 +10,13 @@
 ;;; come back as an ordinary rejection, since a timeout or a signal would
 ;;; mean the oracle never actually judged the input.
 ;;;
+;;; Two allocation bounds guard speed without a stopwatch. A decode at its
+;;; exact output cap, or of a block one byte larger than the cap, may not
+;;; allocate more than the same decode with room to spare, since leaving
+;;; the fast command loop costs a fresh cursor per step. A flood of
+;;; one-symbol trees may not make the decoder reserve space for tables that
+;;; never arrive.
+;;;
 ;;; Usage: run_brotli_malformed_matrix.aln ALIEN SCRATCH
 (import sh :as sh)
 (import str :as s)
@@ -102,8 +109,42 @@
 (def- oracle ((bin str) (brotli str)) -> bool (!fs-ro !exec)
   (let* ((text (check (list bin "--call" "oracle-streams-hex" "--raw") nil))
          (tally (oracle-rows brotli (s/split-lines text) 0)))
-    (if (fx= tally 45038) t
-      (error (cat "brotli oracle tally " (str tally) ", expected 45 valid and 38 hostile")))))
+    (if (fx= tally 118038) t
+      (error (cat "brotli oracle tally " (str tally) ", expected 118 valid and 38 hostile")))))
+
+;; The ALLOC_BYTES field of a --gc-stats report.
+(def- alloc-field ((fields (list str))) -> i64
+  (cond
+    ((null fields) (error "brotli matrix: no ALLOC_BYTES in --gc-stats output"))
+    ((s/starts-with (car fields) "ALLOC_BYTES=")
+     (or (s/parse-uint (sub (car fields) 12 (len (car fields)))) (error "brotli matrix: bad ALLOC_BYTES")))
+    (t (alloc-field (cdr fields)))))
+
+;; Total bytes one probe run allocates, after checking that it returned want.
+(def- probe-bytes ((bin str) (probe str) (arg str) (want str)) -> i64 (!fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil (list bin "--gc-stats" "--call" probe "--args" (cat "(" arg ")")) "")))
+    (if (and (fx= (at r 0) 0) (tk/has-output-line (at r 1) want))
+      (alloc-field (s/split-ws (at r 2)))
+      (error (cat "brotli matrix probe failed: " probe " " arg "\n" (at r 1) (at r 2))))))
+
+;; Hold one measured byte count to its bound.
+(def- bounded ((label str) (got i64) (limit i64)) -> bool
+  (if (fx<= got limit) t
+    (error (cat "brotli matrix: " label " allocated " (str got) " bytes, limit " (str limit)))))
+
+;; Check both allocation bounds. The dense stream runs 13,000 commands, so
+;; even one cursor each would add over two megabytes. The flood declares 254
+;; trees in each of its 40 blocks, and one decode is the difference between
+;; two rounds and one.
+(def- allocation ((bin str)) -> bool (!fs-ro !exec)
+  (let* ((roomy (probe-bytes bin "cap-probe" "65536" "65024"))
+         (exact (probe-bytes bin "cap-probe" "0" "65024"))
+         (over (probe-bytes bin "cap-probe" "-17" "-1"))
+         (one (probe-bytes bin "tree-probe" "1" "96"))
+         (two (probe-bytes bin "tree-probe" "2" "192")))
+    (and (bounded "decode at the exact cap" exact (fx+ roomy 65536))
+         (bounded "decode of a block one byte over the cap" over (fx+ roomy 65536))
+         (bounded "one-symbol tree flood per block" (fx/ (fx- two one) 40) 200000))))
 
 ;; Run every profile in one scratch directory. Missing optional tools drop
 ;; only their own leg, and the CLI entry point has already said so.
@@ -111,7 +152,8 @@
   (let* ((_o1 (native alien dir "-O1"))
          (o2 (native alien dir "-O2"))
          (_os (native alien dir "-Os")))
-    (and (or (null node) (wasm alien dir node))
+    (and (allocation o2)
+         (or (null node) (wasm alien dir node))
          (or (null brotli) (oracle o2 brotli)))))
 
 ;; CLI entry point. A missing Node or reference decoder prints [SKIP] and
