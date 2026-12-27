@@ -23,6 +23,7 @@
 ;;;   8. 128-round deterministic fuzz over CQEs, Identify buffers, PRP plans and power-cut reorder masks.
 
 (import os_test_helpers :only (bytes-to-hex ck lcg section sum-sections))
+(import hal_ring_window_cases :as rwc)
 (import str :as s)
 (import sh :as sh)
 (import result :as res)
@@ -3686,9 +3687,8 @@
 
 ;; Run both NVMe/FsBackend/NIC and xHCI/HID/inputd/Sensor driver suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((r1 (run-nvme-nic-tests))
-         (r2 (run-usb-sensor-tests))
-         (tot (fx+ (at r1 0) (at r2 0)))
-         (fails (fx+ (at r1 1) (at r2 1))))
+  (let* ((r (sum-sections (append (list (run-nvme-nic-tests) (run-usb-sensor-tests)) (rwc/hal-window-sections))))
+         (tot (at r 0))
+         (fails (at r 1)))
     (print (cat (if (fx= fails 0) "[PASS]" "[FAIL]") " alienhal_drivers: " (str tot) " checks, " (str fails) " failed"))
     (if (fx= fails 0) 0 1)))

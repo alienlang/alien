@@ -327,62 +327,44 @@
       (res/Ok (make-xhciprodring base-iova size 0 0 0 1 nil 0 (vec-make size (make-xhcitrb 0 0 0 0))))
       (res/Err "ERR_ARG")))
 
-  ;; True iff producer ring r satisfies structural invariants (bounds, entries length, pointers, cycle bit).
-  (def- prod-ring-ok-p ((r XhciProdRing)) -> bool
+  ;; Free usable TRB slots of r, or -1 unless r is well-formed (bounds, entries length, pointers, cycle bit). An
+  ;; untraversed Link TRB (link-live) also bounds them by the slots left before the Link TRB slot.
+  (def- prod-free ((r XhciProdRing)) -> i64
     (let* ((sz (xhciprodring-size r)) (usable (fx- sz 1))
            (enq (xhciprodring-enq r)) (deq (xhciprodring-deq r))
            (used (xhciprodring-used r)) (pcs (xhciprodring-pcs r))
            (pw (xhciprodring-pre-wrap r)))
-      (and (fx>= (xhciprodring-base-iova r) 0) (fx>= sz 4) (fx<= sz 256)
-           (fx= (len (xhciprodring-entries r)) sz)
-           (fx>= enq 0) (fx< enq usable) (fx>= deq 0) (fx< deq usable)
-           (fx>= used 0) (fx<= used usable) (or (fx= pcs 0) (fx= pcs 1))
-           (fx>= pw 0) (fx<= pw used))))
+      (if (and (fx>= (xhciprodring-base-iova r) 0) (fx>= sz 4) (fx<= sz 256)
+               (fx= (len (xhciprodring-entries r)) sz)
+               (fx>= enq 0) (fx< enq usable) (fx>= deq 0) (fx< deq usable)
+               (fx>= used 0) (fx<= used usable) (or (fx= pcs 0) (fx= pcs 1))
+               (fx>= pw 0) (fx<= pw used))
+        (if (and (xhciprodring-link-live r) (fx< (fx- usable (fx+ enq 1)) (fx- usable used)))
+          (fx- usable (fx+ enq 1)) (fx- usable used))
+        -1)))
 
   ;; Return free usable TRB slots on producer ring r, reserving the Link TRB slot and refusing to wrap
   ;; over an untraversed Link TRB (link-live == t) until the controller advances past it (0 if malformed).
   (def xhci-prod-ring-free-slots ((r XhciProdRing)) -> i64
-    (if (not (prod-ring-ok-p r)) 0
-      (let* ((usable (fx- (xhciprodring-size r) 1))
-             (cap (if (fx>= (xhciprodring-used r) usable) 0 (fx- usable (xhciprodring-used r)))))
-        (if (xhciprodring-link-live r)
-          (let ((before-link (fx- (fx- usable 1) (xhciprodring-enq r))))
-            (cond
-              ((fx<= before-link 0) 0)
-              ((fx< before-link cap) before-link)
-              (t cap)))
-          cap))))
+    (let ((n (prod-free r))) (if (fx< n 0) 0 n)))
 
   ;; Advance producer ring dequeue pointer after controller retires n TRBs; clears link-live only once
   ;; at least one post-wrap TRB has been retired (proving the controller traversed the Link TRB).
   (def xhci-prod-ring-consume ((r XhciProdRing) (n i64)) -> (res/Result XhciProdRing str)
-    (if (not (prod-ring-ok-p r)) (res/Err "ERR_ARG")
-      (let ((usable (fx- (xhciprodring-size r) 1)))
-        (if (or (fx< n 0) (fx> n (xhciprodring-used r)))
-          (res/Err "ERR_ARG")
-          (let* ((pw (xhciprodring-pre-wrap r))
-                 (crossed (and (xhciprodring-link-live r) (fx> n pw)))
-                 (new-pw
-                   (cond
-                     (crossed 0)
-                     ((fx>= n pw) 0)
-                     (t (fx- pw n))))
-                 (new-ll (if crossed nil (xhciprodring-link-live r))))
-            (res/Ok (make-xhciprodring (xhciprodring-base-iova r) (xhciprodring-size r)
-                                       (xhciprodring-enq r) (fxmod (fx+ (xhciprodring-deq r) n) usable)
-                                       (fx- (xhciprodring-used r) n) (xhciprodring-pcs r)
-                                       new-ll new-pw (xhciprodring-entries r))))))))
+    (if (or (fx< n 0) (fx> n (xhciprodring-used r)) (fx< (prod-free r) 0)) (res/Err "ERR_ARG")
+      (let* ((usable (fx- (xhciprodring-size r) 1)) (deq (fx+ (xhciprodring-deq r) n)) (pw (xhciprodring-pre-wrap r)))
+        (res/Ok (make-xhciprodring (xhciprodring-base-iova r) (xhciprodring-size r)
+                                   (xhciprodring-enq r) (if (fx>= deq usable) (fx- deq usable) deq)
+                                   (fx- (xhciprodring-used r) n) (xhciprodring-pcs r)
+                                   (and (xhciprodring-link-live r) (fx<= n pw)) (if (fx>= n pw) 0 (fx- pw n))
+                                   (xhciprodring-entries r))))))
 
   ;; Explicitly record that the controller's dequeue pointer has traversed the pending Link TRB
   ;; (only valid once all pre-wrap TRBs have been retired on a well-formed producer ring).
   (def xhci-prod-ring-link-traversed ((r XhciProdRing)) -> (res/Result XhciProdRing str)
-    (if (and (prod-ring-ok-p r) (xhciprodring-link-live r) (fx= (xhciprodring-pre-wrap r) 0))
+    (if (and (xhciprodring-link-live r) (fx= (xhciprodring-pre-wrap r) 0) (fx>= (prod-free r) 0))
       (res/Ok (xhciprodring-with-link-live r nil))
       (res/Err "ERR_STATE")))
-
-  ;; Update element idx of a TRB vector, returning a new vector.
-  (def- vec-set-trb ((v (vec XhciTrb)) (idx i64) (val XhciTrb)) -> (vec XhciTrb)
-    (put v idx val))
 
   ;; Construct a Link TRB pointing to base-iova with cycle cyc, TC=1 (bit 1), and optional Chain CH=1 (bit 4).
   (def- make-link-trb ((base-iova i64) (cyc i64) (chain bool)) -> XhciTrb
@@ -392,81 +374,69 @@
   ;; Enqueue one TRB onto producer ring r: checks free capacity (and Link retirement), stages inverted cycle,
   ;; writes Link TRB (TC=1, CH=0) on wrap, fences, then publishes live cycle bit last before doorbell fence.
   (def xhci-prod-enqueue-trb ((r XhciProdRing) (trb XhciTrb)) -> XhciTdEnqRes
-    (if (fx< (xhci-prod-ring-free-slots r) 1)
+    (if (fx< (prod-free r) 1)
       (make-xhcitdenqres r nil "ERR_FULL" nil)
-      (let* ((sz (xhciprodring-size r)) (link-idx (fx- sz 1))
+      (let* ((sz (xhciprodring-size r)) (link-idx (fx- sz 1)) (base (xhciprodring-base-iova r))
              (enq (xhciprodring-enq r)) (pcs (xhciprodring-pcs r)) (inv (fx- 1 pcs))
-             (next (fx+ enq 1)) (wraps (fx= next link-idx))
-             (used1 (fx+ (xhciprodring-used r) 1))
-             (e1 (vec-set-trb (xhciprodring-entries r) enq (xhci-trb-with-cycle trb pcs)))
-             (e2 (if wraps (vec-set-trb e1 link-idx (make-link-trb (xhciprodring-base-iova r) pcs nil)) e1))
-             (ll1 (if wraps t (xhciprodring-link-live r)))
-             (pw1 (if wraps used1 (xhciprodring-pre-wrap r)))
-             (r2 (make-xhciprodring (xhciprodring-base-iova r) sz (if wraps 0 next) (xhciprodring-deq r)
-                                    used1 (if wraps inv pcs) ll1 pw1 e2))
-             (ops (if wraps
-                    (list (make-xhciwriteop 1 enq inv) (make-xhciwriteop 1 link-idx pcs)
-                          (make-xhciwriteop 2 enq pcs) (make-xhciwriteop 3 enq pcs)
-                          (make-xhciwriteop 2 enq pcs))
-                    (list (make-xhciwriteop 1 enq inv) (make-xhciwriteop 2 enq pcs)
-                          (make-xhciwriteop 3 enq pcs) (make-xhciwriteop 2 enq pcs)))))
-        (make-xhcitdenqres r2 t "" ops))))
+             (wraps (fx= (fx+ enq 1) link-idx)) (used1 (fx+ (xhciprodring-used r) 1))
+             (e1 (put (xhciprodring-entries r) enq (xhci-trb-with-cycle trb pcs))) (fence (make-xhciwriteop 2 enq pcs))
+             (pub (list fence (make-xhciwriteop 3 enq pcs) fence)))
+        (make-xhcitdenqres
+          (make-xhciprodring base sz (if wraps 0 (fx+ enq 1)) (xhciprodring-deq r) used1 (if wraps inv pcs)
+                             (or wraps (xhciprodring-link-live r)) (if wraps used1 (xhciprodring-pre-wrap r))
+                             (if wraps (put e1 link-idx (make-link-trb base pcs nil)) e1))
+          t "" (cons (make-xhciwriteop 1 enq inv) (if wraps (cons (make-xhciwriteop 1 link-idx pcs) pub) pub))))))
 
-  ;; Helper: write trailing TRBs (indices 1..N-1) of a multi-TRB TD with live cycle; sets CH=1 on any
-  ;; Link TRB crossed inside the TD (and CH=0 if wrapping immediately after the final TRB of the TD).
-  ;; Accumulates trace ops in reverse (O(1) per TRB) and reverses once at termination.
-  (def- enq-tail-trbs ((r XhciProdRing) (trbs (list XhciTrb)) (rev-acc (list XhciWriteOp))) -> XhciTdEnqRes
-    (if (null trbs)
-      (make-xhcitdenqres r t "" (reverse rev-acc))
-      (let* ((sz (xhciprodring-size r)) (link-idx (fx- sz 1))
-             (enq (xhciprodring-enq r)) (pcs (xhciprodring-pcs r))
-             (more-after (not (null (cdr trbs))))
-             (used1 (fx+ (xhciprodring-used r) 1))
-             (e1 (vec-set-trb (xhciprodring-entries r) enq (xhci-trb-with-cycle (car trbs) pcs)))
-             (next (fx+ enq 1)))
-        (if (fx= next link-idx)
-          (let* ((lnk (make-link-trb (xhciprodring-base-iova r) pcs more-after))
-                 (e2 (vec-set-trb e1 link-idx lnk))
-                 (r2 (make-xhciprodring (xhciprodring-base-iova r) sz 0 (xhciprodring-deq r)
-                                        used1 (fx- 1 pcs) t used1 e2)))
-            (enq-tail-trbs r2 (cdr trbs)
-                           (cons (make-xhciwriteop 1 link-idx pcs) (cons (make-xhciwriteop 1 enq pcs) rev-acc))))
-          (let ((r2 (make-xhciprodring (xhciprodring-base-iova r) sz next (xhciprodring-deq r)
-                                       used1 pcs (xhciprodring-link-live r) (xhciprodring-pre-wrap r) e1)))
-            (enq-tail-trbs r2 (cdr trbs) (cons (make-xhciwriteop 1 enq pcs) rev-acc)))))))
+  ;; Copy slots i..0 of src into the fresh vector dst in place.
+  (def- copy-slots ((dst (!vec XhciTrb)) (src (vec XhciTrb)) (i i64)) -> (!vec XhciTrb)
+    (if (fx< i 0) dst (copy-slots (put dst i (at src i)) src (fx- i 1))))
+
+  ;; Store a short TD from slot enq up with live cycle pcs, copying the entries once per put: a TRB in the last usable
+  ;; slot is followed by the Link TRB (CH=1 iff the TD continues past it), and the rest go on at slot 0 with pcs toggled.
+  (def- fill-trbs ((e (vec XhciTrb)) (trbs (list XhciTrb)) (enq i64) (link-idx i64) (pcs i64) (base-iova i64)) -> (vec XhciTrb)
+    (if (null trbs) e
+      (let* ((rest (cdr trbs)) ((e1 (vec XhciTrb)) (put e enq (xhci-trb-with-cycle (car trbs) pcs))))
+        (if (fx= (fx+ enq 1) link-idx)
+          (fill-trbs (put e1 link-idx (make-link-trb base-iova pcs (not (null rest)))) rest 0 link-idx (fx- 1 pcs) base-iova)
+          (fill-trbs e1 rest (fx+ enq 1) link-idx pcs base-iova)))))
+
+  ;; Store a long TD like fill-trbs, but in place in the fresh entries copy e.
+  (def- fill-trbs-in ((e (!vec XhciTrb)) (trbs (list XhciTrb)) (enq i64) (link-idx i64) (pcs i64) (base-iova i64)) -> (vec XhciTrb)
+    (if (null trbs) e
+      (let* ((rest (cdr trbs)) ((e1 (!vec XhciTrb)) (put e enq (xhci-trb-with-cycle (car trbs) pcs))))
+        (if (fx= (fx+ enq 1) link-idx)
+          (fill-trbs-in (put e1 link-idx (make-link-trb base-iova pcs (not (null rest)))) rest 0 link-idx (fx- 1 pcs) base-iova)
+          (fill-trbs-in e1 rest (fx+ enq 1) link-idx pcs base-iova)))))
+
+  ;; Prepend the write-trb ops of TD slots i..0 (counted from enq0) to tail: slots past link-idx continue at 0 with the
+  ;; toggled cycle, TRB 0 is staged with the inverted cycle, and the Link TRB write follows the TRB in the last usable slot.
+  (def- trace-trbs ((i i64) (enq0 i64) (link-idx i64) (pcs i64) (tail (list XhciWriteOp))) -> (list XhciWriteOp)
+    (if (fx< i 0) tail
+      (let* ((slot (fx+ enq0 i)) (past (fx>= slot link-idx)))
+        (trace-trbs (fx- i 1) enq0 link-idx pcs
+          (cons (make-xhciwriteop 1 (if past (fx- slot link-idx) slot) (if (or past (fx= i 0)) (fx- 1 pcs) pcs))
+                (if (fx= (fx+ slot 1) link-idx) (cons (make-xhciwriteop 1 link-idx pcs) tail) tail))))))
 
   ;; Enqueue a multi-TRB TD (e.g. Setup, Data, Status) honoring Section 7.3 ring ownership ordering:
   ;; checks free capacity (ERR_FULL), stages TRB 0 with inverted cycle, writes any intra-TD Link TRB
   ;; with CH=1 and TC=1, writes TRBs 1..N-1, fences, and publishes TRB 0's cycle bit LAST.
+  ;; Entries are stored in place once (N - 3) * 16 exceeds the ring size, where one slot-by-slot copy beats N block copies.
   (def xhci-prod-enqueue-td ((r XhciProdRing) (trbs (list XhciTrb))) -> XhciTdEnqRes
-    (let ((cnt (length trbs)))
-      (cond ((or (not (prod-ring-ok-p r)) (fx<= cnt 0)) (make-xhcitdenqres r nil "ERR_ARG" nil))
-            ((fx> cnt (xhci-prod-ring-free-slots r)) (make-xhcitdenqres r nil "ERR_FULL" nil))
+    (let* ((cnt (length trbs)) (free (if (fx> cnt 0) (prod-free r) -1)))
+      (cond ((fx< free 0) (make-xhcitdenqres r nil "ERR_ARG" nil))
+            ((fx> cnt free) (make-xhcitdenqres r nil "ERR_FULL" nil))
             ((fx= cnt 1) (xhci-prod-enqueue-trb r (car trbs)))
-            (t (let* ((idx0 (xhciprodring-enq r)) (pcs0 (xhciprodring-pcs r)) (inv (fx- 1 pcs0))
-                      (sz (xhciprodring-size r)) (link-idx (fx- sz 1))
-                      (e0 (vec-set-trb (xhciprodring-entries r) idx0 (xhci-trb-with-cycle (car trbs) inv)))
-                      (next0 (fx+ idx0 1)) (wrap0 (fx= next0 link-idx))
-                      (used1 (fx+ (xhciprodring-used r) 1))
-                      (e0b (if wrap0 (vec-set-trb e0 link-idx (make-link-trb (xhciprodring-base-iova r) pcs0 t)) e0))
-                      (r-after0 (make-xhciprodring (xhciprodring-base-iova r) sz (if wrap0 0 next0)
-                                                   (xhciprodring-deq r) used1 (if wrap0 inv pcs0)
-                                                   (if wrap0 t (xhciprodring-link-live r))
-                                                   (if wrap0 used1 (xhciprodring-pre-wrap r)) e0b))
-                      (tr0 (if wrap0 (list (make-xhciwriteop 1 link-idx pcs0) (make-xhciwriteop 1 idx0 inv))
-                             (list (make-xhciwriteop 1 idx0 inv))))
-                      (tail-res (enq-tail-trbs r-after0 (cdr trbs) tr0))
-                      (r-mid (xhcitdenqres-ring tail-res))
-                      (e-pub (vec-set-trb (xhciprodring-entries r-mid) idx0 (xhci-trb-with-cycle (car trbs) pcs0)))
-                      (r-fin (make-xhciprodring (xhciprodring-base-iova r-mid) sz (xhciprodring-enq r-mid)
-                                                (xhciprodring-deq r-mid) (xhciprodring-used r-mid)
-                                                (xhciprodring-pcs r-mid) (xhciprodring-link-live r-mid)
-                                                (xhciprodring-pre-wrap r-mid) e-pub))
-                      (tr-fin (append (xhcitdenqres-trace tail-res)
-                                      (list (make-xhciwriteop 2 idx0 pcs0)
-                                            (make-xhciwriteop 3 idx0 pcs0)
-                                            (make-xhciwriteop 2 idx0 pcs0)))))
-                 (make-xhcitdenqres r-fin t "" tr-fin))))))
+            (t (let* ((sz (xhciprodring-size r)) (link-idx (fx- sz 1)) (enq (xhciprodring-enq r)) (pcs (xhciprodring-pcs r))
+                      (used (xhciprodring-used r)) (end (fx+ enq cnt)) (wraps (fx>= end link-idx)) (base (xhciprodring-base-iova r))
+                      (es (xhciprodring-entries r)) (fence (make-xhciwriteop 2 enq pcs)))
+                 (make-xhcitdenqres
+                   (make-xhciprodring base sz (if wraps (fx- end link-idx) end) (xhciprodring-deq r) (fx+ used cnt)
+                                      (if wraps (fx- 1 pcs) pcs) (or wraps (xhciprodring-link-live r))
+                                      (if wraps (fx+ used (fx- link-idx enq)) (xhciprodring-pre-wrap r))
+                                      (if (fx> (fx* (fx- cnt 3) 16) sz)
+                                        (fill-trbs-in (copy-slots (vec-make sz (car trbs)) es link-idx) trbs enq link-idx pcs base)
+                                        (fill-trbs es trbs enq link-idx pcs base)))
+                   t "" (trace-trbs (fx- cnt 1) enq link-idx pcs (list fence (make-xhciwriteop 3 enq pcs) fence))))))))
 
   ;; One- or two-segment xHCI Event Ring (Section 7.5): ccs toggles on wrap back to seg 0.
   (struct XhciEventRing
@@ -497,8 +467,8 @@
            (s1-ok (or (and (fx= s1 0) (fx= b1 0) (fx= (len (xhcieventring-seg1-trbs er)) 0))
                       (and (fx>= b1 0) (fx>= s1 16) (fx<= s1 4096) (fx= s1 (len (xhcieventring-seg1-trbs er)))))))
       (cond ((not (and (or (fx= ccs 0) (fx= ccs 1)) s0-ok s1-ok)) -1)
-            ((and (fx= si 0) (fx>= di 0) (fx< di s0)) (fxor (fx+ b0 (fx* di 16)) (XHCI-ERDP-EHB)))
-            ((and (fx= si 1) (fx> s1 0) (fx>= di 0) (fx< di s1)) (fxor (fx+ b1 (fx* di 16)) (XHCI-ERDP-EHB)))
+            ((and (fx>= di 0) (or (and (fx= si 0) (fx< di s0)) (and (fx= si 1) (fx< di s1))))
+             (fxor (fx+ (if (fx= si 0) b0 b1) (fx* di 16)) (XHCI-ERDP-EHB)))
             (t -1))))
 
   ;; Poll one TRB from a 1- or 2-segment event ring: accepts only when cycle == ccs; advances seg 0 -> seg 1
@@ -512,23 +482,16 @@
                (cur-sz (if (fx= si 0) (xhcieventring-seg0-size er) (xhcieventring-seg1-size er))))
           (if (not (fx= (xhci-trb-cycle cur-trb) ccs))
             (make-xhcievpollres er nil cur-trb erdp0 "")
-            (let* ((next-di (fx+ di 1))
-                   (er1 (cond ((fx< next-di cur-sz)
-                               (make-xhcieventring (xhcieventring-seg0-base er) (xhcieventring-seg0-size er)
-                                                   (xhcieventring-seg1-base er) (xhcieventring-seg1-size er)
-                                                   si next-di ccs (xhcieventring-seg0-trbs er)
-                                                   (xhcieventring-seg1-trbs er)))
-                              ((and (fx= si 0) (fx> (xhcieventring-seg1-size er) 0))
-                               (make-xhcieventring (xhcieventring-seg0-base er) (xhcieventring-seg0-size er)
-                                                   (xhcieventring-seg1-base er) (xhcieventring-seg1-size er)
-                                                   1 0 ccs (xhcieventring-seg0-trbs er)
-                                                   (xhcieventring-seg1-trbs er)))
-                              (t
-                               (make-xhcieventring (xhcieventring-seg0-base er) (xhcieventring-seg0-size er)
-                                                   (xhcieventring-seg1-base er) (xhcieventring-seg1-size er)
-                                                   0 0 (fx- 1 ccs) (xhcieventring-seg0-trbs er)
-                                                   (xhcieventring-seg1-trbs er))))))
-              (make-xhcievpollres er1 t cur-trb (xhci-evring-erdp er1) "")))))))
+            ;; erdp0 >= 0 proved every segment well-formed, so the next pointer needs no second validation.
+            (let* ((more (fx< (fx+ di 1) cur-sz)) (to-s1 (and (not more) (fx= si 0) (fx> (xhcieventring-seg1-size er) 0)))
+                   (nsi (cond (more si) (to-s1 1) (t 0))) (ndi (if more (fx+ di 1) 0))
+                   (er1 (make-xhcieventring (xhcieventring-seg0-base er) (xhcieventring-seg0-size er)
+                                            (xhcieventring-seg1-base er) (xhcieventring-seg1-size er)
+                                            nsi ndi (if (or more to-s1) ccs (fx- 1 ccs)) (xhcieventring-seg0-trbs er)
+                                            (xhcieventring-seg1-trbs er))))
+              (make-xhcievpollres er1 t cur-trb
+                (fxor (fx+ (if (fx= nsi 0) (xhcieventring-seg0-base er) (xhcieventring-seg1-base er)) (fx* ndi 16)) (XHCI-ERDP-EHB))
+                "")))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Controller bring-up transducer (Section 7.5)
@@ -564,26 +527,27 @@
   (def- ranges-disjoint-p ((a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> bool
     (or (fx<= a1 b0) (fx<= b1 a0)))
 
-  ;; Helper: validate rem scratchpad pages are 4 KiB-aligned, inside [iova-lo, iova-hi] (overflow-free), and unique.
-  (def- sp-pages-loop ((rem i64) (pages (list i64)) (iova-lo i64) (iova-hi i64) (seen (map i64 bool))) -> bool
-    (cond ((fx<= rem 0) (dma-window-ok-p iova-lo iova-hi))
+  ;; Validate rem scratchpad pages: 4 KiB-aligned, starting in [iova-lo, last], and unique. Pages above every earlier
+  ;; one (max) are unique by order alone; the first page that is not hands all cnt pages of all to sp-pages-loop.
+  (def- sp-pages-asc ((rem i64) (pages (list i64)) (iova-lo i64) (last i64) (max i64) (cnt i64) (all (list i64))) -> bool
+    (cond ((fx<= rem 0) t)
           ((null pages) nil)
           (t (let ((pg (car pages)))
-               (if (and (fx= (fxand pg 4095) 0) (dma-span-ok-p pg 4096 iova-lo iova-hi)
-                        (not (get-or seen pg nil)))
-                 (sp-pages-loop (fx- rem 1) (cdr pages) iova-lo iova-hi (put seen pg t))
-                 nil)))))
+               (cond ((or (not (fx= (fxand pg 4095) 0)) (fx< pg iova-lo) (fx> pg last) (fx= pg max)) nil)
+                     ((fx> pg max) (sp-pages-asc (fx- rem 1) (cdr pages) iova-lo last pg cnt all))
+                     (t (sp-pages-loop cnt all iova-lo last (map))))))))
+
+  ;; Validate rem pages in any order like sp-pages-asc, with the earlier ones in seen.
+  (def- sp-pages-loop ((rem i64) (pages (list i64)) (iova-lo i64) (last i64) (seen (!map i64 bool))) -> bool
+    (cond ((fx<= rem 0) t)
+          ((null pages) nil)
+          (t (let ((pg (car pages)))
+               (if (or (not (fx= (fxand pg 4095) 0)) (fx< pg iova-lo) (fx> pg last) (has seen pg)) nil
+                 (sp-pages-loop (fx- rem 1) (cdr pages) iova-lo last (put seen pg t)))))))
 
   ;; Validate that at least count unique 4 KiB-aligned scratchpad pages lie inside [iova-lo, iova-hi].
   (def xhci-scratchpad-pages-ok-p ((count i64) (pages (list i64)) (iova-lo i64) (iova-hi i64)) -> bool
-    (sp-pages-loop count pages iova-lo iova-hi (map)))
-
-  ;; Helper: verify none of the first rem scratchpad pages overlap [r0, r1).
-  (def- sp-pages-disjoint-p ((rem i64) (pages (list i64)) (r0 i64) (r1 i64)) -> bool
-    (cond ((or (fx<= rem 0) (null pages)) t)
-          (t (let ((pg (car pages)))
-               (and (ranges-disjoint-p pg (fx+ pg 4096) r0 r1)
-                    (sp-pages-disjoint-p (fx- rem 1) (cdr pages) r0 r1))))))
+    (and (dma-window-ok-p iova-lo iova-hi) (sp-pages-asc count pages iova-lo (fx- iova-hi 4096) -1 count pages)))
 
   ;; Decode context size in bytes from HCCPARAMS1.CSZ (bit 2: 0 -> 32 B, 1 -> 64 B).
   (def xhci-context-size ((hccparams1 i64)) -> i64
@@ -602,11 +566,13 @@
                        (push-u32-le (push-u32-le sb (fxand (car xs) 4294967295))
                                     (fxand (fxshr (car xs) 32) 4294967295)))))
 
-  ;; Decode packed 8-byte LE page IOVAs from DrvState.bytes starting at byte offset off.
-  (def- decode-u64-list ((bs str) (off i64) (acc (list i64))) -> (list i64)
-    (if (fx> (fx+ off 8) (len bs)) (reverse acc)
-      (let ((lo (bytes-u32-at bs off)) (hi (bytes-u32-at bs (fx+ off 4))))
-        (decode-u64-list bs (fx+ off 8) (cons (fxor lo (fxshl hi 32)) acc)))))
+  ;; Decode the first n packed 8-byte LE page IOVAs of DrvState.bytes onto acc, from the last one back. An entry past
+  ;; 2^52 - 1 becomes -1, which no page check accepts: shifting its high word would drop bits emit-sp-entries writes.
+  (def- decode-u64-list ((bs str) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc
+      (let* ((off (fx* (fx- n 1) 8)) (hi (bytes-u32-at bs (fx+ off 4))))
+        (decode-u64-list bs (fx- n 1)
+                         (cons (if (fx> hi 1048575) -1 (fxor (bytes-u32-at bs off) (fxshl hi 32))) acc)))))
 
   ;; True iff every [base, end) span in xs is disjoint from [a0, a1).
   (def- spans-disjoint-one ((a0 i64) (a1 i64) (xs (list (pair i64 i64)))) -> bool
@@ -623,10 +589,9 @@
           (t nil)))
 
   ;; True iff none of the first rem scratchpad pages overlap any [base, end) span in xs.
-  (def- sp-pages-disjoint-spans-p ((rem i64) (pages (list i64)) (xs (list (pair i64 i64)))) -> bool
-    (cond ((null xs) t)
-          ((sp-pages-disjoint-p rem pages (car (car xs)) (cdr (car xs)))
-           (sp-pages-disjoint-spans-p rem pages (cdr xs)))
+  (def- sp-pages-clear-p ((rem i64) (pages (list i64)) (xs (list (pair i64 i64)))) -> bool
+    (cond ((or (fx<= rem 0) (null pages)) t)
+          ((spans-disjoint-one (car pages) (fx+ (car pages) 4096) xs) (sp-pages-clear-p (fx- rem 1) (cdr pages) xs))
           (t nil)))
 
   ;; Begin xHCI controller bring-up transducer with pre-allocated DMA ring bases, real allocation sizes,
@@ -644,21 +609,16 @@
                            dcbaa-bytes crcr-trbs erst-bytes erst-seg0-trbs erst-seg1-iova erst-seg1-trbs 0)
                       (encode-u64-list sp-pages (strbuf-new (fx* (length sp-pages) 8)))))
 
-  ;; Update one word at index idx in the 23-element transducer scratch vector.
-  (def- w-set ((w (vec i64)) (idx i64) (val i64)) -> (vec i64)
-    (put w idx val))
+  ;; Prepend the DMA window-1 writes filling scratchpad array entries idx..0 from the packed page IOVAs bs to tail.
+  (def- emit-sp-entries ((arr i64) (idx i64) (bs str) (tail (list ht/BusOp))) -> (list ht/BusOp)
+    (if (fx< idx 0) tail
+      (let ((off (fx* idx 8)))
+        (emit-sp-entries arr (fx- idx 1) bs
+                         (cons (ht/MmioWr 1 (fx+ arr off) 8 (bytes-u32-at bs off) (bytes-u32-at bs (fx+ off 4))) tail)))))
 
-  ;; Build DMA window-1 writes filling scratchpad array entries 0..cnt-1 and DCBAA[0] = sp-arr.
-  (def- emit-sp-entries ((arr i64) (idx i64) (cnt i64) (pages (list i64)) (acc (list ht/BusOp))) -> (list ht/BusOp)
-    (if (or (fx>= idx cnt) (null pages)) (reverse acc)
-      (let ((pg (car pages)))
-        (emit-sp-entries arr (fx+ idx 1) cnt (cdr pages)
-                         (cons (ht/MmioWr 1 (fx+ arr (fx* idx 8)) 8
-                                          (fxand pg 4294967295) (fxand (fxshr pg 32) 4294967295))
-                               acc)))))
-
-  ;; Build DMA window-1 writes programming ERST entry 0 (and entry 1 when seg1-trbs > 0) plus DmaSync.
-  (def- emit-erst-ops ((erst i64) (erdp-base i64) (seg0-trbs i64) (seg1 i64) (seg1-trbs i64)) -> (list ht/BusOp)
+  ;; Build DMA window-1 writes programming ERST entry 0 (and entry 1 when seg1-trbs > 0) plus DmaSync, then tail.
+  (def- emit-erst-ops ((erst i64) (erdp-base i64) (seg0-trbs i64) (seg1 i64) (seg1-trbs i64)
+                        (tail (list ht/BusOp))) -> (list ht/BusOp)
     (let* ((e0 (list (ht/MmioWr 1 erst 8 (fxand erdp-base 4294967295) (fxand (fxshr erdp-base 32) 4294967295))
                      (ht/MmioWr 1 (fx+ erst 8) 4 seg0-trbs 0)
                      (ht/MmioWr 1 (fx+ erst 12) 4 0 0)))
@@ -667,24 +627,16 @@
                        (ht/MmioWr 1 (fx+ erst 24) 4 seg1-trbs 0)
                        (ht/MmioWr 1 (fx+ erst 28) 4 0 0))
                  nil))
-           (sync (list (ht/DmaSync erst (if (fx> seg1-trbs 0) 32 16) (ht/DMA-TO-DEVICE))
-                       (ht/Fence (ht/FENCE-WRITE)))))
+           (sync (cons (ht/DmaSync erst (if (fx> seg1-trbs 0) 32 16) (ht/DMA-TO-DEVICE))
+                       (cons (ht/Fence (ht/FENCE-WRITE)) tail))))
       (append e0 (append e1 sync))))
 
   ;; Emit scratchpad DMA writes + DCBAA[0], ERST entry DMA writes + DmaSync, then operational/runtime config and RS=1.
-  (def- emit-config-and-run ((w (vec i64)) (pages (list i64))) -> (list ht/BusOp)
+  (def- emit-config-and-run ((w (vec i64)) (bs str)) -> (list ht/BusOp)
     (let* ((op (at w 5)) (rt (fx+ (at w 6) 32)) (dcbaa (at w 0)) (crcr (at w 1))
            (erst (at w 2)) (erdp-base (at w 3)) (erdp (fxor erdp-base (XHCI-ERDP-EHB))) (imod (at w 4))
            (slots (at w 8)) (sp-cnt (at w 10)) (sp-arr (at w 11))
            (seg0-trbs (at w 19)) (seg1 (at w 20)) (seg1-trbs (at w 21))
-           (sp-ops (if (fx> sp-cnt 0)
-                     (append (emit-sp-entries sp-arr 0 sp-cnt pages nil)
-                             (list (ht/MmioWr 1 dcbaa 8 (fxand sp-arr 4294967295) (fxand (fxshr sp-arr 32) 4294967295))
-                                   (ht/DmaSync sp-arr (fx* sp-cnt 8) (ht/DMA-TO-DEVICE))
-                                   (ht/DmaSync dcbaa 8 (ht/DMA-TO-DEVICE))
-                                   (ht/Fence (ht/FENCE-WRITE))))
-                     nil))
-           (erst-ops (emit-erst-ops erst erdp-base seg0-trbs seg1 seg1-trbs))
            (cfg-ops (list (ht/MmioWr 0 (fx+ op (XHCI-OP-CONFIG)) 4 slots 0)
                           (ht/MmioWr 0 (fx+ op (XHCI-OP-DCBAAP)) 8 (fxand dcbaa 4294967295) (fxshr dcbaa 32))
                           (ht/MmioWr 0 (fx+ op (XHCI-OP-CRCR)) 8 (fxor (fxand crcr 4294967295) 1) (fxshr crcr 32))
@@ -696,21 +648,27 @@
                           (ht/Fence (ht/FENCE-WRITE))
                           (ht/MmioWr 0 (fx+ op (XHCI-OP-USBCMD)) 4 13 0)
                           (ht/WaitEvent (ht/WAIT-POLL) 100000)
-                          (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 10))))
-      (append sp-ops (append erst-ops cfg-ops))))
+                          (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 10)))
+           (run-ops (emit-erst-ops erst erdp-base seg0-trbs seg1 seg1-trbs cfg-ops)))
+      (if (fx<= sp-cnt 0) run-ops
+        (emit-sp-entries sp-arr (fx- sp-cnt 1) bs
+          (append (list (ht/MmioWr 1 dcbaa 8 (fxand sp-arr 4294967295) (fxand (fxshr sp-arr 32) 4294967295))
+                        (ht/DmaSync sp-arr (fx* sp-cnt 8) (ht/DMA-TO-DEVICE))
+                        (ht/DmaSync dcbaa 8 (ht/DMA-TO-DEVICE))
+                        (ht/Fence (ht/FENCE-WRITE))) run-ops)))))
 
   ;; Bounded poll helper: decrements remaining budget in w[14] by step-us; fails with ERR_DEV_TIMEOUT when <= 0.
   (def- poll-retry ((st ht/DrvState) (w (vec i64)) (off i64) (tg i64) (step-us i64)) -> ht/DrvStep
     (let ((rem (fx- (at w 14) step-us)))
       (if (fx<= rem 0)
         (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_TIMEOUT" tg))
-        (ht/drv-continue (ht/drvstate-with-words st (w-set w 14 rem))
+        (ht/drv-continue (ht/drvstate-with-words st (put w 14 rem))
                          (list (ht/WaitEvent (ht/WAIT-POLL) (if (fx< rem step-us) rem step-us))
                                (ht/MmioRd 0 off 4 tg))))))
 
   ;; Begin halt sequence (USBCMD.RS=0) with bounded 16 ms HCH=1 poll budget.
   (def- begin-halt ((st ht/DrvState) (w (vec i64)) (extra (list ht/BusOp))) -> ht/DrvStep
-    (let ((op (at w 5)) (w1 (w-set w 14 16000)))
+    (let ((op (at w 5)) (w1 (put w 14 16000)))
       (ht/drv-continue (ht/make-drvstate 3 w1 (ht/drvstate-bytes st))
                        (append extra
                                (list (ht/MmioWr 0 (fx+ op (XHCI-OP-USBCMD)) 4 0 0)
@@ -723,7 +681,7 @@
           (cap-id (fxand lo 255)) (next-dw (fxand (fxshr lo 8) 255)))
       (cond
         ((fx= cap-id (XHCI-ECAP-LEGSUP))
-         (let ((w1 (w-set w 14 1000000)))
+         (let ((w1 (put w 14 1000000)))
            (ht/drv-continue (ht/make-drvstate 2 w1 (ht/drvstate-bytes st))
                             (list (ht/MmioWr 0 xecp 4 (fxor lo (XHCI-LEGSUP-OS-OWNED)) 0)
                                   (ht/WaitEvent (ht/WAIT-POLL) 100000)
@@ -732,7 +690,7 @@
         ((fx>= (fx+ hops 1) (XHCI-MAX-XECP-HOPS))
          (ht/drv-finish st (hc/hal-err 3 "ERR_DEV_FAULT" hops)))
         (t (let* ((next-off (fx+ xecp (fxshl next-dw 2)))
-                  (w1 (w-set (w-set w 7 next-off) 15 (fx+ hops 1))))
+                  (w1 (put (put w 7 next-off) 15 (fx+ hops 1))))
              (ht/drv-continue (ht/drvstate-with-words st w1) (list (ht/MmioRd 0 next-off 4 5))))))))
 
   ;; Handle PAGESIZE check (tag 9), full real-size DCBAA/CRCR/ERST/ERDP-seg0/ERDP-seg1/scratchpad
@@ -748,7 +706,7 @@
                 (ilo (at w 12)) (ihi (at w 13))
                 (dcbaa-bytes (at w 16)) (crcr-trbs (at w 17)) (erst-bytes (at w 18))
                 (seg0-trbs (at w 19)) (seg1 (at w 20)) (seg1-trbs (at w 21))
-                (pages (decode-u64-list (ht/drvstate-bytes st) 0 nil))
+                (pages (decode-u64-list (ht/drvstate-bytes st) (fxshr (len (ht/drvstate-bytes st)) 3) nil))
                 (crcr-bytes (fx* crcr-trbs 16)) (seg0-bytes (fx* seg0-trbs 16)) (seg1-bytes (fx* seg1-trbs 16))
                 (cap-slots (if (fx>= dcbaa-bytes 8) (fx- (fx/ dcbaa-bytes 8) 1) -1))
                 (eff-slots (if (fx< cap-slots hw-slots) cap-slots hw-slots))
@@ -772,30 +730,30 @@
                 (s1-spans (if (fx> seg1-trbs 0) (cons (cons seg1 (fx+ seg1 seg1-bytes)) base-spans) base-spans))
                 (all-spans (if (fx> sp-cnt 0) (cons (cons sp-arr (fx+ sp-arr (fx* sp-cnt 8))) s1-spans) s1-spans))
                 (disj-ok (and rings-ok sp-ok (spans-pairwise-disjoint-p all-spans)
-                              (or (fx= sp-cnt 0) (sp-pages-disjoint-spans-p sp-cnt pages all-spans)))))
+                              (or (fx= sp-cnt 0) (sp-pages-clear-p sp-cnt pages all-spans)))))
            (if (not disj-ok)
              (ht/drv-finish st (hc/hal-err 1 "ERR_ARG" sp-cnt))
-             (let ((w1 (w-set (w-set w 8 eff-slots) 14 1000000)))
+             (let ((w1 (put (put w 8 eff-slots) 14 1000000)))
                (ht/drv-continue (ht/make-drvstate 6 w1 (ht/drvstate-bytes st))
-                                (emit-config-and-run w1 pages))))))))
+                                (emit-config-and-run w1 (ht/drvstate-bytes st)))))))))
 
   ;; Handle EvRead tags during xHCI bring-up transducer.
   (def- step-init-read ((st ht/DrvState) (w (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
     (let ((op (at w 5)))
       (cond
-        ((fx= tg 1) (ht/drv-continue (ht/drvstate-with-words st (w-set w 5 (fxand lo 255))) nil))
-        ((fx= tg 2) (ht/drv-continue (ht/drvstate-with-words st (w-set w 8 (fxand lo 255))) nil))
+        ((fx= tg 1) (ht/drv-continue (ht/drvstate-with-words st (put w 5 (fxand lo 255))) nil))
+        ((fx= tg 2) (ht/drv-continue (ht/drvstate-with-words st (put w 8 (fxand lo 255))) nil))
         ((fx= tg 12)
-         (let ((w1 (w-set (w-set w 10 (xhci-scratchpad-count lo)) 22 (xhci-erst-max lo))))
+         (let ((w1 (put (put w 10 (xhci-scratchpad-count lo)) 22 (xhci-erst-max lo))))
            (ht/drv-continue (ht/drvstate-with-words st w1) nil)))
         ((fx= tg 3)
          (let* ((csz (xhci-context-size lo)) (xecp (fxshl (fxand (fxshr lo 16) 65535) 2))
-                (w1 (w-set (w-set w 9 csz) 7 xecp)))
+                (w1 (put (put w 9 csz) 7 xecp)))
            (ht/drv-continue (ht/drvstate-with-words st w1) nil)))
         ((fx= tg 4)
-         (let* ((w1 (w-set w 6 (fxand lo 4294967264))) (xecp (at w1 7)))
+         (let* ((w1 (put w 6 (fxand lo 4294967264))) (xecp (at w 7)))
            (if (fx> xecp 0)
-             (ht/drv-continue (ht/make-drvstate 2 (w-set w1 15 0) (ht/drvstate-bytes st))
+             (ht/drv-continue (ht/make-drvstate 2 (put w1 15 0) (ht/drvstate-bytes st))
                               (list (ht/MmioRd 0 xecp 4 5)))
              (begin-halt st w1 nil))))
         ((fx= tg 5) (step-xecp-walk st w lo))
@@ -806,14 +764,14 @@
         ((fx= tg 7)
          (if (fx= (fxand lo 1) 0)
            (poll-retry st w (fx+ op (XHCI-OP-USBSTS)) 7 2000)
-           (ht/drv-continue (ht/make-drvstate 4 (w-set w 14 1000000) (ht/drvstate-bytes st))
+           (ht/drv-continue (ht/make-drvstate 4 (put w 14 1000000) (ht/drvstate-bytes st))
                             (list (ht/MmioWr 0 (fx+ op (XHCI-OP-USBCMD)) 4 2 0)
                                   (ht/WaitEvent (ht/WAIT-POLL) 100000)
                                   (ht/MmioRd 0 (fx+ op (XHCI-OP-USBCMD)) 4 8)))))
         ((fx= tg 8)
          (if (not (fx= (fxand lo 2) 0))
            (poll-retry st w (fx+ op (XHCI-OP-USBCMD)) 8 100000)
-           (ht/drv-continue (ht/drvstate-with-words st (w-set w 14 1000000))
+           (ht/drv-continue (ht/drvstate-with-words st (put w 14 1000000))
                             (list (ht/WaitEvent (ht/WAIT-POLL) 100000)
                                   (ht/MmioRd 0 (fx+ op (XHCI-OP-USBSTS)) 4 11)))))
         ((fx= tg 11)

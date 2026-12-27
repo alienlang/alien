@@ -1,0 +1,329 @@
+;;; tests/os/hal_ring_window_cases.aln -- Reference-model cases for the bounded NVMe and xHCI ring walks
+;;;
+;;; Sections of the HW-HAL drivers suite (tests/os/hal/run_alienhal_drivers_test.aln). Each compares a driver walk that
+;;; stops early or skips work with a direct reference over public state:
+;;;   1. NVMe pending-write window: random admit, complete, lose, retire and reattach traces, with block drain and flush
+;;;      outcomes recomputed from the whole public pending list after every step.
+;;;   2. NVMe bulk byte checks (every single-byte flip of a blank block), PRP page lists and exact SQE bytes.
+;;;   3. xHCI producer ring: every start slot and TD length against a slot-by-slot model of entries and write order.
+;;;   4. xHCI event-ring pointers and scratchpad page validation in and out of order.
+
+(module hal_ring_window_cases
+  (export hal-window-sections)
+
+  (import os_test_helpers :only (bytes-to-hex ck lcg section))
+  (import result :as res)
+  (import os.hal_types :as ht)
+  (import os.hal_nvme :as nv)
+  (import os.hal_xhci :as xh)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. NVMe pending-write window
+  ;; ---------------------------------------------------------------------------
+
+  ;; Qualified 32-block, 512 B LBA TWO-PHASE partition with a volatile write cache.
+  (def- window-qual () -> nv/NvmeQual
+    (nv/nvme-qualify-partition (nv/make-nvmeidentify (nv/NVME-VER-1-4) 0 7 1 4096 512 0 0 0 0 0 0 0 0) 0 256 1))
+
+  ;; String of n bytes b.
+  (def- fill-str ((n i64) (b i64)) -> str (fill-loop (strbuf-new n) n b))
+
+  ;; Loop of fill-str.
+  (def- fill-loop ((sb !strbuf) (n i64) (b i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (fill-loop (strbuf-push-byte! sb b) (fx- n 1) b)))
+
+  ;; Mount st read-write at generation gen with blocks 0..5 verified blank.
+  (def- mount-blank ((st nv/NvmeFsState) (gen i64)) -> nv/NvmeFsState
+    (let ((ro (nv/nvmefsres-state (nv/nvme-fs-open-ro st 7))))
+      (blank-loop (nv/nvmefsres-state (nv/nvme-fs-promote-rw ro 7 gen)) 5 (fill-str 4096 255))))
+
+  ;; Loop of mount-blank.
+  (def- blank-loop ((st nv/NvmeFsState) (b i64) (buf str)) -> nv/NvmeFsState
+    (if (fx< b 0) st (blank-loop (nv/nvmefsres-state (nv/nvme-fs-mark-blank-verified st b buf)) (fx- b 1) buf)))
+
+  ;; True iff no in-flight or lost write of ws overlaps block b.
+  (def- ref-drained ((ws (list nv/NvmePendingWrite)) (b i64)) -> bool
+    (cond ((null ws) t)
+          ((and (fx<= (nv/nvmependingwrite-first-blk (car ws)) b) (fx>= (nv/nvmependingwrite-last-blk (car ws)) b)
+                (or (fx= (nv/nvmependingwrite-status (car ws)) (nv/WR-INFLIGHT))
+                    (fx= (nv/nvmependingwrite-status (car ws)) (nv/WR-LOST)))) nil)
+          (t (ref-drained (cdr ws) b))))
+
+  ;; Bit set over writes of generation agen with seq <= hi: 1 covered, 2 in flight, 4 ended neither OK nor never issued.
+  (def- ref-covered ((ws (list nv/NvmePendingWrite)) (hi i64) (agen i64) (acc i64)) -> i64
+    (if (null ws) acc
+      (let ((s (nv/nvmependingwrite-status (car ws))))
+        (ref-covered (cdr ws) hi agen
+          (cond ((or (fx> (nv/nvmependingwrite-seq (car ws)) hi) (not (fx= (nv/nvmependingwrite-attach-gen (car ws)) agen))) acc)
+                ((fx= s (nv/WR-INFLIGHT)) (fxor acc 3))
+                ((or (fx= s (nv/WR-OK)) (fx= s (nv/WR-CLEAN-ERR))) (fxor acc 1))
+                (t (fxor acc 5)))))))
+
+  ;; True iff st's drained answer for every block 0..b matches ref-drained.
+  (def- drained-agree ((st nv/NvmeFsState) (b i64)) -> bool
+    (or (fx< b 0)
+        (and (eq (nv/nvme-fs-block-drained-p st b) (ref-drained (nv/nvmefsstate-pending st) b)) (drained-agree st (fx- b 1)))))
+
+  ;; True iff submitting (and completing) a flush of every frontier fr..0 waits, runs command-free or reports a covered
+  ;; indeterminate write exactly as ref-covered says.
+  (def- flush-agrees ((st nv/NvmeFsState) (q nv/NvmeQueueState) (gen i64) (fr i64)) -> bool
+    (or (fx< fr 0)
+        (let* ((want (ref-covered (nv/nvmefsstate-pending st) fr gen 0)) (io (nv/nvme-fs-flush-submit st q fr))
+               (bad (if (fx= (fxand want 4) 0) 0 3)) (tag (ht/dev-outcome-tag (nv/nvmefsiores-out io))) (val (nv/nvmefsiores-val io)))
+          (and (cond ((not (fx= (fxand want 2) 0)) (nv/nvmefsiores-wait io))
+                     ((fx= want 0) (and (fx= tag 0) (fx= (at val 1) 1) (equal (nv/nvmefsiores-sqe io) "")))
+                     (t (and (fx= (len (nv/nvmefsiores-sqe io)) 64)
+                             (let ((m (complete-cid (nv/nvmefsiores-q io) (at val 0) 0)))
+                               (fx= bad (ht/dev-outcome-tag (nv/nvmefsres-out
+                                          (nv/nvme-fs-flush-complete (nv/nvmefsiores-state io) gen (nv/nvmematchres-proof m) nil))))))))
+               (flush-agrees st q gen (fx- fr 1))))))
+
+  ;; Match a well-formed CQE with status s for cid on q.
+  (def- complete-cid ((q nv/NvmeQueueState) (cid i64) (s i64)) -> nv/NvmeMatchRes
+    (nv/nvme-q-match-cqe q (nv/make-nvmecqe 0 (nv/nvmequeuestate-sq-tail q) (nv/nvmequeuestate-qid q) cid
+                             (nv/nvmequeuestate-cq-phase q) s)))
+
+  ;; Create queue qid (depth 16) on st.
+  (def- new-queue ((st nv/NvmeFsState) (qid i64)) -> (pair nv/NvmeFsState nv/NvmeQueueState)
+    (let (((a nv/NvmeQueueAlloc) (nv/nvme-fs-create-queue (nv/nvme-q-alloc-init) st qid 16)))
+      (cons (nv/nvme-q-alloc-state a) (nv/nvme-q-alloc-queue a))))
+
+  ;; Queue q after the full retirement order.
+  (def- stopped ((q nv/NvmeQueueState)) -> nv/NvmeQueueState
+    (nv/nvme-q-mark-iommu-barrier (nv/nvme-q-mark-cq-deleted (nv/nvme-q-mark-sq-deleted (nv/nvme-q-mark-workers-stopped q)))))
+
+  ;; idx-th element of the outstanding command list, and the list without it.
+  (def- pick ((xs (list (vec i64))) (idx i64) (seen (list (vec i64)))) -> (pair (vec i64) (list (vec i64)))
+    (if (fx<= idx 0) (cons (car xs) (append (reverse seen) (cdr xs))) (pick (cdr xs) (fx- idx 1) (cons (car xs) seen))))
+
+  ;; State st once the retired queue q is dropped.
+  (def- drop-queue ((st nv/NvmeFsState) (q nv/NvmeQueueState)) -> nv/NvmeFsState
+    (nv/nvmefsres-state (nv/nvme-fs-retire-queue st (stopped q))))
+
+  ;; Random trace of n steps from seed. q takes new commands; oq is the older queue whose writes are still undrained (nil
+  ;; for none); live lists (seq cid) of q's outstanding writes. Checks every reference after each step and returns the
+  ;; number of steps that disagreed.
+  (def- window-trace ((st nv/NvmeFsState) (q nv/NvmeQueueState) (oq (? nv/NvmeQueueState)) (live (list (vec i64))) (gen i64) (seed i64) (n i64) (bad i64)) -> i64
+    (if (fx<= n 0) bad
+      (let* ((r (lcg (lcg seed))) (k (fxmod (fxshr r 7) 20)) (cnt (length live)) (fr (nv/nvmefsstate-write-seq st))
+             (ok (and (drained-agree st 6) (flush-agrees st q gen (if (fx> fr 60) -1 fr)) (nv/nvme-fs-gen-live-p st gen)))
+             (bad2 (if ok bad (fx+ bad 1))))
+        (cond
+          ((or (fx= cnt 0) (fx< k 8))
+           (let* ((lba (fxmod (fxshr r 12) 40)) (pl (res/ok-val (nv/nvme-build-prp 1048576 512 65536 4194304 65536 65536)))
+                  (io (nv/nvme-fs-admit-write st q lba 1 pl (fx= (fxand r 8) 0))) (v (nv/nvmefsiores-val io)))
+             (window-trace (nv/nvmefsiores-state io) (nv/nvmefsiores-q io) oq
+               (if (fx= (len v) 5) (cons (vec (at v 0) (at v 3)) live) live) gen r (fx- n 1) bad2)))
+          ((fx< k 18)
+           (let* ((p (pick live (if (fx< k 13) (fx- cnt 1) (fxmod (fxshr r 12) cnt)) nil)) (lost (fx= k 17))
+                  (m (complete-cid q (at (car p) 1) (if (fx= k 16) 5 0)))
+                  (st1 (if (fx= (fxand r 16) 0) (nv/nvme-fs-mark-write-issued st (at (car p) 0)) st))
+                  (c (nv/nvme-fs-complete-write st1 (at (car p) 0) gen (if lost (res/None) (nv/nvmematchres-proof m)) lost nil)))
+             (window-trace (nv/nvmefsres-state c) (nv/nvmematchres-q m) oq (cdr p) gen r (fx- n 1) bad2)))
+          ((fx= k 18)
+           (if (null oq)
+             (let ((nq (new-queue st (fx- 3 (nv/nvmequeuestate-qid q)))))
+               (window-trace (car nq) (cdr nq) q nil gen r (fx- n 1) bad2))
+             (window-trace (drop-queue st oq) q nil live gen r (fx- n 1) bad2)))
+          (t
+           (let* ((e (if (fx= (fxand r 32) 0) st (nv/nvme-fs-end-generation st))) (g (fx+ gen 1))
+                  (ra (mount-blank (nv/nvme-fs-reattach e g (fx+ g 50) 9) g))
+                  (nq (new-queue (if (null oq) ra (drop-queue ra oq)) (fx- 3 (nv/nvmequeuestate-qid q)))))
+             (window-trace (car nq) (cdr nq) q nil g r (fx- n 1) bad2)))))))
+
+  ;; Run traces for seeds s..1 and return their total number of disagreeing steps.
+  (def- window-seeds ((s i64) (bad i64)) -> i64
+    (if (fx<= s 0) bad
+      (let ((nq (new-queue (mount-blank (nv/nvme-fs-init (window-qual) 1 1 5 6) 1) 1)))
+        (window-seeds (fx- s 1) (window-trace (car nq) (cdr nq) nil nil 1 (fx* s 7919) 120 bad)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. NVMe byte checks, PRP lists and SQE bytes
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff flipping any single byte i..0 of the blank block buf makes block 6 non-blank.
+  (def- flips-refused ((st nv/NvmeFsState) (buf str) (i i64)) -> bool
+    (or (fx< i 0)
+        (and (not (nv/nvme-fs-is-range-blank-p st 6 (cat (sub buf 0 i) (cat (bytes-byte 254) (sub buf (fx+ i 1) (len buf)))))) (flips-refused st buf (fx- i 1)))))
+
+  ;; True iff ps is n pages of 4 KiB from pg up.
+  (def- pages-from ((ps (list i64)) (pg i64) (n i64)) -> bool
+    (if (null ps) (fx= n 0) (and (fx= (car ps) pg) (pages-from (cdr ps) (fx+ pg 4096) (fx- n 1)))))
+
+  ;; PRP plan of nbytes at iova with a DMA window ending at hi: "" and PRP2, or the error.
+  (def- prp-case ((iova i64) (nbytes i64) (hi i64)) -> (pair str i64)
+    (match (nv/nvme-build-prp iova nbytes 65536 hi 65536 4194304)
+      ((res/Err e) (cons e 0))
+      ((res/Ok p) (cons (if (pages-from (nv/nvmeprpplan-list-pages p) (fx+ (fxand iova -4096) 4096)
+                                        (length (nv/nvmeprpplan-list-pages p))) "" "pages") (nv/nvmeprpplan-prp2 p)))))
+
+  ;; Hex of an Ok SQE, or its error.
+  (def- sqe-hex ((r (res/Result str str))) -> str (match r ((res/Ok s) (bytes-to-hex s)) ((res/Err e) e)))
+
+  ;; n copies of "00".
+  (def- zz ((n i64)) -> str (bytes-to-hex (fill-str n 0)))
+
+  ;; Submit each zero-pass segment and check the SQE's full SLBA and zero-based NLB fields.
+  (def- erase-segments-agree ((st nv/NvmeFsState) (q nv/NvmeQueueState) (blk i64) (tok (vec i64))
+                              (idx i64) (segs (list (vec i64)))) -> bool
+    (if (null segs) t
+      (let* ((seg (car segs)) (cnt (at seg 1)) (n (fx* cnt 512))
+             (prp (res/ok-val (nv/nvme-build-prp 65536 n 65536 131072 69632 4096)))
+             (io (nv/nvme-fs-erase-submit-seg st q blk tok nil idx prp t (put (map) 65536 (fill-str n 0))))
+             (sqe (nv/nvmefsiores-sqe io)))
+        (and (fx= (ht/dev-outcome-tag (nv/nvmefsiores-out io)) 0) (fx= (len sqe) 64)
+             (equal (sub sqe 40 48) (cat (bytes-byte (at seg 0)) (fill-str 7 0)))
+             (equal (sub sqe 48 50) (cat (bytes-byte (fx- cnt 1)) (bytes-byte 0)))
+             (erase-segments-agree (nv/nvmefsiores-state io) (nv/nvmefsiores-q io) blk tok (fx+ idx 1) (cdr segs))))))
+
+  ;; Begin a transaction and compare its submissions with the public erase plan.
+  (def- erase-pass-agrees ((qual nv/NvmeQual) (blk i64)) -> bool
+    (let* ((nq (new-queue (mount-blank (nv/nvme-fs-init qual 1 1 5 6) 1) 1))
+           (bg (nv/nvme-fs-begin-erase (car nq) blk)))
+      (match (nv/nvme-plan-erase-pass qual blk)
+        ((res/Err _) nil)
+        ((res/Ok segs) (and (not (null segs)) (fx= (ht/dev-outcome-tag (nv/nvmefsres-out bg)) 0)
+                           (erase-segments-agree (nv/nvmefsres-state bg) (cdr nq) blk (nv/nvmefsres-val bg) 0 segs))))))
+
+  ;; Cover a short initial boundary and a nonzero partition and block offset.
+  (def- test-nvme-erase-segments () -> (list (pair str bool))
+    (let* ((tp (nv/NVME-EVIDENCE-TWO-PHASE))
+           (bounded (nv/nvme-qualify-partition (nv/make-nvmeidentify (nv/NVME-VER-1-4) 0 0 0 4096 512 0 2 7 3 2 0 0 0) 0 256 tp))
+           (offset (nv/nvme-qualify-partition (nv/make-nvmeidentify (nv/NVME-VER-1-4) 0 1 0 4096 512 0 0 0 0 0 0 0 0) 16 256 tp)))
+      (list
+        (ck "erase-boundary-room-at-and-above-nabo"
+            (and (nv/nvme-cmd-atomic-ok-p bounded 2 4) (not (nv/nvme-cmd-atomic-ok-p bounded 2 5))
+                 (not (nv/nvme-cmd-atomic-ok-p bounded 5 2))
+                 (equal (nv/nvme-plan-erase-pass bounded 0) (res/Ok (list (vec 0 2) (vec 2 4) (vec 6 2))))))
+        (ck "erase-segment-sqe-matches-plan" (and (erase-pass-agrees bounded 0) (erase-pass-agrees offset 3))))))
+
+  ;; Byte, PRP and SQE checks.
+  (def- test-nvme-bytes () -> (list (pair str bool))
+    (let* ((st (mount-blank (nv/nvme-fs-init (window-qual) 1 1 5 6) 1)) (buf (fill-str 4096 255)) (mib 1048576)
+           (plan (res/ok-val (nv/nvme-build-prp (fx+ mib 512) 2097152 65536 4194304 65536 4194304)))
+           (big (nv/make-nvmequal t "" 66560 512 4096 8 65536 1 nil 0 0 t 1 0 9000 9000)))
+      (list
+        (ck "blank-block-accepts-ff-and-refuses-every-flip" (and (nv/nvme-fs-is-range-blank-p st 6 buf) (flips-refused st buf 4095)))
+        (ck "prp-page-and-window-limits"
+            (and (equal (prp-case mib 4096 2097152) (cons "" 0)) (equal (prp-case mib 4100 2097152) (cons "" 1052672))
+                 (equal (prp-case mib 8196 2097152) (cons "" 65536)) (equal (prp-case mib 2101248 4194304) (cons "" 65536))
+                 (equal (prp-case mib 2101252 4194304) (cons "ERR_LIMIT" 0)) (equal (prp-case mib 8196 1056772) (cons "ERR_ARG" 0))
+                 (equal (prp-case mib 4100 1052676) (cons "ERR_ARG" 0)) (fx= (length (nv/nvmeprpplan-list-pages plan)) 512)))
+        (ck "sqe-exact-bytes"
+            (and (equal (sqe-hex (nv/nvme-build-sqe-rw-plan 1 258 1 big plan 4660 4096 t))
+                        (cat "0100020101000000" (zz 16) "0002100000000000" "0000010000000000" "3412000000000000" "ff0f0040" (zz 12)))
+                 (equal (sqe-hex (nv/nvme-build-sqe-flush 65535 1)) (cat "0000ffff01000000" (zz 56)))
+                 (equal (sqe-hex (nv/nvme-build-adm-identify 7 1 4294967295 8192))
+                        (cat "06000700ffffffff" (zz 16) "0020000000000000" (zz 8) "01000000" (zz 20)))
+                 (equal (sqe-hex (nv/nvme-build-adm-set-features-nq 7 64 3)) (cat "0900070000000000" (zz 32) "070000003f000200" (zz 16)))
+                 (equal (sqe-hex (nv/nvme-build-adm-create-cq 7 64 65536 4096))
+                        (cat "0500070000000000" (zz 16) "0010000000000000" (zz 8) "4000ffff01000000" (zz 16)))
+                 (equal (sqe-hex (nv/nvme-build-adm-create-sq 7 64 65536 63 4096))
+                        (cat "0100070000000000" (zz 16) "0010000000000000" (zz 8) "4000ffff01003f00" (zz 16)))))
+        (ck "erase-token-block-pairs"
+            (let ((w (nv/nvme-fs-with-media-retains st nil)))
+              (and (not (nv/nvme-fs-erase-completed-p st (vec 5 6 1))) (not (nv/nvme-fs-wipe-physical-p w (vec 5 6 1) (vec 5 6 2)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. xHCI producer ring against a slot-by-slot model
+  ;; ---------------------------------------------------------------------------
+
+  ;; n distinct normal TRBs whose cycle bits alternate.
+  (def- mk-trbs ((n i64)) -> (list xh/XhciTrb)
+    (if (fx<= n 0) nil (cons (xh/xhci-trb-make (xh/TRB-NORMAL) (fxand n 1) 32 1 2 (fx* n 4096) n 8) (mk-trbs (fx- n 1)))))
+
+  ;; Model of one TD: write trbs from slot on with cycle pcs, a chained Link TRB after the last usable slot, and the
+  ;; matching write ops, newest first. The result is (entries . ops); first marks TRB 0, staged with the inverted cycle.
+  (def- model-td ((es (vec xh/XhciTrb)) (trbs (list xh/XhciTrb)) (slot i64) (pcs i64) (first bool) (ops (list xh/XhciWriteOp)))
+      -> (pair (vec xh/XhciTrb) (list xh/XhciWriteOp))
+    (if (null trbs) (cons es ops)
+      (let* ((last (fx- (len es) 1)) (e1 (put es slot (xh/xhci-trb-with-cycle (car trbs) pcs)))
+             (o1 (cons (xh/make-xhciwriteop 1 slot (if first (fx- 1 pcs) pcs)) ops))
+             (link (xh/xhci-trb-make (xh/TRB-LINK) pcs (if (null (cdr trbs)) 2 18) 0 0 4096 0 0)))
+        (if (fx= (fx+ slot 1) last)
+          (model-td (put e1 last link) (cdr trbs) 0 (fx- 1 pcs) nil (cons (xh/make-xhciwriteop 1 last pcs) o1))
+          (model-td e1 (cdr trbs) (fx+ slot 1) pcs nil o1)))))
+
+  ;; True iff enqueuing a TD of cnt TRBs at slot enq of an empty ring of sz slots matches model-td in every field.
+  (def- td-agrees ((sz i64) (enq i64) (pcs i64) (cnt i64)) -> bool
+    (let* ((r (xh/make-xhciprodring 4096 sz enq enq 0 pcs nil 0 (vec-make sz (xh/make-xhcitrb 9 9 9 0)))) (trbs (mk-trbs cnt))
+           (res (if (fx= cnt 1) (xh/xhci-prod-enqueue-trb r (car trbs)) (xh/xhci-prod-enqueue-td r trbs))) (r2 (xh/xhcitdenqres-ring res))
+           (m (model-td (xh/xhciprodring-entries r) trbs enq pcs t nil)) (left (fx- (fx- sz 1) enq)) (wraps (fx>= cnt left))
+           (pub (list (xh/make-xhciwriteop 2 enq pcs) (xh/make-xhciwriteop 3 enq pcs) (xh/make-xhciwriteop 2 enq pcs))))
+      (and (xh/xhcitdenqres-ok res) (equal (xh/xhciprodring-entries r2) (car m))
+           (equal (xh/xhcitdenqres-trace res) (append (reverse (cdr m)) pub))
+           (fx= (xh/xhciprodring-enq r2) (if wraps (fx- cnt left) (fx+ enq cnt))) (fx= (xh/xhciprodring-used r2) cnt)
+           (fx= (xh/xhciprodring-pcs r2) (if wraps (fx- 1 pcs) pcs)) (eq (xh/xhciprodring-link-live r2) wraps)
+           (fx= (xh/xhciprodring-pre-wrap r2) (if wraps left 0))
+           (match (xh/xhci-prod-ring-consume r2 cnt)
+             ((res/Ok r3) (and (fx= (xh/xhciprodring-deq r3) (xh/xhciprodring-enq r2)) (fx= (xh/xhciprodring-used r3) 0)
+                               (eq (xh/xhciprodring-link-live r3) (and wraps (fx= cnt left)))))
+             ((res/Err _) nil)))))
+
+  ;; True iff td-agrees for every TD length cnt..1 at every start slot enq..0 and both cycle states.
+  (def- tds-agree ((sz i64) (enq i64) (cnt i64)) -> bool
+    (cond ((fx< enq 0) t)
+          ((fx<= cnt 0) (tds-agree sz (fx- enq 1) (fx- sz 1)))
+          (t (and (td-agrees sz enq 0 cnt) (td-agrees sz enq 1 cnt) (tds-agree sz enq (fx- cnt 1))))))
+
+  ;; True iff n polls of er each return the event and the ERDP that xhci-evring-erdp computes for the next state.
+  (def- polls-agree ((er xh/XhciEventRing) (n i64)) -> bool
+    (or (fx<= n 0)
+        (let ((p (xh/xhci-evring-poll er)))
+          (and (xh/xhcievpollres-has-ev p) (fx= (xh/xhcievpollres-erdp p) (xh/xhci-evring-erdp (xh/xhcievpollres-ring p)))
+               (polls-agree (xh/xhcievpollres-ring p) (fx- n 1))))))
+
+  ;; Event ring of s0 and s1 slots whose TRBs all carry cycle 1.
+  (def- mk-evring ((s0 i64) (s1 i64)) -> xh/XhciEventRing
+    (let ((ev (xh/xhci-trb-make (xh/TRB-EV-TRANSFER) 1 0 1 1 0 0 0)))
+      (res/ok-val (xh/xhci-evring-init 4096 s0 (if (fx= s1 0) 0 8192) s1 (vec-make s0 ev) (vec-make s1 ev)))))
+
+  ;; Scratchpad array writes (offset lo hi) among ops, in order.
+  (def- sp-writes ((ops (list ht/BusOp)) (acc (list (vec i64)))) -> (list (vec i64))
+    (if (null ops) (reverse acc)
+      (sp-writes (cdr ops) (match (car ops) ((ht/MmioWr 1 off 8 lo hi) (if (fx>= off 65536) (cons (vec off lo hi) acc) acc)) (_ acc)))))
+
+  ;; Array writes issued when bring-up accepts scratchpad pages ps, or nil when it refuses.
+  (def- run-pages ((ps (list i64))) -> (list (vec i64))
+    (let* ((n (length ps)) (w (vec 4096 8192 12288 16384 160 32 512 80 16 64 n 65536 4096 4503599627370495 0 0 264 64 64 64 32768 64 2))
+           (s0 (xh/xhci-init-begin 4096 264 8192 64 12288 64 16384 64 32768 64 160 65536 ps 4096 4503599627370495)))
+      (sp-writes (ht/drvstep-ops (xh/xhci-init-step (ht/make-drvstate 5 w (ht/drvstate-bytes s0)) (ht/EvRead 9 1 0))) nil)))
+
+  ;; Array writes issued when bring-up accepts one page stored as raw halves (lo, hi) in DrvState.bytes; ("ERR_ARG")
+  ;; when it refuses with that token.
+  (def- run-raw-page ((lo i64) (hi i64)) -> any
+    (let* ((w (vec 4096 8192 12288 16384 160 32 512 80 16 64 1 65536 4096 4503599627370495 0 0 264 64 64 64 32768 64 2))
+           (bs (strbuf-to-str (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 8) lo) hi)))
+           (st (xh/xhci-init-step (ht/make-drvstate 5 w bs) (ht/EvRead 9 1 0))))
+      (if (ht/drvstep-done st) (list (ht/dev-outcome-token (ht/drvstep-out st))) (sp-writes (ht/drvstep-ops st) nil))))
+
+  ;; Producer-ring, event-ring and scratchpad checks.
+  (def- test-xhci-walks () -> (list (pair str bool))
+    (let ((pg 131072) (hi 34359742464))
+      (list
+        (ck "td-every-slot-and-length-ring4-to-9"
+            (and (tds-agree 4 2 3) (tds-agree 5 3 4) (tds-agree 9 7 8)))
+        (ck "event-ring-next-erdp" (and (polls-agree (mk-evring 16 0) 16) (polls-agree (mk-evring 16 17) 33)))
+        (ck "scratchpad-pages-any-order-unique"
+            (and (xh/xhci-scratchpad-pages-ok-p 3 (list pg (fx+ pg 4096) (fx+ pg 8192)) pg (fx+ pg 12288))
+                 (xh/xhci-scratchpad-pages-ok-p 3 (list (fx+ pg 8192) pg (fx+ pg 4096)) pg (fx+ pg 12288))
+                 (not (xh/xhci-scratchpad-pages-ok-p 3 (list pg (fx+ pg 4096) (fx+ pg 8192)) pg (fx+ pg 12287)))
+                 (not (xh/xhci-scratchpad-pages-ok-p 2 (list pg pg) 0 hi)) (not (xh/xhci-scratchpad-pages-ok-p 3 (list (fx+ pg 4096) pg (fx+ pg 4096)) 0 hi))
+                 (not (xh/xhci-scratchpad-pages-ok-p 3 (list (fx+ pg 4096) pg 100) 0 hi)) (not (xh/xhci-scratchpad-pages-ok-p 3 (list (fx+ pg 4096) pg) 0 hi))
+                 (not (xh/xhci-scratchpad-pages-ok-p 3 (list (fx+ pg 4096) (fx+ pg 8192) 4096) pg hi))
+                 (not (xh/xhci-scratchpad-pages-ok-p 1 nil 0 hi)) (xh/xhci-scratchpad-pages-ok-p 0 nil 0 hi)))
+        (ck "scratchpad-raw-high-word-past-52-bits-refused"
+            (and (equal (run-raw-page pg 0) (list (vec 65536 pg 0)))
+                 (equal (run-raw-page pg 1048575) (list (vec 65536 pg 1048575)))
+                 (equal (run-raw-page pg 1048576) (list "ERR_ARG")) (equal (run-raw-page pg 536870912) (list "ERR_ARG"))
+                 (equal (run-raw-page pg 1073741824) (list "ERR_ARG")) (equal (run-raw-page pg 4294967295) (list "ERR_ARG"))))
+        (ck "scratchpad-array-writes-in-order"
+            (and (equal (run-pages (list hi pg)) (list (vec 65536 4096 8) (vec 65544 pg 0)))
+                 (null (run-pages (list pg 65536))) (null (run-pages (list pg 4096))))))))
+
+  ;; All sections of this file.
+  (def hal-window-sections () -> (list (vec i64)) !io
+    (list
+      (section "nvme-pending-window-reference" (list (ck "24-traces-of-120-steps" (fx= (window-seeds 24 0) 0))))
+      (section "nvme-bytes-prp-sqe" (append (test-nvme-bytes) (test-nvme-erase-segments)))
+      (section "xhci-ring-and-scratchpad-reference" (test-xhci-walks)))))
