@@ -3757,6 +3757,8 @@
          "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt")
     (vec "F32MathTypedExtracted" 'extracted-typed "bench/verify/typed_pilot/F32MathTypedExtracted.lean" "lib/f32_math.aln"
          "@manifest-slice:bench/verify/f32_math/f32_math_roots.txt#F32MathExtracted")
+    (vec "TrainPlannerExtracted" 'extracted-typed "bench/verify/train_core/TrainPlannerExtracted.lean"
+         "ext/ml/train/train_planner_core.aln" "@manifest:bench/verify/train_core/train_planner_roots.txt")
     (vec "SwissMapExtracted" 'extracted-typed "bench/verify/swiss_map/SwissMapExtracted.lean" "lib/swiss_map.aln"
          "@manifest:bench/verify/swiss_map/swiss_roots.txt")))
 

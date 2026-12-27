@@ -105,28 +105,60 @@ Activations and forward GEMM inputs are `BF16`. Trainable gradients (`grad_slab`
   - `p_dec = master_w[i] * (1.0f - lr * wd)`; `m_c = adam_beta1 * adam_m[i] + (1.0f - adam_beta1) * g`; `v_c = adam_beta2 * adam_v[i] + (1.0f - adam_beta2) * g * g`; `p_c = p_dec - (lr / cand_bc1_f32) * (m_c / (sqrtf(v_c) * cand_inv_sqrt_bc2_f32 + adam_eps))`.
 - `k_flat_adamw_validate` (read-only) checks `isfinite(m_c) && isfinite(v_c) && isfinite(p_c) && fabsf(p_c) <= 3.38953139e38f` for all `i`, setting `found_nonfinite = 1` on failure. `k_flat_adamw_commit` either commits all lanes + `step/b1_pow/b2_pow` + zeroes `grad_slab`, OR (if `found_nonfinite != 0`) zeroes `grad_slab` ONLY, leaving all weights, moments, powers, and `step` bit-identical.
 
-## 4. Single-Slab Static VRAM Arena: Zero-Intra-Layer-Aliasing Ledger (Closes Sol ATG-15, ATG-16, Opus D4-L1)
+## 4. Single-Slab Static VRAM Arena: Exact Split-FP32 & Lifetime-Packed Ledger (Closes ATG-15, ATG-16, D4-L1)
 
-- **Non-aliasing partition:** every top-level region is carved monotonically (`carveRegions_disjoint` in `TrainArenaProofs.lean`) from ONE `cudaMalloc`:
-  1. `W_base` (frozen BF16 base in LoRA/GRPO; `0 B` in Pretrain); 2. `W_bf16`, `W_master`, `G` (`grad_slab`), `O_m`, `O_v` (128-element padded trainable slabs); 3. `A_ckpt` (`full_layer`: `L * [M, H]` BF16; `none`: `L * (x_in, x_mid, inv_rms1, inv_rms2, qkv, attn_o, fa_m, fa_logl, gu, optional qk_norm, optional u_qkv/u_o/u_gu/u_down)`);
-  4. **`A_persist`** (whole-step persistent, strictly disjoint from `A_work`): `h_L [M,H]bf16`, `h_final [M,H]bf16`, `dh_final [M,H]bf16`, **`dx_buf_a [M,H]bf16`**, **`dx_buf_b [M,H]bf16`**, `inv_rms_f [M]f32`, `lp_ref [M]f32` (GRPO only), `row_metrics [M,4]f32`, `d_window_accum [8]f64`, `cos_tbl [T,Dh/2]f32`, `sin_tbl [T,Dh/2]f32`, `d_optim_scalars[0..1]`, `OptimStepState`, `norm_partials[256]f64`;
-  5. `InputSlot[0..1]` (`d_input_ids, d_targets, d_lp_old, d_adv, d_scalars, d_embed_runs`) and `OutputSlot[0..1]`; 6. **`A_work`** (`max(layer_work_seq, head_work_seq)`, zero intra-layer aliasing):
-     - **Sub-phase 1 (`layer_work`, `[op 0..24]`):** all layer buffers carved **sequentially with no intra-layer overlap** (`carveRegions` over 23 base buffers `x_norm1, x_mid, x_norm2, inv_rms1, inv_rms2, qkv, dqkv, attn_o, attn_proj, mlp_proj, fa_m, fa_logl, fa_delta, dq_acc, dk_acc, dv_acc, gu, dgu, act, d_act, d_attn_o, d_xnorm, rms_part` + 5 LoRA `u_qkv, u_o, u_gu, u_down, lora_du` + 4 QK-Norm `Q_raw, K_raw, inv_q, inv_k` = **`AT_LAYER_WORK_BUFS = 32`** disjoint slots).
+- **Static partition:** every top-level region is carved from ONE `cuMemAlloc` by `at_arena_leaves.aln`
+  (device arena carving checked by `test_at_host_whitebox.aln`; design-model arena carving and disjointness proved
+  in `TrainArenaProofs.lean`; extracted sizing-core totals cross-checked against `diff_planner_check.lean` by
+  `check_extracted.aln`):
+  1. `W_base` (frozen BF16 base in LoRA/GRPO, omitting 2D layer weights when `use_fp8 == 1`; `0 B` in Pretrain);
+  2. `W_bf16`, `W_master_lo` (exact 2-byte/param Split-FP32 low-16 companion; host codec 2^32 round-trip bijection
+     proved over fresh typed extraction in `bench/verify/train_core/TrainPlannerProof.lean`), `O_m`, `O_v`, and `G`
+     (`grad_slab`) (128-element padded trainable slabs);
+  3. `A_ckpt` (`full_layer`: `L * [M, H]` BF16; `none`: `L * (x_in, x_mid, inv_rms1, inv_rms2, qkv, attn_o, fa_m,
+     fa_logl, gu, optional qk_norm, optional u_qkv/u_o/u_gu/u_down)`). When `K == 1` and layer-grad padding is zero,
+     `G` and `A_ckpt` share one opposite-end union region sized so reverse-layer backward never collides (`K > 1`
+     keeps them strictly disjoint);
+  4. **`A_persist`** (whole-step persistent, strictly disjoint from `A_work`): `h_L [M,H]bf16`, `h_final [M,H]bf16`
+     (temporally aliased with `dx_buf_a`), `dh_final [M,H]bf16` (temporally aliased with `dx_buf_b`),
+     `inv_rms_f [M]f32`, `lp_ref [M]f32` (GRPO only), `row_metrics [M,4]f32`, `d_window_accum [8]f64`,
+     `cos_tbl [T,Dh/2]f32`, `sin_tbl [T,Dh/2]f32`, `d_optim_scalars[0..1]`, `OptimStepState`, `norm_partials[256]f64`;
+  5. `InputSlot[0..1]` (`d_input_ids, d_targets, d_lp_old, d_adv, d_scalars, d_embed_runs`) and `OutputSlot[0..1]`;
+  6. **`A_work`** (`max(layer_work, head_work, fp8_lora_proj_stage)`):
+     - **Sub-phase 1 (`layer_work`, `[op 0..24]`):** 30 active layer slots (`AT_LAYER_WORK_BUFS = 32` with aliases
+       `dgu`/`d_act`) packed by a deterministic symmetric-interference interval packer (`at_as_pack_lw`), verified
+       pairwise disjoint on every interfering pair.
      - **Sub-phase 2 (`head_work`, `[op 25..28]`):** overlays offset `0` of `A_work` only during LM-head chunks (after layer `L - 1` writes `A_persist.h_L`, BEFORE final-norm backward writes `A_persist.dx_buf_a`): 2 disjoint slots (`logits_c` + disjoint `dlogits_c_bf16` in GRPO).
-     - With zero overlap inside each sub-phase and every cross-phase tensor (`h_L, h_final, dh_final, dx_buf_a, dx_buf_b, inv_rms_f, lp_ref, row_metrics, d_window_accum`) in `A_persist`, lifetime soundness reduces to `carveRegions_disjoint` + phase separation (`[0..24]` vs `[25..28]`).
+     - **Init/load FP8 projection stage (LoRA/GRPO FP8):** `A_work` is lower-bounded by `max_proj_bf16_bytes` so 2D
+       weight init/load stages directly inside budgeted `A_work` with zero unbudgeted `cuMemAlloc`.
+  7. **Optional Hopper FP8 tail (`use_fp8 == 1`):** `W_fp8`, `W_fp8_t` (1 layer staged in Pretrain; `L` layers
+     persistent in LoRA/GRPO), `fp8_scales`, and `fp8_work` (`2x` activation staging buffers in Pretrain; `1x` in
+     LoRA/GRPO).
 - **Canonical plan equality & per-launch write allowlists (`at_engine_create`, Closes Sol ATG-16, ATG-22):** `at_engine_create` computes `AtArenaPlan canonical` via `at_compute_plan(cfg, &canonical)` (overflow-checked `mul_u64`/`add_u64`, `int32_t` launch bounds) and requires **`memcmp(plan, &canonical, sizeof(AtArenaPlan)) == 0`** against any caller-supplied `plan`
   - `AT_ERR_PLAN_INVALID` on ANY deviation (including aligned in-bounds overlaps such as `off_grad == off_w_base`; Gate A has an explicit aligned-overlap negative test).
   - It also verifies BOTH **source (read) AND destination (write)** strided `[base, base + (rows-1)*ld*bpe + cols*bpe)` spans against owning region bounds and `total_slab_bytes`, lowered read-after-write / stream-event dependencies, and exact per-pass writable sub-field allowlists:
   - `pi_ref` pass: `A_work`, `A_persist.{dx_buf_a, dx_buf_b, h_L, h_final, inv_rms_f, lp_ref, OptimStepState.found_nonfinite}` ONLY (never `A_ckpt`, `W_*`, `G`, `O_*`, or committed `OptimStepState.{step, b1_pow, b2_pow}`). Policy fwd/bwd: `A_work`, `A_ckpt`, `A_persist.{h_L, h_final, dh_final, dx_buf_a, dx_buf_b, inv_rms_f, row_metrics, d_window_accum, OptimStepState.found_nonfinite}`, `G[trainable]` ONLY.
   - Optimizer launch 1 (`k_flat_grad_norm_part`): `A_persist.norm_partials[0..255]`, `OptimStepState.found_nonfinite` ONLY. Launch 2 (`k_flat_grad_norm_finish`): `OptimStepState.{clip_coef, cand_step, cand_b1_pow, cand_b2_pow, cand_bc1_f32, cand_inv_sqrt_bc2_f32, found_nonfinite}`, `OutputSlot[os].{loss, z_loss, kl_mean, clip_frac, grad_norm}` ONLY.
-  - Launch 3 (`k_flat_adamw_validate`): `OptimStepState.found_nonfinite` ONLY (read-only on weights, grads, moments, committed step). Launch 4 (`k_flat_adamw_commit`): `W_bf16`, `W_master`, `G[trainable]`, `O_m`, `O_v`, `OptimStepState.{step, b1_pow, b2_pow}`, `OutputSlot[os].{optim_step, found_nonfinite, step_skipped}` ONLY (never `W_base`).
-- **Startup VRAM admission & exact integer-byte ledger (Closes Sol ATG-15):** `admission_bytes = total_slab_bytes + cublaslt_workspace_bytes (33,554,432 B)` must satisfy `admission_bytes <= vram_budget_bytes` when `vram_budget_bytes > 0`, else (`vram_budget_bytes == 0`) `<= 95%` of live `cudaMemGetInfo` free bytes.
+  - Launch 3 (`k_flat_adamw_validate`): `OptimStepState.found_nonfinite` ONLY (read-only on weights, grads, moments,
+    committed step). Launch 4 (`k_flat_adamw_commit`): `W_bf16`, `W_master_lo`, `G[trainable]`, `O_m`, `O_v`,
+    `OptimStepState.{step, b1_pow, b2_pow}`, `OutputSlot[os].{optim_step, found_nonfinite, step_skipped}` ONLY
+    (never `W_base`).
+- **Startup VRAM admission & exact integer-byte ledger (Closes ATG-15):**
+  `admission_bytes = total_slab_bytes + cublaslt_workspace_bytes (33,554,432 B)` must satisfy
+  `admission_bytes <= vram_budget_bytes` when `vram_budget_bytes > 0`, else (`vram_budget_bytes == 0`) `<= 95%` of
+  live `cuMemGetInfo` free bytes.
   - Input slot: `alignUp256(M*4 [ids] + M*4 [targets] + (mode==GRPO ? M*8 [lp_old+adv] : 0) + (3*M+2)*4 [embed_runs] + 256 [scalars])`; output slot `256 B` each (x2). Verified presets (`OutputSlot = 256 B x 2` in all):
-  - **W1 (`1B` `tie=1`, `B=4, T=2048`, `none`):** `WGO = 22,244,659,200 B`, `A_ckpt = 6,745,489,408 B`, `A_persist = 168,465,152 B`, `InputSlot = 164,352 B x 2`, `A_work = 1,279,164,416 B` (`layer = 1,279,164,416 B`, `head = 262,668,288 B`) -> **`slab = 30,438,107,392 B (28.348 GiB)`**, **`admission = 30,471,661,824 B (28.379 GiB)`**.
-  - **W1 (`1B` `tie=1`, `B=4, T=2048`, `full`):** `WGO = 22,244,659,200 B`, `A_ckpt = 536,870,912 B`, `A_persist = 168,465,152 B`, `InputSlot = 164,352 B x 2`, `A_work = 1,279,164,416 B` -> **`slab = 24,229,488,896 B (22.565 GiB)`**, **`admission = 24,263,043,328 B (22.597 GiB)`**.
-  - **W2 (`3B` `tie=1`, `B=2, T=2048`, `full`):** `WGO = 57,829,496,832 B`, `A_ckpt = 704,643,072 B`, `A_persist = 126,964,480 B`, `InputSlot = 82,432 B x 2`, `A_work = 774,291,456 B` (`head = 262,668,288 B`) -> **`slab = 59,435,561,216 B (55.354 GiB)`**, **`admission = 59,469,115,648 B (55.385 GiB)`**.
-  - **W3 (`Llama-3.1-8B` LoRA SFT `r=16`, `B=4, T=2048`, `full`):** `WGO = 16,815,497,216 B`, `A_ckpt = 2,147,483,648 B`, `A_persist = 336,761,600 B`, `InputSlot = 164,352 B x 2`, `A_work = 2,356,412,416 B` (`head = 262,668,288 B`) -> **`slab = 21,656,484,096 B (20.169 GiB)`**, **`admission = 21,690,038,528 B (20.200 GiB)`**.
-  - **W4 (`Llama-3.1-8B` GRPO `r=16`, `P=4, G=8, T=512`, `full`, `C=512`):** `WGO = 16,815,497,216 B`, `A_ckpt = 4,294,967,296 B`, `A_persist = 671,748,864 B`, `InputSlot = 459,264 B x 2`, `A_work = 4,711,055,360 B` (`layer = 4,711,055,360 B`, `head = 394,002,432 B`) -> **`slab = 26,494,187,776 B (24.675 GiB)`**, **`admission = 26,527,742,208 B (24.706 GiB)`**.
+  - **W1 (`1B` `tie=1`, `B=4, T=2048`, `none`):** BF16 **`slab = 23,233,829,120 B (21.638 GiB)`**,
+    **`admission = 23,267,383,552 B (21.669 GiB)`**; Hopper FP8 **`slab = 23,623,900,160 B (22.001 GiB)`**.
+  - **W1 (`1B` `tie=1`, `B=4, T=2048`, `full`):** BF16 **`slab = 20,497,635,584 B (19.090 GiB)`**,
+    **`admission = 20,531,190,016 B (19.121 GiB)`**; Hopper FP8 **`slab = 20,887,706,624 B (19.453 GiB)`**.
+  - **W2 (`3B` `tie=1`, `B=2, T=2048`, `full`):** BF16 **`slab = 51,850,713,344 B (48.290 GiB)`**,
+    **`admission = 51,884,267,776 B (48.321 GiB)`**; Hopper FP8 **`slab = 52,186,258,944 B (48.602 GiB)`**.
+  - **W3 (`Llama-3.1-8B` LoRA SFT `r=16`, `B=4, T=2048`, `full`):** BF16 **`slab = 19,997,964,544 B (18.625 GiB)`**,
+    **`admission = 20,031,518,976 B (18.656 GiB)`**; Hopper FP8 **`slab = 20,232,846,848 B (18.843 GiB)`**.
+  - **W4 (`Llama-3.1-8B` GRPO `r=16`, `P=4, G=8, T=512`, `full`, `C=512`):** BF16
+    **`slab = 23,425,333,504 B (21.817 GiB)`**, **`admission = 23,458,887,936 B (21.848 GiB)`**; Hopper FP8
+    **`slab = 23,895,096,832 B (22.254 GiB)`**.
 
 ## 5. Race-Free 2-Slot Double-Buffered CUDA Graph Protocol (Closes Sol ATG-31)
 

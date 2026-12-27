@@ -1822,7 +1822,8 @@
            (all (fx+ proofs (fx+ (map-count cnts "generated") (fx+ (map-count cnts "support-lib") (map-count cnts "negative-fixture"))))))
       (list (cat "- **Current `--provenance-audit` snapshot:** `" (str all) "` files")
             (cat "  - " (c "generated") " generated: " (c "extracted-typed") " `extracted-typed`, " (c "extracted-boxed") " `extracted-boxed`, " (c "generated-support") " preludes and certificates")
-            (cat "  - `" (str proofs) "` proof files: " (c "proof-of-extracted") " `proof-of-extracted`, " (c "proof-of-unshipped") " `proof-of-unshipped`, " (c "pinned-model") " `pinned-model`, "
+            (cat "  - `" (str proofs) "` proof files: " (c "proof-of-extracted") " `proof-of-extracted`, "
+                 (c "proof-of-unshipped") " `proof-of-unshipped`, " (c "pinned-model") " `pinned-model`,\n    "
                  (c "design-model-only") " `design-model-only`, " (c "support-proof") " support proofs"))))
 
   ;; Errors for the lines of ls that the inventory page doc lacks.

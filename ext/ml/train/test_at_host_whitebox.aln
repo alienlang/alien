@@ -7,6 +7,11 @@
 ;;; engine-destroy quarantine decision. AtConfig (176 B) and AtArenaPlan (1136 B) are pinned by byte offsets.
 
 (import f32_math :as fm)
+(import train_planner :as tp)
+(import train_planner_core :as tpc)
+(import at_cuda_ffi :as cu)
+(import str :as s)
+(import sh :as sh)
 
 (extern-c x-add-u64 "at_as_add_u64" ((a u64) (b u64) (out c-ptr) (n i64)) -> i64)
 (extern-c x-mul-u64 "at_as_mul_u64" ((a u64) (b u64) (out c-ptr) (n i64)) -> i64)
@@ -14,6 +19,8 @@
 (extern-c x-carve-u64 "at_as_carve_u64" ((io3 c-ptr) (n i64) (raw u64)) -> i64)
 (extern-c x-compute-plan "at_as_compute_plan"
   ((cfg c-ptr) (cn i64) (sub c-ptr) (sn i64) (plan c-ptr) (pn i64)) -> i64)
+(extern-c x-compute-sublayouts "at_as_compute_sublayouts" ((cfg c-ptr) (cn i64) (sub c-ptr) (sn i64)) -> i64)
+(extern-c x-shared-gc-bound "at_as_shared_gc_bound" ((l u64) (ldb u64) (gl u64) (cl u64) (lc u64)) -> i64)
 (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c x-free "free" ((p c-ptr)) -> void)
 
@@ -199,16 +206,75 @@
        (not (u64> off total))
        (not (u64> sz (u64- total off)))))
 
-;; Walks the 17 top-level slab regions in order; returns the final end offset or U64_MAX on any violation.
-(def- walk-regions ((plan int) (i i64) (prev int) (total int)) -> int (!io !ffi)
-  (if (fx>= i 17)
-    prev
-    (let* ((ooff (if (fx< i 13) (fx+ 40 (fx* i 16)) (fx+ 1064 (fx* (fx- i 13) 16))))
-           (off (pu plan ooff))
-           (sz (pu plan (fx+ ooff 8))))
-      (if (region-ok off sz prev total)
-        (walk-regions plan (fx+ i 1) (u64+ off sz) total)
-        (U64_MAX)))))
+;; Symmetric 32-bit lifetime interference bitmasks matching at_arena_leaves.aln.
+(def- lw-mask ((ckpt i64) (bid i64)) -> i64
+  (if (fx= ckpt 1)
+    (case bid
+      (0 4294311934) (1 4293201853) (2 4293201339) (3 4294311927)
+      (4 4293201327) (5 4294311327) (6 4175486985) (7 4294311231)
+      (8 4051700927) (9 67371019) (10 4294310335) (11 4294309311)
+      (12 4036029609) (13 4040219881) (14 4040211689) (15 4040195305)
+      (16 4293135551) (18 4286647999) (20 4185980073) (21 4223732991)
+      (22 4188138751) (23 4285922815) (24 4277472703) (25 4255452351)
+      (26 4219801279) (27 4160031999) (28 4025875967) (29 3757440511)
+      (30 3220569599) (31 2146827775) (else 0))
+    (case bid
+      (0 140509802) (1 328477) (2 140574994) (3 515)
+      (4 262) (5 4026535041) (6 140566529) (7 3360)
+      (8 150) (9 262155) (10 2208) (11 1184)
+      (12 1105920) (13 5296192) (14 5288000) (15 5271616)
+      (16 262150) (18 134283778) (20 134279168) (21 138412101)
+      (22 136372293) (27 7602245) (28 3758096416) (29 3489660960)
+      (30 2952790048) (31 1879048224) (else 0))))
+
+;; Walks physical non-shared top-level slab regions in layout order (Grad+A_ckpt verified as shared union).
+(def- walk-regions ((plan int) (total int)) -> bool (!io !ffi)
+  (let* ((o0 (pu plan 40)) (s0 (pu plan 48)) (e0 (u64+ o0 s0))
+         (o1 (pu plan 56)) (s1 (pu plan 64)) (e1 (u64+ o1 s1))
+         (o2 (pu plan 72)) (s2 (pu plan 80)) (e2 (u64+ o2 s2))
+         (om (pu plan 104)) (sm (pu plan 112)) (em (u64+ om sm))
+         (ov (pu plan 120)) (sv (pu plan 128)) (ev (u64+ ov sv))
+         (og (pu plan 88)) (sg (pu plan 96)) (eg (u64+ og sg))
+         (oc (pu plan 136)) (sc (pu plan 144)) (ec (u64+ oc sc))
+         (egc (if (u64< eg ec) ec eg))
+         (op (pu plan 152)) (sp (pu plan 160)) (ep (u64+ op sp))
+         (oi0 (pu plan 168)) (si0 (pu plan 176)) (ei0 (u64+ oi0 si0))
+         (oi1 (pu plan 184)) (si1 (pu plan 192)) (ei1 (u64+ oi1 si1))
+         (oo0 (pu plan 200)) (so0 (pu plan 208)) (eo0 (u64+ oo0 so0))
+         (oo1 (pu plan 216)) (so1 (pu plan 224)) (eo1 (u64+ oo1 so1))
+         (ow (pu plan 232)) (sw (pu plan 240)) (ew (u64+ ow sw))
+         (of0 (pu plan 1064)) (sf0 (pu plan 1072)) (ef0 (u64+ of0 sf0))
+         (of1 (pu plan 1080)) (sf1 (pu plan 1088)) (ef1 (u64+ of1 sf1))
+         (of2 (pu plan 1096)) (sf2 (pu plan 1104)) (ef2 (u64+ of2 sf2))
+         (of3 (pu plan 1112)) (sf3 (pu plan 1120)) (ef3 (u64+ of3 sf3)))
+    (and (region-ok o0 s0 0 total) (region-ok o1 s1 e0 total) (region-ok o2 s2 e1 total)
+         (region-ok om sm e2 total) (region-ok ov sv em total)
+         (region-ok og sg ev total) (region-ok oc sc ev total)
+         (region-ok op sp egc total) (region-ok oi0 si0 ep total) (region-ok oi1 si1 ei0 total)
+         (region-ok oo0 so0 ei1 total) (region-ok oo1 so1 eo0 total) (region-ok ow sw eo1 total)
+         (region-ok of0 sf0 ew total) (region-ok of1 sf1 ef0 total)
+         (region-ok of2 sf2 ef1 total) (region-ok of3 sf3 ef2 total)
+         (u64= ef3 total))))
+
+;; Verifies pairwise byte-disjointness of all interfering layer_bufs[0..31] + 256B alignment & containment.
+(def- check-lw-pair ((plan int) (ckpt i64) (a i64) (b i64) (oa int) (sa int) (mask i64)) -> bool (!io !ffi)
+  (if (fx>= b 32)
+    t
+    (let* ((ob (pu plan (fx+ 248 (fx* b 24))))
+           (sb (pu plan (fx+ 248 (fx+ (fx* b 24) 8))))
+           (inter (and (not (u64= sb 0)) (not (fx= (fxand (fxshr mask b) 1) 0))))
+           (ov (and inter (u64< oa (u64+ ob sb)) (u64< ob (u64+ oa sa)))))
+      (if ov nil (check-lw-pair plan ckpt a (fx+ b 1) oa sa mask)))))
+
+(def- walk-lw-spans ((plan int) (ckpt i64) (a i64) (bound int)) -> bool (!io !ffi)
+  (if (fx>= a 32)
+    t
+    (let* ((oa (pu plan (fx+ 248 (fx* a 24))))
+           (sa (pu plan (fx+ 248 (fx+ (fx* a 24) 8)))))
+      (if (and (region-ok oa sa 0 bound)
+               (or (u64= sa 0) (check-lw-pair plan ckpt a (fx+ a 1) oa sa (lw-mask ckpt a))))
+        (walk-lw-spans plan ckpt (fx+ a 1) bound)
+        nil))))
 
 ;; Walks cnt AtBufSpan records at base (24 B each) bounded by sz-work; returns true iff all are ordered/aligned.
 (def- walk-spans ((plan int) (base i64) (i i64) (cnt i64) (prev int) (bound int)) -> bool (!io !ffi)
@@ -220,13 +286,12 @@
         (walk-spans plan base (fx+ i 1) cnt (u64+ off sz) bound)
         nil))))
 
-;; Mirrors verify_plan_invariants: slab regions, 32 layer buffers, and 2 head buffers are disjoint/aligned.
-(def- verify-plan ((plan int) (name str)) -> i64 (!io !ffi)
+;; Mirrors verify_plan_invariants: slab regions, interval-colored 32 layer buffers, and 2 head buffers.
+(def- verify-plan ((plan int) (ckpt i64) (name str)) -> i64 (!io !ffi)
   (let* ((total (pu plan 1128))
          (swork (pu plan 240))
-         (end (walk-regions plan 0 0 total))
-         (ok (and (u64= end total)
-                  (walk-spans plan 248 0 32 0 swork)
+         (ok (and (walk-regions plan total)
+                  (walk-lw-spans plan ckpt 0 swork)
                   (walk-spans plan 1016 0 2 0 swork))))
     (check ok name)))
 
@@ -250,27 +315,31 @@
 ;; Section 2 preset table row: (name mode L H I nh nkv Dh V tie B T r ckpt qkn fp8 exp-slab).
 (def- presets () -> any
   (list
-    (vec "W1_1B_none_bf16" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 0 0 0 30438107392)
-    (vec "W1_1B_full_bf16" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 1 0 0 24229488896)
-    (vec "W2_3B_full_bf16" 0 28 3072 8192 24 8 128 128256 1 2 2048 0 1 0 0 59435561216)
-    (vec "W3_8B_lora_bf16" 1 32 4096 14336 32 8 128 128256 0 4 2048 16 1 0 0 21656484096)
-    (vec "W4_8B_grpo_bf16" 2 32 4096 14336 32 8 128 128256 0 32 512 16 1 0 0 26494187776)
-    (vec "W1_1B_none_fp8" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 0 0 1 32786918400)
-    (vec "W1_1B_full_fp8" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 1 0 1 26578299904)
-    (vec "W2_3B_full_fp8" 0 28 3072 8192 24 8 128 128256 1 2 2048 0 1 0 1 65274033664)
-    (vec "W3_8B_lora_fp8" 1 32 4096 14336 32 8 128 128256 0 4 2048 16 1 0 1 35850010112)
-    (vec "W4_8B_grpo_fp8" 2 32 4096 14336 32 8 128 128256 0 32 512 16 1 0 1 40922594816)
-    (vec "edge_lora_t3" 1 1 128 256 2 2 64 256 0 1 3 8 0 1 0 881408)
-    (vec "edge_h64_dh128" 0 1 64 128 1 1 128 128 0 1 1 0 0 1 0 1415680)))
+    (vec "W1_1B_none_bf16" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 0 0 0 23233829120)
+    (vec "W1_1B_full_bf16" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 1 0 0 20497635584)
+    (vec "W2_3B_full_bf16" 0 28 3072 8192 24 8 128 128256 1 2 2048 0 1 0 0 51850713344)
+    (vec "W3_8B_lora_bf16" 1 32 4096 14336 32 8 128 128256 0 4 2048 16 1 0 0 19997964544)
+    (vec "W4_8B_grpo_bf16" 2 32 4096 14336 32 8 128 128256 0 32 512 16 1 0 0 23425333504)
+    (vec "W1_1B_none_fp8" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 0 0 1 23623900160)
+    (vec "W1_1B_full_fp8" 0 16 2048 8192 32 8 64 128256 1 4 2048 0 1 0 1 20887706624)
+    (vec "W2_3B_full_fp8" 0 28 3072 8192 24 8 128 128256 1 2 2048 0 1 0 1 52186258944)
+    (vec "W3_8B_lora_fp8" 1 32 4096 14336 32 8 128 128256 0 4 2048 16 1 0 1 20232846848)
+    (vec "W4_8B_grpo_fp8" 2 32 4096 14336 32 8 128 128256 0 32 512 16 1 0 1 23895096832)
+    (vec "edge_lora_t3" 1 1 128 256 2 2 64 256 0 1 3 8 0 1 0 822784)
+    (vec "edge_h64_dh128" 0 1 64 128 1 1 128 128 0 1 1 0 0 1 0 1259776)))
+
+;; Build the live ABI config from a preset row.
+(def- preset-cfg ((p any)) -> int (!io !ffi)
+  (base-cfg (at p 1) (at p 2) (at p 3) (at p 4) (at p 5) (at p 6) (at p 7) (at p 8)
+            (at p 9) (at p 10) (at p 11) (at p 12) (at p 13) (at p 14) (at p 15)))
 
 ;; Runs one preset row: exact slab byte parity plus plan invariants; returns its failure count.
 (def- run-preset ((p any)) -> i64 (!io !ffi)
-  (let* ((cfg (base-cfg (at p 1) (at p 2) (at p 3) (at p 4) (at p 5) (at p 6) (at p 7) (at p 8)
-                        (at p 9) (at p 10) (at p 11) (at p 12) (at p 13) (at p 14) (at p 15)))
+  (let* ((cfg (preset-cfg p))
          (plan (x-calloc 1 (AT_PLAN_BYTES)))
          (rc (plan-rc cfg plan))
          (f0 (check (and (fx= rc (AT_OK)) (u64= (pu plan 1128) (at p 16))) (at p 0)))
-         (f1 (verify-plan plan (at p 0))))
+         (f1 (verify-plan plan (at p 13) (at p 0))))
     (progn (x-free cfg) (x-free plan) (fx+ f0 f1))))
 
 ;; Runs every preset row from list ps, summing failures.
@@ -308,6 +377,35 @@
       (x-free c) (x-free p) (x-free b1) (x-free b2) (x-free b3) (x-free b4) (x-free b5)
       (x-free b6) (x-free b7) (x-free b8) (x-free b9)
       (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ (fx+ (fx+ f4 f5) (fx+ f6 f7)) (fx+ f8 f9))))))
+
+;; Confirm that the config and sublayouts fit before expecting a plan-level sizing error.
+(def- check-sharing-overflow ((cfg int) (sub int) (plan int) (mode str)) -> i64 (!io !ffi)
+  (let ((rc (x-compute-sublayouts cfg (AT_CFG_BYTES) sub (AT_SUB_BYTES))))
+    (check (and (fx= rc (AT_OK))
+                (fx= (plan-rc cfg plan) (AT_ERR_BOUNDS))
+                ;; A later carve could also overflow, but not before the planner wrote Grad's size.
+                (u64= (pu plan 96) 0))
+           (cat mode ": reject sharing overflow before recording Grad"))))
+
+;; Reject checkpoint-sharing overflow with otherwise valid Pretrain, LoRA and GRPO configs.
+(def- sec-share-overflow () -> i64 (!io !ffi)
+  (let* ((p (x-calloc 1 (AT_PLAN_BYTES)))
+         (sub (x-calloc 1 (AT_SUB_BYTES)))
+         (pretrain (base-cfg 0 32 8192 134215680 1 1 128 1024 0 1000 1073690 0 0 0 0))
+         (lora (base-cfg 1 32 8192 134215592 1 1 64 1024 0 1000 1073690 64 0 1 0))
+         (grpo (base-cfg 2 32 8192 134215592 1 1 64 1024 0 1000 1073690 64 0 1 0))
+         (f0 (check-sharing-overflow pretrain sub p "Pretrain"))
+         (f1 (check-sharing-overflow lora sub p "LoRA"))
+         (f2 (check-sharing-overflow grpo sub p "GRPO"))
+         ;; Each product fits; the final f0 or f1 addition wraps with a zero gradient prefix.
+         (f3 (check (= (x-shared-gc-bound 2 0 1024 9223372036854775552 18446744073709551104) -1)
+                    "sharing rejects f0 carry with zero prefix"))
+         (f4 (check (= (x-shared-gc-bound 2 0 9223372036854775552 1024 2048) -1)
+                    "sharing rejects f1 carry with zero prefix"))
+         (f5 (check (= (x-shared-gc-bound 2 0 9223372036854775808 256 512) -1)
+                    "sharing rejects layer-gradient product overflow")))
+    (progn (x-free p) (x-free sub) (x-free pretrain) (x-free lora) (x-free grpo)
+           (fx+ (fx+ f0 f1) (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
 
 ;; Section 4: reference FFI handle decode, 64-bit sync_after, and double lr guards.
 (def- sec-ffi-guards () -> i64 (!io !ffi)
@@ -402,13 +500,238 @@
                     "prod at_engine_destroy_sync_ok quarantines when s_compute sync fails")))
     (fx+ (fx+ f0 f1) (fx+ f2 (fx+ f3 f4)))))
 
+;; Section 7: CPU VRAM-optimization certification (Split-FP32 parity, interference symmetry,
+;; reverse-layer Grad/A_ckpt non-collision for K=1 and full disjointness for K=2, and PyTorch VRAM beat).
+;; Exercise the same codec used by host load/dump, without converting through f64.
+(def- split-fp32-roundtrip-bits ((u i64)) -> i64
+  (tpc/split-fp32-unpack (tpc/split-fp32-pack-bf16 u) (tpc/split-fp32-pack-lo16 u)))
+
+(def- split-fp32-f64 ((x f64)) -> f64
+  (let ((u (fxand (f64->f32-bits x) 4294967295)))
+    (f32-bits->f64 (split-fp32-roundtrip-bits u))))
+
+(def- mask-sym-pair ((ckpt i64) (a i64) (b i64)) -> bool
+  (cond
+    ((fx>= a 32) t)
+    ((fx>= b 32) (mask-sym-pair ckpt (fx+ a 1) 0))
+    (t
+     (let* ((ma (lw-mask ckpt a))
+            (mb (lw-mask ckpt b))
+            (ab (fxand (fxshr ma b) 1))
+            (ba (fxand (fxshr mb a) 1))
+            (ok (if (fx= a b) (fx= ab 0) (fx= ab ba))))
+       (if ok (mask-sym-pair ckpt a (fx+ b 1)) nil)))))
+
+(def- check-grad-ckpt-layers ((og int) (oc int) (ldb-b int) (gl-b int) (cl-b int) (k i64) (nl i64)) -> bool
+  (if (fx>= k nl)
+    t
+    (let* ((g-hi (u64+ og (u64+ ldb-b (u64* (fx+ k 1) gl-b))))
+           (c-lo (u64+ oc (u64* k cl-b))))
+      (if (u64> g-hi c-lo) nil (check-grad-ckpt-layers og oc ldb-b gl-b cl-b (fx+ k 1) nl)))))
+
+(def- verify-grad-ckpt-k1 ((mode i64) (nl i64) (h i64) (inter i64) (nh i64) (nkv i64) (dh i64) (v i64)
+                           (tie i64) (b i64) (tt i64) (r i64) (ckpt i64) (fp8 i64)) -> bool (!io !ffi)
+  (let* ((cfg (base-cfg mode nl h inter nh nkv dh v tie b tt r ckpt 0 fp8))
+         (sub (x-calloc 1 (AT_SUB_BYTES)))
+         (plan (x-calloc 1 (AT_PLAN_BYTES)))
+         (rc (x-compute-plan cfg (AT_CFG_BYTES) sub (AT_SUB_BYTES) plan (AT_PLAN_BYTES)))
+         (og (pu plan 88)) (oc (pu plan 136))
+         (ldb-b (if (fx= mode 0) (u64* (ffi-read-u64 sub 56) 4) 0))
+         (gl-b (if (fx= mode 0) (u64* (ffi-read-u64 sub 48) 4) (u64* (ffi-read-u64 sub 120) 4)))
+         (cl-b (ffi-read-u64 sub 576))
+         (ok-k1 (and (fx= rc (AT_OK)) (check-grad-ckpt-layers og oc ldb-b gl-b cl-b 0 nl)))
+         ;; Also verify K=2 (grad_accum_steps=2) keeps Grad and A_ckpt 100% disjoint!
+         (_ (cfg-set! cfg 16 2))
+         (rc2 (x-compute-plan cfg (AT_CFG_BYTES) sub (AT_SUB_BYTES) plan (AT_PLAN_BYTES)))
+         (og2 (pu plan 88)) (sg2 (pu plan 96)) (oc2 (pu plan 136))
+         (ok-k2 (and (fx= rc2 (AT_OK)) (not (u64< oc2 (u64+ og2 sg2))))))
+    (progn (x-free cfg) (x-free sub) (x-free plan) (and ok-k1 ok-k2))))
+
+(def- adamw-parity-loop ((step i64) (n i64) (w-ref f64) (m-ref f64) (v-ref f64)
+                         (w-sp f64) (m-sp f64) (v-sp f64)) -> f64
+  (if (fx>= step n)
+    (let ((d (f64- w-ref w-sp))) (if (f64< d 0.0) (f64- 0.0 d) d))
+    (let* ((g (r32 (f64* 0.013 (f64+ 1.0 (f64 (fxmod step 5))))))
+           (lr 0.0003) (b1 0.9) (b2 0.95) (eps 1e-8) (wd 0.1)
+           (m1 (r32 (f64+ (f64* b1 m-ref) (f64* (f64- 1.0 b1) g))))
+           (v1 (r32 (f64+ (f64* b2 v-ref) (f64* (f64* (f64- 1.0 b2) g) g))))
+           (w1 (r32 (f64- (f64* w-ref (f64- 1.0 (f64* lr wd))) (f64* lr (f64/ m1 (f64+ (r32 (f64sqrt v1)) eps))))))
+           (ms1 (r32 (f64+ (f64* b1 m-sp) (f64* (f64- 1.0 b1) g))))
+           (vs1 (r32 (f64+ (f64* b2 v-sp) (f64* (f64* (f64- 1.0 b2) g) g))))
+           (ws1 (split-fp32-f64 (r32 (f64- (f64* w-sp (f64- 1.0 (f64* lr wd)))
+                                           (f64* lr (f64/ ms1 (f64+ (r32 (f64sqrt vs1)) eps))))))))
+      (adamw-parity-loop (fx+ step 1) n w1 m1 v1 ws1 ms1 vs1))))
+
+;; Compare the live slab and its admission cost (slab plus the engine's cuBLASLt workspace) to measured caps.
+(def- check-vram-caps ((rows any) (caps (list i64)) (fails i64)) -> i64 (!io !ffi)
+  (if (null caps)
+    fails
+    (let* ((row (car rows))
+           (cfg (preset-cfg row))
+           (plan (x-calloc 1 (AT_PLAN_BYTES)))
+           (rc (plan-rc cfg plan))
+           (slab (pu plan 1128))
+           (admission (u64+ slab (cu/AT_CUBLASLT_WORKSPACE_BYTES)))
+           (cap (car caps))
+           (f (check (and (fx= rc (AT_OK)) (u64< slab cap) (u64< admission cap))
+                     (cat (at row 0) ": live slab and admission below minimum PyTorch allocation"))))
+      (progn (x-free cfg) (x-free plan)
+             (check-vram-caps (cdr rows) (cdr caps) (fx+ fails f))))))
+
+;; Exercise the codec, packing decisions and representative arena footprints on the CPU.
+(def- sec-vram-cert () -> i64 (!io !ffi)
+  (let* (;; 7a: Raw codec round trips even/odd midpoint ties and preserves every payload bit.
+         (u-pos0 0) (u-neg0 2147483648) (u-one 1065353216) (u-neg1 3212836864)
+         (u-sub 1) (u-nontie 1065385983) (u-carry 3212902399)
+         (u-odd-tie 3212935168) (u-even-tie 1065385984) (u-bfmax 2139029504)
+         (ok-rt (and (fx= (split-fp32-roundtrip-bits u-pos0) u-pos0)
+                     (fx= (split-fp32-roundtrip-bits u-neg0) u-neg0)
+                     (fx= (split-fp32-roundtrip-bits u-one) u-one)
+                     (fx= (split-fp32-roundtrip-bits u-neg1) u-neg1)
+                     (fx= (split-fp32-roundtrip-bits u-sub) u-sub)
+                     (fx= (split-fp32-roundtrip-bits u-nontie) u-nontie)
+                     (fx= (split-fp32-roundtrip-bits u-carry) u-carry)
+                     (fx= (split-fp32-roundtrip-bits u-odd-tie) u-odd-tie)
+                     (fx= (split-fp32-roundtrip-bits u-even-tie) u-even-tie)
+                     (fx= (split-fp32-roundtrip-bits u-bfmax) u-bfmax)
+                     (fx= (split-fp32-roundtrip-bits 2139095040) 2139095040)  ;; +Inf
+                     (fx= (split-fp32-roundtrip-bits 4286578688) 4286578688)  ;; -Inf
+                     (fx= (split-fp32-roundtrip-bits 2139127808) 2139127808)  ;; NaN payload midpoint
+                     (fx= (split-fp32-roundtrip-bits 4294967295) 4294967295))) ;; NaN wrap
+         (f0 (check ok-rt "Split-FP32 raw codec: 0 mismatches on 14 edge patterns"))
+         (err20 (adamw-parity-loop 0 20 (r32 0.0173192) 0.0 0.0 (split-fp32-f64 0.0173192) 0.0 0.0))
+         (f1 (check (f64= err20 0.0) "Split-FP32 CPU AdamW model: exact after 20 steps"))
+         ;; 7b: Interference bitmask symmetry & zero self-loops for both ckpt=0 and ckpt=1
+         (f2 (check (and (mask-sym-pair 0 0 0) (mask-sym-pair 1 0 0))
+                    "interval-graph interference bitmasks symmetric with zero self-loops (ckpt=0 & ckpt=1)"))
+         ;; 7c: Reverse-layer Grad/A_ckpt non-collision across all layers for K=1 and disjointness for K=2
+         (f3 (check (and (verify-grad-ckpt-k1 0 16 2048 8192 32 8 64 128256 1 4 2048 0 0 0)
+                         (verify-grad-ckpt-k1 0 16 2048 8192 32 8 64 128256 1 4 2048 0 1 0)
+                         (verify-grad-ckpt-k1 0 28 3072 8192 24 8 128 128256 1 2 2048 0 1 0)
+                         (verify-grad-ckpt-k1 1 32 4096 14336 32 8 128 128256 0 4 2048 16 1 0)
+                         (verify-grad-ckpt-k1 2 32 4096 14336 32 8 128 128256 0 32 512 16 1 1))
+                    "reverse-layer Grad/A_ckpt zero-collision for K=1 and full disjointness for K=2 (W1..W4)"))
+         ;; 7d: Minimum PyTorch allocated bytes for the ten workload rows, in preset order.
+         (f4 (check-vram-caps (presets)
+               (list 30625264435 21350282199 53774064353 24105503948 30196840366
+                     27026082857 21350282199 53852447211 24105503948 30196840366) 0)))
+    (fx+ (fx+ f0 f1) (fx+ f2 (fx+ f3 f4)))))
+
+;; Locate and read bench/ml/train/gate_a_parity.aln from either repo root or ext/ml/train.
+(def- read-gate-a-src () -> str (!io !fs-ro)
+  (cond
+    ((sh/file-p "../../../bench/ml/train/gate_a_parity.aln")
+     (read-file "../../../bench/ml/train/gate_a_parity.aln"))
+    ((sh/file-p "bench/ml/train/gate_a_parity.aln")
+     (read-file "bench/ml/train/gate_a_parity.aln"))
+    (t "")))
+
+;; Net parenthesis balance (count of '(' minus ')') in s, starting at index i.
+(def- paren-delta ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (slice s i (fx+ i 1))))
+      (paren-delta s (fx+ i 1)
+        (cond ((equal c "(") (fx+ acc 1))
+              ((equal c ")") (fx- acc 1))
+              (t acc))))))
+
+;; Collect the Alien case row starting at the line containing needle (handles single-line or reflowed rows).
+(def- collect-gate-a-row-body ((lines (list str)) (depth i64) (acc str)) -> str
+  (if (null lines)
+    acc
+    (let* ((t (s/trim (car lines)))
+           (nd (fx+ depth (paren-delta t 0 0)))
+           (next (if (equal acc "") t (cat acc " " t))))
+      (if (fx<= nd 0)
+        next
+        (collect-gate-a-row-body (cdr lines) nd next)))))
+
+(def- find-gate-a-row ((lines (list str)) (needle str)) -> str
+  (cond
+    ((null lines) "")
+    ((s/contains (car lines) needle)
+     (let* ((t (s/trim (car lines)))
+            (d0 (if (s/starts-with t "(") 0 1)))
+       (collect-gate-a-row-body lines d0 "")))
+    (t (find-gate-a-row (cdr lines) needle))))
+
+;; Verify one FP8 preset against live at_as_compute_plan: exact buffer count (2 for Pretrain, 1 for LoRA/GRPO)
+;; and exact total + 4-tuple FP8 tail parity with bench/ml/train/gate_a_parity.aln.
+(def- check-fp8-gate-a-row ((p any) (ga-lines (list str))) -> i64 (!io !ffi)
+  (let* ((name (at p 0))
+         (mode (at p 1))
+         (cfg (preset-cfg p))
+         (sub (x-calloc 1 (AT_SUB_BYTES)))
+         (plan (x-calloc 1 (AT_PLAN_BYTES)))
+         (rc (x-compute-plan cfg (AT_CFG_BYTES) sub (AT_SUB_BYTES) plan (AT_PLAN_BYTES)))
+         (total (pu plan 1128))
+         (sz-w (pu plan 1072))
+         (sz-wt (pu plan 1088))
+         (sz-sc (pu plan 1104))
+         (sz-wk (pu plan 1120))
+         (act-b (ffi-read-u64 sub 304))
+         (want-nbufs (if (fx= mode 0) 2 1))
+         (nbufs-ok (and (fx= rc (AT_OK)) (u64= sz-wk (u64* want-nbufs act-b))))
+         (w1-pin-ok (if (equal name "W1_1B_none_fp8")
+                      (and (u64= sz-wk 268435456) (u64= total 23623900160) (not (u64= total 23489682432)))
+                      t))
+         (row (find-gate-a-row ga-lines (cat "(vec \"" name "\"")))
+         (want-sub (cat " " (str total) " (list " (str sz-w) " " (str sz-wt) " " (str sz-sc) " " (str sz-wk) "))"))
+         (ga-ok (and (not (equal row "")) (s/contains row want-sub)))
+         (f0 (check (and nbufs-ok w1-pin-ok)
+                    (cat name ": live at_arena_leaves FP8 buffer count (" (str want-nbufs) "x act_buf)")))
+         (f1 (check ga-ok (cat name ": gate_a_parity.aln FP8 total & tail match compiled at_as_compute_plan"))))
+    (progn (x-free cfg) (x-free sub) (x-free plan) (fx+ f0 f1))))
+
+;; Verify all 5 FP8 Gate A expectations + short-batch LoRA FP8 staging budget (zero unbudgeted cuMemAlloc).
+(def- sec-fp8-gate-a-and-stage () -> i64 (!io !fs-ro !ffi)
+  (let* ((ga-lines (s/split-lines (read-gate-a-src)))
+         (fp8-rows (list (nth 5 (presets)) (nth 6 (presets)) (nth 7 (presets))
+                         (nth 8 (presets)) (nth 9 (presets))))
+         (f0 (check-fp8-gate-a-row (nth 0 fp8-rows) ga-lines))
+         (f1 (check-fp8-gate-a-row (nth 1 fp8-rows) ga-lines))
+         (f2 (check-fp8-gate-a-row (nth 2 fp8-rows) ga-lines))
+         (f3 (check-fp8-gate-a-row (nth 3 fp8-rows) ga-lines))
+         (f4 (check-fp8-gate-a-row (nth 4 fp8-rows) ga-lines))
+         ;; Short-batch 8B LoRA FP8 (B=1, T=16): A_work must budget the full 234,881,024 B staging projection.
+         (scfg (base-cfg 1 32 4096 14336 32 8 128 128256 0 1 16 16 1 0 1))
+         (ssub (x-calloc 1 (AT_SUB_BYTES)))
+         (splan (x-calloc 1 (AT_PLAN_BYTES)))
+         (src (x-compute-plan scfg (AT_CFG_BYTES) ssub (AT_SUB_BYTES) splan (AT_PLAN_BYTES)))
+         (szw (pu splan 240))
+         (stot (pu splan 1128))
+         (tsum (tpc/calc-slab-summary-fp8 (tpc/preset-8b) 1 1 16 16 16 1 1))
+         (tpl (tp/plan-training-arena-fp8 (tp/preset-8b) 1 1 16 16 16 1 0 1))
+         (f5 (check (and (fx= src (AT_OK)) (u64= szw 234881024)
+                         (u64= stot 16967492096) (u64= stot (tpc/slabsummary-total tsum)))
+                    "short-batch 8B LoRA FP8 budgets 234,881,024 B staging inside A_work (0 unbudgeted alloc)"))
+         (f6 (verify-plan splan 1 "short-batch 8B LoRA FP8 plan invariants"))
+         ;; Public train_planner.aln must carve identical A_work and FP8 tail offsets as at_as_compute_plan.
+         (f7 (check (and (fx= (tp/trainplan-valid tpl) 1)
+                         (u64= (tp/trainplan-sz-work tpl) 234881024)
+                         (u64= (tp/trainplan-sz-work tpl) szw)
+                         (u64= (tp/trainplan-off-work tpl) (pu splan 232))
+                         (u64= (tp/trainplan-off-w-fp8 tpl) (pu splan 1064))
+                         (u64= (tp/trainplan-off-w-fp8-t tpl) (pu splan 1080))
+                         (u64= (tp/trainplan-off-fp8-scales tpl) (pu splan 1096))
+                         (u64= (tp/trainplan-off-fp8-work tpl) (pu splan 1112))
+                         (u64= (tp/trainplan-total-bytes tpl) 16967492096)
+                         (u64= (tp/trainplan-total-bytes tpl) stot))
+                    "W3 short FP8: public train_planner.aln A_work and FP8 offsets match at_as_compute_plan")))
+    (progn (x-free scfg) (x-free ssub) (x-free splan)
+           (fx+ (fx+ (fx+ f0 f1) (fx+ f2 f3)) (fx+ f4 (fx+ f5 (fx+ f6 f7)))))))
+
 ;; Runs all whitebox sections and returns the total failure count.
-(def- run-all () -> i64 (!io !ffi)
-  (fx+ (fx+ (fx+ (sec-u64) (run-presets (presets) 0)) (fx+ (sec-adversarial) (sec-ffi-guards)))
-       (fx+ (fx+ (sec-fa-basic) (sec-fa-tiles)) (fx+ (sec-fa-norm) (sec-destroy)))))
+(def- run-all () -> i64 (!io !fs-ro !ffi)
+  (fx+ (fx+ (fx+ (sec-u64) (run-presets (presets) 0))
+            (fx+ (sec-adversarial) (fx+ (sec-share-overflow) (sec-ffi-guards))))
+       (fx+ (fx+ (sec-fa-basic) (sec-fa-tiles))
+            (fx+ (fx+ (sec-fa-norm) (sec-destroy))
+                 (fx+ (sec-vram-cert) (sec-fp8-gate-a-and-stage))))))
 
 ;; Entry point: exit 0 iff every whitebox check passes.
-(def xa-cli-main () -> i64 (!io !ffi)
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
   (let ((fails (run-all)))
     (if (fx= fails 0)
       (progn (print "[ALL PASS] AlienTrain-GPU host whitebox checks passed.") 0)

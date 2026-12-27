@@ -7,7 +7,8 @@
   (export
     at-build-tensor-tables at-verify-arena-spans at-init-rope-tables at-build-embed-runs
     at-fp8-zero-f32 at-fp8-reduce-amax at-fp8-reduce-amax-nozero at-fp8-quant-1d at-fp8-transpose-quant
-    at-refresh-fp8-weights at-fa-launch-fwd at-fa-launch-bwd at-populate-metrics-from-slot)
+    at-refresh-fp8-weights at-refresh-fp8-single-layer at-init-fp8-scales-one
+    at-fa-launch-fwd at-fa-launch-bwd at-populate-metrics-from-slot)
 
   (def- min-i64 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
@@ -21,7 +22,8 @@
     (if (fx>= li nL) (cons pos acc)
       (let* ((H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24))
              (qd (st/at-mo-u64 eng 224)) (qkvd (st/at-mo-u64 eng 240))
-             (lb (fx+ (st/at-mo-u64 eng 56) (fx* li (st/at-mo-u64 eng 48))))
+             (phys (fx- (fx- nL 1) li))
+             (lb (fx+ (st/at-mo-u64 eng 56) (fx* phys (st/at-mo-u64 eng 48))))
              (n0 (fx* qkvd H)) (n1 (fx* H qd)) (n2 (fx* (fx* 2 I) H)) (n3 (fx* H I))
              (p1 (tab-add tab pos (fx+ lb (st/at-mo-u64 eng 16)) n0))
              (p2 (tab-add tab p1 (fx+ lb (st/at-mo-u64 eng 24)) n1))
@@ -47,7 +49,8 @@
     (if (fx>= li nL) (cons pos acc)
       (let* ((H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24)) (r (st/at-cfg-i32 eng 80))
              (qd (st/at-mo-u64 eng 224)) (kvd (st/at-mo-u64 eng 232))
-             (lb (fx* li (st/at-mo-u64 eng 120)))
+             (phys (fx- (fx- nL 1) li))
+             (lb (fx* phys (st/at-mo-u64 eng 120)))
              (n0 (fx* (fx* 3 r) H)) (n1 (fx* qd r)) (n2 (fx* kvd r)) (n3 (fx* kvd r))
              (n4 (fx* r qd)) (n5 (fx* H r)) (n6 (fx* (fx* 2 r) H))
              (n7 (fx* I r)) (n8 (fx* I r)) (n9 (fx* r I)) (n10 (fx* H r))
@@ -93,15 +96,54 @@
                   (ffi-write-i64 eng (st/ENG_LORA_LEL) (cdr rl))
                   (cu/AT_OK)))))))))
 
-  ;; Verifies all 17 top-level arena spans plus pairwise disjointness of layer_bufs[32] & head_bufs[2].
+  ;; Verifies all 17 top-level arena spans, interval-graph non-interference of layer_bufs[32],
+  ;; and monotonic disjointness of head_bufs[2].
   (def- span-ok? ((off i64) (sz i64) (total i64)) -> bool
-    (and (fx= (fxand off 255) 0) (fx>= off 0) (fx>= sz 0) (fx<= off total) (fx<= sz (fx- total off))))
+    (and (fx= (fxand off 255) 0) (fx= (fxand sz 255) 0)
+         (fx>= off 0) (fx>= sz 0) (fx<= off total) (fx<= sz (fx- total off))))
+
+  (def- lw-mask-chk ((ckpt i64) (bid i64)) -> i64
+    (if (fx= ckpt 1)
+      (case bid
+        (0 4294311934) (1 4293201853) (2 4293201339) (3 4294311927)
+        (4 4293201327) (5 4294311327) (6 4175486985) (7 4294311231)
+        (8 4051700927) (9 67371019) (10 4294310335) (11 4294309311)
+        (12 4036029609) (13 4040219881) (14 4040211689) (15 4040195305)
+        (16 4293135551) (18 4286647999) (20 4185980073) (21 4223732991)
+        (22 4188138751) (23 4285922815) (24 4277472703) (25 4255452351)
+        (26 4219801279) (27 4160031999) (28 4025875967) (29 3757440511)
+        (30 3220569599) (31 2146827775) (else 0))
+      (case bid
+        (0 140509802) (1 328477) (2 140574994) (3 515)
+        (4 262) (5 4026535041) (6 140566529) (7 3360)
+        (8 150) (9 262155) (10 2208) (11 1184)
+        (12 1105920) (13 5296192) (14 5288000) (15 5271616)
+        (16 262150) (18 134283778) (20 134279168) (21 138412101)
+        (22 136372293) (27 7602245) (28 3758096416) (29 3489660960)
+        (30 2952790048) (31 1879048224) (else 0))))
+
+  (def- check-lw-pair ((eng int) (ckpt i64) (a i64) (b i64) (oa i64) (sa i64) (mask i64)) -> bool !ffi
+    (if (fx>= b (cu/AT_LAYER_WORK_BUFS)) t
+      (let* ((ob (st/at-plan-u64 eng (fx+ 248 (fx* b 24))))
+             (sb (st/at-plan-u64 eng (fx+ 248 (fx+ (fx* b 24) 8))))
+             (ov (and (fx> sb 0) (not (fx= (fxand (fxshr mask b) 1) 0))
+                      (fx< oa (fx+ ob sb)) (fx< ob (fx+ oa sa)))))
+        (if ov nil (check-lw-pair eng ckpt a (fx+ b 1) oa sa mask)))))
+
+  (def- check-lw-spans ((eng int) (ckpt i64) (a i64) (sz-work i64)) -> bool !ffi
+    (if (fx>= a (cu/AT_LAYER_WORK_BUFS)) t
+      (let* ((oa (st/at-plan-u64 eng (fx+ 248 (fx* a 24))))
+             (sa (st/at-plan-u64 eng (fx+ 248 (fx+ (fx* a 24) 8)))))
+        (cond
+          ((not (span-ok? oa sa sz-work)) nil)
+          ((and (fx> sa 0) (not (check-lw-pair eng ckpt a (fx+ a 1) oa sa (lw-mask-chk ckpt a)))) nil)
+          (t (check-lw-spans eng ckpt (fx+ a 1) sz-work))))))
 
   (def- check-sub-spans ((eng int) (base-off i64) (i i64) (n i64) (prev-end i64) (sz-work i64)) -> bool !ffi
     (if (fx>= i n) t
       (let* ((so (st/at-plan-u64 eng (fx+ base-off (fx* i 24))))
              (ss (st/at-plan-u64 eng (fx+ base-off (fx+ (fx* i 24) 8)))))
-        (if (or (fx< so prev-end) (fx< ss 0) (fx> so sz-work) (fx> ss (fx- sz-work so))) nil
+        (if (or (fx< so prev-end) (not (span-ok? so ss sz-work))) nil
           (check-sub-spans eng base-off (fx+ i 1) n (fx+ so ss) sz-work)))))
 
   (def- check-top-spans ((eng int) (offs (list i64)) (total i64)) -> bool !ffi
@@ -112,9 +154,11 @@
           nil))))
 
   (def at-verify-arena-spans ((eng int)) -> i64 !ffi
-    (let ((tot (st/at-plan-u64 eng 1128)) (szw (st/at-plan-u64 eng 240)))
+    (let ((tot (st/at-plan-u64 eng 1128))
+          (szw (st/at-plan-u64 eng 240))
+          (ckpt (st/at-cfg-i32 eng 84)))
       (if (and (check-top-spans eng (list 40 56 72 88 104 120 136 152 168 184 200 216 232 1064 1080 1096 1112) tot)
-               (check-sub-spans eng 248 0 (cu/AT_LAYER_WORK_BUFS) 0 szw)
+               (check-lw-spans eng ckpt 0 szw)
                (check-sub-spans eng 1016 0 (cu/AT_HEAD_WORK_BUFS) 0 szw))
         (cu/AT_OK) (cu/AT_ERR_PLAN_INVALID))))
 
@@ -288,7 +332,8 @@
       (let* ((H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24))
              (qd (st/at-mo-u64 eng 224)) (qkvd (st/at-mo-u64 eng 240))
              (wm (st/at-w-model-bf16 eng))
-             (l2b (fx+ (st/at-mo-u64 eng 56) (fx* li (st/at-mo-u64 eng 48))))
+             (phys (fx- (fx- nL 1) li))
+             (l2b (fx+ (st/at-mo-u64 eng 56) (fx* phys (st/at-mo-u64 eng 48))))
              (wqkv (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 16)) 2)))
              (wo (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 24)) 2)))
              (wgu (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 32)) 2)))
@@ -314,6 +359,53 @@
                      (st/at-w-fp8-t-layer eng li (st/at-mo-u64 eng 288)) (st/at-fp8-w-amax eng li 3)
                      (st/at-fp8-w-inv-scale eng li 3) 0 H I stream) r6)))
         (if (not (fx= r7 0)) r7 (refresh-fp8-layer eng (fx+ li 1) nL stream)))))
+
+  ;; Single-layer FP8 weight refresh for Pretrain ckpt=1 recompute+bwd: reuses w_amax[li, 0..3] computed in forward.
+  (def at-refresh-fp8-single-layer ((eng int) (li i64) (write-rm bool) (stream int)) -> i64 !ffi
+    (let* ((nL (st/at-cfg-i32 eng 16))
+           (H (st/at-cfg-i32 eng 20)) (I (st/at-cfg-i32 eng 24))
+           (qd (st/at-mo-u64 eng 224)) (qkvd (st/at-mo-u64 eng 240))
+           (wm (st/at-w-model-bf16 eng))
+           (phys (fx- (fx- nL 1) li))
+           (l2b (fx+ (st/at-mo-u64 eng 56) (fx* phys (st/at-mo-u64 eng 48))))
+           (wqkv (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 16)) 2)))
+           (wo (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 24)) 2)))
+           (wgu (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 32)) 2)))
+           (wdown (+ wm (fx* (fx+ l2b (st/at-mo-u64 eng 40)) 2)))
+           (r0 (at-fp8-transpose-quant eng nil write-rm wqkv
+                 (if write-rm (st/at-w-fp8-layer eng li (st/at-mo-u64 eng 264)) 0)
+                 (st/at-w-fp8-t-layer eng li (st/at-mo-u64 eng 264)) (st/at-fp8-w-amax eng li 0)
+                 (st/at-fp8-w-inv-scale eng li 0) 0 qkvd H stream))
+           (r1 (if (fx= r0 0)
+                 (at-fp8-transpose-quant eng nil write-rm wo
+                   (if write-rm (st/at-w-fp8-layer eng li (st/at-mo-u64 eng 272)) 0)
+                   (st/at-w-fp8-t-layer eng li (st/at-mo-u64 eng 272)) (st/at-fp8-w-amax eng li 1)
+                   (st/at-fp8-w-inv-scale eng li 1) 0 H qd stream) r0))
+           (r2 (if (fx= r1 0)
+                 (at-fp8-transpose-quant eng nil write-rm wgu
+                   (if write-rm (st/at-w-fp8-layer eng li (st/at-mo-u64 eng 280)) 0)
+                   (st/at-w-fp8-t-layer eng li (st/at-mo-u64 eng 280)) (st/at-fp8-w-amax eng li 2)
+                   (st/at-fp8-w-inv-scale eng li 2) 0 (fx* 2 I) H stream) r1)))
+      (if (fx= r2 0)
+        (at-fp8-transpose-quant eng nil write-rm wdown
+          (if write-rm (st/at-w-fp8-layer eng li (st/at-mo-u64 eng 288)) 0)
+          (st/at-w-fp8-t-layer eng li (st/at-mo-u64 eng 288)) (st/at-fp8-w-amax eng li 3)
+          (st/at-fp8-w-inv-scale eng li 3) 0 H I stream) r2)))
+
+  ;; Initializes fp8_w_inv_scale[0..4L-1] to 1.0f for zero-initialized LoRA/GRPO FP8 engines (no 2D W_base read).
+  (def- fill-ones-f32 ((p int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* i 4) 1.0) (fill-ones-f32 p (fx+ i 1) n))))
+
+  (def at-init-fp8-scales-one ((eng int) (stream int)) -> i64 !ffi
+    (if (fx= (st/at-cfg-i32 eng 96) 0) 0
+      (let* ((n (fx* 4 (st/at-cfg-i32 eng 16)))
+             (hbuf (cu/c-calloc n 4)))
+        (if (= hbuf 0) (cu/AT_ERR_OOM_HOST)
+          (let* ((_ (fill-ones-f32 hbuf 0 n))
+                 (r0 (cu/cu-htod-async (st/at-fp8-w-inv-scale eng 0 0) hbuf (fx* n 4) stream))
+                 (rs (cu/cu-stream-sync stream)))
+            (if (fx= rs 0) (cu/c-free hbuf) (st/at-poison-and-drain eng))
+            (if (and (fx= r0 0) (fx= rs 0)) 0 (cu/AT_ERR_CUDA)))))))
 
   (def at-refresh-fp8-weights ((eng int) (stream int)) -> i64 !ffi
     (if (fx= (st/at-cfg-i32 eng 96) 0) 0

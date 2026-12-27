@@ -1,0 +1,152 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Check fresh typed training extracts, the host codec proof, and two planted faults.
+(import sh :as sh)
+(import str :as s)
+
+(def- suite-dir () -> str "bench/verify/train_core/")
+(def- source-path () -> str "ext/ml/train/train_planner_core.aln")
+
+;; Run a bounded command, preserving the logs on failure.
+(def- require-ok ((args (list str)) (env (list (pair str str)))) -> str (!io !exec !fs-ro)
+  (let ((r (sh/exec-timeout 120 env args "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat (at r 1) (at r 2))))))
+
+;; Re-extract the entire roots closure from the supplied clean or mutated source.
+(def- extract ((src str) (dst str) (roots str)) -> str (!io !exec !fs-ro)
+  (require-ok (list "build/alien-lean" "--typed" "--import-prelude" "--module" "TrainPlannerExtracted"
+                    "--file" src "--roots" roots "--out" dst) nil))
+
+;; Compile one scratch Lean module with warnings treated as errors.
+(def- compile-module ((lean str) (dir str) (md str)) -> str (!io !exec !fs-ro)
+  (require-ok (list lean "-DwarningAsError=true" "--root" dir "-o" (cat dir "/" md ".olean")
+                    (cat dir "/" md ".lean")) (list (cons "LEAN_PATH" dir))))
+
+;; Run a Lean check without altering its output or exit status.
+(def- check-module ((lean str) (dir str) (md str)) -> any (!exec !fs-ro)
+  (sh/exec-timeout 120 (list (cons "LEAN_PATH" dir))
+    (list lean "-DwarningAsError=true" "--root" dir (cat dir "/" md ".lean")) ""))
+
+;; Copy checked support source into the isolated Lean module directory.
+(def- copy-source ((dir str) (path str) (md str)) -> void (!fs !fs-ro)
+  (write-file (cat dir "/" md ".lean") (read-file path)))
+
+;; Write exactly one source mutation. An absent or ambiguous needle is a setup failure.
+(def- plant ((src str) (dst str) (needle str) (replacement str)) -> void !fs
+  (let ((p (string-find src needle 0)))
+    (if (or (fx< p 0) (fx>= (string-find src needle (fx+ p (len needle))) 0))
+      (error "training mutant needle is absent or ambiguous")
+      (write-file dst (cat (sub src 0 p) replacement (sub src (fx+ p (len needle)) (len src)))))))
+
+;; Require the exact counterexample, not a compile error, stale pin or timeout.
+(def- require-rejection ((lean str) (dir str) (md str) (witness str)) -> void (!io !exec !fs-ro)
+  (let* ((r (check-module lean dir md)) (out (cat (at r 1) (at r 2))))
+    (if (and (fx= (at r 0) 1) (s/contains out witness))
+      (print (cat "[KILLED] " witness))
+      (error (cat "expected semantic counterexample, got: " out)))))
+
+;; Positive control and audit of the sole public codec theorem.
+(def- check-clean ((lean str) (dir str) (gen str)) -> void (!io !fs-ro !fs !exec)
+  (if (not (equal (read-file gen) (read-file (cat (suite-dir) "TrainPlannerExtracted.lean"))))
+    (error "TrainPlannerExtracted.lean differs from fresh --typed extraction")
+    (print "[PASS] fresh typed training extract is byte-identical"))
+  (compile-module lean dir "TrainPlannerExtracted")
+  (compile-module lean dir "TrainPlannerProof")
+  (write-file (cat dir "/Axioms.lean")
+    "import TrainPlannerProof\n#print axioms TrainPlannerProof.split_fp32_bijection_all_2p32\n")
+  (let* ((r (check-module lean dir "Axioms")) (out (s/trim (at r 1)))
+         (expected (cat "'TrainPlannerProof.split_fp32_bijection_all_2p32' depends on axioms: "
+                        "[propext, Classical.choice, Quot.sound]")))
+    (if (and (fx= (at r 0) 0) (equal (at r 2) "") (equal out expected))
+      (print out)
+      (error (cat "unexpected codec theorem axiom report: " (at r 1) (at r 2)))))
+  (print (s/trim (require-ok (list lean "-DwarningAsError=true" "--root" dir (cat dir "/CheckPlanner.lean"))
+                   (list (cons "LEAN_PATH" dir))))))
+
+;; Compile both changed extracts before running the unchanged checks on them.
+(def- check-mutants ((lean str) (dir str) (gen str) (roots str)) -> void (!io !fs-ro !fs !exec)
+  (let ((src (read-file (source-path))) (mut (cat dir "/mutant.aln")))
+    (plant src mut "(fp8-nbufs (if (fx= mode 0) 2 1))" "(fp8-nbufs 1)")
+    (extract mut gen roots)
+    (compile-module lean dir "TrainPlannerExtracted")
+    (require-rejection lean dir "CheckPlanner" "W1 none FP8 slab bytes: extracted 23489682432, expected 23623900160")
+    (plant src mut "4294967295) 32768) 16" "4294967295) 32767) 16")
+    (extract mut gen roots)
+    (compile-module lean dir "TrainPlannerExtracted")
+    (let ((r (check-module lean dir "TrainPlannerProof")))
+      (if (not (fx= (at r 0) 1)) (error "changed rounding bias did not fail the codec proof") nil))
+    (write-file (cat dir "/CheckCodec.lean")
+      (cat "import TrainPlannerExtracted\nopen TrainPlannerExtracted.AlienNative\n"
+           "#eval do\n  let u : Int64 := 1065385984\n"
+           "  let decoded := (train_planner_core_split_fp32_unpack (train_planner_core_split_fp32_pack_bf16 u) "
+           "(train_planner_core_split_fp32_pack_lo16 u)).toInt\n"
+           "  if decoded != u.toInt then\n"
+           "    throw (IO.userError s!\"even BF16 tie: decoded {decoded}, expected {u.toInt}\")\n"))
+    (require-rejection lean dir "CheckCodec" "even BF16 tie: decoded 1065320448, expected 1065385984")))
+
+;; Emit the finite-domain runtime comparison, separately from the kernel-checked theorem.
+(def- planner-check-source () -> str
+  (cat "import TrainPlannerExtracted\nimport diff_planner_check\n"
+       "open TrainPlannerExtracted.AlienNative\n"
+       "private def check (name : String) (d : TrainPlannerCoreModeldims)\n"
+       "    (mode b t chunk r ckpt fp8 : Int64) : IO Unit := do\n"
+       "  let s := train_planner_core_calc_slab_summary_fp8 d mode b t chunk r ckpt fp8\n"
+       "  let (m, l, h, i, nh, nkv, dh, v, tie, q, b', t', r', c, f) :=\n"
+       "    (mode.toInt.toNat, d.l.toInt.toNat, d.h.toInt.toNat, d.i.toInt.toNat,\n"
+       "     d.nh.toInt.toNat, d.nkv.toInt.toNat, d.dh.toInt.toNat, d.v.toInt.toNat, d.tie_emb.toInt.toNat,\n"
+       "     d.qk_norm.toInt.toNat, b.toInt.toNat, t.toInt.toNat, r.toInt.toNat, ckpt.toInt.toNat, fp8.toInt.toNat)\n"
+       "  let expected := calcSlabFp8 m l h i nh nkv dh v tie b' t' r' c q f\n"
+       "  let (w, wt, sc, work) := if f == 1 then calcSlabFp8Tail m l h i nh nkv dh b' t' else (0, 0, 0, 0)\n"
+       "  if s.total.toInt != (expected : Int) then\n"
+       "    throw (IO.userError s!\"{name} slab bytes: extracted {s.total.toInt}, expected {expected}\")\n"
+       "  if (s.admit_v.toInt, s.sz_w_fp8.toInt, s.sz_w_fp8.toInt, s.sz_fp8_scales.toInt, s.sz_fp8_work.toInt) !=\n"
+       "      ((expected : Int) + 33554432, (w : Int), (wt : Int), (sc : Int), (work : Int)) then\n"
+       "    throw (IO.userError s!\"{name}: admission bytes or FP8 tail differs from design model\")\n"
+       "  IO.println s!\"[PASS] {name}: {s.total.toInt} bytes\"\n"
+       "#eval do\n"
+       "  let d1 := train_planner_core_preset_1b\n"
+       "  let d3 := train_planner_core_preset_3b\n"
+       "  let d8 := train_planner_core_preset_8b\n"
+       "  check \"W1 none BF16\" d1 0 4 2048 1024 0 0 0\n"
+       "  check \"W1 full BF16\" d1 0 4 2048 1024 0 1 0\n"
+       "  check \"W2 BF16\" d3 0 2 2048 1024 0 1 0\n"
+       "  check \"W3 BF16\" d8 1 4 2048 1024 16 1 0\n"
+       "  check \"W4 BF16\" d8 2 32 512 512 16 1 0\n"
+       "  check \"W1 none FP8\" d1 0 4 2048 1024 0 0 1\n"
+       "  check \"W1 full FP8\" d1 0 4 2048 1024 0 1 1\n"
+       "  check \"W2 FP8\" d3 0 2 2048 1024 0 1 1\n"
+       "  check \"W3 FP8\" d8 1 4 2048 1024 16 1 1\n"
+       "  check \"W3 short FP8\" d8 1 1 16 16 16 1 1\n"
+       "  let s3s := train_planner_core_calc_slab_summary_fp8 d8 1 1 16 16 16 1 1\n"
+       "  if s3s.sz_work.toInt != 234881024 then\n"
+       "    throw (IO.userError s!\"W3 short FP8 sz_work: extracted {s3s.sz_work.toInt}, expected 234881024\")\n"
+       "  check \"W4 FP8\" d8 2 32 512 512 16 1 1\n"))
+
+;; Compile support in dependency order and replay clean after the negative controls.
+(def- verify ((lean str) (dir str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((gen (cat dir "/TrainPlannerExtracted.lean"))
+         (row (s/split-str (s/trim (read-file (cat (suite-dir) "train_planner_roots.txt"))) "|"))
+         (roots (nth 3 row)))
+    (copy-source dir "bench/verify/AlienPrelude.lean" "AlienPrelude")
+    (copy-source dir "bench/verify/AlienTypedPrelude.lean" "AlienTypedPrelude")
+    (copy-source dir "bench/verify/train/diff_planner_check.lean" "diff_planner_check")
+    (write-file (cat dir "/CheckPlanner.lean") (planner-check-source))
+    (copy-source dir "bench/verify/train_core/TrainPlannerProof.lean" "TrainPlannerProof")
+    (compile-module lean dir "AlienPrelude")
+    (compile-module lean dir "AlienTypedPrelude")
+    (compile-module lean dir "diff_planner_check")
+    (extract (source-path) gen roots)
+    (check-clean lean dir gen)
+    (check-mutants lean dir gen roots)
+    (extract (source-path) gen roots)
+    (check-clean lean dir gen)
+    0))
+
+;; Fail closed if Lean 4.36.0 is unavailable.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((lean (sh/find-lean)))
+    (cond
+      ((null lean) (error "training verification requires Lean 4.36.0"))
+      ((not (s/contains (require-ok (list lean "--version") nil) "version 4.36.0,"))
+       (error "training verification requires Lean 4.36.0"))
+      (t
+       (sh/with-temp-dir "train-extracted" (lambda ((dir str)) -> i64 (verify lean dir)))))))

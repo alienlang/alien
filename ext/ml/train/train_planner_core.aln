@@ -1,0 +1,380 @@
+;;; train_planner_core.aln -- Pure Mechanically-Extracted Arena Planner & Split-FP32 Core
+;;; Pure (--caps none) single-source-of-truth math imported by train_planner.aln and at_ops.aln,
+;;; and mechanically extracted with `alien-lean --typed` into bench/verify/train_core/TrainPlannerExtracted.lean.
+
+(module train_planner_core
+  (export align-up-64-raw align-up-128-raw align-up-256-raw
+          split-fp32-pack-bf16 split-fp32-pack-lo16 split-fp32-unpack
+          ModelDims make-modeldims
+          modeldims-l modeldims-h modeldims-i modeldims-nh modeldims-nkv
+          modeldims-dh modeldims-v modeldims-qk-norm modeldims-tie-emb
+          preset-1b preset-3b preset-8b
+          lw-mask1 lw-mask0
+          SlabSummary make-slabsummary
+          slabsummary-n-decay slabsummary-n-nodecay slabsummary-n-train slabsummary-n-base
+          slabsummary-sz-w-base slabsummary-sz-w-bf16 slabsummary-sz-w-master slabsummary-sz-grad
+          slabsummary-sz-ckpt slabsummary-sh-gc slabsummary-zpad slabsummary-sz-persist slabsummary-sz-in
+          slabsummary-layer-w slabsummary-head-w slabsummary-sz-work
+          slabsummary-sz-w-fp8 slabsummary-sz-fp8-scales slabsummary-sz-fp8-work
+          slabsummary-total slabsummary-admit
+          calc-slab-summary-fp8)
+
+  (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Pure total alignment helpers used inside validated planner arithmetic (extractable to Lean 4).
+  (def align-up-64-raw ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx* (fx/ (fx+ n 63) 64) 64)))
+
+  (def align-up-128-raw ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx* (fx/ (fx+ n 127) 128) 128)))
+
+  (def align-up-256-raw ((n i64)) -> i64
+    (if (fx<= n 0) 0 (fx* (fx/ (fx+ n 255) 256) 256)))
+
+  ;; Exact 2^32 Split-FP32 bijection (Nearest-Ties-Away BF16 + low 16 bits, 0 mismatches across all 2^32 patterns):
+  ;;   bf = ((u + 0x8000) >> 16) & 0xffff, lo = u & 0xffff;
+  ;;   u  = ((bf << 16) + sign_ext_i16(lo)) & 0xffffffff.
+  (def split-fp32-pack-bf16 ((u i64)) -> i64
+    (fxand (fxshr (fx+ (fxand u 4294967295) 32768) 16) 65535))
+
+  (def split-fp32-pack-lo16 ((u i64)) -> i64
+    (fxand u 65535))
+
+  (def split-fp32-unpack ((bf i64) (lo i64)) -> i64
+    (let* ((lo16 (fxand lo 65535))
+           (rs (fx- lo16 (fx* (fxand lo16 32768) 2))))
+      (fxand (fx+ (fx* (fxand bf 65535) 65536) rs) 4294967295)))
+
+  (struct ModelDims
+    (l i64)
+    (h i64)
+    (i i64)
+    (nh i64)
+    (nkv i64)
+    (dh i64)
+    (v i64)
+    (qk-norm i64)
+    (tie-emb i64))
+
+  ;; Canonical presets: Llama-3.2-1B (tied), Llama-3.2-3B (tied), Llama-3.1-8B (untied).
+  (def preset-1b () -> ModelDims
+    (make-modeldims 16 2048 8192 32 8 64 128256 0 1))
+
+  (def preset-3b () -> ModelDims
+    (make-modeldims 28 3072 8192 24 8 128 128256 0 1))
+
+  (def preset-8b () -> ModelDims
+    (make-modeldims 32 4096 14336 32 8 128 128256 0 0))
+
+  ;; Per-layer 2D weight element count (128-element padded per tensor).
+  (def- layer-base-2d-padded ((d ModelDims)) -> i64
+    (let* ((h (modeldims-h d))
+           (iw (modeldims-i d))
+           (dh (modeldims-dh d))
+           (q-dim (fx* (modeldims-nh d) dh))
+           (kv-dim (fx* (modeldims-nkv d) dh))
+           (qkv-dim (fx+ q-dim (fx* 2 kv-dim))))
+      (fx+ (fx+ (align-up-128-raw (fx* qkv-dim h)) (align-up-128-raw (fx* h q-dim)))
+           (fx+ (align-up-128-raw (fx* (fx* 2 iw) h)) (align-up-128-raw (fx* h iw))))))
+
+  ;; Per-layer 1D RMSNorm element count (128-element padded per tensor).
+  (def- layer-base-1d-padded ((d ModelDims)) -> i64
+    (let ((base (fx* 2 (align-up-128-raw (modeldims-h d)))))
+      (if (fx= (modeldims-qk-norm d) 1)
+        (fx+ base (fx* 2 (align-up-128-raw (modeldims-dh d))))
+        base)))
+
+  ;; Per-layer 7-projection LoRA element count (128-element padded per tensor).
+  (def- layer-lora-padded ((d ModelDims) (r i64)) -> i64
+    (let* ((h (modeldims-h d))
+           (iw (modeldims-i d))
+           (dh (modeldims-dh d))
+           (q-dim (fx* (modeldims-nh d) dh))
+           (kv-dim (fx* (modeldims-nkv d) dh)))
+      (fx+
+        (fx+ (fx+ (align-up-128-raw (fx* (fx* 3 r) h)) (align-up-128-raw (fx* q-dim r)))
+             (fx+ (fx* 2 (align-up-128-raw (fx* kv-dim r))) (align-up-128-raw (fx* r q-dim))))
+        (fx+ (fx+ (align-up-128-raw (fx* h r)) (align-up-128-raw (fx* (fx* 2 r) h)))
+             (fx+ (fx* 2 (align-up-128-raw (fx* iw r)))
+                  (fx+ (align-up-128-raw (fx* r iw)) (align-up-128-raw (fx* h r))))))))
+
+  ;; Symmetric 32-bit interference bitmasks for layer_bufs[0..31] (mirrors at_arena_leaves.aln).
+  (def lw-mask1 ((bid i64)) -> i64
+    (case bid
+      (0 4294311934) (1 4293201853) (2 4293201339) (3 4294311927)
+      (4 4293201327) (5 4294311327) (6 4175486985) (7 4294311231)
+      (8 4051700927) (9 67371019) (10 4294310335) (11 4294309311)
+      (12 4036029609) (13 4040219881) (14 4040211689) (15 4040195305)
+      (16 4293135551) (18 4286647999) (20 4185980073) (21 4223732991)
+      (22 4188138751) (23 4285922815) (24 4277472703) (25 4255452351)
+      (26 4219801279) (27 4160031999) (28 4025875967) (29 3757440511)
+      (30 3220569599) (31 2146827775) (else 0)))
+
+  (def lw-mask0 ((bid i64)) -> i64
+    (case bid
+      (0 140509802) (1 328477) (2 140574994) (3 515)
+      (4 262) (5 4026535041) (6 140566529) (7 3360)
+      (8 150) (9 262155) (10 2208) (11 1184)
+      (12 1105920) (13 5296192) (14 5288000) (15 5271616)
+      (16 262150) (18 134283778) (20 134279168) (21 138412101)
+      (22 136372293) (27 7602245) (28 3758096416) (29 3489660960)
+      (30 2952790048) (31 1879048224) (else 0)))
+
+  (def- lw-order-list () -> (list i64)
+    (let ((z (fx+ 0 0)))
+      (cons (fx+ z 16) (cons (fx+ z 18) (cons (fx+ z 5) (cons (fx+ z 6) (cons (fx+ z 13)
+      (cons (fx+ z 7) (cons (fx+ z 20) (cons (fx+ z 14) (cons (fx+ z 15) (cons (fx+ z 28)
+      (cons (fx+ z 29) (cons (fx+ z 0) (cons (fx+ z 1) (cons (fx+ z 2) (cons (fx+ z 8)
+      (cons (fx+ z 9) (cons (fx+ z 21) (cons (fx+ z 23) (cons (fx+ z 27) (cons (fx+ z 25)
+      (cons (fx+ z 24) (cons (fx+ z 26) (cons (fx+ z 10) (cons (fx+ z 11) (cons (fx+ z 12)
+      (cons (fx+ z 30) (cons (fx+ z 31) (cons (fx+ z 3)
+      (cons (fx+ z 4) (cons (fx+ z 22) nil))))))))))))))))))))))))))))))))
+
+  (struct LwSizes
+    (nfw i64) (ckpt i64) (qk i64)
+    (b-mh2 i64) (b-m4 i64) (b-qkv2 i64) (b-q2 i64) (b-kv2 i64)
+    (b-mnh4 i64) (b-mnkv4 i64) (b-q4 i64) (b-kv4 i64)
+    (b-2i2 i64) (b-i2 i64) (b-rms i64)
+    (u3r i64) (u2r i64) (u1r i64))
+
+  (def- lw-sz ((bid i64) (s LwSizes)) -> i64
+    (let ((nfw (fx= (lwsizes-nfw s) 1))
+          (ck (fx= (lwsizes-ckpt s) 1))
+          (qk (fx= (lwsizes-qk s) 1)))
+      (case bid
+        (0 (lwsizes-b-mh2 s))
+        (1 (if nfw (lwsizes-b-mh2 s) 0))
+        (2 (lwsizes-b-mh2 s))
+        (3 (if nfw (lwsizes-b-m4 s) 0))
+        (4 (if nfw (lwsizes-b-m4 s) 0))
+        (5 (if nfw (lwsizes-b-qkv2 s) 0))
+        (6 (lwsizes-b-qkv2 s))
+        (7 (if nfw (lwsizes-b-q2 s) 0))
+        (8 (lwsizes-b-mh2 s))
+        (9 (lwsizes-b-mh2 s))
+        (10 (if nfw (lwsizes-b-mnh4 s) 0))
+        (11 (if nfw (lwsizes-b-mnh4 s) 0))
+        (12 (lwsizes-b-mnh4 s))
+        (13 (lwsizes-b-q4 s))
+        (14 (lwsizes-b-kv4 s))
+        (15 (lwsizes-b-kv4 s))
+        (16 (if nfw (lwsizes-b-2i2 s) 0))
+        (18 (lwsizes-b-i2 s))
+        (20 (lwsizes-b-q2 s))
+        (21 (lwsizes-b-mh2 s))
+        (22 (lwsizes-b-rms s))
+        (23 (if ck (lwsizes-u3r s) 0))
+        (24 (if ck (lwsizes-u1r s) 0))
+        (25 (if ck (lwsizes-u2r s) 0))
+        (26 (if ck (lwsizes-u1r s) 0))
+        (27 (lwsizes-u3r s))
+        (28 (if (and nfw qk) (lwsizes-b-q2 s) 0))
+        (29 (if (and nfw qk) (lwsizes-b-kv2 s) 0))
+        (30 (if (and nfw qk) (lwsizes-b-mnh4 s) 0))
+        (31 (if (and nfw qk) (lwsizes-b-mnkv4 s) 0))
+        (else 0))))
+
+  ;; Pure functional gap-scan over placed (list (pair bid off)): advances cur past any overlapping interfering buffer.
+  (def- lw-scan-pass ((placed (list (pair i64 i64))) (s LwSizes) (mask i64) (sz i64) (cur i64)) -> i64
+    (if (null placed)
+      cur
+      (let* ((hd (car placed))
+             (p (car hd))
+             (po (cdr hd))
+             (psz (lw-sz p s)))
+        (if (and (fx> psz 0) (not (fx= (fxand (fxshr mask p) 1) 0))
+                 (fx< cur (fx+ po psz)) (fx< po (fx+ cur sz)))
+          (lw-scan-pass (cdr placed) s mask sz (fx+ po psz))
+          (lw-scan-pass (cdr placed) s mask sz cur)))))
+
+  ;; Each scan advances cur past at least one interfering block, so at most |placed| passes are needed.
+  (def- lw-find-off ((fuel (list (pair i64 i64))) (placed (list (pair i64 i64)))
+                     (s LwSizes) (mask i64) (sz i64) (cur i64)) -> i64
+    (if (null fuel)
+      cur
+      (let ((nxt (lw-scan-pass placed s mask sz cur)))
+        (if (fx= nxt cur) cur (lw-find-off (cdr fuel) placed s mask sz nxt)))))
+
+  ;; Structurally terminating interval-graph placement over ord.
+  (def- lw-pack-loop ((ord (list i64)) (s LwSizes) (placed (list (pair i64 i64))) (ckpt i64) (tot i64)) -> i64
+    (if (null ord)
+      tot
+      (let* ((bid (car ord))
+             (sz (lw-sz bid s)))
+        (if (fx= sz 0)
+          (lw-pack-loop (cdr ord) s placed ckpt tot)
+          (let* ((mask (if (fx= ckpt 1) (lw-mask1 bid) (lw-mask0 bid)))
+                 (cur (lw-find-off placed placed s mask sz 0))
+                 (end (fx+ cur sz)))
+            (lw-pack-loop (cdr ord) s (cons (cons bid cur) placed) ckpt (max-i64 tot end)))))))
+
+  ;; Exact interval-graph packed layer_work bytes (mirrors at_arena_leaves.aln & diff_planner_check.lean).
+  (def- calc-layer-work-bytes ((d ModelDims) (mode i64) (m i64) (r i64) (ckpt i64)) -> i64
+    (let* ((h (modeldims-h d))
+           (iw (modeldims-i d))
+           (nh (modeldims-nh d))
+           (nkv (modeldims-nkv d))
+           (dh (modeldims-dh d))
+           (qk (modeldims-qk-norm d))
+           (q-dim (fx* nh dh))
+           (kv-dim (fx* nkv dh))
+           (qkv-dim (fx+ q-dim (fx* 2 kv-dim)))
+           (nfw (if (or (fx= ckpt 1) (fx= mode 2)) 1 0))
+           (b-mh2 (align-up-256-raw (fx* (fx* m h) 2)))
+           (b-m4 (align-up-256-raw (fx* m 4)))
+           (b-qkv2 (align-up-256-raw (fx* (fx* m qkv-dim) 2)))
+           (b-q2 (align-up-256-raw (fx* (fx* m q-dim) 2)))
+           (b-kv2 (align-up-256-raw (fx* (fx* m kv-dim) 2)))
+           (b-mnh4 (align-up-256-raw (fx* (fx* m nh) 4)))
+           (b-mnkv4 (align-up-256-raw (fx* (fx* m nkv) 4)))
+           (b-q4 (align-up-256-raw (fx* (fx* m q-dim) 4)))
+           (b-kv4 (align-up-256-raw (fx* (fx* m kv-dim) 4)))
+           (b-2i2 (align-up-256-raw (fx* (fx* m (fx* 2 iw)) 2)))
+           (b-i2 (align-up-256-raw (fx* (fx* m iw) 2)))
+           (rms-w (max-i64 h dh))
+           (b-rms (align-up-256-raw (fx* (fx* 108 rms-w) 4)))
+           (u3r (if (fx> r 0) (align-up-256-raw (fx* (fx* m (fx* 3 r)) 2)) 0))
+           (u2r (if (fx> r 0) (align-up-256-raw (fx* (fx* m (fx* 2 r)) 2)) 0))
+           (u1r (if (fx> r 0) (align-up-256-raw (fx* (fx* m r) 2)) 0))
+           (s (make-lwsizes nfw ckpt qk b-mh2 b-m4 b-qkv2 b-q2 b-kv2 b-mnh4 b-mnkv4
+                            b-q4 b-kv4 b-2i2 b-i2 b-rms u3r u2r u1r)))
+      (lw-pack-loop (lw-order-list) s nil ckpt 0)))
+
+  ;; Compute A_ckpt bytes for one layer under ckpt-mode == 0 (AT_CKPT_NONE).
+  (def- calc-ckpt-layer-none-bytes ((d ModelDims) (m i64) (lora-r i64)) -> i64
+    (let* ((h (modeldims-h d))
+           (iw (modeldims-i d))
+           (nh (modeldims-nh d))
+           (nkv (modeldims-nkv d))
+           (dh (modeldims-dh d))
+           (q-dim (fx* nh dh))
+           (kv-dim (fx* nkv dh))
+           (qkv-dim (fx+ q-dim (fx* 2 kv-dim)))
+           (b-mh2 (align-up-256-raw (fx* (fx* m h) 2)))
+           (b-q2 (align-up-256-raw (fx* (fx* m q-dim) 2)))
+           (b-mnh4 (align-up-256-raw (fx* (fx* m nh) 4)))
+           (ckpt-qk-extra
+             (if (fx= (modeldims-qk-norm d) 1)
+               (fx+ (fx+ b-q2 (align-up-256-raw (fx* (fx* m kv-dim) 2)))
+                    (fx+ b-mnh4 (align-up-256-raw (fx* (fx* m nkv) 4))))
+               0))
+           (ckpt-lora-extra
+             (if (fx> lora-r 0)
+               (fx+ (align-up-256-raw (fx* (fx* m (fx* 3 lora-r)) 2))
+                    (fx+ (fx* 2 (align-up-256-raw (fx* (fx* m lora-r) 2)))
+                         (align-up-256-raw (fx* (fx* m (fx* 2 lora-r)) 2))))
+               0)))
+      (fx+ (fx+ (fx* 2 b-mh2) (fx* 2 (align-up-256-raw (fx* m 4))))
+           (fx+ (fx+ (align-up-256-raw (fx* (fx* m qkv-dim) 2)) b-q2)
+                (fx+ (fx* 2 b-mnh4)
+                     (fx+ (align-up-256-raw (fx* (fx* m (fx* 2 iw)) 2))
+                          (fx+ ckpt-qk-extra ckpt-lora-extra)))))))
+
+  ;; Compact pure slab summary struct (21 i64 fields, mechanically extracted into Lean 4).
+  (struct SlabSummary
+    (n-decay i64) (n-nodecay i64) (n-train i64) (n-base i64)
+    (sz-w-base i64) (sz-w-bf16 i64) (sz-w-master i64) (sz-grad i64)
+    (sz-ckpt i64) (sh-gc i64) (zpad i64) (sz-persist i64) (sz-in i64)
+    (layer-w i64) (head-w i64) (sz-work i64)
+    (sz-w-fp8 i64) (sz-fp8-scales i64) (sz-fp8-work i64)
+    (total i64) (admit i64))
+
+  ;; Shared arena size calculation used by plan-training-arena-fp8 and extracted to Lean 4.
+  (def calc-slab-summary-fp8 ((d ModelDims) (mode i64) (batch i64) (seq-len i64) (chunk-rows i64)
+                              (lora-r i64) (ckpt-mode i64) (use-fp8 i64)) -> SlabSummary
+    (let* ((l (modeldims-l d))
+           (h (modeldims-h d))
+           (iw (modeldims-i d))
+           (nh (modeldims-nh d))
+           (nkv (modeldims-nkv d))
+           (dh (modeldims-dh d))
+           (v (modeldims-v d))
+           (m (fx* batch seq-len))
+           (def-c (if (fx= mode 2) 512 1024))
+           (c-rows (if (fx= chunk-rows 0) (if (fx< m def-c) m def-c) chunk-rows))
+           (q-dim (fx* nh dh))
+           (kv-dim (fx* nkv dh))
+           (qkv-dim (fx+ q-dim (fx* 2 kv-dim)))
+           (v-pad (align-up-128-raw v))
+           (emb-p (align-up-128-raw (fx* v h)))
+           (lm-p (if (fx= (modeldims-tie-emb d) 1) 0 (align-up-128-raw (fx* v h))))
+           (l2d (layer-base-2d-padded d))
+           (body-2d (fx* l l2d))
+           (body-1d (fx+ (fx* l (layer-base-1d-padded d)) (align-up-128-raw h)))
+           (ldb (fx+ body-1d (fx+ emb-p lm-p)))
+           (total-base (fx+ ldb body-2d))
+           (lora-l (if (fx> lora-r 0) (layer-lora-padded d lora-r) 0))
+           (n-decay (if (fx= mode 0) (fx+ (fx+ emb-p lm-p) body-2d) (fx* l lora-l)))
+           (n-nodecay (if (fx= mode 0) body-1d 0))
+           (n-train (fx+ n-decay n-nodecay))
+           (n-base
+             (cond
+               ((fx= mode 0) 0)
+               ((fx= use-fp8 1) ldb)
+               (t total-base)))
+           (sz-w-base (align-up-256-raw (fx* n-base 2)))
+           (sz-w-bf16 (align-up-256-raw (fx* n-train 2)))
+           (sz-w-master (align-up-256-raw (fx* n-train 2)))
+           (sz-grad (align-up-256-raw (fx* n-train 4)))
+           (b-mh2 (align-up-256-raw (fx* (fx* m h) 2)))
+           (cl-b (if (fx= ckpt-mode 1) b-mh2 (calc-ckpt-layer-none-bytes d m lora-r)))
+           (sz-ckpt (fx* l cl-b))
+           (zpad-b (if (fx= mode 0)
+                     (fx= (fxand (fx* h iw) 127) 0)
+                     (and (fx= (fxand (fx* h lora-r) 127) 0) (fx= (fxand (fx* iw lora-r) 127) 0))))
+           (zpad (if zpad-b 1 0))
+           (ldb-b (if (fx= mode 0) (fx* ldb 4) 0))
+           (gl-b (if (fx= mode 0) (fx* l2d 4) (fx* lora-l 4)))
+           (sh-gc (if zpad-b
+                    (align-up-256-raw
+                      (max-i64 (max-i64 sz-grad sz-ckpt)
+                               (max-i64 (fx+ (fx+ ldb-b gl-b) sz-ckpt)
+                                        (fx+ (fx+ ldb-b (fx* l gl-b)) cl-b))))
+                    (fx+ sz-grad sz-ckpt)))
+           (sz-rope-one (align-up-256-raw (fx* (fx* seq-len (fx/ dh 2)) 4)))
+           ;; A_persist aliases dx_buf_a -> h_final and dx_buf_b -> dh_final (3*b-mh2 instead of 5*b-mh2).
+           (sz-persist
+             (fx+ (fx+ (fx* 3 b-mh2) (align-up-256-raw (fx* m 4)))
+                  (fx+ (if (fx= mode 2) (align-up-256-raw (fx* m 4)) 0)
+                       (fx+ (align-up-256-raw (fx* m 16))
+                            (fx+ 256 (fx+ (fx* 2 sz-rope-one) (fx+ 512 4096)))))))
+           (in-pre-scalars
+             (align-up-64-raw
+               (fx+ (fx* m 8)
+                    (fx+ (if (fx= mode 2) (fx* m 8) 0)
+                         (fx* (fx+ (fx* 3 m) 2) 4)))))
+           (sz-in (align-up-256-raw (fx+ in-pre-scalars 256)))
+           (layer-w (calc-layer-work-bytes d mode m lora-r ckpt-mode))
+           (c-eff (if (fx< m c-rows) m c-rows))
+           (head-w
+             (if (fx= mode 2)
+               (fx+ (align-up-256-raw (fx* (fx* c-eff v-pad) 4))
+                    (align-up-256-raw (fx* (fx* c-eff v-pad) 2)))
+               (align-up-256-raw (fx* (fx* c-eff v-pad) 2))))
+           (p-e0 (fx* qkv-dim h))
+           (p-e1 (fx* h q-dim))
+           (p-e2 (fx* (fx* 2 iw) h))
+           (p-e3 (fx* h iw))
+           (p-max (max-i64 (max-i64 p-e0 p-e1) (max-i64 p-e2 p-e3)))
+           (proj-stg (if (and (not (fx= mode 0)) (fx= use-fp8 1)) (align-up-256-raw (fx* p-max 2)) 0))
+           (sz-work (max-i64 (max-i64 layer-w head-w) proj-stg))
+           (fp8-layer
+             (if (fx= use-fp8 1)
+               (fx+ (fx+ (align-up-256-raw (fx* qkv-dim h)) (align-up-256-raw (fx* h q-dim)))
+                    (fx+ (align-up-256-raw (fx* (fx* 2 iw) h)) (align-up-256-raw (fx* h iw))))
+               0))
+           (sz-w-fp8 (if (fx= use-fp8 1) (align-up-256-raw (if (fx= mode 0) fp8-layer (fx* l fp8-layer))) 0))
+           (sz-fp8-scales (if (fx= use-fp8 1) (align-up-256-raw (fx* (fx+ (fx* 8 l) 64) 4)) 0))
+           (fp8-max-d (max-i64 h (max-i64 qkv-dim (fx* 2 iw))))
+           (fp8-act-buf (if (fx= use-fp8 1) (align-up-256-raw (fx* m fp8-max-d)) 0))
+           (fp8-nbufs (if (fx= mode 0) 2 1))
+           (sz-fp8-work (if (fx= use-fp8 1) (align-up-256-raw (fx* fp8-nbufs fp8-act-buf)) 0))
+           (pre-work (fx+ (fx+ (fx+ sz-w-base sz-w-bf16) (fx+ sz-w-master (fx* 2 sz-grad)))
+                          (fx+ (fx+ sh-gc sz-persist) (fx+ (fx* 2 sz-in) 512))))
+           (total (fx+ (fx+ pre-work sz-work)
+                       (fx+ (fx* 2 sz-w-fp8) (fx+ sz-fp8-scales sz-fp8-work))))
+           (admit (fx+ total 33554432)))
+      (make-slabsummary
+        n-decay n-nodecay n-train n-base sz-w-base sz-w-bf16 sz-w-master sz-grad
+        sz-ckpt sh-gc zpad sz-persist sz-in layer-w head-w sz-work
+        sz-w-fp8 sz-fp8-scales sz-fp8-work total admit))))

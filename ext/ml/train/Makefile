@@ -24,7 +24,7 @@ AT_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/ptx_mods/ae_
                $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_fa3_sm90.aln $(ALIEN_LIB_DIR)/ptx_models_mods/train_ptx_all.aln
 
 AT_ENG_SRCS := at_cuda_ffi.aln at_state.aln at_gemm.aln at_step_setup.aln \
-               at_step.aln at_ops.aln at_engine.aln
+               at_step.aln train_planner_core.aln at_ops.aln at_engine.aln
 
 LEAF_LIB_DEPS := $(ALIEN_LIB_DIR)/sh.aln $(ALIEN_LIB_DIR)/str.aln
 

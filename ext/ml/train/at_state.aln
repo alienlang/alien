@@ -157,7 +157,8 @@
     (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 152) sub-off)))
 
   (def at-ckpt-layer-base ((eng int) (l i64)) -> int !ffi
-    (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 136) (fx* l (at-cl-u64 eng 136)))))
+    (let ((phys (fx- (fx- (at-cfg-i32 eng 16) 1) l)))
+      (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 136) (fx* phys (at-cl-u64 eng 136))))))
 
   (def at-in-slot-base ((eng int) (s i64)) -> int !ffi
     (+ (ffi-read-u64 eng (ENG_SLAB)) (if (fx= s 0) (at-plan-u64 eng 168) (at-plan-u64 eng 184))))
@@ -171,12 +172,15 @@
   (def at-optim-state-ptr ((eng int)) -> int !ffi
     (at-persist-ptr eng (at-pl-u64 eng 104)))
 
-  ;; Hopper FP8 slab accessors (plan: off_w_fp8=1064, off_w_fp8_t=1080, off_fp8_scales=1096, off_fp8_work=1112)
+  ;; Hopper FP8 slab accessors (plan: off_w_fp8=1064, off_w_fp8_t=1080, off_fp8_scales=1096, off_fp8_work=1112).
+  ;; Pretrain (mode == 0) stages 1 layer at slot 0; LoRA/GRPO retains all L layers.
   (def at-w-fp8-layer ((eng int) (l i64) (proj-off i64)) -> int !ffi
-    (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1064) (fx+ (fx* l (at-mo-u64 eng 296)) proj-off))))
+    (let ((slot (if (fx= (at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN)) 0 l)))
+      (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1064) (fx+ (fx* slot (at-mo-u64 eng 296)) proj-off)))))
 
   (def at-w-fp8-t-layer ((eng int) (l i64) (proj-off i64)) -> int !ffi
-    (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1080) (fx+ (fx* l (at-mo-u64 eng 296)) proj-off))))
+    (let ((slot (if (fx= (at-cfg-i32 eng 8) (cu/AT_MODE_PRETRAIN)) 0 l)))
+      (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1080) (fx+ (fx* slot (at-mo-u64 eng 296)) proj-off)))))
 
   (def at-fp8-w-inv-scale ((eng int) (l i64) (pidx i64)) -> int !ffi
     (+ (ffi-read-u64 eng (ENG_SLAB)) (fx+ (at-plan-u64 eng 1096) (fx* (fx+ (fx* l 4) pidx) 4))))
