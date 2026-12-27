@@ -1,0 +1,198 @@
+#!/usr/bin/env alien-run
+;; Verifies the Capstone capability-table leaf and calls the kernel's actual C wrapper.
+;; Run from the checkout root with --lib-dir lib --lib-dir examples/alien_os/unified_x64.
+
+(import sh :as sh)
+(import str :as s)
+(import kabi_spec :as abi)
+
+;; Source paths for the kernel C boundary and the leaf.
+(def- ksrc ((name str)) -> str
+  (cat "examples/alien_os/unified_x64/" name))
+
+;; Run a bounded tool command and preserve its status and diagnostics.
+(def- run ((args (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 60 nil args ""))
+
+;; Fail a phase with both streams from the failed tool.
+(def- checked ((ok bool) (label str) (r (vec any))) -> bool !io
+  (if ok t
+    (progn (print-err (cat "[FAIL] " label " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) nil)))
+
+;; Verify source-to-object compilation and independently check the emitted MIR and ELF object.
+(def- build-leaf ((src str) (target str) (stem str)) -> bool (!fs-ro !io !exec)
+  (let* ((obj (cat stem ".o")) (mir (cat stem ".mir"))
+         (b (run (list "build/alien" "--target" target "--alien-s" "--hidden" "-Os" "--verify-ir"
+                       "--file" src "--out-obj" obj "--emit-mir" mir "--emit-header" (cat stem ".h")))))
+    (and (checked (fx= (at b 0) 0) "compile capability-table leaf" b)
+         (let ((v (run (list "build/alien-ir-verify" "--target" target "--strict-unpriv" "--air-file" mir "--obj-file" obj))))
+           (checked (and (fx= (at v 0) 0) (s/contains (at v 1) "IR-VERIFY PASS")) "verify capability-table leaf" v)))))
+
+;; Recognize the ELF symbol row for the hidden C ABI entry point.
+(def- hidden-export-p ((lines (list str))) -> bool
+  (and (pairp lines)
+       (or (let ((row (string-join (s/split-ws (car lines)) " ")))
+             (and (s/contains row " FUNC GLOBAL HIDDEN ") (s/ends-with row " capstone_test_caps_offset")))
+           (hidden-export-p (cdr lines)))))
+
+;; Audit the exported function's visibility and reject every undefined named symbol.
+(def- audit-leaf ((obj str)) -> bool (!fs-ro !io !exec)
+  (let ((u (run (list "nm" "-u" obj))) (r (run (list "readelf" "-Ws" obj))))
+    (and (checked (and (fx= (at u 0) 0) (equal (s/trim (at u 1)) "")) "undefined leaf symbols" u)
+         (checked (and (fx= (at r 0) 0) (hidden-export-p (s/split-lines (at r 1))))
+                  "missing hidden capability-table export" r))))
+
+;; Extract the production wrapper together with its ABI assertion. Compile this code verbatim.
+(def- wrapper-source ((kernel str)) -> str
+  (let* ((lo (string-find kernel "\n_Static_assert(CAPS_DOM" 0))
+         (hi (if (fx< lo 0) -1 (string-find kernel "\n}\n" lo))))
+    (if (fx< hi 0) "" (sub kernel (fx+ lo 1) (fx+ hi 3)))))
+
+;; Generate a C ABI caller with an independent full-table bound and the original in-range C expression.
+(def- parity-source () -> str
+  (cat
+    "#include <limits.h>\n#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+    "#include <sys/wait.h>\n#include <unistd.h>\n#include \"kernel_abi.h\"\n#include \"capstone-kt-caps-s.h\"\n"
+    "u8 caps_all[sizeof caps_all];\n"
+    "static u8 probe[2 * sizeof caps_all];\n"
+    "extern u8 *call_caps_of(unsigned d);\n"
+    "static unsigned cases;\n"
+    "static void check(int equal, const char *which, i64 d, i64 n) {\n"
+    "  ++cases;\n"
+    "  if (!equal) {\n"
+    "    printf(\"CAPSTONE-CAPS ASSERT: %s domain=%lld bytes=%lld\\n\", which, (long long)d, (long long)n);\n"
+    "    exit(42);\n"
+    "  }\n"
+    "}\n"
+    "static void compare(const u8 *base, i64 n, i64 d) {\n"
+    "  i64 ref = -1;\n"
+    "  if (base && d >= 0 && d < (i64)(sizeof caps_all / CAPS_DOM) && n >= 0 && d < n / CAPS_DOM)\n"
+    "    ref = d * CAPS_DOM;\n"
+    "  check(capstone_test_caps_offset(base, n, d) == ref, \"leaf\", d, n);\n"
+    "}\n"
+    "static void illegal_instruction(int sig) { (void)sig; _Exit(77); }\n"
+    "static void compare_rejected_wrapper(unsigned d) {\n"
+    "  pid_t child = fork();\n"
+    "  if (child < 0) { perror(\"fork\"); exit(2); }\n"
+    "  if (child == 0) {\n"
+    "    if (signal(SIGILL, illegal_instruction) == SIG_ERR) _Exit(2);\n"
+    "    (void)call_caps_of(d);\n"
+    "    _Exit(0);\n"
+    "  }\n"
+    "  int status;\n"
+    "  if (waitpid(child, &status, 0) != child) { perror(\"waitpid\"); exit(2); }\n"
+    "  if (!WIFEXITED(status) || WEXITSTATUS(status) == 2) exit(2);\n"
+    "  check(WEXITSTATUS(status) == 77, \"wrapper must trap before forming a pointer\", d, sizeof caps_all);\n"
+    "}\n"
+    "int main(void) {\n"
+    "  for (unsigned d = 0; d < sizeof caps_all / CAPS_DOM; ++d) {\n"
+    "    i64 start = (i64)d * CAPS_DOM;\n"
+    "    compare(probe, start, d);\n"
+    "    compare(probe, start + CAPS_DOM - 1, d);\n"
+    "    compare(probe, start + CAPS_DOM, d);\n"
+    "  }\n"
+    "  compare(probe, sizeof probe, -1);\n"
+    "  compare(probe, sizeof probe, INT64_MIN);\n"
+    "  compare(probe, sizeof probe, INT64_MAX);\n"
+    "  compare(probe, sizeof probe, sizeof caps_all / CAPS_DOM);\n"
+    "  compare(NULL, sizeof probe, 0);\n"
+    "  compare(probe, -1, 0);\n"
+    "  u64 random = UINT64_C(0xd96c8bc0d199faa7);\n"
+    "  for (unsigned i = 0; i < 4096; ++i) {\n"
+    "    random ^= random << 13; random ^= random >> 7; random ^= random << 17;\n"
+    "    i64 n = (i64)(random % (sizeof probe + 1));\n"
+    "    i64 d = (i64)((random >> 32) % 24) - 4;\n"
+    "    compare((i % 17 == 0) ? NULL : probe, n, d);\n"
+    "  }\n"
+    "  for (unsigned d = 0; d < sizeof caps_all / CAPS_DOM; ++d)\n"
+    "    check(call_caps_of(d) == caps_all + d * CAPS_DOM, \"wrapper parity\", d, sizeof caps_all);\n"
+    "  const unsigned invalid[] = {16u, 17u, 63u, 1024u, 1u << 22, 0x80000000u, UINT_MAX};\n"
+    "  for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i)\n"
+    "    compare_rejected_wrapper(invalid[i]);\n"
+    "  printf(\"CAPSTONE-CAPS-DIFF: cases=%u failed=0\\n\", cases);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Compile the same wrapper as a freestanding C object and link the hosted assertion program.
+(def- link-test ((work str) (wrapper str) (obj str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((c (cat work "/wrapper.c")) (w (cat work "/wrapper.o"))
+         (_ (write-file c (cat "#include \"kernel_abi.h\"\n#include \"capstone-kt-caps-s.h\"\n" wrapper
+                              "u8 *call_caps_of(unsigned d) { return caps_of(d); }\n")))
+         (b (run (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-stack-protector"
+                       "-fvisibility=hidden" "-mno-red-zone" "-mgeneral-regs-only" "-DCAPSTONE_W1_TESTS"
+                       "-c" c "-o" w))))
+    (and (checked (fx= (at b 0) 0) "compile kernel C wrapper" b)
+         (let ((l (run (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                             (cat work "/parity.c") w obj "-o" (cat work "/parity")))))
+           (checked (fx= (at l 0) 0) "link wrapper and capability-table leaf" l)))))
+
+;; Each substitution must survive compilation and fail an explicit runtime assertion.
+(def- leaf-faults () -> (list (list str))
+  '(("null table accepted" "(slice-null? tables)" "(< (len tables) 0)")
+    ("negative domain accepted" "(< domain 0)" "(< domain -1)")
+    ("domain 16 accepted" "(>= domain 16)" "(> domain 16)")
+    ("wrong table stride" "(* domain 1024)" "(* domain 1023)")
+    ("start offset checked without whole table" "(+ off 1024)" "off")
+    ("exactly fitting table rejected" "(< (len tables)" "(<= (len tables)")))
+
+;; C faults use in-bounds pointer results so each mismatch is observable without an invalid access.
+(def- wrapper-faults () -> (list (list str))
+  '(("wrong domain forwarded" "sizeof caps_all, d)" "sizeof caps_all, d ^ 1u)")
+    ("wrong pointer returned" "return caps_all + off;" "return caps_all + off + 1;")
+    ("invalid slot redirected to slot zero" "if (off < 0) __builtin_trap();" "if (off < 0) return caps_all;")))
+
+;; Run one fault in a copy. Treat missing substitution, tool errors and unrelated signals as failures.
+(def- kill-fault ((work str) (leaf str) (wrapper str) (fault (list str)) (in-leaf bool)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((src (if in-leaf leaf wrapper)) (before (nth 1 fault))
+         (pos (string-find src before 0))
+         (one (and (fx>= pos 0) (fx< (string-find src before (fx+ pos (len before))) 0)))
+         (label (car fault)) (stem (cat work "/fault")) (sf (cat stem ".als"))
+         (mut (s/replace-all src before (nth 2 fault))))
+    (cond
+      ((not one) (progn (print-err (cat "[FAIL] expected one fault site: " label)) nil))
+      ((not (and (if in-leaf
+                   (progn (write-file sf mut) (build-leaf sf "x86-64-none" stem))
+                   t)
+                 (link-test work (if in-leaf wrapper mut)
+                            (cat (if in-leaf stem (cat work "/capstone-kt-caps-s")) ".o"))))
+       nil)
+      (t (let* ((r (run (list (cat work "/parity"))))
+                (ok (and (fx= (at r 0) 42) (s/starts-with (at r 1) "CAPSTONE-CAPS ASSERT:"))))
+           (if ok (progn (print (cat "[PASS] " label ": " (s/trim (at r 1)))) t)
+             (checked nil (cat "fault survived or did not assert: " label) r)))))))
+
+;; Run all substitutions, reporting how many changed programs reached a failed assertion.
+(def- count-kills ((work str) (leaf str) (wrapper str) (faults (list (list str))) (in-leaf bool) (kills i64))
+  -> i64 (!fs-ro !fs !io !exec)
+  (if (null faults) kills
+    (count-kills work leaf wrapper (cdr faults) in-leaf
+                 (if (kill-fault work leaf wrapper (car faults) in-leaf) (fx+ kills 1) kills))))
+
+;; Verify both native objects, run the C caller, and require all leaf and wrapper faults to fail.
+(def- run-suite ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((leaf (ksrc "capstone_kernel/capstone_kt_caps_s.als"))
+         (wrapper (wrapper-source (read-file (ksrc "kcapstone.c"))))
+         (x64 (cat work "/capstone-kt-caps-s")) (a64 (cat work "/capstone-kt-caps-s.a64")))
+    (cond
+      ((equal wrapper "") (progn (print-err "[FAIL] kernel wrapper and its ABI assertion are missing") 1))
+      ((not (and (build-leaf leaf "x86-64-none" x64) (audit-leaf (cat x64 ".o"))
+                 (build-leaf leaf "aarch64-none" a64) (audit-leaf (cat a64 ".o")))) 1)
+      (t
+       (abi/emit-abi-headers work)
+       (write-file (cat work "/parity.c") (parity-source))
+       (if (not (link-test work wrapper (cat x64 ".o"))) 1
+         (let* ((r (run (list (cat work "/parity")))) (out (s/trim (at r 1))))
+           (if (not (checked (and (fx= (at r 0) 0) (equal out "CAPSTONE-CAPS-DIFF: cases=4173 failed=0")) "C parity" r)) 1
+             (let* ((lk (count-kills work (read-file leaf) wrapper (leaf-faults) t 0))
+                    (wk (count-kills work "" wrapper (wrapper-faults) nil 0))
+                    (ok (and (fx= lk 6) (fx= wk 3))))
+               (print out)
+               (print (cat "CAPSTONE-CAPS: " (if ok "PASS" "FAIL") " x64+a64 MIR hidden zero-UND, leaf mutants="
+                           (str lk) "/6 wrapper mutants=" (str wk) "/3"))
+               (if ok 0 1)))))))))
+
+;; Host tool absence is a skip, while all compile, link and runtime failures fail the suite.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (if (and (sh/which "cc") (sh/which "nm") (sh/which "readelf"))
+    (sh/with-temp-dir "capstone-caps" run-suite)
+    (progn (print "[SKIP] test_capstone_caps_offset: requires cc, nm and readelf") 77)))

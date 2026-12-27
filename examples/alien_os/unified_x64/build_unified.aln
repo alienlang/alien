@@ -712,6 +712,7 @@
         (vec "capstone_fs/capstone_ufiles_v21_s.als" "capstone-ufiles-v21-s" "ufiles.v21.s")
         (vec "capstone_kernel/capstone_kafs_s.als" "capstone-kafs-s" "kafs.s")
         (vec "capstone_kernel/capstone_afs_leaves.aln" "capstone-afs-leaves" "afs.leaves")
+        (vec "capstone_kernel/capstone_kt_caps_s.als" "capstone-kt-caps-s" "kt.caps.s")
         (vec "capstone_ktest/capstone_afs_test_leaves.aln" "capstone-afs-test-leaves" "afs.test.leaves")
         (vec "capstone_ktest/capstone_kt_run_s.als" "capstone-kt-run-s" "kt.run.s")
         (vec "capstone_ktest/kcapstone_w1w2_leaves.aln" "kcapstone-w1w2-leaves" "kt.w1w2.s")
@@ -1505,7 +1506,7 @@
 ;; Shared test-only Capstone leaf objects linked into `k_kcapstone*_test.o`.
 (def- kcap-test-leaf-objs () -> (list str)
   (list "x64_kcap_test_shims.o" "x64_kcap_test2.o" "x64_kcap_test3.o"
-        "capstone-kcap-test-leaves.o" "capstone-afs-test-leaves.o" "capstone-kt-run-s.o"
+        "capstone-kcap-test-leaves.o" "capstone-afs-test-leaves.o" "capstone-kt-run-s.o" "capstone-kt-caps-s.o"
         "kcapstone-w1w2-leaves.o" "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o" "kcapstone-w3fs-leaves.o"
         "x64_r3_bench.o"))
 
@@ -2148,9 +2149,11 @@
       ((report-gate work (if (pairp (cdr args)) (car (cdr args)) "build/alien-ir-verify") nil) 0)
       (t 1))))
 
-;; Extra compiler flags of one Typed Alien-S module: only the kernel test runner embeds a table and owns static storage.
+;; Keep the capability-table leaf hidden and supply the script runner's embedded table.
 (def- typed-s-flags ((work str) (out-stem str)) -> (list str)
-  (if (equal out-stem "capstone-kt-run-s") (list "--allow-static-mut" "--embed-blob" (cat "kt_tbl=" work "/kt_tbl.bin")) nil))
+  (cond ((equal out-stem "capstone-kt-caps-s") (list "--hidden"))
+        ((equal out-stem "capstone-kt-run-s") (list "--allow-static-mut" "--embed-blob" (cat "kt_tbl=" work "/kt_tbl.bin")))
+        (t nil)))
 
 ;; Build and dual-arch MIR-verify one standalone Typed Alien-S object plus its zero-SIMD check.
 (def- build-typed-s-one ((work str) (src-name str) (out-stem str) (scope str) (req-simd bool)) -> bool (!fs-ro !fs !io !exec)
@@ -2211,7 +2214,7 @@
     (write-file (cat work "/kernel_leaves.h")
       (cat (leaf-protos work (list "capstone-kafs-s" "capstone-afs-leaves")
                         "#pragma once\n#include <stdint.h>\n")
-           "#ifdef CAPSTONE_W1_TESTS\n"
+           "#ifdef CAPSTONE_W1_TESTS\n#include \"capstone-kt-caps-s.h\"\n"
            (leaf-protos work (list "capstone-afs-test-leaves" "capstone-kt-run-s" "kcapstone-w1w2-leaves"
                                    "capstone-kt-w3-s" "capstone-kt-w3b-s" "kcapstone-w3fs-leaves") "")
            "#endif\n"))

@@ -1,9 +1,4 @@
-/* AlienOS Capstone kernel core: the one Ring-0 unit that compiles the generated signed policy
- * tables (capstone_policy_tables.h) into config vectors for the Pure-Alien
- * x64_{kcap2,kcap3,knb,fspol}_emit.aln drivers, plus the AlienFS store-authority lock/atomic
- * wrappers. Boot Stage 1, domain spawn, FloorPort, IPC, the SMP reaper and all shared state live in
- * MIR-verified Typed Alien-S leaves and those emitters. Layouts, prototypes and their compile-time
- * locks are rendered from kabi_*.aln into kernel_abi.h. */
+/* AlienOS Capstone kernel ABI glue for signed policy tables and AlienFS authority. */
 #include "capstone_policy_tables.h"
 #include "kernel_abi.h"
 #include "kernel_leaves.h"
@@ -26,6 +21,12 @@ static u64 g_space_mut_owner_gen[4];
 #ifdef CAPSTONE_W1_TESTS
 static int g_test_afs_bump_writer, g_test_afs_expire_after_end;
 static u64 g_test_recv_seq_gate, g_test_recv_seq_fold;
+_Static_assert(CAPS_DOM == 1024 && sizeof caps_all == 16 * CAPS_DOM, "capability table layout");
+static inline u8 *caps_of(unsigned d) {
+  i64 off = capstone_test_caps_offset(caps_all, sizeof caps_all, d);
+  if (off < 0) __builtin_trap();
+  return caps_all + off;
+}
 #define CAP_S1_TEST_CB ((const void *)kcap_s1_test_cb)
 #define CAP_FSM_TEST_CB ((const void *)kcap_fsm_test_cb)
 #else
@@ -33,7 +34,6 @@ static u64 g_test_recv_seq_gate, g_test_recv_seq_fold;
 #define CAP_FSM_TEST_CB ((const void *)0)
 #endif
 static inline u8 *pa_ptr(u64 pa) { return (u8 *)(uintptr_t)pa; }
-static inline u8 *caps_of(unsigned d) { return caps_all + d * CAPS_DOM; }
 
 #include "kcapstone_afs.inc"
 
