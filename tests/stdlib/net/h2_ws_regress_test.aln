@@ -370,6 +370,55 @@
 (def- srv-manual () -> h2/H2Conn
   (th/srv-with (h2/h2-settings-default) (h2/h2limits-with-auto-window (h2/h2-limits-default) nil)))
 
+;; Names with digits or punctuation use the byte classifier across the word-scan boundary.
+(def- t-name-fallback ((tl th/Tally)) -> th/Tally
+  (ck-table tl
+    (:raw "short, exact-word and overlapping-tail lowercase tokens"
+      (and (fv/h2-field-name-valid "x-2") (fv/h2-field-name-valid "x-test-2")
+           (fv/h2-field-name-valid "x-test_22")))
+    (:raw "the scalar fallback rejects uppercase and non-ASCII in the tail"
+      (and (not (fv/h2-field-name-valid "x-test-2A"))
+           (not (fv/h2-field-name-valid (cat "x-test-2" (bytes-byte 128))))))))
+
+;; Manual credit crosses the common half-window threshold, with connection credit preceding stream credit.
+(def- t-consume-credit ((tl th/Tally)) -> th/Tally
+  (let* ((req (th/hdrs 1 (th/get-req) nil))
+         (body (cat (fr/h2-encode-data 1 (th/rep "a" 16384) nil)
+                    (fr/h2-encode-data 1 (th/rep "b" 16383) nil)))
+         (c (th/feed-conn (srv-manual) (cat req body)))
+         (partial (h2/h2-conn-consume c 1 32766))
+         (full (h2/h2-conn-consume (car partial) 1 1))
+         (conn-only (h2/h2-conn-consume c 3 32767))
+         (wu (fr/h2-encode-window-update 0 32767)))
+    (ck-table tl
+      (:raw "manual consume leaves both windows debited one byte below threshold"
+        (and (equal (cdr partial) "") (fx= (h2/h2-conn-recv-window (car partial)) 32768)
+             (fx= (h2/h2-recv-window (car partial) 1) 32768)))
+      (:raw "manual consume at threshold restores both windows in wire order"
+        (and (equal (cdr full) (cat wu (fr/h2-encode-window-update 1 32767)))
+             (fx= (h2/h2-conn-recv-window (car full)) 65535) (fx= (h2/h2-recv-window (car full) 1) 65535)
+             (equal (th/feed-out (car full) body) "")))
+      (:raw "manual consume after the stream entry is unavailable still restores connection credit"
+        (and (equal (cdr conn-only) wu) (fx= (h2/h2-conn-recv-window (car conn-only)) 65535)
+             (fx= (h2/h2-recv-window (car conn-only) 1) 32768))))))
+
+;; Resets at the tombstone limit preserve unrelated streams, even after credit and a duplicate local reset.
+(def- t-prune-index ((tl th/Tally)) -> th/Tally
+  (let* ((srv (th/srv-with (h2/h2-settings-default) (h2/h2limits-with-max-closed (h2/h2-limits-default) 1)))
+         (req (th/get-req))
+         (c (th/feed-conn srv (cat (th/hdrs 1 req nil) (th/hdrs 3 req nil) (th/hdrs 5 req nil))))
+         (c1 (car (h2/h2-send-rst-stream c 5 8)))
+         (c2 (car (h2/h2-conn-consume c1 5 1)))
+         (c3 (car (h2/h2-send-rst-stream c2 5 8)))
+         (c4 (car (h2/h2-send-rst-stream c3 1 8))))
+    (ck-table tl
+      (:raw "a repeated reset and late application credit keep one tombstone"
+        (and (fx= (h2/h2-conn-open-streams c3) 2) (fx= (h2/h2-recv-window c3 5) 65535)))
+      (:raw "pruning clears both tombstones and preserves the live stream and previous connection snapshots"
+        (and (fx= (h2/h2-conn-open-streams c4) 1) (fx= (h2/h2-recv-window c4 1) 0)
+             (fx= (h2/h2-recv-window c4 5) 0) (fx= (h2/h2-recv-window c4 3) 65535)
+             (fx= (h2/h2-conn-open-streams c) 3) (fx= (h2/h2-recv-window c1 5) 65535))))))
+
 ;; H6: no zero, wasted or overflowing WINDOW_UPDATE increments.
 (def- t-window-updates ((tl th/Tally)) -> th/Tally
   (let* ((iws1 (th/srv-with (h2/h2settings-with-initial-window-size (h2/h2-settings-default) 1) (h2/h2-limits-default)))
@@ -2022,6 +2071,7 @@
 (def main () -> str
   (let ((tl (run-suites (th/make-tally 0 nil)
               t-presettings t-floods t-fields t-reply-floods t-settings-updates t-window-updates t-idle-errors
+              t-name-fallback t-consume-credit t-prune-index
               t-tombstone-shift t-huffman t-edges t-lows t-hardening t-stream-err-and-ws-smuggle
               t-stream-err-and-ws-pins t-h2-smuggling-hardening t-wasm32-o1-stack t-cl-overflow-guard
               t-h2-span-and-into t-hpack-huff-and-ws-edge t-ws-u8-hardening t-hpack-fastpath-edge
