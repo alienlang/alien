@@ -1107,8 +1107,9 @@
   ;; Entry points
   ;; ---------------------------------------------------------------------------
 
-  ;; s under form f (0 NFC, 1 NFD, 2 NFKC, 3 NFKD): s itself with zero allocation when already normalized,
-  ;; Err for ill-formed UTF-8 or a result over 64 MiB.
+  ;; s under form f (0 NFC, 1 NFD, 2 NFKC, 3 NFKD): s itself when already normalized (the scanners rebuild a
+  ;; Maybe segment before proving it unchanged, so the result is checked against s), Err for ill-formed UTF-8 or a
+  ;; result over 64 MiB.
   (def normalize ((s str) (f i64)) -> (res/Result str str)
     (let ((n (len s)))
       (if (fx>= (bytes-find-non-ascii s 0) n)
@@ -1116,11 +1117,12 @@
         (let ((j (skip s n f 0 0)))
           (if (fx>= j n)
             (res/Ok s)
-            (let ((p (if (fx= j 0) 0 (seg-before s 0 j))))
-              (case f
-                (0 (nfc-scan s n p p 0 0 (strbuf-new 0)))
-                (1 (nfd-scan s n p p 0 0 (strbuf-new 0)))
-                (else (scan-compat s n f p p 0 (strbuf-new 0))))))))))
+            (let* ((p (if (fx= j 0) 0 (seg-before s 0 j)))
+                   (r (case f
+                        (0 (nfc-scan s n p p 0 0 (strbuf-new 0)))
+                        (1 (nfd-scan s n p p 0 0 (strbuf-new 0)))
+                        (else (scan-compat s n f p p 0 (strbuf-new 0))))))
+              (match r ((res/Ok x) (if (equal x s) (res/Ok s) r)) (_ r))))))))
 
   ;; UAX #15 quick check from byte i: 0 Yes, 1 Maybe, 2 No, 3 ill-formed UTF-8 (last is the class of the code
   ;; point before i).

@@ -385,6 +385,9 @@
           (eq (uc/quick-check 'nfc "abc") 'yes) (eq (uc/quick-check 'nfkc (u (list 8482))) 'no)
           (eq (uc/quick-check 'nope "a") 'no) (eq (uc/quick-check 'nfc (bytes-of (list 255))) 'no)
           (let ((s "already normalized")) (match (uc/nfc s) ((res/Ok r) (eq r s)) (_ nil)))
+          (let ((s (u (list 98 769 768)))) (match (uc/nfc s) ((res/Ok r) (eq r s)) (_ nil)))
+          (let ((s (u (list 98 769 768)))) (match (uc/nfkc s) ((res/Ok r) (eq r s)) (_ nil)))
+          (let ((s (u (list 233 768)))) (match (uc/nfc s) ((res/Ok r) (eq r s)) (_ nil)))
           (fx= (uc/combining-class 769) 230) (fx= (uc/combining-class 65) 0) (fx= (uc/combining-class -3) -1))))
 
 ;; Case mapping, titlecasing and caseless matching.
