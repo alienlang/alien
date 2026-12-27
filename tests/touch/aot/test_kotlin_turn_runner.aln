@@ -1,0 +1,395 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/aot/test_kotlin_turn_runner.aln -- Generated Kotlin
+;;; AlienTurnRunner contract: FIFO order for jobs queued behind a blocked
+;;; worker, a job's throwable reaches only its caller, runSync on the worker
+;;; runs inline even after close, close keeps queued jobs but rejects new
+;;; ones with ERR_UNAVAILABLE after its 2-second join, and interruption
+;;; reaches waiting callers, an idle worker, and a joining closer.
+;;; The driver compiles with the exact generated <AppName>Runtime.kt under
+;;; kotlinc -Werror. A missing kotlinc or java is an explicit [SKIP] with exit 77.
+
+(import touch.aot_native_common :as nc)
+(import touch.aot_kotlin :as kt)
+(import sh :as sh)
+
+;; Assert a condition or abort with a clear label.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_kotlin_turn_runner: " msg))))
+
+;; True when needle occurs in hay.
+(def- contains? ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Run argv without a shell and require exit code 0, returning stdout.
+(def- run-ok ((argv (list str)) (label str)) -> str (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (= (at r 0) 0)
+      (at r 1)
+      (error (cat "test_kotlin_turn_runner: " label " failed (rc="
+                  (str (at r 0)) ")\n" (at r 1) "\n" (at r 2))))))
+
+;; Find kotlinc from KOTLINC, PATH, or ~/.local/bin, matching the parity suite.
+(def- find-kotlinc () -> (? str) (!exec !fs-ro)
+  (let* ((env-p (sh/getenv "KOTLINC"))
+         (p (sh/which "kotlinc")))
+    (cond
+      ((and (not (null env-p)) (sh/exec-p env-p)) env-p)
+      ((not (null p)) p)
+      (t (let* ((home (sh/getenv "HOME"))
+                (cand (if (null home) "" (cat home "/.local/bin/kotlinc"))))
+           (if (and (not (equal cand "")) (sh/exec-p cand)) cand nil))))))
+
+;; Find java from JAVA_HOME first, then PATH, so a pinned JDK stays pinned.
+(def- find-java () -> (? str) (!exec !fs-ro)
+  (let* ((jh (sh/getenv "JAVA_HOME"))
+         (cand (if (null jh) "" (cat jh "/bin/java"))))
+    (if (and (not (equal cand "")) (sh/exec-p cand))
+      cand
+      (sh/which "java"))))
+
+;; Return the generated file named path, or nil when the emitter omitted it.
+(def- find-file ((files (list kt/KotlinFile)) (path str)) -> (? str)
+  (cond
+    ((null files) nil)
+    ((equal (kt/kotlinfile-path (car files)) path) (kt/kotlinfile-content (car files)))
+    (t (find-file (cdr files) path))))
+
+;; Driver helpers: latches, parked-thread waits, and caller outcomes.
+(def- driver-head () -> str
+  "package com.runnerprobe
+
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+fun need(ok: Boolean, msg: String) { if (!ok) throw AssertionError(msg) }
+
+fun await(latch: CountDownLatch, msg: String) {
+  need(latch.await(10, TimeUnit.SECONDS), msg)
+}
+
+// A caller that only runs runSync parks in WAITING once its job is queued,
+// because the queue lock is free while the worker sits in the blocker.
+fun awaitState(t: Thread, state: Thread.State, msg: String) {
+  val end = System.nanoTime() + 10_000_000_000L
+  while (t.state != state) {
+    need(t.isAlive, msg + \" (thread died)\")
+    need(System.nanoTime() < end, msg + \" (state \" + t.state + \")\")
+    Thread.sleep(1)
+  }
+}
+
+fun threadNamed(name: String): Thread? {
+  for (t in Thread.getAllStackTraces().keys) if (t.name == name && t.isAlive) return t
+  return null
+}
+
+fun needWorkerGone(name: String) {
+  val end = System.nanoTime() + 10_000_000_000L
+  while (threadNamed(name) != null) {
+    need(System.nanoTime() < end, \"worker \" + name + \" is still alive\")
+    Thread.sleep(1)
+  }
+}
+
+class Outcome {
+  @Volatile var value: Int = -1
+  @Volatile var err: Throwable? = null
+  val done = CountDownLatch(1)
+}
+
+fun spawn(name: String, block: () -> Int): Pair<Thread, Outcome> {
+  val out = Outcome()
+  val t = Thread({
+    try { out.value = block() } catch (e: Throwable) { out.err = e }
+    finally { out.done.countDown() }
+  }, name)
+  t.isDaemon = true
+  t.start()
+  return Pair(t, out)
+}
+
+fun needOk(c: Pair<Thread, Outcome>, want: Int, msg: String) {
+  await(c.second.done, msg)
+  need(c.second.err == null, msg + \" threw \" + c.second.err)
+  need(c.second.value == want, msg + \" got \" + c.second.value)
+}
+
+class Gate {
+  val entered = CountDownLatch(1)
+  val release = CountDownLatch(1)
+}
+
+// Occupy the worker until the gate opens, recording job 0 when it finishes.
+fun blockWorker(
+  r: RunnerProbeRuntime.AlienTurnRunner, gate: Gate, order: CopyOnWriteArrayList<Int>
+): Pair<Thread, Outcome> {
+  val c = spawn(\"blocker\") {
+    r.runSync {
+      gate.entered.countDown()
+      // Only the outer watchdog bounds the blocker, however long the
+      // checks behind it take.
+      gate.release.await()
+      order.add(0)
+      0
+    }
+  }
+  await(gate.entered, \"the blocker did not enter\")
+  return c
+}
+")
+
+;; Driver checks for close with queued callers and for job throwables.
+(def- driver-close-and-errors () -> str
+  "
+// Close while five callers wait behind a blocked worker. Each caller is
+// parked before the next starts, so the queue order isn't a timing guess.
+fun closeWithQueued() {
+  val r = RunnerProbeRuntime.AlienTurnRunner(\"probe-close-worker\")
+  val gate = Gate()
+  val order = CopyOnWriteArrayList<Int>()
+  val first = blockWorker(r, gate, order)
+  val callers = ArrayList<Pair<Thread, Outcome>>()
+  for (i in 1..5) {
+    val c = spawn(\"caller-\" + i) {
+      r.runSync {
+        order.add(i)
+        // Job 3 runs after close, and its nested runSync must still run
+        // inline on the worker instead of queueing or trapping.
+        if (i == 3) i * 10 + r.runSync {
+          need(Thread.currentThread().name == \"probe-close-worker\", \"nested job left the worker\")
+          7
+        } else i * 10
+      }
+    }
+    awaitState(c.first, Thread.State.WAITING, \"caller \" + i + \" did not park\")
+    callers.add(c)
+  }
+  val closeMs = AtomicLong(-1)
+  val closer = spawn(\"closer\") {
+    val start = System.nanoTime()
+    r.close()
+    closeMs.set((System.nanoTime() - start) / 1_000_000L)
+    0
+  }
+  await(closer.second.done, \"close did not return\")
+  need(closer.second.err == null, \"close threw \" + closer.second.err)
+  need(closeMs.get() >= 1700L, \"close skipped its 2-second join (\" + closeMs.get() + \" ms)\")
+  need(closeMs.get() < 6000L, \"close joined far past 2 seconds (\" + closeMs.get() + \" ms)\")
+  val late = spawn(\"late-caller\") { r.runSync { 1 } }
+  await(late.second.done, \"runSync after close did not return\")
+  val trap = late.second.err as? RunnerProbeRuntime.AlienTrap
+  need(trap?.code == RunnerProbeRuntime.AmStatus.ERR_UNAVAILABLE,
+       \"runSync after close got \" + late.second.err)
+  gate.release.countDown()
+  needOk(first, 0, \"the blocked job\")
+  for ((idx, c) in callers.withIndex()) {
+    needOk(c, (idx + 1) * 10 + if (idx + 1 == 3) 7 else 0, \"queued caller \" + (idx + 1))
+  }
+  need(order == listOf(0, 1, 2, 3, 4, 5), \"queued order \" + order)
+  needWorkerGone(\"probe-close-worker\")
+  r.close()
+}
+
+// Close from the worker itself. Joining its own thread takes the usual
+// 2 seconds, jobs queued behind it still run, and the worker then exits.
+fun closeFromWorker() {
+  val r = RunnerProbeRuntime.AlienTurnRunner(\"probe-self-close-worker\")
+  val gate = Gate()
+  val order = CopyOnWriteArrayList<Int>()
+  val closeMs = AtomicLong(-1)
+  val first = spawn(\"self-closer\") {
+    r.runSync {
+      gate.entered.countDown()
+      gate.release.await()
+      val start = System.nanoTime()
+      r.close()
+      closeMs.set((System.nanoTime() - start) / 1_000_000L)
+      order.add(0)
+      0
+    }
+  }
+  await(gate.entered, \"the self-closing job did not enter\")
+  val queued = spawn(\"queued-behind-self-close\") { r.runSync { order.add(1); 11 } }
+  awaitState(queued.first, Thread.State.WAITING, \"the queued caller did not park\")
+  gate.release.countDown()
+  needOk(first, 0, \"the job that closed its own runner\")
+  need(closeMs.get() >= 1700L, \"self close skipped its join (\" + closeMs.get() + \" ms)\")
+  need(closeMs.get() < 6000L, \"self close joined far past 2 seconds (\" + closeMs.get() + \" ms)\")
+  needOk(queued, 11, \"the job queued behind a self close\")
+  need(order == listOf(0, 1), \"self close order \" + order)
+  val late = spawn(\"late-after-self-close\") { r.runSync { 1 } }
+  await(late.second.done, \"runSync after a self close did not return\")
+  val trap = late.second.err as? RunnerProbeRuntime.AlienTrap
+  need(trap?.code == RunnerProbeRuntime.AmStatus.ERR_UNAVAILABLE,
+       \"runSync after a self close got \" + late.second.err)
+  needWorkerGone(\"probe-self-close-worker\")
+}
+
+// The exact throwable a job raised reaches that job's caller alone.
+fun jobErrors() {
+  val r = RunnerProbeRuntime.AlienTurnRunner(\"probe-error-worker\")
+  val gate = Gate()
+  val order = CopyOnWriteArrayList<Int>()
+  val first = blockWorker(r, gate, order)
+  val boom = IllegalStateException(\"job boom\")
+  val bad = spawn(\"error-caller\") { r.runSync { order.add(1); throw boom } }
+  awaitState(bad.first, Thread.State.WAITING, \"the error caller did not park\")
+  val ok = spawn(\"ok-caller\") { r.runSync { order.add(2); 22 } }
+  awaitState(ok.first, Thread.State.WAITING, \"the ok caller did not park\")
+  gate.release.countDown()
+  needOk(first, 0, \"the blocked job before an error\")
+  await(bad.second.done, \"the error caller did not finish\")
+  need(bad.second.err === boom, \"the caller got \" + bad.second.err)
+  needOk(ok, 22, \"the caller queued behind an error\")
+  need(order == listOf(0, 1, 2), \"error order \" + order)
+  val err = AssertionError(\"job error\")
+  var seen: Throwable? = null
+  try { r.runSync<Int> { throw err } } catch (t: Throwable) { seen = t }
+  need(seen === err, \"an Error from a job got lost: \" + seen)
+  need(r.runSync { 42 } == 42, \"the runner isn't usable after errors\")
+  r.close()
+  needWorkerGone(\"probe-error-worker\")
+}
+")
+
+;; Driver checks for caller, closer, and idle-worker interruption.
+(def- driver-interrupts () -> str
+  "
+// Interrupting a waiting caller frees that caller, but its queued job runs.
+fun callerInterrupt() {
+  val r = RunnerProbeRuntime.AlienTurnRunner(\"probe-caller-int-worker\")
+  val gate = Gate()
+  val order = CopyOnWriteArrayList<Int>()
+  val first = blockWorker(r, gate, order)
+  val ran = CountDownLatch(1)
+  val c = spawn(\"interrupted-caller\") { r.runSync { ran.countDown(); 5 } }
+  awaitState(c.first, Thread.State.WAITING, \"the caller did not park\")
+  c.first.interrupt()
+  await(c.second.done, \"the interrupted caller did not return\")
+  need(c.second.err is InterruptedException, \"the caller got \" + c.second.err)
+  gate.release.countDown()
+  needOk(first, 0, \"the blocked job before an interrupt\")
+  await(ran, \"an interrupted caller's queued job did not run\")
+  need(r.runSync { 9 } == 9, \"the runner isn't usable after an interrupt\")
+  r.close()
+  needWorkerGone(\"probe-caller-int-worker\")
+}
+
+// Close swallows an interrupt during its join, and an idle worker still
+// wakes for close instead of parking forever.
+fun closeInterruptAndIdle() {
+  val r = RunnerProbeRuntime.AlienTurnRunner(\"probe-close-int-worker\")
+  val gate = Gate()
+  val order = CopyOnWriteArrayList<Int>()
+  val first = blockWorker(r, gate, order)
+  // The closer interrupts itself before close, so no observer has to
+  // catch a join state that ends on its own. The queue lock still has
+  // to be taken, then the join sees the interrupt and close swallows it.
+  val closer = spawn(\"interrupted-closer\") {
+    Thread.currentThread().interrupt()
+    r.close()
+    if (Thread.currentThread().isInterrupted) 1 else 0
+  }
+  needOk(closer, 0, \"close interrupted before its join\")
+  gate.release.countDown()
+  needOk(first, 0, \"the job blocked during an interrupted close\")
+  needWorkerGone(\"probe-close-int-worker\")
+  val idle = RunnerProbeRuntime.AlienTurnRunner(\"probe-idle-worker\")
+  val iw = threadNamed(\"probe-idle-worker\") ?: throw AssertionError(\"no idle worker\")
+  awaitState(iw, Thread.State.WAITING, \"the idle worker did not park\")
+  needOk(spawn(\"idle-caller\") { idle.runSync { 1 } }, 1, \"a parked worker waking for a job\")
+  awaitState(iw, Thread.State.WAITING, \"the idle worker did not park again\")
+  idle.close()
+  needWorkerGone(\"probe-idle-worker\")
+}
+
+// An interrupt while the worker waits for work ends that worker with
+// InterruptedException, exactly as a monitor wait did.
+fun workerInterrupt() {
+  val seen = AtomicReference<Throwable>()
+  val old = Thread.getDefaultUncaughtExceptionHandler()
+  Thread.setDefaultUncaughtExceptionHandler { t, e ->
+    if (t.name == \"probe-worker-int\") seen.set(e) else old?.uncaughtException(t, e)
+  }
+  try {
+    val r = RunnerProbeRuntime.AlienTurnRunner(\"probe-worker-int\")
+    need(r.runSync { 1 } == 1, \"the worker did not run its first job\")
+    val w = threadNamed(\"probe-worker-int\") ?: throw AssertionError(\"no worker thread\")
+    awaitState(w, Thread.State.WAITING, \"the worker did not park for work\")
+    w.interrupt()
+    needWorkerGone(\"probe-worker-int\")
+    need(seen.get() is InterruptedException, \"the worker ended with \" + seen.get())
+    r.close()
+  } finally { Thread.setDefaultUncaughtExceptionHandler(old) }
+}
+
+fun main() {
+  val watchdog = Thread({
+    Thread.sleep(180000)
+    System.err.println(\"turn runner probe timed out\")
+    kotlin.system.exitProcess(3)
+  }, \"probe-watchdog\")
+  watchdog.isDaemon = true
+  watchdog.start()
+  closeWithQueued()
+  closeFromWorker()
+  jobErrors()
+  callerInterrupt()
+  closeInterruptAndIdle()
+  workerInterrupt()
+  println(\"KOTLIN_TURN_RUNNER_OK\")
+}
+")
+
+;; Generate a minimal app, compile its runtime with the driver, and run it.
+(def- run-probe ((dir str) (kotlinc str) (java str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat "(struct State (n i64))\n"
+                   "(def init () -> State (make-State 0))\n"
+                   "(def update ((st State) (ev Event)) -> (pair State (list Effect)) (cons st nil))\n"
+                   "(def view ((st State)) -> VNode (v-text 1 (default-style) \"ok\"))\n"))
+         (files (kt/kotlin-ok-files
+                  (kt/aot-compile-kotlin-src
+                    src (nc/make-kotlinemitopts "RunnerProbe" "com.runnerprobe" nil nil 2 63))))
+         (runtime (or (find-file files "RunnerProbeRuntime.kt") ""))
+         (_ (need (not (equal runtime "")) "the emitter omitted RunnerProbeRuntime.kt"))
+         (_ (need (not (contains? runtime "as Object"))
+                  "the generated runtime still casts to java.lang.Object"))
+         (runtime-p (cat dir "/RunnerProbeRuntime.kt"))
+         (driver-p (cat dir "/TurnRunnerDriver.kt"))
+         (jar (cat dir "/turn_runner.jar"))
+         (_ (write-file runtime-p runtime))
+         (_ (write-file driver-p (cat (driver-head) (driver-close-and-errors) (driver-interrupts))))
+         (_ (run-ok (list kotlinc "-Werror" "-include-runtime" runtime-p driver-p "-d" jar)
+                    "kotlinc -Werror generated runtime and turn runner driver"))
+         (out (run-ok (list java "-jar" jar) "turn runner driver"))
+         (_ (need (contains? out "KOTLIN_TURN_RUNNER_OK") "the driver marker is missing")))
+    (print "[PASS] Kotlin AlienTurnRunner queued close, errors, and interruption")
+    0))
+
+;; Run the probe in a private temp directory that goes away on every
+;; outcome. A caller-supplied parent has to pass the safe-scratch check.
+(def- run-in-scratch ((raw (? str)) (kotlinc str) (java str))
+    -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((or (null raw) (equal raw ""))
+     (sh/with-temp-dir "kotlin-turn-runner"
+       (lambda ((dir str)) -> i64 (run-probe dir kotlinc java))))
+    ((and (sh/safe-scratch-dir-p raw) (sh/mkdir-p raw) (sh/dir-p raw))
+     (sh/with-temp-dir-in raw "kotlin-turn-runner"
+       (lambda ((dir str)) -> i64 (run-probe dir kotlinc java))))
+    (t (progn (print-err "[FAIL] refusing an unsafe scratch directory argument") 1))))
+
+;; Check the tools before making any scratch, then run or skip with 77.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (kotlinc (find-kotlinc))
+         (java (find-java)))
+    (cond
+      ((null kotlinc)
+       (progn (print "[SKIP] Kotlin AlienTurnRunner probe: kotlinc not found") 77))
+      ((null java)
+       (progn (print "[SKIP] Kotlin AlienTurnRunner probe: java not found") 77))
+      (t (run-in-scratch (if (null args) nil (car args)) kotlinc java)))))
