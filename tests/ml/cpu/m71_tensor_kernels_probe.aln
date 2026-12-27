@@ -181,6 +181,184 @@
          (out (kern/eval-sdpa-pure (list q k v) '(1 3 7 5 3 nil 0.03125 nil))))
     (sdpa= q k v out 0)))
 
+;; Range ends of the packed math kernels, where lanes move between the vector and the scalar path, and binary32 inputs
+;; next to rounding ties of GELU (3) and sigmoid (2) near 0.
+(def- math-edges () -> vec
+  (vec (f32-bits->f64 938853239) (f32-bits->f64 939691657) (f32-bits->f64 934323311) (f32-bits->f64 925237248)
+       (f32-bits->f64 922943488) 0.0 1.0 0.0078125 0.00390625 7.450580596923828e-9 0.25 0.7071067811865476
+       1.1932426932522988 1.7677669529663687 1.5707963267948966 3.141592653589793 5.656852722167969 19.5 44.3 45.0
+       256.0 353.55 354.8 512.0 670.0 709.782712893384 745.1332191019412 1048576.0 1.0e-150 1.4916681462400413e-154
+       2.6815615859885194e154 1.0e300 5.0e-324 2.2250738585072014e-308 (bits->f64 9218868437227405312)
+       (bits->f64 9221120237041090561) (bits->f64 9218868437227405313)))
+
+;; Mix values below 6 and below 320 with range ends, their neighbors and both signs. The stride moves edges
+;; across lane positions.
+(def- math-input ((i i64) (seed i64) (edges vec)) -> f64
+  (let* ((h (fxmod (fx+ (fx* (fx+ i seed) 48271) 11) 65521)) (sgn (if (fx= (fxand h 1) 0) 1.0 -1.0)))
+    (if (fx= (fxmod h 5) 0)
+      (let* ((v (at edges (fxmod (fxshr h 3) (len edges)))) (d (fx- (fxmod h 3) 1)))
+        (f64* sgn (if (or (f64= v 0.0) (not (f64= v v))) v (bits->f64 (u64+ (f64->bits v) d)))))
+      (f64* sgn (f64* (if (fx= (fxmod h 5) 1) 0.0048828125 0.000091552734375) (f64 h))))))
+
+;; Fill both dtypes from the same values.
+(def- math-data ((i i64) (n i64) (seed i64) (edges vec) (x !f32-vec) (y !f64-vec)) -> vec
+  (if (fx>= i n) (vec x y)
+    (let ((v (math-input i seed edges)))
+      (math-data (fx+ i 1) n seed edges (f32-vec-set x i v) (f64-vec-set y i v)))))
+
+;; The exported scalar function is the reference for op 0..6 of the packed drivers and for SiLU (7).
+(def- math-ref ((op i64) (x f64)) -> f64
+  (case op (0 (mp/exp x)) (1 (mp/log x)) (2 (mp/tanh x)) (3 (mp/sigmoid x)) (4 (mp/gelu-exact x)) (5 (mp/sin x))
+           (6 (mp/cos x)) (else (mp/silu x))))
+
+;; Compare every packed lane with the scalar reference, narrowing once for binary32.
+(def- math= ((op i64) (x f32-vec) (y f64-vec) (a f32-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (bits= (f32-vec-ref a i) (f32-round (math-ref op (f32-vec-ref x i))))
+         (bits= (f64-vec-ref b i) (math-ref op (f64-vec-ref y i)))
+         (math= op x y a b (fx+ i 1) n))))
+
+;; Run one length through all eight operations of both dtypes.
+(def- math-ops ((op i64) (x f32-vec) (y f64-vec) (n i64)) -> bool
+  (if (fx> op 7) t
+    (let ((a (if (fx= op 7) (mp/silu-f32v-into x n (f32-vec-make n 0.0))
+                 (mp/unary-f32v-into op x n (f32-vec-make n 0.0))))
+          (b (if (fx= op 7) (mp/silu-f64v-into y n (f64-vec-make n 0.0))
+                 (mp/unary-f64v-into op y n (f64-vec-make n 0.0)))))
+      (and (math= op x y a b 0 n) (math-ops (fx+ op 1) x y n)))))
+
+;; Compare the caller-scratch chunk kernels at a nonzero offset, over scratch filled with stale values.
+(def- chunk= ((x f32-vec) (y f64-vec) (e f64-vec) (l f64-vec) (off i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (and (bits= (f64-vec-ref e (fx+ 1056 i)) (mp/exp (f64-vec-ref y (fx+ off i))))
+         (bits= (f64-vec-ref l (fx+ 1056 i)) (mp/log (f32-vec-ref x (fx+ off i))))
+         (chunk= x y e l off (fx+ i 1) n))))
+
+;; Cover the scalar path, each switch length, chunk boundaries and tails.
+(def- math-cases ((ns (list i64)) (edges vec)) -> bool
+  (if (null ns) t
+    (let* ((n (car ns)) (xy (math-data 0 n (fx* n 7) edges (f32-vec-make n 0.0) (f64-vec-make n 0.0)))
+           (x (at xy 0)) (y (at xy 1)) (tc (if (fx> n 259) 256 (fx- n 3))))
+      (and (math-ops 0 x y n)
+           (chunk= x y (mp/exp-chunk-w y 3 tc (f64-vec-make 1584 1.0))
+             (mp/log-chunk-w x 3 tc (f64-vec-make 1584 1.0)) 3 0 tc)
+           (math-cases (cdr ns) edges)))))
+
+;; Points near and past the ends of the packed fast ranges, also where a fast formula has stopped working: e^x (-670.9,
+;; with a point it rounds twice at -699.96, and 709.78), log (2^-511 and 2^513), tanh (22.5), sigmoid (45), GELU
+;; (5.657, and two binary32 inputs its rational rounds the wrong way), sin and cos (2^20, with two points the two-part
+;; reduction rounds the wrong way, and the neighborhoods of multiples of pi/2, with one such point at 14558.1).
+(def- range-ends () -> vec
+  (vec 354.9 -354.9 -670.2 -671.0 -699.9649332117062 709.5 709.781 -708.5 -709.5 709.9 -745.0 -745.2 1000.0 1.4e-154
+       2.7e154 1.0e-300 1.0e-310 -1.0e-160 -1.0e-310 0.0 (bits->f64 9223372036854775808)
+       (bits->f64 9218868437227405312) (bits->f64 18442240474082181120) (bits->f64 9221120237041090561) 22.2 -22.2
+       177.5 -177.5 -360.0 44.4 -44.4 22.6 45.01 -45.01 -45.5 -90.0 5.6568 -5.6568 5.657 -5.657
+       -5.7 -8.0 (f32-bits->f64 3235342725) (f32-bits->f64 3236796485) 1048576.0 -1048576.0 1048579.0 -3.0e6 1.0e7
+       1.0e9 -1107605.813152448 1838649.6293667292 14558.139726285095 1.5707963267948966 3.141592653589793 -103993.0))
+
+;; All lanes lie just past one range end, so no other lane sends their group to the scalar path: a kernel whose range
+;; check or recheck is too wide keeps its own wrong lanes.
+(def- range-fill ((v f64) (step f64) (i i64) (n i64) (x !f32-vec) (y !f64-vec)) -> vec
+  (if (fx>= i n) (vec x y)
+    (let ((u (if (or (f64= v 0.0) (not (f64= (f64- v v) 0.0))) v (f64* v (f64+ 1.0 (f64* (f64 i) step))))))
+      (range-fill v step (fx+ i 1) n (f32-vec-set x i u) (f64-vec-set y i u)))))
+
+;; Run every operation of both dtypes and the chunk kernels on one uniform chunk and tail per range end, with lanes a
+;; relative step apart, and the short scalar loops on the first lanes.
+(def- range-cases ((vs vec) (step f64) (k i64)) -> bool
+  (if (fx>= k (len vs)) t
+    (let* ((n 299) (xy (range-fill (at vs k) step 0 n (f32-vec-make n 0.0) (f64-vec-make n 0.0)))
+           (x (at xy 0)) (y (at xy 1)))
+      (and (math-ops 0 x y n) (math-ops 0 x y 20) (math-ops 0 x y 9)
+           (chunk= x y (mp/exp-chunk-w y 3 256 (f64-vec-make 1584 1.0)) (mp/log-chunk-w x 3 256 (f64-vec-make 1584 1.0))
+             3 0 256)
+           (range-cases vs step (fx+ k 1))))))
+
+;; Constants that separate two paths of a packed kernel: the f64 GELU buckets (0.7071, 1.1932, 1.7678) and the gap
+;; 5.65672 to 5.65685 between its tail bucket and the table range, e^x, sigmoid, tanh, log and the reduction of sin
+;; and cos.
+(def- path-edges () -> vec
+  (vec 5.6566 5.6567 5.6568 5.65685 5.6569 0.7071067811865476 1.1932426932522988 1.7677669529663687 0.25
+       8.636168555094445e-78 670.9 670.97 709.779 709.78 44.99 44.9985 45.0 19.5 22.4993 22.5 1.4916681462400413e-154
+       2.6815615859885194e154 1048575.5 1048576.0 1.5707963267948966 1000.0 0.0 (bits->f64 9221120237041090561)))
+
+;; Whole vectors of one value at each edge and sign, for every operation and both types. All 256 lanes take the same
+;; path. NaN, +-1000, 2^20 and 5.6568 put them all out of range, which fills every scratch list to its last slot.
+(def- dense-cases ((vs vec) (k i64) (sgn f64)) -> bool
+  (if (fx>= k (len vs)) t
+    (let* ((v (f64* sgn (at vs k))) (xy (range-fill v 0.0 0 256 (f32-vec-make 256 0.0) (f64-vec-make 256 0.0)))
+           (x (at xy 0)) (y (at xy 1)))
+      (and (math-ops 0 x y 80) (math-ops 0 x y 96) (math-ops 0 x y 256) (dense-cases vs (fx+ k 1) sgn)))))
+
+;; A row of n scores, all masked with v except lane 0 and every m-th.
+(def- mask-fill ((v f64) (m i64) (i i64) (n i64) (x !f32-vec)) -> !f32-vec
+  (if (fx>= i n) x
+    (mask-fill v m (fx+ i 1) n (f32-vec-set x i (if (fx= (fxmod i m) 0) (f64* -0.01 (f64 (fxmod i 89))) v)))))
+
+;; Softmax of masked rows: each lane is round(e^x) / round(sum), summed left to right.
+(def- soft-sum ((x f32-vec) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (soft-sum x (fx+ i 1) n (f64+ acc (f32-round (mp/exp (f32-vec-ref x i)))))))
+(def- soft= ((x f32-vec) (a f32-vec) (b f32-vec) (den f64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((r (f32-round (f64/ (f32-round (mp/exp (f32-vec-ref x i))) den))))
+      (and (bits= (f32-vec-ref a i) r) (bits= (f32-vec-ref b i) r) (soft= x a b den (fx+ i 1) n)))))
+(def- soft-cases ((ns (list i64)) (v f64) (m i64)) -> bool
+  (if (null ns) t
+    (let* ((n (car ns)) (x (mask-fill v m 0 n (f32-vec-make n 0.0))))
+      (and (soft= x (mp/softmax-row-f32v x 0 0.0 n (f32-vec-make n 0.0))
+             (mp/softmax-inplace-f32v (mask-fill v m 0 n (f32-vec-make n 0.0)) 0.0 n)
+             (f32-round (soft-sum x 0 n 0.0)) 0 n)
+           (soft-cases (cdr ns) v m)))))
+
+;; n values evenly spaced over [lo, hi), starting at step k.
+(def- strip-fill ((lo f64) (step f64) (k i64) (i i64) (n i64) (x !f32-vec) (y !f64-vec)) -> vec
+  (if (fx>= i n) (vec x y)
+    (let ((v (f64+ lo (f64* step (f64 (fx+ k i))))))
+      (strip-fill lo step k (fx+ i 1) n (f32-vec-set x i v) (f64-vec-set y i v)))))
+
+;; Sweep 2000 points of a strip in vectors of n lanes: 20 for the short scalar loops, 100 for the packed kernels.
+(def- strip-case ((lo f64) (hi f64) (n i64) (k i64)) -> bool
+  (if (fx>= k 2000) t
+    (let ((xy (strip-fill lo (f64/ (f64- hi lo) 2000.0) k 0 n (f32-vec-make n 0.0) (f64-vec-make n 0.0))))
+      (and (math-ops 0 (at xy 0) (at xy 1) n) (strip-case lo hi n (fx+ k n))))))
+
+;; Strips across the range ends: sigmoid and SiLU below -45, and e^x at the switches near -671 and 709.78 and in the
+;; subnormal tail.
+(def- strips () -> bool
+  (and (strip-case -100.0 -44.0 20 0) (strip-case -100.0 -44.0 100 0) (strip-case -672.0 -669.5 100 0)
+       (strip-case 709.0 710.0 100 0) (strip-case -750.0 -670.0 100 0) (strip-case 19.0 46.0 100 0)))
+
+;; One lane of n holds v, the others an ordinary value.
+(def- lane-fill ((p i64) (v f64) (i i64) (n i64) (x !f32-vec) (y !f64-vec)) -> vec
+  (if (fx>= i n) (vec x y)
+    (let ((u (if (fx= i p) v (f64+ 0.5 (f64* 0.01 (f64 i))))))
+      (lane-fill p v (fx+ i 1) n (f32-vec-set x i u) (f64-vec-set y i u)))))
+
+;; Move one out-of-range lane through every position, so no position in a group or a flag scan can go unchecked.
+(def- lane-cases ((p i64) (n i64) (v f64)) -> bool
+  (if (fx>= p n) t
+    (let* ((xy (lane-fill p v 0 n (f32-vec-make n 0.0) (f64-vec-make n 0.0))) (x (at xy 0)) (y (at xy 1)))
+      (and (math-ops 0 x y n)
+           (chunk= x y (mp/exp-chunk-w y 3 (fx- n 3) (f64-vec-make 1584 1.0))
+             (mp/log-chunk-w x 3 (fx- n 3) (f64-vec-make 1584 1.0)) 3 0 (fx- n 3))
+           (lane-cases (fx+ p 1) n v)))))
+
+;; Below -45 sigmoid and SiLU switch to e^x; at this x the double-double kernel would round the other way.
+(def- sigmoid-tail ((n i64)) -> bool
+  (let ((x (f64-vec-make n -55.756832628429045)) (f (f32-vec-make n 0.0)))
+    (and (math= 3 f x (mp/unary-f32v-into 3 f n (f32-vec-make n 0.0))
+           (mp/unary-f64v-into 3 x n (f64-vec-make n 0.0)) 0 n)
+         (math= 7 f x (mp/silu-f32v-into f n (f32-vec-make n 0.0))
+           (mp/silu-f64v-into x n (f64-vec-make n 0.0)) 0 n))))
+
+;; Negative bases with integer exponents take the sign from the parity of y.
+(def- pow-signs () -> bool
+  (and (bits= (mp/pow -2.0 3.0) -8.0) (bits= (mp/pow -2.0 -2.0) 0.25) (bits= (mp/pow -1.0 5.0) -1.0)
+       (bits= (mp/pow -1.0 9007199254740992.0) 1.0) (bits= (mp/pow -1.0 9007199254740991.0) -1.0)
+       (bits= (mp/pow -2.0 0.0) 1.0) (bits= (mp/pow -2.0 -1075.0) (f64* -1.0 0.0))
+       (bits= (mp/pow -5.0e-324 1.0) -5.0e-324) (bits= (mp/pow -2.0 1025.0) (f64/ -1.0 0.0))
+       (not (f64= (mp/pow -2.0 0.5) (mp/pow -2.0 0.5)))))
+
 ;; Each assertion must pass before emitting the cross-target success marker.
 (def main () -> i64 !io
   (if (not (unary-cases '(0 1 7 8 9 15 16 17 257 65537))) (error "tensor kernels: unary bits") nil)
@@ -188,5 +366,21 @@
   (if (not (gather-cases '(0 1 7 31 32 33 257))) (error "tensor kernels: gather bits or length") nil)
   (if (not (row-cases '(1 2 47 48 63 64 255 256 257 1025))) (error "tensor kernels: row bits") nil)
   (if (not (sdpa-case)) (error "tensor kernels: SDPA bits") nil)
+  (if (not (math-cases '(4 15 16 23 24 31 32 39 40 47 48 63 64 79 80 95 96 255 256 257 260 1031) (math-edges)))
+    (error "packed math: lane bits differ from the scalar functions") nil)
+  (if (not (and (range-cases (range-ends) 1.0e-13 0) (range-cases (range-ends) 1.0e-6 0)))
+    (error "packed math: lanes past a fast range") nil)
+  (if (not (and (dense-cases (path-edges) 0 1.0) (dense-cases (path-edges) 0 -1.0)))
+    (error "packed math: dense vector at a path edge") nil)
+  (if (not (and (soft-cases '(7 64 131 255 256 300 1031) -1000.0 2) (soft-cases '(64 131 256 300) -400.0 4)
+                (soft-cases '(131 256 512) (bits->f64 18442240474082181120) 256)
+                (soft-cases '(131 256 512) (bits->f64 9221120237041090561) 256)))
+    (error "packed math: masked softmax rows") nil)
+  (if (not (strips)) (error "packed math: strip across a range end") nil)
+  (if (not (and (lane-cases 0 64 -1.0) (lane-cases 0 131 -1.0) (lane-cases 0 131 1000.0) (lane-cases 0 131 1.0e7)
+                (lane-cases 0 131 (bits->f64 9221120237041090561))))
+    (error "packed math: single out-of-range lane") nil)
+  (if (not (and (sigmoid-tail 20) (sigmoid-tail 48))) (error "packed math: sigmoid tail") nil)
+  (if (not (pow-signs)) (error "packed math: pow signs") nil)
   (print "M71_TENSOR_KERNELS_OK")
   0)

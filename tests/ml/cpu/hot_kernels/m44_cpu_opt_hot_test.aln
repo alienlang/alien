@@ -1,5 +1,5 @@
 ;;; tests/ml/cpu/hot_kernels/m44_cpu_opt_hot_test.aln -- Fail-closed --fail-on-opt-fallback gates & bit-exact parity for CPU ML hot kernels.
-;;; Locks in exact active target sets and 0 target fallbacks across 62 ;; @opt-hot kernels in 18 lib/ml/ modules,
+;;; Locks in exact active target sets and 0 target fallbacks across 64 ;; @opt-hot kernels in 19 lib/ml/ modules,
 ;;; plus bit-exact differential / golden checks covering all R1-R4 and Wave 8E core lib/ml/ invariants.
 ;;;
 ;;; Run:
@@ -43,9 +43,11 @@
 (def- try-err-p ((r any) (needle str)) -> bool
   (and (vecp r) (eq (at r 0) 'err) (has-sub (str (at r 1)) needle)))
 
-;; Expected (file expected-targets require-zero-total-bailouts) specs for this batch of CPU ML kernels.
+;; Expected (file expected-targets require-zero-total-bailouts [extra-argv]) specs for this batch of CPU ML kernels.
 (def- opt-hot-specs () -> (list any)
   (list (vec "lib/ml/gpu_mods/philox.aln" (list "ml.philox/fill-normal-loop" "ml.philox/fill-uniform-loop") t)
+        (vec "lib/ml/math_pure.aln" (list "ml.math_pure/exp-k" "ml.math_pure/trig-k") t)
+        (vec "lib/ml/math_pure.aln" (list "ml.math_pure/exp-k" "ml.math_pure/trig-k") t '("--target" "aarch64"))
         (vec "lib/ml/bin_codec.aln" (list "ml.bin_codec/unpack-f64-loop") t)
         (vec "lib/ml/train_mods/ann.aln" (list "ml.ann/assign-loop" "ml.ann/encode-loop" "ml.ann/lut-loop" "ml.ann/split-loop") t)
         (vec "lib/ml/recsys_core_mods/gbdt.aln"
@@ -103,8 +105,9 @@
   (if (null specs) (reverse acc)
     (let* ((m (at (car specs) 0))
            (argv (list "./build/alien" "--lib-dir" "lib" "--file" m "-O2" "--check-only"
-                       "--fail-on-opt-fallback" "--json")))
-      (make-opt-jobs (cdr specs) (cons (vec m argv nil nil 120) acc)))))
+                       "--fail-on-opt-fallback" "--json"))
+           (extra (if (fx> (len (car specs)) 3) (at (car specs) 3) nil)))
+      (make-opt-jobs (cdr specs) (cons (vec m (append argv extra) nil nil 120) acc)))))
 
 ;; True when string s appears in JSON-decoded string vector v[i..n).
 (def- vec-has-str-p ((s str) (v any) (i i64) (n i64)) -> bool
@@ -942,13 +945,13 @@
     (chk "rsc encode-predict-binary rejects num-sparse < 0" (try-err-p neg-sp "num-sparse must be >= 0"))
     t))
 
-;; Runs all 62 @opt-hot gates in parallel plus bit-exact differential & golden checks.
+;; Runs all 66 @opt-hot target checks in parallel plus bit-exact differential & golden checks.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (opt-hot-specs))
          (jobs (make-opt-jobs specs nil))
          (res (sh/run-parallel 4 jobs))
          (tot (check-opt-results specs res 0)))
-    (chk "exact 62 @opt-hot kernels verified" (fx= tot 62))
+    (chk "exact 66 @opt-hot target checks verified" (fx= tot 66))
     (check-rope-no-boxed-mul!)
     (check-bin-codec-and-runtime)
     (check-philox)

@@ -879,17 +879,20 @@
     (if (fx>= j d) dst
       (let ((idx (fx+ base j)))
         (sm-div-f32v base denom (fx+ j 1) d (f32-vec-set dst idx (f64/ (f32-vec-ref dst idx) denom))))))
-  ;; Zero-alloc scalar 4x softmax exp+sum+div for short rows (lim < 64); 0 ULP exact left-to-right order.
+  ;; Zero-alloc scalar 4x softmax exp+sum+div for short rows (lim < 256); 0 ULP exact left-to-right order.
   (defmacro def-sm-exp (go-nm cold-nm inplace-p)
     (let ((params (if inplace-p '((sc !f32-vec) (base i64) (mx f64) (j i64) (lim i64) (acc f64))
                     '((xv f32-vec) (base i64) (mx f64) (j i64) (lim i64) (acc f64) (dst !f32-vec))))
           (sv (if inplace-p 'sc 'xv)) (dv (if inplace-p 'sc 'dst))
           (rc (lambda (d jn an) (if inplace-p `(,go-nm ,d base mx ,jn lim ,an) `(,go-nm xv base mx ,jn lim ,an ,d))))
-          (cc (if inplace-p `(,cold-nm sc base mx j lim acc) `(,cold-nm xv base mx j lim acc dst))))
+          (cc (lambda (d jn en an)
+                (if inplace-p `(,cold-nm ,en ,d base mx ,jn lim ,an) `(,cold-nm ,en xv base mx ,jn lim ,an ,d)))))
       `(progn
-         (def- ,cold-nm ,params -> !f32-vec
-           (let* ((s0 (fx+ base j)) (e0 (f32-round (exp-k (f32-round (f64- (f32-vec-ref ,sv s0) mx))))))
-             ,(rc `(f32-vec-set ,dv s0 e0) '(fx+ j 1) '(f64+ acc e0))))
+         ;; Lanes j..e-1 through exp-k, then back to the 4x loop.
+         (def- ,cold-nm ,(cons '(e i64) params) -> !f32-vec
+           (if (fx>= j e) ,(rc dv 'j 'acc)
+             (let* ((s0 (fx+ base j)) (e0 (f32-round (exp-k (f32-round (f64- (f32-vec-ref ,sv s0) mx))))))
+               ,(cc `(f32-vec-set ,dv s0 e0) '(fx+ j 1) 'e '(f64+ acc e0)))))
          (def- ,go-nm ,params -> !f32-vec
            (cond
              ((fx<= (fx+ j 4) lim)
@@ -906,8 +909,8 @@
                          (e2 (f32-round (exp-fast-from x2 ks2 ki2 none))) (e3 (f32-round (exp-fast-from x3 ks3 ki3 none)))
                          ((d1 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set ,dv s0 e0) (fx+ s0 1) e1) (fx+ s0 2) e2) (fx+ s0 3) e3)))
                     ,(rc 'd1 '(fx+ j 4) '(f64+ (f64+ (f64+ (f64+ acc e0) e1) e2) e3)))
-                  ,cc)))
-             ((fx< j lim) ,cc)
+                  ,(cc dv 'j '(fx+ j 4) 'acc))))
+             ((fx< j lim) ,(cc dv 'j 'lim 'acc))
              (t (sm-div-f32v base (f32-round acc) 0 lim ,dv)))))))
   (def-sm-exp sm-exp-f32v-go sm-exp-f32v-cold nil)
   (def-sm-exp sm-exp-inplace-off-go sm-exp-ip-cold t)
@@ -918,17 +921,14 @@
        (f64+ (f64+ (f64+ (f64- (f64* ah# bh#) ,p) (f64* ah# bl#)) (f64* al# bh#)) (f64* al# bl#))))
   ;; Exact a*a - p for normal |a| < 2^995 via pure f64 Dekker (1971) Veltkamp split (0-ULP exact to sqr-err, 8-wide AVX-512).
   (defmacro dekker-sqr-err (a p)
-    `(let* ((ca# (f64* 134217729.0 ,a)) (ah# (f64- ca# (f64- ca# ,a))) (al# (f64- ,a ah#)))
-       (f64+ (f64+ (f64- (f64* ah# ah#) ,p) (f64* 2.0 (f64* ah# al#))) (f64* al# al#))))
+    `(let* ((ca# (f64* 134217729.0 ,a)) (ah# (f64- ca# (f64- ca# ,a))) (al# (f64- ,a ah#)) (hl# (f64* ah# al#)))
+       (f64+ (f64+ (f64- (f64* ah# ah#) ,p) (f64+ hl# hl#)) (f64* al# al#))))
   ;; Exact a*inv_sqrt2 - p via pure f64 Dekker split with pre-split inv_sqrt2 = bh + bl (0-ULP exact, 8-wide AVX-512).
   (defmacro dekker-invsq2-err (a p)
     `(let* ((ca# (f64* 134217729.0 ,a)) (ah# (f64- ca# (f64- ca# ,a))) (al# (f64- ,a ah#)))
        (f64+ (f64+ (f64+ (f64- (f64* ah# 0.7071067839860916) ,p) (f64* ah# -2.7995440410322203e-09)) (f64* al# 0.7071067839860916)) (f64* al# -2.7995440410322203e-09))))
   ;; Exact branchless (a < b ? 1 : 0) for finite |a|,|b| < 1e100 via IEEE-754 sign bit of (a - b) (0 branches, 0 ULP).
   (defmacro f64<-bit (a b) `(u64->fx (u64-shr (f64->bits (f64- ,a ,b)) 63)))
-  ;; Encodes/decodes a 9-bit chunk index/count in [0..511] via 1.5*2^52 inside f64-vec (0 runtime calls, 100% PWF-clean!).
-  (defmacro enc-i9 (k) `(f64+ (f64 ,k) 6755399441055744.0))
-  (defmacro dec-i9 (v) `(u64->fx (u64-and (f64->bits ,v) 511)))
   ;; Shared self-recursive 4x-unrolled PWF-clean f32<->f64 L1d chunk unpack/pack helpers (0 bounds checks, 0 spills).
   (def- un-u32-4 ((src &f32-vec) (off i64) (j i64) (tc i64) (xb !f64-vec)) -> !f64-vec
     (cond
@@ -954,339 +954,439 @@
            (f64-vec-set (f64-vec-set x2 (fx+ j 2) (f32-round (f64- (f32-vec-ref src (fx+ s 2)) mx))) (fx+ j 3) (f32-round (f64- (f32-vec-ref src (fx+ s 3)) mx))))))
       ((fx< j tc) (sm-u32-4 src base mx (fx+ j 1) tc (f64-vec-set xb j (f32-round (f64- (f32-vec-ref src (fx+ base j)) mx)))))
       (t xb)))
-  ;; Fused 8-wide AVX-512 / 4-wide AVX2 ks + r prep into 4K-alias-free w[0+j]=ks, w[264+j]=r (zero spills, 0 ULP).
-  (def- exp-ksr-pos-v ((src &f64-vec) (off i64) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) w
-      (let* ((v (f64-vec-ref src (fx+ off j))) (ks (f64+ (f64* 184.6649652337873 v) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0)))
-        (exp-ksr-pos-v src off (fx+ j 1) tc (f64-vec-set (f64-vec-set w j ks) (fx+ 264 j) (f64- (f64- v (f64* 0.005415212348111709 kd)) (f64* 1.2864023111638346e-14 kd)))))))
-  (def- exp-ksr-neg-v ((src &f64-vec) (off i64) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) w
-      (let* ((v (f64- 0.0 (f64-vec-ref src (fx+ off j)))) (ks (f64+ (f64* 184.6649652337873 v) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0)))
-        (exp-ksr-neg-v src off (fx+ j 1) tc (f64-vec-set (f64-vec-set w j ks) (fx+ 264 j) (f64- (f64- v (f64* 0.005415212348111709 kd)) (f64* 1.2864023111638346e-14 kd)))))))
-  (def- exp-ksr-abs2-v ((src &f64-vec) (off i64) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) w
-      (let* ((x (f64-vec-ref src (fx+ off j))) (nx (f64- 0.0 x)) (v (f64* -2.0 (if (f64> x nx) x nx)))
-             (ks (f64+ (f64* 184.6649652337873 v) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0)))
-        (exp-ksr-abs2-v src off (fx+ j 1) tc (f64-vec-set (f64-vec-set w j ks) (fx+ 264 j) (f64- (f64- v (f64* 0.005415212348111709 kd)) (f64* 1.2864023111638346e-14 kd)))))))
+  ;; Exact (a < b ? a : b) and (a > b ? a : b): one min or max instruction, so loops that pick by clamping stay free of
+  ;; compare-and-blend. A NaN in either argument gives b.
+  (defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+  (defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+  ;; Generates a ks + r prep loop for e^v, v an expression over x and nx = -x: w[j] = kw and w[264+j] = r, kw an
+  ;; expression over ks and v, ks itself unless a lane must leave the gather's range.
+  (defmacro def-exp-ksr (nm v &rest kw)
+    `(def- ,nm ((src &f64-vec) (off i64) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
+       (if (fx>= j tc) w
+         (let* ((x (f64-vec-ref src (fx+ off j))) (nx (f64- 0.0 x)) (v ,v)
+                (ks (f64+ (f64* 184.6649652337873 v) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0)))
+           (,nm src off (fx+ j 1) tc
+             (f64-vec-set (f64-vec-set w j ,(if kw (car kw) 'ks)) (fx+ 264 j)
+               (f64- (f64- v (f64* 0.005415212348111709 kd)) (f64* 1.2864023111638346e-14 kd))))))))
+  ;; For e^x: kw is negative below -670.9, where s tmp could be subnormal and round twice, and k is at least 2^17 from
+  ;; 709.78 on.
+  (def-exp-ksr exp-ksr-pos-v x
+    (fmin (f64* (f64+ v 670.9) 1.0e40) ks))
+  ;; For the binary32 operations v is clamped to where e^v is normal: beyond, their results are constant after rounding.
+  ;; NaN passes through. Sigmoid and silu also send infinities to the scalar kernel, as NaN from x - x.
+  (defmacro clamp-e (v) `(fmax -690.0 (fmin 690.0 ,v)))
+  (def-exp-ksr exp-ksr-pos32-v (clamp-e x))
+  (def-exp-ksr exp-ksr-neg32-v (clamp-e (f64- (f64- x x) x)))
+  (def-exp-ksr exp-ksr-neg-v nx)
+  (def-exp-ksr exp-ksr-abs2-v (f64* -2.0 (if (f64> x nx) x nx)))
+  (def-exp-ksr exp-ksr-neg2-v (clamp-e (f64* -2.0 x)))
+  ;; The same prep for the binary32 GELU at v = -t^2, t = |x| / sqrt(2), with t into w[1056+j].
   (def- gelu32-ksr-v ((src &f64-vec) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
     (if (fx>= j tc) w
-      (let* ((x (f64-vec-ref src j)) (nx (f64- 0.0 x)) (tv (f64* (if (f64> x nx) x nx) 0.7071067811865476)) (v (f64- 0.0 (f64* tv tv)))
-             (ks (f64+ (f64* 184.6649652337873 v) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0)))
-        (gelu32-ksr-v src (fx+ j 1) tc (f64-vec-set (f64-vec-set w j ks) (fx+ 264 j) (f64- (f64- v (f64* 0.005415212348111709 kd)) (f64* 1.2864023111638346e-14 kd)))))))
-  ;; 4x-unrolled 4K-alias-free (stride 264) exp-tab gather: reads ks=w[j], writes e0=w[528+j] and t0=w[792+j] (0 branches).
-  (def- exp-tab-gather4 ((w !f64-vec) (j i64) (cnt i64)) -> !f64-vec
-    (let ((tab (exp-tab)))
-      (cond
-        ((fx<= (fx+ j 4) cnt)
-         (let* ((k0 (f64->bits (f64-vec-ref w j))) (i0 (fxshl (u64->fx (u64-and k0 127)) 4)) (e0 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i0 8)) (u64-shl (u64-shr k0 7) 52)))) (t0 (tab-f64 tab i0))
-                (k1 (f64->bits (f64-vec-ref w (fx+ j 1)))) (i1 (fxshl (u64->fx (u64-and k1 127)) 4)) (e1 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i1 8)) (u64-shl (u64-shr k1 7) 52)))) (t1 (tab-f64 tab i1))
-                (k2 (f64->bits (f64-vec-ref w (fx+ j 2)))) (i2 (fxshl (u64->fx (u64-and k2 127)) 4)) (e2 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i2 8)) (u64-shl (u64-shr k2 7) 52)))) (t2 (tab-f64 tab i2))
-                (k3 (f64->bits (f64-vec-ref w (fx+ j 3)))) (i3 (fxshl (u64->fx (u64-and k3 127)) 4)) (e3 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i3 8)) (u64-shl (u64-shr k3 7) 52)))) (t3 (tab-f64 tab i3))
-                (p2 (fx+ 528 j)) (p3 (fx+ 792 j)) ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w p2 e0) (fx+ p2 1) e1) (fx+ p2 2) e2) (fx+ p2 3) e3)))
-           (exp-tab-gather4 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 p3 t0) (fx+ p3 1) t1) (fx+ p3 2) t2) (fx+ p3 3) t3) (fx+ j 4) cnt)))
-        ((fx< j cnt)
-         (let* ((k0 (f64->bits (f64-vec-ref w j))) (i0 (fxshl (u64->fx (u64-and k0 127)) 4)) (e0 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i0 8)) (u64-shl (u64-shr k0 7) 52)))))
-           (exp-tab-gather4 (f64-vec-set (f64-vec-set w (fx+ 528 j) e0) (fx+ 792 j) (tab-f64 tab i0)) (fx+ j 1) cnt)))
-        (t w))))
-  ;; Generates self-recursive 4x-unrolled PWF-clean exact-guard exp-tab gather on ki in [lo, lo+span) (compile-time u64 bounds).
-  (defmacro def-exp-tab-g4-ki (nm lo span)
-    `(def- ,nm ((w !f64-vec) (j i64) (cnt i64) (nc i64)) -> !f64-vec
-       (let ((tab (exp-tab)))
-         (cond
-           ((fx<= (fx+ j 4) cnt)
-            (let ((k0 (f64->bits (f64-vec-ref w j))) (k1 (f64->bits (f64-vec-ref w (fx+ j 1))))
-                  (k2 (f64->bits (f64-vec-ref w (fx+ j 2)))) (k3 (f64->bits (f64-vec-ref w (fx+ j 3)))))
-              (if (and (u64< (u64- k0 ,lo) ,span) (u64< (u64- k1 ,lo) ,span) (u64< (u64- k2 ,lo) ,span) (u64< (u64- k3 ,lo) ,span))
-                (let* ((i0 (fxshl (u64->fx (u64-and k0 127)) 4)) (e0 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i0 8)) (u64-shl (u64-shr k0 7) 52)))) (t0 (tab-f64 tab i0))
-                       (i1 (fxshl (u64->fx (u64-and k1 127)) 4)) (e1 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i1 8)) (u64-shl (u64-shr k1 7) 52)))) (t1 (tab-f64 tab i1))
-                       (i2 (fxshl (u64->fx (u64-and k2 127)) 4)) (e2 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i2 8)) (u64-shl (u64-shr k2 7) 52)))) (t2 (tab-f64 tab i2))
-                       (i3 (fxshl (u64->fx (u64-and k3 127)) 4)) (e3 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i3 8)) (u64-shl (u64-shr k3 7) 52)))) (t3 (tab-f64 tab i3))
-                       (p2 (fx+ 528 j)) (p3 (fx+ 792 j)) ((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w p2 e0) (fx+ p2 1) e1) (fx+ p2 2) e2) (fx+ p2 3) e3)))
-                  (,nm (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w1 p3 t0) (fx+ p3 1) t1) (fx+ p3 2) t2) (fx+ p3 3) t3) (fx+ j 4) cnt nc))
-                (if (u64< (u64- k0 ,lo) ,span)
-                  (let* ((i0 (fxshl (u64->fx (u64-and k0 127)) 4)) (e0 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i0 8)) (u64-shl (u64-shr k0 7) 52)))))
-                    (,nm (f64-vec-set (f64-vec-set w (fx+ 528 j) e0) (fx+ 792 j) (tab-f64 tab i0)) (fx+ j 1) cnt nc))
-                  (,nm (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ 264 j) 0.0) (fx+ 528 j) 1.0) (fx+ 792 j) 0.0) (fx+ 1320 nc) (enc-i9 j)) (fx+ j 1) cnt (fx+ nc 1))))))
-           ((fx< j cnt)
-            (let ((k0 (f64->bits (f64-vec-ref w j))))
-              (if (u64< (u64- k0 ,lo) ,span)
-                (let* ((i0 (fxshl (u64->fx (u64-and k0 127)) 4)) (e0 (bits->f64 (u64+ (bytes-u64-at tab (fx+ i0 8)) (u64-shl (u64-shr k0 7) 52)))))
-                  (,nm (f64-vec-set (f64-vec-set w (fx+ 528 j) e0) (fx+ 792 j) (tab-f64 tab i0)) (fx+ j 1) cnt nc))
-                (,nm (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ 264 j) 0.0) (fx+ 528 j) 1.0) (fx+ 792 j) 0.0) (fx+ 1320 nc) (enc-i9 j)) (fx+ j 1) cnt (fx+ nc 1)))))
-           (t (f64-vec-set w 1576 (enc-i9 nc)))))))
-  (def-exp-tab-g4-ki exp-tab-g4-ki 4843621399236844698 247500)
-  (def-exp-tab-g4-ki exp-tab-g4-sig 4843621399236960231 16435)
-  ;; Generates self-recursive 4x-unrolled PWF-clean exact-guard exp-tab gather on hi32(|src[off+j]|)-lo<span (0 wr_slow on BOTH paths!).
-  (defmacro def-exp-tab-g4-hx (g4 want-sgn)
-    (let ((lane (lambda (wv off-d bv)
-                  (if want-sgn
-                    `(let* ((jj# (fx+ j ,off-d)) (k# (f64->bits (f64-vec-ref ,wv jj#))) (idx# (fxshl (u64->fx (u64-and k# 127)) 4))
-                            (e# (bits->f64 (u64+ (bytes-u64-at tab (fx+ idx# 8)) (u64-shl (u64-shr k# 7) 52)))))
-                       (f64-vec-set (f64-vec-set (f64-vec-set ,wv (fx+ 528 jj#) e#) (fx+ 792 jj#) (tab-f64 tab idx#))
-                         (fx+ 1056 jj#) (bits->f64 (u64-or 4607182418800017408 (u64-and ,bv 9223372036854775808)))))
-                    `(let* ((jj# (fx+ j ,off-d)) (k# (f64->bits (f64-vec-ref ,wv jj#))) (idx# (fxshl (u64->fx (u64-and k# 127)) 4))
-                            (e# (bits->f64 (u64+ (bytes-u64-at tab (fx+ idx# 8)) (u64-shl (u64-shr k# 7) 52)))))
-                       (f64-vec-set (f64-vec-set ,wv (fx+ 528 jj#) e#) (fx+ 792 jj#) (tab-f64 tab idx#)))))))
-      `(def- ,g4 ((src &f64-vec) (off i64) (lo i64) (span i64) (w !f64-vec) (j i64) (cnt i64) (nc i64)) -> !f64-vec
-         (let ((tab (exp-tab)))
-           (cond
-             ((fx<= (fx+ j 4) cnt)
-              (let* ((s0 (fx+ off j))
-                     (b0 (f64->bits (f64-vec-ref src s0))) (b1 (f64->bits (f64-vec-ref src (fx+ s0 1))))
-                     (b2 (f64->bits (f64-vec-ref src (fx+ s0 2)))) (b3 (f64->bits (f64-vec-ref src (fx+ s0 3)))))
-                (if (and (u64< (u64- (u64-and (u64-shr b0 32) 2147483647) lo) span)
-                         (u64< (u64- (u64-and (u64-shr b1 32) 2147483647) lo) span)
-                         (u64< (u64- (u64-and (u64-shr b2 32) 2147483647) lo) span)
-                         (u64< (u64- (u64-and (u64-shr b3 32) 2147483647) lo) span))
-                  (let* (((w1 !f64-vec) ,(lane 'w 0 'b0)) ((w2 !f64-vec) ,(lane 'w1 1 'b1))
-                         ((w3 !f64-vec) ,(lane 'w2 2 'b2)) ((w4 !f64-vec) ,(lane 'w3 3 'b3)))
-                    (,g4 src off lo span w4 (fx+ j 4) cnt nc))
-                  (if (u64< (u64- (u64-and (u64-shr b0 32) 2147483647) lo) span)
-                    (,g4 src off lo span ,(lane 'w 0 'b0) (fx+ j 1) cnt nc)
-                    (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ 264 j) 0.0) (fx+ 528 j) 1.0) (fx+ 792 j) 0.0) (fx+ 1320 nc) (enc-i9 j))))
-                      (,g4 src off lo span ,(if want-sgn '(f64-vec-set w1 (fx+ 1056 j) 1.0) 'w1) (fx+ j 1) cnt (fx+ nc 1)))))))
-             ((fx< j cnt)
-              (let ((b0 (f64->bits (f64-vec-ref src (fx+ off j)))))
-                (if (u64< (u64- (u64-and (u64-shr b0 32) 2147483647) lo) span)
-                  (,g4 src off lo span ,(lane 'w 0 'b0) (fx+ j 1) cnt nc)
-                  (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ 264 j) 0.0) (fx+ 528 j) 1.0) (fx+ 792 j) 0.0) (fx+ 1320 nc) (enc-i9 j))))
-                    (,g4 src off lo span ,(if want-sgn '(f64-vec-set w1 (fx+ 1056 j) 1.0) 'w1) (fx+ j 1) cnt (fx+ nc 1))))))
-             (t (f64-vec-set w 1576 (enc-i9 nc))))))))
-  (def-exp-tab-g4-hx exp-tab-g4-nosgn nil)
-  (def-exp-tab-g4-hx exp-tab-g4-sgn t)
-  ;; 8-wide AVX-512 / 4-wide AVX2 degree-5 exp polynomial in-place in 4K-alias-free w[264,528,792] -> w[1056+j] (0 spills, 0 ULP).
-  (def- exp-poly-in-w ((j i64) (cnt i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= j cnt) w
-      (let* ((r (f64-vec-ref w (fx+ 264 j))) (e0 (f64-vec-ref w (fx+ 528 j))) (t0 (f64-vec-ref w (fx+ 792 j))) (r2 (f64* r r))
-             (tmp (f64+ (f64+ (f64+ t0 r) (f64* (f64+ 0.4999999999999665 (f64* 0.16666666666665855 r)) r2))
-                        (f64* (f64+ 0.04166668112763277 (f64* 0.008333335903143963 r)) (f64* r2 r2)))))
-        (exp-poly-in-w (fx+ j 1) cnt (f64-vec-set w (fx+ 1056 j) (f64+ (f64* tmp e0) e0))))))
-  ;; Fixes up rare cold exp lanes into w[1056+p] from src[off+p] using exact exp-k.
-  (def- exp-w-fix ((src &f64-vec) (off i64) (k i64) (nc i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= k nc) w
-      (let ((p (dec-i9 (f64-vec-ref w (fx+ 1320 k)))))
-        (exp-w-fix src off (fx+ k 1) nc (f64-vec-set w (fx+ 1056 p) (exp-k (f64-vec-ref src (fx+ off p))))))))
-  ;; Evaluates bit-exact f64 exp(src[off..off+tc)) into w[1056..1056+tc) reusing caller w(>=1584) (8-wide AVX-512, 0 alloc, 0 ULP).
-  (def exp-chunk-w ((src &f64-vec) (off i64) (tc i64) (w !f64-vec)) -> !f64-vec
-    (let* (((w1 !f64-vec) (exp-tab-g4-ki (exp-ksr-pos-v src off 0 tc w) 0 tc 0))
-           (nc (dec-i9 (f64-vec-ref w1 1576)))
-           ((w2 !f64-vec) (if (fx< nc tc) (exp-poly-in-w 0 tc w1) w1)))
-      (if (fx> nc 0) (exp-w-fix src off 0 nc w2) w2)))
-  ;; 8-wide AVX-512 / 4-wide AVX2 degree-5 exp polynomial from 4K-alias-free w[264=r,528=e0,792=t0] -> ev[doff+j] (0 spills, 0 ULP).
-  (def- exp-poly-off-v ((w &f64-vec) (doff i64) (j i64) (cnt i64) (ev !f64-vec)) -> !f64-vec
-    (if (fx>= j cnt) ev
-      (let* ((r (f64-vec-ref w (fx+ 264 j))) (e0 (f64-vec-ref w (fx+ 528 j))) (t0 (f64-vec-ref w (fx+ 792 j))) (r2 (f64* r r))
-             (tmp (f64+ (f64+ (f64+ t0 r) (f64* (f64+ 0.4999999999999665 (f64* 0.16666666666665855 r)) r2))
-                        (f64* (f64+ 0.04166668112763277 (f64* 0.008333335903143963 r)) (f64* r2 r2)))))
-        (exp-poly-off-v w doff (fx+ j 1) cnt (f64-vec-set ev (fx+ doff j) (f64+ (f64* tmp e0) e0))))))
-  ;; 8-wide AVX-512 / 4-wide AVX2 exp tail e1 = e0 * poly(r, t0) over w[264=r,528=e0,792=t0] -> e1v[0..tc) (0 spills, 0 ULP).
-  (def- exp-e1-v ((w &f64-vec) (j i64) (tc i64) (e1v !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) e1v
-      (let* ((r (f64-vec-ref w (fx+ 264 j))) (e0 (f64-vec-ref w (fx+ 528 j))) (t0 (f64-vec-ref w (fx+ 792 j))) (r2 (f64* r r))
-             (tmp (f64+ (f64+ (f64+ t0 r) (f64* (f64+ 0.4999999999999665 (f64* 0.16666666666665855 r)) r2))
-                        (f64* (f64* r2 r2) (f64+ 0.04166668112763277 (f64* 0.008333335903143963 r))))))
-        (exp-e1-v w (fx+ j 1) tc (f64-vec-set e1v j (f64* e0 tmp))))))
-  ;; 8-wide AVX-512 / 4-wide AVX2 fused exp-poly + sigmoid/silu (f32) and tanh (f32) kernels (0 spills, 0 ULP).
-  (defmacro def-sig32-poly (nm mul-x)
-    `(def- ,nm ((xb &f64-vec) (w &f64-vec) (j i64) (tc i64) (out !f64-vec)) -> !f64-vec
-       (if (fx>= j tc) out
-         (let* ((r (f64-vec-ref w (fx+ 264 j))) (e0 (f64-vec-ref w (fx+ 528 j))) (t0 (f64-vec-ref w (fx+ 792 j))) (r2 (f64* r r))
-                (tmp (f64+ (f64+ (f64+ t0 r) (f64* (f64+ 0.4999999999999665 (f64* 0.16666666666665855 r)) r2))
-                           (f64* (f64+ 0.04166668112763277 (f64* 0.008333335903143963 r)) (f64* r2 r2))))
-                (s (f64/ 1.0 (f64+ 1.0 (f64+ (f64* tmp e0) e0)))))
-           (,nm xb w (fx+ j 1) tc (f64-vec-set out j ,(if mul-x '(f64* (f64-vec-ref xb j) s) 's)))))))
-  (def-sig32-poly sig32-poly-v nil)
-  (def-sig32-poly silu32-poly-v t)
-  (def- tanh32-poly-v ((w &f64-vec) (j i64) (tc i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) out
-      (let* ((r (f64-vec-ref w (fx+ 264 j))) (e0 (f64-vec-ref w (fx+ 528 j))) (t0 (f64-vec-ref w (fx+ 792 j))) (r2 (f64* r r))
-             (tmp (f64+ (f64+ (f64+ t0 r) (f64* (f64+ 0.4999999999999665 (f64* 0.16666666666665855 r)) r2))
-                        (f64* (f64+ 0.04166668112763277 (f64* 0.008333335903143963 r)) (f64* r2 r2))))
-             (e (f64+ (f64* tmp e0) e0)))
-        (tanh32-poly-v w (fx+ j 1) tc (f64-vec-set out j (f64* (f64/ (f64- 1.0 e) (f64+ 1.0 e)) (f64-vec-ref w (fx+ 1056 j))))))))
-  ;; 8-wide AVX-512 / 4-wide AVX2 double-double sigmoid/silu and tanh (f64) finish kernels (0 FMA, 0 spills, 0 ULP).
-  (defmacro def-sig64-dd (nm mul-x)
-    `(def- ,nm ((src &f64-vec) (w &f64-vec) (e1v &f64-vec) (off i64) (j i64) (tc i64) (dst !f64-vec)) -> !f64-vec
-       (if (fx>= j tc) dst
-         (let* ((e0 (f64-vec-ref w (fx+ 528 j))) (e1 (f64-vec-ref e1v j))
-                (eh (f64+ e0 e1)) (el (f64+ (f64- e0 eh) e1)) (dh (f64+ 1.0 eh)) (q (f64/ 1.0 dh))
-                (dl (f64+ (add-err 1.0 eh dh) el)) (qd (f64* q dh)) (qe (dekker-mul-err q dh qd))
-                (rem (f64- (f64- (f64- 1.0 qd) qe) (f64* q dl))) (s (f64+ q (f64* q rem))))
-           (,nm src w e1v off (fx+ j 1) tc (f64-vec-set dst (fx+ off j) ,(if mul-x '(f64* (f64-vec-ref src (fx+ off j)) s) 's)))))))
-  (def-sig64-dd sig64-dd-v nil)
-  (def-sig64-dd silu64-dd-v t)
-  (def- tanh-dd-v ((w &f64-vec) (e1v &f64-vec) (off i64) (j i64) (tc i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) dst
-      (let* ((e0 (f64-vec-ref w (fx+ 528 j))) (e1 (f64-vec-ref e1v j)) (sv (f64-vec-ref w (fx+ 1056 j)))
-             (eh (f64+ e0 e1)) (el (f64+ (f64- e0 eh) e1)) (nh (f64- 1.0 eh)) (nl (f64- (f64- (f64- 1.0 nh) eh) el))
-             (dh (f64+ 1.0 eh)) (dl (f64+ (f64+ (f64- 1.0 dh) eh) el)) (inv (f64/ 1.0 dh)) (q (f64* nh inv))
-             (qd (f64* q dh)) (qe (dekker-mul-err q dh qd)) (rem (f64- (f64+ (f64- (f64- nh qd) qe) nl) (f64* q dl))))
-        (tanh-dd-v w e1v off (fx+ j 1) tc (f64-vec-set dst (fx+ off j) (f64* (f64+ q (f64* rem inv)) sv))))))
-  ;; 8-wide AVX-512 / 4-wide AVX2 fused exp-poly + branchless binary32 GELU finish using sgn in w[1056+j] (0 ev alloc, 0 ULP).
-  (def- gelu32-fin-v ((xb &f64-vec) (w &f64-vec) (j i64) (tc i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) out
-      (let* ((r (f64-vec-ref w (fx+ 264 j))) (e0 (f64-vec-ref w (fx+ 528 j))) (t0r (f64-vec-ref w (fx+ 792 j))) (r2 (f64* r r))
-             (tmp (f64+ (f64+ (f64+ t0r r) (f64* (f64+ 0.4999999999999665 (f64* 0.16666666666665855 r)) r2))
-                        (f64* (f64+ 0.04166668112763277 (f64* 0.008333335903143963 r)) (f64* r2 r2))))
-             (evj (f64+ (f64* tmp e0) e0))
-             (x (f64-vec-ref xb j)) (sv (f64-vec-ref w (fx+ 1056 j))) (t0 (f64* (f64* x sv) 0.7071067811865476))
-             (er (f64/ (estrin8 t0 1.0 1.6061377202802405 1.2998534077313557 0.6479955133882185
-                         0.21168004932816775 0.04497824016625671 0.005755016024185867 0.00034379220368414967 4.583326680707697e-11)
-                       (estrin8 t0 1.0 2.734516887375751 3.3854252955171646 2.4857747792928193
-                         1.1881991540796322 0.3802808835029445 0.08002772846905838 0.010200417216270099 0.0006093595498246566)))
-             (e (f64* er evj)))
-        (gelu32-fin-v xb w (fx+ j 1) tc (f64-vec-set out j (f64* (f64* 0.5 x) (f64- (f64+ 1.0 sv) (f64* sv e))))))))
-  ;; Generates 4x-unrolled PWF-clean log-tab gather reading f32-vec or f64-vec directly (eliminates xb unpack on f32-vec, 0 ULP).
-  (defmacro def-log-g4 (g4 g1 vt ref)
-    (let ((lane (lambda (wv jx bv)
-                  `(let* ((u# (fx+ (u64->fx (u64-shr ,bv 32)) 1703936)) (k# (fx- (fxshr u# 20) 1024))
-                          (i# (fxand (fxshr u# 13) 127)) (o# (fxshl (fx+ i# (fxshl i# 1)) 3)) (kd# (f64 k#)))
-                     (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,wv ,jx (bits->f64 (u64- ,bv (u64-shl k# 52))))
-                       (fx+ 264 ,jx) (tab-f64 tab o#)) (fx+ 528 ,jx) (f64+ (f64* kd# 0.6931471805598903) (tab-f64 tab (fx+ o# 8))))
-                       (fx+ 792 ,jx) (f64+ (f64* kd# 5.497923018708371e-14) (tab-f64 tab (fx+ o# 16))))))))
+      (let* ((x (f64-vec-ref src j)) (nx (f64- 0.0 x)) (t1 (f64* (if (f64> x nx) x nx) 0.7071067811865476))
+             (v (f64- 0.0 (f64* t1 t1))) (ks (f64+ (f64* 184.6649652337873 v) 6755399441055744.0))
+             (kd (f64- ks 6755399441055744.0)))
+        (gelu32-ksr-v src (fx+ j 1) tc
+          (f64-vec-set (f64-vec-set (f64-vec-set w j ks) (fx+ 1056 j) t1) (fx+ 264 j)
+            (f64- (f64- v (f64* 0.005415212348111709 kd)) (f64* 1.2864023111638346e-14 kd)))))))
+  ;; Encodes/decodes a lane index or count in [0, 512) via 1.5*2^52 inside f64-vec (0 runtime calls, PWF-clean).
+  (defmacro enc-i9 (k) `(f64+ (f64 ,k) 6755399441055744.0))
+  (defmacro dec-i9 (v) `(u64->fx (u64-and (f64->bits ,v) 511)))
+  ;; Every gather lists the lanes outside its kernel's range (cold lanes) at w[lb..] and counts them in the spare slot
+  ;; w[256]. The list has one entry per lane, so w needs lb + 256 slots. The scalar kernel recomputes the cold lanes,
+  ;; and a chunk with cold lanes only skips the vector passes (hot-n 0).
+  (defmacro cold-n (w) `(dec-i9 (f64-vec-ref ,w 256)))
+  (defmacro hot-n (nc tc) `(if (fx= ,nc ,tc) 0 ,tc))
+  ;; Appends lanes j..j+3 whose bit b0..b3 is 1 to the list at w[lb+nc] without branches; body sees the new count n4 and
+  ;; vector c4.
+  (defmacro with-cold4 (w lb nc j b0 b1 b2 b3 body)
+    `(let* ((n1 (fx+ ,nc ,b0)) (n2 (fx+ n1 ,b1)) (n3 (fx+ n2 ,b2)) (n4 (fx+ n3 ,b3))
+            ((c1 !f64-vec) (f64-vec-set ,w (fx+ ,lb ,nc) (enc-i9 ,j)))
+            ((c2 !f64-vec) (f64-vec-set c1 (fx+ ,lb n1) (enc-i9 (fx+ ,j 1))))
+            ((c3 !f64-vec) (f64-vec-set c2 (fx+ ,lb n2) (enc-i9 (fx+ ,j 2))))
+            ((c4 !f64-vec) (f64-vec-set c3 (fx+ ,lb n3) (enc-i9 (fx+ ,j 3)))))
+       ,body))
+  ;; Generates a 4x-unrolled 4K-alias-free (stride 264) exp-tab gather nm: reads ks = w[j], writes e0 = w[528+j] and
+  ;; t0 = w[792+j]. A lane is in range when a = bits(ks) - lo lies in [0, span), span = 2^sh - pad. The OR of the four a
+  ;; bounds each of them, so a group with OR < span has no cold lane. At any other group the slower loop nx takes over:
+  ;; it tests exactly (every a and a + pad below 2^sh) and lists the cold lanes. lb 0 overwrites ks already read. Any
+  ;; bit pattern reads inside the table.
+  (defmacro def-exp-gather (nm nx lo sh pad lb)
+    (let* ((lane (lambda (a i e tl dv)
+                   `((k# (f64->bits (f64-vec-ref w (fx+ j ,dv)))) (,i (fxshl (u64->fx (u64-and k# 127)) 4))
+                     (,e (bits->f64 (u64+ (bytes-u64-at tab (fx+ ,i 8)) (u64-shl (u64-shr k# 7) 52))))
+                     (,tl (tab-f64 tab ,i)) (,a (u64- k# ,lo)))))
+           (span (fx- (fxshl 1 sh) pad)) (bad (lambda (a) `(if (u64< ,a ,span) 0 1)))
+           (put (lambda (body)
+                  `(let* (,@(lane 'a0 'i0 'e0 't0 0) ,@(lane 'a1 'i1 'e1 't1 1) ,@(lane 'a2 'i2 'e2 't2 2)
+                          ,@(lane 'a3 'i3 'e3 't3 3) (far (u64-or (u64-or a0 a1) (u64-or a2 a3)))
+                          (p2 (fx+ 528 j)) (p3 (fx+ 792 j))
+                          ((w1 !f64-vec) (f64-vec-set (f64-vec-set w p2 e0) (fx+ p2 1) e1))
+                          ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 (fx+ p2 2) e2) (fx+ p2 3) e3))
+                          ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 p3 t0) (fx+ p3 1) t1))
+                          ((w4 !f64-vec) (f64-vec-set (f64-vec-set w3 (fx+ p3 2) t2) (fx+ p3 3) t3)))
+                     ,body))))
       `(progn
-         (def- ,g4 ((src ,vt) (off i64) (w !f64-vec) (j i64) (cnt i64) (nc i64)) -> !f64-vec
-           (let ((tab (log-tab)))
+         (def- ,nx ((j i64) (cnt i64) (nc i64) (w !f64-vec)) -> !f64-vec
+           (let ((tab (exp-tab)))
              (cond
                ((fx<= (fx+ j 4) cnt)
-                (let* ((s0 (fx+ off j))
-                       (b0 (f64->bits (,ref src s0))) (b1 (f64->bits (,ref src (fx+ s0 1))))
-                       (b2 (f64->bits (,ref src (fx+ s0 2)))) (b3 (f64->bits (,ref src (fx+ s0 3)))))
-                  (if (u64< (u64-or (u64-or (u64- (u64-shr b0 32) 536870912) (u64- (u64-shr b1 32) 536870912))
-                                    (u64-or (u64- (u64-shr b2 32) 536870912) (u64- (u64-shr b3 32) 536870912))) 1073741824)
-                    (let* (((w1 !f64-vec) ,(lane 'w 'j 'b0)) ((w2 !f64-vec) ,(lane 'w1 '(fx+ j 1) 'b1))
-                           ((w3 !f64-vec) ,(lane 'w2 '(fx+ j 2) 'b2)) ((w4 !f64-vec) ,(lane 'w3 '(fx+ j 3) 'b3)))
-                      (,g4 src off w4 (fx+ j 4) cnt nc))
-                    (,g1 src off w j (fx+ j 4) cnt nc))))
-               ((fx< j cnt) (,g1 src off w j cnt cnt nc))
-               (t (f64-vec-set w 1576 (enc-i9 nc))))))
-         (def- ,g1 ((src ,vt) (off i64) (w !f64-vec) (j i64) (lim i64) (cnt i64) (nc i64)) -> !f64-vec
-           (if (fx>= j lim) (,g4 src off w j cnt nc)
-             (let ((b0 (f64->bits (,ref src (fx+ off j)))))
-               (if (u64< (u64- (u64-shr b0 32) 536870912) 1073741824)
-                 (let ((tab (log-tab))) (,g1 src off ,(lane 'w 'j 'b0) (fx+ j 1) lim cnt nc))
-                 (,g1 src off (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w j 1.0) (fx+ 264 j) 1.0) (fx+ 528 j) 0.0) (fx+ 792 j) 0.0)
-                   (fx+ 1320 nc) (enc-i9 j)) (fx+ j 1) lim cnt (fx+ nc 1)))))))))
-  (def-log-g4 log-g4-f32 log-g1-f32 f32-vec f32-vec-ref)
-  (def-log-g4 log-g4-f64 log-g1-f64 f64-vec f64-vec-ref)
-  ;; 8-wide AVX-512 / 4-wide AVX2 log polynomial with exact 0-ULP Veltkamp r = z*invc - 1 (invc <= 8 sig bits -> 0 FMA, 0 spills).
+                ,(put `(if (u64< ,(if (fx= pad 0) 'far
+                                    `(u64-or far (u64-or (u64-or (u64+ a0 ,pad) (u64+ a1 ,pad))
+                                                         (u64-or (u64+ a2 ,pad) (u64+ a3 ,pad))))) ,(fxshl 1 sh))
+                         (,nx (fx+ j 4) cnt nc w4)
+                         (with-cold4 w4 ,lb nc j ,(bad 'a0) ,(bad 'a1) ,(bad 'a2) ,(bad 'a3)
+                           (,nx (fx+ j 4) cnt n4 c4)))))
+               ((fx< j cnt)
+                (let* ,(lane 'a0 'i0 'e0 't0 0)
+                  (,nx (fx+ j 1) cnt (fx+ nc ,(bad 'a0))
+                    (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ 528 j) e0) (fx+ 792 j) t0) (fx+ ,lb nc) (enc-i9 j)))))
+               (t (f64-vec-set w 256 (enc-i9 nc))))))
+         (def- ,nm ((j i64) (cnt i64) (w !f64-vec)) -> !f64-vec
+           (let ((tab (exp-tab)))
+             (if (fx<= (fx+ j 4) cnt)
+               ,(put `(if (u64< far ,span) (,nm (fx+ j 4) cnt w4) (,nx j cnt 0 w4)))
+               (,nx j cnt 0 w)))))))
+  ;; -2^17 <= k < 2^17. The ks loops of e^x and the binary32 operations keep the lanes that need the scalar kernel out
+  ;; of this range, and 2^(k/128) is normal for all others.
+  (def-exp-gather exp-gather4 exp-gather4-x 4843621399236837376 18 0 0)
+  ;; |k| < 8310 covers |x| < 45 for sigmoid, all of its scalar formula, and |x| < 22.5 for tanh, 1.0 from 19.5 on.
+  (def-exp-gather sig-gather4 sig-gather4-x 4843621399236960139 15 16149 0)
+  ;; -2954 <= k < 5238 covers x^2 < 31.9985 for the GELU rationals (k <= 0 always). The f64 GELU sorts its lanes first
+  ;; and ignores the list, but its tail bucket reaches x^2 = 31.99998, so all 256 lanes can be on it.
+  (def-exp-gather gelu-tab4 gelu-tab4-x 4843621399236965494 13 0 1320)
+  ;; Binds s = e0 and tmp = tail + e^r - 1 from w[264=r,528=e0,792=t0], so that e^v = s + s tmp (degree-5 polynomial).
+  (defmacro with-exp-lane (w j s tmp body)
+    `(let* ((r (f64-vec-ref ,w (fx+ 264 ,j))) (,s (f64-vec-ref ,w (fx+ 528 ,j))) (r2 (f64* r r))
+            (,tmp (f64+ (f64+ (f64+ (f64-vec-ref ,w (fx+ 792 ,j)) r)
+                              (f64* (f64+ 0.4999999999999665 (f64* 0.16666666666665855 r)) r2))
+                        (f64* (f64+ 0.04166668112763277 (f64* 0.008333335903143963 r)) (f64* r2 r2)))))
+       ,body))
+  ;; e^v into w[1056+j] or ev[doff+j] (8-wide AVX-512, 0 spills, 0 ULP).
+  (def- exp-poly-in-w ((j i64) (cnt i64) (w !f64-vec)) -> !f64-vec
+    (if (fx>= j cnt) w
+      (exp-poly-in-w (fx+ j 1) cnt
+        (f64-vec-set w (fx+ 1056 j) (with-exp-lane w j e0 tmp (f64+ (f64* tmp e0) e0))))))
+  (def- exp-poly-off-v ((w &f64-vec) (doff i64) (j i64) (cnt i64) (ev !f64-vec)) -> !f64-vec
+    (if (fx>= j cnt) ev
+      (exp-poly-off-v w doff (fx+ j 1) cnt
+        (f64-vec-set ev (fx+ doff j) (with-exp-lane w j e0 tmp (f64+ (f64* tmp e0) e0))))))
+  ;; Generates the fixup of one chunk: recomputes the cold lanes w[lb..lb+nc) with the exact scalar kernel fn. With own
+  ;; the lanes live in w[1056+j] of the scratch itself. A non-nil sh-p passes the quadrant shift sh to fn.
+  (defmacro def-cold-fix (nm vt mut ref set fn lb own &rest sh-p)
+    (let* ((ps (if sh-p '((sh i64)) nil)) (as (if sh-p '(sh) nil)) (w (if own 'dst 'w)) (o (if own 1056 'off)))
+      `(def- ,nm ((src ,vt) ,@ps ,@(if own nil '((w &f64-vec))) (off i64) (k i64) (nc i64) (dst ,mut)) -> ,mut
+         (if (fx>= k nc) dst
+           (let ((p (dec-i9 (f64-vec-ref ,w (fx+ ,lb k)))))
+             (,nm src ,@as ,@(if own nil '(w)) off (fx+ k 1) nc
+               (,set dst (fx+ ,o p) (,fn (,ref src (fx+ off p)) ,@as))))))))
+  (def-cold-fix exp-w-fix &f64-vec !f64-vec f64-vec-ref f64-vec-set exp-k 0 t)
+  ;; Evaluates bit-exact f64 exp(src[off..off+tc)) into w[1056..1056+tc) reusing caller w(>=1584) (8-wide AVX-512,
+  ;; 0 alloc, 0 ULP).
+  (def exp-chunk-w ((src &f64-vec) (off i64) (tc i64) (w !f64-vec)) -> !f64-vec
+    (let* (((w1 !f64-vec) (exp-gather4 0 tc (exp-ksr-pos-v src off 0 tc w))) (nc (cold-n w1)))
+      (exp-w-fix src off 0 nc (exp-poly-in-w 0 (hot-n nc tc) w1))))
+  ;; The same for binary32 use: e^x of xb[0..tc) that is right once rounded to binary32.
+  (def- exp32-chunk-w ((xb &f64-vec) (tc i64) (w !f64-vec)) -> !f64-vec
+    (let* (((w1 !f64-vec) (exp-gather4 0 tc (exp-ksr-pos32-v xb 0 0 tc w))) (nc (cold-n w1)))
+      (exp-w-fix xb 0 0 nc (exp-poly-in-w 0 (hot-n nc tc) w1))))
+  ;; y with the sign of zero taken from x, for y = f(x) odd with |y| <= |x|: y unless x is -0.0.
+  (defmacro keep-neg0 (y x) `(fmax ,y (fmin 0.0 ,x)))
+  ;; Binary32 finishes from e^v = s + s tmp: sigmoid and silu (v = -x) and tanh (v = -2 x). Near 0 sigmoid moves
+  ;; to its series (weight 1 - 1e6 x^2, 0 from |x| = 0.001), which keeps its binary32 ties, and tanh stays accurate
+  ;; because 1 - e^v = (1 - s) - s tmp. All agree with the scalar kernels on every binary32 input.
+  (defmacro sig32-fin (s tmp x)
+    `(let* ((y (f64/ 1.0 (f64+ 1.0 (f64+ (f64* ,tmp ,s) ,s)))) (z (f64* ,x ,x))
+            (d (f64- (f64+ 0.5 (f64* ,x (f64- 0.25 (f64* z 0.020833333333333332)))) y)))
+       (f64+ y (f64* d (fmax (f64- 1.0 (f64* z 1.0e6)) 0.0)))))
+  (defmacro silu32-fin (s tmp x) `(f64* ,x (f64/ 1.0 (f64+ 1.0 (f64+ (f64* ,tmp ,s) ,s)))))
+  (defmacro tanh32-fin (s tmp)
+    `(let ((a (f64* ,tmp ,s))) (f64/ (f64- (f64- 1.0 ,s) a) (f64+ 1.0 (f64+ a ,s)))))
+  ;; Generates the fused exp polynomial and binary32 finish over xb in place (8-wide AVX-512 / 4-wide AVX2).
+  (defmacro def-exp32-poly (nm fin)
+    `(def- ,nm ((w &f64-vec) (j i64) (tc i64) (xb !f64-vec)) -> !f64-vec
+       (if (fx>= j tc) xb
+         (let ((x (f64-vec-ref xb j)))
+           (,nm w (fx+ j 1) tc (f64-vec-set xb j (with-exp-lane w j s tmp ,fin)))))))
+  (def-exp32-poly sig32-poly-v (sig32-fin s tmp x))
+  (def-exp32-poly silu32-poly-v (silu32-fin s tmp x))
+  (def-exp32-poly tanh32-poly-v (keep-neg0 (tanh32-fin s tmp) x))
+  ;; e1 = s tmp of e^v into e1v[j], a separate vector for the finish: e^v = e0 + e1 (0 spills, 0 ULP).
+  (def- exp-e1-v ((w &f64-vec) (j i64) (tc i64) (e1v !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) e1v
+      (exp-e1-v w (fx+ j 1) tc (f64-vec-set e1v j (with-exp-lane w j e0 tmp (f64* tmp e0))))))
+  ;; Double-double binary64 sigmoid from e^-x = e0 + e1 (sig-mid-body with a Dekker product instead of the FMA). The
+  ;; product error comes first, while few values are live.
+  (defmacro sig64-fin (e0 e1)
+    `(let* ((eh (f64+ ,e0 ,e1)) (dh (f64+ 1.0 eh)) (q (f64/ 1.0 dh)) (qd (f64* q dh)) (er (dekker-mul-err q dh qd))
+            (dl (f64+ (f64- (fmin eh 1.0) (f64- dh (fmax eh 1.0))) (f64+ (f64- ,e0 eh) ,e1)))
+            (rem (f64- (f64- (f64- 1.0 qd) er) (f64* q dl))))
+       (f64+ q (f64* q rem))))
+  ;; Double-double |tanh x| for 0.25 <= |x| from e^(-2|x|) = e0 + e1 (tanh-mid-m with a Dekker product).
+  (defmacro tanh64-fin (e0 e1)
+    `(let* ((eh (f64+ ,e0 ,e1)) (dh (f64+ 1.0 eh)) (inv (f64/ 1.0 dh)) (q (f64* (f64- 1.0 eh) inv)) (qd (f64* q dh))
+            (er (dekker-mul-err q dh qd)) (el (f64+ (f64- ,e0 eh) ,e1)) (nh (f64- 1.0 eh))
+            (rem (f64+ (f64- (f64- nh qd) er) (f64- (f64- (f64- 1.0 nh) eh) el))))
+       (f64+ (f64* (f64- rem (f64* q (f64+ (f64+ (f64- 1.0 dh) eh) el))) inv) q)))
+  ;; Finishes from e0 in w[528+j] and e1v into dst[off+j]: sigmoid and silu (0 FMA, 0 spills, 0 ULP).
+  (defmacro def-sig64-dd (nm y)
+    `(def- ,nm ((src &f64-vec) (w &f64-vec) (e1v &f64-vec) (off i64) (j i64) (tc i64) (dst !f64-vec)) -> !f64-vec
+       (if (fx>= j tc) dst
+         (let ((e0 (f64-vec-ref w (fx+ 528 j))) (e1 (f64-vec-ref e1v j)))
+           (,nm src w e1v off (fx+ j 1) tc (f64-vec-set dst (fx+ off j) ,y))))))
+  (def-sig64-dd sig64-dd-v (sig64-fin e0 e1))
+  (def-sig64-dd silu64-dd-v (f64* (f64-vec-ref src (fx+ off j)) (sig64-fin e0 e1)))
+  ;; |tanh x| into dst[off+j], fused with the exp polynomial.
+  (def- tanh64-dd-v ((w &f64-vec) (off i64) (j i64) (tc i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) dst
+      (tanh64-dd-v w off (fx+ j 1) tc
+        (f64-vec-set dst (fx+ off j) (with-exp-lane w j e0 tmp (let ((e1 (f64* tmp e0))) (tanh64-fin e0 e1)))))))
+  ;; Gives the lanes of dst[off+j] = |tanh x| <= |x| the sign of x, or for x^2 < 0.0625 the odd minimax polynomial of
+  ;; tanh-k (which rounds to x below 2^-27).
+  (def- tanh-low-v ((src &f64-vec) (off i64) (j i64) (tc i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) dst
+      (let* ((x (f64-vec-ref src (fx+ off j))) (z (f64* x x)) (o (f64-vec-ref dst (fx+ off j)))
+             (y (f64+ x (f64* (f64* x z)
+                              (horner-f64 p z 0.000533711451826255 -0.0014502304538539766 0.003591834748550418
+                                -0.008863226992930217 0.021869488400959734 -0.053968253967201535 0.13333333333333022
+                                -0.3333333333333333))))
+             (s (fmax (f64- 0.0 o) (fmin o x))) (r (if (f64< z 0.0625) y s)))
+        (tanh-low-v src off (fx+ j 1) tc (f64-vec-set dst (fx+ off j) (keep-neg0 r x))))))
+  ;; Degree-8 polynomial c0 + ... + c8 t^8. The operand order (commutative swaps of estrin8) keeps five vectors live
+  ;; beside the nine coefficients.
+  (defmacro est8 (v c0 c1 c2 c3 c4 c5 c6 c7 c8)
+    `(let* ((t1# ,v) (t2# (f64* t1# t1#)) (t4# (f64* t2# t2#)))
+       (f64+ (f64* (f64+ (f64+ (f64* t2# (f64+ (f64* t1# ,c7) ,c6)) (f64+ (f64* t1# ,c5) ,c4)) (f64* t4# ,c8)) t4#)
+             (f64+ (f64* t2# (f64+ (f64* t1# ,c3) ,c2)) (f64+ (f64* t1# ,c1) ,c0)))))
+  ;; est8 adding c0 last, which is more accurate near t = 0.
+  (defmacro est8s (v c0 c1 c2 c3 c4 c5 c6 c7 c8)
+    `(let* ((t1# ,v) (t2# (f64* t1# t1#)) (t4# (f64* t2# t2#)))
+       (f64+ (f64+ (f64* (f64+ (f64+ (f64* t2# (f64+ (f64* t1# ,c7) ,c6)) (f64+ (f64* t1# ,c5) ,c4)) (f64* t4# ,c8))
+                         t4#)
+                   (f64+ (f64* t2# (f64+ (f64* t1# ,c3) ,c2)) (f64* t1# ,c1))) ,c0)))
+  ;; Numerator and denominator of erfcx(t) for the binary32 GELU.
+  (defmacro gelu32-num (v)
+    `(est8s ,v 1.0 1.6061377202802405 1.2998534077313557 0.6479955133882185 0.21168004932816775
+       0.04497824016625671 0.005755016024185867 0.00034379220368414967 4.583326680707697e-11))
+  (defmacro gelu32-den (v)
+    `(est8s ,v 1.0 2.734516887375751 3.3854252955171646 2.4857747792928193 1.1881991540796322
+       0.3802808835029445 0.08002772846905838 0.010200417216270099 0.0006093595498246566))
+  ;; Generates one polynomial pass w[doff+j] = p, an expression over u = w[1056+j] (in place for doff 1056).
+  (defmacro def-poly-v (nm doff p)
+    `(def- ,nm ((j i64) (tc i64) (w !f64-vec)) -> !f64-vec
+       (if (fx>= j tc) w (,nm (fx+ j 1) tc (let ((u (f64-vec-ref w (fx+ 1056 j)))) (f64-vec-set w (fx+ ,doff j) ,p))))))
+  (def-poly-v gelu32-den-v 0 (gelu32-den u))
+  (def-poly-v gelu32-num-v 1056 (f64/ (gelu32-num u) (f64-vec-ref w j)))
+  ;; p = erfc(|x| / sqrt(2)) for x < 0, else up = 2 - p: 1 + x lies below p for x < 0 and above up for x > 0.
+  (defmacro erfc-side (x p up) `(fmax ,p (fmin ,up (f64+ 1.0 ,x))))
+  ;; Binary32 GELU 0.5 x (e or 2 - e) with e = erfc(t) = q e^v and q = num / den. Agrees with the scalar kernel on every
+  ;; binary32 input of the vector range.
+  (defmacro gelu32-fin (s tmp x q)
+    `(let ((e (f64* ,q (f64+ (f64* ,tmp ,s) ,s)))) (f64* (f64* 0.5 ,x) (erfc-side ,x e (f64- 2.0 e)))))
+  ;; GELU over xb in place from the exp lanes and q in w[1056+j].
+  (def- gelu32-fin-v ((w &f64-vec) (j i64) (tc i64) (xb !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) xb
+      (let ((x (f64-vec-ref xb j)) (q (f64-vec-ref w (fx+ 1056 j))))
+        (gelu32-fin-v w (fx+ j 1) tc (f64-vec-set xb j (with-exp-lane w j s tmp (gelu32-fin s tmp x q)))))))
+  ;; z, 1/c and the two parts t1, l1 of k ln2 + log(c) of a positive normal x = 2^k z from b = bits(x), h = b >> 32.
+  (defmacro with-log-lane (tab b h z invc t1 l1 body)
+    `(let* ((u# (fx+ ,h 1703936)) (k# (fx- (fxshr u# 20) 1024)) (i# (fxand (fxshr u# 13) 127))
+            (o# (fxshl (fx+ i# (fxshl i# 1)) 3)) (kd# (f64 k#)) (,z (bits->f64 (u64- ,b (u64-shl k# 52))))
+            (,invc (tab-f64 ,tab o#)) (,t1 (f64+ (f64* kd# 0.6931471805598903) (tab-f64 ,tab (fx+ o# 8))))
+            (,l1 (f64+ (f64* kd# 5.497923018708371e-14) (tab-f64 ,tab (fx+ o# 16)))))
+       ,body))
+  ;; Generates a 4x-unrolled branch-free log-tab gather g4 from f32-vec or f64-vec: w[j] = z, w[264+j] = 1/c, w[528+j] =
+  ;; t1 and w[792+j] = l1. A group with some x outside [2^-511, 2^513) (top bits of hi32(x) - hi32(2^-511) set) sets the
+  ;; flag w[lb+j]. Only if there is one, the pass cl lists the cold lanes at w[lb], over flags already read.
+  (defmacro def-log-g4 (g4 cl vt ref lb)
+    (let ((lane (lambda (b h a w1 a0 w0 jx)
+                  `((,b (f64->bits (,ref src (fx+ off ,jx)))) (,h (u64->fx (u64-shr ,b 32)))
+                    (,a (fxor ,a0 (fx- ,h 536870912)))
+                    ((,w1 !f64-vec)
+                     (with-log-lane tab ,b ,h z invc t1 l1
+                       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,w0 ,jx z) (fx+ 264 ,jx) invc)
+                                      (fx+ 528 ,jx) t1) (fx+ 792 ,jx) l1))))))
+          (bad (lambda (jx) `(let ((h# (u64->fx (u64-shr (f64->bits (,ref src (fx+ off ,jx))) 32))))
+                               (if (fx= (fxshr (fx- h# 536870912) 30) 0) 0 1)))))
+      `(progn
+       (def- ,cl ((src ,vt) (off i64) (j i64) (tc i64) (nc i64) (w !f64-vec)) -> !f64-vec
+         (let ((p (fx+ ,lb j)))
+           (cond
+             ((and (fx<= (fx+ j 16) tc) (f64= (f64-vec-ref w p) 0.0) (f64= (f64-vec-ref w (fx+ p 4)) 0.0)
+                (f64= (f64-vec-ref w (fx+ p 8)) 0.0) (f64= (f64-vec-ref w (fx+ p 12)) 0.0))
+              (,cl src off (fx+ j 16) tc nc w))
+             ((fx<= (fx+ j 4) tc)
+              (if (f64= (f64-vec-ref w p) 0.0) (,cl src off (fx+ j 4) tc nc w)
+                (with-cold4 w ,lb nc j ,(bad 'j) ,(bad '(fx+ j 1)) ,(bad '(fx+ j 2)) ,(bad '(fx+ j 3))
+                  (,cl src off (fx+ j 4) tc n4 c4))))
+             ((fx< j tc) (,cl src off (fx+ j 1) tc (fx+ nc ,(bad 'j)) (f64-vec-set w (fx+ ,lb nc) (enc-i9 j))))
+             (t (f64-vec-set w 256 (enc-i9 nc))))))
+       (def- ,g4 ((src ,vt) (off i64) (j i64) (cnt i64) (acc i64) (w !f64-vec)) -> !f64-vec
+         (let ((tab (log-tab)))
+           (cond
+             ((fx<= (fx+ j 4) cnt)
+              (let* (,@(lane 'b0 'h0 'a0 'w1 0 'w 'j) ,@(lane 'b1 'h1 'a1 'w2 'a0 'w1 '(fx+ j 1))
+                     ,@(lane 'b2 'h2 'a2 'w3 'a1 'w2 '(fx+ j 2)) ,@(lane 'b3 'h3 'a3 'w4 'a2 'w3 '(fx+ j 3))
+                     (far (fxshr a3 30)))
+                (,g4 src off (fx+ j 4) cnt (fxor acc far) (f64-vec-set w4 (fx+ ,lb j) (f64 far)))))
+             ((fx< j cnt)
+              (let* (,@(lane 'b0 'h0 'a0 'w1 0 'w 'j) (far (fxshr a0 30)))
+                (,g4 src off (fx+ j 1) cnt (fxor acc far) (f64-vec-set w1 (fx+ ,lb j) (f64 far)))))
+             ((fx= acc 0) (f64-vec-set w 256 (enc-i9 0)))
+             (t (,cl src off 0 cnt 0 w))))))))
+  (def-log-g4 log-g4-f32 log-cold-f32 f32-vec f32-vec-ref 1320)
+  (def-log-g4 log-g4-f64 log-cold-f64 f64-vec f64-vec-ref 1056)
+  ;; log from z, 1/c, t1 and l1 with the exact r = z/c - 1: 1/c has at most 8 significant bits, so the products of the
+  ;; two Veltkamp halves of z are exact, and so is z/c itself when z has 24 bits (f32). The operand order (commutative
+  ;; swaps of log-normal) keeps few vectors live.
+  (defmacro log-poly-expr (z invc t1 l1 f32-p)
+    `(let* ((r ,(if f32-p `(f64- (f64* ,z ,invc) 1.0)
+                    `(let* ((cz (f64* 134217729.0 ,z)) (zh (f64- cz (f64- cz ,z))))
+                       (f64+ (f64- (f64* zh ,invc) 1.0) (f64* (f64- ,z zh) ,invc)))))
+            (r2 (f64* r r)) (hi (f64+ ,t1 r)))
+       (f64+ (f64+ (f64+ (f64* (f64+ (f64+ (f64* (f64* r2 r2) (f64+ (f64* -0.12500526929740027 r) 0.14285718142223283))
+                                           (f64* (f64+ (f64* -0.16666666658179508 r) 0.19999999999951887) r2))
+                                     (f64+ (f64* -0.2500000000000004 r) 0.3333333333333333))
+                               (f64* r2 r))
+                         (f64* r2 -0.5))
+                   (f64+ (f64+ (f64- ,t1 hi) r) ,l1))
+             hi)))
   (def- log-poly-off-v ((w &f64-vec) (doff i64) (j i64) (tc i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= j tc) dst
-      (let* ((z (f64-vec-ref w j)) (invc (f64-vec-ref w (fx+ 264 j))) (t1 (f64-vec-ref w (fx+ 528 j))) (l1 (f64-vec-ref w (fx+ 792 j)))
-             (cz (f64* 134217729.0 z)) (zh (f64- cz (f64- cz z))) (zl (f64- z zh))
-             (r (f64+ (f64- (f64* zh invc) 1.0) (f64* zl invc)))
-             (hi (f64+ t1 r)) (lo (f64+ (f64+ (f64- t1 hi) r) l1)) (r2 (f64* r r)) (r4 (f64* r2 r2))
-             (p (f64+ (f64* r2 -0.5)
-                      (f64* (f64* r2 r)
-                            (f64+ (f64+ 0.3333333333333333 (f64* -0.2500000000000004 r))
-                                  (f64+ (f64* (f64+ 0.19999999999951887 (f64* -0.16666666658179508 r)) r2)
-                                        (f64* r4 (f64+ 0.14285718142223283 (f64* -0.12500526929740027 r)))))))))
-        (log-poly-off-v w doff (fx+ j 1) tc (f64-vec-set dst (fx+ doff j) (f64+ hi (f64+ lo p)))))))
-  ;; 8-wide AVX-512 / 4-wide AVX2 log polynomial in-place into w[1056+j] (0 FMA, 0 spills, 0 ULP).
+      (log-poly-off-v w doff (fx+ j 1) tc
+        (f64-vec-set dst (fx+ doff j)
+          (let ((z (f64-vec-ref w j)) (invc (f64-vec-ref w (fx+ 264 j))) (t1 (f64-vec-ref w (fx+ 528 j))))
+            (log-poly-expr z invc t1 (f64-vec-ref w (fx+ 792 j)) nil))))))
   (def- log-poly-in-w ((j i64) (tc i64) (w !f64-vec)) -> !f64-vec
     (if (fx>= j tc) w
-      (let* ((z (f64-vec-ref w j)) (invc (f64-vec-ref w (fx+ 264 j))) (t1 (f64-vec-ref w (fx+ 528 j))) (l1 (f64-vec-ref w (fx+ 792 j)))
-             (cz (f64* 134217729.0 z)) (zh (f64- cz (f64- cz z))) (zl (f64- z zh))
-             (r (f64+ (f64- (f64* zh invc) 1.0) (f64* zl invc)))
-             (hi (f64+ t1 r)) (lo (f64+ (f64+ (f64- t1 hi) r) l1)) (r2 (f64* r r)) (r4 (f64* r2 r2))
-             (p (f64+ (f64* r2 -0.5)
-                      (f64* (f64* r2 r)
-                            (f64+ (f64+ 0.3333333333333333 (f64* -0.2500000000000004 r))
-                                  (f64+ (f64* (f64+ 0.19999999999951887 (f64* -0.16666666658179508 r)) r2)
-                                        (f64* r4 (f64+ 0.14285718142223283 (f64* -0.12500526929740027 r)))))))))
-        (log-poly-in-w (fx+ j 1) tc (f64-vec-set w (fx+ 1056 j) (f64+ hi (f64+ lo p)))))))
-  ;; Fixes up rare cold log lanes into w[1056+p] from f32-vec src[off+p] using exact log-k.
-  (def- log-w-fix32 ((src f32-vec) (off i64) (k i64) (nc i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= k nc) w
-      (let ((p (dec-i9 (f64-vec-ref w (fx+ 1320 k)))))
-        (log-w-fix32 src off (fx+ k 1) nc (f64-vec-set w (fx+ 1056 p) (log-k (f32-vec-ref src (fx+ off p))))))))
+      (log-poly-in-w (fx+ j 1) tc
+        (f64-vec-set w (fx+ 1056 j)
+          (let ((z (f64-vec-ref w j)) (invc (f64-vec-ref w (fx+ 264 j))) (t1 (f64-vec-ref w (fx+ 528 j))))
+            (log-poly-expr z invc t1 (f64-vec-ref w (fx+ 792 j)) t))))))
+  (def-cold-fix log-w-fix32 f32-vec !f64-vec f32-vec-ref f64-vec-set log-k 1320 t)
   ;; Evaluates bit-exact f64 log(src[off..off+tc)) for f32-vec into w[1056..1056+tc) reusing caller w(>=1584) (0 alloc, 0 ULP).
   (def log-chunk-w ((src f32-vec) (off i64) (tc i64) (w !f64-vec)) -> !f64-vec
-    (let* (((w1 !f64-vec) (log-g4-f32 src off w 0 tc 0))
-           (nc (dec-i9 (f64-vec-ref w1 1576)))
-           ((w2 !f64-vec) (if (fx< nc tc) (log-poly-in-w 0 tc w1) w1)))
-      (if (fx> nc 0) (log-w-fix32 src off 0 nc w2) w2)))
-  ;; 8-wide AVX-512 / 4-wide AVX2 Cody-Waite + sin-kern + cos-kern over 4K-alias-free w[0=ks,264=y,528=dr,792=chk] (0 spills, 0 ULP).
-  (def- trig-cw-v ((src &f64-vec) (off i64) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
+    (let* (((w1 !f64-vec) (log-g4-f32 src off 0 tc 0 w)) (nc (cold-n w1)))
+      (log-w-fix32 src off 0 nc (log-poly-in-w 0 (hot-n nc tc) w1))))
+  ;; Cody-Waite reduction x = kd pi/2 + y + dr into w[264=y,528=dr] and the quadrant q = kd + sh - 4m in -1..2 into w[j]
+  ;; (1.5 2^54 rounds to a multiple of 4). w[792+j] is positive when |kd| < 667544 (so |x| < 2^20) and |y| clears the
+  ;; trig-mid residual test 1e-7 |kd| with a margin, else negative or 0.0 (zeros and NaN included).
+  (def- trig-cw-v ((src &f64-vec) (off i64) (sh f64) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
     (if (fx>= j tc) w
-      (let* ((x (f64-vec-ref src (fx+ off j))) (ks (f64+ (f64* 0.6366197723675814 x) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0))
-             (t0 (f64- x (f64* 1.5707963267341256 kd))) (w0 (f64* 6.077100506506192e-11 kd)) (y (f64- t0 w0)) (dr (f64- (f64- t0 y) w0)) (tt (f64* 1.0e-7 kd)))
-        (trig-cw-v src off (fx+ j 1) tc (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set w j ks) (fx+ 264 j) y) (fx+ 528 j) dr) (fx+ 792 j) (f64* (f64- y tt) (f64+ tt y)))))))
+      (let* ((x (f64-vec-ref src (fx+ off j)))
+             (kd (f64- (f64+ (f64* 0.6366197723675814 x) 6755399441055744.0) 6755399441055744.0))
+             (t0 (f64- x (f64* 1.5707963267341256 kd))) (w0 (f64* 6.077100506506192e-11 kd)) (y (f64- t0 w0))
+             (kk (f64* kd kd)) (chk (f64- (f64* y y) (f64* 1.0001e-14 kk))) (kq (f64+ kd sh)))
+        (trig-cw-v src off sh (fx+ j 1) tc
+          (f64-vec-set
+            (f64-vec-set (f64-vec-set (f64-vec-set w (fx+ 264 j) y) (fx+ 528 j) (f64- (f64- t0 y) w0))
+              (fx+ 792 j) (fmax (fmin chk (f64- 445613656850.0 kk)) -1.0))
+            j (f64- kq (f64- (f64+ (f64- kq 0.5) 27021597764222976.0) 27021597764222976.0)))))))
+  ;; Lists the cold lanes, w[792+j] <= 0.0, at w[1056].
+  (def- trig-cold-w ((j i64) (tc i64) (nc i64) (w !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ j 4) tc)
+       (let* ((f0 (f64-vec-ref w (fx+ 792 j))) (f1 (f64-vec-ref w (fx+ 793 j))) (f2 (f64-vec-ref w (fx+ 794 j)))
+              (f3 (f64-vec-ref w (fx+ 795 j))))
+         (if (f64> (fmin (fmin f0 f1) (fmin f2 f3)) 0.0) (trig-cold-w (fx+ j 4) tc nc w)
+           (with-cold4 w 1056 nc j (if (f64> f0 0.0) 0 1) (if (f64> f1 0.0) 0 1) (if (f64> f2 0.0) 0 1)
+             (if (f64> f3 0.0) 0 1) (trig-cold-w (fx+ j 4) tc n4 c4)))))
+      ((fx< j tc)
+       (let ((b (if (f64> (f64-vec-ref w (fx+ 792 j)) 0.0) 0 1)))
+         (trig-cold-w (fx+ j 1) tc (fx+ nc b) (f64-vec-set w (fx+ 1056 nc) (enc-i9 j)))))
+      (t (f64-vec-set w 256 (enc-i9 nc)))))
+  ;; sin(x) or cos(x) from w[j=q,264=y,528=dr]: sin-kern (1 - |q|) into sv, then plus cos-kern (1 - |q - 1|)
+  ;; into dst[off+j]. The weights 0, 1 and -1 pick the kernel and sign of the quadrant exactly. Commutative swaps put
+  ;; the deepest subexpression first (few live vectors).
   (def- trig-sin-v ((w &f64-vec) (j i64) (tc i64) (sv !f64-vec)) -> !f64-vec
     (if (fx>= j tc) sv
-      (let* ((r (f64-vec-ref w (fx+ 264 j))) (dr (f64-vec-ref w (fx+ 528 j))) (z (f64* r r)) (v (f64* z r)) (z2 (f64* z z))
-             (p (f64+ (f64+ 0.008333333333333331 (f64* -0.00019841269841265063 z))
-                      (f64* (f64+ (f64+ 2.755731921933705e-06 (f64* -2.505210623165715e-08 z))
-                                  (f64* (f64+ 1.6058531486513813e-10 (f64* -7.586688955864934e-13 z)) z2)) z2))))
-        (trig-sin-v w (fx+ j 1) tc (f64-vec-set sv j (f64+ r (f64+ (f64* -0.16666666666666666 v) (f64+ (f64* (f64* v z) p) (f64* dr (f64- 1.0 (f64* 0.5 z)))))))))))
-  (def- trig-cos-v ((w &f64-vec) (j i64) (tc i64) (cv !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) cv
-      (let* ((r (f64-vec-ref w (fx+ 264 j))) (dr (f64-vec-ref w (fx+ 528 j))) (z (f64* r r)) (z2 (f64* z z))
-             (q (f64+ (f64+ 0.041666666666666664 (f64* -0.0013888888888887398 z))
-                      (f64* (f64+ (f64+ 2.4801587298764788e-05 (f64* -2.7557317271175225e-07 z))
-                                  (f64* (f64+ 2.087614613858505e-09 (f64* -1.1382622252384216e-11 z)) z2)) z2)))
-             (hz (f64* 0.5 z)) (w0 (f64- 1.0 hz)))
-        (trig-cos-v w (fx+ j 1) tc (f64-vec-set cv j (f64+ w0 (f64+ (f64- (f64- 1.0 w0) hz) (f64- (f64* q z2) (f64* r dr)))))))))
-  ;; Inline branchless quadrant bit-select from precomputed sin/cos lanes.
-  (defmacro trig-qpick (sb cb ks shift)
-    `(let* ((q# (u64-and (u64+ (f64->bits ,ks) ,shift) 3)) (q1# (u64-and q# 1)) (q2# (u64-and q# 2)))
-       (bits->f64 (u64-xor (u64-xor ,sb (u64-and (u64-xor ,sb ,cb) (u64- 0 q1#))) (u64-shl q2# 62)))))
-  ;; 4x-unrolled PWF-clean quadrant selector writing directly to dst[doff+j] with out-of-line cold fallback (0 alloc, 0 ULP).
-  (defmacro def-trig-sel (nm g1 vt set)
-    `(progn
-       (def- ,g1 ((src &f64-vec) (soff i64) (w &f64-vec) (sv &f64-vec) (cv &f64-vec) (shift i64) (doff i64)
-                  (j i64) (lim i64) (tc i64) (dst ,vt)) -> ,vt
-         (if (fx>= j lim) (,nm src soff w sv cv shift doff j tc dst)
-           (let* ((x0 (f64-vec-ref src (fx+ soff j))) (h0 (u64-and (u64-shr (f64->bits x0) 32) 2147483647))
-                  (y0 (if (and (u64< (u64- h0 1045430272) 48234496) (f64> (f64-vec-ref w (fx+ 792 j)) 0.0))
-                        (trig-qpick (f64->bits (f64-vec-ref sv j)) (f64->bits (f64-vec-ref cv j)) (f64-vec-ref w j) shift)
-                        (trig-k x0 shift))))
-             (,g1 src soff w sv cv shift doff (fx+ j 1) lim tc (,set dst (fx+ doff j) y0)))))
-       (def- ,nm ((src &f64-vec) (soff i64) (w &f64-vec) (sv &f64-vec) (cv &f64-vec) (shift i64) (doff i64)
-                  (j i64) (tc i64) (dst ,vt)) -> ,vt
-         (cond
-           ((fx<= (fx+ j 4) tc)
-            (let* ((s0 (fx+ soff j))
-                   (h0 (u64-and (u64-shr (f64->bits (f64-vec-ref src s0)) 32) 2147483647))
-                   (h1 (u64-and (u64-shr (f64->bits (f64-vec-ref src (fx+ s0 1))) 32) 2147483647))
-                   (h2 (u64-and (u64-shr (f64->bits (f64-vec-ref src (fx+ s0 2))) 32) 2147483647))
-                   (h3 (u64-and (u64-shr (f64->bits (f64-vec-ref src (fx+ s0 3))) 32) 2147483647))
-                   (c0 (fx+ 792 j)))
-              (if (and (u64< (u64- h0 1045430272) 48234496) (u64< (u64- h1 1045430272) 48234496)
-                       (u64< (u64- h2 1045430272) 48234496) (u64< (u64- h3 1045430272) 48234496)
-                       (f64> (f64-vec-ref w c0) 0.0) (f64> (f64-vec-ref w (fx+ c0 1)) 0.0)
-                       (f64> (f64-vec-ref w (fx+ c0 2)) 0.0) (f64> (f64-vec-ref w (fx+ c0 3)) 0.0))
-                (let* ((d0 (fx+ doff j))
-                       (y0 (trig-qpick (f64->bits (f64-vec-ref sv j)) (f64->bits (f64-vec-ref cv j)) (f64-vec-ref w j) shift))
-                       (y1 (trig-qpick (f64->bits (f64-vec-ref sv (fx+ j 1))) (f64->bits (f64-vec-ref cv (fx+ j 1))) (f64-vec-ref w (fx+ j 1)) shift))
-                       (y2 (trig-qpick (f64->bits (f64-vec-ref sv (fx+ j 2))) (f64->bits (f64-vec-ref cv (fx+ j 2))) (f64-vec-ref w (fx+ j 2)) shift))
-                       (y3 (trig-qpick (f64->bits (f64-vec-ref sv (fx+ j 3))) (f64->bits (f64-vec-ref cv (fx+ j 3))) (f64-vec-ref w (fx+ j 3)) shift)))
-                  (,nm src soff w sv cv shift doff (fx+ j 4) tc (,set (,set (,set (,set dst d0 y0) (fx+ d0 1) y1) (fx+ d0 2) y2) (fx+ d0 3) y3)))
-                (,g1 src soff w sv cv shift doff j (fx+ j 4) tc dst))))
-           ((fx< j tc) (,g1 src soff w sv cv shift doff j tc tc dst))
-           (t dst)))))
-  (def-trig-sel trig-sel-f32 trig-sel1-f32 !f32-vec f32-vec-set)
-  (def-trig-sel trig-sel-f64 trig-sel1-f64 !f64-vec f64-vec-set)
-  ;; Generates small-n scalar fallback and cold-lane fixup helper reading cold indices from w[1320+k] (0 alloc on n < 16).
-  (defmacro def-un-aux (sm-nm fx-nm vt mut ref set fn)
-    `(progn
-       (def- ,sm-nm ((src ,vt) (i i64) (n i64) (dst ,mut)) -> ,vt
-         (if (fx>= i n) dst (,sm-nm src (fx+ i 1) n (,set dst i (,fn (,ref src i))))))
-       (def- ,fx-nm ((src ,vt) (w &f64-vec) (off i64) (k i64) (nc i64) (dst ,mut)) -> ,mut
-         (if (fx>= k nc) dst
-           (let ((p (fx+ off (dec-i9 (f64-vec-ref w (fx+ 1320 k))))))
-             (,fx-nm src w off (fx+ k 1) nc (,set dst p (,fn (,ref src p)))))))))
-  (def-un-aux exp-f32v-sm exp-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set exp-k)
-  (def-un-aux exp-f64v-sm exp-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set exp-k)
-  (def-un-aux log-f32v-sm log-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set log-k)
-  (def-un-aux log-f64v-sm log-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set log-k)
-  (def-un-aux sig-f32v-sm sig-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set sigmoid-k)
-  (def-un-aux sig-f64v-sm sig-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set sigmoid-k)
-  (def-un-aux silu-f32v-sm silu-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set silu-k)
-  (def-un-aux silu-f64v-sm silu-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set silu-k)
-  (def-un-aux tanh-f32v-sm tanh-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set tanh-k)
-  (def-un-aux tanh-f64v-sm tanh-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set tanh-k)
-  (def-un-aux gelu-f32v-sm gelu-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set gelu-exact-k)
+      (let* ((r (f64-vec-ref w (fx+ 264 j))) (z (f64* r r)) (z2 (f64* z z)) (v (f64* z r))
+             (p (f64+ (f64* (f64+ (f64* (f64+ (f64* -7.586688955864934e-13 z) 1.6058531486513813e-10) z2)
+                                  (f64+ (f64* -2.505210623165715e-08 z) 2.755731921933705e-06)) z2)
+                      (f64+ (f64* -0.00019841269841265063 z) 0.008333333333333331)))
+             (y (f64+ (f64+ (f64+ (f64* p (f64* v z)) (f64* (f64- 1.0 (f64* 0.5 z)) (f64-vec-ref w (fx+ 528 j))))
+                            (f64* -0.16666666666666666 v)) r))
+             (q (f64-vec-ref w j)))
+        (trig-sin-v w (fx+ j 1) tc (f64-vec-set sv j (f64* y (fmin (f64- 1.0 q) (f64+ 1.0 q))))))))
+  (def- trig-cos-v ((w &f64-vec) (sv &f64-vec) (off i64) (j i64) (tc i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) dst
+      (let* ((r (f64-vec-ref w (fx+ 264 j))) (z (f64* r r)) (z2 (f64* z z))
+             (p (f64+ (f64* (f64+ (f64* (f64+ (f64* -1.1382622252384216e-11 z) 2.087614613858505e-09) z2)
+                                  (f64+ (f64* -2.7557317271175225e-07 z) 2.4801587298764788e-05)) z2)
+                      (f64+ (f64* -0.0013888888888887398 z) 0.041666666666666664)))
+             (hz (f64* 0.5 z)) (w0 (f64- 1.0 hz))
+             (y (f64+ (f64+ (f64- (f64* p z2) (f64* r (f64-vec-ref w (fx+ 528 j)))) (f64- (f64- 1.0 w0) hz)) w0))
+             (q (f64-vec-ref w j)))
+        (trig-cos-v w sv off (fx+ j 1) tc
+          (f64-vec-set dst (fx+ off j)
+            (f64+ (f64* y (fmin q (f64+ 1.0 (f64- 1.0 q)))) (f64-vec-ref sv j)))))))
+  ;; Rounding error of tx = x / sqrt(2).
+  (defmacro gelu64-tl (x tx) `(f64+ (dekker-invsq2-err ,x ,tx) (f64* ,x -4.833646656726457e-17)))
+  ;; Exact scalar kernels of the short-vector loops: the vector formulas on one lane. They avoid f64-fma, which Wasm32
+  ;; has to emulate in software, and fall back to the shared scalar kernels outside the vector range. The binary32 forms
+  ;; also do less work than the shared kernels; the binary64 forms do more, so they serve only from 16 lanes on.
+  (defmacro def-exp32-s (nm lim v fin slow)
+    `(def- ,nm ((x f64)) -> f64
+       (if (f64< (f64* x x) ,lim) (exp-scaled ,v none s tmp ,fin) (,slow x))))
+  (def-exp32-s sig32-s 125000.0 (f64- 0.0 x) (sig32-fin s tmp x) sigmoid-k)
+  (def-exp32-s silu32-s 125000.0 (f64- 0.0 x) (silu32-fin s tmp x) silu-k)
+  (def- tanh32-s ((x f64)) -> f64
+    (let ((z (f64* x x)))
+      (if (and (f64< z 31000.0) (f64> z 0.0)) (exp-scaled (f64* -2.0 x) none s tmp (tanh32-fin s tmp)) (tanh-k x))))
+  (def- gelu32-s ((x f64)) -> f64
+    (if (f64< (f64* x x) 31.9999)
+      (let* ((v (f64* x 0.7071067811865476)) (t (if (f64< v 0.0) (f64- 0.0 v) v))
+             (q (f64/ (gelu32-num t) (gelu32-den t))))
+        (exp-scaled (f64- 0.0 (f64* t t)) none s tmp (gelu32-fin s tmp x q)))
+      (gelu-exact-k x)))
+  (def- sig64-s ((x f64)) -> f64
+    (if (f64< (f64* x x) 1960.0)
+      (exp-scaled (f64- 0.0 x) none s tmp (let ((e1 (f64* tmp s))) (sig64-fin s e1))) (sigmoid-k x)))
+  (def- gelu64-s ((x f64)) -> f64
+    (let ((v (f64* x 0.7071067811865476)))
+      (if (and (f64< (f64* x x) 31.9999) (or (f64< x -0.7071067811865476) (not (f64< v 1.25))))
+        (let* ((t1 (if (f64< v 0.0) (f64- 0.0 v) v)) (s2 (f64* t1 t1)) (tl (gelu64-tl x v)) (tn (fmax (f64- 0.0 v) 0.0))
+               (nse (f64- (f64* (f64+ tn tn) tl) (dekker-sqr-err v s2)))
+               (p (f64* (erfcx-mid-expr t1) (exp-fast (f64- 0.0 s2) nse))))
+          (f64* (f64* 0.5 x) (if (f64< x 0.0) p (f64+ 1.0 (f64- 1.0 p)))))
+        (gelu-exact-k x))))
+  (defmacro def-log-s (nm f32-p)
+    `(def- ,nm ((x f64)) -> f64
+       (let* ((b (f64->bits x)) (h (u64-shr b 32)))
+         (if (u64< (u64- h 1048576) 2145386496)
+           (let* ((tab (log-tab)) (hi (u64->fx h)))
+             (with-log-lane tab b hi z invc t1 l1 (log-poly-expr z invc t1 l1 ,f32-p)))
+           (log-slow x)))))
+  (def-log-s log32-s t)
+  (def-log-s log64-s nil)
+  ;; Generates the scalar loop of the kernel fn over a short vector.
+  (defmacro def-sm-loop (nm vt mut ref set fn &rest sh-p)
+    (let* ((ps (if sh-p '((sh i64)) nil)) (as (if sh-p '(sh) nil)))
+      `(def- ,nm ((src ,vt) ,@ps (i i64) (n i64) (dst ,mut)) -> ,vt
+         (if (fx>= i n) dst (,nm src ,@as (fx+ i 1) n (,set dst i (,fn (,ref src i) ,@as)))))))
+  ;; Generates the short-vector loop of the kernel s-fn and the cold fixup of a chunk (def-cold-fix) for one operation
+  ;; and element type.
+  (defmacro def-un-aux (sm-nm fx-nm vt mut ref set s-fn fn lb &rest sh-p)
+    `(progn (def-sm-loop ,sm-nm ,vt ,mut ,ref ,set ,s-fn ,@sh-p)
+            (def-cold-fix ,fx-nm ,vt ,mut ,ref ,set ,fn ,lb nil ,@sh-p)))
+  (def-un-aux exp-f32v-sm exp-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set exp-k exp-k 0)
+  (def-un-aux exp-f64v-sm exp-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set exp-k exp-k 0)
+  (def-un-aux log-f32v-sm log-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set log32-s log-k 1320)
+  (def-un-aux log-f64v-sm log-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set log-k log-k 1056)
+  (def-un-aux sig-f32v-sm sig-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set sig32-s sigmoid-k 0)
+  (def-un-aux sig-f64v-sm sig-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set sigmoid-k sigmoid-k 0)
+  (def-un-aux silu-f32v-sm silu-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set silu32-s silu-k 0)
+  (def-un-aux silu-f64v-sm silu-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set silu-k silu-k 0)
+  (def-un-aux tanh-f32v-sm tanh-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set tanh32-s tanh-k 0)
+  (def-un-aux tanh-f64v-sm tanh-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set tanh-k tanh-k 0)
+  (def-un-aux gelu-f32v-sm gelu-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set gelu32-s gelu-exact-k 1320)
+  (def-un-aux trig-f32v-sm trig-f32v-fix f32-vec !f32-vec f32-vec-ref f32-vec-set trig-k trig-k 1056 t)
+  (def-un-aux trig-f64v-sm trig-f64v-fix f64-vec !f64-vec f64-vec-ref f64-vec-set trig-k trig-k 1056 t)
+  (def-sm-loop gelu-f64v-sm f64-vec !f64-vec f64-vec-ref f64-vec-set gelu-exact-k)
+  ;; Loops from 16 lanes up to the vector threshold for the kernels that would need f64-fma.
+  (def-sm-loop log-f64v-mid f64-vec !f64-vec f64-vec-ref f64-vec-set log64-s)
+  (def-sm-loop sig-f64v-mid f64-vec !f64-vec f64-vec-ref f64-vec-set sig64-s)
+  (def-sm-loop gelu-f64v-mid f64-vec !f64-vec f64-vec-ref f64-vec-set gelu64-s)
   ;; Self-recursive 4x-unrolled exact left-to-right sum of packed f32 exp values v[boff..boff+tc) (0 ULP, O(1) stack!).
   (def- sm-sum4-f32v ((v &f32-vec) (boff i64) (j i64) (tc i64) (acc f64)) -> f64
     (cond
@@ -1304,131 +1404,123 @@
          (if (fx>= off lim) (sm-div-f32v base (f32-round acc) 0 lim ,dv)
            (let* ((rem (fx- lim off)) (tc (if (fx> rem 256) 256 rem)) (bo (fx+ base off))
                   ((x1 !f64-vec) (sm-u32-4 ,sv bo mx 0 tc xb))
-                  ((w1 !f64-vec) (exp-chunk-w x1 0 tc w))
+                  ((w1 !f64-vec) (exp32-chunk-w x1 tc w))
                   ((d1 !f32-vec) (un-p32-4 w1 1056 bo 0 tc ,dv))
                   (acc1 (sm-sum4-f32v d1 bo 0 tc acc)))
              ,(if inplace-p `(,ch-nm d1 base mx (fx+ off tc) lim acc1 x1 w1)
                 `(,ch-nm src base mx (fx+ off tc) lim acc1 x1 w1 d1)))))))
   (def-sm-chunks sm-chunks-f32v nil)
   (def-sm-chunks sm-ip-chunks-f32v t)
-  ;; Evaluates bit-exact binary32 softmax row from xv[base..base+d) into dst[base..base+d) (8-wide AVX-512 for d>=64).
+  ;; Evaluates bit-exact binary32 softmax row from xv[base..base+d) into dst[base..base+d) (8-wide AVX-512 for d>=256,
+  ;; where it repays the scratch vectors).
   (def softmax-row-f32v ((xv f32-vec) (base i64) (mx f64) (d i64) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= d 64) (sm-chunks-f32v xv base mx 0 d 0.0 (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0) dst)
+    (if (fx>= d 256) (sm-chunks-f32v xv base mx 0 d 0.0 (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0) dst)
       (sm-exp-f32v-go xv base mx 0 d 0.0 dst)))
-  ;; Evaluates bit-exact binary32 softmax in place over sc[base..base+lim) (8-wide AVX-512 for lim>=64).
+  ;; Evaluates bit-exact binary32 softmax in place over sc[base..base+lim) (8-wide AVX-512 for lim>=256).
   (def softmax-inplace-off-f32v ((sc !f32-vec) (base i64) (mx f64) (lim i64)) -> !f32-vec
-    (if (fx>= lim 64) (sm-ip-chunks-f32v sc base mx 0 lim 0.0 (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0))
+    (if (fx>= lim 256) (sm-ip-chunks-f32v sc base mx 0 lim 0.0 (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0))
       (sm-exp-inplace-off-go sc base mx 0 lim 0.0)))
   ;; Evaluates bit-exact binary32 softmax in place over sc[0..lim).
   (def softmax-inplace-f32v ((sc !f32-vec) (mx f64) (lim i64)) -> !f32-vec
     (softmax-inplace-off-f32v sc 0 mx lim))
   ;; L1d-chunked 8-wide AVX-512 / 4-wide AVX2 unary drivers for ALL f32-vec and f64-vec transcendental ops (0 ULP exact).
+  ;; Each chunk runs every lane through the vector kernel, unless all are cold, then recomputes the cold lanes with the
+  ;; exact scalar kernel.
   (def- exp-f32v-ch ((src f32-vec) (off i64) (n i64) (xb !f64-vec) (w !f64-vec) (dst !f32-vec)) -> f32-vec
     (if (fx>= off n) dst
-      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem))
-             ((x1 !f64-vec) (un-u32-4 src off 0 tc xb)) ((w1 !f64-vec) (exp-tab-g4-ki (exp-ksr-pos-v x1 0 0 tc w) 0 tc 0))
-             (nc (dec-i9 (f64-vec-ref w1 1576))) ((w2 !f64-vec) (if (fx< nc tc) (exp-poly-in-w 0 tc w1) w1))
-             ((d1 !f32-vec) (if (fx< nc tc) (un-p32-4 w2 1056 off 0 tc dst) dst))
-             ((d2 !f32-vec) (if (fx> nc 0) (exp-f32v-fix src w2 off 0 nc d1) d1)))
-        (exp-f32v-ch src (fx+ off tc) n x1 w2 d2))))
+      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem)) ((x1 !f64-vec) (un-u32-4 src off 0 tc xb))
+             ((w1 !f64-vec) (exp-gather4 0 tc (exp-ksr-pos32-v x1 0 0 tc w))) (nc (cold-n w1)) (vn (hot-n nc tc))
+             ((w2 !f64-vec) (exp-poly-in-w 0 vn w1))
+             ((d1 !f32-vec) (exp-f32v-fix src w2 off 0 nc (un-p32-4 w2 1056 off 0 vn dst))))
+        (exp-f32v-ch src (fx+ off tc) n x1 w2 d1))))
   (def- exp-f64v-ch ((src f64-vec) (off i64) (n i64) (w !f64-vec) (dst !f64-vec)) -> f64-vec
     (if (fx>= off n) dst
-      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem)) ((w1 !f64-vec) (exp-tab-g4-ki (exp-ksr-pos-v src off 0 tc w) 0 tc 0))
-             (nc (dec-i9 (f64-vec-ref w1 1576))) ((d1 !f64-vec) (if (fx< nc tc) (exp-poly-off-v w1 off 0 tc dst) dst))
-             ((d2 !f64-vec) (if (fx> nc 0) (exp-f64v-fix src w1 off 0 nc d1) d1)))
-        (exp-f64v-ch src (fx+ off tc) n w1 d2))))
+      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem))
+             ((w1 !f64-vec) (exp-gather4 0 tc (exp-ksr-pos-v src off 0 tc w))) (nc (cold-n w1))
+             ((d1 !f64-vec) (exp-f64v-fix src w1 off 0 nc (exp-poly-off-v w1 off 0 (hot-n nc tc) dst))))
+        (exp-f64v-ch src (fx+ off tc) n w1 d1))))
   (def- log-f32v-ch ((src f32-vec) (off i64) (n i64) (w !f64-vec) (dst !f32-vec)) -> f32-vec
     (if (fx>= off n) dst
-      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem)) ((w1 !f64-vec) (log-g4-f32 src off w 0 tc 0))
-             (nc (dec-i9 (f64-vec-ref w1 1576))) ((w2 !f64-vec) (if (fx< nc tc) (log-poly-in-w 0 tc w1) w1))
-             ((d1 !f32-vec) (if (fx< nc tc) (un-p32-4 w2 1056 off 0 tc dst) dst))
-             ((d2 !f32-vec) (if (fx> nc 0) (log-f32v-fix src w2 off 0 nc d1) d1)))
-        (log-f32v-ch src (fx+ off tc) n w2 d2))))
+      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem))
+             ((w1 !f64-vec) (log-g4-f32 src off 0 tc 0 w)) (nc (cold-n w1)) (vn (hot-n nc tc))
+             ((w2 !f64-vec) (log-poly-in-w 0 vn w1))
+             ((d1 !f32-vec) (log-f32v-fix src w2 off 0 nc (un-p32-4 w2 1056 off 0 vn dst))))
+        (log-f32v-ch src (fx+ off tc) n w2 d1))))
   (def- log-f64v-ch ((src f64-vec) (off i64) (n i64) (w !f64-vec) (dst !f64-vec)) -> f64-vec
     (if (fx>= off n) dst
-      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem)) ((w1 !f64-vec) (log-g4-f64 src off w 0 tc 0))
-             (nc (dec-i9 (f64-vec-ref w1 1576))) ((d1 !f64-vec) (if (fx< nc tc) (log-poly-off-v w1 off 0 tc dst) dst))
-             ((d2 !f64-vec) (if (fx> nc 0) (log-f64v-fix src w1 off 0 nc d1) d1)))
-        (log-f64v-ch src (fx+ off tc) n w1 d2))))
-  ;; Unified f32-vec sig/silu/tanh/gelu L1d-chunked 8-wide AVX-512 driver (kind: 0=sig 1=silu 2=tanh 3=gelu; 0 ev alloc!).
-  (def- expfam-f32v-ch ((kind i64) (src f32-vec) (off i64) (n i64) (xb !f64-vec) (out !f64-vec) (w !f64-vec) (dst !f32-vec)) -> f32-vec
+      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem)) ((w1 !f64-vec) (log-g4-f64 src off 0 tc 0 w))
+             (nc (cold-n w1)) (vn (hot-n nc tc))
+             ((d1 !f64-vec) (log-f64v-fix src w1 off 0 nc (log-poly-off-v w1 off 0 vn dst))))
+        (log-f64v-ch src (fx+ off tc) n w1 d1))))
+  ;; Unified f32-vec driver (kind: 0=sig 1=silu 2=tanh 3=gelu); the kernels run in place on the widened lanes xb.
+  (def- expfam-f32v-ch ((kind i64) (src f32-vec) (off i64) (n i64) (xb !f64-vec) (w !f64-vec) (dst !f32-vec)) -> f32-vec
     (if (fx>= off n) dst
-      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem))
-             (lo (if (fx< kind 2) 1065353216 1064304640)) (span (if (fx= kind 3) 10920094 16777216)) (ws (fx>= kind 2))
-             ((x1 !f64-vec) (un-u32-4 src off 0 tc xb))
-             ((w0 !f64-vec) (cond ((fx< kind 2) (exp-ksr-neg-v x1 0 0 tc w)) ((fx= kind 2) (exp-ksr-abs2-v x1 0 0 tc w)) (t (gelu32-ksr-v x1 0 tc w))))
-             ((w1 !f64-vec) (if ws (exp-tab-g4-sgn x1 0 lo span w0 0 tc 0) (exp-tab-g4-nosgn x1 0 lo span w0 0 tc 0)))
-             (nc (dec-i9 (f64-vec-ref w1 1576)))
-             ((o1 !f64-vec)
-              (cond ((fx>= nc tc) out) ((fx= kind 0) (sig32-poly-v x1 w1 0 tc out)) ((fx= kind 1) (silu32-poly-v x1 w1 0 tc out))
-                    ((fx= kind 2) (tanh32-poly-v w1 0 tc out)) (t (gelu32-fin-v x1 w1 0 tc out))))
-             ((d1 !f32-vec) (if (fx< nc tc) (un-p32-4 o1 0 off 0 tc dst) dst))
-             ((d2 !f32-vec) (if (fx> nc 0)
-                              (cond ((fx= kind 0) (sig-f32v-fix src w1 off 0 nc d1)) ((fx= kind 1) (silu-f32v-fix src w1 off 0 nc d1))
-                                    ((fx= kind 2) (tanh-f32v-fix src w1 off 0 nc d1)) (t (gelu-f32v-fix src w1 off 0 nc d1)))
-                              d1)))
-        (expfam-f32v-ch kind src (fx+ off tc) n x1 o1 w1 d2))))
+      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem)) ((x1 !f64-vec) (un-u32-4 src off 0 tc xb))
+             ((w1 !f64-vec) (cond ((fx< kind 2) (exp-gather4 0 tc (exp-ksr-neg32-v x1 0 0 tc w)))
+                                  ((fx= kind 2) (exp-gather4 0 tc (exp-ksr-neg2-v x1 0 0 tc w)))
+                                  (t (gelu-tab4 0 tc (gelu32-ksr-v x1 0 tc w)))))
+             (nc (cold-n w1)) (vn (hot-n nc tc))
+             ((w2 !f64-vec) (if (fx= kind 3) (gelu32-num-v 0 vn (gelu32-den-v 0 vn w1)) w1))
+             ((x2 !f64-vec) (cond ((fx= kind 0) (sig32-poly-v w2 0 vn x1)) ((fx= kind 1) (silu32-poly-v w2 0 vn x1))
+                                  ((fx= kind 2) (tanh32-poly-v w2 0 vn x1)) (t (gelu32-fin-v w2 0 vn x1))))
+             ((d1 !f32-vec) (un-p32-4 x2 0 off 0 vn dst))
+             ((d2 !f32-vec) (cond ((fx= kind 0) (sig-f32v-fix src w2 off 0 nc d1))
+                                  ((fx= kind 1) (silu-f32v-fix src w2 off 0 nc d1))
+                                  ((fx= kind 2) (tanh-f32v-fix src w2 off 0 nc d1))
+                                  (t (gelu-f32v-fix src w2 off 0 nc d1)))))
+        (expfam-f32v-ch kind src (fx+ off tc) n x2 w2 d2))))
   ;; Unified f64-vec sig/silu/tanh L1d-chunked 8-wide AVX-512 double-double driver (kind: 0=sig 1=silu 2=tanh).
   (def- expfam-f64v-ch ((dst !f64-vec) (kind i64) (src f64-vec) (off i64) (n i64) (w !f64-vec) (e1v !f64-vec)) -> f64-vec
     (if (fx>= off n)
       dst
-      (let* ((rem (fx- n off))
-             (tc (if (fx> rem 256) 256 rem))
-             (is-t (fx= kind 2))
-             ((w0 !f64-vec) (if is-t (exp-ksr-abs2-v src off 0 tc w) (exp-ksr-neg-v src off 0 tc w)))
-             ((w1 !f64-vec) (if is-t (exp-tab-g4-sgn src off 1070596096 6520832 w0 0 tc 0) (exp-tab-g4-sig w0 0 tc 0)))
-             (nc (dec-i9 (f64-vec-ref w1 1576)))
-             ((e1 !f64-vec) (if (fx< nc tc) (exp-e1-v w1 0 tc e1v) e1v)))
+      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem)) (th (fx= kind 2))
+             ((w1 !f64-vec) (sig-gather4 0 tc (if th (exp-ksr-abs2-v src off 0 tc w) (exp-ksr-neg-v src off 0 tc w))))
+             (nc (cold-n w1)) (vn (hot-n nc tc)) ((e1 !f64-vec) (if th e1v (exp-e1-v w1 0 vn e1v))))
         (expfam-f64v-ch
-          (cond
-            ((fx> nc 0)
-             (cond ((fx= kind 0) (sig-f64v-fix src w1 off 0 nc (if (fx>= nc tc) dst (sig64-dd-v src w1 e1 off 0 tc dst))))
-                   ((fx= kind 1) (silu-f64v-fix src w1 off 0 nc (if (fx>= nc tc) dst (silu64-dd-v src w1 e1 off 0 tc dst))))
-                   (t (tanh-f64v-fix src w1 off 0 nc (if (fx>= nc tc) dst (tanh-dd-v w1 e1 off 0 tc dst))))))
-            ((fx= kind 0) (sig64-dd-v src w1 e1 off 0 tc dst))
-            ((fx= kind 1) (silu64-dd-v src w1 e1 off 0 tc dst))
-            (t (tanh-dd-v w1 e1 off 0 tc dst)))
-          kind
-          src
-          (fx+ off tc)
-          n
-          w1
-          e1))))
-  ;; L1d-chunked 8-wide AVX-512 sin/cos drivers for f32-vec and f64-vec (0 ULP exact).
-  (def- trig-f32v-sm ((src f32-vec) (sh i64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
-    (if (fx>= i n) dst (trig-f32v-sm src sh (fx+ i 1) n (f32-vec-set dst i (trig-k (f32-vec-ref src i) sh)))))
-  (def- trig-f64v-sm ((src f64-vec) (sh i64) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= i n) dst (trig-f64v-sm src sh (fx+ i 1) n (f64-vec-set dst i (trig-k (f64-vec-ref src i) sh)))))
-  (def- trig-f32v-ch ((src f32-vec) (sh i64) (off i64) (n i64) (xb !f64-vec) (sv !f64-vec) (cv !f64-vec) (w !f64-vec) (dst !f32-vec)) -> f32-vec
+          (cond (th (tanh-f64v-fix src w1 off 0 nc (tanh-low-v src off 0 vn (tanh64-dd-v w1 off 0 vn dst))))
+                ((fx= kind 0) (sig-f64v-fix src w1 off 0 nc (sig64-dd-v src w1 e1 off 0 vn dst)))
+                (t (silu-f64v-fix src w1 off 0 nc (silu64-dd-v src w1 e1 off 0 vn dst))))
+          kind src (fx+ off tc) n w1 e1))))
+  ;; L1d-chunked 8-wide AVX-512 sin (sh 0) / cos (sh 1) drivers for f32-vec and f64-vec (0 ULP exact).
+  (def- trig-f32v-ch ((src f32-vec) (sh i64) (off i64) (n i64) (xb !f64-vec) (sv !f64-vec) (w !f64-vec)
+                       (dst !f32-vec)) -> f32-vec
+    (if (fx>= off n) dst
+      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem)) ((x1 !f64-vec) (un-u32-4 src off 0 tc xb))
+             ((w1 !f64-vec) (trig-cold-w 0 tc 0 (trig-cw-v x1 0 (f64 sh) 0 tc w)))
+             (nc (cold-n w1)) (vn (hot-n nc tc))
+             ((s1 !f64-vec) (trig-sin-v w1 0 vn sv)) ((x2 !f64-vec) (trig-cos-v w1 s1 0 0 vn x1))
+             ((d1 !f32-vec) (trig-f32v-fix src sh w1 off 0 nc (un-p32-4 x2 0 off 0 vn dst))))
+        (trig-f32v-ch src sh (fx+ off tc) n x2 s1 w1 d1))))
+  (def- trig-f64v-ch ((src f64-vec) (sh i64) (off i64) (n i64) (sv !f64-vec) (w !f64-vec) (dst !f64-vec)) -> f64-vec
     (if (fx>= off n) dst
       (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem))
-             ((x1 !f64-vec) (un-u32-4 src off 0 tc xb)) ((w1 !f64-vec) (trig-cw-v x1 0 0 tc w))
-             ((s1 !f64-vec) (trig-sin-v w1 0 tc sv)) ((c1 !f64-vec) (trig-cos-v w1 0 tc cv))
-             ((d1 !f32-vec) (trig-sel-f32 x1 0 w1 s1 c1 sh off 0 tc dst)))
-        (trig-f32v-ch src sh (fx+ off tc) n x1 s1 c1 w1 d1))))
-  (def- trig-f64v-ch ((src f64-vec) (sh i64) (off i64) (n i64) (sv !f64-vec) (cv !f64-vec) (w !f64-vec) (dst !f64-vec)) -> f64-vec
-    (if (fx>= off n) dst
-      (let* ((rem (fx- n off)) (tc (if (fx> rem 256) 256 rem))
-             ((w1 !f64-vec) (trig-cw-v src off 0 tc w)) ((s1 !f64-vec) (trig-sin-v w1 0 tc sv)) ((c1 !f64-vec) (trig-cos-v w1 0 tc cv))
-             ((d1 !f64-vec) (trig-sel-f64 src off w1 s1 c1 sh off 0 tc dst)))
-        (trig-f64v-ch src sh (fx+ off tc) n s1 c1 w1 d1))))
+             ((w1 !f64-vec) (trig-cold-w 0 tc 0 (trig-cw-v src off (f64 sh) 0 tc w)))
+             (nc (cold-n w1)) (vn (hot-n nc tc)) ((s1 !f64-vec) (trig-sin-v w1 0 vn sv))
+             ((d1 !f64-vec) (trig-f64v-fix src sh w1 off 0 nc (trig-cos-v w1 s1 off 0 vn dst))))
+        (trig-f64v-ch src sh (fx+ off tc) n s1 w1 d1))))
   ;; Computes exact SiLU over flat f32-vec src[0..n) returning a flat f32-vec (8-wide AVX-512, 0 ULP).
   (def silu-f32v-into ((src f32-vec) (n i64) (dst !f32-vec)) -> f32-vec
-    (if (fx>= n 16) (expfam-f32v-ch 1 src 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0) dst) (silu-f32v-sm src 0 n dst)))
+    (if (fx>= n (vec-min-n 7 t)) (expfam-f32v-ch 1 src 0 n (f64-vec-make 256 0.0) (f64-vec-make 1056 0.0) dst)
+      (silu-f32v-sm src 0 n dst)))
   ;; Computes exact SiLU over flat f64-vec src[0..n) returning a flat f64-vec (8-wide AVX-512, 0 ULP).
   (def silu-f64v-into ((src f64-vec) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= n 16) (expfam-f64v-ch dst 1 src 0 n (f64-vec-make 1584 0.0) (f64-vec-make 256 0.0)) (silu-f64v-sm src 0 n dst)))
-  ;; 5-param call-free PWF-clean branchless 5-bucket L1d classifier (0=eneg 1=epos 2=s12 3=one 4=cold, 0 spills, 0 ULP).
-  (def- gelu-classify ((src f64-vec) (off i64) (j i64) (tc i64) (bi !i32-vec)) -> !i32-vec
-    (if (fx>= j tc) bi
+    (if (fx>= n (vec-min-n 7 nil)) (expfam-f64v-ch dst 1 src 0 n (f64-vec-make 1056 0.0) (f64-vec-make 256 0.0))
+      (silu-f64v-sm src 0 n dst)))
+  ;; Call-free branchless bucket sort of the lanes by GELU kernel: 0 = tail (x < -1/sqrt(2) or v >= 1.25), 1 =
+  ;; erf-small, 2 = erf-one-expr, 3 = outside 2^-256 <= |x| < 5.65685 (scalar). Lane j goes to bi[256 b + count b]; the
+  ;; four counts pack into cs, 16 bits each, so no lane waits on a stored counter. They end up in bi[1024..1028).
+  (def- gelu-classify ((src f64-vec) (off i64) (j i64) (tc i64) (cs i64) (bi !i32-vec)) -> !i32-vec
+    (if (fx>= j tc)
+      (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set bi 1024 (fxand cs 511)) 1025 (fxand (fxshr cs 16) 511))
+                     1026 (fxand (fxshr cs 32) 511)) 1027 (fxand (fxshr cs 48) 511))
       (let* ((x (f64-vec-ref src (fx+ off j))) (h (u64-and (u64-shr (f64->bits x) 32) 2147483647))
-             (bk (if (u64< (u64- h 804257792) 270966942)
-                   (let* ((v (f64* x 0.7071067811865476)) (m0 (f64<-bit x -0.7071067811865476))
-                          (m1 (f64<-bit v 0.84375)) (m3 (f64<-bit v 1.25))
-                          (bhi (fx+ 1 (fxshl m3 1))))
-                     (fxand (fxor (fxand 2 (fx- 0 m1)) (fxand bhi (fx- m1 1))) (fx- m0 1))) 4))
-             (ci (fx+ 1280 bk)) (c (i32-vec-ref bi ci)) (pos (fx+ (fxshl bk 8) c)))
-        (gelu-classify src off (fx+ j 1) tc (i32-vec-set (i32-vec-set bi pos j) ci (fx+ c 1))))))
+             ;; 0, 1, 2 or 3 of the ordered tests v < 1.25, v < 0.84375, x < -1/sqrt(2) hold: buckets 0, 2, 1, 0.
+             (b (if (u64< (u64- h 804257792) 270966942)
+                  (let* ((v (f64* x 0.7071067811865476))
+                         (m (fx+ (fx+ (f64<-bit v 1.25) (f64<-bit v 0.84375)) (f64<-bit x -0.7071067811865476))))
+                    (fxand (fxshr 24 (fxshl m 1)) 3)) 3)) (sh (fxshl b 4)))
+        (gelu-classify src off (fx+ j 1) tc (fx+ cs (fxshl 1 sh))
+          (i32-vec-set bi (fx+ (fxshl b 8) (fxand (fxshr cs sh) 511)) j)))))
   ;; 4x-unrolled PWF-clean L1d gather packing src[off + bi[boff+k]] into contiguous bx[0..cnt).
   (def- gelu-gather4 ((src f64-vec) (bi &i32-vec) (boff i64) (off i64) (k i64) (cnt i64) (bx !f64-vec)) -> !f64-vec
     (cond ((fx<= (fx+ k 4) cnt)
@@ -1438,41 +1530,81 @@
                  (fx+ k 1) (f64-vec-ref src (fx+ off (i32-vec-ref bi (fx+ p 1))))) (fx+ k 2) (f64-vec-ref src (fx+ off (i32-vec-ref bi (fx+ p 2)))))
                  (fx+ k 3) (f64-vec-ref src (fx+ off (i32-vec-ref bi (fx+ p 3))))))))
           ((fx< k cnt) (gelu-gather4 src bi boff off (fx+ k 1) cnt (f64-vec-set bx k (f64-vec-ref src (fx+ off (i32-vec-ref bi (fx+ boff k))))))) (t bx)))
-  ;; Fused 8-wide AVX-512 ks+r prep for Bucket 0 (x < -1/sqrt(2)) with exact Dekker mul-err & sqr-err -> w[0,264] (0 ULP).
-  (def- gelu-eneg-ksr-v ((bx &f64-vec) (j i64) (cnt i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= j cnt) w
-      (let* ((nx (f64* -1.0 (f64-vec-ref bx j))) (th (f64* nx 0.7071067811865476)) (tl (f64+ (dekker-invsq2-err nx th) (f64* nx -4.833646656726457e-17)))
-             (s (f64* th th)) (se (f64+ (dekker-sqr-err th s) (f64* (f64* 2.0 th) tl))) (ns (f64- 0.0 s))
-             (ks (f64+ (f64* 184.6649652337873 ns) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0)))
-        (gelu-eneg-ksr-v bx (fx+ j 1) cnt (f64-vec-set (f64-vec-set w j ks) (fx+ 264 j)
-          (f64+ (f64- (f64- ns (f64* 0.005415212348111709 kd)) (f64* 1.2864023111638346e-14 kd)) (f64- 0.0 se)))))))
-  ;; Fused 8-wide AVX-512 ks+r prep for Bucket 1 (v >= 1.25) with exact Dekker sqr-err -> w[0,264] (0 ULP).
-  (def- gelu-epos-ksr-v ((bx &f64-vec) (j i64) (cnt i64) (w !f64-vec)) -> !f64-vec
-    (if (fx>= j cnt) w
-      (let* ((th (f64* (f64-vec-ref bx j) 0.7071067811865476)) (s (f64* th th)) (se (dekker-sqr-err th s)) (ns (f64- 0.0 s))
-             (ks (f64+ (f64* 184.6649652337873 ns) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0)))
-        (gelu-epos-ksr-v bx (fx+ j 1) cnt (f64-vec-set (f64-vec-set w j ks) (fx+ 264 j)
-          (f64+ (f64- (f64- ns (f64* 0.005415212348111709 kd)) (f64* 1.2864023111638346e-14 kd)) (f64- 0.0 se)))))))
-  ;; Generates 8-wide AVX-512 erfcx-mid * ev finish kernels for Bucket 0 (neg) and Bucket 1 (pos) -> out[0..cnt) (0 extra LICM reg pressure).
-  (defmacro def-gelu-efin-v (nm neg-p)
-    `(def- ,nm ((bx &f64-vec) (ev &f64-vec) (j i64) (cnt i64) (out !f64-vec)) -> !f64-vec
-       (if (fx>= j cnt) out
-         (let* ((x (f64-vec-ref bx j)) (th (f64* ,(if neg-p '(f64* -1.0 x) 'x) 0.7071067811865476)) (p (f64* (erfcx-mid-expr th) (f64-vec-ref ev j))))
-           (,nm bx ev (fx+ j 1) cnt (f64-vec-set out j (f64* (f64* 0.5 x) ,(if neg-p 'p '(f64+ 1.0 (f64- 1.0 p))))))))))
-  (def-gelu-efin-v gelu-eneg-fin-v t)
-  (def-gelu-efin-v gelu-epos-fin-v nil)
-  ;; Fused 8-wide AVX-512 Bucket 2 (erf-small, z < 0.7119140625, shared den(z) + masked s1/s2 blend) -> out[0..cnt) (0 ULP).
-  (def- gelu-s12-v ((bx &f64-vec) (j i64) (cnt i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j cnt) out
+  ;; The argument t = |x| / sqrt(2) into w[1056+j] and the tail se of t^2 = s + se into w[264+j]. The rounding error tl
+  ;; of tx = x / sqrt(2) enters se for x < 0 only (tn > 0), matching gelu-neg and erf-up.
+  (def- gelu64-sq-v ((bx &f64-vec) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) w
+      (let* ((x (f64-vec-ref bx j)) (tx (f64* x 0.7071067811865476)) (nt (f64- 0.0 tx)) (tn (fmax nt 0.0))
+             (s (f64* tx tx)) (tl (gelu64-tl x tx)))
+        (gelu64-sq-v bx (fx+ j 1) tc
+          (f64-vec-set (f64-vec-set w (fx+ 1056 j) (fmax tx nt)) (fx+ 264 j)
+            (f64- (dekker-sqr-err tx s) (f64* (f64+ tn tn) tl)))))))
+  ;; ks + r prep of e^(-t^2) from t and se: w[j] = ks and w[264+j] = r. Negated constants save the negation of t^2.
+  (def- gelu64-ksr-v ((j i64) (tc i64) (w !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) w
+      (let* ((t1 (f64-vec-ref w (fx+ 1056 j))) (se (f64-vec-ref w (fx+ 264 j))) (s (f64* t1 t1))
+             (ks (f64+ (f64* -184.6649652337873 s) 6755399441055744.0)) (kd (f64- ks 6755399441055744.0)))
+        (gelu64-ksr-v (fx+ j 1) tc
+          (f64-vec-set (f64-vec-set w j ks) (fx+ 264 j)
+            (f64- (f64- (f64- (f64* -0.005415212348111709 kd) s) (f64* 1.2864023111638346e-14 kd)) se))))))
+  ;; Numerator and denominator of erfcx-mid-expr.
+  (defmacro erfcx-num (v)
+    `(est8 ,v 0.999999999993401 1.6708737004411147 1.3973553824311757 0.7212968600630232 0.24477847494859467
+       0.05433339975471231 0.0073219914945896174 0.0004668487473350498 1.6466568823391594e-11))
+  (defmacro erfcx-den (v)
+    `(est8 ,v 1.0 2.7992528674247326 3.5559740023593562 2.686783749208641 1.3262610436873459 0.44034093879632297
+       0.09671775149551298 0.012977855698080397 0.0008274693414753849))
+  (def-poly-v erfcx-den-v 0 (erfcx-den u))
+  (def-poly-v erfcx-num-v 1056 (f64/ (erfcx-num u) (f64-vec-ref w j)))
+  ;; Tail GELU 0.5 x erfc(t) (x < 0) or 0.5 x (2 - erfc(t)) with erfc(t) = (num / den) e^(-t^2) from the exp lanes and
+  ;; the quotient in w[1056+j].
+  (def- gelu64-tail-v ((bx &f64-vec) (w &f64-vec) (j i64) (tc i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) out
+      (let* ((x (f64-vec-ref bx j)) (q (f64-vec-ref w (fx+ 1056 j)))
+             (p (f64* q (with-exp-lane w j e0 tmp (f64+ (f64* tmp e0) e0)))))
+        (gelu64-tail-v bx w (fx+ j 1) tc
+          (f64-vec-set out j (f64* (f64* 0.5 x) (erfc-side x p (f64+ 1.0 (f64- 1.0 p)))))))))
+  ;; Arguments of the erf kernels into w[1056+j] at v = x / sqrt(2): z = v^2 (erf-small) or s = v - 1 (erf-one-expr).
+  (def- gelu64-z-v ((bx &f64-vec) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) w
+      (let ((v (f64* (f64-vec-ref bx j) 0.7071067811865476)))
+        (gelu64-z-v bx (fx+ j 1) tc (f64-vec-set w (fx+ 1056 j) (f64* v v))))))
+  (def- gelu64-s-v ((bx &f64-vec) (j i64) (tc i64) (w !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) w
+      (gelu64-s-v bx (fx+ j 1) tc
+        (f64-vec-set w (fx+ 1056 j) (f64- (f64* (f64-vec-ref bx j) 0.7071067811865476) 1.0)))))
+  ;; Generates one horner-f64 pass at t = w[1056+j] into the numerator w[264+j]. One dependency chain per loop lets
+  ;; iterations overlap. With a cut the pass keeps the old value of the lanes with t >= cut; with div the polynomial is
+  ;; the denominator, which divides the numerator in place.
+  (defmacro def-horner-v (nm mode &rest cs)
+    `(def- ,nm ((j i64) (tc i64) (w !f64-vec)) -> !f64-vec
+       (if (fx>= j tc) w
+         (let* ((t1 (f64-vec-ref w (fx+ 1056 j))) (y (horner-f64 p t1 ,@cs)))
+           (,nm (fx+ j 1) tc (f64-vec-set w (fx+ 264 j)
+                               ,(cond ((null mode) 'y) ((eq mode 'div) '(f64/ (f64-vec-ref w (fx+ 264 j)) y))
+                                      (t `(if (f64< t1 ,mode) y (f64-vec-ref w (fx+ 264 j)))))))))))
+  ;; Quotients for erf-small (the numerator from z = 0.25 up, then below) and erf-one-expr.
+  (def-horner-v erf-n2-v nil -1.9813558815159258e-05 -0.00047508220291825906 -0.008682872465224733
+    -0.047474898940544796 -0.31735238945658584 0.1283791670955126)
+  (def-horner-v erf-n1-v 0.25 -2.234485172685911e-05 -0.0005608399221730922 -0.010024325368095912
+    -0.059358653258465364 -0.37612638903183754)
+  (def-horner-v erf-d12-v div 1.9717318385596016e-05 0.0006680033933467602 0.010449147889183249
+    0.09256762282216084 0.45781571032879936 1.0)
+  (def-horner-v erf-n3-v nil -0.0021380647973227836 0.03551049636988368 -0.11059662674552585
+    0.31851622444788114 -0.37093138088072714 0.41510749742059483 -2.433131969945817e-17)
+  (def-horner-v erf-d3-v div 0.011984493112863797 0.013637070815394284 0.12617116076820467
+    0.07182860713627413 0.5403977923185325 0.10642090738994439 1.0)
+  ;; GELU 0.5 x (1 + erf(v)) from the quotient in w[264]: erf-small (split at z = 0.25) and erf-one-expr.
+  (def- gelu64-small-v ((bx &f64-vec) (w &f64-vec) (j i64) (tc i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) out
       (let* ((x (f64-vec-ref bx j)) (v (f64* x 0.7071067811865476)) (z (f64* v v))
-             (den (horner-f64 q z 1.9717318385596016e-05 0.0006680033933467602 0.010449147889183249 0.09256762282216084 0.45781571032879936 1.0))
-             (n1 (horner-f64 p z -2.234485172685911e-05 -0.0005608399221730922 -0.010024325368095912 -0.059358653258465364 -0.37612638903183754))
-             (n2 (horner-f64 p z -1.9813558815159258e-05 -0.00047508220291825906 -0.008682872465224733 -0.047474898940544796 -0.31735238945658584 0.1283791670955126))
-             (er (if (f64< z 0.25) (f64+ v (f64+ (f64* v 0.1283791670955126) (f64* (f64* v z) (f64/ n1 den)))) (f64+ v (f64* v (f64/ n2 den))))))
-        (gelu-s12-v bx (fx+ j 1) cnt (f64-vec-set out j (f64* (f64* 0.5 x) (f64+ 1.0 er)))))))
-  ;; 8-wide AVX-512 Bucket 3 (erf-one, 0.84375 <= v < 1.25) -> out[0..cnt) (0 ULP).
-  (def- gelu-o-v ((bx &f64-vec) (j i64) (cnt i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j cnt) out (let ((x (f64-vec-ref bx j))) (gelu-o-v bx (fx+ j 1) cnt (f64-vec-set out j (f64* (f64* 0.5 x) (f64+ 1.0 (erf-one-expr (f64* x 0.7071067811865476)))))))))
+             (q (f64-vec-ref w (fx+ 264 j)))
+             (er (f64+ v (if (f64< z 0.25) (f64+ (f64* v 0.1283791670955126) (f64* (f64* v z) q)) (f64* v q)))))
+        (gelu64-small-v bx w (fx+ j 1) tc (f64-vec-set out j (f64* (f64* 0.5 x) (f64+ 1.0 er)))))))
+  (def- gelu64-one-v ((bx &f64-vec) (w &f64-vec) (j i64) (tc i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) out
+      (let ((er (f64+ 0.8427007929497149 (f64-vec-ref w (fx+ 264 j)))))
+        (gelu64-one-v bx w (fx+ j 1) tc (f64-vec-set out j (f64* (f64* 0.5 (f64-vec-ref bx j)) (f64+ 1.0 er)))))))
   ;; 4x-unrolled L1d scatter writing out[0..cnt) into dst[off + bi[boff+k]] (0 branches).
   (def- gelu-scatter4 ((out &f64-vec) (bi &i32-vec) (boff i64) (off i64) (k i64) (cnt i64) (dst !f64-vec)) -> !f64-vec
     (cond ((fx<= (fx+ k 4) cnt)
@@ -1482,57 +1614,76 @@
                  (fx+ off (i32-vec-ref bi (fx+ p 1))) (f64-vec-ref out (fx+ k 1))) (fx+ off (i32-vec-ref bi (fx+ p 2))) (f64-vec-ref out (fx+ k 2)))
                  (fx+ off (i32-vec-ref bi (fx+ p 3))) (f64-vec-ref out (fx+ k 3))))))
           ((fx< k cnt) (gelu-scatter4 out bi boff off (fx+ k 1) cnt (f64-vec-set dst (fx+ off (i32-vec-ref bi (fx+ boff k))) (f64-vec-ref out k)))) (t dst)))
-  ;; Fixes up rare Bucket 4 (cold/special) lanes bi[1024..1024+c4) via exact gelu-exact-k.
+  ;; Recomputes the bucket 3 lanes bi[768..768+cnt) with the exact scalar gelu-exact-k.
   (def- gelu-fix-cold ((src f64-vec) (bi &i32-vec) (off i64) (k i64) (cnt i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= k cnt) dst (let ((p (fx+ off (i32-vec-ref bi (fx+ 1024 k))))) (gelu-fix-cold src bi off (fx+ k 1) cnt (f64-vec-set dst p (gelu-exact-k (f64-vec-ref src p)))))))
-  ;; L1d-chunked 8-wide AVX-512 branchless 5-bucket GELU driver reusing w(1056) across all chunks & buckets (0 ULP).
+    (if (fx>= k cnt) dst
+      (let ((p (fx+ off (i32-vec-ref bi (fx+ 768 k)))))
+        (gelu-fix-cold src bi off (fx+ k 1) cnt (f64-vec-set dst p (gelu-exact-k (f64-vec-ref src p)))))))
+  ;; L1d-chunked f64 GELU driver: sorts a chunk into buckets (bk < 0), then gathers, evaluates and scatters buckets 0..2
+  ;; and ends with the scalar lanes. A bucket runs up to a multiple of 8 lanes; the extra lanes hold stale values and
+  ;; are dropped.
   (def- gelu-f64v-chunks ((dst !f64-vec) (src f64-vec) (off i64) (n i64) (bk i64) (tc i64) (bx !f64-vec) (bi !i32-vec)
-                          (w !f64-vec) (ev !f64-vec) (out !f64-vec)) -> f64-vec
+                          (w !f64-vec) (out !f64-vec)) -> f64-vec
     (cond
       ((fx< bk 0)
        (if (fx>= off n) dst
-         (let* ((rem (fx- n off)) (ntc (if (fx> rem 256) 256 rem))
-                ((bi1 !i32-vec) (gelu-classify src off 0 ntc (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set bi 1280 0) 1281 0) 1282 0) 1283 0) 1284 0))))
-           (gelu-f64v-chunks dst src off n 0 ntc bx bi1 w ev out))))
-      ((fx= bk 4)
-       (let ((c4 (i32-vec-ref bi 1284)))
-         (gelu-f64v-chunks (if (fx> c4 0) (gelu-fix-cold src bi off 0 c4 dst) dst) src (fx+ off tc) n -1 0 bx bi w ev out)))
+         (let* ((rem (fx- n off)) (ntc (if (fx> rem 256) 256 rem)))
+           (gelu-f64v-chunks dst src off n 0 ntc bx (gelu-classify src off 0 ntc 0 bi) w out))))
+      ((fx= bk 3)
+       (let ((c (i32-vec-ref bi 1027)))
+         (gelu-f64v-chunks (gelu-fix-cold src bi off 0 c dst) src (fx+ off tc) n -1 0 bx bi w out)))
       (t
-       (let ((c (i32-vec-ref bi (fx+ 1280 bk))) (boff (fxshl bk 8)))
+       (let* ((c (i32-vec-ref bi (fx+ 1024 bk))) (boff (fxshl bk 8)) (c8 (fxand (fx+ c 7) -8)))
          (if (fx<= c 0)
-           (gelu-f64v-chunks dst src off n (fx+ bk 1) tc bx bi w ev out)
+           (gelu-f64v-chunks dst src off n (fx+ bk 1) tc bx bi w out)
            (let* (((bx1 !f64-vec) (gelu-gather4 src bi boff off 0 c bx))
-                  ((w1 !f64-vec) (cond ((fx= bk 0) (exp-tab-gather4 (gelu-eneg-ksr-v bx1 0 c w) 0 c))
-                                       ((fx= bk 1) (exp-tab-gather4 (gelu-epos-ksr-v bx1 0 c w) 0 c)) (t w)))
-                  ((ev1 !f64-vec) (if (fx< bk 2) (exp-poly-off-v w1 0 0 c ev) ev))
-                  ((o1 !f64-vec) (cond ((fx= bk 0) (gelu-eneg-fin-v bx1 ev1 0 c out)) ((fx= bk 1) (gelu-epos-fin-v bx1 ev1 0 c out))
-                                       ((fx= bk 2) (gelu-s12-v bx1 0 c out)) (t (gelu-o-v bx1 0 c out)))))
-             (gelu-f64v-chunks (gelu-scatter4 o1 bi boff off 0 c dst) src off n (fx+ bk 1) tc bx1 bi w1 ev1 o1)))))))
-  ;; Scalar fallback for tiny n < 16 f64 GELU vectors (0 scratch allocs, 0 ULP).
-  (def- gelu-f64v-small ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
-    (if (fx>= i n) dst (gelu-f64v-small src (fx+ i 1) n (f64-vec-set dst i (gelu-exact-k (f64-vec-ref src i))))))
+                  ((w1 !f64-vec) (cond ((fx= bk 0) (erfcx-num-v 0 c8 (erfcx-den-v 0 c8
+                                         (gelu-tab4 0 c8 (gelu64-ksr-v 0 c8 (gelu64-sq-v bx1 0 c8 w))))))
+                                       ((fx= bk 1) (erf-d12-v 0 c8
+                                                     (erf-n1-v 0 c8 (erf-n2-v 0 c8 (gelu64-z-v bx1 0 c8 w)))))
+                                       (t (erf-d3-v 0 c8 (erf-n3-v 0 c8 (gelu64-s-v bx1 0 c8 w))))))
+                  ((o1 !f64-vec) (cond ((fx= bk 0) (gelu64-tail-v bx1 w1 0 c8 out))
+                                       ((fx= bk 1) (gelu64-small-v bx1 w1 0 c8 out))
+                                       (t (gelu64-one-v bx1 w1 0 c8 out)))))
+             (gelu-f64v-chunks (gelu-scatter4 o1 bi boff off 0 c dst) src off n (fx+ bk 1) tc bx1 bi w1 o1)))))))
+  ;; Smallest n where the chunked kernel of unary op-id (7 = silu) repays its zeroed scratch, per element type: measured
+  ;; crossovers on x86-64.
+  (defmacro vec-min-n (op-id f32-p)
+    `(cond ,@(if f32-p `(((fx< ,op-id 2) 96) ((or (fx= ,op-id 2) (fx= ,op-id 7)) 48))
+               `(((fx= ,op-id 0) 64) ((fx= ,op-id 1) 40) ((fx= ,op-id 4) 80) ((or (fx= ,op-id 2) (fx= ,op-id 7)) 16)))
+           (t ,(if f32-p 32 24))))
   ;; Evaluates flat f32-vec transcendental op (0=exp 1=log 2=tanh 3=sigmoid 4=gelu 5=sin 6=cos) into dst (8-wide AVX-512, 0 ULP).
   (def unary-f32v-into ((op-id i64) (src f32-vec) (n i64) (dst !f32-vec)) -> f32-vec
-    (cond ((fx< n 16) (cond ((fx= op-id 0) (exp-f32v-sm src 0 n dst)) ((fx= op-id 1) (log-f32v-sm src 0 n dst)) ((fx= op-id 2) (tanh-f32v-sm src 0 n dst))
-                            ((fx= op-id 3) (sig-f32v-sm src 0 n dst)) ((fx= op-id 4) (gelu-f32v-sm src 0 n dst)) ((fx= op-id 5) (trig-f32v-sm src 0 0 n dst)) (t (trig-f32v-sm src 1 0 n dst))))
-          ((fx= op-id 0) (exp-f32v-ch src 0 n (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0) dst))
-          ((fx= op-id 1) (log-f32v-ch src 0 n (f64-vec-make 1584 0.0) dst))
-          ((fx= op-id 2) (expfam-f32v-ch 2 src 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0) dst))
-          ((fx= op-id 3) (expfam-f32v-ch 0 src 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0) dst))
-          ((fx= op-id 4) (expfam-f32v-ch 3 src 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1584 0.0) dst))
-          ((fx= op-id 5) (trig-f32v-ch src 0 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1056 0.0) dst))
-          (t (trig-f32v-ch src 1 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1056 0.0) dst))))
+    (cond ((fx< n (vec-min-n op-id t))
+           (cond ((fx= op-id 0) (exp-f32v-sm src 0 n dst))
+                 ((fx= op-id 1) (log-f32v-sm src 0 n dst)) ((fx= op-id 2) (tanh-f32v-sm src 0 n dst))
+                 ((fx= op-id 3) (sig-f32v-sm src 0 n dst)) ((fx= op-id 4) (gelu-f32v-sm src 0 n dst))
+                 ((fx= op-id 5) (trig-f32v-sm src 0 0 n dst)) (t (trig-f32v-sm src 1 0 n dst))))
+          ((fx= op-id 0) (exp-f32v-ch src 0 n (f64-vec-make 256 0.0) (f64-vec-make 1312 0.0) dst))
+          ((fx= op-id 1) (log-f32v-ch src 0 n (f64-vec-make 1576 0.0) dst))
+          ((fx= op-id 2) (expfam-f32v-ch 2 src 0 n (f64-vec-make 256 0.0) (f64-vec-make 1056 0.0) dst))
+          ((fx= op-id 3) (expfam-f32v-ch 0 src 0 n (f64-vec-make 256 0.0) (f64-vec-make 1056 0.0) dst))
+          ((fx= op-id 4) (expfam-f32v-ch 3 src 0 n (f64-vec-make 256 0.0) (f64-vec-make 1576 0.0) dst))
+          ((fx= op-id 5)
+           (trig-f32v-ch src 0 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1312 0.0) dst))
+          (t (trig-f32v-ch src 1 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1312 0.0) dst))))
   ;; Evaluates flat f64-vec transcendental op (0=exp 1=log 2=tanh 3=sigmoid 4=gelu 5=sin 6=cos) into dst (8-wide AVX-512, 0 ULP).
   (def unary-f64v-into ((op-id i64) (src f64-vec) (n i64) (dst !f64-vec)) -> f64-vec
-    (cond ((fx< n 16) (cond ((fx= op-id 0) (exp-f64v-sm src 0 n dst)) ((fx= op-id 1) (log-f64v-sm src 0 n dst)) ((fx= op-id 2) (tanh-f64v-sm src 0 n dst))
-                            ((fx= op-id 3) (sig-f64v-sm src 0 n dst)) ((fx= op-id 4) (gelu-f64v-small src 0 n dst)) ((fx= op-id 5) (trig-f64v-sm src 0 0 n dst)) (t (trig-f64v-sm src 1 0 n dst))))
-          ((fx= op-id 0) (exp-f64v-ch src 0 n (f64-vec-make 1584 0.0) dst))
-          ((fx= op-id 1) (log-f64v-ch src 0 n (f64-vec-make 1584 0.0) dst))
-          ((fx= op-id 2) (expfam-f64v-ch dst 2 src 0 n (f64-vec-make 1584 0.0) (f64-vec-make 256 0.0)))
-          ((fx= op-id 3) (expfam-f64v-ch dst 0 src 0 n (f64-vec-make 1584 0.0) (f64-vec-make 256 0.0)))
-          ((fx= op-id 4) (gelu-f64v-chunks dst src 0 n -1 0 (f64-vec-make 256 0.0) (i32-vec-make 1285 0) (f64-vec-make 1056 0.0) (f64-vec-make 256 0.0) (f64-vec-make 256 0.0)))
-          ((fx= op-id 5) (trig-f64v-ch src 0 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1056 0.0) dst))
-          (t (trig-f64v-ch src 1 0 n (f64-vec-make 256 0.0) (f64-vec-make 256 0.0) (f64-vec-make 1056 0.0) dst))))
+    (cond ((fx< n (vec-min-n op-id nil))
+           (cond ((fx= op-id 0) (exp-f64v-sm src 0 n dst))
+                 ((fx= op-id 1) (if (fx< n 16) (log-f64v-sm src 0 n dst) (log-f64v-mid src 0 n dst)))
+                 ((fx= op-id 2) (tanh-f64v-sm src 0 n dst))
+                 ((fx= op-id 3) (if (fx< n 16) (sig-f64v-sm src 0 n dst) (sig-f64v-mid src 0 n dst)))
+                 ((fx= op-id 4) (if (fx< n 16) (gelu-f64v-sm src 0 n dst) (gelu-f64v-mid src 0 n dst)))
+                 ((fx= op-id 5) (trig-f64v-sm src 0 0 n dst)) (t (trig-f64v-sm src 1 0 n dst))))
+          ((fx= op-id 0) (exp-f64v-ch src 0 n (f64-vec-make 1056 0.0) dst))
+          ((fx= op-id 1) (log-f64v-ch src 0 n (f64-vec-make 1312 0.0) dst))
+          ((fx= op-id 2) (expfam-f64v-ch dst 2 src 0 n (f64-vec-make 1056 0.0) (f64-vec-make 0 0.0)))
+          ((fx= op-id 3) (expfam-f64v-ch dst 0 src 0 n (f64-vec-make 1056 0.0) (f64-vec-make 256 0.0)))
+          ((fx= op-id 4) (gelu-f64v-chunks dst src 0 n -1 0 (f64-vec-make 256 0.0) (i32-vec-make 1028 0)
+                           (f64-vec-make 1576 0.0) (f64-vec-make 256 0.0)))
+          ((fx= op-id 5) (trig-f64v-ch src 0 0 n (f64-vec-make 256 0.0) (f64-vec-make 1312 0.0) dst))
+          (t (trig-f64v-ch src 1 0 n (f64-vec-make 256 0.0) (f64-vec-make 1312 0.0) dst))))
   ;; Computes SiLU (Swish-1) activation x * sigmoid(x) to <= 1.5 ULP, handling +/-inf without NaN.
   (def silu ((x f64)) -> f64 (let ((y (silu-k x))) y))
   ;; x sigmoid(v) for -21.6 < x < 21 with v = 2 sqrt(2/pi) (x + 0.044715 x^3) in double-double using u64 mul-err.
