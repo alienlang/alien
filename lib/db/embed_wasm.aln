@@ -123,16 +123,24 @@
         (hnsw-query-loop idx qs (fx+ i 1) nq k
                          (if (null hits) acc (fx+ acc (car (car hits))))))))
 
+  ;; Validate the shared bounds of both HNSW exports before any allocation.
+  (def- hnsw-args-p ((n-vecs i64) (dim i64) (n-queries i64) (k i64)) -> bool
+    (and (fx> n-vecs 0) (fx<= n-vecs 10000) (fx> dim 0) (fx<= dim 256)
+         (fx> n-queries 0) (fx<= n-queries 10000) (fx> k 0) (fx<= k 10000)))
+
+  ;; Generate the corpus and then the queries from one LCG stream, preserving the exact fixture values.
+  (def- gen-corpus-queries ((n-vecs i64) (dim i64) (n-queries i64)) -> (pair (vec f32-vec) (vec f32-vec))
+    (let ((cp (gen-vec-corpus-loop (vec-make n-vecs (f32-vec-make 1 0.0)) 0 n-vecs dim 42)))
+      (cons (car cp) (car (gen-vec-corpus-loop (vec-make n-queries (f32-vec-make 1 0.0)) 0 n-queries dim (cdr cp))))))
+
   ;; Build HNSW index (M=16, ef_con=100) over n_vecs x dim vectors and run n_queries searches.
   (def alndb-wasm-hnsw-query ((n-vecs i64) (dim i64) (n-queries i64) (k i64)) -> i64
-    (if (or (fx<= n-vecs 0) (fx> n-vecs 10000) (fx<= dim 0) (fx> dim 256)
-            (fx<= n-queries 0) (fx> n-queries 10000) (fx<= k 0) (fx> k 10000))
+    (if (not (hnsw-args-p n-vecs dim n-queries k))
       -1
       (with-arena
-        (let* ((cp (gen-vec-corpus-loop (vec-make n-vecs (f32-vec-make 1 0.0)) 0 n-vecs dim 42))
-               (qp (gen-vec-corpus-loop (vec-make n-queries (f32-vec-make 1 0.0)) 0 n-queries dim (cdr cp)))
-               (idx (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 (car cp))))
-          (hnsw-query-loop idx (car qp) 0 n-queries k 0)))))
+        (let* ((cq (gen-corpus-queries n-vecs dim n-queries))
+               (idx (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 (car cq))))
+          (hnsw-query-loop idx (cdr cq) 0 n-queries k 0)))))
 
   (export-c "alndb_wasm_hnsw_query" alndb-wasm-hnsw-query ((n_vecs i64) (dim i64) (n_queries i64) (k i64)) -> i64)
 
@@ -159,17 +167,14 @@
 
   ;; Compute exact brute-force Recall@k in basis points (0..10000) for HNSW over n_vecs x dim.
   (def alndb-wasm-hnsw-recall-bps ((n-vecs i64) (dim i64) (n-queries i64) (k i64)) -> i64
-    (if (or (fx<= n-vecs 0) (fx> n-vecs 10000) (fx<= dim 0) (fx> dim 256)
-            (fx<= n-queries 0) (fx> n-queries 10000) (fx<= k 0) (fx> k 10000))
+    (if (not (hnsw-args-p n-vecs dim n-queries k))
       -1
       (with-arena
-        (let* ((eff-k (if (fx> k n-vecs) n-vecs k))
-               (cp (gen-vec-corpus-loop (vec-make n-vecs (f32-vec-make 1 0.0)) 0 n-vecs dim 42))
-               (qp (gen-vec-corpus-loop (vec-make n-queries (f32-vec-make 1 0.0)) 0 n-queries dim (cdr cp)))
-               (hidx (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 (car cp)))
+        (let* ((eff-k (if (fx> k n-vecs) n-vecs k)) (cq (gen-corpus-queries n-vecs dim n-queries))
+               (hidx (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 (car cq)))
                (ids (iota-i64-loop (i64-vec-make n-vecs 0) 0 n-vecs))
-               (fidx (vec/flat-vec-build (vec/VecDistL2) dim ids (car cp)))
-               (hits (hnsw-recall-loop hidx fidx (car qp) 0 n-queries eff-k 0)))
+               (fidx (vec/flat-vec-build (vec/VecDistL2) dim ids (car cq)))
+               (hits (hnsw-recall-loop hidx fidx (cdr cq) 0 n-queries eff-k 0)))
           (fx/ (fx* hits 10000) (fx* n-queries eff-k))))))
 
   (export-c "alndb_wasm_hnsw_recall_bps" alndb-wasm-hnsw-recall-bps
@@ -213,32 +218,31 @@
         (fts-query-loop idx vocab (fx+ i 1) nq k
                         (if (null hits) acc (fx+ acc (car (car hits))))))))
 
+  ;; Build the default BM25 index over the fixture, returning the vocabulary the queries draw from.
+  (def- build-fts ((n-docs i64)) -> (pair fts/FtsIndex (vec str))
+    (let ((vocab (fts-vocab)))
+      (cons (fts/fts-build (fts/fts-config-default) (gen-fts-docs-loop (vec-make n-docs "") vocab 0 n-docs)) vocab)))
+
   ;; Build BM25 FtsIndex over n_docs documents and execute n_queries top-k searches.
   (def alndb-wasm-fts-bench ((n-docs i64) (n-queries i64) (k i64)) -> i64
     (if (or (fx<= n-docs 0) (fx> n-docs 50000) (fx<= n-queries 0) (fx> n-queries 10000) (fx<= k 0) (fx> k 10000))
       -1
-      (with-arena
-        (let* ((vocab (fts-vocab))
-               (docs (gen-fts-docs-loop (vec-make n-docs "") vocab 0 n-docs))
-               (idx (fts/fts-build (fts/fts-config-default) docs)))
-          (fts-query-loop idx vocab 0 n-queries k 0)))))
+      (with-arena (let ((iv (build-fts n-docs))) (fts-query-loop (car iv) (cdr iv) 0 n-queries k 0)))))
 
   (export-c "alndb_wasm_fts_bench" alndb-wasm-fts-bench ((n_docs i64) (n_queries i64) (k i64)) -> i64)
+
+  ;; True when hits is non-empty and its top document is id.
+  (def- top1-p ((hits (list (pair i64 f64))) (id i64)) -> bool (and (not (null hits)) (fx= (car (car hits)) id)))
 
   ;; Verify exact BM25 top-1 ground truth on sentinel rare-term queries; returns 1 iff all pass.
   (def alndb-wasm-fts-verify ((n-docs i64)) -> i64
     (if (or (fx< n-docs 1400) (fx> n-docs 50000))
       0
       (with-arena
-        (let* ((vocab (fts-vocab))
-               (docs (gen-fts-docs-loop (vec-make n-docs "") vocab 0 n-docs))
-               (idx (fts/fts-build (fts/fts-config-default) docs))
+        (let* ((idx (car (build-fts n-docs)))
                (h1 (fts/fts-search-bm25 idx "obsidian beacon" 5))
                (h2 (fts/fts-search-bm25 idx "quartz beacon" 5))
-               (h3 (fts/fts-search-bm25 idx "sapphire prism" 5))
-               (ok1 (and (not (null h1)) (fx= (car (car h1)) 42)))
-               (ok2 (and (not (null h2)) (fx= (car (car h2)) 777)))
-               (ok3 (and (not (null h3)) (fx= (car (car h3)) 1337))))
-          (if (and ok1 ok2 ok3) 1 0)))))
+               (h3 (fts/fts-search-bm25 idx "sapphire prism" 5)))
+          (if (and (top1-p h1 42) (top1-p h2 777) (top1-p h3 1337)) 1 0)))))
 
   (export-c "alndb_wasm_fts_verify" alndb-wasm-fts-verify ((n_docs i64)) -> i64))

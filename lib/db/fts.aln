@@ -144,6 +144,9 @@
   ;; heap scratch inside the 33,554,432-lane vector limit (k = 20M used to raise "Vector size out of range").
   (def- clamp-k ((idx FtsIndex) (k i64)) -> i64 (imin k (imin (ftsindex-live-docs idx) 16777216)))
 
+  ;; True when no search can return a document, because k is not positive or no document is live.
+  (def- search-empty? ((idx FtsIndex) (k i64)) -> bool (or (fx<= k 0) (fx= (ftsindex-live-docs idx) 0)))
+
   ;; Probe the compacted open-addressing hash table for lowercased term s (bounded by rem steps); returns tid or -1.
   (def- ht-lookup-loop ((ht-h i64-vec) (ht-t i32-vec) (mask i64)
                         (tb str) (toff i32-vec) (nt i64) (s str) (slen i64) (h i64) (slot i64) (rem i64)) -> i64
@@ -549,22 +552,19 @@
   ;; Resolve a term's combined posting list (handling delta-terms overlay and validating monotonicity fail-closed).
   (def- term-postings-vec ((idx FtsIndex) (term str)) -> (tuple i64-vec i64 i64)
     (let* ((tid (fts-lookup-tid idx term)) (dm (ftsindex-delta-terms idx))
-           (dlst (if (fx= (len dm) 0) nil (get dm term))) (bposts (ftsindex-postings idx)) (blen (i64-vec-len bposts)))
-      (cond
-        ((and (fx< tid 0) (null dlst)) (vec bposts 0 0))
-        ((null dlst)
-         (let* ((poff (ftsindex-post-off idx)) (s0 (i32-vec-ref poff tid)) (e0 (i32-vec-ref poff (fx+ tid 1))))
-           (if (and (fx>= s0 0) (fx<= s0 e0) (fx<= e0 blen)) (vec bposts s0 e0) (vec bposts 0 0))))
-        (t
-         (let* ((poff (ftsindex-post-off idx)) (rs0 (if (fx>= tid 0) (i32-vec-ref poff tid) 0))
-                (re0 (if (fx>= tid 0) (i32-vec-ref poff (fx+ tid 1)) 0))
-                (ok-b (and (fx>= rs0 0) (fx<= rs0 re0) (fx<= re0 blen)))
-                (s0 (if ok-b rs0 0)) (e0 (if ok-b re0 0)) (base-n (fx- e0 s0))
-                (prev-d (if (fx> base-n 0) (post-doc (i64-vec-ref bposts (fx- e0 1))) -1))
-                (drev (reverse dlst)) (dn (len drev)) ((buf !i64-vec) (i64-vec-make (fx+ base-n dn) 0))
-                ((buf1 !i64-vec) (copy-post-slice bposts s0 e0 0 buf))
-                (pr (write-delta-posts drev base-n prev-d (ftsindex-n-docs idx) buf1)))
-           (vec (car pr) 0 (cdr pr)))))))
+           (dlst (if (fx= (len dm) 0) nil (get dm term))) (bposts (ftsindex-postings idx))
+           (poff (ftsindex-post-off idx)) (rs0 (if (fx>= tid 0) (i32-vec-ref poff tid) 0))
+           (re0 (if (fx>= tid 0) (i32-vec-ref poff (fx+ tid 1)) 0))
+           (ok-b (and (fx>= rs0 0) (fx<= rs0 re0) (fx<= re0 (i64-vec-len bposts))))
+           (s0 (if ok-b rs0 0)) (e0 (if ok-b re0 0)))
+      (if (null dlst)
+        (vec bposts s0 e0)
+        (let* ((base-n (fx- e0 s0))
+               (prev-d (if (fx> base-n 0) (post-doc (i64-vec-ref bposts (fx- e0 1))) -1))
+               (drev (reverse dlst)) (dn (len drev)) ((buf !i64-vec) (i64-vec-make (fx+ base-n dn) 0))
+               ((buf1 !i64-vec) (copy-post-slice bposts s0 e0 0 buf))
+               (pr (write-delta-posts drev base-n prev-d (ftsindex-n-docs idx) buf1)))
+          (vec (car pr) 0 (cdr pr))))))
 
   ;; Copy slice src[i..end) into dst starting at j.
   (def- copy-post-slice ((src i64-vec) (i i64) (end i64) (j i64) (dst !i64-vec)) -> !i64-vec
@@ -619,16 +619,18 @@
                (bm25-1-del posts (fx+ i 1) end dnorm del idf-k1 (heap-sift-down h 0 k sc (f64 d)) k k))
               (t (bm25-1-del posts (fx+ i 1) end dnorm del idf-k1 h sz k))))))))
 
+  ;; Run the single-term scan for a resolved slice, honoring tombstones when the index has any.
+  (def- bm25-1 ((idx FtsIndex) (posts i64-vec) (s i64) (e i64) (w f64) (k i64)) -> (list (pair i64 f64))
+    (let (((h !f64-vec) (f64-vec-make (fxshl k 1) 0.0)))
+      (if (ftsindex-has-deleted? idx)
+        (bm25-1-del posts s e (ftsindex-doc-norm idx) (ftsindex-deleted idx) w h 0 k)
+        (bm25-1-fast posts s e (ftsindex-doc-norm idx) w h 0 k))))
+
   ;; Execute single-term BM25 top-k search.
   (def- search-single ((idx FtsIndex) (term str) (k i64)) -> (list (pair i64 f64))
     (let* ((sl (term-postings-vec idx term)) (posts (at sl 0)) (s (at sl 1)) (e (at sl 2)))
-      (if (fx>= s e)
-        nil
-        (let* ((df (slice-df idx posts s e)) (idf-k1 (f64* 2.2 (fts-bm25-idf (ftsindex-live-docs idx) df)))
-               ((h !f64-vec) (f64-vec-make (fxshl k 1) 0.0)))
-          (if (ftsindex-has-deleted? idx)
-            (bm25-1-del posts s e (ftsindex-doc-norm idx) (ftsindex-deleted idx) idf-k1 h 0 k)
-            (bm25-1-fast posts s e (ftsindex-doc-norm idx) idf-k1 h 0 k))))))
+      (if (fx>= s e) nil
+        (bm25-1 idx posts s e (f64* 2.2 (fts-bm25-idf (ftsindex-live-docs idx) (slice-df idx posts s e))) k))))
 
   ;; @opt-hot Binary search in sorted posts[lo..hi) for first index with doc_id >= target.
   (def- bsearch-doc ((posts i64-vec) (lo i64) (hi i64) (target i64)) -> i64
@@ -1390,15 +1392,11 @@
 
   ;; Execute single-term BM25 top-k search directly over an already-resolved TermSlice.
   (def- search-single-slice ((idx FtsIndex) (sl TermSlice) (k i64)) -> (list (pair i64 f64))
-    (let ((posts (termslice-posts sl)) (s (termslice-start sl)) (e (termslice-end sl)) (w (termslice-weight sl))
-          ((h !f64-vec) (f64-vec-make (fxshl k 1) 0.0)))
-      (if (ftsindex-has-deleted? idx)
-        (bm25-1-del posts s e (ftsindex-doc-norm idx) (ftsindex-deleted idx) w h 0 k)
-        (bm25-1-fast posts s e (ftsindex-doc-norm idx) w h 0 k))))
+    (bm25-1 idx (termslice-posts sl) (termslice-start sl) (termslice-end sl) (termslice-weight sl) k))
 
   ;; Multi-term AND BM25 search over already-normalized terms (no re-normalization/re-stemming).
   (def- fts-search-and-norm ((idx FtsIndex) (norm-terms (list str)) (k i64)) -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (fx= (ftsindex-live-docs idx) 0))
+    (if (search-empty? idx k)
       nil
       (let* ((terms (dedup-strs norm-terms (make-map) nil)) (m (len terms)))
         (cond
@@ -1445,7 +1443,7 @@
 
   ;; Multi-term OR BM25 search over already-normalized terms (no re-normalization/re-stemming).
   (def- fts-search-or-norm ((idx FtsIndex) (norm-terms (list str)) (k i64)) -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (fx= (ftsindex-live-docs idx) 0))
+    (if (search-empty? idx k)
       nil
       (search-or-resolved idx (resolve-slices idx (dedup-strs norm-terms (make-map) nil) nil) k)))
 
@@ -1500,7 +1498,7 @@
   ;; Prefix search matching any indexed term starting with prefix, ranked by BM25.
   (def fts-search-prefix ((idx FtsIndex) (prefix str) (k i64)) -> (list (pair i64 f64))
     (let* ((pref (bytes-ascii-downcase prefix)) (plen (len pref)) (kk (clamp-k idx k)))
-      (if (or (not (fts-index-ok? idx)) (fx= plen 0) (fx<= kk 0) (fx= (ftsindex-live-docs idx) 0))
+      (if (or (not (fts-index-ok? idx)) (fx= plen 0) (search-empty? idx kk))
         nil
         (let ((dm (ftsindex-delta-terms idx)))
           (if (fx= (len dm) 0)
@@ -1595,7 +1593,7 @@
   ;; Execute mixed required + optional/prefix BM25 query over already-normalized terms.
   (def- search-req-opt-norm ((idx FtsIndex) (req-terms (list str)) (opt-terms (list str)) (k i64))
       -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (fx= (ftsindex-live-docs idx) 0))
+    (if (search-empty? idx k)
       nil
       (let* ((req-u (dedup-strs req-terms (make-map) nil))
              (opt-u (dedup-strs (filter-not-in opt-terms (_cu/set-from-list req-u (make-map)) nil) (make-map) nil))
@@ -1614,7 +1612,7 @@
 
   ;; Unified BM25 search supporting OR, AND (+term), exact phrases ("..."), and prefixes (term*).
   (def fts-search-bm25 ((idx FtsIndex) (query str) (k i64)) -> (list (pair i64 f64))
-    (if (or (not (fts-index-ok? idx)) (fx<= k 0) (fx= (ftsindex-live-docs idx) 0) (fx= (len query) 0))
+    (if (or (not (fts-index-ok? idx)) (search-empty? idx k) (fx= (len query) 0))
       nil
       (let* ((pq (codec/parse-query-loop query 0 (len query) nil nil nil nil)) (req (at pq 0)) (opt (at pq 1))
              (phrs (at pq 2)) (prefs (at pq 3)))
@@ -1760,16 +1758,16 @@
              (let ((ls (f64-vec-ref hs sz1)) (ld (i64-vec-ref hd sz1)))
                (rrf-heap-run 4 nil m hs hd sz1 k 0 ls ld acc1))))))))
 
-  ;; True when RRF parameters are finite with rrf-k > 0 and non-negative weights.
-  (def- rrf-params-valid? ((rrf-k f64) (w-vec f64) (w-fts f64)) -> bool
-    (and (dbt/db-f64-finite-p rrf-k) (f64> rrf-k 0.0)
+  ;; True when k is positive and the RRF parameters are finite, with rrf-k > 0 and non-negative weights.
+  (def- rrf-params-valid? ((k i64) (rrf-k f64) (w-vec f64) (w-fts f64)) -> bool
+    (and (fx> k 0) (dbt/db-f64-finite-p rrf-k) (f64> rrf-k 0.0)
          (dbt/db-f64-finite-p w-vec) (f64>= w-vec 0.0)
          (dbt/db-f64-finite-p w-fts) (f64>= w-fts 0.0)))
 
   ;; Fuse two ranked (doc_id . score) lists via Reciprocal Rank Fusion and return top-k descending.
   (def- rrf-fuse ((vec-res (list (pair i64 f64))) (fts-res (list (pair i64 f64)))
                   (k i64) (rrf-k f64) (w-vec f64) (w-fts f64)) -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (not (rrf-params-valid? rrf-k w-vec w-fts)))
+    (if (not (rrf-params-valid? k rrf-k w-vec w-fts))
       nil
       (let* (((m1 (!map i64 f64)) (rrf-accum vec-res 1 w-vec rrf-k (make-map)))
              (m2 (rrf-accum fts-res 1 w-fts rrf-k m1)) (ks (map-keys m2)) (kk (imin k (len m2))))
@@ -1779,7 +1777,7 @@
   (def fts-hybrid-rrf ((fts FtsIndex) (hnsw vec/HnswIndex) (q-text str) (q-vec f32-vec)
                        (k i64) (rrf-k f64) (w-vec f64) (w-fts f64) (ef-search i64))
       -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (not (rrf-params-valid? rrf-k w-vec w-fts)))
+    (if (not (rrf-params-valid? k rrf-k w-vec w-fts))
       nil
       (let* ((pool (imax (fx* (imin k 4194304) 4) 40)) (vres (vec/hnsw-search hnsw q-vec pool ef-search))
              (fres (fts-search-bm25 fts q-text pool)))
@@ -1789,7 +1787,7 @@
   (def fts-hybrid-rrf-flat ((fts FtsIndex) (flat vec/FlatVecIndex) (q-text str) (q-vec f32-vec)
                             (k i64) (rrf-k f64) (w-vec f64) (w-fts f64))
       -> (list (pair i64 f64))
-    (if (or (fx<= k 0) (not (rrf-params-valid? rrf-k w-vec w-fts)))
+    (if (not (rrf-params-valid? k rrf-k w-vec w-fts))
       nil
       (let* ((pool (imax (fx* (imin k 4194304) 4) 40)) (vres (vec/flat-vec-search flat q-vec pool))
              (fres (fts-search-bm25 fts q-text pool)))
@@ -1812,7 +1810,7 @@
                             (rrf-k f64) (w-vec f64) (w-fts f64) (ef-search i64)
                             (pred (fn (dbt/DbRow) bool)))
       -> (list (pair dbt/DbRow f64))
-    (if (or (fx<= k 0) (not (rrf-params-valid? rrf-k w-vec w-fts)))
+    (if (not (rrf-params-valid? k rrf-k w-vec w-fts))
       nil
       (match (st/db-table-by-id snap tid)
         ((res/Err _e) nil)
