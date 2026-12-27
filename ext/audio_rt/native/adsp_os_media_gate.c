@@ -1,7 +1,11 @@
-/* ext/audio_rt/native/adsp_os_media_gate.c -- Thin freestanding C11 ABI wrapper delegating the
- * wait-free 4-slot SPSC ring and Boehm (2012) fenced seqlock permit gate to Typed Alien-S
- * (`ext/audio_rt/native/adsp_os_media_gate_s.aln`; zero libc, zero locks, zero __atomic_* libcalls). Compiling
- * that file with `--alien-s --hidden -O2 --verify-ir --emit-header adsp_os_media_gate_s.h` generates its header. */
+/* ext/audio_rt/native/adsp_os_media_gate.c -- Callback boundary for the wait-free media ring.
+ * Permit and ring state are exported by adsp_os_media_state.als, while the hidden leaves in
+ * adsp_os_media_gate_s.aln move and scrub blocks. This unit remains because produce, consume,
+ * and process chase ring->permit_shm and call caller hooks and kernels, and Typed Alien-S
+ * does not yet express pointer fields or indirect C calls. It needs no libc or locks.
+ *
+ * Build the state exports without --hidden. Build the block leaves with --hidden
+ * --allow-fp-simd --verify-ir --emit-header adsp_os_media_gate_s.h. */
 #include "adsp_os_media_gate.h"
 #include "adsp_os_media_gate_s.h"
 
@@ -26,48 +30,7 @@ _Static_assert(sizeof(void *) == 8 && sizeof(float) == 4 &&
                "adsp_os_media_gate ABI layout/constant mismatch");
 
 static inline void omg_f32_op(float *dst, const float *src, uint32_t n, uint32_t val_bits) {
-  (void)adsp_s_omg_u32_op((uint32_t *)(void *)dst, (const uint32_t *)(const void *)src, (int64_t)n, (int64_t)val_bits);
-}
-
-void adsp_os_media_permit_init(struct adsp_permit_shm *shm) {
-  if (shm) (void)adsp_s_omg_permit_init((uint8_t *)shm, (int64_t)sizeof(*shm));
-}
-
-void adsp_os_media_permit_publish(struct adsp_permit_shm *shm, const struct adsp_permit_tuple *tuple,
-                                  uint64_t expires_ms, uint64_t revocation_gen, uint64_t valid, uint64_t rail_ok) {
-  if (!shm || !tuple) return;
-  uint64_t meta[4];
-  meta[0] = expires_ms; meta[1] = revocation_gen; meta[2] = valid; meta[3] = rail_ok;
-  (void)adsp_s_omg_permit_pub((uint8_t *)shm, (int64_t)sizeof(*shm), (const uint64_t *)(const void *)tuple, meta);
-}
-
-int adsp_os_media_permit_read_snapshot(const struct adsp_permit_shm *shm, struct adsp_permit_snapshot *out_snap) {
-  if (!shm || !out_snap) return 0;
-  return (int)adsp_s_omg_permit_snap((const uint8_t *)shm, (int64_t)sizeof(*shm), (uint64_t *)(void *)out_snap);
-}
-
-int adsp_os_media_permit_read_valid(const struct adsp_permit_shm *shm, const struct adsp_permit_tuple *expected,
-                                    uint64_t now_ms, uint64_t block_ms, struct adsp_permit_snapshot *out_snap) {
-  if (!shm || !expected) return 0;
-  struct adsp_permit_snapshot snap;
-  if (!adsp_os_media_permit_read_snapshot(shm, &snap)) return 0;
-  if (!adsp_s_omg_permit_check((const uint64_t *)(const void *)&snap, (const uint64_t *)(const void *)expected,
-                               (int64_t)now_ms, (int64_t)block_ms)) return 0;
-  if (out_snap) *out_snap = snap;
-  return 1;
-}
-
-int adsp_os_media_ring_init(struct adsp_os_media_ring *ring, const struct adsp_permit_shm *permit_shm) {
-  if (!ring || !permit_shm) return ADSP_OS_MEDIA_ERR_ARG;
-  return (int)adsp_s_omg_ring_init((uint8_t *)ring, (int64_t)sizeof(*ring), (int64_t)(uintptr_t)permit_shm);
-}
-
-uint64_t adsp_os_media_ring_occupancy(const struct adsp_os_media_ring *ring) {
-  return ring ? (uint64_t)adsp_s_omg_ring_occ((const uint8_t *)ring, (int64_t)sizeof(*ring)) : 0ULL;
-}
-
-uint64_t adsp_os_media_ring_dropped(const struct adsp_os_media_ring *ring) {
-  return ring ? (uint64_t)adsp_s_omg_ring_drop((const uint8_t *)ring, (int64_t)sizeof(*ring)) : 0ULL;
+  (void)adsp_s_omg_u32_op(dst, src, (int64_t)n, (int64_t)val_bits);
 }
 
 int adsp_os_media_ring_produce_ex(struct adsp_os_media_ring *ring, const struct adsp_permit_tuple *expected,
@@ -82,7 +45,7 @@ int adsp_os_media_ring_produce_ex(struct adsp_os_media_ring *ring, const struct 
     (void)adsp_s_omg_prod_commit((uint8_t *)ring, (int64_t)sizeof(*ring), (int64_t)frames, (int64_t)now_ms, 0, 0);
     return ADSP_OS_MEDIA_MUTED_PRE;
   }
-  (void)adsp_s_omg_prod_copy((uint8_t *)ring, (int64_t)sizeof(*ring), (const uint32_t *)(const void *)src_pcm, (int64_t)frames);
+  (void)adsp_s_omg_prod_copy((uint8_t *)ring, (int64_t)sizeof(*ring), src_pcm, (int64_t)frames);
   if (mid_copy_hook) mid_copy_hook(hook_ctx);
   if (!adsp_os_media_permit_read_valid(ring->permit_shm, expected, now_ms, block_ms, &snap1) ||
       snap1.revocation_gen != snap0.revocation_gen) {
@@ -112,7 +75,7 @@ int adsp_os_media_ring_consume(struct adsp_os_media_ring *ring, const struct ads
   int ok = adsp_os_media_permit_read_valid(ring->permit_shm, expected, now_ms, block_ms, &snap);
   int auth = (n > 0u) && (meta[1] == 1ULL) && ok && (snap.revocation_gen == meta[2]);
   (void)adsp_s_omg_cons_finish((uint8_t *)ring, (int64_t)sizeof(*ring),
-                               (uint32_t *)(void *)out_capture, (int64_t)n, (int64_t)auth);
+                               out_capture, (int64_t)n, (int64_t)auth);
   *out_frames = n; *out_validity = auth ? 1u : 0u;
   return auth ? ADSP_OS_MEDIA_OK : ADSP_OS_MEDIA_MUTED_PRE;
 }

@@ -513,12 +513,16 @@
       (progn (print (cat "  [OK] " label ": zero __atomic_* libcalls")) 0))
     (progn (print (cat "  [SKIP] " label ": nm not found")) 0)))
 
-;; Expected 13 hidden Typed Alien-S leaves in `adsp_os_media_gate_s.aln`.
+;; The six hidden block leaves left in the gate module; permit state is public Typed Alien-S.
 (def- gate-s-expected-syms () -> (list str)
-  (list "adsp_s_omg_permit_init" "adsp_s_omg_permit_pub" "adsp_s_omg_permit_snap" "adsp_s_omg_permit_check"
-        "adsp_s_omg_ring_init" "adsp_s_omg_ring_occ" "adsp_s_omg_ring_drop"
-        "adsp_s_omg_prod_begin" "adsp_s_omg_prod_copy" "adsp_s_omg_prod_commit"
+  (list "adsp_s_omg_prod_begin" "adsp_s_omg_prod_copy" "adsp_s_omg_prod_commit"
         "adsp_s_omg_cons_peek" "adsp_s_omg_cons_finish" "adsp_s_omg_u32_op"))
+
+;; Public C ABI exports that the state module owns with default visibility.
+(def- gate-state-expected-syms () -> (list str)
+  (list "adsp_os_media_permit_init" "adsp_os_media_permit_publish"
+        "adsp_os_media_permit_read_snapshot" "adsp_os_media_permit_read_valid"
+        "adsp_os_media_ring_init" "adsp_os_media_ring_occupancy" "adsp_os_media_ring_dropped"))
 
 ;; Return first `readelf -sW` line exposing a non-HIDDEN (`DEFAULT`/`PROTECTED`) `adsp_s_*` symbol, or "".
 (def- first-bad-adsp-vis ((lines (list str))) -> str
@@ -618,14 +622,14 @@
                       (_b (need (equal (s/trim (at rn 1)) "") (cat label " nm -D defined exports:\n" (at rn 1)))))
                  0)
                (progn (print (cat "  [SKIP] " label " DSO nm -D audit: nm not found")) 0))))
-    (progn (print (cat "  [OK] " label ": 0 UND, 13 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym exports")) 0)))
+    (progn (print (cat "  [OK] " label ": 0 UND, 6 GLOBAL HIDDEN, 0 JUMP_SLOT, 0 defined .dynsym exports")) 0)))
 
 ;; Compile Typed Alien-S `ext/audio_rt/native/adsp_os_media_gate_s.aln` for `tgt` and run full binary/disasm audits.
 ;; Also emits the `adsp_os_media_gate_s.h` that `adsp_os_media_gate.c` includes, next to `out-obj`.
 (def- compile-gate-s-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((alien (sh/path-join root "build/alien"))
          (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_gate_s.aln"))
-         (r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+         (r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-fp-simd" "--target" tgt "-O2" "--verify-ir"
                                "--file" src "--out-obj" out-obj
                                "--emit-header" (sh/path-join (sh/dirname out-obj) "adsp_os_media_gate_s.h")) ""))
          (_0 (need (fx= (at r 0) 0) (cat "compile adsp_os_media_gate_s (" tgt ") failed: " (at r 1) (at r 2))))
@@ -645,21 +649,57 @@
                           (_a (need (fx= (at ro 0) 0) (cat "AArch64 objdump failed: " (at ro 2))))
                           (txt (at ro 1))
                           (lines (s/split-lines txt))
-                          (snap-fn (s/split-lines (extract-disasm-fn lines "<adsp_s_omg_permit_snap>:" nil nil)))
                           (prod-fn (s/split-lines (extract-disasm-fn lines "<adsp_s_omg_prod_commit>:" nil nil)))
                           (cons-fn (s/split-lines (extract-disasm-fn lines "<adsp_s_omg_cons_finish>:" nil nil)))
                           (peek-fn (s/split-lines (extract-disasm-fn lines "<adsp_s_omg_cons_peek>:" nil nil))))
                      (need (not (equal (s/trim txt) "")) "AArch64 objdump output empty")
-                     (need (and (a64-fn-has-op snap-fn "dmb" nil) (a64-fn-has-op snap-fn "ldar" t))
-                           "adsp_s_omg_permit_snap missing exact dmb/ldar x*")
                      (need (a64-fn-has-op prod-fn "stlr" t) "adsp_s_omg_prod_commit missing exact stlr x*")
                      (need (and (a64-fn-has-op peek-fn "ldar" t) (a64-fn-has-op cons-fn "stlr" t))
                            "adsp_s_omg_cons_peek/finish missing exact ldar/stlr x*")
                      (need (not (has-a64-bad-reg txt)) "adsp_os_media_gate_s aarch64 touches forbidden x18/x28")
-                     (print "  [OK] adsp_os_media_gate_s aarch64 objdump: per-fn dmb/ldar/stlr verified, 0 x18/x28")
+                     (print "  [OK] adsp_os_media_gate_s aarch64 objdump: per-fn ldar/stlr verified, 0 x18/x28")
                      0)))
                0)))
     0))
+
+;; Compile the public state exports and check that every C ABI symbol is defined, with no imports.
+;; On AArch64 the private snapshot helper must also carry its acquire fence and load.
+(def- compile-gate-state-obj ((root str) (tgt str) (out-obj str)) -> i64 (!io !fs-ro !exec)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (src (sh/path-join root "ext/audio_rt/native/adsp_os_media_state.als"))
+         (r (sh/exec-cmd (list alien "--target" tgt "-O2" "--verify-ir"
+                               "--file" src "--out-obj" out-obj) ""))
+         (_0 (need (fx= (at r 0) 0) (cat "compile adsp_os_media_state (" tgt ") failed: " (at r 1) (at r 2))))
+         (_1 (audit-no-atomic-libcalls (cat "adsp_os_media_state " tgt) out-obj))
+         (_2 (if-some (nm (sh/which "nm"))
+               (let* ((ru (sh/exec-cmd (list nm "-u" out-obj) ""))
+                      (_a (need (equal (s/trim (at ru 1)) "") (cat "state (" tgt ") has UND symbols:
+" (at ru 1))))
+                      (rn (sh/exec-cmd (list nm "--defined-only" out-obj) ""))
+                      (_b (need (fx= (at rn 0) 0) (cat "nm state (" tgt ") failed")))
+                      (_c (need (syms-present-p (gate-state-expected-syms) (at rn 1))
+                                (cat "state (" tgt ") missing a public export:
+" (at rn 1)))))
+                 0)
+               (progn (print (cat "  [SKIP] adsp_os_media_state " tgt " symbol audit: nm not found")) 0)))
+         (_3 (if (equal tgt "aarch64-linux")
+               (let ((od (find-a64-objdump)))
+                 (if (equal od "")
+                   (progn (print "  [SKIP] adsp_os_media_state aarch64 objdump: none found") 0)
+                   (let* ((ro (sh/exec-cmd (list od "-d" out-obj) ""))
+                          (_a (need (fx= (at ro 0) 0) (cat "AArch64 state objdump failed: " (at ro 2))))
+                          (snap-fn (s/split-lines (extract-disasm-fn (s/split-lines (at ro 1)) "<permit-read>:" nil nil))))
+                     (need (and (a64-fn-has-op snap-fn "dmb" nil) (a64-fn-has-op snap-fn "ldar" t))
+                           "permit snapshot missing exact dmb/ldar x*")
+                     (need (not (has-a64-bad-reg (at ro 1))) "adsp_os_media_state aarch64 touches x18/x28")
+                     (print "  [OK] adsp_os_media_state aarch64 objdump: dmb/ldar verified, 0 x18/x28")
+                     0)))
+               0)))
+    0))
+
+;; True when every expected symbol appears in nm output.
+(def- syms-present-p ((syms (list str)) (txt str)) -> bool
+  (or (null syms) (and (contains-p txt (cat " T " (car syms))) (syms-present-p (cdr syms) txt))))
 
 ;; Run Test 1: C11 gate compile + symbol audit + x86-64 harness + 10-block Wasm32 carry-over parity.
 (def- test-os-media-c11-and-carryover ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
@@ -672,6 +712,8 @@
          (inc-nat (sh/path-join root "ext/audio_rt/native"))
          (gate-s-o (cat tmp "/adsp_os_media_gate_s_x64.o"))
          (_gs (compile-gate-s-obj root "x86-64-linux" gate-s-o))
+         (state-o (cat tmp "/adsp_os_media_state_x64.o"))
+         (_st (compile-gate-state-obj root "x86-64-linux" state-o))
          (_gd (audit-leaf-dso cc-bin "adsp_os_media_gate_s x86-64 DSO" gate-s-o (cat tmp "/libadsp_gate_s.so")))
          (gate-o (cat tmp "/adsp_os_media_gate_x64.o"))
          (rc-g (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
@@ -696,7 +738,7 @@
          (c11-dump (cat tmp "/vc_10blk_c11.txt"))
          (_5 (write-file h-c (x64-gate-harness-c)))
          (rc-b (sh/exec-cmd (list cc-bin "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                                  "-I" inc-root "-I" inc-nat h-c gate-o gate-s-o mix-o vc-o
+                                  "-I" inc-root "-I" inc-nat h-c gate-o gate-s-o state-o mix-o vc-o
                                   "-lm" "-lpthread" "-o" h-bin) ""))
          (_6 (need (fx= (at rc-b 0) 0) (cat "compile x64 harness failed: " (at rc-b 2))))
          (rc-r (sh/exec-cmd (list h-bin c11-dump) ""))
@@ -733,6 +775,8 @@
               (inc-nat (sh/path-join root "ext/audio_rt/native"))
               (gate-s-a64-o (cat tmp "/adsp_os_media_gate_s_a64.o"))
               (_gs (compile-gate-s-obj root "aarch64-linux" gate-s-a64-o))
+              (state-a64-o (cat tmp "/adsp_os_media_state_a64.o"))
+              (_st (compile-gate-state-obj root "aarch64-linux" state-a64-o))
               (gate-a64-o (cat tmp "/adsp_os_media_gate_a64.o"))
               (rc-g (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-ffreestanding"
                                        "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
@@ -752,7 +796,7 @@
                                             "-I" inc-nat "-c" lit-c "-o" lit-o) ""))
                    (_4 (need (fx= (at rc-c 0) 0) (cat "clang a64 litmus failed: " (at rc-c 2))))
                    (rc-l (sh/exec-cmd (list (or lld "ld.lld") "-flavor" "gnu" "-static" "-nostdlib" "-e" "_start"
-                                            lit-o gate-a64-o gate-s-a64-o "-o" lit-elf) ""))
+                                            lit-o gate-a64-o gate-s-a64-o state-a64-o "-o" lit-elf) ""))
                    (_5 (need (fx= (at rc-l 0) 0) (cat "ld.lld a64 litmus failed: " (at rc-l 2))))
                    (rc-q (sh/exec-cmd (list (or qemu "qemu-aarch64") lit-elf) ""))
                    (_6 (need (and (fx= (at rc-q 0) 0) (contains-p (at rc-q 1) "A64_LITMUS_OK"))

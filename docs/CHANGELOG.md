@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Media permit gate in Typed Alien-S:** The fenced seqlock, permit validation, and ring state now export
+  the same C ABI from Typed Alien-S, while the remaining C covers only callbacks and kernels. Produce plus
+  consume runs about 4.2x faster at 960 frames because block moves and scrubs use portable v128.
 - The Linux periodic audio harness builds with Clang 23 RealtimeSanitizer again. Its `[[clang::nonblocking]]`
   attribute sat before the declaration, where Clang 23 refuses a function-type attribute, so the harness now puts
   it after the parameter list. Plain Clang and GCC objects stay byte-identical, while the sanitizer run passes the
