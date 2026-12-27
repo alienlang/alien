@@ -62,15 +62,15 @@
         (count-dangling off d (fx+ i 1) n (if has-out cnt (fx+ cnt 1))))))
 
   ;; Collects dangling vertex IDs into a compact index vector for O(k) bit-exact sums.
-  (def- collect-dangling ((off i32-vec) (d f64-vec) (i i64) (n i64) (k i64) (out !i32-vec)) -> i32-vec
+  (def- collect-dangling ((out !i32-vec) (off i32-vec) (d f64-vec) (unit bool) (i i64) (n i64) (k i64)) -> i32-vec
     (cond
       ((fx>= i n) out)
-      ((if (fx= (len d) 0) (fx> (i32-vec-ref off (fx+ i 1)) (i32-vec-ref off i)) (f64< 0.0 (f64-vec-ref d i)))
-       (collect-dangling off d (fx+ i 1) n k out))
-      (t (collect-dangling off d (fx+ i 1) n (fx+ k 1) (i32-vec-set out k i)))))
+      ((if unit (fx> (i32-vec-ref off (fx+ i 1)) (i32-vec-ref off i)) (f64< 0.0 (f64-vec-ref d i)))
+       (collect-dangling out off d unit (fx+ i 1) n k))
+      (t (collect-dangling (i32-vec-set out k i) off d unit (fx+ i 1) n (fx+ k 1)))))
 
   ;; Finds the longest contiguous run [best-lo, best-hi) of out-degree-8 vertices once before PageRank iteration.
-  (def- longest-deg8-run ((off i32-vec) (u i64) (n i64) (cur-lo i64) (best-lo i64) (best-hi i64)) -> (values i64 i64)
+  (def- longest-deg8-run ((off &i32-vec) (u i64) (n i64) (cur-lo i64) (best-lo i64) (best-hi i64)) -> (values i64 i64)
     (cond
       ((fx>= u n)
        (if (fx> (fx- n cur-lo) (fx- best-hi best-lo)) (values cur-lo n) (values best-lo best-hi)))
@@ -146,16 +146,13 @@
       (rank-deg8-fast (scatter8 scatter-at out adj (fx+ delta (fxshl u 3)) (f64* scale (f64-vec-ref cur u)))
         scale adj cur (fx+ u 1) end delta)))
 
-  ;; Fused 0-BCE 1x flat scatter over unit-weight CSR rows [u, end) into >=65536-lane out (0 out[v] BCE, 0 odd-tail
-  ;; branch mispredicts, 0 per-vertex BCE preheaders, 0 off[u] reloads, 0 div-deg mispredicts; 0-ULP bit-exact scatter).
+  ;; Fused 0-BCE 1x flat scatter over unit-weight CSR rows [u, end) into >=65536-lane out (0-ULP bit-exact).
   (def- rank-unit-flat-64k ((out !f64-vec) (x f64) (alpha f64) (off &i32-vec) (adj &i32-vec) (cur &f64-vec)
                             (u i64) (end i64) (p i64) (hi i64)) -> !f64-vec
     (cond
       ((fx< (f64-vec-len out) 65536) out)
       ((fx< p hi)
-       (let ((v0 (fxand (i32-vec-ref adj p) 65535)))
-         (rank-unit-flat-64k (f64-vec-set out v0 (f64+ (f64-vec-ref out v0) x))
-           x alpha off adj cur u end (fx+ p 1) hi)))
+       (rank-unit-flat-64k (scatter-at-64k out adj p x) x alpha off adj cur u end (fx+ p 1) hi))
       ((fx>= u end) out)
       (t (let* ((nhi (i32-vec-ref off (fx+ u 1))) (deg (fx- nhi hi)))
            (if (fx<= deg 0)
@@ -250,18 +247,27 @@
       (let ((v (i32-vec-ref adj p)))
         (in-count-deg! (i32-vec-set cnt v (fx+ (i32-vec-ref cnt v) 1)) adj (fx+ p 1) m))))
 
-  ;; Converts in-degree counts into exclusive starts in both in-off[0..n] and cursor cur[0..n), then scatters edges.
-  (def- in-prefix-scatter! ((in-off !i32-vec) (cur !i32-vec) (off i32-vec) (adj i32-vec) (w f64-vec)
-                            (i i64) (n i64) (acc i64)) -> (values i32-vec i32-vec f64-vec)
-    (if (fx>= i n)
-      (let ((m (i32-vec-len adj)))
-        (if (fx= (len w) 0)
-          (values (i32-vec-set in-off n acc) (in-scatter-unit! (i32-vec-make m 0) cur off adj 0 n 0 0) (f64-vec-make 0 0.0))
-          (bind ((isrc i32-vec) (iw f64-vec))
-            (in-scatter-w! (i32-vec-make m 0) (f64-vec-make m 0.0) cur off adj w 0 n 0 0)
-            (values (i32-vec-set in-off n acc) isrc iw))))
-      (let ((c (i32-vec-ref in-off i)))
-        (in-prefix-scatter! (i32-vec-set in-off i acc) (i32-vec-set cur i acc) off adj w (fx+ i 1) n (fx+ acc c)))))
+  ;; Converts counts cnt[0..n) into exclusive prefix offsets cnt[0..n] in place (PWF-clean, 0 fallbacks).
+  (def- prefix-sum-ex! ((cnt !i32-vec) (i i64) (n i64) (acc i64)) -> i32-vec
+    (if (fx>= i n) (i32-vec-set cnt n acc)
+      (let ((c (i32-vec-ref cnt i)))
+        (prefix-sum-ex! (i32-vec-set cnt i acc) (fx+ i 1) n (fx+ acc c)))))
+
+  ;; Copies i32-vec src[i..n) into fresh mutable cursor dst[i..n).
+  (def- copy-i32-vec! ((dst !i32-vec) (src &i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32-vec! (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
+
+  ;; Converts in-degree counts into exclusive starts in in-off[0..n], then scatters edges into incoming CSR.
+  (def- in-prefix-scatter! ((in-off !i32-vec) (off i32-vec) (adj i32-vec) (w f64-vec) (n i64))
+    -> (values i32-vec i32-vec f64-vec)
+    (let* ((m (i32-vec-len adj))
+           (ioff (prefix-sum-ex! in-off 0 n 0))
+           ((cur !i32-vec) (copy-i32-vec! (i32-vec-make n 0) ioff 0 n)))
+      (if (fx= (len w) 0)
+        (values ioff (in-scatter-unit! (i32-vec-make m 0) cur off adj 0 n 0 0) (f64-vec-make 0 0.0))
+        (bind ((isrc i32-vec) (iw f64-vec))
+          (in-scatter-w! (i32-vec-make m 0) (f64-vec-make m 0.0) cur off adj w 0 n 0 0)
+          (values ioff isrc iw)))))
 
   ;; Scatters unit-weight edges into incoming CSR in exact ascending (u, p) order (100% bit-exact pull order!).
   (def- in-scatter-unit! ((in-src !i32-vec) (cur !i32-vec) (off &i32-vec) (adj &i32-vec)
@@ -288,7 +294,7 @@
   ;; Builds transpose incoming CSR (in-off, in-src, in-w) preserving exact ascending (u, p) order per destination.
   (def- build-in-csr ((off i32-vec) (adj i32-vec) (w f64-vec) (n i64)) -> (values i32-vec i32-vec f64-vec)
     (let (((cnt !i32-vec) (in-count-deg! (i32-vec-make (fx+ n 1) 0) adj 0 (i32-vec-len adj))))
-      (in-prefix-scatter! cnt (i32-vec-make n 0) off adj w 0 n 0)))
+      (in-prefix-scatter! cnt off adj w n)))
 
   ;; 5-param Loop-BCE unit-weight pull row over in-src[p..end) in exact ascending (u, p) order.
   (def- pull-unit-row ((acc f64) (scl &f64-vec) (in-src &i32-vec) (p i64) (end i64)) -> f64
@@ -301,30 +307,46 @@
       (pull-w-row (f64+ acc (f64* (f64-vec-ref scl (i32-vec-ref in-src p)) (f64-vec-ref in-w p)))
         scl in-src in-w (fx+ p 1) end)))
 
-  ;; @opt-hot Fused 2-FP + 7-GP zero-call pull SpMV strip over unweighted CSR rows [v0..v1) starting each row from init-acc.
+  ;; @opt-hot Fused 4x-unrolled pull SpMV strip over unweighted CSR rows [v0..v1) in exact left-to-right IEEE-754 order.
   (def- pull-unit-strip! ((out !f64-vec) (acc f64) (init-acc f64) (off &i32-vec) (adj &i32-vec) (src &f64-vec)
                           (p i64) (end i64) (vv0 i64)) -> f64-vec
-    (if (fx< p end)
-      (pull-unit-strip! out (f64+ acc (f64-vec-ref src (i32-vec-ref adj p))) init-acc off adj src (fx+ p 1) end vv0)
-      (let* ((v0 (fxshr vv0 26)) (v (fxand vv0 67108863)) (idx (fx- v v0))
-             ((o1 !f64-vec) (f64-vec-set out idx acc))
-             (idx1 (fx+ idx 1)))
-        (if (fx>= idx1 (f64-vec-len o1)) o1
-          (let ((v1 (fx+ v 1)))
-            (pull-unit-strip! o1 init-acc init-acc off adj src end (i32-vec-ref off (fx+ v1 1)) (fx+ vv0 1)))))))
+    (cond
+      ((fx<= (fx+ p 4) end)
+       (let* ((s0 (f64-vec-ref src (i32-vec-ref adj p)))
+              (s1 (f64-vec-ref src (i32-vec-ref adj (fx+ p 1))))
+              (s2 (f64-vec-ref src (i32-vec-ref adj (fx+ p 2))))
+              (s3 (f64-vec-ref src (i32-vec-ref adj (fx+ p 3))))
+              (a1 (f64+ (f64+ (f64+ (f64+ acc s0) s1) s2) s3)))
+         (pull-unit-strip! out a1 init-acc off adj src (fx+ p 4) end vv0)))
+      ((fx< p end)
+       (pull-unit-strip! out (f64+ acc (f64-vec-ref src (i32-vec-ref adj p))) init-acc off adj src (fx+ p 1) end vv0))
+      (t (let* ((v0 (fxshr vv0 26)) (v (fxand vv0 67108863)) (idx (fx- v v0))
+                ((o1 !f64-vec) (f64-vec-set out idx acc))
+                (idx1 (fx+ idx 1)))
+           (if (fx>= idx1 (f64-vec-len o1)) o1
+             (let ((v1 (fx+ v 1)))
+               (pull-unit-strip! o1 init-acc init-acc off adj src end (i32-vec-ref off (fx+ v1 1)) (fx+ vv0 1))))))))
 
-  ;; @opt-hot Fused 2-FP + 8-GP zero-call pull SpMV strip over weighted CSR rows [v0..v1) starting each row from init-acc.
+  ;; @opt-hot Fused 4x-unrolled pull SpMV strip over weighted CSR rows [v0..v1) in exact left-to-right IEEE-754 order.
   (def- pull-w-strip! ((out !f64-vec) (acc f64) (init-acc f64) (off &i32-vec) (adj &i32-vec) (w &f64-vec)
                        (src &f64-vec) (p i64) (end i64) (vv0 i64)) -> f64-vec
-    (if (fx< p end)
-      (pull-w-strip! out (f64+ acc (f64* (f64-vec-ref src (i32-vec-ref adj p)) (f64-vec-ref w p)))
-        init-acc off adj w src (fx+ p 1) end vv0)
-      (let* ((v0 (fxshr vv0 26)) (v (fxand vv0 67108863)) (idx (fx- v v0))
-             ((o1 !f64-vec) (f64-vec-set out idx acc))
-             (idx1 (fx+ idx 1)))
-        (if (fx>= idx1 (f64-vec-len o1)) o1
-          (let ((v1 (fx+ v 1)))
-            (pull-w-strip! o1 init-acc init-acc off adj w src end (i32-vec-ref off (fx+ v1 1)) (fx+ vv0 1)))))))
+    (cond
+      ((fx<= (fx+ p 4) end)
+       (let* ((s0 (f64* (f64-vec-ref src (i32-vec-ref adj p)) (f64-vec-ref w p)))
+              (s1 (f64* (f64-vec-ref src (i32-vec-ref adj (fx+ p 1))) (f64-vec-ref w (fx+ p 1))))
+              (s2 (f64* (f64-vec-ref src (i32-vec-ref adj (fx+ p 2))) (f64-vec-ref w (fx+ p 2))))
+              (s3 (f64* (f64-vec-ref src (i32-vec-ref adj (fx+ p 3))) (f64-vec-ref w (fx+ p 3))))
+              (a1 (f64+ (f64+ (f64+ (f64+ acc s0) s1) s2) s3)))
+         (pull-w-strip! out a1 init-acc off adj w src (fx+ p 4) end vv0)))
+      ((fx< p end)
+       (pull-w-strip! out (f64+ acc (f64* (f64-vec-ref src (i32-vec-ref adj p)) (f64-vec-ref w p)))
+         init-acc off adj w src (fx+ p 1) end vv0))
+      (t (let* ((v0 (fxshr vv0 26)) (v (fxand vv0 67108863)) (idx (fx- v v0))
+                ((o1 !f64-vec) (f64-vec-set out idx acc))
+                (idx1 (fx+ idx 1)))
+           (if (fx>= idx1 (f64-vec-len o1)) o1
+             (let ((v1 (fx+ v 1)))
+               (pull-w-strip! o1 init-acc init-acc off adj w src end (i32-vec-ref off (fx+ v1 1)) (fx+ vv0 1))))))))
 
   ;; Evaluates non-uniform PPR destination strip [v, v1) by pulling incoming CSR rows into raw leaf out[0..v1-v0).
   (def- ppr-pull-strip ((in-off i32-vec) (in-src i32-vec) (in-w f64-vec) (scl f64-vec) (pref f64-vec)
@@ -335,42 +357,50 @@
                       (t (pull-w-row init-v scl in-src in-w lo hi)))))
         (ppr-pull-strip in-off in-src in-w scl pref base unit v0 (fx+ v 1) v1 hi (f64-vec-set out (fx- v v0) y)))))
 
-  ;; Inline 1-edge local-tile scatter from packed i32 (u<<16)|v into exact-length L1d strip out[v - v0] from >=65536-lane scale.
-  (defmacro tile-step-local (out scale edges p v0)
+  ;; Inline 1-edge 0-BCE local-tile scatter from packed i32 (u<<16)|v into >=2048-lane L1d tile out[v & 2047] from >=65536-lane scale.
+  (defmacro tile-2k-step (out scale edges p)
     `(let* ((e# (i32-vec-ref ,edges ,p))
-            (v# (fx- (fxand e# 65535) ,v0))
+            (v# (fxand e# 2047))
             (u# (fxand (fxshr e# 16) 65535)))
        (f64-vec-set ,out v# (f64+ (f64-vec-ref ,out v#) (f64-vec-ref ,scale u#)))))
 
-  ;; 4x-unrolled 6-GP L1d-tiled strip push scatter over packed tedges[p..m4) into local strip out[0..v1-v0) (0-ULP bit-exact!).
-  (def- rank-tile-strip-4x! ((out !f64-vec) (scale &f64-vec) (edges &i32-vec) (p i64) (m4 i64) (v0 i64)) -> !f64-vec
+  ;; 4x-unrolled 5-GP 0-BCE L1d-tile scatter over packed tedges[p..m4) into 2048-lane tile buffer out (0-ULP bit-exact!).
+  (def- rank-tile-2k-4x! ((out !f64-vec) (scale &f64-vec) (edges &i32-vec) (p i64) (m4 i64)) -> !f64-vec
     (cond
       ((fx>= p m4) out)
-      ((fx< (f64-vec-len scale) 65536) (error "graph_cent: tile scale buffer < 65536"))
-      (t (let* (((o1 !f64-vec) (tile-step-local out scale edges p v0))
-                ((o2 !f64-vec) (tile-step-local o1 scale edges (fx+ p 1) v0))
-                ((o3 !f64-vec) (tile-step-local o2 scale edges (fx+ p 2) v0)))
-           (rank-tile-strip-4x! (tile-step-local o3 scale edges (fx+ p 3) v0) scale edges (fx+ p 4) m4 v0)))))
+      ((or (fx< (f64-vec-len out) 2048) (fx< (f64-vec-len scale) 65536)) out)
+      (t (let* (((o1 !f64-vec) (tile-2k-step out scale edges p))
+                ((o2 !f64-vec) (tile-2k-step o1 scale edges (fx+ p 1)))
+                ((o3 !f64-vec) (tile-2k-step o2 scale edges (fx+ p 2))))
+           (rank-tile-2k-4x! (tile-2k-step o3 scale edges (fx+ p 3)) scale edges (fx+ p 4) m4)))))
 
-  ;; Scalar tail for local L1d-tiled strip push scatter over remaining 0..3 packed edges.
-  (def- rank-tile-strip-tail! ((out !f64-vec) (scale &f64-vec) (edges &i32-vec) (p i64) (e1 i64) (v0 i64)) -> f64-vec
+  ;; Scalar tail for 2048-lane L1d-tile scatter over remaining 0..3 packed edges.
+  (def- rank-tile-2k-tail! ((out !f64-vec) (scale &f64-vec) (edges &i32-vec) (p i64) (e1 i64)) -> !f64-vec
     (cond
       ((fx>= p e1) out)
-      ((fx< (f64-vec-len scale) 65536) (error "graph_cent: tile scale buffer < 65536"))
-      (t (rank-tile-strip-tail! (tile-step-local out scale edges p v0) scale edges (fx+ p 1) e1 v0))))
+      ((or (fx< (f64-vec-len out) 2048) (fx< (f64-vec-len scale) 65536)) out)
+      (t (rank-tile-2k-tail! (tile-2k-step out scale edges p) scale edges (fx+ p 1) e1))))
+
+  ;; Builds per-tile 1-tile range vector [(0 . 1), ..., (nt-1 . nt)] so every worker writes directly into a 2048-lane L1d tile.
+  (def- make-unit-tile-rgs ((t0 i64) (nt i64) (out (!vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= t0 nt) out
+      (make-unit-tile-rgs (fx+ t0 1) nt (put out t0 (cons t0 (fx+ t0 1))))))
+
+  ;; Initializes worker strip vector directly from uniform inv-n or preference vector p (zero flat cur alloc on iter 1!).
+  (def- init-par-strips ((rgs (vec (pair i64 i64))) (tiled bool) (uni bool) (inv-n f64) (pref f64-vec)
+                         (n i64) (k i64) (ns i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= k ns) out
+      (let* ((rg (at rgs k))
+             (v0 (if tiled (fxshl (car rg) 11) (car rg)))
+             (v1a (if tiled (fxshl (cdr rg) 11) (cdr rg)))
+             (v1 (if (fx< v1a n) v1a n)) (vlen (fx- v1 v0))
+             (s (if uni (f64-vec-make vlen inv-n) (scaled-offset (f64-vec-make vlen 0.0) 1.0 pref v0 0 vlen))))
+        (init-par-strips rgs tiled uni inv-n pref n (fx+ k 1) ns (put out k s)))))
 
   ;; Initializes local tile-strip out[0..vlen) with base * pref[v0..v1) for PPR.
   (def- scaled-offset ((out !f64-vec) (c f64) (pref &f64-vec) (v0 i64) (i i64) (vlen i64)) -> !f64-vec
     (if (fx>= i vlen) out
       (scaled-offset (f64-vec-set out i (f64* c (f64-vec-ref pref (fx+ v0 i)))) c pref v0 (fx+ i 1) vlen)))
-
-  ;; Builds exclusive tile offsets in both tile-off[0..nt] and 32-slot scatter cursor cur[0..nt), then packs tedges.
-  (def- tile-prefix-pack! ((toff !i32-vec) (cur !i32-vec) (off &i32-vec) (adj &i32-vec)
-                           (i i64) (nt i64) (n i64) (acc i64)) -> (values i32-vec i32-vec)
-    (if (fx>= i nt)
-      (values (i32-vec-set toff nt acc) (tile-pack-edges! (i32-vec-make (i32-vec-len adj) 0) cur off adj 0 n 0 0 0))
-      (let ((c (i32-vec-ref toff i)))
-        (tile-prefix-pack! (i32-vec-set toff i acc) (i32-vec-set cur i acc) off adj (fx+ i 1) nt n (fx+ acc c)))))
 
   ;; Builds L1d-tiled edge array tedges[0..m) and tile-off[0..nt]; aborts early when max-tile > 0 and hottest tile > max-tile.
   (def- build-tile-edges-with-off ((off &i32-vec) (adj &i32-vec) (n i64) (max-tile i64)) -> (values i32-vec i32-vec)
@@ -379,7 +409,9 @@
            ((cnt !i32-vec) (tile-count-edges! (i32-vec-make (fx+ nt 1) 0) adj 0 m)))
       (if (and (fx> max-tile 0) (fx> (max-i32-val cnt 0 nt 0) max-tile))
         (values (i32-vec-make 0 0) (i32-vec-make 0 0))
-        (tile-prefix-pack! cnt (i32-vec-make 32 0) off adj 0 nt n 0))))
+        (let* ((toff (prefix-sum-ex! cnt 0 nt 0))
+               ((cur !i32-vec) (copy-i32-vec! (i32-vec-make 32 0) toff 0 nt)))
+          (values toff (tile-pack-edges! (i32-vec-make m 0) cur off adj 0 n 0 0 0))))))
 
   ;; @opt-hot Copies f64-vec src[i..cnt) into dst[pos+i..pos+cnt) in a PWF loop.
   (def- copy-f64-into! ((dst !f64-vec) (src &f64-vec) (pos i64) (i i64) (cnt i64)) -> !f64-vec
@@ -411,24 +443,61 @@
                 (us (if (fx>= u16 2147483648) (fx- u16 4294967296) u16)))
            (tile-pack-edges! tedges cur off adj (fx+ u 1) n hi (i32-vec-ref off (fx+ u 1)) us)))))
 
-  ;; 8-wide AVX-512 vmulpd + vdivpd precomputation of scale[u] = (alpha * cur[u]) / safe-d[u] (0-ULP bit-exact IEEE-754!).
-  (def- fill-scale-div! ((out !f64-vec) (cur &f64-vec) (sd &f64-vec) (alpha f64) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) out
-      (fill-scale-div! (f64-vec-set out i (f64/ (f64* alpha (f64-vec-ref cur i)) (f64-vec-ref sd i)))
-        cur sd alpha (fx+ i 1) n)))
-
-  ;; 8-wide AVX-512 vmulpd fast path for contiguous degree-8 vertex range [i..end): scale[u] = (alpha*0.125) * cur[u].
-  (def- fill-scale-mul! ((out !f64-vec) (cur &f64-vec) (s8 f64) (i i64) (end i64)) -> !f64-vec
+  ;; 8-wide AVX-512 vmulpd fused copy+scale from strip src[i..end) into scl[pos+i..pos+end) (0-ULP bit-exact!).
+  (def- strip-scale-mul! ((out !f64-vec) (src &f64-vec) (s8 f64) (pos i64) (i i64) (end i64)) -> !f64-vec
     (if (fx>= i end) out
-      (fill-scale-mul! (f64-vec-set out i (f64* s8 (f64-vec-ref cur i))) cur s8 (fx+ i 1) end)))
+      (strip-scale-mul! (f64-vec-set out (fx+ pos i) (f64* s8 (f64-vec-ref src i))) src s8 pos (fx+ i 1) end)))
 
-  ;; Precomputes scale[0..n) = (alpha * cur[u]) / safe-d[u] (using 8-wide ZMM vmulpd on deg-8 runs, vdivpd elsewhere).
-  (def- rank-prep-scale! ((ctx RankCtx) (n i64) (cur &f64-vec) (scl !f64-vec)) -> !f64-vec
-    (let* ((alpha (rankctx-alpha ctx)) (sd (rankctx-safe-d ctx))
-           (dlo (rankctx-deg8-lo ctx)) (dhi (rankctx-deg8-hi ctx))
-           ((sc1 !f64-vec) (if (fx> dlo 0) (fill-scale-div! scl cur sd alpha 0 dlo) scl))
-           ((sc2 !f64-vec) (if (fx< dlo dhi) (fill-scale-mul! sc1 cur (f64* alpha 0.125) dlo dhi) sc1)))
-      (if (fx< dhi n) (fill-scale-div! sc2 cur sd alpha dhi n) sc2)))
+  ;; 8-wide AVX-512 vmulpd + vdivpd fused copy+scale from strip src[i..end) into scl[pos+i..pos+end) (0-ULP bit-exact!).
+  (def- strip-scale-div! ((out !f64-vec) (src &f64-vec) (sd &f64-vec) (alpha f64) (pos i64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) out
+      (let ((g (fx+ pos i)))
+        (strip-scale-div! (f64-vec-set out g (f64/ (f64* alpha (f64-vec-ref src i)) (f64-vec-ref sd g)))
+          src sd alpha pos (fx+ i 1) end))))
+
+  ;; Builds flat scale[0..n) directly from worker strips without intermediate concat-f64-strips! (saves 400KB+ copy/iter!).
+  (def- strips-to-scale! ((ctx RankCtx) (strips (vec f64-vec)) (k i64) (pos i64) (scl !f64-vec)) -> f64-vec
+    (if (fx>= k (len strips)) scl
+      (let* ((s (at strips k)) (sl (f64-vec-len s)) (hi (fx+ pos sl))
+             (alpha (rankctx-alpha ctx)) (sd (rankctx-safe-d ctx))
+             (dlo (rankctx-deg8-lo ctx)) (dhi (rankctx-deg8-hi ctx))
+             (s8 (f64* alpha 0.125))
+             ((sc1 !f64-vec)
+              (cond
+                ((or (fx>= dlo dhi) (fx<= hi dlo) (fx>= pos dhi))
+                 (strip-scale-div! scl s sd alpha pos 0 sl))
+                ((and (fx>= pos dlo) (fx<= hi dhi))
+                 (strip-scale-mul! scl s s8 pos 0 sl))
+                (t (let* ((m0 (if (fx> dlo pos) (fx- dlo pos) 0))
+                          (m1 (if (fx< dhi hi) (fx- dhi pos) sl))
+                          ((a1 !f64-vec) (if (fx> m0 0) (strip-scale-div! scl s sd alpha pos 0 m0) scl))
+                          ((a2 !f64-vec) (if (fx< m0 m1) (strip-scale-mul! a1 s s8 pos m0 m1) a1)))
+                     (if (fx< m1 sl) (strip-scale-div! a2 s sd alpha pos m1 sl) a2))))))
+        (strips-to-scale! ctx strips (fx+ k 1) hi sc1))))
+
+  ;; Sums dangling mass directly from worker strips in exact ascending Kahan order (0-ULP bit-exact!).
+  (def- dangling-strips ((sum f64) (err f64) (ids i32-vec) (strips (vec f64-vec))
+                         (soff i32-vec) (i i64) (m i64) (sk i64)) -> f64
+    (if (fx>= i m) sum
+      (let ((u (i32-vec-ref ids i)))
+        (if (fx>= u (i32-vec-ref soff (fx+ sk 1)))
+          (dangling-strips sum err ids strips soff i m (fx+ sk 1))
+          (let* ((y (f64- (f64-vec-ref (at strips sk) (fx- u (i32-vec-ref soff sk))) err))
+                 (next (f64+ sum y)))
+            (dangling-strips next (f64- (f64- next sum) y) ids strips soff (fx+ i 1) m sk))))))
+
+  ;; Early-exit L1(cur-strips, nxt-strips) across worker strips (exits in first 4 lanes on non-converged steps!).
+  (def- l1-4-strips! ((a (vec f64-vec)) (b (vec f64-vec)) (k i64) (nk i64) (thresh f64) (acc f64)) -> f64
+    (if (or (fx>= k nk) (f64> acc thresh)) acc
+      (let* ((sa (at a k)) (sb (at b k)) (sl (f64-vec-len sa)) (s4 (fxand sl -4))
+             (d0 (l1-4! sa sb 0 s4 thresh acc 0.0 0.0 0.0))
+             (d1 (if (f64> d0 thresh) d0 (l1-tail sa sb s4 sl d0))))
+        (l1-4-strips! a b (fx+ k 1) nk thresh d1))))
+
+  ;; Sums strip lengths into exclusive start offsets soff[0..ns] once before parallel iteration.
+  (def- build-strip-offs! ((strips (vec f64-vec)) (k i64) (ns i64) (acc i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= k ns) (i32-vec-set out ns acc)
+      (build-strip-offs! strips (fx+ k 1) ns (fx+ acc (f64-vec-len (at strips k))) (i32-vec-set out k acc))))
 
   ;; Zero-alloc sequential PageRank push step (0-BCE deg8/flat scatter, exact baseline T=1 speed).
   (def- rank-step-scatter-seq ((ctx RankCtx) (n i64) (cur &f64-vec) (nxt !f64-vec)) -> !f64-vec
@@ -452,51 +521,44 @@
         (rank-w-scatter seed 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx)
           (rankctx-w ctx) (rankctx-d ctx) cur 0 n 0 0))))
 
-  ;; Executes one parallel PageRank step (parallel 0-BCE L1d-tiled push or parallel pull-CSR, delegating fallback to seq).
-  (def- rank-step-scatter-par ((ctx RankCtx) (n i64) (cur &f64-vec) (nxt !f64-vec) (scl f64-vec)) -> !f64-vec
-    (let* ((dang (rankctx-dang ctx))
-           (dm (dangling-b 0.0 0.0 dang cur 0 (len dang)))
-           (alpha (rankctx-alpha ctx))
-           (base (f64+ (f64- 1.0 alpha) (f64* alpha dm)))
-           (t-rgs (rankctx-tile-rgs ctx))
-           (in-rgs (rankctx-in-ranges ctx)))
-      (cond
-        ((fx> (len t-rgs) 0)
-         (let* ((tedges (rankctx-tedges ctx)) (toff (rankctx-tile-off ctx))
-                (uni (rankctx-uniform ctx)) (pref (rankctx-pref ctx))
-                (seed0 (f64* base (rankctx-inv-n ctx)))
-                (strips (pmap-vec
-                          (lambda ((rg (pair i64 i64))) -> f64-vec
-                            (let* ((t0 (car rg)) (t1 (cdr rg))
-                                   (v0 (fxshl t0 11)) (v1a (fxshl t1 11)) (v1 (if (fx< v1a n) v1a n))
-                                   (vlen (fx- v1 v0))
-                                   (e0 (i32-vec-ref toff t0)) (e1 (i32-vec-ref toff t1))
-                                   (e4 (fx+ e0 (fxand (fx- e1 e0) -4)))
-                                   ((o0 !f64-vec) (if uni (f64-vec-make vlen seed0)
-                                                    (scaled-offset (f64-vec-make vlen 0.0) base pref v0 0 vlen)))
-                                   ((o1 !f64-vec) (rank-tile-strip-4x! o0 scl tedges e0 e4 v0)))
-                              (rank-tile-strip-tail! o1 scl tedges e4 e1 v0)))
-                          t-rgs)))
-           (concat-f64-strips! strips 0 0 nxt)))
-        ((fx> (len in-rgs) 0)
-         (let* ((in-off (rankctx-in-off ctx)) (in-src (rankctx-in-src ctx)) (in-w (rankctx-in-w ctx))
-                (pref (rankctx-pref ctx)) (uni (rankctx-uniform ctx)) (unit (rankctx-unit ctx))
-                (seed0 (f64* base (rankctx-inv-n ctx)))
-                (strips (pmap-vec
-                          (lambda ((rg (pair i64 i64))) -> f64-vec
-                            (let* ((v0 (car rg)) (v1 (cdr rg)) (vlen (fx- v1 v0))
-                                   (lo (i32-vec-ref in-off v0)) (hi (i32-vec-ref in-off (fx+ v0 1)))
-                                   (vv0 (fxor (fxshl v0 26) v0)))
-                              (cond
-                                ((and uni unit)
-                                 (pull-unit-strip! (f64-vec-make vlen 0.0) seed0 seed0 in-off in-src scl lo hi vv0))
-                                (uni
-                                 (pull-w-strip! (f64-vec-make vlen 0.0) seed0 seed0 in-off in-src in-w scl lo hi vv0))
-                                (t (ppr-pull-strip in-off in-src in-w scl pref base unit v0 v0 v1 lo
-                                     (f64-vec-make vlen 0.0))))))
-                          in-rgs)))
-           (concat-f64-strips! strips 0 0 nxt)))
-        (t (rank-step-scatter-seq ctx n cur nxt)))))
+  ;; Executes one parallel PageRank step returning raw worker strips directly (zero tb copy, zero serial concat!).
+  (def- rank-step-strips-par ((ctx RankCtx) (n i64) (base f64) (scl f64-vec)) -> (vec f64-vec)
+    (let* ((t-rgs (rankctx-tile-rgs ctx))
+           (in-rgs (rankctx-in-ranges ctx))
+           (pref (rankctx-pref ctx)) (uni (rankctx-uniform ctx))
+           (seed0 (f64* base (rankctx-inv-n ctx))))
+      (if (fx> (len t-rgs) 0)
+        (let ((tedges (rankctx-tedges ctx)) (toff (rankctx-tile-off ctx)))
+          (pmap-vec
+            (lambda ((rg (pair i64 i64))) -> f64-vec
+              (let* ((t0 (car rg)) (v0 (fxshl t0 11))
+                     (v1a (fx+ v0 2048)) (v1 (if (fx< v1a n) v1a n)) (vlen (fx- v1 v0))
+                     (e0 (i32-vec-ref toff t0)) (e1 (i32-vec-ref toff (fx+ t0 1)))
+                     (e4 (fx+ e0 (fxand (fx- e1 e0) -4)))
+                     ((o0 !f64-vec) (if uni (f64-vec-make 2048 seed0)
+                                      (scaled-offset (f64-vec-make 2048 0.0) base pref v0 0 vlen)))
+                     ((o1 !f64-vec) (rank-tile-2k-tail! (rank-tile-2k-4x! o0 scl tedges e0 e4) scl tedges e4 e1)))
+                (if (fx= vlen 2048) o1 (trim-f64-vec o1 0 vlen (f64-vec-make vlen 0.0)))))
+            t-rgs))
+        (let ((in-off (rankctx-in-off ctx)) (in-src (rankctx-in-src ctx))
+              (in-w (rankctx-in-w ctx)) (unit (rankctx-unit ctx)))
+          (pmap-vec
+            (lambda ((rg (pair i64 i64))) -> f64-vec
+              (let* ((v0 (car rg)) (v1 (cdr rg)) (vlen (fx- v1 v0))
+                     (lo (i32-vec-ref in-off v0)) (hi (i32-vec-ref in-off (fx+ v0 1)))
+                     (vv0 (fxor (fxshl v0 26) v0)))
+                (cond
+                  ((and uni unit) (pull-unit-strip! (f64-vec-make vlen 0.0) seed0 seed0 in-off in-src scl lo hi vv0))
+                  (uni (pull-w-strip! (f64-vec-make vlen 0.0) seed0 seed0 in-off in-src in-w scl lo hi vv0))
+                  (t (ppr-pull-strip in-off in-src in-w scl pref base unit v0 v0 v1 lo (f64-vec-make vlen 0.0))))))
+            in-rgs)))))
+
+  ;; Rescales worker strips in-place into fresh normalized strips when rare mass drift occurs (preserves strip layout).
+  (def- rescale-strips ((strips (vec f64-vec)) (tot f64) (k i64) (ns i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= k ns) out
+      (let* ((s (at strips k)) (sl (f64-vec-len s))
+             (s1 (divide (copy-f64-into! (f64-vec-make sl 0.0) s 0 0 sl) tot 0 sl)))
+        (rescale-strips strips tot (fx+ k 1) ns (put out k s1)))))
 
   ;; 4-accumulator early-exit L1(cur, nxt) over [0..n4): since every |cur[i]-nxt[i]| >= 0, exits as soon as
   ;; partial sum exceeds thresh (1.01*tol), eliminating 99%+ of L1 memory sweeps on non-converged PageRank steps!
@@ -540,57 +602,67 @@
          (let* ((totc (if chk-sum tot (f64-vec-sum o2)))
                 (ndc (or need-div (and (f64< 0.0 totc) (or (f64< totc 0.9999999999999) (f64> totc 1.0000000000001)))))
                 ((o3 !f64-vec) (if (and (not need-div) ndc) (divide o2 totc 0 n) o2))
-                (d-exact (l1 0.0 0.0 cur o3 0 n))
-                (evc (or every ndc)))
+                (d-exact (l1 0.0 0.0 cur o3 0 n)) (evc (or every ndc))
+                (done-res (if (f64< d-exact tol)
+                            (let ((res (if ndc (l1 0.0 0.0 cur (rank-step-scatter-seq ctx n cur (f64-vec-make (len cur) 0.0)) 0 n) d-exact))
+                                  (msv (mass 0.0 0.0 cur 0 n)))
+                              (if (and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001)) res -1.0))
+                            -1.0)))
            (cond
-             ((f64< d-exact tol)
-              (let* ((a cur)
-                     (res (if ndc (l1 0.0 0.0 a (rank-step-scatter-seq ctx n a (f64-vec-make (len a) 0.0)) 0 n) d-exact))
-                     (msv (mass 0.0 0.0 a 0 n)))
-                (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
-                       (r/Ok (make-ranking (if (fx= (len a) n) a (trim-f64-vec a 0 n (f64-vec-make n 0.0))) res iter)))
-                      ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-                      (t (rank-iter-fast-seq n ctx (fx+ iter 1) o3 (f64-vec-make (len a) 0.0) evc)))))
+             ((not (f64< done-res 0.0)) (r/Ok (make-ranking (if (fx= (len cur) n) cur (trim-f64-vec cur 0 n (f64-vec-make n 0.0))) done-res iter)))
              ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+             ((f64< d-exact tol) (rank-iter-fast-seq n ctx (fx+ iter 1) o3 (f64-vec-make (len cur) 0.0) evc))
              (t (rank-iter-fast-seq n ctx (fx+ iter 1) o3 cur evc)))))
         ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
         (t (rank-iter-fast-seq n ctx (fx+ iter 1) o2 cur ev)))))
 
-  ;; Parallel PageRank loop for n >= 64 using pmap-vec tiled push or incoming-CSR pull strips (sticky mass guard parity).
-  (def- rank-iter-fast-par ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec) (every bool))
-    -> (r/Result Ranking str)
-    (let* ((sc-len (if (fx> (i32-vec-len (rankctx-tedges ctx)) 0) 65600 n))
-           (sc-ro (rank-prep-scale! ctx n cur (f64-vec-make sc-len 0.0)))
-           ((o1 !f64-vec) (rank-step-scatter-par ctx n cur nxt sc-ro))
+  ;; Strip-based parallel PageRank loop keeping cur as worker strips across iterations (100% 0-ULP bit-exact with seq!).
+  ;; Fuses strips -> scale directly in one AVX-512 pass and uses vlen-matched flat mass check + exact threshold boundary L1.
+  (def- rank-iter-strips-par ((n i64) (ctx RankCtx) (iter i64) (cur (vec f64-vec)) (soff i32-vec)
+                              (sc-ro f64-vec) (every bool)) -> (r/Result Ranking str)
+    (let* ((dang (rankctx-dang ctx)) (ns (len cur)) (alpha (rankctx-alpha ctx))
+           (dm (dangling-strips 0.0 0.0 dang cur soff 0 (len dang) 0))
+           (base (f64+ (f64- 1.0 alpha) (f64* alpha dm)))
+           (nxt (rank-step-strips-par ctx n base sc-ro))
+           (sc-len (if (fx> (i32-vec-len (rankctx-tedges ctx)) 0) 65536 n))
+           (vlen (if (and (rankctx-unit ctx) (fx>= n 10000) (fx<= n 65536)) 65600 n))
            (chk-sum (or every (not (rankctx-unit ctx)) (fx= iter 1) (fx= (fxand iter 15) 0)))
-           (tot (if chk-sum (f64-vec-sum o1) 1.0))
+           (tot (if chk-sum (f64-vec-sum (concat-f64-strips! nxt 0 0 (f64-vec-make vlen 0.0))) 1.0))
            (need-div (and chk-sum (f64< 0.0 tot) (or (f64< tot 0.9999999999999) (f64> tot 1.0000000000001))))
-           ((o2 !f64-vec) (if need-div (divide o1 tot 0 n) o1))
-           (n4 (fxand n -4)) (tol (rankctx-tol ctx)) (thresh (f64* 1.01 tol))
-           (diff0 (l1-4! cur o2 0 n4 thresh 0.0 0.0 0.0 0.0))
-           (diff1 (if (f64> diff0 thresh) diff0 (l1-tail cur o2 n4 n diff0)))
+           (nxt-n (if need-div (rescale-strips nxt tot 0 ns (vec-make ns (f64-vec-make 0 0.0))) nxt))
+           (tol (rankctx-tol ctx)) (thresh (f64* 1.01 tol))
+           (ds (l1-4-strips! cur nxt-n 0 ns thresh 0.0))
+           (diff1 (if (and (f64> ds (f64* 0.99999 thresh)) (f64< ds (f64* 1.00001 thresh)))
+                    (let* ((ca (concat-f64-strips! cur 0 0 (f64-vec-make n 0.0)))
+                           (cb (concat-f64-strips! nxt-n 0 0 (f64-vec-make n 0.0)))
+                           (n4 (fxand n -4)) (d0 (l1-4! ca cb 0 n4 thresh 0.0 0.0 0.0 0.0)))
+                      (if (f64> d0 thresh) d0 (l1-tail ca cb n4 n d0)))
+                    ds))
            (steps (rankctx-steps ctx))
            (ev (or every need-div)))
       (cond
         ((f64< diff1 thresh)
-         (let* ((totc (if chk-sum tot (f64-vec-sum o2)))
+         (let* (((cflat !f64-vec) (concat-f64-strips! cur 0 0 (f64-vec-make n 0.0)))
+                ((o1 !f64-vec) (concat-f64-strips! nxt-n 0 0 (f64-vec-make vlen 0.0)))
+                (totc (if chk-sum tot (f64-vec-sum o1)))
                 (ndc (or need-div (and (f64< 0.0 totc) (or (f64< totc 0.9999999999999) (f64> totc 1.0000000000001)))))
-                ((o3 !f64-vec) (if (and (not need-div) ndc) (divide o2 totc 0 n) o2))
-                (d-exact (l1 0.0 0.0 cur o3 0 n))
-                (evc (or every ndc)))
+                ((o2 !f64-vec) (if (and (not need-div) ndc) (divide o1 totc 0 n) o1))
+                (d-exact (l1 0.0 0.0 cflat o2 0 n)) (evc (or every ndc))
+                (a cflat)
+                (done-res (if (f64< d-exact tol)
+                            (let ((res (if ndc (l1 0.0 0.0 a (concat-f64-strips! (rank-step-strips-par ctx n base sc-ro) 0 0 (f64-vec-make n 0.0)) 0 n) d-exact))
+                                  (msv (mass 0.0 0.0 a 0 n)))
+                              (if (and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001)) res -1.0))
+                            -1.0)))
            (cond
-             ((f64< d-exact tol)
-              (let* ((a cur)
-                     (res (if ndc (l1 0.0 0.0 a (rank-step-scatter-par ctx n a (f64-vec-make (len a) 0.0) sc-ro) 0 n) d-exact))
-                     (msv (mass 0.0 0.0 a 0 n)))
-                (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
-                       (r/Ok (make-ranking (if (fx= (len a) n) a (trim-f64-vec a 0 n (f64-vec-make n 0.0))) res iter)))
-                      ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-                      (t (rank-iter-fast-par n ctx (fx+ iter 1) o3 (f64-vec-make (len a) 0.0) evc)))))
+             ((not (f64< done-res 0.0)) (r/Ok (make-ranking a done-res iter)))
              ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-             (t (rank-iter-fast-par n ctx (fx+ iter 1) o3 cur evc)))))
+             (t (let ((nxt2 (if (and (not need-div) ndc) (rescale-strips nxt-n totc 0 ns (vec-make ns (f64-vec-make 0 0.0))) nxt-n)))
+                  (rank-iter-strips-par n ctx (fx+ iter 1) nxt2 soff
+                    (strips-to-scale! ctx nxt2 0 0 (f64-vec-make sc-len 0.0)) evc))))))
         ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-        (t (rank-iter-fast-par n ctx (fx+ iter 1) o2 cur ev)))))
+        (t (rank-iter-strips-par n ctx (fx+ iter 1) nxt-n soff
+             (strips-to-scale! ctx nxt-n 0 0 (f64-vec-make sc-len 0.0)) ev)))))
 
   ;; Self-tail-recursive sequential PageRank power iteration loop for small graphs (n < 64, exact Kahan per step).
   (def- rank-iter ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
@@ -620,114 +692,114 @@
   (def (graph-ppr-par a) ((raw a) (preferences f64-vec) (damping f64) (tol f64) (steps int)) -> (r/Result Ranking str)
     (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (ppr-checked-par g preferences damping tol steps nil))))
 
-  ;; Runs sequential personalized or uniform PageRank after common CSR checks (zero pool runtime linkage).
-  (def- ppr-checked-seq ((g g/AnalyticsGraph) (preferences f64-vec) (damping f64) (tol f64) (steps int)
-                         (uniform bool)) -> (r/Result Ranking str)
+  ;; Validates PageRank/PPR inputs and constructs base sequential RankCtx (shared by seq & par, zero pool linkage).
+  (def- ppr-base-ctx ((g g/AnalyticsGraph) (preferences f64-vec) (damping f64) (tol f64) (steps int)
+                      (uniform bool)) -> (r/Result RankCtx str)
     (let* ((off (g/graph-offsets g)) (n (fx- (len off) 1)) (budget (iteration-budget tol steps)))
       (cond ((not (and (f64< 0.0 damping) (f64< damping 1.0) (fx> budget 0))) (r/Err "graph: invalid PageRank parameters"))
             ((and (not uniform) (not (fx= (len preferences) n))) (r/Err "graph: invalid preference length"))
-            ((fx= n 0) (r/Ok (make-ranking (f64-vec-make 0 0.0) 0.0 0)))
-            ((and (not uniform) (not (preference? preferences 0 n))) (r/Err "graph: invalid preference weight"))
+            ((and (not uniform) (fx> n 0) (not (preference? preferences 0 n))) (r/Err "graph: invalid preference weight"))
+            ((fx= n 0) (let ((z32 (i32-vec-make 0 0)) (zf (f64-vec-make 0 0.0)) (zr (vec)))
+                         (r/Ok (make-rankctx off (g/graph-neighbors g) zf zf zf z32 damping 0.0 tol budget uniform t 0 0 0 z32 zf z32 zr z32 z32 zf zr))))
             (t (let ((s (if uniform (f64 n) (mass 0.0 0.0 preferences 0 n))))
-                 (if (f64< 0.0 s)
+                 (if (not (f64< 0.0 s)) (r/Err "graph: preferences have zero mass")
                    (let* ((w (g/graph-weights g)) (unit (fx= (len w) 0))
                           (d (if unit (f64-vec-make 0 0.0) (g/graph-strengths g)))
                           (nd (count-dangling off d 0 n 0))
-                          (dang (collect-dangling off d 0 n 0 (i32-vec-make nd 0)))
+                          (dang (collect-dangling (i32-vec-make nd 0) off d unit 0 n 0))
                           (inv-n (f64/ 1.0 (f64 n)))
                           (p (if uniform (f64-vec-make 0 0.0) (divide (scaled (f64-vec-make n 0.0) 1.0 preferences 0 n) s 0 n)))
-                          (adj (g/graph-neighbors g)) (m (len adj))
-                          (pad64 (and unit (fx>= n 10000) (fx<= n 65536)))
-                          (vlen (if pad64 65600 n))
-                          ((cur !f64-vec) (if uniform (fill-const (f64-vec-make vlen 0.0) inv-n 0 n)
-                                            (scaled (f64-vec-make vlen 0.0) 1.0 p 0 n))))
+                          (adj (g/graph-neighbors g)))
                      (bind ((rlo i64) (rhi i64)) (if (and unit uniform (f64> damping 1e-100))
                                                    (longest-deg8-run off 0 n 0 0 0) (values 0 0))
                        (let* ((use-d8 (fx>= (fx- rhi rlo) 8)) (dlo (if use-d8 rlo 0)) (dhi (if use-d8 rhi 0))
                               (ddelta (if use-d8 (fx- (i32-vec-ref off dlo) (fxshl dlo 3)) 0))
-                              (z32 (i32-vec-make 0 0)) (zf (f64-vec-make 0 0.0)) (zr (vec))
-                              (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit
-                                     dlo dhi ddelta z32 zf z32 zr z32 z32 zf zr)))
-                         (if (fx>= n 64)
-                           (rank-iter-fast-seq n ctx 1 cur (f64-vec-make vlen 0.0) nil)
-                           (rank-iter n ctx 1 cur (f64-vec-make n 0.0))))))
-                   (r/Err "graph: preferences have zero mass")))))))
+                              (z32 (i32-vec-make 0 0)) (zf (f64-vec-make 0 0.0)) (zr (vec)))
+                         (r/Ok (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit
+                                 dlo dhi ddelta z32 zf z32 zr z32 z32 zf zr)))))))))))
+
+  ;; Launches sequential PageRank from validated RankCtx (zero pool runtime linkage).
+  (def- ppr-run-seq ((ctx RankCtx) (n i64)) -> (r/Result Ranking str)
+    (let* ((pad64 (and (rankctx-unit ctx) (fx>= n 10000) (fx<= n 65536)))
+           (vlen (if pad64 65600 n))
+           ((cur !f64-vec) (if (rankctx-uniform ctx) (fill-const (f64-vec-make vlen 0.0) (rankctx-inv-n ctx) 0 n)
+                             (scaled (f64-vec-make vlen 0.0) 1.0 (rankctx-pref ctx) 0 n))))
+      (if (fx>= n 64)
+        (rank-iter-fast-seq n ctx 1 cur (f64-vec-make vlen 0.0) nil)
+        (rank-iter n ctx 1 cur (f64-vec-make n 0.0)))))
+
+  ;; Runs sequential personalized or uniform PageRank after common CSR checks (zero pool runtime linkage).
+  (def- ppr-checked-seq ((g g/AnalyticsGraph) (preferences f64-vec) (damping f64) (tol f64) (steps int)
+                         (uniform bool)) -> (r/Result Ranking str)
+    (match (ppr-base-ctx g preferences damping tol steps uniform)
+      ((r/Err e) (r/Err e))
+      ((r/Ok ctx)
+       (let ((n (fx- (len (rankctx-off ctx)) 1)))
+         (if (fx= n 0) (r/Ok (make-ranking (f64-vec-make 0 0.0) 0.0 0)) (ppr-run-seq ctx n))))))
 
   ;; Runs parallel personalized or uniform PageRank using L1d-tiled push or incoming-CSR pull pmap-vec strips.
   (def- ppr-checked-par ((g g/AnalyticsGraph) (preferences f64-vec) (damping f64) (tol f64) (steps int)
                          (uniform bool)) -> (r/Result Ranking str)
-    (let* ((off (g/graph-offsets g)) (n (fx- (len off) 1)) (budget (iteration-budget tol steps)))
-      (cond ((not (and (f64< 0.0 damping) (f64< damping 1.0) (fx> budget 0))) (r/Err "graph: invalid PageRank parameters"))
-            ((and (not uniform) (not (fx= (len preferences) n))) (r/Err "graph: invalid preference length"))
-            ((fx= n 0) (r/Ok (make-ranking (f64-vec-make 0 0.0) 0.0 0)))
-            ((and (not uniform) (not (preference? preferences 0 n))) (r/Err "graph: invalid preference weight"))
-            (t (let ((s (if uniform (f64 n) (mass 0.0 0.0 preferences 0 n))))
-                 (if (f64< 0.0 s)
-                   (let* ((w (g/graph-weights g)) (unit (fx= (len w) 0))
-                          (d (if unit (f64-vec-make 0 0.0) (g/graph-strengths g)))
-                          (nd (count-dangling off d 0 n 0))
-                          (dang (collect-dangling off d 0 n 0 (i32-vec-make nd 0)))
-                          (inv-n (f64/ 1.0 (f64 n)))
-                          (p (if uniform (f64-vec-make 0 0.0) (divide (scaled (f64-vec-make n 0.0) 1.0 preferences 0 n) s 0 n)))
-                          (adj (g/graph-neighbors g)) (m (len adj))
-                          (mc (g/graphanalyticslimits-max-cells (g/graph-limits g)))
-                          (pad64 (and unit (fx>= n 10000) (fx<= n 65536)))
-                          (pull-cells (fx+ (fx+ n 1) (if unit m (fxshl m 1)))))
-                     (bind ((rlo i64) (rhi i64)) (if (and unit uniform (f64> damping 1e-100))
-                                                   (longest-deg8-run off 0 n 0 0 0) (values 0 0))
-                       (let* ((use-d8 (fx>= (fx- rhi rlo) 8))
-                              (dlo (if use-d8 rlo 0)) (dhi (if use-d8 rhi 0))
-                              (ddelta (if use-d8 (fx- (i32-vec-ref off dlo) (fxshl dlo 3)) 0))
-                              (try-tile (and pad64 (<= (fx+ m 64) mc)
-                                             (if use-d8 (and (fx>= n 24576) (fx>= m 65536)) (fx>= m 32768)))))
-                         (bind ((toff i32-vec) (tedges i32-vec))
-                           (if try-tile (build-tile-edges-with-off off adj n (if use-d8 (fx/ m 6) 0))
-                             (values (i32-vec-make 0 0) (i32-vec-make 0 0)))
-                           (let* ((use-tile (fx> (i32-vec-len toff) 1))
-                                  (use-pull (and (not use-tile) (fx>= m 65536) (fx>= n 2048) (<= pull-cells mc)))
-                                  (vlen (if (and pad64 (not use-pull)) 65600 n))
-                                  ((cur !f64-vec) (if uniform (fill-const (f64-vec-make vlen 0.0) inv-n 0 n)
-                                                    (scaled (f64-vec-make vlen 0.0) 1.0 p 0 n)))
-                                  (safe-d (cond
-                                            ((or use-tile (and use-pull unit)) (build-safe-d-off! (f64-vec-make n 1.0) off 0 n))
-                                            (use-pull (build-safe-d-w! (f64-vec-make n 1.0) d 0 n))
-                                            (t (f64-vec-make 0 0.0)))))
-                             (bind ((in-off i32-vec) (in-src i32-vec) (in-w f64-vec))
-                               (if use-pull (build-in-csr off adj w n)
-                                 (values (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
-                               (let* ((nb (if (fx>= m 524288) 16 8))
-                                      (nt (if use-tile (fx- (i32-vec-len toff) 1) 0))
-                                      (t-rgs0 (if (and use-tile (fx>= m 65536) (fx>= nt 8))
-                                                (make-nnz-ranges toff nt (if (fx< nb nt) nb nt)) (vec)))
-                                      (t-rgs (if (fx>= (len t-rgs0) 4) t-rgs0 (vec)))
-                                      (in-rgs (if use-pull (make-nnz-ranges in-off n nb) (vec)))
-                                      (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit
-                                             dlo dhi ddelta tedges safe-d toff t-rgs in-off in-src in-w in-rgs)))
-                                 (cond
-                                   ((or (fx> (len t-rgs) 0) (fx> (len in-rgs) 0))
-                                    (rank-iter-fast-par n ctx 1 cur (f64-vec-make vlen 0.0) nil))
-                                   ((fx>= n 64)
-                                    (rank-iter-fast-seq n ctx 1 cur (f64-vec-make vlen 0.0) nil))
-                                   (t (rank-iter n ctx 1 cur (f64-vec-make n 0.0)))))))))))
-                   (r/Err "graph: preferences have zero mass")))))))
+    (match (ppr-base-ctx g preferences damping tol steps uniform)
+      ((r/Err e) (r/Err e))
+      ((r/Ok bctx)
+       (let* ((off (rankctx-off bctx)) (adj (rankctx-adj bctx)) (w (rankctx-w bctx)) (d (rankctx-d bctx))
+              (p (rankctx-pref bctx)) (n (fx- (len off) 1)) (m (len adj)))
+         (if (fx= n 0)
+           (r/Ok (make-ranking (f64-vec-make 0 0.0) 0.0 0))
+           (let* ((unit (rankctx-unit bctx)) (dlo (rankctx-deg8-lo bctx)) (dhi (rankctx-deg8-hi bctx))
+                  (use-d8 (fx> dhi dlo))
+                  (mc (g/graphanalyticslimits-max-cells (g/graph-limits g)))
+                  (pad64 (and unit (fx>= n 10000) (fx<= n 65536)))
+                  (pull-cells (fx+ (fx+ n 1) (if unit m (fxshl m 1))))
+                  (try-tile (and pad64 (<= (fx+ m 64) mc)
+                                 (if use-d8 (and (fx>= n 24576) (fx>= m 65536)) (fx>= m 32768)))))
+             (bind ((toff i32-vec) (tedges i32-vec))
+               (if try-tile (build-tile-edges-with-off off adj n (if use-d8 (fx/ m 6) 0))
+                 (values (i32-vec-make 0 0) (i32-vec-make 0 0)))
+               (let* ((use-tile (fx> (i32-vec-len toff) 1))
+                      (nt (if use-tile (fx- (i32-vec-len toff) 1) 0))
+                      (t-rgs (if (and use-tile (fx>= m 65536) (fx>= nt 4))
+                               (make-unit-tile-rgs 0 nt (vec-make nt (cons 0 1))) (vec)))
+                      (par-tile (fx> (len t-rgs) 0))
+                      (use-pull (and (not use-tile) (fx>= m 65536) (fx>= n 2048) (<= pull-cells mc)))
+                      (all-d8 (and par-tile use-d8 (fx= dlo 0) (fx= (i32-vec-ref off dhi) m)))
+                      (safe-d (cond
+                                (all-d8 (f64-vec-make 0 0.0))
+                                ((or par-tile (and use-pull unit)) (build-safe-d-off! (f64-vec-make n 1.0) off 0 n))
+                                (use-pull (build-safe-d-w! (f64-vec-make n 1.0) d 0 n))
+                                (t (f64-vec-make 0 0.0)))))
+                 (bind ((in-off i32-vec) (in-src i32-vec) (in-w f64-vec))
+                   (if use-pull (build-in-csr off adj w n)
+                     (values (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
+                   (let* ((nb (if (fx>= m 524288) 16 8))
+                          (in-rgs (if use-pull (make-nnz-ranges in-off n nb) (vec)))
+                          (ctx (make-rankctx off adj w d p (rankctx-dang bctx) (rankctx-alpha bctx)
+                                 (rankctx-inv-n bctx) (rankctx-tol bctx) (rankctx-steps bctx)
+                                 (rankctx-uniform bctx) unit dlo (if all-d8 n dhi) (rankctx-deg8-delta bctx)
+                                 tedges safe-d toff t-rgs in-off in-src in-w in-rgs)))
+                     (if (or par-tile (fx> (len in-rgs) 0))
+                       (let* ((rgs (if par-tile t-rgs in-rgs))
+                              (ns (len rgs))
+                              (s0 (init-par-strips rgs par-tile (rankctx-uniform bctx) (rankctx-inv-n bctx)
+                                    p n 0 ns (vec-make ns (f64-vec-make 0 0.0))))
+                              (soff (build-strip-offs! s0 0 ns 0 (i32-vec-make (fx+ ns 1) 0)))
+                              (sc-len (if par-tile 65536 n))
+                              (sc0 (strips-to-scale! ctx s0 0 0 (f64-vec-make sc-len 0.0))))
+                         (rank-iter-strips-par n ctx 1 s0 soff sc0 nil))
+                       (ppr-run-seq bctx n))))))))))))
 
   ;; Standard PageRank supplies uniform teleportation weights (pure sequential, zero pool linkage).
   (def (graph-pagerank a) ((raw a) (damping f64) (tol f64) (steps int)) -> (r/Result Ranking str)
-    (match (g/graph-validate raw)
-      ((r/Err e) (r/Err e))
-      ((r/Ok g)
-       (if (and (f64< 0.0 damping) (f64< damping 1.0) (fx> (iteration-budget tol steps) 0))
-         (ppr-checked-seq g (f64-vec-make 0 0.0) damping tol steps t)
-         (r/Err "graph: invalid PageRank parameters")))))
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e))
+      ((r/Ok g) (if (and (f64< 0.0 damping) (f64< damping 1.0) (fx> (iteration-budget tol steps) 0))
+                  (ppr-checked-seq g (f64-vec-make 0 0.0) damping tol steps t) (r/Err "graph: invalid PageRank parameters")))))
 
   ;; Parallel pmap-vec PageRank (100% bit-exact f64->bits with graph-pagerank across all worker counts).
   (def (graph-pagerank-par a) ((raw a) (damping f64) (tol f64) (steps int)) -> (r/Result Ranking str)
-    (match (g/graph-validate raw)
-      ((r/Err e) (r/Err e))
-      ((r/Ok g)
-       (if (and (f64< 0.0 damping) (f64< damping 1.0) (fx> (iteration-budget tol steps) 0))
-         (ppr-checked-par g (f64-vec-make 0 0.0) damping tol steps t)
-         (r/Err "graph: invalid PageRank parameters")))))
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e))
+      ((r/Ok g) (if (and (f64< 0.0 damping) (f64< damping 1.0) (fx> (iteration-budget tol steps) 0))
+                  (ppr-checked-par g (f64-vec-make 0 0.0) damping tol steps t) (r/Err "graph: invalid PageRank parameters")))))
 
   ;; Sums squares in the same order on all targets.
   (def- unit ((s f64) (i i64) (n i64) (a !f64-vec)) -> f64-vec
@@ -763,21 +835,16 @@
   ;; Alternates the two singular-vector equations and independently checks both residuals.
   (def- hits-iterate ((off i32-vec) (adj i32-vec) (w f64-vec) (h f64-vec) (n i64) (tol f64) (i i64) (steps i64)) -> (r/Result Hits str)
     (let* ((unit-w (fx= (len w) 0))
-           ((raw-a !f64-vec) (authority off adj w h 0 n 0 unit-w (f64-vec-make n 0.0)))
-           (a (unit 0.0 0 n raw-a))
-           ((raw-h !f64-vec) (hubs off adj w a 0 n 0 unit-w (f64-vec-make n 0.0)))
-           (next (unit 0.0 0 n raw-h))
-           (diff (l1 0.0 0.0 h next 0 n)))
-      (cond
-        ((f64< diff tol)
-         (let* (((raw !f64-vec) (authority off adj w next 0 n 0 unit-w (f64-vec-make n 0.0)))
-                (res (l1 0.0 0.0 a (unit 0.0 0 n raw) 0 n)))
-           (cond
-             ((f64< res tol) (r/Ok (make-hits next a (if (f64< diff res) res diff) i)))
-             ((fx= i steps) (r/Err "graph: HITS did not converge"))
-             (t (hits-iterate off adj w next n tol (fx+ i 1) steps)))))
-        ((fx= i steps) (r/Err "graph: HITS did not converge"))
-        (t (hits-iterate off adj w next n tol (fx+ i 1) steps)))))
+           (a (unit 0.0 0 n (authority off adj w h 0 n 0 unit-w (f64-vec-make n 0.0))))
+           (next (unit 0.0 0 n (hubs off adj w a 0 n 0 unit-w (f64-vec-make n 0.0))))
+           (diff (l1 0.0 0.0 h next 0 n))
+           (done (if (f64< diff tol)
+                   (let ((res (l1 0.0 0.0 a (unit 0.0 0 n (authority off adj w next 0 n 0 unit-w (f64-vec-make n 0.0))) 0 n)))
+                     (if (f64< res tol) (if (f64< diff res) res diff) -1.0))
+                   -1.0)))
+      (cond ((not (f64< done 0.0)) (r/Ok (make-hits next a done i)))
+            ((fx= i steps) (r/Err "graph: HITS did not converge"))
+            (t (hits-iterate off adj w next n tol (fx+ i 1) steps)))))
 
   ;; Reports zeros for an empty operator and unit hub and authority scores otherwise (pure sequential, zero pool linkage).
   (def (graph-hits a) ((raw a) (tol f64) (steps int)) -> (r/Result Hits str)
@@ -827,31 +894,21 @@
   ;; Parallel bit-exact HITS loop using precomputed transpose CSR + early-exit l1-4! + exact Kahan residual verification.
   (def- hits-iterate-par ((ctx HitsCtx) (h f64-vec) (n i64) (tol f64) (i i64) (steps i64)) -> (r/Result Hits str)
     (let* ((unit-w (hitsctx-unit ctx))
-           ((raw-a !f64-vec) (hits-par-matvec (hitsctx-in-off ctx) (hitsctx-in-src ctx) (hitsctx-in-w ctx)
-                               (hitsctx-in-rgs ctx) h n unit-w))
-           (a (unit 0.0 0 n raw-a))
-           ((raw-h !f64-vec) (hits-par-matvec (hitsctx-off ctx) (hitsctx-adj ctx) (hitsctx-w ctx)
-                               (hitsctx-out-rgs ctx) a n unit-w))
-           (next (unit 0.0 0 n raw-h))
+           (a (unit 0.0 0 n (hits-par-matvec (hitsctx-in-off ctx) (hitsctx-in-src ctx) (hitsctx-in-w ctx) (hitsctx-in-rgs ctx) h n unit-w)))
+           (next (unit 0.0 0 n (hits-par-matvec (hitsctx-off ctx) (hitsctx-adj ctx) (hitsctx-w ctx) (hitsctx-out-rgs ctx) a n unit-w)))
            (n4 (fxand n -4)) (thresh (f64* 1.01 tol))
            (d0 (l1-4! h next 0 n4 thresh 0.0 0.0 0.0 0.0))
-           (d1 (if (f64> d0 thresh) d0 (l1-tail h next n4 n d0))))
-      (cond
-        ((f64< d1 thresh)
-         (let ((diff (l1 0.0 0.0 h next 0 n)))
-           (cond
-             ((f64< diff tol)
-              (let* (((raw !f64-vec) (hits-par-matvec (hitsctx-in-off ctx) (hitsctx-in-src ctx) (hitsctx-in-w ctx)
-                                       (hitsctx-in-rgs ctx) next n unit-w))
-                     (res (l1 0.0 0.0 a (unit 0.0 0 n raw) 0 n)))
-                (cond
-                  ((f64< res tol) (r/Ok (make-hits next a (if (f64< diff res) res diff) i)))
-                  ((fx= i steps) (r/Err "graph: HITS did not converge"))
-                  (t (hits-iterate-par ctx next n tol (fx+ i 1) steps)))))
-             ((fx= i steps) (r/Err "graph: HITS did not converge"))
-             (t (hits-iterate-par ctx next n tol (fx+ i 1) steps)))))
-        ((fx= i steps) (r/Err "graph: HITS did not converge"))
-        (t (hits-iterate-par ctx next n tol (fx+ i 1) steps)))))
+           (d1 (if (f64> d0 thresh) d0 (l1-tail h next n4 n d0)))
+           (done (if (f64< d1 thresh)
+                   (let ((diff (l1 0.0 0.0 h next 0 n)))
+                     (if (f64< diff tol)
+                       (let ((res (l1 0.0 0.0 a (unit 0.0 0 n (hits-par-matvec (hitsctx-in-off ctx) (hitsctx-in-src ctx) (hitsctx-in-w ctx) (hitsctx-in-rgs ctx) next n unit-w)) 0 n)))
+                         (if (f64< res tol) (if (f64< diff res) res diff) -1.0))
+                       -1.0))
+                   -1.0)))
+      (cond ((not (f64< done 0.0)) (r/Ok (make-hits next a done i)))
+            ((fx= i steps) (r/Err "graph: HITS did not converge"))
+            (t (hits-iterate-par ctx next n tol (fx+ i 1) steps)))))
 
   ;; Runs parallel HITS: executes iter 1 sequentially (zero transpose cost on 1-iter regular graphs), then checks
   ;; max-out-deg and max-in-deg <= m/4 before allocating transpose so degenerate inbound/outbound stars keep flat RSS.
@@ -879,7 +936,7 @@
                  (t (let (((cnt !i32-vec) (in-count-deg! (i32-vec-make (fx+ n 1) 0) adj 0 m)))
                       (if (fx> (fxshl (max-i32-val cnt 0 n 0) 2) m) (hits-iterate off adj w h1 n tol 2 budget)
                         (bind ((in-off i32-vec) (in-src i32-vec) (in-w f64-vec))
-                          (in-prefix-scatter! cnt (i32-vec-make n 0) off adj w 0 n 0)
+                          (in-prefix-scatter! cnt off adj w n)
                           (let* ((nb (if (fx>= m 524288) 16 8))
                                  (out-rgs (make-nnz-ranges off n nb)) (in-rgs (make-nnz-ranges in-off n nb)))
                             (if (and (fx>= (len out-rgs) 4) (fx>= (len in-rgs) 4))

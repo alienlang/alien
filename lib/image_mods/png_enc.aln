@@ -25,16 +25,11 @@
             (__r1 (fx+ __c (fxand (fx- __lo __c) __mhi))))
        (fx+ __r1 (fxand (fx- __hi __r1) __mlo))))
 
-  ;; Unboxed 64-bit 4-lane 16-bit SWAR Paeth predictor (zero bare u64 casts, exact RFC 2083).
-  ;; Takes 4x16-bit unsigned lanes a, b, c in [0..255] and hoisted fixnum m11 = 0x0800080008000800 (2048 > 3*255=765).
-  (defmacro swar-paeth4-u64 (a b c m11)
-    `(let* ((__a ,a) (__b ,b) (__c ,c) (__m ,m11)
-            (__d1 (u64-and (u64- (u64-or __a __m) __b) __m))
-            (__mk1 (u64- __d1 (u64-shr __d1 11)))
-            (__daxb (u64-and (u64-xor __a __b) __mk1))
-            (__lo (u64-xor __a __daxb))
-            (__hi (u64-xor __b __daxb))
-            (__ab (u64+ __a __b))
+  ;; Unboxed 64-bit 4-lane 16-bit SWAR Paeth select from precomputed SIMD lo=min(a,b), hi=max(a,b), c in [0..255].
+  ;; Exact RFC 2083 tie-breaking using hoisted fixnum m11 = 0x0800080008000800 (2048 > 3*255=765); zero bare u64 casts.
+  (defmacro swar-paeth4-lohi (lo hi c m11)
+    `(let* ((__lo ,lo) (__hi ,hi) (__c ,c) (__m ,m11)
+            (__ab (u64+ __lo __hi))
             (__c3 (u64+ (u64-shl __c 1) __c))
             (__dlo (u64-and (u64- (u64-or (u64+ __ab __lo) __m) __c3) __m))
             (__mlo (u64- __dlo (u64-shr __dlo 11)))
@@ -63,14 +58,11 @@
         (avg-noprev-row (u8-vec-set cb i d) cur coff (fx+ i 1) rb bpp))))
 
   ;; Writes filter 1 (Sub) into cb[0..rb) via AVX2/NEON SIMD wrapping byte subtraction.
-  ;; When coff >= bpp, runs 1 full rb-byte SIMD op (32B-aligned -> 0 scalar tail on 384/1920/4096/5760B rows) then fixes [0..bpp).
   (def- fill-sub ((cb !u8-vec) (cur u8-vec) (coff i64) (rb i64) (bpp i64)) -> !u8-vec
     (cond
       ((fx<= rb bpp) (u8-vec-copy cb 0 cur coff rb))
-      ((fx>= coff bpp)
-       (u8-vec-copy (u8-vec-byte-op 1 cb 0 cur coff cur (fx- coff bpp) rb) 0 cur coff bpp))
-      (t (let (((c1 !u8-vec) (u8-vec-copy cb 0 cur coff bpp)))
-           (u8-vec-byte-op 1 c1 bpp cur (fx+ coff bpp) cur coff (fx- rb bpp))))))
+      ((fx>= coff bpp) (u8-vec-copy (u8-vec-byte-op 1 cb 0 cur coff cur (fx- coff bpp) rb) 0 cur coff bpp))
+      (t (u8-vec-byte-op 1 (u8-vec-copy cb 0 cur coff bpp) bpp cur (fx+ coff bpp) cur coff (fx- rb bpp)))))
 
   ;; Writes filter 2 (Up) into cb[0..rb) via AVX2/NEON SIMD wrapping byte subtraction.
   (def- fill-up ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (rb i64)) -> !u8-vec
@@ -83,46 +75,36 @@
       (let ((d (fxand (fx- (u8-vec-ref cur (fx+ coff i)) (fxshr (u8-vec-ref prev (fx+ poff i)) 1)) 255)))
         (avg-prefix (u8-vec-set cb i d) cur coff prev poff (fx+ i 1) lim))))
 
-  ;; Writes filter 3 (Avg) into cb[0..rb) via AVX2/NEON SIMD floor-average and wrapping subtraction.
-  ;; When has-prev and coff >= bpp, runs full rb-byte SIMD ops (0 scalar tail on 32B-aligned rows) then fixes [0..bpp).
+  ;; Writes filter 3 (Avg) into cb[0..rb) via AVX2/NEON SIMD floor-average and wrapping subtraction (non-acyclic for -Os).
   (def- fill-avg ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64) (has-prev bool)
                   (rb i64) (bpp i64)) -> !u8-vec
-    (let ((lim (if (fx< bpp rb) bpp rb)))
-      (cond
-        ((not has-prev)
-         (let (((c1 !u8-vec) (u8-vec-copy cb 0 cur coff lim)))
-           (if (fx>= lim rb) c1 (avg-noprev-row c1 cur coff bpp rb bpp))))
-        ((and (fx> rb bpp) (fx>= coff bpp))
-         (let* (((c1 !u8-vec) (u8-vec-byte-op 2 cb 0 cur (fx- coff bpp) prev poff rb))
-                ((c2 !u8-vec) (u8-vec-byte-op 1 c1 0 cur coff c1 0 rb)))
-           (avg-prefix c2 cur coff prev poff 0 bpp)))
-        (t
-         (let (((c1 !u8-vec) (avg-prefix cb cur coff prev poff 0 lim)))
-           (if (fx>= lim rb)
-             c1
-             (let (((c2 !u8-vec) (u8-vec-byte-op 2 c1 bpp cur coff prev (fx+ poff bpp) (fx- rb bpp))))
-               (u8-vec-byte-op 1 c2 bpp cur (fx+ coff bpp) c2 bpp (fx- rb bpp)))))))))
+    (if (fx< rb 0) (fill-avg cb cur coff prev poff has-prev 0 bpp)
+      (let ((lim (if (fx< bpp rb) bpp rb)))
+        (cond
+          ((not has-prev)
+           (let (((c1 !u8-vec) (u8-vec-copy cb 0 cur coff lim)))
+             (if (fx>= lim rb) c1 (avg-noprev-row c1 cur coff bpp rb bpp))))
+          ((and (fx> rb bpp) (fx>= coff bpp))
+           (let* (((c1 !u8-vec) (u8-vec-byte-op 2 cb 0 cur (fx- coff bpp) prev poff rb))
+                  ((c2 !u8-vec) (u8-vec-byte-op 1 c1 0 cur coff c1 0 rb)))
+             (avg-prefix c2 cur coff prev poff 0 bpp)))
+          (t
+           (let (((c1 !u8-vec) (avg-prefix cb cur coff prev poff 0 lim)))
+             (if (fx>= lim rb)
+               c1
+               (let (((c2 !u8-vec) (u8-vec-byte-op 2 c1 bpp cur coff prev (fx+ poff bpp) (fx- rb bpp))))
+                 (u8-vec-byte-op 1 c2 bpp cur (fx+ coff bpp) c2 bpp (fx- rb bpp))))))))))
 
-  ;; Inline 8-byte SWAR Paeth predictor from three 8-byte words (a8, b8, c8) and masks (m8, m11).
-  (defmacro paeth8-p8 (a8 b8 c8 m8 m11)
-    `(let* ((__a8 ,a8) (__b8 ,b8) (__c8 ,c8) (__m8 ,m8) (__m11 ,m11)
-            (__pe (swar-paeth4-u64 (u64-and __a8 __m8) (u64-and __b8 __m8) (u64-and __c8 __m8) __m11))
-            (__po (swar-paeth4-u64 (u64-and (u64-shr __a8 8) __m8) (u64-and (u64-shr __b8 8) __m8)
-                                   (u64-and (u64-shr __c8 8) __m8) __m11)))
-       (u64-or __pe (u64-shl __po 8))))
-
-  ;; 6-GP-param zero-TLS 8-byte/iter pure SWAR Paeth predictor writing pred[bpp+k..bpp+end) into cb (SIMD sub in caller!).
-  ;; pb = (bpp << 48) | poff (poff < 2^48, bpp in 1..8); half the register pressure & Wasm32/A64 size of 16B unroll!
-  (def- paeth-pred-swar8 ((cb !u8-vec) (bytes u8-vec) (k i64) (end i64) (coff i64) (pb i64)) -> !u8-vec
-    (if (fx>= k end)
-      cb
-      (let* ((bpp (fxshr pb 48)) (poff (fxand pb 281474976710655))
-             (m8 71777214294589695) (m11 576469548530665472)
-             (a8 (u8-vec-u64-at bytes (fx+ coff k)))
-             (b8 (u8-vec-u64-at bytes (fx+ (fx+ poff bpp) k)))
-             (c8 (u8-vec-u64-at bytes (fx+ poff k))))
-        (paeth-pred-swar8 (u8-vec-set-u64 cb (fx+ bpp k) (paeth8-p8 a8 b8 c8 m8 m11))
-                          bytes (fx+ k 8) end coff pb))))
+  ;; 4-GP-param down-counting 8-byte SWAR Paeth select: reads c from out[k..k+8), lo/hi from SIMD buffers, writes pred to out.
+  (def- paeth-lohi-dn! ((out !u8-vec) (lov &u8-vec) (hiv &u8-vec) (k i64)) -> !u8-vec
+    (if (fx< k 0)
+      out
+      (let* ((m8 71777214294589695) (m11 576469548530665472)
+             (lo8 (u8-vec-u64-at lov k)) (hi8 (u8-vec-u64-at hiv k)) (c8 (u8-vec-u64-at out k))
+             (pe (swar-paeth4-lohi (u64-and lo8 m8) (u64-and hi8 m8) (u64-and c8 m8) m11))
+             (po (swar-paeth4-lohi (u64-and (u64-shr lo8 8) m8) (u64-and (u64-shr hi8 8) m8)
+                                   (u64-and (u64-shr c8 8) m8) m11)))
+        (paeth-lohi-dn! (u8-vec-set-u64 out k (u64-or pe (u64-shl po 8))) lov hiv (fx- k 8)))))
 
   ;; Writes filter 4 (Paeth) scalar tail [i, rb) into cb[i..rb) (branchless paeth-inl).
   (def- paeth-gen ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
@@ -134,22 +116,25 @@
              (d (fxand (fx- x (paeth-inl a b c)) 255)))
         (paeth-gen (u8-vec-set cb i d) cur coff prev poff (fx+ i 1) rb bpp))))
 
-  ;; Dispatches filter 4 (Paeth) into cb[0..rb) (non-acyclic guard keeps -Os from duplicating across callers).
-  (def- fill-paeth ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
-                    (rb i64) (bpp i64) (flat? bool)) -> !u8-vec
-    (if (fx< rb 0)
-      (fill-paeth cb cur coff prev poff 0 bpp flat?)
-      (let ((lim (if (fx< bpp rb) bpp rb)))
-        (cond
-          ((fx>= lim rb) (u8-vec-byte-op 1 cb 0 cur coff prev poff lim))
-          ((and flat? (fx>= (fx- rb lim) 8) (fx>= poff 0) (fx>= bpp 1) (fx<= bpp 8) (fx< poff 281474976710656))
-           (let* ((n8 (fxand (fx- rb lim) -8))
-                  (done (fx+ lim n8))
-                  ((c1 !u8-vec) (u8-vec-copy cb 0 prev poff lim))
-                  ((c2 !u8-vec) (paeth-pred-swar8 c1 cur 0 n8 coff (fxor (fxshl bpp 48) poff)))
-                  ((c3 !u8-vec) (u8-vec-byte-op 1 c2 0 cur coff c2 0 done)))
-             (if (fx< done rb) (paeth-gen c3 cur coff prev poff done rb bpp) c3)))
-          (t (paeth-gen (u8-vec-byte-op 1 cb 0 cur coff prev poff lim) cur coff prev poff lim rb bpp))))))
+  ;; 64 KiB-chunked SIMD min/max + 4-GP SWAR Paeth loop for wide rows (> 64 KiB, rb - bpp >= 8, bounded Wasm32 scratch).
+  (def- paeth-wide-loop! ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
+                          (bpp i64) (off i64) (done i64)) -> !u8-vec
+    (if (fx>= off done) cb
+      (let* ((rem (fx- done off)) (c8 (if (fx> rem 65536) 65536 rem)) (lb (fx- off bpp))
+             (lo1 (u8-vec-byte-op 4 (u8-vec-make c8 0) 0 cur (fx+ coff lb) prev (fx+ poff off) c8))
+             (hi1 (u8-vec-byte-op 5 (u8-vec-make c8 0) 0 cur (fx+ coff lb) prev (fx+ poff off) c8))
+             (pr1 (paeth-lohi-dn! (u8-vec-copy (u8-vec-make c8 0) 0 prev (fx+ poff lb) c8) lo1 hi1 (fx- c8 8))))
+        (paeth-wide-loop! (u8-vec-byte-op 1 cb off cur (fx+ coff off) pr1 0 c8) cur coff prev poff bpp (fx+ off c8) done))))
+
+  ;; Fallback for filter 4 (Paeth): 64 KiB-chunked SIMD+SWAR on wide rows (> 64 KiB), scalar on narrow (rb - bpp < 8).
+  (def- fill-paeth-scalar ((cb !u8-vec) (cur u8-vec) (coff i64) (prev u8-vec) (poff i64)
+                           (rb i64) (bpp i64)) -> !u8-vec
+    (let* ((lim (if (fx< bpp rb) bpp rb))
+           ((c0 !u8-vec) (u8-vec-byte-op 1 cb 0 cur coff prev poff lim)))
+      (if (fx>= lim rb) c0
+        (let* ((done (fx+ lim (fxand (fx- rb lim) -8)))
+               ((c1 !u8-vec) (paeth-wide-loop! c0 cur coff prev poff bpp lim done)))
+          (if (fx< done rb) (paeth-gen c1 cur coff prev poff done rb bpp) c1)))))
 
   ;; Writes big-endian u32 v into affine !u8-vec out at byte offset p (non-acyclic so -Os/Wasm32 shares one compact copy).
   (def- u8-set-be32! ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
@@ -218,11 +203,12 @@
            ((o3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 o2 total 43) (fx+ total 4) 43)))
       (u8-vec-set (u8-vec-set-u32 o3 (fx+ total 12) raw-len) (fx+ total 16) 1)))
 
-  ;; Writes one filtered scanline (filter byte ft + bulk SIMD u8-vec-copy of src[soff..soff+rb)) into flat or L0-streaming out.
-  (def- emit-png-row! ((out !u8-vec) (y i64) (rb i64) (ft i64) (src &u8-vec) (soff i64)) -> !u8-vec
-    (if (fx= (u8-vec-ref out 0) 137)
+  ;; Writes one filtered scanline (filter byte ft + bulk SIMD u8-vec-copy of src[soff..soff+rb)) into flat, strip, or L0 out.
+  ;; y0 < 0 selects L0 streaming PNG buffer; y0 >= 0 writes into flat/strip buffer at relative row (y - y0).
+  (def- emit-png-row! ((out !u8-vec) (y0 i64) (y i64) (rb i64) (ft i64) (src &u8-vec) (soff i64)) -> !u8-vec
+    (if (fx< y0 0)
       (emit-l0-row! out ft src soff rb)
-      (let ((op (fx* y (fx+ rb 1))))
+      (let ((op (fx* (fx- y y0) (fx+ rb 1))))
         (u8-vec-copy (u8-vec-set out op ft) (fx+ op 1) src soff rb))))
 
   ;; Resolves row y backing buffer without pair allocation on flat storage (crows == 0).
@@ -233,13 +219,13 @@
   (def- row-off ((crows i64) (rb i64) (y i64)) -> i64
     (if (fx= crows 0) (fx* y rb) (fx* (fxmod y crows) rb)))
 
-  ;; Self-tail-recursive adaptive row filter state machine into pre-sized !u8-vec out (flat scanlines or direct L0 PNG stream):
+  ;; Self-tail-recursive adaptive row filter over [y..y1) into pre-sized !u8-vec out (shared by seq, L0, and parallel strips).
   ;; step: 0=None, 1=Sub, 2=Up (y>0), 3=Avg (emits on y=0), 4=Paeth + emit winner (y>0).
-  (def- filter-adaptive-rows ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
-                              (bpp i64) (bb !u8-vec) (cb !u8-vec) (sc !u8-vec) (c128 u8-vec)
-                              (y i64) (h i64) (step i64) (bft i64) (bc i64)) -> str
-    (if (fx>= y h)
-      (if (fx= (u8-vec-ref out 0) 137) (finish-png-l0! out) (bytes-from-tvec out 0 (fx* h (fx+ rb 1))))
+  (def- filter-adaptive! ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                          (bpp i64) (bb !u8-vec) (cb !u8-vec) (sc !u8-vec) (pa !u8-vec) (c128 u8-vec)
+                          (y0 i64) (y i64) (y1 i64) (step i64) (bft i64) (bc i64)) -> !u8-vec
+    (if (fx>= y y1)
+      out
       (let* ((cur (row-buf bytes chunks crows y)) (coff (row-off crows rb y)) (hp (fx> y 0))
              (simd? (fx<= rb 65536)) (rb128 (fxshl rb 7)))
         (cond
@@ -247,9 +233,33 @@
            (let* (((sc0 !u8-vec) (if simd? (fill-abs-cost sc c128 cur coff rb) sc))
                   (c0 (if simd? (fx- rb128 (u8-vec-sum sc0)) (score-abs-scalar cur coff (fx+ coff rb) 0))))
              (if (fx= c0 0)
-               (filter-adaptive-rows (emit-png-row! out y rb 0 cur coff)
-                                     bytes chunks crows rb bpp bb cb sc0 c128 (fx+ y 1) h 0 0 0)
-               (filter-adaptive-rows out bytes chunks crows rb bpp bb cb sc0 c128 y h 1 0 c0))))
+               (filter-adaptive! (emit-png-row! out y0 y rb 0 cur coff)
+                                 bytes chunks crows rb bpp bb cb sc0 pa c128 y0 (fx+ y 1) y1 0 0 0)
+               (filter-adaptive! out bytes chunks crows rb bpp bb cb sc0 pa c128 y0 y y1 1 0 c0))))
+          ((fx= step 4)
+           (let* ((prev (row-buf bytes chunks crows (fx- y 1))) (poff (row-off crows rb (fx- y 1))))
+             (if (and simd? (fx>= (fx- rb bpp) 8))
+               (let* ((n8 (fxand (fx- rb bpp) -8)) (done (fx+ bpp n8))
+                      ((lo1 !u8-vec) (u8-vec-byte-op 4 sc 0 cur coff prev (fx+ poff bpp) n8))
+                      ((hi1 !u8-vec) (u8-vec-byte-op 5 pa 0 cur coff prev (fx+ poff bpp) n8))
+                      ((pr1 !u8-vec) (paeth-lohi-dn! (u8-vec-copy cb 0 prev poff n8) lo1 hi1 (fx- n8 8)))
+                      ((cb1 !u8-vec) (u8-vec-byte-op 1 (u8-vec-byte-op 1 lo1 bpp cur (fx+ coff bpp) pr1 0 n8) 0 cur coff prev poff bpp))
+                      ((cb2 !u8-vec) (if (fx< done rb) (paeth-gen cb1 cur coff prev poff done rb bpp) cb1))
+                      ((sc1 !u8-vec) (fill-abs-cost pr1 c128 cb2 0 rb))
+                      (c1 (fx- rb128 (u8-vec-sum sc1))))
+                 (if (fx< c1 bc)
+                   (filter-adaptive! (emit-png-row! out y0 y rb 4 cb2 0)
+                                     bytes chunks crows rb bpp cb2 bb sc1 hi1 c128 y0 (fx+ y 1) y1 0 0 0)
+                   (let (((o1 !u8-vec) (if (fx= bft 0) (emit-png-row! out y0 y rb 0 cur coff) (emit-png-row! out y0 y rb bft bb 0))))
+                     (filter-adaptive! o1 bytes chunks crows rb bpp bb cb2 sc1 hi1 c128 y0 (fx+ y 1) y1 0 0 0))))
+               (let* (((cb1 !u8-vec) (fill-paeth-scalar cb cur coff prev poff rb bpp))
+                      ((sc1 !u8-vec) (if simd? (fill-abs-cost sc c128 cb1 0 rb) sc))
+                      (c1 (if simd? (fx- rb128 (u8-vec-sum sc1)) (score-abs-scalar cb1 0 rb 0))))
+                 (if (fx< c1 bc)
+                   (filter-adaptive! (emit-png-row! out y0 y rb 4 cb1 0)
+                                     bytes chunks crows rb bpp cb1 bb sc1 pa c128 y0 (fx+ y 1) y1 0 0 0)
+                   (let (((o1 !u8-vec) (if (fx= bft 0) (emit-png-row! out y0 y rb 0 cur coff) (emit-png-row! out y0 y rb bft bb 0))))
+                     (filter-adaptive! o1 bytes chunks crows rb bpp bb cb1 sc1 pa c128 y0 (fx+ y 1) y1 0 0 0)))))))
           (t
            (let* ((prev (if hp (row-buf bytes chunks crows (fx- y 1)) cur))
                   (poff (if hp (row-off crows rb (fx- y 1)) coff))
@@ -257,54 +267,71 @@
                    (cond
                      ((fx= step 1) (fill-sub cb cur coff rb bpp))
                      ((fx= step 2) (fill-up cb cur coff prev poff rb))
-                     ((fx= step 3) (fill-avg cb cur coff prev poff hp rb bpp))
-                     (t (fill-paeth cb cur coff prev poff rb bpp (fx= crows 0)))))
+                     (t (fill-avg cb cur coff prev poff hp rb bpp))))
                   ((sc1 !u8-vec) (if simd? (fill-abs-cost sc c128 cb1 0 rb) sc))
                   (c1 (if simd? (fx- rb128 (u8-vec-sum sc1)) (score-abs-scalar cb1 0 rb 0)))
-                  (done? (or (fx= step 4) (and (fx= step 3) (not hp))))
+                  (done? (and (fx= step 3) (not hp)))
                   (nxt (if (and (fx= step 1) (not hp)) 3 (fx+ step 1))))
              (cond
                ((or (fx= c1 0) (and done? (fx< c1 bc)))
-                (filter-adaptive-rows (emit-png-row! out y rb step cb1 0)
-                                      bytes chunks crows rb bpp cb1 bb sc1 c128 (fx+ y 1) h 0 0 0))
+                (filter-adaptive! (emit-png-row! out y0 y rb step cb1 0)
+                                  bytes chunks crows rb bpp cb1 bb sc1 pa c128 y0 (fx+ y 1) y1 0 0 0))
                (done?
-                (let (((o1 !u8-vec) (if (fx= bft 0) (emit-png-row! out y rb 0 cur coff) (emit-png-row! out y rb bft bb 0))))
-                  (filter-adaptive-rows o1 bytes chunks crows rb bpp bb cb1 sc1 c128 (fx+ y 1) h 0 0 0)))
-               ((fx< c1 bc) (filter-adaptive-rows out bytes chunks crows rb bpp cb1 bb sc1 c128 y h nxt step c1))
-               (t (filter-adaptive-rows out bytes chunks crows rb bpp bb cb1 sc1 c128 y h nxt bft bc)))))))))
+                (let (((o1 !u8-vec) (if (fx= bft 0) (emit-png-row! out y0 y rb 0 cur coff) (emit-png-row! out y0 y rb bft bb 0))))
+                  (filter-adaptive! o1 bytes chunks crows rb bpp bb cb1 sc1 pa c128 y0 (fx+ y 1) y1 0 0 0)))
+               ((fx< c1 bc) (filter-adaptive! out bytes chunks crows rb bpp cb1 bb sc1 pa c128 y0 y y1 nxt step c1))
+               (t (filter-adaptive! out bytes chunks crows rb bpp bb cb1 sc1 pa c128 y0 y y1 nxt bft bc)))))))))
 
-  ;; Self-tail-recursive fixed-mode filter (0=None, 1=Sub, 2=Up, 3=Avg, 4=Paeth) into pre-sized !u8-vec out.
-  (def- filter-fixed-rows ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
-                           (bpp i64) (fmode i64) (cb !u8-vec) (y i64) (h i64)) -> str
-    (if (fx>= y h)
-      (if (fx= (u8-vec-ref out 0) 137) (finish-png-l0! out) (bytes-from-tvec out 0 (fx* h (fx+ rb 1))))
-      (let* ((cur (row-buf bytes chunks crows y))
-             (coff (row-off crows rb y))
-             (hp (fx> y 0))
+  ;; Self-tail-recursive fixed-mode filter over [y..y1) into pre-sized !u8-vec out (shared by seq, L0, and parallel strips).
+  (def- filter-fixed! ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                       (bpp i64) (fmode i64) (cb !u8-vec) (lo !u8-vec) (hi !u8-vec)
+                       (y0 i64) (y i64) (y1 i64)) -> !u8-vec
+    (if (fx>= y y1)
+      out
+      (let* ((cur (row-buf bytes chunks crows y)) (coff (row-off crows rb y)) (hp (fx> y 0))
              (prev (if hp (row-buf bytes chunks crows (fx- y 1)) cur))
              (poff (if hp (row-off crows rb (fx- y 1)) coff)))
-        (if (or (fx= fmode 0) (and (fx= fmode 2) (not hp)))
-          (filter-fixed-rows (emit-png-row! out y rb fmode cur coff) bytes chunks crows rb bpp fmode cb (fx+ y 1) h)
-          (let (((cb1 !u8-vec)
-                 (cond
-                   ((or (fx= fmode 1) (and (fx= fmode 4) (not hp))) (fill-sub cb cur coff rb bpp))
-                   ((fx= fmode 2) (fill-up cb cur coff prev poff rb))
-                   ((fx= fmode 3) (fill-avg cb cur coff prev poff hp rb bpp))
-                   (t (fill-paeth cb cur coff prev poff rb bpp (fx= crows 0))))))
-            (filter-fixed-rows (emit-png-row! out y rb fmode cb1 0) bytes chunks crows rb bpp fmode cb1 (fx+ y 1) h))))))
+        (cond
+          ((or (fx= fmode 0) (and (fx= fmode 2) (not hp)))
+           (filter-fixed! (emit-png-row! out y0 y rb fmode cur coff) bytes chunks crows rb bpp fmode cb lo hi y0 (fx+ y 1) y1))
+          ((and (fx= fmode 4) hp (fx<= rb 65536) (fx>= (fx- rb bpp) 8))
+           (let* ((n8 (fxand (fx- rb bpp) -8)) (done (fx+ bpp n8))
+                  ((lo1 !u8-vec) (u8-vec-byte-op 4 lo 0 cur coff prev (fx+ poff bpp) n8))
+                  ((hi1 !u8-vec) (u8-vec-byte-op 5 hi 0 cur coff prev (fx+ poff bpp) n8))
+                  ((pr1 !u8-vec) (paeth-lohi-dn! (u8-vec-copy cb 0 prev poff n8) lo1 hi1 (fx- n8 8)))
+                  ((cb1 !u8-vec) (u8-vec-byte-op 1 (u8-vec-byte-op 1 lo1 bpp cur (fx+ coff bpp) pr1 0 n8) 0 cur coff prev poff bpp))
+                  ((cb2 !u8-vec) (if (fx< done rb) (paeth-gen cb1 cur coff prev poff done rb bpp) cb1)))
+             (filter-fixed! (emit-png-row! out y0 y rb 4 cb2 0) bytes chunks crows rb bpp fmode cb2 pr1 hi1 y0 (fx+ y 1) y1)))
+          (t
+           (let (((cb1 !u8-vec)
+                  (cond
+                    ((or (fx= fmode 1) (and (fx= fmode 4) (not hp))) (fill-sub cb cur coff rb bpp))
+                    ((fx= fmode 2) (fill-up cb cur coff prev poff rb))
+                    ((fx= fmode 3) (fill-avg cb cur coff prev poff hp rb bpp))
+                    (t (fill-paeth-scalar cb cur coff prev poff rb bpp)))))
+             (filter-fixed! (emit-png-row! out y0 y rb fmode cb1 0) bytes chunks crows rb bpp fmode cb1 lo hi y0 (fx+ y 1) y1)))))))
 
-  ;; Filters all h scanlines into pre-sized !u8-vec out according to filter-mode (-1 = adaptive, 0..4 = fixed).
-  ;; Bounds SIMD cost scratch vectors to <= 64 KiB so wide single-row images stay within Wasm32 memory caps.
+  ;; Filters row range [y0..y1) into pre-sized !u8-vec out (emit-y0 < 0 for L0 PNG stream, else relative row base y0).
+  ;; Bounds SIMD scratch vectors to <= 64 KiB so wide single-row images stay within Wasm32 memory caps.
+  (def- filter-range! ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
+                       (bpp i64) (fmode i64) (emit-y0 i64) (y0 i64) (y1 i64)) -> !u8-vec
+    (let* ((tlen (if (fx<= rb 65536) rb 65536))
+           (plen (if (and (fx= fmode 4) (fx<= rb 65536)) rb 1)))
+      (if (fx< fmode 0)
+        (filter-adaptive! out bytes chunks crows rb bpp
+                          (u8-vec-make rb 0) (u8-vec-make rb 0)
+                          (u8-vec-make tlen 0) (u8-vec-make tlen 0) (u8-vec-make tlen 128)
+                          emit-y0 y0 y1 0 0 0)
+        (filter-fixed! out bytes chunks crows rb bpp fmode
+                       (u8-vec-make (if (fx= fmode 0) 1 rb) 0)
+                       (u8-vec-make plen 0) (u8-vec-make plen 0) emit-y0 y0 y1))))
+
+  ;; Filters all h scanlines into pre-sized !u8-vec out and finalizes L0 PNG or freezes filtered scanlines.
   (def- filter-all-rows ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
                          (bpp i64) (fmode i64) (h i64)) -> str
-    (let* ((tlen (if (fx<= rb 65536) rb 65536))
-           (blen (fx+ rb 1)))
-      (if (fx< fmode 0)
-        (filter-adaptive-rows out bytes chunks crows rb bpp
-                              (u8-vec-make blen 0) (u8-vec-make blen 0)
-                              (u8-vec-make tlen 0) (u8-vec-make tlen 128) 0 h 0 0 0)
-        (filter-fixed-rows out bytes chunks crows rb bpp fmode
-                           (u8-vec-make (if (fx= fmode 0) 1 blen) 0) 0 h))))
+    (let* ((l0? (fx= (u8-vec-ref out 0) 137))
+           ((o1 !u8-vec) (filter-range! out bytes chunks crows rb bpp fmode (if l0? -1 0) 0 h)))
+      (if l0? (finish-png-l0! o1) (bytes-from-tvec o1 0 (fx* h (fx+ rb 1))))))
 
   ;; Appends a big-endian 32-bit unsigned integer to affine strbuf sb.
   (def- push-be32 ((sb !strbuf) (v i64)) -> !strbuf
@@ -432,83 +459,11 @@
   ;; Freezes affine !u8-vec into immutable u8-vec for pmap-vec strip handoff.
   (def- freeze-u8-png ((v !u8-vec)) -> u8-vec v)
 
-  ;; Emits one filtered row into a local strip !u8-vec at relative row index (y - y0).
-  (def- emit-strip-row! ((out !u8-vec) (ry i64) (rb i64) (ft i64) (src &u8-vec) (soff i64)) -> !u8-vec
-    (let ((op (fx* ry (fx+ rb 1))))
-      (u8-vec-copy (u8-vec-set out op ft) (fx+ op 1) src soff rb)))
-
-  ;; Self-tail-recursive adaptive filter for row strip [y0..y1) into local !u8-vec out (bit-exact with filter-adaptive-rows).
-  (def- filter-adaptive-strip! ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
-                                (bpp i64) (bb !u8-vec) (cb !u8-vec) (sc !u8-vec) (c128 u8-vec)
-                                (y0 i64) (y i64) (y1 i64) (step i64) (bft i64) (bc i64)) -> u8-vec
-    (if (fx>= y y1)
-      (freeze-u8-png out)
-      (let* ((cur (row-buf bytes chunks crows y)) (coff (row-off crows rb y)) (hp (fx> y 0))
-             (ry (fx- y y0)) (simd? (fx<= rb 65536)) (rb128 (fxshl rb 7)))
-        (cond
-          ((fx= step 0)
-           (let* (((sc0 !u8-vec) (if simd? (fill-abs-cost sc c128 cur coff rb) sc))
-                  (c0 (if simd? (fx- rb128 (u8-vec-sum sc0)) (score-abs-scalar cur coff (fx+ coff rb) 0))))
-             (if (fx= c0 0)
-               (filter-adaptive-strip! (emit-strip-row! out ry rb 0 cur coff)
-                                       bytes chunks crows rb bpp bb cb sc0 c128 y0 (fx+ y 1) y1 0 0 0)
-               (filter-adaptive-strip! out bytes chunks crows rb bpp bb cb sc0 c128 y0 y y1 1 0 c0))))
-          (t
-           (let* ((prev (if hp (row-buf bytes chunks crows (fx- y 1)) cur))
-                  (poff (if hp (row-off crows rb (fx- y 1)) coff))
-                  ((cb1 !u8-vec)
-                   (cond
-                     ((fx= step 1) (fill-sub cb cur coff rb bpp))
-                     ((fx= step 2) (fill-up cb cur coff prev poff rb))
-                     ((fx= step 3) (fill-avg cb cur coff prev poff hp rb bpp))
-                     (t (fill-paeth cb cur coff prev poff rb bpp (fx= crows 0)))))
-                  ((sc1 !u8-vec) (if simd? (fill-abs-cost sc c128 cb1 0 rb) sc))
-                  (c1 (if simd? (fx- rb128 (u8-vec-sum sc1)) (score-abs-scalar cb1 0 rb 0)))
-                  (done? (or (fx= step 4) (and (fx= step 3) (not hp))))
-                  (nxt (if (and (fx= step 1) (not hp)) 3 (fx+ step 1))))
-             (cond
-               ((or (fx= c1 0) (and done? (fx< c1 bc)))
-                (filter-adaptive-strip! (emit-strip-row! out ry rb step cb1 0)
-                                        bytes chunks crows rb bpp cb1 bb sc1 c128 y0 (fx+ y 1) y1 0 0 0))
-               (done?
-                (let (((o1 !u8-vec) (if (fx= bft 0) (emit-strip-row! out ry rb 0 cur coff) (emit-strip-row! out ry rb bft bb 0))))
-                  (filter-adaptive-strip! o1 bytes chunks crows rb bpp bb cb1 sc1 c128 y0 (fx+ y 1) y1 0 0 0)))
-               ((fx< c1 bc) (filter-adaptive-strip! out bytes chunks crows rb bpp cb1 bb sc1 c128 y0 y y1 nxt step c1))
-               (t (filter-adaptive-strip! out bytes chunks crows rb bpp bb cb1 sc1 c128 y0 y y1 nxt bft bc)))))))))
-
-  ;; Self-tail-recursive fixed-mode filter for row strip [y0..y1) into local !u8-vec out (bit-exact with filter-fixed-rows).
-  (def- filter-fixed-strip! ((out !u8-vec) (bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
-                             (bpp i64) (fmode i64) (cb !u8-vec) (y0 i64) (y i64) (y1 i64)) -> u8-vec
-    (if (fx>= y y1)
-      (freeze-u8-png out)
-      (let* ((cur (row-buf bytes chunks crows y)) (coff (row-off crows rb y))
-             (hp (fx> y 0)) (ry (fx- y y0))
-             (prev (if hp (row-buf bytes chunks crows (fx- y 1)) cur))
-             (poff (if hp (row-off crows rb (fx- y 1)) coff)))
-        (if (or (fx= fmode 0) (and (fx= fmode 2) (not hp)))
-          (filter-fixed-strip! (emit-strip-row! out ry rb fmode cur coff)
-                               bytes chunks crows rb bpp fmode cb y0 (fx+ y 1) y1)
-          (let (((cb1 !u8-vec)
-                 (cond
-                   ((or (fx= fmode 1) (and (fx= fmode 4) (not hp))) (fill-sub cb cur coff rb bpp))
-                   ((fx= fmode 2) (fill-up cb cur coff prev poff rb))
-                   ((fx= fmode 3) (fill-avg cb cur coff prev poff hp rb bpp))
-                   (t (fill-paeth cb cur coff prev poff rb bpp (fx= crows 0))))))
-            (filter-fixed-strip! (emit-strip-row! out ry rb fmode cb1 0)
-                                 bytes chunks crows rb bpp fmode cb1 y0 (fx+ y 1) y1))))))
-
   ;; Filters row strip [y0..y1) into a tight local u8-vec of (y1 - y0) * (rb + 1) bytes.
   (def- filter-strip-u8 ((bytes u8-vec) (chunks (vec u8-vec)) (crows i64) (rb i64)
                           (bpp i64) (fmode i64) (y0 i64) (y1 i64)) -> u8-vec
-    (let* ((tlen (if (fx<= rb 65536) rb 65536))
-           (blen (fx+ rb 1))
-           ((out !u8-vec) (u8-vec-make (fx* (fx- y1 y0) (fx+ rb 1)) 0)))
-      (if (fx< fmode 0)
-        (filter-adaptive-strip! out bytes chunks crows rb bpp
-                                (u8-vec-make blen 0) (u8-vec-make blen 0)
-                                (u8-vec-make tlen 0) (u8-vec-make tlen 128) y0 y0 y1 0 0 0)
-        (filter-fixed-strip! out bytes chunks crows rb bpp fmode
-                             (u8-vec-make (if (fx= fmode 0) 1 blen) 0) y0 y0 y1))))
+    (freeze-u8-png
+      (filter-range! (u8-vec-make (fx* (fx- y1 y0) (fx+ rb 1)) 0) bytes chunks crows rb bpp fmode y0 y0 y1)))
 
   ;; Splits [lo..hi) into nc balanced non-empty (y0 . y1) row ranges.
   (def- png-split-rows ((lo i64) (hi i64) (nc i64) (ci i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
