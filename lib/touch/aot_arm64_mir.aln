@@ -42,6 +42,65 @@
       ((equal (car (car env)) name) (res/Some (cdr (car env))))
       (t (lookup-var (cdr env) name))))
 
+  ;; Fixnum proof for a list that reaches the result only when every item does.
+  (def- all-known-fix? ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> bool
+    (cond ((null es) t)
+          ((known-fix? (car es) env st) (all-known-fix? (cdr es) env st))
+          (t nil)))
+
+  ;; Case arms bind nothing, so the caller's environment stays valid in each one.
+  (def- case-known-fix? ((arms (list fe/MirCaseArm)) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> bool
+    (cond ((null arms) t)
+          ((known-fix? (fe/mircasearm-body (car arms)) env st) (case-known-fix? (cdr arms) env st))
+          (t nil)))
+
+  ;; The last progn value, without letting an empty progn claim a proof.
+  (def- progn-known-fix? ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> bool
+    (cond ((null es) nil)
+          ((null (cdr es)) (known-fix? (car es) env st))
+          (t (progn-known-fix? (cdr es) env st))))
+
+  ;; True when e can only yield a tagged fixnum here. A variable is proved by
+  ;; the checks that already ran on its home; matches and lets fall back to the
+  ;; closed check in aot_arm64_opt because their bindings can shadow outer names.
+  ;; Declared types are never a proof, so every unchecked value keeps its trap.
+  (def- known-fix? ((e fe/MirExpr) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> bool
+    (match e
+      ((fe/MEVar nm)
+       (match (lookup-var env nm) ((res/Some loc) (em/loc-fix? st loc)) ((res/None) nil)))
+      ((fe/MEIf _ a b) (and (known-fix? a env st) (known-fix? b env st)))
+      ((fe/MECase _ arms d) (and (known-fix? d env st) (case-known-fix? arms env st)))
+      ((fe/MEProgn es) (progn-known-fix? es env st))
+      ((fe/MEAnd es) (and (not (null es)) (all-known-fix? es env st)))
+      ((fe/MEOr es) (and (not (null es)) (all-known-fix? es env st)))
+      ((fe/MEStructGet _ fidx _) (= fidx 255))
+      (_ (opt/expr-is-known-fixnum? e))))
+
+  ;; Record that e passed a tag check, when e is a variable that is used again.
+  (def- note-fix ((e fe/MirExpr) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/FnEmit
+    (match e
+      ((fe/MEVar nm)
+       (match (lookup-var env nm) ((res/Some loc) (em/mark-fix st loc)) ((res/None) st)))
+      (_ st)))
+
+  ;; Forget proofs made on a path that does not dominate this point.
+  (def- reset-fix ((st em/FnEmit) (mask i64)) -> em/FnEmit
+    (em/fnemit-with-fix-mask st mask))
+
+  ;; The callee-saved register that already holds variable e, or -1.
+  (def- var-reg ((e fe/MirExpr) (env (list (pair str em/VarLoc)))) -> i64
+    (match e
+      ((fe/MEVar nm) (match (lookup-var env nm) ((res/Some (em/LocReg r)) r) (_ -1)))
+      (_ -1)))
+
+  ;; The register lower-src leaves e in: its home, or x0 for a computed value.
+  (def- src-reg ((e fe/MirExpr) (env (list (pair str em/VarLoc)))) -> i64
+    (let ((r (var-reg e env))) (if (>= r 0) r 0)))
+
+  ;; Evaluate one operand into (src-reg e env), without a copy when it has a home register.
+  (def- lower-src ((e fe/MirExpr) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+    (if (>= (var-reg e env) 0) (em/LowOk st) (lower-expr e env st nil)))
+
   ;; Load a pure leaf expression directly into register rd with zero stack traffic.
   (def- lower-atom-to-reg ((e fe/MirExpr) (rd i64) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
     (match e
@@ -54,29 +113,72 @@
          ((res/Some loc) (em/LowOk (em/emit-load-loc st rd loc)))))
       (_ (em/LowErr (p/AM-ERR-VERIFY) "aot_arm64: expected atom"))))
 
-  ;; Evaluate (lhs, rhs) into (x1, x0) with zero stack spills whenever rhs is an atom.
+  ;; Evaluate (lhs, rhs) into (x1, x0) with zero stack spills whenever either is an atom.
+  ;; Atoms cannot trap or change state, so a leading atom may load after rhs.
   (def- lower-pair-x1-x0 ((lhs fe/MirExpr) (rhs fe/MirExpr)
                           (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
-    (if (opt/expr-is-atom? rhs)
-      (if (opt/expr-is-atom? lhs)
-        (match (lower-atom-to-reg lhs 1 env st)
-          ((em/LowErr c m) (em/LowErr c m))
-          ((em/LowOk s1) (lower-atom-to-reg rhs 0 env s1)))
-        (match (lower-expr lhs env st nil)
-          ((em/LowErr c m) (em/LowErr c m))
-          ((em/LowOk s1) (lower-atom-to-reg rhs 0 env (em/emit-w s1 (enc/ins-mov 1 0))))))
-      (match (lower-expr lhs env st nil)
-        ((em/LowErr c m) (em/LowErr c m))
-        ((em/LowOk s1)
-         (let* ((saved-slot (em/fnemit-cur-slot s1))
-                (saved-mask (em/fnemit-reg-mask s1))
-                (ar (em/alloc-var s1))
-                (loc (cdr ar))
-                (s2 (em/emit-store-loc (car ar) 0 loc)))
-           (match (lower-expr rhs env s2 nil)
-             ((em/LowErr c m) (em/LowErr c m))
-             ((em/LowOk s3)
-              (em/LowOk (em/restore-scope (em/emit-load-loc s3 1 loc) saved-slot saved-mask)))))))))
+    (cond
+      ((opt/expr-is-atom? lhs)
+       (match (lower-expr rhs env st nil)
+         ((em/LowErr c m) (em/LowErr c m))
+         ((em/LowOk s1) (lower-atom-to-reg lhs 1 env s1))))
+      ((opt/expr-is-atom? rhs)
+       (match (lower-expr lhs env st nil)
+         ((em/LowErr c m) (em/LowErr c m))
+         ((em/LowOk s1) (lower-atom-to-reg rhs 0 env (em/emit-w s1 (enc/ins-mov 1 0))))))
+      (t
+       (match (lower-pair-staged lhs rhs env st)
+         ((PairErr c m) (em/LowErr c m))
+         ((PairOk s1 l _) (em/LowOk (if (= l 1) s1 (em/emit-w s1 (enc/ins-mov 1 l)))))))))
+
+  ;; An evaluated operand pair: lhs in register l, rhs in register r.
+  (data PairRes
+    (PairOk (st em/FnEmit) (l i64) (r i64))
+    (PairErr (code i64) (msg str)))
+
+  ;; Hold a computed lhs in a home while a computed rhs lands in x0.
+  (def- lower-pair-staged ((lhs fe/MirExpr) (rhs fe/MirExpr)
+                           (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> PairRes
+    (match (lower-expr lhs env st nil)
+      ((em/LowErr c m) (PairErr c m))
+      ((em/LowOk s1)
+       (let* ((saved-slot (em/fnemit-cur-slot s1))
+              (saved-mask (em/fnemit-reg-mask s1))
+              (ar (em/alloc-var s1))
+              (loc (cdr ar)))
+         (match (lower-expr rhs env (em/emit-store-loc (car ar) 0 loc) nil)
+           ((em/LowErr c m) (PairErr c m))
+           ((em/LowOk s3)
+            (match loc
+              ((em/LocReg r) (PairOk (em/restore-scope s3 saved-slot saved-mask) r 0))
+              ((em/LocStack _)
+               (PairOk (em/restore-scope (em/emit-load-loc s3 1 loc) saved-slot saved-mask) 1 0)))))))))
+
+  ;; Load atom e into scratch register rd unless it already has a home register.
+  (def- lower-atom-src ((e fe/MirExpr) (rd i64) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+    (if (>= (var-reg e env) 0) (em/LowOk st) (lower-atom-to-reg e rd env st)))
+
+  ;; Evaluate an operand pair into any two registers. Used where the operation
+  ;; does not fix them, which saves the copies lower-pair-x1-x0 has to make.
+  (def- lower-pair-regs ((lhs fe/MirExpr) (rhs fe/MirExpr)
+                         (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> PairRes
+    (let ((lr (var-reg lhs env)) (rr (var-reg rhs env)))
+      (cond
+        ((opt/expr-is-atom? lhs)
+         (match (if (>= rr 0) (em/LowOk st) (lower-expr rhs env st nil))
+           ((em/LowErr c m) (PairErr c m))
+           ((em/LowOk s1)
+            (match (lower-atom-src lhs 1 env s1)
+              ((em/LowErr c m) (PairErr c m))
+              ((em/LowOk s2) (PairOk s2 (if (>= lr 0) lr 1) (if (>= rr 0) rr 0)))))))
+        ((opt/expr-is-atom? rhs)
+         (match (lower-expr lhs env st nil)
+           ((em/LowErr c m) (PairErr c m))
+           ((em/LowOk s1)
+            (match (lower-atom-src rhs 1 env s1)
+              ((em/LowErr c m) (PairErr c m))
+              ((em/LowOk s2) (PairOk s2 0 (if (>= rr 0) rr 1)))))))
+        (t (lower-pair-staged lhs rhs env st)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Control flow, fused compare-and-branch & register-scoped let/case/match
@@ -157,24 +259,40 @@
                  ((em/LowOk st1)
                   (lower-into-slots-pair (cdr exs) env st1 slot nil 0))))))))))
 
+  ;; The stack home of variable e, when it has one.
+  (def- var-stack-loc ((e fe/MirExpr) (env (list (pair str em/VarLoc)))) -> (res/Option em/VarLoc)
+    (match e
+      ((fe/MEVar nm)
+       (match (lookup-var env nm)
+         ((res/Some (em/LocStack s)) (res/Some (em/LocStack s)))
+         (_ (res/None))))
+      (_ (res/None))))
+
   ;; Given known source reg r1 for args[0], STP-pack with args[1] when it is
   ;; already direct/cached or can be materialized into a free cache reg.
   (def- lower-into-slots-pair ((rest (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
                                (st em/FnEmit) (slot i64)
                                (cache (list (pair opt/LitKey i64))) (r1 i64)) -> em/LowRes
-    (if (or (null rest) (> slot 63))
+    (if (or (null rest) (> (em/slot-word slot) 63))
       (lower-into-slots-c rest env (em/emit-store-slot st r1 slot) (+ slot 1) cache)
       (let ((r2 (slot-direct-reg-cached (car rest) env cache)))
         (if (>= r2 0)
           (lower-into-slots-c (cdr rest) env
-            (em/emit-w st (enc/ins-stp r1 r2 21 slot)) (+ slot 2) cache)
+            (em/emit-w st (enc/ins-stp r1 r2 31 (em/slot-word slot))) (+ slot 2) cache)
           (let ((cr2 (try-cache-lit (car rest) st cache)))
             (if (>= (cacheres-reg cr2) 0)
               (lower-into-slots-c (cdr rest) env
-                (em/emit-w (cacheres-st cr2) (enc/ins-stp r1 (cacheres-reg cr2) 21 slot))
+                (em/emit-w (cacheres-st cr2) (enc/ins-stp r1 (cacheres-reg cr2) 31 (em/slot-word slot)))
                 (+ slot 2) (cacheres-cache cr2))
-              (lower-into-slots-c rest env
-                (em/emit-store-slot st r1 slot) (+ slot 1) cache)))))))
+              (match (var-stack-loc (car rest) env)
+                ;; A stack variable goes through x9 so that both words share one STP.
+                ((res/Some loc)
+                 (lower-into-slots-c (cdr rest) env
+                   (em/emit-w (em/emit-load-loc st 9 loc) (enc/ins-stp r1 9 31 (em/slot-word slot)))
+                   (+ slot 2) cache))
+                ((res/None)
+                 (lower-into-slots-c rest env
+                   (em/emit-store-slot st r1 slot) (+ slot 1) cache)))))))))
 
   (def- lower-let ((binds (list fe/MirBind)) (body fe/MirExpr)
                    (env (list (pair str em/VarLoc))) (st em/FnEmit) (in-tail bool)) -> em/LowRes
@@ -200,8 +318,8 @@
           (_
            (if (opt/expr-is-atom? ve)
              (let* ((ar (em/alloc-var st))
-                    (s1 (car ar))
-                    (loc (cdr ar)))
+                    (loc (cdr ar))
+                    (s1 (if (known-fix? ve env st) (em/mark-fix (car ar) loc) (car ar))))
                (match loc
                  ((em/LocReg r)
                   (match (lower-atom-to-reg ve r env s1)
@@ -223,7 +341,8 @@
                ((em/LowErr c m) (em/LowErr c m))
                ((em/LowOk st1)
                 (let* ((ar (em/alloc-var st1))
-                       (st2 (em/emit-store-loc (car ar) 0 (cdr ar)))
+                       (st2a (em/emit-store-loc (car ar) 0 (cdr ar)))
+                       (st2 (if (known-fix? ve env st1) (em/mark-fix st2a (cdr ar)) st2a))
                        (env1 (cons (cons nm (cdr ar)) env)))
                   (lower-let-loop (cdr binds) body env1 st2 in-tail saved-slot saved-mask))))))))))
 
@@ -244,127 +363,153 @@
       ((= cc (enc/cc-gt)) (enc/cc-lt))
       (t (enc/cc-le))))
 
-  ;; Emit single-instruction CMP/CMN comparing tagged x0 against immediate i59 v in [-511, 511].
-  (def- emit-cmp-i59-imm ((st em/FnEmit) (v i64)) -> em/FnEmit
-    (em/emit-w st (if (>= v 0) (enc/ins-cmp-imm 0 (* v 8)) (enc/ins-cmn-imm 0 (* (- 0 v) 8)))))
+  ;; Emit single-instruction CMP/CMN comparing tagged register r against immediate i59 v in [-511, 511].
+  (def- emit-cmp-i59-imm ((st em/FnEmit) (r i64) (v i64)) -> em/FnEmit
+    (em/emit-w st (if (>= v 0) (enc/ins-cmp-imm r (* v 8)) (enc/ins-cmn-imm r (* (- 0 v) 8)))))
 
-  ;; Emit tag check on x0 (only when `e` is not statically known to be a fixnum).
-  (def- emit-check-fixnum-x0 ((st em/FnEmit) (known-fix? bool)) -> em/FnEmit
-    (if known-fix? st (em/emit-br-trap-inv (em/emit-w st (enc/ins-tst-7 0)) (enc/cc-ne))))
+  ;; Trap INVALID unless register r is tagged as a fixnum.
+  (def- emit-tag-trap ((st em/FnEmit) (r i64)) -> em/FnEmit
+    (em/emit-br-trap-inv (em/emit-w st (enc/ins-tst-7 r)) (enc/cc-ne)))
 
-  ;; Emit tag check on (x1, x0) skipping already-proven fixnum operand(s).
-  (def- emit-check-fixnum-pair ((st em/FnEmit) (l-fix? bool) (r-fix? bool)) -> em/FnEmit
-    (cond
-      ((and l-fix? r-fix?) st)
-      (l-fix? (em/emit-br-trap-inv (em/emit-w st (enc/ins-tst-7 0)) (enc/cc-ne)))
-      (r-fix? (em/emit-br-trap-inv (em/emit-w st (enc/ins-tst-7 1)) (enc/cc-ne)))
-      (t (em/emit-br-trap-inv (em/emit-w (em/emit-w st (enc/ins-orr-reg 9 1 0)) (enc/ins-tst-7 9)) (enc/cc-ne)))))
+  ;; Tag check on operand e held in register r, skipped when it is already proved.
+  (def- check-fix ((st em/FnEmit) (r i64) (e fe/MirExpr) (env (list (pair str em/VarLoc)))) -> em/FnEmit
+    (if (known-fix? e env st) st (note-fix e env (emit-tag-trap st r))))
 
-  ;; Fast 2..4-insn compare-and-branch against a small constant fixnum v (-511 <= v <= 511):
-  ;; skips loading v into a second register, skips ORR, and elides tst #7 on known fixnums.
-  (def- emit-cmp-const-falsy ((e fe/MirExpr) (cc i64) (v i64)
-                              (env (list (pair str em/VarLoc)))
-                              (st em/FnEmit) (false-lbl i64)) -> em/LowRes
-    (low-map (lower-expr e env st nil)
-             s1 (em/emit-bcond (emit-cmp-i59-imm (emit-check-fixnum-x0 s1 (opt/expr-is-known-fixnum? e)) v)
-                              (enc/cc-invert cc) false-lbl)))
+  ;; Tag check on both operands of a pair, one test when neither is proved.
+  (def- check-fix-pair ((st em/FnEmit) (lr i64) (l fe/MirExpr) (rr i64) (r fe/MirExpr)
+                        (env (list (pair str em/VarLoc)))) -> em/FnEmit
+    (if (or (= lr rr) (known-fix? l env st) (known-fix? r env st))
+      (check-fix (check-fix st lr l env) rr r env)
+      (note-fix r env (note-fix l env (emit-tag-trap (em/emit-w st (enc/ins-orr-reg 9 lr rr)) 9)))))
 
-  ;; Lower two compare operands into (x1, x0), check fixnum tags, and branch if comparison is falsy.
+  ;; Fast compare-and-branch against a small constant fixnum v (-511 <= v <= 511).
+  ;; The caller chooses which outcome jumps, so not/or never box a boolean first.
+  (def- emit-cmp-const-br ((e fe/MirExpr) (cc i64) (v i64)
+                           (env (list (pair str em/VarLoc)))
+                           (st em/FnEmit) (lbl i64) (falsy bool)) -> em/LowRes
+    (low-map (lower-src e env st)
+             s1 (let ((r (src-reg e env)))
+                  (em/emit-bcond (emit-cmp-i59-imm (check-fix s1 r e env) r v)
+                                 (if falsy (enc/cc-invert cc) cc) lbl))))
+
+  ;; Compare two operands after their fixnum tag checks, and jump on the chosen outcome.
   (def- lower-branch-cmp-pair ((cc i64) (l fe/MirExpr) (r fe/MirExpr)
                                (env (list (pair str em/VarLoc)))
-                               (st em/FnEmit) (false-lbl i64)) -> em/LowRes
-    (low-map (lower-pair-x1-x0 l r env st)
-             s1 (let ((s4 (emit-check-fixnum-pair s1 (opt/expr-is-known-fixnum? l) (opt/expr-is-known-fixnum? r))))
-                 (em/emit-bcond (em/emit-w s4 (enc/ins-cmp-reg 1 0)) (enc/cc-invert cc) false-lbl))))
+                               (st em/FnEmit) (lbl i64) (falsy bool)) -> em/LowRes
+    (match (lower-pair-regs l r env st)
+      ((PairErr c m) (em/LowErr c m))
+      ((PairOk s1 lr rr)
+       (em/LowOk (em/emit-bcond (em/emit-w (check-fix-pair s1 lr l rr r env) (enc/ins-cmp-reg lr rr))
+                                (if falsy (enc/cc-invert cc) cc) lbl)))))
 
-  ;; Lower comparison condition in branch position, using small-immediate fast paths when available.
-  (def- lower-branch-cmp-falsy ((cc i64) (l fe/MirExpr) (r fe/MirExpr)
-                                (env (list (pair str em/VarLoc)))
-                                (st em/FnEmit) (false-lbl i64)) -> em/LowRes
-    (match r
-      ((fe/MEInt v)
-       (if (and (>= v -511) (<= v 511))
-         (emit-cmp-const-falsy l cc v env st false-lbl)
-         (lower-branch-cmp-pair cc l r env st false-lbl)))
-      (_
-       (let ((lv (small-imm511 l)))
-         (if (>= lv -511)
-           (emit-cmp-const-falsy r (cmp-cc-swap cc) lv env st false-lbl)
-           (lower-branch-cmp-pair cc l r env st false-lbl))))))
+  ;; Lower a comparison in branch position, using small-immediate fast paths when available.
+  (def- lower-branch-cmp ((cc i64) (l fe/MirExpr) (r fe/MirExpr)
+                          (env (list (pair str em/VarLoc)))
+                          (st em/FnEmit) (lbl i64) (falsy bool)) -> em/LowRes
+    (let ((rv (small-imm511 r)) (lv (small-imm511 l)))
+      (cond
+        ((>= rv -511) (emit-cmp-const-br l cc rv env st lbl falsy))
+        ((>= lv -511) (emit-cmp-const-br r (cmp-cc-swap cc) lv env st lbl falsy))
+        (t (lower-branch-cmp-pair cc l r env st lbl falsy)))))
 
-  ;; Fallback branch-on-falsy lowering evaluating ce into x0 then branching on AM_NIL/AM_FALSE.
-  (def- lower-branch-falsy-gen ((ce fe/MirExpr) (env (list (pair str em/VarLoc)))
-                                (st em/FnEmit) (false-lbl i64)) -> em/LowRes
-    (low-map (lower-expr ce env st nil) s1 (em/emit-br-falsy s1 false-lbl)))
+  ;; Fallback branch lowering: evaluate ce, then test for AM_NIL/AM_FALSE.
+  (def- lower-branch-gen ((ce fe/MirExpr) (env (list (pair str em/VarLoc)))
+                          (st em/FnEmit) (lbl i64) (falsy bool)) -> em/LowRes
+    (low-map (lower-expr ce env st nil)
+             s1 (if falsy (em/emit-br-falsy s1 lbl) (em/emit-br-truthy s1 lbl))))
 
-  ;; Fused conditional branch: jump directly to false-lbl if cond expression is falsy.
-  (def- lower-branch-falsy ((ce fe/MirExpr) (env (list (pair str em/VarLoc)))
-                            (st em/FnEmit) (false-lbl i64)) -> em/LowRes
+  ;; Branch on the 0/1 a comparison stub returned in x0.
+  (def- emit-br-stub-bool ((st em/FnEmit) (sid i64) (lbl i64) (falsy bool)) -> em/FnEmit
+    (let ((s1 (em/emit-call-fn st sid)))
+      (if falsy (em/emit-cbz s1 0 nil lbl) (em/emit-cbnz s1 0 nil lbl))))
+
+  ;; Tag tested by a one-argument type predicate, 1 for nilp (compared whole), or -1.
+  (def- pred-tag ((op str) (args (list fe/MirExpr))) -> i64
+    (cond
+      ((not (= (len args) 1)) -1)
+      ((equal op "nilp") 1) ((equal op "intp") 0) ((equal op "strp") 2)
+      ((equal op "vecp") 3) ((equal op "structp") 4) ((equal op "pairp") 6)
+      (t -1)))
+
+  ;; Set the flags for a type predicate on register r: EQ when it holds.
+  (def- emit-pred-cmp ((st em/FnEmit) (r i64) (tag i64)) -> em/FnEmit
+    (cond
+      ((= tag 1) (em/emit-w st (enc/ins-cmp-imm r 1)))
+      ((= tag 0) (em/emit-w st (enc/ins-tst-7 r)))
+      (t (em/emit-w (em/emit-w st (enc/ins-eor-tag 9 r tag)) (enc/ins-tst-7 9)))))
+
+  ;; Jump to lbl when ce has the chosen truth value, and fall through otherwise.
+  ;; Not flips the choice. And/or fuse each operand the same way, which keeps
+  ;; evaluation order, traps and work charges while removing boxed booleans.
+  (def- lower-branch ((ce fe/MirExpr) (env (list (pair str em/VarLoc)))
+                      (st em/FnEmit) (lbl i64) (falsy bool)) -> em/LowRes
     (match ce
-      ((fe/MENot inner)
-       (low-map (lower-expr inner env st nil) s1 (em/emit-br-truthy s1 false-lbl)))
-      ((fe/MEAnd es) (lower-branch-falsy-and es env st false-lbl))
+      ((fe/MENot inner) (lower-branch inner env st lbl (not falsy)))
+      ((fe/MEAnd es) (lower-branch-sc es env st lbl falsy t))
+      ((fe/MEOr es) (lower-branch-sc es env st lbl falsy nil))
       ((fe/MEStrOp op args)
        (if (equal op "eq")
          (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                  s1 (em/emit-cbz (em/emit-err-check (em/emit-call-fn s1 (stubs/STUB-STR-EQ))) 0 nil false-lbl))
-         (lower-branch-falsy-gen ce env st false-lbl)))
+                  s1 (emit-br-stub-bool s1 (stubs/STUB-STR-EQ) lbl falsy))
+         (lower-branch-gen ce env st lbl falsy)))
       ((fe/MEBinOp op l r)
        (let ((cc (cmp-op-cc op)))
          (cond
-           ((>= cc 0) (lower-branch-cmp-falsy cc l r env st false-lbl))
-           ((equal op "=") (lower-branch-eq-falsy l r env st false-lbl))
-           (t (lower-branch-falsy-gen ce env st false-lbl)))))
+           ((>= cc 0) (lower-branch-cmp cc l r env st lbl falsy))
+           ((equal op "=") (lower-branch-eq l r env st lbl falsy))
+           (t (lower-branch-gen ce env st lbl falsy)))))
       ((fe/MEPrim op args)
-       (if (and (= (len args) 1)
-                (or (equal op "nilp") (equal op "intp") (equal op "strp")
-                    (equal op "vecp") (equal op "structp") (equal op "pairp")))
-         (low-map (lower-expr (car args) env st nil)
-                  s1 (if (equal op "nilp")
-                      (em/emit-bcond (em/emit-w s1 (enc/ins-cmp-imm 0 1)) (enc/cc-ne) false-lbl)
-                      (let ((tag (cond ((equal op "intp") 0) ((equal op "strp") 2)
-                                       ((equal op "vecp") 3) ((equal op "structp") 4) (t 6))))
-                        (em/emit-bcond (em/emit-w (em/emit-w s1 (enc/ins-and-7 9 0)) (enc/ins-cmp-imm 9 tag))
-                                       (enc/cc-ne) false-lbl))))
-         (lower-branch-falsy-gen ce env st false-lbl)))
-      (_ (lower-branch-falsy-gen ce env st false-lbl))))
+       (let ((tag (pred-tag op args)))
+         (if (< tag 0)
+           (lower-branch-gen ce env st lbl falsy)
+           (low-map (lower-src (car args) env st)
+                    s1 (em/emit-bcond (emit-pred-cmp s1 (src-reg (car args) env) tag)
+                                      (if falsy (enc/cc-ne) (enc/cc-eq)) lbl)))))
+      (_ (lower-branch-gen ce env st lbl falsy))))
 
-  ;; Short-circuit branch-on-falsy for each conjunct in an MEAnd expression.
-  (def- lower-branch-falsy-and ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
-                                (st em/FnEmit) (false-lbl i64)) -> em/LowRes
-    (if (null es)
-      (em/LowOk st)
-      (match (lower-branch-falsy (car es) env st false-lbl)
-        ((em/LowErr c m) (em/LowErr c m))
-        ((em/LowOk s1) (lower-branch-falsy-and (cdr es) env s1 false-lbl)))))
+  ;; Short-circuit and/or in either branch direction. An operand that settles the
+  ;; result early jumps to lbl or past the chain; the last operand decides alone.
+  ;; Only the first operand always runs, so only its fixnum proofs survive.
+  (def- lower-branch-sc ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
+                         (st em/FnEmit) (lbl i64) (falsy bool) (is-and bool)) -> em/LowRes
+    (cond
+      ;; Empty and is true, empty or is nil.
+      ((null es) (em/LowOk (if (equal falsy is-and) st (em/emit-b st lbl))))
+      ((null (cdr es)) (lower-branch (car es) env st lbl falsy))
+      (t
+       (let* ((r1 (em/alloc-lbl st)) (end-lbl (cdr r1)))
+         (match (lower-branch (car es) env (car r1) (if (equal falsy is-and) lbl end-lbl) is-and)
+           ((em/LowErr c m) (em/LowErr c m))
+           ((em/LowOk s1)
+            (low-map (lower-branch-sc (cdr es) env s1 lbl falsy is-and)
+                     s2 (reset-fix (em/bind-lbl s2 end-lbl) (em/fnemit-fix-mask s1)))))))))
 
-  ;; Emit fast branch-if-not-equal against a constant fixnum v (exact 1-unit work charge).
-  (def- emit-eq-const-falsy ((e fe/MirExpr) (v i64) (env (list (pair str em/VarLoc)))
-                             (st em/FnEmit) (false-lbl i64)) -> em/LowRes
-    (low-map (lower-expr e env st nil)
-             s1 (let ((s1w (em/emit-charge-work1 s1)))
-                 (if (and (>= v -511) (<= v 511))
-                   (em/emit-bcond (emit-cmp-i59-imm s1w v) (enc/cc-ne) false-lbl)
-                   (em/emit-bcond (em/emit-w (em/emit-fixnum s1w 9 v) (enc/ins-cmp-reg 0 9))
-                                  (enc/cc-ne) false-lbl)))))
+  ;; Branch on equality with a constant fixnum v (exact 1-unit work charge).
+  (def- emit-eq-const-br ((e fe/MirExpr) (v i64) (env (list (pair str em/VarLoc)))
+                          (st em/FnEmit) (lbl i64) (falsy bool)) -> em/LowRes
+    (low-map (lower-src e env st)
+             s1 (em/emit-bcond (emit-eq-const-cmp s1 (src-reg e env) v)
+                               (if falsy (enc/cc-ne) (enc/cc-eq)) lbl)))
 
-  ;; Fast fused branch for (= l r): constant-fixnum path charges 1 work unit inline;
-  ;; general path delegates to leaf-metered STUB-VAL-EQ (12-insn ARM64 leaf for immediates/identity).
-  (def- lower-branch-eq-falsy ((l fe/MirExpr) (r fe/MirExpr)
-                               (env (list (pair str em/VarLoc)))
-                               (st em/FnEmit) (false-lbl i64)) -> em/LowRes
+  ;; Charge one work unit and compare register r with fixnum v.
+  (def- emit-eq-const-cmp ((st em/FnEmit) (r i64) (v i64)) -> em/FnEmit
+    (let ((s1 (em/emit-charge-work1 st)))
+      (if (and (>= v -511) (<= v 511))
+        (emit-cmp-i59-imm s1 r v)
+        (em/emit-w (em/emit-fixnum s1 9 v) (enc/ins-cmp-reg r 9)))))
+
+  ;; Fused branch for (= l r): a constant is compared in place after STUB-CHARGE,
+  ;; and the general path delegates to the leaf-metered STUB-VAL-EQ.
+  (def- lower-branch-eq ((l fe/MirExpr) (r fe/MirExpr)
+                         (env (list (pair str em/VarLoc)))
+                         (st em/FnEmit) (lbl i64) (falsy bool)) -> em/LowRes
     (match r
-      ((fe/MEInt v) (emit-eq-const-falsy l v env st false-lbl))
+      ((fe/MEInt v) (emit-eq-const-br l v env st lbl falsy))
       (_
        (match l
-         ((fe/MEInt v) (emit-eq-const-falsy r v env st false-lbl))
-         (_
-          (match (lower-pair-x1-x0 l r env st)
-            ((em/LowErr c m) (em/LowErr c m))
-            ((em/LowOk s1)
-             (let* ((s2 (em/emit-call-fn s1 (stubs/STUB-VAL-EQ)))
-                    (s3 (em/emit-err-check s2)))
-               (em/LowOk (em/emit-cbz s3 0 nil false-lbl))))))))))
+         ((fe/MEInt v) (emit-eq-const-br r v env st lbl falsy))
+         (_ (low-map (lower-pair-x1-x0 l r env st)
+                     s1 (emit-br-stub-bool s1 (stubs/STUB-VAL-EQ) lbl falsy)))))))
 
   ;; Prove the tail arm cannot reach its join. The last emitted opcode alone
   ;; is insufficient: another branch may land just after it.
@@ -387,17 +532,18 @@
                   (env (list (pair str em/VarLoc))) (st em/FnEmit) (in-tail bool)) -> em/LowRes
     (let* ((r1 (em/alloc-lbl st)) (s1 (car r1)) (else-lbl (cdr r1))
            (r2 (em/alloc-lbl s1)) (s2 (car r2)) (end-lbl (cdr r2)))
-      (match (lower-branch-falsy ce env s2 else-lbl)
+      (match (lower-branch ce env s2 else-lbl t)
         ((em/LowErr c m) (em/LowErr c m))
         ((em/LowOk s3)
          (match (lower-expr te env s3 in-tail)
            ((em/LowErr c m) (em/LowErr c m))
            ((em/LowOk s4)
             (let* ((dead-jmp (and in-tail (tail-exits? te)))
+                   (fix (em/fnemit-fix-mask s3))
                    (s5 (em/bind-lbl (if dead-jmp s4 (em/emit-b s4 end-lbl)) else-lbl)))
-              (match (lower-expr ee env s5 in-tail)
+              (match (lower-expr ee env (reset-fix s5 fix) in-tail)
                 ((em/LowErr c m) (em/LowErr c m))
-                ((em/LowOk s6) (em/LowOk (em/bind-lbl s6 end-lbl)))))))))))
+                ((em/LowOk s6) (em/LowOk (reset-fix (em/bind-lbl s6 end-lbl) fix)))))))))))
 
   ;; Lower MEAnd (is-and) or MEOr as a short-circuit branch chain. Empty `(and)` is AM_TRUE (17) and
   ;; empty `(or)` is AM_NIL (1), matching bytecode LOAD_NIL, aot_c11, and aot_wasm32.
@@ -407,7 +553,8 @@
       ((null (cdr es)) (lower-expr (car es) env st nil))
       (t
        (let ((r1 (em/alloc-lbl st)))
-         (lower-sc-loop es env (car r1) (cdr r1) is-and)))))
+         (low-map (lower-sc-loop es env (car r1) (cdr r1) is-and)
+                  s1 (reset-fix s1 (em/fnemit-fix-mask st)))))))
 
   ;; Branch to done-lbl on the first falsy (and) or truthy (or) operand; the last operand falls through.
   (def- lower-sc-loop ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
@@ -440,24 +587,43 @@
          ((em/LowErr c m) (em/LowErr c m))
          ((em/LowOk s1) (lower-progn (cdr es) env s1 in-tail))))))
 
-  ;; Count total key tests across case arms.
-  (def- count-case-keys ((arms (list fe/MirCaseArm)) (acc i64)) -> i64
-    (if (null arms) acc (count-case-keys (cdr arms) (+ acc (len (fe/mircasearm-keys (car arms)))))))
+  ;; Pay for one test of a dispatch chain and jump to lbl when register r equals imm12.
+  ;; x10 holds ctx->work, loaded once before the chain and stored where a test succeeds or
+  ;; the default starts. CCMP fuses a test (imm <= 31) with its payment: once the budget is
+  ;; negative it forces NE, so every later test fails too and the last one, which branches
+  ;; on its own payment, traps. `left` counts this test and the ones after it.
+  (def- emit-paid-test ((st em/FnEmit) (left i64) (r i64) (imm i64) (lbl i64)) -> em/FnEmit
+    (let ((s1 (em/emit-w (em/mark-cold st 64) (enc/ins-subs-imm 10 10 1))))
+      (em/emit-bcond
+        (if (and (> left 1) (<= imm 31))
+          (em/emit-w s1 (enc/ins-ccmp-imm r imm 0 (enc/cc-ge)))
+          (em/emit-w (em/emit-bcond s1 (enc/cc-lt) 12) (enc/ins-cmp-imm r imm)))
+        (enc/cc-eq) lbl)))
 
-  ;; Lower MECase with scrutinee in x0 and hoisted work counter in x10 (loaded once before dispatch,
-  ;; decremented on each attempted test, committed via STR at arm entry / default fallthrough).
-  (def- emit-case-key-tests ((keys (list i64)) (arm-lbl i64) (st em/FnEmit) (hoisted? bool)) -> em/FnEmit
+  ;; Case tests on the scrutinee in x0, or on x9 = its untagged copy when rot?.
+  (def- emit-case-key-tests ((keys (list i64)) (arm-lbl i64) (st em/FnEmit) (left i64) (rot? bool)) -> em/FnEmit
     (if (null keys)
       st
-      (let* ((k (car keys))
-             (s0 (if hoisted?
-                   (em/emit-bcond (em/emit-w (em/mark-cold st 64) (enc/ins-subs-imm 10 10 1)) (enc/cc-lt) 12)
-                   (em/emit-charge-work1 st)))
-             (s1 (if (and (>= k -511) (<= k 511))
-                   (emit-cmp-i59-imm s0 k)
-                   (em/emit-w (em/emit-fixnum s0 9 k) (enc/ins-cmp-reg 0 9))))
-             (s2 (em/emit-bcond s1 (enc/cc-eq) arm-lbl)))
-        (emit-case-key-tests (cdr keys) arm-lbl s2 hoisted?))))
+      (let ((k (car keys)))
+        (emit-case-key-tests (cdr keys) arm-lbl
+          (cond
+            ((and rot? (>= k 0) (<= k 4095)) (emit-paid-test st left 9 k arm-lbl))
+            ((and (>= k 0) (<= k 511)) (emit-paid-test st left 0 (* k 8) arm-lbl))
+            (t
+             (let ((s1 (em/emit-bcond (em/emit-w (em/mark-cold st 64) (enc/ins-subs-imm 10 10 1)) (enc/cc-lt) 12)))
+               (em/emit-bcond (if (and (< k 0) (>= k -511)) (emit-cmp-i59-imm s1 0 k)
+                                (em/emit-w (em/emit-fixnum s1 11 k) (enc/ins-cmp-reg 0 11)))
+                              (enc/cc-eq) arm-lbl))))
+          (- left 1) rot?))))
+
+  ;; Keys whose tagged form does not fit CCMP but whose value does.
+  (def- count-rot-keys ((keys (list i64)) (n i64)) -> i64
+    (if (null keys) n
+      (count-rot-keys (cdr keys) (if (and (>= (car keys) 4) (<= (car keys) 31)) (+ n 1) n))))
+
+  ;; All keys of a case, in test order.
+  (def- all-case-keys ((arms (list fe/MirCaseArm))) -> (list i64)
+    (if (null arms) nil (append (fe/mircasearm-keys (car arms)) (all-case-keys (cdr arms)))))
 
   (def- alloc-n-lbls ((st em/FnEmit) (n i64) (acc (list i64))) -> (pair em/FnEmit (list i64))
     (if (<= n 0)
@@ -466,46 +632,50 @@
         (alloc-n-lbls (car r) (- n 1) (cons (cdr r) acc)))))
 
   (def- emit-case-dispatch ((arms (list fe/MirCaseArm)) (lbls (list i64))
-                            (st em/FnEmit) (hoisted? bool)) -> em/FnEmit
+                            (st em/FnEmit) (left i64) (rot? bool)) -> em/FnEmit
     (if (null arms)
       st
-      (emit-case-dispatch (cdr arms) (cdr lbls)
-                          (emit-case-key-tests (fe/mircasearm-keys (car arms)) (car lbls) st hoisted?)
-                          hoisted?)))
+      (let ((keys (fe/mircasearm-keys (car arms))))
+        (emit-case-dispatch (cdr arms) (cdr lbls)
+                            (emit-case-key-tests keys (car lbls) st left rot?)
+                            (- left (len keys)) rot?))))
 
   (def- emit-case-bodies ((arms (list fe/MirCaseArm)) (lbls (list i64))
                           (env (list (pair str em/VarLoc))) (st em/FnEmit)
-                          (end-lbl i64) (in-tail bool) (hoisted? bool)) -> em/LowRes
+                          (end-lbl i64) (in-tail bool)) -> em/LowRes
     (if (null arms)
       (em/LowOk st)
-      (let* ((s0 (em/bind-lbl st (car lbls)))
-             (s1 (if hoisted? (em/emit-w s0 (enc/ins-str-x 10 19 12)) s0)))
+      (let ((s1 (em/emit-w (em/bind-lbl st (car lbls)) (enc/ins-str-x 10 19 12))))
         (match (lower-expr (fe/mircasearm-body (car arms)) env s1 in-tail)
           ((em/LowErr c m) (em/LowErr c m))
-          ((em/LowOk s2)
-           (let* ((dead-jmp (or (null (cdr arms)) (and in-tail (tail-exits? (fe/mircasearm-body (car arms))))))
+          ((em/LowOk s2a)
+           (let* ((s2 (reset-fix s2a (em/fnemit-fix-mask st)))
+                  (dead-jmp (or (null (cdr arms)) (and in-tail (tail-exits? (fe/mircasearm-body (car arms))))))
                   (s3 (if dead-jmp s2 (em/emit-b s2 end-lbl))))
-             (emit-case-bodies (cdr arms) (cdr lbls) env s3 end-lbl in-tail hoisted?)))))))
+             (emit-case-bodies (cdr arms) (cdr lbls) env s3 end-lbl in-tail)))))))
 
   (def- lower-case ((sc fe/MirExpr) (arms (list fe/MirCaseArm)) (def-e fe/MirExpr)
                     (env (list (pair str em/VarLoc))) (st em/FnEmit) (in-tail bool)) -> em/LowRes
     (match (lower-expr sc env st nil)
       ((em/LowErr c m) (em/LowErr c m))
       ((em/LowOk s1)
-       (let* ((nkeys (count-case-keys arms 0))
-              (hoisted? (>= nkeys 2))
+       (let* ((keys (all-case-keys arms))
+              (rot? (>= (count-rot-keys keys 0) 2))
               (lr (alloc-n-lbls s1 (len arms) nil))
               (s2 (car lr)) (arm-lbls (cdr lr))
               (er (em/alloc-lbl s2))
               (s3 (car er)) (end-lbl (cdr er))
-              (s3h (if hoisted? (em/emit-w s3 (enc/ins-ldr-x 10 19 12)) s3))
-              (s4 (emit-case-dispatch arms arm-lbls s3h hoisted?))
-              (s4d (if hoisted? (em/emit-w s4 (enc/ins-str-x 10 19 12)) s4)))
+              (s3r (if rot? (em/emit-w s3 (enc/ins-ror3 9 0)) s3))
+              (s4d (if (null keys) s3r
+                     (em/emit-w (emit-case-dispatch arms arm-lbls (em/emit-w s3r (enc/ins-ldr-x 10 19 12))
+                                                    (len keys) rot?)
+                                (enc/ins-str-x 10 19 12)))))
          (match (lower-expr def-e env s4d in-tail)
            ((em/LowErr c m) (em/LowErr c m))
-           ((em/LowOk s5)
-            (let ((s6 (if (or (null arms) (and in-tail (tail-exits? def-e))) s5 (em/emit-b s5 end-lbl))))
-              (match (emit-case-bodies arms arm-lbls env s6 end-lbl in-tail hoisted?)
+           ((em/LowOk s5a)
+            (let* ((s5 (reset-fix s5a (em/fnemit-fix-mask s4d)))
+                   (s6 (if (or (null arms) (and in-tail (tail-exits? def-e))) s5 (em/emit-b s5 end-lbl))))
+              (match (emit-case-bodies arms arm-lbls env s6 end-lbl in-tail)
                 ((em/LowErr c m) (em/LowErr c m))
                 ((em/LowOk s7) (em/LowOk (em/bind-lbl s7 end-lbl)))))))))))
 
@@ -516,28 +686,24 @@
       ((< (fe/mirmatcharm-type-idx (car arms)) 0) acc)
       (t (count-match-ctors (cdr arms) (+ acc 1)))))
 
-  ;; Lower MEMatch keeping tag in x0 during dispatch, hoisted work counter in x10 when >= 2 ctors,
-  ;; and single-instruction MOVK for consecutive same-type constructor IDs.
+  ;; Test the struct tag in x0 against each constructor. x9 = tag - (type << 16) turns
+  ;; consecutive constructors of one type into small immediates.
   (def- emit-match-dispatch ((arms (list fe/MirMatchArm)) (lbls (list i64))
-                             (st em/FnEmit) (hoisted? bool) (prev-tid i64)) -> em/FnEmit
-    (if (null arms)
-      st
-      (let* ((a (car arms))
-             (tidx (fe/mirmatcharm-type-idx a)))
-        (if (< tidx 0)
-          (em/emit-b st (car lbls))
-          (let* ((cid (fe/mirmatcharm-ctor-id a))
-                 (want (opt/runtime-struct-tag tidx cid))
-                 (tid (fxshr want 16))
-                 (s0 (if hoisted?
-                       (em/emit-bcond (em/emit-w (em/mark-cold st 64) (enc/ins-subs-imm 10 10 1)) (enc/cc-lt) 12)
-                       (em/emit-charge-work1 st)))
-                 (s1 (if (and (= tid prev-tid) (>= cid 0) (<= cid 65535))
-                       (em/emit-w s0 (enc/ins-movk 9 cid 0))
-                       (em/emit-imm64 s0 9 want)))
-                 (s2 (em/emit-w s1 (enc/ins-cmp-reg 0 9)))
-                 (s3 (em/emit-bcond s2 (enc/cc-eq) (car lbls))))
-            (emit-match-dispatch (cdr arms) (cdr lbls) s3 hoisted? tid))))))
+                             (st em/FnEmit) (left i64) (prev-tid i64)) -> em/FnEmit
+    (cond
+      ((null arms) st)
+      ((< (fe/mirmatcharm-type-idx (car arms)) 0) (em/emit-b st (car lbls)))
+      (t
+       (let* ((want (opt/runtime-struct-tag (fe/mirmatcharm-type-idx (car arms)) (fe/mirmatcharm-ctor-id (car arms))))
+              (tid (fxshr want 16)) (cid (fxand want 65535))
+              (s1 (if (= tid prev-tid) st
+                    (em/emit-w (em/emit-w st (enc/ins-movz 9 tid 1)) (enc/ins-sub-reg 9 0 9))))
+              (s2 (if (<= cid 4095)
+                    (emit-paid-test s1 left 9 cid (car lbls))
+                    (let ((q1 (em/emit-bcond (em/emit-w (em/mark-cold s1 64) (enc/ins-subs-imm 10 10 1)) (enc/cc-lt) 12)))
+                      (em/emit-bcond (em/emit-w (em/emit-w q1 (enc/ins-movz 11 cid 0)) (enc/ins-cmp-reg 9 11))
+                                     (enc/cc-eq) (car lbls))))))
+         (emit-match-dispatch (cdr arms) (cdr lbls) s2 (- left 1) tid)))))
 
   (def- bind-match-fields ((vars (list str)) (fidx i64) (obj-loc em/VarLoc)
                            (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> (pair em/FnEmit (list (pair str em/VarLoc)))
@@ -548,8 +714,7 @@
       (t
        (let* ((s2 (em/emit-load-loc st 0 obj-loc))
               (s3 (em/emit-imm64 s2 1 fidx))
-              (s5 (em/emit-call-fn s3 (stubs/STUB-STRUCT-GET)))
-              (s6 (em/emit-err-w1 s5))
+              (s6 (em/emit-call-fn s3 (stubs/STUB-STRUCT-GET)))
               (ar (em/alloc-var s6))
               (s7 (em/emit-store-loc (car ar) 0 (cdr ar)))
               (env1 (cons (cons (car vars) (cdr ar)) env)))
@@ -557,14 +722,14 @@
 
   (def- emit-match-bodies ((arms (list fe/MirMatchArm)) (lbls (list i64))
                            (obj-loc em/VarLoc) (env (list (pair str em/VarLoc)))
-                           (st em/FnEmit) (end-lbl i64) (in-tail bool) (hoisted? bool)) -> em/LowRes
+                           (st em/FnEmit) (end-lbl i64) (in-tail bool) (paid? bool)) -> em/LowRes
     (if (null arms)
       (em/LowOk st)
       (let* ((a (car arms))
              (base-slot (em/fnemit-cur-slot st))
              (base-mask (em/fnemit-reg-mask st))
              (s0 (em/bind-lbl st (car lbls)))
-             (s1 (if hoisted? (em/emit-w s0 (enc/ins-str-x 10 19 12)) s0))
+             (s1 (if paid? (em/emit-w s0 (enc/ins-str-x 10 19 12)) s0))
              (bvs (fe/mirmatcharm-bind-vars a))
              (br (if (< (fe/mirmatcharm-type-idx a) 0)
                    (if (or (null bvs) (equal (car bvs) "_"))
@@ -573,12 +738,13 @@
                    (bind-match-fields bvs 0 obj-loc env s1))))
         (match (lower-expr (fe/mirmatcharm-body a) (cdr br) (car br) in-tail)
           ((em/LowErr c m) (em/LowErr c m))
-          ((em/LowOk s2)
-           (let* ((dead-jmp (or (null (cdr arms)) (and in-tail (tail-exits? (fe/mirmatcharm-body a)))))
+          ((em/LowOk s2a)
+           (let* ((s2 (reset-fix s2a (em/fnemit-fix-mask st)))
+                  (dead-jmp (or (null (cdr arms)) (and in-tail (tail-exits? (fe/mirmatcharm-body a)))))
                   (s3 (if dead-jmp s2 (em/emit-b s2 end-lbl))))
              (emit-match-bodies (cdr arms) (cdr lbls) obj-loc env
                                 (em/restore-scope s3 base-slot base-mask)
-                                end-lbl in-tail hoisted?)))))))
+                                end-lbl in-tail paid?)))))))
 
   (def- lower-match ((sc fe/MirExpr) (arms (list fe/MirMatchArm))
                      (env (list (pair str em/VarLoc))) (st em/FnEmit) (in-tail bool)) -> em/LowRes
@@ -590,19 +756,19 @@
               (ar (em/alloc-var s1))
               (obj-loc (cdr ar))
               (s2 (em/emit-store-loc (car ar) 0 obj-loc))
-              (s6 (em/emit-call-fn s2 (stubs/STUB-STRUCT-TAG-OF)))
-              (s7 (em/emit-err-w1 s6))
+              (s7 (em/emit-call-fn s2 (stubs/STUB-STRUCT-TAG-OF)))
               (nctors (count-match-ctors arms 0))
-              (hoisted? (>= nctors 2))
+              (paid? (> nctors 0))
               (lr (alloc-n-lbls s7 (len arms) nil))
               (s8 (car lr)) (arm-lbls (cdr lr))
               (er (em/alloc-lbl s8))
               (s9 (car er)) (end-lbl (cdr er))
-              (s9h (if hoisted? (em/emit-w s9 (enc/ins-ldr-x 10 19 12)) s9))
-              (s10 (emit-match-dispatch arms arm-lbls s9h hoisted? -1))
-              (s10d (if hoisted? (em/emit-w s10 (enc/ins-str-x 10 19 12)) s10))
-              (s11 (em/emit-trap s10d (p/AM-ERR-INVALID))))
-         (match (emit-match-bodies arms arm-lbls obj-loc env s11 end-lbl in-tail hoisted?)
+              (s9h (if paid? (em/emit-w s9 (enc/ins-ldr-x 10 19 12)) s9))
+              (s10 (emit-match-dispatch arms arm-lbls s9h nctors -1))
+              ;; Nothing falls out of a dispatch that ends in a wildcard jump.
+              (s11 (if (< nctors (len arms)) s10
+                     (em/emit-trap (if paid? (em/emit-w s10 (enc/ins-str-x 10 19 12)) s10) (p/AM-ERR-INVALID)))))
+         (match (emit-match-bodies arms arm-lbls obj-loc env s11 end-lbl in-tail paid?)
            ((em/LowErr c m) (em/LowErr c m))
            ((em/LowOk s12)
             (em/LowOk (em/restore-scope (em/bind-lbl s12 end-lbl) saved-slot saved-mask))))))))
@@ -617,75 +783,72 @@
            (s2 (em/emit-w s1 (enc/ins-tst-top3 tmp))))
       (em/emit-br-trap-ovf s2 (enc/cc-ne))))
 
-  ;; 3-insn exact unboxed i59 range check (bits [63:58] all equal) on register `r`, scratch `tmp`.
-  (def- emit-check-unboxed-i59 ((st em/FnEmit) (r i64) (tmp i64)) -> em/FnEmit
-    (let* ((s1 (em/emit-w st (enc/ins-eor-asr63 tmp r r)))
-           (s2 (em/emit-w s1 (enc/ins-tst-top6 tmp))))
-      (em/emit-br-trap-ovf s2 (enc/cc-ne))))
+  ;; Trap OVERFLOW unless x9 is 0 or -1, that is, unless all of the bits above
+  ;; the i59 range that the caller shifted into it are copies of the sign.
+  (def- emit-high-trap ((st em/FnEmit)) -> em/FnEmit
+    (em/emit-br-trap-ovf (em/emit-w st (enc/ins-cmp-asr63 9 9)) (enc/cc-ne)))
 
-  ;; Straight-line checked 59-bit add/sub (x1 +/- x0 -> x0) using shared cold traps.
-  (def- emit-inline-addsub ((st em/FnEmit) (is-sub bool) (l-fix? bool) (r-fix? bool)) -> em/FnEmit
-    (let* ((s3 (emit-check-fixnum-pair st l-fix? r-fix?))
-           (s4 (em/emit-w s3 (if is-sub (enc/ins-subs-reg 0 1 0) (enc/ins-adds-reg 0 1 0))))
-           (s5 (em/emit-br-trap-ovf s4 (enc/cc-vs))))
-      (emit-check-tagged-i59 s5 0 9)))
+  ;; True when e is a literal or a checked arithmetic result, so its value is inside
+  ;; the i59 range and not only tagged as a fixnum. Bit operations and variables stay out.
+  (def- in-i59-range? ((e fe/MirExpr)) -> bool
+    (match e
+      ((fe/MEInt v) (p/am-i-mob-in-range v))
+      ((fe/MEBinOp op _ _) (or (equal op "+") (equal op "-") (equal op "*")))
+      (_ nil)))
 
-  ;; Straight-line checked 59-bit add/sub with small immediate (0 <= v <= 511) on x0.
-  ;; Because |v*8| <= 4088 << 2^61, ADD/SUB cannot wrap any 64-bit value across +/-2^63 into [-2^61, 2^61-1],
-  ;; so `b.vs` is mathematically redundant even on adversarial non-i59 64-bit inputs.
-  (def- emit-inline-addsub-imm ((st em/FnEmit) (is-sub bool) (v i64) (known-fix? bool)) -> em/FnEmit
-    (let* ((s2 (emit-check-fixnum-x0 st known-fix?))
-           (s3 (em/emit-w s2 (if is-sub (enc/ins-sub-imm 0 0 (* v 8)) (enc/ins-add-imm 0 0 (* v 8))))))
-      (emit-check-tagged-i59 s3 0 9)))
+  ;; Straight-line checked 59-bit add/sub (l +/- r -> x0) using shared cold traps.
+  ;; With one operand inside +/-2^61 a wrapped sum lands where the range check rejects
+  ;; it, so the V flag only matters when neither operand has a known range.
+  (def- emit-inline-addsub ((st em/FnEmit) (is-sub bool) (l i64) (r i64) (ranged bool)) -> em/FnEmit
+    (emit-check-tagged-i59
+      (if ranged
+        (em/emit-w st (if is-sub (enc/ins-sub-reg 0 l r) (enc/ins-add-reg 0 l r)))
+        (em/emit-br-trap-ovf (em/emit-w st (if is-sub (enc/ins-subs-reg 0 l r) (enc/ins-adds-reg 0 l r)))
+                             (enc/cc-vs)))
+      0 9))
 
-  ;; Straight-line inline comparison (x1 cmp x0 -> AM_FALSE/AM_TRUE in x0).
-  (def- emit-inline-cmp ((st em/FnEmit) (cc i64) (l-fix? bool) (r-fix? bool)) -> em/FnEmit
-    (let* ((s3 (emit-check-fixnum-pair st l-fix? r-fix?))
-           (s4 (em/emit-w s3 (enc/ins-cmp-reg 1 0)))
-           (s5 (em/emit-w s4 (enc/ins-cset 0 cc))))
-      (em/emit-bool-box s5)))
+  ;; Straight-line inline bitwise op (l op r -> x0).
+  (def- emit-inline-bitop ((st em/FnEmit) (op str) (l i64) (r i64)) -> em/FnEmit
+    (em/emit-w st (cond ((equal op "bit-and") (enc/ins-and-reg 0 l r))
+                        ((equal op "bit-or") (enc/ins-orr-reg 0 l r))
+                        (t (enc/ins-eor-reg 0 l r)))))
 
-  ;; Straight-line inline bitwise op (x1 op x0 -> x0).
-  (def- emit-inline-bitop ((st em/FnEmit) (op str) (l-fix? bool) (r-fix? bool)) -> em/FnEmit
-    (let* ((s3 (emit-check-fixnum-pair st l-fix? r-fix?))
-           (w (cond ((equal op "bit-and") (enc/ins-and-reg 0 1 0))
-                    ((equal op "bit-or") (enc/ins-orr-reg 0 1 0))
-                    (t (enc/ins-eor-reg 0 1 0)))))
-      (em/emit-w s3 w)))
-
-  ;; Boxed `=` delegates to leaf-metered STUB-VAL-EQ (exact 1-unit work charge, 12-insn leaf fast path).
+  ;; Boxed `=` delegates to leaf-metered STUB-VAL-EQ (exact 1-unit work charge, leaf fast path).
   (def- emit-inline-val-eq ((st em/FnEmit)) -> em/FnEmit
-    (em/emit-bool-box (em/emit-err-check (em/emit-call-fn st (stubs/STUB-VAL-EQ)))))
+    (em/emit-bool-box (em/emit-call-fn st (stubs/STUB-VAL-EQ))))
 
-  ;; Fast power-of-2 multiply (x * 2^k, 1<=k<=4): LSL + exact 59-bit overflow check, zero MUL!
-  (def- emit-inline-mul-pow2 ((st em/FnEmit) (k i64) (known-fix? bool)) -> em/FnEmit
-    (let* ((s2 (emit-check-fixnum-x0 st known-fix?))
-           (s3 (em/emit-w s2 (enc/ins-asr3 9 0)))
-           (s4 (em/emit-w s3 (enc/ins-lsl-imm 11 9 k)))
-           (s5 (emit-check-unboxed-i59 s4 11 13)))
-      (em/emit-w s5 (enc/ins-lsl3 0 11))))
+  ;; Turn the current flags into a boxed boolean in x0.
+  (def- emit-cc-box ((st em/FnEmit) (cc i64)) -> em/FnEmit
+    (em/emit-bool-box (em/emit-w st (enc/ins-cset 0 cc))))
 
-  ;; Fast small-constant signed multiply (x * k, |k| <= 32767): avoids loading tagged k<<3 + ORR + ASR x10.
-  (def- emit-inline-mul-const ((st em/FnEmit) (k i64) (known-fix? bool)) -> em/FnEmit
-    (let* ((s2 (emit-check-fixnum-x0 st known-fix?))
-           (s3 (em/emit-w s2 (enc/ins-asr3 9 0)))
-           (s4 (em/emit-imm64 s3 10 k))
-           (s5 (em/emit-w s4 (enc/ins-mul 11 9 10)))
-           (s6 (em/emit-w s5 (enc/ins-smulh 12 9 10)))
-           (s7 (em/emit-w s6 (enc/ins-cmp-asr63 12 11)))
-           (s8 (em/emit-br-trap-ovf s7 (enc/cc-ne)))
-           (s9 (emit-check-unboxed-i59 s8 11 13)))
-      (em/emit-w s9 (enc/ins-lsl3 0 11))))
+  ;; Exact multiply by 2^k (1 <= k <= 58) of the tagged fixnum in r. The product
+  ;; fits i59 iff bits [63:61-k] of the tagged operand are all equal.
+  (def- emit-inline-mul-pow2 ((st em/FnEmit) (r i64) (k i64)) -> em/FnEmit
+    (em/emit-w (emit-high-trap (em/emit-w st (enc/ins-asr-imm 9 r (- 61 k)))) (enc/ins-lsl-imm 0 r k)))
 
-  ;; Fast branchless power-of-2 truncating remainder (x % 2^k, 1<=k<=12): zero SDIV/MSUB!
-  (def- emit-inline-mod-pow2 ((st em/FnEmit) (k i64) (known-fix? bool)) -> em/FnEmit
-    (let* ((s2 (emit-check-fixnum-x0 st known-fix?))
-           (s3 (em/emit-w s2 (enc/ins-asr3 9 0)))
-           (s4 (em/emit-w s3 (enc/ins-cmp-imm 9 0)))
-           (s5 (em/emit-w s4 (enc/ins-cneg 10 9 (enc/cc-lt))))
-           (s6 (em/emit-w s5 (enc/ins-and-lowbits 10 10 k)))
-           (s7 (em/emit-w s6 (enc/ins-cneg 10 10 (enc/cc-lt)))))
-      (em/emit-w s7 (enc/ins-lsl3 0 10))))
+  ;; Exact i59 product of two tagged fixnums. SMULH of 8a and 8b is floor(ab / 2^58),
+  ;; which is 0 or -1 iff ab fits i59; then a * 8b is already the tagged product.
+  (def- emit-inline-mul ((st em/FnEmit) (l i64) (r i64)) -> em/FnEmit
+    (let* ((s1 (emit-high-trap (em/emit-w st (enc/ins-smulh 9 l r))))
+           (s2 (em/emit-w s1 (enc/ins-asr3 9 l))))
+      (em/emit-w s2 (enc/ins-mul 0 9 r))))
+
+  ;; Fast branchless power-of-2 truncating remainder (x % 2^k, 1<=k<=12): zero SDIV/MSUB.
+  ;; The tag bits are zero, so masking k + 3 bits works on the tagged value directly.
+  (def- emit-inline-mod-pow2 ((st em/FnEmit) (r i64) (k i64)) -> em/FnEmit
+    (let* ((s1 (em/emit-w st (enc/ins-cmp-imm r 0)))
+           (s2 (em/emit-w s1 (enc/ins-cneg 10 r (enc/cc-lt))))
+           (s3 (em/emit-w s2 (enc/ins-and-lowbits 10 10 (+ k 3)))))
+      (em/emit-w s3 (enc/ins-cneg 0 10 (enc/cc-lt)))))
+
+  ;; Inline exact 59-bit truncating div/rem of tagged fixnums l and r into x0.
+  ;; Both carry the same factor 8, so SDIV already gives the untagged quotient and
+  ;; MSUB the tagged remainder. A zero divisor traps AM_ERR_DIV_ZERO (shared stub 10).
+  (def- emit-inline-divmod ((st em/FnEmit) (is-mod bool) (l i64) (r i64)) -> em/FnEmit
+    (let ((s1 (em/emit-w (em/emit-cbz (em/mark-cold st 8) r t 10) (enc/ins-sdiv 11 l r))))
+      (if is-mod
+        (em/emit-w s1 (enc/ins-msub 0 11 r l))
+        (em/emit-w (emit-high-trap (em/emit-w s1 (enc/ins-asr-imm 9 11 58))) (enc/ins-lsl3 0 11)))))
 
   ;; Prefer the constant-divisor paths without changing dividend evaluation or traps.
   (def- lower-divmod ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr) (is-mod bool)
@@ -695,26 +858,11 @@
        (let* ((k (if is-mod (opt/pow2-shift d) -1))
               (magic (and (>= d 3) (<= d 10000) (not (= (fxand d (- d 1)) 0)))))
          (if (or (> k 0) magic)
-           (match (lower-expr lhs env st nil)
-             ((em/LowErr c m) (em/LowErr c m))
-             ((em/LowOk s1) (em/LowOk (if (> k 0) (emit-inline-mod-pow2 s1 k (opt/expr-is-known-fixnum? lhs))
-                                         (em/emit-signed-const-divmod s1 d is-mod)))))
+           (lower-unary lhs env st
+             (lambda ((s1 em/FnEmit) (r i64)) -> em/FnEmit
+               (if (> k 0) (emit-inline-mod-pow2 s1 r k) (em/emit-signed-const-divmod s1 r d is-mod))))
            (lower-binop-pair op lhs rhs env st))))
       (_ (lower-binop-pair op lhs rhs env st))))
-
-  ;; Straight-line inline comparison against immediate i59 v in [-511, 511] (value position).
-  (def- emit-inline-cmp-imm ((st em/FnEmit) (cc i64) (v i64) (known-fix? bool)) -> em/FnEmit
-    (let* ((s2 (emit-check-fixnum-x0 st known-fix?))
-           (s3 (emit-cmp-i59-imm s2 v))
-           (s4 (em/emit-w s3 (enc/ins-cset 0 cc))))
-      (em/emit-bool-box s4)))
-
-  ;; Straight-line inline `=` against immediate i59 v in [-511, 511] (exact 1-unit work charge).
-  (def- emit-inline-eq-imm ((st em/FnEmit) (v i64)) -> em/FnEmit
-    (let* ((s1 (em/emit-charge-work1 st))
-           (s2 (emit-cmp-i59-imm s1 v))
-           (s3 (em/emit-w s2 (enc/ins-cset 0 (enc/cc-eq)))))
-      (em/emit-bool-box s3)))
 
   ;; Apply an emitter expression to successful lowering without allocating a closure.
   (defmacro low-map (result state body)
@@ -723,80 +871,79 @@
          ((em/LowOk ,state) (em/LowOk ,body))
          (_ result#))))
 
-  ;; Finish a stub call with either emit-err-w1 (tbz-bit <= 0) or emit-err-tbz.
-  (def- emit-stub-err ((st em/FnEmit) (sid i64) (tbz-bit i64)) -> em/FnEmit
-    (let ((s1 (em/emit-call-fn st sid)))
-      (if (fx> tbz-bit 0) (em/emit-err-tbz s1 tbz-bit) (em/emit-err-w1 s1))))
+  ;; Evaluate one operand, trap unless it is a fixnum, and finish on its register.
+  (def- lower-unary ((e fe/MirExpr) (env (list (pair str em/VarLoc))) (st em/FnEmit)
+                     (f (fn (em/FnEmit i64) em/FnEmit))) -> em/LowRes
+    (low-map (lower-src e env st)
+             s1 (let ((r (src-reg e env))) (funcall f (check-fix s1 r e env) r))))
 
-  ;; Lower one operand into x0 and invoke a runtime stub with error checking.
+  ;; Lower one operand into x0 and invoke a runtime stub, which leaves through x21 on error.
   (def- low-stub-1 ((e fe/MirExpr) (env (list (pair str em/VarLoc)))
-                    (st em/FnEmit) (sid i64) (tbz-bit i64)) -> em/LowRes
-    (low-map (lower-expr e env st nil) s1 (emit-stub-err s1 sid tbz-bit)))
+                    (st em/FnEmit) (sid i64)) -> em/LowRes
+    (low-map (lower-expr e env st nil) s1 (em/emit-call-fn s1 sid)))
 
-  ;; Lower two operands into (x1, x0) and invoke a runtime stub with error checking.
+  ;; Lower two operands into (x1, x0) and invoke a runtime stub, which leaves through x21 on error.
   (def- low-stub-2 ((a fe/MirExpr) (b fe/MirExpr) (env (list (pair str em/VarLoc)))
-                    (st em/FnEmit) (sid i64) (tbz-bit i64)) -> em/LowRes
-    (low-map (lower-pair-x1-x0 a b env st) s1 (emit-stub-err s1 sid tbz-bit)))
+                    (st em/FnEmit) (sid i64)) -> em/LowRes
+    (low-map (lower-pair-x1-x0 a b env st) s1 (em/emit-call-fn s1 sid)))
 
-  ;; Lower immediate add/sub (+/- v, |v| <= 511) on one operand, preserving exact eff-sub sign.
+  ;; Lower immediate add/sub (+/- v, |v| <= 511) on one operand. |v*8| <= 4088 cannot
+  ;; wrap any 64-bit value into the i59 range, so only the range check remains.
   (def- low-addsub-imm ((e fe/MirExpr) (v i64) (is-sub bool)
                         (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
-    (low-map (lower-expr e env st nil)
-             s1 (emit-inline-addsub-imm s1 (if (>= v 0) is-sub (not is-sub))
-                                       (if (>= v 0) v (- 0 v)) (opt/expr-is-known-fixnum? e))))
+    (let ((sub (if (>= v 0) is-sub (not is-sub))) (m (* 8 (if (>= v 0) v (- 0 v)))))
+      (lower-unary e env st
+        (lambda ((s1 em/FnEmit) (r i64)) -> em/FnEmit
+          (emit-check-tagged-i59 (em/emit-w s1 (if sub (enc/ins-sub-imm 0 r m) (enc/ins-add-imm 0 r m))) 0 9)))))
 
-  ;; Lower constant multiply (pow2 shift 1..4 or small signed const |v| <= 32767) on one operand.
+  ;; Lower constant multiply (pow2 shift 1..12 or small signed const |v| <= 32767) on one operand.
   (def- low-mul-const ((e fe/MirExpr) (v i64) (op str) (lhs fe/MirExpr) (rhs fe/MirExpr)
                        (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
     (let ((k (opt/pow2-shift v)))
       (cond
-        ((and (>= k 1) (<= k 4))
-         (low-map (lower-expr e env st nil)
-                  s1 (emit-inline-mul-pow2 s1 k (opt/expr-is-known-fixnum? e))))
+        ((>= k 1)
+         (lower-unary e env st (lambda ((s1 em/FnEmit) (r i64)) -> em/FnEmit (emit-inline-mul-pow2 s1 r k))))
         ((and (>= v -32767) (<= v 32767))
-         (low-map (lower-expr e env st nil)
-                  s1 (emit-inline-mul-const s1 v (opt/expr-is-known-fixnum? e))))
+         (lower-unary e env st
+           (lambda ((s1 em/FnEmit) (r i64)) -> em/FnEmit (emit-inline-mul (em/emit-fixnum s1 10 v) r 10))))
         (t (lower-binop-pair op lhs rhs env st)))))
 
   ;; Return immediate i59 integer v when e is MEInt in [-511, 511], else -1000 sentinel.
   (def- small-imm511 ((e fe/MirExpr)) -> i64
     (match e ((fe/MEInt v) (if (and (>= v -511) (<= v 511)) v -1000)) (_ -1000)))
 
-  ;; Lower MEBinOp with immediate ADDS/SUBS/CMP/CMN, constant arithmetic, and atom fast paths.
+  ;; Compare one fixnum operand with an immediate and box the answer.
+  (def- low-cmp-imm ((e fe/MirExpr) (cc i64) (v i64)
+                     (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+    (lower-unary e env st
+      (lambda ((s1 em/FnEmit) (r i64)) -> em/FnEmit (emit-cc-box (emit-cmp-i59-imm s1 r v) cc))))
+
+  ;; Boxed `=` against an immediate in [-511, 511] (exact 1-unit work charge, no tag check).
+  (def- low-eq-imm ((e fe/MirExpr) (v i64) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+    (low-map (lower-src e env st)
+             s1 (emit-cc-box (emit-eq-const-cmp s1 (src-reg e env) v) (enc/cc-eq))))
+
+  ;; Lower MEBinOp with immediate ADD/SUB/CMP/CMN, constant arithmetic, and atom fast paths.
   (def- lower-binop ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr)
                      (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
-    (let ((is-add (equal op "+")) (is-sub (equal op "-")) (cmp-cc (cmp-op-cc op)))
+    (let ((is-add (equal op "+")) (cc (cmp-op-cc op)) (lv (small-imm511 lhs)) (rv (small-imm511 rhs)))
       (cond
-        ((or is-add is-sub)
-         (match rhs
-           ((fe/MEInt v)
-            (if (and (>= v -511) (<= v 511)) (low-addsub-imm lhs v is-sub env st)
-              (lower-binop-pair op lhs rhs env st)))
-           (_ (let ((lv (if is-add (small-imm511 lhs) -1000)))
-                (if (>= lv -511) (low-addsub-imm rhs lv nil env st)
-                  (lower-binop-pair op lhs rhs env st))))))
-        ((>= cmp-cc 0)
-         (match rhs
-           ((fe/MEInt v)
-            (if (and (>= v -511) (<= v 511))
-              (low-map (lower-expr lhs env st nil)
-                       s1 (emit-inline-cmp-imm s1 cmp-cc v (opt/expr-is-known-fixnum? lhs)))
-              (lower-binop-pair op lhs rhs env st)))
-           (_ (let ((lv (small-imm511 lhs)))
-                (if (>= lv -511)
-                  (low-map (lower-expr rhs env st nil)
-                           s1 (emit-inline-cmp-imm s1 (cmp-cc-swap cmp-cc) lv (opt/expr-is-known-fixnum? rhs)))
-                  (lower-binop-pair op lhs rhs env st))))))
+        ((or is-add (equal op "-"))
+         (cond
+           ((>= rv -511) (low-addsub-imm lhs rv (not is-add) env st))
+           ((and is-add (>= lv -511)) (low-addsub-imm rhs lv nil env st))
+           (t (lower-binop-pair op lhs rhs env st))))
+        ((>= cc 0)
+         (cond
+           ((>= rv -511) (low-cmp-imm lhs cc rv env st))
+           ((>= lv -511) (low-cmp-imm rhs (cmp-cc-swap cc) lv env st))
+           (t (lower-binop-pair op lhs rhs env st))))
         ((equal op "=")
-         (match rhs
-           ((fe/MEInt v)
-            (if (and (>= v -511) (<= v 511))
-              (low-map (lower-expr lhs env st nil) s1 (emit-inline-eq-imm s1 v))
-              (lower-binop-pair op lhs rhs env st)))
-           (_ (let ((lv (small-imm511 lhs)))
-                (if (>= lv -511)
-                  (low-map (lower-expr rhs env st nil) s1 (emit-inline-eq-imm s1 lv))
-                  (lower-binop-pair op lhs rhs env st))))))
+         (cond
+           ((>= rv -511) (low-eq-imm lhs rv env st))
+           ((>= lv -511) (low-eq-imm rhs lv env st))
+           (t (low-map (lower-pair-x1-x0 lhs rhs env st)
+                       s1 (emit-inline-val-eq s1)))))
         ((equal op "*")
          (match rhs
            ((fe/MEInt v) (low-mul-const lhs v op lhs rhs env st))
@@ -809,97 +956,60 @@
          (match rhs
            ((fe/MEInt k)
             (if (and (>= k 0) (<= k 58))
-              (low-map (lower-expr lhs env st nil)
-                       s1 (emit-inline-shift-imm s1 op k (opt/expr-is-known-fixnum? lhs)))
+              (lower-unary lhs env st
+                (lambda ((s1 em/FnEmit) (r i64)) -> em/FnEmit (emit-inline-shift-imm s1 op r k)))
               (lower-binop-pair op lhs rhs env st)))
            (_ (lower-binop-pair op lhs rhs env st))))
         (t (lower-binop-pair op lhs rhs env st)))))
 
-  ;; Inline exact 59-bit signed multiply: x1 * x0 -> x0 (traps INVALID / OVERFLOW).
-  (def- emit-inline-mul ((st em/FnEmit) (l-fix? bool) (r-fix? bool)) -> em/FnEmit
-    (let* ((s3 (emit-check-fixnum-pair st l-fix? r-fix?))
-           (s4 (em/emit-w s3 (enc/ins-asr3 9 1)))
-           (s5 (em/emit-w s4 (enc/ins-asr3 10 0)))
-           (s6 (em/emit-w s5 (enc/ins-mul 11 9 10)))
-           (s7 (em/emit-w s6 (enc/ins-smulh 12 9 10)))
-           (s8 (em/emit-w s7 (enc/ins-cmp-asr63 12 11)))
-           (s9 (em/emit-br-trap-ovf s8 (enc/cc-ne)))
-           (s10 (emit-check-unboxed-i59 s9 11 13)))
-      (em/emit-w s10 (enc/ins-lsl3 0 11))))
+  ;; Inline exact 59-bit shifts of tagged fixnum r by compile-time count k in [0, 58]: shl / shr-a / shr-l.
+  ;; shl overflow traps AM_ERR_OVERFLOW (exact am_mob_* parity); out-of-range k (< 0 or > 58)
+  ;; falls back to am_rt_i59_op to preserve exact AM_ERR_SHIFT (-4).
+  (def- emit-inline-shift-imm ((st em/FnEmit) (op str) (r i64) (k i64)) -> em/FnEmit
+    (cond
+      ((= k 0) (if (= r 0) st (em/emit-w st (enc/ins-mov 0 r))))
+      ((equal op "shl") (emit-inline-mul-pow2 st r k))
+      ((equal op "shr-a")
+       (em/emit-w (em/emit-w st (enc/ins-asr-imm 0 r k)) (enc/ins-and-not7 0 0)))
+      (t ; shr-l: LSL 2 drops the two sign copies above u59, k in [1, 58] keeps the result nonnegative
+       (let* ((s1 (em/emit-w st (enc/ins-lsl-imm 9 r 2)))
+              (s2 (em/emit-w s1 (enc/ins-lsr-imm 9 9 (+ k 2)))))
+         (em/emit-w s2 (enc/ins-and-not7 0 9))))))
 
-  ;; Inline exact 59-bit truncating div/rem: x1 / x0 or x1 % x0 -> x0 (ZERO C calls!).
-  ;; A zero divisor traps AM_ERR_DIV_ZERO (shared stub 10), exactly like am_mob_div_trunc in the VM.
-  (def- emit-inline-divmod ((st em/FnEmit) (is-mod bool) (l-fix? bool) (r-fix? bool)) -> em/FnEmit
-    (let* ((s3 (emit-check-fixnum-pair st l-fix? r-fix?))
-           (s4 (em/emit-cbz (em/mark-cold s3 8) 0 t 10))
-           (s5 (em/emit-w s4 (enc/ins-asr3 9 1)))
-           (s6 (em/emit-w s5 (enc/ins-asr3 10 0)))
-           (s7 (em/emit-w s6 (enc/ins-sdiv 11 9 10))))
-      (if is-mod
-        (let ((s8 (em/emit-w s7 (enc/ins-msub 11 11 10 9))))
-          (em/emit-w s8 (enc/ins-lsl3 0 11)))
-        (let ((s8 (emit-check-unboxed-i59 s7 11 13)))
-          (em/emit-w s8 (enc/ins-lsl3 0 11))))))
-
-  ;; Inline exact 59-bit shifts by compile-time shift count k in [0, 58]: shl / shr-a / shr-l.
-  ;; Non-fixnum LHS traps AM_ERR_INVALID; shl overflow traps AM_ERR_OVERFLOW (exact am_mob_* parity);
-  ;; out-of-range k (< 0 or > 58) falls back to am_rt_i59_op to preserve exact AM_ERR_SHIFT (-4).
-  (def- emit-inline-shift-imm ((st em/FnEmit) (op str) (k i64) (known-fix? bool)) -> em/FnEmit
-    (let ((s2 (emit-check-fixnum-x0 st known-fix?)))
+  ;; The checked inline body of a two-fixnum operator, or None for the runtime fallback.
+  (def- emit-fix-binop ((st em/FnEmit) (op str) (l i64) (r i64) (ranged bool)) -> (res/Option em/FnEmit)
+    (let ((cc (cmp-op-cc op)))
       (cond
-        ((= k 0) s2)
-        ((equal op "shl")
-         (let* ((s3 (em/emit-w s2 (enc/ins-asr3 9 0))) ; a
-                (s4 (em/emit-w s3 (enc/ins-lsl-imm 11 9 k))) ; r = a << k
-                (s5 (emit-check-unboxed-i59 s4 11 12))
-                (s9 (em/emit-w s5 (enc/ins-asr-imm 13 11 k)))
-                (s10 (em/emit-w s9 (enc/ins-cmp-reg 13 9)))
-                (s11 (em/emit-br-trap-ovf s10 (enc/cc-ne))))
-           (em/emit-w s11 (enc/ins-lsl3 0 11))))
-        ((equal op "shr-a")
-         (let* ((s3 (em/emit-w s2 (enc/ins-asr3 9 0)))
-                (s4 (em/emit-w s3 (enc/ins-asr-imm 11 9 k))))
-           (em/emit-w s4 (enc/ins-lsl3 0 11))))
-        (t ; shr-l: k in [1, 58], u59 >> k < 2^58 so sign bit 58 is 0
-         (let* ((s3 (em/emit-w s2 (enc/ins-asr3 9 0)))
-                (s4 (em/emit-w s3 (enc/ins-lsl5 11 9)))
-                (s5 (em/emit-w s4 (enc/ins-lsr5 11 11)))
-                (s6 (em/emit-w s5 (enc/ins-lsr-imm 11 11 k))))
-           (em/emit-w s6 (enc/ins-lsl3 0 11)))))))
+        ((>= cc 0) (res/Some (emit-cc-box (em/emit-w st (enc/ins-cmp-reg l r)) cc)))
+        ((equal op "+") (res/Some (emit-inline-addsub st nil l r ranged)))
+        ((equal op "-") (res/Some (emit-inline-addsub st t l r ranged)))
+        ((equal op "*") (res/Some (emit-inline-mul st l r)))
+        ((or (equal op "/") (equal op "mob-div-trunc")) (res/Some (emit-inline-divmod st nil l r)))
+        ((or (equal op "%") (equal op "mob-mod-trunc")) (res/Some (emit-inline-divmod st t l r)))
+        ((or (equal op "bit-and") (equal op "bit-or") (equal op "bit-xor"))
+         (res/Some (emit-inline-bitop st op l r)))
+        (t (res/None)))))
 
+  ;; Lower a two-operand fixnum operator, or call am_rt_i59_op for the ones without an inline body.
   (def- lower-binop-pair ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr)
                           (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
-    (match (lower-pair-x1-x0 lhs rhs env st)
-      ((em/LowErr c m) (em/LowErr c m))
-      ((em/LowOk s1)
-       (let ((lf (opt/expr-is-known-fixnum? lhs))
-             (rf (opt/expr-is-known-fixnum? rhs)))
-         (cond
-           ((equal op "+") (em/LowOk (emit-inline-addsub s1 nil lf rf)))
-           ((equal op "-") (em/LowOk (emit-inline-addsub s1 t lf rf)))
-           ((equal op "*") (em/LowOk (emit-inline-mul s1 lf rf)))
-           ((or (equal op "/") (equal op "mob-div-trunc"))
-            (em/LowOk (emit-inline-divmod s1 nil lf rf)))
-           ((or (equal op "%") (equal op "mob-mod-trunc"))
-            (em/LowOk (emit-inline-divmod s1 t lf rf)))
-           ((equal op "<") (em/LowOk (emit-inline-cmp s1 (enc/cc-lt) lf rf)))
-           ((equal op "<=") (em/LowOk (emit-inline-cmp s1 (enc/cc-le) lf rf)))
-           ((equal op ">") (em/LowOk (emit-inline-cmp s1 (enc/cc-gt) lf rf)))
-           ((equal op ">=") (em/LowOk (emit-inline-cmp s1 (enc/cc-ge) lf rf)))
-           ((or (equal op "bit-and") (equal op "bit-or") (equal op "bit-xor"))
-            (em/LowOk (emit-inline-bitop s1 op lf rf)))
-           ((equal op "=") (em/LowOk (emit-inline-val-eq s1)))
-           (t
-            (let ((oid (opt/i59-op-id op)))
-              (if (< oid 0)
-                (em/LowErr (p/AM-ERR-VERIFY) (cat "aot_arm64: unsupported binop " op))
-                (let* ((t1 (em/emit-w s1 (enc/ins-mov 3 0)))
-                       (t2 (em/emit-w t1 (enc/ins-mov 2 1)))
-                       (t3 (em/emit-w t2 (enc/ins-mov 0 19)))
-                       (t4 (em/emit-imm64 t3 1 oid))
-                       (t5 (em/emit-w t4 (enc/ins-mov 4 20)))
-                       (t6 (em/emit-call-ext t5 "am_rt_i59_op")))
-                  (em/LowOk (em/emit-err-check t6)))))))))))
+    (match (lower-pair-regs lhs rhs env st)
+      ((PairErr c m) (em/LowErr c m))
+      ((PairOk s1 l r)
+       (match (emit-fix-binop (check-fix-pair s1 l lhs r rhs env) op l r
+                              (or (in-i59-range? lhs) (in-i59-range? rhs)))
+         ((res/Some s2) (em/LowOk s2))
+         ((res/None)
+          (let ((oid (opt/i59-op-id op)))
+            (if (< oid 0)
+              (em/LowErr (p/AM-ERR-VERIFY) (cat "aot_arm64: unsupported binop " op))
+              ;; The runtime owns the tag checks here, in its own order.
+              (let* ((t1 (em/emit-w s1 (enc/ins-mov 3 r)))
+                     (t2 (em/emit-w t1 (enc/ins-mov 2 l)))
+                     (t3 (em/emit-w t2 (enc/ins-mov 0 19)))
+                     (t4 (em/emit-imm64 t3 1 oid))
+                     (t5 (em/emit-w t4 (enc/ins-mov 4 20))))
+                (em/LowOk (em/emit-err-check (em/emit-call-ext t5 "am_rt_i59_op")))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; String operations (MEStrOp) & Built-in primitives (MEPrim)
@@ -909,127 +1019,105 @@
   (def- lower-strop ((op str) (args (list fe/MirExpr))
                      (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
     (cond
-      ((equal op "cat") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-STR-CAT) 1))
+      ((equal op "cat") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-STR-CAT)))
       ((equal op "eq")
        (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                s1 (em/emit-bool-box (em/emit-err-check (em/emit-call-fn s1 (stubs/STUB-STR-EQ))))))
-      ((equal op "from-int")
-       (low-map (lower-expr (car args) env st nil)
-                s1 (let* ((u2 (emit-check-fixnum-x0 s1 (opt/expr-is-known-fixnum? (car args))))
-                         (u3 (em/emit-w u2 (enc/ins-asr3 1 0))))
-                    (emit-stub-err u3 (stubs/STUB-STR-FROM-INT) 1))))
-      ((equal op "byte-len") (low-stub-1 (car args) env st (stubs/STUB-STR-BYTE-LEN) 0))
+                s1 (em/emit-bool-box (em/emit-call-fn s1 (stubs/STUB-STR-EQ)))))
+      ((equal op "from-int") (low-stub-1 (car args) env st (stubs/STUB-STR-FROM-INT)))
+      ((equal op "byte-len") (low-stub-1 (car args) env st (stubs/STUB-STR-BYTE-LEN)))
       ((equal op "codepoints")
        (low-map (lower-expr (car args) env st nil)
                 s1 (let* ((t3 (em/emit-w (em/emit-w (em/emit-w s1 (enc/ins-mov 1 0)) (enc/ins-mov 0 19)) (enc/ins-mov 2 20)))
-                         (t5 (em/emit-err-check (em/emit-call-ext t3 "am_rt_str_codepoints"))))
-                    (em/emit-w t5 (enc/ins-lsl3 0 0)))))
+                          (t5 (em/emit-err-check (em/emit-call-ext t3 "am_rt_str_codepoints"))))
+                     (em/emit-w t5 (enc/ins-lsl3 0 0)))))
       ((equal op "slice")
-       (let* ((saved (em/fnemit-cur-slot st)) (ar (em/alloc-slots st 3)) (base (cdr ar)))
-         (low-map (lower-into-slots args env (car ar) base)
-                  s1 (let* ((t4 (emit-load-slots-regs (em/emit-w s1 (enc/ins-mov 0 19)) base 1 0 3))
-                           (t7 (em/emit-br-trap-inv (em/emit-w (em/emit-w t4 (enc/ins-orr-reg 9 2 3)) (enc/ins-tst-7 9)) (enc/cc-ne)))
-                           (t10 (em/emit-w (em/emit-w (em/emit-w t7 (enc/ins-asr3 2 2)) (enc/ins-asr3 3 3)) (enc/ins-mov 4 20))))
-                      (em/set-slot (em/emit-err-tbz (em/emit-call-ext t10 "am_rt_str_slice") 1) saved)))))
+       (low-map (lower-args-to-regs args 1 1 env st)
+                s1 (em/emit-call-fn s1 (stubs/STUB-STR-SLICE))))
       (t (em/LowErr (p/AM-ERR-VERIFY) (cat "aot_arm64: unsupported strop " op)))))
 
-  ;; Emit an inline runtime tag predicate checking x0 and boxing AM_FALSE/AM_TRUE.
-  (def- emit-tag-pred ((st em/FnEmit) (op str)) -> em/FnEmit
-    (if (equal op "nilp")
-      (em/emit-bool-box (em/emit-w (em/emit-w st (enc/ins-cmp-imm 0 1)) (enc/ins-cset 0 (enc/cc-eq))))
-      (let ((tag (cond ((equal op "intp") 0) ((equal op "strp") 2) ((equal op "vecp") 3) ((equal op "structp") 4) (t 6))))
-        (em/emit-bool-box (em/emit-w (em/emit-w (em/emit-w st (enc/ins-and-7 9 0)) (enc/ins-cmp-imm 9 tag))
-                                     (enc/ins-cset 0 (enc/cc-eq)))))))
+  ;; Clamp fixnum r to the literal range [lo, hi]; XZR stands in for a zero bound.
+  (def- emit-clamp-const ((st em/FnEmit) (r i64) (lo i64) (hi i64)) -> em/FnEmit
+    (let* ((lr (if (= lo 0) 31 9)) (hr (if (= hi 0) 31 9))
+           (s1 (if (= lo 0) st (em/emit-fixnum st 9 lo)))
+           (s2 (em/emit-w (em/emit-w s1 (enc/ins-cmp-reg r lr)) (enc/ins-csel 0 lr r (enc/cc-lt))))
+           (s3 (if (= hi 0) s2 (em/emit-fixnum s2 9 hi))))
+      (em/emit-w (em/emit-w s3 (enc/ins-cmp-reg 0 hr)) (enc/ins-csel 0 hr 0 (enc/cc-gt)))))
+
+  ;; mob-clamp(v, lo, hi): INVALID for a non-fixnum or for lo > hi, else branchless.
+  (def- low-clamp ((args (list fe/MirExpr)) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+    (let ((generic (lambda () -> em/LowRes (low-clamp-regs args env st))))
+      (match (cadr args)
+        ((fe/MEInt lo)
+         (match (nth 2 args)
+           ((fe/MEInt hi)
+            (if (<= lo hi)
+              (lower-unary (car args) env st
+                (lambda ((s1 em/FnEmit) (r i64)) -> em/FnEmit (emit-clamp-const s1 r lo hi)))
+              (funcall generic)))
+           (_ (funcall generic))))
+        (_ (funcall generic)))))
+
+  ;; mob-clamp with a bound that is not a literal: v, lo, hi in x1, x2, x3.
+  (def- low-clamp-regs ((args (list fe/MirExpr)) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+    (low-map (lower-args-to-regs args 1 1 env st)
+             s1 (let* ((t1 (em/emit-w (em/emit-w s1 (enc/ins-orr-reg 9 1 2)) (enc/ins-orr-reg 9 9 3)))
+                       (t2 (em/emit-w (emit-tag-trap t1 9) (enc/ins-cmp-reg 2 3)))
+                       (t3 (em/emit-w (em/emit-br-trap-inv t2 (enc/cc-gt)) (enc/ins-cmp-reg 1 2)))
+                       (t4 (em/emit-w (em/emit-w t3 (enc/ins-csel 1 2 1 (enc/cc-lt))) (enc/ins-cmp-reg 1 3))))
+                  (em/emit-w t4 (enc/ins-csel 0 3 1 (enc/cc-gt))))))
 
   ;; Lower MEPrim built-in operations into inline ARM64 sequences or runtime stubs.
   (def- lower-prim ((op str) (args (list fe/MirExpr))
                     (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
     (cond
-      ((or (equal op "nilp") (equal op "pairp") (equal op "vecp")
-           (equal op "strp") (equal op "intp") (equal op "structp"))
-       (low-map (lower-expr (car args) env st nil) s1 (emit-tag-pred s1 op)))
-      ((equal op "car") (low-stub-1 (car args) env st (stubs/STUB-CAR) 0))
-      ((equal op "cdr") (low-stub-1 (car args) env st (stubs/STUB-CDR) 0))
-      ((equal op "freeze") (low-stub-1 (car args) env st (stubs/STUB-FREEZE) 0))
-      ((equal op "vec-len") (low-stub-1 (car args) env st (stubs/STUB-VEC-LEN) 0))
-      ((equal op "cons") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-MK-PAIR) 1))
-      ((equal op "vec-push") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-VEC-PUSH) 1))
-      ((equal op "vec-get") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-VEC-GET) 0))
-      ((equal op "make-effect")
-       (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                s1 (let ((t2 (if (opt/expr-is-known-fixnum? (car args)) s1
-                              (em/emit-br-trap-inv (em/emit-w s1 (enc/ins-tst-7 1)) (enc/cc-ne)))))
-                    (emit-stub-err (em/emit-w t2 (enc/ins-asr3 1 1)) (stubs/STUB-MK-EFFECT) 2))))
+      ((>= (pred-tag op args) 0)
+       (low-map (lower-src (car args) env st)
+                s1 (emit-cc-box (emit-pred-cmp s1 (src-reg (car args) env) (pred-tag op args)) (enc/cc-eq))))
+      ((equal op "car") (low-stub-1 (car args) env st (stubs/STUB-CAR)))
+      ((equal op "cdr") (low-stub-1 (car args) env st (stubs/STUB-CDR)))
+      ((equal op "freeze") (low-stub-1 (car args) env st (stubs/STUB-FREEZE)))
+      ((equal op "vec-len") (low-stub-1 (car args) env st (stubs/STUB-VEC-LEN)))
+      ((equal op "cons") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-MK-PAIR)))
+      ((equal op "vec-push") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-VEC-PUSH)))
+      ((equal op "vec-get") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-VEC-GET)))
+      ((equal op "make-effect") (low-stub-2 (car args) (cadr args) env st (stubs/STUB-MK-EFFECT)))
+      ((equal op "vec-set")
+       (low-map (lower-args-to-regs args 1 1 env st)
+                s1 (em/emit-call-fn s1 (stubs/STUB-VEC-SET))))
+      ((equal op "vec-slice")
+       (low-map (lower-args-to-regs args 1 1 env st)
+                s1 (em/emit-call-fn s1 (stubs/STUB-VEC-SLICE))))
+      ((equal op "mob-clamp") (low-clamp args env st))
       ((and (equal op "vec") (> (len args) 0) (opt/all-const-amvals? args))
        (let* ((ir (em/pool-intern-kvec (em/fnemit-pool st) (opt/encode-kvec-bytes args)))
               (t1 (em/emit-imm64 (em/with-pool st (car ir)) 1 (cdr ir))))
-         (em/LowOk (emit-stub-err t1 (stubs/STUB-MK-KVEC) 1))))
-      ((and (equal op "vec") (= (len args) 1)) (low-stub-1 (car args) env st (stubs/STUB-MK-VEC1) 1))
-      ((and (equal op "vec") (= (len args) 2)) (low-stub-2 (car args) (cadr args) env st (stubs/STUB-MK-VEC2) 1))
+         (em/LowOk (em/emit-call-fn t1 (stubs/STUB-MK-KVEC)))))
+      ((and (equal op "vec") (= (len args) 1)) (low-stub-1 (car args) env st (stubs/STUB-MK-VEC1)))
+      ((and (equal op "vec") (= (len args) 2)) (low-stub-2 (car args) (cadr args) env st (stubs/STUB-MK-VEC2)))
       ((and (equal op "vec") (>= (len args) 3) (<= (len args) 6))
        (let ((sid (cond ((= (len args) 3) (stubs/STUB-MK-VEC3)) ((= (len args) 4) (stubs/STUB-MK-VEC4))
                         ((= (len args) 5) (stubs/STUB-MK-VEC5)) (t (stubs/STUB-MK-VEC6)))))
-         (low-map (lower-args-rev-regs args env st) s1 (emit-stub-err s1 sid 1))))
+         (low-map (lower-args-to-regs args (- (len args) 1) -1 env st)
+                  s1 (em/emit-call-fn s1 sid))))
       ((or (equal op "mob-min") (equal op "mob-max"))
-       (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                s1 (let* ((cc (if (equal op "mob-min") (enc/cc-lt) (enc/cc-gt)))
-                         (t3 (emit-check-fixnum-pair s1 (opt/expr-is-known-fixnum? (car args))
-                                                     (opt/expr-is-known-fixnum? (cadr args)))))
-                    (em/emit-w (em/emit-w t3 (enc/ins-cmp-reg 1 0)) (enc/ins-csel 0 1 0 cc)))))
+       (match (lower-pair-regs (car args) (cadr args) env st)
+         ((PairErr c m) (em/LowErr c m))
+         ((PairOk s1 l r)
+          (em/LowOk (em/emit-w (em/emit-w (check-fix-pair s1 l (car args) r (cadr args) env) (enc/ins-cmp-reg l r))
+                               (enc/ins-csel 0 l r (if (equal op "mob-min") (enc/cc-lt) (enc/cc-gt))))))))
       ((equal op "mob-abs")
-       (low-map (lower-expr (car args) env st nil)
-                s1 (let* ((t2 (emit-check-fixnum-x0 s1 (opt/expr-is-known-fixnum? (car args))))
-                         (t5 (em/emit-w (em/emit-w (em/emit-w t2 (enc/ins-negs 9 0)) (enc/ins-cmp-imm 0 0))
-                                        (enc/ins-csel 0 9 0 (enc/cc-lt)))))
-                    (emit-check-tagged-i59 t5 0 10))))
-      (t
+       (lower-unary (car args) env st
+         (lambda ((s1 em/FnEmit) (r i64)) -> em/FnEmit
+           (emit-check-tagged-i59 (em/emit-w (em/emit-w s1 (enc/ins-cmp-imm r 0)) (enc/ins-cneg 0 r (enc/cc-lt)))
+                                  0 9))))
+      ((equal op "vec")
        (let* ((saved (em/fnemit-cur-slot st))
               (n (len args))
               (ar (em/alloc-slots st n))
               (base (cdr ar)))
-         (match (lower-into-slots args env (car ar) base)
-           ((em/LowErr c m) (em/LowErr c m))
-           ((em/LowOk s1) (lower-prim-slotted op n base saved s1)))))))
-
-  (def- lower-prim-slotted ((op str) (n i64) (base i64) (saved i64) (s1 em/FnEmit)) -> em/LowRes
-    (cond
-      ((equal op "vec")
-       (let* ((t1 (if (= n 0) (em/emit-w s1 (enc/ins-movz 1 0 0)) (em/emit-slot-addr s1 1 base)))
-              (t2 (em/emit-imm64 t1 2 n))
-              (t3 (em/emit-call-fn t2 (stubs/STUB-MK-VEC))))
-         (em/LowOk (em/set-slot (em/emit-err-tbz t3 1) saved))))
-      ((equal op "vec-set")
-       (let* ((t3 (emit-load-slots-regs s1 base 1 0 3))
-              (t4 (em/emit-w t3 (enc/ins-tst-7 2)))
-              (t5 (em/emit-br-trap-inv t4 (enc/cc-ne)))
-              (t6 (em/emit-w t5 (enc/ins-asr3 2 2)))
-              (t9 (em/emit-call-fn t6 (stubs/STUB-VEC-SET))))
-         (em/LowOk (em/set-slot (em/emit-err-tbz t9 1) saved))))
-      ((equal op "vec-slice")
-       (let* ((t3 (emit-load-slots-regs s1 base 1 0 3))
-              (t4 (em/emit-w t3 (enc/ins-orr-reg 9 2 3)))
-              (t5 (em/emit-w t4 (enc/ins-tst-7 9)))
-              (t6 (em/emit-br-trap-inv t5 (enc/cc-ne)))
-              (t7 (em/emit-w t6 (enc/ins-asr3 2 2)))
-              (t8 (em/emit-w t7 (enc/ins-asr3 3 3)))
-              (t9 (em/emit-w t8 (enc/ins-mov 0 19)))
-              (t10 (em/emit-w t9 (enc/ins-mov 4 20)))
-              (t11 (em/emit-call-ext t10 "am_rt_vec_slice")))
-         (em/LowOk (em/set-slot (em/emit-err-tbz t11 1) saved))))
-      ((equal op "mob-clamp")
-       (let* ((t2 (emit-load-slots-regs s1 base 1 0 2))
-              (t3 (em/emit-load-slot t2 0 (+ base 2)))
-              (t4 (em/emit-w t3 (enc/ins-orr-reg 9 1 2)))
-              (t5 (em/emit-w t4 (enc/ins-orr-reg 9 9 0)))
-              (t6 (em/emit-w t5 (enc/ins-tst-7 9)))
-              (t7 (em/emit-br-trap-inv t6 (enc/cc-ne)))
-              (t8 (em/emit-w t7 (enc/ins-cmp-reg 2 0)))
-              (t9 (em/emit-br-trap-inv t8 (enc/cc-gt)))
-              (t10 (em/emit-w t9 (enc/ins-cmp-reg 1 2)))
-              (t11 (em/emit-w t10 (enc/ins-csel 1 2 1 (enc/cc-lt))))
-              (t12 (em/emit-w t11 (enc/ins-cmp-reg 1 0)))
-              (t13 (em/emit-w t12 (enc/ins-csel 0 0 1 (enc/cc-gt)))))
-         (em/LowOk (em/set-slot t13 saved))))
+         (low-map (lower-into-slots args env (car ar) base)
+                  s1 (let ((t1 (if (= n 0) (em/emit-w s1 (enc/ins-movz 1 0 0)) (em/emit-slot-addr s1 1 base))))
+                       (em/set-slot (em/emit-call-fn (em/emit-imm64 t1 2 n) (stubs/STUB-MK-VEC)) saved)))))
       (t (em/LowErr (p/AM-ERR-VERIFY) (cat "aot_arm64: unsupported prim " op)))))
 
   ;; ---------------------------------------------------------------------------
@@ -1046,57 +1134,71 @@
         ((em/LowErr c m) (em/LowErr c m))
         ((em/LowOk s1) (emit-load-leaf-regs (cdr xs) env s1 (+ rd step) step)))))
 
-  ;; Load stack slots [base..base+cnt-1] into registers [rd, rd-1, ..., rd-cnt+1] using LDP pairs.
-  (def- emit-load-slots-rev ((st em/FnEmit) (base i64) (rd i64) (cnt i64)) -> em/FnEmit
+  ;; Where lower-args-to-regs left each argument: still an atom, in x0, or in a slot.
+  (def- ARG-ATOM () -> i64 -1)
+  (def- ARG-X0 () -> i64 -2)
+
+  ;; Count the arguments that need code of their own.
+  (def- count-computed ((xs (list fe/MirExpr)) (n i64)) -> i64
+    (if (null xs) n (count-computed (cdr xs) (if (opt/expr-is-atom? (car xs)) n (+ n 1)))))
+
+  ;; Evaluate the computed arguments in order: each one waits in a slot except the
+  ;; last, which stays in x0. Atoms have no effects, so they need no staging at all.
+  (def- stage-args ((xs (list fe/MirExpr)) (left i64) (env (list (pair str em/VarLoc))) (st em/FnEmit)
+                    (acc (list i64))) -> (res/Result (pair em/FnEmit (list i64)) (pair i64 str))
     (cond
-      ((<= cnt 0) st)
-      ((and (>= cnt 2) (<= base 63))
-       (emit-load-slots-rev (em/emit-w st (enc/ins-ldp rd (- rd 1) 21 base)) (+ base 2) (- rd 2) (- cnt 2)))
-      (t (emit-load-slots-rev (em/emit-load-slot st rd base) (+ base 1) (- rd 1) (- cnt 1)))))
-
-  ;; Split a non-empty list into (init-elements . last-element).
-  (def- split-init-last ((xs (list fe/MirExpr)) (acc (list fe/MirExpr)))
-      -> (pair (list fe/MirExpr) fe/MirExpr)
-    (if (null (cdr xs))
-      (cons (reverse acc) (car xs))
-      (split-init-last (cdr xs) (cons (car xs) acc))))
-
-  ;; Stage n>=3 args into registers x(n-1)..x0 (zero spills when all args are leaf atoms).
-  (def- lower-args-rev-regs ((args (list fe/MirExpr)) (env (list (pair str em/VarLoc)))
-                             (st em/FnEmit)) -> em/LowRes
-    (let ((n (len args)))
-      (if (opt/all-leaf-atoms? args)
-        (emit-load-leaf-regs args env st (- n 1) -1)
-        (let* ((sp (split-init-last args nil))
-               (init-xs (car sp))
-               (last-x (cdr sp))
-               (saved (em/fnemit-cur-slot st))
-               (ar (em/alloc-slots st (- n 1)))
-               (base (cdr ar)))
-          (match (lower-into-slots init-xs env (car ar) base)
-            ((em/LowErr c m) (em/LowErr c m))
-            ((em/LowOk s1)
-             (match (lower-expr last-x env s1 nil)
-               ((em/LowErr c m) (em/LowErr c m))
-               ((em/LowOk s2)
-                (em/LowOk (em/set-slot (emit-load-slots-rev s2 base (- n 1) (- n 1)) saved))))))))))
-
-  ;; Load stack slots [base..base+n-1] into registers [rd..rd+n-1] using LDP pairs.
-  (def- emit-load-slots-regs ((st em/FnEmit) (base i64) (rd i64) (i i64) (n i64)) -> em/FnEmit
-    (cond
-      ((>= i n) st)
-      ((and (<= (+ i 2) n) (<= (+ base i) 63))
-       (emit-load-slots-regs
-         (em/emit-w st (enc/ins-ldp (+ rd i) (+ rd (+ i 1)) 21 (+ base i)))
-         base rd (+ i 2) n))
+      ((null xs) (res/Ok (cons st (reverse acc))))
+      ((opt/expr-is-atom? (car xs)) (stage-args (cdr xs) left env st (cons (ARG-ATOM) acc)))
       (t
-       (emit-load-slots-regs (em/emit-load-slot st (+ rd i) (+ base i)) base rd (+ i 1) n))))
+       (match (lower-expr (car xs) env st nil)
+         ((em/LowErr c m) (res/Err (cons c m)))
+         ((em/LowOk s1)
+          (if (= left 1)
+            (stage-args (cdr xs) 0 env s1 (cons (ARG-X0) acc))
+            (let ((ar (em/alloc-slots s1 1)))
+              (stage-args (cdr xs) (- left 1) env (em/emit-store-slot (car ar) 0 (cdr ar)) (cons (cdr ar) acc)))))))))
+
+  ;; Load every argument that is not in x0 into its register, pairing adjacent slots.
+  (def- load-staged ((xs (list fe/MirExpr)) (srcs (list i64)) (rd i64) (step i64)
+                     (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+    (if (null xs)
+      (em/LowOk st)
+      (let ((s (car srcs)))
+        (cond
+          ((= s (ARG-X0)) (load-staged (cdr xs) (cdr srcs) (+ rd step) step env st))
+          ((= s (ARG-ATOM))
+           (match (lower-atom-to-reg (car xs) rd env st)
+             ((em/LowErr c m) (em/LowErr c m))
+             ((em/LowOk s1) (load-staged (cdr xs) (cdr srcs) (+ rd step) step env s1))))
+          ((and (not (null (cdr srcs))) (= (cadr srcs) (+ s 1)) (<= (em/slot-word s) 63))
+           (load-staged (cddr xs) (cddr srcs) (+ rd (* 2 step)) step env
+             (em/emit-w st (enc/ins-ldp rd (+ rd step) 31 (em/slot-word s)))))
+          (t (load-staged (cdr xs) (cdr srcs) (+ rd step) step env (em/emit-load-slot st rd s)))))))
+
+  ;; The register the argument in x0 belongs in.
+  (def- x0-target ((srcs (list i64)) (rd i64) (step i64)) -> i64
+    (cond ((null srcs) 0)
+          ((= (car srcs) (ARG-X0)) rd)
+          (t (x0-target (cdr srcs) (+ rd step) step))))
+
+  ;; Evaluate args left to right, then place them in rd, rd+step, ... (all in x0..x6).
+  (def- lower-args-to-regs ((args (list fe/MirExpr)) (rd i64) (step i64)
+                            (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
+    (match (stage-args args (count-computed args 0) env st nil)
+      ((res/Err e) (em/LowErr (car e) (cdr e)))
+      ((res/Ok r)
+       (let* ((srcs (cdr r)) (s1 (car r)) (x (x0-target srcs rd step)))
+         (low-map (load-staged args srcs rd step env (if (= x 0) s1 (em/emit-w s1 (enc/ins-mov x 0))))
+                  s2 (em/set-slot s2 (em/fnemit-cur-slot st)))))))
 
   ;; Move registers [src..src+n-1] into param homes x23..x(22+n).
-  (def- emit-mov-regs-to-params ((st em/FnEmit) (src i64) (i i64) (n i64)) -> em/FnEmit
+  ;; Parameters in the skip mask are never read.
+  (def- emit-mov-regs-to-params ((st em/FnEmit) (src i64) (i i64) (n i64) (skip i64)) -> em/FnEmit
     (if (>= i n)
       st
-      (emit-mov-regs-to-params (em/emit-w st (enc/ins-mov (+ 23 i) (+ src i))) src (+ i 1) n)))
+      (emit-mov-regs-to-params
+        (if (= (fxand skip (fxshl 1 i)) 0) (em/emit-w st (enc/ins-mov (+ 23 i) (+ src i))) st)
+        src (+ i 1) n skip)))
 
   ;; Milestone 6 zero-spill self-TCO helpers: skip unchanged param args so
   ;; loop-invariant parameters incur 0 spills, 0 loads, and 0 register moves.
@@ -1141,6 +1243,16 @@
           (emit-copy-slots-to-tail (em/emit-load-slot st (+ 23 k) slot) (+ slot 1) (cdr ps))
           (let ((t0 (em/emit-load-slot st 9 slot)))
             (emit-copy-slots-to-tail (em/emit-store-slot t0 9 (- k 6)) (+ slot 1) (cdr ps)))))))
+
+  ;; Call a MIR function. An internal one leaves through x21 itself when the turn has
+  ;; trapped; an ABI entry has to return to its wrapper, so its other callers check.
+  (def- emit-call-mir ((st em/FnEmit) (fn-idx i64)) -> em/FnEmit
+    (let ((s1 (em/emit-call-fn st fn-idx)))
+      (if (root-fn? st fn-idx) (em/emit-trap-check s1) s1)))
+
+  ;; True for the functions that the module's vtable wrappers call.
+  (def- root-fn? ((st em/FnEmit) (fn-idx i64)) -> bool
+    (not (null (member fn-idx (em/modpool-roots (em/fnemit-pool st))))))
 
   ;; Pass up to five args in x1..xN (otherwise x1=argv); x19/x20 carry ctx/err.
   (def- lower-call ((fn-idx i64) (args (list fe/MirExpr))
@@ -1195,25 +1307,15 @@
                    (let* ((t1 (emit-copy-slots-to-tail s1 base changed))
                           (t2 (em/emit-b t1 0)))
                      (em/LowOk (em/set-slot t2 saved))))))))))
-        ((and (<= n 5) (opt/all-leaf-atoms? args))
-         (match (emit-load-leaf-regs args env st 1 1)
-           ((em/LowErr c m) (em/LowErr c m))
-           ((em/LowOk t1)
-            (em/LowOk (em/emit-err-w1 (em/emit-call-fn t1 fn-idx))))))
+        ((<= n 5)
+         (low-map (lower-args-to-regs args 1 1 env st)
+                  s1 (emit-call-mir s1 fn-idx)))
         (t
          (let* ((saved (em/fnemit-cur-slot st))
                 (ar (em/alloc-slots st n))
                 (base (cdr ar)))
-           (match (lower-into-slots args env (car ar) base)
-             ((em/LowErr c m) (em/LowErr c m))
-             ((em/LowOk s1)
-              (if (<= n 5)
-                (let* ((t1 (emit-load-slots-regs s1 base 1 0 n))
-                       (t4 (em/emit-call-fn t1 fn-idx)))
-                  (em/LowOk (em/set-slot (em/emit-err-w1 t4) saved)))
-                (let* ((t2 (em/emit-slot-addr s1 1 base))
-                       (t4 (em/emit-call-fn t2 fn-idx)))
-                  (em/LowOk (em/set-slot (em/emit-err-w1 t4) saved)))))))))))
+           (low-map (lower-into-slots args env (car ar) base)
+                    s1 (em/set-slot (emit-call-mir (em/emit-slot-addr s1 1 base) fn-idx) saved)))))))
 
   ;; Alias an immutable variable home, or stage a computed argument before evaluating the next.
   (def- lower-inline-arg ((a fe/MirExpr) (env (list (pair str em/VarLoc))) (st em/FnEmit))
@@ -1227,8 +1329,8 @@
        (match (lower-expr a env st nil)
          ((em/LowErr c m) (res/Err (cons c m)))
          ((em/LowOk s1)
-          (let ((ar (em/alloc-var s1)))
-            (res/Ok (cons (em/emit-store-loc (car ar) 0 (cdr ar)) (cdr ar)))))))))
+          (let* ((ar (em/alloc-var s1)) (s2 (em/emit-store-loc (car ar) 0 (cdr ar))))
+            (res/Ok (cons (if (known-fix? a env s1) (em/mark-fix s2 (cdr ar)) s2) (cdr ar)))))))))
 
   ;; Keep argument evaluation in caller scope, and build a separate lexical scope
   ;; for the callee. Bounds and fuel are tested only after the last argument.
@@ -1236,11 +1338,11 @@
                            (env (list (pair str em/VarLoc))) (locals (list (pair str em/VarLoc)))
                            (st em/FnEmit) (in-tail bool)) -> em/LowRes
     (if (null args)
-      (match (lower-expr body (reverse locals) (em/emit-inline-entry st) nil)
+      (match (lower-expr body (reverse locals) (em/emit-inline-entry st) in-tail)
         ((em/LowErr c m) (em/LowErr c m))
         ((em/LowOk s1)
          ;; Match the internal call's sticky status before evaluating a sibling.
-         (em/LowOk (if in-tail s1 (em/emit-err-w1 (emit-success-status s1))))))
+         (em/LowOk (if in-tail s1 (em/emit-trap-check s1)))))
       (match (lower-inline-arg (car args) env st)
         ((res/Err e) (em/LowErr (car e) (cdr e)))
         ((res/Ok ar)
@@ -1270,7 +1372,7 @@
               (s1 (em/with-pool st (car ir)))
               (s2 (em/emit-imm64 s1 1 (cdr ir)))
               (s5 (em/emit-call-fn s2 (stubs/STUB-CSTR))))
-         (em/LowOk (em/emit-err-tbz s5 1))))
+         (em/LowOk s5)))
       ((fe/MEVar nm)
        (match (lookup-var env nm)
          ((res/None) (em/LowErr (p/AM-ERR-VERIFY) (cat "aot_arm64: unbound var " nm)))
@@ -1292,45 +1394,46 @@
          (let ((n (len args))
                (tag (opt/runtime-struct-tag tidx cid)))
            (cond
+             ((> n 65535) (em/LowErr (p/AM-ERR-VERIFY) "aot_arm64: more than 65535 struct fields"))
              ((and (> n 0) (opt/all-const-amvals? args))
               (let* ((ir (em/pool-intern-kvec (em/fnemit-pool st) (opt/encode-kvec-bytes args)))
                      (s1 (em/with-pool st (car ir)))
                      (t2 (em/emit-imm64 s1 1 tag))
                      (t3 (em/emit-imm64 t2 2 (cdr ir)))
                      (t6 (em/emit-call-fn t3 (stubs/STUB-MK-KSTRUCT))))
-                (em/LowOk (em/emit-err-tbz t6 2))))
+                (em/LowOk t6)))
              ((= n 1)
               (low-map (lower-expr (car args) env st nil)
-                       s1 (emit-stub-err (em/emit-imm64 s1 1 tag) (stubs/STUB-MK-STRUCT1) 2)))
+                       s1 (em/emit-call-fn (em/emit-imm64 s1 1 tag) (stubs/STUB-MK-STRUCT1))))
              ((= n 2)
               (low-map (lower-pair-x1-x0 (car args) (cadr args) env st)
-                       s1 (emit-stub-err (em/emit-imm64 s1 2 tag) (stubs/STUB-MK-STRUCT2) 2)))
+                       s1 (em/emit-call-fn (em/emit-imm64 s1 2 tag) (stubs/STUB-MK-STRUCT2))))
              ((and (>= n 3) (<= n 6))
               (let ((sid (cond ((= n 3) (stubs/STUB-MK-STRUCT3)) ((= n 4) (stubs/STUB-MK-STRUCT4))
                                ((= n 5) (stubs/STUB-MK-STRUCT5)) (t (stubs/STUB-MK-STRUCT6)))))
-                (low-map (lower-args-rev-regs args env st)
-                         s1 (emit-stub-err (em/emit-imm64 s1 n tag) sid 2))))
+                (low-map (lower-args-to-regs args (- n 1) -1 env st)
+                         s1 (em/emit-call-fn (em/emit-imm64 s1 n tag) sid))))
              (t
               (let* ((saved (em/fnemit-cur-slot st)) (ar (em/alloc-slots st n)) (base (cdr ar)))
                 (low-map (lower-into-slots args env (car ar) base)
                          s1 (let* ((t2 (em/emit-imm64 s1 1 tag))
-                                  (t3 (if (= n 0) (em/emit-w t2 (enc/ins-movz 2 0 0)) (em/emit-slot-addr t2 2 base))))
-                             (em/set-slot (emit-stub-err (em/emit-imm64 t3 3 n) (stubs/STUB-MK-STRUCT) 2) saved)))))))))
+                                   (t3 (if (= n 0) (em/emit-w t2 (enc/ins-movz 2 0 0)) (em/emit-slot-addr t2 2 base))))
+                              (em/set-slot (em/emit-call-fn (em/emit-imm64 t3 3 n) (stubs/STUB-MK-STRUCT)) saved)))))))))
       ((fe/MEStructGet obj fidx _)
        (low-map (lower-expr obj env st nil)
                 s1 (if (= fidx 255)
-                    (em/emit-w (emit-stub-err s1 (stubs/STUB-STRUCT-TAG-OF) 0) (enc/ins-lsl3 0 0))
-                    (emit-stub-err (em/emit-imm64 s1 1 fidx) (stubs/STUB-STRUCT-GET) 0))))
+                     (em/emit-w (em/emit-call-fn s1 (stubs/STUB-STRUCT-TAG-OF)) (enc/ins-lsl3 0 0))
+                     (em/emit-call-fn (em/emit-imm64 s1 1 fidx) (stubs/STUB-STRUCT-GET)))))
       ((fe/MEStructPred obj tidx cid)
        (low-map (lower-expr obj env st nil)
                 s1 (let* ((sh (if (< cid 0) 16 0))
-                         (exp (fxshr (opt/runtime-struct-tag tidx (if (< cid 0) 0 cid)) sh)))
-                    (emit-stub-err (em/emit-imm64 (em/emit-imm64 s1 1 exp) 2 sh) (stubs/STUB-STRUCT-PRED) 0))))
+                          (exp (fxshr (opt/runtime-struct-tag tidx (if (< cid 0) 0 cid)) sh)))
+                     (em/emit-call-fn (em/emit-imm64 (em/emit-imm64 s1 1 exp) 2 sh) (stubs/STUB-STRUCT-PRED)))))
       ((fe/MEMkVNode kind key props binds children style extra)
        (let* ((exs (opt/trim-vnode-args kind key props binds children style extra))
               (saved (em/fnemit-cur-slot st)) (n (len exs)) (ar (em/alloc-slots st n)) (base (cdr ar)))
          (low-map (lower-into-slots exs env (car ar) base)
-                  s1 (em/set-slot (emit-stub-err (em/emit-imm64 (em/emit-slot-addr s1 1 base) 2 n) (stubs/STUB-MK-VNODE) 2) saved))))
+                  s1 (em/set-slot (em/emit-call-fn (em/emit-imm64 (em/emit-slot-addr s1 1 base) 2 n) (stubs/STUB-MK-VNODE)) saved))))
       ((fe/MECall _ fn-idx args _ is-self-tail)
        (lower-internal-call fn-idx args is-self-tail env st in-tail))
       ((fe/METrap code) (em/LowOk (em/emit-trap st code)))))
@@ -1358,14 +1461,27 @@
        (let ((t0 (em/emit-w st (enc/ins-ldr-x 9 1 i))))
          (emit-copy-argv (em/emit-store-slot t0 9 (- i 6)) (+ i 1) n)))))
 
-  ;; Internal functions return sticky trap status in w1 (wrapper checks *err & ctx->trap).
-  (def- emit-success-status ((st em/FnEmit)) -> em/FnEmit
-    (em/emit-w st (enc/ins-ldr-w 1 19 27)))
+  ;; Bits of the register parameters (up to five) that the body never reads.
+  (def- unread-params ((ps (list fe/MirParam)) (i i64) (used (map str bool)) (acc i64)) -> i64
+    (cond
+      ((null ps) (if (<= i 5) acc 0))
+      ((has used (fe/mirparam-name (car ps))) (unread-params (cdr ps) (+ i 1) used acc))
+      (t (unread-params (cdr ps) (+ i 1) used (if (< i 6) (fxor acc (fxshl 1 i)) acc)))))
+
+  ;; Return from a function: an internal one ends in the shared leave stub, which also
+  ;; propagates a sticky trap; an ABI entry returns to its wrapper, which reads the trap.
+  (def- emit-leave ((st em/FnEmit) (root bool) (has-call bool)) -> em/FnEmit
+    (if root
+      (em/emit-w st (enc/ins-ret 30))
+      (em/emit-jump-fn st (if has-call (stubs/STUB-LEAVE-CALL) (stubs/STUB-LEAVE)))))
+
+  ;; Undo the depth increment of STUB-ENTER-CALL in an ABI entry.
+  (def- emit-depth-dec ((st em/FnEmit)) -> em/FnEmit
+    (em/emit-w (em/emit-w (em/emit-w st (enc/ins-ldr-w 9 19 21)) (enc/ins-sub-w-imm 9 9 1)) (enc/ins-str-w 9 19 21)))
 
   ;; Compile one MIR function fn into a standalone patched ChunkOut.
-  ;; Inlines ctx->fuel (offset 88) & ctx->depth (offset 84) matching aot_c11.aln!
-  (def- compile-mir-fn-mode ((f fe/MirFn) (base-widx i64) (mp em/ModPool) (no-tbz bool))
-      -> (res/Result em/ChunkOut (pair i64 str))
+  ;; The enter stubs meter ctx->fuel and ctx->depth exactly like aot_c11.aln.
+  (def- compile-mir-fn ((f fe/MirFn) (base-widx i64) (mp em/ModPool)) -> (res/Result em/ChunkOut (pair i64 str))
     (let* ((ps (fe/mirfn-params f))
            (np (len ps))
            (stack-np (if (> np 6) (- np 6) 0))
@@ -1374,10 +1490,12 @@
            (body-opt (opt/fold-expr (fe/mirfn-body f)))
            (has-tail (opt/expr-has-self-tail? body-opt))
            (has-call (opt/expr-has-call? body-opt))
-           (init-cf (if no-tbz 16 0))
-           ;; Labels 0..11 reserved; dynamic labels start at 12.
+           ;; Without a self-tail call nothing stores to an unread parameter, so it needs no home.
+           (unread (if has-tail 0 (unread-params ps 0 (opt/expr-used-vars body-opt) 0)))
+           (homes (- pmask unread))
+           ;; Labels 0..12 reserved; dynamic labels start at 13.
            ;; Label 0 = self-tail fuel backedge falling straight into label 9 (1 branch/iter).
-           (st0 (em/make-fnemit nil 0 base-widx 13 (map) nil nil nil stack-np stack-np pmask pmask init-cf np mp))
+           (st0 (em/make-fnemit nil 0 base-widx 13 (map) nil nil nil stack-np stack-np homes homes 0 0 mp))
            (st1 (if has-tail
                   (let* ((t0 (em/bind-lbl st0 0))
                          (t1 (em/emit-w t0 (enc/ins-ldr-x 9 19 11)))
@@ -1392,61 +1510,30 @@
         (match (lower-expr body-opt env st1 t)
         ((em/LowErr c m) (res/Err (cons c m)))
         ((em/LowOk st-raw)
-         (if (and (not no-tbz) (> (em/fnemit-wlen st-raw) 7000))
-           (compile-mir-fn-mode f base-widx mp t)
-           (let* ((st-body (emit-success-status st-raw))
-                  (used-r (em/fnemit-used-regs st-body))
-                  (slots-bytes (opt/align16 (* (em/fnemit-max-slot st-body) 8)))
-                  (has-inline (em/has-inline-entry? st-body))
-                  (save-locals (or has-inline (> slots-bytes 0)))
-                  ;; Pure leaf functions with zero calls/spills/callee-saved regs elide frame setup.
-                  (leaf-no-frame (and (not has-call) (not has-tail) (not has-inline)
-                                      (= used-r 0) (= (em/fnemit-max-slot st-body) 0)
-                                      (null (em/fnemit-fcalls st-body))
-                                      (null (em/fnemit-trelocs st-body))))
-                  ;; Internal functions share x19/x20, so omit that pair from the save area.
-                  (frame-bytes (if leaf-no-frame 0
-                                 (+ slots-bytes (- (opt/save-area-bytes save-locals used-r) 16)))))
+         (let* ((root (root-fn? st0 (fe/mirfn-fn-idx f)))
+                (st-body (em/bind-lbl st-raw 1))
+                (slots-bytes (opt/align16 (* (em/fnemit-max-slot st-body) 8)))
+                (has-inline (em/has-inline-entry? st-body))
+                (regs (em/saved-regs (em/fnemit-used-regs st-body) has-inline))
+                (frame-bytes (+ 16 slots-bytes (opt/align16 (* 8 (len regs))))))
              (if (> frame-bytes 4096)
                (res/Err (cons (p/AM-ERR-VERIFY)
                               (cat "aot_arm64: stack frame exceeds 4096 B page guard: " (str frame-bytes))))
-               (let* ((p0 (em/make-fnemit nil 0 base-widx 100 (map) nil nil nil 0 0 0 0 0 np (em/fnemit-pool st-body)))
-                      (p5 (if leaf-no-frame p0
-                            (em/emit-pro-frame p0 frame-bytes slots-bytes used-r save-locals (> (em/fnemit-max-slot st-body) 0))))
-                      (p6 (if (<= np 5) (emit-mov-regs-to-params p5 1 0 np) (emit-copy-argv p5 0 np)))
-                      (p7 (em/emit-w p6 (enc/ins-ldr-x 9 19 11)))
-                      (p8 (em/emit-w p7 (enc/ins-subs-imm 9 9 1)))
-                      (p9 (em/emit-bcond p8 (enc/cc-le) 7))
-                      (p10 (em/emit-w p9 (enc/ins-str-x 9 19 11)))
-                      (p11 (em/emit-w p10 (enc/ins-ldr-w 9 19 21)))
-                      (p15 (if has-call
-                             (let* ((q1 (em/emit-w p11 (enc/ins-add-w-imm 9 9 1)))
-                                    (q2 (em/emit-w q1 (enc/ins-cmp-w-imm 9 256)))
-                                    (q3 (em/emit-bcond q2 (enc/cc-hi) 8)))
-                               (em/emit-w q3 (enc/ins-str-w 9 19 21)))
-                             (let ((q1 (em/emit-w p11 (enc/ins-cmp-w-imm 9 255))))
-                               (em/emit-bcond q1 (enc/cc-hi) 8))))
+               (let* ((p0 (em/make-fnemit nil 0 base-widx 100 (map) nil nil nil 0 0 0 0 0 0 (em/fnemit-pool st-body)))
+                      (p1 (em/emit-exit-adr (em/emit-pro-frame p0 frame-bytes slots-bytes regs)))
+                      (p2 (em/emit-call-fn p1 (if has-call (stubs/STUB-ENTER-CALL) (stubs/STUB-ENTER))))
                       ;; Logical depth is constant across self-tail iterations, and any
                       ;; real BL preserves x22. Snapshot the stack-limit test once.
-                      (p-limit (if has-inline (em/emit-w p15 (enc/ins-sub-w-imm 22 9 256)) p15))
-                      (p16 (if has-tail (em/emit-b p-limit 9) p-limit))
+                      (p7 (if has-inline (em/emit-w p2 (enc/ins-sub-w-imm 22 10 256)) p2))
+                      (p8 (if (<= np 5) (emit-mov-regs-to-params p7 1 0 np unread) (emit-copy-argv p7 0 np)))
+                      (p16 (if has-tail (em/emit-b p8 9) p8))
                       (pro-len (em/fnemit-wlen p16))
                       (epi-start (+ pro-len (em/fnemit-wlen st-body)))
-                      ;; Seed epilogue label allocator past all body labels so shared cold tails never collide.
                       (e0 (em/make-fnemit nil epi-start base-widx (em/fnemit-next-lbl st-body)
-                                          (map) nil nil nil 0 0 0 0 0 np (em/fnemit-pool p16)))
-                      (e1 (em/bind-lbl e0 1))
-                      (e4 (if has-call
-                            (let* ((q1 (em/emit-w e1 (enc/ins-ldr-w 9 19 21)))
-                                   (q2 (em/emit-w q1 (enc/ins-sub-w-imm 9 9 1))))
-                              (em/emit-w q2 (enc/ins-str-w 9 19 21)))
-                            e1))
-                      (e5 (em/bind-lbl e4 2))
-                      (e7 (if leaf-no-frame e5 (em/emit-epi-frame e5 frame-bytes slots-bytes used-r save-locals)))
-                      (e8 (em/emit-w e7 (enc/ins-ret 30)))
-                      (e9 (if leaf-no-frame
-                            (em/emit-cold-stubs-leaf e8 (em/fnemit-cold-flags st-body))
-                            (em/emit-cold-stubs e8 (em/fnemit-cold-flags st-body) has-tail has-call)))
+                                          (map) nil nil nil 0 0 0 0 0 0 (em/fnemit-pool p16)))
+                      (e1 (if (and root has-call) (emit-depth-dec e0) e0))
+                      (e2 (em/emit-epi-frame e1 frame-bytes slots-bytes regs))
+                      (e9 (em/emit-cold-stubs (emit-leave e2 root has-call) (em/fnemit-cold-flags st-body) has-tail))
                       (lbls0 (em/merge-shifted-labels (em/fnemit-labels st-body) pro-len (em/fnemit-labels e9)))
                       (all-lfix (append (em/fnemit-lfix p16)
                                         (append (em/shift-lfix (em/fnemit-lfix st-body) pro-len nil)
@@ -1461,12 +1548,10 @@
                            (rel-all (em/shift-trelocs (em/fnemit-trelocs p16) (* base-widx 4)
                                       (em/shift-trelocs (em/fnemit-trelocs st-body) (* (+ base-widx pro-len) 4)
                                         (em/shift-trelocs (em/fnemit-trelocs e9) (* base-widx 4) nil))))
-                           (fc-all (em/shift-fcalls (em/fnemit-fcalls st-body) (+ base-widx pro-len)
-                                                 (em/shift-fcalls (em/fnemit-fcalls e9) base-widx nil))))
-                      (res/Ok (em/make-chunkout patched fc-all rel-all (em/fnemit-pool e9)))))))))))))))
-
-  (def- compile-mir-fn ((f fe/MirFn) (base-widx i64) (mp em/ModPool)) -> (res/Result em/ChunkOut (pair i64 str))
-    (compile-mir-fn-mode f base-widx mp nil))
+                           (fc-all (em/shift-fcalls (em/fnemit-fcalls p16) base-widx
+                                     (em/shift-fcalls (em/fnemit-fcalls st-body) (+ base-widx pro-len)
+                                       (em/shift-fcalls (em/fnemit-fcalls e9) base-widx nil)))))
+                      (res/Ok (em/make-chunkout patched fc-all rel-all (em/fnemit-pool e9))))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Public AmAotVTable Entrypoint Wrappers & Module Assembly
@@ -1488,13 +1573,23 @@
         (append (em/chunkout-fcalls ch) (allfnsout-fcalls out))
         (append (em/chunkout-trelocs ch) (allfnsout-trelocs out)) (em/chunkout-pool ch))))
 
+  ;; Drop everything an unreachable function interned except its strings: they count
+  ;; toward the pool that registration admits, and the bytecode engine counts them too.
+  (def- keep-strings ((new em/ModPool) (old em/ModPool)) -> em/ModPool
+    (em/make-modpool (em/modpool-cstr-map new) (em/modpool-cstr-rev new) (em/modpool-cstr-n new)
+                     (em/modpool-kvec-map old) (em/modpool-kvec-rev old) (em/modpool-kvec-n old)
+                     (em/modpool-ext-map old) (em/modpool-ext-rev old) (em/modpool-ext-n old)
+                     (em/modpool-inline-leaves old) (em/modpool-roots old)))
+
   ;; Index surviving MIR BL targets so fully inlined leaves do not grow the object.
   (def- call-targets ((calls (list em/FnCallFixup)) (acc (map i64 bool))) -> (map i64 bool)
     (if (null calls) acc
       (call-targets (cdr calls) (put acc (em/fncallfixup-fn-idx (car calls)) t))))
 
-  ;; Emit non-leaves first. Then validate each leaf but retain code only for
-  ;; leaves still referenced by a BL. Leaf bodies cannot introduce new MIR calls.
+  ;; Emit non-leaves first, then leaves. Every function is lowered, so an invalid
+  ;; one still fails the build, but only needed ones are kept: functions the ABI
+  ;; entries can reach, and of the leaves those still referenced by a BL. Leaf
+  ;; bodies cannot introduce new MIR calls.
   (def- compile-fn-pass ((fns (list fe/MirFn)) (leaves (map i64 fe/MirFn)) (leaf-pass bool)
                          (needed (map i64 bool)) (out AllFnsOut)) -> (res/Result AllFnsOut (pair i64 str))
     (if (null fns)
@@ -1506,12 +1601,14 @@
             ((res/Err e) (res/Err e))
             ((res/Ok ch)
              (compile-fn-pass (cdr fns) leaves leaf-pass needed
-               (if (and leaf-pass (not (has needed idx))) out (append-fn out idx ch)))))))))
+               (cond ((has needed idx) (append-fn out idx ch))
+                     (leaf-pass out)
+                     (t (allfnsout-with-pool out (keep-strings (em/chunkout-pool ch) (allfnsout-pool out))))))))))))
 
   ;; Resolve which leaf definitions still need callable bodies after first-pass lowering.
-  (def- compile-all-fns ((fns (list fe/MirFn)) (mp em/ModPool)) -> (res/Result AllFnsOut (pair i64 str))
+  (def- compile-all-fns ((fns (list fe/MirFn)) (entries (list i64)) (mp em/ModPool)) -> (res/Result AllFnsOut (pair i64 str))
     (let ((leaves (em/modpool-inline-leaves mp)))
-      (let-result ((out (compile-fn-pass fns leaves nil (map) (make-allfnsout nil 0 (map) nil nil mp))))
+      (let-result ((out (compile-fn-pass fns leaves nil (opt/reachable-fns fns entries) (make-allfnsout nil 0 (map) nil nil mp))))
         (compile-fn-pass fns leaves t (call-targets (allfnsout-fcalls out) (map)) out))))
 
   ;; Build the text, fixups and pooled data consumed by both object writers.
@@ -1520,8 +1617,8 @@
                           (fe/mirmod-entry-render-row m) (fe/mirmod-entry-migrate m)))
            (fns (fe/mirmod-fns m))
            (leaves (opt/collect-inline-leaves fns entries))
-           (mp0 (em/make-modpool (map) nil 0 (map) nil 0 (map) nil 0 leaves)))
-      (match (compile-all-fns fns mp0)
+           (mp0 (em/make-modpool (map) nil 0 (map) nil 0 (map) nil 0 leaves entries)))
+      (match (compile-all-fns fns entries mp0)
         ((res/Err e) (res/Err e))
         ((res/Ok af)
          (let* ((fn-chunks (reverse (allfnsout-chunks af)))

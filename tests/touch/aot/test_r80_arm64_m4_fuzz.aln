@@ -6,16 +6,19 @@
 ;;;   * Power-of-2 CNEG+AND+CNEG truncating remainder (k in 1..12) across
 ;;;     positive, negative, and 59-bit boundary operands.
 ;;;   * Pow2 LSL #1..#4 fast multiply (normal & commuted) with 59-bit trap.
-;;;   * Inline SMULH+CMP-ASR63 + LSL5/ASR5 overflow check & safe const-fold.
+;;;   * Inline SMULH+CMP-ASR63 overflow check on tagged operands & safe const-fold.
 ;;;   * SDIV+MSUB inline / and % with exact AM_ERR_DIV_ZERO (-3) cold stub.
-;;;   * mob-abs branchless NEGS+CSEL+asr61 overflow trap (incl. -2^58).
-;;;   * mob-clamp branchless CMP+CSEL with lo > hi trap and LDP slot load.
+;;;   * mob-abs branchless CNEG+range check overflow trap (incl. -2^58).
+;;;   * mob-clamp branchless CMP+CSEL with lo > hi trap and literal bounds.
 ;;;   * Direct reg-ABI calls for arities 0..7 (reg-ABI, stack argv, self-tail,
 ;;;     and position-aware leaf depth elision).
 ;;;   * XZR / VarReg STP packing and 4-entry x12..x15 ADT repeat-literal cache
 ;;;     across max/min 59-bit fixnums, negative ints, bools, reset & saturation.
 ;;;   * M5 allocation, arena provenance, sticky traps and long-function fallback.
 ;;;   * M7 leaf call ordering and metering, signed reciprocal div/mod, and 64B copies.
+;;;
+;;;   * Compact lowering: fused not/and/or branches, paid case/match chains, reused tag
+;;;     proofs, register operands and the shared error exit, all against C11 AOT.
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --no-cache tests/touch/aot/test_r80_arm64_m4_fuzz.aln SCRATCH_DIR
@@ -196,7 +199,7 @@
          (f3 (fuzz-one "const-mul-ovf emits inline MUL+SMULH"
                (wrap-mir (i59-view-fn
                            (fe/MEBinOp "*" (fe/MEInt 1073741823) (fe/MEInt 1073741823))))
-               (list (enc/ins-mul 11 9 10) (enc/ins-smulh 12 9 10))
+               (list (enc/ins-smulh 9 1 0) (enc/ins-mul 0 9 0))
                256)))
     (+ f1 (+ f2 f3))))
 
@@ -224,11 +227,11 @@
   (let ((v (fxshl 1 k)))
     (fuzz-one (cat "mod-pow2 k=" (str k))
       (wrap-mir (i59-view-fn (fe/MEBinOp "mob-mod-trunc" (fe/MEVar "x") (fe/MEInt v))))
-      (list (enc/ins-tst-7 0)
-            (enc/ins-cmp-imm 9 0)
-            (enc/ins-cneg 10 9 (enc/cc-lt))
-            (enc/ins-cneg 10 10 (enc/cc-lt))
-            (enc/ins-and-lowbits 10 10 k))
+      (list (enc/ins-tst-7 23)
+            (enc/ins-cmp-imm 23 0)
+            (enc/ins-cneg 10 23 (enc/cc-lt))
+            (enc/ins-cneg 0 10 (enc/cc-lt))
+            (enc/ins-and-lowbits 10 10 (+ k 3)))
       256)))
 
 ;; Check pow2 LSL #1..#4 fast multiply with exact 59-bit overflow check.
@@ -236,12 +239,10 @@
   (let ((v (fxshl 1 k)))
     (fuzz-one (cat "mul-pow2 k=" (str k))
       (wrap-mir (i59-view-fn (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEInt v))))
-      (list (enc/ins-tst-7 0)
-            (enc/ins-asr3 9 0)
-            (enc/ins-lsl-imm 11 9 k)
-            (enc/ins-eor-asr63 13 11 11)
-            (enc/ins-tst-top6 13)
-            (enc/ins-lsl3 0 11))
+      (list (enc/ins-tst-7 23)
+            (enc/ins-asr-imm 9 23 (- 61 k))
+            (enc/ins-cmp-asr63 9 9)
+            (enc/ins-lsl-imm 0 23 k))
       256)))
 
 ;; Check commuted pow2 multiply `(* 2^k x)` hits the symmetric LSL fast path.
@@ -249,22 +250,21 @@
   (let ((v (fxshl 1 k)))
     (fuzz-one (cat "mul-pow2-commuted k=" (str k))
       (wrap-mir (i59-view-fn (fe/MEBinOp "*" (fe/MEInt v) (fe/MEVar "x"))))
-      (list (enc/ins-lsl-imm 11 9 k))
+      (list (enc/ins-lsl-imm 0 23 k))
       256)))
 
 ;; Check general inline MUL+SMULH+CMP-ASR63 and non-pow2 fallback.
 (def- check-mul-general () -> i64 (!io)
   (+ (fuzz-one "mul-general"
        (wrap-mir-upd2 (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEVar "y")))
-       (list (enc/ins-mul 11 9 10)
-             (enc/ins-smulh 12 9 10)
-             (enc/ins-cmp-asr63 12 11)
-             (enc/ins-eor-asr63 13 11 11)
-             (enc/ins-tst-top6 13))
+       (list (enc/ins-smulh 9 23 24)
+             (enc/ins-cmp-asr63 9 9)
+             (enc/ins-asr3 9 23)
+             (enc/ins-mul 0 9 24))
        256)
      (fuzz-one "mul-nonpow2 (*3 falls to SMULH)"
        (wrap-mir (i59-view-fn (fe/MEBinOp "*" (fe/MEVar "x") (fe/MEInt 3))))
-       (list (enc/ins-mul 11 9 10) (enc/ins-smulh 12 9 10))
+       (list (enc/ins-movz 10 24 0) (enc/ins-smulh 9 23 10) (enc/ins-mul 0 9 10))
        256)))
 
 ;; Check inline SDIV/MSUB and verify divide-by-zero cold stub loads AM_ERR_DIV_ZERO (-3).
@@ -273,16 +273,16 @@
         (ovf-w (car (enc/encode-imm64-words 9 (p/AM-ERR-OVERFLOW)))))
     (+ (fuzz-one "div inline SDIV + AM_ERR_DIV_ZERO(-3) + OVERFLOW(-2) stubs"
          (wrap-mir-upd2 (fe/MEBinOp "/" (fe/MEVar "x") (fe/MEVar "y")))
-         (list (enc/ins-sdiv 11 9 10)
-               (enc/ins-eor-asr63 13 11 11)
-               (enc/ins-tst-top6 13)
+         (list (enc/ins-sdiv 11 23 24)
+               (enc/ins-asr-imm 9 11 58)
+               (enc/ins-cmp-asr63 9 9)
                divz-w
                ovf-w)
          256)
        (fuzz-one "mod inline SDIV+MSUB + AM_ERR_DIV_ZERO(-3) stub"
          (wrap-mir-upd2 (fe/MEBinOp "%" (fe/MEVar "x") (fe/MEVar "y")))
-         (list (enc/ins-sdiv 11 9 10)
-               (enc/ins-msub 11 11 10 9)
+         (list (enc/ins-sdiv 11 23 24)
+               (enc/ins-msub 0 11 24 23)
                divz-w)
          256))))
 
@@ -290,36 +290,41 @@
 (def- check-branchless-prims () -> i64 (!io)
   (sum-fails
     (list
-      (fuzz-one "mob-abs branchless NEGS+CSEL+eor-tst-top3"
+      (fuzz-one "mob-abs branchless CMP+CNEG+eor-tst-top3"
         (wrap-mir (i59-view-fn (fe/MEPrim "mob-abs" (list (fe/MEVar "x")))))
-        (list (enc/ins-negs 9 0)
-              (enc/ins-cmp-imm 0 0)
-              (enc/ins-csel 0 9 0 (enc/cc-lt))
-              (enc/ins-eor-asr63 10 0 0)
-              (enc/ins-tst-top3 10))
+        (list (enc/ins-cmp-imm 23 0)
+              (enc/ins-cneg 0 23 (enc/cc-lt))
+              (enc/ins-eor-asr63 9 0 0)
+              (enc/ins-tst-top3 9))
         256)
       (fuzz-one "mob-abs(-2^58) emits eor-tst-top3 overflow trap"
         (wrap-mir (i59-view-fn (fe/MEPrim "mob-abs" (list (fe/MEInt -288230376151711744)))))
-        (list (enc/ins-negs 9 0)
-              (enc/ins-csel 0 9 0 (enc/cc-lt))
-              (enc/ins-eor-asr63 10 0 0)
-              (enc/ins-tst-top3 10))
+        (list (enc/ins-cmp-imm 0 0)
+              (enc/ins-cneg 0 0 (enc/cc-lt))
+              (enc/ins-eor-asr63 9 0 0)
+              (enc/ins-tst-top3 9))
         256)
-      (fuzz-one "mob-clamp branchless CMP+CSEL+LDP+bad-range trap"
+      (fuzz-one "mob-clamp branchless CMP+CSEL+bad-range trap"
         (wrap-mir-rrow3
           (fe/MEPrim "mob-clamp" (list (fe/MEVar "x") (fe/MEVar "y") (fe/MEVar "z"))))
-        (list (enc/ins-ldp 1 2 21 0)
-              (enc/ins-cmp-reg 2 0)
+        (list (enc/ins-cmp-reg 2 3)
               (enc/ins-csel 1 2 1 (enc/cc-lt))
-              (enc/ins-csel 0 0 1 (enc/cc-gt)))
+              (enc/ins-csel 0 3 1 (enc/cc-gt)))
+        256)
+      (fuzz-one "mob-clamp literal range: XZR for 0, no stack traffic"
+        (wrap-mir (i59-view-fn (fe/MEPrim "mob-clamp" (list (fe/MEVar "x") (fe/MEInt 0) (fe/MEInt 100)))))
+        (list (enc/ins-tst-7 23)
+              (enc/ins-csel 0 31 23 (enc/cc-lt))
+              (enc/ins-movz 9 800 0)
+              (enc/ins-csel 0 9 0 (enc/cc-gt)))
         256)
       (fuzz-one "mob-min CSEL LT"
         (wrap-mir-upd2 (fe/MEPrim "mob-min" (list (fe/MEVar "x") (fe/MEVar "y"))))
-        (list (enc/ins-csel 0 1 0 (enc/cc-lt)))
+        (list (enc/ins-csel 0 23 24 (enc/cc-lt)))
         256)
       (fuzz-one "mob-max CSEL GT"
         (wrap-mir-upd2 (fe/MEPrim "mob-max" (list (fe/MEVar "x") (fe/MEVar "y"))))
-        (list (enc/ins-csel 0 1 0 (enc/cc-gt)))
+        (list (enc/ins-csel 0 23 24 (enc/cc-gt)))
         256))))
 
 ;; ---------------------------------------------------------------------------
@@ -417,43 +422,43 @@
          (mov5-cnt (if (= (car rp) 0) (count-insn (cdr rp) (u32-le (enc/ins-movz 12 40 0)) 0 0) 0))
          (f-reset (if (and (= (car rp) 0) (>= mov5-cnt 2)) 0
                     (progn (print (cat "[FAIL] cache reset across (+ x 1): movz x12,#40 count=" (str mov5-cnt))) 1)))
-         ;; All-atom arities 5 and 6 use register staging with no [x21] STP spills.
+         ;; All-atom arities 5 and 6 use register staging with no stack STP spills.
          (v5-p (emit-pair (wrap-mir (i59-view-fn (fe/MEPrim "vec" (list (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5) (fe/MEInt -5) (fe/MEVar "x"))))) (aa/TgtIosArm64) 0))
-         (f-v5 (if (and (= (car v5-p) 0) (= (count-insn (cdr v5-p) (u32-le (enc/ins-stp 12 12 21 0)) 0 0) 0)) 0
-                 (progn (print "[FAIL] STUB-MK-VEC5 all-atom literals spilled STP x12,x12,[x21]") 1)))
+         (f-v5 (if (and (= (car v5-p) 0) (= (count-insn (cdr v5-p) (u32-le (enc/ins-stp 12 12 31 2)) 0 0) 0)) 0
+                 (progn (print "[FAIL] STUB-MK-VEC5 all-atom literals spilled STP x12,x12,[sp]") 1)))
          (v6-p (emit-pair (wrap-mir (i59-view-fn (fe/MEPrim "vec" (list (fe/MEBool t) (fe/MEBool nil) (fe/MEBool t) (fe/MEBool nil) (fe/MEBool t) (fe/MEVar "x"))))) (aa/TgtIosArm64) 0))
-         (f-v6 (if (and (= (car v6-p) 0) (= (count-insn (cdr v6-p) (u32-le (enc/ins-stp 12 13 21 0)) 0 0) 0)) 0
-                 (progn (print "[FAIL] STUB-MK-VEC6 all-atom bools spilled STP x12,x13,[x21]") 1))))
+         (f-v6 (if (and (= (car v6-p) 0) (= (count-insn (cdr v6-p) (u32-le (enc/ins-stp 12 13 31 2)) 0 0) 0)) 0
+                 (progn (print "[FAIL] STUB-MK-VEC6 all-atom bools spilled STP x12,x13,[sp]") 1))))
     (+ f-v5 (+ f-v6 (+ f-reset
       (run-view-fuzz-cases
         (list
-          (vec "STP XZR,XZR packing (vec 0 0 0 0 0 0 x)" (mk-vec6x (fe/MEInt 0) (fe/MEInt 0)) (list (enc/ins-stp 31 31 21 0)) 256)
+          (vec "STP XZR,XZR packing (vec 0 0 0 0 0 0 x)" (mk-vec6x (fe/MEInt 0) (fe/MEInt 0)) (list (enc/ins-stp 31 31 31 2)) 256)
           (vec "STP VarReg packing (let (a (+ x 1)) (b (+ x 2)) (vec a b a b a b x))"
                (fe/MELet (list (fe/make-mirbind "a" (fe/MEBinOp "+" (fe/MEVar "x") (fe/MEInt 1)))
                                (fe/make-mirbind "b" (fe/MEBinOp "+" (fe/MEVar "x") (fe/MEInt 2))))
                          (mk-vec6x (fe/MEVar "a") (fe/MEVar "b")))
-               (list (enc/ins-stp 24 25 21 0)) 256)
+               (list (enc/ins-stp 24 25 31 2)) 256)
           (vec "immutable MEVar alias zero-copy (let (a x) (b x) (vec a b a b a b x)) -> STP x23,x23"
                (fe/MELet (list (fe/make-mirbind "a" (fe/MEVar "x")) (fe/make-mirbind "b" (fe/MEVar "x")))
                          (mk-vec6x (fe/MEVar "a") (fe/MEVar "b")))
-               (list (enc/ins-stp 23 23 21 0)) 256)
+               (list (enc/ins-stp 23 23 31 2)) 256)
           (vec "repeat-literal cache (vec 5 5 5 5 5 5 x) -> STP x12,x12" (mk-vec6x (fe/MEInt 5) (fe/MEInt 5))
-               (list (enc/ins-movz 12 40 0) (enc/ins-stp 12 12 21 0)) 128)
+               (list (enc/ins-movz 12 40 0) (enc/ins-stp 12 12 31 2)) 128)
           (vec "repeat-literal cache mixed (vec nil 7 nil 7 nil 7 x) -> STP x12,x13" (mk-vec6x (fe/MENil) (fe/MEInt 7))
-               (list (enc/ins-movz 12 1 0) (enc/ins-movz 13 56 0) (enc/ins-stp 12 13 21 0) (enc/ins-stp 12 13 21 2)) 128)
+               (list (enc/ins-movz 12 1 0) (enc/ins-movz 13 56 0) (enc/ins-stp 12 13 31 2) (enc/ins-stp 12 13 31 4)) 128)
           (vec "repeat-literal cache negative ints (vec -5 -5 -5 -5 -5 -5 x)" (mk-vec6x (fe/MEInt -5) (fe/MEInt -5))
-               (list (car (enc/encode-fixnum-words 12 -5)) (enc/ins-stp 12 12 21 0)) 128)
+               (list (car (enc/encode-fixnum-words 12 -5)) (enc/ins-stp 12 12 31 2)) 128)
           (vec "repeat-literal cache MEInt max-fixnum (2^58-1) in lower-into-slots"
                (mk-vec6x (fe/MEInt 288230376151711743) (fe/MEInt 288230376151711743))
-               (list (enc/ins-stp 12 12 21 0)) 128)
+               (list (enc/ins-stp 12 12 31 2)) 128)
           (vec "repeat-literal cache MEInt min-fixnum (-2^58) in lower-into-slots"
                (mk-vec6x (fe/MEInt -288230376151711744) (fe/MEInt -288230376151711744))
-               (list (enc/ins-movz 12 57344 3) (enc/ins-stp 12 12 21 0)) 128)
+               (list (enc/ins-movz 12 57344 3) (enc/ins-stp 12 12 31 2)) 128)
           (vec "repeat-literal cache MEBool (vec #t #f #t #f #t #f x)" (mk-vec6x (fe/MEBool t) (fe/MEBool nil))
-               (list (enc/ins-movz 12 17 0) (enc/ins-movz 13 9 0) (enc/ins-stp 12 13 21 0) (enc/ins-stp 12 13 21 2)) 128)
+               (list (enc/ins-movz 12 17 0) (enc/ins-movz 13 9 0) (enc/ins-stp 12 13 31 2) (enc/ins-stp 12 13 31 4)) 128)
           (vec "repeat-literal cache saturation >4 literals preserves x12..x15"
                (fe/MEPrim "vec" (list (fe/MEInt 1) (fe/MEInt 2) (fe/MEInt 3) (fe/MEInt 4) (fe/MEInt 5) (fe/MEInt 1) (fe/MEInt 2) (fe/MEVar "x")))
-               (list (enc/ins-stp 12 13 21 0) (enc/ins-stp 14 15 21 2) (enc/ins-stp 0 12 21 4)) 128)
+               (list (enc/ins-stp 12 13 31 2) (enc/ins-stp 14 15 31 4) (enc/ins-stp 0 12 31 6)) 128)
           (vec "M5 .rodata kvec const-only vec via STUB-MK-KVEC (vec 0 -1 nil #t #f 2^58-1 -2^58)"
                (fe/MEPrim "vec" (list (fe/MEInt 0) (fe/MEInt -1) (fe/MENil) (fe/MEBool t) (fe/MEBool nil) (fe/MEInt 288230376151711743) (fe/MEInt -288230376151711744)))
                (list (enc/ins-movz 1 0 0) (enc/ins-ldp-w 9 2 9 0) (enc/ins-sub-w-reg 2 2 9)) 128))
@@ -479,19 +484,20 @@
             (fe/MEBinOp "*"
               (fe/MEPrim "mob-abs" (list (fe/MEVar "y")))
               (fe/MEInt 8))))
-        (list (enc/ins-cneg 10 9 (enc/cc-lt))
-              (enc/ins-cneg 10 10 (enc/cc-lt))
-              (enc/ins-negs 9 0)
-              (enc/ins-eor-asr63 10 0 0)
-              (enc/ins-tst-top3 10)
-              (enc/ins-lsl-imm 11 9 3))
+        (list (enc/ins-cneg 10 23 (enc/cc-lt))
+              (enc/ins-cneg 0 10 (enc/cc-lt))
+              (enc/ins-cneg 0 24 (enc/cc-lt))
+              (enc/ins-eor-asr63 9 0 0)
+              (enc/ins-tst-top3 9)
+              (enc/ins-lsl-imm 0 0 3))
         512)
       (fuzz-one "mod-pow2 negative const lhs (-5 % 4)"
         (wrap-mir (i59-view-fn (fe/MEBinOp "mob-mod-trunc" (fe/MEInt -5) (fe/MEInt 4))))
-        (list (enc/ins-cneg 10 9 (enc/cc-lt))
-              (enc/ins-cneg 10 10 (enc/cc-lt))
-              (enc/ins-and-lowbits 10 10 2))
+        (list (enc/ins-cneg 10 0 (enc/cc-lt))
+              (enc/ins-cneg 0 10 (enc/cc-lt))
+              (enc/ins-and-lowbits 10 10 5))
         256)
+      ;; Only the first use of x and y tests their tags; sums of checked results need no V test.
       (fuzz-one "shared cold-stub reuse across + * - / % chain"
         (wrap-mir-upd2
           (fe/MEBinOp "+"
@@ -499,12 +505,34 @@
             (fe/MEBinOp "-"
               (fe/MEBinOp "/" (fe/MEVar "x") (fe/MEVar "y"))
               (fe/MEBinOp "%" (fe/MEVar "x") (fe/MEVar "y")))))
-        (list (enc/ins-mul 11 9 10)
-              (enc/ins-sdiv 11 9 10)
-              (enc/ins-msub 11 11 10 9)
-              (enc/ins-adds-reg 0 1 0)
-              (enc/ins-subs-reg 0 1 0))
-        512))))
+        (list (enc/ins-mul 0 9 24)
+              (enc/ins-sdiv 11 23 24)
+              (enc/ins-msub 0 11 24 23)
+              (enc/ins-orr-reg 9 23 24)
+              (enc/ins-add-reg 0 25 0))
+        512)
+      (check-one-tag-test)
+      (check-unranged-addsub))))
+
+;; Two operands of unknown range keep ADDS/SUBS and the V branch: nothing else sees a 64-bit wrap.
+(def- check-unranged-addsub () -> i64 (!io)
+  (let ((x (fe/MEVar "x")) (y (fe/MEVar "y")))
+    (+ (fuzz-one "add of two variables keeps ADDS"
+         (wrap-mir-upd2 (fe/MEBinOp "+" x y)) (list (enc/ins-orr-reg 9 23 24) (enc/ins-tst-7 9) (enc/ins-adds-reg 0 23 24)) 256)
+       (fuzz-one "sub of two variables keeps SUBS"
+         (wrap-mir-upd2 (fe/MEBinOp "-" x y)) (list (enc/ins-orr-reg 9 23 24) (enc/ins-tst-7 9) (enc/ins-subs-reg 0 23 24)) 256))))
+
+;; x and y are each tested once although four operators read them.
+(def- check-one-tag-test () -> i64 (!io)
+  (let* ((x (fe/MEVar "x")) (y (fe/MEVar "y"))
+         (op (lambda ((o str)) -> fe/MirExpr (fe/MEBinOp o x y)))
+         (r (mir/compile-mir-to-arm64
+              (wrap-mir-upd2 (fe/MEProgn (list (funcall op "*") (funcall op "-") (funcall op "<") (funcall op "bit-or")))))))
+    (match r
+      ((res/Err e) (progn (print (cat "[FAIL] tag proofs: " (cdr e))) 1))
+      ((res/Ok m)
+       (let ((n (count-insn (mir/compiledmodule-text m) (u32-le (enc/ins-orr-reg 9 23 24)) 0 0)))
+         (if (= n 1) 0 (progn (print (cat "[FAIL] tag proofs: " (str n) " pair tests, want 1")) 1)))))))
 
 ;; ---------------------------------------------------------------------------
 ;; M5/M7 differential: emitted AArch64 ELF vs C11 from the same MIR
@@ -523,23 +551,40 @@
   (fe/MEProgn (list (m5-pair)
                (fe/MEIf (fe/MEVar "x") (fe/MEProgn (repeat-expr n (m5-pair) nil)) (fe/MEInt 7)))))
 
-;; Count TBZ on aligned instruction boundaries, independently of its displacement.
-(def- count-tbz ((text str) (off i64) (n i64)) -> i64
-  (if (>= off (len text)) n
-    (count-tbz text (+ off 4) (+ n (if (= (fxand (at text (+ off 3)) 127) 54) 1 0)))))
+;; Collect the word distance of every ADR x21 (0x10000015 | imm19 << 5) in .text.
+(def- exit-adrs ((text str) (off i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (>= off (len text)) (reverse acc)
+    (let ((w (fxor (at text off) (fxor (fxshl (at text (+ off 1)) 8)
+               (fxor (fxshl (at text (+ off 2)) 16) (fxshl (at text (+ off 3)) 24))))))
+      (exit-adrs text (+ off 4)
+        (if (= (fxand w 4278190111) 268435477)
+          (cons (cons (/ off 4) (fxand (fxshr w 5) 524287)) acc)
+          acc)))))
 
-;; Check both sides of the TBZ reach policy, without relying on an optional emulator.
-(def- check-tbz-reach ((n i64) (long bool)) -> i64 (!io)
+;; True when every exit restores x21 before it leaves: LDP x21,.. or LDR x21 from the stack.
+(def- exits-restore? ((text str) (as (list (pair i64 i64)))) -> bool
+  (if (null as) t
+    (let* ((off (* 4 (+ (car (car as)) (cdr (car as)))))
+           (restores (and (= (fxand (at text off) 31) 21) (= (fxand (at text (+ off 2)) 64) 64)
+                          (= (fxand (at text (+ off 1)) 3) 3)
+                          (or (= (at text (+ off 3)) 169) (= (at text (+ off 3)) 249)))))
+      ;; A root function with calls lowers ctx->depth first: LDR w9, [x19, #84].
+      (if (or restores (= (string-find (sub text off 4) (u32-le (enc/ins-ldr-w 9 19 21)) 0) 0))
+        (exits-restore? text (cdr as))
+        nil))))
+
+;; Every function points x21 at its own exit, also from more than 8192 words away, and no
+;; call site tests a status.
+(def- check-error-exits ((n i64) (min-text i64)) -> i64 (!io)
   (match (mir/compile-mir-to-arm64 (wrap-mir (i59-view-fn (long-m5-body n))))
-    ((res/Err e) (progn (print (cat "[FAIL] TBZ reach: " (cdr e))) 1))
+    ((res/Err e) (progn (print (cat "[FAIL] error exits: " (cdr e))) 1))
     ((res/Ok m)
      (let* ((text (mir/compiledmodule-text m))
-            (tbz (count-tbz text 0 0)))
-       (if (if long
-             (and (> (len text) (* 8192 4)) (= tbz 0) (contains-insn? text (enc/ins-ldr-w 9 20 0)))
-             (> tbz 0))
+            (as (exit-adrs text 0 nil)))
+       (if (and (>= (len text) min-text) (= (len as) 3) (exits-restore? text as)
+                (not (contains-insn? text (enc/ins-ldr-w 9 20 0))))
          0
-         (progn (print (cat "[FAIL] TBZ reach: text bytes=" (str (len text)) " tbz=" (str tbz))) 1))))))
+         (progn (print (cat "[FAIL] error exits: text=" (str (len text)) " exits=" (str (len as)))) 1))))))
 
 ;; Build a balanced O(log N)-depth binary decision tree for n >= 1 ops at indices i..i+n-1
 ;; in one O(N) pass, returning (tree . remaining-ops) with zero list re-scans or copies.
@@ -652,6 +697,149 @@
     ;; 70: branch CMN eq with const LHS (= -1 x)
     (fe/MEIf (fe/MEBinOp "=" (fe/MEInt -1) x) (fe/MEInt 107) (fe/MEInt 208))))
 
+;; Compact-lowering ops (71..): operands in registers, reused tag proofs, fused branches,
+;; paid test chains, literal clamps, staged arguments and every stub with a new entry contract.
+(def- compact-ops ((x fe/MirExpr)) -> (list fe/MirExpr)
+  (let* ((i (lambda ((n i64)) -> fe/MirExpr (fe/MEInt n)))
+         (b (lambda ((o str) (l fe/MirExpr) (r fe/MirExpr)) -> fe/MirExpr (fe/MEBinOp o l r)))
+         (pr (lambda ((o str) (xs (list fe/MirExpr))) -> fe/MirExpr (fe/MEPrim o xs)))
+         (pick (lambda ((c fe/MirExpr)) -> fe/MirExpr (fe/MEIf c (fe/MEInt 41) (fe/MEInt 42))))
+         (lt9 (funcall b "<" x (funcall i 9))) (eq1 (funcall b "=" x (funcall i 1)))
+         (eq2 (funcall b "=" x (funcall i 2))) (gt0 (funcall b ">" x (funcall i 0)))
+         (inc (funcall b "+" x (funcall i 1)))
+         (str (fe/MEStrOp "from-int" (list x))))
+    (append
+      (list
+        ;; Copying updates of x itself: PUSH_OP and SET_OP in the native fixture.
+        (funcall pr "vec-push" (list x (funcall i 1))) (funcall pr "vec-set" (list x (funcall i 0) (fe/MEBool t)))
+        ;; Checked arithmetic on tagged operands.
+        (funcall b "*" x x) (funcall b "*" x (funcall i -7)) (funcall b "*" x (funcall i 4096))
+        (funcall b "*" x (funcall i 32767)) (funcall b "*" (funcall i 100000) x)
+        (funcall b "/" x (funcall b "-" x (funcall i 5))) (funcall b "%" x (funcall b "-" x (funcall i 5)))
+        (funcall b "/" (funcall i -288230376151711744) x) (funcall b "%" x (funcall i 8)) (funcall b "+" x x)
+        (funcall b "-" (funcall i 288230376151711743) x) (funcall b "+" inc (funcall b "*" x (funcall i 2)))
+        (funcall b "shl" x (funcall i 5)) (funcall b "shl" x (funcall i 58)) (funcall b "shr-a" x (funcall i 3))
+        (funcall b "shr-l" x (funcall i 7)) (funcall b "shr-l" x (funcall i 58)) (funcall b "bit-xor" x (funcall i -1))
+        (funcall pr "mob-abs" (list x)) (funcall pr "mob-min" (list x (funcall i 3))) (funcall pr "mob-max" (list inc x))
+        (funcall pr "mob-clamp" (list x (funcall i 0) (funcall i 100))) (funcall pr "mob-clamp" (list x (funcall i -5) (funcall i 0)))
+        (funcall pr "mob-clamp" (list x (funcall i 9) (funcall i 3))) (funcall pr "mob-clamp" (list (funcall i 7) x inc))
+        ;; A computed left operand keeps its side next to a variable or a literal on the right.
+        (funcall b "-" inc x) (funcall b "<" inc x) (funcall b "-" (funcall b "*" x (funcall i 2)) (funcall i 100000)) (funcall pick (funcall b ">" inc x))
+        ;; Counts outside [0, 58], or known only at run time, take am_rt_i59_op and its AM_ERR_SHIFT.
+        (funcall b "shl" x (funcall i 59)) (funcall b "shl" x (funcall i -1)) (funcall b "shr-a" x (funcall i 59))
+        (funcall b "shr-l" x (funcall i 64)) (funcall b "shr-l" x (funcall i -1)) (funcall b "shl" x inc)
+        (funcall b "shr-a" inc x) (funcall b "shr-l" x x) (funcall b "shl" (funcall i 3) x)
+        ;; A runtime helper that fails must leave before the next allocation is paid.
+        (funcall pr "cons" (list (funcall b "shl" x (funcall i 59)) x)) (funcall pr "cons" (list (fe/MEStrOp "codepoints" (list inc)) x))
+        ;; Two unproved operands share one tag test: only the right one, or only the left one, is wrong.
+        (funcall b "-" (funcall pr "car" (list (funcall pr "cons" (list (funcall i 4) x)))) x)
+        (funcall b "-" x (funcall pr "car" (list (funcall pr "cons" (list (funcall i 4) x)))))
+        ;; Fused conditions in both directions, including empty chains.
+        (funcall pick (fe/MENot lt9)) (funcall pick (fe/MEOr (list eq1 eq2 (fe/MENot gt0))))
+        (funcall pick (fe/MEAnd (list gt0 lt9 (fe/MENot eq2)))) (funcall pick (fe/MENot (fe/MEAnd (list gt0 (fe/MEOr (list eq1 eq2))))))
+        (funcall pick (fe/MEAnd nil)) (funcall pick (fe/MEOr nil)) (funcall pick (fe/MENot (fe/MEOr nil)))
+        (funcall pick (funcall b "=" x (fe/MEBool nil))) (funcall pick (fe/MENot x))
+        (fe/MEAnd (list x eq1)) (fe/MEOr (list x eq1)) (fe/MENot lt9) (fe/MENot x)
+        ;; A proof made on one path must not remove a check on another, or outlive its home.
+        (fe/MEProgn (list (fe/MEIf (funcall b "=" x (fe/MEBool nil)) (funcall i 0) inc) (funcall b "+" x (funcall i 2))))
+        (fe/MEProgn (list (fe/MEOr (list (fe/MEBool t) lt9)) (funcall b "-" x (funcall i 2))))
+        (fe/MEProgn (list (funcall pick (fe/MEOr (list (funcall b "=" x (fe/MEBool nil)) lt9))) (funcall b "+" x (funcall i 2))))
+        (fe/MECase (fe/MEIf (funcall b "=" x (fe/MEBool nil)) (funcall i 1) (funcall i 0))
+                   (list (fe/make-mircasearm (list 1) (funcall b "+" x (funcall i 1)))) (funcall b "+" x (funcall i 2)))
+        (fe/MEProgn (list (fe/MECase x (list (fe/make-mircasearm (list 3) inc)) (funcall i 0)) (funcall b "*" x (funcall i 3))))
+        (fe/MEProgn (list (fe/MELet (list (fe/make-mirbind "p" inc)) (fe/MEVar "p"))
+                          (fe/MELet (list (fe/make-mirbind "q" (funcall pr "cons" (list x x)))) (funcall b "+" (fe/MEVar "q") (funcall i 1)))))
+        ;; Paid chains: immediates, rotated and materialized keys, constructor offsets, a wildcard.
+        (fe/MECase x (list (fe/make-mircasearm (list 0 1 3) (funcall i 61)) (fe/make-mircasearm (list 2) x)) (funcall i 62))
+        (fe/MECase x (list (fe/make-mircasearm (list 4 5 1 2) (funcall i 63)) (fe/make-mircasearm (list 31 32 -3) (funcall i 64))
+                           (fe/make-mircasearm (list 100000 9) (funcall i 65))) (funcall i 66)))
+      (append (compact-match-ops x)
+        (list
+          ;; Stubs that check and untag their own arguments.
+          str (fe/MEStrOp "cat" (list str (fe/MEStr "-tail"))) (fe/MEStrOp "cat" (list (fe/MEStr "") str))
+          (fe/MEStrOp "cat" (list (fe/MEStr "") (fe/MEStr ""))) (fe/MEStrOp "cat" (list x (fe/MEStr "a"))) (fe/MEStrOp "cat" (list x x))
+          (fe/MEStrOp "eq" (list str (fe/MEStr "11"))) (funcall pick (fe/MEStrOp "eq" (list (fe/MEStr "123456789") str)))
+          (fe/MEStrOp "eq" (list x (fe/MEStr "a"))) (fe/MEStrOp "byte-len" (list str)) (fe/MEStrOp "byte-len" (list x))
+          (fe/MEStrOp "slice" (list (fe/MEStr "abcdefghij") x (funcall b "+" x (funcall i 2)))) (fe/MEStrOp "codepoints" (list str))
+          (funcall pr "vec-set" (list (funcall pr "vec" (list x (funcall i 1) (funcall i 2) inc)) x (fe/MEBool t)))
+          (funcall pr "vec-set" (list (funcall pr "vec" (list (funcall i 5) (funcall i 6) (funcall i 7))) x (fe/MEBool t)))
+          (funcall pr "vec-slice" (list (funcall pr "vec" (list x (funcall i 1) (funcall i 2))) x (funcall i 3)))
+          (funcall pr "vec-get" (list (funcall pr "vec" (list inc x (funcall i 2))) x))
+          (funcall pr "make-effect" (list x (fe/MEStr "p"))) (funcall pr "freeze" (list (funcall pr "vec" (list x x))))
+          (funcall b "=" (funcall pr "vec" (list x)) (funcall pr "vec" (list (funcall i 11))))
+          (funcall pick (funcall b "=" (funcall pr "cons" (list x x)) (funcall pr "cons" (list x inc))))
+          (funcall pick (funcall pr "nilp" (list x))) (funcall pick (funcall pr "intp" (list x))) (funcall pick (funcall pr "vecp" (list x)))
+          (funcall pick (fe/MENot (funcall pr "structp" (list x)))) (funcall pr "pairp" (list x)) (funcall pr "strp" (list str)) (funcall pr "intp" (list x))
+          (fe/MEStructPred x 2 0) (fe/MEStructPred (fe/MEMkStruct 2 0 (list x)) 2 -1) (fe/MEStructPred (fe/MEMkStruct 2 1 (list x)) 2 0)
+          (fe/MEStructGet (fe/MEMkStruct 2 1 (list x inc)) 255 0) (fe/MEStructGet (fe/MEMkStruct 2 1 (list x inc)) 1 0)
+          ;; Arguments staged through x0, slots and home registers; an ABI entry as a callee.
+          (fe/MECall "five" 10 (list inc x (funcall pr "cons" (list x (funcall i 3))) (funcall i 3) (funcall b "-" x (funcall i 2))) nil nil)
+          (fe/MECall "five" 10 (list (funcall i 1) (fe/MEBool t) x inc (fe/MENil)) nil nil)
+          (fe/MEProgn (list (fe/MECall "view" 2 (list x) nil nil) (m5-pair)))
+          (fe/MECall "nest" 11 (list x) nil nil)
+          (fe/MECall "wide" 13 (list x (fe/MEBool t)) nil nil)
+          (funcall pr "cons" (list (fe/MECall "skew" 14 (list x (funcall i 9) (funcall i 8)) nil nil) x))
+          ;; Array-form constructors, and vnodes on and off the fast path (kinds 6 and 9 need arguments).
+          (fe/MEMkStruct 5 1 (list x inc x (funcall i 4) x (funcall i 6) x)) (fe/MEMkStruct 5 2 (list (funcall i 1) (fe/MENil) (funcall i 3)))
+          ;; VNODE_OP in the native fixture is the first of them, five ops from the end.
+          (compact-vnode 0 x (fe/MENil)) (compact-vnode 6 x (fe/MENil)) (compact-vnode 9 x (fe/MENil)) (compact-vnode 0 (funcall i 1) x)
+          (compact-no-match x))))))
+
+;; A vnode with only a kind, a key and an optional extra argument.
+(def- compact-vnode ((kind i64) (key fe/MirExpr) (extra fe/MirExpr)) -> fe/MirExpr
+  (fe/MEMkVNode kind key (fe/MENil) (fe/MENil) (fe/MENil) (fe/MENil) extra))
+
+;; No constructor matches: INVALID after all payments. Kept last because C11 AOT then returns
+;; an older sticky trap where the direct emitter returns the new error.
+(def- compact-no-match ((x fe/MirExpr)) -> fe/MirExpr
+  (fe/MEMatch (fe/MEMkStruct 4 1 (list x))
+    (list (fe/make-mirmatcharm "c" 2 0 nil (fe/MEInt 1)) (fe/make-mirmatcharm "c" 2 1 nil (fe/MEInt 2)))))
+
+;; Constructor matches with one type, two types, a far constructor and a wildcard.
+(def- compact-match-ops ((x fe/MirExpr)) -> (list fe/MirExpr)
+  (let* ((arm (lambda ((tid i64) (cid i64) (vars (list str)) (body fe/MirExpr)) -> fe/MirMatchArm
+                (fe/make-mirmatcharm "c" tid cid vars body)))
+         (arms (list (funcall arm 2 0 (list "u") (fe/MEVar "u")) (funcall arm 2 1 nil (fe/MEInt 71))
+                     (funcall arm 3 1 nil (fe/MEInt 72)) (funcall arm 3 40 nil (fe/MEInt 73)) (funcall arm 3 5000 nil (fe/MEInt 74))))
+         (wild (append (list (car arms) (cadr arms)) (list (funcall arm -1 0 (list "w") (fe/MEPrim "structp" (list (fe/MEVar "w")))))))
+         (mk (lambda ((tid i64) (cid i64)) -> fe/MirExpr (fe/MEMkStruct tid cid (list x)))))
+    (list (fe/MEMatch (funcall mk 2 0) arms) (fe/MEMatch (funcall mk 2 1) arms) (fe/MEMatch (funcall mk 3 1) arms)
+          (fe/MEMatch (funcall mk 3 40) arms) (fe/MEMatch (funcall mk 3 5000) arms)
+          (fe/MEMatch (funcall mk 2 1) wild) (fe/MEMatch (funcall mk 9 9) wild) (fe/MEMatch x wild)
+          (fe/MEMatch (funcall mk 2 0) (list (car arms))))))
+
+;; Callees that are too large to inline: five staged arguments, and an error that has to
+;; unwind two frames whose homes the callers still use.
+(def- compact-fns () -> (list fe/MirFn)
+  (let* ((v (lambda ((n str)) -> fe/MirExpr (fe/MEVar n)))
+         (five (fe/MEPrim "vec" (list (funcall v "a4") (funcall v "a0") (funcall v "a3") (funcall v "a1") (funcall v "a2") (fe/MENil) (funcall v "a0"))))
+         (sum (fe/MEBinOp "+" (fe/MECall "nest2" 12 (list (funcall v "a0")) nil nil) (fe/MECall "nest2" 12 (list (fe/MEInt 6)) nil nil)))
+         (nest (fe/MELet (list (fe/make-mirbind "k" (fe/MEPrim "cons" (list (funcall v "a0") (funcall v "a0")))))
+                 (fe/MEPrim "cons" (list (fe/MEVar "k") sum))))
+         (nest2 (fe/MELet (list (fe/make-mirbind "h" (fe/MEPrim "vec" (list (funcall v "a0")))))
+                  (fe/MEBinOp "*" (fe/MEPrim "vec-len" (list (fe/MEVar "h"))) (fe/MEBinOp "-" (funcall v "a0") (fe/MEInt 6))))))
+    (list (helper-fn "five" 10 5 five) (helper-fn "nest" 11 1 nest) (helper-fn "nest2" 12 1 nest2)
+          (helper-fn "wide" 13 2 (compact-wide))
+          ;; a1 is never read, but the self-tail call still stores its home register.
+          (helper-fn "skew" 14 3
+            (fe/MEIf (fe/MEBinOp "<=" (funcall v "a0") (fe/MEInt 0)) (fe/MEPrim "vec" (list (funcall v "a2")))
+              (fe/MECall "skew" 14 (list (fe/MEInt 0) (fe/MEInt 77) (funcall v "a0")) t t))))))
+
+;; A row renderer with calls, a large callee frame, an allocation and a division that can trap.
+(def- compact-render () -> fe/MirFn
+  (fe/make-mirfn "render_row" 15 nil
+    (list (fe/make-mirparam "s" (fe/MTI59)) (fe/make-mirparam "lid" (fe/MTI59)) (fe/make-mirparam "row" (fe/MTI59)))
+    (fe/MTI59)
+    (fe/MEPrim "cons" (list (fe/MECall "wide" 13 (list (fe/MEVar "s") (fe/MEVar "lid")) nil nil)
+                            (fe/MEBinOp "/" (fe/MEVar "lid") (fe/MEVar "row"))))))
+
+;; 70 stack slots put the frame past the pair offset range, with homes live across a call.
+(def- compact-wide () -> fe/MirExpr
+  (let ((a (fe/MEVar "a0")))
+    (fe/MELet (list (fe/make-mirbind "k" (fe/MEPrim "cons" (list a (fe/MEVar "a1"))))
+                    (fe/make-mirbind "s" (fe/MECall "nest2" 12 (list a) nil nil)))
+      (fe/MEPrim "vec-push" (list (fe/MEPrim "vec" (repeat-expr 68 (fe/MEInt 5) (list (fe/MEVar "s") a))) (fe/MEVar "k"))))))
+
 ;; Build the oracle's dispatch module, including 4095/4096-element vecs with distinct ends.
 (def- m5-module () -> fe/MirMod
   (let* ((x (fe/MEVar "x"))
@@ -676,13 +864,13 @@
                    (m5-dispatch (append ops (append (m7-leaf-ops)
                      (append (m7-divmod-ops '(3 5 7 10 100 999 9999 10000))
                        (append (m7-copy-ops 0) (cons (fe/MECall "loop" 7 (list x) t nil)
-                         (append (m7-branch-ops x) (cons (fe/MEStr "fresh") (w25a-ops x)))))))) 0)))
+                         (append (m7-branch-ops x) (cons (fe/MEStr "fresh") (append (w25a-ops x) (compact-ops x))))))))) 0)))
          (long (fe/make-mirfn "long" 3 nil (cdr ps) (fe/MTI59) (long-m5-body 3000))))
     (fe/make-mirmod 0 nil (fe/MTNil) "" "12345678"
       (append (list (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
                     update (i59-view-fn (fe/MENil)) long (m7-branch-leaf))
-              (append (m7-leaves) (m7-tail-fns)))
-      0 1 2 65535 65535)))
+              (append (m7-leaves) (append (m7-tail-fns) (cons (compact-render) (compact-fns)))))
+      0 1 2 65535 15)))
 
 ;; Sweep depth and fuel around entry boundaries, signed near-multiples and copy tails.
 (def- m7-native-tests () -> str
@@ -838,12 +1026,240 @@ static int w25a_tests(void) {
 }
 ")
 
+;; Every accessor against damaged objects, headers and spaces.
+(def- accessor-native-tests () -> str
+  "static int accessors(void) {
+    const uint8_t tags[] = {AM_TAG_PAIR, AM_TAG_PAIR, AM_TAG_VEC, AM_TAG_VEC, AM_TAG_VEC,
+                            AM_TAG_VEC, AM_TAG_STRUCT, AM_TAG_VEC};
+    am_arena_init(&unrelated, other, sizeof(other), 1);
+    unrelated.used = sizeof(other);
+    for (unsigned i = 0; i < sizeof(tags); ++i) {
+        for (int variant = 0; variant < 21; ++variant) {
+            size_t pos = variant == 1 ? 0 : 8;
+            no_base.used = variant == 20 ? SIZE_MAX - 7U : 0;     /* a space without a base holds nothing */
+            uint32_t len = tags[i] == AM_TAG_VEC && variant != 15 ? 8 : 16;
+            am_arena_init(&obj, input + pos, sizeof(input) - pos, variant == 18 ? AM_TAG_VEC : 241);
+            am_arena_init(&shadow, obj.base, obj.cap, obj.arena_id);
+            AmObjHdr *hdr = am_arena_alloc_obj(&obj, tags[i], len);
+            if (tags[i] == AM_TAG_STRUCT) {
+                AmStructObj *s = (AmStructObj *)hdr;
+                s->type_tag = 3;
+                s->field_count = variant == 17 ? 2 : 1;
+                am_struct_fields(s)[0] = variant == 16 ? AM_NIL : am_val_from_i59(11);
+            } else {
+                AmVal *elems = am_vec_elems(hdr);
+                elems[0] = variant == 16 ? AM_NIL : am_val_from_i59(-9);
+                if (len == 16) elems[1] = variant == 16 ? AM_NIL : am_val_from_i59(11);
+            }
+            AmVal v = am_val_make_ptr(hdr, tags[i]);
+            switch (variant) {
+            case 2: v = am_val_make_ptr(input, tags[i]); break;  /* below obj.base */
+            case 3: obj.used = 0; break;                         /* exactly at used */
+            case 4: obj.used = 7; break;
+            case 5: obj.used--; break;
+            case 6: hdr->kind_tag = AM_TAG_STR; break;
+            case 7: hdr->payload_len = len - 1; break;
+            case 8: hdr->payload_len = UINT32_MAX; break;
+            case 9: hdr->arena_id ^= 1U; break;
+            case 10: shadow.used = 7; break;                      /* too short even for header: continue */
+            case 11: shadow.used = 8; break;                      /* header hit: do not try later space */
+            case 12: shadow.used = obj.used; shadow.arena_id ^= 1U; break;
+            case 13: v = AM_FALSE; break;
+            /* A mistagged pointer whose bytes read as a vector header one byte further on. */
+            case 18: hdr->flags = AM_TAG_VEC; am_vec_elems(hdr)[0] = 0; v = am_val_make_ptr(hdr, AM_TAG_STR); break;
+            case 19: if (tags[i] == AM_TAG_STRUCT) { ((AmStructObj *)hdr)->field_count = 0; hdr->payload_len = 8; } break;
+            case 14: if (tags[i] == AM_TAG_VEC) { hdr->payload_len = 0; obj.used = 8; } break;
+            }
+            int op = i == 7 ? 13 : 4 + (int)i;
+            if (compare(op, v, 0, 0, 0, 0, 10)) return 30 + (int)i;
+            if (compare(op, v, 0, 0, AM_ERR_UTF8, 0, 10)) return 40 + (int)i;
+        }
+    }
+    no_base.used = 0;
+    return 0;
+}
+")
+
+;; Allocation arenas and payload sizes that the runtime refuses.
+(def- arena-native-tests () -> str
+  "/* am_rt_mk_vnode compares its size with cap - used without checking used <= cap, so C11 can write past
+ * such an arena. The direct fast path refuses it like every other allocation: check that verdict alone. */
+static int vnode_refused(AmVal v, int64_t work) {
+    AmExecCtx c = reset(1400, work, 0, 0, 20);
+    const size_t used = alloc.used;
+    AmVal out = AM_NIL;
+    const int rc = r80_arm_get_vtable()->fn_update(&c, am_val_from_i59(VNODE_OP), v, &out);
+    if (rc != (work < 1 ? AM_ERR_FUEL : AM_ERR_OOM) || c.trap != rc || c.work != (work < 1 ? 0 : work - 1) ||
+        alloc.used != used || out != AM_NIL) return 1;
+    for (size_t j = 0; j < 1464; ++j) if (memory[j] != 0xa5) return 1;
+    return 0;
+}
+/* Arenas am_arena_alloc_raw refuses: none at all, no base, used past cap, and sizes that would wrap. Every op has
+ * to report AM_ERR_OOM (or AM_ERR_FUEL first) like C11 with the same work charged, and write nothing. */
+static int arena_faults(void) {
+    const AmArena odd[] = {
+        {.base = NULL, .cap = 24, .used = 0, .arena_id = 213}, {.base = NULL, .cap = SIZE_MAX, .used = 64, .arena_id = 213},
+        {.base = memory, .cap = 64, .used = 72, .arena_id = 213}, {.base = memory, .cap = 1400, .used = SIZE_MAX - 7U, .arena_id = 213},
+        {.base = memory, .cap = SIZE_MAX, .used = SIZE_MAX - 7U, .arena_id = 213}};
+    const AmVal vals[] = {am_val_from_i59(0), am_val_from_i59(2), am_val_from_i59(11), AM_FALSE};
+    int bad = 0;
+    for (unsigned k = 0; k <= sizeof(odd) / sizeof(odd[0]); ++k) {
+        no_arena = k == sizeof(odd) / sizeof(odd[0]);
+        odd_arena = no_arena ? NULL : &odd[k];
+        for (int op = 0; op < 71 + COMPACT_OPS && !bad; ++op) {
+            if (op == 2 || op == 3 || op == 12) continue; /* 4096-element ops only repeat the array constructor */
+            for (unsigned i = 0; i < sizeof(vals) / sizeof(vals[0]); ++i)
+                for (int n = 0; n < 9; ++n) {
+                    const int64_t work = n == 8 ? 200 : n;
+                    bad |= op == VNODE_OP && odd_arena && odd[k].used > odd[k].cap && am_val_is_fixnum(vals[i])
+                               ? vnode_refused(vals[i], work) : compare(op, vals[i], 1400, work, 0, 0, 20);
+                }
+        }
+    }
+    odd_arena = NULL;
+    no_arena = false;
+    return bad ? 249 : 0;
+}
+/* Objects whose headers claim almost 4 GiB, in an arena that claims every byte there is. Only the
+ * 0xFFFFFFF0-byte payload limit can refuse the copies, and it has to do so with the work charged and
+ * `used` unchanged. Budgets around the exact charge: a short one still reports AM_ERR_FUEL first. */
+static int huge_case(int op, uint8_t tag, uint32_t len, int64_t units) {
+    const AmArena room[] = {{.base = memory, .cap = SIZE_MAX, .used = 0, .arena_id = 213},
+                            {.base = memory, .cap = SIZE_MAX, .used = 64, .arena_id = 213},
+                            {.base = memory, .cap = (size_t)1 << 40, .used = 0, .arena_id = 213}};
+    am_arena_init(&obj, input, sizeof(input), 241);
+    AmObjHdr *h = am_arena_alloc_obj(&obj, tag, 8);
+    h->payload_len = len;
+    obj.used = (size_t)1 << 33;
+    int bad = 0;
+    for (unsigned k = 0; k < sizeof(room) / sizeof(room[0]); ++k) {
+        odd_arena = &room[k];
+        bad |= compare(op, am_val_make_ptr(h, tag), 1400, INT64_MAX, 0, 0, 20);
+        for (int64_t work = units - 2; work < units + 3; ++work) bad |= compare(op, am_val_make_ptr(h, tag), 1400, work, 0, 0, 20);
+    }
+    odd_arena = NULL;
+    am_arena_init(&obj, input, sizeof(input), 241);
+    return bad;
+}
+static int payload_limit(void) {
+    /* The sums run from 0xFFFFFFF1, one byte past the limit, to 0x1FFFFFFFE, whose bit 32 is clear once aligned. */
+    const uint32_t strs[] = {UINT32_C(0xFFFFFFF0), UINT32_C(0xFFFFFFF8), UINT32_MAX};
+    for (unsigned k = 0; k < 3; ++k)
+        for (int op = 73; op < 71 + COMPACT_OPS; ++op) {
+            if (huge_case(op, AM_TAG_STR, strs[k], INT64_C(268435456))) return 248;
+            if (huge_case(op, AM_TAG_STR, strs[k], 1 + (int64_t)(2 * (uint64_t)strs[k] / 16))) return 248;
+        }
+    if (huge_case(PUSH_OP, AM_TAG_VEC, UINT32_C(0xFFFFFFF0), INT64_C(0x20000000))) return 248;
+    if (huge_case(PUSH_OP, AM_TAG_VEC, UINT32_C(0xFFFFFFF8), INT64_C(0x20000001))) return 248;
+    if (huge_case(SET_OP, AM_TAG_VEC, UINT32_C(0xFFFFFFF8), INT64_C(0x20000000))) return 248;
+    return 0;
+}
+")
+
+;; Sweep every compact op over integer edges, wrong tags, both meters, arena capacity and depth,
+;; and check that the generated code keeps the host's callee-saved registers on every exit.
+(def- compact-native-tests () -> str
+  "/* Codec validators for native effects and props, which no op here can reach: fail if one does. */
+int am_eff_native_validate_payload(const uint8_t *s, uint32_t n) { (void)s; (void)n; return AM_ERR_INVALID; }
+bool am_ascii_id_valid(const uint8_t *s, uint32_t n, uint32_t m) { (void)s; (void)n; (void)m; return false; }
+bool am_bytes_have_nul(const uint8_t *s, uint32_t n) { (void)s; (void)n; return true; }
+/* The host owns x19..x28 and x29: call an entry with known values in them and fold any change. */
+int64_t r80_probe_saved(uintptr_t f, AmExecCtx *c, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4);
+__asm__(\".text\\n.global r80_probe_saved\\nr80_probe_saved:\\n\"
+        \"stp x29, x30, [sp, #-96]!\\nstp x19, x20, [sp, #16]\\nstp x21, x22, [sp, #32]\\n\"
+        \"stp x23, x24, [sp, #48]\\nstp x25, x26, [sp, #64]\\nstp x27, x28, [sp, #80]\\n\"
+        \"mov x16, x0\\nmov x0, x1\\nmov x1, x2\\nmov x2, x3\\nmov x3, x4\\nmov x4, x5\\n\"
+        \"mov x19, #19\\nmov x20, #20\\nmov x21, #21\\nmov x22, #22\\nmov x23, #23\\nmov x24, #24\\n\"
+        \"mov x25, #25\\nmov x26, #26\\nmov x27, #27\\nmov x28, #28\\nmov x29, sp\\nblr x16\\n\"
+        \"sub x0, x19, #19\\nsub x9, x20, #20\\norr x0, x0, x9\\nsub x9, x21, #21\\norr x0, x0, x9\\n\"
+        \"sub x9, x22, #22\\norr x0, x0, x9\\nsub x9, x23, #23\\norr x0, x0, x9\\nsub x9, x24, #24\\norr x0, x0, x9\\n\"
+        \"sub x9, x25, #25\\norr x0, x0, x9\\nsub x9, x26, #26\\norr x0, x0, x9\\nsub x9, x27, #27\\norr x0, x0, x9\\n\"
+        \"sub x9, x28, #28\\norr x0, x0, x9\\nmov x9, sp\\nsub x9, x29, x9\\norr x0, x0, x9\\n\"
+        \"ldp x19, x20, [sp, #16]\\nldp x21, x22, [sp, #32]\\nldp x23, x24, [sp, #48]\\nldp x25, x26, [sp, #64]\\n\"
+        \"ldp x27, x28, [sp, #80]\\nldp x29, x30, [sp], #96\\nret\\n\");
+static int saved_regs(void) {
+    const AmAotVTable *vt = r80_arm_get_vtable();
+    for (int64_t fuel = 0; fuel <= 20; fuel += fuel < 4 ? 1 : 16) {
+        for (int bad = 0; bad < 2; ++bad) {
+            const AmVal v = bad ? AM_FALSE : am_val_from_i59(3);
+            AmVal out = AM_NIL;
+            const uint64_t po = (uintptr_t)&out;
+            for (int op = 0; op < 71 + COMPACT_OPS; ++op) {
+                AmExecCtx c = reset(1400, 200, 0, 0, fuel);
+                if (r80_probe_saved((uintptr_t)vt->fn_update, &c, am_val_from_i59(op), v, po, 0)) return 251;
+            }
+            for (uint64_t row = 0; row < 3; ++row) {
+                AmExecCtx c = reset(1400, 200, 0, 0, fuel);
+                if (r80_probe_saved((uintptr_t)vt->fn_render_row, &c, v, 7, row, po)) return 252;
+            }
+            AmExecCtx c = reset(1400, 200, 0, 0, fuel);
+            if (r80_probe_saved((uintptr_t)vt->fn_view, &c, v, po, 0, 0)) return 253;
+            c = reset(1400, 200, 0, 0, fuel);
+            if (r80_probe_saved((uintptr_t)vt->fn_init, &c, po, 0, 0, 0)) return 254;
+        }
+    }
+    return 0;
+}
+/* The row renderer against C11, over both meters, the arena and a zero divisor. */
+static int render_case(AmVal v, int64_t lid, int64_t row, size_t cap, int64_t work, int64_t fuel) {
+    AmVal wr = AM_TRUE, gr = AM_TRUE;
+    AmExecCtx want = reset(cap, work, 0, 0, fuel);
+    const int rc = r80_c11_get_vtable()->fn_render_row(&want, v, lid, row, &wr);
+    const size_t used = alloc.used;
+    for (size_t j = 0; j < cap + 64; ++j) expected[j] = memory[j];
+    AmExecCtx got = reset(cap, work, 0, 0, fuel);
+    const int gc = r80_arm_get_vtable()->fn_render_row(&got, v, lid, row, &gr);
+    if (gc != rc || got.trap != want.trap || got.work != want.work || got.fuel != want.fuel ||
+        got.depth != want.depth || gr != wr || alloc.used != used) return 1;
+    for (size_t j = 0; j < cap + 64; ++j) if (memory[j] != expected[j]) return 1;
+    return 0;
+}
+static int render_tests(void) {
+    for (int64_t row = -1; row < 3; ++row) {
+        if (render_case(am_val_from_i59(9), 40, row, 1400, 200, 20) || render_case(AM_FALSE, 40, row, 1400, 200, 20)) return 250;
+        for (int64_t n = 0; n < 160; n += 3) {
+            if (render_case(am_val_from_i59(9), -40, row, 1400, n, 20)) return 250;
+            if (render_case(am_val_from_i59(9), 40, row, (size_t)n * 8U, 200, 20)) return 250;
+            if (render_case(am_val_from_i59(9), 40, row, 1400, 200, n / 3)) return 250;
+        }
+    }
+    return 0;
+}
+_Static_assert(COMPACT_OPS <= 147, \"an exit code past 247 would collide or wrap to success\");
+static int compact_tests(void) {
+    const int64_t lo = -(INT64_C(1) << 58), hi = (INT64_C(1) << 58) - 1;
+    const int64_t ints[] = {lo, lo + 1, lo / 2, -(INT64_C(1) << 53), -4096, -100, -7, -3, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9,
+                            10, 11, 31, 32, 99, 100, 101, 1000, 4096, 100000, 99999999, 100000000, INT64_C(1) << 53,
+                            hi / 2, hi / 2 + 1, hi - 1, hi};
+    const AmVal others[] = {AM_NIL, AM_FALSE, AM_TRUE, (AmVal)(uintptr_t)input | AM_TAG_STRUCT, (AmVal)(uintptr_t)input | AM_TAG_VEC};
+    for (int op = 71; op < 71 + COMPACT_OPS; ++op) {
+        for (unsigned i = 0; i < sizeof(ints) / sizeof(ints[0]) + sizeof(others) / sizeof(others[0]); ++i) {
+            AmVal v = i < sizeof(ints) / sizeof(ints[0]) ? am_val_from_i59(ints[i]) : others[i - sizeof(ints) / sizeof(ints[0])];
+            if (compare(op, v, 1400, 200, 0, 0, 20)) return 100 + op - 71;
+            if (op < 70 + COMPACT_OPS && compare(op, v, 1400, 200, AM_ERR_UTF8, 0, 20)) return 100 + op - 71;
+        }
+        const AmVal probe[] = {am_val_from_i59(0), am_val_from_i59(2), am_val_from_i59(5), am_val_from_i59(9), AM_FALSE};
+        for (unsigned i = 0; i < sizeof(probe) / sizeof(probe[0]); ++i) {
+            for (int work = 0; work < 16; ++work) if (compare(op, probe[i], 512, work, 0, 0, 20)) return 100 + op - 71;
+            for (size_t cap = 0; cap < 160; cap += 8) if (compare(op, probe[i], cap, 64, 0, 0, 20)) return 100 + op - 71;
+            for (int64_t fuel = 0; fuel < 7; ++fuel) if (compare(op, probe[i], 512, 64, 0, 0, fuel)) return 100 + op - 71;
+            for (unsigned depth = 253; depth < 258; ++depth) if (compare(op, probe[i], 512, 64, 0, depth, 20)) return 100 + op - 71;
+        }
+    }
+    return 0;
+}
+")
+
 ;; Syscall-only native fixture. Compare real return code, sticky trap, meters, output
 ;; and every written byte with C11 AOT; both runs reuse the same arena addresses.
 (def- m5-native-source () -> str
   (cat "#include \"am_runtime.h\"
 extern const AmAotVTable *r80_arm_get_vtable(void);
 extern const AmAotVTable *r80_c11_get_vtable(void);
+#define COMPACT_OPS " (str (len (compact-ops (fe/MENil)))) "
+#define PUSH_OP 71
+#define SET_OP 72
+#define VNODE_OP (71 + COMPACT_OPS - 5)
 void *memset(void *d, int c, size_t n);
 void *memcpy(void *d, const void *s, size_t n);
 void *memset(void *d, int c, size_t n) {
@@ -859,12 +1275,16 @@ void *memcpy(void *d, const void *s, size_t n) {
 }
 static _Alignas(8) uint8_t memory[33000], expected[33000], input[64], other[32];
 static AmArena alloc, obj, shadow, unrelated, no_base;
+/* When set, replaces the allocation arena after its bytes are prepared. */
+static const AmArena *odd_arena;
+static bool no_arena;
 static AmExecCtx reset(size_t cap, int64_t work, int trap, unsigned depth, int64_t fuel) {
     am_arena_init(&alloc, memory, cap, 213);
     for (size_t j = 0; j < (cap < sizeof(memory) - 64 ? cap + 64 : sizeof(memory)); ++j) memory[j] = 0xa5;
-    return (AmExecCtx){.arena = &alloc, .spaces = {NULL, &no_base, &unrelated, &alloc,
+    if (odd_arena) alloc = *odd_arena;
+    return (AmExecCtx){.arena = no_arena ? NULL : &alloc, .spaces = {NULL, &no_base, &unrelated, &alloc,
                        NULL, NULL, &shadow, &obj}, .nspaces = 8, .depth = depth,
-                       .fuel = fuel, .work = work, .trap = trap};
+                       .fuel = fuel, .work = work, .trap = trap, .cap_mask = 7U};
 }
 static int compare(int op, AmVal v, size_t cap, int64_t work, int trap, unsigned depth, int64_t fuel) {
     AmExecCtx want = reset(cap, work, trap, depth, fuel);
@@ -909,52 +1329,7 @@ static int arena_padding(void) {
     }
     return 0;
 }
-static int accessors(void) {
-    const uint8_t tags[] = {AM_TAG_PAIR, AM_TAG_PAIR, AM_TAG_VEC, AM_TAG_VEC, AM_TAG_VEC,
-                            AM_TAG_VEC, AM_TAG_STRUCT, AM_TAG_VEC};
-    am_arena_init(&unrelated, other, sizeof(other), 1);
-    unrelated.used = sizeof(other);
-    for (unsigned i = 0; i < sizeof(tags); ++i) {
-        for (int variant = 0; variant < 18; ++variant) {
-            size_t pos = variant == 1 ? 0 : 8;
-            uint32_t len = tags[i] == AM_TAG_VEC && variant != 15 ? 8 : 16;
-            am_arena_init(&obj, input + pos, sizeof(input) - pos, 241);
-            am_arena_init(&shadow, obj.base, obj.cap, obj.arena_id);
-            AmObjHdr *hdr = am_arena_alloc_obj(&obj, tags[i], len);
-            if (tags[i] == AM_TAG_STRUCT) {
-                AmStructObj *s = (AmStructObj *)hdr;
-                s->type_tag = 3;
-                s->field_count = variant == 17 ? 2 : 1;
-                am_struct_fields(s)[0] = variant == 16 ? AM_NIL : am_val_from_i59(11);
-            } else {
-                AmVal *elems = am_vec_elems(hdr);
-                elems[0] = variant == 16 ? AM_NIL : am_val_from_i59(-9);
-                if (len == 16) elems[1] = variant == 16 ? AM_NIL : am_val_from_i59(11);
-            }
-            AmVal v = am_val_make_ptr(hdr, tags[i]);
-            switch (variant) {
-            case 2: v = am_val_make_ptr(input, tags[i]); break;  /* below obj.base */
-            case 3: obj.used = 0; break;                         /* exactly at used */
-            case 4: obj.used = 7; break;
-            case 5: obj.used--; break;
-            case 6: hdr->kind_tag = AM_TAG_STR; break;
-            case 7: hdr->payload_len = len - 1; break;
-            case 8: hdr->payload_len = UINT32_MAX; break;
-            case 9: hdr->arena_id ^= 1U; break;
-            case 10: shadow.used = 7; break;                      /* too short even for header: continue */
-            case 11: shadow.used = 8; break;                      /* header hit: do not try later space */
-            case 12: shadow.used = obj.used; shadow.arena_id ^= 1U; break;
-            case 13: v = AM_FALSE; break;
-            case 14: if (tags[i] == AM_TAG_VEC) { hdr->payload_len = 0; obj.used = 8; } break;
-            }
-            int op = i == 7 ? 13 : 4 + (int)i;
-            if (compare(op, v, 0, 0, 0, 0, 10)) return 30 + (int)i;
-            if (compare(op, v, 0, 0, AM_ERR_UTF8, 0, 10)) return 40 + (int)i;
-        }
-    }
-    return 0;
-}
-" (m7-native-tests) "static int test(void) {
+" (accessor-native-tests) (m7-native-tests) (arena-native-tests) (compact-native-tests) "static int test(void) {
     int rc = allocations();
     if (rc != 0) return rc;
     rc = arena_padding();
@@ -971,7 +1346,12 @@ static int accessors(void) {
     if ((rc = m7_divmod()) != 0) return rc;
     if ((rc = m7_copies()) != 0) return rc;
     if ((rc = m8_cstr_guard()) != 0) return rc;
-    return w25a_tests();
+    if ((rc = w25a_tests()) != 0) return rc;
+    if ((rc = arena_faults()) != 0) return rc;
+    if ((rc = payload_limit()) != 0) return rc;
+    if ((rc = render_tests()) != 0) return rc;
+    if ((rc = saved_regs()) != 0) return rc;
+    return compact_tests();
 }
 __attribute__((noreturn)) void _start(void) {
     register long status __asm__(\"x0\") = test();
@@ -996,6 +1376,7 @@ __attribute__((noreturn)) void _start(void) {
          (asm-obj (cat dir "/m5-arm.o"))
          (c-src (cat dir "/m5-c11.c"))
          (fixture (cat dir "/m5-fixture.c"))
+         (leaf (cat dir "/m5-core-leaf.o"))
          (bin (cat dir "/m5-run")))
     (cond
       ((aa/aot-arm64-err? arm) (progn (print (aa/aot-arm64-err-msg arm)) 1))
@@ -1005,10 +1386,12 @@ __attribute__((noreturn)) void _start(void) {
        (write-file asm-obj (aa/aot-arm64-ok-bytes arm))
        (write-file c-src (c11/aot-ok-c ref))
        (write-file fixture (m5-native-source))
-       (if (and (m5-run "link" (list limit "90" cc "--target=aarch64-linux-gnu" (cat "--ld-path=" ld)
+       (if (and (m5-run "core leaf" (list limit "90" "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-O2"
+                                         "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" leaf))
+                (m5-run "link" (list limit "90" cc "--target=aarch64-linux-gnu" (cat "--ld-path=" ld)
                                     "-ffreestanding" "-nostdlib" "-static" "-Wl,--gc-sections" "-O2"
                                     "-ffunction-sections" "-fdata-sections" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                    "-Iext/touch/core" asm-obj c-src fixture "ext/touch/core/am_vm.c" "-o" bin))
+                                    "-Iext/touch/core" asm-obj c-src fixture leaf "ext/touch/core/am_vm.c" "ext/touch/core/am_runtime.c" "-o" bin))
                 (m5-run "native/C11 parity" (list limit "30" qemu bin)))
          (progn (print "[PASS] M5/M7 native/C11 parity: allocation, provenance, traps, meters, div/mod and vector bytes") 0)
          1)))))
@@ -1068,8 +1451,8 @@ __attribute__((noreturn)) void _start(void) {
       ((res/Ok cm)
        (let* ((text (mir/compiledmodule-text cm))
               (moves (count-insn text (u32-le (enc/ins-mov 23 1)) 0 0)))
-         ;; update (2 params) and view (1 param) each emit 1 mov x23,x1; inlined leaf emits 0.
-         (if (= moves 2) 0
+         ;; Only view reads its parameter: update ignores both of its own, and the inlined leaf has no moves.
+         (if (= moves 1) 0
            (progn (print (cat "[FAIL] M7 leaf was not inlined (mov x23,x1 count=" (str moves) ")")) 1)))))))
 
 ;; Reject ambiguous function IDs and cap clones for highly shared functions.
@@ -1083,9 +1466,9 @@ __attribute__((noreturn)) void _start(void) {
       (progn (print "[FAIL] M7 leaf selection exceeded its bounds") 1)
       0)))
 
-;; Both vector stubs must contain four consecutive LDP/STP pairs per bulk block.
-(def- copy-pattern ((src i64)) -> str
-  (let ((pair (cat (u32-le (enc/ins-ldp-post 13 14 src 2))
+;; The shared copy stub must contain four consecutive LDP/STP pairs per bulk block.
+(def- copy-pattern () -> str
+  (let ((pair (cat (u32-le (enc/ins-ldp-post 13 14 9 2))
                    (u32-le (enc/ins-stp-post 13 14 12 2)))))
     (cat pair pair pair pair)))
 
@@ -1095,9 +1478,10 @@ __attribute__((noreturn)) void _start(void) {
     (match (mir/compile-mir-to-arm64 m)
       ((res/Err e) (progn (print (cat "[FAIL] M7 vec copy compile: " (cdr e))) 1))
       ((res/Ok cm)
-       (let ((text (mir/compiledmodule-text cm)))
-         (if (and (>= (string-find text (copy-pattern 1) 0) 0)
-                  (>= (string-find text (copy-pattern 9) 0) 0))
+       (let* ((text (mir/compiledmodule-text cm))
+              (first (string-find text (copy-pattern) 0)))
+         ;; Both vector allocators use it, and it exists once.
+         (if (and (>= first 0) (< (string-find text (copy-pattern) (+ first 4)) 0))
            0
            (progn (print "[FAIL] M7 missing 64B copy blocks") 1)))))))
 
@@ -1110,9 +1494,9 @@ __attribute__((noreturn)) void _start(void) {
       ((res/Err e) (progn (print (cat "[FAIL] M7 const div/mod compile: " (cdr e))) 1))
       ((res/Ok cm)
        (let* ((text (mir/compiledmodule-text cm))
-              (mulhs (count-insn text (u32-le (enc/ins-smulh 11 0 10)) 0 0)))
-         (if (and (= mulhs 2) (contains-insn? text (enc/ins-msub 0 11 10 0))
-                  (not (contains-insn? text (enc/ins-sdiv 11 9 10))))
+              (mulhs (count-insn text (u32-le (enc/ins-smulh 11 23 10)) 0 0)))
+         (if (and (= mulhs 2) (contains-insn? text (enc/ins-msub 0 11 10 23))
+                  (not (contains-insn? text (enc/ins-sdiv 11 23 10))))
            0
            (progn (print "[FAIL] M7 missing constant reciprocal lowering") 1)))))))
 
@@ -1141,8 +1525,8 @@ __attribute__((noreturn)) void _start(void) {
          (native (if (null args)
                    (progn (print "[SKIP] M5/M7 native/C11 parity: no scratch directory supplied") 0)
                    (m5-tools (car args))))
-         (fails (sum-fails (list (run-all) (check-tbz-reach 1 nil)
-                                 (check-tbz-reach 3000 t) native))))
+         (fails (sum-fails (list (run-all) (check-error-exits 1 0)
+                                 (check-error-exits 3000 (* 8192 4)) native))))
     (if (= fails 0)
       (progn (print "[PASS] test_r80_arm64_m4_fuzz: M4/M5/M7 in-memory checks passed") 0)
       (progn (print (cat "[FAIL] test_r80_arm64_m4_fuzz: " (str fails) " failing case(s)")) 1))))

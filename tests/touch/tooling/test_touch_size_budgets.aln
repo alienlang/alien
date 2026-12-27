@@ -7,7 +7,7 @@
 ;;;      audio_rt, mobile_media, or desktop db.store).
 ;;;   2. Zero companion-pillar #include references in ext/touch/core/*.{c,h}.
 ;;;   3. Direct ARM64 AlienPic 2.2 objects within stripped size ceilings
-;;;      (ios-arm64.o <= 86 KiB, android-arm64.o <= 100 KiB).
+;;;      (ios-arm64.o <= 44 KiB, android-arm64.o <= 45 KiB).
 ;;;   4. Bundled AlienPic 2.2 static Web cold shell (build_web.aln) enforces:
 ;;;      - core+app AOT Wasm <= 48 KiB gz9, IP_HITS = 0 on all emitted .wasm files
 ;;;      - consolidated alien_touch_web.mjs <= 22 KiB gz9 (single module, 0 split files)
@@ -75,8 +75,8 @@
          (and-sz (match and-res
                    ((a64/AotArm64Ok b) (len b))
                    ((a64/AotArm64Err c m) (error (cat "android arm64 compile err " (str c) ": " m))))))
-    (need (<= ios-sz 88064) (cat "AlienPic 2.2 ios-arm64.o > 86 KiB: " (str ios-sz)))
-    (need (<= and-sz 102400) (cat "AlienPic 2.2 android-arm64.o > 100 KiB: " (str and-sz)))
+    (need (<= ios-sz 45056) (cat "AlienPic 2.2 ios-arm64.o > 44 KiB: " (str ios-sz)))
+    (need (<= and-sz 46080) (cat "AlienPic 2.2 android-arm64.o > 45 KiB: " (str and-sz)))
     (cons ios-sz and-sz)))
 
 (def- audit-wasm-ip ((path str)) -> bool (!fs-ro !try)
@@ -182,8 +182,8 @@
          (nfiles (audit-core-bloat root))
          (arm (audit-arm64-sizes root)))
     (print (cat "  core bloat firewall: " (str nfiles) " files audited, 0 companion imports/includes"))
-    (print (cat "  ARM64 AOT AlienPic 2.2: ios=" (str (car arm)) "B (<=86 KiB) android="
-                (str (cdr arm)) "B (<=100 KiB)"))
+    (print (cat "  ARM64 AOT AlienPic 2.2: ios=" (str (car arm)) "B (<=44 KiB) android="
+                (str (cdr arm)) "B (<=45 KiB)"))
     (sh/with-temp-dir "touch-size-gate" (lambda ((tmp str)) (audit-web-and-wasm root tmp)))
     (print "[PASS] test_touch_size_budgets: all binary-size, IP hygiene & zero-core-bloat gates PASS")
     0))
