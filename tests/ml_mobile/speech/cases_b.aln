@@ -1,0 +1,259 @@
+;;; cases b test module.
+
+(module speech.cases_b
+  (import sh :as sh)
+  (import test_speech_vectors :as sv)
+  (import str :as s)
+  (import ml.math_pure :as mp)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_check :as ac)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.ref_speech :as rs)
+  (import ml_mobile.gguf_stream :as gs)
+  (import ml_mobile.ggml_stream :as gm)
+  (import ml_mobile.pack_io_common :as pic)
+  (import ml_mobile.whisper_pack_io :as wio)
+  (import ml_mobile.packer_speech :as ps)
+  (import mlm_abi_check :as abi)
+  (import mlm_test_common :as tc)
+  (import test_speech_host :as shost)
+  (import speech.common :as h)
+  (import speech.cases_a :as a)
+  (export check-speech-hostile check-pack-io-common-guards check-whisper-official-shapes check-vad-official-format check-meta-tail-mirror)
+
+  (def check-speech-hostile () -> i64 !io
+    (let* ((bad-wm (rs/make-whispermeta 1 nil 0 0 0 0 0 0 0 0 nil 0 nil nil 0 nil nil))
+           (h400 (rs/hann400))
+           (ok (and (fx= (car (rs/ref-full-attn (list (list 1.0)) (list (list 1.0)) (list (list 1.0)) 2 2 4 0.5)) 1)
+                    (fx= (car (rs/ref-cross-kv (list (list 1.0)) (list (list 1.0)) 2 4 1)) 1)
+                    (fx= (car (rs/ref-cross-kv (list (list 1.0 2.0 3.0 4.0)) (list (list 1.0 2.0 3.0 4.0)) 1 4 8)) 1)
+                    (fx= (car (rs/ref-cross-attn (list (list 1.0)) (list (list (list 0 0 0 0)))
+                                                 (list (list (list 0 0 0 0))) 1 1 4 1 0.5)) 1)
+                    (fx= (car (rs/ref-logit-rules (list 0.0) nil bad-wm)) 1)
+                    (fx= (car (rs/ref-stft-power (list 0.0 0.0) h400 nil 7205759403792794)) 1)
+                    (null (rs/ref-reflect-pad (list 1.0 2.0 3.0) 0 1152921504606846975 t))
+                    (fx= (car (rs/ref-mel-log (list (list 1.0 2.0)) (list (list 1.0)))) 1)
+                    (fx= (car (rs/ref-conv1d (list (list 1.0)) (list (list 1.0 2.0 3.0 4.0)) nil 4 1 1 1 0)) 1)
+                    (fx= (car (rs/ref-lstm (list 1.0) (list 0.0) (list 0.0)
+                                           (list (list 1.0) (list 1.0) (list 1.0) (list 1.0)) nil 1)) 1)
+                    (fx= (gs/gguf-tensor-bytes 0 (list 0 4)) -1)
+                    (fx= (gs/gguf-tensor-bytes 0 (list 4 0)) -1))))
+      (if ok 0 (progn (print-err "[FAIL] speech/gguf hostile pure guards") 1))))
+
+  ;; Verify pack_io_common bounds, 61-bit fixnum overflow, bad-fd/neg-offset, and symlinked-parent-dir aliasing guards.
+  (def check-pack-io-common-guards ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((st0 (pic/xxh-init))
+           (rd-neg-fd (pic/pread-exact -1 0 0))
+           (rd-neg-off (pic/pread-exact 0 -5 0))
+           (rd-ovf (pic/pread-exact 0 1152921504606846970 16))
+           (wr-neg-fd (pic/pwrite-exact -1 0 ""))
+           (wr-neg-off (pic/pwrite-exact 0 -5 ""))
+           (wr-ovf (pic/pwrite-exact 0 1152921504606846974 "abcd"))
+           (wz-neg-fd (pic/pwrite-zeros-xxh -1 0 0 st0))
+           (wz-neg-off (pic/pwrite-zeros-xxh 0 -5 0 st0))
+           (wz-ovf (pic/pwrite-zeros-xxh 0 1152921504606846970 16 st0))
+           (ot-negk (pic/open-sibling-tmp (cat dir "/ok_tmp") -1))
+           (ot-empty (pic/open-sibling-tmp "" 0))
+           (ot-slash (pic/open-sibling-tmp (cat dir "/") 0))
+           (rdir (cat dir "/pic_real"))
+           (sdir (cat dir "/pic_real/sub"))
+           (ldir (cat dir "/pic_link"))
+           (loop-p (cat dir "/pic_loop"))
+           (_m1 (sh/mkdir-p sdir))
+           (_l1 (sh/exec-cmd (list "ln" "-s" rdir ldir) ""))
+           (_l2 (sh/exec-cmd (list "ln" "-s" loop-p loop-p) ""))
+           (raw-q8 (ps/build-synth-whisper-ggml 1 1 64 2 4 32 8 256 8 nil))
+           (in-p (cat rdir "/in.bin"))
+           (out-alias (cat ldir "/in.bin"))
+           (out-dotdot (cat ldir "/sub/../in.bin"))
+           (out-diff (cat ldir "/distinct.ampk"))
+           (_wi (write-file in-p raw-q8))
+           (same-dirlink (pic/same-canon-path-p in-p out-alias))
+           (same-dotdot (pic/same-canon-path-p in-p out-dotdot))
+           (same-loop (pic/same-canon-path-p in-p (cat loop-p "/in.bin")))
+           (diff-ok (not (pic/same-canon-path-p in-p out-diff)))
+           (g-alias (wio/pack-ggml-whisper-file in-p out-alias 0 1 8 2 0))
+           (g-dotdot (wio/pack-ggml-whisper-file in-p out-dotdot 0 1 8 2 0))
+           (intact (equal (read-file in-p) raw-q8))
+           (_c1 (sys-unlink in-p))
+           (_c2 (sys-unlink ldir))
+           (_c3 (sys-unlink loop-p))
+           (_c4 (sh/rm-rf rdir)))
+      (cond
+        ((or (car rd-neg-fd) (car rd-neg-off) (car rd-ovf))
+         (print-err "[FAIL] pack_io_common: pread-exact accepted bad fd, negative offset, or 61-bit overflow") 1)
+        ((or (fx= wr-neg-fd 0) (fx= wr-neg-off 0) (fx= wr-ovf 0))
+         (print-err "[FAIL] pack_io_common: pwrite-exact accepted bad fd, negative offset, or 61-bit overflow") 1)
+        ((or (car wz-neg-fd) (car wz-neg-off) (car wz-ovf))
+         (print-err "[FAIL] pack_io_common: pwrite-zeros-xxh accepted bad fd, negative offset, or 61-bit overflow") 1)
+        ((or (fx>= (car ot-negk) 0) (fx>= (car ot-empty) 0) (fx>= (car ot-slash) 0))
+         (print-err "[FAIL] pack_io_common: open-sibling-tmp accepted negative k, empty path, or trailing slash") 1)
+        ((or (not same-dirlink) (not same-dotdot) (not same-loop) (not diff-ok))
+         (print-err "[FAIL] pack_io_common: same-canon-path-p failed symlinked-parent-dir or loop check") 1)
+        ((or (car g-alias) (car g-dotdot) (not intact))
+         (print-err "[FAIL] pack_io_common: symlinked-parent-dir output aliased/clobbered input checkpoint") 1)
+        (t (print "[PASS] pack_io_common guards: bad-fd/neg-off/61-bit-overflow & symlinked-parent-dir aliasing refused")
+            0))))
+
+  ;; Lookup override token string for index `i` in `ovs`, or nil.
+
+  (def check-whisper-official-shapes () -> i64 !io
+    (let* ((raw (ps/build-synth-whisper-ggml 1 1 64 2 4 32 8 256 1 nil))
+           (m (cdr (cdr (gm/ggml-parse-whisper raw))))
+           (ws (if (null m) nil (h/ggml-write-list raw (gm/ggmlwhispermodel-tensors m) nil)))
+           (b1 (h/tensor-raw ws "encoder.conv1.bias"))
+           (dims-ok (and (not (null m)) (equal (a/dims-of (gm/ggmlwhispermodel-tensors m) "encoder.conv1.bias") (list 1
+               64))))
+           (p-11 (if (null m) (cons nil "parse") (ps/pack-ggml-whisper m (gm/ggml-buf-reader raw) 0 1 8 2 0)))
+           (p-1d (if (null m) (cons nil "") (h/pack-whisper-ws m (h/with-tensor ws "encoder.conv1.bias" (list 64) 0 b1))))
+           (p-n1 (if (null m) (cons nil "") (h/pack-whisper-ws m (h/with-tensor ws "encoder.conv2.bias" (list 64 1) 0 b1))))
+           (p-bad (if (null m) (cons t "") (h/pack-whisper-ws m (h/with-tensor ws "encoder.conv1.bias" (list 2 32) 0 b1))))
+           (p-nst (if (null m) (cons t "") (pack-nst-whisper m raw))))
+      (if (and dims-ok (car p-11) (car p-1d) (car p-n1) (not (car p-bad)) (s/contains (cdr p-bad) "encoder.conv1.bias")
+               (not (car p-nst)))
+        (progn (print
+            (cat "[PASS] speech Whisper official ggml shapes: encoder conv biases (1, n)"
+                 " [convert-pt-to-ggml.py], (n) and (n, 1) pack; (2, n/2) and suppress_nst"
+                 " refused")) 0)
+        (progn (print-err (cat "[FAIL] speech Whisper official ggml shapes: " (cat (cdr p-11) (cat " | " (cat (cdr p-1d)
+            (cat " | " (cdr p-bad))))))) 1))))
+
+  ;; Pack the parsed synthetic Whisper model with a meta that turns non-speech suppression on.
+  (def- pack-nst-whisper ((m gm/GgmlWhisperModel) (raw str)) -> (pair bool str)
+    (let* ((w (gm/ggmlwhispermodel-meta m))
+           (w2 (rs/make-whispermeta (rs/whispermeta-vocab w) (rs/whispermeta-multilingual w) (rs/whispermeta-eot w)
+                                    (rs/whispermeta-sot w) (rs/whispermeta-prev w) (rs/whispermeta-nots w)
+                                    (rs/whispermeta-blank w) (rs/whispermeta-first-ts w) (rs/whispermeta-transcribe w)
+                                    (rs/whispermeta-translate w) (rs/whispermeta-has-solm w) (rs/whispermeta-solm w)
+                                    (rs/whispermeta-suppress-blank w) t (rs/whispermeta-max-init-ts-ticks w)
+                                    (rs/whispermeta-langs w) (rs/whispermeta-suppress w)))
+           (m2 (gm/make-ggmlwhispermodel (gm/ggmlwhispermodel-hparams m) (gm/ggmlwhispermodel-n-mel m)
+                                         (gm/ggmlwhispermodel-n-fft m) (gm/ggmlwhispermodel-mel-raw m)
+                                         (gm/ggmlwhispermodel-tokens m) w2 (gm/ggmlwhispermodel-tensors m)
+                                         (gm/ggmlwhispermodel-file-size m))))
+      (ps/pack-ggml-whisper m2 (gm/ggml-buf-reader raw) 0 1 8 2 0)))
+
+  ;; Pack VAD write records under header hp: (parse-ok . (pack-ok . message)).
+  (def- pack-vad-ws ((hp gm/GgmlVadHparams) (ws (list gm/GgmlWriteTensor))) -> (pair bool (pair bool str))
+    (let* ((raw (gm/ggml-write-vad hp ws))
+           (pr (gm/ggml-parse-vad raw))
+           (m (cdr (cdr pr))))
+      (if (or (not (car pr)) (null m))
+        (cons nil (cons nil (car (cdr pr))))
+        (let ((pk (ps/pack-ggml-vad m (gm/ggml-buf-reader raw) 1)))
+          (cons t (cons (car pk) (if (car pk) "" (cdr pk))))))))
+
+  ;; A Silero header like hp with one field changed (field names the change).
+  (def- vad-hp-with ((hp gm/GgmlVadHparams) (field str)) -> gm/GgmlVadHparams
+    (gm/make-ggmlvadhparams (if (equal field "type") "silero-8k" (gm/ggmlvadhparams-model-type hp))
+                            (if (equal field "version") (list 4 0 0) (gm/ggmlvadhparams-version hp))
+                            (if (equal field "window") 256 (gm/ggmlvadhparams-window hp))
+                            (if (equal field "context") 32 (gm/ggmlvadhparams-context hp))
+                            (if (equal field "chain") (list 16 16 99 16) (gm/ggmlvadhparams-enc-in hp))
+                            (gm/ggmlvadhparams-enc-out hp)
+                            (if (equal field "kernel") (list 3 3 5 3) (gm/ggmlvadhparams-kernels hp))
+                            (gm/ggmlvadhparams-lstm-in hp)
+                            (if (equal field "hid") 32 (gm/ggmlvadhparams-lstm-hid hp))
+                            (if (equal field "hid") 32 (gm/ggmlvadhparams-final-in hp))
+                            (if (equal field "final") 2 (gm/ggmlvadhparams-final-out hp))))
+
+  ;; The fields whose header mutation the parser wrongly accepts.
+  (def- vad-header-accepts ((hp gm/GgmlVadHparams) (ws (list gm/GgmlWriteTensor)) (fields (list str))) -> (list str)
+    (cond
+      ((null fields) nil)
+      ((car (pack-vad-ws (vad-hp-with hp (car fields)) ws)) (cons (car fields) (vad-header-accepts hp ws (cdr fields))))
+      (t (vad-header-accepts hp ws (cdr fields)))))
+
+  ;; The official convert-silero-vad-to-ggml.py layout parses and packs (header validated, F16 conv weights,
+  ;; squeezed [hid] output weight, 0-dim output bias); malformed headers, the legacy headerless layout, a
+  ;; [256, 2, d] basis, short biases or output weight and header/tensor dim mismatches are refused cleanly.
+  (def check-vad-official-format () -> i64 !io
+    (let* ((raw (ps/build-synth-vad-ggml 16 16 16 16 16 16 1 t))
+           (pr (gm/ggml-parse-vad raw))
+           (m (cdr (cdr pr)))
+           (ts (if (null m) nil (gm/ggmlvadmodel-tensors m)))
+           (hp (gm/ggml-vad-hparams-for 16 16 16 16 16 16))
+           (ws (h/ggml-write-list raw ts nil))
+           (scalar-ok (and (not (null ts)) (null (a/dims-of ts "_model.decoder.decoder.2.bias"))))
+           (ok-pk (pack-vad-ws hp ws))
+           (hdr-bad (vad-header-accepts hp ws (list "type" "version" "window" "context" "chain" "kernel" "final")))
+           (legacy (car (gm/ggml-parse-vad (cat (ad/le32 1734831468) (sub raw 106 (len raw))))))
+           (basis (h/tensor-raw ws "_model.stft.forward_basis_buffer"))
+           (shape-bad (vad-shape-accepts hp ws basis)))
+      (cond
+        ((or (not (car pr)) (not scalar-ok) (not (car (cdr ok-pk))))
+         (print-err (cat "[FAIL] speech Silero official ggml: " (cat (car (cdr pr)) (cdr (cdr ok-pk))))) 1)
+        ((not (null hdr-bad)) (print-err (cat "[FAIL] speech Silero ggml header mutation accepted: " (car hdr-bad))) 1)
+        (legacy (print-err "[FAIL] speech Silero legacy headerless ggml accepted") 1)
+        ((not (null shape-bad)) (print-err (cat "[FAIL] speech Silero malformed tensor accepted: " shape-bad)) 1)
+        (t (print
+            (cat "[PASS] speech Silero official ggml: convert-silero-vad-to-ggml.py header"
+                 " (silero-16k, v5, 512/64, 4 k3 layers, LSTM, final conv) + 0-dim bias"
+                 " pack; 7 header mutations, legacy layout, [256,2,d] basis, short"
+                 " biases/output and header/tensor mismatch refused")) 0))))
+
+  ;; The first malformed-tensor variant that packs anyway (or nil); each must parse and then fail to pack.
+  (def- vad-shape-accepts ((hp gm/GgmlVadHparams) (ws (list gm/GgmlWriteTensor)) (basis str)) -> (? str)
+    (let* ((gguf-hi (gm/make-ggmlvadmodel nil
+                      (list (gm/make-ggmltensor "_model.stft.forward_basis_buffer" (list 256 1 32) 0 0 32768)
+                            (gm/make-ggmltensor "_model.encoder.0.reparam_conv.weight" (list 3 16 1025) 0 0 196800)
+                            (gm/make-ggmltensor "_model.encoder.0.reparam_conv.bias" (list 1025) 0 0 4100)
+                            (gm/make-ggmltensor "_model.encoder.1.reparam_conv.weight" (list 3 1025 16) 0 0 196800)
+                            (gm/make-ggmltensor "_model.encoder.1.reparam_conv.bias" (list 16) 0 0 64)
+                            (gm/make-ggmltensor "_model.encoder.2.reparam_conv.weight" (list 3 16 16) 0 0 3072)
+                            (gm/make-ggmltensor "_model.encoder.2.reparam_conv.bias" (list 16) 0 0 64)
+                            (gm/make-ggmltensor "_model.encoder.3.reparam_conv.weight" (list 3 16 16) 0 0 3072)
+                            (gm/make-ggmltensor "_model.encoder.3.reparam_conv.bias" (list 16) 0 0 64)
+                            (gm/make-ggmltensor "_model.decoder.rnn.weight_ih" (list 16 64) 0 0 4096)
+                            (gm/make-ggmltensor "_model.decoder.rnn.weight_hh" (list 16 64) 0 0 4096)
+                            (gm/make-ggmltensor "_model.decoder.decoder.2.weight" (list 16) 0 0 64))
+                      196800))
+           (gguf-hi-pk (ps/pack-ggml-vad gguf-hi (gm/ggml-buf-reader (ad/zeros 196800)) 1))
+           (gguf-empty (gm/ggml-parse-vad (cat "GGUF" (ad/le32 3) (ad/le64 0) (ad/le64 0))))
+           (cases (list (cons "basis 0-dim scalar" (pack-vad-ws hp (h/with-tensor ws "_model.stft.forward_basis_buffer" nil
+               0 (ad/zeros 4))))
+                        (cons "basis [256, 2, 32]" (pack-vad-ws hp (h/with-tensor ws "_model.stft.forward_basis_buffer"
+                            (list 256 2 32) 1 (cat basis basis))))
+                        (cons "bias_ih 60 floats" (pack-vad-ws hp (h/with-tensor ws "_model.decoder.rnn.bias_ih" (list 60) 0
+                            (ad/zeros 240))))
+                        (cons "encoder.0 bias 15 floats" (pack-vad-ws hp (h/with-tensor ws
+                            "_model.encoder.0.reparam_conv.bias" (list 15) 0 (ad/zeros 60))))
+                        (cons "decoder.2.weight 17 values" (pack-vad-ws hp (h/with-tensor ws
+                            "_model.decoder.decoder.2.weight" (list 17) 1 (ad/zeros 34))))
+                        (cons "decoder.2.bias 2 floats" (pack-vad-ws hp (h/with-tensor ws "_model.decoder.decoder.2.bias"
+                            (list 2) 0 (ad/zeros 8))))
+                        (cons "header hid 32 vs tensors 16" (pack-vad-ws (vad-hp-with hp "hid") ws))
+                        (cons "GGUF c0=1025 > 1024"
+                              (cons t (cons (or (car gguf-hi-pk) (not (s/contains (cdr gguf-hi-pk) "channels 1..1024")))
+                                            (cdr gguf-hi-pk))))
+                        (cons "empty GGUF VAD" (cons t (cons (car gguf-empty) (car (cdr gguf-empty))))))))
+      (first-packed cases)))
+
+  ;; The label of the first case that failed to parse or packed successfully, or nil.
+  (def- first-packed ((cs (list (pair str (pair bool (pair bool str)))))) -> (? str)
+    (cond
+      ((null cs) nil)
+      ((or (not (car (cdr (car cs)))) (car (cdr (cdr (car cs))))) (car (car cs)))
+      (t (first-packed (cdr cs)))))
+
+  ;; The af/meta-tail-error verdict (nil = accepted) on the META tail of the package at path.
+  (def- meta-tail-of ((path str)) -> (? str) !fs-ro
+    (let* ((pkg (read-file path)) (sec (h/pkg-section pkg 1)))
+      (af/meta-tail-error (sub pkg (car sec) (fx+ (car sec) (cdr sec))))))
+
+  ;; af/meta-tail-error, the packers' mirror of ampk_validate_meta_tail, accepts the packed Whisper tail and the
+  ;; bad_wmeta_1 (BOS in NOTS' slot) and bad_wmeta_7 (suppress_nst) tails, which only ampk_whisper_parse_meta
+  ;; refuses, and refuses bad_wmeta_2's duplicate key exactly as the C tail validator does.
+  (def check-meta-tail-mirror ((dir str)) -> i64 (!io !fs-ro)
+    (if (and (null (meta-tail-of (cat dir "/whisper_en_f16kv.ampk"))) (null (meta-tail-of (cat dir "/bad_wmeta_1.ampk")))
+             (null (meta-tail-of (cat dir "/bad_wmeta_7.ampk"))) (not (null (meta-tail-of (cat dir
+                 "/bad_wmeta_2.ampk")))))
+      (progn (print
+          (cat "[PASS] speech META tail mirror: af/meta-tail-error agrees with"
+               " ampk_validate_meta_tail on the Whisper tail and bad_wmeta_1/2/7")) 0)
+      (progn (print-err "[FAIL] speech META tail mirror: af/meta-tail-error disagrees with the C tail validator") 1)))
+
+  ;; Build libampk.a and the native Alien rt_ffi_e2e, then drive rt-audio-encode / rt-vad-step / rt-vad-reset on the
+  ;; English Whisper and biased VAD packages, requiring rt_speech_e2e.aln's logits hash, greedy tokens and VAD hash.
+)

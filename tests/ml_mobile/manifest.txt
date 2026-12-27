@@ -82,6 +82,10 @@ tests/ml_mobile/runtime/rt_metal_gate.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host_tests.aln metal_host,fmt,size
 tests/ml_mobile/runtime/rt_metal_host.aln metal_host,fmt,size
 tests/ml_mobile/test_speech.aln speech,fmt,size
+tests/ml_mobile/speech/common.aln speech,fmt,size
+tests/ml_mobile/speech/cases_a.aln speech,fmt,size
+tests/ml_mobile/speech/cases_b.aln speech,fmt,size
+tests/ml_mobile/speech/cases_c.aln speech,fmt,size
 tests/ml_mobile/runtime/speech_harness.c speech,size
 tests/ml_mobile/runtime/rt_mini_diff.aln speech,vision,fmt,size
 tests/ml_mobile/runtime/rt_speech_diff.aln speech,fmt,size

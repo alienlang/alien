@@ -1,0 +1,434 @@
+;;; common test module.
+
+(module speech.common
+  (import sh :as sh)
+  (import test_speech_vectors :as sv)
+  (import str :as s)
+  (import ml.math_pure :as mp)
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_check :as ac)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ref_numerics :as rn)
+  (import ml_mobile.ref_speech :as rs)
+  (import ml_mobile.gguf_stream :as gs)
+  (import ml_mobile.ggml_stream :as gm)
+  (import ml_mobile.pack_io_common :as pic)
+  (import ml_mobile.whisper_pack_io :as wio)
+  (import ml_mobile.packer_speech :as ps)
+  (import mlm_abi_check :as abi)
+  (import mlm_test_common :as tc)
+  (import test_speech_host :as shost)
+
+  (export close-p close-mat-p dft-mags pkg-tensor-rows plan-ops-with ggml-write-list pkg-section tensor-raw with-tensor custom-ov-whisper custom-whisper-256 many-vad-tensors-ggml patched-ntok rep-tok-list check-ggml-negatives emit-speech-fixtures pack-whisper-ws)
+
+
+  ;; ---- Package mutation helpers (malformed Whisper META tails & fault injection) ----
+
+  ;; Replace 4 bytes at byte offset off inside string s and recompute header XXH64 hash at offset 56.
+  (def- patch-u32-rehash ((pkg str) (off i64) (val i64)) -> str
+    (let* ((p1 (bytes-patch-u32 pkg off val))
+           (z (bytes-patch-u32 (bytes-patch-u32 p1 56 0) 60 0))
+           (h (bytes-xxh64 z 0 (len z) 0))
+           (lo (mod h 4294967296)))
+      (bytes-patch-u32 (bytes-patch-u32 z 56 lo) 60 (/ (- h lo) 4294967296))))
+
+  ;; Find the record index (0..nrec-1) of META tail key target in pkg, returning (rec-off . payload-off) or (-1 . -1).
+  (def- find-meta-key ((pkg str) (target i64)) -> (pair i64 i64)
+    (let* ((moff (ad/u64-at pkg 136))
+           (tail-base (fx+ moff 512))
+           (nrec (ad/u32 pkg tail-base)))
+      (find-meta-key-loop pkg tail-base 0 nrec target)))
+
+  ;; Loop searching META variable tail records for target key.
+  (def- find-meta-key-loop ((pkg str) (tb i64) (i i64) (n i64) (target i64)) -> (pair i64 i64)
+    (if (fx>= i n)
+      (cons -1 -1)
+      (let* ((roff (fx+ (fx+ tb 4) (fx* i 12)))
+             (k (ad/u32 pkg roff))
+             (poff (fx+ tb (ad/u32 pkg (fx+ roff 4)))))
+        (if (fx= k target) (cons roff poff) (find-meta-key-loop pkg tb (fx+ i 1) n target)))))
+
+  ;; Build a Whisper ggml with NaN in mel_raw[0] (triggers mid-encode MEL_LOG NONFINITE fault).
+  (def- build-whisper-fault-ampk () -> str
+    (let* ((raw0 (ps/build-synth-whisper-ggml 1 1 64 2 4 32 8 256 1 nil))
+           ;; Offset 56 is first f32 of mel_raw in Whisper ggml binary layout.
+           (raw (cat (sub raw0 0 56) (cat (ad/le32 2143289344) (sub raw0 60 (len raw0)))))
+           (pr (gm/ggml-parse-whisper raw))
+           (m (cdr (cdr pr)))
+           (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-whisper m (gm/ggml-buf-reader raw) 0 1 8 2 1600) (cons nil
+               "parse fail"))))
+      (if (car pk) (cdr pk) (error (cat "failed packing whisper fault: " (cdr pk))))))
+
+  ;; Build a Silero VAD v5 ggml that succeeds with non-zero state on zero PCM, then overflows LSTM gate on non-zero PCM.
+  (def- build-vad-ovf-ampk () -> str
+    (let* ((z16 (ad/zeros 64))
+           (tiny-stft (bytes-concat (rep-u32 8192 1036831949 nil)))  ;; 0.1f
+           (tiny-c0 (bytes-concat (rep-u32 768 1036831949 nil)))
+           (tiny-c1 (bytes-concat (rep-u32 768 1036831949 nil)))
+           (huge-wih (bytes-concat (rep-u32 1024 2123789977 nil)))   ;; 1e38f (0x7E967699)
+           (z-whh (ad/zeros 4096))
+           (half-bih (bytes-concat (rep-u32 64 1056964608 nil)))     ;; 0.5f
+           (z-bhh (ad/zeros 256))
+           (out-w (bytes-concat (rep-u32 16 1036831949 nil)))
+           (ts (list (gm/make-ggmlwritetensor "_model.stft.forward_basis_buffer" (list 256 1 32) 0 tiny-stft)
+                     (gm/make-ggmlwritetensor "_model.encoder.0.reparam_conv.weight" (list 3 16 16) 0 tiny-c0)
+                     (gm/make-ggmlwritetensor "_model.encoder.0.reparam_conv.bias" (list 16) 0 z16)
+                     (gm/make-ggmlwritetensor "_model.encoder.1.reparam_conv.weight" (list 3 16 16) 0 tiny-c1)
+                     (gm/make-ggmlwritetensor "_model.encoder.1.reparam_conv.bias" (list 16) 0 z16)
+                     (gm/make-ggmlwritetensor "_model.encoder.2.reparam_conv.weight" (list 3 16 16) 0 tiny-c1)
+                     (gm/make-ggmlwritetensor "_model.encoder.2.reparam_conv.bias" (list 16) 0 z16)
+                     (gm/make-ggmlwritetensor "_model.encoder.3.reparam_conv.weight" (list 3 16 16) 0 tiny-c1)
+                     (gm/make-ggmlwritetensor "_model.encoder.3.reparam_conv.bias" (list 16) 0 z16)
+                     (gm/make-ggmlwritetensor "_model.decoder.rnn.weight_ih" (list 16 64) 0 huge-wih)
+                     (gm/make-ggmlwritetensor "_model.decoder.rnn.weight_hh" (list 16 64) 0 z-whh)
+                     (gm/make-ggmlwritetensor "_model.decoder.rnn.bias_ih" (list 64) 0 half-bih)
+                     (gm/make-ggmlwritetensor "_model.decoder.rnn.bias_hh" (list 64) 0 z-bhh)
+                     (gm/make-ggmlwritetensor "_model.decoder.decoder.2.weight" (list 16) 0 out-w)))
+           (raw (gm/ggml-write-vad (gm/ggml-vad-hparams-for 16 16 16 16 16 16) ts))
+           (pr (gm/ggml-parse-vad raw))
+           (m (cdr (cdr pr)))
+           (pk (if (and (car pr) (not (null m))) (ps/pack-ggml-vad m (gm/ggml-buf-reader raw) 1) (cons nil
+               "parse fail"))))
+      (if (car pk) (cdr pk) (error (cat "failed packing vad ovf: " (cdr pk))))))
+
+  ;; Repeat 32-bit little-endian word n times.
+  (def- rep-u32 ((n i64) (w i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (rep-u32 (fx- n 1) w (cons (ad/le32 w) acc))))
+
+  ;; ---- Pure ggml_stream.aln negative checks (Q5_0 and Q5_1 rejected naming offending tensor) ----
+
+  ;; Verify Q5_0 (6) and Q5_1 (7) ggml files are rejected naming the offending tensor for Whisper and VAD.
+  (def check-ggml-negatives () -> i64 !io
+    (let* ((hp (gm/make-ggmlwhisperhparams 256 4 64 2 1 32 64 2 1 8 6))
+           (mel (ad/zeros (fx* 8 (fx* 201 4))))
+           (toks (append (list " ") (synth-neg-toks 1 256 nil)))
+           (wq50 (gm/ggml-write-whisper hp 8 201 mel toks
+                   (list (gm/make-ggmlwritetensor "encoder.blocks.0.attn.query.weight" (list 64 64) 6 (ad/zeros 128)))))
+           (wq51 (gm/ggml-write-whisper hp 8 201 mel toks
+                   (list (gm/make-ggmlwritetensor "decoder.blocks.0.mlp.0.weight" (list 64 64) 7 (ad/zeros 128)))))
+           (vhp (gm/ggml-vad-hparams-for 16 16 16 16 16 16))
+           (vq50 (gm/ggml-write-vad vhp (list (gm/make-ggmlwritetensor "_model.decoder.rnn.weight_ih" (list 64 64) 6
+               (ad/zeros 128)))))
+           (vq51 (gm/ggml-write-vad vhp (list (gm/make-ggmlwritetensor "_model.encoder.0.reparam_conv.weight" (list 3 16
+               16) 7 (ad/zeros 128)))))
+           (r1 (gm/ggml-parse-whisper wq50)) (r2 (gm/ggml-parse-whisper wq51))
+           (r3 (gm/ggml-parse-vad vq50)) (r4 (gm/ggml-parse-vad vq51))
+           (hp-wide (gm/make-ggmlwhisperhparams 12000 4 64 2 1 32 64 2 1 8 1))
+           (wide-toks (synth-wide-gap-toks 0 12000 nil))
+           (w-wide (gm/ggml-write-whisper hp-wide 8 201 mel wide-toks nil))
+           (t0 (sys-time-ns))
+           (r5 (gm/ggml-parse-whisper w-wide))
+           (dt-wide (fx/ (fx- (sys-time-ns) t0) 1000000))
+           ;; Hostile n_vocab=262144 with n_tokens=50257 (< n_vocab) must fail closed in O(1) before vocab fill!
+           (w-std-dos (bytes-concat (list (ad/le32 (gm/ggml-magic)) (ad/le32 262144) (ad/le32 4) (ad/le32 64)
+                                          (ad/le32 2) (ad/le32 1) (ad/le32 32) (ad/le32 64) (ad/le32 2)
+                                    (ad/le32 1) (ad/le32 8) (ad/le32 1) (ad/le32 8) (ad/le32 201) mel (ad/le32 50257))))
+           (r6 (gm/ggml-parse-whisper w-std-dos))
+           (ok (and (not (car r1)) (s/contains (car (cdr r1)) "Q5_0") (s/contains (car (cdr r1))
+               "encoder.blocks.0.attn.query.weight")
+                    (not (car r2)) (s/contains (car (cdr r2)) "Q5_1") (s/contains (car (cdr r2))
+                        "decoder.blocks.0.mlp.0.weight")
+                    (not (car r3)) (s/contains (car (cdr r3)) "Q5_0") (s/contains (car (cdr r3))
+                        "_model.decoder.rnn.weight_ih")
+                    (not (car r4)) (s/contains (car (cdr r4)) "Q5_1") (s/contains (car (cdr r4))
+                        "_model.encoder.0.reparam_conv.weight")
+                    (not (car r5)) (s/contains (car (cdr r5)) "128-id cap") (fx< dt-wide 1000)
+                    (not (car r6)) (s/contains (car (cdr r6)) "51865..51894"))))
+      (if ok
+        (progn (print "[PASS] speech ggml negatives: Q5_0, Q5_1, and wide-gap Whisper vocab cap rejected in O(N)") 0)
+        (progn (print-err (cat "[FAIL] speech ggml negatives: " (cat (car (cdr r1)) (cat " | " (cat (car (cdr r2)) (cat
+            " | " (cat (car (cdr r3)) (cat " | " (cat (car (cdr r4)) (cat " | " (car (cdr r5)))))))))))) 1))))
+
+  ;; Builds a hostile 12000-token Whisper vocab with wide (eot, first_ts) and language gaps.
+  (def- synth-wide-gap-toks ((i i64) (nv i64) (acc (list str))) -> (list str)
+    (if (fx>= i nv)
+      (reverse acc)
+      (let ((s (cond ((fx= i 0) " ") ((fx= i 1) "<|endoftext|>") ((fx= i 2) "<|startoftranscript|>")
+                     ((fx= i 5000) "<|transcribe|>") ((fx= i 5001) "<|translate|>")
+                     ((fx= i 5002) "<|startofprev|>") ((fx= i 5003) "<|notimestamps|>")
+                     ((fx= i 10000) "<|0.00|>") (t "a"))))
+        (synth-wide-gap-toks (fx+ i 1) nv (cons s acc)))))
+
+  ;; Build minimal valid 256-token Whisper vocab list for ggml negative tests.
+  (def- synth-neg-toks ((i i64) (nv i64) (acc (list str))) -> (list str)
+    (if (fx>= i nv)
+      (reverse acc)
+      (let ((s (cond ((fx= i 190) "<|endoftext|>") ((fx= i 191) "<|startoftranscript|>")
+                     ((fx= i 192) "<|startofprev|>") ((fx= i 193) "<|notimestamps|>")
+                     ((fx= i 196) "<|0.00|>") (t (cat "t" (str i))))))
+        (synth-neg-toks (fx+ i 1) nv (cons s acc)))))
+
+  ;; Pack a synthetic Whisper ggml into an AMPK package and validate it with Alien's checker.
+  (def- pack-synth-whisper ((multi bool) (dt i64) (wmode i64) (kv-fmt i64) (aw i64)) -> str
+    (let* ((raw (ps/build-synth-whisper-ggml 1 1 64 2 4 32 8 256 dt multi))
+           (pr (gm/ggml-parse-whisper raw))
+           (m (cdr (cdr pr)))
+           (pk (if (and (car pr) (not (null m)))
+                 (ps/pack-ggml-whisper m (gm/ggml-buf-reader raw) wmode kv-fmt 8 4 aw)
+                 (cons nil (car (cdr pr))))))
+      (if (and (car pk) (ac/v-ok-p (ac/check-package (cdr pk) nil)))
+        (cdr pk)
+        (error (cat "failed packing synth whisper: " (cdr pk))))))
+
+  ;; Pack a synthetic Silero VAD v5 ggml into an AMPK package and validate it with Alien's checker.
+  (def- pack-synth-vad ((dt i64) (with-bias bool)) -> str
+    (let* ((raw (ps/build-synth-vad-ggml 16 16 16 16 16 16 dt with-bias))
+           (pr (gm/ggml-parse-vad raw))
+           (m (cdr (cdr pr)))
+           (pk (if (and (car pr) (not (null m)))
+                 (ps/pack-ggml-vad m (gm/ggml-buf-reader raw) 1)
+                 (cons nil (car (cdr pr))))))
+      (if (and (car pk) (ac/v-ok-p (ac/check-package (cdr pk) nil)))
+        (cdr pk)
+        (error (cat "failed packing synth vad: " (cdr pk))))))
+
+  ;; Emit all Wave 5 speech fixtures and differential vectors into dir; returns case count.
+  (def emit-speech-fixtures ((dir str)) -> i64 !fs
+    (let* ((nv (sv/emit-diff-vectors (cat dir "/diff_vectors.txt")))
+           (w-en (pack-synth-whisper nil 8 1 1 1600))
+           (w-mu (pack-synth-whisper t 1 0 8 1600))
+           (w-30 (pack-synth-whisper nil 1 0 1 480000))
+           (w-flt (build-whisper-fault-ampk))
+           (vb (pack-synth-vad 0 t))
+           (vu (pack-synth-vad 1 nil))
+           (vovf (build-vad-ovf-ampk))
+           ;; Six malformed Whisper META tail mutations on w-en (rehashed so container check passes, META check fails).
+           (k-nots (find-meta-key w-en 8)) (k-sot (find-meta-key w-en 6)) (k-prev (find-meta-key w-en 7))
+           (k-blank (find-meta-key w-en 9)) (k-fts (find-meta-key w-en 10)) (k-solm (find-meta-key w-en 15))
+           (prev-id (ad/u32 w-en (cdr k-prev))) (fts-id (ad/u32 w-en (cdr k-fts)))
+           (k-par (find-meta-key w-en 16))
+           (b1 (patch-u32-rehash w-en (car k-nots) 4))
+               ;; key 8 (NOTS) -> 4 (BOS): valid tail, Whisper parse misses NOTS
+           (b2 (patch-u32-rehash w-en (car k-nots) 5))           ;; duplicate key 5 (EOT)
+           (b3 (patch-u32-rehash w-en (cdr k-sot) prev-id))      ;; colliding sot == prev
+           (b4 (patch-u32-rehash w-en (cdr k-nots) fts-id))      ;; control id >= first_ts
+           (b5 (patch-u32-rehash w-en (cdr k-blank) 0))          ;; blank != " "
+           (b6 (patch-u32-rehash w-en (car k-solm) 12))          ;; partial multilingual (TRANSCRIBE only)
+           (b7 (patch-u32-rehash w-en (fx+ (cdr k-par) 4) 1))    ;; PARAMS suppress_nst = 1 (unsupported in v1)
+           (tok-slot (pkg-section-slot-off w-en 6 0 (ad/u32 w-en 12)))
+           ;; Negative control: valid META tail + container but missing TOKENIZER section (hits family-4 TOKENIZER check).
+           (b-notok (patch-u32-rehash (patch-u32-rehash (patch-u32-rehash w-en tok-slot 99) (fx+ tok-slot 4) 1) (fx+ 640
+               168) 0)))
+      (write-file (cat dir "/whisper_en_f16kv.ampk") w-en)
+      (write-file (cat dir "/whisper_multi_q8kv.ampk") w-mu)
+      (write-file (cat dir "/whisper_30s.ampk") w-30)
+      (write-file (cat dir "/whisper_enc_fault.ampk") w-flt)
+      (write-file (cat dir "/bad_wmeta_1.ampk") b1)
+      (write-file (cat dir "/bad_wmeta_2.ampk") b2)
+      (write-file (cat dir "/bad_wmeta_3.ampk") b3)
+      (write-file (cat dir "/bad_wmeta_4.ampk") b4)
+      (write-file (cat dir "/bad_wmeta_5.ampk") b5)
+      (write-file (cat dir "/bad_wmeta_6.ampk") b6)
+      (write-file (cat dir "/bad_wmeta_7.ampk") b7)
+      (write-file (cat dir "/bad_wmeta_notok.ampk") b-notok)
+      (write-file (cat dir "/vad_biased.ampk") vb)
+      (write-file (cat dir "/vad_unbiased.ampk") vu)
+      (write-file (cat dir "/vad_ovf.ampk") vovf)
+      nv))
+
+  ;; ---- Package readers shared by the real-format checks ----
+
+  ;; Byte offset of the section directory entry's kind u32 for the first section matching kind, or -1.
+  (def- pkg-section-slot-off ((pkg str) (kind i64) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (ad/u32 pkg (fx+ 128 (fx* 32 i))) kind) (fx+ 128 (fx* 32 i)))
+      (t (pkg-section-slot-off pkg kind (fx+ i 1) n))))
+
+  ;; The (offset . size) of the first section of a kind in an AMPK package, or (-1 . 0).
+  (def pkg-section ((pkg str) (kind i64)) -> (pair i64 i64)
+    (pkg-section-loop pkg kind 0 (ad/u32 pkg 12)))
+
+  ;; Section table walk for pkg-section from slot i.
+  (def- pkg-section-loop ((pkg str) (kind i64) (i i64) (n i64)) -> (pair i64 i64)
+    (cond
+      ((fx>= i n) (cons -1 0))
+      ((fx= (ad/u32 pkg (fx+ 128 (fx* 32 i))) kind)
+       (cons (ad/u64-at pkg (fx+ 136 (fx* 32 i))) (ad/u64-at pkg (fx+ 144 (fx* 32 i)))))
+      (t (pkg-section-loop pkg kind (fx+ i 1) n))))
+
+  ;; The F32 values in b[i .. end).
+  (def- f32-vals ((b str) (i i64) (end i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i end) (reverse acc) (f32-vals b (fx+ i 4) end (cons (rn/f32-from-bits (ad/u32 b i)) acc))))
+
+  ;; Rows of d0 F32 values in b[i .. end).
+  (def- f32-rows ((b str) (i i64) (end i64) (d0 i64) (acc (list (list f64)))) -> (list (list f64))
+    (if (fx>= i end)
+      (reverse acc)
+      (f32-rows b (fx+ i (fx* 4 d0)) end d0 (cons (f32-vals b i (fx+ i (fx* 4 d0)) nil) acc))))
+
+  ;; The quant array of layout-0 F32 tensor tid of a package, as rows of d0 values.
+  (def pkg-tensor-rows ((pkg str) (tid i64) (d0 i64)) -> (list (list f64))
+    (let* ((e (fx+ (car (pkg-section pkg 2)) (fx+ 16 (fx* 64 tid))))
+           (off (fx+ (car (pkg-section pkg 3)) (ad/u64-at pkg (fx+ e 32)))))
+      (f32-rows pkg off (fx+ off (ad/u64-at pkg (fx+ e 40))) d0 nil)))
+
+  ;; The (flags . six integer immediates) of every op with opcode op in the PLAN of pkg, in plan order.
+  (def plan-ops-with ((pkg str) (op i64)) -> (list (pair i64 (list i64)))
+    (let* ((pl (car (pkg-section pkg 4))) (np (ad/u32 pkg pl)) (no (ad/u32 pkg (fx+ pl 4))) (nv (ad/u32 pkg (fx+ pl 8))))
+      (plan-ops-loop pkg (fx+ pl (fx+ 16 (fx+ (fx* 16 np) (fx* 32 nv)))) 0 no op nil)))
+
+  ;; Op record walk for plan-ops-with.
+  (def- plan-ops-loop ((pkg str) (o0 i64) (i i64) (n i64) (op i64) (acc (list (pair i64 (list i64)))))
+    -> (list (pair i64 (list i64)))
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((o (fx+ o0 (fx* 64 i))))
+        (plan-ops-loop pkg o0 (fx+ i 1) n op
+                       (if (fx= (ad/u16 pkg o) op)
+                         (cons (cons (ad/u16 pkg (fx+ o 2)) (u32-list pkg (fx+ o 32) 6 nil)) acc)
+                         acc)))))
+
+  ;; n little-endian u32 values of b from byte i.
+  (def- u32-list ((b str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) (reverse acc) (u32-list b (fx+ i 4) (fx- n 1) (cons (ad/u32 b i) acc))))
+
+  ;; The tensors of a parsed ggml model as write records (payload sliced from raw), for mutation tests.
+  (def ggml-write-list ((raw str) (ts (list gm/GgmlTensor)) (acc (list gm/GgmlWriteTensor))) -> (list gm/GgmlWriteTensor)
+    (if (null ts)
+      (reverse acc)
+      (let* ((t0 (car ts)) (off (gm/ggmltensor-offset t0)))
+        (ggml-write-list raw (cdr ts)
+                         (cons (gm/make-ggmlwritetensor (gm/ggmltensor-name t0) (gm/ggmltensor-dims t0)
+                             (gm/ggmltensor-dtype t0)
+                                                        (sub raw off (fx+ off (gm/ggmltensor-nbytes t0))))
+                               acc)))))
+
+  ;; Replace the write record named name by (dims dtype raw).
+  (def with-tensor ((ws (list gm/GgmlWriteTensor)) (name str) (dims (list i64)) (dt i64) (raw str)) -> (list
+      gm/GgmlWriteTensor)
+    (cond
+      ((null ws) nil)
+      ((equal (gm/ggmlwritetensor-name (car ws)) name)
+       (cons (gm/make-ggmlwritetensor name dims dt raw) (cdr ws)))
+      (t (cons (car ws) (with-tensor (cdr ws) name dims dt raw)))))
+
+  ;; The payload of the write record named name ("" when absent).
+  (def tensor-raw ((ws (list gm/GgmlWriteTensor)) (name str)) -> str
+    (cond ((null ws) "") ((equal (gm/ggmlwritetensor-name (car ws)) name) (gm/ggmlwritetensor-raw (car ws))) (t
+        (tensor-raw (cdr ws) name))))
+
+  ;; ---- Silero STFT basis interleaving (official split cos/sin order -> MAGNITUDE pairs) ----
+
+  ;; Independent f64 DFT bin k of a 256-sample frame: (re . im) of sum_n x[n] e^{-2 pi i k n / 256}.
+  (def- dft-bin ((x (list f64)) (k i64) (n i64) (re f64) (im f64)) -> (pair f64 f64)
+    (if (null x)
+      (cons re im)
+      (let ((ang (f64/ (f64* 6.283185307179586 (f64 (fxmod (fx* k n) 256))) 256.0)))
+        (dft-bin (cdr x) k (fx+ n 1) (f64+ re (f64* (car x) (mp/cos ang))) (f64- im (f64* (car x) (mp/sin ang)))))))
+
+  ;; Independent f64 DFT magnitudes for bins k .. nb - 1.
+  (def dft-mags ((x (list f64)) (k i64) (nb i64) (acc (list f64))) -> (list f64)
+    (if (fx>= k nb)
+      (reverse acc)
+      (let ((ri (dft-bin x k 0 0.0 0.0)))
+        (dft-mags x (fx+ k 1) nb (cons (f64sqrt (f64+ (f64* (car ri) (car ri)) (f64* (cdr ri) (cdr ri)))) acc)))))
+
+  ;; True when every pair of got/want agrees within tol * (1 + |want|).
+  (def close-p ((got (list f64)) (want (list f64)) (tol f64)) -> bool
+    (cond
+      ((and (null got) (null want)) t)
+      ((or (null got) (null want)) nil)
+      (t (let ((d (f64- (car got) (car want))) (w (car want)))
+           (and (not (f64> (if (f64< d 0.0) (f64- 0.0 d) d) (f64* tol (f64+ 1.0 (if (f64< w 0.0) (f64- 0.0 w) w)))))
+                (close-p (cdr got) (cdr want) tol))))))
+
+  ;; True when two matrices agree row by row within tol.
+  (def close-mat-p ((got (list (list f64))) (want (list (list f64))) (tol f64)) -> bool
+    (cond
+      ((and (null got) (null want)) t)
+      ((or (null got) (null want)) nil)
+      ((close-p (car got) (car want) tol) (close-mat-p (cdr got) (cdr want) tol))
+      (t nil)))
+
+  ;; Pack a synthetic Silero model whose basis is Silero's split cos/sin DFT basis, then run packed tensor 0 through
+  ;; the AMPK STFT ops (CONV1D k 1 over 256 taps, then MAGNITUDE over interleaved pairs, ref_speech bit-exact with C)
+  ;; on several frames and compare every bin with an independent f64 DFT magnitude.
+
+  (def- ov-lookup ((ovs (list (pair i64 str))) (i i64)) -> (? str)
+    (cond ((null ovs) nil) ((fx= (car (car ovs)) i) (cdr (car ovs))) (t (ov-lookup (cdr ovs) i))))
+
+  ;; Full 256-token custom Whisper ggml with base controls at 190..193/196 and optional token overrides `ovs`.
+  (def custom-ov-whisper ((ovs (list (pair i64 str)))) -> str
+    (let ((hp (gm/make-ggmlwhisperhparams 256 4 64 2 1 32 64 2 1 8 1))
+          (toks (cons " " (custom-ov-toks 1 256 ovs nil))))
+      (gm/ggml-write-whisper hp 8 201 (ad/zeros (fx* 8 804)) toks
+                             (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 64) 0 (ad/zeros 256))))))
+
+  ;; Tokens 1 .. 255 for custom-ov-whisper.
+  (def- custom-ov-toks ((i i64) (n i64) (ovs (list (pair i64 str))) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((ov (ov-lookup ovs i)))
+        (custom-ov-toks (fx+ i 1)
+          n
+          ovs
+          (cons
+            (cond
+              ((not (null ov)) ov)
+              ((fx= i 190) "<|endoftext|>")
+              ((fx= i 191) "<|startoftranscript|>")
+              ((fx= i 192) "<|startofprev|>")
+              ((fx= i 193) "<|notimestamps|>")
+              ((fx= i 196) "<|0.00|>")
+              (t (cat "t" (str i))))
+            acc)))))
+
+  ;; Build a list repeating string `s` `n` times (for >48 MiB tokenizer cap regression).
+  (def rep-tok-list ((n i64) (s str) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (rep-tok-list (fx- n 1) s (cons s acc))))
+
+  ;; Build a Silero VAD ggml containing `n` tiny 0-dim F32 tensors to exercise the 16384-tensor cap.
+  (def many-vad-tensors-ggml ((n i64)) -> str
+    (let* ((hp (gm/make-ggmlvadhparams "silero-16k" (list 5 0 0) 512 64 (list 129 128 64 64)
+                                       (list 128 64 64 128) (list 3 3 3 3) 128 128 128 1))
+           (hdr (gm/ggml-write-vad hp nil)))
+      (bytes-concat (cons hdr (many-vad-tens-loop 0 n nil)))))
+
+  ;; Emit `n` minimal unique 0-dim F32 ggml tensor entries (12 + name_len + 4 bytes each).
+  (def- many-vad-tens-loop ((i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((nm (cat "t" (str i)))
+             (rec (bytes-concat (list (ad/le32 0) (ad/le32 (len nm)) (ad/le32 0) nm (ad/zeros 4)))))
+        (many-vad-tens-loop (fx+ i 1) n (cons rec acc)))))
+
+  ;; A 256-token custom Whisper ggml with optional duplicate <|endoftext|> at 180 and timestamps starting at ts0.
+  (def custom-whisper-256 ((dup-eot bool) (ts0 i64)) -> str
+    (let ((hp (gm/make-ggmlwhisperhparams 256 4 64 2 1 32 64 2 1 8 1))
+          (toks (cons " " (custom-256-toks 1 256 dup-eot ts0 nil))))
+      (gm/ggml-write-whisper hp 8 201 (ad/zeros (fx* 8 804)) toks
+                             (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 64) 0 (ad/zeros 256))))))
+
+  ;; Tokens 1 .. 255 of custom-whisper-256.
+  (def- custom-256-toks ((i i64) (n i64) (dup-eot bool) (ts0 i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (custom-256-toks (fx+ i 1) n dup-eot ts0
+                       (cons (cond ((or (fx= i 190) (and dup-eot (fx= i 180))) "<|endoftext|>")
+                                   ((fx= i 191) "<|startoftranscript|>") ((fx= i 192) "<|startofprev|>")
+                                   ((fx= i 193) "<|notimestamps|>") ((fx= i ts0) "<|0.00|>")
+                                   (t (cat "t" (str i))))
+                             acc))))
+
+  ;; A one-token standard-vocab file whose stored n_tokens field is patched to ntok (the parser must refuse it
+  ;; before reading tokens).
+  (def patched-ntok ((nv i64) (ntok i64)) -> (pair bool (pair str (? gm/GgmlWhisperModel)))
+    (let* ((hp (gm/make-ggmlwhisperhparams nv 4 64 2 1 32 64 2 1 8 1))
+           (raw (gm/ggml-write-whisper hp 8 201 (ad/zeros (fx* 8 804)) (list " ")
+                                       (list (gm/make-ggmlwritetensor "decoder.ln.bias" (list 64) 0 (ad/zeros 256))))))
+      (gm/ggml-parse-whisper (bytes-patch-u32 raw (fx+ 56 (fx* 8 804)) ntok))))
+
+  ;; Pack Whisper write records ws (re-serialized with the parsed model's header, mels and vocabulary).
+  (def pack-whisper-ws ((m gm/GgmlWhisperModel) (ws (list gm/GgmlWriteTensor))) -> (pair bool str)
+    (let* ((raw (gm/ggml-write-whisper (gm/ggmlwhispermodel-hparams m) (gm/ggmlwhispermodel-n-mel m)
+                                       (gm/ggmlwhispermodel-n-fft m) (gm/ggmlwhispermodel-mel-raw m)
+                                       (gm/ggmlwhispermodel-tokens m) ws))
+           (pr (gm/ggml-parse-whisper raw))
+           (m2 (cdr (cdr pr))))
+      (if (and (car pr) (not (null m2))) (ps/pack-ggml-whisper m2 (gm/ggml-buf-reader raw) 0 1 8 2 0) (cons nil (car (cdr
+          pr))))))
+
+  ;; encoder.conv{1,2}.bias as convert-pt-to-ggml.py writes it ((1, n), the synthetic default), as (n) and as (n, 1)
+  ;; all pack, a (2, n / 2) bias is refused by name, and a meta asking for non-speech suppression is refused.
+)
