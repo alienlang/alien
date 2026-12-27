@@ -472,31 +472,21 @@
   (def- scan-plain-digits ((s str) (idx i64) (n i64)) -> i64
     (if (and (fx< idx n) (is-digit (byte s idx))) (scan-plain-digits s (fx+ idx 1) n) idx))
 
-  ;; Matches 2-byte and 1-byte punctuation/operator tokens starting at idx via compact `case` jump table.
+  ;; Reads punctuation left to the slow path by lex-tok.
   (def- read-punct ((s str) (idx i64) (n i64) (cc i64) (line i64) (col i64)) -> (values (? str) sym str i64)
-    (let* ((nxt (fx+ idx 1)) (c1 (if (fx< nxt n) (byte s nxt) -1)) (end2 (fx+ idx 2)))
+    (let ((nxt (fx+ idx 1)))
       (case cc
-        ((43) (values nil 'plus "+" nxt))
-        ((42) (values nil 'star "*" nxt))
         ((47) (values nil 'slash "/" nxt))
         ((37) (values nil 'percent "%" nxt))
         ((94) (values nil 'caret "^" nxt))
         ((63) (values nil 'qmark "?" nxt))
         ((39) (values nil 'squote "'" nxt))
-        ((35) (cond ((fx= c1 91) (values nil 'hash-lbrack "#[" end2))
-                    ((fx= c1 123) (values nil 'hash-lbrace "#{" end2))
-                    (t (values (lex-err-msg line col "Unexpected '#'") 'err "" idx))))
-        ((46) (if (fx= c1 46) (values nil 'dot2 ".." end2) (values nil 'dot "." nxt)))
-        ((45) (if (fx= c1 62) (values nil 'arrow "->" end2) (values nil 'minus "-" nxt)))
-        ((61) (cond ((fx= c1 62) (values nil 'fat-arrow "=>" end2))
-                    ((fx= c1 61) (if (and (fx< end2 n) (fx= (byte s end2) 61)) (values nil 'eq-eq-eq "===" (fx+ idx 3)) (values nil 'eq-eq "==" end2)))
-                    (t (values nil 'eq "=" nxt))))
-        ((124) (cond ((fx= c1 62) (values nil 'pipe-gt "|>" end2)) ((fx= c1 124) (values nil 'or-or "||" end2)) (t (values nil 'pipe "|" nxt))))
-        ((38) (if (fx= c1 38) (values nil 'and-and "&&" end2) (values nil 'amp "&" nxt)))
-        ((33) (if (fx= c1 61) (if (and (fx< end2 n) (fx= (byte s end2) 61)) (values nil 'bang-eq-eq "!==" (fx+ idx 3)) (values nil 'bang-eq "!=" end2))
-                (values nil 'bang "!" nxt)))
-        ((60) (cond ((fx= c1 61) (values nil 'le "<=" end2)) ((fx= c1 60) (values nil 'shl "<<" end2)) (t (values nil 'lt "<" nxt))))
-        ((62) (cond ((fx= c1 61) (values nil 'ge ">=" end2)) ((fx= c1 62) (values nil 'shr ">>" end2)) (t (values nil 'gt ">" nxt))))
+        ((35)
+         (let ((c1 (if (fx< nxt n) (byte s nxt) -1)))
+           (cond
+             ((fx= c1 91) (values nil 'hash-lbrack "#[" (fx+ nxt 1)))
+             ((fx= c1 123) (values nil 'hash-lbrace "#{" (fx+ nxt 1)))
+             (t (values (lex-err-msg line col "Unexpected '#'") 'err "" idx)))))
         (else (values (lex-err-msg line col "Unexpected character") 'err "" idx)))))
 
   ;; ---- Main O(N) maximal-munch token loop ----
