@@ -1,0 +1,298 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/fixtures/ml_abi_check.aln -- Checks of the Alien signatures these drivers call C through.
+;;;
+;;;   build/alien-run --lib-dir lib tests/ml/fixtures/ml_abi_check.aln vulkan <cc> ...
+;;;   build/alien-run --lib-dir lib tests/ml/fixtures/ml_abi_check.aln vulkan-symbols
+;;;   build/alien-run --lib-dir lib tests/ml/fixtures/ml_abi_check.aln callbacks <driver.aln> <adapter.c>
+;;;
+;;; The Vulkan table lives in m13_vulkan_driver.aln, whose def-vk macro takes every call signature from it. This
+;;; script reads those same rows out of the driver, turns each one into a C11 _Static_assert against
+;;; ext/ml/rt_vulkan_ops.h and pipes the result to each <cc> -fsyntax-only -Werror. Negative controls then drift
+;;; one row at a time, as a header change would, and each must fail with the changed row named. The struct layouts
+;;; stay asserted in m13_vulkan_driver.c, which includes the headers directly. vulkan-symbols prints the table's
+;;; names, so a link that never runs the driver can still ask the linker for every one of them.
+;;;
+;;; callbacks covers the other direction. A C adapter declares its Alien callbacks with the runtime's own types,
+;;; which pins them to the function-pointer fields, but nothing in that build reads the driver's export-c
+;;; signatures, so the two could drift apart and still link. This mode parses both sides, maps the C types to
+;;; their ABI classes and requires an exact match, then drifts a copy four ways to show the comparison can fail.
+;;; Including the --emit-header output beside the prototypes wouldn't do it: that header spells every handle
+;;; void * and every u64 uint64_t, and C calls those incompatible with CUstream and CUdeviceptr rather than equal.
+
+(import sh :as sh)
+(import str :as s)
+
+;; The quoted rows of (def- name () -> (list any) '(...)) in forms, or an error naming what went missing.
+(def- rows-in ((name any) (forms (list any))) -> (list any)
+  (cond
+    ((null forms) (error (cat "ml_abi_check: m13_vulkan_driver.aln has no " (str name))))
+    ((and (pairp (car forms)) (eq (car (car forms)) 'def-) (eq (nth 1 (car forms)) name))
+     (let ((body (nth 5 (car forms))))
+       (if (and (pairp body) (eq (car body) 'quote) (pairp (nth 1 body)))
+         (nth 1 body)
+         (error (cat "ml_abi_check: " (str name) " is not a quoted table")))))
+    (t (rows-in name (cdr forms)))))
+
+;; #(function rows constant rows) as the driver defines them.
+(def- table () -> any !fs-ro
+  (let ((forms (parse-lisp (read-file "tests/ml/fixtures/m13_vulkan_driver.aln"))))
+    (list (rows-in 'vk-fn-rows forms) (rows-in 'vk-const-rows forms))))
+
+;; f of every element of xs, joined with sep.
+(def- each ((f (fn (any) str)) (xs (list any))) -> (list str) (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+(def- join-map ((f (fn (any) str)) (xs (list any)) (sep str)) -> str (string-join (each f xs) sep))
+
+;; C spelling of a table type.
+(def- c-type ((x any)) -> str
+  (cond
+    ((not (pairp x))
+     (or (cdr (or (assoc x '((status . "RtVulkanStatus") (ctx . "RtVulkanCtx") (info . "RtVulkanInfo")
+                             (copy3d . "RtVulkanCopy3D") (size . "size_t") (u32 . "uint32_t") (u64 . "uint64_t")
+                             (f32 . "float")))
+                  '(nil)))
+         (str x)))
+    ((eq (car x) '*) (cat (c-type (nth 1 x)) " *"))
+    ((eq (car x) '*c) (cat "const " (c-type (nth 1 x)) " *"))
+    (t (error (cat "ml_abi_check: unknown table type " (format-sexp x))))))
+
+;; One assertion named after its row.
+(def- assertion ((name any) (expr str)) -> str (cat "_Static_assert(" expr ", \"row " (str name) "\");\n"))
+
+;; The assertion of a function row: the header's function must have exactly the table's type, which is stronger
+;; than the old C pass-throughs, where a widened parameter would simply have converted.
+(def- fn-line ((r any)) -> str
+  (assertion (car r)
+             (cat "_Generic(&" (car r) ", " (c-type (nth 1 r)) " (*)("
+                  (if (null (cddr r)) "void" (join-map c-type (cddr r) ", ")) "): 1, default: 0)")))
+
+;; The assertion of a constant row.
+(def- const-line ((r any)) -> str (assertion (car r) (cat "(" (car r) ") == " (str (nth 1 r)))))
+
+;; The translation unit for a table. The backend header comes first, so it must also compile on its own.
+(def- source ((tb any)) -> str
+  (cat "#include \"rt_vulkan_ops.h\"\n#include <dlfcn.h>\n" (join-map fn-line (nth 0 tb) "") (join-map const-line (nth 1 tb) "")))
+
+;; Compiles the table's source with cc; returns #(status stdout stderr).
+(def- compile-table ((cc str) (tb any)) -> any !exec
+  (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-fsyntax-only" "-x" "c" "-") (source tb)))
+
+;; Rows xs with the row that has new's name replaced by new.
+(def- replace-row ((new any) (xs (list any))) -> (list any)
+  (cond
+    ((null xs) (error (cat "ml_abi_check: no row " (str (car new)))))
+    ((equal (car (car xs)) (car new)) (cons new (cdr xs)))
+    (t (cons (car xs) (replace-row new (cdr xs))))))
+
+;; Drifted rows (list-index . row): a parameter's width, an added parameter, a pointee's width, a dropped const, a
+;; bool turned into an int, a result's width, a float turned into a double, a status code and the dlopen mode.
+(def- drifts () -> (list any)
+  '((0 "rt_vulkan_add_f32" status (* ctx) u64 u64 u64 u64)
+    (0 "rt_vulkan_download" status (* ctx) u64 (* void) size u32)
+    (0 "rt_vulkan_alloc" status (* ctx) size (* u32))
+    (0 "rt_vulkan_info" status (* ctx) (* info))
+    (0 "rt_vulkan_rope_f32" status (* ctx) u64 u64 u64 u64 u32 u32 u32 int)
+    (0 "rt_vulkan_active_handles" u32 (*c ctx))
+    (0 "rt_vulkan_rmsnorm_f32" status (* ctx) u64 u64 u64 u32 u32 double)
+    (0 "rt_vulkan_copy_strided_f32" status (* ctx) u64 u64 (* info))
+    (1 "RT_VULKAN_ERR_BAD_HANDLE" -5)
+    (1 "RTLD_NOW" 1)))
+
+;; Table tb with drift d applied.
+(def- drifted ((tb any) (d any)) -> any
+  (list (if (fx= (car d) 0) (replace-row (cdr d) (nth 0 tb)) (nth 0 tb))
+        (if (fx= (car d) 1) (replace-row (cdr d) (nth 1 tb)) (nth 1 tb))))
+
+;; Number of drifts that cc accepts or rejects for another reason.
+(def- missed ((cc str) (tb any) (ds (list any)) (n i64)) -> i64 (!io !exec)
+  (if (null ds)
+    n
+    (let* ((r (compile-table cc (drifted tb (car ds)))) (name (cat "row " (str (nth 1 (car ds)))))
+           (ok (and (not (fx= (at r 0) 0)) (s/contains (at r 2) name))))
+      (if ok nil (print (cat "[FAIL] " cc " accepts a drifted " name "\n" (at r 2))))
+      (missed cc tb (cdr ds) (if ok n (fx+ n 1))))))
+
+;; Checks every compiler; returns the number of failures.
+(def- check-all ((ccs (list str)) (tb any) (bad i64)) -> i64 (!io !exec)
+  (if (null ccs)
+    bad
+    (let* ((cc (car ccs)) (r (compile-table cc tb)) (ok (fx= (at r 0) 0))
+           (m (if ok (missed cc tb (drifts) 0) (len (drifts)))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "the Alien Vulkan ABI table matches ext/ml/rt_vulkan_ops.h (" (str (len (nth 0 tb)))
+                  " functions, " cc ")" (if ok "" (cat "\n" (at r 2)))))
+      (print (cat (if (fx= m 0) "[PASS] " "[FAIL] ") (str (fx- (len (drifts)) m)) "/" (str (len (drifts)))
+                  " drifted Vulkan rows are rejected (" cc ")"))
+      (check-all (cdr ccs) tb (fx+ bad (fx+ (if ok 0 1) m))))))
+
+;; ---------------------------------------------------------------------------
+;; Alien callbacks against their C prototypes
+;; ---------------------------------------------------------------------------
+
+;; ABI class of each C type an adapter declares a callback with. Every pointer is c-ptr whatever it points at,
+;; because the pointee has no calling-convention effect, and the adapters static-assert the width and sign of
+;; each type named here (a width alone for the small non-negative enums, which the driver takes as i32), so
+;; this map can't go stale without breaking their builds. A type that isn't listed is an error, not a guess.
+(def- cb-type-rows () -> (list any)
+  '(("CUresult" i32) ("cublasStatus_t" i32) ("CUdevice" i32) ("cublasMath_t" i32) ("cublasOperation_t" i32)
+    ("RtLtOpAttr" i32) ("int" i32) ("int32_t" i32) ("unsigned" u32) ("uint32_t" u32) ("int64_t" i64)
+    ("size_t" u64) ("CUdeviceptr" u64) ("uint64_t" u64) ("CUstream" c-ptr) ("CUgraphExec" c-ptr)
+    ("CUfunction" c-ptr) ("CUmodule" c-ptr) ("cublasHandle_t" c-ptr) ("RtLtOp" c-ptr) ("RtLtTransform" c-ptr)
+    ("float" f32) ("double" f64) ("bool" bool) ("void" void)))
+
+;; ABI class of C type name among rows.
+(def- cb-lookup ((name str) (rows (list any))) -> any
+  (cond
+    ((null rows) (error (cat "ml_abi_check: no ABI class for the C type " name)))
+    ((equal (car (car rows)) name) (nth 1 (car rows)))
+    (t (cb-lookup name (cdr rows)))))
+
+;; Tokens xs without const, which changes no calling convention.
+(def- cb-drop-const ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "const") (cb-drop-const (cdr xs))) (t (cons (car xs) (cb-drop-const (cdr xs))))))
+
+;; ABI class of one C parameter or result, spelled as the adapter spells it. Prototypes here name no
+;; parameters and use no function pointers, so anything but a pointer or one type name fails closed.
+(def- cb-c-type ((text str)) -> any
+  (if (s/contains text "*")
+    'c-ptr
+    (let ((ts (cb-drop-const (s/split-ws text))))
+      (if (fx= (len ts) 1)
+        (cb-lookup (car ts) (cb-type-rows))
+        (error (cat "ml_abi_check: unsupported C callback type " (s/trim text)))))))
+
+;; Types of C parameters xs.
+(def- cb-c-types ((xs (list str))) -> (list any) (if (null xs) nil (cons (cb-c-type (car xs)) (cb-c-types (cdr xs)))))
+
+;; Last element of xs, and everything before it.
+(def- cb-last ((xs (list str))) -> str (if (null (cdr xs)) (car xs) (cb-last (cdr xs))))
+(def- cb-butlast ((xs (list str))) -> (list str) (if (null (cdr xs)) nil (cons (car xs) (cb-butlast (cdr xs)))))
+
+;; Signature (name result arg ...) of one C prototype without its semicolon.
+(def- cb-c-sig ((decl str)) -> any
+  (let* ((open (string-find decl "(" 0)) (close (if (fx< open 0) -1 (string-find decl ")" open))))
+    (if (or (fx< open 0) (fx< close 0) (not (null (s/split-ws (sub decl (fx+ close 1) (len decl))))))
+      (error (cat "ml_abi_check: unsupported C callback prototype " (s/trim decl)))
+      (let* ((head (s/split-ws (sub decl 0 open))) (params (s/trim (sub decl (fx+ open 1) close))))
+        (if (or (fx< (len head) 2) (fx= (len params) 0))
+          (error (cat "ml_abi_check: unsupported C callback prototype " (s/trim decl)))
+          (cons (cb-last head)
+                (cons (cb-c-type (string-join (cb-butlast head) " "))
+                      (if (equal params "void") nil (cb-c-types (s/split-char params ","))))))))))
+
+;; Signatures of prototype chunks xs, dropping the blank one a trailing semicolon leaves.
+(def- cb-c-sigs ((xs (list str))) -> (list any)
+  (cond
+    ((null xs) nil)
+    ((null (s/split-ws (car xs))) (cb-c-sigs (cdr xs)))
+    (t (cons (cb-c-sig (car xs)) (cb-c-sigs (cdr xs))))))
+
+;; The marked prototype block of adapter text, which is what makes the checked set explicit rather than
+;; whatever a scan of the whole file happens to recognize.
+(def- cb-block ((text str) (path str)) -> str
+  (let* ((begin "alien-callbacks begin */") (end "/* alien-callbacks end */")
+         (a (string-find text begin 0)) (b (if (fx< a 0) -1 (string-find text end a))))
+    (if (or (fx< a 0) (fx< b 0))
+      (error (cat "ml_abi_check: " path " has no alien-callbacks block"))
+      (sub text (fx+ a (len begin)) b))))
+
+;; Types of export-c parameters xs.
+(def- cb-param-types ((xs (list any))) -> (list any)
+  (if (null xs) nil (cons (nth 1 (car xs)) (cb-param-types (cdr xs)))))
+
+;; Signature (name result arg ...) of every export-c form in forms.
+(def- cb-exports ((forms (list any))) -> (list any)
+  (cond
+    ((null forms) nil)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'export-c))
+     (cons (cons (nth 1 (car forms)) (cons (nth 5 (car forms)) (cb-param-types (nth 3 (car forms)))))
+           (cb-exports (cdr forms))))
+    (t (cb-exports (cdr forms)))))
+
+;; Signature named name among sigs, or nil.
+(def- cb-find ((name any) (sigs (list any))) -> any
+  (cond ((null sigs) nil) ((equal (car (car sigs)) name) (car sigs)) (t (cb-find name (cdr sigs)))))
+
+;; Problems with signatures xs, each of which needs an equal signature in ys: a name the other side doesn't
+;; declare, or one it declares differently.
+(def- cb-one-way ((xs (list any)) (ys (list any)) (mine str) (theirs str)) -> (list str)
+  (if (null xs)
+    nil
+    (let* ((x (car xs)) (y (cb-find (car x) ys)) (rest (cb-one-way (cdr xs) ys mine theirs)))
+      (cond
+        ((null y) (cons (cat (str (car x)) " is in " mine " but not in " theirs) rest))
+        ((equal x y) rest)
+        (t (cons (cat (str (car x)) ": " mine " says " (format-sexp x) ", " theirs " says " (format-sexp y)) rest))))))
+
+;; Names declared twice in sigs.
+(def- cb-dups ((sigs (list any)) (label str)) -> (list str)
+  (cond
+    ((null sigs) nil)
+    ((null (cb-find (car (car sigs)) (cdr sigs))) (cb-dups (cdr sigs) label))
+    (t (cons (cat (str (car (car sigs))) " appears twice in " label) (cb-dups (cdr sigs) label)))))
+
+;; Names in xs that ys doesn't declare at all.
+(def- cb-undeclared ((xs (list any)) (ys (list any)) (mine str) (theirs str)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((null (cb-find (car (car xs)) ys))
+     (cons (cat (str (car (car xs))) " is in " mine " but not in " theirs) (cb-undeclared (cdr xs) ys mine theirs)))
+    (t (cb-undeclared (cdr xs) ys mine theirs))))
+
+;; Every way the export-c signatures and the C prototypes disagree, or nil when they match exactly. Names run
+;; both ways, so a prototype whose callback went away fails as surely as a callback nobody declared.
+(def- cb-problems ((exports (list any)) (cs (list any))) -> (list str)
+  (append (cb-dups exports "export-c")
+          (append (cb-dups cs "the C prototypes")
+                  (append (cb-one-way exports cs "export-c" "the C prototypes")
+                          (cb-undeclared cs exports "the C prototypes" "export-c")))))
+
+;; True when sig takes a u64, and sig with its first one narrowed to u32.
+(def- cb-has-u64 ((sig (list any))) -> bool
+  (cond ((null sig) nil) ((eq (car sig) 'u64) t) (t (cb-has-u64 (cdr sig)))))
+(def- cb-narrow ((sig (list any))) -> (list any)
+  (cond ((null sig) nil) ((eq (car sig) 'u64) (cons 'u32 (cdr sig))) (t (cons (car sig) (cb-narrow (cdr sig))))))
+
+;; Signatures with the first u64 parameter among them narrowed, which is the drift that used to build and run.
+(def- cb-drift-width ((sigs (list any))) -> (list any)
+  (cond
+    ((null sigs) nil)
+    ((cb-has-u64 (cddr (car sigs))) (cons (cb-narrow (car sigs)) (cdr sigs)))
+    (t (cons (car sigs) (cb-drift-width (cdr sigs))))))
+
+;; Drifted copies of sigs, one per way the two sides could stop agreeing: a narrowed parameter, an added
+;; parameter, a changed result and a callback the C side still declares.
+(def- cb-drifts ((sigs (list any))) -> (list any)
+  (list (cb-drift-width sigs)
+        (cons (append (car sigs) '(u32)) (cdr sigs))
+        (cons (cons (car (car sigs)) (cons (if (eq (nth 1 (car sigs)) 'i32) 'u32 'i32) (cddr (car sigs)))) (cdr sigs))
+        (cdr sigs)))
+
+;; Number of drifted copies the comparison accepts.
+(def- cb-missed ((ds (list any)) (cs (list any)) (n i64)) -> i64
+  (cond
+    ((null ds) n)
+    ((null (cb-problems (car ds) cs)) (cb-missed (cdr ds) cs (fx+ n 1)))
+    (t (cb-missed (cdr ds) cs n))))
+
+;; Checks driver's export-c callbacks against adapter's prototypes; returns the number of failures.
+(def- check-callbacks ((driver str) (adapter str)) -> i64 (!io !fs-ro)
+  (let* ((exports (cb-exports (parse-lisp (read-file driver))))
+         (cs (cb-c-sigs (s/split-char (cb-block (read-file adapter) adapter) ";")))
+         (problems (if (null exports) (list (cat driver " exports no callbacks")) (cb-problems exports cs)))
+         (missed (if (null exports) 0 (cb-missed (cb-drifts exports) cs 0))))
+    (if (null problems)
+      (print (cat "[PASS] " (str (len exports)) " export-c callbacks in " driver " match the C prototypes in " adapter))
+      (print (cat "[FAIL] " driver " against " adapter ":\n  " (string-join problems "\n  "))))
+    (print (cat (if (fx= missed 0) "[PASS] " "[FAIL] ") (str (fx- 4 missed)) "/4 drifted callback signatures are rejected"))
+    (fx+ (len problems) missed)))
+
+;; Entry, by mode: exits 0 iff the check passes and every drift is rejected.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (not (null args)) (equal (car args) "vulkan") (not (null (cdr args))))
+       (if (fx= (check-all (cdr args) (table) 0) 0) 0 1))
+      ((and (not (null args)) (equal (car args) "vulkan-symbols") (null (cdr args)))
+       (progn (print (join-map (lambda ((r any)) -> str (str (car r))) (nth 0 (table)) " ")) 0))
+      ((and (not (null args)) (equal (car args) "callbacks") (fx= (len args) 3))
+       (if (fx= (check-callbacks (nth 1 args) (nth 2 args)) 0) 0 1))
+      (t (progn (print-err "usage: ml_abi_check.aln vulkan <cc> ... | vulkan-symbols | callbacks <driver.aln> <adapter.c>") 2)))))

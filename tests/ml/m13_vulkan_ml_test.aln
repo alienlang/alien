@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Verifies the zero-dependency dlopen Vulkan 1.1 compute backend: emitted SPIR-V kernels, the SPIR-V
-;;; verifier and Pure-Alien CPU interpreter vs FP64 (tests/ml/fixtures/m13_vulkan_{driver,interp}.aln over the
-;;; thin C boundary m13_vulkan_driver.c), strict gcc/clang/UBSan/ASan/Valgrind/AArch64/NDK builds, spirv-val,
+;;; verifier and Pure-Alien CPU interpreter vs FP64 (tests/ml/fixtures/m13_vulkan_{driver,interp}.aln, calling
+;;; rt_vulkan_* directly and taking only the static-inline SPIR-V registry from m13_vulkan_driver.c), the driver's
+;;; ABI table against rt_vulkan_ops.h, strict gcc/clang/UBSan/ASan/Valgrind/AArch64/NDK builds, spirv-val,
 ;;; live GPU.
 
 (import fs_safe :as fs_safe)
@@ -50,16 +51,15 @@
     (expect-contains! "emit_vulkan_spirv.aln" (read-file "ext/ml/kernels/emit_vulkan_spirv.aln")
       "(c/spv-cf-bits (cdr rif) 528482304)")
     (expect-all! "m13_vulkan_driver.c" shim
-      (list "rt_vulkan_add_f32(c, " "rt_vulkan_swiglu_f32(c, " "rt_vulkan_rmsnorm_f32(c, " "rt_vulkan_softmax_f32(c, "
-        "rt_vulkan_rope_f32(c, " "rt_vulkan_gemm_f32(c, " "rt_vulkan_gemv_f32(c, " "rt_vulkan_q8_0_gemv(c, "
-        "offsetof(RtVulkanInfo, live_bytes) == 424" "_Static_assert(offsetof(RtVulkanCopy3D, src_off) == 16"
-        "rt_spv_verify((const uint32_t *)w" "rt_spv_emit_probe(kind, &g_probe)"))
+      (list "offsetof(RtVulkanInfo, live_bytes) == 424" "_Static_assert(offsetof(RtVulkanCopy3D, src_off) == 16"
+        "rt_spv_verify((const uint32_t *)w" "rt_spv_emit_probe(kind, &g_probe)" "m13vk_vk_kname"))
+    (expect-absent! "m13_vulkan_driver.c" shim "rt_vulkan_add_f32")
     (expect-all! "m13_vulkan_driver.aln" drv
       (list "(vk-add c h0 h1 h2 a0)" "(vk-swiglu c h0 h1 h2 a0)" "(vk-rmsnorm c h0 " "(vk-softmax c h0 h1 a0 a1)"
         "(vk-rope c h0 " "(vk-gemm c h0 " "(vk-gemv c h0 " "(vk-q8 c h0 " "(vi/interp-kernel k " "VULKAN_SKIP_NO_DEVICE"
         "(chk st (= (vk-active cx) 0) \"active_handles == 0 after full release\")" "M13_VULKAN_DRIVER_PASSED"
         "(ffi-write-i64 st 24 1)" "(t-rmsnorm st bk 4 130 nil 4 nil)" "\"rope D == 1\"" "\"gemv N >= 2^31, K == 0\""
-        "\"q8_0 N >= 2^31, K == 0\""))
+        "\"q8_0 N >= 2^31, K == 0\"" "(def- vk-fn-rows" "(def-vk vk-add \"rt_vulkan_add_f32\"" "(c-dlsym lib name)"))
     (expect-all! "m13_vulkan_interp.aln" interp
       (list "(def dispatch " "\"storage buffer race between invocations\"" "\"workgroup memory race (missing barrier)\""
         "\"barrier reached by only part of the workgroup\"" "\"read of uninitialised workgroup memory\"" "(f32-fma x "
@@ -146,11 +146,12 @@
   (list "tests/ml/fixtures/m13_vulkan_driver.c" "ext/ml/rt_vulkan_ops.c" (spv-leaf-obj dir) (vkops-leaf-obj dir)
         (sh/path-join dir "m13_vulkan_driver_host.o")))
 
-;; Links the driver with `cc` plus extra flags and returns the executable path.
+;; Links the driver with `cc` plus extra flags and returns the executable path. The driver resolves rt_vulkan_*
+;; by name in its own executable, because extern-c reserves the rt_ namespace, so every driver link exports them.
 (def- build-driver! ((dir str) (cc str) (tag str) (gen-flags (list str)) (extra (list str)) (timer str)) -> str (!exec)
   (let ((exe (sh/path-join dir (cat "m13-vulkan-" tag))))
     (checked! timer "180" (append (list cc) (strict-flags gen-flags) extra (driver-srcs dir)
-                                  (list "-o" exe "-ldl" "-lm" "-pthread")))
+                                  (list "-rdynamic" "-o" exe "-ldl" "-lm" "-pthread")))
     exe))
 
 ;; Checks the pass markers of one driver run.
@@ -201,6 +202,24 @@
       (expect-contains! (cat tag " driver") out "VULKAN_SKIP_NO_DEVICE")
       (print (cat "[SKIP] " tag ": live Vulkan GPU: no Vulkan 1.1 loader/ICD/compute queue (clean RT_VULKAN_ERR_UNAVAILABLE)"))))
   t)
+
+;; Compiles the driver's rt_vulkan_* signature table against rt_vulkan_ops.h with every compiler at hand, plus a
+;; drifted row for each way the two could stop agreeing.
+(def- verify-vk-abi! ((gcc-bin any) (clang-bin any) (timer str)) -> bool (!io !fs-ro !exec)
+  (let ((ccs (append (if (null gcc-bin) nil (list (str gcc-bin))) (if (null clang-bin) nil (list (str clang-bin))))))
+    (if (null ccs)
+      (print "[SKIP] Vulkan ABI table against rt_vulkan_ops.h: gcc and clang not found")
+      (print (s/trim (checked! timer "300"
+                       (append (list (tool "alien-run") "--lib-dir" "lib" "tests/ml/fixtures/ml_abi_check.aln" "vulkan") ccs))))))
+  t)
+
+;; Names in names that defined doesn't hold. Asking the linker with -Wl,-u wouldn't catch a missing one, since
+;; neither GNU ld nor lld errors on an unresolved -u, so the check reads the linked file's symbols instead.
+(def- missing-symbols ((names (list str)) (defined (list str))) -> (list str)
+  (cond
+    ((null names) nil)
+    ((member (car names) defined) (missing-symbols (cdr names) defined))
+    (t (cons (car names) (missing-symbols (cdr names) defined)))))
 
 ;; Runs the gcc and clang strict builds plus the UBSan trap-mode builds of the C boundary linked with the
 ;; Pure-Alien driver, then Valgrind Memcheck and ASan+UBSan.
@@ -260,7 +279,9 @@
       (print "[PASS] clang --target=aarch64-linux-gnu -Werror: backend + C boundary (LP64 Vulkan ABI layout pins) + alien --target aarch64-linux driver")))
   t)
 
-;; Builds the full driver with the Android NDK aarch64-linux-android26-clang when $ANDROID_NDK_HOME is set.
+;; Builds the full driver with the Android NDK aarch64-linux-android26-clang when $ANDROID_NDK_HOME is set. It
+;; never runs that driver, and the driver resolves rt_vulkan_* by name, so the check reads every symbol in the
+;; table back out of the linked file; a function that only went missing under __ANDROID__ would otherwise pass.
 (def- verify-android-ndk! ((dir str) (gen-flags (list str)) (timer str)) -> bool (!io !fs-ro !exec)
   (let ((ndk (sh/getenv "ANDROID_NDK_HOME")))
     (if (null ndk)
@@ -280,7 +301,9 @@
                            (t "alien")))
                  (vf (cond ((sh/file-p "build/alien-ir-verify") "build/alien-ir-verify")
                            ((not (null (sh/which "alien-ir-verify"))) (str (sh/which "alien-ir-verify")))
-                           (t "alien-ir-verify"))))
+                           (t "alien-ir-verify")))
+                 (syms (s/split-ws (checked! timer "120" (list ar "--lib-dir" "lib" "tests/ml/fixtures/ml_abi_check.aln"
+                                                               "vulkan-symbols")))))
             (checked! timer "120"
               (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                     "--src" "ext/ml/kernels/vulkan_spirv_leaves.aln" "--quoted-def" "xa-vulkan-spirv-leaves-src"
@@ -291,12 +314,19 @@
                     "--src" "ext/ml/kernels/rt_vulkan_ops_leaves.aln" "--quoted-def" "auto" "--visibility" "hidden"
                     "--target" "aarch64-none" "--format" "elf64"
                     "--out" a64-vko "--alien" al "--verifier" vf))
-            (checked! timer "300"
-              (append (list cc) (strict-flags gen-flags)
-                      (list "tests/ml/fixtures/m13_vulkan_driver.c" "ext/ml/rt_vulkan_ops.c" a64-o a64-vko
-                            (alien-driver-obj! dir "aarch64-linux-android" "aarch64-linux-android" timer)
-                            "-o" (sh/path-join dir "m13-vulkan-android") "-ldl" "-lm")))
-            (print "[PASS] Android NDK aarch64-linux-android26-clang -Werror: dlopen(libvulkan.so) backend + driver"))))))
+            (let ((exe (sh/path-join dir "m13-vulkan-android")))
+              (checked! timer "300"
+                (append (list cc) (strict-flags gen-flags)
+                        (list "tests/ml/fixtures/m13_vulkan_driver.c" "ext/ml/rt_vulkan_ops.c" a64-o a64-vko
+                              (alien-driver-obj! dir "aarch64-linux-android" "aarch64-linux-android" timer)
+                              "-rdynamic" "-o" exe "-ldl" "-lm")))
+              (let* ((defined (s/split-ws (checked! timer "120" (list (sh/path-join (sh/dirname cc) "llvm-nm")
+                                                                       "-D" "-U" "-j" exe))))
+                     (missing (missing-symbols syms defined)))
+                (if (null missing)
+                  (print (cat "[PASS] Android NDK aarch64-linux-android26-clang -Werror: dlopen(libvulkan.so) backend + driver, "
+                              "with all " (str (len syms)) " rt_vulkan_* symbols defined in the linked driver"))
+                  (error (cat "Android driver doesn't define " (string-join missing " ")))))))))))
   t)
 
 ;; Validates each dumped `<name>.spv` module with spirv-val for the Vulkan 1.1 target environment.
@@ -318,7 +348,7 @@
              (spv-dir (sh/path-join dir "spv")))
          (sh/mkdir-p spv-dir)
          (checked! timer "180" (append (list (str cc)) (strict-flags gen-flags) (driver-srcs dir)
-                                       (list "-o" exe "-ldl" "-lm" "-pthread")))
+                                       (list "-rdynamic" "-o" exe "-ldl" "-lm" "-pthread")))
          (expect-contains! "SPIR-V dump" (checked! timer "600" (list exe "--dump-spv" spv-dir)) "SPV_DUMPED 15")
          (spirv-val-all! (str val) spv-dir
            (list "alien_vk_add_f32" "alien_vk_swiglu_f32" "alien_vk_rmsnorm_f32" "alien_vk_softmax_f32"
@@ -554,6 +584,7 @@
                   (dir (if (car cr) (cdr cr) (error (cat "m13_vulkan_ml_test: canonicalize temp dir failed: " (cdr cr)))))
                   (gen-flags (gen-spirv-flags! dir (str timer)))
                   (_drv (alien-driver-obj! dir (host-target (str timer)) "host" (str timer))))
+             (verify-vk-abi! gcc clang (str timer))
              (run-native-builds! dir gcc clang gen-flags (str timer))
              (verify-no-spirv-unavailable! dir (if (null gcc) clang gcc) (str timer))
              (verify-leaf-builder-rejects-reloc! dir (if (null gcc) clang gcc) (str timer))

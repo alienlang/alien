@@ -1190,8 +1190,13 @@
       (r16-unit-vg! vg bin mc mb (cdr names)))))
 
 ;; R16-2 / R16-3: builds tests/ml/fixtures/m12_planrun_r16_unit.c with cc-argv and runs every scenario on mock CUDA.
+;; The unit's callbacks are Alien and the adapter declares them with the runtime's types, so the ABI check runs
+;; first: a drifted export-c signature would otherwise link and run.
 (def- r16-unit! ((dir str) (cc-argv (list str)) (mc str) (mb str) (tag str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
+         (abi (sh/exec-cmd (list ar "--lib-dir" "lib" "tests/ml/fixtures/ml_abi_check.aln" "callbacks"
+                                 "tests/ml/fixtures/m12_planrun_r16_unit.aln" "tests/ml/fixtures/m12_planrun_r16_unit.c") ""))
+         (_abi (check (cat "R16 callback signatures: " (at abi 1) (at abi 2)) (fx= 0 (at abi 0))))
          (pdir (sh/realpath dir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
@@ -1221,6 +1226,7 @@
                     (progn (r16-unit-vg! vg bin mc mb scns)
                            (print "[M12] R16 PLAN_RUN graph unit Valgrind Memcheck (6/6 scenarios, 0 errors/leaks) PASS") t)))
                 t)))
+    (print (s/trim (at abi 1)))
     (print (cat "[M12] R16 PLAN_RUN graph unit (" tag "): live plan graphs keep cuBLASLt buffers; failed replay / first "
                 "launch / post-launch copy poison with 0 eager reruns; full slot table refused before launch PASS"))
     t))
