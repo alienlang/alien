@@ -1,0 +1,139 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/host/c_core_reopen_test.aln -- Runner of c_core_reopen_suite.aln: one process opens and shuts the
+;;; database down 200 times, uses two shells at once, goes on after a trap of the engine, returns on threads that used the
+;;; library before, and loads and unloads it. Runs with all four profiles, sealed, and sealed under ASan and LSan.
+
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
+
+;; Locate the Alien checkout root containing ext/db_mobile/core/adm_types.h.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_types.h")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; The Alien objects of the test: name, flags and source.
+(def- alien-objs () -> (list (vec any))
+  (let ((lib (list "--strict-types" "--strict-c-abi" "-O1" "--lib")) (leaf (list "--alien-s" "--hidden" "-O2")))
+    (list (vec "local" lib "lib/db_mobile/profile_local_native.aln")
+          (vec "core" lib "lib/db_mobile/profile_core_native.aln")
+          (vec "search" lib "lib/db_mobile/profile_search_native.aln")
+          (vec "full" lib "lib/db_mobile/profile_full_native.aln")
+          (vec "seal" (append lib (list "--lib-prefix" "adm_seal_")) "lib/db_mobile/profile_seal_native.aln")
+          (vec "codec" (append leaf (list "--allow-static-mut" "--allow-crc32")) "ext/db_mobile/core/adm_codec_s.als")
+          (vec "core_leaf" leaf "lib/db_mobile/adm_core_leaf_s.aln")
+          (vec "store_leaf" leaf "lib/db_mobile/adm_store_leaf_s.aln")
+          (vec "posix_leaf" leaf "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
+          (vec "core_s" leaf "ext/db_mobile/core/adm_core_s.aln")
+          (vec "suite" (list "--strict-types" "-O2") "tests/db_mobile/host/c_core_reopen_suite.aln"))))
+
+;; The commands of jobs, each (name environment argv), run five at a time; true iff all succeed. Prints the output of the
+;; failed ones, and of the others if show is set.
+(def- run-all ((what str) (show bool) (jobs (list (vec any)))) -> bool (!io !fs-ro !exec !actors !try)
+  (every-ok what show jobs (sh/run-parallel 5 (specs-of jobs))))
+
+;; The process specifications of jobs, with a limit of 200 seconds each.
+(def- specs-of ((jobs (list (vec any)))) -> (list any)
+  (if (null jobs)
+    nil
+    (let ((j (car jobs))) (cons (vec (at j 0) (at j 2) (at j 1) nil 200) (specs-of (cdr jobs))))))
+
+;; Reports the results rs of jobs; true iff every exit status is 0.
+(def- every-ok ((what str) (show bool) (jobs (list (vec any))) (rs (list any))) -> bool !io
+  (if (or (null jobs) (null rs))
+    (and (null jobs) (null rs))
+    (let* ((r (car rs)) (ok (fx= (at r 1) 0)) (out (s/rstrip-nl (cat (at r 2) (at r 3)))))
+      (cond ((not ok) (print-err (cat "[FAIL] c_core_reopen_test " what " " (at (car jobs) 0) ": " out)))
+            (show (print out))
+            (t nil))
+      (let ((rest (every-ok what show (cdr jobs) (cdr rs)))) (and ok rest)))))
+
+;; One compile job for each Alien object.
+(def- compile-jobs ((root str) (wd str) (os (list (vec any)))) -> (list (vec any))
+  (if (null os)
+    nil
+    (let ((o (car os)))
+      (cons (vec (at o 0) nil
+                 (append (list (sh/path-join root "build/alien") "--target" "x86-64-linux")
+                         (append (at o 1)
+                                 (append (if (equal (car (at o 1)) "--alien-s") nil (list "--lib-dir" (sh/path-join root "lib") "--lib-dir" (sh/path-join root "tests/db_mobile/c_core"))) (list "--file" (sh/path-join root (at o 2))
+                                       "--out-obj" (sh/path-join wd (cat (at o 0) ".o")))))))
+            (compile-jobs root wd (cdr os))))))
+
+;; The variants: name, engine object, profile level, sealed, under ASan.
+(def- variants () -> (list (vec any))
+  (list (vec "local" "local" "0" nil nil) (vec "core" "core" "1" nil nil) (vec "search" "search" "2" nil nil)
+        (vec "full" "full" "3" nil nil) (vec "seal" "full" "3" t nil) (vec "seal_asan" "full" "3" t t)))
+
+;; Paths of names in dir, each with a suffix.
+(def- paths ((dir str) (names (list str)) (suffix str)) -> (list str)
+  (if (null names) nil (cons (sh/path-join dir (cat (car names) suffix)) (paths dir (cdr names) suffix))))
+
+;; The command that links variant v from source: the program, or with so the library which the program loads. san is a
+;; compiler with ASan and its flags.
+(def- link-argv ((root str) (wd str) (cc str) (san (pair str (list str))) (v (vec any)) (so bool)) -> (list str)
+  (let* ((core (sh/path-join root "ext/db_mobile/core")) (test (sh/path-join root "tests/db_mobile/c_core"))
+         (objs (paths wd (cons (at v 1) (append (if (at v 3) (list "seal") nil)
+                                                (list "codec" "core_leaf" "store_leaf" "posix_leaf" "core_s"))) ".o")))
+    (append (cons (if (at v 4) (car san) cc)
+                  (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core)))
+            (append (if (at v 3) (list "-DADM_HAS_SEAL") nil)
+            (append (if (at v 4) (cdr san) nil)
+            (append (if so (list "-fPIC" "-shared") nil)
+            (append (paths core (list "adm_store_posix" "adm_core") ".c")
+            (append (if so nil (append (paths test (list "adm_test_posix_shim" "c_core_integration_shim") ".c")
+                                       (paths wd (list "suite") ".o")))
+            (append objs (list "-pthread" "-lm" "-ldl" "-o" (sh/path-join wd (cat (at v 0) (if so ".so" "")))))))))))))
+
+;; The link jobs of vs. A program under ASan loads no library.
+(def- link-jobs ((root str) (wd str) (cc str) (san (pair str (list str))) (vs (list (vec any)))) -> (list (vec any))
+  (if (null vs)
+    nil
+    (let* ((v (car vs)) (rest (link-jobs root wd cc san (cdr vs))))
+      (cons (vec (at v 0) nil (link-argv root wd cc san v nil))
+            (if (at v 4) rest (cons (vec (cat (at v 0) ".so") nil (link-argv root wd cc san v t)) rest))))))
+
+;; The run jobs of vs. ASan reserves the address space and pads the heap, so it leaves out the memory limits and the trap.
+(def- run-jobs ((wd str) (vs (list (vec any)))) -> (list (vec any))
+  (if (null vs)
+    nil
+    (let* ((v (car vs)) (exe (sh/path-join wd (at v 0))) (san (at v 4)))
+      (cons (vec (at v 0) (cons (cons "TMPDIR" wd)
+                                (if san (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")) nil))
+                 (list exe (at v 2) (if (at v 3) "seal" "plain") (if san "san" "mem") (if san "-" (cat exe ".so"))))
+            (run-jobs wd (cdr vs))))))
+
+;; vs without the variants under ASan.
+(def- without-asan ((vs (list (vec any)))) -> (list (vec any))
+  (cond ((null vs) nil) ((at (car vs) 4) (without-asan (cdr vs))) (t (cons (car vs) (without-asan (cdr vs))))))
+
+;; Builds and runs every variant; 0 iff all pass.
+(def- run-variants ((root str) (cc str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((wd (sh/mktemp-dir "dbm-reopen"))
+         (fl (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+         (p (sp/probe-sanitizer-flags fl nil))
+         (san-ok (eq (car p) 'ok))
+         (san (cons (if san-ok (cdr p) cc) fl))
+         (vs (if san-ok (variants) (without-asan (variants))))
+         (_ (if san-ok nil (print "[SKIP] c_core_reopen_test seal_asan: AddressSanitizer not found")))
+         (ok (and (run-all "compile" nil (compile-jobs root wd (alien-objs)))
+                  (run-all "link" nil (link-jobs root wd cc san vs))
+                  (run-all "run" t (run-jobs wd vs)))))
+    (sh/rm-rf wd)
+    (if ok (progn (print "[PASS] c_core_reopen_test") 0) 1)))
+
+;; CLI entrypoint: 0 iff every variant passes. The engine objects of this test are x86-64 Linux ones.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+         (cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc")))
+         (rc (cond ((null root) (progn (print-err "[FAIL] c_core_reopen_test: run from Alien checkout") 1))
+                   ((not (equal host "Linux x86_64")) (progn (print "[SKIP] c_core_reopen_test: x86-64 Linux host needed") 0))
+                   ((null cc) (progn (print "[SKIP] c_core_reopen_test: no C compiler found") 0))
+                   (t (run-variants root cc)))))
+    (print rc)
+    rc))

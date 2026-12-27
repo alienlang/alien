@@ -19,6 +19,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   log-bound deterministic transactional reduction: H100 `7/29 WIN` (`0` ties, `22` Active WIP, `0.7433x` overall;
   `listwise_attn` `7/8` `1.3405x`) and A100-80GB `8/29 WIN` (`0` ties, `21` Active WIP, `0.7770x` overall;
   `listwise_attn` `8/8` `1.3908x`).
+- **AlienDB Mobile opens again after shutdown:** Once a native app had shut its last `AlienDB` down, every later one in
+  that process failed with an I/O error, and with two open at once the shutdown of one could end the other. The
+  runtimes now stay for the next database and end when the library is unloaded.
 - **Windows paths in `alien-lsp` and `alien-test`:** on Windows, the language server finds imports, `rootPath`, `libDir`
   and the workspace API reference on drives and `//server/share` directories, and names those files by the URIs that the
   client uses, whatever the case of a drive or server name. `wsl$` and IPv6 servers work too. It starts without child

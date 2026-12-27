@@ -1618,7 +1618,6 @@
   (lines
     "#define _POSIX_C_SOURCE 200809L"
     (:raw (cs/vec-oom-prelude))
-    "static int64_t mock_prof3(void) { return 3; }"
     "static int g_mock_reopen_calls = 0;"
     "static void wr_u32le(uint8_t *p, uint32_t v) { memcpy(p, &v, 4u); }"
     "static void wr_i64le(uint8_t *p, int64_t v) { memcpy(p, &v, 8u); }"
@@ -1723,7 +1722,7 @@
     "if (fwrite(zbuf, 1u, sizeof(zbuf), fp) != sizeof(zbuf)) { fclose(fp); return 28; } fclose(fp);"
     "AdmStore st;" (:rej 30 "adm_store_init(&st, argv[1], argv[2]) != ADM_OK")
     "AdmShell sh; memset(&sh, 0, sizeof(sh)); pthread_mutex_init(&sh.adm_mu, NULL);"
-    "sh.ops.profile_level = mock_prof3; sh.thread_started = sh.thread_running = true;"
+    "sh.cached_profile_level = 3; sh.thread_started = sh.thread_running = true;"
     "sh.use_r1_direct = sh.direct_caller_mode = true; sh.owner_tid = pthread_self();"
     "sh.r1_vec_reopen_heap = mock_r1_reopen_ok; sh.max_open_slots = 8u;"
     "sh.process_mem_budget = 64u * 1024u * 1024u;"
