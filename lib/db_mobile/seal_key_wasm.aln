@@ -18,7 +18,6 @@
 (module db_mobile.seal_key_wasm
   (export seal-backend-wasm seal-backend-wasm-6b)
 
-  (import result :as res)
   (import db_mobile.seal :as sl)
 
   ;; Wrap 32 key bytes behind a closure so printing a SealKey never exposes key material. Boxed handles always have id 1.
@@ -70,17 +69,10 @@
   (def- wasm-wipe! ((k sl/SealKey)) -> bool
     (fx> (sl/sealkey-id k) 0))
 
-  ;; Run cleanup after body, but not when body raises. Boxed keys have nothing to give back. Under Option 6B, keys derived
-  ;; before the SecretSlot table filled up stay live until the host resets the instance, as it must after a trap. An
-  ;; `unwind-protect` in a --wasm-no-eh module would make uncaught errors return 0 to the host instead of trapping.
-  (def- wasm-finally ((body (fn () (res/Result sl/SealKeyRing sl/SealErr))) (cleanup (fn () bool)))
-    -> (res/Result sl/SealKeyRing sl/SealErr)
-    (let ((r (body))) (cleanup) r))
-
   ;; Construct the Wasm32 Option 6A SealBackend vtable (minimal size; does not erase key bytes).
   (def seal-backend-wasm () -> sl/SealBackend
     (sl/make-sealbackend wasm-from-bytes wasm-hkdf-expand-32 wasm-aead-seal wasm-aead-open
-                         wasm-ct-eq wasm-wipe! wasm-live-p wasm-finally))
+                         wasm-ct-eq wasm-wipe! wasm-live-p sl/new-ring-plain))
 
   ;; Empty closure for Option 6B SecretSlot handles (key bytes live strictly in SecretSlot, never on GC heap).
   (def- no-box-6b () -> str "")
@@ -121,6 +113,8 @@
       (if (fx> id 0) (secret-slot-wipe! id) nil)))
 
   ;; Construct the Wasm32 Option 6B SealBackend vtable (explicit in-Worker zeroization via SecretSlot).
+  ;; Keys derived before the SecretSlot table filled up stay live until the host resets the instance, as it must after a
+  ;; trap: new-ring-guarded in a --wasm-no-eh module would make uncaught errors return 0 to the host instead of trapping.
   (def seal-backend-wasm-6b () -> sl/SealBackend
     (sl/make-sealbackend wasm6b-from-bytes wasm6b-hkdf-expand-32 wasm6b-aead-seal wasm6b-aead-open
-                         wasm6b-ct-eq wasm6b-wipe! wasm6b-live-p wasm-finally)))
+                         wasm6b-ct-eq wasm6b-wipe! wasm6b-live-p sl/new-ring-plain)))
