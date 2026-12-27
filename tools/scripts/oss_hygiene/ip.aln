@@ -1,0 +1,398 @@
+;;; tools/scripts/oss_hygiene/ip.aln -- Proprietary token, local path, and corporate host checks.
+;;;
+;;; The old check hashed only whole alphanumeric tokens. That shape could never see an address or a
+;;; hostname, because the at-sign and the dots split one such string into several ordinary words, and
+;;; the words are too generic to bar on their own. This module therefore also reads dotted labels as
+;;; one host and compares the last two labels, which is the part that names the owner. A subdomain,
+;;; a trailing dot, a port, a path, and surrounding punctuation all keep the same last two labels.
+;;; A lookalike does not: a hyphen joins a label to its neighbour, and a longer final label or a
+;;; different owner after the barred pair makes a different host.
+;;;
+;;; Parent, legacy, mail, and internal infrastructure domains are barred wherever they appear.
+;;; Public product hosts are barred only as the domain of an address, since web compatibility
+;;; fixtures legitimately need those hosts in ordinary URLs while nobody needs an address at one.
+;;; URL userinfo counts as an address here, because an at-sign opens the host either way.
+;;; Numbered internal machine labels are barred too, with or without a domain after them.
+;;;
+;;; The git adapter at the end is shared by the hygiene checker and the pre-push gate. Both hand
+;;; it raw records, and it judges every destination path plus the whole blob behind that path.
+;;;
+;;; Nothing barred is spelled out here. Each entry is the 32-bit FNV-1a hash of its lowercased
+;;; spelling (seed 2166136261, prime 16777619), and the selftest builds its fixtures from byte
+;;; codes. To add an entry, hash the lowercased last two labels, add the hash below, and add the
+;;; byte codes to the selftest list. A hash collision can only reject an extra string; it can't
+;;; hide a listed one.
+
+(module oss_hygiene.ip
+  (export ohi-has-blocked-host-p ohi-has-blocked-ip-p ohi-ip-selftest
+          ohi-raw-host-errs ohi-history-host-hits)
+  (import str :as s)
+  (import sh :as sh)
+
+  ;; Return the lowercased ASCII byte code for c.
+  (def- lower-byte ((c i64)) -> i64
+    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+
+  ;; True when byte c is an ASCII letter.
+  (def- alpha-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; True when byte c is an ASCII digit.
+  (def- digit-p ((c i64)) -> bool
+    (and (fx>= c 48) (fx<= c 57)))
+
+  ;; True when byte c is ASCII alphanumeric.
+  (def- alnum-p ((c i64)) -> bool
+    (or (alpha-p c) (digit-p c)))
+
+  ;; Fold one lowercased byte into a 32-bit FNV-1a hash.
+  (def- fnv-step ((h i64) (c i64)) -> i64
+    (fxand (fx* (fxxor h (lower-byte c)) 16777619) 4294967295))
+
+  ;; Fold s[i..hi) into h. Labels are read in place, so scanning rarely allocates.
+  (def- fnv-range ((s str) (i i64) (hi i64) (h i64)) -> i64
+    (if (fx>= i hi) h (fnv-range s (fx+ i 1) hi (fnv-step h (byte s i)))))
+
+  ;; True when s[i..i+len(pat)) equals lowercase pat, ignoring ASCII case in s.
+  (def- match-ci-at ((s str) (i i64) (pat str) (j i64)) -> bool
+    (or (fx>= j (len pat))
+        (and (fx= (lower-byte (byte s (fx+ i j))) (byte pat j))
+             (match-ci-at s i pat (fx+ j 1)))))
+
+  ;; Search s from i for lowercase pat, ignoring ASCII case.
+  (def- contains-ci-from ((s str) (i i64) (pat str)) -> bool
+    (and (fx<= (fx+ i (len pat)) (len s))
+         (or (match-ci-at s i pat 0) (contains-ci-from s (fx+ i 1) pat))))
+
+  ;; True when s contains lowercase pat, ignoring ASCII case.
+  (def- contains-ci-p ((s str) (pat str)) -> bool
+    (contains-ci-from s 0 pat))
+
+  ;; True when a whole-token hash names a barred proprietary identifier.
+  (def- blocked-token-hash-p ((h i64)) -> bool
+    (or (fx= h 3075738792) (fx= h 3576244316) (fx= h 2528972496) (fx= h 4104707433)
+        (fx= h 2011985325) (fx= h 3567067810) (fx= h 1376097165) (fx= h 1087179567)
+        (fx= h 1184665413)))
+
+  ;; Scan alphanumeric tokens and report whether any whole token is barred.
+  (def- scan-tokens-at ((s str) (i i64) (n i64) (in-tok bool) (h i64)) -> bool
+    (cond
+      ((fx>= i n) (and in-tok (blocked-token-hash-p h)))
+      ((alnum-p (byte s i)) (scan-tokens-at s (fx+ i 1) n t (fnv-step h (byte s i))))
+      ((and in-tok (blocked-token-hash-p h)) t)
+      (t (scan-tokens-at s (fx+ i 1) n nil 2166136261))))
+
+  ;; True when the last two labels of a host name a barred parent or infrastructure domain.
+  (def- blocked-host-domain-p ((h i64)) -> bool
+    (or (fx= h 505756027) (fx= h 2828393398) (fx= h 1325872294) (fx= h 744978819)
+        (fx= h 38376739) (fx= h 4292574064) (fx= h 492191431) (fx= h 3399153233)
+        (fx= h 187336837) (fx= h 1874935803) (fx= h 3011747950)))
+
+  ;; True when the last two labels name a public product domain, barred for addresses only.
+  (def- blocked-mail-domain-p ((h i64)) -> bool
+    (or (fx= h 903904724) (fx= h 8309320) (fx= h 4100653877) (fx= h 127878972)
+        (fx= h 569887247) (fx= h 2259633603) (fx= h 3751551808) (fx= h 2212679153)))
+
+  ;; Judge one finished host by its last two labels and by whether an at-sign opened it.
+  (def- finished-host-p ((h i64) (mail bool)) -> bool
+    (or (blocked-host-domain-p h) (and mail (blocked-mail-domain-p h))))
+
+  ;; Find the end of the alphanumeric and hyphen run that starts at i.
+  (def- label-run-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte s i))) (or (alnum-p c) (fx= c 45))))
+      (label-run-end s (fx+ i 1) n)
+      i))
+
+  ;; Drop hyphens at the end of a label, since a label proper ends in a letter or a digit.
+  (def- label-trim-end ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (fx= (byte s (fx- hi 1)) 45)) (label-trim-end s lo (fx- hi 1)) hi))
+
+  ;; Find the end of the letters that open the label s[i..hi).
+  (def- alpha-run-end ((s str) (i i64) (hi i64)) -> i64
+    (if (and (fx< i hi) (alpha-p (byte s i))) (alpha-run-end s (fx+ i 1) hi) i))
+
+  ;; True for a numbered internal machine label, whether or not a domain follows it.
+  ;; The letters must be the whole opening run, so an ordinary word that starts the same way passes.
+  (def- blocked-host-label-p ((s str) (lo i64) (hi i64)) -> bool
+    (let ((a (alpha-run-end s lo hi)))
+      (and (fx> a lo) (fx< a hi) (digit-p (byte s a))
+           (let ((h (fnv-range s lo a 2166136261)))
+             (or (fx= h 4104707433) (fx= h 1913145314))))))
+
+  ;; Hash two labels with the dot between them, as one lowercased registrable domain.
+  (def- pair-hash ((s str) (alo i64) (ahi i64) (blo i64) (bhi i64)) -> i64
+    (fnv-range s blo bhi (fnv-step (fnv-range s alo ahi 2166136261) 46)))
+
+  ;; Read dotted hosts in one pass, judging each host when the next label or the end closes it.
+  ;; plo stays negative until a label is seen; pend is that label's trimmed end, so exactly one dot
+  ;; between labels joins them, while spaces, doubled dots, and other punctuation separate hosts.
+  (def- scan-hosts-at ((s str) (i i64) (n i64) (plo i64) (phi i64) (pend i64)
+                       (pending i64) (mail bool)) -> bool
+    (cond
+      ((fx>= i n) (finished-host-p pending mail))
+      ((not (alnum-p (byte s i))) (scan-hosts-at s (fx+ i 1) n plo phi pend pending mail))
+      (t (let* ((j (label-run-end s i n))
+                (hi (label-trim-end s i j))
+                (joined (and (fx>= plo 0) (fx= i (fx+ pend 1)) (fx= (byte s pend) 46))))
+           (cond
+             ((blocked-host-label-p s i hi) t)
+             ((and (not joined) (finished-host-p pending mail)) t)
+             (t (scan-hosts-at s j n i hi hi
+                               (if joined (pair-hash s plo phi i hi) 0)
+                               (if joined mail (and (fx> i 0) (fx= (byte s (fx- i 1)) 64))))))))))
+
+  ;; True when s holds a barred address, hostname, domain, or numbered internal machine.
+  ;; This check is absolute, so callers apply it to whole files rather than only to added lines.
+  (def ohi-has-blocked-host-p ((s str)) -> bool
+    (scan-hosts-at s 0 (len s) -1 0 0 0 nil))
+
+  ;; True when a line holds a local home path, a barred identifier, or a barred host.
+  ;; The home path and token rules keep their older added-line reach; only hosts scan whole files.
+  (def ohi-has-blocked-ip-p ((s str)) -> bool
+    (or (contains-ci-p s (cat "/" "h" "o" "m" "e" "/"))
+        (contains-ci-p s (cat "/" "u" "s" "e" "r" "s" "/"))
+        (scan-tokens-at s 0 (len s) nil 2166136261)
+        (ohi-has-blocked-host-p s)))
+
+
+  ;; Split s on sep, refusing empty fields, a missing final separator for NUL records, and
+  ;; doubled or trailing spaces in headers. The final flag says which ending is well formed.
+  (def- split-field-at ((t str) (sep i64) (final bool) (start i64) (i i64) (n i64)
+                        (acc (list str))) -> any
+    (cond
+      ((fx>= i n)
+       (cond (final (if (fx= start n) (reverse acc) nil))
+             ((fx= start n) nil)
+             (t (reverse (cons (sub t start n) acc)))))
+      ((fx= (byte t i) sep)
+       (if (fx= i start)
+         nil
+         (split-field-at t sep final (fx+ i 1) (fx+ i 1) n (cons (sub t start i) acc))))
+      (t (split-field-at t sep final start (fx+ i 1) n acc))))
+
+  ;; True when every byte of t[i..n) is lowercase or uppercase hex.
+  (def- hex-at ((t str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((c (byte t i)))
+          (and (or (digit-p c) (and (fx>= c 97) (fx<= c 102)) (and (fx>= c 65) (fx<= c 70)))
+               (hex-at t (fx+ i 1) n)))))
+
+  ;; True when every byte of t[i..n) is zero, as in Git's absent object id.
+  (def- zero-at ((t str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx= (byte t i) 48) (zero-at t (fx+ i 1) n))))
+
+  ;; True for a SHA-1 or SHA-256 object id that isn't the all-zero absent id.
+  (def- oid-p ((t str)) -> bool
+    (and (or (fx= (len t) 40) (fx= (len t) 64)) (hex-at t 0 (len t))
+         (not (zero-at t 0 (len t)))))
+
+  ;; Modes Git may give a destination, absent included so a deletion has a shape to validate.
+  (def- dst-mode-p ((m str)) -> bool
+    (or (equal m "000000") (equal m "100644") (equal m "100755")
+        (equal m "120000") (equal m "160000")))
+
+  ;; Parse raw -z tokens into destination `(path mode oid)` records, deletions included, or
+  ;; nil when a record, mode, status, or object id isn't what Git documents. Renames and copies
+  ;; carry two paths, and only the destination matters here.
+  (def- raw-entries ((toks (list str)) (acc (list any))) -> any
+    (cond
+      ((null toks) (reverse acc))
+      ((null (cdr toks)) nil)
+      (t (let* ((hdr (car toks))
+                (parts (and (fx> (len hdr) 0) (fx= (byte hdr 0) 58)
+                            (split-field-at (sub hdr 1 (len hdr)) 32 nil 0 0
+                                            (fx- (len hdr) 1) nil)))
+                (st (and parts (fx= (len parts) 5) (at parts 4)))
+                (kind (and st (fx> (len st) 0) (byte st 0)))
+                (cr (or (eq kind 82) (eq kind 67))))
+           (if (or (not st) (and cr (null (cdr (cdr toks))))
+                   (not (or (eq kind 65) (eq kind 77) (eq kind 68) (eq kind 84) cr)))
+             nil
+             (let* ((mode (at parts 1))
+                    (oid (at parts 3))
+                    (path (if cr (car (cdr (cdr toks))) (car (cdr toks))))
+                    (del (eq kind 68)))
+               (if (or (not (dst-mode-p mode)) (fx= (len path) 0)
+                       (not (eq del (equal mode "000000")))
+                       (and (not del) (not (oid-p oid))))
+                 nil
+                 (raw-entries (if cr (cdr (cdr (cdr toks))) (cdr (cdr toks)))
+                              (cons (list path mode oid) acc)))))))))
+
+  ;; Entries with a blob to read. Gitlinks keep their path check and their own gate elsewhere.
+  (def- blob-entries ((entries (list any)) (acc (list any))) -> (list any)
+    (if (null entries)
+      (reverse acc)
+      (blob-entries (cdr entries)
+                    (if (or (equal (at (car entries) 1) "000000")
+                            (equal (at (car entries) 1) "160000"))
+                      acc
+                      (cons (car entries) acc)))))
+
+  ;; A barred path is never echoed into a log, so its error withholds the path itself.
+  (def- path-label ((p str)) -> str
+    (if (ohi-has-blocked-host-p p) "(path withheld)" p))
+
+  ;; Report every barred destination path. A deletion has no destination, so cleanup passes.
+  (def- path-errs ((ctx str) (entries (list any)) (errs (list str))) -> (list str)
+    (if (null entries)
+      errs
+      (path-errs ctx (cdr entries)
+                 (if (and (not (equal (at (car entries) 1) "000000"))
+                          (ohi-has-blocked-host-p (car (car entries))))
+                   (cons (cat ctx ": barred corporate host in destination path (path withheld)")
+                         errs)
+                   errs))))
+
+  ;; Object ids for one cat-file batch, one per line.
+  (def- batch-stdin ((entries (list any)) (acc (list str))) -> str
+    (if (null entries)
+      (cat (string-join (reverse acc) "\n") "\n")
+      (batch-stdin (cdr entries) (cons (at (car entries) 2) acc))))
+
+  ;; Parse a nonnegative decimal, or -1 when t holds anything else.
+  (def- nonneg-at ((t str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i n) acc)
+      ((digit-p (byte t i)) (nonneg-at t (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte t i) 48))))
+      (t -1)))
+
+  ;; Walk cat-file batch output in request order, verifying each object id, type, and length
+  ;; before judging the blob. Any drift, truncation, or trailing byte fails the whole scan.
+  (def- scan-batch ((ctx str) (entries (list any)) (out str) (pos i64) (n i64)
+                    (errs (list str))) -> (vec any)
+    (if (null entries)
+      (vec (fx= pos n) errs)
+      (let* ((nl (bytes-find-byte-in out pos n 10))
+             (parts (and (fx>= nl 0)
+                         (split-field-at (sub out pos nl) 32 nil 0 0 (fx- nl pos) nil))))
+        (if (or (not parts) (not (fx= (len parts) 3))
+                (not (equal (car parts) (at (car entries) 2)))
+                (not (equal (at parts 1) "blob")))
+          (vec nil nil)
+          (let* ((sz (nonneg-at (at parts 2) 0 (len (at parts 2)) 0))
+                 (d0 (fx+ nl 1))
+                 (d1 (fx+ d0 sz)))
+            (if (or (fx< sz 0) (fx>= d1 n) (not (fx= (byte out d1) 10)))
+              (vec nil nil)
+              (scan-batch ctx (cdr entries) out (fx+ d1 1) n
+                          (if (ohi-has-blocked-host-p (sub out d0 d1))
+                            (cons (cat ctx ": barred corporate address or hostname in "
+                                       (path-label (car (car entries))))
+                                  errs)
+                            errs))))))))
+
+  ;; Judge one raw -z record set, returning `#(ok errs)`. Reading the blobs in one batch keeps
+  ;; a large commit to one Git process, and the index needs no special case because its raw
+  ;; records already name the staged object ids.
+  (def- raw-host-check ((ctx str) (raw str)) -> (vec any) !exec
+    (if (fx= (len raw) 0)
+      (vec t nil)
+      (let* ((toks (split-field-at raw 0 t 0 0 (len raw) nil))
+             (entries (and toks (raw-entries toks nil))))
+        (if (not entries)
+          (vec nil nil)
+          (let ((blobs (blob-entries entries nil)) (errs (path-errs ctx entries nil)))
+            (if (null blobs)
+              (vec t errs)
+              (let ((r (sh/exec-cmd (list "git" "cat-file" "--batch")
+                                    (batch-stdin blobs nil))))
+                (if (fx= (at r 0) 0)
+                  (scan-batch ctx blobs (at r 1) 0 (len (at r 1)) errs)
+                  (vec nil nil)))))))))
+
+  ;; Add the host errors in raw to errs, naming the scan itself when Git's records or blobs
+  ;; can't be read. Callers get a verdict either way, so nothing here can pass by failing open.
+  (def ohi-raw-host-errs ((ctx str) (raw str) (errs (list str))) -> (list str) !exec
+    (let ((r (raw-host-check ctx raw)))
+      (if (at r 0)
+        (append (at r 1) errs)
+        (cons (cat ctx ": cannot scan destination blobs for barred hosts (fail-closed)") errs))))
+
+  ;; Judge each commit against its first parent, so a string that a later commit deletes is
+  ;; still caught where it entered. A root commit has no parent and brings its whole tree.
+  (def- history-at ((shas (list str)) (hits i64)) -> i64 !exec
+    (if (null shas)
+      hits
+      (let* ((sha (car shas))
+             (r (sh/exec-cmd (list "git" "-c" "core.quotepath=false" "diff-tree"
+                                   "--ignore-submodules=none" "-m" "--first-parent"
+                                   "--no-commit-id" "--no-renames" "--raw" "--no-abbrev"
+                                   "-r" "-z" "--root" sha)
+                             "")))
+        (if (not (fx= (at r 0) 0))
+          -1
+          (let ((c (raw-host-check (cat "commit " sha) (at r 1))))
+            (if (at c 0) (history-at (cdr shas) (fx+ hits (len (at c 1)))) -1))))))
+
+  ;; Count barred destination paths and blobs across every commit in base..head, or -1 when
+  ;; Git can't list or read one of them.
+  (def ohi-history-host-hits ((base str) (head str)) -> i64 !exec
+    (let ((r (sh/exec-cmd (list "git" "rev-list" "--topo-order" "--reverse"
+                                (cat base ".." head))
+                          "")))
+      (if (fx= (at r 0) 0) (history-at (s/split-lines (at r 1)) 0) -1)))
+
+  ;; Count strings whose host verdict differs from want.
+  (def- st-check ((xs (list str)) (want bool) (fails i64)) -> i64
+    (if (null xs)
+      fails
+      (st-check (cdr xs) want
+                (if (eq (ohi-has-blocked-host-p (car xs)) want) fails (fx+ fails 1)))))
+
+  ;; Every domain barred in any position must fail bare, in an address, under subdomains,
+  ;; in a URL with a port, and with a trailing dot.
+  (def- st-anywhere ((hexes (list str)) (fails i64)) -> i64
+    (if (null hexes)
+      fails
+      (let ((d (s/hex-to-bytes (car hexes))))
+        (st-anywhere (cdr hexes)
+                     (st-check (list d (cat "a@" d) (cat "h1.abc0." d) (cat d ".")
+                                     (cat "https://h1." d ":443/x?y=1") (cat "<a@" d ">"))
+                               t fails)))))
+
+  ;; A public product host must pass in a URL and fail as the domain of an address.
+  (def- st-mail-only ((hexes (list str)) (fails i64)) -> i64
+    (if (null hexes)
+      fails
+      (let ((d (s/hex-to-bytes (car hexes))))
+        (st-mail-only (cdr hexes)
+                      (st-check (list (cat "a@" d) (cat "a@mail." d)) t
+                                (st-check (list d (cat "https://" d "/x")) nil fails))))))
+
+  ;; Fixtures stay in byte codes, so this file passes the very check it implements.
+  (def ohi-ip-selftest () -> i64
+    (let* ((d (s/hex-to-bytes "6d6574612e636f6d"))
+           (bare1 (s/hex-to-bytes "646576766d"))
+           (bare2 (s/hex-to-bytes "646576677075"))
+           (bad (list (cat "A <o.c+1@" d ">") (cat "(" d ")") (cat "\"" d "\"")
+                      (cat d "..example.com") (cat "x_" d) (cat d "_x") (cat "-" d)
+                      (cat d "-") (cat d "/x") (s/hex-to-bytes "4d6574612e434f4d")
+                      (s/hex-to-bytes "444556564d31323334")
+                      (cat "h." (s/hex-to-bytes "6465766770753432") ".example.com")))
+           (good (list "a@example.com" "a@example.net" "a@example.org"
+                       "1+t@users.noreply.github.com" "noreply@github.com"
+                       "https://example.com/a.b-c.d" "1.2.3" "fb.example"
+                       (cat "evil-" d) (cat "x" d) (cat d "m") (cat d "0")
+                       (cat d "puted") (cat d ".example.com")
+                       (cat "a@sub." d ".example.com")
+                       (cat (sub d 0 4) ".." (sub d 5 (len d)))
+                       (cat (sub d 0 4) " ." (sub d 5 (len d))) (cat (sub d 0 4) "-." (sub d 5 (len d)))
+                       (cat (sub d 0 4) ".json") (cat (sub d 0 4) ".aln")
+                       bare1 bare2 (cat bare1 "-1234") (cat bare1 "s1234"))))
+      (fx+ (st-anywhere '("6d6574612e636f6d" "66616365626f6f6b2e636f6d" "66622e636f6d"
+                          "696e7465726e616c66622e636f6d" "74686566616365626f6f6b2e636f6d"
+                          "6662696e6672612e6e6574" "66627362782e636f6d"
+                          "7466626e772e6e6574" "666263646e2e6e6574" "666263646e2e636f6d"
+                          "77686174736170702e6e6574") 0)
+           (fx+ (st-mail-only '("696e7374616772616d2e636f6d" "77686174736170702e636f6d"
+                                "6f63756c75732e636f6d" "776f726b706c6163652e636f6d"
+                                "6d657373656e6765722e636f6d" "746872656164732e6e6574"
+                                "66616365626f6f6b2e6e6574"
+                                "66616365626f6f6b6d61696c2e636f6d") 0)
+                (fx+ (st-check bad t (st-check good nil 0))
+                     (if (and (ohi-has-blocked-ip-p (cat "/" "home/x"))
+                              (ohi-has-blocked-ip-p (s/hex-to-bytes "6662636f6465"))
+                              (not (ohi-has-blocked-ip-p "a@example.com")))
+                       0
+                       1)))))))

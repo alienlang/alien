@@ -74,7 +74,7 @@
        "mkdir -p bench/perf_guard bench/verify tools/scripts/perf_guard tests/browser; cp '" root "/bench/perf_guard/budgets.json' bench/perf_guard/; cp '" root "/tools/scripts/perf_guard/catalog.aln' tools/scripts/perf_guard/; "
        "echo '(def xa-cli-main () -> i64 0)' > tools/scripts/sync-doc-links.aln; echo '; stub' > bench/verify/stub.txt; "
        "for s in tools/os_lean_extract.aln tools/os_unified_extract.aln tools/os_whole_audit.aln tests/browser/check_browser_extraction.aln; do echo '; stub' > \"$s\"; done; "
-       "bad a/x.aln 1; bad a/y.aln 2; mk full 50; mk big 60; mk ext/ml 1; ci old; g tag old; cp -R '" root "/tools/scripts/pre_push' tools/scripts/; "
+       "bad a/x.aln 1; bad a/y.aln 2; mk full 50; mk big 60; mk ext/ml 1; ci old; g tag old; cp -R '" root "/tools/scripts/pre_push' tools/scripts/; cp -R '" root "/tools/scripts/oss_hygiene' tools/scripts/; "
        "for f in check_pre_push perf_guard_tradeoff perf_guard_verdict; do cp '" root "/tools/scripts/'$f.aln tools/scripts/; done; "
        "mkdir -p bench/verify/os bench/alien_os tests docs/designs/os; echo pinned > a/pinned.txt; echo '(def d2-pinned () -> i64 1)' > lib/d2_pinned.aln; echo '(def d2-ram () -> i64 1)' > $W; echo keystore > $K; "
        "printf '(def- D2-MANIFEST-PINNED-SHA256 () -> str \"%064d\")\\n(def- build-d2-manifest-json () -> str\\n  (let* ((trans-mods (closure-bfs (list \"lib/d2_pinned.aln\") (map)))\\n' 0 > $R; "

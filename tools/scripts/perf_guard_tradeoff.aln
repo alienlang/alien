@@ -1218,7 +1218,7 @@
             (list "src/" ".githooks/" ".github/" "tools/ci/" "tools/repo-template/"
                   "tools/crypto/" "tools/alienkey" "tools/scripts/release/"
                   "tools/scripts/perf_guard_" "tools/scripts/perf_guard/"
-                  "tools/scripts/check_perf_guard" "tools/scripts/pre_push/"
+                  "tools/scripts/check_perf_guard" "tools/scripts/pre_push/" "tools/scripts/oss_hygiene/"
                   "tools/scripts/sync_doc_" "tools/scripts/ml_guard/"
                   "tools/scripts/history/bench_history"
                   "lib/perf_guard_" "lib/devtools/perf_guard_" "lib/devtools/mod_path"

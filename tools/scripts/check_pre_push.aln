@@ -11,13 +11,12 @@
 ;;;      tests/ buckets), zero gitlinks (160000), zero symlinks under code trees, zero non-alien-run 100644/100755
 ;;;      shebang scripts, zero newly tracked /node_modules/ or /build/ paths in frozen trees, and zero binary
 ;;;      diffs (`-\t-`) on .aln, .md, .lean, or frozen non-.aln paths
-;;;   3. Zero OSS leak patterns (generic internal/corp domains, standalone local /home/<user>/, case-sensitive
-;;;      /Users/<user>/, /data/repos/<repo>/, & /data/users/<user>/ paths, commit Author/Committer emails %ae/%ce
-;;;      defaulting fail-closed to @users.noreply.github.com & noreply@github.com, plus optional
-;;;      ALIEN_EXTRA_IP_TOKENS / ALIEN_BLOCKED_EMAIL_DOMAINS / ALIEN_ALLOWED_AUTHOR_EMAILS overrides) across
-;;;      EVERY added line of BOTH the net diff AND every introduced commit (`--text`, immune to .gitattributes
-;;;      binary overrides & Git C-quoted filenames), plus strict fail-closed checks on staged & committed
-;;;      Author/Committer emails (never echoing raw email values into logs).
+;;;   3. Zero OSS leaks: generic internal/corp domains and standalone local home and data paths
+;;;      on EVERY added line of the net diff and every
+;;;      introduced commit (`--text`, immune to .gitattributes), plus the hashed corporate addresses and
+;;;      hostnames in oss_hygiene/ip.aln across every staged and per-commit destination path and whole
+;;;      blob, so renames, mode-only changes, and add-then-delete history can't carry one. Author and
+;;;      Committer emails default to GitHub noreply, with the ALIEN_* overrides the email guard reads.
 ;;;   4. Zero prose em/en dashes (U+2014/U+2013) in changed *.md/*.aln and zero Markdown/HTML tables in changed *.md,
 ;;;      with exact-line 2-column `README-ICON-TABLE` layout validation (rejecting lookalike/unclosed/duplicate
 ;;;      markers, <th>/<thead>/colspan/rowspan, >2 <td> cells per row, and out-of-block <table>) in BOTH modes
@@ -53,6 +52,7 @@
 (import perf_guard_verdict :as pgv)
 (import devtools.ci_coverage :as cicov)
 (import pre_push.coauthor :as coa)
+(import oss_hygiene.ip :as ohi)
 ;; Lowercases ASCII uppercase bytes 'A'..'Z' in s in O(N) using !strbuf.
 (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str (if (fx>= i n) (strbuf-to-str sb) (let ((b (at s i))) (ascii-lower-loop s (fx+ i 1) n
         (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
@@ -1636,7 +1636,7 @@
                    (e0 (check-blobs-nul-loop (cat "outgoing commit " sha) bpairs bmap
                          (check-commit-symlinks sha syms (check-commit-gitlinks sha gls (check-commit-blobs sha live errs)))))
                    (e1 (check-commit-binary-z sha (split-nul (at r4 1)) e0))
-                   (e1b (scan-unified-diff (s/split-lines (at r3 1)) (cat "commit:" sha) nil nil nil nil t pats e1))
+                   (e1b (ohi/ohi-raw-host-errs (cat "commit " sha) (at r1 1) (scan-unified-diff (s/split-lines (at r3 1)) (cat "commit:" sha) nil nil nil nil t pats e1)))
                    (eff-tier (at rc 6)) (eff-trig (at rc 7)) (no-oai (at rc 8)) (c-trig (at rc 9))
                    (req-tier (cond (no-oai 3) (force-3 3) ((has splits sha) 3) (t eff-tier)))
                    (req-trig (cond ((and no-oai (fx> (len c-trig) 0)) c-trig)
@@ -2078,7 +2078,7 @@
                            (cons "direct README.md edit/deletion blocked (route via alien docs or set ALIEN_ALLOW_README=1 for update-bench-docs)" e00)
                            e00)) (e1 (check-blob-paths-loop "" check-paths modes blobs layout e0))
                      (e2 (run-freeze-gate (split-nul (at r-st 1)) (split-nul (at r-rw 1)) blobs e1))
-                     (e3 (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2))
+                     (e3 (ohi/ohi-raw-host-errs "staged" (at r-rw 1) (scan-unified-diff (s/split-lines (at r-df 1)) "" nil nil nil nil nil pats e2)))
                      (e4 (run-batched-fmt-check "" (drop-pure-moves tr-sha (list "--staged") (filter-fmt-aln check-paths layout nil) del-paths base-layout) blobs e3)) (bud "bench/perf_guard/budgets.json")
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
@@ -2963,7 +2963,7 @@
          (f8 (st-chk-review-policy ns rs f6))
          (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/agent-roles/perf.md") "") (fx> (len (doc-root-violation-msg "docs/agent-roles-x/perf.md")) 0) (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8))
          (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk-ci-coverage-staged (st-chk-pre-push-helpers (st-chk-ci-coverage (st-chk (pgv/cov-run-self-test (resolve-commit-sha "HEAD")) "perf_guard benchmark coverage hook policy & trusted-snapshot checks pass" f8b)))))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
-;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its two perf_guard_* modules and pre_push/coauthor.aln) runs `--self-test` without `tools/scripts/perf_guard/`.
+;; Self-test verifying a minimal gate archive (lib, check_pre_push.aln, its perf_guard_*, coauthor and oss_hygiene modules) runs `--self-test` without `tools/scripts/perf_guard/`.
 (def- st-chk-legacy-archive ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((f0 (st-chk (pgv/catalog-scan-self-test) "differential 5-bucket catalog scanner enrolls new compile stems for size.* & compile.*, keeps .gz9 host-only, & rejects comment-only edits" fails)))
   (if (equal (sh/getenv-or "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST" "") "1") f0
@@ -2972,11 +2972,11 @@
                           ((fx> (len (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) 0) (sh/getenv-or "ALIEN_TRUSTED_RUN" "")) (t ""))))
       (if (or (not (fx= (at has-lib 0) 0)) (fx= (len run-bin) 0)) f0
         (let* ((td (sh/mktemp-dir "prepush-legacy-st-")) (tf (cat td "/a.tar"))
-               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln") ""))
+               (ra (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "archive" "--format=tar" "-o" tf "HEAD" "--" "lib" "tools/scripts/check_pre_push.aln" "tools/scripts/perf_guard_tradeoff.aln" "tools/scripts/perf_guard_verdict.aln" "tools/scripts/pre_push/coauthor.aln" "tools/scripts/oss_hygiene/ip.aln") ""))
                (rx (if (fx= (at ra 0) 0) (sh/exec-cmd (list "tar" "-xf" tf "-C" td) "") (vec 1 "" "")))
                (rr (if (fx= (at rx 0) 0) (sh/exec-cmd (list "env" "ALIEN_PRE_PUSH_NO_ARCHIVE_TEST=1" run-bin "--lib-dir" (cat td "/lib") (cat td "/tools/scripts/check_pre_push.aln") "--self-test") "") (vec 1 "" "")))
                (_rm (sh/rm-rf td)))
-          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/coauthor, no perf_guard/) passes --self-test" f0)))))))
+          (st-chk (fx= (at rr 0) 0) "minimal hook archive (lib + check_pre_push.aln + perf_guard_{tradeoff,verdict} + pre_push/coauthor + oss_hygiene/ip, no perf_guard/) passes --self-test" f0)))))))
 ;; CLI entry point
 ;; True when Git confirms the cwd is the repo root. The gates read root-relative paths, so elsewhere (or under `diff.relative`) they would miss changes.
 (def- at-repo-root-p () -> bool (!exec !try)

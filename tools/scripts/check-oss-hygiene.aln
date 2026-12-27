@@ -1,8 +1,10 @@
 #!/usr/bin/env alien-run
 ;; Pure-OSS git diff hygiene verifier (zero literal proprietary tokens, zero self-exemption).
 ;; Usage: alien-run --lib-dir lib tools/scripts/check-oss-hygiene.aln [range | --file path]
-;; --file checks tables in a working copy; range mode also checks IP, ASCII and binary data.
+;; --file checks barred hosts and tables in a working copy. Range mode also checks IP on
+;; added lines, barred hosts in every commit's destinations, ASCII and binary data.
 (import sync_doc_checks.tables :as sdt)
+(import oss_hygiene.ip :as ohi)
 (import sh :as sh)
 (import str :as str)
 (import result :as res)
@@ -1250,37 +1252,6 @@
   (let ((n (len p)))
     (or (and (>= n 5) (match-ci-at p (- n 5) ".html" 0 5))
         (and (>= n 4) (match-ci-at p (- n 4) ".htm" 0 4)))))
-;; Return true if byte code c is ASCII alphanumeric [a-zA-Z0-9].
-(def is-alnum-byte? (c)
-  (or (and (>= c 48) (<= c 57))
-      (and (>= c 65) (<= c 90))
-      (and (>= c 97) (<= c 122))))
-;; Return true if 32-bit FNV-1a token hash h matches a blocked proprietary identifier.
-(def blocked-token-hash? (h)
-  (or (= h 3075738792) (= h 3576244316) (= h 2528972496) (= h 4104707433)
-      (= h 2011985325) (= h 3567067810) (= h 1376097165) (= h 1087179567)
-      (= h 1184665413)))
-;; Tail-recursive 32-bit FNV-1a token scanner (zero literal proprietary strings in source).
-(def scan-tokens-at (line i n in-tok h)
-  (if (>= i n)
-    (and in-tok (blocked-token-hash? h))
-    (let ((c (byte line i)))
-      (cond
-        ((is-alnum-byte? c)
-         (let ((nh (fxand (fx* (fxxor h (to-lower-byte c)) 16777619) 4294967295)))
-           (scan-tokens-at line (+ i 1) n t nh)))
-        ((and in-tok (blocked-token-hash? h)) t)
-        (t (scan-tokens-at line (+ i 1) n nil 2166136261))))))
-;; Scan line tokens using 32-bit FNV-1a hashes.
-(def has-blocked-token? (line)
-  (scan-tokens-at line 0 (len line) nil 2166136261))
-;; Check whether a line contains a local user-home path prefix or a blocked identifier.
-(def has-blocked-ip? (line)
-  (let ((h1 (cat "/" "h" "o" "m" "e" "/"))
-        (h2 (cat "/" "u" "s" "e" "r" "s" "/")))
-    (or (contains-ci? line h1)
-        (contains-ci? line h2)
-        (has-blocked-token? line))))
 ;; Return true if ASCII path `p` ends with lowercase suffix `sfx` (case-insensitive).
 (def ends-with-ci? (p sfx)
   (let ((n (len p)) (m (len sfx))) (and (>= n m) (match-ci-at p (- n m) sfx 0 m))))
@@ -1398,7 +1369,7 @@
   (if (null xs)
     (list ip-hits ascii-hits)
     (let* ((ln (car xs))
-           (nip (if (has-blocked-ip? ln) (+ ip-hits 1) ip-hits))
+           (nip (if (ohi/ohi-has-blocked-ip-p ln) (+ ip-hits 1) ip-hits))
            (nas (if (has-non-ascii? ln) (+ ascii-hits 1) ascii-hits)))
       (scan-plain-lines (cdr xs) nip nas))))
 
@@ -1421,12 +1392,12 @@
         ((and (not in-hunk) (str/starts-with ln "+++ ")
               (not (str/starts-with ln "+++ /dev/null")))
          (let* ((p (decode-diff-path (sub ln 4 (len ln)) t))
-                (nip (if (has-blocked-ip? p) (+ ip-hits 1) ip-hits))
+                (nip (if (ohi/ohi-has-blocked-ip-p p) (+ ip-hits 1) ip-hits))
                 (nas (if (has-non-ascii? p) (+ ascii-hits 1) ascii-hits)))
            (scan-diff-lines (cdr xs) p nil nip nas proof 0 lean-reg lean-uni)))
         ((and (not in-hunk) (str/starts-with ln "rename to "))
          (let* ((p (decode-diff-path (sub ln 10 (len ln)) nil))
-                (nip (if (has-blocked-ip? p) (+ ip-hits 1) ip-hits))
+                (nip (if (ohi/ohi-has-blocked-ip-p p) (+ ip-hits 1) ip-hits))
                 (nas (if (has-non-ascii? p) (+ ascii-hits 1) ascii-hits)))
            (scan-diff-lines (cdr xs) p nil nip nas proof 0 lean-reg lean-uni)))
         ((str/starts-with ln "@@ ")
@@ -1434,7 +1405,7 @@
                           (hunk-start ln " +") lean-reg lean-uni))
         ((and in-hunk (str/starts-with ln "+"))
          (let* ((body (sub ln 1 (len ln)))
-                (nip (if (has-blocked-ip? body) (+ ip-hits 1) ip-hits))
+                (nip (if (ohi/ohi-has-blocked-ip-p body) (+ ip-hits 1) ip-hits))
                 (is-l (map-get-or lean-reg cur-file nil))
                 (bad-uni (cond
                            ((and (equal cur-file "README.md") (map-get-or proof nl nil)) nil)
@@ -2333,11 +2304,14 @@
        (split-single-spaces-at s (+ i 1) (+ i 1) n (cons (sub s start i) acc))))
     (t (split-single-spaces-at s start (+ i 1) n acc))))
 
-;; Parse NUL-delimited `git diff --raw -z` into `(ip md bin r100 dem lean-reg)`.
+;; Parse NUL-delimited `git diff --raw -z` into `(ip md blobs r100 dem lean-reg host-paths)`.
+;; Each blob is `(oid count-nul)`; every regular file and symlink is listed, gitlinks are not.
+;; The host count covers every destination path, mode-only modifications included, because a
+;; path that already existed can still be the barred string the range carries forward.
 (def parse-raw-diff-tokens
-  (toks oid-len ip-paths md-entries bin-oids seen-src r100-moves dem-oids lean-reg)
+  (toks oid-len ip-paths md-entries blobs seen-src r100-moves dem-oids lean-reg host-paths)
   (if (null toks)
-    (list ip-paths md-entries bin-oids r100-moves dem-oids lean-reg)
+    (list ip-paths md-entries blobs r100-moves dem-oids lean-reg host-paths)
     (let* ((hdr (car toks))
            (rest1 (cdr toks)))
       (if (or (null rest1) (not (str/starts-with hdr ":")))
@@ -2373,13 +2347,15 @@
                                                (allowed-r100-bin-dst? dst-path)))
                                (doc (or (is-markdown-path? dst-path) (is-html-path? dst-path)))
                                (ip1 (if is-mod ip-paths (cons dst-path ip-paths)))
+                               (hp1 (+ host-paths
+                                       (if (ohi/ohi-has-blocked-host-p dst-path) 1 0)))
                                (md1 (if (and doc is-reg)
                                       (cons (list dst-path (and is-mod src-oid) dst-oid)
                                             md-entries)
                                       md-entries))
-                               (bo1 (if (and is-reg (not pure-r100))
-                                      (cons dst-oid bin-oids)
-                                      bin-oids))
+                               (bo1 (if (or is-reg (equal dst-mode "120000"))
+                                      (cons (list dst-oid (and is-reg (not pure-r100))) blobs)
+                                      blobs))
                                (ss1 (if is-ren (put seen-src src-path t) seen-src))
                                (rm1 (if pure-r100
                                       (put r100-moves
@@ -2394,17 +2370,21 @@
                                       (put lean-reg dst-path t)
                                       lean-reg)))
                           (parse-raw-diff-tokens
-                            next-toks oid-len ip1 md1 bo1 ss1 rm1 dm1 lr1))))))))))))))
-;; Inspect raw blob bytes by OID via `git cat-file blob` and count blobs containing NUL.
-(def scan-nul-blobs (oids hits) (!exec)
-  (if (null oids)
-    hits
-    (let ((res (sh/exec-cmd (list "git" "cat-file" "blob" (car oids)) nil)))
+                            next-toks oid-len ip1 md1 bo1 ss1 rm1 dm1 lr1 hp1))))))))))))))
+;; Read each destination blob once and return `(nul hosts)`, or nil when git can't read one.
+;; Only flagged blobs can count as binary, which keeps the pure-R100 move exemption, but the
+;; host check sees every blob. A rename, a `-diff` attribute, binary bytes, or an untouched
+;; line in an edited file therefore can't carry a barred address or hostname past the range.
+(def scan-blobs (entries nul hosts) (!exec)
+  (if (null entries)
+    (list nul hosts)
+    (let ((res (sh/exec-cmd (list "git" "cat-file" "blob" (car (car entries))) nil)))
       (if (not (= (at res 0) 0))
-        -1
-        (let* ((raw (at res 1))
-               (has-nul (has-byte-at? raw 0 (len raw) 0)))
-          (scan-nul-blobs (cdr oids) (+ hits (if has-nul 1 0))))))))
+        nil
+        (let ((raw (at res 1)))
+          (scan-blobs (cdr entries)
+                      (+ nul (if (and (at (car entries) 1) (has-byte-at? raw 0 (len raw) 0)) 1 0))
+                      (+ hosts (if (ohi/ohi-has-blocked-host-p raw) 1 0))))))))
 ;; Inspect raw blob bytes by OID via `git cat-file blob` and count non-ASCII blobs.
 (def scan-non-ascii-blobs (oids hits) (!exec)
   (if (null oids)
@@ -2445,18 +2425,25 @@
     (let* ((e (car entries)) (base (doc-blob (at e 1))) (head (doc-blob (at e 2)))
            (r (and base head (doc-check (equal (car e) "README.md") (car e) base head))))
       (if r (scan-md-raw-entries (cdr entries) (+ hits (at r 0)) (or (at r 1) proof)) nil))))
-;; Explicit full-file table check using the same destination policy as a new blob.
+;; Explicit full-file check, using the same destination policy as a new blob for tables.
+;; The host check comes first, covers any extension, and judges the path as well as the
+;; bytes, so a source file gets a clear verdict whatever its punctuation looks like.
 (def- check-doc-file (args) (!io !fs-ro !exec)
   (let* ((path (and (= (len args) 2) (at args 1)))
          (cmd (list "git" "rev-parse" "--is-inside-work-tree" "--show-prefix"))
          (prefix (sh/exec-cmd cmd nil))
          (root (equal (at prefix 1) "true\n\n"))
-         (r (and (sh/file-p path)
-                 (equal (sh/realpath path) (cat (sys-getcwd) "/" path))
-                 (doc-check (and root (equal path "README.md")) path "" (read-file path)))))
-    (if (and r (= (at r 0) 0))
-      (progn (print "[PASS] TABLES=0") 0)
-      (progn (print (if r (cat "[FAIL] TABLES=" (str (at r 0))) "[FAIL] file scan")) 1))))
+         (raw (and (sh/file-p path)
+                   (equal (sh/realpath path) (cat (sys-getcwd) "/" path))
+                   (read-file path)))
+         (bad (or (and path (ohi/ohi-has-blocked-host-p path))
+                   (and raw (ohi/ohi-has-blocked-host-p raw))))
+         (r (and raw (not bad)
+                 (doc-check (and root (equal path "README.md")) path "" raw))))
+    (cond
+      (bad (progn (print "[FAIL] STRICT_IP_HITS=1") 1))
+      ((and r (= (at r 0) 0)) (progn (print "[PASS] TABLES=0") 0))
+      (t (progn (print (if r (cat "[FAIL] TABLES=" (str (at r 0))) "[FAIL] file scan")) 1)))))
 ;; Resolve a git revision string to its 40-char commit SHA (rejects option-shaped inputs).
 (def resolve-commit (rev) (!exec)
   (if (or (= (len rev) 0) (str/starts-with rev "-"))
@@ -2844,7 +2831,7 @@
                   "e288c0" "e280ae" "e28094" "e28093" "e2808b" "e281a6" "eda080" "efbbbf"
                   "f09f9880"))
          (mk-r (lambda (sm dm so do st) (cat ":" sm " " dm " " so " " do " " st)))
-         (pr (lambda (xs) (parse-raw-diff-tokens xs 40 nil nil nil (map) (map) nil (map))))
+         (pr (lambda (xs) (parse-raw-diff-tokens xs 40 nil nil nil (map) (map) nil (map) 0)))
          (p1 (lambda (sm dm so do st a b) (pr (list (mk-r sm dm so do st) a b))))
          (ta "tests/a.bin") (tb "tests/b.bin")
          (p-ok (p1 "100644" "100644" o1 o1 "R100" ta tb))
@@ -2883,14 +2870,17 @@
        (st-check-list '("a.lean" "bench/verify/provenance/changed_statements.txt") is-lean-unicode-path? t 0)
        (st-check-list '("bench/verify/provenance/other.txt" "changed_statements.txt") is-lean-unicode-path? nil 0)
        (st-check-list ok-u u-chk nil 0) (st-check-list bad-u u-chk t 0) (if un-ok 0 1)
-       (if (and (null (at p-ok 2)) (map-get-or rm (cat ta (bytes-byte 0) tb) nil)
+       (if (and (= (len (at p-ok 2)) 1) (not (at (car (at p-ok 2)) 1))
+                (map-get-or rm (cat ta (bytes-byte 0) tb) nil)
                 (= (len (at p-dem 4)) 1) (null (at p-l2l 4))
                 (map-get-or (at p-l2l 5) "b.lean" nil)
                 (not (map-get-or (at p-dem 5) "a.aln" nil))) 0 1)
        (if (and (= (len (at p-root 2)) 1) (= (len (at p-c100 2)) 1) (= (len (at p-r99 2)) 1)
                 (= (len (at p-mod 2)) 1) (= (len (at p-exec 2)) 1) (= (len (at p-oid 2)) 1)
                 (= (len (at p-same 2)) 1) (= (len (at p-forb 2)) 1) (null p-dup)
-                (null (at p-sym 2)) (= (len (at p-sym 4)) 1) (null (at p-gitl 4))
+                (at (car (at p-root 2)) 1) (= (len (at p-sym 2)) 1)
+                (not (at (car (at p-sym 2)) 1)) (= (len (at p-sym 4)) 1)
+                (null (at p-gitl 2)) (null (at p-gitl 4))
                 (not (map-get-or (at p-exec 3)
                                  (cat "tests/elf.fixture" (bytes-byte 0) "tools/runner") nil))
                 (not (map-get-or (at p-sym 3) (cat "a.lean" (bytes-byte 0) "b.aln") nil))
@@ -2905,9 +2895,9 @@
 (def run-gfm-selftest () (!io)
   (let ((fails (+ (run-gfm-selftest-part1) (run-gfm-selftest-part2)
                   (run-gfm-selftest-part3) (run-gfm-depth-selftest)
-                  (run-r100-lean-selftest))))
+                  (run-r100-lean-selftest) (ohi/ohi-ip-selftest))))
     (if (= fails 0)
-      (progn (print "[PASS] check-oss-hygiene.aln GFM+R100+Lean selftest (245+ OK)") 0)
+      (progn (print "[PASS] check-oss-hygiene.aln GFM+R100+Lean+IP selftest (245+ OK)") 0)
       (progn (print (cat "[FAIL] check-oss-hygiene.aln GFM golden selftest fails=" (str fails))) 1))))
 
 ;; Entry point: verify git range (default origin/main...HEAD) for pure-OSS hygiene, or `--selftest`.
@@ -2944,7 +2934,7 @@
                      (oid-len (len (at rtrip 1)))
                      (parsed (if raw-nul-ok
                                (parse-raw-diff-tokens
-                                 raw-toks oid-len nil nil nil (map) (map) nil (map))
+                                 raw-toks oid-len nil nil nil (map) (map) nil (map) 0)
                                nil)))
                 (if (or (not raw-nul-ok) (and (> (len raw-toks) 0) (null parsed)))
                   (progn
@@ -2952,20 +2942,23 @@
                                 raw-range)) 1)
                   (let* ((acr-paths (if (null parsed) nil (at parsed 0)))
                          (md-entries (if (null parsed) nil (at parsed 1)))
-                         (bin-oids (if (null parsed) nil (at parsed 2)))
+                         (blobs (if (null parsed) nil (at parsed 2)))
                          (r100-moves (if (null parsed) (map) (at parsed 3)))
                          (dem-oids (if (null parsed) nil (at parsed 4)))
                          (lean-reg (if (null parsed) (map) (at parsed 5)))
+                         (host-paths (if (null parsed) 0 (at parsed 6)))
+                         (hist (ohi/ohi-history-host-hits (at rtrip 1) (at rtrip 2)))
                          (bins-numstat (count-binary-blobs range r100-moves))
-                         (bins-nul (scan-nul-blobs bin-oids 0))
+                         (blob-scan (scan-blobs blobs 0 0))
+                         (bins-nul (if blob-scan (at blob-scan 0) -1))
                          (dem-ascii (scan-non-ascii-blobs dem-oids 0))
                          (bins (cond ((or (< bins-numstat 0) (< bins-nul 0)) -1)
                                      ((> bins-nul bins-numstat) bins-nul)
                                      (t bins-numstat)))
                          (docs (scan-md-raw-entries md-entries 0 nil)))
-                    (if (or (< bins 0) (< dem-ascii 0) (null docs))
+                    (if (or (< bins 0) (< dem-ascii 0) (< hist 0) (null docs))
                       (progn
-                        (print (cat "[FAIL] numstat, demoted-blob, or doc blob scan failed: "
+                        (print (cat "[FAIL] numstat, blob, history, demoted-blob, or doc blob scan failed: "
                                     raw-range)) 1)
                       (let* ((table-hits (at docs 0)) (diff (str/split-lines (at dres 1)))
                              (proof (proof-lines (readme-hunks diff nil) (at docs 1)
@@ -2973,7 +2966,8 @@
                              (counts (scan-diff-lines diff "" nil 0 0 proof 0 lean-reg nil))
                              (pcounts (scan-plain-lines acr-paths 0 0))
                              (lcounts (scan-plain-lines (str/split-lines (at lres 1)) 0 0))
-                             (ip-hits (+ (+ (at counts 0) (at pcounts 0)) (at lcounts 0)))
+                             (ip-hits (+ (+ (+ (+ (at counts 0) (at pcounts 0)) (at lcounts 0))
+                                            (at blob-scan 1)) (+ host-paths hist)))
                              (ascii-hits (+ (+ (+ (at counts 1) (at pcounts 1))
                                                (at lcounts 1))
                                             dem-ascii))

@@ -204,6 +204,8 @@
                       (_c3 (sh/cp-file (sh/path-join root "tools/scripts/perf_guard_verdict.aln") (sh/path-join iso "tools/scripts/perf_guard_verdict.aln")))
                       (_cq (sh/mkdir-p (sh/path-join iso "tools/scripts/pre_push")))
                       (_c4 (sh/cp-file (sh/path-join root "tools/scripts/pre_push/coauthor.aln") (sh/path-join iso "tools/scripts/pre_push/coauthor.aln")))
+                      (_co (sh/mkdir-p (sh/path-join iso "tools/scripts/oss_hygiene")))
+                      (_c5 (sh/cp-file (sh/path-join root "tools/scripts/oss_hygiene/ip.aln") (sh/path-join iso "tools/scripts/oss_hygiene/ip.aln")))
                       (r-ns (sh/exec-in-dir td pinned-env
                               (list run-bin "--lib-dir" lib-d (sh/path-join iso "tools/scripts/check_pre_push.aln") "--staged" "--trusted-ref" "HEAD") ""))
                       (fa (chk (and (fx= (at r-ns 0) 0) (s/contains (at r-ns 1) "[PASS] check_pre_push (--staged):")
