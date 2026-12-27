@@ -7,6 +7,7 @@
 (import qr.qr_mask :as qm)
 (import qr.qr_decode :as d)
 (import qr.qr_segments :as seg)
+(import qr.qr_render :as rn)
 
 ;; Produces repeated bytes without constructing a list of intermediate strings.
 (def- repeat-byte ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
@@ -69,14 +70,55 @@
        (r/err-p (qr/qr-options 1 'Z 'auto 0 lim)) (r/err-p (qr/qr-options 1 'M 'kanji 0 lim))
        (r/err-p (qr/qr-options 1 'M 'auto 8 lim))))
 
+;; Compares exact decode errors, including when several input constraints fail together.
+(def- segment-error? ((s str) (budget i64) (expected str)) -> bool
+  (match (seg/qr-segments s 1 budget) ((r/Err e) (equal e expected)) (_ nil)))
+
 ;; Checks segment failures that cannot be reached by our well-formed single-segment encoder.
 (def- segment-edges? () -> bool
-  (and (r/err-p (seg/qr-segments (bytes-byte 255) 1 10)) ; unsupported mode
-       (r/err-p (seg/qr-segments (bytes-byte 23) 1 10)) ; truncated numeric count
-       (r/err-p (seg/qr-segments (cat (bytes-byte 16) (bytes-byte 7) (bytes-byte 192)) 1 10)) ; value 15 for one numeric digit
-       (r/err-p (seg/qr-segments (bytes-byte 127) 1 10)) ; truncated ECI
-       (r/err-p (seg/qr-segments (cat (bytes-byte 126) (bytes-byte 0)) 1 10)) ; reserved ECI tag
-       (r/err-p (seg/qr-segments (cat (bytes-byte 79) (bytes-byte 255)) 1 10)))) ; overlong byte count
+  (let ((invalid-digit (cat (bytes-byte 16) (bytes-byte 7) (bytes-byte 192))))
+    (and (segment-error? (bytes-byte 255) 10 "qr: unsupported segment mode")
+         (segment-error? (bytes-byte 23) 10 "qr: truncated character count")
+         (segment-error? invalid-digit 10 "qr: invalid grouped digits")
+         (segment-error? invalid-digit 0 "qr: decoded payload exceeds byte limit")
+         (segment-error? (bytes-byte 127) 10 "qr: invalid ECI assignment")
+         (segment-error? (cat (bytes-byte 126) (bytes-byte 0)) 10 "qr: invalid ECI assignment")
+         (segment-error? (cat (bytes-byte 79) (bytes-byte 255)) 10 "qr: truncated segment")
+         (segment-error? (cat (bytes-byte 16) (bytes-byte 8) (bytes-byte 1)) 10 "qr: truncated mode")
+         (segment-error? (repeat-byte 2957 0) 10 "qr: segment input exceeds limits"))))
+
+;; Compares a decoded byte segment and its exact output length against the expected payload.
+(def- segment-value? ((s str) (expected str)) -> bool
+  (match (seg/qr-segments s 1 (len expected)) ((r/Ok b) (equal b expected)) (_ nil)))
+
+;; Checks the byte segment's scalar tail, exact seven-byte word, and truncated successor.
+(def- byte-segment-edges? () -> bool
+  (let ((raw (bytes-from-tvec (u8-vec-from-list '(0 128 254 1 255 31 170 229)) 0 8))
+        (short (bytes-from-tvec (u8-vec-from-list '(64 96 8 15 224 31 241 240)) 0 8))
+        (word (bytes-from-tvec (u8-vec-from-list '(64 112 8 15 224 31 241 250 160)) 0 9))
+        (long (bytes-from-tvec (u8-vec-from-list '(64 128 8 15 224 31 241 250 174 80)) 0 10)))
+    (and (segment-value? short (sub raw 0 6))
+         (segment-value? word (sub raw 0 7))
+         (segment-value? long raw)
+         (segment-error? long 7 "qr: decoded payload exceeds byte limit")
+         (segment-error? (sub long 0 9) 8 "qr: truncated segment"))))
+
+;; Places a dark and a nonbinary module before checking exact line and output byte limits.
+(def- ascii-limits? () -> bool
+  (let ((m (u8-vec-set (u8-vec-set (u8-vec-make 441 0) 0 1) 1 2)))
+    (match (q/qr-limits 441 0 903)
+      ((r/Ok lim)
+       (match (rn/qr-ascii 21 m 0 lim)
+         ((r/Ok text)
+          (and (fx= (len text) 903) (string-eq-at text 0 "##  ")
+               (fx= (byte text 42) 10) (fx= (byte text 902) 10)
+               (match (q/qr-limits 441 0 902)
+                 ((r/Ok short)
+                  (match (rn/qr-ascii 21 m 0 short)
+                    ((r/Err e) (equal e "qr: ASCII exceeds byte limit")) (_ nil)))
+                 (_ nil))))
+         (_ nil)))
+      (_ nil))))
 
 ;; Deterministic 31-bit PRNG yields identical edge inputs under both optimizers and architectures.
 (def- next ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
@@ -224,14 +266,100 @@
                 (fx= (len (qm/qr-read-wire t21 m21 21 0 0 100000)) 0)
                 (fx= (len (qm/qr-read-wire t21 m21 21 0 0 55)) 55))))))
 
+;; Hex for the fixed-output transcript below.
+(def- fp-hex ((x str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len x)) (strbuf-to-str out)
+    (let ((b (byte x i)) (a "0123456789abcdef"))
+      (fp-hex x (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte a (fxshr b 4))) (byte a (fxand b 15)))))))
+
+;; Leaves a light module at row end and a nonbinary dark module at the start of the next row.
+(def- png-row-edges? () -> bool
+  (let ((m (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 441 0) 3 1) 21 2) 440 1)))
+    (match (rn/qr-png 21 m 1 0 (q/qr-default-limits))
+      ((r/Ok raw)
+       (equal (fp-hex (sha256 raw) 0 (strbuf-new 64)) "352a48e97acf5aeb926aee8de8dffbf37f676a5e5443d5dd3355de46a9372a12"))
+      (_ nil))))
+
+;; Adds one result, distinguishing an exact error from output.
+(def- fp-add ((out !strbuf) (x (r/Result str str))) -> !strbuf
+  (match x ((r/Ok v) (strbuf-push-str! out (sha256 (cat "O" v))))
+           ((r/Err e) (strbuf-push-str! out (sha256 (cat "E" e))))))
+
+;; Deterministic numeric, alphanumeric or arbitrary-byte payload.
+(def- fp-pay ((kind i64) (i i64) (n i64) (seed i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (fp-pay kind (fx+ i 1) n seed (strbuf-push-byte! out
+      (cond ((fx= kind 0) (fx+ 48 (fxmod (fx+ seed (fx* i 7)) 10)))
+            ((fx= kind 1) (byte "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:" (fxmod (fx+ seed (fx* i 13)) 45)))
+            (t (fxand (fx+ seed (fx* i 37)) 255)))))))
+
+;; Patterned render matrix, including values other than 0 and 1.
+(def- fp-matrix ((out !u8-vec) (i i64) (kind i64)) -> u8-vec
+  (if (fx= i (len out)) out
+    (fp-matrix (u8-vec-set out i (cond ((fx= kind 0) (fxand i 1)) ((fx= kind 1) (at (vec 0 1 2 255) (fxmod i 4)))
+                                       ((fx= kind 2) 0) (t 1))) (fx+ i 1) kind)))
+
+;; Renderer boundaries: quiet zones around each coordinate width, and scales around each word-store width.
+(def- fp-renders ((i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i 36) out
+    (let* ((n (if (fx< i 24) 21 177)) (m (fp-matrix (u8-vec-make (fx* n n) 0) 0 (fxmod i 4)))
+           (quiet (at (vec 0 1 4 9 10 99 100 1000 8192 3 5 4) (fxmod i 12)))
+           (scale (at (vec 1 2 3 4 5 7 8 9 16 17 6 4) (fxmod i 12))) (lim (qr/qr-default-limits))
+           ((o1 !strbuf) (fp-add out (rn/qr-ascii n m quiet lim)))
+           ((o2 !strbuf) (fp-add o1 (rn/qr-svg n m scale quiet lim))))
+      (fp-renders (fx+ i 1) (fp-add o2 (rn/qr-png n m scale quiet lim))))))
+
+;; Segment streams biased toward every mode, so invalid groups, truncation and budgets all reach the decoder.
+(def- fp-segs ((i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i 360) out
+    (let* ((n (fxmod (fx* i 29) 80)) (s (fp-pay 2 0 n (fx* i 101) (strbuf-new 80)))
+           (s2 (if (fx= n 0) s (cat (bytes-byte (at (vec 16 32 64 112 0 255) (fxmod i 6))) (sub s 1 n)))))
+      (fp-segs (fx+ i 1) (fp-add out (seg/qr-segments s2 (fx+ 1 (fxmod i 40)) (at (vec 0 1 10 100 4096 7000) (fxmod i 6))))))))
+
+;; Encodes then decodes boundary lengths in each mode across count-width bands.
+(def- fp-round ((i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i 90) out
+    (let* ((kind (fxmod i 3)) (v (at (vec 1 9 10 26 27 40) (fxmod (fx/ i 3) 6)))
+           (n (fx+ (fxmod i 17) (fx* (fx/ i 18) 300))) (mode (at (vec 'numeric 'alphanumeric 'byte) kind)))
+      (match (qr/qr-options v 'L mode (fxand i 7) (qr/qr-default-limits))
+        ((r/Err e) (fp-round (fx+ i 1) (fp-add out (r/Err e))))
+        ((r/Ok o)
+         (match (qr/qr-encode-opts (fp-pay kind 0 n i (strbuf-new n)) o)
+           ((r/Err e) (fp-round (fx+ i 1) (fp-add out (r/Err e))))
+           ((r/Ok c)
+            (let* (((o1 !strbuf) (strbuf-push-str! out (sha256 (bytes-from-tvec (qr/qrcode-modules c) 0 (len (qr/qrcode-modules c)))))))
+              (fp-round (fx+ i 1) (fp-add o1 (d/qr-decode-matrix (qr/qrcode-size c) (qr/qrcode-modules c))))))))))))
+
+;; Routes for every version, plus all-zero and non-binary hostile templates.
+(def- fp-route ((x i32-vec) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx= i (i32-vec-len x)) (strbuf-push-str! out (sha256 (str i)))
+    (fp-route x (fx+ i 1) (strbuf-push-u32! out (i32-vec-ref x i)))))
+
+;; Walks the route boundaries at each version.
+(def- fp-routes ((v i64) (out !strbuf)) -> !strbuf
+  (if (fx= v 41) out
+    (let* ((n (fx+ 17 (fx* v 4))) (lay (q/qr-layout v (fxand v 3)))
+           ((o1 !strbuf) (fp-route (q/qr-route lay (q/qr-template v n)) 0 out))
+           ((o2 !strbuf) (fp-route (q/qr-route lay (u8-vec-make (fx* n n) 0)) 0 o1)))
+      (fp-routes (fx+ v 1) (fp-route (q/qr-route lay (fp-matrix (u8-vec-make (fx* n n) 0) 0 1)) 0 o2)))))
+
+;; Pins exact render, segment, matrix and route bytes so a broken word-wide fast path cannot pass unnoticed.
+(def- fastpaths? () -> bool
+  (let* (((o1 !strbuf) (fp-renders 0 (strbuf-new 8192))) ((o2 !strbuf) (fp-segs 0 o1))
+         ((o3 !strbuf) (fp-round 0 o2)) ((o4 !strbuf) (fp-routes 1 o3)))
+    (equal (fp-hex (sha256 (strbuf-to-str o4)) 0 (strbuf-new 64)) "d6eb96d69c9d516ec9ee17f9dc3b451bad1725b75fc1af58d6046e00180de9b5")))
+
 ;; Keeps the initial valid symbol and known RS parameters outside the hostile loop.
 (def main () -> str
   (let ((none (i64-vec-make 0 0)))
     (cond
       ((not (rs-edges? none)) "FAIL RS edges")
       ((not (capacity? (qr/qr-default-limits))) "FAIL QR capacity limits")
-      ((not (segment-edges?)) "FAIL QR segment limits")
+      ((not (and (segment-edges?) (byte-segment-edges?))) "FAIL QR segment limits")
+      ((not (ascii-limits?)) "FAIL QR ASCII limits")
+      ((not (png-row-edges?)) "FAIL QR PNG row boundary")
       ((not (layout-and-mask-edges?)) "FAIL QR layout/mask hostile bounds")
+      ((not (fastpaths?)) "FAIL QR word-wide fast paths")
       ((not (v40-many-segments?)) "FAIL v40 many-segments O(1) stack")
       ((not (m1-format)) "FAIL dual-copy QR format recovery")
       ((not (format-fallback?)) "FAIL QR format candidate fallback")
