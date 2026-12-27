@@ -18,12 +18,9 @@
   (import ml.cuda_hopper_sm90a_isa :as h90)
   (export p1b-sm90a-ptx-str)
 
-  (def- nl-go ((xs (list str)) (sb any)) -> str
-    (if (null xs) (strbuf-to-str sb)
-      (nl-go (cdr xs) (strbuf-push-str! (strbuf-push-str! sb (car xs)) "\n"))))
-
+  ;; Join each block in one pass and preserve its trailing newline.
   (def- nl ((xs (list str))) -> str
-    (nl-go xs (strbuf-new 2048)))
+    (if (null xs) "" (cat (string-join xs "\n") "\n")))
 
   (def- ptx-header () -> str
     ".version 8.5\n.target sm_90a\n.address_size 64\n\n")
