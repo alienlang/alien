@@ -1,0 +1,381 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare stock Linux and Win64 executable output at -O1 and -O2 under a 160 MiB Alien heap cap, with peak RSS below
+;;; 256 MiB for each run when GNU time is installed.
+;;; Tools: WIN64_LINK (executable run as `$WIN64_LINK OBJ EXE`), else lld-link, lld, lld-link-N or lld-N on PATH with the
+;;; import libraries that x86_64-w64-mingw32-gcc names. WIN64_RUN (a Wine command), else wine on PATH. WINESERVER, else the
+;;; wineserver beside the Wine command or on PATH. An override that is set but not a safe executable fails the suite.
+;;; Every Wine run uses a private prefix. It is removed only after `wineserver -w` confirms that its server is gone.
+;;; Otherwise the suite fails, keeps the prefix and prints its path. The caller's WINEPREFIX is never read or changed.
+;;; Wine gets WINESERVER set to the same server, or unset when there is none.
+;;; Missing tools are visible skips, and failures with --no-skip, ALIEN_NO_SKIP=1 or CI=1. Hosted CI runs run-mt-ci.aln with
+;;; --no-skip, which sets ALIEN_NO_SKIP=1 here, on hosts without Wine. So a missing linker or Wine stays a skip with exactly
+;;; CI=true or REQUIRE_WIN64=0. --no-skip given to this suite and REQUIRE_WIN64=1 always make it a failure.
+;;; Scope: a linker without Wine still links the Win64 programs and checks the images. Hosts without either check only the
+;;; Linux runs and the imports of the Win64 objects. This suite never runs the programs on real Windows.
+
+(import sh :as sh)
+(import str :as s)
+(import pe :as pe)
+(import result :as res)
+(import mt_test_helpers :only (env-or exec-argv mingw-import-libs no-skip-mode-p parse-kv-int safe-override tally3-check
+                               tally3-skip))
+
+;; Commands of the Windows half: the linker before its object and output, Wine, and its server. The gaps name what is
+;; missing for the link and for the run.
+(struct Tools (link (list str)) (wine str) (server str) (link-gap str) (run-gap str))
+
+;; What every run shares: scratch directory, private Wine prefix or "", GNU time or nil, the Windows tools, and whether a
+;; missing one of those is a failure.
+(struct Rig (dir str) (prefix str) (timer (? str)) (tools Tools) (strict bool))
+
+;; This transcript is also an oracle when CI has no Windows runner.
+(def- expected () -> str
+  (cat "allocations=82 bytes=3489660930\n"
+       "alignment-length-pairs=230976\n"
+       "builder-bytes=16777216 crc32=2837039062 retained-view=4099\n"
+       "file-bytes=8388608 positional-writes=65 positional-reads=128 descriptor-cycles=4096 fnv1a=535600581\n"))
+
+;; Win32 calls behind the allocations, the file operations and the heap cap.
+(def- win32-calls () -> (list str)
+  (list "VirtualAlloc" "VirtualFree" "ReadFile" "WriteFile" "FlushFileBuffers" "CloseHandle" "GetEnvironmentVariableA"
+        "CreateFileW" "ReOpenFile" "GetOverlappedResult"))
+
+;;; Commands ----------------------------------------------------------------------------------------------------
+;;; Time limits, each with the 5 s before the kill: per level two compiles (35 s each), a link (25 s) and two runs (50 s
+;;; each), which is 195 s. Both levels, the Wine boot (95 s) and its shutdown (15 s and 25 s) add up to 525 s, below the
+;;; 600 s that `make test-mt` and run-mt-ci.aln allow.
+
+;; argv under a time limit; a command that ignores the first signal is killed 5 s later.
+(def- limited ((secs str) (argv (list str))) -> (list str) (append (list "timeout" "-k" "5" secs) argv))
+
+;; Log the compiler or linker output when the command fails.
+(def- command-ok ((argv (list str))) -> bool (!io !exec)
+  (let ((r (exec-argv argv)))
+    (if (fx= (nth 0 r) 0) t
+      (progn (print-err (cat (str (nth 0 r)) ": " (nth 1 r) (nth 2 r))) nil))))
+
+;; Compile the same source and nursery size for both target routes.
+(def- compile-fixture ((opt str) (flags (list str))) -> bool (!io !exec)
+  (command-ok
+    (limited "30" (append (list "./build/alien" opt "--gc-size" "65536"
+                                "--file" "tests/multi_target/fixtures/win64_large_buf_mem_parity.aln") flags))))
+
+;; Start of an `env` command that gives Wine exactly this server, or none for "", whatever WINESERVER the caller has set.
+;; Wine 11.22 still prefers the server of its own installation. retire-prefix stops that one too: it finds it by the prefix.
+(def- server-env ((server str)) -> (list str)
+  (if (equal server "") (list "env" "-u" "WINESERVER") (list "env" (cat "WINESERVER=" server))))
+
+;; Run a command in the new directory `cwd` and return (rc out err) without carriage returns. The output goes through
+;; files there, and the input is empty: Wine's services inherit a pipe and would hold it open after the program has ended.
+(def- run-in ((rig Rig) (cwd str) (secs str) (argv (list str))) -> (list any) (!fs-ro !exec !try)
+  (let* ((r (exec-argv
+              (limited secs
+                (append (list "sh" "-c" "mkdir \"$1\" && cd \"$1\" || exit 125; shift; exec \"$@\" </dev/null >stdout.txt 2>stderr.txt" "sh" cwd)
+                        (server-env (tools-server (rig-tools rig)))
+                        (list "ALIEN_MAX_HEAP=167772160" "ALIEN_GC_STATS=1" "WINEDEBUG=-all"
+                              ;; Without this, the first start of a prefix can ask to install Mono and Gecko in a window.
+                              "WINEDLLOVERRIDES=mscoree,mshtml=" (cat "WINEPREFIX=" (rig-prefix rig)))
+                        argv))))
+         (text (lambda ((name str)) -> str (s/replace-all (sh/read-file-or (cat cwd "/" name) "") "\r" ""))))
+    (list (nth 0 r) (text "stdout.txt") (cat (nth 2 r) (text "stderr.txt")))))
+
+;; Run the fixture and check its transcript, its peak RSS and, on Linux, that both kinds of collection ran.
+(def- fixture-ok ((rig Rig) (bin str) (wine (list str))) -> bool (!io !fs-ro !exec !try)
+  (let* ((timer (rig-timer rig))
+         (r (run-in rig (cat bin "-run") "45"
+              (append (if (null timer) nil (list timer "-q" "-f" "RSS_KIB=%M" "--")) (append wine (list bin)))))
+         (err (nth 2 r))
+         (rss (if (null timer) 0 (parse-kv-int err "RSS_KIB=")))
+         (gc (or (pairp wine) (and (fx> (parse-kv-int err "MINOR=") 0) (fx> (parse-kv-int err "MAJOR=") 0)))))
+    (if (and (fx= (nth 0 r) 0) (equal (nth 1 r) (expected)) gc (or (null timer) (and (fx> rss 0) (fx< rss 262144))))
+      (progn (if (null timer) nil (print (cat "  peak RSS " (sh/basename bin) " = " (str rss) " KiB"))) t)
+      (progn (print-err (cat "fixture exit " (str (nth 0 r)) "\n" (nth 1 r) err)) nil))))
+
+;;; COFF objects and PE images ----------------------------------------------------------------------------------
+
+;; Names from index i on of the undefined external symbols (class 2, no section). With a value that is not 0, the same
+;; record is a common symbol: a definition whose value is its size.
+(def- undefined-from ((syms any) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len syms)) acc
+    (let ((y (at syms i)))
+      (undefined-from syms (fx+ i 1)
+        (if (and (fx= (pe/pecoffsym-section-number y) 0) (fx= (pe/pecoffsym-storage-class y) 2)
+                 (fx= (pe/pecoffsym-value y) 0))
+          (cons (pe/pecoffsym-name y) acc) acc)))))
+
+;; Names of `wanted` that `names` lacks.
+(def- absent ((wanted (list str)) (names (list str))) -> (list str)
+  (cond ((null wanted) nil) ((null (member (car wanted) names)) (cons (car wanted) (absent (cdr wanted) names)))
+        (t (absent (cdr wanted) names))))
+
+;; "" when the stock object is AMD64 and imports each call that it is meant to exercise, else the problem.
+(def- object-problem ((data str)) -> str
+  (let ((r (pe/pe-parse-coff-obj data)))
+    (if (not (res/ok-p r)) (res/err-err r)
+      (let* ((f (res/ok-val r)) (missing (absent (win32-calls) (undefined-from (pe/pefile-coff-syms f) 0 nil))))
+        (cond ((not (fx= (pe/pecoffheader-machine (pe/pefile-coff f)) 34404)) "not an AMD64 object")
+              ((pairp missing) (cat "missing Win64 imports: " (string-join missing " ")))
+              (t ""))))))
+
+;; File offset of the value of the symbol `name` in a valid object, looking from index i on, or -1.
+(def- value-offset ((f any) (name str) (i i64)) -> i64
+  (cond ((fx>= i (len (pe/pefile-coff-syms f))) -1)
+        ((equal (pe/pecoffsym-name (at (pe/pefile-coff-syms f) i)) name)
+         (fx+ (fx+ (pe/pecoffheader-symtab-ptr (pe/pefile-coff f)) 8)
+              (fx* 18 (pe/pecoffsym-index (at (pe/pefile-coff-syms f) i)))))
+        (t (value-offset f name (fx+ i 1)))))
+
+;; True when a valid object is rejected once its VirtualAlloc import is turned into a 16-byte common symbol.
+(def- common-rejected ((data str)) -> bool
+  (let ((p (value-offset (res/ok-val (pe/pe-parse-coff-obj data)) "VirtualAlloc" 0)))
+    (and (fx> p 0) (equal (object-problem (cat (sub data 0 p) (bytes-u32 16) (sub data (fx+ p 4) (len data))))
+                          "missing Win64 imports: VirtualAlloc"))))
+
+;; True when a section from index i on is executable (IMAGE_SCN_MEM_EXECUTE) and holds a byte of the file at `rva`. The
+;; padding after the virtual size does not count.
+(def- code-at-p ((secs any) (rva i64) (i i64)) -> bool
+  (and (fx< i (len secs))
+       (let ((sc (at secs i)))
+         (or (and (fx>= (pe/pe-rva-to-offset (vec sc) rva) 0)
+                  (fx< (fx- rva (pe/pesection-virtual-address sc)) (pe/pesection-virtual-size sc))
+                  (not (fx= (fxand (pe/pesection-characteristics sc) 536870912) 0)))
+             (code-at-p secs rva (fx+ i 1))))))
+
+;; "" when a linked file is an AMD64 PE32+ console program whose entry point is code in the file, else the problem.
+(def- image-problem ((data str)) -> str
+  (let ((r (pe/pe-parse data)))
+    (if (not (res/ok-p r)) (res/err-err r)
+      (let ((coff (pe/pefile-coff (res/ok-val r))) (secs (pe/pefile-sections (res/ok-val r))))
+        (match (pe/pefile-opt (res/ok-val r))
+          ((res/None) "no optional header")
+          ((res/Some opt)
+           (cond ((not (fx= (pe/pecoffheader-machine coff) 34404)) "not an AMD64 image")
+                 ((not (pe/peoptheader-is-pe32-plus opt)) "not a PE32+ image")
+                 ;; IMAGE_FILE_EXECUTABLE_IMAGE without IMAGE_FILE_DLL.
+                 ((not (fx= (fxand (pe/pecoffheader-characteristics coff) 8194) 2)) "not an executable image")
+                 ((or (not (fx= (pe/peoptheader-subsystem opt) 3)) (fx= (pe/peoptheader-entry-rva opt) 0))
+                  "not a console program with an entry point")
+                 ((not (fx> (len secs) 0)) "no sections")
+                 ((not (code-at-p secs (pe/peoptheader-entry-rva opt) 0)) "entry point is not code in the file")
+                 (t ""))))))))
+
+;; A minimal PE32+ console image: 200 bytes of headers and, unless `flags` is 0, a section with these flags that maps the 16
+;; bytes from offset 240 on to RVA 4096, with 8 of them inside its virtual size.
+(def- tiny-image ((entry i64) (flags i64)) -> str
+  (let ((zeros (lambda ((n i64)) -> str (s/repeat (bytes-u32 0) n))))
+    (cat (bytes-u32 23117) (zeros 14) (bytes-u32 64) (bytes-u32 17744)
+         (bytes-u32 (fx+ 34404 (if (fx= flags 0) 0 65536))) (zeros 3) (bytes-u32 2228336)
+         (bytes-u32 523) (zeros 3) (bytes-u32 entry) (zeros 12) (bytes-u32 3) (zeros 10)
+         (if (fx= flags 0) ""
+           (cat ".text" (sub (zeros 1) 0 3) (bytes-u32 8) (bytes-u32 4096) (bytes-u32 16) (bytes-u32 240) (zeros 3)
+                (bytes-u32 flags) (zeros 4))))))
+
+;; The image check accepts a minimal program. It rejects bare headers, and an entry point before, after or in the padding of
+;; the code, or in a section that is only readable (flags 0x40000040, not 0x60000020).
+(def- image-check-ok () -> bool
+  (let ((bad-entry (lambda ((entry i64) (flags i64)) -> bool
+                     (equal (image-problem (tiny-image entry flags)) "entry point is not code in the file"))))
+    (and (equal (image-problem (tiny-image 4096 1610612768)) "") (equal (image-problem (tiny-image 4103 1610612768)) "")
+         (fx= (len (tiny-image 4096 0)) 200) (equal (image-problem (tiny-image 4096 0)) "no sections")
+         (bad-entry 512 1610612768) (bad-entry 8192 1610612768) (bad-entry 4104 1610612768) (bad-entry 4096 1073741888))))
+
+;; Log the problem found in a file and return whether there was none.
+(def- file-ok ((path str) (problem str)) -> bool !io
+  (or (equal problem "") (progn (print-err (cat path ": " problem)) nil)))
+
+;;; Tools -------------------------------------------------------------------------------------------------------
+
+;; Variables of `names` that are set and not empty, but do not name a safe executable.
+(def- bad-overrides ((names (list str))) -> (list str) (!fs-ro !exec)
+  (if (null names) nil
+    (let ((v (env-or (car names) "")) (rest (bad-overrides (cdr names))))
+      (if (or (equal v "") (not (null (safe-override v)))) rest (cons (car names) rest)))))
+
+;; Names in the directories of PATH and in the system directories that sh/which searches first.
+(def- path-names ((dirs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null dirs) acc (path-names (cdr dirs) (append (sys-readdir (car dirs)) acc))))
+
+;; Safe executable named `stem` and a number with the highest number, or `tool`, whose number is `best`.
+(def- newest ((names (list str)) (stem str) (best i64) (tool (? str))) -> (? str) (!fs-ro !exec)
+  (if (null names) tool
+    (let* ((name (car names))
+           (n (or (if (s/starts-with name stem) (s/parse-int-strict (sub name (len stem) (len name))) nil) -1))
+           (hit (if (fx> n best) (sh/which name) nil)))
+      (if (null hit) (newest (cdr names) stem best tool) (newest (cdr names) stem n hit)))))
+
+;; Path of lld-link or lld, plain or with a version such as lld-link-18, or nil.
+(def- find-lld () -> (? str) (!fs-ro !exec)
+  (or (sh/which "lld-link") (sh/which "lld")
+      (let ((names (path-names (append (list "/usr/bin" "/bin" "/usr/local/bin") (s/split-char (env-or "PATH" "") 58)) nil)))
+        (or (newest names "lld-link-" 0 nil) (newest names "lld-" 0 nil)))))
+
+;; Built-in link command, or nil without lld and the MinGW import libraries. Every lld accepts a leading -flavor under any
+;; file name. The stack reserve is the one that `alien --link-exe` asks for.
+(def- lld-command () -> (list str) (!fs-ro !exec)
+  (let ((lld (find-lld)) (libs (mingw-import-libs (or (sh/which "x86_64-w64-mingw32-gcc") "") (list "kernel32" "ws2_32" "bcrypt") nil)))
+    (if (or (null lld) (null libs)) nil
+      (append (list lld "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608") libs))))
+
+;; Server that belongs to the Wine command: beside it, beside the file it links to, or on PATH; "" when absent.
+(def- find-server ((wine str)) -> str (!fs-ro !exec)
+  (or (safe-override (env-or "WINESERVER" "")) (safe-override (cat (sh/dirname wine) "/wineserver"))
+      (safe-override (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver")) (sh/which "wineserver") ""))
+
+;; Locate the tools of the Windows half. bad-overrides has already passed.
+(def- find-tools () -> Tools (!fs-ro !exec)
+  (let* ((own (safe-override (env-or "WIN64_LINK" ""))) (link (if (null own) (lld-command) (list own)))
+         (wine (or (safe-override (env-or "WIN64_RUN" "wine")) "")) (server (if (equal wine "") "" (find-server wine)))
+         (link-gap (if (null link) "linker (WIN64_LINK, or lld-link and x86_64-w64-mingw32-gcc)" "")))
+    (make-tools link wine server link-gap
+      (cond ((equal wine "") "wine (WIN64_RUN)") ((equal server "") "wineserver (WINESERVER)") (t link-gap)))))
+
+;; Link command for one object.
+(def- link-argv ((tools Tools) (obj str) (exe str)) -> (list str)
+  (let ((link (tools-link tools)))
+    (append link (if (null (cdr link)) (list obj exe) (list (cat "/out:" exe) obj)))))
+
+;;; Private Wine prefix -----------------------------------------------------------------------------------------
+
+;; Absolute path of a new private prefix. It lies outside the scratch directory, whose removal is unconditional.
+(def- new-prefix () -> str (!fs-ro !exec)
+  (let ((dir (sh/mktemp-dir "alien-win64-prefix")))
+    (or (sh/abs-path dir) (error (cat "no absolute path for a private Wine prefix: " (str dir))))))
+
+;; Stop the server of a private prefix, wait until it is gone, and only then remove the prefix. Returns "", else why the
+;; prefix is still there. -k exits 1 when no server runs, so only -w proves that none is left. As in run-in, the input is
+;; empty and the output goes through files, here in the prefix: a process that outlives -k would hold a pipe open.
+(def- retire-prefix ((server str) (prefix str)) -> str (!fs-ro !exec !try)
+  (let* ((call (lambda ((secs str) (flag str)) -> (list any)
+                 (let ((r (exec-argv
+                            (limited secs
+                              (list "env" (cat "WINEPREFIX=" prefix) "sh" "-c"
+                                    "exec \"$0\" \"$1\" </dev/null >\"$WINEPREFIX/server$1.out\" 2>\"$WINEPREFIX/server$1.err\""
+                                    server flag)))))
+                   (list (nth 0 r) (cat (nth 2 r) (sh/read-file-or (cat prefix "/server" flag ".err") ""))))))
+         (k (call "10" "-k")) (w (call "20" "-w")))
+    (cond ((not (and (fx>= (nth 0 k) 0) (fx<= (nth 0 k) 1) (fx= (nth 0 w) 0)))
+           (cat "wineserver did not stop: -k exit " (str (nth 0 k)) ", -w exit " (str (nth 0 w)) ", kept " prefix " "
+                (nth 1 k) (nth 1 w)))
+          ((sh/rm-rf prefix) "")
+          (t (cat "could not remove " prefix)))))
+
+;; Write a stand-in for the server: a shell script with this body.
+(def- stand-in ((path str) (body str)) -> bool (!io !exec)
+  (command-ok (list "sh" "-c" "printf '#!/bin/sh\n%s\n' \"$2\" >\"$1\" && chmod +x \"$1\"" "sh" path body)))
+
+;; With stand-ins for the server, a prefix is removed after a clean stop. It is kept after a failed -w, and after a -k that
+;; timed out (124) although -w succeeds.
+(def- retire-ok ((dir str)) -> bool (!io !fs-ro !exec !try)
+  (let ((gone (cat dir "/gone")) (kept (cat dir "/kept")) (late (cat dir "/late")) (server (cat dir "/late-server")))
+    (and (command-ok (list "mkdir" gone kept late)) (stand-in server "[ \"$1\" = -w ] || exit 124")
+         (equal (retire-prefix "true" gone) "") (not (sh/exists-p gone))
+         (s/contains (retire-prefix "false" kept) (cat "kept " kept)) (sh/dir-p kept)
+         (s/contains (retire-prefix server late) (cat "-k exit 124, -w exit 0, kept " late)) (sh/dir-p late))))
+
+;; A -k that returns at once but leaves a detached 10 s child with its stdout and stderr does not delay -w. The stand-in's
+;; -w ends that child, and fails when the child is already gone.
+(def- detached-ok ((dir str)) -> bool (!io !fs-ro !exec !try)
+  (let ((server (cat dir "/detached-server")) (prefix (cat dir "/detached")))
+    (and (command-ok (list "mkdir" prefix))
+         (stand-in server (cat "if [ \"$1\" = -k ]; then sleep 10 & echo $! >\"$WINEPREFIX.pid\"\n"
+                               "else kill \"$(cat \"$WINEPREFIX.pid\")\"; fi"))
+         (let* ((start (sys-time-ns)) (problem (retire-prefix server prefix)) (ms (/ (- (sys-time-ns) start) 1000000)))
+           (or (and (equal problem "") (< ms 2000)) (progn (print-err (cat "stop took " (str ms) " ms " problem)) nil))))))
+
+;; With stand-ins, Wine receives as WINESERVER the exact path that retire-prefix runs, and nothing when there is no server,
+;; also when the caller has set one.
+(def- server-ok ((dir str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((server (cat dir "/stand-in-server")) (prefix (cat dir "/pinned")) (show "printf %s \"${WINESERVER-unset}\"")
+         (rig (make-rig dir prefix nil (make-tools nil "sh" server "" "") nil)))
+    (and (command-ok (list "mkdir" prefix)) (stand-in server "printf %s \"$0\" >\"$WINEPREFIX.server\"")
+         (equal (nth 1 (run-in rig (cat dir "/launcher") "10" (list (tools-wine (rig-tools rig)) "-c" show))) server)
+         (equal (retire-prefix server prefix) "") (equal (sh/read-file-or (cat prefix ".server") "") server)
+         (equal (nth 1 (exec-argv (append (list "env" "WINESERVER=/caller") (server-env "") (list "sh" "-c" show)))) "unset"))))
+
+;;; Skip policy -------------------------------------------------------------------------------------------------
+
+;; Whether a missing linker or Wine must fail, given --no-skip, no-skip-mode-p, REQUIRE_WIN64 and CI.
+(def- strict-wine-p ((flag bool) (no-skip bool) (require str) (ci str)) -> bool
+  (or flag (null (member require (list "" "0"))) (and no-skip (not (equal require "0")) (not (equal ci "true")))))
+
+;; True when each row of (flag no-skip require ci expected) agrees with the policy.
+(def- policy-ok ((rows (list any))) -> bool
+  (or (null rows)
+      (let ((r (car rows)))
+        (and (eq (strict-wine-p (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)) (nth 4 r)) (policy-ok (cdr rows))))))
+
+;; Only CI=true and REQUIRE_WIN64=0 exempt Wine from ALIEN_NO_SKIP, and neither overrides --no-skip.
+(def- policy-rows () -> (list any)
+  (list (list nil nil "" "" nil) (list nil t "" "" t) (list nil t "" "true" nil) (list nil t "" "bogus" t)
+        (list nil t "" "1" t) (list nil t "" "TRUE" t) (list nil t "0" "" nil) (list nil t "0" "bogus" nil)
+        (list nil nil "1" "true" t) (list nil t "1" "true" t) (list t t "" "true" t) (list t t "0" "true" t)))
+
+;;; Checks ------------------------------------------------------------------------------------------------------
+
+;; Record a missing tool: a visible skip, or a failure in strict mode.
+(def- missing-tool ((st (list i64)) (name str) (tool str) (strict bool)) -> (list i64) !io
+  (if strict (tally3-check st (cat name ": " tool " not found") nil) (tally3-skip st name tool)))
+
+;; Check the Linux run and the Win64 object. A linker is enough to link the program and check the image. Only its run needs
+;; Wine, and `live` tells whether the private prefix has booted.
+(def- check-opt ((st (list i64)) (rig Rig) (opt str) (live bool)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((dir (rig-dir rig)) (tools (rig-tools rig))
+         (bin (cat dir "/linux" opt)) (obj (cat dir "/win" opt ".obj")) (exe (cat dir "/win" opt ".exe"))
+         (linux-built (compile-fixture opt (list "--bin" bin)))
+         (st1 (tally3-check st (cat "Linux " opt " builds") linux-built))
+         (st2 (tally3-check st1 (cat "Linux " opt " checksums, spans, I/O and nursery collections")
+                (and linux-built (fixture-ok rig bin nil))))
+         (win-built (and (compile-fixture opt (list "--target" "win64" "--out-obj" obj))
+                         (file-ok obj (object-problem (read-file obj)))))
+         (st3 (tally3-check st2 (cat "Win64 " opt " builds with required COFF imports") win-built))
+         (st4 (tally3-check st3 (cat "Win64 " opt " import check rejects a common symbol")
+                (and win-built (common-rejected (read-file obj)))))
+         (linked (and win-built (equal (tools-link-gap tools) "") (command-ok (limited "20" (link-argv tools obj exe)))
+                      (file-ok exe (image-problem (sh/read-file-or exe "")))))
+         (link-name (cat "Win64 " opt " links as an AMD64 PE32+ program")) (run-name (cat "Win64 " opt " matches Linux"))
+         (st5 (if (equal (tools-link-gap tools) "") (tally3-check st4 link-name linked)
+                (missing-tool st4 link-name (tools-link-gap tools) (rig-strict rig)))))
+    (if (equal (tools-run-gap tools) "")
+      (tally3-check st5 run-name (and live linked (fixture-ok rig exe (list (tools-wine tools)))))
+      (missing-tool st5 run-name (tools-run-gap tools) (rig-strict rig)))))
+
+;; Check both levels.
+(def- check-levels ((st (list i64)) (rig Rig) (live bool)) -> (list i64) (!io !fs-ro !exec !try)
+  (check-opt (check-opt st rig "-O1" live) rig "-O2" live))
+
+;; Boot the private prefix before any measured run, then check both levels.
+(def- check-live ((st (list i64)) (rig Rig)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((r (run-in rig (cat (rig-dir rig) "/boot") "90" (list (tools-wine (rig-tools rig)) "cmd" "/c" "exit 0")))
+         (ok (fx= (nth 0 r) 0)))
+    (if ok nil (print-err (cat "Wine boot exit " (str (nth 0 r)) "\n" (nth 1 r) (nth 2 r))))
+    (check-levels (tally3-check st "private Wine prefix boots" ok) rig ok)))
+
+;; Run every check in `dir` and retire the private prefix on every way out. An error counts as a failure.
+(def- run-checks ((dir str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((tools (find-tools)) (use-wine (equal (tools-run-gap tools) "")) (timer (sh/find-gnu-time))
+         (strict (strict-wine-p (not (null (member "--no-skip" (sys-argv)))) (no-skip-mode-p) (env-or "REQUIRE_WIN64" "")
+                   (env-or "CI" "")))
+         (st0 (tally3-check (list 0 0 0) "skip policy" (policy-ok (policy-rows))))
+         (st1 (tally3-check st0 "private Wine prefix is kept unless its server is gone" (retire-ok dir)))
+         (st1a (tally3-check st1 "a process that outlives wineserver -k does not delay -w" (detached-ok dir)))
+         (st1b (tally3-check st1a "Wine gets the server that stops its prefix" (server-ok dir)))
+         (st1c (tally3-check st1b "image check rejects bare headers and an entry point that is not code" (image-check-ok)))
+         (st2 (if (null timer) (missing-tool st1c "peak RSS below 256 MiB" "GNU time" (no-skip-mode-p)) st1c))
+         (prefix (if use-wine (new-prefix) "")) (rig (make-rig dir prefix timer tools strict))
+         (r (xa-try (lambda () -> (list i64) (if use-wine (check-live st2 rig) (check-levels st2 rig nil)))))
+         (st3 (if (eq (at r 0) 'ok) (at r 1) (tally3-check st2 (str (at r 1)) nil)))
+         (problem (if use-wine (retire-prefix (tools-server tools) prefix) "")))
+    (cond ((not use-wine) st3)
+          ((equal problem "") (tally3-check st3 "private Wine prefix is stopped and removed" t))
+          (t (tally3-check st3 (cat "private Wine prefix: " problem) nil)))))
+
+;; Refuse bad overrides, then run the checks in a private directory whose path is absolute, also for a relative TMPDIR.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((bad (bad-overrides (list "WIN64_LINK" "WIN64_RUN" "WINESERVER"))) (tmp (sh/abs-path (env-or "TMPDIR" "/tmp")))
+         (st (cond ((pairp bad) (tally3-check (list 0 0 0) (cat "not a safe executable: " (string-join bad ", ")) nil))
+                   ((null tmp) (tally3-check (list 0 0 0) "TMPDIR has no absolute path" nil))
+                   (t (sh/with-temp-dir-in tmp "alien-win64-large-buf" run-checks))))
+         (fails (nth 1 st)) (skips (nth 2 st)))
+    (print (cat (cond ((fx> fails 0) "FAILED") ((fx> skips 0) "PASSED-WITH-SKIPS") (t "PASSED"))
+                " win64_large_buf_mem_parity_test PASS=" (str (nth 0 st)) " FAIL=" (str fails) " SKIP=" (str skips)))
+    (if (fx= fails 0) 0 1)))

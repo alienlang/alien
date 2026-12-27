@@ -1,0 +1,186 @@
+;;; Stock fixture for platforms/win64_large_buf_mem_parity_test.aln.
+;;; Each allocation check returns before the next starts, so the heap cap exercises reclamation.
+
+;; A 4 KiB period with NULs and no 0xff, suitable for checksums and bounded searches.
+(def- pattern-byte ((offset i64)) -> i64
+  (let ((i (fxand offset 4095)))
+    (fxand (fxxor (fx* i 29) (fxshr i 4)) 127)))
+
+;; Materialize one period for filling larger buffers.
+(def- make-block ((sb !strbuf) (i i64)) -> str
+  (if (fx= i 4096) (strbuf-to-str sb)
+    (make-block (strbuf-push-byte! sb (pattern-byte i)) (fx+ i 1))))
+
+;; Append a whole number of periods, then the final partial period.
+(def- fill ((sb !strbuf) (block str) (n i64)) -> str
+  (if (fx>= n 4096) (fill (strbuf-push-str! sb block) block (fx- n 4096))
+    (strbuf-to-str (strbuf-push-slice! sb block 0 n))))
+
+;; Verify every byte of a large immutable buffer against the CRC-32 of the periodic input.
+(def- check-bytes ((block str) (n i64) (crc i64)) -> bool
+  (let ((data (fill (strbuf-new (fx+ n 1)) block n)))
+    (and (fx= (len data) n) (fx= (crc32-ieee-str 0 data 0 n) crc))))
+
+;; Fill the packed vector, stamp both ends, and sum all its lanes.
+(def- check-vector ((n i64) (b i64)) -> bool
+  (let* (((v0 !u8-vec) (u8-vec-make n b))
+         ((v1 !u8-vec) (u8-vec-set v0 0 0))
+         ((v2 !u8-vec) (u8-vec-set v1 (fx- n 1) 255)))
+    (and (fx= (u8-vec-len v2) n) (fx= (u8-vec-ref v2 0) 0)
+         (fx= (u8-vec-ref v2 (fx- n 1)) 255)
+         (fx= (u8-vec-sum v2) (fx+ (fx* (fx- n 2) b) 255)))))
+
+;; Churn the 16 MiB and 64 MiB sizes in separate frames so prior objects are unreachable.
+(def- churn ((block str) (round i64)) -> bool
+  (if (fx= round 20) t
+    (and (or (and (check-bytes block 16777216 2837039062)
+                  (check-vector 16777216 (fx+ round 1))
+                  (check-bytes block 67108864 2840226767)
+                  (check-vector 67108864 (fx+ round 101)))
+             (error (cat "large allocation checksum at round " (str round))))
+         (churn block (fx+ round 1)))))
+
+;; Offsets straddle a 4 KiB boundary. Check view length, owner-relative endpoints, and bounded searches.
+(def- view-ok ((src str) (base ext-bytes) (off i64) (n i64)) -> bool
+  (let* ((end (fx+ off n)) (sub (ext-bytes-slice base off n)))
+    (and (fx= (ext-bytes-len sub) n)
+         (or (fx= n 0)
+             (and (fx= (ext-bytes-u8-at sub 0) (pattern-byte off))
+                  (fx= (ext-bytes-u8-at sub (fx- n 1)) (pattern-byte (fx- end 1)))))
+         (if (or (fx< n 65) (fx<= (fxand n 4095) 1))
+           (let ((copy (ext-bytes-to-str sub 0 n)))
+             (and (fx= (bytes-find-byte copy 0 255) -1)
+                  (bytes-span-eq src off copy)
+                  (not (bytes-span-eq src off (bytes-byte 255)))
+                  (or (fx= n 0)
+                      (fx= (bytes-find-byte copy (fx- n 1) (pattern-byte (fx- end 1))) (fx- n 1)))))
+           (fx= (bytes-find-byte-in src (fx- end 1) end (pattern-byte (fx- end 1))) (fx- end 1))))))
+
+;; Longest length in the sweep, 64 bytes past 64 KiB.
+(def- max-length () -> i64 65600)
+
+;; Length after n in the sweep: every length up to 512 and within 64 bytes of a multiple of 4 KiB, and every 61st
+;; between them. A stride of 61 visits every remainder modulo 64, so each vector tail still occurs.
+(def- next-length ((n i64)) -> i64
+  (let ((from-edge (fxand (fx+ n 64) 4095)))
+    (cond
+      ((or (fx< n 512) (fx< from-edge 128)) (fx+ n 1))
+      ((fx< from-edge 4035) (fx+ n 61))
+      (t (fx+ n (fx- 4096 from-edge))))))
+
+;; Number of lengths that the sweep visits from n on.
+(def- count-lengths ((n i64) (seen i64)) -> i64
+  (if (fx> n (max-length)) seen (count-lengths (next-length n) (fx+ seen 1))))
+
+;; Check the swept lengths at this alignment, rotating the destination and protecting both edges.
+(def- sweep-lengths ((src str) (base ext-bytes) (packed u8-vec) (dst !u8-vec) (off i64) (n i64)) -> !u8-vec
+  (if (fx> n (max-length)) dst
+    (let* ((d (fx+ 1 (fxand (fx+ off n) 63)))
+           ((left !u8-vec) (u8-vec-set dst (fx- d 1) 255))
+           ((right !u8-vec) (u8-vec-set left (fx+ d n) 255))
+           ((copied !u8-vec) (u8-vec-copy right d packed off n)))
+      (if (and (view-ok src base off n)
+               (fx= (u8-vec-ref copied (fx- d 1)) 255)
+               (fx= (u8-vec-ref copied (fx+ d n)) 255)
+               (u8-vec-eq-range copied d packed off n)
+               (not (u8-vec-eq-range copied (fx- d 1) packed off 1)))
+        (sweep-lengths src base packed copied off (next-length n))
+        (error (cat "byte span at offset " (str off) ", length " (str n)))))))
+
+;; Retain one destination across every pair of alignment and swept length. It holds the longest span at the highest start,
+;; 64, and the guard byte behind it.
+(def- sweep-offsets ((src str) (base ext-bytes) (packed u8-vec) (dst !u8-vec) (off i64)) -> bool
+  (if (fx= off 4096) (fx= (u8-vec-len dst) (fx+ (max-length) 65))
+    (sweep-offsets src base packed (sweep-lengths src base packed dst off 0) (fx+ off 1))))
+
+;; Keep only a nested view into a large backing string across subsequent collections.
+(def- keep-view ((block str)) -> ext-bytes
+  (let* ((backing (fill (strbuf-new 131072) block 131072))
+         (base (ext-bytes-from-str backing))
+         (inner (ext-bytes-slice base 4093 65537)))
+    (ext-bytes-slice inner 2 4099)))
+
+;; Push just one period at a time without reserving capacity; churn nursery objects during growth.
+(def- grow ((sb !strbuf) (block str) (i i64)) -> str
+  (if (fx= i 4096) (strbuf-to-str sb)
+    (let* ((b (fxand i 255)) (young (u8-vec-make 1024 b)))
+      (if (fx= (u8-vec-sum young) (fx* b 1024))
+        (grow (strbuf-push-str! sb block) block (fx+ i 1))
+        (error (cat "nursery vector checksum at builder chunk " (str i)))))))
+
+;; Write from the end toward the start with a chunk size that shifts the period at each boundary.
+(def- write-chunks ((fd i64) (data str) (end i64)) -> bool !fs
+  (if (fx= end 0) t
+    (let* ((off (if (fx> end 131071) (fx- end 131071) 0)) (chunk (sub data off end)))
+      (and (or (fx= (fd-pwrite fd chunk off) (fx- end off))
+               (error (cat "fd-pwrite at offset " (str off))))
+           (write-chunks fd data off)))))
+
+;; Read back with a different, unaligned chunk size, including the partial final block.
+(def- read-chunks ((fd i64) (data str) (off i64)) -> bool !fs-ro
+  (if (fx= off (len data)) t
+    (let* ((chunk (fd-pread fd 65537 off)) (n (len chunk))
+           (remaining (fx- (len data) off)) (want (if (fx< remaining 65537) remaining 65537)))
+      (and (or (and (fx= n want) (bytes-span-eq data off chunk))
+               (error (cat "fd-pread at offset " (str off))))
+           (read-chunks fd data (fx+ off n))))))
+
+;; FNV-1a checks the entire file independently of the runtime's SHA-256 implementation.
+(def- fnv ((data str) (i i64) (h i64)) -> i64
+  (if (fx= i (len data)) h
+    (fnv data (fx+ i 1) (fxand (fx* (fxxor h (byte data i)) 16777619) 4294967295))))
+
+;; Each positional read can acquire a native handle; test closing and reusing 4096 descriptors.
+(def- reopen ((path str) (round i64)) -> bool (!fs !fs-ro)
+  (if (fx= round 4096) t
+    (let ((fd (fd-open path 0 0)))
+      (and (or (and (fx>= fd 0) (equal (fd-pread fd 1 1) (bytes-byte 29))
+                    (fx= (fd-close fd) 0) (fx= (fd-size fd) -9))
+               (error (cat "descriptor lifecycle at round " (str round))))
+           (reopen path (fx+ round 1))))))
+
+;; Whole-file and positional I/O agree with the deterministic payload and independent digests.
+(def- files ((data str)) -> bool (!fs !fs-ro)
+  (let* ((path "payload.bin")
+         (_ (write-file path data))
+         (first-read (read-file path)))
+    (and (or (equal first-read data) (error "write-file/read-file round trip"))
+         (let* ((_ (write-file path "")) (fd (fd-open path 2 0)))
+           (and (or (fx>= fd 0) (error "fd-open"))
+                (write-chunks fd data (len data))
+                (or (fx= (fd-size fd) (len data)) (error "fd-size"))
+                (or (fx= (fd-fsync fd) 0) (error "fd-fsync"))
+                (read-chunks fd data 0)
+                (or (equal (fd-pread fd 1 (len data)) "") (error "fd-pread at EOF"))
+                (or (fx= (fd-close fd) 0) (error "fd-close"))))
+         (let* ((got (read-file path))
+                (sha (cat (bytes-u64 9580040193368513683) (bytes-u64 5150313571460738796)
+                          (bytes-u64 7441604244355788482) (bytes-u64 9265743239647247424))))
+           (or (and (equal got data) (equal (sha256 got) sha) (fx= (fnv got 0 2166136261) 535600581))
+               (error "file digest")))
+         (reopen path 0))))
+
+;; Print a fixed transcript only after each group has completed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((block (make-block (strbuf-new 4096) 0))
+         (_ (churn block 0))
+         (_ (if (and (check-bytes block 67108865 3648027335) (check-vector 67108865 191)) t
+              (error "allocation above 64 MiB")))
+         (_ (print "allocations=82 bytes=3489660930"))
+         (src (fill (strbuf-new 69696) block (fx+ (max-length) 4096)))
+         (packed (u8-vec-copy-str (u8-vec-make (len src) 0) 0 src))
+         (_ (if (sweep-offsets src (ext-bytes-from-str src) packed (u8-vec-make (fx+ (max-length) 65) 255) 4032) t
+              (error "byte span destination length")))
+         (_ (print (cat "alignment-length-pairs=" (str (fx* 64 (count-lengths 0 0))))))
+         (view (keep-view block))
+         (grown (grow (strbuf-new 0) block 0))
+         (_ (if (and (fx= (len grown) 16777216) (fx= (crc32-ieee-str 0 grown 0 (len grown)) 2837039062)) t
+              (error "grown builder length or CRC-32")))
+         (_ (if (and (fx= (ext-bytes-len view) 4099)
+                     (fx= (ext-bytes-u8-at view 0) (pattern-byte 4095))
+                     (fx= (ext-bytes-u8-at view 4098) (pattern-byte 8193))) t
+              (error "nested view after nursery collections")))
+         (_ (print "builder-bytes=16777216 crc32=2837039062 retained-view=4099"))
+         (_ (files (fill (strbuf-new 8388608) block 8388608))))
+    (print "file-bytes=8388608 positional-writes=65 positional-reads=128 descriptor-cycles=4096 fnv1a=535600581")
+    0))
