@@ -1,0 +1,307 @@
+;;; examples/alien_os/unified_x64/capstone_ktest/kcapstone_w1w2_leaves.aln
+;;; Freestanding MIR-verified Typed Alien-S decisions for the Capstone Wave-1 and Wave-2 kernel tests.
+;;; The test assertions themselves stay in capstone_kt_w1.aln and capstone_kt_w2.aln, whose step table
+;;; capstone_kt_run_s.als executes. This module owns what used to sit between an action and the kernel
+;;; in C: it decodes every action, normalizes its arguments, packs and unpacks trap frames, scans the
+;;; consent table, drives the timer and input state, and performs the checked atomics. C keeps only
+;;; the effects that Typed Alien-S cannot name, namely locks taken with interrupts saved, a few
+;;; privileged instructions, serial output, and one call per kernel entry point.
+;;; Linked strictly into the test kernels, never into a release kernel.
+;;;
+;;; `kt_w1w2_plan` returns an effect code and fills a 12-word descriptor, zeroing it first:
+;;; - 0 none; 1 fail(detail); 2 say(done, has-num, num, text-len); 3 now(wait: 0 none, 1 hlt, 2 pause)
+;;; - 4 clock; 5 timer(0 start+APs, 1 stop, 2 start BSP, 3 reap); 6 spawn(id, parent, parked,
+;;;   inject-cut1, kill-slot, report); 7 wait-ready(id, ms)
+;;; - 8 scheduler(0 set, 1 cut1, 2 wait-transition, slot, arg, frame-lock); 9 mem(slot, op, va, n)
+;;; - 10 copy(to-user, slot, va, len, ctx-offset, use-page); 11 page-pa(slot, va, write)
+;;; - 12 dma-pin(slot, cap, va); 13 frame-call(kind, slot, a, b, x, y, want-rdx, revoke, object)
+;;; - 14 recv(slot); 15 ring(0 push, 1 retire, 2 take, id, gen); 16 ticket(prefill-ring, slot)
+;;; - 17 atomic(sub, slot, v, v2) for kt_w1w2_atomic; 18 svc-ready(slot, obs-va, sg, kill-kind, kill-slot)
+;;; - 19 floor(advance, svn); 20 permit(0 rebind, 1 mint, slot, slot|object<<32, rights)
+;;; - 21 cap32-op(slot, op, x, aux); 22 block(sub, ...); 23 find-live(id); 24 free-count snapshot
+;;; - 25 gpu(sub, ...); 26 wave-2 cap32(lock, sub, ...); 27 input(0 arm, 1 recv, 2 overflow, slot, va)
+;;; Sub-operations of 22, 25 and 26 are documented at their planners below. Every buffer offset and
+;;; ABI constant here is checked against kabi_*.aln by test_kcapstone_w1w2_leaves.aln.
+
+;; Zeroes a whole slice, which is how a test context and a trap frame both start out.
+(def- kt_zero ((s (slice u8 mut))) -> i64
+  (let ((i i64 0))
+    (while (< i (len s))
+      (put! s i 0)
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Fills the nine argument words of a descriptor, so a planner arm reads as one row of arguments.
+(def- kt_args ((d (slice u8 mut)) (a i64) (b i64) (c i64) (e i64) (f i64) (g i64) (h i64) (i i64) (j i64)) -> i64
+  (put-u64! d 0 a)
+  (put-u64! d 8 b)
+  (put-u64! d 16 c)
+  (put-u64! d 24 e)
+  (put-u64! d 32 f)
+  (put-u64! d 40 g)
+  (put-u64! d 48 h)
+  (put-u64! d 56 i)
+  (put-u64! d 64 j)
+  (return 0))
+
+;; Clears a test context and records its mode, or refuses a buffer too short to hold the common header.
+(def kt_w1w2_ctx_init ((ctx (slice u8 mut)) (mode i64)) -> i64
+  (if (or (slice-null? ctx) (< (len ctx) 96)) (return -1))
+  (call-leaf kt_zero ctx)
+  (put-u64! ctx 8 mode)
+  (return 0))
+
+;; Converts a millisecond timeout to timestamp-counter cycles, wrapping exactly as the kernel clock does.
+(def kt_w1w2_ms_cycles ((ms i64) (khz i64)) -> i64
+  (return (* ms khz)))
+
+;; Extracts the domain slot from a spawn handle, or -1 when the spawn itself failed.
+(def kt_w1w2_spawn_slot ((handle i64)) -> i64
+  (return (if (< handle 0) -1 (shr handle 52))))
+
+;; Byte offset of domain slot `s`, or -1 when the slot or the table cannot name a domain.
+(def- kt_dom ((doms (slice u8)) (s i64)) -> i64
+  (return (if (or (slice-null? doms) (< (len doms) 20096) (< s 0) (> s 15)) -1 (* s 1256))))
+
+;; Reads a domain's svc_ready word sequentially consistently, so the ready poll sees the service publish it.
+(def kt_w1w2_svc_ready ((doms (slice u8 mut)) (s i64)) -> i64
+  (let ((o i64 (call-leaf kt_dom doms s)))
+    (return (if (< o 0) 0 (atomic-load-u32 doms (+ o 392))))))
+
+;; Returns the application-processor mask for that many CPUs, and nothing when only the boot CPU runs.
+(def- kt_ap_mask ((cpus i64)) -> i64
+  (return (if (or (< cpus 2) (> cpus 31)) 0 (bit-and (- (shl 1 cpus) 1) -2))))
+
+;; Timer state around the kernel's SMP calls: phase 0 clears the stop word and names the APs to start,
+;; phase 1 publishes the running boot CPU, and phase 2 stops the scheduler and names the APs to stop.
+(def kt_w1w2_timer_state ((st (slice u8 mut)) (percpu (slice u8 mut)) (phase i64) (cpus i64) (start_aps i64)) -> i64
+  (if (or (slice-null? st) (< (len st) 8192) (slice-null? percpu) (< (len percpu) 256)) (return -1))
+  (cond
+    ((= phase 0)
+     (put-u64! st 6144 0)
+     (return (if (= start_aps 0) 0 (call-leaf kt_ap_mask cpus))))
+    ((= phase 1)
+     (atomic-store-rel-u64! percpu 64 0)
+     (atomic-store-rel-u64! percpu 56 1)
+     (return 0))
+    (else
+     (atomic-store-rel-u64! st 6144 1)
+     (return (call-leaf kt_ap_mask cpus)))))
+
+;; Packs a zeroed trap frame: kind 0 carries four syscall arguments in RDI, RSI, RDX and R10, kind 1 is
+;; the non-blocking receive frame, and kind 2 asks for one input event at `a`.
+(def kt_w1w2_frame_pack ((fr (slice u8 mut)) (kind i64) (a i64) (b i64) (x i64) (y i64)) -> i64
+  (if (or (slice-null? fr) (< (len fr) 176)) (return -1))
+  (call-leaf kt_zero fr)
+  (cond
+    ((= kind 1)
+     (put-u64! fr 72 8)
+     (put-u64! fr 136 4194306))
+    ((= kind 2)
+     (put-u64! fr 72 12)
+     (put-u64! fr 80 a)
+     (put-u64! fr 88 1))
+    (else
+     (put-u64! fr 72 a)
+     (put-u64! fr 80 b)
+     (put-u64! fr 88 x)
+     (put-u64! fr 40 y)))
+  (return 0))
+
+;; Reads a trap-frame result word: 0 RAX, 1 RDX, 2 R8, and anything else R10.
+(def kt_w1w2_frame_get ((fr (slice u8)) (which i64)) -> i64
+  (if (or (slice-null? fr) (< (len fr) 176)) (return -1))
+  (return (load-u64 fr (cond ((= which 0) 112) ((= which 1) 88) ((= which 2) 56) (else 40)))))
+
+;; Decodes one Wave-1 action. Block sub-operations: 0 I/O(slot, gen, op, sector, phys), 1 init(gen),
+;; 2 IRQ gate(slot, gen, ack), 3 reset(ms), 4 page memory op(op, phys, value), 5 quarantine report.
+(def- kt_plan_w1 ((ctx (slice u8 mut)) (d (slice u8 mut)) (act i64)) -> i64
+  (let ((a0 i64 (load-u64 ctx 48)) (a1 i64 (load-u64 ctx 56)) (a2 i64 (load-u64 ctx 64))
+        (a3 i64 (load-u64 ctx 72)) (a4 i64 (load-u64 ctx 80)) (a5 i64 (load-u64 ctx 88)))
+    (cond
+      ((<= act 2)
+       (if (= act 1)
+         (progn (call-leaf kt_args d a0 0 0 0 0 0 0 0 0) (return 1))
+         (progn (call-leaf kt_args d (if (= act 0) 1 0) 0 0 160 0 0 0 0 0) (return 2))))
+      ((= act 3)
+       (call-leaf kt_args d (cond ((= a1 2) 1) ((= a1 3) 2) (else 0)) 0 0 0 0 0 0 0 0) (return 3))
+      ((= act 4)
+       (call-leaf kt_args d (if (u<= a0 2) a0 3) 0 0 0 0 0 0 0 0) (return 5))
+      ((= act 5) (call-leaf kt_args d a0 a1 a2 0 0 0 0 0 0) (return 6))
+      ((= act 6) (call-leaf kt_args d a0 a1 0 0 0 0 0 0 0) (return 7))
+      ((= act 7)
+       (call-leaf kt_args d (if (u<= a0 1) a0 2) a1 a2 (if (= a0 3) 1 0) 0 0 0 0 0) (return 8))
+      ((= act 8)
+       (cond
+         ((= a0 0) (call-leaf kt_args d a1 a2 a3 a4 0 0 0 0 0) (return 9))
+         ((u<= a0 2) (call-leaf kt_args d (if (= a0 1) 1 0) a1 a2 a3 1040 0 0 0 0) (return 10))
+         ((= a0 3) (call-leaf kt_args d a1 a2 a3 0 0 0 0 0 0) (return 11))
+         (else (call-leaf kt_args d a1 a2 a3 0 0 0 0 0 0) (return 12))))
+      ((= act 9)
+       (if (= a0 0)
+         (progn (call-leaf kt_args d 0 a1 a2 a3 a4 a5 1 0 0) (return 13))
+         (progn (call-leaf kt_args d a1 0 0 0 0 0 0 0 0) (return 14))))
+      ((= act 10)
+       (call-leaf kt_args d (if (u<= a0 1) a0 2) a1 a2 0 0 0 0 0 0) (return 15))
+      ((= act 11)
+       (if (= a0 6)
+         (progn
+           (put-u64! ctx 48 1)
+           (put-u64! ctx 56 a2)
+           (put-u64! ctx 64 a3)
+           (call-leaf kt_args d 1 a1 0 0 0 0 0 0 0))
+         (call-leaf kt_args d 0 0 0 0 0 0 0 0 0))
+       (return 16))
+      ((= act 12)
+       (cond
+         ((= a0 0) (call-leaf kt_args d 0 a1 0 0 0 0 0 0 0) (return 17))
+         ((= a0 1) (call-leaf kt_args d 1 a1 a2 a3 0 0 0 0 0) (return 17))
+         ((= a0 2) (call-leaf kt_args d 2 0 0 0 0 0 0 0 0) (return 17))
+         ((= a0 4) (call-leaf kt_args d 3 a1 0 0 0 0 0 0 0) (return 17))
+         (else (return 0))))
+      ((= act 13)
+       (cond
+         ((= a0 0) (call-leaf kt_args d a1 a2 a3 a4 a5 0 0 0 0) (return 18))
+         ((u<= a0 2) (call-leaf kt_args d (if (= a0 1) 1 0) a1 0 0 0 0 0 0 0) (return 19))
+         ((= a0 4)
+          (call-leaf kt_args d (if (= a1 0) 0 1) a2 (bit-or a3 (shl (+ 16 a4) 32)) a5 0 0 0 0 0)
+          (return 20))
+         ((= a0 5) (call-leaf kt_args d 0 a2 a3 a4 a5 0 0 1 (+ 16 a1)) (return 13))
+         ((= a0 3) (call-leaf kt_args d 1 a1 13 1 0 0 1 0 0) (return 13))
+         (else (call-leaf kt_args d a1 a2 a3 a4 0 0 0 0 0) (return 21))))
+      ((= act 14)
+       (cond
+         ((= a0 6) (call-leaf kt_args d 5 0 0 0 0 0 0 0 0) (return 22))
+         ((= a0 0) (call-leaf kt_args d 2 a1 a2 a3 a4 a5 0 0 0) (return 13))
+         ((= a0 2) (call-leaf kt_args d 0 a1 a2 a3 a4 a5 0 0 0) (return 22))
+         ((= a0 3) (call-leaf kt_args d 1 a1 0 0 0 0 0 0 0) (return 22))
+         ((= a0 4) (call-leaf kt_args d 2 a1 a2 a3 0 0 0 0 0) (return 22))
+         ((= a0 5) (call-leaf kt_args d 3 a1 0 0 0 0 0 0 0) (return 22))
+         (else (call-leaf kt_args d 4 (- a0 1) a1 a2 0 0 0 0 0) (return 22))))
+      (else (return 0)))))
+
+;; Decodes the Wave-2 display action, choosing the client framebuffer or the trusted overlay band and
+;; its exact byte length. Sub-operations: 0 pixel scan(op, phys, len, argb), 1 read(phys, offset),
+;; 2 commit(slot, cap, which, xy, wh, va), 3 quarantine, 4 takeover(ms).
+(def- kt_plan_gpu ((d (slice u8 mut)) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64
+  (let* ((client i64 (if (and (= a0 1) (!= a1 0)) 1 0))
+         (pa i64 (if (= client 1) 37253120 37515264))
+         (plen i64 (* 320 (* (if (= client 1) 168 32) 4))))
+    (cond
+      ((u<= a0 1) (call-leaf kt_args d 0 a0 pa plen (if (= a0 0) a1 a2) 0 0 0 0))
+      ((= a0 2) (call-leaf kt_args d 1 pa a1 0 0 0 0 0 0))
+      ((= a0 3) (call-leaf kt_args d 2 a1 11 a2 a3 a4 a5 0 0))
+      ((= a0 4) (call-leaf kt_args d 3 0 0 0 0 0 0 0 0))
+      (else (call-leaf kt_args d 4 a1 0 0 0 0 0 0 0)))
+    (return 25)))
+
+;; Decodes the Wave-2 Cap32 action, including whether it needs the permit lock. Sub-operations: 0 syscall,
+;; 1 mint(live-table, slot|object, rights), 2 consume, 3 revoke, 4 consent-ticket memory op, 5 fill and expire.
+(def- kt_plan_cap32 ((d (slice u8 mut)) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64
+  (let ((lock i64 (if (u>= a0 7) 1 0)))
+    (cond
+      ((= a0 8) (call-leaf kt_args d lock 5 0 0 0 0 0 0 0))
+      ((= a0 0) (call-leaf kt_args d lock 0 a1 a2 a3 a4 0 0 0))
+      ((= a0 1) (call-leaf kt_args d lock 1 (if (= a4 0) 0 1) a1 a2 0 0 0 0))
+      ((= a0 2) (call-leaf kt_args d lock 2 a1 a2 0 0 0 0 0))
+      ((= a0 3) (call-leaf kt_args d lock 3 a1 0 0 0 0 0 0))
+      (else (call-leaf kt_args d lock 4 (- a0 4) a1 a2 0 0 0 0)))
+    (return 26)))
+
+;; Decodes one Wave-2 action into the same effect vocabulary Wave-1 uses.
+(def- kt_plan_w2 ((ctx (slice u8 mut)) (d (slice u8 mut)) (act i64)) -> i64
+  (let ((a0 i64 (load-u64 ctx 48)) (a1 i64 (load-u64 ctx 56)) (a2 i64 (load-u64 ctx 64))
+        (a3 i64 (load-u64 ctx 72)) (a4 i64 (load-u64 ctx 80)) (a5 i64 (load-u64 ctx 88)))
+    (cond
+      ((<= act 1)
+       (if (= act 1)
+         (progn (call-leaf kt_args d a0 0 0 0 0 0 0 0 0) (return 1))
+         (progn (call-leaf kt_args d 1 (if (= a0 0) 0 1) a1 192 0 0 0 0 0) (return 2))))
+      ((= act 3)
+       (cond
+         ((= a0 3) (return 4))
+         ((u<= a0 2)
+          (call-leaf kt_args d (if (= a0 2) 3 a0) 0 0 0 0 0 0 0 0) (return 5))
+         (else (call-leaf kt_args d (if (= a0 5) 2 0) 0 0 0 0 0 0 0 0) (return 3))))
+      ((= act 4)
+       (call-leaf kt_args d a0 a1 (if (= a2 1) 1 0) (if (= a2 2) 1 0) a3 1 0 0 0) (return 6))
+      ((= act 5) (call-leaf kt_args d a0 a1 0 0 0 0 0 0 0) (return 7))
+      ((= act 6)
+       (cond
+         ((= a0 0) (call-leaf kt_args d 1 a1 a2 0 0 0 0 0 0) (return 8))
+         ((= a0 1) (call-leaf kt_args d a1 0 0 0 0 0 0 0 0) (return 23))
+         ((= a0 2) (call-leaf kt_args d 4 a1 0 0 0 0 0 0 0) (return 17))
+         ((= a0 3) (call-leaf kt_args d 5 a1 a2 0 0 0 0 0 0) (return 17))
+         (else (return 24))))
+      ((= act 7)
+       (if (= a0 0)
+         (progn (call-leaf kt_args d a1 a2 a3 a4 0 0 0 0 0) (return 9))
+         (progn
+           (call-leaf kt_args d (if (= a0 1) 0 1) a1 a3 a4 a2 (if (= a2 4096) 1 0) 0 0 0)
+           (return 10))))
+      ((= act 8)
+       (if (= a0 0)
+         (progn (call-leaf kt_args d 0 a1 a2 a3 a4 a5 1 0 0) (return 13))
+         (progn (call-leaf kt_args d a1 0 0 0 0 0 0 0 0) (return 14))))
+      ((= act 9) (return (call-leaf kt_plan_gpu d a0 a1 a2 a3 a4 a5)))
+      ((= act 10) (return (call-leaf kt_plan_cap32 d a0 a1 a2 a3 a4)))
+      ((= act 11)
+       (call-leaf kt_args d (if (u<= a0 1) a0 2) a1 a2 0 0 0 0 0 0) (return 27))
+      (else (return 0)))))
+
+;; Plans the next effect of a Wave-1 (wave 1) or Wave-2 script from its context, zeroing the descriptor
+;; first so no argument can leak from an earlier action. An unknown action plans nothing, as it always has.
+(def kt_w1w2_plan ((wave i64) (act i64) (ctx (slice u8 mut)) (d (slice u8 mut))) -> i64
+  (if (or (slice-null? ctx) (< (len ctx) 1168) (slice-null? d) (< (len d) 96)) (return 0))
+  (call-leaf kt_zero d)
+  (return (if (= wave 1) (call-leaf kt_plan_w1 ctx d act) (call-leaf kt_plan_w2 ctx d act))))
+
+;; Performs a planned atomic: 0/4 read svc_ready into out2/out1, 1 publish svc_ready and its version,
+;; 5 store svc_ready alone, 2 read the health state into rc, and 3 pin a domain with one more active syscall.
+(def kt_w1w2_atomic ((ctx (slice u8 mut)) (doms (slice u8 mut)) (kcs (slice u8 mut)) (d (slice u8))) -> i64
+  (if (or (< (len ctx) 96) (< (len kcs) 336) (< (len d) 96)) (return -1))
+  (let* ((sub i64 (load-u64 d 0))
+         (o i64 (call-leaf kt_dom doms (load-u64 d 8))))
+    (if (= sub 2)
+      (progn (put-u64! ctx 16 (atomic-load-u64 kcs 0)) (return 0)))
+    (if (< o 0) (return -1))
+    (cond
+      ((= sub 0) (put-u64! ctx 32 (atomic-load-u32 doms (+ o 392))))
+      ((= sub 4) (put-u64! ctx 24 (atomic-load-u32 doms (+ o 392))))
+      ((= sub 1)
+       (atomic-store-u32! doms (+ o 392) (bit-and (load-u64 d 16) 4294967295))
+       (atomic-store-u64! doms (+ o 408) (load-u64 d 24)))
+      ((= sub 5) (atomic-store-u32! doms (+ o 392) (bit-and (load-u64 d 16) 4294967295)))
+      ((= sub 3) (atomic-xadd-u64! doms (+ o 416) 1))
+      (else (return -1)))
+    (return 0)))
+
+;; Stamps ring entry `i` of the sixteen that fill a domain ring before a ticket expires into it, and
+;; returns nothing once the ring is full or the context cannot hold an entry.
+(def kt_w1w2_ring_entry ((ctx (slice u8 mut)) (i i64)) -> i64
+  (if (or (< (len ctx) 1168) (< i 0) (> i 15)) (return 0))
+  (put-u64! ctx 976 (+ 8192 i))
+  (return 1))
+
+;; Finds the next Cap32 slot from `from` that is not live and prepares its one-shot consent mint in the
+;; two words of `m`, so the caller mints slot after slot under the permit lock until this returns -1.
+(def kt_w1w2_consent_next ((tbl (slice u8)) (from i64) (m (slice u8 mut))) -> i64
+  (if (or (< (len tbl) 1024) (< (len m) 16)) (return -1))
+  (let ((s i64 (if (< from 0) 0 from)))
+    (while (< s 32)
+      (if (= (bit-and (load-u16 tbl (+ (* s 32) 26)) 1) 0)
+        (progn
+          (put-u64! m 0 (bit-or s (shl 9 32)))
+          (put-u64! m 8 (bit-or 1 (shl 3 32)))
+          (return s)))
+      (set! s (+ s 1)))
+    (return -1)))
+
+;; Leaves a domain with restarted input state and an already-expired deadline, which its replacement
+;; must not inherit.
+(def kt_w1w2_inp_arm_finish ((doms (slice u8 mut)) (s i64) (now i64)) -> i64
+  (let ((o i64 (call-leaf kt_dom doms s)))
+    (if (< o 0) (return -1))
+    (put! doms (+ o 440) 1)
+    (atomic-store-rel-u64! doms (+ o 448) (- now 1000))
+    (return 0)))
