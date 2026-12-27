@@ -37,18 +37,34 @@
              (let ((k (utf8-len s i n)))
                (and (fx> k 0) (not (and (fx= k 3) (nonchar-p s i))) (xml-chars-ok s (fx+ i k) n)))))))))
 
+  ;; Value of the base-10 or base-16 digits s[i..j), or -1 on a non-digit. The value stops growing once it passes
+  ;; U+10FFFF, so leading zeros of any length stay exact and a long digit run cannot overflow.
+  (def- xc-digits ((s str) (i i64) (j i64) (base i64) (acc i64)) -> i64
+    (if (fx>= i j)
+      acc
+      (let ((d (if (fx= base 16) (hex-val (byte s i)) (fx- (byte s i) 48))))
+        (if (or (fx< d 0) (fx>= d base))
+          -1
+          (xc-digits s (fx+ i 1) j base (if (fx> acc 1114111) acc (fx+ (fx* acc base) d)))))))
+
+  ;; Code point of the numeric character reference s[i..j] ('&' through ';'), or -1. XML puts no length limit on it.
+  (def- xc-ref-val ((s str) (i i64) (j i64)) -> i64
+    (cond
+      ((and (fx> j (fx+ i 3)) (string-eq-at s i "&#x")) (xc-digits s (fx+ i 3) j 16 0))
+      ((and (fx> j (fx+ i 2)) (string-eq-at s i "&#")) (xc-digits s (fx+ i 2) j 10 0))
+      (t -1)))
+
   ;; Validates the entity reference at s[i] ('&'), returning the index after its ';' or -1.
   (def- xc-entity ((s str) (i i64) (n i64)) -> i64
     (let ((j (if (fx< (fx+ i 1) n) (bytes-find-byte s (fx+ i 1) 59) -1)))
-      (if (or (fx< j 0) (fx> (fx- j i) 12))
-        -1
-        (let ((nm (sub s (fx+ i 1) j)))
-          (cond
-            ((or (equal nm "amp") (equal nm "lt") (equal nm "gt") (equal nm "quot") (equal nm "apos")) (fx+ j 1))
-            ((and (fx> (len nm) 2) (fx<= (len nm) 8) (string-eq-at nm 0 "#x"))
-             (if (xml-code-p (hex-loop nm 2 (len nm) 0)) (fx+ j 1) -1))
-            ((and (fx> (len nm) 1) (string-eq-at nm 0 "#")) (if (xml-code-p (dec-uint (sub nm 1 (len nm)))) (fx+ j 1) -1))
-            (t -1))))))
+      (cond
+        ((fx< j 0) -1)
+        ((fx= (byte s (fx+ i 1)) 35) (if (xml-code-p (xc-ref-val s i j)) (fx+ j 1) -1))
+        ((fx> (fx- j i) 6) -1)
+        (t (let ((nm (sub s (fx+ i 1) j)))
+             (if (or (equal nm "amp") (equal nm "lt") (equal nm "gt") (equal nm "quot") (equal nm "apos"))
+               (fx+ j 1)
+               -1))))))
 
   ;; Advances i past 4-byte runs containing neither pat1 nor pat2 (broadcast 32-bit patterns) via SWAR + ctz.
   (def- skip-not2-u32 ((s str) (i i64) (e i64) (pat1 i64) (pat2 i64)) -> i64
@@ -104,8 +120,7 @@
                          ((equal nm "gt") ">")
                          ((equal nm "quot") "\"")
                          ((equal nm "apos") "'")
-                         ((string-eq-at nm 0 "#x") (utf8-enc (hex-loop nm 2 (len nm) 0)))
-                         (t (utf8-enc (dec-uint (sub nm 1 (len nm))))))))
+                         (t (utf8-enc (xc-ref-val s i (fx- j 1)))))))
              (xc-decode-loop s j e j (cons rep (cons (sub s seg i) acc)))))))
       (t (xc-decode-loop s (fx+ i 1) e seg acc))))
 

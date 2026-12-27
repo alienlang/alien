@@ -704,6 +704,10 @@
       (check "xml-hex-prefix" (xml-bad "<a>&#x0x20;</a>"))
       (check "xml-upper-x" (xml-bad "<a>&#X20;</a>"))
       (check "xml-hex-ok" (fx= (car (xml-counts "<a>&#x20;&#32;</a>")) 1))
+      (check "xml-charref-leading-zeros"
+        (and (equal (xml-counts "<a>&#x000000041;&#00000000000000000000000065;</a>") (cons 1 0))
+             (xml-bad "<a>&#0001114112;</a>") (xml-bad "<a>&#x0000D800;</a>") (xml-bad "<a>&#000;</a>")
+             (equal (xml-counts "<svg><a href=\"jav&#0000000009;ascript:x\"/></svg>") (cons 2 1))))
       (check "xml-comment-dashes" (and (xml-bad "<!-- a -- b --><a/>") (xml-bad "<a><!-- x ---></a>") (fx= (car (xml-counts "<a><!----></a>")) 1)))
       (check "xml-end-tag-space" (and (xml-bad "<a></ a>") (fx= (car (xml-counts "<a></a >")) 1)))
       (check "xml-prefixed-script" (equal (xml-counts "<svg:svg xmlns:svg=\"u\"><svg:script>1</svg:script><SCRIPT/></svg:svg>") (cons 3 2)))
