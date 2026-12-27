@@ -93,19 +93,13 @@
              (e (exp-f64 (f64/ (f64- (cand-val c) l0) temp))))
         (softmax-exps (cdr xs) l0 temp (f64+ z e) (cons (make-cand (cand-id c) e) acc)))))
 
-  ;; Normalize `p_i = e_i / Z`.
-  (def- norm-probs ((xs (list Cand)) (z f64) (acc (list Cand))) -> (list Cand)
+  ;; Normalize `p_i = e_i / Z` while keeping the shortest prefix whose running sum reaches >= top_p
+  ;; (top_p 2.0 keeps every candidate, since the rounded probabilities sum to about 1).
+  (def- filter-top-p ((xs (list Cand)) (top-p f64) (z f64) (sum f64) (acc (list Cand))) -> (list Cand)
     (if (null xs)
       (reverse acc)
-      (let ((c (car xs)))
-        (norm-probs (cdr xs) z (cons (make-cand (cand-id c) (f64/ (cand-val c) z)) acc)))))
-
-  ;; Top-p prefix: keep shortest prefix whose running sum reaches >= top_p (or all if rounding stays below).
-  (def- filter-top-p ((xs (list Cand)) (top-p f64) (sum f64) (acc (list Cand))) -> (list Cand)
-    (if (null xs)
-      (reverse acc)
-      (let* ((c (car xs)) (s1 (f64+ sum (cand-val c))) (a1 (cons c acc)))
-        (if (f64-ge s1 top-p) (reverse a1) (filter-top-p (cdr xs) top-p s1 a1)))))
+      (let* ((c (car xs)) (v (f64/ (cand-val c) z)) (s1 (f64+ sum v)) (a1 (cons (make-cand (cand-id c) v) acc)))
+        (if (f64-ge s1 top-p) (reverse a1) (filter-top-p (cdr xs) top-p z s1 a1)))))
 
   ;; Min-p filter: keep candidates with `p_i >= min_p * p_0`.
   (def- filter-min-p ((xs (list Cand)) (thresh f64) (acc (list Cand))) -> (list Cand)
@@ -238,8 +232,7 @@
                           (seed-lo i64) (seed-hi i64) (pos-lo i64) (pos-hi i64)) -> (pair i64 i64)
     (let* ((l0 (cand-val (car kept-k)))
            (sm (softmax-exps kept-k l0 temp 0.0 nil))
-           (probs (norm-probs (cdr sm) (car sm) nil))
-           (kept-p (if (f64= top-p 1.0) probs (filter-top-p probs top-p 0.0 nil)))
+           (kept-p (filter-top-p (cdr sm) (if (f64= top-p 1.0) 2.0 top-p) (car sm) 0.0 nil))
            (p0 (cand-val (car kept-p)))
            (kept-m (if (f64= min-p 0.0) kept-p (filter-min-p kept-p (f64* min-p p0) nil)))
            (tot (sum-probs kept-m 0.0))
