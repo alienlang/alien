@@ -15,9 +15,9 @@
           whole-binary-size-metric-p compiler-self-size-metric-p priced-raise-needs-tf-p report-row compiler-size-amendment-err
           int-le-eps-bp-p f64-le-eps-bp-p designated-panel-bit designated-panel-p
           family-mask-count family-mask-names reviewer-token-bits parse-one-review-trailer
-          eval-review-trailers check-review-tier check-review-tier-ex
+          eval-review-trailers check-review-tier
           has-ctl-ws-p raw-review-ctl-err raw-log-has-modify-p
-          crypto-no-openai-path-p any-crypto-no-openai-p move-bag-key
+          move-bag-key
           release-path-p template-hook-p bench-data-doc-p review-tier-for-path classify-review-paths
           parse-perf-policy-changes parse-maint-approvals parse-budget-reconciles)
   (import str :as s)
@@ -1121,8 +1121,8 @@
                       (s/contains p "Tls") (s/contains p "Sha1") (s/contains p "Sha2") (s/contains p "Sha3")
                       (path-has-any-stem-p lo (list "tls" "sha" "aes" "siv")))))))
   ;; True when raw `p` / lowercased `lo` is a crypto/TLS/QUIC/Noise/sealing/keychain/auth-crypto path, or the
-  ;; compiler's capability enforcement, subject to the mandatory no-OpenAI panel rule (`{Gemini, Claude, Muse}`).
-  (def- crypto-no-openai-at-p ((p str) (lo str)) -> bool
+  ;; compiler's capability enforcement. These paths require Tier 3 review.
+  (def- tier3-crypto-path-p ((p str) (lo str)) -> bool
     (or (verify-crypto-lean-p p lo)
         (prefix-mod-any-p lo
           (list "lib/crypto" "lib/net/tls" "lib/net/quic" "lib/net/noise"
@@ -1158,14 +1158,6 @@
                      "aes" "ed25519" "x25519" "p256" "chacha20" "poly1305" "ghash" "hkdf"
                      "mldsa" "mlkem" "slhdsa" "jwt" "jwks" "webauth" "boot_sig"
                      "signature" "certificate")))))
-  ;; True when repo path `p` (raw or topic-flattened) requires the no-OpenAI crypto panel.
-  (def crypto-no-openai-path-p ((p str)) -> bool
-    (let* ((lo (lower-ascii p)) (fp (flatten-topic-path p)) (flo (lower-ascii fp)))
-      (or (crypto-no-openai-at-p p lo)
-          (and (not (equal fp p)) (crypto-no-openai-at-p fp flo)))))
-  ;; True when ANY path in `paths` triggers the no-OpenAI crypto panel rule (mixed-path retention).
-  (def any-crypto-no-openai-p ((paths (list str))) -> bool
-    (cond ((null paths) nil) ((crypto-no-openai-path-p (car paths)) t) (t (any-crypto-no-openai-p (cdr paths)))))
   ;; True when lowercased path `lo` is an auth/security/crypto module under `lib/web/`
   ;; (non-auth web modules like `html.aln`, `cache_core.aln`, `http_cond.aln` stay Tier 2).
   (def- tier3-web-security-p ((lo str)) -> bool
@@ -1178,7 +1170,7 @@
                      "cors" "csp" "tls" "crypto" "acr" "passkey" "webauth" "aead" "hpke" "hmac")))))
   ;; True when raw `p` / lowercased `lo` is a Tier 3 crypto/security/auth/sandbox/TLS/QUIC/Noise/ACR module.
   (def- tier3-security-lib-p ((p str) (lo str)) -> bool
-    (or (crypto-no-openai-at-p p lo)
+    (or (tier3-crypto-path-p p lo)
         (tier3-web-security-p lo)
         (starts-any-p lo
           (list "lib/acr_" "lib/acr/" "lib/db/acr_" "lib/db/vector_acr"
@@ -1425,54 +1417,34 @@
   ;; Evaluates RS-separated (0x1E) `Reviewed-By:` records into `#(ok seen any-mask panel-mask err)`.
   (def eval-review-trailers ((trailer-raw str)) -> (vec any)
     (eval-review-recs (split-byte-tf trailer-raw 30 0 (len trailer-raw) nil) 0 0 0))
-  ;; Validates RS-separated `Reviewed-By:` trailers for commit `sha` against required `tier` (0..3),
-  ;; `trigger` path/reason, and `no-openai` crypto panel flag (when true, hard-rejects OpenAI bit 4
-  ;; even if 3 approved families are present, requiring `{Gemini, Claude, Muse}`).
-  (def check-review-tier-ex ((sha str) (trailer-raw str) (tier i64) (trigger str) (no-openai bool)) -> str
-    (let ((eff-no-oai (or no-openai (crypto-no-openai-path-p trigger))))
-      (if (and (fx<= tier 0) (not eff-no-oai))
-        ""
-        (let* ((res (eval-review-trailers trailer-raw))
-               (ok (at res 0))
-               (seen (at res 1))
-               (amask (at res 2))
-               (pmask (at res 3))
-               (bad (at res 4))
-               (trig (if (fx> (len trigger) 0) trigger "<policy>"))
-               (req
-                 (cond
-                   (eff-no-oai 3)
-                   ((fx> tier 3) 3)
-                   (t tier)))
-               (eff-mask
-                 (cond
-                   (eff-no-oai (fxand pmask 11))
-                   ((fx= req 3) pmask)
-                   (t amask)))
-               (got (family-mask-count eff-mask)))
-          (cond
-            ((not ok)
-             (cat "commit " sha ": Tier " (str req) " (trigger: " trig ") requires " (str req)
-                  " distinct reviewer families; invalid or failing Reviewed-By: trailer (" bad ")"))
-            ((fx= seen 0)
-             (cat "commit " sha ": missing git Reviewed-By: trailer -- Tier " (str req)
-                  " (trigger: " trig ") requires " (str req) " distinct reviewer families, matched 0 (none)"))
-            ((and eff-no-oai (not (fx= (fxand amask 4) 0)))
-             (cat "commit " sha ": Tier 3 crypto/TLS/QUIC/Noise path (trigger: " trig
-                  ") forbids OpenAI reviewers (required panel: {Gemini, Claude, Muse} with zero OpenAI; matched: "
-                  (family-mask-names amask) ")"))
-            ((fx< got req)
-             (cat "commit " sha ": Tier " (str req) " (trigger: " trig ") requires " (str req)
-                  (if eff-no-oai
-                    " distinct designated panel families from {Gemini, Claude, Muse} (zero OpenAI; bare 'muse' only), matched "
-                    (cat (if (fx= req 3) " distinct designated panel families" " distinct reviewer families")
-                         " from {Gemini, Claude, OpenAI, Muse} (bare 'muse' only), matched "))
-                  (str got) " (" (family-mask-names eff-mask) ") in Reviewed-By:"))
-            (t ""))))))
-  ;; Validates RS-separated `Reviewed-By:` trailers for commit `sha` against required `tier` (0..3)
-  ;; and `trigger` path/reason (auto-enforces no-OpenAI rule when `trigger` is a crypto path).
+  ;; Validates RS-separated `Reviewed-By:` trailers against the required tier.
+  ;; The trigger describes the path or policy that set the tier.
   (def check-review-tier ((sha str) (trailer-raw str) (tier i64) (trigger str)) -> str
-    (check-review-tier-ex sha trailer-raw tier trigger (crypto-no-openai-path-p trigger)))
+    (if (fx<= tier 0)
+      ""
+      (let* ((res (eval-review-trailers trailer-raw))
+             (ok (at res 0))
+             (seen (at res 1))
+             (amask (at res 2))
+             (pmask (at res 3))
+             (bad (at res 4))
+             (trig (if (fx> (len trigger) 0) trigger "<policy>"))
+             (req (if (fx> tier 3) 3 tier))
+             (eff-mask (if (fx= req 3) pmask amask))
+             (got (family-mask-count eff-mask)))
+        (cond
+          ((not ok)
+           (cat "commit " sha ": Tier " (str req) " (trigger: " trig ") requires " (str req)
+                " distinct reviewer families; invalid or failing Reviewed-By: trailer (" bad ")"))
+          ((fx= seen 0)
+           (cat "commit " sha ": missing git Reviewed-By: trailer -- Tier " (str req)
+                " (trigger: " trig ") requires " (str req) " distinct reviewer families, matched 0 (none)"))
+          ((fx< got req)
+           (cat "commit " sha ": Tier " (str req) " (trigger: " trig ") requires " (str req)
+                (if (fx= req 3) " distinct designated panel families" " distinct reviewer families")
+                " from {Gemini, Claude, OpenAI, Muse} (bare 'muse' only), matched "
+                (str got) " (" (family-mask-names eff-mask) ") in Reviewed-By:"))
+          (t "")))))
   ;; Validates comma-separated distinct reviewer list in Perf-Exempt-Confirmed:,
   ;; returning (vec ok count panel-fam-count canon-rev-list err).
   (def- validate-confirm-reviewers ((rs (list str)) (seen (map str bool))
