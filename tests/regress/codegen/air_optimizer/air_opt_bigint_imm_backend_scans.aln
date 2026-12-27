@@ -1,0 +1,48 @@
+;; regress: modes=o1,o2,gc64k,eval,a64,notc
+;; BigInt integer immediates must not reach fixnum operations in the x86-64
+;; vector-offset fold, the -O2 equality bitmask fold, or the AArch64 f32
+;; quieting scan. Normal shifts and f32 constants keep their exact results.
+
+;; Sum an i64 vector so the x86-64 vector-offset fold scans the caller.
+(def big-sm ((v &i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (i64-vec-len v)) acc (big-sm v (fx+ i 1) (fx+ acc (i64-vec-ref v i)))))
+
+;; Shift by counts past both fixnum ends, by 2^62, and by an ordinary count.
+(def big-h ((v &i64-vec) (x i64))
+  (list (big-sm v 0 0)
+        (u64-shl (u64-xor x 7) 12345678901234567890)
+        (u64-shl (u64-xor x 7) 4611686018427387904)
+        (u64-shl (u64-xor x 7) -12345678901234567890)
+        (u64-shl (u64-xor x 7) 1152921504606846976)
+        (u64-shl (u64-xor x 7) -1152921504606846977)
+        (u64-shl (u64-xor x 7) 2)))
+
+;; Do enough loop work that the equality arms below cannot become selects.
+(def big-lp ((i i64) (acc i64)) -> i64 (if (fx>= i 100) acc (big-lp (fx+ i 1) (fx+ acc i))))
+
+;; Mark a bitmask hit with the plain loop sum.
+(def big-yes ((x i64)) -> i64 (fx+ (big-lp 0 0) x))
+
+;; Mark a bitmask miss far away from every hit value.
+(def big-no ((x i64)) -> i64 (fx+ (big-lp 0 1000) x))
+
+;; Test a shifted scrutinee against same-target multiples of eight.
+(def big-mask ((x i64)) -> i64
+  (let ((s (u64-shl (u64-xor x 7) 4611686018427387908)))
+    (if (or (u64= s 0) (u64= s 128) (u64= s 256) (u64= s 384)) (big-yes x) (big-no x))))
+
+;; Add raw f32 constants whose integer immediates sit above the fixnum range.
+(def big-f32 ((i i64) (n i64) (a &f32-vec) (d !f32-vec)) -> !f32-vec
+  (if (fx>= i n)
+    d
+    (big-f32 (fx+ i 1) n a
+      (f32-vec-set d i
+        (f64+ (f64+ (f32-vec-ref a i) (f32-bits->f64 (u64+ 4611686019492741120 0)))
+              (f32-bits->f64 (u64+ 4611686020574871552 0)))))))
+
+;; Run every BigInt immediate shape and return exact integer and f32 bits.
+(def main ()
+  (let ((r (big-f32 0 4 (f32-vec-from-list (list 1.0 2.0 3.0 4.0)) (f32-vec-make 4 0.0))))
+    (list (big-h (i64-vec-from-list (list 10 20 12)) 3)
+          (list (big-mask 7) (big-mask 15) (big-mask 1) (big-mask 23))
+          (list (f64->f32-bits (f32-vec-ref r 0)) (f64->f32-bits (f32-vec-ref r 3))))))

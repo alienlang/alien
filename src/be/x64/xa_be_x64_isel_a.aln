@@ -901,7 +901,7 @@
              (eq (xa-air-v-op-tag (nth 1 a)) 'imm-i)
              (equal (str (xa-air-v-val-type (xa-air-v-op-arg1 (car a)) valtbl)) "i64"))
       (let ((sc (xa-air-v-op-arg1 (nth 1 a))))
-        (if (and (numberp sc) (fx>= sc 1) (fx<= sc 3))
+        (if (and (xa-air-s3-fixnum-p sc) (fx>= sc 1) (fx<= sc 3))
           (cons (xa-air-v-dst-name (car dsts)) (cons (xa-air-v-op-arg1 (car a)) sc))
           nil))
       nil)))

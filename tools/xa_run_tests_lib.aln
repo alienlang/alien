@@ -212,6 +212,7 @@
       "tests/compiler/driver/p7_headroom_warn_unreach_test.aln"
       "tests/compiler/codegen/m8_opt_diff_fuzz_test.aln"
       "tests/compiler/codegen/m8_irv_parity_wasm_test.aln"
+      "tests/compiler/codegen/bigint_imm_backend_scans_test.aln"
       "tests/multi_target/lib_objects/m8_xao_wasm_stack_warn_test.aln" "tests/multi_target/aarch64/p9_a64_lib_simd_ffi_test.aln"
       "tests/multi_target/wasm32/p9_wasm_frame_f64_acr_obj_test.aln"
       "tests/compiler/loops/m8_simd_copy_bce_a64_test.aln"
