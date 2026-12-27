@@ -1360,10 +1360,10 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-1-light.svg"><img src="docs/assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-2-light.svg"><img src="docs/assets/bench/db-2-light.svg" alt="AlienDB: 50k Secondary Index (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-3-light.svg"><img src="docs/assets/bench/db-3-light.svg" alt="AlienDB: 1M Columnar Agg (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db-4-light.svg"><img src="docs/assets/bench/db-4-light.svg" alt="AlienDB: 50k Bulk Load (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db/db-1-light.svg"><img src="docs/assets/bench/db/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db/db-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db/db-2-light.svg"><img src="docs/assets/bench/db/db-2-light.svg" alt="AlienDB: 50k Secondary Index (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db/db-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db/db-3-light.svg"><img src="docs/assets/bench/db/db-3-light.svg" alt="AlienDB: 1M Columnar Agg (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db/db-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db/db-4-light.svg"><img src="docs/assets/bench/db/db-4-light.svg" alt="AlienDB: 50k Bulk Load (ms)" width="390"></picture>
 </p>
 
 <details>
@@ -1570,10 +1570,10 @@ It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2
   - Parquet, Arrow IPC, Iceberg v2, and Nimble-compatible columnar codecs (bidirectional PyArrow Parquet/Arrow interop, DuckDB/`chdb` Parquet read parity), plus **26** verified PTX kernels
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-1-light.svg"><img src="docs/assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-2-light.svg"><img src="docs/assets/bench/dw-2-light.svg" alt="AlienDW Q3: Top-20 Group-By (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-3-light.svg"><img src="docs/assets/bench/dw-3-light.svg" alt="AlienDW Q4: Star Hash Join (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/dw-4-light.svg"><img src="docs/assets/bench/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db/dw-1-light.svg"><img src="docs/assets/bench/db/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db/dw-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db/dw-2-light.svg"><img src="docs/assets/bench/db/dw-2-light.svg" alt="AlienDW Q3: Top-20 Group-By (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db/dw-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db/dw-3-light.svg"><img src="docs/assets/bench/db/dw-3-light.svg" alt="AlienDW Q4: Star Hash Join (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/db/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/db/dw-4-light.svg"><img src="docs/assets/bench/db/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
 </p>
 
 **Start here:** **[AlienDW User Guide](docs/dw.md)**

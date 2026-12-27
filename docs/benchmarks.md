@@ -1983,10 +1983,10 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 - **Alien-ML on NVIDIA A100-80GB & 4xA100-40GB** ([single-GPU JSON](../bench/ml/results/results_a100_infer.json), [multi-GPU JSON](../bench/ml/results/results_a100_multigpu.json), [ML Internals](ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels)):
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-1-light.svg"><img src="assets/bench/ml-a100-1-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-2-light.svg"><img src="assets/bench/ml-a100-2-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Prefill S=512 (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-3-light.svg"><img src="assets/bench/ml-a100-3-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Batched Decode B=8 (ms/step)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-4-light.svg"><img src="assets/bench/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-a100-1-light.svg"><img src="assets/bench/ml/ml-a100-1-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-a100-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-a100-2-light.svg"><img src="assets/bench/ml/ml-a100-2-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Prefill S=512 (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-a100-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-a100-3-light.svg"><img src="assets/bench/ml/ml-a100-3-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Batched Decode B=8 (ms/step)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-a100-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-a100-4-light.svg"><img src="assets/bench/ml/ml-a100-4-light.svg" alt="Alien-ML 4xA100: Multi-GPU TP and FSDP Training (ms)" width="390"></picture>
 </p>
 
 - **AlienDB vs. 6 Open-Source Databases** ([raw JSON](../bench/db/results.json),
@@ -2045,10 +2045,10 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-1-light.svg"><img src="assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-2-light.svg"><img src="assets/bench/db-2-light.svg" alt="AlienDB: 50k Secondary Index (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-3-light.svg"><img src="assets/bench/db-3-light.svg" alt="AlienDB: 1M Columnar Agg (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-4-light.svg"><img src="assets/bench/db-4-light.svg" alt="AlienDB: 50k Bulk Load (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-1-light.svg"><img src="assets/bench/db/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-2-light.svg"><img src="assets/bench/db/db-2-light.svg" alt="AlienDB: 50k Secondary Index (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-3-light.svg"><img src="assets/bench/db/db-3-light.svg" alt="AlienDB: 1M Columnar Agg (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-4-light.svg"><img src="assets/bench/db/db-4-light.svg" alt="AlienDB: 50k Bulk Load (ms)" width="390"></picture>
 </p>
 
 - **AlienWeb vs. C, Go & Node.js** ([raw JSON](../bench/web/results.json), [AlienWeb Internals](web-internals.md#benchmarks-and-tuning)):
@@ -2068,10 +2068,10 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     - **Edge Wasm footprint:** stripped `AlienDW-Lite` Wasm32 is **16.2 KiB** `gzip -9 -n` (`42.1 KiB` raw, **>800x** smaller than DuckDB-Wasm)
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-1-light.svg"><img src="assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-2-light.svg"><img src="assets/bench/dw-2-light.svg" alt="AlienDW Q3: Top-20 Group-By (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-3-light.svg"><img src="assets/bench/dw-3-light.svg" alt="AlienDW Q4: Star Hash Join (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-4-light.svg"><img src="assets/bench/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/dw-1-light.svg"><img src="assets/bench/db/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/dw-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/dw-2-light.svg"><img src="assets/bench/db/dw-2-light.svg" alt="AlienDW Q3: Top-20 Group-By (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/dw-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/dw-3-light.svg"><img src="assets/bench/db/dw-3-light.svg" alt="AlienDW Q4: Star Hash Join (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/dw-4-light.svg"><img src="assets/bench/db/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
 </p>
 
 - **AlienTouch clean compilation and stripped sizes:** The [native codegen benchmark](../bench/touch/README.md) measures AlienPic and PulseFeed across direct ARM64, C11, Swift, and Kotlin. It separates object emission from executable and APK builds, and Linux instruction counts from wall-clock runs.

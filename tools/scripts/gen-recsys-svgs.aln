@@ -153,7 +153,7 @@
 (def- fmt-range ((s any) (mid str)) -> str
   (cat (fmt-x (at s 0)) "-" (fmt-x (at s 1)) mid " (" (fmt-wtl s) ")"))
 
-;; Renders a complete 386x416 Light-mode panel SVG matching docs/assets/bench/ml-a100-*.svg.
+;; Renders a complete 386x416 Light-mode panel SVG matching docs/assets/bench/ml/ml-a100-*.svg.
 (def- render-panel ((title str) (desc str) (rows (list any)) (b1 str) (b2 str)) -> str
   (render-panel-h title desc (mdot-leg "Best PyTorch") rows b1 b2 416 43.5))
 

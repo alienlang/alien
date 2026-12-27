@@ -96,10 +96,10 @@ Linked only when imported (opt-in modules import core, never the reverse):
 ## Headline Benchmarks (7 Databases + Mobile & Wasm32)
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-1-light.svg"><img src="assets/bench/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-2-light.svg"><img src="assets/bench/db-2-light.svg" alt="AlienDB: 50k Secondary Index (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-3-light.svg"><img src="assets/bench/db-3-light.svg" alt="AlienDB: 1M Columnar Agg (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db-4-light.svg"><img src="assets/bench/db-4-light.svg" alt="AlienDB: 50k Bulk Load (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-1-light.svg"><img src="assets/bench/db/db-1-light.svg" alt="AlienDB: 500k PK Lookup (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-2-light.svg"><img src="assets/bench/db/db-2-light.svg" alt="AlienDB: 50k Secondary Index (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-3-light.svg"><img src="assets/bench/db/db-3-light.svg" alt="AlienDB: 1M Columnar Agg (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/db/db-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/db/db-4-light.svg"><img src="assets/bench/db/db-4-light.svg" alt="AlienDB: 50k Bulk Load (ms)" width="390"></picture>
 </p>
 
 - **In-memory & columnar OLTP/OLAP:** Beats SQLite 3, PostgreSQL 17.2, DuckDB, RocksDB, LMDB, and LevelDB across primary-key lookup, secondary index scans, bulk load, and columnar aggregation ([`bench/db/results.json`](../bench/db/results.json)).

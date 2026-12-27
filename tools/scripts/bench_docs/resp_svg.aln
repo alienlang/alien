@@ -73,11 +73,10 @@
   (def svg-to-dark (svg)
     (svg-dark-loop svg 0 (len svg) 0 (dark-hex-map) nil))
 
-  ;; Panel stems still linked from README.md: they stay flat under bench-dir until the README.md owner
-  ;; repoints them (see the Wave 2B docs/assets reorganization); every other stem lives in a domain subdir.
+  ;; README.md panel stems that stay flat under bench-dir until the README.md owner repoints them
+  ;; (see the Wave 2B docs/assets reorganization); every other stem lives in a domain subdir.
   (def- readme-pinned-stem-p (stem)
-    (or (s/starts-with stem "db-") (s/starts-with stem "dw-") (s/starts-with stem "ml-a100-")
-        (s/starts-with stem "ml-overview-") (equal stem "lang-compile") (equal stem "lang-parse") (equal stem "conc-2")
+    (or (s/starts-with stem "ml-overview-") (equal stem "lang-compile") (equal stem "lang-parse") (equal stem "conc-2")
         (equal stem "mvc-1") (equal stem "mvc-3") (equal stem "te-1") (equal stem "te-5")
         (equal stem "web-2") (equal stem "web-3")
         (equal stem "os-den-1") (equal stem "os-den-3") (equal stem "os-kvm-1") (equal stem "os-kvm-3")))
@@ -87,6 +86,7 @@
     (cond
       ((s/starts-with stem "conc-") "conc")
       ((s/starts-with stem "crypto-") "crypto")
+      ((or (s/starts-with stem "db-") (s/starts-with stem "dw-")) "db")
       ((s/starts-with stem "ml-recsys-") "ml/recsys")
       ((s/starts-with stem "ml-tabular-") "ml/tabular")
       ((s/starts-with stem "ml-") "ml")
