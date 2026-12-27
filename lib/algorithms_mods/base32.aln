@@ -1,0 +1,201 @@
+;;; lib/algorithms_mods/base32.aln -- RFC 4648 Section 6 Base32 for secrets (alphabet A-Z 2-7)
+;;;
+;;; 100% pure (`--caps none --strict-types`), zero external dependencies.
+;;; For TOTP secrets and recovery keys. Written so that branches and memory addresses do not depend on the secret text.
+;;; The static check in secret_codec_ct_test.aln reads compiler dumps at -O1 and -O2 for x86-64 and AArch64 of a copy
+;;; with some parts replaced. That is close to but not the same as the shipped code, and -Os is not covered. This is no
+;;; guarantee about timing. Treated as public: the length of the input, the number of symbols and padding characters,
+;;; and the final verdict. Only `ct-verdict` and `ct-count` make them so, and the check replaces those two functions.
+
+(module base32
+  (import result :as res)
+  (export base32-encode-ct base32-decode-ct base32-pads-ct base32-strip-ct base32-read-kit-ct ct-verdict
+          KIT-ERR-SHORT KIT-ERR-CHAR KIT-ERR-MANY-CHAR KIT-ERR-MANY KIT-ERR-FEW KIT-ERR-BITS)
+
+  ;; 0 when lo <= c <= hi, else -1.
+  (def- out-of ((c i64) (lo i64) (hi i64)) -> i64 (fxshr (fxor (fx- c lo) (fx- hi c)) 60))
+
+  ;; Five-bit value of a symbol, or -1. Each range yields its value inside and -1 outside, so AND keeps the match.
+  ;; upper is -1 to accept upper case only, 0 to accept both cases.
+  ;; ct-check: 0x
+  (def- sym-val ((c i64) (upper i64)) -> i64
+    (fxand (fxand (fxor (out-of c 65 90) (fx- c 65)) (fxor (fxor (out-of c 97 122) upper) (fx- c 97)))
+           (fxor (out-of c 50 55) (fx- c 24))))
+
+  ;; Symbol of a five-bit value: 'A' + v, less 41 from 26 on to reach '2'.
+  ;; ct-check: 0x
+  (def- sym-ch ((v i64)) -> i64 (fx- (fx+ v 65) (fxand (fxshr (fx- 25 v) 60) 41)))
+
+  ;; Append symbols j..end-1 of the 40-bit group w, with '=' from symbol k on.
+  (def- push-syms ((out !strbuf) (w i64) (j i64) (k i64) (end i64)) -> !strbuf
+    (if (fx>= j end) out
+      (push-syms (strbuf-push-byte! out (if (fx< j k) (sym-ch (fxand (fxshr w (fx- 35 (fx* 5 j))) 31)) 61))
+                 w (fx+ j 1) k end)))
+
+  ;; Big-endian value of s[i..e), shifted left by one zero byte for each missing byte up to five.
+  (def- group-of ((s str) (i i64) (e i64) (left i64) (w i64)) -> i64
+    (if (fx= left 0) w
+      (group-of s (fx+ i 1) e (fx- left 1) (fxor (fxshl w 8) (if (fx< i e) (byte s i) 0)))))
+
+  ;; Encode s[i..n) in groups of five bytes.
+  (def- encode-loop ((out !strbuf) (s str) (i i64) (n i64) (pad? bool)) -> str
+    (if (fx>= i n) (strbuf-to-str out)
+      (let* ((rem (fx- n i)) (k (if (fx>= rem 5) 8 (fx/ (fx+ (fx* 8 rem) 4) 5))))
+        (encode-loop (push-syms out (group-of s i n 5 0) 0 k (if pad? 8 k)) s (fx+ i 5) n pad?))))
+
+  ;; Upper-case Base32 of secret bytes, with '=' padding when pad? is set.
+  ;; ct-check: 0s
+  (def base32-encode-ct ((data str) (pad? bool)) -> str
+    (let ((n (len data)))
+      (encode-loop (strbuf-new (if pad? (fx* 8 (fx/ (fx+ n 4) 5)) (fx/ (fx+ (fx* 8 n) 4) 5))) data 0 n pad?)))
+
+  ;; Make a finished verdict public.
+  (def ct-verdict ((x i64)) -> i64 x)
+  ;; Make a count of symbols or padding characters public.
+  (def- ct-count ((x i64)) -> i64 x)
+
+  ;; b when m is -1, a when m is 0.
+  (def- pick ((m i64) (a i64) (b i64)) -> i64 (fxxor a (fxand m (fxxor a b))))
+
+  ;; -1 when x is not zero, else 0, for x >= 0.
+  (def- some-of ((x i64)) -> i64 (fxshr (fx- 0 x) 60))
+
+  ;; Value of the symbols s[i..e) appended to w; negative once a character is invalid (at most 8 symbols, so the sign stays).
+  (def- word-of ((s str) (i i64) (e i64) (upper i64) (w i64)) -> i64
+    (if (fx>= i e) w (word-of s (fx+ i 1) e upper (fxor (fxshl w 5) (sym-val (byte s i) upper)))))
+
+  ;; -1 when s[i..n) contains '=', else 0.
+  (def- eq-marks ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (eq-marks s (fx+ i 1) n (fxor acc (fxxor (out-of (byte s i) 61 61) -1)))))
+
+  ;; Append the k bytes of w that lie above its low `spare` bits.
+  (def- push-octets ((out !strbuf) (w i64) (spare i64) (k i64)) -> !strbuf
+    (if (fx= k 0) out
+      (push-octets (strbuf-push-byte! out (fxand (fxshr w (fx+ spare (fx* 8 (fx- k 1)))) 255)) w spare (fx- k 1))))
+
+  ;; Verdict of a decoding, from its unused bits and two marks that are negative when set: 3 for '=' among the symbols, else
+  ;; 1 for another invalid character, else 2 for unused bits that are not zero, else 0.
+  ;; ct-check: 0x,1x,2x
+  (def- decode-verdict ((unused i64) (bad i64) (eqs i64)) -> i64
+    (pick eqs (pick (fxshr bad 60) (fxand (some-of unused) 2) 1) 3))
+
+  ;; Decode s[i..n) in groups of eight symbols; bad is negative once a character was invalid.
+  (def- decode-loop ((out !strbuf) (s str) (i i64) (n i64) (upper i64) (bad i64) (e-char str) (e-bits str) (e-len str))
+      -> (res/Result str str)
+    (let* ((k (if (fx> (fx- n i) 8) 8 (fx- n i)))
+           (w (word-of s i (fx+ i k) upper 0))
+           (octets (fxshr (fx* 5 k) 3)) (spare (fx- (fx* 5 k) (fx* 8 octets)))
+           (bad (fxor bad w))
+           ((o !strbuf) (push-octets out w spare octets)))
+      (if (fx< (fx+ i 8) n)
+        (decode-loop o s (fx+ i 8) n upper bad e-char e-bits e-len)
+        (let ((e (ct-verdict (decode-verdict (fxand w (fx- (fxshl 1 spare) 1)) bad (eq-marks s 0 n 0)))))
+          (if (fx= e 0) (res/Ok (strbuf-to-str o)) (res/Err (cond ((fx= e 1) e-char) ((fx= e 2) e-bits) (t e-len))))))))
+
+  ;; Decode the first n characters of s, all of them symbols (upper case only when upper? is set). Err holds e-len when
+  ;; no byte string has n symbols or '=' is among them, else e-char for another invalid character, else e-bits when the
+  ;; unused low bits are not zero. The caller handles padding (see base32-pads-ct).
+  (def base32-decode-ct ((s str) (n i64) (upper? bool) (e-char str) (e-bits str) (e-len str)) -> (res/Result str str)
+    (let ((r (fxand n 7)))
+      (if (or (fx< n 0) (fx> n (len s)) (fx= r 1) (fx= r 3) (fx= r 6))
+        (res/Err e-len)
+        (decode-loop (strbuf-new (fxshr (fx* 5 n) 3)) s 0 n (if upper? -1 0) 0 e-char e-bits e-len))))
+
+  ;; Length of the run of '=' that ends s, counting back j..stop-1 characters; run turns -1 where it ends.
+  (def- pads-loop ((s str) (j i64) (stop i64) (run i64) (acc i64)) -> i64
+    (if (fx>= j stop) acc
+      (let ((run (fxor run (out-of (byte s (fx- (len s) (fx+ j 1))) 61 61))))
+        (pads-loop s (fx+ j 1) stop run (fx+ acc (fx+ run 1))))))
+
+  ;; Number of '=' at the end of s, at most 8.
+  (def base32-pads-ct ((s str)) -> i64
+    (ct-count (pads-loop s 0 (if (fx< (len s) 8) (len s) 8) 0 0)))
+
+  ;; 0 when c is a separator ('-', space or tab), else -1.
+  (def- not-gap ((c i64)) -> i64 (fxand (fxand (out-of c 45 45) (out-of c 32 32)) (out-of c 9 9)))
+
+  ;; Upper-case form of symbol number t of s[i..n), or-ed into acc; rank counts the symbols passed.
+  (def- sym-at ((s str) (i i64) (n i64) (t i64) (rank i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let* ((x (sym-val (byte s i) 0)) (is (fxxor (fxshr x 60) -1))
+             (hit (fxand is (fxxor (some-of (fxxor rank t)) -1))))
+        (sym-at s (fx+ i 1) n t (fx- rank is) (fxor acc (fxand (sym-ch (fxand x 31)) hit))))))
+
+  ;; Append symbols t..m-1 of s in upper case.
+  (def- push-ranked ((out !strbuf) (s str) (t i64) (m i64)) -> !strbuf
+    (if (fx>= t m) out (push-ranked (strbuf-push-byte! out (sym-at s 0 (len s) t 0 0)) s (fx+ t 1) m)))
+
+  ;; Classify s[i..). bad turns -1 at the first character that is no symbol, separator or '=', or at a symbol after '=';
+  ;; good counts the symbols before that point.
+  (def- strip-loop ((s str) (i i64) (n i64) (padded i64) (bad i64) (good i64)) -> (? str)
+    (cond
+      ((fx< i n)
+       (let* ((c (byte s i))
+              (other (fxshr (sym-val c 0) 60))
+              (not-pad (out-of c 61 61))
+              (padded (fxor padded (fxxor not-pad -1)))
+              (bad (fxor bad (fxor (fxand other (fxand (not-gap c) not-pad)) (fxand padded (fxxor other -1))))))
+         (strip-loop s (fx+ i 1) n padded bad (fx- good (fxxor (fxor other bad) -1)))))
+      ((fx= (ct-verdict bad) 0)
+       (let ((m (ct-count good))) (strbuf-to-str (push-ranked (strbuf-new n) s 0 m))))
+      (t nil)))
+
+  ;; Symbols of s in upper case, without the separators '-', space and tab, and without '=' after the last symbol; nil when
+  ;; any other character occurs. Takes time proportional to the length times the symbol count, so it is meant for short
+  ;; secrets.
+  (def base32-strip-ct ((s str)) -> (? str) (strip-loop s 0 (len s) 0 0 0))
+
+  ;; Low 51 bits of a limb, moved up by five: a 280-bit register of five 56-bit limbs takes one symbol in this way.
+  (def- up5 ((x i64)) -> i64 (fxshl (fxand x 2251799813685247) 5))
+
+  ;; Append the 7 big-endian bytes of a 56-bit limb.
+  (def- push-limb ((out !strbuf) (x i64) (sh i64)) -> !strbuf
+    (if (fx< sh 0) out (push-limb (strbuf-push-byte! out (fxand (fxshr x sh) 255)) x (fx- sh 8))))
+
+  ;; Verdict of a kit from its symbol count, bad mark, last limb and end hi (see the KIT-ERR codes for the ranking).
+  ;; ct-check: 0x,1x,2x,3x
+  (def- kit-verdict ((good i64) (bad i64) (l4 i64) (hi i64) (least i64)) -> i64
+    (let* ((many (fxshr (fx- 56 good) 60))
+           (e (pick (some-of (fxand l4 15728640)) 0 (KIT-ERR-BITS)))
+           (e (pick (fxshr (fx- good 56) 60) e (KIT-ERR-FEW)))
+           (e (pick many e (KIT-ERR-MANY)))
+           (e (pick bad e (pick many (KIT-ERR-CHAR) (KIT-ERR-MANY-CHAR)))))
+      (pick (fxshr (fx- hi least) 60) e (KIT-ERR-SHORT))))
+
+  ;; Read s[i..n) into the register l0 (oldest) .. l4 (newest). crlf turns -1 at a CR or LF, which only whitespace may
+  ;; follow; hi is the end of the last character that is not whitespace; bad and good are as in strip-loop.
+  (def- kit-loop ((s str) (i i64) (n i64) (least i64) (l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64)
+                  (crlf i64) (hi i64) (bad i64) (good i64)) -> (res/Result str i64)
+    (if (fx< i n)
+      (let* ((c (byte s i))
+             (x (sym-val c 0))
+             (other (fxshr x 60))
+             (not-nl (fxand (out-of c 10 10) (out-of c 13 13)))
+             (solid (fxand not-nl (fxand (out-of c 32 32) (out-of c 9 9))))
+             (bad (fxor bad (fxor (fxand other (fxand (not-gap c) not-nl)) (fxand crlf solid))))
+             (take (fxxor (fxor other bad) -1)))
+        (kit-loop s (fx+ i 1) n least
+                  (pick take l0 (fxor (up5 l0) (fxshr l1 51))) (pick take l1 (fxor (up5 l1) (fxshr l2 51)))
+                  (pick take l2 (fxor (up5 l2) (fxshr l3 51))) (pick take l3 (fxor (up5 l3) (fxshr l4 51)))
+                  (pick take l4 (fxor (up5 l4) (fxand x 31)))
+                  (fxor crlf (fxxor not-nl -1)) (pick solid hi (fx+ i 1)) bad (fx- good take)))
+      (let ((e (ct-verdict (kit-verdict good bad l4 hi least))))
+        (if (fx= e 0)
+          (res/Ok (strbuf-to-str (push-limb (push-limb (push-limb (push-limb (push-limb (strbuf-new 35) l0 48) l1 48) l2 48)
+                                                       l3 48) l4 48)))
+          (res/Err e)))))
+
+  ;; Verdicts of base32-read-kit-ct, highest rank first: the text is too short; a character that does not belong, after at
+  ;; most 56 or after more symbols; more than 56 symbols; fewer; bits 256..259 not zero.
+  (def KIT-ERR-SHORT () -> i64 1)
+  (def KIT-ERR-CHAR () -> i64 2)
+  (def KIT-ERR-MANY-CHAR () -> i64 3)
+  (def KIT-ERR-MANY () -> i64 4)
+  (def KIT-ERR-FEW () -> i64 5)
+  (def KIT-ERR-BITS () -> i64 6)
+
+  ;; The 35 bytes of a 56-symbol recovery kit (32 key bytes, four zero bits, 20 check bits) written in s[lo..) in either
+  ;; case with the separators '-', space and tab, or Err with a KIT-ERR code. Trailing whitespace may include CR and LF;
+  ;; without it, the text must reach position least.
+  (def base32-read-kit-ct ((s str) (lo i64) (least i64)) -> (res/Result str i64)
+    (kit-loop s lo (len s) least 0 0 0 0 0 0 0 0 0)))
