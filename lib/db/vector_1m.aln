@@ -88,8 +88,9 @@
 
   ;; Prepared vector for metric mc (cosine normalizes to unit length).
   (def compact-prep ((mc i64) (v f32-vec)) -> f32-vec
-    (let* ((n2 (f32-vec-dot v v)))
-      (if (or (not (fx= mc 1)) (f64< n2 1.0e-30)) v (f32-vec-scale v (f64/ 1.0 (f64sqrt n2))))))
+    (if (not (fx= mc 1)) v
+      (let ((n2 (f32-vec-dot v v)))
+        (if (f64< n2 1.0e-30) v (f32-vec-scale v (f64/ 1.0 (f64sqrt n2)))))))
 
   ;; Exact distance between prepared query q (with qc) and prepared candidate vector v under metric mc.
   (def compact-exact-dist ((mc i64) (q f32-vec) (qc f64) (v f32-vec)) -> f64
@@ -562,12 +563,19 @@
         (t (f64- 0.0 (f64* qd (f64+ cd rhat)))))))
 
   ;; Fill 256-entry SQ2 LUT for packed byte j (4 dims d0..d3) from precomputed 4x4 term table t16.
+  ;; Write the 16 lower-nibble combinations sharing one upper-nibble sum.
+  (def- sq2-fill-16 ((t16 &f64-vec) (base i64) (b i64) (hi f64) (lut !f64-vec)) -> !f64-vec
+    (if (fx>= b 16) lut
+      (let ((lo (f64+ (f64-vec-ref t16 (fx+ 8 (fxshr b 2))) (f64-vec-ref t16 (fx+ 12 (fxand b 3))))))
+        (sq2-fill-16 t16 base (fx+ b 1) hi (f64-vec-set lut (fx+ base b) (f64+ hi lo))))))
+
+  ;; Reuse the sum of the first two lanes for every code with the same upper nibble.
   ;; @opt-hot
   (def- sq2-fill-256 ((t16 &f64-vec) (base i64) (b i64) (lut !f64-vec)) -> !f64-vec
     (if (fx>= b 256) lut
-      (let* ((v (f64+ (f64+ (f64-vec-ref t16 (fxshr b 6)) (f64-vec-ref t16 (fx+ 4 (fxand (fxshr b 4) 3))))
-                      (f64+ (f64-vec-ref t16 (fx+ 8 (fxand (fxshr b 2) 3))) (f64-vec-ref t16 (fx+ 12 (fxand b 3)))))))
-        (sq2-fill-256 t16 base (fx+ b 1) (f64-vec-set lut (fx+ base b) v)))))
+      (let* ((hi (f64+ (f64-vec-ref t16 (fxshr b 6)) (f64-vec-ref t16 (fx+ 4 (fxand (fxshr b 4) 3)))))
+             ((lut1 !f64-vec) (sq2-fill-16 t16 (fx+ base b) 0 hi lut)))
+        (sq2-fill-256 t16 base (fx+ b 16) lut1))))
 
   ;; Fill 4 levels of dim d into t16[slot*4 .. slot*4+3] for centroid offset coff in cents under metric mc.
   ;; @opt-hot

@@ -151,9 +151,11 @@
 
   ;; Validate RFC 3629 UTF-8 byte sequence in s[i..end).
   (def- valid-utf8? ((s str) (i i64) (end i64)) -> bool
-    (if (fx>= i end)
-      t
-      (let ((b0 (byte s i)))
+    (cond
+      ((fx>= i end) t)
+      ((and (fx>= (fx- end i) 4) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+       (valid-utf8? s (fx+ i 4) end))
+      (t (let ((b0 (byte s i)))
         (cond
           ((fx< b0 128) (valid-utf8? s (fx+ i 1) end))
           ((and (fx>= b0 194) (fx<= b0 223))
@@ -174,7 +176,7 @@
                     (or (not (fx= b0 240)) (fx>= b1 144))
                     (or (not (fx= b0 244)) (fx<= b1 143))
                     (valid-utf8? s (fx+ i 4) end)))))
-          (t nil)))))
+          (t nil))))))
 
   ;; Continuation frame for O(1)-stack AJNB validation on Wasm32 --wasm-no-tail-call.
   (struct ValFrame (obj? bool) (off i64) (en i64) (j i64) (cnt i64) (depth i64))

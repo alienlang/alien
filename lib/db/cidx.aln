@@ -31,45 +31,40 @@
   ;; High sentinel byte 0xFF, strictly greater than every type tag that can follow a field separator.
   (def cidx-bff () -> str (bytes-byte 255))
 
-  ;; Convert a 0..15 nibble to a lowercase ASCII hex character.
-  (def- hex-digit ((d i64)) -> str (bytes-byte (if (fx< d 10) (fx+ 48 d) (fx+ 87 d))))
+  ;; Append hexadecimal digits from most to least significant, without allocating individual strings.
+  (def- push-hex ((out !strbuf) (v i64) (shift i64)) -> !strbuf
+    (if (fx< shift 0) out
+      (let ((d (fxand (fxshr v shift) 15)))
+        (push-hex (strbuf-push-byte! out (fx+ d (if (fx< d 10) 48 87))) v (fx- shift 4)))))
 
-  ;; Encode a non-negative 60-bit integer into exactly k lowercase big-endian hex digits (shift/mask, zero idiv).
-  (def- enc-hex-fixed ((v i64) (k i64) (acc (list str))) -> str
-    (if (fx<= k 0) (bytes-concat acc) (enc-hex-fixed (fxshr v 4) (fx- k 1) (cons (hex-digit (fxand v 15)) acc))))
+  ;; Find the first byte that needs escaping, or return n.
+  (def- first-escaped ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx<= (byte s i) 2)) i (first-escaped s (fx+ i 1) n)))
 
-  ;; Encode a non-negative 64-bit integer (BigInt-safe) into exactly k big-endian hex digits.
-  (def- enc-hex-u64 ((u int) (k i64) (acc (list str))) -> str
-    (if (fx<= k 0)
-      (bytes-concat acc)
-      (let ((d (mod u 16))) (enc-hex-u64 (/ u 16) (fx- k 1) (cons (hex-digit (if (fixnump d) d 0)) acc)))))
-
-  ;; True when s[i..n) contains no bytes <= 2 (zero-alloc clean fast path for escape-text).
-  (def- clean-text-p ((s str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((fx<= (byte s i) 2) nil) (t (clean-text-p s (fx+ i 1) n))))
-
-  ;; Escape 0x00 -> 02 01, 0x01 -> 02 02, 0x02 -> 02 03 so 0x01 terminates a field and keys hold no NUL byte.
-  (def- escape-text ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
+  ;; Escape 0x00 -> 02 01, 0x01 -> 02 02, and 0x02 -> 02 03.
+  (def- escape-text ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out)
       (let ((c (byte s i)))
-        (cond
-          ((fx= c 0) (escape-text s (fx+ i 1) n (cons (bytes-byte 1) (cons (bytes-byte 2) acc))))
-          ((fx= c 1) (escape-text s (fx+ i 1) n (cons (bytes-byte 2) (cons (bytes-byte 2) acc))))
-          ((fx= c 2) (escape-text s (fx+ i 1) n (cons (bytes-byte 3) (cons (bytes-byte 2) acc))))
-          (t (escape-text s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
+        (escape-text s (fx+ i 1) n
+          (if (fx<= c 2) (strbuf-push-u16! out (fxor 2 (fxshl (fx+ c 1) 8))) (strbuf-push-byte! out c))))))
 
   ;; Sortable IEEE-754 encoding: flip all bits of negatives, set the sign of positives, NaN sorts after +inf.
   (def- enc-real ((r f64)) -> str
     (if (not (f64= r r))
       "32"
-      (let* ((rc (if (f64= r 0.0) 0.0 r)) (bits (f64->bits rc)) (sign 9223372036854775808)
-             (ord (if (>= bits sign) (- 18446744073709551615 bits) (+ bits sign))))
-        (cat "31" (enc-hex-u64 ord 16 nil)))))
+      (let* ((rc (if (f64= r 0.0) 0.0 r))
+             (raw (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) rc)))
+             (hi (bytes-u32-at raw 4)) (lo (bytes-u32-at raw 0))
+             (neg? (fx>= hi 2147483648))
+             ((out !strbuf) (strbuf-push-str! (strbuf-new 18) "31"))
+             ((out1 !strbuf) (push-hex out (fxxor hi (if neg? 4294967295 2147483648)) 28)))
+        (strbuf-to-str (push-hex out1 (if neg? (fxxor lo 4294967295) lo) 28)))))
 
-  ;; Encode text or bytes with single-byte prefix, bypassing escape-text when no byte <= 2 occurs.
+  ;; Copy the clean prefix in bulk, allocating a builder only when the field has escaped bytes.
   (def- enc-escaped ((pfx str) (s str)) -> str
-    (let ((n (len s))) (cat pfx (if (clean-text-p s 0 n) s (escape-text s 0 n nil)))))
+    (let* ((n (len s)) (i (first-escaped s 0 n)))
+      (if (fx= i n) (cat pfx s)
+        (escape-text s i n (strbuf-push-slice! (strbuf-push-str! (strbuf-new (fx+ n 1)) pfx) s 0 i)))))
 
   ;; Order-preserving NUL-free encoding of one value (NULL < BOOL < INT < REAL < TEXT < BYTES).
   (def cidx-enc-one ((v dbt/DbVal)) -> str
@@ -77,9 +72,9 @@
       (dbt/DbNull "0")
       ((dbt/DbBool b) (if b "11" "10"))
       ((dbt/DbInt n)
-       (if (fx< n 0)
-         (cat "20" (enc-hex-fixed (fx+ (fx+ n 1152921504606846975) 1) 15 nil))
-         (cat "21" (enc-hex-fixed n 15 nil))))
+       (let* ((neg? (fx< n 0)) (ord (if neg? (fx+ (fx+ n 1152921504606846975) 1) n))
+              ((out !strbuf) (strbuf-push-str! (strbuf-new 17) (if neg? "20" "21"))))
+         (strbuf-to-str (push-hex out ord 56))))
       ((dbt/DbReal r) (enc-real r))
       ((dbt/DbText s) (enc-escaped "4" s))
       ((dbt/DbBytes s) (enc-escaped "5" s))))

@@ -205,9 +205,11 @@
     (if (fx>= i end)
       sb
       (let* ((p (i64-vec-ref posts i)) (d (fxshr p 20)) (tf (fxand p 1048575))
-             ((sb1 !strbuf) (push-varint! sb (fx- d prev-doc)))
-             ((sb2 !strbuf) (push-varint! sb1 tf)))
-        (enc-term-posts sb2 posts (fx+ i 1) end d))))
+             (delta (fx- d prev-doc))
+             ((out !strbuf) (if (and (fx>= delta 0) (fx< delta 128) (fx< tf 128))
+                              (strbuf-push-u16! sb (fxor delta (fxshl tf 8)))
+                              (push-varint! (push-varint! sb delta) tf))))
+        (enc-term-posts out posts (fx+ i 1) end d))))
 
   ;; Lexicographic byte comparison of slices a[ai..ae) vs b[bi..be): -1, 0, or 1.
   (def- slice-cmp ((a str) (ai i64) (ae i64) (b str) (bi i64) (be i64)) -> i64
@@ -288,7 +290,7 @@
                    (if (fx<= nt 1) a (sort-tids-loop tb toff a (i32-vec-make nt 0) 1 nt))))
            ((sb2 !strbuf) (enc-all-terms sb1 tb toff poff posts tids 0 nt))
            (body (strbuf-to-str (if has-docs? (enc-docs sb2 docs 0 nd) sb2))) (blen (len body))
-           (crc (dbt/crc32c-with-table (dbt/crc32c-make-table) body 0 blen))
+           (crc (bytes-crc32c body 0 blen))
            ((out !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ blen 4) 0) 0 body)))
       (u8-vec-copy-str out blen (dbt/enc-u32 crc))))
 
@@ -421,8 +423,7 @@
              ((not (fx= (bytes-u32-at s 4) 1))
               (res/Err (dbt/DbErrCorruptCkpt "afts: unsupported version")))
              (t
-              (let* ((tbl (dbt/crc32c-make-table)) (got-crc (bytes-u32-at s body-len))
-                     (exp-crc (dbt/crc32c-u8-with-table tbl data 0 body-len)))
+              (let* ((got-crc (bytes-u32-at s body-len)) (exp-crc (bytes-crc32c s 0 body-len)))
                 (if (not (fx= got-crc exp-crc))
                   (res/Err (dbt/DbErrCorruptCkpt "afts: crc32c mismatch"))
                   (fts-decode-body s body-len))))))))))
