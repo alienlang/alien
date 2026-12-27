@@ -2,6 +2,9 @@
 ;;; Run from the repository root with build/alien-run tests/crypto/a64_simd_crypto_test.aln.
 ;;; Cross-compile a deterministic transcript for QEMU. Compare -O1, -O2, GC64K, and the independent
 ;;; opt-outs and baseline CPU against automatic dispatch. Require instruction-log evidence of dispatch.
+;;; On an x86-64 host the same guest first runs natively, also without QEMU, and must give the same transcript with automatic AEAD
+;;; dispatch and with ALIEN_NO_HW_AEAD=1, 2, 3 and 4; its SecretSlot opens below 256 bytes reach rt_aead_aes128_gcm_fast_hw and
+;;; rt_aead_aes256_gcm_fast_hw.
 
 (import sh :as sh)
 
@@ -41,14 +44,31 @@
           (eq (entered trace "rt_sha512_blocks_hw") (and max-p (not (equal off "SHA")))))
       out (error (cat "a64_simd_crypto: parity or dispatch mismatch on " cpu " opt-out=" off " gc64k=" (str gc))))))
 
+;; Run the guest natively at one AEAD dispatch level ("" = automatic) and require the transcript.
+(def- native ((bin str) (want str) (lvl str)) -> bool !exec
+  (or (equal want (run (append (list "env" "-u" "ALIEN_NO_HW_AEAD" "-u" "ALIEN_NO_HW_PQC" "-u" "ALIEN_NO_HW_SHA")
+                         (append (if (equal lvl "") nil (list (cat "ALIEN_NO_HW_AEAD=" lvl))) (list bin "--call" "transcript")))))
+    (error (cat "a64_simd_crypto: x86-64 transcript mismatch at ALIEN_NO_HW_AEAD=" lvl))))
+
+;; Pin the parent commit's portable transcript (all three hardware opt-outs set).
+(def- pinned () -> str "\"A64_CRYPTO 3803198d214ea2c4fe4d2d10405757a2266393b45dc1ba36db8aeda0d6ab7496\"\n")
+
+;; Compile the guest for x86-64 and run it at each AEAD dispatch level. What to report, for the caller to print.
+(def- native-suite ((dir str)) -> str !exec
+  (if (not (equal (run (list "uname" "-sm")) "Linux x86_64\n"))
+    "[SKIP] a64_simd_crypto: native x86-64 transcripts need a Linux x86-64 host"
+    (let ((nat (cat dir "/x64")) (want (pinned)))
+      (run (list "./build/alien" "--strict-types" "--lib-dir" "lib" "--file" "tests/crypto/fixtures/a64_simd_crypto_guest.aln" "-O2" "--bin" nat))
+      (native nat want "") (native nat want "4") (native nat want "3") (native nat want "2") (native nat want "1")
+      "[RUN] x86-64 transcripts: automatic dispatch and ALIEN_NO_HW_AEAD=4, 3, 2, 1")))
+
 ;; Compile one cross-target ELF per optimization mode and compare its actual runtime dispatch.
 (def- suite ((qemu str) (dir str)) -> i64 (!io !fs-ro !exec !try)
   (let* ((src "tests/crypto/fixtures/a64_simd_crypto_guest.aln") (o1 (cat dir "/o1")) (o2 (cat dir "/o2"))
          (cmd (list "./build/alien" "--strict-types" "--lib-dir" "lib" "--target" "aarch64-linux" "--file" src "-g")))
     (run (append cmd (list "-O2" "--bin" o2)))
     (run (append cmd (list "-O1" "--bin" o1)))
-    ;; Pin the parent commit's portable transcript (all three hardware opt-outs set).
-    (let ((want "\"A64_CRYPTO 3803198d214ea2c4fe4d2d10405757a2266393b45dc1ba36db8aeda0d6ab7496\"\n"))
+    (let ((want (pinned)))
       (compare qemu o2 dir want "max" "" nil)
       (compare qemu o2 dir want "max" "AEAD" nil)
       (compare qemu o2 dir want "max" "PQC" nil)
@@ -69,5 +89,9 @@
     (cond
       ((not (sh/exec-p "./build/alien")) (progn (print "[SKIP] a64_simd_crypto: build/alien not found") 0))
       ((not (null tool)) (progn (print (cat "[SKIP] a64_simd_crypto: " tool " not found")) 0))
-      ((null qemu) (progn (print "[SKIP] a64_simd_crypto: qemu-aarch64 not found") 0))
-      (t (sh/with-temp-dir "a64_simd_crypto" (lambda ((dir str)) -> i64 (suite qemu dir)))))))
+      (t (sh/with-temp-dir "a64_simd_crypto"
+           (lambda ((dir str)) -> i64
+             (let ((nat (native-suite dir)))
+               ;; Without QEMU every line is a [SKIP] line, so that the run cannot look like a pass of the AArch64 part.
+               (if (null qemu) (progn (print (cat "[SKIP] a64_simd_crypto: qemu-aarch64 not found; native part: " nat)) 0)
+                 (progn (print nat) (suite qemu dir))))))))))

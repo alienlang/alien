@@ -334,7 +334,7 @@
           "F" "secret left in xmm3" "rt_aead_aes256_ecb_hw")
     (list "x64 aes128_gcm_fast_hw secret jnz loop rejected"
           "488b7708 488b5710 31c9 4531c9 0fb6040e 440fb6040a 4431c0 4c09c8 750d 4883c101 4883f910 72e5 31c0 c3 b801000000 c3"
-          "F" "verdict branch inside a loop" "rt_aead_aes128_gcm_fast_hw")
+          "F" "conditional branch on secret data" "rt_aead_aes128_gcm_fast_hw")
     (list "x64 hkdf_expand_label 8-arg stack read past [8,24) rejected"
           "488b442418 c3"
           "F" "stack load above the entry stack pointer" "xa_lf_fast_alien_hkdf_sha256_expand_label")

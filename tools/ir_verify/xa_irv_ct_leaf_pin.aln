@@ -34,6 +34,16 @@
      (list "1ae96d869343f01ff7a4197f3f1831ccee4c1ab829544524b6a3bfe336af8f7d" "3588621fbe44493887a159747dac616652743ad2ccb41bae1b77f700cfa24fcf"))
     ((a64-aes256-gcm)
      (list "a52cb11235b59d6fd904df5a97e8e1b1dd3044883f0a06b29b034de7bcd592f8" "c5071bac261a0ce29b4d36f493817b93b3c670123766b890f3da0b9038e57e8c"))
+    ;; x86-64, below 256 bytes with a filled key cache. Executables and default objects, then `--lib-tc=r15` and Android objects:
+    ;; the same instructions, with only near jumps in the second. One branch on the OR of all 128 bits of the tag difference.
+    ;; is_decrypt = 1 decrypts while it hashes, so the output buffer holds unverified plaintext until the check; a mismatch
+    ;; wipes it before returning 0. is_decrypt = 2 writes no output before the check and none after a mismatch. AES-256 is the
+    ;; AES-128 code with four more rounds. Tests, on x86-64: tests/crypto/a64_simd_crypto_test.aln (executables, is_decrypt = 1
+    ;; through a SecretSlot) and cabi_zero_copy_test.aln (default and r15 objects, both modes; needs gcc and OpenSSL).
+    ((x64-aes128-gcm-fast)
+     (list "ef654d0e00bbdc774b7e0a5300e81ba330cbe1e1d727d02bbb2d9d374a9df179" "0533f710e90fd7578392c3630a004b9c381fec0b85790375e7c96de5e3d060cc"))
+    ((x64-aes256-gcm-fast)
+     (list "cf35e3c88e0fc902553dd9b4bc2ffb78aaf407806bc47e1e59c5aefb5d77df8c" "e57f0eec1aea552fa698d3987c6b1be3a2c7dc939489661e2793093ec6e08ec2"))
     (else nil)))
 
 ;; True when the third policy element x pins the leaf: `(sha256 leaf-or-hash...)`, whether or not the leaf name is known.
@@ -253,6 +263,13 @@
 ;;; Self-tests
 ;;; ---------------------------------------------------------------------------
 
+;; Known hardware leaves of arch that may branch on a verdict and are not pinned, in table order.
+(def- xcl-unpinned ((arch str)) -> (list str)
+  (reverse (xav-list-fold (lambda ((acc (list str)) (nm str)) -> (list str)
+                            (let ((pol (xcl-policy arch nm)))
+                              (if (or (null pol) (fx>= (at pol 0) 4) (fx= (at pol 1) 0) (and (fx> (len pol) 2) (xcl-pinned-p (at pol 2)))) acc (cons nm acc))))
+             nil (xcl-known-leaves arch))))
+
 ;; Self-test of the pinned leaf rule: the reviewed hash admits the accept/reject branch, nothing else. A small leaf passes
 ;; under its own hash with or without alignment NOPs after it, fails under the shipped hashes or after any change, also one
 ;; that leaves no secret in its branch, and its other leaks are found even with a matching hash.
@@ -275,12 +292,14 @@
          (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c001c03d c0035fd6") "secret left in v0")
          (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 68ffffb4 c0035fd6") "more than the declared 1")
          (null (xcl-unreviewed "abc" "x86-64" (list "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))
+         ;; Trailing NOP words are padding on AArch64 only.
+         (null (xcl-unreviewed (cat "abc" (xcl-unhex "1f2003d5" 0 nil)) "aarch64" (list "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))
+         (not (null (xcl-unreviewed (cat "abc" (xcl-unhex "1f2003d5" 0 nil)) "x86-64" (list "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))))
          (fx= (len (xcl-reviewed 'a64-chacha20-poly1305)) 2) (fx= (len (xcl-reviewed 'a64-aes128-gcm)) 2) (fx= (len (xcl-reviewed 'a64-aes256-gcm)) 2) (not (xcl-pinned-p '(1 2 3)))
-         ;; Every AArch64 hardware leaf that may branch on a verdict is pinned.
-         (xav-list-fold (lambda ((ok bool) (nm str)) -> bool
-                          (let ((pol (xcl-policy "aarch64" nm)))
-                            (and ok (or (null pol) (fx>= (at pol 0) 4) (fx= (at pol 1) 0) (and (fx> (len pol) 2) (xcl-pinned-p (at pol 2)))))))
-           t (xcl-known-leaves "aarch64"))
+         ;; Every AArch64 hardware leaf that may branch on a verdict is pinned, and on x86-64 all but the ones named here.
+         (null (xcl-unpinned "aarch64"))
+         (equal (xcl-unpinned "x86-64") '("rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512"
+                                           "rt_aead_aes256_gcm_siv_hw" "rt_ntt_avx2" "rt_pqmul_avx2"))
          ;; An unknown or missing pin name must not switch the check off.
          (says (aud a (vec 1 1 '(sha256 no-such-leaf))) fix) (says (aud a (vec 1 1 '(sha256))) fix))))
 
