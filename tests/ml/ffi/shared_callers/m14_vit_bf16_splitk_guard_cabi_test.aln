@@ -176,7 +176,7 @@
   (if (or (= st 0) (= oms 0) (fx< reps 1))
     -1
     (let* ((e (c-calloc 1 (k 19))) (a (c-calloc 1 (k 22))) (to (c-calloc 1 1))
-           (r (with-clock! (lambda () -> any !ffi (rt-gemm-time st e a reps bail dl to)))))
+           (r (with-clock! (lambda () -> any (rt-gemm-time st e a reps bail dl to)))))
       (ffi-write-f64 oms 0 r)
       (let ((timed (ffi-read-u8 to 0)))
         (c-free e)
@@ -196,7 +196,7 @@
       (ffi-write-u64 keep (k 22) (ffi-read-u64 io 8))
       (ffi-write-u64 e (k 20) (ffi-read-u64 io 32))
       (ffi-write-u64 e (k 21) (ffi-read-u64 io 40))
-      (with-clock! (lambda () -> any !ffi (rt-retime st e keep kw f dl)))
+      (with-clock! (lambda () -> any (rt-retime st e keep kw f dl)))
       (ffi-write-u64 io 32 (ffi-read-u64 e (k 20)))
       (ffi-write-u64 io 40 (ffi-read-u64 e (k 21)))
       (c-free e)
