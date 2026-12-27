@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The native, duplex, and plugin audio shim suites no longer check in C test bridges. Their kernel
+  wrappers, platform mocks, and race pthreads now run in Pure-Alien `--lib` bridges, with Typed
+  Alien-S atomics keeping cross-thread flags visible to ThreadSanitizer. Each runner generates only
+  the public-header boundary, so layout assertions and production static inlines keep every mode's
+  defines and instrumentation.
 - The [AlienOS web glue audit](reports/alien-os-web-glue-audit-2026-12-26.md) inventories all 28 `.mjs` files and records
   why none of the candidates it prototyped or screened through the current bridges avoids a bigger or slower page.
 - **Media permit gate in Typed Alien-S:** The fenced seqlock, permit validation, and ring state now export

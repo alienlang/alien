@@ -1,0 +1,263 @@
+;;; tests/audio_rt/bridges/duplex_shim_bridge.aln -- Pure-Alien bridge for duplex_shim_driver.aln.
+;;; Built as a `--lib` object so its spy kernel, capture mocks, FIFO producer, and
+;;; account-reader pthread can run on foreign threads. The float and mock leaves
+;;; stay in audio_test_cb_s.aln, and cross-thread words go through the Typed
+;;; Alien-S atomics. The runner generates only the public-header boundary: layout
+;;; assertions, the W9 vtable macro, the RT-scope macro, and the gate static inline.
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (r c-ptr)) -> i32)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c c-sinf "sinf" ((x f32)) -> f32)
+(extern-c ab-ctx-get "ab_ctx_get" () -> i64)
+(extern-c ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
+(extern-c ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
+(extern-c ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
+(extern-c ab-ld64-rlx "ab_ld64_rlx" ((p c-ptr)) -> i64)
+(extern-c hdr-base-vt "dup_base_vt" ((out c-ptr)) -> void)
+(extern-c c-fifo-push "adsp_fifo_push" ((f c-ptr) (src c-ptr) (n u32)) -> u32)
+(extern-c s-u32-0 "atcb_u32_0" () -> i64)
+(extern-c s-u32-1 "atcb_u32_1" () -> i64)
+(extern-c s-u32-2 "atcb_u32_2" () -> i64)
+(extern-c s-u32-3 "atcb_u32_3" () -> i64)
+(extern-c s-u32-64 "atcb_u32_64" () -> i64)
+(extern-c s-u32-128 "atcb_u32_128" () -> i64)
+(extern-c s-u32-16400 "atcb_u32_16400" () -> i64)
+(extern-c s-hash "atcb_hash_spy" () -> i64)
+(extern-c s-xrun "atcb_mock_aa_xrun" ((u c-ptr) (s c-ptr)) -> i64)
+(extern-c s-fr "atcb_mock_aa_fr" ((u c-ptr) (s c-ptr)) -> i64)
+(extern-c s-pair-close "atcb_mock_pair_close" ((u c-ptr) (s c-ptr)) -> i64)
+(extern-c s-ok4 "atcb_ok4" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
+(extern-c s-bs "atcb_bs" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
+(extern-c s-pi "atcb_pi" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) -> i64)
+(extern-c s-ok1 "atcb_ok1" ((a c-ptr)) -> i64)
+(extern-c s-ok3 "atcb_ok3" ((a c-ptr) (b i64) (v f64)) -> i64)
+(extern-c s-rp "atcb_rp" ((a c-ptr) (b c-ptr) (n i64)) -> i64)
+(extern-c s-pos0 "atcb_pos_zero" ((a c-ptr) (p c-ptr)) -> i64)
+(extern-c s-zero "atcb_zero_16400" ((a c-ptr) (r i64)) -> i64)
+(extern-c s-spy "atcb_spy_proc" ((s c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (e c-ptr) (n i64)) -> i64)
+(extern-c s-read "atcb_mock_aa_read" ((m c-ptr) (m64 c-ptr) (s c-ptr) (d c-ptr) (n i64)) -> i64)
+
+;; Exact-signature wrappers over the Typed Alien-S leaves. The C ABI zero-extends
+;; every 32-bit argument here, so no leaf reads an undefined upper half.
+(def- w-0 () -> i64 !ffi (s-u32-0))
+(def- w-1 () -> i64 !ffi (s-u32-1))
+(def- w-2 () -> i64 !ffi (s-u32-2))
+(def- w-3 () -> i64 !ffi (s-u32-3))
+(def- w-64 () -> i64 !ffi (s-u32-64))
+(def- w-128 () -> i64 !ffi (s-u32-128))
+(def- w-16400 () -> i64 !ffi (s-u32-16400))
+(def- w-hash () -> int !ffi (s-hash))
+(def- w-xrun ((u int) (s int)) -> i64 !ffi (s-xrun u s))
+(def- w-fr ((u int) (s int)) -> int !ffi (s-fr u s))
+(def- w-pair-close ((u int) (s int)) -> i64 !ffi (s-pair-close u s))
+(def- w-ok4 ((s int) (b i64) (c int) (d i64)) -> i64 !ffi (s-ok4 s b c d))
+(def- w-bs ((s int) (b i64) (c int) (d i64)) -> i64 !ffi (s-bs s b c d))
+(def- w-pi ((s int) (a int) (b int) (n i64)) -> i64 !ffi (s-pi s a b n))
+(def- w-ok1 ((s int)) -> i64 !ffi (s-ok1 s))
+(def- w-ok3 ((s int) (id i64) (v f64)) -> i64 !ffi (s-ok3 s id v))
+(def- w-rp ((s int) (e int) (n i64)) -> i64 !ffi (s-rp s e n))
+(def- w-pos0 ((s int) (p int)) -> i64 !ffi (s-pos0 s p))
+(def- w-zero ((s int) (r i64)) -> i64 !ffi (s-zero s r))
+
+;; Spy process. Channel arrays get unpacked only for a nonzero frame count.
+(def- spy-proc ((s int) (a int) (b int) (n i64)) -> i64 !ffi
+  (if (fx= n 0)
+    0
+    (s-spy s (ffi-read-ptr a 0) (ffi-read-ptr a 8) (ffi-read-ptr a 16)
+           (ffi-read-ptr b 0) (ffi-read-ptr b 8) n)))
+
+;; Mock AAudio capture read over the driver's mock block.
+(def- mock-aa-read ((u int) (s int) (d int) (n i64)) -> i64 !ffi
+  (s-read u u s d n))
+
+;; One sine sample, with each C float step rounded through the destination word:
+;; 0.25f * sinf(0.1f * (float)(seq + i)).
+(def- sine-at ((p int) (off i64) (seq i64) (i i64)) -> i64 !ffi
+  (ffi-write-f32 p off (f64 (fxand (fx+ seq i) 4294967295)))
+  (ffi-write-f32 p off (f64* 0.10000000149011612 (ffi-read-f32 p off)))
+  (ffi-write-f32 p off (f64* 0.25 (c-sinf (ffi-read-f32 p off))))
+  0)
+
+;; Fill frames i..nf of one capture channel.
+(def- pull-frames ((p int) (seq i64) (i i64) (nf i64)) -> i64 !ffi
+  (if (fx>= i nf)
+    0
+    (progn (sine-at p (fx* i 4) seq i) (pull-frames p seq (fx+ i 1) nf))))
+
+;; Fill capture channels c..cc, all from the same sequence position.
+(def- pull-chans ((cp int) (seq i64) (c i64) (cc i64) (nf i64)) -> i64 !ffi
+  (if (fx>= c cc)
+    0
+    (progn (pull-frames (ffi-read-ptr cp (fx* c 8)) seq 0 nf)
+           (pull-chans cp seq (fx+ c 1) cc nf))))
+
+;; Mock CoreAudio capture pull. A primed failure clears itself and returns
+;; -10863; otherwise every channel gets the sine and the sequence advances.
+(def- mock-ca-pull ((u int) (nf i64) (ts int) (cp int) (cc i64)) -> i64 !ffi
+  (if (not (fx= (ffi-read-i32 u 0) 0))
+    (progn (ffi-write-i32 u 0 0) -10863)
+    (let ((seq (ffi-read-u32 u 4)))
+      (pull-chans cp seq 0 cc nf)
+      (ffi-write-i32 u 4 (fxand (fx+ seq nf) 4294967295))
+      0)))
+
+;; Write one vtable slot.
+(def- slot ((v int) (i i64) (fn int)) -> i64 !ffi
+  (ffi-write-ptr v (fx* i 8) fn) 0)
+
+;; Build the spy vtable at v, in adsp_kernel_vtable field order.
+(def- build-spy ((v int)) -> i64 !ffi
+  (slot v 0 (ffi-callback w-1 () -> u32))
+  (slot v 1 (ffi-callback w-hash () -> u64))
+  (slot v 2 (ffi-callback w-16400 () -> u32))
+  (slot v 3 (ffi-callback w-128 () -> u32))
+  (slot v 4 (ffi-callback w-128 () -> u32))
+  (slot v 5 (ffi-callback w-3 () -> u32))
+  (slot v 6 (ffi-callback w-2 () -> u32))
+  (slot v 7 (ffi-callback w-0 () -> u32))
+  (slot v 8 (ffi-callback w-64 () -> u32))
+  (slot v 9 (ffi-callback w-zero ((s c-ptr) (r u32)) -> i32))
+  (slot v 10 (ffi-callback w-ok3 ((s c-ptr) (id u32) (v f64)) -> i32))
+  (slot v 11 (ffi-callback w-ok4 ((s c-ptr) (b u32) (c c-ptr) (d u32)) -> i32))
+  (slot v 12 (ffi-callback w-bs ((s c-ptr) (b u32) (c c-ptr) (d u32)) -> i32))
+  (slot v 13 (ffi-callback w-ok1 ((s c-ptr)) -> i32))
+  (slot v 14 (ffi-callback w-pos0 ((s c-ptr) (p c-ptr)) -> i32))
+  (slot v 15 (ffi-callback w-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
+  (slot v 16 (ffi-callback spy-proc ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
+  (slot v 17 (ffi-callback w-pi ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
+  0)
+
+;; Context block: spy vtable at 0, W9 vtable at 144. The driver thread builds it
+;; before any callback can run, and the atomic slot keeps it reachable.
+(def- ctx () -> int !ffi
+  (let ((c (ab-ctx-get)))
+    (if (not (= c 0))
+      c
+      (let ((n (c-calloc 1 288)))
+        (if (not (= n 0)) (progn (build-spy n) (hdr-base-vt (+ n 144)) (ab-ctx-set n)))
+        n))))
+
+;; The spy vtable, or the live W9 table when is-w9 is nonzero.
+(def dup-get-vt ((is-w9 i64)) -> int !ffi
+  (let ((c (ctx)))
+    (if (= c 0) 0 (+ c (if (fx= is-w9 0) 0 144)))))
+
+;; Mock function pointers: 0 capture pull, 1 AAudio read, 2 xrun count,
+;; 3 frames read, and anything else the pair close.
+(def dup-fn ((k i64)) -> int !ffi
+  (ctx)
+  (cond
+    ((fx= k 0) (ffi-callback mock-ca-pull ((u c-ptr) (nf u32) (ts c-ptr) (cp c-ptr) (cc u32)) -> i32))
+    ((fx= k 1) (ffi-callback mock-aa-read ((u c-ptr) (s c-ptr) (d c-ptr) (n i32)) -> i32))
+    ((fx= k 2) (ffi-callback w-xrun ((u c-ptr) (s c-ptr)) -> i32))
+    ((fx= k 3) (ffi-callback w-fr ((u c-ptr) (s c-ptr)) -> i64))
+    (t (ffi-callback w-pair-close ((u c-ptr) (s c-ptr)) -> i32))))
+
+;; Fill tmp[0..ch) with the frame indices starting at sent.
+(def- fill-tmp ((a int) (sent i64) (i i64) (ch i64)) -> i64 !ffi
+  (if (fx>= i ch)
+    0
+    (progn (ffi-write-f32 a (fx+ 24 (fx* i 4)) (f64 (fx+ sent i)))
+           (fill-tmp a sent (fx+ i 1) ch))))
+
+;; Producer loop: push 17-frame chunks until total frames land or main aborts.
+(def- fifo-loop ((a int) (sent i64)) -> int !ffi
+  (if (or (fx>= sent (ffi-read-u32 a 8)) (not (fx= (ab-ld32-acq (+ a 12)) 0)))
+    0
+    (let* ((left (fx- (ffi-read-u32 a 8) sent))
+           (ch (if (fx< left 17) left 17))
+           (_ (fill-tmp a sent 0 ch))
+           (n (c-fifo-push (ffi-read-ptr a 0) (+ a 24) ch)))
+      (if (fx= n 0) (c-yield))
+      (fifo-loop a (fx+ sent n)))))
+
+;; FIFO producer pthread entry.
+(def- fifo-producer ((a int)) -> int !ffi
+  (fifo-loop a 0))
+
+;; Start a producer that pushes total indexed frames into f.
+(def dup-fifo-start-prod ((f int) (total i64)) -> int !ffi
+  (let ((a (c-calloc 1 96)))
+    (if (= a 0)
+      0
+      (progn
+        (ffi-write-ptr a 0 f) (ffi-write-i32 a 8 total)
+        (if (fx= (c-create (+ a 16) 0 (ffi-callback fifo-producer ((u c-ptr)) -> c-ptr) a) 0)
+          a
+          (progn (c-free a) 0))))))
+
+;; Optionally abort the producer, then join and free it.
+(def dup-fifo-join-prod ((h int) (abort-it i64)) -> i64 !ffi
+  (if (= h 0)
+    0
+    (progn
+      (if (not (fx= abort-it 0)) (ab-st32-rel (+ h 12) 1))
+      (c-join (ffi-read-u64 h 16) 0)
+      (c-free h)
+      0)))
+
+;; Acquire load of teardown_req (offset 12) on a duplex context.
+(def dup-aa-teardown-req ((c int)) -> i64 !ffi
+  (ab-ld32-acq (+ c 12)))
+
+;; Copy the twelve u64 counters at offsets 0..88 into out[0..12).
+(def- acct-head ((a int) (o int) (i i64)) -> i64 !ffi
+  (if (fx>= i 12)
+    0
+    (progn (ffi-write-u64 o (fx* i 8) (ab-ld64-rlx (+ a (fx* i 8))))
+           (acct-head a o (fx+ i 1)))))
+
+;; Read all 13 account counters with relaxed atomic loads. The header probe pins
+;; every offset, including the i32 gap before capture_read_errors at 104.
+(def dup-aa-read-acct ((a int) (o int)) -> i64 !ffi
+  (acct-head a o 0)
+  (ffi-write-u64 o 96 (ab-ld64-rlx (+ a 104)))
+  0)
+
+;; Sum the first n counters of the reader snapshot, capped at 13.
+(def- acct-sum ((r int) (i i64) (n i64) (sink int)) -> int !ffi
+  (if (or (fx>= i n) (fx>= i 13))
+    sink
+    (acct-sum r (fx+ i 1) n (u64+ sink (ffi-read-u64 r (fx+ 24 (fx* i 8)))))))
+
+;; Reader loop: snapshot the account until main sets the stop word.
+(def- acct-loop ((r int) (sink int)) -> int !ffi
+  (if (not (fx= (ab-ld32-acq (+ r 8)) 0))
+    sink
+    (progn (dup-aa-read-acct (ffi-read-ptr r 0) (+ r 24))
+           (acct-loop r (acct-sum r 0 (ffi-read-i32 r 12) sink)))))
+
+;; Account-reader pthread entry; the sink comes back as the join value.
+(def- acct-reader ((r int)) -> int !ffi
+  (acct-loop r 0))
+
+;; Start a thread that keeps reading nf account counters.
+(def dup-acct-reader-start ((a int) (nf i64)) -> int !ffi
+  (if (= a 0)
+    0
+    (let ((r (c-calloc 1 128)))
+      (if (= r 0)
+        0
+        (progn
+          (ffi-write-ptr r 0 a) (ffi-write-i32 r 12 nf)
+          (if (fx= (c-create (+ r 16) 0 (ffi-callback acct-reader ((u c-ptr)) -> c-ptr) r) 0)
+            r
+            (progn (c-free r) 0)))))))
+
+;; Stop, join, and free an account reader.
+(def dup-acct-reader-stop ((h int)) -> i64 !ffi
+  (if (= h 0)
+    0
+    (progn (ab-st32-rel (+ h 8) 1) (c-join (ffi-read-u64 h 16) 0) (c-free h) 0)))
+
+(export-c "dup_get_vt" dup-get-vt ((is-w9 i32)) -> c-ptr)
+(export-c "dup_fn" dup-fn ((k i32)) -> c-ptr)
+(export-c "dup_fifo_start_prod" dup-fifo-start-prod ((f c-ptr) (total u32)) -> c-ptr)
+(export-c "dup_fifo_join_prod" dup-fifo-join-prod ((h c-ptr) (a i32)) -> void)
+(export-c "dup_aa_teardown_req" dup-aa-teardown-req ((c c-ptr)) -> u32)
+(export-c "dup_aa_read_acct" dup-aa-read-acct ((a c-ptr) (o c-ptr)) -> void)
+(export-c "dup_acct_reader_start" dup-acct-reader-start ((a c-ptr) (nf i32)) -> c-ptr)
+(export-c "dup_acct_reader_stop" dup-acct-reader-stop ((h c-ptr)) -> void)
