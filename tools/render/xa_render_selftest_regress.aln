@@ -1867,6 +1867,42 @@
     "  return ok ? 0 : 1;\n"
     "}\n"))
 
+;; Render one small Alien program to C++20 with DRIVER appended, then compile and run it under
+;; both host compilers, expecting exactly WANT on stdout. A missing compiler skips cleanly.
+(def- xar-st-cpp-exec-ok (td stem src driver want) (!io !fs !exec)
+  (let ((pres (xar-parse-lisp src)))
+    (if (null (car pres))
+      nil
+      (let ((cp (xar-path-join td (cat stem ".cpp"))))
+        (write-file cp (cat (xar-st-m-rs src (cdr pres) "cpp" nil) driver))
+        (bind (g-ok _g-err) (xar-compile-run-cpp "g++" cp td want)
+          (bind (c-ok _c-err) (xar-compile-run-cpp "clang++" cp td want)
+            (xar-safe-unlink cp)
+            (and g-ok c-ok)))))))
+
+;; Check that the C++20 string helpers read a string literal, not only a typed string. A literal
+;; arrives as a char array, so `at`, `sub`, `int` and `stringp` each need their own branch for it,
+;; while the typed-parameter forms and `len` pin the behaviour that already worked. The lenient
+;; integer parse matters here too: a string with no digits is 0, and a value past 64 bits is an overflow error, not a wrap.
+(def- xar-st-cpp-str-lit-ok (td) (!io !fs !exec)
+  (let ((src (cat
+               "(def int-of ((s str)) -> i64 (int s))\n"
+               "(def at-of ((s str)) -> i64 (at s 1))\n"
+               "(def sub-of ((s str)) -> str (sub s 1 4))\n"
+               "(def probe () -> str\n"
+               "  (cat (str (at \"abc\" 1)) \" \" (str (at \"abc\" -1)) \" \"\n"
+               "       (str (at \"caf" (bytes-byte 195) (bytes-byte 169) "\" 3)) \" \"\n"
+               "       (sub \"abcdef\" 1 4) \" \" (str (int \"12abc\")) \" \"\n"
+               "       (str (int-of \"abc\")) \" \" (str (int-of \"  -7x\")) \" \"\n"
+               "       (str (at-of \"abc\")) \" \" (sub-of \"abcdef\") \" \" (str (len \"abc\"))))\n"
+               "(def strp () -> i64 (+ (if (stringp \"abc\") 1 0) (* 10 (if (stringp 3) 1 0))))\n")))
+    (xar-st-cpp-exec-ok td "cpp_str_lit" src
+      (cat "\n#include <iostream>\n"
+           "int main() {\n  std::cout << probe() << \" \" << strp() << \" \" << int_of(\"9223372036854775807\") << \" \";\n"
+           "  try { std::cout << int_of(\"9223372036854775808\"); } catch (const std::overflow_error&) { std::cout << \"over\"; }\n"
+           "  std::cout << \" \" << int_of(\"-9223372036854775808\") << \"\\n\";\n}\n")
+      "98 99 195 bcd 12 0 -7 98 bcd 3 1 9223372036854775807 over -9223372036854775808\n")))
+
 ;; Check C++20 regression text, execution under both host compilers, and deep-render time.
 (def xar-st-cpp-regress (td) (!io !fs !exec)
   (let* ((bidi-rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
@@ -1897,13 +1933,15 @@
         (bind (g-ok g-err) (xar-compile-run-cpp "g++" cp td "CPP20_REGRESS_OK\n")
           (bind (c-ok c-err) (xar-compile-run-cpp "clang++" cp td "CPP20_REGRESS_OK\n")
             (xar-safe-unlink cp)
-            (let ((all-ok (and dos-ok txt-ok g-ok c-ok)))
+            (let* ((lit-ok (xar-st-cpp-str-lit-ok td))
+                   (all-ok (and dos-ok txt-ok g-ok c-ok lit-ok)))
               (xar-st-report "cpp-regress" all-ok
                 (if all-ok
                   (cat "g++(-Werror)=" (xar-okstr g-ok g-err) " clang++(-Werror)=" (xar-okstr c-ok c-err)
                        ", C-C1..C-C7/C-H1..C-H9/C-M1..C-M4 exec & depth-24 O(N) ok")
                   (cat "dos=" (xar-st-m-tf dos-ok) " txt=" (xar-st-m-tf txt-ok)
                        " g++=" (xar-okstr g-ok g-err) " clang++=" (xar-okstr c-ok c-err)
+                       " str_lit=" (xar-st-m-tf lit-ok)
                        " ge=" g-err " ce=" c-err))))))))))
 
 ;; Verify live py/js/go parity for nil-length, IEEE NaN self-equality in scalars and shared containers,
