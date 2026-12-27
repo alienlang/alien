@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**467** Lean 4 proof files prove **17,472 public / 25,216 total deduplicated theorems** with
+**468** Lean 4 proof files prove **17,480 public / 25,235 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -816,7 +816,7 @@ That total mixes proofs that say something about shipped code with proofs that d
 [provenance class](designs/compiler/lean-provenance-audit.md) of each file. It also covers the two library files under
 [`lib/touch/`](../lib/touch/), and leaves out all 14 negative fixtures, so it does
 not add up to the total above. `run_verify.aln --provenance-audit` fails when a number here is wrong.
-- **Bound to shipped code:** 147 files, 5,830 public theorems. Each file proves facts about definitions that
+- **Bound to shipped code:** 148 files, 5,838 public theorems. Each file proves facts about definitions that
   `alien-lean` extracts from the library, the runtime or the tools, and a gate re-extracts them. If a code change makes
   such a theorem false, the proof stops compiling. The count is per file, and not every theorem has a recorded mutation
   test.
@@ -988,10 +988,18 @@ the approved recovery process.
     [`header_guard_boundary_test.aln`](../tests/web/pure/header_guard_boundary_test.aln) ties to this function. The HTTP/2 and
     HTTP/3 modules check fields with copies of the byte rule that no proof covers
 - **Alien-ML:**
-  - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `RecSysServingKernelExtracted`, `RecSysServingKernelProofs`, `OcpMxfpCdna4Extracted`, `OcpMxfpCdna4Proofs`, `DcnLaunchExtracted`, `DcnLaunchProofs`, `DcnWideExtracted`, `DcnWideProofs`, `DlrmLaunchExtracted`, `DlrmLaunchProofs`, `FlashAttnLaunchExtracted`, `FlashAttnLaunchProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
-  - **Files:** 19
-  - **Public Theorems:** 1,030
-  - **Total Theorems:** 1,116
+  - **Directory / Files:** [`bench/verify/ml/`](../bench/verify/ml/) (`ArenaPlanProofs`, `QuantBoundProofs`,
+    `QuantProofs`, `SpecDecodeProofs`, `ServingSafetyProofs`, `RecSysProofs`, `RecSysServingKernelExtracted`,
+    `RecSysServingKernelProofs`, `OcpMxfpCdna4Extracted`, `OcpMxfpCdna4Proofs`, `DcnLaunchExtracted`,
+    `DcnLaunchProofs`, `DcnWideExtracted`, `DcnWideProofs`, `DlrmLaunchExtracted`, `DlrmLaunchProofs`,
+    `FlashAttnLaunchExtracted`, `FlashAttnLaunchProofs`, `PureAlnGpuProofs`, `PureAlnGpuSm90aProofs`)
+  - **Files:** 20
+  - **Public Theorems:** 1,038
+  - **Total Theorems:** 1,135
+  - **Quantization layout:** [QuantProofs.lean](../bench/verify/ml/QuantProofs.lean) has eight public
+    theorems and 19 total. It checks scheme recognition and aliases, packed row sizes, GGML row padding,
+    and Q8 descriptor extents over the typed extraction of [quant.aln](../lib/ml/quant.aln).
+    `make verify-ml` checks extraction freshness and refutes 11 planted production faults.
   - **DCN-V2 launch safety:** [`DcnLaunchProofs`](../bench/verify/ml/DcnLaunchProofs.lean) checks
     59 scalar properties and 15 conditional representation bridges (74 public / 80 total theorems).
     [`DcnLaunchExtracted`](../bench/verify/ml/DcnLaunchExtracted.lean) adds three generated bridges.
@@ -4473,9 +4481,9 @@ the approved recovery process.
     check, `rt_w1s_chk_cap`, is AIR code and is not covered
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **467**
-  - **Public Theorems:** **17,472**
-  - **Total Theorems:** **25,216**
+  - **Files:** **468**
+  - **Public Theorems:** **17,480**
+  - **Total Theorems:** **25,235**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

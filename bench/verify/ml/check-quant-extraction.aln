@@ -1,0 +1,187 @@
+#!/usr/bin/env alien-run
+;;; Check the whole generated Lean block for lib/ml/quant.aln against fresh typed extraction.
+(import sh :as sh)
+(import str :as s)
+
+;; Use the expanded declarations verbatim at the AST level, including the descriptor layout.
+(def- root-form-p (form (roots (list str))) -> bool
+  (and (pairp form) (pairp (cdr form))
+       (let ((head (car form)) (name (str (cadr form))))
+         (if (eq head 'struct)
+           (equal name "ml.quant/quantweight")
+           (and (or (eq head 'defun) (eq head 'defun-local)) (not (null (member name roots))))))))
+
+;; Preserve expansion order and omit unrelated imported declarations.
+(def- select-forms (forms (roots (list str)) (acc (list str))) -> (list str)
+  (if (null forms)
+    (reverse acc)
+    (select-forms (cdr forms) roots (if (root-form-p (car forms) roots)
+                                    (cons (format-sexp (car forms)) acc)
+                                    acc))))
+
+;; Find the last breakable space without splitting a Lean string literal or escape.
+(def- last-space ((line str) (i i64) (limit i64) (quoted bool) (last i64)) -> i64
+  (if (fx>= i limit)
+    last
+    (let ((c (byte line i)))
+      (cond
+        ((and quoted (fx= c 92)) (last-space line (fx+ i 2) limit quoted last))
+        ((fx= c 34) (last-space line (fx+ i 1) limit (not quoted) last))
+        (else (last-space line (fx+ i 1) limit quoted (if (and (not quoted) (fx= c 32)) i last)))))))
+
+;; Bound generated line lengths by changing only Lean whitespace or comment indentation.
+(def- wrap ((line str) (prefix str)) -> str !try
+  (if (fx<= (len line) 120)
+    line
+    (let ((at-space (last-space line 0 115 nil -1)))
+      (if (fx<= at-space (len prefix))
+        (error "cannot wrap generated Lean line")
+        (cat (sub line 0 at-space) "\n" (wrap (cat prefix (sub line (fx+ at-space 1) (len line))) prefix))))))
+
+;; Put generated struct accessor matches on their own lines so the alternatives retain Lean's indentation.
+(def- wrap-lines ((lines (list str)) (acc (list str))) -> str !try
+  (if (null lines)
+    (string-join (reverse acc) "\n")
+    (let* ((line (car lines)) (prefix (if (s/starts-with line "--") "--  " "    ")))
+      (if (and (s/starts-with line "@[simp] def ml_quant_quantweight_") (s/contains line " := match v with | "))
+        (let* ((head (s/replace-all line " := match v with" " :=\n  match v with"))
+               (split (s/replace-all head " | " "\n  | ")))
+          (wrap-lines (append (s/split-lines split) (cdr lines)) acc))
+        (wrap-lines (cdr lines) (cons (wrap line prefix) acc))))))
+
+;; Fail on any tool error instead of comparing a partial or absent output file.
+(def- run ((cmd (list str))) -> any (!io !fs !exec !try)
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (fx= (at r 0) 0) t (error (cat (car cmd) ": " (at r 1) (at r 2))))))
+
+;; Slice the fully resolved expansion before invoking the fail-closed Lean extractor.
+(def- extract ((dir str) (source str)) -> str (!io !fs !exec !try)
+  (let* ((expanded (sh/path-join dir "quant.expanded.aln"))
+         (slice (sh/path-join dir "quant.slice.aln"))
+         (out (sh/path-join dir "QuantExtracted.lean"))
+         (roots (s/split-lines (s/trim-right (read-file "bench/verify/ml/quant_roots.txt"))))
+         (_ (run (list "build/alien" "--expand-macros" "--file" source "--lib-dir" "lib" "--out" expanded)))
+         (forms (select-forms (parse-lisp (read-file expanded)) roots nil)))
+    (if (not (fx= (len forms) (fx+ (len roots) 1)))
+      (error "quant extraction is missing a root or the weight descriptor")
+      (progn
+        (write-file slice (string-join forms "\n"))
+        (run (list "build/alien-lean" "--file" slice "--roots" (string-join roots ",")
+                   "--module" "QuantExtracted" "--typed" "--import-prelude" "--out" out))
+        (wrap-lines (s/split-lines (read-file out)) nil)))))
+
+;; Check or update the marked block, preserving all handwritten content.
+(def- check ((dir str) (update bool)) -> i64 (!io !fs !exec !try)
+  (let* ((path "bench/verify/ml/QuantProofs.lean")
+         (begin "-- BEGIN EXTRACTED Quant\n")
+         (end "\n-- END EXTRACTED Quant\n")
+         (parts (s/split-str (read-file path) begin))
+         (body (if (fx= (len parts) 2) (s/split-str (cadr parts) end) nil))
+         (fresh (s/trim-right (extract dir "lib/ml/quant.aln"))))
+    (cond
+      ((or (not (fx= (len body) 2)) (equal fresh "")) (error "missing quant extraction or block markers"))
+      ((equal fresh (car body)) (progn (print "[PASS] quant Lean block matches fresh extraction") 0))
+      ((and update (sh/write-atomic path (cat (car parts) begin fresh end (cadr body)) 420))
+       (progn (print (cat "Updated " path)) 0))
+      (else (progn (print-err "[FAIL] quant Lean block differs from fresh extraction") 1)))))
+
+;; Each source edit falsifies a concrete instance of the named theorem.
+(def- faults () -> (list (vec str))
+  (list
+    (vec "ggml_scheme_iff" "(eq scheme 'ggml_q4_0)))" "(eq scheme 'q4_g32)))"
+      "aTruth (ml_quant_quant_ggml_scheme_p (.sym \"ggml_q4_0\")) = true")
+    (vec "q8_alias" "(cons 'q8_0 0)" "(cons 'q8_vnni 0)"
+      (cat "ml_quant_resolve_pack_scheme (.sym \"q8_vnni\") = "
+           ".pair (.sym \"ok\") (.pair (.sym \"q8_0\") (.int 0))"))
+    (vec "q4_groups" "(cons 'q4_g64 64)" "(cons 'q4_g64 32)"
+      (cat "ml_quant_resolve_pack_scheme (.sym \"q4_g64\") = "
+           ".pair (.sym \"ok\") (.pair (.sym \"q4_g64\") (.int 64))"))
+    (vec "ggml_row_bytes (Q8)" "(* (fxshr k 5) 34)" "(* (fxshr k 5) 32)"
+      "ml_quant_packed_row_bytes (.sym \"ggml_q8_0\") (.int 64) (.int 32) = .int 68")
+    (vec "ggml_row_bytes (Q4)" "(* (fxshr k 5) 18)" "(* (fxshr k 5) 16)"
+      "ml_quant_packed_row_bytes (.sym \"ggml_q4_0\") (.int 64) (.int 32) = .int 36")
+    (vec "q8_row_bytes" "((fx= gsz 0) (+ k 4))" "((fx= gsz 0) (+ k 8))"
+      "ml_quant_packed_row_bytes (.sym \"q8_0\") (.int 96) (.int 0) = .int 100")
+    (vec "q4_row_bytes" "(* (fx/ k gsz) 4)" "(* (fx/ k gsz) 2)"
+      "ml_quant_packed_row_bytes (.sym \"q4_g32\") (.int 96) (.int 32) = .int 60")
+    (vec "ggml_rows_exact (fast)" "(fx+ n 31) 5) 5) (* 32" "(fx+ n 30) 5) 5) (* 32"
+      "ml_quant_ggml_alloc_rows (.int 33) = .int 64")
+    (vec "ggml_rows_exact (fallback)" "(* 32 (/ (+ n 31) 32))" "(* 32 (/ (+ n 30) 32))"
+      "ml_quant_ggml_alloc_rows (.int 33554433) = .int 33554464")
+    (vec "q8_extents (fast)" "(if fast (fx* n k) (* n k))" "(if fast k (* n k))"
+      (cat "ml_quant_quant_packed_extents (ml_quant_make_quantweight (.sym \"q8_0\") "
+           "(.int 3) (.int 96) (.int 0) (.int 0) (.int 0) (.int 0)) = "
+           "aList [.str [117, 56], .int 288, .str [102, 51, 50], .int 3]"))
+    (vec "q8_extents (fallback)" "(if fast (fx* n k) (* n k))" "(if fast (fx* n k) k)"
+      (cat "ml_quant_quant_packed_extents (ml_quant_make_quantweight (.sym \"q8_0\") "
+           "(.int 3) (.int 33554432) (.int 0) (.int 0) (.int 0) (.int 0)) = "
+           "aList [.str [117, 56], .int 100663296, .str [102, 51, 50], .int 3]"))))
+
+;; Compile the witness against the fresh extraction with a local, concrete runtime model.
+(def- probe ((dir str) (lean str) (fresh str) (claims str)) -> bool (!fs !exec !try)
+  (let* ((file (sh/path-join dir "QuantWitness.lean"))
+         (_ (write-file file (cat fresh "\n\nopen AlienPrelude QuantExtracted\n"
+               "local instance : AValModel where\n"
+               "  unmodelled := fun tag _ => .err tag\n"
+               "  isPid := fun _ => false\n"
+               "  isUnmodelledTag := fun _ _ => false\n"
+               claims "\n")))
+         (r (sh/exec-timeout 120 (list (cons "LEAN_PATH" dir))
+              (list lean "-j1" "-DwarningAsError=true" file) "")))
+    (if (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")) t
+      (error (cat "quant witness failed to typecheck: " (at r 1) (at r 2))))))
+
+;; Produce the positive clean witness for every fault before trying a mutant.
+(def- witnesses ((cases (list (vec str))) (acc (list str))) -> str
+  (if (null cases) (string-join (reverse acc) "\n")
+    (witnesses (cdr cases) (cons (cat "example : " (at (car cases) 3) " := by decide") acc))))
+
+;; Re-extract each independent source edit and prove the negation of the clean instance.
+(def- refute ((dir str) (lean str) (original str) (cases (list (vec str)))) -> i64 (!io !fs !exec !try)
+  (if (null cases) 0
+    (let* ((c (car cases))
+           (parts (s/split-str original (at c 1)))
+           (source (sh/path-join dir "quant.aln")))
+      (if (not (fx= (len parts) 2))
+        (error (cat "quant mutant needs a unique source anchor: " (at c 0)))
+        (progn
+          (write-file source (cat (car parts) (at c 2) (cadr parts)))
+          (probe dir lean (extract dir source) (cat "example : Not (" (at c 3) ") := by decide"))
+          (print (cat "[KILLED] " (at c 0)))
+          (refute dir lean original (cdr cases)))))))
+
+;; Build the same shared Lean prelude used by the extracted block, then replay the fault suite.
+(def- mutants ((dir str) (lean str)) -> i64 (!io !fs !exec !try)
+  (let* ((prelude "bench/verify/AlienPrelude.lean")
+         (typed "bench/verify/AlienTypedPrelude.lean")
+         (source "lib/ml/quant.aln")
+         (env (list (cons "LEAN_PATH" dir)))
+         (cases (faults))
+         (r1 (sh/exec-timeout 180 env
+               (list lean "-j1" "-DwarningAsError=true" "-o" (sh/path-join dir "AlienPrelude.olean") prelude) ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-timeout 180 env
+                 (list lean "-j1" "-DwarningAsError=true" "-o" (sh/path-join dir "AlienTypedPrelude.olean") typed) "")
+               r1)))
+    (if (not (fx= (at r2 0) 0))
+      (error (cat "quant witness prelude failed: " (at r2 1) (at r2 2)))
+      (let* ((fresh (extract dir source)) (clean (witnesses cases nil)))
+        (probe dir lean fresh clean)
+        (let ((status (refute dir lean (read-file source) cases)))
+          (probe dir lean (extract dir source) clean)
+          status)))))
+
+;; Run with a private temporary directory for all intermediate files.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (cdr (sys-argv))) (update (equal args (list "--generate"))))
+    (cond
+      ((or (null args) (equal args (list "--check")) update)
+       (sh/with-temp-dir "quant-extract" (lambda ((dir str)) (check dir update))))
+      ((or (equal args (list "--mutants"))
+           (and (fx= (len args) 3) (equal (car args) "--mutants") (equal (cadr args) "--lean")))
+       (let ((lean (or (nth 2 args) (sh/find-lean))))
+         (if (sh/safe-exe-p lean)
+           (sh/with-temp-dir "quant-mutants" (lambda ((dir str)) (mutants dir lean)))
+           (error "Lean 4 is required by the quant fault suite"))))
+      (else
+       (progn (print-err "usage: check-quant-extraction.aln [--check | --generate | --mutants [--lean PATH]]") 2)))))

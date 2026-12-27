@@ -571,6 +571,11 @@
       (cat "./build/alien-lean --file bench/verify/ml_mobile/verify_vision.aln --module MlMobileVisionTypedExtracted"
            " --typed --import-prelude --out bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean")
       "typed")
+    (script-entry "ml-quant" "bench/verify/ml/check-quant-extraction.aln" (list "--check")
+      (list "bench/verify/ml/QuantProofs.lean")
+      (list "lib/ml/quant.aln" "bench/verify/ml/quant_roots.txt")
+      (list "bench/verify/ml/QuantProofs.lean")
+      "./bench/verify/ml/check-quant-extraction.aln --generate")
     (script-entry "recsys-serving" "bench/verify/ml/check-recsys-serving-extraction.aln" (list "--check")
       (list "bench/verify/ml/RecSysServingKernelExtracted.lean")
       (list "lib/ml/recsys_serve_mods/recsys_serving_contracts.aln")
