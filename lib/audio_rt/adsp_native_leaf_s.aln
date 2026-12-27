@@ -1,6 +1,8 @@
 ;;; AlienAudio RT Typed Alien-S zero-GC native leaf module (`lib/audio_rt/adsp_native_leaf_s.aln`).
-;;; Compiled via `build/alien --alien-s -O2 --verify-ir --out-obj` across x86-64/AArch64 ELF64 & Mach-O64
-;;; with zero GC, zero locks, zero syscalls, zero UND symbols, and strict 64-bit matching-width atomics.
+;;; Compiled via `build/alien --alien-s --hidden -O2 --verify-ir --out-obj --emit-header adsp_native_leaf_s.h`
+;;; across x86-64/AArch64 ELF64 & Mach-O64 with zero GC, zero locks, zero syscalls, zero UND symbols, and
+;;; strict 64-bit matching-width atomics. The generated header is the only C declaration of these leaves;
+;;; `_WIN32`, which has no Typed Alien-S object yet, uses inline copies in the public shim headers instead.
 
 ;; Validate and initialize struct adsp_spsc_fifo metadata (buf@0, cap@8, chans@12, mask@16); returns 0 or -1.
 (def adsp_s_fifo_init ((f (slice u8 mut)) (backing_addr i64) (cap_frames i64) (chans i64)) -> i64

@@ -43,8 +43,13 @@ struct adsp_event {
 };
 #endif
 
+#ifdef __cplusplus
+static_assert(sizeof(struct adsp_event) == 24 && alignof(struct adsp_event) == 8,
+              "struct adsp_event ABI mismatch");
+#else
 _Static_assert(sizeof(struct adsp_event) == 24 && _Alignof(struct adsp_event) == 8,
                "struct adsp_event ABI mismatch");
+#endif
 
 /* ---- Phase 3 section 4.2: Immutable Plugin Metadata Descriptor (CLAP / AUv3) ---- */
 #define ADSP_MAX_PARAMS 64u

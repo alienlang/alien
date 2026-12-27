@@ -10,6 +10,10 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifndef ADSP_AUV3_RENDER_ONLY
+#include <stdlib.h>
+#include <string.h>
+#endif
 
 #include "../adsp_abi.h"
 #include "../native/adsp_gate.h"
@@ -162,9 +166,6 @@ int adsp_auv3_set_param_offthread(struct adsp_auv3_adapter *ad, uint32_t param_i
 int adsp_auv3_get_param(const struct adsp_auv3_adapter *ad, uint32_t param_id, double *out_value);
 
 #ifndef ADSP_AUV3_RENDER_ONLY
-#include <stdlib.h>
-#include <string.h>
-
 /* Control-thread lifecycle helpers (kept outside adsp_auv3_render_c.o so render object has zero heap symbols). */
 static inline int adsp_auv3_adapter_init(struct adsp_auv3_adapter *ad,
                                          const struct adsp_kernel_vtable *vt,

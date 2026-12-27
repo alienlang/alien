@@ -1,6 +1,7 @@
 ;;; Freestanding Typed Alien-S shared leaves for AAudio, CoreAudio, Duplex, and Linux Periodic shims
 ;;; (`ext/audio_rt/native/adsp_shim_leaf_s.aln`; zero GC, zero libc, zero UND, zero __atomic_*).
 ;;; Compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir` (unboxed f32/f64 leaves, zero libm).
+;;; `--emit-header adsp_shim_leaf_s.h` generates the only C declaration of these leaves.
 
 ;; Validate core AAudio/CoreAudio context dimensions and sample rate; returns 1 iff valid.
 (def adsp_s_sh_core_cfg_ok ((ci i64) (co i64) (spk i64) (has_val i64) (sr i64)) -> i64

@@ -16,7 +16,7 @@
   (ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--allow-fp-simd" "--target" tgt "--file" (sh/path-join root src) "--out-obj" (sh/path-join dir out))))
 ;; The queue functions that Windows builds take from the header, compiled for the host under the names of the leaves.
 (def- windows-queue () -> str
-  (cat "#define _WIN32 1\n#define adsp_s_fifo_init w32_fifo_init\n#define adsp_s_fifo_plan w32_fifo_plan\n#include \"adsp_native_leaf_s.h\"\n#undef adsp_s_fifo_init\n#undef adsp_s_fifo_plan\n"
+  (cat "#define _WIN32 1\n#define ADSP_WIN32_INLINE_LEAVES 1\n#define adsp_s_fifo_init w32_fifo_init\n#define adsp_s_fifo_plan w32_fifo_plan\n#include \"adsp_fifo.h\"\n#undef adsp_s_fifo_init\n#undef adsp_s_fifo_plan\n"
        "int64_t adsp_s_fifo_init(uint8_t *f, int64_t n, int64_t b, int64_t cap, int64_t ch) { return w32_fifo_init(f, n, b, cap, ch); }\n"
        "int64_t adsp_s_fifo_plan(const uint8_t *f, int64_t n, int64_t w, int64_t r, int64_t p, int64_t *o) { return w32_fifo_plan(f, n, w, r, p, o); }\n"))
 ;; Links the driver with the archive of the given objects and runs it. A failed group prints its number and exits with it. Anything else, such as

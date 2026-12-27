@@ -160,6 +160,9 @@
     (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 (fx+ e5 e6)))))))
 
 ;; Compile Typed Alien-S native, shim, and interpose leaf modules for Android API-29, macOS 14, iOS 17, and iOS-Sim 17.
+;; Each compile also generates the module header with `--emit-header` in `dir`, which every Android and
+;; Apple C compile below already has on its include path. The header text is the same on all of these
+;; little-endian targets, and the compiles here are sequential, so one copy per module is enough.
 (def- emit-native-leaf-objs ((root str) (dir str)) -> i64 (!io !exec)
   (let* ((ab (sh/path-join root "build/alien"))
          (s1 (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
@@ -168,7 +171,9 @@
          (run1 (lambda ((src str) (tgt str) (extra (list str)) (out str)) -> i64
                  (let ((r (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
                                                (append (if (equal src s2) (cons "--allow-fp-simd" extra) extra)
-                                                       (list "--file" src "--out-obj" out))) "")))
+                                                       (list "--file" src "--out-obj" out
+                                                             "--emit-header"
+                                                             (sh/path-join dir (cat (sub (sh/basename src) 0 (fx- (len (sh/basename src)) 3)) "h"))))) "")))
                    (if (fx= (at r 0) 0) 0
                      (progn (print-err (cat "[FAIL] " src " (" tgt "):\n" (at r 1) (at r 2))) 1)))))
          (e1 (fx+ (fx+ (run1 s1 "aarch64-linux-android" (list "--android-api" "29") (sh/path-join dir "adsp_native_leaf_s_android.o"))
@@ -368,11 +373,14 @@
           ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
           (t ""))))
 
-;; Compile one Typed Alien-S leaf module `src` for host target `tgt` into `out`; returns the exit code.
+;; Compile one Typed Alien-S leaf module `src` for host target `tgt` into `out`, generating its header
+;; with `--emit-header` next to the object; returns the exit code.
 (def- compile-host-leaf ((ab str) (root str) (tgt str) (src str) (out str)) -> i64 !exec
   (at (sh/exec-cmd (append (list ab "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
                            (append (if (s/ends-with src "adsp_shim_leaf_s.aln") (list "--allow-fp-simd") nil)
-                                   (list "--file" (sh/path-join root src) "--out-obj" out))) "") 0))
+                                   (list "--file" (sh/path-join root src) "--out-obj" out
+                                         "--emit-header"
+                                         (sh/path-join (sh/dirname out) (cat (sub (sh/basename src) 0 (fx- (len (sh/basename src)) 3)) "h"))))) "") 0))
 
 ;; Build + run `a64_android_smoke.c` on a Linux host over the emitted C11 kernels and host Typed Alien-S
 ;; leaves (portable direct calls; native ABI/FPCR checks stay Android-only), then compare blocks 0-ULP against refs.

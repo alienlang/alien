@@ -7,11 +7,10 @@ Status: draft v6, under design review (final revision).
 - **Goal:** extend Alien's freestanding Typed Alien-S (`--alien-s` / `.als`) compiler, x86-64 backend, PE/COFF object
   emitter, and independent verifier (`alien-ir-verify`) to emit verified, zero-GC Windows x64 COFF relocatable objects
   (`--target x86-64-pc-windows-msvc --out-obj <path.obj>`).
-- **Direct unlock:** retires the Windows-only C code across the 12 Windows-gated files (`2,703` physical lines) in
+- **Direct unlock:** retires the Windows-only C code across the 10 Windows-gated files (`2,698` physical lines) in
   `ext/audio_rt/` listed in
   [`alien-s-phase3-s3-8-os-unlockers.md`](alien-s-phase3-s3-8-os-unlockers.md#123-audio) Section 12.3
-  (`adsp_fifo`, `adsp_gate`, `adsp_swap_rack`, `adsp_native_leaf_s.h`, `adsp_plugin_leaf_s.h`, `adsp_clap_adapter`, and
-  `adsp_wasapi`) once native `windows-latest` CI parity passes, while retaining shared cross-platform headers until
+  (`adsp_fifo`, `adsp_gate`, `adsp_swap_rack`, `adsp_clap_adapter`, and `adsp_wasapi`) once native `windows-latest` CI parity passes, while retaining shared cross-platform headers until
   Phase W3 and Android/Apple consumers migrate, and gives every future Windows C-ABI / plugin / native-driver leaf a
   pure `.als` path.
 - **Architecture:** compile `.als` leaves directly to native **Win64 MS-ABI** machine code (positional
@@ -39,13 +38,16 @@ compiler entrypoint
 
 Because Windows cannot consume Typed Alien-S `.obj` files today:
 
-- `ext/audio_rt/native/adsp_native_leaf_s.h` (`390` lines) duplicates 39 leaves from
-  [`lib/audio_rt/adsp_native_leaf_s.aln`](../../../lib/audio_rt/adsp_native_leaf_s.aln) and
-  `ext/audio_rt/native/adsp_plugin_leaf_s.h` (`112` lines) duplicates the 7 WASAPI/CLAP leaves from the 21-leaf
-  [`ext/audio_rt/native/adsp_plugin_leaf_s.aln`](../../../ext/audio_rt/native/adsp_plugin_leaf_s.aln) as `#ifdef _WIN32`
-  inline C fallbacks.
-- Ten Windows-supported native, CLAP, and WASAPI files (`2,201` lines) remain in C/H even after `S3-1` and `S3-8a`
-  unlock their POSIX and Apple conversions.
+- The public shim headers carry inline C copies of the 39 leaves from
+  [`lib/audio_rt/adsp_native_leaf_s.aln`](../../../lib/audio_rt/adsp_native_leaf_s.aln), split by the shim that calls
+  them, plus the 7 WASAPI/CLAP leaves from the 21-leaf
+  [`ext/audio_rt/native/adsp_plugin_leaf_s.aln`](../../../ext/audio_rt/native/adsp_plugin_leaf_s.aln). The copies sit
+  behind `#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)`, and only each shim's own C file defines that
+  macro, so a plain include of a public header stays clean C++17. Other targets link the Typed Alien-S objects and
+  include the headers the compiler generates for them with `--emit-header`, so no checked-in header repeats a leaf
+  prototype.
+- Those ten Windows-supported native, CLAP, and WASAPI files (`2,698` lines) remain in C/H even after `S3-1` and
+  `S3-8a` unlock their POSIX and Apple conversions.
 - Every other cross-platform zero-GC leaf module targeting Windows must either stay in C or maintain a separate
   Windows inline fallback.
 
@@ -97,71 +99,71 @@ distinct from the hosted paths while reusing proven low-level primitives:
 - Sibling tail-jump emission on Win64 freestanding (deferred until exact Win64 v1 tail-`jmp` epilogue forms, forwarded
   32-byte home space, and stack-argument lifetime rules are separately specified and verified).
 
-## 3. Target Workload ABI Audit (All 12 Windows-Gated `ext/audio_rt/` Files)
+## 3. Target Workload ABI Audit (All 10 Windows-Gated `ext/audio_rt/` Files)
 
-Every ABI and COFF requirement in this specification is grounded in the exact 12 Windows-gated files (`2,703` physical
+Every ABI and COFF requirement in this specification is grounded in the exact 10 Windows-gated files (`2,698` physical
 lines, verified by `wc -l`) from
 [`alien-s-phase3-s3-8-os-unlockers.md`](alien-s-phase3-s3-8-os-unlockers.md#123-audio). In this section, line numbers
 given without a file name refer to the `.c` file of the pair:
 
-- **Native core & leaf headers (8 files, `1,383` lines):**
-  - [`ext/audio_rt/native/adsp_fifo.c`](../../../ext/audio_rt/native/adsp_fifo.c) (`58` lines) and
-    [`ext/audio_rt/native/adsp_fifo.h`](../../../ext/audio_rt/native/adsp_fifo.h) (`51` lines): lock-free SPSC float32
+- **Native core (6 files, `1,100` lines):**
+  - [`ext/audio_rt/native/adsp_fifo.c`](../../../ext/audio_rt/native/adsp_fifo.c) (`67` lines) and
+    [`ext/audio_rt/native/adsp_fifo.h`](../../../ext/audio_rt/native/adsp_fifo.h) (`92` lines): lock-free SPSC float32
     ring FIFO (`struct adsp_spsc_fifo`, `384` bytes, **128-byte aligned** via `_Alignas(128)` / `alignas(128)` with
     `wr_idx @ 128` and `rd_idx @ 256`), 32-bit acquire/release atomics, and 6-argument calls to `adsp_s_fifo_plan`.
     Note: `adsp_fifo.h` is also included by Android (`adsp_aaudio_duplex.h`), Apple (`adsp_coreaudio_duplex.h`), and
     Windows (`adsp_wasapi.h`).
-  - [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c) (`129` lines) and
-    [`ext/audio_rt/native/adsp_gate.h`](../../../ext/audio_rt/native/adsp_gate.h) (`232` lines): single-use atomic
-    callback gate (`struct adsp_gate`, 32-bit CAS and old-value-returning `fetch_or` at lines 55-56 / `fetch_and`),
+  - [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c) (`138` lines) and
+    [`ext/audio_rt/native/adsp_gate.h`](../../../ext/audio_rt/native/adsp_gate.h) (`293` lines): single-use atomic
+    callback gate (`struct adsp_gate`, 32-bit CAS and old-value-returning `fetch_or` at lines 64-65 / `fetch_and`),
     `struct adsp_producer_gate`, 18-slot `struct adsp_kernel_vtable` (`144` bytes), and `_WIN32` calls to
-    `QueryPerformanceFrequency` / `QueryPerformanceCounter` (returning 32-bit Win32 `BOOL`, lines 42-47),
+    `QueryPerformanceFrequency` / `QueryPerformanceCounter` (returning 32-bit Win32 `BOOL`, lines 51-56),
     `SwitchToThread`, `Sleep`, `_aligned_malloc`, and `_aligned_free`. Note: `adsp_gate.h` uses GCC `__atomic_*`
-    builtins in inline helpers (lines 113-127) and is shared by Android, Apple, CLAP, swap-rack, and WASAPI.
-  - [`ext/audio_rt/native/adsp_swap_rack.c`](../../../ext/audio_rt/native/adsp_swap_rack.c) (`223` lines) and
-    [`ext/audio_rt/native/adsp_swap_rack.h`](../../../ext/audio_rt/native/adsp_swap_rack.h) (`188` lines): dual-slot
+    builtins in inline helpers (lines 119-133) and is shared by Android, Apple, CLAP, swap-rack, and WASAPI.
+  - [`ext/audio_rt/native/adsp_swap_rack.c`](../../../ext/audio_rt/native/adsp_swap_rack.c) (`232` lines) and
+    [`ext/audio_rt/native/adsp_swap_rack.h`](../../../ext/audio_rt/native/adsp_swap_rack.h) (`278` lines): dual-slot
     hot-swap rack (`struct adsp_swap_rack`, `496` bytes), `f32` smoothstep crossfade loop, 32-bit CAS state machine,
     64-bit relaxed atomic telemetry, indirect calls through `vt.process` / `vt.param_set` / `vt.ring_push_n`, and
     optional dependency on the 5 shim leaves in
     [`ext/audio_rt/native/adsp_shim_leaf_s.aln`](../../../ext/audio_rt/native/adsp_shim_leaf_s.aln)
-    (`ADSP_SWAP_USE_SHIM_S`, lines 6-15, whose `#else` fallback uses GNU inline `__asm__ __volatile__`).
-  - [`ext/audio_rt/native/adsp_native_leaf_s.h`](../../../ext/audio_rt/native/adsp_native_leaf_s.h) (`390` lines):
-    `#ifdef _WIN32` inline C fallback duplicating all 39 leaves from `lib/audio_rt/adsp_native_leaf_s.aln` (up to 6
-    integer/pointer arguments, `ctz64`, 64-bit acquire/release/fetch-add atomics, and volatile page-prefault stores).
-  - [`ext/audio_rt/native/adsp_plugin_leaf_s.h`](../../../ext/audio_rt/native/adsp_plugin_leaf_s.h) (`112` lines):
-    `#ifdef _WIN32` inline C fallback duplicating the 7 WASAPI/CLAP leaves from the 21-leaf
+    (`ADSP_SWAP_USE_SHIM_S`, lines 13-19, whose `#else` fallback uses GNU inline `__asm__ __volatile__`).
+  - Each of those headers ends with the `ADSP_WIN32_INLINE_LEAVES` inline C copies of the leaves its C file calls, and the CLAP and
+    WASAPI headers do the same for their 7 plugin leaves. Together they duplicate all 39 leaves from
+    `lib/audio_rt/adsp_native_leaf_s.aln` (up to 6 integer/pointer arguments, `ctz64`, 64-bit
+    acquire/release/fetch-add atomics, and volatile page-prefault stores) and the WASAPI/CLAP part of the 21-leaf
     `ext/audio_rt/native/adsp_plugin_leaf_s.aln` (including unboxed `f64` parameters and returns). Note:
-    `adsp_plugin_leaf_s.h` is also included by `ext/audio_rt/apple/adsp_auv3_render_c.c`.
-- **CLAP v1.2 plugin adapter (2 files, `888` lines):**
-  - [`ext/audio_rt/clap/adsp_clap_adapter.c`](../../../ext/audio_rt/clap/adsp_clap_adapter.c) (`592` lines) and
-    [`ext/audio_rt/clap/adsp_clap_adapter.h`](../../../ext/audio_rt/clap/adsp_clap_adapter.h) (`296` lines):
+    `ext/audio_rt/apple/adsp_auv3_render_c.c` needs the other 14 plugin leaves, so it always includes the
+    generated `adsp_plugin_leaf_s.h` and links the object.
+- **CLAP v1.2 plugin adapter (2 files, `1,102` lines):**
+  - [`ext/audio_rt/clap/adsp_clap_adapter.c`](../../../ext/audio_rt/clap/adsp_clap_adapter.c) (`601` lines) and
+    [`ext/audio_rt/clap/adsp_clap_adapter.h`](../../../ext/audio_rt/clap/adsp_clap_adapter.h) (`501` lines):
     - Four static `const` function-pointer extension tables (`adsp_clap_ext_audio_ports`, `adsp_clap_ext_note_ports`,
-      `adsp_clap_ext_params`, `adsp_clap_ext_state`, lines 418, 427, 491-493, and 528). Every slot has its own C
+      `adsp_clap_ext_params`, `adsp_clap_ext_state`, lines 427, 436, 500-502, and 537). Every slot has its own C
       signature, so each table needs a typed `c-fn` initializer, not raw words (Section 5.5).
-    - Heap-stored typed callbacks: `adsp_clap_plugin_create` (lines 551-563) allocates `struct adsp_clap_adapter` via `calloc`
-      and writes 10 callback pointers into `ad->plugin` (`clap_plugin_t`); `adsp_clap_set_load_hook` (lines 589-592)
-      stores a **nullable** host callback `ad->load_hook` that `adsp_clap_process` checks before invoking (line 327).
+    - Heap-stored typed callbacks: `adsp_clap_plugin_create` (lines 560-572) allocates `struct adsp_clap_adapter` via `calloc`
+      and writes 10 callback pointers into `ad->plugin` (`clap_plugin_t`); `adsp_clap_set_load_hook` (lines 598-601)
+      stores a **nullable** host callback `ad->load_hook` that `adsp_clap_process` checks before invoking (line 336).
     - Separate plugin-fixture entry (`tests/audio_rt/plugin_shim_test.aln` lines 107-115): `clap_entry` of type
-      `clap_plugin_entry_t` (`adsp_clap_adapter.h` lines 34-53) is a **mixed-layout 40-byte struct** containing a
+      `clap_plugin_entry_t` (`adsp_clap_adapter.h` lines 37-56) is a **mixed-layout 40-byte struct** containing a
       12-byte `clap_version_t`, 4 bytes of padding, and three function-pointer fields (`init`, `deinit`,
       `get_factory`) exported as a DLL data symbol (`/EXPORT:clap_entry,DATA`). It is NOT a raw-word `const-ptr-table`.
-    - Callback entry points with mixed integer, pointer, 1-byte C99 `bool` (`adsp_clap_adapter.h` lines 209-225), and
+    - Callback entry points with mixed integer, pointer, 1-byte C99 `bool` (`adsp_clap_adapter.h` lines 212-228), and
       `double` arguments across positional slots `0..4`, including
       `adsp_clap_activate(plugin, double sample_rate, min_f, max_f)` (`RCX, XMM1, R8D, R9D`) and
       `adsp_pm_value_to_text(p, id, double v, buf, cap)` (`RCX, EDX, XMM2, R9, [rsp+40]`).
     - Indirect calls through host vtables (`in_evs->size`, `in_evs->get`, `stream->read`, `stream->write`,
       `vt.process`, `vt.param_set`, `vt.ring_push_n`) and nullable `load_hook`.
     - Lock-free 64-bit integer atomics (`param_dirty_mask`, `pt.bits[64]`, `voices.active_mask`,
-      `voices.pending_off_mask`), including **64-bit atomic OR** on `param_dirty_mask` (lines 362, 478, 525, and 573),
-      and **typed pointer atomics** (`_Atomic(struct adsp_active_ctx *) active_ctx`, lines 49, 249, 326, 480, 555, 579,
-      and 585).
-    - C library calls (`calloc`, `free`, `strtod` at line 452, and `snprintf` at line 448; Section 5.2 covers how the
+      `voices.pending_off_mask`), including **64-bit atomic OR** on `param_dirty_mask` (lines 371, 487, 534, and 582),
+      and **typed pointer atomics** (`_Atomic(struct adsp_active_ctx *) active_ctx`, lines 58, 258, 335, 489, 564, 588,
+      and 594).
+    - C library calls (`calloc`, `free`, `strtod` at line 461, and `snprintf` at line 457; Section 5.2 covers how the
       Windows CRT resolves them).
-- **Windows WASAPI shim (2 files, `432` lines):**
-  - [`ext/audio_rt/windows/adsp_wasapi.c`](../../../ext/audio_rt/windows/adsp_wasapi.c) (`280` lines) and
-    [`ext/audio_rt/windows/adsp_wasapi.h`](../../../ext/audio_rt/windows/adsp_wasapi.h) (`152` lines):
+- **Windows WASAPI shim (2 files, `496` lines):**
+  - [`ext/audio_rt/windows/adsp_wasapi.c`](../../../ext/audio_rt/windows/adsp_wasapi.c) (`289` lines) and
+    [`ext/audio_rt/windows/adsp_wasapi.h`](../../../ext/audio_rt/windows/adsp_wasapi.h) (`207` lines):
     - **Compact portable mock facade vs real Windows SDK COM interfaces (strictly distinct):**
-      - `adsp_wasapi.h` lines 39-72 define a compact **no-`IUnknown`** portable facade: `adsp_wasapi_audio_client_vtbl`
+      - `adsp_wasapi.h` lines 42-75 define a compact **no-`IUnknown`** portable facade: `adsp_wasapi_audio_client_vtbl`
         (slots `0..4`), `adsp_wasapi_render_client_vtbl` (slots `0..1`), and `adsp_wasapi_capture_client_vtbl` (slot `0`
         = `get_next_packet_size`, slot `1` = `get_buffer`, slot `2` = `release_buffer`).
       - Real Windows SDK COM interfaces (`audioclient.h`) prefix every vtable with `IUnknown` (`QueryInterface = 0`,
@@ -169,10 +171,10 @@ given without a file name refer to the `.c` file of the pair:
         **`IAudioCaptureClient::{GetBuffer, ReleaseBuffer, GetNextPacketSize}` at slots `3, 4, 5`** (both a `+3` offset
         AND a different method order than the compact facade). Section 5.5 separates these two surfaces explicitly.
     - `STDMETHODCALLTYPE` on Windows x64 is identical to standard Win64 MS-ABI (AMD64 has no callee-pop `__stdcall`).
-    - Writable `uint8_t **` out-pointer slots (`&raw` / `&render_raw` in `adsp_wasapi.c` lines 163-168, 245-247),
+    - Writable `uint8_t **` out-pointer slots (`&raw` / `&render_raw` in `adsp_wasapi.c` lines 172-177, 254-256),
       bounded foreign buffer lifetime through `ReleaseBuffer`, nullable `raw == NULL` silence/discontinuity capture
-      paths (lines 170-172), and nullable `capture_client_ctl` / optional vtable slots (lines 93, 132-134).
-    - Typed pointer atomics on `sh->active_ctx` (`lines 85, 91, 131, 212`).
+      paths (lines 179-181), and nullable `capture_client_ctl` / optional vtable slots (lines 102, 141-143).
+    - Typed pointer atomics on `sh->active_ctx` (`lines 94, 100, 140, 221`).
     - Signed 32-bit `HRESULT` return values (`ADSP_WASAPI_S_OK = 0`, `ADSP_WASAPI_S_EMPTY = 1`,
       `ADSP_WASAPI_E_INVALIDARG = 0x80070057`, `ADSP_WASAPI_E_FAIL = 0x80004005`) returned in `EAX` and requiring
       explicit sign-extension when widened to `i64`.
@@ -410,11 +412,11 @@ arguments (unlike SysV's separate integer and FP counters):
   - **Callee entry normalization (both register slots `0..3` and stack slots `pos >= 4`):**
     - `i32` (and Win32 `BOOL`): sign-extend via `movsxd r, r32` (reg) or `movsxd r, dword [entry_rsp + off]` (stack).
     - `u32`: zero-extend via `mov r32, r32` (reg) or `mov r32, dword [entry_rsp + off]` (stack).
-    - C99 `bool` (1-byte, e.g., CLAP `bool is_input` in `adsp_clap_adapter.h` lines 209-225): load/zero-extend low byte
+    - C99 `bool` (1-byte, e.g., CLAP `bool is_input` in `adsp_clap_adapter.h` lines 212-228): load/zero-extend low byte
       via `movzx r32, r8b` / `movzx r32, byte [entry_rsp + off]` (and normalize `!= 0` to `0`/`1` when consumed as a
       canonical boolean).
   - **CLAP `bool` vs Win32 `BOOL`:** C99/CLAP `bool` is strictly 1-byte (`u8` `0`/`1`), whereas Win32 `BOOL` (e.g.,
-    `QueryPerformanceFrequency`/`QueryPerformanceCounter` in `adsp_gate.c` lines 42-47) is strictly signed 32-bit
+    `QueryPerformanceFrequency`/`QueryPerformanceCounter` in `adsp_gate.c` lines 51-56) is strictly signed 32-bit
     `int32_t` (`0` = FALSE, any non-zero 32-bit integer = TRUE). Win32 `BOOL` MUST be typed as `i32` and tested via
     `(!= x 0)`, never typed as 1-byte `bool`.
   - **Outgoing `bool` canonicalization:** every outgoing C-ABI `bool` argument (in `CL/DL/R8B/R9B` or stack byte) and
@@ -448,7 +450,7 @@ arguments (unlike SysV's separate integer and FP counters):
     `double` over an already loaded argument GPR such as `rcx`, which looks like an existing hosted bug. It needs its own
     test and fix, separate from this design.
   - The byte-drift corpus pins hosted Win64 and SysV variadic calls, both with and without stack arguments.
-- **CLAP number formatting (`adsp_clap_adapter.c` lines 447-455):**
+- **CLAP number formatting (`adsp_clap_adapter.c` lines 456-464):**
   - Phase W2 keeps `snprintf` and `strtod` behind a thin CRT wrapper, `ext/audio_rt/clap/adsp_clap_fmt.c` (proposed),
     with two fixed-signature functions. This preserves UCRT behavior exactly, and Alien-S makes no variadic call.
   - Since Visual Studio 2015, `snprintf` is an inline function in `<stdio.h>`, not an import-library symbol. Compiling
@@ -460,7 +462,7 @@ arguments (unlike SysV's separate integer and FP counters):
     - the caller's FP control settings are the same before and after the call;
     - `%g` style rules, including exponent form, removal of trailing zeros, and UCRT spelling of infinities and NaNs;
     - the decimal separator of the process `LC_NUMERIC` locale, as today; the tests set the `"C"` locale explicitly;
-    - at most `cap - 1` characters plus a NUL for every `cap >= 1`, returning `true` even when truncated (line 448);
+    - at most `cap - 1` characters plus a NUL for every `cap >= 1`, returning `true` even when truncated (line 457);
     - `false` with nothing written when `buf` is null or `cap == 0`.
   - A pure `.als` formatter may replace the wrapper later only if it matches this contract on the same corpus.
 
@@ -631,7 +633,7 @@ canonical epilogue recognition:
   - Freestanding return types do not include `void` today (`xa-fs-p3-check-ret-policy`,
     [`src/comp/xa_fs_s3_p3.aln`](../../../src/comp/xa_fs_s3_p3.aln#L91-L97), lines 91-97). CLAP needs it for `deinit`,
     `destroy`, `deactivate`, `stop_processing`, `reset`, `on_main_thread`, `params.flush`, and the load hook
-    (`adsp_clap_adapter.h` lines 51, 176-185, 250, and 272).
+    (`adsp_clap_adapter.h` lines 54, 179-188, 253, and 275).
   - Phase W2 adds a `void` return class to source types, MIR headers, signature digests, `c-fn` types, and generated C
     prototypes. A `void` function returns no value, and `rax` and `xmm0` are undefined after a call to it.
   - `void` matches only `void`. A function that returns `i64` is not accepted in a `void` callback field, or the reverse.
@@ -671,7 +673,7 @@ canonical epilogue recognition:
        normal exit.
     4. Lowered via `lea reg, [rip + f]` (`IMAGE_REL_AMD64_REL32`) in `.text` or `IMAGE_REL_AMD64_ADDR64` in `.rdata`.
 - **CLAP heap-stored callbacks, nullable host hooks, and mixed-layout `clap_entry` (Phase W2):**
-  - **Stored callbacks & nullable hooks (`adsp_clap_adapter.c` lines 327, 551-563, 589-592):** `struct-layout` gains
+  - **Stored callbacks & nullable hooks (`adsp_clap_adapter.c` lines 336, 560-572, 598-601):** `struct-layout` gains
     typed `(c-fn (params...) -> ret)` and nullable `(? (c-fn (params...) -> ret))` fields. `adsp_clap_plugin_create`
     stores its ten callbacks into the heap object, and `adsp_clap_process` null-checks `ad->load_hook` before calling it.
   - **Callback lifetimes are bounded by their owner and by the loaded DLL, not by the process:**
@@ -710,7 +712,7 @@ canonical epilogue recognition:
       `offsetof` / vtable slot assertions on `windows-latest` so compact mock slots can never silently alias SDK slots.
   - **SDK adapter stream contract, checked before `Start` and before any borrowed slice exists:**
     - **Capture is shared-mode only.** `IAudioCaptureClient::GetNextPacketSize` is valid only for shared-mode streams,
-      and the shim calls it for every packet (`adsp_wasapi.c` line 165). The adapter rejects exclusive mode with capture
+      and the shim calls it for every packet (`adsp_wasapi.c` line 174). The adapter rejects exclusive mode with capture
       channels. Exclusive render-only streams stay supported. Exclusive capture would need its own path without that call.
     - **Format is negotiated, not assumed.** The adapter accepts only 32-bit IEEE float: `WAVE_FORMAT_IEEE_FLOAT`, or
       `WAVE_FORMAT_EXTENSIBLE` with the IEEE-float subformat and 32 valid bits. The channel count must match, and
@@ -718,7 +720,7 @@ canonical epilogue recognition:
     - Slice lengths use the checked product `frames * nBlockAlign`.
     - **Capture and render endpoints have separate capacities.** Each limit comes from `GetBufferSize` on that endpoint's
       own `IAudioClient`. A capture packet may not exceed the capture capacity, and render padding and requests may not
-      exceed the render capacity. The current C code reads only the render size (`adsp_wasapi.c` line 107).
+      exceed the render capacity. The current C code reads only the render size (`adsp_wasapi.c` line 116).
     - `AUDCLNT_BUFFERFLAGS_SILENT` means the data is ignored even when `raw` is non-null.
   - **Every acquired buffer is released exactly once:**
     - A `GetBuffer` that returns `S_OK` is followed by exactly one `ReleaseBuffer` on every path.
@@ -732,9 +734,9 @@ canonical epilogue recognition:
       a zero-frame release is not safe there.
     - A failed `GetBuffer`, or the success code `AUDCLNT_S_BUFFER_EMPTY`, acquires nothing and is followed by no release.
     - The current C code misses one case: for `S_OK` with a null render pointer it returns without releasing
-      (`adsp_wasapi.c` lines 245-252). The `.als` version must not copy that.
+      (`adsp_wasapi.c` lines 254-261). The `.als` version must not copy that.
   - **Writable `uint8_t **` out-slots, bounded foreign buffer lifetime, and nullable paths (`adsp_wasapi.c` lines
-    161-202, 245-275):**
+    170-211, 254-284):**
     - `GetBuffer` passes a stack-allocated `(ptr c-ptr mut)` (`&raw` / `&render_raw`) as an out-slot; on `hr == S_OK`,
       when `raw != NULL`, the foreign pointer is wrapped into a bounded borrowed slice of `got_frames * audio_ci * 4`
       (capture) or `avail * co * 4` (render) bytes whose lifetime terminates strictly before `ReleaseBuffer` (never
@@ -782,21 +784,21 @@ DAW hosts routinely invoke audio callbacks with FTZ (`bit 15`) and/or DAZ (`bit 
   - loads/stores -> `mov` (`mfence` or `xchg` for `:seq-cst` stores),
   - CAS -> `lock cmpxchg`, XCHG -> `xchg`, XADD -> `lock xadd`, fence -> `mfence`.
   - **`fetch_or` / `fetch_and` old-value preservation:** bare `lock or` / `lock and` **cannot** return the previous
-    memory value, and [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c#L55-L56) (lines
-    55-56) requires the returned old value (`(__atomic_fetch_or(word, set_bit, __ATOMIC_ACQ_REL) & wait_bit) == 0u`).
+    memory value, and [`ext/audio_rt/native/adsp_gate.c`](../../../ext/audio_rt/native/adsp_gate.c#L64-L65) (lines
+    64-65) requires the returned old value (`(__atomic_fetch_or(word, set_bit, __ATOMIC_ACQ_REL) & wait_bit) == 0u`).
     Win64 freestanding MUST preserve the existing CAS-loop lowering `xa-be-x64-emit-bitwise-atomic` in
     [`src/be/x64/xa_be_x64_media_leaf.aln`](../../../src/be/x64/xa_be_x64_media_leaf.aln#L2913-L2932) (lines
     2913-2932), which emits a `lock cmpxchg` loop returning the exact old value in `rax`.
   - **64-bit atomic OR is missing and required for CLAP (Phase W2):** the operator table registers bitwise RMW for `u32`
     only ([`src/comp/xa_fs_s3_atomics.aln`](../../../src/comp/xa_fs_s3_atomics.aln#L74-L83), lines 74-83). The CLAP dirty
-    mask is `u64` (`adsp_clap_adapter.c` lines 362, 478, 525, and 573). Phase W2 adds `atomic-fetch-or-u64!` and, for
+    mask is `u64` (`adsp_clap_adapter.c` lines 371, 487, 534, and 582). Phase W2 adds `atomic-fetch-or-u64!` and, for
     symmetry, `atomic-fetch-and-u64!`.
     - The x86-64 lowering above already has a 64-bit arm (`i32-p` nil), so only the frontend and audit entries are new.
     - Every other target must either pass 64-bit tests for `l.xbor` and `l.xband` or reject the new operators.
 - **Typed pointer atomics (required for Phase W2 CLAP and Phase W3 WASAPI):**
   - Current `src/comp/xa_fs_s3_atomics.aln` (lines 102-137) constrains atomic pointer operands to unsigned integer
-    element types (`u8`/`u16`/`u32`/`u64`), whereas CLAP (`adsp_clap_adapter.c` lines 49, 326, 555, 579, 585) and
-    WASAPI (`adsp_wasapi.c` lines 85, 91, 131, 212) perform acquire/release/acq-rel atomic load, store, and exchange on
+    element types (`u8`/`u16`/`u32`/`u64`), whereas CLAP (`adsp_clap_adapter.c` lines 58, 335, 564, 588, 594) and
+    WASAPI (`adsp_wasapi.c` lines 94, 100, 140, 221) perform acquire/release/acq-rel atomic load, store, and exchange on
     `_Atomic(struct adsp_*_active_ctx *) active_ctx`.
   - Phase W2 extends `xa_fs_s3_atomics.aln` with pointer-aware ops (`atomic-load-ptr`, `atomic-store-ptr!`,
     `atomic-xchg-ptr!`, `atomic-cas-ptr!`) carrying nullable typed pointer provenance `(? (ptr S mut))` and C11 memory
@@ -806,7 +808,7 @@ DAW hosts routinely invoke audio callbacks with FTZ (`bit 15`) and/or DAZ (`bit 
     - A non-null check is required before use, but **non-null does not mean alive**.
   - **Lifetime protocol for `active_ctx` (gate and retire), as the C code does today:**
     - The context header may be read after an acquire load, because stopping only moves it to `retired_list`. Headers are
-      freed only at teardown (`adsp_clap_adapter.c` lines 247-267, `adsp_wasapi.c` lines 89-102).
+      freed only at teardown (`adsp_clap_adapter.c` lines 256-276, `adsp_wasapi.c` lines 98-111).
     - The slab and buffers may be used only between a successful gate entry and the matching gate exit. They are freed
       only after the gate is closed and drained.
     - A pointer from an atomic load cannot satisfy a buffer access by itself. The access must also be dominated by gate
@@ -1342,11 +1344,18 @@ module is added to all `COMPILER_MODULES` / `IR_VERIFY_MODULES` mirrors.
       expansion on freestanding Win64).
     - Verifier: `tools/xa_ir_verify.aln` and
       `tools/ir_verify/xa_irv_{mir,fs_p3,fs_priv,fs_priv_b,ct_leaf_a64,fs_static_obj}.aln`.
-  - *Edited audio headers:* `adsp_native_leaf_s.h` (line 13) and `adsp_plugin_leaf_s.h` (line 13) get one additive,
-    default-off switch:
-    - `#ifndef _WIN32` becomes `#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)`, which selects the existing
-      prototypes.
-    - The hidden-visibility macro expands to nothing on Windows.
+  - *Audio includes:* no edit is left here, because the five C files already carry the default-off
+    `ADSP_USE_WIN64_COFF_OBJ` switch:
+    - Each file defines `ADSP_WIN32_INLINE_LEAVES` before its first include only under
+      `#if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)`. Defining `ADSP_USE_WIN64_COFF_OBJ` therefore
+      disables the inline copies in the public headers as well as in the C file, and the
+      `#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)` branch includes the header `--emit-header`
+      generated beside the COFF object. Switching the C file alone would not be enough, since C accepts the
+      generated prototypes after the inline definitions and the object would never be exercised.
+    - The COFF test asserts that every shim object built with the define carries undefined `adsp_s_*` references
+      (Section 9), which is what proves the inline copies are really off.
+    - The generated header wraps its prototypes in a hidden-visibility pragma that only GCC and Clang see, so
+      MSVC reads plain prototypes.
     - Without the define, Windows builds compile the same inline C as today.
   - *Existing tests that change because Win64 becomes a valid target:*
     - [`tests/multi_target/freestanding/alien_s_gt6_param_words_test.aln`](../../../tests/multi_target/freestanding/alien_s_gt6_param_words_test.aln#L724-L725)
@@ -1366,10 +1375,10 @@ module is added to all `COMPILER_MODULES` / `IR_VERIFY_MODULES` mirrors.
     policy formats of Section 7.2, `extern-c`, Win64 variadic duplication,
     `call-fn-ptr`, `leaf-addr`, over-aligned slots, typed `c-fn` fields and initializers, `atomic-fetch-or-u64!`, and
     pointer atomics.
-  - Build `adsp_shim_leaf_s.aln` for Windows. `adsp_swap_rack.c` uses 5 of its 28 leaves (lines 6-15).
+  - Build `adsp_shim_leaf_s.aln` for Windows. `adsp_swap_rack.c` uses 5 of its 28 leaves (lines 13-17).
   - Convert the Windows builds of `adsp_fifo`, `adsp_gate`, `adsp_swap_rack`, and `adsp_clap_adapter`. The CRT formatting
     wrapper `adsp_clap_fmt.c` stays in C (Section 5.2).
-  - After the native gate passes with both linkers, delete the inline `_WIN32` blocks in the two leaf headers and stop
+  - After the native gate passes with both linkers, delete the inline `_WIN32` leaf copies from the shim headers and stop
     building the four converted C files on Windows. Shared headers stay (Section 8.3).
 - **Phase W3 -- WASAPI parity (after Phase W2):**
   - Convert `adsp_wasapi.{c,h}` to `.als`, with the portable facade and the SDK adapter kept separate (Section 5.5).
@@ -1379,9 +1388,11 @@ module is added to all `COMPILER_MODULES` / `IR_VERIFY_MODULES` mirrors.
 
 - The default Windows build must keep compiling the existing C code until the matching phase passes the native gate under
   **both** `link.exe` and `lld-link`. No `_WIN32` fallback is deleted earlier.
-- The only edit allowed before that point is the default-off `ADSP_USE_WIN64_COFF_OBJ` switch from Phase W1. A test
-  builds without the define and checks that the preprocessed headers match the previous version.
-- `adsp_fifo.h`, `adsp_gate.h`, and `adsp_plugin_leaf_s.h` stay until every Windows, Android, and Apple user has moved.
+- The default-off `ADSP_USE_WIN64_COFF_OBJ` switch from Phase W1 is already in the five C files, and it is the only
+  change allowed before that point. A test builds without the define and checks that the preprocessed headers match
+  the previous version.
+- `adsp_fifo.h` and `adsp_gate.h` stay until every Windows, Android, and Apple user has moved. The leaf headers are
+  generated per build, so they need no retention rule of their own.
 - Linux verification and Wine runs never authorize a deletion.
 
 ## 9. Verification Matrix
@@ -1496,12 +1507,14 @@ cross-build -> Windows native artifact handoff in
   - **LLVM:** the same sources built with `clang-cl` (C11 and C++20, `/W4 /WX`), linked with
     `lld-link /opt:ref /cetcompat`.
   - **C oracles are built with `clang-cl` for both cells.** The existing audio C uses `__atomic_*` builtins
-    (`adsp_gate.h` lines 113-127) and GNU inline assembly (`adsp_swap_rack.c` lines 13-15), which `cl.exe` rejects.
+    (`adsp_gate.h` lines 119-133) and GNU inline assembly (`adsp_swap_rack.c` lines 18-20), which `cl.exe` rejects.
 - **Phase W1 native tests:**
-  - **Linkage proof:** audio tests are built with `ADSP_USE_WIN64_COFF_OBJ`. `dumpbin /symbols` or `llvm-nm` must show the
-    leaf symbols as undefined in the test object and defined in the `.als` object. The inline `_WIN32` copies are built in
+  - **Linkage proof:** audio tests are built with `ADSP_USE_WIN64_COFF_OBJ`, which disables `ADSP_WIN32_INLINE_LEAVES`.
+    The test asserts that `dumpbin /symbols` or `llvm-nm` shows undefined `adsp_s_*` references in every shim object
+    and the matching definitions in the `.als` object, so a build that quietly kept the inline copies fails. The
+    inline `_WIN32` copies are built in
     a separate, renamed file, as in
-    [`tests/audio_rt/plugin_shim_test.aln`](../../../tests/audio_rt/plugin_shim_test.aln#L844-L862) (lines 844-862).
+    [`tests/audio_rt/plugin_shim_test.aln`](../../../tests/audio_rt/plugin_shim_test.aln#L849-L867) (lines 849-867).
   - **Audio oracles:**
     - all 39 native leaves are compared bit for bit with their Windows inline C versions;
     - only **7** of the 21 plugin leaves have a Windows inline version, and those are compared with it;

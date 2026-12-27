@@ -191,13 +191,14 @@
       0)))
 
 ;; Compile Typed Alien-S `ext/audio_rt/native/adsp_shim_leaf_s.aln` to a host object under `--hidden --allow-fp-simd --verify-ir`.
+;; Also generates `adsp_shim_leaf_s.h` with `--emit-header` next to the object, for the C that links it.
 (def- compile-shim-leaf-obj ((root str) (obj str)) -> i64 (!io !fs-ro !exec)
   (let* ((tgt (host-alien-target))
          (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
          (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
                                "--target" tgt
                                "--file" (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
-                               "--out-obj" obj)
+                               "--out-obj" obj "--emit-header" (sh/path-join (sh/dirname obj) "adsp_shim_leaf_s.h"))
                          "")))
     (progn (assert-true (fx= (at r 0) 0) (cat "compile adsp_shim_leaf_s.aln failed:\n" (at r 1) (at r 2))) 0)))
 
@@ -231,15 +232,18 @@
      (car lines))
     (t (ip-first-def-dynsym (cdr lines)))))
 
-;; Check every emitted prototype line from `--emit-header` appears verbatim in `hdr-txt`; `n` counts matches.
-(def- ip-check-hdr-parity ((lines (list str)) (hdr-txt str) (n i64)) -> str
+;; Check the generated header declares every symbol in `want` and no other `adsp_s_ip_*` prototype.
+;; The C in this suite compiles against this header, so a leaf the compiler stopped exporting, or a
+;; header that was not regenerated with the object, fails here rather than at link time.
+(def- ip-check-hdr ((lines (list str)) (hdr-txt str) (want (list str)) (n i64)) -> str
   (cond
-    ((null lines) (if (fx= n 13) "" (cat "matched " (str n) " of 13 adsp_s_ip_* prototypes")))
-    ((s/starts-with (s/trim (car lines)) "int64_t adsp_s_ip_")
-     (if (s/contains hdr-txt (s/trim (car lines)))
-       (ip-check-hdr-parity (cdr lines) hdr-txt (fx+ n 1))
-       (s/trim (car lines))))
-    (t (ip-check-hdr-parity (cdr lines) hdr-txt n))))
+    ((pairp want)
+     (if (s/contains hdr-txt (cat " " (car want) "("))
+       (ip-check-hdr lines hdr-txt (cdr want) n)
+       (cat "generated adsp_interpose_s.h does not declare " (car want))))
+    ((null lines) (if (fx= n 13) "" (cat "generated adsp_interpose_s.h has " (str n) " adsp_s_ip_* prototypes, want 13")))
+    ((s/starts-with (s/trim (car lines)) "int64_t adsp_s_ip_") (ip-check-hdr (cdr lines) hdr-txt nil (fx+ n 1)))
+    (t (ip-check-hdr (cdr lines) hdr-txt nil n))))
 
 ;; Check every symbol in `want` is present (in `readelf -sW` when `disasm` is nil, or `<sym>:` when t).
 (def- ip-first-missing ((lines (list str)) (body str) (want (list str)) (disasm bool)) -> str
@@ -297,11 +301,13 @@
                     (list "A64 0 x18/x28/__atomic_")))))
     (append l-nm (append l-re l-a64))))
 
-;; C11 unit oracle over all 13 `adsp_s_ip_*` leaves incl. exhaustion, O_TMPFILE, truncation, saturation, and NULL edges.
-(def- ip-leaf-unit-src () -> str
-  (cat "#define _GNU_SOURCE\n#include <fcntl.h>\n#include <stdint.h>\n#include <string.h>\n"
-       "#ifndef ADSP_INTERPOSE_STANDALONE\n#define ADSP_INTERPOSE_USE_S 1\n#endif\n"
-       "#include \"native/adsp_shim_leaf_s.h\"\n"
+;; The oracle's `main` on its own, with no includes, so both builds below run the very same checks.
+;; The Alien-S unit puts its headers in front of it, while the standalone unit appends it to the
+;; interposer itself. Nothing in `main` needs a header the interposer hasn't already included, and
+;; each check keeps its own return code. Code 25 is `adsp_s_ip_fmt_violation` at `cap == 64`, which
+;; the negative control relies on.
+(def- ip-leaf-unit-main () -> str
+  (cat
        "int main(void) {\n"
        "  _Alignas(16) uint8_t ar[256]; _Alignas(8) uint64_t off = 0, st = 0;\n"
        "  memset(ar, 0xA5, sizeof(ar));\n"
@@ -338,29 +344,178 @@
        "  if (memcmp(msg + 34, \" called inside audio callback\\n\", 30) != 0 || adsp_s_ip_fmt_violation(msg, 63, (const uint8_t *)lng) != 0) return 26;\n"
        "  return 0;\n}\n"))
 
-;; Build and run the `ip_leaf_unit` oracle against Typed Alien-S `obj` and the standalone header fallback (parity).
+;; C11 unit oracle over all 13 `adsp_s_ip_*` leaves in the linked Typed Alien-S object, declared by
+;; the generated header. It covers exhaustion, O_TMPFILE, truncation, saturation, and NULL edges.
+(def- ip-leaf-unit-src () -> str
+  (cat "#define _GNU_SOURCE\n#include <fcntl.h>\n#include <stdint.h>\n#include <string.h>\n"
+       "#include <adsp_interpose_s.h>\n"
+       "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+       "#error \"ip_leaf_unit requires a little-endian target\"\n#endif\n"
+       (ip-leaf-unit-main)))
+
+;; The C flags the standalone unit and the mode-selection shared builds share, so the unit can't
+;; drift onto easier flags than the library it stands in for. Callers add only `-shared`, the
+;; defines for the mode they want, an include path, and the sources.
+(def- ip-interpose-c-flags ((cc str)) -> (list str)
+  (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC" "-Wl,-z,defs"))
+
+;; Count every occurrence of `needle` in `src` at or after `from`, overlapping ones included.
+(def- ip-count-text ((src str) (needle str) (from i64) (n i64)) -> i64
+  (let ((p (string-find src needle from)))
+    (if (fx< p 0) n (ip-count-text src needle (fx+ p 1) (fx+ n 1)))))
+
+;; Build the negative control's fixture from `src`: the original leaf definitions wrapped in
+;; `#if 0` / `#endif`, with an unmarked copy right after them whose `cap < 64` has become
+;; `cap <= 64`. The copy is what a standalone build compiles, so it returns 0 instead of 64 at
+;; `cap == 64`. Only this fixture builder looks inside the file, and it refuses to guess: the
+;; leaves have to be the file's only 13 `adsp_s_ip_*` definitions, in one run with no preprocessor
+;; lines among them, and the condition it changes has to appear exactly once.
+(def- ip-mutated-interpose-src ((src str)) -> str
+  (let* ((prefix "static inline int64_t adsp_s_ip_")
+         (first "static inline int64_t adsp_s_ip_boot_in_range(")
+         (cap-check "if (cap < 64) return 0;")
+         (b (string-find src first 0))
+         (e (if (fx>= b 0) (string-find src "\n#endif\n" b) -1))
+         (_ (assert-true (and (fx>= b 0) (fx> e b) (fx= (ip-count-text src first 0 0) 1)
+                              (fx= (ip-count-text src prefix 0 0) 13) (fx= (ip-count-text src cap-check 0 0) 1))
+                         "negative control needs adsp_rt_interpose.c to hold exactly 13 adsp_s_ip_* leaf definitions starting with boot_in_range, followed by #endif, with one cap < 64 check"))
+         (leaves (sub src b (fx+ e 1)))
+         (_2 (assert-true (and (fx= (ip-count-text leaves prefix 0 0) 13) (fx< (string-find leaves "#" 0) 0))
+                          "negative control needs all 13 leaf definitions in one run with no preprocessor lines among them")))
+    (cat (sub src 0 b) "#if 0\n" leaves "#endif\n"
+         (s/replace-all leaves cap-check "if (cap <= 64) return 0;")
+         (sub src (fx+ e 1) (len src)))))
+
+;; Write `src` plus the oracle's `main` to `path`, and read it back to prove the interposer went
+;; in byte for byte. The test never slices anything out of it for the parity check, so the C
+;; preprocessor decides which definitions are active, exactly as it does for the shared library.
+(def- ip-write-standalone-tu ((path str) (src str)) -> i64 (!fs !fs-ro)
+  (let ((body (cat src "\n" (ip-leaf-unit-main))))
+    (progn
+      (write-file path body)
+      (assert-true (equal (read-file path) body)
+                   (cat "standalone unit " path " is not its source byte for byte plus the oracle"))
+      0)))
+
+;; Compile one standalone translation unit as an executable and return the oracle's exit code.
+;; A compile failure is a test failure here rather than a code the caller can mistake for the
+;; oracle catching something. The include path holds only the interposer's own directory, for its
+;; public header, so the generated header in the temp directory is out of reach and the linked
+;; object's branch couldn't compile by accident. The unit is the primary source file instead of a
+;; harness that `#include`s the interposer, because glibc declares `vprintf` and `putchar` as
+;; extern inline and clang then rejects the interposer's definitions of them under `-Werror`
+;; when they arrive through an include. Compiling the file itself needs no warning turned off.
+(def- ip-standalone-unit-rc ((cc str) (tu str) (inc-dir str) (extra (list str)) (bin str) (label str)) -> i64 (!io !exec)
+  (let ((rc (sh/exec-cmd (append (append (ip-interpose-c-flags cc) extra)
+                                 (list (cat "-I" inc-dir) tu "-ldl" "-pthread" "-o" bin))
+                         "")))
+    (progn
+      (assert-true (fx= (at rc 0) 0) (cat "compile standalone interposer unit (" label ") failed:\n" (at rc 1) (at rc 2)))
+      (at (sh/exec-cmd (list bin) "") 0))))
+
+;; Run the oracle against the standalone interposer under one compiler. The three modes cover no
+;; defines at all, fortified with `ADSP_INTERPOSE_STANDALONE=1`, and that last one with the public
+;; header force-included first, which is the mode-selection check's hardest shared build minus
+;; `-shared`.
+(def- run-ip-standalone-positive ((cc str) (name str) (tdir str) (tu str) (inc-dir str) (hdr str)) -> i64 (!io !exec)
+  (let* ((fort (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1"))
+         (r0 (ip-standalone-unit-rc cc tu inc-dir nil (sh/path-join tdir (cat "ip_standalone_" name)) (cat name ", no defines")))
+         (r1 (ip-standalone-unit-rc cc tu inc-dir fort (sh/path-join tdir (cat "ip_standalone_" name "_fortified"))
+                                    (cat name ", fortified")))
+         (r2 (ip-standalone-unit-rc cc tu inc-dir (append fort (list "-include" hdr))
+                                    (sh/path-join tdir (cat "ip_standalone_" name "_preincluded"))
+                                    (cat name ", fortified, header force-included"))))
+    (progn
+      (assert-true (fx= r0 0) (cat "standalone interposer parity (" name ", no defines) failed rc=" (str r0)))
+      (assert-true (fx= r1 0) (cat "standalone interposer parity (" name ", fortified) failed rc=" (str r1)))
+      (assert-true (fx= r2 0)
+                   (cat "standalone interposer parity (" name ", fortified, header force-included) failed rc=" (str r2)))
+      (print (cat "[OK] linux_rt_test: standalone interposer unit under " name
+                  " (no defines, fortified, fortified with header force-included)"))
+      0)))
+
+;; Run the oracle against the mutated copy under one compiler, plain and fortified. Both builds
+;; have to compile cleanly and then fail with code 25, which pins the failure on `cap == 64`
+;; rather than on a broken fixture.
+(def- run-ip-standalone-negative ((cc str) (name str) (tdir str) (mut str) (inc-dir str)) -> i64 (!io !exec)
+  (let* ((rm (ip-standalone-unit-rc cc mut inc-dir nil (sh/path-join tdir (cat "ip_standalone_" name "_mutant"))
+                                    (cat name ", inactive-copy negative control")))
+         (rf (ip-standalone-unit-rc cc mut inc-dir (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1")
+                                    (sh/path-join tdir (cat "ip_standalone_" name "_mutant_fortified"))
+                                    (cat name ", fortified inactive-copy negative control"))))
+    (progn
+      (assert-true (fx= rm 25)
+                   (cat "inactive-copy negative control (" name ") must fail with rc=25 at cap == 64, got rc=" (str rm)))
+      (assert-true (fx= rf 25)
+                   (cat "fortified inactive-copy negative control (" name ") must fail with rc=25 at cap == 64, got rc=" (str rf)))
+      (print (cat "[OK] linux_rt_test: inactive-copy negative control under " name
+                  " failed with rc=25, plain and fortified"))
+      0)))
+
+;; Build and run the `ip_leaf_unit` oracle against Typed Alien-S `obj`, and run the same oracle
+;; against the leaves the standalone interposer actually compiles. That second build is
+;; `adsp_rt_interpose.c` itself with the oracle appended, so no inactive duplicate, however it's
+;; marked, can answer for the copies the library ships. The parity builds run before the test
+;; even looks at the file to make its mutated copy, so it's the compiled interposer that catches
+;; a regressed active copy, rather than anything the fixture builder assumes about the source.
 (def- run-ip-leaf-unit ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((u-src (sh/path-join tdir "ip_leaf_unit.c"))
          (u-bin (sh/path-join tdir "ip_leaf_unit"))
-         (u-sa (sh/path-join tdir "ip_leaf_unit_standalone"))
-         (inc (cat "-I" (sh/path-join root "ext/audio_rt")))
+         (inc-dir (sh/path-join root "ext/audio_rt/linux"))
+         (hdr (sh/path-join inc-dir "adsp_rt_interpose.h"))
+         (tu (sh/path-join tdir "ip_standalone_unit.c"))
+         (src (read-file (sh/path-join inc-dir "adsp_rt_interpose.c")))
          (_ (write-file u-src (ip-leaf-unit-src)))
-         (rcu (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" inc u-src obj "-o" u-bin) ""))
-         (rcs (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-DADSP_INTERPOSE_STANDALONE=1" inc u-src "-o" u-sa) "")))
-    (assert-true (fx= (at rcu 0) 0) (cat "compile ip_leaf_unit failed:\n" (at rcu 2)))
-    (assert-true (fx= (at rcs 0) 0) (cat "compile ip_leaf_unit (standalone) failed:\n" (at rcs 2)))
-    (let ((rru (sh/exec-cmd (list u-bin) "")) (rrs (sh/exec-cmd (list u-sa) "")))
-      (assert-true (fx= (at rru 0) 0) (cat "ip_leaf_unit failed rc=" (str (at rru 0)) ":\n" (at rru 2)))
-      (assert-true (fx= (at rrs 0) 0) (cat "ip_leaf_unit (standalone fallback parity) failed rc=" (str (at rrs 0)) ":\n" (at rrs 2)))
+         (_2 (ip-write-standalone-tu tu src))
+         (rcu (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                 (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir) u-src obj "-o" u-bin)
+                           "")))
+    (progn
+      (assert-true (fx= (at rcu 0) 0) (cat "compile ip_leaf_unit failed:\n" (at rcu 2)))
+      (let ((rru (sh/exec-cmd (list u-bin) "")))
+        (assert-true (fx= (at rru 0) 0) (cat "ip_leaf_unit failed rc=" (str (at rru 0)) ":\n" (at rru 2))))
+      (let ((gcc (sh/which "gcc")))
+        (run-ip-standalone-positive clang "clang" tdir tu inc-dir hdr)
+        (if (null gcc)
+          (print "[SKIP] linux_rt_test (standalone interposer unit under gcc): gcc not found")
+          (run-ip-standalone-positive gcc "gcc" tdir tu inc-dir hdr))
+        (let ((mut (sh/path-join tdir "ip_standalone_mutant.c")))
+          (ip-write-standalone-tu mut (ip-mutated-interpose-src src))
+          (run-ip-standalone-negative clang "clang" tdir mut inc-dir)
+          (if (null gcc) 0 (run-ip-standalone-negative gcc "gcc" tdir mut inc-dir))))
       0)))
 
-;; Compile and strictly audit `ext/audio_rt/native/adsp_interpose_s.aln` (host + AArch64, --emit-header parity
+;; ADSP_INTERPOSE_USE_S=1 must link the leaf object whatever ADSP_INTERPOSE_STANDALONE says, so a
+;; shared link without that object has to fail. Force-including the public header first must still
+;; build the standalone interposer, including when fortification and STANDALONE=1 are already set:
+;; the public header can't pull libc in before the C file undefines _FORTIFY_SOURCE.
+(def- check-interpose-mode-selection ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !exec)
+  (let* ((src (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c"))
+         (hdr (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.h"))
+         (base (append (ip-interpose-c-flags clang) (list "-shared" (cat "-I" tdir))))
+         (r0 (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=0" src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_use_sa0.so"))) ""))
+         (r1 (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=1" src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_use_sa1.so"))) ""))
+         (r2 (sh/exec-cmd (append base (list "-DADSP_INTERPOSE_USE_S=1" "-DADSP_INTERPOSE_STANDALONE=1" src obj "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_use_obj.so"))) ""))
+         (r3 (sh/exec-cmd (append base (list "-include" hdr src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_preincluded.so"))) ""))
+         (r4 (sh/exec-cmd (append base (list "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_STANDALONE=1" "-include" hdr src "-ldl" "-pthread" "-o" (sh/path-join tdir "ip_fortified_preincluded.so"))) "")))
+    (progn
+      (assert-true (and (not (fx= (at r0 0) 0)) (s/contains (at r0 2) "adsp_s_ip_"))
+                   "interposer with USE_S=1 and STANDALONE=0 linked without the leaf object")
+      (assert-true (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "adsp_s_ip_"))
+                   "interposer with USE_S=1 and STANDALONE=1 linked without the leaf object")
+      (assert-true (fx= (at r2 0) 0) (cat "interposer with USE_S=1, STANDALONE=1 and the leaf object failed:\n" (at r2 2)))
+      (assert-true (fx= (at r3 0) 0) (cat "standalone interposer with its header force-included failed:\n" (at r3 2)))
+      (assert-true (fx= (at r4 0) 0)
+                   (cat "fortified standalone interposer with its public header force-included failed:\n" (at r4 2)))
+      0)))
+
+;; Compile and strictly audit `ext/audio_rt/native/adsp_interpose_s.aln` (host + AArch64, generated header
 ;; 13/13, optional-tool ELF/disasm audits with honest `[SKIP]`, and the Alien-S + standalone C11 unit oracle).
 (def- compile-and-audit-interpose-s ((root str) (clang str) (tdir str) (obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((tgt (host-alien-target))
          (_ (assert-true (not (equal tgt "")) "linux_rt_test requires Linux x86_64 or aarch64 host"))
          (src (sh/path-join root "ext/audio_rt/native/adsp_interpose_s.aln"))
-         (gen-h (sh/path-join tdir "adsp_interpose_s_gen.h"))
+         (gen-h (sh/path-join tdir "adsp_interpose_s.h"))
          (a64-o (sh/path-join tdir "adsp_interpose_s_a64.o"))
          (r1 (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
                                 "--target" tgt "--file" src "--out-obj" obj "--emit-header" gen-h) ""))
@@ -370,13 +525,14 @@
     (progn
       (assert-true (fx= (at r1 0) 0) (cat "compile adsp_interpose_s.aln failed:\n" (at r1 1) (at r1 2)))
       (assert-true (fx= (at r2 0) 0) (cat "compile adsp_interpose_s.aln (aarch64) failed:\n" (at r2 1) (at r2 2)))
-      (let ((miss-h (ip-check-hdr-parity (s/split-lines (read-file gen-h))
-                                         (read-file (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.h")) 0)))
-        (assert-true (equal miss-h "") (cat "adsp_shim_leaf_s.h missing --emit-header prototype: " miss-h)))
+      (let* ((gen-txt (read-file gen-h))
+             (miss-h (ip-check-hdr (s/split-lines gen-txt) gen-txt want 0)))
+        (assert-true (equal miss-h "") miss-h))
       (let ((ran (ip-audit-tools clang tdir obj a64-o want)))
         (run-ip-leaf-unit root clang tdir obj)
+        (check-interpose-mode-selection root clang tdir obj)
         (print (cat "[OK] linux_rt_test: adsp_interpose_s.o audited ("
-                    (s/join-nonempty (append ran (list "header parity 13/13" "unit oracle (Alien-S + standalone parity)")) ", ") ")"))
+                    (s/join-nonempty (append ran (list "generated header 13/13" "unit oracle (Alien-S + active standalone translation unit + inactive-copy negative control)")) ", ") ")"))
         0))))
 
 ;; Run full RealtimeSanitizer positive + negative verification when clang -fsanitize=realtime is available,
@@ -393,7 +549,7 @@
       (let* ((rt-bin (sh/path-join tdir "linux_rt_driver_rtsan"))
              (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-function-effects"
                                     "-ffp-contract=off" "-fsanitize=realtime" "-DADSP_USE_RTSAN=1"
-                                    (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                    (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
                                     (cat "-I" emit-dir)
                                     drv-obj shim-obj
                                     (sh/path-join root "tests/audio_rt/linux_rt_driver.c")
@@ -468,7 +624,9 @@
                  "#include <stdio.h>\n"
                  "#include <stdlib.h>\n"
                  "#include <string.h>\n"
-                 "#include \"native/adsp_shim_leaf_s.h\"\n"
+                 "#include <adsp_shim_leaf_s.h>\n"
+                 "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+                 "#error \"periodic_oracle requires a little-endian target\"\n#endif\n"
                  "typedef struct { uint64_t rel, st, fin, dl, cpu; int32_t rc; } smp_t;\n"
                  "static int cmp_u64(const void *a, const void *b) {\n"
                  "  uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;\n"
@@ -531,7 +689,7 @@
                  "}\n"))
          (_ (write-file src code))
          (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
                                 src shim-obj "-o" bin) "")))
     (progn
       (assert-true (fx= (at rc 0) 0) (cat "compile periodic_oracle failed:\n" (at rc 2)))
@@ -552,7 +710,7 @@
                                  "--out-obj" cb-obj) ""))
          (_ (assert-true (fx= (at rcb 0) 0) (cat "compile audio_test_cb_s.aln failed:\n" (at rcb 2))))
          (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
-                                (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
                                 probe-obj shim-obj cb-obj (sh/path-join root "tests/audio_rt/periodic_probe.c")
                                 "-lm" "-ldl" "-pthread" "-o" probe-bin)
                           "")))
@@ -592,7 +750,7 @@
       ;; 3. Compile & audit Typed Alien-S interposer leaves and build libadsp_rt_interpose.so with FORTIFY enabled.
       (compile-and-audit-interpose-s root clang tdir ip-obj)
       (let ((r-so (sh/exec-cmd (list clang "-O2" "-D_FORTIFY_SOURCE=2" "-DADSP_INTERPOSE_USE_S=1"
-                                     "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror"
+                                     "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" (cat "-I" tdir)
                                      (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
                                      ip-obj "-ldl" "-pthread" "-o" so-path)
                                "")))
@@ -630,7 +788,7 @@
         (let* ((drv-obj (sh/path-join tdir "linux_rt_driver.o"))
                (_ (compile-aln-driver root (sh/path-join root "tests/audio_rt/linux_rt_driver.aln") drv-obj))
                (r-drv (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
-                                         (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                         (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
                                          (cat "-I" emit-dir)
                                          drv-obj shim-obj
                                          (sh/path-join root "tests/audio_rt/linux_rt_driver.c")

@@ -57,6 +57,8 @@
           (progn (print-err (cat "[FAIL] compile native_shim_driver.aln:\n" (at r 1) (at r 2))) nil))))))
 
 ;; Compile Typed Alien-S module `rel` to a relocatable host object under `--hidden --verify-ir`.
+;; Also generates the module header with `--emit-header` next to the object, so the C shims in this suite
+;; compile against prototypes from the same compile that made the object they link.
 (def- compile-alien-s-obj ((root str) (tmp str) (rel str) (out-name str)) -> (? str) (!io !fs-ro !exec)
   (let ((tgt (host-alien-target)))
     (if (equal tgt "")
@@ -64,7 +66,8 @@
       (let* ((obj (sh/path-join tmp out-name))
              (fp (if (s/ends-with rel "adsp_shim_leaf_s.aln") (list "--allow-fp-simd") nil))
              (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir")
-                                     (append fp (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj)))
+                                     (append fp (list "--target" tgt "--file" (sh/path-join root rel) "--out-obj" obj
+                              "--emit-header" (sh/path-join tmp (cat (sub out-name 0 (fx- (len out-name) 1)) "h")))))
                              "")))
         (if (fx= (at r 0) 0)
           obj
@@ -173,7 +176,7 @@
 (def- audit-swap-rack-one ((cc str) (od str) (root str) (tmp str) (flag-def str) (forbid-shim bool) (tag str)) -> i64 (!io !fs-ro !exec)
   (let* ((obj (sh/path-join tmp (cat "adsp_swap_rack_" tag ".o")))
          (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" flag-def
-                                (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp)
                                 "-c" (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c") "-o" obj) "")))
     (if (not (fx= (at rc 0) 0))
       (progn (print-err (cat "[FAIL] compile adsp_swap_rack.c (" tag "):\n" (at rc 2))) 1)
@@ -216,9 +219,9 @@
          (o-aa (sh/path-join tmp "aa.o"))
          (o-k (sh/path-join tmp "k.o"))
          (bin (sh/path-join tmp "oboe_test"))
-         (r1 (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+         (r1 (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                 "-c" (sh/path-join root "ext/audio_rt/native/adsp_gate.c") "-o" o-gate) ""))
-         (r2 (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+         (r2 (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                 "-c" (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c") "-o" o-aa) ""))
          (r3 (sh/exec-cmd (list clang "-std=c11" "-O2" (cat "-I" inc) "-c" ksrc "-o" o-k) ""))
          (r4 (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
@@ -442,7 +445,7 @@
                  "  adsp_ca_ctx_destroy(ctx); return 0;\n"
                  "}\n"))
          (_ (write-file src code))
-         (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc)
+         (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                 src leaf-obj shim-obj
                                 (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                 (sh/path-join root "ext/audio_rt/apple/adsp_coreaudio_core.c")
@@ -458,7 +461,10 @@
 ;; 200,000 random continuous/jump/non-finite/flag-invalid/NULL-timestamp steps (bit-exact baseline state).
 (def- fp-leaf-parity-source () -> str
   (cat
-    "#include \"native/adsp_shim_leaf_s.h\"\n#include <math.h>\n#include <stdio.h>\n#include <string.h>\n\n"
+    "#include <adsp_shim_leaf_s.h>\n"
+    "#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__\n"
+    "#error \"fp_leaf_parity requires a little-endian target\"\n#endif\n"
+    "#include <math.h>\n#include <stdio.h>\n#include <string.h>\n\n"
     "static uint32_t g_rs = 0x9E3779B9u;\n"
     "static uint32_t rnd(void) { g_rs ^= g_rs << 13; g_rs ^= g_rs >> 17; g_rs ^= g_rs << 5; return g_rs; }\n"
     "static int ref_ts(double *last, uint32_t *lf, uint32_t *ok, const double *st, uint32_t flags, uint32_t frames) {\n"
@@ -493,7 +499,7 @@
          (bin (sh/path-join tmp "fp_leaf_parity"))
          (_ (write-file src (fp-leaf-parity-source)))
          (rc (sh/exec-cmd (list clang "-std=c11" "-O2" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                                (cat "-I" (sh/path-join root "ext/audio_rt")) src shim-obj "-lm" "-o" bin) "")))
+                                (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tmp) src shim-obj "-lm" "-o" bin) "")))
     (if (not (fx= (at rc 0) 0))
       (progn (print-err (cat "[FAIL] compile fp_leaf_parity:\n" (at rc 2))) 1)
       (let ((rr (sh/exec-cmd (list bin) "")))
@@ -520,7 +526,7 @@
                     (ip-obj (compile-alien-s-obj root abs-tmp "ext/audio_rt/native/adsp_interpose_s.aln" "adsp_interpose_s.o"))
                     (iso (if (null ip-obj)
                            (list 1 "" "adsp_interpose_s.o failed")
-                           (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-Wall" "-Wextra"
+                           (sh/exec-cmd (list clang "-shared" "-fPIC" "-O2" "-DADSP_INTERPOSE_USE_S=1" "-Wall" "-Wextra" (cat "-I" abs-tmp)
                                               (sh/path-join root "ext/audio_rt/linux/adsp_rt_interpose.c")
                                               ip-obj "-ldl" "-pthread" "-o" so-path) ""))))
                (if (not (fx= (at iso 0) 0))

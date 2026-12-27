@@ -9,8 +9,14 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
+#include <string.h>
+#endif
 
 #include "../adsp_abi.h"
+#ifdef ADSP_USE_RT_INTERPOSE
+#include "../linux/adsp_rt_interpose.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -99,9 +105,9 @@ struct adsp_shim_stats {
   uint32_t max_callback_frames;
 };
 
-/* Optional RT-interposer callback hooks for Linux/macOS/Android-emu testing. */
+/* Optional RT-interposer callback hooks for Linux/macOS/Android-emu testing. The header itself
+ * is included above, outside any linkage block. */
 #ifdef ADSP_USE_RT_INTERPOSE
-#include "../linux/adsp_rt_interpose.h"
 #define ADSP_RT_SCOPE_ENTER() adsp_rt_enter_callback()
 #define ADSP_RT_SCOPE_LEAVE() adsp_rt_leave_callback()
 #else
@@ -224,6 +230,61 @@ void *adsp_slab_alloc(uint32_t slab_bytes, uint32_t slab_align, int *out_mlocked
 
 /* Free a slab allocated by adsp_slab_alloc(). */
 void adsp_slab_free(void *slab, uint32_t slab_bytes, int mlocked);
+
+#if defined(_WIN32) && defined(ADSP_WIN32_INLINE_LEAVES)
+/* Inline copies of the Typed Alien-S leaves this header's C file calls, plus the byte-access
+ * helpers the hot-swap, CLAP and WASAPI copies share. --alien-s does not emit Win64 COFF yet, so
+ * Windows has no leaf object to link; every other target links the object and includes the header
+ * the compiler generates for it instead. Only a shim's own C file (and the tests that exercise
+ * these copies) defines ADSP_WIN32_INLINE_LEAVES, so a plain include of this public header stays
+ * clean C++17. These copies go away with that object. */
+#ifndef ADSP_S_W32_U32_HELPERS
+#define ADSP_S_W32_U32_HELPERS
+#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "adsp_native_leaf_s requires a little-endian target"
+#endif
+static inline uint32_t adsp_s_w32_ru32(const uint8_t *p, size_t o) { uint32_t v; memcpy(&v, p + o, 4); return v; }
+static inline void adsp_s_w32_wu32(uint8_t *p, size_t o, uint32_t v) { memcpy(p + o, &v, 4); }
+static inline void adsp_s_w32_wu64(uint8_t *p, size_t o, uint64_t v) { memcpy(p + o, &v, 8); }
+#endif /* ADSP_S_W32_U32_HELPERS */
+static inline uint16_t adsp_s_w32_ru16(const uint8_t *p, size_t o) { uint16_t v; memcpy(&v, p + o, 2); return v; }
+static inline uint64_t adsp_s_w32_ru64(const uint8_t *p, size_t o) { uint64_t v; memcpy(&v, p + o, 8); return v; }
+static inline void adsp_s_w32_wu16(uint8_t *p, size_t o, uint16_t v) { memcpy(p + o, &v, 2); }
+static inline uint64_t adsp_s_w32_al64(const uint8_t *p, size_t o) { return __atomic_load_n((const uint64_t *)(p + o), __ATOMIC_ACQUIRE); }
+static inline void adsp_s_w32_as64(uint8_t *p, size_t o, uint64_t v) { __atomic_store_n((uint64_t *)(p + o), v, __ATOMIC_RELEASE); }
+static inline void adsp_s_w32_xadd(uint8_t *p, size_t o, uint64_t d) { (void)__atomic_fetch_add((uint64_t *)(p + o), d, __ATOMIC_RELAXED); }
+static inline int adsp_s_w32_nz64(const uint8_t *p, uint64_t n) {
+  for (uint64_t c = 0; c < n; c++) if (adsp_s_w32_ru64(p, (size_t)c * 8u) == 0u) return 0;
+  return 1;
+}
+static inline uint32_t adsp_plg_w32_ru32(const uint8_t *p, size_t o) { uint32_t v; memcpy(&v, p + o, 4); return v; }
+static inline void adsp_plg_w32_wu32(uint8_t *p, size_t o, uint32_t v) { memcpy(p + o, &v, 4); }
+static inline int64_t adsp_s_shim_stats_init(uint8_t *st, int64_t sl) {
+  if (sl < 96) return -1;
+  memset(st, 0, 96); adsp_s_w32_wu32(st, 88, 0xFFFFFFFFu); return 0;
+}
+static inline int64_t adsp_s_wait_backoff_ns(int64_t s, int64_t n, int64_t to, int64_t it) {
+  uint64_t us = (uint64_t)s, un = (uint64_t)n, ut = (uint64_t)to, ui = (uint64_t)it;
+  if (ut == 0u || (us > 0u && un >= us && (un - us) >= ut) || ((us == 0u || un < us) && ui >= 2048u)) return 0;
+  return (ui < 64u) ? 1 : (ui < 512u ? 50000 : 500000);
+}
+static inline int64_t adsp_s_vtable_ptrs_ok(const uint8_t *vt, int64_t vl, int64_t hm) {
+  if (vl < 144 || hm <= 0 || hm > 65536) return 0;
+  for (size_t o = 0; o < 144; o += 8) if (adsp_s_w32_ru64(vt, o) == 0u) return 0;
+  return 1;
+}
+static inline int64_t adsp_s_slab_metrics_ok(int64_t mf, int64_t sb, int64_t sa) {
+  if (mf >= 0 && (mf < 1 || mf > 4096)) return 0;
+  return (sb >= 1 && sb <= 67108864 && sa >= 128 && sa <= 67108864 && (sa & (sa - 1)) == 0) ? 1 : 0;
+}
+static inline int64_t adsp_s_prefault(uint8_t *b, int64_t n, int64_t za) {
+  if (n <= 0) return 0;
+  if (za) memset(b, 0, (size_t)n);
+  volatile uint8_t *vb = (volatile uint8_t *)b;
+  for (int64_t o = 0; o < n; o += 4096) vb[o] = 0u;
+  vb[n - 1] = 0u; return 0;
+}
+#endif /* _WIN32 && ADSP_WIN32_INLINE_LEAVES */
 
 #ifdef __cplusplus
 }
