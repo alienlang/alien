@@ -6,7 +6,7 @@
   (export
     SilkChanEnc SilkEncState
     silk-enc-new silk-enc-reset silk-encode-with-ec silk-encode-frame silk-round-err-i
-    apply-lookahead)
+    silk-enc-with-lookahead)
 
   (import audio_rt.opus_rc :as rc)
   (import common_util :as _cu)
@@ -30,7 +30,7 @@
     (frame-cnt i64)
     (last-gain-scale f64))
 
-  ;; Mono/stereo SILK encoder state (with 259-sample 48 kHz lookahead FIFO for standalone SILK matching `libopus` `OPUS_GET_LOOKAHEAD = 312` = 259 + 16 (33-tap FIR) + 37 (SILK resampler)).
+  ;; Mono/stereo SILK encoder state (with a 48 kHz lookahead FIFO for standalone SILK: 259 samples match `libopus` `OPUS_GET_LOOKAHEAD = 312` = 259 + 16 (33-tap FIR) + 37 (SILK resampler)).
   (struct SilkEncState
     (channels i64)
     (ch0 SilkChanEnc)
@@ -1725,8 +1725,13 @@
                                           (encode-silk-mode st pcm dur-half-ms silk-budget-bits enc t)
                                           (values (make-silkencstate 2 c0-n c1-n new-pred (silkencstate-la-buf st) tbl fir cos256 tw) e4)))))))))))))))))))))
 
+  ;; `e` with the lookahead FIFO `la` (whole interleaved frames, at most one 10 ms frame), for a stream that goes on in SILK mode.
+  (def silk-enc-with-lookahead ((e SilkEncState) (la f64-vec)) -> SilkEncState
+    (make-silkencstate (silkencstate-channels e) (silkencstate-ch0 e) (silkencstate-ch1 e) (silkencstate-pred-prev-q13 e) la
+                       (silkencstate-tbl e) (silkencstate-ds-fir e) (silkencstate-cos256 e) (silkencstate-tukey-w e)))
+
   ;; Delay interleaved 48 kHz PCM by `la-tot` samples using persistent lookahead FIFO `la`.
-  (def apply-lookahead ((pcm f64-vec) (la f64-vec) (n-tot i64) (la-tot i64)) -> (values f64-vec f64-vec)
+  (def- apply-lookahead ((pcm f64-vec) (la f64-vec) (n-tot i64) (la-tot i64)) -> (values f64-vec f64-vec)
     (if (fx< n-tot la-tot)
       (let* ((delayed (copy-f64-ds (f64-vec-make n-tot 0.0) 0 la 0 0 n-tot))
              (keep (fx- la-tot n-tot))
@@ -1749,7 +1754,7 @@
       (if (or (not (or (fx= dur-half-ms 20) (fx= dur-half-ms 40)))
               (fx< nb-bytes 1) (fx> nb-bytes 1275) (fx< (f64-vec-len pcm) n-tot))
         (values "" st)
-        (let ((la-tot (fx* 259 cc))
+        (let ((la-tot (f64-vec-len (silkencstate-la-buf st)))
               (enc0 (rc/ec-enc-init nb-bytes)))
           (bind (pcm-d new-la) (apply-lookahead pcm (silkencstate-la-buf st) n-tot la-tot)
             (bind (st1 enc1) (silk-encode-with-ec st pcm-d dur-half-ms (fx- (fxshl nb-bytes 3) 2) enc0)
@@ -1757,9 +1762,6 @@
                      (trim-b (cond ((fx< used-b 1) 1) ((fx> used-b nb-bytes) nb-bytes) (t used-b)))
                      (enc2 (if (not (rc/ecenc-error enc1)) (rc/ec-enc-shrink enc1 trim-b) enc1))
                      (enc-use (if (rc/ecenc-error enc2) enc1 enc2))
-                     (st2 (make-silkencstate (silkencstate-channels st1) (silkencstate-ch0 st1) (silkencstate-ch1 st1)
-                                             (silkencstate-pred-prev-q13 st1) new-la
-                                             (silkencstate-tbl st1) (silkencstate-ds-fir st1)
-                                             (silkencstate-cos256 st1) (silkencstate-tukey-w st1))))
+                     (st2 (silk-enc-with-lookahead st1 new-la)))
                 (bind (bytes ef) (rc/ec-enc-done enc-use)
                   (if (rc/ecenc-error ef) (values "" st) (values bytes st2)))))))))))

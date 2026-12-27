@@ -7,7 +7,7 @@
 (module audio_rt.opus_celt_enc
   (export
     CeltEncState make-celtencstate celtencstate-channels
-    celt-enc-new celt-enc-reset celt-encode-frame celt-encode-with-ec)
+    celt-enc-new celt-enc-reset celt-enc-prime celt-enc-limit-bands celt-encode-frame celt-encode-with-ec)
 
   (import audio_rt.opus_rc :as rc)
   (import audio_rt.opus_celt_tables :as ct)
@@ -105,6 +105,33 @@
       (let* ((x (sanitize-pcm (f64-vec-ref pcm (fx+ (fx* i ch) c))))
              (y (f64* (ct/CELT-SIG-SCALE) (f64- x (f64* (ct/CELT-PREEMPH) mem)))))
         (preemph-ch pcm (f64-vec-set dst (fx+ 120 i) y) (fx+ i 1) n ch c x))))
+
+  ;; Fresh state of `st` as if the 121 frames in `prior` came right before the next input. Decoders restart CELT when a stream
+  ;; enters Hybrid mode, so only the MDCT overlap and the pre-emphasis carry over.
+  (def celt-enc-prime ((st CeltEncState) (prior f64-vec)) -> CeltEncState
+    (let ((ch (celtencstate-channels st)))
+      (if (or (not (valid-celt-enc-state? st)) (fx< (f64-vec-len prior) (fx* 121 ch)))
+        (celt-enc-reset st)
+        (bind (b0 m0) (preemph-ch prior (f64-vec-make 241 0.0) 0 121 ch 0 0.0)
+          (bind (b1 m1) (if (fx= ch 2) (preemph-ch prior (f64-vec-make 241 0.0) 0 121 2 1 0.0) (values b0 0.0))
+            (let* (((im0 !f64-vec) (cc/copy-f64-slice (f64-vec-make (fx* ch 120) 0.0) 0 b0 121 0 120))
+                   (im (if (fx= ch 2) (cc/copy-f64-slice im0 120 b1 121 0 120) im0)))
+              (make-celtencstate ch (f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 m0) 1 m1) im
+                                 (f64-vec-make 42 0.0) 0 (celtencstate-tbl st))))))))
+
+  ;; Clear the energies of bands `i..` in both channels from `end` on.
+  (def- clear-bands ((obe !f64-vec) (i i64) (end i64)) -> f64-vec
+    (if (fx>= i 21)
+      obe
+      (clear-bands (if (fx< i end) obe (f64-vec-set (f64-vec-set obe i 0.0) (fx+ i 21) 0.0)) (fx+ i 1) end)))
+
+  ;; Forget the energies of bands from `end` on, for a change of bandwidth. Decoders keep 0 for the bands a frame doesn't code.
+  (def celt-enc-limit-bands ((st CeltEncState) (end i64)) -> CeltEncState
+    (if (valid-celt-enc-state? st)
+      (make-celtencstate (celtencstate-channels st) (celtencstate-preemph-mem st) (celtencstate-in-mem st)
+                         (clear-bands (clone-f64 (celtencstate-old-band-e st) (f64-vec-make 42 0.0) 0 42) 0 end)
+                         (celtencstate-frame-count st) (celtencstate-tbl st))
+      st))
 
   ;; Compute sub-block energy on `buf[base + i .. base + lim)`.
   (def- subblk-energy ((buf f64-vec) (base i64) (i i64) (lim i64) (acc f64)) -> f64
