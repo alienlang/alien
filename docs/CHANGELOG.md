@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [AlienOS web glue audit](reports/alien-os-web-glue-audit-2026-12-26.md) inventories all 28 `.mjs` files and records
+  why none of the candidates it prototyped or screened through the current bridges avoids a bigger or slower page.
 - **Media permit gate in Typed Alien-S:** The fenced seqlock, permit validation, and ring state now export
   the same C ABI from Typed Alien-S, while the remaining C covers only callbacks and kernels. Produce plus
   consume runs about 4.2x faster at 960 frames because block moves and scrubs use portable v128.
