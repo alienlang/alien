@@ -257,9 +257,12 @@
           ((fx= cp 0) -1)
           (t (table-find (pdfdoc-table) cp 1))))
 
-  ;; True when every byte maps to a defined PDFDocEncoding character.
+  ;; True when every byte maps to a defined PDFDocEncoding character (printable ASCII always does).
   (def- pdfdoc-ok? ((s str) (i i64)) -> bool
-    (or (fx>= i (len s)) (and (not (fx= (hex4 (pdfdoc-table) (fx* (byte s i) 4)) 0)) (pdfdoc-ok? s (fx+ i 1)))))
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 32) (fx< b 127)) (not (fx= (hex4 (pdfdoc-table) (fx* b 4)) 0)))
+             (pdfdoc-ok? s (fx+ i 1))))))
 
   ;; UTF-16 decode of s[i..) (big-endian when be) into UTF-8; nil on odd length or an unpaired surrogate.
   (def- utf16-loop ((s str) (i i64) (be bool) (sb !strbuf)) -> (? str)
@@ -292,8 +295,12 @@
       (if (null u) (values s nil) (values u t))))
 
   ;; True when every character of s from offset i is representable in PDFDocEncoding (NUL is not).
+  ;; Printable ASCII is always representable, so only other bytes pay for UTF-8 decoding and the table probe.
   (def- all-pdfdoc? ((s str) (i i64)) -> bool
-    (or (fx>= i (len s)) (bind ((cp i64) (j i64)) (utf8-next s i) (and (fx>= (pdfdoc-of-cp cp) 0) (all-pdfdoc? s j)))))
+    (if (fx>= i (len s)) t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 32) (fx< b 127)) (all-pdfdoc? s (fx+ i 1))
+          (bind ((cp i64) (j i64)) (utf8-next s i) (and (fx>= (pdfdoc-of-cp cp) 0) (all-pdfdoc? s j)))))))
 
   ;; Writes the UTF-8 text s[i..) as PDFDocEncoding bytes.
   (def- pdfdoc-into ((sb !strbuf) (s str) (i i64)) -> !strbuf

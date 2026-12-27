@@ -522,22 +522,24 @@
           ((fx= a -2) (and (fx<= i b) (fx= (fxand (fx- b i) 1) 0)))
           ((fx> a 0) (and (fx>= i b) (fx= (fxmod (fx- i b) a) 0)))
           (t (and (fx<= i b) (fx= (fxmod (fx- b i) (fx- 0 a)) 0)))))
-  ;; True when e has no element or text children (comments do not count).
+  ;; True when e has no element or text children (comments do not count; one word-0 load per child).
   (def- empty? ((m i64-vec) (c i64)) -> bool
-    (or (fx< c 0) (and (not (fx= (d/nd-kind m c) 1)) (not (fx= (d/nd-kind m c) 2)) (empty? m (d/nd-get m c next)))))
+    (if (fx< c 0) t (let ((k (m-kind m c))) (and (not (fx= k 1)) (not (fx= k 2)) (empty? m (m-next m c))))))
   ;; Counts element siblings from s onward (forward? picks the direction) with tag t0 in namespace ns.
   (def- count-same ((m i64-vec) (s i64) (t0 i64) (ns i64) (forward? bool) (acc i64)) -> i64
     (if (fx< s 0) acc
       (count-same m (if forward? (next-elem m s) (prev-elem m s)) t0 ns forward?
-        (if (and (fx= (d/nd-tag m s) t0) (fx= (d/nd-ns m s) ns)) (fx+ acc 1) acc))))
+        (let ((w0 (i64-vec-ref m s))) (if (and (fx= (u64-bf w0 10 2097151) t0) (fx= (u64-bf w0 4 3) ns)) (fx+ acc 1) acc)))))
   ;; True when any preceding element sibling of s shares tag t0 and namespace ns.
   (def- has-prev-same? ((m i64-vec) (s i64) (t0 i64) (ns i64)) -> bool
-    (and (fx>= s 0) (or (and (fx= (d/nd-tag m s) t0) (fx= (d/nd-ns m s) ns))
-                        (has-prev-same? m (prev-elem m s) t0 ns))))
+    (if (fx< s 0) nil
+      (let ((w0 (i64-vec-ref m s)))
+        (or (and (fx= (u64-bf w0 10 2097151) t0) (fx= (u64-bf w0 4 3) ns)) (has-prev-same? m (prev-elem m s) t0 ns)))))
   ;; True when any following element sibling of s shares tag t0 and namespace ns.
   (def- has-next-same? ((m i64-vec) (s i64) (t0 i64) (ns i64)) -> bool
-    (and (fx>= s 0) (or (and (fx= (d/nd-tag m s) t0) (fx= (d/nd-ns m s) ns))
-                        (has-next-same? m (next-elem m s) t0 ns))))
+    (if (fx< s 0) nil
+      (let ((w0 (i64-vec-ref m s)))
+        (or (and (fx= (u64-bf w0 10 2097151) t0) (fx= (u64-bf w0 4 3) ns)) (has-next-same? m (next-elem m s) t0 ns)))))
   ;; Returns (values position count) of e among same-type element siblings: a sibling scan under small parents,
   ;; the per-query table under parents with more than 64 element children.
   (def- type-pos ((cx Ctx) (m i64-vec) (e i64)) -> (values i64 i64)
@@ -548,30 +550,37 @@
           (values (fx+ before 1) (fx+ (fx+ before after) 1)))
         (let ((k (fxshl (d/nd-get m e idx) 1)))
           (if (fx< (fx+ k 1) (len v)) (values (at v k) (at v (fx+ k 1))) (values 1 1))))))
-  ;; Evaluates a simple pseudo-class (kinds from css_selector_parse) on e.
-  (def- pseudo? ((cx Ctx) (m i64-vec) (e i64) (k i64)) -> bool
-    (let* ((t0 (d/nd-tag m e)) (ns (d/nd-ns m e)) (html? (fx= ns 0)) (p (d/nd-get m e parent))
-           (esib (d/nd-get m e esib)) (cnt (if (fx>= p 0) (d/nd-get m p nelem) 1)))
+  ;; Element-child count of e's parent (1 when e has no parent, matching the old eager cnt).
+  (def- sib-cnt ((m i64-vec) (e i64)) -> i64 (let ((p (m-parent m e))) (if (fx>= p 0) (m-nelem m p) 1)))
+  ;; Of-type and form pseudo-classes (kinds 6..12), sharing one word-0 load for tag and namespace.
+  (def- pseudo-tag? ((cx Ctx) (m i64-vec) (e i64) (k i64)) -> bool
+    (let* ((w0 (i64-vec-ref m e)) (t0 (u64-bf w0 10 2097151)) (ns (u64-bf w0 4 3)))
       (case k
-        ((1) (and (fx>= p 0) (fx= (d/nd-kind m p) 0)))
-        ((2) (empty? m (d/nd-get m e first)))
-        ((3) (fx= esib 1))
-        ((4) (fx= esib cnt))
-        ((5) (fx= cnt 1))
-        ((6) (if (or (fx<= cnt 64) (fx= (len (ctx-tix cx)) 0)) (not (has-prev-same? m (prev-elem m e) t0 ns))
+        ((6) (if (or (fx<= (sib-cnt m e) 64) (fx= (len (ctx-tix cx)) 0)) (not (has-prev-same? m (prev-elem m e) t0 ns))
                (bind (i _c) (type-pos cx m e) (fx= i 1))))
-        ((7) (if (or (fx<= cnt 64) (fx= (len (ctx-tix cx)) 0)) (not (has-next-same? m (next-elem m e) t0 ns))
+        ((7) (if (or (fx<= (sib-cnt m e) 64) (fx= (len (ctx-tix cx)) 0)) (not (has-next-same? m (next-elem m e) t0 ns))
                (bind (i c) (type-pos cx m e) (fx= i c))))
-        ((8) (if (or (fx<= cnt 64) (fx= (len (ctx-tix cx)) 0))
+        ((8) (if (or (fx<= (sib-cnt m e) 64) (fx= (len (ctx-tix cx)) 0))
                (and (not (has-prev-same? m (prev-elem m e) t0 ns)) (not (has-next-same? m (next-elem m e) t0 ns)))
                (bind (_i c) (type-pos cx m e) (fx= c 1))))
-        ((9) (and html? (or (fx= t0 (tg/tag a)) (fx= t0 (tg/tag area))) (fx>= (attr-rec cx e "href") 0)))
-        ((10) (and html? (or (and (fx= t0 (tg/tag input)) (fx>= (attr-rec cx e "checked") 0) (checkable? cx e))
-                             (and (fx= t0 (tg/tag option)) (fx>= (attr-rec cx e "selected") 0)))))
-        ((11) (and html? (form-control? t0) (fx>= (attr-rec cx e "disabled") 0)))
-        ((12) (and html? (form-control? t0) (fx< (attr-rec cx e "disabled") 0)))
-        ((13) (fx= e (ctx-scope cx)))
+        ((9) (and (fx= ns 0) (or (fx= t0 (tg/tag a)) (fx= t0 (tg/tag area))) (fx>= (attr-rec cx e "href") 0)))
+        ((10) (and (fx= ns 0) (or (and (fx= t0 (tg/tag input)) (fx>= (attr-rec cx e "checked") 0) (checkable? cx e))
+                                  (and (fx= t0 (tg/tag option)) (fx>= (attr-rec cx e "selected") 0)))))
+        ((11) (and (fx= ns 0) (form-control? t0) (fx>= (attr-rec cx e "disabled") 0)))
+        ((12) (and (fx= ns 0) (form-control? t0) (fx< (attr-rec cx e "disabled") 0)))
         (else t))))
+  ;; Evaluates a simple pseudo-class (kinds from css_selector_parse) on e. The structural kinds that dominate
+  ;; real selectors load only the words they need: :empty, :scope and :first-child avoid the parent, tag and
+  ;; sibling-count loads that the old eager header paid for on every candidate element.
+  (def- pseudo? ((cx Ctx) (m i64-vec) (e i64) (k i64)) -> bool
+    (case k
+      ((1) (let ((p (m-parent m e))) (and (fx>= p 0) (fx= (m-kind m p) 0))))
+      ((2) (empty? m (m-first m e)))
+      ((3) (fx= (m-esib m e) 1))
+      ((4) (fx= (m-esib m e) (sib-cnt m e)))
+      ((5) (fx= (sib-cnt m e) 1))
+      ((13) (fx= e (ctx-scope cx)))
+      (else (if (and (fx>= k 6) (fx<= k 12)) (pseudo-tag? cx m e k) t))))
   ;; True when input element e is a checkbox or radio button (type compared ASCII case-insensitively).
   (def- checkable? ((cx Ctx) (e i64)) -> bool
     (let ((r (attr-rec cx e "type")))
@@ -600,7 +609,7 @@
   ;; O(1)-step preorder successor of cur inside bound (preserves exact per-node work-budget metering for :has).
   (def- pre-next ((m i64-vec) (cur i64) (bound i64)) -> i64 (let ((f (if (fx<= (m-kind m cur) 1) (m-first m cur) -1))) (if (fx>= f 0) f (climb m cur bound))))
   ;; O(1)-step sibling/ancestor climb inside bound.
-  (def- climb ((m i64-vec) (cur i64) (bound i64)) -> i64 (cond ((fx= cur bound) -1) ((fx>= (m-next m cur) 0) (m-next m cur)) (t (let ((p (m-parent m cur))) (if (or (fx< p 0) (fx= p bound)) -1 (climb m p bound))))))
+  (def- climb ((m i64-vec) (cur i64) (bound i64)) -> i64 (if (fx= cur bound) -1 (let ((nx (m-next m cur))) (if (fx>= nx 0) nx (let ((p (m-parent m cur))) (if (or (fx< p 0) (fx= p bound)) -1 (climb m p bound)))))))
   ;; Element-only preorder successor for anchor subtree walks (skips leaf text nodes & m-nelem==0 subtrees).
   (def- pre-next-elem ((m i64-vec) (cur i64) (bound i64)) -> i64 (let ((f (if (and (fx<= (m-kind m cur) 1) (fx> (m-nelem m cur) 0)) (first-elem m cur) -1))) (if (fx>= f 0) f (climb-elem m cur bound))))
   ;; Element-only sibling/ancestor climb inside bound for anchor subtree walks.
@@ -665,10 +674,9 @@
       ((BNotAttr sp) (not (attr-match-spec? cx m e sp)))
       ((BPseudo k) (pseudo? cx m e k))
       ((BNth k a b _)
-       (let* ((p (m-parent m e)) (esib (m-esib m e)) (cnt (if (fx>= p 0) (m-nelem m p) 1)))
-         (cond ((fx= k 0) (nth? a b esib))
-               ((fx= k 1) (nth? a b (fx+ (fx- cnt esib) 1)))
-               (t (bind (i c) (type-pos cx m e) (nth? a b (if (fx= k 2) i (fx+ (fx- c i) 1))))))))
+       (cond ((fx= k 0) (nth? a b (m-esib m e)))
+             ((fx= k 1) (nth? a b (fx+ (fx- (sib-cnt m e) (m-esib m e)) 1)))
+             (t (bind (i c) (type-pos cx m e) (nth? a b (if (fx= k 2) i (fx+ (fx- c i) 1)))))))
       ((BId nm lc _ w wm) (id-match? cx m e nm lc w wm))
       ((BType id svg-ok math-ok)
        (and (fx= (m-tag m e) id) (case (m-ns m e) ((0) t) ((1) svg-ok) (else math-ok))))
