@@ -2487,7 +2487,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       ([`aliennet_wl_crypto_results.json`](../bench/alien_os/results/aliennet_wl_crypto_results.json),
       reproduced via [`run_wl_crypto_bench.aln`](../bench/alien_os/run_wl_crypto_bench.aln), **8/8
       single-call SHA-256 byte-exact output digest parity** across all 5 ABBA rounds, **64/64**
-      [`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + **60/60**
+      [`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + **52/52**
       [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln) dual-ISA `--ct-check-all` PASS, faster on **6/6**
       vs maximally pre-bound OpenSSL 3.5.9 and on **2/2** (SAE) vs our own code on OpenSSL's big-number functions):
       - `AES-128-CMAC` (64 B, pre-bound subkeys): **0.13 us** vs OpenSSL `0.14 us` (**1.08x faster**).
@@ -2669,7 +2669,7 @@ Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`). See
   - SLH-DSA-SHAKE-128f (FIPS 205, 4-lane AVX2 Keccak): **677 ops/s** keygen (**1.38x** OpenSSL), **25.6 ops/s** sign (**1.22x** OpenSSL), **433 ops/s** verify (**1.26x** OpenSSL)
 - **Audit scope & internal verification:**
   - Not externally audited or FIPS 140-3 validated ([`docs/cryptography.md`](cryptography.md), [`docs/designs/crypto/crypto-audit-scope.md`](designs/crypto/crypto-audit-scope.md)).
-  - Internally verified with **36** Lean 4.36.0 proof files (**1,732** public theorems, including **1,286** in `bench/verify/crypto/`, with `0 sorry` (zero skipped proof steps inside Lean), `#print axioms` audited), `864` `--ct-leaf` suite checks (`608` ELF/object/negative + `1` JIT fuel + `255` synthetic `--ct-leaf-hex`, plus `96` unit tests in `alien-ir-verify --selftest`), `3,926` CT-taint checks, `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 / reference-oracle differential parity (`make verify-crypto`, strict PASS).
+  - Internally verified with **36** Lean 4.36.0 proof files (**1,732** public theorems, including **1,286** in `bench/verify/crypto/`, with `0 sorry` (zero skipped proof steps inside Lean), `#print axioms` audited), `913` `--ct-leaf` suite checks (`657` ELF/object/negative + `1` JIT fuel + `255` synthetic `--ct-leaf-hex`, plus `122` unit tests in `alien-ir-verify --selftest`), `4,232` checks in the CT-taint suite `ct_taint_test.aln` (checks of compiler dumps, hand-written dumps and the command line), `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 / reference-oracle differential parity (`make verify-crypto`, strict PASS).
 
 #### Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)
 

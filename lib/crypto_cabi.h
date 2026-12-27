@@ -40,10 +40,12 @@
  *          length, insufficient output capacity, 64-bit unsigned pointer wraparound,
  *          AArch64 TBI 56-bit virtual-address wraparound after masking bits [63:56], or
  *          forbidden buffer overlap. Zero bytes are written to output buffers on -1.
- * - -2   : ALIEN_CRYPTO_ERR_AUTH -- constant-time authentication tag verification failed
- *          on `open`. Standard `*_open` entry points guarantee `dst[0..src_len)` is wiped
- *          to zero via release stores + memory fence before returning; `*_open_noclobb`
- *          variants verify the tag before writing `dst`, leaving `dst` untouched on `-2`.
+ * - -2   : ALIEN_CRYPTO_ERR_AUTH -- the tag did not match on `open`. During every `open`
+ *          call, of either kind, no other thread may read or write `dst`. Standard `*_open`
+ *          may hold unauthenticated plaintext there and zeroes `dst[0..src_len)` before
+ *          returning `-2`. `*_open_noclobb` writes no plaintext before the tag matches and
+ *          leaves the contents of `dst[0..src_len)` unchanged on `-2`, but portable code
+ *          may write the same bytes back.
  * - -3   : ALIEN_CRYPTO_ERR_RUNTIME -- library runtime/trampoline error on native `--lib`
  *          targets (for example, failed lazy initialization or a native call after
  *          `alien_lib_shutdown()`). Call `alien_last_error()` for details. On Wasm32,
@@ -253,10 +255,8 @@ int64_t alien_aes256_ecb_block(
     uint8_t *out16, int64_t out_cap);
 
 /*
- * Verify-first non-clobbering one-shot AEAD open variants.
- * Authenticate `(aad, src)` and compare `tag` in constant time BEFORE writing `dst`.
- * On authentication failure, return `ALIEN_CRYPTO_ERR_AUTH` (`-2`) with `dst` 100% unmodified
- * (safe for both disjoint and in-place `dst == src` buffers).
+ * Verify-first one-shot AEAD opens: the full tag is compared BEFORE plaintext is written, and
+ * `dst` contents are unchanged on `-2` (disjoint or in-place `dst == src`; see `-2` above).
  */
 int64_t alien_aes128_gcm_open_noclobb(
     const uint8_t *key, int64_t key_len,
@@ -338,9 +338,8 @@ int64_t alien_aes128_ecb_ctx_hp_mask(
     const uint8_t *sample16, int64_t sample_len,
     uint8_t *mask5, int64_t mask_cap);
 
-/* `*_wipe` requires a non-NULL, 8-byte aligned pointer to full-size context storage
- * (256 B / 320 B / 2048 B), zeroes it via release stores + fence, and is idempotent
- * (calling wipe on an already-wiped or zeroed valid storage buffer returns 0). */
+/* `*_wipe` (non-NULL, 8-byte aligned `ctx`) zeroes all 256 B / 320 B / 2048 B via release
+ * stores + fence and returns 0, also on an already-wiped or zeroed buffer. */
 int64_t alien_aes128_ecb_ctx_wipe(alien_aes128_ecb_ctx_t *ctx);
 
 int64_t alien_aes256_ecb_ctx_init(
@@ -383,7 +382,7 @@ int64_t alien_aes128_gcm_ctx_open(
     const uint8_t *tag, int64_t tag_len,
     uint8_t *dst, int64_t dst_cap);
 
-/* Verify-first non-clobbering open on pre-expanded AES-128-GCM ctx (`dst` unmodified on `-2`). */
+/* Verify-first non-clobbering open on pre-expanded AES-128-GCM ctx (`dst` unchanged on `-2`). */
 int64_t alien_aes128_gcm_ctx_open_noclobb(
     const alien_aes128_gcm_ctx_t *ctx,
     const uint8_t *nonce, int64_t nonce_len,
@@ -414,7 +413,7 @@ int64_t alien_aes256_gcm_ctx_open(
     const uint8_t *tag, int64_t tag_len,
     uint8_t *dst, int64_t dst_cap);
 
-/* Verify-first non-clobbering open on pre-expanded AES-256-GCM ctx (`dst` unmodified on `-2`). */
+/* Verify-first non-clobbering open on pre-expanded AES-256-GCM ctx (`dst` unchanged on `-2`). */
 int64_t alien_aes256_gcm_ctx_open_noclobb(
     const alien_aes256_gcm_ctx_t *ctx,
     const uint8_t *nonce, int64_t nonce_len,

@@ -36,25 +36,32 @@ build/alien-run --lib-dir lib tests/crypto/crypto_safe_test.aln
 
 ---
 
-## 2. Built-In Constant-Time Verification (`--ct-check` & `--ct-leaf`)
+## 2. Built-In Constant-Time Checks (`--ct-check` & `--ct-leaf`)
 
-Alien embeds constant-time verification directly into the compiler's IR verifier ([`tools/ir_verify/`](../tools/ir_verify/)) so both library authors and application developers can check secret-handling functions against compiled output:
+Alien's IR verifier ([`tools/ir_verify/`](../tools/ir_verify/)) includes constant-time checks that library authors and application developers can run on secret-handling functions. They look for secret-dependent branches, memory addresses and divides. They do not measure timing, and [their limits](cryptography.md#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed) are documented:
 
-- **Two-level compiler IR taint (`alien-ir-verify --ct-check`):** analyzes both AIR-L (Level A) and
+- **Two-level compiler IR taint (`alien-ir-verify --ct-check`):** analyzes compiler dumps of AIR-L (Level A) and
   post-register-allocation MIR (Level B) on **x86-64 and AArch64** at `-O1` and `-O2`, with field-sensitive
-  struct tracking and cross-label GPR and stack-slot equality tracking (`3,926` checks in
-  [`tests/crypto/constant_time/ct_taint_test.aln`](../tests/crypto/constant_time/ct_taint_test.aln) plus `20` SLH-DSA checks in
+  struct tracking and cross-label GPR and stack-slot equality tracking. The dumps are closely related to the
+  shipped code, but not identical to it, and `-Os` is not dumped (`4,232` checks in
+  [`tests/crypto/constant_time/ct_taint_test.aln`](../tests/crypto/constant_time/ct_taint_test.aln), including
+  hand-written dumps and command-line checks, plus `20` SLH-DSA checks in
   [`tests/crypto/constant_time/slhdsa_ct_taint_test.aln`](../tests/crypto/constant_time/slhdsa_ct_taint_test.aln), zero pinned
   findings). Rejects secret-dependent branches, secret memory addresses, variable-latency divides/shifts,
   secret allocation lengths, and unmodeled opcodes fail-closed.
-- **User-facing annotations (`--ct-check-all`):** annotate any function with `;; ct-check: 0s,1s` and run `--ct-check-all` to get actionable violation classes (`secret branch`, `secret address`, etc.) with offending IR/MIR locations and remediation hints. See [`examples/crypto_ct_verified.aln`](../examples/crypto_ct_verified.aln) (52 checks in [`tests/crypto/constant_time/user_ct_ergonomics_test.aln`](../tests/crypto/constant_time/user_ct_ergonomics_test.aln)).
-- **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** decodes raw machine bytes of every
-  hand-emitted crypto leaf (x86-64 VAES/VPCLMULQDQ/AVX-512/AVX-512 IFMA/AVX2/BMI2/ADX/SHA-NI and AArch64
-  AESE/AESD/PMULL/NEON/SHA-1/SHA-2/SHA-3) directly from `-g` ELF binaries, verifying modeled opcodes, public
-  addresses/branches, exact verdict-branch budgets, and vector-register/stack-frame zeroization at `ret`
-  (`864` suite checks in [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln):
-  `608` ELF/object/negative + `1` JIT fuel + `255` synthetic `--ct-leaf-hex`, plus `96/96` decoder/taint
+- **User-facing annotations (`--ct-check-all`):** annotate any function with `;; ct-check: 0s,1s` and run `--ct-check-all` to get actionable violation classes (`secret branch`, `secret address`, etc.) with offending IR/MIR locations and remediation hints. See [`examples/crypto_ct_verified.aln`](../examples/crypto_ct_verified.aln) (57 checks in [`tests/crypto/constant_time/user_ct_ergonomics_test.aln`](../tests/crypto/constant_time/user_ct_ergonomics_test.aln)).
+- **Machine-code leaf auditor (`alien-ir-verify --ct-leaf`):** decodes the machine code of named
+  hand-emitted crypto leaves (x86-64 VAES/VPCLMULQDQ/AVX-512/AVX-512 IFMA/AVX2/BMI2/ADX/SHA-NI and AArch64
+  AESE/AESD/PMULL/NEON/SHA-1/SHA-2/SHA-3) from `-g` ELF executables and objects or from raw hex bytes, checking
+  modeled opcodes, public addresses/branches, declared exceptions, and vector-register/stack-frame zeroization at `ret`
+  (`913` suite checks in [`tests/crypto/constant_time/ct_leaf_audit_test.aln`](../tests/crypto/constant_time/ct_leaf_audit_test.aln):
+  `657` ELF/object/negative + `1` JIT fuel + `255` synthetic `--ct-leaf-hex`, plus `122/122` leaf-audit
   unit tests in `alien-ir-verify --selftest`).
+  - AEAD opens pinned by a reviewed SHA-256 must have exactly one accept/reject branch: the AArch64 GCM and
+    ChaCha20-Poly1305 leaves, and the x86-64 short-message GCM (`_fast_`) and GCM-SIV leaves.
+  - The other x86-64 GCM and ChaCha20-Poly1305 opens are decided by shape. Their limit of one such branch is an
+    upper bound, not an exact budget, and the audit checks the instructions around the branch, not that it tests the tag.
+  - The AVX2 NTT and NTT-domain product leaves branch on input range tests, four and two of them.
 
 ```bash
 # Verify annotated user functions on x86-64 and AArch64 (no QEMU needed for static MIR audit):
@@ -147,7 +154,7 @@ build/alien-run --lib-dir lib tests/crypto/crypto_footgun_audit.aln --caps
 ```bash
 # Run all 8 verification steps (0 skips allowed in strict mode):
 VERIFY_CRYPTO_STRICT=1 VERIFY_JOBS=16 make verify-crypto
-# Verifies 36 Lean 4.36.0 files / 1,732 public theorems (1,286 crypto public), 11 OpenSSL/reference diff drivers, 3,926 CT-taint + 864 CT-leaf checks,
+# Verifies 36 Lean 4.36.0 files / 1,732 public theorems (1,286 crypto public), 11 OpenSSL/reference diff drivers, 4,232 CT-taint + 913 CT-leaf checks,
 # 7/7 live OpenSSL 3.5.9 libssl interop cases, Wasm32 parity (26 pins), and 39 pure --caps none modules (0 skips).
 ```
 
