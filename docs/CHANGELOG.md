@@ -68,7 +68,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   AArch64 and compact Wasm32, and stayed the same size on x86-64. The compiler also gained an
   AArch64 `-Os` MIR dump entry, which the independent verifier accepts, so a test can now audit
   size-compact AArch64 lowering directly. The verifier's own source mode still checks `-O1` and
-  `-O2`, and the new dump has no target-bound variant yet.
+  `-O2`, and the new dump has no target-bound variant yet. The verifier also proves the raw
+  stores' leading lanes and append width on direct calls and tail transfers, with a single pass,
+  without outer fixpoint iteration, that demotes a direct select of a raw word. Each anchored
+  select scans its block, and `csneg` checks a named first input with a raw second, and the reverse. It also
+  forbids `adr-lbl` and `adr-lbl-add` of both routines on AArch64, since the compiler only calls
+  them directly. The guard doesn't claim more than that: an anchored copy of a selected raw word, a select behind another select, a
+  control-flow join, a GC spill or reload, and a raw word kept in x19..x22 across a call aren't
+  covered, because chasing those hypothetical second faults rejected real library modules.
 - The MoE dry-run tests prefer `TMPDIR` for private cache fixtures when the compiler accepts its ancestry
   and check that `ALIEN_SCRIPT_NO_CACHE=1` suppresses module cache writes.
 

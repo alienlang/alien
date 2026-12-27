@@ -2742,6 +2742,13 @@
                 (if (and (fx>= k 0) (fx< k 31) (not (fx= (fxand wm (xav-bit k)) 0))) (del acc k) acc))
       cs cs)))
 
+;; Routine whose argument lanes transfer `ins` at `i` really fills: the raw-word store an `rt_tail_guard`
+;; transfer forwards to through x10 (xav-a64-csp-raw-word-tgt), else its named target `tgt`. Without this the
+;; AIR-free GC pass saw only `rt_tail_guard`, which has no tagged lanes of its own, so a raw word reached a
+;; store's pointer or index lane unchecked even though the bound token pass already refused it.
+(def- xav-a64-gc-xfer-tgt ((imap vec) (i i64) (ins list) tgt) -> any
+  (or (and (equal tgt "rt_tail_guard") (xav-a64-csp-raw-word-tgt imap i ins)) tgt))
+
 ;; Step instructions `[i, lim)` of one basic block for R1-R4 GC-root verification.
 (def- xav-a64-gc-step-blk ((imap vec) (i i64) (lim i64) (st vec) (meta-ngc i64) (sn xai-str-set) (ln xai-str-set)
                            (lf xai-str-int-map) (fn-name str)) -> (values bool vec str bool)
@@ -2758,6 +2765,11 @@
            (if (fx>= br 0)
              (values nil st (cat fn-name "@" (str i) ": R1 violation: raw/forged value in x" (str br) " at call " (xav-i1 ins)) t)
              (values t st "" t))))
+        ((and (eq op 'bl) (equal (xav-i1 ins) "rt_tail_guard")
+              (fx>= (xav-a64-gc-val-arg-bad-reg (xav-a64-gc-xfer-tgt imap i ins (xav-i1 ins)) st) 0))
+         (let ((tg (xav-a64-gc-xfer-tgt imap i ins (xav-i1 ins))))
+           (values nil st (cat fn-name "@" (str i) ": R1 violation: raw/forged value in x"
+                               (str (xav-a64-gc-val-arg-bad-reg tg st)) " at call " tg) t)))
         (t
          (bind (ok nst msg) (xav-a64-gc-step-inst ins st meta-ngc sn ln lf fn-name i)
            (cond
@@ -2904,7 +2916,7 @@
                     (xav-a64-gc-push-jtbls jtbls st1 l2b rest in-m))
                   (xav-a64-gc-wl w1 m1 bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim)))))
            ((eq top 'b)
-            (let* ((btgt (xav-i1 last-ins)) (ti (get-or l2b (xav-lbl-key btgt) -1)))
+            (let* ((btgt0 (xav-i1 last-ins)) (btgt (xav-a64-gc-xfer-tgt imap last-i last-ins btgt0)) (ti (get-or l2b (xav-lbl-key btgt0) -1)))
               (cond
                 ((fx>= ti 0)
                  (bind (w1 m1) (xav-a64-gc-push ti st1 rest in-m)
@@ -2954,11 +2966,35 @@
                             top ne-p (xav-i1 last-ins) nil))
                    (st-f (if (and (eq top 'bcond) ne-p (fx= (get-or (at st1 15) 138 0) 1))
                            (put st-f0 9 (put (at st-f0 9) 0 7)) st-f0)))
-              (if (and (fx< ti 0) (fx>= (xav-a64-gc-val-arg-bad-reg tgt st-t) 0))
+              (if (and (fx< ti 0) (fx>= (xav-a64-gc-val-arg-bad-reg (xav-a64-gc-xfer-tgt imap last-i last-ins tgt) st-t) 0))
                 (values nil (cat fn-name "@" (str last-i) ": R1 violation: raw/forged value in x"
-                                 (str (xav-a64-gc-val-arg-bad-reg tgt st-t)) " at branch " tgt) (map))
+                                 (str (xav-a64-gc-val-arg-bad-reg (xav-a64-gc-xfer-tgt imap last-i last-ins tgt) st-t))
+                                 " at branch " (xav-a64-gc-xfer-tgt imap last-i last-ins tgt)) (map))
                 (bind (w1 m1) (if (fx>= ti 0) (xav-a64-gc-push ti st-t rest in-m) (values rest in-m))
                   (bind (w2 m2) (if (fx< (fx+ bi 1) (vec-len bmap)) (xav-a64-gc-push (fx+ bi 1) st-f w1 m1) (values w1 m1))
                     (xav-a64-gc-wl w2 m2 bmap imap l2b jtbls meta-ngc sn ln lf fn-name (fx+ steps 1) lim))))))))))))
 
 ;; (`xav-a64-gc-verify-fn` .. `xav-a64-gc-verify-mod-loop` live in `tools/xa_ir_verify.aln`.)
+
+;; First arm of token `x` (nested `csel` arms included) that names a value no tagged lane may take, or nil.
+(def xav-a64-csp-raw-leaf (x tys (gcs map)) -> any
+  (cond
+    ((not (and (pairp x) (mapp tys))) nil)
+    ((eq (car x) 'csel) (or (xav-a64-csp-raw-leaf (nth 1 x) tys gcs) (xav-a64-csp-raw-leaf (nth 2 x) tys gcs)))
+    ((and (pairp (xav-a64-csp-tnames x)) (not (xav-a64-csp-tagged-tok-p x tys gcs 1))) x)
+    (t nil)))
+;; Token of a `csneg` whose second input is tag-000, keeping a raw second arm visible.
+(def xav-a64-csp-csneg-tok (a b tys (gcs map)) -> any
+  (let ((rb (xav-a64-csp-raw-leaf b tys gcs)))
+    (if (pairp rb) (list 'csel a rb)
+      (xav-a64-csp-sel-keep-raw (xav-a64-csp-csel-tok a 'tag0 gcs) a b tys gcs))))
+
+;; Token `t0` of a select of `a` and `b`, as a `csel` that still names a raw arm the merge would forget (a raw counter
+;; is tag-000 too). Only an arm as GC-safe as `t0` is kept, so every predicate that recurses over `csel` still agrees;
+;; the trailing `t0` tells a check of types (xav-a64-csp-gc-word-bad) that the word was GC-safe all the same.
+(def xav-a64-csp-sel-keep-raw (t0 a b tys (gcs map)) -> any
+  (let* ((ok (lambda (r) -> any (if (if (eq t0 'tag0) (xav-a64-csp-tag0-p r gcs) (xav-a64-csp-gc-safe-p r gcs)) r nil)))
+         (lost (member t0 '(tag0 fxk gcok)))
+         (ra (if lost (funcall ok (xav-a64-csp-raw-leaf a tys gcs)) nil))
+         (rb (if lost (funcall ok (xav-a64-csp-raw-leaf b tys gcs)) nil)))
+    (if (and (null ra) (null rb)) t0 (list 'csel (if (null ra) t0 ra) (if (null rb) t0 rb) t0))))
