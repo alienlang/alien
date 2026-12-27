@@ -1,0 +1,62 @@
+;;; Shared helpers of the Win64 float parity programs: opaque input words, exact output rows, checks and digests.
+(module float_check
+  (export Tally tally-n tally-bad new-tally word words bits show expect ulps close? step mix next-word digest-row)
+
+  (import str :as s)
+
+  ;; Checks made and checks failed.
+  (struct Tally (n i64) (bad i64))
+  ;; No checks yet.
+  (def new-tally () -> Tally (make-tally 0 0))
+
+  ;; Value of hexadecimal text h from byte i.
+  (def- hex-in ((h str) (i i64) (acc int)) -> int
+    (if (fx>= i (len h)) acc
+      (let ((c (byte h i))) (hex-in h (fx+ i 1) (+ (* 16 acc) (if (fx< c 58) (fx- c 48) (fx- c 87)))))))
+
+  ;; Word that hexadecimal text h stands for. `key` comes from the command line and is 0, which no compiler can know, so
+  ;; every operation on the word happens at run time on the target under test.
+  (def word ((key int) (h str)) -> int (u64-xor (hex-in h 0 0) key))
+
+  ;; Words of a list of hexadecimal texts.
+  (def words ((key int) (hs (list str))) -> (list int) (if (null hs) nil (cons (word key (car hs)) (words key (cdr hs)))))
+
+  ;; Hexadecimal text of a 64-bit word.
+  (def- hex-out ((w int) (acc str)) -> str
+    (let ((c (cat (bytes-byte (byte "0123456789abcdef" (mod w 16))) acc))) (if (< w 16) c (hex-out (/ w 16) c))))
+  (def show ((w int)) -> str (hex-out w ""))
+
+  ;; Hexadecimal IEEE bits of x, NaN payload and sign of zero included.
+  (def bits ((x f64)) -> str (show (f64->bits x)))
+
+  ;; Print one row, count it, and mark it when `ok` is false.
+  (def expect ((t Tally) (label str) (got str) (ok bool) (want str)) -> Tally !io
+    (progn
+      (print (cat (if ok "" "FAIL ") label " = " got (if ok "" (cat ", want " want))))
+      (make-tally (fx+ (tally-n t) 1) (if ok (tally-bad t) (fx+ (tally-bad t) 1)))))
+
+  ;; Position of a word among all doubles (`top` = 2^63) or singles (`top` = 2^31) in increasing order. Both zeros are 0.
+  (def- rank ((w int) (top int)) -> int (if (< w top) w (- top w)))
+
+  ;; Steps between two words of a format whose sign bit is `top`.
+  (def ulps ((a int) (b int) (top int)) -> int (let ((d (- (rank a top) (rank b top)))) (if (< d 0) (- d) d)))
+
+  ;; True when result word w fits `want`: any NaN for `nan`, the exact word for a zero or an infinity, and otherwise at
+  ;; most `ulp` steps away.
+  (def close? ((w int) (want str) (ulp i64) (top int)) -> bool
+    (let* ((inf (if (= top 2147483648) 2139095040 9218868437227405312)) (mag (if (< w top) w (- w top))))
+      (if (equal want "nan") (> mag inf)
+        (let* ((v (hex-in want 0 0)) (vm (if (< v top) v (- v top))))
+          (if (or (= vm 0) (= vm inf)) (= w v) (and (<= (ulps w v top) ulp) (<= mag inf)))))))
+
+  ;; Next state and output of SplitMix64.
+  (def step ((x int)) -> int (u64+ x 11400714819323198485))
+  (def next-word ((x int)) -> int
+    (let* ((a (u64* (u64-xor x (u64-shr x 30)) 13787848793156543929)) (b (u64* (u64-xor a (u64-shr a 27)) 10723151780598845931)))
+      (u64-xor b (u64-shr b 31))))
+
+  ;; Fold one result word into a digest that depends on the order.
+  (def mix ((h int) (w int)) -> int (u64* (u64-rotl (u64-xor h w) 23) 11400714819323198485))
+
+  ;; Print a digest. Only the comparison between builds can judge it.
+  (def digest-row ((label str) (h int)) -> any !io (print (cat "digest " label " = " (show h)))))

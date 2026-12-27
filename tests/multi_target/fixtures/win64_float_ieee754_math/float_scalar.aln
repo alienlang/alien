@@ -1,0 +1,202 @@
+;;; Operators, conversions, printing and parsing of doubles against independent results.
+(module float_scalar
+  (export run-refs run-scalar)
+
+  (import str :as s)
+  (import json :as json)
+  (import float_check :only (Tally word words bits show expect close? step next-word mix digest-row))
+  (import float_refs :as refs)
+  (import ml.num :as num)
+  (import store.sql_num :as sql)
+  (import raster_math :as raster)
+  (import flac_lpc :as flac)
+  (import doc.xlsx_types :only (xlsx-f64-round-away))
+  (import browser.js_builtins :as js)
+
+  ;; Check every case of one table entry. `run` maps the argument words to the result word; `top` is the sign bit.
+  (def- run-cases ((t Tally) (r refs/Ref) (key int) (top int) (run (fn (str (list int)) int)) (cs (list str))) -> Tally !io
+    (if (null cs) t
+      (let* ((fs (s/split-char (car cs) " ")) (rv (reverse fs)) (want (car rv))
+             (args (words key (reverse (cdr rv)))) (w (run (refs/ref-name r) args)))
+        (run-cases (expect t (cat (refs/ref-name r) " " (car cs)) (show w) (close? w want (refs/ref-ulp r) top) want) r key top run (cdr cs)))))
+
+  ;; Check a whole table.
+  (def run-refs ((t Tally) (rs (list refs/Ref)) (key int) (top int) (run (fn (str (list int)) int))) -> Tally !io
+    (if (null rs) t
+      (run-refs (run-cases t (car rs) key top run (s/split-char (refs/ref-cases (car rs)) "|")) (cdr rs) key top run)))
+
+  ;; Result word of an operator.
+  (def- operate ((op str) (ws (list int))) -> int
+    (let* ((a (bits->f64 (car ws))) (b (if (null (cdr ws)) 0.0 (bits->f64 (nth 1 ws)))))
+      (cond
+        ((equal op "f32bits") (f64->f32-bits a))
+        ((equal op "f16bits") (f32->f16-bits a))
+        (t (f64->bits
+             (cond
+               ((equal op "add") (f64+ a b)) ((equal op "sub") (f64- a b)) ((equal op "mul") (f64* a b)) ((equal op "div") (f64/ a b))
+               ((equal op "min") (num/f64-min-nan a b)) ((equal op "max") (num/f64-max-nan a b)) ((equal op "copysign") (num/f64-copysign a b))
+               ((equal op "fma") (f64-fma a b (bits->f64 (nth 2 ws))))
+               ((equal op "floor") (f64-floor a)) ((equal op "ceil") (f64-ceil a)) ((equal op "trunc") (f64-trunc a))
+               (t (error (cat "unknown operator " op)))))))))
+
+  ;; ---- Comparisons ----
+
+  ;; Words whose pairs cover each class of operand: zeros, subnormals, normals, infinities and NaNs of both signs.
+  (def- class-words () -> (list str)
+    (list "0" "8000000000000000" "1" "8000000000000001" "fffffffffffff" "10000000000000" "8010000000000000" "3ff0000000000000" "bff0000000000000"
+      "3fe0000000000000" "4340000000000001" "7fefffffffffffff" "ffefffffffffffff" "7ff0000000000000" "fff0000000000000" "7ff8000000000000"
+      "fff8000000000000" "7ff800000000beef" "7ff0000000000001"))
+
+  ;; `t` as 1 and nil as 0.
+  (def- bit ((x bool)) -> str (if x "1" "0"))
+
+  ;; Every comparison of a with b: < > = equal <= >= != on typed operands, then < > = on boxed ones.
+  (def- compare-all ((a f64) (b f64)) -> str
+    (let* ((ba (car (list a))) (bb (car (list b))))
+      (cat (bit (f64< a b)) (bit (f64> a b)) (bit (f64= a b)) (bit (equal a b)) (bit (num/f64-le a b)) (bit (num/f64-ge a b)) (bit (num/f64-ne a b))
+        (bit (< ba bb)) (bit (> ba bb)) (bit (= ba bb)))))
+
+  ;; The same answers from the words alone. A NaN is unordered; otherwise the sign and magnitude give the order.
+  (def- compare-want ((a int) (b int)) -> str
+    (let* ((m 9223372036854775808) (inf 9218868437227405312) (am (mod a m)) (bm (mod b m))
+           (x (if (< a m) am (- am))) (y (if (< b m) bm (- bm))))
+      (cond ((or (> am inf) (> bm inf)) "0000001000") ((< x y) "1000101100") ((> x y) "0100011010") (t "0011110001"))))
+
+  ;; Compare a with every word.
+  (def- compare-row ((t Tally) (key int) (a str) (bs (list str))) -> Tally !io
+    (if (null bs) t
+      (let* ((wa (word key a)) (wb (word key (car bs))) (got (compare-all (bits->f64 wa) (bits->f64 wb))) (want (compare-want wa wb)))
+        (compare-row (expect t (cat "compare " a " " (car bs)) got (equal got want) want) key a (cdr bs)))))
+  (def- compare-rows ((t Tally) (key int) (xs (list str))) -> Tally !io
+    (if (null xs) t (compare-rows (compare-row t key (car xs) (class-words)) key (cdr xs))))
+
+  ;; Exact words of the four operators on a and every class word: the payload and sign of a NaN result are compared between
+  ;; builds, since IEEE 754 leaves them to the machine.
+  (def- operator-row ((key int) (a str) (bs (list str))) -> any !io
+    (if (null bs) nil
+      (let ((x (bits->f64 (word key a))) (y (bits->f64 (word key (car bs)))))
+        (print (cat "operators " a " " (car bs) " = " (bits (f64+ x y)) " " (bits (f64- x y)) " " (bits (f64* x y)) " " (bits (f64/ x y)) " " (bits (f64-fma x y x))
+                 " " (bits (num/f64-min-nan x y)) " " (bits (num/f64-max-nan x y)) " " (bits (num/f64-copysign x y))))
+        (operator-row key a (cdr bs)))))
+  (def- operator-rows ((key int) (xs (list str))) -> any !io
+    (if (null xs) nil (progn (operator-row key (car xs) (class-words)) (operator-rows key (cdr xs)))))
+
+  ;; ---- Gradual underflow ----
+
+  ;; Halve x until it is zero, counting the steps. From 1.0 a machine with gradual underflow takes 1,075 steps and one that
+  ;; flushes subnormals takes 1,023.
+  (def- halvings ((x f64) (n i64)) -> i64 (if (or (f64= x 0.0) (fx= n 9999)) n (halvings (f64* x 0.5) (fx+ n 1))))
+
+  ;; Double x until it is infinite. Both loops give up at 9,999 steps, since a flushed x never changes.
+  (def- doublings ((x f64) (n i64)) -> i64 (if (or (f64> x 1.7976931348623157e308) (fx= n 9999)) n (doublings (f64* x 2.0) (fx+ n 1))))
+
+  ;; Add the smallest subnormal to x, n times.
+  (def- creep ((x f64) (q f64) (n i64)) -> f64 (if (fx= n 0) x (creep (f64+ x q) q (fx- n 1))))
+
+  ;; Checks that fail when a thread runs with flush-to-zero, denormals-are-zero or another rounding mode.
+  (def- run-underflow ((t Tally) (key int)) -> Tally !io
+    (let* ((one (bits->f64 (word key "3ff0000000000000"))) (tiny (bits->f64 (word key "1"))) (low (bits->f64 (word key "ffffffffffff0")))
+           (down (halvings one 0)) (up (doublings one 0)) (sum (bits (creep low tiny 32))) (x (bits->f64 (word key "10000000000001"))) (y (bits->f64 (word key "10000000000000")))
+           (t1 (expect t "halvings of 1 to 0" (str down) (fx= down 1075) "1075"))
+           (t2 (expect t1 "doublings of the smallest subnormal to infinity" (str (doublings tiny 0)) (fx= (doublings tiny 0) 2098) "2098"))
+           (t3 (expect t2 "doublings of 1 to infinity" (str up) (fx= up 1024) "1024"))
+           (t4 (expect t3 "32 subnormal steps into the normals" sum (equal sum "10000000000010") "10000000000010")))
+      (expect t4 "unequal numbers have a nonzero difference" (bit (f64= (f64- x y) 0.0)) (and (not (f64= x y)) (f64> (f64- x y) 0.0)) "0")))
+
+  ;; ---- Integers ----
+
+  ;; Outcome of a computation as text, with the message of an error.
+  (def- outcome ((f (fn () any))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (str (at r 1)) (cat "error: " (str (at r 1))))))
+
+  ;; Words near halves, near the largest odd double and past 2^63, for conversions that clamp.
+  (def- round-words () -> (list str)
+    (list "3fe0000000000000" "3fdfffffffffffff" "bfdfffffffffffff" "3ff8000000000000" "4004000000000000" "c004000000000000" "432fffffffffffff"
+      "4330000000000001" "4340000000000001" "43e0000000000000" "c3e0000000000001"))
+
+  ;; Library conversions to an integer that clamp instead of raising, toward zero, down, up and to nearest.
+  (def- clamp-rows ((key int) (ws (list str))) -> any !io
+    (if (null ws) nil
+      (let ((x (bits->f64 (word key (car ws)))) (lo -1000000000000000000) (hi 1000000000000000000))
+        (print (cat "clamped integers " (car ws) " = "
+                 (str (list (raster/safe-trunc-i64 x lo hi) (raster/safe-floor-i64 x lo hi) (raster/safe-ceil-i64 x lo hi) (raster/safe-round-i64 x lo hi)
+                        (flac/f64-floor-int x) (flac/f64-round-int x) (xlsx-f64-round-away x)))))
+        (clamp-rows key (cdr ws)))))
+
+  ;; Double nearest to each decimal integer, through the reader and through multiplication by a run-time one.
+  (def- int-cases ((t Tally) (key int) (cs (list str))) -> Tally !io
+    (if (null cs) t
+      (let* ((fs (s/split-char (car cs) " ")) (n (* (int (car fs)) (+ 1 key))) (got (bits (f64 n))) (want (nth 1 fs)))
+        (int-cases (expect t (cat "integer to float " (car fs)) got (equal got want) want) key (cdr cs)))))
+
+  ;; Truncation of each double, or the error outside the 64-bit range, for NaN and for the infinities.
+  (def- trunc-cases ((t Tally) (key int) (cs (list str))) -> Tally (!io !try)
+    (if (null cs) t
+      (let* ((fs (s/split-char (car cs) " ")) (x (bits->f64 (word key (car fs)))) (want (nth 1 fs)) (got (outcome (lambda () -> any (f64->int x)))))
+        (trunc-cases (expect t (cat "float to integer " (car fs)) got (if (equal want "err") (s/starts-with got "error: ") (equal got want)) want) key (cdr cs)))))
+
+  ;; ---- Text ----
+
+  ;; True when a text has a marker that C runtimes print and Alien never does: an exponent padded with zeros, or 1.#INF.
+  (def- crt-style? ((x str)) -> bool (or (s/contains x "e+0") (s/contains x "e-0") (s/contains x "#") (s/contains x "nan(")))
+
+  ;; Check one text and that it shows no C runtime style.
+  (def- text ((t Tally) (label str) (got str) (want str)) -> Tally !io (expect t label got (and (equal got want) (not (crt-style? got))) want))
+
+  ;; All printers on one double, then the same double back from its text.
+  (def- print-row ((t Tally) (key int) (fs (list str))) -> Tally !io
+    (let* ((h (car fs)) (x (bits->f64 (word key h))) (nan (not (f64= x x))) (shortest (nth 1 fs)) (e20 (nth 3 fs))
+           (t1 (text t (cat "f64->str " h) (f64->str x) shortest))
+           (t2 (text t1 (cat "str " h) (str x) shortest))
+           (t3 (text t2 (cat "format-sexp " h) (format-sexp (list x)) (cat "(" shortest ")")))
+           (t4 (text t3 (cat "JavaScript " h) (js/js-num-to-str x) (nth 2 fs)))
+           (t5 (if (equal e20 "-") t4 (let ((got (sql/real-text-e20 x))) (expect t4 (cat "21 digits " h) got (equal got e20) e20))))
+           (t6 (text t5 (cat "one decimal " h) (s/fmt-f64-1 x) (nth 4 fs)))
+           (t7 (text t6 (cat "two decimals " h) (s/fmt-f64-2 x) (nth 5 fs)))
+           (back (f64 (f64->str x))))
+      (expect t7 (cat "text to the same float " h) (bits back) (if nan (not (f64= back back)) (= (f64->bits back) (f64->bits x))) h)))
+  (def- print-rows ((t Tally) (key int) (cs (list str))) -> Tally !io
+    (if (null cs) t (print-rows (print-row t key (s/split-char (car cs) " ")) key (cdr cs))))
+
+  ;; Double nearest to each text.
+  (def- parse-rows ((t Tally) (cs (list str))) -> Tally !io
+    (if (null cs) t
+      (let* ((fs (s/split-char (car cs) " ")) (w (f64->bits (f64 (car fs)))) (want (nth 1 fs)))
+        (parse-rows (expect t (cat "parse " (car fs)) (show w) (close? w want 0 9223372036854775808) want) (cdr cs)))))
+
+  ;; Checksum of a text.
+  (def- checksum ((x str)) -> int (bytes-crc32c x 0 (len x)))
+
+  ;; Doubles from random words, through text and back. Returns the number that did not survive, and prints a digest of texts.
+  (def- round-trips ((x int) (left i64) (h int) (bad i64)) -> (pair int i64)
+    (if (fx= left 0) (cons h bad)
+      (let* ((w (next-word x)) (v (bits->f64 w)) (tx (f64->str v))
+             (ok (or (not (f64= (f64- v v) 0.0))
+                     (and (= (f64->bits (f64 tx)) w) (= (f64->bits (f64 (car (parse-lisp tx)))) w)
+                          (= (f64->bits (f64 (cdr (json/parse (json/stringify v))))) w)))))
+        (round-trips (step x) (fx- left 1) (mix h (checksum tx)) (if ok bad (fx+ bad 1))))))
+
+  ;; Integers near powers of two and short decimals take other paths of the printer and parser than random words.
+  (def- decimals ((x int) (left i64) (h int) (bad i64)) -> (pair int i64)
+    (if (fx= left 0) (cons h bad)
+      (let* ((w (next-word x)) (m (mod w 1000000)) (e (fx- (mod (/ w 1000000) 60) 30)) (tx (cat (str m) "e" (str e)))
+             (v (f64 tx)) (p (f64->str v)) (ok (and (= (f64->bits (f64 p)) (f64->bits v)) (not (crt-style? p)))))
+        (decimals (step x) (fx- left 1) (mix (mix h (f64->bits v)) (checksum p)) (if ok bad (fx+ bad 1))))))
+
+  ;; Report a sweep: how many of its values failed, and its digest.
+  (def- sweep-row ((t Tally) (label str) (r (pair int i64))) -> Tally !io
+    (progn (digest-row label (car r)) (expect t (cat label " that failed") (str (cdr r)) (fx= (cdr r) 0) "0")))
+
+  ;; Every scalar check.
+  (def run-scalar ((t Tally) (key int)) -> Tally (!io !try)
+    (let* ((t1 (run-refs t (refs/arithmetic) key 9223372036854775808 operate))
+           (t2 (compare-rows t1 key (class-words)))
+           (_ (operator-rows key (class-words)))
+           (t3 (run-underflow t2 key))
+           (t4 (int-cases t3 key (s/split-char (refs/int-to-float) "|")))
+           (_c (clamp-rows key (append (class-words) (round-words))))
+           (t5 (trunc-cases t4 key (s/split-char (refs/float-to-int) "|")))
+           (t6 (print-rows t5 key (s/split-char (refs/print-cases) "|")))
+           (t7 (parse-rows t6 (s/split-char (refs/parse-cases) "|")))
+           (t8 (sweep-row t7 "20000 random floats through text" (round-trips (u64-xor 754 key) 20000 0 0))))
+      (sweep-row t8 "20000 short decimals through text" (decimals (u64-xor 60 key) 20000 0 0)))))

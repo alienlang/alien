@@ -1,0 +1,34 @@
+;;; Win64 float parity program for the stock runtime: the shared part, then dot products over raw memory, which the actor
+;;; runtime does not offer on Windows. Run with `-- 0`.
+(import float_check :as c)
+(import float_program :as p)
+
+;; Fill n doubles at p with numbers in [1, 2) that use every fraction bit.
+(def- fill ((p int) (i i64) (n i64) (x int)) -> any !ffi
+  (if (fx= i n) nil
+    (progn (ffi-write-f64 p (fx* i 8) (bits->f64 (u64-or 4607182418800017408 (u64-shr (c/next-word x) 12)))) (fill p (fx+ i 1) n (c/step x)))))
+
+;; Words of the plain and the combined dot product on 0 to 40 doubles, from an address that is a multiple of 8 only.
+(def- dots ((p int) (q int) (n i64)) -> any (!io !ffi)
+  (if (fx> n 40) nil
+    (progn
+      (bind (d m) (ffi-f64-dot-norm-ptr p q n)
+        (print (cat "raw memory dot length " (str n) " = " (c/bits (ffi-f64-dot-ptr p q n)) " " (c/bits d) " " (c/bits m))))
+      (dots p q (fx+ n 1)))))
+
+;; Dot products of two buffers in foreign memory. A subnormal product must reach the sum.
+(def- run-raw ((st c/Tally) (key int)) -> c/Tally (!io !ffi)
+  (let* ((a (ffi-alloc-buf 512)) (b (ffi-alloc-buf 512)) (tiny (bits->f64 (c/word key "3"))))
+    (fill a 0 64 (u64-xor 21 key))
+    (fill b 0 64 (u64-xor 22 key))
+    (dots (+ a 8) (+ b 24) 0)
+    (ffi-write-f64 a 0 tiny)
+    (ffi-write-f64 b 0 (bits->f64 (c/word key "3ff0000000000000")))
+    (let ((got (c/bits (ffi-f64-dot-ptr a b 1))))
+      (ffi-free-buf a 512)
+      (ffi-free-buf b 512)
+      (c/expect st "raw memory dot of a subnormal" got (equal got "3") "3"))))
+
+;; Run every part.
+(def xa-cli-main () -> i64 (!io !try !actors !ffi)
+  (let ((r (p/run-shared))) (p/finish (run-raw (car r) (cdr r)))))

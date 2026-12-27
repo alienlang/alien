@@ -1,0 +1,276 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_float_ieee754_math_parity_test.aln -- IEEE 754 floats on Linux and Windows x64
+;;; Builds the programs of fixtures/win64_float_ieee754_math for Linux and Win64, on the stock and the actor runtime, at -O1
+;;; and -O2. Each program checks itself against results that were computed outside Alien and prints IEEE words of
+;;; operators, conversions, math functions and vectors, and printed decimals. The Win64 build must print the same bytes as
+;;; the Linux one, and all Linux builds the same shared part. Each program runs a second time with the AVX2, AVX-512, FMA3,
+;;; F16C and SSE4 paths turned off, where Linux and Win64 must agree again.
+;;; Alien links no C runtime. The test also proves that: no Win64 object may import a C math or number formatting
+;;; function, and no program may load msvcrt, ucrt or vcruntime.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_float_ieee754_math_parity_test.aln [--no-skip]
+;;; Env:
+;;; - WIN64_LINK: executable run as `$WIN64_LINK <obj> <exe>`. Otherwise LLD_LINK or lld-link on PATH links with
+;;;   WIN64_IMPORT_LIBS (files, separated by spaces) or the MinGW import libraries.
+;;; - WIN64_RUN, ALIEN_WINE, WINE: Windows program runner by path or bare name, the first one set. Otherwise wine or
+;;;   wine64 on PATH.
+;;; - WINEPREFIX: used and left running. When unset or empty, a private prefix, whose server (WINESERVER by path or bare
+;;;   name, or the one beside the runner or on PATH) must stop at the end.
+;;; - ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP, CI: see `strict`. TMPDIR: parent of the private scratch directory.
+;;; A variable above that names a missing tool or library fails the test before it starts.
+
+(import result :as r)
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (env-or first-exe mingw-import-libs no-skip-mode-p nul-cstr rd-u16 rd-u32 which-or-empty tally3-check tally3-skip-reason))
+
+;; Exit status, output and errors of a command.
+(type Run (tuple i64 str str))
+
+;; Variables to set for a command, or to unset when the value is nil.
+(type Vars (list (pair str (? str))))
+
+;; Scratch directory, linker command before the object (nil when missing), why it is missing, Windows runner or "", and
+;; environment of Windows programs.
+(struct Env (dir str) (link (list str)) (why str) (run str) (vars Vars))
+
+;; A runtime: its name, its compiler flags and its main file.
+(struct Flavor (name str) (flags (list str)) (file str))
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_float_ieee754_math")
+(def- flavors () -> (list Flavor) (list (make-flavor "stock" nil "stock.aln") (make-flavor "ACR" (list "--acr") "actors.aln")))
+
+;; Last bytes of a text, for a failure.
+(def- tail ((text str)) -> str (let ((n (len text))) (if (fx> n 3000) (sub text (fx- n 3000) n) text)))
+
+;; Record a check, with the status and the end of the errors of the step when it fails.
+(def- check ((st (list i64)) (name str) (good bool) (r Run)) -> (list i64) !io
+  (progn (if good nil (print (cat "    status " (str (at r 0)) "\n" (tail (at r 2))))) (tally3-check st name good)))
+
+;; ---- Tools ----
+
+;; Absolute path of a tool given by path or by bare name, or "".
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (cond ((equal name "") "") ((s/contains name "/") (or (sh/abs-path (first-exe (list name))) "")) (t (which-or-empty name))))
+
+;; Value of the first variable in `vars` that is set, or "".
+(def- first-set ((vars (list str))) -> str !exec
+  (if (null vars) "" (let ((v (env-or (car vars) ""))) (if (equal v "") (first-set (cdr vars)) v))))
+
+;; What is wrong with each file of WIN64_IMPORT_LIBS that does not exist.
+(def- missing-libs ((fs (list str))) -> (list str) !fs-ro
+  (if (null fs) nil
+    (let ((more (missing-libs (cdr fs)))) (if (sh/file-p (car fs)) more (cons (cat "WIN64_IMPORT_LIBS names " (car fs) ", which is not a file") more)))))
+
+;; What is wrong with each variable in `vars` that names no program. No other tool may replace the one that it names.
+(def- wrong-tools ((vars (list str))) -> (list str) (!fs-ro !exec)
+  (if (null vars) nil
+    (let ((v (env-or (car vars) "")) (more (wrong-tools (cdr vars))))
+      (if (or (equal v "") (not (equal (tool v) ""))) more (cons (cat (car vars) " names " v ", which is not a program") more)))))
+
+;; What is wrong with every variable that names a tool or a library.
+(def- wrong-names () -> (list str) (!fs-ro !exec)
+  (append (wrong-tools (list "WIN64_LINK" "LLD_LINK" "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER")) (missing-libs (s/split-ws (env-or "WIN64_IMPORT_LIBS" "")))))
+
+;; Windows runner, or "".
+(def- runner () -> str (!fs-ro !exec)
+  (let ((v (first-set (list "WIN64_RUN" "ALIEN_WINE" "WINE"))))
+    (if (equal v "") (let ((w (tool "wine"))) (if (equal w "") (tool "wine64") w)) (tool v))))
+
+;; Linker command without its object and output, and why there is none. sh/which may follow the lld-link link to the generic
+;; `lld`, which takes its flavor from its name, so the flavor is an argument.
+(def- linker () -> (pair (list str) str) (!fs-ro !exec)
+  (let ((wrapper (env-or "WIN64_LINK" "")))
+    (if (not (equal wrapper "")) (cons (list (tool wrapper)) "")
+      (let* ((lld (tool (env-or "LLD_LINK" "lld-link"))) (given (s/split-ws (env-or "WIN64_IMPORT_LIBS" "")))
+             (libs (if (and (null given) (not (equal lld "")))
+                     (mingw-import-libs (which-or-empty "x86_64-w64-mingw32-gcc") (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil) given)))
+        (cond ((equal lld "") (cons nil "WIN64_LINK or lld-link not found"))
+              ((null libs) (cons nil "Win64 import libraries not found"))
+              (t (cons (append (list lld "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608") libs) "")))))))
+
+;; Link `obj` to `exe`.
+(def- link-exe ((e Env) (obj str) (exe str)) -> Run (!fs-ro !exec)
+  (let ((link (env-link e))) (sh/exec-timeout 120 nil (append link (if (null (cdr link)) (list obj exe) (list (cat "/out:" exe) obj))) "")))
+
+;; The wineserver to stop: the one that WINESERVER names, or the one that belongs to runner `run`, or "".
+(def- wine-server ((run str)) -> str (!fs-ro !exec)
+  (let ((given (env-or "WINESERVER" "")))
+    (if (not (equal given "")) (tool given)
+      (first-exe (list (cat (sh/dirname (or (sh/realpath run) run)) "/wineserver") (cat (sh/dirname run) "/wineserver")
+                       (which-or-empty "wineserver") "/usr/lib/wine/wineserver")))))
+
+;; Stop the server of the private prefix, then wait until it has written its files, so that they can be removed. Records
+;; whether it stopped, or nothing when no Windows program made the prefix. `-k` fails when the server has already stopped,
+;; so only `-w` counts.
+(def- stop-wine ((st (list i64)) (e Env)) -> (list i64) (!io !fs-ro !exec)
+  (if (not (sh/dir-p (cat (env-dir e) "/wine"))) st
+    (let ((server (wine-server (env-run e))))
+      (if (equal server "") (tally3-check st "the private Wine server stops, but no wineserver was found" nil)
+        (let* ((k (sh/exec-timeout 60 (env-vars e) (list server "-k") "")) (w (sh/exec-timeout 60 (env-vars e) (list server "-w") "")))
+          (check st "the private Wine server stops" (fx= (at w 0) 0) (vec (at w 0) "" (cat (at k 2) (at w 2)))))))))
+
+;; ---- Commands ----
+
+;; Variables that turn off every optional vector and fused instruction the runtime can use for floats.
+(def- plain-cpu () -> Vars
+  (list (cons "ALIEN_NO_AVX2" "1") (cons "ALIEN_NO_AVX512" "1") (cons "ALIEN_NO_SSE41" "1") (cons "ALIEN_NO_SSE42" "1") (cons "ALIEN_FORCE_NO_FMA3" "1")
+    (cons "ALIEN_FORCE_NO_F16C" "1")))
+
+;; The same variables unset, so that a value the caller exported cannot turn those instructions off in the other runs.
+(def- unset ((vars Vars)) -> Vars (if (null vars) nil (cons (cons (car (car vars)) nil) (unset (cdr vars)))))
+(def- full-cpu () -> Vars (unset (plain-cpu)))
+
+;; Compile a program for the output that `args` names.
+(def- build ((f Flavor) (opt str) (args (list str))) -> Run (!fs-ro !exec)
+  (sh/exec-timeout 300 (full-cpu)
+    (append (cons "./build/alien" (flavor-flags f))
+      (append (list "--lib-dir" "lib" "--lib-dir" (fixtures) opt "--file" (cat (fixtures) "/" (flavor-file f))) args)) ""))
+
+;; Run a program. The 0 is data that the compiler cannot know.
+(def- run-prog ((cmd (list str)) (vars Vars)) -> Run (!fs-ro !exec)
+  (sh/exec-timeout 240 vars (append cmd (list "--" "0")) ""))
+
+;; ---- Checks ----
+
+;; Print the first `left` lines in which two outputs differ. Each line names its operation and operands.
+(def- print-diff ((want (list str)) (got (list str)) (left i64)) -> any !io
+  (cond
+    ((or (fx= left 0) (and (null want) (null got))) nil)
+    ((or (null want) (null got)) (print (cat "    " (if (null want) "extra" "missing") " line: " (car (if (null want) got want)))))
+    ((equal (car want) (car got)) (print-diff (cdr want) (cdr got) left))
+    (t (print (cat "    want: " (car want) "\n    got:  " (car got))) (print-diff (cdr want) (cdr got) (fx- left 1)))))
+
+;; Record that two outputs are the same, not empty, and that the second run ended with status 0.
+(def- check-same ((st (list i64)) (name str) (want str) (r Run)) -> (list i64) !io
+  (let ((good (and (fx= (at r 0) 0) (not (equal want "")) (equal (at r 1) want))))
+    (if good nil (print-diff (s/split-char want "\n") (s/split-char (at r 1) "\n") 5))
+    (check st name good r)))
+
+;; Number of lines that start with `prefix`.
+(def- count-lines ((xs (list str)) (prefix str) (n i64)) -> i64
+  (if (null xs) n (count-lines (cdr xs) prefix (if (s/starts-with (car xs) prefix) (fx+ n 1) n))))
+
+;; The checks that a program says it made: "" unless it ended with status 0, no failed line and a PASS line.
+(def- passed ((r Run)) -> str
+  (let* ((out (at r 1)) (lines (s/split-char out "\n")) (i (string-find out "\nPASS win64_float_ieee754_math: " 0)))
+    (if (and (fx= (at r 0) 0) (fx>= i 0) (fx= (count-lines lines "FAIL" 0) 0) (s/ends-with out " checks, 0 failed\n"))
+      (nth 2 (s/split-ws (sub out (fx+ i 1) (len out)))) "")))
+
+;; Record that a Linux run passed its own checks. There must be over 3,000, so that a program cut short cannot pass.
+(def- check-passed ((st (list i64)) (name str) (r Run)) -> (list i64) !io
+  (let ((n (passed r)))
+    (check st (cat name " passes " (if (equal n "") "its" n) " checks") (and (not (equal n "")) (fx> (int n) 3000)) (if (fx= (at r 0) 0) (vec 0 "" (at r 1)) r))))
+
+;; The part of an output that the stock and the actor program share.
+(def- shared ((out str)) -> str (let ((i (string-find out "--- end of the shared part ---" 0))) (if (fx< i 0) "" (sub out 0 i))))
+
+;; ---- C runtime ----
+
+;; C functions whose results differ between C runtimes: math, and text to float and back. A final `f` or `l` names the
+;; variant for another width.
+(def- crt-names () -> (list str)
+  (list "sin" "cos" "tan" "asin" "acos" "atan" "atan2" "exp" "exp2" "expm1" "log" "log2" "log10" "log1p" "pow" "sqrt" "cbrt" "hypot" "_hypot" "floor"
+    "ceil" "round" "trunc" "rint" "nearbyint" "fmod" "remainder" "sinh" "cosh" "tanh" "erf" "erfc" "tgamma" "lgamma" "fma" "ldexp" "frexp" "modf" "strtod" "atof"
+    "printf" "sprintf" "snprintf" "_snprintf" "sscanf" "_gcvt" "_ecvt" "_fcvt" "_controlfp" "_controlfp_s" "_clearfp" "_fpreset"))
+(def- crt-name? ((name str)) -> bool
+  (let* ((x (if (s/starts-with name "__imp_") (sub name 6 (len name)) name)) (n (len x)) (last (if (fx> n 1) (byte x (fx- n 1)) 0)))
+    (or (not (null (member x (crt-names)))) (and (or (fx= last 102) (fx= last 108)) (not (null (member (sub x 0 (fx- n 1)) (crt-names))))))))
+
+;; Names of the external symbols that COFF object `o` leaves undefined, from record i of n in the table at p.
+(def- undefined-names ((o str) (p i64) (n i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc
+    (let* ((r (fx+ p (fx* i 18))) (name (if (fx= (rd-u32 o r) 0) (nul-cstr o (fx+ p (fx+ (fx* n 18) (rd-u32 o (fx+ r 4))))) (nul-cstr (sub o r (fx+ r 8)) 0))))
+      (undefined-names o p n (fx+ i (fx+ 1 (byte o (fx+ r 17))))
+        (if (and (fx= (rd-u16 o (fx+ r 12)) 0) (fx= (byte o (fx+ r 16)) 2)) (cons name acc) acc)))))
+(def- crt-in ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc (crt-in (cdr names) (if (crt-name? (car names)) (cons (car names) acc) acc))))
+
+;; Record that an object imports Win32 functions and no C function of `crt-names`.
+(def- check-object ((st (list i64)) (name str) (obj str)) -> (list i64) (!io !fs-ro)
+  (let* ((o (read-file obj)) (names (undefined-names o (rd-u32 o 8) (rd-u32 o 12) 0 nil)) (bad (crt-in names nil)))
+    (tally3-check st (cat name " imports " (str (len names)) " system functions and no C math or number formatting" (if (null bad) "" (cat ", but has " (str bad))))
+      (and (null bad) (fx> (len names) 10)))))
+
+;; Names in `xs` that text o contains.
+(def- found ((o str) (xs (list str)) (acc (list str))) -> (list str) (if (null xs) acc (found o (cdr xs) (if (s/contains o (car xs)) (cons (car xs) acc) acc))))
+
+;; Record that a program loads kernel32 and no C runtime.
+(def- check-dlls ((st (list i64)) (name str) (exe str)) -> (list i64) (!io !fs-ro)
+  (let* ((o (bytes-ascii-downcase (read-file exe))) (bad (found o (list "msvcr" "ucrtbase" "vcruntime" "api-ms-win-crt-") nil)))
+    (tally3-check st (cat name " loads no C runtime" (if (null bad) "" (cat ", but names " (str bad)))) (and (null bad) (s/contains o "kernel32.dll")))))
+
+;; ---- Suite ----
+
+;; Link a Win64 object, then compare both of its runs with the Linux runs `want` and `plain`.
+(def- check-live ((st (list i64)) (e Env) (name str) (obj str) (want Run) (plain Run)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((label (cat "Win64 " name)) (same (cat label " prints the same bytes as Linux")) (same2 (cat same " without AVX, FMA and SSE4"))
+         (skip (lambda ((why str)) -> (list i64) (tally3-skip-reason (tally3-skip-reason st same why) same2 why))))
+    (cond
+      ((null (env-link e)) (skip (env-why e)))
+      ((equal (env-run e) "") (skip "Wine not found"))
+      (t
+       (let* ((exe (s/replace-all obj ".obj" ".exe")) (l (link-exe e obj exe)) (linked (fx= (at l 0) 0)) (st1 (check st (cat label " links") linked l)))
+         (if (not linked) st1
+           (let* ((cmd (list (env-run e) exe)) (r (run-prog cmd (append (full-cpu) (env-vars e)))) (p (run-prog cmd (append (plain-cpu) (env-vars e)))))
+             (check-same (check-same (check-dlls st1 label exe) same (at want 1) r) same2 (at plain 1) p))))))))
+
+;; Every check of one runtime at one level. `first` is the shared Linux output of the program before, or "". Returns the
+;; counts and that output.
+(def- check-one ((st (list i64)) (e Env) (f Flavor) (opt str) (first str)) -> (pair (list i64) str) (!io !fs-ro !exec)
+  (let* ((name (cat (flavor-name f) " " opt)) (base (cat (env-dir e) "/" (flavor-name f) opt)) (obj (cat base ".obj"))
+         (b (build f opt (list "--bin" base))) (w (build f opt (list "--target" "x86-64-pc-windows-msvc" "--out-obj" obj)))
+         (built (fx= (at b 0) 0)) (none (vec 127 "" "did not compile"))
+         (st1 (check (check st (cat "Linux " name " compiles") built b) (cat "Win64 " name " compiles") (fx= (at w 0) 0) w))
+         (r (if built (run-prog (list base) (full-cpu)) none)) (p (if built (run-prog (list base) (plain-cpu)) none))
+         (st2 (check-passed (check-passed st1 (cat "Linux " name) r) (cat "Linux " name " without AVX, FMA and SSE4") p))
+         (st3 (if (equal first "") st2 (check-same st2 (cat "Linux " name " prints the same shared part as stock -O1") first (vec (at r 0) (shared (at r 1)) (at r 2)))))
+         (st4 (if (fx= (at w 0) 0) (check-live (check-object st3 (cat "Win64 " name) obj) e name obj r p) st3)))
+    (cons st4 (if (equal first "") (shared (at r 1)) first))))
+
+;; Both levels of each runtime.
+(def- check-all ((st (list i64)) (e Env) (fs (list Flavor)) (first str)) -> (list i64) (!io !fs-ro !exec)
+  (if (null fs) st
+    (let* ((a (check-one st e (car fs) "-O1" first)) (b (check-one (car a) e (car fs) "-O2" (cdr a)))) (check-all (car b) e (cdr fs) (cdr b)))))
+
+;; Environment of Windows programs. Wine without its add-ons would ask to install them.
+(def- wine-vars ((prefix str)) -> Vars
+  (list (cons "WINEPREFIX" prefix) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")))
+
+;; Run every check in `dir`. An error that stops the checks is a failure, with its own text. Only the private prefix is
+;; ever stopped, also after such an error, and a server that does not stop is one more failure.
+(def- check-in ((dir str) (link (pair (list str) str)) (run str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((given (env-or "WINEPREFIX" "")) (own (equal given "")) (e (make-env dir (car link) (cdr link) run (wine-vars (if own (cat dir "/wine") given))))
+         (st (match (r/from-try (xa-try (lambda () -> (list i64) (check-all (list 0 0 0) e (flavors) ""))))
+               ((r/Ok done) done)
+               ((r/Err why) (tally3-check (list 0 0 0) (cat "the checks stopped with an error: " why) nil)))))
+    (if own (stop-wine st e) st)))
+
+;; True when a skip fails the run:
+;; - with --no-skip or ALIEN_REQUIRE_WINE;
+;; - with ALIEN_NO_SKIP or CI=1, unless CI=true and the linker or Wine is missing. Hosted Linux CI sets CI=true, and
+;;   run-mt-ci.aln gives ALIEN_NO_SKIP=1 to every suite there, but its machines may have only one of the two or neither.
+(def- strict ((link (pair (list str) str)) (run str)) -> bool (!io !exec)
+  (let ((hosted (and (equal (env-or "CI" "") "true") (or (null (car link)) (equal run "")))))
+    (or (not (null (member "--no-skip" (sys-argv)))) (not (equal (env-or "ALIEN_REQUIRE_WINE" "0") "0")) (and (no-skip-mode-p) (not hosted)))))
+
+;; Print the counts and return the exit status.
+(def- finish ((st (list i64)) (refused bool)) -> i64 !io
+  (let* ((skipped (fx> (nth 2 st) 0)) (bad (or refused (fx> (nth 1 st) 0))))
+    (print (cat "=== win64_float_ieee754_math_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " "
+             (cond (bad "FAILED") (skipped "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
+    (if bad 1 0)))
+
+;; Record a failure for each result of `wrong-names`.
+(def- check-names ((st (list i64)) (names (list str))) -> (list i64) !io
+  (if (null names) st (check-names (tally3-check st (car names) nil) (cdr names))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))) (wrong (wrong-names)))
+    (cond
+      ((not (or (null args) (equal args (list "--no-skip")))) (print-err "usage: win64_float_ieee754_math_parity_test.aln [--no-skip]") 2)
+      ((not (null wrong)) (finish (check-names (list 0 0 0) wrong) nil))
+      (t
+       (let* ((link (linker)) (run (runner))
+              (st (sh/with-temp-dir "alien-win64-float" (lambda ((dir str)) -> (list i64) (check-in dir link run))))
+              (refused (and (fx> (nth 2 st) 0) (strict link run))))
+         (if refused (print "  [FAIL] skipped checks are not allowed here: see `strict` in this test") nil)
+         (finish st refused))))))

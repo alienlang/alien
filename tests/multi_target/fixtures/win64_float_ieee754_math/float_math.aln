@@ -1,0 +1,112 @@
+;;; Alien's math functions: known answers for each one, and digests of 4,000 random arguments for each one.
+;;; Alien programs link no C math library, so none of these results may depend on msvcrt or ucrt. expm1, log1p, asin, sinh,
+;;; cosh and cbrt exist in binary32 only, and fmod is the remainder of the JavaScript engine.
+(module float_math
+  (export run-math)
+
+  (import result :as r)
+  (import float_check :only (Tally bits step next-word mix digest-row))
+  (import float_refs :as refs)
+  (import float_scalar :only (run-refs))
+  (import ml.math_pure :as m)
+  (import raster_math :as raster)
+  (import num.autodiff_rules :as ad)
+  (import num.linalg_core :as la)
+  (import flac_lpc :as flac)
+  (import stats.dist :as stats)
+  (import browser.js_builtins :as js)
+  (import f32_math :as f)
+
+  ;; Value of a statistics function, or a NaN with payload 7 for an error, which no function returns by itself.
+  (def- unwrap ((x (r/Result f64 str))) -> f64
+    (match x ((r/Ok v) v) ((r/Err _) (bits->f64 9221120237041090567))))
+
+  ;; One-argument binary64 functions.
+  (def- unary64 ((op str) (x f64)) -> f64
+    (cond
+      ((equal op "exp") (m/exp x)) ((equal op "exp2") (m/exp2 x)) ((equal op "log") (m/log x)) ((equal op "log2") (m/log2 x))
+      ((equal op "sin") (m/sin x)) ((equal op "cos") (m/cos x)) ((equal op "tanh") (m/tanh x)) ((equal op "sigmoid") (m/sigmoid x))
+      ((equal op "erf") (m/erf x)) ((equal op "rsqrt") (m/rsqrt x)) ((equal op "sqrt") (f64sqrt x)) ((equal op "flac-log10") (flac/f64-log10 x))
+      ((equal op "raster-tan") (raster/f64-tan x)) ((equal op "raster-atan") (raster/f64-atan x)) ((equal op "raster-acos") (raster/f64-acos x))
+      ((equal op "ad-atan") (ad/atan-val x)) ((equal op "lgamma") (unwrap (stats/lgamma x))) ((equal op "erfc") (unwrap (stats/erfc x)))
+      ((equal op "normal-cdf") (unwrap (stats/normal-cdf x)))
+      (t (error (cat "unknown function " op)))))
+
+  ;; Two-argument binary64 functions.
+  (def- binary64 ((op str) (x f64) (y f64)) -> f64
+    (cond
+      ((equal op "pow") (m/pow x y)) ((equal op "fmod") (js/js-rem x y)) ((equal op "raster-hypot") (raster/f64-hypot x y))
+      ((equal op "linalg-hypot") (la/f64-hypot x y)) ((equal op "raster-atan2") (raster/f64-atan2 x y)) ((equal op "ad-atan2") (ad/atan2-val x y))
+      (t (error (cat "unknown function " op)))))
+
+  ;; Binary32 functions, on doubles that hold single values.
+  (def- unary32 ((op str) (x f64)) -> f64
+    (cond
+      ((equal op "expf") (f/expf x)) ((equal op "exp2f") (f/exp2f x)) ((equal op "expm1f") (f/expm1f x)) ((equal op "logf") (f/logf x))
+      ((equal op "log2f") (f/log2f x)) ((equal op "log1pf") (f/log1pf x)) ((equal op "sinf") (f/sinf x)) ((equal op "cosf") (f/cosf x))
+      ((equal op "tanf") (f/tanf x)) ((equal op "atanf") (f/atanf x)) ((equal op "asinf") (f/asinf x)) ((equal op "acosf") (f/acosf x))
+      ((equal op "sinhf") (f/sinhf x)) ((equal op "coshf") (f/coshf x)) ((equal op "tanhf") (f/tanhf x)) ((equal op "cbrtf") (f/cbrtf x))
+      ((equal op "erff") (f/erff x))
+      (t (error (cat "unknown function " op)))))
+  (def- binary32 ((op str) (x f64) (y f64)) -> f64
+    (cond
+      ((equal op "powf") (f/powf x y)) ((equal op "hypotf") (f/hypotf x y)) ((equal op "atan2f") (f/atan2f x y))
+      (t (error (cat "unknown function " op)))))
+
+  ;; Result words for the reference tables.
+  (def- call64 ((op str) (ws (list int))) -> int
+    (f64->bits (if (null (cdr ws)) (unary64 op (bits->f64 (car ws))) (binary64 op (bits->f64 (car ws)) (bits->f64 (nth 1 ws))))))
+  (def- low32 ((w int)) -> i64 (let ((v (mod w 4294967296))) (if (fixnump v) v 0)))
+  (def- call32 ((op str) (ws (list int))) -> int
+    (let ((x (f32-bits->f64 (low32 (car ws)))))
+      (f64->f32-bits (if (null (cdr ws)) (unary32 op x) (binary32 op x (f32-bits->f64 (low32 (nth 1 ws))))))))
+
+  ;; A double drawn from word w: any bit pattern for an even index, and one in [-32, 32) for an odd index.
+  (def- draw ((w int) (i i64)) -> f64
+    (if (fx= (fxand i 1) 0) (bits->f64 w)
+      (f64* (f64- (bits->f64 (u64-or 4607182418800017408 (u64-shr w 12))) 1.5) 64.0)))
+
+  ;; Digest of `left` results of a function chosen by name, on arguments drawn from state x.
+  (def- sweep1 ((op str) (single bool) (x int) (left i64) (h int)) -> int
+    (if (fx= left 0) h
+      (let ((v (draw (next-word x) left)))
+        (sweep1 op single (step x) (fx- left 1) (mix h (f64->bits (if single (unary32 op (f32-round v)) (unary64 op v))))))))
+  (def- sweep2 ((op str) (single bool) (x int) (left i64) (h int)) -> int
+    (if (fx= left 0) h
+      (let* ((v (draw (next-word x) left)) (x1 (step x)) (w (draw (next-word x1) left)))
+        (sweep2 op single (step x1) (fx- left 1) (mix h (f64->bits (if single (binary32 op (f32-round v) (f32-round w)) (binary64 op v w))))))))
+
+  ;; Ten digests for one function, so that a difference points at 400 arguments.
+  (def- blocks ((op str) (two bool) (single bool) (key int) (i i64)) -> any !io
+    (if (fx= i 10) nil
+      (let ((seed (u64-xor (+ 7919 (* 104729 i)) key)))
+        (digest-row (cat op " block " (str i)) (if two (sweep2 op single seed 400 0) (sweep1 op single seed 400 0)))
+        (blocks op two single key (fx+ i 1)))))
+
+  ;; Sweep every function of a table.
+  (def- sweeps ((rs (list refs/Ref)) (two (list str)) (single bool) (key int)) -> any !io
+    (if (null rs) nil
+      (let ((op (refs/ref-name (car rs))))
+        (blocks op (not (null (member op two))) single key 0)
+        (sweeps (cdr rs) two single key))))
+
+  ;; The batch forms of f32_math on vectors, whose loops the compiler vectorizes.
+  (def- fill ((v !f32-vec) (i i64) (x int)) -> !f32-vec
+    (if (fx= i (f32-vec-len v)) v (fill (f32-vec-set v i (draw (next-word x) (fxor (fxand i 1) (fxshl (fxshr i 1) 1)))) (fx+ i 1) (step x))))
+  (def- vec-digest ((v f32-vec) (i i64) (h int)) -> int
+    (if (fx= i (f32-vec-len v)) h (vec-digest v (fx+ i 1) (mix h (f64->bits (f32-vec-ref v i))))))
+  (def- batches ((key int)) -> any !io
+    (let ((v (fill (f32-vec-make 1027 0.0) 0 (u64-xor 32 key))))
+      (digest-row "vector expf" (vec-digest (f/f32-vec-exp! v (f32-vec-make 1027 0.0)) 0 0))
+      (digest-row "vector logf" (vec-digest (f/f32-vec-log! v (f32-vec-make 1027 0.0)) 0 0))
+      (digest-row "vector sinf" (vec-digest (f/f32-vec-sin! v (f32-vec-make 1027 0.0)) 0 0))
+      (digest-row "vector cosf" (vec-digest (f/f32-vec-cos! v (f32-vec-make 1027 0.0)) 0 0))
+      (digest-row "vector tanhf" (vec-digest (f/f32-vec-tanh! v (f32-vec-make 1027 0.0)) 0 0))))
+
+  ;; Every math check.
+  (def run-math ((st Tally) (key int)) -> Tally !io
+    (let* ((t1 (run-refs st (refs/math64) key 9223372036854775808 call64)) (t2 (run-refs t1 (refs/math32) key 2147483648 call32)))
+      (sweeps (refs/math64) (list "pow" "fmod" "raster-hypot" "linalg-hypot" "raster-atan2" "ad-atan2") nil key)
+      (sweeps (refs/math32) (list "powf" "hypotf" "atan2f") t key)
+      (batches key)
+      t2)))

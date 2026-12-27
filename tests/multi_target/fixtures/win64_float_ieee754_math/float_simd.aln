@@ -1,0 +1,139 @@
+;;; Packed f64 and f32 vectors: library kernels and loops that the compiler vectorizes, on lengths that reach every tail.
+;;; Sums of small dyadic numbers are exact in any order, so integer arithmetic gives their expected value. Sums that round
+;;; depend on the order, so their words are only compared between builds.
+(module float_simd
+  (export run-simd dot-digest)
+
+  (import float_check :only (Tally word bits show expect step next-word mix digest-row))
+
+  ;; ---- Loops ----
+
+  ;; Reductions and maps written as plain loops, which -O2 may turn into vector code.
+  (def- loop-sum ((v f64-vec) (i i64) (n i64) (a f64)) -> f64 (if (fx>= i n) a (loop-sum v (fx+ i 1) n (f64+ a (f64-vec-ref v i)))))
+  (def- loop-dot ((v f64-vec) (w f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (loop-dot v w (fx+ i 1) n (f64+ a (f64* (f64-vec-ref v i) (f64-vec-ref w i))))))
+  (def- loop-fma ((v f64-vec) (w f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (loop-fma v w (fx+ i 1) n (f64-fma (f64-vec-ref v i) (f64-vec-ref w i) a))))
+  (def- loop-max ((v f64-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (let ((x (f64-vec-ref v i))) (loop-max v (fx+ i 1) n (if (f64> x a) x a)))))
+  (def- loop-map ((v f64-vec) (w f64-vec) (o !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) o
+      (loop-map v w (f64-vec-set o i (f64- (f64/ (f64-vec-ref v i) (f64+ (f64* (f64-vec-ref w i) (f64-vec-ref w i)) 1.0)) (f64sqrt (f64* (f64-vec-ref w i) (f64-vec-ref w i)))))
+        (fx+ i 1) n)))
+  (def- loop-sum32 ((v f32-vec) (i i64) (n i64) (a f64)) -> f64 (if (fx>= i n) a (loop-sum32 v (fx+ i 1) n (f64+ a (f32-vec-ref v i)))))
+  (def- loop-dot32 ((v f32-vec) (w f32-vec) (i i64) (n i64) (a f64)) -> f64
+    (if (fx>= i n) a (loop-dot32 v w (fx+ i 1) n (f64+ a (f64* (f32-vec-ref v i) (f32-vec-ref w i))))))
+  (def- loop-map32 ((v f32-vec) (w f32-vec) (o !f32-vec) (i i64) (n i64)) -> !f32-vec
+    (if (fx>= i n) o (loop-map32 v w (f32-vec-set o i (f64+ (f64* (f32-vec-ref v i) 0.75) (f32-vec-ref w i))) (fx+ i 1) n)))
+
+  ;; ---- Exact sums ----
+
+  ;; Lane i of the exact inputs as an integer count of eighths, and the sums that integers give.
+  (def- eighths ((i i64) (salt i64)) -> i64 (fx- (mod (fx+ (fx* i 7919) salt) 2001) 1000))
+  (def- exact64 ((v !f64-vec) (i i64) (salt i64) (k f64)) -> !f64-vec
+    (if (fx= i (f64-vec-len v)) v (exact64 (f64-vec-set v i (f64* (f64 (eighths i salt)) k)) (fx+ i 1) salt k)))
+  (def- exact32 ((v !f32-vec) (i i64) (salt i64) (k f64)) -> !f32-vec
+    (if (fx= i (f32-vec-len v)) v (exact32 (f32-vec-set v i (f64* (f64 (eighths i salt)) k)) (fx+ i 1) salt k)))
+  (def- int-sum ((i i64) (n i64) (a i64)) -> i64 (if (fx= i n) a (int-sum (fx+ i 1) n (fx+ a (eighths i 5)))))
+  (def- int-dot ((i i64) (n i64) (a i64)) -> i64 (if (fx= i n) a (int-dot (fx+ i 1) n (fx+ a (fx* (eighths i 5) (eighths i 77))))))
+
+  ;; Check a sum against its integer, scaled by a power of two.
+  (def- exact ((st Tally) (label str) (n i64) (got f64) (want f64)) -> Tally !io
+    (expect st (cat label " length " (str n)) (bits got) (f64= got want) (bits want)))
+
+  ;; Every reduction on n exact lanes. `eighth` is 0.125. f32-vec-dot-at adds in binary32, so its long sums do round.
+  (def- exact-row ((st Tally) (n i64) (eighth f64)) -> Tally !io
+    (let* ((a (exact64 (f64-vec-make n 0.0) 0 5 eighth)) (b (exact64 (f64-vec-make n 0.0) 0 77 eighth))
+           (c (exact32 (f32-vec-make n 0.0) 0 5 eighth)) (d (exact32 (f32-vec-make n 0.0) 0 77 eighth))
+           (sum (f64* (f64 (int-sum 0 n 0)) eighth)) (dot (f64* (f64* (f64 (int-dot 0 n 0)) eighth) eighth))
+           (s1 (exact st "f64-vec-sum" n (f64-vec-sum a) sum)) (s2 (exact s1 "f64-vec-dot" n (f64-vec-dot a b) dot))
+           (s3 (exact s2 "f32-vec-sum" n (f32-vec-sum c) sum)) (s4 (exact s3 "f32-vec-dot" n (f32-vec-dot c d) dot))
+           (s5 (if (fx> n 255) s4 (exact s4 "f32-vec-dot-at" n (f32-vec-dot-at c 0 d 0 n) dot))) (s6 (exact s5 "f64 sum loop" n (loop-sum a 0 n 0.0) sum))
+           (s7 (exact s6 "f64 dot loop" n (loop-dot a b 0 n 0.0) dot)) (s8 (exact s7 "f64 fused dot loop" n (loop-fma a b 0 n 0.0) dot))
+           (s9 (exact s8 "f32 sum loop" n (loop-sum32 c 0 n 0.0) sum)))
+      (exact s9 "f32 dot loop" n (loop-dot32 c d 0 n 0.0) dot)))
+  (def- exact-rows ((st Tally) (ns (list i64)) (eighth f64)) -> Tally !io
+    (if (null ns) st (exact-rows (exact-row st (car ns) eighth) (cdr ns) eighth)))
+
+  ;; ---- Rounded results ----
+
+  ;; A lane in [-4, 4) with all fraction bits set at random.
+  (def- lane ((w int)) -> f64 (f64* (f64- (bits->f64 (u64-or 4607182418800017408 (u64-shr w 12))) 1.5) 8.0))
+  (def- random64 ((v !f64-vec) (i i64) (x int)) -> !f64-vec
+    (if (fx= i (f64-vec-len v)) v (random64 (f64-vec-set v i (lane (next-word x))) (fx+ i 1) (step x))))
+  (def- random32 ((v !f32-vec) (i i64) (x int)) -> !f32-vec
+    (if (fx= i (f32-vec-len v)) v (random32 (f32-vec-set v i (lane (next-word x))) (fx+ i 1) (step x))))
+  (def- mix64 ((v f64-vec) (i i64) (h int)) -> int (if (fx= i (f64-vec-len v)) h (mix64 v (fx+ i 1) (mix h (f64->bits (f64-vec-ref v i))))))
+  (def- mix32 ((v f32-vec) (i i64) (h int)) -> int (if (fx= i (f32-vec-len v)) h (mix32 v (fx+ i 1) (mix h (f64->bits (f32-vec-ref v i))))))
+
+  ;; Words of every reduction and digests of every map on n rounded lanes.
+  (def- rounded-row ((key int) (n i64)) -> any !io
+    (let* ((sd (u64-xor (+ 1000 n) key)) (a (random64 (f64-vec-make n 0.0) 0 sd)) (b (random64 (f64-vec-make n 0.0) 0 (+ sd 1)))
+           (c (random32 (f32-vec-make n 0.0) 0 sd)) (d (random32 (f32-vec-make n 0.0) 0 (+ sd 1))) (k (bits->f64 (u64-xor 4599676419421066581 key))))
+      (print (cat "rounded length " (str n) " = " (bits (f64-vec-sum a)) " " (bits (f64-vec-dot a b)) " " (bits (loop-sum a 0 n 0.0)) " " (bits (loop-dot a b 0 n 0.0))
+               " " (bits (loop-fma a b 0 n 0.0)) " " (bits (loop-max a 0 n -9.0)) " " (bits (f32-vec-sum c)) " " (bits (f32-vec-dot c d)) " " (bits (f32-vec-dot-at c 0 d 0 n))
+               " " (bits (loop-sum32 c 0 n 0.0)) " " (bits (loop-dot32 c d 0 n 0.0))))
+      (digest-row (cat "f64 maps length " (str n))
+        (mix64 (loop-map a b (f64-vec-make n 0.0) 0 n) 0
+          (mix64 (f64-vec-axpy k a b) 0 (mix64 (f64-vec-scale a k) 0 (mix64 (f64-vec-mul a b) 0 (mix64 (f64-vec-add a b) 0 0))))))
+      (digest-row (cat "f32 maps length " (str n))
+        (mix32 (loop-map32 c d (f32-vec-make n 0.0) 0 n) 0 (mix32 (f32-vec-scale c k) 0 (mix32 (f32-vec-add c d) 0 0))))))
+  (def- rounded-rows ((key int) (ns (list i64))) -> any !io (if (null ns) nil (progn (rounded-row key (car ns)) (rounded-rows key (cdr ns)))))
+
+  ;; Dot products of one query with 9 rows of a slab, as nearest-neighbour search does them.
+  (def- slab-rows ((key int) (dim i64)) -> any !io
+    (let* ((fl (random32 (f32-vec-make (fx* 9 dim) 0.0) 0 (u64-xor 11 key))) (q (random32 (f32-vec-make dim 0.0) 0 (u64-xor 12 key)))
+           (ids (i32-vec-from-list (list 8 0 3 3 5 1 7 2 6))))
+      (digest-row (cat "f32-vec-dot-rows width " (str dim)) (mix64 (f32-vec-dot-rows q fl dim dim 0 9 (f64-vec-make 9 0.0)) 0 0))
+      (digest-row (cat "f32-vec-dot-batch width " (str dim)) (mix64 (f32-vec-dot-batch q fl dim dim ids 0 9 (f64-vec-make 9 0.0)) 0 0))))
+
+  ;; ---- Special lanes ----
+
+  ;; Words of a vector, for a check.
+  (def- lanes64 ((v f64-vec) (i i64) (acc str)) -> str (if (fx= i (f64-vec-len v)) acc (lanes64 v (fx+ i 1) (cat acc (if (fx= i 0) "" " ") (bits (f64-vec-ref v i))))))
+  (def- lanes32 ((v f32-vec) (i i64) (acc str)) -> str
+    (if (fx= i (f32-vec-len v)) acc (lanes32 v (fx+ i 1) (cat acc (if (fx= i 0) "" " ") (show (f64->f32-bits (f32-vec-ref v i)))))))
+  ;; One word n times, separated by spaces.
+  (def- times ((w str) (n i64)) -> str (if (fx= n 1) w (cat w " " (times w (fx- n 1)))))
+  (def- same ((st Tally) (label str) (got str) (want str)) -> Tally !io (expect st label got (equal got want) want))
+
+  ;; Subnormal lanes must survive packed arithmetic, zeros must keep their sign, and infinities must stay apart from NaN.
+  ;; 11 lanes reach the wide loop, the narrow loop and the scalar tail.
+  (def- special-lanes ((st Tally) (key int)) -> Tally !io
+    (let* ((q (bits->f64 (word key "1"))) (half (bits->f64 (word key "3fe0000000000000"))) (nz (bits->f64 (word key "8000000000000000")))
+           (big (bits->f64 (word key "7fefffffffffffff"))) (inf (bits->f64 (word key "7ff0000000000000"))) (one (bits->f64 (word key "3ff0000000000000")))
+           (q32 (bits->f64 (word key "36a0000000000000"))) (big32 (bits->f64 (word key "47efffffe0000000")))
+           (v (f64-vec-make 11 (f64* q 3.0))) (z (f64-vec-make 11 nz)) (w (f32-vec-make 11 (f64* q32 3.0))) (z32 (f32-vec-make 11 nz))
+           (s1 (same st "f64-vec-sum of subnormals" (bits (f64-vec-sum v)) "21"))
+           (s2 (same s1 "f64-vec-dot of subnormals" (bits (f64-vec-dot v (f64-vec-make 11 one))) "21"))
+           (s3 (same s2 "f64-vec-scale of subnormals by half" (lanes64 (f64-vec-scale v half) 0 "") (times "2" 11)))
+           (s4 (same s3 "f64-vec-add of subnormals" (lanes64 (f64-vec-add v v) 0 "") (times "6" 11)))
+           (s5 (same s4 "f64-vec-mul of subnormals" (lanes64 (f64-vec-mul v (f64-vec-make 11 half)) 0 "") (times "2" 11)))
+           (s6 (same s5 "f64-vec-axpy of subnormals" (lanes64 (f64-vec-axpy one v v) 0 "") (times "6" 11)))
+           (s7 (same s6 "f64-vec-scale of -0.0" (lanes64 (f64-vec-scale z one) 0 "") (times "8000000000000000" 11)))
+           (s8 (same s7 "f64-vec-add of -0.0" (lanes64 (f64-vec-add z z) 0 "") (times "8000000000000000" 11)))
+           (s9 (same s8 "f64-vec-add overflow" (lanes64 (f64-vec-add (f64-vec-make 11 big) (f64-vec-make 11 big)) 0 "") (times "7ff0000000000000" 11)))
+           (s10 (same s9 "f64-vec-sum with an infinity" (bits (f64-vec-sum (f64-vec-set (f64-vec-make 11 one) 9 inf))) "7ff0000000000000"))
+           (s11 (let ((x (f64-vec-sum (f64-vec-set (f64-vec-set (f64-vec-make 11 one) 2 inf) 9 (f64- 0.0 inf))))) (expect s10 "f64-vec-sum of opposite infinities" (bits x) (not (f64= x x)) "nan")))
+           (s12 (same s11 "f32-vec-sum of subnormals" (bits (f32-vec-sum w)) (bits (f64* q32 33.0))))
+           (s13 (same s12 "f32-vec-scale of subnormals by half" (lanes32 (f32-vec-scale w half) 0 "") (times "2" 11)))
+           (s14 (same s13 "f32-vec-add of subnormals" (lanes32 (f32-vec-add w w) 0 "") (times "6" 11)))
+           (s15 (same s14 "f32-vec-dot of subnormals" (bits (f32-vec-dot w w)) (bits (f64* (f64* q32 q32) 99.0))))
+           (s16 (same s15 "f32-vec-add of -0.0" (lanes32 (f32-vec-add z32 z32) 0 "") (times "80000000" 11))))
+      (same s16 "f32-vec-add overflow" (lanes32 (f32-vec-add (f32-vec-make 11 big32) (f32-vec-make 11 big32)) 0 "") (times "7f800000" 11))))
+
+  ;; Bits of the sums and dot products of n rounded lanes in one word, for work that is repeated on other threads.
+  (def dot-digest ((seed int) (n i64)) -> int
+    (let ((a (random64 (f64-vec-make n 0.0) 0 seed)) (c (random32 (f32-vec-make n 0.0) 0 seed)))
+      (mix (mix (mix (mix 0 (f64->bits (f64-vec-sum a))) (f64->bits (f64-vec-dot a a))) (f64->bits (loop-dot a a 0 n 0.0))) (f64->bits (f32-vec-dot c c)))))
+
+  ;; n, n+1, ... m.
+  (def- upto ((n i64) (m i64)) -> (list i64) (if (fx> n m) nil (cons n (upto (fx+ n 1) m))))
+
+  ;; Every vector check. 20,000 doubles and 40,000 singles are past the 128 KiB from which reductions run in parallel chunks.
+  (def run-simd ((st Tally) (key int)) -> Tally !io
+    (let* ((lengths (append (upto 0 70) (list 127 128 129 255 1000 4099 20000 40000)))
+           (s1 (exact-rows st lengths (bits->f64 (word key "3fc0000000000000")))) (s2 (special-lanes s1 key)))
+      (rounded-rows key lengths)
+      (slab-rows key 7) (slab-rows key 16) (slab-rows key 37)
+      s2)))

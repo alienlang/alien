@@ -1,0 +1,46 @@
+;;; The part of the Win64 float parity program that every build runs, and the last line of all of them.
+(module float_program
+  (export run-shared finish chain)
+
+  (import float_check :as c)
+  (import float_scalar :as scalar)
+  (import float_math :as fmath)
+  (import float_simd :as simd)
+  (import ml.math_pure :as m)
+
+  ;; Digest of scalar work whose result changes with the rounding mode, with flushed subnormals or with a lost register:
+  ;; a chain of functions, a subnormal product and the printed text.
+  (def chain ((x f64) (tiny f64) (left i64) (h int)) -> int
+    (if (fx= left 0) h
+      (let* ((y (f64+ (m/sin x) (f64* (m/exp (m/cos x)) 0.3333333333333333))) (z (f64* tiny (f64+ 1.5 y))) (tx (f64->str y)))
+        (chain (f64+ y 1.1) tiny (fx- left 1) (c/mix (c/mix h (f64->bits z)) (bytes-crc32c tx 0 (len tx)))))))
+
+  ;; Work of one item of the parallel map.
+  (def- item ((seed int)) -> int
+    (chain (bits->f64 (u64-or 4611686018427387904 (u64-shr (c/next-word seed) 12))) (bits->f64 (u64-shr (c/next-word (c/step seed)) 12)) 100 (simd/dot-digest seed 999)))
+
+  ;; The same item 16 times over, and 16 different ones, on whatever threads the runtime has.
+  (def- repeat ((x int) (n i64)) -> (list int) (if (fx= n 0) nil (cons x (repeat x (fx- n 1)))))
+  (def- count-up ((x int) (n i64)) -> (list int) (if (fx= n 0) nil (cons x (count-up (+ x 1) (fx- n 1)))))
+  (def- differ ((xs (list int)) (h int) (n i64)) -> i64 (if (null xs) n (differ (cdr xs) h (if (= (car xs) h) n (fx+ n 1)))))
+  (def- fold ((xs (list int)) (h int)) -> int (if (null xs) h (fold (cdr xs) (c/mix h (car xs)))))
+  (def- run-pmap ((st c/Tally) (key int)) -> c/Tally (!io !actors)
+    (let ((bad (differ (pmap item (repeat (+ key 1) 16)) (item (+ key 1)) 0)))
+      (c/digest-row "parallel map of float work" (fold (pmap item (count-up (+ key 1) 16)) 0))
+      (c/expect st "parallel map items that differ from the main thread" (str bad) (fx= bad 0) "0")))
+
+  ;; The one program argument, which must be 0. It keeps the compiler from computing any result itself.
+  (def- key-arg () -> int !io
+    (let ((args (cli-args))) (if (equal args (list "0")) (int (car args)) (error "expected one argument, 0"))))
+
+  ;; Run every part that needs no actors. Returns the checks and the key.
+  (def run-shared () -> (pair c/Tally int) (!io !try !actors)
+    (let* ((key (key-arg)) (s1 (scalar/run-scalar (c/new-tally) key)) (s2 (fmath/run-math s1 key)) (s3 (simd/run-simd s2 key)) (s4 (run-pmap s3 key)))
+      (print "--- end of the shared part ---")
+      (cons s4 key)))
+
+  ;; Print the number of checks and return the exit status.
+  (def finish ((st c/Tally)) -> i64 !io
+    (let ((ok (fx= (c/tally-bad st) 0)))
+      (print (cat (if ok "PASS" "FAIL") " win64_float_ieee754_math: " (str (c/tally-n st)) " checks, " (str (c/tally-bad st)) " failed"))
+      (if ok 0 1))))
