@@ -1,0 +1,631 @@
+;;; Fresh-JVM JNI and host probes, reflection audit, and Java mutants for the Android host leaf.
+(module android_cases.jvm
+  (import sh :as sh)
+  (import str :as s)
+  (import android_leaf_s_helpers :as alh)
+  (import android_leaf_s_settle_helpers :as alsh)
+  (import android_leaf_s_track_helpers :as tr)
+  (import android_cases.common :only (chain-zero! def-text! gate! log-fail log-ok* log-skip))
+  (import android_cases.packaging :as packaging)
+  (export run-jvm-checks)
+
+  ;; Reflection audit run on a fresh JVM: it loads AlienJniBridge and every AlienJniBridge$*.class beside it
+  ;; (nested, local and anonymous alike) and demands exactly the four canonical nativeLeaf* natives, so a
+  ;; nested fifth can't reach the JVM as an UnsatisfiedLinkError. Reflection needs no javap.
+  (def-text! decl-audit-java
+    "import java.io.File;\nimport java.lang.reflect.Method;\nimport java.lang.reflect.Modifier;"
+    "import java.util.ArrayList;\nimport java.util.Arrays;\nimport java.util.Collections;\nimport java.util.List;"
+    "public final class LeafDeclAudit {"
+    "  public static void main(String[] a) throws Exception {"
+    "    File[] fs = new File(a[0], \"com/alien/touch\").listFiles((d, n) -> n.equals(\"AlienJniBridge.class\")"
+    "        || (n.startsWith(\"AlienJniBridge$\") && n.endsWith(\".class\")));"
+    "    if (fs == null || fs.length == 0) throw new AssertionError(\"no AlienJniBridge classes in \" + a[0]);"
+    "    List<String> found = new ArrayList<String>();"
+    "    for (File f : fs) {"
+    "      String name = \"com.alien.touch.\" + f.getName().replace(\".class\", \"\");"
+    "      Class<?> c = Class.forName(name, false, LeafDeclAudit.class.getClassLoader());"
+    "      for (Method m : c.getDeclaredMethods()) {"
+    "        if (Modifier.isNative(m.getModifiers()) && m.getName().startsWith(\"nativeLeaf\")) {"
+    "          found.add(name.equals(\"com.alien.touch.AlienJniBridge\") ? m.getName() : name + \"#\" + m.getName());"
+    "        }\n      }\n    }"
+    "    Collections.sort(found);"
+    "    List<String> want = Arrays.asList(\"nativeLeafAmev\", \"nativeLeafCall\", \"nativeLeafScalar\","
+    "        \"nativeLeafUri\");"
+    "    if (!found.equals(want)) throw new AssertionError(\"nativeLeaf declarations \" + found);"
+    "    System.out.println(\"LEAF_DECLS_OK \" + fs.length);\n  }\n}")
+
+  ;; The compiled mutant the audit must reject: the four canonical natives plus a nested fifth.
+  (def-text! decl-mutant-java
+    "package com.alien.touch;\npublic final class AlienJniBridge {"
+    "  private static native long nativeLeafScalar(int o);\n  private static native long nativeLeafCall(int o);"
+    "  private static native long nativeLeafUri(String s);\n  private static native int nativeLeafAmev(int m);"
+    "  static final class Inner { private static native long nativeLeafFifth(int x); }\n}")
+
+  ;; Run the reflection audit in `dir` against the classes in `target`.
+  (def- run-decl-audit ((java str) (dir str) (target str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (list java "-cp" (cat dir ":" target) "LeafDeclAudit" target) ""))
+
+  ;; Audit the AlienJniBridge classes in `cls` that javac just built, then prove the audit kills the nested-fifth
+  ;; mutant. There's no skip here: javac and java already ran, so any tool or declaration error is -1.
+  (def- check-compiled-bridge ((javac str) (java str) (wd str) (cls str)) -> i64 (!io !fs !exec)
+    (let* ((dir (sh/path-join wd "decl-audit")) (_ (sh/mkdir-p dir))
+           (src (sh/path-join dir "LeafDeclAudit.java")) (_ (write-file src (decl-audit-java)))
+           (mdir (sh/path-join dir "mut/com/alien/touch")) (_ (sh/mkdir-p mdir))
+           (msrc (sh/path-join mdir "AlienJniBridge.java")) (_ (write-file msrc (decl-mutant-java)))
+           (mcls (sh/path-join dir "mut-cls")) (_ (sh/mkdir-p mcls))
+           (c1 (sh/exec-cmd (list javac "-Xlint:all" "-Werror" "-d" dir src) ""))
+           (c2 (sh/exec-cmd (list javac "-Xlint:all" "-Werror" "-d" mcls msrc) ""))
+           (real (if (and (= (at c1 0) 0) (= (at c2 0) 0)) (run-decl-audit java dir cls) c1))
+           (mut (if (= (at real 0) 0) (run-decl-audit java dir mcls) real)))
+      (gate! (and (= (at real 0) 0) (s/contains (at real 1) "LEAF_DECLS_OK") (not (= (at mut 0) 0))
+                  (s/contains (cat (at mut 1) (at mut 2)) "AlienJniBridge$Inner#nativeLeafFifth"))
+             "(compiled AlienJniBridge + nested classes by reflection: 4 canonical nativeLeaf*, nested-fifth mutant killed)"
+             (cat "test_android_leaf_s compiled AlienJniBridge declarations:\n" (at c1 2) (at c2 2)
+                  (at real 1) (at real 2) (at mut 1) (at mut 2)))))
+
+  ;; Java source of the fresh-JVM probe, part 1: reflection helper, lazy-bind entry points, O(1) length caps.
+  (def-text! jvm-probe-1
+    "package com.alien.touch;\nimport static com.alien.touch.AmProtocol.isValidAsciiId;"
+    "import java.lang.reflect.Method;\nimport com.sun.management.ThreadMXBean;"
+    "public final class LeafJvmProbe {\n  private static Method m;"
+    "  private static void chk(boolean c, String msg) { if (!c) throw new AssertionError(msg); }"
+    "  private static long call(int op, Object a, int off, int len, Object b, Object c, long s1) throws Exception {"
+    "    return (Long) m.invoke(null, op, a, off, len, b, c, 0L, s1, 0L, 0L, 0L, 0L);\n  }"
+    "  /* ThreadMXBean needs the JVM's actual ID; resolve the legacy name on JDKs without threadId(). */"
+    "  private static long currentThreadId() {"
+    "    try {"
+    "      try { return (Long) Thread.class.getMethod(\"threadId\").invoke(Thread.currentThread()); }"
+    "      catch (NoSuchMethodException e) {"
+    "        return (Long) Thread.class.getMethod(\"getId\").invoke(Thread.currentThread());"
+    "      }"
+    "    } catch (ReflectiveOperationException e) { throw new AssertionError(e); }"
+    "  }"
+    "  /* Cached per thread, and first filled before the meter is read, so it allocates in no probe. */"
+    "  private static final ThreadLocal<Long> TID = ThreadLocal.withInitial(LeafJvmProbe::currentThreadId);"
+    "  private static long alloc(ThreadMXBean t) { return t.getThreadAllocatedBytes(TID.get()); }"
+    "  /* Entry point k of the four leaf-backed helpers that must bind libalien_touch_jni lazily on first call. */"
+    "  private static boolean first(int k) {"
+    "    if (k == 0) return AmProtocol.satAddLong(Long.MAX_VALUE, 1L) == Long.MAX_VALUE;"
+    (:join "    if (k == 1) return AlienImageUriValidator.isValidAssetId(\"abc_1\") "
+           "&& !AlienImageUriValidator.isValidAssetId(\"A\");")
+    "    if (k == 2) return AlienGestureClassifier.dominantDirection(-1000L, 10L) == 1;"
+    "    return AlienNativeRegistries.isValidHttpsUrl(\"https://a.example/p\");\n  }"
+    "  /* True iff r rejects patch p with < 64 KiB allocated on this thread (no length-sized tape). */"
+    "  private static boolean rejectsSmall(AlienViewReconciler r, byte[] p, ThreadMXBean t) {"
+    "    long a0 = alloc(t);\n    try {\n      r.validatePatch(p, p.length, 16);\n      return false;"
+    "    } catch (AlienViewReconciler.PatchValidationException expected) {\n      return alloc(t) - a0 < 65536L;"
+    "    }\n  }\n  /* Oversized strings reject in O(1) (no UTF-8 encoding), measured after one warm-up pass. */"
+    "  private static void checkCaps(ThreadMXBean t) {\n    char[] big = new char[1 << 20];"
+    "    java.util.Arrays.fill(big, 'a');\n    String huge = new String(big), hugeUrl = \"https://\" + huge;"
+    "    for (int w = 0; w < 2; w++) {\n      long a0 = alloc(t);"
+    "      chk(!AlienImageUriValidator.isValidAssetId(huge) && !AlienImageUriValidator.isValidDeepLinkRoute(huge)"
+    "          && !AlienNativeRegistries.isValidHttpsUrl(hugeUrl), \"oversized strings rejected\");"
+    "      chk(w == 0 || alloc(t) - a0 < 4096L, \"O(1) caps allocate nothing: \" + (alloc(t) - a0));\n    }\n  }")
+
+  ;; JVM mode-8 parity across chunk and legacy cap boundaries, including UTF-16 narrowing and caller limits.
+  (def-text! jvm-ascii-ids
+    "  private static void checkAsciiIds(ThreadMXBean t) {"
+    "    chk(!isValidAsciiId(null, 64) && !isValidAsciiId(\"\", 64)"
+    "        && !isValidAsciiId(\"a\", 0) && !isValidAsciiId(\"a\", -1), \"ASCII id guards\");"
+    "    String ascii = new String(new char[5000]).replace('\\0', 'a');"
+    "    for (int len : new int[]{255, 256, 257, 2048, 2049, 5000}) {"
+    "      String id = ascii.substring(0, len - 4) + \"0._-\";"
+    "      chk(isValidAsciiId(id, len), \"ASCII id exact maxLen at \" + len);"
+    "      chk(isValidAsciiId(id, Integer.MAX_VALUE), \"ASCII id large maxLen at \" + len);"
+    "      chk(!isValidAsciiId(id, len - 1), \"ASCII id above maxLen at \" + len);"
+    "      chk(!isValidAsciiId(id.substring(0, len - 1) + \"!\", len), \"ASCII id invalid final unit at \" + len);"
+    "    }"
+    "    for (int unit = 128; unit <= 255; unit++) {"
+    "      chk(!isValidAsciiId(ascii.substring(0, 256) + (char) unit, 257), \"ASCII id rejects byte \" + unit);"
+    "    }"
+    "    // U+0161 narrows to valid 'a' if JNI truncates the UTF-16 unit."
+    "    for (String invalid : new String[]{\"\\u0161\", \"\\uD800\", \"\\uDC00\", \"\\uD83D\\uDE00\"}) {"
+    "      for (int border : new int[]{256, 2048}) {"
+    "        String id = ascii.substring(0, border - 1) + invalid + \"a\";"
+    "        chk(!isValidAsciiId(id, id.length()), \"ASCII id rejects UTF-16 unit \""
+    "            + (int) invalid.charAt(0) + \" at \" + (border - 1));"
+    "      }"
+    "    }"
+    "    for (int w = 0; w < 2; w++) {"
+    "      long before = alloc(t);"
+    "      for (int i = 0; i < 100; i++) chk(isValidAsciiId(ascii, 5000), \"long ASCII id\");"
+    "      chk(w == 0 || alloc(t) - before < 4096L, \"long ASCII identifiers avoid substring allocations\");"
+    "    }"
+    "  }")
+
+  ;; Java source of the fresh-JVM probe, part 3: JNI op 8 header gate and O(1) / pre-allocation body and path caps.
+  (def-text! jvm-probe-3
+    "  private static long hdr(byte[] p, int off, int len, long[] tape) throws Exception {"
+    "    return (Long) m.invoke(null, AlienJniBridge.LEAF_AMBP_HDR, p, off, len, tape, null, 16L, 0L, 0L, 0L, 0L,"
+    "        0L);\n  }"
+    "  private static boolean img(String s) { return AlienImageUriValidator.isValidHttpsImagePath(s); }"
+    "  private static boolean clip(String body, AlienNativeRegistries.ServiceArgs out) {"
+    "    return AlienNativeRegistries.validateServiceJson(\"native.clipboard\", body, out) == AmProtocol.AM_OK;\n  }"
+    "  /* op 8 copies only the 20-byte header yet checks the exact packet length (op_count <= (len - 20) / 2). */"
+    "  private static void checkAmbpHdr(byte[] one) throws Exception {\n    long[] t4 = new long[4], t3 = {7, 7, 7};"
+    "    chk(hdr(one, 0, one.length, t4) == 1L && t4[0] == 1 && t4[1] == 1 && t4[2] == 1 && t4[3] == 1, \"4 MiB\");"
+    "    chk(hdr(one, 0, 19, t4) == -2L && hdr(one, 0, 21, t4) == -6L && hdr(one, 0, 22, t4) == 1L, \"exact len\");"
+    "    chk(hdr(one, 0, 22, t3) == -9L && t3[0] == 7 && hdr(one, 0, 22, null) == -9L, \"short tape untouched\");"
+    "    byte[] at5 = new byte[64], big = java.util.Arrays.copyOf(one, one.length + 1);"
+    "    System.arraycopy(one, 0, at5, 5, 22);"
+    "    chk(hdr(at5, 5, 22, t4) == 1L && hdr(at5, 5, 60, t4) == -1L, \"header region at aoff\");"
+    "    chk(hdr(big, 0, big.length, t4) == -2L, \"> 4 MiB header\");\n    big[0] = 0;"
+    "    chk(hdr(big, 0, one.length, t4) == -3L, \"bad-magic 4 MiB header\");\n  }"
+    "  /* 1 MiB whitespace-padded clipboard JSON and 1 MiB bad-shape image paths reject in O(1); an 8,193-byte"
+    "   * multi-byte body rejects inside the fixed 8 KiB encode buffer, before any copy or output allocation. */"
+    "  private static void checkBodyCaps(ThreadMXBean t) {\n    char[] ws = new char[1 << 20];"
+    "    java.util.Arrays.fill(ws, ' ');"
+    "    String pad = new String(ws), x = \"{\\\"text\\\":\\\"x\\\"}\", padded = x + pad, path = \"a\" + pad;"
+    "    String tail = \"/a\" + pad.replace(' ', 'b') + \"/\", fit = x + pad.substring(0, 8180);"
+    "    StringBuilder mb = new StringBuilder(\"{\\\"text\\\":\\\"\");"
+    "    for (int i = 0; i < 4091; i++) mb.append('\\u00e9');"
+    "    String multi = mb.append(\"\\\"}\").toString(), ok = multi.substring(0, 3009) + \"\\\"}\";"
+    "    AlienNativeRegistries.ServiceArgs out = new AlienNativeRegistries.ServiceArgs();"
+    "    chk(clip(fit, out) && !clip(fit + \" \", out) && clip(ok, out) && out.text.length() == 3000"
+    "        && out.text.charAt(2999) == '\\u00e9', \"8,192-byte body boundary\");"
+    "    chk(img(\"/a/b.png\") && img(\"/\") && !img(\"/a\\u00e9\") && !img(\"/a/\"), \"image path grammar\");"
+    "    for (int w = 0; w < 2; w++) {\n      long a0 = alloc(t);"
+    "      chk(!clip(padded, out) && !img(path) && !img(tail) && !img(\"\"), \"1 MiB body / bad-shape path\");"
+    "      chk(w == 0 || alloc(t) - a0 < 4096L, \"O(1) body / path rejects allocate nothing: \" + (alloc(t) - a0));"
+    "      a0 = alloc(t);\n      chk(!clip(multi, out), \"8,193-byte multi-byte body rejected\");"
+    "      chk(w == 0 || alloc(t) - a0 < AmProtocol.AM_NATIVE_EFF_BODY_MAX + 4096L, \"no output allocation: \""
+    "          + (alloc(t) - a0));\n    }\n  }")
+
+  ;; Java source of the fresh-JVM probe, part 4: streamed mode-3 paths, pre-allocation gesture rejects, AMEV bounds.
+  (def-text! jvm-probe-4
+    "  /* Mode-3 paths stream through 256-unit GetStringRegion chunks: a 1 MiB path with a bad 2nd char rejects in"
+    "   * chunk 0 and a 1 MiB valid path passes, both with 0 heap bytes, and dot segments split across a chunk"
+    "   * boundary still reject. A 1M-entry trace with a broken head rejects before the O(n) sample packing. */"
+    "  private static void checkStreams(ThreadMXBean t) {\n    char[] big = new char[1 << 20];"
+    "    java.util.Arrays.fill(big, 'a');\n    big[0] = '/'; big[1] = '~';\n    String bad = new String(big);"
+    "    big[1] = 'a';\n    for (int i = 4096; i < big.length; i += 4096) big[i] = '/';"
+    "    String good = new String(big), a253 = good.substring(0, 254);"
+    "    chk(img(good.substring(0, 5000)) && !img(a253 + \"/../b\") && img(a253 + \"/.a/b\") && !img(a253 + \"/./b\")"
+    "        && !img(\"/a\\uD83D\\uDC7D\") && !img(good.substring(0, 300) + \"~b\"), \"streamed mode-3 grammar\");"
+    "    String[] hp = AlienImageUriValidator.parseHttpsImage(\"https://cdn.example/a.png\");"
+    "    chk(hp != null && hp[0].equals(\"cdn.example\") && hp[1].equals(\"/a.png\")"
+    "        && \"abc\".equals(AlienImageUriValidator.parseBundleUri(\"bundle://abc\"))"
+    "        && AlienImageUriValidator.parseHttpsImage(\"https://c\\u00e9.example/a\") == null, \"index parity\");"
+    "    AlienGestureClassifier.Sample[] nul = new AlienGestureClassifier.Sample[1 << 20];"
+    "    AlienGestureClassifier.Sample[] gap = new AlienGestureClassifier.Sample[1 << 20];"
+    "    AlienGestureClassifier.Sample[] ok = new AlienGestureClassifier.Sample[1 << 20];"
+    "    gap[0] = new AlienGestureClassifier.Sample(1, 0L, 0L, 0L, false, false);"
+    "    java.util.Arrays.fill(ok, gap[0]);"
+    "    AlienGestureClassifier.Binding live = new AlienGestureClassifier.Binding(1L, 1L, 1L, 1L, true, true);"
+    "    AlienGestureClassifier.Result NONE = AlienGestureClassifier.Result.NONE;\n    for (int w = 0; w < 2; w++) {"
+    "      long a0 = alloc(t);\n      chk(!img(bad) && img(good), \"1 MiB mode-3 paths\");"
+    "      chk(w == 0 || alloc(t) - a0 < 8192L, \"streamed mode-3 heap: \" + (alloc(t) - a0));\n      a0 = alloc(t);"
+    "      chk(AlienGestureClassifier.classify(nul, live, null, null, null, 0L, false) == NONE"
+    "          && AlienGestureClassifier.classify(gap, live, null, null, null, 0L, false) == NONE"
+    "          && AlienGestureClassifier.classify(ok, null, null, null, null, 0L, false) == NONE, \"fast trace\");"
+    "      chk(w == 0 || alloc(t) - a0 < 4096L, \"fast trace heap: \" + (alloc(t) - a0));\n    }\n  }"
+    "  private static int enc(byte[] d, byte[] s) {"
+    "    return AmProtocol.encodeSingleEventInto(d, 1L, 2L, 0, 4, 5L, 6L, 7L, 8L, 0, 0, 0, 0, 9L, s);\n  }"
+    "  /* AMEV checks the payload cap before the destination size and leaves a short destination untouched. */"
+    "  private static void checkAmev() {"
+    "    byte[] s3 = new byte[3000], s64 = new byte[65535], d = new byte[20 + 44 + 65535], sm = new byte[100];"
+    "    s3[0] = 1; s3[2999] = 2; s64[65534] = 3;\n    java.util.Arrays.fill(sm, (byte) 7);"
+    "    chk(enc(d, s3) == 3064 && d[0] == 'A' && d[3] == 'V' && d[64] == 1 && d[3063] == 2, \"3,000-byte payload\");"
+    "    chk(enc(d, s64) == 65599 && d[65598] == 3 && enc(d, null) == 64, \"65,535-byte payload\");"
+    "    chk(enc(sm, s3) == -3064 && sm[0] == 7 && sm[99] == 7, \"short destination untouched\");"
+    "    chk(enc(sm, sm) == -164 && sm[0] == 7 && sm[99] == 7, \"dst == payload keeps -need, untouched\");"
+    "    chk(AmProtocol.encodeEmptyAmevInto(new byte[20], 1L, 2L, 0) == 20, \"header only\");\n    try {"
+    "      enc(sm, new byte[65536]);\n      chk(false, \"65,536-byte payload accepted\");"
+    "    } catch (IllegalArgumentException expected) {\n      chk(sm[0] == 7, \"cap rejects before any transfer\");"
+    "    }\n  }")
+
+  ;; Java source of the fresh-JVM probe, part 5: UTF-8 byte bounds (am_and_s_u16 over 256-unit chunks) against
+  ;; String.getBytes(UTF_8) for random Strings / StringBuilders with lone surrogates, plus 0 heap bytes on 1 MiB.
+  (def-text! jvm-probe-5
+    "  private static int u8(String s) { return s.getBytes(java.nio.charset.StandardCharsets.UTF_8).length; }"
+    "  private static void checkUtf16(ThreadMXBean t) {\n    java.util.Random rnd = new java.util.Random(11);"
+    "    char[] pool = {'a', '\\u00e9', '\\u20ac', '\\uD83D', '\\uDC7D', '\\uD800', '\\uDFFF'};"
+    "    for (int it = 0; it < 3000; it++) {\n      StringBuilder sb = new StringBuilder();"
+    "      for (int i = 0, n = rnd.nextInt(700); i < n; i++) sb.append(pool[rnd.nextInt(pool.length)]);"
+    "      String s = sb.toString();"
+    "      int n = s.length(), b = u8(s), lim = Math.max(0, b - 2 + rnd.nextInt(5)), d0 = rnd.nextInt(n + 1);"
+    "      int d1 = d0 + rnd.nextInt(n - d0 + 1), s0 = rnd.nextInt(n + 1), s1 = s0 + rnd.nextInt(n - s0 + 1);"
+    "      int e = u8(s.substring(0, d0) + s.substring(s0, s1) + s.substring(d1));"
+    "      chk(AmProtocol.utf8Exceeds(s, 0, n, lim) == (b > lim)"
+    "          && AmProtocol.utf8Exceeds(sb, 0, n, lim) == (b > lim), \"utf8Exceeds parity\");"
+    "      chk(AmProtocol.utf8EditExceeds(sb, d0, d1, s, s0, s1, lim) == (e > lim)"
+    "          && AmProtocol.utf8EditExceeds(s, d0, d1, sb, s0, s1, e) == false, \"utf8EditExceeds parity\");\n    }"
+    "    char[] big = new char[1 << 20];\n    java.util.Arrays.fill(big, '\\u00e9');"
+    "    String huge = new String(big);\n    for (int w = 0; w < 2; w++) {\n      long a0 = alloc(t);"
+    "      chk(!AmProtocol.utf8Exceeds(huge, 0, huge.length(), 1 << 21)"
+    "          && AmProtocol.utf8Exceeds(huge, 0, huge.length(), (1 << 21) - 1), \"1 MiB utf8Exceeds\");"
+    "      chk(w == 0 || alloc(t) - a0 < 4096L, \"utf8Exceeds heap: \" + (alloc(t) - a0));\n    }\n  }")
+
+  ;; Java source of the fresh-JVM probe, part 6a: LongTable layout oracle and pre-port RefSet.
+  (def-text! jvm-probe-6a
+    "  private static final long E = Long.MIN_VALUE, D = Long.MIN_VALUE + 1L;"
+    "  private static int home(long k, int m) {\n    long x = k * 0x9E3779B97F4A7C15L;"
+    "    return (int) (x ^ (x >>> 32)) & m;\n  }"
+    "  /* The pre-port Java rehash loop (old slot order, linear probing) as the layout oracle. */"
+    "  private static long[] refRehash(long[] ks, int cap) {\n    long[] nk = new long[cap];"
+    "    java.util.Arrays.fill(nk, E);\n    for (long k : ks) {\n      if (k == E || k == D) continue;"
+    "      int s = home(k, cap - 1);\n      while (nk[s] != E) s = (s + 1) & (cap - 1);\n      nk[s] = k;\n    }"
+    "    return nk;\n  }"
+    "  /* The pre-port pure-Java LongSet (sizing, probe, insert, tombstone remove, clear, rehash). */"
+    "  private static final class RefSet {\n    long[] ks;\n    int used, size;\n    RefSet(int expected) {"
+    "      int cap = 8, need = Math.max(8, (expected * 5) / 3 + 2);\n      while (cap < need) cap <<= 1;"
+    "      ks = new long[cap];\n      java.util.Arrays.fill(ks, E);\n    }\n    boolean add(long k) {"
+    "      if ((used + 1) * 5 >= ks.length * 3) {"
+    "        ks = refRehash(ks, (size * 2 >= ks.length) ? ks.length << 1 : ks.length);\n        used = size;\n      }"
+    "      int m = ks.length - 1, fd = -1;\n      for (int i = home(k, m);; i = (i + 1) & m) {"
+    "        if (ks[i] == k) return false;"
+    "        if (ks[i] == E) { if (fd < 0) used++; ks[(fd >= 0) ? fd : i] = k; size++; return true; }"
+    "        if (ks[i] == D && fd < 0) fd = i;\n      }\n    }\n    boolean remove(long k) {"
+    "      int m = ks.length - 1;\n      for (int i = home(k, m);; i = (i + 1) & m) {"
+    "        if (ks[i] == k) { ks[i] = D; size--; return true; }\n        if (ks[i] == E) return false;\n      }"
+    "    }\n    void clear() { if (used > 0) { java.util.Arrays.fill(ks, E); size = 0; used = 0; } }\n  }")
+
+  ;; Java source of the fresh-JVM probe, part 6b: LongTable rehash leaf (op 16) parity, rejects and no-DSO growth.
+  (def-text! jvm-probe-6b
+    "  private static void checkTables() throws Exception {\n    java.util.Random rnd = new java.util.Random(23);"
+    "    for (int it = 0; it < 2000; it++) {\n      int n = 8 << rnd.nextInt(6), cap = 8 << rnd.nextInt(7), live = 0;"
+    "      long[] old = new long[n], nk = new long[cap], map = new long[n];\n      boolean[] seen = new boolean[cap];"
+    "      for (int i = 0; i < n; i++) {\n        int z = rnd.nextInt(8);"
+    "        old[i] = (z < 3) ? E : (z == 3) ? D : (z == 4) ? rnd.nextLong() : rnd.nextInt(64) - 32;"
+    "        if (old[i] != E && old[i] != D) live++;\n      }"
+    "      long r = call(AlienJniBridge.LEAF_TBL, old, 0, n, nk, map, 0);\n      if (live >= cap) {"
+    "        chk(r == -1L && java.util.Arrays.equals(nk, new long[cap]), \"full table rejected untouched\");"
+    "        continue;\n      }"
+    "      chk(r == live && java.util.Arrays.equals(nk, refRehash(old, cap)), \"rehash layout parity\");"
+    "      for (int i = 0; i < n; i++) {\n        boolean dead = old[i] == E || old[i] == D;"
+    "        chk(dead ? map[i] == -1L : (!seen[(int) map[i]] && nk[(int) map[i]] == old[i]), \"slot map\");"
+    "        if (!dead) seen[(int) map[i]] = true;\n      }\n    }\n    long[] k16 = new long[16];"
+    "    java.util.Arrays.fill(k16, E);\n    k16[3] = 7L;"
+    (:j-rej "    " "TBL" "rehash rejects" ",\n        "
+      ((k16 0 16 "new long[12]" "new long[16]" 0)
+       (k16 0 16 "new long[4]" "new long[16]" 0)
+       (k16 0 16 "new long[16]" "new long[15]" 0)
+       (k16 0 16 "new long[16]" null 0)
+       (k16 0 16 "new byte[128]" "new long[16]" 0)
+       ("new byte[128]" 0 128 "new long[16]" "new long[16]" 0)))
+    "    long[] a16 = k16.clone(), b16 = new long[16], c16 = new long[16];\n    java.util.Arrays.fill(b16, 5L);"
+    "    java.util.Arrays.fill(c16, 6L);"
+    (:j-rej "    " "TBL" "aliased arrays rejected before any pin, keys / map untouched" ",\n        "
+      ((k16 0 16 k16 c16 0)
+       (k16 0 16 b16 k16 0)
+       (k16 0 16 b16 b16 0)
+       (:raw "java.util.Arrays.equals(k16, a16)")
+       (:raw "java.util.Arrays.equals(b16, new long[] {5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5})")
+       (:raw "java.util.Arrays.equals(c16, new long[] {6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6, 6})")))
+    (:join "    chk(call(AlienJniBridge.LEAF_TBL, k16, 0, 16, b16, "
+           "c16, 0) == 1L && b16[(int) c16[3]] == 7L, \"distinct ok\");")
+    "    for (int round = 0; round < 30; round++) {\n      int exp = rnd.nextInt(12), span = 8 << rnd.nextInt(8);"
+    "      RefSet ref = new RefSet(exp);\n      AmProtocol.LongSet s = new AmProtocol.LongSet(exp);"
+    "      AmProtocol.LongLongMap ll = new AmProtocol.LongLongMap(exp);"
+    "      AmProtocol.LongObjMap<Long> lo = new AmProtocol.LongObjMap<Long>(exp);"
+    "      java.util.HashMap<Long, Long> vals = new java.util.HashMap<Long, Long>();"
+    "      for (int op = 0; op < 3000; op++) {"
+    "        long k = (rnd.nextInt(8) == 0) ? (rnd.nextLong() | 2L) : rnd.nextInt(span) - span / 2;"
+    "        long v = rnd.nextLong();\n        int z = rnd.nextInt(10);\n        if (z < 6) {"
+    "          boolean fresh = ref.add(k);\n          Long prev = vals.put(k, v);"
+    "          chk(s.add(k) == fresh && java.util.Objects.equals(lo.put(k, v), prev), \"insert parity\");"
+    "          ll.put(k, v);\n        } else if (z < 9) {\n          boolean had = ref.remove(k);"
+    "          Long prev = vals.remove(k);"
+    "          chk(s.remove(k) == had && ll.remove(k) == had && java.util.Objects.equals(lo.remove(k), prev),"
+    "              \"remove parity\");\n        } else if (rnd.nextInt(40) == 0) {"
+    "          ref.clear(); vals.clear(); s.clear(); ll.clear(); lo.clear();\n        }"
+    "        chk(java.util.Arrays.equals(s.keys, ref.ks) && java.util.Arrays.equals(ll.keys, ref.ks)"
+    "            && java.util.Arrays.equals(lo.keys, ref.ks) && s.size() == ref.size && lo.size() == vals.size()"
+    "            && s.used == ref.used, \"pre-port slot layout\");\n      }"
+    "      for (int i = 0; i < lo.capacity(); i++) {"
+    "        chk(!lo.isSlotOccupied(i) || (vals.get(lo.keyAt(i)).equals(lo.valueAt(i))"
+    "            && ll.valueAt(i) == vals.get(lo.keyAt(i))), \"values follow their keys\");\n      }\n    }\n  }"
+    (:join "  /* Fresh JVM, empty java.library.path, no leaf call: "
+           "LongSet(0) / LongLongMap(0) / LongObjMap(0) grow and purge")
+    "   * tombstones through the Java twin with the pre-port layout and never bind a DSO. */"
+    "  private static void checkNoDso() {\n    RefSet ref = new RefSet(0);"
+    "    AmProtocol.LongSet s = new AmProtocol.LongSet(0);"
+    "    AmProtocol.LongLongMap ll = new AmProtocol.LongLongMap(0);"
+    "    AmProtocol.LongObjMap<Long> lo = new AmProtocol.LongObjMap<Long>(0);\n    for (long i = 0; i < 4000; i++) {"
+    "      long k = (i % 5 == 0) ? (i << 40) : i * 31, g = (i * 7) % (i + 1) * 31;"
+    "      chk(s.add(k) == ref.add(k), \"no-DSO add\");\n      ll.put(k, ~k);\n      lo.put(k, k);"
+    "      boolean had = i % 3 == 0 && ref.remove(g);"
+    (:join "      chk(i % 3 != 0 || (s.remove(g) == had && ll.remove(g) "
+           "== had && (lo.remove(g) != null) == had), \"remove\");")
+    "      chk(java.util.Arrays.equals(s.keys, ref.ks) && java.util.Arrays.equals(ll.keys, ref.ks)"
+    "          && java.util.Arrays.equals(lo.keys, ref.ks) && s.size() == ref.size, \"no-DSO pre-port layout\");"
+    "    }\n    for (int i = 0; i < lo.capacity(); i++) {"
+    (:join "      chk(!lo.isSlotOccupied(i) || (lo.valueAt(i) == "
+           "lo.keyAt(i) && ll.valueAt(i) == ~lo.keyAt(i)), \"no-DSO vals\");")
+    "    }"
+    "    chk(s.capacity() >= 4096 && s.size() > 2000 && !AlienJniBridge.isLoaded(), \"grew with no DSO bound\");\n  }")
+
+  ;; Java source of the fresh-JVM probe, part 7a: pre-port AlienTouchHost.send* admission oracle and generator.
+  (def-text! jvm-probe-7a
+    "  /* The pre-port AlienTouchHost.send* admission checks and AMEV argument packing over the am_and_s_ev words. */"
+    "  private static boolean refBound(long[] e, boolean need) {"
+    "    return e[2] > 0L && e[3] == e[2] && e[6] >= 0L && e[5] != 0L && (!need || (e[6] & 256L) != 0L)"
+    "        && e[7] != 0L && e[7] == e[5];\n  }\n  private static long refEv(long[] e, long[] o) {"
+    "    long ce = e[2], og = e[3], h = e[5], st = e[6], ts = 0L, a0 = 0L, x0 = e[9], x1 = e[10], x2 = e[11];"
+    "    long x3 = e[12], x4 = e[13];"
+    "    int nk = (st < 0L) ? -1 : (int) (st & 255L), a1 = 0, a2 = 0, a4 = 0, k = (int) e[0];"
+    "    boolean w3 = e[1] == AmProtocol.PROFILE_WAVE3_V1, scr = nk == 8 || nk == 9, over = (e[14] & 2L) != 0L;"
+    "    if (k != e[0]) return -1L;\n    switch (k) {\n      case AmProtocol.EV_TAP: case AmProtocol.EV_LONG_PRESS:"
+    "        if (!refBound(e, k == AmProtocol.EV_LONG_PRESS || w3)) return AmProtocol.AM_ERR_STALE_EVENT;"
+    "        break;\n      case AmProtocol.EV_TEXT_CHANGE:"
+    "        if (!refBound(e, false) || nk != AmProtocol.VIEW_TEXT_FIELD) return AmProtocol.AM_ERR_STALE_EVENT;"
+    "        if (x0 >= AmProtocol.AM_ROLLOVER_LIMIT) return 1L;\n        if (over) return AmProtocol.AM_ERR_INVALID;"
+    "        a1 = (int) x0;\n        break;\n      case AmProtocol.EV_TOGGLE:"
+    "        if (!refBound(e, w3) || nk != AmProtocol.VIEW_TOGGLE) return AmProtocol.AM_ERR_STALE_EVENT;"
+    "        a1 = (int) x0;\n        break;\n      case AmProtocol.EV_SCROLL:"
+    (:join "        if (og != ce || !scr || x3 != e[8] || (h != 0L && "
+           "e[7] != h) || (x4 != 0L && e[15] != 0L && x4 != e[15])) {")
+    "          return 2L;\n        }\n        a0 = x0; a1 = (int) x1; a2 = (int) x2; a4 = (int) x3;\n        break;"
+    "      case AmProtocol.EV_DISMISS_MODAL:\n        if (ce <= 0L || og != ce) return AmProtocol.AM_ERR_STALE_EVENT;"
+    "        a1 = (int) x0;\n        break;\n      case AmProtocol.EV_TEXT_SUBMIT:"
+    "        if (ce <= 0L || og != ce || nk != AmProtocol.VIEW_TEXT_FIELD || (e[7] == 0L && h == 0L)) {"
+    "          return AmProtocol.AM_ERR_STALE_EVENT;\n        }\n        break;"
+    "      case AmProtocol.EV_EFFECT_RESULT:\n        if (over) return AmProtocol.AM_ERR_INVALID;"
+    "        a1 = (int) x0; a2 = (int) x1;\n        break;\n      case AmProtocol.EV_SWIPE:"
+    "        if (AlienJniBridge.leaf(AlienJniBridge.LEAF_SWIPE_OK, x0, x1, x2, x3, 0L, 0L, 0L) == 0L) return -1L;"
+    "        if (!refBound(e, true)) return AmProtocol.AM_ERR_STALE_EVENT;"
+    "        a0 = x0; a1 = (int) x2; a2 = (int) x1; a4 = (int) x3;\n        break;\n      case AmProtocol.EV_REFRESH:"
+    "        if (!AlienGestureClassifier.isRefreshRecordValid(x0)) return AmProtocol.AM_ERR_INVALID;"
+    "        if (!refBound(e, true) || (st & 512L) != 0L || !scr) return AmProtocol.AM_ERR_STALE_EVENT;"
+    "        if ((e[14] & 1L) != 0L) return AmProtocol.AM_ERR_BUSY;\n        a0 = x0;\n        break;"
+    "      case AmProtocol.EV_DEEP_LINK:\n        if (ce <= 0L) return AmProtocol.AM_ERR_INVALID;\n        break;"
+    (:join "      case AmProtocol.EV_PINCH: case AmProtocol.EV_PAN: case "
+           "AmProtocol.EV_DOUBLE_TAP: case AmProtocol.EV_NATIVE_EVENT:")
+    "        if (og != ce) return AmProtocol.AM_ERR_STALE_EVENT;"
+    "        if (k == AmProtocol.EV_NATIVE_EVENT && over) return AmProtocol.AM_ERR_INVALID;\n        a0 = x0;"
+    (:join "        a1 = (k == AmProtocol.EV_PAN) ? ((x4 == "
+           "AmProtocol.GEST_PHASE_BEGIN || x4 == AmProtocol.GEST_PHASE_CANCEL) ? 0")
+    (:join "            : ((((short) x2) & 0xFFFF) << 16) | (((short) x3) "
+           "& 0xFFFF)) : (k == AmProtocol.EV_DOUBLE_TAP) ? 0 : (int) x1;")
+    "        a2 = (int) ((k == AmProtocol.EV_PINCH || k == AmProtocol.EV_NATIVE_EVENT) ? x2 : x1);"
+    "        a4 = (int) ((k == AmProtocol.EV_PINCH) ? x3 : (k == AmProtocol.EV_PAN) ? x4 : 0L);\n        break;"
+    "      case AmProtocol.EV_LIFECYCLE:"
+    (:join "        if (x0 < AmProtocol.LIFECYCLE_FOREGROUND || x0 > "
+           "AmProtocol.LIFECYCLE_THEME_DARK || ce <= 0L) return -1L;")
+    "        ts = x1; a0 = x0;\n        break;\n      default:\n        return -1L;\n    }"
+    "    long[] w = {e[4], h, ts, a0, a1, a2, (int) og, a4, 0L};\n    System.arraycopy(w, 0, o, 0, 9);"
+    "    return 0L;\n  }"
+    "  private static final long[] EDGE = {0L, 1L, -1L, 3L, 1023L, 1024L, 536870911L, 536870912L, 0xFFFFFEFEL,"
+    "      0xFFFFFF00L, Long.MIN_VALUE, Long.MAX_VALUE};"
+    "  private static final int[] KINDS = {2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 14, 15, 16, 17, 18, 19};"
+    (:join "  private static long pick(java.util.Random r) { return "
+           "r.nextBoolean() ? EDGE[r.nextInt(12)] : r.nextInt(9) - 2; }")
+    "  /* One random host event biased toward the admission boundaries (as the C fuzz). */"
+    "  private static void evRand(java.util.Random r, long[] e) {"
+    "    long ce = (r.nextInt(4) != 0) ? 1 + r.nextInt(3) : pick(r);"
+    "    e[0] = (r.nextInt(16) != 0) ? KINDS[r.nextInt(16)] : pick(r);"
+    "    e[1] = r.nextInt(4); e[2] = ce; e[3] = (r.nextInt(5) != 0) ? ce : pick(r); e[4] = r.nextInt(50);"
+    "    e[5] = (r.nextInt(5) != 0) ? 1 + r.nextInt(3) : pick(r);"
+    "    e[6] = (r.nextInt(7) != 0) ? (r.nextInt(13) | ((long) r.nextInt(4) << 8)) : -1 - r.nextInt(2);"
+    "    e[7] = (r.nextInt(4) != 0) ? e[5] : pick(r); e[8] = r.nextInt(3);"
+    "    for (int i = 9; i < 14; i++) e[i] = r.nextBoolean() ? pick(r) : r.nextLong();"
+    "    if (r.nextBoolean()) e[12] = e[8];\n    e[14] = r.nextInt(4); e[15] = r.nextBoolean() ? e[13] : pick(r);"
+    "    if (e[0] == AmProtocol.EV_SWIPE && r.nextBoolean()) {"
+    "      long m = 768 + r.nextInt(2000), s = r.nextInt(400) - 200;"
+    "      boolean vert = r.nextBoolean(), neg = r.nextBoolean();"
+    "      e[9] = vert ? s : (neg ? -m : m); e[10] = vert ? (neg ? -m : m) : s;"
+    "      e[11] = (r.nextInt(8) != 0) ? AlienGestureClassifier.dominantDirection(e[9], e[10]) : r.nextInt(6);"
+    "      e[12] = (r.nextInt(8) != 0) ? 1 + r.nextInt(500) : pick(r);\n    }"
+    "    if (e[0] == AmProtocol.EV_REFRESH && r.nextBoolean()) {\n      e[9] = 1024 + r.nextInt(100000);"
+    "      e[6] = (8 + r.nextInt(2)) | 256 | ((r.nextInt(4) != 0) ? 0 : 512);\n    }\n  }")
+
+  ;; Java source of the fresh-JVM probe, part 7b: live op 17 parity over 200,000 events plus kind/size/alias rejects.
+  (def-text! jvm-probe-7b
+    "  /* Live op 17 (am_and_s_ev) parity with the pre-port Java gates over 200,000 random events (out untouched on"
+    "   * every non-zero verdict), plus array-kind / size / alias / region rejects. */"
+    "  private static void checkEvents() throws Exception {\n    java.util.Random rnd = new java.util.Random(17);"
+    "    long[] e = new long[16], o = new long[9], r = new long[9], s = new long[9];"
+    "    java.util.Arrays.fill(s, 0x5A5A5A5A5A5A5A5AL);\n    for (int it = 0; it < 200000; it++) {"
+    "      evRand(rnd, e);\n      System.arraycopy(s, 0, o, 0, 9);"
+    "      long want = refEv(e, r), got = call(AlienJniBridge.LEAF_EV, e, 0, 16, o, null, 0);"
+    (:join "      chk(got == want && java.util.Arrays.equals(o, (want "
+           "== 0L) ? r : s), \"event parity \" + it + \" kind \" + e[0]);")
+    "    }\n    long[] live = {2, 0, 5, 5, 9, 7, 5, 7, 0, 0, 0, 0, 0, 0, 0, 0}, wide = new long[20];"
+    "    System.arraycopy(live, 0, wide, 2, 16);"
+    "    chk(call(AlienJniBridge.LEAF_EV, live, 0, 16, o, null, 0) == 0L && o[0] == 9 && o[1] == 7 && o[6] == 5"
+    (:join "        && call(AlienJniBridge.LEAF_EV, wide, 2, 16, r, "
+           "null, 0) == 0L && java.util.Arrays.equals(o, r), \"region\");")
+    "    System.arraycopy(s, 0, o, 0, 9);"
+    (:j-rej "    " "EV" "event rejects leave out untouched" ", "
+      ((live 0 15 o null 0)
+       (wide 0 17 o null 0)
+       (live 0 16 "new long[8]" null 0)
+       (live 0 16 "new long[10]" null 0)
+       (live 0 16 null null 0)
+       ("new byte[128]" 0 128 o null 0)
+       (live 0 16 "new byte[72]" null 0)
+       (live 0 16 o "new long[9]" 0)
+       (live 1 16 o null 0)
+       (:raw "java.util.Arrays.equals(o, s)")))
+    "    long[] self = live.clone();"
+    "    chk(call(AlienJniBridge.LEAF_EV, self, 0, 9, self, null, 0) == -1L && java.util.Arrays.equals(self, live),"
+    "        \"aliased event / out rejected before any pin\");\n  }")
+
+  ;; Java source of the fresh-JVM probe, part 2: mismatched array classes, rollback, and main entry point.
+  (def-text! jvm-probe-2
+    "  /* Array classes come from the native op table: every mismatch fails closed with -1. */"
+    "  private static void checkArrayKinds() throws Exception {"
+    (:join "    m = AlienJniBridge.class.getDeclaredMethod(\"nativeLeafCall\", "
+           "int.class, Object.class, int.class, int.class,")
+    "        Object.class, Object.class, long.class, long.class, long.class, long.class, long.class, long.class);"
+    "    m.setAccessible(true);\n    byte[] abc = {'a', 'b', 'c'};"
+    "    long[] gs = {0, 0, 1000, 1, 2000, 0, 1100, 1 | (1L << 32)};"
+    (:j-calls "    "
+      ("byte[] utf8" ("UTF8" abc 0 3 null null 0 "1L"))
+      ("long[] gesture" ("GESTURE" gs 0 8 "new long[6]" null 9 "1L"))
+      ("long[] as byte[]" ("UTF8" "new long[1]" 0 1 null null 0 "-1L"))
+      ("int[] as byte[]" ("UTF8" "new int[1]" 0 1 null null 0 "-1L"))
+      ("String as byte[]" ("UTF8" "\"abc\"" 0 3 null null 0 "-1L"))
+      ("operand b must be null" ("UTF8" abc 0 3 "new byte[8]" null 0 "-1L"))
+      ("byte[] samples" ("GESTURE" "new byte[64]" 0 64 "new long[6]" null 9 "-1L"))
+      ("byte[] gesture out" ("GESTURE" gs 0 8 "new byte[48]" null 9 "-1L"))
+      ("byte[] tape" ("AMBP" "new byte[20]" 0 20 "new byte[4096]" null 0 "-1L"))
+      ("int[] recs" ("AMMQ" "new byte[24]" 0 24 "new byte[64]" "new int[16]" 0 "-1L"))
+      ("op range" :and
+        (18 abc 0 3 null null 0 "-1L")
+        (-1 abc 0 3 null null 0 "-1L")))
+    "    char[] u16 = {'a', '\\u00e9', '\\uD83D', '\\uDC7D'};"
+    (:j-calls "    "
+      ("char[] utf16 count"
+        ("U16" u16 0 4 null null 99 "7L")
+        ("U16" u16 1 2 null null 99 "(2L | 1L << 62)"))
+      ("char[] kind / region"
+        ("U16" abc 0 3 null null 99 "-1L")
+        ("UTF8" u16 0 4 null null 0 "-1L")
+        ("U16" u16 3 2 null null 99 "-1L"))
+      ("long[] image ledger" ("IMG" null 0 0 "new long[1640]" null 0 "1L"))
+      ("bad ledger"
+        ("IMG" null 0 0 "new byte[13120]" null 0 "-1L")
+        ("IMG" null 0 0 "new long[1639]" null 0 "-1L"))
+      ("rect / nav"
+        ("DRAW_RECT" null 0 0 "new int[8]" null 0 "-1L")
+        ("NAV" "new byte[24]" 0 24 "new long[3]" null 0 "-1L"))
+      ("region overflow" ("UTF8" abc 1 3 null null 0 "-1L")))
+    "  }"
+    "  /* run() throwing after ALLOC (injected via a 0-length entries array, so the sweep of the reported role-free"
+    "   * slot throws) rolls back the fresh slot's key mapping: the slot then serves an unrelated key cleanly. */"
+    "  private static void checkImgRollback() throws Exception {"
+    "    AlienImageLruCache c = new AlienImageLruCache();"
+    "    java.lang.reflect.Field f = AlienImageLruCache.class.getDeclaredField(\"entries\");"
+    "    f.setAccessible(true);\n    Object real = f.get(c);"
+    "    AlienImageLruCache.Key k1 = new AlienImageLruCache.Key(\"a\", 64, 1L);"
+    "    AlienImageLruCache.Key k2 = new AlienImageLruCache.Key(\"b\", 64, 1L);"
+    "    f.set(c, new AlienImageLruCache.Entry[0]);\n    boolean threw = false;\n    try {"
+    "      c.reserveInFlight(k1, 0L, 0, 1L);\n    } catch (ArrayIndexOutOfBoundsException expected) {"
+    "      threw = true;\n    }\n    f.set(c, real);"
+    "    chk(threw && !c.isInFlight(k1) && c.reserveInFlight(k2, 4096L, 0, 2L) && c.isInFlight(k2), \"slot reused\");"
+    "    chk(!c.reserveInFlight(k1, 0L, 0, 3L) && c.releaseInFlight(k2, true, \"p\") && c.getCached(k2) != null"
+    "        && c.snapshot().lruOldestFirst.size() == 1, \"rejected fresh key\");"
+    "    chk(c.enqueueWaiting(k1, 4L) && k1.equals(c.dequeueWaiting()) && c.peekWaiting() == null, \"fresh key\");"
+    "  }\n  public static void main(String[] args) throws Exception {\n    int k0 = Integer.parseInt(args[0]);"
+    "    if (k0 < 0) {\n      checkNoDso();\n      System.out.println(\"[OK] LeafJvmProbe \" + k0);\n      return;"
+    "    }\n    chk(first(k0), \"first call \" + k0);\n    for (int k = 0; k < 4; k++) chk(first(k), \"call \" + k);"
+    "    ThreadMXBean t = (ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();"
+    "    t.setThreadAllocatedMemoryEnabled(true);\n    checkAsciiIds(t);\n    checkCaps(t);"
+    "    checkArrayKinds();\n    checkImgRollback();"
+    "    AlienViewReconciler r = new AlienViewReconciler();"
+    "    byte[] over = new byte[AmProtocol.AM_PATCH_BUF_BYTES + 1], bad = new byte[AmProtocol.AM_PATCH_BUF_BYTES];"
+    "    byte[] one = new byte[AmProtocol.AM_PATCH_BUF_BYTES];\n    AmProtocol.wrU32(one, 0, 0x50424D41L);"
+    "    one[4] = 1; one[6] = 1; one[8] = 1; one[12] = 1; one[16] = 1;\n    checkAmbpHdr(one);\n    checkBodyCaps(t);"
+    "    checkStreams(t);\n    checkAmev();\n    checkUtf16(t);\n    checkTables();\n    checkEvents();"
+    "    checkStaging(t);\n    for (int w = 0; w < 2; w++) {"
+    "      chk(rejectsSmall(r, over, t) || w == 0, \"> 4 MiB AMBP rejected before tape allocation\");"
+    "      chk(rejectsSmall(r, bad, t) || w == 0, \"bad-magic AMBP rejected before tape allocation\");"
+    "      chk(rejectsSmall(r, one, t) || w == 0, \"1-op 4 MiB AMBP sizes its tape from opCount\");\n    }"
+    "    System.out.println(\"[OK] LeafJvmProbe \" + k0);\n  }\n}")
+  ;; Path list and probe-file writers.
+  (def- prefix-paths ((dir str) (ns (list str))) -> (list str)
+    (if (null ns) nil (cons (sh/path-join dir (car ns)) (prefix-paths dir (cdr ns)))))
+
+  (def- write-probes ((dir str) (specs (list (pair str str))) (acc (list str))) -> (list str) !fs
+    (if (null specs) (reverse acc)
+      (let* ((sp (car specs)) (p (sh/path-join dir (car sp))))
+        (progn (write-file p (cdr sp)) (write-probes dir (cdr specs) (cons p acc))))))
+
+  ;; Run LeafJvmProbe with first entry point k in a fresh -Xcheck:jni JVM (env = leading `env` assignments).
+  (def- run-probe ((java str) (cls str) (dir str) (env (list str)) (k i64) (label str)) -> i64 (!io !exec)
+    (let* ((r (sh/exec-cmd (append (cons "env" env)
+                                   (list java "-Xcheck:jni" (cat "-Djava.library.path=" dir) "-cp" cls
+                                         "com.alien.touch.LeafJvmProbe" (str k))) ""))
+           (out (cat (at r 1) (at r 2))))
+      (if (and (= (at r 0) 0) (s/contains out (cat "[OK] LeafJvmProbe " (str k))) (alh/jni-clean (s/split-lines out)))
+        0 (log-fail (cat "test_android_leaf_s JVM probe " label " " (str k) ":\n" out)))))
+
+  ;; Run the probe once per lazy-bind entry point (0..3) against the DSO in dir; returns 0 or -1.
+  (def- run-probes ((java str) (cls str) (dir str) (env (list str)) (k i64) (label str)) -> i64 (!io !exec)
+    (cond ((> k 3) 0) ((< (run-probe java cls dir env k label) 0) -1) (t (run-probes java cls dir env (+ k 1) label))))
+
+  ;; Fresh JVM whose java.library.path holds ONLY libalientouch.so (the exported AAR DSO name, a copy of the plain
+  ;; build): lazy binding must fall back from alien_touch_jni to alientouch with no preload; returns 0 or -1.
+  (def- run-aar-probe ((java str) (cls str) (wd str) (plain str)) -> i64 (!io !fs !exec)
+    (let* ((dir (sh/path-join wd "jvm-aar")) (_ (sh/mkdir-p dir))
+           (cp (sh/exec-cmd (list "cp" (sh/path-join plain "libalien_touch_jni.so")
+                                  (sh/path-join dir "libalientouch.so")) "")))
+      (if (= (at cp 0) 0) (run-probe java cls dir nil 1 "AAR libalientouch-only")
+        (log-fail (cat "test_android_leaf_s AAR DSO copy:\n" (at cp 2))))))
+
+  ;; Fresh JVM probes with NO AlienJniBridge.loadLibrary* call: plain -O2 DSO, then an ASan/UBSan DSO with the
+  ;; dynamic ASan runtime preloaded; htgt builds the stale leaf object. Returns 0 ok, >= 1 skips, -1 failure.
+  (def run-jvm-checks ((root str) (wd str) (jc str) (obj str) (htgt str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((jh (alh/java-home))
+          (javac (or (alh/find-tool "javac") ""))
+          (java (or (alh/find-tool "java") ""))
+          (cc (or (alh/find-tool "clang") (alh/find-tool "gcc") "")))
+      (if (or (equal jh "") (equal javac "") (equal java "") (equal cc ""))
+        (let ((src (packaging/check-source-bridge root)))
+          (if (< src 0) -1 (log-skip "(fresh JVM probes): JDK (javac/java/jni.h) or cc not found")))
+        (let* ((jdir (sh/path-join root "ext/touch/android/src/main/java/com/alien/touch"))
+               (pdir (sh/path-join wd "probe/com/alien/touch"))
+               (_ (sh/mkdir-p pdir))
+               (leaf-src (cat (jvm-probe-1) (jvm-ascii-ids) (jvm-probe-3) (jvm-probe-4) (jvm-probe-5) (jvm-probe-6a)
+                              (jvm-probe-6b) (jvm-probe-7a) (jvm-probe-7b) (alh/jvm-probe-staging) (jvm-probe-2)))
+               (probes (write-probes pdir
+                         (list (cons "LeafJvmProbe.java" leaf-src) (cons "HostProbe.java" (alh/host-probe-java))
+                               (cons "TurnProbe.java" (alh/turn-probe-java))
+                               (cons "CommitProbe.java" (alh/commit-probe-java))
+                               (cons "StaleProbe.java" (alh/stale-probe-java))
+                               (cons "SettleProbe.java" (alsh/settle-probe-java))
+                               (cons "TrackProbe.java" (tr/track-probe-java))) nil))
+               (srcs (prefix-paths jdir
+                       (list "AlienAccessibility.java" "AlienDeepLinkQueue.java" "AlienGestureClassifier.java"
+                             "AlienImageLruCache.java" "AlienImageUriValidator.java" "AlienInsetsTracker.java"
+                             "AlienJniBridge.java" "AlienNativeRegistries.java" "AlienNavTransition.java"
+                             "AlienReconcilerSupport.java" "AlienTouchHost.java" "AlienViewBackend.java"
+                             "AlienViewReconciler.java" "AmProtocol.java" "HeadlessAndroidBackend.java")))
+               (cls (sh/path-join wd "probe-classes"))
+               (_ (sh/mkdir-p cls))
+               (jc-r (sh/exec-cmd (append (list javac "-Xlint:all" "-Werror" "-d" cls) (append srcs probes)) ""))
+               (jp (if (= (at jc-r 0) 0) (check-compiled-bridge javac java wd cls) 0))
+               (plain (sh/path-join wd "jvm-plain"))
+               (b1 (if (and (= (at jc-r 0) 0) (>= jp 0))
+                     (alh/build-leaf-so cc jh root jc obj plain htgt (list "-O2")) jc-r))
+               (nd (sh/path-join wd "jvm-nodso"))
+               (_ (sh/mkdir-p nd)))
+          (cond
+            ((< jp 0) -1)
+            ((not (= (at b1 0) 0))
+             (log-fail (cat "JVM probe build:\n" (at b1 1) (at b1 2))))
+            (t
+             (let ((rc (chain-zero!
+                         (run-probes java cls plain nil 0 "plain")
+                         (run-aar-probe java cls wd plain)
+                         (run-probe java cls nd nil -1 "no-DSO pure-Java")
+                         (alh/check-host-probe cc jh java root jc obj wd cls htgt)
+                         (alh/check-turn-probe cc jh java root jc obj wd cls htgt)
+                         (alh/check-turn-mutants javac java srcs (sh/path-join pdir "TurnProbe.java") wd)
+                         (alh/check-commit-probe cc jh java root jc obj wd cls htgt)
+                         (alh/check-commit-mutants javac java srcs (sh/path-join pdir "CommitProbe.java") wd)
+                         (alh/check-stale-leaf (vec cc jh java javac htgt) root jc wd cls srcs pdir)
+                         (alsh/check-settle-probe cc jh java root jc obj wd cls htgt)
+                         (alsh/check-settle-mutants javac java srcs (sh/path-join pdir "SettleProbe.java") wd)
+                         (tr/check-track javac java srcs (sh/path-join pdir "TrackProbe.java") wd cls))))
+               (if (< rc 0) -1
+                 (progn
+                   (log-ok* (cat "fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR libalientouch-only lazy load,"
+                                 " O(1) caps, array kinds, AMBP pre-allocation + op 8 header rejects, body/path caps,"
+                                 " streamed mode-3 paths and mode-8 ASCII IDs, broken-trace and AMEV bounds, UTF-8 bound parity, LongTable"
+                                 " rehash layout parity + aliased-array rejects, no-DSO pure-Java LongTable growth,"
+                                 " 200,000-event host admission parity + op 17 rejects, heap-staged 300-op AMBP +"
+                                 " stack-staged framed 512-record AMMQ with exact rejects"))
+                   (let ((san (run-jvm-san root wd jc obj cc jh java cls htgt)))
+                     (if (< san 0) -1 (+ jp san))))))))))))
+
+  ;; ASan/UBSan DSO under a preloaded dynamic ASan runtime (clang -shared-libsan or gcc libasan.so); 0 / 1 / -1.
+  (def- run-jvm-san ((root str) (wd str) (jc str) (obj str) (cc str) (jh str) (java str) (cls str) (htgt str))
+                    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((clang (s/contains (sh/basename cc) "clang"))
+           (rtn (if clang "libclang_rt.asan.so" "libasan.so"))
+           (plain (s/trim (at (sh/exec-cmd (list cc (cat "-print-file-name=" rtn)) "") 1)))
+           (arch (if (equal htgt "aarch64-linux") "aarch64" "x86_64"))
+           (rt (if (and clang (not (sh/file-p plain)))
+                 (s/trim (at (sh/exec-cmd (list cc (cat "-print-file-name=libclang_rt.asan-" arch ".so")) "") 1)) plain))
+           (dir (sh/path-join wd "jvm-san"))
+           (fl (append (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined")
+                       (if clang (list "-shared-libsan") nil)))
+           (b (if (sh/file-p rt) (alh/build-leaf-so cc jh root jc obj dir htgt fl) (list 1 "" "no runtime"))))
+      (cond
+        ((not (= (at b 0) 0)) (log-skip "(JVM ASan/UBSan): dynamic ASan runtime unavailable"))
+        ((< (run-probes java cls dir (list (cat "LD_PRELOAD=" rt) "UBSAN_OPTIONS=halt_on_error=1"
+                                           "ASAN_OPTIONS=detect_leaks=0:handle_segv=0:allow_user_segv_handler=1")
+                        0 "ASan/UBSan") 0) -1)
+        (t (log-ok* "fresh JVM -Xcheck:jni under ASan/UBSan: 4 entry points"))))))

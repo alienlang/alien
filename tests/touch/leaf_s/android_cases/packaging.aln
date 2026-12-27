@@ -1,0 +1,662 @@
+;;; Android APK, Studio, and CMake packaging checks and JNI export audits.
+(module android_cases.packaging
+  (import linker_args :as la)
+  (import sh :as sh)
+  (import str :as s)
+  (import android_leaf_s_helpers :as alh)
+  (import android_apk_fixture :as af)
+  (import android_cases.common :only (chain-ok! gate! log-ok* log-skip log-fail missing-needles))
+  (export check-source-bridge run-cli-checks check-cmake-prebuilt)
+
+  ;; Text of top-level `(def- name ...)` form in src up to the next top-level def, plus section-table needle audit.
+  (def- def-body ((src str) (name str)) -> str
+    (let ((i (string-find src (cat "\n(def- " name " ") 0)))
+      (if (< i 0) "" (let ((j (string-find src "\n(def" (+ i 1)))) (sub src i (if (< j 0) (len src) j))))))
+
+  (def- missing-in-sections ((secs (list (pair str (list str))))) -> (list str)
+    (if (null secs) nil
+      (append (missing-needles (car (car secs)) (cdr (car secs))) (missing-in-sections (cdr secs)))))
+
+  ;; Source wiring: touch_cli's android-apk builder and Android Studio export both compile the hidden host leaf,
+  ;; emit its JNI wrappers and link both, right alongside the am_sdk_leaf_s / am_jni_leaf_s leaves.
+  (def- check-cli-wiring ((root str)) -> i64 (!io !fs-ro)
+    (let* ((cli (read-file (sh/path-join root "examples/touch/touch_cli.aln")))
+           (helper (def-body cli "android-host-leaf")) (apk (def-body cli "apk-native"))
+           (studio (def-body cli "pack-android"))
+           (at-link (string-find apk "\"ext/touch/android/am_jni_bridge.c\"" 0))
+           (link (if (< at-link 0) "" (sub apk at-link (len apk))))
+           (call "(android-host-leaf alien alien-run host-o host-c)")
+           (miss (missing-in-sections
+                   (list (cons helper (list "\"--alien-s\" \"--hidden\"" "\"aarch64-linux-android\""
+                                            "\"ext/touch/android/am_android_leaf_s.aln\""
+                                            "\"ext/touch/android/gen_android_leaf_jni.aln\""))
+                         (cons apk (list "(pack-core-sources)" "am_sdk_leaf_s.aln" "gen_sdk_jni.aln" call
+                                         "(pack-common-leaves)" "(host-o (cat dir \"/am_android_leaf_s.o\"))"
+                                         "(host-c (cat dir \"/am_android_leaf_jni.c\"))" "(list cc \"-shared\" \"-fPIC\" \"-mno-outline-atomics\""
+                                         "\"-ffunction-sections\"" "\"-fvisibility=hidden\"" "\"-Wl,--gc-sections\""
+                                         "(android-jni-map t)" "(strip-release-lib cc lib dir)"))
+                         (cons (def-body cli "build-apk") (list "aarch64-linux-android29-clang"))
+                         (cons link (list " sdk-c host-c" " sdk-o host-o " " anim-o "))
+                         (cons studio (list "lib/touch/am_jni_leaf_s.aln" call
+                                            "(safe-copy-file host-c (cat cpp-dir \"/am_android_leaf_jni.c\"))"
+                                            "\" am_android_leaf_jni.c\""
+                                            "/am_android_leaf_s_android_arm64.o\""
+                                            "/alien_touch_runtime/am_android_leaf_s_android_arm64.o \""))))))
+      (gate! (and (null miss) (not (equal helper "")))
+             "(touch_cli wiring: android-apk + Studio export link host leaf + JNI)"
+             (cat "test_android_leaf_s touch_cli wiring missing: " (if (null miss) "android-host-leaf" (car miss))))))
+
+  ;; The four nativeLeaf* methods AlienJniBridge declares, pinned here so the compiled Java class and every
+  ;; linked DSO must agree on exactly this set: adding, dropping or renaming one is a deliberate change here too.
+  (def- canonical-leaf-natives () -> (list str)
+    (list "nativeLeafScalar" "nativeLeafCall" "nativeLeafUri" "nativeLeafAmev"))
+
+  ;; "" iff xs is exactly the distinct ys, else the first extra, missing or duplicate name.
+  (def- str-in-p ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-p x (cdr xs)))))
+  (def- first-absent ((xs (list str)) (ys (list str))) -> str
+    (cond ((null xs) "") ((str-in-p (car xs) ys) (first-absent (cdr xs) ys)) (t (car xs))))
+  (def- exact-set-diag ((xs (list str)) (ys (list str))) -> str
+    (let ((extra (first-absent xs ys)) (miss (first-absent ys xs)))
+      (cond ((not (equal extra "")) (cat "unexpected " extra))
+            ((not (equal miss "")) (cat "missing " miss))
+            ((not (= (len xs) (len ys))) (cat "duplicate in " (str xs)))
+            (t ""))))
+
+  ;; Java source with comments and string, character and text-block literals removed, so a name mentioned in
+  ;; prose can't look like a declaration. The scanner keeps whole code segments, never one character at a time.
+  (def- skip-quoted ((x str) (i i64) (q i64)) -> i64
+    (cond ((>= i (len x)) i)
+          ((= (byte x i) 92) (skip-quoted x (+ i 2) q))
+          ((= (byte x i) q) (+ i 1))
+          (t (skip-quoted x (+ i 1) q))))
+  ;; First CR, LF or end of text at or after i: where a line comment ends. One pass, so a long file stays linear.
+  (def- line-end ((x str) (i i64)) -> i64
+    (cond ((>= i (len x)) i) ((or (= (byte x i) 10) (= (byte x i) 13)) i) (t (line-end x (+ i 1)))))
+  (def- java-code ((x str) (pos i64) (start i64) (acc (list str))) -> str
+    (cond
+      ((>= pos (len x)) (s/join-nonempty (reverse (cons (sub x start (len x)) acc)) " "))
+      ((equal (sub x pos (+ pos 2)) "//")
+       (let ((k (line-end x pos)))
+         (java-code x k k (cons (sub x start pos) acc))))
+      ((equal (sub x pos (+ pos 2)) "/*")
+       (let* ((j (string-find x "*/" (+ pos 2))) (k (if (< j 0) (len x) (+ j 2))))
+         (java-code x k k (cons (sub x start pos) acc))))
+      ((equal (sub x pos (+ pos 3)) "\"\"\"")
+       (let* ((j (string-find x "\"\"\"" (+ pos 3))) (k (if (< j 0) (len x) (+ j 3))))
+         (java-code x k k (cons (sub x start pos) acc))))
+      ((or (= (byte x pos) 34) (= (byte x pos) 39))
+       (let ((k (skip-quoted x (+ pos 1) (byte x pos))))
+         (java-code x k k (cons (sub x start pos) acc))))
+      (t (java-code x (+ pos 1) start acc))))
+
+  ;; Distinct nativeLeaf* identifiers in bridge code. This is only the fallback for a host that can't run the
+  ;; reflection audit, so it stays cheap rather than exact.
+  (def- ident-end ((x str) (i i64)) -> i64
+    (if (and (< i (len x))
+             (let ((b (byte x i)))
+               (or (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122)) (and (>= b 48) (<= b 57))
+                   (= b 95) (= b 36))))
+      (ident-end x (+ i 1)) i))
+  (def- source-leaf-names ((x str) (pos i64) (acc (list str))) -> (list str)
+    (let ((i (string-find x "nativeLeaf" pos)))
+      (if (< i 0) (reverse acc)
+        (let* ((j (ident-end x i)) (nm (sub x i j)))
+          (source-leaf-names x j (if (str-in-p nm acc) acc (cons nm acc)))))))
+  (def- source-bridge-diag ((text str)) -> str
+    (exact-set-diag (source-leaf-names (java-code text 0 0 nil) 0 nil) (canonical-leaf-natives)))
+  (def check-source-bridge ((root str)) -> i64 (!io !fs-ro)
+    (let ((err (source-bridge-diag
+                 (read-file (sh/path-join root "ext/touch/android/src/main/java/com/alien/touch/AlienJniBridge.java")))))
+      (gate! (equal err "") "(AlienJniBridge.java code names exactly the 4 canonical nativeLeaf*)"
+             (cat "test_android_leaf_s AlienJniBridge.java: " err))))
+
+  ;; Names of the defined FUNC GLOBAL DEFAULT rows of `readelf --dyn-syms -W` lines, or a diagnostic (first slot)
+  ;; for a row that should be such an export and is not. Strict mode counts every named row, so an outline-atomic
+  ;; UND import or a stray export both fail a freestanding probe; APK mode counts only nativeLeaf* rows, because a
+  ;; real NDK DSO legitimately imports Android symbols and exports the rest of the bridge. Neither mode accepts a
+  ;; dynamic __aarch64_* import, but .dynsym alone can't see a statically linked helper: the source wiring guards
+  ;; the APK flag, and check-exports also reads .symtab while the Studio probe checks its unstripped objects.
+  ;; Unnamed rows are the
+  ;; ELF null symbol and carry no export, so neither mode inspects them.
+  (def- audit-dyn-syms ((ls (list str)) (strict bool) (found (list str))) -> (pair str (list str))
+    (if (null ls) (cons "" (reverse found))
+      (let* ((toks (s/split-ws (car ls))) (t0 (if (>= (len toks) 7) (at toks 0) "")))
+        (if (not (and (s/ends-with t0 ":") (s/digits-p (sub t0 0 (- (len t0) 1)))))
+          (audit-dyn-syms (cdr ls) strict found)
+          (let* ((nm (if (>= (len toks) 8) (at toks 7) ""))
+                 (ndx (at toks 6))
+                 (leaf (s/starts-with nm "Java_com_alien_touch_AlienJniBridge_nativeLeaf"))
+                 (exp (and (equal (at toks 3) "FUNC") (equal (at toks 4) "GLOBAL") (equal (at toks 5) "DEFAULT")
+                           (s/digits-p ndx) (not (equal ndx "0")))))
+            (cond ((s/starts-with nm "__aarch64_") (cons (cat "outline-atomic helper " nm) nil))
+                  ((or (equal nm "") (and (not strict) (not leaf))) (audit-dyn-syms (cdr ls) strict found))
+                  ((not exp)
+                   (cons (cat nm " is not a defined FUNC GLOBAL DEFAULT export (" (at toks 3) " " (at toks 4) " "
+                              (at toks 5) " " ndx ")") nil))
+                  (t (audit-dyn-syms (cdr ls) strict (cons nm found)))))))))
+
+  ;; "" iff `readelf --dyn-syms -W` text exports exactly the four canonical JNI symbols in the mode above.
+  (def- jni-syms ((ns (list str))) -> (list str)
+    (if (null ns) nil (cons (cat "Java_com_alien_touch_AlienJniBridge_" (car ns)) (jni-syms (cdr ns)))))
+  (def- check-exports-text ((dyn-out str) (strict bool)) -> str
+    (let ((res (audit-dyn-syms (s/split-lines dyn-out) strict nil)))
+      (if (equal (car res) "") (exact-set-diag (cdr res) (jni-syms (canonical-leaf-natives))) (car res))))
+
+  ;; True iff x is a non-empty hexadecimal field, as readelf prints a relocation offset and info.
+  (def- hex-p ((x str) (i i64)) -> bool
+    (cond ((>= i (len x)) (> i 0))
+          ((let ((b (byte x i)))
+             (or (and (>= b 48) (<= b 57)) (and (>= b 97) (<= b 102)) (and (>= b 65) (<= b 70))))
+           (hex-p x (+ i 1)))
+          (t nil)))
+  ;; "" unless a symbol or relocation name in `readelf -sW -rW` text is an __aarch64_* outline-atomic helper,
+  ;; which is how a statically linked one shows up even when .dynsym stays clean. Headings and FILE symbols don't
+  ;; count, so the directory a file happens to sit in can't fail it.
+  (def- outline-diag-text ((ls (list str))) -> str
+    (if (null ls) ""
+      (let* ((toks (s/split-ws (car ls))) (n (len toks))
+             (sym (if (and (>= n 8) (s/ends-with (at toks 0) ":")
+                           (s/digits-p (sub (at toks 0) 0 (- (len (at toks 0)) 1)))
+                           (not (equal (at toks 3) "FILE")))
+                    (at toks 7) ""))
+             (rel (if (and (>= n 5) (hex-p (at toks 0) 0) (hex-p (at toks 1) 0)
+                           (s/starts-with (at toks 2) "R_")) (at toks 4) ""))
+             (nm (if (s/starts-with sym "__aarch64_") sym rel)))
+        (if (s/starts-with nm "__aarch64_")
+          (cat "outline-atomic helper " nm " in .symtab or relocations")
+          (outline-diag-text (cdr ls))))))
+  (def- outline-diag ((re str) (paths (list str))) -> str !exec
+    (let ((r (sh/exec-cmd (append (list re "-sW" "-rW") paths) "")))
+      (if (= (at r 0) 0) (outline-diag-text (s/split-lines (at r 1))) "readelf failed")))
+
+  ;; 0 iff DSO `so` passes that audit and its symbol tables name no outline-atomic helper, else -1.
+  (def- check-exports ((re str) (so str) (strict bool) (label str)) -> i64 (!io !exec)
+    (let* ((ds (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
+           (od (outline-diag re (list so)))
+           (err (cond ((not (equal od "")) od)
+                      ((= (at ds 0) 0) (check-exports-text (at ds 1) strict))
+                      (t "readelf failed"))))
+      (gate! (equal err "")
+             (cat "(" label ": 4 canonical nativeLeaf* JNI exports"
+                  (if strict ", 0 other named .dynsym rows)" ")"))
+             (cat "test_android_leaf_s " label ": " err "\n" (at ds 2)))))
+
+  ;; A real link alone cannot show the audit rejects anything, so run it on synthetic readelf text:
+  ;; the clean tables pass, and each stray, undefined, weak, missing, duplicated or renamed entry fails.
+  (def- dyn-row ((idx i64) (ty str) (bind str) (ndx str) (nm str)) -> str
+    (cat "  " (str idx) ": 0000000000000000 " (if (equal ndx "UND") "0" "16") " " ty " " bind " DEFAULT " ndx
+         (if (equal nm "") "" (cat " " nm)) "\n"))
+  (def- run-expect-cases ((cs (list (vec str)))) -> str
+    (if (null cs) ""
+      (let* ((c (car cs)) (got (at c 1)) (want (at c 2)))
+        (if (if (equal want "") (equal got "") (s/contains got want))
+          (run-expect-cases (cdr cs))
+          (cat (at c 0) ": got " (if (equal got "") "<pass>" got) " (want " (if (equal want "") "<pass>" want) ")")))))
+  (def- check-export-audit-cases () -> i64 !io
+    (let* ((p "Java_com_alien_touch_AlienJniBridge_")
+           (r1 (dyn-row 1 "FUNC" "GLOBAL" "11" (cat p "nativeLeafScalar")))
+           (r2 (dyn-row 2 "FUNC" "GLOBAL" "11" (cat p "nativeLeafCall")))
+           (r3 (dyn-row 3 "FUNC" "GLOBAL" "11" (cat p "nativeLeafUri")))
+           (r4 (dyn-row 4 "FUNC" "GLOBAL" "11" (cat p "nativeLeafAmev")))
+           (base (cat "Symbol table '.dynsym' contains 5 entries:\n"
+                      (dyn-row 0 "NOTYPE" "LOCAL" "UND" "") r1 r2 r3 r4))
+           (apk (cat base (dyn-row 5 "FUNC" "GLOBAL" "UND" "__android_log_print@LIBLOG")
+                     (dyn-row 6 "NOTYPE" "WEAK" "UND" "__cxa_finalize@LIBC")
+                     (dyn-row 7 "FUNC" "GLOBAL" "11" (cat p "nativeCreate"))))
+           (cases
+             (list
+               (vec "strict clean" (check-exports-text base t) "")
+               (vec "APK imports and bridge exports" (check-exports-text apk nil) "")
+               (vec "strict outline-atomic import"
+                    (check-exports-text (cat base (dyn-row 5 "FUNC" "GLOBAL" "UND" "__aarch64_cas8_acq_rel")) t)
+                    "outline-atomic helper __aarch64_cas8_acq_rel")
+               (vec "APK outline-atomic import"
+                    (check-exports-text (cat apk (dyn-row 8 "FUNC" "GLOBAL" "UND" "__aarch64_cas4_acq_rel")) nil)
+                    "outline-atomic helper __aarch64_cas4_acq_rel")
+               (vec "strict stray export"
+                    (check-exports-text (cat base (dyn-row 5 "FUNC" "GLOBAL" "11" "extra_helper")) t) "unexpected")
+               (vec "strict duplicate" (check-exports-text (cat base r1) t) "duplicate")
+               (vec "missing export" (check-exports-text (cat r1 r2 r3) t) "missing")
+               (vec "APK undefined leaf"
+                    (check-exports-text (cat r1 r2 r3 (dyn-row 4 "FUNC" "GLOBAL" "UND" (cat p "nativeLeafAmev"))) nil)
+                    "nativeLeafAmev is not a defined")
+               (vec "APK weak leaf"
+                    (check-exports-text (cat r1 r2 (dyn-row 3 "FUNC" "WEAK" "11" (cat p "nativeLeafUri")) r4) nil)
+                    "nativeLeafUri is not a defined")
+               (vec "outline name only in a path and FILE symbol"
+                    (outline-diag-text
+                      (list "File: /tmp/__aarch64_clean/libx.so"
+                            "     1: 0000000000000000     0 FILE    LOCAL  DEFAULT   ABS __aarch64_clean.c"
+                            "     2: 0000000000000000   100 FUNC    GLOBAL DEFAULT     6 clean_export")) "")
+               (vec "outline helper in .symtab"
+                    (outline-diag-text
+                      (list "     3: 0000000000000000     4 FUNC    LOCAL  HIDDEN      6 __aarch64_cas8_acq_rel"))
+                    "outline-atomic helper")
+               (vec "outline name only in a File heading that looks like a relocation"
+                    (outline-diag-text
+                      (list "File: /tmp/with R_AARCH64_CALL26 x __aarch64_clean/libx.so")) "")
+               (vec "outline helper in a relocation"
+                    (outline-diag-text
+                      (list "0000000000000774  000000170000011b R_AARCH64_CALL26       0000000000000000 __aarch64_cas8_acq_rel + 0"))
+                    "outline-atomic helper")
+               (vec "nativeLeafFifth only in prose"
+                    (source-bridge-diag
+                      (cat "class B { native long nativeLeafScalar(int o); native long nativeLeafCall(int o);\n"
+                           " native long nativeLeafUri(String s); native int nativeLeafAmev(int m);\n"
+                           " // Do not add a nativeLeafFifth method here.\n"
+                           " /* nativeLeafSixth */ String s = \"// /* \\\"nativeLeafSeventh\";"
+                           " char c = '\"'; char q = '\''; int d = 8 / 2;\n"
+                           " String t = \"\"\"nativeLeafEighth\"\"\"; }")) "")
+               (vec "nativeLeafFifth after a bare CR"
+                    (source-bridge-diag
+                      (cat "class B { native long nativeLeafScalar(int o); native long nativeLeafCall(int o);"
+                           " native long nativeLeafUri(String s); native int nativeLeafAmev(int m);"
+                           " // note\r static class Inner { native long nativeLeafFifth(int x); } }"))
+                    "unexpected nativeLeafFifth")
+               (vec "nativeLeafFifth in code"
+                    (source-bridge-diag
+                      (cat "class B { native long nativeLeafScalar(int o); native long nativeLeafCall(int o);"
+                           " native long nativeLeafUri(String s); native int nativeLeafAmev(int m);"
+                           " static class Inner { native long nativeLeafFifth(int x); } }"))
+                    "unexpected nativeLeafFifth")
+               (vec "APK fifth leaf"
+                    (check-exports-text (cat apk (dyn-row 8 "FUNC" "GLOBAL" "11" (cat p "nativeLeafExtra"))) nil)
+                    "unexpected")))
+           (err (run-expect-cases cases)))
+      (gate! (equal err "")
+             (cat "(export audit table: " (str (len cases)) " strict/APK .dynsym, symbol-name and source cases)")
+             (cat "test_android_leaf_s export audit table: " err))))
+
+  ;; A standalone-toolchain stub (clang under the names CMake looks for, plus an API header), so the tests can
+  ;; use CMake's built-in Android support with no NDK. "" when clang or make is missing.
+  (def- android-toolchain ((wd str)) -> str (!fs !exec)
+    (let* ((dir (sh/path-join wd "android-tc")) (clang (alh/find-tool "clang")) (mk (alh/find-tool "make")))
+      (if (or (null clang) (null mk)) ""
+        (progn
+          (sh/mkdir-p (sh/path-join dir "bin"))
+          (sh/mkdir-p (sh/path-join dir "sysroot/usr/include/android"))
+          (write-file (sh/path-join dir "sysroot/usr/include/android/api-level.h") "#define __ANDROID_API__ 29\n")
+          (sh/exec-cmd (list "ln" "-sf" clang (sh/path-join dir "bin/clang")) "")
+          (sh/exec-cmd (list "ln" "-sf" clang (sh/path-join dir "bin/aarch64-linux-android-gcc")) "")
+          (sh/exec-cmd (list "ln" "-sf" clang (sh/path-join dir "bin/x86_64-linux-android-gcc")) "")
+          dir))))
+
+  ;; Configure `base` for one Android ABI, the Gradle way (ANDROID_ABI, when `tc` is "") or through CMake's
+  ;; built-in Android support (CMAKE_SYSTEM_NAME and CMAKE_ANDROID_ARCH_ABI alone, no ANDROID_ABI).
+  (def- cmake-abi ((base (list str)) (abi str) (build str) (tc str)) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append base (append (list "-B" build "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+                                      (if (equal tc "")
+                                        (list "-DANDROID=1" (cat "-DANDROID_ABI=" abi))
+                                        (list "-G" "Unix Makefiles" "-DCMAKE_SYSTEM_NAME=Android" (cat "-DCMAKE_ANDROID_ARCH_ABI=" abi)
+                                              (cat "-DCMAKE_ANDROID_STANDALONE_TOOLCHAIN=" tc)
+                                              (cat "-DCMAKE_MAKE_PROGRAM=" (or (alh/find-tool "make") "make"))
+                                              "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY")))) ""))
+
+  ;; Occurrences of needle in hay, and the compile commands a CMake build directory exported ("" when it didn't).
+  (def- count-needle ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (let ((i (string-find hay needle pos)))
+      (if (< i 0) acc (count-needle hay needle (+ i (len needle)) (+ acc 1)))))
+  (def- compile-commands ((build str)) -> str !fs-ro
+    (let ((p (sh/path-join build "compile_commands.json"))) (if (sh/file-p p) (read-file p) "")))
+  (def- flagged-commands-p ((build str)) -> bool !fs-ro
+    (let ((cc (compile-commands build)))
+      (and (> (count-needle cc "\"command\":" 0 0) 0)
+           (= (count-needle cc " -mno-outline-atomics " 0 0) (count-needle cc "\"command\":" 0 0)))))
+
+  ;; Run touch_cli with argv `args` from the repository root (paths passed positionally, never interpolated).
+  (def- run-cli ((root str) (args (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root "build/alien-run" "--lib-dir" "lib"
+                               "examples/touch/touch_cli.aln") args) ""))
+
+  ;; First line of ls starting with prefix ("" when absent).
+  (def- line-with ((ls (list str)) (prefix str)) -> str
+    (cond ((null ls) "") ((s/starts-with (car ls) prefix) (car ls)) (t (line-with (cdr ls) prefix))))
+
+  ;; `touch_cli pack --target android` (Android Studio export): the arm64-only CMake compiles
+  ;; am_android_leaf_jni.c with -mno-outline-atomics and links am_android_leaf_s. The probe below then builds just
+  ;; that wrapper and leaf the same way, freestanding, so `--no-undefined` proves the class-cache compare-exchange
+  ;; needs no __aarch64_cas8_acq_rel; it is not the full NDK DSO, which only check-apk-export can build.
+  (def- check-studio-export ((root str) (wd str) (re str)) -> i64 (!io !fs-ro !exec)
+    (let* ((out (sh/path-join wd "studio"))
+           (pk (run-cli root (list "pack" "examples/touch/pulse_feed.aln" "--target" "android" "--out" out
+                                   "--name" "LeafWire")))
+           (main (sh/path-join out "android/src/main"))
+           (cm-path (sh/path-join main "cpp/CMakeLists.txt"))
+           (cm (if (sh/file-p cm-path) (s/split-lines (read-file cm-path)) nil))
+           (host-o (sh/path-join main "jni/alien_touch_runtime/am_android_leaf_s_android_arm64.o"))
+           (jc (sh/path-join main "cpp/am_android_leaf_jni.c"))
+           (ok-cm (and (= (at pk 0) 0) (sh/file-p host-o) (sh/file-p jc)
+                       (s/contains (if (sh/file-p (sh/path-join out "android/build.gradle"))
+                                     (read-file (sh/path-join out "android/build.gradle")) "")
+                                   "ndk { abiFilters 'arm64-v8a' }")
+                       (s/contains (line-with cm "add_library(alientouch SHARED ") " am_android_leaf_jni.c")
+                       (s/contains (line-with cm "target_compile_options(alientouch ") " -mno-outline-atomics")
+                       (s/contains (line-with cm "target_link_libraries(alientouch ")
+                                   "/am_android_leaf_s_android_arm64.o ")
+                       ;; Without the embed define the bridge holds no reference to the packed app, so
+                       ;; --gc-sections dropped it and the AAR shipped a library with no app in it.
+                       (s/contains (line-with cm "target_compile_definitions(alientouch ")
+                                   " ALIEN_TOUCH_ANDROID_EMBED_AOT)")
+                       (s/contains (line-with cm "target_compile_options(alientouch ") " -fvisibility=hidden ")
+                       (s/contains (line-with cm "target_link_options(alientouch ")
+                                   "-Wl,--gc-sections -Wl,--as-needed -Wl,--build-id=sha1 ")
+                       (s/contains (line-with cm "target_link_options(alientouch ")
+                                   "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/alientouch.map)")
+                       (equal (if (sh/file-p (sh/path-join main "cpp/alientouch.map"))
+                                (read-file (sh/path-join main "cpp/alientouch.map")) "")
+                              "{\n  global:\n    Java_com_alien_touch_*;\n  local:\n    *;\n};\n")))
+           (cc (alh/find-tool "clang"))
+           (lld (alh/find-tool "ld.lld")))
+      (cond
+        ((not ok-cm) (log-fail (cat "test_android_leaf_s Studio CMake wiring:\n" (at pk 1) (at pk 2))))
+        ((or (null cc) (null lld))
+         (log-skip "(Studio CMake wiring ok; freestanding wrapper+leaf probe): clang or ld.lld not found"))
+        (t
+         (let* ((obj (sh/path-join wd "studio_jni.o"))
+                (so (sh/path-join wd "libstudio_leaf.so"))
+                (tgt "--target=aarch64-linux-gnu")
+                (c1 (sh/exec-cmd (list cc tgt "-std=c11" "-O2" "-fPIC" "-ffreestanding" "-mno-outline-atomics"
+                                       "-Wall" "-Wextra" "-Werror" "-DALIEN_TOUCH_ANDROID_SHIM"
+                                       (cat "-I" main "/cpp") "-c" jc "-o" obj) ""))
+                (c2 (if (= (at c1 0) 0)
+                      (sh/exec-cmd (list cc tgt (cat "--ld-path=" lld) "-shared" "-nostdlib" "-Wl,--no-undefined"
+                                         obj host-o "-o" so) "") c1))
+                (od (outline-diag re (list obj host-o))))
+           (cond ((not (= (at c2 0) 0))
+                  (log-fail (cat "test_android_leaf_s Studio freestanding wrapper+leaf probe:\n" (at c2 2))))
+                 ((not (equal od ""))
+                  (log-fail (cat "test_android_leaf_s Studio wrapper+leaf objects: " od)))
+                 (t (check-exports re so t
+                      "Studio CMake wiring + freestanding wrapper+leaf AArch64 --no-undefined, unstripped objects"))))))))
+
+  ;; Configure the generated Studio CMake itself, both the Gradle way and through CMake's built-in Android
+  ;; support: arm64-v8a flags every compile command, and x86_64 is refused before the flag or objects are used.
+  (def- check-studio-cmake-abi ((wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cm (alh/find-tool "cmake")))
+      (if (null cm) (log-skip "(generated Studio CMake ABI configure): cmake not found")
+        (let* ((base (list cm "-S" (sh/path-join wd "studio/android/src/main/cpp"))) (tc (android-toolchain wd))
+               (arm (sh/path-join wd "studio-arm64")) (ra (cmake-abi base "arm64-v8a" arm ""))
+               (rx (cmake-abi base "x86_64" (sh/path-join wd "studio-x86") ""))
+               (barm (sh/path-join wd "studio-builtin-arm64"))
+               (rb (if (equal tc "") ra (cmake-abi base "arm64-v8a" barm tc)))
+               (rbx (if (equal tc "") rx (cmake-abi base "x86_64" (sh/path-join wd "studio-builtin-x86") tc))))
+          (cond
+            ((not (and (= (at ra 0) 0) (flagged-commands-p arm) (not (= (at rx 0) 0))
+                       (s/contains (cat (at rx 1) (at rx 2)) "alientouch requires arm64-v8a")))
+             (log-fail (cat "test_android_leaf_s generated Studio CMake ABI:\n" (at ra 1) (at ra 2) (at rx 1) (at rx 2))))
+            ((equal tc "") (log-skip "(generated Studio CMake built-in Android ABI): clang or make not found"))
+            ((not (and (= (at rb 0) 0) (flagged-commands-p barm) (not (= (at rbx 0) 0))
+                       (s/contains (cat (at rbx 1) (at rbx 2)) "alientouch requires arm64-v8a")))
+             (log-fail (cat "test_android_leaf_s generated Studio CMake built-in Android ABI:\n"
+                            (at rb 1) (at rb 2) (at rbx 1) (at rbx 2))))
+            (t (log-ok* (cat "generated Studio CMake: arm64-v8a flags every compile and x86_64 is refused, "
+                             "by ANDROID_ABI and by CMAKE_ANDROID_ARCH_ABI"))))))))
+
+  ;; With a real SDK 35/NDK/JDK, build a debug `android-apk` and audit its libalien_touch_jni.so in APK mode.
+  (def- check-apk-export ((root str) (wd str) (re str)) -> i64 (!io !fs-ro !exec)
+    (let ((uz (alh/find-tool "unzip")))
+      (if (or (equal (sh/getenv-or "ANDROID_HOME" "") "") (equal (sh/getenv-or "ANDROID_NDK_HOME" "") "")
+              (equal (sh/getenv-or "JAVA_HOME" "") "") (null uz))
+        (log-skip "(android-apk and full Studio NDK DSO links): SDK 35/NDK/JDK env or unzip missing")
+        (let* ((out (sh/path-join wd "apk"))
+               (b (run-cli root (list "build" "examples/touch/pulse_feed.aln" "--target" "android-apk" "--out" out)))
+               (x (if (= (at b 0) 0)
+                    (sh/exec-cmd (list uz "-o" (sh/path-join out "app.apk") "lib/arm64-v8a/libalien_touch_jni.so"
+                                       "-d" out) "") b)))
+          (if (= (at x 0) 0)
+            (check-exports re (sh/path-join out "lib/arm64-v8a/libalien_touch_jni.so") nil "android-apk debug APK")
+            (log-fail (cat "test_android_leaf_s android-apk build:\n" (at x 1) (at x 2))))))))
+
+  ;; One stand-in Android tool. It records every command line, copies a version script it's handed (and fails
+  ;; when that file isn't there, which is how a wrong name shows up), and writes the output each real tool
+  ;; would. llvm-strip replaces the library's contents, so a test can tell the stripped copy from the other one.
+  ;; zipalign writes the archive AM_FAKE_APK names and apksigner passes it on, so the CLI checks a real archive.
+  (def- fake-android-tool () -> str
+    (cat "#!/bin/sh\n"
+         "name=$(basename \"$0\")\n"
+         "{ echo ==CALL==; echo \"$name\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } >> \"$AM_FAKE_LOG\"\n"
+         "prev=\nout=\nlast=\n"
+         "for a in \"$@\"; do\n"
+         "  case $a in -Wl,--version-script=*) cp \"${a#*=}\" \"$AM_FAKE_LOG.map\" || exit 1 ;; esac\n"
+         "  case $prev in -o|--out|--file|--output) out=$a ;; esac\n"
+         "  prev=$a\n  last=$a\ndone\n"
+         "case $name in\n"
+         "  llvm-strip) printf stripped > \"$last\" ;;\n"
+         "  zipalign) [ \"$1\" = -c ] || cp \"$AM_FAKE_APK\" \"$last\" ;;\n"
+         "  apksigner) [ -z \"$out\" ] || cp \"$last\" \"$out\" ;;\n"
+         "  aapt2) prev=; for a in \"$@\"; do [ \"$prev\" != --manifest ] || cp \"$a\" \"$AM_FAKE_LOG.xml\"; prev=$a; done ;;\n"
+         "  d8) printf dex > \"$out/classes.dex\" ;;\n"
+         "  javac|keytool) ;;\n"
+         "  *) [ -n \"$out\" ] && printf 'fake-%s' \"$name\" > \"$out\" ;;\n"
+         "esac\nexit 0\n"))
+
+  ;; Install the stand-in under each name in dir, and return true when every copy is executable.
+  (def- install-fake-tools ((dir str) (names (list str))) -> bool (!fs !fs-ro !exec)
+    (if (null names)
+      t
+      (let ((path (sh/path-join dir (car names))))
+        (and (sh/mkdir-p dir)
+             (write-file path (fake-android-tool))
+             (= (at (sh/exec-cmd (list "chmod" "+x" path) "") 0) 0)
+             (install-fake-tools dir (cdr names))))))
+
+  ;; True when the recorded link call carries exactly what the APK library needs. The CLI writes the script
+  ;; in its build directory, three folders above the library it links, so this works the expected path out
+  ;; from the output rather than trusting the recorded flag: the same file name somewhere else fails.
+  ;; linker_args expands -Wl lists and -Xlinker pairs and makes one dash and two the same, so neither can
+  ;; hide a second script or a cancellation.
+  (def- apk-link-ok ((args (list str))) -> bool
+    (let* ((lib (la/arg-after args "-o"))
+           (dir (sh/dirname (sh/dirname (sh/dirname (sh/dirname lib))))))
+      (and (s/ends-with lib "/payload/lib/arm64-v8a/libalien_touch_jni.so")
+           (la/sections-ok args)
+           (la/link-ok args (cat dir "/alien_touch_jni.map")
+                       (list "-shared" "L:--build-id=sha1" "L:--as-needed" "L:--no-undefined"
+                             "L:--soname" "L:libalien_touch_jni.so"
+                             "-DALIEN_TOUCH_ANDROID_EMBED_AOT" "-DALIEN_TOUCH_RELEASE")
+                       (list "max-page-size=16384")))))
+
+  ;; One release APK build of PulseFeed into out, with the stand-in toolchain in env.
+  (def- fake-apk-build ((root str) (env (list (pair str str))) (out str)) -> (tuple i64 str str) !exec
+    (sh/exec-env env (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root "build/alien-run"
+                           "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
+                           "examples/touch/pulse_feed.aln" "--target" "android-apk" "--release" "--out" out) ""))
+
+  ;; Install the stand-in SDK, NDK and JDK under base, and return the environment a build needs, or nil.
+  (def- fake-android-env ((base str)) -> (? (list (pair str str))) (!fs !fs-ro !exec)
+    (let* ((sdk (sh/path-join base "sdk")) (ndk (sh/path-join base "ndk")) (jdk (sh/path-join base "jdk"))
+           (bin (sh/path-join ndk "toolchains/llvm/prebuilt/linux-x86_64/bin"))
+           (ks (sh/path-join base "release.p12")) (nm (sh/path-join base "llvm-nm"))
+           (ready (and (install-fake-tools bin (list "aarch64-linux-android29-clang" "llvm-strip"))
+                       (install-fake-tools (sh/path-join sdk "build-tools/35.0.0") (list "d8" "aapt2" "zipalign" "apksigner"))
+                       (install-fake-tools (sh/path-join jdk "bin") (list "javac" "jar" "keytool"))
+                       (sh/mkdir-p (sh/path-join sdk "platforms/android-35"))
+                       (write-file (sh/path-join sdk "platforms/android-35/android.jar") "platform")
+                       (write-file ks "keystore")
+                       (write-file nm "#!/bin/sh\necho '0000 T Java_com_alien_touch_AlienJniBridge_nativeCreate'\n")
+                       (= (at (sh/exec-cmd (list "chmod" "+x" nm) "") 0) 0))))
+      (if ready
+        (list (cons "ANDROID_HOME" sdk) (cons "ANDROID_NDK_HOME" ndk) (cons "JAVA_HOME" jdk)
+              (cons "TOUCH_LLVM_NM" nm) (cons "TOUCH_KEYSTORE" ks) (cons "TOUCH_KEY_ALIAS" "release")
+              (cons "TOUCH_STORE_PASS" "stand-in") (cons "AM_FAKE_LOG" (sh/path-join base "tools.log"))
+              (cons "AM_FAKE_APK" (sh/path-join base "aligned.apk")))
+        nil)))
+
+  ;; One release APK build under strace, which fails every rename touching victim with EIO and writes the
+  ;; trace to trace-p. That is the failure a caller can't arrange with directories or permissions, and it's
+  ;; the one that used to leave new symbols beside an old APK.
+  (def- fake-apk-build-failing-rename ((root str) (env (list (pair str str))) (out str) (victim str) (trace-p str))
+      -> (tuple i64 str str) !exec
+    (sh/exec-env env (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root "strace" "-f"
+                           "--quiet=all" "-o" trace-p "-P" victim "-e" "inject=renameat:error=EIO"
+                           "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
+                           "examples/touch/pulse_feed.aln" "--target" "android-apk" "--release" "--out" out) ""))
+
+  ;; True when one trace line shows the injected EIO on a rename whose destination is victim. Without this a
+  ;; strace that never started the CLI, because an option was wrong, would leave the old pair in place and
+  ;; the test would call that a rollback.
+  (def- injected-rename-p ((lines (list str)) (victim str)) -> bool
+    (and (pairp lines)
+         (or (and (s/contains (car lines) "renameat(")
+                  (s/contains (car lines) (cat "\"" victim "\""))
+                  (s/contains (car lines) "= -1 EIO")
+                  (s/contains (car lines) "INJECTED"))
+             (injected-rename-p (cdr lines) victim))))
+
+  ;; A previous release pair in out, then a build whose rename of victim-name fails. The build must fail and
+  ;; both previous files must still be exactly what they were.
+  (def- check-rename-failure ((root str) (fenv (list (pair str str))) (base str) (name str) (victim-name str))
+      -> i64 (!io !fs !fs-ro !exec)
+    (let* ((out (sh/path-join base name)) (apk (sh/path-join out "app.apk"))
+           (syms (sh/path-join out "libalien_touch_jni.so.unstripped")))
+      (sh/mkdir-p out)
+      (write-file apk "previous-apk") (write-file syms "previous-symbols")
+      (let* ((victim (sh/path-join out victim-name)) (trace-p (cat out ".trace"))
+             (r (fake-apk-build-failing-rename root fenv out victim trace-p))
+             (trace (if (sh/file-p trace-p) (read-file trace-p) "")))
+        (gate! (and (not (= (at r 0) 0))
+                    (injected-rename-p (s/split-lines trace) victim)
+                    (or (s/contains (at r 2) (cat "cannot publish " victim))
+                        (s/contains (at r 1) (cat "cannot publish " victim)))
+                    (equal (if (sh/file-p apk) (read-file apk) "") "previous-apk")
+                    (equal (if (sh/file-p syms) (read-file syms) "") "previous-symbols"))
+               (cat "(EIO renaming " victim-name ": the previous APK and symbols both survive)")
+               (cat "test_android_leaf_s rename failure " victim-name ": rc=" (str (at r 0)) " " (at r 1) (at r 2)
+                    " apk=" (if (sh/file-p apk) (read-file apk) "<gone>")
+                    " syms=" (if (sh/file-p syms) (read-file syms) "<gone>") " trace=" trace)))))
+
+  ;; Both rename failures, or one skip when strace isn't here to inject them.
+  (def- check-rename-failures ((root str) (fenv (list (pair str str))) (base str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null (alh/find-tool "strace"))
+      (progn (print "[SKIP] test_android_leaf_s (APK pair rename failures): strace not found") 1)
+      (chain-ok! (check-rename-failure root fenv base "out-eio-symbols" "libalien_touch_jni.so.unstripped")
+                 (check-rename-failure root fenv base "out-eio-apk" "app.apk"))))
+
+  ;; Build a release APK against a stand-in SDK, NDK and JDK, twice. Nothing really links, so the recorded
+  ;; compiler line is the evidence: it has to carry section collection, visibility and per-function sections,
+  ;; and the version script it names has to exist with exactly the JNI names plus the AOT registry entry point.
+  ;; The second build puts a directory where the unstripped library belongs, beside an APK from an earlier
+  ;; release, and that APK has to survive untouched. So it must when the archive holds a compressed library, which
+  ;; the stand-in zipalign -c accepts, as the real one does.
+  (def- check-fake-apk ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((base (sh/path-join wd "fake-android"))
+           (fenv (fake-android-env base))
+           (out (sh/path-join base "out"))
+           (out2 (sh/path-join base "out-blocked"))
+           (log-p (sh/path-join base "tools.log"))
+           (lib (lambda ((method i64)) (af/apk (list (af/make-item (af/so-name) method (af/elf 0 0 16384) 16384 0)) 64 "")))
+           (_ (write-file (sh/path-join base "aligned.apk") (funcall lib 0)))
+           (r1 (if (null fenv) (vec -1 "" "stand-in toolchain setup failed") (fake-apk-build root fenv out)))
+           (log-t (if (sh/file-p log-p) (read-file log-p) ""))
+           (calls (la/arg-calls (s/split-lines log-t) nil nil))
+           (cc-args (la/call-with calls "aarch64-linux-android29-clang"))
+           (strip-args (la/call-with calls "llvm-strip"))
+           (map-t (if (sh/file-p (cat log-p ".map")) (read-file (cat log-p ".map")) "")))
+      (sh/mkdir-p (sh/path-join out2 "libalien_touch_jni.so.unstripped"))
+      (write-file (sh/path-join out2 "app.apk") "previous-apk")
+      (let* ((r2 (if (= (at r1 0) 0) (fake-apk-build root fenv out2) r1))
+             (_1 (write-file (sh/path-join base "aligned.apk") (funcall lib 8)))
+             (r3 (if (= (at r1 0) 0) (fake-apk-build root fenv out) r1))
+            (_2 (write-file (sh/path-join base "aligned.apk") (funcall lib 0)))
+             (xml (if (sh/file-p (cat log-p ".xml")) (read-file (cat log-p ".xml")) ""))
+             (syms (sh/path-join out "libalien_touch_jni.so.unstripped"))
+             (built (gate! (and (not (null fenv)) (= (at r1 0) 0) (sh/file-p (sh/path-join out "app.apk"))
+                   (equal (if (sh/file-p syms) (read-file syms) "") "fake-aarch64-linux-android29-clang")
+                   (not (null strip-args)) (la/arg-in "--strip-unneeded" strip-args)
+                   (equal map-t (cat "{\n  global:\n    Java_com_alien_touch_*;\n"
+                                     "    am_jni_register_aot_vtable;\n  local:\n    *;\n};\n"))
+                   (not (null cc-args)) (apk-link-ok cc-args)
+                   (la/selfcheck)
+                   (not (= (at r2 0) 0))
+                   (= (at r3 0) 1) (s/contains (at r3 2) "is compressed") (equal (read-file (sh/path-join out "app.apk")) (funcall lib 0))
+                   (s/contains xml "android:extractNativeLibs=\"false\"")
+                   (equal (read-file (sh/path-join out2 "app.apk")) "previous-apk"))
+              (cat "(stand-in release APK: recorded link flags and version script, extractNativeLibs=false; a blocked symbols "
+                   "path and a compressed library keep the old pair)")
+              (cat "test_android_leaf_s stand-in release APK:\n" (at r1 1) (at r1 2) "\nlog=" log-t "\nmap=" map-t
+                   "\nblocked rc=" (str (at r2 0)) " " (at r2 2) "\ncompressed rc=" (str (at r3 0)) " " (at r3 2) "\nxml=" xml))))
+        (if (< built 0) built (let ((rc (check-rename-failures root fenv base)))
+                                (if (< rc 0) -1 (+ built rc)))))))
+
+  ;; The argument lists of the recorded jar --update calls, without the words of drop.
+  (def- jar-cmds ((calls (list (list str))) (drop (list str))) -> (list (list str))
+    (cond ((null calls) nil)
+          ((and (la/arg-in "--update" (car calls)) (equal (car (car calls)) "jar"))
+           (cons (without (cdr (car calls)) drop) (jar-cmds (cdr calls) drop)))
+          (t (jar-cmds (cdr calls) drop))))
+  (def- without ((xs (list str)) (drop (list str))) -> (list str)
+    (cond ((null xs) nil) ((member (car xs) drop) (without (cdr xs) drop)) (t (cons (car xs) (without (cdr xs) drop)))))
+
+  ;; The jar commands the CLI ran, repeated with a real JDK's jar, must give an archive that passes once aligned, and must
+  ;; fail for the right reason without --no-compress. Only zipalign itself is a model here.
+  (def- check-apk-jar ((wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((home (sh/getenv-or "JAVA_HOME" "")) (jar (if (sh/exec-p (cat home "/bin/jar")) (cat home "/bin/jar") (sh/which "jar")))
+           (log-p (sh/path-join wd "fake-android/tools.log")) (calls (la/arg-calls (s/split-lines (if (sh/file-p log-p) (read-file log-p) "")) nil nil)))
+      (if (null jar) (log-skip "(APK built by the real jar): jar not found")
+        (let ((good (af/replay-jar jar (sh/path-join wd "jar-ok") (jar-cmds calls nil)))
+              (bad (af/replay-jar jar (sh/path-join wd "jar-bad") (jar-cmds calls (list "--no-compress")))))
+          (gate! (and (not (null (jar-cmds calls nil))) (equal good "") (s/contains bad "is compressed"))
+                 "(APK built by the real jar: library stored and aligned, and refused when compressed)"
+                 (cat "test_android_leaf_s APK built by the real jar: '" good "', without --no-compress '" bad "'"))))))
+
+  ;; touch_cli wiring gate: export audit table, source wiring, Studio CMake probe, and the SDK-gated APK link.
+  (def run-cli-checks ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
+    (chain-ok! (check-export-audit-cases) (check-cli-wiring root)
+               (check-studio-export root wd re) (check-studio-cmake-abi wd) (check-fake-apk root wd) (check-apk-jar wd)
+               (check-apk-export root wd re)))
+
+  ;; Empty placeholder file wd/name for a prebuilt CMake input; returns `-D<var>=<path>`, plus leaf-obj table builder.
+  (def- prebuilt-arg ((wd str) (var str) (name str)) -> str !fs
+    (let ((p (sh/path-join wd name))) (progn (write-file p "") (cat "-D" var "=" p))))
+
+  (def- prebuilt-leaf-objs ((wd str) (ks (list (pair str str))) (acc (list str))) -> (list str) !fs
+    (if (null ks) (reverse acc)
+      (let ((k (car ks)))
+        (prebuilt-leaf-objs wd (cdr ks)
+          (cons (prebuilt-arg wd (cat "ALIEN_TOUCH_" (car k) "_LEAF_OBJ") (cat "am_" (cdr k) "_leaf_s.o")) acc)))))
+
+  ;; Prebuilt-only CMake configure: every leaf object, both pre-generated JNI C files and NO ALIEN_COMPILER /
+  ;; ALIEN_RUNNER must configure; dropping the host JNI C must fail closed naming ALIEN_TOUCH_HOST_LEAF_JNI_C.
+  (def check-cmake-prebuilt ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cm (alh/find-tool "cmake")))
+      (if (null cm) (log-skip "(prebuilt-only CMake configure): cmake not found")
+        (let* ((pd (sh/path-join wd "prebuilt")) (_ (sh/mkdir-p pd))
+               (_ (write-file (sh/path-join pd "am_sdk_leaf_s.h") ""))
+               (objs (prebuilt-leaf-objs pd
+                       (list (cons "JNI" "jni") (cons "SDK" "sdk") (cons "CORE" "core")
+                             (cons "CORE_AOT" "core_aot") (cons "ANIM" "anim") (cons "LAYOUT" "layout")
+                             (cons "RECONCILE" "reconcile") (cons "VM" "vm") (cons "CODEC" "codec")
+                             (cons "CORE_RELOAD" "core_reload") (cons "RELOAD" "reload")) nil))
+               (base (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk")
+                                   (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien"))
+                                   (cat "-DALIEN_RUNNER=" (sh/path-join wd "missing/alien-run")))
+                             (append objs (list (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")
+                                                (prebuilt-arg pd "ALIEN_TOUCH_SDK_JNI_C" "am_sdk_jni.c")))))
+               (host-c (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_JNI_C" "am_android_leaf_jni.c"))
+               (ok (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-ok") host-c)) ""))
+               (full (append base (list host-c))) (tc (android-toolchain wd))
+               (arm (sh/path-join wd "cmake-arm64")) (ra (cmake-abi full "arm64-v8a" arm ""))
+               (x86 (sh/path-join wd "cmake-x86")) (rx (cmake-abi full "x86_64" x86 ""))
+               (barm (sh/path-join wd "cmake-builtin-arm64"))
+               (rb (if (equal tc "") ra (cmake-abi full "arm64-v8a" barm tc)))
+               (bx86 (sh/path-join wd "cmake-builtin-x86"))
+               (rbx (if (equal tc "") rx (cmake-abi full "x86_64" bx86 tc)))
+               (no (sh/exec-cmd (append base (list "-B" (sh/path-join wd "cmake-no"))) "")))
+          (cond
+            ((not (= (at ok 0) 0))
+             (log-fail (cat "test_android_leaf_s prebuilt-only CMake configure:\n" (at ok 1) (at ok 2))))
+            ((or (= (at no 0) 0) (not (s/contains (cat (at no 1) (at no 2)) "ALIEN_TOUCH_HOST_LEAF_JNI_C")))
+             (log-fail (cat "test_android_leaf_s CMake without host JNI C must fail closed:\n" (at no 1) (at no 2))))
+            ((not (and (= (at ra 0) 0) (flagged-commands-p arm) (= (at rx 0) 0)
+                       (not (s/contains (compile-commands x86) " -mno-outline-atomics "))))
+             (log-fail (cat "test_android_leaf_s SDK CMake -mno-outline-atomics must be Android arm64 only:\n"
+                            (at ra 1) (at ra 2) (at rx 1) (at rx 2))))
+            ((equal tc "") (log-skip "(SDK CMake built-in Android ABI): clang or make not found"))
+            ((not (and (= (at rb 0) 0) (flagged-commands-p barm) (= (at rbx 0) 0)
+                       (not (s/contains (compile-commands bx86) " -mno-outline-atomics "))))
+             (log-fail (cat "test_android_leaf_s SDK CMake built-in Android ABI:\n"
+                            (at rb 1) (at rb 2) (at rbx 1) (at rbx 2))))
+            (t (log-ok* (cat "prebuilt-only CMake configure: no ALIEN_COMPILER/ALIEN_RUNNER, "
+                             "-mno-outline-atomics on Android arm64 only, by ANDROID_ABI and "
+                             "CMAKE_ANDROID_ARCH_ABI")))))))))
