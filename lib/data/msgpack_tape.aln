@@ -67,6 +67,24 @@
                (let ((b (byte s i)))
                  (if (fx< b 128) (mp-utf8-loop s (fx+ i 1) end)
                    (let ((k (scan/utf8-len s i end))) (and (fx> k 0) (mp-utf8-loop s (fx+ i k) end))))))))))
+  ;; Skips 64 in-bounds ASCII bytes per step, then validates the first mixed
+  ;; block or tail with the scalar UTF-8 rules.
+  (def- mp-utf8-chunks ((s str) (i i64) (end i64)) -> bool
+    (if (and (fx<= (fx+ i 64) end)
+             (u64= (u64-and (u64-hi80)
+                     (u64-or (u64-or (u64-or (bytes-u64-at s i) (bytes-u64-at s (fx+ i 8)))
+                                     (u64-or (bytes-u64-at s (fx+ i 16)) (bytes-u64-at s (fx+ i 24))))
+                             (u64-or (u64-or (bytes-u64-at s (fx+ i 32)) (bytes-u64-at s (fx+ i 40)))
+                                     (u64-or (bytes-u64-at s (fx+ i 48)) (bytes-u64-at s (fx+ i 56)))))) 0))
+      (mp-utf8-chunks s (fx+ i 64) end)
+      (mp-utf8-loop s i end)))
+  ;; A suffix-wide scan can inspect at most twice the span length. Earlier
+  ;; spans use bounded word loads so consecutive strings take linear time.
+  (def- mp-utf8-long ((s str) (i i64) (end i64)) -> bool
+    (or (and (fx> (fx- end i) 64)
+             (fx<= (fx- (len s) end) (fx- end i))
+             (fx>= (bytes-find-non-ascii s i) end))
+        (mp-utf8-chunks s i end)))
   ;; Validates UTF-8 on pre-bounds-checked s[p..p+n) with inline <=48B 8-byte u64 SWAR ASCII fast path.
   (def- mp-utf8-fast ((s str) (p i64) (n i64)) -> bool
     (let ((end (fx+ p n)))
@@ -94,7 +112,7 @@
                      (mp-utf8-loop s (fx- end 16) end))
                  (mp-utf8-loop s (fx+ p 16) end)))
              (mp-utf8-loop s p end))))
-        (t (mp-utf8-loop s p end)))))
+        (t (mp-utf8-long s p end)))))
   ;; Inline SWAR UTF-8 validator for pre-bounds-checked spans, delegating to mp-utf8-fast.
   (defmacro span-utf8? (s p n) `(mp-utf8-fast ,s ,p ,n))
   ;; Pushes a validated 1..8 byte fixstr inline using word stores; caller checked n in [1..8] and UTF-8/budget.
@@ -117,7 +135,7 @@
       (cond
         ((or (fx< n 0) (fx< p 0) (fx> p slen) (fx> n (fx- slen p))) nil)
         ((fx= n 0) t)
-        (t (mp-utf8-loop s p (fx+ p n))))))
+        (t (mp-utf8-long s p (fx+ p n))))))
   ;; Validates RFC 3629 UTF-8 across a whole string, using inline SWAR for short strings and SIMD for longer ones.
   (def valid-utf8-str? ((s str)) -> bool
     (let ((n (string-length s))) (if (fx<= n 16) (span-utf8? s 0 n) (scan/valid-utf8-p s))))
@@ -875,8 +893,8 @@
   ;; Tail-called cold tape doubler outside mp-tape-loop so the hot loop stays 100% zero-alloc and single-value (__pwf!).
   (def- mp-tape-grow ((tv !i64-vec) (stk !i32-vec) (s str) (limit i64) (p i64) (ti i64) (sz i64) (left i64) (top i64) (prev i64) (sp-d i64)) -> MpTapeRes
     (let ((cap (i64-vec-len tv)))
-      (if (fx> cap 16777216) (mp-tape-err 0)
-        (let* ((ncap (fxshl cap 1)) ((tv2 !i64-vec) (copy-i64 tv (i64-vec-make ncap 0) 0 ti)))
+      (if (fx>= cap 33554432) (mp-tape-err 0)
+        (let* ((ncap (cap-at (fxshl cap 1) 33554432)) ((tv2 !i64-vec) (copy-i64 tv (i64-vec-make ncap 0) 0 ti)))
           (mp-tape-loop tv2 stk s limit p ti sz left top prev sp-d)))))
   ;; Inline next-top transition for mp-tape-loop: stays inside writable-versioned self-tail loop (-1 done, -2 pop).
   (defmacro mp-dec-next (tv1 stk s limit p1 ti1 sz1 k1 top prev sp-d)
@@ -931,12 +949,12 @@
       (218 (if (fx> (fx+ q 2) limit) (values -1 0 0 0 0 0)
              (let* ((n (bytes-u16be-at s q)) (st (fx+ q 2)) (end (fx+ st n)))
                (cond ((fx> end limit) (values (if (fx> n bcap) -4 -1) 0 0 0 0 0))
-                     ((and utf8 (fx> n 0) (not (mp-utf8-loop s st end))) (values -5 0 0 0 0 0))
+                     ((and utf8 (fx> n 0) (not (mp-utf8-long s st end))) (values -5 0 0 0 0 0))
                      (t (values end (fx+ n (len-head n 32 t)) 1 (fxor 8 (fxor (fxshl n 4) (fxshl st 32))) 0 0))))))
       (219 (if (fx> (fx+ q 4) limit) (values -1 0 0 0 0 0)
              (let* ((n (bytes-u32be-at s q)) (st (fx+ q 4)) (end (fx+ st n)))
                (cond ((fx> end limit) (values (if (fx> n bcap) -4 -1) 0 0 0 0 0))
-                     ((and utf8 (fx> n 0) (not (mp-utf8-loop s st end))) (values -5 0 0 0 0 0))
+                     ((and utf8 (fx> n 0) (not (mp-utf8-long s st end))) (values -5 0 0 0 0 0))
                      (t (values end (fx+ n (len-head n 32 t)) 1 (fxor 8 (fxor (fxshl n 4) (fxshl st 32))) 0 0))))))
       (220 (if (fx> (fx+ q 2) limit) (values -1 0 0 0 0 0) (let ((n (bytes-u16be-at s q))) (values (fx+ q 2) (len-head n 16 nil) 4 n 0 0))))
       (221 (if (fx> (fx+ q 4) limit) (values -1 0 0 0 0 0) (let ((n (bytes-u32be-at s q))) (values (fx+ q 4) (len-head n 16 nil) 4 n 0 0))))
@@ -1268,8 +1286,8 @@
   ;; Tail-called cold tape doubler for mp-arr-map-scan (<=18 doublings max) so fast array scanner stays zero-alloc.
   (def- mp-arr-map-grow ((tv !i64-vec) (s str) (pt i64) (szm i64) (lr i64)) -> MpTapeRes
     (let ((cap (i64-vec-len tv)))
-      (if (fx> cap 16777216) (mp-tape-err 0)
-        (let* ((ncap (fxshl cap 1)) ((tv2 !i64-vec) (copy-i64 tv (i64-vec-make ncap 0) 0 (fxshr pt 27))))
+      (if (fx>= cap 33554432) (mp-tape-err 0)
+        (let* ((ncap (cap-at (fxshl cap 1) 33554432)) ((tv2 !i64-vec) (copy-i64 tv (i64-vec-make ncap 0) 0 (fxshr pt 27))))
           (mp-arr-map-scan tv2 s pt szm lr)))))
   ;; Zero-copy one-way map-boundary handoff from mp-arr-map-scan into general mp-tape-loop (exact i32 stack reconstruction).
   (def- mp-arr-handoff ((tv !i64-vec) (s str) (pt i64) (szm i64) (lr i64)) -> MpTapeRes
@@ -1322,14 +1340,19 @@
         ((or (fx< n 0) (fx> n (string-length s))) (res/Err (decode-error -1)))
         ((or (fx> n 67108864) (fx< dcap 0) (fx> dcap 128) (fx< icap 0) (fx> icap 200000) (fx< bcap 0) (fx> bcap 67108864)) (res/Err ""))
         (t
-         (let* ((est (fx/ n 36)) (cap (cond ((fx< est 64) 64) ((fx> est 262144) 262144) (t est)))
+         (let* ((est (fx/ n 36))
                 (fl0 (fxor (if utf8 1 0) (fxor (if uniq 2 0) 4)))
                 (b0 (if (fx>= n 16) (byte s 0) 0))
                 (q0 (cond ((and (fx> b0 144) (fx< b0 160)) 1) ((fx= b0 220) 3) ((fx= b0 221) 5) (t 0)))
-                (fast? (and (fx> q0 0) (fx= n (string-length s)) (fx>= dcap 2) (fx> icap 1) (fx= bcap 67108864)
+                (cnt (case q0 (1 (fx- b0 144)) (3 (bytes-u16be-at s 1)) (5 (bytes-u32be-at s 1)) (else 0)))
+                ;; Reserve one word per child plus the root and four spare
+                ;; words when the declared count fits the wire and budgets.
+                (bounded-array? (and (fx> cnt 0) (fx> dcap 0) (fx<= cnt (fx- icap 1)) (fx<= cnt (fx- n q0))))
+                (base-cap (if (fx< est 64) 64 (cap-at est 262144)))
+                (cap (if (and bounded-array? (fx> (fx+ cnt 5) base-cap)) (fx+ cnt 5) base-cap))
+                (fast? (and bounded-array? (fx= n (string-length s)) (fx>= dcap 2) (fx= bcap 67108864)
                             (fx< (fx+ q0 2) n) (fx>= (byte s q0) 132) (fx< (byte s q0) 144) (fx= (byte s (fx+ q0 1)) 162)))
-                (cnt (if fast? (cond ((fx= q0 1) (fx- b0 144)) ((fx= q0 3) (bytes-u16be-at s 1)) (t (bytes-u32be-at s 1))) 0))
-                (r (if (and fast? (fx> cnt 0) (fx<= cnt (fx- icap 1)) (fx<= cnt (fx- n q0)))
+                (r (if fast?
                      (let* ((ic0 (fx- icap 1))
                             (szm0 (fxor (len-head cnt 16 nil) (fxor (fxshl ic0 27) (fxor 70368744177664 (fxor (fxshl dcap 48) (fxshl fl0 56))))))
                             ((tv0 !i64-vec) (put (i64-vec-make cap 0) 0 (fxor 10 (fxshl cnt 4)))))

@@ -525,6 +525,22 @@
 (def- rep-x-loop ((n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (rep-x-loop (fx- n 1) (strbuf-push-byte! sb 120))))
 
+;; Validates long text at several offsets without treating the backing bytes as text.
+(def- long-text-tape-regression? () -> bool
+  (let* ((pad (rep-x-loop 32768 (strbuf-new 32768)))
+         (special (wire (list 0 34 92 195 169)))
+         (bad (wire (list 195)))
+         (first (cat (wire (list 147 218 128 0)) pad))
+         (second (cat (wire (list 218 128 5)) pad special))
+         (bin (wire (list 196 1 255)))
+         (good (cat first second bin))
+         (broken (cat first (wire (list 218 128 1)) pad bad bin)))
+    (and (match (mp/mp-decode good) ((res/Ok v) (enc? v good)) (_ nil))
+         (equal (mp/mp-decode broken) (res/Err "msgpack: invalid UTF-8"))
+         (equal (mp/mp-decode (cat first second (wire (list 196 1)))) (res/Err "msgpack: truncated input"))
+         (mt/valid-utf8-span? (cat bad pad bad) 1 32768)
+         (not (mt/valid-utf8-span? (cat pad bad) 0 32769)))))
+
 ;; Adversarial regression check for Lean-verified msgpack_checked/msgpack-ext-hdr-size boundaries and off-by-1 budgets.
 (def- ext-hdr-one? ((n i64) (want-hdr i64)) -> bool
   (let* ((body (rep-x-loop n (strbuf-new n)))
@@ -682,6 +698,7 @@
     ((not (ext-tape-wrap-regression?)) "FAIL ext tape 61-bit wraparound regression")
     ((not (deep-wide-to-json-regression?)) "FAIL deep-wide mp-to-json O(N) regression")
     ((not (forged-tape-bounds-regression?)) "FAIL forged tape bounds regression")
+    ((not (long-text-tape-regression?)) "FAIL long text tape regression")
     ((not (ext-hdr-size-checked-regression?)) "FAIL ext-hdr-size checked regression")
     ((not (wire-tape-regressions?)) "FAIL wire tape regressions")
     (t "ALL_TESTS_PASSED")))
