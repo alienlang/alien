@@ -198,6 +198,16 @@
               (intact? nodes 308 "VERIFIED") (intact? nodes 406 "#123")
               (intact? nodes 408 "VERIFIED")))))))
 
+;; An explicit size only counts when flex layout can't shrink or rebase it away.
+(def- touch-target-flex () -> bool
+  (let ((fixed (ui/style-with-size (ui/default-style) 704 704))
+        (floor (ui/style-with-min (ui/default-style) 704 704)))
+    (and (not (gh/hud-touch-target-ok? (ui/v-button 1 fixed "a" 1)))
+         (gh/hud-touch-target-ok? (ui/v-button 2 (ui/style-with-flex fixed 0 0 -1) "b" 2))
+         (not (gh/hud-touch-target-ok? (ui/v-button 3 (ui/style-with-flex fixed 0 0 0) "c" 3)))
+         (gh/hud-touch-target-ok? (ui/v-button 4 (ui/style-with-flex fixed 0 0 704) "d" 4))
+         (gh/hud-touch-target-ok? (ui/v-button 5 (ui/style-with-flex floor 0 1 0) "e" 5)))))
+
 ;; Return the index of the first failed group.
 (def main () -> i64
   (cond
@@ -208,4 +218,5 @@
     ((not (viewport 358)) 5)
     ((not (viewport 390)) 6)
     ((not (long-labels)) 7)
+    ((not (touch-target-flex)) 8)
     (t 0)))

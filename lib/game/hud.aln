@@ -98,16 +98,20 @@
         (t (cat (str (fx/ b 1048576)) " MB")))))
 
   ;; Verify that a VNode's style meets the >= 44 pt (704 Q4) touch-target rule on both axes.
+  ;; An explicit size counts only when layout can't shrink or rebase it; a minimum always holds.
   (def hud-touch-target-ok? ((vn ui/VNode)) -> bool
     (let* ((st (ui/vnode-style vn))
            (h (ui/style-h-q4 st))
            (mh (ui/style-min-h-q4 st))
            (w (ui/style-w-q4 st))
-           (mw (ui/style-min-w-q4 st)))
+           (mw (ui/style-min-w-q4 st))
+           (basis (ui/style-flex-basis-q4 st))
+           (fixed (and (fx= (ui/style-flex-shrink st) 0)
+                       (or (fx= basis -1) (fx>= basis (HUD-MIN-TOUCH-Q4))))))
       (and (fx>= (ui/style-max-h-q4 st) (HUD-MIN-TOUCH-Q4))
            (fx>= (ui/style-max-w-q4 st) (HUD-MIN-TOUCH-Q4))
-           (or (fx>= h (HUD-MIN-TOUCH-Q4)) (fx>= mh (HUD-MIN-TOUCH-Q4)))
-           (or (fx>= w (HUD-MIN-TOUCH-Q4)) (fx>= mw (HUD-MIN-TOUCH-Q4))))))
+           (or (fx>= mh (HUD-MIN-TOUCH-Q4)) (and fixed (fx>= h (HUD-MIN-TOUCH-Q4))))
+           (or (fx>= mw (HUD-MIN-TOUCH-Q4)) (and fixed (fx>= w (HUD-MIN-TOUCH-Q4)))))))
 
   ;; Attach semantic test-id and accessibility label to any VNode.
   (def- with-a11y ((vn ui/VNode) (tid str) (label str)) -> ui/VNode
