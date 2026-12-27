@@ -417,9 +417,10 @@
 
   ;; Noncontiguous/tail copy field decoder for the final < 8 bytes of a delta stream.
   (def- sparse-copy-field ((s str) (p i64) (mask i64) (shift i64) (v i64)) -> i64
-    (cond ((fx= mask 0) v)
-          ((fx= (fxand mask 1) 0) (sparse-copy-field s p (fxshr mask 1) (fx+ shift 8) v))
-          (t (sparse-copy-field s (fx+ p 1) (fxshr mask 1) (fx+ shift 8) (fxor v (fxshl (byte s p) shift))))))
+    (if (fx= mask 0) v
+      (let ((present (fxand mask 1)))
+        (sparse-copy-field s (fx+ p present) (fxshr mask 1) (fx+ shift 8)
+          (if (fx= present 0) v (fxor v (fxshl (byte s p) shift)))))))
 
   ;; Inline fast copy+fused-insert step for common Git delta opcodes (147+ins8, 176+ins8, 179+ins4; zero bounds dup).
   (defmacro delta-copy-fast! (out base delta off size p1 dlen rem-out ins-k)

@@ -112,14 +112,9 @@
 
   ;; Check whether all four bytes of an index extension signature at raw[pos..pos+4) are printable ASCII.
   (def- valid-ext-sig? ((raw str) (pos i64)) -> bool
-    (let ((b0 (byte raw pos))
-          (b1 (byte raw (fx+ pos 1)))
-          (b2 (byte raw (fx+ pos 2)))
-          (b3 (byte raw (fx+ pos 3))))
-      (and (fx>= b0 32) (fx<= b0 126)
-           (fx>= b1 32) (fx<= b1 126)
-           (fx>= b2 32) (fx<= b2 126)
-           (fx>= b3 32) (fx<= b3 126))))
+    (let ((w (bytes-u32-at raw pos)))
+      ;; Each in-range lane can subtract 0x20 and be subtracted from 0x7e without borrowing.
+      (fx= (fxand (fxor w (fxor (fx- w 538976288) (fx- 2122219134 w))) 2155905152) 0)))
 
   ;; True iff a reader may skip the extension at raw[pos..]: git marks optional ones with 'A'..'Z'.
   ;; "sdir" is safe too, because the sparse directory entries it announces are rejected one by one.
@@ -144,22 +139,16 @@
            (res/Err "git: truncated index extension payload")
            (parse-extensions raw (fx+ body-start esz) data-end (fx+ cnt 1) (cons (cons sig esz) acc)))))))
 
-  ;; True iff byte c is an ASCII lowercase or uppercase match for lowercase letter lo.
-  (def- ascii-ci-eq? ((c i64) (lo i64)) -> bool
-    (or (fx= c lo) (fx= c (fx- lo 32))))
-
   ;; True iff segment raw[seg-s..seg-e) is ".", "..", or case-insensitive ".git" (blocks CVE-2014-9390 / CVE-2018-11235).
   (def- bad-index-seg? ((raw str) (seg-s i64) (seg-e i64)) -> bool
     (let ((slen (fx- seg-e seg-s)))
-      (cond
-        ((fx= slen 0) t)
-        ((and (fx= slen 1) (fx= (byte raw seg-s) 46)) t)
-        ((and (fx= slen 2) (fx= (byte raw seg-s) 46) (fx= (byte raw (fx+ seg-s 1)) 46)) t)
-        ((and (fx= slen 4) (fx= (byte raw seg-s) 46)
-              (ascii-ci-eq? (byte raw (fx+ seg-s 1)) 103)
-              (ascii-ci-eq? (byte raw (fx+ seg-s 2)) 105)
-              (ascii-ci-eq? (byte raw (fx+ seg-s 3)) 116)) t)
-        (t nil))))
+      (case slen
+        ((0) t)
+        ((1) (fx= (byte raw seg-s) 46))
+        ((2) (fx= (bytes-u16-at raw seg-s) 11822))
+        ;; Fold the last three ASCII bytes before comparing the little-endian word for ".git".
+        ((4) (fx= (fxor (bytes-u32-at raw seg-s) 538976256) 1953064750))
+        (else nil))))
 
   ;; Validate every '/'-delimited segment of raw[pos..end), rejecting empty, leading/trailing '/', '.', '..', or '.git'.
   (def- valid-index-path-loop ((raw str) (pos i64) (end i64)) -> bool

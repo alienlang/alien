@@ -97,20 +97,21 @@
   ;; Tries the closer format copy first. A distinct second candidate gets one attempt on failure.
   (def- read-candidates ((m u8-vec) (n i64) (rot i64) (v i64) (budget i64) (first i64) (second i64)) -> (res/Result str str)
     (if (fx= first 128) (res/Err "qr: uncorrectable format metadata")
-      (let* ((fmt (fxand first 31)) (other (fxand second 31)))
-        (match (read-symbol m n rot v fmt budget)
-          ((res/Ok value) (res/Ok value))
-          ((res/Err e)
-           (if (or (fx= second 128) (fx= other fmt)) (res/Err e)
-             (read-symbol m n rot v other budget)))))))
+      (let* ((fmt (fxand first 31)) (other (fxand second 31))
+             (result (read-symbol m n rot v fmt budget)))
+        (match result
+          ((res/Err _)
+           (if (or (fx= second 128) (fx= other fmt)) result
+             (read-symbol m n rot v other budget)))
+          (_ result)))))
 
   ;; Ranks candidates by their BCH distance, using copy zero first on a tie.
   (def- read-formats ((m u8-vec) (n i64) (rot i64) (v i64) (budget i64)) -> (res/Result str str)
     (let* ((inv (fx+ (fx/ 67108864 n) 1))
            (a (format-match (metadata m n inv rot 0 14 nil 0) 0))
-           (b (format-match (metadata m n inv rot 1 14 nil 0) 0)))
-      (if (fx<= (fxshr a 5) (fxshr b 5)) (read-candidates m n rot v budget a b)
-        (read-candidates m n rot v budget b a))))
+           (b (format-match (metadata m n inv rot 1 14 nil 0) 0))
+           (swap (fx> (fxshr a 5) (fxshr b 5))))
+      (read-candidates m n rot v budget (if swap b a) (if swap a b))))
 
   ;; Rotates the coordinate view until a plausible pattern, metadata, and codeword stream are found.
   (def- orientations ((m u8-vec) (n i64) (r i64) (v i64) (budget i64) (err str)) -> (res/Result str str)

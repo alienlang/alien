@@ -58,9 +58,8 @@
   (def- build-writable! ((wr !u8-vec) (route i32-vec) (i i64) (end i64) (sz i64)) -> !u8-vec
     (if (fx>= i end) wr
       (let ((p (i32-vec-ref route i)))
-        (if (or (fx< p 0) (fx>= p sz))
-          (build-writable! wr route (fx+ i 1) end sz)
-          (build-writable! (u8-vec-set wr p (fxxor (u8-vec-ref wr p) 1)) route (fx+ i 1) end sz)))))
+        (build-writable! (if (or (fx< p 0) (fx>= p sz)) wr (u8-vec-set wr p (fxxor (u8-vec-ref wr p) 1)))
+          route (fx+ i 1) end sz))))
   ;; Precomputes all 96 6-bit horizontal period-6 row masks (96B .rodata) via macro.
   (defmacro qr-row-p6-bits96 ()
     (let* ((mbit (qr-mbit-fn))

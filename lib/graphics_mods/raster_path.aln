@@ -13,7 +13,7 @@
           path-transform Bounds bounds-p make-bounds bounds-valid
           bounds-min-x bounds-min-y bounds-max-x bounds-max-y path-bounds
           Subpath subpath-p make-subpath subpath-xs subpath-ys subpath-n subpath-closed
-          Edges edges-p make-edges edges-data edges-count
+          Edges edges-p make-edges empty-edges edges-data edges-count
           edges-min-x edges-min-y edges-max-x edges-max-y
           path-flatten-edges path-flatten-subpaths subpaths-to-edges)
 
@@ -137,16 +137,20 @@
           (path-rect p x y w h)
           (let* ((k 0.5522847498307936)
                  (kx (f64* rx k)) (ky (f64* ry k))
-                 (x0 x) (y0 y) (x1 (f64+ x w)) (y1 (f64+ y h))
-                 (p (path-move-to p (f64+ x0 rx) y0))
-                 (p (path-line-to p (f64- x1 rx) y0))
-                 (p (path-cubic-to p (f64+ (f64- x1 rx) kx) y0 x1 (f64- (f64+ y0 ry) ky) x1 (f64+ y0 ry)))
-                 (p (path-line-to p x1 (f64- y1 ry)))
-                 (p (path-cubic-to p x1 (f64+ (f64- y1 ry) ky) (f64+ (f64- x1 rx) kx) y1 (f64- x1 rx) y1))
-                 (p (path-line-to p (f64+ x0 rx) y1))
-                 (p (path-cubic-to p (f64- (f64+ x0 rx) kx) y1 x0 (f64+ (f64- y1 ry) ky) x0 (f64- y1 ry)))
-                 (p (path-line-to p x0 (f64+ y0 ry)))
-                 (p (path-cubic-to p x0 (f64- (f64+ y0 ry) ky) (f64- (f64+ x0 rx) kx) y0 (f64+ x0 rx) y0)))
+                 (x1 (f64+ x w)) (y1 (f64+ y h))
+                 (left (f64+ x rx)) (right (f64- x1 rx))
+                 (top (f64+ y ry)) (bottom (f64- y1 ry))
+                 (lc (f64- left kx)) (rc (f64+ right kx))
+                 (tc (f64- top ky)) (bc (f64+ bottom ky))
+                 (p (path-move-to p left y))
+                 (p (path-line-to p right y))
+                 (p (path-cubic-to p rc y x1 tc x1 top))
+                 (p (path-line-to p x1 bottom))
+                 (p (path-cubic-to p x1 bc rc y1 right y1))
+                 (p (path-line-to p left y1))
+                 (p (path-cubic-to p lc y1 x bc x bottom))
+                 (p (path-line-to p x top))
+                 (p (path-cubic-to p x tc lc y left y)))
             (path-close p))))))
 
   ;; Appends an ellipse centered at (cx, cy) with radii (rx, ry) as 4 cubic Bezier quadrants.
@@ -577,9 +581,8 @@
     (match (path-flatten-edges p 0.5 lim)
       ((res/Err e) (res/Err e))
       ((res/Ok ed)
-       (if (fx= (edges-count ed) 0)
-         (res/Ok (make-bounds nil 0.0 0.0 0.0 0.0))
-         (res/Ok (make-bounds t (edges-min-x ed) (edges-min-y ed) (edges-max-x ed) (edges-max-y ed)))))))
+       (res/Ok (make-bounds (fx> (edges-count ed) 0)
+                 (edges-min-x ed) (edges-min-y ed) (edges-max-x ed) (edges-max-y ed))))))
 
   ;; Flattened polyline subpath (used for stroke expansion).
   (struct Subpath
