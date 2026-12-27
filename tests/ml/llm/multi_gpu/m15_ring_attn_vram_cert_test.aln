@@ -62,14 +62,13 @@
 ;; Formats bytes as GiB string.
 (def- gib-s ((b i64)) -> str (f4 (f64/ (f64 b) 1073741824.0)))
 
-;; Resolves alien-ml-rt binary from ALIEN_ML_RT_BIN or ext/ml/build/alien-ml-rt.
+;; Resolves the daemon from ALIEN_ML_RT_BIN or rt-build-daemon's source-hash cache, never an unchecked prebuilt.
 (def- find-rt-bin () -> str (!fs !fs-ro !exec !try)
   (let ((env (sh/getenv "ALIEN_ML_RT_BIN")))
-    (cond
-      ((and (stringp env) (fx> (len env) 0) (sh/exec-p env)) env)
-      ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
-      (t (let ((br (rt/rt-build-daemon "." nil)))
-           (if (eq (car br) 'ok) (str (cdr br)) (error (cat "rt-build-daemon failed: " (str (cdr br))))))))))
+    (if (and (stringp env) (fx> (len env) 0) (sh/exec-p env))
+      env
+      (let ((br (rt/rt-build-daemon "." nil)))
+        (if (eq (car br) 'ok) (str (cdr br)) (error (cat "rt-build-daemon failed: " (str (cdr br)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Part 1: Analytical Peak VRAM Projections Across All 5 A100 Benchmark Cells
