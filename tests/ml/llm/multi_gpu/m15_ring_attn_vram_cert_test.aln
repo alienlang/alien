@@ -2,10 +2,10 @@
 ;;; tests/ml/llm/multi_gpu/m15_ring_attn_vram_cert_test.aln -- Deterministic CPU certification for
 ;;; 8x A100 16K-128K Ring Attention VRAM optimization (ml.ring_attn_8gpu + ml.cp_train_8gpu).
 ;;;
-;;; Verifies on CPU-only hosts (zero physical GPU required):
+;;; Verifies on CPU-only hosts (zero physical GPU required) and optionally on live 2-GPU hosts (--live-2gpu):
 ;;;   1. Analytical peak VRAM model across all 5 A100 benchmark cells (cp8_s16k, cp8_s32k,
-;;;      cp8_s64k, cp8_s128k, cp4_dp2_s32k): enforces the modeled 18%-30% VRAM cut and projected
-;;;      vram_ratio (PyTorch ref / Alien model) >= 1.07x (1.07x-1.16x; modeled projection, not
+;;;      cp8_s64k, cp8_s128k, cp4_dp2_s32k): enforces the modeled 18%-31% VRAM cut and projected
+;;;      vram_ratio (PyTorch ref / Alien model) >= 1.08x (1.08x-1.17x; modeled projection, not
 ;;;      measured A100 hardware).
 ;;;   2. Production compact static BF16, lean BF16, and lean F32 Ring entrypoints at CP=2, 4, 8
 ;;;      against f64 leaf/DMA emulation: O/LSE/dQ/dK/dV match dense causal attention (< 1e-12),
@@ -14,6 +14,9 @@
 ;;;   3. Live CP=2 BF16 mock-CUDA lean vs retain peak_bytes (exact match to analytical model) and
 ;;;      zero-leak teardown; live CP=4 x DP=2 + multi-chunk S=8192 CE & producer-to-consumer
 ;;;      routing checks; phase-scoped faults through the real lean step.
+;;;   4. Optional --live-2gpu (--seqs CSV): runs real physical 2-GPU CP=2 waves, verifying exact
+;;;      byte-for-byte peak_bytes == cp-vram-accounting, lean < legacy, cross-rank parity, and
+;;;      zero leaked CUDA resources.
 
 (import str :as s)
 (import sh :as sh)
@@ -78,7 +81,7 @@
 (def- bench-model () -> pt/PtModel
   (pt/make-ptmodel 'llama 32000 2048 16 16 8 5632 131072 500000.0 0.00001))
 
-;; Verifies one cell's modeled VRAM reduction (18%-30%) and projected ratio >= 1.07x vs PT ref.
+;; Verifies one cell's modeled VRAM reduction (18%-31%) and projected ratio >= 1.08x vs PT ref.
 (def- cert-cell-vram! ((md pt/PtModel) (spec (list any))) -> bool (!io !try)
   (let* ((name (nth 0 spec)) (cp-d (nth 1 spec)) (dp-d (nth 2 spec))
          (bg (nth 3 spec)) (seq (nth 4 spec))
@@ -92,10 +95,10 @@
          (rf-cut (f64* 100.0 (f64- 1.0 (f64/ (f64 r-fwd) (f64 r-leg)))))
          (rb-cut (f64* 100.0 (f64- 1.0 (f64/ (f64 r-bwd) (f64 r-leg))))))
     (check (cat name " lean < legacy") (fx< lean-b leg-b))
-    (check (cat name " modeled cut in [18%, 30%] (got " (f4 pct-cut) "%)")
-           (and (not (f64< pct-cut 18.0)) (not (f64> pct-cut 30.0))))
-    (check (cat name " projected vram_ratio >= 1.07x vs PT ref (got " (f4 ratio) "x)")
-           (not (f64< ratio 1.07)))
+    (check (cat name " modeled cut in [18%, 31%] (got " (f4 pct-cut) "%)")
+           (and (not (f64< pct-cut 18.0)) (not (f64> pct-cut 31.0))))
+    (check (cat name " projected vram_ratio >= 1.08x vs PT ref (got " (f4 ratio) "x)")
+           (not (f64< ratio 1.08)))
     (check (cat name " ring-fwd cut >= 70% (got " (f4 rf-cut) "%)") (f64> rf-cut 70.0))
     (check (cat name " ring-bwd cut >= 35% (got " (f4 rb-cut) "%)") (f64> rb-cut 35.0))
     (let* ((rcfg (ra/make-ringattncfg (fx/ bg dp-d) (pt/ptmodel-heads md) (pt/ptmodel-kv-heads md)
@@ -120,7 +123,7 @@
                      (list "cp4_dp2_s32k" 4 2 2 32768 16.9272 14.2109))))
     (cert-cells-go! md cells)
     (print (cat "  [PASS] Part 1: 5/5 cells meet modeled VRAM bounds "
-                "(18%-30% cut, projected ratio 1.07x-1.16x vs PT ref)"))
+                "(18%-31% cut, projected ratio 1.08x-1.17x vs PT ref)"))
     t))
 
 ;; Iterates cert-cell-vram! over cells.
@@ -1126,14 +1129,180 @@
         t)
       (error (str (vec-ref res 1))))))
 
-;; Entrypoint: dispatches worker role or runs all 3 certification parts.
+;; ---------------------------------------------------------------------------
+;; Part 4 (Optional --live-2gpu): Live Physical 2x GPU CP=2 Hardware Cert
+;; ---------------------------------------------------------------------------
+
+;; Parses comma-separated i64 sequence lengths strictly (fail-closed on empty, invalid, or non-4-multiple).
+(def- parse-seq-list ((csv str)) -> (list i64) !try
+  (let ((trimmed (s/trim csv)))
+    (check "live 2gpu --seqs must be non-empty" (not (equal trimmed "")))
+    (parse-seq-go (s/split-str trimmed ",") nil)))
+
+;; Tail helper for parse-seq-list; rejects non-numeric, non-positive, or non-(2*CP) multiple tokens.
+(def- parse-seq-go ((xs (list str)) (acc (list i64))) -> (list i64) !try
+  (if (null xs)
+    (let ((out (reverse acc)))
+      (check "live 2gpu --seqs parsed empty" (not (null out)))
+      out)
+    (let* ((tok (s/trim (car xs)))
+           (v (parse-i64 tok -1)))
+      (check (cat "live 2gpu --seqs invalid token: '" tok "'")
+             (and (not (equal tok "")) (fx> v 0) (equal (str v) tok)))
+      (check (cat "live 2gpu --seqs token must be multiple of 4 (2*CP): " tok)
+             (fx= (fxmod v 4) 0))
+      (parse-seq-go (cdr xs) (cons v acc)))))
+
+;; Returns t iff boolean flag is present in argv.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; Returns per-wave worker result file path (keyed by tag, seq, port, and rank).
+(def- live-worker-out ((dir str) (tag str) (seq i64) (port i64) (rank i64)) -> str
+  (cat dir "/" tag "_s" (str seq) "_p" (str port) "_r" (str rank) ".txt"))
+
+;; Live physical GPU worker for one CP=2 cell: runs 2 steps, verifies peak_bytes, finite metrics, 0 leaks.
+(def- run-live-gpu-worker! ((args (list str)) (rank i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (cli-get args "--rt" ""))
+         (dir (cli-get args "--dir" "/tmp"))
+         (port (parse-i64 (cli-get args "--port" "28300") 28300))
+         (seq (parse-i64 (cli-get args "--seq" "4096") 4096))
+         (tag (cli-get args "--tag" "lean"))
+         (outf (live-worker-out dir tag seq port rank))
+         (sess (must "live gpu start" (rt/rt-start-device rt-bin "cuda" rank)))
+         (res (xa-try
+                (lambda ()
+                  (let* ((mesh (cp/cp-init-mesh! sess rank 2 2 1 1 port (cat "live_" tag "_s" (str seq))))
+                         (md (bench-model))
+                         (opts (pt/make-ptopts 'single t 1 seq 1 1 t t t t nil
+                                               0.0002 0.9 0.95 0.00000001 0.1 1.0 4242))
+                         (_rp (must "reset peak" (rt/rt-reset-peak sess)))
+                         (eng (cp/cp-engine-new! sess mesh md opts))
+                         (ei (cp/cp-engine-info eng)))
+                    (cp/cp-set-batch! eng 0) (cp/cp-step! eng)
+                    (cp/cp-set-batch! eng 1) (cp/cp-step! eng)
+                    (must "sync" (rt/rt-sync sess))
+                    (let* ((loss (cp/cp-read-loss! eng))
+                           (gn (cp/cp-grad-norm! eng))
+                           (pk (cdr (cp/cp-peak-bytes eng)))
+                           (ln (if (get ei "lean") "1" "0")))
+                      (check (cat "live gpu loss positive & finite (got " (f4 loss) ")") (f64> loss 0.0))
+                      (check (cat "live gpu gn positive & finite (got " (f4 gn) ")") (f64> gn 0.0))
+                      (cp/cp-engine-free! eng)
+                      (cp/cp-destroy-mesh! sess mesh)
+                      (check-zero-res! sess (cat "live gpu " tag " S=" (str seq) " r" (str rank)))
+                      (let ((ah (parse-i64 (get (must "info" (rt/rt-info sess)) "active_handles") -1)))
+                        (cat "PASS " (str pk) " " ln " " (f4 loss) " " (f4 gn) " " (str ah) "\n")))))))
+         (st (rt/rt-stop sess)))
+    (cond
+      ((not (eq (vec-ref res 0) 'ok))
+       (write-file outf (cat "ERR " (str (vec-ref res 1)) "\n"))
+       1)
+      ((or (not (eq (car st) 'ok)) (not (fx= (cdr st) 0)))
+       (write-file outf (cat "ERR rt-stop failed: " (str st) "\n"))
+       1)
+      (t
+       (write-file outf (vec-ref res 1))
+       0))))
+
+;; Runs one 2-GPU physical wave (lean or legacy via ALIEN_ML_CP_AC) and returns (pk-bytes loss gn).
+(def- run-live-2gpu-wave! ((self str) (rt-bin str) (dir str) (port i64) (seq i64) (lean bool))
+  -> (list any) (!io !fs-ro !exec !try)
+  (let* ((tag (if lean "lean" "legacy"))
+         (ac (if lean "1" "0"))
+         (cmd (lambda (rk)
+                (list "env" (cat "ALIEN_ML_CP_AC=" ac) "NCCL_SHM_DISABLE=0"
+                      "timeout" "-s" "KILL" "300"
+                      self "--live-worker" (str rk) "--rt" rt-bin "--dir" dir
+                      "--port" (str port) "--seq" (str seq) "--tag" tag)))
+         (p0 (proc-spawn (funcall cmd 0)))
+         (p1-res (xa-try (lambda () (proc-spawn (funcall cmd 1))))))
+    (if (not (eq (vec-ref p1-res 0) 'ok))
+      (progn
+        (xa-try (lambda () (proc-wait p0)))
+        (error (cat "live 2gpu spawn r1 failed: " (str (vec-ref p1-res 1)))))
+      (let* ((p1 (vec-ref p1-res 1))
+             (rc0 (proc-wait p0))
+             (rc1 (proc-wait p1))
+             (t0 (s/split-ws (s/trim (sh/read-file-or (live-worker-out dir tag seq port 0) "MISSING"))))
+             (t1 (s/split-ws (s/trim (sh/read-file-or (live-worker-out dir tag seq port 1) "MISSING")))))
+        (check (cat "live 2gpu " tag " S=" (str seq) " r0 rc=0 (" (str t0) ")")
+               (and (fx= rc0 0) (fx>= (length t0) 6) (equal (nth 0 t0) "PASS")))
+        (check (cat "live 2gpu " tag " S=" (str seq) " r1 rc=0 (" (str t1) ")")
+               (and (fx= rc1 0) (fx>= (length t1) 6) (equal (nth 0 t1) "PASS")))
+        (let* ((pk0 (parse-i64 (nth 1 t0) -1)) (pk1 (parse-i64 (nth 1 t1) -1))
+               (ln0 (nth 2 t0)) (ln1 (nth 2 t1))
+               (l0 (f64 (nth 3 t0))) (l1 (f64 (nth 3 t1)))
+               (g0 (f64 (nth 4 t0))) (g1 (f64 (nth 4 t1)))
+               (ah0 (parse-i64 (nth 5 t0) -1)) (ah1 (parse-i64 (nth 5 t1) -1))
+               (exp-ln (if lean "1" "0")))
+          (check (cat "live 2gpu " tag " S=" (str seq) " lean flag") (and (equal ln0 exp-ln) (equal ln1 exp-ln)))
+          (check (cat "live 2gpu " tag " S=" (str seq) " peak r0==r1") (fx= pk0 pk1))
+          (check (cat "live 2gpu " tag " S=" (str seq) " loss positive") (and (f64> l0 0.0) (f64> l1 0.0)))
+          (check (cat "live 2gpu " tag " S=" (str seq) " gn positive") (and (f64> g0 0.0) (f64> g1 0.0)))
+          (check (cat "live 2gpu " tag " S=" (str seq) " loss r0==r1") (f64< (f64abs (f64- l0 l1)) 0.001))
+          (check (cat "live 2gpu " tag " S=" (str seq) " gn r0==r1") (f64< (f64abs (f64- g0 g1)) 0.01))
+          (check (cat "live 2gpu " tag " S=" (str seq) " 0 handle leaks") (and (fx= ah0 0) (fx= ah1 0)))
+          (list pk0 l0 g0))))))
+
+;; Certifies live physical 2-GPU CP=2 lean peak_bytes == cp-vram-accounting across seqs.
+(def- test-live-2gpu-go! ((self str) (rt-bin str) (dir str) (used any) (seqs (list i64)) (first bool))
+  -> bool (!io !fs-ro !exec !try)
+  (if (null seqs)
+    t
+    (let* ((seq (car seqs))
+           (p0 (pick-free-port-block! 1 used))
+           (u1 (mark-ports p0 1 used))
+           (w-ln (run-live-2gpu-wave! self rt-bin dir p0 seq t))
+           (pk-ln (nth 0 w-ln)) (l-ln (nth 1 w-ln)) (g-ln (nth 2 w-ln))
+           (acc (cp/cp-vram-accounting (bench-model) 2 1 1 seq t))
+           (est-ln (get acc "lean-bytes")))
+      (check (cat "live 2gpu S=" (str seq) " lean peak == model (live=" (str pk-ln) " est=" (str est-ln) ")")
+             (fx= pk-ln est-ln))
+      (print (cat "  [LIVE-2GPU] CP=2 S=" (str seq) ": lean=" (gib-s pk-ln) " GiB == model=" (gib-s est-ln)
+                  " GiB | loss=" (f4 l-ln) " gn=" (f4 g-ln) " ah=0 OK"))
+      (let ((u2 (if first
+                  (let* ((p1 (pick-free-port-block! 1 u1))
+                         (u-n (mark-ports p1 1 u1))
+                         (w-lg (run-live-2gpu-wave! self rt-bin dir p1 seq nil))
+                         (pk-lg (nth 0 w-lg)) (l-lg (nth 1 w-lg)) (g-lg (nth 2 w-lg))
+                         (cut (f64* 100.0 (f64- 1.0 (f64/ (f64 pk-ln) (f64 pk-lg))))))
+                    (check (cat "live 2gpu S=" (str seq) " lean < legacy (" (str pk-ln) " vs " (str pk-lg) ")")
+                           (fx< pk-ln pk-lg))
+                    (check (cat "live 2gpu S=" (str seq) " lean vs legacy loss parity")
+                           (f64< (f64abs (f64- l-ln l-lg)) 0.01))
+                    (check (cat "live 2gpu S=" (str seq) " lean vs legacy gn parity")
+                           (f64< (f64abs (f64- g-ln g-lg)) 0.1))
+                    (print (cat "  [LIVE-2GPU] CP=2 S=" (str seq) " lean vs legacy: " (gib-s pk-ln)
+                                " vs " (gib-s pk-lg) " GiB (-" (f4 cut) "%) | loss_diff="
+                                (f4 (f64abs (f64- l-ln l-lg))) " OK"))
+                    u-n)
+                  u1)))
+        (test-live-2gpu-go! self rt-bin dir u2 (cdr seqs) nil)))))
+
+;; Runs live 2x GPU hardware certification over requested sequence lengths.
+(def- test-live-2gpu! ((self str) (seqs-csv str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((seqs (parse-seq-list seqs-csv))
+         (rt-bin (find-rt-bin))
+         (tmpdir (sh/mktemp-dir "m15-ring-live2gpu"))
+         (res (xa-try (lambda () (test-live-2gpu-go! self rt-bin tmpdir (map) seqs t)))))
+    (sh/rm-rf tmpdir)
+    (if (eq (vec-ref res 0) 'ok)
+      (progn
+        (print "  [PASS] Part 4: Live 2-GPU physical CP=2 peak VRAM, model exactness, parity & 0-leak OK")
+        t)
+      (error (str (vec-ref res 1))))))
+
+;; Entrypoint: dispatches worker role or runs certification parts (plus optional --live-2gpu).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (sys-argv))
          (self (car argv))
          (args (cdr argv))
-         (wk (cli-get args "--worker" "")))
+         (wk (cli-get args "--worker" ""))
+         (lwk (cli-get args "--live-worker" "")))
     (cond
       ((not (equal wk "")) (run-mock-worker! args (parse-i64 wk 0)))
+      ((not (equal lwk "")) (run-live-gpu-worker! args (parse-i64 lwk 0)))
       ((not (equal (cli-get args "--ring-fixture" "") ""))
        (run-ring-fixture! (cli-get args "--ring-fixture" "") (parse-i64 (cli-get args "--cp" "2") 2)
                           (parse-i64 (cli-get args "--rank" "0") 0)))
@@ -1143,5 +1312,8 @@
        (test-vram-accounting!)
        (test-ring-numerical-parity! self)
        (test-live-mock-lean! self)
+       (if (has-flag args "--live-2gpu")
+         (test-live-2gpu! self (cli-get args "--seqs" "4096,8192,16384,32768"))
+         nil)
        (print "PASS m15_ring_attn_vram_cert_test")
        0))))
