@@ -68,94 +68,39 @@
             (,out (u64-xor mm--h1 (u64-shr mm--h1 47))))
        ,body))
 
-  ;; Low 60 bits of x0 * 0xc6a4a7935bd1e995 mod 2^60.
-  (defmacro mm60-lo (x0) `(fxand (fx* ,x0 478691711750629781) 1152921504606846975))
-
-  ;; Top 4 bits of (x0 + x1*2^60) * 0xc6a4a7935bd1e995 mod 2^64.
-  (defmacro mm60-hi (x0 x1)
-    `(fxand (fx+ (fxmulhi ,x0 478691711750629781) (fx- (fx+ ,x1 (fxshl ,x1 2)) (fxshl ,x0 2))) 15))
-
-  ;; Inline 60+4 bit MurmurHash64A for an 8-byte key (k0: 60 bits, k1: 4 bits) and pre-xored seed (h0, h1),
-  ;; binding the final 64-bit hash into (out0 out1) before executing body.
-  (defmacro with-mm60 (k0 k1 h0 h1 out0 out1 body)
-    `(let* ((mm--a0 (mm60-lo ,k0)) (mm--a1 (mm60-hi ,k0 ,k1))
-            (mm--b0 (fxxor mm--a0 (fxor (fxshr mm--a0 47) (fxshl mm--a1 13))))
-            (mm--c0 (fxxor ,h0 (mm60-lo mm--b0))) (mm--c1 (fxxor ,h1 (mm60-hi mm--b0 mm--a1)))
-            (mm--d0 (mm60-lo mm--c0)) (mm--d1 (mm60-hi mm--c0 mm--c1))
-            (mm--e0 (fxxor mm--d0 (fxor (fxshr mm--d0 47) (fxshl mm--d1 13))))
-            (mm--f0 (mm60-lo mm--e0)) (mm--f1 (mm60-hi mm--e0 mm--d1))
-            (,out0 (fxxor mm--f0 (fxor (fxshr mm--f0 47) (fxshl mm--f1 13))))
-            (,out1 mm--f1))
-       ,body))
-
-  ;; Inline 60+4 bit MurmurHash64A for a non-negative fixnum key (0 <= k < 2^60, k1 = 0).
-  (defmacro with-mm60-pos (k0 h0 h1 out0 out1 body)
-    `(let* ((mm--a0 (mm60-lo ,k0))
-            (mm--a1 (fxand (fx- (fxmulhi ,k0 478691711750629781) (fxshl ,k0 2)) 15))
-            (mm--b0 (fxxor mm--a0 (fxor (fxshr mm--a0 47) (fxshl mm--a1 13))))
-            (mm--c0 (fxxor ,h0 (mm60-lo mm--b0))) (mm--c1 (fxxor ,h1 (mm60-hi mm--b0 mm--a1)))
-            (mm--d0 (mm60-lo mm--c0)) (mm--d1 (mm60-hi mm--c0 mm--c1))
-            (mm--e0 (fxxor mm--d0 (fxor (fxshr mm--d0 47) (fxshl mm--d1 13))))
-            (mm--f0 (mm60-lo mm--e0)) (mm--f1 (mm60-hi mm--e0 mm--d1))
-            (,out0 (fxxor mm--f0 (fxor (fxshr mm--f0 47) (fxshl mm--f1 13))))
-            (,out1 mm--f1))
-       ,body))
-
-  ;; Low 60 bits of seed XOR (8 * M).
-  (defmacro seed-h0 (sl sh) `(fxxor (fxor ,sl (fxshl (fxand ,sh 268435455) 32)) 370769180184497320))
-
-  ;; Top 4 bits of seed XOR (8 * M).
-  (defmacro seed-h1 (sh) `(fxxor (fxshr ,sh 28) 3))
-
   ;; Checked unsigned 32-bit packed lane, returning -1 if out of range or non-fixnum.
   (defmacro u32-lane (v i)
     `(let ((ul--x (i64-vec-ref ,v ,i)))
        (if (and (fixnump ul--x) (fx= (fxshr ul--x 32) 0)) ul--x -1)))
 
-  ;; Low half of MurmurHash64A's wrapping 64-bit product.
-  (def- murmur-lo ((lo i64)) -> i64 (u32! (fx* lo 1540483477)))
-
-  ;; Scaling the unsigned low limb by 2^28 lets fxmulhi recover its carry at bit 32.
-  (defmacro murmur-hi (lo hi)
-    `(fxand (fx+ (fxmulhi (fxshl ,lo 28) 1540483477) (fx+ (fx* ,lo 3332679571) (fx* ,hi 1540483477))) 4294967295))
-
-  ;; Multiply by MurmurHash64A's 0xc6a4a7935bd1e995 modulo 2^64.
-  (def- murmur-mul ((lo i64) (hi i64)) -> (values i64 i64)
-    (values (murmur-lo lo) (murmur-hi lo hi)))
-
-  ;; Mix one full little-endian word into MurmurHash64A's running state.
-  (def- murmur-block ((lo i64) (hi i64) (klo i64) (khi i64)) -> (values i64 i64)
-    (bind ((a i64) (b i64)) (murmur-mul klo khi)
-      (bind ((c i64) (d i64)) (murmur-mul (fxxor a (fxshr b 15)) b)
-        (murmur-mul (fxxor lo c) (fxxor hi d)))))
-
-  ;; Finalize the reference hash after all full blocks and tail bytes are consumed.
-  (def- murmur-finish ((lo i64) (hi i64)) -> (values i64 i64)
-    (bind ((a i64) (b i64)) (murmur-mul (fxxor lo (fxshr hi 15)) hi)
-      (values (fxxor a (fxshr b 15)) b)))
-
-  ;; Fuse the block mix and avalanche for integer keys using 60+4 bit arithmetic.
+  ;; Hash an eight-byte integer key in native wrapping u64, returning the two fixnum limbs callers use.
   (def- murmur-int ((lo i64) (hi i64) (sl i64) (sh i64)) -> (values i64 i64)
-    (let ((k0 (fxor lo (fxshl (fxand hi 268435455) 32))) (k1 (fxshr hi 28)))
-      (with-mm60 k0 k1 (seed-h0 sl sh) (seed-h1 sh) out0 out1
-        (values (u32! out0) (fxor (fxshr out0 32) (fxshl out1 28))))))
+    (let* ((sd (u64-xor (u64-or (u64 sl) (u64-shl (u64 sh) 32)) 3829533694005038248))
+           (k0 (u64* (u64-or (u64 lo) (u64-shl (u64 hi) 32)) 14313749767032793493))
+           (k1 (u64* (u64-xor k0 (u64-shr k0 47)) 14313749767032793493))
+           (h0 (u64* (u64-xor sd k1) 14313749767032793493))
+           (h1 (u64* (u64-xor h0 (u64-shr h0 47)) 14313749767032793493))
+           (h (u64-xor h1 (u64-shr h1 47))))
+      (values (u64->fx (u64-and h 4294967295)) (u64->fx (u64-shr h 32)))))
 
   ;; Consume a trailing span of at most seven bytes without allocating a slice.
-  (def- murmur-tail ((s str) (i i64) (n i64) (shift i64) (lo i64) (hi i64)) -> (values i64 i64)
-    (if (fx= i n) (murmur-mul lo hi)
-      (let ((b (byte s i)))
-        (if (fx< shift 32)
-          (murmur-tail s (fx+ i 1) n (fx+ shift 8) (fxxor lo (fxshl b shift)) hi)
-          (murmur-tail s (fx+ i 1) n (fx+ shift 8) lo (fxxor hi (fxshl b (fx- shift 32))))))))
+  (def- murmur-tail ((s str) (i i64) (n i64) (shift i64) (h int)) -> int
+    (if (fx= i n) (u64* h 14313749767032793493)
+      (murmur-tail s (fx+ i 1) n (fx+ shift 8) (u64-xor h (u64-shl (u64 (byte s i)) shift)))))
 
-  ;; Iterate over full words before handling an optional short tail.
-  (def- murmur-bytes ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> (values i64 i64)
+  ;; Mix full little-endian words in native wrapping u64, rather than carrying 32-bit limbs through
+  ;; every block, then finish a short tail and the reference avalanche.
+  (def- murmur-bytes ((s str) (i i64) (n i64) (h int)) -> (values i64 i64)
     (cond
       ((fx<= (fx+ i 8) n)
-       (bind ((a i64) (b i64)) (murmur-block lo hi (bytes-u32-at s i) (bytes-u32-at s (fx+ i 4)))
-         (murmur-bytes s (fx+ i 8) n a b)))
-      ((fx= i n) (murmur-finish lo hi))
-      (t (bind ((a i64) (b i64)) (murmur-tail s i n 0 lo hi) (murmur-finish a b)))))
+       (let* ((k0 (u64* (bytes-u64-at s i) 14313749767032793493))
+              (k1 (u64* (u64-xor k0 (u64-shr k0 47)) 14313749767032793493)))
+         (murmur-bytes s (fx+ i 8) n (u64* (u64-xor h k1) 14313749767032793493))))
+      (t
+       (let* ((h0 (if (fx= i n) h (murmur-tail s i n 0 h)))
+              (h1 (u64* (u64-xor h0 (u64-shr h0 47)) 14313749767032793493))
+              (out (u64-xor h1 (u64-shr h1 47))))
+         (values (u64->fx (u64-and out 4294967295)) (u64->fx (u64-shr out 32)))))))
 
   ;; Skip redundant conversion of packed integer keys in the common fixnum case.
   (def- hash-int-lane ((key int) (sl i64) (sh i64)) -> (values i64 i64)
@@ -167,8 +112,8 @@
     (if (stringp key)
       (let ((n (len key)))
         (if (fx>= n 67108864) (values -1 0)
-          (bind ((a i64) (b i64)) (murmur-mul n 0)
-            (murmur-bytes (str key) 0 n (fxxor a sl) (fxxor b sh)))))
+          (murmur-bytes (str key) 0 n
+            (u64-xor (u64-or (u64 sl) (u64-shl (u64 sh) 32)) (u64* (u64 n) 14313749767032793493)))))
       (bind ((lo i64) (hi i64)) (word key t)
         (if (fx< lo 0) (values -1 0) (murmur-int lo hi sl sh)))))
 
@@ -226,11 +171,10 @@
   ;; Sentinel for a corrupt packed state. Never escapes a public boundary.
   (def- bad-state () -> !i64-vec (i64-vec-make 0 0))
 
-  ;; Copy validated bounded storage into a genuinely fresh affine array (param 0 enables __pwf).
-  (def- packed-copy-loop ((dst !i64-vec) (src i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx= i n) dst
-      (let ((cell (at src i)))
-        (packed-copy-loop (put dst i cell) src (fx+ i 1) n))))
+  ;; Copy validated bounded storage into a genuinely fresh affine array as a typed elementwise map.
+  (def- packed-copy-loop ((dst !i64-vec) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) dst
+      (packed-copy-loop (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n)))
 
   ;; An immutable input may still be aliased by the caller after an update.
   (def- packed-copy ((src i64-vec)) -> !i64-vec
@@ -287,10 +231,10 @@
   (def- sparse-stride ((prefix i64) (mask i64)) -> i64
     (fxor 1 (fxand mask (fx* (fxxor prefix (fxshr prefix 11)) 2654435761))))
 
-  ;; Probe a capped power-of-two table. A forged full table cannot loop forever.
+  ;; Probe a capped power-of-two table whose lanes passed the vector bound check. A forged full table cannot loop forever.
   (def- sparse-probe ((v i64-vec) (prefix i64) (slot i64) (mask i64) (step i64) (left i64)) -> i64
     (if (fx= left 0) -1
-      (let* ((i (fx+ slot (header-size))) (entry (bounded-lane v i 0 2147483711)))
+      (let* ((i (fx+ slot (header-size))) (entry (i64-vec-ref v i)))
         (cond
           ((fx< entry 0) -1)
           ((or (fx= entry 0) (fx= (sparse-prefix entry) prefix)) i)
@@ -333,21 +277,24 @@
                     (sparse-fresh-put dst entry))))
             (sparse-copy src dst (fx+ i 1) p dense-p))))))
 
-  ;; Count and validate all occupied sparse slots before making a new state from a borrowed table.
-  (def- sparse-valid? ((v i64-vec) (p i64) (i i64) (left i64)) -> bool
+  ;; Count and validate occupied sparse slots whose lanes already passed the vector bound check.
+  (def- sparse-valid-loop ((v i64-vec) (p i64) (i i64) (left i64)) -> bool
     (if (fx= i (len v)) (fx= left 0)
-      (let ((entry (bounded-lane v i 0 2147483711)))
+      (let ((entry (i64-vec-ref v i)))
         (cond
-          ((fx= entry 0) (sparse-valid? v p (fx+ i 1) left))
-          ((and (fx> left 0) (fx> entry 0) (sparse-entry? entry p)
+          ((fx= entry 0) (sparse-valid-loop v p (fx+ i 1) left))
+          ((and (fx> left 0) (sparse-entry? entry p)
                 (fx= (sparse-slot v (sparse-prefix entry)) i))
-           (sparse-valid? v p (fx+ i 1) (fx- left 1)))
+           (sparse-valid-loop v p (fx+ i 1) (fx- left 1)))
           (t nil)))))
+
+  ;; Validate a sparse table with one vector bound pass, so probes can read raw fixnum lanes.
+  (def- sparse-valid? ((v i64-vec) (p i64) (i i64) (left i64)) -> bool
+    (and (sf/cells-bounded? v i 2147483711) (sparse-valid-loop v p i left)))
 
   ;; Check every packed cell against the algorithm's local upper bound before publishing updates.
   (def- bounded-cells? ((v i64-vec) (i i64) (max-cell i64)) -> bool
-    (or (fx= i (len v))
-        (and (fx>= (bounded-lane v i 0 max-cell) 0) (bounded-cells? v (fx+ i 1) max-cell))))
+    (sf/cells-bounded? v i max-cell))
 
   ;; Check rank or sparse-table invariants, not just the shape of the packed header.
   (def- hll-valid? ((v i64-vec)) -> bool
@@ -665,18 +612,21 @@
                      (fxor (fxshl (i64-vec-ref v (fx+ i 2)) 16) (fxshl (i64-vec-ref v (fx+ i 3)) 24))))))
         (dense-wire v (fx+ i 4) (strbuf-push-u32! out word)))))
 
+  ;; Encode a validated HLL state, away from the validation code that produced it.
+  (def- hll-serialize-valid ((v i64-vec)) -> (res/Result str str)
+    (let* ((n (at v 2)) (dense-p (fx= n -1))
+           (hdr (cat "HLL1" (bytes-byte (at v 1)) (bytes-byte (if dense-p 1 0))
+                  (bytes-u32 (at v 3)) (bytes-u32 (at v 4))
+                  (bytes-u32 (if dense-p (fx- (len v) (header-size)) n))))
+           (size (if dense-p (fx- (len v) (header-size)) (fxshl n 2)))
+           ((out !strbuf) (strbuf-push-str! (strbuf-new (fx+ 18 size)) hdr)))
+      (res/Ok (if dense-p (dense-wire v (header-size) out)
+                (sparse-wire (list-sort (sparse-entries v (header-size) nil) n entry-less?) out)))))
+
   ;; Serialize the versioned HLL1 header and canonical sparse or dense payload.
   (def (hll-serialize a) ((raw a)) -> (res/Result str str)
     (let ((v (checked-packed raw)))
-      (if (and (not (null v)) (hll-valid? v))
-        (let* ((n (at v 2)) (dense-p (fx= n -1))
-               (hdr (cat "HLL1" (bytes-byte (at v 1)) (bytes-byte (if dense-p 1 0))
-                      (bytes-u32 (at v 3)) (bytes-u32 (at v 4))
-                      (bytes-u32 (if dense-p (fx- (len v) (header-size)) n))))
-               (size (if dense-p (fx- (len v) (header-size)) (fxshl n 2)))
-               ((out !strbuf) (strbuf-push-str! (strbuf-new (fx+ 18 size)) hdr)))
-          (res/Ok (if dense-p (dense-wire v (header-size) out)
-                    (sparse-wire (list-sort (sparse-entries v (header-size) nil) n entry-less?) out))))
+      (if (and (not (null v)) (hll-valid? v)) (hll-serialize-valid v)
         (res/Err "hll: invalid state"))))
 
   ;; Choose the smallest legal power-of-two sparse table for a checked wire count.
@@ -943,29 +893,43 @@
             (t (res/Err "cms: invalid state or range"))))
         (res/Err "cms: invalid state or range"))))
 
+  ;; Read a row minimum into the owned result, keeping the writable proof with the container.
+  (def- cms-minimum-put ((out !i64-vec) (v i64-vec) (row i64) (end i64) (w i64) (h i64) (step i64)
+                         (best i64) (total i64) (i i64)) -> !i64-vec
+    (if (fx= row end) (put out i best)
+      (let ((c (bounded-lane v (fx+ row (cms-col! h w)) 0 total)))
+        (if (fx< c 0) (bad-state)
+          (cms-minimum-put out v (fx+ row w) end w (u32! (fx+ h step)) step (if (fx< c best) c best) total i)))))
+
   ;; Evaluate Count-Min estimates for a vector of keys into a freshly allocated i64-vec.
   (def- (cms-est-loop a) ((out !i64-vec) (v i64-vec) (keys (or (vec a) i64-vec)) (i i64) (n i64)
                           (w i64) (sl i64) (sh i64) (tot i64)) -> !i64-vec
     (if (fx= i n) out
       (bind ((lo i64) (hi i64)) (hash-batch-lane keys i sl sh)
         (if (fx< lo 0) (bad-state)
-          (let ((est (cms-minimum v 6 (len v) w lo (fxor hi 1) tot tot)))
-            (if (fx< est 0) (bad-state)
-              (cms-est-loop (put out i est) v keys (fx+ i 1) n w sl sh tot)))))))
+          (let (((next !i64-vec) (cms-minimum-put out v 6 (len v) w lo (fxor hi 1) tot tot i)))
+            (if (fx= (len next) 0) next
+              (cms-est-loop next v keys (fx+ i 1) n w sl sh tot)))))))
 
   ;; Batch-estimate a vector of keys, validating the Count-Min table once at the boundary.
   (def (cms-estimate-batch a b) ((raw a) (raw-keys b)) -> (res/Result i64-vec str)
     (let ((v (checked-packed raw)) (keys (key-batch raw-keys)))
-      (if (and (not (null v)) (not (null keys)) (cms-header? v) (cms-valid-table? v))
-        (let* ((n (len keys))
-               (out (cms-est-loop (i64-vec-make n 0) v keys 0 n (at v 1) (at v 3) (at v 4) (at v 5))))
-          (if (and (fx> n 0) (fx= (len out) 0)) (res/Err "cms: invalid batch key") (res/Ok out)))
+      (if (and (not (null v)) (not (null keys)) (cms-header? v))
+        (let ((n (len keys)))
+          (cond
+            ((and (i64-vecp keys) (fx>= n 512) (fx<= (at v 5) 2147483647))
+             (let ((out (sf/cms-est-batch-fast v (cast keys) n (at v 1) (at v 2) (at v 3) (at v 4) (at v 5))))
+               (if (fx= (len out) 0) (res/Err "cms: invalid state or key vector") (res/Ok out))))
+            ((cms-valid-table? v)
+             (let ((out (cms-est-loop (i64-vec-make n 0) v keys 0 n (at v 1) (at v 3) (at v 4) (at v 5))))
+               (if (and (fx> n 0) (fx= (len out) 0)) (res/Err "cms: invalid batch key") (res/Ok out))))
+            (t (res/Err "cms: invalid state or key vector"))))
         (res/Err "cms: invalid state or key vector"))))
 
   ;; Sum compatible tables into a fresh packed destination, including the total at lane 5 (param 0 enables __pwf).
-  (def- cms-sum ((out !i64-vec) (left i64-vec) (right i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx= i n) out
-      (cms-sum (put out i (fx+ (i64-vec-ref left i) (i64-vec-ref right i))) left right (fx+ i 1) n)))
+  (def- cms-sum ((out !i64-vec) (left &i64-vec) (right &i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) out
+      (cms-sum (i64-vec-set out i (fx+ (i64-vec-ref left i) (i64-vec-ref right i))) left right (fx+ i 1) n)))
 
   ;; Merge compatible Count-Min tables exactly as if their insertion streams had been concatenated.
   (def (cms-merge a b) ((raw-x a) (raw-y b)) -> (res/Result i64-vec str)
@@ -1155,24 +1119,35 @@
                (if (fx< c 0) (res/Err "bloom: invalid words") (res/Ok c))))))
         (res/Err "bloom: invalid state or range"))))
 
+  ;; Probe one key into the owned result, keeping the writable proof with the container.
+  (def- bloom-probe-put ((out !u8-vec) (v i64-vec) (i i64) (step i64) (m i64) (k i64) (at-i i64)) -> !u8-vec
+    (if (fx= k 0) (put out at-i 1)
+      (let ((old (u32-lane v (fx+ 5 (fxshr i 5)))))
+        (cond
+          ((fx< old 0) (u8-vec-make 0 0))
+          ((fx= (fxand old (fxshl 1 (fxand i 31))) 0) (put out at-i 0))
+          (t (bloom-probe-put out v (bloom-next! i step m) step m (fx- k 1) at-i))))))
+
   ;; Evaluate Bloom membership for a vector of keys into a freshly allocated u8-vec (0/1 per key).
   (def- (bloom-batch-loop a) ((out !u8-vec) (v i64-vec) (keys (or (vec a) i64-vec)) (i i64) (n i64)
                               (m i64) (k i64) (r i64) (sl i64) (sh i64)) -> !u8-vec
     (if (fx= i n) out
       (bind ((lo i64) (hi i64)) (hash-batch-lane keys i sl sh)
         (if (fx< lo 0) (u8-vec-make 0 0)
-          (let ((hit (bloom-probe v (bloom-mod! lo m r) (bloom-mod! (fxor hi 1) m r) m k)))
-            (if (fx< hit 0) (u8-vec-make 0 0)
-              (bloom-batch-loop (put out i hit) v keys (fx+ i 1) n m k r sl sh)))))))
+          (let (((next !u8-vec) (bloom-probe-put out v (bloom-mod! lo m r) (bloom-mod! (fxor hi 1) m r) m k i)))
+            (if (fx= (len next) 0) next
+              (bloom-batch-loop next v keys (fx+ i 1) n m k r sl sh)))))))
 
   ;; Batch-query a vector of keys, returning a u8-vec of 0/1 membership indicators.
   (def (bloom-contains-batch a b) ((raw a) (raw-keys b)) -> (res/Result u8-vec str)
     (let ((v (checked-packed raw)) (keys (key-batch raw-keys)))
       (if (and (not (null v)) (not (null keys)) (bloom-valid? v))
-        (let* ((m (fxshl (at v 1) 5)) (k (at v 2)) (sl (at v 3)) (sh (at v 4))
-               (r (fx+ (fx/ 576460752303423488 m) 1)) (n (len keys))
-               (out (bloom-batch-loop (u8-vec-make n 0) v keys 0 n m k r sl sh)))
-          (if (and (fx> n 0) (fx= (len out) 0)) (res/Err "bloom: invalid batch key") (res/Ok out)))
+        (let* ((m (fxshl (at v 1) 5)) (k (at v 2)) (sl (at v 3)) (sh (at v 4)) (n (len keys)))
+          (if (and (i64-vecp keys) (fx>= n 512))
+            (res/Ok (sf/bloom-qry-batch-run v (at v 1) (cast keys) n m k sl sh))
+            (let* ((r (fx+ (fx/ 576460752303423488 m) 1))
+                   (out (bloom-batch-loop (u8-vec-make n 0) v keys 0 n m k r sl sh)))
+              (if (and (fx> n 0) (fx= (len out) 0)) (res/Err "bloom: invalid batch key") (res/Ok out)))))
         (res/Err "bloom: invalid state or key vector"))))
 
   ;; Check one validated Bloom probe bit; returns -1 corrupt, 0 miss, 1 hit.
@@ -1307,23 +1282,26 @@
       (if (fx< c 10) (res/Err "td: compression must be in 10..256")
         (res/Ok (td-state c 0 0.0 0.0 0.0 0.0 0.0)))))
 
-  ;; Check a centroid against the finite endpoints and integer weight domain.
+  ;; Check a centroid against the finite endpoints and integer weight domain. The finite bounds already
+  ;; exclude infinities, and truncation equality replaces a round trip through a fixnum counter.
   (def- td-centroid-valid? ((x f64) (mass f64) (min f64) (max f64)) -> bool
-    (and (finite? x) (not (f64< x min)) (not (f64> x max)) (fx>= (counter-int mass (count-limit)) 1)))
+    (and (f64= x x) (not (f64< x min)) (not (f64> x max))
+         (f64= mass (f64-trunc mass)) (not (f64< mass 1.0)) (not (f64> mass 9007199254740991.0))))
 
-  ;; Validate every active slot before copying a digest, without building a scratch list.
-  (def- td-cells-valid? ((v f64-vec) (i i64) (end i64) (remaining f64) (min f64) (max f64)) -> bool
-    (if (fx= i end) (f64= remaining 0.0)
-      (let ((x (at v i)) (mass (centroid-mass (at v (fx+ i 1)))))
-        (and (td-centroid-valid? x mass min max) (not (f64> mass remaining))
-             (td-cells-valid? v (fx+ i 2) end (f64- remaining mass) min max)))))
+  ;; Validate every active slot before copying a digest, without building a scratch list. The bounded
+  ;; buffer is scanned with a sticky bad flag instead of a branch out of the loop per centroid.
+  (def- td-cells-valid? ((v f64-vec) (i i64) (end i64) (remaining f64) (min f64) (max f64) (bad i64)) -> bool
+    (if (fx= i end) (and (fx= bad 0) (f64= remaining 0.0))
+      (let* ((x (f64-vec-ref v i)) (mass (centroid-mass (f64-vec-ref v (fx+ i 1))))
+             (next (if (and (td-centroid-valid? x mass min max) (not (f64> mass remaining))) bad 1)))
+        (td-cells-valid? v (fx+ i 2) end (f64- remaining mass) min max next))))
 
   ;; Sum all weights while checking every mean and lane against the public state header.
   (def- td-read ((v f64-vec) (i i64) (end i64) (seen f64) (min f64) (max f64)
                  (total f64) (acc (list Centroid))) -> (res/Result (list Centroid) str)
     (if (fx= i end)
       (if (f64= seen total) (res/Ok acc) (res/Err "td: inconsistent centroid weights"))
-      (let* ((x (at v i)) (w (at v (fx+ i 1))) (mass (centroid-mass w)))
+      (let* ((x (f64-vec-ref v i)) (w (f64-vec-ref v (fx+ i 1))) (mass (centroid-mass w)))
         (if (or (not (td-centroid-valid? x mass min max)) (f64> (f64+ seen mass) total))
           (res/Err "td: invalid centroid")
           (td-read v (fx+ i 2) end (f64+ seen mass) min max total (cons (cons x w) acc))))))
@@ -1437,7 +1415,7 @@
                (f64< (f64+ (at v 3) (f64+ (at v 4) (at v 5))) (f64 (count-limit))))
         (let ((n (f64->int (at v 2))) (c (f64->int (at v 1))))
           (cond
-            ((not (td-cells-valid? v 8 (fx+ 8 (fx* 2 n)) (at v 3) (at v 6) (at v 7)))
+            ((not (td-cells-valid? v 8 (fx+ 8 (fx* 2 n)) (at v 3) (at v 6) (at v 7) 0))
              (res/Err "td: invalid active centroid storage"))
             ((finite? x) (td-add-finite v x c n))
             (t (let ((i (if (f64< x 0.0) 4 5))) (res/Ok (put v i (f64+ (at v i) 1.0)))))))
@@ -1674,13 +1652,30 @@
         (if (null item) (res/Err "reservoir: invalid batch item")
           (rv-offers (rv-step v item) keys (fx+ i 1) n)))))
 
+  ;; Consume a validated packed-integer batch a skip run at a time. Algorithm L already decided how many
+  ;; observations to skip, so a run only moves two counters instead of allocating a header and tuple per
+  ;; skipped item; fills and replacements keep the exact single-step scheduling and random draws.
+  (def- rv-offers-i64 ((v Reservoir) (keys i64-vec) (i i64) (n i64)) -> Reservoir
+    (if (fx>= i n) v
+      (let* ((h (at v 0)) (seen (at h 2)) (skip (at h 5)))
+        (if (and (fx> skip 0) (fx>= seen (at h 1)) (not (f64= (at v 1) 0.0)))
+          (let ((take (if (fx< skip (fx- n i)) skip (fx- n i))))
+            (rv-offers-i64 (rv-state (at h 1) (fx+ seen take) (at h 3) (at h 4) (fx- skip take) (at v 1) (at v 2))
+              keys (fx+ i take) n))
+          (let (((key i64) (cast (i64-vec-ref keys i))))
+            (rv-offers-i64 (rv-step v key) keys (fx+ i 1) n))))))
+
   ;; Offer a flat vector of items while paying only one validation pass over retained storage.
   (def (reservoir-add-batch a b) ((raw a) (input b)) -> (res/Result Reservoir str)
     (let ((v (checked-rv raw)) (keys (key-batch input)))
       (if (and (not (null v)) (not (null keys)) (fx<= (fx+ (at (at v 0) 2) (len keys)) (count-limit)))
         (let ((samples (at v 2)))
-          (if (rv-storage-valid? samples 0 (pvec-len samples)) (rv-offers v keys 0 (len keys))
-            (res/Err "reservoir: invalid sample slot")))
+          (cond
+            ((not (rv-storage-valid? samples 0 (pvec-len samples))) (res/Err "reservoir: invalid sample slot"))
+            ((i64-vecp keys)
+             (if (sf/fixnum-lanes? (cast keys)) (res/Ok (rv-offers-i64 v (cast keys) 0 (len keys)))
+               (res/Err "reservoir: invalid batch item")))
+            (t (rv-offers v keys 0 (len keys)))))
         (res/Err "reservoir: invalid state or batch, or total overflow"))))
 
   ;; Validate retained items while materializing the sample in stable slot order.
