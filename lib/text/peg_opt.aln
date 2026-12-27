@@ -1053,12 +1053,31 @@
                 (fe2 (femit (cdr lp) (fop-lit) (car lp) (fx+ 1 (fxshr n 4)) 0)))
            (if (fx>= cap-id 0) (femit fe2 (fop-close-cap) cap-id 0 0) fe2))))))
 
+  ;; Scans bs bytes once, packing up to 2 ASCII ranges (14 bits each) and up to 2 missing bytes.
+  (def- bset-swar-loop ((bs i32-vec) (b i64) (nr i64) (lo i64) (rg i64) (nm i64) (miss i64)) -> (values i64 i64 i64 i64)
+    (if (fx> b 256) (values nr rg nm miss)
+      (let ((on (and (fx< b 256) (not (fx= (fxand (i32-vec-ref bs (fxshr b 5)) (fxshl 1 (fxand b 31))) 0)))))
+        (cond
+          (on (bset-swar-loop bs (fx+ b 1) nr (if (fx< lo 0) b lo) rg nm miss))
+          (t (let* ((close (fx>= lo 0)) (ok (and close (fx< nr 2) (fx< b 129)))
+                    (rg2 (if ok (fxor rg (fxshl (fxor lo (fxshl (fx- b 1) 7)) (fx* nr 14))) rg))
+                    (nr2 (if close (if ok (fx+ nr 1) 99) nr))
+                    (miss2 (if (and (fx< b 256) (fx< nm 2)) (fxor miss (fxshl b (fx* nm 8))) miss)))
+               (bset-swar-loop bs (fx+ b 1) nr2 -1 rg2 (if (fx< b 256) (fx+ nm 1) nm) miss2)))))))
+  ;; Returns (descriptor . kind) for SWAR spans: 7=missing 2 bytes, 8=2 ASCII ranges, else kind 0.
+  (def- bset-swar-desc ((bs i32-vec)) -> (pair i64 i64)
+    (bind (nr rg nm miss) (bset-swar-loop bs 0 0 -1 0 0 0)
+      (cond ((fx= nm 2) (cons miss 7)) ((fx= nr 2) (cons rg 8)) (t (cons 0 0)))))
+
+  ;; Emits a SWAR span descriptor when bits qualifies, else interns the byte-set table.
+  (def- femit-span ((fe FastEmit) (bits i32-vec) (op i64) (c i64)) -> FastEmit
+    (let ((d (bset-swar-desc bits)))
+      (if (fx= (cdr d) 0) (let ((sp (fintern-set fe bits))) (femit (cdr sp) op (car sp) 0 c))
+        (femit fe op (car d) (cdr d) c))))
   ;; Emits a 0+ character-class span with classified hardware-accelerated kind.
   (def- compile-fspan ((bits i32-vec) (fe FastEmit)) -> FastEmit
     (let ((ke (classify-bset bits)))
-      (if (not (fx= (fxand ke 15) 0))
-        (femit fe (fop-span) 0 ke 0)
-        (let ((sp (fintern-set fe bits))) (femit (cdr sp) (fop-span) (car sp) 0 0)))))
+      (if (not (fx= (fxand ke 15) 0)) (femit fe (fop-span) 0 ke 0) (femit-span fe bits (fop-span) 0))))
 
   ;; Emits a 1+ character-class span (using zero-table FOP_RANGE_PLUS for contiguous ranges).
   (def- compile-fspan-plus ((bits i32-vec) (cap-id i64) (fe FastEmit)) -> FastEmit
@@ -1067,12 +1086,14 @@
         ((fx= kind 3)
          (let ((rg (fxshr ke 4))) (femit fe (fop-range-plus) (fxshr rg 8) (fxand rg 255) (fx+ cap-id 1))))
         ((not (fx= kind 0)) (femit fe (fop-span-plus) 0 ke (fx+ cap-id 1)))
-        (t (let ((sp (fintern-set fe bits))) (femit (cdr sp) (fop-span-plus) (car sp) 0 (fx+ cap-id 1)))))))
+        (t (femit-span fe bits (fop-span-plus) (fx+ cap-id 1))))))
 
   ;; Fills lut[b] = pc for every byte b present in 256-bit set bs.
   (def- fill-lut-bset ((lut !i32-vec) (bs i32-vec) (pc i64) (b i64)) -> !i32-vec
     (if (fx>= b 256) lut
-      (fill-lut-bset (if (syn/bset-has? bs b) (i32-vec-set lut b pc) lut) bs pc (fx+ b 1))))
+      (let ((w (i32-vec-ref bs (fxshr b 5))))
+        (if (and (fx= (fxand b 31) 0) (fx= w 0)) (fill-lut-bset lut bs pc (fx+ b 32))
+          (fill-lut-bset (if (not (fx= (fxand w (fxshl 1 (fxand b 31))) 0)) (i32-vec-set lut b pc) lut) bs pc (fx+ b 1))))))
 
   ;; Counts leading consecutive disjoint non-nullable cut-free arms in xs.
   (def- count-disjoint-prefix ((xs (list OptExpr)) (sufs (list (pair bool i32-vec))) (ctx FastCtx) (cnt i64)) -> i64
@@ -1838,7 +1859,10 @@
   ;; @opt-hot
   (def- expand-one-set ((bs i32-vec) (dbase i64) (b i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= b 256) out
-      (expand-one-set bs dbase (fx+ b 1) (u8-vec-set out (fx+ dbase b) (if (syn/bset-has? bs b) 1 0)))))
+      (let ((w (i32-vec-ref bs (fxshr b 5))))
+        (cond ((and (fx= (fxand b 31) 0) (fx= w 0)) (expand-one-set bs dbase (fx+ b 32) out))
+              ((fx= (fxand w (fxshl 1 (fxand b 31))) 0) (expand-one-set bs dbase (fx+ b 1) out))
+              (t (expand-one-set bs dbase (fx+ b 1) (u8-vec-set out (fx+ dbase b) 1)))))))
 
   ;; Materializes reversed list of 256-bit sets into one flat ns*256 u8-vec.
   (def- pack-fbsets ((rev-sets (list i32-vec)) (idx i64) (out !u8-vec)) -> u8-vec

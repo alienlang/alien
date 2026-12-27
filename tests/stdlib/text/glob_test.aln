@@ -674,6 +674,91 @@
       (ck-glob-direct "p24 mode2/3 ext" "**/*.rs" "src/main.rs" t)
       (ck-glob-direct "p24 mode2/3 miss" "**/*.rs" "src/main.rx" nil))))
 
+;; Tests the mandatory-literal prefilter and the star restarts it must not change.
+;; Every middle here is long enough to engage the prefilter, and every restart has more than twelve bytes left.
+(def- test-prefilters-and-restarts ((fails (list str))) -> (list str)
+  (let* ((icase (g/make-globopts 4096 4096 10000 256 t t))
+         (no-sep (g/make-globopts 4096 4096 10000 256 nil nil))
+         (pad (th/rep "a" 20))
+         ;; cafe with a two-byte e-acute and a three-byte euro sign, kept as explicit bytes in ASCII source.
+         (utf (cat "caf" (th/fixture-bytes (list 195 169 226 130 172))))
+         (utf-bad (cat "caf" (th/fixture-bytes (list 195 168 226 130 172)))))
+    (->> fails
+      ;; Braces: each branch carries its own mandatory literal, so neither branch may veto the other.
+      (ck-glob "prefilter brace first branch" "**/{needle,thread}[0-9]/*.txt"
+               (cat pad "/needle7/file.txt") t)
+      (ck-glob "prefilter brace second branch" "**/{needle,thread}[0-9]/*.txt"
+               (cat pad "/thread7/file.txt") t)
+      (ck-glob "prefilter brace neither branch" "**/{needle,thread}[0-9]/*.txt"
+               (cat pad "/thimble7/file.txt") nil)
+      (ck-glob "prefilter brace literal without its class" "**/{needle,thread}[0-9]/*.txt"
+               (cat pad "/needle/file.txt") nil)
+      ;; The literal sitting only in the stripped tail doesn't count, because the middle still has to match.
+      (ck-glob "prefilter literal only in tail" "**/needle[0-9]/*/needle.txt"
+               (cat pad "/other7/x/needle.txt") nil)
+      (ck-glob "prefilter literal in middle and tail" "**/needle[0-9]/*/needle.txt"
+               (cat pad "/needle7/x/needle.txt") t)
+      ;; Case-insensitive matching can't use a byte-exact prefilter, so folded paths must still match.
+      (ck-glob-opts "prefilter icase folded literal" "**/NeEdLe[0-9]/*.TXT"
+                    (cat pad "/needle7/file.txt") icase t)
+      (ck-glob-opts "prefilter icase upper path" "**/needle[0-9]/*.txt"
+                    (cat (th/rep "A" 20) "/NEEDLE7/FILE.TXT") icase t)
+      (ck-glob-opts "prefilter icase still rejects" "**/needle[0-9]/*.txt"
+                    (cat pad "/thimble7/file.txt") icase nil)
+      ;; Escaped metacharacters join the literal run as ordinary bytes.
+      (ck-glob "prefilter escaped star and question" "**/nee\\*\\?dle[0-9]/*.txt"
+               (cat pad "/nee*?dle7/file.txt") t)
+      (ck-glob "prefilter escaped star is not a star" "**/nee\\*\\?dle[0-9]/*.txt"
+               (cat pad "/neeXXdle7/file.txt") nil)
+      (ck-glob "prefilter escaped braces and bracket" "**/lit\\{x\\}\\[y][0-9]/*.txt"
+               (cat pad "/lit{x}[y]7/file.txt") t)
+      (ck-glob "prefilter escaped backslash" "**/back\\\\slash[0-9]/*.txt"
+               (cat pad "/back\\slash7/file.txt") t)
+      ;; UTF-8 literals prefilter by bytes, and a different code point with the same lead byte must not slip through.
+      (ck-glob "prefilter utf8 literal" (cat "**/" utf "[0-9]/*.txt") (cat pad "/" utf "7/file.txt") t)
+      (ck-glob "prefilter utf8 different code point" (cat "**/" utf "[0-9]/*.txt")
+               (cat pad "/" utf-bad "7/file.txt") nil)
+      (ck-glob "prefilter utf8 in braces" (cat "**/{" utf ",needle}[0-9]/*.txt")
+               (cat pad "/needle7/file.txt") t)
+      ;; Literal restarts skip to the next candidate byte. False starts don't end the search, but a slash does.
+      (ck-glob "star literal restart skips false starts" "*needle*"
+               (cat (th/rep "n" 18) "needle") t)
+      (ck-glob "star literal restart exhausts false starts" "*needle*"
+               (cat (th/rep "n" 18) "needlf") nil)
+      (ck-glob "star literal restart inside a segment" "pre/*needle/post"
+               (cat "pre/" pad "needle/post") t)
+      (ck-glob "star literal restart stops at slash" "pre/*needle/post"
+               (cat "pre/" pad "/needle/post") nil)
+      (ck-glob "star literal restart no candidate" "pre/*needle/post"
+               (cat "pre/" (th/rep "a" 30) "/post") nil)
+      ;; Class restarts do the same work for a byte set, including a class that lists the slash itself.
+      (ck-glob "star class restart skips false starts" "*[0-9]needle*"
+               (cat (th/rep "1" 18) "3needle") t)
+      (ck-glob "star class restart exhausts false starts" "*[0-9]needle*"
+               (cat (th/rep "1" 18) "3needlf") nil)
+      (ck-glob "star class restart inside a segment" "pre/*[0-9]needle/post"
+               (cat "pre/" pad "3needle/post") t)
+      (ck-glob "star class restart stops at slash" "pre/*[0-9]needle/post"
+               (cat "pre/" pad "/3needle/post") nil)
+      (ck-glob "star class restart slash in class" "pre/*[0-9/]needle/post"
+               (cat "pre/" pad "/needle/post") nil)
+      (ck-glob "star class restart negated class" "pre/*[!a-z]needle/post"
+               (cat "pre/" pad "3needle/post") t)
+      (ck-glob "star class restart no candidate" "pre/*[0-9]needle/post"
+               (cat "pre/" (th/rep "a" 30) "/post") nil)
+      ;; Without a literal separator the same restarts may cross slashes freely.
+      (ck-glob-opts "star literal restart crosses slash without separator" "*needle*"
+                    (cat pad "/x/needle") no-sep t)
+      (ck-glob-opts "star class restart crosses slash without separator" "*[0-9]needle*"
+                    (cat pad "/x/3needle") no-sep t)
+      (ck-glob-opts "star class restart slash byte without separator" "*[/]needle*"
+                    (cat pad "/needle") no-sep t)
+      ;; A globstar middle hands each segment start to the star loop, so its restarts must respect segments too.
+      (ck-glob "globstar segment star literal restart" "**/*needle.txt"
+               (cat pad "/" (th/rep "n" 16) "needle.txt") t)
+      (ck-glob "globstar segment star class restart" "**/*[0-9]needle.txt"
+               (cat pad "/" (th/rep "1" 16) "3needle.txt") t))))
+
 ;; Runs all pure glob and .gitignore test suites and returns ALL_TESTS_PASSED or raises on failure.
 (def main () -> str
   (let ((fails (->> nil
@@ -687,7 +772,8 @@
                  (test-audit-regressions)
                  (test-dotdot-normalization)
                  (test-globstar-segment-starts)
-                 (test-p24-fastpaths))))
+                 (test-p24-fastpaths)
+                 (test-prefilters-and-restarts))))
     (if (null fails)
       "ALL_TESTS_PASSED"
       (error (cat "glob_test failed:\n" (join-fails (reverse fails)))))))

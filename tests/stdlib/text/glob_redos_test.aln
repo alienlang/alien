@@ -33,6 +33,18 @@
                 (if (at res 1) "" " WRONG RESULT") (if ok "" " FAIL")))
     ok))
 
+;; Requires 4/16/64 KiB runs to scale linearly: ratios, not absolute times, so the check means the same on Wasm32.
+;; A per-restart rescan is quadratic and lands near 256x from 4 to 64 KiB, far past the 40x bound here.
+(def- linear ((label str) (f4 (fn () bool)) (f16 (fn () bool)) (f64 (fn () bool))) -> bool !io
+  (let* ((a (best-ns f4 nil 5 1000000000000000 t)) (b (best-ns f16 nil 5 1000000000000000 t))
+         (c (best-ns f64 nil 5 1000000000000000 t))
+         (ok (and (at a 1) (at b 1) (at c 1)
+                  (< (at b 0) (fx+ (fx* (at a 0) 10) 2000000))
+                  (< (at c 0) (fx+ (fx* (at a 0) 40) 5000000)))))
+    (print (cat "[TIME] " label ": 4KiB " (str (/ (at a 0) 1000)) " us, 16KiB " (str (/ (at b 0) 1000))
+                " us, 64KiB " (str (/ (at c 0) 1000)) " us" (if ok "" " FAIL")))
+    ok))
+
 ;; Returns true when every boolean in xs is true.
 (def- all-true ((xs (list bool))) -> bool
   (cond
@@ -83,6 +95,10 @@
          (g5 (must-compile p-25gs-xa opts))
          (g-m1 (must-compile p-m1 huge-opts))
          (g-m1b (must-compile p-m1b huge-opts))
+         (g-cls1 (must-compile "*[a]bb*" huge-opts))
+         (g-cls2 (must-compile "*[ab]c*z" huge-opts))
+         (cls1-4k (cat (rep "a" 4095) "b")) (cls1-16k (cat (rep "a" 16383) "b")) (cls1-64k (cat (rep "a" 65535) "b"))
+         (cls2-4k (cat "c" (rep "a" 4093) "z")) (cls2-16k (cat "c" (rep "a" 16381) "z")) (cls2-64k (cat "c" (rep "a" 65533) "z"))
          (gi-1k-dup (must-parse-gi (rep "**/[b]\n" 1000)))
          (gi-1k-dist (must-parse-gi (build-distinct-gi 0 1000 (strbuf-new 16384))))
          (as10k-a (cat as10k "a"))
@@ -97,6 +113,14 @@
              (timed "HIGH 1000 distinct '**/xI/[b]' on (a/)x2047 a (< 50 ms)" (lambda () -> bool (g/gitignore-ignored? gi-1k-dist path-2047 nil)) nil 50000)
              (timed "MEDIUM-1 *a*32766[b] on 64KiB 'a' (< 10 ms)" (lambda () -> bool (g/glob-matches? g-m1 a64k)) nil 10000)
              (timed "MEDIUM-1b *a*16000[b]a*16000* on 64KiB 'a' (< 10 ms)" (lambda () -> bool (g/glob-matches? g-m1b a64k)) nil 10000)
+             (linear "class restart *[a]bb*"
+               (lambda () -> bool (g/glob-matches? g-cls1 cls1-4k))
+               (lambda () -> bool (g/glob-matches? g-cls1 cls1-16k))
+               (lambda () -> bool (g/glob-matches? g-cls1 cls1-64k)))
+             (linear "class restart *[ab]c*z"
+               (lambda () -> bool (g/glob-matches? g-cls2 cls2-4k))
+               (lambda () -> bool (g/glob-matches? g-cls2 cls2-16k))
+               (lambda () -> bool (g/glob-matches? g-cls2 cls2-64k)))
              (timed "brace bomb 2^20 rejected (< 5 ms)" (lambda () -> bool (r/err-p (g/glob-compile p-bomb-20))) t 5000)
              (timed "brace depth-64 bomb rejected (< 5 ms)" (lambda () -> bool (r/err-p (g/glob-compile p-depth-bomb))) t 5000)
              (timed "brace 256 x 60KB byte bomb rejected (< 5 ms)" (lambda () -> bool (r/err-p (g/glob-compile-opts p-byte-bomb huge-opts))) t 5000))))

@@ -501,6 +501,20 @@
   (def- gs-shape-mid-kind ((ops i64-vec) (p0 i64) (p1 i64)) -> i64
     (let ((sh (gs-tail-shape ops (fx+ p0 2) p1 nil))) (cond ((fx= sh 1) 9) ((fx= sh 2) 10) (t 11))))
 
+  ;; Packs the longest mandatory literal run in ops[p0..p1) as (start << 16) | len (runs stay contiguous under any stars).
+  (def- longest-lit-loop ((ops i64-vec) (i i64) (p1 i64) (run i64) (best i64) (blen i64)) -> i64
+    (cond
+      ((fx>= i p1) (fx+ (fxshl best 16) blen))
+      ((fx= (at ops i) 0)
+       (let* ((r (if (fx< run 0) i run))
+              (l (fx+ (fx- i r) 1)))
+         (if (fx> l blen) (longest-lit-loop ops (fx+ i 1) p1 r r l)
+           (longest-lit-loop ops (fx+ i 1) p1 r best blen))))
+      (t (longest-lit-loop ops (fx+ i 1) p1 -1 best blen))))
+  ;; Returns the longest mandatory literal run of at least 3 bytes in ops[p0..p1), or "" when none qualifies.
+  (def- mid-req-lit ((ops i64-vec) (args i64-vec) (p0 i64) (p1 i64) (icase bool)) -> str
+    (if icase "" (let ((v (longest-lit-loop ops p0 p1 -1 p0 0)))
+        (if (fx< (fxand v 65535) 3) "" (build-lit-slice args (fxshr v 16) (fx+ (fxshr v 16) (fxand v 65535)) (strbuf-new (fxand v 65535)))))))
   ;; Classifies the stripped wildcard middle ops[p0..p1) once at compile time.
   (def- classify-mid ((ops i64-vec) (args i64-vec) (p0 i64) (p1 i64) (kind i64)
                       (icase bool) (lit-sep bool)) -> (values i64 str str)
@@ -516,16 +530,16 @@
            (if all-l
              (let ((ml (build-lit-slice args (fx+ p0 2) (fx- p1 1) (strbuf-new (fx- plen 3)))))
                (values 5 ml (cat "/" ml)))
-             (values (gs-shape-mid-kind ops p0 p1) "" ""))))
+             (values (gs-shape-mid-kind ops p0 p1) (mid-req-lit ops args p0 p1 icase) ""))))
         ((and (not icase) lit-sep (fx>= plen 4) (fx= (at ops p0) 6) (fx= (at ops (fx- p1 1)) 4))
          (bind (all-l has-sl) (scan-mid-lits ops args (fx+ p0 2) (fx- p1 1) nil)
            (cond
              ((and all-l (not has-sl)) (values 6 (build-lit-slice args (fx+ p0 2) (fx- p1 1) (strbuf-new (fx- plen 3))) ""))
              ((and all-l (fx= (at args (fx- p1 2)) 47)) (values 7 (build-lit-slice args (fx+ p0 2) (fx- p1 1) (strbuf-new (fx- plen 3))) ""))
-             (t (values (gs-shape-mid-kind ops p0 p1) "" "")))))
+             (t (values (gs-shape-mid-kind ops p0 p1) (mid-req-lit ops args p0 p1 icase) "")))))
         ((fx= kind 2) (values 8 "" ""))
-        ((and (fx> plen 2) (fx= (at ops p0) 6)) (values (gs-shape-mid-kind ops p0 p1) "" ""))
-        (t (values 11 "" "")))))
+        ((and (fx> plen 2) (fx= (at ops p0) 6)) (values (gs-shape-mid-kind ops p0 p1) (mid-req-lit ops args p0 p1 icase) ""))
+        (t (values 11 (mid-req-lit ops args p0 p1 icase) "")))))
 
   ;; Compiles one brace-free pattern string into a GlobBranch.
   (def- compile-branch ((pat str) (icase bool) (lit-sep bool) (strict? bool)) -> (res/Result GlobBranch str)
@@ -709,6 +723,14 @@
       (let* ((raw-b (byte s i)) (b (if icase (ascii-lower raw-b) raw-b)))
         (if (class-table-has classes cid b) t (range-has-class? s (fx+ i 1) end classes cid icase)))))
 
+  ;; Finds the next class byte from s[i], or -1; pk packs (cbase << 17) | rem (paths stay under 65537 bytes).
+  ;; The OR-ed slash bit also stops the scan at every '/', so a restart never rescans later segments. Its few
+  ;; false candidates (bytes sharing that bit) are harmless, because the matcher rechecks the token and advances.
+  (def- find-class-byte ((classes &i64-vec) (s str) (i i64) (pk i64)) -> i64
+    (if (fx= (fxand pk 131071) 0) -1
+      (let ((b (byte s i)))
+        (if (not (fx= (fxand (fxor (at classes (fx+ (fxshr pk 17) (fxshr b 5))) 32768) (fxshl 1 (fxand b 31))) 0)) i
+          (find-class-byte classes s (fx+ i 1) (fx- pk 1))))))
   ;; Single-restart O(|pattern| * |path|) two-pointer matcher for uniform-star globs (kind 2).
   (def- match-star-loop ((ops i64-vec) (args i64-vec) (classes i64-vec) (m i64)
                          (s str) (end i64) (icase bool)
@@ -722,9 +744,17 @@
        (match-star-loop ops args classes m s end icase (fx+ pi 1) (fx+ si 1) star-pi star-si star-any?))
       ((and (fx= pi m) (fx= si end)) t)
       ((and (fx>= star-pi 0) (fx< star-si end))
-       (if (or star-any? (not (fx= (byte s star-si) 47)))
-         (let ((nsi (fx+ star-si 1))) (match-star-loop ops args classes m s end icase star-pi nsi star-pi nsi star-any?))
-         nil))
+       (let ((f (if (and (not icase) (fx< star-pi m) (fx> (fx- end star-si) 12))
+                  (cond ((fx= (at ops star-pi) 0) (bytes-find-byte-in s (fx+ star-si 1) end (at args star-pi)))
+                        ((fx= (at ops star-pi) 3) (find-class-byte classes s (fx+ star-si 1) (fxor (fxshl (at args star-pi) 20) (fx- end (fx+ star-si 1)))))
+                        (t -2)) -2)))
+         (cond
+           ((fx>= f 0) (and (or star-any? (no-slash-range? s star-si f))
+                            (match-star-loop ops args classes m s end icase star-pi f star-pi f star-any?)))
+           ((fx= f -1) nil)
+           ((or star-any? (not (fx= (byte s star-si) 47)))
+            (let ((nsi (fx+ star-si 1))) (match-star-loop ops args classes m s end icase star-pi nsi star-pi nsi star-any?)))
+           (t nil))))
       (t nil)))
 
   ;; Adds NFA state s and its strictly-forward epsilon closure into frontier list-base inside buf.
@@ -855,7 +885,10 @@
                  (and (fx>= pos mid-s0) (or (fx= pos mid-s0) (fx= (byte s (fx- pos 1)) 47))
                       (if (fx= mln 1) (fx= (byte s pos) (byte ml 0)) (lit-eq-at? s pos ml mln)))))))
         (else
-         (if (and (fx>= (fx- mid-s1 mid-s0) 256) (not (prefilter-range? br s start end))) nil
+         (if (or (and (fx>= (fx- mid-s1 mid-s0) 256) (not (prefilter-range? br s start end)))
+                 (let* ((ml (globbranch-mid-lit br)) (mln (len ml)))
+                   (and (fx> mk 8) (fx> mln 0) (fx>= (fx- mid-s1 mid-s0) 24)
+                        (let ((f (string-find s ml mid-s0))) (or (fx< f 0) (fx> (fx+ f mln) mid-s1)))))) nil
            (let ((ops (globbranch-ops br)) (args (globbranch-args br))
                  (classes (globbranch-classes br)) (icase (globbranch-case-insensitive? br)))
              (case mk
