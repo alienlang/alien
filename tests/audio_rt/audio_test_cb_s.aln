@@ -239,8 +239,8 @@
       (return take))))
 
 ;; Periodic probe kernel over one channel: out[i] = 0.5f * in[i] + 0.01f, then a quiet NaN at
-;; `nan_at` when that index is inside the block. The C wrapper unpacks the channel arrays, since
-;; a leaf cannot turn a loaded address word back into a pointer.
+;; `nan_at` when that index is inside the block. Callers pass the two channel pointers directly. This is the
+;; reference for `adsp_probe_k_proc` in `periodic_probe_s.als`, which unpacks the channel arrays itself.
 (def atcb_probe_proc ((in0 (ptr f32)) (o0 (ptr f32 mut)) (n i64) (nan_at i64)) -> i64
   (let ((i i64 0))
     (while (< i n)

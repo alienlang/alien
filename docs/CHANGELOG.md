@@ -6,6 +6,28 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Retired `tests/audio_rt/periodic_probe.c` (-26 C LOC) and the unused C function it wrapped. The periodic audio probe
+  callbacks are now verified Typed Alien-S (`tests/audio_rt/periodic_probe_s.als`, no undefined symbols on x86-64 or
+  AArch64). The probe checks the exact peak bits and output hash of the Linux runner, including runs where an early
+  period or channel holds the peak or a NaN and everything after it is silent, runs whose largest sample is negative
+  or -Inf, and runs with two different NaN words, where the last one is the peak and both are hashed. The expected hash
+  is computed in the driver without the production hash. Twelve planted faults fail as expected, five of them in the C
+  wrapper. The hosted `fp-env-enter!`/`fp-env-leave!` forms match `ext/audio_rt/adsp_oracle_x64.h` when run on x86-64
+  from 7 MXCSR states, including products that have to round, and four planted faults fail there. On AArch64 only the
+  emitted MIR constants and register operations are checked against `ext/audio_rt/adsp_fp_a64.h`; nothing runs there.
+- The freestanding access leaves in `examples/alien_os/embedded/freestanding/t0_leaves.als` have corrected class checks.
+  `t0_hwm_next` accepts classes 0 to 4 and raises the foreign high-water mark only for foreign objects of class 2 or
+  higher. The visibility and filesystem leaves refuse a class ceiling of 4, and also reject negative classes and zero
+  type or operation bits. The live test makes 63,504 comparisons with `os-acc-hwm-next` in `lib/os/access.aln` (42,336
+  same-domain and 21,168 cross-domain) and 22,235 leaf guard and table checks (144 chain, 1,440 visibility, 9,600
+  filesystem, 1,584 argument sweeps, 6,642 identity cases, 13 pinned, 2,368 bit flips, 378 mask bits, 65 probe and 1
+  result). The sweeps set each argument of an accepted call to every value from -5 to 16, and the identity cases try all
+  boot, owner and space pairs from 0 to 8. The test also changes each of the 33 comparisons in the leaves in turn: every
+  other operator, always true, always false, a limit one higher or lower, both sides cut to 32 bits, and both sides
+  modulo 3 or modulo 5. An equality with a nonzero side also becomes nonzero or positive, the three identity tests also
+  become a check of the sum of both sides, and mask tests get looser forms. Of 462 changes 437 fail as expected, and the
+  other 25 are listed because they compute the same function.
+
 - The MoE dry-run tests prefer `TMPDIR` for private cache fixtures when the compiler accepts its ancestry
   and check that `ALIEN_SCRIPT_NO_CACHE=1` suppresses module cache writes.
 

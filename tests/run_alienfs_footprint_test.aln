@@ -105,6 +105,394 @@
          (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" script probe target) "")))
     (require (fx= (at r 0) 0) (cat "elf_audit symbol probe failed: " (at r 1) (at r 2)))))
 
+;; Exercise 5 elf_audit.aln negatives on a real linked ELF: 4 broken images (truncated, bad magic, bad entry and bad
+;; header table) and 1 unsupported target given the intact image.
+(def- test-elf-audit-negatives! ((raw str) (target str) (td str)) -> bool (!fs !exec)
+  (let* ((trunc (sh/path-join td "neg-trunc.elf"))
+         (bad-magic (sh/path-join td "neg-magic.elf"))
+         (bad-entry (sh/path-join td "neg-entry.elf"))
+         (bad-shnum (sh/path-join td "neg-shnum.elf")))
+    (write-file trunc (sub raw 0 32))
+    (write-file bad-magic (cat (bytes-byte (fxxor (at raw 0) 1)) (sub raw 1 (len raw))))
+    (write-file bad-entry (cat (sub raw 0 24) (bytes-byte (fxxor (at raw 24) 4)) (sub raw 25 (len raw))))
+    (write-file bad-shnum (cat (sub raw 0 60) (bytes-byte 2) (sub raw 61 (len raw))))
+    (rejected (list "--audit-image" target trunc "probe" "4096") "not a bare ELF64 ET_EXEC")
+    (rejected (list "--audit-image" target bad-magic "probe" "4096") "not a bare ELF64 ET_EXEC")
+    (rejected (list "--audit-image" "riscv64-none" (sh/path-join td "probe.elf") "probe" "4096") "ELF audit: unknown target")
+    (rejected (list "--audit-image" target bad-entry "probe" "4096") "bad entry or allocation")
+    (rejected (list "--audit-image" target bad-shnum "probe" "4096") "bad ELF header tables")))
+
+;; Return the hosted Linux Alien target triple for the running CPU, or nil when unsupported.
+(def- host-linux-target () -> (? str) !exec
+  (let* ((s (sh/exec-cmd (list "uname" "-s") ""))
+         (m (sh/exec-cmd (list "uname" "-m") "")))
+    (cond
+      ((not (and (fx= (at s 0) 0) (equal (s/trim (at s 1)) "Linux"))) nil)
+      ((and (fx= (at m 0) 0) (equal (s/trim (at m 1)) "x86_64")) "x86-64-linux")
+      ((and (fx= (at m 0) 0) (or (equal (s/trim (at m 1)) "aarch64") (equal (s/trim (at m 1)) "arm64"))) "aarch64-linux")
+      (t nil))))
+
+;; Compile and independently MIR-verify one freestanding Typed Alien-S file for hosted execution.
+(def- compile-verify-fs-als ((tgt str) (src str) (obj str) (mir str) (static-mut bool)) -> bool (!fs-ro !exec)
+  (let* ((sm (if static-mut (list "--allow-static-mut") nil))
+         (rc (sh/exec-cmd (append (list "./build/alien" "--alien-s" "--target" tgt "-O2" "--verify-ir")
+                                  sm (list "--file" src "--out-obj" obj "--emit-mir" mir)) ""))
+         (_ (require (fx= (at rc 0) 0) (cat "compile " src " failed: " (at rc 1) (at rc 2))))
+         (ob (if static-mut (list "--obj-file" obj) nil))
+         (rv (sh/exec-cmd (append (list "./build/alien-ir-verify" "--target" tgt "--strict-unpriv")
+                                  sm (list "--air-file" mir) ob) "")))
+    (require (and (fx= (at rv 0) 0) (s/contains (at rv 1) "IR-VERIFY PASS"))
+             (cat "alien-ir-verify " src " failed: " (at rv 1) (at rv 2)))))
+
+;; Return the Pure-Alien live test driver source (zero C):
+;; - Direct `lib/os/access.aln:os-acc-hwm-next` parity on `t0_hwm_next` across 42,336 same-domain
+;;   cases (`caller_dom == obj_owner` in `(1,1)` / `(7,7)`) plus 21,168 cross-domain cases
+;;   (`caller_dom != obj_owner` in `(7,9)` / `(1,2)`), where `t0_hwm_next`'s `obj_foreign` parameter
+;;   is the combined foreign-to-caller OR foreign-by-origin flag (`caller_dom != obj_owner || origin_foreign == 1`).
+;; - Leaf tables with a reference formula: `t0_chain_alive` (144 = 4 `active` x 4 `anc_alive` in -1..2, x 3 x 3 for each capability
+;;   value one below, equal to and one above its live value), `t0_entry_visible_core` (1,440 = 3 x 2 x 2 x 4 x 5 x max_cls -1..4)
+;;   and `t0_fs_allowed_core` (9,600 = `alive` -1..2 x 4 x 5 x 4 x obj_cls -1..3 x cap_max_cls -1..4).
+;; - Pinned answers: 13 single calls, 37 rows that flip each of the 64 bits of one argument (2,368), and a wanted bit that is
+;;   allowed, missing or only half of a two-bit request at each of the 63 positive bit positions of both masks (378).
+;; - Sweeps: each argument of 12 accepted calls set to every value from -5 to 16 (1,584). Identities from 0 to 8: every boot pair
+;;   with every owner pair (6,561), and every space pair (81).
+;; - `footprint_probe` (65) and `afs_result_status` (1). Together these are 22,235 leaf checks.
+(def- t0-parity-driver-src () -> str
+  (cat "(import os.access :as acc)\n"
+       "(extern-c c-chain \"t0_chain_alive\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+       "(extern-c c-hwm \"t0_hwm_next\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+       "(extern-c c-vis \"t0_entry_visible_core\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+       "(extern-c c-fs \"t0_fs_allowed_core\" ((a i64) (b i64) (c i64) (d i64) (e i64) (f i64)) -> i64)\n"
+       "(extern-c c-probe \"footprint_probe\" ((x i64)) -> i64)\n"
+       "(extern-c c-res \"afs_result_status\" () -> i64)\n"
+       "(def- fail ((msg str)) -> i64 !io (progn (print-err (cat \"[FAIL] t0_parity: \" msg)) 1))\n"
+       "(def- chk-hwm-es ((ch i64) (cf i64) (oc i64) (of i64) (cs i64) (esv (vec i64)) (j i64)) -> i64 !ffi\n"
+       "  (if (fx>= j (vec-len esv)) 0\n"
+       "    (let* ((es (at esv j)) (dom (if (fx= (fxand j 1) 0) 1 7))\n"
+       "           (got-same (c-hwm ch cf cs oc of es))\n"
+       "           (want-same (acc/os-acc-hwm-next ch cf cs oc of es dom dom))\n"
+       "           (ok-cross (if (or (fx= of 0) (fx= of 1))\n"
+       "                       (let* ((cd (if (fx= of 0) 7 1)) (oo (if (fx= of 0) 9 2)))\n"
+       "                         (fx= (c-hwm ch cf cs oc 1 es) (acc/os-acc-hwm-next ch cf cs oc of es cd oo)))\n"
+       "                       t)))\n"
+       "      (if (and (fx= got-same want-same) ok-cross) (chk-hwm-es ch cf oc of cs esv (fx+ j 1)) 1))))\n"
+       "(def- chk-hwm-cs ((ch i64) (cf i64) (oc i64) (of i64) (sv (vec i64)) (i i64)) -> i64 !ffi\n"
+       "  (if (fx>= i (vec-len sv)) 0\n"
+       "    (if (fx= (chk-hwm-es ch cf oc of (at sv i) sv 0) 0)\n"
+       "      (chk-hwm-cs ch cf oc of sv (fx+ i 1)) 1)))\n"
+       "(def- chk-hwm ((k i64) (sv (vec i64))) -> i64 !ffi\n"
+       "  (if (fx>= k 864) 0\n"
+       "    (let* ((ch (fx- (mod k 6) 1)) (k1 (fx/ k 6))\n"
+       "           (cf (fx- (mod k1 6) 1)) (k2 (fx/ k1 6))\n"
+       "           (oc (fx- (mod k2 6) 1)) (of (fx- (fx/ k2 6) 1)))\n"
+       "      (if (fx= (chk-hwm-cs ch cf oc of sv 0) 0) (chk-hwm (fx+ k 1) sv) 1))))\n"
+       ";; Narrow an argument that is always small.\n"
+       "(def- small ((x int)) -> i64 (if (fixnump x) x 0))\n"
+       ";; What leaf `id` (0 chain, 1 hwm, 2 visible, 3 filesystem) must answer for the six arguments `v`.\n"
+       "(def- want ((id i64) (v (vec int))) -> i64\n"
+       "  (let ((a (small (at v 0))) (b (small (at v 1))) (c (small (at v 2))) (d (small (at v 3))) (e (small (at v 4))) (f (small (at v 5))))\n"
+       "    (cond ((fx= id 0) (if (and (fx= a 1) (fx= b 1) (fx= c d) (fx= e f)) 1 0))\n"
+       "          ((fx= id 1) (acc/os-acc-hwm-next a b c d e f 1 1))\n"
+       "          ((fx= id 2) (if (and (fx= a 0) (fx= b c) (fx> e 0) (fx= (fxand d e) e) (fx>= f 0) (fx<= f 3)) 1 0))\n"
+       "          (t (if (and (fx= a 1) (fx> c 0) (fx= (fxand b c) c) (fx> (fxand d 63) 0) (fx>= e 0) (fx<= e f) (fx<= f 3)) 1 0)))))\n"
+       "(def- chk-chain ((k i64)) -> i64 !ffi\n"
+       "  (if (fx>= k 144) 0\n"
+       "    (let* ((a (fx- (mod k 4) 1)) (k1 (fx/ k 4))\n"
+       "           (b (fx- (mod k1 4) 1)) (k2 (fx/ k1 4))\n"
+       "           (lb 7) (cb (fx+ lb (fx- (mod k2 3) 1)))\n"
+       "           (cd 3) (co (fx+ cd (fx- (fx/ k2 3) 1))))\n"
+       "      (if (fx= (c-chain a b cb lb co cd) (want 0 (vec a b cb lb co cd))) (chk-chain (fx+ k 1)) 1))))\n"
+       "(def- chk-vis ((k i64)) -> i64 !ffi\n"
+       "  (if (fx>= k 1440) 0\n"
+       "    (let* ((dels (vec -1 0 1)) (del (at dels (mod k 3))) (k1 (fx/ k 3))\n"
+       "           (cs (fx+ 10 (mod k1 2))) (k2 (fx/ k1 2))\n"
+       "           (os (fx+ 10 (mod k2 2))) (k3 (fx/ k2 2))\n"
+       "           (cts (vec 0 1 5 7)) (ct (at cts (mod k3 4))) (k4 (fx/ k3 4))\n"
+       "           (ots (vec -1 0 1 4 5)) (ot (at ots (mod k4 5))) (mc (fx- (fx/ k4 5) 1)))\n"
+       "      (if (fx= (c-vis del cs os ct ot mc) (want 2 (vec del cs os ct ot mc))) (chk-vis (fx+ k 1)) 1))))\n"
+       "(def- chk-fs ((k i64)) -> i64 !ffi\n"
+       "  (if (fx>= k 9600) 0\n"
+       "    (let* ((al (fx- (mod k 4) 1)) (k1 (fx/ k 4))\n"
+       "           (cops (vec 0 1 5 63)) (co (at cops (mod k1 4))) (k2 (fx/ k1 4))\n"
+       "           (rops (vec -1 0 1 2 3)) (ro (at rops (mod k2 5))) (k3 (fx/ k2 5))\n"
+       "           (sks (vec 0 1 63 64)) (sk (at sks (mod k3 4))) (k4 (fx/ k3 4))\n"
+       "           (oc (fx- (mod k4 5) 1)) (mc (fx- (fx/ k4 5) 1)))\n"
+       "      (if (fx= (c-fs al co ro sk oc mc) (want 3 (vec al co ro sk oc mc))) (chk-fs (fx+ k 1)) 1))))\n"
+       "(def- chk-probe ((i i64)) -> i64 !ffi\n"
+       "  (if (fx>= i 64) 0\n"
+       "    (let ((x (fx- (fx* i 17) 500)))\n"
+       "      (if (fx= (c-probe x) (fx+ x 1)) (chk-probe (fx+ i 1)) 1))))\n"
+       ";; Call leaf `id` (0 chain, 1 hwm, 2 visible, 3 filesystem) on the six arguments `v`.\n"
+       "(def- leaf ((id i64) (v (vec int))) -> i64 !ffi\n"
+       "  (let ((a (at v 0)) (b (at v 1)) (c (at v 2)) (d (at v 3)) (e (at v 4)) (f (at v 5)))\n"
+       "    (cond ((fx= id 0) (c-chain a b c d e f)) ((fx= id 1) (c-hwm a b c d e f))\n"
+       "          ((fx= id 2) (c-vis a b c d e f)) (t (c-fs a b c d e f)))))\n"
+       ";; 2^k as an exact integer.\n"
+       "(def- p2 ((k i64)) -> int (if (fx= k 0) 1 (* 2 (p2 (fx- k 1)))))\n"
+       ";; The signed 64-bit value of `x` with bit `k` inverted. `x` is small, so bits 60 and up equal its sign.\n"
+       "(def- flip ((x i64) (k i64)) -> int\n"
+       "  (let* ((set (if (fx>= k 60) (fx< x 0) (fx= (fxand (fxshr x k) 1) 1))) (up (if (fx= k 63) set (not set))))\n"
+       "    (if up (+ x (p2 k)) (- x (p2 k)))))\n"
+       ";; `base` with argument `j` replaced by `x`.\n"
+       "(def- with-arg ((base (vec i64)) (j i64) (x int)) -> (vec int)\n"
+       "  (let ((g (lambda ((i i64)) -> int (if (fx= i j) x (at base i)))))\n"
+       "    (vec (funcall g 0) (funcall g 1) (funcall g 2) (funcall g 3) (funcall g 4) (funcall g 5))))\n"
+       ";; Compare leaf `id` with `want` for accepted call `base` with each argument in turn set to every value from -5 to 16.\n"
+       "(def- chk-sweep ((id i64) (base (vec i64)) (k i64)) -> i64 !ffi\n"
+       "  (if (fx>= k 132) 0\n"
+       "    (let ((v (with-arg base (fx/ k 22) (fx- (mod k 22) 5))))\n"
+       "      (if (fx= (leaf id v) (want id v)) (chk-sweep id base (fx+ k 1)) 1))))\n"
+       "(def- chk-sweeps ((id i64) (bases (list (vec i64)))) -> i64 !ffi\n"
+       "  (cond ((null bases) 0) ((fx= (chk-sweep id (car bases) 0) 0) (chk-sweeps id (cdr bases))) (t 1)))\n"
+       ";; Compare with `want` for identities 0 to 8: every boot pair with every owner pair, or every space pair.\n"
+       "(def- chk-ids ((id i64) (n i64) (k i64)) -> i64 !ffi\n"
+       "  (if (fx>= k n) 0\n"
+       "    (let* ((a (mod k 9)) (b (mod (fx/ k 9) 9)) (c (mod (fx/ k 81) 9)) (d (fx/ k 729))\n"
+       "           (v (if (fx= id 0) (vec 1 1 a b c d) (vec 0 a b 5 1 3))))\n"
+       "      (if (fx= (leaf id v) (want id v)) (chk-ids id n (fx+ k 1)) 1))))\n"
+       ";; Invert each bit of argument `j` in turn. Only bits `lo` up to but not including `hi` may leave the call accepted.\n"
+       "(def- chk-flip ((id i64) (base (vec i64)) (j i64) (lo i64) (hi i64) (k i64)) -> i64 !ffi\n"
+       "  (if (fx>= k 64) 0\n"
+       "    (let* ((v (with-arg base j (flip (at base j) k))) (ok (and (fx>= k lo) (fx< k hi)))\n"
+       "           (r (cond ((not (fx= id 1)) (if ok 1 0)) (ok (want 1 v)) (t -1))))\n"
+       "      (if (fx= (leaf id v) r) (chk-flip id base j lo hi (fx+ k 1)) 1))))\n"
+       ";; Run `chk-flip` for each argument, taking its accepted range from the pairs in `r`.\n"
+       "(def- chk-flips ((id i64) (base (vec i64)) (r (vec i64)) (j i64)) -> i64 !ffi\n"
+       "  (if (fx>= j 6) 0\n"
+       "    (if (fx= (chk-flip id base j (at r (fx* j 2)) (at r (fx+ (fx* j 2) 1)) 0) 0) (chk-flips id base r (fx+ j 1)) 1)))\n"
+       ";; Call mask leaf `id` on `base` with the mask at `jc` set to `cap` and the wanted bits at `jr` set to `req`.\n"
+       "(def- ask ((id i64) (base (vec i64)) (jc i64) (jr i64) (cap int) (req int)) -> i64 !ffi\n"
+       "  (let ((g (lambda ((i i64)) -> int (cond ((fx= i jc) cap) ((fx= i jr) req) (t (at base i))))))\n"
+       "    (leaf id (vec (funcall g 0) (funcall g 1) (funcall g 2) (funcall g 3) (funcall g 4) (funcall g 5)))))\n"
+       ";; At each positive bit: allowed is accepted, missing from an otherwise full mask is refused, and so is half of a two-bit request.\n"
+       "(def- chk-mask-bits ((id i64) (base (vec i64)) (jc i64) (jr i64) (k i64)) -> i64 !ffi\n"
+       "  (if (fx>= k 63) 0\n"
+       "    (let* ((b (p2 k)) (b2 (+ b (p2 (mod (fx+ k 1) 63)))))\n"
+       "      (if (and (fx= (ask id base jc jr b b) 1) (fx= (ask id base jc jr (- -1 b) b) 0) (fx= (ask id base jc jr b b2) 0))\n"
+       "        (chk-mask-bits id base jc jr (fx+ k 1)) 1))))\n"
+       ";; Pinned answers and bit flips for each leaf. The accepted ranges come from the access rules, not from the leaves.\n"
+       "(def- pin-chain () -> i64 !ffi\n"
+       "  (if (and (fx= (c-chain 1 1 7 7 3 3) 1) (fx= (c-chain 1 1 4294967303 7 3 3) 0) (fx= (c-chain 1 1 7 4294967303 3 3) 0)\n"
+       "           (fx= (c-chain 1 1 4294967303 4294967303 3 3) 1) (fx= (c-chain 1 1 7 7 4294967299 3) 0)\n"
+       "           (fx= (chk-flips 0 (vec 1 1 7 7 3 3) (vec 0 0 0 0 0 0 0 0 0 0 0 0) 0) 0)\n"
+       "           (fx= (chk-sweeps 0 (list (vec 1 1 7 7 3 3) (vec 1 1 3 3 7 7) (vec 1 1 4294967303 4294967303 3 3))) 0)\n"
+       "           (fx= (chk-ids 0 6561 0) 0)) 0 1))\n"
+       "(def- pin-hwm () -> i64 !ffi\n"
+       "  (if (and (fx= (chk-flips 1 (vec 0 0 0 0 0 0) (vec 0 3 0 3 0 6 0 3 0 1 0 6) 0) 0)\n"
+       "           (fx= (chk-flips 1 (vec 4 4 63 4 1 63) (vec 2 3 2 3 0 6 2 3 0 1 0 6) 0) 0)\n"
+       "           (fx= (chk-sweeps 1 (list (vec 0 0 0 0 0 0) (vec 4 4 63 4 1 63))) 0)) 0 1))\n"
+       "(def- pin-vis () -> i64 !ffi\n"
+       "  (if (and (fx= (c-vis 0 10 10 5 5 3) 1) (fx= (c-vis 0 10 10 1 5 3) 0) (fx= (c-vis 0 4294967306 10 1 1 3) 0)\n"
+       "           (fx= (chk-flips 2 (vec 0 10 10 5 1 3) (vec 0 0 0 0 0 0 1 64 2 3 0 2) 0) 0)\n"
+       "           (fx= (chk-flip 2 (vec 0 10 10 -1 0 3) 4 0 63 0) 0)\n"
+       "           (fx= (chk-mask-bits 2 (vec 0 10 10 0 0 3) 3 4 0) 0)\n"
+       "           (fx= (chk-sweeps 2 (list (vec 0 10 10 5 1 3) (vec 0 10 10 5 5 3) (vec 0 3 3 3 3 3))) 0) (fx= (chk-ids 2 81 0) 0)) 0 1))\n"
+       "(def- pin-fs () -> i64 !ffi\n"
+       "  (if (and (fx= (c-fs 1 63 1 63 0 3) 1) (fx= (c-fs 2 63 1 63 0 3) 0) (fx= (c-fs 1 3 3 63 0 3) 1)\n"
+       "           (fx= (c-fs 1 1 3 63 0 3) 0) (fx= (c-fs 4294967297 1 1 1 0 3) 0)\n"
+       "           (fx= (chk-flips 3 (vec 1 5 1 1 0 3) (vec 0 0 1 64 2 3 1 64 0 2 0 2) 0) 0)\n"
+       "           (fx= (chk-flip 3 (vec 1 -1 0 63 0 3) 2 0 63 0) 0) (fx= (chk-flip 3 (vec 1 1 1 0 0 3) 3 0 6 0) 0)\n"
+       "           (fx= (chk-flip 3 (vec 1 1 1 -64 0 3) 3 0 6 0) 0) (fx= (chk-flip 3 (vec 1 1 1 -1 0 3) 3 0 64 0) 0)\n"
+       "           (fx= (chk-flip 3 (vec 1 1 1 1 3 3) 4 0 2 0) 0) (fx= (chk-flip 3 (vec 1 1 1 1 3 3) 5 0 0 0) 0)\n"
+       "           (fx= (chk-mask-bits 3 (vec 1 0 0 1 0 3) 1 2 0) 0)\n"
+       "           (fx= (chk-sweeps 3 (list (vec 1 5 1 1 0 3) (vec 1 1 1 1 3 3) (vec 1 63 1 63 0 3) (vec 1 3 3 63 0 3))) 0)) 0 1))\n"
+       "(def main () -> i64 (!io !ffi)\n"
+       "  (let* ((sv (vec -1 0 1 5 42 63 64))\n"
+       "         (e1 (if (and (fx= (chk-hwm 0 sv) 0) (fx= (pin-hwm) 0)) 0 (fail \"t0_hwm_next != os-acc-hwm-next\")))\n"
+       "         (e2 (if (and (fx= (chk-chain 0) 0) (fx= (pin-chain) 0)) 0 (fail \"t0_chain_alive mismatch\")))\n"
+       "         (e3 (if (and (fx= (chk-vis 0) 0) (fx= (pin-vis) 0)) 0 (fail \"t0_entry_visible_core mismatch\")))\n"
+       "         (e4 (if (and (fx= (chk-fs 0) 0) (fx= (pin-fs) 0)) 0 (fail \"t0_fs_allowed_core mismatch\")))\n"
+       "         (e5 (if (and (fx= (chk-probe 0) 0) (fx= (c-probe 41) 42) (fx= (c-res) 0)) 0 (fail \"probe/result mismatch\"))))\n"
+       "    (if (fx= (fx+ e1 (fx+ e2 (fx+ e3 (fx+ e4 e5)))) 0)\n"
+       "      (progn (print \"[PASS] t0_live_checks: 63504 direct os-acc-hwm-next parity (42336 same-dom + 21168 cross-dom) + 22235 leaf guard/table checks (144 chain + 1440 vis + 9600 fs + 1584 argument sweeps + 6642 identity cases + 13 pinned + 2368 bit flips + 378 mask bits + 65 probe + 1 res)\") 0)\n"
+       "      1)))\n"))
+
+;; Index just past the form or atom that starts at `i`.
+(def- form-end ((s str) (i i64) (depth i64)) -> i64
+  (let ((c (at s i)))
+    (cond
+      ((fx= c 40) (form-end s (fx+ i 1) (fx+ depth 1)))
+      ((fx= c 41) (cond ((fx= depth 0) i) ((fx= depth 1) (fx+ i 1)) (t (form-end s (fx+ i 1) (fx- depth 1)))))
+      ((and (fx= depth 0) (or (fx= c 32) (fx= c 10))) i)
+      (t (form-end s (fx+ i 1) depth)))))
+
+;; One comparison in `t0_leaves.als`: its leaf, byte range, operator and two operand texts.
+(type Guard (tuple str i64 i64 str str str))
+
+;; Find every comparison in `src` from `i` on, so a guard added later gets the same mutants without being listed here.
+(def- find-guards ((src str) (i i64) (leaf str) (acc (list Guard))) -> (list Guard)
+  (if (fx>= i (len src)) (reverse acc)
+    (let ((c (at src i)))
+      (cond
+        ((fx= c 59) (find-guards src (bytes-find-byte-in src i (len src) 10) leaf acc))
+        ((not (fx= c 40)) (find-guards src (fx+ i 1) leaf acc))
+        (t
+         (let* ((e (form-end src (fx+ i 1) 0)) (op (sub src (fx+ i 1) e)))
+           (cond
+             ((equal op "def") (find-guards src e (sub src (fx+ e 1) (form-end src (fx+ e 1) 0)) acc))
+             ((member op (list "=" "!=" "<" "<=" ">" ">="))
+              (let* ((ae (form-end src (fx+ e 1) 0)) (be (form-end src (fx+ ae 1) 0)))
+                (find-guards src e leaf (cons (vec leaf i (fx+ be 1) op (sub src (fx+ e 1) ae) (sub src (fx+ ae 1) be)) acc))))
+             (t (find-guards src e leaf acc)))))))))
+
+;; Source text of one comparison.
+(def- cmp ((op str) (a str) (b str)) -> str (cat "(" op " " a " " b ")"))
+
+;; The comparison of `a` and `b` under every operator in `ops` except `op`.
+(def- other-ops ((op str) (a str) (b str) (ops (list str))) -> (list (pair str str))
+  (cond
+    ((null ops) nil)
+    ((equal (car ops) op) (other-ops op a b (cdr ops)))
+    (t (cons (cons (car ops) (cmp (car ops) a b)) (other-ops op a b (cdr ops))))))
+
+;; The sink test with each of `masks` in place of 63.
+(def- sink-masks ((op str) (x str) (b str) (masks (list i64))) -> (list (pair str str))
+  (if (null masks) nil
+    (cons (cons (cat "mask" (str (car masks))) (cmp op (cat "(bit-and " x " " (str (car masks)) ")") b))
+          (sink-masks op x b (cdr masks)))))
+
+;; Named replacements for one guard: the other five operators, always true and false, the limit one higher and lower, and both
+;; operands cut to their low 32 bits with zero or sign extension, or reduced modulo 3 or 5. An equality with a nonzero side is
+;; also weakened to nonzero and positive, and an identity check to one that only needs the right sum. A mask test gets the
+;; reversed subset and plain-order forms, or for the sink mask each bit dropped, one bit added and no mask.
+(def- guard-mutants ((g Guard)) -> (list (pair str str))
+  (let* ((op (at g 3)) (a (at g 4)) (b (at g 5))
+         (u32 (lambda ((x str)) -> str (cat "(bit-and " x " 4294967295)")))
+         (s32 (lambda ((x str)) -> str (cat "(sar (shl " x " 32) 32)")))
+         (eq-any (if (and (equal op "=") (not (equal b "0"))) (list (cons "a!=0" (cmp "!=" a "0")) (cons "a>0" (cmp ">" a "0"))) nil))
+         (rem (lambda ((n str)) -> str (cmp op (cat "(mod " a " " n ")") (cat "(mod " b " " n ")"))))
+         (sum (cond ((equal a "cap_boot") "14") ((equal a "cap_owner") "6") ((equal a "cap_space") "20") (t "")))
+         (sums (if (equal sum "") nil (list (cons "sum" (cmp "=" (cat "(+ " a " " b ")") sum)))))
+         (x (if (s/starts-with a "(bit-and ") (sub a 9 (form-end a 9 0)) ""))
+         (mask (cond
+                 ((equal x "") nil)
+                 ((equal op "=") (list (cons "reversed" (cmp "=" a x)) (cons "ordered" (cmp ">=" x b))))
+                 (t (cons (cons "nomask" (cmp op x b)) (sink-masks op x b (list 62 61 59 55 47 31 127)))))))
+    (append (other-ops op a b (list "=" "!=" "<" "<=" ">" ">="))
+            (append (list (cons "true" "(= 0 0)") (cons "false" "(!= 0 0)")
+                          (cons "b+1" (cmp op a (cat "(+ " b " 1)"))) (cons "b-1" (cmp op a (cat "(- " b " 1)")))
+                          (cons "u32" (cmp op (funcall u32 a) (funcall u32 b))) (cons "s32" (cmp op (funcall s32 a) (funcall s32 b)))
+                          (cons "mod3" (funcall rem "3")) (cons "mod5" (funcall rem "5")))
+                    (append sums (append eq-any mask))))))
+
+;; Mutants that compute the same function, so no test can tell them apart. Each must still pass every check.
+(def- same-function () -> (list str)
+  (list
+    ;; Raising a mark to a class it already equals changes nothing.
+    "t0_hwm_next (> obj_cls nhwm) >=" "t0_hwm_next (> obj_cls nhwm) b-1"
+    "t0_hwm_next (> obj_cls nfhwm) >=" "t0_hwm_next (> obj_cls nfhwm) b-1"
+    ;; The range checks have already left only classes 0 to 4 and flags 0 and 1.
+    "t0_hwm_next (> obj_cls nhwm) u32" "t0_hwm_next (> obj_cls nhwm) s32"
+    "t0_hwm_next (> obj_cls nfhwm) u32" "t0_hwm_next (> obj_cls nfhwm) s32"
+    "t0_hwm_next (>= obj_cls 2) u32" "t0_hwm_next (>= obj_cls 2) s32"
+    "t0_hwm_next (= obj_foreign 1) u32" "t0_hwm_next (= obj_foreign 1) s32"
+    "t0_hwm_next (= obj_foreign 1) mod3" "t0_hwm_next (= obj_foreign 1) mod5"
+    "t0_hwm_next (> obj_cls nhwm) mod5" "t0_hwm_next (> obj_cls nfhwm) mod5" "t0_hwm_next (>= obj_cls 2) mod5"
+    "t0_hwm_next (= obj_foreign 1) >=" "t0_hwm_next (= obj_foreign 1) a!=0" "t0_hwm_next (= obj_foreign 1) a>0"
+    ;; Masking with a positive value never gives more than that value.
+    "t0_entry_visible_core (= (bit-and cap_types obj_type_bit) obj_type_bit) >="
+    "t0_fs_allowed_core (= (bit-and cap_ops req_op) req_op) >="
+    ;; Masking with 63 gives 0 to 63.
+    "t0_fs_allowed_core (> (bit-and cap_sinks 63) 0) !=" "t0_fs_allowed_core (> (bit-and cap_sinks 63) 0) u32"
+    "t0_fs_allowed_core (> (bit-and cap_sinks 63) 0) s32"))
+
+;; Every mutant of every guard, as a key "leaf guard tag" and the whole mutated source.
+(def- all-mutants ((src str) (gs (list Guard))) -> (list (pair str str))
+  (if (null gs) nil
+    (let* ((g (car gs)) (lo (at g 1)) (hi (at g 2)))
+      (append (splice-all src lo hi (cat (at g 0) " " (sub src lo hi) " ") (guard-mutants g)) (all-mutants src (cdr gs))))))
+
+;; `src` with bytes `lo` up to `hi` replaced by each mutant in `ms`.
+(def- splice-all ((src str) (lo i64) (hi i64) (key str) (ms (list (pair str str)))) -> (list (pair str str))
+  (if (null ms) nil
+    (cons (cons (cat key (car (car ms))) (cat (sub src 0 lo) (cdr (car ms)) (sub src hi (len src))))
+          (splice-all src lo hi key (cdr ms)))))
+
+;; Write each mutant to `dir`/m<i>.als.
+(def- write-mutants ((dir str) (i i64) (ms (list (pair str str)))) -> i64 !fs
+  (if (null ms) i
+    (progn (write-file (sh/path-join dir (cat "m" (str i) ".als")) (cdr (car ms))) (write-mutants dir (fx+ i 1) (cdr ms)))))
+
+;; Commands for one build stage, where `argv` takes the path of mutant `i` without its extension.
+(def- stage ((dir str) (i i64) (n i64) (argv (fn (str) (list str)))) -> (list any)
+  (if (fx>= i n) nil
+    (cons (vec i (funcall argv (sh/path-join dir (cat "m" (str i)))) nil nil 60) (stage dir (fx+ i 1) n argv))))
+
+;; Require exit code 0 from every command of a build stage.
+(def- stage-ok ((what str) (rs (list any)) (ms (list (pair str str)))) -> bool
+  (if (null rs) t
+    (let ((r (car rs)))
+      (require (fx= (at r 1) 0) (cat what " failed for mutant " (car (car ms)) ": " (at r 2) (at r 3)))
+      (stage-ok what (cdr rs) (cdr ms)))))
+
+;; Keys of mutants whose run was wrong. A mutant must exit 1 and name its leaf, or exit 0 if it is in `same-function`.
+(def- wrong-runs ((rs (list any)) (ms (list (pair str str)))) -> (list str)
+  (if (null rs) nil
+    (let* ((r (car rs)) (key (car (car ms))) (rc (at r 1)) (leaf (sub key 0 (s/index-of key " ")))
+           (ok (if (member key (same-function)) (fx= rc 0)
+                 (and (fx= rc 1) (s/contains (at r 3) (cat "[FAIL] t0_parity: " leaf)))))
+           (more (wrong-runs (cdr rs) (cdr ms))))
+      (if ok more (cons (cat key " (exit " (str rc) ")") more)))))
+
+;; How many of the mutants `ms` are in `same-function`.
+(def- count-same ((ms (list (pair str str)))) -> i64
+  (cond ((null ms) 0) ((member (car (car ms)) (same-function)) (fx+ 1 (count-same (cdr ms)))) (t (count-same (cdr ms)))))
+
+;; Build every guard mutant of `src`, verify its MIR, link it with the live driver objects `objs` and run it.
+(def- test-guard-mutants! ((cc str) (tgt str) (dir str) (src str) (objs (list str))) -> bool (!io !fs-ro !fs !exec !actors !try)
+  (let* ((gs (find-guards src 0 "" nil)) (ms (all-mutants src gs)) (n (len ms)) (jobs 8)
+         (_ (require (fx= (len gs) 33) (cat "expected 33 guards in t0_leaves.als, found " (str (len gs)))))
+         (_ (write-mutants dir 0 ms))
+         (_ (stage-ok "compile" (sh/run-parallel jobs (stage dir 0 n (lambda ((p str)) -> (list str)
+               (list "./build/alien" "--alien-s" "--target" tgt "-O2" "--verify-ir" "--file" (cat p ".als")
+                     "--out-obj" (cat p ".o") "--emit-mir" (cat p ".mir"))))) ms))
+         (_ (stage-ok "alien-ir-verify" (sh/run-parallel jobs (stage dir 0 n (lambda ((p str)) -> (list str)
+               (list "./build/alien-ir-verify" "--target" tgt "--strict-unpriv" "--air-file" (cat p ".mir"))))) ms))
+         (_ (stage-ok "link" (sh/run-parallel jobs (stage dir 0 n (lambda ((p str)) -> (list str)
+               (append (list cc (cat p ".o")) (append objs (list "-lm" "-o" (cat p ".bin"))))))) ms))
+         (wrong (wrong-runs (sh/run-parallel jobs (stage dir 0 n (lambda ((p str)) -> (list str) (list (cat p ".bin"))))) ms))
+         (same (count-same ms)))
+    (require (null wrong) (cat "wrong result for guard mutants:\n" (string-join wrong "\n")))
+    (require (fx= same (len (same-function))) "a same-function entry names no mutant")
+    (print (cat "[PASS] t0_guard_mutants: " (str (fx- n same)) " of " (str n) " mutants of " (str (len gs))
+                " guards caught, " (str same) " compute the same function"))
+    t))
+
+;; Compile t0_leaves.als, audit_probe.als, and result.als for the host and execute 63,504 direct
+;; lib/os/access.aln:os-acc-hwm-next parity checks + 22,235 leaf guard/table checks, then every guard mutant.
+(def- test-t0-live-parity! ((tmp str)) -> bool (!io !fs-ro !fs !exec !actors !try)
+  (let* ((tgt (host-linux-target))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (cond
+      ((null tgt) (progn (print "[SKIP] t0_live_parity: unsupported host target") nil))
+      ((null cc) (progn (print "[SKIP] t0_live_parity: no host C linker (cc/gcc/clang) found") nil))
+      (t
+       (let* ((dir (sh/path-join tmp "t0_live"))
+              (_md (sh/exec-cmd (list "mkdir" "-p" dir) ""))
+              (t0-src "examples/alien_os/embedded/freestanding/t0_leaves.als")
+              (t0-o (sh/path-join dir "t0.o")) (t0-m (sh/path-join dir "t0.mir"))
+              (prb-o (sh/path-join dir "probe.o")) (prb-m (sh/path-join dir "probe.mir"))
+              (res-o (sh/path-join dir "res.o")) (res-m (sh/path-join dir "res.mir"))
+              (drv-src (sh/path-join dir "t0_parity_driver.aln"))
+              (drv-o (sh/path-join dir "t0_parity_driver.o"))
+              (bin (sh/path-join dir "t0_parity_bin")))
+         (compile-verify-fs-als tgt t0-src t0-o t0-m nil)
+         (compile-verify-fs-als tgt "examples/alien_os/embedded/freestanding/audit_probe.als" prb-o prb-m nil)
+         (compile-verify-fs-als tgt "examples/alien_os/embedded/freestanding/result.als" res-o res-m t)
+         (write-file drv-src (t0-parity-driver-src))
+         (let* ((rd (sh/exec-cmd (list "./build/alien" "--out-obj" drv-o "--strict-types" "--verify-ir" "-O2"
+                                       "--caps" "ffi,io" "--lib-dir" "lib" "--file" drv-src) ""))
+                (_ (require (fx= (at rd 0) 0) (cat "compile t0_parity_driver failed: " (at rd 1) (at rd 2))))
+                (rl (sh/exec-cmd (list cc drv-o t0-o prb-o res-o "-lm" "-o" bin) ""))
+                (_ (require (fx= (at rl 0) 0) (cat "link t0_parity_bin failed: " (at rl 1) (at rl 2))))
+                (rr (sh/exec-cmd (list bin) "")))
+           (require (and (fx= (at rr 0) 0)
+                         (s/contains (at rr 1) "63504 direct os-acc-hwm-next parity")
+                         (s/contains (at rr 1) "22235 leaf guard/table checks"))
+                    (cat "t0_parity_bin failed: " (at rr 1) (at rr 2)))
+           (print (s/rstrip-nl (at rr 1))))
+         (test-guard-mutants! cc tgt dir (read-file t0-src) (list drv-o prb-o res-o)))))))
+
 ;; Confirm each ELF passes for its own ISA and fails independent provenance and footprint negatives.
 (def- test-images ((m (map str any)) (target str) (wrong str) (dir str)) -> bool (!io !fs-ro !fs !exec)
   (let ((status (get m "status")))
@@ -139,6 +527,7 @@
            (rejected (list "--audit-image" target probe "probe" "7") "static stack exceeds budget")
            (rejected (list "--audit-image" target probe "probe" "-1") "static stack exceeds budget"))
          (test-elf-audit-symbols! probe target td)
+         (test-elf-audit-negatives! raw-probe target td)
          (print (cat "[PASS] " target ": fixture ELF accounting, strict MIR, closed link and negative audits"))
          (print (cat "[SKIP] " target " exact-ELF execution: " (get (get m "execution") "reason")))
          t)))))
@@ -160,7 +549,7 @@
        t))))
 
 ;; Audit both architectures without modifying the benchmark snapshot, including the Layer-1 T0 4-root leaf inventory.
-(def- test-fixtures ((tmp str)) -> i64 (!io !fs-ro !fs !exec)
+(def- test-fixtures ((tmp str)) -> i64 (!io !fs-ro !fs !exec !actors !try)
   (let* ((dir (sh/path-join tmp "evidence"))
          (t0dir (sh/path-join tmp "t0_evidence"))
          (report (json-result (footprint (list "--audit-fixtures" dir))))
@@ -170,6 +559,7 @@
          (tx-ok (check-t0-target (get t0rep "x86_64_none") "x86_64-none"))
          (ta-ok (check-t0-target (get t0rep "aarch64_none") "aarch64-none")))
     (require (or tx-ok ta-ok) "Layer-1 T0 4-root leaf ELF audit skipped on both targets")
+    (test-t0-live-parity! tmp)
     (if (or x a)
       (rejected (list "--json") "refusing to publish fixture sizes")
       t)
@@ -195,7 +585,7 @@
         t))))
 
 ;; Run pure publication checks followed by opt-in native artifact audits.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (cond
       ((null args) t)

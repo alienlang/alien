@@ -752,28 +752,310 @@
         (print (s/rstrip-nl (at rr 1)))
         0))))
 
-;; Build and run Pure-Alien periodic_probe_driver.aln + minimal periodic_probe.c bridge to verify NaN poisoning and span-overflow rejection.
-(def- run-periodic-probe ((root str) (clang str) (tdir str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs-ro !exec)
+;; Compile and independently MIR-verify a Typed Alien-S `.als` source for `tgt` under `--strict-unpriv --allow-fp-simd`.
+(def- compile-verify-s-fp ((root str) (tgt str) (src str) (obj str) (mir str)) -> i64 (!fs-ro !exec)
+  (let* ((alien (sh/path-join root "build/alien"))
+         (irv (sh/path-join root "build/alien-ir-verify"))
+         (rc (sh/exec-cmd (list alien "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
+                                "--target" tgt "--file" src "--out-obj" obj "--emit-mir" mir) ""))
+         (_ (assert-true (fx= (at rc 0) 0) (cat "compile " src " (" tgt ") failed:\n" (at rc 1) (at rc 2))))
+         (rv (sh/exec-cmd (list irv "--target" tgt "--strict-unpriv" "--allow-fp-simd" "--air-file" mir) "")))
+    (assert-true (and (fx= (at rv 0) 0) (s/contains (at rv 1) "IR-VERIFY PASS"))
+                 (cat "alien-ir-verify " src " (" tgt ") failed:\n" (at rv 1) (at rv 2)))
+    0))
+
+;; Plant one deliberate bug in `orig`, the source of `periodic_probe_s.als` or `adsp_shim_leaf_s.aln`, compile the copy in
+;; place of the real object (which `objs` must leave out), and confirm `periodic_probe` rejects it
+;; cleanly with exit code 1 and the expected failure diagnostic (not a crash or signal).
+(def- check-probe-mutation ((root str) (clang str) (tdir str) (tgt str) (tag str)
+                            (orig str) (needle str) (repl str) (want-err str) (objs (list str))) -> i64 (!fs !fs-ro !exec)
+  (let* ((mut (s/replace-all orig needle repl))
+         (_ (assert-true (not (equal mut orig)) (cat "probe mutation " tag " did not change source")))
+         (msrc (sh/path-join tdir (cat "mut_" tag ".als")))
+         (mobj (sh/path-join tdir (cat "mut_" tag ".o")))
+         (mmir (sh/path-join tdir (cat "mut_" tag ".mir")))
+         (mbin (sh/path-join tdir (cat "mut_" tag "_bin"))))
+    (write-file msrc mut)
+    (compile-verify-s-fp root tgt msrc mobj mmir)
+    (let* ((rl (sh/exec-cmd (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
+                                          (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir))
+                                    objs
+                                    (list mobj (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
+                                          "-lm" "-ldl" "-pthread" "-o" mbin)) ""))
+           (_ (assert-true (fx= (at rl 0) 0) (cat "link probe mutation " tag " failed:\n" (at rl 2))))
+           (rr (sh/exec-cmd (list mbin) "")))
+      (assert-true (and (fx= (at rr 0) 1) (s/contains (at rr 2) want-err))
+                   (cat "probe mutation " tag " expected rc=1 + '" want-err "', got rc=" (str (at rr 0)) ":\n"
+                        (at rr 1) (at rr 2)))
+      0)))
+
+;; Plant one deliberate bug in a temp copy of `adsp_linux_periodic.c:fnv1a_f32_buf` and confirm `periodic_probe`
+;; rejects it cleanly with exit code 1 and the expected failure diagnostic.
+(def- check-c-wrap-mutation ((root str) (clang str) (tdir str) (tag str)
+                             (needle str) (repl str) (want-err str) (objs (list str))) -> i64 (!fs !fs-ro !exec)
+  (let* ((orig (read-file (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")))
+         (mut (s/replace-all orig needle repl))
+         (_ (assert-true (not (equal mut orig)) (cat "C wrapper mutation " tag " did not change source")))
+         (msrc (sh/path-join tdir (cat "mut_c_" tag ".c")))
+         (mbin (sh/path-join tdir (cat "mut_c_" tag "_bin"))))
+    (write-file msrc mut)
+    (let* ((rl (sh/exec-cmd (append (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
+                                          (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                          (cat "-I" (sh/path-join root "ext/audio_rt/linux")) (cat "-I" tdir))
+                                    objs
+                                    (list msrc "-lm" "-ldl" "-pthread" "-o" mbin)) ""))
+           (_ (assert-true (fx= (at rl 0) 0) (cat "link C wrapper mutation " tag " failed:\n" (at rl 2))))
+           (rr (sh/exec-cmd (list mbin) "")))
+      (assert-true (and (fx= (at rr 0) 1) (s/contains (at rr 2) want-err))
+                   (cat "C wrapper mutation " tag " expected rc=1 + '" want-err "', got rc=" (str (at rr 0)) ":\n"
+                        (at rr 1) (at rr 2)))
+      0)))
+
+;; True when a `readelf -sW` symbol table line describes a named or non-null symbol in section `UND`
+;; (regardless of binding/visibility: GLOBAL, WEAK, LOCAL, HIDDEN, PROTECTED, or INTERNAL).
+(def- und-sym-row-p ((line str)) -> bool
+  (let* ((cols (s/split-ws line))
+         (n (len cols)))
+    (if (or (fx< n 7) (not (s/ends-with (nth 0 cols) ":")) (equal (nth 0 cols) "Num:"))
+      nil
+      (let ((is-und (or (equal (nth 6 cols) "UND")
+                        (and (fx>= n 8) (equal (nth (fx- n 2) cols) "UND")))))
+        (and is-und (or (fx>= n 8) (not (equal (nth 0 cols) "0:"))))))))
+
+;; Find the first offending `UND` symbol row in `lines`, or "" when none exist.
+(def- find-und-row ((lines (list str))) -> str
+  (cond
+    ((null lines) "")
+    ((und-sym-row-p (car lines)) (car lines))
+    (t (find-und-row (cdr lines)))))
+
+;; Verify zero undefined symbols (beyond ELF null entry 0) in a freestanding Typed Alien-S object.
+;; Emits an explicit `[SKIP]` and returns `nil` when `readelf` is absent; returns `t` when verified clean.
+(def- assert-zero-und ((obj str) (label str)) -> bool (!io !fs-ro !exec)
+  (let ((re (sh/which "readelf")))
+    (if (null re)
+      (progn (print (cat "[SKIP] " label ": readelf not found; 0-UND symbol audit skipped")) nil)
+      (let* ((r (sh/exec-cmd (list re "-sW" obj) ""))
+             (_ (assert-true (and (fx= (at r 0) 0) (s/contains (at r 1) "Symbol table"))
+                             (cat "readelf failed on " label ":\n" (at r 1) (at r 2))))
+             (bad (find-und-row (s/split-lines (at r 1)))))
+        (assert-true (equal bad "") (cat label " has unexpected UND symbol row: " bad "\n" (at r 1)))
+        t))))
+
+;; Build and run Pure-Alien periodic_probe_driver.aln + Typed Alien-S periodic_probe_s.als (zero C bridge).
+(def- run-periodic-probe ((root str) (clang str) (tdir str) (shim-obj str) (periodic-obj str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((probe-obj (sh/path-join tdir "periodic_probe_driver.o"))
          (cb-obj (sh/path-join tdir "audio_test_cb_s.o"))
+         (ps-src (sh/path-join root "tests/audio_rt/periodic_probe_s.als"))
+         (ps-obj (sh/path-join tdir "periodic_probe_s.o"))
+         (ps-mir (sh/path-join tdir "periodic_probe_s.mir"))
+         (ps-x-obj (sh/path-join tdir "periodic_probe_s_cross.o"))
+         (ps-x-mir (sh/path-join tdir "periodic_probe_s_cross.mir"))
          (probe-bin (sh/path-join tdir "periodic_probe"))
          (tgt (host-alien-target))
+         (xtgt (if (equal tgt "x86-64-linux") "aarch64-linux" "x86-64-linux"))
          (_ (compile-aln-driver root (sh/path-join root "tests/audio_rt/periodic_probe_driver.aln") probe-obj))
+         (_ (compile-verify-s-fp root tgt ps-src ps-obj ps-mir))
+         (_ (compile-verify-s-fp root xtgt ps-src ps-x-obj ps-x-mir))
+         (u1 (assert-zero-und ps-obj "periodic_probe_s.o"))
+         (u2 (assert-zero-und ps-x-obj "periodic_probe_s_cross.o"))
          (rcb (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
                                  "--target" tgt "--file" (sh/path-join root "tests/audio_rt/audio_test_cb_s.aln")
                                  "--out-obj" cb-obj "--emit-header" (sh/path-join tdir "audio_test_cb_s.h")) ""))
          (_ (assert-true (fx= (at rcb 0) 0) (cat "compile audio_test_cb_s.aln failed:\n" (at rcb 2))))
-         (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
+         (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-rdynamic"
                                 (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" tdir)
-                                probe-obj shim-obj periodic-obj cb-obj (sh/path-join root "tests/audio_rt/periodic_probe.c")
+                                probe-obj shim-obj periodic-obj cb-obj ps-obj
+                                (sh/path-join root "ext/audio_rt/linux/adsp_linux_periodic.c")
                                 "-lm" "-ldl" "-pthread" "-o" probe-bin)
                           "")))
     (progn
       (assert-true (fx= (at rc 0) 0) (cat "compile periodic_probe failed:\n" (at rc 1) (at rc 2)))
       (let ((rr (sh/exec-cmd (list probe-bin) "")))
-        (assert-true (and (fx= (at rr 0) 0) (s/contains (at rr 1) "all 14 NaN and span-overflow checks passed"))
+        (assert-true (and (fx= (at rr 0) 0)
+                          (s/contains (at rr 1) "all 27 NaN, exact-peak, output_fnv1a, and span-overflow checks passed")
+                          (s/contains (at rr 1) "layout + 64-case k_proc and k_seq parity + 5 null-guard checks passed"))
                      (cat "periodic_probe failed:\n" (at rr 1) (at rr 2)))
+        (print (s/rstrip-nl (at rr 1))))
+      (let* ((orig (read-file ps-src))
+             (objs (list probe-obj shim-obj periodic-obj cb-obj))
+             (c-objs (append objs (list ps-obj)))
+             (c-call "return (uint64_t)adsp_s_sh_fnv1a_f32((int64_t)h, (const uint32_t *)(const void *)buf, (int64_t)n, (uint32_t *)(void *)max_abs);"))
+        (check-probe-mutation root clang tdir tgt "scale" orig "(f32* 0.5 " "(f32* 0.25 "
+                              "[FAIL] periodic_probe: adsp_probe_k_proc and adsp_probe_k_seq: 64-case bit-exact parity" objs)
+        ;; Write the NaN past the end of the block.
+        (check-probe-mutation root clang tdir tgt "nan_past_end" orig "(< nan_at n)" "(!= nan_at n)"
+                              "[FAIL] periodic_probe: adsp_probe_k_proc and adsp_probe_k_seq: 64-case bit-exact parity" objs)
+        (check-probe-mutation root clang tdir tgt "nan" orig "2143289344" "0"
+                              "[FAIL] periodic_probe: harness: single NaN sample poisons max_abs_output" objs)
+        (check-c-wrap-mutation root clang tdir "fnv1a_even"
+                               "(int64_t)n, (uint32_t *)"
+                               "(int64_t)(n & ~1u), (uint32_t *)"
+                               "[FAIL] periodic_probe: harness: odd frame count (63)" c-objs)
+        (check-c-wrap-mutation root clang tdir "peak_half" c-call
+                               (cat "uint64_t r = " (sub c-call 7 (len c-call)) " *max_abs *= 0.5f; return r;")
+                               "[FAIL] periodic_probe: harness: finite kernel passes with exact peak bits" c-objs)
+        (check-c-wrap-mutation root clang tdir "peak_reset" c-call (cat "*max_abs = 0.0f; " c-call)
+                               "[FAIL] periodic_probe: harness: channel 0 peak survives" c-objs)
+        ;; Fold signed values, so a dominant negative sample is lost. NaN handling stays intact.
+        (check-c-wrap-mutation root clang tdir "peak_signed" c-call
+                               (cat "float m = *max_abs; uint64_t r = " (sub c-call 7 (len c-call))
+                                    " if (*max_abs == *max_abs) { for (uint32_t i = 0u; i < n; i++) if (buf[i] > m) m = buf[i]; *max_abs = m; } return r;")
+                               "[FAIL] periodic_probe: harness: dominant negative sample" c-objs)
+        (check-c-wrap-mutation root clang tdir "peak_inf_zero" c-call
+                               (cat "uint64_t r = " (sub c-call 7 (len c-call)) " if (isinf(*max_abs)) *max_abs = 0.0f; return r;")
+                               "[FAIL] periodic_probe: harness: -Inf sample" c-objs)
+        ;; Hash NaN words as zero inside the FNV leaf itself, which a reference built on that leaf would not notice.
+        (check-probe-mutation root clang tdir tgt "hash_nan_zero"
+                              (read-file (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
+                              "(set! pk w)" "(let ((z i64 0)) (set! pk w) (set! w z))"
+                              "[FAIL] periodic_probe: harness: single NaN sample poisons max_abs_output"
+                              (list probe-obj periodic-obj cb-obj ps-obj))
+        ;; Give up the NaN payload in the hash or in the peak, or keep the first NaN. A single repeated NaN word can't show these.
+        (check-probe-mutation root clang tdir tgt "hash_nan_canon"
+                              (read-file (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
+                              "(set! pk w)" "(let ((z i64 2143289344)) (set! pk w) (set! w z))"
+                              "[FAIL] periodic_probe: harness: the last of two different NaN words"
+                              (list probe-obj periodic-obj cb-obj ps-obj))
+        (check-probe-mutation root clang tdir tgt "peak_nan_canon"
+                              (read-file (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
+                              "(set! pk w)" "(set! pk 2143289344)"
+                              "[FAIL] periodic_probe: harness: the last of two different NaN words"
+                              (list probe-obj periodic-obj cb-obj ps-obj))
+        (check-probe-mutation root clang tdir tgt "peak_nan_first"
+                              (read-file (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
+                              "(set! pk w)" "(if (<= pk_ab 2139095040) (set! pk w))"
+                              "[FAIL] periodic_probe: harness: the last of two different NaN words"
+                              (list probe-obj periodic-obj cb-obj ps-obj))
+        (print (cat "[OK] periodic_probe: 12/12 planted mutations caught (scale, nan_past_end, nan, fnv1a_even, peak_half, peak_reset, peak_signed, peak_inf_zero, hash_nan_zero, hash_nan_canon, peak_nan_canon, peak_nan_first) + dual-target strict MIR verified"
+                    (if (and u1 u2) " (0 UND)" " (0-UND check skipped: readelf not found)"))))
+      0)))
+
+;; Link the faulty leaf object `mo` with the parity caller `csrc` and require exit code `lo` to `lo` + 6 (one per MXCSR
+;; state) and the diagnostic `want-err`.
+(def- check-fp-env-mutant ((root str) (clang str) (tdir str) (csrc str) (mo str) (tag str) (lo i64) (want-err str)) -> i64 (!fs-ro !exec)
+  (let* ((mb (sh/path-join tdir (cat "fp_env_mut_" tag "_bin")))
+         (rm (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-frounding-math"
+                                (cat "-I" (sh/path-join root "ext/audio_rt")) csrc mo "-o" mb) ""))
+         (_ (assert-true (fx= (at rm 0) 0) (cat "compile fp_env_mut " tag " failed:\n" (at rm 2))))
+         (rr (sh/exec-cmd (list mb) "")))
+    (assert-true (and (fx>= (at rr 0) lo) (fx<= (at rr 0) (fx+ lo 6)) (s/contains (at rr 2) want-err))
+                 (cat "fp_env_parity mutation " tag " expected rc in " (str lo) ".." (str (fx+ lo 6)) " + '" want-err
+                      "', got rc=" (str (at rr 0)) ":\n" (at rr 1) (at rr 2)))
+    0))
+
+;; Copy the x86-64 object `raw`, changing the one `mov $0x1f80, %eax` that `fp-env-enter!` loads into MXCSR so that it
+;; selects another rounding mode (`mode-hex` is the second byte: 3f down, 5f up, 7f toward zero), and require the
+;; inexact products to catch it.
+(def- check-fp-env-rounding ((root str) (clang str) (tdir str) (csrc str) (raw str) (tag str) (mode-hex str)) -> i64 (!fs !fs-ro !exec)
+  (let* ((pat (s/hex-to-bytes "b8801f0000"))
+         (p (s/index-of raw pat))
+         (_ (assert-true (fx>= p 0) "fp-env-enter! MXCSR load not found in fp_env_x64.o"))
+         (rest (sub raw (fx+ p 5) (len raw)))
+         (mo (sh/path-join tdir (cat "fp_env_mut_" tag ".o"))))
+    (assert-true (fx< (s/index-of rest pat) 0) "fp-env-enter! MXCSR load found more than once in fp_env_x64.o")
+    (write-file mo (cat (sub raw 0 p) (s/hex-to-bytes (cat "b880" mode-hex "0000")) rest))
+    (check-fp-env-mutant root clang tdir csrc mo tag 40 "[FAIL] fp_env_parity: rounding mismatch")))
+
+;; Verify hosted Typed Alien-S fp-env-enter!/leave!. On x86-64, run them against ext/audio_rt/adsp_oracle_x64.h. For
+;; AArch64, only inspect the emitted MIR for the mask and FPCR/FPSR ops of ext/audio_rt/adsp_fp_a64.h; that header isn't run.
+(def- run-fp-env-parity ((root str) (clang str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((fsrc (sh/path-join tdir "fp_env_parity_s.als"))
+         (x64-o (sh/path-join tdir "fp_env_x64.o"))
+         (x64-m (sh/path-join tdir "fp_env_x64.mir"))
+         (a64-o (sh/path-join tdir "fp_env_a64.o"))
+         (a64-m (sh/path-join tdir "fp_env_a64.mir"))
+         (als (cat "(def fp_guard_mul ((save (slice u8 mut)) (a f32) (b f32)) -> f32\n"
+                   "  (fp-env-enter! save)\n"
+                   "  (let ((r f32 (f32* a b)))\n"
+                   "    (fp-env-leave! save)\n"
+                   "    (return r)))\n"
+                   "(def fp_guard_leave ((save (slice u8))) -> i64\n"
+                   "  (fp-env-leave! save)\n"
+                   "  (return 0))\n")))
+    (write-file fsrc als)
+    (compile-verify-s-fp root "x86-64-linux" fsrc x64-o x64-m)
+    (compile-verify-s-fp root "aarch64-linux" fsrc a64-o a64-m)
+    (assert-zero-und x64-o "fp_env_x64.o")
+    (assert-zero-und a64-o "fp_env_a64.o")
+    ;; Inspect AArch64 MIR (no execution) for ADSP_A64_FPCR_CLEAR_MASK (0x07C8BF07 = 48903 | (1992 << 16)),
+    ;; FPCR (23072), and FPSR (23073), the constants ext/audio_rt/adsp_fp_a64.h uses.
+    (let ((a64-txt (read-file a64-m)))
+      (assert-true (and (s/contains a64-txt "(movz 16 48903 0)")
+                        (s/contains a64-txt "(movk 16 1992 1)")
+                        (s/contains a64-txt "(mrs-sysreg 17 23072)")
+                        (s/contains a64-txt "(mrs-sysreg 17 23073)")
+                        (s/contains a64-txt "(msr-sysreg 17 23072)")
+                        (s/contains a64-txt "(msr-sysreg 17 23073)"))
+                   "AArch64 fp-env-enter!/leave! MIR missing ADSP_A64_FPCR_CLEAR_MASK or FPCR/FPSR ops"))
+    (if (not (equal (host-alien-target) "x86-64-linux"))
+      (progn (print "[OK] fp_env_parity: dual-target strict MIR; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected, adsp_fp_a64.h not run") 0)
+      (let* ((csrc (sh/path-join tdir "fp_env_parity_caller.c"))
+             (cbin (sh/path-join tdir "fp_env_parity_bin"))
+             (code (cat "#define _POSIX_C_SOURCE 200809L\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+                        "#include <signal.h>\n#include <setjmp.h>\n#include \"adsp_oracle_x64.h\"\n"
+                        "extern float fp_guard_mul(uint8_t *save, int64_t len, float a, float b);\n"
+                        "extern int64_t fp_guard_leave(const uint8_t *save, int64_t len);\n"
+                        "static sigjmp_buf g_jb;\n"
+                        "static void on_trap(int s){ siglongjmp(g_jb, s ? s : 1); }\n"
+                        "static uint32_t f2u(float x){ uint32_t u=0; memcpy(&u,&x,4); return u; }\n"
+                        "static float u2f(uint32_t u){ float x=0; memcpy(&x,&u,4); return x; }\n"
+                        "int main(void){\n"
+                        "  signal(SIGILL, on_trap); signal(SIGTRAP, on_trap);\n"
+                        "  uint32_t orig = adsp_x64_get_mxcsr();\n"
+                        "  const uint32_t states[7] = { 0x1F80u, 0x7F80u, 0x3F80u, 0x5F80u, 0x9F80u, 0xFF80u, 0xFF80u|0x0021u };\n"
+                        "  float sub = u2f(1u), one = 1.0f;\n"
+                        "  /* Inexact squares. Round-to-nearest gives rwant; upward gives 0x3f800003 for the first,\n"
+                        "     downward and toward zero give 0x40100001 for the second. */\n"
+                        "  const uint32_t rin[2] = { 0x3f800001u, 0x3fc00001u }, rwant[2] = { 0x3f800002u, 0x40100002u };\n"
+                        "  _Alignas(8) uint8_t sv[24];\n"
+                        "  for(int i=0;i<7;i++){\n"
+                        "    uint32_t h = states[i];\n"
+                        "    adsp_x64_set_mxcsr(h); uint32_t c_sv = adsp_x64_fp_enter();\n"
+                        "    volatile float va = sub, vb = one; float r_c = va * vb;\n"
+                        "    volatile float v0 = u2f(rin[0]), v1 = u2f(rin[1]); float q0 = v0 * v0, q1 = v1 * v1;\n"
+                        "    adsp_x64_fp_leave(c_sv); uint32_t after_c = adsp_x64_get_mxcsr();\n"
+                        "    memset(sv, 0, sizeof(sv)); adsp_x64_set_mxcsr(h);\n"
+                        "    float r_s = fp_guard_mul(sv, 24, sub, one);\n"
+                        "    uint32_t after_s = adsp_x64_get_mxcsr();\n"
+                        "    float s0 = fp_guard_mul(sv, 24, u2f(rin[0]), u2f(rin[0])), s1 = fp_guard_mul(sv, 24, u2f(rin[1]), u2f(rin[1]));\n"
+                        "    uint32_t after_r = adsp_x64_get_mxcsr();\n"
+                        "    adsp_x64_set_mxcsr(orig);\n"
+                        "    if(f2u(r_c)!=1u || f2u(r_s)!=f2u(r_c)){ fprintf(stderr, \"[FAIL] fp_env_parity: subnormal/mxcsr mismatch at state %d\\n\", i); return 10+i; }\n"
+                        "    if(f2u(q0)!=rwant[0] || f2u(s0)!=rwant[0] || f2u(q1)!=rwant[1] || f2u(s1)!=rwant[1]){ fprintf(stderr, \"[FAIL] fp_env_parity: rounding mismatch at state %d\\n\", i); return 40+i; }\n"
+                        "    if(after_c!=h || after_s!=after_c || after_r!=h){ fprintf(stderr, \"[FAIL] fp_env_parity: mxcsr restore mismatch at state %d\\n\", i); return 20+i; }\n"
+                        "  }\n"
+                        "  /* Negative: reserved MXCSR bit 31 in save buffer must trap fail-closed. */\n"
+                        "  uint32_t bad = 0x80001F80u; memset(sv, 0, sizeof(sv)); memcpy(sv, &bad, 4);\n"
+                        "  int trapped = 0;\n"
+                        "  if(sigsetjmp(g_jb, 1) == 0){ (void)fp_guard_leave(sv, 24); } else { trapped = 1; }\n"
+                        "  adsp_x64_set_mxcsr(orig);\n"
+                        "  if(!trapped){ fprintf(stderr, \"[FAIL] fp_env_parity: reserved MXCSR bit did not trap\\n\"); return 30; }\n"
+                        "  printf(\"[OK] fp_env_parity: 7/7 hostile MXCSR states bit-exact with adsp_oracle_x64.h, including inexact rounding, + reserved-bit trap; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected only\\n\");\n"
+                        "  return 0;\n"
+                        "}\n"))
+             (_ (write-file csrc code))
+             (rc (sh/exec-cmd (list clang "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-frounding-math"
+                                    (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                    csrc x64-o "-o" cbin) ""))
+             (_ (assert-true (fx= (at rc 0) 0) (cat "compile fp_env_parity failed:\n" (at rc 2))))
+             (rr (sh/exec-cmd (list cbin) "")))
+        (assert-true (and (fx= (at rr 0) 0) (s/contains (at rr 1) "7/7 hostile MXCSR states bit-exact"))
+                     (cat "fp_env_parity failed:\n" (at rr 1) (at rr 2)))
         (print (s/rstrip-nl (at rr 1)))
+        ;; Planted faults: drop fp-env-enter!, which leaks exception flags to the caller, or make its enter path select
+        ;; each other rounding mode.
+        (let* ((msrc (sh/path-join tdir "fp_env_mut_s.als"))
+               (mo (sh/path-join tdir "fp_env_mut.o"))
+               (x64-raw (read-file x64-o)))
+          (write-file msrc (cat "(def fp_guard_mul ((save (slice u8 mut)) (a f32) (b f32)) -> f32 (return (f32* a b)))\n"
+                                "(def fp_guard_leave ((save (slice u8))) -> i64 (fp-env-leave! save) (return 0))\n"))
+          (compile-verify-s-fp root "x86-64-linux" msrc mo (sh/path-join tdir "fp_env_mut.mir"))
+          (check-fp-env-mutant root clang tdir csrc mo "no_enter" 20 "[FAIL] fp_env_parity: mxcsr restore mismatch")
+          (check-fp-env-rounding root clang tdir csrc x64-raw "round_up" "5f")
+          (check-fp-env-rounding root clang tdir csrc x64-raw "round_down" "3f")
+          (check-fp-env-rounding root clang tdir csrc x64-raw "round_zero" "7f")
+          (print "[OK] fp_env_parity: 4/4 planted faults caught (no_enter, round_up, round_down, round_zero)"))
         0))))
 
 ;; Run all Linux periodic harness + interposer + emit_kernel + probe tests inside temp dir `tdir`.
@@ -840,6 +1122,7 @@
         (audit-periodic-leaf clang tdir periodic-obj)
         (run-periodic-oracle root clang tdir periodic-obj)
         (run-periodic-probe root clang tdir shim-obj periodic-obj)
+        (run-fp-env-parity root clang tdir)
 
         ;; 5. Build and run Pure-Alien linux_rt_driver.aln (it builds the vtables from the hidden kernel addresses) on all 4 emitted Wave 1 kernels + bracketing negative test.
         (let* ((drv-obj (sh/path-join tdir "linux_rt_driver.o"))
