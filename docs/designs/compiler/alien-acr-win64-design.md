@@ -32,10 +32,15 @@ before release. The mechanisms and tests below are proposals, not results.
   `rt_acr_pid_alive`, `rt_acr_sys_time_ns`, hash seeding, mutable vector
   ownership and expiry by timed receive. No substitute process-global table.
 - Support the file subset below and nonblocking [ACR networking](../../../lib/acr_mods/acr_net.aln):
-  TCP listen, connect, accept, string write, read, peer address, owner CAS
-  and close; UDP bind, send-to, receive-from and close; monotonic time.
-  Include IPv4 and IPv6. Reject reuse-port, splice, UDP batch
-  send/receive, GRO and GSO. Transfer tuples reach a dispatcher at the write
+  TCP supports listen, connect, accept, string write, read, peer address, owner
+  CAS and close. UDP supports bind, send-to, receive-from, batch send and
+  receive, and close. The reactor provides monotonic time. Include IPv4 and
+  IPv6. Winsock sends the datagrams in a batch individually. Batch receive waits
+  for readiness before allocating its buffer and
+  drains up to 64 queued datagrams in arrival order. GRO receive returns at most
+  one whole datagram. Enabling GRO returns nil, and GSO send returns
+  ENOPROTOOPT (-92) so callers can fall back to batch send. Reject reuse-port
+  and splice. Transfer tuples reach a dispatcher at the write
   boundary even when the value's shape is known only at runtime, so a
   half-close works and the rest answer rather than raising a type error. The
   library sends no splice or io_uring tuple there: `acr-net-uring-probe`

@@ -97,6 +97,7 @@ jobs:
             win64_fiber_abi:{shadow,sentinel,spurious,race,highword,shadow-control,sentinel-control}
             win64_wait_races:{spurious,race,highword}
             win64_fault_paths:{shadow,release,entry,fiber,thread,convert,clock}
+            win64_winsock_reactor:udp-batch
           )
           for item in "${injected[@]}"; do
             name=${item%%:*} fault=${item#*:}

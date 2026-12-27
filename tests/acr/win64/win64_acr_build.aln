@@ -19,6 +19,7 @@
 ;;;   thread    the third CreateThread fails, once
 ;;;   convert   the second ConvertThreadToFiberEx fails, once
 ;;;   clock     QueryPerformanceFrequency fails
+;;;   udp-batch batch storage fails once, and recvfrom reports WSAENETRESET for each !NET datagram
 ;;;   shadow-control, sentinel-control   the same detectors on a runtime that abandons a frame, or that restores the wrong
 ;;;             MXCSR after a switch. They must stop the process, or a clean run of the others proves nothing
 ;;; Detector exits: 196 abandoned or altered return address, 201 GPR, 202 FP control, 203 XMM, 204 TIB, 205 refused release.
@@ -152,6 +153,16 @@
     (xa-asm (if every (xa-asm a (mov-rr 11 2) (xor-rr32 2 2) (mov-ri 10 every) (div-r 10) (mov-rr 0 2) (mov-rr 2 11)) a)
       (cmp-ri 0 nth) (jcc "ne" go) (xor-rr32 0 0) (ret) (label go) (jmp import))))
 
+;; Forward all six recvfrom arguments. Consume a four-byte !NET datagram as a thread-local Winsock error.
+(def- xa-wai-batch-reset (acc)
+  (xa-asm acc
+    (label "wai_batch_recv") (sub-ri 4 56) (mov-mr 4 48 2)
+    (mov-rm 10 4 96) (mov-mr 4 32 10) (mov-rm 10 4 104) (mov-mr 4 40 10)
+    (call "recvfrom") (mov-rr32 0 0) (cmp-ri 0 4) (jcc "ne" ".Lwai_batch_ret")
+    (mov-rm 10 4 48) (cmp-mi32 10 0 1413828129) (jcc "ne" ".Lwai_batch_ret")
+    (mov-ri 1 10052) (call "WSASetLastError") (mov-ri 0 -1)
+    (label ".Lwai_batch_ret") (add-ri 4 56) (ret)))
+
 ;; A wait that wakes for no reason. Clamped waits also report success, as any woken wait does.
 (def- xa-wai-spurious (acc)
   (xa-asm acc
@@ -232,6 +243,10 @@
       ((equal name "thread") (add (xa-wai-rules us '(("CreateThread" "wai_fail" nil))) (xa-wai-fail "wai_fail" "CreateThread" 2 nil nil)))
       ((equal name "convert") (add (xa-wai-rules us '(("ConvertThreadToFiberEx" "wai_fail" "asm"))) (xa-wai-fail "wai_fail" "ConvertThreadToFiberEx" 1 nil nil)))
       ((equal name "clock") (add (xa-wai-rules us '(("QueryPerformanceFrequency" "wai_fail" nil))) (xa-wai-fail "wai_fail" "QueryPerformanceFrequency" 0 nil nil)))
+      ((equal name "udp-batch")
+       (add (xa-wai-rules us '(("recvfrom" "wai_batch_recv" "rt_acr_win_udp_drain")
+                             ("rt_pal_mmap_anon_raw" "wai_batch_alloc" "rt_acr_udp_recv_batch")))
+            (xa-wai-batch-reset (xa-wai-fail "wai_batch_alloc" "rt_pal_mmap_anon_raw" 0 nil nil))))
       (t (error (cat "win64-acr-build: unknown injection " name))))))
 
 ;; Compile one source with manifest `man` like xa-acr-compile-win64-obj, with an injection between verification and
@@ -239,10 +254,11 @@
 (def- xa-wai-compile (forms o2 man name) (!jit !io !try)
   (let* ((td (xa-tgt-lookup "win64"))
          (r (xa-acr-win64-units forms td o2 65536 "off" nil man (xa-acr-win-fiber-ir)))
-         (lk (car r)))
+         (lk (car r))
+         (imports (xa-acr-coff-imports)))
     (xa-acr-coff-finish td
       (cons (xa-wai-units (car lk) name) (cons (xa-append-fast (cadr lk) '((50) (0 "wai_on") (46 0) (0 "wai_n") (46 0))) (cddr lk)))
-      (cadr r) (xa-acr-coff-imports) nil (nth 2 r))))
+      (cadr r) (if (equal name "udp-batch") (put imports "WSASetLastError" t) imports) nil (nth 2 r))))
 
 ;; Compile one import-expanded source with the full Windows manifest and the injection named on the command line.
 (def xa-acr-win64-inject-build () (!io !fs !try !jit)

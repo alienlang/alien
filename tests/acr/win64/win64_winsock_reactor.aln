@@ -1,6 +1,10 @@
 ;;; tests/acr/win64/win64_winsock_reactor.aln -- Wave 5 loopback TCP and UDP checks for the Windows ACR port.
-;;; Usage: win64_winsock_reactor.exe -- loopback | edges | linux-only | half-close <port>
+;;; Usage: win64_winsock_reactor.exe -- loopback | udp-batch | edges | linux-only | half-close <port>
 ;;;        a build with injected Winsock errors -- faults
+;;;        a batch fault build -- faults udp-batch
+;;;        private commit and peak working set -- udp-batch-idle <bound> <done-file> <sampled-file>
+;;; The live runner samples the same 256 actors parked in mailboxes and then in UDP batch receives.
+;;; A .mailbox suffix marks the first sample; the original paths mark the second.
 ;;;   loopback    many sockets, binds, streams, datagrams, kills and names, with both ends inside this process
 ;;;   edges       stale and wrong-kind handles, expired waiters, mixed readers, packet limits, DNS replies, slot reuse
 ;;;   linux-only  the io_uring queries and splice, which must report "not available" instead of raising
@@ -965,6 +969,216 @@
     (print "PASS win64_winsock_reactor: mode=faults registrations=80 pending-kills=100 cleanup-kills=100")
     0))
 
+;;; UDP batch receive -------------------------------------------------------------------------------------
+
+;; Collect complete records across ready turns with one deadline for the whole sequence.
+(def- batch-collect ((fd i64) (bound i64) (count i64) (want i64) (deadline i64)
+                     (pending (list (pair str (pair str (list i64)))))
+                     (out (list (pair str (pair str (list i64))))))
+  -> (list (pair str (pair str (list i64)))) !io
+  (cond
+    ((pairp pending) (batch-collect fd bound count (fx- want 1) deadline (cdr pending) (cons (car pending) out)))
+    ((fx<= want 0) (reverse out))
+    (t (let ((left (fx- deadline (ms-since 0))))
+         (check "UDP batch collection deadline" (fx> left 0))
+         (let ((batch (acr_net/udp-recv-batch fd bound count left)))
+           (check "UDP batch respects the count ceiling" (fx<= (len batch) (if (fx< count 64) count 64)))
+           (batch-collect fd bound count want deadline batch out))))))
+
+;; Start a bounded collector after sending a sequence whose packets may become ready on different turns.
+(def- batch-receive ((fd i64) (bound i64) (count i64) (want i64)) -> (list (pair str (pair str (list i64)))) !io
+  (batch-collect fd bound count want (fx+ (ms-since 0) 5000) nil nil))
+
+;; Build the expected datagrams in wire order, independently of the receive path.
+(def- batch-packets ((host str) (port i64) (hi i64) (out (list (list any)))) -> (list (list any))
+  (if (fx= hi 0) out
+    (let ((i (fx- hi 1)))
+      (batch-packets host port i (cons (list (str i) host port) out)))))
+
+;; Queue a few small loopback packets before reading to test one call independently of bulk delivery.
+(def- batch-queued-check ((s (pair i64 i64)) (a (pair i64 i64)) (b (pair i64 i64))) -> bool (!io !actors)
+  (let* ((host "127.0.0.1") (rx (car s)) (port (cdr s))
+         (binary (cat "a" (bytes-byte 0) "b")))
+    (shoot (car a) host port binary)
+    (shoot (car b) host port "")
+    (shoot (car a) host port "third")
+    (recv-timeout 30)
+    (check "one nonblocking call drains two packets in order and respects the caller count"
+      (equal (acr_net/udp-recv-batch rx 4096 2 0)
+        (list (list binary host (cdr a)) (list "" host (cdr b)))))
+    (check "packet after the caller count stays queued"
+      (equal (batch-receive rx 4096 1 1) (list (list "third" host (cdr a)))))
+    (shoot (car a) host port "truncate")
+    (shoot (car b) host port "stay")
+    (recv-timeout 30)
+    (let* ((start (sys-time-ns)) (batch (acr_net/udp-recv-batch rx 4 8 5000)))
+      (check "partial UDP batch keeps the prefixes and does not wait again"
+        (and (equal batch (list (list "trun" host (cdr a)) (list "stay" host (cdr b))))
+             (fx< (ms-since start) 2500))))))
+
+;; A large receive must consume the whole packet even when it keeps only a small prefix.
+(def- batch-packets-check ((s (pair i64 i64)) (a (pair i64 i64)) (b (pair i64 i64))) -> bool !io
+  (let* ((host "127.0.0.1") (rx (car s)) (port (cdr s)) (big (repeat-to "datagram-" 60000)))
+    (shoot (car a) host port big)
+    (check "zero bound consumes the whole datagram"
+      (equal (batch-receive rx 0 2 1) (list (list "" host (cdr a)))))
+    (shoot (car b) host port big)
+    (check "largest legal bound preserves the large datagram"
+      (equal (batch-receive rx 65536 1 1) (list (list big host (cdr b)))))
+    (shoot (car a) host port big)
+    (shoot (car a) host port "next")
+    (check "large truncated payload followed by another datagram"
+      (equal (batch-receive rx 4 8 2) (list (list "data" host (cdr a)) (list "next" host (cdr a)))))
+    (send-batch (car a) port 0 65)
+    (check "all 65 packets arrive in order across batches of at most 64"
+      (equal (batch-receive rx 16 100 65) (batch-packets host (cdr a) 65 nil)))))
+
+;; Verify native IPv6 and IPv4-mapped sender addresses, including the source port.
+(def- batch-peer-check ((bind-to str) (dest str) (from str) (cbind str)) -> bool !io
+  (let ((s (opened "UDP batch peer receiver" (acr_net/acr-udp-bind bind-to 0)))
+        (c (opened "UDP batch peer sender" (acr_net/acr-udp-bind cbind 0))))
+    (shoot (car c) dest (cdr s) "peer")
+    (check (cat "UDP batch sender " from)
+      (equal (batch-receive (car s) 16 8 1) (list (list "peer" from (cdr c)))))
+    (check "UDP batch peer sockets close"
+      (and (acr_net/acr-udp-close (car s)) (acr_net/acr-udp-close (car c))))))
+
+;; Check argument rejection without losing queued data, then verify both kinds of empty result.
+(def- batch-empty-check ((s (pair i64 i64)) (a (pair i64 i64))) -> bool !io
+  (let ((rx (car s)) (host "127.0.0.1")
+        (tcp (opened "UDP batch wrong-kind listener" (acr_net/acr-tcp-listen 0))))
+    (shoot (car a) host (cdr s) "valid")
+    (check "invalid batch bounds"
+      (and (null (acr_net/udp-recv-batch rx -1 1 5000))
+           (null (acr_net/udp-recv-batch rx 65537 1 5000))
+           (null (acr_net/udp-recv-batch rx 16 0 5000))
+           (null (acr_net/udp-recv-batch rx 16 -1 5000))))
+    (check "TCP listener cannot receive a UDP batch"
+      (null (acr_net/udp-recv-batch (car tcp) 65536 64 5000)))
+    (check "UDP batch wrong-kind listener closes" (acr_net/acr-tcp-close (car tcp)))
+    (check "invalid bounds leave the packet queued"
+      (equal (batch-receive rx 16 1 1) (list (list "valid" host (cdr a)))))
+    (check "would-block returns nil" (null (acr_net/udp-recv-batch rx 16 8 0)))
+    (let* ((start (sys-time-ns)) (batch (acr_net/udp-recv-batch rx 16 8 80)) (elapsed (ms-since start)))
+      (check "empty UDP batch respects its deadline"
+        (and (null batch) (fx>= elapsed 75) (fx< elapsed 2500))))))
+
+;; A sender on another actor can make progress while a batch receiver is parked.
+(def- batch-send-one ((fd i64) (port i64)) -> bool !io
+  (shoot fd "127.0.0.1" port "after-kill"))
+
+;; Signal before entering the receive. A killed waiter need not report a result.
+(def- batch-waiter ((parent pid) (rx i64) (report bool)) (!io !actors)
+  (send parent 'waiting)
+  (let ((batch (acr_net/udp-recv-batch rx 16 8 -1)))
+    (if report (send parent (list 'got batch)) (recv))))
+
+;; Kill an infinite waiter, satisfy a second wait from another actor, and close on a third wait.
+(def- batch-wait-check ((me pid) (s (pair i64 i64)) (a (pair i64 i64))) -> bool (!io !actors)
+  (let* ((rx (car s)) (tx (car a)) (port (cdr s))
+         (victim (spawn batch-waiter (list me rx nil))))
+    (monitor victim)
+    (expect "UDP batch kill waiter" 'waiting)
+    (check "UDP batch kill waiter is parked" (null (recv-timeout 30)))
+    (spawn batch-waiter (list me rx t))
+    (expect "UDP batch surviving waiter" 'waiting)
+    (check "UDP batch surviving waiter is parked" (null (recv-timeout 30)))
+    (sup/exit-actor victim 'kill)
+    (expect "UDP batch kill wakes the monitor" (list 'down victim 'error))
+    (spawn batch-send-one (list tx port))
+    (expect "UDP batch survives cancellation" (list 'got (list (list "after-kill" "127.0.0.1" (cdr a)))))
+    (spawn batch-waiter (list me rx t))
+    (expect "UDP batch close waiter" 'waiting)
+    (check "UDP batch close waiter is parked" (null (recv-timeout 30)))
+    (check "UDP batch socket closes" (acr_net/acr-udp-close rx))
+    (expect "UDP batch close wakes the waiter" (list 'got nil))))
+
+;; Exercise the same batch hook through the Windows live runner and the focused Wine gate.
+(def- run-udp-batch () -> i64 (!io !actors)
+  (let* ((me (self)) (host "127.0.0.1")
+         (s (opened "UDP batch receiver" (acr_net/acr-udp-bind host 0)))
+         (a (opened "UDP batch first sender" (acr_net/acr-udp-bind host 0)))
+         (b (opened "UDP batch second sender" (acr_net/acr-udp-bind host 0))))
+    (batch-queued-check s a b)
+    (batch-packets-check s a b)
+    (batch-peer-check "::1" "::1" "::1" "::1")
+    (batch-peer-check "::" "127.0.0.1" "::ffff:7f00:1" "127.0.0.1")
+    (batch-empty-check s a)
+    (batch-wait-check me s a)
+    (check "closed and invalid handles return nil"
+      (and (null (acr_net/udp-recv-batch (car s) 16 8 5000))
+           (null (acr_net/udp-recv-batch -1 16 8 5000))))
+    (check "UDP batch senders close" (and (acr_net/acr-udp-close (car a)) (acr_net/acr-udp-close (car b))))
+    (check "UDP batch mailbox empty" (null (recv-timeout 0)))
+    (print "PASS win64_winsock_reactor: mode=udp-batch")
+    0))
+
+;; Exercise allocation failure after claiming a ready turn and inject WSAENETRESET only into the batch drain.
+(def- run-udp-batch-faults () -> i64 (!io !actors)
+  (let* ((host "127.0.0.1") (s (opened "UDP batch fault receiver" (acr_net/acr-udp-bind host 0)))
+         (c (opened "UDP batch fault sender" (acr_net/acr-udp-bind host 0)))
+         (fd (car s)) (port (cdr s)) (tx (car c)))
+    (shoot tx host port "kept")
+    (check "ready turn allocation fails" (null (acr_net/udp-recv-batch fd 65536 64 5000)))
+    (check "allocation failure releases the turn and preserves the datagram"
+      (equal (acr_net/udp-recv-batch fd 16 8 5000) (list (list "kept" host (cdr c)))))
+    (shoot tx host port "!NET")
+    (shoot tx host port "!NET")
+    (shoot tx host port "valid")
+    (check "waiting UDP batch retries after two resets"
+      (equal (acr_net/udp-recv-batch fd 16 8 5000) (list (list "valid" host (cdr c)))))
+    (shoot tx host port "!NET")
+    (shoot tx host port "after")
+    (recv-timeout 30)
+    (check "nonblocking UDP batch stops on reset" (null (acr_net/udp-recv-batch fd 16 8 0)))
+    (check "datagram after a nonblocking reset remains queued"
+      (equal (acr_net/udp-recv-batch fd 16 8 5000) (list (list "after" host (cdr c)))))
+    (check "UDP batch fault sockets close" (and (acr_net/acr-udp-close fd) (acr_net/acr-udp-close tx)))
+    (print "PASS win64_winsock_reactor: mode=faults udp-batch")
+    0))
+
+;; Park in the mailbox first, then in the batch receive until the parent closes the socket.
+(def- idle-batch-waiter ((parent pid) (fd i64) (bound i64)) (!io !actors)
+  (send parent 'waiting)
+  (expect "idle UDP waiter receives the phase signal" 'start)
+  (send parent 'receiving)
+  (send parent (list 'done (acr_net/udp-recv-batch fd bound 64 -1))))
+
+;; Retain the actor PIDs so the same actors can move into socket waits after the first sample.
+(def- spawn-idle-batch ((parent pid) (fd i64) (bound i64) (n i64) (waiters (list pid))) -> (list pid) (!io !actors)
+  (if (fx= n 0) waiters
+    (spawn-idle-batch parent fd bound (fx- n 1) (cons (spawn idle-batch-waiter (list parent fd bound)) waiters))))
+
+;; Move each actor from the mailbox wait into the UDP batch receive.
+(def- start-idle-batch ((waiters (list pid))) -> bool (!io !actors)
+  (or (null waiters)
+      (progn (send (car waiters) 'start) (start-idle-batch (cdr waiters)))))
+
+;; Wait for the host to sample the still-live process before letting closed-socket wakeups run.
+(def- wait-batch-sample ((sampled str) (tries i64)) -> bool (!fs-ro !actors)
+  (cond
+    ((pairp (sys-stat sampled)) t)
+    ((fx= tries 0) nil)
+    (t (recv-timeout 10) (wait-batch-sample sampled (fx- tries 1)))))
+
+;; Hold the mailboxes and the UDP waits for the two memory samples, then verify all close wakeups.
+(def- run-udp-batch-idle ((bound i64) (done str) (sampled str)) -> i64 (!io !fs !actors)
+  (let* ((me (self)) (s (opened "idle UDP batch socket" (acr_net/acr-udp-bind "127.0.0.1" 0))) (fd (car s))
+         (waiters (spawn-idle-batch me fd bound 256 nil)))
+    (expect-n "idle UDP batch waiter entering mailbox wait" 'waiting 256)
+    (check "idle UDP batch mailboxes stay parked" (null (recv-timeout 250)))
+    (write-file (cat done ".mailbox") "256 waiters\n")
+    (check "idle UDP batch mailbox memory sampled" (wait-batch-sample (cat sampled ".mailbox") 1500))
+    (start-idle-batch waiters)
+    (expect-n "idle UDP batch waiter entering receive" 'receiving 256)
+    (check "idle UDP batch waiters stay parked" (null (recv-timeout 250)))
+    (write-file done "256 waiters\n")
+    (check "idle UDP batch memory sampled" (wait-batch-sample sampled 1500))
+    (check "idle UDP batch socket closes" (acr_net/acr-udp-close fd))
+    (expect-n "idle UDP batch waiter wakes on close" (list 'done nil) 256)
+    (print "PASS win64_winsock_reactor: mode=udp-batch-idle waiters=256")
+    0))
+
 ;;; Entry --------------------------------------------------------------------------------------------------
 
 ;; Keep the CPU busy so that every check also depends on preemption and prompt reactor wakes.
@@ -1042,12 +1256,15 @@
     0))
 
 ;; Select the mode. Unknown modes and missing arguments fail instead of passing an empty run.
-(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+(def xa-cli-main () -> i64 (!io !fs !actors !try)
   (let* ((av (cli-args)) (n (length av)) (mode (list-head-or av "")))
     (cond
       ((and (fx= n 1) (equal mode "loopback")) (run-loopback))
+      ((and (fx= n 1) (equal mode "udp-batch")) (run-udp-batch))
+      ((and (fx= n 4) (equal mode "udp-batch-idle")) (run-udp-batch-idle (int (nth 1 av)) (nth 2 av) (nth 3 av)))
       ((and (fx= n 1) (equal mode "edges")) (run-edges))
       ((and (fx= n 1) (equal mode "linux-only")) (run-linux-only))
       ((and (fx= n 1) (equal mode "faults")) (run-faults))
+      ((and (fx= n 2) (equal mode "faults") (equal (nth 1 av) "udp-batch")) (run-udp-batch-faults))
       ((and (fx= n 2) (equal mode "half-close")) (run-half-close (int (nth 1 av))))
-      (t (error "win64_winsock_reactor: expected -- loopback, edges, linux-only, faults, or half-close <port>")))))
+      (t (error "win64_winsock_reactor: expected -- loopback, udp-batch, udp-batch-idle, edges, linux-only, faults, or half-close <port>")))))
