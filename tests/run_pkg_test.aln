@@ -4233,6 +4233,9 @@
         "(import deflate_stream :as ds)\n(def main () -> i64\n  (let* (((s0 ds/ZlibStream) (ds/zlib-stream-init \"\" 0 0 16))\n         ((s1 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16))\n         ((s2 ds/ZlibStream) (ds/zlib-stream-step! s0 16 16)))\n    (fx+ (ds/zlibstep-status (ds/zlib-stream-out s1)) (ds/zlibstep-status (ds/zlib-stream-out s2)))))\n"
         "Uniqueness error")
       (rat run-pure-a64 "deflate_stream" "tests/stdlib/codec/compression/deflate_stream_test.aln")
+      (r run-line-check "deflate/gzip streaming boundary and hostile-input matrix (-O1/-O2/-Os, GC64K, compact Wasm32, gzip -dc and Python zlib oracle)"
+        ((repo "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/compression/run_deflate_stream_matrix.aln" alien (tmp "deflate_stream_matrix"))
+        nil "DEFLATE_STREAM_MATRIX_RUNNER_OK")
       (r run-marker-check "deflate build production-extracted rev15/hint checker"
         (alien "-O2" "--lib-dir" "lib" "--file" "bench/media/w4_deflate_bench.aln" "--bin" (tmp "w4_prod_drv")) nil nil)
       (r run-marker-check "deflate production-extracted rev15 (65,535 pairs) & builder-request hints"
