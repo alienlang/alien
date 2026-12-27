@@ -88,10 +88,18 @@
         ((EExists q) (raw-query-nodes q a1)) ((ESub q) (raw-query-nodes q a1)) (_ a1))))
   ;; Raw AST node count of an expression list.
   (def- raw-exprs-nodes ((es (list Expr)) (acc i64)) -> i64 (if (null es) acc (raw-exprs-nodes (cdr es) (raw-expr-nodes (car es) acc))))
+  ;; Counts result-column expressions in place, avoiding a temporary list.
+  (def- raw-cols-nodes ((cols (list ResCol)) (acc i64)) -> i64
+    (if (null cols) acc
+      (match (car cols) ((ResCol e _a _t _n) (raw-cols-nodes (cdr cols) (raw-expr-nodes e acc))))))
+  ;; Counts ORDER BY expressions in place.
+  (def- raw-order-nodes ((ts (list OrderTerm)) (acc i64)) -> i64
+    (if (null ts) acc
+      (match (car ts) ((OrderTerm e _d _n) (raw-order-nodes (cdr ts) (raw-expr-nodes e acc))))))
   ;; Raw AST node count of a query (CTEs, cores, ORDER BY, LIMIT, OFFSET).
   (def- raw-query-nodes ((q Query) (acc i64)) -> i64
     (match q ((Query ctes cores _ops order limit offset)
-              (raw-exprs-nodes offset (raw-exprs-nodes limit (raw-exprs-nodes (order-exprs order nil) (raw-cores-nodes cores (raw-ctes-nodes ctes (fx+ acc 1)))))))))
+              (raw-exprs-nodes offset (raw-exprs-nodes limit (raw-order-nodes order (raw-cores-nodes cores (raw-ctes-nodes ctes (fx+ acc 1)))))))))
   ;; Raw AST node count of CTE queries.
   (def- raw-ctes-nodes ((cs (list Cte)) (acc i64)) -> i64
     (if (null cs) acc (match (car cs) ((Cte _n _cols q) (raw-ctes-nodes (cdr cs) (raw-query-nodes q acc))))))
@@ -99,7 +107,7 @@
   (def- raw-cores-nodes ((cs (list Core)) (acc i64)) -> i64
     (if (null cs) acc
       (match (car cs) ((Core _d cols from where groupby having vals)
-                       (raw-cores-nodes (cdr cs) (raw-rows-nodes vals (raw-exprs-nodes having (raw-exprs-nodes groupby (raw-exprs-nodes where (raw-from-nodes from (raw-exprs-nodes (rc-exprs cols nil) (fx+ acc 1))))))))))))
+                       (raw-cores-nodes (cdr cs) (raw-rows-nodes vals (raw-exprs-nodes having (raw-exprs-nodes groupby (raw-exprs-nodes where (raw-from-nodes from (raw-cols-nodes cols (fx+ acc 1))))))))))))
   ;; Raw AST node count of FROM items.
   (def- raw-from-nodes ((fs (list FromItem)) (acc i64)) -> i64
     (if (null fs) acc
@@ -207,7 +215,7 @@
                (let ((base-colsets (cons own-cols colsets))
                      (base-alctxs (cons (map) alctxs)))
                  (bind (a2 col-ws own-ws has-star max-cw)
-                       (exp-cols-weight cols 1 sc ctes base-colsets base-alctxs has-al a1 (map) (map) nil 1 lim)
+                       (exp-cols-weight cols 1 sc ctes base-colsets base-alctxs has-al a1 (if (null groupby) nil (map)) (map) nil 1 lim)
                    (let* ((own-has-al (fx> (len own-ws) 0))
                           (clause-has-al (or has-al own-has-al))
                           (clause-alctxs (cons own-ws alctxs))
@@ -225,8 +233,8 @@
   ;; definition wins), whether * appeared, and max single-column weight.
   (def- exp-cols-weight ((rcs (list ResCol)) (idx i64) (sc (fn (str) (map str bool))) (ctes (map str (map str bool)))
                          (colsets (list ColBag)) (alctxs (list (map str i64))) (has-al bool) (acc i64)
-                         (col-ws (map i64 i64)) (own-ws (map str i64)) (has-star bool) (max-cw i64) (lim i64))
-    -> (values i64 (map i64 i64) (map str i64) bool i64)
+                         (col-ws (? (map i64 i64))) (own-ws (map str i64)) (has-star bool) (max-cw i64) (lim i64))
+    -> (values i64 (? (map i64 i64)) (map str i64) bool i64)
     (if (or (null rcs) (fx> acc lim))
       (values acc col-ws own-ws has-star max-cw)
       (match (car rcs)
@@ -234,15 +242,15 @@
          (let* ((star (match e ((EStar _q _tbl) t) (_ nil)))
                 (w (exp-expr-weight e sc ctes colsets alctxs has-al 0 lim))
                 (a1 (sat-add acc w lim))
-                (cws1 (put col-ws idx w))
+                (cws1 (if (or (null col-ws) has-star star) nil (map-put col-ws idx w)))
                 (mc1 (if (fx> w max-cw) w max-cw))
                 (ows1 (if named
                         (let ((lc (string-downcase alias)))
-                          (if (has own-ws lc) own-ws (put own-ws lc w)))
+                          (if (map-has own-ws lc) own-ws (map-put own-ws lc w)))
                         own-ws)))
            (exp-cols-weight (cdr rcs) (fx+ idx 1) sc ctes colsets alctxs has-al a1 cws1 ows1 (or has-star star) mc1 lim))))))
   ;; Weighs GROUP BY terms, including positional GROUP BY n which re-binds the n-th result column expression.
-  (def- exp-groupby-weight ((gs (list Expr)) (col-ws (map i64 i64)) (has-star bool) (max-cw i64)
+  (def- exp-groupby-weight ((gs (list Expr)) (col-ws (? (map i64 i64))) (has-star bool) (max-cw i64)
                             (sc (fn (str) (map str bool))) (ctes (map str (map str bool)))
                             (colsets (list ColBag)) (alctxs (list (map str i64))) (has-al bool)
                             (acc i64) (lim i64)) -> i64
@@ -252,7 +260,8 @@
              (n (lit-int g))
              (a1 (cond
                    ((fx= n -1000000000) (exp-expr-weight g sc ctes colsets alctxs has-al acc lim))
-                   ((and (not has-star) (has col-ws n)) (sat-add acc (get-or col-ws n 1) lim))
+                   ((not (null col-ws))
+                    (let ((w (map-get col-ws n))) (sat-add acc (if (null w) 1 w) lim)))
                    ((and has-star (fx>= n 1)) (sat-add acc max-cw lim))
                    (t (sat-add acc 1 lim)))))
         (exp-groupby-weight (cdr gs) col-ws has-star max-cw sc ctes colsets alctxs has-al a1 lim))))
