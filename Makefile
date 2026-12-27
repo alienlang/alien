@@ -72,7 +72,7 @@ COMPILER_MODULES := $(addprefix src/,ir/xa_ir_asm.aln ir/xa_ir_asm_enc.aln ir/xa
 COMPILER_SELFTEST_MODULES := $(addprefix tests/compiler/selftest/xa_,air_selftest.aln air_opt_selftest_a.aln air_opt_selftest_b.aln air_opt_selftest_c.aln air_opt_selftest_d.aln air_ra_rt_selftest.aln be_x64_selftest_a.aln be_x64_selftest_b.aln be_a64_selftest_a.aln be_a64_selftest_b.aln be_wasm_selftest.aln be_misc_selftest.aln be_leaf_fixtures.aln be_leaf_tests.aln be_leaf_tests_b.aln be_leaf_tests_b2.aln be_leaf_tests_c.aln be_leaf_tests_d.aln acr_selftest.aln)
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
 # Pure-Alien surface-syntax (Alien-H) modules bundled into alien-render for `--lang alien-h`.
-RENDER_SURFACE_MODULES := $(addprefix lib/surface/,sexpr.aln lex.aln smap.aln emit.aln parse_types.aln parse_loop.aln parse_expr.aln parse.aln print_helpers.aln print.aln alien_h.aln)
+RENDER_SURFACE_MODULES := lib/json_scan.aln $(addprefix lib/surface/,sexpr.aln lex.aln smap.aln emit.aln parse_types.aln parse_loop.aln parse_expr.aln parse.aln print_helpers.aln print.aln alien_h.aln)
 
 # alien-render source shards, in concatenation order: shared core, shared Python/JS/TS/Rust renderer,
 # then Compact, Go, Erlang, C++, Swift, Kotlin, the self-tests and finally the tools/xa_render.aln CLI driver.
