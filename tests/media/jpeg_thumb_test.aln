@@ -514,6 +514,153 @@
       (check (fx= (img/image-byte-at p8 0) 128) "prog s8 neutral dc=128")))
   0)
 
+;; Packs the DC Huffman code and amplitude into one byte. Limit is 2^category.
+(def- ratio-dc-byte ((delta i64) (limit i64)) -> i64
+  (if (or (fx<= delta (fx- 0 limit)) (fx>= delta limit))
+    (ratio-dc-byte delta (fxshl limit 1))
+    (fx+ (fx- 256 (fxshl limit 1)) (if (fx< delta 0) (fx+ delta (fx- limit 1)) delta))))
+
+;; Emits distinct DC values at every block coordinate in the encoded MCU order.
+(def- ratio-entropy! ((shape (vec i64)) (cols i64) (rows i64) (dri i64)
+                      (mcu i64) (ci i64) (bx i64) (by i64) (dc !i64-vec) (dst !strbuf)) -> str
+  (cond
+    ((fx= mcu (fx* cols rows)) (strbuf-to-str dst))
+    ((fx= ci 3)
+     (let ((next (fx+ mcu 1)))
+       (if (and (fx> dri 0) (fx= (fxmod next dri) 0) (fx< next (fx* cols rows)))
+         (ratio-entropy! shape cols rows dri next 0 0 0 (i64-vec-make 3 0)
+                         (strbuf-push-byte! (strbuf-push-byte! dst 255) (fx+ 208 (fxand (fx- (fx/ next dri) 1) 7))))
+         (ratio-entropy! shape cols rows dri next 0 0 0 dc dst))))
+    (t
+     (let* ((off (if (fx= ci 0) 0 2))
+            (hi (vec-ref shape off)) (vi (vec-ref shape (fx+ off 1)))
+            (x (fx+ (fx* (fxmod mcu cols) hi) bx)) (y (fx+ (fx* (fx/ mcu cols) vi) by))
+            (index (fx+ x (fx* 8 y)))
+            (val (case ci (0 (fx- index 20)) (1 (fx- -3 index)) (else (fx+ index 5))))
+            ((dst1 !strbuf) (strbuf-push-byte! dst (ratio-dc-byte (fx- val (i64-vec-ref dc ci)) 1)))
+            ;; AC code 100000, one sign bit, EOB 0. Each block is byte-aligned.
+            (ac (fx+ 128 (fxshl (fxand (fx+ (fx+ x y) ci) 1) 1)))
+            (end-x (fx= (fx+ bx 1) hi)) (end-c (and end-x (fx= (fx+ by 1) vi))))
+       (ratio-entropy! shape cols rows dri mcu (if end-c (fx+ ci 1) ci)
+                       (if end-x 0 (fx+ bx 1)) (cond (end-c 0) (end-x (fx+ by 1)) (t by))
+                       (i64-vec-set dc ci val) (strbuf-push-byte! dst1 ac))))))
+
+;; Builds a 33x25 baseline fixture with nonconstant DC and AC in every component.
+(def- ratio-jpeg ((rh i64) (rv i64) (ch i64) (cv i64) (dri i64)) -> str
+  (let* ((yh (fx* rh ch)) (yv (fx* rv cv))
+         (yhv (fx+ (fxshl yh 4) yv)) (chv (fx+ (fxshl ch 4) cv))
+         (cols (fx/ (fx+ 32 (fx* 8 yh)) (fx* 8 yh)))
+         (rows (fx/ (fx+ 24 (fx* 8 yv)) (fx* 8 yv)))
+         (scan (ratio-entropy! (vec yh yv ch cv) cols rows dri 0 0 0 0 (i64-vec-make 3 0) (strbuf-new 256))))
+    (jpg-stream (jpg-dqt16) (jpg-dht 0 '(1 1 1 1 1 1 1 1) '(7 6 5 4 3 2 1 0))
+                (jpg-dht 16 '(1 0 0 0 0 1) '(0 1)) (jpg-sof 192 33 25 (list 3 1 yhv 0 2 chv 0 3 chv 0))
+                (if (fx> dri 0) (jpg-dri dri) "") (jpg-sos '(3 1 0 2 0 3 0 0 63 0)) scan)))
+
+;; Checks strict and lenient reduced pixels against independently decoded RGB digests.
+(def- check-ratio-pixels ((rh i64) (rv i64) (ch i64) (cv i64) (dri i64) (digests (vec str))) -> i64 (!io)
+  (let* ((lim (img/image-default-limits)) (grouped (ratio-jpeg rh rv ch cv dri))
+         (no-eoi (sub grouped 0 (fx- (len grouped) 2)))
+         (tag (cat "ratio " (str (list rh rv ch cv dri)))))
+    (for-vals! i (0 1 2)
+      (let* ((sc (fxshl 2 i)) (want (vec-ref digests i))
+             (got (unwrap-ok (jth/jpeg-decode-scaled grouped sc lim) tag))
+             (soft (unwrap-ok (jth/jpeg-decode-scaled-lenient no-eoi sc lim) tag))
+             (w (fx/ (fx+ 32 sc) sc)) (h (fx/ (fx+ 24 sc) sc)))
+        (check-img-dims got w h 3 tag)
+        (check-img-dims soft w h 3 tag)
+        (check (equal (img-sha256-hex got 32) want) (cat tag " pixels at 1/" (str sc)))
+        (check (equal (img-sha256-hex soft 32) want) (cat tag " lenient pixels at 1/" (str sc)))
+        (check-err-sub (jth/jpeg-decode-scaled no-eoi sc lim) "missing EOI" tag)
+        (check-err-sub (jth/jpeg-decode-scaled (sub grouped 0 (fx- (len grouped) 7)) sc lim) "truncated entropy" tag))))
+  0)
+
+;; Covers every legal common multiplier for the supported baseline ratios.
+(def- test-scaled-ratios () -> i64 (!io)
+  ;; SHA-256 of RGB pixels from libjpeg-turbo 3.2.0 (Pillow JPEG draft at 1/2, 1/4, 1/8).
+  (let ((s444 (vec "aed00f794392569c07d01ade7f12cacbfd3742656fd094edbbab6c7124a90392"
+                   "f3902ec072ee448c2a994229f414b1f0e7a952c1722258113ba9032af3d63b43"
+                   "52d25412663b4eb65abd3d9b2053eeca0c1fdca430053ea2abdd928db30c2dda"))
+        (s422 (vec "e855ddc749939e56546cd07b63d419608dd6a49e6998e98d6b8f1fd88d44a31e"
+                   "58c40f3c1978b8b85797d69fb552a5cf0410d4a365ab91e87522bce1e93bf808"
+                   "ffd1dde8ee366cdaa01ef9cf98cb27c7d0c1c86a350fb129b4a6d8f3556ab514"))
+        (s440 (vec "57e151fe4ad4867164674bfd5825d10705ae197a5112bf15e611e27389c4c512"
+                   "19a5121cec8eb94251f9f25bfb3a201eee51c6242262dda2817303cbd251ff31"
+                   "1a191bab732c58689fc7c7343099458ebd4109ce0553fbf3eb101f1ed5e303a9")))
+    (run-cases! check-ratio-pixels
+      (1 1 1 2 0 s444)
+      (1 1 1 3 2 s444)
+      (1 1 2 1 2 s444)
+      (1 1 3 1 0 s444)
+      (2 1 1 2 2 s422)
+      (2 1 2 1 0 s422)
+      (1 2 1 2 0 s440)
+      (1 2 2 1 2 s440)))
+  0)
+
+;; Pins header admission independently of scan validation or scaled dispatch.
+(def- check-ratio-layout-rejected ((j str) (tag str)) -> i64 (!io)
+  (let ((lay (unwrap-ok (jpg/jpeg-probe-sof-layout j 16384 16384) tag)))
+    (check (not (jpg/jpegsoflayout-fast-layout lay)) (cat tag " fast layout"))))
+
+;; Unsupported but valid layouts return the full 33x25 image for every reduced scale.
+(def- check-ratio-fallback ((j str) (lim img/ImageLimits) (tag str)) -> i64 (!io)
+  (check-ratio-layout-rejected j tag)
+  (for-vals! sc (2 4 8)
+    (check-img-dims (unwrap-ok (jth/jpeg-decode-scaled j sc lim) tag) 33 25 3 (cat tag " full decode")))
+  0)
+
+;; With one-bit DC and EOB codes, each block needs two bits. The short case starts with an invalid
+;; Huffman code in a stuffed FF byte, so a missed preflight produces a different error.
+(def- check-scaled-entropy-min ((w i64) (h i64) (ch i64) (comps (list i64)) (scan (list i64))
+                                (need i64) (tag str)) -> i64 (!io)
+  (let* ((hdr (cat (jpg-std-hdr t) (jpg-sof 192 w h comps) (jpg-sos scan)))
+         (eoi (bytes-of '(255 217)))
+         (exact (cat hdr (rep-byte need 0) eoi))
+         (short (cat hdr (bytes-of '(255 0)) (rep-byte (fx- need 2) 0) eoi))
+         (lim (img/image-default-limits)))
+    (for-vals! sc (2 4 8)
+      (check-img-dims (unwrap-ok (jth/jpeg-decode-scaled exact sc lim) tag)
+                      (fx/ (fx+ w (fx- sc 1)) sc) (fx/ (fx+ h (fx- sc 1)) sc) ch tag)
+      (check-err-sub (jth/jpeg-decode-scaled short sc lim) "truncated entropy-coded scan" (cat tag " below entropy minimum"))))
+  0)
+
+;; Counts ten visible grayscale blocks and nine interleaved color blocks, with ceil(blocks/4) entropy bytes.
+(def- test-scaled-entropy-min () -> i64 (!io)
+  (run-cases! check-scaled-entropy-min
+    (33 9 1 '(1 1 68 0) '(1 1 0 0 63 0) 3 "gray entropy minimum")
+    (17 1 3 '(3 1 49 0 2 49 0 3 49 0) '(3 1 0 2 0 3 0 0 63 0) 3 "color entropy minimum"))
+  0)
+
+;; Keeps unsupported ratios on full decode and preserves structural and dimension errors.
+(def- test-scaled-ratio-rejections () -> i64 (!io)
+  (let* ((lim (img/image-default-limits))
+         (fractional (build-custom-sof-jpeg 192 33 25 3 3 1 2 1 2 1))
+         (over-mcu (build-custom-sof-jpeg 192 33 25 3 2 2 2 2 2 2))
+         (near-width (build-custom-sof-jpeg 192 16384 1 3 1 2 1 2 1 2))
+         (scan (string-find near-width (bytes-of '(255 218)) 0))
+         (short-scan (sub near-width 0 (fx+ scan 16)))
+         (over-width (build-custom-sof-jpeg 192 16385 1 3 1 2 1 2 1 2))
+         (two-comps (cat (jpg-std-hdr t) (jpg-sof 192 33 25 '(2 1 18 0 2 18 0))))
+         (restarts (ratio-jpeg 2 1 1 2 2))
+         (rst (string-find restarts (bytes-of '(255 208)) 0))
+         (bad-rst (cat (sub restarts 0 (fx+ rst 1)) (bytes-byte 209) (sub restarts (fx+ rst 2) (len restarts))))
+         (prog (build-custom-sof-jpeg 194 33 25 3 1 2 1 2 1 2)))
+    (check-ratio-layout-rejected prog "grouped SOF2")
+    (check-ratio-layout-rejected over-mcu "oversized MCU")
+    (run-cases! check-ratio-fallback
+      (fractional lim "fractional sampling")
+      ((build-custom-sof-jpeg 192 33 25 3 2 1 1 1 2 1) lim "unequal chroma widths")
+      ((build-custom-sof-jpeg 192 33 25 3 1 2 1 1 1 2) lim "unequal chroma heights")
+      ((build-custom-sof-jpeg 192 33 25 3 4 2 1 1 1 1) lim "10-block 4:1:0"))
+    (for-vals! sc (2 4 8)
+      (check-err-sub (jth/jpeg-decode-scaled over-mcu sc lim) "exceeds 10 blocks per MCU" "oversized MCU")
+      (check-err-sub (jth/jpeg-decode-scaled short-scan sc lim) "truncated entropy" "truncated scan at max width")
+      (check-err-sub (jth/jpeg-decode-scaled over-width sc lim) "image dimensions exceed limit" "oversized width")
+      (check-err-sub (jth/jpeg-decode-scaled two-comps sc lim) "unsupported component count" "unsupported count")
+      (check-err-sub (jth/jpeg-decode-scaled bad-rst sc lim) "restart" "wrong restart marker")
+      (check-work-err (jth/jpeg-decode-scaled-work restarts sc lim 4096) "grouped scan work limit")))
+  0)
+
 ;; Tests non-allowlisted fallbacks (4x4/1x1, 2x2/2x2/1x1, multi-scan, CMYK) plus native 4:2:2 scaled decode.
 (def- test-non-allowlist-fallback () -> i64 (!io)
   (let* ((ilim (img/image-default-limits))
@@ -645,7 +792,7 @@
       ((fx= (jth/comp-scaled-div 1 0 2) 1) "comp-scaled-div hi=0 safe")
       ((fx= (jth/comp-scaled-div 1 2 2) 1) "comp-scaled-div max-h<hi safe")
       ((fx= (jth/scaled-stride4 10 0) 1) "scaled-stride4 cscale=0 safe")
-      ((not (jth/fast-scaled-layout? 3 empty-v empty-v)) "fast-scaled-layout? short vec safe")
+      ((not (jtg/jpeg-scaled-color-layout? empty-v empty-v)) "jpeg-scaled-color-layout? short vec safe")
       ((fx= (jth/scaled-planes-bytes 3 empty-v empty-v empty-v 1 2) 0) "scaled-planes-bytes short vec safe")
       ((fx= (len (jth/build-scaled-geom 16 16 3 empty-v empty-v empty-v 1 1 2)) 20) "build-scaled-geom short vec safe")
       ((fx= (len (jth/idct-scaled-prog-plane (i32-vec-make 0 0) empty-v 4 4 2)) 0) "idct-scaled-prog-plane short inputs safe")))
@@ -1756,6 +1903,9 @@
 (def main () -> str (!io)
   (test-thumb-geom)
   (test-scaled-allowlist)
+  (test-scaled-ratio-rejections)
+  (test-scaled-entropy-min)
+  (test-scaled-ratios)
   (test-non-allowlist-fallback)
   (test-exif-orientations)
   (test-composed-budgets)
