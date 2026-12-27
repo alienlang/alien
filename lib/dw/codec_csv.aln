@@ -336,30 +336,33 @@
              ((res/Err e) (res/Err e))
              ((res/Ok rows) (res/Ok (c/dw-build-table-from-rows sbbf-t sc rows 0)))))))))
 
-  ;; Escape a CSV cell if it contains delim, quotes, CR, or LF.
-  (def- csv-escape-cell ((st str) (delim i64)) -> str
-    (if (or (fx>= (bytes-find-byte st 0 delim) 0)
-            (fx>= (bytes-find-byte st 0 34) 0)
-            (fx>= (bytes-find-byte st 0 10) 0)
-            (fx>= (bytes-find-byte st 0 13) 0))
-      (cat "\"" (csv-double-quotes st 0 (len st) nil) "\"")
-      st))
+  ;; Prepend a cell's escaped pieces to the reversed row, deferring copies to row assembly.
+  (def- csv-escape-cell ((st str) (delim i64) (acc (list str))) -> (list str)
+    (let ((n (len st)))
+      (if (if (fx<= n 8)
+            (fx< (scan-unquoted st 0 n delim) n)
+            (or (fx>= (bytes-find-byte st 0 delim) 0)
+                (fx>= (bytes-find-byte st 0 34) 0)
+                (fx>= (bytes-find-byte st 0 10) 0)
+                (fx>= (bytes-find-byte st 0 13) 0)))
+        (csv-double-quotes st 0 n (cons "\"" acc))
+        (cons st acc))))
 
-  ;; Double any '"' characters inside st.
-  (def- csv-double-quotes ((st str) (i i64) (n i64) (acc (list str))) -> str
+  ;; Append doubled quotes and the closing quote to the reversed row pieces.
+  (def- csv-double-quotes ((st str) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n)
-      (bytes-concat (reverse acc))
+      (cons "\"" acc)
       (let ((q (bytes-find-byte st i 34)))
         (if (fx< q 0)
-          (bytes-concat (reverse (cons (sub st i n) acc)))
-          (csv-double-quotes st (fx+ q 1) n (cons "\"\"" (cons (sub st i q) acc)))))))
+          (cons "\"" (cons (if (fx= i 0) st (sub st i n)) acc))
+          (csv-double-quotes st (fx+ q 1) n (cons "\"\"" (if (fx= i q) acc (cons (sub st i q) acc))))))))
 
   ;; Format header line from DwSchema.
   (def- emit-header-loop ((cols (pvec s/DwColDef)) (i i64) (n i64) (dstr str) (delim i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse (cons "\n" acc)))
-      (let* ((cell (csv-escape-cell (s/dwcoldef-name (pvec-ref cols i)) delim))
-             (acc1 (if (fx= i 0) (cons cell acc) (cons cell (cons dstr acc)))))
+      (let ((acc1 (csv-escape-cell (s/dwcoldef-name (pvec-ref cols i)) delim
+                                   (if (fx= i 0) acc (cons dstr acc)))))
         (emit-header-loop cols (fx+ i 1) n dstr delim acc1))))
 
   ;; Format one row as CSV line.
@@ -368,8 +371,7 @@
       (bytes-concat (reverse (cons "\n" acc)))
       (let* ((v (pvec-ref row i))
              (raw (if (s/dw-val-null-p v) "" (s/dw-val-to-str v)))
-             (cell (csv-escape-cell raw delim))
-             (acc1 (if (fx= i 0) (cons cell acc) (cons cell (cons dstr acc)))))
+             (acc1 (csv-escape-cell raw delim (if (fx= i 0) acc (cons dstr acc)))))
         (emit-row-loop row (fx+ i 1) n dstr delim acc1))))
 
   ;; Format all rows into CSV string.
@@ -384,6 +386,5 @@
     (let* ((sc (c/dwtable-schema tbl))
            (safe-d (if (valid-delim-p delim) delim 44))
            (dstr (bytes-byte safe-d))
-           (hdr (if with-header (emit-header-loop (s/dwschema-cols sc) 0 (s/dw-schema-col-count sc) dstr safe-d nil) ""))
-           (body (emit-rows-loop (re/dw-table->rows tbl) dstr safe-d nil)))
-      (cat hdr body))))
+           (acc (if with-header (list (emit-header-loop (s/dwschema-cols sc) 0 (s/dw-schema-col-count sc) dstr safe-d nil)) nil)))
+      (emit-rows-loop (re/dw-table->rows tbl) dstr safe-d acc))))

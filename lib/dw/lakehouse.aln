@@ -713,17 +713,25 @@
   ;; Single authoritative linearizable Raft catalog directory key (`tname=ver:mkey\n` lines).
   (def- raft-index-key () -> str "dw/catalog/index")
 
-  ;; Look up `tname` inside catalog index string (`tname=ver:mkey\n` entries), returning `ver:mkey` or nil.
-  (def- catalog-index-get ((idx str) (pos i64) (n i64) (tname str)) -> (? str)
+  ;; Validated table names contain no '=' or newline, so a prefix and '=' match the full key.
+  (def- index-name-at-p ((idx str) (pos i64) (lend i64) (tname str) (tlen i64)) -> bool
+    (let ((eqp (fx+ pos tlen)))
+      (and (fx< eqp lend) (fx= (byte idx eqp) 61) (string-eq-at idx pos tname))))
+
+  ;; Look up a validated table name in the index, returning the first matching value or nil.
+  (def- catalog-index-get-lp ((idx str) (pos i64) (n i64) (tname str) (tlen i64)) -> (? str)
     (if (fx>= pos n)
       nil
       (let* ((nl (bytes-find-byte idx pos 10))
-             (lend (if (fx< nl 0) n nl))
-             (next-p (if (fx< lend n) (fx+ lend 1) n))
-             (eqp (bytes-find-byte-in idx pos lend 61)))
-        (if (and (fx> eqp pos) (fx< eqp lend) (equal (sub idx pos eqp) tname))
-          (sub idx (fx+ eqp 1) lend)
-          (catalog-index-get idx next-p n tname)))))
+             (lend (if (fx< nl 0) n nl)))
+        (if (index-name-at-p idx pos lend tname tlen)
+          (sub idx (fx+ (fx+ pos tlen) 1) lend)
+          (catalog-index-get-lp idx (fx+ lend 1) n tname tlen)))))
+
+  ;; Reject empty keys and compute the key length before scanning the index.
+  (def- catalog-index-get ((idx str) (tname str)) -> (? str)
+    (let ((tlen (len tname)))
+      (if (fx= tlen 0) nil (catalog-index-get-lp idx 0 (len idx) tname tlen))))
 
   ;; Write `tname=new-val\n` into sb.
   (def- push-index-entry ((sb !strbuf) (tname str) (new-val str)) -> !strbuf
@@ -850,14 +858,14 @@
     (let ((now (read-index-retry rc (settle-reads))))
       (cond
         ((null now) (res/Err (s/DwErrIo "Raft catalog commit not acknowledged and the index is unreadable: outcome unknown")))
-        ((equal (catalog-index-get now 0 (len now) tname) new-hval) (res/Ok ver))
+        ((equal (catalog-index-get now tname) new-hval) (res/Ok ver))
         ((equal now old-idx)
          (cond
            ((not retry) (res/Err (s/DwErrIo "Raft catalog commit not acknowledged: outcome unknown")))
            ((raft/raft-kv-cas (dwraftcatalog-cluster rc) (raft-index-key) old-idx new-idx (dwraftcatalog-timeout-ms rc))
             (res/Ok ver))
            (t (settle-append rc tname old-idx new-idx new-hval ver added nil))))
-        (t (let ((k (head-carries rc (catalog-index-get now 0 (len now) tname) ver added)))
+        (t (let ((k (head-carries rc (catalog-index-get now tname) ver added)))
              (cond
                ((fx= k 1) (res/Ok ver))
                ((fx= k 0) (res/Err (s/DwErrConflict "Raft catalog CAS lost race to concurrent writer")))
@@ -875,7 +883,7 @@
   (def- settle-create ((rc DwRaftCatalog) (tname str) (old-idx str) (new-idx str) (hval str) (retry bool))
                       -> (res/Result bool s/DwErr) (!io !actors)
     (let* ((now (read-index-retry rc (settle-reads)))
-           (head (if (null now) nil (catalog-index-get now 0 (len now) tname))))
+           (head (if (null now) nil (catalog-index-get now tname))))
       (cond
         ((null now) (res/Err (s/DwErrIo "Raft catalog create not acknowledged and the index is unreadable: outcome unknown")))
         ((equal head hval) (res/Ok t))
@@ -912,7 +920,7 @@
         (cond
           ((null old-idx)
            (res/Err (s/DwErrIo "Raft catalog index unavailable")))
-          ((not (null (catalog-index-get old-idx 0 (len old-idx) tname)))
+          ((not (null (catalog-index-get old-idx tname)))
            (res/Err (s/DwErrExists (cat "table already exists in Raft catalog: " tname))))
           (t
            (let ((m0 (f/make-dwmanifest 0 (fx/ (sys-time-ns) 1000) (f/COMMIT-NON-CDC) 0 0 0 sc (pvec-empty) (pvec-empty)))
@@ -936,7 +944,7 @@
       (let ((idx (raft/raft-kv-get (dwraftcatalog-cluster rc) (raft-index-key) (dwraftcatalog-timeout-ms rc))))
         (if (null idx)
           (res/Err (s/DwErrIo "Raft catalog index unavailable"))
-          (let ((raw (catalog-index-get idx 0 (len idx) tname)))
+          (let ((raw (catalog-index-get idx tname)))
             (if (or (null raw) (fx= (len raw) 0))
               (res/Err (s/DwErrNotFound (cat "table not found in Raft catalog: " tname)))
               (match (parse-head-val raw)
@@ -990,7 +998,7 @@
              (old-idx (raft/raft-kv-get cl (raft-index-key) tms)))
         (if (null old-idx)
           (res/Err (s/DwErrIo "Raft catalog index unavailable"))
-          (let ((raw (catalog-index-get old-idx 0 (len old-idx) tname)))
+          (let ((raw (catalog-index-get old-idx tname)))
             (if (or (null raw) (fx= (len raw) 0))
               (res/Err (s/DwErrNotFound (cat "table not found in Raft catalog: " tname)))
               (match (parse-head-val raw)

@@ -68,7 +68,7 @@
     (let ((n (len name)))
       (if (or (fx< n 10) (fx> n 27)
               (not (string-eq-at name 0 "v_"))
-              (not (equal (sub name (fx- n 7) n) ".alndwc")))
+              (not (string-eq-at name (fx- n 7) ".alndwc")))
         -1
         (let ((dlen (fx- n 9)))
           (if (or (fx< dlen 1) (fx> dlen 17) (not (canonical-digits-p name 2 (fx- n 7))))
@@ -84,7 +84,7 @@
   ;; Validate stripe/delvec basename with canonical non-leading-zero decimal fields!
   (def- valid-data-name-p ((name str) (pfx str) (ext str)) -> bool
     (let ((n (len name)) (el (len ext)))
-      (if (or (fx< n (fx+ 22 el)) (not (string-eq-at name 0 pfx)) (not (equal (sub name (fx- n el) n) ext)))
+      (if (or (fx< n (fx+ 22 el)) (not (string-eq-at name 0 pfx)) (not (string-eq-at name (fx- n el) ext)))
         nil
         (let* ((u1 (find-us name 2)) (u2 (if (fx> u1 2) (find-us name (fx+ u1 1)) -1)) (body-end (fx- n el)))
           (and (fx> u1 2) (fx<= (fx- u1 2) 17) (canonical-digits-p name 2 u1)
@@ -103,7 +103,7 @@
     (let ((n (len name)))
       (if (or (fx< n 26) (fx> n 42)
               (not (string-eq-at name 0 "l_"))
-              (not (equal (sub name (fx- n 6) n) ".flock")))
+              (not (string-eq-at name (fx- n 6) ".flock")))
         -1
         (let ((u1 (find-us name 2)) (body-end (fx- n 6)))
           (if (or (fx<= u1 2) (fx> (fx- u1 2) 17)

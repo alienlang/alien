@@ -22,61 +22,60 @@
   (import dw.exec_agg :as ea)
   (import dw.exec_join :as ej)
 
-  ;; Extract one row r across projected column indices proj[i..n) from chunk ch.
-  (def- chunk-row-proj ((sc s/DwSchema) (cols (pvec c/DwColChunk)) (proj (pvec i64)) (r i64)
-                        (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
+  ;; Extract one full row directly in schema order.
+  (def- chunk-row ((defs (pvec s/DwColDef)) (cols (pvec c/DwColChunk)) (r i64)
+                   (i i64) (n i64) (acc (pvec s/DwVal))) -> (pvec s/DwVal)
     (if (fx>= i n)
       acc
-      (let* ((cidx (pvec-ref proj i))
-             (ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) cidx))))
-        (chunk-row-proj sc cols proj r (fx+ i 1) n
-                        (pvec-push acc (c/dw-col-val-at ty (pvec-ref cols cidx) r))))))
+      (let ((ty (s/dwcoldef-type (pvec-ref defs i))))
+        (chunk-row defs cols r (fx+ i 1) n (pvec-push acc (c/dw-col-val-at ty (pvec-ref cols i) r))))))
 
   ;; Extract all rows [r..nr) of chunk ch into acc (reversed).
-  (def- chunk-rows-loop ((sc s/DwSchema) (ch c/DwChunk) (proj (pvec i64))
+  (def- chunk-rows-loop ((defs (pvec s/DwColDef)) (cols (pvec c/DwColChunk)) (width i64)
                          (r i64) (nr i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (if (fx>= r nr)
       acc
-      (chunk-rows-loop sc ch proj (fx+ r 1) nr
-                       (cons (chunk-row-proj sc (c/dwchunk-cols ch) proj r 0 (pvec-len proj) (pvec-empty)) acc))))
+      (chunk-rows-loop defs cols width (fx+ r 1) nr
+                       (cons (chunk-row defs cols r 0 width (pvec-empty)) acc))))
 
   ;; Extract rows across chunks [ci..nc).
-  (def- chunks-rows-loop ((sc s/DwSchema) (chs (pvec c/DwChunk)) (proj (pvec i64))
+  (def- chunks-rows-loop ((sc s/DwSchema) (chs (pvec c/DwChunk)) (width i64)
                           (ci i64) (nc i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (if (fx>= ci nc)
       acc
-      (chunks-rows-loop sc chs proj (fx+ ci 1) nc
-                        (chunk-rows-loop sc (pvec-ref chs ci) proj 0 (c/dwchunk-rows (pvec-ref chs ci)) acc))))
+      (let ((ch (pvec-ref chs ci)))
+        (chunks-rows-loop sc chs width (fx+ ci 1) nc
+                          (chunk-rows-loop (s/dwschema-cols sc) (c/dwchunk-cols ch) width 0 (c/dwchunk-rows ch) acc)))))
 
   ;; Extract rows across stripes [si..ns).
-  (def- stripes-rows-loop ((sc s/DwSchema) (sts (pvec c/DwStripe)) (proj (pvec i64))
+  (def- stripes-rows-loop ((sc s/DwSchema) (sts (pvec c/DwStripe)) (width i64)
                            (si i64) (ns i64) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (if (fx>= si ns)
       (reverse acc)
       (let ((chs (c/dwstripe-chunks (pvec-ref sts si))))
-        (stripes-rows-loop sc sts proj (fx+ si 1) ns
-                           (chunks-rows-loop sc chs proj 0 (pvec-len chs) acc)))))
-
-  ;; Build identity column index pvec [0..n).
-  (def- id-proj-loop ((i i64) (n i64) (acc (pvec i64))) -> (pvec i64)
-    (if (fx>= i n) acc (id-proj-loop (fx+ i 1) n (pvec-push acc i))))
+        (stripes-rows-loop sc sts width (fx+ si 1) ns
+                           (chunks-rows-loop sc chs width 0 (pvec-len chs) acc)))))
 
   ;; Materialize an entire DwTable into row-major (list (pvec DwVal)) in canonical order.
   (def dw-table->rows ((tbl c/DwTable)) -> (list (pvec s/DwVal))
     (let* ((sc (c/dwtable-schema tbl))
-           (proj (id-proj-loop 0 (s/dw-schema-col-count sc) (pvec-empty)))
            (sts (c/dwtable-stripes tbl)))
-      (stripes-rows-loop sc sts proj 0 (pvec-len sts) nil)))
+      (stripes-rows-loop sc sts (s/dw-schema-col-count sc) 0 (pvec-len sts) nil)))
 
-  ;; Filter row list in exact 3VL (keep row strictly iff pred evaluates to TriTrue).
-  (def- ref-filter-loop ((rows (list (pvec s/DwVal))) (pred p/DwPred) (acc (list (pvec s/DwVal))))
+  ;; Apply a validated projection, using the materialized rows directly for the identity projection.
+  (def- scan-projection ((rows (list (pvec s/DwVal))) (proj (? (pvec i64)))) -> (list (pvec s/DwVal))
+    (if (or (null proj) (fx= (pvec-len proj) 0)) rows (project-rows-idxs rows proj nil)))
+
+  ;; Filter in exact 3VL, then project after each predicate has succeeded.
+  (def- ref-filter-loop ((rows (list (pvec s/DwVal))) (pred p/DwPred) (proj (? (pvec i64)))
+                         (acc (list (pvec s/DwVal))))
                         -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (if (null rows)
-      (res/Ok (reverse acc))
+      (res/Ok (scan-projection (reverse acc) proj))
       (match (es/dw-eval-pred-row pred (car rows))
         ((res/Err e) (res/Err e))
         ((res/Ok t3)
-         (ref-filter-loop (cdr rows) pred (if (es/dw-tri-true-p t3) (cons (car rows) acc) acc))))))
+         (ref-filter-loop (cdr rows) pred proj (if (es/dw-tri-true-p t3) (cons (car rows) acc) acc))))))
 
   ;; Evaluate projection expression list [i..n) on one row.
   (def- eval-proj-row ((es-v (pvec p/DwExpr)) (row (pvec s/DwVal)) (i i64) (n i64) (acc (pvec s/DwVal)))
@@ -113,10 +112,8 @@
           ((p/PlanScan tn proj _)
            (let ((w (cond
                       ((fx> (pvec-len proj) 0) (pvec-len proj))
-                      ((map-has tables tn)
-                       (s/dw-schema-col-count
-                         (c/dwtable-schema (map-get-or tables tn (c/dw-table-from-stripes (s/make-dwschema "" (pvec-empty) (pvec-empty) 0) (pvec-empty))))))
-                      (t 0))))
+                      (t (let ((tbl (map-get tables tn)))
+                           (if (null tbl) 0 (s/dw-schema-col-count (c/dwtable-schema tbl))))))))
              (plan-ncols-lp tables rest (fx+ acc w))))
           ((p/PlanFilter inp _) (plan-ncols-lp tables (cons inp rest) acc))
           ((p/PlanProject _ es _) (plan-ncols-lp tables rest (fx+ acc (pvec-len es))))
@@ -622,27 +619,21 @@
   ;; Evaluate one leaf PlanScan into row list in exact 3VL.
   (def- ref-eval-scan ((tables (map str c/DwTable)) (tn str) (proj (pvec i64)) (mp (? p/DwPred)))
                       -> (res/Result (list (pvec s/DwVal)) s/DwErr)
-    (if (not (map-has tables tn))
-      (res/Err (s/DwErrNotFound (cat "table not found: " tn)))
-      (let* ((empty-sc (s/make-dwschema "" (pvec-empty) (pvec-empty) 0))
-             (tbl (map-get-or tables tn (c/dw-table-from-stripes empty-sc (pvec-empty))))
-             (nc (s/dw-schema-col-count (c/dwtable-schema tbl))))
-        (if (not (ref-cols-in-bounds-p proj nc 0 (pvec-len proj)))
-          (res/Err (s/DwErrInvalidArg "projection column index out of bounds"))
-          (let* ((all-rows (dw-table->rows tbl))
-                 (filt-res (if (null mp) (res/Ok all-rows) (ref-filter-loop all-rows mp nil))))
-            (match filt-res
-              ((res/Err e) (res/Err e))
-              ((res/Ok rs)
-               (if (fx= (pvec-len proj) 0)
-                 (res/Ok rs)
-                 (res/Ok (project-rows-idxs rs proj nil))))))))))
+    (let ((tbl (map-get tables tn)))
+      (cond
+        ((null tbl) (res/Err (s/DwErrNotFound (cat "table not found: " tn))))
+        ((not (ref-cols-in-bounds-p proj (s/dw-schema-col-count (c/dwtable-schema tbl)) 0 (pvec-len proj)))
+         (res/Err (s/DwErrInvalidArg "projection column index out of bounds")))
+        (t
+         (let ((rows (dw-table->rows tbl)))
+           (if (null mp) (res/Ok (scan-projection rows proj))
+             (ref-filter-loop rows mp proj nil)))))))
 
   ;; Apply one non-branching RefEvalFrame onto completed row list rs.
   (def- ref-apply-unary ((cfg s/DwExecConfig) (fr RefEvalFrame) (rs (list (pvec s/DwVal))))
                         -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (match fr
-      ((RfFilter pred) (ref-filter-loop rs pred nil))
+      ((RfFilter pred) (ref-filter-loop rs pred nil nil))
       ((RfProject es) (ref-proj-loop rs es nil))
       ((RfHashAgg gcs aggs) (ea/dw-exec-agg-general rs gcs aggs))
       ((RfJoinFin kind lrs rn lks rks resid) (ej/dw-exec-hash-join-rows kind cfg lrs rs rn lks rks resid))
