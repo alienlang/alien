@@ -30,6 +30,14 @@ Maintainers control tags and workflow write access. Accept only canonical numeri
 
 Windows is not a release target yet. The `windows-x64-stock` job of [multi-target CI](../../../.github/workflows/multi-target.yml) links and runs stock COFF programs and tests an enabled copy of [`install.ps1`](../../../install.ps1) against a local mirror. [`test_release_install.aln`](../../../tools/scripts/release/test_release_install.aln) runs in the same workflow and fails if the installer, `release.yml` and the npm stager do not publish `alien-windows-x86_64.zip` together. Promote in this order.
 
+The offline check also holds the installer and the release workflow to rules that need no Windows host. `verify` and `publish` must give every script explicit Bash, because the check reads their brace lists as Bash. Every job may run only actions from the repositories the check knows, each written with a full commit SHA, and may call no reusable workflow, while a checksum or asset list may appear only in the known commands of its own job. A native Windows job can therefore use PowerShell, but it cannot hide asset selection in a composite action. The list holds repositories rather than reviewed revisions, so widen it only after reviewing what the new action can do to a release, and review a new revision of a listed action on its own. For `install.ps1`, the check pins cleanup order and ownership, rollback of only the junction moves a run completed, the order in which PATH changes, a request and read timeout on downloads rather than a total deadline (a download that keeps making progress can take longer), an installer step that runs unconditionally, and a denylist of PowerShell 7 syntax that Windows PowerShell 5.1 cannot parse.
+
+Only a real Windows run proves the rest:
+
+- Both PowerShell versions parsing and running the script, including .NET Framework zip entries, junctions, the registry, an open-handle lock, and a native smoke test. The job uses stub tools and a local mirror, so it says nothing about the real compiler, the shipped library, TLS, redirects, proxies or a socket that dies part-way. Step 9 below covers the public download.
+- Recovery from the states a killed run can leave, and refusal while another process holds the lock. The job builds those states directly and holds the lock itself, which doesn't exercise a power cut or a race between two installers for different roots editing the same user PATH.
+- Paths as Windows really stores them. The job covers a space, an apostrophe and a letter outside ASCII, while junctions still need a local drive that supports them. Long paths, mapped network drives and other filesystems stay untested, and a successful PATH broadcast doesn't show that a running terminal picked the change up.
+
 ### Green Actors
 
 Do this in the change that opens the public `--acr --target x86-64-pc-windows-msvc` route, not after it. The [design](alien-acr-win64-design.md) requires the native suite in CI first.
