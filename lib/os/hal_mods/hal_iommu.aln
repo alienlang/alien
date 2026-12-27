@@ -334,6 +334,28 @@
     (rid-to-group (map i64 i64)) (mappings (map i64 (list IommuMapEntry)))
     (pending-invs (list PendingInv)) (lost-tickets (list i64))
     (next-dom-id i64) (inv-seq i64) (q-tail i64) (q-inflight i64))
+  ;; Clone u once with the group tables, pending invalidations and invalidation-ring cursors of one transition.
+  (def- unit-step ((u IommuUnit) (doms (map i64 i64)) (rid-map (map i64 i64))
+                   (maps (map i64 (list IommuMapEntry))) (pinvs (list PendingInv))
+                   (next-dom i64) (iseq i64) (qt i64) (inflight i64)) -> IommuUnit
+    (make-iommuunit
+      (iommuunit-unit-id u) (iommuunit-seg u) (iommuunit-kind u) (iommuunit-caps u) (iommuunit-effective-max-addr u)
+      (iommuunit-status-paddr u) (iommuunit-attempt-id u) (iommuunit-plan-digest u) (iommuunit-expected-bus-ops u)
+      (iommuunit-table-ranges u) (iommuunit-inherited-takeover u) (iommuunit-bounce-mode u) (iommuunit-enabled u)
+      (iommuunit-admit-disabled u) (iommuunit-ir-enabled u) (iommuunit-cfi-blocked u) (iommuunit-qi-enabled u)
+      (iommuunit-pmen-disabled u) (iommuunit-stream-2level u) (iommuunit-rmrrs u) (iommuunit-pending-rmrrs u)
+      doms rid-map maps pinvs (iommuunit-lost-tickets u) next-dom iseq qt inflight))
+  ;; Submit one invalidation batch: take the next barrier ticket and reserve q-adv ring slots at the tail.
+  (def- unit-submit ((u IommuUnit) (doms (map i64 i64)) (rid-map (map i64 i64))
+                     (maps (map i64 (list IommuMapEntry))) (pinvs (list PendingInv))
+                     (next-dom i64) (q-adv i64)) -> IommuUnit
+    (unit-step u doms rid-map maps pinvs next-dom (fx+ (iommuunit-inv-seq u) 1)
+               (fx+ (iommuunit-q-tail u) q-adv) (fx+ (iommuunit-q-inflight u) q-adv)))
+  ;; Install the pending list left after a completed barrier and free its q-slots reserved ring slots.
+  (def- unit-release ((u IommuUnit) (pinvs (list PendingInv)) (q-slots i64)) -> IommuUnit
+    (let ((rem (fx- (iommuunit-q-inflight u) q-slots)))
+      (unit-step u (iommuunit-group-domains u) (iommuunit-rid-to-group u) (iommuunit-mappings u) pinvs
+                 (iommuunit-next-dom-id u) (iommuunit-inv-seq u) (iommuunit-q-tail u) (if (fx> rem 0) rem 0))))
   ;; Inherited VT-d firmware state observed at kernel entry (Sections 7.1, 13.1).
   (struct VtdInherited
     (gsts i64) (dmar-opt-in-only bool) (tables-block-non-rmrr bool)
@@ -463,11 +485,14 @@
     (or (fx< (iommurange-base a) (iommurange-base b))
         (and (fx= (iommurange-base a) (iommurange-base b)) (fx> (iommurange-size a) (iommurange-size b)))))
   ;; Prepend reversed rev onto tail in O(1) stack.
-  (def- rev-app-irng ((rev (list IommuRange)) (tail (list IommuRange))) -> (list IommuRange)
-    (if (null rev) tail (rev-app-irng (cdr rev) (cons (car rev) tail))))
+  (def- (rev-onto a) ((rev (list a)) (tail (list a))) -> (list a)
+    (if (null rev) tail (rev-onto (cdr rev) (cons (car rev) tail))))
+  ;; rev-onto typed for ranges, which keeps the merge sort free of generic list checks.
+  (def- rev-onto-irng ((rev (list IommuRange)) (tail (list IommuRange))) -> (list IommuRange)
+    (if (null rev) tail (rev-onto-irng (cdr rev) (cons (car rev) tail))))
   ;; Tail-recursive merge of two sorted IommuRange lists.
   (def- irng-merge ((a (list IommuRange)) (b (list IommuRange)) (acc (list IommuRange))) -> (list IommuRange)
-    (cond ((null a) (rev-app-irng acc b)) ((null b) (rev-app-irng acc a))
+    (cond ((null a) (rev-onto-irng acc b)) ((null b) (rev-onto-irng acc a))
           ((irng-lt-p (car a) (car b)) (irng-merge (cdr a) b (cons (car a) acc)))
           (t (irng-merge a (cdr b) (cons (car b) acc)))))
   ;; Bottom-up O(N log N) O(1)-stack merge sort for IommuRange lists.
@@ -478,7 +503,7 @@
          ((null acc) nil)
          ((null (cdr acc)) (car acc))
          (t (irng-sort-step (reverse acc) nil))))
-      ((null (cdr runs)) (irng-sort-step nil (cons (car runs) acc)))
+      ((null (cdr runs)) (if (null acc) (car runs) (irng-sort-step nil (cons (car runs) acc))))
       (t (irng-sort-step (cdr (cdr runs)) (cons (irng-merge (car runs) (car (cdr runs)) nil) acc)))))
   ;; Filter positive-size (and non-negative when nonneg) IommuRanges and sort by (base ASC, size DESC).
   (def- irng-sort ((rs (list IommuRange)) (nonneg bool) (acc (list (list IommuRange)))) -> (list IommuRange)
@@ -568,9 +593,6 @@
   (def iommu-can-attach-requester-p ((u IommuUnit) (seg i64) (rid i64)) -> bool
     (and (not (rmrr-covers-seg-rid-p (iommuunit-rmrrs u) seg rid))
          (not (pending-rmrr-p (iommuunit-pending-rmrrs u) seg rid))))
-  ;; Split a 52-bit physical address into (lo32 . hi32).
-  (def- split64 ((addr i64)) -> (pair i64 i64)
-    (cons (fxand addr 4294967295) (fxand (fxshr addr 32) 4294967295)))
   ;; True iff addr is naturally aligned to max(4096, sz) and [addr, addr + sz) lies in [4096, max-addr].
   (def- table-region-ok-p ((addr i64) (sz i64) (max-addr i64)) -> bool
     (let ((al (if (fx> sz 4096) sz 4096)))
@@ -622,64 +644,73 @@
   ;; Deterministic 52-bit plan digest (extra = 0 compatibility wrapper).
   (def iommu-plan-digest ((uid i64) (kind i64) (t0 i64) (t1 i64) (t2 i64) (sp i64) (qt i64) (pseq i64)) -> i64
     (iommu-plan-digest-full uid kind t0 t1 t2 sp qt pseq 0))
-  ;; True iff four hardware-table regions (3 tables + status page) are valid, pairwise disjoint,
-  ;; strictly inside kernel-owned table-pool, AND disjoint from RMRRs, fw-reserved, and allocatable ram-ranges!
+  ;; Table ranges of one unit, kept so iommu-map can refuse DMA into its own tables and status page.
+  (def- table-ranges ((a i64) (sa i64) (b i64) (sb i64) (c i64) (sc i64) (d i64)) -> (list IommuRange)
+    (list (make-iommurange a sa) (make-iommurange b sb) (make-iommurange c sc) (make-iommurange d 4096)))
+  ;; True iff hardware table [a, a + sa) is aligned, in range, inside kernel-owned table-pool, AND disjoint from
+  ;; RMRRs, fw-reserved, and allocatable ram-ranges!
+  (def- table-ok-p ((a i64) (sa i64) (rmrrs (list IommuRmrr)) (fw (list IommuRange)) (ram (list IommuRange))
+                    (table-pool (list IommuRange)) (max-addr i64)) -> bool
+    (and (table-region-ok-p a sa max-addr) (in-any-range-p a sa table-pool) (disjoint-rmrrs-p a sa rmrrs)
+         (disjoint-all-p a sa fw) (disjoint-all-p a sa ram)))
+  ;; True iff four hardware-table regions (3 tables + status page) each pass table-ok-p and are pairwise disjoint.
   (def- four-tables-ok-p ((a i64) (sa i64) (b i64) (sb i64) (c i64) (sc i64)
                           (d i64) (sd i64) (rmrrs (list IommuRmrr)) (fw (list IommuRange))
                           (ram (list IommuRange)) (table-pool (list IommuRange)) (max-addr i64)) -> bool
-    (and (table-region-ok-p a sa max-addr) (table-region-ok-p b sb max-addr)
-         (table-region-ok-p c sc max-addr) (table-region-ok-p d sd max-addr)
-         (in-any-range-p a sa table-pool) (in-any-range-p b sb table-pool)
-         (in-any-range-p c sc table-pool) (in-any-range-p d sd table-pool)
+    (and (table-ok-p a sa rmrrs fw ram table-pool max-addr) (table-ok-p b sb rmrrs fw ram table-pool max-addr)
+         (table-ok-p c sc rmrrs fw ram table-pool max-addr) (table-ok-p d sd rmrrs fw ram table-pool max-addr)
          (not (overlap-p a sa b sb)) (not (overlap-p a sa c sc)) (not (overlap-p a sa d sd))
-         (not (overlap-p b sb c sc)) (not (overlap-p b sb d sd)) (not (overlap-p c sc d sd))
-         (disjoint-rmrrs-p a sa rmrrs) (disjoint-rmrrs-p b sb rmrrs)
-         (disjoint-rmrrs-p c sc rmrrs) (disjoint-rmrrs-p d sd rmrrs)
-         (disjoint-all-p a sa fw) (disjoint-all-p b sb fw)
-         (disjoint-all-p c sc fw) (disjoint-all-p d sd fw)
-         (disjoint-all-p a sa ram) (disjoint-all-p b sb ram)
-         (disjoint-all-p c sc ram) (disjoint-all-p d sd ram)))
+         (not (overlap-p b sb c sc)) (not (overlap-p b sb d sd)) (not (overlap-p c sc d sd))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Intel VT-d Bring-Up, Inherited Takeover, Ack & RMRR Removal (Sections 7.1, 7.3)
   ;; ---------------------------------------------------------------------------
-  ;; Emit VT-d GCMD write + GSTS readback + WaitEvent POLL.
-  (def- vtd-gcmd-ops ((val i64) (rd-id i64)) -> (list ht/BusOp)
-    (list (ht/MmioWr 0 (VTD-REG-GCMD) 4 (fxand val 4294967295) 0)
-          (ht/MmioRd 0 (VTD-REG-GSTS) 4 rd-id)
-          (ht/WaitEvent (ht/WAIT-POLL) 100000)))
-  ;; Emit VT-d 64-bit register write (RTADDR / IQA / IRTA).
-  (def- vtd-wr64-op ((off i64) (val i64)) -> ht/BusOp
-    (let ((p (split64 val)))
-      (ht/MmioWr 0 off 8 (car p) (cdr p))))
-  ;; Emit one 16-byte VT-d QI descriptor write to win=1 at ring slot idx (modulo 256).
-  (def- vtd-qi-desc-ops ((idx i64) (w0-lo i64) (w0-hi i64) (w1-lo i64) (w1-hi i64)) -> (list ht/BusOp)
+  ;; Prepend a 32-bit register write + readback of rd-off + WaitEvent POLL onto tail.
+  (def- reg-poll-ops ((wr-off i64) (val i64) (rd-off i64) (rd-id i64) (tail (list ht/BusOp))) -> (list ht/BusOp)
+    (cons (ht/MmioWr 0 wr-off 4 val 0)
+          (cons (ht/MmioRd 0 rd-off 4 rd-id)
+                (cons (ht/WaitEvent (ht/WAIT-POLL) 100000) tail))))
+  ;; Emit a 64-bit write to window win (VT-d RTADDR / IQA / IRTA, SMMUv3 queue and stream-table bases).
+  (def- wr64-op ((win i64) (off i64) (val i64)) -> ht/BusOp
+    (ht/MmioWr win off 8 (fxand val 4294967295) (fxand (fxshr val 32) 4294967295)))
+  ;; Prepend one 16-byte queue entry (64-bit words w0-hi:w0-lo and w1) to win=1 at ring slot idx (modulo 256)
+  ;; onto tail. VT-d QI descriptors and SMMUv3 CMDQ entries share this layout.
+  (def- ring-entry-bops ((idx i64) (w0-lo i64) (w0-hi i64) (w1 i64) (tail (list ht/BusOp))) -> (list ht/BusOp)
     (let ((off (fx* (fxand idx 255) 16)))
-      (list (ht/MmioWr 1 off 8 w0-lo w0-hi)
-            (ht/MmioWr 1 (fx+ off 8) 8 w1-lo w1-hi))))
-  ;; Encode and emit a VT-d QI invalidation descriptor at ring slot idx.
+      (cons (ht/MmioWr 1 off 8 w0-lo w0-hi)
+            (cons (wr64-op 1 (fx+ off 8) w1) tail))))
+  ;; Encode a VT-d QI invalidation descriptor at ring slot idx and prepend it onto tail.
   (def- vtd-qi-inv-bops ((idx i64) (inv-kind i64) (gran i64) (dom-id i64) (addr i64)
-                         (drd bool) (dwd bool)) -> (list ht/BusOp)
+                         (drd bool) (dwd bool) (tail (list ht/BusOp))) -> (list ht/BusOp)
     (let* ((dw (if (and (fx= inv-kind (VTD-QI-IOTLB-INV)) dwd) 64 0))
            (dr (if (and (fx= inv-kind (VTD-QI-IOTLB-INV)) drd) 128 0))
            (g-bits (if (fx= inv-kind (VTD-QI-IEC-INV))
                      (if (fx= gran (VTD-INV-GLOBAL)) 0 16)
                      (fxshl (fxand gran 3) 4)))
-           (w0-lo (fxor (fxand inv-kind 15) (fxor g-bits (fxor dw (fxor dr (fxshl (fxand dom-id 65535) 16))))))
-           (ap (split64 addr)))
-      (vtd-qi-desc-ops idx w0-lo 0 (car ap) (cdr ap))))
-  ;; Emit a VT-d QI wait descriptor at ring slot idx targeting validated kernel-owned status-paddr,
-  ;; followed by Fence, IQT doorbell write, IQH readback, status-page readback (win=2) & poll.
-  (def- vtd-qi-wait-bops ((idx i64) (ticket i64) (status-paddr i64) (rd-id i64)) -> (list ht/BusOp)
-    (let* ((w0-lo (fxor (VTD-QI-WAIT) (fxor 32 64)))
-           (sp (split64 status-paddr))
-           (next-iqt (fx* (fxand (fx+ idx 1) 255) 16)))
-      (append (vtd-qi-desc-ops idx w0-lo (fxand ticket 4294967295) (car sp) (cdr sp))
-              (list (ht/Fence (ht/FENCE-WRITE))
-                    (ht/MmioWr 0 (VTD-REG-IQT) 8 next-iqt 0)
-                    (ht/MmioRd 0 (VTD-REG-IQH) 8 rd-id)
-                    (ht/MmioRd 2 0 4 (fx+ rd-id 1000))
-                    (ht/WaitEvent (ht/WAIT-POLL) 100000)))))
+           (w0-lo (fxor (fxand inv-kind 15) (fxor g-bits (fxor dw (fxor dr (fxshl (fxand dom-id 65535) 16)))))))
+      (ring-entry-bops idx w0-lo 0 addr tail)))
+  ;; Prepend a VT-d QI wait descriptor at ring slot idx targeting validated kernel-owned status-paddr,
+  ;; followed by Fence, IQT doorbell write, IQH readback, status-page readback (win=2) & poll, onto tail.
+  (def- vtd-qi-wait-bops ((idx i64) (ticket i64) (status-paddr i64) (rd-id i64) (tail (list ht/BusOp))) -> (list ht/BusOp)
+    (ring-entry-bops idx (fxor (VTD-QI-WAIT) (fxor 32 64)) (fxand ticket 4294967295) status-paddr
+      (cons (ht/Fence (ht/FENCE-WRITE))
+            (cons (ht/MmioWr 0 (VTD-REG-IQT) 8 (fx* (fxand (fx+ idx 1) 255) 16) 0)
+                  (cons (ht/MmioRd 0 (VTD-REG-IQH) 8 rd-id)
+                        (cons (ht/MmioRd 2 0 4 (fx+ rd-id 1000))
+                              (cons (ht/WaitEvent (ht/WAIT-POLL) 100000) tail)))))))
+  ;; VT-d logical ops that invalidate the context cache and IOTLB at granularity gran, then wait on ticket tk.
+  (def- vtd-inv-wait-ops ((uid i64) (caps IommuCaps) (gran i64) (dom-id i64) (tk i64) (tail (list IommuOp)))
+      -> (list IommuOp)
+    (cons (IopQiInv uid (VTD-QI-CC-INV) gran dom-id 0 nil nil)
+          (cons (IopQiInv uid (VTD-QI-IOTLB-INV) gran dom-id 0 (iommucaps-drd caps) (iommucaps-dwd caps))
+                (cons (IopQiWait uid tk) tail))))
+  ;; Prepend the three VT-d descriptors of vtd-inv-wait-ops at ring slots idx to idx + 2, plus the doorbell
+  ;; and poll, onto tail.
+  (def- vtd-inv-wait-bops ((idx i64) (caps IommuCaps) (gran i64) (dom-id i64) (tk i64) (status-paddr i64) (rd-id i64)
+                             (tail (list ht/BusOp))) -> (list ht/BusOp)
+    (vtd-qi-inv-bops idx (VTD-QI-CC-INV) gran dom-id 0 nil nil
+      (vtd-qi-inv-bops (fx+ idx 1) (VTD-QI-IOTLB-INV) gran dom-id 0 (iommucaps-drd caps) (iommucaps-dwd caps)
+        (vtd-qi-wait-bops (fx+ idx 2) tk status-paddr rd-id tail))))
   ;; Intel VT-d cold bring-up (Section 7.1): consumes affine ctx, allocates a monotonic attempt-id on
   ;; success, and returns the updated IommuExecCtx (inspect plan Result via iommu-ctx-plan).
   (def iommu-vtd-cold-bringup ((unit-id i64) (seg i64) (caps IommuCaps) (rmrrs (list IommuRmrr))
@@ -699,45 +730,36 @@
              (match (iommu-validate-rmrrs rmrrs fw-reserved ram-ranges max-addr)
                ((res/Err e) (iommu-ctx-set-plan ctx (res/Err e) nil))
                ((res/Ok _)
-                (let* ((drd (iommucaps-drd caps))
-                       (dwd (iommucaps-dwd caps))
-                       (bounce (not (and drd dwd)))
+                (let* ((bounce (not (iommu-qualified-barrier-p caps)))
                        (irta-val (fxor irta-base 7))
-                       (ops (list (IopBuildBlockingTables unit-id (length rmrrs))
-                                  (IopEnableQi unit-id iqa-base)
-                                  (IopSetSirtp unit-id irta-base)
-                                  (IopQiInv unit-id (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                                  (IopQiWait unit-id 1)
-                                  (IopEnableIr unit-id t)
-                                  (IopSetSrtp unit-id rt-base)
-                                  (IopQiInv unit-id (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                                  (IopQiInv unit-id (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
-                                  (IopQiWait unit-id 2)
-                                  (IopEnableTe unit-id)
-                                  (IopDisablePmen unit-id)))
-                       (bops (append
-                               (list (ht/MmioWr 0 (VTD-REG-IQT) 8 0 0)
-                                     (vtd-wr64-op (VTD-REG-IQA) iqa-base))
-                               (vtd-gcmd-ops (VTD-GCMD-QIE) 100)
-                               (list (vtd-wr64-op (VTD-REG-IRTA) irta-val))
-                               (vtd-gcmd-ops (fxor (VTD-GCMD-QIE) (VTD-GCMD-SIRTP)) 101)
-                               (vtd-qi-inv-bops 0 (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                               (vtd-qi-wait-bops 1 1 status-paddr 102)
-                               (vtd-gcmd-ops (fxor (VTD-GCMD-QIE) (VTD-GCMD-IRE)) 103)
-                               (list (vtd-wr64-op (VTD-REG-RTADDR) rt-base))
-                               (vtd-gcmd-ops (fxor (VTD-GCMD-QIE) (fxor (VTD-GCMD-IRE) (VTD-GCMD-SRTP))) 104)
-                               (vtd-qi-inv-bops 2 (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                               (vtd-qi-inv-bops 3 (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
-                               (vtd-qi-wait-bops 4 2 status-paddr 105)
-                               (vtd-gcmd-ops (fxor (VTD-GCMD-QIE) (fxor (VTD-GCMD-IRE) (VTD-GCMD-TE))) 106)
-                               (list (ht/MmioWr 0 (VTD-REG-PMEN) 4 0 0)
-                                     (ht/MmioRd 0 (VTD-REG-PMEN) 4 107)
-                                     (ht/WaitEvent (ht/WAIT-POLL) 100000))))
+                       (ops (append
+                              (list (IopBuildBlockingTables unit-id (length rmrrs))
+                                    (IopEnableQi unit-id iqa-base)
+                                    (IopSetSirtp unit-id irta-base)
+                                    (IopQiInv unit-id (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                                    (IopQiWait unit-id 1)
+                                    (IopEnableIr unit-id t)
+                                    (IopSetSrtp unit-id rt-base))
+                              (vtd-inv-wait-ops unit-id caps (VTD-INV-GLOBAL) 0 2
+                                (list (IopEnableTe unit-id) (IopDisablePmen unit-id)))))
+                       ;; Threaded last op first: each step prepends its BusOps onto the ones after it.
+                       (bops (->> (reg-poll-ops (VTD-REG-PMEN) 0 (VTD-REG-PMEN) 107 nil)
+                                  (reg-poll-ops (VTD-REG-GCMD) (fxor (VTD-GCMD-QIE) (fxor (VTD-GCMD-IRE) (VTD-GCMD-TE))) (VTD-REG-GSTS) 106)
+                                  (vtd-inv-wait-bops 2 caps (VTD-INV-GLOBAL) 0 2 status-paddr 105)
+                                  (reg-poll-ops (VTD-REG-GCMD) (fxor (VTD-GCMD-QIE) (fxor (VTD-GCMD-IRE) (VTD-GCMD-SRTP))) (VTD-REG-GSTS) 104)
+                                  (cons (wr64-op 0 (VTD-REG-RTADDR) rt-base))
+                                  (reg-poll-ops (VTD-REG-GCMD) (fxor (VTD-GCMD-QIE) (VTD-GCMD-IRE)) (VTD-REG-GSTS) 103)
+                                  (vtd-qi-wait-bops 1 1 status-paddr 102)
+                                  (vtd-qi-inv-bops 0 (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                                  (reg-poll-ops (VTD-REG-GCMD) (fxor (VTD-GCMD-QIE) (VTD-GCMD-SIRTP)) (VTD-REG-GSTS) 101)
+                                  (cons (wr64-op 0 (VTD-REG-IRTA) irta-val))
+                                  (reg-poll-ops (VTD-REG-GCMD) (VTD-GCMD-QIE) (VTD-REG-GSTS) 100)
+                                  (cons (wr64-op 0 (VTD-REG-IQA) iqa-base))
+                                  (cons (ht/MmioWr 0 (VTD-REG-IQT) 8 0 0))))
                        (nbops (length bops))
                        (extra (hash-bus-ops bops (hash-rmrrs rmrrs (hash-mix (hash-mix (hash-mix 1 seg) attempt-id) nbops))))
                        (pdig (iommu-plan-digest-full unit-id (IOMMU-VTD) rt-base iqa-base irta-base status-paddr 5 2 extra))
-                       (trngs (list (make-iommurange rt-base 4096) (make-iommurange iqa-base 4096)
-                                    (make-iommurange irta-base 4096) (make-iommurange status-paddr 4096)))
+                       (trngs (table-ranges rt-base 4096 iqa-base 4096 irta-base 4096 status-paddr))
                        (u (make-iommuunit unit-id seg (IOMMU-VTD) caps max-addr status-paddr attempt-id pdig nbops trngs nil bounce
                                           nil nil nil nil nil nil nil rmrrs nil (map) (map) (map) nil nil 1 2 5 0)))
                   (iommu-ctx-set-plan ctx (res/Ok (make-iommuplan u ops bops)) t))))))))))
@@ -779,63 +801,49 @@
                                  (rmrrs (list IommuRmrr)) (max-addr i64) (rt-base i64)
                                  (iqa-base i64) (irta-base i64) (status-paddr i64)
                                  (attempt-id i64) (ires-on bool) (qies-on bool)) -> (res/Result IommuPlan str)
-    (let* ((drd (iommucaps-drd caps))
-           (dwd (iommucaps-dwd caps))
-           (bounce (not (and drd dwd)))
+    (let* ((bounce (not (iommu-qualified-barrier-p caps)))
            (irta-val (fxor irta-base 7))
            (qi-ops (if qies-on
                      (list (IopDrainIq unit-id) (IopDisableQi unit-id) (IopEnableQi unit-id iqa-base))
                      (list (IopEnableQi unit-id iqa-base))))
-           (pre-inv (list (IopQiInv unit-id (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                          (IopQiInv unit-id (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
-                          (IopQiWait unit-id 1)
-                          (IopVerifyInheritedTables unit-id)))
-           (switch-ops (list (IopBuildBlockingTables unit-id (length rmrrs))
-                             (IopSetSrtp unit-id rt-base)
-                             (IopQiInv unit-id (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                             (IopQiInv unit-id (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
-                             (IopQiWait unit-id 2)
-                             (IopDisablePmen unit-id)))
-           (ir-ops (list (IopSetSirtp unit-id irta-base)
+           (ir-ops (list (IopDisablePmen unit-id)
+                         (IopSetSirtp unit-id irta-base)
                          (IopQiInv unit-id (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
                          (IopQiWait unit-id 3)
                          (IopEnableIr unit-id t)))
+           (switch-ops (cons (IopVerifyInheritedTables unit-id)
+                             (cons (IopBuildBlockingTables unit-id (length rmrrs))
+                                   (cons (IopSetSrtp unit-id rt-base)
+                                         (vtd-inv-wait-ops unit-id caps (VTD-INV-GLOBAL) 0 2 ir-ops)))))
            (keep-te-ir (fxor (VTD-GCMD-TE) (if ires-on (VTD-GCMD-IRE) 0)))
            (keep-te-ir-qi (fxor keep-te-ir (VTD-GCMD-QIE)))
-           (drain-bops (if qies-on
-                         (append (list (ht/MmioRd 0 (VTD-REG-IQH) 8 108)
-                                       (ht/MmioRd 0 (VTD-REG-IQT) 8 109)
-                                       (ht/WaitEvent (ht/WAIT-POLL) 100000))
-                                 (vtd-gcmd-ops keep-te-ir 110))
-                         nil))
-           (bops (append drain-bops
-                         (list (ht/MmioWr 0 (VTD-REG-IQT) 8 0 0)
-                               (vtd-wr64-op (VTD-REG-IQA) iqa-base))
-                         (vtd-gcmd-ops keep-te-ir-qi 111)
-                         (vtd-qi-inv-bops 0 (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                         (vtd-qi-inv-bops 1 (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
-                         (vtd-qi-wait-bops 2 1 status-paddr 112)
-                         (list (vtd-wr64-op (VTD-REG-RTADDR) rt-base))
-                         (vtd-gcmd-ops (fxor keep-te-ir-qi (VTD-GCMD-SRTP)) 113)
-                         (vtd-qi-inv-bops 3 (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                         (vtd-qi-inv-bops 4 (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
-                         (vtd-qi-wait-bops 5 2 status-paddr 114)
-                         (list (ht/MmioWr 0 (VTD-REG-PMEN) 4 0 0)
-                               (ht/MmioRd 0 (VTD-REG-PMEN) 4 115)
-                               (ht/WaitEvent (ht/WAIT-POLL) 100000))
-                         (list (vtd-wr64-op (VTD-REG-IRTA) irta-val))
-                         (vtd-gcmd-ops (fxor keep-te-ir-qi (VTD-GCMD-SIRTP)) 116)
-                         (vtd-qi-inv-bops 6 (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                         (vtd-qi-wait-bops 7 3 status-paddr 117)
-                         (vtd-gcmd-ops (fxor (VTD-GCMD-TE) (fxor (VTD-GCMD-QIE) (VTD-GCMD-IRE))) 118)))
+           ;; Threaded last op first: each step prepends its BusOps onto the ones after it.
+           (take-bops (->> (reg-poll-ops (VTD-REG-GCMD) (fxor (VTD-GCMD-TE) (fxor (VTD-GCMD-QIE) (VTD-GCMD-IRE))) (VTD-REG-GSTS) 118 nil)
+                          (vtd-qi-wait-bops 7 3 status-paddr 117)
+                          (vtd-qi-inv-bops 6 (VTD-QI-IEC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
+                          (reg-poll-ops (VTD-REG-GCMD) (fxor keep-te-ir-qi (VTD-GCMD-SIRTP)) (VTD-REG-GSTS) 116)
+                          (cons (wr64-op 0 (VTD-REG-IRTA) irta-val))
+                          (reg-poll-ops (VTD-REG-PMEN) 0 (VTD-REG-PMEN) 115)
+                          (vtd-inv-wait-bops 3 caps (VTD-INV-GLOBAL) 0 2 status-paddr 114)
+                          (reg-poll-ops (VTD-REG-GCMD) (fxor keep-te-ir-qi (VTD-GCMD-SRTP)) (VTD-REG-GSTS) 113)
+                          (cons (wr64-op 0 (VTD-REG-RTADDR) rt-base))
+                          (vtd-inv-wait-bops 0 caps (VTD-INV-GLOBAL) 0 1 status-paddr 112)
+                          (reg-poll-ops (VTD-REG-GCMD) keep-te-ir-qi (VTD-REG-GSTS) 111)
+                          (cons (wr64-op 0 (VTD-REG-IQA) iqa-base))
+                          (cons (ht/MmioWr 0 (VTD-REG-IQT) 8 0 0))))
+           (bops (if qies-on
+                   (->> (reg-poll-ops (VTD-REG-GCMD) keep-te-ir (VTD-REG-GSTS) 110 take-bops)
+                        (cons (ht/WaitEvent (ht/WAIT-POLL) 100000))
+                        (cons (ht/MmioRd 0 (VTD-REG-IQT) 8 109))
+                        (cons (ht/MmioRd 0 (VTD-REG-IQH) 8 108)))
+                   take-bops))
            (nbops (length bops))
            (extra (hash-bus-ops bops (hash-rmrrs rmrrs (hash-mix (hash-mix (hash-mix 7 seg) attempt-id) nbops))))
            (pdig (iommu-plan-digest-full unit-id (IOMMU-VTD) rt-base iqa-base irta-base status-paddr 8 3 extra))
-           (trngs (list (make-iommurange rt-base 4096) (make-iommurange iqa-base 4096)
-                        (make-iommurange irta-base 4096) (make-iommurange status-paddr 4096)))
+           (trngs (table-ranges rt-base 4096 iqa-base 4096 irta-base 4096 status-paddr))
            (u (make-iommuunit unit-id seg (IOMMU-VTD) caps max-addr status-paddr attempt-id pdig nbops trngs t bounce
                               nil nil nil nil nil nil nil rmrrs nil (map) (map) (map) nil nil 1 3 8 0)))
-      (res/Ok (make-iommuplan u (append qi-ops pre-inv switch-ops ir-ops) bops))))
+      (res/Ok (make-iommuplan u (append qi-ops (vtd-inv-wait-ops unit-id caps (VTD-INV-GLOBAL) 0 1 switch-ops)) bops))))
   ;; Emit IopReleaseInheritedTables ONLY after iommu-ack-bringup has verified inherited VT-d takeover!
   (def iommu-vtd-reclaim-inherited-ops ((u IommuUnit) (reclaimable bool)) -> (res/Result (list IommuOp) str)
     (cond
@@ -844,6 +852,17 @@
        (res/Err "ERR_STATE"))
       (reclaimable (res/Ok (list (IopReleaseInheritedTables (iommuunit-unit-id u)))))
       (t (res/Ok nil))))
+  ;; Clone u as enabled with DMA protection handed over and an empty invalidation ring. VT-d also turns on
+  ;; interrupt remapping, compatibility-format blocking and queued invalidation.
+  (def- unit-enable ((u IommuUnit) (is-vtd bool)) -> IommuUnit
+    (make-iommuunit
+      (iommuunit-unit-id u) (iommuunit-seg u) (iommuunit-kind u) (iommuunit-caps u) (iommuunit-effective-max-addr u)
+      (iommuunit-status-paddr u) (iommuunit-attempt-id u) (iommuunit-plan-digest u) (iommuunit-expected-bus-ops u)
+      (iommuunit-table-ranges u) (iommuunit-inherited-takeover u) (iommuunit-bounce-mode u) t
+      (iommuunit-admit-disabled u) (or is-vtd (iommuunit-ir-enabled u)) (or is-vtd (iommuunit-cfi-blocked u))
+      (or is-vtd (iommuunit-qi-enabled u)) t (iommuunit-stream-2level u) (iommuunit-rmrrs u) (iommuunit-pending-rmrrs u)
+      (iommuunit-group-domains u) (iommuunit-rid-to-group u) (iommuunit-mappings u) (iommuunit-pending-invs u)
+      (iommuunit-lost-tickets u) (iommuunit-next-dom-id u) (iommuunit-inv-seq u) (iommuunit-q-tail u) 0))
   ;; Commit IOMMU enablement ONLY ONCE after verifying a plan-execution-bound hardware receipt (Section 7.3)
   ;; against affine ctx: rejects unallocated or already-consumed attempt IDs (ERR_STALE) and consumes ctx.
   (def iommu-ack-bringup ((ctx IommuExecCtx) (u IommuUnit) (rcpt IommuBringupReceipt)) -> IommuExecCtx
@@ -881,22 +900,14 @@
            (if (and (fx= (fxand st req) req)
                     (fx= (fxand st (VTD-GSTS-CFIS)) 0)
                     (fx= (fxand aux (fxor (VTD-PMEN-EPM) (VTD-PMEN-PRS))) 0))
-             (iommu-ctx-set-unit ctx
-               (res/Ok (iommuunit-with-q-inflight
-                         (iommuunit-with-pmen-disabled
-                           (iommuunit-with-qi-enabled
-                             (iommuunit-with-cfi-blocked
-                               (iommuunit-with-ir-enabled
-                                 (iommuunit-with-enabled u t) t) t) t) t) 0)) att)
+             (iommu-ctx-set-unit ctx (res/Ok (unit-enable u t)) att)
              (iommu-ctx-set-unit ctx (res/Err "ERR_STATE") 0))))
         (t
          (let ((cr0-req (fxor (SMMU-CR0-SMMUEN) (fxor (SMMU-CR0-CMDQEN) (SMMU-CR0-EVENTQEN)))))
            (if (and (fx= (fxand st cr0-req) cr0-req)
                     (fx= (fxand aux (SMMU-GBPA-UPDATE)) 0)
                     (fx= (fxand aux (SMMU-GBPA-ABORT)) (SMMU-GBPA-ABORT)))
-             (iommu-ctx-set-unit ctx
-               (res/Ok (iommuunit-with-q-inflight
-                         (iommuunit-with-pmen-disabled (iommuunit-with-enabled u t) t) 0)) att)
+             (iommu-ctx-set-unit ctx (res/Ok (unit-enable u nil)) att)
              (iommu-ctx-set-unit ctx (res/Err "ERR_STATE") 0)))))))
   ;; Find matching RMRR entry for (seg, rid), or None.
   (def- find-rmrr-seg-rid ((rs (list IommuRmrr)) (seg i64) (rid i64)) -> (res/Option IommuRmrr)
@@ -949,29 +960,16 @@
                    (qt (iommuunit-q-tail u))
                    (exp-qt (fx* (fxand (fx+ qt 3) 255) 16))
                    (caps (iommuunit-caps u))
-                   (drd (iommucaps-drd caps))
-                   (dwd (iommucaps-dwd caps))
                    (uid (iommuunit-unit-id u))
                    (prem (make-pendingrmrrrem uid tk seg rid (iommurmrr-base rm) (iommurmrr-limit rm) t exp-qt 3))
-                   (u2 (iommuunit-with-q-inflight
-                         (iommuunit-with-q-tail
-                           (iommuunit-with-inv-seq
-                             (iommuunit-with-pending-rmrrs u (cons prem (iommuunit-pending-rmrrs u)))
-                             tk)
-                           (fx+ qt 3))
-                         (fx+ (iommuunit-q-inflight u) 3)))
-                   (ops (list (IopSetContext uid rid 0)
-                              (IopRemoveRmrr uid rid)
-                              (IopQiInv uid (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                              (IopQiInv uid (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
-                              (IopQiWait uid tk)))
-                   (bops (append (vtd-qi-inv-bops qt (VTD-QI-CC-INV) (VTD-INV-GLOBAL) 0 0 nil nil)
-                                 (vtd-qi-inv-bops (fx+ qt 1) (VTD-QI-IOTLB-INV) (VTD-INV-GLOBAL) 0 0 drd dwd)
-                                 (vtd-qi-wait-bops (fx+ qt 2) tk (iommuunit-status-paddr u) 120))))
+                   (u2 (unit-submit (iommuunit-with-pending-rmrrs u (cons prem (iommuunit-pending-rmrrs u)))
+                                    (iommuunit-group-domains u) (iommuunit-rid-to-group u) (iommuunit-mappings u)
+                                    (iommuunit-pending-invs u) (iommuunit-next-dom-id u) 3))
+                   (ops (cons (IopSetContext uid rid 0)
+                              (cons (IopRemoveRmrr uid rid)
+                                    (vtd-inv-wait-ops uid caps (VTD-INV-GLOBAL) 0 tk nil))))
+                   (bops (vtd-inv-wait-bops qt caps (VTD-INV-GLOBAL) 0 tk (iommuunit-status-paddr u) 120 nil)))
               (res/Ok (make-iommuplan u2 ops bops)))))))))
-  ;; Prepend reversed PendingRmrrRem prefix rev onto tail in O(1) stack.
-  (def- rev-onto-prmrr ((rev (list PendingRmrrRem)) (tail (list PendingRmrrRem))) -> (list PendingRmrrRem)
-    (if (null rev) tail (rev-onto-prmrr (cdr rev) (cons (car rev) tail))))
   ;; Tail-recursive loop behind pop-pending-rmrr (O(1) stack).
   (def- pop-pending-rmrr-loop ((ps (list PendingRmrrRem)) (uid i64) (ticket i64) (seg i64) (rid i64)
                                (rev (list PendingRmrrRem))) -> (pair (res/Option PendingRmrrRem) (list PendingRmrrRem))
@@ -979,7 +977,7 @@
       (let ((p (car ps)))
         (if (and (fx= (pendingrmrrrem-unit-id p) uid) (fx= (pendingrmrrrem-ticket p) ticket)
                  (fx= (pendingrmrrrem-seg p) seg) (fx= (pendingrmrrrem-rid p) rid))
-          (cons (res/Some p) (rev-onto-prmrr rev (cdr ps)))
+          (cons (res/Some p) (rev-onto rev (cdr ps)))
           (pop-pending-rmrr-loop (cdr ps) uid ticket seg rid (cons p rev))))))
   ;; Find and remove a PendingRmrrRem matching (unit-id, ticket, seg, rid) from ps.
   (def- pop-pending-rmrr ((ps (list PendingRmrrRem)) (uid i64) (ticket i64) (seg i64) (rid i64))
@@ -1006,14 +1004,12 @@
              ((or (fx< observed-wait-status inv-ticket) (fx> observed-wait-status (iommuunit-inv-seq u)))
               (res/Err "ERR_DEV_TIMEOUT"))
              (t
-              (let* ((rem-inf (fx- (iommuunit-q-inflight u) (pendingrmrrrem-q-slots p)))
-                     (u1 (iommuunit-with-q-inflight
-                           (iommuunit-with-pending-rmrrs u (cdr pr))
-                           (if (fx> rem-inf 0) rem-inf 0)))
-                     (u2 (iommuunit-with-rmrrs u1
-                           (strip-rmrr-exact (iommuunit-rmrrs u1) seg rid
-                                             (pendingrmrrrem-base p) (pendingrmrrrem-limit p)))))
-                (res/Ok u2)))))))))
+              (res/Ok (unit-release
+                        (iommuunit-with-rmrrs
+                          (iommuunit-with-pending-rmrrs u (cdr pr))
+                          (strip-rmrr-exact (iommuunit-rmrrs u) seg rid
+                                            (pendingrmrrrem-base p) (pendingrmrrrem-limit p)))
+                        (iommuunit-pending-invs u) (pendingrmrrrem-q-slots p))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Arm SMMUv3 Cold & Inherited Bring-Up (Sections 7.1, 7.3)
@@ -1032,36 +1028,21 @@
                   (if (fx<= ss (SMMU-DEFAULT-SPLIT)) 8 (fxshl 8 (fx- ss (SMMU-DEFAULT-SPLIT))))
                   (fxshl 64 ss))))
       (if (fx> raw 4096) raw 4096)))
-  ;; Emit SMMUv3 64-bit register write.
-  (def- smmu-wr64-op ((off i64) (val i64)) -> ht/BusOp
-    (let ((p (split64 val)))
-      (ht/MmioWr 0 off 8 (car p) (cdr p))))
-  ;; Emit SMMUv3 CR0 write + CR0ACK readback + WaitEvent POLL.
-  (def- smmu-cr0-ops ((val i64) (rd-id i64)) -> (list ht/BusOp)
-    (list (ht/MmioWr 0 (SMMU-REG-CR0) 4 val 0)
-          (ht/MmioRd 0 (SMMU-REG-CR0ACK) 4 rd-id)
-          (ht/WaitEvent (ht/WAIT-POLL) 100000)))
-  ;; Emit one 16-byte SMMUv3 CMDQ entry write to win=1 at ring slot idx (modulo 256).
+  ;; Prepend one 16-byte SMMUv3 CMDQ entry write to win=1 at ring slot idx (modulo 256) onto tail.
   ;; Encodes RANGE=31 in dword 1 bits [4:0] for CMD_CFGI_ALL so ALL stream-table entries are invalidated!
-  (def- smmu-cmd-bops ((idx i64) (opcode i64) (sid i64) (vmid i64) (ipa i64)) -> (list ht/BusOp)
-    (let* ((off (fx* (fxand idx 255) 16))
-           (w0-lo (fxand opcode 255))
-           (w0-hi (if (fx= opcode (SMMU-CMD-CFGI-STE)) (fxand sid 4294967295) (fxand vmid 65535)))
-           (w1-lo (if (fx= opcode (SMMU-CMD-CFGI-ALL)) 31 (car (split64 ipa))))
-           (w1-hi (if (fx= opcode (SMMU-CMD-CFGI-ALL)) 0 (cdr (split64 ipa)))))
-      (list (ht/MmioWr 1 off 8 w0-lo w0-hi)
-            (ht/MmioWr 1 (fx+ off 8) 8 w1-lo w1-hi))))
-  ;; Emit SMMUv3 CMD_SYNC with architectural CS=SIG_NONE (0) and MSIAddress=0 (never DMA-writing unowned
-  ;; memory!), Fence, CMDQ_PROD write, CMDQ_CONS readback & poll.
-  (def- smmu-sync-bops ((idx i64) (rd-id i64)) -> (list ht/BusOp)
-    (let* ((off (fx* (fxand idx 255) 16))
-           (next-prod (fxand (fx+ idx 1) 511)))
-      (list (ht/MmioWr 1 off 8 (SMMU-CMD-SYNC) 0)
-            (ht/MmioWr 1 (fx+ off 8) 8 0 0)
-            (ht/Fence (ht/FENCE-WRITE))
-            (ht/MmioWr 0 (SMMU-REG-CMDQ-PROD) 4 next-prod 0)
-            (ht/MmioRd 0 (SMMU-REG-CMDQ-CONS) 4 rd-id)
-            (ht/WaitEvent (ht/WAIT-POLL) 100000))))
+  (def- smmu-cmd-bops ((idx i64) (opcode i64) (sid i64) (vmid i64) (ipa i64) (tail (list ht/BusOp)))
+      -> (list ht/BusOp)
+    (ring-entry-bops idx (fxand opcode 255)
+                     (if (fx= opcode (SMMU-CMD-CFGI-STE)) (fxand sid 4294967295) (fxand vmid 65535))
+                     (if (fx= opcode (SMMU-CMD-CFGI-ALL)) 31 ipa) tail))
+  ;; Prepend SMMUv3 CMD_SYNC with architectural CS=SIG_NONE (0) and MSIAddress=0 (never DMA-writing unowned
+  ;; memory!), Fence, CMDQ_PROD write, CMDQ_CONS readback & poll onto tail.
+  (def- smmu-sync-bops ((idx i64) (rd-id i64) (tail (list ht/BusOp))) -> (list ht/BusOp)
+    (smmu-cmd-bops idx (SMMU-CMD-SYNC) 0 0 0
+      (cons (ht/Fence (ht/FENCE-WRITE))
+            (cons (ht/MmioWr 0 (SMMU-REG-CMDQ-PROD) 4 (fxand (fx+ idx 1) 511) 0)
+                  (cons (ht/MmioRd 0 (SMMU-REG-CMDQ-CONS) 4 rd-id)
+                        (cons (ht/WaitEvent (ht/WAIT-POLL) 100000) tail))))))
   ;; Arm SMMUv3 exact bring-up sequence (Sections 7.1 & 7.3) with real hardware stream-table/queue byte
   ;; footprints, kernel-owned table-pool validation, CR1/CR2-bound plan digest, architectural CFGI_ALL
   ;; (RANGE=31) and CS=SIG_NONE CMD_SYNC; consumes affine ctx and returns updated IommuExecCtx.
@@ -1106,42 +1087,37 @@
                                    (list (IopSmmuSync unit-id 1)
                                          (IopSmmuEnable unit-id))))
                       (qen (fxor (SMMU-CR0-CMDQEN) (SMMU-CR0-EVENTQEN)))
-                      (cmd-bops (append
-                                  (smmu-cmd-bops 0 (SMMU-CMD-CFGI-ALL) 0 0 0)
-                                  (smmu-cmd-bops 1 (SMMU-CMD-TLBI-NSNH-ALL) 0 0 0)
-                                  (if el2 (smmu-cmd-bops 2 (SMMU-CMD-TLBI-EL2-ALL) 0 0 0) nil)
-                                  (smmu-sync-bops (if el2 3 2) 204)))
-                      (dis-bops (if inherited-enabled
-                                  (cons (ht/MmioRd 0 (SMMU-REG-CR0) 4 198) (smmu-cr0-ops 0 201))
-                                  (smmu-cr0-ops 0 201)))
-                      (bops (append
-                              (list (ht/MmioRd 0 (SMMU-REG-GBPA) 4 199)
-                                    (ht/WaitEvent (ht/WAIT-POLL) 100000)
-                                    (ht/MmioWr 0 (SMMU-REG-GBPA) 4 (fxor (SMMU-GBPA-ABORT) (SMMU-GBPA-UPDATE)) 0)
-                                    (ht/MmioRd 0 (SMMU-REG-GBPA) 4 200)
-                                    (ht/WaitEvent (ht/WAIT-POLL) 100000))
-                              dis-bops
-                              (list (ht/MmioWr 0 (SMMU-REG-CR1) 4 cr1 0)
-                                    (ht/MmioWr 0 (SMMU-REG-CR2) 4 cr2 0)
-                                    (smmu-wr64-op (SMMU-REG-CMDQ-BASE) cmdq-reg)
-                                    (ht/MmioWr 0 (SMMU-REG-CMDQ-PROD) 4 0 0)
-                                    (ht/MmioWr 0 (SMMU-REG-CMDQ-CONS) 4 0 0)
-                                    (smmu-wr64-op (SMMU-REG-EVENTQ-BASE) eventq-reg)
-                                    (ht/MmioWr 0 ev-prod 4 0 0)
-                                    (ht/MmioWr 0 ev-cons 4 0 0))
-                              (smmu-cr0-ops qen 202)
-                              (list (smmu-wr64-op (SMMU-REG-STRTAB-BASE) strtab-base)
-                                    (ht/MmioWr 0 (SMMU-REG-STRTAB-BASE-CFG) 4 strtab-cfg 0))
-                              cmd-bops
-                              (smmu-cr0-ops (fxor qen (SMMU-CR0-SMMUEN)) 203)))
+                      ;; Threaded last op first: each step prepends its BusOps onto the ones after it.
+                      (sync-bops (->> (reg-poll-ops (SMMU-REG-CR0) (fxor qen (SMMU-CR0-SMMUEN)) (SMMU-REG-CR0ACK) 203 nil)
+                                      (smmu-sync-bops (if el2 3 2) 204)))
+                      (cr-bops (->> (if el2 (smmu-cmd-bops 2 (SMMU-CMD-TLBI-EL2-ALL) 0 0 0 sync-bops) sync-bops)
+                                    (smmu-cmd-bops 1 (SMMU-CMD-TLBI-NSNH-ALL) 0 0 0)
+                                    (smmu-cmd-bops 0 (SMMU-CMD-CFGI-ALL) 0 0 0)
+                                    (cons (ht/MmioWr 0 (SMMU-REG-STRTAB-BASE-CFG) 4 strtab-cfg 0))
+                                    (cons (wr64-op 0 (SMMU-REG-STRTAB-BASE) strtab-base))
+                                    (reg-poll-ops (SMMU-REG-CR0) qen (SMMU-REG-CR0ACK) 202)
+                                    (cons (ht/MmioWr 0 ev-cons 4 0 0))
+                                    (cons (ht/MmioWr 0 ev-prod 4 0 0))
+                                    (cons (wr64-op 0 (SMMU-REG-EVENTQ-BASE) eventq-reg))
+                                    (cons (ht/MmioWr 0 (SMMU-REG-CMDQ-CONS) 4 0 0))
+                                    (cons (ht/MmioWr 0 (SMMU-REG-CMDQ-PROD) 4 0 0))
+                                    (cons (wr64-op 0 (SMMU-REG-CMDQ-BASE) cmdq-reg))
+                                    (cons (ht/MmioWr 0 (SMMU-REG-CR2) 4 cr2 0))
+                                    (cons (ht/MmioWr 0 (SMMU-REG-CR1) 4 cr1 0))
+                                    (reg-poll-ops (SMMU-REG-CR0) 0 (SMMU-REG-CR0ACK) 201)))
+                      (bops (->> (if inherited-enabled (cons (ht/MmioRd 0 (SMMU-REG-CR0) 4 198) cr-bops) cr-bops)
+                                 (cons (ht/WaitEvent (ht/WAIT-POLL) 100000))
+                                 (cons (ht/MmioRd 0 (SMMU-REG-GBPA) 4 200))
+                                 (cons (ht/MmioWr 0 (SMMU-REG-GBPA) 4 (fxor (SMMU-GBPA-ABORT) (SMMU-GBPA-UPDATE)) 0))
+                                 (cons (ht/WaitEvent (ht/WAIT-POLL) 100000))
+                                 (cons (ht/MmioRd 0 (SMMU-REG-GBPA) 4 199))))
                       (nbops (length bops))
                       (extra (hash-bus-ops bops
                                (hash-mix (hash-mix (hash-mix (hash-mix (hash-mix (hash-mix 13 seg) attempt-id) cr1) cr2)
                                                    strtab-cfg) nbops)))
                       (pdig (iommu-plan-digest-full unit-id (IOMMU-SMMUV3) strtab-base cmdq-base eventq-base
                                                     status-paddr q-cnt 1 extra))
-                      (trngs (list (make-iommurange strtab-base st-bytes) (make-iommurange cmdq-base cq-bytes)
-                                   (make-iommurange eventq-base eq-bytes) (make-iommurange status-paddr 4096)))
+                      (trngs (table-ranges strtab-base st-bytes cmdq-base cq-bytes eventq-base eq-bytes status-paddr))
                       (u (make-iommuunit unit-id seg (IOMMU-SMMUV3) caps max-addr status-paddr attempt-id pdig nbops trngs
                                          inherited-enabled bounce nil nil nil nil nil nil
                                          two-lvl nil nil (map) (map) (map) nil nil 1 1 q-cnt 0)))
@@ -1161,92 +1137,66 @@
     (cond
       ((null rids) t)
       ((not (rid-in-range-p u (car rids))) nil)
-      ((has seen (car rids)) nil)
+      ((map-has seen (car rids)) nil)
       ((not (iommu-can-attach-requester-p u (iommuunit-seg u) (car rids))) nil)
-      ((has (iommuunit-rid-to-group u) (car rids)) nil)
-      (t (rids-attachable-p u (cdr rids) (put seen (car rids) t)))))
+      ((map-has (iommuunit-rid-to-group u) (car rids)) nil)
+      (t (rids-attachable-p u (cdr rids) (map-put seen (car rids) t)))))
   ;; Bind all rids to group-id in rid-to-group map.
   (def- bind-rids ((m (map i64 i64)) (rids (list i64)) (group-id i64)) -> (map i64 i64)
-    (if (null rids) m (bind-rids (put m (car rids) group-id) (cdr rids) group-id)))
-  ;; Tail-recursive loop behind attach-rid-ops (O(1) stack).
-  (def- attach-rid-ops-loop ((uid i64) (is-vtd bool) (rids (list i64)) (dom-id i64) (acc (list IommuOp))) -> (list IommuOp)
-    (if (null rids) (reverse acc)
-      (attach-rid-ops-loop uid is-vtd (cdr rids) dom-id
-        (cons (if is-vtd (IopSetContext uid (car rids) dom-id) (IopSmmuSetSte uid (car rids) dom-id)) acc))))
-  ;; Emit context/STE programming ops for all rids of group-id.
-  (def- attach-rid-ops ((u IommuUnit) (rids (list i64)) (dom-id i64)) -> (list IommuOp)
-    (attach-rid-ops-loop (iommuunit-unit-id u) (fx= (iommuunit-kind u) (IOMMU-VTD)) rids dom-id nil))
-  ;; Tail-recursive loop behind smmu-cfgi-ops (O(1) stack).
-  (def- smmu-cfgi-ops-loop ((uid i64) (rids (list i64)) (acc (list IommuOp))) -> (list IommuOp)
-    (if (null rids) (reverse acc)
-      (smmu-cfgi-ops-loop uid (cdr rids) (cons (IopSmmuCmd uid (SMMU-CMD-CFGI-STE) (car rids) 0 0) acc))))
-  ;; Emit CFGI_STE logical ops for SMMUv3 on all rids.
-  (def- smmu-cfgi-ops ((uid i64) (rids (list i64))) -> (list IommuOp)
-    (smmu-cfgi-ops-loop uid rids nil))
-  ;; Tail-recursive loop behind smmu-cfgi-bops (O(1) stack).
-  (def- smmu-cfgi-bops-loop ((rids (list i64)) (qt i64) (acc (list ht/BusOp))) -> (list ht/BusOp)
-    (if (null rids) (reverse acc)
-      (smmu-cfgi-bops-loop (cdr rids) (fx+ qt 1) (rev-onto (smmu-cmd-bops qt (SMMU-CMD-CFGI-STE) (car rids) 0 0) acc))))
-  ;; Emit CFGI_STE BusOps for SMMUv3 on all rids starting at ring slot qt.
-  (def- smmu-cfgi-bops ((rids (list i64)) (qt i64)) -> (list ht/BusOp)
-    (smmu-cfgi-bops-loop rids qt nil))
+    (if (null rids) m (bind-rids (map-put m (car rids) group-id) (cdr rids) group-id)))
+  ;; Prepend context/STE programming ops for the reversed RID list rev-rids onto tail in RID order.
+  (def- attach-rid-ops ((uid i64) (is-vtd bool) (rev-rids (list i64)) (dom-id i64) (tail (list IommuOp))) -> (list IommuOp)
+    (if (null rev-rids) tail
+      (attach-rid-ops uid is-vtd (cdr rev-rids) dom-id
+        (cons (if is-vtd (IopSetContext uid (car rev-rids) dom-id) (IopSmmuSetSte uid (car rev-rids) dom-id)) tail))))
+  ;; Prepend SMMUv3 CFGI_STE logical ops for the reversed RID list rev-rids onto tail in RID order.
+  (def- smmu-cfgi-ops ((uid i64) (rev-rids (list i64)) (tail (list IommuOp))) -> (list IommuOp)
+    (if (null rev-rids) tail
+      (smmu-cfgi-ops uid (cdr rev-rids) (cons (IopSmmuCmd uid (SMMU-CMD-CFGI-STE) (car rev-rids) 0 0) tail))))
+  ;; Prepend SMMUv3 CFGI_STE BusOps for rev-rids onto tail in RID order; the last RID uses ring slot last-qt.
+  (def- smmu-cfgi-bops ((rev-rids (list i64)) (last-qt i64) (tail (list ht/BusOp))) -> (list ht/BusOp)
+    (if (null rev-rids) tail
+      (smmu-cfgi-bops (cdr rev-rids) (fx- last-qt 1)
+                      (smmu-cmd-bops last-qt (SMMU-CMD-CFGI-STE) (car rev-rids) 0 0 tail))))
   ;; Attach isolation group group-id using verified PciIsoGroups coverage (group-seg, group-iommu, group-rids):
   ;; refuses unless group-seg == unit.seg, group-id is covered by THIS IOMMU unit, every RID (including aliases)
   ;; is in range, distinct, free of RMRRs, and BOTH attach AND abort-group fit within ring capacity (<= 255)!
   (def iommu-attach-group ((u IommuUnit) (group-id i64) (group-seg i64) (group-iommu (map i64 i64))
                            (group-rids (map i64 (list i64)))) -> (res/Result IommuPlan str)
-    (let ((rids (get-or group-rids group-id nil)))
+    (let ((rids (map-get group-rids group-id)))
       (cond
         ((or (not (iommuunit-enabled u)) (iommuunit-admit-disabled u)) (res/Err "ERR_STATE"))
         ((or (fx<= group-id 0) (null rids)) (res/Err "ERR_ARG"))
         ((not (fx= group-seg (iommuunit-seg u))) (res/Err "ERR_RIGHTS"))
-        ((or (not (has group-iommu group-id)) (not (fx= (get group-iommu group-id) (iommuunit-unit-id u))))
+        ((or (not (map-has group-iommu group-id)) (not (fx= (map-get group-iommu group-id) (iommuunit-unit-id u))))
          (res/Err "ERR_RIGHTS"))
-        ((has (iommuunit-group-domains u) group-id) (res/Err "ERR_STATE"))
+        ((map-has (iommuunit-group-domains u) group-id) (res/Err "ERR_STATE"))
         ((fx>= (iommuunit-next-dom-id u) (iommucaps-max-doms (iommuunit-caps u))) (res/Err "ERR_NOSPC"))
         ((let (((seen0 (!map i64 bool)) (make-map))) (not (rids-attachable-p u rids seen0))) (res/Err "ERR_RIGHTS"))
         (t
          (let* ((is-vtd (fx= (iommuunit-kind u) (IOMMU-VTD)))
-                (q-adv (if is-vtd 3 (fx+ (length rids) 1)))
+                (n (length rids))
+                (q-adv (if is-vtd 3 (fx+ n 1)))
                 ;; Reserve attach slots in q-inflight and verify abort-adv fits on an empty 256-entry ring!
-                (abort-adv (if is-vtd 3 (fx+ (length rids) 2))))
+                (abort-adv (if is-vtd 3 (fx+ n 2))))
            (if (or (fx> abort-adv 255) (fx> (fx+ (iommuunit-q-inflight u) q-adv) 255))
              (res/Err "ERR_LIMIT")
              (let* ((dom-id (iommuunit-next-dom-id u))
                     (tk (fx+ (iommuunit-inv-seq u) 1))
                     (qt (iommuunit-q-tail u))
                     (uid (iommuunit-unit-id u))
-                    (caps (iommuunit-caps u))
-                    (sp (iommuunit-status-paddr u))
                     (pinv (make-pendinginv uid tk 0 group-id 0 0 nil q-adv))
-                    (u2 (iommuunit-with-q-inflight
-                          (iommuunit-with-q-tail
-                            (iommuunit-with-pending-invs
-                              (iommuunit-with-inv-seq
-                                (iommuunit-with-next-dom-id
-                                  (iommuunit-with-rid-to-group
-                                    (iommuunit-with-group-domains u (put (iommuunit-group-domains u) group-id dom-id))
-                                    (bind-rids (iommuunit-rid-to-group u) rids group-id))
-                                  (fx+ dom-id 1))
-                                tk)
-                              (cons pinv (iommuunit-pending-invs u)))
-                            (fx+ qt q-adv))
-                          (fx+ (iommuunit-q-inflight u) q-adv)))
-                    (setup (attach-rid-ops u rids dom-id))
+                    (u2 (unit-submit u (map-put (iommuunit-group-domains u) group-id dom-id)
+                                     (bind-rids (iommuunit-rid-to-group u) rids group-id) (iommuunit-mappings u)
+                                     (cons pinv (iommuunit-pending-invs u)) (fx+ dom-id 1) q-adv))
+                    (rev-rids (reverse rids))
                     (inv (if is-vtd
-                           (list (IopQiInv uid (VTD-QI-CC-INV) (VTD-INV-DOMAIN) dom-id 0 nil nil)
-                                 (IopQiInv uid (VTD-QI-IOTLB-INV) (VTD-INV-DOMAIN) dom-id 0
-                                           (iommucaps-drd caps) (iommucaps-dwd caps))
-                                 (IopQiWait uid tk))
-                           (append (smmu-cfgi-ops uid rids) (list (IopSmmuSync uid tk)))))
+                           (vtd-inv-wait-ops uid (iommuunit-caps u) (VTD-INV-DOMAIN) dom-id tk nil)
+                           (smmu-cfgi-ops uid rev-rids (list (IopSmmuSync uid tk)))))
                     (bops (if is-vtd
-                            (append (vtd-qi-inv-bops qt (VTD-QI-CC-INV) (VTD-INV-DOMAIN) dom-id 0 nil nil)
-                                    (vtd-qi-inv-bops (fx+ qt 1) (VTD-QI-IOTLB-INV) (VTD-INV-DOMAIN) dom-id 0
-                                                     (iommucaps-drd caps) (iommucaps-dwd caps))
-                                    (vtd-qi-wait-bops (fx+ qt 2) tk sp 130))
-                            (append (smmu-cfgi-bops rids qt)
-                                    (smmu-sync-bops (fx+ qt (length rids)) 230)))))
-               (res/Ok (make-iommuplan u2 (append setup inv) bops)))))))))
+                            (vtd-inv-wait-bops qt (iommuunit-caps u) (VTD-INV-DOMAIN) dom-id tk (iommuunit-status-paddr u) 130 nil)
+                            (smmu-cfgi-bops rev-rids (fx+ qt (fx- n 1)) (smmu-sync-bops (fx+ qt n) 230 nil)))))
+               (res/Ok (make-iommuplan u2 (attach-rid-ops uid is-vtd rev-rids dom-id inv) bops)))))))))
   ;; Acknowledge completion of an attach-group invalidation barrier: verifies monotonic FIFO wait-status
   ;; in [inv-seq, u.inv-seq] (VT-d) or drained CMDQ_CONS == CMDQ_PROD == (q-tail & 511) (SMMUv3),
   ;; pops the attach PendingInv, and releases its reserved ring slots from q-inflight.
@@ -1254,7 +1204,7 @@
                          (observed-wait-status i64) (q-head i64) (q-tail i64)) -> (res/Result IommuUnit str)
     (let ((is-vtd (fx= (iommuunit-kind u) (IOMMU-VTD))))
       (cond
-        ((not (has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
+        ((not (map-has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
         ((has-earlier-pending-p (iommuunit-pending-invs u) group-id inv-seq) (res/Err "ERR_STATE"))
         ((and is-vtd (fx> observed-wait-status (iommuunit-inv-seq u))) (res/Err "ERR_STATE"))
         ((and is-vtd (fx< observed-wait-status inv-seq)) (res/Err "ERR_AGAIN"))
@@ -1269,16 +1219,20 @@
               (if (or (not (fx= (pendinginv-hal-ticket p) 0)) (pendinginv-is-abort p)
                       (not (fx= (pendinginv-len p) 0)))
                 (res/Err "ERR_ARG")
-                (let ((rem (fx- (iommuunit-q-inflight u) (pendinginv-q-slots p))))
-                  (res/Ok (iommuunit-with-q-inflight
-                            (iommuunit-with-pending-invs u (cdr pr))
-                            (if (fx> rem 0) rem 0))))))))))))
+                (res/Ok (unit-release u (cdr pr) (pendinginv-q-slots p)))))))))))
   ;; True iff [iova, iova + len) overlaps any existing mapping in es.
   (def- map-overlap-p ((es (list IommuMapEntry)) (iova i64) (len i64)) -> bool
     (cond
       ((null es) nil)
       ((overlap-p (iommumapentry-iova (car es)) (iommumapentry-len (car es)) iova len) t)
       (t (map-overlap-p (cdr es) iova len))))
+  ;; True iff [lo, hi) overlaps an installed mapping in es. iommu-map admits only positive ranges below 2^52,
+  ;; so the end-point sums cannot wrap.
+  (def- map-hit-p ((es (list IommuMapEntry)) (lo i64) (hi i64)) -> bool
+    (if (null es)
+      nil
+      (let* ((e (car es)) (b (iommumapentry-iova e)))
+        (if (and (fx< b hi) (fx< lo (fx+ b (iommumapentry-len e)))) t (map-hit-p (cdr es) lo hi)))))
   ;; True iff [iova, iova + len) overlaps any pending unmap invalidation for group-id (IOVA stays reserved
   ;; until hardware invalidation completion!).
   (def- pending-inv-overlap-p ((ps (list PendingInv)) (group-id i64) (iova i64) (len i64)) -> bool
@@ -1303,10 +1257,10 @@
            (frame-owner (iommupinnedframe-frame-owner pf))
            (frame-holder (iommupinnedframe-frame-holder pf))
            (max-a (iommuunit-effective-max-addr u))
-           (cur (get-or (iommuunit-mappings u) group-id nil)))
+           (cur (map-get (iommuunit-mappings u) group-id)))
       (cond
         ((or (not (iommuunit-enabled u)) (iommuunit-admit-disabled u)) (res/Err "ERR_STATE"))
-        ((not (has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
+        ((not (map-has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
         ((or (fx<= (hc/devcaprecord-slot-id slot) 0) (not (fx= (hc/haldev-group dev) group-id)))
          (res/Err "ERR_RIGHTS"))
         ((or (not (fx= (iommupinnedframe-slot-id pf) slot-id))
@@ -1328,7 +1282,7 @@
         ((and (fx= (iommuunit-kind u) (IOMMU-VTD))
               (overlap-p iova len (IOMMU-X86-MSI-LO) (fx- (IOMMU-X86-MSI-HI) (IOMMU-X86-MSI-LO))))
          (res/Err "ERR_RIGHTS"))
-        ((or (map-overlap-p cur iova len) (pending-inv-overlap-p (iommuunit-pending-invs u) group-id iova len))
+        ((or (map-hit-p cur iova (fx+ iova len)) (pending-inv-overlap-p (iommuunit-pending-invs u) group-id iova len))
          (res/Err "ERR_ARG"))
         (t
          (let* ((q (hc/make-installreq 2 slot-id slot-epoch caller-dom caller-gen caller-dom caller-gen
@@ -1337,28 +1291,37 @@
                 (hres (hc/hal-install reg q)))
            (if (not (hc/halres-ok hres))
              (res/Err (hc/halres-code hres))
-             (let* ((dom-id (get (iommuunit-group-domains u) group-id))
+             (let* ((dom-id (map-get (iommuunit-group-domains u) group-id))
                     (entry (make-iommumapentry group-id iova phys len perm (fx= frame-kind 2)))
-                    (u2 (iommuunit-with-mappings u (put (iommuunit-mappings u) group-id (cons entry cur))))
+                    (u2 (iommuunit-with-mappings u (map-put (iommuunit-mappings u) group-id (cons entry cur))))
                     (pl (make-iommuplan u2
                           (list (IopInstallPte (iommuunit-unit-id u) dom-id iova phys len perm))
                           (list (ht/Fence (ht/FENCE-WRITE))))))
                (res/Ok (cons pl hres)))))))))
-  ;; Prepend reversed prefix rev onto tail in O(1) stack.
-  (def- rev-onto-maps ((rev (list IommuMapEntry)) (tail (list IommuMapEntry))) -> (list IommuMapEntry)
-    (if (null rev) tail (rev-onto-maps (cdr rev) (cons (car rev) tail))))
-  ;; Tail-recursive loop behind drop-mapping (O(1) stack).
-  (def- drop-mapping-loop ((es (list IommuMapEntry)) (iova i64) (len i64)
-                           (rev (list IommuMapEntry))) -> (pair bool (list IommuMapEntry))
+  ;; Copy the first n (0 to 3) mappings of es onto tail; the bounded depth keeps the stack O(1).
+  (def- copy-maps ((es (list IommuMapEntry)) (n i64) (tail (list IommuMapEntry))) -> (list IommuMapEntry)
+    (if (fx<= n 0) tail (cons (car es) (copy-maps (cdr es) (fx- n 1) tail))))
+  ;; Copy the four-entry blocks starting at each cell of marks (last block first) onto tail.
+  (def- copy-map-blocks ((marks (list (list IommuMapEntry))) (tail (list IommuMapEntry))) -> (list IommuMapEntry)
+    (if (null marks)
+      tail
+      (let* ((a (car marks)) (b (cdr a)) (c (cdr b)) (d (cdr c)))
+        (copy-map-blocks (cdr marks) (cons (car a) (cons (car b) (cons (car c) (cons (car d) tail))))))))
+  ;; Scan es for exact mapping (iova, len), marking every fourth cell. blk is the open block and n its scanned
+  ;; length. A hit copies only the prefix, block by block, so an old mapping costs 1.25 cells per entry, not 2.
+  (def- drop-mapping-loop ((es (list IommuMapEntry)) (iova i64) (len i64) (blk (list IommuMapEntry)) (n i64)
+                           (marks (list (list IommuMapEntry)))) -> (pair bool (list IommuMapEntry))
     (if (null es)
-      (cons nil (reverse rev))
-      (let ((e (car es)))
-        (if (and (fx= (iommumapentry-iova e) iova) (fx= (iommumapentry-len e) len))
-          (cons t (rev-onto-maps rev (cdr es)))
-          (drop-mapping-loop (cdr es) iova len (cons e rev))))))
-  ;; Remove exact mapping (iova, len) from es, returning (removed-p . rest).
+      (cons nil nil)
+      (let ((e (car es)) (rest (cdr es)))
+        (cond
+          ((and (fx= (iommumapentry-iova e) iova) (fx= (iommumapentry-len e) len))
+           (cons t (copy-map-blocks marks (copy-maps blk n rest))))
+          ((fx= n 3) (drop-mapping-loop rest iova len rest 0 (cons blk marks)))
+          (t (drop-mapping-loop rest iova len blk (fx+ n 1) marks))))))
+  ;; Remove exact mapping (iova, len) from es, returning (removed-p . rest); rest is nil when nothing matched.
   (def- drop-mapping ((es (list IommuMapEntry)) (iova i64) (len i64)) -> (pair bool (list IommuMapEntry))
-    (drop-mapping-loop es iova len nil))
+    (drop-mapping-loop es iova len es 0 nil))
   ;; True iff any DevInstalled IOVA in ds overlaps [iova, iova + len) (specifically contained in it, overflow-safe).
   (def- iova-matches-any-p ((ds (list hc/DevInstalled)) (iova i64) (len i64)) -> bool
     (if (null ds)
@@ -1450,17 +1413,12 @@
                  (iova-overlaps-any-p (hc/halretire-iovas r) iova len))
           t
           (retire-upto-overlaps-p (cdr rs) group-id max-tk iova len)))))
-  ;; Tail-recursive loop behind drop-pending-htk (O(1) stack).
-  (def- drop-pending-htk-loop ((ps (list PendingInv)) (gid i64) (htk i64) (slots i64) (acc (list PendingInv)))
-      -> (pair i64 (list PendingInv))
-    (if (null ps) (cons slots (reverse acc))
+  ;; Drop all PendingInvs belonging to (gid, htk), preserving the order of the rest (O(1) stack).
+  (def- drop-pending-htk ((ps (list PendingInv)) (gid i64) (htk i64) (acc (list PendingInv))) -> (list PendingInv)
+    (if (null ps) (reverse acc)
       (let ((p (car ps)))
-        (if (and (fx= (pendinginv-group-id p) gid) (fx= (pendinginv-hal-ticket p) htk))
-          (drop-pending-htk-loop (cdr ps) gid htk (fx+ slots (pendinginv-q-slots p)) acc)
-          (drop-pending-htk-loop (cdr ps) gid htk slots (cons p acc))))))
-  ;; Drop all PendingInvs belonging to (group-id, htk) and return (dropped-slots . remaining-invs).
-  (def- drop-pending-htk ((ps (list PendingInv)) (group-id i64) (htk i64)) -> (pair i64 (list PendingInv))
-    (drop-pending-htk-loop ps group-id htk 0 nil))
+        (drop-pending-htk (cdr ps) gid htk
+          (if (and (fx= (pendinginv-group-id p) gid) (fx= (pendinginv-hal-ticket p) htk)) acc (cons p acc))))))
   ;; True iff hal-ticket is valid: NEVER permits hal-ticket == 0 when [iova, iova+len) overlaps any live
   ;; HalRetire on group-id; for htk > 0, rejects lost tickets, enforces monotonicity wrt existing PendingInvs,
   ;; verifies exact HalRetire range coverage, and requires all earlier HalRetires (< htk) already unmapped!
@@ -1472,24 +1430,16 @@
            (fx>= htk (max-pending-htk (iommuunit-pending-invs u) group-id 0))
            (retire-has-iova-p (hc/halreg-retiring reg) group-id htk iova len)
            (retires-upto-unmapped-p (hc/halreg-retiring reg) group-id (fx- htk 1) cur-maps))))
-  ;; Tail-recursive loop behind smmu-unmap-page-ops (O(1) stack).
-  (def- smmu-unmap-page-ops-loop ((uid i64) (dom-id i64) (iova i64) (pages i64) (i i64) (acc (list IommuOp))) -> (list IommuOp)
-    (if (fx>= i pages) (reverse acc)
-      (smmu-unmap-page-ops-loop uid dom-id iova pages (fx+ i 1)
-        (cons (IopSmmuCmd uid (SMMU-CMD-TLBI-S2-IPA) 0 dom-id (fx+ iova (fx* i 4096))) acc))))
-  ;; Emit per-page SMMUv3 CMD_TLBI_S2_IPA logical ops for pages [0 .. count-1].
-  (def- smmu-unmap-page-ops ((uid i64) (dom-id i64) (iova i64) (pages i64) (i i64)) -> (list IommuOp)
-    (smmu-unmap-page-ops-loop uid dom-id iova pages i nil))
-  ;; Prepend elements of xs onto acc in reverse order.
-  (def- rev-onto ((xs (list ht/BusOp)) (acc (list ht/BusOp))) -> (list ht/BusOp)
-    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
-  ;; Emit per-page SMMUv3 CMD_TLBI_S2_IPA BusOps for pages [0 .. count-1] in O(n).
-  (def- smmu-unmap-page-bops ((dom-id i64) (iova i64) (pages i64) (i i64) (qt i64) (acc (list ht/BusOp)))
-      -> (list ht/BusOp)
-    (if (fx>= i pages)
-      (reverse acc)
-      (smmu-unmap-page-bops dom-id iova pages (fx+ i 1) qt
-                            (rev-onto (smmu-cmd-bops (fx+ qt i) (SMMU-CMD-TLBI-S2-IPA) 0 dom-id (fx+ iova (fx* i 4096))) acc))))
+  ;; Prepend SMMUv3 CMD_TLBI_S2_IPA logical ops for pages [0 .. i] of iova onto tail in page order.
+  (def- smmu-unmap-page-ops ((uid i64) (dom-id i64) (iova i64) (i i64) (tail (list IommuOp))) -> (list IommuOp)
+    (if (fx< i 0) tail
+      (smmu-unmap-page-ops uid dom-id iova (fx- i 1)
+        (cons (IopSmmuCmd uid (SMMU-CMD-TLBI-S2-IPA) 0 dom-id (fx+ iova (fx* i 4096))) tail))))
+  ;; Prepend SMMUv3 CMD_TLBI_S2_IPA BusOps for pages [0 .. i] at ring slots [qt .. qt + i] onto tail.
+  (def- smmu-unmap-page-bops ((dom-id i64) (iova i64) (i i64) (qt i64) (tail (list ht/BusOp))) -> (list ht/BusOp)
+    (if (fx< i 0) tail
+      (smmu-unmap-page-bops dom-id iova (fx- i 1) qt
+        (smmu-cmd-bops (fx+ qt i) (SMMU-CMD-TLBI-S2-IPA) 0 dom-id (fx+ iova (fx* i 4096)) tail))))
   ;; Unmap one IOVA range: emits IopClearPte BEFORE invalidation + wait/sync, binds PendingInv directly
   ;; to the exact HalRetire ticket in reg (verifying range coverage), and reserves the IOVA until completion.
   (def iommu-unmap ((u IommuUnit) (reg hc/HalReg) (group-id i64) (iova i64) (len i64) (hal-ticket i64))
@@ -1497,17 +1447,17 @@
     (cond
       ((or (not (iommuunit-enabled u)) (iommuunit-admit-disabled u)) (res/Err "ERR_STATE"))
       ((iommuunit-bounce-mode u) (res/Err "ERR_STATE"))
-      ((not (has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
+      ((not (map-has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
       ((or (fx< iova 4096) (fx<= len 0) (not (fx= (fxand iova 4095) 0)) (not (fx= (fxand len 4095) 0)) (fx< hal-ticket 0))
        (res/Err "ERR_ARG"))
-      ((not (retire-ticket-ok-p u reg group-id iova len hal-ticket (get-or (iommuunit-mappings u) group-id nil)))
+      ((not (retire-ticket-ok-p u reg group-id iova len hal-ticket (map-get (iommuunit-mappings u) group-id)))
        (res/Err "ERR_RIGHTS"))
       (t
-       (let* ((cur (get-or (iommuunit-mappings u) group-id nil))
+       (let* ((cur (map-get (iommuunit-mappings u) group-id))
               (dr (drop-mapping cur iova len)))
          (if (not (car dr))
            (res/Err "ERR_ARG")
-           (let* ((dom-id (get (iommuunit-group-domains u) group-id))
+           (let* ((dom-id (map-get (iommuunit-group-domains u) group-id))
                   (tk (fx+ (iommuunit-inv-seq u) 1))
                   (qt (iommuunit-q-tail u))
                   (uid (iommuunit-unit-id u))
@@ -1520,15 +1470,9 @@
              (if (fx> (fx+ (iommuunit-q-inflight u) q-adv) 255)
                (res/Err "ERR_NOSPC")
                (let* ((pinv (make-pendinginv uid tk hal-ticket group-id iova len nil q-adv))
-                      (u2 (iommuunit-with-q-inflight
-                            (iommuunit-with-q-tail
-                              (iommuunit-with-pending-invs
-                                (iommuunit-with-inv-seq
-                                  (iommuunit-with-mappings u (put (iommuunit-mappings u) group-id (cdr dr)))
-                                  tk)
-                                (cons pinv (iommuunit-pending-invs u)))
-                              (fx+ qt q-adv))
-                            (fx+ (iommuunit-q-inflight u) q-adv)))
+                      (u2 (unit-submit u (iommuunit-group-domains u) (iommuunit-rid-to-group u)
+                                       (map-put (iommuunit-mappings u) group-id (cdr dr))
+                                       (cons pinv (iommuunit-pending-invs u)) (iommuunit-next-dom-id u) q-adv))
                       (clr-op (IopClearPte uid dom-id iova len))
                       (inv-ops (cond
                                  (is-vtd
@@ -1538,26 +1482,26 @@
                                  (use-vmall
                                   (list (IopSmmuCmd uid (SMMU-CMD-TLBI-S12-VMALL) 0 dom-id 0)
                                         (IopSmmuSync uid tk)))
-                                 (t (append (smmu-unmap-page-ops uid dom-id iova pages 0)
-                                            (list (IopSmmuSync uid tk))))))
+                                 (t (smmu-unmap-page-ops uid dom-id iova (fx- pages 1)
+                                                         (list (IopSmmuSync uid tk))))))
                       (bops (cons (ht/Fence (ht/FENCE-WRITE))
                                   (cond
                                     (is-vtd
-                                     (append (vtd-qi-inv-bops qt (VTD-QI-IOTLB-INV) (VTD-INV-DOMAIN) dom-id iova
-                                                              (iommucaps-drd caps) (iommucaps-dwd caps))
-                                             (vtd-qi-wait-bops (fx+ qt 1) tk sp 140)))
+                                     (vtd-qi-inv-bops qt (VTD-QI-IOTLB-INV) (VTD-INV-DOMAIN) dom-id iova
+                                                      (iommucaps-drd caps) (iommucaps-dwd caps)
+                                       (vtd-qi-wait-bops (fx+ qt 1) tk sp 140 nil)))
                                     (use-vmall
-                                     (append (smmu-cmd-bops qt (SMMU-CMD-TLBI-S12-VMALL) 0 dom-id 0)
-                                             (smmu-sync-bops (fx+ qt 1) 240)))
-                                    (t (append (smmu-unmap-page-bops dom-id iova pages 0 qt nil)
-                                               (smmu-sync-bops (fx+ qt pages) 240)))))))
+                                     (smmu-cmd-bops qt (SMMU-CMD-TLBI-S12-VMALL) 0 dom-id 0
+                                                    (smmu-sync-bops (fx+ qt 1) 240 nil)))
+                                    (t (smmu-unmap-page-bops dom-id iova (fx- pages 1) qt
+                                                             (smmu-sync-bops (fx+ qt pages) 240 nil)))))))
                  (res/Ok (make-iommuplan u2 (cons clr-op inv-ops) bops))))))))))
-  ;; Collect all RIDs bound to group-id from rid-to-group map.
-  (def- group-rids-of ((m (map i64 i64)) (ks (list i64)) (group-id i64) (acc (list i64))) -> (list i64)
+  ;; Collect all RIDs bound to group-id from rid-to-group map, in reverse order of ks.
+  (def- rev-group-rids ((m (map i64 i64)) (ks (list i64)) (group-id i64) (acc (list i64))) -> (list i64)
     (if (null ks)
-      (reverse acc)
-      (group-rids-of m (cdr ks) group-id
-                     (if (fx= (get m (car ks)) group-id) (cons (car ks) acc) acc))))
+      acc
+      (rev-group-rids m (cdr ks) group-id
+                      (if (fx= (map-get m (car ks)) group-id) (cons (car ks) acc) acc))))
   ;; True iff HalReg still has a live unbarriered HalRetire for (group-id, tk) with non-empty IOVAs.
   (def- ticket-live-p ((rs (list hc/HalRetire)) (group-id i64) (tk i64)) -> bool
     (cond
@@ -1574,7 +1518,7 @@
   (def iommu-abort-group ((u IommuUnit) (reg hc/HalReg) (group-id i64) (hal-ticket i64))
       -> (res/Result IommuPlan str)
     (cond
-      ((not (and (has (iommuunit-group-domains u) group-id) (fx>= hal-ticket 0)))
+      ((not (and (map-has (iommuunit-group-domains u) group-id) (fx>= hal-ticket 0)))
        (res/Err "ERR_ARG"))
       ((and (fx= hal-ticket 0) (has-live-retire-p (hc/halreg-retiring reg) group-id))
        (res/Err "ERR_RIGHTS"))
@@ -1585,61 +1529,44 @@
       ((and (fx> hal-ticket 0) (fx< hal-ticket (max-pending-htk (iommuunit-pending-invs u) group-id 0)))
        (res/Err "ERR_RIGHTS"))
       (t
-       (let* ((rids (group-rids-of (iommuunit-rid-to-group u) (map-keys (iommuunit-rid-to-group u)) group-id nil))
+       (let* ((rev-rids (rev-group-rids (iommuunit-rid-to-group u) (map-keys (iommuunit-rid-to-group u)) group-id nil))
+              (n (length rev-rids))
               (is-vtd (fx= (iommuunit-kind u) (IOMMU-VTD)))
-              (q-adv (if is-vtd 3 (fx+ (length rids) 2))))
+              (q-adv (if is-vtd 3 (fx+ n 2))))
          (if (or (fx> q-adv 255) (fx> (fx+ (iommuunit-q-inflight u) q-adv) 255))
            (res/Err "ERR_LIMIT")
-           (let* ((dom-id (get (iommuunit-group-domains u) group-id))
+           (let* ((dom-id (map-get (iommuunit-group-domains u) group-id))
                   (tk (fx+ (iommuunit-inv-seq u) 1))
                   (qt (iommuunit-q-tail u))
                   (uid (iommuunit-unit-id u))
-                  (caps (iommuunit-caps u))
-                  (sp (iommuunit-status-paddr u))
                   (pinv (make-pendinginv uid tk hal-ticket group-id 0 0 t q-adv))
-                  (u2 (iommuunit-with-q-inflight
-                        (iommuunit-with-q-tail
-                          (iommuunit-with-pending-invs
-                            (iommuunit-with-inv-seq
-                              (iommuunit-with-mappings u (put (iommuunit-mappings u) group-id nil))
-                              tk)
-                            (cons pinv (iommuunit-pending-invs u)))
-                          (fx+ qt q-adv))
-                        (fx+ (iommuunit-q-inflight u) q-adv)))
-                  (abort-ops (attach-rid-ops u rids 0))
+                  (u2 (unit-submit u (iommuunit-group-domains u) (iommuunit-rid-to-group u)
+                                   (map-put (iommuunit-mappings u) group-id nil)
+                                   (cons pinv (iommuunit-pending-invs u)) (iommuunit-next-dom-id u) q-adv))
                   (inv-ops (if is-vtd
-                             (list (IopQiInv uid (VTD-QI-CC-INV) (VTD-INV-DOMAIN) dom-id 0 nil nil)
-                                   (IopQiInv uid (VTD-QI-IOTLB-INV) (VTD-INV-DOMAIN) dom-id 0
-                                             (iommucaps-drd caps) (iommucaps-dwd caps))
-                                   (IopQiWait uid tk))
-                             (append (smmu-cfgi-ops uid rids)
-                                     (list (IopSmmuCmd uid (SMMU-CMD-TLBI-S12-VMALL) 0 dom-id 0)
-                                           (IopSmmuSync uid tk)))))
+                             (vtd-inv-wait-ops uid (iommuunit-caps u) (VTD-INV-DOMAIN) dom-id tk nil)
+                             (smmu-cfgi-ops uid rev-rids
+                                            (list (IopSmmuCmd uid (SMMU-CMD-TLBI-S12-VMALL) 0 dom-id 0)
+                                                  (IopSmmuSync uid tk)))))
                   (bops (if is-vtd
-                          (append (vtd-qi-inv-bops qt (VTD-QI-CC-INV) (VTD-INV-DOMAIN) dom-id 0 nil nil)
-                                  (vtd-qi-inv-bops (fx+ qt 1) (VTD-QI-IOTLB-INV) (VTD-INV-DOMAIN) dom-id 0
-                                                   (iommucaps-drd caps) (iommucaps-dwd caps))
-                                  (vtd-qi-wait-bops (fx+ qt 2) tk sp 150))
-                          (append (smmu-cfgi-bops rids qt)
-                                  (smmu-cmd-bops (fx+ qt (length rids)) (SMMU-CMD-TLBI-S12-VMALL) 0 dom-id 0)
-                                  (smmu-sync-bops (fx+ qt (fx+ (length rids) 1)) 250)))))
-             (res/Ok (make-iommuplan u2 (append abort-ops inv-ops) bops))))))))
+                          (vtd-inv-wait-bops qt (iommuunit-caps u) (VTD-INV-DOMAIN) dom-id tk (iommuunit-status-paddr u) 150 nil)
+                          (smmu-cfgi-bops rev-rids (fx+ qt (fx- n 1))
+                            (smmu-cmd-bops (fx+ qt n) (SMMU-CMD-TLBI-S12-VMALL) 0 dom-id 0
+                                           (smmu-sync-bops (fx+ qt (fx+ n 1)) 250 nil))))))
+             (res/Ok (make-iommuplan u2 (attach-rid-ops uid is-vtd rev-rids 0 inv-ops) bops))))))))
   ;; True iff any earlier PendingInv for group-id (ticket < inv-seq) is still uncompleted.
   (def- has-earlier-pending-p ((ps (list PendingInv)) (group-id i64) (inv-seq i64)) -> bool
     (cond
       ((null ps) nil)
       ((and (fx= (pendinginv-group-id (car ps)) group-id) (fx< (pendinginv-ticket (car ps)) inv-seq)) t)
       (t (has-earlier-pending-p (cdr ps) group-id inv-seq))))
-  ;; Prepend reversed PendingInv prefix rev onto tail in O(1) stack.
-  (def- rev-onto-pinv ((rev (list PendingInv)) (tail (list PendingInv))) -> (list PendingInv)
-    (if (null rev) tail (rev-onto-pinv (cdr rev) (cons (car rev) tail))))
   ;; Tail-recursive loop behind pop-pending-inv (O(1) stack).
   (def- pop-pending-inv-loop ((ps (list PendingInv)) (uid i64) (inv-seq i64) (gid i64)
                               (rev (list PendingInv))) -> (pair (res/Option PendingInv) (list PendingInv))
     (if (null ps) (cons (res/None) (reverse rev))
       (let ((p (car ps)))
         (if (and (fx= (pendinginv-unit-id p) uid) (fx= (pendinginv-ticket p) inv-seq) (fx= (pendinginv-group-id p) gid))
-          (cons (res/Some p) (rev-onto-pinv rev (cdr ps)))
+          (cons (res/Some p) (rev-onto rev (cdr ps)))
           (pop-pending-inv-loop (cdr ps) uid inv-seq gid (cons p rev))))))
   ;; Find and remove a PendingInv matching (unit-id, inv-seq, group-id) from ps.
   (def- pop-pending-inv ((ps (list PendingInv)) (uid i64) (inv-seq i64) (group-id i64))
@@ -1654,7 +1581,7 @@
                            (observed-wait-status i64) (table-cleared bool) (timed-out bool))
       -> (res/Result (pair IommuUnit hc/HalRes) str)
     (cond
-      ((not (has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
+      ((not (map-has (iommuunit-group-domains u) group-id)) (res/Err "ERR_ARG"))
       ((has-earlier-pending-p (iommuunit-pending-invs u) group-id inv-seq) (res/Err "ERR_STATE"))
       ((and (not timed-out) (not table-cleared)) (res/Err "ERR_STATE"))
       ((and (not timed-out) (fx> observed-wait-status (iommuunit-inv-seq u))) (res/Err "ERR_STATE"))
@@ -1666,56 +1593,42 @@
            ((res/Some p)
             (let* ((htk (pendinginv-hal-ticket p))
                    (rest-invs (cdr pr))
-                   (cur-maps (get-or (iommuunit-mappings u) group-id nil))
-                   (rem1 (fx- (iommuunit-q-inflight u) (pendinginv-q-slots p)))
-                   (u-pop (iommuunit-with-q-inflight
-                            (iommuunit-with-pending-invs u rest-invs)
-                            (if (fx> rem1 0) rem1 0)))
-                   (u-to-base (iommuunit-with-admit-disabled
-                                (iommuunit-with-pending-invs u rest-invs) t))
-                   (qual (and (not timed-out) (not (iommuunit-bounce-mode u))
-                              (not (iommuunit-admit-disabled u))))
                    (live-p (and (fx> htk 0) (ticket-live-p (hc/halreg-retiring reg) group-id htk))))
-              (cond
-                (timed-out
-                 (cond
-                   ((fx= htk 0)
-                    (res/Ok (cons u-to-base (hc/make-halres reg nil "ERR_DEV_TIMEOUT" nil))))
-                   ((not live-p)
-                    (let* ((dr (drop-pending-htk rest-invs group-id htk))
-                           (lt (iommuunit-lost-tickets u-to-base))
-                           (lt2 (if (member htk lt) lt (cons htk lt)))
-                           (u-to (iommuunit-with-lost-tickets
-                                   (iommuunit-with-pending-invs u-to-base (cdr dr)) lt2)))
-                      (res/Ok (cons u-to (hc/make-halres reg nil "ERR_DEV_TIMEOUT" nil)))))
-                   (t
-                    (let* ((hres (hc/hal-iommu-barrier-done reg group-id htk nil))
-                           (dr (drop-pending-htk rest-invs group-id htk))
-                           (lt (iommuunit-lost-tickets u-to-base))
-                           (lt2 (if (member htk lt) lt (cons htk lt)))
-                           (u-to (iommuunit-with-lost-tickets
-                                   (iommuunit-with-pending-invs u-to-base (cdr dr)) lt2)))
-                      (res/Ok (cons (if (hc/halres-ok hres) u-to u) hres))))))
-                ((fx= htk 0)
-                 (res/Ok (cons u-pop (hc/make-halres reg t "" nil))))
-                ((or (member htk (iommuunit-lost-tickets u)) (not live-p))
-                 (res/Ok (cons u-pop (hc/make-halres reg t "" nil))))
-                ;; Refuse if any strictly earlier HalRetire (< htk) still has live mappings!
-                ((not (retires-upto-unmapped-p (hc/halreg-retiring reg) group-id (fx- htk 1) cur-maps))
-                 (res/Err "ERR_STATE"))
-                ;; Defer hal-iommu-barrier-done if this ticket (or any earlier ticket <= htk) still has
-                ;; remaining mapped IOVAs OR any pending invalidation (including abort/ticket-0) covering it!
-                ((or (not (retires-upto-unmapped-p (hc/halreg-retiring reg) group-id htk cur-maps))
-                     (pending-covers-retires-upto-p rest-invs (hc/halreg-retiring reg) group-id htk))
-                 (res/Ok (cons u-pop (hc/make-halres reg t "" nil))))
-                (t
-                 (let ((hres (hc/hal-iommu-barrier-done reg group-id htk qual)))
-                   (res/Ok (cons (if (hc/halres-ok hres) u-pop u) hres))))))))))))
+              (if timed-out
+                (let ((u-to (iommuunit-with-admit-disabled u t)))
+                  (if (fx= htk 0)
+                    (res/Ok (cons (iommuunit-with-pending-invs u-to rest-invs)
+                                  (hc/make-halres reg nil "ERR_DEV_TIMEOUT" nil)))
+                    (let* ((lt (iommuunit-lost-tickets u))
+                           (u-lost (iommuunit-with-lost-tickets
+                                     (iommuunit-with-pending-invs u-to (drop-pending-htk rest-invs group-id htk nil))
+                                     (if (member htk lt) lt (cons htk lt)))))
+                      (if live-p
+                        (let ((hres (hc/hal-iommu-barrier-done reg group-id htk nil)))
+                          (res/Ok (cons (if (hc/halres-ok hres) u-lost u) hres)))
+                        (res/Ok (cons u-lost (hc/make-halres reg nil "ERR_DEV_TIMEOUT" nil)))))))
+                (let ((u-pop (unit-release u rest-invs (pendinginv-q-slots p)))
+                      (cur-maps (map-get (iommuunit-mappings u) group-id)))
+                  (cond
+                    ((or (not live-p) (member htk (iommuunit-lost-tickets u)))
+                     (res/Ok (cons u-pop (hc/make-halres reg t "" nil))))
+                    ;; Refuse if any strictly earlier HalRetire (< htk) still has live mappings!
+                    ((not (retires-upto-unmapped-p (hc/halreg-retiring reg) group-id (fx- htk 1) cur-maps))
+                     (res/Err "ERR_STATE"))
+                    ;; Defer hal-iommu-barrier-done if this ticket (or any earlier ticket <= htk) still has
+                    ;; remaining mapped IOVAs OR any pending invalidation (including abort/ticket-0) covering it!
+                    ((or (not (retires-upto-unmapped-p (hc/halreg-retiring reg) group-id htk cur-maps))
+                         (pending-covers-retires-upto-p rest-invs (hc/halreg-retiring reg) group-id htk))
+                     (res/Ok (cons u-pop (hc/make-halres reg t "" nil))))
+                    (t
+                     (let ((hres (hc/hal-iommu-barrier-done reg group-id htk
+                                   (and (not (iommuunit-bounce-mode u)) (not (iommuunit-admit-disabled u))))))
+                       (res/Ok (cons (if (hc/halres-ok hres) u-pop u) hres))))))))))))))
   ;; Quarantine the isolation group owning fault-rid on an IOMMU translation fault (Section 7.3).
   (def iommu-handle-fault ((u IommuUnit) (reg hc/HalReg) (fault-rid i64) (detector i64)) -> hc/HalRes
-    (if (not (has (iommuunit-rid-to-group u) fault-rid))
+    (if (not (map-has (iommuunit-rid-to-group u) fault-rid))
       (hc/make-halres reg nil "ERR_DEV_FAULT" nil)
-      (hc/hal-enter-quarantine reg (get (iommuunit-rid-to-group u) fault-rid) detector (hc/CAUSE-IOMMU-FAULT))))
+      (hc/hal-enter-quarantine reg (map-get (iommuunit-rid-to-group u) fault-rid) detector (hc/CAUSE-IOMMU-FAULT))))
   ;; Decode real Intel VT-d 128-bit Fault Recording Register (4 x 32-bit words w0..w3 per Intel VT-d
   ;; Section 10.4.14): FI in w0/w1, SID in w2[15:0], FR in w3[7:0], T in w3[30], F in w3[31].
   ;; Returns (vec fault-bit rw-bit reason sid page-addr).
@@ -1742,19 +1655,17 @@
         (let* ((fsts-rw1c (fxand fsts 127))
                (fatal (not (fx= (fxand fsts-rw1c 112) 0)))
                (ovf (not (fx= (fxand fsts-rw1c 1) 0)))
-               (df (iommu-vtd-decode-fault w0 w1 w2 w3))
-               (fbit (at df 0))
-               (sid (at df 3))
+               ;; Only F and SID drive recovery here; iommu-vtd-decode-fault reports the full record.
+               (faulted (fx= (fxand (fxshr w3 31) 1) 1))
                (u2 (if fatal (iommuunit-with-admit-disabled u t) u))
                (hres (cond
                        ((or fatal ovf) (quarantine-groups-loop reg (map-keys (iommuunit-group-domains u)) detector nil))
-                       ((fx= fbit 1) (iommu-handle-fault u2 reg sid detector))
+                       (faulted (iommu-handle-fault u2 reg (fxand w2 65535) detector))
                        (t (hc/make-halres reg t "" nil))))
-               (frcd-op (if (fx= fbit 1) (list (ht/MmioWr 0 (fx+ frcd-off 12) 4 2147483648 0)) nil))
-               (fsts-op (if (not (fx= fsts-rw1c 0)) (list (ht/MmioWr 0 (VTD-REG-FSTS) 4 fsts-rw1c 0)) nil))
-               (raw-ops (append frcd-op fsts-op))
-               (clr-ops (if (null raw-ops) nil (append raw-ops (list (ht/Fence (ht/FENCE-FULL)))))))
-          (make-iommufaultres u2 hres clr-ops)))))
+               (end-ops (if (or faulted (not (fx= fsts-rw1c 0))) (list (ht/Fence (ht/FENCE-FULL))) nil))
+               (fsts-ops (if (fx= fsts-rw1c 0) end-ops (cons (ht/MmioWr 0 (VTD-REG-FSTS) 4 fsts-rw1c 0) end-ops))))
+          (make-iommufaultres u2 hres
+            (if faulted (cons (ht/MmioWr 0 (fx+ frcd-off 12) 4 2147483648 0) fsts-ops) fsts-ops))))))
   ;; Decode real Arm SMMUv3 256-bit Event Queue record words (ARM IHI 0070 Section 7.3):
   ;; w0[7:0]=Code, w1[31:0]=StreamID, w3[7]=S2 (Stage-2 flag), w6[31:12]|w7[19:0]=Stage-2 IPA (-1 if not S2).
   (def iommu-smmu-decode-event ((w0 i64) (w1 i64) (w3 i64) (w6 i64) (w7 i64)) -> (vec i64)
@@ -1784,9 +1695,7 @@
         (empty
          (make-iommufaultres u (hc/make-halres reg t "" nil) nil))
         (t
-         (let* ((dec (iommu-smmu-decode-event w0 w1 w3 w6 w7))
-                (sid (at dec 1))
-                (hres (iommu-handle-fault u reg sid detector))
+         (let* ((hres (iommu-handle-fault u reg (fxand w1 4294967295) detector))
                 (nxt (fxor ov-bit (fxand (fx+ cur-cons 1) 255)))
                 (ops (list (ht/MmioWr 0 ev-cons 4 nxt 0) (ht/Fence (ht/FENCE-FULL)))))
            (make-iommufaultres u hres ops))))))
@@ -1801,12 +1710,9 @@
              (ack-ops (list (ht/MmioWr 0 (SMMU-REG-GERRORN) 4 (fxand gerror 4294967295) 0)
                             (ht/Fence (ht/FENCE-FULL)))))
         (make-iommufaultres u2 hres ack-ops))))
-  ;; Prepend reversed prefix xs onto acc in O(1) stack.
-  (def- rev-append-acts ((xs (list hc/HalAct)) (acc (list hc/HalAct))) -> (list hc/HalAct)
-    (if (null xs) acc (rev-append-acts (cdr xs) (cons (car xs) acc))))
   ;; Quarantine each group in gs on a fatal unit-wide IOMMU error.
   (def- quarantine-groups-loop ((reg hc/HalReg) (gs (list i64)) (detector i64) (acts (list hc/HalAct))) -> hc/HalRes
     (if (null gs)
       (hc/make-halres reg t "" (reverse acts))
       (let ((r (hc/hal-enter-quarantine reg (car gs) detector (hc/CAUSE-IOMMU-FAULT))))
-        (quarantine-groups-loop (hc/halres-reg r) (cdr gs) detector (rev-append-acts (hc/halres-acts r) acts))))))
+        (quarantine-groups-loop (hc/halres-reg r) (cdr gs) detector (rev-onto (hc/halres-acts r) acts))))))
