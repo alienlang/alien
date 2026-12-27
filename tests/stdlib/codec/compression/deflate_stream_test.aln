@@ -791,6 +791,95 @@
       (fx+ 2 (fx+ (check-small-step-ins (car pr-fx) (cdr pr-fx) 1 "fixed matches")
                   (check-small-step-ins z15 w15 1 "15-bit literals"))))))
 
+;; Builds n bytes in runs: skewed literals, whose rare values need codes past the 10-bit root table, then copies at
+;; every distance up to 32 KiB, so a stream mixes literals, short overlaps, and matches that reach older steps.
+(def- mixed-loop ((n i64) (s i64) (sb !strbuf)) -> str
+  (let ((k (strbuf-len sb)) (s1 (fxand (fx+ (fx* s 1103515245) 12345) 1073741823)))
+    (cond
+      ((fx>= k n) (strbuf-to-str sb))
+      ((or (fx< k 40) (fx< (fxand (fxshr s1 12) 7) 6))
+       (let ((r (fxand (fxshr s1 8) 65535)))
+         (mixed-loop n s1 (strbuf-push-byte! sb (fxshr (fx* (fxshr (fx* r r) 16) r) 24)))))
+      (t (mixed-loop n (fxand (fx+ (fx* s1 1103515245) 12345) 1073741823)
+                     (strbuf-push-backref! sb (fx+ 1 (fxmod (fxshr s1 4) (if (fx< k 32768) k 32768)))
+                                           (fx+ 3 (fxand (fxshr s1 20) (if (fx= (fxand s1 1024) 0) 15 255)))))))))
+
+;; Splits [2..n) after the 2-byte header into contiguous slices of k bytes.
+(def- split-k ((i i64) (n i64) (k i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx>= i n) (reverse acc)
+    (let ((e (if (fx> (fx+ i k) n) n (fx+ i k)))) (split-k e n k (cons (cons i e) acc)))))
+
+;; Decodes z over the given slices at one step geometry, checking the output and the exact total consumed.
+(def- check-geometry ((z str) (want str) (slices (list (pair i64 i64))) (si i64) (so i64)) -> i64
+  (let* ((label (cat "fast loop handoff step-in " (str si) " step-out " (str so) " slices " (str (length slices))))
+         (r (drain-bounded (ds/zlib-stream-init-slices z slices (len want) -1 -1 nil) si so (strbuf-new (len want)) 0 400000 label)))
+    (progn
+      (assert-true (equal (car r) want) (cat label " output"))
+      (assert-eq-i64 (cdr r) (fx- (len z) 2) (cat label " total consumed")))))
+
+;; Runs check-geometry for every step-in, step-out, and slice length listed.
+(def- check-geometries ((z str) (want str) (geos (list (vec i64)))) -> i64
+  (if (null geos) 0
+    (let* ((g (car geos)) (k (vec-ref g 2)))
+      (fx+ (check-geometry z want (cons (cons 0 2) (split-k 2 (len z) k nil)) (vec-ref g 0) (vec-ref g 1))
+           (check-geometries z want (cdr geos))))))
+
+;; Copies z into slices of k bytes with two junk bytes before each, so no slice continues the one before it.
+(def- spread-k ((z str) (i i64) (k i64) (sb !strbuf) (acc (list (pair i64 i64)))) -> (pair str (list (pair i64 i64)))
+  (if (fx>= i (len z)) (cons (strbuf-to-str sb) (reverse acc))
+    (let* ((e (if (fx> (fx+ i k) (len z)) (len z) (fx+ i k))) (o (fx+ (strbuf-len sb) 2)))
+      (spread-k z e k (strbuf-push-slice! (strbuf-push-byte! (strbuf-push-byte! sb 165) 90) z i e)
+                (cons (cons o (fx+ o (fx- e i))) acc)))))
+
+;; Decodes z from junk-separated slices of each length in ks.
+(def- check-spread ((z str) (want str) (ks (list i64))) -> i64
+  (if (null ks) 0
+    (let* ((p (spread-k z 0 (car ks) (strbuf-new 64) nil))
+           (r (drain-loop-acct (ds/zlib-stream-init-slices (car p) (cdr p) (len want) -1 -1 nil) 65536 16384 (strbuf-new 64) 0 400000)))
+      (progn
+        (assert-true (match r ((res/Ok x) (and (equal (car x) want) (fx= (cdr x) (fx- (len z) 2)))) ((res/Err _) nil))
+                     (cat "junk-separated slices of " (str (car ks))))
+        (fx+ 1 (check-spread z want (cdr ks)))))))
+
+;; Emits k literal A codes of the fixed table.
+(def- emit-as ((w BitW) (k i64)) -> BitW (if (fx<= k 0) w (emit-as (bw-code w 113 8) (fx- k 1))))
+
+;; Returns the error of decoding z in one slice, or "" when it decodes.
+(def- err-of ((z str) (max-out i64) (si i64)) -> str
+  (match (drain-loop (ds/zlib-stream-init-slices z (list (cons 0 (len z))) max-out -1 -1 nil) si 16384 (strbuf-new 64) 400000)
+    ((res/Ok _) "") ((res/Err m) m)))
+
+;; The fast inner loop hands over to the careful one at slice ends, input and output limits, block ends, and
+;; errors. Step and slice sizes around its 8-byte and 288-byte margins must all decode alike, and the output limit and
+;; a window smaller than the stream needs must fail alike for whole-stream and byte-sized steps.
+(def- test-fast-loop-handoff () -> i64
+  (let* ((want (mixed-loop 60000 7 (strbuf-new 60300))) (z (df/zlib-compress want)) (all (len z))
+         (small (sub want 0 9000)) (zs (df/zlib-compress small)) (n (len want))
+         (zeros (bytes-from-tvec (u8-vec-make 300000 0) 0 300000)) (zz (df/zlib-compress zeros))
+         (w512 (cat (bytes-of '(24 25)) (sub z 2 all))) (far "deflate: invalid distance too far back")
+         ;; One match at distance 700, then only near data, so nothing later repeats the window error.
+         (one (cat (sub want 0 700) (sub want 0 40) (sub want 3000 3500))) (z700 (df/zlib-compress one))
+         ;; Twenty literals, a match at distance 257, and enough literals to keep the fast loop running.
+         (early (wrap-zlib (bw-done (bw-code (emit-as (bw-put (bw-code (bw-code (emit-as (bw-put (make-bitw "" 0 0) 3 3) 20) 1 7) 16 5) 0 7) 40) 0 7)) ""))
+         (pair-run (rep-str (strbuf-new 9000) "ab" 4500)) (zp (df/zlib-compress pair-run)))
+    (progn
+      (assert-eq-str (err-of z700 5000 65536) "" "distance 700 in the default window")
+      (assert-eq-str (err-of (cat (bytes-of '(24 25)) (sub z700 2 (len z700))) 5000 65536) far "single distance 700 in a 512-byte window")
+      (assert-eq-str (err-of early 5000 65536) far "distance before the first byte, whole-stream steps")
+      (assert-eq-str (err-of early 5000 1) far "distance before the first byte, byte steps")
+      (assert-eq-str (err-of z (fx- n 1) 65536) "deflate: output exceeds limit" "output limit, whole-stream steps")
+      (assert-eq-str (err-of z (fx- n 1) 1) "deflate: output exceeds limit" "output limit, byte steps")
+      (assert-eq-str (err-of w512 n 65536) far "512-byte window, whole-stream steps")
+      (assert-eq-str (err-of w512 n 1) far "512-byte window, byte steps")
+      (fx+ (fx+ 8 (check-spread z want '(1 7 8 9 11 16 33 1000)))
+           (fx+ (check-geometries z want
+                                  (list (vec 65536 16384 all) (vec 65536 32768 65) (vec 65536 288 all) (vec 65536 289 all) (vec 9 16384 all)
+                                        (vec 64 4096 all) (vec 1000 1000 all) (vec 65536 16384 7) (vec 65536 16384 8) (vec 65536 16384 9)
+                                        (vec 65536 16384 16) (vec 65536 16384 1000)))
+                (fx+ (check-geometries zs small (list (vec 1 16384 all) (vec 1 1 all) (vec 65536 1 all) (vec 3 7 1) (vec 65536 257 3)))
+                     (fx+ (check-geometries zp pair-run (list (vec 65536 16384 all) (vec 5 1000 all)))
+                          (check-geometries zz zeros (list (vec 1 16384 all) (vec 2 300 all) (vec 65536 16384 all))))))))))
+
 ;; Runs all deflate_stream tests and returns "ALL_TESTS_PASSED <count>".
 (def main () -> str
   (let* ((n1 (test-splits-and-steps))
@@ -803,5 +892,6 @@
          (n8 (test-cinfo-window))
          (n9 (test-zlib-stream-batch-par))
          (n10 (test-zlib-stream-softcap-retry))
-         (n11 (test-small-step-in-and-lit15)))
-    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8))) (fx+ (fx+ n9 n10) n11))))))
+         (n11 (test-small-step-in-and-lit15))
+         (n12 (test-fast-loop-handoff)))
+    (cat "ALL_TESTS_PASSED " (str (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8))) (fx+ (fx+ n9 n10) (fx+ n11 n12)))))))
