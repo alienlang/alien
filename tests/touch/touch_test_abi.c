@@ -507,28 +507,27 @@ FN(am_t_anim_hero_start, AmAnimHandle, AmAnimEngine *, u32, const AmHeroRect *, 
 int64_t am_t_posix_ns_now(void) {
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return -1;
-    return (int64_t)t.tv_sec * 1000000000LL + (int64_t)t.tv_nsec;
+    return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
 }
-int32_t am_t_posix_dial(uint32_t port) {
+int32_t am_t_posix_dial(uint32_t port, int32_t rcvbuf) {
     int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
     if (fd < 0) return -1;
-    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
-    struct sockaddr_in a; memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((uint16_t)port);
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
+    if (rcvbuf > 0 && setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)) != 0) { close(fd); return -1; }
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr = { htonl(INADDR_LOOPBACK) } };
     if (connect(fd, (struct sockaddr *)&a, sizeof(a)) != 0) { close(fd); return -1; }
-    return (int32_t)fd;
+    return fd;
 }
 int32_t am_t_posix_listen_loopback(uint32_t *out_port) {
     int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
     if (fd < 0) return -1;
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
-    struct sockaddr_in sa; memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET; sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof(on));
+    struct sockaddr_in sa = { .sin_family = AF_INET, .sin_addr = { htonl(INADDR_LOOPBACK) } };
     socklen_t slen = sizeof(sa);
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(fd, 4) != 0 ||
         getsockname(fd, (struct sockaddr *)&sa, &slen) != 0) { close(fd); return -1; }
-    if (out_port) *out_port = (uint32_t)ntohs(sa.sin_port);
-    return (int32_t)fd;
+    if (out_port) *out_port = ntohs(sa.sin_port);
+    return fd;
 }
 int32_t am_t_posix_accept(int32_t lfd, int32_t timeout_ms) {
     if (lfd < 0) return -1;
@@ -538,7 +537,7 @@ int32_t am_t_posix_accept(int32_t lfd, int32_t timeout_ms) {
     if (fl < 0) return -1;
     int added_nb = !(fl & O_NONBLOCK);
     if (added_nb && fcntl(lfd, F_SETFL, fl | O_NONBLOCK) != 0) return -1;
-    int64_t dl = t0 + (int64_t)(timeout_ms > 0 ? timeout_ms : 0) * 1000000LL;
+    int64_t dl = t0 + (timeout_ms > 0 ? timeout_ms : 0) * 1000000LL;
     int32_t res = -1;
     int tried = 0;
     for (;;) {
@@ -552,7 +551,7 @@ int32_t am_t_posix_accept(int32_t lfd, int32_t timeout_ms) {
                 close(cfd);
                 break;
             }
-            res = (int32_t)cfd;
+            res = cfd;
             break;
         }
         if (errno == EINTR) continue;
@@ -566,8 +565,8 @@ int32_t am_t_posix_accept(int32_t lfd, int32_t timeout_ms) {
         int pr = poll(&pf, 1, wait_ms);
         if (pr < 0 && errno != EINTR) break;
     }
-    if (added_nb) (void)fcntl(lfd, F_SETFL, fl);
+    if (added_nb) fcntl(lfd, F_SETFL, fl);
     return res;
 }
-void am_t_posix_set_rst(int32_t fd) { struct linger lg = { 1, 0 }; (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)); }
+void am_t_posix_set_rst(int32_t fd) { struct linger lg = { 1, 0 }; setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)); }
 #endif

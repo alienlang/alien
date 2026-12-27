@@ -17,6 +17,19 @@
     (progn (print (str (at actual 1))) (print-err (str (at actual 2)))) nil)
   (check ok label))
 
+;; Print the [SKIP] and [WARN] lines of a child's output. Returns the number of skips.
+(def- forward-notes ((lines (list str)) (skips i64)) -> i64 !io
+  (if (null lines)
+    skips
+    (let* ((l (car lines)) (skip (s/starts-with l "[SKIP]")))
+      (if (or skip (s/starts-with l "[WARN]")) (print l) nil)
+      (forward-notes (cdr lines) (if skip (+ skips 1) skips)))))
+
+;; Like result, but a passing run still shows its skips and warnings, and skips change its label.
+(def- result-with-skips ((label str) (actual (tuple i64 str str)) (ok bool)) -> i64 !io
+  (let ((skips (if ok (forward-notes (s/split-lines (at actual 1)) 0) 0)))
+    (result (if (> skips 0) (cat label ": passed with skips") label) actual ok)))
+
 ;; Build through the public command, including space-bearing output paths.
 (def- build ((cli str) (app str) (target str) (out str) (release bool)) -> (tuple i64 str str) !exec
   (sh/exec-cmd (append (list cli "build" app "--target" target "--out" out)
@@ -319,9 +332,9 @@
                run (and (= (at run 0) 0) (s/contains (at run 1) "PASS_DEV_PUSH hub")))
        (result "watch (<5ms) + AMDV v2 push-hub auth, broadcast, eviction, catch-up and exit guards (-O1 parity)"
                run1 (and (= (at run1 0) 0) (s/contains (at run1 1) "PASS_DEV_PUSH hub")))
-       (result "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O2)"
+       (result-with-skips "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O2)"
                hrun (and (= (at hrun 0) 0) (s/contains (at hrun 1) "PASS_DEV_PUSH hardening")))
-       (result "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O1 parity)"
+       (result-with-skips "hardening: malformed AMBC (-22), U64 seq, FIFO key, 16-RST, slow-client <250ms, HTTP 400/403 (-O1 parity)"
                hrun1 (and (= (at hrun1 0) 0) (s/contains (at hrun1 1) "PASS_DEV_PUSH hardening"))))))
 
 ;; A stand-in push hub for one daemon exit path: never starts, exits before acking the seed image,
