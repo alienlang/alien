@@ -1284,12 +1284,17 @@
        (print-sym-list (cdr xs) (cons (ph/print-ident-no-qual (sx/snode-val (car xs))) acc)))
       (t nil)))
 
+  ;; Drops leading blank records, since the module member separator already supplies one blank line.
+  (def- drop-lead-blanks ((cs list)) -> list
+    (if (and (pairp cs) (eq (at (car cs) 2) 'blank)) (drop-lead-blanks (cdr cs)) cs))
+
   ;; Prints module body members as ropes with leading/trailing comments and verbatim sexp fallback.
   (def- print-module-members ((ms list) (indent i64) (orig-src (? str)) (acc list)) -> (? list)
     (if (null ms)
       (reverse acc)
       (let* ((m (car ms))
-             (lead (ph/print-comments (sx/snode-lead m) indent (is-def-node-p m)))
+             (lead-cs (if (null acc) (sx/snode-lead m) (drop-lead-blanks (sx/snode-lead m))))
+             (lead (ph/print-comments lead-cs indent (is-def-node-p m)))
              (trail (ph/print-trail-comments (sx/snode-trail m) indent))
              (body (if (node-needs-verbatim-sexp-p m)
                      (ph/print-sexp-escape (node-verbatim m orig-src))
