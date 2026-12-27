@@ -11,7 +11,7 @@
     SPEAKER-FLUSH-FLUSHED SPEAKER-FLUSH-FAILED SPEAKER-FLUSH-UNKNOWN SENSOR-PERMIT-MS
     INDICATOR-LINGER-MS SENSOR-OFF-ACK-MS UI-MAX-STILLS UI-STILL-QUEUE UI-STILL-MAX-BYTES
     UI-PCM-QUEUE UI-PCM-RATE UI-PCM-BLOCK-FRAMES UI-SPEAKER-MAX-FRAMES UI-SPEAKER-SOURCE-QUEUE
-    UI-PERMIT-SEQLOCK-RETRIES min2 max2 add-ts clamp-i64 push-u32-le push-u64-le MediaSession
+    UI-PERMIT-SEQLOCK-RETRIES min2 max2 add-ts clamp-i64 MediaSession
     make-mediasession mediasession-p mediasession-sess-id mediasession-sess-epoch
     mediasession-kind mediasession-display-epoch mediasession-owner-boot mediasession-owner-dom
     mediasession-owner-gen mediasession-cap-slot mediasession-req-surface-id
@@ -55,9 +55,8 @@
     uipowerlostnotice-broker uipowerlostnotice-prior-epoch uipowerlostnotice-new-epoch
     uipowerlostnotice-cause uipowerlostnotice-terminal UiSpeakerMixOut make-uispeakermixout
     uispeakermixout-p uispeakermixout-broker uispeakermixout-period-id uispeakermixout-pcm
-    os-media-permit-encode-aoscp1 os-media-permit-read-valid-p blank-permit os-media-broker-new
-    mb-set mb-upd ms-upd hw-upd
-    find-sensor-session os-media-indicator-on-p os-media-required-indicators revoke-permit
+    os-media-permit-encode-aoscp1 os-media-permit-read-valid-p os-media-broker-new mb-upd mb-set
+    find-sensor-session os-media-indicator-on-p os-media-required-indicators permits-revoked
     os-media-revoke-all-permits)
 
   (import result :as res)
@@ -176,16 +175,6 @@
   (def clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
     (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
 
-  ;; Append 4 little-endian bytes of v into string buffer sb.
-  (def push-u32-le ((sb !strbuf) (v i64) (i i64)) -> !strbuf
-    (if (fx>= i 4) sb
-      (push-u32-le (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8) (fx+ i 1))))
-
-  ;; Append 8 little-endian bytes of v into string buffer sb.
-  (def push-u64-le ((sb !strbuf) (v i64) (i i64)) -> !strbuf
-    (if (fx>= i 8) sb
-      (push-u64-le (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8) (fx+ i 1))))
-
   ;; Media session record (Appendix A + kernel delivery mirror fields).
   (struct MediaSession
     (sess-id i64) (sess-epoch i64) (kind i64) (display-epoch i64)
@@ -277,6 +266,16 @@
     (period-id i64)
     (pcm pcm/Pcm))
 
+  ;; Append 4 little-endian bytes of v into string buffer sb.
+  (def- push-u32-le ((sb !strbuf) (v i64) (i i64)) -> !strbuf
+    (if (fx>= i 4) sb
+      (push-u32-le (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8) (fx+ i 1))))
+
+  ;; Append 8 little-endian bytes of v into string buffer sb.
+  (def- push-u64-le ((sb !strbuf) (v i64) (i i64)) -> !strbuf
+    (if (fx>= i 8) sb
+      (push-u64-le (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8) (fx+ i 1))))
+
   ;; Encode exact 72-byte HW-HAL B.4 AOSCP1 populated prefix:
   ;; 0:"AOCP"(4B) || 4:u32_le(1) || 8:u64_le(seq) || 16..71: 7 x u64_le fields (Codex #15).
   (def os-media-permit-encode-aoscp1 ((p CapturePermit)) -> str
@@ -319,8 +318,12 @@
          (fx< now-ms (capturepermit-expires-ms p))))
 
   ;; Build an initial zeroed CapturePermit page for sensor kind.
-  (def blank-permit ((boot-id i64) (sensor i64) (display-epoch i64)) -> CapturePermit
+  (def- blank-permit ((boot-id i64) (sensor i64) (display-epoch i64)) -> CapturePermit
     (make-capturepermit boot-id sensor 0 0 1 display-epoch 0 1 nil 0 1 2))
+
+  ;; Sensor state at boot: OFF only when the boot-time OFF was observed.
+  (def- boot-sensor ((kind i64) (off bool) (led-class i64) (prod i64) (cut-qual bool)) -> SensorHwState
+    (make-sensorhwstate kind (if off (SENSOR-OFF) (SENSOR-ON-REQUESTED)) 1 0 0 0 nil off 0 nil 0 led-class nil prod cut-qual 0))
 
   ;; Construct a fresh media broker at boot.
   (def os-media-broker-new ((boot-id i64) (display-epoch i64) (led-class i64)
@@ -334,16 +337,14 @@
            (fx< cam-prod 0) (fx< mic-prod 0) (fx< spk-incarnation 0))
        (res/Err "ERR_ARG: invalid media broker boot parameters"))
       (t
-       (let* ((cam-hw (make-sensorhwstate (SENSOR-CAMERA) (if cam-boot-off (SENSOR-OFF) (SENSOR-ON-REQUESTED))
-                                          1 0 0 0 nil cam-boot-off 0 nil 0 led-class nil cam-prod capture-cut-qual 0))
-              (mic-hw (make-sensorhwstate (SENSOR-MIC) (if mic-boot-off (SENSOR-OFF) (SENSOR-ON-REQUESTED))
-                                          1 0 0 0 nil mic-boot-off 0 nil 0 led-class nil mic-prod capture-cut-qual 0))
-              (sensors (put (put (map) (SENSOR-CAMERA) cam-hw) (SENSOR-MIC) mic-hw))
-              (permits (put (put (map) (SENSOR-CAMERA) (blank-permit boot-id (SENSOR-CAMERA) display-epoch))
-                            (SENSOR-MIC) (blank-permit boot-id (SENSOR-MIC) display-epoch)))
-              (spk (make-uispeakerstate 1 spk-incarnation spk-confined-qual nil 0 0 0 1 (map) (map) 0 0)))
-         (res/Ok (make-uimediabroker boot-id display-epoch 1 1 1 1
-                                     (map) sensors permits (map) (map) spk))))))
+       (res/Ok (make-uimediabroker
+                 boot-id display-epoch 1 1 1 1 (map)
+                 (put (put (map) (SENSOR-CAMERA) (boot-sensor (SENSOR-CAMERA) cam-boot-off led-class cam-prod capture-cut-qual))
+                      (SENSOR-MIC) (boot-sensor (SENSOR-MIC) mic-boot-off led-class mic-prod capture-cut-qual))
+                 (put (put (map) (SENSOR-CAMERA) (blank-permit boot-id (SENSOR-CAMERA) display-epoch))
+                      (SENSOR-MIC) (blank-permit boot-id (SENSOR-MIC) display-epoch))
+                 (map) (map)
+                 (make-uispeakerstate 1 spk-incarnation spk-confined-qual nil 0 0 0 1 (map) (map) 0 0))))))
 
   ;; Find the live non-CLOSED session for sensor kind, or nil.
   (def find-sensor-session ((ks (list i64)) (sm (map i64 MediaSession)) (sensor i64)) -> (? MediaSession)
@@ -356,35 +357,38 @@
   ;; Evaluate Root 16 for sensor kind against authoritative kernel sensor state and live session.
   ;; Fail-safe: unknown boot-off, quarantined device, or pending acquisitions always return true.
   (def os-media-indicator-on-p ((mb UiMediaBroker) (sensor i64) (now-ms i64) (linger-ms i64)) -> bool
-    (if (not (has (uimediabroker-sensors mb) sensor)) t
-      (let* ((hw (get (uimediabroker-sensors mb) sensor))
-             (sess (find-sensor-session (map-keys (uimediabroker-sessions mb)) (uimediabroker-sessions mb) sensor))
-             (sstate (if (null sess) (MEDIA-CLOSED) (mediasession-state sess)))
-             (hstate (if (or (sensorhwstate-quarantined hw) (not (sensorhwstate-boot-off-observed hw))
-                             (fx> (sensorhwstate-pending-acqs hw) 0))
-                       (SENSOR-ON-REQUESTED)
-                       (sensorhwstate-state hw)))
-             (lc (max2 (sensorhwstate-last-capture-ms hw) (if (null sess) 0 (mediasession-last-capture-ms sess))))
-             (oa (max2 (sensorhwstate-off-ack-ms hw) (if (null sess) 0 (mediasession-off-ack-ms sess)))))
-        ;; Never ran at boot and confirmed OFF with zero captures -> no spurious linger at boot.
-        (if (and (fx= hstate (SENSOR-OFF)) (fx= sstate (MEDIA-CLOSED))
-                 (fx= lc 0) (fx= oa 0))
-          nil
-          (ui/os-ui-indicator-on-core hstate sstate now-ms lc oa linger-ms)))))
+    (let ((hw (get (uimediabroker-sensors mb) sensor)))
+      (if (null hw) t
+        (let* ((sess (find-sensor-session (map-keys (uimediabroker-sessions mb)) (uimediabroker-sessions mb) sensor))
+               (sstate (if (null sess) (MEDIA-CLOSED) (mediasession-state sess)))
+               (hstate (if (or (sensorhwstate-quarantined hw) (not (sensorhwstate-boot-off-observed hw))
+                               (fx> (sensorhwstate-pending-acqs hw) 0))
+                         (SENSOR-ON-REQUESTED)
+                         (sensorhwstate-state hw)))
+               (lc (max2 (sensorhwstate-last-capture-ms hw) (if (null sess) 0 (mediasession-last-capture-ms sess))))
+               (oa (max2 (sensorhwstate-off-ack-ms hw) (if (null sess) 0 (mediasession-off-ack-ms sess)))))
+          ;; Never ran at boot and confirmed OFF with zero captures -> no spurious linger at boot.
+          (if (and (fx= hstate (SENSOR-OFF)) (fx= sstate (MEDIA-CLOSED))
+                   (fx= lc 0) (fx= oa 0))
+            nil
+            (ui/os-ui-indicator-on-core hstate sstate now-ms lc oa linger-ms))))))
 
   ;; List of sensor kinds (3 CAMERA, 4 MIC) whose indicator Root 16 currently requires on screen.
   (def os-media-required-indicators ((mb UiMediaBroker) (now-ms i64) (linger-ms i64)) -> (list i64)
-    (let* ((c (if (os-media-indicator-on-p mb (SENSOR-CAMERA) now-ms linger-ms) (list (SENSOR-CAMERA)) nil))
-           (m (if (os-media-indicator-on-p mb (SENSOR-MIC) now-ms linger-ms) (list (SENSOR-MIC)) nil)))
-      (append c m)))
+    (let ((m (if (os-media-indicator-on-p mb (SENSOR-MIC) now-ms linger-ms) (list (SENSOR-MIC)) nil)))
+      (if (os-media-indicator-on-p mb (SENSOR-CAMERA) now-ms linger-ms) (cons (SENSOR-CAMERA) m) m)))
 
   ;; Internal helper: revoke a single sensor's capture permit (bumps revocation_gen, clears renewal & enable_epoch, expires_ms=0).
-  (def revoke-permit ((p CapturePermit)) -> CapturePermit
+  (def- revoke-permit ((p CapturePermit)) -> CapturePermit
     (make-capturepermit (capturepermit-boot-id p) (capturepermit-sensor p)
                         (capturepermit-sess-id p) (capturepermit-sess-epoch p)
                         (capturepermit-power-epoch p) (capturepermit-display-epoch p)
                         0 (fx+ (capturepermit-revocation-gen p) 1) nil 0 (capturepermit-fence-gen p)
                         (fx+ (capturepermit-seqlock p) 2)))
+
+  ;; Permit table pm with sensor's capture permit revoked.
+  (def permits-revoked ((pm (map i64 CapturePermit)) (sensor i64)) -> (map i64 CapturePermit)
+    (put pm sensor (revoke-permit (get pm sensor))))
 
   ;; Single-source 12-field UiMediaBroker field patcher (tags 0..10) eliminating duplicate constructor codegen.
   (def mb-set ((mb UiMediaBroker) (k i64) (v any)) -> UiMediaBroker
@@ -411,30 +415,8 @@
       (uimediabroker-next-item-id mb) (uimediabroker-next-enable-ep mb)
       sm sns pm qm (uimediabroker-dma-frozen mb) (uimediabroker-speaker mb)))
 
-  ;; Shared 28-field MediaSession state updater eliminating repeated immutable-field copies.
-  (def ms-upd ((s MediaSession) (dep i64) (st i64) (sst i64) (pe i64) (cid i64) (oam i64)
-               (resv (vec i64)) (prev i64) (deliv bool) (ero bool)) -> MediaSession
-    (make-mediasession
-      (mediasession-sess-id s) (mediasession-sess-epoch s) (mediasession-kind s) dep
-      (mediasession-owner-boot s) (mediasession-owner-dom s) (mediasession-owner-gen s)
-      (mediasession-cap-slot s) (mediasession-req-surface-id s) (mediasession-req-surf-epoch s)
-      (mediasession-egress-epoch s) (mediasession-sink-mask s) (mediasession-lease-exp s)
-      st sst pe cid (mediasession-ind-seq s) (mediasession-last-capture-ms s) oam
-      (mediasession-stills-reservable s) resv (mediasession-blocks-left s) prev deliv
-      (mediasession-last-renewal-fseq s) (mediasession-last-heartbeat-ms s) ero))
-
-  ;; Shared 16-field SensorHwState updater eliminating repeated immutable-field copies.
-  (def hw-upd ((hw SensorHwState) (st i64) (pe i64) (cid i64) (oam i64) (q bool) (bo bool)
-               (lseq i64) (lgap bool) (rgen i64) (lon bool)) -> SensorHwState
-    (make-sensorhwstate
-      (sensorhwstate-sensor hw) st pe cid (sensorhwstate-last-capture-ms hw) oam q bo
-      lseq lgap rgen (sensorhwstate-led-class hw) lon
-      (sensorhwstate-producer-incarnation hw) (sensorhwstate-capture-cut-qualified hw)
-      (sensorhwstate-pending-acqs hw)))
-
   ;; Revoke all capture permits synchronously under PermitLock (election, LOCKING, display restart).
   (def os-media-revoke-all-permits ((mb UiMediaBroker)) -> UiMediaBroker
-    (let* ((pm (uimediabroker-permits mb))
-           (pm1 (put pm (SENSOR-CAMERA) (revoke-permit (get pm (SENSOR-CAMERA)))))
-           (pm2 (put pm1 (SENSOR-MIC) (revoke-permit (get pm1 (SENSOR-MIC))))))
-      (mb-set mb 7 pm2))))
+    (mb-upd mb (uimediabroker-sessions mb) (uimediabroker-sensors mb)
+            (permits-revoked (permits-revoked (uimediabroker-permits mb) (SENSOR-CAMERA)) (SENSOR-MIC))
+            (uimediabroker-queues mb))))
