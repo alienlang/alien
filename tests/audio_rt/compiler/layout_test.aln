@@ -168,6 +168,90 @@
          (fx= (off l "c0") 0) (fx= (off l "c1") 16)
          (null (lay/layout-violations rs l)))))
 
+;; Build n valid state regions named r0..r<n-1>.
+(def- mk-regs ((i i64) (n i64) (acc (list ir/Region))) -> (list ir/Region)
+  (if (fx>= i n) (reverse acc)
+    (mk-regs (fx+ i 1) n (cons (st (cat "r" (str i)) 4) acc))))
+
+;; Place rs at offset+4 (every region misaligned) so each emits a violation message in order.
+(def- mk-misaligned ((rs (list ir/Region)) (off i64) (acc (list lay/Placed))) -> (list lay/Placed)
+  (if (null rs) (reverse acc)
+    (mk-misaligned (cdr rs) (fx+ off 16) (cons (lay/make-placed (car rs) (fx+ off 4) nil) acc))))
+
+;; Replace even-indexed regions with undeclared regions u<i> to exercise both declared-placed and placed-declared.
+(def- mk-half-undecl ((rs (list ir/Region)) (i i64) (off i64) (acc (list lay/Placed))) -> (list lay/Placed)
+  (if (null rs) (reverse acc)
+    (let ((r (if (fx= (fxmod i 2) 0) (st (cat "u" (str i)) 4) (car rs))))
+      (mk-half-undecl (cdr rs) (fx+ i 1) (fx+ off 16) (cons (lay/make-placed r off nil) acc)))))
+
+;; Group 10: violation message ordering across placed-violations, decl-violations, declared-placed, and
+;; placed-declared (empty, singleton, multi-violation, and N=1000 linear scale).
+(def- t-order-and-scale () -> bool
+  (let* ((a (st "a" 8))
+         (b (st "b" 8))
+         (c (st "c" 8))
+         (d (st "d" 8))
+         (k (shared "k" (ir/EF32) 4 16 (ir/KConst)))
+         (v-multi (lay/layout-violations (list a b c d k)
+                    (mk (list (lay/make-placed a 392 nil)
+                              (lay/make-placed b 384 nil)
+                              (lay/make-placed c 512 nil)
+                              (lay/make-placed d 392 nil)
+                              (lay/make-placed k 8 t))
+                        512 128 32 16)))
+         (v-decl (lay/layout-violations (list (st "1bad" 1) (st "a" 1) (ir/make-region "a" (ir/EF32) 0 3 (ir/KState) "g") (st "a" 3))
+                   (lay/layout-of (list (st "1bad" 1) (st "a" 1) (ir/make-region "a" (ir/EF32) 0 3 (ir/KState) "g") (st "a" 3)))))
+         (desc-2 (lay/layout-description (list (lay/make-placed a 384 nil) (lay/make-placed k 0 t)) 512 128 32 16))
+         (v-match (lay/layout-violations (list a b c d)
+                    (mk (list (lay/make-placed b 384 nil)
+                              (lay/make-placed b 416 nil)
+                              (lay/make-placed (st "c" 1) 448 nil)
+                              (lay/make-placed d 0 t)
+                              (lay/make-placed (st "z1" 1) 464 nil)
+                              (lay/make-placed (st "z2" 1) 480 nil))
+                        512 128 32 16)))
+         (rs (mk-regs 0 1000 nil))
+         (v-ok (lay/layout-violations rs (lay/layout-of rs)))
+         (l-mis (mk (mk-misaligned rs 384 nil) (fx+ 512 (fx* 1000 16)) 128 0 16))
+         (v-mis (lay/layout-violations rs l-mis))
+         (l-half (mk (mk-half-undecl rs 0 384 nil) (fx+ 512 (fx* 1000 16)) 128 0 16))
+         (v-half (lay/layout-violations rs l-half))
+         (dups (append (mk-regs 0 500 nil) (mk-regs 0 500 nil)))
+         (v-dups (lay/layout-violations dups (lay/layout-of dups))))
+    (and (equal v-multi
+                (list "region 'a' is misaligned"
+                      "region 'c' ends outside its area"
+                      "region 'd' is misaligned"
+                      "region 'k' is misaligned"))
+         (equal v-decl
+                (list "region '1bad': the name or owner is not a C identifier"
+                      "region 'a': the element count must be positive and fit its area"
+                      "region 'a': the alignment must be a power of two of at most 4096 bytes"
+                      "region 'a': duplicate name"
+                      "region 'a': duplicate name"))
+         (equal desc-2
+                (cat "adsp-layout-v1\nheader:1347634241:0:4:8:16:128:256:260:384\n"
+                     "slab:512:128\nconst:32:16\na:state:f32:8:4:g@s384\nk:const:f32:4:16:@c0\n"))
+         (equal v-match
+                (list "region 'a' is not placed exactly once"
+                      "region 'b' is not placed exactly once"
+                      "region 'c' is placed with a different declaration"
+                      "region 'd' is placed in the wrong area"
+                      "placement 'z1' is not declared"
+                      "placement 'z2' is not declared"))
+         (null v-ok)
+         (fx= (len v-mis) 1000)
+         (equal (nth 0 v-mis) "region 'r0' is misaligned")
+         (equal (nth 999 v-mis) "region 'r999' is misaligned")
+         (fx= (len v-half) 1000)
+         (equal (nth 0 v-half) "region 'r0' is not placed exactly once")
+         (equal (nth 499 v-half) "region 'r998' is not placed exactly once")
+         (equal (nth 500 v-half) "placement 'u0' is not declared")
+         (equal (nth 999 v-half) "placement 'u998' is not declared")
+         (fx= (len v-dups) 500)
+         (equal (nth 0 v-dups) "region 'r0': duplicate name")
+         (equal (nth 499 v-dups) "region 'r499': duplicate name"))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-overflow) (t-pin)) 1))
+  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-overflow) (t-pin) (t-order-and-scale)) 1))

@@ -94,11 +94,22 @@
   (def- loop-var-names ((ls (list (pair str i64))) (acc (list str))) -> (list str)
     (if (null ls) (reverse acc) (loop-var-names (cdr ls) (cons (car (car ls)) acc))))
 
-  ;; Append elements of `ys` not already in `xs`.
+  ;; Seed a string membership map with every name in `xs`.
+  (def- seed-seen ((xs (list str)) (seen (map str bool))) -> (map str bool)
+    (if (null xs) seen (seed-seen (cdr xs) (put seen (car xs) t))))
+
+  ;; Collect elements of `ys` not present in `seen` in reverse order, updating `seen` as each is added.
+  (def- append-uniq-loop ((ys (list str)) (seen (map str bool)) (add-rev (list str))) -> (list str)
+    (cond ((null ys) (reverse add-rev))
+          ((has seen (car ys)) (append-uniq-loop (cdr ys) seen add-rev))
+          (t (append-uniq-loop (cdr ys) (put seen (car ys) t) (cons (car ys) add-rev)))))
+
+  ;; Append elements of `ys` not already in `xs`, preserving order and any existing elements of `xs`, in O(len(xs) + len(ys)).
   (def- append-uniq ((xs (list str)) (ys (list str))) -> (list str)
-    (cond ((null ys) xs)
-          ((null (member (car ys) xs)) (append-uniq (append xs (list (car ys))) (cdr ys)))
-          (t (append-uniq xs (cdr ys)))))
+    (if (null ys)
+      xs
+      (let ((extra (append-uniq-loop ys (seed-seen xs (map)) nil)))
+        (if (null extra) xs (append xs extra)))))
 
   ;; Find 0-based index of `name` in `vars`.
   (def- var-index ((vars (list str)) (name str) (i i64)) -> i64

@@ -178,21 +178,25 @@
             (if (equal (ir/rkind-node-owned-p (ir/region-kind r)) (not (equal (ir/region-owner r) ""))) nil
               (list (cat "region '" n "': state and scratch regions name their node, and no other kind does"))))))))
 
-  ;; The violations of every region's declaration, and duplicate names.
-  (def- decl-violations ((rs (list ir/Region)) (seen (list str)) (acc (list str))) -> (list str)
+  ;; Push every message in `xs` onto reversed accumulator `acc`, preserving `xs`'s order once reversed.
+  (def- push-rev ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (push-rev (cdr xs) (cons (car xs) acc))))
+
+  ;; The violations of every region's declaration, and duplicate names, in O(R).
+  (def- decl-violations ((rs (list ir/Region)) (seen (map str bool)) (acc (list str))) -> (list str)
     (if (null rs)
-      acc
-      (let ((n (ir/region-name (car rs))))
-        (decl-violations (cdr rs) (cons n seen)
-                         (append acc (append (region-violations (car rs))
-                                             (if (null (member n seen)) nil (list (cat "region '" n "': duplicate name")))))))))
+      (reverse acc)
+      (let* ((n (ir/region-name (car rs)))
+             (acc1 (push-rev (region-violations (car rs)) acc))
+             (acc2 (if (has seen n) (cons (cat "region '" n "': duplicate name") acc1) acc1)))
+        (decl-violations (cdr rs) (put seen n t) acc2))))
 
   ;; The violations of the placed regions of one area: aligned, after base, inside the area, and in increasing
   ;; non-overlapping order. Region sizes are bounded by the declaration check, and an offset is compared with
   ;; the limit before anything is added to it, so no sum overflows.
   (def- placed-violations ((ps (list Placed)) (const-p bool) (prev-end i64) (limit i64) (acc (list str))) -> (list str)
     (cond
-      ((null ps) acc)
+      ((null ps) (reverse acc))
       ((not (equal (placed-const-p (car ps)) const-p)) (placed-violations (cdr ps) const-p prev-end limit acc))
       (t (let* ((p (car ps))
                 (r (placed-region p))
@@ -202,40 +206,50 @@
                          ((or (fx> o limit) (fx> (ir/region-bytes r) (fx- limit o))) "ends outside its area")
                          (t ""))))
            (placed-violations (cdr ps) const-p (if (equal v "") (fx+ o (ir/region-bytes r)) prev-end) limit
-                              (if (equal v "") acc (append acc (list (cat "region '" (ir/region-name r) "' " v)))))))))
+                              (if (equal v "") acc (cons (cat "region '" (ir/region-name r) "' " v) acc)))))))
+
+  ;; Index placements by region name, tracking `(count . first-placement)` in O(P).
+  (def- placed-index-map ((ps (list Placed)) (acc (map str (pair i64 Placed)))) -> (map str (pair i64 Placed))
+    (if (null ps)
+      acc
+      (let* ((p (car ps))
+             (n (ir/region-name (placed-region p)))
+             (next (if (has acc n)
+                     (let ((cur (get acc n))) (cons (fx+ (car cur) 1) (cdr cur)))
+                     (cons 1 p))))
+        (placed-index-map (cdr ps) (put acc n next)))))
+
+  ;; Build a membership set of declared region names in O(R).
+  (def- decl-name-set ((rs (list ir/Region)) (acc (map str bool))) -> (map str bool)
+    (if (null rs) acc (decl-name-set (cdr rs) (put acc (ir/region-name (car rs)) t))))
 
   ;; The violations of the correspondence between declarations and placements: every declared region is placed exactly once, with its declaration unchanged, in the area its kind selects, and nothing else is placed.
   (def- match-violations ((rs (list ir/Region)) (ps (list Placed))) -> (list str)
-    (append (declared-placed rs ps nil) (placed-declared ps rs nil)))
+    (append (declared-placed rs (placed-index-map ps (map)) nil)
+            (placed-declared ps (decl-name-set rs (map)) nil)))
 
-  ;; Every declaration has exactly one equal placement in the right area.
-  (def- declared-placed ((rs (list ir/Region)) (ps (list Placed)) (acc (list str))) -> (list str)
+  ;; Every declaration has exactly one equal placement in the right area, in O(R).
+  (def- declared-placed ((rs (list ir/Region)) (pmap (map str (pair i64 Placed))) (acc (list str))) -> (list str)
     (if (null rs)
-      acc
+      (reverse acc)
       (let* ((r (car rs))
-             (hits (placements-of ps (ir/region-name r) nil))
-             (v (cond ((not (fx= (len hits) 1)) "is not placed exactly once")
-                      ((not (equal (placed-region (car hits)) r)) "is placed with a different declaration")
-                      ((not (equal (placed-const-p (car hits)) (ir/rkind-const-p (ir/region-kind r)))) "is placed in the wrong area")
-                      (t ""))))
-        (declared-placed (cdr rs) ps (if (equal v "") acc (append acc (list (cat "region '" (ir/region-name r) "' " v))))))))
+             (n (ir/region-name r))
+             (v (if (not (has pmap n))
+                  "is not placed exactly once"
+                  (let ((entry (get pmap n)))
+                    (cond ((not (fx= (car entry) 1)) "is not placed exactly once")
+                          ((not (equal (placed-region (cdr entry)) r)) "is placed with a different declaration")
+                          ((not (equal (placed-const-p (cdr entry)) (ir/rkind-const-p (ir/region-kind r)))) "is placed in the wrong area")
+                          (t ""))))))
+        (declared-placed (cdr rs) pmap (if (equal v "") acc (cons (cat "region '" n "' " v) acc))))))
 
-  ;; Every placement names a declared region.
-  (def- placed-declared ((ps (list Placed)) (rs (list ir/Region)) (acc (list str))) -> (list str)
-    (cond ((null ps) acc)
-          ((null (find-decl rs (ir/region-name (placed-region (car ps)))))
-           (placed-declared (cdr ps) rs (append acc (list (cat "placement '" (ir/region-name (placed-region (car ps))) "' is not declared")))))
-          (t (placed-declared (cdr ps) rs acc))))
-
-  ;; The placements of the region named n, in order.
-  (def- placements-of ((ps (list Placed)) (n str) (acc (list Placed))) -> (list Placed)
-    (cond ((null ps) (reverse acc))
-          ((equal (ir/region-name (placed-region (car ps))) n) (placements-of (cdr ps) n (cons (car ps) acc)))
-          (t (placements-of (cdr ps) n acc))))
-
-  ;; The declaration named n, or nil.
-  (def- find-decl ((rs (list ir/Region)) (n str)) -> (? ir/Region)
-    (cond ((null rs) nil) ((equal (ir/region-name (car rs)) n) (car rs)) (t (find-decl (cdr rs) n))))
+  ;; Every placement names a declared region, in O(P).
+  (def- placed-declared ((ps (list Placed)) (dset (map str bool)) (acc (list str))) -> (list str)
+    (if (null ps)
+      (reverse acc)
+      (let ((n (ir/region-name (placed-region (car ps)))))
+        (placed-declared (cdr ps) dset
+                         (if (has dset n) acc (cons (cat "placement '" n "' is not declared") acc))))))
 
   ;; The largest effective alignment of the placed regions of one area, at least base.
   (def- placed-max-align ((ps (list Placed)) (const-p bool) (base i64)) -> i64
@@ -270,7 +284,7 @@
   ;; declarations and placements, the layout's own fields, and placement (disjoint, aligned, inside the slab
   ;; after the header, or inside the constant area). Empty when the layout is sound.
   (def layout-violations ((rs (list ir/Region)) (l Layout)) -> (list str)
-    (let ((dv (decl-violations rs nil nil)))
+    (let ((dv (decl-violations rs (map) nil)))
       (if (not (null dv))
         dv
         (append (match-violations rs (layout-placed l))

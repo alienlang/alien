@@ -1,7 +1,7 @@
 ;;; tests/web/fuzz/fuzz_proto_huff_qpack.aln -- fuzz_proto_huff_qpack helper for fuzz_proto_huff_test.
 
 (module fuzz_proto_huff_qpack
-  (export test-hpack-qpack-scaling test-qpack-evict-bounds)
+  (export test-hpack-qpack-scaling test-qpack-evict-bounds test-qpack-unacked-fifo-queue)
   (import acr_huff :as huff)
   (import acr_h2_hpack :as h2hp)
   (import acr_h3_qpack :as qpack)
@@ -186,4 +186,181 @@
                       (fx= (qpack/qpack-table-blocked-count tc) 0))))))
       (and (chk "qpack-evict-no-unacked-kr-bound" pin-a)
            (chk "qpack-evict-unacked-kr-fold-and-blocked-eq-kr" pin-bc))))
+
+  ;; Enqueue distinct single-header dynamic sections for indices [i..end) on stream sid.
+  (def- qpack-enc-seq-stream ((tbl qpack/QpackTable) (sid i64) (i i64) (end i64)) -> qpack/QpackTable
+    (if (fx>= i end) tbl
+      (let ((er (qpack/qpack-encode-section-stream tbl sid
+                  (list (cons (cat "x-q-" (str i)) (cat "v-" (str i)))) nil)))
+        (qpack-enc-seq-stream (qpack/qpackencres-tbl er) sid (fx+ i 1) end))))
+
+  ;; Acknowledge n oldest sections on stream sid, failing if any decoder-stream op returns non-zero err.
+  (def- qpack-ack-n ((tbl qpack/QpackTable) (sid i64) (n i64)) -> qpack/QpackTable
+    (if (fx<= n 0) tbl
+      (let ((sr (qpack/qpack-apply-decoder-stream tbl (qpack/qpack-enc-section-ack sid))))
+        (if (not (fx= (qpack/qpackstreamres-err sr) 0))
+          (error (cat "qpack ack failed err=" (str (qpack/qpackstreamres-err sr))))
+          (qpack-ack-n (qpack/qpackstreamres-tbl sr) sid (fx- n 1))))))
+
+  ;; Extract RIC fields from a section-ref list in order.
+  (def- secref-rics ((rs (list qpack/QpackSecRef)) (acc (list i64))) -> (list i64)
+    (if (null rs) (reverse acc) (secref-rics (cdr rs) (cons (qpack/qpacksecref-ric (car rs)) acc))))
+
+  ;; True when rs has exact RICs start, start+1, ..., start+n-1.
+  (def- secrefs-range-p ((rs (list qpack/QpackSecRef)) (start i64) (n i64)) -> bool
+    (cond ((fx<= n 0) (null rs))
+          ((null rs) nil)
+          ((not (fx= (qpack/qpacksecref-ric (car rs)) start)) nil)
+          (t (secrefs-range-p (cdr rs) (fx+ start 1) (fx- n 1)))))
+
+  ;; Repeat fill-256 + drain-256 on stream sid for cyc cycles using Okasaki queue rotations.
+  (def- qpack-fifo-cycles ((tbl qpack/QpackTable) (sid i64) (hdr (list (pair str str))) (cyc i64))
+    -> qpack/QpackTable
+    (if (fx<= cyc 0) tbl
+      (let* ((tf (qpack-enc-same-stream tbl sid hdr 256))
+             (td (qpack-ack-n tf sid 256)))
+        (qpack-fifo-cycles td sid hdr (fx- cyc 1)))))
+
+  ;; Encode n identical-header sections on stream sid.
+  (def- qpack-enc-same-stream ((tbl qpack/QpackTable) (sid i64) (hdr (list (pair str str))) (n i64)) -> qpack/QpackTable
+    (if (fx<= n 0) tbl
+      (let ((er (qpack/qpack-encode-section-stream tbl sid hdr nil)))
+        (qpack-enc-same-stream (qpack/qpackencres-tbl er) sid hdr (fx- n 1)))))
+
+  ;; Regression for CORE-16 Okasaki FIFO unacked queue: empty/singleton/pre-seeded order, multi-rotation
+  ;; enqueue/dequeue, blocked/min-abs across front+back split, Stream Cancel count, and 40x256 cycle soak.
+  (def test-qpack-unacked-fifo-queue () -> bool
+    (let* ((ht (huff/acr-huff-build-table))
+           (t-empty-key (qpack/make-qpacktable 4096 4096 4096 0 0 0 0 16 (map) (put (map) 7 nil) 0 ht))
+           (ek-ack (qpack/qpack-apply-decoder-stream t-empty-key (qpack/qpack-enc-section-ack 7)))
+           (ek-can (qpack/qpack-apply-decoder-stream t-empty-key (qpack/qpack-enc-stream-cancel 7)))
+           (ek-ok (and (has (qpack/qpacktable-unacked t-empty-key) 7)
+                       (null (get (qpack/qpacktable-unacked t-empty-key) 7))
+                       (fx= (qpack/qpackstreamres-err ek-ack) 514)
+                       (fx= (qpack/qpackstreamres-err ek-can) 0)
+                       (fx= (map-len (qpack/qpacktable-unacked (qpack/qpackstreamres-tbl ek-can))) 0)))
+           ;; Pre-seeded FIFO order preserved across enqueue onto back list and dequeue rotation.
+           (t-pre0 (qpack/make-qpacktable 65536 65536 65536 0 0 0 0 16 (map)
+                     (put (map) 3 (list (qpack/make-qpacksecref 10 0) (qpack/make-qpacksecref 20 1))) 2 ht))
+           (t-pre1 (qpack/qpackencres-tbl
+                     (qpack/qpack-encode-section-stream t-pre0 3 (list (cons "x-pre-a" "va")) nil)))
+           (t-pre2 (qpack/qpackencres-tbl
+                     (qpack/qpack-encode-section-stream t-pre1 3 (list (cons "x-pre-b" "vb")) nil)))
+           (pre-rics (secref-rics (get (qpack/qpacktable-unacked t-pre2) 3) nil))
+           (pre-ok (and (equal pre-rics (list 10 20 1 2))
+                        (fx= (qpack/qpacktable-unacked-count t-pre2) 4)))
+           ;; 250 distinct RICs on stream 5, partial acks triggering front->back rotation, then cancel remaining 5.
+           (t0 (qpack/qpack-table-new-encoder 65536 65536 16))
+           (fifo-ok
+             (if (null t0) nil
+               (let* ((t250 (qpack-enc-seq-stream t0 5 0 250))
+                      (u250 (get (qpack/qpacktable-unacked t250) 5))
+                      (t249 (qpack-ack-n t250 5 1))
+                      (u249 (get (qpack/qpacktable-unacked t249) 5))
+                      (t254 (qpack-enc-seq-stream t249 5 250 255))
+                      (t5 (qpack-ack-n t254 5 249))
+                      (u5 (get (qpack/qpacktable-unacked t5) 5))
+                      (tc (qpack/qpackstreamres-tbl
+                            (qpack/qpack-apply-decoder-stream t5 (qpack/qpack-enc-stream-cancel 5))))
+                      (t-cyc (qpack-fifo-cycles tc 9 (list (cons "x-q-0" "v-0")) 40)))
+                 (and (secrefs-range-p u250 1 250)
+                      (fx= (qpack/qpacktable-known-received t249) 1)
+                      (secrefs-range-p u249 2 249)
+                      (fx= (qpack/qpacktable-known-received t5) 250)
+                      (secrefs-range-p u5 251 5)
+                      (fx= (qpack/qpacktable-unacked-count t5) 5)
+                      (fx= (qpack/qpack-table-blocked-count t5) 1)
+                      (fx= (qpack/qpacktable-unacked-count tc) 0)
+                      (fx= (map-len (qpack/qpacktable-unacked tc)) 0)
+                      (fx= (qpack/qpacktable-unacked-count t-cyc) 0)
+                      (fx= (qpack/qpacktable-known-received t-cyc) 250)))))
+           ;; Discriminating qpacksecq-back tests: pre-rotation blocked-count, eviction min-ref strictly smaller
+           ;; in back than front, can-block-stream (max-blocked=1) with only back blocking, Stream Cancel with
+           ;; non-empty back, and buried max-ric survival across rotation and unblocking on ack.
+           (tb0 (qpack/qpack-table-new-encoder 192 192 1))
+           (split-ok
+             (if (null tb0) nil
+               (let* ((h1 (list (cons "x-split-one" "1111111111111111")))
+                      (h2 (list (cons "x-split-two" "2222222222222222")))
+                      (h3 (list (cons "x-split-three" "3333333333333333")))
+                      (e0 (qpack/qpack-encode-section-stream tb0 1 h1 nil))
+                      (ri (qpack/qpack-apply-decoder-stream (qpack/qpackencres-tbl e0) (qpack/qpack-enc-ic-inc 1)))
+                      (ti (qpack/qpackstreamres-tbl ri))
+                      (e1 (qpack/qpack-encode-section-stream ti 1 h2 nil))
+                      (t-back (qpack/qpackencres-tbl e1))
+                      ;; At t-back: front=[ric=1,min=0] (non-blocking), back=[ric=2,min=1] (blocking).
+                      (cb-same (qpack/qpack-encode-section-stream t-back 1 (list (cons "x-cb-a" "v")) nil))
+                      (cb-other (qpack/qpack-encode-section-stream t-back 2 (list (cons "x-cb-b" "v")) nil))
+                      ;; Cancel stream 1 while back is non-empty (front=1, back=2).
+                      (rcan (qpack/qpack-apply-decoder-stream (qpack/qpackencres-tbl cb-same)
+                              (qpack/qpack-enc-stream-cancel 1)))
+                      (tcan (qpack/qpackstreamres-tbl rcan))
+                      ;; Eviction guard where front holds min-ref=1 and back holds strictly smaller min-ref=0.
+                      (t-seed (qpack/make-qpacktable 128 128 128 (qpack/qpacktable-size t-back)
+                                (qpack/qpacktable-insert-count t-back) (qpack/qpacktable-dropped-count t-back)
+                                2 16 (qpack/qpacktable-entries t-back)
+                                (put (map) 1 (list (qpack/make-qpacksecref 2 1))) 1 ht))
+                      (t-lo (qpack/qpackencres-tbl (qpack/qpack-encode-section-stream t-seed 1 h1 nil)))
+                      (t-ev (qpack/qpackencres-tbl (qpack/qpack-encode-section-stream t-lo 2 h3 nil)))
+                      ;; Buried max-ric: front=[ric=1], back=[ric=2] followed by 10 newer non-blocking ric=1 refs.
+                      ;; Acking ric=2 raises kr to 2 so the monotonic max-ric upper bound unblocks without rescanning.
+                      (t-bury (qpack-enc-same-stream t-back 1 h1 10))
+                      (t-b1 (qpack-ack-n t-bury 1 1))
+                      (t-b2 (qpack-ack-n t-b1 1 1))
+                      (t-b3 (qpack/qpackencres-tbl (qpack/qpack-encode-section-stream t-b2 1 (list (cons "x-cb-c" "v")) nil))))
+                 (and (fx= (qpack/qpackstreamres-err ri) 0)
+                      (fx= (qpack/qpacktable-known-received ti) 1)
+                      (fx= (qpack/qpacktable-insert-count t-back) 2)
+                      (fx= (qpack/qpacktable-unacked-count t-back) 2)
+                      (fx= (qpack/qpack-table-blocked-count t-back) 1)
+                      (fx> (len (qpack/qpackencres-enc-insts cb-same)) 0)
+                      (fx= (qpack/qpackencres-ric cb-same) 3)
+                      (fx= (qpack/qpacktable-unacked-count (qpack/qpackencres-tbl cb-same)) 3)
+                      (fx= (qpack/qpackencres-ric cb-other) 0)
+                      (fx= (qpack/qpacktable-unacked-count (qpack/qpackencres-tbl cb-other)) 2)
+                      (fx= (qpack/qpackstreamres-err rcan) 0)
+                      (fx= (qpack/qpacktable-unacked-count tcan) 0)
+                      (fx= (map-len (qpack/qpacktable-unacked tcan)) 0)
+                      (fx= (qpack/qpack-table-blocked-count tcan) 0)
+                      (fx= (qpack/qpacktable-insert-count t-ev) 2)
+                      (fx= (qpack/qpacktable-dropped-count t-ev) 0)
+                      (fx= (qpack/qpacktable-unacked-count t-bury) 12)
+                      (fx= (qpack/qpack-table-blocked-count t-bury) 1)
+                      (fx= (qpack/qpack-table-blocked-count t-b1) 1)
+                      (fx= (qpack/qpacktable-known-received t-b1) 1)
+                      (fx= (qpack/qpacktable-known-received t-b2) 2)
+                      (fx= (qpack/qpack-table-blocked-count t-b2) 0)
+                      (fx= (qpack/qpacktable-unacked-count t-b2) 10)
+                      (fx= (qpack/qpack-table-blocked-count t-b3) 1)
+                      (fx= (qpack/qpacktable-unacked-count t-b3) 11)))))
+           ;; 61-bit fixnum wraparound guard on Insert Count Increment via publicly seeded make-qpacktable.
+           (fx-max 1152921504606846975)
+           (fx-min -1152921504606846976)
+           (t-wrap0 (qpack/make-qpacktable 4096 4096 4096 0 fx-min 0 (fx- fx-max 1) 16 (map)
+                      (put (map) 1 (list (qpack/make-qpacksecref fx-max 0) (qpack/make-qpacksecref fx-min 0))) 2 ht))
+           (t-wrap1 (qpack-ack-n t-wrap0 1 1))
+           (r-wrap (qpack/qpack-apply-decoder-stream t-wrap1 (qpack/qpack-enc-ic-inc 1)))
+           (t-inv (qpack/make-qpacktable 4096 4096 4096 0 0 0 5 16 (map)
+                    (put (map) 1 (list (qpack/make-qpacksecref 4 0))) 1 ht))
+           (r-inv (qpack/qpack-apply-decoder-stream t-inv (qpack/qpack-enc-ic-inc 1)))
+           (t-hi (qpack/make-qpacktable 4096 4096 4096 0 fx-max 0 (fx- fx-max 1) 16 (map) (map) 0 ht))
+           (r-hi-ok (qpack/qpack-apply-decoder-stream t-hi (qpack/qpack-enc-ic-inc 1)))
+           (r-hi-ov (qpack/qpack-apply-decoder-stream (qpack/qpackstreamres-tbl r-hi-ok) (qpack/qpack-enc-ic-inc 1)))
+           (wrap-ok (and (fx= (qpack/qpacktable-known-received t-wrap1) fx-max)
+                         (fx= (qpack/qpack-table-blocked-count t-wrap1) 0)
+                         (fx= (qpack/qpackstreamres-err r-wrap) 514)
+                         (fx= (qpack/qpacktable-known-received (qpack/qpackstreamres-tbl r-wrap)) fx-max)
+                         (fx= (qpack/qpack-table-blocked-count (qpack/qpackstreamres-tbl r-wrap)) 0)
+                         (fx= (qpack/qpackstreamres-err r-inv) 514)
+                         (fx= (qpack/qpacktable-known-received (qpack/qpackstreamres-tbl r-inv)) 5)
+                         (fx= (qpack/qpack-table-blocked-count (qpack/qpackstreamres-tbl r-inv)) 0)
+                         (fx= (qpack/qpackstreamres-err r-hi-ok) 0)
+                         (fx= (qpack/qpacktable-known-received (qpack/qpackstreamres-tbl r-hi-ok)) fx-max)
+                         (fx= (qpack/qpackstreamres-err r-hi-ov) 514)
+                         (fx= (qpack/qpacktable-known-received (qpack/qpackstreamres-tbl r-hi-ov)) fx-max))))
+      (and (chk "qpack-unacked-empty-key" ek-ok)
+           (chk "qpack-unacked-preseed-fifo" pre-ok)
+           (chk "qpack-unacked-fifo-rotations-and-soak" fifo-ok)
+           (chk "qpack-unacked-split-front-back-guard" split-ok)
+           (chk "qpack-ici-fixnum-wrap-guard" wrap-ok))))
 )

@@ -349,6 +349,49 @@
          (cert-check c-br (list "have hs0 : staticBound br_k_step_0_prog =" ":= by decide +kernel") nil)
          (res/err-p (ce/cert-for-program bad-p)))))
 
+;; Build `n` sequential `SLet` statements introducing i32 data locals `d0..d<n-1>` followed by `tail`.
+(def- let-data-i32 ((i i64) (n i64) (tail (list ir/Stmt))) -> (list ir/Stmt)
+  (if (fx>= i n)
+    tail
+    (cons (ir/SLet (cat "d" (str i)) (ir/TI32) (ir/XInt (ir/TI32) 0))
+          (let-data-i32 (fx+ i 1) n tail))))
+
+;; Build a sum of data-local references `d0..d<n-1>` (each repeated twice) over `acc`.
+(def- sum-data-vars ((i i64) (n i64) (acc ir/IExpr)) -> ir/IExpr
+  (if (fx>= i n)
+    acc
+    (sum-data-vars (fx+ i 1) n
+      (ir/IAdd acc (ir/IAdd (ir/IVar (cat "d" (str i))) (ir/IVar (cat "d" (str i))))))))
+
+;; Group 5: `site-vars` (`append-uniq`) preserves enclosing loop-counter order, skips duplicates already in
+;; loops or earlier in the index expression, and appends extra i32 variables in first-use order.
+(def- t-cert-emit-site-vars () -> bool
+  (let* ((idx (ir/IMask 2 (ir/IAdd (ir/IVar "lj")
+                            (ir/IAdd (ir/IVar "li")
+                              (sum-data-vars 0 12 (ir/IVar "lj"))))))
+         (body (list (ir/SFor "li" 2
+                       (list (ir/SFor "lj" 2
+                               (let-data-i32 0 12
+                                 (list (ir/SStore (ir/TI32) "buf" idx (ir/XInt (ir/TI32) 1)))))))))
+         (k (ir/make-kernel "sv_k" 32 1 1 (list 48000) 4 4 2 nil 65536
+              (list (ir/make-region "buf" (ir/EI32) 4 16 (ir/KState) "n0"))
+              (list (ir/make-step "n0" (ir/SKFrame) 1 0 body))))
+         (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireIn 0)) nil nil nil))
+         (c (ce/cert-for-program p)))
+    (match c
+      ((res/Ok s)
+       (and (null (cert/cert-source-violations s))
+            (has s "env 0 < 2")
+            (has s "env 1 < 2")
+            (fx< (string-find s "env 0" 0) (string-find s "env 1" 0))
+            (has s "(IExpr.add (IExpr.var 1) (IExpr.add (IExpr.var 0)")
+            (has s "(IExpr.add (IExpr.var 2) (IExpr.var 2))")
+            (has s "(IExpr.add (IExpr.var 13) (IExpr.var 13))")
+            (fx< (string-find s "(IExpr.var 2)" 0) (string-find s "(IExpr.var 3)" 0))
+            (fx< (string-find s "(IExpr.var 3)" 0) (string-find s "(IExpr.var 13)" 0))
+            (not (has s "(IExpr.var 14)"))))
+      (_ nil))))
+
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
-  (first-fail (list (t-graph-validation) (t-core-nodes) (t-biquad-dsp-parity) (t-cert-emit)) 1))
+  (first-fail (list (t-graph-validation) (t-core-nodes) (t-biquad-dsp-parity) (t-cert-emit) (t-cert-emit-site-vars)) 1))
