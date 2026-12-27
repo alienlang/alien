@@ -666,7 +666,8 @@
     (if (fx= lo (u32-max)) (cons (fx+ hi 1) 0) (cons hi (fx+ lo 1))))
 
   ;; Move a completed TransportState's send and recv keys into non-moving wipeable SecretSlots, both or
-  ;; neither: raises when the process has no SecretSlot left.
+  ;; neither. It raises when the process has fewer than three SecretSlots free: two for the keys and one as a guard while it
+  ;; runs.
   (def noise-transport-into-slots ((ts TransportState)) -> (res/Result NoiseSlotTransport str)
     (let* ((scs (transportstate-send-cs ts)) (rcs (transportstate-recv-cs ts))
            (sk (cipherstate-key scs)) (rk (cipherstate-key rcs))
