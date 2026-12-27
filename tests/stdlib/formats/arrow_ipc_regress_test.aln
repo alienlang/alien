@@ -630,7 +630,8 @@
          (= (a/decimal-at a-dec i57) 0)
          (equal (a/list-span a-flst i59) (cons 0 0))
          (equal (a/list-span a-flst (fx- mx 1)) (cons 0 0))
-         (fx= (a/dict-index a-dict i59) -1))))
+         (fx= (a/dict-index a-dict i59) -1)
+         (r/err-p (rd/block-frame "" (m/make-block 1152921504606846968 8 0) -16 (m/default-limits))))))
 
 ;; Builds a multi-block LZ4 frame (FLG in {0x40,0x48,0x60,0x68}, BD=0x40 64KiB) with exact XXH32 header checksum.
 (def- mk-lz4-frame ((flg i64) (decl i64) (blocks (list str))) -> str
@@ -727,6 +728,55 @@
                             (= (a/int-at (at (m/batch-columns (cadr (a/table-batches tbl))) 0) 15) 7)))
            (_ nil))
          (r/err-p (a/read-ipc-limited mixed-ipc lim-tight)))))
+
+;; Appends v as w little-endian bytes (v needs 64 bits only when w is 8).
+(def- push-le ((sb !strbuf) (w i64) (v int)) -> !strbuf
+  (if (or (fx= w 8) (not (fixnump v))) (strbuf-push-u64! sb v)
+    (case w ((1) (strbuf-push-byte! sb v)) ((2) (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8))) (else (strbuf-push-u32! sb v)))))
+
+;; A buffer of entries i .. n - 1 (w bytes each): base + i * step, except v at entry k.
+(def- lane-buf ((i i64) (n i64) (w i64) (base i64) (step i64) (k i64) (v int) (sb !strbuf)) -> m/Buf
+  (if (fx< i n) (lane-buf (fx+ i 1) n w base step k v (push-le sb w (if (fx= i k) v (fx+ base (fx* i step)))))
+    (let ((s (strbuf-to-str sb))) (m/make-buf s 0 (len s)))))
+
+;; True when n indices of w bytes into 100 values pass, and fail with v (100 or above, or negative) at entry k unless
+;; that entry is null.
+(def- lane-ok? ((n i64) (w i64) (k i64) (v int)) -> bool
+  (let* ((e (m/empty-buf)) (nul (m/make-array (m/TNull) 100 100 e e e (vec) nil)) (d (m/make-dict 0 (m/TInt (fx* 8 w) t) (vec nul) 100))
+         (arr (lambda ((x int) (null-k bool)) -> m/Array
+                (m/make-array (m/TNull) n (if null-k 1 0) (if null-k (bitmap-without n k) e) (lane-buf 0 n w 99 0 k x (strbuf-new (fx+ 8 (fx* n w)))) e (vec) d))))
+    (and (r/ok-p (rd/validate-array (funcall arr 0 nil))) (r/err-p (rd/validate-array (funcall arr v nil)))
+         (r/ok-p (rd/validate-array (funcall arr v t))))))
+
+;; A validity bitmap of n entries with only entry k null.
+(def- bitmap-without ((n i64) (k i64)) -> m/Buf
+  (lane-buf 0 (fx+ (fxshr n 3) 1) 1 255 0 (fxshr k 3) (fx- 255 (fxshl 1 (fxand k 7))) (strbuf-new (fx+ 2 (fxshr n 3)))))
+
+;; True when n + 1 list offsets of w bytes pass, and fail when offset k exceeds its successor, drops below its
+;; predecessor or is negative.
+(def- step-ok? ((n i64) (w i64) (k i64)) -> bool
+  (let* ((e (m/empty-buf)) (kid (m/make-array (m/TNull) 1000 1000 e e e (vec) nil))
+         (chk (lambda ((v int)) -> bool
+                (r/ok-p (rd/validate-array (m/make-array (if (fx= w 4) (m/TList) (m/TLargeList)) n 0 e
+                                             (lane-buf 0 (fx+ n 1) w 5 2 k v (strbuf-new (fx+ 16 (fx* n w)))) e (vec kid) nil))))))
+    (and (funcall chk (fx+ 5 (fx* k 2))) (or (fx= k n) (not (funcall chk (fx+ 8 (fx* k 2))))) (or (fx= k 0) (not (funcall chk (fx+ 2 (fx* k 2)))))
+         (not (funcall chk (if (fx= w 4) 4294967295 18446744073709551615))) (not (funcall chk (if (fx= w 4) 2147483648 9223372036854775808))))))
+
+;; True when offsets that pass 2^31 and wrap back below the first one fail, although no single step is negative as a
+;; signed 32-bit difference.
+(def- wrapped-steps-fail? () -> bool
+  (let* ((e (m/empty-buf)) (kid (m/make-array (m/TNull) 1000 1000 e e e (vec) nil))
+         (s (cat (bytes-u32 10) (bytes-u32 2147483653) (bytes-u32 4) (th/rep-strbuf (bytes-u32 6) 7 (strbuf-new 28)))))
+    (and (r/err-p (rd/validate-array (m/make-array (m/TList) 3 0 e (m/make-buf s 0 16) e (vec kid) nil)))
+         (r/err-p (rd/validate-array (m/make-array (m/TList) 9 0 e (m/make-buf s 0 40) e (vec kid) nil))))))
+
+;; Places one bad dictionary index and one bad offset at every position of every length up to hi, for every width.
+(def- lane-sweep? ((n i64) (k i64) (hi i64)) -> bool
+  (cond ((fx> n hi) t)
+        ((fx>= k n) (and (step-ok? n 4 n) (step-ok? n 8 n) (lane-sweep? (fx+ n 1) 0 hi)))
+        (t (and (lane-ok? n 1 k 100) (lane-ok? n 1 k 255) (lane-ok? n 2 k 100) (lane-ok? n 2 k 65535) (lane-ok? n 4 k 100)
+                (lane-ok? n 4 k 2147483648) (lane-ok? n 8 k 100) (lane-ok? n 8 k 18446744073709551615)
+                (step-ok? n 4 k) (step-ok? n 8 k) (lane-sweep? n (fx+ k 1) hi)))))
 
 ;; Builds a multi-block uncompressed LZ4 frame (2 blocks of p1 and p2) for testing raw-packed-loop buckets.
 (def- mk-raw2-lz4 ((p1 str) (p2 str)) -> str
@@ -3101,6 +3151,7 @@
                               (cons "LZ4 reference acceleration and e-2 table fill ratio" (lambda () (lz4-ratio-parity-check?)))
                               (cons "61-bit fixnum wraparound in Arrow Buf/Array accessors" (lambda () (arrow-61bit-wrap-guards?)))
                               (cons "multi-block linked/indep LZ4 frames and 16x/4x offsets" (lambda () (swing234-lz4-and-offsets-check?)))
+                              (cons "dictionary index lanes and offset steps at every position" (lambda () (and (wrapped-steps-fail?) (lane-sweep? 1 0 70))))
                               (cons "high-ratio >64x LZ4 bucket and raw-blocks bucket" (lambda () (high-ratio-lz4-bucket-and-raw-blocks?)))
                               (cons "IPC hardening (dict-count, schema trunc, O(1)-stack check-schema)" (lambda () (ipc-dict-schema-hardening?)))
                               (cons "IPC hardening (concat multi-chunk, padded meta bounds, O(D) dump)" (lambda () (ipc-concat-meta-dump-hardening?)))

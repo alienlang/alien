@@ -54,7 +54,7 @@
       (cond ((or (not (fx= (fxand o 7) 0)) (not (fx= (fxand ml 7) 0)) (not (fx= (fxand bl 7) 0)))
              (r/Err "arrow: unaligned file block"))
             ((or (fx< o 0) (fx< bl 0) (fx< limit 0) (fx> limit (len s))
-                 (fx< ml 8) (fx> ml (m/limits-metadata lim)) (fx> o limit) (fx> ml (fx- limit o)) (fx> bl (fx- (fx- limit o) ml)))
+                 (fx< ml 8) (fx> ml (m/limits-metadata lim)) (fx> ml (fx- limit o)) (fx> bl (fx- (fx- limit o) ml)))
              (r/Err "arrow: file block out of bounds"))
             (t (let* ((w (bytes-u32-at s o)) (cont (fx= w 4294967295)) (pre (if cont 8 4))
                       (n (if cont (bytes-u32-at s (fx+ o 4)) w)))
@@ -88,7 +88,7 @@
   ;; True when job slice [pos, pos + len) lies inside job-src with at least an 8-byte length prefix (overflow-safe).
   (def- job-bounds-ok? ((j Job)) -> bool
     (let* ((s (job-src j)) (sl (len s)) (p (job-pos j)) (n (job-len j)))
-      (and (fx>= p 0) (fx<= p sl) (fx>= n 8) (fx<= n (fx- sl p)))))
+      (and (fx>= p 0) (fx>= n 8) (fx<= n (fx- sl p)))))
 
   ;; Declared uncompressed size of a job: 0 for a raw (-1) buffer, -1 when the slice is out of bounds, the prefix is
   ;; invalid, or the buffer is past the 64 MiB string limit either way.
@@ -529,20 +529,20 @@
   (def- dec-zstd-u8-flat ((xs (list z4/DecSpec)) (out !u8-vec) (wp i64) (tot i64)) -> (? str)
     (if (null xs)
       (if (fx= wp tot) (freeze-u8 out wp) nil)
-      (let* ((sp (car xs)) (s (z4/decspec-src sp)) (pos (z4/decspec-pos sp)) (end (z4/decspec-end sp))
-             (lim (z4/decspec-lim sp)))
-        (match (zstd/decompress-range s pos end lim 134217728)
-          ((r/Err _e) (cond ((fx<= wp 0) nil) ((fx< wp tot) (freeze-u8 out wp)) ((fx> wp 1) (freeze-u8 out (fx- wp 1))) (t nil)))
-          ((r/Ok x)
-           (cond
-             ((not (fx= (len x) lim))
-              (cond ((fx<= wp 0) nil) ((fx< wp tot) (freeze-u8 out wp)) ((fx> wp 1) (freeze-u8 out (fx- wp 1))) (t nil)))
-             ((fx= lim 0) (dec-zstd-u8-flat (cdr xs) out wp tot))
-             ((fx= (u8-vec-len out) 0)
-              (if (null (cdr xs))
-                (if (fx= lim tot) x nil)
-                (dec-zstd-u8-flat (cdr xs) (u8-vec-copy-str (u8-vec-make tot 0) 0 x) lim tot)))
-             (t (dec-zstd-u8-flat (cdr xs) (u8-vec-copy-str out wp x) (fx+ wp lim) tot))))))))
+      (let* ((sp (car xs))
+             (s (z4/decspec-src sp))
+             (pos (z4/decspec-pos sp))
+             (end (z4/decspec-end sp))
+             (lim (z4/decspec-lim sp))
+             (x (match (zstd/decompress-range s pos end lim 134217728) ((r/Ok x0) (if (fx= (len x0) lim) x0 nil)) (_ nil))))
+        (cond
+          ((null x) (cond ((fx<= wp 0) nil) ((fx< wp tot) (freeze-u8 out wp)) ((fx> wp 1) (freeze-u8 out (fx- wp 1))) (t nil)))
+          ((fx= lim 0) (dec-zstd-u8-flat (cdr xs) out wp tot))
+          ((fx= (u8-vec-len out) 0)
+           (if (null (cdr xs))
+             (if (fx= lim tot) x nil)
+             (dec-zstd-u8-flat (cdr xs) (u8-vec-copy-str (u8-vec-make tot 0) 0 x) lim tot)))
+          (t (dec-zstd-u8-flat (cdr xs) (u8-vec-copy-str out wp x) (fx+ wp lim) tot))))))
 
   ;; Decodes one ZSTD bucket into ONE flat str (1-spec up to 64 MiB; multi-spec <= 16 MiB) for zero-copy worker LOS
   ;; transfer; walks block headers AND decodes job 0 before allocating the multi-job slab so hostile RSS stays tiny.
@@ -700,7 +700,7 @@
     (let ((h (body-hdr b)) (i (cur-buf c)))
       (if (fx>= i (m/rbheader-buffer-count h)) (r/Err "arrow: missing buffer")
         (let* ((bf (m/buffer-at h i)) (off (car bf)) (n (cdr bf)) (c2 (skip c 0 1)) (pos (fx+ (body-start b) off)))
-          (cond ((or (fx< off 0) (fx< n 0) (fx> off (body-size b)) (fx> n (fx- (body-size b) off))) (r/Err "arrow: buffer out of bounds"))
+          (cond ((or (fx< off 0) (fx< n 0) (fx> n (fx- (body-size b) off))) (r/Err "arrow: buffer out of bounds"))
                 ((not (fx= (fxand off 7) 0)) (r/Err "arrow: unaligned buffer"))
                 ((or (not read?) (fx= n 0)) (r/Ok (cons (m/empty-buf) c2)))
                 ((and (fx= (cur-mode c) 1) (fx>= (m/rbheader-codec h) 0))
@@ -722,17 +722,17 @@
   ;; True when a view lies inside its string.
   (def buf-ok? ((b m/Buf)) -> bool
     (let ((o (m/buf-off b)) (n (m/buf-len b)))
-      (and (fx>= o 0) (fx>= n 0) (fx<= o (len (m/buf-src b))) (fx<= n (fx- (len (m/buf-src b)) o)))))
+      (and (fx>= o 0) (fx>= n 0) (fx<= n (fx- (len (m/buf-src b)) o)))))
 
   ;; True when bit i of a bitmap view is set (false on forged or out-of-range Buf/index, overflow-safe).
   (def bit-set? ((b m/Buf) (i i64)) -> bool
     (let* ((o (m/buf-off b)) (n (m/buf-len b)) (s (m/buf-src b)) (sl (len s)) (j (fxshr i 3)))
-      (and (fx>= i 0) (fx>= o 0) (fx>= n 0) (fx<= o sl) (fx< j n) (fx< j (fx- sl o))
+      (and (fx>= i 0) (fx>= o 0) (fx< j n) (fx< j (fx- sl o))
            (fx= (fxand (fxshr (byte s (fx+ o j)) (fxand i 7)) 1) 1))))
 
   ;; Index value of width w bytes at p, or -1 when negative, out of bounds, or at least 2^60.
   (def index-at ((s str) (p i64) (w i64) (signed bool)) -> i64
-    (if (or (fx< p 0) (fx> p (len s)) (not (or (fx= w 1) (fx= w 2) (fx= w 4) (fx= w 8))) (fx> w (fx- (len s) p))) -1
+    (if (or (fx< p 0) (not (or (fx= w 1) (fx= w 2) (fx= w 4) (fx= w 8))) (fx> w (fx- (len s) p))) -1
       (case w
         ((1) (let ((x (byte s p))) (if (and signed (fx>= x 128)) -1 x)))
         ((2) (let ((x (bytes-u16-at s p))) (if (and signed (fx>= x 32768)) -1 x)))
@@ -742,49 +742,34 @@
   ;; Offset i of an offsets buffer (4 or 8 bytes wide); -1 when invalid, out of bounds, or overflowing 61-bit offsets.
   (def offset-at ((b m/Buf) (i i64) (w i64)) -> i64
     (let ((o (m/buf-off b)) (n (m/buf-len b)) (s (m/buf-src b)))
-      (let ((sl (len s)))
-        (if (or (not (or (fx= w 4) (fx= w 8))) (fx< i 0) (fx< o 0) (fx< n w)
-                (fx> o sl) (fx> n (fx- sl o)) (fx> i (fx/ (fx- n w) w)))
-          -1
-          (let ((p (fx+ o (fx* i w))))
-            (if (fx= w 4)
-              (let ((x (bytes-u32-at s p))) (if (fx>= x 2147483648) -1 x))
-              (m/u60-at s p)))))))
+      (if (or (not (or (fx= w 4) (fx= w 8))) (fx< i 0) (fx< o 0) (fx< n w)
+              (fx> n (fx- (len s) o)) (fx> i (fxshr (fx- n w) (i64-ctz w))))
+        -1
+        (let ((p (fx+ o (fx* i w))))
+          (if (fx= w 4)
+            (let ((x (bytes-u32-at s p))) (if (fx>= x 2147483648) -1 x))
+            (m/u60-at s p))))))
 
-  ;; Checks remaining int32 offsets at byte offsets q..qend (step 4): nondecreasing and at most lim.
-  (def- offsets32-tail ((s str) (q i64) (qend i64) (prev i64) (lim i64)) -> i64
-    (if (fx>= q qend) prev
-      (let ((x (bytes-u32-at s q)))
-        (if (or (fx< x prev) (fx> x lim)) -1 (offsets32-tail s (fx+ q 4) qend x lim)))))
+  ;; ORs the two offsets at s[p + 4] with their steps from the offsets at s[p]: the top bit of a lane is set when its
+  ;; offset is 2^31 or more or is below its predecessor (a borrow into the next lane needs a step already negative).
+  (defmacro step-bits (s p) `(let ((x# (bytes-u64-at ,s (fx+ ,p 4)))) (u64-or x# (u64- x# (bytes-u64-at ,s ,p)))))
 
-  ;; Checks 16 int32 offsets (64 bytes, 1 cache line) per iteration via 8 unaligned bytes-u64-at loads (2x fewer loads
-  ;; and -O1 bounds checks) with a balanced depth-4 u64-or error tree (zero tag shifts, single branch).
-  (def- offsets32-fast ((s str) (q i64) (qstop i64) (qend i64) (prev i64) (lim i64)) -> i64
-    (if (fx>= q qstop) (offsets32-tail s q qend prev lim)
-      (let* ((up (u64 prev)) (ulim (u64 lim)) (m32 (u64 4294967295))
-             (w0 (bytes-u64-at s q)) (x0 (u64-and w0 m32)) (x1 (u64-shr w0 32))
-             (w1 (bytes-u64-at s (fx+ q 8))) (x2 (u64-and w1 m32)) (x3 (u64-shr w1 32))
-             (d0 (u64-or (u64-or (u64- x0 up) (u64- x1 x0)) (u64-or (u64- x2 x1) (u64- x3 x2))))
-             (w2 (bytes-u64-at s (fx+ q 16))) (x4 (u64-and w2 m32)) (x5 (u64-shr w2 32))
-             (w3 (bytes-u64-at s (fx+ q 24))) (x6 (u64-and w3 m32)) (x7 (u64-shr w3 32))
-             (d1 (u64-or (u64-or (u64- x4 x3) (u64- x5 x4)) (u64-or (u64- x6 x5) (u64- x7 x6))))
-             (w4 (bytes-u64-at s (fx+ q 32))) (x8 (u64-and w4 m32)) (x9 (u64-shr w4 32))
-             (w5 (bytes-u64-at s (fx+ q 40))) (xa (u64-and w5 m32)) (xb (u64-shr w5 32))
-             (d2 (u64-or (u64-or (u64- x8 x7) (u64- x9 x8)) (u64-or (u64- xa x9) (u64- xb xa))))
-             (w6 (bytes-u64-at s (fx+ q 48))) (xc (u64-and w6 m32)) (xd (u64-shr w6 32))
-             (w7 (bytes-u64-at s (fx+ q 56))) (xe (u64-and w7 m32)) (xf (u64-shr w7 32))
-             (d3 (u64-or (u64-or (u64- xc xb) (u64- xd xc)) (u64-or (u64- xe xd) (u64-or (u64- xf xe) (u64- ulim xf)))))
-             (bad (u64-or (u64-or d0 d1) (u64-or d2 d3))))
-        (if (not (u64= (u64-shr bad 63) 0)) -1
-          (let ((nx (u64-and xf 2147483647)))
-            (offsets32-fast s (fx+ q 64) qstop qend (if (fixnump nx) nx 0) lim))))))
+  ;; True when no int32 offset after s[p] up to the last one at end is negative or below its predecessor, given that the
+  ;; offset at p is not negative.
+  (def- steps32-ok? ((s str) (p i64) (end i64)) -> bool
+    (cond
+      ((fx<= (fx+ p 32) end)
+       (if (u64= (u64-and (u64-or (u64-or (step-bits s p) (step-bits s (fx+ p 8)))
+                                  (u64-or (step-bits s (fx+ p 16)) (step-bits s (fx+ p 24)))) 9223372039002259456) 0)
+         (steps32-ok? s (fx+ p 32) end) nil))
+      ((fx<= (fx+ p 8) end) (if (u64= (u64-and (step-bits s p) 9223372039002259456) 0) (steps32-ok? s (fx+ p 8) end) nil))
+      (t (or (fx>= p end) (fx>= (bytes-u32-at s end) (bytes-u32-at s p))))))
 
-  ;; Checks int32 offsets 0..n at p: each below 2^31, nondecreasing and at most limit; returns the last or -1.
+  ;; Checks int32 offsets 0..n at p: each below 2^31, nondecreasing and at most limit; returns the last or -1. The
+  ;; bound on the last offset bounds them all once no step is negative.
   (def- offsets32 ((s str) (p i64) (n i64) (limit i64)) -> i64
-    (let* ((lim (if (fx< limit 2147483647) limit 2147483647))
-           (qend (fx+ p (fxshl (fx+ n 1) 2)))
-           (qstop (fx- qend 60)))
-      (if (fx< lim 0) -1 (offsets32-fast s p qstop qend 0 lim))))
+    (let* ((end (fx+ p (fxshl n 2))) (z (bytes-u32-at s end)))
+      (if (and (fx<= z limit) (fx< (bytes-u32-at s p) 2147483648) (fx< z 2147483648) (steps32-ok? s p end)) z -1)))
 
   ;; Checks the remaining 64-bit offsets after the grouped scan.
   (def- offsets64-tail ((s str) (p i64) (end i64) (prev i64)) -> i64
@@ -818,9 +803,8 @@
   ;; when scan? is nil, performs only the O(1) buffer-length check.
   (def- check-offsets ((o m/Buf) (n i64) (w i64) (limit i64) (what str) (scan? bool)) -> (r/Result bool str)
     (cond ((and (fx= n 0) (fx= (m/buf-len o) 0)) (r/Ok t))
-          ((fx> n (fx- (fx/ (m/buf-len o) w) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
-          ((and scan?
-                (fx< (if (fx= w 4) (offsets32 (m/buf-src o) (m/buf-off o) n limit) (offsets64 (m/buf-src o) (m/buf-off o) n limit)) 0))
+          ((fx> n (fx- (fxshr (m/buf-len o) (i64-ctz w)) 1)) (r/Err (cat "arrow: " what " offsets buffer too short")))
+          ((and scan? (fx< (if (fx= w 4) (offsets32 (m/buf-src o) (m/buf-off o) n limit) (offsets64 (m/buf-src o) (m/buf-off o) n limit)) 0))
            (r/Err (cat "arrow: " what " offsets are decreasing or out of range")))
           (t (r/Ok t))))
 
@@ -910,30 +894,49 @@
             (make-dictseen best bcnt vf (cons (cons cs dcnt) (take-recent rec 7 nil)))))
         (make-dictseen cs dcnt vf nil))))
 
-  ;; Fast 4x-unrolled validator for dense 32-bit dictionary indices in [0, count) (count <= 2^31 - 1).
-  (def- indices32-dense ((s str) (q i64) (qstop i64) (qend i64) (count i64)) -> bool
-    (cond ((fx>= q qstop)
-           (if (fx>= q qend) t
-             (and (fx< (bytes-u32-at s q) count) (indices32-dense s (fx+ q 4) qstop qend count))))
-          (t (let* ((x0 (bytes-u32-at s q)) (x1 (bytes-u32-at s (fx+ q 4)))
-                    (x2 (bytes-u32-at s (fx+ q 8))) (x3 (bytes-u32-at s (fx+ q 12))))
-               (and (fx< x0 count) (fx< x1 count) (fx< x2 count) (fx< x3 count)
-                    (indices32-dense s (fx+ q 16) qstop qend count))))))
+  ;; A 32-bit lane pattern repeated in both halves of a word.
+  (defmacro twice32 (x) `(let ((x# (u64 ,x))) (u64-or x# (u64-shl x# 32))))
 
-  ;; True when every non-null index of a dictionary-encoded array lies in [0, count).
-  (def- indices-ok? ((a m/Array) (w i64) (signed bool) (count i64) (i i64) (n i64)) -> bool
-    (let ((s (m/buf-src (m/array-b1 a))) (base (m/buf-off (m/array-b1 a))) (v (m/array-validity a)) (nn (fx= (m/array-nulls a) 0)))
-      (if (and nn (fx= w 4) (fx= i 0) (fx<= count 2147483647))
-        (let ((qend (fx+ base (fxshl n 2))))
-          (indices32-dense s base (fx- qend 12) qend count))
-        (indices-loop s base w signed count v nn i n))))
+  ;; ORs the packed index lanes at s[q] with their sums with c.
+  (defmacro lane-bits (s q c) `(let ((x# (bytes-u64-at ,s ,q))) (u64-or x# (u64+ x# ,c))))
 
-  ;; Scans indices i..n-1 (skipping null entries).
-  (def- indices-loop ((s str) (base i64) (w i64) (signed bool) (count i64) (v m/Buf) (nn bool) (i i64) (n i64)) -> bool
-    (or (fx= i n)
-        (and (or (and (not nn) (not (bit-set? v i)))
-                 (let ((x (index-at s (fx+ base (fx* i w)) w signed))) (and (fx>= x 0) (fx< x count))))
-             (indices-loop s base w signed count v nn (fx+ i 1) n))))
+  ;; Skips groups of 64 and then 8 bytes of index lanes in s[q .. end) while every lane is below its limit, which is at
+  ;; most half the lane range: each lane of c32 holds half - limit, so neither the lane nor its sum has the top bit in
+  ;; h32. The last group may overlap checked lanes, so end - q must start at 8 or more. Returns the first failing group.
+  (def- skip-lanes ((s str) (q i64) (end i64) (c32 i64) (h32 i64)) -> i64
+    (let ((c (twice32 c32)) (h (twice32 h32)))
+      (cond
+        ((fx<= (fx+ q 64) end)
+         (if (u64= (u64-and (u64-or (u64-or (u64-or (lane-bits s q c) (lane-bits s (fx+ q 8) c))
+                                            (u64-or (lane-bits s (fx+ q 16) c) (lane-bits s (fx+ q 24) c)))
+                                    (u64-or (u64-or (lane-bits s (fx+ q 32) c) (lane-bits s (fx+ q 40) c))
+                                            (u64-or (lane-bits s (fx+ q 48) c) (lane-bits s (fx+ q 56) c)))) h) 0)
+           (skip-lanes s (fx+ q 64) end c32 h32) q))
+        ((fx<= (fx+ q 8) end) (if (u64= (u64-and (lane-bits s q c) h) 0) (skip-lanes s (fx+ q 8) end c32 h32) q))
+        ((fx>= q end) end)
+        (t (skip-lanes s (fx- end 8) end c32 h32)))))
+
+  ;; Scans the w-byte indices at p .. end, entry i first; an entry not below lim is an error unless it is null. A
+  ;; negative index reads as unsigned and so exceeds lim.
+  (def- indices-loop ((s str) (p i64) (end i64) (w i64) (lim i64) (v m/Buf) (nn bool) (i i64)) -> bool
+    (cond
+      ((fx>= p end) t)
+      ((or (let ((x (index-at s p w nil)))
+             (and (fx>= x 0) (fx< x lim)))
+           (and (not nn) (not (bit-set? v i))))
+       (indices-loop s (fx+ p w) end w lim v nn (fx+ i 1)))
+      (t nil)))
+
+  ;; True when every non-null index of a dictionary-encoded array of n entries over buffer b1 lies in [0, count).
+  (def- indices-ok? ((a m/Array) (b1 m/Buf) (w i64) (signed bool) (count i64) (n i64)) -> bool
+    (let* ((s (m/buf-src b1)) (p (m/buf-off b1)) (end (fx+ p (fx* n w)))
+           (half (if (fx= w 8) count (fxshl 1 (fx- (fxshl w 3) 1)))) (lim (if (and signed (fx> count half)) half count))
+           (q (if (and (fx< w 8) (fx<= lim half) (fx>= (fx- end p) 8))
+                (let* ((u (case w ((4) 1) ((1) 16843009) (else 65537))) (c (fx* u (fx- half lim))) (h (fx* u half)))
+                  (skip-lanes s p end c h))
+                p)))
+      (or (fx>= q end)
+          (indices-loop s q end w lim (m/array-validity a) (fx= (m/array-nulls a) 0) (fxshr (fx- q p) (i64-ctz w))))))
 
   ;; Validates the indices buffer of a dictionary-encoded array against its dictionary (scan? nil skips O(N) range scan).
   ;; Untrusted callers set check-dict? true to verify chunk sums; reader-loaded opaque Dicts skip the O(C) recount.
@@ -942,11 +945,11 @@
       ((m/TInt bits signed)
        (if (not (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64)))
          (r/Err "arrow: invalid dictionary index type")
-         (let ((w (fxshr bits 3)) (n (m/array-length a))
+         (let ((w (fxshr bits 3)) (n (m/array-length a)) (b1 (m/array-b1 a))
                (cnt (if check-dict? (dict-total d) (m/dict-count d))))
            (cond ((fx< cnt 0) (r/Err "arrow: invalid dictionary chunk count"))
-                 ((fx> n (fx/ (m/buf-len (m/array-b1 a)) w)) (r/Err "arrow: dictionary indices buffer too short"))
-                 ((and scan? (not (indices-ok? a w signed cnt 0 n))) (r/Err "arrow: dictionary index out of range"))
+                 ((fx> n (fxshr (m/buf-len b1) (i64-ctz w))) (r/Err "arrow: dictionary indices buffer too short"))
+                 ((and scan? (not (indices-ok? a b1 w signed cnt n))) (r/Err "arrow: dictionary index out of range"))
                  (t (r/Ok t))))))
       (_ (r/Err "arrow: invalid dictionary index type"))))
 
@@ -1087,7 +1090,7 @@
       (cond
         ((fx= n 0) (r/Ok t))
         ((and (null d) (match (m/array-type a) ((m/TNull) t) (_ nil))) (r/Ok t))
-        ((fx= (m/buf-len v) 0) (if (fx= nulls 0) (r/Ok t) (r/Err "arrow: validity bitmap too short")))
+        ((and (fx= (m/buf-len v) 0) (fx= nulls 0)) (r/Ok t))
         ((fx< (m/buf-len v) (bitmap-bytes n)) (r/Err "arrow: validity bitmap too short"))
         (t (let* ((s (m/buf-src v)) (base (m/buf-off v)) (full (fxshr n 3)) (rem (fxand n 7))
                   (ones0 (popcnt-bytes s base (fx+ base full) 0))

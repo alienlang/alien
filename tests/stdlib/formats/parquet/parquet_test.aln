@@ -1032,6 +1032,28 @@
        (with-pq-col0 (c (dict-file phys codec 10 72 12)) (fx= (pq/column-count c) 72))
        (all-call! open-read-err? (dict-oob phys codec 10 72 12 2 10) (dict-oob phys codec 10 72 12 6 10))))
 
+;; Reads n dictionary entries of width wd over 10 values and compares each one, then rejects index 10 at the last row.
+(def- dict-width-ok? ((phys i64) (codec i64) (n i64) (wd i64)) -> bool
+  (and (with-pq-col0 (c (dict-file phys codec 10 n wd)) (dict-vals-ok? c phys 0 n))
+       (open-read-err? (dict-oob phys codec 10 n wd (fx- n 1) 10))))
+
+;; True when entries i .. n - 1 of c repeat the 10 dictionary values of dict-file.
+(def- dict-vals-ok? ((c pq/Column) (phys i64) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (let ((k (fxmod i 10)))
+        (and (case phys
+               ((1) (= (pq/column-int c i) (i32-edge-val k)))
+               ((2) (= (pq/column-int c i) (fx+ 1000 (fx* k 1000000007))))
+               (else (f64= (pq/column-float c i) (mc-f64-val 100 k))))
+             (dict-vals-ok? c phys (fx+ i 1) n)))))
+
+;; Runs dict-width-ok? for INT32, INT64 and DOUBLE at widths wd .. 32: a one-entry page shorter than one 7-byte load, a
+;; compressed page whose last indices end at the buffer end, and an uncompressed page inside a longer file.
+(def- dict-widths-ok? ((wd i64)) -> bool
+  (or (fx> wd 32)
+      (and (all-rows! dict-width-ok? (1 1 1 wd) (2 1 1 wd) (5 1 1 wd) (1 1 37 wd) (2 1 37 wd) (5 1 37 wd) (1 0 21 wd) (2 0 21 wd) (5 0 21 wd))
+           (dict-widths-ok? (fx+ wd 1)))))
+
 ;; Verifies INT32 dictionary across widths 1, 4, 7, 8, 10, 11, 13, 14, 15, 16 + OOB, RLE-OOB, dn=0, and end < len(s).
 (def- dict-i32-widths-and-edges-ok? () -> bool
   (let* ((chk-w (lambda ((wd i64)) -> bool
@@ -1049,6 +1071,7 @@
          ;; Opus M11: uncompressed 127-row INT32 PLAIN page (15*8 + 7 tail)
          (f127 (plain-1col 1 0 127 (v1-plain-page 127 (i32-edge-body 0 127) 0))))
     (and (all-funcall! chk-w 1 4 7 8 10 11 13 14 15 16)
+         (dict-widths-ok? 4)
          (all-rows! dict-w12-eof-and-oob-ok? (1 1) (2 1) (5 1))
          (all-call! open-read-err? (mk-dict-num-file 1 0 10 20 4 -1 0 12 nil) (dict-file 1 0 0 10 4) f-trunc)
          (fx= (i64-vec-ref w12-out 3) 1536)
