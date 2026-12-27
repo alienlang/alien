@@ -760,28 +760,34 @@
              (else (if (fx= c (slice-none)) (slice-parts ps (fx+ i 1) part a b v) (pr-err (unexpected-msg ps i "':' or ']'")))))))
         (t (pr-err (unexpected-msg ps i "a number, ':' or ']'"))))))
 
+  ;; A single bare field needs no token page or Pratt continuation.
+  (def- bare-field? ((s str) (n i64) (max-depth i64)) -> bool
+    (and (fx>= max-depth 0) (fx> n 0) (_cu/id-start? (byte s 0)) (fx= (id-end s 1 n) n)))
+
   ;; Parses a whole expression (at most max-bytes bytes, nesting at most max-depth), with the jmespath.py 1.0.1 grammar
   ;; when compat.
   (def jm-parse ((s str) (max-bytes i64) (max-depth i64) (compat bool)) -> (res/Result Jm str)
     (let ((n (len s)))
-      (if (fx> n max-bytes)
-        (res/Err (cat "jmespath: syntax error: expression exceeds " (str max-bytes) " bytes"))
-        ;; 16B/token capped at 128 tokens (<=2048B payload/page; builder cap starts at <=2056B and can double to <=4080B on dense 1-byte tokens).
-        ;; Clamp max-depth to 2^30: depth grows <=1/byte and strings cap <2^29 B, so 2^30 is unobservable yet 21 bits below fixnum max.
-        (let* ((c0 (fx+ (fxshr n 1) 16))
-               (cap (fx+ (fxshl (if (fx> c0 128) 128 c0) 4) 8))
-               (md (cond ((fx> max-depth 1073741824) 1073741824) ((fx< max-depth 0) 0) (t max-depth)))
-               (ko0 (fxshl (fxor (fxshl md 1) (if compat 1 0)) 8)))
-          (bind ((ps Ps) (le (? str))) (lex-loop s 0 (strbuf-new cap) ko0 nil nil nil 0)
-            (cond
-              ((not (null le)) (res/Err le))
-              ((fx< max-depth 0) (res/Err (depth-err max-depth)))
-              (t
-               (bind ((nd Jm) (j i64) (e (? str))) (p-run ps 0 0 (JmCurrent) nil)
-                 (cond
-                   ((not (null e)) (res/Err e))
-                   ((fx= (kind-at ps j) 0) (res/Ok nd))
-                   (t (res/Err (syn (pos-at ps j) "unexpected token, expected the end of the expression"))))))))))))
+      (cond
+        ((fx> n max-bytes) (res/Err (cat "jmespath: syntax error: expression exceeds " (str max-bytes) " bytes")))
+        ((bare-field? s n max-depth) (res/Ok (JmField s)))
+        (t
+         ;; 16B/token capped at 128 tokens (<=2048B payload/page; builder cap starts at <=2056B and can double to <=4080B on dense 1-byte tokens).
+         ;; Clamp max-depth to 2^30: depth grows <=1/byte and strings cap <2^29 B, so 2^30 is unobservable yet 21 bits below fixnum max.
+         (let* ((c0 (fx+ (fxshr n 1) 16))
+                (cap (fx+ (fxshl (if (fx> c0 128) 128 c0) 4) 8))
+                (md (cond ((fx> max-depth 1073741824) 1073741824) ((fx< max-depth 0) 0) (t max-depth)))
+                (ko0 (fxshl (fxor (fxshl md 1) (if compat 1 0)) 8)))
+           (bind ((ps Ps) (le (? str))) (lex-loop s 0 (strbuf-new cap) ko0 nil nil nil 0)
+             (cond
+               ((not (null le)) (res/Err le))
+               ((fx< max-depth 0) (res/Err (depth-err max-depth)))
+               (t
+                (bind ((nd Jm) (j i64) (e (? str))) (p-run ps 0 0 (JmCurrent) nil)
+                  (cond
+                    ((not (null e)) (res/Err e))
+                    ((fx= (kind-at ps j) 0) (res/Ok nd))
+                    (t (res/Err (syn (pos-at ps j) "unexpected token, expected the end of the expression")))))))))))))
 
   ;; Pushes two child nodes onto the AST depth worklist at depth d1.
   (def- push2 ((l Jm) (r Jm) (d1 i64) (rest (list (pair Jm i64)))) -> (list (pair Jm i64))
@@ -1027,10 +1033,24 @@
   (def- push-map-val ((acc (list jp/JVal)) (_k str) (val jp/JVal)) -> (list jp/JVal)
     (cons val acc))
 
+  ;; Fast scan for scalar-only arrays. Nested containers use the worklist walk.
+  (def- vsize-flat-array? ((xs (vec jp/JVal)) (i i64)) -> bool
+    (or (fx< i 0)
+      (match (at xs i)
+        ((jp/JArr _) nil)
+        ((jp/JObj _) nil)
+        (_ (vsize-flat-array? xs (fx- i 1))))))
+
   ;; Logical node count of v (shared subtrees counted per occurrence), stopping once it passes cap.
   (def vsize ((v jp/JVal) (cap i64)) -> i64
     (match v
-      ((jp/JArr xs) (if (fx= (len xs) 0) 1 (vsize-loop (push-vec xs 0 nil) 1 cap)))
+      ((jp/JArr xs)
+       (let* ((n (vec-len xs)) (sz (fx+ n 1)))
+         (cond
+           ((fx<= cap 0) 1)
+           ((fx> sz cap) (fx+ cap 1))
+           ((vsize-flat-array? xs (fx- n 1)) sz)
+           (t (vsize-loop (push-vec xs 0 nil) 1 cap)))))
       ((jp/JObj m)
        (let ((sz (fx+ 1 (len m))))
          (cond

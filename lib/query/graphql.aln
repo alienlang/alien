@@ -78,9 +78,12 @@
   (struct GqlOpts (cap-bytes i64) (cap-tokens i64) (cap-depth i64) (cap-nodes i64) (cap-aliases i64)
     (cap-dirs i64) (cap-cost i64))
 
+  ;; Shared default input and output byte cap.
+  (defmacro default-bytes () 67108864)
+
   ;; Defaults: 64 MiB, 200,000 tokens, nesting 128, 200,000 nodes, 1,000 aliases, 200 directives, cost 10,000.
   (def gql-default-opts () -> GqlOpts
-    (make-gqlopts 67108864 200000 128 200000 1000 200 10000))
+    (make-gqlopts (default-bytes) 200000 128 200000 1000 200 10000))
 
   ;; Builds options from seven limits, each clamped to its hard ceiling (64 MiB, 2^24 tokens, nesting 512, 2^25
   ;; nodes, 2^24 aliases, 65,536 directives, cost 2^53 - 1); never raises.
@@ -408,7 +411,12 @@
   (defmacro g-tok-start? (b)
     `(let ((b# ,b)) (and (fx> b# 32) (not (fx= b# 44)) (not (fx= b# 35)) (not (fx= b# 239)))))
 
-  ;; Advances past token ending at end, fast-pathing 0B/1B/2B separators inline and 8B SWAR g-skip-ws-run for runs.
+  ;; Accounts for the new token count after scanning comments, BOMs or longer whitespace runs.
+  (def- g-adv-ignored ((c FastPx) (s str) (i i64) (n i64) (ht i64)) -> (values i64 str)
+    (bind ((p i64) (err str)) (g-skip-ignored c s i n)
+      (if (fx< p 0) (values -1 err) (values (fxor p ht) ""))))
+
+  ;; Advances past a token, keeping the common zero-, one- and two-byte separators inline.
   (def- g-adv ((c FastPx) (st i64) (end i64)) -> (values i64 str)
     (let ((tok (fx+ (fxshr st 27) 1)))
       (if (fx> tok (fastpx-tokens c))
@@ -421,22 +429,14 @@
                 ((g-tok-start? b) (values (fxor end ht) ""))
                 ((or (fx= b 32) (fx= b 44) (fx= b 10) (fx= b 9) (fx= b 13))
                  (let ((e1 (fx+ end 1)))
-                   (cond
-                     ((fx>= e1 n) (values (fxor n ht) ""))
-                     ((g-tok-start? (byte s e1)) (values (fxor e1 ht) ""))
-                     ((and (fx= (byte s e1) 32) (fx< (fx+ e1 1) n) (g-tok-start? (byte s (fx+ e1 1))))
-                      (values (fxor (fx+ e1 1) ht) ""))
-                     (t
-                      (let ((j (g-skip-ws-run s e1 n)))
-                        (if (fx>= j n)
-                          (values (fxor n ht) "")
-                          (let ((b2 (byte s j)))
-                            (if (and (not (fx= b2 35)) (not (fx= b2 239)))
-                              (values (fxor j ht) "")
-                              (bind ((p i64) (err str)) (g-skip-ignored c s j n)
-                                (if (fx< p 0) (values -1 err) (values (fxor p ht) "")))))))))))
-                (t (bind ((p i64) (err str)) (g-skip-ignored c s end n)
-                     (if (fx< p 0) (values -1 err) (values (fxor p ht) "")))))))))))
+                   (if (fx>= e1 n)
+                     (values (fxor n ht) "")
+                     (let ((b1 (byte s e1)) (e2 (fx+ e1 1)))
+                       (cond
+                         ((g-tok-start? b1) (values (fxor e1 ht) ""))
+                         ((and (fx= b1 32) (fx< e2 n) (g-tok-start? (byte s e2))) (values (fxor e2 ht) ""))
+                         (t (g-adv-ignored c s e1 n ht)))))))
+                (t (g-adv-ignored c s end n ht)))))))))
 
   ;; Macro: advances past a single-byte punctuator at st (zero extra _rmv helper function).
   (defmacro g-adv1 (c st) `(let ((st# ,st)) (g-adv ,c st# (fx+ (g-pos st#) 1))))
@@ -1652,7 +1652,7 @@
 
   ;; Parses src under the default limits.
   (def (gql-parse a) ((src a)) -> (res/Result GqlDoc str)
-    (gql-parse-opts src (gql-default-opts)))
+    (if (stringp src) (parse-src (cast src) (gql-default-opts)) (res/Err "graphql: input must be a string")))
 
   ;; Strictly O(1) bounded check (at most 16 cons steps, zero len calls) for large multi-definition documents (>= 16 defs).
   (def- many-defs? ((ds (list ast/GDef)) (k i64)) -> bool
@@ -1664,9 +1664,9 @@
       (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")"))
       (res/Ok (strbuf-to-str sb))))
 
-  ;; Prints doc canonically in a single cap-checked pass, stopping immediately if output exceeds max-bytes of o.
-  (def gql-print-opts ((doc GqlDoc) (o GqlOpts)) -> (res/Result str str)
-    (let* ((so (opts-of o)) (defs (gqldoc-defs doc)) (cap (gqlopts-cap-bytes so)))
+  ;; Prints a document in a single pass with an already-validated cap.
+  (def- print-capped ((doc GqlDoc) (cap i64)) -> (res/Result str str)
+    (let ((defs (gqldoc-defs doc)))
       (cond
         ((null defs) (res/Ok ""))
         ((fx<= cap 0) (res/Err (cat "graphql: output exceeds max-bytes (" (str cap) ")")))
@@ -1675,9 +1675,13 @@
                 (init (if (fx< cap est) (fx+ cap 1) est)))
            (g-finish-print (e-defs defs 0 nil cap (strbuf-new init)) cap))))))
 
+  ;; Prints doc canonically with the byte cap from sanitized options.
+  (def gql-print-opts ((doc GqlDoc) (o GqlOpts)) -> (res/Result str str)
+    (print-capped doc (gqlopts-cap-bytes (opts-of o))))
+
   ;; Prints doc canonically (graphql-js 16 layout, reparsing to an equal document) under the 64 MiB output cap.
   (def gql-print ((doc GqlDoc)) -> (res/Result str str)
-    (gql-print-opts doc (gql-default-opts)))
+    (print-capped doc (default-bytes)))
 
   ;; Prints doc with every optional Ignored character removed (equal to graphql-js stripIgnoredCharacters of the
   ;; canonical print) in a single cap-checked pass under the 64 MiB cap.
@@ -1685,7 +1689,7 @@
     (let ((defs (gqldoc-defs doc)))
       (if (null defs)
         (res/Ok "")
-        (g-finish-print (c-defs defs nil nil 67108864 (strbuf-new 768)) 67108864))))
+        (g-finish-print (c-defs defs nil nil (default-bytes) (strbuf-new 768)) (default-bytes)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Inspection and structural equality

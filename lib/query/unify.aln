@@ -334,47 +334,46 @@
   ;; Cycle-safe variable dereferencing (walk) and DAG-safe exact occurs check
   ;; ---------------------------------------------------------------------------
 
-  ;; Outcome of walking a top-level TVar chain.
-  (data WalkRes
-    (WOk (term Term) (steps i64))
-    (WErr (msg str)))
+  ;; Walk result in registers: dereferenced term, steps remaining, and an optional limit error.
+  (type WalkRes (values Term i64 (? str)))
 
-  ;; Follows TVar chains of length >= 2 using an affine !map for in-place cycle tracking.
+  ;; Follows longer TVar chains using an affine !map for in-place cycle tracking.
   (def- walk-term-seen ((b (map int Term)) (tm Term) (seen (!map int bool)) (steps i64)) -> WalkRes
     (if (fx<= steps 0)
-      (WErr "unify: max-steps exceeded")
+      (values tm steps "unify: max-steps exceeded")
       (match tm
         ((TVar id)
          (if (has seen id)
-           (WErr "unify: cyclic substitution detected")
+           (values tm steps "unify: cyclic substitution detected")
            (let ((nxt (get b id)))
              (if (null nxt)
-               (WOk tm (fx- steps 1))
+               (values tm (fx- steps 1) nil)
                (walk-term-seen b nxt (put seen id t) (fx- steps 1))))))
-        (_ (WOk tm steps)))))
+        (_ (values tm steps nil)))))
 
-  ;; Dereferences top-level TVar chains with zero map allocation for non-TVar, unbound, 1-hop, and 2-hop chains.
+  ;; Dereferences top-level TVar chains, allocating a visited map only to follow a third variable.
   (def- walk-term ((b (map int Term)) (tm Term) (steps i64)) -> WalkRes
     (if (fx<= steps 0)
-      (WErr "unify: max-steps exceeded")
+      (values tm steps "unify: max-steps exceeded")
       (match tm
         ((TVar id0)
-         (let ((v0 (get b id0)))
-           (if (null v0)
-             (WOk tm (fx- steps 1))
-             (let ((s1 (fx- steps 1)))
-               (if (fx<= s1 0)
-                 (WErr "unify: max-steps exceeded")
-                 (match v0
-                   ((TVar id1)
-                    (if (= id1 id0)
-                      (WErr "unify: cyclic substitution detected")
-                      (let ((v1 (get b id1)))
-                        (if (null v1)
-                          (WOk v0 (fx- s1 1))
-                          (walk-term-seen b v1 (put (put (map) id0 t) id1 t) (fx- s1 1))))))
-                   (_ (WOk v0 s1))))))))
-        (_ (WOk tm steps)))))
+         (let ((v0 (get b id0)) (s1 (fx- steps 1)))
+           (cond
+             ((null v0) (values tm s1 nil))
+             ((fx<= s1 0) (values v0 s1 "unify: max-steps exceeded"))
+             (t (match v0
+                  ((TVar id1)
+                   (if (= id1 id0)
+                     (values v0 s1 "unify: cyclic substitution detected")
+                     (let ((v1 (get b id1)) (s2 (fx- s1 1)))
+                       (cond
+                         ((null v1) (values v0 s2 nil))
+                         ((fx<= s2 0) (values v1 s2 "unify: max-steps exceeded"))
+                         (t (match v1
+                              ((TVar _) (walk-term-seen b v1 (put (put (map) id0 t) id1 t) s2))
+                              (_ (values v1 s2 nil))))))))
+                  (_ (values v0 s1 nil)))))))
+        (_ (values tm steps nil)))))
 
   ;; Outcome of DAG-safe occurs check.
   (data OccRes
@@ -545,12 +544,12 @@
          (if (fx> d md)
            (ULimit "unify: max-depth exceeded")
            (let ((b (subst-bindings s)))
-             (match (walk-term b (eqitem-lhs it) (fx- steps 1))
-               ((WErr e) (ULimit e))
-               ((WOk l1 st1)
-                (match (walk-term b (eqitem-rhs it) st1)
-                  ((WErr e) (ULimit e))
-                  ((WOk r1 st2)
+             (bind ((l1 Term) (st1 i64) (e1 (? str))) (walk-term b (eqitem-lhs it) (fx- steps 1))
+               (if (not (null e1))
+                 (ULimit e1)
+                 (bind ((r1 Term) (st2 i64) (e2 (? str))) (walk-term b (eqitem-rhs it) st1)
+                   (if (not (null e2))
+                     (ULimit e2)
                    (match l1
                      ((TVar vl)
                       (match r1
@@ -1049,16 +1048,16 @@
 
   ;; Looks up candidate clauses matching goal g after dereferencing top-level variables.
   (def- clauses-for-goal ((prog SldProgram) (g Term) (s Subst) (steps i64)) -> (r/Result (pair (list Clause) i64) str)
-    (match (walk-term (subst-bindings s) g steps)
-      ((WErr e) (r/Err e))
-      ((WOk g1 st1)
-       (let ((k (term-key g1)))
-         (if (equal k "")
-           (r/Ok (cons (sldprogram-clauses prog) st1))
-           (let ((idx (sldprogram-index prog)))
-             (if (null (get idx ""))
-               (r/Ok (cons (get idx k) st1))
-               (r/Ok (cons (filter-clauses-key (sldprogram-clauses prog) k nil) st1)))))))))
+    (bind ((g1 Term) (st1 i64) (e (? str))) (walk-term (subst-bindings s) g steps)
+      (if (not (null e))
+        (r/Err e)
+        (let ((k (term-key g1)))
+          (if (equal k "")
+            (r/Ok (cons (sldprogram-clauses prog) st1))
+            (let ((idx (sldprogram-index prog)))
+              (if (null (get idx ""))
+                (r/Ok (cons (get idx k) st1))
+                (r/Ok (cons (filter-clauses-key (sldprogram-clauses prog) k nil) st1)))))))))
 
   ;; Self-tail-recursive bounded SLD resolution loop (bt?=t pops next choicepoint; O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- sld-loop ((prog SldProgram) (bt? bool) (goals (list Term)) (clauses (list Clause))

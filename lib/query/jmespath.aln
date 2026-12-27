@@ -44,7 +44,7 @@
   (def default-jm-opts () -> JmOpts
     (make-jmopts 65536 256 10000000 10000000 nil))
 
-  ;; Shared constants, small-int cache 0..32, cached immutable Ok results, result-size cap and pre-clamped budget.
+  ;; Shared constants, plan-specific small-int caches 0..128, cached immutable Ok results, result-size cap and pre-clamped budget.
   (struct Cx (null jp/JVal) (tru jp/JVal) (fls jp/JVal) (empty-arr jp/JVal) (ints (vec jp/JVal))
     (ok-null (res/Result jp/JVal str)) (ok-tru (res/Result jp/JVal str)) (ok-fls (res/Result jp/JVal str))
     (ok-empty (res/Result jp/JVal str)) (ok-ints (vec (res/Result jp/JVal str)))
@@ -76,6 +76,10 @@
   (def- int-jval ((cx Cx) (n i64)) -> jp/JVal
     (if (and (fx>= n 0) (fx<= n 128)) (at (cx-ints cx) n) (jp/JInt n)))
 
+  ;; Builds cached boxed integers only for plans that return them directly.
+  (def- make-ok-ints ((i i64) (out (!vec (res/Result jp/JVal str)))) -> (vec (res/Result jp/JVal str))
+    (if (fx> i 128) out (make-ok-ints (fx+ i 1) (put out i (res/Ok (jp/JInt i))))))
+
   ;; Compiles an expression under the default caps.
   (def jmes-compile ((expr str)) -> (res/Result JmQuery str)
     (jmes-compile-opts expr (default-jm-opts)))
@@ -90,14 +94,18 @@
                 (tr (jp/JBool t))
                 (fl (jp/JBool nil))
                 (ea (jp/JArr (vec)))
-                (ints (ps/jp-make-int-cache 0 (vec-make 129 nl)))
+                (deep (ps/ast-deep? ast))
+                (plan (if deep (ps/fb-plan ast) (ps/compile-plan ast compat)))
+                (tag (ps/jmplan-tag plan))
+                ;; Multi-select hashes use raw integers. Length, sum, and filter counts use boxed results.
+                (ints (if (fx= tag 10) (ps/jp-make-int-cache 0 (vec-make 129 nl)) (vec)))
                 (ok-nl (res/Ok nl))
-                (ok-ints (ps/jp-make-ok-int-cache ints 0 (vec-make 129 ok-nl)))
+                (ok-ints (if (or (fx= tag 3) (fx= tag 4) (fx= tag 8))
+                           (make-ok-ints 0 (vec-make 129 ok-nl))
+                           (vec)))
                 (cx (make-cx nl tr fl ea ints ok-nl (res/Ok tr) (res/Ok fl) (res/Ok ea) ok-ints
                              (ps/jp-clamp (jmopts-max-steps opts) 1000000000)
-                             (ps/jp-clamp (jmopts-max-nodes opts) 1000000000) compat))
-                (deep (ps/ast-deep? ast))
-                (plan (if deep (ps/fb-plan ast) (ps/compile-plan ast compat))))
+                             (ps/jp-clamp (jmopts-max-nodes opts) 1000000000) compat)))
            (res/Ok (make-jmquery expr ast plan cx deep)))))))
 
   ;; Evaluates a compiled expression against doc using its specialized plan when applicable.
