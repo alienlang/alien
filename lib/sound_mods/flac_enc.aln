@@ -11,8 +11,8 @@
 ;;; order choice, error-feedback quantization); the residual coder picks the partition order and each partition's
 ;;; Rice parameter (RICE2 when a parameter exceeds 14, an escape when raw bits are cheaper). Residuals are
 ;;; computed with the decoder's exact integer arithmetic and any predictor whose residual leaves the RFC 9639
-;;; 32-bit range is rejected. Output goes through a big-endian bit writer whose bulk residual loop writes whole
-;;; words into one strbuf per subframe; STREAMINFO carries the real MD5, frame sizes and block sizes.
+;;; 32-bit range is rejected. Output goes through a big-endian bit writer that packs two or four codes per 64-bit
+;;; store into one byte vector per subframe; STREAMINFO carries the real MD5, frame sizes and block sizes.
 
 (module flac_enc
   (export FlacEncOpts make-flacencopts flacencopts-level flacencopts-blocksize flacencopts-stereo
@@ -124,43 +124,11 @@
                       (flacencopts-md5 o) padding comments seek-every (flacencopts-subframes o) (flacencopts-threads o)))
 
   ;; Bit writer
+  ;; A subframe is written into one zero-filled u8-vec sized from its plan, whose bit count is an upper bound. A bit
+  ;; position bp names the next bit, and every bit from bp on is zero, so a run of zeros only moves bp.
 
-  ;; Pending output: finished chunks (newest first) and up to 31 pending bits, right-aligned.
+  ;; Pending output: finished chunks (newest first) and up to 7 pending bits, right-aligned.
   (struct BitW (chunks (list str)) (acc i64) (an i64))
-
-  ;; Byte-swaps a 32-bit word (strbuf-push-u32! writes little-endian).
-  (defmacro bswap32 (x)
-    `(let ((x# ,x))
-       (fxor (fxor (fxshl (fxand x# 255) 24) (fxshl (fxand x# 65280) 8)) (fxor (fxand (fxshr x# 8) 65280) (fxand (fxshr x# 24) 255)))))
-
-  ;; Appends the w low bits of v (w <= 28) to a writer.
-  (def- bw-put ((b BitW) (v i64) (w i64)) -> BitW
-    (let* ((a (fxor (fxshl (bitw-acc b) w) (fxand v (fx- (fxshl 1 w) 1)))) (n (fx+ (bitw-an b) w)))
-      (if (fx< n 32) (make-bitw (bitw-chunks b) a n)
-        (let ((r (fx- n 32)))
-          (make-bitw (cons (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (bswap32 (fxshr a r)))) (bitw-chunks b))
-                     (fxand a (fx- (fxshl 1 r) 1)) r)))))
-
-  ;; Appends w low bits of v for any w <= 56.
-  (def- bw-put-wide ((b BitW) (v i64) (w i64)) -> BitW
-    (if (fx<= w 28) (bw-put b v w) (bw-put (bw-put b (fxshr v 28) (fx- w 28)) (fxand v 268435455) 28)))
-
-  ;; Zero-pads to a byte boundary and returns every byte written.
-  (def- bw-bytes ((b BitW)) -> str
-    (let* ((pad (fxand (fx- 8 (fxand (bitw-an b) 7)) 7)) (a (fxshl (bitw-acc b) pad)) (n (fx+ (bitw-an b) pad)))
-      (bytes-concat (reverse (cons (tail-bytes a n (strbuf-new 4)) (bitw-chunks b))))))
-
-  ;; The n / 8 pending bytes of a (n a multiple of 8, below 32), most significant first.
-  (def- tail-bytes ((a i64) (n i64) (sb !strbuf)) -> str
-    (if (fx<= n 0) (strbuf-to-str sb) (tail-bytes a (fx- n 8) (strbuf-push-byte! sb (fxand (fxshr a (fx- n 8)) 255)))))
-
-  ;; Writes w bits of v (w <= 28) inside a strbuf loop, binding the next writer state.
-  (defmacro put-bits (sb acc an v w sb2 acc2 an2 body)
-    `(let* ((a# (fxor (fxshl ,acc ,w) ,v)) (n# (fx+ ,an ,w)) (f# (fx>= n# 32)) (r# (if f# (fx- n# 32) n#))
-            ((,sb2 !strbuf) (if f# (strbuf-push-u32! ,sb (bswap32 (fxshr a# r#))) ,sb))
-            (,acc2 (if f# (fxand a# (fx- (fxshl 1 r#) 1)) a#))
-            (,an2 r#))
-       ,body))
 
   ;; Zero-call inline u64-to-fixnum conversion when mask < 2^60 proves the value fits in a 61-bit fixnum.
   (defmacro u64-fx (x mask)
@@ -170,6 +138,20 @@
   (defmacro u64-bzhi (x n)
     `(u64-and ,x (u64- (u64-shl (u64 1) ,n) 1)))
 
+  ;; Writes the w low bits of v (1 <= w <= 56) at bit bp, whose byte already holds the bits before it.
+  (def- put ((out !u8-vec) (bp i64) (v i64) (w i64)) -> !u8-vec
+    (let ((wp (fxshr bp 3)))
+      (u8-vec-set-u64 out wp (u64-bswap (u64-or (u64-shl (u8-vec-ref out wp) 56)
+                                                (u64-shl (u64-bzhi v w) (fx- (fx- 64 (fxand bp 7)) w)))))))
+
+  ;; Leaves bit position bp and sample index i (below 2^20) in the last 8 bytes of out for the caller.
+  (def- save-pos ((out !u8-vec) (bp i64) (i i64)) -> !u8-vec
+    (u8-vec-set-u64 out (fx- (len out) 8) (fxor (fxshl bp 20) i)))
+
+  ;; The saved word of save-pos.
+  (def- saved ((out &u8-vec)) -> i64
+    (u64-fx (u8-vec-u64-at out (fx- (len out) 8)) 1152921504606846975))
+
   ;; Branch-free |x| in unboxed u64 for signed 64-bit two's complement x.
   (defmacro u64-abs (x)
     `(let* ((x# ,x) (m# (u64-sar x# 63))) (u64- (u64-xor x# m#) m#)))
@@ -177,10 +159,6 @@
   ;; Branch-free zigzag fold in unboxed u64: (r << 1) ^ (r >> 63).
   (defmacro u64-fold (r)
     `(let ((r# ,r)) (u64-xor (u64-shl r# 1) (u64-sar r# 63))))
-
-  ;; Appends n zero bits to BitW b (O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- bw-put-zeros ((b BitW) (n i64)) -> BitW
-    (if (fx<= n 28) (if (fx<= n 0) b (bw-put b 0 n)) (bw-put-zeros (bw-put b 0 28) (fx- n 28))))
 
   ;; Small integer helpers
 
@@ -191,56 +169,58 @@
   ;; |x| without a branch (residual signs are unpredictable).
   (defmacro absx (x) `(let* ((x# ,x) (m# (fxshr x# 60))) (fx- (fxxor x# m#) m#)))
 
-  ;; Residual analysis (zero-spill unboxed u64 + SWAR 2x-tap LPC residuals)
+  ;; Residual analysis
 
-  ;; Order-0 FIXED residuals (copy x[off+i..off+n) into res[i..n)) in unboxed u64.
-  (def- fixed-res0 ((x &i64-vec) (off i64) (res !i64-vec) (i i64) (n i64)) -> !i64-vec
+  ;; Order-0 FIXED residuals: a copy of x[i .. n).
+  (def- fixed-res0 ((res !i64-vec) (x &i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) res (fixed-res0 (i64-vec-set res i (i64-vec-ref x i)) x (fx+ i 1) n)))
+
+  ;; Order-1 FIXED residuals, a being the previous sample.
+  (def- fixed-res1 ((res !i64-vec) (x &i64-vec) (i i64) (n i64) (a i64)) -> !i64-vec
     (if (fx>= i n) res
-      (fixed-res0 x off (i64-vec-set res i (u64->i64 (u64 (i64-vec-ref x (fx+ off i))))) (fx+ i 1) n)))
+      (let ((v (i64-vec-ref x i))) (fixed-res1 (i64-vec-set res i (fx- v a)) x (fx+ i 1) n v))))
 
-  ;; Order-1 FIXED residuals keeping previous sample a1 in unboxed u64.
-  (def- fixed-res1 ((x &i64-vec) (off i64) (res !i64-vec) (i i64) (n i64) (a1 int)) -> !i64-vec
+  ;; Order-2 FIXED residuals, a and b being the previous sample and first difference.
+  (def- fixed-res2 ((res !i64-vec) (x &i64-vec) (i i64) (n i64) (a i64) (b i64)) -> !i64-vec
     (if (fx>= i n) res
-      (let ((a (u64 (i64-vec-ref x (fx+ off i)))))
-        (fixed-res1 x off (i64-vec-set res i (u64->i64 (u64- a a1))) (fx+ i 1) n a))))
+      (let* ((v (i64-vec-ref x i)) (d (fx- v a))) (fixed-res2 (i64-vec-set res i (fx- d b)) x (fx+ i 1) n v d))))
 
-  ;; Order-2 FIXED residuals keeping last two samples (a1, a2) in unboxed u64.
-  (def- fixed-res2 ((x &i64-vec) (off i64) (res !i64-vec) (i i64) (n i64) (a1 int) (a2 int)) -> !i64-vec
+  ;; Order-3 FIXED residuals, a, b and c being the previous sample and first two differences.
+  (def- fixed-res3 ((res !i64-vec) (x &i64-vec) (i i64) (n i64) (a i64) (b i64) (c i64)) -> !i64-vec
     (if (fx>= i n) res
-      (let ((a (u64 (i64-vec-ref x (fx+ off i)))))
-        (fixed-res2 x off (i64-vec-set res i (u64->i64 (u64- a (u64- (u64-shl a1 1) a2)))) (fx+ i 1) n a (u64 a1)))))
+      (let* ((v (i64-vec-ref x i)) (d (fx- v a)) (e (fx- d b)))
+        (fixed-res3 (i64-vec-set res i (fx- e c)) x (fx+ i 1) n v d e))))
 
-  ;; Order-3 FIXED residuals keeping last three samples (a1, a2, a3) in unboxed u64.
-  (def- fixed-res3 ((x &i64-vec) (off i64) (res !i64-vec) (i i64) (n i64) (a1 int) (a2 int) (a3 int)) -> !i64-vec
+  ;; Order-4 FIXED residuals, a, b, c and g being the previous sample and first three differences.
+  (def- fixed-res4 ((res !i64-vec) (x &i64-vec) (i i64) (n i64) (a i64) (b i64) (c i64) (g i64)) -> !i64-vec
     (if (fx>= i n) res
-      (let ((a (u64 (i64-vec-ref x (fx+ off i)))))
-        (fixed-res3 x off (i64-vec-set res i (u64->i64 (u64- a (u64+ (u64* (u64 3) (u64- a1 a2)) a3))))
-                    (fx+ i 1) n a (u64 a1) (u64 a2)))))
+      (let* ((v (i64-vec-ref x i)) (d (fx- v a)) (e (fx- d b)) (h (fx- e c)))
+        (fixed-res4 (i64-vec-set res i (fx- h g)) x (fx+ i 1) n v d e h))))
 
-  ;; Order-4 FIXED residuals keeping last four samples (a1..a4) in unboxed u64.
-  (def- fixed-res4 ((x &i64-vec) (off i64) (res !i64-vec) (i i64) (n i64) (a1 int) (a2 int) (a3 int) (a4 int)) -> !i64-vec
-    (if (fx>= i n) res
-      (let ((a (u64 (i64-vec-ref x (fx+ off i)))))
-        (fixed-res4 x off (i64-vec-set res i (u64->i64 (u64- a (u64- (u64- (u64-shl (u64+ a1 a3) 2) (u64* (u64 6) a2)) a4))))
-                    (fx+ i 1) n a (u64 a1) (u64 a2) (u64 a3)))))
+  ;; The order-k difference of x at sample i (k <= 4, i >= k).
+  (def- fixed-diff ((x &i64-vec) (i i64) (k i64)) -> i64
+    (if (fx= k 0) (i64-vec-ref x i) (fx- (fixed-diff x i (fx- k 1)) (fixed-diff x (fx- i 1) (fx- k 1)))))
 
-  ;; FIXED residuals of order o into res[o .. n), reading x[off ..).
-  (def- fixed-res ((x &i64-vec) (off i64) (res !i64-vec) (i i64) (n i64) (o i64)) -> !i64-vec
-    (if (fx>= i n) res
-      (let ((p (fx+ off i)))
-        (cond
-          ((fx= o 0) (fixed-res0 x off res i n))
-          ((fx= o 1) (fixed-res1 x off res i n (u64 (i64-vec-ref x (fx- p 1)))))
-          ((fx= o 2) (fixed-res2 x off res i n (u64 (i64-vec-ref x (fx- p 1))) (u64 (i64-vec-ref x (fx- p 2)))))
-          ((fx= o 3) (fixed-res3 x off res i n (u64 (i64-vec-ref x (fx- p 1))) (u64 (i64-vec-ref x (fx- p 2)))
-                                 (u64 (i64-vec-ref x (fx- p 3)))))
-          (t (fixed-res4 x off res i n (u64 (i64-vec-ref x (fx- p 1))) (u64 (i64-vec-ref x (fx- p 2)))
-                         (u64 (i64-vec-ref x (fx- p 3))) (u64 (i64-vec-ref x (fx- p 4)))))))))
+  ;; FIXED residuals of order o into res[o .. n).
+  (def- fixed-res ((res !i64-vec) (x &i64-vec) (n i64) (o i64)) -> !i64-vec
+    (if (fx= o 0) (fixed-res0 res x 0 n)
+      (let ((j (fx- o 1)))
+        (case o ((1) (fixed-res1 res x 1 n (fixed-diff x j 0)))
+                ((2) (fixed-res2 res x 2 n (fixed-diff x j 0) (fixed-diff x j 1)))
+                ((3) (fixed-res3 res x 3 n (fixed-diff x j 0) (fixed-diff x j 1) (fixed-diff x j 2)))
+                (else (fixed-res4 res x 4 n (fixed-diff x j 0) (fixed-diff x j 1) (fixed-diff x j 2) (fixed-diff x j 3)))))))
 
-  ;; General LPC residuals into res[i .. n) for orders without a specialized SWAR loop (self-contained, zero u64 boxing).
+  ;; General LPC residuals into res[i .. n) for any order: acc holds the products of taps [0, j), four more per step
+  ;; while they last.
   (def- lpc-res-any ((x &i64-vec) (res !i64-vec) (cf i64-vec) (i i64) (n i64) (o i64) (sh i64) (j i64) (acc int)) -> !i64-vec
     (cond
       ((fx>= i n) res)
+      ((fx<= (fx+ j 4) o)
+       (lpc-res-any x res cf i n o sh (fx+ j 4)
+                    (u64+ acc (u64+ (u64+ (u64* (u64 (i64-vec-ref cf j)) (u64 (i64-vec-ref x (fx- i (fx+ j 1)))))
+                                          (u64* (u64 (i64-vec-ref cf (fx+ j 1))) (u64 (i64-vec-ref x (fx- i (fx+ j 2))))))
+                                    (u64+ (u64* (u64 (i64-vec-ref cf (fx+ j 2))) (u64 (i64-vec-ref x (fx- i (fx+ j 3)))))
+                                          (u64* (u64 (i64-vec-ref cf (fx+ j 3))) (u64 (i64-vec-ref x (fx- i (fx+ j 4))))))))))
       ((fx< j o)
        (lpc-res-any x res cf i n o sh (fx+ j 1)
                     (u64+ acc (u64* (u64 (i64-vec-ref cf j)) (u64 (i64-vec-ref x (fx- i (fx+ j 1))))))))
@@ -294,55 +274,40 @@
                     (list 'i64-vec-ref 'xpk (list 'fx- 'i k1)))
               (lpcres-swar-pairs (fx+ p 1) np)))))
 
-  ;; Generates lpcressw<n>: 6-param zero-spill pre-packed SWAR 2x-tap LPC residual loop with res at param #0 (zero PWF
-  ;; check, #505 BCE, 1 load per tap pair, single fused sarx (32+sh) shift, zero bare u64). Exact for sbps<=16 &
-  ;; sum|cf|<65536 or sbps==17 & sum|cf|<32768.
-  (defmacro def-lpcres-swar (n)
-    (let* ((name (sym (cat "lpcressw" (str n))))
-           (np (fxshr n 1))
-           (odd-p (fx= (fxand n 1) 1))
-           (psum (u64-sum-tree (lpcres-swar-pairs 0 np)))
-           (full (if odd-p
-                   (list 'u64+ psum
-                         (list 'u64-shl (list 'u64* (list 'i64-vec-ref 'cp np)
-                                              (list 'u64-sar (list 'u64-shl (list 'i64-vec-ref 'xpk (list 'fx- 'i n)) 32) 32)) 32))
-                   psum))
-           (pred (list 'u64-sar (list 'u64+ full 2147483648) 'sh32)))
-      (list 'def- name '((res !i64-vec) (xpk &i64-vec) (cp i64-vec) (i i64) (n i64) (sh32 i64)) '-> '!i64-vec
+  ;; Defines name: LPC residuals of n (even) taps from pre-packed pairs, one load and one product per two taps, with the
+  ;; prediction in the high word of the sum. Exact for sbps <= 16 with sum|cf| < 65536 or sbps = 17 with sum|cf| < 32768.
+  (defmacro def-lpcres-swar (name n)
+    (let ((pred (list 'u64-sar (list 'u64+ (u64-sum-tree (lpcres-swar-pairs 0 (fxshr n 1))) 2147483648) 'sh32)))
+      (list 'def- name '((res !i64-vec) (x &i64-vec) (xpk &i64-vec) (cp i64-vec) (i i64) (n i64) (sh32 i64)) '-> '!i64-vec
             (list 'if '(fx>= i n) 'res
-                  (list 'let* (list (list 'p pred)
-                                    (list 'r '(u64- (u64-sar (u64-shl (i64-vec-ref xpk i) 32) 32) p)))
-                        (list name '(i64-vec-set res i (u64->i64 r)) 'xpk 'cp '(fx+ i 1) 'n 'sh32))))))
+                  (list name (list 'i64-vec-set 'res 'i (list 'u64->i64 (list 'u64- '(i64-vec-ref x i) pred))) 'x 'xpk 'cp '(fx+ i 1) 'n 'sh32)))))
 
-  (def-lpcres-swar 5)
-  (def-lpcres-swar 6)
-  (def-lpcres-swar 7)
-  (def-lpcres-swar 8)
-  (def-lpcres-swar 9)
-  (def-lpcres-swar 10)
-  (def-lpcres-swar 11)
-  (def-lpcres-swar 12)
+  (def-lpcres-swar lpcressw6 6)
+  (def-lpcres-swar lpcressw8 8)
+  (def-lpcres-swar lpcressw10 10)
+  (def-lpcres-swar lpcressw12 12)
 
-  ;; Unrolled 12-tap product forms cf12[j] * x[i - j - 1] for j in [j, 12).
+  ;; Products cf[j] * x[i - j - 1] for j in [j, lim).
   (def- lpcres-u64-taps ((j i64) (lim i64)) -> (list any)
     (if (fx>= j lim) nil
-      (cons (list 'u64* (list 'u64 (list 'i64-vec-ref 'cf12 j))
+      (cons (list 'u64* (list 'u64 (list 'i64-vec-ref 'cf j))
                   (list 'u64 (list 'i64-vec-ref 'x (list 'fx- 'i (fx+ j 1)))))
             (lpcres-u64-taps (fx+ j 1) lim))))
 
-  ;; Generates 6-param zero-spill unrolled 12-tap exact u64 LPC residual loop for non-SWAR orders <= 12 (e.g. 17-bit side channels at L8 with 15-bit coef precision, eliminating the slow 9-param lpc-res-any fallback).
-  (defmacro def-lpcres-u64-12 ()
-    (let ((pred (u64-sum-tree (lpcres-u64-taps 0 12))))
-      (list 'def- 'lpcres-u64-12 '((res !i64-vec) (x &i64-vec) (cf12 i64-vec) (i i64) (n i64) (sh i64)) '-> '!i64-vec
+  ;; Defines a zero-spill unrolled n-tap exact u64 LPC residual loop for samples too wide for the pair loops.
+  (defmacro def-lpcres-u64 (name n)
+    (let ((pred (u64-sum-tree (lpcres-u64-taps 0 n))))
+      (list 'def- name '((res !i64-vec) (x &i64-vec) (cf i64-vec) (i i64) (n i64) (sh i64)) '-> '!i64-vec
             (list 'if '(fx>= i n) 'res
                   (list 'let (list (list 'r (list 'u64- '(u64 (i64-vec-ref x i)) (list 'u64-sar pred '(u64 sh)))))
-                        '(lpcres-u64-12 (i64-vec-set res i (u64->i64 r)) x cf12 (fx+ i 1) n sh))))))
+                        (list name '(i64-vec-set res i (u64->i64 r)) 'x 'cf '(fx+ i 1) 'n 'sh))))))
 
-  (def-lpcres-u64-12)
+  (def-lpcres-u64 lpcres-u64-8 8)
+  (def-lpcres-u64 lpcres-u64-12 12)
 
-  ;; Copies cf[0..o) into zero-padded 12-lane dst[0..12) for lpcres-u64-12.
-  (def- pad-cf12 ((dst !i64-vec) (cf i64-vec) (j i64) (o i64)) -> i64-vec
-    (if (fx>= j o) dst (pad-cf12 (i64-vec-set dst j (i64-vec-ref cf j)) cf (fx+ j 1) o)))
+  ;; Copies cf[0 .. o) into dst.
+  (def- pad-cf ((dst !i64-vec) (cf i64-vec) (j i64) (o i64)) -> i64-vec
+    (if (fx>= j o) dst (pad-cf (i64-vec-set dst j (i64-vec-ref cf j)) cf (fx+ j 1) o)))
 
   ;; Sum of |cf[j]| for j in [j, stop).
   (def- cf-abs-sum ((cf i64-vec) (j i64) (stop i64) (acc i64)) -> i64
@@ -350,87 +315,87 @@
       (let ((c (i64-vec-ref cf j)))
         (cf-abs-sum cf (fx+ j 1) stop (fx+ acc (if (fx< c 0) (fx- c) c))))))
 
-  ;; Packs pairs cf[2p], cf[2p+1] into cp[p] = cf[2p+1] + (cf[2p] << 32) for p in [p, np).
-  (def- pack-enc-swar-loop ((cf i64-vec) (cp !i64-vec) (p i64) (np i64)) -> !i64-vec
-    (if (fx>= p np) cp
-      (let* ((a (u64 (i64-vec-ref cf (fx* 2 p))))
-             (b (u64 (i64-vec-ref cf (fx+ (fx* 2 p) 1))))
-             (pk (u64->i64 (u64+ b (u64-shl a 32)))))
-        (pack-enc-swar-loop cf (i64-vec-set cp p pk) (fx+ p 1) np))))
-
-  ;; Builds SWAR packed coefficient vector cp for encoder orders 5..12.
-  (def- pack-enc-swar ((cf i64-vec) (o i64)) -> i64-vec
-    (let* ((np (fxshr o 1))
-           (odd-p (fx= (fxand o 1) 1))
-           (sz (fx+ np (if odd-p 1 0)))
-           ((c1 !i64-vec) (pack-enc-swar-loop cf (i64-vec-make sz 0) 0 np)))
-      (if odd-p (i64-vec-set c1 np (i64-vec-ref cf (fx- o 1))) c1)))
+  ;; Packs cf[0 .. o) in pairs cp[p] = cf[2p+1] + (cf[2p] << 32) for p in [p, 6), with zeros above order o.
+  (def- pack-enc-swar ((cf i64-vec) (o i64) (cp !i64-vec) (p i64)) -> i64-vec
+    (let ((j (fxshl p 1)))
+      (if (fx>= j o) cp
+        (let ((b (if (fx< (fx+ j 1) o) (i64-vec-ref cf (fx+ j 1)) 0)))
+          (pack-enc-swar cf o (i64-vec-set cp p (u64->i64 (u64+ b (u64-shl (i64-vec-ref cf j) 32)))) (fx+ p 1))))))
 
   ;; Single source of truth for exact 2-tap SWAR LPC residual eligibility (`sbps <= 17`, `o in 5..12`, bounded coef sum).
   (def- swar-lpc-ok? ((cf i64-vec) (o i64) (sh i64) (sbps i64)) -> bool
     (and (fx>= sh 0) (fx<= sbps 17) (fx>= o 5) (fx<= o 12)
          (fx< (cf-abs-sum cf 0 o 0) (if (fx<= sbps 16) 65536 32768))))
 
-  ;; Computes order-o LPC residuals of x[0 .. n) into caller-owned res[o .. n), using pre-packed SWAR 2x-tap in xpk when proven exact and 6-param unrolled lpcres-u64-12 for non-SWAR orders <= 12.
+  ;; Computes order-o LPC residuals of x[0 .. n) into caller-owned res[o .. n): the next even pair loop when xpk is packed
+  ;; and the pairs are exact, 8 or 12 plain taps after a short prologue for the other orders up to 12, else the general
+  ;; loop. Taps above order o have coefficient 0.
   (def- lpc-residual-into ((x &i64-vec) (res !i64-vec) (xpk &i64-vec) (n i64) (cf i64-vec) (o i64) (sh i64)
                            (sbps i64)) -> !i64-vec
     (cond
       ((and (swar-lpc-ok? cf o sh sbps) (fx>= (len xpk) n))
-       (let ((cp (pack-enc-swar cf o))
-               (sh32 (fx+ 32 sh)))
-           (cond ((fx= o 8) (lpcressw8 res xpk cp o n sh32))
-                 ((fx= o 7) (lpcressw7 res xpk cp o n sh32))
-                 ((fx= o 12) (lpcressw12 res xpk cp o n sh32))
-                 ((fx= o 11) (lpcressw11 res xpk cp o n sh32))
-                 ((fx= o 10) (lpcressw10 res xpk cp o n sh32))
-                 ((fx= o 9) (lpcressw9 res xpk cp o n sh32))
-                 ((fx= o 6) (lpcressw6 res xpk cp o n sh32))
-                 (t (lpcressw5 res xpk cp o n sh32)))))
-        ((and (fx>= o 1) (fx<= o 12) (fx> n 12))
-         (let* (((r0 !i64-vec) (if (fx< o 12) (lpc-res-any x res cf o 12 o sh 0 (u64 0)) res))
-                (cf12 (pad-cf12 (i64-vec-make 12 0) cf 0 o)))
-           (lpcres-u64-12 r0 x cf12 12 n sh)))
-        (t (lpc-res-any x res cf o n o sh 0 (u64 0)))))
+       (let ((cp (pack-enc-swar cf o (i64-vec-make 6 0) 0)) (sh32 (fx+ 32 sh)))
+         (cond ((fx<= o 6) (lpcressw6 res x xpk cp o n sh32))
+               ((fx<= o 8) (lpcressw8 res x xpk cp o n sh32))
+               ((fx<= o 10) (lpcressw10 res x xpk cp o n sh32))
+               (t (lpcressw12 res x xpk cp o n sh32)))))
+      ((and (fx<= o 12) (fx> n 12))
+       (let* ((w (if (fx<= o 8) 8 12)) (cv (pad-cf (i64-vec-make 12 0) cf 0 o))
+              ((r0 !i64-vec) (lpc-res-any x res cf o w o sh 0 (u64 0))))
+         (if (fx= w 8) (lpcres-u64-8 r0 x cv 8 n sh) (lpcres-u64-12 r0 x cv 12 n sh))))
+      (t (lpc-res-any x res cf o n o sh 0 (u64 0)))))
 
-  ;; Zero-spill 8-GPR pass computing |e| sums for FIXED orders 0, 1, 2 over x[i..n).
-  (def- fixed-sums-012 ((x &i64-vec) (i i64) (n i64) (a1 i64) (d1 i64) (s0 i64) (s1 i64) (s2 i64)) -> (values i64 i64 i64)
-    (if (fx>= i n) (values s0 s1 s2)
-      (let* ((a (i64-vec-ref x i)) (d (fx- a a1)) (dd (fx- d d1)))
-        (fixed-sums-012 x (fx+ i 1) n a d (fx+ s0 (absx a)) (fx+ s1 (absx d)) (fx+ s2 (absx dd))))))
+  ;; Sample i + k of x as unboxed u64.
+  (defmacro at-u64 (k) `(u64-or 0 (i64-vec-ref x (fx+ i ,k))))
 
-  ;; Zero-spill 9-GPR pass computing |e| sums for FIXED orders 3, 4 over x[i..n).
-  (def- fixed-sums-34 ((x &i64-vec) (i i64) (n i64) (a1 i64) (d1 i64) (dd1 i64) (ddd1 i64) (s3 i64) (s4 i64)) -> (values i64 i64)
-    (if (fx>= i n) (values s3 s4)
-      (let* ((a (i64-vec-ref x i)) (d (fx- a a1)) (dd (fx- d d1)) (ddd (fx- dd dd1)) (dddd (fx- ddd ddd1)))
-        (fixed-sums-34 x (fx+ i 1) n a d dd ddd (fx+ s3 (absx ddd)) (fx+ s4 (absx dddd))))))
+  ;; s plus |a| + |b| + |c| + |d| for unboxed differences. Only this sum leaves the unboxed form: a loop parameter that
+  ;; stayed u64 would be boxed on every pass at -Os on wasm32.
+  (defmacro add-abs4 (s a b c d)
+    `(fx+ ,s (u64-fx (u64+ (u64+ (u64-abs ,a) (u64-abs ,b)) (u64+ (u64-abs ,c) (u64-abs ,d))) 1152921504606846975)))
 
-  ;; Sum of |e| for the five FIXED orders over samples [4, n), as (s0 s1 s2 s3 s4) via two zero-spill L1 passes.
-  (def- fixed-sums ((x &i64-vec) (off i64) (i i64) (n i64) (a1 i64) (d1 i64) (dd1 i64) (ddd1 i64)
-                    (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> i64-vec
+  ;; Sums of |e| for FIXED orders 0, 1 and 2 over x[i .. n), added to s0, s1 and s2, four samples at a time while they
+  ;; last.
+  (def- fixed-sums-012 ((x &i64-vec) (i i64) (n i64) (s0 i64) (s1 i64) (s2 i64)) -> (values i64 i64 i64)
     (cond
-      ((fx= off 0)
-       (bind (r0 r1 r2) (fixed-sums-012 x i n a1 d1 s0 s1 s2)
-         (bind (r3 r4) (fixed-sums-34 x i n a1 d1 dd1 ddd1 s3 s4)
-           (i64-vec-from-list (list r0 r1 r2 r3 r4)))))
-      ((fx>= i n) (i64-vec-from-list (list s0 s1 s2 s3 s4)))
-      (t
-       (let* ((a (i64-vec-ref x (fx+ off i))) (d (fx- a a1)) (dd (fx- d d1)) (ddd (fx- dd dd1)) (dddd (fx- ddd ddd1)))
-         (fixed-sums x off (fx+ i 1) n a d dd ddd (fx+ s0 (absx a)) (fx+ s1 (absx d)) (fx+ s2 (absx dd)) (fx+ s3 (absx ddd))
-                     (fx+ s4 (absx dddd)))))))
+      ((fx<= (fx+ i 4) n)
+       (let* ((q (at-u64 -1)) (a (at-u64 0)) (b (at-u64 1)) (c (at-u64 2)) (d (at-u64 3))
+              (e0 (u64- q (at-u64 -2))) (e1 (u64- a q)) (e2 (u64- b a)) (e3 (u64- c b)) (e4 (u64- d c)))
+         (fixed-sums-012 x (fx+ i 4) n (add-abs4 s0 a b c d) (add-abs4 s1 e1 e2 e3 e4)
+                         (add-abs4 s2 (u64- e1 e0) (u64- e2 e1) (u64- e3 e2) (u64- e4 e3)))))
+      ((fx>= i n) (values s0 s1 s2))
+      (t (let* ((a (i64-vec-ref x i)) (b (i64-vec-ref x (fx- i 1))) (d (fx- a b)))
+           (fixed-sums-012 x (fx+ i 1) n (fx+ s0 (absx a)) (fx+ s1 (absx d)) (fx+ s2 (absx (fx- d (fx- b (i64-vec-ref x (fx- i 2)))))))))))
 
-  ;; The FIXED order with the smallest residual magnitude (at most max-o) and that magnitude.
-  (def- best-fixed ((x &i64-vec) (off i64) (n i64) (max-o i64)) -> (pair i64 i64)
+  ;; Sums of |e| for FIXED orders 3 and 4 over x[i .. n), added to s3 and s4, four samples at a time while they last.
+  (def- fixed-sums-34 ((x &i64-vec) (i i64) (n i64) (s3 i64) (s4 i64)) -> (values i64 i64)
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((p (at-u64 -3)) (q (at-u64 -2)) (r (at-u64 -1)) (a (at-u64 0)) (b (at-u64 1)) (c (at-u64 2)) (d (at-u64 3))
+              (p1 (u64- q p)) (q1 (u64- r q)) (r1 (u64- a r)) (a1 (u64- b a)) (b1 (u64- c b)) (c1 (u64- d c))
+              (p2 (u64- q1 p1)) (q2 (u64- r1 q1)) (r2 (u64- a1 r1)) (a2 (u64- b1 a1)) (b2 (u64- c1 b1))
+              (e0 (u64- p2 (u64- p1 (u64- p (at-u64 -4))))) (e1 (u64- q2 p2)) (e2 (u64- r2 q2)) (e3 (u64- a2 r2)) (e4 (u64- b2 a2)))
+         (fixed-sums-34 x (fx+ i 4) n (add-abs4 s3 e1 e2 e3 e4)
+                        (add-abs4 s4 (u64- e1 e0) (u64- e2 e1) (u64- e3 e2) (u64- e4 e3)))))
+      ((fx>= i n) (values s3 s4))
+      (t (let* ((b (i64-vec-ref x (fx- i 1))) (c (i64-vec-ref x (fx- i 2))) (d (i64-vec-ref x (fx- i 3))) (cd (fx- c d)) (bcd (fx- (fx- b c) cd))
+                (g (fx- (fx- (fx- (i64-vec-ref x i) b) (fx- b c)) bcd)))
+           (fixed-sums-34 x (fx+ i 1) n (fx+ s3 (absx g)) (fx+ s4 (absx (fx- g (fx- bcd (fx- cd (fx- d (i64-vec-ref x (fx- i 4)))))))))))))
+
+  ;; Adds orders 3 and 4 over x[i .. n) in steps of 128 samples and returns the best (order . sum) of all five. The sums
+  ;; only grow, so once neither is below the best sum bv of orders 0..2 (order bo) the rest cannot change the answer.
+  (def- fixed-high ((x &i64-vec) (i i64) (n i64) (bo i64) (bv i64) (s3 i64) (s4 i64)) -> (pair i64 i64)
+    (cond
+      ((and (fx>= s3 bv) (fx>= s4 bv)) (cons bo bv))
+      ((fx>= i n) (if (fx<= s3 s4) (cons 3 s3) (cons 4 s4)))
+      (t (let ((e (if (fx< (fx+ i 128) n) (fx+ i 128) n)))
+           (bind (t3 t4) (fixed-sums-34 x i e s3 s4) (fixed-high x e n bo bv t3 t4))))))
+
+  ;; The FIXED order with the smallest residual magnitude over [4, n), the lower order on ties, and that magnitude.
+  (def- best-fixed ((x &i64-vec) (n i64)) -> (pair i64 i64)
     (if (fx< n 5) (cons 0 (max-abs x 0 n 0))
-      (let* ((a3 (i64-vec-ref x (fx+ off 3))) (a2 (i64-vec-ref x (fx+ off 2))) (a1 (i64-vec-ref x (fx+ off 1))) (a0 (i64-vec-ref x off))
-             (d3 (fx- a3 a2)) (d2 (fx- a2 a1)) (d1 (fx- a1 a0)) (dd3 (fx- d3 d2)) (dd2 (fx- d2 d1)) (ddd3 (fx- dd3 dd2))
-             (s (fixed-sums x off 4 n a3 d3 dd3 ddd3 0 0 0 0 0)))
-        (pick-min s 0 (fx+ max-o 1) 0 (i64-vec-ref s 0)))))
-
-  ;; Index of the minimum of s[0 .. k), preferring the lower order on ties.
-  (def- pick-min ((s i64-vec) (i i64) (k i64) (best i64) (bv i64)) -> (pair i64 i64)
-    (cond ((fx>= i k) (cons best bv))
-          ((fx< (i64-vec-ref s i) bv) (pick-min s (fx+ i 1) k i (i64-vec-ref s i)))
-          (t (pick-min s (fx+ i 1) k best bv))))
+      (bind (s0 s1 s2) (fixed-sums-012 x 4 n 0 0 0)
+        (let* ((o (if (fx< s1 s0) 1 0)) (v (if (fx< s1 s0) s1 s0)))
+          (if (fx< s2 v) (fixed-high x 4 n 2 s2 0 0) (fixed-high x 4 n o v 0 0))))))
 
   ;; Single-pass unboxed u64 2nd-difference stereo mode estimator over borrowed (l, r) stepping by step (4 for bs >= 512, 1 for smaller blocks): minimizes estimated Rice entropy log2(sum|d2_A|) + log2(sum|d2_B|) via product comparison.
   (def- stereo-est ((l &i64-vec) (r &i64-vec) (i i64) (bs i64) (step i64) (sl int) (sr int) (ss int) (sm int)) -> i64
@@ -461,12 +426,19 @@
              (d (u64- m u)))
         (psum-exact-max res (fx+ i 1) end (u64- m (u64-and d (u64-sar d 63)))))))
 
-  ;; Folded sum and bitwise OR of res[i .. end) in 100% unboxed u64 (zero bare u64, compact Wasm32).
-  (def- psum-u64 ((res &i64-vec) (i i64) (end i64) (s int) (m int)) -> (values i64 i64)
-    (if (fx>= i end)
-      (values (u64-fx s 1152921504606846975) (if (u64>= m 4294967294) 4294967294 (u64-fx m 4294967295)))
-      (let ((u (u64-fold (i64-vec-ref res i))))
-        (psum-u64 res (fx+ i 1) end (u64+ s u) (u64-or m u)))))
+  ;; Folded sum and bitwise OR of res[i .. end), added to s and m, four samples at a time while they last. A partition
+  ;; with a folded value above 32 bits is rejected by its maximum, so masking each step to 43 bits keeps every sum that
+  ;; matters exact and s within 60 bits.
+  (def- psum-u64 ((res &i64-vec) (i i64) (end i64) (s i64) (m i64)) -> (values i64 i64)
+    (cond
+      ((fx<= (fx+ i 4) end)
+       (let* ((a (u64-fold (i64-vec-ref res i))) (b (u64-fold (i64-vec-ref res (fx+ i 1))))
+              (c (u64-fold (i64-vec-ref res (fx+ i 2)))) (d (u64-fold (i64-vec-ref res (fx+ i 3)))))
+         (psum-u64 res (fx+ i 4) end (fx+ s (u64-fx (u64+ (u64+ a b) (u64+ c d)) 8796093022207))
+                   (fxor m (u64-fx (u64-or (u64-or a b) (u64-or c d)) 1152921504606846975)))))
+      ((fx>= i end) (values s (if (fx> m 4294967294) 4294967294 m)))
+      (t (let ((a (u64-fx (u64-fold (i64-vec-ref res i)) 1152921504606846975)))
+           (psum-u64 res (fx+ i 1) end (fx+ s (fxand a 8796093022207)) (fxor m a))))))
 
   ;; Folded sums and maxima of finest partitions p .. np-1 (size psize; first starts at order) into !i64-vec sums/maxs.
   (def- part-stats ((res &i64-vec) (p i64) (np i64) (psize i64) (order i64)
@@ -474,7 +446,7 @@
     (if (fx>= p np)
       (values sums maxs mx)
       (let ((i0 (if (fx= p 0) order (fx* p psize))) (i1 (fx* (fx+ p 1) psize)))
-        (bind (sv mv0) (psum-u64 res i0 i1 (u64 0) (u64 0))
+        (bind (sv mv0) (psum-u64 res i0 i1 0 0)
           (let ((mv (if (fx>= mv0 4294967294) (psum-exact-max res i0 i1 (u64 0)) mv0)))
             (part-stats res (fx+ p 1) np psize order (i64-vec-set sums p sv) (i64-vec-set maxs p mv)
                         (if (fx> mv mx) mv mx)))))))
@@ -531,12 +503,17 @@
                            (merge-pairs-vec maxs (i64-vec-make half 0) 0 half nil)
                            (fx- po 1) bs order r2 esc best2))))))))
 
+  ;; True when RICE2 can pay off at some partition order: a parameter above 14 only beats 14 in a partition whose folded
+  ;; samples average 2^15 or more, and merging partitions never raises the largest average. n is the size of partition j.
+  (def- rice2-useful? ((sums i64-vec) (j i64) (np i64) (n i64) (ps i64)) -> bool
+    (cond ((fx>= j np) nil) ((fx>= (fxshr (i64-vec-ref sums j) 15) n) t) (t (rice2-useful? sums (fx+ j 1) np ps ps))))
+
   ;; The cheapest residual coding of borrowed res[order .. bs) with partition orders up to pmax.
   (def- rice-plan ((res &i64-vec) (bs i64) (order i64) (pmax i64) (r2 bool) (esc bool)) -> RicePlan
     (let* ((po (po-limit bs order pmax)) (np (fxshl 1 po)) (ps (fxshr bs po)))
       (bind (sums maxs mx) (part-stats res 0 np ps order (i64-vec-make np 0) (i64-vec-make np 0) 0)
         (if (fx>= mx 4294967294) (make-riceplan 0 nil (i64-vec-make 1 0) 1152921504606846975)
-          (po-search sums maxs po bs order r2 esc (make-riceplan 0 nil (i64-vec-make 1 0) 1152921504606846975))))))
+          (po-search sums maxs po bs order (and r2 (rice2-useful? sums 0 np (fx- ps order) ps)) esc (make-riceplan 0 nil (i64-vec-make 1 0) 1152921504606846975))))))
 
   ;; Largest partition order <= pmax dividing bs whose partitions exceed the predictor order.
   (def- po-limit ((bs i64) (order i64) (pmax i64)) -> i64
@@ -544,7 +521,7 @@
           ((and (fx= (fxshl (fxshr bs pmax) pmax) bs) (fx> (fxshr bs pmax) order)) pmax)
           (t (po-limit bs order (fx- pmax 1)))))
 
-  ;; Subframe planning (zero-alloc early-exit or-all + LPC-first smart FIXED probe)
+  ;; Subframe planning
 
   ;; A planned subframe: kind (0 CONSTANT, 1 VERBATIM, 2 FIXED, 3 LPC), order, wasted bits, sample bits, total
   ;; bits, LPC shift, precision and coefficients, optional own residuals (nil = use caller's resbuf), Rice plan
@@ -552,11 +529,14 @@
   (struct Plan (kind i64) (order i64) (wasted i64) (sbps i64) (bits i64) (shift i64) (prec i64) (coefs i64-vec)
                (res (? i64-vec)) (rice RicePlan) (x (? i64-vec)))
 
-  ;; OR of x[0 .. n) with early exit on the first odd sample (trailing zeros == 0; 2,000x faster on real audio).
+  ;; OR of x[0 .. n), four samples at a time while they last, stopping once an odd sample is in.
   (def- or-all-nz ((x &i64-vec) (i i64) (n i64) (acc i64)) -> i64
     (cond
+      ((fx= (fxand acc 1) 1) acc)
+      ((fx<= (fx+ i 4) n)
+       (or-all-nz x (fx+ i 4) n (fxor acc (u64-fx (u64-or (u64-or (i64-vec-ref x i) (i64-vec-ref x (fx+ i 1)))
+                                                          (u64-or (i64-vec-ref x (fx+ i 2)) (i64-vec-ref x (fx+ i 3)))) 1152921504606846975))))
       ((fx>= i n) acc)
-      ((fx= (fxand acc 1) 1) 1)
       (t (or-all-nz x (fx+ i 1) n (fxor acc (i64-vec-ref x i))))))
 
   ;; Trailing zero bits of a non-zero v (capped at cap).
@@ -584,8 +564,8 @@
 
   ;; Plans the FIXED subframe of best order into a fresh residual vector (used when comparing against LPC or standalone).
   (def- plan-fixed-own ((x &i64-vec) (bs i64) (sbps i64) (w i64) (o EncCtx) (fo i64) (xown (? i64-vec))) -> Plan
-    (let* ((bf (if (fx>= fo 0) fo (car (best-fixed x 0 bs 4)))) (ord (if (fx>= bf bs) 0 bf))
-           (r (fixed-res x 0 (i64-vec-make bs 0) ord bs ord))
+    (let* ((bf (if (fx>= fo 0) fo (car (best-fixed x bs)))) (ord (if (fx>= bf bs) 0 bf))
+           (r (fixed-res (i64-vec-make bs 0) x bs ord))
            (rp (rice-plan r bs ord (encctx-pmax o) (fx> sbps 16) (encctx-escape o))))
       (make-plan 2 ord w sbps (if (fx>= (riceplan-bits rp) 1152921504606846975) 1152921504606846975
                                 (fx+ (fx+ (head-bits w) (fx* ord sbps)) (riceplan-bits rp)))
@@ -594,7 +574,7 @@
   ;; Fast 32-sample FIXED probe: true when FIXED's Rice lower bound (2 + bitlen(mean|e|) bits/sample, or exact 0) could beat lpc-bits (catches ramps/polynomials/pulses while skipping redundant plan-fixed on real audio).
   (def- fixed-might-beat? ((x &i64-vec) (bs i64) (lpc-bits i64)) -> bool
     (let* ((pn (if (fx< bs 32) bs 32))
-           (bf (best-fixed x 0 pn 4))
+           (bf (best-fixed x pn))
            (s (cdr bf)))
       (if (fx= s 0) t
         (let* ((den (if (fx> pn 4) (fx- pn 4) 1))
@@ -609,236 +589,134 @@
   (def- max-abs ((r &i64-vec) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc (let ((a (absx (i64-vec-ref r i)))) (max-abs r (fx+ i 1) n (if (fx> a acc) a acc)))))
 
-  ;; Subframe writing (64-bit u64 bswap + strbuf-push-u64! bitwriter)
+  ;; Subframe writing
 
-  ;; Writes x[i .. n) as raw signed values of w bits.
-  (def- emit-raw ((sb !strbuf) (acc i64) (an i64) (x &i64-vec) (i i64) (n i64) (w i64) (chunks (list str))) -> BitW
-    (cond
-      ((fx>= i n) (make-bitw (cons (strbuf-to-str sb) chunks) acc an))
-      ((fx<= w 28)
-       (let ((v (fxand (i64-vec-ref x i) (fx- (fxshl 1 w) 1))))
-         (put-bits sb acc an v w s1 a1 n1 (emit-raw s1 a1 n1 x (fx+ i 1) n w chunks))))
-      (t (let* ((v (i64-vec-ref x i)) (hi (fxand (fxshr v 16) (fx- (fxshl 1 (fx- w 16)) 1))) (lo (fxand v 65535)) (wh (fx- w 16)))
-           (put-bits sb acc an hi wh s1 a1 n1 (put-bits s1 a1 n1 lo 16 s2 a2 n2 (emit-raw s2 a2 n2 x (fx+ i 1) n w chunks)))))))
+  ;; Writes the tot low bits of v (tot <= 56) at bit bp, where pend is the byte of out at bp, then evaluates body with
+  ;; the next vector, position and pending byte bound to out2, bp2 and pend2. Keeping pend in a register saves the wide
+  ;; loops a load that would wait for the last store.
+  (defmacro push-bits (out bp pend v tot out2 bp2 pend2 body)
+    `(let* ((n# (fx+ (fxand ,bp 7) ,tot))
+            (a# (u64-or (u64-shl ,pend 56) (u64-shl ,v (fx- 64 n#))))
+            ((,out2 !u8-vec) (u8-vec-set-u64 ,out (fxshr ,bp 3) (u64-bswap a#)))
+            (,bp2 (fx+ ,bp ,tot))
+            (,pend2 (u64-fx (u64-shr (u64-shl a# (fxand n# 56)) 56) 255)))
+       ,body))
 
-  ;; Packs cold partition metadata (touched only once per partition): p (0..15) | ps (16..31) | np (32..47) | r2 (48).
-  (def- pack-emit-meta ((p i64) (ps i64) (np i64) (r2 i64)) -> i64
-    (fxor p (fxor (fxshl ps 16) (fxor (fxshl np 32) (fxshl r2 48)))))
+  ;; Raw samples one at a time, any width.
+  (def- raw1 ((out !u8-vec) (x &i64-vec) (i i64) (stop i64) (bp i64) (w i64)) -> !u8-vec
+    (if (fx>= i stop) (save-pos out bp stop)
+      (raw1 (put out bp (i64-vec-ref x i) w) x (fx+ i 1) stop (fx+ bp w) w)))
 
-  ;; Stores (wp, acc_lo32, acc_hi32, an, next_i) into the 20-byte trailer of out at offset (len(out) - 20).
-  (def- rice-part-exit ((out !u8-vec) (wp i64) (acc int) (an i64) (i i64)) -> !u8-vec
-    (let* ((t0 (fx- (len out) 20))
-           ((o0 !u8-vec) (u8-vec-set-u32 out t0 wp))
-           ((o1 !u8-vec) (u8-vec-set-u32 o0 (fx+ t0 4) (u64-fx acc 4294967295)))
-           ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ t0 8) (u64-fx (u64-shr acc 32) 4294967295)))
-           ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx+ t0 12) an)))
-      (u8-vec-set-u32 o3 (fx+ t0 16) i)))
+  ;; Raw samples two at a time while i <= last, for 1 <= w <= 28.
+  (def- raw2 ((out !u8-vec) (x &i64-vec) (i i64) (last i64) (bp i64) (w i64) (pend i64)) -> !u8-vec
+    (if (fx> i last) (save-pos out bp i)
+      (let ((v (u64-or (u64-shl (u64-bzhi (i64-vec-ref x i) w) w) (u64-bzhi (i64-vec-ref x (fx+ i 1)) w))))
+        (push-bits out bp pend v (fxshl w 1) o1 b1 a1 (raw2 o1 x (fx+ i 2) last b1 w a1)))))
 
-  ;; Single-backedge zero-spill 7-param 4-sample sequential MSB-aligned overlapping u64 Rice bitwriter into !u8-vec out.
-  ;; Invariant: an in [0..7], top an bits of acc hold pending bits (low 64-an bits zero). Sequential packing keeps live
-  ;; GPRs <= 9 (zero stack spills) and single backedge unlocks full #505 BCE + PWF hoisting; rare tot > 56 exits to emit-rice-u64.
-  (def- emit-rice-part4 ((out !u8-vec) (res &i64-vec) (i i64) (wp i64) (acc int) (an i64) (sk i64)) -> !u8-vec
-    (let ((stop4 (fxand sk 1048575))
-          (tlim (fx- (len out) 28)))
-      (if (or (fx> i stop4) (fx> wp tlim))
-        (rice-part-exit out wp (if (fx= an 0) (u64-and 0 0) (u64-shr acc (fx- 64 an))) an i)
-        (let* ((uk (fxshr sk 20))
-               (uk1 (u64+ uk 1))
-               (one (u64-shl 1 uk))
-               (msk (u64- one 1))
-               (u0 (u64-fold (i64-vec-ref res i)))
-               (t0 (u64+ (u64-shr u0 uk) uk1))
-               (v0 (u64-or one (u64-and u0 msk)))
-               (u1 (u64-fold (i64-vec-ref res (fx+ i 1))))
-               (w1 (u64+ (u64-shr u1 uk) uk1))
-               (v1 (u64-or (u64-shl v0 w1) (u64-or one (u64-and u1 msk))))
-               (t1 (u64+ t0 w1))
-               (u2 (u64-fold (i64-vec-ref res (fx+ i 2))))
-               (w2 (u64+ (u64-shr u2 uk) uk1))
-               (v2 (u64-or (u64-shl v1 w2) (u64-or one (u64-and u2 msk))))
-               (t2 (u64+ t1 w2))
-               (u3 (u64-fold (i64-vec-ref res (fx+ i 3))))
-               (w3 (u64+ (u64-shr u3 uk) uk1))
-               (tot (u64+ t2 w3)))
-          (if (u64<= tot 56)
-            (let* ((v (u64-or (u64-shl v2 w3) (u64-or one (u64-and u3 msk))))
-                   (n (fx+ an (u64-fx tot 63)))
-                   (acc1 (u64-or acc (u64-shl v (fx- 64 n))))
-                   (nb (fxshr n 3)))
-              (emit-rice-part4 (u8-vec-set-u64 out wp (u64-bswap acc1)) res (fx+ i 4) (fx+ wp nb)
-                               (u64-shl acc1 (fxshl nb 3)) (fxand n 7) sk))
-            (rice-part-exit out wp (if (fx= an 0) (u64-and 0 0) (u64-shr acc (fx- 64 an))) an i))))))
+  ;; Writes x[i .. stop) as raw signed values of w bits and saves the final position.
+  (def- raw-part ((out !u8-vec) (x &i64-vec) (i i64) (stop i64) (bp i64) (w i64)) -> !u8-vec
+    (cond ((fx= w 0) (save-pos out bp stop))
+          ((fx> w 28) (raw1 out x i stop bp w))
+          (t (let* ((pend (u8-vec-ref out (fxshr bp 3))) ((o1 !u8-vec) (raw2 out x i (fx- stop 2) bp w pend)) (st (saved o1)))
+               (raw1 o1 x (fxand st 1048575) stop (fxshr st 20) w)))))
 
-  ;; Flushes full 8-bit bytes of LSB-aligned acc (an >= 8) into out[wp..), returning !u8-vec with trailer [wp, lo, hi, an].
-  (def- drain-full-bytes ((out !u8-vec) (wp i64) (acc int) (an i64)) -> !u8-vec
-    (if (fx< an 8)
-      (rice-part-exit out wp acc an 0)
-      (let ((n1 (fx- an 8)))
-        (drain-full-bytes (u8-vec-set out wp (u64-fx (u64-shr acc n1) 255)) (fx+ wp 1)
-                          (u64-and acc (u64- (u64-shl 1 n1) 1)) n1))))
+  ;; Rice codes one at a time, any quotient (its zeros only move the position).
+  (def- rice1 ((out !u8-vec) (res &i64-vec) (i i64) (stop i64) (bp i64) (k i64)) -> !u8-vec
+    (if (fx>= i stop) (save-pos out bp i)
+      (let* ((u (u64-fold (i64-vec-ref res i))) (b1 (fx+ bp (u64-fx (u64-shr u k) 1152921504606846975))))
+        (rice1 (put out b1 (u64-fx (u64-or (u64-shl 1 k) (u64-bzhi u k)) 4294967295) (fx+ k 1))
+               res (fx+ i 1) stop (fx+ b1 (fx+ k 1)) k))))
 
-  ;; Flushes full 8-bit bytes of 64-bit accumulator acc into out[wp..), returning a 1-chunk BitW.
-  (def- flush-u8-bw ((out !u8-vec) (wp i64) (acc int) (an i64)) -> BitW
-    (if (fx< an 8)
-      (make-bitw (list (bytes-from-tvec out 0 wp)) (u64-fx acc 255) an)
-      (let ((n1 (fx- an 8)))
-        (flush-u8-bw (u8-vec-set out wp (u64-fx (u64-shr acc n1) 255)) (fx+ wp 1)
-                     (u64-and acc (u64- (u64-shl 1 n1) 1)) n1))))
+  ;; Rice codes two at a time while i <= last; stops early at a pair longer than 56 bits.
+  (def- rice2 ((out !u8-vec) (res &i64-vec) (i i64) (last i64) (bp i64) (k i64) (pend i64)) -> !u8-vec
+    (if (fx> i last) (save-pos out bp i)
+      (let* ((one (u64-shl 1 k)) (msk (u64- one 1))
+             (u0 (u64-fold (i64-vec-ref res i))) (u1 (u64-fold (i64-vec-ref res (fx+ i 1))))
+             (w1 (u64+ (u64-shr u1 k) (u64+ k 1)))
+             (tot (u64+ (u64+ (u64-shr u0 k) (u64+ k 1)) w1)))
+        (if (u64<= tot 56)
+          (let ((v (u64-or (u64-shl (u64-or one (u64-and u0 msk)) w1) (u64-or one (u64-and u1 msk)))) (n (u64-fx tot 63)))
+            (push-bits out bp pend v n o1 b1 a1 (rice2 o1 res (fx+ i 2) last b1 k a1)))
+          (save-pos out bp i)))))
 
-  ;; Partition coordinator driving zero-spill branchless emit-rice-part4, scalar tails, and partition headers in !u8-vec out.
-  ;; Advances partition boundary (i >= stop) BEFORE checking wp > tlim so any mid-partition fallback strictly has i < stop,
-  ;; and a buffer-full hit at a partition boundary returns (p1, -1) so emit-parts-outer opens p1 cleanly with a fresh buffer.
-  (def- emit-rice-u64 ((out !u8-vec) (wp i64) (res &i64-vec) (params i64-vec) (i i64) (stop i64) (acc int)
-                       (an i64) (k i64) (meta i64)) -> (values BitW i64 i64)
-    (let ((tlim (fx- (len out) 36)))
-      (cond
-        ((fx>= i stop)
-         (let* ((p1 (fx+ (fxand meta 65535) 1))
-                (ps (fxand (fxshr meta 16) 65535))
-                (np (fxand (fxshr meta 32) 65535))
-                (r2 (fxshr meta 48)))
-           (if (fx>= p1 np)
-             (values (flush-u8-bw out wp acc an) np 0)
-             (let ((pk (i64-vec-ref params p1)))
-               (if (or (fx< pk 0) (fx> wp tlim))
-                 (values (flush-u8-bw out wp acc an) p1 -1)
-                 (let* ((pb (fx+ 4 r2))
-                        (n (fx+ an pb))
-                        (st1 (fx+ stop ps))
-                        (m1 (fx+ meta 1)))
-                   (if (fx< n 64)
-                     (emit-rice-u64 out wp res params i st1 (u64-or (u64-shl acc pb) pk) n pk m1)
-                     (let* ((rem (fx- n 64))
-                            (word (u64-or (u64-shl acc (fx- 64 an)) (u64-shr pk rem))))
-                       (emit-rice-u64 (u8-vec-set-u64 out wp (u64-bswap word)) (fx+ wp 8) res params i st1
-                                      (u64-and pk (u64- (u64-shl 1 rem) 1)) rem pk m1)))))))))
-        ((fx> wp tlim) (values (flush-u8-bw out wp acc an) (fxand meta 65535) i))
-        ((fx<= (fx+ i 4) stop)
-         (let* (((o0 !u8-vec) (if (fx>= an 8) (drain-full-bytes out wp acc an) out))
-                (t0 (fx- (len o0) 20))
-                (wp0 (if (fx>= an 8) (u8-vec-u32-at o0 t0) wp))
-                (an0 (if (fx>= an 8) (u8-vec-u32-at o0 (fx+ t0 12)) an))
-                (a0 (if (fx>= an 8) (u64-and (u8-vec-u32-at o0 (fx+ t0 4)) 255) (u64-and acc 255)))
-                (acc-msb (if (fx= an0 0) (u64-and 0 0) (u64-shl a0 (fx- 64 an0))))
-                ((o1 !u8-vec) (emit-rice-part4 o0 res i wp0 acc-msb an0 (fxor (fx- stop 4) (fxshl k 20))))
-                (wp1 (u8-vec-u32-at o1 t0))
-                (lo (u8-vec-u32-at o1 (fx+ t0 4)))
-                (hi (u8-vec-u32-at o1 (fx+ t0 8)))
-                (an1 (u8-vec-u32-at o1 (fx+ t0 12)))
-                (i1 (u8-vec-u32-at o1 (fx+ t0 16)))
-                (acc1 (u64-or (u64-shl hi 32) lo)))
-           (cond
-             ((fx> wp1 tlim) (values (flush-u8-bw o1 wp1 acc1 an1) (fxand meta 65535) i1))
-             ((fx<= (fx+ i1 4) stop)
-              (let* ((u (u64-fold (i64-vec-ref res i1)))
-                     (w (u64+ (u64-shr u k) (u64+ k 1))))
-                (if (u64<= w 56)
-                  (let* ((v (u64-or (u64-shl 1 k) (u64-and u (u64- (u64-shl 1 k) 1))))
-                         (n (fx+ an1 (u64-fx w 63))))
-                    (if (fx< n 64)
-                      (emit-rice-u64 o1 wp1 res params (fx+ i1 1) stop (u64-or (u64-shl acc1 w) v) n k meta)
-                      (let* ((rem (fx- n 64))
-                             (word (u64-or (u64-shl acc1 (fx- 64 an1)) (u64-shr v rem))))
-                        (emit-rice-u64 (u8-vec-set-u64 o1 wp1 (u64-bswap word)) (fx+ wp1 8) res params (fx+ i1 1) stop
-                                       (u64-and v (u64- (u64-shl 1 rem) 1)) rem k meta))))
-                  (values (flush-u8-bw o1 wp1 acc1 an1) (fxand meta 65535) i1))))
-             (t (emit-rice-u64 o1 wp1 res params i1 stop acc1 an1 k meta)))))
-        (t
-         (let* ((u (u64-fold (i64-vec-ref res i)))
-                (w (u64+ (u64-shr u k) (u64+ k 1))))
-           (if (u64<= w 56)
-             (let* ((v (u64-or (u64-shl 1 k) (u64-and u (u64- (u64-shl 1 k) 1))))
-                    (n (fx+ an (u64-fx w 63))))
-               (if (fx< n 64)
-                 (emit-rice-u64 out wp res params (fx+ i 1) stop (u64-or (u64-shl acc w) v) n k meta)
-                 (let* ((rem (fx- n 64))
-                        (word (u64-or (u64-shl acc (fx- 64 an)) (u64-shr v rem))))
-                   (emit-rice-u64 (u8-vec-set-u64 out wp (u64-bswap word)) (fx+ wp 8) res params (fx+ i 1) stop
-                                  (u64-and v (u64- (u64-shl 1 rem) 1)) rem k meta))))
-             (values (flush-u8-bw out wp acc an) (fxand meta 65535) i)))))))
+  ;; Rice codes four at a time while i <= last; stops early at a group longer than 56 bits.
+  (def- rice4 ((out !u8-vec) (res &i64-vec) (i i64) (last i64) (bp i64) (k i64) (pend i64)) -> !u8-vec
+    (if (fx> i last) (save-pos out bp i)
+      (let* ((k1 (u64+ k 1)) (one (u64-shl 1 k)) (msk (u64- one 1))
+             (u0 (u64-fold (i64-vec-ref res i)))
+             (t0 (u64+ (u64-shr u0 k) k1))
+             (v0 (u64-or one (u64-and u0 msk)))
+             (u1 (u64-fold (i64-vec-ref res (fx+ i 1))))
+             (w1 (u64+ (u64-shr u1 k) k1))
+             (v1 (u64-or (u64-shl v0 w1) (u64-or one (u64-and u1 msk))))
+             (u2 (u64-fold (i64-vec-ref res (fx+ i 2))))
+             (w2 (u64+ (u64-shr u2 k) k1))
+             (v2 (u64-or (u64-shl v1 w2) (u64-or one (u64-and u2 msk))))
+             (u3 (u64-fold (i64-vec-ref res (fx+ i 3))))
+             (w3 (u64+ (u64-shr u3 k) k1))
+             (tot (u64+ (u64+ t0 w1) (u64+ w2 w3))))
+        (if (u64<= tot 56)
+          (let ((v (u64-or (u64-shl v2 w3) (u64-or one (u64-and u3 msk)))) (n (u64-fx tot 63)))
+            (push-bits out bp pend v n o1 b1 a1 (rice4 o1 res (fx+ i 4) last b1 k a1)))
+          (save-pos out bp i)))))
 
-  ;; Outer O(1)-stack partition emitter coordinating emit-rice-u64 with cold escape partitions and w > 56 unary runs.
-  (def- emit-parts-outer ((b BitW) (res &i64-vec) (params i64-vec) (bs i64) (order i64) (ps i64) (np i64)
-                          (r2 i64) (p i64) (i i64) (cap-hint i64)) -> BitW
-    (if (fx>= p np)
-      b
-      (let* ((pb (fx+ 4 r2))
-             (pk (i64-vec-ref params p))
-             (i0 (if (fx= p 0) order (fx* p ps)))
-             (i1 (fx* (fx+ p 1) ps)))
-        (cond
-          ((and (fx< i 0) (fx< pk 0))
-           (let* ((w (fx- -1 pk))
-                  (b1 (bw-put (bw-put b (fx- (fxshl 1 pb) 1) pb) w 5))
-                  (b2 (if (fx= w 0) b1
-                        (emit-raw (strbuf-new (fx+ 8 (fx* 4 (fx- i1 i0)))) (bitw-acc b1) (bitw-an b1)
-                                  res i0 i1 w (bitw-chunks b1)))))
-             (emit-parts-outer b2 res params bs order ps np r2 (fx+ p 1) -1 cap-hint)))
-          ((fx< i 0)
-           (let ((b1 (bw-put b pk pb)))
-             (bind (bw2 p2 i2)
-                   (emit-rice-u64 (u8-vec-make (fx+ cap-hint 48) 0) 0 res params i0 i1
-                                  (u64-and (bitw-acc b1) 4294967295) (bitw-an b1) pk (pack-emit-meta p ps np r2))
-               (let ((bm (make-bitw (append (bitw-chunks bw2) (bitw-chunks b1)) (bitw-acc bw2) (bitw-an bw2))))
-                 (emit-parts-outer bm res params bs order ps np r2 p2 i2 cap-hint)))))
-          (t
-           (let* ((u (u64-fold (i64-vec-ref res i)))
-                  (q (u64-fx (u64-shr u pk) 1152921504606846975))
-                  (v (u64-fx (u64-or (u64-shl 1 pk) (u64-and u (u64- (u64-shl 1 pk) 1))) 4294967295))
-                  (b1 (bw-put-wide (bw-put-zeros b q) v (fx+ pk 1))))
-             (bind (bw2 p2 i2)
-                   (emit-rice-u64 (u8-vec-make (fx+ cap-hint 48) 0) 0 res params (fx+ i 1) i1
-                                  (u64-and (bitw-acc b1) 4294967295) (bitw-an b1) pk (pack-emit-meta p ps np r2))
-               (let ((bm (make-bitw (append (bitw-chunks bw2) (bitw-chunks b1)) (bitw-acc bw2) (bitw-an bw2))))
-                 (emit-parts-outer bm res params bs order ps np r2 p2 i2 cap-hint)))))))))
+  ;; Writes the Rice codes of res[i .. stop) at parameter k and saves the final position. Each group the wide loops
+  ;; refuse, and the last samples of the partition, go through rice1.
+  (def- rice-part ((out !u8-vec) (res &i64-vec) (i i64) (stop i64) (bp i64) (k i64)) -> !u8-vec
+    (let* ((pend (u8-vec-ref out (fxshr bp 3)))
+           ((o1 !u8-vec) (if (fx< k 11) (rice4 out res i (fx- stop 4) bp k pend) (rice2 out res i (fx- stop 2) bp k pend)))
+           (st (saved o1)) (i1 (fxand st 1048575)) (e (if (fx< (fx+ i1 4) stop) (fx+ i1 4) stop))
+           ((o2 !u8-vec) (rice1 o1 res i1 e (fxshr st 20) k)))
+      (if (fx>= e stop) o2
+        (let ((b2 (fxshr (saved o2) 20))) (rice-part o2 res e stop b2 k)))))
+
+  ;; Writes partitions p .. np-1 (size ps, the first starting at the predictor order i0) with pb-bit parameters.
+  (def- put-parts ((out !u8-vec) (res &i64-vec) (params i64-vec) (p i64) (i0 i64) (ps i64) (pb i64) (bp i64)) -> !u8-vec
+    (if (fx>= p (len params)) out
+      (let* ((pk (i64-vec-ref params p)) (i1 (fx* (fx+ p 1) ps))
+             ((o1 !u8-vec)
+              (if (fx>= pk 0) (rice-part (put out bp pk pb) res i0 i1 (fx+ bp pb) pk)
+                (raw-part (put out bp (fx- (fxshl (fxshl 1 pb) 5) (fx+ pk 33)) (fx+ pb 5)) res i0 i1 (fx+ bp (fx+ pb 5)) (fx- -1 pk))))
+             (b1 (fxshr (saved o1) 20)))
+        (put-parts o1 res params (fx+ p 1) i1 ps pb b1))))
 
   ;; Subframe type code of a plan.
   (def- type-code ((pl Plan)) -> i64
     (case (plan-kind pl) ((0) 0) ((1) 1) ((2) (fx+ 8 (plan-order pl))) (else (fx+ 31 (plan-order pl)))))
 
-  ;; Writes the warm-up samples x[i .. n).
-  (def- put-warm ((b BitW) (x &i64-vec) (i i64) (n i64) (w i64)) -> BitW
-    (if (fx>= i n) b (put-warm (bw-put-wide b (i64-vec-ref x i) w) x (fx+ i 1) n w)))
-
-  ;; Writes LPC coefficients cf[j ..) at precision bits.
-  (def- put-coefs ((b BitW) (cf i64-vec) (j i64) (prec i64)) -> BitW
-    (if (fx>= j (len cf)) b (put-coefs (bw-put b (i64-vec-ref cf j) prec) cf (fx+ j 1) prec)))
+  ;; Everything after the subframe header: a constant, raw samples, or warm-up, predictor and residual.
+  (def- put-body ((out !u8-vec) (bp i64) (pl Plan) (x &i64-vec) (res0 &i64-vec) (bs i64)) -> !u8-vec
+    (let* ((kind (plan-kind pl)) (sb (plan-sbps pl)) (ord (plan-order pl))
+           ((o1 !u8-vec) (raw-part out x 0 (cond ((fx= kind 0) 1) ((fx= kind 1) bs) (t ord)) bp sb)))
+      (if (fx< kind 2) o1
+        (let* ((b1 (fxshr (saved o1) 20)) (prec (plan-prec pl)) (cf (plan-coefs pl)) (rp (plan-rice pl)) (r2 (if (riceplan-rice2 rp) 1 0))
+               ((o2 !u8-vec) (if (fx= kind 3)
+                               (raw-part (put o1 b1 (fxor (fxshl (fx- prec 1) 5) (plan-shift pl)) 9) cf 0 ord (fx+ b1 9) prec)
+                               o1))
+               (b2 (fxshr (saved o2) 20)) (ps (fxshr bs (riceplan-po rp)))
+               ((o3 !u8-vec) (put o2 b2 (fxor (fxshl r2 4) (riceplan-po rp)) 6))
+               (pr (plan-res pl)))
+          (if (null pr)
+            (put-parts o3 res0 (riceplan-params rp) 0 ord ps (fx+ 4 r2) (fx+ b2 6))
+            (put-parts o3 pr (riceplan-params rp) 0 ord ps (fx+ 4 r2) (fx+ b2 6)))))))
 
   ;; Writes one planned subframe using borrowed x0 / resbuf when Plan carries nil.
   (def- write-subframe ((b BitW) (pl Plan) (x0 &i64-vec) (res0 &i64-vec) (bs i64)) -> BitW
-    (let* ((w (plan-wasted pl))
-           (b1 (bw-put b (fxor (fxshl (type-code pl) 1) (if (fx> w 0) 1 0)) 8))
-           (b2 (if (fx> w 0) (bw-put-wide b1 1 w) b1))
-           (px (plan-x pl)) (pr (plan-res pl)) (sb (plan-sbps pl)))
-      (case (plan-kind pl)
-        ((0) (bw-put-wide b2 (if (null px) (i64-vec-ref x0 0) (i64-vec-ref px 0)) sb))
-        ((1)
-         (let ((cap (fx+ 8 (fx* bs (fxshr (fx+ sb 7) 3)))))
-           (if (null px)
-             (emit-raw (strbuf-new cap) (bitw-acc b2) (bitw-an b2) x0 0 bs sb (bitw-chunks b2))
-             (emit-raw (strbuf-new cap) (bitw-acc b2) (bitw-an b2) px 0 bs sb (bitw-chunks b2)))))
-        (else
-         (let* ((b3 (if (null px) (put-warm b2 x0 0 (plan-order pl) sb) (put-warm b2 px 0 (plan-order pl) sb)))
-                (b4 (if (fx= (plan-kind pl) 3)
-                      (put-coefs (bw-put (bw-put b3 (fx- (plan-prec pl) 1) 4) (plan-shift pl) 5) (plan-coefs pl) 0 (plan-prec pl))
-                      b3))
-                (rp (plan-rice pl))
-                (po (riceplan-po rp))
-                (r2 (if (riceplan-rice2 rp) 1 0))
-                (np (fxshl 1 po))
-                (ps (fxshr bs po))
-                (b5 (bw-put b4 (fxor (fxshl r2 4) po) 6))
-                (rbits (riceplan-bits rp))
-                (cap-h (fx+ 64 (if (fx> rbits 0) (fxshr rbits 3) (fx* bs 2)))))
-           (if (null pr)
-             (emit-parts-outer b5 res0 (riceplan-params rp) bs (plan-order pl) ps np r2 0 -1 cap-h)
-             (emit-parts-outer b5 pr (riceplan-params rp) bs (plan-order pl) ps np r2 0 -1 cap-h)))))))
+    (let* ((w (plan-wasted pl)) (an (bitw-an b)) (px (plan-x pl))
+           ((o0 !u8-vec) (u8-vec-set (u8-vec-make (fx+ (fxshr (fx+ an (plan-bits pl)) 3) 24) 0) 0 (fxshl (bitw-acc b) (fx- 8 an))))
+           ((o1 !u8-vec) (put o0 an (fxor (fxshl (type-code pl) 1) (if (fx> w 0) 1 0)) 8))
+           (b1 (fx+ (fx+ an 8) w))
+           ((o2 !u8-vec) (if (fx> w 0) (put o1 (fx- b1 1) 1 1) o1))
+           ((o3 !u8-vec) (if (null px) (put-body o2 b1 pl x0 res0 bs) (put-body o2 b1 pl px res0 bs)))
+           (bp (fxshr (saved o3) 20)) (wp (fxshr bp 3)) (n (fxand bp 7))
+           (acc (fxshr (u8-vec-ref o3 wp) (fx- 8 n))))
+      (make-bitw (cons (bytes-from-tvec o3 0 wp) (bitw-chunks b)) acc n)))
 
   ;; Frames
 
   ;; Per-stream encoder context: options resolved for this stream, Tukey window, and prebuilt CRC-8 table.
   (struct EncCtx (pmax i64) (max-lpc i64) (precision i64) (escape bool) (subframes i64) (stereo i64)
-                 (win f64-vec) (winq i64-vec) (win-bs i64) (tb8 i64-vec))
+                 (win f64-vec) (win-bs i64) (tb8 i64-vec))
 
   ;; The analysis window for block size bs (cached for the main block size).
   (def- window-for ((o EncCtx) (bs i64)) -> f64-vec
@@ -883,9 +761,14 @@
              ((o2 !i64-vec) (i64-vec-set o1 (fx+ i 2) (u64->i64 (u64 (i64-vec-ref v (fx+ p 4)))))))
         (extract2 v (i64-vec-set o2 (fx+ i 3) (u64->i64 (u64 (i64-vec-ref v (fx+ p 6))))) (fx+ i 4) bs4 bs base))))
 
+  ;; Copies v[base + i] into out[i] for i in [i, bs).
+  (def- extract1 ((out !i64-vec) (v i64-vec) (i i64) (bs i64) (base i64)) -> !i64-vec
+    (if (fx>= i bs) out (extract1 (i64-vec-set out i (u64->i64 (u64-or 0 (i64-vec-ref v (fx+ base i))))) v (fx+ i 1) bs base)))
+
   ;; Extracts channel ch of frames [start, start + bs) of interleaved samples v in unboxed u64.
   (def- extract ((v i64-vec) (out !i64-vec) (i i64) (bs i64) (start i64) (ch i64) (nch i64)) -> !i64-vec
     (cond
+      ((fx= nch 1) (extract1 out v i bs start))
       ((fx= nch 2) (extract2 v out i (fx- bs 4) bs (fx+ (fxshl start 1) ch)))
       ((fx>= i bs) out)
       (t (extract v (i64-vec-set out i (u64->i64 (u64 (i64-vec-ref v (fx+ (fx* (fx+ start i) nch) ch)))))
@@ -909,7 +792,7 @@
 
   ;; Rough bits of a channel block from its best FIXED residual magnitude, with that order: (bits . order).
   (def- est-bits ((x &i64-vec) (bs i64)) -> (pair i64 i64)
-    (let ((bf (best-fixed x 0 bs 4))) (cons (fx* bs (fx+ 1 (bitlen (fx/ (cdr bf) (if (fx> bs 4) (fx- bs 4) 1)) 0))) (car bf))))
+    (let ((bf (best-fixed x bs))) (cons (fx* bs (fx+ 1 (bitlen (fx/ (cdr bf) (if (fx> bs 4) (fx- bs 4) 1)) 0))) (car bf))))
 
   ;; Channel assignment code for a stereo frame (the forced mode, or the cheapest by FIXED estimates) and the best FIXED orders of its two coded channels: (assign order0 order1).
   (def- pick-stereo ((mode i64) (l &i64-vec) (r &i64-vec) (s &i64-vec) (m &i64-vec) (bs i64)) -> (list i64)
@@ -973,7 +856,7 @@
            (xown (if (fx> w 0) (shift-all x0 (i64-vec-make bs 0) 0 bs w) nil)))
       (cond
         ((fx= (encctx-subframes o) 1) (values 1 w sbps xown))
-        ((if (null xown) (all-eq x0 1 bs (i64-vec-ref x0 0)) (all-eq xown 1 bs (i64-vec-ref xown 0)))
+        ((cond ((fx= orv 0) t) ((null xown) (all-eq x0 1 bs (i64-vec-ref x0 0))) (t (all-eq xown 1 bs (i64-vec-ref xown 0))))
          (values 0 w sbps xown))
         ((or (fx= (encctx-subframes o) 2) (fx= (encctx-max-lpc o) 0) (fx< bs 2)) (values 2 w sbps xown))
         (t (values 3 w sbps xown)))))
@@ -1032,13 +915,27 @@
       (let ((s (car cs)))
         (crc16-chunks tb16 (cdr cs) (fc/crc16-update16 tb16 c s 0 (len s))))))
 
+  ;; CRC-16 of s[i .. n) from c, half a byte per table lookup; tb[v] is the CRC-16 of the four bits v.
+  (def- crc16-nibbles ((tb i64-vec) (s str) (i i64) (n i64) (c i64)) -> i64
+    (if (fx>= i n) c
+      (let* ((b (byte s i)) (d (fxxor (fxand (fxshl c 4) 65535) (i64-vec-ref tb (fxxor (fxshr c 12) (fxshr b 4))))))
+        (crc16-nibbles tb s (fx+ i 1) n (fxxor (fxand (fxshl d 4) 65535) (i64-vec-ref tb (fxxor (fxshr d 12) (fxand b 15))))))))
+
+  ;; CRC-16 of a short string with a 16-entry table.
+  (def- crc16-short ((s str)) -> i64
+    (crc16-nibbles (i64-vec-from-list (list 0 32773 32783 10 32795 30 20 32785 32819 54 60 32825 40 32813 32807 34)) s 0 (len s) 0))
+
+  ;; The CRC-16 table for a layout of ch-channel frames of bits-bit samples. It is empty for a single frame of at most
+  ;; 1200 bytes of samples: filling 4096 entries takes longer than such a frame, so finish-frame uses crc16-short.
+  (def- crc16-table-for ((lay (list (list i64))) (ch i64) (bits i64)) -> i32-vec
+    (if (or (null lay) (and (null (cdr lay)) (fx<= (fx* (fx* ch bits) (car (cdr (car lay)))) 9600))) (i32-vec-make 0 0) (fc/crc16-table16)))
+
   ;; Finalizes a frame's BitW into bytes with trailing CRC-16 in a single bytes-concat (no double copy of body).
   (def- finish-frame ((b1 BitW) (tb16 i32-vec)) -> str
-    (let* ((pad (fxand (fx- 8 (fxand (bitw-an b1) 7)) 7))
-           (a (fxshl (bitw-acc b1) pad))
-           (n (fx+ (bitw-an b1) pad))
-           (cs (reverse (cons (tail-bytes a n (strbuf-new 4)) (bitw-chunks b1))))
-           (crc (crc16-chunks tb16 cs 0))
+    (let* ((an (bitw-an b1))
+           (last (if (fx= an 0) "" (bytes-byte (fxshl (bitw-acc b1) (fx- 8 an)))))
+           (cs (reverse (cons last (bitw-chunks b1))))
+           (crc (if (fx= (len tb16) 0) (crc16-short (bytes-concat cs)) (crc16-chunks tb16 cs 0)))
            (tail (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxshr crc 8)) (fxand crc 255)))))
       (bytes-concat (append cs (list tail)))))
 
@@ -1153,14 +1050,18 @@
     (let ((bss (flacencopts-blocksizes o)))
       (layout-loop (flacencopts-blocksize o) bss bss variable total start fi acc)))
 
-  ;; Checks that interleaved samples v[start*nch .. (start+bs)*nch) all fit in signed bps bits.
+  ;; Checks that interleaved samples v[i .. stop) all fit in signed bps bits, four at a time while they last.
   (def- slice-in-range? ((v i64-vec) (i i64) (stop i64) (bps i64)) -> bool
-    (if (fx>= i stop) t
-      (let* ((bias (u64-shl (u64 1) (u64 (fx- bps 1))))
-             (x (u64 (i64-vec-ref v i))))
-        (if (u64= (u64-shr (u64+ x bias) (u64 bps)) 0)
-          (slice-in-range? v (fx+ i 1) stop bps)
-          nil))))
+    (let ((bias (u64-shl 1 (fx- bps 1))))
+      (cond
+        ((fx<= (fx+ i 4) stop)
+         (if (u64= (u64-shr (u64-or (u64-or (u64+ (i64-vec-ref v i) bias) (u64+ (i64-vec-ref v (fx+ i 1)) bias))
+                                    (u64-or (u64+ (i64-vec-ref v (fx+ i 2)) bias) (u64+ (i64-vec-ref v (fx+ i 3)) bias))) bps) 0)
+           (slice-in-range? v (fx+ i 4) stop bps)
+           nil))
+        ((fx>= i stop) t)
+        ((u64= (u64-shr (u64+ (i64-vec-ref v i) bias) bps) 0) (slice-in-range? v (fx+ i 1) stop bps))
+        (t nil))))
 
   ;; Hot strictly self-tail-recursive stereo frame loop (O(1) stack under Wasm32 --wasm-no-tail-call) reusing one set
   ;; of scratch buffers across all full-size frames with fused bps-bit sample range checks.
@@ -1262,7 +1163,7 @@
     (let* ((variable (variable-stream-p o)) (lay (layout o variable (pcm/pcm-frames p) 0 0 nil))
            (th (clamp-threads (flacencopts-threads o))) (md5 (flacencopts-md5 o)))
       (if (or (fx<= th 1) (fx< (len lay) (fx* 2 th)))
-        (make-encpart (encode-run p variable cx (fc/crc16-table16) lay nil) (if md5 (pcm/pcm-md5 p) ""))
+        (make-encpart (encode-run p variable cx (crc16-table-for lay (pcm/pcm-channels p) (pcm/pcm-bits p)) lay nil) (if md5 (pcm/pcm-md5 p) ""))
         (let* ((runs (split-layout lay (fx+ (fx/ (len lay) (fx* 2 th)) 1) nil 0 nil))
                (jobs (apply vec (if md5 (cons nil runs) runs)))
                (parts (pmap-vec (lambda ((r (list (list i64)))) -> EncPart
@@ -1344,19 +1245,19 @@
   (def- frames-bytes ((fs (list EncFrame)) (acc i64)) -> i64
     (if (null fs) acc (frames-bytes (cdr fs) (fx+ acc (len (encframe-bytes (car fs)))))))
 
-  ;; The resolved per-stream context.
-  (def- make-ctx ((o FlacEncOpts)) -> EncCtx
-    (let* ((bs (flacencopts-blocksize o))
-           (w (if (and (fx> (flacencopts-max-lpc-order o) 0) (null (flacencopts-blocksizes o))) (lpc/tukey bs 0.5) (f64-vec-from-list nil))))
+  ;; The resolved context of a stream of total samples per channel. A stream without a full block needs no window for the
+  ;; main block size, which then stays unset.
+  (def- make-ctx ((o FlacEncOpts) (total i64)) -> EncCtx
+    (let* ((bs (flacencopts-blocksize o)) (main (and (null (flacencopts-blocksizes o)) (fx>= total bs)))
+           (w (if (and (fx> (flacencopts-max-lpc-order o) 0) main) (lpc/tukey bs 0.5) (f64-vec-from-list nil))))
       (make-encctx (flacencopts-max-porder o) (flacencopts-max-lpc-order o) (flacencopts-precision o) (flacencopts-escape o)
-                   (flacencopts-subframes o) (flacencopts-stereo o)
-                   w (lpc/window-q15 w) (if (null (flacencopts-blocksizes o)) bs -1) (fc/crc8-table))))
+                   (flacencopts-subframes o) (flacencopts-stereo o) w (if main bs -1) (fc/crc8-table))))
 
   ;; Encodes the frames only (no fLaC marker or metadata), for tests and streaming callers.
   (def encode-frames-only ((p pcm/Pcm) (o FlacEncOpts)) -> (res/Result str str)
     (match (check-input p o)
       ((res/Err e) (res/Err e))
-      ((res/Ok _) (let ((fs (encpart-frames (encode-all p (with-metadata-md5 o nil) (make-ctx o)))))
+      ((res/Ok _) (let ((fs (encpart-frames (encode-all p (with-metadata-md5 o nil) (make-ctx o (pcm/pcm-frames p))))))
                     (if (frames-range-err? fs)
                       (res/Err "flac: sample outside the declared bit depth")
                       (res/Ok (strbuf-to-str (push-frames (strbuf-new (fx+ 16 (frames-bytes fs 0))) fs))))))))
@@ -1366,7 +1267,7 @@
     (match (check-input p o)
       ((res/Err e) (res/Err e))
       ((res/Ok _)
-       (let* ((both (encode-all p o (make-ctx o)))
+       (let* ((both (encode-all p o (make-ctx o (pcm/pcm-frames p))))
               (fs (encpart-frames both)))
          (if (frames-range-err? fs)
            (res/Err "flac: sample outside the declared bit depth")
@@ -1545,7 +1446,7 @@
                   (nf (vec-len fvec)))
              (if (fx<= nf 1)
                (flac-encode-opts p (with-threads o 1))
-               (let* ((cx (make-ctx o))
+               (let* ((cx (make-ctx o (pcm/pcm-frames p)))
                       (wave-f (let ((w (fx* th 16))) (if (fx> w 128) w 128)))
                       (sk (flacencopts-seek-every o)))
                  (match (par-encode-waves p variable cx fvec 0 nf th wave-f (flacencopts-md5 o)
