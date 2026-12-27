@@ -73,13 +73,13 @@
                   (out-ptr int) (out-cap i64) (meta-ptr int)) -> i64 !ffi
   (let ((eff-in (mc/min2 (mc/wirelimits-minb wl) 67108864)))
     (if (fx> in-n eff-in)
-      (fail-zero! meta-ptr 24 -3 "amm: input exceeds effective max_input_bytes")
+      (fail-zero! meta-ptr 24 -3 (mc/buffer-limit-error "maxInputBytes" in-n eff-in))
       (match (mc/decode-raster-with-limits (ffi-read-str in-ptr in-n) eff-in wl 67108864 4294967296)
         ((res/Err e) (fail-zero! meta-ptr 24 (mc/classify-decode-err e t) e))
         ((res/Ok dm)
          (let* ((fr (mdc/decodedmedia-frame dm)) (buf (mf/frame-buffer fr 0)) (blen (u8-vec-len buf)))
            (if (fx> blen out-cap)
-             (fail-zero! meta-ptr 24 -3 "amm: decoded raster exceeds out_cap")
+             (fail-zero! meta-ptr 24 -3 (mc/buffer-limit-error "outCap" blen out-cap))
              (bind (ch pfmt) (mc/frame-fmt-codes (mf/frame-format fr))
                (let ((w4 (fxor (mdc/decodedmedia-orientation dm)
                                (fxshl (if (mdc/decodedmedia-orientation-applied dm) 1 0) 8))))
@@ -145,15 +145,20 @@
                (fail-zero! meta-ptr 24 -3 "amm: image exceeds encode limits"))
               (t
                (match (encode-dispatch (ffi-read-bytes pix-ptr need-bytes) wi hi ch cs df q wl)
-                 ((res/Err e) (fail-zero! meta-ptr 24 (mc/classify-encode-err e) e))
+                 ((res/Err e)
+                  (fail-zero! meta-ptr 24 (mc/classify-encode-err e)
+                              (mc/encode-error-detail e "maxOutputBytes" (mc/wirelimits-moutb wl))))
                  ((res/Ok encoded)
-                  (let ((elen (len encoded)))
-                    (if (or (fx> elen (mc/wirelimits-moutb wl)) (fx> elen out-cap))
-                      (fail-zero! meta-ptr 24 -3 "amm: encoded output exceeds capacity")
-                      (progn
-                        (ffi-write-bytes out-ptr out-cap encoded)
-                        (mc/write-meta! meta-ptr wi hi ch pf df elen)
-                        (ok-ret 1))))))))))))))
+                  (let ((elen (len encoded)) (mout (mc/wirelimits-moutb wl)))
+                    (cond
+                      ((fx> elen mout)
+                       (fail-zero! meta-ptr 24 -3 (mc/buffer-limit-error "maxOutputBytes" elen mout)))
+                      ((fx> elen out-cap)
+                       (fail-zero! meta-ptr 24 -3 (mc/buffer-limit-error "outCap" elen out-cap)))
+                      (t
+                       (ffi-write-bytes out-ptr out-cap encoded)
+                       (mc/write-meta! meta-ptr wi hi ch pf df elen)
+                       (ok-ret 1))))))))))))))
 
 ;; Encodes raw pixels into caller-owned out_ptr and 24-byte meta_ptr; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-wasm-encode ((pix-ptr int) (pix-len int) (w int) (h int) (pix-fmt int) (dst-fmt int)
@@ -246,7 +251,7 @@
           (cond
             ((fx< (fxor ys uvs) 0) (set-err -1 "amm: invalid NV21 stride"))
             ((or (fx> dst-bytes 67108864) (fx< ocap dst-bytes))
-             (set-err -3 "amm: output capacity too small for RGBA8 frame"))
+             (set-err -3 (mc/buffer-limit-error "outCap" dst-bytes ocap)))
             (t
              (let ((need-nv21 (fx+ (fx* sh ys) (fx+ (fx* (fx- uv-h 1) uvs) uv-row))))
                (if (or (fx> need-nv21 268435456) (not (fx= nlen need-nv21)))
@@ -274,13 +279,13 @@
 
 ;; Writes 8x u32 LE metadata into validated 32-byte m_ptr, copies frame pixels into out_ptr; returns +1 ok or -3.
 (def- emit-frame-meta8! ((fr mf/Frame) (ori i64) (app i64) (source i64) (out-ptr int) (ocap i64)
-                         (m-ptr int) (err-msg str)) -> i64 !ffi
+                         (m-ptr int)) -> i64 !ffi
   (let* ((buf (mf/frame-buffer fr 0)) (blen (u8-vec-len buf)))
     (bind (ch pfmt) (mc/frame-fmt-codes (mf/frame-format fr))
       (let* (((b0 !u8-vec) (mc/set4-u32! (u8-vec-make 32 0) 0 (mf/frame-width fr) (mf/frame-height fr) ch pfmt))
              ((b1 !u8-vec) (mc/set4-u32! b0 16 ori app blen source)))
         (ffi-write-bytes m-ptr 32 b1)
-        (if (fx> blen ocap) (set-err -3 err-msg) (progn (ffi-write-bytes out-ptr ocap buf) (ok-ret 1)))))))
+        (if (fx> blen ocap) (set-err -3 (mc/buffer-limit-error "outCap" blen ocap)) (progn (ffi-write-bytes out-ptr ocap buf) (ok-ret 1)))))))
 
 ;; Probes container headers writing 8x u32 LE [fmt, w, h, ch, bit_depth, inter, prog, ori]; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-wasm-probe ((in-ptr int) (in-len int) (out-meta8-ptr int)) -> i64 !ffi
@@ -317,7 +322,7 @@
         (t
          (match (mt/media-decode-region (ffi-read-str in-ptr in-n) rxi ryi rwi rhi (mt/tile-default-limits))
            ((res/Err e) (fail-zero! out-meta8-ptr 32 (mc/classify-decode-err e t) e))
-           ((res/Ok fr) (emit-frame-meta8! fr 1 0 0 out-ptr ocap out-meta8-ptr "amm: decoded region exceeds out_cap"))))))))
+           ((res/Ok fr) (emit-frame-meta8! fr 1 0 0 out-ptr ocap out-meta8-ptr))))))))
 
 ;; Extracts ICC/EXIF/XMP into contiguous out_ptr and 16-byte out_lens4_ptr; writes lengths on -3 size-discovery.
 (def amm-wasm-extract-meta ((in-ptr int) (in-len int) (out-ptr int) (out-cap int) (out-lens4-ptr int)) -> i64 !ffi
@@ -334,7 +339,7 @@
                   (n2 (if (null xmp) 0 (len xmp))) (tot (fx+ (fx+ n0 n1) n2)))
              (ffi-write-bytes out-lens4-ptr 16 (mc/set4-u32! (u8-vec-make 16 0) 0 n0 n1 n2 tot))
              (if (fx> tot ocap)
-               (set-err -3 "amm: extracted metadata exceeds out_cap")
+               (set-err -3 (mc/buffer-limit-error "outCap" tot ocap))
                (progn
                  (if (fx> n0 0) (ffi-write-bytes out-ptr ocap icc) 0)
                  (if (fx> n1 0) (ffi-write-bytes (ffi-ptr-add out-ptr n0) (fx- ocap n0) exif) 0)
@@ -360,7 +365,7 @@
            ((res/Ok tr)
             (emit-frame-meta8! (mt/thumbresult-frame tr) (mt/thumbresult-orientation tr)
                                  (if (mt/thumbresult-orient-applied tr) 1 0) (fxshr (mt/thumbresult-metadata tr) 16)
-                                 out-ptr ocap out-meta8-ptr "amm: decoded thumbnail exceeds out_cap"))))))))
+                                 out-ptr ocap out-meta8-ptr))))))))
 
 (export-c "amm_profile_level" amm-profile-level () -> i64)
 (export-c "amm_wasm_exif_orient" amm-wasm-exif-orient ((in-ptr c-ptr) (in-len i64)) -> i64 :on-error 0)

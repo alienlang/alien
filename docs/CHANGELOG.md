@@ -210,6 +210,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Every command of the old suites still runs. The runner checks each shard's completion record and the totals.
   - The sealed adapter mutants no longer recompile the three C files that no mutant changes.
 - Photo galleries can ask to use the small picture stored in a JPEG. Thumbnail calls still use the main photo by default.
+- Media SDK exchange-buffer, configured input, and encoded output errors name the affected setting and show the required byte count when known.
 - **Prefix maps for Windows debug paths:** `-g` prefix maps now apply to drive paths (`T:\sub\a.aln`, `T:/sub/a.aln`),
   UNC paths and their `\\?\` forms, on every target. They were taken for relative paths, so `T:\=/src/` matched nothing
   and the object kept the Windows path. It now has the same bytes as the object of a POSIX build, and runtime sources

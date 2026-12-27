@@ -9,6 +9,8 @@
 ;;; the Pure-Alien pthread/hook library tests/media/sdk_c_worker.aln (--lib --lib-prefix sdkb_), and the Typed
 ;;; Alien-S atomic context leaf tests/media/sdk_c_state.als (see sdk-c-check in run_media_tests.aln).
 
+(import media_simd_helpers :as simd)
+
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-abort "abort" () -> void)
@@ -524,7 +526,10 @@
     (chk (= (amm-decode png (png-n) short img) (e-arg)) "decode short limits")
     (chk (= (amm-decode png (png-n) bad img) (e-arg)) "decode max_frames=0")
     (chk (= (amm-decode png (png-n) small img) (e-limit)) "decode max_input_bytes=8")
+    (chk (and (has-sub (last-err) "max_input_bytes") (has-sub (last-err) (cat "need " (str (png-n)) " bytes, have 8)")))
+         "decode input limit reports required bytes and the configured cap")
     (chk (= (amm-decode png (m64p1) big-in img) (e-limit)) "decode 64 MiB + 1")
+    (chk (has-sub (last-err) "need 67108865 bytes, have 67108864)") "decode input limit reports the hard ceiling")
     (chk (= (amm-decode png (m256p1) big-in img) (e-arg)) "decode 256 MiB + 1")
     (free-all (list def img short bad small big-in))))
 
@@ -689,11 +694,23 @@
     (enc-expect (enc rgb 96 w h (pix-rgb) (fmt-jpeg) 0 lbig) (e-ok) any "jpeg q=0 128 MiB cap")
     (enc-expect (enc rgb 96 w h (pix-rgb) (fmt-vp8) 75 lbig) (e-ok) any "vp8 128 MiB cap")
     (enc-expect (enc-slots rgb 96 w h (pix-rgb) (fmt-jpeg) 95 lsmall t) (e-limit) 0 "jpeg 64 B cap")
+    (chk (and (has-sub (last-err) "max_output_bytes") (has-sub (last-err) "have 64"))
+         "jpeg output limit reports the configured cap")
     (enc-expect (enc-slots rgb 96 w h (pix-rgb) (fmt-vp8) 75 lsmall t) (e-limit) 0 "vp8 64 B cap")
     (enc-expect (enc px1 4 1 1 (pix-rgba) (fmt-ll) 75 l80) (e-ok) 80 "webp-ll 80 B cap")
     (enc-expect (enc-slots px1 4 1 1 (pix-rgba) (fmt-ll) 75 l20 t) (e-limit) 0 "webp-ll 20 B cap")
     (enc-expect (enc px1 4 1 1 (pix-rgba) (fmt-ll) 75 lbig) (e-ok) any "webp-ll 128 MiB cap")
     (free-all (list lbig lsmall l80 l20 px1))))
+
+;; A noisy raster exceeds the encoder's internal floor and stops before it can report a final size.
+(def- test-webp-lossless-early-stop () -> i64 (!io !ffi)
+  (let* ((n 12288) (rgb (zalloc n)) (lim (lim-with 40 64))
+         (noise (simd/make-rand-u8 n 1717)))
+    (ffi-write-bytes rgb n (bytes-from-tvec noise 0 n))
+    (enc-expect (enc-slots rgb n 64 64 (pix-rgb) (fmt-ll) 75 lim t) (e-limit) 0 "webp-ll 64 B early stop")
+    (chk (equal (last-err) "amm: encoder stopped at the output limit (max_output_bytes=64 bytes)")
+         "webp-ll early stop reports the configured cap")
+    (free-all (list rgb lim))))
 
 ;; Encodes rgb (w x h) as JPEG at quality q and returns the orientation-6 injected (ptr len).
 (def- jpeg-ori6 ((rgb int) (n i64) (w i64) (h i64) (q i64)) -> (list int) (!io !ffi)
@@ -726,6 +743,9 @@
     (fill nv 128 384)
     (fill extra 128 385)
     (chk (= (amm-nv21 nv 384 16 16 16 16 8 8 1 42 out 256) (e-ok)) "nv21 exact len")
+    (chk (= (amm-nv21 nv 384 16 16 16 16 8 8 1 42 out 255) (e-limit)) "nv21 short out_cap")
+    (chk (and (has-sub (last-err) "out_cap") (has-sub (last-err) "need 256 bytes, have 255)"))
+         "nv21 output limit reports required bytes and the supplied capacity")
     (chk (= (amm-nv21 extra 385 16 16 16 16 8 8 1 42 out 256) (e-arg)) "nv21 len + 1")
     (chk (= (amm-nv21 nv 384 16 16 16 16 8 8 1 42 out 314572800) (e-ok)) "nv21 out_cap 300 MiB")
     (chk (= (amm-nv21 nv 384 16 16 16 16 4 4 0 1 nv 64) (e-arg)) "nv21 in/out overlap")
@@ -926,6 +946,7 @@
   (let* ((w 8) (h 4) (rgb (zalloc 96)) (rgba (zalloc 128)) (_ (raster-step rgb rgba w 0 32)))
     (test-full-roundtrips rgb rgba w h)
     (test-full-output-caps rgb w h)
+    (test-webp-lossless-early-stop)
     (test-full-orient rgb w h)
     (test-full-nv21)
     (test-full-probe-region-thumb rgb rgba w h)

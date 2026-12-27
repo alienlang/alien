@@ -9,6 +9,7 @@
 (import image :as img)
 (import image_codec :as ic)
 (import jpeg_enc :as jenc)
+(import media_simd_helpers :as simd)
 (import png_enc :as penc)
 (import result :as res)
 (import sh :as sh)
@@ -281,7 +282,7 @@
 (def- xmp-xml-fixture () -> str
   "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">AlienMediaW14</x:xmpmeta>")
 
-;; Build all canonical 8x4 test fixtures in Pure Alien and write them to fx-dir.
+;; Build the test fixtures in Pure Alien and write them to fx-dir.
 (def- write-pure-fixtures ((fx-dir str)) -> bool (!fs !fs-ro)
   (let* ((rgb (fill-grad-rgb (u8-vec-make 96 0) 0))
          (rgba (fill-grad-rgba (u8-vec-make 128 0) 0))
@@ -302,6 +303,7 @@
          (j258 (strbuf-to-str sb258)))
     (write-file (sh/path-join fx-dir "rgb8x4.bin") (u8v-to-str rgb 0 (strbuf-new 96)))
     (write-file (sh/path-join fx-dir "rgba8x4.bin") (u8v-to-str rgba 0 (strbuf-new 128)))
+    (write-file (sh/path-join fx-dir "rgb-noise64x64.bin") (bytes-from-tvec (simd/make-rand-u8 12288 1717) 0 12288))
     (write-file (sh/path-join fx-dir "roi5x3.bin") (extract-roi-5x3 rgba 0 0 (strbuf-new 60)))
     (write-file (sh/path-join fx-dir "png.bin") png-fx)
     (write-file (sh/path-join fx-dir "webp_ll.bin") wll-fx)
@@ -381,6 +383,7 @@
        "  const e = sFull.inst.exports, IM = 9223372036854775807n, N = (v) => Number(v);\n"
        "  const inP = N(e.alien_wasm_alloc(65536))>>>0, outP = N(e.alien_wasm_alloc(65536))>>>0;\n"
        "  const limP = N(e.alien_wasm_alloc(56))>>>0, mP = N(e.alien_wasm_alloc(32))>>>0, eP = N(e.alien_wasm_alloc(512))>>>0;\n"
+       "  const lastError = () => { const n = N(e.amm_wasm_last_error_copy(eP, 512n)); return new TextDecoder().decode(new Uint8Array(e.memory.buffer, eP, n)); };\n"
        "  const st = (p, b) => new Uint8Array(e.memory.buffer, p, b.length).set(b);\n"
        "  const fl = (p, n, v) => new Uint8Array(e.memory.buffer, p, n).fill(v);\n"
        "  const u32s = (p, k) => { const d = new DataView(e.memory.buffer, p, k*4); return Array.from({length: k}, (_, i) => d.getUint32(i*4, true)); };\n"
@@ -398,11 +401,11 @@
        "    return { rc: N(e.amm_wasm_decode(inP, BigInt(pngFx.length), limP, outP, 65536n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0) };\n"
        "  });\n"
        "  st(limP, encodeWireLimits({ maxInputBytes: 8 })); fl(mP, 24, 0xff);\n"
-       "  const maxIn = { rc: N(e.amm_wasm_decode(inP, BigInt(pngFx.length), limP, outP, 65536n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0) };\n"
+       "  const maxIn = { rc: N(e.amm_wasm_decode(inP, BigInt(pngFx.length), limP, outP, 65536n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0), msg: lastError(), size: pngFx.length };\n"
        "  st(limP, encodeWireLimits({ autoOrient: true })); st(inP, jpegOri6);\n"
        "  const decRc = N(e.amm_wasm_decode(inP, BigInt(jpegOri6.length), limP, outP, 65536n, mP)), decMeta = u32s(mP, 6);\n"
        "  fl(mP, 24, 0xee);\n"
-       "  const outCap = { rc: N(e.amm_wasm_decode(inP, BigInt(jpegOri6.length), limP, outP, 16n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0) };\n"
+       "  const outCap = { rc: N(e.amm_wasm_decode(inP, BigInt(jpegOri6.length), limP, outP, 16n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0), msg: lastError() };\n"
        "  fl(mP, 24, 0xff); st(inP, new Uint8Array([1,2,3,4,5,6,7,8]));\n"
        "  const unsup = { rc: N(e.amm_wasm_decode(inP, 8n, limP, outP, 65536n, mP)), zeroed: allB(e.memory.buffer, mP, 24, 0) };\n"
        "  const elen = N(e.amm_wasm_last_error_len()), ecp = N(e.amm_wasm_last_error_copy(eP, 512n)), enull = N(e.amm_wasm_last_error_copy(0, 16n));\n"
@@ -419,6 +422,9 @@
        "  const encOv = { rc: N(e.amm_wasm_encode(inP, BigInt(rgbPx.length), 8n,4n,2n,1n,75n,limP,outP,65536n,outP)), kept: allB(e.memory.buffer, outP, 24, 0x5a) };\n"
        "  st(inP, rgbPx);\n"
        "  const encRc = N(e.amm_wasm_encode(inP, BigInt(rgbPx.length), 8n,4n,2n,3n,75n,limP,outP,65536n,mP)), encMeta = u32s(mP, 6);\n"
+       "  const encShort = [1, 65536].map((cap) => { st(limP, encodeWireLimits({maxOutputBytes: cap === 1 ? 65536 : 1}));\n"
+       "    const rc = N(e.amm_wasm_encode(inP, BigInt(rgbPx.length), 8n,4n,2n,3n,75n,limP,outP,BigInt(cap),mP));\n"
+       "    return { rc, msg: lastError() }; }); st(limP, encodeWireLimits({}));\n"
        "  st(inP, jpegOri6);\n"
        "  const exifRc = N(e.amm_wasm_exif_orient(inP, BigInt(jpegOri6.length))), exifNull = N(e.amm_wasm_exif_orient(0, 16n));\n"
        "  fl(inP, 7, 128);\n"
@@ -453,7 +459,7 @@
        "    return { iRc, dOob, dKept, exOv, exOk, dOv, dOk };\n"
        "  });\n"
        "  return { cMax, cOv, u60Rc, limBad, maxIn, decRc, decMeta, outCap, unsup, elen, ecp, enull, corruptRc,\n"
-       "    encBad, encMax, encOv, encRc, encMeta, exifRc, exifNull, nv21Ok, nv21Bad, oobRcs, oobMetaKept, over64 };\n"
+       "    encBad, encMax, encOv, encRc, encMeta, encShort, exifRc, exifNull, nv21Ok, nv21Bad, oobRcs, oobMetaKept, over64 };\n"
        "})();\n"))
 
 ;; Thin JS bridge observer: decode/full calls, re-entrancy, security byteLength-spoof check, traps.
@@ -466,6 +472,7 @@
        "    () => decSdk.probe(pngFx), () => decSdk.decodeRegion(pngFx, 0,0,2,2),\n"
        "    () => decSdk.extractMeta(jpegOri6), () => decSdk.decodeThumbnail(jpegOri6, 8,8),\n"
        "  ].map(capErr);\n"
+       "  const inLimit = [decSdk, fullSdk].map((sdk) => capErr(() => sdk.decode(new Uint8Array(32), { maxInputBytes: 8 })));\n"
        "  const exif6 = decSdk.exifOrientation(jpegOri6);\n"
        "  const dAuto = decSdk.decode(jpegOri6, { autoOrient: true }), dRaw = decSdk.decode(jpegOri6, { autoOrient: false });\n"
        "  const pngEq = u8Eq(decSdk.decode(pngFx).pixels, rgbaPx), wllEq = u8Eq(decSdk.decode(webpLlFx).pixels, rgbaPx);\n"
@@ -554,11 +561,14 @@
        "  const growObs = { grew: mAfter > mBefore, w: s2.width, h: s2.height, eq2: u8Eq(s2.pixels, bigRgb), eq1: u8Eq(s1.pixels, s1c) };\n"
        "  gSdk.dispose();\n"
        "  const bigJpg = fullSdk.encode(bigRgb, 1024, 1024, M.AMM_PIX_RGB8, M.AMM_FMT_JPEG, 75);\n"
+       "  const encStop = capErr(() => fullSdk.encode(bigRgb.subarray(0, 64*64*3), 64, 64, M.AMM_PIX_RGB8, M.AMM_FMT_JPEG, 95, { maxOutputBytes: 64 }));\n"
        "  let jpgSoak = true;\n"
        "  for (let i = 0; i < 20; i++) { const d = fullSdk.decode(bigJpg); if (d.width !== 1024 || d.height !== 1024 || d.pixels.length !== 1024*1024*3) jpgSoak = false; }\n"
        "  const px1 = new Uint8Array([10,20,30,255]);\n"
        "  const wll80Len = fullSdk.encode(px1, 1, 1, M.AMM_PIX_RGBA8, M.AMM_FMT_WEBP_LL, 75, { maxOutputBytes: 80 }).length;\n"
        "  const wll20Err = capErr(() => fullSdk.encode(px1, 1, 1, M.AMM_PIX_RGBA8, M.AMM_FMT_WEBP_LL, 75, { maxOutputBytes: 20 }));\n"
+       "  const noise = rd(cfg.fxDir, 'rgb-noise64x64.bin');\n"
+       "  const wllStop = capErr(() => fullSdk.encode(noise, 64, 64, M.AMM_PIX_RGB8, M.AMM_FMT_WEBP_LL, 75, { maxOutputBytes: 64 }));\n"
        "  const badB = new Uint8Array([1,2,3,4,5,6,7,8]);\n"
        "  const traps = [\n"
        "    [0, (x)=>({...x, amm_wasm_exif_orient:()=>0n}), (s)=>s.exifOrientation(jpegOri6)],\n"
@@ -593,7 +603,7 @@
        "    reInnerW, reOut: { w: reOut.width, h: reOut.height, eq: u8Eq(reOut.pixels, rgbaPx) },\n"
        "    memGrew: mem1 > mem0, memGrowEq, loop20Ok, postDisp, reDisp, pReg, pTh, pCam,\n"
        "    sec: { spoofErrs, spoofCanary, forgedErr, detErr, mutErr, taErrs, realmOk, badProfErrs, autoProfs }, camLen, valBad,\n"
-       "    growObs, jpgSoak, wll80Len, wll20Err, traps, freeTraps, nonPErr, nonPTrapped };\n"
+       "    growObs, jpgSoak, wll80Len, wll20Err, wllStop, traps, freeTraps, nonPErr, nonPTrapped, inLimit, encStop };\n"
        "})();\n"))
 
 ;; Thin JS observer of many pictures on one SDK object whose module has a 448-page memory. Each job runs on the shared
@@ -849,10 +859,13 @@
     (verify-rc-zeroed (j/jget-vec r "limBad" (vec)) (list -1 -1 -1 -1 -1) 0 "raw.limBad")
     (chk-int maxin "rc" -3 "raw.maxIn.rc")
     (chk-bool maxin "zeroed" t "raw.maxIn.zeroed")
+    (chk-str maxin "msg" (cat "amm: maxInputBytes too small (need " (str (j/jget-int maxin "size" 0)) " bytes, have 8)")
+             "raw.maxIn.msg")
     (chk-int r "decRc" 1 "raw.decRc")
     (chk-ints (j/jget-vec r "decMeta" (vec)) (list 4 8 3 2 262 96) 0 "raw.decMeta")
     (chk-int outcap "rc" -3 "raw.outCap.rc")
     (chk-bool outcap "zeroed" t "raw.outCap.zeroed")
+    (chk-str outcap "msg" "amm: outCap too small (need 96 bytes, have 16)" "raw.outCap.msg")
     (chk-int unsup "rc" -2 "raw.unsup.rc")
     (chk-bool unsup "zeroed" t "raw.unsup.zeroed")
     (chk-gt r "elen" 0 "raw.elen")
@@ -868,6 +881,14 @@
     (chk-ints (vec (at encmeta 0) (at encmeta 1) (at encmeta 2) (at encmeta 3) (at encmeta 4))
               (list 8 4 3 2 3) 0 "raw.encMeta")
     (chk (and (is-jint (at encmeta 5)) (fx> (int (at encmeta 5)) 20)) "raw.encMeta[5] > 20")
+    (let* ((errs (j/jget-vec r "encShort" (vec)))
+           (exchange (at errs 0))
+           (codec (at errs 1))
+           (need (str (at encmeta 5))))
+      (chk-int exchange "rc" -3 "raw.encode.outCap.rc")
+      (chk-str exchange "msg" (cat "amm: outCap too small (need " need " bytes, have 1)") "raw.encode.outCap.msg")
+      (chk-int codec "rc" -3 "raw.encode.maxOutputBytes.rc")
+      (chk-str codec "msg" (cat "amm: maxOutputBytes too small (need " need " bytes, have 1)") "raw.encode.maxOutputBytes.msg"))
     (chk-int r "exifRc" 6 "raw.exifRc")
     (chk-int r "exifNull" -1 "raw.exifNull")
     (chk-int r "nv21Ok" 1 "raw.nv21Ok")
@@ -927,8 +948,8 @@
     (chk-bool b "loop20Ok" t "bridge.loop20Ok")
     (chk-err (j/jget-map b "postDisp" (map)) 9 "" "bridge.postDisp")
     (chk-err (j/jget-map b "reDisp" (map)) 9 "" "bridge.reDisp")
-    (chk-err (j/jget-map b "pReg" (map)) 3 "input exceeds exchange buffer" "bridge.pReg")
-    (chk-err (j/jget-map b "pTh" (map)) 3 "input exceeds exchange buffer" "bridge.pTh")
+    (chk-err (j/jget-map b "pReg" (map)) 3 "inCap needs 32 bytes (have 16)" "bridge.pReg")
+    (chk-err (j/jget-map b "pTh" (map)) 3 "inCap needs 32 bytes (have 16)" "bridge.pTh")
     (chk-err (j/jget-map b "pCam" (map)) 1 "" "bridge.pCam")
     (chk-int b "camLen" 256 "bridge.camLen")
     (chk (fx= (len (j/jget-vec b "valBad" (vec))) 9) "bridge.valBad len")
@@ -939,6 +960,13 @@
     (chk-bool gro "eq2" t "bridge.grow.eq2")
     (chk-bool gro "eq1" t "bridge.grow.eq1")
     (chk-bool b "jpgSoak" t "bridge.jpgSoak")
+    (let ((inputs (j/jget-vec b "inLimit" (vec))))
+      (chk-err (at inputs 0) 3 "maxInputBytes too small (need 32 bytes, have 8)" "bridge.decodeOnly.inputCap")
+      (chk-err (at inputs 1) 3 "maxInputBytes too small (need 32 bytes, have 8)" "bridge.full.inputCap"))
+    (chk-err (j/jget-map b "encStop" (map)) 3 "encoder stopped at the output limit (maxOutputBytes=64 bytes)" "bridge.jpeg.earlyStop")
+    (let ((wll-stop (j/jget-map b "wllStop" (map))))
+      (chk-err wll-stop 3 "" "bridge.webpLossless.earlyStop")
+      (chk-str wll-stop "msg" "amm: encoder stopped at the output limit (maxOutputBytes=64 bytes)" "bridge.webpLossless.earlyStop"))
     (chk-range b "wll80Len" 1 80 "bridge.wll80Len")
     (chk-err (j/jget-map b "wll20Err" (map)) 3 "" "bridge.wll20Err")))
 
