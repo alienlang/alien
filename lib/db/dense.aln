@@ -70,18 +70,21 @@
              ((s2 !i64-vec) (i64-vec-set s1 1 lo)))
         (i64-vec-set s2 2 nrows))))
 
-  ;; Copy rows i.. column c.. into the table; any gap, short row or non-integer value invalidates the copy.
-  (def- load-loop ((st !i64-vec) (rows (list dt/DbRow)) (i i64) (c i64) (lo i64) (nc i64)) -> !i64-vec
-    (cond
-      ((null rows) st)
-      ((fx= c nc) (load-loop st (cdr rows) (fx+ i 1) 0 lo nc))
-      (t
-       (let* ((row (car rows)) (vals (dt/dbrow-vals row)))
-         (if (or (not (fx= (dt/dbrow-pk row) (fx+ lo i))) (not (fx= (len vals) nc)))
-           (i64-vec-make 4 0)
-           (match (at vals c)
-             ((dt/DbInt n) (load-loop (i64-vec-set st (fx+ 4 (fx+ (fx* i nc) c)) n) rows i (fx+ c 1) lo nc))
-             (_ (i64-vec-make 4 0))))))))
+  ;; Copy the columns of one validated row; a non-integer value returns the invalid table.
+  (def- load-cols ((st !i64-vec) (vals (vec dt/DbVal)) (off i64) (c i64) (nc i64)) -> !i64-vec
+    (if (fx= c nc) st
+      (match (at vals c)
+        ((dt/DbInt n) (load-cols (i64-vec-set st (fx+ off c) n) vals off (fx+ c 1) nc))
+        (_ (i64-vec-make 4 0)))))
+
+  ;; Check the key and width once per row before reading its columns.
+  (def- load-loop ((st !i64-vec) (rows (list dt/DbRow)) (i i64) (lo i64) (nc i64)) -> !i64-vec
+    (if (null rows) st
+      (let* ((row (car rows)) (vals (dt/dbrow-vals row)))
+        (if (or (not (fx= (dt/dbrow-pk row) (fx+ lo i))) (not (fx= (len vals) nc)))
+          (i64-vec-make 4 0)
+          (let (((next !i64-vec) (load-cols st vals (fx+ 4 (fx* i nc)) 0 nc)))
+            (if (fx= (i64-vec-len next) 4) next (load-loop next (cdr rows) (fx+ i 1) lo nc)))))))
 
   ;; Copy a committed db.store table whose keys are contiguous and whose columns all hold DbInt values.
   ;; A missing, empty, sparse, over-cap or non-integer table yields an invalid table (dense-ncols = 0).
@@ -91,7 +94,7 @@
         (i64-vec-make 4 0)
         (let* ((lo (dt/dbrow-pk (car rows))) (nc (len (dt/dbrow-vals (car rows))))
                ((st !i64-vec) (dense-new lo (len rows) nc)))
-          (if (fx= (i64-vec-ref st 0) 0) st (load-loop st rows 0 0 lo nc))))))
+          (if (fx= (i64-vec-ref st 0) 0) st (load-loop st rows 0 lo nc))))))
 
   ;; Overwrite one column of one existing row in place; a missing key or column is a fatal error.
   (def dense-set ((st !i64-vec) (pk i64) (col i64) (v i64)) -> !i64-vec
