@@ -1,0 +1,163 @@
+;;; tests/multi_target/fixtures/win64_console_launcher.aln -- start one Windows child exactly as told
+;;; Run by platforms/win64_console_argv_test.aln. Passing arguments through Wine would test Wine's quoting
+;;; as much as Alien's, and its exit status cannot carry a Windows code past 255, so this stock Windows
+;;; program starts the child itself.
+;;;
+;;; The specification file holds one list: the application, the raw command line, an environment of
+;;; (name . value) pairs or nil to inherit, a mode, the input, output and error paths, a working directory or
+;;; "" to inherit, and a deadline in milliseconds. The command line goes to CreateProcessW untouched, which is
+;;; what makes argv[0], leading spaces, unclosed quotes and trailing backslashes observable at all. The modes
+;;; are file, merged (one handle for both output streams), pipe, pipemerged, pipeclose (the reader leaves after
+;;; 100 bytes), noout and noin (no handle at all for that stream).
+;;;
+;;; One deadline covers draining the pipe and waiting for the child. Only a child that ended in time prints
+;;; rc=<the full 32-bit exit code> wait=0 and lets the launcher exit 0. Anything else is a message on the error
+;;; stream and a nonzero exit, and the child never outlives the launcher.
+
+(extern-c c-mb "MultiByteToWideChar" ((cp u32) (flags u32) (s c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
+(extern-c c-err "GetLastError" () -> u32)
+(extern-c c-open "CreateFileW" ((name c-ptr) (access u32) (share u32) (sa c-ptr) (disp u32) (flags u32) (template c-ptr)) -> i64)
+(extern-c c-close "CloseHandle" ((h i64)) -> i32)
+(extern-c c-pipe "CreatePipe" ((rd c-ptr) (wr c-ptr) (sa c-ptr) (size u32)) -> i32)
+(extern-c c-inherit "SetHandleInformation" ((h i64) (mask u32) (flags u32)) -> i32)
+(extern-c c-read "ReadFile" ((h i64) (buf c-ptr) (size u32) (got c-ptr) (ov c-ptr)) -> i32)
+(extern-c c-peek "PeekNamedPipe" ((h i64) (buf c-ptr) (size u32) (got c-ptr) (avail c-ptr) (left c-ptr)) -> i32)
+(extern-c c-sleep "Sleep" ((ms u32)) -> void)
+(extern-c c-create "CreateProcessW" ((app c-ptr) (cmd c-ptr) (ps c-ptr) (ts c-ptr) (inherit i32) (flags u32) (env c-ptr) (cwd c-ptr) (si c-ptr) (pi c-ptr)) -> i32)
+(extern-c c-wait "WaitForSingleObject" ((h i64) (ms u32)) -> u32)
+(extern-c c-code "GetExitCodeProcess" ((p i64) (code c-ptr)) -> i32)
+(extern-c c-kill "TerminateProcess" ((p i64) (code u32)) -> i32)
+
+;; Bytes in the command line and environment buffers.
+(def- wide-bytes () -> i64 262144)
+
+;; Strict UTF-8 to UTF-16 with its NUL, as units written, or 0 when it does not fit in cap units or is not text.
+;; A NUL inside would silently shorten it, and a cap of zero would only measure.
+(def- wide ((s str) (dst int) (cap i64)) -> i64 !ffi
+  (if (and (fx> cap 0) (fx< (bytes-find-byte s 0 0) 0)) (c-mb 65001 8 s -1 dst cap) 0))
+
+;; Inheritable handle on a file, shared so that the harness can read it back, or -1.
+(def- open-inh ((path str) (access i64) (disp i64)) -> i64 !ffi
+  (let* ((w (ffi-alloc-buf 65536)) (sa (ffi-alloc-buf 24)))
+    (ffi-write-i32 sa 0 24)
+    (ffi-write-i32 sa 16 1)
+    (let ((h (if (fx= (wide path w 32768) 0) -1 (c-open w access 7 sa disp 128 0))))
+      (ffi-free-buf w 65536)
+      (ffi-free-buf sa 24)
+      h)))
+
+;; Read up to left bytes from pipe h until it ends or the clock passes end. Returns (finished . bytes). An
+;; empty pipe is polled, because a blocking read could outlast the deadline.
+(def- drain ((h i64) (buf int) (end int) (left i64) (acc (list str))) -> (pair bool str) (!io !ffi)
+  (let ((state (cond
+                 ((fx<= left 0) 1)
+                 ((> (sys-time-ns) end) 0)
+                 ((fx<= (c-peek h 0 0 0 (ffi-ptr-add buf 16384) 0) 0) (if (fx= (c-err) 109) 1 0))
+                 ((fx= (ffi-read-i32 buf 16384) 0) 2)
+                 ((fx> (c-read h buf (if (fx< left 16384) left 16384) (ffi-ptr-add buf 16384) 0) 0) 3)
+                 (t 0))))
+    (cond
+      ((fx= state 2) (progn (c-sleep 1) (drain h buf end left acc)))
+      ((fx= state 3)
+       (let ((n (ffi-read-i32 buf 16384))) (drain h buf end (fx- left n) (cons (ffi-read-str buf n) acc))))
+      (t (cons (fx= state 1) (bytes-concat (reverse acc)))))))
+
+;; True for a name Windows reads back whole: not empty, and no = after the first byte, where =C: has its own.
+(def- env-name-p ((name str)) -> bool
+  (and (fx> (len name) 0) (fx< (bytes-find-byte name 1 61) 0)))
+
+;; Write an environment block, name=value and a NUL each, or return -1 when an entry has no such name, is not text
+;; or leaves no room for the NUL that ends the block. An empty value stays in the block, the one way to give one.
+(def- env-fill ((pairs (list any)) (dst int) (off i64)) -> i64 !ffi
+  (if (null pairs)
+    (progn (ffi-write-u8 dst off 0) (ffi-write-u8 dst (fx+ off 1) 0) off)
+    (let* ((name (car (car pairs)))
+           (kv (cat name "=" (cdr (car pairs))))
+           (n (if (env-name-p name) (wide kv (ffi-ptr-add dst off) (fx/ (fx- (fx- (wide-bytes) off) 2) 2)) 0)))
+      (if (fx<= n 0) -1 (env-fill (cdr pairs) dst (fx+ off (fx* n 2)))))))
+
+;; Anonymous pipe whose write end only is inheritable. The small size makes a blocking writer show up.
+(def- mk-pipe () -> (pair i64 i64) !ffi
+  (let* ((buf (ffi-alloc-buf 40)) (sa (ffi-ptr-add buf 16)))
+    (ffi-write-i32 sa 0 24)
+    (ffi-write-i32 sa 16 1)
+    (let* ((ok (c-pipe buf (ffi-ptr-add buf 8) sa 4096))
+           (rd (ffi-read-i64 buf 0))
+           (wr (ffi-read-i64 buf 8)))
+      (if (fx> ok 0) (c-inherit rd 1 0) nil)
+      (ffi-free-buf buf 40)
+      (if (fx> ok 0) (cons rd wr) (cons -1 -1)))))
+
+;; Close a handle that was really opened.
+(def- shut ((h i64)) -> any !ffi (if (or (fx= h 0) (fx= h -1)) nil (c-close h)))
+
+;; Start the child and write its PROCESS_INFORMATION at pi. Returns "", or what could not be passed on exactly.
+;; Offsets are those of STARTUPINFOW (104 bytes).
+(def- start ((spec (list any)) (in i64) (out i64) (err i64) (pi int)) -> str !ffi
+  (let* ((pairs (nth 2 spec)) (cwd (nth 7 spec))
+         (si (ffi-alloc-buf 104)) (aw (ffi-alloc-buf 65536)) (dw (ffi-alloc-buf 65536))
+         (cw (ffi-alloc-buf (wide-bytes))) (ew (ffi-alloc-buf (wide-bytes))))
+    (ffi-write-i32 si 0 104)
+    (ffi-write-i32 si 60 256)
+    (ffi-write-i64 si 80 in)
+    (ffi-write-i64 si 88 out)
+    (ffi-write-i64 si 96 err)
+    (let ((why (cond
+                 ((or (fx= in -1) (fx= out -1) (fx= err -1)) "cannot open a standard handle")
+                 ((fx= (wide (nth 0 spec) aw 32768) 0) "cannot pass the application path")
+                 ((fx= (wide (nth 1 spec) cw (fx/ (wide-bytes) 2)) 0) "cannot pass the command line")
+                 ((and (not (equal cwd "")) (fx= (wide cwd dw 32768) 0)) "cannot pass the working directory")
+                 ((and (not (null pairs)) (fx< (env-fill pairs ew 0) 0)) "cannot pass the environment block")
+                 ((fx> (c-create aw cw 0 0 1 (if (null pairs) 0 1024) (if (null pairs) 0 ew) (if (equal cwd "") 0 dw) si pi) 0) "")
+                 (t (cat "CreateProcessW failed " (str (c-err)))))))
+      (ffi-free-buf si 104)
+      (ffi-free-buf aw 65536)
+      (ffi-free-buf dw 65536)
+      (ffi-free-buf cw (wide-bytes))
+      (ffi-free-buf ew (wide-bytes))
+      why)))
+
+;; Drain rd (-1 for none), then wait for proc, both before end. Returns "rc=N wait=0", or "" after saying why not.
+;; Past end it is a timeout (258) without a look at proc, because a child found ended by then may have ended late.
+(def- finish ((proc i64) (rd i64) (mode str) (outp str) (end int) (buf int)) -> str (!io !fs !ffi)
+  (let* ((cut (equal mode "pipeclose"))
+         (got (if (fx= rd -1) (cons t "") (drain rd buf end (if cut 100 1073741824) nil))))
+    (if (or cut (fx= rd -1)) nil (write-file outp (cdr got)))
+    (shut rd)
+    (let* ((left (- end (sys-time-ns)))
+           (w (if (> left 0) (c-wait proc (if (car got) (/ left 1000000) 0)) 258))
+           (ok (and (car got) (fx= w 0) (fx> (c-code proc buf) 0))))
+      (if ok
+        (cat "rc=" (str (fxand (ffi-read-i32 buf 0) 4294967295)) " wait=0")
+        (progn
+          (print-err (cat "launcher: no exit code, wait=" (str w) (if (car got) "" ", output never ended")))
+          "")))))
+
+;; Start the child the specification describes, report how it ended, and leave neither handles nor a child behind.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !ffi)
+  (let* ((spec (car (parse-lisp (read-file (car (cdr (sys-argv)))))))
+         (mode (nth 3 spec))
+         (inp (nth 4 spec))
+         (end (+ (sys-time-ns) (* (nth 8 spec) 1000000)))
+         (in (if (equal mode "noin") 0 (open-inh (if (equal inp "") "NUL" inp) 2147483648 3)))
+         (pipe-p (or (equal mode "pipe") (equal mode "pipemerged") (equal mode "pipeclose")))
+         (pp (if pipe-p (mk-pipe) (cons -1 -1)))
+         (out (cond ((equal mode "noout") 0) (pipe-p (cdr pp)) (t (open-inh (nth 5 spec) 1073741824 2))))
+         (err (if (or (equal mode "merged") (equal mode "pipemerged")) out (open-inh (nth 6 spec) 1073741824 2)))
+         (pi (ffi-alloc-buf 24))
+         (buf (ffi-alloc-buf 16400))
+         (why (start spec in out err pi))
+         (proc (ffi-read-i64 pi 0)))
+    (shut (ffi-read-i64 pi 8))
+    (shut in)
+    (if (fx= err out) nil (shut err))
+    (shut out)
+    (unwind-protect
+      (if (equal why "")
+        (let ((report (finish proc (car pp) mode (nth 5 spec) end buf)))
+          (if (equal report "") 3 (progn (print report) 0)))
+        (progn (shut (car pp)) (print-err (cat "launcher: " why)) 2))
+      (progn
+        (if (equal why "") (progn (c-kill proc 99) (c-wait proc 5000) (c-close proc)) nil)
+        (ffi-free-buf pi 24)
+        (ffi-free-buf buf 16400)))))

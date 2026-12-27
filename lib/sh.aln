@@ -179,12 +179,25 @@
       (t (valid-env-name-loop s (fx+ i 1) n))))
 
   ;; Check that name matches ^[A-Za-z_][A-Za-z0-9_]*$ so shell env lookups can never inject syntax.
+  ;; Assignments this module builds for a child keep this strict form.
   (def- (valid-env-name-p a) ((name a)) -> bool
     (if (stringp name)
       (let ((s (as-str name)))
         (and (fx> (len s) 0)
              (env-start-byte-p (at s 0))
              (valid-env-name-loop s 1 (len s))))
+      nil))
+
+  ;; Check a name this module only reads: no shell sees it, so UTF-8, ProgramFiles(x86) and =C: are fine. A NUL or
+  ;; a later = cannot occur in a name, and printenv would take a leading - as an option.
+  (def- (valid-env-read-name-p a) ((name a)) -> bool
+    (if (stringp name)
+      (let ((s (as-str name)))
+        (and (fx> (len s) 0)
+             (not (fx= (at s 0) 45))
+             (fx< (bytes-find-byte s 0 0) 0)
+             (fx< (bytes-find-byte s 1 61) 0)
+             (or (fx> (len s) 1) (not (fx= (at s 0) 61)))))
       nil))
 
   ;; Check that a bare command name has no path separator, NUL, newline, empty value, or dot-traversal segment.
@@ -352,13 +365,14 @@
   ;; Environment variables
 
   ;; Parses NUL-separated KEY=VALUE environment records into a HAMT map (the first occurrence of a key wins, as with libc getenv); records without '=' are ignored.
+  ;; The separator is the first '=' past the first byte, since a per-drive =C: starts with one, and never past the record.
   (def- parse-environ-loop ((buf str) (pos i64) (n i64) (acc EnvMap)) -> EnvMap
     (if (fx>= pos n)
       acc
       (let* ((nul (bytes-find-byte buf pos 0))
              (end (if (fx< nul 0) n nul))
-             (eq-i (bytes-find-byte buf pos 61))
-             (acc2 (if (and (fx> eq-i pos) (fx< eq-i end))
+             (eq-i (if (fx< (fx+ pos 1) end) (bytes-find-byte-in buf (fx+ pos 1) end 61) -1))
+             (acc2 (if (fx> eq-i pos)
                      (let ((k (sub buf pos eq-i)))
                        (if (has acc k) acc (put acc k (sub buf (fx+ eq-i 1) end))))
                      acc)))
@@ -387,9 +401,10 @@
     (let ((ex (sys-exec (list "/usr/bin/printenv" name) "")))
       (if (fx= (car ex) 0) (chomp-nl (cadr ex)) nil)))
 
-  ;; Read an exported environment variable by name, returning its exact string value or nil if unset (names must match ^[A-Za-z_][A-Za-z0-9_]*$).
+  ;; Read an exported environment variable by name, returning its exact string value or nil if unset.
+  ;; Lookup is exact, because folding case the way Windows does would merge distinct POSIX variables.
   (def getenv ((name (? str))) -> (? str) !exec
-    (if (and (stringp name) (valid-env-name-p name))
+    (if (and (stringp name) (valid-env-read-name-p name))
       (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
         (if (fx= (car ex) 0)
           (let ((buf (cadr ex)) (prefix (cat name "=")))
@@ -406,7 +421,7 @@
   (def- select-env-names ((names StrList) (env EnvMap) (acc EnvMap)) -> EnvMap
     (cond
       ((not (pairp names)) acc)
-      ((and (valid-env-name-p (car names)) (has env (car names)))
+      ((and (valid-env-read-name-p (car names)) (has env (car names)))
        (select-env-names (cdr names) env (put acc (car names) (get-or env (car names) ""))))
       (t (select-env-names (cdr names) env acc))))
 
@@ -414,7 +429,7 @@
   (def- getenv-many-bsd ((names StrList) (acc EnvMap)) -> EnvMap !exec
     (if (not (pairp names)) acc
       (let* ((name (car names))
-             (v (if (valid-env-name-p name) (getenv-bsd name) nil)))
+             (v (if (valid-env-read-name-p name) (getenv-bsd name) nil)))
         (getenv-many-bsd (cdr names) (if (null v) acc (put acc name v))))))
 
   ;; Read the environment in one operation where supported, preserving exact values on BSD too.
@@ -465,23 +480,36 @@
         ((fx= (at sa (fx- (len sa) 1)) 47) (cat sa sb))
         (t (cat sa "/" sb)))))
 
+  ;; Windows accepts either separator in a path a program hands it, and returns backslashes itself.
+  (def- win-sep-p ((b i64)) -> bool (or (fx= b 47) (fx= b 92)))
+
+  ;; True when s opens with a drive such as C:, which on a POSIX host is only part of a relative name.
+  (def- win-drive-p ((s str)) -> bool
+    (and (fx> (len s) 1)
+         (fx= (at s 1) 58)
+         (let ((b (fxand (at s 0) 223))) (and (fx>= b 65) (fx<= b 90)))))
+
+  ;; True for a path from a drive's root, such as C:\work or C:/work.
+  (def- win-drive-root-p ((s str)) -> bool
+    (and (win-drive-p s) (fx> (len s) 2) (win-sep-p (at s 2))))
+
+  ;; True when s opens with two separators, which starts every share, device and extended-length path.
+  (def- win-two-sep-p ((s str)) -> bool
+    (and (fx> (len s) 1) (win-sep-p (at s 0)) (win-sep-p (at s 1))))
+
+  ;; True for a working directory only Windows can return: a drive root, or two backslashes and a name.
+  (def- win-cwd-p ((s str)) -> bool
+    (or (win-drive-root-p s) (and (fx> (len s) 2) (fx= (at s 0) 92) (fx= (at s 1) 92))))
+
   ;; Return the process's physical current working directory via sys-getcwd (zero forks), or nil if CWD is unlinked/too long.
+  ;; Windows spells it C:\work or \\server\share\work. Where /proc is absent, an unlinked CWD raises instead.
   (def cwd () -> (? str) !fs-ro
-    (let* ((st (sys-lstat "/proc/self/cwd")) (has-proc (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960))))
-      (if has-proc
-        (let ((rl (sys-readlink "/proc/self/cwd")))
-          (if (or (null rl) (not (dir-p rl)))
-            nil
-            (let ((out (sys-getcwd)))
-              (if (and (stringp out) (fx> (len out) 0) (fx= (at out 0) 47))
-                out
-                nil))))
-        ;; Windows has no /proc: its paths start with a drive (`C:\`) or a share (`\\`).
+    (let* ((st (sys-lstat "/proc/self/cwd"))
+           (rl (if (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960)) (or (sys-readlink "/proc/self/cwd") "") nil)))
+      (if (and (stringp rl) (not (dir-p rl)))
+        nil
         (let ((out (sys-getcwd)))
-          (if (and (stringp out) (fx> (len out) 0)
-                   (or (fx= (at out 0) 47) (fx= (at out 0) 92) (and (fx> (len out) 2) (fx= (at out 1) 58))))
-            out
-            nil)))))
+          (if (and (stringp out) (fx> (len out) 0) (or (fx= (at out 0) 47) (win-cwd-p out))) out nil)))))
 
   ;; Run readlink's selected canonicalization mode and accept only a successful absolute path.
   (def- canonical-readlink ((path (? str)) (mode str)) -> (? str) !exec
@@ -529,17 +557,86 @@
           (t
            (norm-abs-loop s nxt n (cons seg stk)))))))
 
+  ;; Index of the next Windows separator at or after i, or the end of s.
+  (def- win-next-sep ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (win-sep-p (at s i))) i (win-next-sep s (fx+ i 1) n)))
+
+  ;; Join normalized Windows segments below a root that already ends in a backslash.
+  (def- win-join ((xs StrList) (b !strbuf) (sep bool)) -> str
+    (if (null xs)
+      (strbuf-to-str b)
+      (let* (((b1 !strbuf) (if sep (strbuf-push-byte! b 92) b))
+             ((b2 !strbuf) (strbuf-push-str! b1 (car xs))))
+        (win-join (cdr xs) b2 t))))
+
+  ;; Collapse '.' and '..' in the segments of s from pos without climbing above root. This is lexical, so
+  ;; trailing dots, spaces and alternate streams keep their spelling.
+  (def- win-norm-loop ((root str) (s str) (pos i64) (n i64) (stk StrList)) -> str
+    (if (fx>= pos n)
+      (win-join (reverse stk) (strbuf-push-str! (strbuf-new 64) root) nil)
+      (let* ((end (win-next-sep s pos n))
+             (seg (sub s pos end))
+             (nxt (if (fx>= end n) n (fx+ end 1))))
+        (cond
+          ((or (fx= (len seg) 0) (equal seg ".")) (win-norm-loop root s nxt n stk))
+          ((equal seg "..") (win-norm-loop root s nxt n (if (null stk) nil (cdr stk))))
+          (t (win-norm-loop root s nxt n (cons seg stk)))))))
+
+  ;; Root of a Windows absolute path and where its segments start. The share is part of the root, so .. cannot
+  ;; leave it. Device, extended-length and malformed share paths return nil rather than a guess.
+  (def- win-root ((s str)) -> (? (pair str i64))
+    (if (win-drive-root-p s)
+      (cons (cat (sub s 0 2) "\\") 3)
+      (let* ((n (len s))
+             (a (if (win-two-sep-p s) (win-next-sep s 2 n) n))
+             (b (if (fx< a n) (win-next-sep s (fx+ a 1) n) n))
+             (share (if (fx< a n) (sub s (fx+ a 1) b) "")))
+        (if (or (fx>= a n) (fx= a 2) (fx= (at s 2) 63) (fx= (at s 2) 46)
+                (equal share "") (equal share ".") (equal share ".."))
+          nil
+          (cons (cat "\\\\" (sub s 2 a) "\\" share "\\") b)))))
+
+  ;; Normalize the segments of s from pos below root r, or nil without a root.
+  (def- win-norm-below ((r (? (pair str i64))) (s str) (pos i64)) -> (? str)
+    (if (null r) nil (win-norm-loop (car r) s pos (len s) nil)))
+
+  ;; Absolute Windows path for path under working directory d. C:name is relative to d only when d is on C:, since
+  ;; the directories of the other drives live in variables this module cannot read, so those return nil.
+  (def- win-abs-path ((path str) (d str)) -> (? str)
+    (let* ((abs (or (win-drive-root-p path) (win-two-sep-p path)))
+           (r (win-root (if abs path d))))
+      (cond
+        ((null r) nil)
+        (abs (win-norm-below r path (cdr r)))
+        ((win-sep-p (at path 0)) (win-norm-below r path 1))
+        ((win-drive-p path)
+         (if (and (win-drive-root-p d) (fx= (fxand (at path 0) 223) (fxand (at d 0) 223)))
+           (win-norm-below r (cat d "\\" (sub path 2 (len path))) (cdr r))
+           nil))
+        (t (win-norm-below r (cat d "\\" path) (cdr r))))))
+
+  ;; Double s until it is 4 KiB long.
+  (def- grow-4k ((s str)) -> str (if (fx>= (len s) 4096) s (grow-4k (cat s s))))
+
+  ;; True on a POSIX host, judged without the CWD so that an unlinked one cannot matter. Windows reads /.\.\.\ as its
+  ;; root directory. To POSIX it is one name, here past every path limit, so no file, device or permission matters.
+  (def- posix-host-p () -> bool !fs-ro
+    (and (null (sys-lstat (cat "/" (grow-4k ".\\")))) (pairp (sys-lstat "/"))))
+
   ;; Convert path to a lexically normalized absolute path without requiring it to exist or resolving symlinks.
+  ;; The CWD's spelling selects Windows or POSIX rules, and a leading / on a POSIX host never asks for the CWD.
   (def (abs-path a) ((path (? str))) -> a !fs-ro
     (gradual
       (if (and (stringp path) (valid-nonempty-str-p path))
-        (if (fx= (byte path 0) 47)
-          (norm-abs-loop path 1 (len path) nil)
-          (let ((d (cwd)))
-            (if (null d)
-              nil
-              (let ((joined (path-join d path)))
-                (norm-abs-loop joined 1 (len joined) nil)))))
+        (let* ((rooted (fx= (byte path 0) 47))
+               (d (if (and rooted (posix-host-p)) nil (cwd))))
+          (cond
+            ((and (stringp d) (win-cwd-p d)) (win-abs-path path d))
+            (rooted (norm-abs-loop path 1 (len path) nil))
+            ((null d) nil)
+            (t
+             (let ((joined (path-join d path)))
+               (norm-abs-loop joined 1 (len joined) nil)))))
         nil)))
 
   ;; Validate path and run sys-stat when non-empty and NUL-free, else nil.

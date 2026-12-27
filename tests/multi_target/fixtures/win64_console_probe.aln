@@ -1,0 +1,49 @@
+;;; tests/multi_target/fixtures/win64_console_probe.aln -- what Windows itself says about a child
+;;; Run by platforms/win64_console_argv_test.aln, stock Windows only, because ACR on Windows has no FFI.
+;;; Mode env asks GetEnvironmentVariableW for a fixed list of names and reports the length, the error and
+;;; the value, which separates an empty value from a missing one. Mode console reports the code pages and
+;;; the kind of the standard handles, then prints UTF-8, so that a real console shows whether the runtime
+;;; ever told it which encoding the bytes are in.
+
+(extern-c c-mb "MultiByteToWideChar" ((cp u32) (flags u32) (s c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
+(extern-c c-wc "WideCharToMultiByte" ((cp u32) (flags u32) (s c-ptr) (n i32) (dst c-ptr) (cap i32) (f c-ptr) (u c-ptr)) -> i32)
+(extern-c c-getenv "GetEnvironmentVariableW" ((name c-ptr) (buf c-ptr) (cap u32)) -> u32)
+(extern-c c-err "GetLastError" () -> u32)
+(extern-c c-seterr "SetLastError" ((n u32)) -> void)
+(extern-c c-outcp "GetConsoleOutputCP" () -> u32)
+(extern-c c-incp "GetConsoleCP" () -> u32)
+(extern-c c-std "GetStdHandle" ((n i32)) -> i64)
+(extern-c c-type "GetFileType" ((h i64)) -> u32)
+(extern-c c-mode "GetConsoleMode" ((h i64) (m c-ptr)) -> i32)
+
+;; One environment name: UTF-16 length, error, and the value as UTF-8.
+(def- one ((name str)) -> i64 (!io !ffi)
+  (let* ((w (ffi-alloc-buf 4096))
+         (b (ffi-alloc-buf 65536))
+         (u (ffi-alloc-buf 65536))
+         (_ (c-mb 65001 8 name -1 w 2048)))
+    (c-seterr 0)
+    (let* ((n (c-getenv w b 32768))
+           (e (c-err))
+           (m (if (fx> n 0) (c-wc 65001 128 b n u 65536 0 0) 0)))
+      (print (cat "E:" name "=" (str n) "," (str e) ":" (if (fx> m 0) (ffi-read-str u m) "")))
+      0)))
+
+;; Ask for every name in turn.
+(def- many ((names (list str))) -> i64 (!io !ffi)
+  (if (null names) 0 (progn (one (car names)) (many (cdr names)))))
+
+;; Entry point: env or console.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((mode (car (cdr (sys-argv)))))
+    (if (equal mode "console")
+      (let ((buf (ffi-alloc-buf 16)))
+        (print (cat "cp=" (str (c-outcp)) " icp=" (str (c-incp))
+                    " t1=" (str (c-type (c-std -11))) " t0=" (str (c-type (c-std -10)))
+                    " t2=" (str (c-type (c-std -12)))
+                    " mode-ok=" (str (c-mode (c-std -11) buf)) " mode=" (str (ffi-read-i32 buf 0))))
+        (print "héllo 世界")
+        0)
+      (many (list "ALIEN_W11_A" "alien_w11_a" "Alien_W11_A" "ALIEN_W11_EMPTY" "ALIEN_W11_MISSING"
+                  "Clé" "CLÉ" "ProgramFiles(x86)" "PATH" "Path" "=C:" "ALIEN_W11_EQ"
+                  "ALIEN_W11_CRLF" "ALIEN_W11_LONG")))))

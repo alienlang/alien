@@ -1,0 +1,826 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64_console_argv_test.aln -- Windows console, argv and environment
+;;; The same child program runs on Linux and on Windows, stock and ACR, at -O1 and -O2, against the same
+;;; expectations, so a difference between the hosts has nowhere to hide. A small Windows launcher starts
+;;; most children, because Wine's own quoting and its 8-bit exit status would otherwise stand between the
+;;; test and the runtime. That launcher passes a raw command line and an exact environment block, and it
+;;; reports the full exit code.
+;;;
+;;; Children always compile, and the Linux half always runs. The Windows half needs Wine and a linker, and says
+;;; [SKIP] without them, or fails the run when skips are forbidden (see skips-forbidden-p). Runtime bugs this suite
+;;; found are checked the way they should behave first: a fix turns the check into an ordinary pass, while the exact
+;;; broken answer reports [KNOWN] with the reproduction, and anything else fails.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_console_argv_test.aln [--no-skip]
+;;; Env: ALIEN_REPO (checkout, default the working directory), ALIEN_WINE (wine executable),
+;;; ALIEN_LLD_LINK and ALIEN_WIN_LIBS (lld-link and its import libraries; the mingw linker is the fallback),
+;;; ALIEN_NO_SKIP=1 or CI=1 (a skipped check fails the run, as --no-skip does).
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (first-exe mingw-import-libs no-skip-mode-p sh-single-quote))
+
+;;; Reporting ------------------------------------------------------------------------------------------
+
+;; Counters are (pass fail skip known).
+(def- add-res ((a (list i64)) (b (list i64))) -> (list i64)
+  (list (fx+ (nth 0 a) (nth 0 b)) (fx+ (nth 1 a) (nth 1 b))
+        (fx+ (nth 2 a) (nth 2 b)) (fx+ (nth 3 a) (nth 3 b))))
+
+;; One check, with enough of a mismatch to see what happened and no more.
+(def- chk ((label str) (ok bool) (detail str)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) (list 1 0 0 0))
+    (progn (print (cat "  [FAIL] " label ": " (brief detail))) (list 0 1 0 0))))
+
+;; A check for a runtime bug outside this suite's scope. The right answer passes, the exact answer the
+;; bug gives today reports the reproduction, and a third answer fails, so the pin cannot rot quietly.
+(def- chk-known ((label str) (ok bool) (broken bool) (repro str) (detail str)) -> (list i64) !io
+  (cond
+    (ok (chk label t ""))
+    (broken (progn (print (cat "  [KNOWN] " label ": " repro)) (list 0 0 0 1)))
+    (t (chk label nil detail))))
+
+;; A skipped check, with the reason.
+(def- skp ((label str) (why str)) -> (list i64) !io
+  (print (cat "  [SKIP] " label ": " why))
+  (list 0 0 1 0))
+
+;; True when a skipped check fails the run. flag is --no-skip, and strict says that --no-skip, ALIEN_NO_SKIP or
+;; CI=1 asked for it. Hosted Linux CI sets CI=true and gives ALIEN_NO_SKIP=1 to every suite, but has neither Wine nor
+;; a usable linker. There only the flag counts, while one tool without the other is still a mistake.
+(def- skips-forbidden-p ((flag bool) (strict bool) (ci str) (wine bool) (linker bool)) -> bool
+  (or flag (and strict (or (not (equal ci "true")) wine linker))))
+
+;; Every case of that rule which differs from its neighbour, since no single host can show them all.
+(def- skip-rule () -> (list i64) !io
+  (chk "skips are forbidden by --no-skip always, and by ALIEN_NO_SKIP except on hosted CI with neither tool"
+    (and (not (skips-forbidden-p nil t "true" nil nil))
+         (skips-forbidden-p nil t "true" t nil)
+         (skips-forbidden-p nil t "true" nil t)
+         (skips-forbidden-p nil t "" nil nil)
+         (skips-forbidden-p nil t "1" nil nil)
+         (skips-forbidden-p t t "true" nil nil)
+         (not (skips-forbidden-p nil nil "" t nil)))
+    "wrong answer"))
+
+;; First bytes of a diagnostic, with its length when it was cut.
+(def- brief ((text str)) -> str
+  (if (fx<= (len text) 300) text
+    (cat (sub text 0 300) "... (" (str (len text)) " bytes)")))
+
+;; What a run actually did, for a failure line.
+(def- saw (r) -> str
+  (cat "rc=" (str (at r 0)) " out=" (format-sexp (brief (at r 1))) " err=" (format-sexp (brief (at r 2)))))
+
+;;; Shared expectations --------------------------------------------------------------------------------
+
+;; The child's dump of one string.
+(def- dump-one ((x str)) -> str (cat (str (len x)) ":" (s/bytes-to-hex x) "\n"))
+
+;; The child's dump of a list of strings.
+(def- dump-of ((xs (list str)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (dump-of (cdr xs) (cons (dump-one (car xs)) acc))))
+
+;; Numbered arguments a0 to a(n-1).
+(def- many-args ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (many-args (fx+ i 1) n (cons (cat "a" (str i)) acc))))
+
+;; Command-line tail and the arguments it must produce. The expectations follow the Microsoft C runtime
+;; rules the Windows runtime says it implements: backslashes count only before a quote, where they halve,
+;; an odd run makes the quote literal, and a doubled quote inside quotes is one literal quote.
+(def- argv-cases () -> (list any)
+  (list
+    (list "empty, spaces, embedded quote and a trailing backslash"
+          "\"\" \"a b\" \"x\\\"y\" \"C:\\dir\\\\\" plain"
+          (list "" "a b" "x\"y" "C:\\dir\\" "plain"))
+    (list "backslash runs before quotes and before anything else"
+          "\"a\\\\b\\\"c\" a\\\\b a\\\\\\\"b a\\\\\\\\\"b c\""
+          (list "a\\\\b\"c" "a\\\\b" "a\\\"b" "a\\\\b c"))
+    (list "the documented Microsoft examples"
+          "\"ab\\\"c\" \"\\\\\" d a\"b\"\"c\" \"\"\"\" \"a\"\"b\""
+          (list "ab\"c" "\\" "d" "ab\"c" "\"" "a\"b"))
+    (list "accents, CJK, Cyrillic and emoji, quoted and bare"
+          "\"héllo 世界\" привет 🎉 \"🎉 x\" café"
+          (list "héllo 世界" "привет" "🎉" "🎉 x" "café"))
+    (list "tabs as separators and inside quotes, runs of spaces"
+          "\"tab\there\"\tmultiple   spaces\t"
+          (list "tab\there" "multiple" "spaces"))
+    (list "an unclosed quote runs to the end"
+          "\"unclosed rest"
+          (list "unclosed rest"))
+    (list "quotes in the middle, single quotes and shell metacharacters"
+          "a\"b c\"d 'single quoted' ^^^ %PATH% & | < > * ?"
+          (list "ab cd" "'single" "quoted'" "^^^" "%PATH%" "&" "|" "<" ">" "*" "?"))
+    (list "a no-break space and an em space are not separators"
+          " x  x y"
+          (list " x " "x y"))
+    (list "newlines inside quotes"
+          "\"a\nb\" \"c\rd\" \"e\r\nf\""
+          (list "a\nb" "c\rd" "e\r\nf"))
+    (list "one argument past 4 KiB with UTF-8 at the end"
+          (cat " \"" (s/repeat "x" 5000) " héllo 世界\"")
+          (list (cat (s/repeat "x" 5000) " héllo 世界")))
+    (list "200 arguments"
+          (s/join-nonempty (many-args 0 200 nil) " ")
+          (many-args 0 200 nil))))
+
+;; Input for the line reader, ending in a carriage return with no newline after it.
+(def- lines-input () -> str "a\r\nb\nc\rd\r\n\r\nlast\r")
+
+;; Lines the child must report, then nil for the reads past the end.
+(def- lines-want () -> str
+  (cat (dump-of (list "a" "b" "c\rd" "" "last") nil) "nil\nnil\nnil\nnil\n"))
+
+;; Binary input: CRLF, a NUL, UTF-8 and bytes that are not UTF-8 at all.
+(def- raw-input () -> str
+  (cat "a\r\n" (bytes-byte 0) "héllo" (bytes-byte 255) (bytes-byte 128) "\nend"))
+
+;; The child's raw dump.
+(def- raw-want () -> str
+  (let ((x (raw-input))) (cat (str (len x)) ":" (s/bytes-to-hex x) "\n")))
+
+;; Numbered output blocks, and what the error stream says between them.
+(def- big-loop ((i i64) (out (list str)) (err (list str))) -> (pair str str)
+  (if (fx>= i 16) (cons (bytes-concat (reverse out)) (bytes-concat (reverse err)))
+    (big-loop (fx+ i 1)
+              (cons (s/repeat (cat "block-" (str i) "-héllo-世界-0123456789\r\n") 512) out)
+              (cons (cat "E" (str i) "\n") err))))
+
+;; Alternating lines on one shared handle.
+(def- mix-loop ((i i64) (acc (list str))) -> str
+  (if (fx>= i 40) (bytes-concat (reverse acc))
+    (mix-loop (fx+ i 1) (cons (cat "o" (str i) "\ne" (str i) "\n") acc))))
+
+;; Exit codes with the Linux answer beside the Windows one. A POSIX status keeps eight bits, while
+;; Windows keeps all thirty-two, and that difference is the operating systems', not the runtime's.
+(def- exit-cases () -> (list any)
+  (list (list "0" 0 0) (list "1" 1 1) (list "42" 42 42) (list "127" 127 127)
+        (list "255" 255 255) (list "256" 0 256) (list "300" 44 300) (list "-1" 255 4294967295)))
+
+;;; Building -------------------------------------------------------------------------------------------
+
+;; How to reach this run's directories and tools. dir is drive T: inside Wine.
+(struct Rig (repo str) (tmp str) (dir str) (wine str) (env (list (pair str str))) (link-kind str) (linker str) (libs (list str)) (libdir str))
+
+;; Source of a fixture.
+(def- fixture ((rig Rig) (name str)) -> str
+  (cat (rig-repo rig) "/tests/multi_target/fixtures/" name ".aln"))
+
+;; Run the compiler, failing the suite rather than testing a binary that does not exist.
+(def- compile ((rig Rig) (label str) (args (list str))) -> str !exec
+  (let ((r (sh/exec-cmd (append (list "timeout" "600" (cat (rig-repo rig) "/build/alien")) args) "")))
+    (if (fx= (at r 0) 0) label (error (cat "cannot build " label ": " (at r 1) (at r 2))))))
+
+;; Compile one fixture for Linux or for Windows. Returns the output path.
+(def- build-one ((rig Rig) (src str) (runtime str) (opt str) (win bool) (out str)) -> str !exec
+  (compile rig out
+    (append (if (equal runtime "acr") (list "--acr") nil)
+            (append (list "--lib-dir" (cat (rig-repo rig) "/lib") opt)
+                    (if win
+                      (list "--target" "win64" "--file" src "--out-obj" out)
+                      (list "--file" src "--bin" out))))))
+
+;; Link one COFF object as a console program with no C runtime.
+(def- link-one ((rig Rig) (obj str) (exe str)) -> str !exec
+  (let ((r (sh/exec-cmd
+             (if (equal (rig-link-kind rig) "lld")
+               (append (list "timeout" "300" (rig-linker rig) "/nologo" "/subsystem:console" "/entry:main"
+                             "/nodefaultlib" "/cetcompat" "/stack:8388608" (cat "/libpath:" (rig-libdir rig))
+                             (cat "/out:" exe) obj)
+                       (rig-libs rig))
+               (append (list "timeout" "300" (rig-linker rig) "-e" "main" "--subsystem" "console"
+                             "--stack" "8388608" "-o" exe obj)
+                       (rig-libs rig)))
+             "")))
+    (if (fx= (at r 0) 0) exe (error (cat "cannot link " exe ": " (at r 1) (at r 2))))))
+
+;; Build and link one stock Windows tool.
+(def- build-tool ((rig Rig) (name str) (src str)) -> str !exec
+  (link-one rig (build-one rig (fixture rig src) "stock" "-O2" t (cat (rig-tmp rig) "/" name ".obj"))
+            (cat (rig-dir rig) "/" name ".exe")))
+
+;; File stem of one variant, such as stockO1.
+(def- stem ((runtime str) (opt str)) -> str (cat runtime (sub opt 1 (len opt))))
+
+;; The four variants, in a fixed order.
+(def- variants () -> (list any)
+  (list (list "stock" "-O1") (list "stock" "-O2") (list "acr" "-O1") (list "acr" "-O2")))
+
+;; Build a fixture in every variant for one host. Windows builds also link when a linker exists.
+(def- build-variants ((rig Rig) (name str) (src str) (win bool) (vs (list any))) -> any !exec
+  (if (null vs) nil
+    (let* ((runtime (nth 0 (car vs))) (opt (nth 1 (car vs))) (st (stem runtime opt)))
+      (if win
+        (let ((obj (cat (rig-tmp rig) "/" name "-" st ".obj")))
+          (build-one rig src runtime opt t obj)
+          (if (equal (rig-link-kind rig) "") nil (link-one rig obj (cat (rig-dir rig) "/" name "-" st ".exe"))))
+        (build-one rig src runtime opt nil (cat (rig-tmp rig) "/" name "-" st)))
+      (build-variants rig name src win (cdr vs)))))
+
+;;; Running on Linux -----------------------------------------------------------------------------------
+
+;; Run a Linux child with a deadline. Its output goes through pipes, as a caller's would.
+(def- run-linux ((bin str) (args (list str)) (stdin str)) !exec
+  (sh/exec-cmd (append (list "timeout" "60" bin) args) stdin))
+
+;; Run a Linux child with both output streams on one pipe.
+(def- run-linux-merged ((bin str) (args (list str)) (stdin str)) !exec
+  (sh/exec-cmd (append (list "/bin/sh" "-c" "exec timeout 60 \"$@\" 2>&1" "_" bin) args) stdin))
+
+;; Check every argv case on Linux, where the kernel hands the arguments over already split.
+(def- linux-argv ((bin str) (label str) (cases (list any)) (acc (list i64))) -> (list i64) (!io !exec)
+  (if (null cases) acc
+    (let* ((c (car cases)) (r (run-linux bin (cons "argv" (nth 2 c)) "")))
+      (linux-argv bin label (cdr cases)
+        (add-res acc (chk (cat label " argv: " (nth 0 c))
+                       (and (fx= (at r 0) 0) (equal (at r 1) (dump-of (nth 2 c) nil)) (equal (at r 2) ""))
+                       (saw r)))))))
+
+;; Exit codes on Linux.
+(def- linux-exits ((bin str) (label str) (cases (list any)) (acc (list i64))) -> (list i64) (!io !exec)
+  (if (null cases) acc
+    (let* ((c (car cases)) (r (run-linux bin (list "exit" (nth 0 c)) "")))
+      (linux-exits bin label (cdr cases)
+        (add-res acc (chk (cat label " exit " (nth 0 c) " is " (str (nth 1 c)))
+                       (and (fx= (at r 0) (nth 1 c)) (equal (at r 1) "") (equal (at r 2) ""))
+                       (saw r)))))))
+
+;; Input, output and errors that must read the same on both hosts, given a way to run the child.
+;; Windows has its own copy of this shape, because a raw stdin read is broken under ACR there.
+(def- linux-io ((bin str) (label str)) -> (list i64) (!io !exec)
+  (let* ((big (big-loop 0 nil nil))
+         (u (run-linux bin (list "utf") ""))
+         (b (run-linux bin (list "big") ""))
+         (m (run-linux-merged bin (list "mix") ""))
+         (l (run-linux bin (list "lines") (lines-input)))
+         (long (run-linux bin (list "lines") (cat (s/repeat "é" 30000) "\r\nx")))
+         (raw (run-linux bin (list "raw-in") (raw-input)))
+         (e (run-linux bin (list "error") ""))
+         (d (run-linux bin (list "div") ""))
+         (c (run-linux bin (list "cliargs" "--" "a" "" "b c") ""))
+         (none (run-linux bin (list "lines") ""))
+         (bp (sh/exec-cmd (list "/bin/bash" "-o" "pipefail" "-c" "\"$1\" big | head -c 100 >/dev/null" "_" bin) ""))
+         (closed (sh/exec-cmd (list "/bin/sh" "-c" "exec \"$1\" hello >&-" "_" bin) "")))
+    (add-res (chk (cat label " UTF-8 split across writes reaches both streams untouched")
+               (and (fx= (at u 0) 0) (equal (at u 1) "héllo 世界 привет 🎉\r\n")
+                    (equal (at u 2) "stderr: café 日本語 🎉\n")) (saw u))
+      (add-res (chk (cat label " " (str (len (car big))) " bytes through a pipe, CRLF kept")
+                 (and (fx= (at b 0) 0) (equal (at b 1) (car big)) (equal (at b 2) (cdr big))) (saw b))
+        (add-res (chk (cat label " interleaved streams keep their order on one handle")
+                   (and (fx= (at m 0) 0) (equal (at m 1) (mix-loop 0 nil))) (saw m))
+          (add-res (chk (cat label " read-line takes CRLF, LF, a lone CR and a final CR")
+                     (and (fx= (at l 0) 0) (equal (at l 1) (lines-want))) (saw l))
+            (add-res (chk (cat label " a 60000-byte UTF-8 line, then a short one")
+                       (and (fx= (at long 0) 0)
+                            (equal (at long 1) (cat (dump-of (list (s/repeat "é" 30000) "x") nil)
+                                                    "nil\nnil\nnil\nnil\nnil\nnil\nnil\n"))) (saw long))
+              (add-res (chk (cat label " raw stdin keeps CRLF, a NUL and invalid UTF-8")
+                         (and (fx= (at raw 0) 0) (equal (at raw 1) (raw-want))) (saw raw))
+                (add-res (chk (cat label " an uncaught error and a division by zero exit 1 with a backtrace")
+                           (and (fx= (at e 0) 1) (equal (at e 2) "LispError: boom-42\nBacktrace:\n  at xa-cli-main\n")
+                                (fx= (at d 0) 1) (equal (at d 2) "LispError: Division by zero\nBacktrace:\n  at xa-cli-main\n"))
+                           (cat (saw e) " | " (saw d)))
+                  (add-res (chk (cat label " cli-args returns what followed --")
+                             (and (fx= (at c 0) 0) (equal (at c 1) (dump-of (list "a" "" "b c") nil))) (saw c))
+                    (add-res (chk (cat label " empty input reads as nil every time")
+                               (and (fx= (at none 0) 0) (equal (at none 1) (s/repeat "nil\n" 9))) (saw none))
+                      (chk (cat label " a broken pipe is an error, and a closed stdout is not")
+                        (and (fx= (at bp 0) 1) (s/contains (at bp 2) "File I/O error") (fx= (at closed 0) 0))
+                        (cat (saw bp) " | " (saw closed))))))))))))))
+
+;; The cli report must not move when the environment asks for colour or refuses it, because no library
+;; here emits an escape sequence in the first place.
+;; Both runs must also exit 0 and say nothing on the error stream.
+(def- cli-ok (plain loud (baseline str)) -> bool
+  (let ((text (at plain 1)))
+    (and (fx= (at plain 0) 0) (equal text baseline) (equal (at plain 2) "")
+         (fx= (at loud 0) 0) (equal (at loud 1) baseline) (equal (at loud 2) "")
+         (fx< (bytes-find-byte text 0 27) 0)
+         (s/contains text "(\"\" 1 t nil")
+         (s/contains text "empty value for option --name=")
+         (s/contains text "Usage: C:\\tools\\app.exe"))))
+
+;; Every Linux variant.
+(def- linux-variant ((rig Rig) (baseline str) (vs (list any)) (acc (list i64))) -> (list i64) (!io !exec)
+  (if (null vs) acc
+    (let* ((runtime (nth 0 (car vs))) (opt (nth 1 (car vs)))
+           (bin (cat (rig-tmp rig) "/child-" (stem runtime opt)))
+           (label (cat "linux " runtime " " opt))
+           (plain (run-linux bin (list "cli") ""))
+           (loud (sh/exec-cmd (list "/usr/bin/env" "NO_COLOR=1" "FORCE_COLOR=1" "TERM=dumb" "COLUMNS=20" bin "cli") "")))
+      (linux-variant rig baseline (cdr vs)
+        (add-res acc
+          (add-res (linux-argv bin label (argv-cases) (list 0 0 0 0))
+            (add-res (linux-exits bin label (exit-cases) (list 0 0 0 0))
+              (add-res (linux-io bin label)
+                (chk (cat label " lib/cli and CRLF line helpers, piped and colour-blind")
+                  (cli-ok plain loud baseline)
+                  (cat (saw plain) " | " (saw loud)))))))))))
+
+;;; Running on Windows ---------------------------------------------------------------------------------
+
+;; Run a program under Wine from the root of drive T:. Output goes through files, because Wine's services
+;; inherit a pipe and hold it for seconds after the program has ended.
+(def- win ((rig Rig) (env (list (pair str str))) (args (list str)) (stdin str)) (!fs-ro !exec)
+  (let* ((out (cat (rig-dir rig) "/stdout.txt")) (err (cat (rig-dir rig) "/stderr.txt"))
+         (r (sh/exec-in-dir (rig-dir rig) (append (rig-env rig) env)
+              (append (list "/bin/sh" "-c" "o=$1 e=$2; shift 2; exec timeout 120 \"$@\" >\"$o\" 2>\"$e\""
+                            "_" out err (rig-wine rig))
+                      args)
+              stdin)))
+    (vec (at r 0) (if (sh/file-p out) (read-file out) "") (if (sh/file-p err) (read-file err) ""))))
+
+;; Contents of a capture file, or "" when the child never made one.
+(def- slurp ((path str)) -> str !fs-ro (if (sh/file-p path) (read-file path) ""))
+
+;; Drop a capture file so that a child which writes nothing cannot inherit the last run's answer.
+(def- drop ((path str)) -> any !fs (if (null (sys-lstat path)) nil (sys-unlink path)))
+
+;; The exit code in the report of launcher run r, or -1 unless the launcher itself succeeded and said exactly
+;; that the child ended in time.
+(def- launcher-rc (r) -> i64
+  (let* ((text (at r 1)) (tail " wait=0\n") (n (fx- (len text) (len tail))))
+    (if (and (fx= (at r 0) 0) (fx> n 3) (string-eq-at text 0 "rc=") (string-eq-at text n tail))
+      (or (s/parse-uint (sub text 3 n)) -1)
+      -1)))
+
+;; Start one child through the launcher, in Windows directory cwd ("" for the root of T:) and with ms
+;; milliseconds to finish. stdin is nil for NUL, or the bytes of its input file.
+(def- launch-in ((rig Rig) (app str) (line str) (pairs any) (mode str) (stdin (? str)) (cwd str) (ms i64)) (!fs-ro !fs !exec)
+  (let ((dir (rig-dir rig)))
+    (drop (cat dir "/out.bin"))
+    (drop (cat dir "/err.bin"))
+    (if (null stdin) nil (write-file (cat dir "/in.bin") stdin))
+    (write-file (cat dir "/spec.txt")
+      (format-sexp (list (cat "T:/" app) line pairs mode (if (null stdin) "" "T:/in.bin") "T:/out.bin" "T:/err.bin" cwd ms)))
+    (let ((r (win rig nil (list "T:/launcher.exe" "T:/spec.txt") "")))
+      (vec (launcher-rc r) (slurp (cat dir "/out.bin"))
+           (cat (slurp (cat dir "/err.bin")) (at r 2))))))
+
+;; Start one child in the root of T: with a minute to finish.
+(def- launch ((rig Rig) (app str) (line str) (pairs any) (mode str) (stdin (? str))) (!fs-ro !fs !exec)
+  (launch-in rig app line pairs mode stdin "" 60000))
+
+;; The launcher refuses what it cannot pass on exactly and gives up on a child that never ends, so none of the
+;; checks below can pass on a child that ran differently from its specification.
+(def- win-launcher ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((entry (lambda ((i i64)) -> any (cons (cat "ALIEN_W11_" (str i)) (s/repeat "x" 29000))))
+         (four (list (funcall entry 1) (funcall entry 2) (funcall entry 3) (funcall entry 4)))
+         (fits (launch rig "probe.exe" "p.exe env" (append four (list (cons "ALIEN_W11_A" "last"))) "file" nil))
+         (big (launch rig "probe.exe" "p.exe env" (append four (list (funcall entry 5))) "file" nil))
+         (bad (launch rig "probe.exe" (cat "p.exe env " (bytes-byte 255)) nil "file" nil))
+         (none (launch rig "missing.exe" "p.exe env" nil "pipe" nil))
+         (t0 (sys-time-ns))
+         (hung (launch-in rig "child-stockO2.exe" "p.exe spin" nil "file" nil "" 1500))
+         (held (launch-in rig "child-stockO2.exe" "p.exe spin" nil "pipe" nil "" 1500))
+         (secs (/ (- (sys-time-ns) t0) 1000000000)))
+    (add-res (chk "launcher passes a 116 KB environment block, and refuses one past its buffer"
+               (and (fx= (at fits 0) 0) (s/contains (at fits 1) "E:ALIEN_W11_A=4,0:last\n")
+                    (fx= (at big 0) -1) (equal (at big 1) "") (equal (at big 2) "launcher: cannot pass the environment block\n"))
+               (cat (saw fits) " | " (saw big)))
+      (add-res (chk "launcher refuses a command line that is not UTF-8 and a program that is not there"
+                 (and (fx= (at bad 0) -1) (equal (at bad 2) "launcher: cannot pass the command line\n")
+                      (fx= (at none 0) -1) (equal (at none 2) "launcher: CreateProcessW failed 2\n"))
+                 (cat (saw bad) " | " (saw none)))
+        (chk "launcher gives up on a child that never ends, with a file and with an open pipe"
+          (and (fx= (at hung 0) -1) (equal (at hung 2) "launcher: no exit code, wait=258\n")
+               (fx= (at held 0) -1) (equal (at held 2) "launcher: no exit code, wait=258, output never ended\n")
+               (< secs 45))
+          (cat (saw hung) " | " (saw held) " | seconds " (str secs)))))))
+
+;; Two more things the launcher must not get wrong: a name Windows would read back as another one, and a child
+;; that ended only after its deadline.
+(def- win-launcher-edges ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((refused (lambda (r) -> bool
+                    (and (fx= (at r 0) -1) (equal (at r 1) "")
+                         (equal (at r 2) "launcher: cannot pass the environment block\n"))))
+         (split (launch rig "probe.exe" "p.exe env" (list (cons "ALIEN_W11_A" "1") (cons "A=B" "x")) "file" nil))
+         (empty (launch rig "probe.exe" "p.exe env" (list (cons "" "x")) "file" nil))
+         (late (launch-in rig "probe.exe" "p.exe env" nil "file" nil "" 0)))
+    (add-res (chk "launcher refuses an environment name that is empty or holds an = past its first byte"
+               (and (funcall refused split) (funcall refused empty)) (cat (saw split) " | " (saw empty)))
+      (chk "launcher reports a deadline already past as a timeout"
+        (and (fx= (at late 0) -1) (equal (at late 2) "launcher: no exit code, wait=258\n")) (saw late)))))
+
+;; Every argv case as a raw command line.
+(def- win-argv ((rig Rig) (exe str) (label str) (cases (list any)) (acc (list i64))) -> (list i64)
+  (!io !fs-ro !fs !exec)
+  (if (null cases) acc
+    (let* ((c (car cases))
+           (r (launch rig exe (cat "p.exe argv " (nth 1 c)) nil "file" nil)))
+      (win-argv rig exe label (cdr cases)
+        (add-res acc (chk (cat label " argv: " (nth 0 c))
+                       (and (fx= (at r 0) 0) (equal (at r 1) (dump-of (nth 2 c) nil)) (equal (at r 2) ""))
+                       (saw r)))))))
+
+;; Exit codes on Windows, where nothing truncates them.
+(def- win-exits ((rig Rig) (exe str) (label str) (cases (list any)) (acc (list i64))) -> (list i64)
+  (!io !fs-ro !fs !exec)
+  (if (null cases) acc
+    (let* ((c (car cases)) (r (launch rig exe (cat "p.exe exit " (nth 0 c)) nil "file" nil)))
+      (win-exits rig exe label (cdr cases)
+        (add-res acc (chk (cat label " exit " (nth 0 c) " is " (str (nth 2 c)))
+                       (and (fx= (at r 0) (nth 2 c)) (equal (at r 1) "") (equal (at r 2) ""))
+                       (saw r)))))))
+
+;; argv[0] keeps its backslashes, and leading spaces are the bug this suite found: the splitter turns
+;; them into an empty argv[0], so every argument shifts by one.
+(def- win-argv0 ((rig Rig) (exe str) (label str)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((quoted (launch rig exe "\"C:\\a b\\p.exe\" argvall x" nil "file" nil))
+         (bare (launch rig exe "C:\\a\\b.exe argvall x" nil "file" nil))
+         (empty (launch rig exe "\"\" argvall x" nil "file" nil))
+         (trail (launch rig exe "\"C:\\dir\\\" argvall x" nil "file" nil))
+         (lead (launch rig exe "  p.exe argvall x" nil "file" nil))
+         (tab (launch rig exe "\tp.exe argvall x" nil "file" nil)))
+    (add-res (chk (cat label " argv[0] quoted, bare, empty and ending in a backslash")
+               (and (fx= (at quoted 0) 0) (fx= (at bare 0) 0) (fx= (at empty 0) 0) (fx= (at trail 0) 0)
+                    (equal (at quoted 1) (dump-of (list "C:\\a b\\p.exe" "argvall" "x") nil))
+                    (equal (at bare 1) (dump-of (list "C:\\a\\b.exe" "argvall" "x") nil))
+                    (equal (at empty 1) (dump-of (list "" "argvall" "x") nil))
+                    (equal (at trail 1) (dump-of (list "C:\\dir\\" "argvall" "x") nil)))
+               (cat (saw quoted) " | " (saw bare) " | " (saw empty) " | " (saw trail)))
+      (chk-known (cat label " leading spaces or tabs do not shift the arguments")
+        (and (fx= (at lead 0) 0) (equal (at lead 1) (dump-of (list "p.exe" "argvall" "x") nil))
+             (fx= (at tab 0) 0) (equal (at tab 1) (dump-of (list "p.exe" "argvall" "x") nil)))
+        (and (fx= (at lead 0) 9) (equal (at lead 1) (dump-of (list "" "p.exe" "argvall" "x") nil))
+             (fx= (at tab 0) 9) (equal (at tab 1) (dump-of (list "" "p.exe" "argvall" "x") nil)))
+        "runtime: rt_win_split_argv does not skip leading whitespace, so \"  p.exe argvall x\" gives (\"\" \"p.exe\" \"argvall\" \"x\") and the program sees its own name as its first argument"
+        (cat (saw lead) " | " (saw tab))))))
+
+;; Input and output on Windows, through pipes as well as files.
+(def- win-io ((rig Rig) (exe str) (label str) (runtime str)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((big (big-loop 0 nil nil))
+         (u (launch rig exe "p.exe utf" nil "pipe" nil))
+         (b (launch rig exe "p.exe big" nil "pipe" nil))
+         (m (launch rig exe "p.exe mix" nil "pipemerged" nil))
+         (mf (launch rig exe "p.exe mix" nil "merged" nil))
+         (l (launch rig exe "p.exe lines" nil "file" (lines-input)))
+         (long (launch rig exe "p.exe lines" nil "file" (cat (s/repeat "é" 30000) "\r\nx")))
+         (raw (launch rig exe "p.exe raw-in" nil "file" (raw-input)))
+         (e (launch rig exe "p.exe error" nil "file" nil))
+         (d (launch rig exe "p.exe div" nil "file" nil))
+         (c (launch rig exe "p.exe cliargs -- a \"\" \"b c\"" nil "file" nil))
+         (none (launch rig exe "p.exe lines" nil "file" nil))
+         (bp (launch rig exe "p.exe big" nil "pipeclose" nil))
+         (noout (launch rig exe "p.exe hello" nil "noout" nil))
+         (noin (launch rig exe "p.exe lines" nil "noin" nil)))
+    (add-res (chk (cat label " UTF-8 split across writes reaches both streams untouched")
+               (and (fx= (at u 0) 0) (equal (at u 1) "héllo 世界 привет 🎉\r\n")
+                    (equal (at u 2) "stderr: café 日本語 🎉\n")) (saw u))
+      (add-res (chk (cat label " " (str (len (car big))) " bytes through a 4 KiB pipe, CRLF kept")
+                 (and (fx= (at b 0) 0) (equal (at b 1) (car big)) (equal (at b 2) (cdr big))) (saw b))
+        (add-res (chk (cat label " interleaved streams keep their order on one pipe and one file")
+                   (and (fx= (at m 0) 0) (equal (at m 1) (mix-loop 0 nil))
+                        (fx= (at mf 0) 0) (equal (at mf 1) (mix-loop 0 nil)))
+                   (cat (saw m) " | " (saw mf)))
+          (add-res (chk (cat label " read-line takes CRLF, LF, a lone CR and a final CR")
+                     (and (fx= (at l 0) 0) (equal (at l 1) (lines-want))) (saw l))
+            (add-res (chk (cat label " a 60000-byte UTF-8 line, then a short one")
+                       (and (fx= (at long 0) 0)
+                            (equal (at long 1) (cat (dump-of (list (s/repeat "é" 30000) "x") nil)
+                                                    "nil\nnil\nnil\nnil\nnil\nnil\nnil\n"))) (saw long))
+              (add-res (chk-known (cat label " raw stdin keeps CRLF, a NUL and invalid UTF-8")
+                         (and (fx= (at raw 0) 0) (equal (at raw 1) (raw-want)))
+                         (and (equal runtime "acr") (fx= (at raw 0) 1)
+                              (equal (at raw 1) "") (equal (at raw 2) "LispError: File I/O error\n"))
+                         "runtime: sys-fd-read-bytes on descriptor 0 raises a file I/O error under ACR on Windows, for a file and for a pipe alike, while read-line on the same handle works"
+                         (saw raw))
+                (add-res (chk-known (cat label " an uncaught error and a division by zero exit 1 with a backtrace")
+                           (and (fx= (at e 0) 1) (equal (at e 2) "LispError: boom-42\nBacktrace:\n  at xa-cli-main\n")
+                                (fx= (at d 0) 1) (equal (at d 2) "LispError: Division by zero\nBacktrace:\n  at xa-cli-main\n"))
+                           (and (equal runtime "acr") (fx= (at e 0) 1)
+                                (equal (at e 2) "LispError: boom-42\n")
+                                (fx= (at d 0) 1) (equal (at d 2) "LispError: Division by zero\n"))
+                           "runtime: ACR on Windows prints the error and no backtrace, where stock Windows and ACR on Linux both name xa-cli-main"
+                           (cat (saw e) " | " (saw d)))
+                  (add-res (chk (cat label " cli-args returns what followed --")
+                             (and (fx= (at c 0) 0) (equal (at c 1) (dump-of (list "a" "" "b c") nil))) (saw c))
+                    (add-res (chk (cat label " NUL or no handle as input reads as nil every time")
+                               (and (fx= (at none 0) 0) (equal (at none 1) (s/repeat "nil\n" 9))
+                                    (fx= (at noin 0) 0) (equal (at noin 1) (s/repeat "nil\n" 9)))
+                               (cat (saw none) " | " (saw noin)))
+                      (add-res (chk (cat label " a broken pipe is an error rather than a hang")
+                                 (and (fx= (at bp 0) 1) (s/contains (at bp 2) "File I/O error")) (saw bp))
+                        (chk-known (cat label " printing with no output handle is quiet")
+                          (and (fx= (at noout 0) 0) (equal (at noout 2) ""))
+                          (and (equal runtime "acr") (fx= (at noout 0) 1)
+                               (equal (at noout 2) "LispError: File I/O error\n"))
+                          "runtime: ACR on Windows raises a file I/O error when the process has no stdout handle, as a service or a detached child does not, where stock Windows and both Linux runtimes print into the void and exit 0"
+                          (saw noout))))))))))))))
+
+;; One Windows variant, including a run Wine itself quotes, since a user gets that path too.
+(def- win-variant ((rig Rig) (baseline str) (vs (list any)) (acc (list i64))) -> (list i64)
+  (!io !fs-ro !fs !exec)
+  (if (null vs) acc
+    (let* ((runtime (nth 0 (car vs))) (opt (nth 1 (car vs)))
+           (exe (cat "child-" (stem runtime opt) ".exe"))
+           (label (cat "windows " runtime " " opt))
+           (args (list "" "a b" "x\"y" "C:\\dir\\" "a\\\\b\"c" "héllo 世界" "привет" "🎉"))
+           (direct (win rig nil (append (list (cat "T:/" exe) "argv") args) ""))
+           (piped (win rig nil (list (cat "T:/" exe) "lines") (lines-input)))
+           (plain (launch rig exe "p.exe cli" nil "pipe" nil))
+           (loud (launch rig exe "p.exe cli"
+                   (list (cons "NO_COLOR" "1") (cons "FORCE_COLOR" "1") (cons "TERM" "dumb")
+                         (cons "COLUMNS" "20") (cons "PATH" "C:\\Windows"))
+                   "pipe" nil)))
+      (win-variant rig baseline (cdr vs)
+        (add-res acc
+          (add-res (win-argv rig exe label (argv-cases) (list 0 0 0 0))
+            (add-res (win-argv0 rig exe label)
+              (add-res (win-exits rig exe label (exit-cases) (list 0 0 0 0))
+                (add-res (win-io rig exe label runtime)
+                  (add-res (chk (cat label " arguments Wine quotes itself, and lines from its pipe")
+                             (and (fx= (at direct 0) 0) (equal (at direct 1) (dump-of args nil))
+                                  (fx= (at piped 0) 0) (equal (at piped 1) (lines-want)))
+                             (cat (saw direct) " | " (saw piped)))
+                    (chk (cat label " lib/cli and CRLF line helpers, piped and colour-blind")
+                      (cli-ok plain loud baseline)
+                      (cat (saw plain) " | " (saw loud)))))))))))))
+
+;;; The environment ------------------------------------------------------------------------------------
+
+;; The block the probe child is given. Names and values are UTF-8, one value is empty, one is long, and
+;; one name is a per-drive directory.
+(def- env-block () -> (list any)
+  (list (cons "ALIEN_W11_A" "héllo 世界")
+        (cons "ALIEN_W11_EMPTY" "")
+        (cons "Clé" "привет")
+        (cons "ProgramFiles(x86)" "C:\\P (x86)")
+        (cons "PATH" "C:\\Windows")
+        (cons "ALIEN_W11_EQ" "a=b=c")
+        (cons "ALIEN_W11_CRLF" "one\r\ntwo")
+        (cons "ALIEN_W11_LONG" (s/repeat "x" 5000))
+        (cons "=C:" "C:\\work")))
+
+;; What GetEnvironmentVariableW must say about that block. Case folds, accents included, and an empty
+;; value is a length of zero with no error where a missing name reports 203.
+(def- env-want () -> str
+  (cat "E:ALIEN_W11_A=8,0:héllo 世界\n"
+       "E:alien_w11_a=8,0:héllo 世界\n"
+       "E:Alien_W11_A=8,0:héllo 世界\n"
+       "E:ALIEN_W11_EMPTY=0,0:\n"
+       "E:ALIEN_W11_MISSING=0,203:\n"
+       "E:Clé=6,0:привет\n"
+       "E:CLÉ=6,0:привет\n"
+       "E:ProgramFiles(x86)=10,0:C:\\P (x86)\n"
+       "E:PATH=10,0:C:\\Windows\n"
+       "E:Path=10,0:C:\\Windows\n"
+       "E:=C:=7,0:C:\\work\n"
+       "E:ALIEN_W11_EQ=5,0:a=b=c\n"
+       "E:ALIEN_W11_CRLF=8,0:one\r\ntwo\n"
+       "E:ALIEN_W11_LONG=5000,0:" (s/repeat "x" 5000) "\n"))
+
+;; Windows hands the block over correctly. Alien has no way to read it, which the lib/sh checks below pin.
+(def- win-env ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((r (launch rig "probe.exe" "p.exe env" (env-block) "file" nil))
+         (dup (launch rig "probe.exe" "p.exe env"
+                (list (cons "ALIEN_W11_A" "first") (cons "alien_w11_a" "second")) "file" nil)))
+    (add-res (chk "windows environment block: UTF-8 names and values, case folding, empty, missing, =C:, 5000 bytes"
+               (and (fx= (at r 0) 0) (equal (at r 1) (env-want))) (saw r))
+      (chk "windows environment block: of two names differing only in case, the first wins"
+        (and (fx= (at dup 0) 0)
+             (s/contains (at dup 1) "E:ALIEN_W11_A=5,0:first\nE:alien_w11_a=5,0:first\n"))
+        (saw dup)))))
+
+;; What sh/abs-path must make of the fixture's path cases on Windows. d is the working directory, base joins
+;; below it, up is its parent, root its drive or share, and drive-p says whether it is on T:.
+(def- win-paths-want ((d str) (base str) (up str) (root str) (drive-p bool)) -> str
+  (cat (format-sexp
+         (list d
+               (cat base "x.txt") (cat up "y") (cat up "y2") (cat base "a\\b\\c") d nil
+               (cat root "rooted") (cat root "rooted2")
+               (if drive-p (cat base "rel") nil) (if drive-p (cat base "rel") nil) (if drive-p d nil) nil
+               "C:\\b" "C:\\"
+               "\\\\srv\\share\\b" "\\\\srv\\share\\x" nil nil nil
+               nil nil nil nil nil nil))
+       "\n"))
+
+;; The same cases on Linux in directory d with parent up, where only / separates and no drive exists.
+(def- linux-paths-want ((d str) (up str)) -> str
+  (let ((in (lambda ((x str)) -> str (cat d "/" x))))
+    (cat (format-sexp
+           (list d
+                 (funcall in "x.txt") (funcall in "..\\y") (cat up "/y2") (funcall in "a/b\\c") d nil
+                 (funcall in "\\rooted") "/rooted2"
+                 (funcall in "T:rel") (funcall in "t:rel") (funcall in "T:") (funcall in "Q:relative")
+                 (funcall in "C:/b") (funcall in "C:\\")
+                 (funcall in "\\\\srv\\share\\a\\..\\..\\b") "/srv/share/x" (funcall in "\\\\srv")
+                 (funcall in "\\\\srv\\..\\secret") (funcall in "\\\\srv\\.\\secret")
+                 (funcall in "\\\\?\\C:\\x") (funcall in "\\\\") "/" (funcall in "\\\\\\srv\\share") "/foo"
+                 (funcall in "\\\\\\?\\C:\\x")))
+         "\n")))
+
+;; lib/sh on Linux, where the environment really is readable and a drive spelling is a relative name.
+(def- linux-sh ((rig Rig)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((bin (cat (rig-tmp rig) "/sh-linux"))
+         (e (sh/exec-cmd
+              (list "/usr/bin/env" "-i" "ALIEN_W11_A=héllo 世界" "alien_w11_a=lower" "ALIEN_W11_EMPTY="
+                    "Clé=привет" "ProgramFiles(x86)=v2" "=C:=v3" "A B=v4" bin "env")
+              ""))
+         (p (sh/exec-in-dir (rig-dir rig) nil (list bin "paths") ""))
+         (x (run-linux bin (list "exec" "/bin/echo" "hi") ""))
+         (d (or (sh/realpath (rig-dir rig)) "")))
+    (add-res (chk "linux lib/sh getenv: UTF-8, parentheses, =C:, spaces, empty against missing, case kept"
+               (and (fx= (at e 0) 0)
+                    (equal (at e 1)
+                      "(\"héllo 世界\" \"lower\" \"\" nil \"привет\" \"v2\" \"v3\" \"v4\" nil nil nil nil \"fallback\" (\"привет\" \"v3\" t nil 3))\n"))
+               (saw e))
+      (add-res (chk "linux lib/sh cwd and abs-path: drive and backslash spellings stay relative names"
+                 (and (fx= (at p 0) 0) (equal (at p 1) (linux-paths-want d (sh/dirname d)))) (saw p))
+        (chk "linux sys-exec returns what a nested child printed"
+          (and (fx= (at x 0) 0) (equal (at x 1) "(0 \"hi\\n\" \"\")\n")) (saw x))))))
+
+;; What the fixture must print for env-block. Windows folds case, so the lowercase name finds the same value.
+(def- win-sh-env-want () -> str
+  (cat "(\"héllo 世界\" \"héllo 世界\" \"\" nil \"привет\" \"C:\\\\P (x86)\" \"C:\\\\work\" nil nil nil nil nil "
+       "\"fallback\" (\"привет\" \"C:\\\\work\" t nil 3))\n"))
+
+;; lib/sh on Windows. The working directory and the paths built on it work now. The environment does not,
+;; and neither does starting a child, because the runtime exposes neither.
+(def- win-sh ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((p (launch rig "sh.exe" "p.exe paths" nil "file" nil))
+         (q (launch-in rig "sh.exe" "p.exe paths" nil "file" nil "T:\\sub\\deep" 60000))
+         (u (launch-in rig "sh.exe" "p.exe paths" nil "file" nil "\\\\srv\\share\\a" 60000))
+         (e (launch rig "sh.exe" "p.exe env" (env-block) "file" nil))
+         (x (launch rig "sh.exe" "p.exe exec C:\\windows\\system32\\cmd.exe /c \"echo hi\"" nil "file" nil)))
+    (add-res (chk "windows lib/sh cwd and abs-path from a drive: relative, rooted, T:rel, shares, nil where it cannot know"
+               (and (fx= (at p 0) 0) (equal (at p 1) (win-paths-want "T:\\" "T:\\" "T:\\" "T:\\" t))
+                    (fx= (at q 0) 0) (equal (at q 1) (win-paths-want "T:\\sub\\deep" "T:\\sub\\deep\\" "T:\\sub\\" "T:\\" t)))
+               (cat (saw p) " | " (saw q)))
+      (add-res (chk "windows lib/sh cwd and abs-path from a share: a rooted name stays on the share, T:rel is nil"
+                 (and (fx= (at u 0) 0)
+                      (equal (at u 1) (win-paths-want "\\\\srv\\share\\a" "\\\\srv\\share\\a\\" "\\\\srv\\share\\" "\\\\srv\\share\\" nil)))
+                 (saw u))
+        (add-res (chk-known "windows lib/sh getenv reads the environment"
+                   (and (fx= (at e 0) 0) (equal (at e 1) (win-sh-env-want)))
+                   (and (fx= (at e 0) 1) (equal (at e 1) "")
+                        (equal (at e 2) "LispError: File I/O error\nBacktrace:\n  at sh/getenv\n  at xa-cli-main\n"))
+                   "runtime and lib: sh/getenv execs /usr/bin/env -0, and stock Windows sys-exec raises a file I/O error, so a Windows program cannot read any variable, PATH included. A runtime builtin over GetEnvironmentVariableW is the fix, because folding case or guessing in lib/ would be wrong on POSIX"
+                   (saw e))
+          (chk-known "windows sys-exec returns what a nested child printed, or refuses by name"
+            (or (and (fx= (at x 0) 0) (equal (at x 1) "(0 \"hi\\r\\n\" \"\")\n"))
+                (and (fx= (at x 0) 1) (equal (at x 1) "") (s/contains (at x 2) "sys-exec")))
+            (and (fx= (at x 0) 1) (equal (at x 1) "")
+                 (equal (at x 2) "LispError: File I/O error\nBacktrace:\n  at xa-cli-main\n"))
+            "runtime: stock Windows compiles sys-exec and then raises a bare file I/O error, where ACR on Windows refuses it at compile time by name"
+            (saw x)))))))
+
+;; ACR on Windows has no sys-exec or readlink, so a program that imports lib/sh cannot be built there. Once it
+;; can, only a lookup that returns the right values passes. gap is why Windows programs cannot run here, or "".
+(def- win-acr-env ((rig Rig) (gap str)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((label "windows ACR programs can read the environment")
+         (obj (cat (rig-tmp rig) "/sh-acr.obj"))
+         (r (sh/exec-cmd (list "timeout" "600" (cat (rig-repo rig) "/build/alien") "--acr"
+                               "--lib-dir" (cat (rig-repo rig) "/lib") "-O2" "--target" "win64"
+                               "--file" (fixture rig "win64_console_sh") "--out-obj" obj)
+                         "")))
+    (cond
+      ((not (fx= (at r 0) 0))
+       (chk-known label nil
+         (and (fx= (at r 0) 1)
+              (string-eq-at (at r 2) 0 "LispError: acr-coff: unsupported Windows user target: rt_acr_io_sys_readlink\n"))
+         "runtime: importing lib/sh fails to compile for ACR on Windows, on the unsupported target rt_acr_io_sys_readlink, and extern-c is not wired either, so an ACR program has no way to read a variable"
+         (saw r)))
+      ((not (equal gap "")) (skp label (cat "it compiles now, but " gap)))
+      (t
+       (link-one rig obj (cat (rig-dir rig) "/sh-acr.exe"))
+       (let ((e (launch rig "sh-acr.exe" "p.exe env" (env-block) "file" nil)))
+         (chk label (and (fx= (at e 0) 0) (equal (at e 1) (win-sh-env-want))) (saw e)))))))
+
+;;; A real console -------------------------------------------------------------------------------------
+
+;; Run one Windows program on a pseudo-terminal, which is the only way Wine gives it a console. script hands
+;; the line to a shell, and -e hands back the program's own status. Output comes back with the terminal's
+;; escapes, so the checks look for the report inside it.
+(def- on-console ((rig Rig) (script str) (exe str) (mode str)) (!exec)
+  (sh/exec-in-dir (rig-dir rig) (append (rig-env rig) (list (cons "SHELL" "/bin/sh")))
+    (list "timeout" "120" script "-qec"
+          (cat (sh-single-quote (rig-wine rig)) " T:/" exe " " mode) "/dev/null")
+    ""))
+
+;; The runtime writes UTF-8 to a console it never told about UTF-8, so a user sees mojibake while every
+;; pipe and file stays correct. Reading is the mirror image, since the input code page is the same one. The
+;; probe reports even without a console, so silence from it is a failed launch and not a reason to skip.
+(def- win-console ((rig Rig)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((label "windows console code page")
+         (script (or (sh/which "script") ""))
+         (tty (if (equal script "") nil (sh/exec-cmd (list "timeout" "30" script "-qec" "exit 7" "/dev/null") ""))))
+    (cond
+      ((null tty) (skp label "script not found"))
+      ((not (fx= (at tty 0) 7)) (skp label "this script cannot run a command on a pseudo-terminal"))
+      (t
+       (let* ((p (on-console rig script "probe.exe" "console"))
+              (a (on-console rig script "child-acrO2.exe" "hello"))
+              (text (at p 1)))
+         (cond
+           ((or (not (fx= (at p 0) 0)) (not (s/contains text "cp=")))
+            (chk label nil (cat "the probe did not run: " (saw p))))
+           ((not (and (s/contains text "t1=2") (s/contains text "mode-ok=1")))
+            (skp label (cat "Wine gave the child no console here: " (brief text))))
+           (t
+            (add-res (chk-known "windows console speaks UTF-8, stock"
+                       (and (s/contains text "cp=65001") (s/contains text "héllo 世界"))
+                       (and (not (s/contains text "cp=65001")) (s/contains text "llo ")
+                            (not (s/contains text "héllo 世界")))
+                       "runtime: nothing calls SetConsoleOutputCP, SetConsoleCP or WriteConsoleW and the image carries no UTF-8 manifest, so a console in code page 437 mangles every multi-byte character the program prints, and read-line mangles what a user types. The console mode also lacks ENABLE_VIRTUAL_TERMINAL_PROCESSING"
+                       (saw p))
+              (chk-known "windows console speaks UTF-8, ACR"
+                (and (fx= (at a 0) 0) (s/contains (at a 1) "héllo 世界"))
+                (and (fx= (at a 0) 0) (s/contains (at a 1) "llo ") (not (s/contains (at a 1) "héllo 世界")))
+                "runtime: the ACR dirty-I/O console path writes the same UTF-8 bytes to the same untold console"
+                (saw a))))))))))
+
+;;; Setup ----------------------------------------------------------------------------------------------
+
+;; Reason the Windows half cannot run, or "".
+(def- win-gap ((rig Rig)) -> str !fs-ro
+  (cond
+    ((not (sh/exec-p (rig-wine rig))) "wine not found (set ALIEN_WINE)")
+    ((equal (rig-link-kind rig) "") "neither lld-link with ALIEN_WIN_LIBS nor the mingw linker was found")
+    (t "")))
+
+;; Import libraries beside lld-link, keeping synchronization.lib only when it is really there.
+(def- lld-libs ((dir str)) -> (list str) !fs-ro
+  (append (list "kernel32.lib" "ws2_32.lib" "bcrypt.lib")
+          (if (sh/file-p (cat dir "/synchronization.lib")) (list "synchronization.lib") nil)))
+
+;; Pick a linker: lld-link when its libraries are named, else the mingw linker and its import libraries.
+(def- pick-linker () -> (list any) (!fs-ro !exec)
+  (let* ((lld (first-exe (list (sh/getenv "ALIEN_LLD_LINK") (sh/which "lld-link"))))
+         (dir (sh/getenv-or "ALIEN_WIN_LIBS" ""))
+         (ld (first-exe (list (sh/which "x86_64-w64-mingw32-ld"))))
+         (libs (mingw-import-libs (first-exe (list (sh/which "x86_64-w64-mingw32-gcc")))
+                                  (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil)))
+    (cond
+      ((and (not (equal lld "")) (sh/file-p (cat dir "/kernel32.lib"))) (list "lld" lld (lld-libs dir) dir))
+      ((and (not (equal ld "")) (pairp libs)) (list "mingw" ld libs ""))
+      (t (list "" "" nil "")))))
+
+;; Link the Windows tools, boot a private Wine prefix with drive T: and share \\srv\share, and run every
+;; Windows check. Whatever happens after the first Wine process starts, its server is stopped.
+(def- win-half ((rig Rig) (baseline str)) -> (list i64) (!io !fs-ro !fs !exec !try)
+  (let* ((dir (rig-dir rig))
+         (dos (cat (cdr (car (rig-env rig))) "/dosdevices"))
+         (server (cat (sh/dirname (or (sh/realpath (rig-wine rig)) (rig-wine rig))) "/wineserver")))
+    (build-tool rig "launcher" "win64_console_launcher")
+    (build-tool rig "probe" "win64_console_probe")
+    (build-tool rig "sh" "win64_console_sh")
+    (sh/mkdir-p (cat dir "/sub/deep"))
+    (sh/mkdir-p (cdr (car (rig-env rig))))
+    (unwind-protect
+      (let* ((boot (win rig nil (list "cmd" "/c" "exit 0") ""))
+             (share (sh/mkdir-p (cat dos "/unc/srv/share/a")))
+             (drive (sh/exec-cmd (list "ln" "-s" "--" dir (cat dos "/t:")) "")))
+        (if (not (and (fx= (at boot 0) 0) share (fx= (at drive 0) 0)))
+          (chk "Wine setup" nil (cat (saw boot) " | " (saw drive)))
+          (->> (win-launcher rig)
+            (add-res (win-launcher-edges rig))
+            (add-res (win-variant rig baseline (variants) (list 0 0 0 0)))
+            (add-res (win-env rig))
+            (add-res (win-sh rig))
+            (add-res (win-acr-env rig ""))
+            (add-res (win-console rig)))))
+      (sh/exec-in-dir dir (rig-env rig) (list server "-k") ""))))
+
+;; Build every child, then run what this host can run.
+(def- run-all ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec !try)
+  (let* ((dir (rig-dir rig))
+         (child (fixture rig "win64_console_child"))
+         (_m (sh/mkdir-p dir))
+         (_l (build-variants rig "child" child nil (variants)))
+         (_s (build-one rig (fixture rig "win64_console_sh") "stock" "-O2" nil (cat (rig-tmp rig) "/sh-linux")))
+         (baseline (at (run-linux (cat (rig-tmp rig) "/child-stockO2") (list "cli") "") 1))
+         (linux (add-res (skip-rule) (add-res (linux-variant rig baseline (variants) (list 0 0 0 0)) (linux-sh rig))))
+         (_w (build-variants rig "child" child t (variants)))
+         (built (chk "windows stock and ACR children compile at -O1 and -O2" t ""))
+         (gap (win-gap rig)))
+    (add-res linux
+      (add-res built
+        (if (equal gap "")
+          (win-half rig baseline)
+          (add-res (win-acr-env rig gap) (skp "windows console, argv and environment under Wine" gap)))))))
+
+;; Entry point: one private scratch directory and one private Wine prefix.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((repo (sh/getenv-or "ALIEN_REPO" (sh/cwd)))
+         (wine (first-exe (list (sh/getenv "ALIEN_WINE") (sh/getenv "WINE") (sh/which "wine"))))
+         (linker (pick-linker)))
+    (print "=== Windows console, argv, UTF-8 I/O and environment, against Linux ===")
+    (sh/with-temp-dir "alien-win64-console"
+      (lambda ((tmp str))
+        (let* ((rig (make-rig repo tmp (cat tmp "/t") wine
+                              (list (cons "WINEPREFIX" (cat tmp "/prefix")) (cons "WINEDEBUG" "-all"))
+                              (nth 0 linker) (nth 1 linker) (nth 2 linker) (nth 3 linker)))
+               (tot (run-all rig))
+               (refused (and (fx> (nth 2 tot) 0)
+                             (skips-forbidden-p (not (null (member "--no-skip" (sys-argv)))) (no-skip-mode-p) (sh/getenv-or "CI" "")
+                                                (sh/exec-p wine) (not (equal (nth 0 linker) "")))))
+               (bad (or refused (fx> (nth 1 tot) 0))))
+          (print (cat "=== SUMMARY: PASS=" (str (nth 0 tot)) " FAIL=" (str (nth 1 tot))
+                      " SKIP=" (str (nth 2 tot)) " KNOWN=" (str (nth 3 tot)) " ==="))
+          (if refused (print "[FAIL] --no-skip, ALIEN_NO_SKIP or CI forbids skipping the checks above") nil)
+          (print (cat (cond (bad "FAILED")
+                            ((fx> (nth 2 tot) 0) "PASSED-WITH-SKIPS")
+                            (t "PASSED"))
+                      " win64_console_argv_test"))
+          (if bad 1 0))))))

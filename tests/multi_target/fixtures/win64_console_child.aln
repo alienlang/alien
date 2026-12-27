@@ -1,0 +1,134 @@
+;;; tests/multi_target/fixtures/win64_console_child.aln -- console and argv probe for every runtime
+;;; Run by platforms/win64_console_argv_test.aln on Linux and on Windows, stock and ACR, at -O1 and -O2.
+;;; The first argument picks a mode. Arguments and input lines come back as lengths and hex, so that a
+;;; mangled code page, a lost carriage return or a split UTF-8 sequence cannot hide inside the report.
+
+(import cli :as cli)
+(import str :as s)
+
+;; One string as its byte length and hex, or nil.
+(def- dump-one ((x (? str))) -> str
+  (if (null x) "nil" (cat (str (len x)) ":" (s/bytes-to-hex x))))
+
+;; Print one dumped string per line.
+(def- dump ((xs (list str))) -> i64 !io
+  (if (null xs) 0 (progn (print (dump-one (car xs))) (dump (cdr xs)))))
+
+;; Read and dump n lines, plus one more, so that end of input is part of the answer.
+(def- dump-lines ((n i64)) -> i64 !io
+  (print (dump-one (read-line)))
+  (if (fx<= n 0) 0 (dump-lines (fx- n 1))))
+
+;; Run until the clock passes end, for a launcher that must give up on a child first.
+(def- spin ((end int)) -> i64 !io
+  (if (> (sys-time-ns) end) 0 (spin end)))
+
+;; Hex of a byte vector.
+(def- vec-hex ((v u8-vec) (i i64) (acc (list str))) -> str
+  (if (fx>= i (u8-vec-len v)) (bytes-concat (reverse acc))
+    (vec-hex v (fx+ i 1) (cons (s/bytes-to-hex (bytes-byte (u8-vec-ref v i))) acc))))
+
+;; Drain standard input in deliberately small raw reads and dump every byte.
+(def- dump-raw ((acc (list str)) (total i64)) -> i64 (!io !fs-ro)
+  (let ((v (sys-fd-read-bytes 0 7)))
+    (if (fx= (u8-vec-len v) 0)
+      (progn (print (cat (str total) ":" (bytes-concat (reverse acc)))) 0)
+      (dump-raw (cons (vec-hex v 0 nil) acc) (fx+ total (u8-vec-len v))))))
+
+;; Write s to fd one byte at a time, which splits every multi-byte character across writes.
+(def- write-bytes-slowly ((fd i64) (text str) (i i64)) -> i64 (!io !fs)
+  (if (fx>= i (len text)) 0
+    (progn (sys-fd-write-bytes fd text i 1) (write-bytes-slowly fd text (fx+ i 1)))))
+
+;; Alternating numbered blocks on both output streams. Each block is far larger than a pipe buffer, so
+;; a reader that waits for the process before draining would deadlock rather than quietly truncate.
+(def- write-big ((i i64)) -> i64 (!io !fs)
+  (if (fx>= i 16) 0
+    (let ((block (s/repeat (cat "block-" (str i) "-héllo-世界-0123456789\r\n") 512)))
+      (sys-fd-write-bytes 1 block 0 (len block))
+      (sys-fd-write-bytes 2 (cat "E" (str i) "\n") 0 (fx+ 2 (len (str i))))
+      (write-big (fx+ i 1)))))
+
+;; Numbered lines alternating between the streams, for order on one shared handle.
+(def- write-mix ((i i64)) -> i64 !io
+  (if (fx>= i 40) 0
+    (progn
+      (print (cat "o" (str i)))
+      (print-err (cat "e" (str i)))
+      (write-mix (fx+ i 1)))))
+
+;; Option specifications shared by the cli cases.
+(def- specs () -> (list any)
+  (list (list "name" 'str "n" nil "a name")
+        (list "count" 'pos-int "c" 1 "how many")
+        (list "verbose" 'flag "v" t "speak up")
+        (list "tag" 'multi-str nil nil "repeatable")
+        (list "ratio" 'f64 nil nil "a ratio")
+        (list "jobs" 'int "j" nil "may be negative")))
+
+;; The fields of one parse, or its error. A map prints opaquely, and the test wants the values.
+(def- parsed ((args (list str))) -> any
+  (let ((r (cli/parse-args args (specs))))
+    (if (cli/ok-p r)
+      (let ((m (cdr r)))
+        (list (get m "name") (get m "count") (get m "verbose") (get m "tag") (get m "ratio")
+              (get m "jobs") (get m "help") (get m "_pos")))
+      r)))
+
+;; Everything lib/cli and the line helpers of lib/str say about the awkward spellings a Windows command
+;; line and a CRLF file actually produce. There is no terminal, log, progress or colour module in lib/,
+;; so this is the whole CLI surface, and it must say the same thing whatever the environment claims.
+(def- cli-report () -> i64 !io
+  (print (format-sexp
+           (list (parsed (list "--name" ""))
+                 (parsed (list "--name=héllo" "--count" "3" "--tag" "a" "--tag" "b c" "pos" "--" "--notopt" "-x" ""))
+                 (parsed (list "--no-verbose" "-j-4" "--ratio=1.5e2" "C:\\dir\\"))
+                 (parsed (list "-n" "--"))
+                 (parsed (list "--name="))
+                 (parsed (list "--unknown" "x"))
+                 (parsed (list "--count" "0"))
+                 (parsed (list "--count" "3\r"))
+                 (parsed (list "--name" "x\r"))
+                 (parsed (list "/" "/flag" "-" ""))
+                 (parsed (list "--help"))
+                 (parsed (list "-h"))
+                 (parsed (list "-vtrue"))
+                 (parsed (list "--count=99999999999999999999999"))
+                 (s/split-lines "a\r\nb\nc\rd\r\n\r\nlast\r")
+                 (s/split-lines "")
+                 (s/split-lines "\r\n")
+                 (s/split-lines "one\r\ntwo\r\n")
+                 (s/split-ws "  a\r\n\tb  c\r")
+                 (s/trim "\r\n x \r\n")
+                 (s/rstrip-nl "x\r\n\r\n")
+                 (s/blank-p "\r\n\t"))))
+  (print "USAGE-BEGIN")
+  (print (cli/format-usage "C:\\tools\\app.exe" "Does a thing." (specs)))
+  (print "USAGE-END")
+  0)
+
+;; Entry point: the first argument is the mode.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !try)
+  (let* ((av (sys-argv)) (mode (if (pairp (cdr av)) (cadr av) "")))
+    (cond
+      ((equal mode "argv") (dump (cdr (cdr av))))
+      ((equal mode "argvall") (dump av))
+      ((equal mode "cliargs") (dump (cli-args)))
+      ((equal mode "exit") (int (car (cdr (cdr av)))))
+      ((equal mode "error") (progn (error "boom-42") 0))
+      ((equal mode "div") (fx/ 1 0))
+      ((equal mode "lines") (dump-lines 8))
+      ((equal mode "raw-in") (dump-raw nil 0))
+      ((equal mode "utf")
+       (progn
+         (write-bytes-slowly 1 "héllo 世界 привет 🎉\r\n" 0)
+         (write-bytes-slowly 2 "stderr: café 日本語 🎉\n" 0)
+         0))
+      ((equal mode "big") (write-big 0))
+      ((equal mode "mix") (write-mix 0))
+      ((equal mode "cli") (cli-report))
+      ((equal mode "spin") (spin (+ (sys-time-ns) 60000000000)))
+      ((equal mode "hello") (progn (print "héllo 世界") 0))
+      ;; An unknown mode still dumps everything, because a shifted command line is one of the things
+      ;; under test and it puts the program name where the mode should be.
+      (t (progn (dump av) 9)))))
