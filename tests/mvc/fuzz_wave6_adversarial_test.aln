@@ -520,6 +520,51 @@
           (smtp-chaos-conn fd (car scenarios))
           (smtp-chaos-server listener (cdr scenarios)))))))
 
+;; Serve one SMTP session: send each (expected-command reply) reply only after that exact command (an empty one stands for
+;; any), and close early otherwise.
+(def- smtp-strict-conn ((fd i64) (steps (list (pair str str)))) -> bool !io
+  (if (null steps) (progn (net/acr-tcp-close fd) t)
+    (let ((cmd (net/acr-tcp-read-opt fd 4096 1000)) (want (car (car steps))))
+      (if (or (null cmd) (and (not (equal want "")) (not (equal cmd (cat want "\r\n"))))) (progn (net/acr-tcp-close fd) nil)
+        (progn (net/acr-tcp-write-opt fd (cdr (car steps)) 1000) (smtp-strict-conn fd (cdr steps)))))))
+
+;; Accept one connection per session.
+(def- smtp-strict-server ((listener i64) (sessions (list (list (pair str str))))) -> bool (!io !actors)
+  (if (null sessions) t
+    (let ((fd (net/acr-tcp-accept-opt listener 4000)))
+      (if (null fd) nil
+        (progn (net/acr-tcp-write-opt fd "220 mail.local\r\n" 1000) (smtp-strict-conn fd (car sessions))
+               (smtp-strict-server listener (cdr sessions)))))))
+
+;; The credentials on the wire: AUTH PLAIN and AUTH LOGIN send exactly these lines, and a server that wants another
+;; password gets no mail.
+(def- mail-smtp-auth-lines () -> i64 (!io !actors !fs-ro !try)
+  (let* ((sock (need "smtp-auth-listen" (net/acr-tcp-listen-opt 0)))
+         (listener (car sock)) (port (cdr sock))
+         (em (must "smtp-auth-em" (mc/mail-build (mk-draft "s@example.com" (list "t@example.com") nil nil "Hi" nil) "Hello" nil)))
+         (jpay (must "smtp-auth-jpay" (mc/mail-build-job-payload "mail" "send" em "Thu, 01 Jan 1970 00:00:00 +0000" "<m2@example.com>"
+                                                                 "idem-auth" 3 0)))
+         (deliv (must "smtp-auth-deliv" (mc/mail-decode-job-payload (mc/mailjobpayload-payload-json jpay))))
+         (tail (list (cons "" "250 OK\r\n") (cons "" "250 OK\r\n") (cons "" "354 Go\r\n") (cons "" "250 Queued\r\n")))
+         (plain "AUTH PLAIN AG1haWxlckBleGFtcGxlLmNvbQBwKy9zIHcwcmR+Pj89JQ==")
+         (sessions (list (cons (cons "" "250 OK\r\n") (cons (cons plain "235 OK\r\n") tail))
+                         (cons (cons "" "250 OK\r\n")
+                               (cons (cons "AUTH LOGIN" "334 VXNlcm5hbWU6\r\n")
+                                     (cons (cons "bWFpbGVyQGV4YW1wbGUuY29t" "334 UGFzc3dvcmQ6\r\n") (cons (cons "cCsvcyB3MHJkfj4/PSU=" "235 OK\r\n") tail))))
+                         (cons (cons "" "250 OK\r\n") (cons (cons plain "235 OK\r\n") tail))))
+         (_srv (spawn (lambda () -> bool (smtp-strict-server listener sessions)) nil))
+         (user "mailer@example.com") (pass "p+/s w0rd~>?=%")
+         (via (lambda ((auth mail/SmtpAuth)) -> mail/MailTransport
+                (mail/SmtpTransport (mail/make-smtpcfg "127.0.0.1" port "client.local" (mail/SmtpTlsPlainLoopback t) auth 1500))))
+         (r1 (mail/mail-send! (via (mail/SmtpAuthPlain user pass)) deliv "idem-a1" 1 1700000000))
+         (r2 (mail/mail-send! (via (mail/SmtpAuthLogin user pass)) deliv "idem-a2" 1 1700000000))
+         (r3 (mail/mail-send! (via (mail/SmtpAuthPlain user (cat pass "x"))) deliv "idem-a3" 1 1700000000)))
+    (net/acr-tcp-close listener)
+    (chk "smtp-auth-plain-line" (match r1 ((job/JobExecOk) t) (_ nil)))
+    (chk "smtp-auth-login-lines" (match r2 ((job/JobExecOk) t) (_ nil)))
+    (chk "smtp-auth-wrong-password" (match r3 ((job/JobExecOk) nil) (_ t)))
+    3))
+
 ;; Exercise live SMTP chaos: STARTTLS fail-closed, response smuggling, multiline code mismatch, 5xx DLQ vs 4xx retry.
 (def- fuzz-mail-smtp-chaos () -> i64 (!io !actors !fs-ro !try)
   (let* ((sock (need "smtp-listen" (net/acr-tcp-listen-opt 0)))
@@ -952,7 +997,7 @@
          (c3 (fuzz-storage-static tv))
          (c4 (fuzz-storage-live root))
          (c5 (fuzz-mail-static tv))
-         (c6 (fuzz-mail-smtp-chaos))
+         (c6 (fx+ (fuzz-mail-smtp-chaos) (mail-smtp-auth-lines)))
          (c7 (fuzz-telemetry-and-dev root))
          (c8 (fuzz-transport-static tv))
          (c9 (fuzz-transport-live root)))

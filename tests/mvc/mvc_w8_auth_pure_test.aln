@@ -26,6 +26,7 @@
 (import mvc.auth_core :as ac)
 (import mvc.auth_mfa_core :as mf)
 (import mvc.auth_oidc :as ao)
+(import uri :as uri)
 (import mvc_test_kit :only (chk must bs u32 ok-p))
 
 ;; True iff body is indexed as a JWKS document.
@@ -722,6 +723,40 @@
          (funcall same (cat k1 "," (funcall key s2 ",\"kid\":\"k1\"")) (funcall tok s2 ",\"kid\":\"k1\"") "OK s")
          (funcall same k1 (funcall tok s1 ",\"kid\":\"k1\",\"cty\":\"JWT\"") "oidc: nested JWT refused (cty=JWT)"))))
 
+;; True iff s ends in tail.
+(def- ends-in-p ((s str) (tail str)) -> bool
+  (let ((k (fx- (len s) (len tail)))) (and (fx>= k 0) (string-eq-at s k tail))))
+
+;; True iff both ways to send a client secret encode sec as the general URI encoders do, errors included.
+(def- secret-sent-as-p ((disc oidc/OidcDiscovery) (cli oidc/OidcClientCfg) (sec str)) -> bool
+  (let* ((ver "verifier-0123456789abcdef0123456789abcdef01234")
+         (want (match (uri/uri-encode-component sec)
+                 ((res/Ok e) (res/Ok (cat "Basic " (crypto/base64-encode (cat "cid:" e))))) ((res/Err e) (res/Err e))))
+         (post (ao/oidc-token-request (ao/make-oidcprovider "idp" disc cli (ao/ClientSecretPost sec) (list "RS256") nil) "code" ver))
+         (field (uri/uri-query-encode (list (cons "client_secret" sec)) 'form)))
+    (and (equal (ao/oidc-basic-auth "cid" sec) want)
+         (match field
+           ((res/Ok f) (match post ((res/Ok p) (ends-in-p (cdr p) (cat "&client_id=cid&" f))) ((res/Err _) nil)))
+           ((res/Err e) (equal post (res/Err e)))))))
+
+;; Every byte value at the start, in the middle and at the end of a secret.
+(def- secret-bytes-p ((disc oidc/OidcDiscovery) (cli oidc/OidcClientCfg) (c i64)) -> bool
+  (or (fx>= c 256)
+      (let ((x (bs (list c))))
+        (and (secret-sent-as-p disc cli (cat x "aZ")) (secret-sent-as-p disc cli (cat "a:" x "-9")) (secret-sent-as-p disc cli (cat "~* " x))
+             (secret-bytes-p disc cli (fx+ c 1))))))
+
+;; Secrets of n..300 characters, some escaped, across the block size of the encoder.
+(def- secret-sizes-p ((disc oidc/OidcDiscovery) (cli oidc/OidcClientCfg) (n i64)) -> bool
+  (or (fx> n 300)
+      (and (secret-sent-as-p disc cli (sub (crypto/base64-encode (crypto/sha512 (cat "s" (str n)))) 0 (if (fx> n 80) 80 n)))
+           (secret-sent-as-p disc cli (repeat-to "ab+/ c%~*" n ""))
+           (secret-sizes-p disc cli (fx+ n 1)))))
+
+;; The first n bytes of s repeated.
+(def- repeat-to ((s str) (n i64) (acc str)) -> str
+  (if (fx>= (len acc) n) (sub acc 0 n) (repeat-to s n (cat acc s))))
+
 ;; Wave 16 hostile-input regressions for mvc.auth_oidc (provider mix-up, PKCE, email, kid, flow wrap, link decisions).
 (def- test-wave16-oidc () -> bool
   (let* ((pol (whc/make-ssrfpolicy nil (list 443) nil 0 nil))
@@ -770,6 +805,15 @@
     (chk "w16 oidc-basic-auth rejects empty id or secret with exact error"
       (and (equal (ao/oidc-basic-auth "" "sec") (res/Err "oidc: empty basic auth credentials"))
            (equal (ao/oidc-basic-auth "cid" "") (res/Err "oidc: empty basic auth credentials"))))
+    (chk "client secret on the wire, known answers"
+      (and (equal (ao/oidc-basic-auth "cid" "p+/s w0rd~*:%=") (res/Ok "Basic Y2lkOnAlMkIlMkZzJTIwdzByZH4lMkElM0ElMjUlM0Q="))
+           (match (ao/oidc-token-request (ao/make-oidcprovider "idp" disc cli (ao/ClientSecretPost "p+/s w0rd~*:%=") (list "RS256") nil) "code" ver)
+             ((res/Ok p) (ends-in-p (cdr p) "&client_id=cid&client_secret=p%2B%2Fs+w0rd%7E*%3A%25%3D")) ((res/Err _) nil))))
+    (chk "client secret: every byte value, as the URI encoders" (secret-bytes-p disc cli 0))
+    (chk "client secret: sizes 1..300, as the URI encoders" (secret-sizes-p disc cli 1))
+    (chk "client secret: size limit"
+      (and (secret-sent-as-p disc cli (repeat-to (repeat-to "a" 4096 "") 65536 "")) (secret-sent-as-p disc cli (repeat-to (repeat-to "a" 4096 "") 65537 ""))
+           (secret-sent-as-p disc cli (repeat-to (repeat-to ":" 4096 "") 21846 ""))))
     (chk "w16 oidc-start-url pins flow provider"
       (and (ok-p (ao/oidc-start-url p-pub fl-ok))
            (equal (ao/oidc-start-url p-pub fl-bad) (res/Err "oidc: provider mismatch"))))
