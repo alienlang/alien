@@ -454,6 +454,53 @@
        (print (cat "[FAIL] wrong raise in " label ": " (str (at tr 1))))
        nil))))
 
+;; True when s[i..] holds only characters of the standard Base64 alphabet, without '='.
+(def- std-chars-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (and (fx>= (string-find "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" (sub s i (fx+ i 1)) 0) 0)
+           (std-chars-p s (fx+ i 1)))))
+
+;; Model of the unpadded decoder with its exact error texts: the length first, then any character outside the alphabet
+;; ('=' is one, at every place), then unused bits. The bytes come from the padded general codec.
+(def- nopad-model ((s str)) -> (res/Result str str)
+  (let ((rem (fxand (len s) 3)))
+    (cond
+      ((fx= rem 1) (res/Err "argon2: invalid base64 length"))
+      ((not (std-chars-p s 0)) (res/Err "argon2: invalid base64 character"))
+      (t (match (c/base64-decode (cat s (if (fx= rem 0) "" (sub "==" 0 (fx- 4 rem)))))
+           ((res/Ok d) (res/Ok d)) ((res/Err _) (res/Err "argon2: non-canonical base64 trailing bits")))))))
+
+;; True when the unpadded decoder and the model give the same bytes or the same error text for s and for every longer text
+;; of up to n characters made of "AB=!".
+(def- nopad-words ((s str) (n i64)) -> bool
+  (and (equal (a2/b64-std-nopad-decode s) (nopad-model s))
+       (or (fx>= (len s) n)
+           (and (nopad-words (cat s "A") n) (nopad-words (cat s "B") n) (nopad-words (cat s "=") n) (nopad-words (cat s "!") n)))))
+
+;; True when b64 fails with the text want in the decoder, and in a PHC string as the salt and as the hash.
+(def- nopad-err ((b64 str) (want str)) -> bool
+  (let ((pre "$argon2id$v=19$m=16,t=1,p=1$") (ok "AAAAAAAAAAAAAAAAAAAAAA"))
+    (and (equal (a2/b64-std-nopad-decode b64) (res/Err want))
+         (match (a2/argon2-phc-parse (cat pre b64 "$" ok)) ((res/Err e) (equal e want)) ((res/Ok _) nil))
+         (match (a2/argon2-phc-parse (cat pre ok "$" b64)) ((res/Err e) (equal e want)) ((res/Ok _) nil)))))
+
+;; nopad-err for every text of xs.
+(def- nopad-errs ((xs (list str)) (want str)) -> bool
+  (or (null xs) (and (nopad-err (car xs) want) (nopad-errs (cdr xs) want))))
+
+;; True when the unpadded decoder agrees with the model, error texts included, for every byte value at every place p.. of s.
+(def- nopad-grid ((s str) (p i64) (ch i64)) -> bool
+  (cond ((fx>= p (len s)) t) ((fx>= ch 256) (nopad-grid s (fx+ p 1) 0))
+        (t (let ((x (cat (sub s 0 p) (bytes-byte ch) (sub s (fx+ p 1) (len s)))))
+             (and (equal (a2/b64-std-nopad-decode x) (nopad-model x)) (nopad-grid s p (fx+ ch 1)))))))
+
+;; True when texts of every length n.. up to 80 encode as the general codec does, without the padding, and decode again.
+(def- nopad-lengths ((n i64)) -> bool
+  (or (fx> n 80)
+      (let* ((x (sub (cat (c/sha512 "a") (c/sha512 "b")) 0 n)) (e (ok! (a2/b64-std-nopad-encode x))) (p (c/base64-encode x))
+             (k (string-find p "=" 0)))
+        (and (equal e (if (fx< k 0) p (sub p 0 k))) (equal (ok! (a2/b64-std-nopad-decode e)) x) (nopad-lengths (fx+ n 1))))))
+
 ;; Verify Wave-11 Argon2 PHC, raw KDF parameter bounds, non-canonical Base64, and BLAKE2b hostile regressions.
 (def- run-argon2-wave11-regressions () -> bool (!io)
   (let* ((lim (a2/argon2-limits 64 4 4 64 4096))
@@ -502,6 +549,22 @@
         (a2/b64-std-nopad-decode "AB"))
       (check-err-has "phc b64 trailing bits 3-char" "non-canonical"
         (a2/b64-std-nopad-decode "AAB"))
+      (nopad-lengths 0)
+      (nopad-grid "QUJDREVG" 0 0)
+      (nopad-grid "QUJDREU" 0 0)
+      (nopad-grid "QUJDRA" 0 0)
+      (nopad-grid "QUJDREVGRw" 0 0)
+      (nopad-grid "QUJDREVGR0g" 0 0)
+      (nopad-words "" 8)
+      ;; '=' that closes a full group before the end is a wrong character, not padding.
+      (nopad-errs (list "AAA=AA" "AA==AA" "AAA=AAA" "AA==AAA" "QUJDRA==QUI" "QUJDREU=QQ" "AAAAAAA=AA" "AAA=AAAAAA" "AAA=AAAB")
+                  "argon2: invalid base64 character")
+      (nopad-errs (list "QUJDRB" "QUJDREV" "QUJDREVGRx" "QUJDREVGR0h") "argon2: non-canonical base64 trailing bits")
+      ;; A wrong character is reported before unused bits, wherever it is.
+      (check-err-has "phc b64 wrong character before unused bits" "invalid base64 character"
+        (a2/b64-std-nopad-decode "A!AAAB"))
+      (check-err-has "phc b64 text that its own '=' would complete" "invalid base64 character"
+        (a2/b64-std-nopad-decode "AA="))
       (check-err-has "phc b64 '=' padding rejected" "invalid base64"
         (a2/b64-std-nopad-decode "AAAA="))
       (check-err-has "phc b64 len mod 4 == 1" "invalid base64 length"
