@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Linux periodic audio harness builds with Clang 23 RealtimeSanitizer again. Its `[[clang::nonblocking]]`
+  attribute sat before the declaration, where Clang 23 refuses a function-type attribute, so the harness now puts
+  it after the parameter list. Plain Clang and GCC objects stay byte-identical, while the sanitizer run passes the
+  real kernels and still catches a callback that calls `malloc`.
 - The Android and Apple audio certification smoke harnesses now get their signal, 512-frame parity plan,
   block formatting, render energy, `--w3-size` parsing, and frame-pointer backtrace verdicts from one
   shared Typed Alien-S leaf module. C keeps only the kernel function-pointer tables, the callee-saved
