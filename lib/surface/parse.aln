@@ -13,10 +13,6 @@
 
   ;; ---- Utility helpers ----
 
-  ;; Returns t iff v is a parser error vector #(err msg).
-  (def- err-p ((v any)) -> bool
-    (and (vecp v) (fx= (len v) 2) (eq (at v 0) 'err)))
-
   ;; Sequential binding macro with (:try var expr) error propagation.
   (defmacro p-let* (bindings body)
     (let ((go (lambda (self bs)
@@ -28,7 +24,7 @@
                       (let ((v (car (cdr b)))
                             (e (car (cdr (cdr b)))))
                         (list 'let (list (list v e))
-                              (list 'if (list 'err-p v) v rest)))
+                              (list 'if (list 'pt/p-err-p v) v rest)))
                       (list 'let (list b) rest)))))))
       (go go bindings)))
 
@@ -709,76 +705,54 @@
         (vec (at en 0) (at en 1) (at en 2) (at en 3) (at en 4) (at en 5)
              (at en 6) (at en 7) (at en 8) (append-list cur semi-trail) (fxor (at en 10) 2097152)))))
 
+  ;; Parses a declaration that contributes one node and leaves loop state unchanged.
+  (def- parse-single-decl ((ps any) (env any) (kw str) (is-public-const bool)) -> any
+    (cond
+      ((or is-public-const (equal kw "const")) (parse-const-decl ps env is-public-const))
+      ((equal kw "struct") (parse-struct-decl ps env))
+      ((equal kw "enum") (parse-enum-decl ps env))
+      ((or (equal kw "newtype") (equal kw "type")) (parse-type-or-newtype ps env kw))
+      ((equal kw "trait") (parse-trait-decl ps env))
+      ((equal kw "impl") (parse-impl-decl ps env))
+      ((equal kw "import") (parse-import-decl ps))
+      ((equal kw "export") (parse-export-decl ps env))
+      ((equal kw "extern") (parse-extern-decl ps env))
+      ((equal kw "sexp")
+       (p-let* ((:try rs (pt/parse-sexp-escape ps ""))
+                (ps-a (at rs 1))
+                (has-semi (eq (pt/ps-kind ps-a) 'semi))
+                (en (if has-semi (sexp-attach-semi-trail (at rs 0) (pt/ps-trail ps-a)) (at rs 0))))
+         (vec (pl/p-emit en) (if has-semi (pt/ps-next ps-a) ps-a))))
+      (t (pt/p-fail ps (cat "unexpected token '" (pt/ps-text ps) "' at top level")))))
+
   ;; Parses a sequence of top-level or module-level declarations returning #(pnodes recs-rev used1 pidx1 ps1).
   (def- parse-decls-loop ((ps any) (env any) (stop-rbrace bool) (fn-sk sym) (mod-map any)
                           (items (list any)) (recs (list any)) (used any) (pidx any) (cache4 any)) -> any
-    (let ((k (pt/ps-kind ps)))
+    (let* ((k (pt/ps-kind ps))
+           (kw (if (eq k 'ident) (pt/ps-text ps) ""))
+           (pub-p (equal kw "pub"))
+           (pub-kw (if pub-p
+                     (let ((tok (pt/ps-peek1-tok ps))) (if (eq (lx/tok-kind tok) 'ident) (lx/tok-text tok) ""))
+                     "")))
       (cond
         ((or (eq k 'eof) (and stop-rbrace (eq k 'rbrace)))
          (vec (reverse items) recs used pidx ps))
-        ((and (pt/ps-is-kw ps "pub") (pt/ps-is-kw (pt/ps-next ps) "fn"))
-         (p-let* ((:try rf (parse-fn-decl ps env t fn-sk used pidx cache4)))
+        ((or (equal kw "fn") (equal pub-kw "fn") (equal kw "test"))
+         (p-let* ((:try rf (if (equal kw "test")
+                             (parse-test-decl ps env fn-sk used pidx cache4)
+                             (parse-fn-decl ps env pub-p fn-sk used pidx cache4))))
            (parse-decls-loop (at rf 4) env stop-rbrace fn-sk mod-map
                              (append-list (reverse (at rf 0)) items)
                              (append-list (at rf 1) recs) (at rf 2) (at rf 3) (at rf 5))))
-        ((pt/ps-is-kw ps "fn")
-         (p-let* ((:try rf (parse-fn-decl ps env nil fn-sk used pidx cache4)))
-           (parse-decls-loop (at rf 4) env stop-rbrace fn-sk mod-map
-                             (append-list (reverse (at rf 0)) items)
-                             (append-list (at rf 1) recs) (at rf 2) (at rf 3) (at rf 5))))
-        ((and (pt/ps-is-kw ps "pub") (pt/ps-is-kw (pt/ps-next ps) "const"))
-         (p-let* ((:try rc (parse-const-decl ps env t)))
-           (parse-decls-loop (at rc 1) env stop-rbrace fn-sk mod-map (cons (at rc 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "const")
-         (p-let* ((:try rc (parse-const-decl ps env nil)))
-           (parse-decls-loop (at rc 1) env stop-rbrace fn-sk mod-map (cons (at rc 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "test")
-         (p-let* ((:try rt (parse-test-decl ps env fn-sk used pidx cache4)))
-           (parse-decls-loop (at rt 4) env stop-rbrace fn-sk mod-map
-                             (append-list (reverse (at rt 0)) items)
-                             (append-list (at rt 1) recs) (at rt 2) (at rt 3) (at rt 5))))
-        ((pt/ps-is-kw ps "struct")
-         (p-let* ((:try rs (parse-struct-decl ps env)))
-           (parse-decls-loop (at rs 1) env stop-rbrace fn-sk mod-map (cons (at rs 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "enum")
-         (p-let* ((:try re (parse-enum-decl ps env)))
-           (parse-decls-loop (at re 1) env stop-rbrace fn-sk mod-map (cons (at re 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "newtype")
-         (p-let* ((:try rn (parse-type-or-newtype ps env "newtype")))
-           (parse-decls-loop (at rn 1) env stop-rbrace fn-sk mod-map (cons (at rn 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "type")
-         (p-let* ((:try rt (parse-type-or-newtype ps env "type")))
-           (parse-decls-loop (at rt 1) env stop-rbrace fn-sk mod-map (cons (at rt 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "trait")
-         (p-let* ((:try rt (parse-trait-decl ps env)))
-           (parse-decls-loop (at rt 1) env stop-rbrace fn-sk mod-map (cons (at rt 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "impl")
-         (p-let* ((:try ri (parse-impl-decl ps env)))
-           (parse-decls-loop (at ri 1) env stop-rbrace fn-sk mod-map (cons (at ri 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "module")
+        ((equal kw "module")
          (if stop-rbrace
            (pt/p-fail ps "nested 'module' declarations are not allowed")
            (p-let* ((:try rm (parse-module-decl ps (at (pl/env-fn-meta env) 6) mod-map used pidx)))
              (parse-decls-loop (at rm 4) env stop-rbrace fn-sk mod-map (cons (at rm 0) items)
                                (append-list (at rm 1) recs) (at rm 2) (at rm 3) cache4))))
-        ((pt/ps-is-kw ps "import")
-         (p-let* ((:try ri (parse-import-decl ps)))
-           (parse-decls-loop (at ri 1) env stop-rbrace fn-sk mod-map (cons (at ri 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "export")
-         (p-let* ((:try re (parse-export-decl ps env)))
-           (parse-decls-loop (at re 1) env stop-rbrace fn-sk mod-map (cons (at re 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "extern")
-         (p-let* ((:try rx (parse-extern-decl ps env)))
-           (parse-decls-loop (at rx 1) env stop-rbrace fn-sk mod-map (cons (at rx 0) items) recs used pidx cache4)))
-        ((pt/ps-is-kw ps "sexp")
-         (p-let* ((:try rs (pt/parse-sexp-escape ps ""))
-                  (ps-a (at rs 1))
-                  (has-semi (eq (pt/ps-kind ps-a) 'semi))
-                  (en (if has-semi (sexp-attach-semi-trail (at rs 0) (pt/ps-trail ps-a)) (at rs 0)))
-                  (ps-next (if has-semi (pt/ps-next ps-a) ps-a)))
-           (parse-decls-loop ps-next env stop-rbrace fn-sk mod-map
-                             (cons (pl/p-emit en) items) recs used pidx cache4)))
-        (t (pt/p-fail ps (cat "unexpected token '" (pt/ps-text ps) "' at top level"))))))
+        (t
+         (p-let* ((:try rd (parse-single-decl ps env kw (equal pub-kw "const"))))
+           (parse-decls-loop (at rd 1) env stop-rbrace fn-sk mod-map (cons (at rd 0) items) recs used pidx cache4))))))
 
   ;; ---- Public API ----
 
