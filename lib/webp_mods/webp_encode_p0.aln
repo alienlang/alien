@@ -299,13 +299,15 @@
       (t indices)))
 
   ;; Fast palette scan packing lpc=(count<<19)|(lp<<8)|lidx and mp-left=(max-p-probes) via shared pal-probe.
+  ;; Returns raw (values count colors indices rem) so ret_sroa never duplicates this 2 KB loop across callers.
   (def- pal-scan-go! ((raw u8-vec) (exact bool) (i i64) (end i64) (lu i64) (lpc i64)
-                      (mp-left i64) (dict !i64-vec) (colors !i32-vec) (indices !u8-vec) (rem i64)) -> PalRes
+                      (mp-left i64) (dict !i64-vec) (colors !i32-vec) (indices !u8-vec) (rem i64))
+                      -> (values i64 i32-vec u8-vec i64)
     (let ((count (fxshr lpc 19)))
       (cond
-        ((fx>= i end) (make-palres count colors indices rem))
-        ((fx<= rem 0) (make-palres -1 colors indices rem))
-        ((fx<= mp-left 0) (make-palres 0 colors indices rem))
+        ((fx>= i end) (values count colors indices rem))
+        ((fx<= rem 0) (values -1 colors indices rem))
+        ((fx<= mp-left 0) (values 0 colors indices rem))
         (t
          (let ((u (u8-vec-u32-at raw (fxshl i 2))))
            (if (fx= u lu)
@@ -320,8 +322,8 @@
                          (cost (if (fx= lp 1) nrun (fx* nrun lp))))
                     (pal-scan-go! raw exact i2 end lu lpc (fx- mp-left cost)
                                   dict colors (pal-fill-idx! indices i i2 (fxand lpc 255)) (fx- rem cost))))
-                 ((fx<= rem mp-left) (make-palres -1 colors indices 0))
-                 (t (make-palres 0 colors indices (fx- rem mp-left)))))
+                 ((fx<= rem mp-left) (values -1 colors indices 0))
+                 (t (values 0 colors indices (fx- rem mp-left)))))
              (let* ((nv32 (if (and (not exact) (fx= (fxand u 4278190080) 0))
                             0
                             (fxor (fxand u 4278255360) (fxor (fxshl (fxand u 255) 16) (fxand (fxshr u 16) 255)))))
@@ -336,14 +338,14 @@
                              (pal-probe dict (fxand (fx+ bkt 1) 1023) nv32 1 (if (fx< rem mp-left) rem mp-left)))))
                    (if (fx< pr 0)
                      (if (fx<= rem mp-left)
-                       (make-palres -1 colors indices 0)
-                       (make-palres 0 colors indices (fx- rem mp-left)))
+                       (values -1 colors indices 0)
+                       (values 0 colors indices (fx- rem mp-left)))
                      (let* ((tp (fxshr pr 10))
                             (slot (fxand pr 1023))
                             (e2 (if (fx= e0 0) 0 (i64-vec-ref dict slot))))
                        (if (fx= e2 0)
                          (if (fx= count 256)
-                           (make-palres 0 colors indices (fx- rem tp))
+                           (values 0 colors indices (fx- rem tp))
                            (let ((nv (if (fx>= nv32 2147483648) (fx- nv32 4294967296) nv32)))
                              (pal-scan-go! raw exact (fx+ i 1) end u
                                            (fxor (fxshl (fx+ count 1) 19) (fxor (fxshl tp 8) count))
@@ -358,7 +360,9 @@
   ;; Scans raw RGBA8 u8-vec directly for <= 256 unique ARGB words using 1-multiply modulo-2^32 Fibonacci hash.
   (def pal-loop ((raw u8-vec) (exact bool) (i i64) (n i64) (probes i64) (max-p i64) (dict !i64-vec)
                   (colors !i32-vec) (indices !u8-vec) (count i64) (rem i64)) -> PalRes
-    (pal-scan-go! raw exact i n -1 (fxor (fxshl count 19) 256) (fx- max-p probes) dict colors indices rem))
+    (bind ((c i64) (cl i32-vec) (ix u8-vec) (rm i64))
+      (pal-scan-go! raw exact i n -1 (fxor (fxshl count 19) 256) (fx- max-p probes) dict colors indices rem)
+      (make-palres c cl ix rm)))
 
   ;; Strided 512-sample palette pre-check bounded by pleft probes (zero n-byte indices alloc).
   ;; Returns remaining probes >= 0 on accept/inconclusive, or (-1 - remaining) < 0 when >256 colors are proved.
@@ -457,15 +461,14 @@
   (def- res-sad4-fn ((x i64) (y i64)) -> i64
     (if (fx< x -2147483649) (res-sad4-fn 0 0) (res-sad4 x y)))
 
-  ;; Shared non-acyclic fused predictor + Subtract-Green helper for presets 1..6 pa-m* (inlined at -O2, shared at -Os/Wasm32).
+  ;; Shared non-acyclic fused predictor + Subtract-Green helper for border rows (compact -Os/Wasm32).
   (def- sub-argb-sg-fn ((x i64) (y i64)) -> i64
     (if (fx< x -2147483649) (sub-argb-sg-fn 0 0) (sub-argb-sg x y)))
 
-  ;; Non-acyclic Mode 13 ClampAddSubtractHalf helper (shared across presets 1..6 pa-m13! to keep -Os/Wasm32 compact).
   (def- mix-half-fn ((a i64) (c i64)) -> i64
     (if (fx< a -2147483649) (mix-half-fn 0 0) (mix-half a c)))
 
-  ;; Unified forward predictor + Subtract-Green residual row for presets 1..6 (saves ~2 KB at -Os/Wasm32; Preset 0 uses tile-m*).
+  ;; Unified forward predictor + Subtract-Green residual row for presets 1..6 (inlines sub-argb-sg: zero per-pixel call).
   (def- pa-row! ((out !i32-vec) (mode i64) (src i32-vec) (w i64) (i i64) (end i64) (l i64) (tl i64)) -> !i32-vec
     (if (fx>= i end) out
       (let* ((px (i32-vec-ref src i))
@@ -478,7 +481,7 @@
                    ((fx= mode 11) (if (fx< (sad-argb-fn top tl) (sad-argb-fn l tl)) l top))
                    ((fx= mode 12) (mix-full-fn l top tl))
                    (t (mix-half-fn (avg-argb l top) tl)))))
-        (pa-row! (i32-vec-set out i (sub-argb-sg-fn px pr)) mode src w (fx+ i 1) end px top))))
+        (pa-row! (i32-vec-set out i (sub-argb-sg px pr)) mode src w (fx+ i 1) end px top))))
 
   ;; Exported forward predictor + Subtract-Green row adapters for presets 1..6 (delegate to shared pa-row!).
   (def pa-m0! ((src i32-vec) (i i64) (end i64) (out !i32-vec)) -> !i32-vec (pa-row! out 0 src 0 i end 0 0))
