@@ -158,22 +158,53 @@
   (def rc-display ((c str)) -> str
     (if (not (fx= (len c) 16)) "" (cat (sub c 0 4) "-" (sub c 4 8) "-" (sub c 8 12) "-" (sub c 12 16))))
 
+  ;; Codes are read without a branch or table lookup on a character by intent, at source level. The static check in
+  ;; secret_text_ct_test.aln reads compiler dumps at -O1 and -O2 for x86-64 and AArch64 of a copy with some parts
+  ;; replaced. That is close to but not the same as the shipped code, and -Os is not covered. This is no guarantee about
+  ;; timing. Treated as public: the length of the input and the verdict. Only `rc-public` makes it so, and the check
+  ;; replaces it.
+  (def- rc-public ((x i64)) -> i64 x)
+
+  ;; -1 when lo <= c <= hi, else 0.
+  (def- rc-in ((c i64) (lo i64) (hi i64)) -> i64 (fxxor (fxshr (fxor (fx- c lo) (fx- hi c)) 60) -1))
+
+  ;; new where the mask m is -1, old where it is 0.
+  (def- rc-pick ((m i64) (new i64) (old i64)) -> i64 (fxxor old (fxand m (fxxor old new))))
+
+  ;; Value 0..31 of the upper-case RFC 4648 base32 character c, or -1.
+  (def- rc-val ((c i64)) -> i64
+    (let ((letter (rc-in c 65 90)) (digit (rc-in c 50 55)))
+      (fxor (fxor (fxand letter (fx- c 65)) (fxand digit (fx- c 24))) (fxxor (fxor letter digit) -1))))
+
+  ;; Append the 5-bit groups of w from bit sh down as base32 characters.
+  (def- rc-push ((out !strbuf) (w i64) (sh i64)) -> !strbuf
+    (if (fx< sh 0) out
+      (let ((v (fxand (fxshr w sh) 31)))
+        (rc-push (strbuf-push-byte! out (fx- (fx+ v 65) (fxand (rc-in v 26 31) 41))) w (fx- sh 5)))))
+
+  ;; Read s[i..] in either case, skipping '-' and ' ': the last 16 characters are kept as two 40-bit halves, count is the
+  ;; number of characters and bad is not zero after a character outside the alphabet. The code, or nil.
+  (def- rc-scan ((s str) (i i64) (hi i64) (lo i64) (count i64) (bad i64)) -> (? str)
+    (if (fx>= i (len s))
+      (let ((code (strbuf-to-str (rc-push (rc-push (strbuf-new 16) hi 35) lo 35))))
+        (if (fx= (rc-public (fxor bad (fxxor count 16))) 0) code nil))
+      (let* ((b (byte s i)) (v (rc-val (fx- b (fxand (rc-in b 97 122) 32))))
+             (keep (fxxor (fxor (rc-in b 45 45) (rc-in b 32 32)) -1)))
+        (rc-scan s (fx+ i 1)
+          (rc-pick keep (fxor (fxshl (fxand hi 34359738367) 5) (fxshr lo 35)) hi)
+          (rc-pick keep (fxor (fxshl (fxand lo 34359738367) 5) (fxand v 31)) lo)
+          (fx+ count (fxand keep 1)) (fxor bad (fxand keep (fxshr v 60)))))))
+
   ;; Uppercase, drop '-' and spaces; exactly 16 base32 characters or nil (a failed, charged attempt).
   (def rc-normalize ((input str)) -> (? str)
-    (if (fx> (len input) 64) nil
-      (let ((s (rc-norm-loop (bytes-ascii-upcase input) 0 nil)))
-        (if (and (fx= (len s) 16) (rc-b32-p s 0)) s nil))))
+    (if (fx> (len input) 64) nil (rc-scan input 0 0 0 0 0)))
 
-  ;; Copy bytes of s from i, skipping '-' and ' '.
-  (def- rc-norm-loop ((s str) (i i64) (acc (list str))) -> str
-    (if (fx>= i (len s)) (bytes-concat (reverse acc))
-      (let ((b (byte s i)))
-        (rc-norm-loop s (fx+ i 1) (if (or (fx= b 45) (fx= b 32)) acc (cons (bytes-byte b) acc))))))
+  ;; Negative when s[i..] holds a character outside the upper-case base32 alphabet.
+  (def- rc-invalid ((s str) (i i64) (bad i64)) -> i64
+    (if (fx>= i (len s)) bad (rc-invalid s (fx+ i 1) (fxor bad (fxshr (rc-val (byte s i)) 60)))))
 
-  ;; True iff s[i..] is in the RFC 4648 base32 alphabet.
-  (def- rc-b32-p ((s str) (i i64)) -> bool
-    (or (fx>= i (len s))
-        (let ((b (byte s i))) (and (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 50) (fx<= b 55))) (rc-b32-p s (fx+ i 1))))))
+  ;; True iff s is in the upper-case base32 alphabet.
+  (def- rc-b32-p ((s str)) -> bool (fx= (rc-public (rc-invalid s 0 0)) 0))
 
   ;; HMAC-SHA256(k_rc, "aw8/rc/v2" || u64be uid || u64be gen || salt16 || code16).
   (def rc-digest ((k-rc str) (uid i64) (gen i64) (salt str) (code str)) -> str
@@ -193,7 +224,7 @@
 
   ;; Matched row pk of the normalized 16-char base32 code among rows of generation gen (uid > 0, gen > 0), or -1.
   (def rc-match ((ks ac/AuthKeys) (uid i64) (gen i64) (rows (list RcRow)) (code str)) -> i64
-    (if (or (fx<= uid 0) (fx<= gen 0) (not (fx= (len code) 16)) (not (rc-b32-p code 0)))
+    (if (or (fx<= uid 0) (fx<= gen 0) (not (fx= (len code) 16)) (not (rc-b32-p code)))
       -1
       (rc-match-loop ks uid gen rows code -1)))
 

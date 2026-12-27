@@ -3,6 +3,7 @@
 (import result :as res)
 (import web.html :as html)
 (import web.types :as wt)
+(import json_scan :as scan)
 (import mvc_test_kit :only (check))
 
 ;; Convert a test success branch into its value.
@@ -49,6 +50,28 @@
          (check "EHLO line break" (not (mc/mail-ehlo-domain-p (cat "example.com" sep "NOOP"))))
          (check "SASL line break" (not (mc/mail-sasl-credential-p (cat "secret" sep "more")))))))
 
+;; True when the credential check agrees with the UTF-8 decoder for x and for x followed by "a". x must not hold a
+;; control byte that is valid UTF-8.
+(def- sasl-same ((x str)) -> bool
+  (let ((ok (scan/valid-utf8-p x)))
+    (and (equal (mc/mail-sasl-credential-p x) ok) (equal (mc/mail-sasl-credential-p (cat x "a")) (scan/valid-utf8-p (cat x "a"))))))
+
+;; Edges of the continuation byte range: 0x7E, 0x80, 0xBF, 0xC0 for i = 0..3.
+(def- edge ((i i64)) -> str (bytes-byte (cond ((fx= i 0) 126) ((fx= i 1) 128) ((fx= i 2) 191) (t 192))))
+
+;; Check sequences of up to four bytes from x on: a lead byte from 128 up, any second byte, then edges.
+(def- sasl-utf8 ((x i64)) -> bool
+  (if (fx>= x 524288) t
+    (let* ((a (bytes-byte (fx+ 128 (fxshr x 12)))) (b (bytes-byte (fxand (fxshr x 4) 255)))
+           (c (edge (fxand x 3))) (d (edge (fxand (fxshr x 2) 3))))
+      (and (sasl-same a) (sasl-same (cat a b)) (sasl-same (cat a b c)) (sasl-same (cat a b c d)) (sasl-utf8 (fx+ x 1))))))
+
+;; Every single byte value: only printable ASCII is a credential by itself or after text.
+(def- sasl-bytes ((c i64)) -> bool
+  (or (fx>= c 256)
+      (let ((ok (and (fx>= c 32) (fx< c 127))) (x (bytes-byte c)))
+        (and (equal (mc/mail-sasl-credential-p x) ok) (equal (mc/mail-sasl-credential-p (cat "ab" x)) ok) (sasl-bytes (fx+ c 1))))))
+
 ;; Assert envelope-only Bcc, bounded header folding, sanitized fields and exact JSON round-trip.
 (def main () -> i64
   (let* ((date "Thu, 01 Jan 1970 00:00:00 +0000") (id "<abc@example.com>")
@@ -91,6 +114,10 @@
     (check "reserved override" (res/err-p (mc/mail-build (draft "hi" (list (cons "bCc" "bad@example.com"))) "" nil)))
     (check "subject injection" (res/err-p (mc/mail-build (draft "hi\r\nInjected: x" nil) "" nil)))
     (check "SASL NUL" (not (mc/mail-sasl-credential-p (cat "user" (bytes-byte 0) "pass"))))
+    (check "SASL bytes" (sasl-bytes 0))
+    (check "SASL UTF-8" (sasl-utf8 0))
+    (check "SASL length" (and (not (mc/mail-sasl-credential-p "")) (mc/mail-sasl-credential-p (repeat "p" 180 nil))
+                              (not (mc/mail-sasl-credential-p (repeat "p" 181 nil)))))
     (check "header DEL" (not (mc/mail-http-authorization-p (cat "Bearer test" (bytes-byte 127)))))
     (check "HTTP override" (not (mc/mail-http-headers-p (list (cons "tRaNsFeR-EnCoDiNg" "chunked")))))
     (check "mixed line endings" (equal (mc/mail-smtp-dot-stuff ".a\r.b\n.c\r\n..d") "..a\r\n..b\r\n..c\r\n...d"))

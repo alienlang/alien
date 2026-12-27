@@ -315,6 +315,20 @@
   (chk "control character refused" (not (ok-p (mf/totp-enroll-uri "a" (cat "x" (bs (list 10))) (fill 3 20)))))
   (chk "short secret refused" (not (ok-p (mf/totp-enroll-uri "a" "x" (fill 3 16))))))
 
+;; Straightforward model of rc-normalize: s[i..] added to acc.
+(def- rc-model ((s str) (i i64) (acc str)) -> (? str)
+  (if (fx>= i (len s)) (if (fx= (len acc) 16) acc nil)
+    (let* ((c (sub (bytes-ascii-upcase s) i (fx+ i 1))))
+      (cond ((or (equal c "-") (equal c " ")) (rc-model s (fx+ i 1) acc))
+            ((fx>= (string-find "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" c 0) 0) (rc-model s (fx+ i 1) (cat acc c)))
+            (t nil)))))
+
+;; True when rc-normalize agrees with the model for every byte value at every place p.. of s.
+(def- rc-grid ((s str) (p i64) (c i64)) -> bool
+  (cond ((fx>= p (len s)) t) ((fx>= c 256) (rc-grid s (fx+ p 1) 0))
+        (t (let ((x (cat (sub s 0 p) (bytes-byte c) (sub s (fx+ p 1) (len s)))))
+             (and (equal (mf/rc-normalize x) (rc-model x 0 "")) (rc-grid s p (fx+ c 1)))))))
+
 ;; Recovery normalization, digests and generation filtering.
 (def- test-recovery ((ks ac/AuthKeys)) -> bool
   (let* ((code (must "rc code" (mf/rc-code-from-bytes (fill 9 10)))) (k (ac/authkeyset-rc (ac/authkeys-cur ks)))
@@ -325,6 +339,11 @@
     (chk "normalization drops dashes and spaces, uppercases" (equal (mf/rc-normalize "abcd-efgh ijkl-mnop") "ABCDEFGHIJKLMNOP"))
     (chk "non-base32 refused" (null (mf/rc-normalize "ABCD-EFGH-IJKL-MNO1")))
     (chk "wrong length refused" (null (mf/rc-normalize "ABCDEFGHIJKLMNO")))
+    (chk "every byte value at every place" (and (rc-grid "Z234-567a bcdeXYZ-A" 0 0) (rc-grid "abcdefghijklmnopq" 0 0) (rc-grid "ABCDEFGHIJKLMNO" 0 0)))
+    (chk "at most 64 characters" (and (equal (mf/rc-normalize (cat (sub (bytes-concat (list "----------------" "----------------" "----------------" "-")) 0 48) "ABCDEFGHIJKLMNOP")) "ABCDEFGHIJKLMNOP")
+                                      (null (mf/rc-normalize (cat (sub (bytes-concat (list "----------------" "----------------" "----------------" "-")) 0 49) "ABCDEFGHIJKLMNOP")))))
+    (chk "match refuses a code that is not normalized" (and (fx= (mf/rc-match ks 7 2 rows (bytes-ascii-downcase code)) -1)
+                                                            (fx= (mf/rc-match ks 7 2 rows (cat (sub code 0 15) "-")) -1)))
     (chk "match in the current generation only" (fx= (mf/rc-match ks 7 2 rows code) 3))
     (chk "old generation ignored" (fx= (mf/rc-match ks 7 3 rows code) -1))
     (chk "other uid never matches" (fx= (mf/rc-match ks 8 2 rows code) -1))
