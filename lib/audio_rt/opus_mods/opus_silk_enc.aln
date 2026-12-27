@@ -5,7 +5,8 @@
 (module audio_rt.opus_silk_enc
   (export
     SilkChanEnc SilkEncState
-    silk-enc-new silk-enc-reset silk-encode-with-ec silk-encode-frame silk-round-err-i)
+    silk-enc-new silk-enc-reset silk-encode-with-ec silk-encode-frame silk-round-err-i
+    apply-lookahead)
 
   (import audio_rt.opus_rc :as rc)
   (import common_util :as _cu)
@@ -1725,7 +1726,7 @@
                                           (values (make-silkencstate 2 c0-n c1-n new-pred (silkencstate-la-buf st) tbl fir cos256 tw) e4)))))))))))))))))))))
 
   ;; Delay interleaved 48 kHz PCM by `la-tot` samples using persistent lookahead FIFO `la`.
-  (def- apply-lookahead ((pcm f64-vec) (la f64-vec) (n-tot i64) (la-tot i64)) -> (values f64-vec f64-vec)
+  (def apply-lookahead ((pcm f64-vec) (la f64-vec) (n-tot i64) (la-tot i64)) -> (values f64-vec f64-vec)
     (if (fx< n-tot la-tot)
       (let* ((delayed (copy-f64-ds (f64-vec-make n-tot 0.0) 0 la 0 0 n-tot))
              (keep (fx- la-tot n-tot))

@@ -192,13 +192,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Encode files made before this fix again from the source. Some old files still hold the delayed end after the point where
     playback stops, others only part of it or none. The oldest history checked, from 2026-12-25, already has the error, so treat every
     earlier file as affected.
-  - New tests cover files that end at or near a packet border. Two smaller [timing errors](audio-dsp.md) remain, in hybrid
-    mode above 8 kHz and in narrowband voice mode.
+  - New tests cover files that end at or near a packet border.
 - **Low-bitrate Opus voice and hybrid files no longer burst into noise:** a frame that was hard to fit was sent as noise, sometimes
   many times louder than the recording. It is now quiet, and voice and hybrid frames always fit. Encode voice files of up to
   19 kbit/s and hybrid files of up to 32 kbit/s again.
 - **Loud onsets in Opus voice and hybrid files no longer crackle:** a sudden loud sound could decode as a full-scale peak or as heavy
   distortion, mostly from 24 kbit/s up. Encode files with such spots again. Files without either fault come out byte for byte the same.
+- **Low and high sounds in hybrid Opus files play together again:** sound above 8 kHz came 1.4 ms after the sound below it, which can
+  blur attacks. Encode hybrid files again.
+- **Narrowband voice Ogg files no longer play 0.1 ms early.** Nobody can hear that, so nothing needs to be done.
+- `opus-encoder-delay` gives the delay of an Opus encoder, for programs that write their own files. [Changing the mode inside a
+  stream](audio-dsp.md) isn't supported yet.
 - **Win64 large-buffer parity test:**
   [`win64_large_buf_mem_parity_test.aln`](../tests/multi_target/platforms/win64_large_buf_mem_parity_test.aln) runs one
   program on Linux and Win64 at `-O1` and `-O2`. It allocates 3.5 GB in blocks of 16 MiB and more under a 160 MiB heap
