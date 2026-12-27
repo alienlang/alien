@@ -426,7 +426,9 @@
   (if (null xs) acc
     (let ((v (cdr (car xs)))) (ref-resets (cdr xs) v (if (f64< v last) (f64+ acc last) acc)))))
 
-;; Prometheus extrapolatedRate over window samples w (>= 2) for (end - win, end], straight from the spec.
+;; Prometheus extrapolatedRate over window samples w (>= 2) for (end - win, end], straight from its source: a start
+;; or end gap at or above 1.1 times the average spacing becomes half that spacing, then the start gap is cut to the
+;; time at which a rising counter would have been zero.
 (def- ref-extrapolated ((w (list (pair int f64))) (end int) (win int) (is-rate bool)) -> f64
   (let* ((first (car w)) (lst (last-of w)) (n (length w))
          (result (ref-resets w 0.0 (f64- (cdr lst) (cdr first))))
@@ -434,10 +436,11 @@
          (dend (f64/ (f64 (- end (car lst))) 1000.0))
          (sampled (f64/ (f64 (- (car lst) (car first))) 1000.0))
          (avg (f64/ sampled (f64 (fx- n 1))))
-         (dzero (f64* sampled (f64/ (cdr first) result)))
-         (ds (if (and (f64> result 0.0) (or (f64> (cdr first) 0.0) (f64= (cdr first) 0.0)) (f64< dzero dstart)) dzero dstart))
          (thr (f64* avg 1.1))
-         (ext (f64+ (f64+ sampled (if (f64< ds thr) ds (f64/ avg 2.0))) (if (f64< dend thr) dend (f64/ avg 2.0))))
+         (gap (if (f64< dstart thr) dstart (f64/ avg 2.0)))
+         (dzero (f64* sampled (f64/ (cdr first) result)))
+         (ds (if (and (f64> result 0.0) (or (f64> (cdr first) 0.0) (f64= (cdr first) 0.0)) (f64< dzero gap)) dzero gap))
+         (ext (f64+ (f64+ sampled ds) (if (f64< dend thr) dend (f64/ avg 2.0))))
          (res (f64* result (f64/ ext sampled))))
     (if is-rate (f64/ res (f64/ (f64 win) 1000.0)) res)))
 
@@ -885,7 +888,7 @@
 (def- golden-codec () -> i64 3625221585)
 
 ;; Golden model digest (x86-64 -O2): every mode and target must reproduce it exactly.
-(def- golden-model () -> i64 429734930)
+(def- golden-model () -> i64 2034623469)
 
 ;; Builds n single-sample distinct-timestamp SeriesData items sharing one group label (regression for O(M x N) group-by).
 (def- mk-misaligned-group ((i i64) (n i64) (lbl (list ix/Label)) (acc (list db/SeriesData))) -> (list db/SeriesData)
