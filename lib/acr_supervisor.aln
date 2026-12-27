@@ -311,26 +311,16 @@
       (sup-send-notice parent 'child-restarted (at entry 1) (at entry 0) new-pid recent-count)
       next-children))
 
-  ;; one-for-all: kill every surviving sibling (newest first), respawn all children in spec order,
-  ;; and report children-restarted with the fresh child summary.
-  (def- (sup-restart-all i r !e) ((parent (pid SupNotice)) (children (list (ChildEntry i r !e)))
-                                  (entry (ChildEntry i r !e)) (prefix-rev (list (ChildEntry i r !e)))
-                                  (suffix (list (ChildEntry i r !e))) (recent-count i64))
-                                 -> (list (ChildEntry i r !e)) (!actors !e)
-    (sup-kill-all (sup-rev-append suffix prefix-rev))
-    (let ((next-children (sup-respawn-all children nil)))
-      (sup-send-notice parent 'children-restarted 'one-for-all (at entry 1) (at entry 0)
-        (sup-child-summary next-children nil) recent-count)
-      next-children))
-
-  ;; rest-for-one: kill the siblings started after the crashed child (newest first), respawn the crashed
-  ;; child and those siblings in spec order, and report children-restarted with the fresh child summary.
-  (def- (sup-restart-rest i r !e) ((parent (pid SupNotice)) (entry (ChildEntry i r !e))
-                                   (prefix-rev (list (ChildEntry i r !e))) (suffix (list (ChildEntry i r !e)))
-                                   (recent-count i64)) -> (list (ChildEntry i r !e)) (!actors !e)
-    (sup-kill-all (reverse suffix))
-    (let ((next-children (sup-rev-append prefix-rev (sup-respawn-all (cons entry suffix) nil))))
-      (sup-send-notice parent 'children-restarted 'rest-for-one (at entry 1) (at entry 0)
+  ;; Kill affected siblings newest first, respawn in spec order, and report the resulting child list.
+  (def- (sup-restart-siblings i r !e) ((parent (pid SupNotice)) (strategy SupStrategy)
+                                      (children (list (ChildEntry i r !e))) (entry (ChildEntry i r !e))
+                                      (prefix-rev (list (ChildEntry i r !e))) (suffix (list (ChildEntry i r !e)))
+                                      (recent-count i64)) -> (list (ChildEntry i r !e)) (!actors !e)
+    (let* ((all (eq strategy 'one-for-all))
+           (_ (sup-kill-all (sup-rev-append suffix (if all prefix-rev nil))))
+           (fresh (sup-respawn-all (if all children (cons entry suffix)) nil))
+           (next-children (if all fresh (sup-rev-append prefix-rev fresh))))
+      (sup-send-notice parent 'children-restarted strategy (at entry 1) (at entry 0)
         (sup-child-summary next-children nil) recent-count)
       next-children))
 
@@ -387,13 +377,9 @@
                                   'max-restarts))
                                (t
                                 (sup-loop parent strategy
-                                  (case strategy
-                                    ((one-for-one)
-                                     (sup-restart-one parent entry prefix-rev suffix recent-count))
-                                    ((one-for-all)
-                                     (sup-restart-all parent children entry prefix-rev suffix recent-count))
-                                    ((rest-for-one)
-                                     (sup-restart-rest parent entry prefix-rev suffix recent-count)))
+                                  (if (eq strategy 'one-for-one)
+                                    (sup-restart-one parent entry prefix-rev suffix recent-count)
+                                    (sup-restart-siblings parent strategy children entry prefix-rev suffix recent-count))
                                   recent max-restarts window-ns))))))))))))
              ((and (eq tag 'which-children) (pairp rest1))
               (let ((reply-to (car rest1)))

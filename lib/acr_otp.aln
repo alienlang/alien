@@ -296,20 +296,18 @@
       acc
       (dsup-pids-of (cdr ks) ch (cons (get ch (car ks)) acc))))
 
-  ;; Kill all children concurrently and wait for them under one shared deadline; t when all died.
-  (def- (dsup-kill-all m) ((ch (map sym (pid m))) (timeout-ms i64)) -> bool (!io !actors)
+  ;; Kill the requested children concurrently and wait under one shared deadline.
+  (def- (dsup-kill-all m) ((pids (list (pid m))) (timeout-ms i64)) -> bool (!io !actors)
     (let* ((tms (otp-clamp-ms timeout-ms))
-           (waiting (dsup-kill-pids (dsup-pids-of (map-keys ch) ch nil) (map)))
+           (waiting (dsup-kill-pids pids (map)))
            (left (dsup-await-downs waiting (fx+ (sys-time-ns) (fx* tms 1000000)))))
       (fx= (len left) 0)))
 
   ;; Kill both live children and unreaped zombies concurrently under one shared deadline.
   (def- (dsup-kill-both m) ((ch (map sym (pid m))) (zs (map sym (pid m))) (timeout-ms i64)) -> bool (!io !actors)
-    (let* ((tms (otp-clamp-ms timeout-ms))
-           (all-pids (dsup-pids-of (map-keys zs) zs (dsup-pids-of (map-keys ch) ch nil)))
-           (waiting (dsup-kill-pids all-pids (map)))
-           (left (dsup-await-downs waiting (fx+ (sys-time-ns) (fx* tms 1000000)))))
-      (fx= (len left) 0)))
+    (dsup-kill-all
+      (dsup-pids-of (map-keys zs) zs (dsup-pids-of (map-keys ch) ch nil))
+      timeout-ms))
 
   ;; Collect (pair id pid) entries from the children map tail-recursively.
   (def- (dsup-children-list m) ((ks (list sym)) (ch (map sym (pid m)))
@@ -356,7 +354,7 @@
              (send from (DynSupTermed ref nil))
              (dsup-loop body st))
            (let* ((cpid (get children cid))
-                  (dead (dsup-kill-all (put (map) cid cpid) 5000)))
+                  (dead (dsup-kill-all (list cpid) 5000)))
              (send from (DynSupTermed ref dead))
              (dsup-loop body (dsup-with st (del children cid)
                                (if dead zombies (put zombies cid cpid)))))))
@@ -893,12 +891,13 @@
                            (sub-topics (map (pid (PubSubSubMsg q)) (map sym bool)))
                            (monitored (map (pid (PubSubSubMsg q)) i64))
                            (dead-pid (pid (PubSubSubMsg q)))) -> sym (!actors !try)
-    (if-some (ts (get sub-topics dead-pid))
-      (bind ((t1 (map sym (map (pid (PubSubSubMsg q)) bool)))
-             (tl1 (map sym (list (pid (PubSubSubMsg q))))))
-            (ps-evict-targeted topics tlists (ps-topic-keys ts) dead-pid)
-        (ps-loop t1 tl1 (del sub-topics dead-pid) (del monitored dead-pid)))
-      (ps-loop topics tlists sub-topics (del monitored dead-pid))))
+    (let ((live (del monitored dead-pid)))
+      (if-some (ts (get sub-topics dead-pid))
+        (bind ((t1 (map sym (map (pid (PubSubSubMsg q)) bool)))
+               (tl1 (map sym (list (pid (PubSubSubMsg q))))))
+              (ps-evict-targeted topics tlists (ps-topic-keys ts) dead-pid)
+          (ps-loop t1 tl1 (del sub-topics dead-pid) live))
+        (ps-loop topics tlists sub-topics live))))
 
   ;; Pub-sub actor main recv-match TCO loop managing topics, lazily cached per-topic subscriber lists,
   ;; reverse subscriber-to-topics membership (O(1) subscribe/unsubscribe, O(|topics(dead)|) targeted down eviction), and monitors.
