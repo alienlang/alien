@@ -60,15 +60,15 @@
           "    d, r = sf.read(sys.argv[2], dtype='int16'); print('BENCH 0 0 %s' % sha(d))")
     (bytes-byte 10)))
 
-;; Repository root: the directory holding lib/flac.aln above this script or the working directory.
+;; Repository root: the directory holding lib/sound_mods/flac.aln above this script or the working directory.
 (def- repo-root () -> str (!fs-ro !exec)
   (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
     (find-up (if (stringp sp) (sh/dirname (sh/abs-path sp)) (sh/cwd)))))
 
-;; Walks up to the directory containing lib/flac.aln (falls back to ".").
+;; Walks up to the directory containing lib/sound_mods/flac.aln (falls back to ".").
 (def- find-up ((d (? str))) -> str !fs-ro
   (cond ((or (null d) (equal d "")) ".")
-        ((sh/file-p (sh/path-join d "lib/flac.aln")) d)
+        ((sh/file-p (sh/path-join d "lib/sound_mods/flac.aln")) d)
         ((equal (sh/dirname d) d) ".")
         (t (find-up (sh/dirname d)))))
 
