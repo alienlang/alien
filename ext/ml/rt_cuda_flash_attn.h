@@ -366,11 +366,11 @@ static inline int rt_fa_try_sm90a_fwd(RtState *st, RtSlot *const *s, RtFlashShap
     CUresult r90 = rt_cuda_sm90a_dense_bshd_attn_fwd(
         st, (const RtSm90WgmmaState *)st->cu.sm90a_wgmma, s[RT_FLASH_Q]->dev_ptr, s[RT_FLASH_K]->dev_ptr,
         s[RT_FLASH_V]->dev_ptr, s[RT_FLASH_O]->dev_ptr, s[RT_FLASH_LSE]->dev_ptr, norm,
-        sh.b, sh.sq, sh.sk, sh.hq, sh.hkv, sh.scale, sh.causal);
+        sh.b, sh.sq, sh.sk, sh.hq, sh.hkv, sh.scale, (sh.causal ? 1 : 0) | (sh.d == 64 ? 2 : 0));
     if (r90 == CUDA_SUCCESS) { st->cuda_launches++; return 1; }
     if (st->cu.is_capturing && r90 != RT_SM90_CUDA_INELIGIBLE) {
         rt_cgraph_mark_failed(st); strcpy(ec, "ERR_CUDA");
-        snprintf(eb, es, "FlashAttention sm90a %s launch failed during capture: %d", tag, (int)r90); return -1;
+        snprintf(eb, es, "sm90a %s capture: %d", tag, (int)r90); return -1;
     }
     return 0;
 }

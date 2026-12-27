@@ -1055,27 +1055,36 @@
                                    (cg/c-ra-get 'f32 "sc" (fx+ (fx* i 8) j))))))))))
         (list
           (cg/c-sync 0)
-          (cg/c-for "cc" 'u32 (c/u32 0) (c/u32 64) (c/u32 1)
+          (cg/c-for "cc" 'u32 (c/u32 0) (c/u32 64) (c/u32 4)
             (c/flat-concat
               (list
-                (list
-                  (cg/c-let "va0" 'u32 (c/u-add (c/vu "svs") (c/u-shl (c/u-add (c/u-mul (c/vu "cc") (c/u32 64)) (c/u-shl (c/vu "tx") (c/u32 2))) (c/u32 2))))
-                  (cg/c-ldv 'shared 'f32 4 '("v0" "v1" "v2" "v3") (c/vu "va0"))
-                  (cg/c-ldv 'shared 'f32 4 '("v4" "v5" "v6" "v7") (c/u-add (c/vu "va0") (c/u32 128))))
                 (c/unroll-stmts 0 4 1
                   (lambda ((i i64)) -> (list any)
                     (list
-                      (cg/c-let "pw" 'f32
-                                (cg/c-ld 'f32 'shared
-                                         (c/u-add (c/vu "sps") (c/u-shl (c/u-add (c/u-mul (c/u-add (c/vu "ty") (c/u32 (fx* i 16))) (c/u32 68)) (c/vu "cc")) (c/u32 2)))))
-                      (cg/c-ra-set "acc" 'f32 (fx* i 8) (c/f-fma (c/vf "pw") (c/vf "v0") (cg/c-ra-get 'f32 "acc" (fx* i 8))))
-                      (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 1) (c/f-fma (c/vf "pw") (c/vf "v1") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 1))))
-                      (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 2) (c/f-fma (c/vf "pw") (c/vf "v2") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 2))))
-                      (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 3) (c/f-fma (c/vf "pw") (c/vf "v3") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 3))))
-                      (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 4) (c/f-fma (c/vf "pw") (c/vf "v4") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 4))))
-                      (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 5) (c/f-fma (c/vf "pw") (c/vf "v5") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 5))))
-                      (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 6) (c/f-fma (c/vf "pw") (c/vf "v6") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 6))))
-                      (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 7) (c/f-fma (c/vf "pw") (c/vf "v7") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 7))))))))))))))
+                      (cg/c-ldv 'shared 'f32 4
+                                (list (cg/c-ra-slot "qa" (fx* i 4)) (cg/c-ra-slot "qa" (fx+ (fx* i 4) 1))
+                                      (cg/c-ra-slot "qa" (fx+ (fx* i 4) 2)) (cg/c-ra-slot "qa" (fx+ (fx* i 4) 3)))
+                                (c/u-add (c/vu "sps") (c/u-shl (c/u-add (c/u-mul (c/u-add (c/vu "ty") (c/u32 (fx* i 16))) (c/u32 68)) (c/vu "cc")) (c/u32 2)))))))
+                (c/unroll-stmts 0 4 1
+                  (lambda ((u i64)) -> (list any)
+                    (c/flat-concat
+                      (list
+                        (list
+                          (cg/c-let "va0" 'u32 (c/u-add (c/vu "svs") (c/u-shl (c/u-add (c/u-mul (c/u-add (c/vu "cc") (c/u32 u)) (c/u32 64)) (c/u-shl (c/vu "tx") (c/u32 2))) (c/u32 2))))
+                          (cg/c-ldv 'shared 'f32 4 '("v0" "v1" "v2" "v3") (c/vu "va0"))
+                          (cg/c-ldv 'shared 'f32 4 '("v4" "v5" "v6" "v7") (c/u-add (c/vu "va0") (c/u32 128))))
+                        (c/unroll-stmts 0 4 1
+                          (lambda ((i i64)) -> (list any)
+                            (let ((pw (cg/c-ra-get 'f32 "qa" (fx+ (fx* i 4) u))))
+                              (list
+                                (cg/c-ra-set "acc" 'f32 (fx* i 8) (c/f-fma pw (c/vf "v0") (cg/c-ra-get 'f32 "acc" (fx* i 8))))
+                                (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 1) (c/f-fma pw (c/vf "v1") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 1))))
+                                (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 2) (c/f-fma pw (c/vf "v2") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 2))))
+                                (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 3) (c/f-fma pw (c/vf "v3") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 3))))
+                                (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 4) (c/f-fma pw (c/vf "v4") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 4))))
+                                (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 5) (c/f-fma pw (c/vf "v5") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 5))))
+                                (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 6) (c/f-fma pw (c/vf "v6") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 6))))
+                                (cg/c-ra-set "acc" 'f32 (fx+ (fx* i 8) 7) (c/f-fma pw (c/vf "v7") (cg/c-ra-get 'f32 "acc" (fx+ (fx* i 8) 7)))))))))))))))))))
 
   ;; Builds strict IEEE FP32 flash_ieee_fwd_f32_d64.
   (def- make-ieee-fwd-kernel () -> any

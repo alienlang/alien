@@ -6,6 +6,7 @@
 
 (module emit_cublaslt_silu
   (import emit_ptx_common :as c)
+  (import emit_sm90a_f16_gemm_acc :as f16acc)
   (import ptx_emit_cabi :as cg)
   (export emit-cublaslt-silu-ptx emit-cublaslt-silu-ptx-header)
 
@@ -483,15 +484,18 @@
   (def- push-lines! ((sb !strbuf) (lines (list str))) -> !strbuf
     (if (null lines) sb (push-lines! (push-ln! sb (car lines)) (cdr lines))))
 
-  ;; Emits the C11 overlay header defining RT_CR9_SILU_GEMM_PTX.
+  ;; Emits the C11 overlay header defining RT_CR9_SILU_GEMM_PTX and RT_SM90A_F16_GEMM_ACC_PTX.
   (def emit-cublaslt-silu-ptx-header () -> str
     (let* ((ptx (emit-cublaslt-silu-ptx))
-           ((sb0 !strbuf) (strbuf-new 340000))
+           (ptx-f16 (f16acc/emit-sm90a-f16-gemm-acc-ptx))
+           ((sb0 !strbuf) (strbuf-new 460000))
            ((sb1 !strbuf)
             (push-lines! sb0
               '("#ifndef ALIEN_ML_RT_CUBLASLT_SILU_PTX_H"
                 "#define ALIEN_ML_RT_CUBLASLT_SILU_PTX_H"
                 "")))
            ((sb2 !strbuf) (c/push-c-ptx-array! sb1 "RT_CR9_SILU_GEMM_PTX" ptx))
-           ((sb3 !strbuf) (push-lines! sb2 '("" "#endif /* ALIEN_ML_RT_CUBLASLT_SILU_PTX_H */"))))
-      (strbuf-to-str sb3))))
+           ((sb3 !strbuf) (push-ln! sb2 ""))
+           ((sb4 !strbuf) (c/push-c-ptx-array! sb3 "RT_SM90A_F16_GEMM_ACC_PTX" ptx-f16))
+           ((sb5 !strbuf) (push-lines! sb4 '("" "#endif /* ALIEN_ML_RT_CUBLASLT_SILU_PTX_H */"))))
+      (strbuf-to-str sb5))))

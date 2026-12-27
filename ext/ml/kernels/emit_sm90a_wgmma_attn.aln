@@ -70,6 +70,13 @@
                                            sc-d 0 0)))
          (stmts-qk-1wg sl n-slabs (fx+ ks 1) k-steps slab-bytes is-fp8 (cons st acc))))))
 
+  ;; Builds fast scale-only pass over 32 S registers for interior unmasked tiles.
+  (def- stmts-scale-only-1wg ((i i64) (acc (list any))) -> (list any)
+    (if (fx>= i 32)
+      (reverse acc)
+      (stmts-scale-only-1wg (fx+ i 1)
+        (cons (cg/c-ra-set "s" 'f32 i (cg/c-binop 'f32 'mul (cg/c-ra-get 'f32 "s" i) (f32v "eff_scale"))) acc))))
+
   ;; Builds 1-WG mask + scale over 8 KV column tiles (64 cols).
   (def- stmts-mask-1wg ((nt i64) (ci i64) (acc (list any))) -> (list any)
     (cond
@@ -418,25 +425,39 @@
               (f32v "out_scale")))
           (cg/c-let "l0v" 'bool (cg/c-cmp-u 'gtu 'f32 (f32v "l0") (f32h 0)))
           (cg/c-let "l1v" 'bool (cg/c-cmp-u 'gtu 'f32 (f32v "l1") (f32h 0)))
+          (cg/c-let "rinv0" 'f32 (cg/c-select 'f32 (pv "l0v") (cg/c-math 'rcp-rn (f32v "l0")) (f32h 0)))
+          (cg/c-let "rinv1" 'f32 (cg/c-select 'f32 (pv "l1v") (cg/c-math 'rcp-rn (f32v "l1")) (f32h 0)))
           (cg/c-let "inv0" 'f32
-            (cg/c-select 'f32 (pv "p_hstu") (f32v "osc")
-              (cg/c-binop 'f32 'mul (cg/c-select 'f32 (pv "l0v") (cg/c-math 'rcp-rn (f32v "l0")) (f32h 0)) (f32v "osc"))))
+            (cg/c-select 'f32 (pv "p_hstu") (f32v "osc") (cg/c-binop 'f32 'mul (f32v "rinv0") (f32v "osc"))))
           (cg/c-let "inv1" 'f32
-            (cg/c-select 'f32 (pv "p_hstu") (f32v "osc")
-              (cg/c-binop 'f32 'mul (cg/c-select 'f32 (pv "l1v") (cg/c-math 'rcp-rn (f32v "l1")) (f32h 0)) (f32v "osc"))))
+            (cg/c-select 'f32 (pv "p_hstu") (f32v "osc") (cg/c-binop 'f32 'mul (f32v "rinv1") (f32v "osc"))))
+          (cg/c-let "c0_sm" 'bool
+            (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 (u32v "csub") (u32l 0)) (cg/c-unop 'bool 'not (pv "p_hstu"))))
           (cg/c-let "do_lse" 'bool
-            (cg/c-binop 'bool 'bit-and
-              (cg/c-binop 'bool 'bit-and (cg/c-cmp 'eq 'u32 (u32v "csub") (u32l 0)) (cg/c-cmp 'ne 'u64 (u64v "lse") (u64l 0)))
-              (cg/c-unop 'bool 'not (pv "p_hstu"))))
+            (cg/c-binop 'bool 'bit-and (pv "c0_sm") (cg/c-cmp 'ne 'u64 (u64v "lse") (u64l 0))))
+          (cg/c-let "do_norm" 'bool
+            (cg/c-binop 'bool 'bit-and (pv "c0_sm")
+              (cg/c-binop 'bool 'bit-and (pv "p_dense") (cg/c-cmp 'ne 'u64 (u64v "cu_k") (u64l 0)))))
           (cg/c-if (cg/c-binop 'bool 'bit-and (pv "do_lse") (pv "p_r0"))
             (list
               (cg/c-let "lv0" 'f32
                 (cg/c-select 'f32 (pv "l0v")
                   (cg/c-fma 'f32 (cg/c-math 'lg2-approx (f32v "l0")) (f32h 1060205080) (f32v "m0"))
                   (f32h 4286578688)))
-              (cg/c-let "la0" 'u64
-                (cg/c-ptr-add (u64v "lse") (cg/c-binop 'u64 'shl (cg/c-mad 'u64 (u64v "h_u") (u64v "totQ") (u64v "qr0")) (u32l 2))))
+              (cg/c-let "li0" 'u64
+                (cg/c-select 'u64 (pv "p_dense")
+                  (cg/c-mad 'u64 (u64v "bh") (u64v "qlen") (u64v "ql0"))
+                  (cg/c-mad 'u64 (u64v "h_u") (u64v "totQ") (u64v "qr0"))))
+              (cg/c-let "la0" 'u64 (cg/c-ptr-add (u64v "lse") (cg/c-binop 'u64 'shl (u64v "li0") (u32l 2))))
               (cg/c-st 'global 'f32 (u64v "la0") (f32v "lv0")))
+            nil)
+          (cg/c-if (cg/c-binop 'bool 'bit-and (pv "do_norm") (pv "p_r0"))
+            (list
+              (cg/c-let "mn0" 'f32 (cg/c-select 'f32 (pv "l0v") (f32v "m0") (f32h 4286578688)))
+              (cg/c-let "na0" 'u64
+                (cg/c-ptr-add (u64v "cu_k")
+                  (cg/c-binop 'u64 'shl (cg/c-mad 'u64 (u64v "bh") (u64v "qlen") (u64v "ql0")) (u32l 3))))
+              (cg/c-stv 'global-cs 'f32 2 (u64v "na0") (list (f32v "mn0") (f32v "rinv0"))))
             nil)
           (cg/c-if (cg/c-binop 'bool 'bit-and (pv "do_lse") (pv "p_r1"))
             (list
@@ -444,9 +465,20 @@
                 (cg/c-select 'f32 (pv "l1v")
                   (cg/c-fma 'f32 (cg/c-math 'lg2-approx (f32v "l1")) (f32h 1060205080) (f32v "m1"))
                   (f32h 4286578688)))
-              (cg/c-let "la1" 'u64
-                (cg/c-ptr-add (u64v "lse") (cg/c-binop 'u64 'shl (cg/c-mad 'u64 (u64v "h_u") (u64v "totQ") (u64v "qr1")) (u32l 2))))
+              (cg/c-let "li1" 'u64
+                (cg/c-select 'u64 (pv "p_dense")
+                  (cg/c-mad 'u64 (u64v "bh") (u64v "qlen") (u64v "ql1"))
+                  (cg/c-mad 'u64 (u64v "h_u") (u64v "totQ") (u64v "qr1"))))
+              (cg/c-let "la1" 'u64 (cg/c-ptr-add (u64v "lse") (cg/c-binop 'u64 'shl (u64v "li1") (u32l 2))))
               (cg/c-st 'global 'f32 (u64v "la1") (f32v "lv1")))
+            nil)
+          (cg/c-if (cg/c-binop 'bool 'bit-and (pv "do_norm") (pv "p_r1"))
+            (list
+              (cg/c-let "mn1" 'f32 (cg/c-select 'f32 (pv "l1v") (f32v "m1") (f32h 4286578688)))
+              (cg/c-let "na1" 'u64
+                (cg/c-ptr-add (u64v "cu_k")
+                  (cg/c-binop 'u64 'shl (cg/c-mad 'u64 (u64v "bh") (u64v "qlen") (u64v "ql1")) (u32l 3))))
+              (cg/c-stv 'global-cs 'f32 2 (u64v "na1") (list (f32v "mn1") (f32v "rinv1"))))
             nil)
           (cg/c-let "ob0" 'u64 (cg/c-binop 'u64 'mul (cg/c-mad 'u64 (u64v "qr0") (u64v "H_u") (u64v "h_u")) (u64l head-dim)))
           (cg/c-let "ob1" 'u64 (cg/c-binop 'u64 'mul (cg/c-mad 'u64 (u64v "qr1") (u64v "H_u") (u64v "h_u")) (u64l head-dim)))
@@ -477,21 +509,33 @@
         (cg/c-let "h_u" 'u64 (cg/c-binop 'u64 'rem (u64v "bh") (u64v "H_u")))
         (cg/c-if (cg/c-cmp 'ge 'u64 (u64v "b_u") (u64v "B_u")) (list (cg/c-return)) nil)
         (cg/c-let "hkv_u" 'u64 (cg/c-binop 'u64 'div (u64v "h_u") (cg/c-binop 'u64 'div (u64v "H_u") (u64v "Hkv_u"))))
-        (cg/c-let "bo4" 'u64 (cg/c-binop 'u64 'shl (u64v "b_u") (u32l 2)))
-        (cg/c-let "qa" 'u64 (cg/c-ptr-add (u64v "cu_q") (u64v "bo4")))
-        (cg/c-let "qs_s" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (u64v "qa")) (s32l 0)))
-        (cg/c-let "qe_s" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (cg/c-ptr-add (u64v "qa") (u64l 4))) (s32v "qs_s")))
-        (cg/c-let "qs" 'u64 (cg/c-binop 'u64 'min (cg/c-cast 'u64 's32 (s32v "qs_s")) (u64v "totQ")))
-        (cg/c-let "qe" 'u64 (cg/c-binop 'u64 'min (cg/c-cast 'u64 's32 (s32v "qe_s")) (u64v "totQ")))
-        (cg/c-let "qlen" 'u64 (cg/c-binop 'u64 'sub (u64v "qe") (u64v "qs")))
+        (cg/c-let "p_dense" 'bool (cg/c-cmp 'eq 'u64 (u64v "cu_q") (u64l 0)))
+        (cg/c-let "qs" 'u64 (u64l 0))
+        (cg/c-let "qlen" 'u64 (u64l 0))
+        (cg/c-let "ks" 'u64 (u64l 0))
+        (cg/c-let "klen" 'u64 (u64l 0))
+        (cg/c-if (pv "p_dense")
+          (list
+            (cg/c-set "qlen" 'u64 (cg/c-binop 'u64 'div (u64v "totQ") (u64v "B_u")))
+            (cg/c-set "qs" 'u64 (cg/c-binop 'u64 'mul (u64v "b_u") (u64v "qlen")))
+            (cg/c-set "klen" 'u64 (cg/c-binop 'u64 'div (u64v "totK") (u64v "B_u")))
+            (cg/c-set "ks" 'u64 (cg/c-binop 'u64 'mul (u64v "b_u") (u64v "klen"))))
+          (list
+            (cg/c-let "bo4" 'u64 (cg/c-binop 'u64 'shl (u64v "b_u") (u32l 2)))
+            (cg/c-let "qa" 'u64 (cg/c-ptr-add (u64v "cu_q") (u64v "bo4")))
+            (cg/c-let "qs_s" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (u64v "qa")) (s32l 0)))
+            (cg/c-let "qe_s" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (cg/c-ptr-add (u64v "qa") (u64l 4))) (s32v "qs_s")))
+            (cg/c-set "qs" 'u64 (cg/c-binop 'u64 'min (cg/c-cast 'u64 's32 (s32v "qs_s")) (u64v "totQ")))
+            (cg/c-let "qe" 'u64 (cg/c-binop 'u64 'min (cg/c-cast 'u64 's32 (s32v "qe_s")) (u64v "totQ")))
+            (cg/c-set "qlen" 'u64 (cg/c-binop 'u64 'sub (u64v "qe") (u64v "qs")))
+            (cg/c-let "ka" 'u64 (cg/c-ptr-add (u64v "cu_k") (u64v "bo4")))
+            (cg/c-let "ks_s" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (u64v "ka")) (s32l 0)))
+            (cg/c-let "ke_s" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (cg/c-ptr-add (u64v "ka") (u64l 4))) (s32v "ks_s")))
+            (cg/c-set "ks" 'u64 (cg/c-binop 'u64 'min (cg/c-cast 'u64 's32 (s32v "ks_s")) (u64v "totK")))
+            (cg/c-let "ke" 'u64 (cg/c-binop 'u64 'min (cg/c-cast 'u64 's32 (s32v "ke_s")) (u64v "totK")))
+            (cg/c-set "klen" 'u64 (cg/c-binop 'u64 'sub (u64v "ke") (u64v "ks")))))
         (cg/c-let "qtile" 'u64 (cg/c-binop 'u64 'shl (cg/c-cast 'u64 'u32 (cg/c-coord 'bid-y)) (u32l 6)))
         (cg/c-if (cg/c-cmp 'ge 'u64 (u64v "qtile") (u64v "qlen")) (list (cg/c-return)) nil)
-        (cg/c-let "ka" 'u64 (cg/c-ptr-add (u64v "cu_k") (u64v "bo4")))
-        (cg/c-let "ks_s" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (u64v "ka")) (s32l 0)))
-        (cg/c-let "ke_s" 's32 (cg/c-binop 's32 'max (cg/c-ld 's32 'global (cg/c-ptr-add (u64v "ka") (u64l 4))) (s32v "ks_s")))
-        (cg/c-let "ks" 'u64 (cg/c-binop 'u64 'min (cg/c-cast 'u64 's32 (s32v "ks_s")) (u64v "totK")))
-        (cg/c-let "ke" 'u64 (cg/c-binop 'u64 'min (cg/c-cast 'u64 's32 (s32v "ke_s")) (u64v "totK")))
-        (cg/c-let "klen" 'u64 (cg/c-binop 'u64 'sub (u64v "ke") (u64v "ks")))
         (cg/c-let "mode_u" 'u32 (cg/c-bitcast 'u32 's32 (s32v "mode")))
         (cg/c-let "p_causal" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (u32v "mode_u") (u32l 1)) (u32l 0)))
         (cg/c-let "p_hstu" 'bool (cg/c-cmp 'ne 'u32 (cg/c-binop 'u32 'bit-and (u32v "mode_u") (u32l 2)) (u32l 0)))
@@ -588,7 +632,6 @@
                (stmts-qk-1wg 0 n-slabs 0 k-steps slab-bytes is-fp8 nil)
                (list (cg/c-wgmma-sync 'commit 0)
                      (cg/c-wgmma-sync 'wait 0)
-                     (cg/c-sync 0)
                      (cg/c-let "k1" 'u64 (cg/c-binop 'u64 'add (u64v "tile") (u64l 1)))
                      (cg/c-if (cg/c-cmp 'lt 'u64 (u64v "k1") (u64v "ntiles"))
                        (list
@@ -597,9 +640,18 @@
                          (cg/c-if (pv "p_stg")
                            (list (stmt-tma-block n-slabs k0-off slab-bytes (u64v "tmk") (u32v "hkv32") (u32v "krow_nxt") (u32v "mbk0")))
                            (list (stmt-tma-block n-slabs k1-off slab-bytes (u64v "tmk") (u32v "hkv32") (u32v "krow_nxt") (u32v "mbk1")))))
-                       nil))
-               (stmts-mask-1wg 0 0 nil)
-               (list (stmt-sm-1wg n-slabs))
+                       nil)
+                     ;; Interior full tile: all 64 keys < klen and (if causal) k0+63+qlen <= qtile+klen.
+                     (cg/c-let "p_full" 'bool
+                       (cg/c-binop 'bool 'bit-and
+                         (cg/c-cmp 'le 'u64 (cg/c-binop 'u64 'add (u64v "k0") (u64l 64)) (u64v "klen"))
+                         (cg/c-binop 'bool 'bit-or (cg/c-unop 'bool 'not (pv "p_causal"))
+                           (cg/c-cmp 'le 'u64 (cg/c-binop 'u64 'add (cg/c-binop 'u64 'add (u64v "k0") (u64l 63)) (u64v "qlen"))
+                                     (cg/c-binop 'u64 'add (u64v "qtile") (u64v "klen"))))))
+                     (cg/c-if (pv "p_full")
+                       (stmts-scale-only-1wg 0 nil)
+                       (stmts-mask-1wg 0 0 nil))
+                     (stmt-sm-1wg n-slabs))
                (stmts-pv-1wg is-fp8 n-slabs v-off v-raw-off slab-bytes)
                (list (cg/c-sync 0)
                      (cg/c-set "tile" 'u64 (cg/c-binop 'u64 'add (u64v "tile") (u64l 1))))))

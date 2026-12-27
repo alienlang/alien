@@ -40,6 +40,9 @@ CANONICAL_PR1_IDS = [
 ]
 
 CANONICAL_PURE_ALN_SRCS = [
+    "ext/ml/kernels/emit_sm90a_f16_gemm_acc.aln",
+    "ext/ml/kernels/rt_cublaslt_leaves.aln",
+    "ext/ml/rt_cublaslt.h",
     "lib/ptx_mods/cuda_a100_p1b_opt_ptx.aln",
     "lib/ml/cuda_recsys_mods/cuda_hstu_sm90a.aln",
     "lib/ml/cuda_ops_mods/cuda_pr1_ops.aln",

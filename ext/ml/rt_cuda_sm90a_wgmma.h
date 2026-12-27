@@ -441,31 +441,28 @@ static inline CUresult rt_sm90_dense_bshd_impl(
     float eff_scale, float out_scale, int causal
 ) {
     bool rdy = st && ws && ws->initialized && ws->has_sm90a && ws->fn_tmap_encode;
+    int hd = (!is_fp8 && (causal & 2)) ? 64 : 128, di = hd == 64 ? 0 : 1, c32 = causal & 1;
     bool hsoc_fn = rdy && (is_fp8 ? (ws->hsoc.fn_fa3_fp8_bc128 != NULL) : (ws->hsoc.fn_fa3_bf16_s2q2 != NULL));
-    int64_t sf = (rdy ? 1 : 0) |
-                 ((rdy && ws->hsoc.ready && hsoc_fn && rt_hopper_soc_fa3_enabled()) ? 2 : 0) |
-                 ((rdy && ws->fn_attn_90a[is_fp8 ? 1 : 0][1] != NULL) ? 4 : 0);
+    int64_t sf = (rdy ? 1 : 0) | ((rdy && ws->hsoc.ready && hsoc_fn && rt_hopper_soc_fa3_enabled()) ? 2 : 0) |
+                 ((rdy && ws->fn_attn_90a[is_fp8 ? 1 : 0][di] != NULL) ? 4 : 0);
     int64_t fl = w10_wg_prep_dispatch(is_fp8 ? 2 : 1, sf, rt_sm90_f32_bits(eff_scale),
                                       rt_sm90_f32_bits(out_scale), NULL, 0);
     if (fl < 0 || !isfinite(eff_scale * 1.44269504089f)) return RT_SM90_CUDA_INELIGIBLE;
     RtSm90W4eReq req = {
-        is_fp8 ? 1u : 0u, (uint64_t)fl, 0, 0,
+        is_fp8 ? 1u : 0u, (uint64_t)fl, (uint64_t)hd, 0,
         { (uint64_t)q, (uint64_t)k, (uint64_t)v, (uint64_t)out, (uint64_t)lse, (uint64_t)norm, 0 },
-        { B, Sq, Sk, H, H_kv, (int64_t)ws->num_sms, causal ? 1 : 0 }
+        { B, Sq, Sk, H, H_kv, (int64_t)ws->num_sms, c32 }
     };
     RtSm90W4ePlan po = { 0 };
-    int64_t rc = w4e_as_sm90_plan_dense((const uint8_t *)&req, (int64_t)sizeof(req),
-                                        (uint8_t *)&po, (int64_t)sizeof(po));
+    int64_t rc = w4e_as_sm90_plan_dense((const uint8_t *)&req, (int64_t)sizeof(req), (uint8_t *)&po, (int64_t)sizeof(po));
     if (rc < 0) return RT_SM90_CUDA_INELIGIBLE;
-    int32_t c32 = causal ? 1 : 0;
     if (rc == 2) {
         return rt_hopper_soc_fa3_4d_dispatch(st, &ws->hsoc, ws->fn_tmap_encode, is_fp8,
                                              q, k, v, out, lse, is_fp8 ? 0 : norm,
                                              B, Sq, Sk, H, H_kv, eff_scale, out_scale, c32, (unsigned int)po.aux[2]);
     }
     RtCuTensorMap tmq, tmk, tmv;
-    if (!rt_sm90_enc_qkv_3d(ws, is_fp8, 128, H, H_kv, (int64_t)po.aux[0], (int64_t)po.aux[1],
-                            q, k, v, &tmq, &tmk, &tmv)) {
+    if (!rt_sm90_enc_qkv_3d(ws, is_fp8, hd, H, H_kv, (int64_t)po.aux[0], (int64_t)po.aux[1], q, k, v, &tmq, &tmk, &tmv)) {
         return RT_SM90_CUDA_INELIGIBLE;
     }
     CUdeviceptr zero_cuq = 0, a4 = is_fp8 ? 0 : norm;
@@ -474,7 +471,7 @@ static inline CUresult rt_sm90_dense_bshd_impl(
         &tmq, &tmk, &tmv, &zero_cuq, &a4, &out, &lse,
         &B, &total_q, &total_k, &H, &H_kv, &eff_scale, &out_scale, &c32
     };
-    CUresult lcr = st->cu.cuLaunchKernel(ws->fn_attn_90a[is_fp8 ? 1 : 0][1], (unsigned int)po.gx, (unsigned int)po.gy, 1u,
+    CUresult lcr = st->cu.cuLaunchKernel(ws->fn_attn_90a[is_fp8 ? 1 : 0][di], (unsigned int)po.gx, (unsigned int)po.gy, 1u,
                                          (unsigned int)po.bx, 1u, 1u, (unsigned int)po.smem, st->cu.stream, args, NULL);
     if (lcr == CUDA_SUCCESS) {
         if (is_fp8) st->cu.legacy_fa3_fp8_launches++;
@@ -484,8 +481,7 @@ static inline CUresult rt_sm90_dense_bshd_impl(
 }
 #endif
 
-/* Uniform dense BSHD Hopper sm_90a FA3 fast path (D=128 BF16, zero cu_q/cu_k buffer needed;
- * writes lse[(b*H+h)*Sq+ql] and optional training norm[2*row] = [m_natural, inv_l]). */
+/* Dense BSHD Hopper sm_90a FA3 fast path (D=64/128 BF16; causal bit1 selects D=64). */
 static inline CUresult rt_cuda_sm90a_dense_bshd_attn_fwd(
     RtState *st, const RtSm90WgmmaState *ws,
     CUdeviceptr q, CUdeviceptr k, CUdeviceptr v,
