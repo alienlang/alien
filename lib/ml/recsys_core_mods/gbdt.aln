@@ -1175,23 +1175,38 @@
       (let ((thrs (build-all-obl-thrs trees cuts n-cuts 0 nt (vec-make nt (f64-vec-make 0 0.0))))
             (use-xt (and (fx<= d 256) (fx>= n 56) (fx>= (obl-cnt-d6 trees 0 nt 0) (fxshl d 1)))))
         (pred-trees-raw-tiles x d trees thrs use-xt (f64-vec-make (if use-xt (fx* d 264) 1) 0.0) out 0 n nt))))
+  ;; Scores a validated model with either a fresh constant buffer or a copy of a caller margin.
+  (def- predict-oblivious ((model GbdtModel) (x f64-vec) (n i64) (margin (? f64-vec))) -> f64-vec
+    (let* ((spec (gbdtmodel-quant model))
+           (d (quantspec-n-features spec))
+           (nb (quantspec-n-bins spec))
+           (n-cuts (fx- nb 1))
+           (cuts (quantspec-cuts spec))
+           (_vs (if (or (fx< nb 2) (fx> nb 64) (not (matrix-len-ok-p (f64-vec-len cuts) d n-cuts)))
+                 (error "gbdt-quantize-matrix: invalid QuantSpec") 0))
+           (trees (gbdtmodel-trees model))
+           (nt (vec-len trees))
+           ((out0 !f64-vec)
+             (cond
+               ((null margin) (f64-vec-make n (gbdtmodel-base-score model)))
+               ((matrix-len-ok-p (f64-vec-len x) n d)
+                (copy-f64 margin (f64-vec-make n 0.0) 0 n))
+               (t (error "gbdt-quantize-matrix: length != n*d")))))
+      (if (and (cuts-mono-p cuts 0 d n-cuts) (obl-trees-direct-p trees 0 nt n-cuts))
+        (pred-trees-raw-loop x cuts d n-cuts trees out0 0 nt n)
+        (pred-trees-loop (gbdt-quantize-matrix x n spec) trees out0 0 nt n))))
   ;; Predict raw scores (log-odds for loss=0, regression value for loss=1) with base-margin.
   (def gbdt-predict-margin ((model GbdtModel) (x f64-vec) (n i64) (base-margin f64-vec)) -> f64-vec
     (if (or (fx< n 0) (not (fx= (f64-vec-len base-margin) n))) (error "gbdt-predict-margin: base-margin length mismatch")
-      (let* ((_vm (validate-gbdt-model model)) (spec (gbdtmodel-quant model)) (d (quantspec-n-features spec)) (nb (quantspec-n-bins spec)) (n-cuts (fx- nb 1)) (cuts (quantspec-cuts spec))
-             (_vs (if (or (fx< nb 2) (fx> nb 64) (not (matrix-len-ok-p (f64-vec-len cuts) d n-cuts))) (error "gbdt-quantize-matrix: invalid QuantSpec") 0))
-             (_vx (if (not (matrix-len-ok-p (f64-vec-len x) n d)) (error "gbdt-quantize-matrix: length != n*d") 0))
-             (trees (gbdtmodel-trees model)) (nt (vec-len trees)) ((out0 !f64-vec) (copy-f64 base-margin (f64-vec-make n 0.0) 0 n)))
-        (if (and (cuts-mono-p cuts 0 d n-cuts) (obl-trees-direct-p trees 0 nt n-cuts))
-          (pred-trees-raw-loop x cuts d n-cuts trees out0 0 nt n)
-          (pred-trees-loop (gbdt-quantize-matrix x n spec) trees out0 0 nt n)))))
+      (let ((_vm (validate-gbdt-model model)))
+        (predict-oblivious model x n base-margin))))
   ;; Predict raw scores starting from the model's fitted constant base score.
   (def gbdt-predict ((model GbdtModel) (x f64-vec) (n i64)) -> f64-vec
     (if (fx< n 0) (error "gbdt-predict: negative row count")
       (let* ((_vm (validate-gbdt-model model))
              (_lx (if (not (matrix-len-ok-p (f64-vec-len x) n (gbdtmodel-n-features model)))
                     (error "gbdt-predict: length != n*d") 0)))
-        (gbdt-predict-margin model x n (f64-vec-make n (gbdtmodel-base-score model))))))
+        (predict-oblivious model x n nil))))
   ;; Asymmetric Leaf-Wise Best-First Histogram GBDT (LightGBM-style) Reuses the exact same column-major QuantSpec and 2nd-order Newton objectives. Internal nodes have feat >= 0 and children (left, right); leaves have feat = -1.
   (defstruct LeafTree
     (n-nodes i64)
@@ -1903,22 +1918,36 @@
            (pred-leaftrees-raw-loop x cuts d n-cuts trees
              (pred-leaftree-raw-go x (leaftree-feat tr) thr (leaftree-left tr) (leaftree-right tr) (leaftree-val tr) d out 0 0 n)
              (fx+ t-idx 1) nt n))))))
+  ;; Scores validated leaf-wise trees with a fresh accumulator for the chosen base margin.
+  (def- predict-leafwise ((model LeafGbdtModel) (x f64-vec) (n i64) (margin (? f64-vec))) -> f64-vec
+    (let* ((spec (leafgbdtmodel-quant model))
+           (d (quantspec-n-features spec))
+           (nb (quantspec-n-bins spec))
+           (n-cuts (fx- nb 1))
+           (cuts (quantspec-cuts spec))
+           (_vs (if (or (fx< nb 2) (fx> nb 64) (not (matrix-len-ok-p (f64-vec-len cuts) d n-cuts)))
+                 (error "gbdt-quantize-matrix: invalid QuantSpec") 0))
+           (trees (leafgbdtmodel-trees model))
+           (nt (vec-len trees))
+           ((out0 !f64-vec)
+             (cond
+               ((null margin)
+                (f64-vec-make n (leafgbdtmodel-base-score model)))
+               ((matrix-len-ok-p (f64-vec-len x) n d)
+                (copy-f64 margin (f64-vec-make n 0.0) 0 n))
+               (t (error "gbdt-quantize-matrix: length != n*d")))))
+      (if (and (cuts-mono-p cuts 0 d n-cuts) (lw-trees-direct-p trees 0 nt n-cuts))
+        (pred-leaftrees-raw-loop x cuts d n-cuts trees out0 0 nt n)
+        (pred-leaftrees-loop (gbdt-quantize-matrix x n spec) trees out0 0 nt n))))
   ;; Predict raw scores from a LeafGbdtModel starting from per-row base-margin.
   (def gbdt-predict-leafwise-margin ((model LeafGbdtModel) (x f64-vec) (n i64) (base-margin f64-vec)) -> f64-vec
     (if (or (fx< n 0) (not (fx= (f64-vec-len base-margin) n)))
       (error "gbdt-predict-leafwise-margin: base-margin length mismatch")
-      (let* ((_vm (validate-leaf-gbdt-model model)) (spec (leafgbdtmodel-quant model))
-             (d (quantspec-n-features spec)) (nb (quantspec-n-bins spec)) (n-cuts (fx- nb 1)) (cuts (quantspec-cuts spec))
-             (_vs (if (or (fx< nb 2) (fx> nb 64) (not (matrix-len-ok-p (f64-vec-len cuts) d n-cuts))) (error "gbdt-quantize-matrix: invalid QuantSpec") 0))
-             (_vx (if (not (matrix-len-ok-p (f64-vec-len x) n d)) (error "gbdt-quantize-matrix: length != n*d") 0))
-             (trees (leafgbdtmodel-trees model)) (nt (vec-len trees))
-             ((out0 !f64-vec) (copy-f64 base-margin (f64-vec-make n 0.0) 0 n)))
-        (if (and (cuts-mono-p cuts 0 d n-cuts) (lw-trees-direct-p trees 0 nt n-cuts))
-          (pred-leaftrees-raw-loop x cuts d n-cuts trees out0 0 nt n)
-          (pred-leaftrees-loop (gbdt-quantize-matrix x n spec) trees out0 0 nt n)))))
+      (let ((_vm (validate-leaf-gbdt-model model)))
+        (predict-leafwise model x n base-margin))))
   ;; Predict raw scores from a LeafGbdtModel starting from its fitted constant base score.
   (def gbdt-predict-leafwise ((model LeafGbdtModel) (x f64-vec) (n i64)) -> f64-vec
     (if (fx< n 0) (error "gbdt-predict-leafwise: negative row count")
       (let* ((_vm (validate-leaf-gbdt-model model))
              (_lx (if (not (matrix-len-ok-p (f64-vec-len x) n (leafgbdtmodel-n-features model))) (error "gbdt-predict-leafwise: length != n*d") 0)))
-        (gbdt-predict-leafwise-margin model x n (f64-vec-make n (leafgbdtmodel-base-score model)))))))
+        (predict-leafwise model x n nil)))))

@@ -394,10 +394,10 @@
 
   ;; Accumulates positive and negative weights over a tied-score span (raw when max-p <= 0, scaled otherwise; ord=nil walks 0..n-1).
   (def- auc-tie-span ((scores f64-vec) (labels f64-vec) (weights f64-vec) (max-p f64) (max-n f64)
-                      (ord (? i64-vec)) (j i64) (n i64) (s0 f64) (wp f64) (wn f64)) -> vec
-    (if (fx>= j n) (vec j wp wn)
+                      (ord (? i64-vec)) (j i64) (n i64) (s0 f64) (wp f64) (wn f64)) -> (values i64 f64 f64)
+    (if (fx>= j n) (values j wp wn)
       (let* ((idx (if (null ord) j (i64-vec-ref ord j))) (s (f64-vec-ref scores idx)))
-        (if (not (f64= s s0)) (vec j wp wn)
+        (if (not (f64= s s0)) (values j wp wn)
           (let ((raw? (num/f64-le max-p 0.0)) (w0 (f64-vec-ref weights idx)) (y (f64-vec-ref labels idx)))
             (let ((w (if raw? (check-weight "weighted-roc-auc" w0) w0)))
               (cond
@@ -412,13 +412,12 @@
 
   ;; Scans sorted indices collecting (tot-pos, cum-neg, concord); raw when max-p <= 0, scaled otherwise, ord=nil walks 0..n-1.
   (def- auc-scan-loop ((scores f64-vec) (labels f64-vec) (weights f64-vec) (max-p f64) (max-n f64)
-                       (ord (? i64-vec)) (i i64) (n i64) (cum-neg f64) (tot-pos f64) (concord f64)) -> vec
-    (if (fx>= i n) (vec tot-pos cum-neg concord)
-      (let* ((s0 (f64-vec-ref scores (if (null ord) i (i64-vec-ref ord i))))
-             (sp (auc-tie-span scores labels weights max-p max-n ord i n s0 0.0 0.0))
-             (wp (at sp 1)) (wn (at sp 2)))
-        (auc-scan-loop scores labels weights max-p max-n ord (at sp 0) n (f64+ cum-neg wn) (f64+ tot-pos wp)
-          (f64+ concord (f64* wp (f64+ cum-neg (f64* 0.5 wn))))))))
+                       (ord (? i64-vec)) (i i64) (n i64) (cum-neg f64) (tot-pos f64) (concord f64)) -> (values f64 f64 f64)
+    (if (fx>= i n) (values tot-pos cum-neg concord)
+      (let ((s0 (f64-vec-ref scores (if (null ord) i (i64-vec-ref ord i)))))
+        (bind ((j i64) (wp f64) (wn f64)) (auc-tie-span scores labels weights max-p max-n ord i n s0 0.0 0.0)
+          (auc-scan-loop scores labels weights max-p max-n ord j n (f64+ cum-neg wn) (f64+ tot-pos wp)
+            (f64+ concord (f64* wp (f64+ cum-neg (f64* 0.5 wn)))))))))
 
   ;; Finds per-class maximum weights (max-pos . max-neg) over validated weights for scale-invariant AUC.
   (def- max-class-weights-loop ((labels f64-vec) (weights f64-vec) (i i64) (n i64) (mp f64) (mn f64)) -> (pair f64 f64)
@@ -430,18 +429,18 @@
 
   ;; Finalizes ROC-AUC ratio from (tot-pos, cum-neg, concord), rescaling per class on overflow/underflow.
   (def- auc-finalize ((scores f64-vec) (labels f64-vec) (weights f64-vec) (ord (? i64-vec)) (n i64)) -> f64
-    (let* ((r0 (auc-scan-loop scores labels weights 0.0 0.0 ord 0 n 0.0 0.0 0.0))
-           (tp0 (at r0 0)) (cn0 (at r0 1)) (cc0 (at r0 2)) (d0 (f64* tp0 cn0)))
-      (cond
-        ((or (num/f64-le tp0 0.0) (num/f64-le cn0 0.0)) (num/f64-nan))
-        ((and (num/f64-finite-p cc0) (num/f64-finite-p d0) (num/f64-ge d0 1e-280) (num/f64-le d0 1e280)) (f64/ cc0 d0))
-        ((any-nan-loop labels 0 n) (num/f64-nan))
-        (t (let* ((mx (max-class-weights-loop labels weights 0 n 0.0 0.0)) (mp (car mx)) (mn (cdr mx)))
-             (if (or (num/f64-le mp 0.0) (num/f64-le mn 0.0)) (num/f64-nan)
-               (let* ((r1 (auc-scan-loop scores labels weights mp mn ord 0 n 0.0 0.0 0.0))
-                      (tp1 (at r1 0)) (cn1 (at r1 1)) (d1 (f64* tp1 cn1)))
-                 (if (or (num/f64-le tp1 0.0) (num/f64-le cn1 0.0) (num/f64-le d1 0.0))
-                   (num/f64-nan) (f64/ (at r1 2) d1)))))))))
+    (bind ((tp0 f64) (cn0 f64) (cc0 f64)) (auc-scan-loop scores labels weights 0.0 0.0 ord 0 n 0.0 0.0 0.0)
+      (let ((d0 (f64* tp0 cn0)))
+        (cond
+          ((or (num/f64-le tp0 0.0) (num/f64-le cn0 0.0)) (num/f64-nan))
+          ((and (num/f64-finite-p cc0) (num/f64-finite-p d0) (num/f64-ge d0 1e-280) (num/f64-le d0 1e280)) (f64/ cc0 d0))
+          ((any-nan-loop labels 0 n) (num/f64-nan))
+          (t (let* ((mx (max-class-weights-loop labels weights 0 n 0.0 0.0)) (mp (car mx)) (mn (cdr mx)))
+               (if (or (num/f64-le mp 0.0) (num/f64-le mn 0.0)) (num/f64-nan)
+                 (bind ((tp1 f64) (cn1 f64) (cc1 f64)) (auc-scan-loop scores labels weights mp mn ord 0 n 0.0 0.0 0.0)
+                   (let ((d1 (f64* tp1 cn1)))
+                     (if (or (num/f64-le tp1 0.0) (num/f64-le cn1 0.0) (num/f64-le d1 0.0))
+                       (num/f64-nan) (f64/ cc1 d1)))))))))))
 
   ;; Exact weighted ROC-AUC via tie-averaged Mann-Whitney U statistic (ping-pong threaded merge + zero-alloc sorted path).
   (def weighted-roc-auc ((scores f64-vec) (labels f64-vec) (weights f64-vec)) -> f64

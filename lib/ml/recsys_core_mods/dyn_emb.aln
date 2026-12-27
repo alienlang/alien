@@ -155,37 +155,39 @@
     (dynembref-stats ref))
 
   ;; Eviction order on heap snapshots (freq . tick): LRU by older tick, LFU by lower freq then older tick.
-  (def- evict-better-p ((pol sym) (ka i64) (kb i64) (hs (map i64 (pair i64 i64)))) -> bool
-    (let ((sa (get hs ka))
-          (sb (get hs kb)))
-      (if (eq pol 'lru)
-        (fx< (cdr sa) (cdr sb))
-        (or (fx< (car sa) (car sb)) (and (fx= (car sa) (car sb)) (fx< (cdr sa) (cdr sb)))))))
+  (def- evict-better-p ((pol sym) (sa (pair i64 i64)) (sb (pair i64 i64))) -> bool
+    (if (eq pol 'lru)
+      (fx< (cdr sa) (cdr sb))
+      (or (fx< (car sa) (car sb)) (and (fx= (car sa) (car sb)) (fx< (cdr sa) (cdr sb))))))
 
   ;; Sifts key upward from pos in the lazy snapshot min-heap ordered by evict-better-p.
   (def- evict-heap-up ((pol sym) (hk (pvec i64)) (pos i64) (key i64)
-                       (hs (map i64 (pair i64 i64)))) -> (pvec i64)
+                       (sn (pair i64 i64)) (hs (map i64 (pair i64 i64)))) -> (pvec i64)
     (if (fx<= pos 0)
       (pvec-set hk 0 key)
       (let* ((par (fxshr (fx- pos 1) 1))
              (pk (pvec-ref hk par)))
-        (if (evict-better-p pol key pk hs)
-          (evict-heap-up pol (pvec-set hk pos pk) par key hs)
+        (if (evict-better-p pol sn (get hs pk))
+          (evict-heap-up pol (pvec-set hk pos pk) par key sn hs)
           (pvec-set hk pos key)))))
 
   ;; Sifts key downward from pos within the lazy snapshot min-heap [0..sz) ordered by evict-better-p.
   (def- evict-heap-down ((pol sym) (hk (pvec i64)) (pos i64) (sz i64) (key i64)
-                         (hs (map i64 (pair i64 i64)))) -> (pvec i64)
+                         (sn (pair i64 i64)) (hs (map i64 (pair i64 i64)))) -> (pvec i64)
     (let ((l (fx+ (fxshl pos 1) 1)))
       (if (fx>= l sz)
         (pvec-set hk pos key)
         (let* ((r (fx+ l 1))
                (lk (pvec-ref hk l))
-               (use-r (and (fx< r sz) (evict-better-p pol (pvec-ref hk r) lk hs)))
+               (ls (get hs lk))
+               (has-r (fx< r sz))
+               (rk (if has-r (pvec-ref hk r) lk))
+               (rs (if has-r (get hs rk) ls))
+               (use-r (and has-r (evict-better-p pol rs ls)))
                (best-i (if use-r r l))
-               (best-k (if use-r (pvec-ref hk r) lk)))
-          (if (evict-better-p pol best-k key hs)
-            (evict-heap-down pol (pvec-set hk pos best-k) best-i sz key hs)
+               (best-k (if use-r rk lk)))
+          (if (evict-better-p pol (if use-r rs ls) sn)
+            (evict-heap-down pol (pvec-set hk pos best-k) best-i sz key sn hs)
             (pvec-set hk pos key))))))
 
   ;; Lazily revalidates the heap root: hits only raise (freq . tick), so a root whose snapshot is current is the
@@ -198,8 +200,8 @@
            (ct (map-get-or ts k 0)))
       (if (and (fx= (car sn) cf) (fx= (cdr sn) ct))
         (cons hk hs)
-        (let ((hs1 (put hs k (cons cf ct))))
-          (settle-root pol (evict-heap-down pol hk 0 sz k hs1) hs1 fs ts sz)))))
+        (let* ((sn1 (cons cf ct)) (hs1 (put hs k sn1)))
+          (settle-root pol (evict-heap-down pol hk 0 sz k sn1 hs1) hs1 fs ts sz)))))
 
   ;; Inserts key with initial row vector row-v, evicting one exact LRU/LFU victim via lazy root settlement if full.
   (def- insert-or-evict-row ((ref DynEmbRef) (key i64) (row-v f32-vec)
@@ -218,11 +220,12 @@
            (clk (fx+ (dynembref-clock ref) 1))
            (st (dynembref-stats ref))
            (cur-sz (dynembstats-size st))
+           (sn (cons 1 clk))
            (new-misses (if count-miss (fx+ (dynembstats-misses st) 1) (dynembstats-misses st))))
       (if (fx< cur-sz cap)
         (let* ((fs1 (put fs key 1))
                (ts1 (put ts key clk))
-               (hs1 (put hs key (cons 1 clk))))
+               (hs1 (put hs key sn)))
           (make-dynembref cfg
                           (put ws key row-v)
                           (put as key 0.0)
@@ -230,7 +233,7 @@
                           ts1
                           (pvec-push sl key)
                           (put ks key cur-sz)
-                          (evict-heap-up pol (pvec-push hk key) cur-sz key hs1)
+                          (evict-heap-up pol (pvec-push hk key) cur-sz key sn hs1)
                           hs1
                           clk
                           (make-dynembstats (fx+ cur-sz 1) cap
@@ -243,7 +246,7 @@
                (vslot (get ks victim))
                (fs1 (put (del fs victim) key 1))
                (ts1 (put (del ts victim) key clk))
-               (hs1 (put (del (cdr sh) victim) key (cons 1 clk))))
+               (hs1 (put (del (cdr sh) victim) key sn)))
           (make-dynembref cfg
                           (put (del ws victim) key row-v)
                           (put (del as victim) key 0.0)
@@ -251,7 +254,7 @@
                           ts1
                           (pvec-set sl vslot key)
                           (put (del ks victim) key vslot)
-                          (evict-heap-down pol hk1 0 cur-sz key hs1)
+                          (evict-heap-down pol hk1 0 cur-sz key sn hs1)
                           hs1
                           clk
                           (make-dynembstats cur-sz cap
@@ -330,11 +333,11 @@
       ((fx< k s1)
        (let* ((key (i64-vec-ref ids k))
               (ws (dynembref-weights ref))
+              (row-v (map-get-or ws key nil))
               (base (fx* b dim)))
          (cond
-           ((has ws key)
-            (let* ((row-v (get ws key))
-                   (ref1 (touch-hit ref key t))
+           ((not (null row-v))
+            (let* ((ref1 (touch-hit ref key t))
                    ((out1 !f32-vec) (accum-bag-loop out base row-v 0 dim)))
               (lookup-bags-go ref1 ids offsets b batch (fx+ k 1) s1 bag-len dim mode insert-missing out1)))
            (insert-missing

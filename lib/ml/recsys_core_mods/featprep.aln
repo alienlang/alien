@@ -230,11 +230,17 @@
 
   ;; Reduces a hash by unsigned modulo, not signed remainder. Requires buckets > 0.
   (def hash-bucket-ref ((hash U64) (buckets i64)) -> i64
-    (if (fx<= buckets 0)
-      (error "hash bucket: positive bucket count required")
-      (let* ((n (num/u64-from-fixnum buckets))
-             (opt (num/u64-to-fixnum-opt (cdr (num/u64-divmod hash n)))))
-        (if (null opt) (error "hash bucket: remainder outside fixnum range") (cdr opt)))))
+    (cond
+      ((fx<= buckets 0) (error "hash bucket: positive bucket count required"))
+      ((fx<= buckets 268435456)
+       ;; Reducing the high limb first keeps the joined value below 2^60.
+       (let ((hi (fxmod (num/u32-mask (cdr hash)) buckets))
+             (lo (num/u32-mask (car hash))))
+         (fxmod (fxor (fxshl hi 32) lo) buckets)))
+      (t
+       ;; The remainder is smaller than the positive fixnum divisor.
+       (let ((r (cdr (num/u64-divmod hash (num/u64-from-fixnum buckets)))))
+         (fxor (car r) (fxshl (cdr r) 32))))))
 
   ;; Hashes the ordered concatenation of two or three little-endian IDs.
   (def hashed-cross-ref ((ids (list U64)) (seed U64) (buckets i64)) -> i64

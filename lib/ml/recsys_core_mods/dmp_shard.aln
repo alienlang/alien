@@ -840,14 +840,17 @@
              (mc (if (f64> c max-c) c max-c)))
         (rank-stats-loop (fx+ r 1) w rh rc mh (fx+ sum-h h) mc (f64+ sum-c c)))))
 
-  ;; Fills send-splits rows [local-batch * D_p, ...] directly into affine !vec.
+  ;; Shares immutable send rows among ranks with the same per-peer count.
   (def- fill-send-splits ((p i64) (w i64) (lb i64) (rd i64-vec)
-                          (out (!vec i64-vec))) -> (vec i64-vec)
+                          (seen (map i64 i64-vec)) (out (!vec i64-vec))) -> (vec i64-vec)
     (if (fx>= p w)
       out
-      (let* ((row (i64-vec-make w (fx* lb (i64-vec-ref rd p))))
-             ((out1 (!vec i64-vec)) (vec-set out p row)))
-        (fill-send-splits (fx+ p 1) w lb rd out1))))
+      (let* ((count (fx* lb (i64-vec-ref rd p)))
+             (cached (map-get-or seen count nil)))
+        (if (null cached)
+          (let ((row (i64-vec-make w count)))
+            (fill-send-splits (fx+ p 1) w lb rd (put seen count row) (vec-set out p row)))
+          (fill-send-splits (fx+ p 1) w lb rd seen (vec-set out p cached))))))
 
   ;; Builds one recv-splits row [local-batch * D_0, ..., local-batch * D_{W-1}].
   (def- fill-recv-row ((p i64) (w i64) (lb i64) (rd i64-vec) (row !i64-vec)) -> !i64-vec
@@ -860,7 +863,7 @@
     (let* (((rrow0 !i64-vec) (i64-vec-make w 0))
            (rrow (fill-recv-row 0 w lb rd rrow0))
            ((sends0 (!vec i64-vec)) (vec-make w rrow))
-           (sends (fill-send-splits 0 w lb rd sends0))
+           (sends (fill-send-splits 0 w lb rd (map) sends0))
            (recvs (vec-make w rrow))
            (tot-comm (fx* w (fx* lb tot-dim))))
       (make-alltoallplan w lb sends recvs tot-comm)))
