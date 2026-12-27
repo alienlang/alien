@@ -411,6 +411,65 @@
       (ck "O(1)-stack 250-predicate DAG stratify + sort-rels" dag-ok)
       (ck "O(1)-stack 4KiB SWAR ws + string scan" long-ok))))
 
+;; Adds layered up/down edges (two parents per node) for a same-generation chain program.
+(def- chain-edges ((pr dl/DlProgram) (l i64) (nl i64) (w i64) (j i64)) -> dl/DlProgram
+  (cond
+    ((fx>= l (fx- nl 1)) pr)
+    ((fx>= j w) (chain-edges pr (fx+ l 1) nl w 0))
+    (t (let* ((u (fx+ (fx* l w) j)) (v1 (fx+ (fx* (fx+ l 1) w) j))
+              (v2 (fx+ (fx* (fx+ l 1) w) (fxmod (fx+ j 7) w)))
+              (p1 (dl/dl-add-int-fact2 (dl/dl-add-int-fact2 pr "up" u v1) "down" v1 u))
+              (p2 (dl/dl-add-int-fact2 (dl/dl-add-int-fact2 p1 "up" u v2) "down" v2 u)))
+         (chain-edges p2 l nl w (fx+ j 1))))))
+
+;; Adds flat(t, t) seeds for the top layer of a same-generation chain program.
+(def- chain-flats ((pr dl/DlProgram) (nl i64) (w i64) (j i64)) -> dl/DlProgram
+  (if (fx>= j w) pr
+    (let ((t1 (fx+ (fx* (fx- nl 1) w) j))) (chain-flats (dl/dl-add-int-fact2 pr "flat" t1 t1) nl w (fx+ j 1)))))
+
+;; Builds an nl-layer, width-w same-generation fact set.
+(def- chain-layers ((nl i64) (w i64)) -> dl/DlProgram
+  (chain-flats (chain-edges (dl/dl-empty) 0 nl w 0) nl w 0))
+
+;; Adds m pseudo-random up and down edges, plus a flat seed for every tenth one, over nodes 0..n-1. The cycles
+;; bring rows back into later deltas, so the counts change if a used row's word mask is not reset.
+(def- chain-cyclic ((pr dl/DlProgram) (i i64) (m i64) (n i64) (s i64)) -> dl/DlProgram
+  (if (fx>= i m) pr
+    (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647)) (a (fxmod (fxshr s1 4) n)) (b (fxmod (fxshr s1 12) n))
+           (c (fxmod (fxshr s1 18) n)) (p1 (dl/dl-add-int-fact2 (dl/dl-add-int-fact2 pr "up" a b) "down" b c)))
+      (chain-cyclic (if (fx= (fxmod i 10) 0) (dl/dl-add-int-fact2 p1 "flat" c a) p1) (fx+ i 1) m n s1))))
+
+;; True iff the same-generation rules over facts pr give the pinned sg count, iterations, join steps, and digest.
+;; The recursive rule reads sg(p, q), so ("B" "A") joins the previous delta by its other column.
+(def- chain-ok? ((pr dl/DlProgram) (p str) (q str) (cnt i64) (iters i64) (steps i64) (dig str)) -> bool
+  (match (dl/dl-eval
+           (dl/dl-add-rule
+             (dl/dl-add-rule pr (dl/dl-rule "sg" (list (dl/dl-var "X") (dl/dl-var "Y"))
+                                  (list (dl/dl-lit "flat" (list (dl/dl-var "X") (dl/dl-var "Y")))) nil))
+             (dl/dl-rule "sg" (list (dl/dl-var "X") (dl/dl-var "Y"))
+               (list (dl/dl-lit "up" (list (dl/dl-var "X") (dl/dl-var "A")))
+                     (dl/dl-lit "sg" (list (dl/dl-var p) (dl/dl-var q)))
+                     (dl/dl-lit "down" (list (dl/dl-var "B") (dl/dl-var "Y")))) nil)))
+    ((r/Err _) nil)
+    ((r/Ok db) (and (fx= (dl/dl-rel-count db "sg") cnt) (fx= (dl/dl-db-iters db) iters)
+                    (fx= (dl/dl-db-join-steps db) steps) (equal (dl/dl-db-digest db) dig)))))
+
+;; Covers the word-mask chain path and the wider-stride fallback on both sides of its boundary.
+(def- t-chain-strides ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (->> tl
+    (ck "chain word masks, 6x60 (stride 12)"
+        (chain-ok? (chain-layers 6 60) "A" "B" 2160 6 3360 "ade0ce9ccd2cb05ce956e3e20a016ef45fcb15f8483980d73045fccbddddef9d"))
+    (ck "chain word masks at the widest mask, 5x192 (stride 30)"
+        (chain-ok? (chain-layers 5 192) "A" "B" 4800 5 7872 "009303c8f698b96f591e730abdd39e534fb550134ccbd0690c4c69ee4d8bb022"))
+    (ck "chain fallback just past the mask boundary, 5x193 (stride 31)"
+        (chain-ok? (chain-layers 5 193) "A" "B" 4825 5 7913 "f2e22ea402332385d59d5cc767ef719042bb45487fb209f6e5f268546df1f81b"))
+    (ck "chain fallback, 4x300 (stride 38)"
+        (chain-ok? (chain-layers 4 300) "A" "B" 4800 4 8400 "5dee07c9c691d5d0d860c624d7b0614c8d51debccc873e670dbba3bd52d31b98"))
+    (ck "chain word masks on a cyclic graph, 125 nodes (stride 4)"
+        (chain-ok? (chain-cyclic (dl/dl-empty) 0 190 125 7) "A" "B" 5160 14 5535 "336d076a727c14654a1ab1a76c150df9ebd3f979072107058b403865f5547e11"))
+    (ck "chain word masks on a cyclic graph with a swapped delta, 125 nodes (stride 4)"
+        (chain-ok? (chain-cyclic (dl/dl-empty) 0 190 125 7) "B" "A" 5728 15 6103 "45cd3a0611ae8988bc58a7196612a5b5677b7a55129738969c637561006218d5"))))
+
 ;; Joins failure labels for error reporting.
 (def- join-errs ((xs (list str)) (sb !strbuf)) -> str
   (if (null xs) (strbuf-to-str sb)
@@ -428,7 +487,8 @@
                (t-parser-edges)
                (t-bounds-and-caps)
                (t-sort-tuples)
-               (t-o1-stack))))
+               (t-o1-stack)
+               (t-chain-strides))))
     (if (null (cdr tl))
       (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
       (error (cat "datalog_w8h_test failed:" (join-errs (reverse (cdr tl)) (strbuf-new 256)))))))

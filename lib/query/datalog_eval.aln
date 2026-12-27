@@ -684,8 +684,12 @@
                  (let* ((srow (fx+ snap-bm (fx* kval stride)))
                         (drow (fx+ h-bm (fx* a stride)))
                         ((m1 !i32-vec)
-                         (let ((rw (ar/bm-diff-scan4 m srow drow stride)))
-                           (if (fx= rw 0) m (ar/bm-or-full-emit! m hd srow drow a (fx- stride rw) stride)))))
+                         (let ((wm (i32-vec-ref m (fx+ aux (fx+ h-dom kval)))))
+                           (if (fx= wm 0)
+                             (let ((rw (ar/bm-diff-scan4 m srow drow stride)))
+                               (if (fx= rw 0) m (ar/bm-or-full-emit! m hd srow drow a (fx- stride rw) stride)))
+                             (let ((ru (ar/bm-mask-scan m srow drow wm)))
+                               (if (fx= ru 0) m (ar/bm-or-mask-emit! m hd srow drow a ru)))))))
                    (bm2-ab-rowor-scan m1 (fx+ r0 1) end0 d0 kcol0 hs0 hd snap-bm aux h-bm h-dom stride
                      (fx- rem kc))))))))))))
 
@@ -741,7 +745,7 @@
                                 (if (fx= (fxand (i32-vec-ref m (fx+ srow w)) (fxxor (i32-vec-ref m (fx+ drow w)) -1)) 0)
                                   m
                                   (ar/bm-or-mask-emit! m hd srow drow a wm))))
-                             ((and (fx<= stride 30) (fx<= (i64-popcnt wm) (fxshr stride 2)))
+                             ((and (fx<= stride 30) (fx<= (i64-popcnt wm) (fxshr stride 1)))
                               (let ((ru (ar/bm-mask-scan m srow drow wm)))
                                 (if (fx= ru 0) m (ar/bm-or-mask-emit! m hd srow drow a ru))))
                              (t
@@ -1186,12 +1190,21 @@
   ;; Emits the rule head tuple from var-env directly into Full[hpred].
   (def- emit-head! ((m !i32-vec) (hpred i64) (hsrcs i32-vec)) -> !i32-vec
     (let ((ar (i32-vec-len hsrcs)))
-      (if (fx= ar 2)
-        (let ((a (eval-src m (i32-vec-ref hsrcs 0)))
-              (b (eval-src m (i32-vec-ref hsrcs 1))))
-          (ar/rel-insert-full-2 m hpred a b))
-        (let (((m1 !i32-vec) (write-srcs! m hsrcs 0 ar 320)))
-          (ar/rel-insert-full-buf m1 hpred 320)))))
+      (cond
+        ((fx= ar 2)
+         (let ((a (eval-src m (i32-vec-ref hsrcs 0)))
+               (b (eval-src m (i32-vec-ref hsrcs 1))))
+           (ar/rel-insert-full-2 m hpred a b)))
+        ((fx= ar 3)
+         (let* ((v0 (eval-src m (i32-vec-ref hsrcs 0))) (v1 (eval-src m (i32-vec-ref hsrcs 1)))
+                (v2 (eval-src m (i32-vec-ref hsrcs 2)))
+                ((m1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set m 320 v0) 321 v1) 322 v2)))
+           (ar/rel-insert-full-buf m1 hpred 320)))
+        ((fx= ar 1)
+         (let ((v0 (eval-src m (i32-vec-ref hsrcs 0))))
+           (ar/rel-insert-full-buf (i32-vec-set m 320 v0) hpred 320)))
+        (t (let (((m1 !i32-vec) (write-srcs! m hsrcs 0 ar 320)))
+             (ar/rel-insert-full-buf m1 hpred 320))))))
 
   ;; Read-only context shared across exec-join-vm iterations so the loop keeps compact registers.
   (struct JoinEnv (steps (vec JoinStep)) (nsteps i64) (hpred i64) (hsrcs i32-vec) (vt agg/ValTable))
