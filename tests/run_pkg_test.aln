@@ -4286,6 +4286,9 @@
       (r run-line-check "deflate/gzip streaming boundary and hostile-input matrix (-O1/-O2/-Os, GC64K, compact Wasm32, gzip -dc and Python zlib oracle)"
         ((repo "build/alien-run") "--lib-dir" "lib" "tests/stdlib/codec/compression/run_deflate_stream_matrix.aln" alien (tmp "deflate_stream_matrix"))
         nil "DEFLATE_STREAM_MATRIX_RUNNER_OK")
+      (ra run-modes "inflate_stream_boundary --strict-types --caps none"
+        "tests/stdlib/codec/compression/inflate_stream_boundary_test.aln" strict "INFLATE_STREAM_BOUNDARY_OK ALL_TESTS_PASSED" all)
+      (rat run-pure-wasm32-compact "inflate_stream_boundary" "tests/stdlib/codec/compression/inflate_stream_boundary_test.aln")
       (r run-marker-check "deflate build production-extracted rev15/hint checker"
         (alien "-O2" "--lib-dir" "lib" "--file" "bench/media/w4_deflate_bench.aln" "--bin" (tmp "w4_prod_drv")) nil nil)
       (r run-marker-check "deflate production-extracted rev15 (65,535 pairs) & builder-request hints"
