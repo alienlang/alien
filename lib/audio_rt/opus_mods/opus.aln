@@ -526,22 +526,19 @@
                                           (f64-vec-scale trimmed (mp/exp2 (f64* (f64 gain) 0.0006488140810326879))))))
                            (res/Ok (make-opusoggaudio scaled kept ch 48000 hd tg)))))))))))))))))
 
-  ;; Slice 20 ms (`960`-frame) chunks from `[0..pre-skip)` leading prefix + `[pre-skip..pre-skip+tot-fr)` source PCM (zero-padding trailing partial packet), so RFC 7845 section 4.2 pre-skip trimming returns exact source audio `[0..tot-fr)`.
-  (def- enc-ogg-loop ((enc OpusEncoder) (pcm f64-vec) (pos i64) (pre-skip i64) (tot-fr i64) (pad-total i64)
+  ;; Encode source frames `[0..tot-fr)`, then silence up to `pad-total = tot-fr + pre-skip`, in 20 ms (`960`-frame) packets. The encoder's
+  ;; own delay fills the pre-skip that decoders trim (RFC 7845 section 4.2), and the trailing silence flushes the delayed end.
+  (def- enc-ogg-loop ((enc OpusEncoder) (pcm f64-vec) (pos i64) (tot-fr i64) (pad-total i64)
                       (cc i64) (acc (list str))) -> (res/Result (list str) str)
     (if (fx>= pos pad-total)
       (res/Ok (reverse acc))
       (let* ((end-pos (fx+ pos 960))
-             (src-lo (if (fx< pos pre-skip) pre-skip pos))
-             (src-hi (if (fx> end-pos pad-total) pad-total end-pos))
-             (blk (if (fx< src-lo src-hi)
-                    (copy-f64-slice (f64-vec-make (fx* 960 cc) 0.0) (fx* (fx- src-lo pos) cc)
-                                    pcm (fx* (fx- src-lo pre-skip) cc) 0 (fx* (fx- src-hi src-lo) cc))
-                    (f64-vec-make (fx* 960 cc) 0.0))))
+             (src-hi (if (fx> end-pos tot-fr) tot-fr end-pos))
+             (blk (copy-f64-slice (f64-vec-make (fx* 960 cc) 0.0) 0 pcm (fx* pos cc) 0 (fx* (fx- src-hi pos) cc))))
         (match (opus-encode-packet enc blk 960)
           ((res/Err e) (res/Err e))
           ((res/Ok ep)
-           (enc-ogg-loop (opusencodedpacket-encoder ep) pcm (fx+ pos 960) pre-skip tot-fr pad-total cc
+           (enc-ogg-loop (opusencodedpacket-encoder ep) pcm end-pos tot-fr pad-total cc
                          (cons (opusencodedpacket-bytes ep) acc)))))))
 
   ;; Encode 48 kHz interleaved float PCM (`1 <= tot-fr <= AUDIO-RT-MAX-FRAMES - pre-skip`) into an RFC 7845 Ogg Opus stream.
@@ -557,7 +554,7 @@
          (res/Err "opus: PCM buffer shorter than tot_fr * channels"))
         (t
          (let ((pad-total (fx+ tot-fr pre-skip)))
-           (match (enc-ogg-loop enc pcm 0 pre-skip tot-fr pad-total cc nil)
+           (match (enc-ogg-loop enc pcm 0 tot-fr pad-total cc nil)
              ((res/Err e) (res/Err e))
              ((res/Ok pkts)
               (ogg/ogg-mux-opus cc pre-skip 48000 0 serial vendor pkts tot-fr)))))))))
