@@ -1,0 +1,163 @@
+;;; Globs and ignore files for win64_unicode_regex_uri_parity_test.aln, Windows spellings included.
+
+(import result :as res)
+(import str :as s)
+(import text.glob :as g)
+(import ur_show :as w)
+
+;; Paths every pattern is tried against: both separators, drives, dots, spaces and non-ASCII names.
+(def- paths () -> (list str)
+  (list "" "a" "A" "ab" "a/b" "a\\b" "src/main.aln" "src\\main.aln" "SRC/MAIN.ALN" "src/a/b/c.aln" "src/a/b/c.als"
+        "lib/README.md" "a.txt" ".hidden" ".hidden/x" "a/.b" "a/../a/b" "./a" "a//b" "/a" "a/" "C:/work/a.txt"
+        "C:\\work\\a.txt" "//srv/share/a" "file name.txt" "a-b_c.1" "-a" "]a" "{a,b}" "*" "?" "\\"
+        (cat "caf" (w/utf8 (list 233)) ".txt") (w/utf8 (list 26085 26412 46 116 120 116))
+        "build/out.o" "build" "docs/a/b.tmp" "x1" "x9" "x10" "aaaa" "abababab" "a/b/c/d/e/f"))
+
+;; One pattern against every path, with default options, case folding and a separator that is not literal.
+(def- pattern-case ((p str)) -> any
+  (let ((try (lambda ((r (res/Result g/Glob str))) -> any
+               (match r
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok x) (list (g/glob-pattern x) (g/glob-branch-count x)
+                                   (w/each (lambda ((path str)) -> any (g/glob-matches-checked x path)) (paths))))))))
+    (list (try (g/glob-compile p))
+          (try (g/glob-compile-opts p (g/make-globopts 4096 4096 10000 256 t t)))
+          (try (g/glob-compile-opts p (g/make-globopts 4096 4096 10000 256 nil nil))))))
+
+;; Stars, questions, classes, braces and escapes over the whole path list.
+(def- pattern-cases () -> str
+  (cat
+    (w/check "glob star stays in a segment" (list (g/glob-match-str? "src/*.aln" "src/a/b.aln") (g/glob-match-str? "src/**/*.aln" "src/a/b.aln")
+                                                   (g/glob-match-str? "a/**/b" "a/b") (g/glob-match-str? "*" "")
+                                                   (g/glob-match-str? "?" "") (g/glob-match-str? "?" "/"))
+      (list (res/Ok nil) (res/Ok t) (res/Ok t) (res/Ok t) (res/Ok nil) (res/Ok nil)))
+    (w/check "glob case folding" (list (g/glob-match-str? "*.txt" "A.TXT")
+                                       (g/glob-match-str-opts? "*.txt" "A.TXT" (g/make-globopts 4096 4096 10000 256 t t)))
+      (list (res/Ok nil) (res/Ok t)))
+    (w/line "glob limits"
+      (list (g/glob-default-max-pattern-bytes) (g/glob-hard-max-pattern-bytes) (g/glob-default-max-path-bytes)
+            (g/glob-hard-max-path-bytes) (g/glob-default-max-rules) (g/glob-hard-max-rules)
+            (g/glob-default-max-braces) (g/glob-hard-max-braces) (g/glob-max-brace-depth) (g/glob-default-opts)
+            (g/glob-clamp-opts (g/make-globopts 4611686018427387904 -4611686018427387904 4611686018427387904 -4611686018427387904 t nil))))
+    (w/line "glob patterns"
+      (w/each pattern-case
+        (list "" "*" "**" "?" "a" "A" "*.txt" "src/*.aln" "src/**/*.aln" "**/*.aln" "a/**/b" "a/**" "**/b"
+              "src/*.{aln,als,md}" "{src,lib}/**/*.{aln,md}" "{{{{a,b}}}}" "file{.txt,}" "{a,b}{1,2}"
+              "[abc]" "[!abc]*" "[^0-9]" "[]a]*" "[-a]*" "[a-c-e]" "[[:alpha:]][[:digit:]]"
+              "x[0-9]" "x[0-9][0-9]" "a?b" "a*b*c" ".*" "**/.*" "C:/*" "C:\\*" "//srv/**"
+              "\\*" "\\{a,b\\}" "a\\\\b" "src\\*.aln" "*name*" "????" "a/**\\/b" "**a**" "a**b"
+              (s/repeat "{a,b}" 8) (cat (w/utf8 (list 233)) "*") "*.{txt,}" "[![:digit:]]*")))
+    (w/line "glob errors"
+      (w/each (lambda ((p str)) -> any (g/glob-compile p))
+        (list "[a" "[[:bogus:]]" "[[:alpha]" "{a,b" "a}b" "\\" "{{{{{a,b}}}}}" (s/repeat "{a,b}" 9)
+              (s/repeat "{a,b}" 20) (s/repeat "a" 4097) (w/raw (list 97 0 98)) "[z-a]" "a[\\]")))
+    (w/line "glob caps"
+      (let ((small (g/make-globopts 8 8 2 1 nil t)))
+        (list (g/glob-compile-opts "123456789" small) (g/glob-match-str-opts? "*" "123456789" small)
+              (g/glob-compile-opts "{a,b}" small) (g/gitignore-parse-opts "a\nb\nc\n" small)
+              (g/glob-match-str-opts? "{a,b}" "{a,b}" (g/make-globopts 4096 4096 10000 0 nil t))
+              (g/glob-matches? (w/must (g/glob-compile "*")) (w/raw (list 97 0)))
+              (g/glob-matches-checked (w/must (g/glob-compile "*")) (w/raw (list 97 0))))))
+    (w/digest-line "glob every byte"
+      (w/each (lambda ((p str)) -> any
+                (let ((x (w/must (g/glob-compile p))))
+                  (list p (bytes-each x 0 nil) (bytes-each (w/must (g/glob-compile-opts p (g/make-globopts 4096 4096 10000 256 t t))) 0 nil))))
+        (list "[[:alpha:]]" "[[:digit:]]" "[[:alnum:]]" "[[:space:]]" "[[:xdigit:]]" "[[:upper:]]"
+              "[[:lower:]]" "[[:blank:]]" "[[:cntrl:]]" "[[:graph:]]" "[[:print:]]" "[[:punct:]]"
+              "?" "*" "[a-z]" "[^a-z]" "[![:digit:]]" "[\\x41]")))
+    (w/line "glob long"
+      (w/each (lambda ((c (pair str str))) -> any
+                (list (car c) (len (cdr c)) (g/glob-match-str? (car c) (cdr c))))
+        (list (cons "*a*a*a*a*a*a*a*a*b" (s/repeat "a" 3000))
+              (cons "*a*a*a*a*a*a*a*a*b" (cat (s/repeat "a" 3000) "b"))
+              (cons "**/x" (cat (s/repeat "a/" 1000) "x"))
+              (cons "**/x" (cat (s/repeat "a/" 1000) "y"))
+              (cons "a/**/b/**/c" (cat "a/" (s/repeat "d/" 500) "b/" (s/repeat "e/" 500) "c"))
+              (cons (s/repeat "?" 2000) (s/repeat "a" 2000))
+              (cons "*.txt" (cat (s/repeat "a" 4000) ".txt"))
+              (cons "{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}" "abababab"))))))
+
+;; Whether a glob matches each single byte from i on.
+(def- bytes-each ((x g/Glob) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i 256) (reverse acc)
+    (bytes-each x (fx+ i 1) (cons (g/glob-matches-checked x (bytes-byte i)) acc))))
+
+;; One explanation in full, whichever way it went.
+(def- why ((m g/IgnoreMatch)) -> any
+  (match m
+    ((g/Matched line pattern neg) (list 'matched line pattern neg (g/matched-p m)))
+    ((g/NoMatch) (list 'none (g/nomatch-p m)))))
+
+;; An ignore file against entries: explanations, the direct form, checked calls and both filters.
+(def- ignore-case ((text str)) -> any
+  (match (g/gitignore-parse text)
+    ((res/Err e) (res/Err e))
+    ((res/Ok gi)
+     (let ((entries (list (cons "a.log" nil) (cons "keep.log" nil) (cons "build" t) (cons "build" nil)
+                          (cons "build/x" nil) (cons "build/keep" nil) (cons "docs/a/b.tmp" nil) (cons "src/a" nil)
+                          (cons "src\\a.log" nil) (cons "a" t) (cons "a/b" nil) (cons "x y" nil) (cons "x " nil)
+                          (cons "#hash" nil) (cons "!bang" nil) (cons "deep/a/b/c.o" nil) (cons "a.o" nil)
+                          (cons "../a.log" nil) (cons "./a.log" nil) (cons "a/../b.log" nil) (cons "" nil)
+                          (cons "BUILD/X" nil) (cons "temp/" t) (cons "notes.txt" nil) (cons "a/b/c" t))))
+       (list (g/gitignore-rule-count gi)
+             (w/each (lambda ((e (pair str bool))) -> any
+                       (list (why (g/gitignore-explain gi (car e) (cdr e)))
+                             (why (g/gitignore-explain-direct gi (car e) (cdr e)))
+                             (g/gitignore-ignored? gi (car e) (cdr e))
+                             (g/gitignore-ignored-path? gi (car e) (cdr e))
+                             (g/gitignore-ignored-checked gi (car e) (cdr e))
+                             (match (g/gitignore-explain-checked gi (car e) (cdr e))
+                               ((res/Ok m) (why m)) ((res/Err x) (res/Err x)))))
+               entries)
+             (g/gitignore-filter gi (paths)) (g/gitignore-filter-checked gi (paths))
+             (g/gitignore-filter-entries gi entries) (g/gitignore-filter-entries-checked gi entries))))))
+
+;; Ignore files as Git reads them, and as a Windows editor writes them.
+(def- ignore-cases () -> str
+  (cat
+    (w/check "gitignore cannot reinclude under an excluded directory"
+      (g/gitignore-ignored? (w/must (g/gitignore-parse "build/\n!build/keep\n")) "build/keep" nil) t)
+    (w/check "gitignore negation"
+      (list (g/gitignore-ignored? (w/must (g/gitignore-parse "*.log\n!keep.log\n")) "keep.log" nil)
+            (g/gitignore-ignored? (w/must (g/gitignore-parse "*.log\n!keep.log\n")) "a.log" nil))
+      (list nil t))
+    (w/line "ignore files"
+      (w/each ignore-case
+        (list ""
+              "*.log\r\n!keep.log\r\n/build/\r\ndocs/**/*.tmp\r\n"
+              (cat (w/raw (list 239 187 191)) "# comment\n\n*.o\n!a.o\n")
+              "build/\n!build/keep\ntemp/\n"
+              "/a\nb/\n**/c\nd/**\n**/a/**/c\n"
+              "x\\ \n\\#hash\n\\!bang\nnotes.txt   \n"
+              "*.LOG\nBUILD/\n"
+              "a*\n!a/b\n"
+              "  spaced\n\ttabbed\ntrailing\\ \n"
+              (cat (s/repeat "*.tmp\n" 50) "!keep.tmp\n" (s/repeat "dir" 1) "/**\n"))))
+    (w/line "ignore case folding"
+      (match (g/gitignore-parse-opts "BUILD/\n*.TXT\n[A]\n" (g/make-globopts 4096 4096 10000 0 t t))
+        ((res/Err e) e)
+        ((res/Ok gi) (w/show (list (g/gitignore-rule-count gi) (g/gitignore-filter gi (paths))
+                                   (why (g/gitignore-explain gi "build/x" nil)) (why (g/gitignore-explain gi "a" nil)))))))
+    (w/line "ignore errors"
+      (w/each (lambda ((x str)) -> any (g/gitignore-parse x))
+        (list "[a\n" "**a\n" "a**b\n" (w/raw (list 97 0 10)) (s/repeat "a\n" 10001) (cat (s/repeat "a" 5000) "\n"))))
+    (w/digest-line "ignore wide"
+      (let ((gi (w/must (g/gitignore-parse (rules 0 nil)))))
+        (list (g/gitignore-rule-count gi) (g/gitignore-filter gi (wide-paths 0 nil))
+              (w/each (lambda ((p str)) -> any (why (g/gitignore-explain gi p nil))) (wide-paths 0 nil)))))))
+
+;; Two hundred rules, every tenth a negation.
+(def- rules ((i i64) (acc (list str))) -> str
+  (if (fx>= i 200) (bytes-concat (reverse acc))
+    (rules (fx+ i 1)
+      (cons (cat (if (fx= (fxmod i 10) 0) "!" "") "dir" (str (fxmod i 20)) "/*." (str i) "\r\n") acc))))
+
+;; Paths that meet those rules from several sides.
+(def- wide-paths ((i i64) (acc (list str))) -> (list str)
+  (if (fx>= i 200) (reverse acc)
+    (wide-paths (fx+ i 1)
+      (cons (cat "dir" (str (fxmod i 20)) "/f." (str i)) (cons (cat "dir" (str (fxmod i 7)) "\\f." (str i)) acc)))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (pattern-cases) (ignore-cases))))

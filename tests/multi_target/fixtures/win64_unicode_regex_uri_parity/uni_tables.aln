@@ -1,0 +1,204 @@
+;;; Unicode tables, normalization, casing and segmentation for win64_unicode_regex_uri_parity_test.aln.
+;;; Curated cases print in full with independently known answers, and every code point then goes through the
+;;; property tables and the text transforms in blocks, because a table or SWAR bug on one target usually
+;;; hides in a range no curated case visits.
+
+(import ml_mobile.tok_unicode :as tok)
+(import result :as res)
+(import str :as s)
+(import unicode :as u)
+(import ur_show :as w)
+
+;; Text of code points, for ASCII source.
+(def- t ((cps (list i64))) -> str (w/utf8 cps))
+
+;; Ill-formed UTF-8: validity, the first bad offset, maximal-subpart repair, count and fold for one input.
+(def- ill-formed ((bs (list i64))) -> any
+  (let ((x (w/raw bs)))
+    (list (u/utf8-valid? x) (u/utf8-check x) (u/utf8-error-offset x) (u/utf8-sanitize x) (u/utf8-count x)
+          (u/cp-fold x nil (lambda ((acc (list i64)) (cp i64)) -> (list i64) (cons cp acc)))
+          (u/graphemes x) (u/nfc x) (u/display-width x) (u/display-width-cjk x))))
+
+;; UTF-8 boundaries and repairs: overlong forms, surrogates, values past U+10FFFF, truncations and stray
+;; continuations, beside the shortest and longest well-formed sequence of each length.
+(def- utf8-cases () -> str
+  (cat
+    (w/line "utf8 version" (list (u/unicode-version) (tok/unicode-version) (tok/unicode-range-count)))
+    (w/check "utf8 sanitize surrogate" (u/utf8-sanitize (w/raw (list 97 237 160 128 98))) (res/Ok (cat "a" (t (list 65533 65533 65533)) "b")))
+    (w/check "utf8 sanitize truncated" (u/utf8-sanitize (w/raw (list 240 159 152))) (res/Ok (t (list 65533))))
+    (w/check "utf8 sanitize overlong" (u/utf8-sanitize (w/raw (list 192 175))) (res/Ok (t (list 65533 65533))))
+    (w/line "utf8 ill-formed"
+      (w/each ill-formed
+        (list nil (list 0) (list 127) (list 128) (list 191 191) (list 192 128) (list 193 191) (list 194) (list 194 128) (list 194 65)
+              (list 223 191) (list 224 128 128) (list 224 160 128) (list 224 160) (list 224 159 191) (list 237 159 191) (list 237 160 128)
+              (list 237 191 191) (list 238 128 128) (list 239 191 191) (list 240 128 128 128) (list 240 144 128 128) (list 240 144 128)
+              (list 240 143 191 191) (list 244 143 191 191) (list 244 144 128 128) (list 245 128 128 128) (list 255) (list 254 255)
+              (list 97 226 130 98) (list 226 130 172) (list 13 10 13 10) (list 239 187 191 97) (list 0 97 0))))
+    (w/line "utf8 encode"
+      (w/each (lambda ((cp i64)) -> any (list (u/utf8-encode cp) (u/cp-to-lower cp) (u/general-category cp) (u/general-category-name cp) (u/script cp) (u/script-name cp) (u/cp-width cp) (u/combining-class cp)))
+        (list -1 0 9 10 13 31 32 127 128 2047 2048 55295 55296 57343 57344 65535 65536 1114111 1114112)))
+    (w/line "utf8 decode at"
+      (let ((x (cat "a" (t (list 233 8364 128512 13 10)) "z")))
+        (w/each (lambda ((i i64)) -> any (list (u/utf8-decode-at x i) (u/utf8-next x i) (u/grapheme-next x i))) (list -1 0 1 2 3 4 6 7 10 11 12 13 14))))
+    (w/line "utf8 lists"
+      (list (u/utf8-code-points (cat "a" (t (list 0 233 128512 1114111)) "z")) (u/utf8-from-code-points (list 97 55296)) (u/utf8-from-code-points (list 97 -1))
+            (u/utf8-from-code-points nil) (u/utf8-count "") (u/utf8-count (s/repeat "a" 1000))))
+    (w/line "unicode non-strings"
+      (list (u/nfc 42) (u/to-upper (vec 1)) (u/utf8-valid? 42) (u/utf8-error-offset 'x) (u/display-width 42) (u/grapheme-count 42)
+            (u/normalize 'nfx "a") (u/normalize 42 "a") (u/quick-check 'nope "a") (u/utf8-encode "a") (u/general-category 1.5)))))
+
+;; Every normalization form, quick check and form predicate for one text.
+(def- forms ((x str)) -> any
+  (list (u/nfc x) (u/nfd x) (u/nfkc x) (u/nfkd x)
+        (list (u/nfc? x) (u/nfd? x) (u/nfkc? x) (u/nfkd? x))
+        (list (u/quick-check 'nfc x) (u/quick-check 'nfd x) (u/quick-check "NFKC" x) (u/quick-check "nfkd" x))
+        (u/normalize 'nfc (w/must (u/nfd x))) (u/nfkc (w/must (u/nfkd x)))))
+
+;; UAX #15: singletons, excluded composites, Hangul, canonical reordering, compatibility and blocked marks.
+(def- norm-cases () -> str
+  (cat
+    (w/check "nfc angstrom" (u/nfc (t (list 8491))) (res/Ok (t (list 197))))
+    (w/check "nfd hangul" (u/nfd (t (list 44032))) (res/Ok (t (list 4352 4449))))
+    (w/check "nfc jamo" (u/nfc (t (list 4352 4449 4520))) (res/Ok (t (list 44033))))
+    (w/check "nfd ordering" (u/nfd (t (list 97 789 768 807))) (res/Ok (t (list 97 807 768 789))))
+    (w/check "nfc reordered" (u/nfc (t (list 97 789 768 807))) (res/Ok (t (list 224 807 789))))
+    (w/check "nfc blocked" (u/nfc (t (list 97 769 768))) (res/Ok (t (list 225 768))))
+    (w/check "nfkc ligatures" (u/nfkc (t (list 64257 189 8555 178))) (res/Ok (cat "fi1" (t (list 8260)) "2XII2")))
+    (w/check "nfc excluded" (u/nfc (t (list 836))) (res/Ok (t (list 776 769))))
+    (w/line "normal forms"
+      (w/each forms
+        (list "" "plain ASCII 123" (t (list 8491 8486 732 812 901 974 4372))
+              (t (list 44032 44033 55203 4352 4449 4520 4352 4449 4520 769))
+              (t (list 97 789 768 807 775 111 776 769 101 770 769 117 776 772))
+              (cat "Caf" (t (list 233)) " cafe" (t (list 769)) " " (t (list 197 778 8491 64257 64258 189 8555 178 65298 9312 13056 8482 64257)))
+              (t (list 233 769 769 769 769 769 769 769 769 769 768 807 789 775 772 776))
+              (t (list 65 778 769 212 778 769 908 769 776 803 104 817 769 104 817))
+              (cat (t (list 1497 1464 1513 1470 1500 1456 1500 1497 1501)) "\r\n" (t (list 1575 1604 1587 1614 1604 1575 1605 1615)))
+              (t (list 4388 4390 4393 4397 4398 4400 4405 4409 4412 2365 2372 2385 2402 2417 2432 2437))
+              (s/repeat (cat "e" (t (list 769 807 789)) "x") 200)
+              (s/repeat (t (list 44032 64257 233)) 200))))
+    (w/line "normal idempotent"
+      (let ((x (s/repeat (cat "Ab" (t (list 769 807 64257 44032 8491))) 50)))
+        (list (equal (u/nfc x) (u/nfc (w/must (u/nfc x)))) (equal (u/nfkd x) (u/nfkd (w/must (u/nfkd x))))
+              (u/nfc? (w/must (u/nfc x))) (u/nfd? (w/must (u/nfd x))) (u/nfkc? (w/must (u/nfkc x))) (u/nfkd? (w/must (u/nfkd x))))))))
+
+;; Every case operation for one text, Turkic rules included.
+(def- cases-of ((x str)) -> any
+  (list (u/to-lower x) (u/to-upper x) (u/to-title x) (u/case-fold x) (u/case-fold-simple x)
+        (u/to-lower-turkic x) (u/to-upper-turkic x) (u/to-title-turkic x) (u/case-fold-turkic x)))
+
+;; Full casing: final sigma contexts, dotted and dotless I, sharp s, digraphs, ligatures and long ASCII runs
+;; that cross the word-at-a-time scanners at every alignment.
+(def- case-cases () -> str
+  (cat
+    (w/check "fold sharp s" (u/case-fold (cat "Stra" (t (list 223)) "e")) (res/Ok "strasse"))
+    (w/check "lower final sigma" (u/to-lower (t (list 927 931))) (res/Ok (t (list 959 962))))
+    (w/check "lower medial sigma" (u/to-lower (t (list 927 931 65))) (res/Ok (t (list 959 963 97))))
+    (w/check "lower dotted I" (u/to-lower (t (list 304))) (res/Ok (t (list 105 775))))
+    (w/check "upper digraph" (u/to-upper (t (list 452))) (res/Ok (t (list 452))))
+    (w/check "turkic lower I" (u/to-lower-turkic "I") (res/Ok (t (list 305))))
+    (w/check "turkic lower dotted I" (u/to-lower-turkic (t (list 304))) (res/Ok "i"))
+    (w/check "turkic upper i" (u/to-upper-turkic "i") (res/Ok (t (list 304))))
+    (w/check "turkic fold I" (u/case-fold-turkic "I") (res/Ok (t (list 305))))
+    (w/check "caseless" (list (u/caseless-equal? (cat "STRA" (t (list 223)) "E") "strasse")
+                               (u/canonical-caseless-equal? (t (list 197)) (t (list 97 778)))
+                               (u/caseless-equal? (t (list 197)) (t (list 97 778))))
+      (list t t nil))
+    (w/line "casing"
+      (w/each cases-of
+        (list "" "Hello, WORLD! iI" (cat "Stra" (t (list 223)) "e " (t (list 7838 304 305)) "I" (t (list 775)) " i")
+              (t (list 927 931 32 927 931 913 32 931 32 931 39 32 913 931 39 32 913 931 183 913 32 65 931 768))
+              (t (list 452 453 454 455 456 457 497 498 499 8072 8073 8074 8075 8096 8104 8112 8120 8124 8130 920 964))
+              (t (list 64256 64257 64258 64259 64260 64261 1415 1380 1413 1414 8016 8017 8036 8100))
+              (cat "don't STOP " (t (list 233)) "T" (t (list 201)) " 123abc " (t (list 452)) "ena (hi) O'BRIEN\r\nnext LINE")
+              (t (list 1040 1041 1042 1072 1073 1074 1025 1105 1168 1169 1216 1217 1232 1233 913 937 945 969 976 982 977))
+              (t (list 42560 42561 42562 42812 42813 42814 5104 5105 5112 5113 42944 42945 42784 42785))
+              (s/repeat "AbC dEf " 300) (s/repeat (cat "Ab" (t (list 233 931 223)) " ") 200))))
+    (w/digest-line "casing alignments" (alignments 0 nil))))
+
+;; Casing, normalization and segmentation at every ASCII run length from n to 40.
+(def- alignments ((n i64) (acc (list any))) -> (list any)
+  (if (fx> n 40) (reverse acc)
+    (let ((x (cat (s/repeat "aB" n) (t (list 233 931 223 304)) (s/repeat "Zz" n) "\r\n")))
+      (alignments (fx+ n 1) (cons (list n (cases-of x) (u/nfkd x) (u/grapheme-bounds x) (u/display-width x)) acc)))))
+
+;; Segmentation and widths of one text in every form the library offers.
+(def- segments ((x str)) -> any
+  (list (u/graphemes x) (u/grapheme-count x) (u/grapheme-bounds x) (u/words x) (u/word-bounds x)
+        (u/sentences x) (u/sentence-bounds x) (u/display-width x) (u/display-width-cjk x) (u/utf8-count x)))
+
+;; UAX #29: ZWJ and flag sequences, Indic conjuncts, jamo, controls, CRLF, abbreviations, numbers and quotes.
+(def- seg-cases () -> str
+  (cat
+    (w/check "grapheme crlf" (u/grapheme-count "a\r\nb\r\n") (res/Ok 4))
+    (w/check "grapheme family" (u/grapheme-count (t (list 128104 8205 128105 8205 128103 8205 128102))) (res/Ok 1))
+    (w/check "grapheme flags" (u/grapheme-count (t (list 127465 127466 127465 127466 127465))) (res/Ok 3))
+    (w/check "grapheme conjunct" (u/grapheme-count (t (list 2325 2381 2359))) (res/Ok 1))
+    (w/check "grapheme keycap" (u/grapheme-count (t (list 49 65039 8419))) (res/Ok 1))
+    (w/check "width flag and emoji" (list (u/display-width (t (list 127465 127466))) (u/display-width (t (list 10084 65039)))
+                                           (u/display-width (t (list 161))) (u/display-width-cjk (t (list 161))))
+      (list 2 2 1 2))
+    (w/line "segments"
+      (w/each segments
+        (list "" "a" "a\r\nb\rc\nd" (t (list 10 13 133 8232 8233 0 7 27))
+              (t (list 128104 8205 128105 8205 128103 32 128169 127465 127466 127465 32 49 65039 8419 128512 127997))
+              (t (list 2325 2381 2359 2366 32 2344 2350 2360 2381 2340 2375 32 2325 2381 8205 2359))
+              (t (list 4352 4449 4520 4352 4449 44032 4520 4449 4520))
+              (t (list 101 769 807 97 778 603 771 771 1161 32 110 771))
+              (cat "Dr. Smith paid 1,234.56 at 3:30 p.m. Really?! Yes... (see https://x.test/a.b) " (t (list 8220)) "quoted." (t (list 8221)) "\r\nNext one")
+              "can't won't o'clock 3.14 1,000 a.b a_b a-b 12:30 50%"
+              (cat (t (list 1513 1500 1493 1501 32 1575 1604 1587 1604 1575 1605 32 26085 26412 35486 32 12371 12435 12395 12385 12399)) " end")
+              (t (list 65 8205 66 97 8204 98 97 173 98 97 65279 98 97 847 98))
+              (s/repeat "Word, next word. " 100)
+              (s/repeat (cat (t (list 128104 8205 128187 233 2325 2381 2359)) " ") 100))))
+    (w/line "properties"
+      (w/each (lambda ((cp i64)) -> any
+                (list (u/general-category cp) (u/general-category-name cp) (u/script cp) (u/script-name cp)
+                      (u/east-asian-width cp) (u/default-ignorable? cp) (u/emoji? cp) (u/combining-class cp) (u/cp-width cp)
+                      (u/cased? cp) (u/case-ignorable? cp) (u/lowercase? cp) (u/uppercase? cp)))
+        (list 65 97 48 32 769 8205 65279 173 128512 10084 26085 12371 1488 1575 2325 44032 1114111 999999)))))
+
+;; Property row of one code point, tokenizer category included.
+(def- prop-row ((ranges (vec i64)) (cp i64)) -> any
+  (vec cp (u/general-category cp) (u/general-category-name cp) (u/script cp) (u/script-name cp) (u/east-asian-width cp) (u/combining-class cp) (u/cp-width cp)
+       (u/cased? cp) (u/case-ignorable? cp) (u/lowercase? cp) (u/uppercase? cp) (u/default-ignorable? cp) (u/emoji? cp)
+       (u/cp-to-lower cp) (u/cp-to-upper cp) (u/cp-to-title cp) (u/cp-case-fold cp) (tok/unicode-cat ranges (tok/unicode-range-count) cp)))
+
+;; Property rows of a block, in order.
+(def- prop-rows ((ranges (vec i64)) (cp i64) (end i64) (acc (list any))) -> (list any)
+  (if (fx>= cp end) (reverse acc) (prop-rows ranges (fx+ cp 1) end (cons (prop-row ranges cp) acc))))
+
+;; A block of code points separated by spaces, so each one transforms on its own. Surrogates cannot be encoded
+;; and stand as a question mark, which keeps the alignment of the rest of the block.
+(def- block-text ((cp i64) (end i64) (out !strbuf)) -> str
+  (if (fx>= cp end) (strbuf-to-str out)
+    (block-text (fx+ cp 1) end
+      (strbuf-push-str! (strbuf-push-byte! out 32)
+        (if (and (fx>= cp 55296) (fx<= cp 57343)) "?" (w/must (u/utf8-encode cp)))))))
+
+;; Every text transform of one block.
+(def- block-transforms ((x str)) -> any
+  (list (u/nfc x) (u/nfd x) (u/nfkc x) (u/nfkd x) (u/to-lower x) (u/to-upper x) (u/to-title x) (u/case-fold x)
+        (u/case-fold-simple x) (u/to-lower-turkic x) (u/to-upper-turkic x) (u/case-fold-turkic x)
+        (u/grapheme-bounds x) (u/word-bounds x) (u/sentence-bounds x)
+        (u/display-width x) (u/display-width-cjk x) (u/utf8-count x) (u/utf8-sanitize x)
+        (list (u/quick-check 'nfc x) (u/quick-check 'nfd x) (u/quick-check 'nfkc x) (u/quick-check 'nfkd x))))
+
+;; Digests of blocks from lo on: properties and transforms, each block named by its bounds.
+(def- blocks ((ranges (vec i64)) (lo i64) (acc (list str))) -> str
+  (if (fx> lo 1114111) (bytes-concat (reverse acc))
+    (let* ((end (if (fx> (fx+ lo 4096) 1114112) 1114112 (fx+ lo 4096))) (x (block-text lo end (strbuf-new 16384))))
+      (blocks ranges end
+        (cons (cat "block " (str lo) "-" (str (fx- end 1)) " props " (w/digest (prop-rows ranges lo end nil))
+                   " text " (w/digest (block-transforms x)) "\n")
+              acc)))))
+
+;; Names behind the property codes, one code point per distinct answer the curated list reaches, plus the
+;; tokenizer range table in full. The block digests carry the codes themselves for every code point.
+(def- table-cases () -> str
+  (cat (w/digest-line "tokenizer ranges" (list (tok/unicode-ranges-vec) (tok/unicode-ranges-bytes)))
+       (blocks (tok/unicode-ranges-vec) 0 nil)))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (utf8-cases) (norm-cases) (case-cases) (seg-cases) (table-cases))))

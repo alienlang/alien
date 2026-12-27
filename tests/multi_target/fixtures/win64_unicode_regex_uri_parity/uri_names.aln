@@ -1,0 +1,257 @@
+;;; URIs, hosts, punycode and templates for win64_unicode_regex_uri_parity_test.aln.
+;;; Five parsers read the same spellings, because the interesting Windows cases (drives, backslashes, UNC
+;;; names, CRLF) are exactly where a parser could quietly start agreeing with its host instead of its spec.
+
+(import browser.sec_url :as sec)
+(import jsonschema_format :as fmt)
+(import os.net_url :as osn)
+(import result :as res)
+(import str :as s)
+(import uri :as u)
+(import uri_checked :as uc)
+(import ur_show :as w)
+(import webauth :as wa)
+
+;; References every parser sees: ordinary URLs, IP literals, empty and absent parts, and Windows spellings.
+(def- refs () -> (list str)
+  (list "" "a" "./a" "../a" "/a/b?c#d" "//host.test/a" "http://a/b/c/d;p?q"
+        "HTTP://Name:p@[2001:DB8::1]:00080/a%20b?#" "https://192.0.2.1:0/" "https://[::ffff:192.0.2.1]/"
+        "x://[vF.a:b!]/" "file:///notes" "file:///C:/work/a.txt" "file:C:\\work\\a.txt" "C:\\work\\a.txt"
+        "C:/work/a.txt" "\\\\srv\\share\\a" "//srv/share/a" "https://example.test\\@evil.test/"
+        "HTTPS://Name@EX%41MPLE.TEST:443/a/%2E%2e/%7e?q=%2f#%41" "FTP://files.test:21" "WS://a.test:0081"
+        "x:/a/..//b" "./a:b" "a/../b" "mailto:ann@example.test?subject=Hi%20there"
+        "urn:isbn:0451450523" "data:image/png;base64,iVBORw0KGgo=" "javascript:alert(1)"
+        "https://a.test/" "https://a.test" "https://a.test:/" "https://a.test:65535/" "https://a.test:65536/"
+        "https://a.test:000443/" "https://127.0.0.1/" "https://0177.0.0.1/" "https://0x7f000001/"
+        "https://[::1]/" "https://[fe80::1%25en0]/" "https://xn--bcher-kva.example/"
+        (cat "https://" (w/utf8 (list 98 252 99 104 101 114)) ".example/")
+        "https://a.test/%41%42/%2e%2E/%00" "https://a.test/%zz" "https://a.test/%4" "https://a.test/a b"
+        "https://a.test/a\r\nX-Inject: 1" "https://a.test/\t" "https://u:p@a.test/" "https://@a.test/"
+        "https://a..b/" "https://-a.test/" "https://a-.test/" "https://a_test/" "https://localhost/"
+        "https://metadata.goog/" "https://10.0.0.1/" "https://169.254.169.254/" "g:h" "1http://a/"
+        "http//a" "http:/a" "http:a" "?q" "#f" ";" "a;b;c" "https://a.test/%2F%5C%3A"))
+
+;; The RFC 3986 parser, component by component, with normalization and the span form.
+(def- rfc-case ((x str)) -> any
+  (list (match (u/uri-parse x)
+          ((res/Err e) (res/Err e))
+          ((res/Ok y) (list (u/uri-p y) (u/uri-scheme y) (u/uri-userinfo y) (u/uri-host y) (u/uri-port y)
+                            (u/uri-path y) (u/uri-query y) (u/uri-fragment y))))
+        (u/uri-normalize x)
+        (match (wa/url-parse x)
+          ((res/Err e) (res/Err e))
+          ((res/Ok y) (list (wa/url-scheme y) (wa/url-userinfo y) (wa/url-host y) (wa/url-port y)
+                            (wa/url-path y) (wa/url-query y) (wa/url-fragment y) (wa/url-format y))))))
+
+;; RFC 3986 and the webauth parser, with resolution against several bases.
+(def- rfc-cases () -> str
+  (cat
+    (w/check "uri resolve dot segments" (u/uri-resolve "http://a/b/c/d;p?q" "../../../g") (res/Ok "http://a/g"))
+    (w/check "uri resolve query kept" (u/uri-resolve "http://a/b/c/d;p?q" "g?y/../x") (res/Ok "http://a/b/c/g?y/../x"))
+    (w/check "uri normalize" (u/uri-normalize "HTTPS://Name@EX%41MPLE.TEST:443/a/%2E%2e/%7e?q=%2f#%41")
+      (res/Ok "https://Name@example.test/~?q=%2F#A"))
+    (w/line "uri parse" (w/each rfc-case (refs)))
+    (w/line "uri resolve"
+      (w/each (lambda ((base str)) -> any
+                (w/each (lambda ((r str)) -> any (list (u/uri-resolve base r) (wa/url-resolve base r)))
+                  (list "" "g" "./g" "g/" "/g" "//g" "?y" "g?y" "#s" "g#s" ";x" "." "./" ".." "../" "../g"
+                        "../.." "../../g" "../../../g" "/./g" "/../g" "g." ".g" "g.." "..g" "./../g"
+                        "./g/." "g/./h" "g/../h" "g;x=1/./y" "g;x=1/../y" "http:g" "C:\\x" "\\\\srv\\s"
+                        "%2e%2e/g" "g%2fh" "g\\h")))
+        (list "http://a/b/c/d;p?q" "https://x.test/a/b/" "file:///C:/work/a.txt" "urn:x:y" "http://host:/a")))
+    (w/line "uri span resolve"
+      (let ((into (lambda ((base str) (r str)) -> any
+                    (strbuf-to-str (u/uri-resolve-span-into! (cat "<<" base ">>") 2 (fx+ 2 (len base))
+                                                             (cat "<<" r ">>") 2 (fx+ 2 (len r)) (strbuf-new 64))))))
+        (w/each (lambda ((r str)) -> any (into "http://a/b/c/d;p?q" r)) (list "g" "../g" "/g" "?y" "" "g\\h" "%zz"))))
+    (w/line "uri ceilings"
+      (list (u/uri-parse (s/repeat "a" 65537)) (w/digest (u/uri-encode-component (s/repeat "a" 65536)))
+            (u/uri-encode-component (s/repeat "/" 21846)) (u/uri-parse 42) (u/uri-normalize 1.5) (wa/url-parse 42)))))
+
+;; Percent encoding of every byte, queries in both modes, and the checked byte-vector forms.
+(def- pct-cases () -> str
+  (cat
+    (w/check "uri component" (u/uri-encode-component (cat (w/utf8 (list 233)) " +/~")) (res/Ok "%C3%A9%20%2B%2F~"))
+    (w/check "uri component back" (u/uri-decode-component "%C3%a9+%252F") (res/Ok (cat (w/utf8 (list 233)) "+%2F")))
+    (w/line "uri every byte"
+      (let ((all (bytes-from 1 256 (strbuf-new 256))))
+        (list (u/uri-encode-component all) (wa/pct-encode all)
+              (u/uri-decode-component (w/must (u/uri-encode-component all)))
+              (w/each (lambda ((b i64)) -> any (list (uc/uri-unreserved? b) (u/uri-encode-component (bytes-byte b)))) (range-list 0 256 nil)))))
+    (w/line "uri pct errors"
+      (w/each (lambda ((x str)) -> any (list (u/uri-decode-component x) (wa/pct-decode x) (u/uri-encode-component x)))
+        (list "" "%" "%1" "%zz" "%00" "%0a" "%0A" "a+b" "%2f%2F" (w/raw (list 0)) (w/raw (list 255 254)) "%ff%fe" "100%")))
+    (w/line "uri queries"
+      (w/each (lambda ((q str)) -> any
+                (list (u/uri-query-parse q 'rfc3986) (u/uri-query-parse q 'form) (wa/query-parse q)
+                      (match (u/uri-query-parse q 'form) ((res/Ok ps) (list (u/uri-query-encode ps 'form) (u/uri-query-encode ps 'rfc3986) (wa/query-format ps))) ((res/Err e) e))
+                      (strbuf-to-str (u/uri-query-reencode-form-into! (cat "?" q "&") 1 (fx+ 1 (len q)) 38 (strbuf-new 64)))))
+        (list "" "a=1" "a=1&a=2&b&c=&x+y=a%26b" "x+y=%2B&x+y&" "a=%zz" "a" "&" "&&" "=v" "k=" "a=b=c"
+              "a=%00" (cat "k=" (w/utf8 (list 233 128512))) "a=1;b=2" "a%20b=c+d" "*~=%2A%7E")))
+    (w/line "uri query encode"
+      (list (u/uri-query-encode (list (cons "a b" "*~") (cons "a b" "+") (cons "bare" nil)) 'form)
+            (u/uri-query-encode (list (cons "a b" "*~") (cons "a b" "+") (cons "bare" nil)) 'rfc3986)
+            (u/uri-query-parse "a" 42) (u/uri-query-encode (list (cons "a" 2)) 'form) (wa/query-format 42)))
+    (w/line "uri checked pct"
+      (let ((raw (u8-of "a b/%~z")))
+        (list (uc/uri-pct-encoded-len raw 0 (u8-vec-len raw)) (uc/uri-pct-encoded-len raw 2 4)
+              (uc/uri-pct-encoded-len-for 10 3) (uc/uri-pct-encoded-len-for 384307168202282325 384307168202282325)
+              (uc/uri-pct-encoded-len-for 384307168202282326 384307168202282326)
+              (uc/uri-pct-encode-checked raw 0 (u8-vec-len raw)) (uc/uri-pct-encode-checked raw 3 99)
+              (uc/uri-pct-encode-check raw 0 7 4 0) (uc/uri-port-digits -1) (uc/uri-port-digits 8443)
+              (uc/uri-encode-origin-checked (u8-of "https") (u8-of "[2001:db8::1]") 8443 (u8-of "/a%20b")
+                t (u8-of "q=1") t (u8-of "f") 0 63)
+              (uc/uri-encode-origin-checked (u8-of "javascript") (u8-of "x.test") -1 (u8-of "/") nil (u8-of "") nil (u8-of "") 31 63)
+              (uc/uri-encode-origin-size 5 5 -1 1 -1 -1))))))
+
+;; Bytes from lo to hi, exclusive.
+(def- bytes-from ((lo i64) (hi i64) (out !strbuf)) -> str
+  (if (fx>= lo hi) (strbuf-to-str out) (bytes-from (fx+ lo 1) hi (strbuf-push-byte! out lo))))
+
+;; Integers from lo to hi, exclusive.
+(def- range-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= lo hi) (reverse acc) (range-list (fx+ lo 1) hi (cons lo acc))))
+
+;; A string as the byte vector the checked validator takes.
+(def- u8-of ((x str)) -> u8-vec (u8-fill (u8-vec-make (len x) 0) x 0))
+
+;; Fill a byte vector from a string.
+(def- u8-fill ((out !u8-vec) (x str) (i i64)) -> !u8-vec
+  (if (fx>= i (len x)) out (u8-fill (u8-vec-set out i (byte x i)) x (fx+ i 1))))
+
+;; The strict validator under every flag word that matters, with its metadata vector.
+(def- checked-case ((x str)) -> any
+  (let ((b (u8-of x)))
+    (list (w/each (lambda ((flags i64)) -> any
+                    (list (uc/uri-validate b 0 (len x) flags 63 4096) (uc/uri-validate b 0 (len x) flags -1 4096)
+                          (uc/uri-valid? b 0 (len x) flags 63 4096)))
+            (list 0 1 2 4 8 16 31 32 -1))
+          (uc/uri-validate-strict b 0 (len x) 63 4096) (uc/uri-validate-checked b 0 (len x) 31 63 4096)
+          (uc/uri-validate-into b 0 (len x) 31 63 4096 (uc/uri-meta-new))
+          (uc/uri-validate b 0 (len x) 31 63 4) (uc/uri-validate b 1 (len x) 31 63 4096))))
+
+;; Hosts and schemes through the strict, operating-system, browser and format checkers.
+(def- host-cases () -> str
+  (cat
+    (w/line "uri checked" (w/each checked-case (refs)))
+    (w/line "uri checked helpers"
+      (w/each (lambda ((x str)) -> any
+                (let ((b (u8-of x)))
+                  (list (uc/uri-ipv4-valid? b 0 (len x)) (uc/uri-ipv6-valid? b 0 (len x))
+                        (uc/uri-hostname-ldh-valid? b 0 (len x)) (uc/uri-validate-pct b 0 (len x) 31))))
+        (list "192.0.2.1" "256.0.0.1" "01.2.3.4" "::1" "2001:db8::1" "1::2::3" "::ffff:192.0.2.1"
+              "a.test" "-a.test" "a_test" "" "%41" "%4" "fe80::1%25en0")))
+    (w/line "uri scheme masks"
+      (w/each (lambda ((i i64)) -> any (list (uc/uri-scheme-mask i) (uc/uri-scheme-allowed? 63 i) (uc/uri-flags-valid? i)))
+        (list -1 0 1 2 3 4 5 6 7 31 32)))
+    (w/line "os url"
+      (w/each (lambda ((x str)) -> any
+                (list (match (osn/os-net-url-parse x)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok y) (list (osn/parsedurl-scheme y) (osn/parsedurl-scheme-bit y) (osn/parsedurl-host y)
+                                          (osn/parsedurl-host-kind y) (osn/parsedurl-host-ip y) (osn/parsedurl-port y)
+                                          (osn/parsedurl-path y) (osn/parsedurl-query y) (osn/parsedurl-target y)
+                                          (osn/parsedurl-origin y) (osn/parsedurl-canonical y))))
+                      (osn/os-net-url-parse-opts x t)))
+        (refs)))
+    (w/line "os hosts"
+      (w/each (lambda ((x str)) -> any
+                (list (osn/os-net-parse-ipv4 x) (osn/os-net-parse-ipv6-canonical x) (osn/os-net-canonical-dns-name-p x)
+                      (osn/os-net-special-use-name-p x) (osn/os-net-ipv4-to-bytes x) (osn/os-net-ipv6-to-bytes x)
+                      (osn/os-net-host-pattern-kind x) (osn/os-net-valid-host-pattern-p x) (osn/os-net-host-pattern-exact-p x)
+                      (osn/os-net-host-pattern-ip-p x) (sec/sec-ip-blocked? x) (sec/sec-host-is-private? x)))
+        (list "192.0.2.1" "127.0.0.1" "10.1.2.3" "256.1.1.1" "::1" "2001:0DB8:0000:0000:0000:ff00:0042:8329"
+              "::ffff:192.0.2.1" "fe80::1" "a.test" "*.test" "a.*.test" "*" "localhost" "example.internal"
+              "metadata.goog" "xn--bcher-kva.example" "-bad" "a..b" "" "192.0.2.*" "[::1]" "0.0.0.0" "255.255.255.255")))
+    (w/line "os host patterns"
+      (w/each (lambda ((p str)) -> any
+                (w/each (lambda ((h str)) -> any (list (osn/os-net-host-match-p p h) (osn/os-net-host-narrow-ok-p p h)))
+                  (list "a.test" "b.a.test" "test" "*.a.test" "192.0.2.1" "other")))
+        (list "*.test" "a.test" "*" "*.a.test" "192.0.2.1" "bad_")))
+    (w/line "os addresses and tokens"
+      (list (osn/os-net-format-ipv4 192 0 2 1) (osn/os-net-bytes-to-ipv4 (w/raw (list 192 0 2 1)))
+            (osn/os-net-bytes-to-ipv4 (w/raw (list 1 2))) (osn/os-net-format-ipv6-canonical (list 8193 3512 0 0 0 65280 66 33529))
+            (osn/os-net-format-ipv6-canonical (list 0 0 0 0 0 0 0 1)) (osn/os-net-format-ipv6-canonical (list 0 0 0 0 0 0 0 0))
+            (osn/os-net-bytes-to-ipv6 (bytes-from 0 16 (strbuf-new 16))) (osn/os-net-scheme-bit "https")
+            (osn/os-net-scheme-default-port "wss") (osn/os-net-scheme-default-port "gopher")
+            (w/each (lambda ((x str)) -> any (list (osn/os-net-printable-ascii-p x) (osn/os-net-http-token-p x)
+                                                   (osn/os-net-http-field-value-p x) (osn/os-net-valid-origin-path-p x 64)))
+              (list "" "Content-Type" "a b" "a\tb" "/a/b?c" "/a/../b" "a:b" (w/raw (list 97 0 98)) (w/utf8 (list 233)) "/%2e%2e/" "a\r\nb"))))
+    (w/line "browser url"
+      (w/each (lambda ((x str)) -> any
+                (list (safe-of (sec/sec-url-parse x (sec/url-default-policy)))
+                      (safe-of (sec/sec-url-parse x (sec/url-dev-policy)))))
+        (refs)))
+    (w/line "browser resolve and policy"
+      (let* ((pol (sec/url-dev-policy)) (base (w/must (sec/sec-url-parse "https://app.example.test/a/b?q=1" pol)))
+             (other (w/must (sec/sec-url-parse "http://127.0.0.1:8080/x" pol))))
+        (list (w/each (lambda ((r str)) -> any (safe-of (sec/sec-url-resolve base r pol)))
+                (list "" "c" "../c" "/c" "//other.test/c" "?q=2" "#f" "https://x.test/y" "C:\\x" "javascript:alert(1)"))
+              (sec/origin-same? (sec/safeurl-origin base) (sec/safeurl-origin base))
+              (sec/origin-same? (sec/safeurl-origin base) (sec/safeurl-origin other))
+              (sec/origin-same? (sec/origin-opaque-new) (sec/origin-opaque-new))
+              (sec/origin-to-str (sec/origin-opaque-new))
+              (sec/sec-url-check-subresource (sec/safeurl-origin base) other pol)
+              (sec/sec-url-check-subresource (sec/safeurl-origin base) base pol)
+              (sec/sec-url-check-redirect 0 base other t pol) (sec/sec-url-check-redirect 99 base other t pol)
+              (sec/sec-url-check-redirect 1 base other nil pol))))
+    (w/line "format checks"
+      (w/each (lambda ((name str)) -> any
+                (list (fmt/format-known? name) (fmt/format-code name)
+                      (w/each (lambda ((x str)) -> any (fmt/format-check name x))
+                        (append (refs) (list "ann@example.test" "a.test" "192.0.2.1" "::1" "/a/b" "0#" "2026-12-27")))))
+        (list "uri" "uri-reference" "iri" "iri-reference" "uri-template" "hostname" "idn-hostname" "ipv4" "ipv6" "email" "bogus")))))
+
+;; A browser URL in full, origin included.
+(def- safe-of ((r (res/Result sec/SafeUrl str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok y) (list (sec/safeurl-scheme-id y) (sec/safeurl-scheme y) (sec/safeurl-host y) (sec/safeurl-port y)
+                      (sec/safeurl-path y) (sec/safeurl-query y) (sec/safeurl-fragment y) (sec/safeurl-canonical y)
+                      (sec/safeurl-homograph-warn y) (sec/origin-to-str (sec/safeurl-origin y))
+                      (sec/origin-host (sec/safeurl-origin y)) (sec/origin-opaque (sec/safeurl-origin y))))))
+
+;; Punycode and IDNA in both directions, homograph labels and malformed ACE included.
+(def- name-cases () -> str
+  (cat
+    (w/check "idna ascii" (u/idna-to-ascii (cat (w/utf8 (list 98 252 99 104 101 114)) ".Example.")) (res/Ok "xn--bcher-kva.example."))
+    (w/check "punycode" (u/punycode-encode (t-jp)) (res/Ok "n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa"))
+    (w/line "punycode"
+      (w/each (lambda ((x str)) -> any (list (u/punycode-encode x) (u/punycode-decode x) (u/idna-to-ascii x) (u/idna-to-unicode x)
+                                             (sec/sec-punycode-decode-label x)))
+        (list "" "abc" "abc-" "bcher-kva" "xn--bcher-kva" "XN--BCHER-KVA.example." "xn--abc-" "xn--"
+              "n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa" "egbpdaj6bu4bxfgehfvwxn" "3B-ww4c5e180e575a65lsy2b"
+              (t-jp) (cat (w/utf8 (list 98 252 99 104 101 114)) ".example")
+              (w/utf8 (list 1513 1500 1493 1501)) (w/utf8 (list 1087 1086 1095 1077 1084 1091))
+              (w/utf8 (list 97 1087 1087 1083 1077)) (s/repeat "x" 64) (s/repeat "x" 63) "a..b" "-a" "a-"
+              (cat (s/repeat "a." 130) "test") "xn--xn---epa" (w/raw (list 255)) "-> $1.00 <--"
+              (w/utf8 (list 128512 128512)) (w/utf8 (list 233 233 233)))))
+    (w/line "uri templates"
+      (let ((env (map "count" '("one" "two" "three") "dom" '("example" "com") "hello" "Hello World!" "half" "50%"
+                      "var" "value" "who" "fred" "base" "http://example.com/home/" "path" "/foo/bar"
+                      "list" '("red" "green" "blue") "keys" (map "semi" ";" "dot" "." "comma" ",")
+                      "x" "1024" "y" "768" "empty" "" "undef" nil "win" "C:\\a b")))
+        (w/each (lambda ((x str)) -> any
+                  (match (u/uri-template-parse x)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok p) (list (u/uri-template-p p) (u/uri-template-expand p env)))))
+          (list "{count}" "{count*}" "{/count*}" "{;count*}" "{?count*}" "{&count*}" "{var}" "{hello}" "{half}"
+                "O{empty}X" "O{undef}X" "{x,y}" "{var:3}" "{var:30}" "{list*}" "{keys}" "{keys*}"
+                "{+path}/here" "{#path,x}/here" "www{.dom*}" "X{.keys*}" "{+win}" "{win}"
+                "{?x,empty,undef}" "{/who,who}" "{var:0}" "{var:x}" "{ }" "{}" "{" "}" "{+}" "{x" "a{b"
+                (cat (w/utf8 (list 233)) "{var}") "pre{var}mid{hello}post" "{keys:2}"))))
+    (w/digest-line "uri generated"
+      (w/each (lambda ((seed i64)) -> any
+                (let ((x (cat "https://h" (str seed) ".test/" (w/must (u/uri-encode-component (bytes-from 1 128 (strbuf-new 128))))
+                              "?s=" (str seed))))
+                  (list (u/uri-parse x) (u/uri-normalize x) (checked-case x) (w/bytes-of seed 64)
+                        (u/uri-decode-component (w/bytes-of seed 64)) (wa/pct-decode (w/bytes-of seed 64)))))
+        (list 1 2 3 5 8 13 21)))))
+
+;; The RFC 3492 Japanese sample, by code point.
+(def- t-jp () -> str
+  (w/utf8 (list 12394 12380 12415 12435 12394 26085 26412 35486 12434 35441 12375 12390 12367 12428 12394 12356 12398 12363)))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (rfc-cases) (pct-cases) (host-cases) (name-cases))))
