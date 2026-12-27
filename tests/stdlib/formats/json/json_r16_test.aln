@@ -529,6 +529,47 @@
     (assert-equal "hostile bracket strings count" 3000 (len (cdr r)))
     (if (fx< ms 1000) t (error (cat "ASSERTION FAILED: hostile small arrays took " (str ms) " ms")))))
 
+;; True only for two interior rows, so the first and last rows keep the shared submap.
+(def- shaped-ordinary-distinct-p ((i i64)) -> bool (or (fx= i 10) (fx= i 25)))
+
+;; Builds 40 rows in id order, reusing the passed submap objects themselves rather than copies.
+(def- shaped-ordinary-rows ((i i64) (shared (map str any)) (distinct (map str any)) (acc (list any))) -> (vec any)
+  (if (fx>= i 40)
+    (apply vec (reverse acc))
+    (shaped-ordinary-rows (fx+ i 1) shared distinct
+                          (cons (map "detail" (if (shaped-ordinary-distinct-p i) distinct shared) "id" i) acc))))
+
+;; Builds canonical compact text from hardcoded row fragments, without calling the encoder under test.
+(def- shaped-ordinary-expected ((sb !strbuf) (i i64) (shared str) (distinct str)) -> str
+  (if (fx>= i 40)
+    (strbuf-to-str (strbuf-push-byte! sb 93))
+    (shaped-ordinary-expected
+      (strbuf-push-str! sb (cat (if (fx= i 0) "[" ",") "{\"detail\":"
+                                (if (shaped-ordinary-distinct-p i) distinct shared) ",\"id\":" (str i) "}"))
+      (fx+ i 1) shared distinct)))
+
+;; Verifies exact compact bytes when one shared flat submap dominates shaped SJSON rows, including the last row.
+;; Public so --run can execute only this ordinary test; main also calls it through the existing runner wiring.
+(def test-sjson-shaped-ordinary-rows () -> str
+  ;; With 40 rows, compact top-shape-and-cap crosses its 32-row threshold and samples row 39 with budget 257.
+  ;; That row has plain keys, and its shared detail is a three-key plain flat map, so pair-shape stores that
+  ;; exact object with its pre-encoded bytes. All rows have the same two keys and stay on the shaped row path:
+  ;; the 38 rows holding the sampled object pass the encoder's eq check and reuse its bytes, while rows 10
+  ;; and 25 hold a separate object with the same three detail keys, so eq fails and the shaped member emitter
+  ;; normally walks their own scalars instead. The exact bytes then catch any cached substitution at a miss.
+  (let* ((shared (map "color" "blue" "count" 7 "enabled" (sjson/json-true)))
+         (distinct (map "color" "green" "count" 9 "enabled" (sjson/json-false)))
+         (rows (shaped-ordinary-rows 0 shared distinct nil))
+         (expected (shaped-ordinary-expected (strbuf-new 2048) 0
+                     "{\"color\":\"blue\",\"count\":7,\"enabled\":true}"
+                     "{\"color\":\"green\",\"count\":9,\"enabled\":false}")))
+    (assert-equal "shaped ordinary input identities" t
+                  (and (fx= (len rows) 40) (eq (get (at rows 0) "detail") shared)
+                       (eq (get (at rows 10) "detail") distinct) (eq (get (at rows 25) "detail") distinct)
+                       (eq (get (at rows 39) "detail") shared) (not (eq shared distinct))))
+    (assert-equal "shaped ordinary rows exact compact bytes" expected (sjson/encode rows))
+    "SHAPED_ORDINARY_OK"))
+
 ;; Runs every regression and returns the success marker.
 (def main () (!io !try)
   (progn
@@ -540,4 +581,5 @@
     (test-swar-u64-paths)
     (test-wave7r-regressions)
     (test-container-cache)
+    (test-sjson-shaped-ordinary-rows)
     "ALL_TESTS_PASSED"))
