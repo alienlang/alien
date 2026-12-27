@@ -1420,6 +1420,6 @@ Deep technical specifications live in **[`docs/ml-internals.md`](ml-internals.md
 
 - **[Track 2: For GPU Kernel Hackers](ml-internals.md#track-2-for-gpu-kernel-hackers):** Direct Alien-S-GPU kernel authoring, `cp.async`, Tensor Core `mma.sync`, and SIMT verification.
 - **[Certifying Triton-Like Tile GPU DSL (`ml.triton` / `deftile`)](ml-internals.md#certifying-triton-like-tile-gpu-dsl-mltriton--deftile):** Portable tile lowering to PTX 7.x and C11.
-- **[Full-Stack Verifiability & Turnkey Proof Certificates](ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates):** 1,388 public Lean 4 theorems (`0 sorry`, zero skipped proof steps inside Lean), bug-catching case studies, and certificate emission.
+- **[Full-Stack Verifiability & Turnkey Proof Certificates](ml-internals.md#full-stack-verifiability-and-turnkey-proof-certificates):** 1,462 public Lean 4 theorems (`0 sorry`, zero skipped proof steps inside Lean), bug-catching case studies, and certificate emission.
 - **[NVIDIA A100/H100/B300 GPU Stack (1,380 0-Spill PTX Kernels)](ml-internals.md#nvidia-a100-gpu-stack-1380-0-spill-ptx-kernels):** Complete multi-GPU serving, training, RL, RecSys, and GBDT scorecards.
 - **[Full-Stack Verification & Module Map](ml-internals.md#full-stack-verification):** Complete `make test-ml-cpu` / `make test-ml-serve` / `make test-ml-train` / `make test-ml-mobile` / `make test-ml-vulkan` / `make verify-ml` gates and [`lib/ml/`](../lib/ml/) inventory.
