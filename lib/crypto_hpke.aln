@@ -757,6 +757,7 @@
 
   ;; AES-GCM Seal on the runtime builtins, which use AES instructions where the CPU and target have them, with the guards
   ;; and errors of aes128-gcm-seal (klen 16) and aes256-gcm-seal (klen 32): the builtins raise on a bad length.
+  ;; Limit: 67,108,848 bytes of plaintext, so that the output fits a 64 MiB string.
   (def- gcm-seal ((klen i64) (key str) (nonce str) (aad str) (pt str)) -> (res/Result str str)
     (let ((k16 (fx= klen 16)))
       (cond
@@ -770,7 +771,9 @@
 
   ;; AES-GCM Open on the runtime builtins with the key, nonce, short-input and tag errors of aes128-gcm-open and
   ;; aes256-gcm-open. The builtin checks all 16 tag bytes without an early exit and returns nil on failure; no plaintext
-  ;; survives a failed open. It raises when ct is longer than 67,108,880 bytes, tag included.
+  ;; survives a failed open. Those two functions have no limit at 64 MiB, this one has: more than 67,108,880 bytes with
+  ;; the tag are an error, because the plaintext would not fit a 64 MiB string. That holds for valid messages, too, which
+  ;; only other software can produce.
   (def- gcm-open ((klen i64) (key str) (nonce str) (aad str) (ct str)) -> (res/Result str str)
     (let ((k16 (fx= klen 16)))
       (cond
@@ -779,6 +782,9 @@
                     "aes256-gcm: requires 32-byte key and 12-byte nonce")))
         ((fx< (len ct) 16)
          (res/Err (if k16 "aes128-gcm: ciphertext too short" "aes256-gcm: ciphertext too short")))
+        ((fx> (len ct) 67108880)
+         (res/Err (if k16 "aes128-gcm: ciphertext exceeds 64 MiB runtime output cap"
+                    "aes256-gcm: ciphertext exceeds 64 MiB runtime output cap")))
         (t
          (let ((pt (if k16 (bytes-aes128-gcm-open key nonce aad ct) (bytes-aes256-gcm-open key nonce aad ct))))
            (if (null pt)
@@ -815,6 +821,7 @@
 
   ;; RFC 9180 Section 5.2 ContextS.Seal(aad, pt): fails closed if seq >= max-seq, returns (next-ctx . ct).
   ;; Callers MUST use the returned next-ctx for subsequent messages and MUST NOT reuse ctx (nonce reuse).
+  ;; More than 67,108,848 bytes of pt are an error with every AEAD.
   (def hpke-ctx-seal ((ctx HpkeContext) (aad str) (pt str)) -> (res/Result (pair HpkeContext str) str)
     (let ((aead-id (hpkesuite-aead (hpkecontext-suite ctx)))
           (seq (hpkecontext-seq ctx)))
@@ -834,6 +841,8 @@
 
   ;; RFC 9180 Section 5.2 ContextR.Open(aad, ct): fails closed on seq >= max-seq or AEAD tag failure.
   ;; Callers MUST thread the returned next-ctx for subsequent messages in sequence order.
+  ;; With AES-GCM, more than 67,108,880 bytes of ct, which includes the tag, are an error, also for messages of other
+  ;; software.
   (def hpke-ctx-open ((ctx HpkeContext) (aad str) (ct str)) -> (res/Result (pair HpkeContext str) str)
     (let ((aead-id (hpkesuite-aead (hpkecontext-suite ctx)))
           (seq (hpkecontext-seq ctx)))
@@ -1094,7 +1103,16 @@
          (or (fx= (hpkesuite-aead (hpkeslotcontext-suite ctx)) 65535)
              (and (fx> (hpkeslotcontext-key-slot ctx) 0) (secret-slot-live-p (hpkeslotcontext-key-slot ctx))))))
 
+  ;; Error for a message that passes the 64 MiB string limit, with the texts of the contexts without slots; what is
+  ;; "plaintext" or "ciphertext".
+  (def- slot-limit-error ((aead-id i64) (what str)) -> str
+    (cond
+      ((fx= aead-id 1) (cat "aes128-gcm: " what " exceeds 64 MiB runtime output cap"))
+      ((fx= aead-id 2) (cat "aes256-gcm: " what " exceeds 64 MiB runtime output cap"))
+      (t "crypto: aead output exceeds string limit")))
+
   ;; RFC 9180 ContextS.Seal directly from key-slot (hardware-cached VAES/ChaCha, zero GC-heap key copy).
+  ;; More than 67,108,848 bytes of pt are an error with every AEAD.
   (def hpke-slot-ctx-seal ((ctx HpkeSlotContext) (aad str) (pt str)) -> (res/Result (pair HpkeSlotContext str) str)
     (let ((aead-id (hpkesuite-aead (hpkeslotcontext-suite ctx)))
           (ksl (hpkeslotcontext-key-slot ctx))
@@ -1105,6 +1123,7 @@
         ((or (fx= aead-id 65535) (fx< aead-id 1) (fx> aead-id 3)) (res/Err "hpke: unsupported or Export-only AEAD"))
         ((or (fx<= ksl 0) (not (secret-slot-live-p ksl))) (res/Err "hpke: key SecretSlot wiped"))
         ((fx>= seq (hpkeslotcontext-max-seq ctx)) (res/Err "hpke: message limit reached (nonce sequence overflow)"))
+        ((fx> (len pt) 67108848) (res/Err (slot-limit-error aead-id "plaintext")))
         (t
          (let* ((nonce (compute-nonce (hpkeslotcontext-base-nonce ctx) seq))
                 (ct (secret-slot-aead-seal aead-id ksl nonce aad pt))
@@ -1113,6 +1132,7 @@
            (res/Ok (cons next ct)))))))
 
   ;; RFC 9180 ContextR.Open directly from key-slot (zero GC-heap key copy).
+  ;; More than 67,108,880 bytes of ct, which includes the tag, are an error with every AEAD.
   (def hpke-slot-ctx-open ((ctx HpkeSlotContext) (aad str) (ct str)) -> (res/Result (pair HpkeSlotContext str) str)
     (let ((aead-id (hpkesuite-aead (hpkeslotcontext-suite ctx)))
           (ksl (hpkeslotcontext-key-slot ctx))
@@ -1123,6 +1143,7 @@
         ((or (fx= aead-id 65535) (fx< aead-id 1) (fx> aead-id 3)) (res/Err "hpke: unsupported or Export-only AEAD"))
         ((or (fx<= ksl 0) (not (secret-slot-live-p ksl))) (res/Err "hpke: key SecretSlot wiped"))
         ((fx>= seq (hpkeslotcontext-max-seq ctx)) (res/Err "hpke: message limit reached (nonce sequence overflow)"))
+        ((fx> (len ct) 67108880) (res/Err (slot-limit-error aead-id "ciphertext")))
         ((fx< (len ct) 16) (res/Err "hpke: ciphertext too short"))
         (t
          (let* ((nonce (compute-nonce (hpkeslotcontext-base-nonce ctx) seq))
