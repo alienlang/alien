@@ -267,8 +267,8 @@ static int open_load_weights_and_eof(ampk_model *m, stream_cursor *cur, int map_
         m->weights_base = wd;
     } else {
         if (!fd_size_matches(map_fd, fsize)) return open_fmt(e, "file size changed before WEIGHTS mmap");
-        void *wm = mmap(NULL, (size_t)w_size, PROT_READ, MAP_SHARED, map_fd, (off_t)w_off); if (wm == MAP_FAILED) return open_err(e, AMPK_ERR_MAP, "mmap of WEIGHTS failed");
-        m->weights_map_base = wm; m->weights_map_size = w_size; m->weights_base = (const uint8_t *)wm; cur->pos = w_off + w_size;
+        void *wm = mmap(NULL, (size_t)w_size, PROT_READ, MAP_PRIVATE, map_fd, (off_t)w_off); if (wm == MAP_FAILED) return open_err(e, AMPK_ERR_MAP, "mmap of WEIGHTS failed");
+        m->weights_map_base = wm; m->weights_map_size = w_size; m->weights_base = wm; cur->pos = w_off + w_size;
     }
     m->weights_size = w_size;
     for (uint32_t s = (uint32_t)w_slot + 1u; s < m->pi.count; s++) {
