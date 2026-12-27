@@ -51,9 +51,7 @@
                ((sb2 !strbuf) (strbuf-push-byte! sb1 10)))
           (if (fx>= eol n)
             (res/Ok (strbuf-to-str (strbuf-push-byte! sb2 10)))
-            (let* ((is-crlf (and (fx= (byte data eol) 13)
-                                 (fx< (fx+ eol 1) n)
-                                 (fx= (byte data (fx+ eol 1)) 10)))
+            (let* ((is-crlf (and (fx= eol cr) (fx< lf n) (fx= lf (fx+ cr 1))))
                    (next (fx+ eol (if is-crlf 2 1))))
               (push-data-lines data next n lf cr sb2)))))))
 
@@ -72,12 +70,8 @@
          (let* ((est (fx+ hdr-len (fx+ dlen 32)))
                 (cap (if (fx> est (SSE-MAX-BYTES)) (SSE-MAX-BYTES) est))
                 ((sb0 !strbuf) (strbuf-new cap))
-                ((sb1 !strbuf) (if (fx> elen 0)
-                                 (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb0 "event: ") event) "\n")
-                                 sb0))
-                ((sb2 !strbuf) (if (fx> ilen 0)
-                                 (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb1 "id: ") id) "\n")
-                                 sb1)))
+                ((sb1 !strbuf) (if (fx= elen 0) sb0 (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb0 "event: ") event) 10)))
+                ((sb2 !strbuf) (if (fx= ilen 0) sb1 (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb1 "id: ") id) 10))))
            (push-data-lines data 0 dlen -1 -1 sb2))))))
 
   ;; Encode a UTF-8 heartbeat/comment frame without embedded CR, LF or NUL (<= 64 MiB).
@@ -101,8 +95,4 @@
 
   ;; Serialize an HTTP/1.1 200 OK header block for streaming SSE directly over a TCP socket.
   (def sse-resp-head-bytes () -> str
-    (cat "HTTP/1.1 200 OK\r\n"
-         "Content-Type: text/event-stream; charset=utf-8\r\n"
-         "Cache-Control: no-cache, no-store\r\n"
-         "X-Content-Type-Options: nosniff\r\n"
-         "Connection: keep-alive\r\n\r\n")))
+    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache, no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n"))
