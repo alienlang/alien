@@ -81,6 +81,45 @@
                                              (equal (verdict "GET" nil (trailing r "Cache-Control" "private"))
                                                     "private"))))))
 
+;; Every exported marker counts behind other text and a name byte, where only the literal search can find it.
+(def- markers-after-text ((xs (list str))) -> bool
+  (or (null xs)
+      (and (chk (cat "after text: " (car xs))
+             (cc/compress-secret-signal-p (wt/resp-text 200 (cat "some longer text, data-x" (car xs) " and more"))))
+           (markers-after-text (cdr xs)))))
+
+;; A quoted literal marker counts after any byte. Unquoted, spaced, entity and unclosed forms count only where an
+;; attribute name can start.
+(def- test-marker-boundaries () -> bool
+  (let ((hit (lambda ((s str)) -> bool (cc/compress-secret-signal-p (wt/resp-text 200 s)))))
+    (and (markers-after-text (cc/COMPRESS-SECRET-MARKERS))
+         (chk "quoted literals after any byte"
+              (and (hit "data-name=\"_csrf\"") (hit "xNAME='U-csrf-token'") (hit "xid='aw-csrf'") (hit "?name=\"csrf_token\"")))
+         (chk "other forms after a name byte"
+              (not (or (hit "xname=csrf_token ") (hit "xname= \"_csrf\"") (hit "xname=\"&#95;csrf\"") (hit "xid=\"aw-csrf")
+                       (hit "xname=\"_csrf'") (hit "xid=\"&#97;w-csrf\""))))
+         (chk "other forms at an attribute name"
+              (and (hit " name=csrf_token ") (hit "<name= \"_csrf\"") (hit "/name=\"&#95;csrf\"") (hit "id=\"aw-csrf")
+                   (hit "id = aw-csrf>") (hit "name=\"x\" name=_csrf")))
+         (chk "shortest markers as the whole body" (and (hit "name=_csrf") (hit "id=aw-csrf") (hit "NAME=_CSRF")))
+         (chk "a marker right behind another attribute hit" (and (hit "namename=\"_csrf\"") (hit "idid='aw-csrf'")
+                                                               (hit "name name=_csrf") (hit "id id=aw-csrf")))
+         (chk "a literal behind an unrelated csrf" (and (hit "csrf xname=\"u-csrf-token\"") (hit "a csrf, xid=\"aw-csrf\"")))
+         (chk "near misses" (not (or (hit "name=\"u-_csrf_\"") (hit "id=\"w-csrf\"") (hit "name=\"csrf\"") (hit "name _csrf")))))))
+
+;; Structured suffixes, listed types and text are compressible, with parameters and in any case. Others are not.
+(def- test-mimes () -> bool
+  (let ((ok (lambda ((s str)) -> bool (cc/compressible-mime-p s)))
+        (typed (lambda ((m str)) -> str
+                 (verdict "GET" nil (wt/make-webresp 200 (list (cons "content-type" m)) nil
+                                      (wt/RespBytes (b/repeat-byte 65 1024)) nil)))))
+    (and (chk "suffixes" (and (ok "image/svg+xml") (ok "application/manifest+json") (ok "Application/Problem+JSON; v=1")))
+         (chk "listed types" (and (ok "application/json") (ok "application/javascript") (ok "application/xml")
+                                  (ok "application/wasm") (ok " TEXT/plain ;charset=utf-8")))
+         (chk "other types" (not (or (ok "image/png") (ok "application/jsonx") (ok "text/") (ok "json") (ok ""))))
+         (chk "decisions by type" (and (equal (typed "image/svg+xml") "yes") (equal (typed "application/manifest+json") "yes")
+                                       (equal (typed "image/png") "other"))))))
+
 ;; An answer to HEAD that only declares a length is no answer with that many bytes: it is not compressed, and its tag is
 ;; not compared, since nobody checked that it belongs to those bytes.
 (def- test-declared () -> bool
@@ -242,7 +281,7 @@
 
 ;; Pure entry point compiled independently at both optimization levels.
 (def main () -> str
-  (if (and (test-policy) (test-never) (test-declared) (test-selection) (test-forbidden-stacks) (test-apply)
-           (test-level-tags)
+  (if (and (test-policy) (test-never) (test-marker-boundaries) (test-mimes) (test-declared) (test-selection)
+           (test-forbidden-stacks) (test-apply) (test-level-tags)
            (encoder-call-probe 0) (encoder-call-probe 1) (encoder-call-probe 2))
     "PASS w7_compress_pure_test" (error "FAIL w7_compress_pure_test")))

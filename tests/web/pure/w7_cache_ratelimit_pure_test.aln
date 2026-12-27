@@ -37,6 +37,13 @@
          (chk "ck-bad-trailing" (null (cc/cache-key-decode "0:0:0:x")))
          (chk "ck-bad-truncated" (null (cc/cache-key-decode "5:abc0:0:")))
          (chk "ck-bad-missing-comp" (null (cc/cache-key-decode "1:a1:b")))
+         (chk "ck-digit-widths"
+           (equal (cc/cache-key-decode "9:abcdefghi10:abcdefghij0:")
+             (cc/make-cachekey "abcdefghi" "abcdefghij" "")))
+         (chk "ck-bad-no-digits" (and (null (cc/cache-key-decode ":0:0:")) (null (cc/cache-key-decode "0::0:"))
+                                      (null (cc/cache-key-decode "0:0::"))))
+         (chk "ck-bad-huge-decimal" (null (cc/cache-key-decode "99999999999999999999999:0:0:")))
+         (chk "ck-bad-final-width" (null (cc/cache-key-decode "0:0:10:abcdefghi")))
          (chk "ck-bad-empty" (null (cc/cache-key-decode "")))
          (chk "ck-bad-neg" (null (cc/cache-key-decode "-1:0:0:"))))))
 

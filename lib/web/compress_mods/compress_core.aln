@@ -204,17 +204,17 @@
             (t (res/Ok (make-compressplan level lo hi codings (compresscfg-etag-mode c)
                          (normalize-mimes (compresscfg-extra-skip-mimes c) nil)))))))
 
-  ;; Keep the defense-in-depth wire markers shared with cache admission.
+  ;; Keep the defense-in-depth wire markers shared with cache admission. Each one contains "csrf".
   (def COMPRESS-SECRET-MARKERS () -> (list str)
     (list "name=\"u-_csrf\"" "name=\"_csrf\"" "name=\"u-csrf_token\"" "name=\"csrf_token\""
           "name=\"u-csrf-token\"" "name=\"csrf-token\"" "id=\"aw-csrf\""
           "name='u-_csrf'" "name='_csrf'" "name='u-csrf_token'" "name='csrf_token'"
           "name='u-csrf-token'" "name='csrf-token'" "id='aw-csrf'"))
 
-  ;; Search a lowercased byte slice for the audited literals.
-  (def- has-marker-p ((bytes str) (markers (list str))) -> bool
+  ;; Search a lowercased byte slice from pos for the audited literals.
+  (def- has-marker-p ((bytes str) (pos i64) (markers (list str))) -> bool
     (and (not (null markers))
-      (or (fx>= (string-find bytes (car markers) 0) 0) (has-marker-p bytes (cdr markers)))))
+      (or (fx>= (string-find bytes (car markers) pos) 0) (has-marker-p bytes pos (cdr markers)))))
 
   ;; True iff b terminates an HTML5 unquoted attribute value (whitespace, '>', '/', quotes, '<', '=', '`').
   (def- unquoted-end-p ((b i64)) -> bool
@@ -278,6 +278,7 @@
            nil)))))
 
   ;; Fast-prefix zero-allocation match of a lowercased name= attribute value against the 6 wire CSRF name markers.
+  ;; Names without "u-" are compared with the tail of the prefixed literal.
   (def- match-name-val-p ((s str) (vstart i64) (n i64) (q i64)) -> bool
     (if (fx>= vstart n)
       nil
@@ -288,14 +289,14 @@
                  (c0 (fxand p 255))
                  (i1 (fxshr p 8)))
             (cond
-              ((fx= c0 95) (match-attr-tail-p s i1 n q "_csrf" 1 5))
+              ((fx= c0 95) (match-attr-tail-p s i1 n q "u-_csrf" 3 7))
               ((fx= c0 117)
                (or (match-attr-tail-p s i1 n q "u-_csrf" 1 7)
                    (match-attr-tail-p s i1 n q "u-csrf_token" 1 12)
                    (match-attr-tail-p s i1 n q "u-csrf-token" 1 12)))
               ((fx= c0 99)
-               (or (match-attr-tail-p s i1 n q "csrf_token" 1 10)
-                   (match-attr-tail-p s i1 n q "csrf-token" 1 10)))
+               (or (match-attr-tail-p s i1 n q "u-csrf_token" 3 12)
+                   (match-attr-tail-p s i1 n q "u-csrf-token" 3 12)))
               (t nil)))))))
 
   ;; Fast-prefix zero-allocation match of a lowercased id= attribute value against "aw-csrf".
@@ -316,36 +317,35 @@
       (let ((b (byte s (fx- pos 1))))
         (or (_cu/html-ws? b) (fx= b 60) (fx= b 47) (fx= b 34) (fx= b 39)))))
 
-  ;; Scan lowercased bytes for obfuscated attr=value markers with zero per-hit heap allocation.
-  (def- has-attr-marker-p ((s str) (pos i64) (attr str) (is-id bool)) -> bool
-    (let ((hit (string-find s attr pos)))
-      (if (fx< hit 0)
-        nil
-        (let* ((n (len s))
-               (after (fx+ hit (len attr)))
-               (eqp (skip-html-ws s after n)))
-          (if (and (attr-boundary-p s hit) (fx< eqp n) (fx= (byte s eqp) 61))
-            (let* ((vp (skip-html-ws s (fx+ eqp 1) n))
-                   (q (if (and (fx< vp n) (or (fx= (byte s vp) 34) (fx= (byte s vp) 39))) (byte s vp) 0))
-                   (vstart (if (fx> q 0) (fx+ vp 1) vp)))
-              (if (if is-id (match-id-val-p s vstart n q) (match-name-val-p s vstart n q))
-                t
-                (has-attr-marker-p s after attr is-id)))
-            (has-attr-marker-p s after attr is-id))))))
+  ;; Scan lowercased bytes for obfuscated attr=value markers, attr "name" or "id", with zero per-hit heap allocation.
+  (def- has-attr-marker-p ((s str) (pos i64) (attr str)) -> bool
+    (let ((hit (string-find s attr pos)) (n (len s)))
+      (and (fx>= hit 0)
+         (let ((after (fx+ hit (len attr))))
+           (or (and (attr-boundary-p s hit)
+                    (let ((eqp (skip-html-ws s after n)))
+                      (and (fx< eqp n) (fx= (byte s eqp) 61)
+                           (let* ((vp (skip-html-ws s (fx+ eqp 1) n))
+                                  (q (if (and (fx< vp n) (or (fx= (byte s vp) 34) (fx= (byte s vp) 39))) (byte s vp) 0))
+                                  (vstart (if (fx> q 0) (fx+ vp 1) vp)))
+                             (if (fx= (len attr) 2) (match-id-val-p s vstart n q) (match-name-val-p s vstart n q))))))
+               (has-attr-marker-p s after attr))))))
 
   ;; Detect literal or whitespace/unquoted/entity-obfuscated wire CSRF markers in lowercased bytes.
-  (def- has-any-marker-p ((s str) (markers (list str))) -> bool
-    (or (has-marker-p s markers)
-        (has-attr-marker-p s 0 "name" nil)
-        (has-attr-marker-p s 0 "id" t)))
+  ;; A literal starts at most 9 bytes (name="u-_) before its "csrf", so one search rules out all of them for most bodies.
+  (def- has-any-marker-p ((s str)) -> bool
+    (let ((hit (string-find s "csrf" 0)))
+      (or (and (fx>= hit 0) (has-marker-p s (if (fx< hit 9) 0 (fx- hit 9)) (COMPRESS-SECRET-MARKERS)))
+          (has-attr-marker-p s 0 "name")
+          (has-attr-marker-p s 0 "id"))))
 
   ;; Retain enough trailing bytes for any literal or obfuscated marker that crosses a SafeHtml chunk boundary.
-  (def- marker-chunks-p ((xs (list str)) (tail str) (markers (list str))) -> bool
+  (def- marker-chunks-p ((xs (list str)) (tail str)) -> bool
     (and (not (null xs))
       (let* ((s (wt/ascii-lower (car xs))) (n (len s)) (k (if (fx> n 96) 96 n))
              (join (cat tail (sub s 0 k))) (end (if (fx>= n 96) s join)))
-        (or (has-any-marker-p s markers) (has-any-marker-p join markers)
-            (marker-chunks-p (cdr xs) (sub end (if (fx> (len end) 96) (fx- (len end) 96) 0) (len end)) markers)))))
+        (or (has-any-marker-p s) (has-any-marker-p join)
+            (marker-chunks-p (cdr xs) (sub end (if (fx> (len end) 96) (fx- (len end) 96) 0) (len end)))))))
 
   ;; Look for secret-bearing fields anywhere that can appear on the wire.
   (def- secret-fields-p ((hs (list (pair str str)))) -> bool
@@ -357,8 +357,8 @@
   (def compress-secret-signal-p ((resp wt/WebResp)) -> bool
     (or (secret-fields-p (wt/webresp-headers resp)) (secret-fields-p (wt/webresp-trailers resp))
         (match (wt/webresp-body resp)
-          ((wt/RespBytes s) (has-any-marker-p (wt/ascii-lower s) (COMPRESS-SECRET-MARKERS)))
-          ((wt/RespHtml d) (marker-chunks-p (html/safehtml-chunks-list d) "" (COMPRESS-SECRET-MARKERS)))
+          ((wt/RespBytes s) (has-any-marker-p (wt/ascii-lower s)))
+          ((wt/RespHtml d) (marker-chunks-p (html/safehtml-chunks-list d) ""))
           (_ nil))))
 
   ;; Match directive names, including qualified directives such as private="X-Field".
@@ -405,8 +405,7 @@
     (let ((m (mime-essence mime)))
       (and (wt/valid-media-type-p m)
            (or (string-eq-at m 0 "text/") (ends-p m "+json") (ends-p m "+xml")
-               (member m (list "application/json" "application/javascript" "application/xml" "application/wasm"
-                               "application/manifest+json" "image/svg+xml"))))))
+               (member m (list "application/json" "application/javascript" "application/xml" "application/wasm"))))))
 
   ;; Reject partial or bodyless responses and methods without representation selection.
   (def- method-range-skip-p ((req wt/WebReq) (resp wt/WebResp)) -> bool
@@ -423,8 +422,9 @@
   ;; Allow a single declared compressible type, excluding the configured types.
   (def- plan-mime-p ((plan CompressPlan) (resp wt/WebResp)) -> bool
     (let ((ct (hc/header-values (wt/webresp-headers resp) "content-type")))
-      (and (not (null ct)) (null (cdr ct)) (compressible-mime-p (car ct))
-           (null (member (mime-essence (car ct)) (compressplan-skip-mimes plan))))))
+      (and (not (null ct)) (null (cdr ct))
+           (let ((m (mime-essence (car ct))))
+             (and (compressible-mime-p m) (null (member m (compressplan-skip-mimes plan))))))))
 
   ;; Execute decision steps 1..9 without calling the encoder.
   (def compress-decide ((plan CompressPlan) (policy CompressPolicy) (req wt/WebReq) (env wt/ReqEnv) (resp wt/WebResp))
