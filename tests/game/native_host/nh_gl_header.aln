@@ -1,0 +1,79 @@
+;;; tests/game/native_host/nh_gl_header.aln -- Recording stand-in for <GLES3/gl3.h>.
+;;;
+;;; It declares only what alien_game_gles3.c uses. Every GL call becomes one nh_gl(op, a, b, c, d, e) call,
+;;; floats travel as their bits, and calls that create an object or query a status have an op below 10.
+
+(module nh_gl_header
+  (export gl-header)
+
+  ;; GL types and the enum values from the OpenGL ES 3.0 registry.
+  (def- gl-consts () -> str
+    (bytes-concat (list
+      "#include <stdint.h>\n#include <stddef.h>\n#include <string.h>\n"
+      "typedef unsigned int GLuint, GLenum, GLbitfield;\ntypedef int GLint, GLsizei;\ntypedef float GLfloat;\n"
+      "typedef unsigned char GLboolean;\ntypedef char GLchar;\ntypedef ptrdiff_t GLsizeiptr, GLintptr;\n"
+      "enum { GL_FALSE = 0, GL_TRUE = 1, GL_ONE = 1, GL_TRIANGLES = 4, GL_DEPTH_BUFFER_BIT = 0x100, GL_LEQUAL = 0x203,\n"
+      "  GL_SRC_ALPHA = 0x302, GL_ONE_MINUS_SRC_ALPHA = 0x303, GL_DEPTH_TEST = 0xB71, GL_BLEND = 0xBE2, GL_FLOAT = 0x1406,\n"
+      "  GL_COLOR_BUFFER_BIT = 0x4000, GL_ARRAY_BUFFER = 0x8892, GL_STREAM_DRAW = 0x88E0, GL_FRAGMENT_SHADER = 0x8B30,\n"
+      "  GL_VERTEX_SHADER = 0x8B31, GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82 };\n"
+      "int64_t nh_gl(int64_t op, int64_t a, int64_t b, int64_t c, int64_t d, int64_t e);\n"
+      "static inline int64_t nh_f(float x) { uint32_t u; memcpy(&u, &x, 4); return u; }\n"
+      "static inline int64_t nh_s(const char *s) { int64_t h = 0; while (*s) h = (h * 31 + *s++) % 2147483647; return h; }\n"
+      "#define NH_P(p) ((int64_t)(intptr_t)(p))\n")))
+
+  ;; One recorded void call: name, parameter list, op and up to five argument expressions.
+  (def- void-fn ((name str) (params str) (op i64) (args str)) -> str
+    (cat "static inline void gl" name "(" params ") { nh_gl(" (str op) ", " args "); }\n"))
+
+  ;; Calls whose result is a new object or a status, or that write one through a pointer.
+  (def- gl-queries () -> str
+    (bytes-concat (list
+      "static inline GLuint glCreateShader(GLenum t) { return (GLuint)nh_gl(1, t, 0, 0, 0, 0); }\n"
+      "static inline void glGetShaderiv(GLuint s, GLenum n, GLint *o) { *o = (GLint)nh_gl(2, s, n, 0, 0, 0); }\n"
+      "static inline GLuint glCreateProgram(void) { return (GLuint)nh_gl(3, 0, 0, 0, 0, 0); }\n"
+      "static inline void glGetProgramiv(GLuint p, GLenum n, GLint *o) { *o = (GLint)nh_gl(4, p, n, 0, 0, 0); }\n"
+      "static inline GLint glGetUniformLocation(GLuint p, const GLchar *n) { return (GLint)nh_gl(5, p, nh_s(n), 0, 0, 0); }\n"
+      "static inline void glGenVertexArrays(GLsizei n, GLuint *o) { *o = (GLuint)nh_gl(6, n, 0, 0, 0, 0); }\n"
+      "static inline void glGenBuffers(GLsizei n, GLuint *o) { *o = (GLuint)nh_gl(7, n, 0, 0, 0, 0); }\n")))
+
+  ;; Calls that set up and tear down shaders, programs and buffers.
+  (def- gl-setup () -> str
+    (bytes-concat (list
+      (void-fn "ShaderSource" "GLuint s, GLsizei n, const GLchar *const *p, const GLint *l" 10 "s, n, nh_s(p[0]), l == 0, 0")
+      (void-fn "CompileShader" "GLuint s" 11 "s, 0, 0, 0, 0")
+      (void-fn "DeleteShader" "GLuint s" 12 "s, 0, 0, 0, 0")
+      (void-fn "AttachShader" "GLuint p, GLuint s" 13 "p, s, 0, 0, 0")
+      (void-fn "LinkProgram" "GLuint p" 14 "p, 0, 0, 0, 0")
+      (void-fn "DeleteProgram" "GLuint p" 15 "p, 0, 0, 0, 0")
+      (void-fn "BindVertexArray" "GLuint a" 16 "a, 0, 0, 0, 0")
+      (void-fn "BindBuffer" "GLenum t, GLuint b" 17 "t, b, 0, 0, 0")
+      (void-fn "BufferData" "GLenum t, GLsizeiptr n, const void *p, GLenum u" 18 "t, n, NH_P(p), u, 0")
+      (void-fn "EnableVertexAttribArray" "GLuint i" 19 "i, 0, 0, 0, 0")
+      (void-fn "VertexAttribPointer" "GLuint i, GLint n, GLenum t, GLboolean z, GLsizei s, const void *p" 20
+               "i, n, (int64_t)t * 2 + z, s, NH_P(p)")
+      (void-fn "DeleteBuffers" "GLsizei n, const GLuint *p" 21 "n, *p, 0, 0, 0")
+      (void-fn "DeleteVertexArrays" "GLsizei n, const GLuint *p" 22 "n, *p, 0, 0, 0"))))
+
+  ;; Calls that draw a frame.
+  (def- gl-draws () -> str
+    (bytes-concat (list
+      (void-fn "Viewport" "GLint x, GLint y, GLsizei w, GLsizei h" 23 "x, y, w, h, 0")
+      (void-fn "ClearColor" "GLfloat r, GLfloat g, GLfloat b, GLfloat a" 24 "nh_f(r), nh_f(g), nh_f(b), nh_f(a), 0")
+      (void-fn "ClearDepthf" "GLfloat d" 25 "nh_f(d), 0, 0, 0, 0")
+      (void-fn "Clear" "GLbitfield m" 26 "m, 0, 0, 0, 0")
+      (void-fn "UseProgram" "GLuint p" 27 "p, 0, 0, 0, 0")
+      (void-fn "Enable" "GLenum c" 28 "c, 0, 0, 0, 0")
+      (void-fn "Disable" "GLenum c" 29 "c, 0, 0, 0, 0")
+      (void-fn "DepthMask" "GLboolean m" 30 "m, 0, 0, 0, 0")
+      (void-fn "DepthFunc" "GLenum f" 31 "f, 0, 0, 0, 0")
+      (void-fn "BlendFunc" "GLenum s, GLenum d" 32 "s, d, 0, 0, 0")
+      (void-fn "Uniform1f" "GLint l, GLfloat x" 33 "l, nh_f(x), 0, 0, 0")
+      (void-fn "BufferSubData" "GLenum t, GLintptr o, GLsizeiptr n, const void *p" 34 "t, o, n, NH_P(p), 0")
+      (void-fn "Uniform2f" "GLint l, GLfloat x, GLfloat y" 35 "l, nh_f(x), nh_f(y), 0, 0")
+      (void-fn "Uniform3f" "GLint l, GLfloat x, GLfloat y, GLfloat z" 36 "l, nh_f(x), nh_f(y), nh_f(z), 0")
+      (void-fn "DrawArrays" "GLenum m, GLint f, GLsizei n" 37 "m, f, n, 0, 0"))))
+
+  ;; The whole header.
+  (def gl-header () -> str
+    (cat "#pragma once\n" (gl-consts) (gl-queries) (gl-setup) (gl-draws)))
+)

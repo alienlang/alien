@@ -1,0 +1,89 @@
+;;; tests/game/native_host/bridge_peer.aln -- Game side and extra callers for ag_native_bridge.c.
+;;;
+;;; Built as a --lib object so that it can run on foreign threads. It serves commands through the same
+;;; ag_host_* calls as the real games, and it runs several caller threads at once.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+(extern-c host-wait "ag_host_wait_cmd" ((ctx c-ptr) (out c-ptr)) -> i32)
+(extern-c host-in-ptr "ag_host_in_ptr" ((ctx c-ptr)) -> c-ptr)
+(extern-c host-in-len "ag_host_in_len" ((ctx c-ptr)) -> i32)
+(extern-c host-out-ptr "ag_host_out_ptr" ((ctx c-ptr)) -> c-ptr)
+(extern-c host-out-cap "ag_host_out_cap" ((ctx c-ptr)) -> i32)
+(extern-c host-scratch "ag_host_hdr_scratch" ((ctx c-ptr)) -> c-ptr)
+(extern-c host-reply "ag_host_post_reply" ((ctx c-ptr) (rc i32)) -> i32)
+(extern-c bridge-step "ag_bridge_step" ((p c-ptr) (n i32) (dt i32)) -> i32)
+(extern-c bridge-step-ovr "ag_bridge_step_ovr" ((p c-ptr) (n i32) (o c-ptr) (m i32) (dt i32)) -> i32)
+
+;; Fold n bytes at p into a checksum.
+(def- sum ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc (sum p (fx+ i 1) n (fxmod (fx+ (fx+ (fx* acc 31) (ffi-read-u8 p i)) 1) 2147483647))))
+
+;; Fold one 32-bit word into a checksum.
+(def- word ((acc i64) (v i64)) -> i64 (fxmod (fx+ (fx* acc 65599) (fxand v 4294967295)) 2147483647))
+
+;; The reply to a command: a checksum of every field that the bridge passed on.
+(def peer-reply ((op i64) (a0 i64) (a1 i64) (a2 i64) (in int) (n i64) (cap i64)) -> i64 !ffi
+  (word (word (word (word (word (sum in 0 n 1) op) a0) a1) a2) cap))
+
+;; Fill the first bytes of a render buffer from the reply, so a wrong pointer shows.
+(def- paint! ((out int) (cap i64) (rc i64)) -> i64 !ffi
+  (if (or (= out 0) (fx< cap 4)) 0 (progn (ffi-write-i32 out 0 rc) 0)))
+
+;; Serve commands until the bridge stops. The header scratch must come back with the command words.
+(def- serve ((ctx int)) -> i64 !ffi
+  (let* ((h (host-scratch ctx)) (got (host-wait ctx h)))
+    (if (fx= got 0) 0
+      (let* ((n (host-in-len ctx)) (cap (host-out-cap ctx))
+             (rc (peer-reply (ffi-read-u32 h 0) (ffi-read-u32 h 4) (ffi-read-u32 h 8) (ffi-read-u32 h 12)
+                             (host-in-ptr ctx) n cap)))
+        (paint! (host-out-ptr ctx) cap rc)
+        (host-reply ctx rc)
+        (serve ctx)))))
+
+;; Write the thread's counter into its frame.
+(def- stamp! ((p int) (id i64) (k i64)) -> i64 !ffi (progn (ffi-write-i32 p 0 id) (ffi-write-i32 p 4 k) 0))
+
+;; One caller: left calls, alternating a plain step and a joined step, each checked against its own
+;; reply. Returns how many replies were wrong.
+(def- call-loop ((p int) (id i64) (left i64) (bad i64)) -> i64 !ffi
+  (if (fx= left 0) bad
+    (let* ((_ (stamp! p id left)) (plain (fx= (fxand left 1) 0)) (n (fx+ 64 (fxand left 63)))
+           (_o (stamp! (ffi-ptr-add p 128) left id))
+           (rc (if plain (bridge-step p n left) (bridge-step-ovr p 128 (ffi-ptr-add p 128) 32 left)))
+           (want (if plain (peer-reply 2 left 0 0 p n 0) (peer-reply 2 left 32 0 p 160 0))))
+      (call-loop p id (fx- left 1) (if (fx= rc want) bad (fx+ bad 1))))))
+
+;; Thread entry. Its block holds the id, the call count and the wrong-reply count, then the frames at 64.
+(def- caller ((r int)) -> int !ffi
+  (progn
+    (ffi-write-i64 r 16 (call-loop (ffi-ptr-add r 64) (ffi-read-i64-fx r 0) (ffi-read-i64-fx r 8) 0))
+    0))
+
+;; Start callers from slot i up, join them, and return the wrong replies plus 1000000 for each failed start.
+(def- run-callers ((base int) (fn int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (let* ((r (ffi-ptr-add base (fx* i 512))) (ok (fx= (c-create (ffi-ptr-add r 24) 0 fn r) 0))
+           (rest (run-callers base fn (fx+ i 1) n)))
+      (if ok (progn (c-join (ffi-read-u64 r 24) 0) (fx+ rest (ffi-read-i64-fx r 16))) (fx+ rest 1000000)))))
+
+;; Set the id and call count of each caller block.
+(def- prep! ((base int) (i i64) (n i64) (calls i64)) -> i64 !ffi
+  (if (fx= i n) 0
+    (progn (ffi-write-i64 base (fx* i 512) (fx+ i 1)) (ffi-write-i64 base (fx+ (fx* i 512) 8) calls)
+           (prep! base (fx+ i 1) n calls))))
+
+;; Run n caller threads of the given number of calls. Returns 0 when every reply matched its request.
+(def peer-race ((n i64) (calls i64)) -> i64 !ffi
+  (let ((base (c-calloc n 512)))
+    (if (= base 0) 1000000
+      (progn
+        (prep! base 0 n calls)
+        (let ((bad (run-callers base (ffi-callback caller ((p c-ptr)) -> c-ptr) 0 n)))
+          (c-free base)
+          bad)))))
+
+(export-c "ag_native_serve_loop" serve ((ctx c-ptr)) -> i64)
+(export-c "nh_peer_race" peer-race ((n i64) (calls i64)) -> i64)

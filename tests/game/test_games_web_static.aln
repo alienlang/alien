@@ -430,6 +430,7 @@
 (def- run-gles3-draw ((cc str) (wd str) (fs-tgt str) (host-tgt str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((hdr-dir (sh/path-join wd "GLES3"))
          (ag-o (sh/path-join wd "ag_agdl_s.o"))
+         (draw-o (sh/path-join wd "ag_gles3_draw_s.o"))
          (drv-o (sh/path-join wd "gles3_drv.o"))
          (bin (sh/path-join wd "test_android_gles3_draw"))
          (hdr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "tests/game/write_mock_gles3.aln") ""))
@@ -438,13 +439,16 @@
          (_w (write-file (sh/path-join hdr-dir "gl3.h") (at hdr 1)))
          (ag (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" fs-tgt "-O2" "--verify-ir" "--hidden"
                                 "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-o) ""))
+         (draw (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" fs-tgt "-O2" "--verify-ir" "--hidden"
+                                  "--emit-struct-defs" "--emit-header" (sh/path-join wd "ag_gles3_draw_s.h")
+                                  "--file" "ext/game/native/ag_gles3_draw_s.aln" "--out-obj" draw-o) ""))
          (drv (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
                                  "--caps" "ffi,io" "--target" host-tgt
                                  "--file" "tests/game/test_android_gles3_draw_driver.aln" "--out-obj" drv-o) ""))
-         (_o (chk (and (fx= (at ag 0) 0) (fx= (at drv 0) 0))
-                  (cat "GLES3 test Alien objects failed: " (at ag 2) (at drv 2))))
+         (_o (chk (and (fx= (at ag 0) 0) (fx= (at draw 0) 0) (fx= (at drv 0) 0))
+                  (cat "GLES3 test Alien objects failed: " (at ag 2) (at draw 2) (at drv 2))))
          (link (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-D__ANDROID__"
-                                  (cat "-I" wd) drv-o ag-o "ext/game/android/jni/alien_game_gles3.c"
+                                  (cat "-I" wd) drv-o ag-o draw-o "ext/game/android/jni/alien_game_gles3.c"
                                   "tests/game/test_android_jni_lifecycle.c" "-pthread" "-lm" "-o" bin) ""))
          (_l (chk (fx= (at link 0) 0) (cat "GLES3 test link failed: " (at link 2))))
          (r (sh/exec-timeout 120 nil (list bin) "")))

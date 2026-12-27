@@ -1,0 +1,80 @@
+;;; tests/game/native_host/nh_trace.aln -- Shared trace and input helpers of the native host drivers.
+;;;
+;;; A driver calls the shipped C through its public entry points and records every boundary call and
+;;; result. The trace is folded into one digest, so two versions of the C behave alike when their
+;;; digests match. `--dump` also prints each record.
+
+(module nh_trace
+  (export nh-open nh-ctx nh-get nh-set! nh-bump! nh-rec nh-digest nh-rnd nh-pick nh-sum nh-flag nh-w32!)
+
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c ctx-set "sdkb_ctx_ptr_set" ((p i64)) -> i64)
+  (extern-c ctx-get "sdkb_ctx_ptr_get" () -> i64)
+
+  ;; Allocate the zeroed driver context and publish it, because callbacks take no context argument.
+  ;; Words 0..3 belong to this module: both digest halves, the record count and the dump switch.
+  (def nh-open ((dump bool)) -> int !ffi
+    (let ((c (c-calloc 1 65536)))
+      (ctx-set c)
+      (nh-set! 0 7) (nh-set! 1 11) (nh-set! 3 (if dump 1 0))
+      c))
+
+  ;; Address of the driver context.
+  (def nh-ctx () -> int !ffi (ctx-get))
+
+  ;; Read context word w.
+  (def nh-get ((w i64)) -> i64 !ffi (ffi-read-i64-fx (ctx-get) (fx* w 8)))
+
+  ;; Write context word w.
+  (def nh-set! ((w i64) (v i64)) -> i64 !ffi (progn (ffi-write-i64 (ctx-get) (fx* w 8) v) v))
+
+  ;; Add one to context word w and return the new value.
+  (def nh-bump! ((w i64)) -> i64 !ffi (nh-set! w (fx+ (nh-get w) 1)))
+
+  ;; Fold one value into a digest half modulo a 31-bit prime. The two halves use different factors.
+  (def- fold ((h i64) (k i64) (v i64)) -> i64
+    (fxmod (fx+ (fx* (fxmod (fx+ (fx* h k) (fxand v 1048575)) 2147483647) k) (fxand (fxshr v 20) 1099511627775))
+           2147483647))
+
+  ;; Fold a list of values into one digest half.
+  (def- fold-all ((h i64) (k i64) (vs (list i64))) -> i64
+    (if (null vs) h (fold-all (fold h k (car vs)) k (cdr vs))))
+
+  ;; Record one named event with its values.
+  (def nh-rec ((name str) (vs (list i64))) -> i64 (!io !ffi)
+    (let ((all (cons (len name) (cons (byte name 0) (cons (byte name (fx- (len name) 1)) (cons (list-length vs) vs))))))
+      (nh-set! 0 (fold-all (nh-get 0) 48271 all))
+      (nh-set! 1 (fold-all (nh-get 1) 69621 all))
+      (if (fx= (nh-get 3) 1) (print (cat name " " (str vs))) nil)
+      (nh-bump! 2)))
+
+  ;; Digest text: record count and both halves.
+  (def nh-digest () -> str !ffi
+    (cat "records=" (str (nh-get 2)) " digest=" (str (nh-get 0)) "-" (str (nh-get 1))))
+
+  ;; Number of elements in a list of values.
+  (def- list-length ((vs (list i64))) -> i64 (if (null vs) 0 (fx+ 1 (list-length (cdr vs)))))
+
+  ;; Next value of a full-period 32-bit linear congruential generator.
+  (def nh-rnd ((seed i64)) -> i64 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+
+  ;; Choose one value from a list with the high bits of a seed.
+  (def nh-pick ((seed i64) (vs (list i64))) -> i64 (nth (fxmod (fxshr seed 7) (list-length vs)) vs))
+
+  ;; 1 for true and 0 for false, so flags can be recorded.
+  (def nh-flag ((b bool)) -> i64 (if b 1 0))
+
+  ;; Store the low 32 bits of v at p + off.
+  (def nh-w32! ((p int) (off i64) (v i64)) -> i64 !ffi
+    (let ((u (fxand v 4294967295)))
+      (ffi-write-i32 p off (if (fx>= u 2147483648) (fx- u 4294967296) u))
+      0))
+
+  ;; Position-sensitive checksum of n bytes at p. Null and empty inputs give 0.
+  (def nh-sum ((p int) (n i64)) -> i64 !ffi
+    (if (or (= p 0) (fx<= n 0)) 0 (sum-loop p 0 n 1)))
+
+  ;; Tail loop of nh-sum.
+  (def- sum-loop ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+    (if (fx>= i n) acc
+      (sum-loop p (fx+ i 1) n (fxmod (fx+ (fx+ (fx* acc 31) (ffi-read-u8 p i)) 1) 2147483647)))))

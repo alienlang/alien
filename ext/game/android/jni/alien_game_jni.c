@@ -1,5 +1,5 @@
-/* ext/game/android/jni/alien_game_jni.c -- Thin Android JNI boundary shim over AlienGames C11 ABI.
- * AGDL v1 header validation and FM SFX PCM synthesis live in Typed Alien-S (ag_agdl_s.aln).
+/* Android JNI boundary for the AlienGames C ABI.
+ * Length, frame and PCM logic live in ag_agdl_s.aln.
  */
 #include <jni.h>
 #include <stdint.h>
@@ -18,8 +18,10 @@ AG_HIDDEN extern size_t ag_gles3_struct_size(void);
 AG_HIDDEN extern int ag_gles3_init_cpu(AgGlesRenderer *ren);
 AG_HIDDEN extern void ag_gles3_destroy_cpu(AgGlesRenderer *ren);
 AG_HIDDEN extern int ag_gles3_parse_agdl(AgGlesRenderer *ren, const uint8_t *dl, uint32_t len);
-AG_HIDDEN extern int64_t ag_agdl_render_ready(const uint8_t *dl, int64_t n, int64_t cap);
+AG_HIDDEN extern int64_t ag_jni_size_ok(int64_t kind, int64_t n);
+AG_HIDDEN extern int64_t ag_jni_frame_ok(const uint8_t *out, int64_t cap, int64_t n);
 AG_HIDDEN extern int64_t ag_synth_sfx_pcm(int64_t sfx_id, int64_t sample_rate, uint8_t *out_pcm, int64_t out_bytes);
+enum { AG_JNI_AGDL = 0, AG_JNI_AGIN = 1, AG_JNI_AGOV = 2, AG_JNI_PCM = 3 };
 #ifdef __ANDROID__
 AG_HIDDEN extern int ag_gles3_init_gl(AgGlesRenderer *ren);
 AG_HIDDEN extern void ag_gles3_destroy_gl(AgGlesRenderer *ren);
@@ -52,7 +54,7 @@ Java_org_alienlang_games_AlienGameBridge_nativeGlDrawAgdl(
     (void)cls;
     if (!env || handle == 0 || !agdlArr) return;
     jsize len = (*env)->GetArrayLength(env, agdlArr);
-    if (len < 40 || len > 524288) return;
+    if (!ag_jni_size_ok(AG_JNI_AGDL, len)) return;
     uint8_t *buf = (uint8_t *)malloc((size_t)len);
     if (!buf) return;
     (*env)->GetByteArrayRegion(env, agdlArr, 0, len, (jbyte *)buf);
@@ -84,32 +86,28 @@ Java_org_alienlang_games_AlienGameBridge_nativeGlDestroy(JNIEnv *env, jclass cls
 static jbyteArray step_and_render_impl(JNIEnv *env, jbyteArray aginArr, jbyteArray agovArr, jint dtUs) {
     if (!env || !aginArr) return NULL;
     jsize inLen = (*env)->GetArrayLength(env, aginArr);
-    if (inLen < 64 || inLen > 128) return NULL;
+    if (!ag_jni_size_ok(AG_JNI_AGIN, inLen)) return NULL;
     uint8_t inBuf[128], ovrBuf[2320];
     (*env)->GetByteArrayRegion(env, aginArr, 0, inLen, (jbyte *)inBuf);
     if ((*env)->ExceptionCheck(env)) return NULL;
-    jsize ol = agovArr ? (*env)->GetArrayLength(env, agovArr) : 0;
-    if (ol < 0) ol = 0;
-    if (ol > 0) {
-        if (ol < 16 || ol > 2320) return NULL;
-        (*env)->GetByteArrayRegion(env, agovArr, 0, ol, (jbyte *)ovrBuf);
+    jsize ovrLen = agovArr ? (*env)->GetArrayLength(env, agovArr) : 0;
+    if (ovrLen > 0) {
+        if (!ag_jni_size_ok(AG_JNI_AGOV, ovrLen)) return NULL;
+        (*env)->GetByteArrayRegion(env, agovArr, 0, ovrLen, (jbyte *)ovrBuf);
         if ((*env)->ExceptionCheck(env)) return NULL;
-    }
-    if (ag_step(inBuf, inLen, ol ? ovrBuf : NULL, ol, dtUs) < 0) return NULL;
+    } else ovrLen = 0;
+    if (ag_step(inBuf, inLen, ovrLen ? ovrBuf : NULL, ovrLen, dtUs) < 0) return NULL;
     uint8_t stackBuf[8192], *out = stackBuf;
-    int32_t cap = (int32_t)sizeof(stackBuf), n = ag_render(out, cap);
+    int32_t cap = sizeof(stackBuf), n = ag_render(out, cap);
     if (n == AG_ERR_BUF_TOO_SMALL) {
         cap = ag_last_needed();
-        if (cap < 40 || cap > 524288) return NULL;
+        if (!ag_jni_size_ok(AG_JNI_AGDL, cap)) return NULL;
         out = (uint8_t *)malloc((size_t)cap);
         if (!out) return NULL;
         n = ag_render(out, cap);
     }
-    jbyteArray res = NULL;
-    if (ag_agdl_render_ready(out, n, cap)) {
-        res = (*env)->NewByteArray(env, (jsize)n);
-        if (res) (*env)->SetByteArrayRegion(env, res, 0, (jsize)n, (const jbyte *)out);
-    }
+    jbyteArray res = ag_jni_frame_ok(out, cap, n) ? (*env)->NewByteArray(env, n) : NULL;
+    if (res) (*env)->SetByteArrayRegion(env, res, 0, n, (const jbyte *)out);
     if (out != stackBuf) free(out);
     return res && !(*env)->ExceptionCheck(env) ? res : NULL;
 }
@@ -132,7 +130,7 @@ Java_org_alienlang_games_AlienGameBridge_nativeSynthSfxPcm(
     (void)cls;
     if (!env || !pcmOut || sfxId < 1) return;
     jsize n = (*env)->GetArrayLength(env, pcmOut);
-    if (n < 64 || n > 16384) return;
+    if (!ag_jni_size_ok(AG_JNI_PCM, n)) return;
     jshort *buf = (jshort *)calloc((size_t)n, sizeof(jshort));
     if (!buf) return;
     ag_synth_sfx_pcm((int64_t)sfxId, (int64_t)sampleRate, (uint8_t *)buf, (int64_t)n * 2);

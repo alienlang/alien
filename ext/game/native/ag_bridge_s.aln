@@ -1,0 +1,54 @@
+;;; ext/game/native/ag_bridge_s.aln -- Freestanding Typed Alien-S request logic of the native
+;;; serve-loop bridge (ext/game/ios/DemoApp/ag_native_bridge.c). C owns the threads, mutexes and
+;;; condition variables, and calls the request leaves with the request mutex held.
+;;; Build the object and header for the app target before the C file:
+;;;   build/alien --alien-s --target aarch64-apple-ios -O2 --verify-ir --hidden --emit-struct-defs \
+;;;     --file ext/game/native/ag_bridge_s.aln --out-obj ag_bridge_s.o --emit-header ag_bridge_s.h
+
+;; The request record that callers and the game thread share. ag_native_bridge.c pins every offset.
+;; `has_req` and `has_rep` are the two hand-off flags, and `hdr` is the 16-byte command the loop reads.
+(struct-layout ag_bridge_req
+  (has_req u32) (has_rep u32) (stop u32) (rc i32)
+  (op u32) (a0 u32) (a1 u32) (a2 u32)
+  (in_ptr u64) (out_ptr u64) (in_len i32) (out_cap i32))
+
+;; Check a caller buffer: 0 when 0 <= length <= max and a non-empty buffer has a pointer, else -2.
+(def ag_bridge_buf_ok ((buf (slice u8)) (max i64)) -> i64
+  (let ((n i64 (len buf)))
+    (if (or (< n 0) (> n max) (and (> n 0) (slice-null? buf))) (return -2))
+    (return 0)))
+
+;; Join an input frame and an override frame for one step command. Returns the joined length, 0 when
+;; there is no usable override so the plain step applies, or -2 for a bad input frame.
+(def ag_bridge_pack_ovr ((in (slice u8)) (ovr (slice u8)) (out (slice u8 mut))) -> i64
+  (let ((n i64 (len in)) (m i64 (len ovr)))
+    (if (or (slice-null? in) (< n 64) (> n 128)) (return -2))
+    (if (or (slice-null? ovr) (<= m 0) (> m 2320)) (return 0))
+    (slice-memcpy! out 0 in 0 n)
+    (slice-memcpy! out n ovr 0 m)
+    (return (+ n m))))
+
+;; Publish one command: the header words and both caller buffers, then arm the request flag and clear
+;; the reply flag, so a stale reply cannot answer it.
+(def ag_bridge_publish ((req (slice u8 mut)) (op i64) (a0 i64) (a1 i64) (a2 i64)
+                        (in_ptr i64) (in_len i64) (out_ptr i64) (out_cap i64)) -> i64
+  (field-put! ag_bridge_req op req 0 (bit-and op 4294967295))
+  (field-put! ag_bridge_req a0 req 0 (bit-and a0 4294967295))
+  (field-put! ag_bridge_req a1 req 0 (bit-and a1 4294967295))
+  (field-put! ag_bridge_req a2 req 0 (bit-and a2 4294967295))
+  (field-put! ag_bridge_req in_ptr req 0 in_ptr)
+  (field-put! ag_bridge_req out_ptr req 0 out_ptr)
+  (field-put! ag_bridge_req in_len req 0 in_len)
+  (field-put! ag_bridge_req out_cap req 0 out_cap)
+  (field-put! ag_bridge_req has_rep req 0 0)
+  (field-put! ag_bridge_req has_req req 0 1)
+  (return 0))
+
+;; Take the pending command for the game thread. Returns 1 with the 16 header bytes in `out`, 0 when
+;; the bridge has stopped, or -1 to wait. A pending command wins over a stop.
+(def ag_bridge_take ((req (slice u8 mut)) (out (slice u8 mut))) -> i64
+  (if (= (field-get ag_bridge_req has_req req 0) 0)
+    (return (if (!= (field-get ag_bridge_req stop req 0) 0) 0 -1)))
+  (slice-memcpy! out 0 req (offsetof ag_bridge_req op) 16)
+  (field-put! ag_bridge_req has_req req 0 0)
+  (return 1))

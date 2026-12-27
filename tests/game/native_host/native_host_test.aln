@@ -1,0 +1,283 @@
+#!/usr/bin/env alien-run
+;;; tests/game/native_host/native_host_test.aln -- Parity and mutation suite for the Android and iOS game hosts:
+;;; alien_game_jni.c, alien_game_gles3.c and ag_native_bridge.c with their Typed Alien-S leaves.
+;;;
+;;; - leaf_driver compares every new leaf with a model of the C decision it replaced.
+;;; - android_driver, bridge_driver and game_driver trace each boundary call of the C files. Their digests must equal
+;;;   the pins, which were recorded from the C before these decisions moved. The Android files
+;;;   are built with __ANDROID__ against a recording GLES3 header, so no GPU, NDK or JVM takes part.
+;;; - Planted faults in the leaves and in the C must each fail their driver.
+;;; Usage: native_host_test.aln [--root <checkout>] [--dump <dir>]. Run from the repository root.
+;;; - --root takes the three C files from another checkout and skips the planted faults. A checkout of fbc50167f0
+;;;   must reproduce the pins.
+;;; - AARCH64_CC names a static AArch64 C compiler for the qemu run. The default is aarch64-linux-gnu-gcc.
+;;; - --dump also writes the traces there. To change a pin on purpose, dump both checkouts and review the diff.
+;;; The last line is NATIVE_HOST_TEST_OK.
+
+(import leaf_obj_audit :as oa)
+(import nh_gl_header :as gl)
+(import nh_mutants :as mu)
+(import san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+
+;; Where the C files come from, the trace directory or "", the work directory, C compiler, hosted and bare
+;; targets, and the emulator that runs the drivers, if any.
+(defstruct Env (root str) (dump str) (wd str) (cc str) (host str) (bare str) (run (list str)))
+
+;; Expected last line of each driver.
+(def- pin ((drv str)) -> str
+  (cond ((equal drv "leaf") "LEAF_OK cases=28286")
+        ((equal drv "android") "ANDROID_OK cases=8370 records=56652 digest=1228108689-1070919781")
+        ((equal drv "bridge") "BRIDGE_OK cases=16016 records=6042 digest=166657771-1662167462")
+        (t "GAME_OK frames=72 records=798 digest=1237283561-568282329")))
+
+;; Force-included before the C under test. The drivers serve and can fail its heap, thread and runtime calls.
+(def- prelude-h () -> str
+  (bytes-concat (list
+    "#include <stdint.h>\n#include <stdlib.h>\n#include <pthread.h>\n"
+    "void *nh_heap_alloc(int64_t n, int64_t zero); void nh_heap_free(void *p);\n"
+    "int nh_mutex_init(pthread_mutex_t *, const pthread_mutexattr_t *); int nh_mutex_destroy(pthread_mutex_t *);\n"
+    "int nh_cond_init(pthread_cond_t *, const pthread_condattr_t *); int nh_cond_destroy(pthread_cond_t *);\n"
+    "int nh_thread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);\n"
+    "#define malloc(n) nh_heap_alloc((int64_t)(n), 0)\n#define calloc(n, s) nh_heap_alloc((int64_t)((n) * (s)), 1)\n"
+    "#define free nh_heap_free\n#define alien_lib_init nh_lib_init\n"
+    "#define alien_lib_thread_detach nhp_alien_lib_thread_detach\n#ifndef NH_REAL_THREADS\n"
+    "#define pthread_mutex_init nh_mutex_init\n#define pthread_mutex_destroy nh_mutex_destroy\n"
+    "#define pthread_cond_init nh_cond_init\n#define pthread_cond_destroy nh_cond_destroy\n"
+    "#define pthread_create nh_thread_create\n#else\n#undef alien_lib_init\n"
+    "#define alien_lib_init nhp_alien_lib_init\n#endif\n")))
+
+;; Run a build step. Print its output and return false on failure.
+(def- step ((what str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (or (fx= (at r 0) 0) (progn (print (cat "[FAIL] native_host_test " what ":\n" (at r 1) (at r 2))) nil))))
+
+;; Path of a file in the work directory.
+(def- w ((e Env) (name str)) -> str (cat (Env-wd e) "/" name))
+
+;; Compile one freestanding leaf with strict checks. The object and header take the given stem.
+(def- leaf-step ((e Env) (src str) (tgt str) (opt str) (stem str)) -> bool (!io !exec)
+  (step (cat "leaf " stem " " tgt " " opt)
+        (list "build/alien" "--alien-s" "--hidden" "--target" tgt opt "--verify-ir" "--emit-struct-defs"
+              "--emit-header" (w e (cat stem ".h")) "--file" src "--out-obj" (w e (cat stem ".o")))))
+
+;; Source path of a leaf.
+(def- leaf-src ((name str)) -> str (cat "ext/game/native/" name ".aln"))
+
+;; Compile one hosted driver, or the game-side library when lib is set.
+(def- hosted ((e Env) (name str) (src str) (lib (list str)) (dirs (list str))) -> bool (!io !exec)
+  (step (cat "driver " name)
+        (append (list "build/alien" "-O2" "--strict-types" "--verify-ir" "--caps" (if (null lib) "ffi,io" "ffi") "--target" (Env-host e)
+                      "--lib-dir" "lib" "--file" src "--out-obj" (w e (cat name ".o")))
+                (append lib dirs))))
+
+;; Build the leaves, drivers, game sides and generated headers once.
+(def- build-parts ((e Env)) -> bool (!io !fs !exec)
+  (let ((d (list "--lib-dir" "tests/game/native_host")) (lib (list "--lib" "--lib-prefix" "nhp_")))
+    (sh/mkdir-p (w e "GLES3"))
+    (write-file (w e "GLES3/gl3.h") (gl/gl-header))
+    (write-file (w e "prelude.h") (prelude-h))
+    (and (leaf-step e (leaf-src "ag_agdl_s") (Env-bare e) "-O2" "ag_agdl_s")
+         (leaf-step e (leaf-src "ag_gles3_draw_s") (Env-bare e) "-O2" "ag_gles3_draw_s")
+         (leaf-step e (leaf-src "ag_bridge_s") (Env-bare e) "-O2" "ag_bridge_s")
+         (step "context slot" (list "build/alien" "--hidden" "--target" (Env-host e) "-O2" "--allow-static-mut" "--verify-ir"
+                                    "--file" "tests/media/sdk_c_state.als" "--out-obj" (w e "slot.o")))
+         (hosted e "leaf" "tests/game/native_host/leaf_driver.aln" nil d)
+         (hosted e "android" "tests/game/native_host/android_driver.aln" nil d)
+         (hosted e "bridge" "tests/game/native_host/bridge_driver.aln" nil d)
+         (hosted e "game" "tests/game/native_host/game_driver.aln" nil d)
+         (hosted e "peer" "tests/game/native_host/bridge_peer.aln" lib nil)
+         (hosted e "games" "examples/games/hyperion_3d/hyperion_3d_native.aln" lib
+                 (list "--lib-dir" "examples/games/hyperion_3d" "--lib-dir" "examples/games/aether_drift_3d"
+                       "--lib-dir" "examples/games/void_sentinel_3d")))))
+
+;; C sources of one driver, by path under the checkout.
+(def- c-files ((drv str)) -> (list str)
+  (cond ((equal drv "leaf") nil)
+        ((equal drv "android") (list "ext/game/android/jni/alien_game_jni.c" "ext/game/android/jni/alien_game_gles3.c"))
+        (t (list "ext/game/ios/DemoApp/ag_native_bridge.c"))))
+
+;; Extra flags of one driver.
+(def- c-flags ((drv str)) -> (list str)
+  (cond ((equal drv "android") (list "-D__ANDROID__")) ((equal drv "game") (list "-DNH_REAL_THREADS")) (t nil)))
+
+;; Swap one source path for its mutated copy.
+(def- swap ((xs (list str)) (old str) (new str)) -> (list str)
+  (if (null xs) nil (cons (if (equal (car xs) old) new (car xs)) (swap (cdr xs) old new))))
+
+;; Prefix every path with the checkout root.
+(def- under ((root str) (xs (list str))) -> (list str)
+  (if (null xs) nil (cons (cat root "/" (car xs)) (under root (cdr xs)))))
+
+;; Objects of one driver. A mutant replaces a leaf object by stem.
+(def- objects ((e Env) (drv str) (old str) (new str)) -> (list str)
+  (let ((stems (cond ((equal drv "leaf") (list "ag_agdl_s" "ag_gles3_draw_s" "ag_bridge_s"))
+                     ((equal drv "android") (list "ag_agdl_s" "ag_gles3_draw_s"))
+                     ((equal drv "bridge") (list "ag_bridge_s" "peer"))
+                     (t (list "ag_bridge_s" "ag_agdl_s" "games")))))
+    (obj-paths e (cons drv (cons "slot" (swap stems old new))))))
+
+;; Object paths of a list of stems.
+(def- obj-paths ((e Env) (stems (list str))) -> (list str)
+  (if (null stems) nil (cons (w e (cat (car stems) ".o")) (obj-paths e (cdr stems)))))
+
+;; Link one driver with its C files. The files and flags may carry a mutant or a sanitizer.
+(def- link ((e Env) (drv str) (bin str) (files (list str)) (objs (list str)) (extra (list str))) -> bool (!io !exec)
+  (step (cat "link " bin)
+        (append (list (Env-cc e) "-std=gnu11" "-O2" "-Wall" "-Wextra" "-Werror" "-include" (w e "prelude.h") (cat "-I" (Env-wd e))
+                      "-Itests/game/mock_jni" (cat "-I" (Env-root e) "/ext/game/native"))
+                (append (c-flags drv) (append extra (append files (append objs (list "-pthread" "-lm" "-o" (w e bin)))))))))
+
+;; Cut text to n bytes.
+(def- clip ((txt str) (n i64)) -> str (if (fx> (len txt) n) (sub txt 0 n) txt))
+
+;; Last line of a program's output. A failure puts its exit code in front and its errors behind; 124 is a hang.
+(def- run-last ((e Env) (bin str) (secs i64)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout secs (list (cons "ASAN_OPTIONS" "detect_leaks=0")) (append (Env-run e) (list (w e bin))) ""))
+         (ls (s/split-lines (s/trim (at r 1)))) (last (if (null ls) "" (at ls (fx- (len ls) 1)))))
+    (if (fx= (at r 0) 0) last (cat "exit " (str (at r 0)) ": " last " " (clip (at r 2) 1500)))))
+
+;; Link and run one unmodified driver against its pin.
+(def- check-one ((e Env) (drv str) (tag str) (extra (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let ((bin (cat drv "_" tag)))
+    (and (link e drv bin (under (Env-root e) (c-files drv)) (objects e drv "" "") extra)
+         (let ((got (run-last e bin 120)))
+           (if (or (equal (Env-dump e) "") (not (equal tag "plain"))) nil
+             (write-file (cat (Env-dump e) "/" drv ".txt") (at (sh/exec-timeout 120 nil (append (Env-run e) (list (w e bin) "--dump")) "") 1)))
+           (if (equal got (pin drv))
+             (progn (print (cat "[PASS] native_host_test " tag " " got)) t)
+             (progn (print (cat "[FAIL] native_host_test " tag "\n  want " (pin drv) "\n  got  " got)) nil))))))
+
+;; Check each driver in turn without stopping at the first failure.
+(def- check-all ((e Env) (drvs (list str)) (tag str) (extra (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null drvs) 0
+    (let ((bad (if (check-one e (car drvs) tag extra) 0 1))) (fx+ bad (check-all e (cdr drvs) tag extra)))))
+
+;; Replace one unique piece of text, or return nil when it is missing or repeated.
+(def- patch-once ((src str) (old str) (new str)) -> (? str)
+  (let* ((i (string-find src old 0)) (end (fx+ i (len old))))
+    (if (or (fx< i 0) (fx>= (string-find src old end) 0)) nil (cat (sub src 0 i) new (sub src end (len src))))))
+
+;; Build one mutant and run its driver. A mutant that does not build, or that reaches the pin, is a failure.
+(def- mutant-dies ((e Env) (m mu/Mutant) (changed str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((file (mu/Mutant-file m)) (drv (mu/Mutant-drv m)) (leaf (s/ends-with file ".aln"))
+         (stem (if leaf (sub (sh/basename file) 0 (fx- (len (sh/basename file)) 4)) ""))
+         (path (w e (cat "mutant" (if leaf ".aln" ".c")))))
+    (write-file path changed)
+    (and (if leaf (leaf-step e path (Env-bare e) "-O2" "mutant") t)
+         (link e drv "mutant_bin" (if leaf (under "." (c-files drv)) (swap (under "." (c-files drv)) (cat "./" file) path))
+               (objects e drv stem "mutant") nil)
+         (let ((got (run-last e "mutant_bin" 10)))
+           (if (equal got (pin drv)) (progn (print (cat "[FAIL] planted fault survived: " (mu/Mutant-name m))) nil)
+             (progn (print (cat "[KILLED] " (mu/Mutant-name m) ": " (clip got 90))) t))))))
+
+;; Run every planted fault. Returns the number that survived or could not be built.
+(def- mutants-alive ((e Env) (ms (list mu/Mutant)) (alive i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null ms) alive
+    (let* ((m (car ms)) (changed (patch-once (read-file (mu/Mutant-file m)) (mu/Mutant-old m) (mu/Mutant-new m))))
+      (mutants-alive e (cdr ms)
+        (if (if (null changed) (progn (print (cat "[FAIL] mutation site is missing or repeated: " (mu/Mutant-name m))) nil)
+              (mutant-dies e m changed))
+          alive (fx+ alive 1))))))
+
+;; Compile one leaf for a target and audit its symbols: nothing undefined, and exactly the named leaves, all hidden.
+(def- audit-one ((e Env) (name str) (names (pair str (list str))) (tgt str)) -> bool (!io !fs-ro !exec)
+  (let ((stem (cat "audit_" name "_" tgt)) (lf (vec (car names) (cdr names))))
+    (and (leaf-step e (leaf-src name) tgt "-O2" stem)
+         (let* ((bs (read-file (w e (cat stem ".o"))))
+                (ok (if (s/contains tgt "apple") (oa/audit-macho lf bs) (oa/audit-elf lf bs (if (s/starts-with tgt "x86") 62 183)))))
+           (or (fx= ok 0) (progn (print (cat "[FAIL] native_host_test symbols of " name " for " tgt)) nil))))))
+
+;; Audit one leaf on every target. Returns the failure count.
+(def- audit-leaf ((e Env) (name str) (names (pair str (list str))) (tgts (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null tgts) 0 (fx+ (if (audit-one e name names (car tgts)) 0 1) (audit-leaf e name names (cdr tgts)))))
+
+;; Strict checks of the new leaf files on every shipped target. The compiler has no x86-64 Mach-O target.
+(def- audits ((e Env)) -> i64 (!io !fs-ro !exec)
+  (let* ((tgts (list "x86-64-none" "aarch64-none" "x86-64-linux-android" "aarch64-linux-android" "aarch64-apple-none"
+                     "aarch64-apple-ios" "aarch64-apple-ios-sim" "aarch64-apple-darwin"))
+         (bad (fx+ (audit-leaf e "ag_gles3_draw_s" (cons "ag_gles3_" (list "ag_gles3_draw_plan")) tgts)
+                   (audit-leaf e "ag_bridge_s"
+                     (cons "ag_bridge_" (list "ag_bridge_buf_ok" "ag_bridge_pack_ovr" "ag_bridge_publish" "ag_bridge_take")) tgts))))
+    (if (fx= bad 0) (print "[PASS] native_host_test leaves verify on 8 targets, 0 undefined symbols, all exports hidden") nil)
+    bad))
+
+;; Build the CMake project with the recording GLES3 header, so its two leaf rules, the generated header and the
+;; version script are used for real. The linked library must not export an internal symbol.
+(def- check-cmake ((e Env)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cm (sh/which "cmake")) (re (sh/which "readelf")) (abi (if (equal (Env-bare e) "x86-64-none") "x86_64" "arm64-v8a"))
+        (cwd (or (sh/cwd) ".")))
+    (if (or (null cm) (null re)) (progn (print "[SKIP] native_host_test CMake build: cmake or readelf not found") 0)
+      (let ((stub (w e "empty.c")))
+        (write-file stub "extern int nh_empty;\n")
+        (if (and (step "stub GLESv3" (list (Env-cc e) "-shared" "-fPIC" stub "-o" (w e "libGLESv3.so")))
+                 (step "stub log" (list (Env-cc e) "-shared" "-fPIC" stub "-o" (w e "liblog.so")))
+                 (step "cmake configure"
+                       (list cm "-G" "Unix Makefiles" "-S" "ext/game/android" "-B" (w e "cm") (cat "-DANDROID_ABI=" abi)
+                             (cat "-DCMAKE_C_COMPILER=" (Env-cc e)) (cat "-DALIEN_COMPILER=" cwd "/build/alien")
+                             (cat "-DCMAKE_C_FLAGS=-D__ANDROID__ -Wall -Wextra -Werror -I" (Env-wd e) " -I" cwd "/tests/game/mock_jni")
+                             (cat "-DCMAKE_SHARED_LINKER_FLAGS=-L" (Env-wd e))))
+                 (step "cmake build" (list cm "--build" (w e "cm"))))
+          (let ((r (sh/exec-cmd (list re "--dyn-syms" "-W" (w e "cm/libalien_game_jni.so")) "")))
+            (if (and (fx= (at r 0) 0) (not (s/contains (at r 1) "ag_gles3_")) (not (s/contains (at r 1) "ag_jni_")))
+              (progn (print "[PASS] native_host_test CMake builds the JNI library with both leaves") 0)
+              (progn (print (cat "[FAIL] native_host_test CMake library symbols:\n" (at r 1) (at r 2))) 1)))
+          1)))))
+
+;; Repeat the wrapper runs with one sanitizer when a compiler has it.
+(def- check-san ((e Env) (kind sym) (tag str) (drvs (list str)) (flags (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((san (sp/probe-sanitizer-cc kind nil)))
+    (if (not (eq (car san) 'ok)) (progn (print (cat "[SKIP] native_host_test " tag ": " (cdr san))) 0)
+      (check-all (make-Env (Env-root e) (Env-dump e) (Env-wd e) (cdr san) (Env-host e) (Env-bare e) nil) drvs tag (cons "-g" flags)))))
+
+;; On an x86-64 host, repeat the leaf and Android runs as AArch64 programs under qemu.
+(def- check-a64 ((e Env)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((cc (or (sh/getenv "AARCH64_CC") (sh/which "aarch64-linux-gnu-gcc") "")) (qemu (or (sh/find-qemu-aarch64) "")) (wd (w e "a64"))
+         (a (make-Env (Env-root e) "" wd cc "aarch64-linux" "aarch64-none" (list qemu))) (probe (cat wd "/probe")))
+    (sh/mkdir-p wd)
+    (write-file (cat probe ".c") "#include <stdlib.h>\nint main(void) { return abs(0); }\n")
+    (cond
+      ((not (equal (Env-host e) "x86-64-linux")) 0)
+      ((or (equal cc "") (equal qemu "")
+           (not (fx= (at (sh/exec-cmd (list cc "-static" (cat probe ".c") "-o" probe) "") 0) 0)))
+       (progn (print "[SKIP] native_host_test AArch64 run: qemu-aarch64 or a static aarch64-linux-gnu-gcc link not available") 0))
+      ((not (build-parts a)) 1)
+      (t (check-all a (list "leaf" "android") "aarch64" (list "-static"))))))
+
+;; Run everything for one work directory. Returns the failure count.
+(def- run-all ((e Env)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (build-parts e)) 1
+    (let* ((own (equal (Env-root e) "."))
+           (_d (if (equal (Env-dump e) "") nil (sh/mkdir-p (Env-dump e))))
+           (plain (check-all e (list "leaf" "android" "bridge" "game") "plain" nil))
+           (san (fx+ (check-san e 'asan-ubsan "asan" (list "android" "bridge" "game")
+                                (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+                     (fx+ (check-san e 'tsan "tsan" (list "bridge" "game") (list "-fsanitize=thread")) (check-a64 e))))
+           (rest (if own (fx+ (audits e) (check-cmake e)) 0))
+           (alive (if (and own (fx= (fx+ plain rest) 0)) (mutants-alive e (mu/mutants) 0) 0)))
+      (if (and own (fx= alive 0) (fx= plain 0))
+        (print (cat "[PASS] native_host_test " (str (len (mu/mutants))) " planted faults killed")) nil)
+      (fx+ (fx+ plain san) (fx+ rest alive)))))
+
+;; Read the options into (root dump), or nil for a bad command line.
+(def- parse-opts ((args (list str)) (root str) (dump str)) -> (? (pair str str))
+  (cond ((null args) (cons root dump))
+        ((and (equal (car args) "--root") (pairp (cdr args))) (parse-opts (cddr args) (cadr args) dump))
+        ((and (equal (car args) "--dump") (pairp (cdr args))) (parse-opts (cddr args) root (cadr args)))
+        (t nil)))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((o (parse-opts (cdr (sys-argv)) "." "")) (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang") ""))
+         (u (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+         (host (cond ((equal u "Linux x86_64") "x86-64-linux") ((equal u "Linux aarch64") "aarch64-linux") (t "")))
+         (bare (if (equal host "x86-64-linux") "x86-64-none" "aarch64-none")))
+    (cond
+      ((null o) (progn (print-err "usage: native_host_test.aln [--root <checkout>] [--dump <dir>]") 2))
+      ((or (equal cc "") (equal host ""))
+       (progn (print "[SKIP] native_host_test: needs Linux on x86-64 or AArch64 and a C compiler") (print "NATIVE_HOST_TEST_OK") 0))
+      (t (if (fx= (sh/with-temp-dir "ag-native-host" (lambda ((wd str)) -> i64
+                    (run-all (make-Env (car o) (cdr o) wd cc host bare nil)))) 0)
+           (progn (print "NATIVE_HOST_TEST_OK") 0)
+           1)))))

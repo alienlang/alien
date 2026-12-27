@@ -5,7 +5,8 @@
 ;;; 3. Runs pure-Alien static/CLI/JNI/mobile-obj suite (test_games_web_static.aln),
 ;;;    AGMP auditor & 2000-case diff oracle (test_games_agmp_auditor.aln), and
 ;;;    headless Wasm32 E2E suite (test_games_wasm_e2e.aln) + SIMD decoder suite.
-;;; 4. Runs the benchmark suites (bench_g4_test.aln and test_games_bench_runner.aln), which end with live benchmarks.
+;;; 4. Runs the Android and iOS native host parity and mutation suite (native_host/native_host_test.aln).
+;;; 5. Runs the benchmark suites (bench_g4_test.aln and test_games_bench_runner.aln), which end with live benchmarks.
 
 (import sh :as sh)
 
@@ -91,9 +92,10 @@
         (progn (print (cat "[FAIL] " script ":\n" (at rr 1) (at rr 2))) (cons nil nil))))))
 
 ;; Run one executable pure-Alien test script via build/alien-run, propagating [SKIP] lines. The benchmark suites import
-;; modules of bench/games.
+;; modules of bench/games, and the native host suite imports its own folder and the shared leaf object audit.
 (def- run-aln-script ((alien-run str) (script str)) -> (pair bool bool) (!io !exec !try)
-  (let ((rr (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "bench/games" "--lib-dir" "tests/game" script) "")))
+  (let ((rr (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "bench/games" "--lib-dir" "tests/game"
+                                "--lib-dir" "tests/game/native_host" "--lib-dir" "tests/touch/leaf_s" script) "")))
     (if (fx= (at rr 0) 0)
       (let ((out (trim (at rr 1)))
             (err (trim (at rr 2))))
@@ -150,12 +152,13 @@
            (r17 (run-aln-script alien-run "tests/game/test_games_bench_runner.aln"))
            (r18 (run-aln-script alien-run "tests/game/bench_g4_test.aln"))
            (r19 (run-aln-script alien-run "tests/game/bench_w4_test.aln"))
+           (r20 (run-aln-script alien-run "tests/game/native_host/native_host_test.aln"))
            (ok-skip-chk (and (has-skip-marker? "" "[SKIP] stderr-only notice")
                              (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
                              (not (has-skip-marker? "[PASS] mentions [SKIP] inline" ""))))
-           (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r15) (cdr r16) (cdr r17) (cdr r18) (cdr r19))))
+           (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r15) (cdr r16) (cdr r17) (cdr r18) (cdr r19) (cdr r20))))
       (if (and hud ok1 ok-replay ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok3l ok3m ok4 ok-skip-chk
-               (car r5) (car r6) (car r7) (car r15) (car r16) (car r17) (car r18) (car r19))
+               (car r5) (car r6) (car r7) (car r15) (car r16) (car r17) (car r18) (car r19) (car r20))
         (progn (print (if any-skip "[PASS-WITH-SKIPS] test-game: AlienGames suites green (optional runtime skipped)"
                         "[PASS] test-game: all AlienGames suites green")) 0)
         1))))
