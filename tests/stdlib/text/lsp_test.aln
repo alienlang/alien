@@ -1334,7 +1334,7 @@
 ;; A data declaration generates a type predicate, a predicate per constructor and an accessor per constructor
 ;; field, and modules export those names. The indexer must know them, just as it knows the struct-derived names.
 (def- test-data-derived () -> bool
-  (let* ((m-src "(module m (export Option None Some option-p none-p some-p some-val)\n  ;; An option.\n  (data (Option a) (None) (Some (val a))))\n")
+  (let* ((m-src "(module m (export Option None Some option-p none-p some-p some-val)\n  ;; An option.\n  (data (Option a) (None) (Some (Val a)))\n  (struct Box (Val i64)))\n")
          (ix (lsp/index-source m-src))
          (u "file:///w/derived.aln")
          (s "(import m :as m)\n(def r ((o (m/Option i64))) -> i64 (if (m/some-p o) (m/some-val o) 0))\n")
@@ -1344,6 +1344,8 @@
     (and (check-eq "data derived type predicate" "data-pred" (lsp/def-kind (the-def ix "option-p")))
          (check-eq "data derived ctor predicate" "ctor-pred" (lsp/def-kind (the-def ix "none-p")))
          (check-eq "data derived accessor" "ctor-field" (lsp/def-kind (the-def ix "some-val")))
+         (check-eq "mixed-case struct field accessor" "struct-field" (lsp/def-kind (the-def ix "box-val")))
+         (check-eq "mixed-case struct field updater" "struct-update" (lsp/def-kind (the-def ix "box-with-val")))
          (check-eq "data doc carried" "An option." (lsp/def-doc (the-def ix "option-p")))
          (check-has "hover exported ctor predicate" (ask srv (req 2 "textDocument/hover" (tdp u 1 44))) "(some-p v) -> bool")
          (check-has "definition of exported accessor" (ask srv (req 3 "textDocument/definition" (tdp u 1 58))) "\"uri\":\"file:///lib/m.aln\"")
