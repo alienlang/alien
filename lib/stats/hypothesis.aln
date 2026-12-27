@@ -113,37 +113,48 @@
       (if (and (fx>= size 2) (fx= size (f64-vec-len ex))) (gof obs ex 0 size 0.0 0.0 0.0)
         (res/Err "chi-square gof: invalid sample lengths"))))
 
-  ;; Computes one row or column marginal and rejects negative and non-finite cells.
-  (def- marginal ((x f64-vec) (off i64) (stride i64) (k i64) (sum f64)) -> f64
+  ;; Computes one row marginal and rejects negative and non-finite cells.
+  (def- marginal ((x f64-vec) (off i64) (k i64) (sum f64)) -> f64
     (if (fx= k 0) sum
       (let ((v (f64-vec-ref x off)))
         (if (and (n/finite? v) (not (f64< v 0.0)))
-          (marginal x (fx+ off stride) stride (fx- k 1) (f64+ sum v)) (f64/ 0.0 0.0)))))
+          (marginal x (fx+ off 1) (fx- k 1) (f64+ sum v)) (f64/ 0.0 0.0)))))
 
-  ;; Fills either the contiguous-row or strided-column marginal vector.
-  (def- margins ((x f64-vec) (step i64) (stride i64) (k i64) (i i64) (size i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i size) out
-      (margins x step stride k (fx+ i 1) size (f64-vec-set out i (marginal x (fx* i step) stride k 0.0)))))
+  ;; Fills the row marginal vector.
+  (def- margins ((x f64-vec) (cols i64) (i i64) (rows i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i rows) out
+      (margins x cols (fx+ i 1) rows (f64-vec-set out i (marginal x (fx* i cols) cols 0.0)))))
 
-  ;; Sums Pearson's statistic against the independence model, rejecting zero marginals.
-  (def- chi-table ((x f64-vec) (r f64-vec) (c f64-vec) (rows i64) (cols i64)
-                   (total f64) (i i64) (j i64) (stat f64)) -> (res/Result Test str)
+  ;; Accumulates column marginals in one row-major scan. Each column still adds its rows in order,
+  ;; so the bits match the strided version, and the row scan has already rejected invalid cells.
+  (def- col-margins ((x f64-vec) (cols i64) (size i64) (idx i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= idx size) out
+      (col-margins x cols size (fx+ idx 1) (if (fx= (fx+ j 1) cols) 0 (fx+ j 1))
+        (f64-vec-set out j (f64+ (f64-vec-ref out j) (f64-vec-ref x idx))))))
+
+  ;; Sums Pearson's statistic with each row ratio computed once and the flat index carried along,
+  ;; rejecting zero marginals with the original message.
+  (def- chi-table ((x f64-vec) (r f64-vec) (c f64-vec) (rows i64) (cols i64) (total f64)
+                   (i i64) (j i64) (idx i64) (ratio f64) (stat f64)) -> (res/Result Test str)
     (cond
       ((fx= i rows) (let ((df (f64* (f64 (fx- rows 1)) (f64 (fx- cols 1))))) (outcome stat (d/chi2-tail stat df) df)))
-      ((fx= j cols) (chi-table x r c rows cols total (fx+ i 1) 0 stat))
-      (t (let* ((ex (f64* (f64/ (f64-vec-ref r i) total) (f64-vec-ref c j)))
-                (a (f64-vec-ref x (fx+ (fx* i cols) j))))
-           (if (f64> ex 0.0) (chi-table x r c rows cols total i (fx+ j 1) (f64+ stat (chi-term a ex)))
+      ((fx= j cols)
+       (chi-table x r c rows cols total (fx+ i 1) 0 idx
+         (if (fx< (fx+ i 1) rows) (f64/ (f64-vec-ref r (fx+ i 1)) total) 0.0) stat))
+      (t (let ((ex (f64* ratio (f64-vec-ref c j))))
+           (if (f64> ex 0.0)
+             (chi-table x r c rows cols total i (fx+ j 1) (fx+ idx 1) ratio
+               (f64+ stat (chi-term (f64-vec-ref x idx) ex)))
              (res/Err "chi-square independence: zero or invalid marginal"))))))
 
   ;; Tests independence in a row-major contingency table without Yates correction.
   (def chi-square-independence ((x f64-vec) (rows i64) (cols i64)) -> (res/Result Test str)
     (if (and (fx>= rows 2) (fx>= cols 2) (n/matrix-shape? x rows cols))
-      (let* (((r !f64-vec) (n/fresh-f64 rows)) ((c !f64-vec) (n/fresh-f64 cols))
-             (rt (margins x cols 1 cols 0 rows r)) (ct (margins x 1 cols rows 0 cols c))
-             (total (f64-vec-sum rt)))
-        (if (and (n/finite? total) (f64> total 0.0) (n/finite-vector? ct))
-          (chi-table x rt ct rows cols total 0 0 0.0)
+      (let* ((rt (margins x cols 0 rows (n/fresh-f64 rows))) (total (f64-vec-sum rt)))
+        (if (and (n/finite? total) (f64> total 0.0))
+          (let ((ct (col-margins x cols (f64-vec-len x) 0 0 (n/fresh-f64 cols))))
+            (if (n/finite-vector? ct) (chi-table x rt ct rows cols total 0 0 0 (f64/ (f64-vec-ref rt 0) total) 0.0)
+              (res/Err "chi-square independence: invalid counts")))
           (res/Err "chi-square independence: invalid counts")))
       (res/Err "chi-square independence: need a matrix with at least two rows and two columns")))
 
@@ -177,25 +188,22 @@
             (u-ranks-idx pool ord next tot a-size (fx+ prior-b b)
               (f64+ u extra) (f64+ ties (f64* v (f64- (n/square v) 1.0)))))))))
 
-  ;; Updates the exact U CDF from the previous A row and current B column, descending in u.
-  (def- u-cell ((v !f64-vec) (width i64) (a i64) (b i64) (u i64) (p f64)) -> !f64-vec
+  ;; Updates the exact U CDF from the previous A row and current B column, descending in u with the
+  ;; flat offset and the complement weight carried along instead of rebuilt for every cell.
+  (def- u-cell ((v !f64-vec) (width i64) (b i64) (u i64) (off i64) (p f64) (q f64)) -> !f64-vec
     (if (fx< u 0) v
-      (let* ((off (fx+ (fx* b width) u))
-             (x (if (fx< u b) 0.0 (f64-vec-ref v (fx- off b))))
-             (y (f64-vec-ref v (fx- off width)))
-             (next (f64+ (f64* p x) (f64* (f64- 1.0 p) y))))
-        (u-cell (f64-vec-set v off next) width a b (fx- u 1) p))))
+      (let* ((x (if (fx< u b) 0.0 (f64-vec-ref v (fx- off b))))
+             (y (f64-vec-ref v (fx- off width))))
+        (u-cell (f64-vec-set v off (f64+ (f64* p x) (f64* q y))) width b (fx- u 1) (fx- off 1) p q))))
 
   ;; Sweeps the bounded exact rank null using one row of the dynamic program.
   (def- u-dp ((v !f64-vec) (a i64) (b i64) (aa i64) (bb i64) (u i64)) -> f64
     (cond
       ((fx> a aa) (f64-vec-ref v (fx+ (fx* bb (fx+ u 1)) u)))
       ((fx> b bb) (u-dp v (fx+ a 1) 1 aa bb u))
-      (t (u-dp (u-cell v (fx+ u 1) a b u (f64/ (f64 a) (f64 (fx+ a b)))) a (fx+ b 1) aa bb u))))
-
-  ;; Starts the exact DP with CDF=1 along A=0 and B=0 for all nonnegative u.
-  (def- ones ((v !f64-vec) (i i64)) -> !f64-vec
-    (if (fx< i 0) v (ones (f64-vec-set v i 1.0) (fx- i 1))))
+      (t (let ((p (f64/ (f64 a) (f64 (fx+ a b)))))
+           (u-dp (u-cell v (fx+ u 1) b u (fx+ (fx* b (fx+ u 1)) u) p (f64- 1.0 p))
+             a (fx+ b 1) aa bb u)))))
 
   ;; Tests equality of the two distributions. Uses an exact null for small untied samples,
   ;; otherwise a continuity-corrected normal approximation with midrank tie correction.
@@ -211,8 +219,8 @@
             ((and (f64= tie 0.0) (or (fx<= i 8) (fx<= j 8))
                   (not (f64> (f64* prod (f64+ tail 1.0)) 1000000.0)))
              (let* ((k (f64->int tail)) (size (fx* (fx+ j 1) (fx+ k 1)))
-                    ((v !f64-vec) (n/fresh-f64 size)))
-               (outcome u (f64* 2.0 (u-dp (ones v (fx- size 1)) 1 1 i j k)) 0.0)))
+                    ((v !f64-vec) (f64-vec-make size 1.0)))
+               (outcome u (f64* 2.0 (u-dp v 1 1 i j k)) 0.0)))
             (t (let ((var (f64* (f64/ prod 12.0)
                             (f64- (f64+ tot 1.0) (f64/ tie (f64* tot (f64- tot 1.0)))))))
                  (if (not (f64> var 0.0)) (outcome u 1.0 0.0)
@@ -311,8 +319,8 @@
             ((and (f64= tie 0.0) (or (fx<= i 8) (fx<= j 8))
                   (not (f64> (f64* prod (f64+ tail 1.0)) 1000000.0)))
              (let* ((k (f64->int tail)) (size (fx* (fx+ j 1) (fx+ k 1)))
-                    ((v !f64-vec) (n/fresh-f64 size)))
-               (outcome u (f64* 2.0 (u-dp (ones v (fx- size 1)) 1 1 i j k)) 0.0)))
+                    ((v !f64-vec) (f64-vec-make size 1.0)))
+               (outcome u (f64* 2.0 (u-dp v 1 1 i j k)) 0.0)))
             (t (let ((var (f64* (f64/ prod 12.0)
                             (f64- (f64+ tot 1.0) (f64/ tie (f64* tot (f64- tot 1.0)))))))
                  (if (not (f64> var 0.0)) (outcome u 1.0 0.0)
