@@ -201,9 +201,7 @@
   (def os-net-ws-encode-envelope ((kind i64) (fin bool) (payload str)) -> (res/Result str str)
     (let ((plen (len payload)))
       (cond
-        ((not (or (fx= kind (WS-ENV-KIND-TEXT))
-                  (fx= kind (WS-ENV-KIND-BIN))
-                  (fx= kind (WS-ENV-KIND-CLOSE))))
+        ((not (or (fx= kind (WS-ENV-KIND-TEXT)) (fx= kind (WS-ENV-KIND-BIN)) (fx= kind (WS-ENV-KIND-CLOSE))))
          (res/Err "ERR_ARG"))
         ((fx> plen (WS-MAX-CHUNK-PAYLOAD)) (res/Err "ERR_SIZE"))
         (t
@@ -223,9 +221,7 @@
                (flags (byte raw 1))
                (plen (u32-le raw 2)))
           (cond
-            ((not (or (fx= kind (WS-ENV-KIND-TEXT))
-                      (fx= kind (WS-ENV-KIND-BIN))
-                      (fx= kind (WS-ENV-KIND-CLOSE))))
+            ((not (or (fx= kind (WS-ENV-KIND-TEXT)) (fx= kind (WS-ENV-KIND-BIN)) (fx= kind (WS-ENV-KIND-CLOSE))))
              (res/Err "ERR_ARG"))
             ((not (fx= (fxand flags 254) 0)) (res/Err "ERR_ARG"))
             ((or (fx< plen 0) (fx> plen (WS-MAX-CHUNK-PAYLOAD))) (res/Err "ERR_ARG"))
@@ -429,17 +425,10 @@
 
   ;; Decode 64-bit big-endian length in buf[off+2..off+10), rejecting high bit set or non-minimal (< 65536).
   (def- parse-len64 ((buf str) (off i64)) -> (res/Result i64 str)
-    (let ((b0 (byte buf (fx+ off 2))) (b1 (byte buf (fx+ off 3)))
-          (b2 (byte buf (fx+ off 4))) (b3 (byte buf (fx+ off 5)))
-          (b4 (byte buf (fx+ off 6))) (b5 (byte buf (fx+ off 7)))
-          (b6 (byte buf (fx+ off 8))) (b7 (byte buf (fx+ off 9))))
-      (if (or (not (fx= (fxand b0 128) 0))
-              (not (fx= b0 0)) (not (fx= b1 0)) (not (fx= b2 0)) (not (fx= b3 0)))
-        (res/Err (abi/net-err-proto))
-        (let ((v (fxor (fxor (fxshl b4 24) (fxshl b5 16)) (fxor (fxshl b6 8) b7))))
-          (if (or (fx< v 65536) (fx> v (WS-MAX-MSG-BYTES)))
-            (res/Err (abi/net-err-proto))
-            (res/Ok v))))))
+    (if (not (fx= (bytes-u32-at buf (fx+ off 2)) 0))
+      (res/Err (abi/net-err-proto))
+      (let ((v (bytes-u32be-at buf (fx+ off 6))))
+        (if (or (fx< v 65536) (fx> v (WS-MAX-MSG-BYTES))) (res/Err (abi/net-err-proto)) (res/Ok v)))))
 
   ;; Validate data-frame cumulative bounds and quota at header-parse time before buffering payload.
   (def- precheck-data-hdr ((dec WsDecoder) (op i64) (plen i64)) -> (res/Result bool str)
@@ -586,10 +575,8 @@
                 (len7 (fxand b1 127))
                 (hdr-len (cond ((fx< len7 126) 2) ((fx= len7 126) 4) (t 10))))
            (cond
-             ((not (fx= rsv 0)) (res/Err (abi/net-err-proto)))
-             (masked (res/Err (abi/net-err-proto)))
-             ((not (valid-opcode-p op)) (res/Err (abi/net-err-proto)))
-             ((and (fx>= op 8) (or (not fin) (fx> len7 (WS-MAX-CTRL-BYTES))))
+             ((or (not (fx= rsv 0)) masked (not (valid-opcode-p op))
+                  (and (fx>= op 8) (or (not fin) (fx> len7 (WS-MAX-CTRL-BYTES)))))
               (res/Err (abi/net-err-proto)))
              ((fx< avail hdr-len) (finish-decode-buf dec buf off blen hdr-len evs-rev))
              (t
