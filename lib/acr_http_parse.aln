@@ -168,11 +168,11 @@
 
   ;; Converts an ASCII hex digit byte to 0..15, or returns -1 if not a hex digit.
   (def- hex-digit-val ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      (t -1)))
+    (let ((f (fxor b 32)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= f 97) (fx<= f 102)) (fx- f 87))
+        (t -1))))
 
   ;; Returns t if byte b is a control byte other than HTAB (never valid in field values or chunk extensions).
   (def- ctl-byte-p ((b i64)) -> bool
@@ -371,17 +371,16 @@
            (or (string-eq-at raw lo target) (eq-ci-slice-loop raw lo target 0 n)))))
 
   ;; Case-insensitive match of field-name bytes raw[lo..lo+n) against target, a lowercase name of letters and '-' of
-  ;; length n. OR-ing 0x20 folds an ASCII letter onto its lowercase form and keeps '-'; the only other byte that
-  ;; folds onto either is CR (onto '-'), and a field name never holds one, so folded 4-byte words compare exactly.
+  ;; length n (at least four, as every common name is). OR-ing 0x20 folds an ASCII letter onto its lowercase
+  ;; form and keeps '-'; the only other byte that folds onto either is CR (onto '-'), and a field name never
+  ;; holds one, so folded 4-byte words compare exactly. The last eight bytes take two overlapping words.
   (def- ci-name-eq-loop ((raw str) (lo i64) (target str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (and (fx= (fxor (bytes-u32-at raw (fx+ lo i)) 538976288) (bytes-u32-at target i))
-            (ci-name-eq-loop raw lo target (fx+ i 4) n)))
-      ((fx< i n)
-       (and (fx= (fxor (byte raw (fx+ lo i)) 32) (byte target i))
-            (ci-name-eq-loop raw lo target (fx+ i 1) n)))
-      (t t)))
+    (if (fx> (fx- n i) 8)
+      (and (fx= (fxor (bytes-u32-at raw (fx+ lo i)) 538976288) (bytes-u32-at target i))
+           (ci-name-eq-loop raw lo target (fx+ i 4) n))
+      (let ((j (fx- n 4)))
+        (and (fx= (fxor (bytes-u32-at raw (fx+ lo i)) 538976288) (bytes-u32-at target i))
+             (fx= (fxor (bytes-u32-at raw (fx+ lo j)) 538976288) (bytes-u32-at target j))))))
 
   ;; Returns target when field name raw[lo..lo+len(target)) equals it case-insensitively (see ci-name-eq-loop).
   (def- ci-name-match ((raw str) (lo i64) (target str)) -> (? str)
@@ -390,56 +389,56 @@
   ;; Recognizes common field-name tokens in place, avoiding a token scan or a lowercase copy. The caller passes a
   ;; name range with no CR, as ci-name-eq-loop requires; a matched name proves token syntax.
   (def- common-header-name ((raw str) (lo i64) (hi i64)) -> (? str)
-    (case (fx- hi lo)
-      (4 (ci-name-match raw lo "host"))
-      (6 (let ((b (fxor (byte raw lo) 32)))
-           (cond
+    (let ((b (fxor (byte raw lo) 32)))
+      (case (fx- hi lo)
+      (4 (cond
+             ((fx= b 104) (ci-name-match raw lo "host"))
+             ((fx= b 100) (ci-name-match raw lo "date"))
+             ((fx= b 118) (ci-name-match raw lo "vary"))
+             ((fx= b 101) (ci-name-match raw lo "etag"))
+             (t nil)))
+      (6 (cond
              ((fx= b 97) (ci-name-match raw lo "accept"))
              ((fx= b 99) (ci-name-match raw lo "cookie"))
              ((fx= b 111) (ci-name-match raw lo "origin"))
-             (t nil))))
-      (7 (let ((b (fxor (byte raw lo) 32)))
-           (cond
+             ((fx= b 115) (ci-name-match raw lo "server"))
+             ((fx= b 101) (ci-name-match raw lo "expect"))
+             (t nil)))
+      (7 (cond
              ((fx= b 114) (ci-name-match raw lo "referer"))
              ((fx= b 117) (ci-name-match raw lo "upgrade"))
-             (t nil))))
-      (10 (let ((b (fxor (byte raw lo) 32)))
-            (cond
+             (t nil)))
+      (10 (cond
               ((fx= b 99) (ci-name-match raw lo "connection"))
               ((fx= b 117) (ci-name-match raw lo "user-agent"))
               ((fx= b 115) (ci-name-match raw lo "set-cookie"))
-              (t nil))))
-      (12 (let ((b (fxor (byte raw lo) 32)))
-            (cond
+              (t nil)))
+      (12 (cond
               ((fx= b 99) (ci-name-match raw lo "content-type"))
               ((fx= b 120) (ci-name-match raw lo "x-request-id"))
-              (t nil))))
-      (13 (let ((b (fxor (byte raw lo) 32)))
-            (cond
+              (t nil)))
+      (13 (cond
               ((fx= b 97) (ci-name-match raw lo "authorization"))
               ((fx= b 99) (ci-name-match raw lo "cache-control"))
-              (t nil))))
+              (t nil)))
       (14 (ci-name-match raw lo "content-length"))
-      (15 (let ((b (fxor (byte raw lo) 32)))
-            (cond
-              ((fx= b 97) (ci-name-match raw lo "accept-encoding"))
+      (15 (cond
+              ((fx= b 97) (if (fx= (fxor (byte raw (fx+ lo 7)) 32) 108)
+                            (ci-name-match raw lo "accept-language")
+                            (ci-name-match raw lo "accept-encoding")))
               ((fx= b 120) (ci-name-match raw lo "x-forwarded-for"))
-              (t nil))))
+              (t nil)))
       (17 (ci-name-match raw lo "transfer-encoding"))
-      (else nil)))
+      (else nil))))
 
-  ;; Returns t if byte b is an RFC 9110 tchar (field-name and method token constituent): ALPHA, DIGIT and
-  ;; !#$%&'*+-.^_`|~, tested by byte range so a letter costs two or three compares.
+  ;; Returns t if byte b is an RFC 9110 tchar other than the letters and '-' token-loop tests
+  ;; inline: DIGIT, or one of the punctuation bytes that hardly ever occur in a field name.
   (def- tchar-p ((b i64)) -> bool
-    (cond
-      ((fx>= b 97) (or (fx<= b 122) (fx= b 124) (fx= b 126)))
-      ((fx>= b 65) (or (fx<= b 90) (fx= b 94) (fx= b 95) (fx= b 96)))
-      ((fx>= b 48) (fx<= b 57))
-      (t (or (fx= b 45) (fx= b 46) (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
-             (fx= b 42) (fx= b 43)))))
+    (or (and (fx>= b 48) (fx<= b 57))
+        (fx>= (bytes-find-byte "!#$%&'*+.^_`|~" 0 b) 0)))
 
   ;; Returns t if every byte of s[i..n) is a tchar. Letters (OR-ing 0x20 folds exactly A-Z onto a-z) and '-',
-  ;; nearly every field-name byte, are tested inline before the full tchar-p class test.
+  ;; nearly every field-name byte, are tested inline before the remaining tchar-p class test.
   (def- token-loop ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
@@ -506,13 +505,15 @@
       (let* ((k (car keys))
              (cur (get acc k))
              (first (if (stringp cur) cur ""))
+             (extras (get dups k))
              (nv (if (equal k "set-cookie")
-                   (cons first (reverse (get dups k)))
-                   (bytes-concat (cons first (dup-chunks-loop (get dups k) nil))))))
+                   (cons first (reverse extras))
+                   (bytes-concat (cons first (dup-chunks-loop extras nil))))))
         (merge-dups-loop (put acc k nv) dups (cdr keys)))))
 
   ;; Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
-  ;; fields as merge-dups-loop does. Allocate the duplicate buffer only when a field repeats.
+  ;; fields as merge-dups-loop does. A put that does not grow the map is a repeat, so no field is
+  ;; looked up before it is stored, and the duplicate buffer is allocated only when one repeats.
   ;; The first CR must be followed by LF within the range; token and value checks reject bare LF and
   ;; obs-fold. The final field line ends at n because the caller has already found the head delimiter.
   (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc HttpHeaders)
@@ -528,32 +529,23 @@
           (t
            (let* ((colon (bytes-find-byte raw pos 58))
                   (k (if (and (fx> colon pos) (fx< colon eol)) (parse-header-name raw pos colon) nil)))
-             (if (or (null k) (not (fast-no-ctl-p raw (fx+ colon 1) eol))) nil
+             (if (or (null k) (not (fast-no-ctl-p raw (fx+ colon 1) eol)))
+               nil
                (let* ((vlo (fast-trim-left raw (fx+ colon 1) eol))
                       (vhi (fast-trim-right raw vlo eol))
                       (v (cond
                            ((fx>= vlo vhi) "")
-                           ((and (equal k "connection") (fx= (fx- vhi vlo) 10) (string-eq-at raw vlo "keep-alive"))
+                           ((and (fx= (fx- vhi vlo) 10) (equal k "connection") (string-eq-at raw vlo "keep-alive"))
                             "keep-alive")
-                           ((and (equal k "connection") (fx= (fx- vhi vlo) 5) (string-eq-at raw vlo "close")) "close")
-                           (t (sub raw vlo vhi)))))
+                           ((and (fx= (fx- vhi vlo) 5) (equal k "connection") (string-eq-at raw vlo "close")) "close")
+                           (t (sub raw vlo vhi))))
+                      (acc1 (map-put acc k v)))
                  (cond
-                   ((null (get acc k)) (parse-headers-loop raw next-pos n (map-put acc k v) dups reject-dup-host))
+                   ((fx> (len acc1) (len acc)) (parse-headers-loop raw next-pos n acc1 dups reject-dup-host))
                    ((and reject-dup-host (equal k "host")) nil)
                    (t
                     (let ((extras (if (null dups) (map) dups)))
                       (parse-headers-loop raw next-pos n acc (map-put extras k (cons v (get extras k))) reject-dup-host))))))))))))
-
-  ;; Returns a canonical static method string when raw[lo..hi) matches a common HTTP method.
-  (def- intern-method ((raw str) (lo i64) (hi i64)) -> str
-    (let ((n (fx- hi lo)))
-      (cond
-        ((and (fx= n 3) (string-eq-at raw lo "GET")) "GET")
-        ((and (fx= n 4) (string-eq-at raw lo "POST")) "POST")
-        ((and (fx= n 4) (string-eq-at raw lo "HEAD")) "HEAD")
-        ((and (fx= n 3) (string-eq-at raw lo "PUT")) "PUT")
-        ((and (fx= n 6) (string-eq-at raw lo "DELETE")) "DELETE")
-        (t (sub raw lo hi)))))
 
   ;; Returns the canonical static string for common HTTP methods so router dispatch matches by pointer identity.
   (def http-intern-method ((m str)) -> str
@@ -581,13 +573,13 @@
   (def http-common-prefix-len ((a str) (b str) (i i64) (n i64)) -> i64
     (common-prefix-len a b i n))
 
-  ;; Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
+  ;; Returns a canonical static string for a version http1-version-range-p already accepted,
+  ;; where only the minor digit can still vary.
   (def- intern-version ((raw str) (lo i64) (hi i64)) -> str
-    (let ((n (fx- hi lo)))
-      (cond
-        ((and (fx= n 8) (string-eq-at raw lo "HTTP/1.1")) "HTTP/1.1")
-        ((and (fx= n 8) (string-eq-at raw lo "HTTP/1.0")) "HTTP/1.0")
-        (t (sub raw lo hi)))))
+    (case (byte raw (fx+ lo 7))
+      (49 "HTTP/1.1")
+      (48 "HTTP/1.0")
+      (else (sub raw lo hi))))
 
   ;; Returns t if raw[lo..hi) is "HTTP/1." followed by a single minor-version digit.
   (def- http1-version-range-p ((raw str) (lo i64) (hi i64)) -> bool
@@ -618,6 +610,7 @@
                         ((string-eq-at raw start "POST ") "POST")
                         ((string-eq-at raw start "HEAD ") "HEAD")
                         ((string-eq-at raw start "PUT ") "PUT")
+                        ((string-eq-at raw start "DELETE ") "DELETE")
                         (t nil)))
            (sp1 (if (null known) (bytes-find-byte raw start 32) (fx+ start (string-length known))))
            (tlo (fx+ sp1 1))
@@ -628,7 +621,7 @@
         (vec 'err "bad request line" "" "" "")
         (let ((qidx (request-query-offset raw tlo sp2)))
           (if (fx< qidx 0) (vec 'err "bad request line" "" "" "")
-            (vec 'ok (if (null known) (intern-method raw start sp1) known)
+            (vec 'ok (if (null known) (sub raw start sp1) known)
                  (reuse-range raw tlo qidx old-path)
                  (if (fx= qidx sp2) "" (reuse-range raw (fx+ qidx 1) sp2 old-query))
                  (case (byte raw (fx- n 1))
@@ -636,33 +629,27 @@
                    (48 "HTTP/1.0")
                    (else (sub raw (fx+ sp2 1) n)))))))))
 
-  ;; Returns t if s[lo..hi) is an exact 3-digit HTTP status code in 100..999.
-  (def- status-code-digits-p ((s str) (lo i64) (hi i64)) -> bool
-    (and (fx= (fx- hi lo) 3)
-         (let ((d0 (char-code-at s lo))
-               (d1 (char-code-at s (fx+ lo 1)))
-               (d2 (char-code-at s (fx+ lo 2))))
-           (and (fx>= d0 49) (fx<= d0 57)
-                (fx>= d1 48) (fx<= d1 57)
-                (fx>= d2 48) (fx<= d2 57)))))
+  ;; The exact 3-digit HTTP status code in 100..999 at s[lo..hi), or -1 when the range is not one.
+  (def- status-code ((s str) (lo i64) (hi i64)) -> i64
+    (if (not (fx= (fx- hi lo) 3))
+      -1
+      (let ((d0 (fx- (byte s lo) 48)) (d1 (fx- (byte s (fx+ lo 1)) 48)) (d2 (fx- (byte s (fx+ lo 2)) 48)))
+        (if (and (fx>= d0 1) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9))
+          (fx+ (fx* d0 100) (fx+ (fx* d1 10) d2))
+          -1))))
 
   ;; Parses an HTTP/1.x status line strictly into #('ok version status reason) or #('err detail 0 "").
+  ;; An accepted version is exactly eight bytes, so the first space and the code sit at fixed offsets.
   (def parse-status-line ((line str)) -> StatusLine
-    (let* ((n (len line))
-           (sp1 (bytes-find-byte line 0 32)))
-      (if (or (fx<= sp1 0) (not (http1-version-range-p line 0 sp1)))
+    (let ((n (len line)))
+      (if (not (and (fx> n 8) (fx= (byte line 8) 32) (http1-version-range-p line 0 8)))
         (vec 'err "bad status line" 0 "")
-        (let* ((sp2 (bytes-find-byte line (fx+ sp1 1) 32))
-               (code-lo (fx+ sp1 1))
-               (code-hi (if (fx>= sp2 0) sp2 n))
+        (let* ((sp2 (bytes-find-byte line 9 32))
+               (code (status-code line 9 (if (fx>= sp2 0) sp2 n)))
                (rlo (if (fx>= sp2 0) (fx+ sp2 1) n)))
-          (if (or (not (status-code-digits-p line code-lo code-hi))
-                  (not (no-ctl-loop line rlo n)))
+          (if (or (fx< code 0) (not (no-ctl-loop line rlo n)))
             (vec 'err "invalid status code" 0 "")
-            (let ((code (fx+ (fx* (fx- (char-code-at line code-lo) 48) 100)
-                             (fx+ (fx* (fx- (char-code-at line (fx+ code-lo 1)) 48) 10)
-                                  (fx- (char-code-at line (fx+ code-lo 2)) 48)))))
-              (vec 'ok (intern-version line 0 sp1) code (if (fx< rlo n) (sub line rlo n) ""))))))))
+            (vec 'ok (intern-version line 0 8) code (if (fx< rlo n) (sub line rlo n) "")))))))
 
   ;; Scans comma-separated HTTP header tokens in val[pos..n) for an exact case-insensitive match to target-lower.
   (def- header-has-token-ci-loop ((val str) (pos i64) (n i64) (target-lower str)) -> bool
@@ -763,7 +750,8 @@
   ;; Detects an explicit target authority, for which an empty Host field is not valid.
   (def- target-authority-p ((method str) (path str)) -> bool
     (or (equal method "CONNECT")
-        (and (not (starts-with-p path "/"))
+        (and (fx> (len path) 0)
+             (not (fx= (byte path 0) 47))
              (let* ((colon (bytes-find-byte path 0 58)) (first (fx+ colon 3)))
                (and (fx> colon 0) (string-eq-at path colon "://") (fx< first (len path))
                     (not (fx= (byte path first) 47)))))))
@@ -799,30 +787,44 @@
   ;; Buffered TCP Framing Readers (!io)
   ;; ---------------------------------------------------------------------------
 
-  ;; Gather loop for read-header-range: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n\r\n".
+  ;; Gather loop shared by the plain-socket head and line readers: accumulates chunks in O(N) and
+  ;; probes only (tail + chunk) for delim, never reading past max-bytes plus the delimiter itself.
+  ;; Returns #(tag joined idx total), where tag is 'ok, 'too-large, 'timeout or 'eof and total is
+  ;; the bytes held when the read ended, so each reader keeps its own error tags and messages.
+  (def- gather-delim ((fd i64) (parts (list str)) (total i64) (tail str) (delim str) (max-bytes i64)
+                      (timeout-ms i64) (want-cap i64)) -> (tuple sym str i64 i64) !io
+    (let ((cap (fx+ max-bytes (len delim))))
+      (if (fx>= total cap)
+        (vec 'too-large "" 0 total)
+        (let* ((rem (fx- cap total))
+               (chunk (net/acr-tcp-read-opt fd (if (fx< rem want-cap) rem want-cap) timeout-ms)))
+          (cond
+            ((null chunk) (vec 'timeout "" 0 total))
+            ((fx= (len chunk) 0) (vec 'eof "" 0 total))
+            (t
+             (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk)))
+                    (k (string-find probe delim 0))
+                    (next-parts (cons chunk parts))
+                    (next-total (fx+ total (len chunk))))
+               (if (fx>= k 0)
+                 (let ((idx (fx+ (fx- total (len tail)) k)))
+                   (if (fx> idx max-bytes)
+                     (vec 'too-large "" 0 next-total)
+                     (vec 'ok (dl-join next-parts) idx next-total)))
+                 (gather-delim fd next-parts next-total (tls-tail probe (fx- (len delim) 1))
+                   delim max-bytes timeout-ms want-cap)))))))))
+
+  ;; The head reader's view of gather-delim, with the tags its callers have always seen.
   (def- read-header-range-gather ((fd i64) (parts (list str)) (pending i64) (tail str) (max-bytes i64)
                                   (timeout-ms i64)) -> (tuple sym str i64 i64) !io
-    (if (fx>= pending (fx+ max-bytes 4))
-      (vec 'too-large "header too large" 0 0)
-      (let* ((rem (fx- (fx+ max-bytes 4) pending))
-             (want (if (fx< rem 4096) rem 4096))
-             (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
-        (cond
-          ((null chunk) (vec 'timeout "header read timeout" 0 0))
-          ((fx= (len chunk) 0)
-           (if (fx= pending 0) (vec 'eof "clean eof" 0 0)
-             (vec 'eof-partial "unexpected eof in headers" 0 0)))
-          (t
-           (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk)))
-                  (k (string-find probe "\r\n\r\n" 0))
-                  (next-parts (cons chunk parts))
-                  (next-pending (fx+ pending (len chunk))))
-             (if (fx>= k 0)
-               (let ((idx (fx+ (fx- pending (len tail)) k)))
-                 (if (fx> idx max-bytes)
-                   (vec 'too-large "header too large" 0 0)
-                   (vec 'ok (dl-join next-parts) idx 0)))
-               (read-header-range-gather fd next-parts next-pending (tls-tail probe 3) max-bytes timeout-ms))))))))
+    (let ((g (gather-delim fd parts pending tail "\r\n\r\n" max-bytes timeout-ms 4096)))
+      (cond
+        ((eq (at g 0) 'ok) (vec 'ok (at g 1) (at g 2) 0))
+        ((eq (at g 0) 'timeout) (vec 'timeout "header read timeout" 0 0))
+        ((eq (at g 0) 'eof)
+         (if (fx= (at g 3) 0) (vec 'eof "clean eof" 0 0)
+           (vec 'eof-partial "unexpected eof in headers" 0 0)))
+        (t (vec 'too-large "header too large" 0 0)))))
 
   ;; Finds the delimiter from a pipeline cursor without copying the head. Multi-chunk reads accumulate
   ;; linearly via chunk lists and join once when "\r\n\r\n" arrives.
@@ -836,13 +838,9 @@
          (if (fx> (fx- idx start) max-bytes)
            (vec 'too-large "header too large" 0 0)
            (vec 'ok buf idx start)))
-        ((fx>= pending (fx+ max-bytes 4))
-         (vec 'too-large "header too large" 0 0))
-        ((fx= pending 0)
-         (read-header-range-gather fd nil 0 "" max-bytes timeout-ms))
         (t
          (let ((head (if (fx= start 0) buf (sub buf start blen))))
-           (read-header-range-gather fd (list head) pending (tls-tail head 3) max-bytes timeout-ms))))))
+           (read-header-range-gather fd (if (fx= pending 0) nil (list head)) pending (tls-tail head 3) max-bytes timeout-ms))))))
 
   ;; Extracts the body or pipeline bytes after the delimiter, sharing the empty string when possible.
   (def- after-header ((buf str) (idx i64)) -> str
@@ -859,7 +857,7 @@
   ;; Reads remaining bytes into reversed chunk list until exactly want bytes are collected.
   (def- read-exact-loop ((fd i64) (want i64) (got i64) (timeout-ms i64) (chunks (list str))) -> RdRes !io
     (if (fx>= got want)
-      (vec 'ok (bytes-concat (reverse chunks)) "")
+      (vec 'ok (dl-join chunks) "")
       (let* ((rem (fx- want got))
              (ask (if (fx< rem 16384) rem 16384))
              (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
@@ -874,32 +872,19 @@
         ((fx<= want 0) (vec 'ok "" buf))
         ((fx>= blen want)
          (vec 'ok (sub buf 0 want) (sub buf want blen)))
-        ((fx= blen 0)
-         (read-exact-loop fd want 0 timeout-ms nil))
         (t
-         (read-exact-loop fd want blen timeout-ms (list buf))))))
+         (read-exact-loop fd want blen timeout-ms (if (fx= blen 0) nil (list buf)))))))
 
-  ;; Gather loop for read-line-crlf: accumulates chunks in O(N) and probes only (tail + chunk) for "\r\n".
+  ;; The line reader's view of gather-delim: a timeout and an EOF are the same error here.
   (def- read-line-crlf-gather ((fd i64) (parts (list str)) (total i64) (tail str) (max-line i64)
                                (timeout-ms i64)) -> RdRes !io
-    (if (fx>= total (fx+ max-line 2))
-      (vec 'err "line too long" "")
-      (let* ((rem (fx- (fx+ max-line 2) total))
-             (want (if (fx< rem 1024) rem 1024))
-             (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
-        (if (or (null chunk) (fx= (len chunk) 0))
-          (vec 'err "unexpected eof or timeout reading line" "")
-          (let* ((probe (if (fx= (len tail) 0) chunk (cat tail chunk)))
-                 (k (string-find probe "\r\n" 0))
-                 (next-parts (cons chunk parts))
-                 (next-total (fx+ total (len chunk))))
-            (if (fx>= k 0)
-              (let ((idx (fx+ (fx- total (len tail)) k)))
-                (if (fx> idx max-line)
-                  (vec 'err "line too long" "")
-                  (let ((joined (dl-join next-parts)))
-                    (vec 'ok (sub joined 0 idx) (sub joined (fx+ idx 2) (len joined))))))
-              (read-line-crlf-gather fd next-parts next-total (tls-tail probe 1) max-line timeout-ms)))))))
+    (let ((g (gather-delim fd parts total tail "\r\n" max-line timeout-ms 1024)))
+      (cond
+        ((eq (at g 0) 'ok)
+         (let ((joined (at g 1)) (idx (at g 2)))
+           (vec 'ok (sub joined 0 idx) (sub joined (fx+ idx 2) (len joined)))))
+        ((eq (at g 0) 'too-large) (vec 'err "line too long" ""))
+        (t (vec 'err "unexpected eof or timeout reading line" "")))))
 
   ;; Reads bytes until "\r\n" (bounded by max-line), returning #('ok line rest-buf) or #('err detail "").
   (def- read-line-crlf ((fd i64) (buf str) (max-line i64) (timeout-ms i64) (scan-from i64)) -> RdRes !io
@@ -909,10 +894,7 @@
           (vec 'err "line too long" "")
           (vec 'ok (sub buf 0 idx) (sub buf (fx+ idx 2) (len buf))))
         (let ((blen (len buf)))
-          (cond
-            ((fx>= blen (fx+ max-line 2)) (vec 'err "line too long" ""))
-            ((fx= blen 0) (read-line-crlf-gather fd nil 0 "" max-line timeout-ms))
-            (t (read-line-crlf-gather fd (list buf) blen (tls-tail buf 1) max-line timeout-ms)))))))
+          (read-line-crlf-gather fd (if (fx= blen 0) nil (list buf)) blen (tls-tail buf 1) max-line timeout-ms)))))
 
   ;; Validates one non-empty chunked trailer line (RFC 9112 7.1.2): token name before ':',
   ;; no CTL bytes in value, and no forbidden framing/routing fields (Content-Length, Transfer-Encoding, Host).
@@ -922,9 +904,11 @@
       (and (fx> colon 0)
            (token-range-p line 0 colon)
            (no-ctl-loop line (fx+ colon 1) n)
-           (not (eq-ci-slice-p line 0 colon "content-length"))
-           (not (eq-ci-slice-p line 0 colon "transfer-encoding"))
-           (not (eq-ci-slice-p line 0 colon "host")))))
+           (not (case colon
+                  (14 (eq-ci-slice-p line 0 colon "content-length"))
+                  (17 (eq-ci-slice-p line 0 colon "transfer-encoding"))
+                  (4 (eq-ci-slice-p line 0 colon "host"))
+                  (else nil))))))
 
   ;; Consumes trailing chunked headers until an empty CRLF line, returning #('ok "" rest-buf) or #('err detail "").
   ;; Rejects non-header, obs-fold, CTL-bearing, or forbidden framing trailer lines.
@@ -970,7 +954,7 @@
                 (let ((tr (consume-trailers fd (if (fx= pos1 blen) "" (sub buf pos1 blen)) timeout-ms 64)))
                   (if (not (eq (at tr 0) 'ok))
                     tr
-                    (vec 'ok (bytes-concat (reverse parts)) (at tr 2)))))
+                    (vec 'ok (dl-join parts) (at tr 2)))))
                ((fx<= chunks-left 0) (vec 'err "too many chunks" ""))
                ((fx> sz (fx- 1152921504606846973 total))
                 (vec 'err "chunk size overflow" ""))
@@ -1008,7 +992,7 @@
              (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
         (cond
           ((null chunk) (vec 'err "timeout reading body" ""))
-          ((fx= (len chunk) 0) (vec 'ok (bytes-concat (reverse chunks)) ""))
+          ((fx= (len chunk) 0) (vec 'ok (dl-join chunks) ""))
           ((fx> (len chunk) rem) (vec 'err "body too large" ""))
           (t (read-until-eof-loop fd max-body timeout-ms (fx+ total (len chunk)) (cons chunk chunks)))))))
 
@@ -1047,7 +1031,7 @@
   (def- tls-read-exact-loop ((conn tls/TLSConnection) (want i64) (got i64)
                              (timeout-ms i64) (chunks (list str))) -> TlsBufRes !io
     (if (fx>= got want)
-      (let* ((joined (bytes-concat (reverse chunks)))
+      (let* ((joined (dl-join chunks))
              (jlen (len joined)))
         (TlsBufOk conn (sub joined 0 want) (if (fx= jlen want) "" (sub joined want jlen))))
       (let ((rd (tls-read-chunk conn timeout-ms)))
@@ -1133,7 +1117,7 @@
                 (match (tls-consume-trailers conn (if (fx= pos1 blen) "" (sub buf pos1 blen)) timeout-ms 64)
                   ((TlsBufErr c2 msg) (TlsBufErr c2 msg))
                   ((TlsBufTooLarge c2 msg) (TlsBufTooLarge c2 msg))
-                  ((TlsBufOk c2 _ rest) (TlsBufOk c2 (bytes-concat (reverse parts)) rest))))
+                  ((TlsBufOk c2 _ rest) (TlsBufOk c2 (dl-join parts) rest))))
                ((fx<= chunks-left 0) (TlsBufErr conn "too many chunks"))
                ((fx> sz (fx- 1152921504606846973 total))
                 (TlsBufErr conn "chunk size overflow"))
@@ -1169,7 +1153,7 @@
       (let ((rd (tls-read-chunk conn timeout-ms)))
         (cond
           ((null rd) (TlsBufErr conn "timeout reading body"))
-          ((fx= (len (cdr rd)) 0) (TlsBufOk (car rd) (bytes-concat (reverse chunks)) ""))
+          ((fx= (len (cdr rd)) 0) (TlsBufOk (car rd) (dl-join chunks) ""))
           (t
            (let ((c1 (car rd))
                  (d1 (cdr rd)))
@@ -1458,7 +1442,7 @@
       ((and (not (null te)) (not (null cl)))
        (vec 'bad-request "conflicting transfer-encoding and content-length" ""))
       ((not (null te))
-       (if (equal (ascii-lower (trim-ows te)) "chunked")
+       (if (eq-ci-slice-p te 0 (len te) "chunked")
          (read-chunked-loop fd rest max-body timeout-ms 0 nil)
          (vec 'bad-request "unsupported transfer-encoding" "")))
       ((not (null cl))
@@ -1700,7 +1684,7 @@
                   ((and has-te has-cl)
                    (vec 'bad-request "conflicting transfer-encoding and content-length" nil "" c1))
                   (has-te
-                   (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
+                   (if (not (eq-ci-slice-p te 0 (len te) "chunked"))
                      (vec 'bad-request "unsupported transfer-encoding" nil "" c1)
                      (match (tls-read-chunked-loop c1 rest0 max-body rd-tmo 0 nil)
                        ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
@@ -1782,19 +1766,12 @@
       ((equal ct "text/plain; charset=utf-8") "content-type: text/plain; charset=utf-8\r\n")
       (t nil)))
 
-  ;; Small responses can reuse decimal length strings instead of allocating a conversion per write.
+  ;; Decimal text for a body length: sizes below 100 come from one packed table of two-digit
+  ;; spellings rather than a general conversion, without a string object per size.
   (def- body-length-text ((size i64)) -> str
     (if (fx< size 100)
-      (at #("0" "1" "2" "3" "4" "5" "6" "7" "8" "9"
-           "10" "11" "12" "13" "14" "15" "16" "17" "18" "19"
-           "20" "21" "22" "23" "24" "25" "26" "27" "28" "29"
-           "30" "31" "32" "33" "34" "35" "36" "37" "38" "39"
-           "40" "41" "42" "43" "44" "45" "46" "47" "48" "49"
-           "50" "51" "52" "53" "54" "55" "56" "57" "58" "59"
-           "60" "61" "62" "63" "64" "65" "66" "67" "68" "69"
-           "70" "71" "72" "73" "74" "75" "76" "77" "78" "79"
-           "80" "81" "82" "83" "84" "85" "86" "87" "88" "89"
-           "90" "91" "92" "93" "94" "95" "96" "97" "98" "99") size)
+      (let ((off (fx+ (fxshl size 1) (if (fx< size 10) 1 0))))
+        (sub "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899" off (fx+ off (if (fx< size 10) 1 2))))
       (str size)))
 
   ;; Emits default framing and a canonical Content-Type (or no type) directly into one buffer.
@@ -1838,7 +1815,7 @@
                 (parts (if (fx> (len body) 0)
                          (cons body (cons "\r\n" h3))
                          (cons "\r\n" h3))))
-           (bytes-concat (reverse parts)))))))
+           (dl-join parts))))))
 
   ;; Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers.
   (def (strip-framing-loop k u) ((hdrs (map k u)) (keys (list k))) -> (map k u)
