@@ -1,0 +1,462 @@
+;;; Android SDK C11 style checks, button stub, and shared source and mutant builders.
+
+(module android_sdk_leaf_s_style_c11_fixtures
+  (export src-lines mutant-specs button-stub c11-style)
+
+  ;; Return length of proper list xs, or -1 for dotted or non-list values so macros fail closed.
+  (def- sl-plen (xs n)
+    (cond ((null xs) n) ((pairp xs) (sl-plen (cdr xs) (+ n 1))) (t -1)))
+
+  ;; Build an n-space indent prefix in O(1) for n <= 32, or O(n) via bytes-concat for wider indents.
+  (def- sl-sp (n acc)
+    (let ((sp32 "                                "))
+      (if (<= n 32)
+        (let ((t0 (sub sp32 0 n))) (if (null acc) t0 (bytes-concat (cons t0 acc))))
+        (sl-sp (- n 32) (cons sp32 acc)))))
+
+  ;; Check ASCII bytes: digits=t requires non-empty 0..9; digits=nil rejects quotes, backslash, CR/LF.
+  (def- sl-ok-str (s i n digits)
+    (cond
+      ((and digits (= n 0)) nil)
+      ((>= i n) t)
+      (t (let ((b (byte s i)))
+           (if (if digits (and (>= b 48) (<= b 57)) (not (or (= b 34) (= b 92) (= b 10) (= b 13))))
+             (sl-ok-str s (+ i 1) n digits)
+             nil)))))
+
+  ;; Push one indented line (or bare newline for "") onto reverse literal chunk list lits.
+  (def- sl-line (lits ind s)
+    (if (= (len s) 0) (cons "\n" lits) (cons "\n" (cons s (if (= ind 0) lits (cons (sl-sp ind nil) lits))))))
+
+  ;; Tail-recursively emit src-lines items into (lits . parts) state at indentation ind.
+  (def- sl-loop (items ind lits parts)
+    (if (null items)
+      (cons lits parts)
+      (let ((st (sl-item (car items) ind lits parts))) (sl-loop (cdr items) ind (car st) (cdr st)))))
+
+  ;; Emit a braced block ("header {" ... close) with body indented by ind + 2.
+  (def- sl-braced (hdr body ind close lits parts)
+    (cond
+      ((or (not (stringp hdr)) (null body)) (error "src-lines: bad braced block"))
+      (t (let* ((open (if (= (len hdr) 0) "{" (cat hdr " {")))
+                (st (sl-loop body (+ ind 2) (sl-line lits ind open) parts)))
+           (cons (sl-line (car st) ind close) (cdr st))))))
+
+  ;; Emit a multi-clause braced chain (first "hdr {", subsequent "} hdr {", final "}").
+  (def- sl-chain (cls ind first lits parts)
+    (if (null cls)
+      (cons (sl-line lits ind "}") parts)
+      (let ((cl (car cls)))
+        (if (or (< (sl-plen cl 0) 2) (not (stringp (car cl))))
+          (error "src-lines: bad chain clause")
+          (let* ((open (if first (cat (car cl) " {") (cat "} " (car cl) " {")))
+                 (st (sl-loop (cdr cl) (+ ind 2) (sl-line lits ind open) parts)))
+            (sl-chain (cdr cls) ind nil (car st) (cdr st)))))))
+
+  ;; Emit try/catch UnsatisfiedLinkError with exact message check (and optional finally clause).
+  (def- sl-try-ule (args ind lits parts)
+    (let ((n (sl-plen args 0)))
+      (if (and (not (= n 3)) (not (= n 4)))
+        (error "src-lines: bad try-ule arity")
+        (let ((msg (nth 0 args))
+              (tb (nth 1 args))
+              (cb (nth 2 args))
+              (fb (if (= n 4) (nth 3 args) nil)))
+          (if (or (not (stringp msg)) (not (sl-ok-str msg 0 (len msg) nil))
+                  (< (sl-plen tb 0) 1) (< (sl-plen cb 0) 1) (and (= n 4) (< (sl-plen fb 0) 1)))
+            (error "src-lines: bad try-ule args")
+            (let* ((chk (cat "if (!\"" msg "\".equals(e.getMessage())) throw e;"))
+                   (cls (list (cons "try" tb) (cons "catch (UnsatisfiedLinkError e)" (cons chk cb)))))
+              (sl-chain (if (= n 4) (append cls (list (cons "finally" fb))) cls) ind t lits parts)))))))
+
+  ;; Emit an anonymous ImageView override: armed setter hook (iv-hook) or focus hook (focus-hook).
+  (def- sl-hook (tag args ind lits parts)
+    (cond
+      ((eq tag 'focus-hook)
+       (if (or (< (sl-plen args 0) 2) (not (stringp (car args))))
+         (error "src-lines: bad focus-hook")
+         (sl-braced (cat (car args) " = new android.widget.ImageView(ctx)")
+           (list "@Override" (cons 'block (cons "public void sendAccessibilityEvent(int t)" (cdr args))))
+           ind "};" lits parts)))
+      ((< (sl-plen args 0) 6) (error "src-lines: bad iv-hook arity"))
+      (t
+       (let ((lhs (nth 0 args))
+             (m (nth 1 args))
+             (ty (nth 2 args))
+             (a (nth 3 args))
+             (c (nth 4 args))
+             (body (cdr (cdr (cdr (cdr (cdr args)))))))
+         (if (not (and (stringp lhs) (stringp m) (stringp ty) (stringp a) (stringp c)))
+           (error "src-lines: bad iv-hook types")
+           (sl-braced (cat lhs " = new android.widget.ImageView(ctx)")
+             (list "@Override"
+               (list 'block (cat "public void " m "(" ty " " a ")") (cat "super." m "(" a ");")
+                 (cons 'block (cons (cat "if (" c " && armed[0])") (cons "armed[0] = false;" body)))))
+             ind "};" lits parts))))))
+
+  ;; Dispatch one src-lines item (string or tagged form), failing closed on unknown tags or bad arity.
+  (def- sl-item (item ind lits parts)
+    (cond
+      ((stringp item) (cons (sl-line lits ind item) parts))
+      ((or (< (sl-plen item 0) 1) (not (symbolp (car item)))) (error (cat "src-lines: bad item " (format-sexp item))))
+      (t (let ((tag (car item))
+               (args (cdr item)))
+           (cond
+             ((or (eq tag 'block) (eq tag 'anon) (eq tag 'anon-call))
+              (if (< (sl-plen args 0) 2) (error "src-lines: bad block arity")
+                (sl-braced (car args) (cdr args) ind
+                  (cond ((eq tag 'block) "}") ((eq tag 'anon) "};") (t "});")) lits parts)))
+             ((eq tag 'indent)
+              (if (or (< (sl-plen args 0) 2) (not (numberp (car args))) (f64p (car args)) (<= (car args) 0))
+                (error "src-lines: bad indent")
+                (sl-loop (cdr args) (+ ind (car args)) lits parts)))
+             ((eq tag 'chain)
+              (if (< (sl-plen args 0) 2) (error "src-lines: chain needs >= 2 clauses")
+                (sl-chain args ind t lits parts)))
+             ((eq tag 'try-ule) (sl-try-ule args ind lits parts))
+             ((or (eq tag 'iv-hook) (eq tag 'focus-hook)) (sl-hook tag args ind lits parts))
+             ((eq tag 'splice)
+              (if (not (= (sl-plen args 0) 1)) (error "src-lines: bad splice arity")
+                (cons nil (cons (list '__sl_s (car args))
+                                (if (null lits) parts (cons (bytes-concat (reverse lits)) parts))))))
+             (t (error (cat "src-lines: unknown tag " (str tag)))))))))
+
+  ;; Finalize folded chunks and splices into one .rodata string, 2-arg cat, or O(N) bytes-concat.
+  (def- sl-finish (parts-rev acc)
+    (if (null parts-rev)
+      (cond
+        ((null acc) "")
+        ((null (cdr acc)) (car acc))
+        ((null (cdr (cdr acc))) (list 'cat (car acc) (cadr acc)))
+        (t (list 'bytes-concat (cons 'list acc))))
+      (let* ((p (car parts-rev))
+             (e (if (and (pairp p) (eq (car p) '__sl_s)) (list 'cat "" (cadr p)) p)))
+        (sl-finish (cdr parts-rev) (cons e acc)))))
+
+  ;; Parse leading keyword options for src-lines, rejecting unknown, malformed, or duplicate options.
+  (def- sl-opts (xs ind seen)
+    (cond
+      ((and (pairp xs) (pairp (car xs)) (symbolp (car (car xs)))
+            (> (len (str (car (car xs)))) 0) (= (byte (str (car (car xs))) 0) 58))
+       (let ((opt (car xs)))
+         (cond
+           ((not (eq (car opt) ':indent)) (error (cat "src-lines: unknown option " (str (car opt)))))
+           (seen (error "src-lines: duplicate :indent option"))
+           ((or (not (= (sl-plen opt 0) 2)) (not (numberp (cadr opt))) (f64p (cadr opt)) (< (cadr opt) 0))
+            (error "src-lines: bad :indent value"))
+           (t (sl-opts (cdr xs) (cadr opt) t)))))
+      ((null xs) (error "src-lines: empty body"))
+      (t
+       (let* ((st (sl-loop xs ind nil nil))
+              (ps (if (null (car st)) (cdr st) (cons (bytes-concat (reverse (car st))) (cdr st)))))
+         (sl-finish ps nil)))))
+
+  ;; Compile-time structural fixture DSL folding C/Java source blocks into .rodata string literals.
+  (defmacro src-lines (&rest items)
+    (if (< (sl-plen items 0) 0) (error "src-lines: expected proper list") (sl-opts items 0 nil)))
+
+  ;; Fold a string literal or compile-time (cat s1 s2 ...) into one string, failing closed on non-strings.
+  (def- ms-str (x acc)
+    (cond
+      ((and (null acc) (stringp x)) x)
+      ((and (null acc) (>= (sl-plen x 0) 2) (eq (car x) 'cat)) (ms-str (cdr x) 'start))
+      ((null acc) (error (cat "mutant-specs: expected string, got " (format-sexp x))))
+      ((null x) (bytes-concat (reverse (if (eq acc 'start) nil acc))))
+      ((stringp (car x)) (ms-str (cdr x) (cons (car x) (if (eq acc 'start) nil acc))))
+      (t (error (cat "mutant-specs: non-string in cat " (format-sexp (car x)))))))
+
+  ;; Validate one (target needle repl code) mutant row and push its (vec ...) form onto acc.
+  (def- ms-row (tgt needle repl code acc)
+    (let ((tstr (cond ((eq tgt 'leaf) "leaf") ((eq tgt 'chrome) "chrome")
+                      ((eq tgt 'host) "host") ((eq tgt 'types) "types")
+                      (t (error (cat "mutant-specs: unknown target " (format-sexp tgt))))))
+          (ns (ms-str needle nil))
+          (rs (ms-str repl nil)))
+      (if (or (not (stringp code)) (not (sl-ok-str code 0 (len code) t)))
+        (error (cat "mutant-specs: bad exit code " (format-sexp code)))
+        (cons (list 'vec tstr ns rs code) acc))))
+
+  ;; Expand a (target tgt (n r c) ...) or (same tgt needle (r c) ...) group in O(N) tail recursion.
+  (def- ms-group (tgt needle rows acc)
+    (if (null rows)
+      acc
+      (let ((r (car rows))
+            (want (if (null needle) 3 2)))
+        (if (not (= (sl-plen r 0) want)) (error "mutant-specs: bad group row arity")
+          (ms-group tgt needle (cdr rows)
+            (ms-row tgt (if (null needle) (nth 0 r) needle)
+              (nth (if (null needle) 1 0) r) (nth (if (null needle) 2 1) r) acc))))))
+
+  ;; Walk mutant-specs entries in O(N) tail recursion, failing closed on unknown tags or empty groups.
+  (def- ms-all (entries acc)
+    (if (null entries)
+      (cons 'list (reverse acc))
+      (let ((e (car entries)))
+        (if (or (< (sl-plen e 0) 1) (not (symbolp (car e)))) (error "mutant-specs: bad entry")
+          (let ((tag (car e))
+                (args (cdr e)))
+            (cond
+              ((eq tag 'target)
+               (if (< (sl-plen args 0) 2) (error "mutant-specs: empty target group")
+                 (ms-all (cdr entries) (ms-group (car args) nil (cdr args) acc))))
+              ((eq tag 'same)
+               (if (< (sl-plen args 0) 3) (error "mutant-specs: empty same group")
+                 (ms-all (cdr entries) (ms-group (car args) (ms-str (cadr args) nil) (cddr args) acc))))
+              ((or (eq tag 'leaf) (eq tag 'chrome) (eq tag 'host) (eq tag 'types))
+               (if (not (= (sl-plen args 0) 3)) (error "mutant-specs: bad row arity")
+                 (ms-all (cdr entries) (ms-row tag (nth 0 args) (nth 1 args) (nth 2 args) acc))))
+              (t (error (cat "mutant-specs: unknown tag " (str tag))))))))))
+
+  ;; Expand a fail-closed mutant spec table into (list (vec str)) in source order.
+  (defmacro mutant-specs (&rest entries)
+    (cond
+      ((< (sl-plen entries 0) 0) (error "mutant-specs: expected proper list"))
+      ((null entries) (error "mutant-specs: empty row list"))
+      (t (ms-all entries nil))))
+
+  ;; Give the button a mutable theme background, as on Android's in-place solid color path.
+  (def button-stub () -> str
+    (src-lines
+      "package android.widget;"
+      "import android.content.Context;"
+      "import android.content.res.ColorStateList;"
+      "import android.graphics.drawable.*;"
+      (block "public class Button extends TextView"
+        "private final Drawable theme;"
+        ;; Like Android, take the padding that a themed background brings.
+        (block "public void setBackground(Drawable d)" "super.setBackground(d);" "if (d == theme) setPadding(9, 9, 9, 9);")
+        (block "public Button(Context c)"
+          "super(c);"
+          "clickable = true;"
+          "bg = theme = new ColorDrawable(0xFF010203);"
+          "colors = new ColorStateList(0xFF111111, true);"))))
+
+  ;; C11 motion, animation-frame, and pool-reset parity blocks folded into one .rodata fixture.
+  (def- c11-style-part-a () -> str
+    (src-lines (:indent 2)
+      ;; Exercise the tagged adapter and the shared raw MOVE/UP boundary under both memory checkers.
+      (block ""
+        "int64_t g[13] = {-1}, out[4] = {0}, saved[13];"
+        "const int64_t d = (int64_t)fbits(2.0f) << 32;"
+        "const int64_t down = d | 0x1f0092;"
+        "assert(am_sdk_s_gesture_sample(NULL, 13, 0, 0, 0, 0, 0, out) == -1);"
+        "assert(am_sdk_s_gesture_sample(g, 12, 0, 0, 0, 0, 0, out) == -1);"
+        "assert(am_sdk_s_gesture_sample(g, 13, 0, 0, 0, 0, 0, NULL) == -1);"
+        "assert(am_sdk_s_gesture_sample(g, 13, 0, 0, 0, 16, 0, out) == -1);"
+        "g[5] = 77;"
+        "g[7] = 78;"
+        "memcpy(saved, g, sizeof g);"
+        "int64_t bad[] = {128, d, down | 1, down | 32, down | 64, down | 0x200000, INT64_MAX,"
+        "    INT64_C(0x7f80000100000080), INT64_C(0x7fc0000000000080), INT64_MIN | down,"
+        "    (int64_t)UINT64_C(0xff80000000000080), (int64_t)UINT64_C(0xc000000000000080)};"
+        (block "for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i)"
+          "assert(am_sdk_s_gesture_op(g, 13, 4, 5, 0, 0, bad[i], 0, out) == -1);")
+        "assert(am_sdk_s_gesture_op(g, 13, 4, 5, INT64_MAX, 0, down, 0, out) == -1);"
+        "assert(am_sdk_s_gesture_op(g, 13, 4, 5, 0, INT64_MIN, down, 0, out) == -1);"
+        "assert(!memcmp(g, saved, sizeof g));"
+        "int32_t x = (int32_t)fbits(-1.5f), y = (int32_t)fbits(0.5f);"
+        "int64_t work[13];"
+        "assert(am_sdk_s_motion_plan(NULL, 13, 7, 5, x, y, down, 0, out, work, 13) == -1);"
+        "assert(am_sdk_s_motion_plan(g, 12, 7, 5, x, y, down, 0, out, work, 13) == -1);"
+        "assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, down, 0, NULL, work, 13) == -1);"
+        "assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, down, 0, out, NULL, 13) == -1);"
+        "assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, down, 0, out, work, 12) == -1);"
+        "assert(am_sdk_s_motion_plan(g, 13, 4, 5, x, y, down, 0, out, work, 13) == -1);"
+        "assert(am_sdk_s_motion_plan(g, 13, 8, 5, x, y, down, 0, out, work, 13) == -1);"
+        (block "for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i)"
+          "assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, bad[i], 0, out, work, 13) == -1);")
+        "assert(!memcmp(g, saved, sizeof g));"
+        "assert(am_sdk_s_motion_plan(g, 13, 7, 5, x, y, down, 0, out, work, 13) == 259);"
+        "assert(am_sdk_s_motion_plan(g, 13, 8, 0, 0, 0, 0, 0, out, work, 13) == 257 && g[4] == 2);"
+        "assert(am_sdk_s_motion_plan(g, 13, 8, 0, 0, 0, 0, 0, out, work, 13) == 256 && g[4] == 2);"
+        "assert(am_sdk_s_motion_plan(g, 13, 7, 9, x, y, d | 0x193, 0, out, work, 13) == 261);"
+        "assert(g[0] == -1 && !memcmp(g + 5, saved + 5, 8 * sizeof *g));"
+        "assert(am_sdk_s_gesture_op(g, 13, 4, 5, x, y, down, 0, out) == 259);"
+        "assert(g[0] == 31 && g[1] == 5 && g[2] == -8 && g[3] == 8);"
+        "assert(am_sdk_s_gesture_op(g, 13, 4, 9, 0, 0, d | 0x192, 0, out) == 256 && g[0] == 31);"
+        "assert(am_sdk_s_gesture_op(g, 13, 4, 9, fbits(94.5f), y, d | 0x193, 0, out) == 273);"
+        "assert(g[0] == -1 && out[0] == 2 && out[1] == 768 && out[2] == 0 && out[3] == 4);"
+        "assert(!memcmp(g + 5, saved + 5, 8 * sizeof *g));"
+        "const int64_t inf = INT64_C(0x7f80000000000000);"
+        "assert(am_sdk_s_gesture_op(g, 13, 4, 5, x, y, inf | 0x1f0092, 0, out) == 259);"
+        "assert(g[0] == 31 && g[1] == 5 && g[2] == 0 && g[3] == 0 && g[4] == 0);"
+        "assert(am_sdk_s_gesture_op(g, 13, 4, 9, fbits(94.5f), y, inf | 0x193, 0, out) == 257);"
+        "assert(g[0] == -1 && g[4] == 0);")
+      ;; Check the exact frame scratch ABI, unchanged rejection, and all dirty masks under sanitizers.
+      (block ""
+        "int64_t f[13] = {0}, save[13];"
+        "assert(am_sdk_s_anim_frame(NULL, 13, 0, 0, 0) == -1);"
+        (block "for (int n = -1; n <= 36; ++n)"
+          "if (n != 13) assert(am_sdk_s_pool_typo_op(f, n, 18, 0, 0, 0) == -1);")
+        "assert(am_sdk_s_anim_frame(f, 13, INT64_MIN, 0, 0) == -1);"
+        "assert(am_sdk_s_anim_frame(f, 13, 0, UINT32_MAX, 0) == -1);"
+        "assert(am_sdk_s_anim_frame(f, 13, 0, 0, -1) == -1);"
+        "assert(am_sdk_s_anim_frame(f, 13, 0, 0, 262144) == -1);"
+        (block "for (int i = 0; i < 13; ++i)"
+          "f[i] = i % 2 ? INT64_MIN : INT64_MAX;"
+          "memcpy(save, f, sizeof f);"
+          "assert(am_sdk_s_pool_typo_op(f, 13, 18, 1, 0, 0) == -1);"
+          "assert(!memcmp(f, save, sizeof f));"
+          "f[i] = fbits(i - 5.0f);")
+        "memcpy(save, f, sizeof f);"
+        (block "for (int d = 0; d < 262144; ++d)"
+          "memcpy(f, save, sizeof f);"
+          "int64_t want = ref_xform_apply(-3, -2, -1, 0, 3, 4, 5, 6, 7, d);"
+          "assert(am_sdk_s_pool_typo_op(f, 13, 18, 1, fbits(0.5f), d) == (4194304 | want));"
+          "assert(!memcmp(f, save, 8 * sizeof *f) && f[12] == save[12]);"
+          "for (int i = 0; i < 4; ++i) assert(f[i + 8] == fbits(i - 3.0f));"))
+      ;; Exhaust every dirty bit, identity mismatch and cached-field difference against the old reset contract.
+      (block ""
+        "const int64_t lines[] = {INT32_MIN, -1, 0, 1, INT32_MAX};"
+        "int64_t buf[10] = {0}, raw[10], before[10];"
+        "assert(am_sdk_s_pool_typo_op(NULL, 10, 17, 0, 0, 0) == -1);"
+        (block "for (int f = 0; f < 512; ++f)"
+          "int button = f & 1, face_changed = (f >> 1) & 1, colors_changed = (f >> 2) & 1;"
+          "int color = button ? ((f & 8) || colors_changed) : !!(f & 32);"
+          "int face = (f & (16 | 64)) || face_changed;"
+          (block "for (int style = -1; style <= 1; ++style)"
+            (block "for (size_t j = 0; j < sizeof lines / sizeof lines[0]; ++j)"
+              "int64_t n = lines[j];"
+              "assert(!am_sdk_s_pool_typo_op(buf, 10, 10, style, INT32_MIN, n));"
+              "buf[3] = 224;"
+              "buf[4] = 0x7fc00001;"
+              "if (f & 32) buf[5] = -1;"
+              "if (f & 64) buf[8] = style + 1;"
+              "if (f & 128) buf[6] = n ^ 1;"
+              "if (f & 256) buf[7] = INT32_MAX;"
+              "buf[9] = INT64_MIN | ((f >> 3) & 3);"
+              "memcpy(raw, buf, sizeof raw);"
+              "int old = color + 2 * face + ((f & 128) ? 4 : 0) + ((f & 256) ? 8 : 0);"
+              "assert(am_sdk_s_pool_typo_op(raw, 10, 16, face_changed, button, colors_changed) == old);"
+              "int want = 256 + color * (button ? 16 : 1) + face * (style ? 66 : 2)"
+              "    + ((f & 128) ? (n < 0 ? 32 : 4) : 0) + ((f & 256) ? 8 : 0);"
+              "assert(am_sdk_s_pool_typo_op(buf, 10, 17, face_changed, button, colors_changed) == want);"
+              "assert(!memcmp(raw, buf, sizeof raw));"
+              "assert(buf[3] == 224 && buf[4] == 0x7fc00001 && buf[6] == n && buf[7] == INT32_MIN);"
+              "assert(buf[8] == style && buf[9] == (INT64_MIN | (button ? 0 : ((f >> 3) & 1))));")))
+        "buf[9] = 3;"
+        "memcpy(before, buf, sizeof buf);"
+        "for (int len = -1; len < 10; ++len) assert(!am_sdk_s_pool_typo_op(buf, len, 17, 1, 1, 1));"
+        "int64_t bad[] = {INT64_MIN, -1, 2, INT64_C(4294967297), INT64_MAX};"
+        (block "for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i)"
+          "assert(!am_sdk_s_pool_typo_op(buf, 10, 17, bad[i], 1, 1));"
+          "assert(!am_sdk_s_pool_typo_op(buf, 10, 17, 1, bad[i], 1));"
+          "assert(!am_sdk_s_pool_typo_op(buf, 10, 17, 1, 1, bad[i]));")
+        "assert(!memcmp(before, buf, sizeof buf));"
+        "assert(am_sdk_s_scalar_plan(11, INT64_MIN, 0, 0) == 256);"
+        "assert(am_sdk_s_scalar_plan(11, INT64_MAX, 0, 0) == 258);")))
+
+  ;; Compare tagged plans to the old raw writes with independent Java rounding, including invalid IDs and buffers.
+  (def c11-style () -> str
+    (src-lines (:indent 2)
+      (splice (c11-style-part-a))
+      ;; Sweep all chrome roles and walk modes, including malformed modes and IDs with aliased low words.
+      (block ""
+        "const int64_t roles[] = {INT64_MIN, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,"
+        "    INT64_C(4294967300), INT64_MAX};"
+        "const int64_t modes[] = {INT64_MIN, -1, 0, 1, 2, 3, INT64_C(4294967297), INT64_MAX};"
+        (block "for (size_t i = 0; i < sizeof roles / sizeof roles[0]; ++i)"
+          "int64_t role = roles[i];"
+          "int active = role == 4 || role == 6 || role == 7;"
+          (block "for (size_t j = 0; j < sizeof modes / sizeof modes[0]; ++j)"
+            "int64_t mode = modes[j];"
+            "int want = mode == 0 ? 256 + active : mode == 1 ? 258 : mode == 2 ? 258 - 2 * active : 0;"
+            "assert(am_sdk_s_chrome_walk(mode, role) == want);"
+            "assert(am_sdk_s_scalar_plan(10, mode, role, 0) == want);")))
+      ;; Check every combination of binding capabilities, live gesture handlers and signed handler edges.
+      (block ""
+        "int64_t g[13] = {1};"
+        "int64_t before[13];"
+        "int64_t out[4] = {2,3,4,5};"
+        "memcpy(before, g, sizeof g);"
+        "assert(am_sdk_s_bind_op(NULL, 13, 3, 1, 1, 0, 1) == -1);"
+        "assert(am_sdk_s_bind_op(g, 12, 3, 1, 1, 0, 1) == -1);"
+        "assert(am_sdk_s_bind_op(g, 13, 3, 1, 1, 0, 2) == -1);"
+        "assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, 0, 0, out) == -1);"
+        "assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, 0, 2, out) == -1);"
+        "assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, 8, 1, out) == -1);"
+        "assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, -1, 1, out) == -1);"
+        "assert(am_sdk_s_gesture_op(g, 13, 6, 3, 1, 1, 0, 1, NULL) == -1);"
+        "assert(!memcmp(before, g, sizeof g));"
+        "const int64_t ids[] = {0, 1, INT64_MIN, INT64_MAX};"
+        "for (int f = 0; f < 8; ++f) {"
+        " for (int mask = 0; mask < 8; ++mask) {"
+        "  for (int k = -1; k <= 20; ++k) {"
+        "   for (int i = 0; i < 4; ++i) {"
+        "    int64_t h = ids[i];"
+        "    int64_t ep = ids[3-i];"
+        "    ref_gs ref;"
+        "    ref_gs_reset(&ref);"
+        "    for (int j = 0; j < 5; ++j) {"
+        "      ref.ts[j] = j+1;"
+        "      g[j] = ref.ts[j];"
+        "    }"
+        "    for (int j = 0; j < 4; ++j) {"
+        "      ref.h[j] = mask & (1 << j);"
+        "      g[5+j*2] = ref.h[j];"
+        "      ref.e[j] = 42;"
+        "      g[6+j*2] = ref.e[j];"
+        "    }"
+        "    int64_t touch = ref_gesture(&ref, 1, k, h, ep, 0, 0, out);"
+        "    int want = touch == 1 ? 2 : touch == 0 ? 1 : 0;"
+        "    if (k == 2) want = h ? 9 : (f & 4) ? 8 : 7;"
+        "    if (k == 4 && (f & 2)) want = 4;"
+        "    if (k == 5) want = h ? 6 : 5;"
+        "    if (k == 6 && (f & 1)) want = 3;"
+        "    if (k == 18) want = 10;"
+        "    assert(am_sdk_s_gesture_op(g, 13, 6, k, h, ep, f, 1, out) == (256 | want));"
+        "    assert(!memcmp(g, ref.ts, sizeof ref.ts));"
+        "    for (int j = 0; j < 4; ++j) {"
+        "      assert(g[5+j*2] == ref.h[j] && g[6+j*2] == ref.e[j] && out[j] == 2+j);"
+        "    }"
+        "   }"
+        "  }"
+        " }"
+        "}")
+      ;; Check text plan packing independently, including rejected IDs and the unchanged raw IME state ABI.
+      (block ""
+        "int64_t node[36] = {7, -1}, copy[36], result[2];"
+        "memcpy(copy, node, sizeof(node));"
+        "const int32_t edges[] = {INT32_MIN, -1, 0, 1, 2, 3, 4, 5, 599, 600, 601, INT32_MAX};"
+        (block "for (int i = 0; i < (full ? 4096 : 64); ++i)"
+          "int32_t v = i < 12 ? edges[i] : (int32_t)xs64();"
+          "uint32_t u = (uint32_t)v;"
+          "int32_t input = (int32_t)xs64();"
+          (block "for (int p = -1; p <= 33; ++p)"
+            "int action = p == 2 ? 12 : p == 4 ? 13 : p == 14 || p == 15 ? p : p == 30 ? 16 : p == 31 ? 17 : 0;"
+            "uint32_t payload = 0;"
+            "if (p == 2) payload = (u >> 8) | (u << 24);"
+            "if (p == 4) payload = v >= 600;"
+            "if (p == 14) payload = v ? u : INT32_MAX;"
+            "if (p == 15) payload = v == 1 ? 17 : v == 2 ? 0x800015 : 0x800013;"
+            "if (p == 30) payload = v == 1 ? 33 : v == 2 ? 2 : v == 4 ? 129 : 1 | (input & 0x20000);"
+            "if (p == 31) payload = v == 1 ? 6 : v == 2 ? 5 : v == 3 ? 3 : v == 4 ? 4 : 0;"
+            "int64_t want = action ? ((int64_t)(256 + action) << 32) | payload : 0;"
+            "assert(am_sdk_s_text_prop_plan(p, v, input) == want);"
+            "assert(am_sdk_s_scalar_plan(9, p, v, input) == want);"
+            (block "if (p == 30 || p == 31)"
+              "result[0] = result[1] = -1;"
+              "assert(am_sdk_s_prop_int_op(node, 36, p, v, input, result) == 0);"
+              "assert(result[0] == payload && result[1] == 0 && !memcmp(node, copy, sizeof(node)));"))))
+      (block ""
+        "int64_t a[36] = {0}, b[36], oa[2], ob[2];"
+        "const int64_t tag = INT64_C(1) << 32;"
+        "assert(!am_sdk_s_prop_int_op(NULL, 36, 5, 1, tag, oa));"
+        "assert(!am_sdk_s_prop_int_op(a, 35, 5, 1, tag, oa));"
+        "assert(!am_sdk_s_prop_int_op(a, 36, 5, 1, tag, NULL));"
+        (block "for (int i = 0; i < (full ? 200000 : 2000); i++)"
+          "int p = i % 48 - 12;"
+          "int32_t v = (int32_t)xs64();"
+          "uint32_t db = (uint32_t)xs64();"
+          "a[2] = (int64_t)(xs64() % 14);"
+          "memcpy(b, a, sizeof(a));"
+          "int64_t plan = am_sdk_s_prop_int_op(a, 36, p, v, tag | db, oa);"
+          (chain ("if (p == 1 || (p >= 5 && p <= 7) || p == 9 || (p >= 18 && p <= 29))"
+                  "int32_t px = ref_q4px(v, bitsf(db));"
+                  "int64_t extra = p == 5 ? (int32_t)fbits((float)px) : (p == 6 ? px : 0);"
+                  "int64_t raw = am_sdk_s_prop_int_op(b, 36, p, v, extra, ob);"
+                  "assert(plan == (raw | 256 | (p == 18 ? 128 : 0)));"
+                  "assert(!memcmp(oa, ob, sizeof(oa)));")
+                 ("else"
+                  "assert(plan == 0);"))
+          "assert(!memcmp(a, b, sizeof(a)));")))))

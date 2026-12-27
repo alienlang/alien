@@ -8,6 +8,8 @@
 (import android_sdk_leaf_s_fixtures :as sfx)
 (import android_sdk_leaf_s_fixtures_b :as sfx2)
 (import android_sdk_leaf_s_fixtures_c :as sfx3)
+(import android_sdk_leaf_s_style_c11_fixtures :as c11-style-fx)
+(import android_sdk_leaf_s_style_jvm_fixtures :as jvm-style-fx)
 
 ;; ---------------------------------------------------------------------------
 ;; Hygienic compile-time macros and pure O(N) / O(N log N) expander helpers
@@ -856,7 +858,7 @@
     "    if (mode) assert(am_sdk_s_viewport_plan(vm, 22, 50, 50, 3, (int64_t)0x5A5A5A5A7F800000LL, qm) == -1);"
     "  }"
     (c11-unit-src-8) (c11-unit-src-67)
-    (sfx/c11-unit-src-9) (sfx/c11-unit-src-10) (sfx2/c11-unit-src-13) (sfx2/c11-style)
+    (sfx/c11-unit-src-9) (sfx/c11-unit-src-10) (sfx2/c11-unit-src-13) (c11-style-fx/c11-style)
     "  printf(\"[OK] test_android_sdk_leaf_s (C11 caller ASan/UBSan + header parity\""
     "         \" + ABI boundary checks: all 56 leaves verified%s)\\n\","
     "         full ? \", exhaustive 2^32 f32_round sweep\" : \"\");"
@@ -1628,7 +1630,7 @@
         "  public void setMaxLines(int l) { maxLines = l; maxH = -1; }"
         "  public void setMaxHeight(int h) { maxH = h; maxLines = -1; }"
         "  public void setOnEditorActionListener(OnEditorActionListener l) { editorL = l; }")
-      (:raw "Button" (sfx2/button-stub))
+      (:raw "Button" (c11-style-fx/button-stub))
       ("public class EditText extends TextView"
         (:imp "android.content.Context" "android.text.Editable")
         "  private int inputType = 1, selS, selE;" (:wctor "EditText")
@@ -2291,7 +2293,7 @@
              (jvm-runner-part-5) (jvm-runner-part-7a) (jvm-runner-part-78) (jvm-runner-part-9)
              (sfx/jvm-runner-part-10) (sfx/jvm-runner-part-11) (sfx/jvm-runner-part-12)
              (sfx/jvm-runner-part-13) (sfx2/jvm-runner-part-30) (sfx2/jvm-runner-part-31)
-             (sfx2/jvm-style) (sfx/jvm-runner-part-6)))
+             (jvm-style-fx/jvm-style) (sfx/jvm-runner-part-6)))
       ("final class SdkLeafJniProbe"
         "  /* Test-only JNI crossing counter exported by the instrumented test .so. */"
         "  private SdkLeafJniProbe() {}"

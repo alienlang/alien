@@ -1,0 +1,305 @@
+;;; Compile-time C11 and JVM source builders for the Android SDK leaf fixtures.
+
+(module android_sdk_leaf_s_fixture_src
+  (export c11-src jvm-src)
+
+  ;;; ==========================================================================
+  ;;; Section 0: Hygienic Compile-Time Structural DSL Macros (O(N) folding)
+  ;;; ==========================================================================
+
+  ;; Table-driven Wave 3 boolean and array prologue options for (w3-fn ...).
+  (def- m-w3-flag-table ()
+    '((:waiters . "    java.util.Map<?, ?> waiters = (java.util.Map<?, ?>) field(loader, \"waiters\");\n")
+      (:refs . "    java.util.Map<?, ?> refs = (java.util.Map<?, ?>) field(b, \"committedImageRefCounts\");\n")
+      (:ph . "    ((java.util.Map<String, Integer>) field(b, \"drawableIdCache\")).put(\"photo_ph\", 7);\n")
+      (:dirty . "    final int dirty = AndroidViewTypes.DIRTY_IMAGE_DRAWABLE;\n")))
+
+  (def- m-w3-arr-table ()
+    '((:keys . ("    final com.alien.touch.AlienImageLruCache.Key[] k = new com.alien.touch.AlienImageLruCache.Key["
+                "];\n"))
+      (:armed . ("    final boolean[] armed = new boolean[" "];\n"))
+      (:boom . ("    final boolean[] boom = new boolean[" "];\n"))))
+
+  ;; Table-driven nullary backend statements inside (ops ...).
+  (def- m-op0-table ()
+    '((arm . (nil . "armed[0] = true;\n"))
+      (unarm . (nil . "armed[0] = false;\n"))
+      (abort . (t . ".onCandidateAborted();\n"))
+      (clear . (t . ".clearAll();\n"))
+      (end . (t . ".destroy();\n"))
+      (batch-begin . (t . ".beginApplyBatch();\n"))))
+
+  ;; Generic eq-keyed membership and alist lookup in O(K) without nth.
+  (def- m-memq (k xs)
+    (cond ((null xs) nil) ((eq (car xs) k) t) (t (m-memq k (cdr xs)))))
+  (def- m-alookup (k pairs)
+    (cond
+      ((null pairs) nil)
+      ((eq (car (car pairs)) k) (car pairs))
+      (t (m-alookup k (cdr pairs)))))
+
+  ;; Fail-closed arity, type, indent, and O(N) line-assembly helpers (zero nth, zero quadratic cat).
+  (def- m-nonempty (who xs) (if (null xs) (error (cat who ": empty row list")) xs))
+  (def- m-exact (who xs n)
+    (cond ((fx= n 0) (if (null xs) t (error (cat who ": too many args"))))
+          ((null xs) (error (cat who ": too few args"))) (t (m-exact who (cdr xs) (fx- n 1)))))
+  (def- m-atleast (who xs n)
+    (cond ((fx= n 0) t) ((null xs) (error (cat who ": too few args"))) (t (m-atleast who (cdr xs) (fx- n 1)))))
+  (def- m-spaces (n)
+    (if (or (not (numberp n)) (fx< n 0) (fx> n 64)) (error "m-spaces: indent must be 0..64")
+      (sub "                                                                " 0 n)))
+  (def- m-str (who x) (if (stringp x) x (error (cat who ": expected string"))))
+  (def- m-atom (who x)
+    (cond ((stringp x) x) ((numberp x) (str x)) (t (error (cat who ": expected string or int")))))
+  (def- m-bool (who x) (cond ((eq x 't) "true") ((null x) "false") (t (error (cat who ": expected t or nil")))))
+
+  ;; Emit indented lines in O(N); supports plain strings or (j s1 s2 ...) line continuations.
+  (def- m-join-strs (xs acc)
+    (if (null xs) (bytes-concat (reverse acc)) (m-join-strs (cdr xs) (cons (m-str "j" (car xs)) acc))))
+  (def- m-ln-item (x)
+    (cond
+      ((stringp x) x)
+      ((and (pairp x) (eq (car x) 'j)) (m-atleast "lns j" (cdr x) 2) (m-join-strs (cdr x) nil))
+      (t (error "lns: expected string or (j s1 s2 ...)"))))
+  (def- m-lns (pfx xs acc)
+    (if (null xs) (bytes-concat (reverse acc))
+      (m-lns pfx (cdr xs) (cons "\n" (cons (m-ln-item (car xs)) (cons pfx acc))))))
+
+  ;; Fold contiguous static chunks at compile time via O(N) bytes-concat; splice via type-checked cat.
+  (def- m-flush-static (s-acc parts)
+    (if (null s-acc) parts (cons (bytes-concat (reverse s-acc)) parts)))
+  (def- m-build-expr (parts)
+    (let ((ps (reverse parts)))
+      (cond
+        ((null ps) (error "m-build-expr: empty"))
+        ((null (cdr ps)) (if (stringp (car ps)) (car ps) (list 'cat "" (car ps))))
+        (t (cons 'cat ps)))))
+  (def- m-fold-src (is-jvm rows s-acc parts)
+    (if (null rows) (m-build-expr (m-flush-static s-acc parts))
+      (let ((r (car rows)))
+        (if (and (pairp r) (eq (car r) 'splice))
+          (progn (m-exact "splice" (cdr r) 1)
+                 (m-fold-src is-jvm (cdr rows) nil (cons (car (cdr r)) (m-flush-static s-acc parts))))
+          (m-fold-src is-jvm (cdr rows) (cons (if is-jvm (m-jvm-row r) (m-c11-row r)) s-acc) parts)))))
+
+  ;; C11 DSL emitters: asserts, guards, coverage loops, and fail-closed row dispatch.
+  (def- m-c-asserts (pfx xs acc)
+    (if (null xs) (bytes-concat (reverse acc))
+      (m-c-asserts pfx (cdr xs) (cons ");\n" (cons (m-str "asserts" (car xs)) (cons "assert(" (cons pfx acc)))))))
+  (def- m-c-guards (pfx fn w-s xs acc)
+    (if (null xs) (bytes-concat (reverse acc))
+      (let ((r (car xs)))
+        (cond
+          ((stringp r)
+           (m-c-guards pfx fn w-s (cdr xs) (cons (cat pfx "assert(am_sdk_s_" fn "(" r ") == " w-s ");\n") acc)))
+          ((and (pairp r) (eq (car r) 'pair))
+           (m-exact "guards pair" (cdr r) 2)
+           (m-c-guards pfx fn w-s (cdr xs)
+             (cons (cat pfx "assert(am_sdk_s_" fn "(" (m-str "guards" (car (cdr r))) ") == " w-s
+                        " && am_sdk_s_" fn "(" (m-str "guards" (car (cdr (cdr r)))) ") == " w-s ");\n") acc)))
+          (t (error "guards: expected string or (pair a1 a2)"))))))
+  (def- m-c-cov (pfx lim cond-s lbl arr style)
+    (if (not (numberp lim)) (error "cov: limit must be int")
+      (let ((head (cat pfx "for (int k = 0; k < " (str lim) "; k++) {\n"))
+            (msg (cat "fprintf(stderr, \"" lbl " coverage " arr "[%d]=%ld\\n\", k, " arr "[k]);")))
+        (cond
+          ((eq style 'inline) (cat head pfx "  if (" cond-s ") { " msg " abort(); }\n" pfx "}\n"))
+          ((eq style 'same)
+           (cat head pfx "  if (" cond-s ") {\n" pfx "    " msg " abort();\n" pfx "  }\n" pfx "}\n"))
+          ((eq style 'split)
+           (cat head pfx "  if (" cond-s ") {\n" pfx "    " msg "\n" pfx "    abort();\n" pfx "  }\n" pfx "}\n"))
+          (t (error "cov: style must be 'inline, 'same, or 'split"))))))
+
+  (def- m-c11-row (row)
+    (if (not (pairp row)) (error "c11-src: row must be a list")
+      (let ((tag (car row)) (a (cdr row)))
+        (cond
+          ((eq tag 'lns) (m-atleast "c11-src lns" a 2) (m-lns (m-spaces (car a)) (cdr a) nil))
+          ((eq tag 'asserts) (m-atleast "c11-src asserts" a 2) (m-c-asserts (m-spaces (car a)) (cdr a) nil))
+          ((eq tag 'guards)
+           (m-atleast "c11-src guards" a 4)
+           (m-c-guards (m-spaces (car a)) (m-str "guards" (car (cdr a)))
+             (m-atom "guards" (car (cdr (cdr a)))) (cdr (cdr (cdr a))) nil))
+          ((eq tag 'fail)
+           (m-exact "c11-src fail" a 4)
+           (let ((p (m-spaces (car a))))
+             (cat p "if (" (m-str "fail" (car (cdr a))) ") {\n" p "  fprintf(stderr, \""
+                  (m-str "fail" (car (cdr (cdr a)))) "\", " (m-str "fail" (car (cdr (cdr (cdr a)))))
+                  ");\n" p "  abort();\n" p "}\n")))
+          ((eq tag 'cov)
+           (m-exact "c11-src cov" a 6)
+           (let* ((a1 (cdr a)) (a2 (cdr a1)) (a3 (cdr a2)) (a4 (cdr a3)) (q (car (cdr a4)))
+                  (st (if (and (pairp q) (eq (car q) 'quote)) (progn (m-exact "cov" (cdr q) 1) (car (cdr q))) q)))
+             (m-c-cov (m-spaces (car a)) (car a1) (m-str "cov" (car a2))
+               (m-str "cov" (car a3)) (m-str "cov" (car a4)) st)))
+          (t (error (cat "c11-src: unknown tag " (str tag))))))))
+
+  ;; Hygienic, fail-closed C11 fixture builder (compile-time folded).
+  (defmacro c11-src (&rest rows) (m-nonempty "c11-src" rows) (m-fold-src nil rows nil nil))
+
+  ;; JVM DSL helpers: Wave 3 options (duplicate-rejected), backend ops table, ok-log, ImageView overrides.
+  (def- m-join-ints (xs acc)
+    (if (null xs) (bytes-concat (reverse acc))
+      (let ((s (m-atom "ids" (car xs))))
+        (m-join-ints (cdr xs) (if (null acc) (cons s acc) (cons s (cons ", " acc)))))))
+  (def- m-opt-get (opts key defval)
+    (cond ((null opts) defval) ((or (not (pairp opts)) (null (cdr opts))) (error "w3-fn: malformed option list"))
+          ((eq (car opts) key) (car (cdr opts))) (t (m-opt-get (cdr (cdr opts)) key defval))))
+  (def- m-w3-opts (opts seen acc)
+    (cond
+      ((null opts) (bytes-concat (reverse acc)))
+      ((or (not (pairp opts)) (null (cdr opts))) (error "w3-fn: malformed option list"))
+      (t
+       (let* ((k (car opts)) (v (car (cdr opts))) (rest (cdr (cdr opts)))
+              (fl (m-alookup k (m-w3-flag-table))) (ar (m-alookup k (m-w3-arr-table))))
+         (if (m-memq k seen) (error (cat "w3-fn: duplicate option " (str k)))
+           (let ((seen1 (cons k seen)))
+             (cond
+               ((or (eq k ':unchecked) (eq k ':final-cache)) (m-bool (str k) v) (m-w3-opts rest seen1 acc))
+               (fl (m-bool (str k) v) (m-w3-opts rest seen1 (if (eq v 't) (cons (cdr fl) acc) acc)))
+               (ar (m-w3-opts rest seen1 (cons (cat (car (cdr ar)) (m-atom (str k) v) (car (cdr (cdr ar)))) acc)))
+               ((eq k ':ids)
+                (m-nonempty "w3-fn :ids" v)
+                (m-w3-opts rest seen1
+                  (cons (cat "    for (int id : new int[] {" (m-join-ints v nil)
+                             "}) {\n      b.createView(id, AmProtocol.VIEW_IMAGE);\n"
+                             "      b.setFrame(id, 0, 0, 160, 160);\n    }\n") acc)))
+               ((eq k ':ids-range)
+                (m-exact "w3-fn :ids-range" v 2)
+                (m-w3-opts rest seen1
+                  (cons (cat "    for (int id = " (m-atom ":ids-range" (car v)) "; id <= "
+                             (m-atom ":ids-range" (car (cdr v)))
+                             "; id++) {\n      b.createView(id, AmProtocol.VIEW_IMAGE);\n"
+                             "      b.setFrame(id, 0, 0, 160, 160);\n    }\n") acc)))
+               (t (error (cat "w3-fn: unknown option " (str k)))))))))))
+
+  (def- m-j-op (pfx var op)
+    (if (not (pairp op)) (error "ops: row must be a list")
+      (let* ((tag (car op)) (a (cdr op)) (op0 (m-alookup tag (m-op0-table))))
+        (cond
+          (op0 (m-exact (str tag) a 0) (cat pfx (if (car (cdr op0)) var "") (cdr (cdr op0))))
+          ((eq tag 'photo)
+           (m-exact "photo" a 2)
+           (cat pfx var ".setPropString(" (m-atom "photo" (car a)) ", AmProtocol.PROP_ASSET_ID, \"photo_"
+                (m-atom "photo" (car (cdr a))) "\");\n"))
+          ((eq tag 'asset)
+           (m-exact "asset" a 2)
+           (cat pfx var ".setPropString(" (m-atom "asset" (car a)) ", AmProtocol.PROP_ASSET_ID, "
+                (m-str "asset" (car (cdr a))) ");\n"))
+          ((eq tag 'prop-s)
+           (m-exact "prop-s" a 3)
+           (cat pfx var ".setPropString(" (m-atom "prop-s" (car a)) ", AmProtocol.PROP_"
+                (m-str "prop-s" (car (cdr a))) ", " (m-str "prop-s" (car (cdr (cdr a)))) ");\n"))
+          ((eq tag 'prop-i)
+           (m-exact "prop-i" a 3)
+           (cat pfx var ".setPropInt(" (m-atom "prop-i" (car a)) ", AmProtocol.PROP_"
+                (m-str "prop-i" (car (cdr a))) ", " (m-atom "prop-i" (car (cdr (cdr a)))) ");\n"))
+          ((eq tag 'mk)
+           (m-exact "mk" a 2)
+           (cat pfx var ".createView(" (m-atom "mk" (car a)) ", AmProtocol.VIEW_"
+                (m-str "mk" (car (cdr a))) ");\n"))
+          ((eq tag 'frame)
+           (m-exact "frame" a 3)
+           (cat pfx var ".setFrame(" (m-atom "frame" (car a)) ", 0, 0, " (m-atom "frame" (car (cdr a)))
+                ", " (m-atom "frame" (car (cdr (cdr a)))) ");\n"))
+          ((eq tag 'img)
+           (m-exact "img" a 1)
+           (let ((id (m-atom "img" (car a))))
+             (cat pfx var ".createView(" id ", AmProtocol.VIEW_IMAGE);\n"
+                  pfx var ".setFrame(" id ", 0, 0, 160, 160);\n")))
+          ((eq tag 'commit)
+           (m-exact "commit" a 1)
+           (let ((x (car a)))
+             (cat pfx var ".onCommitPublished(1L, 1L, " (if (numberp x) (cat (str x) "L") (m-str "commit" x)) ");\n")))
+          ((eq tag 'destroy) (m-exact "destroy" a 1) (cat pfx var ".destroyView(" (m-atom "destroy" (car a)) ");\n"))
+          ((eq tag 'bind)
+           (m-exact "bind" a 4)
+           (cat pfx var ".bindEvent(" (m-atom "bind" (car a)) ", AmProtocol.EV_" (m-str "bind" (car (cdr a)))
+                ", " (m-atom "bind" (car (cdr (cdr a)))) ", " (m-atom "bind" (car (cdr (cdr (cdr a))))) ");\n"))
+          ((eq tag 'seed)
+           (m-exact "seed" a 3)
+           (cat pfx (m-str "seed" (car a)) " = seed(cache, recOf(" var ", " (m-atom "seed" (car (cdr a)))
+                ").pendingImageKey, " (m-bool "seed" (car (cdr (cdr a)))) ");\n"))
+          ((eq tag 'photo-seed)
+           (m-exact "photo-seed" a 4)
+           (let ((lhs (m-str "photo-seed" (car a))) (id (m-atom "photo-seed" (car (cdr a))))
+                 (num (m-atom "photo-seed" (car (cdr (cdr a))))) (hb (m-bool "photo-seed" (car (cdr (cdr (cdr a)))))))
+             (cat pfx var ".setPropString(" id ", AmProtocol.PROP_ASSET_ID, \"photo_" num "\");\n"
+                  pfx lhs " = seed(cache, recOf(" var ", " id ").pendingImageKey, " hb ");\n")))
+          ((eq tag 'chk)
+           (m-exact "chk" a 2)
+           (cat pfx "chk(" (m-str "chk" (car a)) ", \"" (m-str "chk" (car (cdr a))) "\");\n"))
+          (t (error (cat "ops: unknown op " (str tag))))))))
+
+  (def- m-j-ops (pfx var xs acc)
+    (if (null xs) (bytes-concat (reverse acc)) (m-j-ops pfx var (cdr xs) (cons (m-j-op pfx var (car xs)) acc))))
+  (def- m-ok-rest (pfx xs acc)
+    (if (null xs) (bytes-concat (reverse acc))
+      (m-ok-rest pfx (cdr xs)
+        (cons (cat pfx "    + \"" (m-str "ok-log" (car xs)) (if (null (cdr xs)) ")\");\n" "\"\n")) acc))))
+  (def- m-ok-log (pfx xs)
+    (m-nonempty "ok-log" xs)
+    (let ((head (cat pfx "System.out.println(\"[OK] test_android_sdk_leaf_s (" (m-str "ok-log" (car xs)))))
+      (if (null (cdr xs)) (cat head ")\");\n") (cat head "\"\n" (m-ok-rest pfx (cdr xs) nil)))))
+  (def- m-iv-methods (mp ms acc)
+    (if (null ms) (bytes-concat (reverse acc))
+      (let ((m (car ms)))
+        (if (or (not (pairp m)) (null (cdr m))) (error "iv-sub: method must be (sig row1 ...)")
+          (m-iv-methods mp (cdr ms)
+            (cons (cat mp "@Override\n" mp "public void " (m-str "iv-sub" (car m)) " {\n"
+                       (m-jvm-rows (cdr m) nil) mp "}\n") acc))))))
+  (def- m-jvm-rows (rows acc)
+    (if (null rows) (bytes-concat (reverse acc)) (m-jvm-rows (cdr rows) (cons (m-jvm-row (car rows)) acc))))
+
+  (def- m-jvm-row (row)
+    (if (not (pairp row)) (error "jvm-src: row must be a list")
+      (let ((tag (car row)) (a (cdr row)))
+        (cond
+          ((eq tag 'lns) (m-atleast "jvm-src lns" a 2) (m-lns (m-spaces (car a)) (cdr a) nil))
+          ((eq tag 'ops)
+           (m-atleast "jvm-src ops" a 3)
+           (m-j-ops (m-spaces (car a)) (m-str "ops" (car (cdr a))) (cdr (cdr a)) nil))
+          ((eq tag 'ok-log) (m-atleast "jvm-src ok-log" a 2) (m-ok-log (m-spaces (car a)) (cdr a)))
+          ((eq tag 'sync)
+           (m-atleast "jvm-src sync" a 2)
+           (let ((p (m-spaces (car a)))) (cat p "synchronized (cache) {\n" (m-jvm-rows (cdr a) nil) p "}\n")))
+          ((eq tag 'try-threw)
+           (m-atleast "jvm-src try-threw" a 3)
+           (let ((p (m-spaces (car a))) (decl (car (cdr a))))
+             (if (not (or (eq decl 't) (null decl))) (error "try-threw: decl-p must be t or nil")
+               (cat p (if (eq decl 't) "boolean " "") "threw = false;\n" p "try {\n"
+                    (m-jvm-rows (cdr (cdr a)) nil) p "} catch (IllegalStateException e) {\n"
+                    p "  threw = true;\n" p "}\n"))))
+          ((eq tag 'hook-run)
+           (m-atleast "jvm-src hook-run" a 3)
+           (let ((p (m-spaces (car a))))
+             (cat p (m-str "hook-run" (car (cdr a))) " = hooked(ctx, armed, new Runnable() {\n"
+                  p "  public void run() {\n" (m-jvm-rows (cdr (cdr a)) nil) p "  }\n" p "});\n")))
+          ((eq tag 'reflect-field)
+           (m-atleast "jvm-src reflect-field" a 4)
+           (let ((p (m-spaces (car a))))
+             (cat p "try {\n" p "  java.lang.reflect.Field f = " (m-str "reflect-field" (car (cdr a)))
+                  ".getDeclaredField(" (m-str "reflect-field" (car (cdr (cdr a)))) ");\n"
+                  p "  f.setAccessible(true);\n" (m-jvm-rows (cdr (cdr (cdr a))) nil)
+                  p "} catch (ReflectiveOperationException e) {\n" p "  throw new AssertionError(e);\n" p "}\n")))
+          ((eq tag 'iv-sub)
+           (m-atleast "jvm-src iv-sub" a 3)
+           (let ((p (m-spaces (car a))))
+             (cat p (m-str "iv-sub" (car (cdr a))) " new android.widget.ImageView(ctx) {\n"
+                  (m-iv-methods (cat p "  ") (cdr (cdr a)) nil) p "};\n")))
+          ((eq tag 'w3-fn)
+           (m-atleast "jvm-src w3-fn" a 3)
+           (let* ((fn (m-str "w3-fn" (car a))) (opts (car (cdr a))) (body (cdr (cdr a)))
+                  (unch (m-opt-get opts ':unchecked nil)) (fc (m-opt-get opts ':final-cache 't))
+                  (opt-s (m-w3-opts opts nil nil)))
+             (cat (if (eq unch 't) "  @SuppressWarnings(\"unchecked\")\n" "")
+                  "  private static void " fn "() {\n    Context ctx = new Context();\n"
+                  "    final AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));\n"
+                  "    b.setProfile(AmProtocol.PROFILE_WAVE3_V1);\n"
+                  "    AndroidWave3ImageLoader loader = (AndroidWave3ImageLoader) field(b, \"imageLoader\");\n    "
+                  (if (eq fc 't) "final " "") "com.alien.touch.AlienImageLruCache cache = loader.getCache();\n"
+                  opt-s (m-jvm-rows body nil) "  }\n")))
+          (t (error (cat "jvm-src: unknown tag " (str tag))))))))
+
+  ;; Hygienic, fail-closed JVM fixture builder (compile-time folded).
+  (defmacro jvm-src (&rest rows) (m-nonempty "jvm-src" rows) (m-fold-src t rows nil nil)))
