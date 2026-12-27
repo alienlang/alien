@@ -1,39 +1,1849 @@
 {
-  "schema": "alien_ml_p1b_b2b_pipelines_pure_aln_v1",
-  "date_utc": "2026-12-20T13:06:46Z",
-  "benchmark_status": "provisional_offline_host_pytorch",
+  "schema": "alien_ml_p1b_b2b_pipelines_pure_aln_v2",
+  "date_utc": "2026-12-27T16:07:06Z",
+  "benchmark_status": "certified_public_pypi_pytorch",
   "gpu": "NVIDIA PG509-210",
   "compute_capability": "sm_80",
   "sm_count": 108,
   "total_memory_gib": 79.25,
-  "gpu_uuid": "07c134b4-1181-a675-4a91-0f481ec0b35e",
-  "pytorch": "2.17.0a0",
-  "pytorch_build_note": "Offline host PyTorch build (provisional until rerun on a pinned public PyPI PyTorch wheel).",
-  "cuda": "13.3.0",
-  "provenance": {"source_manifest_sha256":"d3b34a32a9f1894c0bcaf58589ab77fd6ed8f4631a8c38e7f4af2021cd82010d","closure_manifest_sha256":"732ccc009bac65d1dc17fe4d4697aa2bcefad376ab30ecb36d974346f45f5dc8","binary_manifest_sha256":"22c41f9edc860567e500cc3bd5e28c6b71422aa52e498fd555cd70537ead8a89","runner_sha256":"4ac4030c426cd6af58d5cf380d80ad8bb4164ad11042ee39061843c5846962cb","manifest_verified_mode":"checkout"},
-  "protocol": "15 trials x 20 reps queued async CUDA-event CUDA-Graph replay timing (PLAN_CG_PATCH + rt-plan-run-async) vs eager PyTorch CUDA Graphs (no torch.compile; stride-8-aligned fused aten._scaled_dot_product_efficient_attention with zero math fallback on recsys_e2e and recsys_fullstack, torch.optim.AdamW(fused=True, capturable=True) on recsys_fullstack_v2 train); 1000-sample bootstrap 95% CI; whole-tensor float64 rel-L2 parity verified directly from post-replay zeroed-buffer CUDA-Graph outputs.",
-  "summary": {"total_cells":15,"wins":15,"ties":0,"active_wip":0,"win_rate":"15/15 (100.0%)"},
+  "pci_bus_id": "00000000:04:00",
+  "pytorch": "2.11.0+cu128",
+  "cuda": "12.8",
+  "triton": "3.6.0",
+  "tf32_enabled": false,
+  "torch_wheel": {
+    "dist_origin": "official_pytorch_cu128_wheel_installed_dist_info",
+    "provenance_note": "Raw-byte hashes of installed dist-info RECORD/METADATA/WHEEL files; original .whl archives are not retained after pip install.",
+    "torch_version": "2.11.0+cu128",
+    "dist_name": "torch==2.11.0+cu128",
+    "wheel_tags": [
+      "cp314-cp314-manylinux_2_28_x86_64"
+    ],
+    "installer": "pip",
+    "installed_record_raw_sha256": "a0c826b8c5aed89b960757d2f79b8a8acc0aa4fdf6179cf62075e87eddaf4748",
+    "dist_info_metadata_sha256": "de881a744ff66b27fffc338c1624660cf7c87d3019574ad71e3dda886b2a172b",
+    "dist_info_wheel_file_sha256": "31dd866a935a959679b86804364abd496557a1837c86126738913ea64c75750d",
+    "triton": {
+      "dist_name": "triton==3.6.0",
+      "wheel_tags": [
+        "cp314-cp314-manylinux_2_27_x86_64",
+        "cp314-cp314-manylinux_2_28_x86_64"
+      ],
+      "installer": "pip",
+      "installed_record_raw_sha256": "ee725021eb9d308e3aeca418320e2b20ed1c42e6f3b5ef4176d67f520a9c1245",
+      "dist_info_metadata_sha256": "5c9071db9b057bec89cd6d7f76f61e5f28a5e8d3717ff6c85420cf8015ee0321",
+      "dist_info_wheel_file_sha256": "0c03cf8555af1aae4119514b828f4abe6c5b688c2d6172304a5145b78e6bb3bf"
+    }
+  },
+  "interleaving": {
+    "schedule": "6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 12 exposures)",
+    "rounds": 6,
+    "round_order": [
+      "PT->ALN",
+      "ALN->PT",
+      "PT->ALN",
+      "ALN->PT",
+      "PT->ALN",
+      "ALN->PT"
+    ],
+    "trials_per_round": 5,
+    "pooled_trials": 30,
+    "warmup_replays": 20,
+    "reps_per_trial": 20,
+    "ci_method": "paired_block_bootstrap_2000"
+  },
+  "clock_telemetry": {
+    "pre_stabilization_mhz": 1140,
+    "round_start_mhz": [1140, 1140, 1410, 1140, 1410, 1140],
+    "round_end_mhz": [1140, 1410, 1140, 1410, 1140, 1410]
+  },
+  "fresh_inductor_cache": true,
+  "provenance": {
+    "implementation": "0 non-.aln LOC growth under ext/ml/; composes 3 to 9 Pure-Alien (.aln -> PTX) RecSys modules with cuBLASLt projection/DCN GEMMs inside one PLAN_CREATE CUDA Graph per cell (all 15 cells tagged arch_ptx+cublaslt with pure_alien_gpu=false).",
+    "reproduce_build": "make ml-runtime && ./build/alien --lib-dir lib --lib-dir lib/ml/cuda_recsys_mods --lib-dir lib/ml/cuda_ops_mods --lib-dir lib/ml/cuda_rank_mods --lib-dir lib/ml/cuda_attn_mods --lib-dir lib/ptx_mods --file bench/ml/bench_p1b_b2b_pipelines_pure_aln.aln --bin <out>",
+    "closure_scope": "14 selected Batch-2B files (11 kernel modules plus pipeline benchmark driver, Python orchestrator/reducer, and sanitizer cert driver); compiled executables alien-ml-rt, bench_p1b_b2b_pipelines_pure_aln, and cert_p1b_b2b are independently bound by whole-binary SHA-256 across bins-dir, checkout, raw captures, and Gate M receipts.",
+    "source_count": 11,
+    "closure_count": 14,
+    "source_manifest_sha256": "e7d70826db9b8c102196872cb214fe56ad949c137a7932e6e4085fb582799e73",
+    "closure_manifest_sha256": "867d88253fe39c7a5f4554f69dadd824df2b4c87e6e0f8bece960f5195dc676e",
+    "binary_manifest_sha256": "34f7d310d125cebfb402a64a57b3db5857271e529dd277e3391104b81e8f951c",
+    "runner_sha256": "d34b9a43dd6dc30e2043602f12cdd8f13460a41f5199aa137825f435e988e386",
+    "binary_files": {
+      "alien-ml-rt": "1c4f03fc618f06aa4afc9bd15566aadc996a7c2fa90aec46f917ee6a330ec77c",
+      "bench_p1b_b2b_pipelines_pure_aln": "e4a923db3989d162530ee8798fc07859ae4ea8375a37c969e4c0e24c2deb27dc",
+      "cert_p1b_b2b": "bd787a33ab9202b390d287ae0597bc401d7f4b985919bf060edd3127e43828e9"
+    },
+    "source_files": {
+      "lib/ml/cuda_attn_mods/cuda_fused_swiglu.aln": "a4dc8a4e1d41dea08cd0532ce2d2de9e08270acd2f7c80a6dbaf80c6c37415ab",
+      "lib/ml/cuda_rank_mods/cuda_ple.aln": "204a4828e10d40b4845bc1f07941c7e47da2b1067461cb3a83631a222fde6330",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn.aln": "759d4c8a3250c5a9042a620412092b32be85a6d31259094ee3c4309c25649fb1",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn_tc.aln": "0dd9a6260a9794ad8aa5092d998cba40ffc970b25631875a6a6d6455918cfb34",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln": "86232647259082393f8d5b6e39a0fe445f2aa15d405182fd79ecec90cb5594b0",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_cross.aln": "c6eb40ec3ac42674e781839651947b43183651d26c4e82de58d54d49a7320b1e",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln": "e04297e7b4a83a46219f31e2b9dd88a35ac66e4f4b3c23928a02bead5df0abbc",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_hstu.aln": "68dc83f8c7eef5eaf8a194a263a128dba6708dd6c53ccf19f0305233517c1a36",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln": "5b9548a3903ae484cbe065bb484e80f78b7cfb969081db1fcad7437453e2db5c",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_mmoe.aln": "df31e437548b495de1ca8fdacc042b4c4e85baa6d36bd72e61bae299af7044b1",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln": "43bfe2c95fd36eaf50fd5ce1a2bb250d53c7e14b2bd5740d248681acdf305798"
+    },
+    "closure_files": {
+      "bench/ml/bench_p1b_b2b_pipelines_pt.py": "d34b9a43dd6dc30e2043602f12cdd8f13460a41f5199aa137825f435e988e386",
+      "bench/ml/bench_p1b_b2b_pipelines_pure_aln.aln": "33642bc77eebf6eb8f5a45f64d3cea15450a0d38b67260d4431fe5477edf1111",
+      "bench/ml/test_p1b_b2b_pure_aln_cert.aln": "8d68c901c057b3a041d2939cbf7413d6d2350914d3bfcc46c974956ef953d051",
+      "lib/ml/cuda_attn_mods/cuda_fused_swiglu.aln": "a4dc8a4e1d41dea08cd0532ce2d2de9e08270acd2f7c80a6dbaf80c6c37415ab",
+      "lib/ml/cuda_rank_mods/cuda_ple.aln": "204a4828e10d40b4845bc1f07941c7e47da2b1067461cb3a83631a222fde6330",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn.aln": "759d4c8a3250c5a9042a620412092b32be85a6d31259094ee3c4309c25649fb1",
+      "lib/ml/cuda_recsys_mods/cuda_listwise_attn_tc.aln": "0dd9a6260a9794ad8aa5092d998cba40ffc970b25631875a6a6d6455918cfb34",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_adamw_fused.aln": "86232647259082393f8d5b6e39a0fe445f2aa15d405182fd79ecec90cb5594b0",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_cross.aln": "c6eb40ec3ac42674e781839651947b43183651d26c4e82de58d54d49a7320b1e",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_fused_ln.aln": "e04297e7b4a83a46219f31e2b9dd88a35ac66e4f4b3c23928a02bead5df0abbc",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_hstu.aln": "68dc83f8c7eef5eaf8a194a263a128dba6708dd6c53ccf19f0305233517c1a36",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln": "5b9548a3903ae484cbe065bb484e80f78b7cfb969081db1fcad7437453e2db5c",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_mmoe.aln": "df31e437548b495de1ca8fdacc042b4c4e85baa6d36bd72e61bae299af7044b1",
+      "lib/ml/cuda_recsys_mods/cuda_recsys_sparse_emb.aln": "43bfe2c95fd36eaf50fd5ce1a2bb250d53c7e14b2bd5740d248681acdf305798"
+    }
+  },
+  "raw_capture_sha256": "e0d9364d509f3016ac6599c80491ef4e7b526797f3182445c3cc9eee61fbea13",
+  "protocol": "Combined 15-cell A100 P1-B Batch-2B composed RecSys pipelines (recsys_e2e: 3 serve / 4 train PTX modules; recsys_fullstack: 5 serve / 6 train; recsys_fullstack_v2: 7 serve / 9 train; all paired with cuBLASLt GEMMs): 6 interleaved alternating suite rounds (PT->ALN, ALN->PT x3; 5 trials/round = 30 pooled trials/side; 20 warmup replays; 20 reps/trial; paired-block 2000-resample bootstrap CI; WIN if speedup>=1.03 and ci95_lo>1.0, ACTIVE_WIP if speedup<=0.97 or ci95_hi<1.0, else TIE), allow_tf32=False, live PLAN_INFO cgraph=1 cg_patch=0, ALIEN_ML_LT_TUNE_MIN_HITS=1, fresh empty per-run Inductor/Triton caches, matched 1-to-1 backward weight gradients audited on explicit matrix products before fusion in the actual timed compiled Inductor FX graphs of both torch.compile arms (Alien's recsys_e2e training computes one extra DCN product relative to PyTorch, counting against Alien), recsys_e2e and recsys_fullstack using fused stride-8-aligned aten._scaled_dot_product_efficient_attention, and recsys_fullstack_v2 using a synthetic BHLD-reinterpreted Causal HSTU+RAB composition (contiguous [B*L, H*D] Q/K/V fed directly as [B, H, L, D] without transpose on either side) with in-place AdamW verified across 2 consecutive replays (t=0 -> t=1 -> t=2) on every arm (103 live float64 parity checks on all 6 rounds, observed max_rel_l2=0.011129).",
+  "summary": {
+    "total_cells": 15,
+    "wins": 9,
+    "ties": 1,
+    "active_wip": 5,
+    "win_rate": "9/15 (60.0%)",
+    "geomean_vs_best_pt": 1.1067
+  },
+  "certification": {
+    "pure_alien_gpu": false,
+    "execution_scope": "mixed_pure_alien_ptx_and_cublaslt_pipelines",
+    "module_counts_by_suite": {
+      "recsys_e2e": {
+        "serve": 3,
+        "train": 4
+      },
+      "recsys_fullstack": {
+        "serve": 5,
+        "train": 6
+      },
+      "recsys_fullstack_v2": {
+        "serve": 7,
+        "train": 9
+      }
+    },
+    "parity_checks_verified": 103,
+    "max_parity_rel_l2": 0.011129,
+    "cu_budget": 0,
+    "graph_mechanism": "plan_info_cgraph",
+    "cg_patch": 0,
+    "gate_m_scope_note": "cert_p1b_b2b smoke scope (CUDA Graph capture enabled via rt-set-plan-cgraph, single execution per plan, no repeated timed replay, no cuBLASLt GEMMs; exercises all 10 Pure-Alien PTX pipeline kernel families plus rc_add2; cuBLASLt GEMM stages excluded from smoke to avoid external CUTLASS racecheck noise and parity-verified live across all 103 parity checks on all 6 rounds in bench_p1b_b2b_pipelines_pt.py; verified 4/4 tools 0/0/0/0 on both H100 and A100).",
+    "gate_s_ptxas_12_8_and_13_0": {
+      "status": "PASS",
+      "toolchains": [
+        "12.8",
+        "13.0"
+      ],
+      "ptx_files": 50,
+      "total": 100,
+      "passed": 100,
+      "warns": 0,
+      "stacks": 0,
+      "spills": 0,
+      "fails": 0,
+      "kernels": [
+        "sm_80_alien_hstu_tc_bwd_dkv_bf16_d64",
+        "sm_80_alien_hstu_tc_bwd_dq_bf16_d64",
+        "sm_80_alien_hstu_tc_fwd_bf16_d64",
+        "sm_80_alien_ple_fwd_bf16",
+        "sm_80_alien_rc_add2_bf16",
+        "sm_80_alien_rc_colsum_s2_bf16",
+        "sm_80_alien_rc_cross_bwd_none_bf16",
+        "sm_80_alien_rc_cross_fwd_none_bf16",
+        "sm_80_alien_rl_bce_fb_bf16",
+        "sm_80_alien_rl_stats_reduce_f32",
+        "sm_80_faw_gnorm_s1_bf16",
+        "sm_80_faw_gnorm_s2",
+        "sm_80_faw_step_bf16",
+        "sm_80_fln_bwd_s1_bf16_d256",
+        "sm_80_fln_fwd_bf16_d256",
+        "sm_80_fln_param_s2_bf16",
+        "sm_80_fsg_bwd_bf16",
+        "sm_80_fsg_fwd_bf16",
+        "sm_80_lw_attn_tc_bwd_dkv_bf16_mf_d64",
+        "sm_80_lw_attn_tc_bwd_dq_bf16_mf_d64",
+        "sm_80_lw_attn_tc_fwd_bf16_mf_d64",
+        "sm_80_rmmoe_bwd_bf16",
+        "sm_80_rmmoe_fwd_bf16",
+        "sm_80_rse_bwd_scatter_bf16_sum_d64",
+        "sm_80_rse_fwd_bf16_sum_d64",
+        "sm_90_alien_hstu_tc_bwd_dkv_bf16_d64",
+        "sm_90_alien_hstu_tc_bwd_dq_bf16_d64",
+        "sm_90_alien_hstu_tc_fwd_bf16_d64",
+        "sm_90_alien_ple_fwd_bf16",
+        "sm_90_alien_rc_add2_bf16",
+        "sm_90_alien_rc_colsum_s2_bf16",
+        "sm_90_alien_rc_cross_bwd_none_bf16",
+        "sm_90_alien_rc_cross_fwd_none_bf16",
+        "sm_90_alien_rl_bce_fb_bf16",
+        "sm_90_alien_rl_stats_reduce_f32",
+        "sm_90_faw_gnorm_s1_bf16",
+        "sm_90_faw_gnorm_s2",
+        "sm_90_faw_step_bf16",
+        "sm_90_fln_bwd_s1_bf16_d256",
+        "sm_90_fln_fwd_bf16_d256",
+        "sm_90_fln_param_s2_bf16",
+        "sm_90_fsg_bwd_bf16",
+        "sm_90_fsg_fwd_bf16",
+        "sm_90_lw_attn_tc_bwd_dkv_bf16_mf_d64",
+        "sm_90_lw_attn_tc_bwd_dq_bf16_mf_d64",
+        "sm_90_lw_attn_tc_fwd_bf16_mf_d64",
+        "sm_90_rmmoe_bwd_bf16",
+        "sm_90_rmmoe_fwd_bf16",
+        "sm_90_rse_bwd_scatter_bf16_sum_d64",
+        "sm_90_rse_fwd_bf16_sum_d64"
+      ]
+    },
+    "gate_m_compute_sanitizer": {
+      "status": "PASS",
+      "scope": "cert_p1b_b2b_smoke_cg_patch_0",
+      "gpu": "NVIDIA PG509-210",
+      "compute_capability": "sm_80",
+      "sm_count": 108,
+      "cg_patch": 0,
+      "cert_pass": true,
+      "cert_binary_sha256": "bd787a33ab9202b390d287ae0597bc401d7f4b985919bf060edd3127e43828e9",
+      "rt_binary_sha256": "1c4f03fc618f06aa4afc9bd15566aadc996a7c2fa90aec46f917ee6a330ec77c",
+      "tools": {
+        "memcheck": 0,
+        "racecheck": 0,
+        "initcheck": 0,
+        "synccheck": 0
+      }
+    }
+  },
   "suites": {
     "recsys_e2e": [
-      {"suite":"recsys_e2e","cell":"serve_b16_l20_t8_bf16","mode":"serve","b_req":16,"seq_len":20,"cands":320,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":70.907,"alien_p95_us":75.189,"pt_us":103.406,"pt_p95_us":103.657,"speedup_vs_pt":1.458,"ci95_lo":1.429,"ci95_hi":1.47,"status":"WIN","parity":"PASS","parity_rel_l2":{"logits":0.00472}},
-      {"suite":"recsys_e2e","cell":"serve_b64_l20_t8_bf16","mode":"serve","b_req":64,"seq_len":20,"cands":1280,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":81.408,"alien_p95_us":82.568,"pt_us":125.731,"pt_p95_us":126.248,"speedup_vs_pt":1.544,"ci95_lo":1.527,"ci95_hi":1.562,"status":"WIN","parity":"PASS","parity_rel_l2":{"logits":0.00438}},
-      {"suite":"recsys_e2e","cell":"serve_b256_l20_t8_bf16","mode":"serve","b_req":256,"seq_len":20,"cands":5120,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":125.288,"alien_p95_us":128.128,"pt_us":243.168,"pt_p95_us":243.662,"speedup_vs_pt":1.941,"ci95_lo":1.93,"ci95_hi":1.947,"status":"WIN","parity":"PASS","parity_rel_l2":{"logits":0.004542}},
-      {"suite":"recsys_e2e","cell":"train_b256_l20_t8_bf16","mode":"train","b_req":256,"seq_len":20,"cands":5120,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":413.456,"alien_p95_us":417.913,"pt_us":519.306,"pt_p95_us":520.048,"speedup_vs_pt":1.256,"ci95_lo":1.253,"ci95_hi":1.257,"status":"WIN","parity":"PASS","parity_rel_l2":{"loss":2e-06,"d_wh":0.002853,"d_wq":0.00691,"d_wk":0.006827,"d_wv":0.00321,"d_u0":0.001999,"d_v0":0.001699,"d_b0":0.004381,"d_u1":0.002158,"d_v1":0.001753,"d_b1":0.004134}},
-      {"suite":"recsys_e2e","cell":"train_b512_l20_t8_bf16","mode":"train","b_req":512,"seq_len":20,"cands":10240,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":617.477,"alien_p95_us":624.273,"pt_us":823.586,"pt_p95_us":823.93,"speedup_vs_pt":1.334,"ci95_lo":1.332,"ci95_hi":1.335,"status":"WIN","parity":"PASS","parity_rel_l2":{"loss":2e-06,"d_wh":0.002474,"d_wq":0.006487,"d_wk":0.006445,"d_wv":0.00288,"d_u0":0.001916,"d_v0":0.001387,"d_b0":0.003699,"d_u1":0.001869,"d_v1":0.001524,"d_b1":0.004043}}
+      {
+        "suite": "recsys_e2e",
+        "cell": "serve_b16_l20_t8_bf16",
+        "mode": "serve",
+        "b_req": 16,
+        "seq_len": 20,
+        "cands": 320,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 5120,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 71.004,
+        "alien_p95_us": 82.695,
+        "pt_us": 65.872,
+        "pt_p95_us": 66.451,
+        "pt_best_arm": "compile_default_cudagraph",
+        "pt_eager_cg_us": 98.666,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 98.666,
+            "round_trials_us": [
+              [99.155, 99.054, 99.04, 99.088, 98.971],
+              [98.952, 98.616, 98.638, 100.17, 98.59],
+              [80.531, 79.744, 79.842, 79.749, 80.037],
+              [98.694, 98.694, 98.694, 98.635, 98.574],
+              [80.008, 79.736, 80.08, 79.899, 79.749],
+              [99.312, 99.371, 99.496, 99.341, 99.219]
+            ],
+            "round_medians_us": [99.054, 98.638, 79.842, 98.694, 79.899, 99.341],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 65.872,
+            "round_trials_us": [
+              [66.045, 66.197, 66.234, 66.296, 66.07],
+              [65.882, 66.045, 65.952, 66.221, 65.808],
+              [53.48, 53.36, 53.427, 53.522, 53.464],
+              [65.813, 65.862, 65.907, 65.731, 65.843],
+              [53.731, 53.571, 54.003, 53.371, 53.373],
+              [66.379, 66.603, 66.496, 66.325, 66.395]
+            ],
+            "round_medians_us": [66.197, 65.952, 53.464, 65.843, 53.571, 66.395],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.00472,
+            "replay_max_abs": 0.001953
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 90.111,
+            "round_trials_us": [
+              [90.336, 90.28, 90.307, 90.331, 90.277],
+              [90.302, 90.602, 90.216, 90.306, 89.963],
+              [73.067, 73.005, 72.944, 72.93, 72.978],
+              [90.005, 89.987, 89.894, 89.904, 90.315],
+              [73.178, 72.968, 72.941, 73.091, 73.062],
+              [90.76, 90.821, 90.8, 90.77, 91.043]
+            ],
+            "round_medians_us": [90.307, 90.302, 72.978, 89.987, 73.062, 90.8],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.00455,
+            "replay_max_abs": 0.001953
+          }
+        },
+        "speedup": 0.928,
+        "ci95_lo": 0.746,
+        "ci95_hi": 0.952,
+        "status": "ACTIVE_WIP",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "logits": 0.00472
+        },
+        "max_rel_l2": 0.00472,
+        "alien_trials_us": [71.122, 68.869, 68.725, 70.885, 70.597, 69.118, 68.498, 69.946, 69.547, 69.538, 69.854, 67.64, 68.603, 69.075, 68.549, 70.586, 71.307, 71.494, 75.632, 72.064, 74.722, 71.15, 73.299, 75.096, 74.614, 80.048, 79.314, 83.854, 83.138, 82.154],
+        "pt_trials_us": [66.045, 66.197, 66.234, 66.296, 66.07, 65.882, 66.045, 65.952, 66.221, 65.808, 53.48, 53.36, 53.427, 53.522, 53.464, 65.813, 65.862, 65.907, 65.731, 65.843, 53.731, 53.571, 54.003, 53.371, 53.373, 66.379, 66.603, 66.496, 66.325, 66.395],
+        "alien_round_trials_us": [
+          [71.122, 68.869, 68.725, 70.885, 70.597],
+          [69.118, 68.498, 69.946, 69.547, 69.538],
+          [69.854, 67.64, 68.603, 69.075, 68.549],
+          [70.586, 71.307, 71.494, 75.632, 72.064],
+          [74.722, 71.15, 73.299, 75.096, 74.614],
+          [80.048, 79.314, 83.854, 83.138, 82.154]
+        ],
+        "pt_round_trials_us": [
+          [66.045, 66.197, 66.234, 66.296, 66.07],
+          [65.882, 66.045, 65.952, 66.221, 65.808],
+          [53.48, 53.36, 53.427, 53.522, 53.464],
+          [65.813, 65.862, 65.907, 65.731, 65.843],
+          [53.731, 53.571, 54.003, 53.371, 53.373],
+          [66.379, 66.603, 66.496, 66.325, 66.395]
+        ],
+        "alien_round_medians_us": [70.597, 69.538, 68.603, 71.494, 74.614, 82.154],
+        "pt_round_medians_us": [66.197, 65.952, 53.464, 65.843, 53.571, 66.395]
+      },
+      {
+        "suite": "recsys_e2e",
+        "cell": "serve_b64_l20_t8_bf16",
+        "mode": "serve",
+        "b_req": 64,
+        "seq_len": 20,
+        "cands": 1280,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 20480,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 82.036,
+        "alien_p95_us": 98.049,
+        "pt_us": 71.627,
+        "pt_p95_us": 72.124,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 119.713,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 119.713,
+            "round_trials_us": [
+              [120.85, 120.802, 120.592, 120.376, 120.725],
+              [120.166, 120.408, 120.227, 120.283, 119.962],
+              [98.046, 97.794, 97.485, 97.384, 97.278],
+              [119.981, 119.744, 119.766, 119.702, 119.578],
+              [98.406, 98.21, 98.206, 97.739, 97.603],
+              [119.978, 119.723, 119.59, 119.622, 119.557]
+            ],
+            "round_medians_us": [120.725, 120.227, 97.485, 119.744, 98.206, 119.622],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 80.034,
+            "round_trials_us": [
+              [81.074, 80.403, 80.371, 80.794, 80.546],
+              [80.184, 80.243, 80.173, 80.381, 80.184],
+              [64.933, 64.789, 64.754, 64.755, 65.085],
+              [80.162, 80.158, 79.96, 79.965, 80.456],
+              [64.93, 65.168, 65.149, 65.168, 65.104],
+              [80.157, 80.102, 79.902, 79.949, 79.925]
+            ],
+            "round_medians_us": [80.546, 80.184, 64.789, 80.158, 65.149, 79.949],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.00438,
+            "replay_max_abs": 0.002441
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 71.627,
+            "round_trials_us": [
+              [72.192, 71.99, 72.106, 71.779, 72.048],
+              [72.139, 71.522, 71.87, 71.901, 71.978],
+              [58.099, 58.123, 57.962, 58.064, 58.024],
+              [71.75, 71.691, 71.514, 71.674, 71.586],
+              [58.141, 58.157, 58.062, 58.048, 57.987],
+              [71.894, 71.605, 71.744, 71.626, 71.629]
+            ],
+            "round_medians_us": [72.048, 71.901, 58.064, 71.674, 58.062, 71.629],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.004383,
+            "replay_max_abs": 0.002441
+          }
+        },
+        "speedup": 0.873,
+        "ci95_lo": 0.7,
+        "ci95_hi": 0.902,
+        "status": "ACTIVE_WIP",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "logits": 0.00438
+        },
+        "max_rel_l2": 0.00438,
+        "alien_trials_us": [79.842, 79.619, 78.301, 79.205, 82.08, 82.006, 81.074, 80.47, 81.346, 83.131, 78.317, 77.853, 77.778, 78.01, 78.798, 82.066, 82.619, 81.298, 126.347, 102.131, 84.901, 83.549, 81.782, 83.531, 84.013, 93.059, 90.714, 90.934, 88.813, 89.808],
+        "pt_trials_us": [72.192, 71.99, 72.106, 71.779, 72.048, 72.139, 71.522, 71.87, 71.901, 71.978, 58.099, 58.123, 57.962, 58.064, 58.024, 71.75, 71.691, 71.514, 71.674, 71.586, 58.141, 58.157, 58.062, 58.048, 57.987, 71.894, 71.605, 71.744, 71.626, 71.629],
+        "alien_round_trials_us": [
+          [79.842, 79.619, 78.301, 79.205, 82.08],
+          [82.006, 81.074, 80.47, 81.346, 83.131],
+          [78.317, 77.853, 77.778, 78.01, 78.798],
+          [82.066, 82.619, 81.298, 126.347, 102.131],
+          [84.901, 83.549, 81.782, 83.531, 84.013],
+          [93.059, 90.714, 90.934, 88.813, 89.808]
+        ],
+        "pt_round_trials_us": [
+          [72.192, 71.99, 72.106, 71.779, 72.048],
+          [72.139, 71.522, 71.87, 71.901, 71.978],
+          [58.099, 58.123, 57.962, 58.064, 58.024],
+          [71.75, 71.691, 71.514, 71.674, 71.586],
+          [58.141, 58.157, 58.062, 58.048, 57.987],
+          [71.894, 71.605, 71.744, 71.626, 71.629]
+        ],
+        "alien_round_medians_us": [79.619, 81.346, 78.01, 82.619, 83.549, 90.714],
+        "pt_round_medians_us": [72.048, 71.901, 58.064, 71.674, 58.062, 71.629]
+      },
+      {
+        "suite": "recsys_e2e",
+        "cell": "serve_b256_l20_t8_bf16",
+        "mode": "serve",
+        "b_req": 256,
+        "seq_len": 20,
+        "cands": 5120,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 81920,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 115.63,
+        "alien_p95_us": 131.163,
+        "pt_us": 122.912,
+        "pt_p95_us": 134.791,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 238.537,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 238.537,
+            "round_trials_us": [
+              [239.01, 238.68, 239.224, 239.157, 217.115],
+              [239.034, 238.824, 238.742, 238.787, 239.045],
+              [194.0, 193.838, 193.707, 193.862, 194.216],
+              [239.694, 238.779, 238.354, 238.272, 238.475],
+              [193.885, 193.531, 193.414, 193.918, 193.517],
+              [238.837, 238.661, 238.662, 238.6, 238.267]
+            ],
+            "round_medians_us": [239.01, 238.824, 193.862, 238.475, 193.531, 238.661],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 133.522,
+            "round_trials_us": [
+              [120.598, 121.173, 120.714, 120.882, 120.614],
+              [146.397, 146.024, 146.218, 145.87, 146.154],
+              [118.323, 118.286, 117.878, 117.941, 117.862],
+              [146.218, 146.061, 145.958, 145.957, 145.926],
+              [118.184, 118.056, 118.165, 118.47, 118.33],
+              [146.102, 146.165, 146.11, 146.339, 146.074]
+            ],
+            "round_medians_us": [120.714, 146.154, 117.941, 145.958, 118.184, 146.11],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.004542,
+            "replay_max_abs": 0.003906
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 122.912,
+            "round_trials_us": [
+              [111.645, 111.2, 111.128, 111.411, 111.131],
+              [134.834, 134.566, 134.45, 134.739, 135.059],
+              [109.15, 109.029, 109.014, 108.928, 108.819],
+              [134.651, 134.456, 134.179, 134.486, 134.456],
+              [109.061, 108.95, 108.95, 108.989, 108.786],
+              [134.424, 134.354, 134.477, 134.418, 134.498]
+            ],
+            "round_medians_us": [111.2, 134.739, 109.014, 134.456, 108.95, 134.424],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.00454,
+            "replay_max_abs": 0.003906
+          }
+        },
+        "speedup": 1.063,
+        "ci95_lo": 0.942,
+        "ci95_hi": 1.17,
+        "status": "TIE",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "logits": 0.004542
+        },
+        "max_rel_l2": 0.004542,
+        "alien_trials_us": [115.45, 115.206, 114.691, 114.437, 114.781, 114.426, 115.909, 115.522, 113.944, 113.469, 113.654, 112.747, 114.363, 112.821, 112.49, 118.178, 117.277, 118.054, 117.64, 118.53, 115.955, 116.12, 115.486, 115.738, 117.189, 129.738, 131.592, 134.106, 129.378, 130.638],
+        "pt_trials_us": [111.645, 111.2, 111.128, 111.411, 111.131, 134.834, 134.566, 134.45, 134.739, 135.059, 109.15, 109.029, 109.014, 108.928, 108.819, 134.651, 134.456, 134.179, 134.486, 134.456, 109.061, 108.95, 108.95, 108.989, 108.786, 134.424, 134.354, 134.477, 134.418, 134.498],
+        "alien_round_trials_us": [
+          [115.45, 115.206, 114.691, 114.437, 114.781],
+          [114.426, 115.909, 115.522, 113.944, 113.469],
+          [113.654, 112.747, 114.363, 112.821, 112.49],
+          [118.178, 117.277, 118.054, 117.64, 118.53],
+          [115.955, 116.12, 115.486, 115.738, 117.189],
+          [129.738, 131.592, 134.106, 129.378, 130.638]
+        ],
+        "pt_round_trials_us": [
+          [111.645, 111.2, 111.128, 111.411, 111.131],
+          [134.834, 134.566, 134.45, 134.739, 135.059],
+          [109.15, 109.029, 109.014, 108.928, 108.819],
+          [134.651, 134.456, 134.179, 134.486, 134.456],
+          [109.061, 108.95, 108.95, 108.989, 108.786],
+          [134.424, 134.354, 134.477, 134.418, 134.498]
+        ],
+        "alien_round_medians_us": [114.781, 114.426, 112.821, 118.054, 115.955, 130.638],
+        "pt_round_medians_us": [111.2, 134.739, 109.014, 134.456, 108.95, 134.424]
+      },
+      {
+        "suite": "recsys_e2e",
+        "cell": "train_b256_l20_t8_bf16",
+        "mode": "train",
+        "b_req": 256,
+        "seq_len": 20,
+        "cands": 5120,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 792068,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 397.342,
+        "alien_p95_us": 442.619,
+        "pt_us": 341.736,
+        "pt_p95_us": 414.082,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 517.423,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 517.423,
+            "round_trials_us": [
+              [523.546, 522.221, 522.416, 523.131, 522.438],
+              [629.125, 629.574, 629.814, 629.902, 629.707],
+              [512.054, 512.624, 511.68, 511.31, 511.877],
+              [628.032, 627.792, 627.781, 627.296, 627.574],
+              [512.29, 512.397, 512.61, 511.354, 511.926],
+              [511.723, 510.518, 510.374, 511.054, 510.792]
+            ],
+            "round_medians_us": [522.438, 629.707, 511.877, 627.781, 512.29, 510.792],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 375.383,
+            "round_trials_us": [
+              [377.454, 377.51, 377.757, 377.75, 377.008],
+              [447.899, 448.862, 448.232, 447.022, 447.926],
+              [369.354, 369.334, 369.286, 369.459, 369.606],
+              [453.654, 453.774, 453.208, 453.061, 453.09],
+              [373.758, 370.075, 370.098, 369.822, 370.17],
+              [369.315, 369.256, 369.09, 369.234, 369.949]
+            ],
+            "round_medians_us": [377.51, 447.926, 369.354, 453.208, 370.098, 369.256],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.006777,
+            "replay_max_abs": 0.25
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 341.736,
+            "round_trials_us": [
+              [349.648, 349.149, 348.579, 348.738, 349.149],
+              [414.142, 414.122, 414.032, 413.381, 411.776],
+              [341.643, 341.226, 341.437, 341.808, 341.554],
+              [340.395, 340.093, 339.941, 340.04, 340.194],
+              [341.802, 341.894, 341.669, 342.107, 342.301],
+              [341.131, 340.912, 341.243, 341.658, 340.851]
+            ],
+            "round_medians_us": [349.149, 414.032, 341.554, 340.093, 341.894, 341.131],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.006779,
+            "replay_max_abs": 0.25
+          }
+        },
+        "speedup": 0.86,
+        "ci95_lo": 0.801,
+        "ci95_hi": 0.963,
+        "status": "ACTIVE_WIP",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "d_b0": 0.004381,
+          "d_b1": 0.004134,
+          "d_u0": 0.001999,
+          "d_u1": 0.002158,
+          "d_v0": 0.001699,
+          "d_v1": 0.001753,
+          "d_wh": 0.002853,
+          "d_wk": 0.006827,
+          "d_wq": 0.00691,
+          "d_wv": 0.00321,
+          "loss": 2e-06
+        },
+        "max_rel_l2": 0.00691,
+        "alien_trials_us": [394.133, 393.621, 393.99, 394.174, 391.573, 394.568, 397.454, 393.642, 393.098, 395.187, 392.677, 392.52, 393.944, 392.245, 394.202, 414.296, 405.298, 405.128, 409.042, 408.77, 397.434, 400.181, 401.282, 400.858, 397.251, 440.52, 444.848, 438.083, 440.707, 444.184],
+        "pt_trials_us": [349.648, 349.149, 348.579, 348.738, 349.149, 414.142, 414.122, 414.032, 413.381, 411.776, 341.643, 341.226, 341.437, 341.808, 341.554, 340.395, 340.093, 339.941, 340.04, 340.194, 341.802, 341.894, 341.669, 342.107, 342.301, 341.131, 340.912, 341.243, 341.658, 340.851],
+        "alien_round_trials_us": [
+          [394.133, 393.621, 393.99, 394.174, 391.573],
+          [394.568, 397.454, 393.642, 393.098, 395.187],
+          [392.677, 392.52, 393.944, 392.245, 394.202],
+          [414.296, 405.298, 405.128, 409.042, 408.77],
+          [397.434, 400.181, 401.282, 400.858, 397.251],
+          [440.52, 444.848, 438.083, 440.707, 444.184]
+        ],
+        "pt_round_trials_us": [
+          [349.648, 349.149, 348.579, 348.738, 349.149],
+          [414.142, 414.122, 414.032, 413.381, 411.776],
+          [341.643, 341.226, 341.437, 341.808, 341.554],
+          [340.395, 340.093, 339.941, 340.04, 340.194],
+          [341.802, 341.894, 341.669, 342.107, 342.301],
+          [341.131, 340.912, 341.243, 341.658, 340.851]
+        ],
+        "alien_round_medians_us": [393.99, 394.568, 392.677, 408.77, 400.181, 440.707],
+        "pt_round_medians_us": [349.149, 414.032, 341.554, 340.093, 341.894, 341.131]
+      },
+      {
+        "suite": "recsys_e2e",
+        "cell": "train_b512_l20_t8_bf16",
+        "mode": "train",
+        "b_req": 512,
+        "seq_len": 20,
+        "cands": 10240,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 792068,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 598.562,
+        "alien_p95_us": 664.107,
+        "pt_us": 546.652,
+        "pt_p95_us": 548.012,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 818.57,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 818.57,
+            "round_trials_us": [
+              [833.301, 833.502, 832.474, 832.186, 833.414],
+              [979.419, 979.301, 978.877, 978.675, 977.664],
+              [816.099, 816.84, 816.304, 816.112, 817.189],
+              [817.571, 818.65, 818.123, 819.032, 819.109],
+              [818.194, 819.339, 818.163, 818.49, 817.95],
+              [819.182, 817.846, 817.968, 817.99, 817.995]
+            ],
+            "round_medians_us": [833.301, 978.877, 816.304, 818.65, 818.194, 817.99],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 606.4,
+            "round_trials_us": [
+              [605.678, 604.934, 604.446, 604.544, 604.555],
+              [605.787, 605.733, 605.352, 605.475, 605.582],
+              [607.28, 607.558, 607.33, 606.909, 607.277],
+              [606.571, 606.448, 605.757, 605.899, 605.55],
+              [607.93, 607.763, 607.224, 608.275, 607.278],
+              [607.605, 606.394, 606.477, 606.338, 606.406]
+            ],
+            "round_medians_us": [604.555, 605.582, 607.28, 605.899, 607.763, 606.406],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.006452,
+            "replay_max_abs": 0.25
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 546.652,
+            "round_trials_us": [
+              [548.174, 548.134, 547.115, 547.288, 547.862],
+              [546.669, 547.581, 546.173, 545.851, 546.15],
+              [546.061, 545.459, 545.555, 545.522, 545.517],
+              [546.614, 546.659, 546.438, 546.806, 547.459],
+              [547.267, 546.478, 547.534, 546.645, 547.181],
+              [546.744, 545.557, 545.798, 546.16, 546.723]
+            ],
+            "round_medians_us": [547.862, 546.173, 545.522, 546.659, 547.181, 546.16],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.006455,
+            "replay_max_abs": 0.25
+          }
+        },
+        "speedup": 0.913,
+        "ci95_lo": 0.864,
+        "ci95_hi": 0.919,
+        "status": "ACTIVE_WIP",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "d_b0": 0.003699,
+          "d_b1": 0.004043,
+          "d_u0": 0.001916,
+          "d_u1": 0.001869,
+          "d_v0": 0.001387,
+          "d_v1": 0.001524,
+          "d_wh": 0.002474,
+          "d_wk": 0.006445,
+          "d_wq": 0.006487,
+          "d_wv": 0.00288,
+          "loss": 2e-06
+        },
+        "max_rel_l2": 0.006487,
+        "alien_trials_us": [594.838, 594.286, 597.19, 595.912, 595.784, 594.245, 594.546, 595.136, 594.592, 593.218, 592.76, 595.48, 592.79, 595.594, 592.458, 606.635, 607.699, 607.622, 607.147, 606.512, 601.048, 601.334, 602.902, 601.109, 599.934, 666.208, 660.669, 657.853, 661.539, 666.245],
+        "pt_trials_us": [548.174, 548.134, 547.115, 547.288, 547.862, 546.669, 547.581, 546.173, 545.851, 546.15, 546.061, 545.459, 545.555, 545.522, 545.517, 546.614, 546.659, 546.438, 546.806, 547.459, 547.267, 546.478, 547.534, 546.645, 547.181, 546.744, 545.557, 545.798, 546.16, 546.723],
+        "alien_round_trials_us": [
+          [594.838, 594.286, 597.19, 595.912, 595.784],
+          [594.245, 594.546, 595.136, 594.592, 593.218],
+          [592.76, 595.48, 592.79, 595.594, 592.458],
+          [606.635, 607.699, 607.622, 607.147, 606.512],
+          [601.048, 601.334, 602.902, 601.109, 599.934],
+          [666.208, 660.669, 657.853, 661.539, 666.245]
+        ],
+        "pt_round_trials_us": [
+          [548.174, 548.134, 547.115, 547.288, 547.862],
+          [546.669, 547.581, 546.173, 545.851, 546.15],
+          [546.061, 545.459, 545.555, 545.522, 545.517],
+          [546.614, 546.659, 546.438, 546.806, 547.459],
+          [547.267, 546.478, 547.534, 546.645, 547.181],
+          [546.744, 545.557, 545.798, 546.16, 546.723]
+        ],
+        "alien_round_medians_us": [595.784, 594.546, 592.79, 607.147, 601.109, 661.539],
+        "pt_round_medians_us": [547.862, 546.173, 545.522, 546.659, 547.181, 546.16]
+      }
     ],
     "recsys_fullstack": [
-      {"suite":"recsys_fullstack","cell":"fullstack_serve_b16_l20_t26_mmoe8","mode":"serve","b_req":16,"seq_len":20,"cands":320,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":109.619,"alien_p95_us":113.112,"pt_us":137.587,"pt_p95_us":138.198,"speedup_vs_pt":1.255,"ci95_lo":1.252,"ci95_hi":1.263,"status":"WIN","parity":"PASS","parity_rel_l2":{"logits":0.006563}},
-      {"suite":"recsys_fullstack","cell":"fullstack_serve_b64_l20_t26_mmoe8","mode":"serve","b_req":64,"seq_len":20,"cands":1280,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":168.162,"alien_p95_us":172.473,"pt_us":241.349,"pt_p95_us":241.568,"speedup_vs_pt":1.435,"ci95_lo":1.412,"ci95_hi":1.439,"status":"WIN","parity":"PASS","parity_rel_l2":{"logits":0.006408}},
-      {"suite":"recsys_fullstack","cell":"fullstack_serve_b256_l20_t26_mmoe8","mode":"serve","b_req":256,"seq_len":20,"cands":5120,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":332.405,"alien_p95_us":334.492,"pt_us":637.318,"pt_p95_us":638.274,"speedup_vs_pt":1.917,"ci95_lo":1.914,"ci95_hi":1.922,"status":"WIN","parity":"PASS","parity_rel_l2":{"logits":0.00615}},
-      {"suite":"recsys_fullstack","cell":"fullstack_train_b128_l20_t26_mmoe8","mode":"train","b_req":128,"seq_len":20,"cands":2560,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":900.84,"alien_p95_us":905.12,"pt_us":1312.29,"pt_p95_us":1312.938,"speedup_vs_pt":1.457,"ci95_lo":1.454,"ci95_hi":1.458,"status":"WIN","parity":"PASS","parity_rel_l2":{"loss":4e-06,"d_wh":0.004344,"d_w_emb":0.006635}},
-      {"suite":"recsys_fullstack","cell":"fullstack_train_b256_l20_t26_mmoe8","mode":"train","b_req":256,"seq_len":20,"cands":5120,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+aten._scaled_dot_product_efficient_attention","trials":15,"reps":20,"alien_us":1466.456,"alien_p95_us":1472.755,"pt_us":2114.174,"pt_p95_us":2115.068,"speedup_vs_pt":1.442,"ci95_lo":1.439,"ci95_hi":1.442,"status":"WIN","parity":"PASS","parity_rel_l2":{"loss":3e-06,"d_wh":0.003775,"d_w_emb":0.006195}}
+      {
+        "suite": "recsys_fullstack",
+        "cell": "fullstack_serve_b16_l20_t26_mmoe8",
+        "mode": "serve",
+        "b_req": 16,
+        "seq_len": 20,
+        "cands": 320,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 5120,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 107.953,
+        "alien_p95_us": 110.617,
+        "pt_us": 104.587,
+        "pt_p95_us": 105.231,
+        "pt_best_arm": "compile_default_cudagraph",
+        "pt_eager_cg_us": 136.566,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 136.566,
+            "round_trials_us": [
+              [137.133, 136.794, 136.483, 136.155, 135.822],
+              [136.869, 136.8, 136.79, 136.117, 135.749],
+              [136.917, 136.898, 136.584, 136.114, 135.76],
+              [136.453, 136.44, 136.39, 136.042, 135.558],
+              [136.909, 136.806, 136.557, 136.23, 135.864],
+              [137.198, 136.864, 137.17, 137.234, 136.576]
+            ],
+            "round_medians_us": [136.483, 136.79, 136.584, 136.39, 136.557, 137.17],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 104.587,
+            "round_trials_us": [
+              [104.742, 104.587, 104.558, 104.499, 104.555],
+              [104.64, 104.584, 104.472, 104.454, 104.494],
+              [105.235, 104.946, 104.642, 104.61, 104.902],
+              [104.741, 104.622, 104.39, 104.485, 104.342],
+              [104.586, 104.462, 104.466, 104.36, 104.317],
+              [105.227, 105.128, 105.27, 104.898, 104.68]
+            ],
+            "round_medians_us": [104.558, 104.494, 104.902, 104.485, 104.462, 105.128],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.007441,
+            "replay_max_abs": 0.003906
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 116.703,
+            "round_trials_us": [
+              [116.829, 116.734, 116.805, 116.898, 116.722],
+              [116.634, 116.493, 116.557, 116.402, 116.491],
+              [116.995, 117.11, 116.683, 116.682, 116.485],
+              [116.782, 117.067, 117.904, 116.563, 116.461],
+              [116.59, 116.594, 116.614, 116.442, 116.445],
+              [117.72, 118.459, 117.347, 118.149, 117.102]
+            ],
+            "round_medians_us": [116.805, 116.493, 116.683, 116.782, 116.59, 117.72],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.007413,
+            "replay_max_abs": 0.004883
+          }
+        },
+        "speedup": 0.969,
+        "ci95_lo": 0.96,
+        "ci95_hi": 0.984,
+        "status": "ACTIVE_WIP",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "logits": 0.006563
+        },
+        "max_rel_l2": 0.006563,
+        "alien_trials_us": [107.827, 107.464, 105.691, 108.928, 105.622, 110.774, 107.778, 107.958, 109.403, 107.574, 108.392, 107.227, 107.453, 106.259, 106.187, 104.87, 104.563, 106.285, 105.995, 109.526, 109.219, 108.434, 109.424, 107.949, 108.917, 108.643, 108.835, 111.131, 108.098, 110.426],
+        "pt_trials_us": [104.742, 104.587, 104.558, 104.499, 104.555, 104.64, 104.584, 104.472, 104.454, 104.494, 105.235, 104.946, 104.642, 104.61, 104.902, 104.741, 104.622, 104.39, 104.485, 104.342, 104.586, 104.462, 104.466, 104.36, 104.317, 105.227, 105.128, 105.27, 104.898, 104.68],
+        "alien_round_trials_us": [
+          [107.827, 107.464, 105.691, 108.928, 105.622],
+          [110.774, 107.778, 107.958, 109.403, 107.574],
+          [108.392, 107.227, 107.453, 106.259, 106.187],
+          [104.87, 104.563, 106.285, 105.995, 109.526],
+          [109.219, 108.434, 109.424, 107.949, 108.917],
+          [108.643, 108.835, 111.131, 108.098, 110.426]
+        ],
+        "pt_round_trials_us": [
+          [104.742, 104.587, 104.558, 104.499, 104.555],
+          [104.64, 104.584, 104.472, 104.454, 104.494],
+          [105.235, 104.946, 104.642, 104.61, 104.902],
+          [104.741, 104.622, 104.39, 104.485, 104.342],
+          [104.586, 104.462, 104.466, 104.36, 104.317],
+          [105.227, 105.128, 105.27, 104.898, 104.68]
+        ],
+        "alien_round_medians_us": [107.464, 107.958, 107.227, 105.995, 108.917, 108.835],
+        "pt_round_medians_us": [104.558, 104.494, 104.902, 104.485, 104.462, 105.128]
+      },
+      {
+        "suite": "recsys_fullstack",
+        "cell": "fullstack_serve_b64_l20_t26_mmoe8",
+        "mode": "serve",
+        "b_req": 64,
+        "seq_len": 20,
+        "cands": 1280,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 20480,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 153.008,
+        "alien_p95_us": 157.37,
+        "pt_us": 177.924,
+        "pt_p95_us": 178.557,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 239.092,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 239.092,
+            "round_trials_us": [
+              [239.336, 239.222, 239.171, 239.259, 239.245],
+              [239.418, 239.275, 238.933, 239.253, 238.942],
+              [239.096, 238.906, 239.021, 239.192, 238.979],
+              [239.088, 238.928, 239.005, 238.893, 238.776],
+              [238.808, 238.805, 238.712, 238.699, 238.896],
+              [239.746, 239.486, 239.267, 240.101, 241.248]
+            ],
+            "round_medians_us": [239.245, 239.253, 239.021, 238.928, 238.805, 239.746],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 199.49,
+            "round_trials_us": [
+              [199.466, 199.522, 199.52, 199.397, 199.424],
+              [199.565, 199.357, 199.179, 199.15, 199.082],
+              [199.629, 199.981, 199.699, 199.477, 199.194],
+              [200.107, 199.638, 199.27, 199.448, 199.856],
+              [199.502, 199.051, 199.174, 199.477, 199.254],
+              [202.232, 201.19, 201.336, 200.789, 201.106]
+            ],
+            "round_medians_us": [199.466, 199.179, 199.629, 199.638, 199.254, 201.19],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.007153,
+            "replay_max_abs": 0.003906
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 177.924,
+            "round_trials_us": [
+              [178.091, 177.709, 177.933, 178.048, 177.997],
+              [177.402, 177.419, 177.618, 177.262, 177.43],
+              [177.534, 177.387, 177.75, 177.811, 177.517],
+              [178.208, 178.331, 178.507, 178.405, 178.411],
+              [177.915, 178.182, 177.741, 177.915, 177.826],
+              [178.429, 178.397, 178.598, 179.322, 178.448]
+            ],
+            "round_medians_us": [177.997, 177.419, 177.534, 178.405, 177.915, 178.448],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.007161,
+            "replay_max_abs": 0.003906
+          }
+        },
+        "speedup": 1.163,
+        "ci95_lo": 1.152,
+        "ci95_hi": 1.169,
+        "status": "WIN",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "logits": 0.006408
+        },
+        "max_rel_l2": 0.006408,
+        "alien_trials_us": [152.445, 152.522, 152.429, 153.422, 152.142, 153.71, 152.92, 154.117, 156.286, 152.926, 151.874, 151.896, 152.547, 152.877, 153.699, 151.944, 152.555, 152.44, 152.595, 150.384, 155.014, 155.128, 154.36, 154.616, 153.09, 154.323, 153.878, 157.456, 157.266, 157.8],
+        "pt_trials_us": [178.091, 177.709, 177.933, 178.048, 177.997, 177.402, 177.419, 177.618, 177.262, 177.43, 177.534, 177.387, 177.75, 177.811, 177.517, 178.208, 178.331, 178.507, 178.405, 178.411, 177.915, 178.182, 177.741, 177.915, 177.826, 178.429, 178.397, 178.598, 179.322, 178.448],
+        "alien_round_trials_us": [
+          [152.445, 152.522, 152.429, 153.422, 152.142],
+          [153.71, 152.92, 154.117, 156.286, 152.926],
+          [151.874, 151.896, 152.547, 152.877, 153.699],
+          [151.944, 152.555, 152.44, 152.595, 150.384],
+          [155.014, 155.128, 154.36, 154.616, 153.09],
+          [154.323, 153.878, 157.456, 157.266, 157.8]
+        ],
+        "pt_round_trials_us": [
+          [178.091, 177.709, 177.933, 178.048, 177.997],
+          [177.402, 177.419, 177.618, 177.262, 177.43],
+          [177.534, 177.387, 177.75, 177.811, 177.517],
+          [178.208, 178.331, 178.507, 178.405, 178.411],
+          [177.915, 178.182, 177.741, 177.915, 177.826],
+          [178.429, 178.397, 178.598, 179.322, 178.448]
+        ],
+        "alien_round_medians_us": [152.445, 153.71, 152.547, 152.44, 154.616, 157.266],
+        "pt_round_medians_us": [177.997, 177.419, 177.534, 178.405, 177.915, 178.448]
+      },
+      {
+        "suite": "recsys_fullstack",
+        "cell": "fullstack_serve_b256_l20_t26_mmoe8",
+        "mode": "serve",
+        "b_req": 256,
+        "seq_len": 20,
+        "cands": 5120,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 81920,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 321.954,
+        "alien_p95_us": 328.842,
+        "pt_us": 469.348,
+        "pt_p95_us": 470.458,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 637.813,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 637.813,
+            "round_trials_us": [
+              [638.16, 637.499, 637.195, 637.712, 637.043],
+              [637.915, 637.203, 637.56, 638.032, 637.946],
+              [638.282, 638.251, 639.392, 638.97, 638.453],
+              [638.95, 639.083, 638.472, 638.507, 639.11],
+              [637.136, 636.939, 637.47, 637.976, 636.875],
+              [637.053, 636.717, 636.363, 636.67, 636.678]
+            ],
+            "round_medians_us": [637.499, 637.915, 638.453, 638.95, 637.136, 636.678],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 560.956,
+            "round_trials_us": [
+              [561.227, 560.883, 560.982, 561.522, 560.882],
+              [562.027, 561.853, 560.381, 560.534, 560.574],
+              [561.424, 560.97, 560.779, 560.643, 561.07],
+              [561.682, 561.005, 561.411, 561.352, 561.195],
+              [561.821, 560.659, 560.485, 560.373, 560.165],
+              [562.45, 560.491, 560.942, 560.742, 560.195]
+            ],
+            "round_medians_us": [560.982, 560.574, 560.97, 561.352, 560.485, 560.742],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.007024,
+            "replay_max_abs": 0.005859
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 469.348,
+            "round_trials_us": [
+              [468.952, 468.694, 468.616, 469.264, 468.859],
+              [470.632, 469.656, 469.301, 468.96, 468.877],
+              [469.496, 469.512, 469.477, 469.344, 469.021],
+              [470.246, 469.605, 469.877, 469.786, 470.046],
+              [469.92, 469.016, 469.352, 469.832, 472.416],
+              [469.394, 469.298, 469.266, 468.99, 469.288]
+            ],
+            "round_medians_us": [468.859, 469.301, 469.477, 469.877, 469.832, 469.288],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.007029,
+            "replay_max_abs": 0.005859
+          }
+        },
+        "speedup": 1.458,
+        "ci95_lo": 1.452,
+        "ci95_hi": 1.467,
+        "status": "WIN",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "logits": 0.00615
+        },
+        "max_rel_l2": 0.00615,
+        "alien_trials_us": [319.422, 320.645, 319.794, 318.52, 319.158, 325.002, 321.562, 322.734, 325.23, 322.896, 321.925, 319.758, 320.016, 320.68, 318.712, 328.522, 329.104, 322.371, 323.205, 324.898, 322.914, 321.982, 321.509, 322.946, 318.893, 321.992, 319.418, 320.312, 328.144, 329.28],
+        "pt_trials_us": [468.952, 468.694, 468.616, 469.264, 468.859, 470.632, 469.656, 469.301, 468.96, 468.877, 469.496, 469.512, 469.477, 469.344, 469.021, 470.246, 469.605, 469.877, 469.786, 470.046, 469.92, 469.016, 469.352, 469.832, 472.416, 469.394, 469.298, 469.266, 468.99, 469.288],
+        "alien_round_trials_us": [
+          [319.422, 320.645, 319.794, 318.52, 319.158],
+          [325.002, 321.562, 322.734, 325.23, 322.896],
+          [321.925, 319.758, 320.016, 320.68, 318.712],
+          [328.522, 329.104, 322.371, 323.205, 324.898],
+          [322.914, 321.982, 321.509, 322.946, 318.893],
+          [321.992, 319.418, 320.312, 328.144, 329.28]
+        ],
+        "pt_round_trials_us": [
+          [468.952, 468.694, 468.616, 469.264, 468.859],
+          [470.632, 469.656, 469.301, 468.96, 468.877],
+          [469.496, 469.512, 469.477, 469.344, 469.021],
+          [470.246, 469.605, 469.877, 469.786, 470.046],
+          [469.92, 469.016, 469.352, 469.832, 472.416],
+          [469.394, 469.298, 469.266, 468.99, 469.288]
+        ],
+        "alien_round_medians_us": [319.422, 322.896, 320.016, 324.898, 321.982, 321.992],
+        "pt_round_medians_us": [468.859, 469.301, 469.477, 469.877, 469.832, 469.288]
+      },
+      {
+        "suite": "recsys_fullstack",
+        "cell": "fullstack_train_b128_l20_t26_mmoe8",
+        "mode": "train",
+        "b_req": 128,
+        "seq_len": 20,
+        "cands": 2560,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 109282820,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 1017.32,
+        "alien_p95_us": 1032.533,
+        "pt_us": 1164.32,
+        "pt_p95_us": 1165.915,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 1421.92,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 1421.92,
+            "round_trials_us": [
+              [1422.546, 1421.779, 1422.526, 1422.114, 1422.062],
+              [1421.462, 1421.517, 1420.904, 1420.493, 1420.432],
+              [1422.394, 1425.28, 1420.973, 1421.15, 1421.728],
+              [1421.325, 1423.926, 1421.354, 1420.416, 1418.918],
+              [1422.61, 1422.79, 1422.142, 1422.87, 1421.174],
+              [1420.766, 1422.995, 1425.09, 1423.304, 1423.779]
+            ],
+            "round_medians_us": [1422.114, 1420.904, 1421.728, 1421.325, 1422.61, 1423.304],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 1291.808,
+            "round_trials_us": [
+              [1292.634, 1292.206, 1292.555, 1292.669, 1292.81],
+              [1292.259, 1292.525, 1291.566, 1290.962, 1291.072],
+              [1292.4, 1291.027, 1290.933, 1290.714, 1290.795],
+              [1290.893, 1291.112, 1290.725, 1290.038, 1290.138],
+              [1292.594, 1291.992, 1292.419, 1292.202, 1293.112],
+              [1292.013, 1291.456, 1291.624, 1291.318, 1292.077]
+            ],
+            "round_medians_us": [1292.634, 1291.566, 1290.933, 1290.725, 1292.419, 1291.624],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.006927,
+            "replay_max_abs": 0.09375
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 1164.32,
+            "round_trials_us": [
+              [1163.178, 1162.53, 1162.674, 1162.744, 1163.43],
+              [1166.002, 1164.942, 1163.733, 1164.429, 1164.486],
+              [1165.266, 1164.669, 1164.414, 1163.52, 1164.488],
+              [1162.803, 1162.421, 1162.992, 1163.288, 1162.858],
+              [1163.875, 1162.674, 1165.397, 1164.226, 1164.598],
+              [1165.808, 1167.006, 1165.131, 1164.669, 1164.968]
+            ],
+            "round_medians_us": [1162.744, 1164.486, 1164.488, 1162.858, 1164.226, 1165.131],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.006903,
+            "replay_max_abs": 0.070312
+          }
+        },
+        "speedup": 1.144,
+        "ci95_lo": 1.135,
+        "ci95_hi": 1.148,
+        "status": "WIN",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "d_b0": 0.005759,
+          "d_b1": 0.005742,
+          "d_u0": 0.003459,
+          "d_u1": 0.00332,
+          "d_v0": 0.003048,
+          "d_v1": 0.003025,
+          "d_w_emb": 0.006635,
+          "d_wh": 0.004344,
+          "loss": 4e-06
+        },
+        "max_rel_l2": 0.006635,
+        "alien_trials_us": [1020.034, 1023.286, 1017.443, 1013.52, 1014.192, 1033.139, 1035.942, 1030.52, 1025.352, 1025.312, 1013.32, 1014.31, 1017.112, 1012.934, 1012.408, 1027.205, 1026.362, 1021.718, 1020.059, 1031.792, 1014.838, 1015.835, 1016.904, 1015.717, 1013.768, 1023.128, 1020.432, 1017.197, 1015.157, 1016.352],
+        "pt_trials_us": [1163.178, 1162.53, 1162.674, 1162.744, 1163.43, 1166.002, 1164.942, 1163.733, 1164.429, 1164.486, 1165.266, 1164.669, 1164.414, 1163.52, 1164.488, 1162.803, 1162.421, 1162.992, 1163.288, 1162.858, 1163.875, 1162.674, 1165.397, 1164.226, 1164.598, 1165.808, 1167.006, 1165.131, 1164.669, 1164.968],
+        "alien_round_trials_us": [
+          [1020.034, 1023.286, 1017.443, 1013.52, 1014.192],
+          [1033.139, 1035.942, 1030.52, 1025.352, 1025.312],
+          [1013.32, 1014.31, 1017.112, 1012.934, 1012.408],
+          [1027.205, 1026.362, 1021.718, 1020.059, 1031.792],
+          [1014.838, 1015.835, 1016.904, 1015.717, 1013.768],
+          [1023.128, 1020.432, 1017.197, 1015.157, 1016.352]
+        ],
+        "pt_round_trials_us": [
+          [1163.178, 1162.53, 1162.674, 1162.744, 1163.43],
+          [1166.002, 1164.942, 1163.733, 1164.429, 1164.486],
+          [1165.266, 1164.669, 1164.414, 1163.52, 1164.488],
+          [1162.803, 1162.421, 1162.992, 1163.288, 1162.858],
+          [1163.875, 1162.674, 1165.397, 1164.226, 1164.598],
+          [1165.808, 1167.006, 1165.131, 1164.669, 1164.968]
+        ],
+        "alien_round_medians_us": [1017.443, 1030.52, 1013.32, 1026.362, 1015.717, 1017.197],
+        "pt_round_medians_us": [1162.744, 1164.486, 1164.488, 1162.858, 1164.226, 1165.131]
+      },
+      {
+        "suite": "recsys_fullstack",
+        "cell": "fullstack_train_b256_l20_t26_mmoe8",
+        "mode": "train",
+        "b_req": 256,
+        "seq_len": 20,
+        "cands": 5120,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 109282820,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 1580.274,
+        "alien_p95_us": 1592.05,
+        "pt_us": 1878.757,
+        "pt_p95_us": 1883.006,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 2262.436,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 2262.436,
+            "round_trials_us": [
+              [2262.187, 2262.869, 2261.182, 2262.371, 2262.501],
+              [2259.298, 2259.29, 2258.427, 2257.982, 2258.518],
+              [2263.152, 2263.442, 2263.339, 2262.053, 2262.826],
+              [2262.958, 2263.218, 2264.03, 2263.013, 2265.41],
+              [2258.085, 2258.778, 2259.125, 2258.235, 2258.395],
+              [2264.374, 2262.366, 2262.635, 2262.624, 2263.427]
+            ],
+            "round_medians_us": [2262.371, 2258.518, 2263.152, 2263.218, 2258.395, 2262.635],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 2095.047,
+            "round_trials_us": [
+              [2096.674, 2094.723, 2094.384, 2095.091, 2094.65],
+              [2094.283, 2094.659, 2095.35, 2095.547, 2094.938],
+              [2094.584, 2095.89, 2094.875, 2094.824, 2095.067],
+              [2095.027, 2094.03, 2094.712, 2093.984, 2093.976],
+              [2095.613, 2096.421, 2094.883, 2095.397, 2095.606],
+              [2096.432, 2096.8, 2096.341, 2096.949, 2097.461]
+            ],
+            "round_medians_us": [2094.723, 2094.938, 2094.875, 2094.03, 2095.606, 2096.8],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.006519,
+            "replay_max_abs": 0.125
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 1878.757,
+            "round_trials_us": [
+              [1881.448, 1881.549, 1880.226, 1880.31, 1880.515],
+              [1881.237, 1881.051, 1880.466, 1882.827, 1881.186],
+              [1883.691, 1883.152, 1882.45, 1882.674, 1882.238],
+              [1877.288, 1876.592, 1876.568, 1876.326, 1876.789],
+              [1876.741, 1875.784, 1876.192, 1877.053, 1876.704],
+              [1876.21, 1876.254, 1876.142, 1876.499, 1876.024]
+            ],
+            "round_medians_us": [1880.515, 1881.186, 1882.674, 1876.592, 1876.704, 1876.21],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.006512,
+            "replay_max_abs": 0.125
+          }
+        },
+        "speedup": 1.189,
+        "ci95_lo": 1.183,
+        "ci95_hi": 1.193,
+        "status": "WIN",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "d_b0": 0.004573,
+          "d_b1": 0.004424,
+          "d_u0": 0.002979,
+          "d_u1": 0.002984,
+          "d_v0": 0.002633,
+          "d_v1": 0.00269,
+          "d_w_emb": 0.006195,
+          "d_wh": 0.003775,
+          "loss": 3e-06
+        },
+        "max_rel_l2": 0.006195,
+        "alien_trials_us": [1575.266, 1575.378, 1574.576, 1576.53, 1574.675, 1586.496, 1583.358, 1581.122, 1580.058, 1580.594, 1579.048, 1580.49, 1581.098, 1579.958, 1585.866, 1592.062, 1597.677, 1592.035, 1587.053, 1587.6, 1578.592, 1576.402, 1578.784, 1582.112, 1584.234, 1576.293, 1576.899, 1578.837, 1578.931, 1581.557],
+        "pt_trials_us": [1881.448, 1881.549, 1880.226, 1880.31, 1880.515, 1881.237, 1881.051, 1880.466, 1882.827, 1881.186, 1883.691, 1883.152, 1882.45, 1882.674, 1882.238, 1877.288, 1876.592, 1876.568, 1876.326, 1876.789, 1876.741, 1875.784, 1876.192, 1877.053, 1876.704, 1876.21, 1876.254, 1876.142, 1876.499, 1876.024],
+        "alien_round_trials_us": [
+          [1575.266, 1575.378, 1574.576, 1576.53, 1574.675],
+          [1586.496, 1583.358, 1581.122, 1580.058, 1580.594],
+          [1579.048, 1580.49, 1581.098, 1579.958, 1585.866],
+          [1592.062, 1597.677, 1592.035, 1587.053, 1587.6],
+          [1578.592, 1576.402, 1578.784, 1582.112, 1584.234],
+          [1576.293, 1576.899, 1578.837, 1578.931, 1581.557]
+        ],
+        "pt_round_trials_us": [
+          [1881.448, 1881.549, 1880.226, 1880.31, 1880.515],
+          [1881.237, 1881.051, 1880.466, 1882.827, 1881.186],
+          [1883.691, 1883.152, 1882.45, 1882.674, 1882.238],
+          [1877.288, 1876.592, 1876.568, 1876.326, 1876.789],
+          [1876.741, 1875.784, 1876.192, 1877.053, 1876.704],
+          [1876.21, 1876.254, 1876.142, 1876.499, 1876.024]
+        ],
+        "alien_round_medians_us": [1575.266, 1581.122, 1580.49, 1592.035, 1578.784, 1578.837],
+        "pt_round_medians_us": [1880.515, 1881.186, 1882.674, 1876.592, 1876.704, 1876.21]
+      }
     ],
     "recsys_fullstack_v2": [
-      {"suite":"recsys_fullstack_v2","cell":"fullstack_v2_serve_b16_l64_hstu_swiglu","mode":"serve","b_req":16,"seq_len":64,"cands":1024,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph","trials":15,"reps":20,"alien_us":189.554,"alien_p95_us":194.791,"pt_us":297.754,"pt_p95_us":298.054,"speedup_vs_pt":1.571,"ci95_lo":1.542,"ci95_hi":1.591,"status":"WIN","parity":"PASS","parity_rel_l2":{"logits":0.009339}},
-      {"suite":"recsys_fullstack_v2","cell":"fullstack_v2_serve_b64_l64_hstu_swiglu","mode":"serve","b_req":64,"seq_len":64,"cands":4096,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph","trials":15,"reps":20,"alien_us":334.574,"alien_p95_us":335.599,"pt_us":698.731,"pt_p95_us":699.325,"speedup_vs_pt":2.088,"ci95_lo":2.084,"ci95_hi":2.09,"status":"WIN","parity":"PASS","parity_rel_l2":{"logits":0.009212}},
-      {"suite":"recsys_fullstack_v2","cell":"fullstack_v2_serve_b128_l64_hstu_swiglu","mode":"serve","b_req":128,"seq_len":64,"cands":8192,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph","trials":15,"reps":20,"alien_us":527.275,"alien_p95_us":528.485,"pt_us":1230.262,"pt_p95_us":1231.001,"speedup_vs_pt":2.333,"ci95_lo":2.331,"ci95_hi":2.339,"status":"WIN","parity":"PASS","parity_rel_l2":{"logits":0.009401}},
-      {"suite":"recsys_fullstack_v2","cell":"fullstack_v2_train_b32_l64_hstu_adamw","mode":"train","b_req":32,"seq_len":64,"cands":2048,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+fused_adamw","trials":15,"reps":20,"alien_us":921.856,"alien_p95_us":924.698,"pt_us":1426.515,"pt_p95_us":1719.003,"speedup_vs_pt":1.547,"ci95_lo":1.546,"ci95_hi":1.652,"status":"WIN","parity":"PASS","parity_rel_l2":{"loss":1.2e-05,"d_wh":0.004493,"d_w_emb":0.011086,"d_wgu":0.005018,"w_gu_updated":1e-06,"p_m_updated":0.0,"m_m_updated":0.005018,"delta_p_m":0.004872}},
-      {"suite":"recsys_fullstack_v2","cell":"fullstack_v2_train_b64_l64_hstu_adamw","mode":"train","b_req":64,"seq_len":64,"cands":4096,"arch":"sm_80","kernel_backend":"sm_80_ptx+cublaslt","pt_backend":"eager_cudagraph+fused_adamw","trials":15,"reps":20,"alien_us":1420.909,"alien_p95_us":1423.698,"pt_us":2343.264,"pt_p95_us":2343.797,"speedup_vs_pt":1.649,"ci95_lo":1.648,"ci95_hi":1.651,"status":"WIN","parity":"PASS","parity_rel_l2":{"loss":6e-06,"d_wh":0.00384,"d_w_emb":0.011136,"d_wgu":0.004221,"w_gu_updated":0.0,"p_m_updated":0.0,"m_m_updated":0.00422,"delta_p_m":0.004119}}
+      {
+        "suite": "recsys_fullstack_v2",
+        "cell": "fullstack_v2_serve_b16_l64_hstu_swiglu",
+        "mode": "serve",
+        "b_req": 16,
+        "seq_len": 64,
+        "cands": 1024,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 16384,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 168.366,
+        "alien_p95_us": 171.34,
+        "pt_us": 183.674,
+        "pt_p95_us": 184.022,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 294.361,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 294.361,
+            "round_trials_us": [
+              [294.323, 294.235, 294.509, 294.155, 294.446],
+              [294.235, 294.122, 294.222, 294.027, 294.149],
+              [295.062, 294.749, 294.374, 294.646, 294.592],
+              [294.181, 294.179, 294.184, 294.109, 293.974],
+              [294.347, 294.31, 294.707, 294.794, 295.493],
+              [295.885, 295.482, 294.709, 295.005, 295.139]
+            ],
+            "round_medians_us": [294.323, 294.149, 294.646, 294.179, 294.707, 295.139],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 194.636,
+            "round_trials_us": [
+              [195.013, 194.403, 194.474, 194.818, 194.301],
+              [194.53, 194.477, 194.413, 194.541, 194.275],
+              [194.83, 194.643, 194.738, 194.624, 194.629],
+              [194.744, 194.821, 194.658, 194.603, 195.002],
+              [195.088, 194.534, 194.534, 195.33, 194.595],
+              [194.763, 194.605, 194.826, 195.667, 196.045]
+            ],
+            "round_medians_us": [194.474, 194.477, 194.643, 194.744, 194.595, 194.826],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.010496,
+            "replay_max_abs": 0.011719
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 183.674,
+            "round_trials_us": [
+              [184.064, 183.906, 183.856, 183.842, 183.728],
+              [183.738, 183.624, 183.394, 183.472, 183.571],
+              [183.714, 183.573, 183.53, 183.531, 183.894],
+              [183.824, 183.971, 183.802, 183.864, 183.722],
+              [183.363, 183.538, 183.448, 183.635, 183.621],
+              [184.477, 183.582, 183.702, 183.646, 183.23]
+            ],
+            "round_medians_us": [183.856, 183.571, 183.573, 183.824, 183.538, 183.646],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.010528,
+            "replay_max_abs": 0.011719
+          }
+        },
+        "speedup": 1.091,
+        "ci95_lo": 1.086,
+        "ci95_hi": 1.099,
+        "status": "WIN",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "logits": 0.009357
+        },
+        "max_rel_l2": 0.009357,
+        "alien_trials_us": [169.483, 171.688, 168.08, 167.53, 168.907, 169.299, 168.349, 171.122, 168.416, 168.611, 169.81, 167.018, 167.206, 166.734, 166.813, 169.776, 167.918, 166.598, 167.011, 166.386, 168.595, 167.811, 167.813, 166.586, 167.896, 169.216, 170.131, 171.518, 169.03, 168.384],
+        "pt_trials_us": [184.064, 183.906, 183.856, 183.842, 183.728, 183.738, 183.624, 183.394, 183.472, 183.571, 183.714, 183.573, 183.53, 183.531, 183.894, 183.824, 183.971, 183.802, 183.864, 183.722, 183.363, 183.538, 183.448, 183.635, 183.621, 184.477, 183.582, 183.702, 183.646, 183.23],
+        "alien_round_trials_us": [
+          [169.483, 171.688, 168.08, 167.53, 168.907],
+          [169.299, 168.349, 171.122, 168.416, 168.611],
+          [169.81, 167.018, 167.206, 166.734, 166.813],
+          [169.776, 167.918, 166.598, 167.011, 166.386],
+          [168.595, 167.811, 167.813, 166.586, 167.896],
+          [169.216, 170.131, 171.518, 169.03, 168.384]
+        ],
+        "pt_round_trials_us": [
+          [184.064, 183.906, 183.856, 183.842, 183.728],
+          [183.738, 183.624, 183.394, 183.472, 183.571],
+          [183.714, 183.573, 183.53, 183.531, 183.894],
+          [183.824, 183.971, 183.802, 183.864, 183.722],
+          [183.363, 183.538, 183.448, 183.635, 183.621],
+          [184.477, 183.582, 183.702, 183.646, 183.23]
+        ],
+        "alien_round_medians_us": [168.907, 168.611, 167.018, 167.011, 167.813, 169.216],
+        "pt_round_medians_us": [183.856, 183.571, 183.573, 183.824, 183.538, 183.646]
+      },
+      {
+        "suite": "recsys_fullstack_v2",
+        "cell": "fullstack_v2_serve_b64_l64_hstu_swiglu",
+        "mode": "serve",
+        "b_req": 64,
+        "seq_len": 64,
+        "cands": 4096,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 65536,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 325.031,
+        "alien_p95_us": 333.088,
+        "pt_us": 441.768,
+        "pt_p95_us": 442.951,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 678.34,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 678.34,
+            "round_trials_us": [
+              [678.798, 678.944, 678.528, 677.994, 678.405],
+              [678.912, 678.68, 678.622, 678.571, 678.406],
+              [677.72, 677.595, 677.342, 678.357, 677.515],
+              [678.136, 678.322, 678.698, 678.731, 677.307],
+              [677.654, 677.592, 677.354, 677.45, 677.677],
+              [678.019, 678.787, 679.099, 678.17, 678.614]
+            ],
+            "round_medians_us": [678.528, 678.622, 677.595, 678.322, 677.592, 678.614],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 498.2,
+            "round_trials_us": [
+              [499.39, 499.182, 498.8, 498.84, 499.218],
+              [498.067, 498.032, 498.253, 498.634, 498.483],
+              [498.274, 497.562, 498.229, 497.51, 497.454],
+              [498.086, 497.835, 497.787, 497.258, 497.398],
+              [497.773, 498.128, 498.133, 497.933, 498.171],
+              [498.722, 499.704, 498.941, 498.957, 499.205]
+            ],
+            "round_medians_us": [499.182, 498.253, 497.562, 497.787, 498.128, 498.957],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.010538,
+            "replay_max_abs": 0.015625
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 441.768,
+            "round_trials_us": [
+              [441.51, 441.774, 441.762, 441.843, 441.728],
+              [442.35, 442.178, 442.482, 443.334, 444.341],
+              [441.158, 441.19, 440.765, 440.874, 441.266],
+              [442.432, 442.306, 441.819, 441.816, 441.874],
+              [441.47, 441.864, 442.342, 441.408, 441.066],
+              [441.643, 441.79, 441.581, 440.837, 441.651]
+            ],
+            "round_medians_us": [441.762, 442.482, 441.158, 441.874, 441.47, 441.643],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.010485,
+            "replay_max_abs": 0.013672
+          }
+        },
+        "speedup": 1.359,
+        "ci95_lo": 1.335,
+        "ci95_hi": 1.368,
+        "status": "WIN",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "logits": 0.009175
+        },
+        "max_rel_l2": 0.009175,
+        "alien_trials_us": [322.757, 322.475, 323.528, 325.365, 324.314, 332.64, 333.21, 334.166, 332.938, 332.504, 322.88, 321.675, 322.157, 321.419, 321.571, 325.182, 326.11, 327.571, 323.306, 323.171, 323.174, 322.747, 326.475, 329.914, 326.269, 327.035, 324.88, 322.117, 325.981, 326.195],
+        "pt_trials_us": [441.51, 441.774, 441.762, 441.843, 441.728, 442.35, 442.178, 442.482, 443.334, 444.341, 441.158, 441.19, 440.765, 440.874, 441.266, 442.432, 442.306, 441.819, 441.816, 441.874, 441.47, 441.864, 442.342, 441.408, 441.066, 441.643, 441.79, 441.581, 440.837, 441.651],
+        "alien_round_trials_us": [
+          [322.757, 322.475, 323.528, 325.365, 324.314],
+          [332.64, 333.21, 334.166, 332.938, 332.504],
+          [322.88, 321.675, 322.157, 321.419, 321.571],
+          [325.182, 326.11, 327.571, 323.306, 323.171],
+          [323.174, 322.747, 326.475, 329.914, 326.269],
+          [327.035, 324.88, 322.117, 325.981, 326.195]
+        ],
+        "pt_round_trials_us": [
+          [441.51, 441.774, 441.762, 441.843, 441.728],
+          [442.35, 442.178, 442.482, 443.334, 444.341],
+          [441.158, 441.19, 440.765, 440.874, 441.266],
+          [442.432, 442.306, 441.819, 441.816, 441.874],
+          [441.47, 441.864, 442.342, 441.408, 441.066],
+          [441.643, 441.79, 441.581, 440.837, 441.651]
+        ],
+        "alien_round_medians_us": [323.528, 332.938, 321.675, 325.182, 326.269, 325.981],
+        "pt_round_medians_us": [441.762, 442.482, 441.158, 441.874, 441.47, 441.643]
+      },
+      {
+        "suite": "recsys_fullstack_v2",
+        "cell": "fullstack_v2_serve_b128_l64_hstu_swiglu",
+        "mode": "serve",
+        "b_req": 128,
+        "seq_len": 64,
+        "cands": 8192,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 131072,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 517.599,
+        "alien_p95_us": 527.51,
+        "pt_us": 735.613,
+        "pt_p95_us": 736.823,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 1188.086,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 1188.086,
+            "round_trials_us": [
+              [1188.555, 1188.005, 1187.877, 1188.066, 1188.107],
+              [1187.618, 1186.43, 1185.805, 1185.416, 1185.549],
+              [1188.483, 1188.958, 1186.813, 1188.922, 1186.846],
+              [1186.181, 1186.424, 1192.794, 1188.39, 1186.659],
+              [1188.614, 1188.498, 1188.582, 1188.56, 1187.92],
+              [1189.528, 1188.766, 1188.626, 1188.179, 1187.413]
+            ],
+            "round_medians_us": [1188.066, 1185.805, 1188.483, 1186.659, 1188.56, 1188.626],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 879.219,
+            "round_trials_us": [
+              [878.658, 878.472, 878.819, 878.102, 879.146],
+              [879.021, 878.584, 878.59, 878.405, 878.496],
+              [880.8, 880.094, 879.923, 880.683, 880.366],
+              [878.866, 878.381, 878.971, 878.49, 878.086],
+              [880.107, 880.341, 879.965, 880.131, 880.326],
+              [879.293, 880.128, 879.581, 880.867, 880.637]
+            ],
+            "round_medians_us": [878.658, 878.584, 880.366, 878.49, 880.131, 880.128],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.010693,
+            "replay_max_abs": 0.015625
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 735.613,
+            "round_trials_us": [
+              [735.922, 735.283, 735.894, 736.302, 735.45],
+              [735.554, 735.36, 735.122, 735.181, 734.797],
+              [736.085, 735.789, 735.037, 735.446, 735.672],
+              [736.333, 735.426, 736.331, 735.734, 735.416],
+              [736.589, 736.496, 736.318, 737.55, 736.6],
+              [737.006, 735.046, 735.398, 735.182, 735.437]
+            ],
+            "round_medians_us": [735.894, 735.181, 735.672, 735.734, 736.589, 735.398],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.010696,
+            "replay_max_abs": 0.015625
+          }
+        },
+        "speedup": 1.421,
+        "ci95_lo": 1.404,
+        "ci95_hi": 1.431,
+        "status": "WIN",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "logits": 0.009408
+        },
+        "max_rel_l2": 0.009408,
+        "alien_trials_us": [515.05, 514.294, 513.909, 514.187, 514.811, 516.299, 515.758, 517.274, 513.931, 513.142, 521.354, 519.883, 517.923, 519.797, 519.31, 514.269, 514.717, 513.424, 512.554, 512.045, 527.768, 525.941, 524.338, 525.435, 527.195, 521.699, 521.637, 523.794, 522.246, 539.738],
+        "pt_trials_us": [735.922, 735.283, 735.894, 736.302, 735.45, 735.554, 735.36, 735.122, 735.181, 734.797, 736.085, 735.789, 735.037, 735.446, 735.672, 736.333, 735.426, 736.331, 735.734, 735.416, 736.589, 736.496, 736.318, 737.55, 736.6, 737.006, 735.046, 735.398, 735.182, 735.437],
+        "alien_round_trials_us": [
+          [515.05, 514.294, 513.909, 514.187, 514.811],
+          [516.299, 515.758, 517.274, 513.931, 513.142],
+          [521.354, 519.883, 517.923, 519.797, 519.31],
+          [514.269, 514.717, 513.424, 512.554, 512.045],
+          [527.768, 525.941, 524.338, 525.435, 527.195],
+          [521.699, 521.637, 523.794, 522.246, 539.738]
+        ],
+        "pt_round_trials_us": [
+          [735.922, 735.283, 735.894, 736.302, 735.45],
+          [735.554, 735.36, 735.122, 735.181, 734.797],
+          [736.085, 735.789, 735.037, 735.446, 735.672],
+          [736.333, 735.426, 736.331, 735.734, 735.416],
+          [736.589, 736.496, 736.318, 737.55, 736.6],
+          [737.006, 735.046, 735.398, 735.182, 735.437]
+        ],
+        "alien_round_medians_us": [514.294, 515.758, 519.797, 513.424, 525.941, 522.246],
+        "pt_round_medians_us": [735.894, 735.181, 735.672, 735.734, 736.589, 735.398]
+      },
+      {
+        "suite": "recsys_fullstack_v2",
+        "cell": "fullstack_v2_train_b32_l64_hstu_adamw",
+        "mode": "train",
+        "b_req": 32,
+        "seq_len": 64,
+        "cands": 2048,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 109807652,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 1033.51,
+        "alien_p95_us": 1060.767,
+        "pt_us": 1177.661,
+        "pt_p95_us": 1422.314,
+        "pt_best_arm": "compile_default_cudagraph",
+        "pt_eager_cg_us": 1570.015,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 1570.015,
+            "round_trials_us": [
+              [1565.093, 1565.794, 1565.677, 1565.347, 1565.653],
+              [1901.544, 1902.208, 1633.982, 1567.533, 1569.418],
+              [1570.254, 1569.837, 1572.557, 1569.712, 1571.069],
+              [1570.354, 1567.654, 1569.651, 1570.594, 1569.685],
+              [1893.894, 1893.397, 1894.43, 1782.891, 1564.059],
+              [1570.194, 1571.208, 1569.816, 1569.789, 1570.254]
+            ],
+            "round_medians_us": [1565.653, 1633.982, 1570.254, 1569.685, 1893.397, 1570.194],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 1177.661,
+            "round_trials_us": [
+              [1177.763, 1175.312, 1179.549, 1176.57, 1177.046],
+              [1422.038, 1422.024, 1422.227, 1421.96, 1386.678],
+              [1178.243, 1178.126, 1177.347, 1178.229, 1178.893],
+              [1176.664, 1177.56, 1176.493, 1176.282, 1176.59],
+              [1176.0, 1358.702, 1422.549, 1422.386, 1420.574],
+              [1171.901, 1174.859, 1174.806, 1173.866, 1174.213]
+            ],
+            "round_medians_us": [1177.046, 1422.024, 1178.229, 1176.59, 1420.574, 1174.213],
+            "graph_breaks": 1,
+            "replay_rel_l2": 0.011858,
+            "replay_max_abs": 0.132812
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 1215.12,
+            "round_trials_us": [
+              [1345.434, 1343.946, 1346.467, 1344.477, 1316.376],
+              [1340.146, 1338.322, 1338.858, 1338.4, 1337.782],
+              [1113.216, 1113.838, 1113.566, 1113.864, 1113.584],
+              [1110.131, 1110.019, 1110.197, 1110.445, 1109.25],
+              [1341.219, 1339.747, 1341.387, 1342.629, 1340.896],
+              [1111.712, 1110.659, 1109.488, 1110.614, 1111.526]
+            ],
+            "round_medians_us": [1344.477, 1338.4, 1113.584, 1110.131, 1341.219, 1110.659],
+            "graph_breaks": 1,
+            "replay_rel_l2": 0.011884,
+            "replay_max_abs": 0.128296
+          }
+        },
+        "speedup": 1.139,
+        "ci95_lo": 1.13,
+        "ci95_hi": 1.376,
+        "status": "WIN",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "d_b0": 0.009071,
+          "d_b1": 0.008283,
+          "d_ln_g": 0.003783,
+          "d_u0": 0.010249,
+          "d_u1": 0.010271,
+          "d_v0": 0.010103,
+          "d_v1": 0.010221,
+          "d_w_emb": 0.011129,
+          "d_wgu": 0.005,
+          "d_wh": 0.004545,
+          "delta_p_m": 0.004854,
+          "delta_p_m_s2": 0.004656,
+          "delta_v_m": 7.8e-05,
+          "delta_v_m_s2": 8e-05,
+          "loss": 1e-05,
+          "m_m_updated": 0.005,
+          "m_m_updated_s2": 0.004719,
+          "p_m_updated": 0.0,
+          "p_m_updated_s2": 0.0,
+          "state_s1": 0.0,
+          "state_s2": 0.0,
+          "step_ctx": 2.2e-05,
+          "step_ctx_s2": 7.3e-05,
+          "v_m_updated": 0.0,
+          "v_m_updated_s2": 0.0,
+          "w_gu_updated": 1e-06,
+          "w_gu_updated_s2": 1e-06
+        },
+        "max_rel_l2": 0.011129,
+        "alien_trials_us": [1040.928, 1037.32, 1034.045, 1039.915, 1042.63, 1033.338, 1035.053, 1033.25, 1032.062, 1032.403, 1032.757, 1033.184, 1032.176, 1036.053, 1033.35, 1038.968, 1032.784, 1033.67, 1032.71, 1032.054, 1034.666, 1029.251, 1029.979, 1032.123, 1029.597, 1034.381, 1043.739, 1060.531, 1062.309, 1060.96],
+        "pt_trials_us": [1177.763, 1175.312, 1179.549, 1176.57, 1177.046, 1422.038, 1422.024, 1422.227, 1421.96, 1386.678, 1178.243, 1178.126, 1177.347, 1178.229, 1178.893, 1176.664, 1177.56, 1176.493, 1176.282, 1176.59, 1176.0, 1358.702, 1422.549, 1422.386, 1420.574, 1171.901, 1174.859, 1174.806, 1173.866, 1174.213],
+        "alien_round_trials_us": [
+          [1040.928, 1037.32, 1034.045, 1039.915, 1042.63],
+          [1033.338, 1035.053, 1033.25, 1032.062, 1032.403],
+          [1032.757, 1033.184, 1032.176, 1036.053, 1033.35],
+          [1038.968, 1032.784, 1033.67, 1032.71, 1032.054],
+          [1034.666, 1029.251, 1029.979, 1032.123, 1029.597],
+          [1034.381, 1043.739, 1060.531, 1062.309, 1060.96]
+        ],
+        "pt_round_trials_us": [
+          [1177.763, 1175.312, 1179.549, 1176.57, 1177.046],
+          [1422.038, 1422.024, 1422.227, 1421.96, 1386.678],
+          [1178.243, 1178.126, 1177.347, 1178.229, 1178.893],
+          [1176.664, 1177.56, 1176.493, 1176.282, 1176.59],
+          [1176.0, 1358.702, 1422.549, 1422.386, 1420.574],
+          [1171.901, 1174.859, 1174.806, 1173.866, 1174.213]
+        ],
+        "alien_round_medians_us": [1039.915, 1033.25, 1033.184, 1032.784, 1029.979, 1060.531],
+        "pt_round_medians_us": [1177.046, 1422.024, 1178.229, 1176.59, 1420.574, 1174.213]
+      },
+      {
+        "suite": "recsys_fullstack_v2",
+        "cell": "fullstack_v2_train_b64_l64_hstu_adamw",
+        "mode": "train",
+        "b_req": 64,
+        "seq_len": 64,
+        "cands": 4096,
+        "arch": "sm_80",
+        "kernel_backend": "sm_80_ptx+cublaslt",
+        "graph_mechanism": "plan_info_cgraph",
+        "plan_info_checked": true,
+        "cgraph": 1,
+        "cg_patch": 0,
+        "alien_copied_bytes_per_replay": 109807652,
+        "trials": 30,
+        "reps": 20,
+        "alien_us": 1521.764,
+        "alien_p95_us": 1534.818,
+        "pt_us": 1918.265,
+        "pt_p95_us": 2324.793,
+        "pt_best_arm": "compile_max-autotune-no-cudagraphs_cudagraph",
+        "pt_eager_cg_us": 2494.872,
+        "pt_arms": {
+          "eager_cudagraph": {
+            "status": "ok",
+            "us": 2494.872,
+            "round_trials_us": [
+              [2495.51, 2494.237, 2494.802, 2495.022, 2494.109],
+              [2491.51, 2490.995, 2491.874, 2491.827, 2491.773],
+              [2494.211, 2495.054, 2495.109, 2493.005, 2492.101],
+              [2494.941, 2496.264, 2494.342, 2495.242, 2494.024],
+              [3028.854, 3027.274, 3028.23, 2537.982, 2495.352],
+              [2495.15, 2495.896, 2493.597, 2496.243, 2493.955]
+            ],
+            "round_medians_us": [2494.802, 2491.773, 2494.211, 2494.941, 3027.274, 2495.15],
+            "graph_breaks": 0,
+            "replay_rel_l2": 0.0,
+            "replay_max_abs": 0.0
+          },
+          "compile_default_cudagraph": {
+            "status": "ok",
+            "us": 1994.582,
+            "round_trials_us": [
+              [2421.832, 2271.523, 1995.571, 1993.317, 1990.8],
+              [1994.202, 1994.555, 1994.405, 1994.61, 1994.544],
+              [1992.205, 1992.696, 1991.914, 1991.474, 1992.142],
+              [1994.837, 1995.909, 1995.482, 1997.77, 1996.699],
+              [1996.611, 1995.403, 1995.13, 1994.483, 1994.701],
+              [1994.333, 1994.41, 1995.134, 1994.4, 1994.864]
+            ],
+            "round_medians_us": [1995.571, 1994.544, 1992.142, 1995.909, 1995.13, 1994.41],
+            "graph_breaks": 1,
+            "replay_rel_l2": 0.012,
+            "replay_max_abs": 0.25
+          },
+          "compile_max-autotune-no-cudagraphs_cudagraph": {
+            "status": "ok",
+            "us": 1918.265,
+            "round_trials_us": [
+              [1921.859, 1921.282, 1921.915, 1920.992, 1921.482],
+              [1916.074, 1915.923, 1916.534, 1916.67, 1916.042],
+              [1917.338, 1917.413, 1918.01, 1918.238, 1918.154],
+              [1918.842, 1919.704, 1918.293, 1918.432, 1919.29],
+              [2125.222, 2325.125, 2324.851, 2324.722, 2243.186],
+              [1914.893, 1914.434, 1914.254, 1914.221, 1913.998]
+            ],
+            "round_medians_us": [1921.482, 1916.074, 1918.01, 1918.842, 2324.722, 1914.254],
+            "graph_breaks": 1,
+            "replay_rel_l2": 0.011977,
+            "replay_max_abs": 0.25
+          }
+        },
+        "speedup": 1.261,
+        "ci95_lo": 1.258,
+        "ci95_hi": 1.326,
+        "status": "WIN",
+        "parity_reference": "canonical_eager_cudagraph",
+        "parity_rel_l2": {
+          "d_b0": 0.007189,
+          "d_b1": 0.007003,
+          "d_ln_g": 0.003325,
+          "d_u0": 0.010449,
+          "d_u1": 0.010226,
+          "d_v0": 0.009848,
+          "d_v1": 0.009887,
+          "d_w_emb": 0.011112,
+          "d_wgu": 0.004292,
+          "d_wh": 0.00387,
+          "delta_p_m": 0.004184,
+          "delta_p_m_s2": 0.003885,
+          "delta_v_m": 7.8e-05,
+          "delta_v_m_s2": 7.8e-05,
+          "loss": 7e-06,
+          "m_m_updated": 0.004292,
+          "m_m_updated_s2": 0.003921,
+          "p_m_updated": 0.0,
+          "p_m_updated_s2": 0.0,
+          "state_s1": 0.0,
+          "state_s2": 0.0,
+          "step_ctx": 5.5e-05,
+          "step_ctx_s2": 3e-05,
+          "v_m_updated": 0.0,
+          "v_m_updated_s2": 0.0,
+          "w_gu_updated": 0.0,
+          "w_gu_updated_s2": 1e-06
+        },
+        "max_rel_l2": 0.011112,
+        "alien_trials_us": [1518.301, 1517.739, 1517.699, 1514.92, 1517.501, 1522.677, 1522.733, 1521.803, 1521.626, 1521.19, 1521.178, 1523.656, 1521.725, 1523.234, 1520.382, 1530.493, 1524.933, 1522.266, 1525.398, 1525.64, 1535.006, 1532.858, 1537.824, 1534.589, 1527.294, 1520.398, 1518.141, 1520.456, 1518.907, 1519.802],
+        "pt_trials_us": [1921.859, 1921.282, 1921.915, 1920.992, 1921.482, 1916.074, 1915.923, 1916.534, 1916.67, 1916.042, 1917.338, 1917.413, 1918.01, 1918.238, 1918.154, 1918.842, 1919.704, 1918.293, 1918.432, 1919.29, 2125.222, 2325.125, 2324.851, 2324.722, 2243.186, 1914.893, 1914.434, 1914.254, 1914.221, 1913.998],
+        "alien_round_trials_us": [
+          [1518.301, 1517.739, 1517.699, 1514.92, 1517.501],
+          [1522.677, 1522.733, 1521.803, 1521.626, 1521.19],
+          [1521.178, 1523.656, 1521.725, 1523.234, 1520.382],
+          [1530.493, 1524.933, 1522.266, 1525.398, 1525.64],
+          [1535.006, 1532.858, 1537.824, 1534.589, 1527.294],
+          [1520.398, 1518.141, 1520.456, 1518.907, 1519.802]
+        ],
+        "pt_round_trials_us": [
+          [1921.859, 1921.282, 1921.915, 1920.992, 1921.482],
+          [1916.074, 1915.923, 1916.534, 1916.67, 1916.042],
+          [1917.338, 1917.413, 1918.01, 1918.238, 1918.154],
+          [1918.842, 1919.704, 1918.293, 1918.432, 1919.29],
+          [2125.222, 2325.125, 2324.851, 2324.722, 2243.186],
+          [1914.893, 1914.434, 1914.254, 1914.221, 1913.998]
+        ],
+        "alien_round_medians_us": [1517.699, 1521.803, 1521.725, 1525.398, 1534.589, 1519.802],
+        "pt_round_medians_us": [1921.482, 1916.074, 1918.01, 1918.842, 2324.722, 1914.254]
+      }
     ]
   }
 }

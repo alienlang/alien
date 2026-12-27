@@ -4,9 +4,10 @@
 ;;;
 ;;; Exercises all 10 Pure-Alien PTX modules composed in Batch 2B pipelines (sparse_emb, ple,
 ;;; recsys_cross including rc-add2, listwise_attn, recsys_hstu, recsys_fused_ln, fused_swiglu,
-;;; recsys_mmoe, recsys_loss, and recsys_adamw_fused) on live CUDA with finite-checked non-zero
-;;; output assertions and strict active_handles=0 leak verification under memcheck, racecheck,
-;;; initcheck, and synccheck (--error-exitcode 1).
+;;; recsys_mmoe, recsys_loss, and recsys_adamw_fused) on live CUDA with CUDA Graph capture enabled
+;;; (single execution per plan, no repeated timed replay, no cuBLASLt GEMMs), finite-checked non-zero
+;;; output assertions, and strict active_handles=0 leak verification under memcheck, racecheck,
+;;; initcheck, and synccheck (--error-exitcode 99).
 
 (import str :as s)
 (import sh :as sh)
