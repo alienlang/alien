@@ -11,6 +11,7 @@ _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 class AlienError(RuntimeError): pass
 def raise_err(message): raise AlienError(message)
+def al_str(x): return "nil" if x is None or x is False else ("t" if x is True else str(x))  # str: nil and t keep their Alien spelling, never None or True
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -342,7 +343,7 @@ def random_port() -> Port:
 # Report the launched server's exit status and stderr instead of a backend-specific client error.
 # local
 def server_exit_error(rc: int, err: str):
-    raise RuntimeError(("Remote JIT server exited (rc=" + str(rc) + "): " + err))
+    raise RuntimeError(("Remote JIT server exited (rc=" + al_str(rc) + "): " + err))
 
 # Invokes a client callback against server and client ports while tracking its static effect set.
 # local

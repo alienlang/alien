@@ -232,8 +232,24 @@ template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
   else if constexpr (std::is_floating_point_v<D>) return static_cast<int64_t>(x);
-  else if constexpr (std::is_same_v<D, std::string>) return x.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x));
-  else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? (x.sv.empty() ? int64_t{0} : static_cast<int64_t>(std::stoll(x.sv))) : static_cast<int64_t>(x);
+  else if constexpr (std::is_array_v<std::remove_reference_t<T>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<T>>>, char>)
+    return al_int(std::string_view(x, sizeof(x) - 1));
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) return al_int(std::string_view(x ? x : ""));
+  else if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
+    std::size_t i = 0;
+    while (i < x.size() && (x[i] == ' ' || x[i] == '\t' || x[i] == '\n' || x[i] == '\r')) ++i;
+    const bool neg = i < x.size() && x[i] == '-';
+    if (i < x.size() && (x[i] == '+' || x[i] == '-')) ++i;
+    const uint64_t lim = neg ? 9223372036854775808ULL : 9223372036854775807ULL;
+    uint64_t acc = 0;
+    for (; i < x.size() && x[i] >= '0' && x[i] <= '9'; ++i) {
+      const uint64_t d = static_cast<uint64_t>(x[i] - '0');
+      if (acc > (lim - d) / 10) throw std::overflow_error("al_int: integer exceeds the C++20 view's 64-bit range");
+      acc = acc * 10 + d;
+    }
+    return static_cast<int64_t>(neg ? 0ULL - acc : acc);
+  }
+  else if constexpr (std::is_same_v<D, AlVal>) return x.is_str() ? al_int(x.sv) : static_cast<int64_t>(x);
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_int(*x) : 0;
   else { (void)x; return 0; }
 }
@@ -247,7 +263,11 @@ template <typename T> inline double al_f64(const T& x) {
 template <typename C, typename I> inline auto al_at(const C& c, const I& idx) {
   using D = std::decay_t<C>;
   const int64_t raw = al_int(idx);
-  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
+  if constexpr (std::is_array_v<std::remove_reference_t<C>> && std::is_same_v<std::remove_cv_t<std::remove_extent_t<std::remove_reference_t<C>>>, char>)
+    return al_at(std::string_view(c, sizeof(c) - 1), raw);
+  else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>)
+    return al_at(std::string_view(c ? c : ""), raw);
+  else if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
     const int64_t n = static_cast<int64_t>(c.size());
     const int64_t k = raw < 0 ? raw + n : raw;
     if (k < 0 || k >= n) throw std::out_of_range("al_at");

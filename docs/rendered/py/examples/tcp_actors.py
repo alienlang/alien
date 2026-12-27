@@ -11,6 +11,7 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+def al_str(x): return "nil" if x is None or x is False else ("t" if x is True else str(x))  # str: nil and t keep their Alien spelling, never None or True
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
@@ -150,7 +151,7 @@ def spawn_server(parent: ExecPid, argv: list[str], server_port: Port, client_por
         sys_exec(
             append(
                 argv,
-                ["--call", "run-server", "--args", ("(" + str(server_port) + " " + str(client_port) + ")")]
+                ["--call", "run-server", "--args", ("(" + al_str(server_port) + " " + al_str(client_port) + ")")]
             ),
             ""
         )
@@ -166,7 +167,7 @@ def demo_with_server(argv: list[str]) -> TcpReplyList:
     _worker = spawn(spawn_server, [parent, argv, server_port, client_port])
     early_rc = await_server_exit(200)
     if (not (early_rc is None)):
-        raise RuntimeError(("Actor server exited early with code " + str(early_rc)))
+        raise RuntimeError(("Actor server exited early with code " + al_str(early_rc)))
     else:
         reply = call_client((lambda p: run_client(p)), server_port)
         server_rc = await_server_exit(2000)
