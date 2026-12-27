@@ -1,0 +1,28 @@
+;;; LSB-first bit writer that the WebP tests use to build lossless payloads by hand.
+(module webp_bits_helpers
+  (export BitWr make-bitwr put finish)
+
+  ;; LSB-first bit-writer for constructing adversarial multi-group VP8L payloads (O(1) per byte).
+  (struct BitWr (bytes (list i64)) (acc i64) (nb i64))
+
+  ;; Pushes n LSB-first bits of val into BitWr.
+  (def put ((w BitWr) (val i64) (n i64)) -> BitWr
+    (if (fx<= n 0)
+      w
+      (let* ((acc1 (fxor (bitwr-acc w) (fxshl (fxand val 1) (bitwr-nb w))))
+             (nb1 (fx+ (bitwr-nb w) 1)))
+        (if (fx= nb1 8)
+          (put (make-bitwr (cons acc1 (bitwr-bytes w)) 0 0) (fxshr val 1) (fx- n 1))
+          (put (make-bitwr (bitwr-bytes w) acc1 nb1) (fxshr val 1) (fx- n 1))))))
+
+  ;; Appends a list of byte values into affine !strbuf and returns the resulting string.
+  (def- push-byte-list ((bs (list i64)) (sb !strbuf)) -> str
+    (if (null bs)
+      (strbuf-to-str sb)
+      (push-byte-list (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+  ;; Flushes remaining bits of BitWr to byte boundary in O(N).
+  (def finish ((w BitWr)) -> str
+    (let* ((bs (if (fx> (bitwr-nb w) 0) (cons (bitwr-acc w) (bitwr-bytes w)) (bitwr-bytes w)))
+           (rev (reverse bs)))
+      (push-byte-list rev (strbuf-new (len rev))))))

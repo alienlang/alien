@@ -19,6 +19,7 @@
 (import webp_huffman :as wh)
 (import webp_transform :as wtr)
 (import webp_pixels :as wpx)
+(import webp_bits_helpers :as bw)
 
 ;; ---------------------------------------------------------------------------
 ;; Minimal pure-Alien RFC 6386 Boolean encoder & RIFF/VP8X/ALPH/ANMF builders
@@ -652,46 +653,21 @@
 ;; Group 5: Stage-1 build-work, Stage-2 LUT-work, and LUT-memory-cap rejections
 ;; ---------------------------------------------------------------------------
 
-;; LSB-first bit-writer for constructing adversarial multi-group VP8L payloads (O(1) per byte).
-(struct BitWr (bytes (list i64)) (acc i64) (nb i64))
-
-;; Pushes n LSB-first bits of val into BitWr.
-(def- bw-put ((w BitWr) (val i64) (n i64)) -> BitWr
-  (if (fx<= n 0)
-    w
-    (let* ((acc1 (fxor (bitwr-acc w) (fxshl (fxand val 1) (bitwr-nb w))))
-           (nb1 (fx+ (bitwr-nb w) 1)))
-      (if (fx= nb1 8)
-        (bw-put (make-bitwr (cons acc1 (bitwr-bytes w)) 0 0) (fxshr val 1) (fx- n 1))
-        (bw-put (make-bitwr (bitwr-bytes w) acc1 nb1) (fxshr val 1) (fx- n 1))))))
-
-;; Appends a list of byte values into affine !strbuf and returns the resulting string.
-(def- push-byte-list ((bs (list i64)) (sb !strbuf)) -> str
-  (if (null bs)
-    (strbuf-to-str sb)
-    (push-byte-list (cdr bs) (strbuf-push-byte! sb (car bs)))))
-
-;; Flushes remaining bits of BitWr to byte boundary in O(N).
-(def- bw-finish ((w BitWr)) -> str
-  (let* ((bs (if (fx> (bitwr-nb w) 0) (cons (bitwr-acc w) (bitwr-bytes w)) (bitwr-bytes w)))
-         (rev (reverse bs)))
-    (push-byte-list rev (strbuf-new (len rev)))))
-
 ;; Emits 1,023 length-10 codes followed by lengths 11, 12, 13 and 13.
-(def- bw-mixed-secondary ((w BitWr) (rem i64)) -> BitWr
+(def- bw-mixed-secondary ((w bw/BitWr) (rem i64)) -> bw/BitWr
   (if (fx= rem 0)
-    (bw-put (bw-put (bw-put (bw-put w 2 2) 1 2) 3 2) 3 2)
-    (bw-mixed-secondary (bw-put w 0 2) (fx- rem 1))))
+    (bw/put (bw/put (bw/put (bw/put w 2 2) 1 2) 3 2) 3 2)
+    (bw-mixed-secondary (bw/put w 0 2) (fx- rem 1))))
 
 ;; Checks that a secondary prefix shared by three lengths reserves room for its longest codes.
 (def- test-huff-mixed-secondary () -> i64 !io
-  (let* ((header (bw-put (bw-put (make-bitwr nil 0 0) 0 1) 13 4))
+  (let* ((header (bw/put (bw/put (bw/make-bitwr nil 0 0) 0 1) 13 4))
          ;; 17 code-length entries, with the last four (symbols 10..13) at length 2.
-         (cl (bw-put (bw-put header 0 39) 1170 12))
-         (tree (bw-mixed-secondary (bw-put cl 0 1) 1023))
+         (cl (bw/put (bw/put header 0 39) 1170 12))
+         (tree (bw-mixed-secondary (bw/put cl 0 1) 1023))
          (p (fx+ 57 (fx* 1027 2)))
-         (w (bw-put (bw-put (bw-put (bw-put tree 1023 11) 2047 12) 4095 13) 8191 13))
-         (raw (bw-finish w))
+         (w (bw/put (bw/put (bw/put (bw/put tree 1023 11) 2047 12) 4095 13) 8191 13))
+         (raw (bw/finish w))
          (in (wh/make-bitinput raw (fx+ p 49))))
     (check
       (and (match (wh/read-tree-budget in 0 1027 1031)
@@ -709,13 +685,13 @@
       "mixed secondary Huffman prefix decodes exactly at its LUT budget")))
 
 ;; Writes a 1-symbol simple Huffman tree for symbol s (0..255).
-(def- bw-simple1 ((w BitWr) (sym0 i64)) -> BitWr
+(def- bw-simple1 ((w bw/BitWr) (sym0 i64)) -> bw/BitWr
   (if (fx< sym0 2)
-    (bw-put (bw-put (bw-put w 1 1) 0 2) sym0 1)
-    (bw-put (bw-put (bw-put w 1 1) 2 2) sym0 8)))
+    (bw/put (bw/put (bw/put w 1 1) 0 2) sym0 1)
+    (bw/put (bw/put (bw/put w 1 1) 2 2) sym0 8)))
 
 ;; Writes a normal Huffman tree with n-syms symbols all of length len-v (using small cap = n-tokens).
-(def- bw-uniform-tree ((w BitWr) (n-syms i64) (len-v i64)) -> BitWr
+(def- bw-uniform-tree ((w bw/BitWr) (n-syms i64) (len-v i64)) -> bw/BitWr
   ;; Code length alphabet order: 17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
   ;; Put cl[len-v]=1 and cl[16]=1 (2-symbol CL tree: sym len-v -> bit 0, sym 16 -> bit 1 when len-v < 16).
   ;; Total tokens = 1 (initial len-v) + floor((n-syms - 1)/6) + (1 if rem>=3 else rem).
@@ -723,32 +699,32 @@
          (q6 (fx/ rem0 6))
          (r6 (fxmod rem0 6))
          (ntoks (fx+ 1 (fx+ q6 (if (fx>= r6 3) 1 r6))))
-         (w0 (bw-put w 0 1))
-         (w1 (bw-put w0 15 4))
+         (w0 (bw/put w 0 1))
+         (w1 (bw/put w0 15 4))
          (order (list 17 18 0 1 2 3 4 5 16 6 7 8 9 10 11 12 13 14 15))
          (w2 (bw-cl-lens w1 order len-v))
          ;; small = 1, selector = 4 (bits = 2 + 2*4 = 10, cap = ntoks - 2)
-         (w3 (bw-put (bw-put (bw-put w2 1 1) 4 3) (fx- ntoks 2) 10))
-         (w4 (bw-put w3 0 1)))
+         (w3 (bw/put (bw/put (bw/put w2 1 1) 4 3) (fx- ntoks 2) 10))
+         (w4 (bw/put w3 0 1)))
     (bw-rep16 w4 rem0)))
 
 ;; Writes 19 3-bit code-length-code lengths setting len-v and 16 to length 1, others 0.
-(def- bw-cl-lens ((w BitWr) (ord (list i64)) (len-v i64)) -> BitWr
+(def- bw-cl-lens ((w bw/BitWr) (ord (list i64)) (len-v i64)) -> bw/BitWr
   (if (null ord)
     w
     (let ((c (car ord)))
-      (bw-cl-lens (bw-put w (if (or (fx= c len-v) (fx= c 16)) 1 0) 3) (cdr ord) len-v))))
+      (bw-cl-lens (bw/put w (if (or (fx= c len-v) (fx= c 16)) 1 0) 3) (cdr ord) len-v))))
 
 ;; Emits repeat-16 tokens (code 1 + 2-bit extra for 3..6 copies) plus singles (code 0) for rem symbols.
-(def- bw-rep16 ((w BitWr) (rem i64)) -> BitWr
+(def- bw-rep16 ((w bw/BitWr) (rem i64)) -> bw/BitWr
   (cond
     ((fx<= rem 0) w)
-    ((fx>= rem 6) (bw-rep16 (bw-put (bw-put w 1 1) 3 2) (fx- rem 6)))
-    ((fx>= rem 3) (bw-rep16 (bw-put (bw-put w 1 1) (fx- rem 3) 2) 0))
-    (t (bw-rep16 (bw-put w 0 1) (fx- rem 1)))))
+    ((fx>= rem 6) (bw-rep16 (bw/put (bw/put w 1 1) 3 2) (fx- rem 6)))
+    ((fx>= rem 3) (bw-rep16 (bw/put (bw/put w 1 1) (fx- rem 3) 2) 0))
+    (t (bw-rep16 (bw/put w 0 1) (fx- rem 1)))))
 
 ;; Writes n identical groups where green has 2048 len-11 symbols, R/B/A have 256 len-8, dist has 1-sym simple.
-(def- bw-groups-c11 ((w BitWr) (n i64)) -> BitWr
+(def- bw-groups-c11 ((w bw/BitWr) (n i64)) -> bw/BitWr
   (if (fx<= n 0)
     w
     (let* ((w1 (bw-uniform-tree w 2048 11))
@@ -762,15 +738,15 @@
 ;; and cache_bits = 11, with real 3,904-entry groups for Stage-1 and Stage-2 budget testing.
 (def- mk-multigroup-anim ((n-groups i64) (n-emit-groups i64)) -> str
   ;; 1x1 VP8L header (w=1, h=1, alpha=0, ver=0)
-  (let* ((w0 (make-bitwr nil 0 0))
-         (w1 (bw-put w0 0 1))
+  (let* ((w0 (bw/make-bitwr nil 0 0))
+         (w1 (bw/put w0 0 1))
          ;; color cache: flag=1, cache_bits=11
-         (w2 (bw-put (bw-put w1 1 1) 11 4))
+         (w2 (bw/put (bw/put w1 1 1) 11 4))
          ;; use_meta = 1, huffman_bits = 0 (shift=2 -> 1x1 entropy image)
-         (w3 (bw-put (bw-put w2 1 1) 0 3))
+         (w3 (bw/put (bw/put w2 1 1) 0 3))
          ;; entropy sub-image (1x1): no color cache, 1 group with singletons encoding ARGB with G=(n-groups-1)&255, R=(n-groups-1)>>8
          (gid (fx- n-groups 1))
-         (w4 (bw-put w3 0 1))
+         (w4 (bw/put w3 0 1))
          (w5 (bw-simple1 w4 (fxand gid 255)))
          (w6 (bw-simple1 w5 (fxand (fxshr gid 8) 255)))
          (w7 (bw-simple1 w6 0))
@@ -778,7 +754,7 @@
          (w9 (bw-simple1 w8 0))
          ;; Now emit n-emit-groups actual groups + padding so span_bits >= count * 20
          (w10 (bw-groups-c11 w9 n-emit-groups))
-         (body0 (bw-finish w10))
+         (body0 (bw/finish w10))
          (need (fx+ (fx* n-groups 4) 64))
          (pad (if (fx< (len body0) need) (bytes-from-tvec (u8-vec-make (fx- need (len body0)) 0) 0 (fx- need (len body0))) ""))
          (vp8l (cat (bytes-u8 47) (cat (bytes-u32 0) (cat body0 pad)))))
@@ -1796,53 +1772,53 @@
     (sum-fails (list f-a256 f-odd f-a64 f-p0u f-dn0 f-sm) 0)))
 
 ;; Writes a 2-symbol simple VP8L prefix tree for symbols s0 (code 0) and s1 (code 1).
-(def- bw-simple2 ((b BitWr) (s0 i64) (s1 i64)) -> BitWr
-  (bw-put (bw-put (bw-put b 7 3) s0 8) s1 8))
+(def- bw-simple2 ((b bw/BitWr) (s0 i64) (s1 i64)) -> bw/BitWr
+  (bw/put (bw/put (bw/put b 7 3) s0 8) s1 8))
 
 ;; Writes a 5-tree single-color VP8L group emitting solid ARGB with 0 bits per pixel.
-(def- bw-solid-grp ((b BitWr) (r i64) (g i64) (bl i64) (a i64)) -> BitWr
+(def- bw-solid-grp ((b bw/BitWr) (r i64) (g i64) (bl i64) (a i64)) -> bw/BitWr
   (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple1 b g) r) bl) a) 0))
 
 ;; Builds a headerless VP8L bitstream with a 2-color palette transform (shift=3, shrinking 64x64 to 8x64 < 4,096 px).
 (def- mk-m2e-pal2-body () -> str
-  (let* ((b0 (bw-put (bw-put (bw-put (make-bitwr nil 0 0) 1 1) 3 2) 1 8))
-         (b1 (bw-put b0 0 1))
+  (let* ((b0 (bw/put (bw/put (bw/put (bw/make-bitwr nil 0 0) 1 1) 3 2) 1 8))
+         (b1 (bw/put b0 0 1))
          (b2 (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple2 b1 17 200) 50) 90) 255) 0))
-         (b3 (bw-put (bw-put b2 0 1) 1 1))
-         (b4 (bw-put b3 0 1))
-         (b5 (bw-solid-grp (bw-put (bw-put b4 0 1) 0 1) 0 170 0 255)))
-    (bw-finish (bw-put b5 0 256))))
+         (b3 (bw/put (bw/put b2 0 1) 1 1))
+         (b4 (bw/put b3 0 1))
+         (b5 (bw-solid-grp (bw/put (bw/put b4 0 1) 0 1) 0 170 0 255)))
+    (bw/finish (bw/put b5 0 256))))
 
 ;; Writes a 5-symbol normal Huffman tree for green symbols 0..4 (code lengths 2, 2, 2, 3, 3).
-(def- bw-normal-g5 ((b BitWr)) -> BitWr
-  (let* ((b1 (bw-put (bw-put b 0 1) 2 4))
-         (b2 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-put b1 0 3) 0 3) 0 3) 0 3) 1 3) 1 3))
-         (b3 (bw-put (bw-put (bw-put b2 1 1) 0 3) 3 2)))
-    (bw-put (bw-put (bw-put (bw-put (bw-put b3 0 1) 0 1) 0 1) 1 1) 1 1)))
+(def- bw-normal-g5 ((b bw/BitWr)) -> bw/BitWr
+  (let* ((b1 (bw/put (bw/put b 0 1) 2 4))
+         (b2 (bw/put (bw/put (bw/put (bw/put (bw/put (bw/put b1 0 3) 0 3) 0 3) 0 3) 1 3) 1 3))
+         (b3 (bw/put (bw/put (bw/put b2 1 1) 0 3) 3 2)))
+    (bw/put (bw/put (bw/put (bw/put (bw/put b3 0 1) 0 1) 0 1) 1 1) 1 1)))
 
 ;; Encodes n meta-image pixels cycling green symbols 0..4 under canonical lengths [2, 2, 2, 3, 3].
-(def- bw-meta5-px ((b BitWr) (i i64) (n i64)) -> BitWr
+(def- bw-meta5-px ((b bw/BitWr) (i i64) (n i64)) -> bw/BitWr
   (if (fx>= i n) b
     (let ((s (fxmod i 5)))
-      (bw-meta5-px (cond ((fx= s 0) (bw-put b 0 2)) ((fx= s 1) (bw-put b 2 2))
-                         ((fx= s 2) (bw-put b 1 2)) ((fx= s 3) (bw-put b 3 3)) (t (bw-put b 7 3)))
+      (bw-meta5-px (cond ((fx= s 0) (bw/put b 0 2)) ((fx= s 1) (bw/put b 2 2))
+                         ((fx= s 2) (bw/put b 1 2)) ((fx= s 3) (bw/put b 3 3)) (t (bw/put b 7 3)))
                    (fx+ i 1) n))))
 
 ;; Appends n solid groups to bit writer b for multi-group entropy meta-image testing.
-(def- bw-n-solid-grps ((b BitWr) (k i64) (n i64)) -> BitWr
+(def- bw-n-solid-grps ((b bw/BitWr) (k i64) (n i64)) -> bw/BitWr
   (if (fx>= k n) b
     (bw-n-solid-grps (bw-solid-grp b (fxand (fx* k 31) 255) (fxand (fx* k 47) 255) (fxand (fx* k 17) 255) 255) (fx+ k 1) n)))
 
 ;; Builds a 64x64 VP8L chunk with mflag=1 entropy meta-image declaring 5 groups (> 4 R5 floor for n < 16,384).
 (def- mk-m2e-meta5-vp8l ((w i64) (h i64)) -> str
   (let* ((hd (fxor (fx- w 1) (fxor (fxshl (fx- h 1) 14) (fxshl 1 28))))
-         (b0 (bw-put (bw-put (bw-put (bw-put (make-bitwr nil 0 0) 0 1) 0 1) 1 1) 0 3))
+         (b0 (bw/put (bw/put (bw/put (bw/put (bw/make-bitwr nil 0 0) 0 1) 0 1) 1 1) 0 3))
          (ew (wpx/ceil-shift w 2)) (eh (wpx/ceil-shift h 2))
-         (b1 (bw-put b0 0 1))
+         (b1 (bw/put b0 0 1))
          (b2 (bw-simple1 (bw-simple1 (bw-simple1 (bw-simple1 (bw-normal-g5 b1) 0) 0) 0) 0))
          (b3 (bw-meta5-px b2 0 (fx* ew eh)))
          (b4 (bw-n-solid-grps b3 0 5)))
-    (cat (bytes-u8 47) (cat (bytes-u32 hd) (bw-finish (bw-put b4 0 256))))))
+    (cat (bytes-u8 47) (cat (bytes-u32 hd) (bw/finish (bw/put b4 0 256))))))
 
 ;; Verifies decode-transforms-u8-budget matches decode-transforms-for-rgba-budget on exact (rem-lut, rem-work) and pixels.
 (def- check-r5-budget-parity ((chunk str) (w i64) (h i64) (rl0 i64) (rw0 i64)) -> bool
