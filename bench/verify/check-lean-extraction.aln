@@ -744,6 +744,10 @@
       (list "bench/alien_os/alienfs_s2_leaves.aln")
       (list "bench/verify/alien_s/AlienFsS2Proofs.lean")
       "./build/alien-lean --alien-s --file bench/alien_os/alienfs_s2_leaves.aln --quoted-def afs-s2-src --import-prelude --module AlienOS.ExtractedAlienFsS2 --out bench/verify/alien_s/ExtractedAlienFsS2.lean")
+    (rv-entry "alien-s-mobile-leaves" "ExtractedMobileLeaves" "bench/verify/alien_s/ExtractedMobileLeaves.lean"
+      (list "lib/db_mobile/adm_store_leaf_s.aln" "lib/touch/am_ios_leaf_s.aln")
+      (list "bench/verify/alien_s/MobileLeavesProofs.lean")
+      "./build/alien-lean --alien-s --slice-roots --source lib/db_mobile/adm_store_leaf_s.aln --source lib/touch/am_ios_leaf_s.aln --roots adm_s_slot_plan,am_ios_s_grow_cap --import-prelude --module AlienMobile.ExtractedLeaves --out bench/verify/alien_s/ExtractedMobileLeaves.lean")
     (script-entry "os-extract-s1" "tools/os_lean_extract.aln" (list "--check")
       (list "bench/verify/os/extract/ExtractedS1.lean")
       (list "tests/alien_s_os_selftest.aln" "tools/scripts/os_lean_extract_core.aln")

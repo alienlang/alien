@@ -70,6 +70,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   which has had its own packed backward operation for a while, and the whole suite passes again. The
   LayerNorm cases now check the graph the derivative actually builds, one packed backward that every
   cotangent slices, so the correction didn't cost the test its strength.
+- **Proofs for two shipped mobile planners:** Lean theorems now cover how AlienDB Mobile picks and retries its manifest
+  slots, and how the iOS reconciler grows its arrays without overflowing or looping forever.
 - **`alien-lean --alien-s --slice-roots`** extracts the `--roots` closure from a leaf file that also holds raw pointers and
   constant tables, which used to block every proof about their neighbours. Without the flag, every leaf is still validated.
 - JPEG encoder tests now cover the portable path on machines without native JPEG row kernels.
