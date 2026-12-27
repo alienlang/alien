@@ -306,6 +306,27 @@
      (sh/exec-cmd (list "sleep" "0.02") "")
      (wait-for-port-file! path (fx- retries 1)))))
 
+;; Bounds the lifetime of the server and its daemons even when HTTP shutdown fails.
+(def- spawn-admin-server! ((args (list str))) -> i64 !exec
+  (proc-spawn (append (list "timeout" "-s" "KILL" "90") (append args (list "--enable-admin")))))
+
+;; Reaps the bounded server even if startup fails before publishing its port.
+(def- await-server-port! ((ph i64) (path str) (retries i64)) -> i64 (!io !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (wait-for-port-file! path retries)))))
+    (if (eq (at r 0) 'ok)
+      (at r 1)
+      (progn
+        (proc-wait ph)
+        (error (str (at r 1)))))))
+
+;; Reaps after sending shutdown even if the probe fails, then checks that HTTP shutdown was accepted.
+(def- shutdown-server! ((probe-bin str) (ph i64) (port i64)) -> i64 (!fs-ro !exec !try)
+  (let* ((r (xa-try (lambda () (http-request! probe-bin port "POST" "/v1/shutdown" ""))))
+         (rc (proc-wait ph)))
+    (assert-true (cat "shutdown request failed: " (format-sexp r)) (eq (at r 0) 'ok))
+    (assert-eq "shutdown HTTP status" 200 (car (at r 1)))
+    rc))
+
 ;; Writes and compiles a deterministic C AF_UNIX proxy around real rt-bin that relays one request line at a time;
 ;; inc, helpers, sock, state and delay are the per-proxy C fragments spliced into the shared relay loop.
 (def- build-rt-proxy! ((tmpdir str) (cc str) (name str) (rt-bin str) (kind str) (inc str) (helpers str)
@@ -563,10 +584,10 @@
                   ovf-st)))
     ;; --- R14-2: Malformed /v1/reload survival + dense > f32_max HTTP 400 ---
     (let* ((pf1 (sh/path-join tmpdir "srv1.port"))
-           (ph1 (proc-spawn (list srv-bin "--port" "0" "--port-file" pf1 "--bundle" v1-dir
+           (ph1 (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf1 "--bundle" v1-dir
                                   "--rt-bin" rt-bin "--max-batch" "8" "--max-wait-ms" "5"
                                   "--max-queue" "32" "--backend" "cpu")))
-           (port1 (wait-for-port-file! pf1 200))
+           (port1 (await-server-port! ph1 pf1 200))
            (r1 (xa-try
                  (lambda ()
                    ;; Nanosecond version reload -> 422, server survives
@@ -591,8 +612,7 @@
                      (assert-eq "post-bad-reload version" 1 (get j "bundle_version"))
                      (assert-close "post-bad-reload logit" (car ref-v1) (to-f64 (at (get j "logits") 0)) 1.0e-5))
                    t)))
-           (_sd1 (xa-try (lambda () (http-request! probe-bin port1 "POST" "/v1/shutdown" ""))))
-           (wrc1 (proc-wait ph1)))
+           (wrc1 (shutdown-server! probe-bin ph1 port1)))
       (assert-true "R14-2 inner ok" (and (vecp r1) (eq (at r1 0) 'ok)))
       (assert-eq "R14-2 server clean exit" 0 wrc1)
       (print "  [OK] R14-2: Live serve_recsys survived nanosecond-version & overflow-shape /v1/reload + dense > f32_max HTTP 400"))
@@ -601,10 +621,10 @@
     (let* ((slow-rt (build-rt-delay-proxy! tmpdir cc "rt_slow_429" rt-bin 80 ""))
            (pf2 (sh/path-join tmpdir "srv2.port"))
            ;; max-batch=2, max-queue=4 (> max-batch!): old code could NEVER fire 429!
-           (ph2 (proc-spawn (list srv-bin "--port" "0" "--port-file" pf2 "--bundle" v1-dir
+           (ph2 (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf2 "--bundle" v1-dir
                                   "--rt-bin" slow-rt "--max-batch" "2" "--max-wait-ms" "10"
                                   "--max-queue" "4" "--backend" "cpu")))
-           (port2 (wait-for-port-file! pf2 200))
+           (port2 (await-server-port! ph2 pf2 200))
            (r2 (xa-try
                  (lambda ()
                    ;; Idle burst of 3 <= max-queue(4): zero false 429s!
@@ -624,8 +644,7 @@
                                   (fx>= n429 4))
                      (assert-eq "metrics total_429 matches" n429 (get mj "total_429")))
                    t)))
-           (_sd2 (xa-try (lambda () (http-request! probe-bin port2 "POST" "/v1/shutdown" ""))))
-           (wrc2 (proc-wait ph2)))
+           (wrc2 (shutdown-server! probe-bin ph2 port2)))
       (assert-true "R14-3 inner ok" (and (vecp r2) (eq (at r2 0) 'ok)))
       (assert-eq "R14-3 server clean exit" 0 wrc2)
       (print "  [OK] R14-3: HTTP 429 backpressure enforced on total queue depth (in-flight + queued) with zero idle false 429s"))
@@ -634,11 +653,11 @@
     (let* ((once-marker (sh/path-join tmpdir "timeout_once.flag"))
            (tmo-rt (build-rt-delay-proxy! tmpdir cc "rt_timeout_once" rt-bin 700 once-marker))
            (pf3 (sh/path-join tmpdir "srv3.port"))
-           (ph3 (proc-spawn (list srv-bin "--port" "0" "--port-file" pf3 "--bundle" v1-dir
+           (ph3 (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf3 "--bundle" v1-dir
                                   "--rt-bin" tmo-rt "--max-batch" "4" "--max-wait-ms" "1"
                                   "--max-queue" "32" "--rpc-timeout-ms" "250"
                                   "--daemon-recovery" "restart" "--backend" "cpu")))
-           (port3 (wait-for-port-file! pf3 200))
+           (port3 (await-server-port! ph3 pf3 200))
            (r3 (xa-try
                  (lambda ()
                    ;; Request 1 triggers 700ms PLAN_RUN delay > 250ms rpc-timeout -> 500, daemon restarts cleanly!
@@ -654,8 +673,7 @@
                      (assert-eq "recovered predict 2 HTTP 200" 200 (car rec2))
                      (assert-close "recovered predict 2 logit" (car ref-v1) (to-f64 (at (get j2 "logits") 0)) 1.0e-5))
                    t)))
-           (_sd3 (xa-try (lambda () (http-request! probe-bin port3 "POST" "/v1/shutdown" ""))))
-           (wrc3 (proc-wait ph3)))
+           (wrc3 (shutdown-server! probe-bin ph3 port3)))
       (assert-true "R14-4 inner ok" (and (vecp r3) (eq (at r3 0) 'ok)))
       (assert-eq "R14-4 server clean exit" 0 wrc3)
       (print "  [OK] R14-4: Daemon RPC timeout recovered cleanly; subsequent /v1/predict returned HTTP 200 exact parity"))
@@ -822,8 +840,8 @@
          (spawn-cmd (if (not (null strace-bin))
                       (append (list strace-bin "-f" "-e" "trace=execve" "-o" trace-path) srv-cmd)
                       srv-cmd))
-         (ph-m1 (proc-spawn spawn-cmd))
-         (port-m1 (wait-for-port-file! pf-m1 300))
+         (ph-m1 (spawn-admin-server! spawn-cmd))
+         (port-m1 (await-server-port! ph-m1 pf-m1 300))
          (r-m1 (xa-try
                  (lambda ()
                    (let ((warm (http-request! probe-bin port-m1 "POST" "/v1/predict" body4)))
@@ -842,10 +860,8 @@
                        (assert-eq "m1 readyz 503 after failed restart" 503 (car rz))
                        (assert-eq "m1 predict 503 after failed restart" 503 (car p503)))
                      old-pid))))
-         (sd-m1 (xa-try (lambda () (http-request! probe-bin port-m1 "POST" "/v1/shutdown" ""))))
-         (wrc-m1 (proc-wait ph-m1)))
+         (wrc-m1 (shutdown-server! probe-bin ph-m1 port-m1)))
     (assert-true (cat "R15-5 (M1) inner ok: " (format-sexp r-m1)) (and (vecp r-m1) (eq (at r-m1 0) 'ok)))
-    (assert-true "R15-5 (M1) shutdown ok" (and (vecp sd-m1) (eq (at sd-m1 0) 'ok)))
     (assert-eq "R15-5 (M1) server exits 2 (dead daemon)" 2 wrc-m1)
     (assert-eq "R15-5 (M1) 0 leftover daemons" 0 (len (find-daemon-procs! m1-rt)))
     (if (and (not (null strace-bin)) (sh/file-p trace-path))
@@ -862,11 +878,11 @@
   (let* ((m2-rt (sh/path-join tmpdir "alien_ml_rt_m2_readyz"))
          (_cp2 (assert-eq "copy m2 rt bin" 0 (at (sh/exec-cmd (list "cp" rt-bin m2-rt) "") 0)))
          (pf-m2 (sh/path-join tmpdir "r15_m2.port"))
-         (ph-m2 (proc-spawn (list srv-bin "--port" "0" "--port-file" pf-m2 "--bundle" d4-v1
+         (ph-m2 (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf-m2 "--bundle" d4-v1
                                   "--rt-bin" m2-rt "--max-batch" "4" "--max-wait-ms" "1"
                                   "--max-queue" "32" "--rpc-timeout-ms" "250"
                                   "--daemon-recovery" "restart" "--backend" "cpu")))
-         (port-m2 (wait-for-port-file! pf-m2 200))
+         (port-m2 (await-server-port! ph-m2 pf-m2 200))
          (r-m2 (xa-try
                  (lambda ()
                    (let ((rz0 (http-request! probe-bin port-m2 "GET" "/readyz" "")))
@@ -903,23 +919,27 @@
                        (assert-eq "LOW #1 negative BigInt X-Request-Timeout-Ms HTTP 200" 200 (car r-neg))
                        (assert-close "LOW #1 negative BigInt logit" (car ref4) (to-f64 (at (get j-neg "logits") 0)) 1.0e-5)))
                    t)))
-         (_sd-m2 (xa-try (lambda () (http-request! probe-bin port-m2 "POST" "/v1/shutdown" ""))))
-         (wrc-m2 (proc-wait ph-m2)))
+         (wrc-m2 (shutdown-server! probe-bin ph-m2 port-m2)))
     (assert-true (cat "R15-6 (M2 + LOW #1) inner ok: " (format-sexp r-m2)) (and (vecp r-m2) (eq (at r-m2 0) 'ok)))
     (assert-eq "R15-6 (M2) server clean exit 0" 0 wrc-m2)
     (assert-eq "R15-6 (M2) 0 leftover daemons" 0 (len (find-daemon-procs! m2-rt)))
     (print "  [OK] R15-6 (M2 + LOW #1): /readyz recovers SIGSTOPped daemon in restart mode (200, 0 leaks) + BigInt X-Request-Timeout-Ms safe"))
 
+  t)
+
+;; Checks that shutdown reaps stopped daemons in fail-closed mode, both in flight and idle.
+(def- test-r15-fail-closed-shutdown! ((tmpdir str) (rt-bin str) (srv-bin str) (probe-bin str)
+                                    (d4-v1 str) (body4 str)) -> bool (!io !fs !fs-ro !exec !try)
   ;; --- R15-7 (M3): Default fail-closed mode kills & reaps SIGSTOPped daemon on /v1/shutdown timeout (0 orphans) ---
   ;; Subcase A: in-flight predict blocked on SIGSTOPped daemon with rpc-timeout=30s > shutdown-timeout=500ms
   (let* ((m3a-rt (sh/path-join tmpdir "alien_ml_rt_m3a_fc"))
          (_cp3a (assert-eq "copy m3a rt bin" 0 (at (sh/exec-cmd (list "cp" rt-bin m3a-rt) "") 0)))
          (pf-m3a (sh/path-join tmpdir "r15_m3a.port"))
-         (ph-m3a (proc-spawn (list srv-bin "--port" "0" "--port-file" pf-m3a "--bundle" d4-v1
+         (ph-m3a (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf-m3a "--bundle" d4-v1
                                    "--rt-bin" m3a-rt "--max-batch" "4" "--max-wait-ms" "1"
                                    "--max-queue" "32" "--rpc-timeout-ms" "30000"
                                    "--shutdown-timeout-ms" "500" "--backend" "cpu")))
-         (port-m3a (wait-for-port-file! pf-m3a 200))
+         (port-m3a (await-server-port! ph-m3a pf-m3a 200))
          (r-m3a (xa-try
                   (lambda ()
                     (let ((warm (http-request! probe-bin port-m3a "POST" "/v1/predict" body4)))
@@ -929,11 +949,13 @@
                            (dpid (car (car ps0))))
                       (assert-eq "m3a SIGSTOP daemon" 0 (at (sh/exec-cmd (list "kill" "-STOP" (str dpid)) "") 0))
                       ;; Start an in-flight predict so worker blocks in rts-await-reply!
-                      (let* ((held (proc-spawn (list probe-bin (str port-m3a) "POST" "/v1/predict" body4)))
+                      (let* ((held (proc-spawn (list "timeout" "-s" "KILL" "30" probe-bin
+                                                    (str port-m3a) "POST" "/v1/predict" body4)))
                              (_sl (sh/exec-cmd (list "sleep" "0.15") ""))
-                             (sd (http-request! probe-bin port-m3a "POST" "/v1/shutdown" ""))
-                             (_hw (xa-try (lambda () (proc-wait held)))))
-                        (assert-eq "m3a shutdown accepted 200" 200 (car sd))))
+                             (sd (xa-try (lambda () (http-request! probe-bin port-m3a "POST" "/v1/shutdown" ""))))
+                             (_hw (proc-wait held)))
+                        (assert-true (format-sexp sd) (eq (at sd 0) 'ok))
+                        (assert-eq "m3a shutdown accepted 200" 200 (car (at sd 1)))))
                     t)))
          (wrc-m3a (proc-wait ph-m3a))
          (left-m3a (find-daemon-procs! m3a-rt)))
@@ -944,10 +966,10 @@
   (let* ((m3b-rt (sh/path-join tmpdir "alien_ml_rt_m3b_fc"))
          (_cp3b (assert-eq "copy m3b rt bin" 0 (at (sh/exec-cmd (list "cp" rt-bin m3b-rt) "") 0)))
          (pf-m3b (sh/path-join tmpdir "r15_m3b.port"))
-         (ph-m3b (proc-spawn (list srv-bin "--port" "0" "--port-file" pf-m3b "--bundle" d4-v1
+         (ph-m3b (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf-m3b "--bundle" d4-v1
                                    "--rt-bin" m3b-rt "--max-batch" "4" "--max-wait-ms" "1"
                                    "--max-queue" "32" "--rpc-timeout-ms" "30000" "--backend" "cpu")))
-         (port-m3b (wait-for-port-file! pf-m3b 200))
+         (port-m3b (await-server-port! ph-m3b pf-m3b 200))
          (r-m3b (xa-try
                   (lambda ()
                     (let* ((ps0 (find-daemon-procs! m3b-rt))
@@ -993,10 +1015,10 @@
     (let* ((trig-path (sh/path-join tmpdir "r15_upload_delay.flag"))
            (up-proxy (build-rt-upload-delay-proxy! tmpdir cc "rt_upload_delay" rt-bin 300 trig-path))
            (pf (sh/path-join tmpdir "r15_s1.port"))
-           (ph (proc-spawn (list srv-bin "--port" "0" "--port-file" pf "--bundle" d4-v1
+           (ph (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf "--bundle" d4-v1
                                  "--rt-bin" up-proxy "--max-batch" "8" "--max-wait-ms" "15"
                                  "--max-queue" "64" "--backend" "cpu")))
-           (port (wait-for-port-file! pf 200))
+           (port (await-server-port! ph pf 200))
            (r1 (xa-try
                  (lambda ()
                    ;; Verify initial v1 (num_dense=4) works
@@ -1052,8 +1074,7 @@
                      (assert-eq "r15-1b version == 4" 4 (get j5 "bundle_version"))
                      (assert-close "r15-1b new 5-dense logit" (car ref5) (to-f64 (at (get j5 "logits") 0)) 1.0e-5))
                    t)))
-           (_sd (xa-try (lambda () (http-request! probe-bin port "POST" "/v1/shutdown" ""))))
-           (wrc (proc-wait ph)))
+           (wrc (shutdown-server! probe-bin ph port)))
       (assert-true (cat "R15-1 inner ok: " (format-sexp r1)) (and (vecp r1) (eq (at r1 0) 'ok)))
       (assert-eq "R15-1 server clean exit" 0 wrc)
       (print "  [OK] R15-1: Live reload changing dense count (4->3 & 4->5) under traffic: 0 wedge/crash, 400 for stale queued, 200 for new"))
@@ -1062,24 +1083,33 @@
     (let* ((sigstop-rt (sh/path-join tmpdir "alien_ml_rt_sigstop_probe"))
            (_cp (assert-eq "copy sigstop rt bin" 0 (at (sh/exec-cmd (list "cp" rt-bin sigstop-rt) "") 0)))
            (pf2 (sh/path-join tmpdir "r15_s2.port"))
-           (ph2 (proc-spawn (list srv-bin "--port" "0" "--port-file" pf2 "--bundle" d4-v1
+           (ph2 (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf2 "--bundle" d4-v1
                                   "--rt-bin" sigstop-rt "--max-batch" "4" "--max-wait-ms" "1"
                                   "--max-queue" "32" "--rpc-timeout-ms" "250"
                                   "--daemon-recovery" "restart" "--backend" "cpu")))
-           (port2 (wait-for-port-file! pf2 200))
+           (port2 (await-server-port! ph2 pf2 200))
            (r2 (xa-try
                  (lambda ()
                    (let ((warm (http-request! probe-bin port2 "POST" "/v1/predict" body4)))
                      (assert-eq "r15-2 warmup HTTP 200" 200 (car warm)))
                    (run-sigstop-cycles! probe-bin port2 sigstop-rt body4 (car ref4) 1 6))))
-           (_sd2 (xa-try (lambda () (http-request! probe-bin port2 "POST" "/v1/shutdown" ""))))
-           (wrc2 (proc-wait ph2))
+           (wrc2 (shutdown-server! probe-bin ph2 port2))
            (leftover (find-daemon-procs! sigstop-rt)))
       (assert-true (cat "R15-2 inner ok: " (format-sexp r2)) (and (vecp r2) (eq (at r2 0) 'ok)))
       (assert-eq "R15-2 server clean exit" 0 wrc2)
       (assert-eq "R15-2 zero leftover daemons after shutdown" 0 (len leftover))
       (print "  [OK] R15-2: 6x repeated SIGSTOP on daemon killed & recovered cleanly every time (0 leaked stopped/zombie daemons)"))
 
+    (test-r15-fifo-and-expiration! tmpdir cc rt-bin srv-bin probe-bin d4-v1 body4 ref4)
+    (test-r15-mergerev-cec18a34! tmpdir rt-bin srv-bin probe-bin d4-v1 body4 ref4)
+    (test-r15-fail-closed-shutdown! tmpdir rt-bin srv-bin probe-bin d4-v1 body4)
+    t))
+
+;; Checks that reload rejects FIFOs and that prediction queues prune expired requests.
+(def- test-r15-fifo-and-expiration! ((tmpdir str) (cc str) (rt-bin str) (srv-bin str)
+                                   (probe-bin str) (d4-v1 str) (body4 str)
+                                   (ref4 (pair f64 f64))) -> bool (!io !fs !fs-ro !exec !try)
+  (progn
     ;; --- R15-3: FIFO named manifest.json & weights.safetensors -> immediate clean HTTP 422, zero block ---
     (let* ((fifo-man-dir (sh/path-join tmpdir "r15_fifo_manifest"))
            (fifo-wt-dir (sh/path-join tmpdir "r15_fifo_weights"))
@@ -1093,10 +1123,10 @@
            (_f2 (assert-eq "mkfifo weights.safetensors" 0
                   (at (sh/exec-cmd (list "mkfifo" (sh/path-join fifo-wt-dir "weights.safetensors")) "") 0)))
            (pf3 (sh/path-join tmpdir "r15_s3.port"))
-           (ph3 (proc-spawn (list srv-bin "--port" "0" "--port-file" pf3 "--bundle" d4-v1
+           (ph3 (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf3 "--bundle" d4-v1
                                   "--rt-bin" rt-bin "--max-batch" "4" "--max-wait-ms" "2"
                                   "--max-queue" "32" "--backend" "cpu")))
-           (port3 (wait-for-port-file! pf3 200))
+           (port3 (await-server-port! ph3 pf3 200))
            (r3 (xa-try
                  (lambda ()
                    (let* ((t0 (sys-time-ns))
@@ -1118,8 +1148,7 @@
                      (assert-eq "r15-3 post-FIFO predict HTTP 200" 200 (car ok-p))
                      (assert-close "r15-3 post-FIFO logit" (car ref4) (to-f64 (at (get ok-j "logits") 0)) 1.0e-5))
                    t)))
-           (_sd3 (xa-try (lambda () (http-request! probe-bin port3 "POST" "/v1/shutdown" ""))))
-           (wrc3 (proc-wait ph3)))
+           (wrc3 (shutdown-server! probe-bin ph3 port3)))
       (assert-true (cat "R15-3 inner ok: " (format-sexp r3)) (and (vecp r3) (eq (at r3 0) 'ok)))
       (assert-eq "R15-3 server clean exit" 0 wrc3)
       (print "  [OK] R15-3: FIFO manifest.json & weights.safetensors rejected immediately (HTTP 422), worker unblocked"))
@@ -1128,10 +1157,10 @@
     ;; Case A: X-Request-Timeout-Ms expiration behind 400ms batch (unpruned 30 * 400ms = 12.0s!).
     (let* ((slow400-rt (build-rt-delay-proxy! tmpdir cc "rt_slow_400" rt-bin 400 ""))
            (pf4a (sh/path-join tmpdir "r15_s4a.port"))
-           (ph4a (proc-spawn (list srv-bin "--port" "0" "--port-file" pf4a "--bundle" d4-v1
+           (ph4a (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf4a "--bundle" d4-v1
                                    "--rt-bin" slow400-rt "--max-batch" "1" "--max-wait-ms" "1"
                                    "--max-queue" "64" "--predict-timeout-ms" "5000" "--backend" "cpu")))
-           (port4a (wait-for-port-file! pf4a 200))
+           (port4a (await-server-port! ph4a pf4a 200))
            (r4a (xa-try
                   (lambda ()
                     (let* ((r (sh/exec-timeout 30 nil
@@ -1157,18 +1186,17 @@
                       (assert-true (cat "r15-4a fresh req not blocked behind 30 expired (< 2000ms, got " (str f-ms) "ms)")
                                    (fx< f-ms 2000)))
                     t)))
-           (_sd4a (xa-try (lambda () (http-request! probe-bin port4a "POST" "/v1/shutdown" ""))))
-           (wrc4a (proc-wait ph4a)))
+           (wrc4a (shutdown-server! probe-bin ph4a port4a)))
       (assert-true (cat "R15-4a inner ok: " (format-sexp r4a)) (and (vecp r4a) (eq (at r4a 0) 'ok)))
       (assert-eq "R15-4a server clean exit" 0 wrc4a))
     ;; Case B: Server-wide --predict-timeout-ms expiration (NO custom header!) behind 650ms blocker + 150ms per-batch.
     ;; Unpruned 30 * 150ms = 4500ms >> 450ms timeout! Pruned serves fresh req in ~200ms!
     (let* ((two-rt (build-rt-twotier-delay-proxy! tmpdir cc "rt_twotier_exp" rt-bin 650 150))
            (pf4b (sh/path-join tmpdir "r15_s4b.port"))
-           (ph4b (proc-spawn (list srv-bin "--port" "0" "--port-file" pf4b "--bundle" d4-v1
+           (ph4b (spawn-admin-server! (list srv-bin "--port" "0" "--port-file" pf4b "--bundle" d4-v1
                                    "--rt-bin" two-rt "--max-batch" "1" "--max-wait-ms" "1"
                                    "--max-queue" "64" "--predict-timeout-ms" "450" "--backend" "cpu")))
-           (port4b (wait-for-port-file! pf4b 200))
+           (port4b (await-server-port! ph4b pf4b 200))
            (r4b (xa-try
                   (lambda ()
                     (let* ((r (sh/exec-timeout 30 nil
@@ -1191,12 +1219,10 @@
                       (assert-true (cat "r15-4b fresh req immediate (< 450ms, got " (str f-ms) "ms)")
                                    (fx< f-ms 450)))
                     t)))
-           (_sd4b (xa-try (lambda () (http-request! probe-bin port4b "POST" "/v1/shutdown" ""))))
-           (wrc4b (proc-wait ph4b)))
+           (wrc4b (shutdown-server! probe-bin ph4b port4b)))
       (assert-true (cat "R15-4b inner ok: " (format-sexp r4b)) (and (vecp r4b) (eq (at r4b 0) 'ok)))
       (assert-eq "R15-4b server clean exit" 0 wrc4b)
       (print "  [OK] R15-4: 30 expired queued requests pruned before batching; fresh request returned HTTP 200 immediately"))
-    (test-r15-mergerev-cec18a34! tmpdir rt-bin srv-bin probe-bin d4-v1 body4 ref4)
     t))
 
 ;; ---------------------------------------------------------------------------

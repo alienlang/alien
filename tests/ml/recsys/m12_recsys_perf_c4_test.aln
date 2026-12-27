@@ -804,22 +804,32 @@
 (def- run-live-qps-case! ((tmpdir str) (srv-bin str) (lg-bin str) (rt-bin str) (bdir str)
                           (tag str) (extra-flags (list str))) -> f64 (!io !fs !fs-ro !exec !try)
   (let* ((pfile (sh/path-join tmpdir (cat "port_" tag ".txt")))
-         (args (append (list srv-bin "--bundle" bdir "--rt-bin" rt-bin "--workers" "4"
+         (args (append (list "timeout" "-s" "KILL" "90" srv-bin "--enable-admin"
+                             "--bundle" bdir "--rt-bin" rt-bin "--workers" "4"
                              "--threads-per-worker" "1" "--transport" "shm"
                              "--max-batch" "8" "--max-wait-ms" "1" "--max-queue" "512"
                              "--health-interval-ms" "0" "--port" "0" "--port-file" pfile)
                        extra-flags))
          (ph (proc-spawn args))
-         (port (wait-port-file! pfile 300))
-         (r0 (sh/exec-timeout 30 nil
-               (list lg-bin "--port" (str port) "--mode" "closed" "--format" "binary"
-                     "--concurrency" "64" "--duration-ms" "800" "--warmup-ms" "200"
-                     "--num-dense" "13" "--num-sparse" "26" "--vocab-size" "256" "--bag-len" "2") ""))
-         (_stop (sh/exec-timeout 15 nil (list "curl" "-s" "-X" "POST"
-                                              (cat "http://127.0.0.1:" (str port) "/v1/shutdown")) ""))
-         (_wait (proc-wait ph)))
-    (assert-eq (cat "loadgen " tag " rc: " (at r0 2)) 0 (at r0 0))
-    (let* ((m (assert-ok (cat "loadgen json " tag) (sjson/decode (strx/trim (at r0 1)))))
+         ;; Catch startup and request errors so the bounded child is always reaped.
+         (r (xa-try
+              (lambda ()
+                (let* ((port (wait-port-file! pfile 300))
+                       (r0 (sh/exec-timeout 30 nil
+                             (list lg-bin "--port" (str port) "--mode" "closed" "--format" "binary"
+                                   "--concurrency" "64" "--duration-ms" "800" "--warmup-ms" "200"
+                                   "--num-dense" "13" "--num-sparse" "26" "--vocab-size" "256" "--bag-len" "2") ""))
+                       (url (cat "http://127.0.0.1:" (str port) "/v1/shutdown"))
+                       (sd (sh/exec-timeout 15 nil
+                             (list "curl" "-sS" "-o" "/dev/null" "-w" "%{http_code}" "-X" "POST" url) "")))
+                  (assert-eq (cat "loadgen " tag " rc: " (at r0 2)) 0 (at r0 0))
+                  (assert-eq (cat "shutdown " tag " curl rc: " (at sd 2)) 0 (at sd 0))
+                  (assert-eq (cat "shutdown " tag " HTTP status") "200" (at sd 1))
+                  (at r0 1)))))
+         (rc (proc-wait ph)))
+    (assert-true (cat "live loadgen " tag ": " (format-sexp r)) (eq (at r 0) 'ok))
+    (assert-eq (cat "server " tag " clean exit") 0 rc)
+    (let* ((m (assert-ok (cat "loadgen json " tag) (sjson/decode (strx/trim (at r 1)))))
            (qps (jnum (get m "qps")))
            (p50 (jnum (get m "p50_us")))
            (p99 (jnum (get m "p99_us")))
