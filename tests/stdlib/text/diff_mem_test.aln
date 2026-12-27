@@ -1,0 +1,73 @@
+;;; tests/stdlib/text/diff_mem_test.aln -- Bounded-memory diff cases for tight compact Wasm32 page caps.
+;;;
+;;; run_pkg_test.aln runs each case in a fresh Node WASI instance under --wasm-max-pages, so the page cap (not just the
+;;; returned value) checks the allocation bound. The native main runs the same answers without a cap.
+
+(import text.diff :as df)
+(import text.diff_fast :as dff)
+(import text.diff_myers :as dm)
+(import result :as r)
+
+;; Appends k copies of s to sb.
+(def- rep-into ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-into s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Builds k copies of s in a caller-sized buffer, so fixture building does not hide the bound under test.
+(def- rep ((s str) (k i64)) -> str
+  (rep-into s k (strbuf-new (fx* (len s) k))))
+
+;; k distinct lines whose fast-interner hashes share their low 8 bits, found by scanning candidates.
+(def- low8-lines ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str sb)
+    (let ((line (cat "collide_" (str i) "\n")))
+      (if (fx= (fxand (dff/hash-range line 0 (len line)) 255) 7)
+        (low8-lines (fx+ i 1) (fx- k 1) (strbuf-push-str! sb line))
+        (low8-lines (fx+ i 1) k sb)))))
+
+;; Rejects 1,048,577 linefeeds at max-lines before unified-format-fast builds an offset vector (32 pages).
+(def diff-mem-lines-over () -> str
+  (match (dff/unified-format-fast 1048576 1048576 100000000 67108864 3 nil "a" "b" (rep "\n" 1048577) "")
+    ((r/Err e) (if (equal e "diff: input exceeds max-lines") "DIFF_MEM_OK lines-over" (cat "FAIL lines-over: " e)))
+    ((r/Ok _) "FAIL lines-over: accepted")))
+
+;; Answers 80 low-8-bit collisions plus 65,456 blank lines while the fast interner table follows distinct lines (96 pages).
+(def diff-mem-fast-table () -> str
+  (let* ((coll (cat (low8-lines 0 80 (strbuf-new 2048)) (rep "\n" 65456)))
+         (got (match (df/unified-format "a" "b" coll (cat coll "x\n")) ((r/Ok v) v) ((r/Err e) (cat "ERR:" e)))))
+    (if (equal got "--- a\n+++ b\n@@ -65534,3 +65534,4 @@\n \n \n \n+x\n")
+      "DIFF_MEM_OK fast-table"
+      (cat "FAIL fast-table: " got))))
+
+;; Interns 196,610 identical tokens to one id while the token table follows distinct tokens (96 pages).
+(def diff-mem-intern-all () -> str
+  (let ((same (dm/intern-all (vec-make 196610 "tok\n") (vec))))
+    (if (and (fx= (i32-vec-ref same 196610) 1) (fx= (i32-vec-ref same 196609) 0))
+      "DIFF_MEM_OK intern-all"
+      "FAIL intern-all")))
+
+;; Marks 196,608 copies against 2 tokens while the smaller side bounds the patience anchor buffer (128 pages).
+(def diff-mem-patience () -> str
+  (let* ((ids (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 196611 0) 196608 1) 196609 1) 196610 2))
+         (mk (dm/patience-marks 1048576 100000000 ids 196608 2)))
+    (if (and (fx= (u8-vec-len mk) 196615) (fx= (u8-vec-sum mk) 196610)
+             (fx= (u8-vec-ref mk (fx- (u8-vec-len mk) 1)) 0))
+      "DIFF_MEM_OK patience"
+      "FAIL patience")))
+
+;; Runs one bounded-memory case by id, so each capped Wasm32 instance holds only that case.
+(def diff-mem-case ((id i64)) -> str
+  (cond
+    ((fx= id 0) (diff-mem-lines-over))
+    ((fx= id 1) (diff-mem-fast-table))
+    ((fx= id 2) (diff-mem-intern-all))
+    (t (diff-mem-patience))))
+
+;; Runs every bounded-memory answer natively; the page caps in run_pkg_test.aln check the allocation bounds.
+(def main () -> str
+  (cond
+    ((not (equal (diff-mem-case 0) "DIFF_MEM_OK lines-over")) "FAIL lines-over")
+    ((not (equal (diff-mem-case 1) "DIFF_MEM_OK fast-table")) "FAIL fast-table")
+    ((not (equal (diff-mem-case 2) "DIFF_MEM_OK intern-all")) "FAIL intern-all")
+    ((not (equal (diff-mem-case 3) "DIFF_MEM_OK patience")) "FAIL patience")
+    (t "ALL_TESTS_PASSED")))

@@ -89,13 +89,20 @@
             (__let (u64-and (u64+ __lc 2242545357980376863) (u64-not (u64+ __lc 361700864190383365)))))
        (u64-and (u64-and (u64-not __sa) (u64-or __dig __let)) (u64-not __c7f))))
 
-  ;; Counts lines in s[i..n) via carry-free 8B SWAR LF popcnt, returning -1 once count exceeds lim.
+  ;; Newlines in the 8 bytes of s at i, via the carry-free SWAR zero-byte detector.
+  (defmacro nl8 (s i)
+    `(i64-popcnt (u64->i64 (u64-shr (swar-zero8 (u64-xor (bytes-u64-at ,s ,i) 723401728380766730)) 7))))
+
+  ;; Counts lines in s[i..n) via carry-free SWAR LF popcnt, 32 bytes at a time, -1 once past lim.
+  ;; @opt-hot
   (def- count-lines-lim ((s str) (i i64) (n i64) (lim i64) (acc i64)) -> i64
     (cond
       ((fx> acc lim) -1)
-      ((fx<= 8 (fx- n i))
-       (let ((m (swar-zero8 (u64-xor (bytes-u64-at s i) 723401728380766730))))
-         (count-lines-lim s (fx+ i 8) n lim (fx+ acc (i64-popcnt (u64->i64 (u64-shr m 7)))))))
+      ((fx<= 32 (fx- n i))
+       (count-lines-lim s (fx+ i 32) n lim
+                        (fx+ acc (fx+ (fx+ (nl8 s i) (nl8 s (fx+ i 8)))
+                                      (fx+ (nl8 s (fx+ i 16)) (nl8 s (fx+ i 24)))))))
+      ((fx<= 8 (fx- n i)) (count-lines-lim s (fx+ i 8) n lim (fx+ acc (nl8 s i))))
       ((fx< i n)
        (count-lines-lim s (fx+ i 1) n lim (if (fx= (byte s i) 10) (fx+ acc 1) acc)))
       (t
@@ -151,11 +158,16 @@
       (let ((done dst)) done)
       (fill-rev-str (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
 
-  ;; Compares s[si..si+(n-j)) against r[j..n) using 8B u64 loads with wrap-free bounds.
+  ;; Compares s[si..si+(n-j)) against r[j..n): 16B u64 strides, then one overlapping tail word.
   (def- slice-eq? ((s str) (si i64) (r str) (j i64) (n i64)) -> bool
     (cond
+      ((fx< 16 (fx- n j))
+       (and (u64= (bytes-u64-at s si) (bytes-u64-at r j))
+            (u64= (bytes-u64-at s (fx+ si 8)) (bytes-u64-at r (fx+ j 8)))
+            (slice-eq? s (fx+ si 16) r (fx+ j 16) n)))
       ((fx<= 8 (fx- n j))
-       (and (u64= (bytes-u64-at s si) (bytes-u64-at r j)) (slice-eq? s (fx+ si 8) r (fx+ j 8) n)))
+       (and (u64= (bytes-u64-at s si) (bytes-u64-at r j))
+            (u64= (bytes-u64-at s (fx- (fx+ si (fx- n j)) 8)) (bytes-u64-at r (fx- n 8)))))
       ((fx< j n)
        (and (fx= (byte s si) (byte r j)) (slice-eq? s (fx+ si 1) r (fx+ j 1) n)))
       (t t)))

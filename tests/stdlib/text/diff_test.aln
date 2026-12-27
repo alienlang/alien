@@ -11,6 +11,7 @@
 (import text.diff :as df)
 (import text.diff_fast :as dff)
 (import text.diff_myers :as dm)
+(import text.merge3 :as mg3)
 (import result :as r)
 (import text_test_helpers :as th)
 
@@ -947,6 +948,222 @@
       (th/ck "gnu-region short ids returns full box" "0,2,0,2"
           (cat (str (dm/dbox-x0 g1)) "," (str (dm/dbox-x1 g1)) "," (str (dm/dbox-y0 g1)) "," (str (dm/dbox-y1 g1)))))))
 
+;; ---------------------------------------------------------------------------
+;; Round-2 regressions: bounded memory, sort fallback, GNU discard corpus
+;; ---------------------------------------------------------------------------
+
+;; A 14-byte token whose two 7-byte halves pin the token interner's wrapping 61-bit hash to one
+;; accumulator: x solves x*M1 + y*M2 + 14 = T (mod 2^61) for the y derived from i, and "" means x
+;; needs more than 7 bytes. Distinct i give distinct y, so accepted tokens are distinct.
+(def- r2-coll-tok ((i i64)) -> str
+  (let* ((y (fxand (fx* (fx+ i 1) 2654435761) 72057594037927935))
+         (x (fx* (fx- 123456789012345664 (fx* y 54802606901941483)) 201872644167657537)))
+    (if (or (fx< x 0) (fx>= x 72057594037927936))
+      ""
+      (cat (sub (bytes-u64 x) 0 7) (sub (bytes-u64 y) 0 7)))))
+
+;; Fills v[k..300) with accepted colliding tokens, scanning i upwards.
+(def- r2-coll-vec ((i i64) (k i64) (v (!vec str))) -> (vec str)
+  (if (fx>= k 300)
+    (let ((done v)) done)
+    (let ((s (r2-coll-tok i)))
+      (if (equal s "")
+        (r2-coll-vec (fx+ i 1) k v)
+        (r2-coll-vec (fx+ i 1) (fx+ k 1) (put v k s))))))
+
+;; True when ids give token i id i on both sides for every i from i to 299, as first occurrences must.
+(def- r2-coll-ids? ((ids i32-vec) (i i64)) -> bool
+  (or (fx>= i 300)
+      (and (fx= (i32-vec-ref ids i) i) (fx= (i32-vec-ref ids (fx+ 300 i)) i) (r2-coll-ids? ids (fx+ i 1)))))
+
+;; Folds one byte into a 56-bit FNV-1a accumulator.
+(def- r2-fnv-b ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 1099511628211) 72057594037927935))
+
+;; Folds s[i..n) into a 56-bit FNV-1a accumulator.
+(def- r2-fnv-str ((h i64) (s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) h (r2-fnv-str (r2-fnv-b h (byte s i)) s (fx+ i 1) n)))
+
+;; Appends k copies of s to sb.
+(def- r2-rep ((s str) (k i64) (sb !strbuf)) -> !strbuf
+  (if (fx<= k 0) sb (r2-rep s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; One GNU discard segment from a code pattern: 1 is a line only this side has, 2 is the frequent
+;; line both sides carry many times, and 0 is an ordinary common line. Walking with step -1 lays
+;; the same run down backwards, so the reverse front scan and the trailing-2 trim both see work.
+(def- r2-pat-seg ((pat str) (i i64) (step i64) (side str) (seg i64) (sb !strbuf)) -> !strbuf
+  (if (or (fx< i 0) (fx>= i (len pat)))
+    sb
+    (let ((c (byte pat i)))
+      (r2-pat-seg pat (fx+ i step) step side seg
+                  (cond
+                    ((fx= c 50) (strbuf-push-str! sb "F\n"))
+                    ((fx= c 48) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "n")
+                                                                    (fx+ (fx* seg 100) i)) 10))
+                    (t (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-str! sb "u") side)
+                                                            (fx+ (fx* seg 100) i)) 10)))))))
+
+;; One side of a GNU corpus case: frequent lines outside any run, then the pattern and its reverse
+;; between common separators.
+(def- r2-gnu-text ((pat str) (side str)) -> str
+  (let* (((s1 !strbuf) (r2-rep "F\n" 8 (strbuf-push-str! (strbuf-new 1024) "head\n")))
+         ((s2 !strbuf) (r2-pat-seg pat 0 1 side 1 (strbuf-push-str! s1 "sep0\n")))
+         ((s3 !strbuf) (r2-pat-seg pat (fx- (len pat) 1) -1 side 2 (strbuf-push-str! s2 "sep1\nmid\n"))))
+    (strbuf-to-str (r2-rep "G\n" 7 (strbuf-push-str! s3 "sep2\n")))))
+
+;; Discard-code patterns chosen so each piece of GNU's algorithm decides some case: trailing 2s a
+;; run must trim, runs long enough for the 16-byte provisional count to flip the cancel-all choice,
+;; and 1s at distance 7, 8 and 9 from a run's front. Breaking any one of those changes the digest.
+(def- r2-pats () -> (list str)
+  (list "1111112111211111111211111212111212121222" "1121112112111222" "1111111112121211211211111222"
+        "11221111112121111121112111111222" "1112111221121211122112122222" "122121111112222112111221"
+        "12112221111112111112121211111222" "1121111121122112211112211211" "1212112121111111111112212211111111111111"
+        "112112112111" "11111111211212121" "1111111211212211" "12112112121121111111" "11111111112121122211"
+        "11212121121111111" "11111111112121211211" "121212121212121212121" "1111111121111111"
+        "112211221122112211221122222" "110211211211122201121212111" "111111121" "1" "12" "12222222222222222222"))
+
+;; Digest of both GNU scripts (full region and horizon 0, each direction) for every pattern in ps.
+(def- r2-gnu-corpus ((ps (list str)) (h i64)) -> i64
+  (if (null ps)
+    h
+    (let* ((a (r2-gnu-text (car ps) "a"))
+           (b (r2-gnu-text (car ps) "b"))
+           (g1 (match (df/diff-lines-gnu-with (df/default-limits) 1000 a b)
+                 ((r/Ok d) (es d))
+                 ((r/Err e) e)))
+           (g2 (match (df/diff-lines-gnu-with (df/default-limits) 0 b a)
+                 ((r/Ok d) (es d))
+                 ((r/Err e) e))))
+      (r2-gnu-corpus (cdr ps) (r2-fnv-str (r2-fnv-str (r2-fnv-b h 254) g1 0 (len g1)) g2 0 (len g2))))))
+
+;; Lines L0..L(n-1), with line bad replaced or a line inserted before ins when either is set.
+(def- r2-seq ((i i64) (n i64) (bad i64) (ins i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (strbuf-to-str sb))
+    ((fx= i ins) (r2-seq i n bad -1 (strbuf-push-str! sb "INS\n")))
+    (t (r2-seq (fx+ i 1) n bad ins
+               (if (fx= i bad)
+                 (strbuf-push-str! sb "BAD\n")
+                 (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "L") i) 10))))))
+
+;; Unique lines T<k> for the token numbers in xs, in order.
+(def- r2-toks ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (r2-toks (cdr xs) (strbuf-push-byte! (strbuf-push-i64! (strbuf-push-str! sb "T") (car xs)) 10))))
+
+;; A merge whose only ours-side change sits at byte pos of the first line, a byte the opening
+;; 8-byte words of slice-eq? never see and only its overlapping tail word compares. Sharing the
+;; base line on a miss would drop the change, so the clean result pins the tail comparison.
+(def- r2-slice-merge ((w i64) (pos i64)) -> str
+  (let* ((base (cat (mk-line-w (fx- w 1) 97 (strbuf-new (fx+ w 2))) "m1\nm2\nm3\nm4\nend\n"))
+         (ours (mut-byte base pos 98))
+         (theirs (cat (sub base 0 (fx- (len base) 4)) "END\n")))
+    (match (mg3/merge3 base ours theirs)
+      ((r/Ok m) (cat (str (mg3/mergeresult-conflicts m)) "|" (mg3/mergeresult-text m)))
+      ((r/Err e) (cat "ERR:" e)))))
+
+;; Checks the tail-word merge for each (line length, changed byte) pair in cs.
+(def- r2-slice-cases ((cs (list (vec i64))) (f th/Tally)) -> th/Tally
+  (if (null cs)
+    f
+    (let* ((w (at (car cs) 0))
+           (pos (at (car cs) 1))
+           (line (mut-byte (mk-line-w (fx- w 1) 97 (strbuf-new (fx+ w 2))) pos 98)))
+      (r2-slice-cases (cdr cs)
+                      (th/ck (cat "merge3 slice-eq tail word w" (str w) " pos" (str pos))
+                             (cat "0|" line "m1\nm2\nm3\nm4\nEND\n") (r2-slice-merge w pos) f)))))
+
+;; Patience marks for ids of n tokens over 2 distinct ids, with position pos forged to val.
+(def- r2-forged ((n i64) (na i64) (pos i64) (val i64)) -> i64
+  (let ((mk (dm/patience-marks 100 10000 (i32-vec-set (i32-vec-set (i32-vec-make (fx+ n 1) 0) n 2) pos val)
+                               na (fx- n na))))
+    (u8-vec-ref mk 4)))
+
+;; Checks that a forged id at each position in ps fails closed, both at the distinct count and negative.
+(def- r2-bad-ids ((ps (list i64)) (f th/Tally)) -> th/Tally
+  (if (null ps)
+    f
+    (r2-bad-ids (cdr ps)
+                (->> f
+                  (th/ck (cat "patience-marks id at distinct count, lane " (str (car ps))) "1"
+                         (str (r2-forged 8 4 (car ps) 2)))
+                  (th/ck (cat "patience-marks negative id, lane " (str (car ps))) "1"
+                         (str (r2-forged 8 4 (car ps) -1)))))))
+
+;; The sort fallback under a full hash collision, the pinned GNU discard corpus, and the lane and
+;; tail-word boundaries the wider scans introduced.
+(def- t-r2-boundaries ((f th/Tally)) -> th/Tally
+  (let* ((a (r2-coll-vec 0 0 (vec-make 300 "")))
+         (ids (dm/intern-all a a))
+         (seq (r2-seq 0 20 -1 -1 (strbuf-new 256)))
+         (pa (cat "xa\n" (r2-toks (list 0 2 4 6 8 10 12 14 15 13 11 9 7 5 3 1) (strbuf-new 256)) "ya\n"))
+         (pb (cat "xb\n" (r2-toks (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15) (strbuf-new 256)) "yb\n")))
+    (->> f
+      ;; 300 distinct tokens share one hash, far past the 96-probe limit, so interning must fall
+      ;; back to the stable sort and still hand out exact first-occurrence ids on both sides.
+      (th/ck "colliding tokens are 14 bytes" "14" (str (len (vec-ref a 0))))
+      (th/ck "colliding tokens stay distinct" "300" (str (i32-vec-ref ids 600)))
+      (th/ckb "colliding tokens keep first-occurrence ids" (r2-coll-ids? ids 0))
+      (th/ck "gnu discard corpus digest" "35819811533369414" (str (r2-gnu-corpus (r2-pats) 42424242424242)))
+      ;; A mark in the eighth pair of a chunk must stop same-run, whichever side carries it and
+      ;; whether it is the first chunk or a later one.
+      (th/ck "same-run change at 7" "S0:0:7 D7:7:1 I8:7:1 S8:8:12" (es (dl seq (r2-seq 0 20 7 -1 (strbuf-new 256)))))
+      (th/ck "same-run change at 15" "S0:0:15 D15:15:1 I16:15:1 S16:16:4" (es (dl seq (r2-seq 0 20 15 -1 (strbuf-new 256)))))
+      (th/ck "same-run insert at 7" "S0:0:7 I7:7:1 S7:8:13" (es (dl seq (r2-seq 0 20 -1 7 (strbuf-new 256)))))
+      (th/ck "same-run insert at 15" "S0:0:15 I15:15:1 S15:16:5" (es (dl seq (r2-seq 0 20 -1 15 (strbuf-new 256)))))
+      (th/ck "same-run delete at 7" "S0:0:7 D7:7:1 S8:7:13" (es (dl (r2-seq 0 20 -1 7 (strbuf-new 256)) seq)))
+      (th/ck "same-run delete at 15" "S0:0:15 D15:15:1 S16:15:5" (es (dl (r2-seq 0 20 -1 15 (strbuf-new 256)) seq)))
+      (r2-slice-cases (list (vec 12 9) (vec 16 14) (vec 28 25) (vec 32 30)))
+      ;; Patience anchors rise to 15 and then fall, so lis-find has to search the upper half of
+      ;; the piles instead of taking the in-order shortcut.
+      (th/ck "lis-find upper half"
+             "D0:0:1 I1:0:1 S1:1:1 I2:2:1 S2:3:1 I3:4:1 S3:5:1 I4:6:1 S4:7:1 I5:8:1 S5:9:1 I6:10:1 S6:11:1 I7:12:1 S7:13:1 I8:14:1 S8:15:2 D10:17:8 I18:17:1"
+             (es (dp pa pb)))
+      (th/ck "lis-find upper half reversed"
+             "D0:0:1 I1:0:1 S1:1:1 D2:2:1 S3:2:1 D4:3:1 S5:3:1 D6:4:1 S7:4:1 D8:5:1 S9:5:1 D10:6:1 S11:6:1 D12:7:1 S13:7:1 D14:8:1 S15:8:2 D17:10:1 I18:10:8"
+             (es (dp pb pa)))
+      (r2-bad-ids (list 0 1 2 3 4 5 6 7))
+      (th/ck "patience-marks forged id in the tail" "1" (str (r2-forged 9 5 8 2)))
+      (th/ck "patience-marks negative id in the tail" "1" (str (r2-forged 9 5 8 -1))))))
+
+;; k distinct lines whose fast-interner hashes share their low 8 bits, found by scanning candidates.
+;; They cluster in one bucket of a 256-slot table and spend its probe budget long before the load
+;; threshold, so the interner has to grow the table and reprobe instead of materializing substrings.
+(def- r3-low8-lines ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0)
+    (strbuf-to-str sb)
+    (let ((line (cat "collide_" (str i) "\n")))
+      (if (fx= (fxand (dff/hash-range line 0 (len line)) 255) 7)
+        (r3-low8-lines (fx+ i 1) (fx- k 1) (strbuf-push-str! sb line))
+        (r3-low8-lines (fx+ i 1) k sb)))))
+
+;; Inputs that are huge in lines but tiny in distinct content. These native checks pin the answers, and
+;; diff_mem_test.aln runs the four bounded-allocation shapes under tight compact Wasm32 page caps, where
+;; sizing a table, anchor buffer or offset vector by line count runs out of memory.
+(def- t-r2-memory ((f th/Tally)) -> th/Tally
+  (let* ((lfs (th/rep "\n" 1048577))
+         (blank (th/rep "\n" 65536))
+         (same (dm/intern-all (vec-make 196610 "tok\n") (vec)))
+         (ids (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 196611 0) 196608 1) 196609 1) 196610 2))
+         (mk (dm/patience-marks 1048576 100000000 ids 196608 2))
+         (coll (cat (r3-low8-lines 0 80 (strbuf-new 2048)) (th/rep "\n" 65456))))
+    (->> f
+      (ckerr "1048577 linefeeds reject at max-lines" "max-lines" (uf lfs ""))
+      (ckerr "1048577 linefeeds on the new side reject" "max-lines" (uf "" lfs))
+      (ckerr "1048577 linefeeds on both sides reject" "max-lines" (uf lfs lfs))
+      (ckerr "1048577 linefeeds reject in diff_fast" "max-lines"
+             (th/result-text (dff/unified-format-fast 1048576 1048576 100000000 67108864 3 nil "a" "b" lfs "") "ERR:"))
+      (th/ck "65536 blank lines plus one line" "--- a\n+++ b\n@@ -65534,3 +65534,4 @@\n \n \n \n+x\n"
+             (uf blank (cat blank "x\n")))
+      (th/ck "196610 identical tokens intern to one id" "1,0"
+             (cat (str (i32-vec-ref same 196610)) "," (str (i32-vec-ref same 196609))))
+      (th/ck "patience 196608 copies against 2" "196615,196610,0"
+             (cat (str (u8-vec-len mk)) "," (str (u8-vec-sum mk)) ","
+                  (str (u8-vec-ref mk (fx- (u8-vec-len mk) 1)))))
+      (th/ck "80 low-8-bit collisions plus 65456 blank lines"
+             "--- a\n+++ b\n@@ -65534,3 +65534,4 @@\n \n \n \n+x\n" (uf coll (cat coll "x\n"))))))
+
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil)
               (t-split)
@@ -968,7 +1185,9 @@
               (t-review-d)
               (t-review-e)
               (t-review-f)
-              (t-myers-hostile))))
+              (t-myers-hostile)
+              (t-r2-boundaries)
+              (t-r2-memory))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (th/tally-fails tl)) "; ")))))
