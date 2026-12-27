@@ -4688,7 +4688,7 @@ ALIENFS_MODULARITY_BASE_ARGS :=
 endif
 test-alienfs-modularity: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/os/fs/run_os_fs_modularity_test.aln --require-git-base $(ALIENFS_MODULARITY_BASE_ARGS)
+	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/fs/run_os_fs_modularity_test.aln --require-git-base $(ALIENFS_MODULARITY_BASE_ARGS)
 
 # Run opt-in AlienFS extension suite (os_fs_crypto, os_fs_crypto_aosk, os_fs_query, os_fs_sync, os_fs_compat; no Lean required).
 test-alienfs-extensions: build/alien-compiler build/alien-run
@@ -4732,7 +4732,7 @@ verify-alienfs: build/alien-compiler build/alien build/alien-lean build/alien-ru
 	build/alien-run --lib-dir lib tests/os/fs/run_alienfs_extensions_test.aln; \
 	build/alien-run --lib-dir lib tests/os/fs/run_alienfs_wasm_test.aln; \
 	build/alien-run --lib-dir lib bench/alien_os/alienfs_bench.aln --check; \
-	build/alien-run --lib-dir lib tests/os/fs/run_os_fs_modularity_test.aln $(ALIENFS_MODULARITY_BASE_ARGS)
+	build/alien-run --lib-dir lib --lib-dir tests/os tests/os/fs/run_os_fs_modularity_test.aln $(ALIENFS_MODULARITY_BASE_ARGS)
 
 # Verify the AlienOS whole-OS composed Proven Access layer (bench/verify/os/{OsWholeSystemExtracted,
 # OsWholeSystemSafety,OsWholeSystemObligations,AlienOsWholeSystemCert}.lean: 0-drift re-extraction from

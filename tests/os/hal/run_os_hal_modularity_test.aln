@@ -19,12 +19,14 @@
 ;;;      whole-system deltas, module and symbol audits of every artifact), which reads the manifests below from
 ;;;      this file, and a scratch-tree fixture proving the audit fails on forbidden code inside an allowed module
 ;;;      and on a wasm32-web profile that does not build.
-;;;   6. The zero-crypto-edit check against origin/main ([SKIP] without git or origin/main), with rename
-;;;      detection off and both endpoints of a rename classified, and committed and staged rename fixtures.
+;;;   6. The zero-crypto-edit check against origin/main ([SKIP] without git or origin/main), auditing each commit
+;;;      and the dirty tree separately, including discarded merge-parent changes and both rename endpoints.
+;;;      Separate crypto commits rely on Tier-3 review in check_pre_push.aln. AlienFS also provides strict branch auditing.
 ;;; Usage: run_os_hal_modularity_test.aln [--no-build] (skips the builds of item 5).
 
 (import devtools.mod_path :as mp)
 (import str :as s)
+(import os_git_audit :as ga)
 (import sh :as sh)
 (import os_test_helpers :only (ck))
 
@@ -915,84 +917,88 @@
                        (or (not wasm-ok)
                            (s/contains (at aff 1) "wasm32-web probe linked symbols: forbidden os.hal_spinor/flash-erase forbidden os.hal_spinor/flash-program")))))))))
 
-;; True iff path p is crypto-owned (Hard Boundaries: CRYPTO_HITS = 0).
-(def- crypto-owned-p ((p str)) -> bool
-  (or (s/starts-with p "lib/crypto") (s/starts-with p "lib/acr_tls") (equal p "lib/acr_quic_crypto.aln") (equal p "lib/asn1.aln")
-      (equal p "lib/webauth.aln") (s/starts-with p "tools/ir_verify/xa_irv_ct") (s/starts-with p "bench/verify/crypto/")))
+;; Record manifest-owned modules in their original and current topic paths.
+(def- hal-audit-modules ((root str) (rows (list any)) (paths (map str bool))) -> (map str bool) !fs-ro
+  (if (null rows) paths
+    (let* ((row (car rows))
+           (rel (cat "lib/" (s/replace-all (car row) "." "/") ".aln")))
+      (hal-audit-modules root (cdr rows)
+        (if (mem (at-l row 1) (list "crypto" "system")) paths (put (put paths rel t) (mp/locate root rel) t))))))
 
-;; Crypto-owned paths of a path list.
-(def- crypto-hits ((ps (list any)) (acc (list any))) -> (list any)
-  (cond ((null ps) (reverse acc))
-        ((crypto-owned-p (car ps)) (crypto-hits (cdr ps) (cons (car ps) acc)))
-        (t (crypto-hits (cdr ps) acc))))
+;; Include each artifact actually shipped by the profiles.
+(def- hal-audit-artifacts ((profiles (list any)) (paths (map str bool))) -> (map str bool)
+  (if (null profiles) paths
+    (hal-audit-artifacts (cdr profiles) (ga/audit-path-set (at-l (car profiles) 7) paths))))
 
-;; Fields of NUL-delimited git output.
-(def- nul-fields ((s0 str)) -> (list any)
-  (nul-loop s0 0 nil))
+;; HAL sources include the manifest and HAL leaves in any OS topic folder.
+(def- hal-owned-path-p ((paths (map str bool)) (p str)) -> bool
+  (and (not (ga/crypto-owned-path-p p))
+       (or (has paths p) (s/starts-with p "examples/alien_os/hal/") (s/starts-with p "tests/os/hal/")
+           (and (s/starts-with p "lib/os/") (s/starts-with (sh/basename p) "hal_")))))
 
-;; Loop of nul-fields.
-(def- nul-loop ((s0 str) (i i64) (acc (list any))) -> (list any)
-  (if (fx>= i (len s0)) (reverse acc)
-    (let ((j (bytes-find-byte s0 i 0)))
-      (if (fx< j 0) (reverse (cons (sub s0 i (len s0)) acc))
-        (nul-loop s0 (fx+ j 1) (if (fx> j i) (cons (sub s0 i j) acc) acc))))))
+;; Apply HAL ownership and the canonical crypto predicate to the shared Git units.
+(def- hal-audit ((git str) (root str) (base str) (owned (fn (str) bool)) (quiet bool)) -> (vec any) (!io !fs-ro !exec !try)
+  (let ((r (ga/scan-branch git root base)))
+    (vec (at r 0) (if (equal (at r 0) "")
+                    (ga/audit-units (at r 1) (at r 2) owned ga/crypto-owned-path-p "CRYPTO_HITS" quiet (lambda (p) nil))
+                    (map))
+         (if (fx> (len r) 3) (at r 3) ""))))
 
-;; Paths of `git status --porcelain -z` entries: "XY path", and for a rename or copy the source path in the
-;; following field, so both endpoints are classified.
-(def- status-paths ((fs (list any)) (acc (list any))) -> (list any)
-  (cond ((null fs) (reverse acc))
-        ((fx< (len (car fs)) 4) (status-paths (cdr fs) acc))
-        ((and (or (s/starts-with (car fs) "R") (s/starts-with (car fs) "C")) (not (null (cdr fs))))
-         (status-paths (cdr (cdr fs)) (cons (car (cdr fs)) (cons (sub (car fs) 3 (len (car fs))) acc))))
-        (t (status-paths (cdr fs) (cons (sub (car fs) 3 (len (car fs))) acc)))))
+;; Run both fixture groups through the HAL policy callback.
+(def- hal-fixtures ((git str) (audit (fn (str str str) str (!io !fs-ro !exec !try)))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((domain "lib/os/dev_cert.aln"))
+    (and (sh/with-temp-dir "r4-osmod-hal" (lambda (dir) (ga/fixture-history git dir domain audit)))
+         (ga/merge-fixtures git domain audit)
+         (ga/path-pair-fixtures git 0 audit))))
 
-;; Every path changed in repository root since its merge base with origin/main, committed or in the working tree,
-;; with rename detection off so a move out of a protected path reports the old path: (vec ok paths), ok nil when
-;; git or origin/main is missing or a git command fails.
-(def- changed-paths ((git str) (root str)) -> (vec any) (!exec)
-  (let ((base (sh/exec-cmd (list git "-C" root "merge-base" "origin/main" "HEAD") "")))
-    (if (not (fx= (at base 0) 0)) (vec nil nil)
-      (let ((d1 (sh/exec-cmd (list git "-C" root "diff" "--name-only" "--no-renames" "-z" (s/trim (at base 1)) "HEAD") ""))
-            (d2 (sh/exec-cmd (list git "-C" root "status" "--porcelain" "-z" "--no-renames" "--untracked-files=all") "")))
-        (vec (and (fx= (at d1 0) 0) (fx= (at d2 0) 0)) (append (nul-fields (at d1 1)) (status-paths (nul-fields (at d2 1)) nil)))))))
+;; Exercise mixed and separate commits, merge inheritance and reverts, and dirty Git state.
+(def- test-crypto-history ((git str) (owned (fn (str) bool))) -> bool (!io !fs !fs-ro !exec !try)
+  (hal-fixtures git (lambda (g r base) (ga/verdict (hal-audit g r base owned t)))))
 
-;; Run git in dir with a fixed identity.
-(def- git-in ((git str) (dir str) (args (list any))) -> bool (!exec)
-  (fx= (at (sh/exec-cmd (append (list git "-C" dir "-c" "user.name=hal-test" "-c" "user.email=hal-test@example.com") args) "") 0) 0))
-
-;; Scratch repository whose origin/main has lib/crypto_fixture.aln; staged leaves the rename out of it staged,
-;; otherwise committed. True iff every git step succeeded.
-(def- rename-repo ((git str) (dir str) (staged bool)) -> bool (!fs !fs-ro !exec)
-  (and (git-in git dir (list "init" "-q")) (put-file (sh/path-join dir "lib/crypto_fixture.aln") "(module crypto_fixture)\n")
-       (git-in git dir (list "add" "-A")) (git-in git dir (list "commit" "-q" "-m" "base"))
-       (git-in git dir (list "update-ref" "refs/remotes/origin/main" "HEAD"))
-       (git-in git dir (list "mv" "lib/crypto_fixture.aln" "lib/hal_fixture.aln"))
-       (or staged (git-in git dir (list "commit" "-q" "-m" "move")))))
-
-;; Rename fixtures (review A M5, C L1): a committed and a staged move out of a crypto path both count as hits.
-(def- test-crypto-renames ((git str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
-  (let ((d1 (sh/mktemp-dir "alien-hal-git")) (d2 (sh/mktemp-dir "alien-hal-git")))
-    (if (or (null d1) (null d2)) (list (ck "scratch dirs" nil))
-      (let* ((ok1 (rename-repo git d1 nil)) (ok2 (rename-repo git d2 t))
-             (c1 (changed-paths git d1)) (c2 (changed-paths git d2)))
-        (sh/rm-rf d1) (sh/rm-rf d2)
-        (list (ck "rename fixtures built" (and ok1 ok2 (at c1 0) (at c2 0)))
-              (ck "committed rename out of crypto is a hit" (not (null (crypto-hits (at c1 1) nil))))
-              (ck "staged rename out of crypto is a hit" (not (null (crypto-hits (at c2 1) nil))))
-              (ck "porcelain rename endpoints" (equal (status-paths (list "R  lib/a.aln" "lib/crypto_x.aln" "?? x.txt") nil)
-                                                      (list "lib/a.aln" "lib/crypto_x.aln" "x.txt"))))))))
-
-;; Zero-crypto-edit check: committed changes since the merge base with origin/main plus the working tree.
-(def- test-crypto-edits ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
-  (let* ((g0 (sh/which "git")) (git (if (null g0) "" g0)) (c (if (null g0) (vec nil nil) (changed-paths git root))))
-    (if (not (at c 0))
-      (progn (print "[SKIP] zero-crypto-edit check: git or origin/main not found") nil)
-      (let ((hits (crypto-hits (at c 1) nil)))
-        (print (cat "CRYPTO_HITS=" (str (length hits))))
-        (append (list (ck (cat "CRYPTO_HITS = 0" (if (null hits) "" (cat ": " (s/join-nonempty hits " ")))) (null hits))
-                      (ck "crypto path classifier" (and (crypto-owned-p "lib/crypto_hash.aln") (crypto-owned-p "lib/acr_tls_msg.aln")
-                                                        (crypto-owned-p "bench/verify/crypto/X.lean") (not (crypto-owned-p "lib/os/hal_mods/hal_core.aln")))))
-                (test-crypto-renames git))))))
+;; Check the real worktree and run the scratch history even when origin/main is missing.
+(def- test-crypto-edits ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec !try)
+  (let ((git (sh/which "git")))
+    (if (null git) (progn (print "[SKIP] zero-crypto-edit check: git not found") nil)
+      (let* ((paths (hal-audit-artifacts (hal-profiles) (hal-audit-modules root (hal-module-rows) (map))))
+             (owned (lambda (p) (hal-owned-path-p paths p)))
+             (r (hal-audit git root "origin/main" owned nil))
+             (err (at r 0))
+             (n (len (at r 1)))
+             (audit (cond
+                      ((equal err "skip")
+                       (progn (print (cat "[SKIP] zero-crypto-edit check: "
+                                         (if (equal (at r 2) "") "no origin/main merge base" (at r 2)))) nil))
+                      ((not (equal err "")) (list (ck err nil)))
+                      (t (progn (print (cat "CRYPTO_HITS=" (str n))) (list (ck "CRYPTO_HITS = 0" (fx= n 0))))))))
+        (append audit
+          (list (ck "HAL manifest paths" (and (funcall owned "lib/os/dev_cert.aln")
+                    (funcall owned "lib/os/dev_profiles.aln") (funcall owned "lib/os/dev.aln")
+                    (funcall owned "lib/os/virtio_mods/hal_virtio_media.aln")
+                    (funcall owned "examples/alien_os/web_hal_bridge.mjs")
+                    (not (funcall owned "lib/result.aln"))
+                    (not (funcall owned "lib/str.aln"))
+                    (not (funcall owned "lib/os/sys.aln"))))
+                (ck "crypto path inventory" (and (ga/crypto-owned-path-p "lib/acr_tls_msg.aln")
+                                                    (ga/crypto-owned-path-p "lib/x509.aln")
+                                                    (ga/crypto-owned-path-p "bench/verify/crypto/X.lean")
+                                                    (not (ga/audit-any ga/crypto-owned-path-p
+                                      (list "lib/os/hal_mods/hal_core.aln" "lib/os/net_proto_mods/net_tls_access.aln"
+                                            "lib/os/net_wl_mods/net_wl_crypto_port.aln" "lib/os/vault_mods/vault_tls13.aln"
+                                            "lib/os/fs_mods/fs_crypto.aln" "src/be/x64/xa_be_x64.aln"
+                                            "tools/ir_verify/check.aln" "tools/eval/xa_eval_dispatch.aln"
+                                            "tools/lean/frontend/xa_lean_frontend.aln" "tools/verify/xa_verify_parse.aln"
+                                            "tests/run_pkg_test.aln" "bench/verify/AlienPrelude.lean")))))
+                (ck "HAL directories are owned" (and (funcall owned "examples/alien_os/hal/probe.aln")
+                                                      (funcall owned "tests/os/hal/probe.aln")
+                                                      (not (funcall owned "lib/crypto.aln"))))
+                (ck "porcelain rename endpoints"
+                    (equal (ga/status-paths (list "R  lib/a.aln" "lib/crypto_x.aln" "?? x.txt") nil)
+                           (list "lib/a.aln" "lib/crypto_x.aln" "x.txt")))
+                (ck "porcelain copy endpoints"
+                    (equal (ga/status-paths (list " C c" "source") nil) (list "c" "source")))
+                (ck "real Git commit, merge and dirty-tree audit" (and (test-crypto-history git owned)
+                         (sh/with-temp-dir "r4-osmod-canary"
+                           (lambda (dir) (ga/isolation-fixture git root dir)))))))))))
 
 ;; Octal printf escapes of a truncated ELF64 (section headers past EOF).
 (def- trunc-elf-oct () -> str
@@ -1070,7 +1076,7 @@
                   (and (not (fx= (at r2 0) 0)) (s/contains (at r2 1) "[FAIL] T0M wasm32-web probe: malformed Wasm artifact"))))))))
 
 ;; CLI entrypoint: --no-build skips the linked-delta builds.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv))) (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
          (src (load-sources root))
          (rs (list (section "manifest schema" (test-schema))

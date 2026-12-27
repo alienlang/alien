@@ -10,14 +10,16 @@
 ;;;   2. Deliberate negative forbidden-import probes (direct, 2-hop entry-dir sibling, entry-dir shadowing
 ;;;      of `lib/result.aln`, dotted `db.backup_enc`, T1-Enc headless inheritance, unresolved-import fail-closed)
 ;;;      plus a mock `os.fs_crypto` root-module self-test.
-;;;   3. Zero-crypto-import & zero-`!actors` audit on T0/T1 core modules PLUS NUL-delimited `--no-renames`
-;;;      git diff/status verification (with `--strict-zero-crypto-git` opt-in and non-breaking pure-crypto skip).
+;;;   3. Zero-crypto-import and zero-`!actors` audit on T0/T1 core modules. Git audits each commit, merge
+;;;      resolution and dirty tree for mixed AlienFS and crypto changes. Separate crypto commits rely on Tier-3
+;;;      review in check_pre_push.aln. Use --strict-zero-crypto-git to also require branch-wide isolation.
 ;;;   4. Complete linked artifact delta measurement via `build_embedded.aln` on x86-64 ELF and wasm32-web,
 ;;;      checking `text_all_bytes`, `text_user_bytes`, and `text_os_bytes` (`baseline == 0 < T0 < T1`),
 ;;;      ELF/Wasm monotonicity, and [SKIP] propagation.
 
 (import devtools.mod_path :as mp)
 (import result :as res)
+(import os_git_audit :as ga)
 (import sh :as sh)
 (import str :as s)
 (import sjson :as sjson)
@@ -1673,41 +1675,88 @@
       (s/starts-with p "tests/run_os_fs_")
       (s/starts-with p "tests/run_alienfs")
       (s/starts-with p "tests/run_os_access")
-      (s/starts-with p "tests/os/fs/run_")))
+      (s/starts-with p "tests/os/fs/")
+      (equal p "examples/alien_os/desktop/desktop_wasm.aln")
+      (s/starts-with p "bench/verify/os/OsFs")
+      (s/starts-with p "bench/verify/os/typed_extract/OsFs")
+      (s/starts-with p "bench/verify/os/flash_journal_")))
 
-;; True iff repository-relative path `p` falls under a non-AlienFS crypto-owned file pattern.
+;; Keep this pure copy evaluable by the Whole-Access kernel driver's predicate reader.
 (def- crypto-owned-path-p ((p str)) -> bool
   (or (s/starts-with p "lib/crypto")
       (s/starts-with p "lib/acr_tls")
       (s/starts-with p "lib/acr_quic")
       (s/starts-with p "lib/x509")
+      (s/starts-with p "lib/pki_mods/")
       (and (s/starts-with p "lib/")
            (or (s/contains p "crypto") (s/contains p "tls"))
-           (not (s/starts-with p "lib/os/fs_mods/fs_crypto")))
-      (equal p "lib/age.aln")
-      (equal p "lib/argon2.aln")
-      (equal p "lib/asn1.aln")
+           (not (s/starts-with p "lib/os/")))
+      (s/starts-with p "lib/age")
+      (s/starts-with p "lib/argon2")
+      (s/starts-with p "lib/asn1")
       (equal p "lib/bcrypt.aln")
       (equal p "lib/bech32.aln")
-      (equal p "lib/ct.aln")
-      (equal p "lib/noise.aln")
-      (equal p "lib/pem.aln")
-      (equal p "lib/ssh.aln")
+      (s/starts-with p "lib/ct")
+      (s/starts-with p "lib/tls")
+      (s/starts-with p "lib/quic")
+      (s/starts-with p "lib/net/tls")
+      (s/starts-with p "lib/net/quic")
+      (s/starts-with p "lib/net/noise")
+      (s/starts-with p "lib/browser/webauthn")
+      (s/starts-with p "tools/crypto/")
+      (s/starts-with p "tools/ir_verify/xa_irv_ct")
+      (equal p "src/air/rt/xa_air_rt_w1_data_aead.aln")
+      (equal p "src/air/rt/xa_air_rt_w1_data_blake2b.aln")
+      (equal p "src/air/rt/xa_air_rt_w1_data_hmac.aln")
+      (equal p "src/air/rt/xa_air_rt_w1_data_modexp.aln")
+      (equal p "src/air/rt/xa_air_rt_w1_data_sha1.aln")
+      (equal p "src/air/rt/xa_air_rt_w1_data_siv.aln")
+      (equal p "src/air/rt/xa_air_rt_w1_data_zc_crypto.aln")
+      (equal p "src/comp/xa_comp_aead_a64.aln")
+      (equal p "src/comp/xa_comp_aead_simd_x64.aln")
+      (equal p "src/comp/xa_comp_modexp_x64.aln")
+      (equal p "src/xa_comp_aead_x64.aln")
+      (s/starts-with p "tools/alienkey")
+      (s/starts-with p "lib/aes_")
+      (s/starts-with p "lib/blake2")
+      (s/starts-with p "lib/blake3")
+      (s/starts-with p "lib/chacha20")
+      (s/starts-with p "lib/cose")
+      (s/starts-with p "lib/ed25519")
+      (s/starts-with p "lib/ghash")
+      (s/starts-with p "lib/hkdf")
+      (s/starts-with p "lib/hmac")
+      (s/starts-with p "lib/jwt")
+      (s/starts-with p "lib/mlkem")
+      (s/starts-with p "lib/mldsa")
+      (s/starts-with p "lib/p256")
+      (s/starts-with p "lib/poly1305")
+      (s/starts-with p "lib/sha1")
+      (s/starts-with p "lib/sha256")
+      (s/starts-with p "lib/sha3")
+      (s/starts-with p "lib/sha512")
+      (s/starts-with p "lib/slhdsa")
+      (s/starts-with p "lib/x25519")
+      (s/starts-with p "bench/verify/tls13_checked/")
+      (s/starts-with p "bench/verify/quic_checked/")
+      (s/starts-with p "bench/verify/ssh_checked/")
+      (s/starts-with p "bench/verify/x509_checked/")
+      (s/starts-with p "bench/verify/cose_checked/")
+      (s/starts-with p "bench/verify/asn1_checked/")
+      (s/starts-with p "bench/verify/pem_checked/")
+      (s/starts-with p "bench/verify/jwt_checked/")
+      (s/starts-with p "lib/noise")
+      (s/starts-with p "lib/pem")
+      (s/starts-with p "lib/ssh")
       (s/starts-with p "lib/webauth")
       (equal p "lib/db/acr_mtls.aln")
       (equal p "lib/web/tls_split.aln")
       (equal p "lib/web/tls_trust.aln")
       (equal p "lib/acr_grpc_tls.aln")
       (equal p "lib/acr_http_tls_buf.aln")
-      (s/starts-with p "tools/ir_verify/")
-      (equal p "tools/xa_ir_verify.aln")
-      (equal p "tools/eval/xa_eval_dispatch.aln")
-      (equal p "tools/lean/frontend/xa_lean_frontend.aln")
-      (equal p "tools/verify/xa_verify_parse.aln")
-      (s/starts-with p "src/")
       (s/starts-with p "bench/verify/crypto/")
-      (equal p "bench/verify/AlienPrelude.lean")
       (equal p "bench/verify/acr/QuicH2Safety.lean")
+      (s/starts-with p "bench/verify/acr/AcrQuic")
       (s/starts-with p "bench/crypto/")
       (s/starts-with p "bench/crypto_proto/")
       (s/starts-with p "bench/x509/")
@@ -1724,7 +1773,6 @@
       (equal p "tests/db/w12_dist_rejoin_mtls_test.aln")
       (s/starts-with p "tests/crypto")
       (s/starts-with p "tests/x509")
-      (equal p "tests/run_pkg_test.aln")
       (s/starts-with p "tests/regress/hmac_rfc4231")
       (equal p "tests/acr/t33_acr_otp_ets_wss.aln")
       (s/starts-with p "tests/webauth")
@@ -1743,43 +1791,29 @@
                (s/contains p "curve") (s/contains p "ed25519") (s/contains p "p256")
                (s/contains p "mlkem") (s/contains p "mldsa") (s/contains p "webauth"))
            (not (s/contains p "alienfs"))
-           (not (s/contains p "os.fs")))
-      (equal p "docs/cryptography.md")
-      (equal p "docs/designs/crypto/crypto-audit-scope.md")
+           (not (s/contains p "os.fs"))
+           (not (s/starts-with p "tests/run_os_"))
+           (not (s/starts-with p "tests/fixtures/os_"))
+           (not (s/starts-with p "tests/os/")))
+      (s/starts-with p "docs/assets/bench/crypto/")
+      (s/starts-with p "docs/designs/crypto/")
+      (s/starts-with p "docs/crypto")
       (equal p "examples/crypto_ct_verified.aln")))
 
-;; Collect non-empty strings from a NUL-split list into `acc`.
-(def- non-empty-loop ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs)
-    (reverse acc)
-    (let ((x (car xs)))
-      (non-empty-loop (cdr xs) (if (fx> (len x) 0) (cons x acc) acc)))))
 
-;; Parse NUL-delimited path output (from `git diff --no-renames -z --name-only`).
-(def- parse-nul-paths ((raw str)) -> (list str)
-  (non-empty-loop (s/split-char raw 0) nil))
+;; AlienFS freezes compiler and verification tooling separately from crypto ownership.
+(def- alienfs-compiler-freeze-path-p ((p str)) -> bool
+  (or (s/starts-with p "src/")
+      (s/starts-with p "tools/ir_verify/")
+      (equal p "tools/xa_ir_verify.aln")
+      (s/starts-with p "tools/eval/")
+      (s/starts-with p "tools/lean/")
+      (s/starts-with p "tools/verify/")
+      (equal p "bench/verify/AlienPrelude.lean")))
 
-;; Extract all touched repo paths from NUL-delimited `git status --porcelain -z -uall` segments
-;; (handling `R`/`C` two-segment `XY dest\0orig\0` entries without quoting/rename bypass).
-(def- parse-porcelain-z-loop ((segs (list str)) (acc (list str))) -> (list str)
-  (if (null segs)
-    (reverse acc)
-    (let ((e (car segs)))
-      (if (fx<= (len e) 3)
-        (parse-porcelain-z-loop (cdr segs) acc)
-        (let* ((x (byte e 0))
-               (y (byte e 1))
-               (p (sub e 3 (len e)))
-               (is-rc (or (fx= x 82) (fx= y 82) (fx= x 67) (fx= y 67))))
-          (if (and is-rc (not (null (cdr segs))))
-            (let ((orig (cadr segs)))
-              (parse-porcelain-z-loop (cddr segs)
-                (if (fx> (len orig) 0) (cons orig (cons p acc)) (cons p acc))))
-            (parse-porcelain-z-loop (cdr segs) (cons p acc))))))))
-
-;; Parse `git status --porcelain -z -uall` output into raw repository-relative paths.
-(def- parse-porcelain-z-paths ((raw str)) -> (list str)
-  (parse-porcelain-z-loop (s/split-char raw 0) nil))
+;; Paths protected by the AlienFS audit, including its compiler freeze.
+(def- alienfs-protected-path-p ((p str)) -> bool
+  (or (crypto-owned-path-p p) (alienfs-compiler-freeze-path-p p)))
 
 ;; Filter `paths` down to the non-empty ones matching ownership predicate `owned-p` (`crypto-owned-path-p` or
 ;; `alienfs-owned-path-p`).
@@ -1979,25 +2013,28 @@
 
 ;; Inspect `bench/verify/run_verify.aln` across ALL THREE Git stages independently:
 ;; (1) `merge-base -> HEAD`, (2) `HEAD -> index`, (3) `index -> worktree`, verifying file type, exec mode,
-;; shebang, and exact AST projection. Returns `(vec ok-p crypto-touched alienfs-touched)`.
+;; shebang, and exact AST projection. The last two fields report only the index and worktree changes.
 (def- rv-inspect-git-stages ((git-bin str) (root str) (mb-sha str)) -> (vec any) (!fs-ro !exec !try)
   (let* ((rel "bench/verify/run_verify.aln")
          (wt-p (sh/path-join root rel))
          (wt-m (rv-worktree-mode wt-p)))
     ;; Validate regular file type via `sys-lstat` BEFORE opening `wt-p` (prevents blocking on FIFOs/devices!).
     (if (equal wt-m "")
-      (vec nil t nil)
-      (let* ((m-mb (sh/exec-cmd (list git-bin "-C" root "ls-tree" mb-sha "--" rel) ""))
-             (m-hd (sh/exec-cmd (list git-bin "-C" root "ls-tree" "HEAD" "--" rel) ""))
-             (m-ix (sh/exec-cmd (list git-bin "-C" root "ls-files" "--stage" "--" rel) ""))
-             (r-mb (sh/exec-cmd (list git-bin "-C" root "show" (cat mb-sha ":" rel)) ""))
-             (r-hd (sh/exec-cmd (list git-bin "-C" root "show" (cat "HEAD:" rel)) ""))
-             (r-ix (sh/exec-cmd (list git-bin "-C" root "show" (cat ":" rel)) ""))
+      (vec nil t nil t nil)
+      (let* ((m-mb (ga/audit-git git-bin root (list "ls-tree" mb-sha "--" rel)))
+             (m-hd (ga/audit-git git-bin root (list "ls-tree" "HEAD" "--" rel)))
+             (m-ix (ga/audit-git git-bin root (list "ls-files" "--stage" "--" rel)))
+             (r-mb (ga/audit-git git-bin root (list "show" (cat mb-sha ":" rel))))
+             (r-hd (ga/audit-git git-bin root (list "show" (cat "HEAD:" rel))))
+             (r-ix (ga/audit-git git-bin root (list "show" (cat ":" rel))))
              (r-wt (xa-try (lambda () (read-file wt-p)))))
         (if (or (not (fx= (at m-mb 0) 0)) (not (fx= (at m-hd 0) 0)) (not (fx= (at m-ix 0) 0))
                 (not (fx= (at r-mb 0) 0)) (not (fx= (at r-hd 0) 0)) (not (fx= (at r-ix 0) 0))
+                (not (and (audit-regular-mode-p (rv-git-mode-token (at m-mb 1)))
+                          (audit-regular-mode-p (rv-git-mode-token (at m-hd 1)))
+                          (audit-regular-mode-p (rv-git-mode-token (at m-ix 1)))))
                 (not (eq (at r-wt 0) 'ok)) (not (stringp (at r-wt 1))))
-          (vec nil t nil)
+          (vec nil t nil t nil)
       (let* ((mmb (rv-git-mode-token (at m-mb 1)))
              (mhd (rv-git-mode-token (at m-hd 1)))
              (mix (rv-git-mode-token (at m-ix 1)))
@@ -2009,7 +2046,9 @@
              (p3 (rv-compare-sources (at r-ix 1) wt-src))
              (all-ok (and (at p1 0) (at p2 0) (at p3 0))))
         (vec all-ok (or (not all-ok) mode-chg (at p1 1) (at p2 1) (at p3 1))
-             (or (at p1 2) (at p2 2) (at p3 2)))))))))
+             (or (at p1 2) (at p2 2) (at p3 2))
+             (or (not (equal mhd "100755")) (not (equal mix mhd)) (not (equal wt-m mix)) (at p2 1) (at p3 1))
+             (or (at p2 2) (at p3 2)))))))))
 
 ;; True iff `tgt` is a whitelisted AlienFS target, including the hardware conformance and Desktop FS / AOSYNC1 sync gates.
 (def- mk-alienfs-target-p ((tgt str)) -> bool ()
@@ -2395,24 +2434,27 @@
       (vec t non-af af-chg))))
 
 ;; Inspect `Makefile` across ALL THREE Git stages (`merge-base -> HEAD`, `HEAD -> index`, `index -> worktree`),
-;; checking worktree regular-file type BEFORE reading. Returns `(vec ok-p non-alienfs-changed alienfs-changed)`.
+;; checking worktree regular-file type BEFORE reading. The last two fields exclude committed changes.
 (def- mk-inspect-git-stages ((git-bin str) (root str) (mb-sha str)) -> (vec any) (!fs-ro !exec !try)
   (let* ((rel "Makefile")
          (wt-p (sh/path-join root rel))
          (wt-m (rv-worktree-mode wt-p)))
     (if (equal wt-m "")
-      (vec nil t nil)
-      (let* ((m-mb (sh/exec-cmd (list git-bin "-C" root "ls-tree" mb-sha "--" rel) ""))
-             (m-hd (sh/exec-cmd (list git-bin "-C" root "ls-tree" "HEAD" "--" rel) ""))
-             (m-ix (sh/exec-cmd (list git-bin "-C" root "ls-files" "--stage" "--" rel) ""))
-             (r-mb (sh/exec-cmd (list git-bin "-C" root "show" (cat mb-sha ":" rel)) ""))
-             (r-hd (sh/exec-cmd (list git-bin "-C" root "show" (cat "HEAD:" rel)) ""))
-             (r-ix (sh/exec-cmd (list git-bin "-C" root "show" (cat ":" rel)) ""))
+      (vec nil t nil t nil)
+      (let* ((m-mb (ga/audit-git git-bin root (list "ls-tree" mb-sha "--" rel)))
+             (m-hd (ga/audit-git git-bin root (list "ls-tree" "HEAD" "--" rel)))
+             (m-ix (ga/audit-git git-bin root (list "ls-files" "--stage" "--" rel)))
+             (r-mb (ga/audit-git git-bin root (list "show" (cat mb-sha ":" rel))))
+             (r-hd (ga/audit-git git-bin root (list "show" (cat "HEAD:" rel))))
+             (r-ix (ga/audit-git git-bin root (list "show" (cat ":" rel))))
              (r-wt (xa-try (lambda () (read-file wt-p)))))
         (if (or (not (fx= (at m-mb 0) 0)) (not (fx= (at m-hd 0) 0)) (not (fx= (at m-ix 0) 0))
                 (not (fx= (at r-mb 0) 0)) (not (fx= (at r-hd 0) 0)) (not (fx= (at r-ix 0) 0))
+                (not (and (audit-regular-mode-p (rv-git-mode-token (at m-mb 1)))
+                          (audit-regular-mode-p (rv-git-mode-token (at m-hd 1)))
+                          (audit-regular-mode-p (rv-git-mode-token (at m-ix 1)))))
                 (not (eq (at r-wt 0) 'ok)) (not (stringp (at r-wt 1))))
-          (vec nil t nil)
+          (vec nil t nil t nil)
           (let* ((mmb (rv-git-mode-token (at m-mb 1)))
                  (mhd (rv-git-mode-token (at m-hd 1)))
                  (mix (rv-git-mode-token (at m-ix 1)))
@@ -2423,7 +2465,9 @@
                  (p2 (mk-compare-sources (at r-hd 1) (at r-ix 1)))
                  (p3 (mk-compare-sources (at r-ix 1) wt-src)))
             (vec t (or mode-chg (at p1 1) (at p2 1) (at p3 1))
-                 (or (at p1 2) (at p2 2) (at p3 2)))))))))
+                 (or (at p1 2) (at p2 2) (at p3 2))
+                 (or (not (equal mix mhd)) (not (equal wt-m mix)) (at p2 1) (at p3 1))
+                 (or (at p2 2) (at p3 2)))))))))
 
 ;; Scan one Markdown line updating HTML comment state (`<!--` opens, `-->` closes).
 (def- api-scan-html-comment ((s str) (i i64) (n i64) (in-cm bool)) -> bool ()
@@ -2507,13 +2551,19 @@
     (not (equal (api-doc-err-corrupt-loop (s/split-char src-a 10) nil 0 0 nil nil)
                 (api-doc-err-corrupt-loop (s/split-char src-b 10) nil 0 0 nil nil)))))
 
-;; Inspect `docs/os.md` across all 3 Git stages (`merge-base -> HEAD`, `HEAD -> index`, `index -> worktree`)
-;; to detect edits to the Section 7.2 AlienFS-owned `ERR_CORRUPT` slice without misclassifying unrelated doc edits.
-;; Returns `(vec ok-p api-alienfs-changed)`.
-(def- api-doc-show-stage ((git-bin str) (root str) (spec-prefix str)) -> (vec any) (!fs-ro !exec !try)
-  (let ((r0 (sh/exec-cmd (list git-bin "-C" root "show" (cat spec-prefix "docs/os.md")) "")))
-    (if (fx= (at r0 0) 0) r0
-      (sh/exec-cmd (list git-bin "-C" root "show" (cat spec-prefix "docs/ALIEN-OS-API.md")) ""))))
+;; Read exactly one of the API doc paths from a commit or the index, checking its mode before use.
+(def- api-doc-show-stage ((git-bin str) (root str) (rev str)) -> (vec any) !exec
+  (let* ((paths (list "docs/os.md" "docs/ALIEN-OS-API.md"))
+         (r (ga/audit-git git-bin root (append (if (equal rev "") (list "ls-files" "--stage" "-z" "--")
+                                           (list "ls-tree" "-z" rev "--")) paths)))
+         (rows (ga/audit-paths (at r 1))))
+    (if (or (not (fx= (at r 0) 0)) (null rows) (not (null (cdr rows)))
+            (not (audit-regular-mode-p (rv-git-mode-token (car rows)))))
+      (vec 1 "" "")
+      (let* ((row (car rows)) (tab (bytes-find-byte row 0 9))
+             (path (if (fx< tab 0) "" (sub row (fx+ tab 1) (len row)))))
+        (if (audit-api-path-p path) (ga/audit-git git-bin root (list "show" (cat rev ":" path)))
+          (vec 1 "" ""))))))
 
 ;; Pick the single valid regular worktree API doc path (`docs/os.md` or legacy `docs/ALIEN-OS-API.md`).
 ;; `try-lstat` returns `(res/Ok st)` on presence, `(res/Ok nil)` on ENOENT, and `(res/Err ...)` on I/O errors:
@@ -2536,7 +2586,7 @@
 
 ;; Live 6-case regression for api-doc-pick-worktree & api-doc-inspect-git-stages (canonical-only, legacy-only, both-present, neither-present, symlink+legacy, staged Git rename).
 (def- test-api-doc-rename-selftest ((git-bin str)) -> bool (!io !fs !exec !try)
-  (let* ((tmp (sh/mktemp-dir "alien-apidoc-st"))
+  (let* ((tmp (sh/mktemp-dir "r4-osmod-apidoc"))
          (_rm0 (sh/exec-cmd (list "rm" "-rf" tmp) ""))
          (d (sh/path-join tmp "docs"))
          (_md (sh/mkdir-p d))
@@ -2567,14 +2617,12 @@ R=1
          (ok5 (equal (api-doc-pick-worktree tmp) ""))
          ;; 6. Staged uncommitted Git rename (HEAD has ALIEN-OS-API.md, index+worktree have os.md) -> ok=t, changed=nil
          (_rm0c (sh/exec-cmd (list "rm" "-f" p0) ""))
-         (_gi (sh/exec-cmd (list git-bin "-C" tmp "init" "-q") ""))
-         (_gc1 (sh/exec-cmd (list git-bin "-C" tmp "config" "user.name" "t") ""))
-         (_gc2 (sh/exec-cmd (list git-bin "-C" tmp "config" "user.email" "t@t") ""))
-         (_ga1 (sh/exec-cmd (list git-bin "-C" tmp "add" "docs/ALIEN-OS-API.md") ""))
-         (_gcm (sh/exec-cmd (list git-bin "-C" tmp "commit" "-q" "-m" "base") ""))
-         (mb-r (sh/exec-cmd (list git-bin "-C" tmp "rev-parse" "HEAD") ""))
+         (_gi (ga/audit-git git-bin tmp (list "init" "-q")))
+         (_ga1 (ga/audit-git git-bin tmp (list "add" "docs/ALIEN-OS-API.md")))
+         (_gcm (ga/fixture-git git-bin tmp (list "commit" "-q" "-m" "base")))
+         (mb-r (ga/audit-git git-bin tmp (list "rev-parse" "HEAD")))
          (mb-s (s/trim (at mb-r 1)))
-         (_gmv (sh/exec-cmd (list git-bin "-C" tmp "mv" "docs/ALIEN-OS-API.md" "docs/os.md") ""))
+         (_gmv (ga/audit-git git-bin tmp (list "mv" "docs/ALIEN-OS-API.md" "docs/os.md")))
          (stg (api-doc-inspect-git-stages git-bin tmp mb-s))
          (ok6 (and (at stg 0) (not (at stg 1))))
          (_clean (sh/exec-cmd (list "rm" "-rf" tmp) "")))
@@ -2583,31 +2631,18 @@ R=1
 (def- api-doc-inspect-git-stages ((git-bin str) (root str) (mb-sha str)) -> (vec any) (!fs-ro !exec !try)
   (let ((wt-p (api-doc-pick-worktree root)))
     (if (equal wt-p "")
-      (vec nil nil)
-      (let* ((r-mb (api-doc-show-stage git-bin root (cat mb-sha ":")))
-             (r-hd (api-doc-show-stage git-bin root "HEAD:"))
-             (r-ix (api-doc-show-stage git-bin root ":"))
+      (vec nil nil nil)
+      (let* ((r-mb (api-doc-show-stage git-bin root mb-sha))
+             (r-hd (api-doc-show-stage git-bin root "HEAD"))
+             (r-ix (api-doc-show-stage git-bin root ""))
              (r-wt (xa-try (lambda () (read-file wt-p)))))
         (if (or (not (fx= (at r-mb 0) 0)) (not (fx= (at r-hd 0) 0)) (not (fx= (at r-ix 0) 0))
                 (not (eq (at r-wt 0) 'ok)) (not (stringp (at r-wt 1))))
-          (vec nil nil)
-          (let ((wt-src (str (at r-wt 1))))
-            (vec t (or (api-doc-err-corrupt-changed-p (at r-mb 1) (at r-hd 1))
-                       (api-doc-err-corrupt-changed-p (at r-hd 1) (at r-ix 1))
-                       (api-doc-err-corrupt-changed-p (at r-ix 1) wt-src)))))))))
-
-;; Inspect `git ls-files -v` output and return any tracked paths carrying `assume-unchanged` (lowercase tag)
-;; or `skip-worktree` (`S `) index flags that hide worktree modifications from `git status`.
-(def- hidden-index-flag-paths-loop ((lines (list str)) (acc (list str))) -> (list str) ()
-  (if (null lines)
-    (reverse acc)
-    (let ((ln (car lines)))
-      (if (fx< (len ln) 3)
-        (hidden-index-flag-paths-loop (cdr lines) acc)
-        (let ((ch (at ln 0)))
-          (if (or (and (fx>= ch 97) (fx<= ch 122)) (fx= ch 83))
-            (hidden-index-flag-paths-loop (cdr lines) (cons (substring ln 2 (len ln)) acc))
-            (hidden-index-flag-paths-loop (cdr lines) acc)))))))
+          (vec nil nil nil)
+          (let* ((wt-src (str (at r-wt 1)))
+                 (dirty (or (api-doc-err-corrupt-changed-p (at r-hd 1) (at r-ix 1))
+                            (api-doc-err-corrupt-changed-p (at r-ix 1) wt-src))))
+            (vec t (or (api-doc-err-corrupt-changed-p (at r-mb 1) (at r-hd 1)) dirty) dirty)))))))
 
 ;; True iff `sys-lstat` result `st` is a POSIX FIFO (`S_IFIFO = 4096`).
 (def- lstat-fifo-p ((st any)) -> bool ()
@@ -2623,7 +2658,7 @@ R=1
 ;; Combine path-level crypto ownership with diff/stage findings for shared `run_verify.aln` and `Makefile`.
 (def- effective-crypto-paths ((paths (list str)) (rv-crypto-touched bool) (rv-ok bool)
                               (mk-crypto-touched bool) (mk-ok bool) (api-ok bool)) -> (list str) ()
-  (let* ((base (filter-owned-paths paths crypto-owned-path-p nil))
+  (let* ((base (filter-owned-paths paths alienfs-protected-path-p nil))
          (b1 (if (and (or rv-crypto-touched (not rv-ok))
                       (not (str-mem-p "bench/verify/run_verify.aln" base)))
                (cons "bench/verify/run_verify.aln" base)
@@ -2704,17 +2739,17 @@ R=1
          (api-pre "### 3.1 Rights\nR=1\n<pre>\n### 3.2 Error Codes\n| Code | Meaning |\n|---|---|\n| `ERR_CORRUPT` | orig |\n### 3.3 Counters\n</pre>\n52-bit\n")
          (api-incm "### 3.1 Rights\nR=1\n### 3.2 Error Codes\n| Code | Meaning |\n<!-- editorial note -->\n|---|---|\n| `ERR_CORRUPT` | orig |\n### 3.3 Counters\n52-bit\n")
          (api-unrel "### 3.1 Rights\nR=1 edited\n### 3.2 Error Codes\n| Code | Meaning |\n|---|---|\n| `ERR_CORRUPT` | orig |\n### 3.3 Counters\n52-bit\n")
-         (_r0 (sh/exec-cmd (list git-bin "-C" tmp "update-index" "--no-assume-unchanged" "lib/crypto.aln") ""))
-         (_r1 (sh/exec-cmd (list git-bin "-C" tmp "checkout" "HEAD" "--" "Makefile" "lib/crypto.aln" "docs/os.md") ""))
+         (_r0 (ga/audit-git git-bin tmp (list "update-index" "--no-assume-unchanged" "lib/crypto.aln")))
+         (_r1 (ga/audit-git git-bin tmp (list "checkout" "HEAD" "--" "Makefile" "lib/crypto.aln" "docs/os.md")))
          (rcs (write-and-audit-each tmp t mb mkp (list mk-cont mk-crlf mk-eval mk-hdr-exp mk-tgt-var mk-defgoal mk-steal
                                                        mk-defbody mk-premake) nil))
-         (_c2 (sh/exec-cmd (list git-bin "-C" tmp "checkout" "HEAD" "--" "Makefile") ""))
+         (_c2 (ga/audit-git git-bin tmp (list "checkout" "HEAD" "--" "Makefile")))
          ;; Default mode (`strict=nil`): section 3.2 edit, delimiter removal, HTML comment, 4-backtick, 4-space fence, OR `<pre>` raw HTML + `lib/crypto.aln` MUST fail closed!
          (_a1 (sh/write-atomic apip api-ec 420))
          (_a2 (sh/write-atomic crp "(module crypto) ;; edit\n" 420))
          (ra1 (check-zero-crypto-git-core tmp nil mb t t t))
          (ras (write-and-audit-each tmp nil mb apip (list api-delim api-hcm api-f4 api-ind4 api-pre api-incm) nil))
-         ;; Default mode (`strict=nil`): unrelated section 3.1 edit + `lib/crypto.aln` MUST skip as non-AlienFS!
+         ;; Default mode: unrelated section 3.1 and crypto edits pass because neither is AlienFS-owned.
          (_a3 (sh/write-atomic apip api-unrel 420))
          (ra2 (check-zero-crypto-git-core tmp nil mb t t t))
          (ok-all (and (all-audits-fail-p rcs) (not (at ra1 0)) (all-audits-fail-p ras)
@@ -2766,7 +2801,7 @@ R=1
          (at (mk-compare-sources "all:\nbench-alienfs:\nifeq = 1\n\t@echo bad\n" "all:\nbench-alienfs:\nifeq = 1\n\t@echo tampered\n") 1)
          ;; Dropping the sole explicit goal (`@$(MAKE) verify-alienfs` -> `@$(MAKE)`) switches to default goal and MUST fail closed!
          (at (mk-compare-sources "all:\ncheck: all\n\t@$(MAKE) verify-alienfs\n" "all:\ncheck: all\n\t@$(MAKE)\n") 1)
-         (at ra2 0) (fx= (at ra2 3) 1)))
+         (at ra2 0) (fx= (at ra2 1) 1) (fx= (at ra2 3) 0)))
          (r-ln (run-symlink-realdir-probe tmp)))
     (cons (and ok-all (car r-ln)) (cdr r-ln))))
 
@@ -2788,7 +2823,8 @@ R=1
              (lib-d (sh/path-join root "lib"))
              (self-f (sh/path-join root "tests/os/fs/run_os_fs_modularity_test.aln"))
              (rpr (if is-fifo
-                    (sh/exec-cmd (list timeout-bin "5s" ar-bin "--lib-dir" lib-d self-f "--probe-rv-stages" tmp mb) "")
+                    (sh/exec-cmd (list timeout-bin "5s" ar-bin "--lib-dir" lib-d "--lib-dir" (sh/path-join root "tests/os")
+                                       self-f "--probe-rv-stages" tmp mb) "")
                     (vec 1 "" ""))))
         (cons (and is-fifo (fx= (at rpr 0) 0)) 0)))))
 
@@ -2817,28 +2853,28 @@ R=1
                         (sh/mkdir-p (sh/path-join tmp "bench/verify/crypto"))
                         (sh/mkdir-p (sh/path-join tmp "lib"))
                         (sh/mkdir-p (sh/path-join tmp "docs"))
-                        (sh/exec-cmd (list git-bin "-C" tmp "init" "-q") "")
-                        (sh/exec-cmd (list git-bin "-C" tmp "config" "user.email" "t@example.com") "")
-                        (sh/exec-cmd (list git-bin "-C" tmp "config" "user.name" "t") "")
+                        (ga/audit-git git-bin tmp (list "init" "-q"))
+
+
                         (sh/write-atomic rvp base 493)
                         (sh/write-atomic mkp mk-base 420)
                         (sh/write-atomic crp "(module crypto)\n" 420)
                         (sh/write-atomic ckp "#!/usr/bin/env alien-run\n" 493)
                         (sh/write-atomic (sh/path-join tmp "docs/os.md") "### 3.1 Rights\nR=1\n### 3.2 Error Codes\n| Code | Meaning |\n|---|---|\n| `ERR_CORRUPT` | orig |\n### 3.3 Counters\n52-bit\n" 420)
-                        (sh/exec-cmd (list git-bin "-C" tmp "add" "bench/verify/run_verify.aln" "Makefile" "lib/crypto.aln" "bench/verify/crypto/check.aln" "docs/os.md") "")
-                        (sh/exec-cmd (list git-bin "-C" tmp "commit" "-q" "-m" "base") "")
-                        (let* ((mb (s/trim (at (sh/exec-cmd (list git-bin "-C" tmp "rev-parse" "HEAD") "") 1)))
+                        (ga/audit-git git-bin tmp (list "add" "bench/verify/run_verify.aln" "Makefile" "lib/crypto.aln" "bench/verify/crypto/check.aln" "docs/os.md"))
+                        (ga/fixture-git git-bin tmp (list "commit" "-q" "-m" "base"))
+                        (let* ((mb (s/trim (at (ga/audit-git git-bin tmp (list "rev-parse" "HEAD")) 1)))
                                (_a1 (sh/write-atomic rvp pred-edit 493))
-                               (_a2 (sh/exec-cmd (list git-bin "-C" tmp "add" "bench/verify/run_verify.aln") ""))
+                               (_a2 (ga/audit-git git-bin tmp (list "add" "bench/verify/run_verify.aln")))
                                (_a3 (sh/write-atomic rvp af-cat 493))
                                (ra (rv-inspect-git-stages git-bin tmp mb))
-                               (_b1 (sh/exec-cmd (list git-bin "-C" tmp "checkout" "HEAD" "--" "bench/verify/run_verify.aln") ""))
+                               (_b1 (ga/audit-git git-bin tmp (list "checkout" "HEAD" "--" "bench/verify/run_verify.aln")))
                                (_b2 (sh/write-atomic rvp af-cat 493))
                                (rb (rv-inspect-git-stages git-bin tmp mb))
                                (_c1 (sh/write-atomic rvp shebang-edit 493))
                                (rc (rv-inspect-git-stages git-bin tmp mb))
                                ;; Under `core.filemode=false`: mode drops on `run_verify.aln`, `Makefile`, AND `bench/verify/crypto/check.aln` MUST ALL fail closed!
-                               (_d0 (sh/exec-cmd (list git-bin "-C" tmp "config" "core.filemode" "false") ""))
+                               (_d0 (ga/audit-git git-bin tmp (list "config" "core.filemode" "false")))
                                (_d1 (sh/write-atomic rvp base 420))
                                (rd1 (check-zero-crypto-git-core tmp t mb t t t))
                                (_d2 (sh/write-atomic rvp base 493))
@@ -2858,8 +2894,8 @@ R=1
                                (rf4 (check-zero-crypto-git-core tmp t mb t t t))
                                (_g1 (sh/write-atomic crp "(module crypto) ;; edit\n" 420))
                                (rg1 (check-zero-crypto-git-core tmp nil mb t t t))
-                               (_g2 (sh/exec-cmd (list git-bin "-C" tmp "checkout" "HEAD" "--" "lib/crypto.aln" "Makefile") ""))
-                               (_h1 (sh/exec-cmd (list git-bin "-C" tmp "update-index" "--assume-unchanged" "lib/crypto.aln") ""))
+                               (_g2 (ga/audit-git git-bin tmp (list "checkout" "HEAD" "--" "lib/crypto.aln" "Makefile")))
+                               (_h1 (ga/audit-git git-bin tmp (list "update-index" "--assume-unchanged" "lib/crypto.aln")))
                                (rh1 (check-zero-crypto-git-core tmp t mb t t t))
                                (r-ma (test-mk-cont-and-api-e2e git-bin tmp mb mkp crp)))
                           (cons (and (at ra 0) (at ra 1) (at ra 2)
@@ -2919,7 +2955,7 @@ R=1
 ;; Classify touched git paths into `"skip-pure-crypto"`, `"fail-crypto"`, or `"pass"`.
 (def- classify-zero-crypto-git-paths ((all-paths (list str)) (strict-git bool)) -> str
   (let ((afs-hits (filter-owned-paths all-paths alienfs-owned-path-p nil))
-        (cr-hits (filter-owned-paths all-paths crypto-owned-path-p nil)))
+        (cr-hits (filter-owned-paths all-paths alienfs-protected-path-p nil)))
     (cond
       ((and (not strict-git) (null afs-hits) (not (null cr-hits))) "skip-pure-crypto")
       ((not (null cr-hits)) "fail-crypto")
@@ -2929,7 +2965,7 @@ R=1
 (def- mixed-crypto-fail-p ((af str) (xs (list str))) -> bool
   (cond
     ((null xs) t)
-    ((and (crypto-owned-path-p (car xs)) (equal (classify-zero-crypto-git-paths (list af (car xs)) nil) "fail-crypto"))
+    ((and (alienfs-protected-path-p (car xs)) (equal (classify-zero-crypto-git-paths (list af (car xs)) nil) "fail-crypto"))
      (mixed-crypto-fail-p af (cdr xs)))
     (t nil)))
 
@@ -2939,14 +2975,14 @@ R=1
          ((b1 !strbuf) (strbuf-new 64))
          ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-str! b1 "lib/os/fs_mods/fs_core.aln") 0))
          ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-str! b1 "lib/crypto.aln") 0))
-         (diff-paths (parse-nul-paths (strbuf-to-str b1)))
-         (diff-hits (filter-owned-paths diff-paths crypto-owned-path-p nil))
+         (diff-paths (ga/audit-paths (strbuf-to-str b1)))
+         (diff-hits (filter-owned-paths diff-paths alienfs-protected-path-p nil))
          ((b2 !strbuf) (strbuf-new 96))
          ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "R  lib/moved.aln") 0))
          ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "lib/crypto_safe.aln") 0))
          ((b2 !strbuf) (strbuf-push-byte! (strbuf-push-str! b2 "?? lib/os/fs_mods/fs_wire.aln") 0))
-         (stat-paths (parse-porcelain-z-paths (strbuf-to-str b2)))
-         (stat-hits (filter-owned-paths stat-paths crypto-owned-path-p nil))
+         (stat-paths (ga/status-paths (ga/audit-paths (strbuf-to-str b2)) nil))
+         (stat-hits (filter-owned-paths stat-paths alienfs-protected-path-p nil))
          (mixed-verdict (classify-zero-crypto-git-paths
                           (list "examples/alien_os/smp_net_x64/server_fs.aln" "lib/x509_crypto.aln") nil))
          (shared-mk-verdict (classify-zero-crypto-git-paths (list "Makefile" "lib/x509_crypto.aln") nil))
@@ -2980,8 +3016,8 @@ R=1
                         (crypto-owned-path-p "lib/acr_quic_crypto.aln")
                         (crypto-owned-path-p "lib/x509_crypto.aln")
                         (crypto-owned-path-p "lib/x509_verify.aln")
-                        (crypto-owned-path-p "src/xa_air_rt_w1_data_aead.aln")
-                        (crypto-owned-path-p "src/xa_comp_mod_tramp.aln")
+                        (alienfs-compiler-freeze-path-p "src/xa_air_rt_w1_data_aead.aln")
+                        (alienfs-compiler-freeze-path-p "src/xa_comp_mod_tramp.aln")
                         (mixed-crypto-fail-p "examples/alien_os/smp_net_x64/server_fs.aln"
                           (list "lib/x509.aln" "tests/crypto_test.aln" "tests/x509_test.aln" "bench/crypto/run.aln"
                                 "src/xa_comp_aead_x64.aln" "src/xa_air_rt_w1_data_str.aln" "tests/acr/t64_acr_quic_pq_hw_aead.aln"
@@ -3042,9 +3078,507 @@ R=1
       (print (cat "[SKIP] zero-crypto-edit git audit: " reason))
       (vec t 0 0 1))))
 
-;; Automated git diff/status check asserting zero crypto-owned files are modified, added, or untracked
-;; whenever AlienFS paths are touched (or `--strict-zero-crypto-git` is passed).
-(def- check-zero-crypto-git-core ((root str) (strict-git bool) (base-ref str) (explicit-base bool) (req-git-base bool) (quiet bool)) -> (vec any) (!io !fs-ro !exec !try)
+;; Both names of the moved API doc participate in history and dirty-stage checks.
+(def- audit-api-path-p ((p str)) -> bool
+  (or (equal p "docs/os.md") (equal p "docs/ALIEN-OS-API.md")))
+
+;; Shared paths have independent AlienFS and crypto projections.
+(def- audit-shared-path-p ((p str)) -> bool
+  (or (equal p "Makefile") (equal p "bench/verify/run_verify.aln") (audit-api-path-p p)))
+
+;; Collect the old and new object IDs of changed regular shared files.
+(def- audit-shared-oids ((rows (list any)) (oids (map str bool))) -> (map str bool)
+  (if (null rows) oids
+    (let* ((r (car rows))
+           (a (if (and (audit-shared-path-p (at r 0)) (audit-regular-mode-p (at r 1)))
+                  (put oids (at r 3) t) oids))
+           (b (if (and (audit-shared-path-p (at r 0)) (audit-regular-mode-p (at r 2)))
+                  (put a (at r 4) t) a)))
+      (audit-shared-oids (cdr rows) b))))
+
+;; Gather shared object IDs across the entire log so history needs one cat-file launch.
+(def- audit-history-oids ((units (list any)) (oids (map str bool))) -> (map str bool)
+  (if (null units) oids
+    (audit-history-oids (cdr units) (audit-shared-oids (at (car units) 2) oids))))
+
+;; Decode cat-file's length-prefixed blobs. A truncated, missing or unexpected object fails the audit.
+(def- audit-read-blobs ((raw str) (i i64) (oids (list str)) (blobs (map str str))) -> (vec any)
+  (if (null oids) (vec (fx= i (len raw)) blobs)
+    (let* ((nl (bytes-find-byte raw i 10))
+           (prefix (cat (car oids) " blob "))
+           (start (fx+ i (len prefix)))
+           (size (if (and (fx> nl start) (string-eq-at raw i prefix))
+                   (s/parse-int-strict (sub raw start nl)) nil)))
+      (if (or (null size) (fx< size 0) (fx>= size (fx- (len raw) (fx+ nl 1))))
+        (vec nil blobs)
+        (let ((end (fx+ (fx+ nl 1) size)))
+          (if (not (fx= (byte raw end) 10)) (vec nil blobs)
+            (audit-read-blobs raw (fx+ end 1) (cdr oids)
+              (put blobs (car oids) (sub raw (fx+ nl 1) end)))))))))
+
+;; Load all regular shared blobs needed by ordinary commits in one binary-safe batch.
+(def- audit-history-blobs ((git str) (root str) (units (list any))) -> (vec any) !exec
+  (let ((oids (map-keys (audit-history-oids units (map)))))
+    (if (null oids) (vec t (map))
+      (let ((r (ga/git-input git root (list "cat-file" "--batch")
+                            (cat (string-join oids "\n") "\n"))))
+        (if (fx= (at r 0) 0) (audit-read-blobs (at r 1) 0 oids (map)) (vec nil (map)))))))
+
+;; Missing files are valid historical states. A non-regular object must never be parsed as source.
+(def- audit-regular-mode-p ((mode str)) -> bool
+  (or (equal mode "100644") (equal mode "100755")))
+
+;; Read a shared path at a commit, preserving absence and rejecting non-regular modes.
+(def- git-shared-file ((ctx (list str)) (rev str) (path str)) -> (vec any) !exec
+  (if (equal rev "") (vec t "000000" "")
+    (let* ((tree (ga/prepared-git ctx (list "ls-tree" rev "--" path)))
+           (mode (rv-git-mode-token (at tree 1))))
+      (cond
+        ((not (fx= (at tree 0) 0)) (vec nil mode ""))
+        ((equal (at tree 1) "") (vec t "000000" ""))
+        ((not (audit-regular-mode-p mode)) (vec nil mode ""))
+        (t (let ((raw (ga/prepared-git ctx (list "show" (cat rev ":" path)))))
+             (vec (fx= (at raw 0) 0) mode (at raw 1))))))))
+
+;; Translate a raw history row to a file state using the preloaded blob table.
+(def- audit-row-file ((r (vec any)) (side i64) (blobs (map str str))) -> (vec any)
+  (let ((mode (at r side)) (oid (at r (fx+ side 2))))
+    (vec (or (equal mode "000000") (and (audit-regular-mode-p mode) (has blobs oid)))
+         mode (get-or blobs oid ""))))
+
+;; Compare the AlienFS and non-AlienFS projections of one shared path. A historical creation or
+;; deletion is a file-level change, independent of the AlienFS content it might contain.
+(def- audit-shared-edit ((path str) (a (vec any)) (b (vec any))) -> (vec any) !try
+  (cond
+    ((not (and (at a 0) (at b 0))) (vec nil t nil))
+    ((equal a b) (vec t nil nil))
+    ((audit-api-path-p path)
+     (vec t nil (api-doc-err-corrupt-changed-p (at a 2) (at b 2))))
+    ((or (equal (at a 1) "000000") (equal (at b 1) "000000")) (vec t t nil))
+    (t (let ((r (if (equal path "Makefile") (mk-compare-sources (at a 2) (at b 2))
+                  (rv-compare-sources (at a 2) (at b 2)))))
+         (vec (at r 0) (or (not (equal (at a 1) (at b 1))) (at r 1)) (at r 2))))))
+
+;; Choose the doc's present name in one tree when the change records contain both paths.
+(def- audit-log-api ((rows (list any)) (side i64) (blobs (map str str)) (state (vec any))) -> (vec any)
+  (if (null rows) state
+    (let* ((row (car rows)) (p (at row 0)) (present (not (equal (at row side) "000000"))))
+      (if (and (audit-api-path-p p) present)
+        (if (equal (at state 1) "000000") (audit-log-api (cdr rows) side blobs (audit-row-file row side blobs))
+          (vec nil "" ""))
+        (audit-log-api (cdr rows) side blobs state)))))
+
+;; Inspect a single ordinary commit using only the batched log and shared blobs.
+(def- audit-log-shared ((rows (list any)) (blobs (map str str)) (edits (map str any))) -> (map str any) !try
+  (if (null rows) edits
+    (let* ((r (car rows)) (p (at r 0)))
+      (audit-log-shared (cdr rows) blobs
+        (if (or (equal p "Makefile") (equal p "bench/verify/run_verify.aln"))
+          (put edits p (audit-shared-edit p (audit-row-file r 1 blobs) (audit-row-file r 2 blobs)))
+          edits)))))
+
+;; Compare canonical and legacy paths together, so a content-preserving rename leaves the slice unchanged.
+(def- audit-log-edits ((rows (list any)) (paths (list str)) (blobs (map str str))) -> (map str any) !try
+  (let ((edits (audit-log-shared rows blobs (map))) (missing (vec t "000000" "")))
+    (if (not (ga/audit-any audit-api-path-p paths)) edits
+      (put edits "docs/os.md" (audit-shared-edit "docs/os.md"
+        (audit-log-api rows 1 blobs missing) (audit-log-api rows 2 blobs missing))))))
+
+;; Read the API projection under its canonical or legacy name, rejecting simultaneous copies.
+(def- audit-commit-file ((ctx (list str)) (rev str) (path str)) -> (vec any) !exec
+  (let ((a (git-shared-file ctx rev path)))
+    (if (not (audit-api-path-p path)) a
+      (let ((b (git-shared-file ctx rev "docs/ALIEN-OS-API.md")))
+        (cond
+          ((not (and (at a 0) (at b 0))) (vec nil "" ""))
+          ((equal (at a 1) "000000") b)
+          ((equal (at b 1) "000000") a)
+          (t (vec nil "" "")))))))
+
+;; All names of a shared file count when selecting its projection.
+(def- shared-touched-p ((path str) (paths (list str))) -> bool
+  (ga/audit-any (lambda (p) (or (equal p path) (and (audit-api-path-p p) (audit-api-path-p path)))) paths))
+
+;; Read only the projections affected by a clean deviation from the automatic tree.
+(def- merge-shared-edits ((ctx (list str)) (from str) (to str) (paths (list str))
+                          (shared (list str)) (edits (map str any))) -> (map str any) (!exec !try)
+  (if (null shared) edits
+    (let ((p (car shared)))
+      (merge-shared-edits ctx from to paths (cdr shared)
+        (if (shared-touched-p p paths)
+          (put edits p (audit-shared-edit p (audit-commit-file ctx from p) (audit-commit-file ctx to p)))
+          edits)))))
+
+;; Extract the shared files with split AlienFS and non-AlienFS ownership.
+(def- shared-projections () -> (list str)
+  (list "Makefile" "bench/verify/run_verify.aln" "docs/os.md"))
+
+;; A parent contributes a shared AlienFS projection only if every best base differs.
+(def- shared-side-edit-p ((ctx (list str)) (bases (list str)) (path str)
+                          (file (vec any))) -> bool (!exec !try)
+  (or (null bases)
+      (and (at (audit-shared-edit path (audit-commit-file ctx (car bases) path) file) 2)
+           (shared-side-edit-p ctx (cdr bases) path file))))
+
+;; A shared projection is relevant only when a base comparison changes its path.
+(def- shared-side-path-domain-p ((ctx (list str)) (side (vec any)) (paths (list str))) -> bool (!exec !try)
+  (and (pairp paths)
+       (let ((p (car paths)))
+         (or (and (shared-touched-p p (at side 2))
+                  (shared-side-edit-p ctx (at side 1) p (audit-commit-file ctx (at side 0) p)))
+             (shared-side-path-domain-p ctx side (cdr paths))))))
+
+;; Shared AlienFS changes in either merge side also activate conflict checking.
+(def- shared-side-domain-p ((ctx (list str)) (sides (list any))) -> bool (!exec !try)
+  (and (pairp sides)
+       (or (shared-side-path-domain-p ctx (car sides) (shared-projections))
+           (shared-side-domain-p ctx (cdr sides)))))
+
+;; Render the protected projection in mergeable lines. Absent files project
+;; to empty text, and the two build files retain their Git modes.
+(def- protected-projection ((path str) (file (vec any))) -> (? str) !try
+  (let ((mode (at file 1)) (src (at file 2)))
+    (cond
+      ((not (at file 0)) nil)
+      ((equal mode "000000") "")
+      ((equal path "Makefile")
+       (cat mode "\n\n" (string-join (mk-project-lines-loop (s/split-char src 10) "" nil nil nil 0 nil nil nil) "\n") "\n"))
+      ((audit-api-path-p path)
+       (let* ((lines (api-doc-err-corrupt-loop (s/split-char src 10) nil 0 0 nil nil))
+              (visible (ga/audit-filter (lambda (ln) (not (s/starts-with ln "__RAW_HTML__:"))) lines nil)))
+         (if (null visible) "" (cat (string-join visible "\n") "\n"))))
+      (t
+       (let ((parsed (xa-try (lambda () (parse-lisp src)))))
+         (if (eq (at parsed 0) 'ok)
+           (cat mode "\n\n" (rv-shebang-line src) "\n\n" (format-program (rv-project-forms (at parsed 1) nil nil)))
+           nil))))))
+
+;; Merge only the projected text. A conflict or Git error invalidates the result.
+(def- merge-projections ((ctx (list str)) (dir str) (left str) (base str) (right str)) -> (? str)
+  (!fs !exec !try)
+  (let ((l (sh/path-join dir "left")) (b (sh/path-join dir "base")) (r (sh/path-join dir "right")))
+    (if (and (sh/write-atomic l left 420) (sh/write-atomic b base 420) (sh/write-atomic r right 420))
+      (let ((merged (ga/prepared-git ctx (list "merge-file" "-p" l b r))))
+        (if (fx= (at merged 0) 0) (at merged 1) nil))
+      nil)))
+
+;; With multiple best bases, each projection must yield the same clean merge.
+(def- merge-shared-bases ((ctx (list str)) (dir str) (path str) (bases (list str))
+                          (left str) (right str) (expected (? str))) -> (? str) (!fs !exec !try)
+  (if (null bases) expected
+    (let* ((base (protected-projection path (audit-commit-file ctx (car bases) path)))
+           (merged (if (null base) nil (merge-projections ctx dir left base right))))
+      (if (or (null merged) (and (not (null expected)) (not (equal merged expected)))) nil
+        (merge-shared-bases ctx dir path (cdr bases) left right merged)))))
+
+;; Fold the parent pairs in reconstruction order, carrying only the clean
+;; protected projection forward for an octopus merge.
+(def- merge-shared-projections ((ctx (list str)) (dir str) (path str) (sides (list any))
+                                (left (? str))) -> (? str) (!fs !exec !try)
+  (if (or (null left) (null sides)) left
+    (let* ((right-side (cadr sides))
+           (right (protected-projection path (audit-commit-file ctx (at right-side 0) path))))
+      (if (null right) nil
+        (merge-shared-projections ctx dir path (cddr sides)
+          (merge-shared-bases ctx dir path (at right-side 1) left right nil))))))
+
+;; Compare the resolution with a clean three-way merge of the protected projections.
+(def- shared-resolution-matches-p ((ctx (list str)) (path str) (u (vec any))) -> bool (!fs !fs-ro !exec !try)
+  (let* ((sides (at u 6))
+         (left (protected-projection path (audit-commit-file ctx (car (at u 7)) path)))
+         (result (protected-projection path (audit-commit-file ctx (at u 0) path))))
+    (and (pairp sides) (not (null result))
+         (sh/with-temp-dir "r5-osmod-projection"
+           (lambda (dir) (equal result (merge-shared-projections ctx dir path sides left)))))))
+
+;; Report shared conflicts whose protected projections could not be cleanly preserved.
+(def- shared-conflict-hits ((ctx (list str)) (u (vec any))
+                            (shared (list str))) -> (list str) (!fs !fs-ro !exec !try)
+  (if (null shared) nil
+    (let* ((p (car shared)) (rest (shared-conflict-hits ctx u (cdr shared))))
+      (if (and (shared-touched-p p (at u 4)) (not (shared-resolution-matches-p ctx p u)))
+        (cons p rest)
+        rest))))
+
+;; Read the existing path and projection policies as (crypto paths, domain, valid).
+(def- fs-unit-policy ((paths (list str)) (rv (vec any)) (mk (vec any)) (api (vec any))) -> (vec any)
+  (vec (effective-crypto-paths paths (at rv 1) (at rv 0) (at mk 1) (at mk 0) (at api 0))
+       (or (at rv 2) (at mk 2) (at api 2) (ga/audit-any alienfs-owned-path-p paths))
+       (and (at rv 0) (at mk 0) (at api 0))))
+
+;; Batch projection decisions so each merge sees its ancestors' shared AlienFS edits.
+;; Each classified unit holds Git gating fields, its local domain and its own domain.
+(def- fs-unit-policies ((ctx (list str)) (units (list any)) (blobs (map str str))
+                         (acc (list any))) -> (list any) (!fs-ro !fs !exec !try)
+  (if (null units) (reverse acc)
+    (let* ((u (car units)) (sha (at u 0)) (tree (at u 2)) (paths (at u 3)) (conflicts (at u 4))
+           (merge (not (equal tree "")))
+           (edits (if merge
+                    (merge-shared-edits ctx tree sha paths (shared-projections) (map))
+                    (audit-log-edits (at u 1) paths blobs)))
+           (policy (fs-unit-policy paths (get-or edits "bench/verify/run_verify.aln" (vec t nil nil))
+                     (get-or edits "Makefile" (vec t nil nil)) (get-or edits "docs/os.md" (vec t nil nil))))
+           (own (or (at policy 1) (ga/audit-any alienfs-owned-path-p conflicts)))
+           (local (or own (ga/audit-any alienfs-owned-path-p (at u 5))
+                      (shared-side-domain-p ctx (at u 6))))
+           (protected-conflicts (append (ga/audit-filter alienfs-protected-path-p conflicts nil)
+                                        (shared-conflict-hits ctx u (shared-projections))))
+           (gating (vec sha nil tree (at policy 0) protected-conflicts nil nil (at u 7))))
+      (fs-unit-policies ctx (cdr units) blobs (cons (vec gating (or local (not (at policy 2))) own) acc)))))
+
+;; Report an offending unit and add its paths to the distinct hit map.
+(def- report-fs-crypto-unit ((label str) (hits (list str)) (acc (map str bool)) (quiet bool)) -> (map str bool) !io
+  (let ((paths (ga/unique-paths hits)))
+    (if (and (not quiet) (pairp paths)) (print-err (cat "[CRYPTO_HITS] " label ": " (string-join paths ", "))) nil)
+    (ga/audit-path-set paths acc)))
+
+;; Use the same clean-vs-conflict merge gating as the other modularity drivers.
+(def- fs-crypto-commits ((units (list any)) (domains (map str bool)) (strict bool) (quiet bool)
+                         (hits (map str bool))) -> (map str bool) !io
+  (if (null units) hits
+    (let* ((policy (car units)) (u (at policy 0))
+           (paths (ga/gated-paths u (or strict (at policy 1)) (get-or domains (at u 0) nil))))
+      (fs-crypto-commits (cdr units) domains strict quiet
+        (report-fs-crypto-unit (at u 0) paths hits quiet)))))
+
+;; Read staged and unstaged shared-file projections independently.
+(def- fs-audit-dirty ((git str) (root str) (paths (list str))) -> (vec any) (!fs-ro !exec !try)
+  (let* ((rv (if (str-mem-p "bench/verify/run_verify.aln" paths)
+                (rv-inspect-git-stages git root "HEAD") (vec t nil nil nil nil)))
+         (mk (if (str-mem-p "Makefile" paths)
+                (mk-inspect-git-stages git root "HEAD") (vec t nil nil nil nil)))
+         (api (if (ga/audit-any audit-api-path-p paths)
+                 (api-doc-inspect-git-stages git root "HEAD") (vec t nil nil))))
+    (fs-unit-policy paths (vec (at rv 0) (at rv 3) (at rv 4))
+                    (vec (at mk 0) (at mk 3) (at mk 4)) api)))
+
+;; Compare a resolved shared conflict with its parents while synthetic objects are live.
+(def- fs-audit-prepared ((prepared (vec any)) (ctx (list str))
+                         (dirty (vec any)) (blobs (map str str)) (net (list str))
+                         (strict bool) (quiet bool)) -> (vec any) (!fs-ro !fs !io !exec !try)
+  (if (not (equal (at prepared 0) "")) (vec (at prepared 0) (map))
+    (let* ((dirty-hits (if (or strict (at dirty 1) (not (at dirty 2))) (at dirty 0) nil))
+           (hits (report-fs-crypto-unit "working tree" dirty-hits (map) quiet))
+           (net-hits (ga/audit-filter alienfs-protected-path-p net nil))
+           (units (fs-unit-policies ctx (at prepared 1) blobs nil))
+           (domains (ga/ancestor-domains (reverse units) (lambda (p) (at p 0)) (lambda (p) (at p 2)) (map))))
+      (vec "" (fs-crypto-commits units domains strict quiet
+                 (report-fs-crypto-unit "net base..HEAD diff" net-hits hits quiet))))))
+
+;; Strict mode adds the merge-base-to-HEAD diff to the individual history and dirty checks.
+(def- fs-audit-branch ((git str) (root str) (base (vec any)) (strict bool) (quiet bool)) -> (vec any) (!fs !io !fs-ro !exec !try)
+  (let* ((history (ga/audit-history git root (at base 2)))
+         (dirty (ga/audit-dirty git root))
+         (net (if strict (ga/audit-diff git root (at base 2) "HEAD") (vec 0 nil ""))))
+    (cond
+      ((not (equal (at history 0) "")) (vec (at history 0) (map)))
+      ((not (equal (at dirty 0) "")) (vec (at dirty 0) (map)))
+      ((not (fx= (at net 0) 0)) (vec (cat "git net diff failed: " (at net 2)) (map)))
+      (t
+       (let ((blobs (audit-history-blobs git root (at history 1)))
+             (d (fs-audit-dirty git root (at dirty 1))))
+         (if (not (at blobs 0)) (vec "git cat-file failed to read shared history" (map))
+           (ga/with-prepared-units git root (at history 1)
+             (lambda (prepared ctx) (fs-audit-prepared prepared ctx d (at blobs 1) (at net 1) strict quiet)))))))))
+
+;; Convert the audit's verdict into the suite's pass/fail counters and diagnostics.
+(def- check-zero-crypto-units ((git str) (root str) (base (vec any)) (strict bool) (quiet bool)) -> (vec any) (!fs !io !fs-ro !exec !try)
+  (let* ((r (fs-audit-branch git root base strict quiet)) (err (at r 0)) (hits (map-keys (at r 1))))
+    (cond
+      ((not (equal err ""))
+       (if (not quiet) (chk nil err nil) nil)
+       (vec nil 0 0 0))
+      (t
+       (if (not quiet) (print (cat "CRYPTO_HITS=" (str (len hits)))) nil)
+       (if (null hits)
+         (progn
+           (if (not quiet) (print "[PASS] zero-crypto-edit git audit: no violations in audited units") nil)
+           (vec t 1 0 0))
+         (progn
+           (if (not quiet) (chk nil (cat "crypto audit violations: " (string-join hits ", ")) nil) nil)
+           (vec nil 0 0 0)))))))
+
+;; Evaluate fixture histories in the requested mode through the production audit.
+(def- fs-fixture-audit ((git str) (root str) (ref str) (strict bool)) -> str (!fs !io !fs-ro !exec !try)
+  (let ((base (ga/audit-base git root ref)))
+    (ga/verdict (if (equal (at base 0) "") (fs-audit-branch git root base strict t) base))))
+
+;; Shared history fixtures use the default audit.
+(def- fs-fixture-verdict ((git str) (root str) (ref str)) -> str (!fs !io !fs-ro !exec !try)
+  (fs-fixture-audit git root ref nil))
+
+;; Inject unmerged entries for a real tracked blob without depending on a merge strategy.
+(def- fixture-unmerge ((git str) (dir str) (path str)) -> bool (!io !exec)
+  (let* ((r (ga/audit-git git dir (list "ls-tree" "HEAD" "--" path)))
+         (parts (s/split-char (at r 1) 32))
+         (oid-and-path (if (fx= (len parts) 3) (at parts 2) ""))
+         (tab (bytes-find-byte oid-and-path 0 9)))
+    (and (fx= (at r 0) 0) (fx> tab 0) (ga/fixture-git git dir (list "update-index" "--force-remove" "--" path))
+         (let* ((oid (sub oid-and-path 0 tab)) (mode (car parts))
+                (input (cat mode " " oid " 1\t" path "\n" mode " " oid " 2\t" path "\n" mode " " oid " 3\t" path "\n")))
+           (fx= (at (ga/git-input git dir (list "update-index" "--index-info") input) 0) 0)))))
+
+;; Each invalid shared file must report a hit through the same full audit used by the suite.
+(def- fixture-invalid-shared ((git str) (dir str) (paths (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (or (null paths)
+      (let* ((path (car paths)) (work (sh/path-join dir path)))
+        (and (ga/fixture-git git dir (list "checkout" "HEAD" "--" path))
+             (sh/rm-rf work)
+             (equal (fs-fixture-verdict git dir "HEAD") "hit")
+             (fx= (at (sh/exec-cmd (list "ln" "-s" "missing" work) "") 0) 0)
+             (equal (fs-fixture-verdict git dir "HEAD") "hit")
+             (ga/fixture-git git dir (list "checkout" "HEAD" "--" path))
+             (fixture-unmerge git dir path)
+             (equal (fs-fixture-verdict git dir "HEAD") "hit")
+             (ga/fixture-git git dir (list "reset" "--hard" "HEAD"))
+             (fixture-invalid-shared git dir (cdr paths))))))
+
+;; Verify both paths of the API doc and compare the Makefile's projections against both merge parents.
+(def- fixture-shared-history ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((mk (cat "all:\n\t@echo all\n\nverify-crypto:\n\t@echo crypto\n\n"
+                 "fixture-a:\n\t@echo a\n\nfixture-b:\n\t@echo b\n"))
+        (doc "### 3.2 Error Codes\n| `ERR_CORRUPT` | fixture |\n### 3.3 End\n")
+        (legacy "docs/ALIEN-OS-API.md"))
+    (and (ga/fixture-git git dir (list "init" "-q"))
+         (ga/fixture-write git dir "Makefile" mk)
+         (ga/fixture-write git dir "bench/verify/run_verify.aln" "(def f () -> i64 1)\n")
+         (ga/fixture-write git dir "docs/os.md" doc)
+         (ga/fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "upstream")))
+         (fixture-invalid-shared git dir (list "Makefile" "bench/verify/run_verify.aln" "docs/os.md"))
+         (ga/fixture-write git dir "Makefile" (s/replace-all mk "echo crypto" "echo upstream"))
+         (ga/fixture-steps git dir '(("commit" "-qm" "crypto target") ("checkout" "-qb" "os" "base")))
+         (ga/fixture-write git dir "Makefile" (cat mk "\nverify-alienfs:\n\t@echo fs\n"))
+         (ga/fixture-steps git dir '(("commit" "-qm" "AlienFS target") ("tag" "os-parent") ("merge" "-q" "--no-edit" "upstream")))
+         (equal (fs-fixture-verdict git dir "upstream") "pass")
+         (ga/fixture-write git dir "Makefile" (s/replace-all (read-file (sh/path-join dir "Makefile"))
+                                                           "echo upstream" "echo newly added in merge"))
+         (ga/fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+         (equal (fs-fixture-verdict git dir "upstream") "hit")
+         (ga/fixture-steps git dir '(("reset" "--hard" "os-parent") ("merge" "-q" "-s" "ours" "--no-edit" "upstream")))
+         (equal (fs-fixture-verdict git dir "upstream") "hit")
+         (ga/fixture-steps git dir '(("reset" "--hard" "base") ("mv" "docs/os.md" "docs/ALIEN-OS-API.md") ("commit" "-qm" "rename")))
+         (ga/fixture-write git dir legacy (s/replace-all doc "fixture" "changed"))
+         (ga/fixture-write git dir "lib/crypto.aln" "crypto edit\n")
+         (equal (fs-fixture-verdict git dir "base") "hit")
+         (ga/fixture-git git dir (list "commit" "-qm" "mixed legacy doc and crypto"))
+         (equal (fs-fixture-verdict git dir "base") "hit"))))
+
+;; Strict mode uses the fork point and still checks an edit reverted by a second unit.
+(def- fixture-strict-history ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((crypto "lib/crypto.aln") (fs "lib/os/fs_mods/fs_core.aln"))
+    (and (ga/fixture-git git dir (list "init" "-qb" "os"))
+         (ga/fixture-write git dir crypto "base\n")
+         (ga/fixture-steps git dir '(("commit" "-qm" "base") ("checkout" "-qb" "upstream")))
+         (ga/fixture-write git dir crypto "divergent upstream\n")
+         (ga/fixture-steps git dir '(("commit" "-qm" "upstream crypto") ("checkout" "os")))
+         (ga/fixture-write git dir fs "OS only\n")
+         (ga/fixture-git git dir (list "commit" "-qm" "OS only"))
+         (equal (fs-fixture-audit git dir "upstream" t) "pass")
+         (ga/fixture-write git dir crypto "separate crypto\n")
+         (ga/fixture-git git dir (list "commit" "-qm" "separate crypto"))
+         (equal (fs-fixture-audit git dir "upstream" t) "hit")
+         (fixture-strict-net-hit-p git dir crypto)
+         (ga/fixture-write git dir crypto "base\n")
+         (ga/fixture-git git dir (list "commit" "-qm" "revert crypto"))
+         (equal (fs-fixture-audit git dir "upstream" nil) "pass")
+         (equal (fs-fixture-audit git dir "upstream" t) "hit"))))
+
+;; Feed the real net diff to the production checker with no history units.
+;; This fails if the independent strict net check is removed.
+(def- fixture-strict-net-hit-p ((git str) (dir str) (path str)) -> bool (!fs-ro !fs !io !exec !try)
+  (let* ((base (ga/audit-base git dir "upstream"))
+         (net (ga/audit-diff git dir (at base 2) "HEAD"))
+         (r (fs-audit-prepared (vec "" nil) (list git dir) (vec nil nil t) (map) (at net 1) t t)))
+    (and (equal (at base 0) "") (fx= (at net 0) 0) (equal (at r 0) "")
+         (equal (map-keys (at r 1)) (list path)))))
+
+;; A clean resolution must keep both contributions. A subsequent amendment
+;; of the protected projection must name exactly the shared file as a hit.
+(def- fixture-shared-conflict ((git str) (dir str) (path str) (files (list str))) -> bool
+  (!io !fs !fs-ro !exec !try)
+  (and (ga/fixture-git git dir (list "init" "-qb" "os"))
+       (ga/fixture-write git dir path (at files 0))
+       (ga/fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "upstream")))
+       (ga/fixture-write git dir path (at files 2))
+       (ga/fixture-steps git dir '(("commit" "-qm" "upstream") ("checkout" "os")))
+       (or (equal path "Makefile") (ga/fixture-write git dir "lib/os/fs_mods/fs_core.aln" "AlienFS side\n"))
+       (ga/fixture-write git dir path (at files 1))
+       (ga/fixture-steps git dir '(("commit" "-qm" "AlienFS side") ("tag" "os-parent")))
+       (fx= (at (ga/fixture-git-result git dir (list "merge" "--no-edit" "upstream")) 0) 1)
+       (ga/fixture-write git dir path (at files 3))
+       (ga/fixture-git git dir (list "commit" "-qm" "clean resolution"))
+       (equal (fs-fixture-verdict git dir "os-parent") "pass")
+       (ga/fixture-write git dir path (at files 4))
+       (ga/fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+       (let* ((base (ga/audit-base git dir "os-parent")) (r (fs-audit-branch git dir base nil t)))
+         (and (equal (at r 0) "") (equal (map-keys (at r 1)) (list path))))))
+
+;; Cover Section 1.1 prose and a novel Section 3.2 Error Codes edit.
+(def- fixture-doc-conflict ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((intro "### 1.1 Overview\n")
+         (codes "\n### 3.2 Error Codes\n| ERR_CORRUPT | Corrupt data |\n")
+         (both (cat intro "AlienFS note. Upstream note.\n" codes)))
+    (fixture-shared-conflict git dir "docs/os.md"
+      (list (cat intro "Base note.\n" codes) (cat intro "AlienFS note.\n" codes)
+            (cat intro "Upstream note.\n" codes) both
+            (s/replace-all both "Corrupt data" "Changed during the merge")))))
+
+;; The AlienFS side's only owned edit is the .PHONY token and its commit is
+;; outside the audit range. Parent projection evidence must activate the merge.
+(def- fixture-phony-conflict ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tail "\nall:\n\t@echo all\n\nverify-crypto:\n\t@echo upstream\n")
+         (both (cat ".PHONY: all verify-alienfs upstream-target\n" tail)))
+    (fixture-shared-conflict git dir "Makefile"
+      (list (cat ".PHONY: all\n" tail) (cat ".PHONY: all verify-alienfs\n" tail)
+            (cat ".PHONY: all upstream-target\n" tail) both
+            (s/replace-all both "echo upstream" "echo changed-in-merge")))))
+
+;; Resolve the .PHONY conflict once with both protected edits, then take ours.
+(def- fixture-phony-projection-merge ((git str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((path "Makefile")
+         (phony ".PHONY: all")
+         (mk (cat phony "\nall:\n\t@echo all\n\nverify-crypto:\n\t@echo crypto\n"
+                       "\nfixture-a:\n\t@echo a\n\nfixture-b:\n\t@echo b\n"))
+         (ml (cat mk "\nverify-ml:\n\t@echo ml\n"))
+         (ours (s/replace-all ml phony (cat phony " verify-alienfs")))
+         (main (s/replace-all (s/replace-all mk phony (cat phony " verify-crypto")) "echo crypto" "echo main"))
+         (both (s/replace-all (s/replace-all ours phony (cat phony " verify-crypto")) "echo crypto" "echo main")))
+    (and (ga/fixture-steps git dir '(("init" "-qb" "os")))
+         (ga/fixture-write git dir path mk)
+         (ga/fixture-steps git dir '(("commit" "-qm" "base") ("tag" "base") ("checkout" "-qb" "main")))
+         (ga/fixture-write git dir path main)
+         (ga/fixture-steps git dir '(("commit" "-qm" "verify-crypto") ("checkout" "os")))
+         (ga/fixture-write git dir path ml)
+         (ga/fixture-git git dir (list "commit" "-qm" "verify-ml"))
+         (ga/fixture-write git dir path ours)
+         (ga/fixture-git git dir (list "commit" "-qm" "AlienFS .PHONY"))
+         (fx= (at (ga/fixture-git-result git dir (list "merge" "--no-edit" "main")) 0) 1)
+         (ga/fixture-write git dir path both)
+         (ga/fixture-git git dir (list "commit" "-qm" "keep both"))
+         (chk (equal (fs-fixture-verdict git dir "base") "pass") ".PHONY keep-both: expected CRYPTO_HITS=0" t)
+         (ga/fixture-write git dir path ours)
+         (ga/fixture-git git dir (list "commit" "--amend" "-q" "--no-edit"))
+         (let* ((base (ga/audit-base git dir "base")) (r (fs-audit-branch git dir base nil t)))
+           (chk (and (equal (at r 0) "") (equal (map-keys (at r 1)) (list path)))
+                ".PHONY take-ours: expected CRYPTO_HITS=1 (Makefile)" t)))))
+
+;; The end-to-end cases exercise the production history and dirty-stage checks.
+(def- fs-crypto-units-self-check () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((git (sh/which "git")))
+    (if (null git) (progn (print "[SKIP] AlienFS Git fixtures: git not found") t)
+      (and (ga/merge-fixtures git "lib/os/fs_mods/fs_core.aln" fs-fixture-verdict)
+           (ga/path-pair-fixtures git 1 fs-fixture-verdict)
+           (sh/with-temp-dir "r4-osmod-strict" (lambda (dir) (fixture-strict-history git dir)))
+           (sh/with-temp-dir "r4-osmod-fs"
+             (lambda (dir) (ga/fixture-history git dir "lib/os/fs_mods/fs_core.aln" fs-fixture-verdict)))
+           (sh/with-temp-dir "r4-osmod-shared"
+             (lambda (dir) (fixture-shared-history git dir)))
+           (sh/with-temp-dir "r4-osmod-doc-conflict" (lambda (dir) (fixture-doc-conflict git dir)))
+           (sh/with-temp-dir "r4-osmod-phony-conflict" (lambda (dir) (fixture-phony-conflict git dir)))
+           (sh/with-temp-dir "r5-osmod-phony-projection" (lambda (dir) (fixture-phony-projection-merge git dir)))))))
+
+;; Assert zero crypto-owned edits in a commit or dirty tree that touches AlienFS, or in every unit under strict mode.
+(def- check-zero-crypto-git-core ((root str) (strict-git bool) (base-ref str) (explicit-base bool) (req-git-base bool) (quiet bool)) -> (vec any) (!fs !io !fs-ro !exec !try)
   (let* ((git-bin (sh/which "git"))
          (r-dg (try-lstat (sh/path-join root ".git")))
          (has-dotgit (or (res/err-p r-dg) (not (null (res/ok-val r-dg)))))
@@ -3052,75 +3586,23 @@ R=1
     (cond
       ((null git-bin)
        (git-audit-unavailable must-have "git not found"))
-      ((let ((r-wt (sh/exec-cmd (list git-bin "-C" root "rev-parse" "--is-inside-work-tree") "")))
+      ((let ((r-wt (ga/audit-git git-bin root (list "rev-parse" "--is-inside-work-tree"))))
          (or (not (fx= (at r-wt 0) 0)) (not (equal (s/trim (at r-wt 1)) "true"))))
        (git-audit-unavailable must-have "not inside a git worktree"))
-      ((let ((r-top (sh/exec-cmd (list git-bin "-C" root "rev-parse" "--show-toplevel") "")))
+      ((let ((r-top (ga/audit-git git-bin root (list "rev-parse" "--show-toplevel"))))
          (or (not (fx= (at r-top 0) 0))
              (not (equal (canon-dir (s/trim (at r-top 1))) (canon-dir root)))))
        (git-audit-unavailable must-have "git toplevel differs from Alien repo root"))
-      ((not (fx= (at (sh/exec-cmd (list git-bin "-C" root "rev-parse" "--verify" (cat base-ref "^{commit}")) "") 0) 0))
-       (git-audit-unavailable (or must-have req-git-base) (cat "base ref not present in git checkout: " base-ref)))
-      (t (let ((r-mb (sh/exec-cmd (list git-bin "-C" root "merge-base" base-ref "HEAD") "")))
-           (cond
-             ((fx= (at r-mb 0) 1)
-              (git-audit-unavailable (or must-have req-git-base)
-                (cat "no merge base between " base-ref " and HEAD")))
-             ((not (fx= (at r-mb 0) 0))
-              (progn
-                (chk nil (cat "git merge-base failed: " (at r-mb 2)) nil)
-                (vec nil 0 0 0)))
-             (t (let* ((mb-sha (s/trim (at r-mb 1)))
-                       (r-diff (sh/exec-cmd (list git-bin "-C" root "-c" "core.filemode=true" "diff" "--no-renames" "-z" "--name-only" (cat base-ref "...HEAD")) ""))
-                       (r-stat (sh/exec-cmd (list git-bin "-C" root "-c" "core.filemode=true" "status" "--porcelain" "-z" "-uall") ""))
-                       (all-paths (append (parse-nul-paths (at r-diff 1)) (parse-porcelain-z-paths (at r-stat 1))))
-                       (r-lsf (sh/exec-cmd (list git-bin "-C" root "ls-files" "-v") ""))
-                       (r-rvt (sh/exec-cmd (list git-bin "-C" root "ls-tree" mb-sha "--" "bench/verify/run_verify.aln") ""))
-                       (r-mkt (sh/exec-cmd (list git-bin "-C" root "ls-tree" mb-sha "--" "Makefile") ""))
-                       (ok (and (fx= (at r-diff 0) 0) (fx= (at r-stat 0) 0) (fx= (at r-lsf 0) 0)
-                                (fx= (at r-rvt 0) 0) (fx= (at r-mkt 0) 0)))
-                       (hidden-paths (if ok (hidden-index-flag-paths-loop (s/split-char (at r-lsf 1) 10) nil) nil))
-                       ;; Unconditionally inspect tracked `bench/verify/run_verify.aln` and `Makefile` independently of
-                       ;; `git status` so `core.filemode=false` or index flags can never hide worktree modifications!
-                       (rv-in-tree (and ok (fx> (len (s/trim (at r-rvt 1))) 0)))
-                       (mk-in-tree (and ok (fx> (len (s/trim (at r-mkt 1))) 0)))
-                       (rv-res (if (and ok (or rv-in-tree (str-mem-p "bench/verify/run_verify.aln" all-paths)))
-                                 (rv-inspect-git-stages git-bin root mb-sha)
-                                 (vec t nil nil)))
-                       (rv-ok (at rv-res 0))
-                       (rv-crypto (at rv-res 1))
-                       (rv-alienfs (at rv-res 2))
-                       (mk-res (if (and ok (or mk-in-tree (str-mem-p "Makefile" all-paths)))
-                                 (mk-inspect-git-stages git-bin root mb-sha)
-                                 (vec t nil nil)))
-                       (api-hit (and ok (str-mem-p "docs/os.md" all-paths)))
-                       (api-res (if api-hit (api-doc-inspect-git-stages git-bin root mb-sha) (vec t nil)))
-                       (mk-ok (at mk-res 0))
-                       (api-ok (at api-res 0))
-                       (mk-crypto (at mk-res 1))
-                       (mk-alienfs (or (at mk-res 2) (at api-res 1)))
-                       (cr-hits (effective-crypto-paths all-paths rv-crypto rv-ok mk-crypto mk-ok api-ok))
-                       (verdict (classify-zero-crypto-git-with-rv all-paths strict-git rv-ok rv-crypto rv-alienfs (and mk-ok api-ok) mk-crypto mk-alienfs)))
-                  (cond
-                    ((not ok)
-                     (progn
-                       (if (not quiet) (chk nil (cat "git diff/status/ls-files failed: " (at r-diff 2) (at r-stat 2) (at r-lsf 2)) nil) nil)
-                       (vec nil 0 0 0)))
-                    ((not (null hidden-paths))
-                     (progn
-                       (if (not quiet) (chk nil (cat "git index assume-unchanged/skip-worktree flags rejected: " (string-join hidden-paths ", ")) nil) nil)
-                       (vec nil 0 0 0)))
-                    ((equal verdict "skip-pure-crypto")
-                     (progn
-                       (if (not quiet) (print "[SKIP] zero-crypto-edit git audit: pure crypto branch with zero AlienFS changes") nil)
-                       (vec t 0 0 1)))
-                    ((equal verdict "fail-crypto")
-                     (progn
-                       (if (not quiet) (chk nil (cat "crypto-owned files modified/untracked: " (string-join cr-hits ", ")) nil) nil)
-                       (vec nil 0 0 0)))
-                    (t (progn
-                         (if (not quiet) (print "[PASS] zero-crypto-edit git audit: 0 crypto-owned files modified or untracked") nil)
-                         (vec t 1 0 0))))))))))))
+      (t
+       (let ((base (ga/audit-base git-bin root base-ref)))
+         (cond
+           ((equal (at base 0) "skip")
+            (git-audit-unavailable (or must-have req-git-base)
+              (if (fx> (len base) 3) (at base 3) (cat "no merge base for " base-ref))))
+           ((not (equal (at base 0) ""))
+            (if (not quiet) (chk nil (at base 0) nil) nil)
+            (vec nil 0 0 0))
+           (t (check-zero-crypto-units git-bin root base strict-git quiet))))))))
 
 ;; Strip the compiler's internal `__xa_b_` builtin-alias prefix (matching `xa-bi-name`) and lowercase.
 (def- canon-builtin-sym ((sym str)) -> str
@@ -3220,7 +3702,7 @@ R=1
                                "dead-helper T0 source/macro probes MUST detect sha256, __xa_b_sha256, and macro-generated sha256" ok-exp))))
                     nil))
          (r-par (test-nul-git-parser root))
-         (ok-par (car r-par))
+         (ok-par (chk (fs-crypto-units-self-check) "real Git commit, merge and dirty-tree audit" (car r-par)))
          (r-git (check-zero-crypto-git-core root strict-git base-ref explicit-base req-git-base nil)))
     (vec (and ok-dead ok-par (at r-git 0))
          (fx+ (if (and ok-dead ok-par) 1 0) (at r-git 1))
@@ -3849,7 +4331,7 @@ R=1
       ((and (pairp args) (equal (car args) "--probe-rv-stages")
             (pairp (cdr args)) (pairp (cddr args)))
        (let* ((git-bin (sh/which "git"))
-              (res (if (null git-bin) (vec nil t nil) (rv-inspect-git-stages git-bin (car (cdr args)) (car (cddr args))))))
+              (res (if (null git-bin) (vec nil t nil t nil) (rv-inspect-git-stages git-bin (car (cdr args)) (car (cddr args))))))
          (if (and (not (at res 0)) (at res 1)) 0 1)))
       ((res/err-p r-base)
        (progn (print-err (cat "[FAIL] os_fs_modularity: " (res/err-err r-base))) 1))
