@@ -39,10 +39,10 @@
           STUB-MK-KVEC STUB-MK-KSTRUCT STUB-PROV STUB-OOM
           STUB-INVALID STUB-OVERFLOW STUB-DIV-ZERO STUB-FUEL STUB-WORK STUB-STACK
           STUB-ENTER STUB-ENTER-CALL STUB-LEAVE STUB-LEAVE-CALL STUB-RT-PTR
-          STUB-STR-SLICE STUB-VEC-SLICE
+          STUB-STR-SLICE STUB-VEC-SLICE STUB-STR-SLICE-FLOOR
           STUB-COPY STUB-CHARGE STUB-RESERVE stub-closure emit-used-stubs)
 
-  ;; Negative FnCallFixup IDs for module-local runtime stubs (-1..-54).
+  ;; Negative FnCallFixup IDs for module-local runtime stubs (-1..-55).
   (def STUB-MK-PAIR () -> i64 -1)
   (def STUB-MK-VEC () -> i64 -2)
   (def STUB-STRUCT-GET () -> i64 -3)
@@ -131,6 +131,8 @@
   ;; -52 / -53: x1 = value, x2 / x3 = tagged bounds -> am_rt_str_slice / am_rt_vec_slice.
   (def STUB-STR-SLICE () -> i64 -52)
   (def STUB-VEC-SLICE () -> i64 -53)
+  ;; -55: the same for am_rt_str_slice_floor.
+  (def STUB-STR-SLICE-FLOOR () -> i64 -55)
   ;; -54: charge x15 work units and reserve an object of x16 bytes in all, header and padding included
   ;; (x16 < 2^33) -> x11 = object address, x13 = arena_id << 8.
   ;; Records FUEL or OOM and leaves through x21 otherwise. Clobbers x10..x16.
@@ -405,7 +407,7 @@
       (sb-lbl s4 d-lbl)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Individual Module-Local ARM64 Stub Builders (-1..-54)
+  ;; Individual Module-Local ARM64 Stub Builders (-1..-55)
   ;; ---------------------------------------------------------------------------
 
   ;; -1: __a64_mk_pair(x1=car, x0=cdr) -> x0=AM_TAG_PAIR
@@ -476,7 +478,7 @@
       (emit-ret-or-exit
         (sb-bcond (sb-ws (sb-new) (list (enc/ins-ldp-post 29 30 31 2) (enc/ins-cmp-imm 0 1))) (enc/cc-eq) 1) 1)))
 
-  ;; -52 / -53: check and untag both bounds, then call the runtime slice.
+  ;; -52 / -53 / -55: check and untag both bounds, then call the runtime slice.
   (def- build-slice ((id i64) (sym str)) -> StubChunk
     (let* ((s1 (sb-bcond (sb-ws (sb-new) (list (enc/ins-orr-reg 9 2 3) (enc/ins-tst-7 9))) (enc/cc-ne) 3))
            (s2 (emit-slow-call (sb-ws s1 (list (enc/ins-asr3 2 2) (enc/ins-asr3 3 3))) 30 4 sym)))
@@ -763,6 +765,7 @@
       (-46 (build-enter nil)) (-47 (build-enter t)) (-48 (build-leave nil)) (-49 (build-leave t))
       (-50 (build-rt-ptr)) (-51 (build-copy))
       (-54 (build-reserve)) (-52 (build-slice id "am_rt_str_slice")) (-53 (build-slice id "am_rt_vec_slice"))
+      (-55 (build-slice id "am_rt_str_slice_floor"))
       (else (build-vec-set))))
 
   ;; Stubs that stub `id` branches to or calls.
@@ -777,7 +780,7 @@
       ((-13 -21) (list (STUB-PROV) (STUB-INVALID) (STUB-WORK)))
       ((-15) (list (STUB-PROV) (STUB-RESERVE) (STUB-RT-PTR) (STUB-INVALID)))
       ((-14) (list (STUB-RESERVE) (STUB-RT-PTR) (STUB-INVALID)))
-      ((-52 -53) (list (STUB-RT-PTR) (STUB-INVALID)))
+      ((-52 -53 -55) (list (STUB-RT-PTR) (STUB-INVALID)))
       ((-9) (list (STUB-RESERVE) (STUB-RT-PTR)))
       ((-8 -22) (list (STUB-RT-PTR)))
       ((-35) (list (STUB-MK-VEC)))
@@ -808,7 +811,7 @@
             (STUB-VAL-EQ) (STUB-STR-EQ) (STUB-STR-FROM-INT) (STUB-MK-EFFECT)
             (STUB-MK-STRUCT) (STUB-MK-KSTRUCT) (STUB-VEC-SET) (STUB-VEC-PUSH)
             (STUB-STR-BYTE-LEN) (STUB-STRUCT-TAG-OF) (STUB-STRUCT-PRED) (STUB-FREEZE)
-            (STUB-PROV) (STUB-COPY) (STUB-RT-PTR) (STUB-STR-SLICE) (STUB-VEC-SLICE)
+            (STUB-PROV) (STUB-COPY) (STUB-RT-PTR) (STUB-STR-SLICE) (STUB-VEC-SLICE) (STUB-STR-SLICE-FLOOR)
             (STUB-INVALID) (STUB-OVERFLOW) (STUB-DIV-ZERO) (STUB-FUEL) (STUB-WORK) (STUB-STACK)
             (STUB-OOM) (STUB-RESERVE) (STUB-CHARGE) (STUB-ENTER) (STUB-ENTER-CALL) (STUB-LEAVE) (STUB-LEAVE-CALL)
             (STUB-MK-VEC1) (STUB-MK-VEC2) (STUB-MK-VEC3) (STUB-MK-VEC4) (STUB-MK-VEC5) (STUB-MK-VEC6)

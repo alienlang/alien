@@ -386,7 +386,7 @@
   ;; True iff (op, argc) is in the closed admitted MEStrOp table.
   (def- valid-strop? ((op str) (argc i64)) -> bool
     (cond ((or (equal op "byte-len") (equal op "codepoints") (equal op "from-int")) (fx= argc 1))
-      ((or (equal op "eq") (equal op "cat") (equal op "starts-with")) (fx= argc 2)) ((equal op "slice") (fx= argc 3)) (t nil)))
+      ((or (equal op "eq") (equal op "cat") (equal op "starts-with")) (fx= argc 2)) ((or (equal op "slice") (equal op "slice-floor")) (fx= argc 3)) (t nil)))
   ;; True iff (op, argc) is in the closed admitted MEPrim table.
   (def- valid-prim? ((op str) (argc i64)) -> bool
     (cond ((equal op "vec") (and (fx>= argc 0) (fx<= argc 65535)))

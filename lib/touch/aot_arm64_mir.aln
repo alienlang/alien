@@ -1033,6 +1033,9 @@
       ((equal op "slice")
        (low-map (lower-args-to-regs args 1 1 env st)
                 s1 (em/emit-call-fn s1 (stubs/STUB-STR-SLICE))))
+      ((equal op "slice-floor")
+       (low-map (lower-args-to-regs args 1 1 env st)
+                s1 (em/emit-call-fn s1 (stubs/STUB-STR-SLICE-FLOOR))))
       ((equal op "starts-with")
        (low-map (lower-args-to-regs args 1 1 env st)
                 s1 (em/emit-err-check

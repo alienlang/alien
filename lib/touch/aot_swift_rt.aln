@@ -248,6 +248,13 @@ extension " app-name "Runtime {\n  public static func mkStr(_ ctx: ExecCtx, _ by
     if ilo < s.bytes.count && (s.bytes[ilo] & 0xC0) == 0x80 { throw AlienTrap(AmStatus.errUtf8) }
     if ihi < s.bytes.count && (s.bytes[ihi] & 0xC0) == 0x80 { throw AlienTrap(AmStatus.errUtf8) }
     return try mkStr(ctx, Swift.Array(s.bytes[ilo..<ihi]))\n  }
+  public static func strSliceFloor(_ ctx: ExecCtx, _ v: AlienVal, _ s0: AlienVal, _ e0: AlienVal) throws -> AlienVal {
+    guard case .strVal(let s) = v else { throw AlienTrap(AmStatus.errInvalid) }
+    var lo = try asI59(s0); var hi = try asI59(e0); let n = Swift.Int64(s.bytes.count)
+    if lo >= 0 && lo <= hi && hi <= n {
+      while lo > 0 && lo < n && (s.bytes[Swift.Int(lo)] & 0xC0) == 0x80 { lo -= 1 }
+      while hi > 0 && hi < n && (s.bytes[Swift.Int(hi)] & 0xC0) == 0x80 { hi -= 1 }\n    }
+    return try strSlice(ctx, v, .intVal(lo), .intVal(hi))\n  }
   public static func strFromInt(_ ctx: ExecCtx, _ v: AlienVal) throws -> AlienVal {\n    let x = try asI59(v)
     let bs = Swift.Array(Swift.String(x).utf8)\n    try ctx.chargeWork(1 + Swift.Int64(bs.count / 16))
     return .strVal(AlienBytes(bs))\n  }

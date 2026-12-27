@@ -192,6 +192,13 @@
     if (ilo < s.raw.size && (s.raw[ilo].toInt() and 0xC0) == 0x80) throw AlienTrap(AmStatus.ERR_UTF8)
     if (ihi < s.raw.size && (s.raw[ihi].toInt() and 0xC0) == 0x80) throw AlienTrap(AmStatus.ERR_UTF8)
     return mkStr(ctx, s.raw.copyOfRange(ilo, ihi), false)\n  }\n
+  public fun strSliceFloor(ctx: ExecCtx, v: AlienVal, s0: AlienVal, e0: AlienVal): AlienVal {
+    val b = ((v as? AlienVal.StrVal)?.s ?: throw AlienTrap(AmStatus.ERR_INVALID)).raw
+    var lo = asI59(s0); var hi = asI59(e0)
+    if (lo >= 0L && lo <= hi && hi <= b.size.toLong()) {
+      while (lo > 0L && lo < b.size && (b[lo.toInt()].toInt() and 0xC0) == 0x80) lo -= 1L
+      while (hi > 0L && hi < b.size && (b[hi.toInt()].toInt() and 0xC0) == 0x80) hi -= 1L\n    }
+    return strSlice(ctx, v, AlienVal.IntVal(lo), AlienVal.IntVal(hi))\n  }\n
   public fun strFromInt(ctx: ExecCtx, v: AlienVal): AlienVal {\n    val x = asI59(v)
     val bs = x.toString().toByteArray(Charsets.UTF_8)\n    ctx.chargeWork(1L + (bs.size / 16).toLong())
     return AlienVal.StrVal(AlienBytes(bs, false))\n  }

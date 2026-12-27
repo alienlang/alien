@@ -980,7 +980,7 @@
        "(def init () -> State (make-State \"a\" 0 (vec)))\n(def- g ((s State) (title str) (n i64) u) -> bool " e ")\n"
        "(def update ((s State) (ev Event)) (cons s nil))\n(def view ((s State)) -> VNode (v-text 1 (default-style) (if (g s \"abc\" 3 1) \"y\" \"n\")))\n"))
 
-;; Rejected calls of str-starts-with?: (expression diagnostic).
+;; Rejected calls of str-starts-with? and str-slice-floor: (expression diagnostic).
 (def- prefix-rejects () -> (list (pair str str))
   (list (cons "(str-starts-with? title n)" "argument 2 (prefix) must be str, got i64")
         (cons "(str-starts-with? n title)" "argument 1 (text) must be str, got i64")
@@ -996,19 +996,27 @@
         (cons "(str-starts-with? s title)" "argument 1 (text) must be str, got state")
         (cons "(str-starts-with? title (let ((k 1)) (+ k 1)))" "argument 2 (prefix) must be str, got i64")
         (cons "(str-starts-with? title)" "str-starts-with? expects 2 args")
-        (cons "(str-starts-with? title title title)" "str-starts-with? expects 2 args")))
+        (cons "(str-starts-with? title title title)" "str-starts-with? expects 2 args")
+        (cons "(str-eq title (str-slice-floor n 0 1))" "str-slice-floor argument 1 (text) must be str, got i64")
+        (cons "(str-eq title (str-slice-floor title title 1))" "str-slice-floor argument 2 (start) must be i64, got str")
+        (cons "(str-eq title (str-slice-floor title 0 nil))" "str-slice-floor argument 3 (end) must be i64, got nil")
+        (cons "(str-starts-with? (str-byte-len (str-slice-floor title 0 n)) title)" "argument 1 (text) must be str, got i64")
+        (cons "(str-eq title (str-slice-floor title 0))" "str-slice-floor expects 3 args")))
 (def- check-prefix-rejects ((xs (list (pair str str))) (fails i64)) -> i64 !io
   (if (null xs) fails
-    (check-prefix-rejects (cdr xs) (+ fails (check-reject-has "str-starts-with?" (cdr (car xs)) (src-prefix (car (car xs))))))))
+    (check-prefix-rejects (cdr xs) (+ fails (check-reject-has (car (car xs)) (cdr (car xs)) (src-prefix (car (car xs))))))))
 
 ;; Accepted calls. A binding hides a parameter's type, and an unannotated value is left to the run time.
 (def- check-prefix-accepts ((xs (list str)) (fails i64)) -> i64 !io
   (if (null xs) fails
     (check-prefix-accepts (cdr xs) (+ fails (check (cat "accepts " (car xs)) (fe/fe-ok? (fe/fe-compile (src-prefix (car xs)))))))))
 
-;; Whether b holds the word of STR_OP (27) with sub-opcode 6, from offset i on.
-(def- has-prefix-op? ((b str) (i i64)) -> bool
-  (and (<= (+ i 4) (len b)) (or (and (= (byte b i) 27) (= (byte b (+ i 3)) 6)) (has-prefix-op? b (+ i 4)))))
+;; Whether bytecode b holds the word of STR_OP (27) with this sub-opcode, from offset i on.
+(def- has-str-op? ((b str) (sub-op i64) (i i64)) -> bool
+  (and (<= (+ i 4) (len b)) (or (and (= (byte b i) 27) (= (byte b (+ i 3)) sub-op)) (has-str-op? b sub-op (+ i 4)))))
+;; The same for the app with helper body e, or false when it does not compile.
+(def- emits-str-op? ((e str) (sub-op i64)) -> bool
+  (match (bc/bc-compile-src (src-prefix e)) ((bc/BcOk b) (has-str-op? b sub-op 0)) (_ nil)))
 ;; The function that the body of function name calls, or "" when the body is no call.
 (def- called ((fns (list fe/MirFn)) (name str)) -> str
   (cond ((null fns) "") ((equal (fe/mirfn-name (car fns)) name) (match (fe/mirfn-body (car fns)) ((fe/MECall nm _ _ _ _) nm) (_ "")))
@@ -1033,6 +1041,14 @@
         (vec "(struct str (starts-with? str))" "(str-starts-with? (make-str b))" "field")
         (vec "(struct str-starts (with? str))" "(str-starts-with? (make-str-starts b))" "field")
         (vec "(struct Str (n i64) (starts-with? str))" "(str-starts-with? (make-Str 1 b))" "field")
+        (vec "(data D (str-slice-floor (a i64)))" "(str-slice-floor 1)" "ctor")
+        (vec "(data D (str-slice-floor (a str) (b i64) (c i64)))" "(str-slice-floor b 0 1)" "ctor")
+        (vec "(data D (Str-Slice-Floor (a str) (b i64) (c i64)))" "(str-slice-floor b 0 1)" "ctor")
+        (vec "(struct str-slice (floor i64))" "(str-slice-floor (make-str-slice 1))" "field")
+        (vec "(struct str-slice (floor str))" "(str-slice-floor (make-str-slice b))" "field")
+        (vec "(struct Str (n i64) (slice-floor str))" "(str-slice-floor (make-Str 1 b))" "field")
+        (vec "(struct Str-Slice (n i64) (floor str))" "(str-slice-floor (make-Str-Slice 1 b))" "field")
+        (vec "(def- str-slice-floor ((a str) (b i64) (c i64)) a)" "(str-slice-floor b 0 1)" "call")
         (vec "(def- str-starts-with? ((a str) (b str)) a)" "(str-starts-with? b b)" "call")
         (vec "(def- str-starts-with? ((a i64)) a)" "(str-starts-with? 4)" "call")))
 (def- check-own-names ((xs (list (vec str))) (fails i64)) -> i64 !io
@@ -1042,21 +1058,24 @@
         (+ fails (check (cat "an app's own name wins: " (at x 0))
                    (and (fe/fe-ok? r) (equal (body-kind (fe/mirmod-fns (fe/fe-ok-mir r)) "g") (at x 2)) (bc/bc-ok? (bc/bc-compile-src src)))))))))
 
-;; The front end and the bytecode of str-starts-with?.
+;; The front end and the bytecode of str-starts-with? and str-slice-floor.
 (def- test-str-prefix () -> i64 !io
   (let* ((body "(str-starts-with? title (State-q s))") (m (fe/fe-compile (src-prefix body)))
          (own (cat "(def- str-starts-with? ((prefix str) (text str) (n i64)) -> i64 (+ n 1))\n(def init () -> i64 (str-starts-with? \"a\" \"b\" 41))\n"
                    "(def update ((s i64) (ev Event)) (cons s nil))\n(def view ((s i64)) (v-text 1 (default-style) \"\"))\n")))
     (+ (check-prefix-rejects (prefix-rejects) 0)
        (check-prefix-accepts (list body "(str-starts-with? u u)" "(let ((n (int->str n))) (str-starts-with? title n))"
-                                   "(if (str-starts-with? title \"x\") t (str-starts-with? (str-cat title \"y\") (int->str n)))") 0)
-       (check "bytecode holds STR_OP 6" (match (bc/bc-compile-src (src-prefix body)) ((bc/BcOk b) (has-prefix-op? b 0)) (_ nil)))
-       (check "other apps do not" (match (bc/bc-compile-src (src-prefix "(str-eq title (State-q s))")) ((bc/BcOk b) (not (has-prefix-op? b 0))) (_ nil)))
+                                   "(if (str-starts-with? title \"x\") t (str-starts-with? (str-cat title \"y\") (int->str n)))"
+                                   "(str-starts-with? (str-slice-floor title 0 n) (str-slice-floor u u (+ n 1)))") 0)
+       (check "bytecode holds STR_OP 6" (emits-str-op? body 6))
+       (check "bytecode holds STR_OP 7" (emits-str-op? "(str-eq title (str-slice-floor title 0 n))" 7))
+       (check "other apps hold neither" (and (emits-str-op? "(str-eq title (State-q s))" 2) (not (emits-str-op? "(str-eq title (State-q s))" 6))
+                                             (not (emits-str-op? "(str-eq title (str-slice-bytes title 0 n))" 7))))
        (check "emitted Alien source" (r15-contains? (fem/fe-emit-native-alien (fe/fe-ok-mir m)) "(str-starts-with? title "))
        (check-own-names (own-names) 0)
        (check-reject-has "the arity of an own accessor" "expects 1 arg" (src-own "(struct str (starts-with? str))" "(str-starts-with? b b)"))
        ;; Tools that generate names treat these as reserved.
-       (check "the name is not reserved" (res/none-p (bi/strop-fixed-spec "str-starts-with?")))
+       (check "the names are not reserved" (and (res/none-p (bi/strop-fixed-spec "str-starts-with?")) (res/none-p (bi/strop-fixed-spec "str-slice-floor"))))
        ;; An app that already had a function of this name keeps calling it.
        (check "an app's own function wins" (equal (called (fe/mirmod-fns (fe/fe-ok-mir (fe/fe-compile own))) "init") "str-starts-with?")))))
 

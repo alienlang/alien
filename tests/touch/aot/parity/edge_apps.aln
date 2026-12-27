@@ -8,7 +8,7 @@
   (import touch.fe :as fe)
   (import parity.assertions)
   (import parity.probes)
-  (export edge-traps-src edge-screen-quar-src edge-migrate-v1-src edge-migrate-src edge-audit-regress-src
+  (export edge-traps-src edge-screen-quar-src edge-migrate-v1-src edge-migrate-src edge-prefix-work-src edge-slice-bounds-src edge-audit-regress-src
           edge-lazy-flex-src edge-row-fuel-src edge-sv-jump-src edge-sheet-wrap-font-src edge-lazy-arena-order-src
           edge-reset-mig-scroll-src edge-layout-overflow-src check-audit-stress)
 
@@ -89,6 +89,38 @@
          "(def view ((st State)) -> VNode\n"
          "  (v-button 1 nil (str-cat (State-label st) (int->str (State-n st))) 1))\n"))
 
+  ;; Edge fixture 3c: the work charge of str-starts-with? and str-slice-floor. Every tap tests a prefix of 65,535 bytes that
+  ;; fits and one that differs half way 118 times, for 4096 units each, then an empty prefix k times for one unit each and an
+  ;; empty slice 100 times, and a prefix longer than the text 200 times, for one unit each. The two values of k end 50 units
+  ;; before and after the budget of 1,000,000.
+  (def edge-prefix-work-src () -> str
+    (cat "(struct State (n i64))\n(def init () -> State (make-State 0))\n"
+         "(def- dbl ((n i64) (s str)) -> str (if (<= n 0) s (dbl (- n 1) (str-cat s s))))\n"
+         "(def- units ((n i64) (x str) (y str) (acc i64)) -> i64 (if (<= n 0) acc (units (- n 1) x y (if (str-starts-with? x y) acc (+ acc 1)))))\n"
+         "(def- empties ((n i64) (x str) (acc i64)) -> i64 (if (<= n 0) acc (empties (- n 1) x (+ acc (str-byte-len (str-slice-floor x 1 1))))))\n"
+         "(def- rounds ((n i64) (x str) (z str) (acc i64)) -> i64\n"
+         "  (if (<= n 0) acc (rounds (- n 1) x z (+ acc (+ (if (str-starts-with? x x) 1 0) (if (str-starts-with? x z) 1000 0))))))\n"
+         "(def- spend ((k i64)) -> i64\n"
+         "  (let* ((h (dbl 11 \"0123456789abcdef\")) (g (str-slice-floor h 0 32767)) (x (str-cat h g)) (z (str-cat g h)))\n"
+         "    (+ (rounds 118 x z 0) (+ (units k x \"\" 0) (+ (empties 100 x 0) (units 200 h x 0))))))\n"
+         "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
+         "  (if (= (ev-kind ev) 2) (cons (make-State (+ (State-n st) (spend (if (= (ev-handler-id ev) 1) 18569 18669)))) nil) (cons st nil)))\n"
+         "(def view ((st State)) -> VNode (v-vstack 1 nil (vec (v-button 2 nil (int->str (State-n st)) 1) (v-button 3 nil \"over\" 2))))\n"))
+
+  ;; Edge fixture 3d: bounds of str-slice-floor that no engine may move or accept. Button 1 has its end before its start inside
+  ;; one character, where both would move to 0; then a start below 0, an end past the text, and arguments of a wrong type.
+  ;; The last button slices the same character within bounds.
+  (def edge-slice-bounds-src () -> str
+    (cat "(struct State (n i64) (label str))\n(def init () -> State (make-State 1 \"" (bytes-concat (list (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))) "\"))\n"
+         "(def- cut ((s str) (i i64) (j i64)) -> i64 (str-byte-len (str-slice-floor s i j)))\n"
+         "(def- pick ((st State) (h i64)) -> i64\n  (let ((s (State-label st)) (one (State-n st)) (z nil))\n    (case h ((1) (cut s 3 2)) ((2) (cut s (- 0 one) 1)) ((3) (cut s 0 5)) ((4) (cut s -4 -1))\n"
+         "      ((5) (str-byte-len (str-slice-floor s z one))) ((6) (str-byte-len (str-slice-floor s 0 z)))\n"
+         "      ((7) (str-byte-len (str-slice-floor one 0 one))) (t (+ (cut s 0 4) (cut s 1 3))))))\n"
+         "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
+         "  (if (= (ev-kind ev) 2) (cons (make-State (+ (State-n st) (pick st (ev-handler-id ev))) (State-label st)) nil) (cons st nil)))\n"
+         "(def view ((st State)) -> VNode (v-vstack 1 nil (vec (v-button 2 nil (int->str (State-n st)) 1) (v-button 3 nil \"b\" 2) (v-button 4 nil \"c\" 3)\n"
+         "  (v-button 5 nil \"d\" 4) (v-button 6 nil \"e\" 5) (v-button 7 nil \"f\" 6) (v-button 8 nil \"g\" 7) (v-button 9 nil \"h\" 8))))\n"))
+
   ;; Edge fixture 4: audit differential regressions (s1..s9, let-aliasing, valEq order & VNode ref,
   ;; per-batch effect cap -19 with AM_EFF_LOG=2 + post-failure rollback, stale epoch, empty strings,
   ;; same-batch timer rejection, REFRESH gating).
@@ -99,11 +131,17 @@
          "  (if (= k 0) acc (mk-deep (- k 1) (cons k acc))))\n"
          "(def- mk-logs ((k i64) (acc (list Effect))) -> (list Effect)\n"
          "  (if (= k 0) acc (mk-logs (- k 1) (cons (make-effect 2 \"x\") acc))))\n"
-         "(def init () -> State (make-State (+ (let ((x (+ 1 2))) x) (+ 10 20)) \"init\"))\n"
+         ;; Slices of a text with one, two and four byte characters at every pair of offsets, whether it starts with each, and
+         ;; whether each starts with the whole text, which is longer than all but one.
+         "(def- cuts ((s str) (i i64) (j i64) (acc i64)) -> i64\n"
+         "  (cond ((> i 8) acc) ((> j 8) (cuts s (+ i 1) (+ i 1) acc))\n"
+         "    (t (let ((r (str-slice-floor s i j)))\n"
+         "         (cuts s i (+ j 1) (+ (% (* acc 7) 1000003) (+ (str-byte-len r) (+ (* 10 (str-codepoints r)) (+ (if (str-starts-with? s r) 100 0) (if (str-starts-with? r s) 1000 0))))))))))\n"
+         "(def init () -> State (make-State (+ (let ((x (+ 1 2))) x) (+ 10 (+ (if (str-starts-with? \"ab\" \"abc\") 5 20) (cuts \"a" (bytes-concat (list (bytes-byte 195) (bytes-byte 169) "b" (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))) "\" 0 0 0)))) \"init\"))\n"
          "(def update ((st State) (ev Event)) -> (pair State (list Effect))\n"
          "  (case (ev-kind ev)\n"
          "    ((4) (cons (make-State (+ (State-n st) (str-byte-len (ev-text ev)) (if (str-starts-with? (ev-text ev) \"Ta\") 1000 0)\n"
-         "                              (if (str-starts-with? (State-txt st) (ev-text ev)) 100 0)) (ev-text ev)) nil))\n"
+         "                              (if (str-starts-with? (State-txt st) (ev-text ev)) 100 0)) (str-slice-floor (ev-text ev) 0 (str-byte-len (ev-text ev)))) nil))\n"
          "    ((8) (cons (make-State (+ (State-n st) 100) \"timer\") nil))\n"
          "    ((9) (cons (make-State (+ (State-n st) (str-byte-len (ev-text ev)) 1) (ev-text ev)) nil))\n"
          "    ((7) (cons (make-State (+ (State-n st) 500) \"pop\") nil))\n"
@@ -380,6 +418,12 @@
                      "    for (u, want) in uriCases { precondition(CycModRuntime.validImageUri(u) == want, \"URI mismatch: \" + u) }"
                      "    precondition(!CycModRuntime.isValidAssetId(\"../secret\") && !CycModRuntime.isValidAssetId(\"A\"))"
                      "    precondition(CycModRuntime.isValidAssetId(\"photo_01\"))"
+                     ;; A text that starts with bytes that continue no character: the offsets stop at byte 0, and the slice there traps.
+                     "    let strayCtx = CycModRuntime.ExecCtx(profile: 2, effectiveCapMask: 63, strPool: []), stray = CycModRuntime.AlienVal.strVal(CycModRuntime.AlienBytes([0x80, 0x80, 0x61]))"
+                     "    for (i, j) in [(0, 0), (0, 1), (1, 1)] as [(Swift.Int64, Swift.Int64)] {"
+                     "      do { _ = try CycModRuntime.strSliceFloor(strayCtx, stray, .intVal(i), .intVal(j)); fatalError(\"stray\") }"
+                     "      catch { precondition((error as? CycModRuntime.AlienTrap)?.code == CycModRuntime.AmStatus.errUtf8, \"stray trap\") }"
+                     "    }"
                      "    print(\"SWIFT_STRESS_OK\")"
                      "  }"
                      "}"
@@ -432,6 +476,12 @@
                      "  srcArr[0] = TrapArgRuntime.AlienVal.IntVal(999L)"
                      "  check((TrapArgRuntime.vecGet(v, TrapArgRuntime.AlienVal.IntVal(0L)) as TrapArgRuntime.AlienVal.IntVal).v == 7L)"
                      "  check((TrapArgRuntime.structGet(s, 0) as TrapArgRuntime.AlienVal.IntVal).v == 7L)"
+                     ;; A text that starts with bytes that continue no character: the offsets stop at byte 0, and the slice there traps.
+                     "  val stray = TrapArgRuntime.AlienVal.StrVal(TrapArgRuntime.AlienBytes(byteArrayOf(-128, -128, 97)))"
+                     "  for ((i, j) in listOf(0L to 0L, 0L to 1L, 1L to 1L)) {"
+                     "    val code = try { TrapArgRuntime.strSliceFloor(ctx, stray, TrapArgRuntime.AlienVal.IntVal(i), TrapArgRuntime.AlienVal.IntVal(j)); 0 } catch (e: TrapArgRuntime.AlienTrap) { e.code }"
+                     "    check(code == TrapArgRuntime.AmStatus.ERR_UTF8) { \"stray $i $j $code\" }"
+                     "  }"
                      "  TrapArgRuntime.AlienTurnRunner(\"stress\").use { r ->"
                      "    val pool = Executors.newFixedThreadPool(4)"
                      "    val futs = (0 until 4).map { idx -> pool.submit(Callable<Boolean> {"

@@ -1,14 +1,18 @@
-;;; tests/touch/str_prefix/str_prefix_cases.aln -- Cases and reference for (str-starts-with? text prefix), shared by
-;;; the hosted driver (VM and C11 AOT) and the AArch64 driver (C11 and direct ARM64 AOT). A driver passes its engines;
-;;; each runs one app whose update returns the operator's result. For every pair and work budget the status, result,
+;;; tests/touch/str_prefix/str_prefix_cases.aln -- Cases and references for (str-starts-with? text prefix) and
+;;; (str-slice-floor text start end), shared by the hosted driver (VM and C11 AOT) and the AArch64 driver (C11 and
+;;; direct ARM64 AOT). A driver passes its engines; each runs one app whose update and render-row return the results. For every pair and work budget the status, result,
 ;;; trap and remaining work must equal a reference that knows nothing of the engines.
 
 (module str_prefix_cases
   (import touch_abi :only (abi-off abi-size abi-field abi-set call-member))
-  (export Engine make-engine Bench make-bench run-cases)
+  (export aot-engine Engine make-engine Bench make-bench run-cases)
 
-  ;; One engine: the address of a C function with the fn_update signature of AmAotVTable.
-  (struct Engine (name str) (update int))
+  ;; One engine: the addresses of C functions with the fn_update and fn_render_row signatures of AmAotVTable.
+  (struct Engine (name str) (update int) (row int))
+
+  ;; The engine behind an AOT vtable. fn_render_row is the second member after fn_update.
+  (def aot-engine ((name str) (vtable int)) -> Engine !ffi
+    (let ((at (abi-off "AmAotVTable" "fn_update"))) (make-engine name (ffi-read-ptr vtable at) (ffi-read-ptr vtable (fx+ at 16)))))
 
   ;; Two string areas of cap bytes, their arenas, the app or 0, a context and the result word.
   (struct Bench (text int) (prefix int) (cap i64) (arenas int) (app int) (ctx int) (out int))
@@ -145,6 +149,63 @@
                              (t (with-byte cut (draw s4 (len cut)) 98)))))
           (and (check-pair b es text prefix (cat "random seed " (str s))) (check-random b es s4 (fx- left 1))))))
 
+  ;; Length of the character whose first byte is c.
+  (def- char-len ((c i64)) -> i64 (cond ((fx< c 128) 1) ((fx< c 224) 2) ((fx< c 240) 3) (t 4)))
+  ;; The last character start of s at or before i, found by walking whole characters from at, or i at the end of s.
+  (def- char-start ((s str) (i i64) (at i64)) -> i64
+    (if (fx>= at (len s)) i
+      (let ((next (fx+ at (char-len (byte s at))))) (if (fx> next i) at (char-start s i next)))))
+
+  ;; True when the bytes at p, read from i on, are those of s.
+  (def- same-bytes? ((p int) (s str) (i i64)) -> bool !ffi
+    (or (fx>= i (len s)) (and (fx= (ffi-read-u8 p i) (byte s i)) (same-bytes? p s (fx+ i 1)))))
+
+  ;; Slice string x, held by the second arena, into the empty first one, and compare status, bytes and work.
+  (def- slice-agrees ((b Bench) (e Engine) (x int) (from i64) (to i64) (work i64) (rc i64) (want str) (left i64)) -> bool (!io !ffi)
+    (reset b work)
+    (abi-set "AmArena" "base" (bench-arenas b) (bench-text b))
+    (abi-set "AmArena" "cap" (bench-arenas b) (bench-cap b))
+    (abi-set "AmArena" "used" (bench-arenas b) 0)
+    (let* ((got (call-c-fn (c-fn (c-ptr u64 i64 i64 c-ptr) -> i32) (engine-row e) (bench-ctx b) x from to (bench-out b)))
+           (gl (abi-field "AmExecCtx" "work" (bench-ctx b))) (p (- (ffi-read-u64 (bench-out b) 0) 2)))
+      (if (and (fx= got rc) (fx= gl left) (fx= (abi-field "AmExecCtx" "trap" (bench-ctx b)) rc)
+               (or (not (fx= rc 0)) (and (fx= (ffi-read-u32 p 4) (len want)) (same-bytes? (+ p 8) want 0)))) t
+        (progn (print (cat "[FAIL] " (engine-name e) " slice from " (str from) " to " (str to) " work=" (str work) ": status " (str got)
+                           " left " (str gl) ", want " (str rc) " " (str (len want)) " bytes " (str left))) nil))))
+  (def- slice-engines ((b Bench) (es (list Engine)) (x int) (from i64) (to i64) (work i64) (rc i64) (want str) (left i64)) -> bool (!io !ffi)
+    (or (null es) (and (slice-agrees b (car es) x from to work rc want left) (slice-engines b (cdr es) x from to work rc want left))))
+
+  ;; One slice at its cost, one unit less and more. Offsets out of range fail (-1) and cost nothing, whatever they hit.
+  (def- check-slice ((b Bench) (es (list Engine)) (x int) (s str) (from i64) (to i64)) -> bool (!io !ffi)
+    (if (or (fx< from 0) (fx< to from) (fx> to (len s))) (slice-engines b es x from to 9 -1 "" 9)
+      (let* ((want (sub s (char-start s from 0) (char-start s to 0))) (cost (fx+ 1 (fx/ (len want) 16))))
+        (and (slice-engines b es x from to cost 0 want 0) (slice-engines b es x from to (fx+ cost 1) 0 want 1)
+             (slice-engines b es x from to (fx- cost 1) -5 "" 0)))))
+  ;; Every pair of offsets of s from -1 to one past its end.
+  (def- check-offsets ((b Bench) (es (list Engine)) (x int) (s str) (from i64) (to i64)) -> bool (!io !ffi)
+    (cond ((fx> from (fx+ (len s) 1)) t) ((fx> to (fx+ (len s) 1)) (check-offsets b es x s (fx+ from 1) -1))
+          (t (and (check-slice b es x s from to) (check-offsets b es x s from (fx+ to 1))))))
+  ;; Random texts of one to four byte characters, NUL among them.
+  (def- chars ((s i64) (n i64) (acc str)) -> str
+    (if (fx<= n 0) acc
+      (let ((s1 (step s)) (one (lambda ((k i64)) -> str (hex (case k (0 "61") (1 "00") (2 "c3a9") (3 "e282ac") (4 "efbfbf") (else "f09f9880"))))))
+        (chars s1 (fx- n 1) (cat acc (funcall one (draw s1 6)))))))
+  (def- check-slices ((b Bench) (es (list Engine)) (s i64) (left i64)) -> bool (!io !ffi)
+    (or (fx<= left 0)
+        (let* ((s1 (step s)) (text (chars s1 (draw s1 9) ""))
+               (x (put-str (bench-prefix b) (bench-cap b) (+ (bench-arenas b) (abi-size "AmArena")) 2 text (hex "8080808080808080"))))
+          (and (check-offsets b es x text -1 -1) (check-slices b es s1 (fx- left 1))))))
+  ;; A text that starts with bytes that continue no character. Byte 0 is still a start, so these offsets all move to 0.
+  (def- check-stray ((b Bench) (es (list Engine))) -> bool (!io !ffi)
+    (let ((x (put-str (bench-prefix b) (bench-cap b) (+ (bench-arenas b) (abi-size "AmArena")) 2 (hex "808061") "")))
+      (and (slice-engines b es x 0 0 1 0 "" 0) (slice-engines b es x 0 1 1 0 "" 0) (slice-engines b es x 1 1 1 0 "" 0))))
+  ;; The longest string, cut at both ends, and values that are no string.
+  (def- check-long-slice ((b Bench) (es (list Engine)) (big i64)) -> bool (!io !ffi)
+    (let* ((s (cat (rep 97 (fx- big 4)) (hex "f09f9880")))
+           (x (put-str (bench-prefix b) (bench-cap b) (+ (bench-arenas b) (abi-size "AmArena")) 2 s "")))
+      (and (check-slice b es x s 0 big) (check-slice b es x s 0 (fx- big 1)) (check-slice b es x s (fx- big 3) (fx- big 1))
+           (check-slice b es x s 1 (fx- big 3)) (slice-engines b es 24 0 0 9 -1 "" 9) (slice-engines b es (+ x 1) 0 1 9 -1 "" 9))))
+
   ;; Run every case; rounds is the number of random pairs. Returns 0 when all engines agree with the reference.
   (def run-cases ((b Bench) (es (list Engine)) (big i64) (rounds i64)) -> i64 (!io !ffi)
     (let* ((a (bench-arenas b)) (a2 (+ a (abi-size "AmArena"))) (names (string-join (map-names es) ", "))
@@ -152,6 +213,10 @@
                     (let ((x (put-str (bench-text b) (bench-cap b) a 1 "abc" "")) (y (put-str (bench-prefix b) (bench-cap b) a2 2 "abc" "")))
                       ;; Fixnum, nil, false, true, a string tagged as a vector and as a pair, and an address outside every arena.
                       (check-types b es x (list 0 24 1 9 17 (+ y 1) (+ y 4) (+ (+ y 65536) 65536))))
-                    (check-random b es 20261227 rounds))))
-      (if ok (progn (print (cat "[PASS] str-starts-with? on " names ": " (str (len (named-pairs 1))) " named and " (str rounds) " random pairs at 6 budgets")) 0) 1)))
+                    (check-random b es 20261227 rounds)
+                    (check-long-slice b es big)
+                    (check-stray b es)
+                    (check-slices b es 7 (fx+ 20 (fx/ rounds 100))))))
+      (if ok (progn (print (cat "[PASS] str-starts-with? on " names ": " (str (len (named-pairs 1))) " named and " (str rounds)
+                                       " random pairs at 6 budgets; str-slice-floor at every offset of " (str (fx+ 20 (fx/ rounds 100))) " texts")) 0) 1)))
   (def- map-names ((es (list Engine))) -> (list str) (if (null es) nil (cons (engine-name (car es)) (map-names (cdr es))))))

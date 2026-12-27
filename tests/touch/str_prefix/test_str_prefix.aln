@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/str_prefix/test_str_prefix.aln -- (str-starts-with? text prefix) on every native engine.
+;;; tests/touch/str_prefix/test_str_prefix.aln -- str-starts-with? and str-slice-floor on every native engine.
 ;;;
 ;;; str_prefix_cases.aln holds the cases and the reference. This runner builds one app and checks it on the VM and the
 ;;; C11 AOT (-O2, trapping UBSan, Valgrind), and on the direct ARM64 AOT under qemu-aarch64. Then it shows that the
@@ -14,10 +14,10 @@
 (import touch.aot_c11 :as c11)
 (import touch.bc_emit :as bc)
 
-;; An app whose update is the operator on its two arguments.
-(def- app-src ((call str)) -> str
+;; An app whose update is str-starts-with? on its two arguments and whose render-row is the slice call.
+(def- app-src ((call str) (slice str)) -> str
   (cat "(def init () -> i64 0)\n(def update ((text str) (prefix str)) (str-starts-with? " call "))\n"
-       "(def view ((s i64)) (v-text 1 (default-style) \"\"))\n"))
+       "(def view ((s i64)) (v-text 1 (default-style) \"\"))\n(def render-row ((text str) (start i64) (end i64)) " slice ")\n"))
 
 (def- ok ((what str)) -> i64 !io (progn (print (cat "[PASS] " what)) 0))
 (def- fail ((what str)) -> i64 !io (progn (print (cat "[FAIL] " what)) 1))
@@ -34,8 +34,8 @@
           (progn (print (cat "[FAIL] " what ": " (string-join (car cmds) " ") "\n" (cdr r))) nil)))))
 
 ;; Write the app for every engine under dir with symbol stem adv: app.ambc, app.c (C11) and app.o (ARM64 ELF).
-(def- emit-app ((dir str) (call str)) -> bool (!io !fs !exec)
-  (let ((src (app-src call)))
+(def- emit-app ((dir str) (call str) (slice str)) -> bool (!io !fs !exec)
+  (let ((src (app-src call slice)))
     (sh/mkdir-p dir)
     (match (bc/bc-compile-src src)
       ((bc/BcErr _ m) (= 0 (fail m)))
@@ -108,6 +108,10 @@
         (vec "one byte too many" "am_memcmp(t, p, pn) == 0" "am_memcmp(t, p, pn + 1U) == 0")
         (vec "exchanged arguments" "case AM_STR_STARTS_WITH: return am_rt_str_starts_with(ctx, w[0], w[1], err);"
              "case AM_STR_STARTS_WITH: return am_rt_str_starts_with(ctx, w[1], w[0], err);")
+        (vec "end not moved" "    while (down && !utf8_boundary(p, l, b)) --b;\n" "")
+        (vec "start moved up" "    while (down && !utf8_boundary(p, l, a)) --a;\n" "    while (down && !utf8_boundary(p, l, a)) ++a;\n")
+        (vec "one byte back only" "    while (down && !utf8_boundary(p, l, b)) --b;\n" "    if (down && !utf8_boundary(p, l, b)) --b;\n")
+        (vec "strict in the interpreter" "x, y, sub == AM_STR_SLICE_FLOOR, err)" "x, y, false, err)")
         (vec "wrong type accepted" "        return rt_err(ctx, err, AM_ERR_INVALID);\n    bool fits" "        return AM_FALSE;\n    bool fits")))
 
 ;; Build and run each fault against the hosted driver.
@@ -121,8 +125,20 @@
            (must-fail (at f 0) "VM" (list bin (cat dir "/app.ambc") "1000")) 1)
          (run-faults clang dir text (cdr fs) objs)))))
 
-;; The verifier as it was before the operator: six string operations and their arities.
-(def- old-verifier ((text str)) -> str !try (swap (swap text "(if (= op 27) 7 17)" "(if (= op 27) 6 17)") "0x27a5" "0x7a5"))
+;; Layout helpers of the public header that the core itself does not use. Hosts and apps may, so they stay.
+(def- check-public-helpers ((clang str) (dir str)) -> i64 (!io !fs !exec)
+  (let ((src (cat dir "/public.c")) (bin (cat dir "/public")))
+    (write-file src
+      (cat "#include \"am_aot_rt.h\"\nint main(void) {\n"
+           "  for (uint32_t f = 0; f < 256; ++f) {\n    uint8_t b = (uint8_t)f, w = am_layout_flags_wrap(b), c = am_layout_flags_align_content(b), r = am_layout_flags_rtl(b);\n"
+           "    if (w != f % 4 || c != f / 4 % 8 || r != f / 32 % 2 || am_layout_flags_pack(w, c, r) != f % 64) return 3;\n"
+           "    if (am_layout_flags_pack(b, 0, 0) != f % 4 || am_layout_flags_pack(0, b, 0) != f % 8 * 4 || am_layout_flags_pack(0, 0, b) != f % 2 * 32) return 4;\n  }\n"
+           "  return 0;\n}\n"))
+    (if (all-ok "helpers of the public header" (list (append (cc-base clang) (list "-O2" "-fsanitize=undefined" "-fsanitize-trap=undefined" src "-o" bin)) (list bin)))
+      (ok "helpers of the public header") 1)))
+
+;; The verifier as it was before both operators: six string operations and their arities.
+(def- old-verifier ((text str)) -> str !try (swap (swap text "(if (= op 27) 8 17)" "(if (= op 27) 6 17)") "0xe7a5" "0x7a5"))
 (def- check-old-vm ((clang str) (dir str) (htgt str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((src (cat dir "/old_vm_leaf.aln")) (obj (cat dir "/old_vm_leaf.o")) (bin (cat dir "/old_vm")))
     (write-file src (old-verifier (read-file "ext/touch/core/am_vm_leaf_s.aln")))
@@ -145,7 +161,8 @@
                  (append (map-list compile (cons "am_vm" (core-names)))
                    (list (link-host clang (list "-O2") dir app (cat dir "/am_vm.o") rest objs bin)
                          (link-host clang (list "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") dir app "ext/touch/core/am_vm.c" srcs objs san)
-                         (link-host clang (list "-O2") dir (cat dir "/swapped/app.c") (cat dir "/am_vm.o") rest objs (cat bin "_swapped")))))))
+                         (link-host clang (list "-O2") dir (cat dir "/swapped/app.c") (cat dir "/am_vm.o") rest objs (cat bin "_swapped"))
+                         (link-host clang (list "-O2") dir (cat dir "/strict/app.c") (cat dir "/am_vm.o") rest objs (cat bin "_strict")))))))
       1
       (+ (must-pass "-O2" (list bin bc "200000"))
          (must-pass "trapping UBSan" (list san bc "50000"))
@@ -153,8 +170,11 @@
            (must-pass "Valgrind" (list vg "-q" "--error-exitcode=9" "--leak-check=no" bin bc "500")))
          (must-fail "exchanged arguments in the bytecode" "VM" (list bin (cat dir "/swapped/app.ambc") "1000"))
          (must-fail "exchanged arguments in the C11 app" "C11 AOT" (list (cat bin "_swapped") bc "1000"))
+         (must-fail "strict slice in the bytecode" "VM slice" (list bin (cat dir "/strict/app.ambc") "1000"))
+         (must-fail "strict slice in the C11 app" "C11 AOT slice" (list (cat bin "_strict") bc "1000"))
          (run-faults clang dir (read-file "ext/touch/core/am_vm.c") (faults) objs)
-         (check-old-vm clang dir htgt objs)))))
+         (check-old-vm clang dir htgt objs)
+         (check-public-helpers clang dir)))))
 
 (def- map-list ((f (fn (str) (list str))) (xs (list str))) -> (list (list str))
   (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
@@ -177,7 +197,9 @@
       1
       (+ (must-pass "qemu-aarch64" (list qemu (cat d "/run")))
          (if (all-ok "AArch64 control" (list (funcall link (cat dir "/swapped/app.o"))))
-           (must-fail "exchanged arguments in the ARM64 app" "direct ARM64" (list qemu (cat d "/run"))) 1)))))
+           (must-fail "exchanged arguments in the ARM64 app" "direct ARM64" (list qemu (cat d "/run"))) 1)
+         (if (all-ok "AArch64 control" (list (funcall link (cat dir "/strict/app.o"))))
+           (must-fail "strict slice in the ARM64 app" "direct ARM64 slice" (list qemu (cat d "/run"))) 1)))))
 (def- last-args ((cmds (list (list str)))) -> (list str)
   (if (null cmds) nil (cons (car (reverse (car cmds))) (last-args (cdr cmds)))))
 
@@ -192,7 +214,9 @@
       ((or (null clang) (equal htgt "")) (print "[SKIP] test_str_prefix: clang on Linux not found") 0)
       (t
        (let* ((dir (car args)) (lld (sh/sys-which "ld.lld")) (qemu (sh/find-qemu-aarch64))
-              (fails (if (not (and (emit-app dir "text prefix") (emit-app (cat dir "/swapped") "prefix text"))) 1
+              (fails (if (not (and (emit-app dir "text prefix" "(str-slice-floor text start end)")
+                                       (emit-app (cat dir "/swapped") "prefix text" "(str-slice-floor text start end)")
+                                       (emit-app (cat dir "/strict") "text prefix" "(str-slice-bytes text start end)"))) 1
                        (+ (check-host clang dir htgt)
                           (if (or (null lld) (null qemu)) (progn (print "[SKIP] direct ARM64: ld.lld or qemu-aarch64 not found") 0)
                             (check-a64 clang lld qemu dir))))))

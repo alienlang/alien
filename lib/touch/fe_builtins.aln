@@ -396,4 +396,5 @@
       ((equal op "slice") "str-slice-bytes")
       ((equal op "from-int") "int->str")
       ((equal op "starts-with") "str-starts-with?")
+      ((equal op "slice-floor") "str-slice-floor")
       (t (cat "str-" op)))))

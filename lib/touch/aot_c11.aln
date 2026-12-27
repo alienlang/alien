@@ -634,6 +634,7 @@
   (def- lower-strop ((op str) (args (list fe/MirExpr)) (env (list (pair str str))) (st ce/EmitSt)) -> ce/LowRes
     (cond
       ((equal op "slice") (lower-slice3 "am_rt_str_slice" args env st))
+      ((equal op "slice-floor") (lower-slice3 "am_rt_str_slice_floor" args env st))
       ((equal op "from-int") (lower-strop-from-int args env st))
       (t (lower-strop-generic op args env st))))
 

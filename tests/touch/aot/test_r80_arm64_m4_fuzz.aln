@@ -763,6 +763,7 @@
           (fe/MEStrOp "slice" (list (fe/MEStr "abcdefghij") x (funcall b "+" x (funcall i 2)))) (fe/MEStrOp "codepoints" (list str))
           (fe/MEStrOp "starts-with" (list str (fe/MEStr "1"))) (funcall pick (fe/MEStrOp "starts-with" (list (fe/MEStr "123456789") str)))
           (fe/MEStrOp "starts-with" (list x (fe/MEStr "a"))) (fe/MENot (fe/MEStrOp "starts-with" (list (fe/MEStrOp "cat" (list str str)) str)))
+          (fe/MEStrOp "slice-floor" (list (fe/MEStr "abcdefghij") x (funcall b "+" x (funcall i 2)))) (fe/MEStrOp "slice-floor" (list str (funcall i 0) x))
           (funcall pr "vec-set" (list (funcall pr "vec" (list x (funcall i 1) (funcall i 2) inc)) x (fe/MEBool t)))
           (funcall pr "vec-set" (list (funcall pr "vec" (list (funcall i 5) (funcall i 6) (funcall i 7))) x (fe/MEBool t)))
           (funcall pr "vec-slice" (list (funcall pr "vec" (list x (funcall i 1) (funcall i 2))) x (funcall i 3)))

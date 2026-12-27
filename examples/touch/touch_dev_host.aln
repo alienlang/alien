@@ -303,7 +303,7 @@
     (cond
       ((or (fx= subop 0) (fx= subop 1) (fx= subop 5)) 1)
       ((or (fx= subop 2) (fx= subop 3) (fx= subop 6)) 2)
-      ((fx= subop 4) 3)
+      ((or (fx= subop 4) (fx= subop 7)) 3)
       (t 0)))
 
   ;; Return arity of AM_OP_PRIM subop (0 if invalid).
@@ -916,7 +916,10 @@
       (let ((c (byte s i)))
         (utf8-cp-loop s (fx+ i 1) n (if (fx= (fxand c 192) 128) cnt (fx+ cnt 1))))))
 
-  ;; Execute fuel- and heap-metered AM_OP_STR_OP subop (0..6), returning (tuple VmVal fuel budget).
+  ;; Offset i of s, n bytes long, or the start of the character that i lies inside.
+  (def- utf8-floor ((s str) (i i64) (n i64)) -> i64 (if (utf8-boundary-p s i n) i (utf8-floor s (fx- i 1) n)))
+
+  ;; Execute fuel- and heap-metered AM_OP_STR_OP subop (0..7), returning (tuple VmVal fuel budget).
   (def- vm-str-op ((subop i64) (regs (map i64 VmVal)) (b i64) (fuel i64) (budget i64))
       -> (res/Result (tuple VmVal i64 i64) i64)
     (let ((a0 (vm-get regs b)))
@@ -956,14 +959,15 @@
                    (t (res/Ok (vec (VmStr (cat s1 s2)) (fx- fuel cost) nb))))))
               (_ (res/Err (p/AM-ERR-INVALID)))))
            (_ (res/Err (p/AM-ERR-INVALID)))))
-        ((fx= subop 4)
+        ((or (fx= subop 4) (fx= subop 7))
          (match a0
            ((VmStr s)
             (match (vm-get regs (fx+ b 1))
-              ((VmInt st)
+              ((VmInt st0)
                (match (vm-get regs (fx+ b 2))
-                 ((VmInt en)
-                  (let ((slen (len s)))
+                 ((VmInt en0)
+                  (let* ((slen (len s)) (move (and (fx= subop 7) (fx<= 0 st0) (fx<= st0 en0) (fx<= en0 slen)))
+                         (st (if move (utf8-floor s st0 slen) st0)) (en (if move (utf8-floor s en0 slen) en0)))
                     (cond
                       ((or (fx< st 0) (fx< en st) (fx> en slen)) (res/Err (p/AM-ERR-INVALID)))
                       ((or (not (utf8-boundary-p s st slen)) (not (utf8-boundary-p s en slen)))

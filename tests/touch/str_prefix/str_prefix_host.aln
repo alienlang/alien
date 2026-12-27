@@ -20,14 +20,23 @@
     (ffi-write-u64 out 16 y)
     (c-vm-invoke app (slot app) ctx 1 (+ out 8) 2 out)))
 
+;; The same for fn_render_row: function 3 of the app, with both integers made fixnums.
+(def- vm-row ((ctx int) (x int) (from i64) (to i64) (out int)) -> i64 !ffi
+  (let ((app (abi-field "AmExecCtx" "app" ctx)))
+    (ffi-write-u64 out 8 x)
+    (ffi-write-i64 out 16 (fx* 8 from))
+    (ffi-write-i64 out 24 (fx* 8 to))
+    (c-vm-invoke app (slot app) ctx 3 (+ out 8) 3 out)))
+
 ;; Compare both engines with the reference.
 (def- run-engines ((app int) (rounds i64)) -> i64 (!io !ffi)
-  (let ((cap 65552) (vt (c-vtable 0)))
+  (let ((cap 65552))
     (sp/run-cases
       (sp/make-bench (fc/xalloc cap) (fc/xalloc cap) cap (fc/xalloc (fx* 2 (abi-size "AmArena"))) app
-                     (fc/xalloc (abi-size "AmExecCtx")) (fc/xalloc 24))
-      (list (sp/make-engine "VM" (ffi-callback vm-update ((ctx c-ptr) (x u64) (y u64) (out c-ptr)) -> i32))
-            (sp/make-engine "C11 AOT" (ffi-read-ptr vt (abi-off "AmAotVTable" "fn_update"))))
+                     (fc/xalloc (abi-size "AmExecCtx")) (fc/xalloc 32))
+      (list (sp/make-engine "VM" (ffi-callback vm-update ((ctx c-ptr) (x u64) (y u64) (out c-ptr)) -> i32)
+                                 (ffi-callback vm-row ((ctx c-ptr) (x u64) (from i64) (to i64) (out c-ptr)) -> i32))
+            (sp/aot-engine "C11 AOT" (c-vtable 0)))
       65535 rounds)))
 
 (def main () -> i64 (!io !fs-ro !ffi)

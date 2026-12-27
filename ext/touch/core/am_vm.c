@@ -132,13 +132,24 @@ static bool utf8_boundary(const uint8_t *s, uint32_t len, uint32_t i) {
     return i == 0U || i == len || (s[i] & 0xC0U) != 0x80U;
 }
 
-AmVal am_rt_str_slice(AmExecCtx *ctx, AmVal s, int64_t start, int64_t end, int *err) {
+/* The bytes from start to end. With down, both first move back to the start of a character. */
+static inline AmVal str_slice(AmExecCtx *ctx, AmVal s, int64_t start, int64_t end, bool down, int *err) {
     const uint8_t *p; uint32_t l;
     if (!am_val_get_str(ctx, s, &p, &l) || start < 0 || end < start || end > (int64_t)l)
         return rt_err(ctx, err, AM_ERR_INVALID);
     uint32_t a = (uint32_t)start, b = (uint32_t)end;
+    while (down && !utf8_boundary(p, l, a)) --a;
+    while (down && !utf8_boundary(p, l, b)) --b;
     if (!utf8_boundary(p, l, a) || !utf8_boundary(p, l, b)) return rt_err(ctx, err, AM_ERR_UTF8);
     return am_rt_mk_str(ctx, p + a, b - a, err);
+}
+
+AmVal am_rt_str_slice(AmExecCtx *ctx, AmVal s, int64_t start, int64_t end, int *err) {
+    return str_slice(ctx, s, start, end, false, err);
+}
+
+AmVal am_rt_str_slice_floor(AmExecCtx *ctx, AmVal s, int64_t start, int64_t end, int *err) {
+    return str_slice(ctx, s, start, end, true, err);
 }
 
 AmVal am_rt_str_from_int(AmExecCtx *ctx, int64_t n, int *err) {
@@ -560,11 +571,11 @@ static inline int vn_fill_props(AmExecCtx *ctx, uintptr_t s0_base, size_t s0_use
             else return AM_ERR_INVALID;
             int64_t hi = vn_prop_raw_u32(pid) ? INT64_C(4294967295) : INT64_C(2147483647);
             if (x < INT64_C(-2147483648) || x > hi) return AM_ERR_INVALID;
-            i32_val = vn_prop_raw_u32(pid) ? am_u32_to_i32(am_i64_to_u32_bits(x)) : (int32_t)x;
+            i32_val = vn_prop_raw_u32(pid) ? am_u32_to_i32((uint32_t)x) : (int32_t)x;
             if (!am_prop_i32_valid(pid, i32_val)) return AM_ERR_INVALID;
             if (pid == AM_PROP_FIELD_ID) {
                 if (k != AM_VIEW_TEXT_FIELD || i32_val == 0) return AM_ERR_INVALID;
-                field_id = (uint32_t)am_i64_to_u32_bits(x);
+                field_id = (uint32_t)x;
             }
         } else if (pid >= AM_PROP_TEXT && pid <= max_str_pid) {
             const uint8_t *s; uint32_t l;
@@ -997,13 +1008,14 @@ _Static_assert(AM_OP_NOP == 0 && AM_OP_MOV == 1 && AM_OP_LOAD_CONST == 2 && AM_O
     AM_OP_MAKE_STRUCT == 32 && AM_OP_STRUCT_GET == 33 && AM_OP_MAKE_VNODE == 34 && AM_OP_PRIM == 35 &&
     AM_OP_COUNT == 36 && AM_VN_ARGC_MIN == 2 && AM_VN_ARGC_MAX == 7, "AMBC opcodes");
 _Static_assert(AM_STR_BYTE_LEN == 0 && AM_STR_CODEPOINTS == 1 && AM_STR_EQ == 2 && AM_STR_CAT == 3 &&
-    AM_STR_SLICE == 4 && AM_STR_FROM_INT == 5 && AM_STR_STARTS_WITH == 6 && AM_STR_OP_COUNT == 7, "AMBC string arities");
+    AM_STR_SLICE == 4 && AM_STR_FROM_INT == 5 && AM_STR_STARTS_WITH == 6 && AM_STR_SLICE_FLOOR == 7 &&
+    AM_STR_OP_COUNT == 8, "AMBC string arities");
 _Static_assert(AM_PRIM_CONS == 0 && AM_PRIM_CAR == 1 && AM_PRIM_CDR == 2 && AM_PRIM_IS_NIL == 3 &&
     AM_PRIM_VEC_PUSH == 4 && AM_PRIM_VEC_SLICE == 5 && AM_PRIM_MAKE_EFFECT == 6 && AM_PRIM_MOB_CLAMP == 7 &&
     AM_PRIM_MOB_MIN == 8 && AM_PRIM_MOB_MAX == 9 && AM_PRIM_MOB_ABS == 10 && AM_PRIM_FREEZE == 11 &&
     AM_PRIM_IS_PAIR == 12 && AM_PRIM_IS_VEC == 13 && AM_PRIM_IS_STR == 14 && AM_PRIM_IS_INT == 15 &&
     AM_PRIM_IS_STRUCT == 16 && AM_PRIM_COUNT == 17, "AMBC primitive IDs");
-_Static_assert(AM_BC_STR_ARITIES == UINT64_C(0x27a5) && AM_BC_PRIM_ARITIES == UINT64_C(0x1555aee56),
+_Static_assert(AM_BC_STR_ARITIES == UINT64_C(0xe7a5) && AM_BC_PRIM_ARITIES == UINT64_C(0x1555aee56),
     "AMBC sub-opcode arities");
 _Static_assert(AM_ERR_INVALID == -1 && AM_ERR_OVERFLOW == -2 && AM_ERR_DIV_ZERO == -3 && AM_ERR_SHIFT == -4 &&
     AM_TAG_MASK == 7 && AM_TAG_FIXNUM == 0 && AM_FALSE == 9 && AM_TRUE == 17, "AMBC value ABI");
@@ -1167,8 +1179,9 @@ static AmVal vm_str_op(AmExecCtx *ctx, uint8_t sub, const AmVal *w, int *err) {
         case AM_STR_CAT: return am_rt_str_cat(ctx, w[0], w[1], err);
         case AM_STR_STARTS_WITH: return am_rt_str_starts_with(ctx, w[0], w[1], err);
         case AM_STR_SLICE:
-            if (vm_fix2(w[1], w[2], &x, &y) == AM_OK) return am_rt_str_slice(ctx, w[0], x, y, err);
-            break;
+        case AM_STR_SLICE_FLOOR:
+            if (vm_fix2(w[1], w[2], &x, &y) != AM_OK) break;
+            return str_slice(ctx, w[0], x, y, sub == AM_STR_SLICE_FLOOR, err);
         case AM_STR_FROM_INT:
             if (am_val_get_i64(w[0], &x)) return am_rt_str_from_int(ctx, x, err);
             break;

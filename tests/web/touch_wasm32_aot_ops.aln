@@ -75,6 +75,15 @@
   ;; Helper steps defining runVm and runAot in node_bridge env.
   (def- runner-helpers () -> (list any)
     (list
+      ;; Overwrite the first two bytes of every "~~STRAY" in memory with bytes that continue a character. No app can build
+      ;; such a string, but a host can hand over damaged memory.
+      (b/s-let "stray" (b/jfn (list "mem") (list
+        (b/s-call "_mb" (list "Buffer" "from") (list (b/rp (list "mem" "buffer"))))
+        (b/s-let "_mi" 0)
+        (b/s-while (b/jge (b/r "_mi") 0) (list
+          (b/s-call "_mj" (list "_mb" "indexOf") (list "~~STRAY")) (b/s-mut "_mi" (b/r "_mj"))
+          (b/s-if (b/jge (b/r "_mi") 0) (list (b/s-call0 (list "_mb" "fill") (list 128 (b/r "_mi") (b/jadd (b/r "_mi") 2))))))))
+        (b/jundef)))
       (b/s-let "runVm" (b/jafn (list "prefix" "prof" "tier") (list
         (b/s-wasm-inst "_vi" (b/r "vmBytes") (b/jmap nil))
         (b/s-let "ex" (b/rp (list "_vi" "exports"))) (b/s-let "mem" (b/rp (list "ex" "memory")))
@@ -89,7 +98,7 @@
         (b/s-call "_ev1" "vpEv" (list (b/r "ex"))) (b/s-call "p1" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev1")))
         (b/s-let "p2" (b/jn))
         (b/s-if (b/rp (list "p1" "patch")) (list
-          (b/s-call "_tid" "findTap" (list (b/rp (list "p1" "patch")) (b/r "prof")))
+          (b/s-call0 "stray" (list (b/r "mem"))) (b/s-call "_tid" "findTap" (list (b/rp (list "p1" "patch")) (b/r "prof")))
           (b/s-call "_ev2" "tapEv" (list (b/r "ex") (b/r "_tid")))
           (b/s-call "_p2" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev2"))) (b/s-mut "p2" (b/r "_p2"))))
         (b/s-call0 (list "ex" "am_wasm_destroy") nil)
@@ -141,7 +150,7 @@
           (b/s-if (b/jand (list (b/rp (list "p1" "patch")) (b/r "hookMode"))) (list (b/s-mut "armed" (b/jt))))
           (b/s-let "p2" (b/jn))
           (b/s-if (b/rp (list "p1" "patch")) (list
-            (b/s-call "_tid" "findTap" (list (b/rp (list "p1" "patch")) (b/r "prof")))
+            (b/s-call0 "stray" (list (b/r "mem"))) (b/s-call "_tid" "findTap" (list (b/rp (list "p1" "patch")) (b/r "prof")))
             (b/s-call "_ev2" "tapEv" (list (b/r "ex") (b/r "_tid")))
             (b/s-call "_p2" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev2"))) (b/s-mut "p2" (b/r "_p2"))))
           (b/s-call0 (list "ex" "am_wasm_destroy") nil)

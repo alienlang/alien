@@ -147,7 +147,8 @@ typedef enum {
     AM_STR_SLICE      = 4, /* 3 args: r[b]=s, r[b+1]=start, r[b+2]=end */
     AM_STR_FROM_INT   = 5, /* 1 arg:  r[b]=i59 */
     AM_STR_STARTS_WITH = 6, /* 2 args: text, prefix */
-    AM_STR_OP_COUNT   = 7
+    AM_STR_SLICE_FLOOR = 7, /* 3 args: s, start, end */
+    AM_STR_OP_COUNT   = 8
 } AmBcStrSubop;
 
 /* Sub-opcodes for AM_OP_PRIM (c operand) */
@@ -230,7 +231,7 @@ static inline uint16_t am_bc_call_fn(uint32_t w) {
 #define AM_BC_STR_ARITIES (AM_BC_ARITY(AM_STR_BYTE_LEN, 1) | AM_BC_ARITY(AM_STR_CODEPOINTS, 1) | \
                           AM_BC_ARITY(AM_STR_EQ, 2) | AM_BC_ARITY(AM_STR_CAT, 2) | \
                           AM_BC_ARITY(AM_STR_SLICE, 3) | AM_BC_ARITY(AM_STR_FROM_INT, 1) | \
-                          AM_BC_ARITY(AM_STR_STARTS_WITH, 2))
+                          AM_BC_ARITY(AM_STR_STARTS_WITH, 2) | AM_BC_ARITY(AM_STR_SLICE_FLOOR, 3))
 #define AM_BC_PRIM_ARITIES (AM_BC_ARITY(AM_PRIM_CONS, 2) | AM_BC_ARITY(AM_PRIM_CAR, 1) | \
                            AM_BC_ARITY(AM_PRIM_CDR, 1) | AM_BC_ARITY(AM_PRIM_IS_NIL, 1) | \
                            AM_BC_ARITY(AM_PRIM_VEC_PUSH, 2) | AM_BC_ARITY(AM_PRIM_VEC_SLICE, 3) | \

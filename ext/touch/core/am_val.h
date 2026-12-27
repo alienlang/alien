@@ -140,10 +140,6 @@ AM_SHARED(AM_OUT_LINK, AmObjHdr *, am_val_obj, (const AmExecCtx *ctx, AmVal v, A
 }
 #endif
 
-static inline const uint8_t *am_str_bytes(const AmObjHdr *h) {
-    return (const uint8_t *)h + 8;
-}
-
 static inline AmVal *am_vec_elems(AmObjHdr *h) {
     return (AmVal *)(void *)((uint8_t *)h + 8);
 }
@@ -166,7 +162,7 @@ AM_OUT_LINK bool am_val_get_str(const AmExecCtx *ctx, AmVal v,
                                 const uint8_t **bytes, uint32_t *len) {
     AmObjHdr *h = am_val_obj(ctx, v, AM_TAG_STR);
     if (h == NULL) return false;
-    *bytes = am_str_bytes(h);
+    *bytes = (const uint8_t *)h + 8;
     *len = h->payload_len;
     return true;
 }
@@ -191,10 +187,6 @@ AM_OUT_LINK bool am_val_get_i64(AmVal v, int64_t *out) {
 /* Portable two's-complement bit ops on I_MOB values (zero impl-defined casts). */
 static inline uint64_t am_i64_to_u64(int64_t x) {
     return (uint64_t)x; /* well-defined modulo 2^64 conversion */
-}
-
-static inline uint32_t am_i64_to_u32_bits(int64_t x) {
-    return (uint32_t)(am_i64_to_u64(x) & 0xFFFFFFFFULL);
 }
 
 #ifdef __cplusplus
