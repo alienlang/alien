@@ -346,11 +346,17 @@
   ;; Block dimensions for split-row-ln-dw-db-stage2-ast.
   (def split-row-ln-dw-db-stage2-block () -> (list i64) '(128 1 1))
 
+  ;; Emits element h of silu(aw + bw) * cw for one u64 word.
+  (def- ams-u64-elem ((dt sym) (h i64)) -> any
+    `(* ,(ast-silu-expr `(+ ,(ast-widen-u64 dt 'aw h) ,(ast-widen-u64 dt 'bw h)))
+        ,(ast-widen-u64 dt 'cw h)))
+
   ;; Emits one u64 word of out = silu(a + b) * c.
   (def- ams-u64-word ((dt sym) (w any)) -> any
-    (let ((e (lambda ((h i64)) `(* ,(ast-silu-expr `(+ ,(ast-widen-u64 dt 'aw h) ,(ast-widen-u64 dt 'bw h))) ,(ast-widen-u64 dt 'cw h)))))
-      `(let* ((aw u64 (at a ,w)) (bw u64 (at b ,w)) (cw u64 (at c ,w)))
-         (put! out ,w ,(ast-pack-u64 dt (funcall e 0) (funcall e 1) (funcall e 2) (funcall e 3))))))
+    `(let* ((aw u64 (at a ,w)) (bw u64 (at b ,w)) (cw u64 (at c ,w)))
+       (put! out ,w
+         ,(ast-pack-u64 dt (ams-u64-elem dt 0) (ams-u64-elem dt 1)
+                        (ams-u64-elem dt 2) (ams-u64-elem dt 3)))))
 
   ;; Builds the dual-u64 coalesced vec8-add-mul-silu kernel.
   (def- ams-vec8-ast ((dt sym)) -> any
@@ -408,11 +414,17 @@
   ;; Block dimensions for vec8-add-mul-silu-ast.
   (def vec8-add-mul-silu-block () -> (list i64) '(256 1 1))
 
+  ;; Emits element h of act(xw + bw) + rw for one u64 word.
+  (def- bar-u64-elem ((dt sym) (act sym) (h i64)) -> any
+    `(+ ,(ast-act-expr act `(+ ,(ast-widen-u64 dt 'xw h) ,(ast-widen-u64 dt 'bw h)))
+        ,(ast-widen-u64 dt 'rw h)))
+
   ;; Emits one u64 word of out = act(x + bias) + res.
   (def- bar-u64-word ((dt sym) (act sym) (w any) (cw any)) -> any
-    (let ((e (lambda ((h i64)) `(+ ,(ast-act-expr act `(+ ,(ast-widen-u64 dt 'xw h) ,(ast-widen-u64 dt 'bw h))) ,(ast-widen-u64 dt 'rw h)))))
-      `(let* ((xw u64 (at x ,w)) (bw u64 (at bias ,cw)) (rw u64 (at res ,w)))
-         (put! out ,w ,(ast-pack-u64 dt (funcall e 0) (funcall e 1) (funcall e 2) (funcall e 3))))))
+    `(let* ((xw u64 (at x ,w)) (bw u64 (at bias ,cw)) (rw u64 (at res ,w)))
+       (put! out ,w
+         ,(ast-pack-u64 dt (bar-u64-elem dt act 0) (bar-u64-elem dt act 1)
+                        (bar-u64-elem dt act 2) (bar-u64-elem dt act 3)))))
 
   ;; Builds the dual-u64 coalesced vec8-bias-act-res kernel.
   (def- bar-vec8-ast ((dt sym) (act sym)) -> any
@@ -499,7 +511,7 @@
                      (pk-loads (cdr ps) (fx+ ri 1) ui fi)))))))
 
   ;; Maps f over xs returning a list of string lists.
-  (def- map-list ((f (fn (any) (list str))) (xs (list any))) -> (list (list str))
+  (def- (map-list !e) ((f (fn (any) (list str) !e)) (xs (list any))) -> (list (list str)) !e
     (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
 
   ;; Fail-closed launch guard trapping on undersized slices, misaligned ptrs, or extra checks.

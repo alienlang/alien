@@ -234,21 +234,31 @@
       (sync-threads)
       ,@post))
 
+  ;; Emits element h of dy = d_out * x0 for one u64 word.
+  (def- bwd-u64-dy ((dt sym) (h i64)) -> any
+    `(* ,(ast-widen-u64 dt 'dow h) ,(ast-widen-u64 dt 'x0w h)))
+
+  ;; Emits element h of dx0, accumulating into the old dx0 word when accum-dx0.
+  (def- bwd-u64-dx0 ((dt sym) (biased bool) (accum-dx0 bool) (h i64)) -> any
+    (let ((yb (if biased
+                `(+ ,(ast-widen-u64 dt 'yw h) ,(_cu/nm "b" h))
+                (ast-widen-u64 dt 'yw h))))
+      (if accum-dx0
+        `(fma ,(ast-widen-u64 dt 'dow h) ,yb ,(ast-widen-u64 dt 'oxw h))
+        `(* ,(ast-widen-u64 dt 'dow h) ,yb))))
+
   ;; Emits one u64 word (4 halves) of fused DCN backward at global word idx.
   ;; @opt-hot
   (def- bwd-u64-row ((dt sym) (biased bool) (accum-dx0 bool) (write-dx bool) (idx any)) -> any
-    (let* ((ox (if accum-dx0 (list `(oxw u64 (at dx0 ,idx))) nil))
-           (mk-dy (lambda ((h i64)) `(* ,(ast-widen-u64 dt 'dow h) ,(ast-widen-u64 dt 'x0w h))))
-           (mk-dx0 (lambda ((h i64))
-                     (let ((yb (if biased `(+ ,(ast-widen-u64 dt 'yw h) ,(_cu/nm "b" h)) (ast-widen-u64 dt 'yw h))))
-                       (if accum-dx0 `(fma ,(ast-widen-u64 dt 'dow h) ,yb ,(ast-widen-u64 dt 'oxw h))
-                         `(* ,(ast-widen-u64 dt 'dow h) ,yb))))))
+    (let ((ox (if accum-dx0 (list `(oxw u64 (at dx0 ,idx))) nil)))
       `(let* ((dow u64 (at d_out ,idx)) (x0w u64 (at x0 ,idx)) (yw u64 (at y ,idx)) ,@ox
-              (dyv0 f32 ,(funcall mk-dy 0)) (dyv1 f32 ,(funcall mk-dy 1))
-              (dyv2 f32 ,(funcall mk-dy 2)) (dyv3 f32 ,(funcall mk-dy 3)))
+              (dyv0 f32 ,(bwd-u64-dy dt 0)) (dyv1 f32 ,(bwd-u64-dy dt 1))
+              (dyv2 f32 ,(bwd-u64-dy dt 2)) (dyv3 f32 ,(bwd-u64-dy dt 3)))
          ,@(if biased '((set! db0 (+ db0 dyv0)) (set! db1 (+ db1 dyv1)) (set! db2 (+ db2 dyv2)) (set! db3 (+ db3 dyv3))) nil)
          (put! dy ,idx ,(ast-pack-u64 dt 'dyv0 'dyv1 'dyv2 'dyv3))
-         (put! dx0 ,idx ,(ast-pack-u64 dt (funcall mk-dx0 0) (funcall mk-dx0 1) (funcall mk-dx0 2) (funcall mk-dx0 3)))
+         (put! dx0 ,idx
+           ,(ast-pack-u64 dt (bwd-u64-dx0 dt biased accum-dx0 0) (bwd-u64-dx0 dt biased accum-dx0 1)
+                          (bwd-u64-dx0 dt biased accum-dx0 2) (bwd-u64-dx0 dt biased accum-dx0 3)))
          ,@(if write-dx (list `(put! dx ,idx dow)) nil))))
 
   ;; Builds the fused 8-warp dual-u64 coalesced backward kernel.
