@@ -244,8 +244,8 @@
 ;;; ---------------------------------------------------------------------------
 
 ;; Self-test of the pinned leaf rule: the reviewed hash admits the accept/reject branch, nothing else. A small leaf passes
-;; under its own hash with or without alignment NOPs after it, fails under the shipped hashes or after any change, and its
-;; other leaks are found even with a matching hash.
+;; under its own hash with or without alignment NOPs after it, fails under the shipped hashes or after any change, also one
+;; that leaves no secret in its branch, and its other leaks are found even with a matching hash.
 (def xcl-pin-selftest-ok-p () -> bool
   (let* ((aud (lambda ((hx str) pol) -> str
                 (let* ((c (xcl-unhex hx 0 nil)) (r (xcl-audit c 0 (len c) 4194304 "aarch64" "rt_aead_chacha20_avx2" pol)))
@@ -254,9 +254,12 @@
                 (aud hx (if (equal as "") (xcl-policy "aarch64" "rt_aead_chacha20_avx2")
                           (vec 1 1 (list 'sha256 (xcl-hex-bytes (sha256 (xcl-unhex as 0 nil)) 0 nil)))))))
          (says (lambda ((s str) (w str)) -> bool (fx>= (string-find s w 0) 0))) (own (lambda ((h str)) -> str (run h h))) (fix "follow the steps at xcl-reviewed")
-         (a "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c0035fd6"))
+         (a "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c0035fd6")
+         ;; The same leaf with a zero in place of the fold: every tag would pass, and the branch is public.
+         (z "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080080d2 280000b4 c0035fd6"))
     (and (equal (own a) "pass") (says (run a "") fix) (says (run a "") "conditional branch on secret data") (says (run (cat "1f2003d5 " a) a) fix)
          (equal (run (cat a " 1f2003d5 1f2003d5") a) "pass")
+         (says (run z "") fix) (says (run z a) fix) (says (own z) "0 verdict branches, not the declared 1")
          (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 260000b4 c0035fd6") "conditional branch on secret data")
          (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c16966f8 c0035fd6") "secret-indexed memory access")
          (says (own "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c001c03d c0035fd6") "secret left in v0")

@@ -1651,6 +1651,12 @@
          (errs2 (cond ((fx= n 0) (cons (cat sym ": empty leaf") errs1))
                       ((fx> nv (at pol 1)) (cons (cat sym ": " (str nv) " verdict branches exceed the declared " (str (at pol 1))) errs1))
                       (t errs1)))
+         ;; A pinned leaf is judged by its bytes: another build fails even when a change made its branch public or removed it.
+         (errs3 (cond ((not pin-p) errs2)
+                      ((not (null unrev)) (cons (cat sym ": pinned leaf" unrev) errs2))
+                      ((and (null errs2) (fx< nv (at pol 1)))
+                       (list (cat sym ": pinned leaf has " (str nv) " verdict branches, not the declared " (str (at pol 1)))))
+                      (t errs2)))
          (need-h (if (and (or (fx= pk 6) (fx= pk 8)) (equal arch "aarch64"))
                    (xav-append-fast (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tc-save) '("__xa_a64_tramp_tc_save") nil)
                      (xav-append-fast (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tc-rest) '("__xa_a64_tramp_tc_rest") nil)
@@ -1659,7 +1665,7 @@
                            (xav-append-fast (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tramp-catch-f) '("__xa_a64_tramp_catch_f") nil)
                              (if (xcl-shim-has-call-kind-p (at r 0) 0 n 'tramp-catch-r) '("__xa_a64_tramp_catch_r") nil))))))
                    nil)))
-    (vec (null errs2) errs2 n nv need-h)))
+    (vec (null errs3) errs3 n nv need-h)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; x86-64 decoder
