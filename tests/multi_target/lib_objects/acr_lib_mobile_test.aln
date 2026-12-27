@@ -12,6 +12,8 @@
 ;;;   actor exits, -1 while it lives) without releasing globals a live thread still uses; rbuf_lib.aln proves 8 host
 ;;;   threads reading TCP at once never receive another connection's bytes; m4_caller.c is the plain C99 caller of the
 ;;;   generated header and also runs in the static Bionic builds;
+;;; - aarch64-linux: builds the host object and audits the library object, then links and runs the 3 glibc
+;;;   dlopen cycles when the cross toolchain and QEMU are available;
 ;;; - Android: zero TPIDR_EL0 writes / x18 / %gs / raw clone / statx / io_uring / epoll_pwait2 in the objects, an NDK
 ;;;   clang Bionic .so link, and a static Bionic init -> workload -> shutdown == 0 run (native x86-64, qemu-aarch64);
 ;;; - Apple: Mach-O objects with LC_BUILD_VERSION (macOS 1, iOS 2, iOS Simulator 7), the m4_ lifecycle and user exports,
@@ -22,8 +24,9 @@
 (import sh :as sh)
 (import str :as s)
 (import runner_fixtures :only (count-substr-from has-substr-p))
-(import mt_test_helpers :only (android-bad-needles build-lib-host dec-prefix-value file-exists-p hex-prefix-value
-                               lib-host-call lib-host-call-flags lib-host-fill0 lib-host-link live-bytes page-round tally3-check tally3-skip unmap-range))
+(import mt_test_helpers :only (android-bad-needles build-lib-host dec-prefix-value file-exists-p find-a64-objdump first-exe
+                               hex-prefix-value lib-host-call lib-host-call-flags lib-host-fill0 lib-host-link live-bytes
+                               page-round tally3-check tally3-skip unmap-range))
 
 ;; True when every needle occurs in haystack.
 (def m4t-all-p ((haystack str) (needles (list str))) -> bool
@@ -364,10 +367,14 @@
 ;; Disassembly audit of one ELF object: no forbidden needle, x18 untouched on AArch64, and the positive controls (the
 ;; raw epoll_pwait reactor syscall, joinable pthread start + pthread_join imports) present.
 (def m4t-elf-audit-ok ((od str) (nm str) (obj str) (a64-p bool)) -> bool (!fs-ro !exec)
-  (let* ((lc (string-downcase (nth 1 (m4t-run (list od "-d" "--no-show-raw-insn" obj)))))
-         (u (nth 1 (m4t-run (list nm "-u" obj))))
-         (d (nth 1 (m4t-run (list nm obj)))))
-    (and (fx> (len lc) 1000) (m4t-none-p lc (android-bad-needles a64-p))
+  (let* ((dis (m4t-run (list od "-d" "--no-show-raw-insn" obj)))
+         (undef (m4t-run (list nm "-u" obj)))
+         (defined (m4t-run (list nm obj)))
+         (lc (string-downcase (nth 1 dis)))
+         (u (nth 1 undef))
+         (d (nth 1 defined)))
+    (and (fx= (nth 0 dis) 0) (fx= (nth 0 undef) 0) (fx= (nth 0 defined) 0)
+         (fx> (len lc) 1000) (m4t-none-p lc (android-bad-needles a64-p))
          (has-substr-p lc (if a64-p "x8, #0x16 " "$0x119, %eax"))
          (or (not a64-p) (not (m4t-x18-p (s/split-lines lc))))
          (m4t-all-p u (list "pthread_create" "pthread_join"))
@@ -404,26 +411,49 @@
                (tally3-skip s2 n3 (if a64-p "qemu-aarch64" "x86_64 host")))))
     (tally3-skip s3 n4 "Android device (adb)")))
 
-;; aarch64-linux (glibc) library: the object is audited like Android; running it needs an AArch64 glibc host.
+;; GCC echoes the bare filename when its target search paths contain no copy.
+;; Any glibc component found (or probe error) leaves the real link responsible for reporting failures.
+(def- m4t-a64-glibc-absent-p ((cc str) (names (list str))) -> bool (!fs-ro !exec)
+  (if (null names)
+    t
+    (let* ((name (car names)) (r (m4t-run (list cc (cat "-print-file-name=" name)))))
+      (and (fx= (nth 0 r) 0) (equal (s/trim (nth 1 r)) name) (m4t-a64-glibc-absent-p cc (cdr names))))))
+
+;; Debian-style cross GCC uses / or an empty sysroot and installs the guest loader under /usr/aarch64-linux-gnu.
+(def- m4t-a64-qemu-prefix ((cc str)) -> str (!fs-ro !exec)
+  (let* ((r (m4t-run (list cc "-print-sysroot"))) (root (s/trim (nth 1 r))))
+    (if (and (fx= (nth 0 r) 0) (not (or (equal root "") (equal root "/"))))
+      root
+      "/usr/aarch64-linux-gnu")))
+
+;; The host object and the library audit need no glibc sysroot. Only the live leg needs to link them.
 (def m4t-linux-a64 ((st (list i64)) (dir str) (bin str) (built bool)) -> (list i64) (!io !fs !exec)
   (let* ((n1 "aarch64-linux: zero TPIDR_EL0 / x18 / raw clone / statx / io_uring / epoll_pwait2; joinable pthreads")
          (n2 "aarch64-linux: 3 dlopen -> init -> ACR workload -> shutdown == 0 -> dlclose cycles")
+         (llvm-od (first-exe (list (if (equal bin "") "" (cat bin "/llvm-objdump")) "llvm-objdump")))
+         (od (if (equal llvm-od "") (find-a64-objdump) llvm-od))
+         (nm (first-exe (list (if (equal bin "") "" (cat bin "/llvm-nm")) "llvm-nm" "aarch64-linux-gnu-nm" "nm")))
          (cc (m4t-tool "aarch64-linux-gnu-gcc" nil))
          (qemu (m4t-tool "qemu-aarch64" nil))
-         (s1 (if (fx= (len bin) 0)
-               (tally3-skip st n1 "llvm-objdump (Android NDK)")
-               (tally3-check st n1 (and built (m4t-elf-audit-ok (cat bin "/llvm-objdump") (cat bin "/llvm-nm")
-                                             (cat dir "/a64lin.o") t))))))
-    (if (or (fx= (len cc) 0) (fx= (len qemu) 0))
-      (tally3-skip s1 n2 "aarch64-linux-gnu-gcc + qemu-aarch64")
-      (let* ((lk (and built (m4t-ok (list cc "-shared" "-o" (cat dir "/libm4a.so") (cat dir "/a64lin.o")))
-                      (m4t-host "aarch64-linux" "m4_host" dir "m4_host_a64")
-                      (m4t-ok (lib-host-link (list cc) "aarch64-linux" (cat dir "/m4_host_a64.o") (list "-ldl" "-pthread")
-                                (cat dir "/m4_host_a64")))))
-             (r (if lk (m4t-run (list qemu "-L" "/usr/aarch64-linux-gnu" (cat dir "/m4_host_a64")
-                                      (cat dir "/libm4a.so") "3" dir))
-                  (list 1 "" ""))))
-        (tally3-check s1 n2 (and lk (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "M4:PASS")))))))
+         (s1 (if (or (equal od "") (equal nm ""))
+               (tally3-skip st n1 "AArch64-capable objdump and nm")
+               (tally3-check st n1 (and built (m4t-elf-audit-ok od nm (cat dir "/a64lin.o") t)))))
+         (host (m4t-host "aarch64-linux" "m4_host" dir "m4_host_a64"))
+         (s2 (tally3-check s1 "aarch64-linux: build the dlopen host object with IR verification" host)))
+    (cond
+      ((equal cc "") (tally3-skip s2 n2 "aarch64-linux-gnu-gcc"))
+      ((m4t-a64-glibc-absent-p cc (list "libc.so" "libc.so.6" "crti.o" "ld-linux-aarch64.so.1"))
+       (tally3-skip s2 n2 "AArch64 glibc cross sysroot"))
+      (t
+       (let* ((so (cat dir "/libm4a.so"))
+              (exe (cat dir "/m4_host_a64"))
+              (lk (and built host (m4t-ok (list cc "-shared" "-o" so (cat dir "/a64lin.o")))
+                       (m4t-ok (lib-host-link (list cc) "aarch64-linux" (cat exe ".o") (list "-ldl" "-pthread") exe)))))
+         (cond
+           ((not lk) (tally3-check s2 n2 nil))
+           ((equal qemu "") (tally3-skip s2 n2 "qemu-aarch64"))
+           (t (let ((r (m4t-run (list qemu "-L" (m4t-a64-qemu-prefix cc) exe so "3" dir))))
+                (tally3-check s2 n2 (and (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "M4:PASS")))))))))))
 
 ;;; ------------------------------------------------------------------------------------------------
 ;;; Apple (macOS, iOS, iOS Simulator) Mach-O objects

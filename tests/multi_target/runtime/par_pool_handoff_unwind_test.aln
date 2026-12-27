@@ -24,7 +24,7 @@
 (import str :as s)
 (import mt_test_helpers :only (first-line))
 
-;; Peak RSS allowed for the 16 KiB x 4 batches: 25 MiB on the soft nursery, 35 MiB when every batch lifts it.
+;; Peak RSS budget for 16 KiB x 4 batches measured with base pages: healthy ~25 MiB, forced nursery lift ~35 MiB.
 (def- small-batch-hwm-kb () -> i64 30720)
 
 ;; Joins xs with single spaces.
@@ -67,10 +67,10 @@
     "  (if (fx= w 0) nil (cons base (id-list (fx+ base 1) (fx- w 1)))))\n"
     "(def- ids ((base i64) (w i64)) -> (vec i64) (apply vec (id-list base w)))\n"
     "(def- mk ((w i64) (n i64) (base i64)) -> vec (pmap-vec (lambda ((i i64)) (leaf n i)) (ids base w)))\n"
-    "(def- hwm-kb ((xs (list str))) -> str\n"
+    "(def- proc-kb ((xs (list str)) (key str)) -> str\n"
     "  (cond ((null xs) \"\")\n"
-    "        ((fx= (string-find (car xs) \"VmHWM:\" 0) 0) (s/trim (sub (car xs) 6 (fx- (len (car xs)) 3))))\n"
-    "        (t (hwm-kb (cdr xs)))))\n"))
+    "        ((s/starts-with (car xs) key) (s/trim (sub (car xs) (len key) (fx- (len (car xs)) 3))))\n"
+    "        (t (proc-kb (cdr xs) key))))\n"))
 
 ;; Fixture part 2: size sweep, trap, stack overflow and small-batch modes. CLI arguments: mode, items per batch.
 (def- src-modes () -> str
@@ -108,8 +108,18 @@
     "           (good (and (eq (vec-ref r 0) 'err) (stringp (vec-ref r 1))\n"
     "                      (fx>= (string-find (vec-ref r 1) \"Stack overflow\" 0) 0) (vec-ok n k (mk w n k) 0))))\n"
     "      (dives w (fx- k 1) (if good (fx+ ok 1) ok)))))\n"
-    "(def- small ((w i64) (k i64) (ok i64)) -> i64\n"
-    "  (if (fx= k 0) ok (small w (fx- k 1) (if (vec-ok 16384 k (mk w 16384 k) 0) (fx+ ok 1) ok))))\n"
+    "(def- small ((w i64) (k i64) (stop i64) (ok i64)) -> i64\n"
+    "  (if (fx= k stop) ok\n"
+    "    (small w (fx- k 1) stop (if (vec-ok 16384 k (mk w 16384 k) 0) (fx+ ok 1) ok))))\n"
+    "(def- warm-huge-kb () -> str !fs-ro\n"
+    "  (let ((p \"/proc/self/smaps_rollup\"))\n"
+    "    (if (null (sys-stat p)) \"0\"\n"
+    "      (proc-kb (s/split-lines (read-file p)) \"AnonHugePages:\"))))\n"
+    "(def- small-rss ((w i64)) -> any (!io !fs-ro)\n"
+    "  (let* ((warm (small w 20000 19999 0)) (huge (warm-huge-kb)) (ok (small w 19999 0 warm)))\n"
+    "    (print (cat \"SMALL \" (str ok)))\n"
+    "    (print (proc-kb (s/split-lines (read-file \"/proc/self/status\")) \"VmHWM:\"))\n"
+    "    (print huge)))\n"
     ;; Jobs above 126 items (pfold: 126 chunks) own a mapped block that a trap on entry to the runner must release.
     "(def- deep-job ((xs (list i64)) (fold bool)) -> i64 !actors\n"
     "  (if fold (pfold (lambda ((x i64)) x) (lambda ((a i64) (b i64)) (fx+ a b)) 0 xs)\n"
@@ -157,8 +167,7 @@
     "          ((equal cmd \"msg-many\") (print (cat \"MSG \" (str (msgs w 400 1310720)))))\n"
     "          ((equal cmd \"medium-wide\") (wide-run))\n"
     "          ((fx= (string-find cmd \"medium-\" 0) 0) (print (cat \"MEDIUM bad=\" (str (medium w cmd)))))\n"
-    "          (t (print (cat \"SMALL \" (str (small w 20000 0))))\n"
-    "             (print (hwm-kb (s/split-lines (read-file \"/proc/self/status\"))))))\n"
+    "          (t (small-rss w)))\n"
     "    0))\n"))
 
 ;; Fixture part 3: batches of large results that cross the collection threshold with live inputs on the caller's heap.
@@ -301,15 +310,24 @@
   (if (fx= k 0) 0
     (progn (expect bin tag w "dives" 512 nil "DIVES 50") (repeat-dives bin tag w (fx- k 1)))))
 
-;; Requires small batches to keep the caller's nursery soft.
+;; Credit only huge pages present after the first batch, with a cap of seven 2 MiB pages.
+;; Charge 1 MiB of that startup footprint and all later RSS growth to the original budget.
 (def- check-small-rss ((bin str) (tag str)) -> i64 (!io !exec)
   (let* ((rows (s/split-lines (run-mode bin 4 "small" 0 nil)))
-         (kb (s/parse-uint (nth 1 rows))))
+         (kb (s/parse-uint (nth 1 rows)))
+         (warm-huge (s/parse-uint (nth 2 rows))))
     (if (not (equal (car rows) "SMALL 20000")) (error (cat tag " small: got " (car rows))))
-    (if (or (null kb) (fx> kb (small-batch-hwm-kb)))
-      (error (cat tag " small-batch RSS: VmHWM=" (nth 1 rows) " KiB (<=" (str (small-batch-hwm-kb)) ")")))
-    (print (cat "PASS " tag " lanes=4 SMALL 20000 VmHWM=" (str kb) " KiB"))
-    0))
+    (if (or (null kb) (fx= kb 0) (null warm-huge) (fx> warm-huge kb))
+      (error (cat tag " small: missing or invalid RSS counters: " (join-sp rows))))
+    (let* ((credit (cond ((fx<= warm-huge 1024) 0)
+                         ((fx>= warm-huge 14336) 13312)
+                         (t (fx- warm-huge 1024))))
+           (charged (fx- kb credit)))
+      (if (fx> charged (small-batch-hwm-kb))
+        (error (cat tag " small-batch RSS: VmHWM=" (str kb) " KiB, startup THP credit=" (str credit)
+                    " KiB, charged=" (str charged) " KiB (<= " (str (small-batch-hwm-kb)) ")")))
+      (print (cat "PASS " tag " lanes=4 SMALL 20000 VmHWM=" (str kb) " KiB, charged=" (str charged) " KiB"))
+      0)))
 
 ;; Runs a mode of the program `run` (argv prefix) under `--gc-stats`, requires it to print `want`, and returns all output.
 (def- run-stats ((run (list str)) (tag str) (w i64) (mode str) (want str)) -> str !exec
