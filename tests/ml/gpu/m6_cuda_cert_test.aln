@@ -52,7 +52,7 @@
 (def assert-contains (name haystack needle)
   (if (and (stringp haystack) (strx/contains haystack needle))
     t
-    (error (cat "ASSERTION FAILED in " name ": missing substring \"" needle "\""))))
+    (error (cat "ASSERTION FAILED in " name ": missing substring \"" needle "\" in " (format-sexp haystack)))))
 
 ;; Converts an Alien numeric value to f64.
 (def to-f64 (v)
@@ -1290,11 +1290,11 @@
                      (cat "    setenv(\"ALIEN_ML_NCCL_LIB\", \"" nccl-so "\", 1);\n"
                           "    setenv(\"ALIEN_ML_MOCK_CUDA_FAIL_SYNC\", \"1\", 1);\n"))))
     (test-mock-dist-sync-case! launcher "tcp" 'allreduce "before dist read")
-    (test-mock-dist-sync-case! launcher "nccl" 'allreduce "after ncclAllReduce")
-    (test-mock-dist-sync-case! launcher "nccl" 'allgather "after ncclAllGather")
-    (test-mock-dist-sync-case! launcher "nccl" 'reducescatter "after ncclReduceScatter")
-    (test-mock-dist-sync-case! launcher "nccl" 'broadcast "after ncclBroadcast")
-    (test-mock-dist-sync-case! launcher "nccl" 'barrier "after NCCL barrier")
+    (test-mock-dist-sync-case! launcher "nccl" 'allreduce "during ncclAllReduce")
+    (test-mock-dist-sync-case! launcher "nccl" 'allgather "during ncclAllGather")
+    (test-mock-dist-sync-case! launcher "nccl" 'reducescatter "during ncclReduceScatter")
+    (test-mock-dist-sync-case! launcher "nccl" 'broadcast "during ncclBroadcast")
+    (test-mock-dist-sync-case! launcher "nccl" 'barrier "during NCCL barrier")
     (let ((trace (read-file log)))
       (assert-eq "all six faulted sessions allocated input and result buffers"
                  12 (count-substr trace "cuMemAlloc_v2"))
