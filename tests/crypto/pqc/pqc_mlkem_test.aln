@@ -828,6 +828,44 @@
       (ckb "poly-byte-decode behavior pin: d=-1 returns zero poly" (fx= (i64-vec-ref (n/poly-byte-decode (pat 64 1) -1) 0) 0))
       (ckb "poly-byte-decode rejects d=13 safely" (fx= (i64-vec-ref (n/poly-byte-decode (pat 512 1) 13) 0) 0)))))
 
+;; Decapsulation from the seed, which skips the checks on key bytes, gives the same secret as decapsulation with the key
+;; bytes of that seed, for the ciphertext of m, a tampered one and one of random bytes: sizes 512, 768 and 1024.
+(def- seed-agrees ((seed str) (m str)) -> bool
+  (and (let* ((kp (keys-or-die (k/mlkem512-keygen-seed seed))) (dk (k/kemkeys-dk kp))
+              (ct (k/kemenc-ct (enc-or-die (k/mlkem512-encaps-internal (k/kemkeys-ek kp) m)))))
+         (seed-cts (lambda ((c str)) (equal (k/mlkem512-decaps-seed seed c) (k/mlkem512-decaps dk c))) ct))
+       (let* ((kp (keys-or-die (k/mlkem768-keygen-seed seed))) (dk (k/kemkeys-dk kp))
+              (ct (k/kemenc-ct (enc-or-die (k/mlkem768-encaps-internal (k/kemkeys-ek kp) m)))))
+         (seed-cts (lambda ((c str)) (equal (k/mlkem768-decaps-seed seed c) (k/mlkem768-decaps dk c))) ct))
+       (let* ((kp (keys-or-die (k/mlkem1024-keygen-seed seed))) (dk (k/kemkeys-dk kp))
+              (ct (k/kemenc-ct (enc-or-die (k/mlkem1024-encaps-internal (k/kemkeys-ek kp) m)))))
+         (seed-cts (lambda ((c str)) (equal (k/mlkem1024-decaps-seed seed c) (k/mlkem1024-decaps dk c))) ct))))
+
+;; same holds for ct, for ct with one bit flipped and for random bytes of the same length.
+(def- seed-cts ((same (fn (str) bool)) (ct str)) -> bool
+  (and (funcall same ct) (funcall same (flip ct 700 5)) (funcall same (s3/shake256 ct (len ct)))))
+
+;; seed-agrees for the seeds i..n-1.
+(def- seeds-agree ((i i64) (n i64)) -> bool
+  (or (fx= i n) (and (seed-agrees (s3/shake256 (pat 40 i) 64) (s3/shake256 (pat 41 i) 32)) (seeds-agree (fx+ i 1) n))))
+
+;; Key bytes with a wrong H(ek), in the hash or in the key it covers, are refused for all three sizes.
+(def- wrong-hash-refused () -> bool
+  (let ((d5 (k/kemkeys-dk (keys-or-die (k/mlkem512-keygen-seed (pat 64 9))))) (d7 (k/kemkeys-dk (keys-or-die (k/mlkem768-keygen-seed (pat 64 9)))))
+        (d10 (k/kemkeys-dk (keys-or-die (k/mlkem1024-keygen-seed (pat 64 9))))))
+    (and (not (is-err (k/mlkem512-decaps d5 (pat 768 1)))) (not (is-err (k/mlkem768-decaps d7 (pat 1088 1))))
+         (not (is-err (k/mlkem1024-decaps d10 (pat 1568 1))))
+         (is-err (k/mlkem512-decaps (flip d5 1568 0) (pat 768 1))) (is-err (k/mlkem512-decaps (flip d5 1599 7) (pat 768 1)))
+         (is-err (k/mlkem768-decaps (flip d7 2336 0) (pat 1088 1))) (is-err (k/mlkem768-decaps (flip d7 2335 0) (pat 1088 1)))
+         (is-err (k/mlkem1024-decaps (flip d10 3135 7) (pat 1568 1))) (is-err (k/mlkem1024-decaps (flip d10 1536 0) (pat 1568 1)))
+         (dkey-err (k/mlkem1024-expand-dk (flip d10 3104 0))))))
+
+;; Decapsulation from the seed, and the checks that stay on key bytes.
+(def- t-seed ((tl Tally)) -> Tally
+  (->> tl
+    (ckb "decaps-seed agrees with decaps of the key bytes" (seeds-agree 0 12))
+    (ckb "key bytes with a wrong H(ek) are refused" (wrong-hash-refused))))
+
 ;; Pure suite entry returning ALL_TESTS_PASSED with the check count, or the failure summary.
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
@@ -844,6 +882,7 @@
               (t-mlkem512)
               (t-mlkem768)
               (t-mlkem1024)
+              (t-seed)
               (t-hybrid))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")

@@ -155,22 +155,6 @@
             (as (if transposed (fx* k 256) 256)))
         (matvec (ntt/basemul-acc-at dst (fx* i 256) a ao as b 0 k) a b k (fx+ i 1) transposed))))
 
-  ;; K-PKE.KeyGen(d): ek = ByteEncode_12(t-hat) || rho and dk_pke = ByteEncode_12(s-hat).
-  ;; Batches all 2k CBD_eta1 streams into 4-way SHAKE256 (1 call for k=2, 2 for k=3,4) and one NTT call.
-  (def- pke-keygen ((d str) (p Params)) -> KemKeys
-    (let* ((k (params-k p))
-           (n (fx* k 256))
-           (eta (params-eta1 p))
-           (g (sha3/sha3-512 (cat d (bytes-byte k))))
-           (rho (sub g 0 32))
-           (sigma (sub g 32 64))
-           (a (gen-matrix rho k))
-           ((se i64-vec) (ntt-vec (cbd-vec (i64-vec-make (fx* 2 n) 0) 0 sigma 0 (fx* 2 k) eta) 0 (fx* 2 k)))
-           ((tv !i64-vec) (matvec (i64-vec-make n 0) a se k 0 nil))
-           ((tv !i64-vec) (ntt/tomont-add-freeze-at tv 0 se n n))
-           (ek (cat (ntt/byte-encode tv 0 n 12) rho)))
-      (make-kemkeys ek (ntt/byte-encode se 0 n 12))))
-
   ;; Finish one encrypted polynomial vector: inverse NTT, then fused add + freeze + Compress_d with the noise
   ;; polynomials at noise[no..).
   (def- finish-vec ((v !i64-vec) (count i64) (noise i64-vec) (no i64) (d i64)) -> !i64-vec
@@ -230,18 +214,13 @@
   ;; 3. ML-KEM internal algorithms (FIPS 203 Algorithms 16-18)
   ;; ---------------------------------------------------------------------------
 
-  ;; ML-KEM.KeyGen_internal(d, z): dk = dk_pke || ek || H(ek) || z.
-  (def- kem-keygen ((d str) (z str) (p Params)) -> KemKeys
-    (let* ((kp (pke-keygen d p))
-           (ek (kemkeys-ek kp)))
-      (make-kemkeys ek (cat (kemkeys-dk kp) ek (sha3/sha3-256 ek) z))))
-
   ;; A decoded, pre-expanded encapsulation key (mlkem512/768/1024-expand-ek): module rank k, ek, t-hat,
   ;; the NTT-domain matrix A-hat and H(ek), so encapsulation skips the decode, SampleNTT and hash of every call.
   (struct EncapsKey (k i64) (ek str) (tt i64-vec) (a i64-vec) (h str))
 
   ;; A pre-expanded decapsulation key (mlkem512/768/1024-expand-dk): its encapsulation key, the decoded
-  ;; s-hat and the implicit-rejection secret z.
+  ;; s-hat and the implicit-rejection secret z. Straight from key generation, s holds e-hat behind s-hat, and its
+  ;; coefficients are in (-q, q) instead of [0, q).
   (struct DecapsKey (ekey EncapsKey) (s i64-vec) (z str))
 
   ;; FIPS 203 parameters of module rank k (2 = ML-KEM-512, 3 = ML-KEM-768, else ML-KEM-1024).
@@ -252,6 +231,31 @@
   (def- encaps-key ((ek str) (tt i64-vec) (p Params)) -> EncapsKey
     (let ((k (params-k p)))
       (make-encapskey k ek tt (gen-matrix (sub ek (fx* 384 k) (fx+ (fx* 384 k) 32)) k) (sha3/sha3-256 ek))))
+
+  ;; ML-KEM.KeyGen_internal(d, z) with K-PKE.KeyGen(d) in expanded form: t-hat = A-hat o s-hat + e-hat, ek =
+  ;; ByteEncode_12(t-hat) || rho. Batches all 2k CBD_eta1 streams into 4-way SHAKE256 (1 call for k=2, 2 for k=3,4) and
+  ;; one NTT call. The key is consistent by construction, so it skips the checks of FIPS 203 Section 7.3 (H(ek) and the
+  ;; ranges of its coefficients) that expand-dk-checked makes on key bytes. Keep it private: only a key derived from d and z
+  ;; in the same call may go without them.
+  (def- keygen-expanded ((d str) (z str) (p Params)) -> DecapsKey
+    (let* ((k (params-k p))
+           (n (fx* k 256))
+           (g (sha3/sha3-512 (cat d (bytes-byte k))))
+           (rho (sub g 0 32))
+           (sigma (sub g 32 64))
+           (a (gen-matrix rho k))
+           ((se i64-vec) (ntt-vec (cbd-vec (i64-vec-make (fx* 2 n) 0) 0 sigma 0 (fx* 2 k) (params-eta1 p)) 0 (fx* 2 k)))
+           ((tv !i64-vec) (matvec (i64-vec-make n 0) a se k 0 nil))
+           ((tv i64-vec) (ntt/tomont-add-freeze-at tv 0 se n n))
+           (ek (cat (ntt/byte-encode tv 0 n 12) rho)))
+      (make-decapskey (make-encapskey k ek tv a (sha3/sha3-256 ek)) se z)))
+
+  ;; ML-KEM.KeyGen_internal(d, z) as bytes: dk = ByteEncode_12(s-hat) || ek || H(ek) || z.
+  (def- kem-keygen ((d str) (z str) (p Params)) -> KemKeys
+    (let* ((dkey (keygen-expanded d z p))
+           (ekey (decapskey-ekey dkey))
+           (ek (encapskey-ek ekey)))
+      (make-kemkeys ek (cat (ntt/byte-encode (decapskey-s dkey) 0 (fx* (params-k p) 256) 12) ek (encapskey-h ekey) z))))
 
   ;; Encaps_internal with an EncapsKey and a 32-byte m: (K, r) = G(m || H(ek)), c = K-PKE.Encrypt(ek, m, r).
   (def- encaps-with ((ekey EncapsKey) (m str)) -> KemEnc
@@ -286,7 +290,11 @@
   (def- keygen-seed ((seed str) (p Params)) -> (res/Result KemKeys str)
     (if (fx= (len seed) 64)
       (res/Ok (kem-keygen (sub seed 0 32) (sub seed 32 64) p))
-      (res/Err "mlkem: seed must be 64 bytes (d || z)")))
+      (res/Err (seed-error))))
+
+  ;; Error for a seed-only private key of the wrong length.
+  (def- seed-error () -> str
+    "mlkem: seed must be 64 bytes (d || z)")
 
   ;; Validated encapsulation key expansion: exact length and the Section 7.2 modulus check on the decoded t-hat (fail
   ;; closed otherwise).
@@ -361,13 +369,15 @@
            (fx= (i64-vec-len (decapskey-s dkey)) (fx* (encapskey-k ekey) 256))
            (fx= (len (decapskey-z dkey)) 32))))
 
-  ;; Decapsulate with a seed-only private key by checking ciphertext length before expanding the seed.
+  ;; Decapsulate with a seed-only private key by checking ciphertext length before expanding the seed. The key comes from
+  ;; the seed in this call, so the checks of FIPS 203 Section 7.3 on key bytes do not apply (see keygen-expanded).
   (def- decaps-seed ((seed str) (ct str) (p Params)) -> (res/Result str str)
-    (if (not (fx= (len ct) (ct-len p)))
-      (res/Err "mlkem: ciphertext has the wrong length")
-      (match (keygen-seed seed p)
-        ((res/Ok kp) (decaps-checked (kemkeys-dk kp) ct p))
-        ((res/Err e) (res/Err e)))))
+    (cond
+      ((not (fx= (len ct) (ct-len p)))
+       (res/Err "mlkem: ciphertext has the wrong length"))
+      ((fx= (len seed) 64)
+       (res/Ok (decaps-with (keygen-expanded (sub seed 0 32) (sub seed 32 64) p) ct)))
+      (t (res/Err (seed-error)))))
 
   ;; Expand a seed-only private key to the FIPS 203 expanded decapsulation key.
   (def- expand-seed ((seed str) (p Params)) -> (res/Result str str)
