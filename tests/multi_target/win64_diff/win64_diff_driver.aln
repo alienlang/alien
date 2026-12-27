@@ -1,0 +1,793 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; tests/multi_target/win64_diff/win64_diff_driver.aln -- Build generated programs for Linux and for
+;;; Windows, run both, and report every difference in output or exit status.
+;;; Usage, from the checkout root:
+;;;   build/alien-run --lib-dir lib tests/multi_target/win64_diff/win64_diff_driver.aln \
+;;;     [--stock SPEC] [--actor SPEC] [options]
+;;; A SPEC lists seeds as numbers and ranges, for example 1-3000 or 3,17,40-60. Naming a seed or a tier twice is
+;;; an error, because both runs would share their files and results. Options:
+;;;   --jobs N           parallel builds and runs, 1 to 16 (default 8)
+;;;   --batch N          programs whose files exist at once (default 48)
+;;;   --stock-opts LIST  tiers for stock programs (default -O0,-O1,-O2,-Os)
+;;;   --actor-opts LIST  tiers for actor programs (default -O1,-O2, the only two Windows actors take)
+;;;   --drop LIST        blocks to leave out, for example par. A mode prefix as in stock:threads limits an entry
+;;;                      to that mode. The name uncaught forbids the uncaught ending some programs get.
+;;;   --out DIR          where the failure table and bundles go (default a new directory, made only on failure)
+;;;   --scratch DIR      where to build. Only a private child of DIR is created and removed (default $TMPDIR or /tmp)
+;;;   --timeout N        seconds one program may run (default 30)
+;;;   --budget N         seconds after which no batch or shrink step starts and the run fails (default no limit)
+;;;   --no-shrink        skip shrinking the first case of each failure signature
+;;;   --no-skip          fail instead of skipping when Wine, its wineserver or the linker is missing
+;;;   --print            print the program for the two arguments MODE SEED and stop
+;;;   --stop-wine DIR    stop the Wine servers that interrupted or failed runs with --scratch DIR left and stop. It
+;;;                      needs no Wine when WINESERVER is set, and it follows no symbolic links below DIR
+;;; Environment: ALIEN, ALIEN_WINE (or WINE), WINESERVER, WIN64_LD and WIN64_GCC name tools. A name that is set
+;;; but does not work is an error, never a reason to look elsewhere. Any of them but ALIEN set to the empty string
+;;; means that the tool is not installed, wherever it may be.
+;;; Without Wine, its wineserver or a mingw linker the driver prints a skip and exits 0. ALIEN_NO_SKIP=1 does not
+;;; change that, because multi-target CI sets it on Linux hosts that install none of them, as for the other Windows
+;;; suites; use --no-skip. With the tools present nothing is skipped: a compiler, linker or Wine that does not work fails.
+;;; When Wine does not stop, the private child of the scratch directory stays, and the driver says where it is.
+;;; Exit status: 0 when every case ran and agreed, 1 for a difference, a broken tool or a Wine server that does not
+;;; stop, 2 for wrong usage.
+;;; Wine occasionally crashes while a program starts. A Windows run that fails without printing anything is
+;;; therefore repeated up to three times, and each repeat is reported. Generated programs print a line first, so
+;;; a run that printed anything, that exited 0 or that a signal ended is final.
+
+(import cli :as cli)
+(import gen_win64_programs :as gen)
+(import sh :as sh)
+(import str :as s)
+
+;; ---- Arguments ----
+
+;; The command line options.
+(def- cli-specs () -> (list any)
+  (list
+    (list "stock" 'str nil "" "Stock seeds, for example 1-300 or 3,17")
+    (list "actor" 'str nil "" "Actor seeds")
+    (list "jobs" 'pos-int nil 8 "Parallel builds and runs, 1 to 16")
+    (list "batch" 'pos-int nil 48 "Programs whose files exist at once")
+    (list "stock-opts" 'str nil "-O0,-O1,-O2,-Os" "Tiers for stock programs")
+    (list "actor-opts" 'str nil "-O1,-O2" "Tiers for actor programs")
+    (list "drop" 'str nil "" "Blocks to leave out, optionally as stock:NAME or actor:NAME")
+    (list "out" 'str nil "" "Directory for the failure table and bundles")
+    (list "scratch" 'str nil "" "Directory to build below")
+    (list "timeout" 'pos-int nil 30 "Seconds one program may run")
+    (list "budget" 'pos-int nil nil "Seconds after which nothing new starts")
+    (list "no-shrink" 'flag nil nil "Skip shrinking")
+    (list "no-skip" 'flag nil nil "Fail when Wine, its wineserver or the linker is missing")
+    (list "print" 'flag nil nil "Print the program for MODE SEED")
+    (list "stop-wine" 'str nil "" "Stop the Wine servers of interrupted runs below a directory")
+    (list "help" 'flag "-h" nil "Show usage")))
+
+;; A seed written in decimal, or an error.
+(def- seed-num ((text str)) -> i64
+  (if (and (s/digits-p text) (fx<= (len text) 9)) (string-to-number text) (error (cat "bad seed: '" text "'"))))
+
+;; The integers from hi down to lo in front of acc, so that a reversed result ascends.
+(def- range-onto ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx> lo hi) acc (range-onto (fx+ lo 1) hi (cons lo acc))))
+
+;; The first value a list holds twice, or nil.
+(def- (repeat-of a) ((xs (list a)) (seen (map a bool))) -> (? a)
+  (cond ((null xs) nil) ((has seen (car xs)) (car xs)) (t (repeat-of (cdr xs) (put seen (car xs) t)))))
+
+;; The seeds one piece of a specification names, as (first . last). A piece is a number or an ascending range.
+(def- seed-range ((piece str)) -> (pair i64 i64)
+  (let ((dash (string-find piece "-" 0)))
+    (if (fx< dash 0)
+      (let ((seed (seed-num piece))) (cons seed seed))
+      (let ((lo (seed-num (sub piece 0 dash))) (hi (seed-num (sub piece (fx+ dash 1) (len piece)))))
+        (if (fx> lo hi) (error (cat "empty seed range: " piece)) (cons lo hi))))))
+
+;; Ranges as single numbers that sort by first seed, which works because a seed has at most 9 digits.
+(def- range-keys ((ranges (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+  (if (pairp ranges)
+    (range-keys (cdr ranges) (cons (fx+ (fx* (car (car ranges)) 1000000000) (cdr (car ranges))) acc))
+    acc))
+
+;; The smallest seed that two ranges share, or nil. Keys come sorted, and last is where the range before them ends.
+(def- shared-seed ((keys (list i64)) (last i64)) -> (? i64)
+  (cond
+    ((null keys) nil)
+    ((fx<= (fx/ (car keys) 1000000000) last) (fx/ (car keys) 1000000000))
+    (t (shared-seed (cdr keys) (fxmod (car keys) 1000000000)))))
+
+;; The ranges of a seed specification, or an error for a seed named twice. Only the ends of the ranges are looked at,
+;; so a wrong specification costs no memory however many seeds it names.
+(def- ranges-of ((spec str)) -> (list (pair i64 i64))
+  (let* ((ranges (map-ranges (parse-list spec) nil)) (twice (shared-seed (s/sort-i64s (range-keys ranges nil)) -1)))
+    (if (null twice) ranges (error (cat "repeated seed: " (str twice))))))
+
+;; The range of every piece, in order.
+(def- map-ranges ((pieces (list str)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null pieces) (reverse acc) (map-ranges (cdr pieces) (cons (seed-range (car pieces)) acc))))
+
+;; Every seed of a list of ranges, in order.
+(def- seeds-of ((ranges (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+  (if (null ranges)
+    (reverse acc)
+    (seeds-of (cdr ranges) (range-onto (car (car ranges)) (cdr (car ranges)) acc))))
+
+;; A comma separated list. The empty string is the empty list.
+(def- parse-list ((spec str)) -> (list str)
+  (if (equal spec "") nil (s/split-char spec ",")))
+
+;; Whether a string is in a list of strings.
+(def- member-s ((x str) (xs (list str))) -> bool
+  (and (pairp xs) (or (equal x (car xs)) (member-s x (cdr xs)))))
+
+;; The names --drop leaves out in one mode, or an error for a name no block has.
+(def- drops-of ((mode str) (entries (list str)) (acc (list str))) -> (list str)
+  (if (null entries)
+    acc
+    (let* ((entry (car entries)) (colon (string-find entry ":" 0))
+           (only (if (fx< colon 0) "" (sub entry 0 colon)))
+           (name (sub entry (fx+ colon 1) (len entry)))
+           (known (or (equal name "uncaught")
+                      (and (not (equal only "actor")) (member-s name (gen/gen-all-blocks "stock")))
+                      (and (not (equal only "stock")) (member-s name (gen/gen-all-blocks "actor"))))))
+      (cond
+        ((not (member-s only (list "" "stock" "actor"))) (error (cat "bad mode in --drop: " entry)))
+        ((not known) (error (cat "unknown block in --drop: " entry)))
+        (t (drops-of mode (cdr entries) (if (or (equal only "") (equal only mode)) (cons name acc) acc)))))))
+
+;; Tiers to run, or an error for a tier that is not one of the mode's or that is named twice.
+(def- tiers-of ((mode str) (spec str) (known (list str))) -> (list str)
+  (let* ((opts (parse-list spec)) (twice (repeat-of opts (make-map))))
+    (cond
+      ((or (null opts) (pairp (without-s opts known nil)))
+       (error (cat "bad " mode " tier list: '" spec "', use " (string-join known ","))))
+      ((not (null twice)) (error (cat "repeated " mode " tier: " twice)))
+      (t opts))))
+
+;; The strings of xs that are not in known.
+(def- without-s ((xs (list str)) (known (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (without-s (cdr xs) known (if (member-s (car xs) known) acc (cons (car xs) acc)))))
+
+;; ---- Tools ----
+
+;; A tool an environment variable names, or an error when it does not work.
+(def- explicit-tool ((env str) (value str)) -> str (!fs-ro !exec)
+  (let ((p (if (s/contains value "/") (if (sh/exec-p value) (sh/abs-path value) nil) (sh/which value))))
+    (if (stringp p) p (error (cat env "=" value " is not an executable")))))
+
+;; The tool named by the first set variable of envs, else name on PATH, else "". An empty variable means "".
+(def- find-tool ((envs (list str)) (name str)) -> str (!fs-ro !exec)
+  (if (null envs)
+    (let ((hit (sh/which name))) (if (stringp hit) hit ""))
+    (let ((v (sh/getenv (car envs))))
+      (cond ((null v) (find-tool (cdr envs) name)) ((equal v "") "") (t (explicit-tool (car envs) v))))))
+
+;; The first executable path of a list, or "".
+(def- first-exec ((paths (list str))) -> str !fs-ro
+  (cond ((null paths) "") ((sh/exec-p (car paths)) (car paths)) (t (first-exec (cdr paths)))))
+
+;; The wineserver that belongs to a wine executable, or "" when there is none. Nothing else stops Wine reliably:
+;; wineboot -k ends the server but leaves service processes behind that keep the output pipes open.
+(def- find-wineserver ((wine str)) -> str (!fs-ro !exec)
+  (let ((named (find-tool (list "WINESERVER") "wineserver")) (real (sh/realpath wine))
+        (own (cat (sh/dirname wine) "/wineserver")) (explicit (sh/getenv "WINESERVER")))
+    (if (stringp explicit)
+      named
+      (let ((near (first-exec (list own (cat (sh/dirname (if (stringp real) real wine)) "/wineserver")))))
+        (if (equal near "") named near)))))
+
+;; What a tool that failed said, for an error message.
+(def- exit-text (r) -> str
+  (cat "exited " (str (at r 0)) ": " (s/trunc (s/trim (cat (at r 1) (at r 2))) 300 "...")))
+
+;; One mingw import library, or "" when the compiler does not know it. A compiler that does not know a library
+;; still exits 0, so any other status is a broken compiler, and what it printed cannot be trusted.
+(def- import-lib ((gcc str) (name str)) -> str (!fs-ro !exec)
+  (let* ((flag (cat "-print-file-name=lib" name ".a")) (r (sh/exec-timeout 60 nil (list gcc flag) ""))
+         (p (s/trim (at r 1))))
+    (cond
+      ((not (fx= (at r 0) 0)) (error (cat gcc " " flag " " (exit-text r))))
+      ((s/contains p "/") p)
+      (t ""))))
+
+;; The Windows import libraries a program links against. Synchronization is optional in older toolchains and
+;; required by actors in newer ones; without any other one the linker is broken, which is an error.
+(def- import-libs ((gcc str)) -> (list str) (!fs-ro !exec)
+  (let* ((kernel (import-lib gcc "kernel32")) (winsock (import-lib gcc "ws2_32"))
+         (bcrypt (import-lib gcc "bcrypt")) (sync (import-lib gcc "synchronization")))
+    (if (or (equal kernel "") (equal winsock "") (equal bcrypt ""))
+      (error (cat gcc " does not know the kernel32, ws2_32 and bcrypt import libraries"))
+      (append (list kernel winsock bcrypt) (if (equal sync "") nil (list sync))))))
+
+;; Add the tools to a configuration. The key gap says which one is missing, or is "".
+(def- with-tools (cfg (repo str)) (!fs-ro !exec)
+  (let* ((own (sh/getenv "ALIEN")) (alien (if (and (stringp own) (fx> (len own) 0)) own (cat repo "/build/alien")))
+         (wine (find-tool (list "ALIEN_WINE" "WINE") "wine")) (server (if (equal wine "") "" (find-wineserver wine)))
+         (ld (find-tool (list "WIN64_LD") "x86_64-w64-mingw32-ld"))
+         (gcc (find-tool (list "WIN64_GCC") "x86_64-w64-mingw32-gcc"))
+         (gap (cond ((equal wine "") "wine") ((equal server "") "wineserver") ((equal ld "") "x86_64-w64-mingw32-ld")
+                    ((equal gcc "") "x86_64-w64-mingw32-gcc") (t "")))
+         (m0 (put (put (put (put (put cfg "repo" repo) "alien" alien) "wine" wine) "ld" ld) "gap" gap)))
+    (cond
+      ((not (sh/exec-p alien)) (error (cat alien " is not an executable")))
+      ((equal gap "") (put (put m0 "libs" (import-libs gcc)) "wineserver" server))
+      (t m0))))
+
+;; ---- Cases ----
+;; A case is (mode seed slots names). Slots are what remains after --drop, so a shrunk case is the
+;; same shape with fewer of them.
+
+;; Slot numbers whose block name is not dropped.
+(def- kept-slots ((names (list str)) (drop (list str)) (i i64) (acc (list i64))) -> (list i64)
+  (if (null names)
+    (reverse acc)
+    (kept-slots (cdr names) drop (fx+ i 1) (if (member-s (car names) drop) acc (cons i acc)))))
+
+;; Cases for a list of seeds, without the seeds whose every block is dropped.
+(def- make-cases ((mode str) (seeds (list i64)) (drop (list str)) (acc (list any))) -> (list any)
+  (if (null seeds)
+    (reverse acc)
+    (let* ((names (gen/gen-block-names (car seeds) mode)) (slots (kept-slots names drop 0 nil)))
+      (make-cases mode (cdr seeds) drop (if (null slots) acc (cons (list mode (car seeds) slots names) acc))))))
+
+;; The cases of one mode, or an error when seeds were given and nothing is left to run.
+(def- mode-cases ((mode str) (ranges (list (pair i64 i64))) (drop (list str))) -> (list any)
+  (let ((cases (make-cases mode (seeds-of ranges nil) drop nil)))
+    (if (and (null cases) (pairp ranges)) (error (cat "--drop leaves no " mode " program to run")) cases)))
+
+;; The file stem of a case inside a batch directory.
+(def- stem (c) -> str (cat (nth 0 c) (str (nth 1 c))))
+
+;; The program of a case. It ends with an uncaught error only where --drop allows one.
+(def- program-of (cfg c) -> str
+  (gen/gen-program-ending (nth 1 c) (nth 0 c) (nth 2 c)
+                          (not (member-s "uncaught" (get cfg (cat (nth 0 c) "-drop"))))))
+
+;; Whether any kept slot is the garbage collection block, which earns a program a 64 KiB nursery.
+(def- small-heap-p ((slots (list i64)) (names (list str))) -> bool
+  (and (pairp slots) (or (equal (nth (car slots) names) "gc") (small-heap-p (cdr slots) names))))
+
+;; The optimization tiers a case runs at.
+(def- opts-of (cfg c) -> (list str)
+  (get cfg (cat (nth 0 c) "-opts")))
+
+;; The path of a case's files at one tier, without an extension.
+(def- base-of ((dir str) c (opt str)) -> str
+  (cat dir "/" (stem c) "-" (sub opt 1 (len opt))))
+
+;; The key of one job result.
+(def- job-key (c (opt str) (what str)) -> str
+  (cat (stem c) "|" opt "|" what))
+
+;; ---- Commands ----
+
+;; Flags both compilers share for a case: actors need the library, and the garbage collection block
+;; needs a small nursery or it would barely collect at all.
+(def- compile-flags (cfg c) -> (list str)
+  (append (if (equal (nth 0 c) "actor") (list "--acr" "--lib-dir" (cat (get cfg "repo") "/lib")) nil)
+          (if (small-heap-p (nth 2 c) (nth 3 c)) (list "--gc-size" "65536") nil)))
+
+;; The command that builds a case for Linux.
+(def- linux-argv (cfg c (opt str) (src str) (out str)) -> (list str)
+  (append (list (get cfg "alien") opt) (append (compile-flags cfg c) (list "--file" src "--bin" out))))
+
+;; The command that builds a case as a Windows object.
+(def- windows-argv (cfg c (opt str) (src str) (out str)) -> (list str)
+  (append (list (get cfg "alien") opt)
+          (append (compile-flags cfg c) (list "--target" "win64" "--file" src "--out-obj" out))))
+
+;; The command that links a Windows object. The stack matches the one Linux gives a program, so deep
+;; recursion is comparing the runtimes rather than the linker defaults.
+(def- link-argv (cfg (obj str) (exe str)) -> (list str)
+  (append (list (get cfg "ld") "-e" "main" "--subsystem" "console" "--stack" "8388608" "-o" exe obj)
+          (get cfg "libs")))
+
+;; The environment a Wine run gets: one warmed prefix for the whole sweep, and no debug output.
+(def- wine-env ((prefix str)) -> (list (pair str str))
+  (list (cons "WINEPREFIX" prefix) (cons "WINEDEBUG" "-all")))
+
+;; "" for a command that exited 0, else what it was and how it failed.
+(def- stop-problem ((argv (list str)) r) -> str
+  (if (fx= (at r 0) 0) "" (cat (string-join argv " ") " " (exit-text r))))
+
+;; Stop every Windows process of a prefix and wait until its server is gone, so the prefix can be removed. The
+;; result is "" or what went wrong. A prefix that is a symbolic link is refused before wineserver runs, because no
+;; run makes one and it may lead to a prefix that belongs to somebody else. wineserver -k exits 1 without a word when
+;; no server is left to stop, so that one status counts as a failure only when wineserver -w does not confirm it.
+(def- stop-wine ((server str) (prefix str)) -> str (!fs-ro !exec)
+  (cond
+    ((sh/symlink-p prefix) (cat prefix " is a symbolic link"))
+    ((sh/dir-p prefix)
+     (let* ((stop (list server "-k")) (wait (list server "-w")) (k (sh/exec-timeout 20 (wine-env prefix) stop ""))
+            (w (sh/exec-timeout 20 (wine-env prefix) wait ""))
+            (none-left (and (fx= (at k 0) 1) (equal (cat (at k 1) (at k 2)) "")))
+            (stopped (if none-left "" (stop-problem stop k))))
+       (if (equal stopped "") (stop-problem wait w) stopped)))
+    (t "")))
+
+;; One parallel job specification.
+(def- job ((key str) (argv (list str)) env (secs i64))
+  (vec key argv env nil secs))
+
+;; The Wine run of a case at one tier.
+(def- wine-job (cfg c (opt str) (dir str))
+  (job (job-key c opt "wrun") (list (get cfg "wine") (cat (base-of dir c opt) ".exe"))
+       (wine-env (get cfg "prefix")) (get cfg "timeout")))
+
+;; Run jobs in parallel and add their results to m by key.
+(def- run-jobs (cfg jobs m) (!io !fs-ro !exec !actors !try)
+  (index-results (if (null jobs) nil (sh/run-parallel (get cfg "jobs") jobs)) m))
+
+;; Put parallel results into a map from key to result.
+(def- index-results (results m)
+  (if (null results) m (index-results (cdr results) (put m (at (car results) 0) (car results)))))
+
+;; A result by key, with a synthetic failure when the job never ran.
+(def- result-of (m (key str))
+  (let ((r (get m key)))
+    (if (null r) (vec key 127 "" "job did not run" 0) r)))
+
+;; ---- Comparing ----
+
+;; Output with Windows line endings turned into Linux ones. A lone carriage return is content and stays.
+(def- normalized ((text str)) -> str (s/replace-all text "\r\n" "\n"))
+
+;; Whether two runs agree on exit status, on standard output and on standard error.
+(def- agree-p (a c) -> bool
+  (and (fx= (at a 1) (at c 1)) (equal (normalized (at a 2)) (normalized (at c 2)))
+       (equal (normalized (at a 3)) (normalized (at c 3)))))
+
+;; Whether a Windows run failed before the program printed anything, which is how Wine crashes at startup. Statuses
+;; of 124 and above do not count: a timeout, a command that could not run and death by a signal are final.
+(def- startup-crash-p (w) -> bool
+  (let ((rc (at w 1))) (and (fx> rc 0) (fx< rc 124) (equal (at w 2) "") (equal (at w 3) ""))))
+
+;; What a Linux run and a Windows run came to. Statuses of 124 and above mean a timeout, a signal or a command
+;; that never ran, so they fail before anything is compared, even when both sides have them. Every program
+;; prints, so a Linux run without output is no reference either.
+(def- run-kind (l w) -> str
+  (let ((rc (at w 1)))
+    (cond
+      ((or (fx>= (at l 1) 124) (equal (at l 2) "")) "linux-run")
+      ((or (fx= rc 124) (fx= rc 137)) "timeout")
+      ((and (fx> rc 124) (fx< rc 128)) "harness")
+      ((startup-crash-p w) "startup")
+      ((fx>= rc 124) "crash")
+      ((agree-p l w) "pass")
+      (t "output"))))
+
+;; Tags without repeats, in order of appearance. A missing backtrace differs on twenty lines and is still one
+;; thing. The map keeps this linear when every line of a long output differs.
+(def- uniq-tags ((tags (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((null tags) (reverse acc))
+    ((has seen (car tags)) (uniq-tags (cdr tags) seen acc))
+    (t (uniq-tags (cdr tags) (put seen (car tags) t) (cons (car tags) acc)))))
+
+;; The tags of the lines two outputs disagree on. Where one output ends early only the next line counts, since
+;; the rest is missing for the same reason.
+(def- diff-tags ((pfx str) (a (list str)) (c (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((and (null a) (null c)) (reverse acc))
+    ((null a) (reverse (cons (cat pfx (line-tag (car c))) acc)))
+    ((null c) (reverse (cons (cat pfx (line-tag (car a))) acc)))
+    ((equal (car a) (car c)) (diff-tags pfx (cdr a) (cdr c) acc))
+    (t (diff-tags pfx (cdr a) (cdr c) (cons (cat pfx (line-tag (car a))) acc)))))
+
+;; The block name a line carries, without its slot number, so one bug in different slots groups as
+;; one signature. Lines the generator did not tag keep their first word.
+(def- line-tag ((raw str)) -> str
+  (let* ((line (s/trim raw)) (space (string-find line " " 0))
+         (word (cond ((equal line "") "(blank)") ((fx< space 0) line) (t (sub line 0 space))))
+         (dash (string-find word "-" 0)))
+    (if (and (fx> dash 0) (fx= (byte word 0) 98) (fx<= (byte word 1) 57) (fx>= (byte word 1) 48))
+      (sub word (fx+ dash 1) (len word))
+      word)))
+
+;; The tags of every line two results disagree on, those of standard error marked as such.
+(def- result-tags (l w) -> str
+  (string-join
+    (uniq-tags
+      (append (diff-tags "" (s/split-lines (normalized (at l 2))) (s/split-lines (normalized (at w 2))) nil)
+              (diff-tags "stderr:" (s/split-lines (normalized (at l 3))) (s/split-lines (normalized (at w 3))) nil))
+      (make-map) nil)
+    ","))
+
+;; One failure record, (case tier kind signature linux-result windows-result). The signature groups failures that
+;; look like one bug: mode, kind and the blocks that differed. A differing Windows exit status joins in, because
+;; a crash and a wrong answer in one block are rarely one cause. The Linux status does not, since the seed
+;; chooses it. The program is not in the record, because the seed and slots rebuild it exactly.
+(def- failure (c (opt str) (kind str) l w)
+  (list c opt kind
+        (cat (nth 0 c) " " kind " " (result-tags l w)
+             (if (fx= (at l 1) (at w 1)) " rc=same" (cat " rc=windows-" (str (at w 1)))))
+        l w))
+
+;; ---- One batch ----
+
+;; Write the programs of a batch.
+(def- write-cases (cfg (cases (list any)) (dir str)) -> i64 !fs
+  (if (null cases)
+    0
+    (progn
+      (write-file (cat dir "/" (stem (car cases)) ".aln") (program-of cfg (car cases)))
+      (write-cases cfg (cdr cases) dir))))
+
+;; The jobs that make returns for every case and tier of a batch.
+(def- jobs-for (cfg (cases (list any)) make (acc (list any))) -> (list any)
+  (if (null cases)
+    acc
+    (jobs-for cfg (cdr cases) make (jobs-for-case (car cases) (opts-of cfg (car cases)) make acc))))
+
+;; The jobs that make returns for every tier of one case.
+(def- jobs-for-case (c (opts (list str)) make (acc (list any))) -> (list any)
+  (if (null opts) acc (jobs-for-case c (cdr opts) make (append (make c (car opts)) acc))))
+
+;; Both builds of a case at one tier.
+(def- build-jobs (cfg (dir str) c (opt str)) -> (list any)
+  (let ((src (cat dir "/" (stem c) ".aln")) (base (base-of dir c opt)))
+    (list (job (job-key c opt "lin") (linux-argv cfg c opt src (cat base ".lin")) nil 180)
+          (job (job-key c opt "winc") (windows-argv cfg c opt src (cat base ".obj")) nil 180))))
+
+;; The link of a Windows object that built.
+(def- link-jobs (cfg (dir str) done c (opt str)) -> (list any)
+  (let ((base (base-of dir c opt)))
+    (if (fx= (at (result-of done (job-key c opt "winc")) 1) 0)
+      (list (job (job-key c opt "link") (link-argv cfg (cat base ".obj") (cat base ".exe")) nil 60))
+      nil)))
+
+;; Both runs of a case at one tier, when both programs exist.
+(def- run-pair (cfg (dir str) done c (opt str)) -> (list any)
+  (if (and (fx= (at (result-of done (job-key c opt "lin")) 1) 0) (fx= (at (result-of done (job-key c opt "link")) 1) 0))
+    (list (job (job-key c opt "lrun") (list (cat (base-of dir c opt) ".lin")) nil (get cfg "timeout"))
+          (wine-job cfg c opt dir))
+    nil))
+
+;; What one case and tier came to, as (kind linux-result windows-result). A build that both compilers refuse is
+;; the generator's fault, and one that a timeout or a missing tool ended says nothing about the program.
+(def- judge (c (opt str) done)
+  (let* ((lc (result-of done (job-key c opt "lin"))) (wc (result-of done (job-key c opt "winc")))
+         (k (result-of done (job-key c opt "link"))))
+    (cond
+      ((or (fx>= (at lc 1) 124) (fx>= (at wc 1) 124)) (list "harness" lc wc))
+      ((and (fx> (at lc 1) 0) (fx> (at wc 1) 0)) (list "generator" lc wc))
+      ((or (fx> (at lc 1) 0) (fx> (at wc 1) 0)) (list "compile" lc wc))
+      ((fx> (at k 1) 0) (list (if (fx>= (at k 1) 124) "harness" "link") lc k))
+      (t
+       (let ((l (result-of done (job-key c opt "lrun"))) (w (result-of done (job-key c opt "wrun"))))
+         (list (run-kind l w) l w))))))
+
+;; The repeat of a Windows run that crashed at startup, or nothing for any other run.
+(def- repeat-job (cfg (dir str) done c (opt str)) -> (list any)
+  (if (equal (nth 0 (judge c opt done)) "startup") (list (wine-job cfg c opt dir)) nil))
+
+;; Report every repeat before it runs, so an excused crash is never silent.
+(def- say-repeats ((jobs (list any)) done (round i64)) -> i64 !io
+  (if (null jobs)
+    0
+    (let ((key (at (car jobs) 0)))
+      (print (cat "  [WINE-RETRY] " key ": exit " (str (at (result-of done key) 1)) " before any output, repeat "
+                  (str round) " of 3"))
+      (say-repeats (cdr jobs) done round))))
+
+;; Repeat Windows runs that crashed at startup, up to three times each. The last run is the one that counts. The
+;; result is (results . repeats).
+(def- settle-startup (cfg (cases (list any)) (dir str) done (round i64) (repeats i64)) (!io !fs-ro !exec !actors !try)
+  (let ((again (if (fx> round 3) nil (jobs-for cfg cases (lambda (c (opt str)) (repeat-job cfg dir done c opt)) nil))))
+    (if (null again)
+      (cons done repeats)
+      (progn
+        (say-repeats again done round)
+        (settle-startup cfg cases dir (run-jobs cfg again done) (fx+ round 1) (fx+ repeats (len again)))))))
+
+;; Counts are (cases passes differences generator-errors repeats stock-compared actor-compared).
+(def- no-counts () -> (list i64) (list 0 0 0 0 0 0 0))
+
+;; Two count lists added up.
+(def- add-counts ((a (list i64)) (c (list i64))) -> (list i64)
+  (if (null a) nil (cons (fx+ (car a) (car c)) (add-counts (cdr a) (cdr c)))))
+
+;; One when a condition holds, else zero.
+(def- one-if (ok) -> i64 (if ok 1 0))
+
+;; Counts and failures for the tiers of one case.
+(def- score-case (c (opts (list str)) done (counts (list i64)) (fails (list any)))
+  (if (null opts)
+    (list counts fails)
+    (let* ((v (judge c (car opts) done)) (kind (nth 0 v)) (pass (equal kind "pass")) (gen (equal kind "generator"))
+           (compared (or pass (equal kind "output"))) (actor (equal (nth 0 c) "actor")))
+      (score-case c (cdr opts) done
+                  (add-counts counts
+                              (list 1 (one-if pass) (one-if (not (or pass gen))) (one-if gen) 0
+                                    (one-if (and compared (not actor))) (one-if (and compared actor))))
+                  (if pass fails (cons (failure c (car opts) kind (nth 1 v) (nth 2 v)) fails))))))
+
+;; Counts and failures for a batch.
+(def- score (cfg (cases (list any)) done (counts (list i64)) (fails (list any)))
+  (if (null cases)
+    (list counts fails)
+    (let ((r (score-case (car cases) (opts-of cfg (car cases)) done counts fails)))
+      (score cfg (cdr cases) done (nth 0 r) (nth 1 r)))))
+
+;; Build, link, run and judge one batch, then remove its files. Failures keep their seeds and outputs,
+;; which is everything recovery needs, while thousands of passing binaries would only fill the disk.
+(def- run-batch (cfg (cases (list any)) (counts (list i64)) (fails (list any)))
+  (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (cat (get cfg "work") "/batch"))
+         (_m (sh/mkdir-p dir))
+         (_w (write-cases cfg cases dir))
+         (built (run-jobs cfg (jobs-for cfg cases (lambda (c (opt str)) (build-jobs cfg dir c opt)) nil) (make-map)))
+         (linked (run-jobs cfg (jobs-for cfg cases (lambda (c (opt str)) (link-jobs cfg dir built c opt)) nil) built))
+         (ran (run-jobs cfg (jobs-for cfg cases (lambda (c (opt str)) (run-pair cfg dir linked c opt)) nil) linked))
+         (settled (settle-startup cfg cases dir ran 1 0))
+         (result (score cfg cases (car settled) (add-counts counts (list 0 0 0 0 (cdr settled) 0 0)) fails)))
+    (sh/rm-rf dir)
+    result))
+
+;; The first n cases and the rest.
+(def- split-at ((n i64) (xs (list any)) (acc (list any)))
+  (if (or (fx<= n 0) (null xs)) (list (reverse acc) xs) (split-at (fx- n 1) (cdr xs) (cons (car xs) acc))))
+
+;; Whether the time --budget allows is used up.
+(def- spent-p (cfg) -> bool !io
+  (let ((deadline (get cfg "deadline"))) (and (not (null deadline)) (> (sys-time-ns) deadline))))
+
+;; Every batch in turn, with a progress line a person can follow. Cases a spent budget leaves out are missing
+;; from the counts, and the verdict notices that.
+(def- run-all (cfg (cases (list any)) (done i64) (counts (list i64)) (fails (list any)))
+  (!io !fs !fs-ro !exec !actors !try)
+  (if (or (null cases) (spent-p cfg))
+    (list counts (reverse fails))
+    (let* ((parts (split-at (get cfg "batch") cases nil)) (r (run-batch cfg (nth 0 parts) counts fails))
+           (c (nth 0 r)) (done1 (fx+ done (len (nth 0 parts)))))
+      (print (cat "  " (str done1) " programs, " (str (nth 0 c)) " cases, " (str (nth 2 c)) " differences, "
+                  (str (nth 3 c)) " generator errors, " (str (nth 4 c)) " Wine startup repeats"))
+      (run-all cfg (nth 1 parts) done1 c (nth 1 r)))))
+
+;; ---- Shrinking ----
+
+;; The signature a case fails with at one tier, or "" when it passes.
+(def- signature-of (cfg c (opt str)) -> str (!io !fs !fs-ro !exec !actors !try)
+  (let ((fails (nth 1 (run-batch (put cfg (cat (nth 0 c) "-opts") (list opt)) (list c) (no-counts) nil))))
+    (if (null fails) "" (nth 3 (car fails)))))
+
+;; Slots without one of them.
+(def- without ((slots (list i64)) (slot i64)) -> (list i64)
+  (cond
+    ((null slots) nil)
+    ((fx= (car slots) slot) (cdr slots))
+    (t (cons (car slots) (without (cdr slots) slot)))))
+
+;; Try removing each slot once, keeping a removal only while the case still fails with the same signature. Fewer
+;; blocks that fail in another way are another bug.
+(def- shrink-pass (cfg c (opt str) (sig str) (todo (list i64))) (!io !fs !fs-ro !exec !actors !try)
+  (if (or (null todo) (fx<= (len (nth 2 c)) 1) (spent-p cfg))
+    c
+    (let ((smaller (list (nth 0 c) (nth 1 c) (without (nth 2 c) (car todo)) (nth 3 c))))
+      (shrink-pass cfg (if (equal (signature-of cfg smaller opt) sig) smaller c) opt sig (cdr todo)))))
+
+;; Shrink until a pass removes nothing, which leaves a locally minimal set of blocks.
+(def- shrink (cfg c (opt str) (sig str)) (!io !fs !fs-ro !exec !actors !try)
+  (let ((smaller (shrink-pass cfg c opt sig (nth 2 c))))
+    (if (fx= (len (nth 2 smaller)) (len (nth 2 c))) smaller (shrink cfg smaller opt sig))))
+
+;; ---- Reporting ----
+
+;; A result as text, with each stream under its own heading.
+(def- result-text (r) -> str
+  (cat "exit " (str (at r 1)) "\n--- stdout ---\n" (at r 2) "\n--- stderr ---\n" (at r 3)))
+
+;; Append the lines of the failure table, each with everything needed to rebuild and rerun its case.
+(def- failure-lines ((fails (list any)) (sb !strbuf)) -> str
+  (if (null fails)
+    (strbuf-to-str sb)
+    (let* ((f (car fails)) (c (nth 0 f)))
+      (failure-lines
+        (cdr fails)
+        (strbuf-push-str! sb
+          (cat (nth 0 c) "\t" (str (nth 1 c)) "\t" (nth 1 f) "\t" (nth 2 f) "\t" (string-join (nth 3 c) ",") "\t"
+               (str (at (nth 4 f) 1)) "\t" (str (at (nth 5 f) 1)) "\t" (nth 3 f) "\n"))))))
+
+;; Count failures by signature in m and collect the first of each, latest first.
+(def- count-signatures ((fails (list any)) m (firsts (list any)))
+  (if (null fails)
+    (cons m firsts)
+    (let ((sig (nth 3 (car fails))))
+      (if (has m sig)
+        (count-signatures (cdr fails) (put m sig (fx+ (get m sig) 1)) firsts)
+        (count-signatures (cdr fails) (put m sig 1) (cons (car fails) firsts))))))
+
+;; Write one bundle per signature, shrinking its first case unless asked not to.
+(def- write-bundles (cfg (out str) counts (firsts (list any)) (i i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (null firsts)
+    0
+    (let* ((f (car firsts)) (c (nth 0 f)) (sig (nth 3 f)) (dir (cat out "/signature-" (str i)))
+           (small (if (get cfg "no-shrink") c (shrink cfg c (nth 1 f) sig))) (n (str (get counts sig))))
+      (sh/mkdir-p dir)
+      (write-file (cat dir "/seed.txt")
+                  (cat "mode " (nth 0 c) "\nseed " (str (nth 1 c)) "\nopt " (nth 1 f) "\nkind " (nth 2 f)
+                       "\nblocks " (string-join (nth 3 c) ",") "\ncases " n "\nsignature " sig
+                       "\nshrunk-slots " (str (nth 2 small)) "\n"))
+      (write-file (cat dir "/program.aln") (program-of cfg c))
+      (write-file (cat dir "/shrunk.aln") (program-of cfg small))
+      (write-file (cat dir "/linux.txt") (result-text (nth 4 f)))
+      (write-file (cat dir "/windows.txt") (result-text (nth 5 f)))
+      (print (cat "  " n " cases: " sig " (seed " (str (nth 1 c)) " " (nth 1 f)
+                  ", shrunk to slots " (str (nth 2 small)) ", " dir ")"))
+      (write-bundles cfg out counts (cdr firsts) (fx+ i 1)))))
+
+;; Write the failure table and bundles, and return where they are. A clean run writes only to a directory the
+;; caller named, so an old table there cannot be mistaken for this run's.
+(def- write-report (cfg (fails (list any))) -> str (!io !fs !fs-ro !exec !actors !try)
+  (let* ((named (get cfg "out"))
+         (out (cond ((not (equal named "")) (if (sh/mkdir-p named) named nil)) ((null fails) "-")
+                    (t (sh/mktemp-dir "win64-diff-out"))))
+         (groups (count-signatures fails (make-map) nil)))
+    (cond
+      ((null out) (error (cat "cannot create the output directory " named)))
+      ((equal out "-") nil)
+      (t
+       (write-file (cat out "/failures.tsv")
+                   (failure-lines fails (strbuf-push-str! (strbuf-new 4096)
+                                          "mode\tseed\topt\tkind\tblocks\tlinux-exit\twindows-exit\tsignature\n")))
+       (write-bundles cfg out (car groups) (reverse (cdr groups)) 1)))
+    out))
+
+;; ---- The sweep ----
+
+;; Build, link and run a trivial program, so later Wine runs share a prefix that already exists. The result is ""
+;; or what went wrong. Creating the prefix takes a while and may crash at startup like any other run.
+(def- warm-wine (cfg (tries i64)) -> str (!io !fs !fs-ro !exec)
+  (let* ((base (cat (get cfg "work") "/probe")) (c (list "stock" 0 nil nil))
+         (_w (write-file (cat base ".aln") "(def xa-cli-main () -> i64 !io (print 42) 0)\n"))
+         (wc (sh/exec-timeout 180 nil (windows-argv cfg c "-O1" (cat base ".aln") (cat base ".obj")) ""))
+         (k (if (fx= (at wc 0) 0) (sh/exec-timeout 60 nil (link-argv cfg (cat base ".obj") (cat base ".exe")) "") nil))
+         (r (if (and (not (null k)) (fx= (at k 0) 0))
+              (sh/exec-timeout 120 (wine-env (get cfg "prefix")) (list (get cfg "wine") (cat base ".exe")) "")
+              nil))
+         (said (lambda (x) -> str (cat "exit " (str (at x 0)) " " (s/trunc (s/trim (cat (at x 1) (at x 2))) 300 "...")))))
+    (cond
+      ((not (fx= (at wc 0) 0)) (cat "a trivial program does not compile for Windows: " (said wc)))
+      ((null r) (cat "a trivial program does not link for Windows: " (said k)))
+      ((and (fx= (at r 0) 0) (equal (normalized (at r 1)) "42\n")) "")
+      ((and (fx> tries 0) (startup-crash-p (vec "" (at r 0) (at r 1) (at r 2) 0)))
+       (print (cat "  [WINE-RETRY] warm-up: " (said r)))
+       (warm-wine cfg (fx- tries 1)))
+      (t (cat "Wine does not run a trivial program: " (said r))))))
+
+;; The number of cases a list of programs makes over their tiers.
+(def- case-count (cfg (cases (list any)) (n i64)) -> i64
+  (if (null cases) n (case-count cfg (cdr cases) (fx+ n (len (opts-of cfg (car cases)))))))
+
+;; Why a finished sweep is not a success, or "". Differences are only one reason: a mode that compared nothing
+;; and a sweep that stopped early prove nothing either.
+(def- shortfall (cfg (cases (list any)) (counts (list i64))) -> str
+  (let ((want (case-count cfg cases 0)))
+    (cond
+      ((not (fx= (nth 0 counts) want))
+       (cat "ran " (str (nth 0 counts)) " of " (str want) " cases before --budget ran out"))
+      ((and (not (equal (get cfg "stock") "")) (fx= (nth 5 counts) 0)) "no stock case ran on both platforms")
+      ((and (not (equal (get cfg "actor") "")) (fx= (nth 6 counts) 0)) "no actor case ran on both platforms")
+      ((not (fx= (nth 1 counts) want)) "Linux and Windows disagree")
+      (t ""))))
+
+;; Run every case and print the verdict.
+(def- sweep (cfg (cases (list any))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((broken (warm-wine cfg 3)))
+    (if (not (equal broken ""))
+      (progn (print (cat "[FAIL] win64-diff: " broken)) 1)
+      (let* ((_h (print (cat "=== win64-diff: " (str (len cases)) " programs, stock " (string-join (get cfg "stock-opts") ",")
+                             ", actor " (string-join (get cfg "actor-opts") ",")
+                             (if (equal (get cfg "drop") "") "" (cat ", without " (get cfg "drop"))) " ===")))
+             (r (run-all cfg cases 0 (no-counts) nil)) (c (nth 0 r)) (fails (nth 1 r))
+             (out (write-report cfg fails)) (why (shortfall cfg cases c)))
+        (print (cat "=== SUMMARY: programs=" (str (len cases)) " cases=" (str (nth 0 c)) " pass=" (str (nth 1 c))
+                    " differences=" (str (nth 2 c)) " generator=" (str (nth 3 c)) " stock-compared=" (str (nth 5 c))
+                    " actor-compared=" (str (nth 6 c)) " wine-startup-repeats=" (str (nth 4 c)) " out=" out " ==="))
+        (if (equal why "") 0 (progn (print (cat "[FAIL] win64-diff: " why)) 1))))))
+
+;; Make the private child of a scratch directory that one run builds in, or return nil. "" means $TMPDIR or /tmp.
+(def- make-work ((parent str)) -> (? str) !exec
+  (if (equal parent "")
+    (sh/mktemp-dir "win64-diff")
+    (let ((r (sh/exec-timeout 60 nil (list "mktemp" "-d" "--" (cat parent "/win64-diff.XXXXXX")) "")))
+      (if (fx= (at r 0) 0) (s/rstrip-nl (at r 1)) nil))))
+
+;; Remove the private child, and return whether it is gone.
+(def- remove-work ((work str)) -> bool (!fs-ro !exec)
+  (sh/exec-timeout 120 nil (list "rm" "-rf" "--" work) "")
+  (null (sys-lstat work)))
+
+;; Sweep inside a private child of the scratch directory. Wine is stopped before the child is removed, whatever
+;; happened, because its server would otherwise keep writing to the prefix. A Wine that does not stop is a failure
+;; even when every case agreed. The child then stays, because wineserver finds a server only through its prefix.
+(def- sweep-in-scratch (cfg (cases (list any))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((parent (get cfg "scratch")) (work (if (or (equal parent "") (sh/mkdir-p parent)) (make-work parent) nil)))
+    (if (null work)
+      (progn (print (cat "[FAIL] win64-diff: cannot create a directory in the scratch directory " parent)) 1)
+      (let* ((prefix (cat work "/wineprefix"))
+             (swept (xa-try (lambda () (sweep (put (put cfg "work" work) "prefix" prefix) cases))))
+             (stop (xa-try (lambda () (stop-wine (get cfg "wineserver") prefix)))) (stuck (str (at stop 1)))
+             (gone (and (equal stuck "") (remove-work work))))
+        (cond
+          ((not (equal stuck ""))
+           (print (cat "[FAIL] win64-diff: Wine does not stop: " stuck "\n  kept " prefix
+                       ", to try again use --stop-wine " (sh/dirname work))))
+          ((not gone) (print (cat "[FAIL] win64-diff: cannot remove " work)))
+          (t nil))
+        (cond ((not (eq (at swept 0) 'ok)) (error (at swept 1))) (gone (at swept 1)) (t 1))))))
+
+;; A caller's directory as an absolute path, because Wine refuses a relative prefix. "" stays "".
+(def- abs-dir ((path str)) -> str !fs-ro
+  (let ((p (if (equal path "") "" (sh/abs-path path)))) (if (stringp p) p (error (cat "bad directory: " path)))))
+
+;; The configuration and the cases that parsed options ask for, as (configuration . cases). Everything is checked
+;; before the seed ranges are expanded, so a mistake next to a huge range is still reported at once.
+(def- plan-of (o) (!io !fs-ro)
+  (let* ((entries (parse-list (get o "drop"))) (sd (drops-of "stock" entries nil)) (ad (drops-of "actor" entries nil))
+         (stock (ranges-of (get o "stock"))) (actor (ranges-of (get o "actor"))) (budget (get o "budget"))
+         (so (tiers-of "stock" (get o "stock-opts") (list "-O0" "-O1" "-O2" "-Os")))
+         (ao (tiers-of "actor" (get o "actor-opts") (list "-O1" "-O2")))
+         (m0 (put (put (put (put o "stock-drop" sd) "actor-drop" ad) "scratch" (abs-dir (get o "scratch")))
+                  "out" (abs-dir (get o "out")))))
+    (cond
+      ((pairp (get o "_pos")) (error (cat "unexpected argument: " (car (get o "_pos")))))
+      ((and (null stock) (null actor)) (error "no seeds given, use --stock SPEC or --actor SPEC"))
+      ((> (get o "jobs") 16) (error "--jobs must be at most 16"))
+      (t
+       (cons (put (put (put m0 "stock-opts" so) "actor-opts" ao)
+                  "deadline" (if (null budget) nil (+ (sys-time-ns) (* budget 1000000000))))
+             (append (mode-cases "stock" stock sd) (mode-cases "actor" actor ad)))))))
+
+;; Find the tools, then sweep, skip or fail.
+(def- run-plan (cfg0 (cases (list any))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cwd (sh/cwd)) (found (xa-try (lambda () (with-tools cfg0 (if (null cwd) "." cwd))))) (cfg (at found 1)))
+    (cond
+      ((not (eq (at found 0) 'ok)) (progn (print (cat "[FAIL] win64-diff: " (str cfg))) 1))
+      ((equal (get cfg "gap") "") (sweep-in-scratch cfg cases))
+      ((get cfg "no-skip") (progn (print (cat "[FAIL] win64-diff: " (get cfg "gap") " not found (--no-skip)")) 1))
+      (t (print (cat "[SKIP] win64-diff: " (get cfg "gap") " not found")) 0))))
+
+;; Print one generated program, for a person who wants to see what a seed makes.
+(def- print-program ((args (list str))) -> i64 !io
+  (if (and (fx= (len args) 2) (member-s (car args) (list "stock" "actor")) (s/digits-p (nth 1 args))
+           (fx<= (len (nth 1 args)) 9))
+    (progn (print (gen/gen-program (seed-num (nth 1 args)) (car args))) 0)
+    (progn (print-err "win64-diff: --print takes MODE SEED, with a seed of at most 9 digits") 2)))
+
+;; Stop the Wine server of every private child an interrupted run left in a scratch directory. The result is 1 when
+;; one of them did not stop, else status. A child that is a symbolic link is refused like such a prefix.
+(def- stop-leftovers ((server str) (dir str) (names (list str)) (status i64)) -> i64 (!io !fs-ro !exec)
+  (cond
+    ((null names) status)
+    ((s/starts-with (car names) "win64-diff.")
+     (let* ((child (cat dir "/" (car names)))
+            (stuck (if (sh/symlink-p child) (cat child " is a symbolic link") (stop-wine server (cat child "/wineprefix")))))
+       (if (equal stuck "") nil (print-err (cat "win64-diff: Wine does not stop in " child ": " stuck)))
+       (stop-leftovers server dir (cdr names) (if (equal stuck "") status 1))))
+    (t (stop-leftovers server dir (cdr names) status))))
+
+;; Do what --stop-wine asks for. A WINESERVER that is set is enough, since stopping needs no Wine program. Without it
+;; the server is the one that belongs to Wine, and where Wine is not installed nothing can be left running.
+(def- stop-wine-below ((dir str)) -> i64 (!io !fs-ro !exec)
+  (let* ((set (sh/getenv "WINESERVER")) (named (if (stringp set) set ""))
+         (wine (if (equal named "") (find-tool (list "ALIEN_WINE" "WINE") "wine") ""))
+         (server (cond ((not (equal named "")) (explicit-tool "WINESERVER" named)) ((equal wine "") "")
+                       (t (find-wineserver wine)))))
+    (cond
+      ((not (equal server "")) (stop-leftovers server dir (sys-readdir dir) 0))
+      ((equal wine "") 0)
+      (t (print-err "win64-diff: wineserver not found") 1))))
+
+;; Entry point: parse the options and do the one thing they ask for.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((parsed (cli/parse-args (cdr (sys-argv)) (cli-specs))) (o (cdr parsed)))
+    (cond
+      ((not (cli/ok-p parsed)) (progn (print-err (cat "win64-diff: " o)) 2))
+      ((get o "help") (print (cli/format-usage "win64_diff_driver.aln" "Compare Linux and Windows programs." (cli-specs))) 0)
+      ((get o "print") (print-program (get o "_pos")))
+      ((not (equal (get o "stop-wine") ""))
+       (stop-wine-below (abs-dir (get o "stop-wine"))))
+      (t
+       (let ((plan (xa-try (lambda () (plan-of o)))))
+         (if (eq (at plan 0) 'ok)
+           (run-plan (car (at plan 1)) (cdr (at plan 1)))
+           (progn (print-err (cat "win64-diff: " (str (at plan 1)))) 2)))))))

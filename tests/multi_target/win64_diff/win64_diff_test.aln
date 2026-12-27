@@ -1,0 +1,110 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_diff/win64_diff_test.aln -- A fixed set of generated programs, built for
+;;; Linux and for Windows at every tier both support and compared on output and exit status.
+;;; Usage, from the checkout root:
+;;;   build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_diff/win64_diff_test.aln [--no-skip]
+;;; The driver next to this file does the work and explains itself. This wrapper only fixes the seeds,
+;;; which keeps the test under a minute, and forwards what the driver says.
+;;; Two known differences stay out of the fixed set, because nothing in the repository records a known
+;;; failure and a red test would teach nobody anything new:
+;;;   - Stock spawn does not work on Windows yet, because rt_pal_spawn_thread in src/xa_air_rt_pal_win.aln is a
+;;;     stub that returns -38. The parallel pool has no worker threads there for the same reason, so par-let,
+;;;     futures and pmap run on the calling thread. Their results still have to match, and the par block stays in.
+;;;   - An uncaught error in a Windows actor program prints no backtrace, because rt_acr_win_fail_exit in
+;;;     src/acr/xa_acr_runtime_sched.aln reports only the message. Stock programs keep their uncaught endings.
+;;; Remove an entry of known-differences when its fix lands. A sweep with the driver includes both today.
+;;; Without Wine or a mingw linker the driver prints a skip, and so does this test, also under ALIEN_NO_SKIP=1.
+;;; With --no-skip that is a failure. A compiler, linker or Wine that is present but broken always is one.
+;;; When Wine does not stop, the scratch directory stays and the test says how to stop Wine later.
+
+(import gen_win64_programs :as gen)
+(import sh :as sh)
+(import str :as s)
+
+;; The fixed stock seeds. Together they hold every stock block except threads and three uncaught endings.
+(def- stock-seeds () -> (list i64) (list 1 2 3 4 6 10 12 17 18 23 26 37 45 48))
+;; The fixed actor seeds. Together they hold every actor block.
+(def- actor-seeds () -> (list i64) (list 1 2 3 6 7 8 10 13 16 17 19 21 25))
+;; What the fixed set leaves out, as the driver's --drop takes it.
+(def- known-differences () -> str "stock:threads,actor:uncaught")
+
+;; The blocks of names that no seed puts into its program.
+(def- missing-blocks ((names (list str)) (seen (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    acc
+    (missing-blocks (cdr names) seen (if (null (member (car names) seen)) (cons (car names) acc) acc))))
+
+;; Every block name the seeds use.
+(def- blocks-of ((seeds (list i64)) (mode str) (acc (list str))) -> (list str)
+  (if (null seeds) acc (blocks-of (cdr seeds) mode (append (gen/gen-block-names (car seeds) mode) acc))))
+
+;; How many seeds end with an uncaught error.
+(def- uncaught-count ((seeds (list i64)) (n i64)) -> i64
+  (if (null seeds) n (uncaught-count (cdr seeds) (if (gen/gen-uncaught-p (car seeds)) (fx+ n 1) n))))
+
+;; What the fixed seeds no longer cover, or "". A change to the generator reshuffles every program.
+(def- coverage-gap () -> str
+  (let ((gaps (append (missing-blocks (gen/gen-all-blocks "stock") (blocks-of (stock-seeds) "stock" (list "threads")) nil)
+                      (missing-blocks (gen/gen-all-blocks "actor") (blocks-of (actor-seeds) "actor" nil) nil))))
+    (cond
+      ((pairp gaps) (cat "no fixed seed holds the blocks " (string-join gaps ", ")))
+      ((fx< (uncaught-count (stock-seeds) 0) 3) "fewer than three fixed stock seeds end with an uncaught error")
+      (t ""))))
+
+;; Seeds as the driver takes them.
+(def- spec ((seeds (list i64)) (acc (list str))) -> str
+  (if (null seeds) (string-join (reverse acc) ",") (spec (cdr seeds) (cons (str (car seeds)) acc))))
+
+;; The driver command, run by the given alien-run.
+(def- driver ((runner str)) -> (list str)
+  (list runner "--lib-dir" "lib" "tests/multi_target/win64_diff/win64_diff_driver.aln"))
+
+;; Run the driver in a scratch directory. Its budget stops new work after 300 s and the limit here ends a hung batch
+;; at 540 s, which leaves a minute to stop Wine before the 600 s limit of make test-mt.
+(def- run-driver ((runner str) (tmp str) (extra (list str))) -> i64 (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 540 nil
+              (append (driver runner)
+                      (append (list "--stock" (spec (stock-seeds) nil) "--actor" (spec (actor-seeds) nil)
+                                    "--drop" (known-differences) "--jobs" "8" "--batch" "16" "--budget" "300"
+                                    "--scratch" tmp)
+                              extra))
+              ""))
+         (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (print (s/rstrip-nl out))
+    (cond
+      ((not (fx= rc 0)) (print (cat "FAILED win64_diff_test: the driver exited " (str rc))) 1)
+      ((s/contains out "=== SUMMARY: ") (print "PASSED win64_diff_test") 0)
+      ((s/contains out "[SKIP] win64-diff: ") (print "PASSED-WITH-SKIPS win64_diff_test") 0)
+      (t (print "FAILED win64_diff_test: the driver gave no verdict") 1))))
+
+;; Whether a directory listing holds a private child of the driver. The driver removes it once Wine has stopped, so
+;; one that is left means that the driver was killed or that Wine did not stop.
+(def- driver-child-p ((names (list str))) -> bool
+  (and (pairp names) (or (s/starts-with (car names) "win64-diff.") (driver-child-p (cdr names)))))
+
+;; Remove the scratch directory and return status, or 1 when that fails. Where the driver left a child, Wine is told
+;; to stop once more first. If that is not confirmed, the directory stays, because wineserver finds a server only
+;; through its prefix.
+(def- clean-up ((runner str) (tmp str) (status i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((stop (append (driver runner) (list "--stop-wine" tmp)))
+         (r (if (driver-child-p (sys-readdir tmp)) (sh/exec-timeout 45 nil stop "") (vec 0 "" ""))))
+    (cond
+      ((not (fx= (at r 0) 0))
+       (print (cat "FAILED win64_diff_test: Wine does not stop: " (s/trim (cat (at r 1) (at r 2))) "\n  kept " tmp
+                   ", to try again run " (string-join stop " ")))
+       1)
+      (t
+       (sh/exec-timeout 60 nil (list "rm" "-rf" "--" tmp) "")
+       (if (null (sys-lstat tmp)) status (progn (print (cat "FAILED win64_diff_test: cannot remove " tmp)) 1))))))
+
+;; Run the driver over the fixed seeds and report its verdict as this test's verdict.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((cwd (sh/cwd)) (runner (cat (if (null cwd) "." cwd) "/build/alien-run")) (gap (coverage-gap)))
+    (cond
+      ((not (sh/exec-p runner)) (print-err (cat "FAILED win64_diff_test: " runner " not found")) 2)
+      ((not (equal gap "")) (print (cat "FAILED win64_diff_test: " gap)) 1)
+      (t
+       (let ((tmp (sh/mktemp-dir "win64-diff-test")))
+         (if (stringp tmp)
+           (clean-up runner tmp (run-driver runner tmp (if (null (member "--no-skip" (sys-argv))) nil (list "--no-skip"))))
+           (progn (print "FAILED win64_diff_test: cannot create a scratch directory") 1)))))))

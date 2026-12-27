@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Linux and Windows program comparison:** [`win64_diff_driver.aln`](../tests/multi_target/win64_diff/win64_diff_driver.aln)
+  builds seeded random programs for Linux and for Windows x64 at every optimization tier both support, runs the Windows
+  ones under Wine and compares exit status, standard output and standard error. It groups differences by signature and
+  shrinks the first case of each group. A fixed seed set runs in `make test-mt` when Wine is installed. Two known
+  differences stay out of that set: stock `spawn` does not work on Windows yet, and an uncaught error in a Windows actor
+  program prints no backtrace.
 - The pre-commit and pre-push hooks now [check the OS flash D2 pins](../tools/scripts/pre_push/check-os-d2.aln), so an edit to a
   pinned file can't land without a regenerated manifest, outer pin and normative design hash. The manifest's rows must match the
   runner's import closure, and pull requests are judged as merged. Capability enforcement also keeps the no-OpenAI Tier 3 review
