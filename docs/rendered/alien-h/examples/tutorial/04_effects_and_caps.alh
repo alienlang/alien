@@ -7,12 +7,10 @@
 module ledger.core {
   export { apply_tax, net_budget };
 
-
   /// Applies an integer percentage tax rate (e.g. 8 for 8%) purely without any I/O.
   pub fn apply_tax(cents: i64, rate_pct: i64) -> i64 {
     cents + cents * rate_pct / 100
   }
-
 
   /// Computes remaining budget after taxed spend.
   pub fn net_budget(
