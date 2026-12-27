@@ -1,0 +1,204 @@
+;;; Pure AAudio core policy and plain state for ext/audio_rt/android/adsp_aaudio_core.c.
+;;; Typed Alien-S has no indirect C calls, so the C shell keeps function-pointer dispatch,
+;;; synchronization atomics, allocation and RT scope hooks. Struct offsets are pinned by
+;;; _Static_assert in that shell, and an absent stats slice has length 0 and records nothing.
+
+;; Add a positive delta to a relaxed u64 telemetry counter when the slice holds it.
+(def- aa-stat-add ((st (slice u8 mut)) (off i64) (d i64)) -> i64
+  (if (or (< (len st) (+ off 8)) (<= d 0)) (return 0))
+  (let ((_p i64 (atomic-xadd-u64! st off d :relaxed))) (return 0)))
+
+;; Scratch sizes as input words | output words << 32. The input side keeps one
+;; channel when the kernel takes none, because callbacks still need a zero buffer.
+(def adsp_s_aa_ctx_sizes ((h_max i64) (ci i64) (co i64)) -> i64
+  (let ((in_n i64 (* h_max (if (> ci 0) ci 1))) (out_n i64 (* h_max co)))
+    (return (bit-or (bit-and in_n 4294967295) (shl (bit-and out_n 4294967295) 32)))))
+
+;; A context is usable only when allocation produced all four scratch buffers.
+(def adsp_s_aa_ctx_bufs_ok ((ctx (slice u8))) -> i64
+  (if (< (len ctx) 264) (return 0))
+  (return (if (and (!= (load-u64 ctx 200) 0) (!= (load-u64 ctx 208) 0)
+                   (!= (load-u64 ctx 216) 0) (!= (load-u64 ctx 224) 0)) 1 0)))
+
+;; A validation error admits no frames to the gate's silence or render paths.
+(def adsp_s_aa_cb_frames ((ve i64) (num_frames i64)) -> i64
+  (return (if (= ve 0) num_frames 0)))
+
+;; Plan a callback after the shared gate leaf runs: 0 renders, 1 rejects and stops,
+;; 2 rejects and continues, 3 reports an invalid admitted buffer, and 4 or 5 is an
+;; empty admitted callback without or with a gap to put back.
+(def adsp_s_aa_cb_plan ((act i64) (ve i64) (frames i64) (took_gap i64)) -> i64
+  (if (!= act 0) (return (if (= act 1) 1 2)))
+  (if (!= ve 0) (return 3))
+  (if (= frames 0) (return (if (!= took_gap 0) 5 4)))
+  (return 0))
+
+;; Record a callback that arrived before the context was published ready.
+(def adsp_s_aa_cb_unready ((st (slice u8 mut))) -> i64
+  (return (call-leaf aa-stat-add st 8 1)))
+
+;; Record an admitted validation error in its oversized or bad-buffer counter.
+(def adsp_s_aa_cb_invalid ((st (slice u8 mut)) (ve i64)) -> i64
+  (return (call-leaf aa-stat-add st (if (= ve 1) 32 40) 1)))
+
+;; Record the frames a callback finished, including the prefix before a chunk error.
+(def adsp_s_aa_cb_rendered ((st (slice u8 mut)) (frames i64)) -> i64
+  (return (call-leaf aa-stat-add st 72 frames)))
+
+;; Plan capture and output routing for an admitted render. The low word is the
+;; validity flags word exactly as the shared validity leaf expects it, while bits
+;; 32, 33 and 34 say capture is usable, the gate needs a gap, and rendering can
+;; use the interleaved kernel entry point instead of planar scratch.
+(def adsp_s_aa_cb_render_plan ((ctx (slice u8)) (in_addr i64) (took_gap i64)) -> i64
+  (if (< (len ctx) 264) (return 0))
+  (let* ((speaker i64 (load-u32 ctx 20)) (co i64 (load-u32 ctx 28)) (has i64 (load-u32 ctx 32))
+         (cap_ok i64 (if (and (!= in_addr 0) (= (bit-and in_addr 3) 0)) 1 0))
+         (flags i64 (bit-or has (bit-or (shl cap_ok 1) (shl took_gap 2))))
+         (mark i64 (if (and (!= has 0) (= cap_ok 0)) 1 0))
+         (direct i64 (if (and (= has 0) (= co speaker)) 1 0)))
+    (return (bit-or (bit-and flags 4294967295)
+                    (shl (bit-or cap_ok (bit-or (shl mark 1) (shl direct 2))) 32)))))
+
+;; The next render chunk is what remains, capped by the kernel's own limit.
+(def adsp_s_aa_cb_chunk ((frames i64) (off i64) (max_frames i64)) -> i64
+  (let ((rem i64 (- frames off)))
+    (return (if (> rem max_frames) max_frames rem))))
+
+;; Pick the interleaved input for a chunk: nothing for an output-only kernel,
+;; the capture offset when capture is usable, and the zero buffer otherwise.
+(def adsp_s_aa_cb_direct_in ((ci i64) (cap_ok i64) (in_addr i64) (zero_addr i64) (off i64)) -> i64
+  (if (<= ci 0) (return 0))
+  (return (if (!= cap_ok 0) (+ in_addr (* (* off ci) 4)) zero_addr)))
+
+;; Count a chunk error, then silence every speaker sample the kernel did not
+;; finish. The C shell marks the gate gap after this leaf, as it always has.
+(def adsp_s_aa_cb_chunk_error ((st (slice u8 mut)) (out (ptr u32 mut))
+                               (off i64) (frames i64) (speaker i64)) -> i64
+  (let ((_a i64 (call-leaf aa-stat-add st 48 1)))
+    (if (ptr-null? out) (return 0))
+    (let* ((start i64 (* off speaker)) (count i64 (* (- frames off) speaker)) (i i64 0))
+      (while (< i count) (ptr-put-u32! out (+ start i) 0) (set! i (+ i 1))))
+    (return 0)))
+
+;; Clear a stream-info block before the platform open call fills it.
+(def adsp_s_aa_info_reset ((info (slice u8 mut))) -> i64
+  (if (< (len info) 36) (return -1))
+  (slice-memset! info 0 0 36)
+  (return 0))
+
+;; Decide how a stream closes: 0 has no stream, 1 can only close, and 2 has the
+;; full get-state, request-stop and wait operations.
+(def adsp_s_aa_stop_begin ((mgr (slice u8)) (stream_addr i64)) -> i64
+  (if (or (< (len mgr) 288) (= stream_addr 0)) (return 0))
+  (return (if (and (!= (load-u64 mgr 24) 0) (!= (load-u64 mgr 32) 0)
+                   (!= (load-u64 mgr 40) 0)) 2 1)))
+
+;; Classify a platform result by kind. Kind 0 says a stop result needs a fresh
+;; state, kind 1 maps a wait to continue (0), disconnected (1) or its error,
+;; and kind 2 maps a close result to success or its error.
+(def adsp_s_aa_stream_result ((kind i64) (rc i64)) -> i64
+  (if (= kind 0) (return (if (= rc -895) 1 0)))
+  (if (= kind 1)
+    (return
+      (cond
+        ((= rc -899) 1)
+        ((!= rc 0) -13)
+        (t 0))))
+  (return (if (!= rc 0) -14 0)))
+
+;; Retire the active stream before quiescence, so no new work can find it.
+(def adsp_s_aa_retire_active ((mgr (slice u8 mut))) -> i64
+  (if (or (< (len mgr) 288) (= (load-u64 mgr 208) 0)) (return 0))
+  (put-u64! mgr 224 (load-u64 mgr 208))
+  (put-u64! mgr 208 0) (put-u64! mgr 216 0)
+  (return 1))
+
+;; Latch the sticky failed state and keep the error that caused it.
+(def adsp_s_aa_mgr_fail ((mgr (slice u8 mut)) (rc i64)) -> i64
+  (if (>= (len mgr) 288) (put-u32! mgr 280 1))
+  (return rc))
+
+;; The retired context is gone once the C shell has destroyed it.
+(def adsp_s_aa_clear_retired ((mgr (slice u8 mut))) -> i64
+  (if (>= (len mgr) 288) (put-u64! mgr 224 0))
+  (return 0))
+
+;; Decide how an aborted new stream closes: 0 needs no call, 1 closes an
+;; unstarted stream directly, and 2 runs the full stop, wait and close path.
+(def adsp_s_aa_abort_plan ((mgr (slice u8)) (stream_addr i64) (unstarted i64)) -> i64
+  (if (or (< (len mgr) 288) (= stream_addr 0)) (return 0))
+  (if (= unstarted 0) (return 2))
+  (return (if (!= (load-u64 mgr 48) 0) 1 0)))
+
+;; Finish an abort from the close result. An error latches failure and keeps
+;; the context retired; otherwise the caller destroys it (1) and may resume
+;; the producer (2) only while the manager is healthy and still owns a slab.
+(def adsp_s_aa_abort_finish ((mgr (slice u8 mut)) (ctx_addr i64) (close_rc i64)) -> i64
+  (if (< (len mgr) 288) (return 0))
+  (if (!= close_rc 0)
+    (progn (put-u32! mgr 280 1) (put-u64! mgr 224 ctx_addr) (return 0)))
+  (return (if (and (= (load-u32 mgr 280) 0) (!= (load-u64 mgr 232) 0)) 3 1)))
+
+;; Plan slab replacement: 0 reuses the slab, 1 only allocates, 2 frees the old
+;; slab first, and 3 keeps it until its replacement exists.
+(def adsp_s_aa_slab_plan ((mgr (slice u8)) (reusable i64) (preserve_old i64)) -> i64
+  (if (or (< (len mgr) 288) (!= reusable 0)) (return 0))
+  (if (= (load-u64 mgr 232) 0) (return 1))
+  (return (if (= preserve_old 0) 2 3)))
+
+;; Store a slab and its metrics, or clear all four fields with zeroes.
+(def adsp_s_aa_slab_store ((mgr (slice u8 mut)) (slab_addr i64) (bytes i64)
+                           (align i64) (mlocked i64)) -> i64
+  (if (< (len mgr) 288) (return -1))
+  (put-u64! mgr 232 slab_addr) (put-u32! mgr 240 bytes)
+  (put-u32! mgr 244 align) (put-u32! mgr 248 mlocked)
+  (return 0))
+
+;; The sticky failed flag gates starts, stops and destruction alike.
+(def adsp_s_aa_mgr_failed ((mgr (slice u8))) -> i64
+  (if (< (len mgr) 288) (return 1))
+  (return (if (!= (load-u32 mgr 280) 0) 1 0)))
+
+;; Check start arguments after the C shell validates the kernel, returning
+;; the argument error or whether a stream was already active.
+(def adsp_s_aa_start_ready ((mgr (slice u8)) (vt_ok i64) (req_rate i64)) -> i64
+  (if (or (< (len mgr) 288) (= vt_ok 0) (= req_rate 0)) (return -2))
+  (return (if (!= (load-u64 mgr 208) 0) 1 0)))
+
+;; Adopt the negotiated sample rate into the context and return it.
+(def adsp_s_aa_ctx_rate ((ctx (slice u8 mut)) (info (slice u8))) -> i64
+  (if (or (< (len ctx) 264) (< (len info) 36)) (return 0))
+  (let ((rate i64 (load-u32 info 4)))
+    (put-u32! ctx 196 rate)
+    (return rate)))
+
+;; Adopt a reselected kernel, its slab and its own frame limit as one change.
+(def adsp_s_aa_ctx_adopt ((ctx (slice u8 mut)) (vt (slice u8)) (slab_addr i64) (max_frames i64)) -> i64
+  (if (or (< (len ctx) 264) (< (len vt) 144)) (return -1))
+  (slice-memmove! ctx 40 vt 0 144)
+  (put-u64! ctx 184 slab_addr) (put-u32! ctx 192 max_frames)
+  (return 0))
+
+;; Publish a started stream and count the restart only when one replaced another.
+(def adsp_s_aa_mgr_publish ((mgr (slice u8 mut)) (info (slice u8)) (ctx_addr i64)
+                            (stream_addr i64) (had_active i64)) -> i64
+  (if (or (< (len mgr) 288) (< (len info) 36)) (return -1))
+  (slice-memmove! mgr 168 info 0 36)
+  (put-u64! mgr 208 ctx_addr) (put-u64! mgr 216 stream_addr)
+  (if (!= had_active 0)
+    (let ((_p i64 (atomic-xadd-u64! mgr 152 1 :relaxed))) (return 0)))
+  (return 0))
+
+;; A healthy active stream is the only one teardown polling or destruction stops.
+(def adsp_s_aa_mgr_live ((mgr (slice u8))) -> i64
+  (if (< (len mgr) 288) (return 0))
+  (return (if (and (= (load-u32 mgr 280) 0) (!= (load-u64 mgr 208) 0)) 1 0)))
+
+;; Polling reports a restart it performed, and otherwise passes the error through.
+(def adsp_s_aa_poll_result ((rc i64)) -> i64
+  (return (if (= rc 0) 1 rc)))
+
+;; Only a quiescent, healthy manager may release its slab during destruction.
+(def adsp_s_aa_can_free_slab ((mgr (slice u8))) -> i64
+  (if (< (len mgr) 288) (return 0))
+  (return (if (and (= (load-u32 mgr 280) 0) (!= (load-u64 mgr 232) 0)) 1 0)))

@@ -260,6 +260,13 @@ build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target>
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln \
   --out-obj <out>/adsp_auv3_render_leaf_s.o --emit-header <out>/adsp_auv3_render_leaf_s.h
+# The AAudio core also needs its own policy leaves. Android spells the target out in full,
+# because the API level is part of the object contract:
+build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-linux-android --android-api 29 \
+  --file ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln \
+  --out-obj <out>/adsp_aaudio_core_leaf_s.o --emit-header <out>/adsp_aaudio_core_leaf_s.h
+aarch64-linux-android29-clang -std=c11 -O2 -Wall -Wextra -Werror -Iext/audio_rt -I<out> \
+  -c ext/audio_rt/android/adsp_aaudio_core.c -o <out>/adsp_aaudio_core.o
 
 # Linux periodic runner only. Link this object alongside adsp_shim_leaf_s.o.
 build/alien --alien-s --hidden -O2 --verify-ir --target <linux-target> \
@@ -347,7 +354,13 @@ per outside-callback `malloc`/`free` pair with the new linked dispatch leaves ve
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and
-  link the object into the same executable or shared library as the adapter.
+  link the object into the same executable or shared library as the adapter. The AAudio core has the same
+  shape: callback plans and plain lifecycle state live in `adsp_aaudio_core_leaf_s.aln`, while the C shell
+  keeps kernel and platform dispatch, synchronization atomics, allocation and hooks, because Typed Alien-S
+  has no indirect C calls. The extra object costs 4,696 bytes on x86-64 and 4,584 bytes on AArch64 and
+  Android arm64, with 29 hidden leaves, no undefined symbols and no dynamic exports. A rendered callback
+  spends four direct calls to the new leaves plus one or two per chunk, and the C shell is 12 lines smaller than the
+  core it replaced.
 - **Plugin Formats, Win64 COFF & Cross-Pillar Bridges (`x64_obj_coff*.aln`, [`x64_audit_coff.aln`](../lib/audio_rt/x64_mods/x64_audit_coff.aln), `ext/audio_rt/{clap,apple,windows}`, [`os_media_bridge.aln`](../lib/audio_rt/os_media_bridge.aln), [`lib/browser/web_audio_dsp.aln`](../lib/browser/web_audio_dsp.aln))**:
   - Direct zero-clang Win64 ABI & COFF `.obj` emitter with `.pdata`/`.xdata` unwind generation, independent COFF decoder, software unwind walker, and fail-closed auditor (`audit-x64-coff`, CLI `--target coff`).
   - Real-time plugin and Windows shims: CLAP v1.2 adapter (`ext/audio_rt/clap/adsp_clap_adapter.{h,c}`,
@@ -392,7 +405,7 @@ Apple arm64 is the deployment target and was not timed.
 # Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (80 suites: 39 pure and 41 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
+# Full audio_rt runner (81 suites: 39 pure and 42 effectful + Lean 4 gate over 175 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Run the AAudio duplex leaf differential suite by itself
