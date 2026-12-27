@@ -1,0 +1,45 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/gc_common.aln -- checksums and builders that the heap fixtures of
+;;; platforms/win64_gc_arena_heap_parity_test.aln share. Every value is a function of a seed, so a survivor of a
+;;; collection can be checked against what it was built from.
+
+(module gc_common
+  (export mix mix-str rnd need text-of pattern churn)
+
+  ;; Fold x into the 40-bit checksum h.
+  (def mix ((h i64) (x i64)) -> i64
+    (fxand (fx+ (fx* h 65599) (fxand x 1099511627775)) 1099511627775))
+
+  ;; Fold a string into h by length and CRC-32.
+  (def mix-str ((h i64) (s str)) -> i64
+    (mix (mix h (len s)) (crc32-ieee-str 0 s 0 (len s))))
+
+  ;; Next value of the minimal standard generator; s stays in 1 .. 2^31 - 2.
+  (def rnd ((s i64)) -> i64 (fxmod (fx* s 48271) 2147483647))
+
+  ;; h when ok holds, else an error that names the broken object.
+  (def need ((ok bool) (what str) (h i64)) -> i64
+    (if ok h (error (cat "heap object changed: " what))))
+
+  ;; Short text of a node.
+  (def text-of ((i i64)) -> str (cat "node-" (str i) "-" (str (fx* i 7))))
+
+  ;; Append n more copies of block, then its first tail bytes.
+  (def- fill ((sb !strbuf) (block str) (n i64) (tail i64)) -> str
+    (if (fx= n 0) (strbuf-to-str (strbuf-push-slice! sb block 0 tail))
+      (fill (strbuf-push-str! sb block) block (fx- n 1) tail)))
+
+  ;; Append 512 generated 64-bit words, which make the 4 KiB period of pattern.
+  (def- period ((sb !strbuf) (s i64) (n i64)) -> str
+    (if (fx= n 0) (strbuf-to-str sb)
+      (let ((x (rnd s))) (period (strbuf-push-u64! sb (fx* x 1073741827)) x (fx- n 1)))))
+
+  ;; n bytes with period 4 KiB, set by seed.
+  (def pattern ((seed i64) (n i64)) -> str
+    (let ((block (period (strbuf-new 4096) (fx+ 1 (fxand seed 1048575)) 512)))
+      (fill (strbuf-new (fx+ n 1)) block (fx/ n 4096) (fxmod n 4096))))
+
+  ;; n short-lived objects of mixed kinds, folded into h so that none is optimized away.
+  (def churn ((n i64) (h i64)) -> i64
+    (if (fx= n 0) h
+      (let* ((v (vec n (cons h n) (str n))) (m (put (map 'k n) 'v v)))
+        (churn (fx- n 1) (fxand (fx+ h (fx+ (len (at v 2)) (len m))) 1073741823))))))

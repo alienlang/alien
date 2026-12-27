@@ -1,0 +1,89 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/gc_arena.aln -- with-arena scopes: results that leave a scope, scopes past
+;;; the nursery, the nesting limit, errors that unwind scopes, and symbols and old objects seen from inside.
+
+(module gc_arena
+  (export arenas)
+
+  (import gc_common :only (mix mix-str need text-of churn))
+
+  ;; Index of n texts.
+  (def- index ((n i64) (m (map str i64))) -> (map str i64)
+    (if (fx= n 0) m (index (fx- n 1) (put m (text-of n) n))))
+
+  ;; Sum of the first n entries of the index.
+  (def- index-sum ((m (map str i64)) (n i64) (acc i64)) -> i64
+    (if (fx= n 0) acc (index-sum m (fx- n 1) (fx+ acc (get m (text-of n))))))
+
+  ;; Only a number leaves the scope.
+  (def- small-results ((k i64) (h i64)) -> i64
+    (if (fx= k 0) h
+      (small-results (fx- k 1) (mix h (with-arena (index-sum (index (fx+ 50 (fxmod k 90)) (map)) 50 0))))))
+
+  ;; A map, a string and a list leave the scope while the work that made them stays behind.
+  (def- graph-results ((k i64) (kept (list any)) (h i64)) -> i64
+    (if (fx= k 0) (check-graphs kept h)
+      (let ((r (with-arena (let ((g (churn 3000 k))) (vec k g (index 40 (map)) (cat "arena-" (str g)) (list k (text-of k)))))))
+        (graph-results (fx- k 1) (cons r (if (fx= (fxand k 15) 0) nil kept)) (if (fx= (fxand k 15) 0) (check-graphs kept h) h)))))
+
+  ;; Check what left each scope.
+  (def- check-graphs ((rs (list any)) (h i64)) -> i64
+    (if (null rs) h
+      (let* ((r (car rs)) (k (at r 0)))
+        (check-graphs (cdr rs)
+          (need (and (fx= (index-sum (at r 2) 40 0) 820) (equal (at r 3) (cat "arena-" (str (at r 1)))) (equal (at r 4) (list k (text-of k))))
+            (cat "arena result " (str k)) (mix h (at r 1)))))))
+
+  ;; n nested scopes; each adds one object made before the inner scope and used after it.
+  (def- nested ((n i64) (h i64)) -> i64
+    (if (fx= n 0) h
+      (with-arena (let* ((s (text-of n)) (r (nested (fx- n 1) (mix h n)))) (mix-str r s)))))
+
+  ;; A list of n vectors.
+  (def- vecs ((n i64) (acc (list any))) -> (list any)
+    (if (fx= n 0) acc (vecs (fx- n 1) (cons (vec n n n (cons n n)) acc))))
+
+  ;; Fold the first fields of the vectors.
+  (def- vec-sum ((xs (list any)) (h i64)) -> i64
+    (if (null xs) h (vec-sum (cdr xs) (mix h (at (car xs) 2)))))
+
+  ;; Scopes that outgrow the 32 MiB nursery, first with everything dropped, then with a third of it returned.
+  (def- grown ((k i64) (h i64)) -> i64
+    (if (fx= k 0) h
+      (let* ((a (with-arena (vec-sum (vecs 600000 nil) k)))
+             (r (with-arena (let* ((drop (vecs 400000 nil)) (keep (vecs 200000 nil))) (cons (vec-sum drop 0) keep)))))
+        (grown (fx- k 1) (vec-sum (cdr r) (mix (mix h a) (car r)))))))
+
+  ;; An error n scopes deep, with live objects in each.
+  (def- fail-at ((n i64) (x any)) -> i64
+    (if (fx= n 0) (error (cat "deep " (text-of (len x))))
+      (with-arena (let* ((y (vec x (text-of n) n)) (r (fail-at (fx- n 1) y))) (fx+ r (len y))))))
+
+  ;; The error text must survive the unwound scopes, and the scopes must be usable again.
+  (def- unwinds ((k i64) (h i64)) -> i64 !try
+    (if (fx= k 0) h
+      (let* ((r (xa-try (lambda () (fail-at 30 (vec k))))) (g (churn 500 h)))
+        (unwinds (fx- k 1)
+          (need (and (eq (at r 0) 'err) (equal (at r 1) (cat "deep " (text-of 3)))) "error from a scope" (nested 40 (mix h g)))))))
+
+  ;; Two results leave one scope.
+  (def- two ((n i64)) -> (values str i64)
+    (with-arena (let ((g (churn 2000 n))) (values (cat "two-" (str g)) (fx+ g n)))))
+
+  ;; Scopes with two results.
+  (def- pairs ((k i64) (h i64)) -> i64
+    (if (fx= k 0) h
+      (bind ((s str) (n i64)) (two k)
+        (pairs (fx- k 1) (need (equal s (cat "two-" (str (fx- n k)))) "second result of a scope" (mix h n))))))
+
+  ;; Symbols interned in a scope outlive it.
+  (def- names ((k i64) (h i64)) -> i64
+    (if (fx= k 0) h
+      (let* ((n (cat "in-arena-" (str k))) (y (with-arena (let ((g (churn 200 k))) (if (fx> g 0) (string-to-symbol n) 'none)))) (g2 (churn 500 h)))
+        (names (fx- k 1) (need (eq y (string-to-symbol n)) "symbol from a scope" (mix (mix h g2) (len (symbol-to-string y))))))))
+
+  ;; Every scenario in turn; big also outgrows the nursery.
+  (def arenas ((k i64) (big i64) (h i64)) -> i64 !try
+    (let* ((h1 (small-results (fx* k 20) h)) (h2 (graph-results (fx* k 8) nil h1)) (h3 (nested 64 h2))
+           (r (xa-try (lambda () (nested 65 0)))) (h4 (need (eq (at r 0) 'err) "65 nested scopes" (mix-str h3 (str (at r 1)))))
+           (h5 (unwinds k h4)) (h6 (pairs (fx* k 4) h5)) (h7 (names (fx* k 4) h6)))
+      (grown big h7))))

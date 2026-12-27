@@ -1,0 +1,28 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/gc_limit.aln -- a heap that is full raises an error that can be caught, keeps
+;;; what was live before, and is usable again. ALIEN_MAX_HEAP sets the limit; without one these loops would not end.
+
+(module gc_limit
+  (export hoard exhaust)
+
+  (import gc_common :only (mix mix-str need pattern text-of churn))
+
+  ;; Keep strings of about 64 KiB until the heap is full.
+  (def hoard ((i i64) (acc (list str))) -> i64
+    (if (fx> i 100000) (error "the heap has no limit") (hoard (fx+ i 1) (cons (pattern i (fx+ 65000 (fx* i 7))) acc))))
+
+  ;; Keep small objects until the heap is full.
+  (def- hoard-small ((i i64) (acc (list any))) -> i64
+    (if (fx> i 20000000) (error "the heap has no limit") (hoard-small (fx+ i 1) (cons (vec i (text-of i) (f64 i)) acc))))
+
+  ;; Fill the heap in the way that k selects: strings, small objects, one object that is too large, or an arena.
+  (def- fill-up ((k i64)) -> i64
+    (case (fxand k 3)
+      (0 (hoard 0 nil)) (1 (hoard-small 0 nil)) (2 (u8-vec-len (u8-vec-make 100000000 k))) (else (with-arena (hoard-small 0 nil)))))
+
+  ;; Run into the limit k times; keep must survive each time. The error text is part of the checksum.
+  (def exhaust ((k i64) (keep (list str)) (h i64)) -> i64 !try
+    (if (fx= k 0) h
+      (let* ((r (xa-try (lambda () (fill-up k)))) (g (churn 2000 h)))
+        (exhaust (fx- k 1) keep
+          (need (and (eq (at r 0) 'err) (equal (sub (at r 1) 0 13) "Out of memory") (equal (car keep) (pattern 7 3000000)))
+            (cat "after a full heap: " (str (at r 1))) (mix (mix-str h (at r 1)) g)))))))

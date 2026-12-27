@@ -1,0 +1,163 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/gc_graph.aln -- object graphs that a moving collector has to rewrite
+;;; without losing depth, sharing or old versions: chains, closures, maps, vectors, symbols, strings and futures.
+
+(module gc_graph
+  (export deep-chains closures versions symbols fragments futures)
+
+  (import gc_common :only (mix mix-str rnd need text-of churn))
+
+  ;; Nest n levels, alternating pairs, vectors, maps and structs, each around the level below.
+  (struct Shell (depth i64) (inner any))
+  (def- nest ((n i64) (i i64) (inner any)) -> any
+    (if (fx= i n) inner
+      (nest n (fx+ i 1)
+        (case (fxand i 3) (0 (cons i inner)) (1 (vec i inner)) (2 (map 'i i 'in inner)) (else (make-shell i inner))))))
+
+  ;; Walk the chain from the outermost level, which is n - 1, down to the seed value.
+  (def- unnest ((x any) (i i64) (h i64)) -> i64
+    (if (fx< i 0) (need (equal x "seed") "bottom of a chain" h)
+      (case (fxand i 3)
+        (0 (unnest (cdr x) (fx- i 1) (need (fx= (car x) i) "pair level" (mix h i))))
+        (1 (unnest (at x 1) (fx- i 1) (need (fx= (at x 0) i) "vector level" (mix h i))))
+        (2 (unnest (get x 'in) (fx- i 1) (need (fx= (get x 'i) i) "map level" (mix h i))))
+        (else (unnest (shell-inner x) (fx- i 1) (need (fx= (shell-depth x) i) "struct level" (mix h i)))))))
+
+  ;; Chains of n levels must survive collections while others are built and dropped.
+  (def deep-chains ((k i64) (n i64) (h i64)) -> i64
+    (if (fx= k 0) h
+      (let* ((a (nest n 0 "seed")) (b (nest n 0 "seed")) (g (churn 10000 h)))
+        (deep-chains (fx- k 1) n (unnest b (fx- n 1) (unnest a (fx- n 1) (mix h g)))))))
+
+  ;; A closure over the one before it, the table that holds them all so far, and its own index.
+  (def- closure-chain ((n i64) (i i64) (prev (fn (i64) i64)) (table (map i64 any))) -> (map i64 any)
+    (if (fx= i n) table
+      (let ((f (lambda ((x i64)) -> i64
+                 (if (fx> x 0) (fx+ i (prev (fx- x 1))) (fx+ i (len table))))))
+        (closure-chain n (fx+ i 1) f (put table i (vec f table i))))))
+
+  ;; Call each closure to a depth of 20; every one still sees the table as it was.
+  (def- call-chain ((table (map i64 any)) (n i64) (i i64) (h i64)) -> i64
+    (if (fx= i n) h
+      (let* ((e (get table i)) (f (at e 0)))
+        (call-chain table n (fx+ i 1)
+          (need (and (fx= (len (at e 1)) i) (fx= (at e 2) i)) (cat "closure " (str i)) (mix h (funcall f (if (fx< i 20) i 20))))))))
+
+  ;; A table of closures that call each other through the table itself, which is the only cycle immutable data allows.
+  (def- knot () -> (map str any)
+    (map "even" (lambda ((fs (map str any)) (n i64)) -> bool (if (fx= n 0) t (funcall (get fs "odd") fs (fx- n 1))))
+         "odd" (lambda ((fs (map str any)) (n i64)) -> bool (if (fx= n 0) nil (funcall (get fs "even") fs (fx- n 1))))))
+
+  ;; Closures, their captured tables and the knot, across k rounds.
+  (def closures ((k i64) (h i64)) -> i64
+    (if (fx= k 0) h
+      (let* ((n 2000) (table (closure-chain n 0 (lambda ((x i64)) -> i64 (fx+ x k)) (map))) (fs (knot)) (g (churn 10000 h))
+             (h1 (call-chain table n 0 (mix h g))))
+        (closures (fx- k 1)
+          (need (and (funcall (get fs "even") fs 40) (not (funcall (get fs "even") fs 41))) "table of closures" h1)))))
+
+  ;; Check that version v of the map and vector still holds what it held when it was made.
+  (def- check-version ((m (map str i64)) (pv (pvec i64)) (v i64) (i i64) (h i64)) -> i64
+    (if (fx>= i 1500) h
+      (let ((want (if (fx< i (fx* v 25)) (fx+ i 1000000) i)))
+        (check-version m pv v (fx+ i 97)
+          (need (and (fx= (get-or m (text-of i) -1) want) (fx= (pvec-ref pv i) want)) (cat "version " (str v)) (mix h want))))))
+
+  ;; Overwrite entries i .. n - 1 of both.
+  (def- update ((m (map str i64)) (pv (pvec i64)) (i i64) (n i64)) -> (pair (map str i64) (pvec i64))
+    (if (fx= i n) (cons m pv)
+      (update (put m (text-of i) (fx+ i 1000000)) (pvec-set pv i (fx+ i 1000000)) (fx+ i 1) n)))
+
+  ;; Fill both with i -> i.
+  (def- base ((m (map str i64)) (pv (pvec i64)) (i i64)) -> (pair (map str i64) (pvec i64))
+    (if (fx= i 1500) (cons m pv) (base (put m (text-of i) i) (pvec-push pv i) (fx+ i 1))))
+
+  ;; Versions 1 .. 60 on top of p, newest first; they share most of their nodes.
+  (def- history ((p (pair (map str i64) (pvec i64))) (v i64) (acc (list any))) -> (list any)
+    (if (fx> v 60) acc
+      (let ((q (update (car p) (cdr p) (fx* 25 (fx- v 1)) (fx* 25 v)))) (history q (fx+ v 1) (cons q acc)))))
+
+  ;; Check versions v, v - 1, ... of the history.
+  (def- check-history ((ps (list any)) (v i64) (h i64)) -> i64
+    (if (null ps) h (check-history (cdr ps) (fx- v 1) (check-version (car (car ps)) (cdr (car ps)) v 0 h))))
+
+  ;; Persistent maps and vectors keep every version across k rounds.
+  (def versions ((k i64) (h i64)) -> i64
+    (if (fx= k 0) h
+      (let* ((ps (history (base (map) (pvec-empty) 0) 1 nil)) (g (churn 10000 h)))
+        (versions (fx- k 1) (check-history ps 60 (mix h g))))))
+
+  ;; Intern n symbols of round k. Keep one in 16 with its name; the table must forget the others.
+  (def- intern ((k i64) (n i64) (kept (list (pair sym str))) (h i64)) -> (pair i64 (list (pair sym str)))
+    (if (fx= n 0) (cons h kept)
+      (let* ((name (cat "gc-" (str k) "-" (str n))) (y (string-to-symbol name)))
+        (intern k (fx- n 1) (if (fx= (fxand n 15) 0) (cons (cons y name) kept) kept)
+          (need (eq y (string-to-symbol name)) name (mix h (len (symbol-to-string y))))))))
+
+  ;; A kept symbol is still the one its name interns to.
+  (def- check-kept ((xs (list (pair sym str))) (h i64)) -> i64
+    (if (null xs) h
+      (let* ((y (car (car xs))) (name (cdr (car xs))))
+        (check-kept (cdr xs) (need (and (eq y (string-to-symbol name)) (equal (symbol-to-string y) name)) name (mix-str h name))))))
+
+  ;; Symbols of the last eight rounds stay live while the names of k rounds come and go.
+  (def symbols ((k i64) (live (list any)) (h i64)) -> i64
+    (if (fx= k 0) h
+      (let* ((r (intern k 4000 nil h)) (g (churn 5000 h))
+             (next (cons (cdr r) (if (fx> (length live) 7) (reverse (cdr (reverse live))) live))))
+        (symbols (fx- k 1) next (check-all next (mix (car r) g))))))
+
+  ;; Check every kept round.
+  (def- check-all ((rounds (list any)) (h i64)) -> i64
+    (if (null rounds) h (check-all (cdr rounds) (check-kept (car rounds) h))))
+
+  ;; n strings of 1 to 9,000 bytes in front of acc.
+  (def- strings ((n i64) (s i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (fx= n 0) acc
+      (let* ((x (rnd s)) (m (fx+ 1 (fxmod x 9000))))
+        (strings (fx- n 1) x (cons (cons x (cat (str x) (bytes-make-fill m (fx+ 33 (fxmod x 90))))) acc)))))
+
+  ;; m bytes of value b.
+  (def- bytes-make-fill ((m i64) (b i64)) -> str
+    (double (bytes-byte b) m))
+
+  ;; First m bytes of s repeated.
+  (def- double ((s str) (m i64)) -> str
+    (if (fx>= (len s) m) (sub s 0 m) (double (cat s s) m)))
+
+  ;; Drop the elements whose seed has bit b clear.
+  (def- thin ((xs (list (pair i64 str))) (b i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null xs) acc (thin (cdr xs) b (if (fx= (fxand (car (car xs)) b) 0) acc (cons (car xs) acc)))))
+
+  ;; Check each string against its seed.
+  (def- check-strings ((xs (list (pair i64 str))) (h i64)) -> i64
+    (if (null xs) h
+      (let* ((x (car (car xs))) (s (cdr (car xs))) (m (fx+ 1 (fxmod x 9000))))
+        (check-strings (cdr xs)
+          (need (equal s (cat (str x) (bytes-make-fill m (fx+ 33 (fxmod x 90))))) (cat "string " (str x)) (mix-str h s))))))
+
+  ;; Each round drops about half of the survivors at random and fills the gaps with strings of other sizes.
+  (def fragments ((k i64) (s i64) (live (list (pair i64 str))) (h i64)) -> i64
+    (if (fx= k 0) (check-strings live h)
+      (let ((next (strings 1200 (fx+ s k) (thin live (fxshl 1 (fxmod k 9)) nil))))
+        (fragments (fx- k 1) s next (if (fx= (fxand k 3) 0) (check-strings next h) (mix h (length next)))))))
+
+  ;; n futures in front of acc; every fourth has a 1 MiB result, which lives outside the nursery.
+  (def- start ((n i64) (acc (list (pair i64 (future i64))))) -> (list any)
+    (if (fx= n 0) acc
+      (start (fx- n 1)
+        (cons (cons n (if (fx= (fxand n 3) 0) (future (u8-vec-make 1048576 (fxand n 127))) (future (vec n (text-of n))))) acc))))
+
+  ;; Force the futures with an even index only; the runtime holds the others by weak reference and must free them.
+  (def- force-even ((fs (list any)) (h i64)) -> i64
+    (if (null fs) h
+      (let ((n (car (car fs))) (f (cdr (car fs))))
+        (force-even (cdr fs)
+          (cond
+            ((fx= (fxand n 1) 1) h)
+            ((fx= (fxand n 3) 0) (mix h (u8-vec-sum (force f))))
+            (t (need (equal (at (force f) 1) (text-of n)) "future result" (mix h n))))))))
+
+  ;; k rounds of 64 futures, half of them dropped without a force.
+  (def futures ((k i64) (h i64)) -> i64
+    (if (fx= k 0) h
+      (let* ((fs (start 64 nil)) (g (churn 5000 h))) (futures (fx- k 1) (force-even fs (mix h g)))))))

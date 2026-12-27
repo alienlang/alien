@@ -1,0 +1,20 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/probe.aln -- 20 rounds each of six heap scenarios for watch.aln, stock and ACR.
+;;; Usage: probe -- all | first
+
+(import gc_rounds :only (rounds))
+(import gc_waves :only (wave size-sweep))
+(import gc_graph :only (futures symbols))
+(import gc_large :only (large-cycles))
+(import gc_arena :only (arenas))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (rounds "sizes" (lambda ((k i64)) -> i64 (size-sweep 1 k)))
+  (if (equal (list-head-or (cli-args) "all") "first") nil
+    (progn
+      (rounds "waves" (lambda ((k i64)) -> i64 (wave k 250000)))
+      (rounds "futures" (lambda ((k i64)) -> i64 (futures 4 k)))
+      (rounds "symbols" (lambda ((k i64)) -> i64 (symbols 8 nil k)))
+      (rounds "large" (lambda ((k i64)) -> i64 (large-cycles 0 6 k)))
+      (rounds "arenas" (lambda ((k i64)) -> i64 !try (arenas 4 1 k)))))
+  (print "complete")
+  0)

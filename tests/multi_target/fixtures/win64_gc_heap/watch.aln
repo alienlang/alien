@@ -1,0 +1,144 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/watch.aln -- Windows only: start a probe and count its private memory with
+;;; VirtualQueryEx after each round. Address space that the runtime forgets to release does not show up in the working
+;;; set, so no limit on resident memory would find it. The probe is another process because an ACR program cannot call
+;;; Windows itself, and because it stands still while it waits for its next line.
+;;; Usage: watch -- steady | leak-reserve | leak-commit <program beside this one> [argument]. The two leaks are planted
+;;; in the probe after each round and must be reported, which tests the count.
+
+(extern-c c-query "VirtualQueryEx" ((h i64) (p i64) (info c-ptr) (n i64)) -> i64)
+(extern-c c-alloc "VirtualAllocEx" ((h i64) (p i64) (n i64) (kind u32) (prot u32)) -> i64)
+(extern-c c-pipe "CreatePipe" ((rd c-ptr) (wr c-ptr) (sa c-ptr) (size u32)) -> i32)
+(extern-c c-inherit "SetHandleInformation" ((h i64) (mask u32) (flags u32)) -> i32)
+(extern-c c-std "GetStdHandle" ((n i32)) -> i64)
+(extern-c c-read "ReadFile" ((h i64) (buf c-ptr) (size u32) (got c-ptr) (ov c-ptr)) -> i32)
+(extern-c c-write "WriteFile" ((h i64) (buf c-ptr) (size u32) (got c-ptr) (ov c-ptr)) -> i32)
+(extern-c c-close "CloseHandle" ((h i64)) -> i32)
+(extern-c c-mb "MultiByteToWideChar" ((cp u32) (flags u32) (s c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
+(extern-c c-create "CreateProcessW" ((app c-ptr) (cmd c-ptr) (ps c-ptr) (ts c-ptr) (inherit i32) (flags u32) (env c-ptr) (cwd c-ptr) (si c-ptr) (pi c-ptr)) -> i32)
+(extern-c c-wait "WaitForSingleObject" ((h i64) (ms u32)) -> u32)
+(extern-c c-code "GetExitCodeProcess" ((h i64) (code c-ptr)) -> i32)
+(extern-c c-kill "TerminateProcess" ((h i64) (code u32)) -> i32)
+(extern-c c-sleep "Sleep" ((ms u32)) -> void)
+
+;; The probe: its process, the end of its input that we write, the end of its output that we read, and a 4 KiB buffer.
+(struct Child (proc i64) (in i64) (out i64) (buf int))
+
+;; Private bytes committed and reserved, blocks (one per VirtualAlloc), and blocks without a single committed page.
+(struct Census (committed i64) (reserved i64) (blocks i64) (dead i64))
+
+;; An empty census.
+(def- none () -> Census (make-census 0 0 0 0))
+
+;; Count block own as dead when it is a block and none of its pages was committed.
+(def- close-block ((own i64) (live bool) (c Census)) -> Census
+  (if (or live (fx= own 0)) c (make-census (census-committed c) (census-reserved c) (census-blocks c) (fx+ (census-dead c) 1))))
+
+;; Add a private region of size bytes; new tells whether it starts a block.
+(def- add-region ((c Census) (size i64) (com bool) (new bool)) -> Census
+  (make-census (fx+ (census-committed c) (if com size 0)) (fx+ (census-reserved c) (if com 0 size))
+               (fx+ (census-blocks c) (if new 1 0)) (census-dead c)))
+
+;; Walk the address space of process h from p. info is a MEMORY_BASIC_INFORMATION: BaseAddress at 0, AllocationBase at 8,
+;; RegionSize at 24, State at 32 (4096 committed, 65536 free) and Type at 40 (131072 private). own is the block of the
+;; previous region, or 0, and live tells whether any of its pages is committed. The query fails past the last region.
+(def- walk ((h i64) (info int) (p i64) (own i64) (live bool) (c Census)) -> Census !ffi
+  (if (fx= (c-query h p info 48) 0) (close-block own live c)
+    (let* ((next (fx+ (ffi-read-i64 info 0) (ffi-read-i64 info 24))) (state (ffi-read-u32 info 32)) (com (fx= state 4096))
+           (block (if (and (not (fx= state 65536)) (fx= (ffi-read-u32 info 40) 131072)) (ffi-read-i64 info 8) 0)))
+      (cond
+        ((fx= block 0) (walk h info next 0 nil (close-block own live c)))
+        ((fx= block own) (walk h info next own (or live com) (add-region c (ffi-read-i64 info 24) com nil)))
+        (t (walk h info next block com (add-region (close-block own live c) (ffi-read-i64 info 24) com t)))))))
+
+;; Census of the probe once two in a row agree: an actor reports its end just before its memory goes. Give up after n.
+(def- settled ((c Child) (last Census) (n i64)) -> Census !ffi
+  (let ((now (walk (child-proc c) (child-buf c) 0 0 nil (none))))
+    (if (or (equal now last) (fx= n 0)) now (progn (c-sleep 20) (settled c now (fx- n 1))))))
+
+;; The larger value of each field.
+(def- most ((a Census) (b Census)) -> Census
+  (let ((mx (lambda ((x i64) (y i64)) -> i64 (if (fx> x y) x y))))
+    (make-census (mx (census-committed a) (census-committed b)) (mx (census-reserved a) (census-reserved b))
+                 (mx (census-blocks a) (census-blocks b)) (mx (census-dead a) (census-dead b)))))
+
+;; Text of a census for a failure.
+(def- text ((c Census)) -> str
+  (cat (str (census-committed c)) " committed, " (str (census-reserved c)) " reserved, " (str (census-blocks c)) " blocks, "
+       (str (census-dead c)) " without memory"))
+
+;; Next line of the probe without its newline, or "" when its output has ended.
+(def- next-line ((c Child) (acc str)) -> str !ffi
+  (cond
+    ((and (fx> (len acc) 0) (fx= (byte acc (fx- (len acc) 1)) 10)) (sub acc 0 (fx- (len acc) 1)))
+    ((fx<= (c-read (child-out c) (child-buf c) 2048 (ffi-ptr-add (child-buf c) 2048) 0) 0) "")
+    (t (next-line c (cat acc (ffi-read-str (child-buf c) (ffi-read-i32 (child-buf c) 2048)))))))
+
+;; Take memory in the probe that nobody returns: address space only, or 16 MiB with pages.
+(def- leak ((c Child) (kind str)) -> i64 !ffi
+  (cond ((equal kind "leak-reserve") (c-alloc (child-proc c) 0 65536 8192 4)) ((equal kind "leak-commit") (c-alloc (child-proc c) 0 16777216 12288 4)) (t 0)))
+
+;; Let the probe start its next round.
+(def- release ((c Child)) -> bool !ffi
+  (progn (ffi-write-u8 (child-buf c) 0 10) (fx> (c-write (child-in c) (child-buf c) 1 (ffi-ptr-add (child-buf c) 8) 0) 0)))
+
+;; Highest census after rounds i .. n - 1 of a scenario. The caller has read the line of round 0.
+(def- rounds ((c Child) (kind str) (name str) (i i64) (n i64) (top Census)) -> Census !ffi
+  (if (fx= i n) top
+    (let ((line (if (fx= i 0) name (next-line c ""))))
+      (if (equal line name) nil (error (cat "round " (str i) " of " name " ended with: " line)))
+      (let ((now (most top (settled c (none) 100))))
+        (leak c kind)
+        (if (release c) nil (error (cat "the probe is gone after round " (str i) " of " name)))
+        (rounds c kind name (fx+ i 1) n now)))))
+
+;; After eight rounds that shape the heap, the last eight may not need more than the four before them did, with room for
+;; one large buffer and a few small blocks, and no block may be left without memory. A leak in each round adds up.
+(def- steady ((c Child) (kind str) (name str)) -> bool (!io !ffi)
+  (let* ((_ (rounds c kind name 0 8 (none))) (a (rounds c kind name 8 12 (none))) (b (rounds c kind name 12 20 (none)))
+         (ok (and (fx<= (census-committed b) (fx+ (census-committed a) 33554432))
+                  (fx<= (fx+ (census-committed b) (census-reserved b)) (fx+ (fx+ (census-committed a) (census-reserved a)) 33554432))
+                  (fx<= (census-blocks b) (fx+ (census-blocks a) 6)) (fx= (census-dead b) 0))))
+    (if ok (print (cat name " is steady"))
+      (print (cat name " grows: " (text a) " after 12 rounds; " (text b) " after 20")))
+    ok))
+
+;; Watch each scenario that the probe announces until it is complete or one grows: a count over leaked blocks is slow.
+(def- watch ((c Child) (kind str)) -> bool (!io !ffi)
+  (let ((name (next-line c "")))
+    (cond
+      ((equal name "complete") t)
+      ((equal name "") (error "the probe ended early"))
+      (t (and (steady c kind name) (watch c kind))))))
+
+;; Start the probe with a pipe on each side. A name without a directory is first looked for beside this program. Offsets
+;; are those of STARTUPINFOW, which begins at 1024 in the buffer; the command line follows at 2048.
+(def- start ((line str)) -> Child !ffi
+  (let* ((buf (ffi-alloc-buf 4096)) (sa (ffi-ptr-add buf 64)) (si (ffi-ptr-add buf 1024)) (cmd (ffi-ptr-add buf 2048)))
+    (ffi-write-i32 sa 0 24)
+    (ffi-write-i32 sa 16 1)
+    (if (and (fx> (c-pipe buf (ffi-ptr-add buf 8) sa 4096) 0) (fx> (c-pipe (ffi-ptr-add buf 16) (ffi-ptr-add buf 24) sa 4096) 0)) nil (error "no pipes"))
+    (let* ((his-in (ffi-read-i64 buf 0)) (in (ffi-read-i64 buf 8)) (out (ffi-read-i64 buf 16)) (his-out (ffi-read-i64 buf 24)))
+      (c-inherit in 1 0)
+      (c-inherit out 1 0)
+      (ffi-write-i32 si 0 104)
+      (ffi-write-i32 si 60 256)
+      (ffi-write-i64 si 80 his-in)
+      (ffi-write-i64 si 88 his-out)
+      (ffi-write-i64 si 96 (c-std -12))
+      (if (and (fx> (c-mb 65001 8 line -1 cmd 1024) 0) (fx> (c-create 0 cmd 0 0 1 0 0 0 si (ffi-ptr-add buf 32)) 0)) nil
+        (error (cat "cannot start " line)))
+      (c-close his-in)
+      (c-close his-out)
+      (make-child (ffi-read-i64 buf 32) in out buf))))
+
+;; Exit status 0 only when every scenario is steady and the probe has ended well. It never outlives this program.
+(def xa-cli-main () -> i64 (!io !ffi !try)
+  (let* ((av (cli-args)) (c (start (cat (nth 1 av) " -- " (string-join (cdr (cdr av)) " ")))))
+    (unwind-protect
+      (cond
+        ((not (watch c (car av))) 1)
+        ((and (fx= (c-wait (child-proc c) 60000) 0) (fx> (c-code (child-proc c) (child-buf c)) 0) (fx= (ffi-read-i32 (child-buf c) 0) 0))
+         (print "complete")
+         0)
+        (t (error "the probe did not end well")))
+      (c-kill (child-proc c) 99))))

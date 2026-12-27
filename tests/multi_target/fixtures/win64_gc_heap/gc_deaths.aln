@@ -1,0 +1,28 @@
+;;; tests/multi_target/fixtures/win64_gc_heap/gc_deaths.aln -- actors that die with a full heap, by an error or a kill.
+;;; Shared by actors.aln and probe_actors.aln. ACR only.
+
+(module gc_deaths
+  (export take deaths)
+
+  (import acr_supervisor :as sup)
+  (import gc_common :only (mix need pattern churn))
+
+  ;; Next message within a minute, else an error that names the scenario.
+  (def take ((what str)) -> any !actors
+    (let ((m (recv-timeout 60000)))
+      (if (null m) (error (cat "no message: " what)) (cdr m))))
+
+  ;; Wait for 'go, then fail with 8 MiB of live objects, or wait to be killed with them.
+  (def- doomed ((p pid) (i i64)) -> any !actors
+    (let* ((_ (recv-match ('go t))) (v (i64-vec-make 524288 i)) (s (pattern i 4194304)) (g (churn 3000 i)))
+      (if (fx= (fxand i 1) 0)
+        (error (cat "planned failure " (str (fx+ (i64-vec-ref v 9) (len s)))))
+        (progn (send p (cons 'ready g)) (recv-match ('never (len s)))))))
+
+  ;; Actors i .. n - 1 die one after the other: even ones by an error, odd ones by a kill. Each starts only when it is
+  ;; monitored, because the notice for an actor that is already gone does not say how it died.
+  (def deaths ((me pid) (i i64) (n i64) (h i64)) -> i64 !actors
+    (if (fx= i n) h
+      (let* ((a (spawn doomed (list me i))) (_ (monitor a)) (_2 (send a 'go))
+             (_3 (if (fx= (fxand i 1) 1) (progn (take "ready") (sup/exit-actor a 'kill)) nil)) (d (take "down")))
+        (deaths me (fx+ i 1) n (need (and (eq (nth 0 d) 'down) (eq (nth 2 d) 'error)) "notice of a death" (mix h i)))))))
