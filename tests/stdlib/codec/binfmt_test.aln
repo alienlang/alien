@@ -1256,6 +1256,37 @@
              ((r/Some pr) (equal (pe/peaddrentry-name (car pr)) "static_data")) (_ nil))
            "pe static data without an auxiliary record stays in the index"))))
 
+;; Verifies that grouped section symbols never shadow an import slot. For a MinGW executable GNU objdump
+;; prints ".idata$5" and "fthunk" as "(ty    0)(scl   3) (nx 0) 0x00000000000001b8" beside the global
+;; __imp___C_specific_handler. The same tool shows the C variable mydata$x in section mydata as
+;; "(ty    0)(scl   3) (nx 0)" too, so only dotted names may be skipped.
+(def- test-pe-grouped-section-symbols ((fails (list str))) -> (list str)
+  (let* ((idata (pe/make-pesection ".idata" 4096 4096 4096 512 0 0 3221225536))
+         (mydata (pe/make-pesection "mydata" 512 8192 512 4608 0 0 3221225536))
+         (st (lambda ((nm str) (val i64) (sn i64) (ty i64)) -> pe/PeCoffSym (pe/make-pecoffsym 0 nm val sn ty 3 0)))
+         (gl (lambda ((nm str) (val i64)) -> pe/PeCoffSym (pe/make-pecoffsym 0 nm val 1 0 2 0)))
+         (syms (list (st ".idata$5" 440 1 0) (st "fthunk" 440 1 0) (gl "__imp___C_specific_handler" 440)
+                 (st ".idata$5" 448 1 0) (gl "__imp___getmainargs" 448)
+                 (st ".idata$4" 456 1 0) (st "hname" 456 1 0)
+                 (st ".idata$f" 464 1 32)
+                 (st "mydata$x" 8 2 0) (st "mydata" 16 2 0)))
+         (mk (lambda ((xs (list pe/PeCoffSym))) -> pe/PeFile
+               (pe/make-pefile nil 64 (pe/make-pecoffheader 34404 2 0 0 10 0 0) (r/None)
+                 (vec idata mydata) (vec) (r/None) (w/list-to-vec xs))))
+         (a (mk syms))
+         (b (mk (reverse syms)))
+         (is? (lambda ((pf pe/PeFile) (addr i64) (nm str)) -> bool
+                (match (pe/pe-lookup-addr pf addr)
+                  ((r/Some pr) (and (equal (pe/peaddrentry-name (car pr)) nm) (= (cdr pr) 0))) (_ nil))))
+         (both? (lambda ((addr i64) (nm str)) -> bool (and (is? a addr nm) (is? b addr nm)))))
+    (->> fails
+      (chk (both? 4536 "__imp___C_specific_handler") "pe __imp_ name wins over .idata$5 and fthunk")
+      (chk (both? 4544 "__imp___getmainargs") "pe __imp_ name wins over .idata$5")
+      (chk (both? 4552 "hname") "pe local label wins over .idata$4")
+      (chk (both? 4560 ".idata$f") "pe function with a dotted name stays in the index")
+      (chk (both? 8200 "mydata$x") "pe variable named like a group of an undotted section stays")
+      (chk (both? 8208 "mydata") "pe variable named like its undotted section stays"))))
+
 ;; Builds an ELF64 ET_REL object whose DWARF 5 .debug_line fields are all zero on disk, as gcc leaves
 ;; them; .rela.debug_line carries the string offsets and the set_address value (types t32/t64).
 (def- build-elf-obj-dwarf5 ((mach i64) (t32 i64) (t64 i64)) -> str
@@ -1334,7 +1365,8 @@
          (f10 (test-pe-aliased-exports f9))
          (f11 (test-elf-tls-lookup f10))
          (f12 (test-pe-section-symbol-lookup f11))
-         (f13 (test-elf-obj-dwarf5 f12)))
-    (if (null f13)
+         (f13 (test-elf-obj-dwarf5 f12))
+         (f14 (test-pe-grouped-section-symbols f13)))
+    (if (null f14)
       "ALL_TESTS_PASSED"
-      (cat "FAIL: " (string-join (reverse f13) "; ")))))
+      (cat "FAIL: " (string-join (reverse f14) "; ")))))

@@ -870,8 +870,16 @@
             (cons (make-peaddrentry (+ base (peexportfn-rva e)) (peexportfn-name e) 'export) acc)
             acc)))))
 
+  ;; True when nm names section sec itself (".text") or one of its groups (".idata$5"). Only dotted
+  ;; names count: C identifiers cannot start with a dot, but "mydata$x" can be a variable in "mydata".
+  (def- pe-section-sym-name? ((nm str) (sec str)) -> bool
+    (let ((n (len sec)))
+      (and (fx> n 0) (fx= (byte sec 0) 46) (fx>= (len nm) n)
+           (or (fx= (len nm) n) (fx= (byte nm n) 36))
+           (equal (sub nm 0 n) sec))))
+
   ;; Collect defined COFF symbols as PeAddrEntry records (addr = base + section-va + sym-value), skipping
-  ;; section definitions (STATIC, type 0, and either an auxiliary record or the section's own name,
+  ;; section definitions (STATIC, type 0, and either an auxiliary record or a section symbol's name,
   ;; since linkers strip some auxiliaries) so .text cannot shadow its first function.
   (def- collect-coff-addrs ((syms (vec PeCoffSym)) (secs (vec PeSection)) (base int)
                             (i i64) (acc (list PeAddrEntry))) -> (list PeAddrEntry)
@@ -883,7 +891,8 @@
              (sect-def (and (fx= sc 3) (fx= (pecoffsym-sym-type sym) 0)
                             (or (fx> (pecoffsym-num-aux sym) 0)
                                 (and (fx> sn 0) (fx<= sn (len secs))
-                                     (equal (pecoffsym-name sym) (pesection-name (at secs (fx- sn 1)))))))))
+                                     (pe-section-sym-name? (pecoffsym-name sym)
+                                       (pesection-name (at secs (fx- sn 1)))))))))
         (if (and (fx> sn 0) (fx<= sn (len secs)) (or (fx= sc 2) (fx= sc 3)) (not sect-def)
                  (fx> (len (pecoffsym-name sym)) 0))
           (let ((sva (pesection-virtual-address (at secs (fx- sn 1)))))
@@ -891,9 +900,17 @@
               (cons (make-peaddrentry (+ base (+ sva (pecoffsym-value sym))) (pecoffsym-name sym) 'coff) acc)))
           (collect-coff-addrs syms secs base (fx+ i 1) acc)))))
 
-  ;; Ordering comparator for PeAddrEntry (ascending address).
+  ;; True when e names an import address table slot ("__imp_ExitProcess").
+  (def- pe-imp-entry? ((e PeAddrEntry)) -> bool
+    (let ((nm (peaddrentry-name e)))
+      (and (fx> (len nm) 6) (equal (sub nm 0 6) "__imp_"))))
+
+  ;; Ordering comparator for PeAddrEntry (ascending address). At one address __imp_ names sort last, where
+  ;; lookup finds them, because import libraries also put a local "fthunk" label on a DLL's first slot.
   (def- pe-addr-le? ((a PeAddrEntry) (b PeAddrEntry)) -> bool
-    (<= (peaddrentry-addr a) (peaddrentry-addr b)))
+    (let ((va (peaddrentry-addr a))
+          (vb (peaddrentry-addr b)))
+      (or (< va vb) (and (= va vb) (or (pe-imp-entry? b) (not (pe-imp-entry? a)))))))
 
   ;; Build an O(log N) address lookup index across PE exports and defined COFF symbols.
   (def pe-build-addr-index ((pf PeFile)) -> PeAddrIndex
