@@ -37,7 +37,7 @@
       (t (transparent-slow im ch thr (fx+ x 1) y))))
 
   ;; Tests whether an alpha channel yields any transparent palette index after 8-bit conversion.
-  (def- transparent ((im img/Image) (ch i64) (_x i64) (_y i64)) -> bool
+  (def- transparent ((im img/Image) (ch i64)) -> bool
     (let ((d (img/image-depth im)) (nc (img/image-channels im)))
       (if (and (fx= d 8) (fx= (img/image-chunk-rows im) 0))
         (let* ((b (img/image-bytes im))
@@ -56,7 +56,7 @@
              (res/Err "gif: invalid frame dimensions or delay")
              (check-frames (cdr frames) (cdr delays) w h (fx- left 1)
                            (or clear (and (or (eq cs 'rgba) (eq cs 'gray-alpha))
-                                          (transparent im (fx- (img/image-channels im) 1) 0 0)))))))))
+                                          (transparent im (fx- (img/image-channels im) 1))))))))))
 
   ;; True iff two 256-entry RGB palettes are identical across all 256 slots.
   (def- same-pal? ((a i64-vec) (b i64-vec) (i i64)) -> bool
@@ -65,24 +65,12 @@
       ((not (fx= (i64-vec-ref a i) (i64-vec-ref b i))) nil)
       (t (same-pal? a b (fx+ i 1)))))
 
-  ;; Scans one differing row y of identical-palette index buffers to tighten [l..r) bounds.
-  (def- delta-row-same ((ci u8-vec) (pi u8-vec) (off i64) (x i64) (w i64) (l i64) (r i64)) -> (values i64 i64)
+  ;; Scans one row [p..end) of identical-palette index buffers, returning absolute [l..r) bounds with r = -1 on a match.
+  (def- delta-row-same ((ci u8-vec) (pi u8-vec) (p i64) (end i64) (l i64) (r i64)) -> (values i64 i64)
     (cond
-      ((fx>= x w) (values l r))
-      ((fx= (u8-vec-ref ci (fx+ off x)) (u8-vec-ref pi (fx+ off x)))
-       (delta-row-same ci pi off (fx+ x 1) w l r))
-      (t
-       (delta-row-same ci pi off (fx+ x 1) w (if (fx< x l) x l) (if (fx>= x r) (fx+ x 1) r)))))
-
-  ;; Fast delta bounding box when consecutive frames share the exact same palette (AVX2 u8-vec-eq-range skips unchanged rows).
-  (def- delta-same ((ci u8-vec) (pi u8-vec) (w i64) (h i64) (y i64) (l i64) (t0 i64) (r i64) (b i64)) -> Box
-    (if (fx= y h)
-      (if (fx= b 0) (make-box 0 0 1 1) (make-box l t0 r b))
-      (let ((off (fx* y w)))
-        (if (u8-vec-eq-range ci off pi off w)
-          (delta-same ci pi w h (fx+ y 1) l t0 r b)
-          (bind ((l1 i64) (r1 i64)) (delta-row-same ci pi off 0 w l r)
-            (delta-same ci pi w h (fx+ y 1) l1 (if (fx< y t0) y t0) r1 (fx+ y 1)))))))
+      ((fx>= p end) (values l r))
+      ((fx= (u8-vec-ref ci p) (u8-vec-ref pi p)) (delta-row-same ci pi (fx+ p 1) end l r))
+      (t (delta-row-same ci pi (fx+ p 1) end (if (fx< p l) p l) (fx+ p 1)))))
 
   ;; Scans one row [off..off+w) for differing palettes with 8 register params (zero stack spills / LICM cap).
   (def- delta-row-diff ((cp i64-vec) (ci u8-vec) (pp i64-vec) (pi u8-vec) (p i64) (end i64) (l i64) (r i64))
@@ -93,26 +81,27 @@
        (delta-row-diff cp ci pp pi (fx+ p 1) end l r))
       (t (delta-row-diff cp ci pp pi (fx+ p 1) end (if (fx< p l) p l) (fx+ p 1)))))
 
-  ;; General delta bounding box with hoisted palette and index vectors for differing local palettes.
-  (def- delta-diff ((cp i64-vec) (ci u8-vec) (pp i64-vec) (pi u8-vec) (w i64) (h i64) (y i64)
+  ;; Delta bounding box over all rows. The caller passes pp as cp itself when the palettes match, which lets this loop skip unchanged rows with u8-vec-eq-range and compare indices directly.
+  (def- delta-rows ((cp i64-vec) (ci u8-vec) (pp i64-vec) (pi u8-vec) (w i64) (h i64) (y i64)
                     (l i64) (t0 i64) (r i64) (b i64)) -> Box
     (if (fx= y h)
       (if (fx= b 0) (make-box 0 0 1 1) (make-box l t0 r b))
       (let ((off (fx* y w)))
-        (bind ((rl i64) (rr i64)) (delta-row-diff cp ci pp pi off (fx+ off w) (fx+ off w) -1)
-          (if (fx< rr 0)
-            (delta-diff cp ci pp pi w h (fx+ y 1) l t0 r b)
-            (let ((xl (fx- rl off)) (xr (fx- rr off)))
-              (delta-diff cp ci pp pi w h (fx+ y 1)
-                          (if (fx< xl l) xl l) (if (fx< y t0) y t0) (if (fx> xr r) xr r) (fx+ y 1))))))))
+        (if (and (eq cp pp) (u8-vec-eq-range ci off pi off w))
+          (delta-rows cp ci pp pi w h (fx+ y 1) l t0 r b)
+          (bind ((rl i64) (rr i64))
+              (if (eq cp pp) (delta-row-same ci pi off (fx+ off w) (fx+ off w) -1)
+                (delta-row-diff cp ci pp pi off (fx+ off w) (fx+ off w) -1))
+            (if (fx< rr 0)
+              (delta-rows cp ci pp pi w h (fx+ y 1) l t0 r b)
+              (let ((xl (fx- rl off)) (xr (fx- rr off)))
+                (delta-rows cp ci pp pi w h (fx+ y 1)
+                            (if (fx< xl l) xl l) (if (fx< y t0) y t0) (if (fx> xr r) xr r) (fx+ y 1)))))))))
 
   ;; Computes the minimal delta bounding box. An unchanged frame still emits a 1x1 image for its delay.
   (def- delta ((cur q/Quant) (prev q/Quant) (w i64) (h i64)) -> Box
-    (let ((cp (q/quant-palette cur)) (ci (q/quant-indices cur))
-          (pp (q/quant-palette prev)) (pi (q/quant-indices prev)))
-      (if (same-pal? cp pp 0)
-        (delta-same ci pi w h 0 w h 0 0)
-        (delta-diff cp ci pp pi w h 0 w h 0 0))))
+    (let* ((cp (q/quant-palette cur)) (pp (q/quant-palette prev)))
+      (delta-rows cp (q/quant-indices cur) (if (same-pal? cp pp 0) cp pp) (q/quant-indices prev) w h 0 w h 0 0)))
 
   ;; Extracts row-major indices for the checked delta rectangle via bulk row copies.
   (def- crop ((src u8-vec) (w i64) (box Box) (y i64) (i i64) (out !u8-vec)) -> u8-vec
