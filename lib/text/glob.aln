@@ -45,7 +45,8 @@
   ;; Compiled glob pattern holding brace-expanded branches, single-branch/fast-mode/word-reject metadata, and limits.
   ;; fast-mode packs (mode << 3) | flags (bit0=u32-pfx, bit1=u32-sfx, bit2=inline-direct in glob-matches?):
   ;; modes: 0=generic, 1=u32-pfx, 2=u32-sfx, 3=u16-sfx, 4=u32-pfx+sfx, 5/6=2B/1B-tail-mask, 7=u32-pfx+u16-sfx, 8=exact44,
-  ;; 9=exact-mid5 (head-u32=rb|(ri<<8)|(mln<<16), tail-u32=u32-0), 10=exact-head, 11=exact-tail-ns, 12=1/2-branch 3B sfx (folds 17), 13=2-branch 4B sfx, 14=exact-ht, 15/16=exact-tail4/head4.
+  ;; 9=exact-mid5 (head-u32=b0|b1<<8|ri<<16|mln<<24, tail-u32=u32-0), 10=exact-head, 11=exact-tail-ns,
+  ;; 12=1/2-branch 3B sfx (head-u32=s0|s1<<24), 13=2-branch 4B sfx, 14=exact-ht, 15/16=exact-tail4/head4, 17=**/?.EXT, 18=pfx+cls+*+sfx, 19=**/DIR/*.EXT.
   (struct Glob
     (pattern str) (branches (vec GlobBranch)) (single (? GlobBranch)) (common-pfx str) (common-b0 i64)
     (min-len i64) (tail-lo i64) (tail-hi i64)
@@ -103,9 +104,11 @@
   ;; Unboxed u64 SWAR zero-byte detector: non-zero iff any of the 8 bytes in w is 0.
   (defmacro u64-has-zero (w)
     `(u64-and (u64-zraw ,w) 9259542123273814144))
+  ;; Unboxed u64 SWAR raw zero-byte OR across two 8-byte words s[a..a+8) and s[b..b+8).
+  (defmacro nul-2w-raw (s a b) `(u64-or (u64-zraw (bytes-u64-at ,s ,a)) (u64-zraw (bytes-u64-at ,s ,b))))
   ;; Returns true when either 8-byte word at s[a..a+8) or s[b..b+8) contains a NUL byte (1-copy compact Wasm32, inline -O2).
   (def- has-nul-2w? ((s str) (a i64) (b i64)) -> bool
-    (not (u64= (u64-and (u64-or (u64-zraw (bytes-u64-at s a)) (u64-zraw (bytes-u64-at s b))) 9259542123273814144) 0)))
+    (not (u64= (u64-and (nul-2w-raw s a b) 9259542123273814144) 0)))
   ;; 16-byte unboxed u64 SWAR loop checking s[i..end) for any NUL byte (caller guarantees end >= 33 -> end - 16 >= 0).
   (def- has-nul-swar8? ((s str) (i i64) (end i64)) -> bool
     (cond
@@ -115,12 +118,12 @@
   ;; Cold NUL checker for strings > 48 bytes (tail-called from no-nul? so no-nul? stays 100% frameless!).
   (def- no-nul-long? ((s str) (n i64)) -> bool
     (if (fx> n 64) (fx< (bytes-find-byte s 0 0) 0) (not (has-nul-swar8? s 0 n))))
-  ;; Returns true when string s contains NO embedded NUL byte (100% frameless for <=48B; tail-calls no-nul-long? >48B).
+  ;; Returns true when string s contains NO embedded NUL byte (100% frameless 1-branch SWAR for <=48B; tail-calls >48B).
   (def- no-nul? ((s str)) -> bool
     (let ((n (len s)))
       (cond ((fx= n 0) t) ((fx> n 48) (no-nul-long? s n))
-            ((fx>= n 33) (not (or (has-nul-2w? s 0 8) (has-nul-2w? s 16 24) (has-nul-2w? s (fx- n 16) (fx- n 8)))))
-            ((fx>= n 17) (not (or (has-nul-2w? s 0 8) (has-nul-2w? s (fx- n 16) (fx- n 8)))))
+            ((fx>= n 33) (u64= (u64-and (u64-or (u64-or (nul-2w-raw s 0 8) (nul-2w-raw s 16 24)) (nul-2w-raw s (fx- n 16) (fx- n 8))) 9259542123273814144) 0))
+            ((fx>= n 17) (u64= (u64-and (u64-or (nul-2w-raw s 0 8) (nul-2w-raw s (fx- n 16) (fx- n 8))) 9259542123273814144) 0))
             ((fx>= n 8) (not (has-nul-2w? s 0 (fx- n 8))))
             ((fx>= n 4)
              (let ((w0 (bytes-u32-at s 0)) (w1 (bytes-u32-at s (fx- n 4))))
@@ -651,45 +654,47 @@
              (if (u64= m 0) (last-slash-in s lo (fx- j 8)) (fx- j (fxshr (i64-clz m) 3)))))
           (t (last-slash-scalar s lo j))))
 
-  ;; Standard ASCII path-byte rarity rank (lower = rarer; '/', '_', '-', '.', digits & common path letters ranked high).
+  ;; Standard ASCII path-byte rarity rank for 2-byte pair scoring (lower = rarer; '/' ranked high; '_', '.', '-' selective in pairs).
   (def- path-byte-rank ((b i64)) -> i64
-    (cond
-      ((or (fx= b 47) (fx= b 95) (fx= b 46) (fx= b 45)) 99)
-      ((and (fx>= b 48) (fx<= b 57)) 40)
-      ((or (fx= b 101) (fx= b 115) (fx= b 116) (fx= b 114) (fx= b 105) (fx= b 110) (fx= b 97) (fx= b 111)) 8)
-      ((or (fx= b 99) (fx= b 100) (fx= b 108) (fx= b 117) (fx= b 112)) 6)
-      ((or (fx= b 109) (fx= b 98) (fx= b 102) (fx= b 103) (fx= b 104)) 4)
-      ((and (fx>= b 97) (fx<= b 122)) 2)
-      (t 1)))
+    (cond ((fx= b 47) 99)
+          ((and (fx>= b 48) (fx<= b 57)) 40)
+          ((or (fx= b 101) (fx= b 115) (fx= b 116) (fx= b 114) (fx= b 105) (fx= b 110) (fx= b 97) (fx= b 111)) 8)
+          ((or (fx= b 99) (fx= b 100) (fx= b 108) (fx= b 117) (fx= b 112)) 6)
+          ((or (fx= b 95) (fx= b 46) (fx= b 45)) 5)
+          ((or (fx= b 109) (fx= b 98) (fx= b 102) (fx= b 103) (fx= b 104)) 4)
+          ((and (fx>= b 97) (fx<= b 122)) 2) (t 1)))
 
-  ;; Picks rarest byte position ri in ml[0..lim] (lim = min(mln-8, 31) so i+ri+8 <= plen), packed as (rb | (ri << 8)).
-  (def- pick-rare-byte ((ml str) (i i64) (lim i64) (best-i i64) (best-r i64)) -> i64
-    (if (fx> i lim) (fxor (byte ml best-i) (fxshl best-i 8))
-      (let ((r (path-byte-rank (byte ml i))))
-        (if (fx< r best-r) (pick-rare-byte ml (fx+ i 1) lim i r) (pick-rare-byte ml (fx+ i 1) lim best-i best-r)))))
+  ;; Picks rarest adjacent 2-byte pair position ri in ml[0..lim] (lim = min(mln-9, 31)), packed as b0 | (b1<<8) | (ri<<16).
+  (def- pick-rare-pair ((ml str) (i i64) (lim i64) (best-i i64) (best-r i64)) -> i64
+    (if (fx> i lim) (fxor (byte ml best-i) (fxor (fxshl (byte ml (fx+ best-i 1)) 8) (fxshl best-i 16)))
+      (let ((r (fx+ (path-byte-rank (byte ml i)) (path-byte-rank (byte ml (fx+ i 1))))))
+        (if (fx< r best-r) (pick-rare-pair ml (fx+ i 1) lim i r) (pick-rare-pair ml (fx+ i 1) lim best-i best-r)))))
 
-  ;; Cold verification helper for mode-9 candidate matches (called on hits only so find-mid5-loop stays lean!).
-  (def- match-mode9-hit ((g Glob) (s str) (f i64) (max-p i64) (pack i64)) -> bool
-    (let ((sbr (glob-single g)) (ri (fxand (fxshr pack 8) 255)))
-      (if (null sbr) nil
-        (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)))
-          (if (lit-eq-at? s f ml mln) (no-nul? s)
-            (find-mid5-loop g s (fx+ (fx+ f 1) ri) max-p pack))))))
+  ;; De-Morgan unboxed u64 7-byte SWAR 2-byte pair detector: 1 load, 1 u64-zraw, 0 imul, 2 scratch regs!
+  ;; Byte k of ((w ^ bc0) | ((w >> 8) ^ bc1)) is 0 iff s[p+k]==b0 AND s[p+k+1]==b1 (mask lanes 0..6 with 0x0080808080808080).
+  (defmacro u64-pair7 (s p bc0 bc1)
+    `(let ((up--w (bytes-u64-at ,s ,p)))
+       (u64-zraw (u64-or (u64-xor up--w ,bc0) (u64-xor (u64-shr up--w 8) ,bc1)))))
 
-  ;; 5-GP-param 8B u64 SWAR segment-aligned loop for mode-9 (**/LIT/**, mln >= 8; tail-called from frameless match-mode9!).
-  ;; pack = rb:8 | (ri:8 << 8) | (u32_0:32 << 16); p starts at ri and scans through max-p = (plen - mln) + ri.
-  (def- find-mid5-loop ((g Glob) (s str) (p i64) (max-p i64) (pack i64)) -> bool
+  ;; 1-copy compact helper (inlineable at x86-64 -O2, 1 copy in Wasm32) returning first 2-byte pair hit offset in s[p..p+7), or -1.
+  (def- pair7-hit ((s str) (p i64) (bc0 i64) (bc1 i64)) -> i64
+    (let ((m (u64-and (u64-pair7 s p bc0 bc1) 36170086419038336)))
+      (if (u64= m 0) -1 (fx+ p (fxshr (i64-ctz m) 3)))))
+
+  ;; Cold verification helper for mode-9 candidate matches (called on rare 2-byte pair hits only!).
+  (def- match-mode9-hit ((g Glob) (s str) (hp i64) (max-p i64) (ri i64)) -> bool
+    (if (fx> hp max-p) nil
+      (let ((f (fx- hp ri)) (sbr (glob-single g)))
+        (if (and (fx>= f 0) (fx= (bytes-u32-at s f) (glob-tail-u32 g)) (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))
+                 (not (null sbr)) (let ((ml (globbranch-mid-lit sbr))) (lit-eq-at? s f ml (string-length ml))))
+          (no-nul? s)
+          (find-mid5-loop g s (fx+ hp 1) max-p ri)))))
+
+  ;; 5-GP-param 7B/iter u64 2-byte pair SWAR loop for mode-9 (**/LIT/**, mln >= 8; handles hits & span >= 28; 1 load/7B, 0 imul!).
+  (def- find-mid5-loop ((g Glob) (s str) (p i64) (max-p i64) (ri i64)) -> bool
     (if (fx> p max-p) nil
-      (let ((m0 (u64-has-zero (u64-xor (bytes-u64-at s p) (u64* 72340172838076673 (fxand pack 255))))))
-        (if (u64= m0 0)
-          (find-mid5-loop g s (fx+ p 8) max-p pack)
-          (let ((hp (fx+ p (fxshr (i64-ctz m0) 3))))
-            (if (fx> hp max-p) nil
-              (let ((f (fx- hp (fxand (fxshr pack 8) 255))))
-                (if (and (fx= (bytes-u32-at s f) (fxshr pack 16))
-                         (or (fx= f 0) (fx= (byte s (fx- f 1)) 47)))
-                  (match-mode9-hit g s f max-p pack)
-                  (find-mid5-loop g s (fx+ hp 1) max-p pack)))))))))
+      (let ((hp (pair7-hit s p (glob-tail-lo g) (glob-tail-hi g))))
+        (if (fx< hp 0) (find-mid5-loop g s (fx+ p 7) max-p ri) (match-mode9-hit g s hp max-p ri)))))
 
   ;; Returns true when folded byte target appears at least once in s[i..end).
   (def- range-has-byte? ((s str) (i i64) (end i64) (target i64) (icase bool)) -> bool
@@ -931,49 +936,30 @@
 
   ;; Computes minimum match length and 95-bit printable-ASCII last-byte mask (lo: 32..81, hi: 82..126; lo=-1 disables)
   ;; across all branches so glob-matches? rejects non-matching paths in O(1) before entering match-branch-range.
-  (def- branches-fast-meta ((brs (vec GlobBranch)) (i i64) (nb i64) (icase bool)
-                            (ml i64) (tlo i64) (thi i64)) -> (values i64 i64 i64)
-    (if (fx>= i nb)
-      (values ml tlo thi)
-      (let* ((br (vec-ref brs i))
-             (k (globbranch-kind br))
-             (bml (globbranch-min-len br))
-             (ml2
-               (cond
-                 ((fx= k 0) ml)
-                 ((fx< bml ml) bml)
-                 (t ml))))
+  (def- branches-fast-meta ((brs (vec GlobBranch)) (i i64) (nb i64) (icase bool) (ml i64) (tlo i64) (thi i64)) -> (values i64 i64 i64)
+    (if (fx>= i nb) (values ml tlo thi)
+      (let* ((br (vec-ref brs i)) (k (globbranch-kind br)) (bml (globbranch-min-len br))
+             (ml2 (cond ((fx= k 0) ml) ((fx< bml ml) bml) (t ml))))
         (if (or icase (fx< tlo 0) (fx= k 0))
           (branches-fast-meta brs (fx+ i 1) nb icase ml2 (if (fx= k 0) tlo -1) thi)
-          (let ((lb (cond
-                      ((fx>= k 2) (globbranch-tail-last br))
-                      ((and (fx= k 1) (fx> (len (globbranch-lit br)) 0))
-                       (let ((lit (globbranch-lit br))) (byte lit (fx- (len lit) 1))))
-                      (t -1))))
-            (if (or (fx< lb 32) (fx> lb 126))
-              (branches-fast-meta brs (fx+ i 1) nb icase ml2 -1 0)
+          (let ((lb (cond ((fx>= k 2) (globbranch-tail-last br))
+                          ((and (fx= k 1) (fx> (len (globbranch-lit br)) 0)) (let ((lit (globbranch-lit br))) (byte lit (fx- (len lit) 1))))
+                          (t -1))))
+            (if (or (fx< lb 32) (fx> lb 126)) (branches-fast-meta brs (fx+ i 1) nb icase ml2 -1 0)
               (let ((idx (fx- lb 32)))
-                (if (fx< idx 50)
-                  (branches-fast-meta brs (fx+ i 1) nb icase ml2 (fxor tlo (fxshl 1 idx)) thi)
+                (if (fx< idx 50) (branches-fast-meta brs (fx+ i 1) nb icase ml2 (fxor tlo (fxshl 1 idx)) thi)
                   (branches-fast-meta brs (fx+ i 1) nb icase ml2 tlo (fxor thi (fxshl 1 (fx- idx 50))))))))))))
 
   ;; Computes 95-bit printable-ASCII penultimate-byte mask across branches when every branch has >= 2 literal tail bytes.
   (def- branches-tail2-mask ((brs (vec GlobBranch)) (i i64) (nb i64) (lo i64) (hi i64)) -> (values i64 i64)
-    (if (fx>= i nb)
-      (values lo hi)
-      (let* ((br (vec-ref brs i))
-             (k (globbranch-kind br))
-             (lit (cond ((fx>= k 2) (globbranch-tail-lit br)) ((fx= k 1) (globbranch-lit br)) (t "")))
-             (ln (len lit)))
-        (cond
-          ((fx= k 0) (branches-tail2-mask brs (fx+ i 1) nb lo hi))
-          ((fx< ln 2) (values -1 0))
-          (t
-           (let ((idx (fx- (byte lit (fx- ln 2)) 32)))
-             (cond
-               ((or (fx< idx 0) (fx>= idx 95)) (values -1 0))
-               ((fx< idx 50) (branches-tail2-mask brs (fx+ i 1) nb (fxor lo (fxshl 1 idx)) hi))
-               (t (branches-tail2-mask brs (fx+ i 1) nb lo (fxor hi (fxshl 1 (fx- idx 50))))))))))))
+    (if (fx>= i nb) (values lo hi)
+      (let* ((br (vec-ref brs i)) (k (globbranch-kind br))
+             (lit (cond ((fx>= k 2) (globbranch-tail-lit br)) ((fx= k 1) (globbranch-lit br)) (t ""))) (ln (len lit)))
+        (cond ((fx= k 0) (branches-tail2-mask brs (fx+ i 1) nb lo hi)) ((fx< ln 2) (values -1 0))
+              (t (let ((idx (fx- (byte lit (fx- ln 2)) 32)))
+                   (cond ((or (fx< idx 0) (fx>= idx 95)) (values -1 0))
+                         ((fx< idx 50) (branches-tail2-mask brs (fx+ i 1) nb (fxor lo (fxshl 1 idx)) hi))
+                         (t (branches-tail2-mask brs (fx+ i 1) nb lo (fxor hi (fxshl 1 (fx- idx 50))))))))))))
 
   ;; Packs a printable-ASCII-only 256-bit class cid into 95-bit (values lo hi) for mask95-miss!, or (-1, 0) if non-ASCII/empty.
   (def- class-to-mask95 ((classes i64-vec) (cid i64)) -> (values i64 i64)
@@ -1064,16 +1050,21 @@
                               (fmode (fxor (fxshl (if (fx= fmode0 20) 12 fmode0) 3) fflags))
                               (m9r (if (and (fx= fmode0 9) (not (null single)))
                                      (let* ((ml9 (globbranch-mid-lit single)) (mln9 (len ml9)))
-                                       (if (fx>= mln9 8) (let ((r (fx- mln9 8))) (pick-rare-byte ml9 0 (if (fx< r 31) r 31) 0 100)) -1)) -1))
+                                       (if (and (fx>= mln9 8) (fx<= mln9 65535))
+                                         (let ((r (fx- mln9 8))) (pick-rare-pair ml9 0 (if (fx< r 31) r 31) 0 999)) -1)) -1))
+                              (m9-ok (and (fx= fmode0 9) (fx>= m9r 0) (fx< (fxand m9r 255) 128) (fx< (fxand (fxshr m9r 8) 255) 128)))
                               (hw (cond
-                                    ((fx= fmode0 20) (fxor (bytes-u16-at tl0 0) (fxshl (byte tl0 2) 16)))
-                                    ((fx= fmode0 12) (let ((s0 (globbranch-tail-lit (vec-ref br-vec 0)))) (fxor (bytes-u16-at s0 0) (fxshl (byte s0 2) 16))))
+                                    ((fx= fmode0 20) (let ((s0 (fxor (bytes-u16-at tl0 0) (fxshl (byte tl0 2) 16)))) (fxor s0 (fxshl s0 24))))
+                                    ((fx= fmode0 12)
+                                     (let* ((s0 (globbranch-tail-lit (vec-ref br-vec 0))) (s1 (globbranch-tail-lit (vec-ref br-vec 1)))
+                                            (w0 (fxor (bytes-u16-at s0 0) (fxshl (byte s0 2) 16)))
+                                            (w1 (fxor (bytes-u16-at s1 0) (fxshl (byte s1 2) 16))))
+                                       (fxor w0 (fxshl w1 24))))
                                     ((fx= fmode0 13) (bytes-u32-at (globbranch-tail-lit (vec-ref br-vec 0)) 0))
-                                    ((fx= fmode0 9) (if (and (fx>= m9r 0) (not (null single))) (fxor m9r (fxshl (len (globbranch-mid-lit single)) 16)) -1))
+                                    ((fx= fmode0 9) (if (and m9-ok (not (null single)))
+                                                      (fxor (fxand (fxshr m9r 16) 255) (fxshl (len (globbranch-mid-lit single)) 8)) -1))
                                     (t hu32)))
                               (tw (cond
-                                    ((fx= fmode0 20) (fxor (bytes-u16-at tl0 0) (fxshl (byte tl0 2) 16)))
-                                    ((fx= fmode0 12) (let ((s1 (globbranch-tail-lit (vec-ref br-vec 1)))) (fxor (bytes-u16-at s1 0) (fxshl (byte s1 2) 16))))
                                     ((fx= fmode0 13) (bytes-u32-at (globbranch-tail-lit (vec-ref br-vec 1)) 0))
                                     ((and (fx= fmode0 9) (not (null single)))
                                      (let ((ml9 (globbranch-mid-lit single))) (if (fx>= (len ml9) 8) (bytes-u32-at ml9 0) -1)))
@@ -1081,10 +1072,11 @@
                                     ((and m14-dir (fx= tln 3)) (fxor (bytes-u16-at tl0 0) (fxshl (byte tl0 2) 16)))
                                     ((or (fx= fmode0 3) (fx= fmode0 7) (and (fx= fmode0 14) (fx< tu32 0))) tu16)
                                     (t tu32)))
-                              (ftlo (cond (m10-dir (fx- hln 4)) (m14-dir tln) (t tlo)))
+                              (ftlo (cond (m9-ok (fx* (fxand m9r 255) 282578800148737)) (m10-dir (fx- hln 4)) (m14-dir tln) (t tlo)))
+                              (fthi (if m9-ok (fx* (fxand (fxshr m9r 8) 255) 282578800148737) thi0))
                               (ft2lo (cond ((fx= fmode0 18) c18-lo) (m14-dir hln) (t t2lo)))
                               (ft2hi (cond ((fx= fmode0 18) c18-hi) (m14-dir (bytes-u32-at hl0 (fx- hln 4))) (t t2hi0))))
-                         (res/Ok (make-glob pattern br-vec single cpfx cb0 ml ftlo thi0 fmode hw tw ft2lo ft2hi
+                         (res/Ok (make-glob pattern br-vec single cpfx cb0 ml ftlo fthi fmode hw tw ft2lo ft2hi
                                             max-path icase lit-sep))))))))))))))
 
   ;; Compiles a glob pattern with custom clamped GlobOpts.
@@ -1142,76 +1134,76 @@
 
   ;; Non-acyclic secondary matcher after glob-matches? inline u32 head/tail prechecks pass (keeps glob-matches? tiny & inlineable!).
   (def- glob-matches-rest ((g Glob) (path str) (plen i64) (mode i64)) -> bool
-    (if (fx< plen 0)
-      (glob-matches-rest g path plen mode)
-      (let ((ok-fast
-              (case mode
-                ((2 3)
-                 (let ((sbr (glob-single g)))
-                   (if (and (not (null sbr)) (fx= (globbranch-head-len sbr) 0))
-                     (let* ((tl (globbranch-tail-lit sbr)) (tll (string-length tl)) (tlen (globbranch-tail-len sbr))
-                            (mk (globbranch-mid-kind sbr)) (e (fx- plen tll)))
-                       (cond
-                         ((and (fx= tll tlen) (or (and (fx= mode 2) (fx>= tll 4)) (and (fx= mode 3) (fx= tll 3))))
-                          (cond
-                            ((and (fx= mode 2) (fx> tll 4) (not (lit-eq-at? path e tl tll))) 0)
-                            ((and (fx= mode 3) (not (fx= (byte path e) (byte tl 0)))) 0)
-                            ((fx= mk 6)
-                             (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (ls (last-slash-in path 0 (fx- e 1)))
-                                    (seg0 (if (fx< ls 0) 0 (fx+ ls 1))))
-                               (if (and (fx>= (fx- e seg0) mln) (if (fx= mln 1) (fx= (byte path seg0) (byte ml 0)) (lit-eq-at? path seg0 ml mln))) 2 0)))
-                            ((fx= mk 7)
-                             (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)))
-                               (if (and (fx>= e mln) (if (fx= mln 1) (fx= (byte path 0) (byte ml 0)) (lit-eq-at? path 0 ml mln))
-                                        (no-slash-no-nul? path mln e)) 3
-                                 (let ((ls (last-slash-in path 0 (fx- e 1))))
-                                   (if (fx< ls 0) 0
-                                     (let ((pos (fx- (fx+ ls 1) mln)))
-                                       (if (and (fx>= pos 0) (or (fx= pos 0) (fx= (byte path (fx- pos 1)) 47))
-                                                (if (fx= mln 1) (fx= (byte path pos) (byte ml 0)) (lit-eq-at? path pos ml mln))) 2 0)))))))
-                            (t 1)))
-                         (t 1)))
-                     1)))
-                (14 (let ((sbr (glob-single g)))
-                      (if (null sbr) 0
-                        (let* ((hl (globbranch-head-lit sbr)) (hll (string-length hl))
-                               (tl (globbranch-tail-lit sbr)) (tll (string-length tl)))
-                          (if (and (or (fx>= tll 4) (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)))
-                                   (or (fx= hll 4) (lit-eq-at? path 0 hl hll))
-                                   (or (fx= tll 2) (fx= tll 4) (lit-eq-at? path (fx- plen tll) tl tll))
-                                   (no-slash-range? path hll (fx- plen tll))) 2 0)))))
-                (10 (let ((sbr (glob-single g)))
-                      (if (null sbr) 0
-                        (let* ((hl (globbranch-head-lit sbr)) (hll (string-length hl)))
-                          (if (lit-eq-at? path 0 hl hll) 2 0)))))
-                (11 (let ((sbr (glob-single g)))
-                      (if (null sbr) 0
-                        (let* ((tl (globbranch-tail-lit sbr)) (tll (string-length tl)))
-                          (if (and (cond ((fx= tll 4) t) ((fx<= tll 8) (fx= (bytes-u32-at path (fx- plen tll)) (bytes-u32-at tl 0)))
-                                         (t (lit-eq-at? path (fx- plen tll) tl tll)))
-                                   (no-slash-range? path 0 (fx- plen tll))) 2 0)))))
-                (9 (let ((sbr (glob-single g)))
+    (cond
+      ((fx< plen 0) (glob-matches-rest g path plen mode))
+      ((or (fx= mode 2) (fx= mode 3))
+       (let ((sbr (glob-single g)))
+         (if (and (not (null sbr)) (fx= (globbranch-head-len sbr) 0))
+           (let* ((tl (globbranch-tail-lit sbr)) (tll (string-length tl)) (tlen (globbranch-tail-len sbr))
+                  (mk (globbranch-mid-kind sbr)) (e (fx- plen tll)))
+             (cond
+               ((not (and (fx= tll tlen) (if (fx= mode 2) (fx>= tll 4) (fx= tll 3)))) (glob-match-slow g path plen))
+               ((if (fx= mode 2) (and (fx> tll 4) (not (lit-eq-at? path e tl tll))) (not (fx= (byte path e) (byte tl 0)))) nil)
+               ((fx= mk 7)
+                (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)))
+                  (if (and (fx>= e mln) (if (fx= mln 1) (fx= (byte path 0) (byte ml 0)) (lit-eq-at? path 0 ml mln))
+                           (no-slash-no-nul? path mln e)) t
+                    (let ((ls (last-slash-in path 0 (fx- e 1))))
+                      (if (fx< ls 0) nil
+                        (let ((pos (fx- (fx+ ls 1) mln)))
+                          (if (and (fx>= pos 0) (or (fx= pos 0) (fx= (byte path (fx- pos 1)) 47))
+                                   (if (fx= mln 1) (fx= (byte path pos) (byte ml 0)) (lit-eq-at? path pos ml mln)))
+                            (no-nul? path) nil)))))))
+               ((fx= mk 6)
+                (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)) (ls (last-slash-in path 0 (fx- e 1)))
+                       (seg0 (if (fx< ls 0) 0 (fx+ ls 1))))
+                  (if (and (fx>= (fx- e seg0) mln) (if (fx= mln 1) (fx= (byte path seg0) (byte ml 0)) (lit-eq-at? path seg0 ml mln)))
+                    (no-nul? path) nil)))
+               (t (glob-match-slow g path plen))))
+           (glob-match-slow g path plen))))
+      (t
+       (let ((ok-fast
+               (case mode
+                 (14 (let ((sbr (glob-single g)))
                      (if (null sbr) 0
-                       (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)))
-                         (if (fx< plen mln) 0
-                           (let ((f (string-find path ml 0)))
-                             (cond ((fx< f 0) 0) ((or (fx= f 0) (fx= (byte path (fx- f 1)) 47)) 2)
-                                   (t (if (fx>= (string-find path (globbranch-mid-lit2 sbr) f) 0) 2 0)))))))))
-                (7 (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) 1 0))
-                (1 (let ((tlo (glob-tail-lo g)))
-                     (if (or (fx< tlo 0)
-                             (let ((t2lo (glob-tail2-lo g)))
-                               (if (fx>= t2lo 0)
-                                 (let ((w16 (bytes-u16-at path (fx- plen 2))))
-                                   (and (not (mask95-miss! (fxshr w16 8) tlo (glob-tail-hi g)))
-                                        (not (mask95-miss! (fxand w16 255) t2lo (glob-tail2-hi g)))))
-                                 (not (mask95-miss! (byte path (fx- plen 1)) tlo (glob-tail-hi g)))))) 1 0)))
-                (5 (let ((w16 (bytes-u16-at path (fx- plen 2))))
-                     (if (and (not (mask95-miss! (fxshr w16 8) (glob-tail-lo g) (glob-tail-hi g)))
-                              (not (mask95-miss! (fxand w16 255) (glob-tail2-lo g) (glob-tail2-hi g)))) 1 0)))
-                (6 (if (and (fx> plen 0) (not (mask95-miss! (byte path (fx- plen 1)) (glob-tail-lo g) (glob-tail-hi g)))) 1 0))
-                (else (let ((cb0 (glob-common-b0 g))) (if (or (fx< cb0 0) (and (fx> plen 0) (fx= (byte path 0) cb0))) 1 0))))))
-        (cond ((fx= ok-fast 0) nil) ((fx= ok-fast 3) t) ((fx= ok-fast 2) (no-nul? path)) (t (glob-match-slow g path plen))))))
+                       (let* ((hl (globbranch-head-lit sbr)) (hll (string-length hl))
+                              (tl (globbranch-tail-lit sbr)) (tll (string-length tl)))
+                         (if (and (or (fx>= tll 4) (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)))
+                                  (or (fx= hll 4) (lit-eq-at? path 0 hl hll))
+                                  (or (fx= tll 2) (fx= tll 4) (lit-eq-at? path (fx- plen tll) tl tll))
+                                  (no-slash-range? path hll (fx- plen tll))) 2 0)))))
+               (10 (let ((sbr (glob-single g)))
+                     (if (null sbr) 0
+                       (let* ((hl (globbranch-head-lit sbr)) (hll (string-length hl)))
+                         (if (lit-eq-at? path 0 hl hll) 2 0)))))
+               (11 (let ((sbr (glob-single g)))
+                     (if (null sbr) 0
+                       (let* ((tl (globbranch-tail-lit sbr)) (tll (string-length tl)))
+                         (if (and (cond ((fx= tll 4) t) ((fx<= tll 8) (fx= (bytes-u32-at path (fx- plen tll)) (bytes-u32-at tl 0)))
+                                        (t (lit-eq-at? path (fx- plen tll) tl tll)))
+                                  (no-slash-range? path 0 (fx- plen tll))) 2 0)))))
+               (9 (let ((sbr (glob-single g)))
+                    (if (null sbr) 0
+                      (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)))
+                        (if (fx< plen mln) 0
+                          (let ((f (string-find path ml 0)))
+                            (cond ((fx< f 0) 0) ((or (fx= f 0) (fx= (byte path (fx- f 1)) 47)) 2)
+                                  (t (if (fx>= (string-find path (globbranch-mid-lit2 sbr) f) 0) 2 0)))))))))
+               (7 (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) 1 0))
+               (1 (let ((tlo (glob-tail-lo g)))
+                    (if (or (fx< tlo 0)
+                            (let ((t2lo (glob-tail2-lo g)))
+                              (if (fx>= t2lo 0)
+                                (let ((w16 (bytes-u16-at path (fx- plen 2))))
+                                  (and (not (mask95-miss! (fxshr w16 8) tlo (glob-tail-hi g)))
+                                       (not (mask95-miss! (fxand w16 255) t2lo (glob-tail2-hi g)))))
+                                (not (mask95-miss! (byte path (fx- plen 1)) tlo (glob-tail-hi g)))))) 1 0)))
+               (5 (let ((w16 (bytes-u16-at path (fx- plen 2))))
+                    (if (and (not (mask95-miss! (fxshr w16 8) (glob-tail-lo g) (glob-tail-hi g)))
+                             (not (mask95-miss! (fxand w16 255) (glob-tail2-lo g) (glob-tail2-hi g)))) 1 0)))
+               (6 (if (and (fx> plen 0) (not (mask95-miss! (byte path (fx- plen 1)) (glob-tail-lo g) (glob-tail-hi g)))) 1 0))
+               (else (let ((cb0 (glob-common-b0 g))) (if (or (fx< cb0 0) (and (fx> plen 0) (fx= (byte path 0) cb0))) 1 0))))))
+         (cond ((fx= ok-fast 0) nil) ((fx= ok-fast 3) t) ((fx= ok-fast 2) (no-nul? path)) (t (glob-match-slow g path plen)))))))
 
   ;; Frameless mode-14 matcher for 4..8B prefix + '*' (no '/') + 2..4B suffix (e.g. docs/*.md, zero sbr loads!).
   (def- match-mode14 ((g Glob) (path str) (plen i64)) -> bool
@@ -1222,16 +1214,27 @@
                      (t (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)))))
         (no-slash-no-nul? path hll (fx- plen tll)) nil)))
 
-  ;; 100% frameless mode-9 matcher (**/LIT/**): 2 struct loads -> tail-call find-mid5-loop (zero stack frames!).
+  ;; Zero-spill sequential 1-load/1-zraw De-Morgan u64-pair7 matcher for mode-9 (**/LIT/**, mln >= 8).
+  ;; Uses 1-copy pair7-hit (inlineable on x86-64 -O2, compact 1-copy on Wasm32); checks window 0 first!
   (def- match-mode9 ((g Glob) (path str) (plen i64)) -> bool
     (let ((h (glob-head-u32 g)))
-      (if (and (fx>= h 0) (fx<= plen 96))
-        (let ((mln (fxshr h 16)))
-          (if (fx< plen mln) nil
-            (let ((ri (fxand (fxshr h 8) 255)))
-              (find-mid5-loop g path ri (fx+ (fx- plen mln) ri)
-                (fxor (fxand h 65535) (fxshl (glob-tail-u32 g) 16))))))
-        (glob-matches-rest g path plen 9))))
+      (if (or (fx< h 0) (fx> plen 96)) (glob-matches-rest g path plen 9)
+        (let* ((ri (fxand h 255)) (span (fx- plen (fxshr h 8))))
+          (if (fx< span 0) nil
+            (let* ((max-p (fx+ ri span)) (bc0 (glob-tail-lo g)) (bc1 (glob-tail-hi g))
+                   (h0 (pair7-hit path ri bc0 bc1)))
+              (cond
+                ((fx>= h0 0) (match-mode9-hit g path h0 max-p ri))
+                ((fx< span 7) nil)
+                ((fx< span 14) (let ((h1 (pair7-hit path (fx- max-p 6) bc0 bc1))) (if (fx>= h1 0) (match-mode9-hit g path h1 max-p ri) nil)))
+                (t (let ((h1 (pair7-hit path (fx+ ri 7) bc0 bc1)))
+                     (cond ((fx>= h1 0) (match-mode9-hit g path h1 max-p ri))
+                           ((fx< span 21) (let ((h2 (pair7-hit path (fx- max-p 6) bc0 bc1))) (if (fx>= h2 0) (match-mode9-hit g path h2 max-p ri) nil)))
+                           ((fx< span 28)
+                            (let ((h2 (pair7-hit path (fx- max-p 13) bc0 bc1)))
+                              (if (fx>= h2 0) (match-mode9-hit g path h2 max-p ri)
+                                (let ((h3 (pair7-hit path (fx- max-p 6) bc0 bc1))) (if (fx>= h3 0) (match-mode9-hit g path h3 max-p ri) nil)))))
+                           (t (find-mid5-loop g path (fx+ ri 14) max-p ri))))))))))))
 
   ;; Compact 100% frameless tail-call predicate matching path against g (zero push %rbp / stack guard across all fast paths!).
   (def glob-matches? ((g Glob) (path str)) -> bool
@@ -1245,8 +1248,9 @@
            (cond
              ((fx= m 12)
               (let ((w (if (fx>= plen 4) (fxshr (bytes-u32-at path (fx- plen 4)) 8)
-                         (fxor (bytes-u16-at path (fx- plen 3)) (fxshl (byte path (fx- plen 1)) 16)))))
-                (if (or (fx= w (glob-head-u32 g)) (fx= w (glob-tail-u32 g))) (no-nul? path) nil)))
+                         (fxor (bytes-u16-at path (fx- plen 3)) (fxshl (byte path (fx- plen 1)) 16))))
+                    (hw (glob-head-u32 g)))
+                (if (or (fx= w (fxand hw 16777215)) (fx= w (fxshr hw 24))) (no-nul? path) nil)))
              ((fx= m 3)
               (if (fx= (bytes-u16-at path (fx- plen 2)) (glob-tail-u32 g)) (glob-matches-rest g path plen 3) nil))
              ((fx= m 9) (match-mode9 g path plen))
@@ -1475,35 +1479,25 @@
           (t (prev-elig-level win seg-ends (fx- d 1) k eff-dir? dir-only? min-len))))
 
   ;; Marks every eligible unresolved level in [d..limit) as matched by rule r (for trailing '**').
-  (def- mark-remaining-levels ((win !i64-vec) (seg-ends i64-vec) (d i64) (limit i64)
-                               (k i64) (eff-dir? bool) (dir-only? bool) (min-len i64)
-                               (r i64) (neg? bool)) -> !i64-vec
-    (cond
-      ((fx>= d limit) win)
-      ((and (fx< (at win d) 0) (or (fx< d (fx- k 1)) eff-dir? (not dir-only?)) (fx>= (at seg-ends d) min-len))
-       (if (and (not neg?) (fx< d (fx- k 1)))
-         (put (put win d r) k (fx+ d 1))
-         (mark-remaining-levels (put win d r) seg-ends (fx+ d 1) limit k eff-dir? dir-only? min-len r neg?)))
-      (t
-       (mark-remaining-levels win seg-ends (fx+ d 1) limit k eff-dir? dir-only? min-len r neg?))))
+  (def- mark-remaining-levels ((win !i64-vec) (seg-ends i64-vec) (d i64) (limit i64) (k i64) (eff-dir? bool) (dir-only? bool)
+                               (min-len i64) (r i64) (neg? bool)) -> !i64-vec
+    (cond ((fx>= d limit) win)
+          ((and (fx< (at win d) 0) (or (fx< d (fx- k 1)) eff-dir? (not dir-only?)) (fx>= (at seg-ends d) min-len))
+           (if (and (not neg?) (fx< d (fx- k 1))) (put (put win d r) k (fx+ d 1))
+             (mark-remaining-levels (put win d r) seg-ends (fx+ d 1) limit k eff-dir? dir-only? min-len r neg?)))
+          (t (mark-remaining-levels win seg-ends (fx+ d 1) limit k eff-dir? dir-only? min-len r neg?))))
 
   ;; Evaluates an unanchored rule against each unresolved eligible segment with inline tail-byte reject; sets win[k+1]=1 on hit.
-  (def- apply-unanchored-loop ((br GlobBranch) (path str) (seg-ends i64-vec)
-                               (d i64) (limit i64) (k i64) (eff-dir? bool)
+  (def- apply-unanchored-loop ((br GlobBranch) (path str) (seg-ends i64-vec) (d i64) (limit i64) (k i64) (eff-dir? bool)
                                (dir-only? bool) (tlb i64) (r i64) (neg? bool) (win !i64-vec)) -> !i64-vec
-    (cond
-      ((fx>= d limit) win)
-      ((and (fx< (at win d) 0) (or (fx< d (fx- k 1)) eff-dir? (not dir-only?)))
-       (let ((s0 (if (fx= d 0) 0 (fx+ (at seg-ends (fx- d 1)) 1))) (s1 (at seg-ends d)))
-         (if (and (or (fx< tlb 0) (and (fx> s1 s0) (fx= (byte path (fx- s1 1)) tlb)))
-                  (match-branch-range br path s0 s1))
-           (if (and (not neg?) (fx< d (fx- k 1)))
-             (put (put (put win d r) k (fx+ d 1)) (fx+ k 1) 1)
-             (apply-unanchored-loop br path seg-ends (fx+ d 1) limit k eff-dir? dir-only? tlb r neg?
-                                    (put (put win d r) (fx+ k 1) 1)))
-           (apply-unanchored-loop br path seg-ends (fx+ d 1) limit k eff-dir? dir-only? tlb r neg? win))))
-      (t
-       (apply-unanchored-loop br path seg-ends (fx+ d 1) limit k eff-dir? dir-only? tlb r neg? win))))
+    (cond ((fx>= d limit) win)
+          ((and (fx< (at win d) 0) (or (fx< d (fx- k 1)) eff-dir? (not dir-only?)))
+           (let ((s0 (if (fx= d 0) 0 (fx+ (at seg-ends (fx- d 1)) 1))) (s1 (at seg-ends d)))
+             (if (and (or (fx< tlb 0) (and (fx> s1 s0) (fx= (byte path (fx- s1 1)) tlb))) (match-branch-range br path s0 s1))
+               (if (and (not neg?) (fx< d (fx- k 1))) (put (put (put win d r) k (fx+ d 1)) (fx+ k 1) 1)
+                 (apply-unanchored-loop br path seg-ends (fx+ d 1) limit k eff-dir? dir-only? tlb r neg? (put (put win d r) (fx+ k 1) 1)))
+               (apply-unanchored-loop br path seg-ends (fx+ d 1) limit k eff-dir? dir-only? tlb r neg? win))))
+          (t (apply-unanchored-loop br path seg-ends (fx+ d 1) limit k eff-dir? dir-only? tlb r neg? win))))
 
   ;; Runs ONE single forward NFA pass across path[i..max-end) recording rule r at every matching prefix boundary.
   (def- nfa-multi-loop ((ops i64-vec) (args i64-vec) (classes i64-vec) (m i64)
