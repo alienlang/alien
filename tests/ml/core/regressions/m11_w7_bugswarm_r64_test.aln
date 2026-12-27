@@ -559,7 +559,7 @@
          (tok-ch (must "chain-tok" (l3t/l3tok-load-hf p-ch)))
          (enc-ch (l3t/l3tok-encode tok-ch (cat "b" (rep-str "a" 1500 nil))))
          (p-ov (cat tmp "/overlap_bpe.json"))
-         (_w3 (write-file p-ov "{\"model\":{\"vocab\":{\"a\":0,\"aa\":1,\"aaa\":2,\"aaaa\":3},\"merges\":[\"a a\",\"aa aa\"]},\"added_tokens\":[]}"))
+         (_w3 (write-file p-ov "{\"model\":{\"vocab\":{\"a\":0,\"aa\":1,\"aaa\":2,\"aaaa\":3,\"b\":4,\"bb\":5,\"ba\":6},\"merges\":[\"a a\",\"aa aa\",\"b b\",\"b a\"]},\"added_tokens\":[]}"))
          (tok-ov (must "overlap-tok" (l3t/l3tok-load-hf p-ov)))
          (enc-ov (l3t/l3tok-encode tok-ov (rep-str "a" 65 nil))))
     (check! "8a hostile added_tokens without content scans linearly, DFA state OOB returns -1, long BPE merges O(L log L)"
@@ -571,7 +571,50 @@
                  (equal enc-ch (list 1501))
                  (fx= (length enc-ov) 17)
                  (fx= (car enc-ov) 3)
-                 (fx= (car (reverse enc-ov)) 0)))))
+                 (fx= (car (reverse enc-ov)) 0)))
+    (check! "8b short BPE keeps the prefix before the first winning pair and merges overlaps left to right"
+            (and (equal (l3t/l3tok-encode tok-ov "bbaaaaa") (list 5 3 0))
+                 (equal (l3t/l3tok-encode tok-ov "baaaaa") (list 4 3 0))))))
+
+;; Competing higher-priority merges expose incorrect pre-token boundaries.
+;; The vocabulary and merge list use GPT-2 byte escapes for control bytes and space.
+(def- test-llama-pretoken! ((tmp str)) -> bool (!io !fs !fs-ro)
+  (let* ((path (cat tmp "/pretoken_bpe.json"))
+         (_w (write-file path
+               (cat "{\"model\":{\"vocab\":{"
+                    "\"S\":0,\"X\":1,\"SX\":2,\"t\":3,\"tX\":4,\"E\":5,\"EX\":6,\"e\":7,"
+                    "\"eX\":8,\"M\":9,\"MX\":10,\"L\":11,\"LX\":12,\"d\":13,\"dX\":14,\"!\":15,"
+                    "\"\\u010b\":16,\"!\\u010b\":17,\"\\u010c\":18,\"!\\u010c\":19,\"\\u010d\":20,\"\\u010d!\":21,\"\\u010a\":22,\"\\u010aX\":23,"
+                    "\"\\u010dX\":24,\"'\":25,\"'S\":26,\"'t\":27,\"r\":28,\"'r\":29,\"'rE\":30,\"V\":31,"
+                    "\"'V\":32,\"'Ve\":33,\"'M\":34,\"l\":35,\"'l\":36,\"'lL\":37,\"'d\":38,\"\\u0120\":39,"
+                    "\"\\u010b\\u0120\":40,\"\\u010c\\u0120\":41,\"\\u0120\\u010d\":42,"
+                    "\"\\u0109\":43,\"!\\u0109\":44,\"\\u0109\\u0120\":45,"
+                    "\"\\u0108\":46,\"!\\u0108\":47,\"\\u010e\":48,\"!\\u010e\":49"
+                    "},\"merges\":["
+                    "\"S X\",\"t X\",\"E X\",\"e X\",\"M X\",\"L X\",\"d X\","
+                    "\"! \\u010b\",\"! \\u010c\",\"\\u010d !\",\"\\u010a X\",\"\\u010d X\",\"' S\",\"' t\","
+                    "\"' r\",\"'r E\",\"' V\",\"'V e\",\"' M\",\"' l\",\"'l L\","
+                    "\"' d\",\"\\u010b \\u0120\",\"\\u010c \\u0120\",\"\\u0120 \\u010d\","
+                    "\"! \\u0109\",\"\\u0109 \\u0120\",\"! \\u0108\",\"! \\u010e\""
+                    "]}}")))
+         (tok (must "pretoken-bpe" (l3t/l3tok-load-hf path))))
+    (check! "Llama BPE contraction boundaries"
+            (and (equal (l3t/l3tok-encode tok "'SX") (list 26 1))
+                 (equal (l3t/l3tok-encode tok "'tX") (list 27 1))
+                 (equal (l3t/l3tok-encode tok "'rEX") (list 30 1))
+                 (equal (l3t/l3tok-encode tok "'VeX") (list 33 1))
+                 (equal (l3t/l3tok-encode tok "'MX") (list 34 1))
+                 (equal (l3t/l3tok-encode tok "'lLX") (list 37 1))
+                 (equal (l3t/l3tok-encode tok "'dX") (list 38 1))))
+    (check! "Llama BPE whitespace and line boundaries"
+            (and (equal (l3t/l3tok-encode tok "!\t ") (list 15 45))
+                 (equal (l3t/l3tok-encode tok (cat "!" (bytes-byte 11) " ")) (list 15 40))
+                 (equal (l3t/l3tok-encode tok (cat "!" (bytes-byte 12) " ")) (list 15 41))
+                 (equal (l3t/l3tok-encode tok " \r!") (list 42 15))
+                 (equal (l3t/l3tok-encode tok "\nX") (list 22 1))
+                 (equal (l3t/l3tok-encode tok "\rX") (list 20 1))
+                 (equal (l3t/l3tok-encode tok (cat "!" (bytes-byte 8))) (list 47))
+                 (equal (l3t/l3tok-encode tok (cat "!" (bytes-byte 14))) (list 49))))))
 
 ;; Section 9: Non-monotonic BPE parity, structural added_tokens parsing, chat validation, NaN schema minimum, and metrics bounds.
 (def- test-bpe-schema-oai-hardening! ((tmp str)) -> bool (!io !fs !fs-ro !try)
@@ -641,6 +684,7 @@
     (test-elastic-ft-diff!)
     (test-qwen3-tts-bpe! tmp)
     (test-added-tokens-and-fast-bpe! tmp)
+    (test-llama-pretoken! tmp)
     (test-bpe-schema-oai-hardening! tmp)
     (sh/rm-rf tmp)
     (print "M11_W7_BUGSWARM_R64_PASSED")
