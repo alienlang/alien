@@ -115,6 +115,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   x86-64 `.text` -480 B / -416 B (bin -8 B), AArch64 `.text` -64 B (bin -40 B), and compact stripped Wasm32 -61 B; warm workspace
   allocation stays 0 B/iter at `-O1`/`-O2` (and exact base parity at `-Os`), and Lean extraction (`zstd` and
   `zstd-checked`) remains byte-identical.
+- **Windows DLL exports:** a `--target win64 --lib` object now carries `-export:` directives in a `.drectve`
+  section, so `link.exe /dll` and `lld-link /dll` export the lifecycle entries and every `export-c` symbol with
+  no `/export:` flags and no `.def` file. Both linkers used to succeed and export nothing, which meant
+  `--link-shared` produced an empty DLL unless you passed the exports yourself. Runtime symbols stay local,
+  program objects and the ELF, Mach-O and Wasm outputs do not change by a byte, and CI now links and runs DLL
+  hosts with both linkers at `-O1` and `-O2`.
 - The Oboe comparator now validates callbacks and zeroes output with the same Typed Alien-S leaves as the AAudio
   core, so its C++ copy of that logic is gone. Its constructor resolves those shared-library calls on the control
   thread, because a lazily linked application would otherwise leave that work to the first real-time callback. The

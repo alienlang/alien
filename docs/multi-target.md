@@ -265,6 +265,15 @@ For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_ND
 
 **Windows x64 linking:** see the [Windows guide](windows.md). It carries the `link.exe` and `lld-link` recipes for stock and actor programs, which differ in stack size, shadow-stack marking and system libraries, plus what each runtime supports. Stock recipes don't cover actors, and a DLL needs explicit `/export:` flags that `--link-shared` doesn't add yet.
 
+A `--lib` object carries a `.drectve` section with `-export:` directives for its prefixed lifecycle entries (plus `alien_otel_after_fork` under `--otel`) and every `export-c` symbol, since neither `link.exe` nor `lld-link` has a default export rule for PE/COFF, and an object without the directives would become a DLL that exports nothing under either of them. GNU ld does auto-export in that situation, which is why this went unnoticed for so long. You therefore need no `/export:` flags and no `.def` file, and nothing else leaks, because the runtime routines are all local symbols. The library has no `DllMain`, so link it with `/noentry` and let the host drive `alien_lib_init()` and `alien_lib_shutdown()` itself, exactly as it would with a shared library on any other target. The dash spelling is deliberate, because GNU ld reads `.drectve` as a `.def` file and rejects `/EXPORT:`, whereas all three linkers accept `-export:`. The names are quoted too, because GNU ld would otherwise read a valid C identifier like `data` as one of its own `.def` keywords and drop that export without a word. CI links DLLs with `link.exe` and `lld-link` at `-O1` and `-O2`, checks the export count, and runs a C host against each generated import library.
+
+```bat
+link.exe /dll /noentry /out:alien_fib.dll lib.obj kernel32.lib ws2_32.lib bcrypt.lib
+lld-link.exe /dll /noentry /out:alien_fib.dll lib.obj kernel32.lib ws2_32.lib bcrypt.lib
+```
+
+Each command also writes `alien_fib.lib`, which is all a host program has to link. Linking the same `--lib` object straight into `app.exe` still works, although the linker then records those symbols as exports of the program and writes `app.lib` beside it, which you can ignore. You can also drop any `/export:` flags an older build script passed by hand. Repeating a symbol the object already exports only earns Microsoft's LNK4197 warning for an export specified more than once. Program objects get no `.drectve` at all, including one that defines an `export-c` symbol next to `main`.
+
 **Linux host linking contract:**
 
 - Linux `--out-obj` (`--lib` and C-main objects) and `.a` archives call standard POSIX `pthread_*`, `getauxval`, and `clock_gettime` for thread-local GC contexts, stack-limit probing, and vDSO wall-clock reads.

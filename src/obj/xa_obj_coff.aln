@@ -428,10 +428,52 @@
 ;; Return total byte size of a COFF relocation table (including optional NRELOC_OVFL sentinel).
 (def- xa-obj-coff-reloc-tbl-sz (nrels)
   (if (fx= nrels 0) 0 (fx* (if (fx>= nrels 65535) (fx+ nrels 1) nrels) 10)))
+;; True when the bytes of `s` from `i` to `n` can all appear inside quotes in a `.drectve` linker directive: ASCII
+;; letters, digits and `_.$?@-`, which covers every C identifier a `--lib` global can carry. A space, quote,
+;; control byte or directive punctuation such as `,` and `=` is refused, because those
+;; bytes already mean something inside `-export:` and no such name reaches a library bundle.
+(def- xa-obj-coff-drectve-chars-ok-p (s i n)
+  (if (fx>= i n)
+    t
+    (let ((c (byte s i)))
+      (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+              (fx= c 95) (fx= c 46) (fx= c 36) (fx= c 63) (fx= c 64) (fx= c 45))
+        (xa-obj-coff-drectve-chars-ok-p s (fx+ i 1) n)
+        nil))))
+;; Build `.drectve` contents for a `--lib` bundle from its globals, in bundle order, as ` -export:"<name>"`
+;; tokens (with a `,data` suffix for a global outside `.text`, so the import library marks it as data). The
+;; spelling matters, because link.exe, lld-link and GNU ld all read it, while GNU ld calls `/EXPORT:` corrupt
+;; and fails the link under `--fatal-warnings`. The quotes matter just as much, since GNU ld reads this section
+;; as a `.def` file and would otherwise take a valid C identifier like `data` for one of its own keywords and
+;; drop the export without a word. Hidden
+;; globals stay unexported. Duplicate names need no check here, since `xa-obj-coff-check-syms` refuses them
+;; before any output is written. The result holds no NUL or control byte and is "" when nothing is exported.
+(def- xa-obj-coff-drectve-loop (globals acc)
+  (if (null globals)
+    (if (null acc) "" (bytes-concat (reverse acc)))
+    (let* ((s (car globals)) (nm (xa-obj-sym-name s)) (sec (xa-obj-sym-sec s)))
+      (cond
+        ((and (fx> (xa-list-len s) 5) (eq (nth 5 s) 'hidden)) (xa-obj-coff-drectve-loop (cdr globals) acc))
+        ((not (and (stringp nm) (fx> (len nm) 0) (xa-obj-coff-drectve-chars-ok-p nm 0 (len nm))))
+         (error (cat "xa-obj-coff-emit: --lib global cannot be written in .drectve: " (str nm))))
+        (t (xa-obj-coff-drectve-loop (cdr globals)
+             (cons (cat " -export:\"" (cat nm (cat "\"" (if (or (eq sec 'text) (equal sec "text")) "" ",data")))) acc)))))))
+;; Append the `.drectve` section record of a `--lib` bundle after every DWARF and leaf metadata section, so the
+;; section symbol indices those sections use do not move. PE/COFF has no default DLL export rule, so without
+;; these directives `link.exe /DLL` and `lld-link /DLL` export nothing, while an executable link simply records
+;; the same symbols as exports of the program. The bundle's globals already hold exactly the library surface:
+;; the prefixed lifecycle entries, `alien_otel_after_fork` under `--otel`, and each `export-c` symbol, because
+;; every runtime routine is a local. Flags are IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | ALIGN_1BYTES.
+(def- xa-obj-coff-lib-dsecs (bundle dsecs)
+  (if (null (xa-obj-b-lib-p bundle))
+    dsecs
+    (let ((s (xa-obj-coff-drectve-loop (xa-obj-b-globals bundle) nil)))
+      (if (fx= (len s) 0) dsecs (xa-append-fast dsecs (list (list ".drectve" s (map) nil 1051136)))))))
 ;; Emit a complete PE/COFF AMD64 .obj flat binary string from an already-pruned/split x86-64 ObjBundle, read-only
 ;; `.rdata` payload `ro-str`, and optional DWARF 4 section list `dsecs`.
-(def- xa-obj-coff-emit-with-dsecs (bundle ro-str dsecs)
-  (let* ((text-str (xa-obj-elf-payload-str (xa-obj-b-text bundle)))
+(def- xa-obj-coff-emit-with-dsecs (bundle ro-str dsecs0)
+  (let* ((dsecs (xa-obj-coff-lib-dsecs bundle dsecs0))
+         (text-str (xa-obj-elf-payload-str (xa-obj-b-text bundle)))
          (text-sz (len text-str))
          (ro-sz (len ro-str))
          (data-str (xa-obj-elf-payload-str (xa-obj-b-data bundle)))
