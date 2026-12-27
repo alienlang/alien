@@ -188,6 +188,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Split the POSIX leaf and UIKit parity fixtures while preserving their import paths.
 - Restored ML Mobile Lean verification by refreshing the typed prelude and two quantization proof digests, with a negative test that a changed typed prelude is rejected.
 - Split the iOS UIKit parity fixtures into two files under 1,400 lines each, preserving all references and checks.
+- Win64 ACR UDP batch receive waits for the first ready datagram before allocating a packet buffer and
+  drains the ready batch under one reactor turn.
 - Win64 ACR descriptors now support positional reads and writes without moving the sequential file
   cursor, and read-only mappings retain their length and contents after the descriptor closes.
 - The OS media gate's decisions moved from C to Typed Alien-S (`ext/audio_rt/native/adsp_os_media_gate.c`:

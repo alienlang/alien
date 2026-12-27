@@ -634,7 +634,7 @@
                       "89a38f17cd0be184e68d24284349de5b7a72d9bbddbdc81ae6e5e3918361ef41")))
          (acr-build (pin-problem acr
                       (list "cross-build" "Emit COFF objects via public CLI" "bash"
-                        "e2140d4bee04553772502e3e0925fc1f15cf6cdef5d1522b8dfb4d3784cd6c65")))
+                        "0d24e308d32d3abcc57d40f8e7bd32d09e2024c49bda187805ea70cf19eaafa9")))
          (acr-link (first-problem
                      (list acr-matrix
                            (pin-problem acr
@@ -1573,7 +1573,7 @@
          (flags (check st3 "guide: Typed Alien-S describes freestanding AMD64 COFF and hosted refusal"
                   (s/contains guide (cat "`--alien-s --target win64 --out-obj` compiles freestanding Typed Alien-S leaves to AMD64 COFF. "
                                         "The compiler refuses hosted programs with `--alien-s`. "
-                                        "See [Typed Alien-S Windows x64 Objects](alien-s.md#windows-x64-objects)."))
+                                        "See [Windows x64 Objects](alien-s.md#windows-x64-objects)."))
                   "update the Compiler Flags section alongside the Typed Alien-S flag cases"))
          (st4 (flag-checks ctx (flag-cases ctx) 0 flags))
          (st5 (dll-check ctx st4))

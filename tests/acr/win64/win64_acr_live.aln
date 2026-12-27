@@ -58,6 +58,7 @@
 (extern-c wal-kill "TerminateProcess" ((process i64) (code u32)) -> i32)
 (extern-c wal-code "GetExitCodeProcess" ((process i64) (code c-ptr)) -> i32)
 (extern-c wal-times "GetProcessTimes" ((process i64) (created c-ptr) (exited c-ptr) (kernel c-ptr) (user c-ptr)) -> i32)
+(extern-c wal-virtual-query "VirtualQueryEx" ((process i64) (address c-ptr) (info c-ptr) (size i64)) -> i64)
 (extern-c wal-memory "K32GetProcessMemoryInfo" ((process i64) (counters c-ptr) (size u32)) -> i32)
 (extern-c wal-policy "GetProcessMitigationPolicy" ((process i64) (policy u32) (buf c-ptr) (size i64)) -> i32)
 (extern-c wal-attr-init "InitializeProcThreadAttributeList" ((attrs c-ptr) (count u32) (flags u32) (size c-ptr)) -> i32)
@@ -90,6 +91,7 @@
 ;;          peer   give the child a port whose raw peer half-closes and then counts what arrives
 ;;          mem    like plain, with at most 64 MiB of peak working set. The child reports that it is done and
 ;;                 waits for the last sample, so memory from its final milliseconds cannot slip past the poll
+;;          udp-idle  compare private commit with the same actors parked in mailboxes and then UDP receives
 ;;          ports  like plain, but try to take the ports the child reports with SO_REUSEADDR, then let it go on and
 ;;                 count its open handles each time it asks. No later count may be well above the first
 ;;          tcp    like plain, but the child pauses with a server port in a file while the runner reads the native
@@ -729,31 +731,71 @@
     (if (fx= h -1) (cat "the runner could not release the child, error " (str (wal-error)))
       (progn (wal-close h) ""))))
 
+;; Sum MEM_COMMIT and MEM_PRIVATE regions from the child's Win64 MEMORY_BASIC_INFORMATION records.
+(def- child-commit-at ((proc i64) (info int) (address i64) (total i64)) -> i64 !ffi
+  (if (fx= (wal-virtual-query proc address info 48) 0) total
+    (let* ((base (ffi-read-i64 info 0)) (size (ffi-read-i64 info 24)) (next (fx+ base size))
+           (state (ffi-read-i32 info 32)) (kind (ffi-read-i32 info 40)))
+      (if (fx<= next address) 0
+        (child-commit-at proc info next
+          (if (and (fx= state 4096) (fx= kind 131072)) (fx+ total size) total))))))
+
+;; Read private commit without charging reserved address space to the child.
+(def- child-commit ((proc i64)) -> i64 !ffi
+  (let* ((info (ffi-alloc-buf 48)) (bytes (child-commit-at proc info 0 0)))
+    (ffi-free-buf info 48)
+    bytes))
+
+;; Leave space for reactor and stack growth while detecting 16 MiB of per-waiter packet buffers.
+(def- idle-commit-note ((proc i64) (before i64)) -> str (!io !ffi)
+  (let* ((after (child-commit proc)) (delta (fx- after before)))
+    (print (cat "[MEMORY] UDP idle private commit bytes: mailbox=" (str before) " socket=" (str after) " delta=" (str delta)))
+    (cond
+      ((fx= after 0) "could not read UDP idle private commit")
+      ((fx>= delta 8388608) (cat "UDP idle private commit grew by " (str delta) " bytes, expected less than 8 MiB"))
+      (t ""))))
+
 ;; Wait for a memory child, which creates done when its work is over and then waits for sampled. The one sample
 ;; comes after done appears and before sampled releases the child. Windows keeps the peak itself, so that sample
 ;; holds everything the child ever took, while a poll alone can miss the memory of its final milliseconds and Wine
 ;; reports no figure for a process that has ended.
-(def- await-mem ((proc i64) (deadline i64) (done str) (sampled str) (peak i64) (released bool) (note str))
+(def- await-mem ((proc i64) (deadline i64) (done str) (sampled str) (peak i64) (released bool) (note str) (before i64))
   -> (tuple sym i64 str) (!io !ffi)
   (if (and (not released) (exists-p done))
     (let* ((final (child-peak proc)) (r (poll-child proc 0 deadline)))
       (cond
         ((eq r 'exit) (vec 'exit final "memory child ended before the runner took its final sample"))
         ((eq r 'run)
-         (let ((refused (release-child sampled)))
+         (let* ((commit-note (if (fx> before 0) (idle-commit-note proc before) ""))
+                (refused (release-child sampled)))
            (if (not (equal refused "")) (vec 'broken final refused)
              (await-mem proc deadline done sampled final t
-               (if (fx= final 0) "the runner could not take a final memory sample" note)))))
+               (cond ((fx= final 0) "the runner could not take a final memory sample")
+                     ((not (equal commit-note "")) commit-note)
+                     (t note)) before))))
         (t (vec r final note))))
     (let ((r (poll-child proc 10 deadline)))
       (cond
-        ((eq r 'run) (await-mem proc deadline done sampled peak released note))
+        ((eq r 'run) (await-mem proc deadline done sampled peak released note before))
         ((and (eq r 'exit) (not released))
          (vec 'exit peak (if (exists-p done) "memory child ended before the runner took its final sample"
                            "memory child ended without reporting completion")))
         ;; A child that never reports is still running at its deadline, and its peak is worth having in the log.
         ((and (eq r 'timeout) (not released)) (vec 'timeout (child-peak proc) note))
         (t (vec r peak note))))))
+
+;; Sample once before the actors enter UDP receive, and then hand off to the usual memory sample.
+(def- await-udp-idle ((proc i64) (deadline i64) (done str) (sampled str)) -> (tuple sym i64 str) (!io !ffi)
+  (let ((state (poll-child proc 10 deadline)))
+    (cond
+      ((not (eq state 'run)) (vec state 0 "UDP idle child did not report its mailbox phase"))
+      ((not (exists-p (cat done ".mailbox"))) (await-udp-idle proc deadline done sampled))
+      (t
+       (let ((before (child-commit proc)))
+         (if (fx= before 0) (vec 'broken 0 "could not read mailbox idle private commit")
+           (let ((note (release-child (cat sampled ".mailbox"))))
+             (if (equal note "") (await-mem proc deadline done sampled 0 nil "" before)
+               (vec 'broken 0 note)))))))))
 
 ;; Contents of a small file a child wrote, or an empty string.
 (def- read-text-file ((path str)) -> str !ffi
@@ -874,7 +916,9 @@
 (def- await-file ((proc i64) (deadline i64) (dir str) (mode sym)) -> (tuple sym i64 str) (!io !ffi)
   (cond
     ((eq mode 'mem)
-     (await-mem proc deadline (cat dir "/memory-done.txt") (cat dir "/memory-sampled.txt") 0 nil ""))
+     (await-mem proc deadline (cat dir "/memory-done.txt") (cat dir "/memory-sampled.txt") 0 nil "" 0))
+    ((eq mode 'udp-idle)
+     (await-udp-idle proc deadline (cat dir "/memory-done.txt") (cat dir "/memory-sampled.txt")))
     ((eq mode 'ports)
      (await-ports proc deadline (cat dir "/ports.txt") (cat dir "/ports-tried.txt")))
     ((or (eq mode 'tcp) (eq mode 'tcp-exit))
@@ -1148,7 +1192,7 @@
      (cat "exit status " (str (LiveRun-code r)) ", expected " (str (LiveCase-code c))))
     ((not (match-case-out c out)) "unexpected standard output")
     ((not (matches (LiveCase-err c) 0 (LiveRun-err r) 0)) "unexpected standard error")
-    ((and (eq (LiveCase-mode c) 'mem) (or (fx= (LiveRun-peak r) 0) (fx> (LiveRun-peak r) 65536)))
+    ((and (member (LiveCase-mode c) '(mem udp-idle)) (or (fx= (LiveRun-peak r) 0) (fx> (LiveRun-peak r) 65536)))
      (cat "peak working set was " (str (LiveRun-peak r)) " KiB, expected 1 to 65536"))
     ((fx< (LiveRun-cpu r) (LiveCase-cpu c))
      (cat "CPU time was " (str (LiveRun-cpu r)) "% of wall time, expected at least " (str (LiveCase-cpu c)) "%"))
@@ -1347,6 +1391,12 @@
       (plain "winsock/loopback-w1" net '("loopback") (sched 1 0 0 0) 90000 net-ok)
       (plain "winsock/loopback-w2" net '("loopback") (sched 2 0 0 0) 90000 net-ok)
       (plain "winsock/loopback-w8-budget1" net '("loopback") (sched 8 1 64 0) 90000 net-ok)
+      (plain "winsock/udp-batch-w1" net '("udp-batch") (sched 1 1 64 0) 30000
+        "PASS win64_winsock_reactor: mode=udp-batch\n")
+      (plain "winsock/udp-batch-w8" net '("udp-batch") (sched 8 1 64 0) 30000
+        "PASS win64_winsock_reactor: mode=udp-batch\n")
+      (make-LiveCase "winsock/udp-batch-idle" net '("udp-batch-idle" "2048" "@memory-done" "@memory-sampled")
+        (sched 4 1 64 0) 30000 0 "PASS win64_winsock_reactor: mode=udp-batch-idle waiters=256\n" "" 'udp-idle 0)
       (plain "winsock/edges-w1" net '("edges") (sched 1 0 0 0) 90000 edges-ok)
       (plain "winsock/edges-w8-budget1" net '("edges") (sched 8 1 64 0) 90000 edges-ok)
       (plain "winsock/linux-only-w2" net '("linux-only") (sched 2 0 0 0) 60000
@@ -1463,6 +1513,8 @@
       (paths "guard" "" "guard" guard-ok) (paths "guard-shadow" "-shadow" "guard" guard-ok)
       (paths "entry" "-entry" "entry" "dead=40 futures=20 exits=8") (paths "fiber" "-fiber" "fiber" "refused=40 futures=0")
       (paths "thread" "-thread" "start" "restarted=ok") (paths "convert" "-convert" "start" "restarted=ok")
+      (plain "winsock/faults-udp-batch" "win64_winsock_reactor-udp-batch.exe" '("faults" "udp-batch") (sched 4 1 64 0) 30000
+        "PASS win64_winsock_reactor: mode=faults udp-batch\n")
       ;; Without a clock native main ends before any Alien code, so it has nothing to print.
       (make-LiveCase "fault-paths/clock" "win64_fault_paths-clock.exe" '("heap") (sched 4 0 0 0) 10000 1 "" "" 'plain 0))))
 

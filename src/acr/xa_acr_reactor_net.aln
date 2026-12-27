@@ -2101,25 +2101,83 @@ shl port 3)) (nil))) (addr val (call \"rt_b_cons\" ip tail))) (tailcall \"rt_b_c
                (tail val (call "rt_b_cons" (fix-word (shl port 3)) (nil)))
                (addr val (call "rt_b_cons" ip tail)))
           (tailcall "rt_b_cons" payload addr))))
-    ;; The scratch words of the TC own the one receive buffer for the whole batch, so an escape anywhere frees it.
+    ;; Keep a socket pin while draining the ready batch, then release it before boxing.
+    (routine "rt_acr_win_udp_drain"
+      ((act i64) (socket i64) (slab i64) (stride i64) (bound i64) (count i64)) -> (i64)
+      (attrs noguard)
+      (let ((alen ptr (alloca 8)) (got i64 0))
+        (while (< got count)
+          (if (== (load-acq i64 (i64->ptr act) 192) 2) (break))
+          (let ((entry i64 (+ slab (* got stride))))
+            (store i32 alen 0 (trunc i32 32))
+            ;; Read the whole packet to preserve its address even when the caller wants a prefix.
+            ;; The extra bytes can spill into unused entries. Each receive advances past the retained prefix.
+            (let ((n i64 (sext i64 (trunc i32
+                           (call-ext-raw "recvfrom" 0 socket (+ entry 40) 65536 0 entry (ptr->i64 alen))))))
+              (if (< n 0)
+                (progn
+                  (if (> got 0) (ret got))
+                  (ret (- 0 (zext i64 (trunc i32 (call-ext-raw "WSAGetLastError" 0)))))))
+              (store i64 (i64->ptr entry) 32 (if (< n bound) n bound))))
+          (set! got (+ got 1)))
+        (ret got)))
+    (routine "rt_acr_win_udp_batch_box" ((slab i64) (cap i64) (stride i64) (got i64)) -> (val)
+      (attrs noguard)
+      (let ((tc i64 (tc-load base)) (out val (nil)))
+        ;; Transfer cleanup to the actor's allocation escape path while boxing.
+        (store i64 (i64->ptr tc) 88 slab)
+        (store i64 (i64->ptr tc) 312 cap)
+        (while (> got 0)
+          (set! got (- got 1))
+          (let* ((entry i64 (+ slab (* got stride)))
+                 (n i64 (load i64 (i64->ptr entry) 32))
+                 (port i64 (or (shl (zext i64 (load i8 (i64->ptr entry) 2)) 8)
+                               (zext i64 (load i8 (i64->ptr entry) 3))))
+                 (payload val (if (== n 0) (data "acr_d_reactor_empty")
+                                (call "rt_w1s_str_from_buf" (+ entry 40) n)))
+                 (ip val (call "rt_acr_win_net_peer_ip" entry))
+                 (tail val (call "rt_b_cons" (fix-word (shl port 3)) (nil)))
+                 (addr val (call "rt_b_cons" ip tail))
+                 (item val (call "rt_b_cons" payload addr)))
+            (set! out (call "rt_b_cons" item out))))
+        (store i64 (i64->ptr tc) 88 0)
+        (store i64 (i64->ptr tc) 312 0)
+        (call-void "rt_acr_win_reactor_free" slab)
+        (ret out)))
     (routine "rt_acr_udp_recv_batch"
       ((fd_val val) (max_bytes_val val) (max_count_val val) (timeout_ms_val val)) -> (val)
       (call-void "rt_w1s_chk_cap" 8)
-      ($x9 (fw (val->i64 fd_val) mw (val->i64 max_bytes_val) cw (val->i64 max_count_val) tw (val->i64 timeout_ms_val)) $__0
-        ($x9 (left (sar cw 3) key (sar fw 3) bound (sar mw 3))
-          ($x14 (or (< bound 0) (> bound 65536) (<= left 0)) (nil))
-          (if (> left 64) (set! left 64))
-          ($x9 (buf (call "rt_pal_mmap_anon_raw" 65536))
-            ($x14 (<= buf 0) (nil))
-            ($x3 (i64->ptr (tc-load base)) 88 buf 312 65536)
-            (let ((got val (call "rt_acr_win_net_dgram" key bound (sar tw 3) buf 0)) (acc val (nil)) (out val (nil)))
-              (while (!= (val->i64 got) 7)
-                (set! acc (call "rt_b_cons" got acc)) (set! left (- left 1)) (if (== left 0) (break))
-                (set! got (call "rt_acr_win_net_dgram" key bound 0 buf 0)))
-              (while (!= (val->i64 acc) 7)
-                (set! out (call "rt_b_cons" (load val (i64->ptr (- (val->i64 acc) 1)) 8) out))
-                (set! acc (load val (i64->ptr (- (val->i64 acc) 1)) 16)))
-              ($x3 (i64->ptr (tc-load base)) 88 0 312 0) (call-void "rt_acr_win_reactor_free" buf) (ret out))))))
+      (let ((fw i64 (val->i64 fd_val)) (mw i64 (val->i64 max_bytes_val))
+            (cw i64 (val->i64 max_count_val)) (tw i64 (val->i64 timeout_ms_val)))
+        $__0
+        (let ((bound i64 (sar mw 3)) (count i64 (sar cw 3)) (tmo i64 (sar tw 3)))
+          (if (or (< bound 0) (> bound 65536) (<= count 0)) (ret (nil)))
+          (if (> count 64) (set! count 64))
+          (let* ((act i64 (call "rt_acr_current_actor"))
+                 (op i64 (call "rt_acr_win_net_start" act (sar fw 3) 4 0
+                           (call "rt_acr_win_net_deadline" tmo)))
+                 (mode i64 (if (== tmo 0) 1 0))
+                 (stride i64 (and (+ bound 47) -8))
+                 (cap i64 (+ (* count stride) (- 65536 bound)))
+                 (slab i64 0)
+                 (got i64 0))
+            (if (== op 0) (ret (nil)))
+            (while (== 1 1)
+              (let ((r i64 (call "rt_acr_win_net_turn" act op mode)))
+                (if (< r 0) (break))
+                ;; The turn validates the datagram handle and owns a pin even if allocation fails.
+                (set! slab (call "rt_pal_mmap_anon_raw" cap))
+                (if (<= slab 0)
+                  (progn (call "rt_acr_win_net_done" act op r mode 0) (break)))
+                (let ((n i64 (call "rt_acr_win_udp_drain" act (load i64 (i64->ptr r) 0) slab stride bound count)))
+                  ;; Would-block can park in done. Keep storage only when there's something to box.
+                  (if (<= n 0) (call-void "rt_acr_win_reactor_free" slab))
+                  (let ((again i64 (call "rt_acr_win_net_done" act op r mode (if (< n 0) (- 0 n) 0))))
+                    (if (> n 0) (progn (set! got n) (break)))
+                    (if (and (== again 0) (or (!= mode 0) (!= n -10052))) (break))))))
+            (call-void "rt_acr_win_net_finish" act op)
+            (if (== got 0) (ret (nil)))
+            (ret (call "rt_acr_win_udp_batch_box" slab cap stride got))))))
     ;; Without UDP_GRO this is a batch of one whole datagram. As on Linux an empty or oversized one is dropped, and a
     ;; bound of zero takes nothing from the queue.
     (routine "rt_acr_udp_recv_gro" ((fd_val val) (max_bytes_val val) (timeout_ms_val val)) -> (val)
@@ -2247,5 +2305,5 @@ data \"acr_d_tcp_peer_mapped\" \"raw\" \"::ffff:\")")
       "rt_acr_tcp_listen_reuseport:v:v rt_acr_tcp6_listen_reuseport:v:v rt_acr_tcp_connect:vvv:v rt_acr_tcp6_connect:vvv:v rt_acr_tcp_read:vvv:v rt_acr_tcp_write:vvv:v "
       "rt_acr_tcp_peer_addr:v:v rt_acr_tcp_owner_cas:vvvv:v rt_acr_tcp_close:v:v rt_acr_udp_bind:vv:v "
       "rt_acr_dns_udp_bind:vv:v rt_acr_dns_udp_close:v:v "
-      "rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_win_net_dgram:iiiii:v rt_acr_udp_recv_batch:vvvv:v rt_acr_udp_send_batch:vvvvv:v rt_acr_udp_set_gro:vv:v rt_acr_udp_send_gso:vvvvvv:v rt_acr_udp_recv_gro:vvv:v rt_acr_udp_close:v:v rt_acr_parse_ipv6:iii:i "
+      "rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_win_net_dgram:iiiii:v rt_acr_win_udp_drain:iiiiii:i rt_acr_win_udp_batch_box:iiii:v rt_acr_udp_recv_batch:vvvv:v rt_acr_udp_send_batch:vvvvv:v rt_acr_udp_set_gro:vv:v rt_acr_udp_send_gso:vvvvvv:v rt_acr_udp_recv_gro:vvv:v rt_acr_udp_close:v:v rt_acr_parse_ipv6:iii:i "
       "rt_acr_fmt_ipv4:i:v rt_acr_fmt_ipv6:i:v rt_acr_tcp_peer_format:viii:v rt_acr_dns_local_only::v")))
