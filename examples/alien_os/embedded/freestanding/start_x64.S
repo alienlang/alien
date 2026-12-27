@@ -1,4 +1,4 @@
-/* The loader enters with a 16-byte-aligned stack and interrupts masked. */
+/* Loader: 16B-aligned stack, interrupts masked; see docs/alien-s.md. */
 .section .text.start,"ax",@progbits
 .global _start, afs_complete
 .type _start,@function
