@@ -1246,6 +1246,22 @@
              ((res/Ok bs) (equal bs (list new old)))
              ((res/Err _) nil)) "merge-base lists the newest base first under clock skew")))
 
+;; Git's index format lets a reader skip only extensions that start with 'A'..'Z'; "link" means most entries are elsewhere.
+(def- test-index-required-extensions () -> bool
+  (let* ((o1 (g/git-hash-object (obj/GitBlob) "one"))
+         (e1 (make-idx-entry 2 33188 o1 0 nil nil nil nil "a"))
+         (ext (lambda ((sig str)) -> str (cat sig (strbuf-to-str (push-be32 (strbuf-new 4) 4)) "data")))
+         (err (lambda ((raw str)) -> str (match (g/index-parse raw) ((res/Ok _) "OK") ((res/Err m) m)))))
+    (and
+      (check (equal (err (finish-index 2 1 e1 (ext "link"))) "git: unsupported index extension link") "split index rejected")
+      (check (equal (err (finish-index 2 0 "" (ext "link"))) "git: unsupported index extension link")
+             "split index without own entries rejected")
+      (check (equal (err (finish-index 2 1 e1 (cat (ext "TREE") (ext "ZZZZ")))) "OK") "optional extensions skipped")
+      (check (equal (err (finish-index 3 1 e1 (cat "sdir" (strbuf-to-str (push-be32 (strbuf-new 4) 0))))) "OK")
+             "sdir without directory entries accepted")
+      (check (equal (err (finish-index 3 1 (make-idx-entry 3 16384 o1 0 nil t t nil "d/") "")) "git: sparse index is not supported")
+             "sparse directory entry rejected"))))
+
 ;; Entry point running all pure --caps none unit and synthetic binary checks.
 (def main () -> str
   (if (and (test-sha1-and-loose)
@@ -1262,6 +1278,7 @@
            (test-r1103-obj-bounds-and-commit-parity)
            (test-index-skip-hash)
            (test-ref-text-trailing-data)
-           (test-merge-base-date-order))
+           (test-merge-base-date-order)
+           (test-index-required-extensions))
     "ALL_TESTS_PASSED"
     (error "git_test failed")))

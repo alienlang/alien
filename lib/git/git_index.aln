@@ -121,6 +121,12 @@
            (fx>= b2 32) (fx<= b2 126)
            (fx>= b3 32) (fx<= b3 126))))
 
+  ;; True iff a reader may skip the extension at raw[pos..]: git marks optional ones with 'A'..'Z'.
+  ;; "sdir" is safe too, because the sparse directory entries it announces are rejected one by one.
+  (def- skippable-ext? ((raw str) (pos i64)) -> bool
+    (let ((c0 (byte raw pos)))
+      (or (and (fx>= c0 65) (fx<= c0 90)) (bytes-span-eq raw pos "sdir"))))
+
   ;; Parse optional index extension sections between the final entry and the 20-byte trailer.
   (def- parse-extensions ((raw str) (pos i64) (data-end i64) (cnt i64)
                           (acc (list (pair str i64)))) -> (res/Result (list (pair str i64)) str)
@@ -129,6 +135,7 @@
       ((fx>= cnt 64) (res/Err "git: too many index extensions"))
       ((fx> pos (fx- data-end 8)) (res/Err "git: truncated index extension header"))
       ((not (valid-ext-sig? raw pos)) (res/Err "git: invalid index extension signature"))
+      ((not (skippable-ext? raw pos)) (res/Err (cat "git: unsupported index extension " (sub raw pos (fx+ pos 4)))))
       (t
        (let* ((sig (sub raw pos (fx+ pos 4)))
               (esz (obj/be32-at raw (fx+ pos 4)))
@@ -252,6 +259,8 @@
                       (next-pos (fx+ pos (fxand (fx+ (fx- nul pos) 8) -8))))
                  (cond
                    ((not len-ok) (values nil -1 "git: index entry name length mismatch"))
+                   ((fx= actual-len 0) (values nil -1 "git: empty index entry pathname (split index is not supported)"))
+                   ((fx= (bytes-u32be-at raw (fx+ pos 24)) 16384) (values nil -1 "git: sparse index is not supported"))
                    ((not (valid-index-path? raw name-start nul)) (values nil -1 "git: unsafe index entry pathname"))
                    ((fx> next-pos data-end) (values nil -1 "git: truncated index entry padding"))
                    ((not (check-nul-pad-fast raw nul next-pos))
