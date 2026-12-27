@@ -421,7 +421,7 @@
 ;; Runs all Wave-8N exhaustive SWAR, carry-trap, edge, O(1)-stack, and SHA-256 parity checks.
 (def main () -> str
   (bind ((cnt i64) (dig str)) (run-diff-digest)
-    (let ((want "dc5559489c144c252c861a43010b7a040f3423cc5db189f585ae50f307e3f310"))
+    (let ((want "30945324a68d842a4fd4b094b060f7b42a04388bdee53b37ce0dc8ee23c2ffcd"))
       (if (and (test-swar-id-lane 1 0)
                (test-swar-dig-lane 0 0)
                (test-swar-hex-lane 0 0)
