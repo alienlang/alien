@@ -1488,12 +1488,12 @@
 ;; Field VM HW flag cache and non-arithmetic op dispatcher (ops 4..11).
 (def- xa-air-rt-w1d-ecc-vm-ops ()
   '(
-    (routine "rt_w1d_ecc_hw_flags" ()
-      i64
+    ;; Cached probe result: mask 2 = field, point and lookup leaves, mask 4 = the X25519 ladder leaf, 1 = neither.
+    (routine "rt_w1d_ecc_hw_flags" () -> (i64) (attrs noguard no-tc)
       (let*
-        ((p ptr (i64->ptr (val->i64 (data "rt_d_ecc_hw_flags")))) (f i64 (load i64 p 0)))
+        ((p ptr (i64->ptr (val->i64 (data "rt_d_ecc_hw_flags")))) (f i64 (load-acq i64 p 0)))
         (if (!= f 0) (ret f))
-        ($x9 (v (call "rt_ecc_hw_probe" 0)) (store i64 p 0 v) (ret v))))
+        ($x9 (v (call "rt_ecc_hw_probe" 0)) (store-rel i64 p 0 v) (ret v))))
     (parse-s "rt_w1d_ecc_ok" (($x7 w n cl)) (i64) (attrs noguard)
       "(routine\"rt_w1d_ecc_ok\"(($x7 w n cl))->(i64)(attrs noguard)($x8(op(and w 31)d(and(shr w 6)8191)a(
   and(shr w 19)65535)b(and(shr w 35)8191)c0(and(shr w 48)255)e(shr w 56)cn(shl(+ c0($x25(== c0 0)))2)dn(
@@ -1745,10 +1745,10 @@
         ("rt_p256_mont_mul_hw" 3 0 nil nil) ("rt_p256_mont_sq_hw" 3 0 nil nil) ("rt_fe25519_add_hw" 3 0 nil nil)
         ("rt_fe25519_sub_hw" 3 0 nil nil) ("rt_p256_add_hw" 3 0 nil nil) ("rt_p256_sub_hw" 3 0 nil nil)
         ("rt_p256_dbl_hw" 2 0 nil nil) ("rt_p256_madd_hw" 4 0 nil nil) ("rt_fe25519_ed_dbl_hw" 3 0 nil nil)
-        ("rt_fe25519_ed_add_hw" 4 0 nil nil) ("rt_ecc_lookup_hw" 5 0 nil nil))
+        ("rt_fe25519_ed_add_hw" 4 0 nil nil) ("rt_x25519_ladder_hw" 2 0 nil nil) ("rt_ecc_lookup_hw" 5 0 nil nil))
       mode nil)))
 
-;; Portable stubs for the 26 x86-64 HW leaf labels on targets without hand-written leaves (WASM, Windows).
+;; Portable stubs for the 27 x86-64 HW leaf labels on targets without hand-written leaves (WASM, Windows).
 (def xa-air-rt-w1d-aead-nonx64-stubs () (xa-air-rt-w1d-aead-stubs-for 'nonx64))
 
 ;; Linux/Android AArch64 HW leaf stubs (`a64-aead-hw` marks leaves replaced by `xa_comp_aead_a64.aln`).
