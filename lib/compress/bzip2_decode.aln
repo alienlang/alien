@@ -1,4 +1,4 @@
-;;; Bzip2 selector, L1-resident u16 11-bit canonical Huffman, disjoint-AVX2 MTF, and fused BWT+RLE1 decoding.
+;;; Bzip2 selector, L1-resident u16 11-bit canonical Huffman, single-shuffle MTF, and fused BWT+RLE1 decoding.
 (module compress.bzip2_decode
   (export block parse-block parse-block-u8 parse-block-reuse parse-err-msg ParsedBlock ParsedOk ParsedErr ParsedBlockU8 ParsedU8Ok ParsedU8Err)
   (import compress.bzip2_bits :as bits)
@@ -17,23 +17,18 @@
     (ParsedU8Ok (data u8-vec) (n i64) (orig i64) (rand i64) (end i64) (counts i32-vec))
     (ParsedU8Err (msg str)))
 
-  ;; Cold decode context (source, selectors, canonical fallback table, eob, cap) touched only on refill/switch/slow/growth.
-  (struct PayCtx (src str) (sel str) (tab i32-vec) (eob i64) (cap i64))
+  ;; Cold decode context (source, selectors, canonical fallback table, cap) touched only on refill/switch/slow/growth.
+  (struct PayCtx (src str) (sel str) (tab i32-vec) (cap i64))
 
-  ;; Converts the second-level 16-bit mask into an ascending compact alphabet.
-  (def- bitmap-add ((v i64) (base i64) (j i64) (out !strbuf)) -> !strbuf
-    (if (fx= j 16) out
-      (bitmap-add v base (fx+ j 1)
-        (if (fx= (fxand v (fxshr 32768 j)) 0) out
-          (strbuf-push-byte! out (fx+ base j))))))
-
-  ;; Packs the selector position and verified alphabet or returns Invalid on truncation.
-  (def- bitmap ((s str) (p i64) (mask i64) (i i64) (out !strbuf)) -> out/Emit
-    (cond ((fx= i 16) (out/Decoded (strbuf-to-str out) p))
-          ((fx= (fxand mask (fxshr 32768 i)) 0) (bitmap s p mask (fx+ i 1) out))
-          (t (let ((v (bits/read-bits s p 16)))
-               (if (fx< v 0) (out/Invalid "bzip2: truncated alphabet")
-                 (bitmap s (fx+ p 16) mask (fx+ i 1) (bitmap-add v (fxshl i 4) 0 out)))))))
+  ;; Expands the two-level alphabet bitmap, where v holds the current 16-bit group mask or -1 between groups.
+  (def- bitmap ((s str) (p i64) (mask i64) (v i64) (i i64) (out !strbuf)) -> out/Emit
+    (cond ((fx= i 256) (out/Decoded (strbuf-to-str out) p))
+          ((fx>= v 0)
+           (bitmap s p mask (if (fx= (fxand i 15) 15) -1 v) (fx+ i 1)
+             (if (fx= (fxand v (fxshr 32768 (fxand i 15))) 0) out (strbuf-push-byte! out i))))
+          ((fx= (fxand mask (fxshr 32768 (fxshr i 4))) 0) (bitmap s p mask -1 (fx+ i 16) out))
+          (t (let ((w (bits/read-bits s p 16)))
+               (if (fx< w 0) (out/Invalid "bzip2: truncated alphabet") (bitmap s (fx+ p 16) mask w i out))))))
 
   ;; Unary selectors never scan further than the configured number of tables.
   (def- unary ((s str) (p i64) (i i64) (n i64)) -> i64
@@ -84,33 +79,31 @@
             (lengths s (fxshr a 5) k (fx+ i 1) n (i32-vec-set v (fx+ i 21) k)))))))
 
   ;; Table layout: limit[21], base[21], symbols[258], min length (301 i32s/group). Rejects oversubscription.
+  ;; The table's 21-slot scratch tail receives the first symbol slot of each code length for permutation.
   (def- canonical ((v i32-vec) (k i64) (code i64) (seen i64) (short i64) (base i64) (tab !i32-vec)) -> !i32-vec
     (if (fx= k 21) (i32-vec-set tab (fx+ base 300) short)
       (let* ((n (i32-vec-ref v k)) (next (fx+ code n)))
         (if (fx> next (fxshl 1 k)) (i32-vec-set tab (fx+ base 300) -1)
           (let* (((tab !i32-vec) (i32-vec-set tab (fx+ base k) (fx- next 1)))
+                 ((tab !i32-vec) (i32-vec-set tab (fx+ (fx- (i32-vec-len tab) 21) k) (fx+ (fx+ base 42) seen)))
                  ((tab !i32-vec) (i32-vec-set tab (fx+ (fx+ base 21) k) (fx- code seen)))
                  (low (if (and (fx= short 0) (fx> n 0)) k short)))
             (canonical v (fx+ k 1) (fxshl next 1) (fx+ seen n) low base tab))))))
 
-  ;; Seeds one write cursor per code length in the table's 21-slot scratch tail.
-  (def- perm-cursors ((v i32-vec) (k i64) (out i64) (tab !i32-vec)) -> !i32-vec
-    (if (fx= k 21) tab
-      (perm-cursors v (fx+ k 1) (fx+ out (i32-vec-ref v k))
-                    (i32-vec-set tab (fx+ (fx- (i32-vec-len tab) 21) k) out))))
-
-  ;; Writes the canonical permutation in increasing (length, symbol) order in one counting-sort pass.
+  ;; Writes the canonical permutation in increasing (length, symbol) order in one counting-sort pass, with EOB as 511.
   (def- permutation ((v i32-vec) (n i64) (i i64) (tab !i32-vec)) -> !i32-vec
     (if (fx= i n) tab
       (let* ((c (fx+ (fx- (i32-vec-len tab) 21) (i32-vec-ref v (fx+ i 21))))
              (p (i32-vec-ref tab c)))
-        (permutation v n (fx+ i 1) (i32-vec-set (i32-vec-set tab c (fx+ p 1)) p i)))))
+        (permutation v n (fx+ i 1) (i32-vec-set (i32-vec-set tab c (fx+ p 1)) p (if (fx= (fx+ i 1) n) 511 i))))))
 
   ;; Wide 4-byte/8-byte fill of u16 entries into the L1-resident 11-bit primary lookup table.
   (def- lut-fill-u32 ((lut !u8-vec) (p i64) (end i64) (v32 i64)) -> !u8-vec
-    (cond ((fx<= (fx+ p 8) end)
-           (lut-fill-u32 (u8-vec-set-u32 (u8-vec-set-u32 lut p v32) (fx+ p 4) v32) (fx+ p 8) end v32))
-          ((fx< p end) (u8-vec-set-u32 lut p v32))
+    (cond ((fx<= (fx+ p 16) end)
+           (let* (((a !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 lut p v32) (fx+ p 4) v32))
+                  ((b !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 a (fx+ p 8) v32) (fx+ p 12) v32)))
+             (lut-fill-u32 b (fx+ p 16) end v32)))
+          ((fx< p end) (lut-fill-u32 (u8-vec-set-u32 lut p v32) (fx+ p 4) end v32))
           (t lut)))
 
   ;; Fills 11-bit u16 primary lookup (4096 B/group, <= 24 KiB total, 100% L1D-resident) from canonical table tab.
@@ -136,20 +129,9 @@
         (if (fx< next 0) (values tab lut -1)
           (let (((tab !i32-vec) (canonical v 1 0 0 0 tbase tab)))
             (if (fx< (i32-vec-ref tab (fx+ tbase 300)) 0) (values tab lut -1)
-              (let* (((tab !i32-vec) (permutation v n 0 (perm-cursors v 1 (fx+ tbase 42) tab)))
+              (let* (((tab !i32-vec) (permutation v n 0 tab))
                      ((lut1 !u8-vec) (if fast-p (fill-lut-group v tab 1 0 0 0 tbase lbase lut) lut)))
                 (build-tables s next (fx- g 1) (fx+ tbase 301) (fx+ lbase 4096) n fast-p tab lut1))))))))
-
-  ;; Extends a canonical prefix until it identifies a symbol. Low nine bits encode the symbol.
-  (def- huff-more ((s str) (p i64) (tab i32-vec) (base i64) (code i64) (k i64)) -> i64
-    (cond ((fx< code 0) -1)
-          ((fx<= code (i32-vec-ref tab (fx+ base k)))
-           (let ((j (fx- code (i32-vec-ref tab (fx+ (fx+ base 21) k)))))
-             (if (or (fx< j 0) (fx>= j 258)) -1
-               (fxor (fxshl p 9) (i32-vec-ref tab (fx+ (fx+ base 42) j))))))
-          ((fx= k 20) -1)
-          (t (let ((b (bits/read-bits s p 1)))
-               (huff-more s (fx+ p 1) tab base (if (fx< b 0) -1 (fxor (fxshl code 1) b)) (fx+ k 1))))))
 
   ;; Resolves a canonical code from 20 already-buffered bits by widening the prefix; low nine bits encode the symbol.
   (def- huff-word ((tab i32-vec) (base i64) (w i64) (k i64) (p i64)) -> i64
@@ -161,55 +143,15 @@
               (fxor (fxshl (fx+ p k) 9) (i32-vec-ref tab (fx+ (fx+ base 42) j)))))
           (huff-word tab base w (fx+ k 1) p)))))
 
-  ;; Canonical fallback for codes > 11 bits or near end of stream (one 20-bit word read when the stream has room).
-  (def- huff-slow ((s str) (p i64) (tab i32-vec) (base i64) (k0 i64)) -> i64
-    (let ((k (let ((m (i32-vec-ref tab (fx+ base 300)))) (if (fx> k0 m) k0 m))) (w (bits/read-bits s p 20)))
-      (if (fx< w 0)
-        (huff-more s (fx+ p k) tab base (bits/read-bits s p k) k)
-        (huff-word tab base w k p))))
-
-  ;; Copies active alphabet bytes into out[base..base+len(alpha)) as the initial MTF table.
-  (def- alphabet-mtf-at ((alpha str) (i i64) (base i64) (mtf !u8-vec)) -> !u8-vec
-    (if (fx= i (len alpha)) mtf
-      (alphabet-mtf-at alpha (fx+ i 1) base (u8-vec-set mtf (fx+ base i) (byte alpha i)))))
+  ;; Peeks 20 input bits at bit p, where missing input reads as zero bits.
+  (def- peek20 ((s str) (p i64)) -> i64
+    (let* ((left (fx- (fxshl (len s) 3) p)) (n (if (fx< left 20) left 20)))
+      (fxshl (bits/read-bits s p n) (fx- 20 n))))
 
   ;; Extracts 256 u32 histogram counts from unified out's meta tail into an i32-vec.
   (def- extract-counts ((out &u8-vec) (cbase i64) (i i64) (dst !i32-vec)) -> !i32-vec
     (if (fx= i 256) dst
       (extract-counts out cbase (fx+ i 1) (i32-vec-set dst i (u8-vec-u32-at out (fx+ cbase (fxshl i 2)))))))
-
-  ;; Private macro: compact MTF move-to-front at out[base..base+512) (u16/u32/u64 for j <= 15, AVX2 copy for >= 16).
-  (defmacro mtf-move-at! (out base j b)
-    `(cond ((fx= ,j 1) (let ((_b (u8-vec-ref ,out ,base))) (u8-vec-set-u16 ,out ,base (fxor ,b (fxshl _b 8)))))
-           ((fx<= ,j 3)
-            (let* ((_w (u8-vec-u32-at ,out ,base)) (_sh (fxshl ,j 3))
-                   (_m (fx- (fxshl 1 _sh) 1)) (_hi (fx- 4294967295 (fx- (fxshl 256 _sh) 1))))
-              (u8-vec-set-u32 ,out ,base (fxor (fxand _w _hi) (fxor ,b (fxshl (fxand _w _m) 8))))))
-           ((fx<= ,j 7)
-            (let* ((_hi (u8-vec-u32-at ,out (fx+ ,base (fx- ,j 4)))) (_lo (u8-vec-u32-at ,out ,base))
-                   ((_a1 !u8-vec) (u8-vec-set-u32 ,out (fx+ ,base (fx- ,j 3)) _hi)))
-              (u8-vec-set (u8-vec-set-u32 _a1 (fx+ ,base 1) _lo) ,base ,b)))
-           ((fx<= ,j 15)
-            (let* ((_hi (u8-vec-u64-at ,out (fx+ ,base (fx- ,j 8)))) (_lo (u8-vec-u64-at ,out ,base))
-                   ((_a1 !u8-vec) (u8-vec-set-u64 ,out (fx+ ,base (fx- ,j 7)) _hi)))
-              (u8-vec-set (u8-vec-set-u64 _a1 (fx+ ,base 1) _lo) ,base ,b)))
-           (t (let (((_t1 !u8-vec) (u8-vec-copy ,out (fx+ ,base 256) ,out ,base ,j)))
-                (u8-vec-set (u8-vec-copy _t1 (fx+ ,base 1) _t1 (fx+ ,base 256) ,j) ,base ,b)))))
-
-  ;; Compact out-of-line MTF move at out[base..base+512) for emit-sym-u (inline u16/u32 for j <= 7 so small blocks avoid copy calls).
-  (def- move-front-at ((out !u8-vec) (base i64) (j i64) (b i64)) -> !u8-vec
-    (cond
-      ((fx= j 1) (u8-vec-set-u16 out base (fxor b (fxshl (u8-vec-ref out base) 8))))
-      ((fx<= j 3)
-       (let* ((w (u8-vec-u32-at out base)) (sh (fxshl j 3))
-              (m (fx- (fxshl 1 sh) 1)) (hi (fx- 4294967295 (fx- (fxshl 256 sh) 1))))
-         (u8-vec-set-u32 out base (fxor (fxand w hi) (fxor b (fxshl (fxand w m) 8))))))
-      ((fx<= j 7)
-       (let* ((hi (u8-vec-u32-at out (fx+ base (fx- j 4)))) (lo (u8-vec-u32-at out base))
-              ((a1 !u8-vec) (u8-vec-set-u32 out (fx+ base (fx- j 3)) hi)))
-         (u8-vec-set (u8-vec-set-u32 a1 (fx+ base 1) lo) base b)))
-      (t (let (((t1 !u8-vec) (u8-vec-copy out (fx+ base 256) out base j)))
-           (u8-vec-set (u8-vec-copy t1 (fx+ base 1) t1 (fx+ base 256) j) base b)))))
 
   ;; Grows unified symbol+meta !u8-vec preserving both out[0..olen) and the 1600-byte meta tail (1-step tiers < 2 KiB).
   (def- grow-sym-u ((buf !u8-vec) (olen i64) (need i64) (cap i64)) -> !u8-vec
@@ -220,23 +162,17 @@
            ((nb !u8-vec) (u8-vec-copy (u8-vec-make (fx+ new-tail 1600) 0) 0 buf 0 olen)))
       (u8-vec-copy nb new-tail buf old-tail 1600)))
 
-  ;; Emits a decoded non-run symbol with pending run + updates embedded counts[b] + MTF in unified out.
+  ;; Emits a decoded non-run symbol with its pending run, crediting both the run and the front byte's own slot to
+  ;; counts[m0], and moves the symbol to the front of the MTF in unified out.
   (def- emit-sym-u ((out !u8-vec) (olen i64) (j i64) (run i64) (cap i64)) -> !u8-vec
     (let* ((need (fx+ olen (fx+ run 1)))
            ((o0 !u8-vec) (if (fx<= need (fx- (u8-vec-len out) 1608)) out (grow-sym-u out olen need cap)))
            (tail (fx- (u8-vec-len o0) 1600))
-           (b (u8-vec-ref o0 (fx+ tail j)))
-           (cb (fx+ tail (fx+ 512 (fxshl b 2))))
-           ((o1 !u8-vec) (u8-vec-set-u32 o0 cb (fx+ (u8-vec-u32-at o0 cb) 1))))
-      (if (fx= run 0)
-        (move-front-at (u8-vec-set o1 olen b) tail j b)
-        (let* ((m0 (u8-vec-ref o1 tail)) (c0 (fx+ tail (fx+ 512 (fxshl m0 2))))
-               ((o2 !u8-vec) (u8-vec-set-u32 o1 c0 (fx+ (u8-vec-u32-at o1 c0) run)))
-               ((o3 !u8-vec)
-                (if (fx<= run 4)
-                  (u8-vec-set (u8-vec-set-u32 o2 olen (fx* m0 16843009)) (fx+ olen run) b)
-                  (u8-vec-set (u8-vec-fill o2 olen run m0) (fx+ olen run) b))))
-          (move-front-at o3 tail j b)))))
+           (b (u8-vec-ref o0 (fx+ tail j))) (m0 (u8-vec-ref o0 tail))
+           (c0 (fx+ tail (fx+ 512 (fxshl m0 2))))
+           ((o1 !u8-vec) (u8-vec-set-u32 o0 c0 (fx+ (u8-vec-u32-at o0 c0) (fx+ run 1))))
+           ((o2 !u8-vec) (u8-vec-set (if (fx= run 0) o1 (u8-vec-fill o1 olen run m0)) (fx+ olen run) b)))
+      (u8-vec-set (u8-vec-copy o2 (fx+ tail 1) o2 tail j) tail b)))
 
   ;; Finalizes the unified symbol+meta buffer on EOB (writes n, q, status=0 into meta tail; exact cap=need avoids EOB overshoot!).
   (def- finish-sym-raw ((out !u8-vec) (olen i64) (run i64) (cap i64) (q i64)) -> !u8-vec
@@ -244,7 +180,7 @@
            ((o0 !u8-vec) (if (fx<= need (fx- (u8-vec-len out) 1608)) out (grow-sym-u out olen need need)))
            (tail (fx- (u8-vec-len o0) 1600)) (m0 (u8-vec-ref o0 tail))
            (c0 (fx+ tail (fx+ 512 (fxshl m0 2))))
-           ((o1 !u8-vec) (if (fx= run 0) o0 (u8-vec-set-u32 o0 c0 (fx+ (u8-vec-u32-at o0 c0) run))))
+           ((o1 !u8-vec) (u8-vec-set-u32 o0 c0 (fx+ (u8-vec-u32-at o0 c0) (fx+ run 1))))
            ((o2 !u8-vec) (if (fx= run 0) o1 (u8-vec-fill o1 olen run m0))))
       (u8-vec-set (u8-vec-set-u56 (u8-vec-set-u56 o2 (fx+ tail 1536) need) (fx+ tail 1560) q) (fx+ tail 1576) 0)))
 
@@ -259,25 +195,26 @@
     (let* ((u (fx- (u8-vec-len out) 1608)) (bl (if (fx< u cap) u cap)))
       (fxor (fxshl bl 21) olen)))
 
-  ;; Saves burst exit state (pb, bb[lo/hi], wl, rs, ob) into unified out[tail+1536..tail+1584) and returns out (single cold tail helper).
-  (def- burst-exit-u ((out !u8-vec) (tail i64) (pb i64) (bb i64) (wl i64) (rs i64) (ob i64)) -> !u8-vec
-    (u8-vec-set-u56 (u8-vec-set-u56 (u8-vec-set-u56 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u56 out (fx+ tail 1536) pb)
-      (fx+ tail 1544) (fxand bb 4294967295)) (fx+ tail 1548) (fxshr bb 32)) (fx+ tail 1552) wl) (fx+ tail 1560) rs)
-      (fx+ tail 1568) ob))
+  ;; Saves burst exit state (input bit position, wl, rs, ob) into unified out[tail+1536..tail+1584) and returns out.
+  (def- burst-exit-u ((out !u8-vec) (tail i64) (pb i64) (wl i64) (rs i64) (ob i64)) -> !u8-vec
+    (u8-vec-set-u56 (u8-vec-set-u56 (u8-vec-set-u56 (u8-vec-set-u56 out
+      (fx+ tail 1536) (fx- (fxshl (fxshr pb 15) 3) (fxand pb 127)))
+      (fx+ tail 1552) wl) (fx+ tail 1560) rs) (fx+ tail 1568) ob))
 
-  ;; @opt-hot Zero-call single-buffer NOGC __pwf Huffman + 48-bit fixnum refill + inline MTF/counts burst loop.
+  ;; @opt-hot NOGC __pwf Huffman + 48-bit fixnum refill + single-shuffle MTF/counts burst loop.
   ;; Uses ONE !u8-vec holding BWT bytes [0..tail), MTF [tail..tail+256), counts u32 [tail+512..tail+1536) -> 0 write barriers, 0 GC roots!
+  ;; One u32 store covers a run of 1..3 front bytes plus the symbol, and one shuffle covers MTF ranks 1..15.
+  ;; pb packs (byte pos << 15 | group << 12 | buffered bits), rs (run << 29 | step), ob (limit << 21 | olen).
   (def- payload-burst ((s str) (sel str) (lut u8-vec) (pb i64) (bb i64) (wl i64) (rs i64) (ob i64)
                        (out !u8-vec)) -> !u8-vec
     (let ((tail (fx- (u8-vec-len out) 1600)))
       (cond
-        ((or (fx< tail 8) (fx< (u8-vec-len lut) 4096)) out)
         ((fx= (fxand wl 63) 0)
-         (let ((which (fxand (fxshr wl 6) 67108863)))
+         (let ((which (fxshr wl 6)))
            (if (fx>= which (len sel))
-             (burst-exit-u out tail pb bb wl rs ob)
+             (burst-exit-u out tail pb wl rs ob)
              (payload-burst s sel lut (fxor (fxand pb -28673) (fxshl (byte sel which) 12)) bb
-                            (fxor (fxand wl -4294967296) (fxor (fxshl (fx+ which 1) 6) 50))
+                            (fxor (fxshl (fx+ which 1) 6) 50)
                             rs ob out))))
         (t
          (let ((bc0 (fxand pb 127)))
@@ -287,86 +224,69 @@
                  (let ((rem-bb (fxand bb (fx- (fxshl 1 bc0) 1)))
                        (raw48 (fxor (fxshl (bytes-u32be-at s pos0) 16) (bytes-u16be-at s (fx+ pos0 4)))))
                    (payload-burst s sel lut (fx+ pb 196656) (fxor (fxshl rem-bb 48) raw48) wl rs ob out))
-                 (burst-exit-u out tail pb bb wl rs ob)))
+                 (burst-exit-u out tail pb wl rs ob)))
              (let ((fast (u8-vec-u16-at lut (fxand (fx+ (fxand pb 28672) (fxand (fxshr bb (fx- bc0 12)) 4094)) 32766))))
                (if (fx<= fast 0)
-                 (burst-exit-u out tail pb bb wl rs ob)
+                 (burst-exit-u out tail pb wl rs ob)
                  (let* ((v (fxshr fast 4)) (pb1 (fx- pb (fxand fast 15))) (wl1 (fx- wl 1))
-                        (eob (fxshr wl 32)) (olen (fxand ob 2097151)) (blen (fxshr ob 21)))
+                        (olen (fxand ob 2097151)) (blen (fxshr ob 21)))
                    (cond
                      ((fx< v 2)
                       (let* ((run (fxshr rs 29)) (step (fxand rs 536870911)) (r (fx+ run (fxshl step v))))
                         (if (or (fx>= step 1048576) (fx>= (fx+ olen r) blen))
-                          (burst-exit-u out tail pb bb wl rs ob)
+                          (burst-exit-u out tail pb wl rs ob)
                           (payload-burst s sel lut pb1 bb wl1 (fxor (fxshl r 29) (fxshl step 1)) ob out))))
-                     ((fx>= v eob)
-                      (burst-exit-u out tail pb bb wl rs ob))
-                     ((and (fx= v 2) (fx= rs 1) (fx< olen blen))
-                      (let* ((w16 (u8-vec-u16-at out tail)) (m0 (fxand w16 255)) (b (fxshr w16 8))
-                             (cb (fx+ tail (fx+ 512 (fxshl b 2))))
-                             ((o1 !u8-vec) (u8-vec-set-u16 out tail (fxor b (fxshl m0 8))))
-                             ((o2 !u8-vec) (u8-vec-set-u32 o1 cb (fx+ (u8-vec-u32-at o1 cb) 1))))
-                        (payload-burst s sel lut pb1 bb wl1 1 (fx+ ob 1) (u8-vec-set o2 olen b))))
+                     ((fx= v 511)
+                      (burst-exit-u out tail pb wl rs ob))
                      (t
                       (let ((run (fxshr rs 29)))
                         (if (fx>= (fx+ olen run) blen)
-                          (burst-exit-u out tail pb bb wl rs ob)
-                          (let* ((j (fx- v 1)) (m0 (u8-vec-ref out tail)) (b (u8-vec-ref out (fx+ tail j)))
-                                 (c0 (fx+ tail (fx+ 512 (fxshl m0 2)))) (cb (fx+ tail (fx+ 512 (fxshl b 2))))
+                          (burst-exit-u out tail pb wl rs ob)
+                          (let* ((m0 (u8-vec-ref out tail))
+                                 (b (u8-vec-ref out (fx+ tail (fx- v 1))))
+                                 (c0 (fx+ tail (fx+ 512 (fxshl m0 2))))
                                  ((o1 !u8-vec)
                                   (cond ((fx= run 0) (u8-vec-set out olen b))
-                                        ((fx<= run 4) (u8-vec-set (u8-vec-set-u32 out olen (fx* m0 16843009)) (fx+ olen run) b))
+                                        ((fx< run 4)
+                                         (u8-vec-set-u32 out olen (fxxor (fx* m0 16843009) (fxshl (fxxor m0 b) (fxshl run 3)))))
                                         (t (u8-vec-set (u8-vec-fill out olen run m0) (fx+ olen run) b))))
-                                 ((o2 !u8-vec) (if (fx= run 0) o1 (u8-vec-set-u32 o1 c0 (fx+ (u8-vec-u32-at o1 c0) run))))
-                                 ((o3 !u8-vec) (u8-vec-set-u32 o2 cb (fx+ (u8-vec-u32-at o2 cb) 1)))
-                                 ((o4 !u8-vec) (mtf-move-at! o3 tail j b)))
-                            (payload-burst s sel lut pb1 bb wl1 1 (fx+ ob (fx+ run 1)) o4)))))))))))))))
+                                 ((o2 !u8-vec) (u8-vec-set-u32 o1 c0 (fx+ (u8-vec-u32-at o1 c0) (fx+ run 1))))
+                                 ((o3 !u8-vec)
+                                  (if (fx<= v 16)
+                                    (u8-vec-swizzle16 o2 tail o2 tail (bits/mtf-perms) (fx- (fxshl v 4) 16))
+                                    (let (((t1 !u8-vec) (u8-vec-copy o2 (fx+ tail 256) o2 tail (fx- v 1))))
+                                      (u8-vec-set (u8-vec-copy t1 (fx+ tail 1) t1 (fx+ tail 256) (fx- v 1)) tail b)))))
+                            (payload-burst s sel lut pb1 bb wl1 1 (fx+ ob (fx+ run 1)) o3)))))))))))))))
 
-  ;; Outer self-tail-recursive Huffman + MTF driver delegating the 99% fast path to zero-call NOGC payload-burst.
+  ;; Outer self-tail-recursive driver resolving the one symbol where payload-burst stopped: a code over 11 bits, EOB,
+  ;; buffer growth, or the last few input bytes.
   ;; Returns unified !u8-vec with status (0=OK, 1=missing EOB, 2=block limit, 3=invalid Huffman) at tail+1576.
-  (def- payload-fast ((pb0 i64) (bb0 i64) (wl0 i64) (lut u8-vec) (rs0 i64) (ob0 i64) (out0 !u8-vec)
-                      (ctx PayCtx)) -> !u8-vec
-    (let* (((out !u8-vec) (payload-burst (payctx-src ctx) (payctx-sel ctx) lut pb0 bb0 wl0 rs0 ob0 out0))
+  (def- payload-fast ((q0 i64) (wl0 i64) (lut u8-vec) (rs0 i64) (ob0 i64) (out0 !u8-vec) (ctx PayCtx)) -> !u8-vec
+    (let* ((s (payctx-src ctx)) (sel (payctx-sel ctx)) (bc0 (fxand (fx- 0 q0) 7))
+           (grp0 (if (fx= wl0 0) 0 (byte sel (fx- (fxshr wl0 6) 1))))
+           ((out !u8-vec) (payload-burst s sel lut (fxor (fxshl (fxshr (fx+ q0 7) 3) 15) (fxor (fxshl grp0 12) bc0))
+                                         (if (fx= bc0 0) 0 (byte s (fxshr q0 3))) wl0 rs0 ob0 out0))
            (tail (fx- (u8-vec-len out) 1600))
-           (pb (u8-vec-u56-at out (fx+ tail 1536)))
-           (bb (fxor (u8-vec-u32-at out (fx+ tail 1544)) (fxshl (u8-vec-u32-at out (fx+ tail 1548)) 32)))
            (wl (u8-vec-u56-at out (fx+ tail 1552))) (rs (u8-vec-u56-at out (fx+ tail 1560)))
            (ob (u8-vec-u56-at out (fx+ tail 1568))))
       (if (fx= (fxand wl 63) 0)
         (mark-sym-err out 1)
-        (let* ((bc0 (fxand pb 127)) (s (payctx-src ctx)) (pos0 (fxshr pb 15))
-               (fast (if (fx>= bc0 12)
-                       (u8-vec-u16-at lut (fx+ (fxand pb 28672) (fxand (fxshr bb (fx- bc0 12)) 4094)))
-                       -1)))
-          (if (and (fx< fast 0) (fx<= (fx+ pos0 4) (len s)))
-            (let ((rem-bb (fxand bb (fx- (fxshl 1 bc0) 1))))
-              (payload-fast (fx+ pb 131104) (fxor (fxshl rem-bb 32) (bytes-u32be-at s pos0)) wl lut rs ob out ctx))
-            (bind ((v i64) (pb1 i64) (bb1 i64) (qend i64))
-                  (if (fx> fast 0)
-                    (let ((p1 (fx- pb (fxand fast 15))))
-                      (values (fxshr fast 4) p1 bb (fx- (fxshl (fxshr p1 15) 3) (fxand p1 127))))
-                    (let* ((grp (fxand (fxshr pb 12) 7))
-                           (rc (huff-slow s (fx- (fxshl pos0 3) bc0) (payctx-tab ctx) (fx+ 1 (fx* grp 301)) (if (fx= fast 0) 12 0))))
-                      (if (fx< rc 0)
-                        (values -1 pb bb 0)
-                        (let* ((q (fxshr rc 9)) (rem (fxand q 7)) (bpos (fxshr q 3))
-                               (pos1 (if (fx= rem 0) bpos (fx+ bpos 1)))
-                               (bc1 (if (fx= rem 0) 0 (fx- 8 rem)))
-                               (bb2 (if (fx= rem 0) 0 (fxand (byte s bpos) (fx- (fxshl 1 bc1) 1)))))
-                          (values (fxand rc 511) (fxor (fxshl pos1 15) (fxor (fxand pb 28672) bc1)) bb2 q)))))
-              (let* ((eob (fxshr wl 32)) (cap (payctx-cap ctx)) (olen (fxand ob 2097151))
-                     (room (fx- cap olen)) (wl1 (fx- wl 1)) (run (fxshr rs 29)))
-                (cond
-                  ((or (fx< v 0) (fx> v eob)) (mark-sym-err out 3))
-                  ((fx< v 2)
-                   (let* ((step (fxand rs 536870911)) (r (fx+ run (fxshl step v))))
-                     (if (or (fx> step room) (fx> r room)) (mark-sym-err out 2)
-                       (payload-fast pb1 bb1 wl1 lut (fxor (fxshl r 29) (fxshl step 1)) ob out ctx))))
-                  ((fx= v eob) (finish-sym-raw out olen run cap qend))
-                  ((fx>= run room) (mark-sym-err out 2))
-                  (t (let* (((o1 !u8-vec) (emit-sym-u out olen (fx- v 1) run cap))
-                            (ol1 (fx+ olen (fx+ run 1))))
-                       (payload-fast pb1 bb1 wl1 lut 1 (pack-ob-u o1 cap ol1) o1 ctx)))))))))))
+        (let* ((p (u8-vec-u56-at out (fx+ tail 1536))) (w (peek20 s p)) (grp (byte sel (fx- (fxshr wl 6) 1)))
+               (k (fxand (u8-vec-u16-at lut (fx+ (fxshl grp 12) (fxshl (fxshr w 9) 1))) 15))
+               (rc (huff-word (payctx-tab ctx) (fx+ 1 (fx* grp 301)) w (if (fx= k 0) 12 k) p))
+               (v (fxand rc 511)) (q (fxshr rc 9)) (cap (payctx-cap ctx)) (olen (fxand ob 2097151))
+               (room (fx- cap olen)) (wl1 (fx- wl 1)) (run (fxshr rs 29)))
+          (cond
+            ((or (fx< rc 0) (fx> q (fxshl (len s) 3))) (mark-sym-err out 3))
+            ((fx< v 2)
+             (let* ((step (fxand rs 536870911)) (r (fx+ run (fxshl step v))))
+               (if (or (fx> step room) (fx> r room)) (mark-sym-err out 2)
+                 (payload-fast q wl1 lut (fxor (fxshl r 29) (fxshl step 1)) ob out ctx))))
+            ((fx= v 511) (finish-sym-raw out olen run cap q))
+            ((fx>= run room) (mark-sym-err out 2))
+            (t (let* (((o1 !u8-vec) (emit-sym-u out olen (fx- v 1) run cap))
+                      (ol1 (fx+ olen (fx+ run 1))))
+                 (payload-fast q wl1 lut 1 (pack-ob-u o1 cap ol1) o1 ctx))))))))
 
   ;; Canonical symbol loop for tiny/huge blocks (n < 16 selectors or cap >= 2^21; shares unified buffer).
   (def- payload-small ((s str) (q i64) (wl i64) (base i64) (ctx PayCtx)
@@ -376,18 +296,17 @@
         (if (fx= which (len sel)) (mark-sym-err out 1)
           (payload-small s q (fxor (fxshl (fx+ which 1) 6) 50) (fx+ 1 (fx* (byte sel which) 301))
                          ctx run step olen out)))
-      (let ((rc (huff-slow s q (payctx-tab ctx) base 0)))
-        (if (fx< rc 0) (mark-sym-err out 3)
-          (let* ((v (fxand rc 511)) (q1 (fxshr rc 9)) (eob (payctx-eob ctx))
+      (let* ((tab (payctx-tab ctx)) (rc (huff-word tab base (peek20 s q) (i32-vec-ref tab (fx+ base 300)) q)))
+        (if (or (fx< rc 0) (fx> (fxshr rc 9) (fxshl (len s) 3))) (mark-sym-err out 3)
+          (let* ((v (fxand rc 511)) (q1 (fxshr rc 9))
                  (cap (payctx-cap ctx)) (room (fx- cap olen)) (wl1 (fx- wl 1)))
             (cond
-              ((fx> v eob) (mark-sym-err out 3))
               ((fx< v 2)
                (let ((rem (fx- room run)))
                  (if (or (fx<= step 0) (fx> step (fxshr rem v))) (mark-sym-err out 2)
                    (payload-small s q1 wl1 base ctx (fx+ run (fxshl step v))
                                   (if (fx>= step 576460752303423488) -1 (fxshl step 1)) olen out))))
-              ((fx= v eob) (finish-sym-raw out olen run cap q1))
+              ((fx= v 511) (finish-sym-raw out olen run cap q1))
               ((fx>= run room) (mark-sym-err out 2))
               (t (let (((o1 !u8-vec) (emit-sym-u out olen (fx- v 1) run cap)))
                    (payload-small s q1 wl1 base ctx 0 1 (fx+ olen (fx+ run 1)) o1)))))))))
@@ -399,14 +318,15 @@
                            (u8-vec-fill reuse (fx- (u8-vec-len reuse) 1088) 1024 0)
                            (u8-vec-make need 0)))
            (tail (fx- (u8-vec-len b0) 1600)))
-      (alphabet-mtf-at alpha 0 tail b0)))
+      ;; Counts credit a byte once it leaves the front, so the first front byte starts one below zero.
+      (u8-vec-copy-str (u8-vec-set-u32 b0 (fx+ tail (fx+ 512 (fxshl (byte alpha 0) 2))) 4294967295) tail alpha)))
 
   ;; Zero-alloc-reuse block parser: writes n (tail+1536), orig (1544), rand (1552), end (1560), status (1576: 0=ok, 1..9=err).
   (def parse-block-reuse ((s str) (p i64) (bwt-cap i64) (reuse !u8-vec)) -> !u8-vec
     (let ((rand (bits/read-bits s p 1)) (orig (bits/read-bits s (fx+ p 1) 24))
           (mask (bits/read-bits s (fx+ p 25) 16)))
       (if (or (fx< mask 0) (fx>= orig bwt-cap)) (mark-sym-err reuse 4)
-        (match (bitmap s (fx+ p 41) mask 0 (strbuf-new 0))
+        (match (bitmap s (fx+ p 41) mask -1 0 (strbuf-new 0))
           ((out/Invalid _) (mark-sym-err reuse 5))
           ((out/Decoded alpha q)
            (let* ((g (bits/read-bits s q 3)) (n (bits/read-bits s (fx+ q 3) 15)) (q1 (fx+ q 18))
@@ -423,22 +343,16 @@
                                     (i32-vec-make (fx+ 22 (fx* g 301)) 0)
                                     (u8-vec-make (if fast-p (fxshl g 12) 0) 0))
                       (if (fx< k 0) (mark-sym-err reuse 8)
-                        (let* ((rem-b (fxand k 7)) (b0 (fxshr k 3))
-                               (pos0 (if (fx= rem-b 0) b0 (fx+ b0 1)))
-                               (bc0 (if (fx= rem-b 0) 0 (fx- 8 rem-b)))
-                               (bb0 (if (fx= rem-b 0) 0 (fxand (byte s b0) (fx- (fxshl 1 bc0) 1))))
-                               (rem-in (fx- (len s) pos0))
+                        (let* ((rem-in (fx- (len s) (fxshr (fx+ k 7) 3)))
                                (in-cap (let ((sc (fxshl rem-in 5))) (if (fx< sc 4096) 4096 sc)))
                                (mul (cond ((fx> rem-in (fx* n 36)) 50) ((fx< n 200) 80) (t 145)))
                                (est-cap (if (fx< (fx* n mul) bwt-cap) (fx* n mul) bwt-cap))
                                (init-cap (if (fx< est-cap in-cap) est-cap in-cap))
-                               (eob (fx- a 1))
-                               (ctx (make-payctx s sel tab eob bwt-cap))
+                               (ctx (make-payctx s sel tab bwt-cap))
                                ((buf !u8-vec) (prep-sym-buf reuse init-cap alpha))
                                ((res !u8-vec)
                                 (if fast-p
-                                  (payload-fast (fxor (fxshl pos0 15) bc0) bb0 (fxshl eob 32) lut 1
-                                                (pack-ob-u buf bwt-cap 0) buf ctx)
+                                  (payload-fast k 0 lut 1 (pack-ob-u buf bwt-cap 0) buf ctx)
                                   (payload-small s k 0 0 ctx 0 1 0 buf)))
                                (tail (fx- (u8-vec-len res) 1600))
                                (st (u8-vec-ref res (fx+ tail 1576))))
