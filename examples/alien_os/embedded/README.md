@@ -43,7 +43,7 @@ make test-alienfs-modularity
 # Override comparison base on single-branch/fork checkouts using the target merge branch or exact
 # pre-PR base commit (requires non-shallow history with a merge base; never use HEAD~1 on multi-commit branches):
 make test-alienfs-modularity ALIENFS_MODULARITY_BASE_REF=upstream/main
-./build/alien-run --lib-dir lib tests/os/fs/run_os_fs_modularity_test.aln --require-git-base
+./build/alien-run --lib-dir lib --lib-dir tests/os tests/os/fs/run_os_fs_modularity_test.aln --require-git-base
 ```
 
 The suite verifies:
