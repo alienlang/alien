@@ -1,0 +1,416 @@
+;;; Compile-time C source macros, plus the shared build, sanitizer, profile and C11 runner
+;;; infrastructure for c_core_suite.aln. The engine unit runners that only need that
+;;; infrastructure live here too, so the check modules below them stay about their checks.
+(module c_core_runner.c_core_suite_build
+  (import devtools.mod_path :as mp)
+  (import sh :as sh)
+  (import str :as s)
+  (import san_probe :as sp)
+  (import c_core_test_native_policy :as native)
+  (import host.c_core_test_engine_link :as engine)
+  (export lines c-fn try-cmd run-steps any-mask-eq alien-s-modules map-root-paths leaf-objs c11-cmd probe-san find-root build-host-codec-obj c11-link-run run-aln-drv shared-c-objs run-c-unit ensure-profile run-r2-whitebox run-fault-crash-matrix run-integration)
+
+  ;;; ============================================================================
+  ;;; Section 0: Hygienic Compile-Time Macros (Fail-Closed, O(N) Folding)
+  ;;; ============================================================================
+
+  ;; Join a list of strings in O(total bytes) using an affine !strbuf.
+  (def- m-join-strs (xs sb)
+    (if (null xs) (strbuf-to-str sb) (m-join-strs (cdr xs) (strbuf-push-str! sb (car xs)))))
+
+  ;; Coalesce adjacent string literals in xs into single literals in O(N), then emit literal or (cat ...).
+  (def- m-flush-str (srun acc)
+    (cond ((null srun) acc)
+          ((null (cdr srun)) (cons (car srun) acc))
+          (t (cons (m-join-strs (reverse srun) (strbuf-new 64)) acc))))
+
+  (def- m-coalesce (xs srun acc)
+    (cond ((null xs) (reverse (m-flush-str srun acc)))
+          ((stringp (car xs)) (m-coalesce (cdr xs) (cons (car xs) srun) acc))
+          (t (m-coalesce (cdr xs) nil (cons (car xs) (m-flush-str srun acc))))))
+
+  (def- m-sjoin (parts)
+    (let ((merged (m-coalesce parts nil nil)))
+      (cond ((null merged) "") ((null (cdr merged)) (car merged)) (t (cons 'cat merged)))))
+
+  ;; Convert a string or number literal into a string, failing closed on other AST nodes.
+  (def- m-atom-str (x ctx)
+    (cond ((stringp x) x) ((numberp x) (str x)) (t (error (cat ctx ": expected string or number literal")))))
+
+  ;; Return true iff xs is a proper list of exact length n.
+  (def- m-len-eq (xs n)
+    (cond ((fx= n 0) (null xs)) ((pairp xs) (m-len-eq (cdr xs) (fx- n 1))) (t nil)))
+
+  ;; Compile one c-fn statement item into reversed output chunks acc; fail-closed on unknown tags/arity.
+  (def- m-c-stmt (it acc)
+    (cond
+      ((stringp it) (cons (cat "  " it "\n") acc))
+      ((not (pairp it)) (error "c-fn: statement must be string or tagged list"))
+      (t
+       (let ((tag (car it)) (a (cdr it)))
+         (cond
+           ((and (eq tag ':raw) (m-len-eq a 1)) (cons (car a) acc))
+           ((and (eq tag ':rej) (m-len-eq a 2))
+            (cons (cat "  if (" (m-atom-str (car (cdr a)) ":rej") ") return "
+                       (m-atom-str (car a) ":rej") ";\n") acc))
+           ((and (eq tag ':req) (m-len-eq a 2))
+            (cons (cat "  if (!(" (m-atom-str (car (cdr a)) ":req") ")) return "
+                       (m-atom-str (car a) ":req") ";\n") acc))
+           ((and (eq tag ':chk) (m-len-eq a 2))
+            (cons (cat "  CHECK(" (m-atom-str (car (cdr a)) ":chk") ", \""
+                       (m-atom-str (car a) ":chk") "\");\n") acc))
+           (t (error "c-fn: unknown statement tag or bad arity")))))))
+
+  (def- m-c-stmts (xs acc)
+    (if (null xs) acc (m-c-stmts (cdr xs) (m-c-stmt (car xs) acc))))
+
+  (def- m-c-fn (sig stmts acc)
+    (cons "}\n" (m-c-stmts stmts (cons (cat (m-atom-str sig "c-fn sig") " {\n") acc))))
+
+  ;; Compile one item of (lines ...) into reversed output chunks acc; fail-closed on unknown tags/arity.
+  (def- m-line-item (it acc)
+    (cond
+      ((stringp it) (cons (cat it "\n") acc))
+      ((not (pairp it)) (error "lines: item must be string or tagged list"))
+      (t
+       (let ((tag (car it)) (a (cdr it)))
+         (cond
+           ((and (eq tag ':raw) (m-len-eq a 1)) (cons (car a) acc))
+           ((and (eq tag ':inc) (m-len-eq a 1)) (cons "\"\n" (cons (car a) (cons "#include \"" acc))))
+           ((and (eq tag ':fn) (pairp a)) (m-c-fn (car a) (cdr a) acc))
+           (t (error "lines: unknown tag or bad arity")))))))
+
+  (def- m-lines (xs acc)
+    (if (null xs) (reverse acc) (m-lines (cdr xs) (m-line-item (car xs) acc))))
+
+  ;; Emit newline-terminated lines and compile-time folded (:fn ...) / (:inc ...) / (:raw ...) blocks.
+  (defmacro lines (&rest xs)
+    (m-sjoin (m-lines xs nil)))
+
+  ;; Emit a C function definition folded into one static string literal at macro-expansion time.
+  (defmacro c-fn (sig &rest stmts)
+    (m-sjoin (reverse (m-c-fn sig stmts nil))))
+
+  ;; Run body when exec result r# exits 0; otherwise print "[FAIL] <fail-prefix>: <stderr>" and return fail-val.
+  (defmacro try-cmd (rc-expr fail-prefix fail-val &rest body)
+    `(let ((r# ,rc-expr))
+       (if (fx= (at r# 0) 0)
+         (progn ,@body)
+         (progn (print-err (cat "[FAIL] " ,fail-prefix ": " (at r# 2))) ,fail-val))))
+
+  ;; Run i64-returning steps sequentially, short-circuiting on the first non-zero status.
+  (defmacro run-steps (&rest steps)
+    (cond ((null steps) 0)
+          ((null (cdr steps)) (car steps))
+          (t `(let ((rc# ,(car steps))) (if (fx= rc# 0) (run-steps ,@(cdr steps)) rc#)))))
+
+  ;; Build `(or (fx= (fxand w-sym mask) val) ...)` over (mask val) pairs; fail-closed on bad arity.
+  (def- m-mask-eq (w-sym pairs acc)
+    (if (null pairs)
+      (cons 'or (reverse acc))
+      (let ((p (car pairs)))
+        (if (not (m-len-eq p 2))
+          (error "any-mask-eq: each clause must be (mask val)")
+          (m-mask-eq w-sym (cdr pairs) (cons (list 'fx= (list 'fxand w-sym (car p)) (car (cdr p))) acc))))))
+
+  ;; True iff `(fxand w mask) == val` for any `(mask val)` pair; evaluates w once.
+  (defmacro any-mask-eq (w &rest pairs)
+    (if (null pairs)
+      (error "any-mask-eq: requires at least one (mask val) pair")
+      `(let ((w# ,w)) ,(m-mask-eq `w# pairs nil))))
+
+  ;;; ============================================================================
+  ;;; Section 1: Shared Build, Sanitizer & Runner Infrastructure
+  ;;; ============================================================================
+
+  ;; Single source of truth for the 4 Typed Alien-S modules: #(prefix src-rel obj-name hdr-name).
+  (def alien-s-modules () -> (list (vec str))
+    (list (vec "core_" "lib/db_mobile/adm_core_leaf_s.aln" "adm_core_leaf_s.o" "adm_core_leaf_s.h")
+          (vec "store_" "lib/db_mobile/adm_store_leaf_s.aln" "adm_store_leaf_s.o" "adm_store_leaf_s.h")
+          (vec "posix_" "ext/db_mobile/core/adm_store_posix_leaf_s.aln" "adm_store_posix_leaf_s.o"
+               "adm_store_posix_leaf_s.h")
+          (vec "cs_" "ext/db_mobile/core/adm_core_s.aln" "adm_core_s.o" "adm_core_s.h")))
+
+  ;; Join each relative path in rels under root in O(N).
+  (def map-root-paths ((root str) (rels (list str)) (acc (list str))) -> (list str)
+    (if (null rels) (reverse acc) (map-root-paths root (cdr rels) (cons (sh/path-join root (car rels)) acc))))
+
+  ;; Collect compiled Typed Alien-S object paths inside wd in canonical link order.
+  (def- leaf-objs-loop ((wd str) (ms (list (vec str))) (acc (list str))) -> (list str)
+    (if (null ms) (reverse acc) (leaf-objs-loop wd (cdr ms) (cons (sh/path-join wd (at (car ms) 2)) acc))))
+
+  (def leaf-objs ((wd str)) -> (list str)
+    (leaf-objs-loop wd (alien-s-modules) nil))
+
+  ;; Standard strict C11 compiler command prefix with -I<core-dir> and caller-provided opt/extra flags.
+  (def c11-cmd ((cc str) (core-dir str) (opt (list str)) (extra (list str))) -> (list str)
+    (append (cons cc (cons "-std=c11" opt))
+            (append (list "-Wall" "-Wextra" "-Werror" "-Wpedantic" (cat "-I" core-dir)) extra)))
+
+  ;; Sanitizer flag lists and ASan/UBSan runtime environment options.
+  (def- asan-flags () -> (list str)
+    (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all"))
+
+  (def- trap-flags () -> (list str)
+    (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+
+  (def- asan-env () -> (list (pair str str))
+    (list (cons "ASAN_OPTIONS" "halt_on_error=1:detect_leaks=1:abort_on_error=1")
+          (cons "UBSAN_OPTIONS" "print_stacktrace=1:halt_on_error=1")))
+
+  ;; Probe ASan (and optionally trapping UBSan fallback); returns #(use-cc san-fl env is-asan).
+  (def probe-san ((cc str) (try-trap bool)) -> (vec any) (!fs-ro !exec)
+    (let* ((af (asan-flags))
+           (tf (trap-flags))
+           (pa (sp/probe-sanitizer-flags af nil))
+           (pt (if (or (eq (car pa) 'ok) (not try-trap)) pa (sp/probe-sanitizer-flags tf nil))))
+      (cond
+        ((eq (car pa) 'ok) (vec (cdr pa) af (asan-env) t))
+        ((and try-trap (eq (car pt) 'ok)) (vec (cdr pt) tf nil nil))
+        (t (vec cc nil nil nil)))))
+
+  ;; Execute argv (with optional env), verify exit 0 and pass-tag in stdout, print stdout or failure diagnostic.
+  (def- exec-pass-check ((env (list (pair str str))) (argv (list str)) (label str) (pass-tag str) (prefix str)) -> i64
+        (!io !exec)
+    (let ((rr (if (null env) (sh/exec-cmd argv "") (sh/exec-env env argv nil))))
+      (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) pass-tag))
+        (progn (print (cat prefix (s/rstrip-nl (at rr 1)))) 0)
+        (progn (print-err (cat "[FAIL] " label ": " (cat (at rr 1) (at rr 2)))) 1))))
+
+  ;; Locate Alien checkout root containing ext/db_mobile/core/adm_types.h.
+  (def find-root ((dir (? str))) -> (? str) !fs-ro
+    (cond
+      ((or (null dir) (equal dir "")) nil)
+      ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_types.h")) dir)
+      (t (let ((p (sh/dirname dir)))
+           (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+  ;; Probe whether cc accepts a single compiler flag (e.g. -ftrivial-auto-var-init=pattern) cleanly across clang and gcc.
+  (def- probe-cc-flag ((wd str) (cc str) (flag str)) -> (list str) (!fs !fs-ro !exec)
+    (let* ((src (sh/path-join wd "cc_flag_probe.c"))
+           (bin (sh/path-join wd "cc_flag_probe"))
+           (_w (write-file src "int main(void) { char b[8]; b[0] = 0; return b[0]; }\n"))
+           (rc (sh/exec-cmd (list cc "-std=c11" "-O1" "-Werror" flag src "-o" bin) "")))
+      (if (fx= (at rc 0) 0) (list flag) nil)))
+
+  ;; Compile each Typed Alien-S module in ms for host target tgt into wd, with the C header that the walk and RPC shims
+  ;; include; return nil on success else first stderr.
+  (def- compile-alien-s-all ((alien-bin str) (root str) (wd str) (tgt str) (ms (list (vec str)))) -> (? str) !exec
+    (if (null ms)
+      nil
+      (let* ((m (car ms))
+             (rc (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                    "--emit-header" (sh/path-join wd (at m 3))
+                                    "--file" (sh/path-join root (at m 1))
+                                    "--out-obj" (sh/path-join wd (at m 2))) "")))
+        (if (fx= (at rc 0) 0) (compile-alien-s-all alien-bin root wd tgt (cdr ms)) (at rc 2)))))
+
+  ;; Compile the shipped host codec ext adm_codec_s.als plus adm_{core,store,store_posix}_leaf_s.aln and ext adm_core_s.aln
+  ;; into wd once for all C11 links.
+  (def build-host-codec-obj ((root str) (wd str)) -> (? str) (!io !fs-ro !exec)
+    (let* ((alien-bin (sh/path-join root "build/alien"))
+           (tgt (native/host-alien-target))
+           (hc-obj (sh/path-join wd "adm_codec_s.o"))
+           (rc1 (sh/exec-cmd (list alien-bin "--hidden" "--target" tgt "-O2" "--allow-static-mut" "--allow-crc32" "--verify-ir"
+                                   "--file" (sh/path-join root "ext/db_mobile/core/adm_codec_s.als") "--out-obj" hc-obj) ""))
+           (err (if (fx= (at rc1 0) 0) (compile-alien-s-all alien-bin root wd tgt (alien-s-modules)) (at rc1 2))))
+      (if (null err) hc-obj (progn (print-err (cat "[FAIL] adm_codec_s/adm_*_leaf_s/adm_core_s compile: " err)) nil))))
+
+  ;; Build a C11 binary and run it with exec-pass-check; returns 0 on PASS else 1.
+  (def c11-link-run ((cmd (list str)) (env (list (pair str str))) (argv (list str))
+                      (link-lbl str) (run-lbl str) (pass-tag str) (prefix str)) -> i64 (!io !exec)
+    (try-cmd (sh/exec-cmd cmd "") link-lbl 1 (exec-pass-check env argv run-lbl pass-tag prefix)))
+
+  ;; Compile one Pure-Alien test suite .aln file to a native object file in wd.
+  (def- compile-suite-obj ((root str) (wd str) (name str) (aln-rel str)) -> (? str) (!io !fs-ro !exec)
+    (let ((obj (sh/path-join wd (cat name ".o"))))
+      (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" (native/host-alien-target)
+                                  "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
+                                  "--file" (sh/path-join root aln-rel) "--out-obj" obj) "")
+               (cat name " .aln compile") nil obj)))
+
+  ;; Resolve relative test sources into C paths and compiled Pure-Alien .o paths.
+  (def- resolve-unit-srcs ((root str) (wd str) (name str) (rels (list str))) -> (? (list str)) (!io !fs-ro !exec)
+    (if (null rels)
+      nil
+      (let* ((rel (car rels))
+             (item (if (s/ends-with rel ".aln") (compile-suite-obj root wd name rel) (sh/path-join root rel))))
+        (cond
+          ((null item) nil)
+          ((null (cdr rels)) (list item))
+          (t (let ((rest (resolve-unit-srcs root wd name (cdr rels)))) (if (null rest) nil (cons item rest))))))))
+
+  ;; Compile each tagged source once, retaining object inputs and link order. Report the first failure and return nil.
+  (def shared-c-objs ((wd str) (tag str) (base (list str)) (srcs (list str)) (acc (list str))) -> (? (list str))
+        (!io !fs-ro !exec)
+    (if (null srcs)
+      (reverse acc)
+      (let* ((obj (if (s/ends-with (car srcs) ".o") (car srcs)
+                    (sh/path-join wd (cat tag "_" (sh/basename (car srcs)) ".o"))))
+             (rc (if (sh/file-p obj) (list 0 "" "") (sh/exec-cmd (append base (list "-c" (car srcs) "-o" obj)) ""))))
+        (try-cmd rc (cat tag " " (car srcs) " compile") nil (shared-c-objs wd tag base (cdr srcs) (cons obj acc))))))
+
+  ;; Write, compile, link, and execute a Pure-Alien C-ABI driver in wd; returns 0 on PASS else 1.
+  (def run-aln-drv ((root str) (wd str) (cc str) (name str) (src str) (use-san bool) (pass-asan-arg bool)
+                     (c-rels (list str)) (objs (list str)) (args (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+           (drv-aln (sh/path-join wd (cat name ".aln")))
+           (drv-obj (sh/path-join wd (cat name ".o")))
+           (drv-exe (sh/path-join wd name))
+           (_w (write-file drv-aln src)))
+      (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" (native/host-alien-target)
+                                  "--strict-types" "-O2" "--out-obj" drv-obj "--file" drv-aln) "")
+               (cat name " compile") 1
+        (let* ((san (if use-san (probe-san cc nil) (vec cc nil nil nil)))
+               (use-cc (at san 0)) (san-fl (at san 1)) (env (at san 2))
+               (c-paths (map-root-paths root c-rels nil))
+               (inputs (append c-paths (cons drv-obj objs)))
+               (cmd (if (null c-paths)
+                      (append (cons use-cc inputs) (list "-lm" "-pthread" "-o" drv-exe))
+                      (append (c11-cmd use-cc core-dir (list "-O1" "-g") san-fl)
+                              (append inputs (list "-pthread" "-lm" "-o" drv-exe)))))
+               (run-args (if pass-asan-arg (append args (list (if (at san 3) "1" "0"))) args)))
+          (c11-link-run cmd env (cons drv-exe run-args)
+                        (cat name " link") (cat name " run") (cat "[PASS] " name) "")))))
+
+  ;; Compile the conformance engine callbacks into their own hosted Alien runtime.
+  (def- build-conformance ((root str) (wd str)) -> (? str) (!io !exec)
+    (let ((obj (sh/path-join wd "c_store_conformance.o")))
+      (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" (native/host-alien-target)
+                                  "--strict-types" "-O2" "--lib" "--lib-prefix" "adm_conf_" "--caps" "ffi,io,fs-ro,try,actors"
+                                  "--lib-dir" (sh/path-join root "lib")
+                                  "--file" (sh/path-join root "tests/db_mobile/c_core/c_store_conformance_engine.aln")
+                                  "--out-obj" obj) "")
+               "hosted conformance compile" nil obj)))
+
+  ;; Build and run one C11/Pure-Alien no-engine test binary with strict warnings and best available sanitizer.
+  (def run-c-unit ((root str) (wd str) (cc str) (hc-obj str) (name str) (srcs-rel (list str)) (extra-defs (list str))
+                    (extra-link (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((unit-srcs (resolve-unit-srcs root wd name srcs-rel))
+           (conf (equal name "c_store_conformance_test"))
+           (lib-obj (if conf (build-conformance root wd) nil)))
+      (if (or (null unit-srcs) (and conf (null lib-obj)))
+        1
+        (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+               (san (probe-san cc t))
+               (use-cc (at san 0)) (san-fl (at san 1)) (env (at san 2))
+               (init-fl (probe-cc-flag wd use-cc "-ftrivial-auto-var-init=pattern"))
+               (exe (sh/path-join wd name))
+               (inputs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
+                                                          "ext/db_mobile/core/adm_core.c") nil)
+                               (append unit-srcs (append (if (null lib-obj) nil (list lib-obj)) (cons hc-obj (leaf-objs wd))))))
+               (base-fl (c11-cmd use-cc core-dir (list "-O1" "-g")
+                                 (cons "-DADM_NO_NATIVE_ENGINE" (append init-fl (append extra-defs san-fl)))))
+               ;; Units without extra defines share one object per C source, so their link takes no compile-only flags.
+               (link-in (if (null extra-defs) (shared-c-objs wd "c_unit" base-fl inputs nil) inputs))
+               (link-cc (if (null extra-defs) (cons use-cc san-fl) base-fl))
+               (link-fl (append extra-link (list "-pthread" "-lm" "-o" exe)))
+               (pass-tag (if (equal name "posix_fault_test")
+                           "[PASS] posix_fault_test (150 checks, 0 failures)"
+                           (cat "[PASS] " name))))
+          (if (null link-in)
+            (progn (print-err (cat "[FAIL] " name " compile: shared C objects failed")) 1)
+            (c11-link-run (append link-cc (append link-in link-fl)) env (list exe)
+                          (cat name " compile") (cat name " run") pass-tag ""))))))
+
+  ;; Compile lib/db_mobile/profile_<prof>_native.aln into wd unless an earlier item of this shard did, and return the object.
+  (def ensure-profile ((root str) (wd str) (prof str)) -> (? str) (!io !fs-ro !exec)
+    (let ((obj (sh/path-join wd (cat "profile_" prof "_native.o"))))
+      (if (sh/file-p obj)
+        obj
+        (try-cmd (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--target" "x86-64-linux" "--strict-types"
+                                            "--strict-c-abi" "-O1" "--lib")
+                                      (append (if (equal prof "seal") (list "--lib-prefix" "adm_seal_") nil)
+                                              (list "--lib-dir" (sh/path-join root "lib") "--file"
+                                                    (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" prof "_native.aln")))
+                                                    "--out-obj" obj))) "")
+                 (cat "profile_" prof "_native.o compile") nil obj))))
+
+  ;; Link c_core_integration_suite.o against one engine profile.
+  (def- build-profile-exe ((root str) (wd str) (cc str) (hc-obj str) (int-obj str) (prof str)) -> (? str)
+        (!io !fs-ro !exec)
+    (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+           (obj (ensure-profile root wd prof))
+           (exe (sh/path-join wd (cat "c_core_integration_" prof))))
+      (if (null obj)
+        nil
+        ;; The core, search and full binaries differ only in the profile object: build the C sources once.
+        (let* ((c-objs (shared-c-objs wd "c_int"
+                                      (c11-cmd cc core-dir (list "-O1" "-g") (list "-DADM_ENABLE_TEST_HOOKS"))
+                                      (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
+                                                                 "ext/db_mobile/core/adm_core.c"
+                                                                 "tests/db_mobile/c_core/adm_test_posix_shim.c")
+                                                      nil)
+                                      nil))
+               (objs (append (list int-obj obj hc-obj) (leaf-objs wd))))
+          (if (null c-objs)
+            (progn (print-err (cat "[FAIL] c_core_integration_" prof " link: shared C objects failed")) nil)
+            (try-cmd (sh/exec-cmd (cons cc (append c-objs (append objs (append (engine/engine-link nil) (list "-pthread" "-lm" "-o" exe))))) "")
+                     (cat "c_core_integration_" prof " link") nil exe))))))
+
+  ;; Build and run the R2 POSIX mmap white-box test against an already-compiled profile_core_native.o.
+  (def run-r2-whitebox ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)
+    (let ((wb-obj (compile-suite-obj root wd "r2_mmap_whitebox_suite"
+                                     "tests/db_mobile/c_core/r2_mmap_whitebox_suite.aln")))
+      (if (null wb-obj)
+        1
+        (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+               (exe (sh/path-join wd "r2_mmap_whitebox_test"))
+               (srcs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
+                                                        "tests/db_mobile/c_core/adm_test_posix_shim.c"
+                                                        "tests/db_mobile/c_core/r2_mmap_whitebox_shim.c") nil)
+                             (append (list wb-obj (sh/path-join wd "profile_core_native.o") hc-obj) (leaf-objs wd)))))
+          (c11-link-run (append (c11-cmd cc core-dir (list "-O1" "-g") nil)
+                                (append srcs (list "-pthread" "-lm" "-o" exe)))
+                        nil (list exe) "r2_mmap_whitebox_test link" "r2_mmap_whitebox_test run"
+                        "[PASS] r2_mmap_whitebox_test" "")))))
+
+  ;; Prefer trapping UBSan for the full crash matrix. Without a supporting compiler, report the
+  ;; instrumentation skip and still run the behavioral assertions, as for other optional native tools.
+  (def run-fault-crash-matrix ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs-ro !exec)
+    (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
+           (seal-obj (sh/path-join wd "profile_seal_native.o"))
+           (exe (sh/path-join wd "posix_fault_crash_matrix"))
+           (tf (trap-flags))
+           (p-trap (sp/probe-sanitizer-flags tf nil))
+           (use-cc (if (eq (car p-trap) 'ok) (cdr p-trap) cc))
+           (ubsan-fl (if (eq (car p-trap) 'ok) tf nil))
+           (suite-obj (compile-suite-obj root wd "posix_fault_matrix_suite"
+                                         "tests/db_mobile/c_core/posix_fault_matrix_suite.aln")))
+      (if (null suite-obj)
+        1
+        (progn
+          (if (null ubsan-fl) (print "[SKIP] posix_fault_crash_matrix trapping UBSan: compiler support not found") nil)
+          (let* ((srcs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
+                                                          "ext/db_mobile/core/adm_core.c"
+                                                          "tests/db_mobile/c_core/adm_test_posix_shim.c"
+                                                          "tests/db_mobile/c_core/posix_fault_test.c") nil)
+                               (append (list suite-obj (sh/path-join wd "profile_core_native.o") seal-obj hc-obj)
+                                       (leaf-objs wd))))
+                 (defs (append (list "-DADM_TEST_FAULT_INJECT" "-DADM_HAS_SEAL" "-DADM_TEST_WRAP_SYNC") ubsan-fl))
+                 (link-fl (list "-Wl,--wrap=fdatasync" "-Wl,--wrap=fsync" "-pthread" "-lm" "-o" exe)))
+            (c11-link-run (append (c11-cmd use-cc core-dir (list "-O1" "-g") defs) (append srcs link-fl))
+                          nil (list exe) "posix_fault_crash_matrix link" "posix_fault_crash_matrix run"
+                          "[PASS] posix_fault_test (381 checks, 0 failures)"
+                          "[PASS] posix_fault_crash_matrix: "))))))
+
+  ;; Build and execute the core, search, cross-profile rejection and full integration suites.
+  (def run-integration ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((int-obj (compile-suite-obj root wd "c_core_integration_suite"
+                                      "tests/db_mobile/c_core/c_core_integration_suite.aln")))
+      (if (null int-obj)
+        1
+        (let ((core-exe (build-profile-exe root wd cc hc-obj int-obj "core"))
+              (srch-exe (build-profile-exe root wd cc hc-obj int-obj "search"))
+              (full-exe (build-profile-exe root wd cc hc-obj int-obj "full")))
+          (if (or (null core-exe) (null srch-exe) (null full-exe))
+            1
+            (let ((keep-dir (sh/path-join wd "search_keep")))
+              (sh/mkdir-p keep-dir)
+              (run-steps
+                (exec-pass-check nil (list core-exe) "integration-core" "[PASS] c_core_integration_test" "")
+                (exec-pass-check nil (list srch-exe "--keep-root" keep-dir)
+                                 "integration-search" "[PASS] c_core_integration_test" "")
+                (exec-pass-check nil (list core-exe "--expect-reject" keep-dir "search_e2e_db")
+                                 "integration-core-rejects-search" "[PASS] c_core_integration_test" "")
+                (exec-pass-check nil (list full-exe) "integration-full" "[PASS] c_core_integration_test" "")))))))))
