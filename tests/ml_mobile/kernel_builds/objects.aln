@@ -1,0 +1,350 @@
+;;; Shipped archive and decoded object instruction audits.
+(module kernel_builds.objects
+  (export decode-insn scan-objs find-a64-objdump run-shipped-audit reassemblable)
+
+  (import sh :as sh)
+  (import test_kernel_asm :as ka)
+  (import str :as s)
+  (import mlm_test_common :as tc)
+  (import kernel_builds.common :only (units base-flags skip compile-alien-kobj host-arm-p resolve-cc host-isa))
+  (import kernel_builds.runtime :only (native-expected-tier fenv-report-want fenv-report))
+
+  ;; The index of the first "." or "/" in o (a lane or predicate suffix), or its length.
+  (def- reg-end ((o str)) -> i64
+    (let ((d (string-find o "." 0)) (sl (string-find o "/" 0)))
+      (cond ((and (fx>= d 0) (or (fx< sl 0) (fx< d sl))) d) ((fx>= sl 0) sl) (t (len o)))))
+
+  ;; True when an operand is register prefix c followed by a number (h3, z12, p0), with an optional .lane or
+  ;; /m-style predicate suffix.
+  (def- reg-operand-p ((o str) (c str)) -> bool
+    (and (fx>= (len o) 2) (s/starts-with o c) (fx> (reg-end o) 1) (s/digits-p (sub o 1 (reg-end o)))))
+
+  ;; True when some operand is a half-precision register or arrangement (h0..h31, .4h, .8h).
+  (def- half-operand-p ((ops (list str))) -> bool
+    (cond
+      ((null ops) nil)
+      ((let ((o (s/trim (car ops)))) (or (s/contains o ".4h") (s/contains o ".8h") (reg-operand-p o "h"))) t)
+      (t (half-operand-p (cdr ops)))))
+
+  ;; True when some operand is an SVE vector or predicate register (z0..z31, p0..p15).
+  (def- sve-operand-p ((ops (list str))) -> bool
+    (cond
+      ((null ops) nil)
+      ((let ((o (s/trim (car ops)))) (or (reg-operand-p o "z") (reg-operand-p o "p"))) t)
+      (t (sve-operand-p (cdr ops)))))
+
+  ;; True for FP16 arithmetic (FEAT_FP16): a floating-point instruction, or scvtf/ucvtf, on half-precision
+  ;; operands or lanes, except the baseline ARMv8-A conversions fcvt, fcvtn, fcvtn2, fcvtl and fcvtl2. Apple's
+  ;; llvm-objdump puts the arrangement on the mnemonic (fadd.8h), so both places are checked and the exemption
+  ;; compares the mnemonic without that suffix. Integer NEON on .8h or .4h lanes (smull, sadalp) never matches.
+  (def- fp16-insn-p ((m str) (ops (list str))) -> bool
+    (let ((base (if (s/contains m ".") (sub m 0 (string-find m "." 0)) m)))
+      (and (or (s/starts-with base "f") (equal base "scvtf") (equal base "ucvtf"))
+           (not (ka/has-word (list "fcvt" "fcvtn" "fcvtn2" "fcvtl" "fcvtl2") base))
+           (or (s/contains m ".4h") (s/contains m ".8h") (half-operand-p ops)))))
+
+  ;; The instruction text of one objdump -d line, joined from the tab fields after the address and the bytes, with
+  ;; any // comment dropped; "" for a line that holds no instruction. The columns are found by position, never by
+  ;; content (a mnemonic such as fadd is spelled with hex letters): in the GNU layout the first field is exactly
+  ;; "addr:" and the bytes have their own field; in the LLVM layout the first field holds the address and the bytes.
+  (def decode-insn ((ln str)) -> str
+    (let* ((tabs (s/split-char ln "\t"))
+           (rest (cond
+                   ((null tabs) nil)
+                   ((s/ends-with (s/trim (car tabs)) ":") (if (pairp (cdr tabs)) (cdr (cdr tabs)) nil))
+                   ((s/contains (car tabs) ":") (cdr tabs))
+                   (t nil)))
+           (text (string-join rest " "))
+           (c1 (string-find text "//" 0))
+           (c2 (string-find text ";" 0))
+           (cmt (cond ((and (fx>= c1 0) (or (fx< c2 0) (fx< c1 c2))) c1) (t c2))))
+      (s/trim (if (fx< cmt 0) text (sub text 0 cmt)))))
+
+  ;; The decoded instructions that must not appear in a shipped object of this host. On AArch64: fused
+  ;; multiply-adds and estimates, DotProd outside DotProd/I8MM units, I8MM outside the I8MM unit, every LSE
+  ;; atomic, non-hint PAC, FP16 arithmetic and SVE. On x86-64: FMA3/FMA4.
+  (def- shipped-bad-p ((ln str) (dotprod-unit bool) (i8mm-unit bool) (arm bool)) -> bool
+    (let* ((insn (decode-insn ln))
+           (words (s/split-ws insn))
+           (m (if (pairp words) (car words) ""))
+           (ops (if (pairp words) (s/split-char (s/trim (sub insn (len m) (len insn))) ",") nil)))
+      (if arm
+        (or (ka/has-prefix-in m (ka/a64-banned))
+            (ka/has-word (list ".word" ".inst" ".long" ".short" ".byte" "<unknown>" "udf") m)
+            (ka/has-word (list "pacia" "pacib" "paciza" "pacizb" "autia" "autib" "autiza" "autizb" "xpaci" "xpacd") m)
+            (and (not dotprod-unit) (not i8mm-unit) (ka/has-prefix-in m (list "sdot" "udot")))
+            (and (not i8mm-unit) (ka/has-prefix-in m (list "smmla" "ummla" "usmmla" "usdot" "sudot")))
+            (ka/starts-with-any m (list "ldadd" "ldclr" "ldeor" "ldset" "ldsmax" "ldsmin" "ldumax" "ldumin" "swp" "cas"
+                                     "stadd" "stclr" "steor" "stset" "stsmax" "stsmin" "stumax" "stumin" "ldapr" "ldapur"
+                                    "stlur" "frint32" "frint64" "fjcvtzs" "fcadd" "fcmla" "sqrdmlah" "sqrdmlsh" "bfcvt"
+                                        "bfdot"
+                                     "bfmmla" "bfmlal" "ldraa" "ldrab" "retaa" "retab" "braa" "brab" "blraa" "blrab"
+                                     "pacda" "pacdb" "pacdza" "pacdzb" "pacga" "autda" "autdb" "autdza" "autdzb"
+                                    "rdvl" "addvl" "addpl" "cntb" "cnth" "cntw" "cntd" "bc." "cfinv" "axflag" "xaflag"
+                                        "crc32"))
+            (fp16-insn-p m ops)
+            (sve-operand-p ops))
+        (or (s/starts-with m "vfmadd") (s/starts-with m "vfmsub") (s/starts-with m "vfnmadd") (s/starts-with m
+            "vfnmsub")))))
+
+  ;; Count the forbidden decoded instructions of one object (objdump -d output lines).
+  (def- count-shipped ((lines (list str)) (dotprod-unit bool) (i8mm-unit bool) (arm bool)) -> i64
+    (cond
+      ((null lines) 0)
+      ((shipped-bad-p (car lines) dotprod-unit i8mm-unit arm) (fx+ 1 (count-shipped (cdr lines) dotprod-unit i8mm-unit
+          arm)))
+      (t (count-shipped (cdr lines) dotprod-unit i8mm-unit arm))))
+
+  ;; The member names of an archive (ar t), sorted, or nil when ar fails.
+  (def- archive-members ((ar str) (lib str)) -> (? (list str)) (!io !exec)
+    (let ((r (sh/exec-cmd (list ar "t" lib) "")))
+      (if (fx= (at r 0) 0) (s/sort-strings (nonblank (s/split-lines (at r 1)))) nil)))
+
+  ;; The non-blank lines, without archive symbol-table members (__.SYMDEF and __.SYMDEF SORTED from Apple's ar,
+  ;; / and // from System V and GNU archives), which are not objects.
+  (def- nonblank ((ls (list str))) -> (list str)
+    (if (null ls)
+      nil
+      (let ((t1 (s/trim (car ls))))
+        (if (or (equal t1 "") (s/starts-with t1 "__.SYMDEF") (equal t1 "/") (equal t1 "//"))
+          (nonblank (cdr ls))
+          (cons t1 (nonblank (cdr ls)))))))
+
+  ;; The object names the archive must hold, one per C unit plus freestanding Typed Alien-S leaves, sorted.
+  (def- expected-members () -> (list str)
+    (s/sort-strings (append (tc/fs-member-names) (member-names (units)))))
+
+  ;; Each unit's object name (ampk_x.c -> ampk_x.o).
+  (def- member-names ((us (list (pair str str)))) -> (list str)
+    (if (null us)
+      nil
+      (let ((b (sh/basename (car (car us))))) (cons (cat (sub b 0 (fx- (len b) 2)) ".o") (member-names (cdr us))))))
+
+  ;; Build the host library with make into dir (extra make arguments appended), check that libampk.a holds exactly
+  ;; one member per unit, extract those members and count their forbidden decoded instructions: (count . error
+  ;; message or ""). A failed disassembly is an error, never a clean scan.
+  (def- scan-shipped ((mk str) (od str) (ar str) (dir str) (extra (list str))) -> (pair i64 str) (!io !fs !fs-ro !exec)
+    (let ((b (sh/exec-cmd (append (list mk "-s" (cat "MLM_BUILD=" dir)) (append extra (list "ml-mobile-runtime"))) "")))
+      (if (not (fx= (at b 0) 0))
+        (cons 0 (cat "make ml-mobile-runtime failed: " (cat (at b 1) (at b 2))))
+        (let* ((lib (cat dir "/libampk.a"))
+               (members (archive-members ar lib))
+               (xdir (cat dir "/members"))
+               (_ (sh/mkdir-p xdir)))
+          (cond
+            ((null members) (cons 0 "ar t failed on libampk.a"))
+            ((not (equal members (expected-members)))
+             (cons 0 (cat "libampk.a holds " (cat (string-join members " ") (cat "; expected " (string-join
+                 (expected-members) " "))))))
+            (t (let ((x (sh/exec-cmd (list "sh" "-c" "cd \"$1\" && \"$2\" x \"$3\"" "sh" xdir ar lib) "")))
+                 (if (not (fx= (at x 0) 0))
+                   (cons 0 (cat "ar x failed: " (at x 2)))
+                   (scan-objs od xdir members (host-arm-p) 0)))))))))
+
+  ;; Run rt_out.aln against a write(2) that takes only part of each request; returns failure count.
+  (def- short-write-test ((dir str) (out-src str) (short-write-src str)) -> i64 (!io !fs-ro !exec)
+    (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))) (tgt (tc/host-alien-target))
+          (obj (cat dir "/rt-out-test.o")) (bin (cat dir "/out-test")))
+      (if (or (null cc) (equal tgt ""))
+        (skip "harness output after short writes: no C compiler or unsupported host alien target")
+        (let* ((a (compile-alien-kobj tgt out-src obj))
+               (leaf (tc/leaf-obj short-write-src tgt dir (list "--allow-static-mut")))
+               (l (if (fx= (at a 0) 0)
+                    (sh/exec-cmd (cons cc (append (list obj leaf) (append (tc/host-link-libs) (list "-o" bin)))) "") a))
+               (r (if (fx= (at l 0) 0) (sh/exec-cmd (list bin) "") l)))
+          (if (fx= (at r 0) 0)
+            (progn (print "[PASS] harness output after short writes: complete, in order, at most 4096 bytes a call") 0)
+            (progn (print-err (cat "[FAIL] harness output after short writes: rc " (str (at r 0)) " " (at r 2))) 1))))))
+
+  ;; Link native FP-environment and dispatch tests against shipped libampk.a and run them; returns failure count.
+  (def- archive-link-tests ((dir str) (fenv-src str) (dispatch-src str)
+                            (fenv-hosted (list str)) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))) (lib (cat dir "/shipped/libampk.a")))
+      (if (null cc)
+        (skip "archive link test: no C compiler (clang, gcc) found")
+        (let* ((fbin (cat dir "/fenv-test-archive")) (fobj (cat dir "/rt-fenv-archive.o"))
+               (dobj (cat dir "/rt-dispatch-archive.o")) (tgt (tc/host-alien-target))
+               (fac (if (equal tgt "") (vec 0 "" "") (compile-alien-kobj tgt fenv-src fobj)))
+               (dac (if (equal tgt "") (vec 0 "" "") (compile-alien-kobj tgt dispatch-src dobj)))
+               (dbin (cat dir "/dispatch-test-archive"))
+               (flink (append (list fobj lib) (append (tc/host-link-libs) (list "-lm" "-o" fbin))))
+               (dlink (append (list dobj lib) (append (tc/host-link-libs) (list "-lm" "-o" dbin))))
+               (fc (cond ((equal tgt "") (vec 0 "" "")) ((not (fx= (at fac 0) 0)) fac)
+                     (t (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" (append (host-isa nil) (append fenv-hosted flink))))) ""))))
+               (dc (cond ((equal tgt "") (vec 0 "" "")) ((not (fx= (at dac 0) 0)) dac)
+                     (t (let ((da (append (host-isa nil) (append dispatch-main dlink))))
+                          (sh/exec-cmd (cons cc (append (base-flags) (cons "-O2" da))) ""))))))
+          (fx+ (if (equal tgt "")
+                 (skip "FP environment test linked against libampk.a: unsupported host alien target")
+                 (fenv-report-want "FP environment test linked against libampk.a" fc (list fbin "scalar")
+                     "(tier scalar)"))
+               (if (equal (native-expected-tier) "")
+                 (skip "dispatch test linked against libampk.a: the host DotProd probe is unavailable")
+                 (fenv-report "dispatch test linked against libampk.a" dc (list dbin (native-expected-tier)))))))))
+
+  ;; Disassemble each object and count its forbidden instructions: (count . error message or "").
+  (def scan-objs ((od str) (dir str) (objs (list str)) (arm bool) (acc i64)) -> (pair i64 str) (!io !fs-ro !exec)
+    (if (null objs)
+      (cons acc "")
+      (let ((r (sh/exec-cmd (list od "-d" (sh/path-join dir (car objs))) "")))
+        (if (not (fx= (at r 0) 0))
+          (cons acc (cat "objdump failed on " (cat (car objs) (cat ": " (at r 2)))))
+          (scan-objs od dir (cdr objs) arm
+                     (fx+ acc (count-shipped (s/split-lines (at r 1))
+                                             (s/contains (car objs) "dotprod")
+                                             (s/contains (car objs) "i8mm") arm)))))))
+
+  ;; A C source for the decoded-scan canaries: an LSE atomic (ldaddal at -march=armv8.1-a) or FP16 arithmetic.
+  (def- scan-canary-src ((fp16 bool)) -> str
+    (if fp16
+      "_Float16 add_h(_Float16 a, _Float16 b) { return a + b; }\n"
+      "long bump(long *p) { return __atomic_fetch_add(p, 1, __ATOMIC_SEQ_CST); }\n"))
+
+  ;; The decoded scan on one line of each objdump layout (GNU: address, bytes and mnemonic in separate tab fields;
+  ;; LLVM: address and bytes in one field), so a layout change cannot empty the scan. Returns the failure count.
+  (def- layout-fixtures () -> i64 !io
+    (let ((gnu (cat "   0:\t1f000000 \tfmadd\ts0, s0, s0, s0" ""))
+          (llvm "       0: 1f000000     \tfmadd\ts0, s0, s0, s0")
+          (x86 "   0:\tc4 e2 79 a9 c1       \tvfmadd213ss %xmm1,%xmm0,%xmm0"))
+      (if (and (shipped-bad-p gnu nil nil t) (shipped-bad-p llvm nil nil t) (shipped-bad-p x86 nil nil nil)
+               (equal (decode-insn llvm) "fmadd s0, s0, s0, s0")
+               (not (shipped-bad-p "   0:\t0e21c000 \tsmull\tv0.8h, v0.8b, v1.8b" nil nil t))
+               (not (shipped-bad-p "   0:\t4e606801 \tsadalp\tv1.4s, v0.8h" nil nil t))
+               (not (shipped-bad-p "   0:\t1e23c000 \tfcvt\th0, s0" nil nil t))
+               (not (shipped-bad-p "   0:\t0e216800 \tfcvtn\tv0.4h, v0.4s" nil nil t))
+               (shipped-bad-p "   0:\t4e82a420 \tsmmla\tv0.4s, v1.16b, v2.16b" t nil t)
+               (not (shipped-bad-p "   0:\t4e82a420 \tsmmla\tv0.4s, v1.16b, v2.16b" nil t t))
+               (shipped-bad-p "   0:\t1ef80000 \tfcvtzs\tw0, h0" nil nil t)
+               (shipped-bad-p "   0:\t1ee22820 \tfadd\th0, h1, h2" nil nil t)
+               (shipped-bad-p "   0:\t04a00000 \tadd\tz0.s, z0.s, z0.s" nil nil t)
+               (shipped-bad-p "       0: 6e411c00     \tfmul.8h\tv0, v0, v1" nil nil t)
+               (shipped-bad-p "       0: 65cab000     \tfcvt\tz0.s, p0/m, z0.d" nil nil t)
+               (shipped-bad-p "       0: b8bfc000     \tldapr\tw0, [x0]" nil nil t)
+               (shipped-bad-p "       0: d71f0800     \tbraaz\tx0" nil nil t)
+               (shipped-bad-p "       0: dac10020     \tpacia\tx0, x1" nil nil t)
+               (shipped-bad-p "       0: dac11020     \tautia\tx0, x1" nil nil t)
+               (shipped-bad-p "       0: dac143e0     \txpaci\tx0" nil nil t)
+               (not (shipped-bad-p "       0: d503233f     \tpaciasp" nil nil t))
+               (not (shipped-bad-p "       0: d50323bf     \tautiasp" nil nil t))
+               (not (shipped-bad-p "       0: d503245f     \tbti\tc" nil nil t))
+               (not (shipped-bad-p "       0: d50320ff     \txpaclri" nil nil t))
+               (shipped-bad-p "       0: 04bf5020     \trdvl\tx0, #1" nil nil t)
+               (shipped-bad-p "       0: 54000090     \tbc.eq\t0x10" nil nil t)
+               (not (shipped-bad-p "       0: 0e612ab5     \txtn\tv21.4h, v21.4s" nil nil t))
+               (shipped-bad-p "       0: 0000         \t.short\t0x0000" nil nil t)
+               (shipped-bad-p "       0: 1f           \t.byte\t0x1f" nil nil t)
+               (s/contains (string-join (reassemblable (list "       0: 0000         \t.short\t0x0000") nil) "\n")
+                   ".error")
+               (equal (decode-insn "       0: 1ee12800     \tfadd\th0, h0, h1") "fadd h0, h0, h1"))
+        (progn (print
+            (cat "[PASS] decoded-scan fixtures: GNU and LLVM layouts decode; integer NEON"
+                 " and baseline fcvt pass, FP16 and SVE are flagged")) 0)
+        (progn (print-err "[FAIL] decoded-scan fixtures: an objdump layout no longer decodes") 1))))
+
+  ;; A disassembler that decodes AArch64: $LLVM_OBJDUMP, llvm-objdump on PATH, or the host objdump on an
+  ;; AArch64 host; nil otherwise.
+  (def find-a64-objdump ((od (? str))) -> (? str) (!io !fs-ro !exec)
+    (let ((env (sh/getenv "LLVM_OBJDUMP")))
+      (cond
+        ((and (stringp env) (sh/exec-p env)) env)
+        ((not (null (sh/which "llvm-objdump"))) (sh/which "llvm-objdump"))
+        ((host-arm-p) od)
+        (t nil))))
+
+  ;; Decoded-scan canaries: an ldaddal object, an FP16 arithmetic object and a non-object must each fail the scan.
+  ;; Returns the failure count (with a skip mark when no AArch64 disassembler is available).
+  (def- decoded-canaries ((cl str) (od0 (? str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((od (find-a64-objdump od0)))
+      (if (null od)
+        (skip "decoded-scan canaries: no AArch64 disassembler (set LLVM_OBJDUMP or put llvm-objdump on PATH)")
+        (decoded-canaries-with cl od dir))))
+
+  ;; The decoded-scan canaries with an AArch64 disassembler.
+  (def- decoded-canaries-with ((cl str) (od str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((cases (list (list "LSE ldaddal" "-march=armv8.1-a" nil) (list "FP16 arithmetic" "-march=armv8.2-a+fp16" t)))
+           (fails (decoded-canary-loop cl od dir cases))
+           (junk (cat dir "/not-an-object.o"))
+           (_ (write-file junk "this is not an object file\n"))
+           (bad (scan-objs od dir (list "not-an-object.o") t 0)))
+      (if (equal (cdr bad) "")
+        (progn (print-err "[FAIL] decoded-scan canary: a failed disassembly scanned as clean") (fx+ fails 1))
+        (progn (print "[PASS] decoded-scan canary: a failed disassembly is an error") fails))))
+
+  ;; One canary per case: compile for AArch64, disassemble, and require the scan to flag it.
+  (def- decoded-canary-loop ((cl str) (od str) (dir str) (cases (list (list any)))) -> i64 (!io !fs !fs-ro !exec)
+    (if (null cases)
+      0
+      (let* ((c (car cases))
+             (src (cat dir (cat "/scan-canary-" (cat (str (len cases)) ".c"))))
+             (obj (cat src ".o"))
+             (_ (write-file src (scan-canary-src (at c 2))))
+             (b (sh/exec-cmd (list cl "--target=aarch64-linux-gnu" (at c 1) "-O2" "-nostdlibinc" "-c" src "-o" obj) ""))
+             (r (if (fx= (at b 0) 0) (sh/exec-cmd (list od "-d" obj) "") b))
+             (n (if (fx= (at r 0) 0) (count-shipped (s/split-lines (at r 1)) nil nil t) 0))
+             (ok (fx> n 0)))
+        (if ok
+          (print (cat "[PASS] decoded-scan canary: " (cat (at c 0) " is flagged")))
+          (print-err (cat "[FAIL] decoded-scan canary: " (cat (at c 0) (cat " was not flagged " (at r 2))))))
+        (fx+ (if ok 0 1) (decoded-canary-loop cl od dir (cdr cases))))))
+
+  ;; Audit the objects make ml-mobile-runtime ships on this host, then rebuild them with -ffp-contract=fast
+  ;; (and FMA allowed, under clang) to prove the decoded scan sees fused instructions. Returns the failure count.
+  (def run-shipped-audit ((dir str) (open-src str) (metal-src str) (out-src str) (short-write-src str)
+                           (fenv-src str) (dispatch-src str) (fenv-hosted (list str)) (dispatch-main (list str))) -> i64 (!io !fs !fs-ro !exec)
+    (let ((mk (sh/which "make")) (od (sh/sys-which "objdump")) (cl (sh/sys-which "clang")) (ar (sh/sys-which "ar"))
+          (cc (resolve-cc)))
+      (cond
+        ((null mk) (skip "shipped-object audit: make not found"))
+        ((null cc) (skip "shipped-object audit: the C compiler make would use (CC or cc) was not found"))
+        ((null od) (skip "shipped-object audit: objdump not found"))
+        ((null ar) (skip "shipped-object audit: ar not found"))
+        (t (let* ((arm (host-arm-p))
+                  (real (scan-shipped mk od ar (cat dir "/shipped") nil))
+                  (fast (if (null cl) (cons 0 "clang not found")
+                          (let* ((cd (cat dir "/shipped-canary")) (_m (sh/mkdir-p cd)) (fc (cat cd "/fma_c.c"))
+                                 (_w (write-file fc "float fma_c(float a, float b, float c){return a*b+c;}\n"))
+                                 (cf (cons "-O2" (cons "-ffp-contract=fast" (if arm nil (list "-march=x86-64-v3")))))
+                                 (ccr (sh/exec-cmd (cons cl (append cf (list "-c" fc "-o" (cat cd "/fma_c.o")))) "")))
+                            (if (fx= (at ccr 0) 0) (scan-objs od cd (list "fma_c.o") arm 0) (cons 0 (at ccr 2)))))))
+             (fx+ (cond
+                    ((not (equal (cdr real) "")) (print-err (cat "[FAIL] shipped-object audit: " (cdr real))) 1)
+                    ((fx> (car real) 0)
+                     (print-err (cat "[FAIL] shipped-object audit: " (cat (str (car real))
+                         " forbidden instructions in libampk.a objects")))
+                     1)
+                    (t (print
+                        "[PASS] shipped-object audit: libampk.a holds one member per unit and no forbidden instruction")
+                       (let ((fa (tc/audit-freestanding-targets open-src metal-src
+                                   (list "x86-64-linux" "x86-64-linux-android" "aarch64-linux" "aarch64-linux-android"
+                                         "aarch64-apple-darwin" "aarch64-apple-ios" "aarch64-apple-ios-sim") dir)))
+                         (fx+ (fx+ (car fa) (fx* (cdr fa) (tc/skip-mark)))
+                              (fx+ (short-write-test dir out-src short-write-src) (archive-link-tests dir fenv-src dispatch-src fenv-hosted dispatch-main))))))
+                  (fx+ (fx+ (layout-fixtures) (if (null cl) 0 (decoded-canaries cl od dir)))
+                  (cond
+                    ((null cl) (skip "shipped-object audit canary: clang not found"))
+                    ((fx> (car fast) 0)
+                     (print (cat "[PASS] shipped-object audit canary: a -ffp-contract=fast rebuild shows " (cat (str (car
+                         fast)) " fused instructions")))
+                     0)
+                    (t (print-err (cat "[FAIL] shipped-object audit canary: no fused instruction found " (cdr fast)))
+                        1)))))))))
+
+  ;; The branch-family and address mnemonics, all baseline, whose operands objdump prints as addresses and
+  ;; symbols the assembler cannot re-read; the allowlist reassembly skips them.
+  (def- branch-like-p ((m str)) -> bool
+    (or (ka/has-word (list "b" "bl" "br" "blr" "ret" "cbz" "cbnz" "tbz" "tbnz" "adr" "adrp") m) (s/starts-with m "b.")))
+
+  ;; The decoded instructions of an objdump listing as assembly text, branch-like lines and trailing <symbol>
+  ;; comments removed, for reassembly; an undecoded <unknown> line becomes an assembler error so it fails closed.
+  (def reassemblable ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let* ((insn (decode-insn (car lines)))
+             (lt (string-find insn "<" 0)))
+        (if (or (fx= lt 0) (s/starts-with insn "."))
+          (reassemblable (cdr lines) (cons "    .error \"undecoded instruction or data in code\"" acc))
+          (let* ((text (s/trim (if (fx< lt 0) insn (sub insn 0 lt))))
+                 (words (s/split-ws text)))
+            (if (or (null words) (branch-like-p (car words)))
+              (reassemblable (cdr lines) acc)
+              (reassemblable (cdr lines) (cons (cat "    " text) acc)))))))))

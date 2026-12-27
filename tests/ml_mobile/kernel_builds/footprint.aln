@@ -1,0 +1,193 @@
+;;; Profile footprint checks for the AArch64 and Wasm kernel builds.
+(module kernel_builds.footprint
+  (export run-footprint)
+
+  (import sh :as sh)
+  (import harness.mlm_a64_audit :as a64)
+  (import str :as s)
+  (import mlm_test_common :as tc)
+  (import kernel_builds.common :only (units base-flags mk-flags skip cold-unit-p file-bytes))
+  (import kernel_builds.wasm :only (wasm-objs-tag wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports))
+
+  ;; Host-sysroot-stubbed Apple/Android glue reserve (Section 7.11, 4,000 B).
+  (def- kernel-unlanded-reserve () -> i64 4000)
+
+  ;; Fixed hosted POSIX open+pool+ffi reserve (~1.10x the 23,223 B measured by size_report.aln).
+  (def- core-unlanded-reserve () -> i64 25500)
+
+  ;; Combined unlanded host-sysroot component reserves charged to every profile budget.
+  (def- unlanded-components () -> (list (pair str i64))
+    (list (cons "hosted open/pool/ffi" 25500) (cons "Apple/Android glue" 4000)))
+
+  ;; Combined budgets: text kernels+ops 78,000 B, core+sampler/tok+Metal+reserve 92,000 B (all profiles < 200,000 B).
+  (def- kernel-budget () -> i64 78000)
+
+
+  (def- core-budget () -> i64 92000)
+
+  ;; Profile unit predicates (speech/Whisper, vision, shared full-mode attention).
+  (def- speech-unit-p ((path str)) -> bool (or (s/contains path "ampk_ops_speech") (s/contains path "ampk_whisper")))
+
+
+  (def- vision-unit-p ((path str)) -> bool (s/contains path "ampk_ops_vision"))
+
+
+  (def- attn-unit-p ((path str)) -> bool (s/contains path "ampk_ops_full_attn"))
+
+
+  (def- profile-unit-p ((path str)) -> bool (or (speech-unit-p path) (vision-unit-p path) (attn-unit-p path)))
+
+  ;; Hosted POSIX units reserved via core-unlanded-reserve (25,500 B; excluded from freestanding AArch64 .so links).
+  (def- hosted-unit-p ((path str)) -> bool
+    (or (s/contains path "ampk_open") (s/contains path "ampk_pool") (s/contains path "ampk_ffi")))
+
+  ;; Landed units belonging to core + sampler/tokenizer + Metal metadata (charged to core, never text kernels).
+  (def- core-unit-p ((path str)) -> bool
+    (or (s/contains path "ampk_validate") (s/contains path "ampk_plan") (s/contains path "ampk_fenv")
+        (s/contains path "ampk_run") (s/contains path "ampk_sample") (s/contains path "ampk_tok")
+        (s/contains path "ampk_metal_meta") (hosted-unit-p path)))
+
+  ;; Profile unit filters (kind: 0=hosted, 1=profile, 2=vision, 3=speech, 4=core-or-profile).
+  (def- unit-drop-p ((p str) (k i64)) -> bool
+    (cond ((fx= k 0) (hosted-unit-p p)) ((fx= k 1) (profile-unit-p p)) ((fx= k 2) (vision-unit-p p))
+          ((fx= k 3) (speech-unit-p p)) (t (or (core-unit-p p) (profile-unit-p p)))))
+
+  ;; Filter unit list us, removing entries matching unit-drop-p for profile kind k.
+  (def- drop-units ((us (list (pair str str))) (k i64)) -> (list (pair str str))
+    (cond ((null us) nil) ((unit-drop-p (car (car us)) k) (drop-units (cdr us) k))
+          (t (cons (car us) (drop-units (cdr us) k)))))
+
+  ;; Keep footprint-measured units (all landed units except hosted-only POSIX units).
+  (def- fp-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 0))
+
+  ;; Keep text-profile units (zero speech, vision, or full-mode attention bytes).
+  (def- text-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 1))
+
+  ;; Keep speech-profile units (text + speech/Whisper, excluding vision).
+  (def- speech-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 2))
+
+  ;; Keep standalone vision-profile units (text + vision, excluding speech).
+  (def- vision-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 3))
+
+  ;; Keep text kernel+ops units alone (excluding core, speech, vision, and full-mode attention).
+  (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str)) (drop-units us 4))
+
+  ;; Sum byte reserves across an unlanded-components association list.
+  (def- budget-sum ((cs (list (pair str i64)))) -> i64 (if (null cs) 0 (fx+ (cdr (car cs)) (budget-sum (cdr cs)))))
+
+  ;; Gate five measured target artifacts against per-component budgets and the < 200,000 B total cap.
+  (def- gate-footprint ((target str) (kernels i64) (landed-text i64) (landed-speech i64) (landed-vision i64) (landed-all
+      i64)) -> i64 !io
+    (let* ((core-measured (fx- landed-text kernels))
+           (vis (fx+ landed-vision (budget-sum (unlanded-components))))
+           (speech-measured (fx- landed-speech landed-text))
+           (vision-measured (fx- landed-all landed-speech))
+           (kernels-total (fx+ kernels (kernel-unlanded-reserve)))
+           (core-total (fx+ core-measured (core-unlanded-reserve)))
+           (text (fx+ landed-text (budget-sum (unlanded-components))))
+           (speech (fx+ landed-speech (budget-sum (unlanded-components))))
+           (full (fx+ landed-all (budget-sum (unlanded-components)))))
+      (if (and (fx> kernels 0) (fx> core-measured 0) (fx>= speech-measured 0) (fx> vision-measured 0)
+               (fx> landed-vision landed-text) (fx< landed-vision landed-all)
+               (fx<= kernels-total (kernel-budget)) (fx<= core-total (core-budget))
+               (fx< text 200000) (fx< speech 200000) (fx< vis 200000) (fx< full 200000))
+        (progn (print (bytes-concat (list "[PASS] footprint " target ": text kernels+ops " (str kernels) " + " (str
+            (kernel-unlanded-reserve))
+                                    " W2 reserve = " (str kernels-total) " bytes (budget " (str (kernel-budget))
+                                        "), core+sampler/tok "
+                                    (str core-measured) " + " (str (core-unlanded-reserve)) " reserve = " (str core-total)
+                                    " bytes (budget " (str (core-budget)) "), speech " (str speech-measured)
+                                        " bytes, vision "
+                                    (str vision-measured) " bytes; text " (str text) ", speech " (str speech) ", vision "
+                                        (str vis)
+                                    ", full " (str full) " bytes with the host-stubbed reservations, limit 200,000")))
+               0)
+        (progn (print-err (bytes-concat (list "[FAIL] footprint " target ": kernels-total " (str kernels-total)
+            ", core-total " (str core-total)
+                                    ", vision " (str vision-measured) ", text " (str text) ", speech " (str speech)
+                                              ", vision profile " (str vis) ", full " (str full))))
+               1))))
+
+  ;; Compile freestanding AArch64 units (-fPIC), link 5 stripped shared libraries with ld.lld, and gate sizes.
+  ;; Whisper is speech-only. Text and vision use all other portable leaves.
+  (def- footprint-a64 ((cl str) (lld str) (dir str) (open-src str) (metal-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((fdir (cat dir "/fp_fs")) (_mk (sh/mkdir-p fdir))
+           (fsr (tc/build-fs-core-pair open-src metal-src "aarch64-linux" fdir))
+           (fsobjs (tc/fs-core-objs fdir)) (base (tc/text-native-objs fdir))
+           (e10r (if (fx= (at fsr 0) 0) (tc/build-e10-leaves "aarch64-none" "shipping" fdir) (cons fsr nil)))
+           (e10 (cdr e10r)) (fus (fp-units (units)))
+           (objs (fp-objs cl fus dir)) (tobjs (fp-objs cl (text-units fus) dir))
+           (sobjs (fp-objs cl (speech-units fus) dir)) (vobjs (fp-objs cl (vision-units fus) dir))
+           (kobjs (fp-objs cl (kernel-units fus) dir))
+           (so (cat dir "/libampk-landed.so")) (tso (cat dir "/libampk-text.so")) (vso (cat dir "/libampk-vision.so"))
+           (sso (cat dir "/libampk-speech.so")) (kso (cat dir "/libampk-kernels.so")))
+      (if (or (not (fx= (at (car e10r) 0) 0)) (null objs) (null tobjs) (null sobjs) (null vobjs) (null kobjs))
+        (progn (print-err "[FAIL] footprint linux-aarch64: compile failed") 1)
+        (let ((l (tc/fp-link-a64 lld so fsobjs e10 "full" objs))
+              (tl (tc/fp-link-a64 lld tso base e10 "text" tobjs))
+              (sl (tc/fp-link-a64 lld sso fsobjs e10 "speech" sobjs))
+              (vl (tc/fp-link-a64 lld vso base e10 "vision" vobjs))
+              (kl (tc/fp-link-a64 lld kso nil e10 "kernels" kobjs)))
+          (if (and (fx= (at l 0) 0) (fx= (at tl 0) 0) (fx= (at sl 0) 0) (fx= (at vl 0) 0) (fx= (at kl 0) 0))
+            (gate-footprint "linux-aarch64 (stripped shared libraries)" (file-bytes kso) (file-bytes tso) (file-bytes sso)
+                (file-bytes vso) (file-bytes so))
+            (progn (print-err (cat "[FAIL] footprint linux-aarch64 link: " (cat (at l 2) (cat (at tl 2) (cat (at sl 2)
+                (cat (at vl 2) (at kl 2))))))) 1))))))
+
+  ;; The -fPIC Linux AArch64 objects of the units, or nil when one fails to compile.
+  (def- fp-objs ((cl str) (us (list (pair str str))) (dir str)) -> (list str) (!io !fs-ro !exec)
+    (if (null us)
+      nil
+      (let* ((u (car us))
+             (o (cat dir (cat "/fp-" (cat (sh/basename (car u)) ".o"))))
+             (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math")) ((cold-unit-p (car u)) (mk-flags ""
+                 "MLM_COLD_FLAGS")) (t nil)))
+             (c (sh/exec-cmd (cons cl (append (base-flags) (append (cons "--target=aarch64-linux-gnu" (a64/unit-isa "aarch64"
+                 (cdr u)))
+                                    (append extra (list "-nostdlibinc" "-fPIC" "-c" (car u) "-o" o)))))
+                             "")))
+        (if (fx= (at c 0) 0)
+          (let ((rest (fp-objs cl (cdr us) dir)))
+            (if (and (null rest) (pairp (cdr us))) nil (cons o rest)))
+          (progn (print-err (cat "[FAIL] footprint compile " (cat (car u) (cat ": " (at c 2))))) nil)))))
+
+  ;; Footprint gate for Linux AArch64 and wasm32 (Apple/Android skipped without SDKs); returns failure count.
+  (def run-footprint ((dir str) (open-src str) (metal-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (wld (tc/find-wasm-ld)) (wcl (tc/find-wasm-clang dir)))
+      (fx+ (fx+ (skip
+          (cat "footprint apple and android: Section 7.11 Apple -dead_strip & Android NDK"
+               " .so metrics run in bench/ml_mobile/size_report.aln when their SDKs are"
+               " present"))
+                (cond
+                  ((null cl) (skip "footprint linux-aarch64: clang not found"))
+                  ((null lld) (skip "footprint linux-aarch64: ld.lld not found (set LLD or put ld.lld on PATH)"))
+                  (t (footprint-a64 cl lld dir open-src metal-src))))
+           (cond
+             ((or (null wcl) (null wld)) (skip "footprint wasm32: no wasm32 clang or wasm-ld"))
+             (t (fx+ (footprint-wasm wld dir "s" (wasm-simd-exports) "wasm32 SIMD128 (custom sections stripped)" open-src)
+                     (footprint-wasm wld dir "r" (wasm-relaxed-exports)
+                         "wasm32 Relaxed-SIMD (custom sections stripped)" open-src)))))))
+
+  ;; Link the five stripped wasm32 profile modules of one tier (tag "s" SIMD128, "r" Relaxed-SIMD) and gate them.
+  (def- footprint-wasm ((wld str) (dir str) (tag str) (tier-exps (list str)) (label str) (open-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ws (cat dir (cat "/ampk-" (cat tag "-stripped.wasm")))) (tws (cat dir (cat "/ampk-" (cat tag
+        "-text-stripped.wasm"))))
+           (sws (cat dir (cat "/ampk-" (cat tag "-speech-stripped.wasm")))) (kws (cat dir (cat "/ampk-" (cat tag
+               "-kernels-stripped.wasm"))))
+           (vws (cat dir (cat "/ampk-" (cat tag "-vision-stripped.wasm"))))
+           (flags (list wld "--no-entry" "--strip-all" "--compress-relocations" "-O2"))
+           (wbase (append flags (tc/runtime-leaves open-src "wasm32-none" dir nil)))
+           (wspeech (append wbase (list (tc/wt-obj "whisper" "wasm32-none" dir))))
+           (e10 (tc/e10-shipping-objs (cat dir "/e10w"))) (us (units))
+           (vo (wasm-objs-tag (vision-units us) dir tag)) (to (wasm-objs-tag (text-units us) dir tag))
+           (so (wasm-objs-tag (speech-units us) dir tag)) (ko (wasm-objs-tag (kernel-units us) dir tag))
+           (vls (tc/fp-link-wasm wbase (append (wasm-vision-exports) tier-exps) vws vo e10 "vision"))
+           (ls (tc/fp-link-wasm wspeech (append (wasm-exports) tier-exps) ws (wasm-objs-tag us dir tag) e10 "full"))
+           (tls (tc/fp-link-wasm wbase (append (wasm-text-exports) tier-exps) tws to e10 "text"))
+           (sls (tc/fp-link-wasm wspeech (append (wasm-speech-exports) tier-exps) sws so e10 "speech"))
+           (kex (cons "--allow-undefined" (append (wasm-kernel-exports) tier-exps)))
+           (kls (tc/fp-link-wasm flags kex kws ko e10 "kernels")))
+      (if (and (fx= (at ls 0) 0) (fx= (at tls 0) 0) (fx= (at sls 0) 0) (fx= (at vls 0) 0) (fx= (at kls 0) 0))
+        (gate-footprint label (file-bytes kws) (file-bytes tws) (file-bytes sws) (file-bytes vws) (file-bytes ws))
+        (progn (print-err (cat "[FAIL] footprint " (cat label (cat " link: " (cat (at ls 2) (cat (at tls 2) (cat (at sls
+            2) (cat (at vls 2) (at kls 2))))))))) 1)))))
