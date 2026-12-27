@@ -28,10 +28,11 @@
      (list "0e8dec9ec6aa526fb7ca4592a57ca75bfe18d5e45120187d9cd9e7ccc00dc7b8" "5f077465a2e77d9039f087132a864574b66afc34aefdeb808bcd1190ac3591f9"))
     ;; Executables, then objects, for each key size; they differ only in ten merged pairs of loads or stores. Open hashes the
     ;; AAD and the ciphertext, ORs all 128 bits of the tag difference into one register and branches on it once, and only the
-    ;; match edge leads to decryption. Before it, the leaf writes its frame and, when it fills the key cache, the expanded key
-    ;; there. With ctx[96] = 3 it only expands the key and returns 1 without a tag check; rt_zc_aes_gcm_ctx_init_k alone sets
-    ;; that, with is_decrypt = 0 and no data. Tests, on AArch64: tests/crypto/a64_simd_crypto_test.aln (executables),
-    ;; cabi_zero_copy_test.aln (objects); both check GCM test cases 4 and 16 and forge every tag byte.
+    ;; match edge leads to decryption. Before it, the leaf writes its frame and, when it fills the key cache, the expanded
+    ;; key and the GHASH key powers H^1 to H^4 there. With ctx[96] = 3 it only expands the key and returns 1 without a tag
+    ;; check; rt_zc_aes_gcm_ctx_init_k alone sets that, with is_decrypt = 0 and no data. Tests, on AArch64:
+    ;; tests/crypto/a64_simd_crypto_test.aln (executables), cabi_zero_copy_test.aln (objects); both check GCM test cases 4
+    ;; and 16 and forge every tag byte.
     ((a64-aes128-gcm)
      (list "1ae96d869343f01ff7a4197f3f1831ccee4c1ab829544524b6a3bfe336af8f7d" "3588621fbe44493887a159747dac616652743ad2ccb41bae1b77f700cfa24fcf"))
     ((a64-aes256-gcm)
@@ -384,11 +385,19 @@
 ;;; Self-tests
 ;;; ---------------------------------------------------------------------------
 
-;; Known hardware leaves of arch that may branch on a verdict and are neither pinned nor range gates, in table order.
+;; True when policy pol of leaf nm lets it branch on no verdict, or only as a reviewed build or a range gate. The pin must have
+;; hashes, the tag must name nm and be listed, and both count for kinds 0 to 3 only, where `xcl-audit-ex` applies them.
+(def- xcl-verdicts-covered-p (pol (nm str)) -> bool
+  (or (null pol) (fx= (at pol 1) 0)
+      (and (fx< (at pol 0) 4) (fx> (len pol) 2)
+           (let ((x (at pol 2)))
+             (cond ((xcl-pinned-p x) (let ((hs (xcl-pin-of x))) (and (pairp hs) (xav-list-fold (lambda ((ok bool) h) -> bool (and ok (stringp h) (fx= (len h) 64))) t hs))))
+                   ((xcl-range-gate-p x) (and (pairp (cdr x)) (null (cddr x)) (equal (cadr x) nm) (not (null (xcl-range-bits nm)))))
+                   (t nil))))))
+
+;; Known leaves and shims of arch, of every kind, that may branch on a verdict without that cover, in table order.
 (def- xcl-unpinned ((arch str)) -> (list str)
-  (reverse (xav-list-fold (lambda ((acc (list str)) (nm str)) -> (list str)
-                            (let ((pol (xcl-policy arch nm)))
-                              (if (or (null pol) (fx>= (at pol 0) 4) (fx= (at pol 1) 0) (and (fx> (len pol) 2) (or (xcl-pinned-p (at pol 2)) (xcl-range-gate-p (at pol 2))))) acc (cons nm acc))))
+  (reverse (xav-list-fold (lambda ((acc (list str)) (nm str)) -> (list str) (if (xcl-verdicts-covered-p (xcl-policy arch nm) nm) acc (cons nm acc)))
              nil (xcl-known-leaves arch))))
 
 ;; Self-test of the pinned leaf rule: the reviewed hash admits the accept/reject branch, nothing else. A small leaf passes
@@ -402,6 +411,7 @@
                 (aud hx (if (equal as "") (xcl-policy "aarch64" "rt_aead_chacha20_avx2")
                           (vec 1 1 (list 'sha256 (xcl-hex-bytes (sha256 (xcl-unhex as 0 nil)) 0 nil)))))))
          (says (lambda ((s str) (w str)) -> bool (fx>= (string-find s w 0) 0))) (own (lambda ((h str)) -> str (run h h))) (fix "follow the steps at xcl-reviewed")
+         (cov (lambda (pol) -> bool (xcl-verdicts-covered-p pol "rt_pqmul_avx2")))
          (a "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080109aa 280000b4 c0035fd6")
          ;; The same leaf with a zero in place of the fold: every tag would pass, and the branch is public.
          (z "ef0300aa ee1d40f9 c61d40a9 080106ca 290107ca 080080d2 280000b4 c0035fd6"))
@@ -417,7 +427,12 @@
          (null (xcl-unreviewed (cat "abc" (xcl-unhex "1f2003d5" 0 nil)) "aarch64" (list "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")))
          (not (null (xcl-unreviewed (cat "abc" (xcl-unhex "1f2003d5" 0 nil)) "x86-64" (list "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))))
          (fx= (len (xcl-reviewed 'a64-chacha20-poly1305)) 2) (fx= (len (xcl-reviewed 'a64-aes128-gcm)) 2) (fx= (len (xcl-reviewed 'a64-aes256-gcm)) 2) (not (xcl-pinned-p '(1 2 3)))
-         ;; Every AArch64 hardware leaf that may branch on a verdict is pinned, and on x86-64 all but the ones named here.
+         ;; What covers a verdict branch: not a pin without hashes or with something else, on a shim kind, or a tag for another leaf.
+         (cov (vec 1 0)) (cov (vec 4 0 '(row))) (cov (vec 1 1 '(sha256 a64-aes128-gcm))) (cov (vec 2 2 '(range-gate "rt_pqmul_avx2")))
+         (not (cov (vec 1 1))) (not (cov (vec 1 1 '(1 2 3)))) (not (cov (vec 1 1 '(sha256)))) (not (cov (vec 1 1 '(sha256 no-such-leaf))))
+         (not (cov (vec 1 1 '(sha256 "abc")))) (not (cov (vec 4 1))) (not (cov (vec 5 1 '(sha256 a64-aes128-gcm))))
+         (not (cov (vec 2 2 '(range-gate)))) (not (cov (vec 2 2 '(range-gate "rt_ntt_avx2")))) (not (xcl-verdicts-covered-p (vec 2 1 '(range-gate "rt_keccak1x_hw")) "rt_keccak1x_hw"))
+         ;; Every AArch64 leaf that may branch on a verdict is pinned, and on x86-64 all but the ones named here.
          (null (xcl-unpinned "aarch64"))
          (equal (xcl-unpinned "x86-64") '("rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512"
                                            "rt_aead_aes256_gcm_siv_hw"))
