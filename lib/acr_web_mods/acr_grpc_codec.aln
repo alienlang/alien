@@ -3,7 +3,7 @@
 
 (module acr_grpc_codec
   (export
-    imin ms-until u32-be u16-be rd-u16 rd-u32 starts-with ends-with
+    imin list-without ms-until u32-be u16-be rd-u16 rd-u32 starts-with ends-with
     grpc-pct-encode grpc-pct-decode grpc-base64-encode grpc-base64-decode grpc-binary-metadata-values
     grpc-parse-timeout grpc-format-timeout grpc-http-status-to-code parse-digits
     md-to-wire md-decode pairs-to-map grpc-content-type-p
@@ -27,6 +27,13 @@
   ;; Smaller of two integers.
   (def imin ((a i64) (b i64)) -> i64
     (if (fx< a b) a b))
+
+  ;; acc reversed, then ws without w.
+  (def (list-without m) ((ws (list m)) (w m) (acc (list m))) -> (list m)
+    (cond
+      ((null ws) (reverse acc))
+      ((equal (car ws) w) (list-without (cdr ws) w acc))
+      (t (list-without (cdr ws) w (cons (car ws) acc)))))
 
   ;; Convert a monotonic deadline to a receive timeout without expiring early or wrapping 61-bit fixnums.
   (def ms-until ((deadline i64) (now i64)) -> i64

@@ -1,0 +1,112 @@
+;;; tests/acr/win64/win64_udp_batch.aln -- Datagram batches on the Windows ACR port, which has no recvmmsg or sendmmsg.
+;;; Order, count and size limits, timeouts, closed sockets, bad addresses, offload calls and killed waiters.
+;;; Usage: win64_udp_batch.exe [-- windows [<done-file> <sampled-file>]]. The first argument asks for the results that
+;;; only Windows gives, and the files let the live runner sample the peak memory. Portable: Linux ACR prints the same.
+
+(import acr_actor_helpers :only (sleep-ms))
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+
+;; Fail with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "win64_udp_batch FAIL: " label))))
+
+;; Datagrams lo..hi-1: number i as text, padded so that sizes differ.
+(def- packets ((i i64) (hi i64)) -> (list str)
+  (if (fx= i hi) nil (cons (cat "p" (str i) (if (fx= (fxand i 1) 0) "" "-longer-payload")) (packets (fx+ i 1) hi))))
+
+;; Payloads of a batch.
+(def- payloads ((ds (list (pair str (pair str (list i64)))))) -> (list str)
+  (if (null ds) nil (cons (car (car ds)) (payloads (cdr ds)))))
+
+;; Receive batches of at most k until want datagrams have arrived.
+(def- collect ((fd i64) (k i64) (want i64) (acc (list str))) -> (list str) !io
+  (if (fx<= want 0) acc
+    (let ((ds (net/udp-recv-batch fd 2048 k 5000)))
+      (check "batch within its count" (and (not (null ds)) (fx<= (len ds) k)))
+      (collect fd k (fx- want (len ds)) (append acc (payloads ds))))))
+
+;; Bind a loopback socket, giving (fd . port).
+(def- bound () -> (pair i64 i64) !io
+  (let ((b (net/acr-udp-bind-opt "127.0.0.1" 0))) (if (null b) (error "win64_udp_batch FAIL: bind") b)))
+
+;; Report, then wait forever for a batch. A waiter that ends by itself goes down with another reason than a killed one.
+(def- waiter ((fd i64) (parent pid)) -> i64 (!io !actors)
+  (progn (send parent 'waiting) (len (net/udp-recv-batch fd 2048 8 -1))))
+
+;; Kill n waiters inside their receive. Each held a 64 KiB buffer.
+(def- kill-waiters ((fd i64) (me pid) (n i64)) -> bool (!io !actors)
+  (if (fx= n 0) t
+    (let* ((w (spawn waiter (list fd me))) (_m (monitor w)))
+      (check "waiter started" (equal (recv-timeout 10000) (cons 'ok 'waiting)))
+      (if (fx= (fxand n 63) 1) (check "waiter still waits" (null (recv-timeout 30))) t)
+      (sup/exit-actor w 'kill)
+      (let ((d (recv-timeout 10000)))
+        (check "waiter killed" (and (not (null d)) (equal (cdr d) (list 'down w 'error)))))
+      (kill-waiters fd me (fx- n 1)))))
+
+;; Offload calls. On Windows both are refused in the documented way. Linux may support them, which is not checked here.
+;; Without offload acr-udp-recv-gro takes one whole datagram, on both systems.
+(def- offload ((a i64) (b i64) (port i64) (windows bool)) -> bool !io
+  (progn
+    (if windows
+      (progn (check "no UDP_GRO" (null (net/acr-udp-set-gro b t)))
+        (check "no UDP_SEGMENT" (fx= (net/acr-udp-send-gso a "127.0.0.1" port "aabb" 2 1000) -92)))
+      t)
+    (check "gro timeout" (null (net/acr-udp-recv-gro b 2048 30)))
+    (net/udp-send-batch a "127.0.0.1" port (list "whole" "too long" "" "last") 1000)
+    (check "gro bound zero" (null (net/acr-udp-recv-gro b 0 1000)))
+    (check "gro whole" (equal (payloads (net/acr-udp-recv-gro b 5 1000)) (list "whole")))
+    (check "gro oversized is dropped" (null (net/acr-udp-recv-gro b 5 1000)))
+    (check "gro empty is dropped" (null (net/acr-udp-recv-gro b 5 1000)))
+    (check "gro bound is clamped" (equal (payloads (net/acr-udp-recv-gro b 100000000 1000)) (list "last")))))
+
+;; Repeat fill and drain so that a lost pin, buffer or reference would show.
+(def- rounds ((a i64) (b (pair i64 i64)) (n i64)) -> bool !io
+  (if (fx= n 0) t
+    (progn (check "round sent" (fx= (net/udp-send-batch a "127.0.0.1" (cdr b) (packets 0 20) 1000) 20))
+      (check "round order" (equal (collect (car b) 7 20 nil) (packets 0 20))) (rounds a b (fx- n 1)))))
+
+;; Report completion through one file and wait up to 30 seconds for the other, so that the runner can take its last
+;; memory sample while this process is still there.
+(def- report-done ((done str) (sampled str)) -> bool (!fs !actors)
+  (write-file done "done")
+  (check "runner took its last sample" (await-sampled sampled 3000)))
+
+(def- await-sampled ((path str) (n i64)) -> bool (!fs !actors)
+  (cond ((pairp (sys-stat path)) t) ((fx= n 0) nil) (t (sleep-ms 10) (await-sampled path (fx- n 1)))))
+
+(def xa-cli-main () -> i64 (!io !fs !actors)
+  (let* ((av (cli-args)) (a (bound)) (b (bound)) (fa (car a)) (fb (car b)) (port (cdr b)))
+    (check "empty batch" (fx= (net/udp-send-batch fa "127.0.0.1" port nil 0) 0))
+    (check "nothing queued" (null (net/udp-recv-batch fb 2048 8 0)))
+    (let ((t0 (sys-time-ns)))
+      (check "timeout" (null (net/udp-recv-batch fb 2048 8 60)))
+      (check "timeout waits" (fx>= (fx- (sys-time-ns) t0) 50000000)))
+    (rounds fa b 200)
+    ;; At most 64 per call, however many are asked for.
+    (check "sent 90" (fx= (net/udp-send-batch fa "127.0.0.1" port (packets 0 90) 1000) 90))
+    (check "all 90 in order" (equal (collect fb 64 90 nil) (packets 0 90)))
+    (check "sent 70" (fx= (net/udp-send-batch fa "127.0.0.1" port (packets 0 70) 1000) 70))
+    (let ((ds (net/udp-recv-batch fb 2048 1000 5000)))
+      (check "cap of 64" (fx<= (len ds) 64))
+      (check "sender address" (equal (cdr (car ds)) (list "127.0.0.1" (cdr a))))
+      (check "rest" (equal (append (payloads ds) (collect fb 64 (fx- 70 (len ds)) nil)) (packets 0 70))))
+    ;; Each datagram is cut at the byte limit on its own, and an empty one still counts.
+    (check "sent mixed" (fx= (net/udp-send-batch fa "127.0.0.1" port (list "abcdef" "" "xy") 1000) 3))
+    (check "cut" (equal (payloads (net/udp-recv-batch fb 3 8 5000)) (list "abc" "" "xy")))
+    (check "count zero" (null (net/udp-recv-batch fb 2048 0 0)))
+    (check "size over limit" (null (net/udp-recv-batch fb 65537 8 0)))
+    (check "bad host" (fx= (net/udp-send-batch fa "not-an-address" port (list "x") 0) -1))
+    (check "bad port" (fx= (net/udp-send-batch fa "127.0.0.1" 0 (list "x") 0) -1))
+    (offload fa fb port (and (pairp av) (equal (car av) "windows")))
+    ;; Killed waiters must leave the socket usable. At 64 KiB each, 2,000 lost buffers would be 125 MiB.
+    (kill-waiters fb (self) 2000)
+    (rounds fa b 5)
+    (net/acr-udp-close fb)
+    (check "receive on a closed socket" (null (net/udp-recv-batch fb 2048 8 1000)))
+    (net/acr-udp-close fa)
+    (check "send on a closed socket" (fx= (net/udp-send-batch fa "127.0.0.1" port (list "x") 0) -1))
+    (if (fx= (len av) 3) (report-done (nth 1 av) (nth 2 av)) nil)
+    (print "PASS win64_udp_batch: order=ok limits=ok errors=ok kill=ok")
+    0))

@@ -1589,9 +1589,9 @@
   (def- (gs-write-out !e) ((st (GsConn !e))) -> bool (!io !actors !try !e)
     (gs-write-out-ms st (if (gsconn-got-settings st) 10000
                           (gc/ms-until (gsconn-preface-until st) (net/acr-monotonic-ns)))))
-  ;; Tear the connection down: cancel handlers, stop idle watchers and close the transport exactly once.
+  ;; End the connection's work: cancel handlers and stop idle watchers. gs-conn-run closes the transport afterwards.
   (def- (gs-shutdown !e) ((st (GsConn !e))) -> bool (!io !actors !try !e)
-    (gs-cancel-all st (map-keys (gsconn-streams st))) (gs-stop-idle (gsconn-idle st)) (gt/tr-close (gsconn-tr st)))
+    (gs-cancel-all st (map-keys (gsconn-streams st))) (gs-stop-idle (gsconn-idle st)))
   ;; Stop every idle pooled watcher.
   (def- gs-stop-idle ((ws (list (pid GsWatchMsg)))) -> bool !actors
     (if (null ws) t (progn (send (car ws) (GsWatchCancel 0)) (gs-stop-idle (cdr ws)))))
@@ -1603,6 +1603,19 @@
       (gs-write-out-ms st1 1000)
       (gs-shutdown st1)
       nil))
+
+  ;; After a GOAWAY, wait until drainer has discarded what the peer still sends: closing earlier would reset the
+  ;; connection, and Windows then drops a GOAWAY the peer has not read. Consume every message. Only GsEmit and GsPull
+  ;; have a waiting sender, which is told that its stream is gone.
+  (def- gs-linger ((drainer (pid sym)) (until i64)) -> bool (!io !actors)
+    (let ((left (gc/ms-until until (net/acr-monotonic-ns))))
+      (if (fx<= left 0) nil
+        (recv-match
+          ((list 'down p _) :when (equal p drainer) t)
+          ((GsEmit _ _ to token) (gs-ack (cons to token) nil) (gs-linger drainer until))
+          ((GsPull _ to token) (gs-ack-pull (cons to token) (gs/GrpcRecvErr 1 "stream closed")) (gs-linger drainer until))
+          (_ (gs-linger drainer until))
+          ((:after left) nil)))))
 
   ;; Idle budget of a connection in nanoseconds.
   (def- (gs-idle-ns !e) ((st (GsConn !e))) -> i64 !e
@@ -1664,18 +1677,10 @@
     (if (not (has (gsconn-watchers st) w)) st
       (let* ((sid (get (gsconn-watchers st) w))
              (st1 (gsconn-with-idle (gsconn-with-watchers st (del (gsconn-watchers st) w))
-                    (gs-without (gsconn-idle st) w nil)))
+                    (gc/list-without (gsconn-idle st) w nil)))
              (s (get-or (gsconn-streams st1) sid nil)))
         (if (or (null s) (not (equal (gsstream-watcher s) w))) st1
           (gs-on-finish (gs-detach st1 sid w) sid 2 "handler crashed" "" nil (map))))))
-
-  ;; ws without w.
-  (def- gs-without ((ws (list (pid GsWatchMsg))) (w (pid GsWatchMsg)) (acc (list (pid GsWatchMsg))))
-      -> (list (pid GsWatchMsg))
-    (cond
-      ((null ws) (reverse acc))
-      ((equal (car ws) w) (gs-without (cdr ws) w acc))
-      (t (gs-without (cdr ws) w (cons (car ws) acc)))))
 
   ;; Coalesce small writes across ready events in FIFO order, without waiting for more work. The
   ;; turn and byte caps bound control-frame delay; a full TLS plaintext record flushes immediately.
@@ -1751,7 +1756,13 @@
                  (gs-conn-window) 0 65535 65535 16384 nil nil (list init) (len init) dispatch paths opts peer-cert until 0
                  now 0 0 0 (map) nil (gc/gs-flood-new) (gc/gs-idx-empty))))
       (monitor reader)
-      (gs-loop st reader 0 0)))
+      ;; A client that never spoke HTTP/2 or stopped reading has no GOAWAY to wait for.
+      (let ((end (gs-loop st reader 0 0)))
+        (if (or (eq end 'preface-timeout) (eq end 'write-failed)) nil
+          (let* ((until (fx+ (net/acr-monotonic-ns) 1000000000)) (d (spawn (lambda () (gt/tr-drain tr reader until)) nil)))
+            (monitor d) (gs-linger d (fx+ until 200000000))))
+        (gt/tr-close tr)
+        end)))
 
   ;; ---------------------------------------------------------------------------
   ;; 13. Server Manager, Listeners & Public Server API

@@ -1245,6 +1245,7 @@
 ;; The stock file program also runs here, because Wine does not enforce the path length limit.
 (def- port-cases ((takeover str)) -> (list LiveCase)
   (let* ((abi "win64_fiber_abi.exe") (waits "win64_wait_races.exe") (dirty "win64_dirty_cancel.exe") (net "win64_winsock_reactor.exe")
+         (batch-ok "PASS win64_udp_batch: order=ok limits=ok errors=ok kill=ok\n")
          (memory (lambda ((mode str) (env (list (pair str str)))) -> LiveCase
                    (make-LiveCase (cat "msg-memory/" mode) "win64_msg_memory.exe" (list mode "@memory-done" "@memory-sampled") env 120000 0
                      (cat "PASS win64_msg_memory: mode=" mode "\n") "" 'mem 0)))
@@ -1299,6 +1300,12 @@
       (plain "try-send/w1" sends nil (cons mbox4 (sched 1 0 0 0)) 60000 sends-ok)
       (plain "try-send/w2-budget1" sends nil (cons mbox4 (sched 2 1 64 0)) 60000 sends-ok)
       (plain "try-send/w8" sends nil (cons mbox4 (sched 8 0 64 0)) 60000 sends-ok)
+      (plain "grpc-goaway/w2" "win64_grpc_goaway.exe" nil (sched 2 0 0 0) 60000 "PASS win64_grpc_goaway: cases=10\n")
+      (plain "remote-pid/w2" "win64_remote_pid.exe" nil (sched 2 0 0 0) 60000
+        "PASS win64_remote_pid: send=ok alive=ok exit=ok monitor=ok data=ok\n")
+      (make-LiveCase "udp-batch/w1" "win64_udp_batch.exe" '("windows" "@memory-done" "@memory-sampled") (sched 1 0 64 0) 60000 0 batch-ok "" 'mem 0)
+      (plain "udp-batch/w2-budget1" "win64_udp_batch.exe" '("windows") (sched 2 1 64 0) 60000 batch-ok)
+      (plain "udp-batch/w8" "win64_udp_batch.exe" '("windows") (sched 8 0 64 0) 60000 batch-ok)
       (plain "dirty/files-w1" dirty '("files" "@dir" "@links") (sched 1 0 0 0) 90000 files-ok)
       (plain "dirty/files-w4-budget1" dirty '("files" "@dir" "@links") (sched 4 1 64 0) 90000 files-ok)
       (plain "stock/files" "win64_fs_parity.exe" '("files" "@dir" "@links") (sched 0 0 0 0) 90000 "ok empty directory\n*")

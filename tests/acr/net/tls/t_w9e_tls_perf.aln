@@ -227,6 +227,9 @@
          (c0 (need "connect" (tls/acr-tls-connect-pinned "127.0.0.1" (cdr lr) pin 15000)))
          (c1 (need "burst" (write-all c0 (burst-list 0 60)))))
     (expect-srv 'acked "server read the first burst record and answered")
+    ;; Read the answer first. Closing with it unread would reset the connection, and Windows then drops the records that
+    ;; already wait at the server.
+    (check "client reads the answer" (equal (cdr (need "answer" (tls/acr-tls-read c1 5000))) "ack"))
     (net/acr-tcp-close (tlsconn-fd c1))
     (send s 'go)
     (expect-srv 'burst-ok "60 records queued behind Finished are read ahead, kept across a write and polled after peer close")

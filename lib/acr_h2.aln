@@ -17,6 +17,7 @@
     H2TrRead
     H2TrWrite
     H2TrClose
+    H2TrDrain
     H2TransportReply
     H2TrReadRes
     H2TrWriteRes
@@ -122,7 +123,9 @@
   (data H2TransportCmd
     (H2TrRead (reply-to (pid H2TransportReply)) (max-bytes i64) (timeout-ms i64))
     (H2TrWrite (reply-to (pid H2TransportReply)) (data str) (timeout-ms i64))
-    (H2TrClose (reply-to (pid H2TransportReply))))
+    (H2TrClose (reply-to (pid H2TransportReply)))
+    ;; Reader only: answer an empty read, discard raw input until the peer is done or until-ns, and end.
+    (H2TrDrain (reply-to (pid H2TransportReply)) (until-ns i64)))
 
   ;; Replies from a pluggable custom transport actor.
   (data H2TransportReply

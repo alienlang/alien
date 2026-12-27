@@ -2082,12 +2082,105 @@ op))) ($x11 (< rc 0) (call-void \"rt_acr_win_reactor_free\" buf) (ret (nil))) (l
 shl port 3)) (nil))) (addr val (call \"rt_b_cons\" ip tail))) (tailcall \"rt_b_cons\" payload addr))))))")
     '$__0 (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil)))))
 
+;; Batches of datagrams, one native call each: Winsock has no recvmmsg or sendmmsg. Receive waits for the first datagram
+;; and then takes what is already queued, up to 64, in arrival order.
+(def- xa-acr-win-net-udp-recv-batch ()
+  (xa-air-rt-tmpl-s2 '(;; Receive one datagram through the 64 KiB buffer buf and box it as (payload peer-ip peer-port), or nil. A longer
+    ;; one is cut to bound. With whole set it is dropped instead, and so is an empty one.
+    (routine "rt_acr_win_net_dgram" (($x7 key bound tmo buf whole)) -> (val) (attrs noguard)
+      ($x9 (sa (ptr->i64 (alloca 128)) rc -1)
+        (memset (i64->ptr sa) 0 128)
+        ($x8 (act (call "rt_acr_current_actor") op (call "rt_acr_win_net_start" act key 4 0 (call "rt_acr_win_net_deadline" tmo)))
+          ($x11 (!= op 0)
+            (set! rc (call "rt_acr_win_net_recv" act op (if (== tmo 0) 1 0) buf 65536 sa))
+            (call-void "rt_acr_win_net_finish" act op)))
+        ($x14 (or (< rc 0) (and (!= whole 0) (or (== rc 0) (> rc bound)))) (nil))
+        (let* ((payload val (call "rt_w1s_str_from_buf" buf (if (< bound rc) bound rc)))
+               (port i64 ($x28 ($x5 (i64->ptr sa) 2) 8 ($x5 (i64->ptr sa) 3)))
+               (ip val (call "rt_acr_win_net_peer_ip" sa))
+               (tail val (call "rt_b_cons" (fix-word (shl port 3)) (nil)))
+               (addr val (call "rt_b_cons" ip tail)))
+          (tailcall "rt_b_cons" payload addr))))
+    ;; The scratch words of the TC own the one receive buffer for the whole batch, so an escape anywhere frees it.
+    (routine "rt_acr_udp_recv_batch"
+      ((fd_val val) (max_bytes_val val) (max_count_val val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val) mw (val->i64 max_bytes_val) cw (val->i64 max_count_val) tw (val->i64 timeout_ms_val)) $__0
+        ($x9 (left (sar cw 3) key (sar fw 3) bound (sar mw 3))
+          ($x14 (or (< bound 0) (> bound 65536) (<= left 0)) (nil))
+          (if (> left 64) (set! left 64))
+          ($x9 (buf (call "rt_pal_mmap_anon_raw" 65536))
+            ($x14 (<= buf 0) (nil))
+            ($x3 (i64->ptr (tc-load base)) 88 buf 312 65536)
+            (let ((got val (call "rt_acr_win_net_dgram" key bound (sar tw 3) buf 0)) (acc val (nil)) (out val (nil)))
+              (while (!= (val->i64 got) 7)
+                (set! acc (call "rt_b_cons" got acc)) (set! left (- left 1)) (if (== left 0) (break))
+                (set! got (call "rt_acr_win_net_dgram" key bound 0 buf 0)))
+              (while (!= (val->i64 acc) 7)
+                (set! out (call "rt_b_cons" (load val (i64->ptr (- (val->i64 acc) 1)) 8) out))
+                (set! acc (load val (i64->ptr (- (val->i64 acc) 1)) 16)))
+              ($x3 (i64->ptr (tc-load base)) 88 0 312 0) (call-void "rt_acr_win_reactor_free" buf) (ret out))))))
+    ;; Without UDP_GRO this is a batch of one whole datagram. As on Linux an empty or oversized one is dropped, and a
+    ;; bound of zero takes nothing from the queue.
+    (routine "rt_acr_udp_recv_gro" ((fd_val val) (max_bytes_val val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val) mw (val->i64 max_bytes_val) tw (val->i64 timeout_ms_val)) $__1
+        ($x9 (bound (sar mw 3))
+          ($x14 (<= bound 0) (nil))
+          (if (> bound 65535) (set! bound 65535))
+          ($x9 (buf (call "rt_pal_mmap_anon_raw" 65536))
+            ($x14 (<= buf 0) (nil))
+            ($x3 (i64->ptr (tc-load base)) 88 buf 312 65536)
+            (let ((out val (call "rt_acr_win_net_dgram" (sar fw 3) bound (sar tw 3) buf 1)))
+              (if (!= (val->i64 out) 7) (set! out (call "rt_b_cons" out (nil))))
+              ($x3 (i64->ptr (tc-load base)) 88 0 312 0) (call-void "rt_acr_win_reactor_free" buf) (ret out)))))))
+    '($__0 $__1) (xa-acr-rn-chk-tag '(fw mw cw tw) 0 "rt_err_not_num" '(ret (nil)))
+    (xa-acr-rn-chk-tag '(fw mw tw) 0 "rt_err_not_num" '(ret (nil)))))
+
+;; Send stops at the first datagram that does not go out within the shared deadline and returns how many did, or -1 for a
+;; closed socket or a bad address. A timeout of zero never waits, and a positive one is checked before every datagram.
+(def- xa-acr-win-net-udp-send-batch ()
+  (xa-air-rt-tmpl-s4 '((routine "rt_acr_udp_send_batch"
+      ((fd_val val) (host_str val) (port_val val) (pkts_val val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (val->i64 fd_val) hw (val->i64 host_str) pw (val->i64 port_val) tw (val->i64 timeout_ms_val)) $__0 $__1
+        ($x9 (port (sar pw 3) tmo (sar tw 3) sent 0 sa (ptr->i64 (alloca 32)))
+          ($x14 (or (< port 1) (> port 65535) (== ($x6 (- hw 2) 8) 0)) (fix-word -8))
+          ($x14 (== (call "rt_acr_win_net_parse" host_str 0 port sa) 0) (fix-word -8))
+          ($x9 (r (call "rt_acr_win_reactor_get" (sar fw 3) 4)) ($x14 (== r 0) (fix-word -8)) (call-void "rt_acr_win_reactor_put" r))
+          ($x9 (dl (call "rt_acr_win_net_deadline" tmo) wait tmo)
+            (let ((cur val pkts_val))
+              (while (== (and (val->i64 cur) 7) 1)
+                (if (> tmo 0)
+                  ($x9 (rem (- dl (call "rt_acr_win_reactor_now")))
+                    (if (<= rem 0) (break)) (set! wait (sdiv (+ rem 999999) 1000000))))
+                (let ((data val (load val (i64->ptr (- (val->i64 cur) 1)) 8)))
+                  (if (!= (and (val->i64 data) 7) 2) (break))
+                  (if (== (val->i64 (call "rt_acr_udp_send_to" fd_val host_str port_val data (fix-word (shl wait 3)))) 7) (break)))
+                ($x23 sent 1) (set! cur (load val (i64->ptr (- (val->i64 cur) 1)) 16)))))
+          (ret (fix-word (shl sent 3))))))
+    ;; Windows has neither UDP_GRO nor UDP_SEGMENT. Refuse the option, and answer a segmented send with ENOPROTOOPT (92),
+    ;; on which callers fall back to batches.
+    (routine "rt_acr_udp_set_gro" ((fd_val val) (enable_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8) ($x9 (fw (val->i64 fd_val)) $__2 (ret (nil))))
+    (routine "rt_acr_udp_send_gso"
+      ((fd_val val) (host_str val) (port_val val) (data_str val) (seg_val val) (timeout_ms_val val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 8)
+      ($x9 (fw (or (or (val->i64 fd_val) (val->i64 port_val)) (or (val->i64 seg_val) (val->i64 timeout_ms_val)))
+            hw (val->i64 host_str) dw (val->i64 data_str)) $__2 $__3 (ret (fix-word -736)))))
+    '($__0 $__1 $__2 $__3) (xa-acr-rn-chk-tag '(fw pw tw) 0 "rt_err_not_num" '(ret (nil)))
+    (xa-acr-rn-chk-tag '(hw) 2 "rt_err_not_str" '(ret (nil)))
+    (xa-acr-rn-chk-tag '(fw) 0 "rt_err_not_num" '(ret (nil)))
+    (xa-acr-rn-chk-tag '(hw dw) 2 "rt_err_not_str" '(ret (nil)))))
+
 ;; Hooks with fixed arities, in the order of their static closure descriptors.
 (def- xa-acr-win-net-bclo-specs ()
   '(("dns_local_only" . 0) ("dns_udp_bind" . 2) ("dns_udp_close" . 1)
     ("tcp_listen" . 1) ("tcp6_listen" . 1) ("tcp_listen_reuseport" . 1) ("tcp6_listen_reuseport" . 1) ("tcp_accept" . 2) ("tcp_connect" . 3) ("tcp6_connect" . 3)
     ("tcp_read" . 3) ("tcp_write" . 3) ("tcp_sendfile" . 3) ("tcp_peer_addr" . 1) ("tcp_owner_cas" . 4) ("tcp_close" . 1)
-    ("udp_bind" . 2) ("udp_send_to" . 5) ("udp_recv_from" . 3) ("udp_close" . 1)))
+    ("udp_bind" . 2) ("udp_send_to" . 5) ("udp_recv_from" . 3) ("udp_recv_batch" . 4) ("udp_send_batch" . 5)
+    ("udp_set_gro" . 2) ("udp_send_gso" . 6) ("udp_recv_gro" . 3)
+    ("udp_close" . 1)))
 
 ;; Append one rt_acr_clo_* descriptor per hook onto a reversed static .data accumulator.
 (def- xa-acr-win-net-bclos (specs acc)
@@ -2095,7 +2188,7 @@ shl port 3)) (nil))) (addr val (call \"rt_b_cons\" ip tail))) (tailcall \"rt_b_c
     (xa-acr-win-net-bclos (cdr specs)
       (xa-rt-data-bclo (cat "rt_acr_clo_" (caar specs)) (cat "rt_acr_" (caar specs)) (cdar specs) acc))))
 
-;; Static closure descriptors for the 20 Winsock and DNS hooks.
+;; Static closure descriptors for the 25 Winsock and DNS hooks.
 (def- xa-acr-win-net-data-ir ()
   (reverse (xa-acr-win-net-bclos (xa-acr-win-net-bclo-specs) (xa-asm nil (align8)))))
 
@@ -2131,7 +2224,7 @@ data \"acr_d_tcp_peer_mapped\" \"raw\" \"::ffff:\")")
           (xa-acr-win-net-address) (xa-acr-win-net-listen) (xa-acr-win-net-connect) (xa-acr-win-net-accept)
           (xa-acr-win-net-read) (xa-acr-win-net-write) (xa-acr-win-net-sendfile) (xa-acr-win-net-sendfile-run)
           (xa-acr-win-net-sendfile-entry) (xa-acr-win-net-control) (xa-acr-win-net-udp-send)
-          (xa-acr-win-net-udp-recv) (xa-acr-win-net-shared)))
+          (xa-acr-win-net-udp-recv) (xa-acr-win-net-udp-recv-batch) (xa-acr-win-net-udp-send-batch) (xa-acr-win-net-shared)))
       nil (xa-air-rt-w1n-stmpl) nil)))
 
 ;; Independent signature allowlist for manifest validation, not derived from the forms.
@@ -2154,5 +2247,5 @@ data \"acr_d_tcp_peer_mapped\" \"raw\" \"::ffff:\")")
       "rt_acr_tcp_listen_reuseport:v:v rt_acr_tcp6_listen_reuseport:v:v rt_acr_tcp_connect:vvv:v rt_acr_tcp6_connect:vvv:v rt_acr_tcp_read:vvv:v rt_acr_tcp_write:vvv:v "
       "rt_acr_tcp_peer_addr:v:v rt_acr_tcp_owner_cas:vvvv:v rt_acr_tcp_close:v:v rt_acr_udp_bind:vv:v "
       "rt_acr_dns_udp_bind:vv:v rt_acr_dns_udp_close:v:v "
-      "rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_udp_close:v:v rt_acr_parse_ipv6:iii:i "
+      "rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_win_net_dgram:iiiii:v rt_acr_udp_recv_batch:vvvv:v rt_acr_udp_send_batch:vvvvv:v rt_acr_udp_set_gro:vv:v rt_acr_udp_send_gso:vvvvvv:v rt_acr_udp_recv_gro:vvv:v rt_acr_udp_close:v:v rt_acr_parse_ipv6:iii:i "
       "rt_acr_fmt_ipv4:i:v rt_acr_fmt_ipv6:i:v rt_acr_tcp_peer_format:viii:v rt_acr_dns_local_only::v")))

@@ -1,0 +1,167 @@
+;;; tests/acr/win64/win64_grpc_goaway.aln -- A gRPC client that is still sending must be able to read the server's GOAWAY.
+;;; Windows discards data that has arrived but was not read when a reset follows, so the server may not close a
+;;; connection while the client still sends, be it frames, TLS records or parts of them. Portable: a closed peer refuses
+;;; the second write after it closed, on every system, so every case also requires that no write was refused.
+
+(import acr_net :as net)
+(import acr_h2 :as h2)
+(import acr_tls :as tls)
+(import acr_grpc :as grpc)
+(import acr_grpc_stream :as gs)
+(import acr_grpc_tls :as gt)
+(import acr_actor_helpers :only (sleep-ms))
+
+;; Fail with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "win64_grpc_goaway FAIL: " label))))
+
+;; Unwrap a value that must be there.
+(def- (need v) ((label str) (value (? v))) -> v
+  (if (null value) (error (cat "win64_grpc_goaway FAIL (nil): " label)) value))
+
+;; Monotonic time ms from now.
+(def- in-ms ((ms i64)) -> i64 !io (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)))
+
+;; Pause between two sends, well below the 200 ms after which the server takes a client for quiet.
+(def- pause () -> bool (!io !actors) (sleep-ms 40) t)
+
+;; n bytes of x.
+(def- fill ((n i64)) -> str (if (fx= n 0) "" (cat "x" (fill (fx- n 1)))))
+
+;; Client preface and empty SETTINGS.
+(def- hello () -> str (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)))
+
+;; One PING.
+(def- ping () -> str (h2/acr-h2-frame-ping "keepidle" nil))
+
+;; Header of a frame of an unknown type with n bytes of payload.
+(def- frame-head ((n i64)) -> str
+  (cat (bytes-byte 0) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255)) (bytes-byte 32) (bytes-byte 0) (bytes-byte 0)
+       (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+
+;; Write data to fd again and again until time end. True iff every write was accepted.
+(def- send-raw ((fd i64) (data str) (end i64)) -> bool (!io !actors)
+  (cond
+    ((fx>= (net/acr-monotonic-ns) end) t)
+    ((null (net/acr-tcp-write-opt fd data 1000)) nil)
+    (t (pause) (send-raw fd data end))))
+
+;; The same with one TLS record per write; nil if one was refused.
+(def- send-tls ((c tls/TLSConnection) (data str) (end i64)) -> (? tls/TLSConnection) (!io !actors)
+  (if (fx>= (net/acr-monotonic-ns) end) c
+    (let ((next (tls/acr-tls-write c data)))
+      (if (null next) nil (progn (pause) (send-tls next data end))))))
+
+;; Everything until the end of the stream, or nil after a failed read.
+(def- read-all ((fd i64) (acc str)) -> (? str) !io
+  (let ((r (net/acr-tcp-read-opt fd 65536 5000)))
+    (cond ((null r) nil) ((fx= (len r) 0) acc) (t (read-all fd (cat acc r))))))
+
+;; The same for TLS, where the stream must end with close_notify.
+(def- read-all-tls ((c tls/TLSConnection) (acc str)) -> (? str) !io
+  (let ((r (tls/acr-tls-read c 5000)))
+    (cond ((null r) nil) ((stringp (cdr r)) (read-all-tls (car r) (cat acc (cdr r)))) (t acc))))
+
+;; Error code of the first GOAWAY frame in wire, or -1.
+(def- goaway-code ((wire str)) -> i64
+  (match (h2/acr-h2-decode-frame wire 1048576)
+    ((h2/H2FrameOk f rest)
+     (if (fx= (h2/h2frame-ftype f) 7) (byte (h2/h2frame-payload f) 7) (goaway-code rest)))
+    (_ -1)))
+
+;; What the client must find after its last write.
+(def- check-end ((label str) (sent bool) (wire (? str)) (code i64)) -> bool
+  (check (cat label ": every write was accepted") sent)
+  (check (cat label ": the stream ends in order") (not (null wire)))
+  (check (cat label ": the GOAWAY arrived") (fx= (goaway-code (if (null wire) "" wire)) code)))
+
+;; One cleartext connection: write first, then more until ms have passed, and require a GOAWAY with code.
+(def- one ((label str) (port i64) (first str) (more str) (ms i64) (code i64)) -> bool (!io !actors)
+  (let ((fd (need "connect" (net/acr-tcp-connect-opt "127.0.0.1" port 3000))) (end (in-ms ms)))
+    (net/acr-tcp-write-opt fd (cat (hello) first) 1000)
+    (let ((sent (send-raw fd more end)))
+      (check-end label sent (read-all fd "") code))
+    (net/acr-tcp-close fd)
+    t))
+
+;; Socket of a TLS connection.
+(def- tls-fd ((c tls/TLSConnection)) -> i64 (match c ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))
+
+;; One TLS connection. more is sent as complete records, or with raw as part of a record that never ends.
+(def- one-tls ((label str) (port i64) (pin str) (first str) (raw bool) (more str) (ms i64) (code i64)) -> bool
+    (!io !fs-ro !actors)
+  (let* ((c0 (need "TLS connect" (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "h2"))))
+         (end (in-ms ms))
+         (c1 (need "TLS hello" (tls/acr-tls-write c0 (cat (hello) first))))
+         (head (cat (bytes-byte 23) (bytes-byte 3) (bytes-byte 3) (bytes-byte 62) (bytes-byte 128)))
+         (c2 (if raw (progn (net/acr-tcp-write-opt (tls-fd c1) head 1000) (if (send-raw (tls-fd c1) more end) c1 nil))
+               (send-tls c1 more end))))
+    (check-end label (not (null c2)) (if (null c2) nil (read-all-tls c2 "")) code)
+    (net/acr-tcp-close (tls-fd c1))
+    t))
+
+;; Send on strm until that fails, then receive once. Report how long the two failing calls took together, or -1 if the
+;; receive did not fail as it should.
+(def- late-calls ((strm grpc/GrpcStream) (parent (pid (list i64)))) -> bool (!io !actors)
+  (let ((t0 (net/acr-monotonic-ns)))
+    (if (grpc/grpc-stream-send strm "x") (progn (sleep-ms 20) (late-calls strm parent))
+      (let ((bad (match (grpc/grpc-stream-recv strm) ((gs/GrpcRecvErr c _) (not (fx= c 1))) (_ t))))
+        (send parent (list (if bad -1 (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))))
+        t))))
+
+;; Routes with a stream handler whose helper actor outlives it and still uses the stream.
+(def- late-routes ((parent (pid (list i64)))) -> grpc/GrpcRoutes (!io !actors !dyn)
+  (grpc/grpc-route-bidi (grpc/grpc-new-routes) "t.Late" "Bidi" (lambda ((_md (map str str)) (strm grpc/GrpcStream)) -> grpc/GrpcStatus
+    (spawn (lambda () (late-calls strm parent)) nil)
+    (sleep-ms 10000)
+    (grpc/grpc-status-ok))))
+
+;; HEADERS that open stream 1.
+(def- open-stream () -> str
+  (h2/acr-h2-encode-frame 1 4 1
+    (car (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096)
+           (list (cons ":method" "POST") (cons ":scheme" "http") (cons ":path" "/t.Late/Bidi") (cons ":authority" "localhost")
+                 (cons "content-type" "application/grpc") (cons "te" "trailers")) t))))
+
+;; A call that reaches the connection after its GOAWAY is answered at once and does not wait for its own timeout.
+(def- late-calls-end ((port i64)) -> bool (!io !actors)
+  (one "late calls" port (cat (open-stream) (frame-head 16385)) "more" 500 6)
+  (let ((ms (recv-match ((list ms) ms) ((:after 5000) -2))))
+    (check (cat "late calls end at once: " (str ms)) (and (fx>= ms 0) (fx< ms 500)))))
+
+;; Tiny writes use up a small drain budget long before the sender is done.
+(def- budget-ends () -> bool (!io !actors)
+  (let* ((l (need "listen" (net/acr-tcp-listen-opt 0)))
+         (c (need "connect" (net/acr-tcp-connect-opt "127.0.0.1" (cdr l) 3000)))
+         (s (need "accept" (net/acr-tcp-accept-opt (car l) 3000)))
+         (_w (spawn (lambda () (send-raw c "x" (in-ms 1500))) nil))
+         (t0 (net/acr-monotonic-ns))
+         (left (gt/sock-drain s (in-ms 3000) 4096)))
+    (check "a used up budget ends the drain" (and (fx<= left 0) (fx< (fx- (net/acr-monotonic-ns) t0) 1200000000)))
+    (net/acr-tcp-close s) (net/acr-tcp-close c) (net/acr-tcp-close (car l))))
+
+;; Server bounds with an idle budget of 300 ms, which neither PINGs nor unfinished frames extend.
+(def- opts () -> grpc/GrpcServerOpts (grpc/make-grpcserveropts 4194304 4194304 100 0 4 10000 300))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !try)
+  (let* (((me (pid (list i64))) (self))
+         (cert (tls/acr-tls-self-signed-cert))
+         (pin (need "pin" (tls/acr-tls-cert-pubkey (car cert))))
+         (srv (need "server" (grpc/grpc-server-start-opts 0 (late-routes me) (opts))))
+         (tsrv (need "TLS server" (grpc/grpc-server-start-tls-opts 0 (grpc/grpc-new-routes) (car cert) (cdr cert) (map) (opts))))
+         (port (grpc/grpc-server-port srv))
+         (tport (grpc/grpc-server-port tsrv)))
+    (one "pings" port "" (ping) 700 0)
+    (one "pings again" port "" (ping) 700 0)
+    (one "partial frame" port (frame-head 16000) (fill 20) 800 0)
+    (one "oversized frame" port (frame-head 16385) (fill 20) 500 6)
+    (late-calls-end port)
+    (one-tls "TLS pings" tport pin "" nil (ping) 700 0)
+    (one-tls "TLS partial frame" tport pin (frame-head 16000) nil (fill 20) 800 0)
+    (one-tls "TLS partial record" tport pin "" t (fill 20) 800 0)
+    (one-tls "TLS oversized frame" tport pin (frame-head 16385) nil (fill 20) 500 6)
+    (budget-ends)
+    (check "server stop" (grpc/grpc-server-stop srv))
+    (check "TLS server stop" (grpc/grpc-server-stop tsrv))
+    (print "PASS win64_grpc_goaway: cases=10")
+    0))
