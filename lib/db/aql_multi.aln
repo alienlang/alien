@@ -108,17 +108,17 @@
 
   ;; Distinct ids exactly two hops from root (excluding root and its direct neighbours), ascending.
   (def aql-graph-2hop ((g gr/GraphStore) (root i64) (atype sym) (l1 i64) (l2 i64)) -> (list i64)
-    (let* ((h1 (aql-graph-1hop g root atype l1)) (near (_cu/bm-owned-map-go h1 (put (map) root t)))
-           (far (hop2-loop g h1 atype l2 near (map))))
+    (let* ((h1 (aql-graph-1hop g root atype l1)) (near (_cu/bm-owned-map-go h1 (put (make-map) root t)))
+           (far (hop2-loop g h1 atype l2 near (make-map))))
       (map-keys far)))
 
-  ;; Collect second-hop ids not in near.
-  (def- hop2-loop ((g gr/GraphStore) (h1 (list i64)) (atype sym) (l2 i64) (near (map i64 bool)) (far (map i64 bool)))
+  ;; Collect second-hop ids not in near using affine !map FBIP.
+  (def- hop2-loop ((g gr/GraphStore) (h1 (list i64)) (atype sym) (l2 i64) (near (map i64 bool)) (far (!map i64 bool)))
       -> (map i64 bool)
     (if (null h1) far (hop2-loop g (cdr h1) atype l2 near (add-new (aql-graph-1hop g (car h1) atype l2) near far))))
 
-  ;; Add ids of xs that are not in near to far.
-  (def- add-new ((xs (list i64)) (near (map i64 bool)) (far (map i64 bool))) -> (map i64 bool)
+  ;; Add ids of xs that are not in near to affine far.
+  (def- add-new ((xs (list i64)) (near (map i64 bool)) (far (!map i64 bool))) -> (!map i64 bool)
     (if (null xs) far (add-new (cdr xs) near (if (has near (car xs)) far (put far (car xs) t)))))
 
   ;; Breadth-first traversal from root over atype up to max-depth hops, visiting at most limit nodes;
@@ -127,31 +127,27 @@
     (if (or (fx<= limit 0) (fx< max-depth 0))
       nil
       (let ((start (list (cons root 0))))
-        (bfs-loop g atype max-depth limit start nil (put (map) root t) start 1))))
+        (bfs-loop g atype max-depth limit start nil nil 0 (put (make-map) root t) start 1))))
 
-  ;; FIFO frontier as (front . back) lists; out accumulates visits in reverse.
+  ;; Enqueue unseen neighbors before advancing the two-list BFS frontier.
   (def- bfs-loop ((g gr/GraphStore) (atype sym) (max-depth i64) (limit i64) (front (list (pair i64 i64)))
-                  (back (list (pair i64 i64))) (seen (map i64 bool)) (out (list (pair i64 i64))) (n i64))
-      -> (list (pair i64 i64))
+                  (back (list (pair i64 i64))) (nbrs (list i64)) (nd i64) (seen (!map i64 bool))
+                  (out (list (pair i64 i64))) (n i64)) -> (list (pair i64 i64))
     (cond
+      ((and (not (null nbrs)) (fx< n limit))
+       (let ((u (car nbrs)))
+         (if (has seen u)
+           (bfs-loop g atype max-depth limit front back (cdr nbrs) nd seen out n)
+           (let ((e (cons u nd)))
+             (bfs-loop g atype max-depth limit front (cons e back) (cdr nbrs) nd (put seen u t) (cons e out) (fx+ n 1))))))
       ((and (null front) (null back)) (reverse out))
-      ((null front) (bfs-loop g atype max-depth limit (reverse back) nil seen out n))
+      ((null front) (bfs-loop g atype max-depth limit (reverse back) nil nil 0 seen out n))
       (t
        (let* ((cur (car front)) (d (cdr cur)))
-         (if (fx>= d max-depth)
-           (bfs-loop g atype max-depth limit (cdr front) back seen out n)
-           (let ((st (bfs-visit (aql-graph-1hop g (car cur) atype 1000000) (fx+ d 1) limit seen back out n)))
-             (bfs-loop g atype max-depth limit (cdr front) (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3))))))))
-
-  ;; Enqueue unseen neighbours xs at depth d while fewer than limit nodes have been visited.
-  (def- bfs-visit ((xs (list i64)) (d i64) (limit i64) (seen (map i64 bool)) (back (list (pair i64 i64)))
-                   (out (list (pair i64 i64))) (n i64))
-      -> (tuple (list (pair i64 i64)) (map i64 bool) (list (pair i64 i64)) i64)
-    (cond
-      ((or (null xs) (fx>= n limit)) (vec back seen out n))
-      ((has seen (car xs)) (bfs-visit (cdr xs) d limit seen back out n))
-      (t (let ((e (cons (car xs) d)))
-           (bfs-visit (cdr xs) d limit (put seen (car xs) t) (cons e back) (cons e out) (fx+ n 1))))))
+         (if (or (fx>= d max-depth) (fx>= n limit))
+           (bfs-loop g atype max-depth limit (cdr front) back nil 0 seen out n)
+           (bfs-loop g atype max-depth limit (cdr front) back (aql-graph-1hop g (car cur) atype 1000000)
+                     (fx+ d 1) seen out n))))))
 
   ;; == 4. Costed Multimodal Planning & Parameterized SQL Rendering ==
 
