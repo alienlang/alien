@@ -19,7 +19,7 @@
 
 (struct Section (name str) (hdr i64) (number i64) (raw i64) (size i64)
   (vaddr i64) (vsize i64) (flags i64) (rel i64) (nrel i64) (skip i64))
-(struct Symbols (primary (map i64 bool)) (sections (map i64 bool)) (exts (map str bool)))
+(struct Symbols (primary (map i64 bool)) (sections (map i64 bool)) (exts (map str str)))
 (struct Coff (sections (list Section)) (sym i64) (nsym i64) (symbols Symbols))
 (struct Member (name str) (hdr i64) (start i64) (end i64))
 (struct Rig (dir str) (wrapper str) (lld str) (libs (list str)) (gcc str) (wine str))
@@ -76,7 +76,9 @@
         (dword b rel)))))
 
 ;; Exact characteristics of each emitted section, without its alignment and relocation overflow bits, or -1 for a name
-;; that the compiler does not emit. Only the leaf metadata may be LNK_REMOVE, and only it and DWARF discardable.
+;; that the compiler does not emit. Only the leaf metadata and the linker directives may be LNK_REMOVE, and only the
+;; leaf metadata and DWARF discardable. The directives are LNK_INFO | LNK_REMOVE alone, as PE/COFF requires of
+;; .drectve: the linker reads them and drops the section, so no content, COMDAT or protection bit may join them.
 (def- section-kind ((name str)) -> i64
   (cond
     ((equal name ".text") 1610612768)
@@ -85,6 +87,7 @@
     ((member name '(".rdata" ".pdata" ".xdata")) 1073741888)
     ((member name (debug-names)) 1107296320)
     ((equal name ".alienlf") 1107298368)
+    ((equal name ".drectve") 2560)
     (t -1)))
 
 ;; The DWARF 4 sections of a debug object.
@@ -96,11 +99,14 @@
   (cond ((equal name ".text") 5) ((member name '(".rdata" ".data")) 4) ((member name '(".pdata" ".xdata")) 3) (t 1)))
 
 ;; Require the exact content, link and protection flags, so LNK_REMOVE, LNK_COMDAT or MEM_DISCARDABLE code is rejected.
+;; Directive text needs no alignment at all, so .drectve gets exactly one byte rather than at least what it needs.
 (def- check-section-flags ((name str) (flags i64) (p i64)) -> bool
   (let ((align (fxand (fxshr flags 20) 15)) (kind (section-kind name)))
     (need (>= kind 0) p (cat "unexpected COFF section " name))
     (need (and (<= 1 align) (<= align 14)) p "invalid COFF alignment encoding")
-    (need (and (= (fxand flags 4262461439) kind) (>= align (least-align name))) p (cat name " characteristics or alignment"))))
+    (need (and (= (fxand flags 4262461439) kind)
+               (if (equal name ".drectve") (= align 1) (>= align (least-align name))))
+      p (cat name " characteristics or alignment"))))
 
 ;; Parse a 40-byte COFF section header, distinguishing BSS space from file data.
 (def- object-section ((b str) (p i64) (number i64) (lo i64) (sym i64) (strings i64) (end i64)) -> Section
@@ -120,6 +126,13 @@
     (need (and (= (dword b (+ p 8)) 0) (= (dword b (+ p 12)) 0)) (+ p 8) "COFF section virtual fields")
     (need (and (= (dword b (+ p 28)) 0) (= (word b (+ p 34)) 0)) (+ p 28) "unexpected COFF line numbers")
     (check-section-flags name flags (+ p 36))
+    ;; A library with nothing to export gets no directive section, so one that is present holds text. Linker
+    ;; directives name symbols, which leaves nothing for a relocation to patch.
+    (if (equal name ".drectve")
+      (progn
+        (need (> size 0) (+ p 16) ".drectve holds no directives")
+        (need (and (= rel 0) (= n 0)) (+ p 24) ".drectve carries relocations"))
+      t)
     ;; Object BSS records a logical size with no file bytes. File offsets have DWORD
     ;; alignment independently of the section's contribution alignment bits.
     (need (if (or bss (= size 0)) (= raw 0)
@@ -191,8 +204,15 @@
        (need (or (< value (Section-size sec)) (and (= value (Section-size sec)) (= typ 0))) (+ p 8) "symbol value exceeds its section")
        (need (or (= typ 0) (equal (Section-name sec) ".text")) (+ p 14) "function symbol outside .text")))))
 
+;; Add name to the defined externals, under the section that holds it, when its symbol is external and defined. The
+;; home section is what says whether a linker directive may mark the export as data.
+(def- record-external ((exts (map str str)) (name str) (sec (? Section)) (class i64)) -> (map str str)
+  (match sec
+    (nil exts)
+    (sec (if (= class 2) (put exts name (Section-name sec)) exts))))
+
 ;; Walk 18-byte symbol records, skipping each auxiliary run. Collect the primary indices, the sections that have a section
-;; symbol and the names of the defined externals.
+;; symbol and the defined externals with their home sections.
 (def- check-symbols (b sym i count (secs (map i64 Section)) strings end (acc Symbols)) -> Symbols
   (if (= i count) acc
     (let* ((p (+ sym (* i 18)))
@@ -216,7 +236,7 @@
       (need (not (and global (has exts name))) p "duplicate external symbol")
       (check-symbols b sym next count secs strings end
         (make-symbols (put (Symbols-primary acc) i t) (if (= aux 0) seen (put seen number t))
-          (if global (put exts name t) exts))))))
+          (record-external exts name sec (byte b (+ p 16))))))))
 
 ;; Validate the object header, table extents and symbol records before dereferencing them.
 (def- read-coff ((b str)) -> Coff
@@ -463,8 +483,63 @@
       (if (= (Section-number sec) pnum) nil (section-relocs b c sec (Section-skip sec) (map)))
       (other-relocs b c (cdr secs) pnum))))
 
-;; Audit the complete object and return metadata for targeted negative tests.
-(def- audit-coff ((b str) (debug bool)) -> Coff
+;; True when the bytes of [p, end) can all appear inside the quotes of a linker directive: ASCII letters, digits and
+;; _.$?@-. A space, quote, control byte or directive punctuation such as a comma already means something to the
+;; linker, so no compiled export carries one.
+(def- directive-name-ok ((b str) (p i64) (end i64)) -> bool
+  (if (= p end) t
+    (let ((c (byte b p)))
+      (and (or (and (<= 48 c) (<= c 57)) (and (<= 65 c) (<= c 90)) (and (<= 97 c) (<= c 122))
+               (= c 95) (= c 46) (= c 36) (= c 63) (= c 64) (= c 45))
+           (directive-name-ok b (+ p 1) end)))))
+
+;; End of the directive whose closing quote is just before p. A global outside .text needs ,data, or the import
+;; library would offer it as a function, and code may carry no suffix at all.
+(def- directive-end ((b str) (p i64) (end i64) (home str)) -> i64
+  (need (not (null (member home '(".text" ".rdata" ".data" ".bss")))) p
+    ".drectve exports a symbol outside code or data")
+  (if (equal home ".text")
+    (progn (need (or (= p end) (not (= (byte b p) 44))) p ".drectve gives code a directive suffix") p)
+    (progn
+      (need (and (fits 0 end p 5) (equal (sub b p (+ p 5)) ",data")) p ".drectve data export lacks ,data")
+      (+ p 5))))
+
+;; Walk the directive text to its exact end. Each directive is a space and -export: with a quoted name, because GNU
+;; ld reads this section as a .def file, rejects the slash spelling and takes an unquoted data for one of its own
+;; keywords, while link.exe and lld-link read the dash spelling too. The names must be the defined externals of the
+;; object, each once, so neither a runtime local nor a missing export can slip through.
+(def- directives ((b str) (p i64) (end i64) (exts (map str str)) (seen (map str bool))) -> bool
+  (if (= p end)
+    (need (= (map-len seen) (map-len exts)) p ".drectve does not export every defined external")
+    (let* ((_ (need (and (fits 0 end p 10) (equal (sub b p (+ p 10)) " -export:\"")) p
+                "malformed .drectve directive"))
+           (start (+ p 10))
+           (q (bytes-find-byte-in b start end 34))
+           (_ (need (> q start) p "malformed .drectve directive"))
+           (name (sub b start q)))
+      (need (directive-name-ok b start q) start "invalid .drectve export name")
+      (need (has exts name) start ".drectve exports a symbol the object does not define")
+      (need (not (has seen name)) start "duplicate .drectve export")
+      (directives b (directive-end b (+ q 1) end (get exts name)) end exts (put seen name t)))))
+
+;; A compiled library always has lifecycle entries to export, and PE/COFF gives link.exe and lld-link no default
+;; export rule, so its object must carry the directives itself. They go last, after the DWARF and leaf metadata
+;; sections, which keeps the section symbol indices those sections use where they were. A program gets none, or the
+;; linker would record exports for the executable.
+(def- audit-directives ((b str) (c Coff) (lib bool)) -> bool
+  (let* ((secs (Coff-sections c)) (sec (find-section secs ".drectve" nil)))
+    (if (not lib)
+      (need (null sec) 0 "program COFF object carries .drectve")
+      (match sec
+        (nil (error "missing section .drectve"))
+        (sec
+         (need (= (Section-number sec) (len secs)) (Section-hdr sec) ".drectve is not the last section")
+         (directives b (Section-raw sec) (+ (Section-raw sec) (Section-size sec))
+           (Symbols-exts (Coff-symbols c)) (map)))))))
+
+;; Audit the complete object and return metadata for targeted negative tests. `lib` says the object came from --lib,
+;; which is the only thing that decides whether .drectve must be present or must be absent.
+(def- audit-coff ((b str) (debug bool) (lib bool)) -> Coff
   (let* ((c (read-coff b))
          (secs (Coff-sections c))
          (text (require-section secs ".text"))
@@ -473,6 +548,7 @@
          (relocs (section-relocs b c p (Section-skip p) (map))))
     (require-section secs ".rdata")
     (require-section secs ".data")
+    (audit-directives b c lib)
     (other-relocs b c secs (Section-number p))
     (need (and (> (Section-size p) 0) (= (mod (Section-size p) 12) 0))
       (+ (Section-hdr p) 16) ".pdata size must be a nonzero multiple of 12")
@@ -618,19 +694,22 @@
       (if (= rva 0) t (code-target secs rva p))
       (export-addresses b secs (+ p 4) end))))
 
-;; Validate the lexical name order and each name-to-ordinal-to-address reference.
-(def- export-names (b secs names ords addresses nfunc count (prev str) found) -> bool
+;; Validate the lexical name order and each name-to-ordinal-to-address reference. Every name is an external the object
+;; defines, which with the counts below makes the export table exactly the surface .drectve asked for.
+(def- export-names (b secs names ords addresses nfunc count (prev str) (exts (map str str)) found) -> bool
   (if (= count 0) found
     (let* ((name (image-name b secs (dword b names) 0 names))
            (ordinal (word b ords)))
       (need (< (s/cmp prev name) 0) names "unsorted or duplicate export name")
+      (need (has exts name) names "DLL exports a symbol the object does not define")
       (need (and (< ordinal nfunc) (> (dword b (+ addresses (* ordinal 4))) 0))
         ords "export ordinal does not name a populated address")
       (export-names b secs (+ names 4) (+ ords 2) addresses nfunc (- count 1)
-        name (or found (equal name "audit_add"))))))
+        name exts (or found (equal name "audit_add"))))))
 
-;; Require a complete DLL export directory containing the fixture's C ABI export.
-(def- image-exports (b secs dirs) -> bool
+;; Require a complete DLL export directory holding exactly the externals of the object, the fixture's C ABI export
+;; among them. No link flag names an export, so a linker that ignored .drectve would leave this empty.
+(def- image-exports (b secs dirs (exts (map str str))) -> bool
   (let* ((rva (dword b dirs))
          (size (dword b (+ dirs 4)))
          (_ (need (>= size 40) dirs "missing DLL export directory"))
@@ -640,10 +719,11 @@
          (addresses (table-offset secs (dword b (+ p 28)) (* nfunc 4) (+ p 28)))
          (names (table-offset secs (dword b (+ p 32)) (* nnames 4) (+ p 32)))
          (ords (table-offset secs (dword b (+ p 36)) (* nnames 2) (+ p 36))))
-    (need (and (> nfunc 0) (> nnames 0) (> (dword b (+ p 16)) 0)) (+ p 16) "invalid DLL export counts or base")
+    (need (and (= nfunc (map-len exts)) (= nnames (map-len exts)) (> nnames 0) (> (dword b (+ p 16)) 0))
+      (+ p 16) "DLL export counts differ from the object")
     (image-name b secs (dword b (+ p 12)) 0 (+ p 12))
     (export-addresses b secs addresses (+ addresses (* nfunc 4)))
-    (need (export-names b secs names ords addresses nfunc nnames "" nil) names "missing audit_add export")))
+    (need (export-names b secs names ords addresses nfunc nnames "" exts nil) names "missing audit_add export")))
 
 ;; Validate the entries of one base relocation block and return the DIR64 count. Each one must patch 8 file-backed bytes that
 ;; hold an address inside the image. ABSOLUTE may only pad the end of the block.
@@ -698,7 +778,7 @@
 
 ;; Use the shared checked codec for the PE envelope (PE32+, no writable code, NX and ASLR), then audit linker output and
 ;; its directories.
-(def- audit-image ((b str) (dll bool) (bcrypt bool) (want i64)) -> bool
+(def- audit-image ((b str) (dll bool) (bcrypt bool) (want i64) (exts (map str str))) -> bool
   (let* ((n (len b))
          (buf (u8-vec-copy-str (u8-vec-make n 0) 0 b))
          (rc (pe/pe-validate buf 0 n 7 96 268435456))
@@ -714,6 +794,8 @@
       (+ coff 18) "PE executable or DLL characteristics")
     (need (and (>= opt-size 240) (= (dword b (+ opt 108)) 16)) (+ opt 108) "incomplete PE32+ data directories")
     (image-header b secs opt)
+    ;; LNK_REMOVE means the linker consumes the directives. One left in the image would mean nobody read them.
+    (need (null (find-section secs ".drectve" nil)) coff "linked image keeps .drectve")
     (let ((entry (dword b (+ opt 16))))
       (if (and dll (= entry 0)) t (code-target secs entry (+ opt 16))))
     (need (and (= (dword b (+ dirs 88)) 0) (= (dword b (+ dirs 92)) 0)
@@ -722,7 +804,7 @@
     (image-exceptions b secs (+ dirs 24))
     (image-relocs b secs opt want)
     (image-imports b secs dirs bcrypt)
-    (if dll (image-exports b secs dirs)
+    (if dll (image-exports b secs dirs exts)
       (need (and (= (dword b dirs) 0) (= (dword b (+ dirs 4)) 0)) dirs "unexpected executable export directory"))))
 
 ;; Decode a big-endian DWORD of the first linker member.
@@ -747,7 +829,7 @@
 
 ;; Read n names, each a distinct external that the object defines, and then only one possible byte of zero padding.
 ;; With `sorted`, they must also ascend.
-(def- index-names ((b str) (p i64) (end i64) (n i64) (exts (map str bool)) (sorted bool) (prev str) (seen (map str bool))) -> bool
+(def- index-names ((b str) (p i64) (end i64) (n i64) (exts (map str str)) (sorted bool) (prev str) (seen (map str bool))) -> bool
   (if (= n 0) (need (and (<= p end) (<= (- end p) 1) (zeros b p end)) p "archive symbol name table length")
     (let ((name (c-name b p end)))
       (need (and (has exts name) (not (has seen name))) p "archive symbol is not a distinct external of the object")
@@ -761,7 +843,7 @@
       (index-offsets b (+ p 4) (- n 1) hdr))))
 
 ;; First linker member: a big-endian count, the member offset of each symbol and their names.
-(def- first-index ((b str) (m Member) (hdr i64) (exts (map str bool))) -> bool
+(def- first-index ((b str) (m Member) (hdr i64) (exts (map str str))) -> bool
   (let* ((p (Member-start m)) (end (Member-end m)) (_ (need (fits p end p 4) p "truncated archive symbol index")) (n (be-dword b p)))
     (need (and (= n (map-len exts)) (> n 0)) p "archive symbol count differs from the object")
     (need (fits p end (+ p 4) (* n 4)) p "truncated archive symbol index")
@@ -773,7 +855,7 @@
   (if (= n 0) t (progn (need (= (word b p) 1) p "archive symbol names an unknown member") (index-ones b (+ p 2) (- n 1)))))
 
 ;; Optional second linker member (llvm-ar writes one): little-endian, with the member offsets, then the sorted symbols.
-(def- second-index ((b str) (m Member) (hdr i64) (exts (map str bool))) -> bool
+(def- second-index ((b str) (m Member) (hdr i64) (exts (map str str))) -> bool
   (let* ((p (Member-start m)) (end (Member-end m)) (n (map-len exts)))
     (need (and (fits p end p (+ 12 (* n 2))) (= (dword b p) 1) (= (dword b (+ p 4)) hdr) (= (dword b (+ p 8)) n))
       p "invalid second archive symbol index")
@@ -791,7 +873,7 @@
          (objs (if (and (not (null rest)) (equal (Member-name (car rest)) "//")) (cdr rest) rest))
          (_1 (need (and (not (null objs)) (null (cdr objs))) 8 "archive must hold exactly one object"))
          (obj (car objs))
-         (c (audit-coff (sub b (Member-start obj) (Member-end obj)) nil))
+         (c (audit-coff (sub b (Member-start obj) (Member-end obj)) nil t))
          (exts (Symbols-exts (Coff-symbols c))))
     (first-index b (car ms) (Member-hdr obj) exts)
     (if second (second-index b (car (cdr ms)) (Member-hdr obj) exts) t)
@@ -909,6 +991,78 @@
         (list (- (end-of ".debug_ranges") 16) (sub b ranges (+ ranges 16)) "unterminated .debug_ranges list")
         (list (- (end-of ".debug_str") 1) (bytes-byte 1) "unterminated .debug_str")))))
 
+;; Damage every .drectve rule alone: the characteristics and alignment, the header fields a directive section may
+;; not carry, and the text itself. Offsets come from a library object that passed the audit, whose first directive
+;; exports code and whose last name is the fixture's C ABI export.
+(def- directive-damage ((b str) (c Coff)) -> (list any)
+  (let* ((sec (require-section (Coff-sections c) ".drectve"))
+         (hdr (Section-hdr sec))
+         (raw (Section-raw sec))
+         (end (+ raw (Section-size sec)))
+         (flags (Section-flags sec))
+         (at (s/index-of (sub b raw end) "audit_add"))
+         (name (+ raw (if (< at 0) 0 at)))
+         (close (bytes-find-byte-in b (+ raw 10) end 34))
+         (next (+ close 11)))
+    (need (and (>= at 0) (> close (+ raw 10)) (< next end)) raw "negative checks need two .drectve directives")
+    (list
+      ;; MEM_READ, LNK_REMOVE, LNK_INFO, LNK_COMDAT and CNT_INITIALIZED_DATA, then two-byte and no alignment.
+      (list (+ hdr 36) (bytes-u32 (+ flags 1073741824)) ".drectve characteristics")
+      (list (+ hdr 36) (bytes-u32 (- flags 2048)) ".drectve characteristics")
+      (list (+ hdr 36) (bytes-u32 (- flags 512)) ".drectve characteristics")
+      (list (+ hdr 36) (bytes-u32 (+ flags 4096)) ".drectve characteristics")
+      (list (+ hdr 36) (bytes-u32 (+ flags 64)) ".drectve characteristics")
+      (list (+ hdr 36) (bytes-u32 (+ flags 1048576)) ".drectve characteristics")
+      (list (+ hdr 36) (bytes-u32 (- flags 1048576)) "invalid COFF alignment encoding")
+      (list (+ hdr 36) (bytes-u32 (+ flags 16777216)) "relocation overflow header")
+      (list (+ hdr 8) (bytes-byte 1) "COFF section virtual fields")
+      (list (+ hdr 12) (bytes-byte 1) "COFF section virtual fields")
+      (list (+ hdr 28) (bytes-byte 1) "unexpected COFF line numbers")
+      (list (+ hdr 34) (bytes-byte 1) "unexpected COFF line numbers")
+      (list (+ hdr 24) (bytes-u32 raw) ".drectve carries relocations")
+      (list (+ hdr 32) (bytes-byte 1) ".drectve carries relocations")
+      (list (+ hdr 16) (s/repeat (bytes-byte 0) 8) ".drectve holds no directives")
+      (list (+ hdr 20) (bytes-u32 (+ raw 1)) "invalid section raw-data pointer or extent")
+      ;; The slash spelling GNU ld calls corrupt, an unquoted name, a second separator space and zero filler.
+      (list raw " /EXPORT:\"" "malformed .drectve directive")
+      (list (+ raw 9) "x" "malformed .drectve directive")
+      (list (+ close 2) " " "malformed .drectve directive")
+      (list raw (s/repeat (bytes-byte 0) (Section-size sec)) "malformed .drectve directive")
+      (list (+ raw 10) "\"" "malformed .drectve directive")
+      (list (- end 1) "x" "malformed .drectve directive")
+      ;; Punctuation, a space, a NUL and a byte outside ASCII, inside a name that is otherwise quoted correctly.
+      (list (+ name 5) "," "invalid .drectve export name")
+      (list (+ name 5) "=" "invalid .drectve export name")
+      (list (+ name 5) " " "invalid .drectve export name")
+      (list (+ name 5) (bytes-byte 0) "invalid .drectve export name")
+      (list (+ name 5) (bytes-byte 200) "invalid .drectve export name")
+      (list (+ name 8) "x" ".drectve exports a symbol the object does not define")
+      (list next (cat (sub b (+ raw 10) close) "\"") "duplicate .drectve export")
+      (list (+ close 1) ",data" ".drectve gives code a directive suffix"))))
+
+;; Exercise the directive text a compiled --lib object never produces. Its lifecycle entries and export-c symbols
+;; are all code, while the emitter also marks a data or bss global with ,data, which the COFF suite covers through a
+;; direct bundle. The parser has to accept that text and refuse a data export without its suffix, a surface with an
+;; export missing, trailing text, and a symbol that lives outside code or data.
+(def- check-directive-text (st) -> (list i64) (!io !try)
+  (let* ((text " -export:\"f\" -export:\"v\",data -export:\"b\",data -export:\"r\",data")
+         (head " -export:\"f\" -export:\"v\",data")
+         (exts (put (put (put (put (map) "f" ".text") "v" ".data") "b" ".bss") "r" ".rdata"))
+         (odd (put exts "f" ".pdata"))
+         (parse (lambda ((x str)) -> any (directives x 0 (len x) exts (map))))
+         (comma (s/index-of text ",data")))
+    (->> (tally3-check st ".drectve text: code plain, data, bss and rdata with ,data"
+           (eq (at (xa-try (lambda () (parse text))) 0) 'ok))
+      (expect-rejections text parse "directive text"
+        (list (list comma "     " ".drectve data export lacks ,data")
+              (list (+ comma 4) "x" ".drectve data export lacks ,data")))
+      (expect-rejections head parse "directive text"
+        (list (list 0 " " ".drectve does not export every defined external")))
+      (expect-rejections (cat text " x") parse "directive text"
+        (list (list 0 " " "malformed .drectve directive")))
+      (expect-rejections text (lambda ((x str)) -> any (directives x 0 (len x) odd (map))) "directive text"
+        (list (list 0 " " ".drectve exports a symbol outside code or data"))))))
+
 ;; Damage the symbol index of a static library, and give two externals of its object one name.
 (def- archive-damage ((b str) (c Coff)) -> (list any)
   (let* ((n (be-dword b 68))
@@ -950,6 +1104,7 @@
       (list (+ opt 152) (s/repeat (bytes-byte 0) 8) "missing base relocation directory")
       (list (+ opt 156) (bytes-u32 (- (Section-vsize reloc) 4)) "invalid base relocation directory")
       (list (Section-hdr reloc) ".pdata" "duplicate section .pdata")
+      (list (Section-hdr reloc) ".drectve" "linked image keeps .drectve")
       (list relocs (bytes-byte 1) "invalid or unsorted base relocation page")
       (list (+ relocs 4) (bytes-u32 0) "invalid base relocation block size")
       (list (+ entry 1) (bytes-byte (+ (mod (byte b (+ entry 1)) 16) 48)) "base relocation type must be DIR64")
@@ -962,11 +1117,12 @@
       (list iat (bytes-byte (mod (+ (byte b iat) 2) 256)) "IAT differs from import lookup table"))))
 
 ;; Command that links obj. A program goes through WIN64_LINK as (obj exe). A DLL needs options, so it prefers lld-link, then
-;; MinGW gcc, and only then appends lld-link options to WIN64_LINK.
+;; MinGW gcc, and only then appends lld-link options to WIN64_LINK. No option names an export and there is no .def
+;; file, because the object's .drectve has to be what fills the export table.
 (def- link-argv ((rig Rig) (obj str) (image str) (dll bool)) -> (list str)
   (let* ((lld (Rig-lld rig))
          (wrapper (Rig-wrapper rig))
-         (mode (if dll (list "/dll" "/entry:alien_abi_version" "/export:audit_add" (cat "/implib:" image ".lib")) '("/entry:main"))))
+         (mode (if dll (list "/dll" "/entry:alien_abi_version" (cat "/implib:" image ".lib")) '("/entry:main"))))
     (cond
       ((and (not dll) (not (equal wrapper ""))) (list wrapper obj image))
       ((not (or (equal lld "") (null (Rig-libs rig))))
@@ -985,7 +1141,7 @@
     (t "")))
 
 ;; Link and audit each available image even on a host without Wine. `want` counts the absolute addresses in the object.
-(def- check-image (st (rig Rig) (obj str) (base str) (kind str) (opt str) want) -> (list i64) (!io !fs-ro !exec !try)
+(def- check-image (st (rig Rig) (obj str) (base str) (kind str) (opt str) want (exts (map str str))) -> (list i64) (!io !fs-ro !exec !try)
   (let* ((dll (equal kind "lib"))
          (label (cat kind " " opt))
          (image (cat base (if dll ".dll" ".exe")))
@@ -998,7 +1154,7 @@
         (if (not (= (at r 0) 0))
           (tally3-check st (cat name " link failed: " (s/trim (cat (at r 1) (at r 2)))) nil)
           (let* ((b (read-file image))
-                 (parse (lambda ((x str)) -> any (audit-image x dll (equal kind "stock") want)))
+                 (parse (lambda ((x str)) -> any (audit-image x dll (equal kind "stock") want exts)))
                  (audit (xa-try (lambda () (parse b))))
                  (ok (eq (at audit 0) 'ok))
                  (st1 (tally3-check st (cat name (if ok "" (cat ": " (str (at audit 1))))) ok))
@@ -1017,11 +1173,22 @@
                  (s/contains (at r 2) "-O0 cannot be combined with -g"))))
     (tally3-check st (cat "debug -O0 CLI rejection" (if ok "" (cat ": " (s/trim (at r 2))))) ok)))
 
+;; Audit an undamaged object under the wrong --lib expectation. A library that lost its directives and a program
+;; that gained them are both real objects, so no single damaged field can stand in for either.
+(def- check-directive-presence ((b str) (lib bool) (reason str) st) -> (list i64) (!io !try)
+  (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil lib)) "COFF object"
+    (list (list 0 (sub b 0 1) reason)) st))
+
 ;; Run the damaged variants of one artifact of each kind: they exercise the parser, not the optimization level.
 (def- check-damage ((b str) (c Coff) (kind str) (opt str) st) -> (list i64) (!io !try)
   (cond
-    ((equal (cat kind opt) "stock-O0") (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil)) "COFF object" (coff-damage b c) st))
-    ((equal (cat kind opt) "debug-O1") (expect-rejections b (lambda ((x str)) -> any (audit-coff x t)) "DWARF object" (dwarf-damage b c) st))
+    ((equal (cat kind opt) "stock-O0")
+     (check-directive-presence b t "missing section .drectve"
+       (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil nil)) "COFF object" (coff-damage b c) st)))
+    ((equal (cat kind opt) "debug-O1") (expect-rejections b (lambda ((x str)) -> any (audit-coff x t nil)) "DWARF object" (dwarf-damage b c) st))
+    ((equal (cat kind opt) "lib-O0")
+     (check-directive-presence b nil "program COFF object carries .drectve"
+       (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil t)) "library object" (directive-damage b c) st)))
     ((equal (cat kind opt) "static-O0") (expect-rejections b (lambda ((x str)) -> any (audit-archive x)) "static library" (archive-damage b c) st))
     (t st)))
 
@@ -1046,13 +1213,13 @@
        (tally3-check st (cat name " compile failed: " (s/trim (at r 2))) nil))
       (t
        (let* ((b (read-file obj))
-              (audit (xa-try (lambda () (if archive (audit-archive b) (audit-coff b debug)))))
+              (audit (xa-try (lambda () (if archive (audit-archive b) (audit-coff b debug (equal kind "lib"))))))
               (ok (eq (at audit 0) 'ok))
               (next (tally3-check st (cat name (if ok "" (cat ": " (str (at audit 1))))) ok)))
          (if (not ok) next
            (let* ((c (at audit 1)) (data (require-section (Coff-sections c) ".data")) (tested (check-damage b c kind opt next)))
              (if (or archive debug) tested
-               (check-image tested rig obj base kind opt (- (Section-nrel data) (Section-skip data)))))))))))
+               (check-image tested rig obj base kind opt (- (Section-nrel data) (Section-skip data)) (Symbols-exts (Coff-symbols c)))))))))))
 
 ;; Cover all optimization levels; the actor executable modes in this audit are -O1 and -O2.
 (def- check-profiles (st (rig Rig) stock actor lib (opts (list str))) -> (list i64) (!io !fs-ro !exec !try)
@@ -1150,7 +1317,8 @@
                (check-override '("WIN64_LINK") (Rig-wrapper rig))
                (check-override (lld-names) (Rig-lld rig))
                (check-override (wine-names) (Rig-wine rig))
-               (check-libs))))
+               (check-libs)
+               (check-directive-text))))
     (write-file stock
       (cat "(extern-c audit-random \"BCryptGenRandom\" ((alg c-ptr) (buf c-ptr) (n u32) (flags u32)) -> i32)\n"
            "(def add2 (x y) (+ x y))\n"
