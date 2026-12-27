@@ -2427,6 +2427,36 @@
       (bind (rem pend active) (xal-st-dispatch-init pids specs 0 (map))
         (xal-st-pool-loop rem pend nw (map) active live)))))
 
+;; Build a list of `n` operand strings `"0" .. "<n-1>"` for `xal-utd-arith-fold` regression checks.
+(def- xal-st-utd-items ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (xal-st-utd-items (fx+ i 1) n (cons (str i) acc))))
+
+;; Verify `xal-utd-arith-fold` parity (empty, singleton, left-assoc, escape, E2E) and O(N) large-N output.
+(def xal-st-utd-arith-fold-linear () !io
+  (let* ((u-big (xal-utd-arith-fold "-" (xal-st-utd-items 0 2000 nil) "x"))
+         (u-pfx (strbuf-to-str (xal-sb-push-repeat (strbuf-new 26000) "(aUtdInt \"-\" " 2000)))
+         (utd-terms (xal-sb-push-repeat (strbuf-new 1000) " a" 500))
+         (utd-src (cat "(data (Opt a) (ONone) (OSome (val a)))\n"
+                       "(def opt-u ((o (Opt i64))) -> (i64 (>= result 0)) "
+                       "(match o ((ONone) 0) ((OSome a) (let ((d (- a" (strbuf-to-str utd-terms) "))) (if (< d 0) 0 d)))))\n"))
+         (pr (xal-parse-lisp utd-src))
+         (e2e-ok (if (not (car pr)) nil
+                   (bind (okc code _dc _lc) (xal-translate-program-opts (cdr pr) "UtdFold" t)
+                     (and okc (xal-str-contains-p code "(aUtdInt \"-\" (aUtdInt \"-\"")))))
+         (ok (and (equal (xal-utd-arith-fold "+" nil "a") "a")
+                  (equal (xal-utd-arith-fold "+" (list "b") "a") "(aUtdInt \"+\" a b)")
+                  (equal (xal-utd-arith-fold "-" (list "1" "2" "3") "x")
+                         "(aUtdInt \"-\" (aUtdInt \"-\" (aUtdInt \"-\" x 1) 2) 3)")
+                  (equal (xal-utd-arith-fold "a\"b" (list "c") "x")
+                         "(aUtdInt \"a\\\"b\" x c)")
+                  (equal (sub u-big 0 26001) (cat u-pfx "x"))
+                  (equal (sub u-big 26000 26007) "x 0) 1)")
+                  (equal (sub u-big (fx- (len u-big) 7) (len u-big)) ") 1999)")
+                  e2e-ok)))
+    (xal-st-report "utd-arith-fold-linear" ok
+      (if ok "xal-utd-arith-fold empty/singleton/order/escape/E2E/N=2000 verified in O(N)"
+        "xal-utd-arith-fold parity or E2E check failed"))))
+
 ;; Build the prelude, extract and check suites independently, then report in stable suite order.
 (def xal-run-self-test-suites (lean-bin tmp-dir (njobs i64) (threads i64)) (!io !fs !exec !actors !try)
   (let ((pre-ok (or (null lean-bin) (xal-st-build-prelude lean-bin tmp-dir njobs threads))))
@@ -2482,6 +2512,6 @@
              (k35 (xal-st-finish-t21 lean-bin tmp-dir p35 res-map t))
              (k36 (xal-st-finish-t21c lean-bin tmp-dir p36 res-map t))
              (k37 (xal-st-finish-t21a lean-bin tmp-dir p37 res-map t)))
-        (cons (and (xal-st-callgraph-cycles) (xal-st-wide-match) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
+        (cons (and (xal-st-callgraph-cycles) (xal-st-wide-match) (xal-st-utd-arith-fold-linear) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17 k18 k19 k20 k21 k22 k23 k24 k25
                    k26 k27 k28 k29 k30 k31 k32 k33 k34 k35 k36 k37)
               (xal-st-count-skips ordered 0))))))
