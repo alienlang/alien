@@ -247,27 +247,22 @@ function runDecompress(dir, verify, reps) {
   else process.stdout.write(`${out}kernel_ns=${best}\n`);
 }
 
-// Prometheus extrapolatedRate over the samples with ts in (end - win, end], per second of window (NaN: none).
-function promRate(ts, v, a, b, end, win) {
+// Counter increase over (end - win, end], extrapolated to the window edges.
+function promIncrease(ts, v, a, b, end, win) {
   if (b < a + 2) return null;
-  const rs = end - win, re = end;
-  let result = v[b - 1] - v[a], last = 0.0;
-  for (let i = a; i < b; i++) { if (v[i] < last) result += last; last = v[i]; }
-  const firstT = ts[a], lastT = ts[b - 1];
-  let dstart = (firstT - rs) / 1000.0;
-  const dend = (re - lastT) / 1000.0;
-  const sampled = (lastT - firstT) / 1000.0;
-  const avg = sampled / (b - a - 1);
+  let result = v[b - 1] - v[a];
+  for (let i = a + 1; i < b; i++) if (v[i] < v[i - 1]) result += v[i - 1];
+  let dstart = (ts[a] - (end - win)) / 1000.0;
+  const dend = (end - ts[b - 1]) / 1000.0;
+  const sampled = (ts[b - 1] - ts[a]) / 1000.0;
+  const avg = sampled / (b - a - 1), thr = avg * 1.1;
+  if (dstart >= thr) dstart = avg / 2.0;
   if (result > 0.0 && v[a] >= 0.0) {
     const dzero = sampled * (v[a] / result);
     if (dzero < dstart) dstart = dzero;
   }
-  const thr = avg * 1.1;
-  let ext = sampled;
-  ext += dstart < thr ? dstart : avg / 2.0;
-  ext += dend < thr ? dend : avg / 2.0;
-  result = result * (ext / sampled);
-  return result / (win / 1000.0);
+  const ext = sampled + dstart + (dend < thr ? dend : avg / 2.0);
+  return result * (ext / sampled);
 }
 
 function fnv(h, w) { return Math.imul((h ^ w) >>> 0, 16777619) >>> 0; }
@@ -316,8 +311,8 @@ function runQuery(dir, verify, reps) {
       for (let t = start; t <= end; t += step) {
         while (b < hi && ts[b] <= t) b++;
         while (a < b && ts[a] <= t - win) a++;
-        const rv = promRate(ts, v, a, b, t, win);
-        if (rv !== null) { hash = fnvF(fnv(hash, t >>> 0), rv); nrate++; }
+        const inc = promIncrease(ts, v, a, b, t, win);
+        if (inc !== null) { hash = fnvF(fnv(hash, t >>> 0), inc / (win / 1000.0)); nrate++; }
       }
       let k = lo;
       while (k < hi) {

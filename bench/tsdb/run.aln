@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;; Cross-language benchmark runner for tsdb: Gorilla compression of 1,000,000 telemetry samples, decompression
 ;; plus a range aggregate, and a 1,000-series label query + rate + 1-minute rollup, Alien against C -O3, Rust -O,
-;; Go, Node and Python. Every arm's full canonical output must match the Alien arm's SHA-256 before any timing;
+;; Go, Node and Python. Every arm's canonical output and two untimed rate cases must match the Alien arm;
 ;; samples run pinned with taskset in rotated interleaved rounds, measured with wait4 (wall, CPU, peak RSS) next to
 ;; each arm's own best in-process kernel time, and uptime is recorded before and after the run.
 ;; Usage: bench/tsdb/run.aln [--rounds N] [--reps K] [--cpu LIST] [--par-cpus LIST] [--only w1,w2] [--out FILE]
@@ -227,6 +227,21 @@
                (progn (print (cat "  [OK] " w "/" (arm-name a) " sha256=" sha))
                       (select-arms (cdr as) w dir o (if (equal ref "") sha ref) (cons a elig) skips (put shas (arm-name a) sha))))))))))
 
+;; Compares all query arms on a single fixed evaluation window.
+(def- check-rate-case ((name str) (as (list Arm)) (dir str) (o Options)) -> i64 (!io !fs-ro !fs !exec)
+  (print (cat "[CHECK] " name))
+  (write-file (cat dir "/query.txt") (read-file (cat dir "/" name ".txt")))
+  (bind ((elig (list Arm)) (skips (list any)) (shas (map str str)) (ref str))
+    (select-arms as "query" dir o "" nil nil (map))
+    0))
+
+;; Verifies the two start-gap and zero-point cases through the normal query arms before timing.
+(def- check-rate-parity ((as (list Arm)) (root str) (src str) (dir str) (o Options)) -> i64 (!io !fs-ro !fs !exec !try)
+  (sh/with-temp-dir-in dir "rate-check" (lambda (fx)
+    (checked (list (cat root "/build/alien-run") "-O2" (cat src "/fixtures.aln") fx "--rate-check") "rate fixture generation")
+    (check-rate-case "rate-gap" as fx o)
+    (check-rate-case "rate-sm1" as fx o))))
+
 ;; Prechecks, times and summarizes one workload.
 (def- run-workload ((w str) (as (list Arm)) (dir str) (timer str) (o Options)) -> (map str any) (!io !fs-ro !exec)
   (progn
@@ -286,10 +301,11 @@
 (def- run-suite ((o Options) (root str) (src str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((timer (build-timer src dir))
          (as (build-arms root src dir))
+         (ws (if (equal (options-only o) "") (all-workloads) (s/split-char (options-only o) 44)))
+         (_q (if (member "query" ws) (check-rate-parity as root src dir o) 0))
          (_f (print (checked (list (cat root "/build/alien-run") "-O2" (cat src "/fixtures.aln") dir) "fixture generation")))
          (sanp (probe-c-san src dir)) (san (car sanp)) (sver (cdr sanp))
          (_s (print (cat "[INFO] C sanitizer (ASan+UBSan+LSan): " san)))
-         (ws (if (equal (options-only o) "") (all-workloads) (s/split-char (options-only o) 44)))
          (up (locate "uptime")) (up-start (if (equal up "") "unknown" (checked (list up) "uptime")))
          (_u (print (cat "[INFO] cpu=" (options-cpu o) " par-cpus=" (options-par-cpus o) " rounds=" (str (options-rounds o))
                          " reps=" (str (options-reps o)) " uptime: " up-start)))
