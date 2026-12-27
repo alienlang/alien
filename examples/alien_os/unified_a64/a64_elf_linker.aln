@@ -91,6 +91,14 @@
 (struct OutSym
   (name str) (bind i64) (stype i64) (out-shndx i64) (va i64) (size i64))
 
+;; A read-only GOT slot with an input symbol to resolve once layout is final.
+(struct GotSlot
+  (index i64) (obj-idx i64) (sym InSym))
+
+;; Final GOT address and slot index keyed by ELF symbol identity.
+(struct GotLayout
+  (va i64) (slots (map str GotSlot)))
+
 ;; Parses all section headers of an ELF64 ET_REL object.
 (def- parse-shdrs ((obj-idx i64) (b str) (shoff i64) (shent i64) (shnum i64)
                    (shstrtab str) (i i64) (acc (list InSec))) -> (list InSec)
@@ -431,7 +439,8 @@
          (gs (if (and (not (fx= bind 0)) (not (equal nm ""))) (get-or gsyms nm nil) nil)))
     (cond
       ((not (null gs)) (cons "" (outsym-va gs)))
-      ((fx= shndx 0) (cons (cat "undefined symbol: " nm) 0))
+      ((fx= shndx 0)
+       (if (fx= bind 2) (cons "" 0) (cons (cat "undefined symbol: " nm) 0)))
       ((fx= shndx 65521) (cons "" (insym-val sym)))
       ((fx= shndx 65522)
        (if (has cmap nm) (cons "" (get cmap nm))
@@ -448,9 +457,62 @@
   (let (((b1 !u8-vec) (u8-vec-set-u32 buf off (fxand v 4294967295))))
     (u8-vec-set-u32 b1 (fx+ off 4) (fxand (fxshr v 32) 4294967295))))
 
+;; Finds a relocation's symbol in its originating object, or nil for an invalid index.
+(def- rela-sym ((rl InRela) (objs-v (vec InObj))) -> (? InSym)
+  (let ((syms (inobj-syms (at objs-v (inrela-obj-idx rl))))
+        (i (inrela-r-sym rl)))
+    (if (and (fx>= i 0) (fx< i (vec-len syms))) (at syms i) nil)))
+
+;; Recognizes the AArch64 GOT page and scaled LD64 low-12 relocations.
+(def- got-rela-p ((rtype i64)) -> bool
+  (or (fx= rtype 311) (fx= rtype 312)))
+
+;; Non-local symbols share one slot by name, while local symbols are object-scoped.
+(def- got-key ((obj-idx i64) (sym InSym)) -> str
+  (if (or (fx= (insym-bind sym) 0) (equal (insym-name sym) ""))
+    (cat "l:" (str obj-idx) ":" (str (insym-idx sym)))
+    (cat "g:" (insym-name sym))))
+
+;; Indexes input sections that can receive relocations in the output image.
+(def- index-rela-targets ((secs (list InSec)) (acc (map str bool))) -> (map str bool)
+  (if (null secs) acc
+    (let ((sec (car secs)))
+      (index-rela-targets (cdr secs)
+        (put acc (cat (str (insec-obj-idx sec)) ":" (str (insec-shndx sec))) t)))))
+
+;; Assigns one slot per GOT-referenced symbol in the emitted sections.
+(def- collect-got-slots ((relas (list InRela)) (objs-v (vec InObj)) (targets (map str bool))
+                         (slots (map str GotSlot))) -> (map str GotSlot)
+  (if (null relas) slots
+    (let* ((rl (car relas))
+           (obj-idx (inrela-obj-idx rl))
+           (sym (if (and (got-rela-p (inrela-r-type rl))
+                         (has targets (cat (str obj-idx) ":" (str (inrela-target-shndx rl)))))
+                  (rela-sym rl objs-v) nil)))
+      (if (null sym)
+        (collect-got-slots (cdr relas) objs-v targets slots)
+        (let ((key (got-key obj-idx sym)))
+          (collect-got-slots (cdr relas) objs-v targets
+            (if (has slots key) slots
+              (put slots key (make-gotslot (map-len slots) obj-idx sym)))))))))
+
+;; Writes resolved symbol values to their assigned offsets in the read-only GOT.
+(def- populate-got ((keys (list str)) (slots (map str GotSlot)) (pmap (map str PlacedSec))
+                    (cmap (map str i64)) (gsyms (map str OutSym)) (buf !u8-vec)) -> (pair str u8-vec)
+  (if (null keys) (cons "" buf)
+    (let* ((slot (get slots (car keys)))
+           (sr (resolve-sym-va (gotslot-obj-idx slot) (gotslot-sym slot) pmap cmap gsyms)))
+      (if (not (equal (car sr) "")) (cons (car sr) buf)
+        (populate-got (cdr keys) slots pmap cmap gsyms
+          (u8v-set-u64 buf (fx* (gotslot-index slot) 8) (cdr sr)))))))
+
 ;; Bitwise NOT on a 64-bit integer.
 (def- bitnot ((x i64)) -> i64
   (fxxor x -1))
+
+;; Computes the signed ADRP displacement in 4 KiB pages.
+(def- adrp-pages ((p-va i64) (val i64)) -> i64
+  (fxshr (fx- (fxand val -4096) (fxand p-va -4096)) 12))
 
 ;; Validates one AArch64 relocation's range and alignment without mutating buf; returns "" if valid.
 (def- check-one-rela ((p-va i64) (val i64) (rtype i64)) -> str
@@ -461,12 +523,15 @@
        (if (or (fx< rel-val -2147483648) (fx> rel-val 2147483647))
          (cat "R_AARCH64_PREL32 out of range: delta=" (str rel-val))
          "")))
-    ((or (fx= rtype 274) (fx= rtype 275))
-     (let* ((delta (if (fx= rtype 275) (fx- (fxand val -4096) (fxand p-va -4096)) (fx- val p-va)))
-            (imm (if (fx= rtype 275) (fxshr delta 12) delta)))
+    ((and (got-rela-p rtype) (not (fx= (fxand val 7) 0)))
+     (cat "GOT slot misaligned: va=" (str val)))
+    ((or (fx= rtype 274) (fx= rtype 275) (fx= rtype 311))
+     (let ((imm (if (fx= rtype 274) (fx- val p-va) (adrp-pages p-va val))))
        (if (or (fx< imm -1048576) (fx> imm 1048575))
-         (cat "ADRP/ADR out of range: imm=" (str imm))
+         (cat (if (fx= rtype 311) "R_AARCH64_ADR_GOT_PAGE" "ADRP/ADR")
+              " out of range: imm=" (str imm))
          "")))
+    ((fx= rtype 312) "")
     ((or (fx= rtype 277) (fx= rtype 278) (fx= rtype 284) (fx= rtype 285) (fx= rtype 286) (fx= rtype 299))
      (let* ((sh (cond ((fx= rtype 284) 1) ((fx= rtype 285) 2) ((fx= rtype 286) 3) ((fx= rtype 299) 4) (t 0)))
             (mask (fx- (fxshl 1 sh) 1)))
@@ -494,16 +559,18 @@
     ((fx= rtype 257) (u8v-set-u64 buf off val))
     ((fx= rtype 261)
      (u8-vec-set-u32 buf off (fxand (fx- val p-va) 4294967295)))
-    ((or (fx= rtype 274) (fx= rtype 275))
-     (let* ((delta (if (fx= rtype 275) (fx- (fxand val -4096) (fxand p-va -4096)) (fx- val p-va)))
-            (imm (if (fx= rtype 275) (fxshr delta 12) delta))
+    ((or (fx= rtype 274) (fx= rtype 275) (fx= rtype 311))
+     (let* ((imm (if (fx= rtype 274) (fx- val p-va) (adrp-pages p-va val)))
             (insn (u8-vec-u32-at buf off))
             (immlo (fxshl (fxand imm 3) 29))
             (immhi (fxshl (fxand (fxshr imm 2) 524287) 5))
             (patched (fxor (fxand insn (bitnot 1627389920)) (fxor immlo immhi))))
        (u8-vec-set-u32 buf off (fxand patched 4294967295))))
-    ((or (fx= rtype 277) (fx= rtype 278) (fx= rtype 284) (fx= rtype 285) (fx= rtype 286) (fx= rtype 299))
-     (let* ((sh (cond ((fx= rtype 284) 1) ((fx= rtype 285) 2) ((fx= rtype 286) 3) ((fx= rtype 299) 4) (t 0)))
+    ((or (fx= rtype 277) (fx= rtype 278) (fx= rtype 284) (fx= rtype 285)
+         (fx= rtype 286) (fx= rtype 299) (fx= rtype 312))
+     (let* ((sh (cond ((fx= rtype 284) 1) ((fx= rtype 285) 2)
+                      ((or (fx= rtype 286) (fx= rtype 312)) 3)
+                      ((fx= rtype 299) 4) (t 0)))
             (imm12 (fxshr (fxand val 4095) sh))
             (insn (u8-vec-u32-at buf off))
             (patched (fxor (fxand insn (bitnot 4193280)) (fxshl imm12 10))))
@@ -534,21 +601,42 @@
 (def- rela-insn-aligned-p ((rtype i64)) -> bool
   (or (fx= rtype 274) (fx= rtype 275) (fx= rtype 277) (fx= rtype 278)
       (fx= rtype 279) (fx= rtype 280) (fx= rtype 282) (fx= rtype 283)
-      (fx= rtype 284) (fx= rtype 285) (fx= rtype 286) (fx= rtype 299)))
+      (fx= rtype 284) (fx= rtype 285) (fx= rtype 286) (fx= rtype 299)
+      (got-rela-p rtype)))
+
+;; Identifies branches that fall through when their weak target is undefined.
+(def- weak-branch-rela-p ((rtype i64)) -> bool
+  (or (fx= rtype 279) (fx= rtype 280) (fx= rtype 282) (fx= rtype 283)))
+
+;; Validates each reference's binding independently, even when weak and strong imports share a GOT slot.
+(def- rela-value ((rl InRela) (sym InSym) (pmap (map str PlacedSec)) (cmap (map str i64))
+                  (gsyms (map str OutSym)) (got GotLayout) (p-va i64)) -> (pair str i64)
+  (let* ((obj-idx (inrela-obj-idx rl))
+         (sr (resolve-sym-va obj-idx sym pmap cmap gsyms))
+         (addend (inrela-r-addend rl))
+         (rtype (inrela-r-type rl)))
+    (cond
+      ((not (equal (car sr) "")) sr)
+      ((and (weak-branch-rela-p rtype) (fx= (insym-bind sym) 2)
+            (fx= (insym-shndx sym) 0) (not (has gsyms (insym-name sym))))
+       (if (fx= addend 0) (cons "" (fx+ p-va 4))
+         (cons "AArch64 undefined weak branch requires a zero addend" 0)))
+      ((not (got-rela-p rtype)) (cons "" (fx+ (cdr sr) addend)))
+      ((not (fx= addend 0)) (cons "AArch64 GOT relocation requires a zero addend" 0))
+      (t
+       (let ((slot (get (gotlayout-slots got) (got-key obj-idx sym))))
+         (cons "" (fx+ (gotlayout-va got) (fx* (gotslot-index slot) 8))))))))
 
 ;; Applies all relocations targeting one output bucket (0=text, 1=rodata, 2=data) in-place on !u8-vec.
 (def- apply-bucket-relas ((relas (list InRela)) (objs-v (vec InObj)) (pmap (map str PlacedSec))
-                           (cmap (map str i64)) (gsyms (map str OutSym)) (bucket i64)
-                           (buf !u8-vec)) -> (pair str u8-vec)
+                           (cmap (map str i64)) (gsyms (map str OutSym)) (got GotLayout)
+                           (bucket i64) (buf !u8-vec)) -> (pair str u8-vec)
   (if (null relas) (cons "" buf)
     (let* ((rl (car relas))
            (ps (get-or pmap (cat (str (inrela-obj-idx rl)) ":" (str (inrela-target-shndx rl))) nil)))
       (if (or (null ps) (not (fx= (placedsec-bucket ps) bucket)))
-        (apply-bucket-relas (cdr relas) objs-v pmap cmap gsyms bucket buf)
-        (let* ((obj (at objs-v (inrela-obj-idx rl)))
-               (rsym (inrela-r-sym rl))
-               (syms (inobj-syms obj))
-               (sym (if (and (fx>= rsym 0) (fx< rsym (vec-len syms))) (at syms rsym) nil))
+        (apply-bucket-relas (cdr relas) objs-v pmap cmap gsyms got bucket buf)
+        (let* ((sym (rela-sym rl objs-v))
                (roff (inrela-r-off rl))
                (rtype (inrela-r-type rl))
                (rw (rela-width rtype))
@@ -558,7 +646,7 @@
                (blen (u8-vec-len buf)))
           (cond
             ((null sym)
-             (cons (cat "relocation references invalid symbol index: " (str rsym)) buf))
+             (cons (cat "relocation references invalid symbol index: " (str (inrela-r-sym rl))) buf))
             ((or (fx< roff 0) (fx> roff sec-sz) (fx> rw (fx- sec-sz roff))
                  (fx< off 0) (fx> off blen) (fx> rw (fx- blen off)))
              (cons (cat "relocation offset out of section bounds: off=" (str roff)
@@ -566,14 +654,14 @@
             ((and (rela-insn-aligned-p rtype) (not (fx= (fxand p-va 3) 0)))
              (cons (cat "instruction relocation misaligned: va=" (str p-va) " rtype=" (str rtype)) buf))
             (t
-             (let ((sr (resolve-sym-va (inrela-obj-idx rl) sym pmap cmap gsyms)))
+             (let ((sr (rela-value rl sym pmap cmap gsyms got p-va)))
                (if (not (equal (car sr) ""))
                  (cons (car sr) buf)
-                 (let* ((val (fx+ (cdr sr) (inrela-r-addend rl)))
+                 (let* ((val (cdr sr))
                         (perr (check-one-rela p-va val rtype)))
                    (if (not (equal perr ""))
                      (cons perr buf)
-                     (apply-bucket-relas (cdr relas) objs-v pmap cmap gsyms bucket
+                     (apply-bucket-relas (cdr relas) objs-v pmap cmap gsyms got bucket
                                          (patch-one-rela buf off p-va val rtype)))))))))))))
 
 ;; Prepends elements of xs onto acc in reverse order.
@@ -704,7 +792,14 @@
          (ro-va text-end)
          (p-r (place-secs r-secs 1 ro-va ro-va nil))
          (ro-raw (fx- (car p-r) ro-va))
-         (ro-end (if (or is-el1 (fx> ro-raw 0)) (align-up (car p-r) 4096) ro-va))
+         (objs-v (index-objs objs))
+         (relas (all-obj-relas objs nil))
+         (targets (index-rela-targets (append t-secs (append r-secs d-secs)) (map)))
+         (slots (collect-got-slots relas objs-v targets (map)))
+         (got-size (fx* (map-len slots) 8))
+         (got-va (if (fx> got-size 0) (align-up (car p-r) 8) (car p-r)))
+         (got (make-gotlayout got-va slots))
+         (ro-end (align-up (fx+ got-va got-size) 4096))
          (rw-va ro-end)
          (p-d (place-secs d-secs 2 rw-va rw-va nil))
          (data-raw (fx- (car p-d) rw-va))
@@ -746,22 +841,24 @@
          (if (or (fx< entry-va text-va) (fx>= entry-va (fx+ text-va text-raw))
                  (not (fx= (fxand entry-va 3) 0)))
            (cons (cat "entry symbol _start outside executable .text or misaligned: " (str entry-va)) "")
-           (let* ((objs-v (index-objs objs))
-                  (relas (all-obj-relas objs nil))
-                  ((tb0 !u8-vec) (populate-bucket all-ps objs-v 0 (u8-vec-make text-raw 0)))
+           (let* (((tb0 !u8-vec) (populate-bucket all-ps objs-v 0 (u8-vec-make text-raw 0)))
                   ((rb0 !u8-vec) (populate-bucket all-ps objs-v 1 (u8-vec-make ro-raw 0)))
                   ((db0 !u8-vec) (populate-bucket all-ps objs-v 2 (u8-vec-make data-raw 0)))
-                  (rt (apply-bucket-relas relas objs-v pmap (cdr p-c) gsyms 0 tb0))
-                  (rr (apply-bucket-relas relas objs-v pmap (cdr p-c) gsyms 1 rb0))
-                  (rd (apply-bucket-relas relas objs-v pmap (cdr p-c) gsyms 2 db0)))
+                  (rt (apply-bucket-relas relas objs-v pmap (cdr p-c) gsyms got 0 tb0))
+                  (rr (apply-bucket-relas relas objs-v pmap (cdr p-c) gsyms got 1 rb0))
+                  (rd (apply-bucket-relas relas objs-v pmap (cdr p-c) gsyms got 2 db0))
+                  (rg (populate-got (map-keys slots) slots pmap (cdr p-c) gsyms (u8-vec-make got-size 0))))
              (cond
                ((not (equal (car rt) "")) (cons (car rt) ""))
                ((not (equal (car rr) "")) (cons (car rr) ""))
                ((not (equal (car rd) "")) (cons (car rd) ""))
+               ((not (equal (car rg) "")) (cons (car rg) ""))
                (t
-                (cons "" (emit-elf64-bytes entry-va va-bias text-va (u8v-to-str (cdr rt))
-                                           ro-va (u8v-to-str (cdr rr)) rw-va (u8v-to-str (cdr rd))
-                                           bss-start bss-sz rw-memsz gsyms)))))))))))
+                (let ((ro-bytes (cat (u8v-to-str (cdr rr)) (zero-bytes (fx- got-va (car p-r)))
+                                     (u8v-to-str (cdr rg)))))
+                  (cons "" (emit-elf64-bytes entry-va va-bias text-va (u8v-to-str (cdr rt))
+                                             ro-va ro-bytes rw-va (u8v-to-str (cdr rd))
+                                             bss-start bss-sz rw-memsz gsyms))))))))))))
 
 ;; Links input EM_AARCH64 .o files into out-elf for mode ("el0" or "el1").
 (def link-a64-files ((mode str) (out-elf str) (obj-paths (list str))) -> i64 (!fs-ro !fs !io)
