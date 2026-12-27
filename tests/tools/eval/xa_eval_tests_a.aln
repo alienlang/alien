@@ -55,6 +55,19 @@
 (defmacro xae-check-errors (&rest rows)
   (cons 'and (xae-check-error-forms rows nil)))
 
+;; Requires native layout: long def, def-, defun-local and par-let stay flat; defun, let, if and progn break.
+(def- xae-check-format-layout () !io
+  (let* ((b (list 'cat 'x (xae-spaces 80)))
+         (s (xae-format-sexp b))
+         (d (list 'def 'f '(x) b))
+         (brk (list 'defun 'f '(x) (list 'let (list (list 'a b)) (list 'if 'a b (list 'progn d 1))))))
+    (xae-assert-ok "format-program-layout"
+      (xae-format-program (list d (list 'def- 'f '((x str)) '-> 'str b) (list 'defun-local 'f '(x) b)
+          (list 'par-let (list (list 'a b)) 'a) brk))
+      (cat "(def f (x) " s ")\n\n(def- f ((x str)) -> str " s ")\n\n(defun-local f (x) " s ")\n\n(par-let ((a " s
+        ")) a)\n\n(defun f (x)\n  (let ((a " s "))\n    (if a\n      " s "\n      (progn\n        (def f (x) " s
+        ")\n        1))))\n"))))
+
 ;; Suite 1: Flat Immutable Vectors (vec)
 (def xae-test-vec () (!io !fs !net !exec !actors !jit !try)
   (let ((env (xae-make-env)))
@@ -93,6 +106,7 @@
       (xae-assert-err "macro cannot emit a generated builtin"
         "(defmacro bad () (list (sym \"__xae_b_vec-set\") '(vec 1) 0 9)) (bad)" env)
       (xae-assert-ok "vec-quote-fmt" (xae-format-sexp (car (xae-parse-lisp "'#(1 2 #(3))"))) "'#(1 2 #(3))")
+      (xae-check-format-layout)
       (xae-check-eval "vec-quote-eval" "'#(1 2 #(3))" (vec 1 2 (vec 3)))
       (xae-check-errors
         ("vec-oob-pos" "(vec-ref #(1 2) 2)")
