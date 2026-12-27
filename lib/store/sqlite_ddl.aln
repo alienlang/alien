@@ -7,6 +7,7 @@
           ColDef make-coldef coldef-p coldef-name coldef-decl coldef-pk coldef-not-null coldef-default coldef-gen
           coldef-collate
           TableDef make-tabledef tabledef-p tabledef-name tabledef-cols tabledef-pk tabledef-without-rowid
+          CreateLayout createlayout-table createlayout-collations parse-create-layout
           parse-create-table affinity-of affinity-name default-value text-to-number ci=)
   (import result :as res)
   (import store.sqlite_record :as r)
@@ -387,6 +388,9 @@
   ;; (empty when the key is a column constraint or absent) and the WITHOUT ROWID option.
   (struct TableDef (name str) (cols (list ColDef)) (pk (list str)) (without-rowid bool))
 
+  ;; Physical layout details alongside the public table definition, with collations in key-term order.
+  (struct CreateLayout (table TableDef) (collations (list str)))
+
   ;; Type-name tokens at the head of ts: returns the span end (or -1 when there is no type) and the rest.
   (def- type-span ((ts (list Tok)) (end i64)) -> (values i64 (list Tok))
     (cond ((and (pairp ts) (name-tok? (car ts)) (not (type-end-kw? ts))) (type-span (cdr ts) (tok-end (car ts))))
@@ -443,19 +447,32 @@
             (bind ((c ColDef) (after (list Tok))) (constraints rest name decl 0 nil nil 0 "")
               (values c after)))))))
 
-  ;; Column names of a table-constraint key list "(a COLLATE x DESC, b, ...)" at the head of ts.
-  (def- key-names ((ts (list Tok)) (acc (list str))) -> (list str)
-    (cond ((or (null ts) (next-op1? ts 41)) (reverse acc))
-          ((next-op1? ts 44) (key-names (cdr ts) acc))
-          ((name-tok? (car ts)) (key-names (skip-item (cdr ts)) (cons (tok-text (car ts)) acc)))
-          (t (key-names (skip-item ts) acc))))
+  ;; Reads one key term, including parentheses around a column and the outermost COLLATE.
+  (def- key-term ((ts (list Tok)) (depth i64) (name (? str)) (collation str)) -> (values (? str) str (list Tok))
+    (cond ((or (null ts) (and (fx= depth 0) (or (next-op1? ts 44) (next-op1? ts 41))))
+           (values name collation ts))
+          ((next-op1? ts 40) (key-term (cdr ts) (fx+ depth 1) name collation))
+          ((next-op1? ts 41) (key-term (cdr ts) (fx- depth 1) name collation))
+          ((and (null name) (name-tok? (car ts))) (key-term (cdr ts) depth (tok-text (car ts)) collation))
+          ((and (fx= (next-kw-id ts) 20) (pairp (cdr ts)) (name-tok? (cadr ts)))
+           (key-term (cddr ts) depth name (tok-text (cadr ts))))
+          (t (key-term (cdr ts) depth name collation))))
 
-  ;; Parses a table constraint; returns PRIMARY KEY column names (nil for other constraints) and the rest.
-  (def- table-constraint ((ts (list Tok))) -> (values (list str) (list Tok))
+  ;; Column names and explicit collations of a table-constraint key list.
+  (def- key-terms ((ts (list Tok)) (names (list str)) (colls (list str))) -> (values (list str) (list str))
+    (cond ((or (null ts) (next-op1? ts 41)) (values (reverse names) (reverse colls)))
+          ((next-op1? ts 44) (key-terms (cdr ts) names colls))
+          (t (bind ((name (? str)) (coll str) (rest (list Tok))) (key-term ts 0 nil "")
+               (if (null name) (key-terms rest names colls)
+                 (key-terms rest (cons name names) (cons coll colls)))))))
+
+  ;; Parses a table constraint, retaining names and collations for PRIMARY KEY terms.
+  (def- table-constraint ((ts (list Tok))) -> (values (list str) (list str) (list Tok))
     (let ((t1 (if (and (fx= (next-kw-id ts) 28) (pairp (cdr ts))) (cddr ts) ts)))
       (if (and (fx= (next-kw-id t1) 23) (fx= (next-kw-id (cdr t1)) 4) (next-op1? (cddr t1) 40))
-        (values (key-names (cdr (cddr t1)) nil) (skip-item (skip-group (cddr t1) 0)))
-        (values nil (skip-item t1)))))
+        (bind ((names (list str)) (colls (list str))) (key-terms (cdr (cddr t1)) nil nil)
+          (values names colls (skip-item (skip-group (cddr t1) 0))))
+        (values nil nil (skip-item t1)))))
 
   ;; True when ts starts a table constraint rather than a column definition.
   (def- constraint-start? ((ts (list Tok))) -> bool
@@ -463,16 +480,17 @@
 
   ;; Parses the comma-separated body after '(' into columns and a table PRIMARY KEY list; returns the
   ;; tokens after the closing ')' or ok nil when the body is malformed.
-  (def- body-loop ((src str) (ts (list Tok)) (cols (list ColDef)) (pk (list str)) (in-cons bool))
-      -> (values (list ColDef) (list str) (list Tok) bool)
-    (cond ((null ts) (values cols pk nil nil))
-          ((next-op1? ts 41) (values (reverse cols) pk (cdr ts) t))
-          ((next-op1? ts 44) (body-loop src (cdr ts) cols pk in-cons))
+  (def- body-loop ((src str) (ts (list Tok)) (cols (list ColDef)) (pk (list str)) (colls (list str)) (in-cons bool))
+      -> (values (list ColDef) (list str) (list str) (list Tok) bool)
+    (cond ((null ts) (values cols pk colls nil nil))
+          ((next-op1? ts 41) (values (reverse cols) pk colls (cdr ts) t))
+          ((next-op1? ts 44) (body-loop src (cdr ts) cols pk colls in-cons))
           ((or in-cons (constraint-start? ts))
-           (bind ((names (list str)) (rest (list Tok))) (table-constraint ts)
-             (body-loop src rest cols (if (null names) pk names) t)))
+           (bind ((names (list str)) (new-colls (list str)) (rest (list Tok))) (table-constraint ts)
+             (if (null names) (body-loop src rest cols pk colls t)
+               (body-loop src rest cols names new-colls t))))
           (t (bind ((c (? ColDef)) (rest (list Tok))) (column-def src ts)
-               (if (null c) (values cols pk nil nil) (body-loop src rest (cons c cols) pk nil))))))
+               (if (null c) (values cols pk colls nil nil) (body-loop src rest (cons c cols) pk colls nil))))))
 
   ;; Skips "CREATE [TEMP|TEMPORARY] TABLE [IF NOT EXISTS]" and returns the tokens at the table name.
   (def- after-create ((ts (list Tok))) -> (? (list Tok))
@@ -490,17 +508,24 @@
           ((and (fx= (next-kw-id ts) 25) (pairp (cdr ts)) (fx= (kw-id (tok-text (cadr ts))) 13)) t)
           (t (without-rowid? (cdr ts)))))
 
-  ;; Parses a stored CREATE TABLE statement into a TableDef (lenient: unknown constraint syntax is skipped).
-  (def parse-create-table ((sql str)) -> (res/Result TableDef str)
+  ;; Parses the table definition and the information needed to map physical record fields.
+  (def parse-create-layout ((sql str)) -> (res/Result CreateLayout str)
     (let ((t0 (after-create (tokenize sql))))
       (if (or (null t0) (not (name-tok? (car t0)))) (res/Err "sqlite: unsupported CREATE TABLE statement")
         (let* ((dotted (next-op1? (cdr t0) 46))
                (name (if (and dotted (pairp (cddr t0))) (tok-text (car (cddr t0))) (tok-text (car t0))))
                (t1 (if dotted (cdr (cddr t0)) (cdr t0))))
           (if (not (next-op1? t1 40)) (res/Err "sqlite: unsupported CREATE TABLE statement")
-            (bind ((cols (list ColDef)) (pk (list str)) (rest (list Tok)) (ok bool)) (body-loop sql (cdr t1) nil nil nil)
+            (bind ((cols (list ColDef)) (pk (list str)) (colls (list str)) (rest (list Tok)) (ok bool))
+                (body-loop sql (cdr t1) nil nil nil nil)
               (if (or (not ok) (null cols)) (res/Err "sqlite: malformed CREATE TABLE statement")
-                (res/Ok (make-tabledef name cols pk (without-rowid? rest))))))))))
+                (res/Ok (make-createlayout (make-tabledef name cols pk (without-rowid? rest)) colls)))))))))
+
+  ;; Parses a stored CREATE TABLE statement into its public definition.
+  (def parse-create-table ((sql str)) -> (res/Result TableDef str)
+    (match (parse-create-layout sql)
+      ((res/Ok layout) (res/Ok (createlayout-table layout)))
+      ((res/Err msg) (res/Err msg))))
 
   ;; ---------------------------------------------------------------------------
   ;; DEFAULT values (sqlite3ValueFromExpr with the column affinity)
