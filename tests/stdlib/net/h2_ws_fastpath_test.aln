@@ -511,6 +511,423 @@
                (u8-vec-eq-range v2 0 v0 0 512)
                (u8-vec-eq-range off-u 5 v0 7 490))))))
 
+;; Helper building a byte string from a list of byte values 0..255 (100% plain ASCII source).
+(def- ws-bytes-loop ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (ws-bytes-loop (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Builds a byte string from a list of byte values, presizing the builder for ws-bytes-loop.
+(def- ws-bytes ((xs (list i64))) -> str
+  (ws-bytes-loop xs (strbuf-new (fx+ (length xs) 4))))
+
+;; Independent scalar byte-by-byte XOR check on strings: masked[moff+i] == src[soff+i] XOR key[i & 3].
+(def- ws-str-xor-eq ((masked str) (moff i64) (src str) (soff i64) (n i64) (k32 i64) (i i64)) -> bool
+  (if (fx>= i n) t
+    (let ((kb (fxand (fxshr k32 (fxshl (fxand i 3) 3)) 255)))
+      (if (fx= (byte masked (fx+ moff i)) (fxxor (byte src (fx+ soff i)) kb))
+        (ws-str-xor-eq masked moff src soff n k32 (fx+ i 1))
+        nil))))
+
+;; Checks ws-mask-span, ws-mask-into, ws-frame-encode-span, ws-frame-push-span, ws-frame-parse-header, and ws-frame-decode at (start, n, key).
+(def- ws-str-frame-check ((src str) (start i64) (n i64) (key str) (lim ws/WsLimits)) -> bool
+  (let* ((masked (fx= (len key) 4))
+         (k32 (if masked (bytes-u32-at key 0) 0))
+         (hl (fx+ (cond ((fx< n 126) 2) ((fx< n 65536) 4) (t 10)) (if masked 4 0)))
+         (wire (ws/ws-frame-encode-span t 0 2 src start (fx+ start n) key))
+         (wire2 (strbuf-to-str (ws/ws-frame-push-span (strbuf-new (fx+ hl n)) t 0 2 src start (fx+ start n) key)))
+         (m1 (if masked (ws/ws-mask-span src start n key) (sub src start (fx+ start n))))
+         (m2 (if masked (strbuf-to-str (ws/ws-mask-into (strbuf-new n) src start n k32)) m1)))
+    (and (fx= (len wire) (fx+ hl n)) (equal wire wire2) (equal m1 m2)
+         (if masked (ws-str-xor-eq m1 0 src start n k32 0) t)
+         (if masked (ws-str-xor-eq wire hl src start n k32 0) (equal (sub wire hl (fx+ hl n)) m1))
+         (bind ((tag i64) (p i64) (plen i64) (nxt i64)) (ws/ws-frame-parse-header wire 0 lim)
+           (and (fx>= tag 0) (fx= p hl) (fx= plen n) (fx= nxt (fx+ hl n))
+                (fx= (fxand tag 15) 2) (not (fx= (fxand tag 256) 0))
+                (eq (not (fx= (fxand tag 512) 0)) masked)))
+         (match (ws/ws-frame-decode wire 0 lim)
+           ((ws/WsGot fr nxt)
+            (and (fx= nxt (fx+ hl n)) (ws/wsframe-fin fr) (fx= (ws/wsframe-opcode fr) 2)
+                 (eq (ws/wsframe-masked fr) masked)
+                 (equal (ws/wsframe-payload fr) (sub src start (fx+ start n)))))
+           (_ nil)))))
+
+;; Sweeps every (doff mod 8, soff mod 8) pair in 0..7 x 0..7 for ws-mask-u8 on length n.
+(def- ws-sweep-u8-align ((doff i64) (soff i64) (n i64) (key i64)) -> bool
+  (cond
+    ((fx>= doff 8) t)
+    ((fx>= soff 8) (ws-sweep-u8-align (fx+ doff 1) 0 n key))
+    ((ws-oracle-mask-at doff soff n key) (ws-sweep-u8-align doff (fx+ soff 1) n key))
+    (t nil)))
+
+;; Sweeps start mod 8 in 0..7 for ws-str-frame-check across every length in lens.
+(def- ws-sweep-str-align ((src str) (start i64) (n i64) (key str) (lim ws/WsLimits)) -> bool
+  (if (fx>= start 8) t
+    (and (ws-str-frame-check src start n key lim)
+         (ws-sweep-str-align src (fx+ start 1) n key lim))))
+
+;; Sweeps ws-sweep-str-align across every length in lens with one key and limit set.
+(def- ws-sweep-str-lens ((src str) (lens (list i64)) (key str) (lim ws/WsLimits)) -> bool
+  (if (null lens) t
+    (and (ws-sweep-str-align src 0 (car lens) key lim)
+         (ws-sweep-str-lens src (cdr lens) key lim))))
+
+;; Sweeps ws-sweep-u8-align across every length in lens.
+(def- ws-sweep-u8-lens ((lens (list i64)) (key i64)) -> bool
+  (if (null lens) t
+    (and (ws-sweep-u8-align 0 0 (car lens) key)
+         (ws-sweep-u8-lens (cdr lens) key))))
+
+;; Verifies every mask alignment (0..7 x 0..7 u8-vec, 0..7 str) and payload length boundaries 0, 1, 125, 126, 127, 65535, 65536.
+(def- t-ws-mask-alignments-and-lengths ((tl th/Tally)) -> th/Tally
+  (let* ((lim-s (ws/ws-limits-default))
+         (lim-c (ws/ws-limits-client))
+         (src70k (make-pattern 0 66000 (strbuf-new 66000)))
+         (k-nz (ws-bytes (list 55 250 33 61)))
+         (k-z (ws-bytes (list 0 0 0 0)))
+         (u8-lens (list 0 1 2 3 4 7 8 15 16 31 32 63 64 65 125 126 127 511 703 704 705 1023 1024 1025 2047 2048 2049))
+         (str-lens (list 0 1 2 3 4 7 8 15 16 31 32 33 63 64 65 125 126 127 255 256 2048 4096)))
+    (->> tl
+      (th/ck "ws-mask-u8 matches scalar XOR oracle across all 64 (doff%8, soff%8) alignments for n=0..2049"
+          (and (ws-sweep-u8-lens u8-lens 1025636919) (ws-sweep-u8-lens (list 0 1 64 2048) 0)))
+      (th/ck "ws-mask-u8 + ws-frame-write-u8 exact roundtrip & oracle at 65535, 65536, 65537"
+          (and (ws-roundtrip-len 65535 1025636919) (ws-roundtrip-len 65536 1025636919)
+               (ws-roundtrip-len 65537 1025636919) (ws-frame-oracle-at 5 3 65535 1025636919)
+               (ws-frame-oracle-at 5 3 65536 1025636919)))
+      (th/ck "str masking & framing match scalar XOR oracle across all 8 start alignments for n=0..4096 (masked, k=0, unmasked)"
+          (and (ws-sweep-str-lens src70k str-lens k-nz lim-s)
+               (ws-sweep-str-lens src70k (list 0 1 63 64 125 126 127) k-z lim-s)
+               (ws-sweep-str-lens src70k (list 0 1 63 64 125 126 127 4096) "" lim-c)))
+      (th/ck "str masking & framing exact roundtrip & header parity at 65535, 65536, 65537 (masked & unmasked)"
+          (and (ws-str-frame-check src70k 3 65535 k-nz lim-s) (ws-str-frame-check src70k 3 65536 k-nz lim-s)
+               (ws-str-frame-check src70k 3 65537 k-nz lim-s)
+               (ws-str-frame-check src70k 5 65535 "" lim-c) (ws-str-frame-check src70k 5 65536 "" lim-c))))))
+
+;; Independent byte-by-byte Unicode Table 3-7 UTF-8 reference oracle returning exact state 0..8.
+(def- utf8-oracle-byte ((st i64) (b i64)) -> i64
+  (cond
+    ((fx= st 0)
+     (cond ((fx< b 128) 0) ((fx< b 194) 8) ((fx< b 224) 1) ((fx= b 224) 4) ((fx= b 237) 5)
+           ((fx< b 240) 2) ((fx= b 240) 6) ((fx< b 244) 3) ((fx= b 244) 7) (t 8)))
+    ((fx= st 1) (if (and (fx>= b 128) (fx<= b 191)) 0 8))
+    ((fx= st 2) (if (and (fx>= b 128) (fx<= b 191)) 1 8))
+    ((fx= st 3) (if (and (fx>= b 128) (fx<= b 191)) 2 8))
+    ((fx= st 4) (if (and (fx>= b 160) (fx<= b 191)) 1 8))
+    ((fx= st 5) (if (and (fx>= b 128) (fx<= b 159)) 1 8))
+    ((fx= st 6) (if (and (fx>= b 144) (fx<= b 191)) 2 8))
+    ((fx= st 7) (if (and (fx>= b 128) (fx<= b 143)) 2 8))
+    (t 8)))
+
+;; Runs utf8-oracle-byte over s[i..n) from state st, stopping at the sticky invalid state 8.
+(def- utf8-oracle ((st i64) (s str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (fx= st 8)) st (utf8-oracle (utf8-oracle-byte st (byte s i)) s (fx+ i 1) n)))
+
+;; Checks ws-utf8-step and ws-utf8-valid against utf8-oracle across every 2-way split point 1..len-1.
+(def- utf8-check-all-splits ((s str) (sp i64) (n i64)) -> bool
+  (if (fx>= sp n) t
+    (let* ((a (sub s 0 sp))
+           (b (sub s sp n))
+           (oa (utf8-oracle 0 a 0 (len a)))
+           (ob (utf8-oracle oa b 0 (len b)))
+           (ga (ws/ws-utf8-step 0 a))
+           (gb (ws/ws-utf8-step ga b)))
+      (and (fx= ga oa) (fx= gb ob)
+           (utf8-check-all-splits s (fx+ sp 1) n)))))
+
+;; Checks injecting a bad byte b at every offset pos in 0..15 of a 24-byte ASCII buffer (tests m4/ctz fast path).
+(def- utf8-check-bad-at ((b i64) (pos i64)) -> bool
+  (if (fx>= pos 16) t
+    (let ((s (cat (make-fill-str pos 65) (bytes-byte b) (make-fill-str (fx- 23 pos) 66))))
+      (and (not (ws/ws-utf8-valid s))
+           (fx= (ws/ws-utf8-step 0 s) 8)
+           (utf8-check-bad-at b (fx+ pos 1))))))
+
+;; Checks ws-utf8-valid & ws-utf8-step parity with utf8-oracle for every string in xs.
+(def- utf8-check-list ((xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((s (car xs))
+           (want (utf8-oracle 0 s 0 (len s))))
+      (and (fx= (ws/ws-utf8-step 0 s) want)
+           (eq (ws/ws-utf8-valid s) (fx= want 0))
+           (utf8-check-all-splits s 1 (len s))
+           (utf8-check-list (cdr xs))))))
+
+;; Compares ws-utf8-step with utf8-oracle on ch after p ASCII octets, then gap ASCII octets, ch2 and tail ASCII octets.
+(def- utf8-spaced-ok ((ch str) (ch2 str) (p i64) (gap i64) (tail i64)) -> bool
+  (let ((s (cat (make-fill-str p 65) (cat ch (cat (make-fill-str gap 66) (cat ch2 (make-fill-str tail 67)))))))
+    (fx= (ws/ws-utf8-step 0 s) (utf8-oracle 0 s 0 (len s)))))
+
+;; Sweeps utf8-spaced-ok over p 0..9, gap 0..9 and tail 0..9: every way ch and ch2 fall into the 8-octet window, the
+;; close-together loop, or the last 7 octets.
+(def- utf8-sweep-spacing ((ch str) (ch2 str) (k i64)) -> bool
+  (cond
+    ((fx>= k 1000) t)
+    ((utf8-spaced-ok ch ch2 (fxmod k 10) (fxmod (fx/ k 10) 10) (fx/ k 100)) (utf8-sweep-spacing ch ch2 (fx+ k 1)))
+    (t nil)))
+
+;; Runs utf8-sweep-spacing for every string of xs next to nothing and to a 2, 3 and 4-octet character on either side.
+(def- utf8-sweep-chars ((xs (list str)) (c2 str) (c3 str) (c4 str)) -> bool
+  (if (null xs) t
+    (let ((x (car xs)))
+      (and (utf8-sweep-spacing x "" 0) (utf8-sweep-spacing x c2 0) (utf8-sweep-spacing x c3 0) (utf8-sweep-spacing x c4 0)
+           (utf8-sweep-spacing c2 x 0) (utf8-sweep-spacing c3 x 0) (utf8-sweep-spacing c4 x 0)
+           (utf8-sweep-chars (cdr xs) c2 c3 c4)))))
+
+;; Compares every second octet b1..255 after lead with the oracle, alone and with valid third and fourth octets.
+(def- utf8-lead-edges ((lead i64) (b1 i64)) -> bool
+  (if (fx>= b1 256) t
+    (let ((s2 (ws-bytes (list lead b1))) (s3 (ws-bytes (list lead b1 128))) (s4 (ws-bytes (list lead b1 128 191))))
+      (and (utf8-spaced-ok s2 "" 0 0 9) (utf8-spaced-ok s3 "" 1 0 9) (utf8-spaced-ok s4 "" 9 0 9) (utf8-spaced-ok s2 "" 3 0 2)
+           (utf8-spaced-ok s3 s3 2 1 9) (utf8-spaced-ok s4 s4 0 3 8) (utf8-spaced-ok s4 "" 0 0 0)
+           (utf8-spaced-ok s3 "" 0 0 0) (utf8-spaced-ok s3 "" 9 0 0) (utf8-spaced-ok s4 s3 5 2 0) (utf8-spaced-ok s2 "" 9 0 0)
+           (utf8-lead-edges lead (fx+ b1 1))))))
+
+;; Runs utf8-lead-edges for every lead octet lead..255.
+(def- utf8-all-leads ((lead i64)) -> bool
+  (or (fx>= lead 256) (and (utf8-lead-edges lead 0) (utf8-all-leads (fx+ lead 1)))))
+
+;; Compares ws-utf8-step with utf8-oracle from states st..8 on every octet k >> 1 followed by continuations, ASCII, or both.
+(def- utf8-all-states ((st i64) (k i64)) -> bool
+  (cond
+    ((fx> st 8) t)
+    ((fx>= k 512) (utf8-all-states (fx+ st 1) 0))
+    (t (let* ((b1 (ws-bytes (list (fxshr k 1))))
+              (s (if (fx= (fxand k 1) 0) (cat b1 (ws-bytes (list 128 191 144))) (cat b1 (make-fill-str 9 65)))))
+         (and (fx= (ws/ws-utf8-step st b1) (utf8-oracle st b1 0 1))
+              (fx= (ws/ws-utf8-step st s) (utf8-oracle st s 0 (len s)))
+              (fx= (ws/ws-utf8-step st (sub s 0 3)) (utf8-oracle st s 0 3))
+              (utf8-all-states st (fx+ k 1)))))))
+
+;; Verifies UTF-8 fast-path boundary lengths, Table 3-7 edges, bad-byte positions, and every split point.
+(def- t-ws-utf8-boundaries-and-splits ((tl th/Tally)) -> th/Tally
+  (let* (;; Multi-script valid sample: ASCII, 2B (C2 80, DF BF), pair + trailing ASCII, E0 A0 80, ED 9F BF, CJK E6 97 A5, F0 90 80 80, F4 8F BF BF.
+         (valid-mix (ws-bytes (list 97 194 128 223 191 98 195 169 99 100 195 169 224 160 128 237 159 191
+                                    230 151 165 240 144 128 128 244 143 191 191 122 195 169 195 169)))
+         ;; Invalid Table 3-7 edge vectors (overlongs, surrogates, >U+10FFFF, bad pair 2nd char C0/C1, lone cont).
+         (bads (list (ws-bytes (list 192 128 65 65)) (ws-bytes (list 193 191 65 65))
+                     (ws-bytes (list 195 169 192 128)) (ws-bytes (list 195 169 193 191))
+                     (ws-bytes (list 195 169 195 65)) (ws-bytes (list 195 127 65 65))
+                     (ws-bytes (list 224 159 191 65)) (ws-bytes (list 224 160 127 65))
+                     (ws-bytes (list 237 160 128 65)) (ws-bytes (list 237 191 191 65))
+                     (ws-bytes (list 230 151 192 65)) (ws-bytes (list 240 143 191 191))
+                     (ws-bytes (list 240 144 128 65)) (ws-bytes (list 244 144 128 128))
+                     (ws-bytes (list 245 128 128 128)) (ws-bytes (list 255 65 65 65))
+                     (cat (make-fill-str 16 97) (ws-bytes (list 237 160 128)))
+                     (cat (make-fill-str 32 97) (ws-bytes (list 240 143 191 191)))))
+         (valids (list "" "a" "ab" "abc" "abcd" (make-fill-str 15 97) (make-fill-str 16 97)
+                       (make-fill-str 32 97) (make-fill-str 64 97) valid-mix
+                       (cat (make-fill-str 20 65) valid-mix (make-fill-str 20 66)))))
+    (->> tl
+      (th/ck "ws-utf8-valid & ws-utf8-step match Table 3-7 oracle across valid vectors and every 2-way split"
+          (utf8-check-list valids))
+      (th/ck "ws-utf8-valid & ws-utf8-step reject every Table 3-7 invalid edge and match oracle across every split"
+          (and (utf8-check-list bads)
+               (utf8-check-bad-at 128 0) (utf8-check-bad-at 191 0)
+               (utf8-check-bad-at 192 0) (utf8-check-bad-at 193 0) (utf8-check-bad-at 245 0)))
+      (th/ck "ws-utf8-step matches the oracle for every lead and second octet, every state and next octet, and edge characters at every spacing and tail 0..9"
+          (and (utf8-all-leads 128) (utf8-all-states 0 0)
+               (utf8-sweep-chars (append (list (ws-bytes (list 194 128)) (ws-bytes (list 223 191)) (ws-bytes (list 224 160 128))
+                                               (ws-bytes (list 237 159 191)) (ws-bytes (list 239 191 191)) (ws-bytes (list 240 144 128 128))
+                                               (ws-bytes (list 244 143 191 191)) (ws-bytes (list 128)) (ws-bytes (list 230 151)) (ws-bytes (list 240 159 152)))
+                                         (cddr bads))
+                                 (ws-bytes (list 195 169)) (ws-bytes (list 230 151 165)) (ws-bytes (list 240 159 152 128))))))))
+
+;; Joins the kind and full content of every event into one string, for exact comparison between split points.
+(def- ws-events-sig ((evs (list ws/WsEvent))) -> str
+  (if (null evs) ""
+    (let ((h (match (car evs)
+               ((ws/WsText d) (cat "T:" d "|"))
+               ((ws/WsBinary d) (cat "B:" d "|"))
+               ((ws/WsPing d) (cat "P:" d "|"))
+               ((ws/WsPong d) (cat "O:" d "|"))
+               ((ws/WsClose c r) (cat "C:" (str c) ":" r "|"))
+               ((ws/WsError c m) (cat "E:" (str c) ":" m "|")))))
+      (cat h (ws-events-sig (cdr evs))))))
+
+;; Feeds wire split at every single byte index sp in 1..len-1 and verifies exact events, reply, and buffered=0.
+(def- ws-check-wire-splits ((srv bool) (lim ws/WsLimits) (wire str) (want-sig str) (want-out str) (sp i64) (n i64)) -> bool
+  (if (fx>= sp n) t
+    (let ((c0 (ws/ws-conn-new srv lim "0123456789abcdef")))
+      (bind ((c1 ws/WsConn) (e1 (list ws/WsEvent)) (o1 str)) (ws/ws-conn-feed c0 (sub wire 0 sp))
+        (bind ((c2 ws/WsConn) (e2 (list ws/WsEvent)) (o2 str)) (ws/ws-conn-feed c1 (sub wire sp n))
+          (and (equal (ws-events-sig (append e1 e2)) want-sig)
+               (equal (cat o1 o2) want-out)
+               (fx= (ws/ws-conn-buffered c2) 0)
+               (ws-check-wire-splits srv lim wire want-sig want-out (fx+ sp 1) n)))))))
+
+;; Feeds fragmented invalid UTF-8 split across 2 frames and checks exact 1007 WsError and closed state.
+(def- ws-check-frag-utf8-err ((f1 str) (f2 str) (key str)) -> bool
+  (let* ((wire (cat (ws/ws-frame-encode nil 0 1 f1 key) (ws/ws-frame-encode t 0 0 f2 key)))
+         (srv (ws/ws-conn-new t (ws/ws-limits-default) "")))
+    (bind ((s2 ws/WsConn) (evs (list ws/WsEvent)) (out str)) (ws/ws-conn-feed srv wire)
+      (and (ws/ws-conn-closed s2) (fx> (len out) 0) (fx= (length evs) 1)
+           (match (car evs) ((ws/WsError code _) (fx= code 1007)) (_ nil))))))
+
+;; Verifies ws-conn-feed across every byte split point, fragmented UTF-8 with interleaved PING, and ws-send-fragments.
+(def- t-ws-conn-splits-and-frags ((tl th/Tally)) -> th/Tally
+  (let* ((lim-s (ws/ws-limits-default))
+         (lim-c (ws/ws-limits-client))
+         (k1 (ws-bytes (list 11 22 33 44)))
+         (k2 (ws-bytes (list 55 66 77 88)))
+         ;; Multi-byte UTF-8 message split mid-codepoint (E6 97 | A5 F0 9F | 98 80) with interleaved PING + trailing binary.
+         (utf8-msg (ws-bytes (list 230 151 165 240 159 152 128 195 169)))
+         (wire-frag (cat (ws/ws-frame-encode nil 0 1 (sub utf8-msg 0 2) k1)
+                         (ws/ws-frame-encode t 0 9 "hi" k2)
+                         (ws/ws-frame-encode nil 0 0 (sub utf8-msg 2 5) k1)
+                         (ws/ws-frame-encode t 0 0 (sub utf8-msg 5 9) k2)
+                         (ws/ws-frame-encode t 0 2 "bin" k1)))
+         (want-sig (cat "P:hi|T:" utf8-msg "|B:bin|"))
+         (want-out (ws/ws-frame-encode t 0 10 "hi" ""))
+         (cli0 (ws/ws-conn-new nil lim-c "0123456789abcdef"))
+         (srv0 (ws/ws-conn-new t lim-s ""))
+         (fchunks (list (sub utf8-msg 0 2) (sub utf8-msg 2 5) (sub utf8-msg 5 9)))
+         (p125 (make-fill-str 125 65))
+         (p126 (make-fill-str 126 65))
+         (p127 (make-fill-str 127 65))
+         (p65535 (make-pattern 0 65535 (strbuf-new 65535)))
+         (p65536 (make-pattern 3 65539 (strbuf-new 65536))))
+    (->> tl
+      (th/ck "ws-conn-feed handles fragmented UTF-8 + interleaved PING across every wire split point 1..len-1"
+          (ws-check-wire-splits t lim-s wire-frag want-sig want-out 1 (len wire-frag)))
+      (th/ck "ws-conn-feed handles lengths 0, 1, 125, 126, 127 across every wire split point"
+          (and (ws-check-wire-splits t lim-s (ws/ws-frame-encode t 0 2 "" k1) "B:|" "" 1 6)
+               (ws-check-wire-splits t lim-s (ws/ws-frame-encode t 0 2 "x" k1) "B:x|" "" 1 7)
+               (ws-check-wire-splits t lim-s (ws/ws-frame-encode t 0 2 p125 k1) (cat "B:" p125 "|") "" 1 131)
+               (ws-check-wire-splits t lim-s (ws/ws-frame-encode t 0 2 p126 k1) (cat "B:" p126 "|") "" 1 134)
+               (ws-check-wire-splits t lim-s (ws/ws-frame-encode t 0 2 p127 k1) (cat "B:" p127 "|") "" 1 135)))
+      (th/ck "ws-send-fragments (client masked & server unmasked) round-trip through peer ws-conn-feed incl. 65536B"
+          (and (match (ws/ws-send-fragments cli0 1 fchunks)
+                 ((r/Ok pr)
+                  (bind ((_s ws/WsConn) (evs (list ws/WsEvent)) (out str)) (ws/ws-conn-feed srv0 (cdr pr))
+                    (and (equal (ws-events-sig evs) (cat "T:" utf8-msg "|")) (equal out ""))))
+                 (_ nil))
+               (match (ws/ws-send-fragments srv0 2 (list "" "a" p125 p126 p65535 p65536))
+                 ((r/Ok pr)
+                  (bind ((_c ws/WsConn) (evs (list ws/WsEvent)) (out str)) (ws/ws-conn-feed cli0 (cdr pr))
+                    (and (equal (ws-events-sig evs) (cat "B:a" p125 p126 p65535 p65536 "|")) (equal out ""))))
+                 (_ nil))))
+      (th/ck "ws-conn-feed rejects invalid/truncated UTF-8 across fragments with exact 1007 close code"
+          (and (ws-check-frag-utf8-err (ws-bytes (list 237 160)) (ws-bytes (list 128)) k1)
+               (ws-check-frag-utf8-err (ws-bytes (list 240 143)) (ws-bytes (list 191 191)) k1)
+               (ws-check-frag-utf8-err (ws-bytes (list 230 151)) "" k1))))))
+
+;; Checks that both header parsers and ws-frame-decode agree on error code want-code, and that ws-frame-decode and
+;; ws-conn-feed (as the role that lim describes) both report the text "websocket: " + want.
+(def- ws-hdr-err-eq ((raw str) (lim ws/WsLimits) (want-code i64) (want str)) -> bool
+  (let ((u (u8-vec-copy-str (u8-vec-make (len raw) 0) 0 raw))
+        (msg (cat "websocket: " want)))
+    (and (bind ((st i64) (_p i64) (_n i64) (_x i64)) (ws/ws-frame-parse-header raw 0 lim) (fx= st (fx- 0 want-code)))
+         (bind ((st i64) (_p i64) (_n i64) (_x i64)) (ws/ws-frame-parse-header-u8 u 0 lim) (fx= st (fx- 0 want-code)))
+         (match (ws/ws-frame-decode raw 0 lim) ((ws/WsFail c m) (and (fx= c want-code) (equal m msg))) (_ nil))
+         (bind ((c2 ws/WsConn) (evs (list ws/WsEvent)) (_o str)) (ws/ws-conn-feed (ws/ws-conn-new (ws/wslimits-require-mask lim) lim "") raw)
+           (and (ws/ws-conn-closed c2) (equal (ws-events-sig evs) (cat "E:" (str want-code) ":" msg "|")))))))
+
+;; Feeds pre, then msg + two PINGs whose replies pass the cap, and compares the closed connection with the one an
+;; ordinary CLOSE leaves after the same pre and msg: the reassembly state must match, whether msg opens or ends a message.
+(def- ws-flood-state-eq ((lim ws/WsLimits) (pre str) (msg str) (key str)) -> bool
+  (let ((ping (ws/ws-frame-encode t 0 9 "abcd" key))
+        (close (ws/ws-frame-encode t 0 8 (ws-bytes (list 3 232)) key)))
+    (bind ((s1 ws/WsConn) (_e1 (list ws/WsEvent)) (_o1 str)) (ws/ws-conn-feed (ws/ws-conn-new t lim "") pre)
+      (bind ((flooded ws/WsConn) (evs (list ws/WsEvent)) (_o2 str)) (ws/ws-conn-feed s1 (cat msg ping ping))
+        (bind ((closed ws/WsConn) (_e3 (list ws/WsEvent)) (_o3 str)) (ws/ws-conn-feed s1 (cat msg close))
+          (and (match (car (reverse evs)) ((ws/WsError c _) (fx= c 1008)) (_ nil))
+               (ws/ws-conn-closed flooded) (equal flooded closed)))))))
+
+;; Feeds pre and bad to c0 in one piece and in two: both must close with events want and leave equal connections, so a
+;; failure inside a feed keeps the reassembly state that pre opened.
+(def- ws-feed-err-eq ((c0 ws/WsConn) (pre str) (bad str) (want str)) -> bool
+  (bind ((one ws/WsConn) (evs (list ws/WsEvent)) (_o str)) (ws/ws-conn-feed c0 (cat pre bad))
+    (bind ((mid ws/WsConn) (_e1 (list ws/WsEvent)) (_o1 str)) (ws/ws-conn-feed c0 pre)
+      (bind ((two ws/WsConn) (_e2 (list ws/WsEvent)) (_o2 str)) (ws/ws-conn-feed mid bad)
+        (and (ws/ws-conn-closed one) (equal (ws-events-sig evs) (cat "E:" want "|")) (equal one two))))))
+
+;; Checks that a client uses a new masking key for every frame: two sends and one send of two fragments must leave
+;; equal connections, and the keys (octets 2..5 of each 7-octet frame) must differ.
+(def- ws-client-keys-advance ((c ws/WsConn)) -> bool
+  (match (ws/ws-send-text c "a")
+    ((r/Ok p1)
+     (match (ws/ws-send-text (car p1) "a")
+       ((r/Ok p2)
+        (match (ws/ws-send-fragments c 1 (list "a" "a"))
+          ((r/Ok pf)
+           (and (equal (car pf) (car p2)) (not (equal (sub (cdr p1) 2 6) (sub (cdr p2) 2 6)))
+                (equal (sub (cdr pf) 2 7) (sub (cdr p1) 2 7)) (equal (sub (cdr pf) 9 14) (sub (cdr p2) 2 7))))
+          (_ nil)))
+       (_ nil)))
+    (_ nil)))
+
+;; Feeds k PINGs of 4 octets in one piece to a server that may send cap octets of replies: true when it answers them all
+;; and stays open, nil when it fails with 1008.
+(def- ws-pings-ok ((k i64) (cap i64) (key str)) -> bool
+  (let* ((ping (ws/ws-frame-encode t 0 9 "abcd" key))
+         (lim (ws/ws-limits-with-max-reply-bytes (ws/ws-limits-default) cap)))
+    (bind ((c2 ws/WsConn) (evs (list ws/WsEvent)) (out str))
+        (ws/ws-conn-feed (ws/ws-conn-new t lim "") (ws-repeat ping k (strbuf-new 64)))
+      (and (not (ws/ws-conn-closed c2)) (fx= (length evs) k) (fx= (len out) (fx* k 6))))))
+
+;; Appends k copies of s.
+(def- ws-repeat ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (ws-repeat s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Verifies every RFC 6455 protocol error, close code, ws-parse-close, and reply-flood interaction.
+(def- t-ws-protocol-errors ((tl th/Tally)) -> th/Tally
+  (let* ((lim-s (ws/ws-limits-default))
+         (lim-c (ws/ws-limits-client))
+         (k1 (ws-bytes (list 1 2 3 4)))
+         (rsv1 (ws-bytes (list 194 128 1 2 3 4)))
+         (op3 (ws-bytes (list 131 128 1 2 3 4)))
+         (frag-ping (ws-bytes (list 9 128 1 2 3 4)))
+         (big-ping (ws-bytes (list 137 254 0 126 1 2 3 4)))
+         (nonmin-16 (ws-bytes (list 130 254 0 125 1 2 3 4)))
+         (nonmin-64 (ws-bytes (list 130 255 0 0 0 0 0 0 255 255 1 2 3 4)))
+         (msb-64 (ws-bytes (list 130 255 128 0 0 0 0 1 0 0 1 2 3 4)))
+         (over4g (ws-bytes (list 130 255 0 0 0 1 0 0 0 0 1 2 3 4)))
+         (unmasked-to-srv (ws-bytes (list 130 0)))
+         (masked-to-cli (ws-bytes (list 130 128 1 2 3 4))))
+    (->> tl
+      (th/ck "header parsers & ws-frame-decode agree on RSV, opcode, fragmented/oversized control, non-minimal, MSB, mask policy, >cap"
+          (and (ws-hdr-err-eq rsv1 lim-s 1002 "reserved bits set")
+               (ws-hdr-err-eq op3 lim-s 1002 "reserved opcode 3")
+               (ws-hdr-err-eq frag-ping lim-s 1002 "fragmented control frame")
+               (ws-hdr-err-eq big-ping lim-s 1002 "control frame payload longer than 125 octets")
+               (ws-hdr-err-eq nonmin-16 lim-s 1002 "non-minimal payload length")
+               (ws-hdr-err-eq nonmin-64 lim-s 1002 "non-minimal payload length")
+               (ws-hdr-err-eq msb-64 lim-s 1002 "64-bit payload length with the most significant bit set")
+               (ws-hdr-err-eq over4g lim-s 1009 "frame exceeds max-frame-bytes")
+               (ws-hdr-err-eq unmasked-to-srv lim-s 1002 "unmasked frame from a client")
+               (ws-hdr-err-eq masked-to-cli lim-c 1002 "masked frame from a server")))
+      (th/ck "automatic replies add up over one feed: exactly max-reply-bytes passes and one octet less fails"
+          (and (ws-pings-ok 1 6 k1) (ws-pings-ok 5 30 k1) (not (ws-pings-ok 1 5 k1)) (not (ws-pings-ok 5 29 k1))))
+      (th/ck "client sends and fragments advance the masking key for every frame"
+          (ws-client-keys-advance (ws/ws-conn-new nil lim-c "0123456789abcdef")))
+      (th/ck "ws-parse-close handles empty (1005), 1-byte (1002), bad code (1002), valid empty/UTF-8 (0), bad UTF-8 reason (1007)"
+          (and (bind ((c i64) (r str) (e i64)) (ws/ws-parse-close "") (and (fx= c 1005) (equal r "") (fx= e 0)))
+               (bind ((_c i64) (_r str) (e i64)) (ws/ws-parse-close "x") (fx= e 1002))
+               (bind ((_c i64) (_r str) (e i64)) (ws/ws-parse-close (ws-bytes (list 3 236))) (fx= e 1002))
+               (bind ((c i64) (r str) (e i64)) (ws/ws-parse-close (ws-bytes (list 3 232))) (and (fx= c 1000) (equal r "") (fx= e 0)))
+               (bind ((c i64) (r str) (e i64)) (ws/ws-parse-close (cat (ws-bytes (list 3 232)) "bye"))
+                 (and (fx= c 1000) (equal r "bye") (fx= e 0)))
+               (bind ((c i64) (_r str) (e i64)) (ws/ws-parse-close (ws-bytes (list 3 232 255)))
+                 (and (fx= c 1000) (fx= e 1007)))))
+      (th/ck "ws-conn-feed enforces continuation/interleave (1002), max-message/max-fragments (1009), and reply-flood + close (1008/1002)"
+          (let* ((lim-small (ws/ws-limits-with-max-reply-bytes (ws/ws-limits 100 10 2 t nil 0) 6))
+                 (s0 (ws/ws-conn-new t lim-small ""))
+                 (w-cont (ws/ws-frame-encode t 0 0 "a" k1))
+                 (frag-a (ws/ws-frame-encode nil 0 2 "a" k1))
+                 (w-flood (cat (ws/ws-frame-encode t 0 9 "abcd" k1) (ws/ws-frame-encode t 0 0 "x" k1))))
+            (and (ws-flood-state-eq lim-small "" frag-a k1)
+                 (ws-flood-state-eq lim-small frag-a (ws/ws-frame-encode t 0 0 "b" k1) k1)
+                 (ws-feed-err-eq s0 "" w-cont "1002:websocket: continuation frame without a message")
+                 (ws-feed-err-eq s0 frag-a (ws/ws-frame-encode t 0 2 "b" k1)
+                                 "1002:websocket: new message before the previous one finished")
+                 (ws-feed-err-eq s0 (ws/ws-frame-encode nil 0 2 "123456" k1) (ws/ws-frame-encode t 0 0 "78901" k1)
+                                 "1009:websocket: message exceeds max-message-bytes")
+                 (ws-feed-err-eq s0 (cat frag-a (ws/ws-frame-encode nil 0 0 "b" k1)) (ws/ws-frame-encode t 0 0 "c" k1)
+                                 "1009:websocket: message exceeds max-fragments")
+                 (ws-feed-err-eq s0 frag-a rsv1 "1002:websocket: reserved bits set")
+                 (bind ((s2 ws/WsConn) (evs (list ws/WsEvent)) (out str)) (ws/ws-conn-feed s0 w-flood)
+                   (and (ws/ws-conn-closed s2) (fx= (len out) 4)
+                        (match (car (cdr evs)) ((ws/WsError c _) (fx= c 1002)) (_ nil))))))))))
+
 ;; Runs all http2_frame, hpack, hpack_huff, and websocket fast-path regression checks.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil)
@@ -518,7 +935,11 @@
               (t-h2-headers-span-and-leaf)
               (t-hpack-simd16-and-meta384)
               (t-hpack-huff-inline-fastpaths)
-              (t-ws-mask-fastpaths))))
+              (t-ws-mask-fastpaths)
+              (t-ws-mask-alignments-and-lengths)
+              (t-ws-utf8-boundaries-and-splits)
+              (t-ws-conn-splits-and-frags)
+              (t-ws-protocol-errors))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (th/tally-n tl)) " checks)")
       (error (cat "h2_ws_fastpath_test failed (" (str (len (th/tally-fails tl))) "/" (str (th/tally-n tl)) "):\n"
