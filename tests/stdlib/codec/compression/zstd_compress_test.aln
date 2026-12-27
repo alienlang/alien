@@ -2,6 +2,7 @@
 (import zstd :as z)
 (import compress_bytes :as b)
 (import compress.zstd_cctx :as cc)
+(import compress.zstd_comp :as zc)
 (import result :as r)
 
 ;; Gives each failed invariant a searchable label on every target.
@@ -49,9 +50,9 @@
       (if (with-arena (check-context x1 s lv (cat label " L" (str lv))))
         (check-levels x1 s (fx+ lv 1) last label) (error label)))))
 
-;; Covers empty and short inputs, including the transition to match scanning.
+;; Covers empty and short inputs, including the transitions to literal sections and to match scanning.
 (def- small-sweep ((x z/CCtx) (n i64)) -> z/CCtx
-  (if (fx> n 64) x
+  (if (fx> n 76) x
     (small-sweep (check-levels x (payload (fxmod n 6) n 5) 0 19 "small") (fx+ n 1))))
 
 ;; Crosses block, single-segment and window boundaries on nontrivial inputs.
@@ -59,6 +60,20 @@
   (if (null sizes) x
     (let* ((n (car sizes)) (s (payload 2 n n)))
       (boundary-sweep (check-levels x s 0 3 (cat "boundary " (str n))) (cdr sizes)))))
+
+;; One-shot calls reserve fewer tables for frames of up to 512 bytes at levels 4 to 12.
+(def- short-tables ((x z/CCtx) (n i64)) -> z/CCtx
+  (if (fx> n 513) x (short-tables (check-levels (check-levels x (payload 2 n n) 0 19 "short tables") (payload 0 n n) 1 13 "short noise") (fx+ n 1))))
+
+;; Raw and RLE frames of one block must not touch the match tables or their epoch, which only a full frame checks for
+;; overflow. The next frame must still equal that of a new context. The first call makes room for every level.
+(def- plain-frames ((x z/CCtx) (levels (list i64))) -> z/CCtx
+  (if (null levels) x
+    (let* ((lv (car levels)) (s (payload 5 3000 1)) (run (payload 1 131072 65))
+           ((x1 z/CCtx) (z/compress-into-cctx! (z/compress-into-cctx! x run 0 131072 19) s 0 3000 lv)) (epoch (u8-vec-u32-at x1 72)) (owner (cc/cctx-owner x1))
+           ((x2 z/CCtx) (check-levels (check-levels x1 run 1 19 "plain run") (sub s 0 23) 1 19 "plain bytes")))
+      (if (need (and (fx= (u8-vec-u32-at x2 72) epoch) (fx= (cc/cctx-owner x2) owner)) "plain frames keep the tables")
+        (plain-frames (check-levels (check-levels x2 s lv lv "after plain frames") (cat run s) lv lv "leading run") (cdr levels)) (error "plain frames")))))
 
 ;; Exercises cross-block matches and both raw and RLE fallback between compressed blocks.
 (def- carryover ((x z/CCtx)) -> z/CCtx
@@ -91,6 +106,33 @@
          ((bad z/CCtx) (u8-vec-make 40 7)) (none (and (fx= (z/cctx-compressed-len bad) 0) (not (equal (z/cctx-err bad) ""))))
          ((y z/CCtx) (z/compress-into-cctx! bad s 0 (len s) 3)))
     (need (and none (fx= magic 4247762216) (fx= (len f) n) (fx<= (fx+ o n) (u8-vec-len x)) (equal (ctx-str y) f)) "context contract")))
+
+;; An otherwise zero vector of 563,248 bytes with the magic number, an output capacity, an output start and a frame length
+;; of 100.
+(def- forged ((out i64) (start i64)) -> z/CCtx
+  (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 563248 0) 0 1481917252) 4 out) 8 start) 20 100))
+
+;; A header whose lengths add up is still foreign when its output starts inside the fixed regions. The first vector once
+;; passed as a context with a negative table size, and its header was returned as a frame.
+(def- forged-contract () -> bool
+  (let* ((s (payload 3 20001 5)) ((v z/CCtx) (forged 513584 0)) (foreign (and (not (cc/cctx-valid? v)) (fx= (z/cctx-compressed-len v) 0) (fx= (u8-vec-len (z/cctx-output v)) 0)))
+         ((x z/CCtx) (z/compress-into-cctx! v s 0 (len s) 3)) (replaced (check-context x s 3 "forged context")))
+    (need (and foreign replaced (not (cc/cctx-valid? (forged 48641 (fx- (cc/tab-base) 1)))) (cc/cctx-valid? (forged 48640 (cc/tab-base)))) "forged context")))
+
+;; Appends one frame, from a context of its own, for every fsz bytes of s[p..hi).
+(def- own-frames ((s str) (p i64) (hi i64) (fsz i64) (lv i64) (out !strbuf)) -> str
+  (if (fx>= p hi) (strbuf-to-str out)
+    (let ((end (b/min-size hi (fx+ p fsz)))) (own-frames s end hi fsz lv (strbuf-push-str! out (zc/encode-frame s p end lv))))))
+
+;; Spans of n bytes in short frames, as (n frame-size level), whose 24-bit table positions wrap. The wrap clears whole
+;; tables, but the shared context once held only the part that short frames use. The text repeats every 27 bytes and its
+;; frames therefore every 27 frames.
+(def- wrapped-spans ((cases (list (list i64)))) -> bool
+  (if (null cases) t
+    (let* ((c (car cases)) (n (at c 0)) (fsz (at c 1)) (lv (at c 2)) (s (payload 5 n 0)) (unit (own-frames s 0 (fx* 27 fsz) fsz lv (strbuf-new 65536)))
+           (k (fx/ n (fx* 27 fsz))) (want (cat (b/repeat-pattern unit (fx* k (len unit))) (own-frames s (fx* k (fx* 27 fsz)) n fsz lv (strbuf-new 65536))))
+           (got (zc/encode-span s 0 n fsz lv)) (label (cat "wrapped span of " (str n) " L" (str lv))))
+      (and (need (equal got want) label) (need (equal s (want-ok (z/decompress got) label)) (cat label " decode")) (wrapped-spans (cdr cases))))))
 
 ;; Two slices of one string in one context must give the frames of their copies at a level of every match finder.
 (def- slice-reuse ((levels (list i64))) -> bool
@@ -441,8 +483,8 @@
 
 ;; Isolates the compression corpus sweep so its context does not stay live during parallel execution.
 (def- scan-cases () -> bool
-  (let* (((x z/CCtx) (small-sweep (z/make-cctx 3) 0))
-         ((x1 z/CCtx) (boundary-sweep x (list 131071 131072 131073 262144 1048575 1048576 1048577)))
+  (let* (((x z/CCtx) (plain-frames (short-tables (small-sweep (z/make-cctx 3) 0) 511) (list 1 3 5 11 16)))
+         ((x1 z/CCtx) (boundary-sweep x (list 131071 131072 131073 131103 131104 131145 131146 262144 1048575 1048576 1048577)))
          ((x3 z/CCtx) (check-levels x1 (many-seqs 0 (strbuf-new 65536)) 1 19 "many sequences"))
          ((x4 z/CCtx) (carryover x3))
          ((x5 z/CCtx) (reuse-fuzz x4 0 400 20261226))
@@ -463,7 +505,9 @@
 (def main () -> str
   (let ((s (cat (payload 2 200000 8) (payload 0 100000 8) (payload 5 90000 8) (payload 4 130001 8))))
     (if (and (scan-cases)
-             (api-contract) (cctx-contract) (slice-reuse (list 1 3 4 7 10 16)) (long-matches 1) (checksum) (par-contract)
+             (api-contract) (cctx-contract) (forged-contract)
+             (wrapped-spans (list (list 16777344 64 1) (list 16780000 73 3) (list 16777216 512 5) (list 16777215 512 12)))
+             (slice-reuse (list 1 3 4 7 10 16)) (long-matches 1) (checksum) (par-contract)
              (par-levels s 65536 (list 0 1 2 3 5 9 10 15 19)) (par-levels s 4096 (list 1 7 19))
              (par-levels s 262144 (list 0 3 12)) (hostile-levels 0) (bomb))
       "ALL_TESTS_PASSED zstd_compress" "FAIL zstd_compress")))
