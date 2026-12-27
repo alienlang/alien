@@ -1,0 +1,437 @@
+;;; tests/crypto/x25519_ladder_state_test.aln -- X25519 ladder on states that need its rare corrections
+;;;
+;;; Run from the repository root: build/alien --strict-types -O2 --lib-dir lib --file tests/crypto/x25519_ladder_state_test.aln --run main
+;;; Each field operation of the ladder ends with a second correction that random points practically never need. The 136
+;;; states below, eight for each place where it can happen (5 to 8 of them distinct), need it in the first step. The
+;;; runtime's ladder (field VM opcode 28) runs from each state with two scalars, and the raw words of u, x2, z2, x3 and z3
+;;; must hash to a digest from an independent model in exact integers. So the hardware leaf and the portable code have to agree bit for bit, not only modulo p.
+;;; Two places cannot be reached: the second borrow of A^2 - B^2, and a carry in the last correction of 121665 E alone.
+;;; Public API checks: every u from p to 2^255 - 1 with and without bit 255, and the low-order points.
+;;; On x86-64 the binary then runs itself with ALIEN_NO_HW_ECC=1, because the CPU flags are read once per process. The last
+;;; line names the code that ran, `path=leaf` or `path=portable`. tests/crypto/run_verify_crypto.aln runs every mode.
+
+(import crypto :as c)
+(import crypto_ecc_vm :as vm)
+(import crypto_field25519 :as f)
+(import result :as res)
+
+;; (place . (SHA-256 of the raw results . eight states as hex integers u x2 z2 x3 z3)).
+(def- groups () -> (list (pair str (pair str str)))
+  (list
+    (cons "x2 + z2"
+      (cons "2014448f902170ad759cb6fcb1be1f1c62718dc3ffd16d794c6096c1adbeaf2a"
+        (cat "9 fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc 1 1 9 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7 1 1 9 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff6 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff6 1 1 9 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc 1 1 9 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa 1 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 1 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffee "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffee 1 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffef "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffef 1 1")))
+    (cons "x2 - z2"
+      (cons "810859b101d0fa19669fddb8730099c560111cb21bd532af9ddd7a216d45fe97"
+        (cat "9 1 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 1 1 9 8 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 1 1 9 8 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 1 1 9 e "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 1 1 9 3 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 1 1 9 8 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 1 1 9 a "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 1 1 9 3 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 1 1")))
+    (cons "x3 + z3"
+      (cons "cd11e01bebd18c493e3a62f7f6603f06d1aa276db355be14b511c2b8f858a763"
+        (cat "9 434b01bf8d61f4100d449354bf060d52e9a411ed5d016686625b885cda7184b2 1 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "1facd112c9845dddaa91e099465dbffe23f86b526a4ec667d41a7d482f584d2d 1 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff3 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "2c6d7ea8c1034a1e2396a2af82c279900152d3538bf15b3c4de458e54ce056b5 1 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "7384373373eee1582f3f22811e56a6ee0291846ebb8103bdbe1c59c8a5526b30 1 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "3d1f0dbf5aa3173e479524ab512971f74eef605d13081dad4ec4265504ebb36f 1 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "58601bfccce597166221be9e12d2f6852a39c602b5897d27a88d0fa4e10a99c2 1 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "6726e8860079b1c4d3211bc99ac40929f5ebfa160bc2d1e38af1f70792c4ac05 1 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "480296bced071fb1de49a93dba5eddee935cd880405c096bec5f26556f56c167 1 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff6 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")))
+    (cons "x3 - z3"
+      (cons "ada87833b3862fdb1bfd29a1205484a3bdd314a4975cf81f95df92f751ad28ca"
+        (cat "9 5e73ae6f9110586d52fff2e88c46c3c0e106588159e6721077cb3be73bc56902 1 b "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "385281a69043732a1ab072aae49e48db4f9e685a2df777ee552a90583a87d270 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "3982b277e9692b9480d43917fa727d7e164bd990ece9ff087d812c8378e8e7a1 1 b "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "5d79e11b20568cb54f2624783813f5b9189c0392246604019b75a890c0dea193 1 11 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "5ed63e64049c07de5a5c6e1a2b4430112c4a11d3970fba1cff515f322affbf66 1 a "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "7f9ba480df327a1f8c10ec79039ecf01617c89f1a36de135b0cb94697f8b6e47 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "3abe3258cd4e35ae957ba586651b42296a2041b9d0a94c395a57bd351ffa8d8c 1 c "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 9 "
+             "7c93335eab5093227385b0a4df9ebe999717b800f85179bb246a8c94e97be884 1 e "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff")))
+    (cons "D * A"
+      (cons "bba948160c32d92a7a5d9ef56c29b3bd793f7bafdbb4a64cbec1c76245d0a199"
+        (cat "9 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcf 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcc 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcf 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd2 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd0 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc8 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc8 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0")))
+    (cons "C * B"
+      (cons "e69ce5559204b4550a8a6b502291faea4dd92c2193e47b53ada36688b3cee433"
+        (cat "9 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc2 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd2 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcc 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd1 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcc 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcd 0 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcd 0")))
+    (cons "A^2"
+      (cons "591e2f8811f9f1847600f22d0ac5d050253c0b4c62e8b16f475464638a095973"
+        (cat "9 ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc7 0 "
+             "24cc3825be49200e6f71d762910ff7515307f020941434b2710e25cfad053c71 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd3 0 "
+             "43a9f7c9d29023014a4f10bc6c078f0b2d4c59213a9cf56dcf5ea52c6810d5fc 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd1 0 "
+             "275741902bbcc13a0283e3e3f038fbbcec1851adf71296b4d41fc1483e5c86d1 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc9 0 "
+             "1b354393d06a920c0205fa2a0328a79a8e8cb961ac307e3e16229dd8188dadd0 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffcf 0 "
+             "6f7e0120e11ff847ce47317b5138dd8b3a3ead0fc0848b04fd57027aee56625b 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffca 0 "
+             "7501f117f079156b22813607d879620c0b627adaf4d40799da7d30cb9a99273b 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc4 0 "
+             "250154a9c87263855009476f881cda34f2cc74e51529f96a64d43db907e4ace1 1 9 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffd0 0 "
+             "164af876277facd584a217682fee5f8f7fa876944f9308bb9c72a165653be10d 1")))
+    (cons "B^2"
+      (cons "a2d17b35d6219e6d6f0c5d9ab252dadde2e08659744ce3627594eec4dd6edeff"
+        (cat "9 0 8 66ae06f25c6d88db8c4e4e0c90f14ae0ee6f09276f0c178ab401279a85df21c2 1 9 0 15 "
+             "68ac05980c44229216a5d110ae8859e82fbe1e26c1ad324cd528214311df981d 1 9 0 15 "
+             "4375b5a7cc7fb543d3de4edf3be40ab785d4d4f878083bd82a2982fcc06d633c 1 9 0 17 "
+             "210b9d734fe6870c8ed4b0f832deeee7eee430a1326fb4320f800ff8b813fc80 1 9 0 7 "
+             "fcb965bcc630f0f7ab879ac13f338c009344b754bc4a4cefe8b183b709c6400 1 9 0 11 "
+             "2e012b2340a316f6a48176b9916ffae881efdae22de8286c8b3400be958502e5 1 9 0 f "
+             "768b1f38130c308e08792aa5e0f3d2c0d4753c7cee285aeef8f9e61097a6c6fc 1 9 0 b "
+             "2ab3da7c3d049c4b8e3fa5b1d5d05cafd63ad4958bbb918ec04cc3de8a110f7f 1")))
+    (cons "DA + CB"
+      (cons "a5eb594484e891758a1d8f61376f84d36884daede482548d7d1490d30894d77a"
+        (cat "9 1 0 fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7 0 9 1 0 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb 0 9 1 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff 0 9 1 0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffee 0 9 1 0 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffb 0 9 1 0 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc 0 9 1 0 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1 0 9 1 0 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff4 0")))
+    (cons "DA - CB"
+      (cons "28b003de47881aba7141a5b92e27b9d30754104889c9e2d4746ab0d96e63bc26"
+        (cat "9 1 0 7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffef "
+             "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffef 9 1 0 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff0 9 1 0 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1 9 1 0 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff3 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff3 9 1 0 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc 9 1 0 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7 9 1 0 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5 9 1 0 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8 "
+             "7ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8")))
+    (cons "(DA + CB)^2"
+      (cons "93467cae6944f132704edb303ed0c4189ef4637c34638c453fcc9f41bd9e2827"
+        (cat "9 1 0 7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe1 0 9 1 0 "
+             "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe7 0 9 1 0 "
+             "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdf 0 9 1 0 "
+             "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe6 0 9 1 0 "
+             "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe1 0 9 1 0 "
+             "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe3 0 9 1 0 "
+             "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe0 0 9 1 0 "
+             "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffdc 0")))
+    (cons "(DA - CB)^2"
+      (cons "d3b96bcfeffcae648e0a9ab94e83f9dc3772099e54e18f53abea522bd8e7e178"
+        (cat "9 1 0 38c79448d1ebd45f1331e54ef6443d31456eae82e98e64db7efaad7765d230a7 8 9 1 0 "
+             "c86c2623d2cc89efb10a933d32d8a1914f61a173268cd197562e4dc8ddf1e9f f 9 1 0 "
+             "12c6391e53b2a56cb650f06c36c68fc4e5fc437e8c9d93847939f9bcb99bf22b 9 9 1 0 "
+             "3b24a21d13490de468a547ca485b7258bf36b9fdd9fe33cede899527b53e5667 8 9 1 0 "
+             "f6b223037d69b786b62222c2bb2d1c9365f1049011154d0791e384f8dbdc42e f 9 1 0 "
+             "28b93b3feaa460abf93a435b73391a2438641ed1285c23691ef4ac0d76be43b4 7 9 1 0 "
+             "62d4e9207299313c69707b1b59eb8a2c7570318b69e9800728821da600a1a99a c 9 1 0 "
+             "44b9914efd9c572956627bc3759789a370b29c021d9d4ed390d30fb0a5bc45b5 4")))
+    (cons "121665 E + AA"
+      (cons "1281f84bfaa7e5fa46524cc1cc635a5a2fb2855a2df71e26d236c62bf42d2e72"
+        (cat "9 81aa2a6c97abbb0152e76aa1252a3657b311d553ebef99396007f779d015f1f3 "
+             "7e55d593685444fead18955edad5c9a84cee2aac141066c69986632d953ed0fd 1 0 9 "
+             "cceb4a3fc402215de81c86d0af05bd733132ac0235fe2c921bc85eb98a22c022 "
+             "3314b5c03bfddea217e3792f50fa428ccecd53fdca01d36dde710477943f73bd 1 0 9 "
+             "9da8dea4ae15b98ba103be0443a93c4cc3c017410a4384cd346facf2a9df9d69 "
+             "6257215b51ea45ab9e6c87fae4137ae4e6c874a528eb1f100579c88ea4ca9e26 1 0 9 "
+             "93a3a6b04e1211a11704b3615cd8b610b09eb0eb123d44c3c45b8c9bd367a439 "
+             "6c5c594fb1edee5ee8fb4c9ea32749ef4f614f14edc2bb3c3ba473642c985b75 1 0 9 "
+             "dea3bb760540c7bd21bdc8dfee8846fd4707aef8090bd3d37410f333fd310e9e "
+             "16438dca17c87ab94ccf19454b639c1ba88aedd5bfda2e66d352c2bc66026a30 1 0 9 "
+             "c0c8359ca1b3733ec7f306bd262f225091bbc3d750a08b4b87795cbb45a9d024 "
+             "3f37ca635e4c8c414fd1106792b99ff88617f1722910efe55c120a6d2d07014f 1 0 9 "
+             "b720e3226ab5a0e6757478cf72a1b8e0ea053c1e54590f7abc29f72eee980190 "
+             "48df1cdd954a5ec0a7cf93f5a49a574966e1ce66dd1b176d407ad611eca51fdf 1 0 9 "
+             "b61c55b4ee919f8feed8a5d3a214b12156e659f00bdbe207b8c3e05b51070dda "
+             "49e3aa4b116e607011275a2c5deb4edea919a60ff4241df8473c1fa4aef8f1b5 1 0")))
+    (cons "z3 * u"
+      (cons "e584481a34e94ffcc30241b0cc136f407ecd667c51ce8603b9905c3daaf70411"
+        (cat "8361d0dcfbcbcfc10c94661fec6e3bbca014862b210a7fb49b04b8c3ebea8eec "
+             "fffffffffffffffffffffffffffffffffffffffffffffffff9dc35b26c3c6300 "
+             "65058d7cfbf7569cbbf737df3eced80513d186b4cb5a9f2e2dfaa9bf2f93023 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffee45b09a171461f "
+             "185c5c661f3a853360907adea36703e0339019304260b38499d594602af489d6 "
+             "e9441b59e17016de746800d518b36d556278dc541305c71e3d2fd499f67d4e25 "
+             "fc6cec61cfbd5f9988259048554e773751224f84d468faf4aa6b022befba8670 "
+             "4c7eae0cfada636696e24e178bebb63bddc39ad8d2ac83e9a7e9d91c401dc368 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffff04f752062ddd0d5 "
+             "6dc32a98d33c3c2ac83b0392f9267f4ddfa2673fe158791af3bbd6fe4d64ea43 "
+             "f46c6d18eadb0cf3ad53917d8cbf728d710f4bfa84816d67c50a43f1db68df12 "
+             "f5586edccdad548e089de51e665d88534351cb9f50836586cb73a3bb772a6639 "
+             "6a395cd31debb1ce4cf24f5658a005c62c9d696025814a48780cccc823cc7b6e "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffd7ebc3a416542fc "
+             "22e995a889b0fb9e1c0538a13821cb70113e0e51659dd41868e944d3a175e191 "
+             "56cd9753faf4dfda1a9e335cd7a165417287bba63631bda3c3ca56bf9cb7c1c4 "
+             "ffffffffffffff10161fdf5b279dfd6d8289dc8089d1a5878e5cd9e12137e0ba "
+             "7116af8a0d7a8bbd17c3fc2bc063afdb5886ab1a3128a9a2d1efb0cecedd472 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff9b "
+             "36f5b8465cf5f95d1f2c2753815398dd15957acf27abaaf3cb64aca50156e45a "
+             "c6ac3b597d1a1584877d3b99b8d587abea125bb4fc0db6f06424e437d30098b0 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffe420c13d9962da "
+             "28cd0dd70a7fa42f558c98dc7459aa4e8b03396cb27560cdeb9940b57564bfe2 "
+             "ffffffffffffff80b6d68c18eb7fcfb6d5f2f2d8eb8edc91db58beea44ed455d "
+             "706a86376c62f46c27987da48a6fa1f3dd3e8b5fa251693d392d16d909d41e8a "
+             "767caa05c9bcdfe97744a2d8e2212baaa646ec219a7465071776ba8d95472299 "
+             "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff29 "
+             "48a4b3c0ac93b2fe78bacd0ec4c767f4263a0b2c25c943abcd1675301c9f7b "
+             "ffffffffffffffb3fe91b3f09cb5b8701df85d1ad254fa5add9e002d1327df7e "
+             "1479756922b945e474b3784cf9f342a0a048a6b7ad4046581057d87f676412e6 "
+             "a8e2f7581cf30f9b5958024590333728557dd097aff45afdbf58c13201c9321c "
+             "fffffffffffffffffffffffffffffffffffffffffffffffffde26bc6f9d8bff4 "
+             "39faafc50d818c942a61c68df49dab91080944467bad14b7d60b093c4329b5b4 "
+             "ffffffffffffff86490a73ccb6417c9f31ac21774476457dde2abc36a2e86cd8 "
+             "40785924bfce601f7d137472ebe7026c923b91292e4d811a69abe3c430aef95b "
+             "df26ca5b1b35e25e20a64fa3f886190e9dd97828b06b6241651758367e409534 "
+             "fffffffffffffffffffffffffffffffffffffffffffffffff0404f5d3532e519 "
+             "17656118ac5936cef87b80cae31ea25b01d642011eaa0f8b15406bdb36f96496 "
+             "fa75059c119077fec81b1f2150546c5f4de1cfd8bb23c9eebeb9cf9281aafbda "
+             "391b48a7ea9c028d164a55373ef7a22f439bdbdd4e7636c11d6be655bdcac49")))
+    (cons "AA * BB"
+      (cons "5a5dfa6d0e53d57c9bafea961222b1886b47754f7bca06ce2062705139113682"
+        (cat "9 fb2f7c9d3da14a12e04c976223df5e4d5993557e0172a0bfa6c202fd738e64e0 "
+             "37a27493d1608621238aae4987f8c14e8d02b8754417d6517ad6067ce8702d3 1 0 9 "
+             "f239188cf32dcfb0eddbc61ddff237ed05f875a7a7cb73bc2047c1a0a0bf84d7 "
+             "62530fc0a6c500cd88518bfc37b4a50ab67b79e6c72ce030941850955c503bc 1 0 9 "
+             "82e460b9997f89aface65920ba48b7dea1e4fdbb9d34da40e7be7958ee52d7e8 "
+             "7d1b9f46668075ebb1997eca5496af46d97a1770dcb290b0cbfec089ace4d6d1 1 0 9 "
+             "af07843df96cc1550682d3beab7831ffaad5c3505bed27a9517a9a352832575e "
+             "50f87bc206933e7bc111367beb211573f66475e126c42f55d39374e973a54535 1 0 9 "
+             "9d9c2ef08b7636b2a3dbb355ae89a3c0a908024ee1134b77173521a0b6b3341e "
+             "6263d10f7489c93ec8cc85fa67f5e33343049c154899cd5a5b2a84d1a6c6bd77 1 0 9 "
+             "e56f4b6e54cc1c956f4cc4525743fc37100c81d1677d503ee5cb4c4e2e7515da "
+             "1a90b491ab33e33bea33f2ff73d8994cc4a8e18c98d3dadfbfdaba6cc51cfc6f 1 0 9 "
+             "92d29621947835983099d7c8ab039bb38dbf7db482869f21a8fb906f8b161ecf "
+             "5eee566d73567f7b06cd555b136b7c7eb97b4aa8fd0841f856f20b37003c7f48 1 0 9 "
+             "ee77d8a4ac4992bff1b4b0988a5c774f39353a7af9bdcc5a35791952854bf41f "
+             "1188275b53b66c54abd76a7cfbc1d96fc4ee646bb97e61c53fabcfc824d44f68 1 0")))
+    (cons "E * T"
+      (cons "b4c88fbbdaf0fcda7cd9ccabe81c40996b5b96ebceac6c7cb4e67318c31da349"
+        (cat "9 fcd467c1fccf07db8e78a2594ea7e344ccc50ea9847dabe6cd68448445e8fa71 "
+             "32b983e0330f82471875da6b1581cbb333af1567b82541925e63d5f1e4abc13 1 0 9 "
+             "d9268f0ef487baf919c2c773120355a00338391752f981c4278bec697243aac9 "
+             "26d970f10b7844c2148f83d6ada05b3e4f09fe33df6d23c4cefe938c7ac50bcb 1 0 9 "
+             "81c7d82a733ba205af74261673b42946368df31ae97713aec6b7cbd161428ed3 "
+             "7e3827d58cc45dfa508bd9e98c4bd6b9c9720ce51688ec513948342e9ebd70f8 1 0 9 "
+             "d48b261b430db15f01d5f36bcb8138e7c194948b8f1c10df62d58b32c38e8a32 "
+             "267c5f8e7fcc42778d88f7ed3a3cdfdf47b5dfe0acbbc164d754e0c8e99ed8b8 1 0 9 "
+             "f11494f75c3c4f74e213cd4113d551c14e778d0080a8ac41957066bbc2024484 "
+             "eeb6b08a3c3afa34992fa63630aa254bfbc515fd8c5aa5a2a246eb1b4af55bb 1 0 9 "
+             "970dd3d99a549c6cafadb95f154274eaa8da67673969f9b3476bbf65d180d7d1 "
+             "68f22c2665ab6393505246a0eabd8b1557259898c696064cb894409a2e7f27b5 1 0 9 "
+             "a477734f73702e20795b911f686bb2b3809daa56d69bfca0a2053a523ba7e178 "
+             "5b888cb08c8fd1df86a46ee097944d4c7f6255a92964035f504ddaae3a4eadff 1 0 9 "
+             "fc9b593ccacf47d7106efa34173c47fb9adb0d4f2253b6d789258fa46948e439 "
+             "364a6c33530b81504c006df596ce632153eb235bf127371d98a560924057288 1 0")))
+    (cons "121665 E, then + AA"
+      (cons "3d7bab1f5e78fa01756b7f97ccd8492efe45469728e0a8f2501b76815687a6d3"
+        (cat "9 b7796a95eebe91ecbd4587f632021cfbba3f307cf2d529f9163796914ff45696 "
+             "4886956a11416e1342ba7809cdfde30445c0cf830d2ad606e9c8696eb00ba93f 1 0 9 "
+             "c2745220ef3d2420916515cceb64912a8ed4b5a720681bed56cee76765b6312e "
+             "3d8baddf10c2dbdf6e9aea33149b6ed5712b4a58df97e412a93118989a49cea8 1 0 9 "
+             "b7796a95eebe91ecbd4587f632021cfbba3f307cf2d529f9163796914ff45696 "
+             "4886956a11416e1342ba7809cdfde30445c0cf830d2ad606e9c8696eb00ba93f 1 0 9 "
+             "bd94662f49d068a0ea9a23516a6bf6e8dd697aa5d027e8b2498009f3eef35159 "
+             "426b99d0b62f975f1565dcae959409172296855a2fd8174db67ff60c110cae7f 1 0 9 "
+             "f9287114bdb600c38ffc09801c4a9858dcb14b1f68dc8569bd2c01f07df6af52 "
+             "6d78eeb4249ff3c7003f67fe3b567a7234eb4e097237a9642d3fe0f82095083 1 0 9 "
+             "b8a94f1a09dd0dc7a561eabe1a8851f13aab9f9737ba6b2bf1be05cec1d1e43b "
+             "4756b0e5f622f2385a9e1541e577ae0ec5546068c84594d40e41fa313e2e1b99 1 0 9 "
+             "e0fb2637e0f5cfb7bba5b85dd47096f53d6137a7b7368cb56acc28fd61f6bacb "
+             "1f04d9c81f0a3048445a47a22b8f690ac29ec85848c9734a9533d7029e094509 1 0 9 "
+             "9152d0a439bcdc3f21315e17b2779d9e626fffb01ec9ebfbe41a62742fd10813 "
+             "6ead2f5bc64323c0decea1e84d8862619d90004fe13614041be59d8bd02ef7c1 1 0")))))
+
+;; Decode an even-length hex string.
+(def- hx ((h str)) -> str
+  (match (c/hex-decode h) ((res/Ok b) b) ((res/Err e) (error e))))
+
+;; `n` copies of `x`.
+(def- rep ((x str) (n i64) (acc str)) -> str (if (fx= n 0) acc (rep x (fx- n 1) (cat acc x))))
+
+;; Reverse the bytes of b[0..i).
+(def- rev-bytes ((b str) (i i64) (sb !strbuf)) -> str
+  (if (fx= i 0) (strbuf-to-str sb) (rev-bytes b (fx- i 1) (strbuf-push-byte! sb (byte b (fx- i 1))))))
+
+;; 32 little-endian bytes of a hex integer below 2^256.
+(def- word256 ((h str)) -> str (rev-bytes (hx (cat (rep "0" (fx- 64 (len h)) "") h)) 32 (strbuf-new 32)))
+
+;; Program with data slot 0 = 121665. The five slots after it are appended per state: u, x2, z2, x3, z3.
+(def- progs () -> (list (pair sym (list int)))
+  (list (cons 'p (list (vm/ecc-w 0 'ldc 0 1 0 0 0) (vm/ecc-w 0 'ldc 4 2 0 0 0) (vm/ecc-w 0 'ldc 8 3 0 0 0)
+                       (vm/ecc-w 0 'ldc 12 4 0 0 0) (vm/ecc-w 0 'ldc 16 5 0 0 0) (vm/ecc-w 0 'ldc 56 0 0 0 0)
+                       (vm/ecc-w 0 'x25519-ladder 0 60 0 0 0)))))
+(defmacro prog-code () (vm/ecc-assemble (progs) (list (cons 'a24 '(121665)))))
+
+;; Append the 160 raw bytes of lanes 0..19.
+(def- push-lanes ((v i64-vec) (i i64) (sb !strbuf)) -> !strbuf
+  (if (fx= i 20) sb (push-lanes v (fx+ i 1) (strbuf-push-u64! sb (at v i)))))
+
+;; Put the 32 scalar bytes into lanes 60..67.
+(def- put-scalar ((v !i64-vec) (k str) (i i64)) -> !i64-vec
+  (if (fx= i 8) v (put-scalar (put v (fx+ 60 i) (bytes-u32-at k (fx* 4 i))) k (fx+ i 1))))
+
+;; Raw u, x2, z2, x3, z3 after the ladder from the 160-byte state st with scalar k.
+(def- ladder ((st str) (k str)) -> i64-vec
+  (i64-vec-ecc (put-scalar (i64-vec-make 68 0) k 0) (cat (prog-code) st) 0 7))
+
+;; Two scalars, not clamped: 0, and one with bits 0 and 254 set.
+(def- scalar-b () -> str (word256 "5bf0a8b1457695355fb8ac404e7a79e3b1738b079c5a6d2b53c26c8228c867f7"))
+
+;; Append the results of the states in ws (five integers each).
+(def- run-states ((ws (list str)) (sb !strbuf)) -> str
+  (if (null ws) (strbuf-to-str sb)
+    (let* ((st (bytes-concat (map-list word256 (take5 ws 5))))
+           ((sb1 !strbuf) (push-lanes (ladder st (rep (bytes-byte 0) 32 "")) 0 sb))
+           ((sb2 !strbuf) (push-lanes (ladder st (scalar-b)) 0 sb1)))
+      (run-states (drop5 ws 5) sb2))))
+
+;; The words of t from position i on, separated by one space.
+(def- words ((t0 str) (i i64) (acc (list str))) -> (list str)
+  (let ((e (string-find t0 " " i)))
+    (if (fx< e 0) (reverse (cons (sub t0 i (len t0)) acc)) (words t0 (fx+ e 1) (cons (sub t0 i e) acc)))))
+
+;; First n elements of xs, and the rest.
+(def- take5 ((xs (list str)) (n i64)) -> (list str) (if (fx= n 0) nil (cons (car xs) (take5 (cdr xs) (fx- n 1)))))
+(def- drop5 ((xs (list str)) (n i64)) -> (list str) (if (fx= n 0) xs (drop5 (cdr xs) (fx- n 1))))
+(def- map-list ((g (fn (str) str)) (xs (list str))) -> (list str) (if (null xs) nil (cons (funcall g (car xs)) (map-list g (cdr xs)))))
+
+;; Names of the groups whose digest differs.
+(def- bad-groups ((gs (list (pair str (pair str str)))) (acc (list str))) -> (list str)
+  (if (null gs) acc
+    (let* ((g (car gs)) (d (c/hex-encode (sha256 (run-states (words (cdr (cdr g)) 0 nil) (strbuf-new 2560))))))
+      (bad-groups (cdr gs) (if (equal d (car (cdr g))) acc (cons (car g) acc))))))
+
+;; 32-byte u = p + i with bit 255 = top; p = 2^255 - 19 ends in ed ff .. ff 7f.
+(def- u-p ((i i64) (top i64)) -> str
+  (cat (bytes-byte (fx+ 237 i)) (cat (rep (bytes-byte 255) 30 "") (bytes-byte (fxor 127 top)))))
+
+;; True when every u = p + i gives the result of u = i, with and without bit 255.
+(def- alias-ok ((k str) (i i64)) -> bool
+  (if (fx= i 19) t
+    (let ((want (f/x25519-raw k (cat (bytes-byte i) (rep (bytes-byte 0) 31 "")))))
+      (and (equal want (f/x25519-raw k (u-p i 0))) (equal want (f/x25519-raw k (u-p i 128))) (alias-ok k (fx+ i 1))))))
+
+;; The low-order u of order 8, little-endian.
+(def- order8 () -> (list str)
+  (list "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157"))
+
+;; True when b with bit 255 = 0 and = 1 is refused as a low-order point.
+(def- refused ((k str) (b str)) -> bool
+  (and (refused1 k b) (refused1 k (cat (sub b 0 31) (bytes-byte (fxor (byte b 31) 128))))))
+(def- refused1 ((k str) (b str)) -> bool
+  (match (c/x25519 k b) ((res/Ok _) nil) ((res/Err e) (equal e "crypto: low-order point"))))
+
+;; Every u below 2^255 that gives an all-zero result: 0, 1, p - 1, p, p + 1 and the two of order 8. Bit 255 is ignored.
+(def- low-order-ok ((k str)) -> bool
+  (and (refused k (rep (bytes-byte 0) 32 "")) (refused k (cat (bytes-byte 1) (rep (bytes-byte 0) 31 "")))
+       (refused k (u-p -1 0)) (refused k (u-p 0 0)) (refused k (u-p 1 0))
+       (refused k (hx (nth 0 (order8)))) (refused k (hx (nth 1 (order8))))))
+
+;; True when lanes i..55 of v are zero.
+(def- zero-lanes ((v i64-vec) (i i64)) -> bool (or (fx= i 56) (and (= (at v i) 0) (zero-lanes v (fx+ i 1)))))
+
+;; The code that runs the ladder here. Lanes 20..55 are scratch: they start as zero, the leaf does not touch them, and the
+;; portable code leaves its last sums and products there. The state is the usual start for u = 9.
+(def- path-name () -> str
+  (if (zero-lanes (ladder (bytes-concat (map-list word256 (list "9" "1" "0" "9" "1"))) (scalar-b)) 20)
+    "path=leaf" "path=portable"))
+
+;; Run every check in this process: labels of the failures.
+(def- failures () -> (list str)
+  (let* ((k (sha256 "x25519 ladder states"))
+         (f0 (bad-groups (groups) nil))
+         (f1 (if (alias-ok k 0) f0 (cons "u from p to 2^255 - 1" f0))))
+    (if (low-order-ok k) f1 (cons "low-order points" f1))))
+
+;; Run this binary again with the hardware leaves off: "" when it passed or is not needed (ELF machine is not x86-64),
+;; else its output.
+(def- portable-run () -> str (!io !fs-ro !exec)
+  (let ((exe (car (sys-argv))) (args (cli-args)))
+    (cond
+      ((and (not (null args)) (equal (car args) "portable")) "")
+      ((not (fx= (byte (read-file exe) 18) 62)) "")
+      (t (let ((r (sys-exec (list "/usr/bin/env" "ALIEN_NO_HW_ECC=1" exe "--call" "main" "--" "portable") "")))
+           (if (and (fx= (car r) 0) (fx>= (string-find (cadr r) "X25519_LADDER_STATES_PASSED 21 checks, path=portable" 0) 0)) ""
+             (cat "portable run: rc=" (str (car r)) " " (cadr r))))))))
+
+(def main () -> str (!io !fs-ro !exec)
+  (let* ((fs (failures)) (p (portable-run)))
+    (if (and (null fs) (equal p "")) (progn (print (cat "X25519_LADDER_STATES_PASSED 21 checks, " (path-name))) "ALL_TESTS_PASSED")
+      (error (cat "FAIL " (string-join fs ", ") " " p)))))

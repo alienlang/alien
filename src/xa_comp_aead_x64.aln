@@ -2137,16 +2137,21 @@
 (def- xa-ecc-store4 (acc base)
   (xa-aead-stq (xa-aead-stq (xa-aead-stq (xa-aead-stq acc 7 0 base) 7 8 (+ base 1)) 7 16 (+ base 2)) 7 24 (+ base 3)))
 
+;; [rdi] = r8..r11 + 38 r12, folded below 2^256 (rdx = 38 and rax = 0 on entry; clobbers rcx and rbp).
+(def- xa-ecc-fold-r12 (acc)
+  (xa-ecc-store4
+    (xa-asm (xa-aead-mulx acc 5 1 12) (add-rr 8 1) (adc-rr 9 0) (adc-rr 10 0) (adc-rr 11 0) (sbb-rr 1 1) (and-ri 1 38)
+      (add-rr 8 1))
+    8))
+
 ;; [rdi] = r8..r11 + 38 r12..r15, folded below 2^256.
 (def- xa-ecc-red25519 (acc)
   (let* ((a0 (xa-asm acc (mov-ri 2 38) (xor-rr 0 0)))
          (a1 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a0 5 1 12) 102 8 1) 243 9 5))
          (a2 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a1 5 1 13) 102 9 1) 243 10 5))
          (a3 (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a2 5 1 14) 102 10 1) 243 11 5))
-         (a4 (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a3 12 1 15) 102 11 1) 243 12 0) 102 12 0))
-         (a5 (xa-asm (xa-aead-mulx a4 5 1 12) (add-rr 8 1) (adc-rr 9 0) (adc-rr 10 0) (adc-rr 11 0)
-               (sbb-rr 1 1) (and-ri 1 38) (add-rr 8 1))))
-    (xa-ecc-store4 a5 8)))
+         (a4 (xa-ecc-adx (xa-ecc-adx (xa-ecc-adx (xa-aead-mulx a3 12 1 15) 102 11 1) 243 12 0) 102 12 0)))
+    (xa-ecc-fold-r12 a4)))
 
 ;; One `T_lo`-only Montgomery step on `r8..r11` with `mulx p3` (`rsi = p3`): rotates `(t0,t1,t2,t3)` with zero
 ;; dependency on `r12..r15` and zero overflow in `adc $0, t0` (`hi(m*p3) <= 2^64 - 2^32`). 9 instructions per step.
@@ -2623,6 +2628,53 @@
          (a7 (xa-ecc-run-seq a6 0 320 328 '((mul (p . 96) 128 224)))))
     (xa-ecc-fused-exit (xa-asm a7 (label ".Leda_d")) 352 11)))
 
+;; [rsp + d] = 121665 * [rsp + a] + [rsp + b] mod 2p, below 2^256: the sum is below 121666 * 2^256, so its fifth word
+;; is at most 121665 (clobbers rax, rcx, rdx, rbp, rdi and r8..r12).
+(def- xa-ecc-a24-add (acc d a b)
+  (let* ((a0 (xa-aead-mulx-m (xa-asm acc (lea-rm 7 4 d) (mov-ri 2 121665)) 9 8 4 a))
+         (a1 (xa-asm (xa-aead-mulx-m a0 10 1 4 (+ a 8)) (add-rr 9 1)))
+         (a2 (xa-asm (xa-aead-mulx-m a1 11 1 4 (+ a 16)) (adc-rr 10 1)))
+         (a3 (xa-aead-adc-ri8 (xa-asm (xa-aead-mulx-m a2 12 1 4 (+ a 24)) (adc-rr 11 1)) 12 0))
+         (a4 (xa-aead-gm (xa-aead-gm a3 '(3) 8 4 b nil) '(19) 9 4 (+ b 8) nil))
+         (a5 (xa-aead-adc-ri8 (xa-aead-gm (xa-aead-gm a4 '(19) 10 4 (+ b 16) nil) '(19) 11 4 (+ b 24) nil) 12 0)))
+    (xa-ecc-fold-r12 (xa-asm a5 (mov-ri 2 38) (xor-rr 0 0)))))
+
+;; Store rax to the 64-bit stack words [rsp + off, rsp + end).
+(def- xa-ecc-fill-rax (acc off end)
+  (if (>= off end) acc (xa-ecc-fill-rax (xa-aead-stq acc 4 off 0) (+ off 8) end)))
+
+;; Emit `rt_x25519_ladder_hw(rdi = sb, rsi = k)`: the 255 steps of the RFC 7748 ladder and the final swap on
+;; u = [sb], (x2, z2, x3, z3) = [sb + 32 .. sb + 159], all below 2^256 and congruent mod p, for bits 254..0 of the 32-byte
+;; k. Reads and writes nothing else of sb; returns 1. The results have the same bits as those of the portable
+;; `rt_w1d_ecc_x25519_ladder`: a product, square or sum that folded a carry is at least 38, and all results are below
+;; 2^256 = 2p + 38. This holds for S = 121665 E + AA too, which is folded once here and in two steps there: below 2^256
+;; both give S, else both results are at least 38 and equal mod 2p, so they are the same.
+;; Stack: x2 0, z2 32, x3 64, z3 96, u 128, A 160, B 192, C 224, D 256, AA 288, BB 320, DA 352, CB 384, E 416,
+;; 121665 E + AA 448, k 480, sb 512, bit index 520, previous bit 528. All of it is wiped.
+(def- xa-rt-x25519-ladder-onto (acc)
+  (let* ((lp ".Lx25519_lp")
+         (a0 (xa-asm acc (label "rt_x25519_ladder_hw") (push 3) (push 5) (push 12) (push 13) (push 14) (push 15)
+               (sub-ri 4 536) (mov-mr 4 512 7) (mov-mr 4 520 6)))
+         (a1 (xa-asm (xa-ecc-run-seq a0 0 512 520
+                       '((copy 128 (p . 0)) (copy 0 (p . 32)) (copy 32 (p . 64)) (copy 64 (p . 96)) (copy 96 (p . 128))
+                         (copy 480 (q . 0))))
+               (mov-ri 0 254) (mov-mr 4 520 0) (xor-rr 0 0) (mov-mr 4 528 0) (label lp)
+               ;; r8 = bit rcx of k, rax = -(bit xor previous bit).
+               (mov-rm 1 4 520) (mov-rr 0 1) (shr-ri 0 6) (shl-ri 0 3) (lea-rm 2 4 480) (add-rr 0 2) (mov-rm 8 0 0)
+               (shr-rcl 8) (and-ri 8 1) (mov-rm 0 4 528) (mov-mr 4 528 8) (xor-rr 0 8) (neg-r 0)))
+         (a2 (xa-ecc-run-seq (xa-ecc-cswap4 (xa-ecc-cswap4 a1 0 64 0) 32 96 0) 0 512 512
+               '((add 160 0 32) (sub 192 0 32) (add 224 64 96) (sub 256 64 96) (mul 352 256 160) (mul 384 224 192)
+                 (sqr 288 160) (sqr 320 192) (add 64 352 384) (sub 96 352 384) (sqr 64 64) (sqr 96 96) (sub 416 288 320))))
+         (a3 (xa-asm (xa-ecc-run-seq (xa-ecc-a24-add a2 448 416 288) 0 512 512
+                       '((mul 96 96 128) (mul 0 288 320) (mul 32 416 448)))
+               (mov-rm 0 4 520) (sub-ri 0 1) (mov-mr 4 520 0) (jcc "ns" lp) (mov-rm 0 4 528) (neg-r 0)))
+         (a4 (xa-ecc-run-seq (xa-ecc-cswap4 (xa-ecc-cswap4 a3 0 64 0) 32 96 0) 0 512 512
+               '((copy (p . 32) 0) (copy (p . 64) 32) (copy (p . 96) 64) (copy (p . 128) 96)))))
+    ;; Wipe with general registers, set the result, then only `add rsp`, the pops and `ret`.
+    (xa-asm (xa-ecc-fill-rax (xa-asm a4 (xor-rr 0 0)) 0 536)
+      (xor-rr 1 1) (xor-rr 2 2) (xor-rr 6 6) (xor-rr 7 7) (xor-rr 8 8) (xor-rr 9 9) (xor-rr 10 10) (xor-rr 11 11)
+      (mov-ri 0 1) (add-ri 4 536) (pop 15) (pop 14) (pop 13) (pop 12) (pop 5) (pop 3) (ret))))
+
 ;; One AVX2 masked-scan loop body for `c` 32-byte slots (2 or 3): masks `[rsi + 32*s]` by `ymm3` into `ymm(s)`.
 (def- xa-ecc-lkp-body (acc c lp)
   (let* ((a0 (xa-asm acc (label lp) (mov-rr 10 9) (xor-rr 10 8) (mov-rr 11 10) (neg-r 11) (or-rr 10 11)
@@ -2664,12 +2716,13 @@
 ;; True when the field VM is present in the shaken runtime routine set `rt-names`.
 (def xa-rt-ecc-needed-p (rt-names) (not (null (xa-sb-has-p "rt_w1d_ecc_hw_flags" rt-names))))
 
-;; Emit the ECC probe, eight field arithmetic leaves, four fused point-op leaves, the AVX2 lookup leaf, and the P-384 leaves.
+;; Emit the ECC probe (3 = field, point and lookup leaves, 4 = the X25519 ladder), eight field arithmetic leaves, four
+;; fused point-op leaves, the X25519 ladder, the AVX2 lookup leaf, and the P-384 leaves.
 (def xa-rt-ecc-x64-ir ()
   (xa-append-fast
     (reverse
       (xa-rt-ecc-lookup-onto
-        (xa-rt-ed-add-onto
+        (xa-rt-x25519-ladder-onto (xa-rt-ed-add-onto
           (xa-rt-ed-dbl-onto
             (xa-rt-p256-madd-onto
               (xa-rt-p256-dbl-onto
@@ -2679,12 +2732,12 @@
                       (xa-rt-ecc-addsub-onto
                         (xa-rt-ecc-sq-onto
                           (xa-rt-ecc-mul-onto
-                            (xa-rt-ecc-sq-onto (xa-rt-ecc-mul-onto (xa-rt-env-cpuid-probe-onto nil "rt_ecc_hw_probe" ".Lecp_" '(1162431553 1330536270 1599555679 1027818309) 524576 1 3 0 0) "rt_fe25519_mul_hw" 0)
+                            (xa-rt-ecc-sq-onto (xa-rt-ecc-mul-onto (xa-rt-env-cpuid-probe-onto nil "rt_ecc_hw_probe" ".Lecp_" '(1162431553 1330536270 1599555679 1027818309) 524576 1 7 0 0) "rt_fe25519_mul_hw" 0)
                               "rt_fe25519_sq_hw" 0)
                             "rt_p256_mont_mul_hw" 1)
                           "rt_p256_mont_sq_hw" 1)
                         "rt_fe25519_add_hw" 0 nil)
                       "rt_fe25519_sub_hw" 0 t)
                     "rt_p256_add_hw" 1 nil)
-                  "rt_p256_sub_hw" 1 t)))))))
+                  "rt_p256_sub_hw" 1 t))))))))
     (xa-rt-p384-x64-ir)))
