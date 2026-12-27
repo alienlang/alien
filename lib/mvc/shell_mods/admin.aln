@@ -641,9 +641,15 @@
           (t (let* ((cs (col-names (cdr o) (str k))) (dup (first-dup-of cs)))
                (if (null dup) (parse-table-opts nm (cdr opts) (put acc k cs)) (adm-err (cat "duplicate column " dup " in " (str k))))))))))
 
+  ;; Track the last duplicate seen while walking reversed input so the leftmost duplicate wins in O(N).
+  (def- first-dup-rev (rxs seen dup)
+    (if (null rxs) dup
+      (let ((x (car rxs)))
+        (if (has seen x) (first-dup-rev (cdr rxs) seen x) (first-dup-rev (cdr rxs) (put seen x t) dup)))))
+
   ;; First element of xs that occurs again later in xs, or nil.
   (def- first-dup-of (xs)
-    (cond ((null xs) nil) ((member (car xs) (cdr xs)) (car xs)) (t (first-dup-of (cdr xs)))))
+    (first-dup-rev (reverse xs) (map) nil))
 
   ;; Parse (:table N opts...).
   (def- parse-table (cl)
@@ -654,11 +660,13 @@
 
   ;; Parse the clauses into a map keyed by clause keyword (:tenant is an alias of :scope; :before and :table repeat).
   (def- parse-clauses (cls acc)
-    (if (null cls) acc
+    (if (null cls)
+      (let ((a1 (if (has acc ':before) (put acc ':before (reverse (get acc ':before))) acc)))
+        (if (has a1 ':table) (put a1 ':table (reverse (get a1 ':table))) a1))
       (let* ((c (car cls)) (k (if (pairp c) (car c) nil)))
         (cond
-          ((eq k ':before) (parse-clauses (cdr cls) (put acc ':before (append (get-or acc ':before nil) (list c)))))
-          ((eq k ':table) (parse-clauses (cdr cls) (put acc ':table (append (get-or acc ':table nil) (list (parse-table c))))))
+          ((eq k ':before) (parse-clauses (cdr cls) (put acc ':before (cons c (get-or acc ':before nil)))))
+          ((eq k ':table) (parse-clauses (cdr cls) (put acc ':table (cons (parse-table c) (get-or acc ':table nil)))))
           ((member k '(:deps :services :role :guard :scope :tenant :audit-table-id :step-up :base))
            (let ((k2 (if (eq k ':tenant) ':scope k)))
              (if (has acc k2) (adm-err (cat "duplicate clause " (str k))) (parse-clauses (cdr cls) (put acc k2 (cdr c))))))
