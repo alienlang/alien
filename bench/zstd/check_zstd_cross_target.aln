@@ -1,0 +1,1076 @@
+#!/usr/bin/env alien-run
+;;; Cross-target Zstandard profiler: optimizer fallbacks, IR verification, standalone
+;;; binary sizes, live SHA-256 parity and warm allocation, across every landed Zstd module.
+;;;
+;;; The profiler owns no codec logic of its own. It writes small callers and workers into a
+;;; temporary directory, compiles them with build/alien, and measures what the compiler and
+;;; the compiled programs actually do. Nothing under lib/ changes, and no size or digest is
+;;; copied from an earlier run.
+;;;
+;;; Four sections run by default:
+;;;   opt    Every Zstd library module compiled directly, so its own functions are the
+;;;          checked set rather than a tiny main wrapper. Each module runs whole and again
+;;;          with --opt-notes-fn naming its hot kernels, under --fail-on-opt-fallback on
+;;;          x86-64 and aarch64-linux, plus a real -O2 --verify-ir object build. Some modules
+;;;          carry real fallbacks today, and the profiler pins those exact ceilings instead
+;;;          of pretending they are zero. A positive control proves the gate can trip.
+;;;   size   Standalone sizes for the two stateless decoders, the checked validator and the
+;;;          two encoders. Decoder binaries also get scanned for encoder symbols, with a
+;;;          positive control on every scan so an empty name table cannot pass quietly.
+;;;   parity Seven frames decoded by x86-64, aarch64 under qemu, compact wasm32 under node
+;;;          and the system zstd CLI. Stateless and workspace digests must agree everywhere.
+;;;   alloc  Warm allocation at -O1, -O2 and -Os. Identical setup, then zero rounds against
+;;;          many, so equal counters mean exactly 0 B per round.
+;;;
+;;; Usage: check_zstd_cross_target.aln [--only opt|size|parity|alloc]
+;;;                                     [--qemu PATH] [--node PATH] [--zstd PATH]
+;;; Tools otherwise come from PATH, and the environment reaches them unchanged, which is
+;;; how a qemu that needs LD_LIBRARY_PATH gets it. Missing parity tools print [SKIP] and
+;;; the run exits 77 rather than claiming a pass it did not earn.
+
+(import sh :as sh)
+(import str :as s)
+(import crypto :as crypto)
+
+;; Where the compiler, library and scratch directory are, threaded through every section.
+(struct Ctx (root str) (alien str) (lib str) (work str))
+
+;; One standalone caller: what to call it, its source, a symbol that must survive, and
+;; whether encoder symbols in it would be a leak.
+(struct Entry (name str) (source str) (needle str) (decoder bool))
+
+;; One size configuration, as the flags a caller would pass.
+(struct Config (label str) (flags (list str)) (obj bool))
+
+;; One allocation phase in the generated worker, with its iteration count pre-padded so
+;; the baseline and the long run get command lines of identical length.
+(struct Phase (name str) (id i64) (iters str))
+
+;; Command-line choices. An empty tool path means "look on PATH".
+(struct Opts (only str) (qemu str) (node str) (zstd str))
+
+;; Skips travel through the failure count at this offset, so a run can finish every section
+;; it is able to run and still refuse to call itself a pass at the end.
+(def- skip-mark () -> i64 100000)
+
+;; Prints one check and returns 0 or 1, so sections simply add their results together.
+(def- report ((ok bool) (name str) (detail str)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") name
+                (if (fx> (len detail) 0) (cat " -- " detail) "")))
+    (if ok 0 1)))
+
+;; Runs a command with the given stdin and returns its exit code, stdout and stderr.
+(def- run ((argv (list str)) (stdin str)) -> (tuple i64 str str) !exec
+  (sh/exec-cmd argv stdin))
+
+;; Compiles src to out with flags, writing a relocatable object when obj stands and an
+;; executable otherwise.
+(def- compile ((c Ctx) (flags (list str)) (src str) (out str) (obj bool)) -> (tuple i64 str str) !exec
+  (run (append (list (ctx-alien c)) (append flags (list "--lib-dir" (ctx-lib c) "--file" src
+                                                        (if obj "--out-obj" "--bin") out)))
+       ""))
+
+;; The first line of a compiler complaint, which is usually the useful one.
+(def- first-line ((t str)) -> str
+  (let* ((u (s/trim t)) (p (string-find u "\n" 0))) (if (fx< p 0) u (sub u 0 p))))
+
+;; Reads the unsigned integer that follows key, or -1 when the key or its digits are absent.
+(def- int-after ((t str) (key str)) -> i64
+  (let ((p (string-find t key 0)))
+    (if (fx< p 0) -1 (digits t (fx+ p (len key)) -1))))
+
+;; Folds decimal digits from p into acc, keeping -1 until a digit actually appears.
+(def- digits ((t str) (p i64) (acc i64)) -> i64
+  (if (or (fx>= p (len t)) (fx< (byte t p) 48) (fx> (byte t p) 57)) acc
+    (digits t (fx+ p 1) (fx+ (fx* (if (fx< acc 0) 0 acc) 10) (fx- (byte t p) 48)))))
+
+;; The value of a space-separated key=value field, or "" when the field is missing.
+(def- field ((line str) (key str)) -> str
+  (let* ((pat (cat " " key "=")) (p (string-find line pat 0)))
+    (if (fx< p 0) ""
+      (let* ((q (fx+ p (len pat))) (e (string-find line " " q)) (n (string-find line "\n" q))
+             (end (cond ((and (fx>= e 0) (fx>= n 0)) (if (fx< e n) e n))
+                        ((fx>= e 0) e) ((fx>= n 0) n) (t (len line)))))
+        (sub line q end)))))
+
+;; Writes a generated source file into the scratch directory and returns its path.
+(def- write-src ((c Ctx) (name str) (source str)) -> str (!fs !try)
+  (let ((p (cat (ctx-work c) "/" name ".aln")))
+    (if (sh/write-atomic p source 420) p (error (cat "could not write " p)))))
+
+;; The bytes of a built file, or "" when the build did not produce one.
+(def- built-bytes ((p str)) -> str (!fs-ro !try) (sh/read-file-or p ""))
+
+;;; ---------------------------------------------------------------------------
+;;; Generated callers and workers
+;;; ---------------------------------------------------------------------------
+
+;; The stateless decoder exactly as bench/zstd measures it, so sizes stay comparable.
+(def- dec-source () -> str
+  (cat "(import zstd :as z)\n"
+       "(import result :as res)\n"
+       "(def main () -> i64 (match (z/decompress \"\") ((res/Ok s) (len s)) ((res/Err _) 0)))\n"))
+
+;; The same decoder through its explicit limits, which routes differently underneath.
+(def- limits-source () -> str
+  (cat "(import zstd :as z)\n"
+       "(import result :as res)\n"
+       "(def main () -> i64\n"
+       "  (match (z/decompress-limits \"\" 67108864 8388608) ((res/Ok s) (len s)) ((res/Err _) 0)))\n"))
+
+;; The checked framing validator on its own, with none of the entropy decoder beside it.
+(def- checked-source () -> str
+  (cat "(import zstd_checked :as zc)\n"
+       "(def main () -> i64 (zc/zstd-validate (u8-vec-make 64 0) 0 64 0 8388608 67108864 65536))\n"))
+
+;; Every FSE emit form the module exports, because a caller that only reached the fast
+;; packed loop would leave the custom-table builder unmeasured.
+(def- fse-source () -> str
+  (cat "(import compress.zstd_fse_enc :as fe)\n"
+       "(def main () -> i64\n"
+       "  (let* ((lls (i32-vec-make 512 4)) (ofs (i32-vec-make 512 8)) (mls (i32-vec-make 512 5))\n"
+       "         (pks (i64-vec-make 512 (fe/fse-enc-pack-seq 4 8 5))))\n"
+       "    (fe/fse-enc-emit! ((fe/make-fse-enc-ws) lls ofs mls 512 3 (u8-vec-make 8192 0) 0 8000) (_w1 _o1 p1)\n"
+       "      (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) lls ofs mls 512 2 2 2 0 0 0 (u8-vec-make 8192 0) 0 8000) (_w2 _o2 p2)\n"
+       "        (fe/fse-enc-emit-fast! ((fe/make-fse-enc-ws) lls ofs mls 512 64 (u8-vec-make 8192 0) 0 8000) (_w3 _o3 p3)\n"
+       "          (fe/fse-enc-emit-packed! ((fe/make-fse-enc-ws) pks 512 3 (u8-vec-make 8192 0) 0 8000) (_w4 _o4 p4)\n"
+       "            (fe/fse-enc-emit-fast-packed! ((fe/make-fse-enc-ws) pks 512 (u8-vec-make 8192 0) 0 8000) (w5 _o5 p5)\n"
+       "              (fx+ p1 (fx+ p2 (fx+ p3 (fx+ p4 (fx+ p5 (fe/fse-enc-status (fe/fse-enc-reset! w5))))))))))))))\n"))
+
+;; Plan, emit, commit, treeless and a bare histogram, which is the whole public surface
+;; of the literal-section encoder.
+(def- huff-source () -> str
+  (cat "(import compress.zstd_huff_enc :as he)\n"
+       "(def main () -> i64\n"
+       "  (let* ((src (u8-vec-make 65542 101))\n"
+       "         ((wk (!i32-vec 4096)) (he/huff-plan! src 3 65536 (he/huff-workspace)))\n"
+       "         ((d !u8-vec) (he/huff-emit-planned! src 3 65536 wk (u8-vec-make 65600 0) 7 65590))\n"
+       "         (a (he/huff-size d)) (c (he/huff-count wk 65))\n"
+       "         ((wk (!i32-vec 4096)) (he/huff-commit-tree! wk))\n"
+       "         ((d !u8-vec) (he/huff-try-treeless-fast! src 3 65536 wk d 7 65590))\n"
+       "         (b (he/huff-size d))\n"
+       "         ((wk (!i32-vec 4096)) (he/huff-histogram! src 3 65536 (he/huff-reset! wk))))\n"
+       "    (fx+ a (fx+ b (fx+ c (he/huff-count wk 66))))))\n"))
+
+;; Builds the parity frames with the landed encoders, checking the mode byte, stream format
+;; and treeless verdict as it goes. A frame that is not what its name claims never gets written.
+;; First half of the generator: framing helpers and the encoder-built frames.
+(def- gen-source-a () -> str
+  (cat "(import compress.zstd_fse_enc :as fe)\n"
+       "(import compress.zstd_huff_enc :as he)\n"
+       "\n"
+       ";; Fails the generator rather than writing a frame that is not what it claims to be.\n"
+       "(def- check ((ok bool) (msg str)) -> bool (if ok t (error msg)))\n"
+       "\n"
+       ";; Little-endian low three bytes of w, which is how every block header goes on the wire.\n"
+       "(def- le24 ((w i64)) -> str\n"
+       "  (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 3) (fxand w 65535)) (fxand (fxshr w 16) 255))))\n"
+       "\n"
+       ";; Repeat one byte n times.\n"
+       "(def- rep ((b i64) (n i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))\n"
+       "\n"
+       ";; A frame header with no content size, dictionary or checksum, and a 256 KiB window.\n"
+       "(def- frame ((blocks str)) -> str\n"
+       "  (cat (strbuf-to-str (strbuf-push-u16! (strbuf-push-u32! (strbuf-new 6) 4247762216) 16384)) blocks))\n"
+       "\n"
+       ";; One block: three-byte header (last, kind, payload size) plus the payload itself.\n"
+       "(def- block ((kind i64) (last bool) (decoded i64) (payload str)) -> str\n"
+       "  (cat (le24 (fxor (fxshl decoded 3) (fxor (fxshl kind 1) (if last 1 0)))) payload))\n"
+       "\n"
+       ";; A compressed block, whose header size is the payload length rather than the decoded length.\n"
+       "(def- cblock ((last bool) (payload str)) -> str (block 2 last (len payload) payload))\n"
+       "\n"
+       ";; Deterministic printable literals, varied enough that matches copy real history.\n"
+       "(def- lits-lp ((i i64) (n i64) (seed i64) (sb !strbuf)) -> str\n"
+       "  (if (fx>= i n) (strbuf-to-str sb)\n"
+       "    (lits-lp (fx+ i 1) n seed (strbuf-push-byte! sb (fx+ 33 (fxand (fx+ seed (fx* i 17)) 93))))))\n"
+       "\n"
+       ";; n deterministic literals from seed.\n"
+       "(def- lits ((n i64) (seed i64)) -> str (lits-lp 0 n seed (strbuf-new n)))\n"
+       "\n"
+       ";; Raw literals section: the shortest header that holds the count, then the bytes.\n"
+       "(def- raw-lits ((s str)) -> str\n"
+       "  (let ((k (len s)))\n"
+       "    (cat (cond ((fx< k 32) (bytes-byte (fxshl k 3)))\n"
+       "               ((fx< k 4096) (let ((h (fxor 4 (fxshl k 4))))\n"
+       "                               (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) (fxand h 65535)))))\n"
+       "               (t (le24 (fxor 12 (fxshl k 4)))))\n"
+       "         s)))\n"
+       "\n"
+       ";; Sequence lanes where a lane is either one repeated code or a varied spread of codes.\n"
+       "(def- fill-seqs ((lls !i32-vec) (ofs !i32-vec) (mls !i32-vec) (i i64) (n i64) (rle bool) (seed i64))\n"
+       "  -> (values i32-vec i32-vec i32-vec)\n"
+       "  (if (fx>= i n) (values lls ofs mls)\n"
+       "    (let* ((ll (cond (rle 4) ((fx= i 0) 24) (t (vec-ref #(2 3 4 5 16 17 24 0) (fxand (fx+ i seed) 7)))))\n"
+       "           (ov (if rle (fx+ 4 (fxand i 1)) (vec-ref #(4 5 6 7 8 12 16 20) (fxand (fx+ (fx* i 3) seed) 7))))\n"
+       "           (ml (if rle (fx+ 35 (fxand i 1)) (vec-ref #(3 4 5 6 8 12 35 40) (fxand (fx+ (fx* i 5) seed) 7)))))\n"
+       "      (fill-seqs (i32-vec-set lls i ll) (i32-vec-set ofs i ov) (i32-vec-set mls i ml)\n"
+       "                 (fx+ i 1) n rle seed))))\n"
+       "\n"
+       ";; Copies the first n bytes of a borrowed vector into a string.\n"
+       "(def- u8-str ((v &u8-vec) (n i64)) -> str\n"
+       "  (if (fx<= n 0) \"\" (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 v 0 n) 0 n)))\n"
+       "\n"
+       ";; One frame whose single sequence section uses mode m in all three lanes, with the mode byte checked.\n"
+       ";; RLE needs a single code per lane, so mode 1 gets the constant-code lanes instead of the varied ones.\n"
+       "(def- fse-frame ((m i64)) -> str\n"
+       "  (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec))\n"
+       "        (fill-seqs (i32-vec-make 64 0) (i32-vec-make 64 0) (i32-vec-make 64 0) 0 64 (fx= m 1) 2)\n"
+       "    (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) lls ofs mls 64 m m m 0 0 0 (u8-vec-make 16384 0) 0 16000)\n"
+       "                            (ws out pos)\n"
+       "      (check (and (fx> pos 0)\n"
+       "                  (fx= (fe/fse-enc-last-mode-byte ws) (fxor (fxshl m 6) (fxor (fxshl m 4) (fxshl m 2)))))\n"
+       "             (cat \"fse mode \" (str m) \" did not seal with its own mode byte\"))\n"
+       "      (frame (cblock t (cat (raw-lits (lits 1024 (fx+ 73 m))) (u8-str out pos)))))))\n"
+       "\n"
+       ";; Custom tables in the first block and Repeat in the second, so the compressed-table path also\n"
+       ";; has to leave state the next block can honestly reuse.\n"
+       "(def- fse-custom-frame () -> str\n"
+       "  (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec))\n"
+       "        (fill-seqs (i32-vec-make 64 0) (i32-vec-make 64 0) (i32-vec-make 64 0) 0 64 nil 2)\n"
+       "    (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) lls ofs mls 64 2 2 2 0 0 0 (u8-vec-make 16384 0) 0 16000)\n"
+       "                            (w1 o1 p1)\n"
+       "      (check (and (fx> p1 0) (fx= (fe/fse-enc-last-mode-byte w1) 168)) \"custom fse block\")\n"
+       "      (let ((b1 (cblock nil (cat (raw-lits (lits 1024 75)) (u8-str o1 p1)))))\n"
+       "        (fe/fse-enc-emit-modes! (w1 lls ofs mls 64 3 3 3 0 0 0 o1 0 16000) (w2 o2 p2)\n"
+       "          (check (and (fx> p2 0) (fx= (fe/fse-enc-last-mode-byte w2) 252)) \"repeat fse block\")\n"
+       "          (frame (cat b1 (cblock t (cat (raw-lits (lits 1024 99)) (u8-str o2 p2))))))))))\n"
+       "\n"
+       ";; Skewed literals in a vector: a few symbols carry most of the bytes, so Huffman clearly wins.\n"
+       "(def- skew-lp ((d !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) d\n"
+       "    (let* ((s (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))\n"
+       "           (r (fxand (fxshr s 16) 255))\n"
+       "           (b (cond ((fx< r 90) 101) ((fx< r 140) 116) ((fx< r 175) 97) ((fx< r 202) 111)\n"
+       "                    ((fx< r 222) 105) ((fx< r 238) 110) (t (fx+ 97 (fxmod (fxshr s 8) 26))))))\n"
+       "      (skew-lp (u8-vec-set d i b) (fx+ i 1) n s))))\n"
+       "\n"
+       ";; n skewed literals at offset 3 of a padded vector, matching the encoder's subspan contract.\n"
+       "(def- skew ((n i64) (seed i64)) -> u8-vec (skew-lp (u8-vec-make (fx+ n 6) 0) 3 (fx+ n 3) seed))\n"
+       "\n"
+       ";; The fresh four-stream Huffman section wk planned for src[3..3+n), checked for kind and\n"
+       ";; stream format. The workspace stays with the caller, who may want to commit the tree.\n"
+       "(def- huff-section ((src u8-vec) (n i64) (wk (&i32-vec 4096))) -> str\n"
+       "  (let* (((d !u8-vec) (he/huff-emit-planned! src 3 n wk (u8-vec-make (fx+ n 64) 0) 7 (fx+ n 32)))\n"
+       "         (sz (he/huff-size d)))\n"
+       "    (check (and (fx> sz 0) (fx= (fxand (u8-vec-ref d 7) 3) 2) (fx> (fxand (fxshr (u8-vec-ref d 7) 2) 3) 0))\n"
+       "           \"huffman section is not a compressed four-stream section\")\n"
+       "    (bytes-from-tvec (u8-vec-copy (u8-vec-make sz 0) 0 d 7 sz) 0 sz)))\n"
+       "\n"
+       ";; One 64 KiB literal-only four-stream Huffman block.\n"
+       "(def- huff-frame () -> str\n"
+       "  (let* ((src (skew 65536 1234567))\n"
+       "         ((wk (!i32-vec 4096)) (he/huff-plan! src 3 65536 (he/huff-workspace))))\n"
+       "    (frame (cblock t (cat (huff-section src 65536 wk) (bytes-byte 0))))))\n"
+       "\n"
+       ";; Raw, RLE, fresh Huffman and treeless blocks in one frame, in that order.\n"
+       "(def- multi-frame () -> str\n"
+       "  (let* ((src (skew 32768 7654321)) (src2 (skew 32768 2468135))\n"
+       "         ((wk (!i32-vec 4096)) (he/huff-plan! src 3 32768 (he/huff-workspace)))\n"
+       "         (sec (huff-section src 32768 wk)))\n"
+       "      (let* (((wk (!i32-vec 4096)) (he/huff-commit-tree! wk))\n"
+       "             ((d !u8-vec) (he/huff-try-treeless-fast! src2 3 32768 wk (u8-vec-make 32832 0) 7 32800))\n"
+       "             (sz (he/huff-size d)))\n"
+       "        (check (and (fx> sz 0) (fx= (fxand (u8-vec-ref d 7) 3) 3)) \"treeless section did not win\")\n"
+       "        (frame (cat (block 0 nil 4096 (lits 4096 31))\n"
+       "                    (block 1 nil 8192 (bytes-byte 65))\n"
+       "                    (cblock nil (cat sec (bytes-byte 0)))\n"
+       "                    (cblock t (cat (bytes-from-tvec (u8-vec-copy (u8-vec-make sz 0) 0 d 7 sz) 0 sz)\n"
+       "                                   (bytes-byte 0))))))))\n"
+       "\n"))
+
+;; Second half of the generator: the paired depth-9 trees and the writer.
+(def- gen-source-b () -> str
+  (cat ";; Paired depth-9 trees. Tree 0 puts symbols 3..65 at six bits behind one each of seven, eight and\n"
+       ";; nine; tree 1 shifts its alphabet and spends its long codes differently, so the tables share\n"
+       ";; nothing. Six bits is the shortest code either tree has, which keeps both clear of the\n"
+       ";; fused-table gate that would otherwise refuse the pair.\n"
+       "(def- p9-sym ((tree i64) (seed i64) (i i64)) -> i64\n"
+       "  (cond\n"
+       "    ((fx= (fxmod i 4093) 0)\n"
+       "     (let ((n (fxmod (fx+ (fx/ i 4093) seed) 4)))\n"
+       "       (cond ((fx= tree 0) (cond ((fx= n 0) 0) ((fx= n 1) 66) ((fx= n 2) 1) (t 2)))\n"
+       "             ((fx= n 0) 20) ((fx= n 1) 88) ((fx= n 2) 23) (t 25))))\n"
+       "    ((fx= tree 0) (fx+ 3 (fxmod (fx+ (fx* i 37) (fx* seed 13)) 63)))\n"
+       "    (t (fx+ 26 (fxmod (fx+ (fx* i 41) (fx* seed 17)) 62)))))\n"
+       "\n"
+       ";; Canonical code for one symbol, packed as code | width << 10.\n"
+       "(def- p9-code ((tree i64) (sym i64)) -> i64\n"
+       "  (cond\n"
+       "    ((fx= tree 0)\n"
+       "     (cond ((fx= sym 0) (fxshl 9 10)) ((fx= sym 66) (fxor 1 (fxshl 9 10)))\n"
+       "           ((fx= sym 1) (fxor 1 (fxshl 8 10))) ((fx= sym 2) (fxor 1 (fxshl 7 10)))\n"
+       "           (t (fxor (fx- sym 2) (fxshl 6 10)))))\n"
+       "    ((fx= sym 88) (fxor 3 (fxshl 9 10)))\n"
+       "    ((fx<= sym 22) (fxor (fx- sym 20) (fxshl 9 10)))\n"
+       "    ((fx<= sym 25) (fxor (fx- sym 22) (fxshl 7 10)))\n"
+       "    (t (fxor (fx- sym 24) (fxshl 6 10)))))\n"
+       "\n"
+       ";; Direct four-bit Huffman weights for either tree, with the last symbol left implicit.\n"
+       "(def- p9-weights ((tree i64)) -> str\n"
+       "  (if (fx= tree 0)\n"
+       "    (cat (bytes-byte 193) (strbuf-to-str (strbuf-push-u16! (strbuf-new 2) 13330)) (rep 68 31))\n"
+       "    (cat (bytes-byte 215) (rep 0 10)\n"
+       "         (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (strbuf-new 3) 4369) 51)) (rep 68 31))))\n"
+       "\n"
+       ";; Reverse bitstream writer for symbols [lo..i], walking downward and ending on the sentinel bit.\n"
+       "(def- p9-enc ((tree i64) (seed i64) (lo i64) (i i64) (c i64) (nb i64) (sb !strbuf)) -> str\n"
+       "  (if (fx< i lo)\n"
+       "    (let* ((v (fxor c (fxshl 1 nb))) (n1 (fx+ nb 1)))\n"
+       "      (strbuf-to-str (if (fx> n1 8)\n"
+       "                       (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255))\n"
+       "                       (strbuf-push-byte! sb (fxand v 255)))))\n"
+       "    (let* ((e (p9-code tree (p9-sym tree seed i)))\n"
+       "           (v (fxor c (fxshl (fxand e 1023) nb))) (n1 (fx+ nb (fxshr e 10))))\n"
+       "      (cond ((fx< n1 8) (p9-enc tree seed lo (fx- i 1) v n1 sb))\n"
+       "            ((fx< n1 16) (p9-enc tree seed lo (fx- i 1) (fxshr v 8) (fx- n1 8)\n"
+       "                                 (strbuf-push-byte! sb (fxand v 255))))\n"
+       "            (t (p9-enc tree seed lo (fx- i 1) (fxshr v 16) (fx- n1 16)\n"
+       "                       (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255))))))))\n"
+       "\n"
+       ";; One four-stream depth-9 literal section carrying n literals.\n"
+       "(def- p9-section ((tree i64) (seed i64) (n i64)) -> str\n"
+       "  (let* ((k (fxshr (fx+ n 3) 2))\n"
+       "         (e0 (p9-enc tree seed 0 (fx- k 1) 0 0 (strbuf-new 8192)))\n"
+       "         (e1 (p9-enc tree seed k (fx- (fxshl k 1) 1) 0 0 (strbuf-new 8192)))\n"
+       "         (e2 (p9-enc tree seed (fxshl k 1) (fx- (fx* k 3) 1) 0 0 (strbuf-new 8192)))\n"
+       "         (e3 (p9-enc tree seed (fx* k 3) (fx- n 1) 0 0 (strbuf-new 8192)))\n"
+       "         (body (cat (p9-weights tree)\n"
+       "                    (strbuf-to-str (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-new 6) (len e0)) (len e1)) (len e2)))\n"
+       "                    e0 e1 e2 e3))\n"
+       "         (hdr (fxor 14 (fxor (fxshl n 4) (fxshl (len body) 22)))))\n"
+       "    (cat (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) (fxand hdr 4294967295)))\n"
+       "         (bytes-byte (fxand (fxshr hdr 32) 255)) body)))\n"
+       "\n"
+       ";; Two large literal-only depth-9 blocks with distinct trees and odd counts, which is the shape\n"
+       ";; the workspace runner pairs. The workers report the pair-pending flag, so a silent fallback\n"
+       ";; to the single-block path cannot pass as paired coverage.\n"
+       "(def- paired-frame () -> str\n"
+       "  (frame (cat (cblock nil (cat (p9-section 0 1 36001) (bytes-byte 0)))\n"
+       "              (cblock t (cat (p9-section 1 2 38003) (bytes-byte 0))))))\n"
+       "\n"
+       ";; Writes every Alien-generated frame into dir and returns how many bytes it wrote in total.\n"
+       "(def gen ((dir str)) -> str !fs\n"
+       "  (let ((fs (list (cons \"fse-rle\" (fse-frame 1)) (cons \"fse-predefined\" (fse-frame 0))\n"
+       "                  (cons \"fse-compressed\" (fse-custom-frame)) (cons \"huffman-4stream\" (huff-frame))\n"
+       "                  (cons \"multi-block\" (multi-frame)) (cons \"paired-depth9\" (paired-frame)))))\n"
+       "    (if (write-frames dir fs) \"GEN_OK\" (error \"frame write failed\"))))\n"
+       "\n"
+       ";; Writes each named frame to dir/<name>.zst.\n"
+       "(def- write-frames ((dir str) (fs (list (pair str str)))) -> bool !fs\n"
+       "  (if (null fs) t\n"
+       "    (and (bytes-write-file (cdr (car fs)) (cat dir \"/\" (car (car fs)) \".zst\") 384)\n"
+       "         (write-frames dir (cdr fs)))))\n"))
+
+;; The whole generator program.
+(def- gen-source () -> str (cat (gen-source-a) (gen-source-b)))
+
+;; Decodes one frame from stdin three ways and reports the digests, the checked verdict and
+;; the pair-pending flag. Stdin is the one input channel x86-64, qemu and WASI all share.
+(def- parity-source () -> str
+  (cat "(import zstd :as z)\n"
+       "(import zstd_wksp :as zw)\n"
+       "(import zstd_checked :as zc)\n"
+       "(import crypto :as crypto)\n"
+       "(import result :as r)\n"
+       "\n"
+       ";; Reads the whole frame from stdin, which is the one input channel all three targets share.\n"
+       "(def- read-all ((acc !strbuf)) -> str !io\n"
+       "  (let* ((chunk (sys-fd-read-bytes 0 65536)) (n (u8-vec-len chunk)))\n"
+       "    (if (fx<= n 0) (strbuf-to-str acc)\n"
+       "      (read-all (strbuf-push-str! acc (bytes-from-tvec chunk 0 n))))))\n"
+       "\n"
+       ";; Copies a string into a vector for the checked validator, which works on vectors.\n"
+       "(def- to-u8 ((s str) (i i64) (d !u8-vec)) -> !u8-vec\n"
+       "  (if (fx>= i (len s)) d (to-u8 s (fx+ i 1) (u8-vec-set d i (byte s i)))))\n"
+       "\n"
+       ";; Decodes the frame once through the reusable workspace and returns the bytes it left behind.\n"
+       "(z/def-zctx-wksp-runner wksp-once! ((buf str) (dict z/Dictionary) (done i64)) -> str ()\n"
+       "  (dst ftab fscr htab htab2)\n"
+       "  (buf 0 (len buf) dict 67108864 8388608)\n"
+       "  (fx> done 0) \"\"\n"
+       "  (z1 ft1 fs1 ht1 ht2)\n"
+       "  (let ((n (z/zctx-decoded-len z1)))\n"
+       "    (if (fx< n 0) (error (cat \"wksp decode failed: \" (z/zctx-err z1)))\n"
+       "      (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 z1 0 n) 0 n))))\n"
+       "\n"
+       ";; Opens the frame on a fresh workspace, steps exactly one block, and reports the pair-pending\n"
+       ";; flag. That flag separates a pair that truly ran from a fallback that decoded the same bytes.\n"
+       "(def- pair-flag ((fr str)) -> i64\n"
+       "  (let* ((dc (z/empty-dictionary))\n"
+       "         ((dst !u8-vec) (u8-vec-make 1048576 0)) ((ftab (!i64-vec 1280)) (zw/make-zctx-ftab))\n"
+       "         ((fs0 (!i32-vec 320)) (zw/wksp-open-dict-range! (zw/make-zctx-fscr) fr 0 (len fr) dc 67108864 8388608))\n"
+       "         ((htab (!i32-vec 2048)) (zw/make-zctx-htab)) ((htab2 (!i32-vec 2048)) (zw/make-zctx-htab)))\n"
+       "    (zw/zctx-wksp-step! (fr dc dst ftab fs0 htab htab2) (_d1 _ft1 fs1 _ht1 _ht21)\n"
+       "      (i32-vec-ref fs1 287))))\n"
+       "\n"
+       ";; Reports length, both digests, the checked verdict and the pair flag for the frame on stdin.\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let* ((fr (read-all (strbuf-new 65536)))\n"
+       "         (plain (match (z/decompress fr) ((r/Ok o) o) ((r/Err e) (error e))))\n"
+       "         (wk (wksp-once! fr (z/empty-dictionary) 0 (z/make-zctx 0) (zw/make-zctx-ftab)\n"
+       "                         (zw/make-zctx-fscr) (zw/make-zctx-htab) (zw/make-zctx-htab)))\n"
+       "         (checked (zc/zstd-validate (to-u8 fr 0 (u8-vec-make (len fr) 0)) 0 (len fr) 0 8388608 67108864 65536)))\n"
+       "    (print (cat \"PARITY out=\" (str (len plain)) \" sha256=\" (crypto/sha256-hex plain)\n"
+       "                \" wksp_sha256=\" (crypto/sha256-hex wk) \" wksp_out=\" (str (len wk))\n"
+       "                \" checked=\" (str checked) \" frame=\" (str (len fr)) \" pair=\" (str (pair-flag fr))))\n"
+       "    0))\n"))
+
+;; Allocation phases for the workspace and both encoders, each with identical setup whatever
+;; the iteration count says.
+(def- alloc-source () -> str
+  (cat "(import zstd :as z)\n"
+       "(import zstd_wksp :as zw)\n"
+       "(import compress.zstd_fse_enc :as fe)\n"
+       "(import compress.zstd_huff_enc :as he)\n"
+       "\n"
+       ";; Decodes the paired depth-9 frame on one workspace, over and over. The first decode warms\n"
+       ";; the output buffer to its steady size, so every decode after it should allocate nothing.\n"
+       "(z/def-zctx-wksp-runner wksp-loop! ((a str) (dict z/Dictionary) (it i64) (n i64) (tot i64)) -> i64 ()\n"
+       "  (dst ftab fscr htab htab2)\n"
+       "  (a 0 (len a) dict 67108864 8388608)\n"
+       "  (fx>= it n) tot\n"
+       "  (z1 ft1 fs1 ht1 ht2)\n"
+       "  (let ((k (z/zctx-decoded-len z1)))\n"
+       "    (if (fx<= k 0) (error (cat \"wksp alloc decode failed: \" (z/zctx-err z1)))\n"
+       "      (wksp-loop! a dict (fx+ it 1) n (fx+ tot k) z1 ft1 fs1 ht1 ht2))))\n"
+       "\n"
+       ";; Fills packed sequences with small varied values that take the flat fast loop.\n"
+       "(def- fill-pks ((d !i64-vec) (i i64) (n i64)) -> i64-vec\n"
+       "  (if (fx>= i n) d\n"
+       "    (fill-pks (i64-vec-set d i (fe/fse-enc-pack-seq (fxand i 15) (fx+ 4 (fxand (fx* i 7) 63))\n"
+       "                                                    (fx+ 3 (fxand (fx* i 5) 31))))\n"
+       "              (fx+ i 1) n)))\n"
+       "\n"
+       ";; Sequence lanes with a varied spread of codes, for the custom-table path.\n"
+       "(def- fill-lanes ((lls !i32-vec) (ofs !i32-vec) (mls !i32-vec) (i i64) (n i64))\n"
+       "  -> (values i32-vec i32-vec i32-vec)\n"
+       "  (if (fx>= i n) (values lls ofs mls)\n"
+       "    (fill-lanes (i32-vec-set lls i (vec-ref #(24 3 4 5 16 17 24 0) (fxand i 7)))\n"
+       "                (i32-vec-set ofs i (vec-ref #(4 5 6 7 8 12 16 20) (fxand (fx* i 3) 7)))\n"
+       "                (i32-vec-set mls i (vec-ref #(3 4 5 6 8 12 35 40) (fxand (fx* i 5) 7)))\n"
+       "                (fx+ i 1) n)))\n"
+       "\n"
+       ";; Fast packed blocks on the warm workspace, requiring the same sealed size every time.\n"
+       "(def- fse-fast-loop ((i i64) (n i64) (seqs &i64-vec) (ws (!i32-vec 4096)) (out !u8-vec) (want i64)) -> bool\n"
+       "  (if (fx>= i n) t\n"
+       "    (fe/fse-enc-emit-fast-packed! (ws seqs 512 out 0 8000) (w1 o1 p1)\n"
+       "      (and (fx= p1 want) (fse-fast-loop (fx+ i 1) n seqs w1 o1 want)))))\n"
+       "\n"
+       ";; Custom tables followed by Repeat, reset between rounds so each round rebuilds real tables.\n"
+       "(def- fse-custom-loop ((i i64) (n i64) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)\n"
+       "                       (ws (!i32-vec 4096)) (out !u8-vec) (want i64)) -> bool\n"
+       "  (if (fx>= i n) t\n"
+       "    (fe/fse-enc-emit-modes! ((fe/fse-enc-reset! ws) lls ofs mls 64 2 2 2 0 0 0 out 0 16000) (w1 o1 p1)\n"
+       "      (let ((mb1 (fe/fse-enc-last-mode-byte w1)))\n"
+       "        (fe/fse-enc-emit-modes! (w1 lls ofs mls 64 3 3 3 0 0 0 o1 0 16000) (w2 o2 p2)\n"
+       "          (let ((mb2 (fe/fse-enc-last-mode-byte w2)))\n"
+       "            (and (fx> p2 0) (fx= mb1 168) (fx= mb2 252) (fx= (fx+ p1 p2) want)\n"
+       "                 (fse-custom-loop (fx+ i 1) n lls ofs mls w2 o2 want))))))))\n"
+       "\n"
+       ";; Skewed literals, matching the shape the Huffman encoder is built for.\n"
+       "(def- skew ((d !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec\n"
+       "  (if (fx>= i n) d\n"
+       "    (let* ((s (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))\n"
+       "           (r (fxand (fxshr s 16) 255))\n"
+       "           (b (cond ((fx< r 90) 101) ((fx< r 140) 116) ((fx< r 175) 97) ((fx< r 202) 111)\n"
+       "                    ((fx< r 222) 105) ((fx< r 238) 110) (t (fx+ 97 (fxmod (fxshr s 8) 26))))))\n"
+       "      (skew (u8-vec-set d i b) (fx+ i 1) n s))))\n"
+       "\n"
+       ";; Histogram, plan, fresh emission, commit and treeless emission on one reused pair of buffers.\n"
+       "(def- huff-loop ((i i64) (n i64) (src u8-vec) (wk (!i32-vec 4096)) (d !u8-vec) (want i64)) -> bool\n"
+       "  (if (fx>= i n) t\n"
+       "    (let* (((wk (!i32-vec 4096)) (he/huff-plan! src 3 131072 (he/huff-reset! wk)))\n"
+       "           ((d !u8-vec) (he/huff-emit-planned! src 3 131072 wk d 7 131100))\n"
+       "           (a (he/huff-size d))\n"
+       "           ((wk (!i32-vec 4096)) (he/huff-commit-tree! wk))\n"
+       "           ((d !u8-vec) (he/huff-try-treeless-fast! src 3 131072 wk d 7 131100))\n"
+       "           (b (he/huff-size d)))\n"
+       "      (and (fx= (fx+ a b) want) (huff-loop (fx+ i 1) n src wk d want)))))\n"
+       "\n"
+       ";; One warm round of the chosen phase, then iters more. Setup is identical whatever iters says,\n"
+       ";; which is what makes the allocation counters comparable between the two runs.\n"
+       "(def bench ((phase i64) (iters i64) (paired str)) -> str (!fs-ro)\n"
+       "  (cond\n"
+       "    ((fx= phase 0)\n"
+       "     (let ((a (mmap-file paired)))\n"
+       "       (if (fx> (wksp-loop! a (z/empty-dictionary) 0 (fx+ iters 1) 0 (z/make-zctx 0) (zw/make-zctx-ftab)\n"
+       "                            (zw/make-zctx-fscr) (zw/make-zctx-htab) (zw/make-zctx-htab)) 0)\n"
+       "         \"ALLOC_OK\" (error \"wksp decoded nothing\"))))\n"
+       "    ((fx= phase 1)\n"
+       "     (let ((seqs (fill-pks (i64-vec-make 512 0) 0 512)))\n"
+       "       (fe/fse-enc-emit-fast-packed! ((fe/make-fse-enc-ws) seqs 512 (u8-vec-make 8192 0) 0 8000) (w1 o1 p1)\n"
+       "         (if (and (fx> p1 0) (fse-fast-loop 0 iters seqs w1 o1 p1)) \"ALLOC_OK\" (error \"fse fast size moved\")))))\n"
+       "    ((fx= phase 2)\n"
+       "     (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec))\n"
+       "           (fill-lanes (i32-vec-make 64 0) (i32-vec-make 64 0) (i32-vec-make 64 0) 0 64)\n"
+       "       (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) lls ofs mls 64 2 2 2 0 0 0 (u8-vec-make 16384 0) 0 16000)\n"
+       "                               (w1 o1 p1)\n"
+       "         (let ((mb1 (fe/fse-enc-last-mode-byte w1)))\n"
+       "           (fe/fse-enc-emit-modes! (w1 lls ofs mls 64 3 3 3 0 0 0 o1 0 16000) (w2 o2 p2)\n"
+       "             (let ((mb2 (fe/fse-enc-last-mode-byte w2)))\n"
+       "               (if (and (fx> p1 0) (fx> p2 0) (fx= mb1 168) (fx= mb2 252)\n"
+       "                        (fse-custom-loop 0 iters lls ofs mls w2 o2 (fx+ p1 p2)))\n"
+       "                 \"ALLOC_OK\" (error \"fse custom size moved\"))))))))\n"
+       "    (t (let* ((src (skew (u8-vec-make 131078 0) 3 131075 1234567))\n"
+       "              ((wk (!i32-vec 4096)) (he/huff-plan! src 3 131072 (he/huff-workspace)))\n"
+       "              ((d !u8-vec) (he/huff-emit-planned! src 3 131072 wk (u8-vec-make 131200 0) 7 131100))\n"
+       "              (a (he/huff-size d))\n"
+       "              ((wk (!i32-vec 4096)) (he/huff-commit-tree! wk))\n"
+       "              ((d !u8-vec) (he/huff-try-treeless-fast! src 3 131072 wk d 7 131100))\n"
+       "              (b (he/huff-size d)))\n"
+       "         (if (and (fx> a 0) (fx> b 0) (huff-loop 0 iters src wk d (fx+ a b)))\n"
+       "           \"ALLOC_OK\" (error \"huffman size moved\"))))))\n"))
+
+;; The five standalone callers the size section measures.
+(def- entries () -> (list Entry)
+  (list (make-entry "zstd/decompress" (dec-source) "zstd/decompress-range" t)
+        (make-entry "zstd/decompress-limits" (limits-source) "zstd/decompress-range" t)
+        (make-entry "zstd_checked/zstd-validate" (checked-source) "zstd_checked/zstd-validate" t)
+        (make-entry "compress.zstd_fse_enc" (fse-source) "compress.zstd_fse_enc/fse-enc-prepare" nil)
+        (make-entry "compress.zstd_huff_enc" (huff-source) "compress.zstd_huff_enc/huff-" nil)))
+
+;; A scratch-safe stem for an entry name, since the names carry slashes and dots.
+(def- stem ((name str)) -> str
+  (cond ((equal name "zstd/decompress") "dec")
+        ((equal name "zstd/decompress-limits") "limits")
+        ((equal name "zstd_checked/zstd-validate") "checked")
+        ((equal name "compress.zstd_fse_enc") "fse_enc")
+        (t "huff_enc")))
+
+;;; ---------------------------------------------------------------------------
+;;; Optimizer fallbacks and IR verification
+;;; ---------------------------------------------------------------------------
+
+;; One library module, the hot kernels worth naming inside it, and the fallback ceilings
+;; it carries today. Whole-module and named-kernel runs get separate ceilings because a
+;; named function can surface clones that the whole-module run only reaches inlined.
+(struct LibModule (name str) (path str) (kernels str) (nkernels i64)
+        (x-whole i64) (a-whole i64) (x-kernel i64) (a-kernel i64))
+
+;; The modules in dependency order. Kernel lists name the stage entries a caller drives,
+;; the inner loops where the time goes, and every function known to carry a fallback, so
+;; a ceiling cannot quietly lose sight of the code it was pinned for.
+(def- modules () -> (list LibModule)
+  (list
+    (make-libmodule "zstd" "lib/compressors_mods/zstd.aln"
+                 "zstd/decompress-range,zstd/decompress-limits,zstd/decompress,zstd/prepare-dict,zstd/decompress-into-zctx!"
+                 5 0 0 0 0)
+    (make-libmodule "zstd_fse" "lib/compressors_mods/zstd_fse.aln"
+                 "zstd_fse/build-into-1280-wksp,zstd_fse/read-fse-counts-sc,zstd_fse/read-weight-fse-wksp,zstd_fse/normalized,zstd_fse/transitions-plain"
+                 5 2 1 2 1)
+    (make-libmodule "zstd_huff" "lib/compressors_mods/zstd_huff.aln"
+                 "zstd_huff/decode-literals-into-at-wksp,zstd_huff/decode-literals-pair-d9,zstd_huff/parse-literals-hdr-wksp,zstd_huff/build-huff-tab-wksp,zstd_huff/raw-to-u8,zstd_huff/direct-wksp,zstd_huff/u8-x1-one-loop,zstd_huff/u8-x2-one-loop"
+                 8 5 5 5 5)
+    (make-libmodule "zstd_seq" "lib/compressors_mods/zstd_seq.aln"
+                 "zstd_seq/expand-frame-direct-c,zstd_seq/exec-seqs-1blk-cmov,zstd_seq/fill-table-1280-wksp,zstd_seq/emit-u8-parse-fse,zstd_huff/raw-to-u8"
+                 5 1 1 2 2)
+    (make-libmodule "zstd_wksp" "lib/compressors_mods/zstd_wksp.aln"
+                 "zstd_wksp/wksp-decode-lits!,zstd_wksp/wksp-exec-seqs!,zstd_wksp/wksp-pair-parse!,zstd_wksp/wksp-build-ftab!,zstd_wksp/wksp-commit-and-prep!,zstd_huff/decode-literals-pair-d9"
+                 6 0 0 0 0)
+    (make-libmodule "zstd_checked" "lib/zstd_checked.aln"
+                 "zstd_checked/zstd-validate-into,zstd_checked/zstd-validate,zstd_checked/zstd-parse-header-into"
+                 3 0 0 0 0)
+    (make-libmodule "compress.zstd_fse_enc" "lib/compress/zstd_fse_enc.aln"
+                 (cat "compress.zstd_fse_enc/fse-enc-prepare!,compress.zstd_fse_enc/fse-enc-prepare-modes!,"
+                      "compress.zstd_fse_enc/fse-enc-prepare-fast!,compress.zstd_fse_enc/fse-enc-prepare-packed!,"
+                      "compress.zstd_fse_enc/fse-enc-prepare-fast-packed!,compress.zstd_fse_enc/fse-enc-write-stage!,"
+                      "compress.zstd_fse_enc/fse-enc-write-packed-stage!,compress.zstd_fse_enc/rev-arrays-fast!,"
+                      "compress.zstd_fse_enc/rev-arrays-lim!,compress.zstd_fse_enc/rev-packed-fast!,"
+                      "compress.zstd_fse_enc/rev-packed-lim!,compress.zstd_fse_enc/rev-predef-arrays!,"
+                      "compress.zstd_fse_enc/table-bitcost-x8,compress.zstd_fse_enc/verify-hdr-norms,"
+                      "compress.zstd_fse_enc/verify-hdr-zeros")
+                 15 14 8 14 8)
+    (make-libmodule "compress.zstd_huff_enc" "lib/compress/zstd_huff_enc.aln"
+                 "compress.zstd_huff_enc/huff-plan!,compress.zstd_huff_enc/huff-emit-planned!,compress.zstd_huff_enc/huff-try-treeless-fast!,compress.zstd_huff_enc/huff-histogram!,compress.zstd_huff_enc/stream-tail"
+                 5 2 0 2 0)))
+
+;; Non-overlapping occurrences of needle in hay, for counting active targets in the JSON.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; One optimizer run on a library module. An empty kernels string runs the module whole,
+;; which makes every function in it a target; naming kernels restricts the notes to those
+;; functions and what the compiler inlined or cloned from them.
+(def- opt-run ((c Ctx) (m LibModule) (target str) (kernels str)) -> (tuple i64 str str) !exec
+  (run (append (list (ctx-alien c) "-O2" "--target" target "--check-only"
+                     "--fail-on-opt-fallback" "--opt-notes" "--json")
+               (append (if (fx> (len kernels) 0) (list "--opt-notes-fn" kernels) nil)
+                       (list "--lib-dir" (ctx-lib c) "--file" (cat (ctx-root c) "/" (libmodule-path m)))))
+       ""))
+
+;; The exit code --fail-on-opt-fallback owes a run with this many fallbacks. Checking it
+;; matters, since a gate that stopped tripping would otherwise still print plausible JSON.
+(def- gate-rc ((fallbacks i64)) -> i64 (if (fx> fallbacks 0) 2 0))
+
+;; One module on one target: whole, named kernels, then IR verification.
+;; checked_functions counts functions owned by the file being compiled, which is exactly
+;; why these runs name the library module itself. A wrapper with one main reports 1 however
+;; many library kernels the flag names, so the count here has to stay well above that.
+(def- opt-one ((c Ctx) (m LibModule) (target str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((x86 (equal target "x86-64-linux"))
+         (whole-cap (if x86 (libmodule-x-whole m) (libmodule-a-whole m)))
+         (kernel-cap (if x86 (libmodule-x-kernel m) (libmodule-a-kernel m)))
+         (w (opt-run c m target ""))
+         (wj (cat (at w 1) (at w 2)))
+         (k (opt-run c m target (libmodule-kernels m)))
+         (kj (cat (at k 1) (at k 2)))
+         (checked (int-after wj "\"checked_functions\":"))
+         (air (int-after wj "\"air_functions_checked\":"))
+         (active (count-sub wj "\"status\":\"active\"" 0 0))
+         (wb (int-after wj "\"bailout_count\":"))
+         (wt (int-after wj "\"target_bailout_count\":"))
+         (kchecked (int-after kj "\"checked_functions\":"))
+         (kactive (count-sub kj "\"status\":\"active\"" 0 0))
+         (kb (int-after kj "\"bailout_count\":"))
+         (kt (int-after kj "\"target_bailout_count\":"))
+         (out (cat (ctx-work c) "/opt-" (libmodule-name m) "-" target ".o"))
+         (ver (compile c (list "-O2" "--target" target "--verify-ir" "--lib")
+                       (cat (ctx-root c) "/" (libmodule-path m)) out t))
+         (ok (and (fx> checked 1) (fx> air checked) (fx= active checked)
+                  (fx= kchecked checked) (fx= kactive (libmodule-nkernels m))
+                  (fx>= wb 0) (fx<= wb whole-cap) (fx= wt wb) (fx= (at w 0) (gate-rc wb))
+                  (fx>= kb 0) (fx<= kb kernel-cap) (fx= kt kb) (fx= (at k 0) (gate-rc kb))
+                  (fx= (at ver 0) 0) (fx> (len (built-bytes out)) 0))))
+    (report ok (cat "opt " (libmodule-name m) " " target " -O2")
+            (cat "checked_functions=" (str checked) " air=" (str air)
+                 " whole_fallbacks=" (str wb) "/" (str whole-cap)
+                 " kernels_active=" (str kactive) "/" (str (libmodule-nkernels m))
+                 " kernel_fallbacks=" (str kb) "/" (str kernel-cap)
+                 " verify-ir=" (if (fx= (at ver 0) 0) "ok" (first-line (at ver 2)))
+                 (if ok "" (cat " whole_rc=" (str (at w 0)) " kernel_rc=" (str (at k 0))
+                                " active=" (str active) " kchecked=" (str kchecked)))))))
+
+;; Positive control on one target. raw-to-u8 carries a known LICM fallback, so naming it
+;; must trip the gate with a nonzero target count. If this ever passes quietly, the zeros
+;; elsewhere stop meaning anything and the profiler should say so first.
+(def- opt-positive ((c Ctx) (target str)) -> i64 (!io !exec)
+  (let* ((m (car (cdr (cdr (modules)))))
+         (r (opt-run c m target "zstd_huff/raw-to-u8"))
+         (js (cat (at r 1) (at r 2)))
+         (checked (int-after js "\"checked_functions\":"))
+         (tb (int-after js "\"target_bailout_count\":"))
+         (ok (and (fx= (at r 0) 2) (fx> checked 1) (fx> tb 0)
+                  (fx>= (string-find js "\"zstd_huff/raw-to-u8\"" 0) 0))))
+    (report ok (cat "opt positive control zstd_huff/raw-to-u8 " target)
+            (cat "rc=" (str (at r 0)) " checked_functions=" (str checked)
+                 " target_bailout_count=" (str tb)))))
+
+;; Every module on both targets, with the positive control first on each.
+(def- opt-modules ((c Ctx) (ms (list LibModule)) (target str) (fails i64))
+  -> i64 (!io !fs-ro !exec !try)
+  (if (null ms) fails
+    (opt-modules c (cdr ms) target (fx+ fails (opt-one c (car ms) target)))))
+
+;; The optimizer section.
+(def- opt-loop ((c Ctx)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((f1 (opt-positive c "x86-64-linux"))
+         (f2 (opt-modules c (modules) "x86-64-linux" f1))
+         (f3 (fx+ f2 (opt-positive c "aarch64-linux"))))
+    (opt-modules c (modules) "aarch64-linux" f3)))
+
+;;; ---------------------------------------------------------------------------
+;;; Standalone sizes and symbol leaks
+;;; ---------------------------------------------------------------------------
+
+;; Symbols that must never reach a standalone decoder: every encoder, including the frame
+;; encoder the decoder's own FSE module exports and the raw encoder beside the checked
+;; validator, plus the reusable workspace. A stateless caller shouldn't pay for the paired
+;; runner, so zstd_wksp/ belongs in this scan as much as the encoders do.
+(def- encoder-needles () -> (list str)
+  (list "compress.zstd_fse_enc/" "compress.zstd_huff_enc/" "zstd/zstd-compress"
+        "zstd_fse/encode-frame" "zstd_checked/zstd-encode-raw" "zstd_wksp/"))
+
+;; The first encoder needle found in these bytes, or "" when there is none.
+(def- leaked ((bytes str) (ns (list str))) -> str
+  (cond ((null ns) "")
+        ((fx>= (string-find bytes (car ns) 0) 0) (car ns))
+        (t (leaked bytes (cdr ns)))))
+
+;; The five size configurations, in the order the README lists them.
+(def- configs () -> (list Config)
+  (list (make-config "x86-64 -Os" (list "-Os") nil)
+        (make-config "x86-64 -O2" (list "-O2") nil)
+        (make-config "aarch64-linux -Os" (list "-Os" "--target" "aarch64-linux") nil)
+        (make-config "aarch64-linux -O2" (list "-O2" "--target" "aarch64-linux") nil)
+        (make-config "wasm32-wasi -Os --wasm-compact --wasm-strip"
+                     (list "-Os" "--target" "wasm32-wasi" "--wasm-compact" "--wasm-strip") t)))
+
+;; A scratch-safe stem for a configuration label.
+(def- config-stem ((i i64)) -> str (cat "c" (str i)))
+
+;; Checks one binary's names: the entry's own symbol has to be there, and a decoder may
+;; not carry any encoder symbol. Without the positive half, a stripped or renamed name
+;; table would look exactly like a clean decoder.
+(def- check-names ((e Entry) (label str) (bytes str)) -> i64 !io
+  (let* ((found (fx>= (string-find bytes (entry-needle e) 0) 0))
+         (leak (if (entry-decoder e) (leaked bytes (encoder-needles)) "")))
+    (report (and found (fx= (len leak) 0))
+            (cat "symbols " (entry-name e) " " label)
+            (cond ((not found) (cat "positive control missing: " (entry-needle e)))
+                  ((fx> (len leak) 0) (cat "forbidden symbol leaked: " leak))
+                  ((entry-decoder e) "own symbol present, 0 encoder or workspace symbols")
+                  (t "own symbol present")))))
+
+;; Builds each configuration and prints its exact size. Native binaries carry their names,
+;; so they get scanned here; the stripped Wasm build gets its scan from a companion below.
+(def- size-configs ((c Ctx) (e Entry) (src str) (cs (list Config)) (i i64) (fails i64))
+  -> i64 (!io !fs-ro !exec !try)
+  (if (null cs) fails
+    (let* ((cfg (car cs))
+           (out (cat (ctx-work c) "/size-" (stem (entry-name e)) "-" (config-stem i)))
+           (r (compile c (config-flags cfg) src out (config-obj cfg)))
+           (bytes (built-bytes out))
+           (ok (and (fx= (at r 0) 0) (fx> (len bytes) 0)))
+           (f1 (fx+ fails (report ok (cat "size " (entry-name e) " " (config-label cfg))
+                                  (if ok (cat (str (len bytes)) " B")
+                                    (cat "rc=" (str (at r 0)) " " (first-line (at r 2)))))))
+           (f2 (if (or (not ok) (config-obj cfg)) f1
+                 (fx+ f1 (check-names e (config-label cfg) bytes)))))
+      (size-configs c e src (cdr cs) (fx+ i 1) f2))))
+
+;; The stripped Wasm build has no name section by design, so its symbols come from the same
+;; build without --wasm-strip. That flag only omits the names, which is what makes the
+;; companion an honest stand-in rather than a different program.
+(def- size-wasm-names ((c Ctx) (e Entry) (src str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((out (cat (ctx-work c) "/names-" (stem (entry-name e)) ".wasm"))
+         (r (compile c (list "-Os" "--target" "wasm32-wasi" "--wasm-compact") src out t))
+         (bytes (built-bytes out)))
+    (if (and (fx= (at r 0) 0) (fx> (len bytes) 0))
+      (check-names e "wasm32-wasi -Os --wasm-compact (name companion)" bytes)
+      (report nil (cat "symbols " (entry-name e) " wasm32-wasi")
+              (cat "companion build rc=" (str (at r 0)) " " (first-line (at r 2)))))))
+
+;; Sizes and symbol scans for every standalone caller.
+(def- size-loop ((c Ctx) (es (list Entry)) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (null es) fails
+    (let* ((e (car es)) (src (write-src c (stem (entry-name e)) (entry-source e)))
+           (f1 (size-configs c e src (configs) 0 fails)))
+      (size-loop c (cdr es) (fx+ f1 (size-wasm-names c e src))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Frames
+;;; ---------------------------------------------------------------------------
+
+;; Compiles and runs the frame generator once, returning the directory it filled.
+(def- make-frames ((c Ctx)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((dir (cat (ctx-work c) "/frames"))
+         (_ (sh/mkdir-p dir))
+         (src (write-src c "gen" (gen-source)))
+         (bin (cat (ctx-work c) "/gen"))
+         (b (compile c (list "-O2" "--strict-types") src bin nil))
+         (r (if (fx= (at b 0) 0) (run (list bin "--call" "gen" "--args" (format-sexp (list dir))) "")
+              (vec 1 "" (at b 2)))))
+    (if (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "GEN_OK" 0) 0)) dir
+      (error (cat "frame generator failed: " (at r 1) " " (at r 2))))))
+
+;; Deterministic telemetry lines for the frame the system encoder writes. The content is
+;; repetitive enough to compress properly and long enough to need several blocks.
+(def- cli-corpus ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (cli-corpus (fx+ i 1) n
+                (strbuf-push-str! sb
+                  (cat "{\"ts\":" (str (fx+ 1700000000 i)) ",\"svc\":\"edge-gw-" (str (fxmod i 7))
+                       "\",\"region\":\"us-west-2\",\"status\":200,\"lat_us\":"
+                       (str (fx+ 120 (fxmod (fx* i 37) 900))) ",\"bytes\":"
+                       (str (fx* (fx+ 1 (fxmod i 63)) 64)) ",\"req\":\"req-" (str i) "\"}\n")))))
+
+;; Asks the system encoder for one checksummed multi-block frame, so the suite is not only
+;; decoding frames Alien wrote for itself.
+(def- make-cli-frame ((c Ctx) (zstd str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((raw (cat (ctx-work c) "/cli.raw"))
+         (out (cat dir "/cli-multiblock-l3.zst"))
+         (_ (sh/write-atomic raw (cli-corpus 0 6000 (strbuf-new 524288)) 420))
+         (r (run (list zstd "-q" "-f" "-3" "--check" raw "-o" out) "")))
+    (report (and (fx= (at r 0) 0) (fx> (len (built-bytes out)) 0))
+            "parity cli-multiblock-l3 frame" (first-line (at r 2)))))
+
+;; Frame names in reporting order, with the system encoder's frame last.
+(def- frame-names () -> (list str)
+  (list "multi-block" "huffman-4stream" "fse-rle" "fse-predefined" "fse-compressed"
+        "paired-depth9" "cli-multiblock-l3"))
+
+;;; ---------------------------------------------------------------------------
+;;; Live cross-target parity
+;;; ---------------------------------------------------------------------------
+
+;; The smallest Node WASI runner that can hand a frame in and collect the report.
+(def- wasi-js () -> str
+  (cat "const fs = require('fs');\n"
+       "const { WASI } = require('wasi');\n"
+       "const [,, wasmPath, inPath, outPath] = process.argv;\n"
+       "const inFd = fs.openSync(inPath, 'r');\n"
+       "const outFd = fs.openSync(outPath, 'w');\n"
+       "const wasi = new WASI({ version: 'preview1', args: ['parity.wasm'], env: {}, stdin: inFd, stdout: outFd });\n"
+       "const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));\n"
+       "const inst = new WebAssembly.Instance(mod, { wasi_snapshot_preview1: wasi.wasiImport });\n"
+       "wasi.start(inst);\n"
+       "fs.closeSync(inFd); fs.closeSync(outFd);\n"))
+
+;; Everything the parity section needs to run a worker on each target.
+(struct Targets (x64 str) (a64 str) (wasm str) (js str) (qemu str) (node str) (zstd str))
+
+;; Builds the parity worker for x86-64, aarch64 and compact wasm32.
+(def- build-targets ((c Ctx) (o Opts) (qemu str) (node str) (zstd str))
+  -> (pair i64 Targets) (!io !fs !fs-ro !exec !try)
+  (let* ((src (write-src c "parity" (parity-source)))
+         (x64 (cat (ctx-work c) "/parity-x64"))
+         (a64 (cat (ctx-work c) "/parity-a64"))
+         (wasm (cat (ctx-work c) "/parity.wasm"))
+         (js (cat (ctx-work c) "/run_wasi.js"))
+         (_ (sh/write-atomic js (wasi-js) 420))
+         (rx (compile c (list "-O2" "--strict-types") src x64 nil))
+         (ra (compile c (list "-O2" "--strict-types" "--target" "aarch64-linux") src a64 nil))
+         (rw (compile c (list "-Os" "--strict-types" "--target" "wasm32-wasi"
+                              "--wasm-compact" "--wasm-strip") src wasm t))
+         (fails (fx+ (report (fx= (at rx 0) 0) "parity worker x86-64 -O2" (first-line (at rx 2)))
+                     (fx+ (report (fx= (at ra 0) 0) "parity worker aarch64-linux -O2" (first-line (at ra 2)))
+                          (report (fx= (at rw 0) 0) "parity worker wasm32-wasi -Os --wasm-compact --wasm-strip"
+                                  (first-line (at rw 2)))))))
+    (cons fails (make-targets x64 a64 wasm js qemu node zstd))))
+
+;; A failed command as one readable line. Dropping the exit code and stderr here would
+;; leave a parity failure saying only that the worker said nothing.
+(def- command-failure ((r (tuple i64 str str))) -> str
+  (cat "rc=" (str (at r 0)) " stdout=" (s/trim (at r 1)) " stderr=" (s/trim (at r 2))))
+
+;; Runs one worker on one frame and returns its report line, or the failure that replaced it.
+(def- run-worker ((c Ctx) (t Targets) (kind str) (name str) (path str) (bytes str)) -> str
+  (!fs-ro !exec !try)
+  (cond
+    ((equal kind "x86-64") (let ((r (run (list (targets-x64 t)) bytes)))
+                             (if (fx= (at r 0) 0) (at r 1) (command-failure r))))
+    ((equal kind "aarch64-qemu")
+     (let ((r (run (list (targets-qemu t) (targets-a64 t)) bytes)))
+       (if (fx= (at r 0) 0) (at r 1) (command-failure r))))
+    (t (let* ((out (cat (ctx-work c) "/wasm-" name ".txt"))
+              (r (run (list (targets-node t) "--single-threaded" "--no-warnings"
+                            (targets-js t) (targets-wasm t) path out) "")))
+         (if (fx= (at r 0) 0) (built-bytes out) (command-failure r))))))
+
+;; True when a worker line agrees with the oracle on both digests and both lengths, the
+;; checked validator accepted the whole frame, and the paired frame really paired.
+(def- parity-ok ((name str) (line str) (sha str) (n i64) (frame-len i64)) -> bool
+  (and (fx> (len line) 0)
+       (equal (field line "sha256") sha)
+       (equal (field line "wksp_sha256") sha)
+       (equal (field line "out") (str n))
+       (equal (field line "wksp_out") (str n))
+       (equal (field line "checked") (str frame-len))
+       (equal (field line "frame") (str frame-len))
+       (or (not (equal name "paired-depth9")) (equal (field line "pair") "1"))))
+
+;; The three targets for one frame, each judged against the same oracle digest.
+(def- parity-kinds ((c Ctx) (t Targets) (name str) (path str) (bytes str) (sha str) (n i64)
+                    (ks (list str)) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+  (if (null ks) fails
+    (let* ((kind (car ks))
+           (line (run-worker c t kind name path bytes))
+           (ok (parity-ok name line sha n (len bytes))))
+      (parity-kinds c t name path bytes sha n (cdr ks)
+                    (fx+ fails
+                         (report ok (cat "parity " name " " kind)
+                                 (if ok (cat "out=" (str n) " pair=" (field line "pair")
+                                             " sha256=" sha)
+                                   (cat "worker said: " (s/trim line)))))))))
+
+;; Decodes one frame with the system CLI when it is there, then holds every available
+;; target to that digest. Without the CLI the native worker supplies the reference, which
+;; still catches a target disagreeing with the others, and the run stays incomplete.
+(def- parity-frame ((c Ctx) (t Targets) (dir str) (name str) (ks (list str)))
+  -> i64 (!io !fs-ro !exec !try)
+  (let* ((path (cat dir "/" name ".zst"))
+         (bytes (built-bytes path))
+         (oracle (if (fx> (len (targets-zstd t)) 0) (run (list (targets-zstd t) "-dc" path) "")
+                   (vec 0 "" "")))
+         (plain (at oracle 1))
+         (ref (if (fx> (len plain) 0) "" (run-worker c t "x86-64" name path bytes)))
+         (sha (if (fx> (len plain) 0) (crypto/sha256-hex plain) (field ref "sha256")))
+         (n (if (fx> (len plain) 0) (len plain) (digits (field ref "out") 0 -1))))
+    (if (or (fx= (len bytes) 0) (not (fx= (at oracle 0) 0)) (fx<= n 0) (fx= (len sha) 0))
+      (report nil (cat "parity " name " oracle")
+              (cat "frame=" (str (len bytes)) " " (command-failure oracle) " native=" (s/trim ref)))
+      (progn
+        (print (cat "  " name ": frame=" (str (len bytes)) " B decoded=" (str n)
+                    " B " (if (fx> (len plain) 0) "zstd" "x86-64") "-sha256=" sha))
+        (parity-kinds c t name path bytes sha n ks 0)))))
+
+;; Every frame in turn.
+(def- parity-loop ((c Ctx) (t Targets) (dir str) (ns (list str)) (ks (list str)) (fails i64))
+  -> i64 (!io !fs-ro !exec !try)
+  (if (null ns) fails
+    (parity-loop c t dir (cdr ns) ks (fx+ fails (parity-frame c t dir (car ns) ks)))))
+
+;; A named tool, or the one on PATH, or "" when there is neither.
+(def- tool ((given str) (name str)) -> str (!fs-ro !exec)
+  (if (fx> (len given) 0) given
+    (let ((p (if (equal name "qemu-aarch64") (sh/find-qemu-aarch64) (sh/which name))))
+      (if (null p) "" p))))
+
+;; Names each missing tool once and returns the skip mark when anything is absent. The
+;; section still runs every target it can, because a missing qemu says nothing about Wasm.
+(def- parity-skips ((qemu str) (node str) (zstd str)) -> i64 !io
+  (let* ((_q (if (fx= (len qemu) 0) (print "[SKIP] parity aarch64-qemu: qemu-aarch64 not found") nil))
+         (_n (if (fx= (len node) 0) (print "[SKIP] parity wasm32-compact: node not found") nil))
+         (_z (if (fx= (len zstd) 0)
+               (print "[SKIP] parity zstd oracle and cli-multiblock-l3: zstd not found") nil)))
+    (if (or (fx= (len qemu) 0) (fx= (len node) 0) (fx= (len zstd) 0)) (skip-mark) 0)))
+
+;; The targets that can actually run, native first as always.
+(def- parity-kinds-available ((qemu str) (node str)) -> (list str)
+  (append (list "x86-64")
+          (append (if (fx> (len qemu) 0) (list "aarch64-qemu") nil)
+                  (if (fx> (len node) 0) (list "wasm32-compact") nil))))
+
+;; The parity section. Missing tools cost their own target and the run's claim to a pass,
+;; and nothing more.
+(def- parity-section ((c Ctx) (o Opts)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((qemu (tool (opts-qemu o) "qemu-aarch64"))
+         (node (tool (opts-node o) "node"))
+         (zstd (tool (opts-zstd o) "zstd"))
+         (skipped (parity-skips qemu node zstd))
+         (ver (if (fx> (len zstd) 0) (run (list zstd "--version") "") (vec 0 "" "")))
+         (_ (print (cat "  oracle: " (if (fx> (len zstd) 0) (s/trim (cat (at ver 1) (at ver 2))) "absent")
+                        " | qemu=" (if (fx> (len qemu) 0) qemu "absent")
+                        " | node=" (if (fx> (len node) 0) node "absent"))))
+         (dir (make-frames c))
+         (f0 (if (fx> (len zstd) 0) (make-cli-frame c zstd dir) 0))
+         (bt (build-targets c o qemu node zstd))
+         (names (if (fx> (len zstd) 0) (frame-names)
+                  (list "multi-block" "huffman-4stream" "fse-rle" "fse-predefined"
+                        "fse-compressed" "paired-depth9"))))
+    (fx+ skipped (if (fx> (fx+ f0 (car bt)) 0) (fx+ f0 (car bt))
+                   (parity-loop c (cdr bt) dir names (parity-kinds-available qemu node) 0)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Warm allocation
+;;; ---------------------------------------------------------------------------
+
+;; Phases in the generated worker. The encoders get more rounds than the decoder because
+;; their rounds are smaller, not because the counters need help separating.
+(def- phases () -> (list Phase)
+  (list (make-phase "zstd_wksp paired-depth9" 0 "0200")
+        (make-phase "zstd_fse_enc fast-packed" 1 "2000")
+        (make-phase "zstd_fse_enc custom+repeat" 2 "2000")
+        (make-phase "zstd_huff_enc plan+emit+treeless" 3 "0200")))
+
+;; One allocation run, returning its combined output when it finished cleanly.
+(def- alloc-run ((bin str) (p Phase) (iters str) (paired str)) -> str !exec
+  (let ((r (run (list bin "--gc-size" "65536" "--gc-stats" "--call" "bench" "--args"
+                      (cat "(" (str (phase-id p)) " " iters " " (format-sexp paired) ")")) "")))
+    (if (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "ALLOC_OK" 0) 0))
+      (cat (at r 1) (at r 2)) (command-failure r))))
+
+;; Zero rounds against many, with the same setup and the same command-line length both
+;; times. Equal allocation and collection counters are the whole claim: 0 B per round.
+(def- alloc-phase ((bin str) (opt str) (p Phase) (paired str)) -> i64 (!io !exec)
+  (let* ((a (alloc-run bin p "0000" paired))
+         (b (alloc-run bin p (phase-iters p) paired))
+         (a0 (int-after a "ALLOC_BYTES=")) (a1 (int-after b "ALLOC_BYTES="))
+         (g0 (int-after a "GC_COLLECTIONS=")) (g1 (int-after b "GC_COLLECTIONS="))
+         (ok (and (fx> a0 0) (fx= a0 a1) (fx>= g0 0) (fx= g0 g1))))
+    (report ok (cat "alloc " (phase-name p) " " opt)
+            (cat "rounds=0/" (str (digits (phase-iters p) 0 -1))
+                 " ALLOC_BYTES=" (str a0) "->" (str a1)
+                 " GC_COLLECTIONS=" (str g0) "->" (str g1)
+                 (if ok " (0 B/round)"
+                   (cat " baseline=[" (s/trim a) "] long=[" (s/trim b) "]"))))))
+
+;; Every phase at one optimization level.
+(def- alloc-phases ((bin str) (opt str) (ps (list Phase)) (paired str) (fails i64))
+  -> i64 (!io !exec)
+  (if (null ps) fails
+    (alloc-phases bin opt (cdr ps) paired
+                  (fx+ fails (alloc-phase bin opt (car ps) paired)))))
+
+;; Builds the allocation worker once per level and runs its phases under a 64 KiB nursery,
+;; which is small enough that per-round allocation could not hide in it.
+(def- alloc-levels ((c Ctx) (src str) (dir str) (os (list str)) (fails i64))
+  -> i64 (!io !fs-ro !exec !try)
+  (if (null os) fails
+    (let* ((opt (car os))
+           (bin (cat (ctx-work c) "/alloc" opt))
+           (b (compile c (list opt "--strict-types") src bin nil))
+           (f1 (if (fx= (at b 0) 0)
+                 (alloc-phases bin opt (phases) (cat dir "/paired-depth9.zst") fails)
+                 (fx+ fails (report nil (cat "alloc worker " opt) (first-line (at b 2)))))))
+      (alloc-levels c src dir (cdr os) f1))))
+
+;; The allocation section, which needs only Alien-generated frames.
+(def- alloc-section ((c Ctx)) -> i64 (!io !fs !fs-ro !exec !try)
+  (alloc-levels c (write-src c "alloc" (alloc-source)) (make-frames c)
+                (list "-O1" "-O2" "-Os") 0))
+
+;;; ---------------------------------------------------------------------------
+;;; Entry point
+;;; ---------------------------------------------------------------------------
+
+;; True when a section should run under the chosen --only value.
+(def- wanted ((o Opts) (name str)) -> bool
+  (or (fx= (len (opts-only o)) 0) (equal (opts-only o) name)))
+
+;; Runs the chosen sections in a fixed order and adds up what they found.
+(def- run-sections ((c Ctx) (o Opts)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((f1 (if (wanted o "opt")
+               (progn (print "== optimizer fallbacks and IR verification (-O2)")
+                      (opt-loop c)) 0))
+         (f2 (if (wanted o "size")
+               (progn (print "== standalone binary sizes and symbol leaks")
+                      (size-loop c (entries) f1)) f1))
+         (f3 (fx+ f2 (if (wanted o "parity")
+                       (progn (print "== live cross-target SHA-256 parity")
+                              (parity-section c o)) 0))))
+    (fx+ f3 (if (wanted o "alloc")
+              (progn (print "== warm allocation (--gc-stats --gc-size 65536)")
+                     (alloc-section c)) 0))))
+
+;; Parses the few flags the profiler takes, refusing anything it does not know.
+(def- parse-args ((args (list str)) (o Opts)) -> Opts
+  (cond
+    ((null args) o)
+    ((and (equal (car args) "--only") (pairp (cdr args)))
+     (parse-args (cddr args) (make-opts (cadr args) (opts-qemu o) (opts-node o) (opts-zstd o))))
+    ((and (equal (car args) "--qemu") (pairp (cdr args)))
+     (parse-args (cddr args) (make-opts (opts-only o) (cadr args) (opts-node o) (opts-zstd o))))
+    ((and (equal (car args) "--node") (pairp (cdr args)))
+     (parse-args (cddr args) (make-opts (opts-only o) (opts-qemu o) (cadr args) (opts-zstd o))))
+    ((and (equal (car args) "--zstd") (pairp (cdr args)))
+     (parse-args (cddr args) (make-opts (opts-only o) (opts-qemu o) (opts-node o) (cadr args))))
+    (t (error (cat "unknown or incomplete argument: " (car args)
+                   " (want --only opt|size|parity|alloc, --qemu PATH, --node PATH or --zstd PATH)")))))
+
+;; Validates --only before any work starts, since a typo should not look like a fast pass.
+(def- only-ok ((v str)) -> bool
+  (or (fx= (len v) 0) (equal v "opt") (equal v "size") (equal v "parity") (equal v "alloc")))
+
+;; Finds the repository from the script path, falling back to the working directory.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+    (if (fx> (len script) 0)
+      (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))
+      (let ((d (sh/cwd))) (if (null d) "." d)))))
+
+;; Entry point. Exit 0 means every check that ran passed and none was skipped.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((o (parse-args (cdr (sys-argv)) (make-opts "" "" "" "")))
+         (root (repo-root))
+         (alien (cat root "/build/alien")))
+    (cond
+      ((not (only-ok (opts-only o)))
+       (progn (print-err (cat "unknown --only value: " (opts-only o))) 2))
+      ((not (sh/exec-p alien))
+       (progn (print "[SKIP] check_zstd_cross_target: build/alien not found") 77))
+      (t (let* ((total (sh/with-temp-dir "alien-zstd-cross-target"
+                         (lambda ((work str)) -> i64
+                           (run-sections (make-ctx root alien (cat root "/lib") work) o))))
+                (skipped (fx>= total (skip-mark)))
+                (fails (if skipped (fx- total (skip-mark)) total)))
+           (cond
+             ((fx> fails 0)
+              (progn (print (cat "FAIL check_zstd_cross_target (" (str fails) " failed"
+                                 (if skipped ", plus skips" "") ")")) 1))
+             (skipped
+              (progn (print "INCOMPLETE check_zstd_cross_target (skipped checks above)") 77))
+             (t (progn (print "ALL CHECKS PASSED check_zstd_cross_target") 0))))))))
