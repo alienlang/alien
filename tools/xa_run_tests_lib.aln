@@ -242,6 +242,7 @@
       "tests/stdlib/codec/compression/deflate_test.aln" "tests/stdlib/codec/compression/deflate_r2_test.aln" "tests/stdlib/codec/compression/deflate_stream_test.aln" "tests/stdlib/codec/compression/deflate_bomb_time.aln"
       "tests/stdlib/codec/zstd_test.aln" "tests/stdlib/codec/lz4_test.aln" "tests/stdlib/codec/compression/compression_scale_test.aln"
       "tests/stdlib/codec/compression/zstd_huff_enc_test.aln" "tests/stdlib/codec/compression/run_zstd_huff_enc.aln"
+      "tests/stdlib/codec/compression/zstd_stream_boundary_test.aln" "tests/stdlib/codec/compression/run_zstd_stream_boundary.aln"
       "tests/stdlib/codec/compression/compression_mutations_test.aln"
       "tests/crypto_test.aln" "tests/stdlib/net/crypto_mem_test.aln" "tests/stdlib/net/crypto_proto_test.aln"
       "tests/stdlib/net/crypto_proto_hostile_test.aln" "tests/webauth_test.aln" "tests/stdlib/codec/wasm_test.aln"

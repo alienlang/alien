@@ -1830,7 +1830,11 @@
          (run-line-check repo-dir "zstd Huffman encoder literal and allocation matrix"
            (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
                  "tests/stdlib/codec/compression/run_zstd_huff_enc.aln" alien tmp-dir)
-           nil "ZSTD_HUFF_MATRIX_OK")))
+           nil "ZSTD_HUFF_MATRIX_OK")
+         (run-line-check repo-dir "zstd stream boundary and heap-cap matrix"
+           (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
+                 "tests/stdlib/codec/compression/run_zstd_stream_boundary.aln" alien tmp-dir)
+           nil "ZSTD_STREAM_BOUNDARY_MATRIX_OK")))
       ((equal kind "lz4") (run-named-checked-codec repo-dir alien tmp-dir "lz4_checked" done))
       (t done))))
 
