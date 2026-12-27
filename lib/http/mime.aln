@@ -452,11 +452,11 @@
                   (and (pair-ss? (car sp--p))
                        (or (null sp--t) (and (pairp sp--t) (let (((sp--p2 (pair a a)) (narrow sp--t)))
                                                              (and (pair-ss? (car sp--p2)) (or (null (cdr sp--p2)) (str-pairs? (cdr sp--p2) (fx- ,cap 2)))))))))))))
-  ;; Checks that a value really carries media type fields, inline fast-pathing 0/1 params (hoisted vec-len + vec-ref).
+  ;; Checks that a value really carries media type fields, inline fast-pathing 0/1 params (mediatype-p proves len=4).
   (def- (mt-shape? a) ((x a)) -> bool
     (and (mediatype-p x)
          (let (((v (vec a)) (narrow x)))
-           (and (fx= (vec-len v) 4) (stringp (vec-ref v 1)) (stringp (vec-ref v 2)) (str-pairs-01? (vec-ref v 3) 1024)))))
+           (and (stringp (vec-ref v 1)) (stringp (vec-ref v 2)) (str-pairs-01? (vec-ref v 3) 1024)))))
   ;; True only for a valid MediaType: lowercase tokens and parameter names, control-free values and a formatted
   ;; form within 16 KiB, exactly what media-type-new would build. The accessors below check the shape only.
   (def (media-type? a) ((x a)) -> bool
@@ -525,58 +525,64 @@
     (if (and (not (null ps)) (fx> (params-size ps 0 (fx+ (len k) (fx+ 1 (len u)))) 16384))
       (fail "formatted media type exceeds 16384 bytes")
       (res/Ok (make-mediatype k u ps))))
-  ;; O(1) case-insensitive ID for universal IANA RFC 9110 top-5 media types (0=miss, 1..7=exact match preserving charset case!).
-  (def- common-mt-id ((s str) (n i64)) -> i64
+  ;; O(1) case-insensitive ROM singleton lookup for universal IANA RFC 9110 top-5 media types (zero alloc, zero u64 boxing!).
+  (def- common-mt ((s str) (n i64)) -> (? MediaType)
     (case n
-      (10 (if (and (u64= (u64-or (bytes-u64-at s 0) 2314885393379500064) 7020109268283581812) (fx= (fxor (bytes-u16-at s 8) 8224) 28265)) 1 0))
-      (16 (if (and (u64= (u64-or (bytes-u64-at s 0) 2314885530818453536) 8386093285582598241) (u64= (u64-or (bytes-u64-at s 8) 2314885530281582624) 7957705966486450025)) 2 0))
+      (10 (if (and (u64= (u64-or (bytes-u64-at s 0) 2314885393379500064) 7020109268283581812) (fx= (fxor (bytes-u16-at s 8) 8224) 28265))
+            (narrow '#(__struct_http.mime/mediatype "text" "plain" nil)) nil))
+      (16 (if (and (u64= (u64-or (bytes-u64-at s 0) 2314885530818453536) 8386093285582598241) (u64= (u64-or (bytes-u64-at s 8) 2314885530281582624) 7957705966486450025))
+            (narrow '#(__struct_http.mime/mediatype "application" "json" nil)) nil))
       (24 (let ((w0 (bytes-u64-at s 0)) (w1 (bytes-u64-at s 8)) (w2 (bytes-u64-at s 16)))
             (cond
-              ((and (u64= (u64-or w0 2314885530818453536) 8386093285582598241) (u64= (u64-or w1 2314885530281582624) 7310577424317443945) (u64= (u64-or w2 2314885530818445344) 7881692365129461108)) 3)
+              ((and (u64= (u64-or w0 2314885530818453536) 8386093285582598241) (u64= (u64-or w1 2314885530281582624) 7310577424317443945) (u64= (u64-or w2 2314885530818445344) 7881692365129461108))
+               (narrow '#(__struct_http.mime/mediatype "application" "octet-stream" nil)))
               ((and (u64= (u64-or w0 2314885393379500064) 7887043400459380084) (u64= (u64-or w1 2314885530816348192) 8318818562674277228) (u64= (u64-or w2 35322347921440) 4048004290445145189))
-               (let ((cw (bytes-u32-at s 19))) (cond ((fx= cw 759583829) 4) ((fx= cw 761689205) 5) (t 0))))
-              (t 0))))
+               (let ((cw (bytes-u32-at s 19)))
+                 (cond ((fx= cw 759583829) (narrow '#(__struct_http.mime/mediatype "text" "html" (("charset" . "UTF-8")))))
+                       ((fx= cw 761689205) (narrow '#(__struct_http.mime/mediatype "text" "html" (("charset" . "utf-8")))))
+                       (t nil))))
+              (t nil))))
       (25 (if (and (u64= (u64-or (bytes-u64-at s 0) 2314885393379500064) 7020109268283581812) (u64= (u64-or (bytes-u64-at s 8) 2314885530279485472) 8241983568016535145) (u64= (u64-or (bytes-u64-at s 16) 9042521067888672) 3271430226222278003) (fx= (byte s 24) 56))
-            (let ((cw (bytes-u32-at s 20))) (cond ((fx= cw 759583829) 6) ((fx= cw 761689205) 7) (t 0))) 0))
-      (t 0)))
+            (let ((cw (bytes-u32-at s 20)))
+              (cond ((fx= cw 759583829) (narrow '#(__struct_http.mime/mediatype "text" "plain" (("charset" . "UTF-8")))))
+                    ((fx= cw 761689205) (narrow '#(__struct_http.mime/mediatype "text" "plain" (("charset" . "utf-8")))))
+                    (t nil))) nil))
+      (t nil)))
   ;; Fast path for common trimmed RFC 9110 `type/subtype[; key=tok]` (<= 8000 B, zero head-at/params-at overhead).
   (def- fast-mt-parse ((s str) (n i64)) -> (? MediaType)
-    (case (common-mt-id s n)
-      (1 (make-mediatype "text" "plain" nil)) (2 (make-mediatype "application" "json" nil)) (3 (make-mediatype "application" "octet-stream" nil))
-      (4 (make-mediatype "text" "html" '(("charset" . "UTF-8")))) (5 (make-mediatype "text" "html" '(("charset" . "utf-8"))))
-      (6 (make-mediatype "text" "plain" '(("charset" . "UTF-8")))) (7 (make-mediatype "text" "plain" '(("charset" . "utf-8"))))
-      (t
-       (if (or (fx= n 0) (fx> n 8000) (_cu/ws-byte-p (byte s 0)) (_cu/ws-byte-p (byte s (fx- n 1)))) nil
-         (bind ((te i64) (tup bool)) (token-end-case s 0 n 0)
-           (if (or (fx= te 0) (fx> te 256) (fx>= te n) (not (fx= (byte s te) 47))) nil
-             (let ((s0 (fx+ te 1)))
-               (bind ((se i64) (sup bool)) (token-end-case s s0 n 0)
-                 (cond ((or (fx= se s0) (fx> (fx- se s0) 256)) nil)
-                       ((fx= se n) (make-mediatype (sub-lower s 0 te tup) (sub-lower s s0 se sup) nil))
-                       (t (let ((i1 (skip-ws s se n)))
-                            (if (or (fx>= i1 n) (not (fx= (byte s i1) 59))) nil
-                              (let ((i2 (skip-ws s (fx+ i1 1) n)))
-                                (bind ((ne i64) (nup bool)) (token-end-case s i2 n 0)
-                                  (if (or (fx= ne i2) (fx> (fx- ne i2) 256) (fx>= ne n) (not (fx= (byte s ne) 61))) nil
-                                    (let* ((v0 (fx+ ne 1)) (ve (if (and (fx< v0 n) (not (fx= (byte s v0) 34))) (token-end s v0 n) v0)))
-                                      (if (and (fx> ve v0) (fx= ve n))
-                                        (let ((pv (if (and (fx= (fx- ve v0) 5) (fx= (byte s (fx+ v0 4)) 56))
-                                                    (let ((w (bytes-u32-at s v0))) (cond ((fx= w 759583829) "UTF-8") ((fx= w 761689205) "utf-8") (t (sub s v0 ve))))
-                                                    (sub s v0 ve))))
-                                          (make-mediatype (sub-lower s 0 te tup) (sub-lower s s0 se sup) (list (cons (sub-lower s i2 ne nup) pv))))
-                                        nil)))))))))))))))))
+    (if (or (fx= n 0) (fx> n 8000) (_cu/ws-byte-p (byte s 0)) (_cu/ws-byte-p (byte s (fx- n 1)))) nil
+      (bind ((te i64) (tup bool)) (token-end-case s 0 n 0)
+        (if (or (fx= te 0) (fx> te 256) (fx>= te n) (not (fx= (byte s te) 47))) nil
+          (let ((s0 (fx+ te 1)))
+            (bind ((se i64) (sup bool)) (token-end-case s s0 n 0)
+              (cond ((or (fx= se s0) (fx> (fx- se s0) 256)) nil)
+                    ((fx= se n) (make-mediatype (sub-lower s 0 te tup) (sub-lower s s0 se sup) nil))
+                    (t (let ((i1 (skip-ws s se n)))
+                         (if (or (fx>= i1 n) (not (fx= (byte s i1) 59))) nil
+                           (let ((i2 (skip-ws s (fx+ i1 1) n)))
+                             (bind ((ne i64) (nup bool)) (token-end-case s i2 n 0)
+                               (if (or (fx= ne i2) (fx> (fx- ne i2) 256) (fx>= ne n) (not (fx= (byte s ne) 61))) nil
+                                 (let* ((v0 (fx+ ne 1)) (ve (if (and (fx< v0 n) (not (fx= (byte s v0) 34))) (token-end s v0 n) v0)))
+                                   (if (and (fx> ve v0) (fx= ve n))
+                                     (let ((pv (if (and (fx= (fx- ve v0) 5) (fx= (byte s (fx+ v0 4)) 56))
+                                                 (let ((w (bytes-u32-at s v0))) (cond ((fx= w 759583829) "UTF-8") ((fx= w 761689205) "utf-8") (t (sub s v0 ve))))
+                                                 (sub s v0 ve))))
+                                       (make-mediatype (sub-lower s 0 te tup) (sub-lower s s0 se sup) (list (cons (sub-lower s i2 ne nup) pv))))
+                                     nil)))))))))))))))
   ;; Parses an RFC 9110 media type: tokens, quoted-string unescaping, lowercase names, unique params, <= 16 KiB formatted.
   (def (media-type-parse a) ((input a)) -> (res/Result MediaType str)
     (cond
       ((not (stringp input)) (fail "expected a string"))
       ((fx> (len (str input)) 16384) (fail "header value exceeds 16384 bytes"))
-      (t (let* ((s (str input)) (fm (fast-mt-parse s (len s))))
-           (if (not (null fm)) (res/Ok fm)
-             (bind ((ok bool) (err str) (_pos i64) (kind str) (subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
-               (head-at s 0 (trim-ws s 0 (len s)) -1 0)
-               (cond ((not ok) (fail err))
-                     ((or (null ps) (fx<= (len s) 8000)) (res/Ok (make-mediatype kind subt ps)))
-                     (t (mt-make kind subt ps)))))))))
+      (t (let* ((s (str input)) (n (len s)) (cm (common-mt s n)))
+           (if (not (null cm)) (res/Ok cm)
+             (let ((fm (fast-mt-parse s n)))
+               (if (not (null fm)) (res/Ok fm)
+                 (bind ((ok bool) (err str) (_pos i64) (kind str) (subt str) (ps (list (pair str str))) (_seen (? (map str str))) (_q i64))
+                   (head-at s 0 (trim-ws s 0 n) -1 0)
+                   (cond ((not ok) (fail err))
+                         ((or (null ps) (fx<= n 8000)) (res/Ok (make-mediatype kind subt ps)))
+                         (t (mt-make kind subt ps)))))))))))
   ;; Exact formatted size of a parameter value: a token, or a quoted-string with escaped DQUOTE and backslash.
   (def- value-size ((v str) (force bool) (i i64) (n i64)) -> i64
     (if (and (not force) (fx= i 0) (token? v 0 (len v)))
@@ -1075,12 +1081,11 @@
   (struct Part (headers (list (pair str str))) (name (? str)) (filename (? str)) (ctype (? str)) (body str))
   ;; A string or nil.
   (def- (opt-str? a) ((x a)) -> bool (or (null x) (stringp x)))
-  ;; Checks a part value, including at most 64 (name . value) headers (inline 0/1/2/3/4-header check + hoisted vec-len).
+  ;; Checks a part value, including at most 64 (name . value) headers (inline 0..4-header check; part-p proves len=6).
   (def- (part-shape? a) ((x a)) -> bool
     (and (part-p x)
          (let (((v (vec a)) (narrow x)))
-           (and (fx= (vec-len v) 6)
-                (let ((hs (vec-ref v 1)))
+           (and (let ((hs (vec-ref v 1)))
                   (or (null hs) (and (pairp hs) (let* (((p1 (pair a a)) (narrow hs)) (t1 (cdr p1))) (and (pair-ss? (car p1))
                     (or (null t1) (and (pairp t1) (let* (((p2 (pair a a)) (narrow t1)) (t2 (cdr p2))) (and (pair-ss? (car p2))
                       (or (null t2) (and (pairp t2) (let* (((p3 (pair a a)) (narrow t2)) (t3 (cdr p3))) (and (pair-ss? (car p3))
@@ -1392,12 +1397,12 @@
         (cond ((eq (car p0) key) (cdr p0))
               ((and (not (null r0)) (eq (car (car r0)) key)) (cdr (car r0)))
               (t (assoc-str-len ps key (len key)))))))
-  ;; Fast zero-alloc validator for part Content-Type header (O(1) hit via common-mt-id, exact match for <= 1 param).
+  ;; Fast zero-alloc validator for part Content-Type header (O(1) hit via common-mt, exact match for <= 1 param).
   (def- valid-media-type-str? ((s str)) -> bool
     (let ((n (len s)))
       (cond
         ((fx> n 16384) nil)
-        ((fx> (common-mt-id s n) 0) t)
+        ((not (null (common-mt s n))) t)
         (t
          (let* ((end (trim-ws s 0 n)) (i0 (skip-ws s 0 end)) (te (token-end s i0 end)))
            (if (or (fx= te i0) (fx> (fx- te i0) 256) (fx>= te end) (not (fx= (byte s te) 47))) nil
@@ -1476,17 +1481,17 @@
          ((res/Ok d)
           (let* ((ps (disposition-params d)) (nm (assoc-str ps "name")) (fx (assoc-str ps "filename*")))
             (res/Ok (make-part hs nm (if (not (null fx)) fx (assoc-str ps "filename")) ctv body))))))))
-  ;; Builds a parsed part without Result wrapping on the fast path, returning (values (? Part) err).
+  ;; Builds a parsed part without Result wrapping on the fast path, returning (values (? Part) err); hs values are already trimmed.
   (def- parsed-part-mv ((hs (list (pair str str))) (body str)) -> (values (? Part) str)
     (let ((cd (assoc-str hs "content-disposition")) (ctv (assoc-str hs "content-type")))
       (cond
         ((and (not (null ctv)) (not (valid-media-type-str? ctv))) (values nil "mime: invalid part Content-Type"))
         ((null cd) (values (make-part hs nil nil ctv body) ""))
         ((fx<= (len cd) 8000)
-         (let ((end (trim-ws cd 0 (len cd))))
+         (let ((end (len cd)))
            (bind ((hit i64) (fnm (? str)) (ffn (? str))) (fast-disp-params cd end)
              (if (fx= hit 1) (values (make-part hs fnm ffn ctv body) "")
-               (match (parsed-part-slow hs cd ctv body end) ((res/Ok p) (values p "")) ((res/Err e) (values nil e)))))))
+               (match (parsed-part-slow hs cd ctv body (trim-ws cd 0 end)) ((res/Ok p) (values p "")) ((res/Err e) (values nil e)))))))
         (t (match (parsed-part-slow hs cd ctv body -1) ((res/Ok p) (values p "")) ((res/Err e) (values nil e)))))))
   ;; 6-GP-arg zero-TLS-spill multipart part loop (cc = part-cap(0..9) | header-cap(10..16) | hbyte-cap(17..31) | count(32..41)).
   (def- parts-at ((s str) (i i64) (b str) (nlb str) (cc i64) (acc (list Part))) -> (res/Result (list Part) str)
@@ -1864,7 +1869,7 @@
              (let* ((j (cond ((fx= (fxand c0 8) 0) i) ((fx= (fxand c1 8) 0) (fx+ i 1)) ((fx= (fxand c2 8) 0) (fx+ i 2)) (t (fx+ i 3))))
                     (bj (byte s j)))
                (if (or (fx= bj 95) (fx= bj 61))
-                 (let* ((pre (fx- j start)) ((o0 !strbuf) (strbuf-new (fx+ (fx- end start) 1)))
+                 (let* ((pre (fx- j start)) ((o0 !strbuf) (strbuf-new (fx- end start)))
                         ((o1 !strbuf)
                          (cond ((fx= pre 0) o0)
                                ((fx= pre 1) (strbuf-push-byte! o0 (fxand w 255)))
@@ -1875,7 +1880,7 @@
         ((fx>= i end) (values (sub s start end) t))
         (t (let ((b (byte s i)))
              (cond ((or (fx= b 95) (fx= b 61))
-                    (let* (((o0 !strbuf) (strbuf-new (fx+ (fx- end start) 1))) ((o1 !strbuf) (if (fx> i start) (strbuf-push-slice! o0 s start i) o0)))
+                    (let* (((o0 !strbuf) (strbuf-new (fx- end start))) ((o1 !strbuf) (if (fx> i start) (strbuf-push-slice! o0 s start i) o0)))
                       (q-decode-sb s i end o1 1)))
                    ((not (fx= (fxand (byte lut b) 8) 0)) (q-decode-clean s start (fx+ i 1) end)) (t (values nil nil))))))))
   ;; 256-byte pure-ASCII Base64 decode LUT macro: byte(lut, b) - 48 is 0..63 for valid Base64 chars, -15 ('!') for invalid.
