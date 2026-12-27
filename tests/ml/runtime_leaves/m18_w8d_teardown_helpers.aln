@@ -941,12 +941,322 @@
   (import ml.num :as num)
   (export run-dma-wait-fault-ptx-test!)
 
+  (def- w8d-chk! ((msg str) (ok bool)) -> bool
+    (if ok t (error (cat "w8d dma wait PTX test FAIL: " msg))))
+
+  (def- w8d-single-stmt? ((tl str)) -> bool
+    (let* ((nl (len tl)) (sc (string-find tl ";" 0)))
+      (and (fx> nl 0) (fx< (string-find tl "//" 0) 0)
+           (or (fx< sc 0) (fx= sc (fx- nl 1))))))
+
+  (def- w8d-label-name ((tl str)) -> str
+    (if (and (w8d-single-stmt? tl) (fx> (len tl) 1) (s/ends-with tl ":")
+             (fx< (string-find tl " " 0) 0) (fx< (string-find tl ";" 0) 0))
+      (sub tl 0 (fx- (len tl) 1))
+      ""))
+
+  (def- w8d-bra-target ((tl str) (pfx str)) -> str
+    (if (and (w8d-single-stmt? tl) (s/starts-with tl pfx) (s/ends-with tl ";"))
+      (let ((t0 (s/trim (sub tl (len pfx) (fx- (len tl) 1)))))
+        (if (and (fx> (len t0) 0) (fx< (string-find t0 " " 0) 0)) t0 ""))
+      ""))
+
+  (def- w8d-reg-token? ((x str)) -> bool
+    (and (fx> (len x) 1) (s/starts-with x "%") (fx< (string-find x " " 0) 0) (fx< (string-find x "," 0) 0)))
+
+  (def- w8d-lines-to-pv ((xs (list str)) (pv any)) -> any
+    (if (null xs) pv (w8d-lines-to-pv (cdr xs) (pvec-push pv (s/trim (car xs))))))
+
+  (def- w8d-build-lbl-map-go ((ls any) (i i64) (n i64) (m any)) -> any
+    (if (fx>= i n) m
+      (let ((lb (w8d-label-name (pvec-ref ls i))))
+        (if (fx> (len lb) 0)
+          (if (has m lb) nil (w8d-build-lbl-map-go ls (fx+ i 1) n (put m lb i)))
+          (w8d-build-lbl-map-go ls (fx+ i 1) n m)))))
+
+  (def- w8d-count-bra-to-go ((ls any) (i i64) (n i64) (lbl str) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((tl (pvec-ref ls i)))
+        (cond
+          ((fx= (len tl) 0) (w8d-count-bra-to-go ls (fx+ i 1) n lbl acc))
+          ((or (not (w8d-single-stmt? tl)) (fx>= (string-find tl "bra.uni" 0) 0)) -1)
+          (t (let ((hit (or (equal (w8d-bra-target tl "bra ") lbl)
+                            (and (s/starts-with tl "@")
+                                 (let ((bp (string-find tl " bra " 0)))
+                                   (and (fx> bp 0) (equal (w8d-bra-target (sub tl (fx+ bp 1) (len tl)) "bra ") lbl)))))))
+               (w8d-count-bra-to-go ls (fx+ i 1) n lbl (if hit (fx+ acc 1) acc))))))))
+
+  (def- w8d-extract-bracket-reg ((tl str) (pfx str)) -> str
+    (if (and (w8d-single-stmt? tl) (s/starts-with tl pfx) (s/ends-with tl "];"))
+      (let ((rg (s/trim (sub tl (len pfx) (fx- (len tl) 2)))))
+        (if (w8d-reg-token? rg) rg ""))
+      ""))
+
+  ;; Verifies the backoff block between <skip_lbl>: and <join_lbl>: in the same wait loop:
+  ;;   setp.ge.u32 %tp0, <cnt>, 64; [and.pred %tp1, <pred>, %tp0;] @!%tp{0,1} bra <slp>; nanosleep.u32 64; <slp>: <join_lbl>:
+  (def- w8d-backoff-ok? ((ls any) (n i64) (lbls any) (sk i64) (jn i64) (cnt str) (pred str)) -> bool
+    (let* ((want-ge (cat "setp.ge.u32 %tp0, " cnt ", 64;"))
+           (want-and (cat "and.pred %tp1, " pred ", %tp0;")))
+      (cond
+        ((and (fx= (fx+ sk 5) jn) (fx< jn n)
+              (equal (pvec-ref ls (fx+ sk 1)) want-ge)
+              (equal (pvec-ref ls (fx+ sk 3)) "nanosleep.u32 64;"))
+         (let ((slp (w8d-bra-target (pvec-ref ls (fx+ sk 2)) "@!%tp0 bra ")))
+           (and (fx> (len slp) 0) (has lbls slp) (fx= (get lbls slp) (fx+ sk 4)))))
+        ((and (fx= (fx+ sk 6) jn) (fx< jn n)
+              (equal (pvec-ref ls (fx+ sk 1)) want-ge)
+              (equal (pvec-ref ls (fx+ sk 2)) want-and)
+              (equal (pvec-ref ls (fx+ sk 4)) "nanosleep.u32 64;"))
+         (let ((slp (w8d-bra-target (pvec-ref ls (fx+ sk 3)) "@!%tp1 bra ")))
+           (and (fx> (len slp) 0) (has lbls slp) (fx= (get lbls slp) (fx+ sk 5)))))
+        (t nil))))
+
+  ;; Verifies the non-abort timeout guard starting at <tmo_lbl>: (target of `@!%tp0 bra <tmo_lbl>;` at i+3)
+  ;; and its skip path `<tmo_skip>: <hab_join>: <skip_lbl>:`. Rejects clearing the loop predicate before
+  ;; the timeout check or inverting `setp.ge.u64`. Does not inspect the timeout-taken body (tl+7..ts-1).
+  (def- w8d-tmo-guard-ok? ((ls any) (n i64) (lbls any) (i i64) (sk i64)) -> any
+    (let* ((tmo-lbl (if (fx< (fx+ i 3) n) (w8d-bra-target (pvec-ref ls (fx+ i 3)) "@!%tp0 bra ") ""))
+           (tl (if (and (fx> (len tmo-lbl) 0) (has lbls tmo-lbl)) (get lbls tmo-lbl) -1)))
+      (if (or (fx<= tl (fx+ i 5)) (fx>= (fx+ tl 6) sk))
+        (cons 'err "tmo-lbl-range")
+        (let* ((ne-ln (pvec-ref ls (fx+ tl 1)))
+               (tmo (if (and (w8d-single-stmt? ne-ln) (s/starts-with ne-ln "setp.ne.u64 %tp0, ") (s/ends-with ne-ln ", 0;"))
+                      (let ((r (s/trim (sub ne-ln 18 (fx- (len ne-ln) 4))))) (if (w8d-reg-token? r) r "")) ""))
+               (sub-ln (pvec-ref ls (fx+ tl 3)))
+               (t0 (if (and (w8d-single-stmt? sub-ln) (s/starts-with sub-ln "sub.u64 %trdu1, %trdu0, ") (s/ends-with sub-ln ";"))
+                     (let ((r (s/trim (sub sub-ln 24 (fx- (len sub-ln) 1))))) (if (w8d-reg-token? r) r "")) ""))
+               (ts-lbl (w8d-bra-target (pvec-ref ls (fx+ tl 6)) "@!%tp2 bra "))
+               (ts (if (and (fx> (len ts-lbl) 0) (has lbls ts-lbl)) (get lbls ts-lbl) -1)))
+          (cond
+            ((or (fx= (len tmo) 0) (fx= (len t0) 0)) (cons 'err "tmo-guard-regs"))
+            ((not (equal (pvec-ref ls (fx+ tl 2)) "mov.u64 %trdu0, %globaltimer;")) (cons 'err "tmo-timer-read"))
+            ((not (equal (pvec-ref ls (fx+ tl 4)) (cat "setp.ge.u64 %tp1, %trdu1, " tmo ";"))) (cons 'err "tmo-ge-cmp"))
+            ((not (equal (pvec-ref ls (fx+ tl 5)) "and.pred %tp2, %tp0, %tp1;")) (cons 'err "tmo-and-pred"))
+            ((or (not (fx= ts (fx- sk 2))) (fx= (len (w8d-label-name (pvec-ref ls (fx+ ts 1)))) 0))
+             (cons 'err "tmo-skip-chain"))
+            (t (cons 'ok (cons tmo-lbl tmo))))))))
+
+  ;; Syntactic, branch-aware CFG check (by register name) for wait site `i` (`ld.acquire.sys.global.u32 %tru0, [<hab>];`).
+  ;; Verifies: (1) loop header tie (`flag != hab`, `need` distinct from `fv`/`flag`/`hab`, single branch to `else`),
+  ;; (2) exact ready-path order (`mov 0` -> `setp.ne` -> `or.pred` -> `bra join` -> `bra loop` -> `exit`),
+  ;; (3) 256-poll throttle prefix + non-abort timeout guard (`w8d-tmo-guard-ok?`) + same-loop backoff block.
+  ;; Scope limits: does not perform pointer-alias analysis on `<flag>` vs `<hab>`, prove `<need>`'s runtime value,
+  ;; inspect the abort-taken body, timeout-taken body, start-time or initial poll-counter setup, or scan
+  ;; non-acquire loads outside wait loops. Runtime flag/peer addresses and abort checks are verified dynamically
+  ;; by the 9 live PTX-interp runs here for pipelined waits and ZC AG (slot 0, rank 0 of 2, first CTA); for ZC
+  ;; reductions and ZC AR+RMSNorm, `tests/ml/ffi/gir/m18_w5b4_gir_plan_nccl_paged_dma_test.aln` runs with all
+  ;; peers ready and timeout=0, so unready-peer `<need>`, polled-peer, and abort-address checks for those ZC waits
+  ;; are not covered here.
+  (def- w8d-parse-wait-site ((ls any) (n i64) (lbls any) (i i64)) -> any
+    (let* ((el (fx- i 6)) (br (fx- el 5)) (lh (fx- br 5)))
+      (if (or (null lbls) (fx< lh 0) (fx>= i n)) (cons 'err "bounds-or-lbls")
+        (let* ((hab (w8d-extract-bracket-reg (pvec-ref ls i) "ld.acquire.sys.global.u32 %tru0, ["))
+               (flag (w8d-extract-bracket-reg (pvec-ref ls (fx- br 3)) "ld.acquire.sys.global.u64 %trdu0, ["))
+               (loop-lbl (w8d-label-name (pvec-ref ls lh)))
+               (else-lbl (w8d-label-name (pvec-ref ls el)))
+               (join-lbl (w8d-bra-target (pvec-ref ls (fx- el 1)) "bra "))
+               (skip-lbl (w8d-bra-target (pvec-ref ls (fx- i 1)) "@!%tp0 bra "))
+               (mv-ln (pvec-ref ls (fx- br 2)))
+               (fv (if (and (w8d-single-stmt? mv-ln) (s/starts-with mv-ln "mov.u64 ") (s/ends-with mv-ln ", %trdu0;"))
+                     (let ((r (s/trim (sub mv-ln 8 (fx- (len mv-ln) 9))))) (if (w8d-reg-token? r) r "")) ""))
+               (ge-ln (pvec-ref ls (fx- br 1)))
+               (ge-pfx (cat "setp.ge.u64 %tp0, " fv ", "))
+               (need (if (and (fx> (len fv) 0) (w8d-single-stmt? ge-ln) (s/starts-with ge-ln ge-pfx) (s/ends-with ge-ln ";"))
+                       (let ((r (s/trim (sub ge-ln (len ge-pfx) (fx- (len ge-ln) 1))))) (if (w8d-reg-token? r) r "")) ""))
+               (or-ln (pvec-ref ls (fx+ br 3)))
+               (pred (if (and (w8d-single-stmt? or-ln) (s/starts-with or-ln "or.pred ") (s/ends-with or-ln ", %tp0, %tp0;"))
+                       (let ((r (s/trim (sub or-ln 8 (fx- (len or-ln) 13))))) (if (s/starts-with r "%vp") r "")) ""))
+               (exit-lbl (if (fx> (len pred) 0) (w8d-bra-target (pvec-ref ls (fx- br 4)) (cat "@!" pred " bra ")) ""))
+               (add-ln (pvec-ref ls (fx+ el 1)))
+               (cnt (if (and (w8d-single-stmt? add-ln) (s/starts-with add-ln "add.u32 %tru0, ") (s/ends-with add-ln ", 1;"))
+                      (let ((r (s/trim (sub add-ln 15 (fx- (len add-ln) 4))))) (if (w8d-reg-token? r) r "")) ""))
+               (jn (if (and (fx> (len join-lbl) 0) (has lbls join-lbl)) (get lbls join-lbl) -1))
+               (sk (if (and (fx> (len skip-lbl) 0) (has lbls skip-lbl)) (get lbls skip-lbl) -1))
+               (ex (if (and (fx> (len exit-lbl) 0) (has lbls exit-lbl)) (get lbls exit-lbl) -1))
+               (tmo-r (if (and (fx> sk i) (fx> jn sk)) (w8d-tmo-guard-ok? ls n lbls i sk) (cons 'err "skip-join-order"))))
+          (cond
+            ((or (fx= (len hab) 0) (fx= (len flag) 0) (fx= (len loop-lbl) 0) (fx= (len else-lbl) 0)
+                 (fx= (len fv) 0) (fx= (len need) 0) (fx= (len pred) 0) (fx= (len cnt) 0))
+             (cons 'err "header-tokens"))
+            ((or (equal flag hab) (equal need fv) (equal need flag) (equal need hab)) (cons 'err "reg-distinct"))
+            ((or (fx<= sk i) (fx<= jn sk) (not (fx= ex (fx+ jn 2))) (fx>= ex n)) (cons 'err "label-order-or-exit"))
+            ((not (equal (pvec-ref ls br) (cat "@!%tp0 bra " else-lbl ";"))) (cons 'err "else-branch"))
+            ((not (fx= (w8d-count-bra-to-go ls 0 n else-lbl 0) 1)) (cons 'err "else-branch-unique"))
+            ((or (not (equal (pvec-ref ls (fx+ br 1)) "mov.u32 %tru0, 0;"))
+                 (not (equal (pvec-ref ls (fx+ br 2)) "setp.ne.u32 %tp0, %tru0, 0;")))
+             (cons 'err "ready-block-order"))
+            ((or (not (equal (pvec-ref ls (fx+ el 2)) (cat "mov.u32 " cnt ", %tru0;")))
+                 (not (equal (pvec-ref ls (fx+ el 3)) (cat "and.b32 %tru0, " cnt ", 255;")))
+                 (not (equal (pvec-ref ls (fx+ el 4)) "setp.eq.u32 %tp0, %tru0, 0;")))
+             (cons 'err "throttle-256"))
+            ((not (eq (car tmo-r) 'ok)) tmo-r)
+            ((not (w8d-backoff-ok? ls n lbls sk jn cnt pred)) (cons 'err "backoff-block"))
+            ((not (equal (pvec-ref ls (fx+ jn 1)) (cat "bra " loop-lbl ";"))) (cons 'err "back-edge-loop"))
+            (t (cons 'ok
+                 (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+                      "loop" loop-lbl) "exit" exit-lbl) "else" else-lbl) "join" join-lbl)
+                      "skip" skip-lbl) "pred" pred) "flag" flag) "fv" fv) "need" need)
+                      "hab" hab) "cnt" cnt) "tmo-lbl" (car (cdr tmo-r))) "tmo" (cdr (cdr tmo-r))))))))))
+
+  (def- w8d-check-entry-sites-go ((nm str) (ls any) (n i64) (lbls any) (i i64) (found i64)) -> i64
+    (if (fx>= i n) found
+      (let ((tl (pvec-ref ls i)))
+        (if (s/starts-with tl "ld.acquire.sys.global.u32 %tru0, [")
+          (let* ((hr (w8d-extract-bracket-reg tl "ld.acquire.sys.global.u32 %tru0, ["))
+                 (hm (if (fx< (fx+ i 5) n) (pvec-ref ls (fx+ i 1)) ""))
+                 (hv (if (and (w8d-single-stmt? hm) (s/starts-with hm "mov.u32 ") (s/ends-with hm ", %tru0;"))
+                       (let ((r (s/trim (sub hm 8 (fx- (len hm) 8))))) (if (w8d-reg-token? r) r "")) ""))
+                 (ok-cmp (and (fx> (len hr) 0) (fx> (len hv) 0) (fx< (fx+ i 5) n)
+                              (equal (pvec-ref ls (fx+ i 2)) (cat "setp.ne.u32 %tp0, " hv ", 0;"))
+                              (s/starts-with (pvec-ref ls (fx+ i 3)) "@!%tp0 bra ")))
+                 (ok-rel (and ok-cmp
+                              (equal (pvec-ref ls (fx+ i 4)) "mov.u32 %tru0, 1;")
+                              (equal (pvec-ref ls (fx+ i 5)) (cat "st.release.sys.global.u32 [" hr "], %tru0;"))))
+                 (res (w8d-parse-wait-site ls n lbls i)))
+            (w8d-chk! (cat nm " setp.ne.u32 %tp0, " hv ", 0 (abort compare)") ok-cmp)
+            (w8d-chk! (cat nm " st.release.sys.global.u32 [" hr "], 1") ok-rel)
+            (w8d-chk! (cat nm " wait-site CFG rule=" (if (eq (car res) 'ok) "ok" (str (cdr res)))) (eq (car res) 'ok))
+            (w8d-check-entry-sites-go nm ls n lbls (fx+ i 1) (fx+ found 1)))
+          (w8d-check-entry-sites-go nm ls n lbls (fx+ i 1) found)))))
+
+  (def- w8d-extract-entry ((ptx str) (nm str)) -> str
+    (let* ((st (string-find ptx (cat ".visible .entry " nm "(") 0))
+           (_ (w8d-chk! (cat "entry present: " nm) (fx>= st 0)))
+           (en (string-find ptx "\n}\n" st)))
+      (sub ptx st (if (fx< en 0) (len ptx) (fx+ en 3)))))
+
+  (def- w8d-check-all-sites! ((ptx str) (specs (list (pair str i64)))) -> bool
+    (if (null specs) t
+      (let* ((nm (car (car specs))) (want (cdr (car specs)))
+             (ls (w8d-lines-to-pv (s/split-lines (w8d-extract-entry ptx nm)) (pvec-empty)))
+             (n (pvec-len ls))
+             (lbls (w8d-build-lbl-map-go ls 0 n (map))))
+        (w8d-chk! (cat nm " valid unique label map") (not (null lbls)))
+        (w8d-chk! (cat nm " wait site count == " (str want))
+          (fx= (w8d-check-entry-sites-go nm ls n lbls 0 0) want))
+        (w8d-check-all-sites! ptx (cdr specs)))))
+
+  (def- w8d-find-first-site ((ls any) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((s/starts-with (pvec-ref ls i) "ld.acquire.sys.global.u32 %tru0, [") i)
+      (t (w8d-find-first-site ls (fx+ i 1) n))))
+
+  (def- w8d-parse-src ((src str)) -> any
+    (let* ((ls (w8d-lines-to-pv (s/split-lines src) (pvec-empty)))
+           (n (pvec-len ls))
+           (lbls (w8d-build-lbl-map-go ls 0 n (map)))
+           (si (w8d-find-first-site ls 0 n)))
+      (cond
+        ((null lbls) (cons 'err "unique-label-map"))
+        ((fx< si 0) (cons 'err "no-wait-site"))
+        (t (w8d-parse-wait-site ls n lbls si)))))
+
+  (def- w8d-assert-neg! ((name str) (src str) (old str) (rep str) (want-err str)) -> bool
+    (let* ((mut (s/replace-all src old rep))
+           (res (w8d-parse-src mut)))
+      (w8d-chk! (cat "neg-ctrl mutation did not apply: " name) (not (equal mut src)))
+      (w8d-chk! (cat "neg-ctrl must reject (" want-err "): " name " got=" (str res))
+        (and (eq (car res) 'err) (or (fx= (len want-err) 0) (equal (cdr res) want-err))))))
+
+  (def- w8d-run-neg-controls-b! ((src str) (st any)) -> bool
+    (let* ((lp (get st "loop")) (ex (get st "exit")) (el (get st "else"))
+           (jn (get st "join")) (sk (get st "skip")) (pr (get st "pred"))
+           (fv (get st "fv")) (nd (get st "need")) (ct (get st "cnt"))
+           (tl (get st "tmo-lbl")) (tm (get st "tmo")))
+      (w8d-assert-neg! "12-need-equals-fv" src
+        (cat "setp.ge.u64 %tp0, " fv ", " nd ";") (cat "setp.ge.u64 %tp0, " fv ", " fv ";") "reg-distinct")
+      (w8d-assert-neg! "13-inverted-flag-cmp" src
+        (cat "setp.ge.u64 %tp0, " fv ", " nd ";") (cat "setp.lt.u64 %tp0, " fv ", " nd ";") "header-tokens")
+      (w8d-assert-neg! "14-shifted-exit-label" src
+        (cat jn ":\nbra " lp ";\n" ex ":") (cat jn ":\nbra " lp ";\nmov.u32 %tru0, 0;\n" ex ":") "label-order-or-exit")
+      (w8d-assert-neg! "15-ready-mov-one" src
+        "mov.u32 %tru0, 0;\nsetp.ne.u32 %tp0, %tru0, 0;" "mov.u32 %tru0, 1;\nsetp.ne.u32 %tp0, %tru0, 0;" "ready-block-order")
+      (w8d-assert-neg! "16-throttle-setp-ne" src
+        "setp.eq.u32 %tp0, %tru0, 0;" "setp.ne.u32 %tp0, %tru0, 0;" "throttle-256")
+      (w8d-assert-neg! "17-wrong-cnt-store" src
+        (cat "mov.u32 " ct ", %tru0;") "mov.u32 %vru99, %tru0;" "throttle-256")
+      (w8d-assert-neg! "18-broken-backoff" src
+        (cat sk ":\nsetp.ge.u32 %tp0, " ct ", 64;") (cat sk ":\nsetp.ge.u32 %tp0, " ct ", 999;") "backoff-block")
+      (w8d-assert-neg! "19-clear-pred-before-tmo" src
+        (cat tl ":\nsetp.ne.u64 %tp0, " tm ", 0;")
+        (cat tl ":\nor.pred " pr ", %tp0, %tp0;\nsetp.ne.u64 %tp0, " tm ", 0;") "tmo-guard-regs")
+      (w8d-assert-neg! "20-invert-tmo-cmp" src
+        (cat "setp.ge.u64 %tp1, %trdu1, " tm ";") (cat "setp.lt.u64 %tp1, %trdu1, " tm ";") "tmo-ge-cmp")
+      (w8d-assert-neg! "21-bra-uni-escape" src
+        (cat ex ":") (cat ex ":\nbra.uni " el ";") "else-branch-unique")
+      t))
+
+  ;; Runs 22 dynamic negative controls derived from parsed labels/registers of real emitted PTX (no literal L_7/%vru5).
+  (def- w8d-run-neg-controls! ((ptx str)) -> bool
+    (let* ((src (w8d-extract-entry ptx "alien_dma_wait_slot_free"))
+           (res (w8d-parse-src src))
+           (_ok (w8d-chk! "neg-ctrl baseline parses cleanly" (eq (car res) 'ok)))
+           (st (cdr res))
+           (lp (get st "loop")) (ex (get st "exit")) (el (get st "else"))
+           (jn (get st "join")) (sk (get st "skip")) (pr (get st "pred"))
+           (fl (get st "flag")) (fv (get st "fv")) (hb (get st "hab")) (ct (get st "cnt"))
+           (ready-blk (cat "mov.u32 %tru0, 0;\nsetp.ne.u32 %tp0, %tru0, 0;\nor.pred " pr ", %tp0, %tp0;\nbra " jn ";")))
+      (w8d-assert-neg! "1-success-path-hab-load" src ready-blk (cat "ld.global.u32 %tru1, [" hb "];\n" ready-blk) "header-tokens")
+      (w8d-assert-neg! "2-unknown-else-label" src (cat "@!%tp0 bra " el ";") "@!%tp0 bra L_UNKNOWN_999;" "else-branch")
+      (w8d-assert-neg! "3-fallthrough-into-else" src (cat "bra " jn ";\n" el ":") (cat "mov.u32 %tru0, 0;\n" el ":") "label-order-or-exit")
+      (w8d-assert-neg! "4-duplicate-else-branch" src (cat ex ":") (cat ex ":\n@!%tp0 bra " el ";") "else-branch-unique")
+      (w8d-assert-neg! "5-flag-equals-hab" src
+        (cat "ld.acquire.sys.global.u64 %trdu0, [" fl "];")
+        (cat "ld.acquire.sys.global.u64 %trdu0, [" hb "];") "reg-distinct")
+      (w8d-assert-neg! "6-untied-br2-header" src
+        (cat "mov.u64 " fv ", %trdu0;") "mov.u64 %vrdu99, %globaltimer;" "header-tokens")
+      (w8d-assert-neg! "7-reordered-ready-block" src
+        "mov.u32 %tru0, 0;\nsetp.ne.u32 %tp0, %tru0, 0;" "setp.ne.u32 %tp0, %tru0, 0;\nmov.u32 %tru0, 0;" "ready-block-order")
+      (w8d-assert-neg! "8-poisoned-join-exit" src
+        (cat jn ":\nbra " lp ";") (cat jn ":\nld.global.u32 %tru1, [" hb "];\nbra " lp ";") "label-order-or-exit")
+      (w8d-assert-neg! "9-wrong-loop-predicate" src
+        (cat "or.pred " pr ", %tp0, %tp0;\nbra " jn ";") (cat "or.pred %vp9, %tp0, %tp0;\nbra " jn ";") "label-order-or-exit")
+      (w8d-assert-neg! "10a-broken-throttle-mask" src
+        (cat "and.b32 %tru0, " ct ", 255;") (cat "and.b32 %tru0, " ct ", 0;") "throttle-256")
+      (w8d-assert-neg! "10b-skip-past-join" src (cat "@!%tp0 bra " sk ";") (cat "@!%tp0 bra " ex ";") "label-order-or-exit")
+      (w8d-assert-neg! "11-duplicate-label" src "{\n" "{\nL_DUP_999:\nL_DUP_999:\n" "unique-label-map")
+      (w8d-run-neg-controls-b! src st)))
+
+  (def- w8d-norm-ptx-go ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc)
+      (let* ((ln (car xs)) (tln (s/trim ln)) (nl (len tln)))
+        (w8d-norm-ptx-go (cdr xs)
+          (cond
+            ((s/starts-with tln "nanosleep.") acc)
+            ((equal tln "{") (cons "{" (cons ".maxntid 256, 1, 1" acc)))
+            ((or (s/starts-with tln "ld.acquire.sys.global.") (s/starts-with tln "ld.acquire.gpu.global."))
+             (cons (cat "ld.global." (sub tln 22 nl)) acc))
+            ((or (s/starts-with tln "st.release.sys.global.") (s/starts-with tln "st.release.gpu.global."))
+             (cons (cat "st.global." (sub tln 22 nl)) acc))
+            ((s/starts-with tln "atom.acq_rel.gpu.global.") (cons (cat "atom.global." (sub tln 24 nl)) acc))
+            ((s/starts-with tln "atom.acq_rel.gpu.") (cons (cat "atom.global." (sub tln 17 nl)) acc))
+            (t (cons ln acc)))))))
+
+  (def- w8d-norm-entry ((ptx str) (nm str)) -> str
+    (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n"
+         (string-join (w8d-norm-ptx-go (s/split-lines (w8d-extract-entry ptx nm)) nil) "\n") "\n"))
+
+  (def- w8d-mk-buf ((id i64) (nw i64) (inits (list (pair i64 i64)))) -> any
+    (let* ((z (lambda ((s2 any) (k i64) (pv any)) -> any
+                (if (fx<= k 0) pv (funcall s2 s2 (fx- k 1) (pvec-push pv 0)))))
+           (ap (lambda ((s2 any) (pv any) (xs (list (pair i64 i64)))) -> any
+                 (if (null xs) pv (funcall s2 s2 (pvec-set pv (car (car xs)) (cdr (car xs))) (cdr xs))))))
+      (pi/ptx-arg-ptr (sim/make-simbuf id 'u32 (funcall ap ap (funcall z z nw (pvec-empty)) inits)))))
+
+  (def- w8d-u32-at ((bs any) (pn str) (off i64)) -> i64
+    (let ((v (pvec-ref (sim/simbuf-data (get bs pn)) (fx/ off 4))))
+      (if (pairp v) (let ((o (num/u64-to-fixnum-opt v))) (if (null o) -1 (cdr o))) v)))
+
+  (def- w8d-run-k! ((lbl str) (kp str) (bd (list i64)) (args (list any))) -> any
+    (let ((r (pi/ptx-launch kp '(1 1 1) bd args 100000)))
+      (w8d-chk! (cat lbl ": " (str r)) (and (eq (car r) 'ok) (fx= (car (cdr r)) 0)))
+      (nth 1 (cdr r))))
+
   ;; Emits actual RT_DMA_CAP_PTX and executes both pipelined and ZC wait kernels in ml.ptx_interp.
   ;; Verifies nonzero hab early-exit release-stores FAULT=1 over STOP=2 with zero success-path overhead.
   (def run-dma-wait-fault-ptx-test! ((repo-root str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
-    (let* ((chk (lambda ((msg str) (ok bool)) -> bool
-                  (if ok t (error (cat "w8d dma wait PTX test FAIL: " msg)))))
-           (ar-c (sh/path-join repo-root "build/alien-run"))
+    (let* ((ar-c (sh/path-join repo-root "build/alien-run"))
            (ar-e (sh/getenv "ALIEN_RUN")) (ar-w (sh/which "alien-run"))
            (ar (cond ((sh/exec-p ar-c) ar-c) ((and (stringp ar-e) (fx> (len (str ar-e)) 0)) (str ar-e))
                      ((not (null ar-w)) (str ar-w)) (t "alien-run")))
@@ -956,134 +1266,67 @@
            (_w (write-file drv "(import emit_dist_shm_dma :as d)\n(def xa-cli-main () -> i64 !io (print (d/emit-dist-shm-dma-ptx)) 0)\n"))
            (er (sh/exec-env (list (cons "TMPDIR" dir) (cons "ALIEN_SCRIPT_NO_CACHE" "1"))
                             (list ar "--lib-dir" lbd "--lib-dir" (sh/path-join repo-root "ext/ml/kernels") drv) ""))
-           (_eo (funcall chk (cat "emit-dist-shm-dma-ptx: " (at er 2)) (fx= (at er 0) 0)))
+           (_eo (w8d-chk! (cat "emit-dist-shm-dma-ptx: " (at er 2)) (fx= (at er 0) 0)))
            (ptx (at er 1))
-           (_cv (funcall chk "verify-cabi-ptx == (ok . 12)" (equal (cg/verify-cabi-ptx ptx) '(ok . 12))))
-           (_os (funcall chk "Oracle-2 structure" (eq (car (o2/verify-lowered-ptx-structure ptx)) 'ok)))
-           (_oi (funcall chk "Oracle-2 ISA" (eq (car (o2/verify-lowered-ptx-isa ptx)) 'ok)))
-           (raw-entry (lambda ((nm str)) -> str
-                        (let* ((st (string-find ptx (cat ".visible .entry " nm "(") 0))
-                               (_ (funcall chk (cat "entry present: " nm) (fx>= st 0)))
-                               (en (string-find ptx "\n}\n" st)))
-                          (sub ptx st (if (fx< en 0) (len ptx) (fx+ en 3))))))
-           (check-sites
-             (lambda ((self any) (specs (list (pair str i64)))) -> bool
-               (if (null specs) t
-                 (let* ((nm (car (car specs))) (want (cdr (car specs)))
-                        (to-pv (lambda ((s2 any) (xs (list str)) (pv any)) -> any
-                                 (if (null xs) pv (funcall s2 s2 (cdr xs) (pvec-push pv (car xs))))))
-                        (ls (funcall to-pv to-pv (s/split-lines (funcall raw-entry nm)) (pvec-empty)))
-                        (n (pvec-len ls))
-                        (scan (lambda ((s2 any) (i i64) (found i64)) -> i64
-                                (if (fx>= i n) found
-                                  (let ((tl (s/trim (pvec-ref ls i))))
-                                    (if (s/starts-with tl "ld.acquire.sys.global.u32 %tru0, [")
-                                      (let* ((lb (string-find tl "[" 0)) (rb (string-find tl "]" lb))
-                                             (hr (sub tl (fx+ lb 1) rb))
-                                             (ok-rel (and (fx< (fx+ i 5) n)
-                                                          (s/starts-with (s/trim (pvec-ref ls (fx+ i 1))) "mov.u32 ")
-                                                          (s/starts-with (s/trim (pvec-ref ls (fx+ i 2))) "setp.ne.u32 %tp0, ")
-                                                          (s/starts-with (s/trim (pvec-ref ls (fx+ i 3))) "@!%tp0 bra ")
-                                                          (equal (s/trim (pvec-ref ls (fx+ i 4))) "mov.u32 %tru0, 1;")
-                                                          (equal (s/trim (pvec-ref ls (fx+ i 5)))
-                                                                 (cat "st.release.sys.global.u32 [" hr "], %tru0;"))))
-                                             (ok-fast (and (fx>= i 7)
-                                                           (s/starts-with (s/trim (pvec-ref ls (fx- i 6))) "@!%tp0 bra ")
-                                                           (equal (s/trim (pvec-ref ls (fx- i 5))) "mov.u32 %tru0, 0;")
-                                                           (equal (s/trim (pvec-ref ls (fx- i 4))) "setp.ne.u32 %tp0, %tru0, 0;")
-                                                           (s/starts-with (s/trim (pvec-ref ls (fx- i 2))) "bra "))))
-                                        (funcall chk (cat nm " st.release.sys.global.u32 [" hr "], 1") ok-rel)
-                                        (funcall chk (cat nm " zero hab/fault ops on success path") ok-fast)
-                                        (funcall s2 s2 (fx+ i 1) (fx+ found 1)))
-                                      (funcall s2 s2 (fx+ i 1) found)))))))
-                   (funcall chk (cat nm " wait site count == " (str want)) (fx= (funcall scan scan 0 0) want))
-                   (funcall self self (cdr specs))))))
-           (norm-ptx
-             (lambda ((nm str)) -> str
-               (let ((go (lambda ((s2 any) (xs (list str)) (acc (list str))) -> (list str)
-                           (if (null xs) (reverse acc)
-                             (let* ((ln (car xs)) (tln (s/trim ln)) (nl (len tln)))
-                               (funcall s2 s2 (cdr xs)
-                                 (cond
-                                   ((s/starts-with tln "nanosleep.") acc)
-                                   ((equal tln "{") (cons "{" (cons ".maxntid 256, 1, 1" acc)))
-                                   ((or (s/starts-with tln "ld.acquire.sys.global.") (s/starts-with tln "ld.acquire.gpu.global."))
-                                    (cons (cat "ld.global." (sub tln 22 nl)) acc))
-                                   ((or (s/starts-with tln "st.release.sys.global.") (s/starts-with tln "st.release.gpu.global."))
-                                    (cons (cat "st.global." (sub tln 22 nl)) acc))
-                                   ((s/starts-with tln "atom.acq_rel.gpu.global.") (cons (cat "atom.global." (sub tln 24 nl)) acc))
-                                   ((s/starts-with tln "atom.acq_rel.gpu.") (cons (cat "atom.global." (sub tln 17 nl)) acc))
-                                   (t (cons ln acc)))))))))
-                 (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n"
-                      (string-join (funcall go go (s/split-lines (funcall raw-entry nm)) nil) "\n") "\n"))))
-           (mk-buf (lambda ((id i64) (nw i64) (inits (list (pair i64 i64)))) -> any
-                     (let* ((z (lambda ((s2 any) (k i64) (pv any)) -> any
-                                 (if (fx<= k 0) pv (funcall s2 s2 (fx- k 1) (pvec-push pv 0)))))
-                            (ap (lambda ((s2 any) (pv any) (xs (list (pair i64 i64)))) -> any
-                                  (if (null xs) pv (funcall s2 s2 (pvec-set pv (car (car xs)) (cdr (car xs))) (cdr xs))))))
-                       (pi/ptx-arg-ptr (sim/make-simbuf id 'u32 (funcall ap ap (funcall z z nw (pvec-empty)) inits))))))
-           (u32-at (lambda ((bs any) (pn str) (off i64)) -> i64
-                     (let ((v (pvec-ref (sim/simbuf-data (get bs pn)) (fx/ off 4))))
-                       (if (pairp v) (let ((o (num/u64-to-fixnum-opt v))) (if (null o) -1 (cdr o))) v))))
-           (run-k (lambda ((lbl str) (kp str) (bd (list i64)) (args (list any))) -> any
-                    (let ((r (pi/ptx-launch kp '(1 1 1) bd args 100000)))
-                      (funcall chk (cat lbl ": " (str r)) (and (eq (car r) 'ok) (fx= (car (cdr r)) 0)))
-                      (nth 1 (cdr r)))))
-           (p-ws (funcall norm-ptx "alien_dma_wait_slot_free"))
-           (p-wu (funcall norm-ptx "alien_dma_wait_all_up"))
-           (p-zc (funcall norm-ptx "alien_dma_zc_ag_v4"))
+           (_cv (w8d-chk! "verify-cabi-ptx == (ok . 12)" (equal (cg/verify-cabi-ptx ptx) '(ok . 12))))
+           (_os (w8d-chk! "Oracle-2 structure" (eq (car (o2/verify-lowered-ptx-structure ptx)) 'ok)))
+           (_oi (w8d-chk! "Oracle-2 ISA" (eq (car (o2/verify-lowered-ptx-isa ptx)) 'ok)))
+           (p-ws (w8d-norm-entry ptx "alien_dma_wait_slot_free"))
+           (p-wu (w8d-norm-entry ptx "alien_dma_wait_all_up"))
+           (p-zc (w8d-norm-entry ptx "alien_dma_zc_ag_v4"))
            (u32s (lambda ((v i64)) -> any (sim/sim-arg-scalar 'u32 v)))
            (u64s (lambda ((v i64)) -> any (sim/sim-arg-scalar 'u64 v)))
-           (b-ws-ab (funcall run-k "ws abort" p-ws '(1 1 1)
-                      (list (funcall mk-buf 1 1040 '((528 . 4) (1024 . 2))) (funcall mk-buf 2 84 '((0 . 5)))
+           (b-ws-ab (w8d-run-k! "ws abort" p-ws '(1 1 1)
+                      (list (w8d-mk-buf 1 1040 '((528 . 4) (1024 . 2))) (w8d-mk-buf 2 84 '((0 . 5)))
                             (funcall u32s 0) (funcall u32s 0) (funcall u32s 2) (funcall u64s 0))))
-           (b-ws-ok (funcall run-k "ws done" p-ws '(1 1 1)
-                      (list (funcall mk-buf 1 1040 '((528 . 5) (1024 . 2))) (funcall mk-buf 2 84 '((0 . 5)))
+           (b-ws-ok (w8d-run-k! "ws done" p-ws '(1 1 1)
+                      (list (w8d-mk-buf 1 1040 '((528 . 5) (1024 . 2))) (w8d-mk-buf 2 84 '((0 . 5)))
                             (funcall u32s 0) (funcall u32s 0) (funcall u32s 2) (funcall u64s 0))))
-           (b-ws-nt (funcall run-k "ws no-touch" p-ws '(1 1 1)
-                      (list (funcall mk-buf 1 1024 '((528 . 5))) (funcall mk-buf 2 84 '((0 . 5)))
+           (b-ws-nt (w8d-run-k! "ws no-touch" p-ws '(1 1 1)
+                      (list (w8d-mk-buf 1 1024 '((528 . 5))) (w8d-mk-buf 2 84 '((0 . 5)))
                             (funcall u32s 0) (funcall u32s 0) (funcall u32s 2) (funcall u64s 0))))
-           (b-wu-ab (funcall run-k "wu abort" p-wu '(1 1 1)
-                      (list (funcall mk-buf 1 1040 '((16 . 3) (1024 . 2))) (funcall mk-buf 2 84 '((8 . 3)))
+           (b-wu-ab (w8d-run-k! "wu abort" p-wu '(1 1 1)
+                      (list (w8d-mk-buf 1 1040 '((16 . 3) (1024 . 2))) (w8d-mk-buf 2 84 '((8 . 3)))
                             (funcall u32s 0) (funcall u32s 2) (funcall u32s 0) (funcall u64s 0))))
-           (b-wu-ok (funcall run-k "wu done" p-wu '(1 1 1)
-                      (list (funcall mk-buf 1 1040 '((16 . 4) (1024 . 2))) (funcall mk-buf 2 84 '((8 . 3)))
+           (b-wu-ok (w8d-run-k! "wu done" p-wu '(1 1 1)
+                      (list (w8d-mk-buf 1 1040 '((16 . 4) (1024 . 2))) (w8d-mk-buf 2 84 '((8 . 3)))
                             (funcall u32s 0) (funcall u32s 2) (funcall u32s 0) (funcall u64s 0))))
-           (b-wu-nt (funcall run-k "wu no-touch" p-wu '(1 1 1)
-                      (list (funcall mk-buf 1 1024 '((16 . 4))) (funcall mk-buf 2 84 '((8 . 3)))
+           (b-wu-nt (w8d-run-k! "wu no-touch" p-wu '(1 1 1)
+                      (list (w8d-mk-buf 1 1024 '((16 . 4))) (w8d-mk-buf 2 84 '((8 . 3)))
                             (funcall u32s 0) (funcall u32s 2) (funcall u32s 0) (funcall u64s 0))))
            (zc-args (lambda ((ci (list (pair i64 i64)))) -> (list any)
-                      (list (funcall mk-buf 1 4 nil) (funcall mk-buf 2 4 nil) (funcall mk-buf 3 5280 ci)
-                            (funcall mk-buf 4 4 nil) (funcall mk-buf 5 84 '((0 . 2)))
+                      (list (w8d-mk-buf 1 4 nil) (w8d-mk-buf 2 4 nil) (w8d-mk-buf 3 5280 ci)
+                            (w8d-mk-buf 4 4 nil) (w8d-mk-buf 5 84 '((0 . 2)))
                             (funcall u64s 0) (funcall u64s 0) (funcall u32s 0) (funcall u32s 2) (funcall u64s 0))))
-           (b-z0 (funcall run-k "zc p0 abort" p-zc '(2 1 1) (funcall zc-args '((1024 . 2)))))
-           (b-z2 (funcall run-k "zc p2 abort" p-zc '(2 1 1) (funcall zc-args '((1024 . 2) (5152 . 1) (1056 . 2)))))
-           (b-zo (funcall run-k "zc done" p-zc '(2 1 1) (funcall zc-args '((1024 . 2) (5152 . 1) (1056 . 3))))))
-      (funcall chk "ws abort overrides STOP=2 with FAULT=1"
-        (and (fx= (funcall u32-at b-ws-ab "ctl" 4096) 1) (fx= (funcall u32-at b-ws-ab "seq" 328) 1)
-             (fx= (funcall u32-at b-ws-ab "seq" 0) 5)))
-      (funcall chk "ws done preserves STOP=2 with no false fault"
-        (and (fx= (funcall u32-at b-ws-ok "ctl" 4096) 2) (fx= (funcall u32-at b-ws-ok "seq" 328) 0)
-             (fx= (funcall u32-at b-ws-ok "seq" 0) 6) (fx= (funcall u32-at b-ws-nt "seq" 0) 6)))
-      (funcall chk "wu abort overrides STOP=2 with FAULT=1"
-        (and (fx= (funcall u32-at b-wu-ab "ctl" 4096) 1) (fx= (funcall u32-at b-wu-ab "seq" 328) 1)
-             (fx= (funcall u32-at b-wu-ab "seq" 32) 3)))
-      (funcall chk "wu done preserves STOP=2 with no false fault"
-        (and (fx= (funcall u32-at b-wu-ok "ctl" 4096) 2) (fx= (funcall u32-at b-wu-ok "seq" 328) 0)
-             (fx= (funcall u32-at b-wu-ok "seq" 32) 4) (fx= (funcall u32-at b-wu-nt "seq" 32) 4)))
-      (funcall chk "zc p0 abort overrides STOP=2 with FAULT=1"
-        (and (fx= (funcall u32-at b-z0 "ctl" 4096) 1) (fx= (funcall u32-at b-z0 "seq" 264) 1)
-             (fx= (funcall u32-at b-z0 "seq" 0) 2) (fx= (funcall u32-at b-z0 "ctl" 4160) 0)))
-      (funcall chk "zc p2 abort overrides STOP=2 with FAULT=1"
-        (and (fx= (funcall u32-at b-z2 "ctl" 4160) 3) (fx= (funcall u32-at b-z2 "ctl" 4096) 1)
-             (fx= (funcall u32-at b-z2 "seq" 264) 1) (fx= (funcall u32-at b-z2 "seq" 0) 2)
-             (fx= (funcall u32-at b-z2 "ctl" 20544) 0)))
-      (funcall chk "zc done preserves STOP=2 with no false fault"
-        (and (fx= (funcall u32-at b-zo "ctl" 4096) 2) (fx= (funcall u32-at b-zo "seq" 264) 0)
-             (fx= (funcall u32-at b-zo "seq" 0) 3) (fx= (funcall u32-at b-zo "ctl" 20544) 3)))
-      (funcall check-sites check-sites
+           (b-z0 (w8d-run-k! "zc p0 abort" p-zc '(2 1 1) (funcall zc-args '((1024 . 2) (1056 . 3)))))
+           (b-z2 (w8d-run-k! "zc p2 abort" p-zc '(2 1 1) (funcall zc-args '((1024 . 2) (5152 . 1) (1056 . 2)))))
+           (b-zo (w8d-run-k! "zc done" p-zc '(2 1 1) (funcall zc-args '((1024 . 2) (5152 . 1) (1056 . 3))))))
+      (w8d-chk! "ws abort overrides STOP=2 with FAULT=1"
+        (and (fx= (w8d-u32-at b-ws-ab "ctl" 4096) 1) (fx= (w8d-u32-at b-ws-ab "seq" 328) 1)
+             (fx= (w8d-u32-at b-ws-ab "seq" 0) 5)))
+      (w8d-chk! "ws done preserves STOP=2 with no false fault"
+        (and (fx= (w8d-u32-at b-ws-ok "ctl" 4096) 2) (fx= (w8d-u32-at b-ws-ok "seq" 328) 0)
+             (fx= (w8d-u32-at b-ws-ok "seq" 0) 6) (fx= (w8d-u32-at b-ws-nt "seq" 0) 6)))
+      (w8d-chk! "wu abort overrides STOP=2 with FAULT=1"
+        (and (fx= (w8d-u32-at b-wu-ab "ctl" 4096) 1) (fx= (w8d-u32-at b-wu-ab "seq" 328) 1)
+             (fx= (w8d-u32-at b-wu-ab "seq" 32) 3)))
+      (w8d-chk! "wu done preserves STOP=2 with no false fault"
+        (and (fx= (w8d-u32-at b-wu-ok "ctl" 4096) 2) (fx= (w8d-u32-at b-wu-ok "seq" 328) 0)
+             (fx= (w8d-u32-at b-wu-ok "seq" 32) 4) (fx= (w8d-u32-at b-wu-nt "seq" 32) 4)))
+      (w8d-chk! "zc p0 abort overrides STOP=2 with FAULT=1"
+        (and (fx= (w8d-u32-at b-z0 "ctl" 4096) 1) (fx= (w8d-u32-at b-z0 "seq" 264) 1)
+             (fx= (w8d-u32-at b-z0 "seq" 0) 2) (fx= (w8d-u32-at b-z0 "ctl" 4160) 0)))
+      (w8d-chk! "zc p2 abort overrides STOP=2 with FAULT=1"
+        (and (fx= (w8d-u32-at b-z2 "ctl" 4160) 3) (fx= (w8d-u32-at b-z2 "ctl" 4096) 1)
+             (fx= (w8d-u32-at b-z2 "seq" 264) 1) (fx= (w8d-u32-at b-z2 "seq" 0) 2)
+             (fx= (w8d-u32-at b-z2 "ctl" 20544) 0)))
+      (w8d-chk! "zc done preserves STOP=2 with no false fault"
+        (and (fx= (w8d-u32-at b-zo "ctl" 4096) 2) (fx= (w8d-u32-at b-zo "seq" 264) 0)
+             (fx= (w8d-u32-at b-zo "seq" 0) 3) (fx= (w8d-u32-at b-zo "ctl" 20544) 3)))
+      (w8d-check-all-sites! ptx
         '(("alien_dma_wait_slot_free" . 1) ("alien_dma_wait_all_up" . 1)
           ("alien_dma_zc_ag_v4" . 2) ("alien_dma_zc_red_bf16_v8" . 2)
           ("alien_dma_zc_red_f32_v4" . 2) ("alien_dma_zc_ar_rmsnorm_bf16" . 2)))
-      (print "[PASS] W8D emitted PTX wait fault override: pipelined + ZC (9/9 live PTX-interp checks, 10/10 release-sys wait sites)")
+      (w8d-run-neg-controls! ptx)
+      (print "[PASS] W8D emitted PTX wait fault override: pipelined + ZC (9/9 live PTX-interp checks, 10/10 syntactic CFG wait sites, 22/22 negative controls)")
       t)))
