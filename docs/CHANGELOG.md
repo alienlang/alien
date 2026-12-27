@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Apple AUv3 wrapper's allocation plan, buffer marshalling, event-node headers, and timestamp
+  conversion moved into a verified Typed Alien-S leaf (`adsp_auv3.m`: 221 to 205 lines, with the new
+  layout assertions included). Objective-C keeps the SDK objects, blocks, gate span, input pull, and
+  the `AURenderEvent` union walk, because Alien-S has no indirect block calls and shouldn't guess the
+  SDK's flexible MIDI layout. Callers compiling `adsp_auv3.m` must generate the leaf header and link
+  the leaf object. The differential suite checks 12,858 cases against the former C logic over the real
+  portable structs, kills 13 planted faults, and audits hidden, undefined-free ELF and Mach-O objects.
+
 - `make test-os-wasm` passes on Node 22 again. Its check that every timed arm has its own function code read V8's call
   feedback with `%GetFeedback`, which Node 22 lacks, and then failed with a bare file error. It now reads the same
   slots from `%DebugPrint` there, and a failed engine run reports the engine's own error.
