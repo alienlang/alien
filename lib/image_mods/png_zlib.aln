@@ -7,7 +7,8 @@
   (export PngInflated PngInfStr PngInfU8 PngInfChunks
           crc32-range adler32-update-u8 zlib-inflate-png zlib-inflate-png-slices
           zlib-inflate-direct-stream zlib-inflate-direct-pal8 zlib-inflate-direct-pal8-rgba
-          ZStr zstr-cons zstr-err zlib-stream-open zlib-stream-step! zlib-inflate-budget
+          zlib-work-err zlib-inflate-stream-work zlib-inflate-png-work zlib-inflate-png-slices-work
+          ZStr zstr-cons zstr-err zstr-work zstr-with-work zstr-with-dyn zlib-stream-open zlib-stream-step! zlib-inflate-budget
           png-zlib-check-selftest)
   (import result :as res)
   (import png_geom :as pg)
@@ -44,6 +45,12 @@
   (def- cl-order () -> (vec i64) #(16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15))
   ;; Smaller of two fixnums.
   (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Work left when the caller sets no limit.
+  (def- no-work-limit () -> i64 1152921504606846975)
+
+  ;; Error text of every inflate path that stops because the next block does not fit the caller's work.
+  (def zlib-work-err () -> str "png: work limit exceeded")
 
   ;; Reverses the low k bits of x (k in 0..16) in O(1) via 4-step 16-bit SWAR (zero loop, zero allocation!).
   (def- rev-bits ((x i64) (k i64) (_acc i64)) -> i64
@@ -310,20 +317,25 @@
         ((HErr m) (infc-dyn-err m))
         ((HOk lt) (match (hb-build lens nlen ndist 10 1) ((HErr m) (infc-dyn-err m)) ((HOk dt) (InfCDynOk si pos bb bc lt dt)))))))
 
-  ;; Resumable budgeted multi-slice zlib stream state (st[0..14]: lim,si,pos,bb,bc,olen,po,mr,cons,b0,dl,el,adler,fl,step-in).
-  (struct ZStr (src str) (cx CCtx) (cur u8-vec) (lt i64-vec) (dt i64-vec) (st i64-vec) (err str))
+  ;; Resumable budgeted multi-slice zlib stream state (st[0..14]: lim,si,pos,bb,bc,olen,po,mr,cons,b0,dl,el,adler,fl,step-in);
+  ;; work is what is left for DEFLATE blocks, charged before a block builds anything: table-cost when it builds tables (a
+  ;; dynamic block, and the first fixed one), else 512. It is 24,576 unless the caller's units are coarser (zstr-with-dyn).
+  (struct ZStr (src str) (cx CCtx) (cur u8-vec) (lt i64-vec) (dt i64-vec) (st i64-vec) (err str) (work i64) (table-cost i64))
 
   ;; Returns raw input bytes consumed during the most recent zlib-stream-step! call.
   (def zstr-cons ((z ZStr)) -> i64 (i64-vec-ref (zstr-st z) 8))
 
-  ;; Shared DEFLATE block-header parser for ZStr (rc >= 0 packs mode|(fin<<3)|(bdyn<<4)|(ln<<5); rc < 0 is -1 or -2).
+  ;; Shared DEFLATE block-header parser for ZStr (rc >= 0 packs mode|(fin<<3)|(bdyn<<4)|(ln<<5); rc < 0 is -1, -2, or -3 when
+  ;; the block does not fit work: dyn for a dynamic block and for the first fixed one, which builds both fixed tables, else 512).
   (def- infc-open-blk ((src str) (cx CCtx) (si i64) (pos i64) (bb i64) (bc i64) (olen i64) (lim i64)
-                       (lt i64-vec) (dt i64-vec)) -> (values i64 i64 i64 i64 i64 CCtx (pair i64-vec i64-vec) str)
+                       (lt i64-vec) (dt i64-vec) (work i64) (dyn i64)) -> (values i64 i64 i64 i64 i64 CCtx (pair i64-vec i64-vec) str)
     (let ((td (cons lt dt)))
       (bind ((s1 i64) (p1 i64) (b1 i64) (c1 i64)) (refill-s src cx si pos bb bc)
         (if (fx< c1 3) (values -1 s1 p1 b1 c1 cx td "deflate: unexpected end of stream")
           (let ((fin (fxshl (fxand b1 1) 3)) (ty (fxand (fxshr b1 1) 3)) (b2 (fxshr b1 3)) (c2 (fx- c1 3)))
             (cond
+              ((fx< work (if (or (fx= ty 2) (and (fx= ty 1) (fx= (i64-vec-len (cctx-flt cx)) 0))) dyn 512))
+               (values -3 s1 p1 b1 c1 cx td (zlib-work-err)))
               ((fx= ty 0)
                (bind ((rc i64) (s2 i64) (p2 i64) (b3 i64) (c3 i64) (ln i64)) (infc-stored-hdr src cx s1 p1 b2 c2 olen lim)
                  (cond ((fx= rc 0) (values (fxor (fxor 1 fin) (fxshl ln 5)) s2 p2 b3 c3 cx td ""))
@@ -363,6 +375,11 @@
                   ((or (fx> (fx- c3 32) 0) (slices-more? cx s3 p3)) (values -4 s3 p3 b3 c3 "zlib: trailing data after stream"))
                   (t (values 1 s3 p3 (fxshr b3 32) (fx- c3 32) ""))))))))
 
+  ;; z with another cost of building tables. One below the 512 of any other block makes every step of the result fail as out of work.
+  (def zstr-with-dyn ((z ZStr) (dyn i64)) -> ZStr
+    (if (fx>= dyn 512) (zstr-with-table-cost z dyn)
+      (bind ((_c i64) (_o u8-vec) (z1 ZStr)) (zstr-fail -3 (zlib-work-err)) z1)))
+
   ;; Copies 15-slot scalar state vector into an affine !i64-vec for in-place step mutation.
   (def- zst-clone ((src i64-vec) (dst !i64-vec) (i i64)) -> !i64-vec
     (if (fx>= i 15) dst (zst-clone src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1))))
@@ -377,7 +394,7 @@
     (if (fx< (len msg) 0) (zstr-fail code msg)
       (let ((eu (u8-vec-make 0 0)) (ei (i64-vec-make 0 0)))
         (values code eu (make-zstr "" (make-cctx eu ei ei ei ei ei 0) eu ei ei
-                                   (i64-vec-set (i64-vec-make 15 0) 7 code) msg)))))
+                                   (i64-vec-set (i64-vec-make 15 0) 7 code) msg 0 0)))))
 
   ;; Stores finalized step scalars into affine st and builds updated immutable ZStr (mr=5 finalizes EOF with code=1).
   (def- zstr-ret ((z ZStr) (st !i64-vec) (si i64) (pos i64) (bb i64) (bc i64)
@@ -393,7 +410,24 @@
              (ci (zstr-in-dist cx (i64-vec-ref st 1) (i64-vec-ref st 2) si pos))
              ((s1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set st 1 si) 2 pos) 3 bb) 4 bc))
              ((s2 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set s1 5 olen) 6 (if full 0 po)) 7 mr) 8 ci)))
-        (values (if eof 1 0) out (make-zstr (zstr-src z) cx1 cur1 (zstr-lt z) (zstr-dt z) (i64-vec-set s2 12 ad1) "")))))
+        (values (if eof 1 0) out (make-zstr (zstr-src z) cx1 cur1 (zstr-lt z) (zstr-dt z) (i64-vec-set s2 12 ad1) "" (zstr-work z) (zstr-table-cost z))))))
+
+  ;; Opens the next block of z like infc-open-blk and puts its tables, its charge and its error into the ZStr.
+  (def- zstr-open-blk ((z ZStr) (si i64) (pos i64) (bb i64) (bc i64) (olen i64)) -> (values i64 i64 i64 i64 i64 ZStr)
+    (let ((cx (zstr-cx z)) (dyn (zstr-table-cost z)))
+      (bind ((rc i64) (s1 i64) (p1 i64) (b1 i64) (c1 i64) (cx1 CCtx) (td (pair i64-vec i64-vec)) (em str))
+            (infc-open-blk (zstr-src z) cx si pos bb bc olen (i64-vec-ref (zstr-st z) 0) (zstr-lt z) (zstr-dt z) (zstr-work z) dyn)
+        ;; The context is another object only after the fixed tables were built.
+        (values rc s1 p1 b1 c1 (make-zstr (zstr-src z) cx1 (zstr-cur z) (car td) (cdr td) (zstr-st z) em
+                                          (fx- (zstr-work z) (if (and (fx= (fxand rc 16) 0) (eq cx cx1)) 512 dyn)) dyn)))))
+
+  ;; Ends a step at a block that did not open. One that only did not fit work (rc -3) is no error yet when the step got anywhere,
+  ;; because the caller may have set work aside for more bytes than it used.
+  (def- zstr-no-block ((z ZStr) (st !i64-vec) (si i64) (pos i64) (bb i64) (bc i64)
+                       (pg !u8-vec) (olen i64) (po i64) (rc i64) (em str)) -> (values i64 u8-vec ZStr)
+    (if (and (fx= rc -3) (or (fx> po (i64-vec-ref st 6)) (fx> (zstr-in-dist (zstr-cx z) (i64-vec-ref st 1) (i64-vec-ref st 2) si pos) 0)))
+      (zstr-ret z st si pos bb bc pg olen po 0)
+      (zstr-fail rc em)))
 
   ;; Strictly self-tail-recursive budgeted multi-slice DEFLATE state machine (O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- zstr-go ((z ZStr) (st !i64-vec) (si i64) (pos i64) (bb i64) (bc i64)
@@ -409,13 +443,13 @@
                (if (fx< rc 0) (zstr-fail rc em)
                  (zstr-ret z st1 s3 p3 b3 c3 pg olen po 5))))))
         ((fx= mode 0)
-         (if (fx>= (zstr-in-dist cx (i64-vec-ref st 1) (i64-vec-ref st 2) si pos) (i64-vec-ref st 14))
+         ;; A step ends before the next block when it has filled its output or read its input.
+         (if (or (and (fx>= po lim-po) (fx> po (i64-vec-ref st 6)))
+                 (fx>= (zstr-in-dist cx (i64-vec-ref st 1) (i64-vec-ref st 2) si pos) (i64-vec-ref st 14)))
            (zstr-ret z st si pos bb bc pg olen po 0)
-           (bind ((rc i64) (s1 i64) (p1 i64) (b1 i64) (c1 i64) (cx1 CCtx) (td (pair i64-vec i64-vec)) (em str))
-                 (infc-open-blk src cx si pos bb bc olen lim (zstr-lt z) (zstr-dt z))
-             (if (fx< rc 0) (zstr-fail rc em)
-               (let ((z1 (make-zstr src cx1 (zstr-cur z) (car td) (cdr td) (zstr-st z) ""))
-                     ((st1 !i64-vec) (i64-vec-set (i64-vec-set st 9 olen) 13 (fxand (fxshr rc 3) 3))))
+           (bind ((rc i64) (s1 i64) (p1 i64) (b1 i64) (c1 i64) (z1 ZStr)) (zstr-open-blk z si pos bb bc olen)
+             (if (fx< rc 0) (zstr-no-block z st si pos bb bc pg olen po rc (zstr-err z1))
+               (let (((st1 !i64-vec) (i64-vec-set (i64-vec-set st 9 olen) 13 (fxand (fxshr rc 3) 3))))
                  (zstr-go z1 st1 s1 p1 b1 c1 pg olen po (fxor (fxand rc 7) (fxshl (fxshr rc 5) 3))))))))
         ((fx= mode 1)
          (cond
@@ -477,6 +511,11 @@
   ;; Initializes a resumable budgeted multi-slice zlib stream (validates slices and 2-byte RFC 1950 header).
   (def zlib-stream-open ((src str) (slices (list (pair i64 i64))) (max-out i64)
                          (data-lim i64) (empty-lim i64) (span-cap i64)) -> (res/Result ZStr str)
+    (zstr-open src slices max-out data-lim empty-lim span-cap (no-work-limit)))
+
+  ;; zlib-stream-open with the work left for DEFLATE blocks (see zstr-with-work).
+  (def- zstr-open ((src str) (slices (list (pair i64 i64))) (max-out i64)
+                   (data-lim i64) (empty-lim i64) (span-cap i64) (work i64)) -> (res/Result ZStr str)
     (let ((ne (if (or (fx< max-out 0) (fx< data-lim -1) (fx< empty-lim -1) (fx< span-cap 1)) -1
                 (scan-slices slices (len src) -1 span-cap 0))))
       (cond
@@ -493,13 +532,14 @@
                      (let* (((v0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 15 0) 0 max-out) 1 s1) 2 p1))
                             ((v1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set v0 3 (fxshr b1 16)) 4 (fx- c1 16)) 10 data-lim))
                             ((v2 !i64-vec) (i64-vec-set (i64-vec-set v1 11 empty-lim) 12 1)))
-                       (res/Ok (make-zstr src cx0 eu ei ei v2 ""))))))))))))
+                       (res/Ok (make-zstr src cx0 eu ei ei v2 "" work 24576))))))))))))
 
   ;; Advances ZStr producing <= min(step-out, 32768) bytes as immutable u8-vec; code: 0=cont,1=done,-1..-4=err.
   (def zlib-stream-step! ((zst ZStr) (step-in i64) (step-out i64)) -> (values i64 u8-vec ZStr)
     (let* ((st0 (zstr-st zst)) (mr (i64-vec-ref st0 7)))
       (cond ((fx= mr 5) (values 1 (u8-vec-make 0 0) zst))
             ((fx< mr 0) (values mr (u8-vec-make 0 0) zst))
+            ((fx< (zstr-work zst) 0) (zstr-fail -3 (zlib-work-err)))
             (t (let* ((po0 (i64-vec-ref st0 6))
                       (wo (imin 32768 (if (fx< step-out 1) 1 step-out))) (wi (if (fx< step-in 1) 1 step-in))
                       (lim-po (if (fx= mr 3) po0 (imin 32768 (fx+ po0 wo))))
@@ -564,9 +604,9 @@
 
   ;; Zero-copy 32 KiB u8-vec chunked zlib inflate across validated non-empty IDAT slices with explicit packed-span cap.
   (def- zlib-inflate-slices-large-with ((src str) (slices (list (pair i64 i64))) (ne i64)
-                                        (expected i64) (span-cap i64)) -> (res/Result PngInflated str)
+                                        (expected i64) (span-cap i64) (work i64)) -> (res/Result PngInflated str)
     (if (fx<= ne 0) (err-r "png: empty IDAT stream")
-      (match (zlib-stream-open src slices (if (fx> expected 2147483648) 2147483648 expected) -1 -1 span-cap)
+      (match (zstr-open src slices (if (fx> expected 2147483648) 2147483648 expected) -1 -1 span-cap work)
         ((res/Err e) (err-r e))
         ((res/Ok z0) (zstr-collect-chunks z0 expected nil)))))
 
@@ -738,16 +778,11 @@
     (let ((md (hb-maxlen cd 8)))
       (cond ((fx<= md 6) 64) ((fx= md 7) 128) (t 256))))
 
-  ;; Populates compact 512-entry (2 KiB) periodic subtable tbuf ([0..256) for lt l<=8, [256..256+dsz) for dt l<=8).
-  (def- r5-fill-tbuf! ((lens i64-vec) (nlen i64) (ndist i64) (cl i64-vec) (cd i64-vec)
-                       (cl-left i64) (cd-left i64) (tbuf !i32-vec)) -> !i32-vec
-    (let* ((has-long-d (fx> (fx+ (fx+ (i64-vec-ref cd 11) (i64-vec-ref cd 12))
-                                 (fx+ (i64-vec-ref cd 13) (fx+ (i64-vec-ref cd 14) (i64-vec-ref cd 15)))) 0))
-           (dsz (r5-dt-sz cd))
-           ((b0 !i32-vec) (if (not (fx= cl-left 0)) (r5-fill-i32! tbuf 0 1 256 0) tbuf))
-           ((b1 !i32-vec) (if (or (not (fx= cd-left 0)) has-long-d) (r5-fill-i32! b0 256 1 (fx+ 256 dsz) 0) b0))
-           ((b2 !i32-vec) (r5-fill-lo! 0 lens 0 0 nlen 0 256 (r5-next-codes cl (i64-vec-make 16 0) 1 0) b1)))
-      (r5-fill-lo! 1 lens nlen 0 ndist 256 (fx+ 256 dsz) (r5-next-codes cd (i64-vec-make 16 0) 1 0) b2)))
+  ;; Populates compact 512-entry (2 KiB) periodic subtable tbuf ([0..256) for lt l<=8, [256..256+dsz) for dt l<=8)
+  ;; of a zeroed tbuf; slots of longer or missing codes stay 0.
+  (def- r5-fill-tbuf! ((lens i64-vec) (nlen i64) (ndist i64) (cl i64-vec) (cd i64-vec) (tbuf !i32-vec)) -> !i32-vec
+    (r5-fill-lo! 1 lens nlen 0 ndist 256 (fx+ 256 (r5-dt-sz cd)) (r5-next-codes cd (i64-vec-make 16 0) 1 0)
+                 (r5-fill-lo! 0 lens 0 0 nlen 0 256 (r5-next-codes cl (i64-vec-make 16 0) 1 0) tbuf)))
 
   ;; Expands periodic tbuf into 16 KiB u8-vec R5 table via AVX2 doubling, patches l>=9 slots, and optionally 2-lit packs.
   (def- r5-finish-tab! ((lens i64-vec) (nlen i64) (ndist i64) (cl i64-vec) (cd i64-vec)
@@ -801,10 +836,11 @@
     (let ((left (hb-left c 1 1)))
       (if (and (fx>= left 0) (or (fx= left 0) (fx<= (hb-maxlen c 15) 1))) left -1)))
 
-  ;; Outcome of direct-to-u8-vec R5 inflate attempt (falls back cleanly to internal chunked inflate on R5InfFallback).
+  ;; Outcome of direct-to-u8-vec R5 inflate attempt (falls back cleanly to internal chunked inflate on R5InfFallback, with
+  ;; the block work left for it, or -1 when the next block did not fit).
   (data R5InfRes
     (R5InfOk (out u8-vec))
-    (R5InfFallback))
+    (R5InfFallback (left i64)))
 
   ;; Refills bit buffer (bb, bc) over contiguous src[pos..end) until bc > 28 or EOF.
   (def- r5-refill ((src str) (end i64) (pos i64) (bb i64) (bc i64)) -> (values i64 i64 i64)
@@ -1109,58 +1145,95 @@
                     (r5-cl src end p2 (fxshr b3 14) (fx- c3 14) nlen ndist ncl 0 (i64-vec-make 19 0))
                 (values st (fxor nlen (fxshl ndist 10)) p3 b4 c4 lv cl cd))))))))
 
+  ;; Last DEFLATE Huffman block of an R5 inflate (cd enables zero-hb-build >10b dist!). ty tells what tab holds:
+  ;; 0 = nothing yet, 1 = the fixed tables, just built, 2 = dynamic ones before any fixed block, 3 = the fixed tables, loaded
+  ;; from their copy, 4 = dynamic ones. With 1, 3 and 4 that copy is at tab[16384..]. -1 = this block could not be opened. cl is
+  ;; its litlen histogram, empty when tab needs no work; work is what is left for blocks.
+  (struct StreamHuff (lv i64-vec) (nlen i64) (ndist i64) (fin bool) (lt i64-vec) (dt i64-vec) (cd i64-vec)
+                     (ty i64) (cl i64-vec) (work i64))
+
+  ;; StreamHuff before the first Huffman block (ty 0), or after a block that could not be opened (ty -1) with work left.
+  (def- no-huff ((ty i64) (work i64)) -> StreamHuff
+    (let ((emp (i64-vec-make 0 0))) (make-streamhuff emp 0 0 nil emp emp emp ty emp work)))
+
+  ;; Charges a Huffman block and reads its header: 512 when tab still holds the fixed tables, 2,048 to load the copy of them,
+  ;; 20,480 to build them, and 20,480 + 128 per code for a dynamic block, which must have room for all 316 codes. ty -1 in the
+  ;; result means an invalid header, or work -1 when the block did not fit.
+  (def- r5-open-huff ((src str) (end i64) (pos i64) (b0 i64) (c0 i64) (sh StreamHuff)) -> (values i64 i64 i64 StreamHuff)
+    (let* ((ty (fxand (fxshr b0 1) 3)) (old (streamhuff-ty sh)) (emp (i64-vec-make 0 0))
+           (keep (and (fx= ty 1) (fx= (fxand old 1) 1)))
+           (cost (cond (keep 512) ((fx= ty 2) 60928) ((fx= old 4) 2048) (t 20480)))
+           (w (if (fx< (streamhuff-work sh) cost) -1 (fx- (streamhuff-work sh) cost))))
+      (if (fx< w 0) (values pos b0 c0 (no-huff -1 -1))
+        (bind ((st i64) (nd i64) (p3 i64) (b4 i64) (c4 i64) (lv i64-vec) (cl i64-vec) (cd i64-vec))
+              (if keep
+                (values 0 33056 pos (fxshr b0 3) (fx- c0 3) (streamhuff-lv sh) emp (streamhuff-cd sh))
+                (r5-huff-hdr ty src end pos (fxshr b0 3) (fx- c0 3)))
+          (if (fx< st 0) (values pos b0 c0 (no-huff -1 w))
+            (values p3 b4 c4 (make-streamhuff lv (fxand nd 1023) (fxshr nd 10) (fx= (fxand b0 1) 1) emp emp cd
+                                              (cond (keep old) ((or (fx= old 0) (fx= old 2)) ty) (t (fx+ ty 2))) cl
+                                              (if (fx= ty 1) w
+                                                (fx+ w (fx* 128 (fx- 316 (hb-coded cl 1 (hb-coded cd 1 0)))))))))))))
+
+  ;; Loads the tables of an opened block into tab unless it still holds them; p2 allows 2-literal packing.
+  (def- r5-load-tab! ((sh StreamHuff) (p2 bool) (tab !u8-vec)) -> !u8-vec
+    (let ((lv (streamhuff-lv sh)) (nlen (streamhuff-nlen sh)) (ndist (streamhuff-ndist sh))
+          (cl (streamhuff-cl sh)) (cd (streamhuff-cd sh)))
+      (cond
+        ((fx= (i64-vec-len cl) 0) tab)
+        ((fx= (streamhuff-ty sh) 3) (u8-vec-copy tab 0 tab 16384 16384))
+        (t (let* (((tbuf !i32-vec) (r5-fill-tbuf! lv nlen ndist cl cd (i32-vec-make 512 0))) (dyn (fx= (fxand (streamhuff-ty sh) 1) 0))
+                  ((tab1 !u8-vec) (r5-finish-tab! lv nlen ndist cl cd (and p2 dyn (r5-has-short-lit? lv cl)) tbuf tab)))
+             (if dyn tab1 (u8-vec-copy tab1 16384 tab1 0 16384)))))))
+
   ;; Strictly self-tail-recursive DEFLATE block loop for R5 direct-to-u8-vec inflate (O(1) stack on Wasm32).
-  (def- r5-block ((src str) (end i64) (pos i64) (bb i64) (bc i64) (out !u8-vec) (tab !u8-vec) (tbuf !i32-vec)
-                  (olen i64) (expected i64)) -> R5InfRes
+  (def- r5-block ((src str) (end i64) (pos i64) (bb i64) (bc i64) (out !u8-vec) (tab !u8-vec)
+                  (olen i64) (expected i64) (sh StreamHuff)) -> R5InfRes
     (let ((ocap (fx+ expected 288)))
       (bind ((p1 i64) (b1 i64) (c1 i64)) (r5-refill src end pos bb bc)
         (if (fx< c1 3)
-          (R5InfFallback)
+          (R5InfFallback (streamhuff-work sh))
           (let ((fin (fx= (fxand b1 1) 1)) (ty (fxand (fxshr b1 1) 3)) (b2 (fxshr b1 3)) (c2 (fx- c1 3)))
             (cond
               ((fx= ty 0)
                (let* ((back (fxshr c2 3)) (ps (fx- p1 back)))
                  (if (fx> (fx+ ps 4) end)
-                   (R5InfFallback)
+                   (R5InfFallback (streamhuff-work sh))
                    (let* ((ln (le16 src ps))
                           (nln (le16 src (fx+ ps 2)))
                           (d (fx+ ps 4)))
                      (if (or (not (fx= (fxand (fx+ ln nln) 65535) 65535))
                              (fx> (fx+ d ln) end) (fx> (fx+ olen ln) expected))
-                       (R5InfFallback)
+                       (R5InfFallback (streamhuff-work sh))
                        (let (((o1 !u8-vec) (if (fx= ln 0) out (u8-vec-copy-str out olen (sub src d (fx+ d ln))))))
                          (if fin
-                           (r5-finish src end (fx+ d ln) 0 0 o1 (fx+ olen ln) expected)
-                           (r5-block src end (fx+ d ln) 0 0 o1 tab tbuf (fx+ olen ln) expected))))))))
+                           (r5-finish src end (fx+ d ln) 0 0 o1 (fx+ olen ln) expected (streamhuff-work sh))
+                           (r5-block src end (fx+ d ln) 0 0 o1 tab (fx+ olen ln) expected sh))))))))
               ((or (fx= ty 1) (fx= ty 2))
-               (bind ((st i64) (nd i64) (p3 i64) (b4 i64) (c4 i64) (lv i64-vec) (cl i64-vec) (cd i64-vec))
-                     (r5-huff-hdr ty src end p1 b2 c2)
-                 (if (fx< st 0)
-                   (R5InfFallback)
-                   (let* ((nlen (fxand nd 1023))
-                          (ndist (fxshr nd 10))
-                          ((tb1 !i32-vec) (r5-fill-tbuf! lv nlen ndist cl cd (fxand st 65535) (fxshr st 16) tbuf))
-                          ((tab1 !u8-vec) (r5-finish-tab! lv nlen ndist cl cd (and (fx= ty 2) (fx> expected 6144) (r5-has-short-lit? lv cl)) tb1 tab))
-                          (emp (i64-vec-make 0 0))
-                          ((o1 !u8-vec) (r5-huff-run src end p3 b4 c4 out olen expected lv nlen ndist emp emp tab1)))
+               (bind ((p3 i64) (b4 i64) (c4 i64) (sh1 StreamHuff)) (r5-open-huff src end p1 b1 c1 sh)
+                 (if (fx< (streamhuff-ty sh1) 0)
+                   (R5InfFallback (streamhuff-work sh1))
+                   (let* (((tab1 !u8-vec) (r5-load-tab! sh1 (fx> expected 6144) tab))
+                          ((o1 !u8-vec) (r5-huff-run src end p3 b4 c4 out olen expected (streamhuff-lv sh1) (streamhuff-nlen sh1)
+                                                     (streamhuff-ndist sh1) (streamhuff-lt sh1) (streamhuff-dt sh1) tab1)))
                      (if (not (fx= (get-i64-le o1 (fx+ ocap 32)) 1))
-                       (R5InfFallback)
+                       (R5InfFallback (streamhuff-work sh1))
                        (let ((pn (get-i64-le o1 ocap)) (bn (get-i64-le o1 (fx+ ocap 8)))
                              (cn (get-i64-le o1 (fx+ ocap 16))) (on (get-i64-le o1 (fx+ ocap 24))))
-                         (if fin (r5-finish src end pn bn cn o1 on expected)
-                           (r5-block src end pn bn cn o1 tab1 tb1 on expected))))))))
-              (t (R5InfFallback))))))))
+                         (if fin (r5-finish src end pn bn cn o1 on expected (streamhuff-work sh1))
+                           (r5-block src end pn bn cn o1 tab1 on expected sh1))))))))
+              (t (R5InfFallback (streamhuff-work sh)))))))))
 
   ;; Verifies exact byte count, Adler-32 trailer, and zero trailing bytes for R5 direct-to-u8-vec inflate.
   (def- r5-finish ((src str) (end i64) (pos i64) (bb i64) (bc i64) (out !u8-vec) (olen i64)
-                   (expected i64)) -> R5InfRes
+                   (expected i64) (left i64)) -> R5InfRes
     (let* ((p (fx- pos (fxshr bc 3)))
            (ov (freeze-u8 out)))
       (if (or (not (fx= olen expected)) (not (fx= (fx+ p 4) end)))
-        (R5InfFallback)
+        (R5InfFallback left)
         (let ((want (be32 src p))
               (got (adler32-update-u8 1 ov expected)))
-          (if (fx= want got) (R5InfOk ov) (R5InfFallback))))))
+          (if (fx= want got) (R5InfOk ov) (R5InfFallback left))))))
 
   ;; Probes whether runtime HW flt=13 fast inflate is available reusing caller's 16 KiB tab (zero 16 KiB throwaway alloc).
   ;; Prevents multi-MB speculative scratch allocations in bounded Wasm32 sandboxes when HW flt=13 is absent.
@@ -1201,17 +1274,17 @@
 
   ;; Attempts fast R5 direct-to-u8-vec zlib inflate over src[start..end) when expected >= 288.
   ;; Probes HW flt=13 unconditionally reusing tab before allocating out/tbuf or building Huffman tables.
-  (def- zlib-inflate-u8-r5 ((src str) (start i64) (end i64) (expected i64)) -> R5InfRes
+  (def- zlib-inflate-u8-r5 ((src str) (start i64) (end i64) (expected i64) (work i64)) -> R5InfRes
     (if (or (fx< expected 288) (fx< (fx- end start) 14) (not (r5-precheck-ok? src start end expected)))
-      (R5InfFallback)
+      (R5InfFallback work)
       (let ((ty0 (fxand (fxshr (byte src (fx+ start 2)) 1) 3)))
         (if (and (fx> expected 1048576) (fx< (fx- end start) (fxshr expected 4)))
-          (R5InfFallback)
-          (let (((tab !u8-vec) (u8-vec-make 16384 0)))
+          (R5InfFallback work)
+          (let (((tab !u8-vec) (u8-vec-make 32768 0)))
             (if (and (not (fx= ty0 0)) (not (r5-hw-inflate-ok? tab)))
-              (R5InfFallback)
+              (R5InfFallback work)
               (r5-block src end (fx+ start 2) 0 0 (u8-vec-make (fx+ expected 328) 0) tab
-                        (i32-vec-make 512 0) 0 expected)))))))
+                        0 expected (no-huff 0 work))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 256 KiB L2-resident streaming R5 inflate + inline direct 8/16-bit & pal8 unfilter (zero multi-MB raw buffer)
@@ -1316,9 +1389,6 @@
                    (u8-vec-make 0 0)
                    (u8-vec-png-unfilter-row 8 4 d0 (fx* y (fxshl rb 2)) ubuf rb (streamspec-ptab sp) 0 cnt))))))))))
 
-  ;; Active DEFLATE Huffman block state for streaming inflate+unfilter (tab is reused in place; cd enables zero-hb-build >10b dist!).
-  (struct StreamHuff (lv i64-vec) (nlen i64) (ndist i64) (fin bool) (lt i64-vec) (dt i64-vec) (cd i64-vec))
-
   ;; Strictly self-tail-recursive streaming window R5 flt=13 + fast EOB/lit/match/sec loop (O(1) stack on Wasm32).
   ;; Returns win with [pos, bb, bc, olen, st] at win[wcap..wcap+40) (st: 0=fallback, 1=EOB, 3=flush, 4=slow-one).
   (def- stream-huff-run ((sp StreamSpec) (pos i64) (bb i64) (bc i64) (win !u8-vec)
@@ -1390,7 +1460,8 @@
                             (streamhuff-lt sh) (streamhuff-dt sh))
         (if ok
           (make-streamhuff (streamhuff-lv sh) (streamhuff-nlen sh) (streamhuff-ndist sh)
-                           (streamhuff-fin sh) lt1 dt1 (streamhuff-cd sh))
+                           (streamhuff-fin sh) lt1 dt1 (streamhuff-cd sh) (streamhuff-ty sh) (streamhuff-cl sh)
+                           (streamhuff-work sh))
           sh))))
 
   ;; Computes streaming window-flush parameters (ad1, nr, y1, rp1, rem, keep, all0) once for both Huffman and stored flushes.
@@ -1412,14 +1483,14 @@
 
   ;; Strictly self-tail-recursive DEFLATE block and window-flush driver (mode: 0=hdr, 1=huff, 2=flush->hdr, 3=flush->huff).
   (def- stream-block ((sp StreamSpec) (pos i64) (bb i64) (bc i64) (win !u8-vec) (dst !u8-vec)
-                      (ubuf !u8-vec) (tab !u8-vec) (tbuf !i32-vec)
+                      (ubuf !u8-vec) (tab !u8-vec)
                       (olen i64) (adpos i64) (rpos i64) (y i64) (tot i64) (adler i64)
                       (mode i64) (sh StreamHuff)) -> R5InfRes
     (let ((wcap (streamspec-win-cap sp)))
       (cond
         ((fx>= mode 2)
          (let ((tot1 (fx+ tot (fx- olen adpos))))
-           (if (fx> tot1 (streamspec-expected sp)) (R5InfFallback)
+           (if (fx> tot1 (streamspec-expected sp)) (R5InfFallback (streamhuff-work sh))
              (bind ((ad1 i64) (nr i64) (y1 i64) (rp1 i64) (rem i64) (keep i64) (all0 bool))
                    (stream-flush-calc sp win olen adpos rpos y adler)
                (let* (((u1 !u8-vec) (stream-prep-pal8 win rpos ubuf y y1 (streamspec-h sp) nr
@@ -1427,21 +1498,21 @@
                       ((d1 !u8-vec) (stream-flush-dst sp win rpos u1 dst y y1 nr all0))
                       (nmode (fx- mode 2)))
                  (cond
-                   ((or (and (fx> nr 0) (fx= (u8-vec-len d1) 0)) (fx> rem keep)) (R5InfFallback))
+                   ((or (and (fx> nr 0) (fx= (u8-vec-len d1) 0)) (fx> rem keep)) (R5InfFallback (streamhuff-work sh)))
                    ((and (fx= nmode 1) (fx< olen (fx- wcap 544)))
-                    (stream-block sp pos bb bc win d1 u1 tab tbuf olen olen rp1 y1 tot1 ad1 1 sh))
+                    (stream-block sp pos bb bc win d1 u1 tab olen olen rp1 y1 tot1 ad1 1 sh))
                    (t (let (((w2 !u8-vec) (if (fx> keep 0) (u8-vec-copy win 0 win (fx- olen keep) keep) win)))
-                        (stream-block sp pos bb bc w2 d1 u1 tab tbuf keep keep (fx- keep rem) y1 tot1 ad1 nmode sh)))))))))
+                        (stream-block sp pos bb bc w2 d1 u1 tab keep keep (fx- keep rem) y1 tot1 ad1 nmode sh)))))))))
         ((fx= mode 1)
          (let* (((w1 !u8-vec) (stream-huff-run sp pos bb bc win olen adpos tot sh tab))
                 (st (get-i64-le w1 (fx+ wcap 32)))
                 (p1 (get-i64-le w1 wcap)) (b1 (get-i64-le w1 (fx+ wcap 8)))
                 (c1 (get-i64-le w1 (fx+ wcap 16))) (ol1 (get-i64-le w1 (fx+ wcap 24))))
            (cond
-             ((fx= st 0) (R5InfFallback))
+             ((fx= st 0) (R5InfFallback (streamhuff-work sh)))
              ((fx= st 4)
               (let ((sh1 (stream-ensure-lazy sh)))
-                (if (fx= (i64-vec-len (streamhuff-lt sh1)) 0) (R5InfFallback)
+                (if (fx= (i64-vec-len (streamhuff-lt sh1)) 0) (R5InfFallback (streamhuff-work sh))
                   (let* ((rem1 (fx- (streamspec-expected sp) (fx+ tot (fx- ol1 adpos))))
                          (wl10 (fx+ ol1 rem1)) (wl1 (if (fx< wl10 wcap) wl10 wcap))
                          ((w2 !u8-vec) (r5-slow-one (streamspec-src sp) (streamspec-end sp) p1 b1 c1 w1 ol1 wl1 wcap
@@ -1451,98 +1522,96 @@
                          (c2 (get-i64-le w2 (fx+ wcap 16))) (ol2 (get-i64-le w2 (fx+ wcap 24))))
                     (cond
                       ((or (fx= st2 2) (fx= st2 3))
-                       (stream-block sp p2 b2 c2 w2 dst ubuf tab tbuf ol2 adpos rpos y tot adler 1 sh1))
+                       (stream-block sp p2 b2 c2 w2 dst ubuf tab ol2 adpos rpos y tot adler 1 sh1))
                       ((fx= st2 1)
                        (if (streamhuff-fin sh1)
-                         (stream-finish sp p2 b2 c2 w2 dst ubuf ol2 adpos rpos y tot adler)
-                         (stream-block sp p2 b2 c2 w2 dst ubuf tab tbuf ol2 adpos rpos y tot adler 0 sh1)))
-                      (t (R5InfFallback)))))))
+                         (stream-finish sp p2 b2 c2 w2 dst ubuf ol2 adpos rpos y tot adler (streamhuff-work sh))
+                         (stream-block sp p2 b2 c2 w2 dst ubuf tab ol2 adpos rpos y tot adler 0 sh1)))
+                      (t (R5InfFallback (streamhuff-work sh))))))))
              ((fx= st 1)
               (if (streamhuff-fin sh)
-                (stream-finish sp p1 b1 c1 w1 dst ubuf ol1 adpos rpos y tot adler)
-                (stream-block sp p1 b1 c1 w1 dst ubuf tab tbuf ol1 adpos rpos y tot adler 0 sh)))
-             (t (stream-block sp p1 b1 c1 w1 dst ubuf tab tbuf ol1 adpos rpos y tot adler 3 sh)))))
+                (stream-finish sp p1 b1 c1 w1 dst ubuf ol1 adpos rpos y tot adler (streamhuff-work sh))
+                (stream-block sp p1 b1 c1 w1 dst ubuf tab ol1 adpos rpos y tot adler 0 sh)))
+             (t (stream-block sp p1 b1 c1 w1 dst ubuf tab ol1 adpos rpos y tot adler 3 sh)))))
         (t
          (let ((src (streamspec-src sp)) (end (streamspec-end sp)))
            (bind ((p1 i64) (b1 i64) (c1 i64)) (r5-refill src end pos bb bc)
-             (if (fx< c1 3) (R5InfFallback)
+             (if (fx< c1 3) (R5InfFallback (streamhuff-work sh))
                (let ((fin (fx= (fxand b1 1) 1)) (ty (fxand (fxshr b1 1) 3))
                      (b2 (fxshr b1 3)) (c2 (fx- c1 3)))
                  (cond
                    ((fx= ty 0)
                     (let ((ps (fx- p1 (fxshr c2 3))))
-                      (if (fx> (fx+ ps 4) end) (R5InfFallback)
+                      (if (fx> (fx+ ps 4) end) (R5InfFallback (streamhuff-work sh))
                         (let* ((ln (le16 src ps)) (nln (le16 src (fx+ ps 2))) (d (fx+ ps 4))
                                (tot1 (fx+ tot (fx- olen adpos))))
                           (cond
                             ((or (not (fx= (fxand (fx+ ln nln) 65535) 65535))
                                  (fx> (fx+ d ln) end) (fx> (fx+ tot1 ln) (streamspec-expected sp)))
-                             (R5InfFallback))
+                             (R5InfFallback (streamhuff-work sh)))
                             ((fx> (fx+ olen ln) wcap)
-                             (if (fx<= olen 32768) (R5InfFallback)
-                               (stream-block sp pos bb bc win dst ubuf tab tbuf olen adpos rpos y tot adler 2 sh)))
+                             (if (fx<= olen 32768) (R5InfFallback (streamhuff-work sh))
+                               (stream-block sp pos bb bc win dst ubuf tab olen adpos rpos y tot adler 2 sh)))
                             (t (let (((w1 !u8-vec) (if (fx= ln 0) win (u8-vec-copy-str win olen (sub src d (fx+ d ln))))))
                                  (if fin
-                                   (stream-finish sp (fx+ d ln) 0 0 w1 dst ubuf (fx+ olen ln) adpos rpos y tot adler)
-                                   (stream-block sp (fx+ d ln) 0 0 w1 dst ubuf tab tbuf (fx+ olen ln) adpos rpos y tot adler 0 sh)))))))))
+                                   (stream-finish sp (fx+ d ln) 0 0 w1 dst ubuf (fx+ olen ln) adpos rpos y tot adler (streamhuff-work sh))
+                                   (stream-block sp (fx+ d ln) 0 0 w1 dst ubuf tab (fx+ olen ln) adpos rpos y tot adler 0 sh)))))))))
                    ((or (fx= ty 1) (fx= ty 2))
-                    (bind ((st i64) (nd i64) (p3 i64) (b4 i64) (c4 i64) (lv i64-vec) (cl i64-vec) (cd i64-vec))
-                          (r5-huff-hdr ty src end p1 b2 c2)
-                      (if (fx< st 0) (R5InfFallback)
-                        (let* ((nlen (fxand nd 1023)) (ndist (fxshr nd 10))
-                               ((tb1 !i32-vec) (r5-fill-tbuf! lv nlen ndist cl cd (fxand st 65535) (fxshr st 16) tbuf))
-                               ((tab1 !u8-vec) (r5-finish-tab! lv nlen ndist cl cd (and (fx= ty 2) (r5-has-short-lit? lv cl)) tb1 tab))
-                               (emp (i64-vec-make 0 0)))
-                          (stream-block sp p3 b4 c4 win dst ubuf tab1 tb1 olen adpos rpos y tot adler 1
-                                        (make-streamhuff lv nlen ndist fin emp emp cd))))))
-                   (t (R5InfFallback)))))))))))
+                    (bind ((p3 i64) (b4 i64) (c4 i64) (sh1 StreamHuff)) (r5-open-huff src end p1 b1 c1 sh)
+                      (if (fx< (streamhuff-ty sh1) 0) (R5InfFallback (streamhuff-work sh1))
+                        (stream-block sp p3 b4 c4 win dst ubuf (r5-load-tab! sh1 t tab) olen adpos rpos y tot adler 1 sh1))))
+                   (t (R5InfFallback (streamhuff-work sh))))))))))))
 
   ;; Finalizes streaming inflate+unfilter: flushes final rows, verifies exact length, Adler-32, and zero trailing bytes.
   (def- stream-finish ((sp StreamSpec) (pos i64) (bb i64) (bc i64) (win !u8-vec) (dst !u8-vec) (ubuf !u8-vec)
-                       (olen i64) (adpos i64) (rpos i64) (y i64) (tot i64) (adler i64)) -> R5InfRes
+                       (olen i64) (adpos i64) (rpos i64) (y i64) (tot i64) (adler i64) (left i64)) -> R5InfRes
     (let* ((src (streamspec-src sp))
            (end (streamspec-end sp))
            (p (fx- pos (fxshr bc 3)))
            (tot1 (fx+ tot (fx- olen adpos))))
       (if (or (not (fx= tot1 (streamspec-expected sp))) (not (fx= (fx+ p 4) end)))
-        (R5InfFallback)
+        (R5InfFallback left)
         (bind ((ad1 i64) (nr i64) (y1 i64) (_rp1 i64) (rem i64) (_keep i64) (all0 bool))
               (stream-flush-calc sp win olen adpos rpos y adler)
           (if (or (not (fx= (be32 src p) ad1)) (not (fx= y1 (streamspec-h sp))) (not (fx= rem 0)))
-            (R5InfFallback)
+            (R5InfFallback left)
             (let* (((u1 !u8-vec) (stream-prep-pal8 win rpos ubuf y y1 y1 nr (streamspec-rb sp) (streamspec-pal-ch sp)
                                                    (streamspec-win-cap sp) all0))
                    ((d1 !u8-vec) (stream-flush-dst sp win rpos u1 dst y y1 nr all0)))
-              (if (fx= (u8-vec-len d1) 0) (R5InfFallback) (R5InfOk (freeze-u8 d1)))))))))
+              (if (fx= (u8-vec-len d1) 0) (R5InfFallback left) (R5InfOk (freeze-u8 d1)))))))))
 
   ;; Internal 256 KiB streaming zlib inflate + direct unfilter (pal-ch = 0) or pal8 RGB24/RGBA32 expansion (pal-ch in {3,4}).
-  (def- zlib-inflate-stream-core ((src str) (slices (list (pair i64 i64))) (tot-idat i64) (w i64) (h i64) (bpp i64)
-                                  (ptab u8-vec) (pal-ch i64) (pal-pn i64)) -> (res/Result u8-vec str)
-    (if (or (fx<= w 0) (fx> w 32767) (fx<= h 0) (fx> h 67108864) (not (valid-stream-bpp? bpp))
-            (fx> tot-idat 67108864) (fx< tot-idat 14))
-      (err-r "")
+  ;; Err is the block work left for the standard inflate, or -1 when the next block did not fit work. Arguments that do not
+  ;; describe such an image give (Err work): with pal-ch, bpp is 1 and ptab has 1,024 bytes and pal-pn entries.
+  (def zlib-inflate-stream-work ((src str) (slices (list (pair i64 i64))) (tot-idat i64) (w i64) (h i64) (bpp i64)
+                                 (ptab u8-vec) (pal-ch i64) (pal-pn i64) (work i64)) -> (res/Result u8-vec i64)
+    (if (or (fx< work 0) (fx<= w 0) (fx> w 32767) (fx<= h 0) (fx> h 67108864) (not (valid-stream-bpp? bpp))
+            (fx> tot-idat 67108864) (fx< tot-idat 14)
+            (and (not (fx= pal-ch 0))
+                 (or (fx< pal-ch 3) (fx> pal-ch 4) (not (fx= bpp 1)) (not (fx= (u8-vec-len ptab) 1024)) (fx< pal-pn 1) (fx> pal-pn 256))))
+      (res/Err work)
       (let* ((rb (fx* w bpp))
              (rstep (fx+ rb 1))
              (out-bytes (fx* h (if (fx> pal-ch 0) (fx* w pal-ch) rb))))
         (if (or (fx> rstep 32768) (fx> h (fx/ 67108864 rstep)) (fx> out-bytes 67108864))
-          (err-r "")
+          (res/Err work)
           (let ((expected (fx* h rstep)))
             (if (or (fx<= expected (if (fx> pal-ch 0) 65536 524288)) (fx> expected (fx* 1032 (fx- tot-idat 6))))
-              (err-r "")
+              (res/Err work)
               (let ((ne (scan-slices slices (len src) tot-idat 0 0)))
                 (if (fx<= ne 0)
-                  (err-r "")
+                  (res/Err work)
                   (let* ((fsl (first-nonempty-slice slices))
                          (fast-hdr (or (fx= ne 1) (fx>= (fx- (cdr fsl) (car fsl)) 7)))
                          (s0 (if fast-hdr src (join-slices (strbuf-new tot-idat) src slices nil)))
                          (st0 (if fast-hdr (car fsl) 0))
                          (len0 (if (fx= ne 1) (fx- (cdr fsl) (car fsl)) tot-idat)))
                     (if (or (fx< len0 14) (not (r5-precheck-ok? s0 st0 (fx+ st0 len0) expected)))
-                      (err-r "")
+                      (res/Err work)
                       (let* ((ty0 (fxand (fxshr (byte s0 (fx+ st0 2)) 1) 3))
-                             ((tab0 !u8-vec) (u8-vec-make 16384 0)))
+                             ((tab0 !u8-vec) (u8-vec-make 32768 0)))
                         (if (and (not (fx= ty0 0)) (not (r5-hw-inflate-ok? tab0)))
-                          (err-r "")
+                          (res/Err work)
                           (let* (;; Pre-allocate <= 2 MiB dst before scratch when ratio <= 64x so minor GC promotes 0 B of scratch;
                                  ;; keep lazy allocation for > 2 MiB or > 64x ratio so corrupt IDATs allocate 0 B before flush #1.
                                  ((dst0 !u8-vec)
@@ -1556,14 +1625,18 @@
                                  (en (if (fx= ne 1) (cdr fsl) (len s1)))
                                  (wcap (if (and (fx> pal-ch 0) (fx<= rstep 4096)) 131072 262144))
                                  (sp (make-streamspec s1 en expected h rb bpp ptab pal-ch pal-pn wcap out-bytes))
-                                 (emp (i64-vec-make 0 0))
-                                 (init-sh (make-streamhuff emp 0 0 nil emp emp emp))
                                  ((win0 !u8-vec) (u8-vec-make (fx+ wcap 40) 0))
-                                 ((ubuf0 !u8-vec) (u8-vec-make 0 0))
-                                 ((tbuf0 !i32-vec) (i32-vec-make 512 0)))
-                            (match (stream-block sp (fx+ st 2) 0 0 win0 dst0 ubuf0 tab0 tbuf0 0 0 0 0 0 1 0 init-sh)
+                                 ((ubuf0 !u8-vec) (u8-vec-make 0 0)))
+                            (match (stream-block sp (fx+ st 2) 0 0 win0 dst0 ubuf0 tab0 0 0 0 0 0 1 0 (no-huff 0 work))
                               ((R5InfOk pix) (res/Ok pix))
-                              ((R5InfFallback) (err-r ""))))))))))))))))
+                              ((R5InfFallback left) (res/Err left))))))))))))))))
+
+  ;; Runs the streaming inflate without a work limit; Err "" sends the caller to the standard inflate.
+  (def- zlib-inflate-stream-core ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
+                                  (w i64) (h i64) (bpp i64) (ptab u8-vec) (pal-ch i64) (pal-pn i64)) -> (res/Result u8-vec str)
+    (match (zlib-inflate-stream-work src slices tot-idat w h bpp ptab pal-ch pal-pn (no-work-limit))
+      ((res/Ok pix) (res/Ok pix))
+      ((res/Err _) (err-r ""))))
 
   ;; Single-pass 256 KiB L2-resident streaming zlib inflate + direct 8/16-bit PNG unfilter directly into final pixel buffer.
   ;; Returns (Ok pix) on success or (Err "") to signal caller to use standard inflate-idats fallback cleanly.
@@ -1584,11 +1657,11 @@
       (zlib-inflate-stream-core src slices tot-idat w h 1 ptab 4 pn)))
 
   ;; Inflates a single contiguous zlib range s[st..en) on the one-shot <= 64 MiB path (R5 direct with internal chunked fallback).
-  (def- zlib-inflate-oneshot ((s str) (st i64) (en i64) (expected i64)) -> (res/Result PngInflated str)
-    (match (zlib-inflate-u8-r5 s st en expected)
+  (def- zlib-inflate-oneshot ((s str) (st i64) (en i64) (expected i64) (work i64)) -> (res/Result PngInflated str)
+    (match (zlib-inflate-u8-r5 s st en expected work)
       ((R5InfOk uv) (res/Ok (PngInfU8 uv expected)))
-      ((R5InfFallback)
-       (match (zlib-inflate-slices-large-with s (list (cons st en)) 1 expected 1)
+      ((R5InfFallback left)
+       (match (if (fx< left 0) (err-r (zlib-work-err)) (zlib-inflate-slices-large-with s (list (cons st en)) 1 expected 1 left))
          ((res/Err e) (err-r e))
          ((res/Ok inf)
           (match inf
@@ -1598,7 +1671,7 @@
 
   ;; Parameterized IDAT slice inflater (enforces range/total/expected checks before routing and packed-span cap on large path).
   (def- zlib-inflate-png-slices-with ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
-                                      (expected i64) (one-shot-cap i64) (span-cap i64)) -> (res/Result PngInflated str)
+                                      (expected i64) (one-shot-cap i64) (span-cap i64) (work i64)) -> (res/Result PngInflated str)
     (cond
       ((fx<= expected 0) (err-r "png: non-positive expected size"))
       ((fx< tot-idat 0) (err-r "png: IDAT total mismatch"))
@@ -1613,23 +1686,34 @@
                    (s1 (if (fx= ne 1) src (join-slices (strbuf-new (fx+ tot-idat (if pad 4 0))) src slices pad)))
                    (st (if (fx= ne 1) (car (first-nonempty-slice slices)) 0))
                    (en (if (fx= ne 1) (cdr (first-nonempty-slice slices)) tot-idat)))
-              (zlib-inflate-oneshot s1 st en expected)))
-           (t (zlib-inflate-slices-large-with src slices ne expected span-cap)))))))
+              (zlib-inflate-oneshot s1 st en expected work)))
+           (t (zlib-inflate-slices-large-with src slices ne expected span-cap work)))))))
 
   ;; Inflates single or multi-IDAT PNG zlib stream across slice spans bounded strictly by expected bytes.
   (def zlib-inflate-png-slices ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
                                 (expected i64)) -> (res/Result PngInflated str)
-    (zlib-inflate-png-slices-with src slices tot-idat expected 67108864 33554432))
+    (zlib-inflate-png-slices-work src slices tot-idat expected (no-work-limit)))
+
+  ;; zlib-inflate-png-slices that charges every DEFLATE block to work before it builds anything (zlib-work-err when spent).
+  (def zlib-inflate-png-slices-work ((src str) (slices (list (pair i64 i64))) (tot-idat i64)
+                                     (expected i64) (work i64)) -> (res/Result PngInflated str)
+    (if (fx< work 0) (err-r (zlib-work-err))
+      (zlib-inflate-png-slices-with src slices tot-idat expected 67108864 33554432 work)))
 
   ;; Inflates a single-range PNG IDAT zlib stream src[start..end) bounded strictly by expected bytes.
   (def zlib-inflate-png ((src str) (start i64) (end i64) (expected i64)) -> (res/Result PngInflated str)
+    (zlib-inflate-png-work src start end expected (no-work-limit)))
+
+  ;; zlib-inflate-png with the block work limit of zlib-inflate-png-slices-work.
+  (def zlib-inflate-png-work ((src str) (start i64) (end i64) (expected i64) (work i64)) -> (res/Result PngInflated str)
     (cond
+      ((fx< work 0) (err-r (zlib-work-err)))
       ((fx<= expected 0) (err-r "png: non-positive expected size"))
       ((or (fx< start 0) (fx< end start) (fx> end (len src))) (err-r "png: invalid IDAT range"))
       ((fx= start end) (err-r "png: empty IDAT stream"))
       ((and (fx<= expected 67108864) (fx<= (fx- end start) 67108864))
-       (zlib-inflate-oneshot src start end expected))
-      (t (zlib-inflate-png-slices src (list (cons start end)) (fx- end start) expected))))
+       (zlib-inflate-oneshot src start end expected work))
+      (t (zlib-inflate-png-slices-work src (list (cons start end)) (fx- end start) expected work))))
 
   ;; Reassembles inflated 32 KiB u8-vec chunks into a flat string (used by <= 64 MiB fallback and selftest).
   (def- chunks-to-str ((chunks (vec u8-vec)) (ci i64) (n i64) (sb !strbuf)) -> str
@@ -1668,7 +1752,7 @@
 
   ;; Inflates z over slices sp (nil: all of z) to the size of want with one-shot cap `cap` and a packed-span cap of 4.
   (def- st-run ((z str) (sp (list (pair i64 i64))) (want str) (cap i64)) -> (res/Result PngInflated str)
-    (zlib-inflate-png-slices-with z (if (null sp) (list (cons 0 (len z))) sp) (len z) (len want) cap 4))
+    (zlib-inflate-png-slices-with z (if (null sp) (list (cons 0 (len z))) sp) (len z) (len want) cap 4 (no-work-limit)))
 
   ;; Verifies the stored block (prefix) + fixed-Huffman match (len=258, dist=3, EOB) stream against its page layout.
   (def- st-dist3? ((prefix str) (np i64) (nl i64)) -> bool
@@ -1691,6 +1775,21 @@
                (equal (chunks-to-str chunks 0 (vec-len chunks) (strbuf-new olen)) want)))
          (_ nil)))
       ((res/Err _) nil)))
+
+  ;; Opens block types ks (1 = fixed, 2 = an empty dynamic block) in turn like the fast decoder: true when each costs its share of
+  ;; costs and leaves the two primary tables that a new tab would get. Tables built once too often or not at all fail here.
+  (def- selftest-tables? ((ks (list i64)) (costs (list i64)) (sh StreamHuff) (tab !u8-vec)) -> bool
+    (if (null ks) t
+      (let* ((dyn (fx= (car ks) 2)) (v (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 16 0) 0 (if dyn 8503300 2)) 8 (if dyn 81133328 0)))
+             (src (bytes-from-tvec v 0 16)))
+        (bind ((p i64) (b i64) (c i64)) (r5-refill src (len src) 0 0 0)
+          (bind ((_p i64) (_b i64) (_c i64) (sh1 StreamHuff)) (r5-open-huff src (len src) p b c sh)
+            (bind ((_p i64) (_b i64) (_c i64) (sh2 StreamHuff)) (r5-open-huff src (len src) p b c (no-huff 0 1000000))
+              (let* (((tab1 !u8-vec) (r5-load-tab! sh1 t tab)) ((tab2 !u8-vec) (r5-load-tab! sh2 t (u8-vec-make 32768 0))))
+                (if (and (fx= (fx- (streamhuff-work sh) (streamhuff-work sh1)) (car costs)) (u8-vec-eq-range tab1 0 tab2 0 8192)
+                         (u8-vec-eq-range tab1 12288 tab2 12288 4096))
+                  (selftest-tables? (cdr ks) (cdr costs) sh1 tab1)
+                  nil))))))))
 
   ;; Reduced-ceiling self-check for packed-span limit guard, routing boundaries, and overlapping page matches.
   (def png-zlib-check-selftest () -> (res/Result i64 str)
@@ -1724,4 +1823,8 @@
          (err-r "selftest: cross-page overlapping period-3 match failed"))
         ((not (st-dist3? (cat (bytes-from-tvec (u8-vec-make 32764 66) 0 32764) "XYZ") 2 257))
          (err-r "selftest: destination page-boundary split match failed"))
-        (t (res/Ok 10))))))
+        ((not (and (selftest-tables? (list 2 1 1 2 2 1 1 2 1) (list 20864 20480 512 20864 20864 2048 512 20864 2048)
+                                     (no-huff 0 1000000) (u8-vec-make 32768 0))
+                   (selftest-tables? (list 1 2 1) (list 20480 20864 2048) (no-huff 0 1000000) (u8-vec-make 32768 0))))
+         (err-r "selftest: fixed and dynamic tables in turn failed"))
+        (t (res/Ok 11))))))

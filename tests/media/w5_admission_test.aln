@@ -162,9 +162,12 @@
                                                                 (fx+ (fx* 24 68) (fx* 16 64)))))))
                           ;; Note: decode-image adds 16 sniff work units to W_png!
                           (wk (fx+ (md/pngbudget-work bud) 16))
+                          ;; decode-image needs only the base (40 per IDAT byte, 26 per scanline byte) and its one block, the first fixed one.
+                          (base (fx+ 120 (fx+ (fx* 8 (len pdata))
+                                              (fx+ (fx* 40 (md/pngbudget-tot-idat bud)) (fx+ (fx* 26 68) (fx* 16 64))))))
+                          (at-wk (lambda ((k i64)) -> md/MediaLimits (md/media-limits 67108864 fl-def (mf/pipeline-limits wb k))))
                           (m-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits wb wk)))
                           (m-wb1 (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx- wb 1) wk)))
-                          (m-wk1 (md/media-limits 67108864 fl-def (mf/pipeline-limits wb (fx- wk 1))))
                           (m-in1 (md/media-limits (fx- (len pdata) 1) fl-def (mf/pipeline-limits wb wk)))
                           (m-z0 (md/media-limits 67108864 fl-def (mf/pipeline-limits wb 0)))
                           ;; Chunk preflight work limit: 16 sniff + 8 sig + 32 IHDR = 56; 55 aborts during preflight!
@@ -172,7 +175,9 @@
                      (chk (and (fx= (md/pngbudget-work bud) ind-wk)
                                (res/ok-p (md/decode-image pdata m-ok))
                                (err-eq? (md/decode-image pdata m-wb1) "media: PNG working bytes exceed limit")
-                               (err-eq? (md/decode-image pdata m-wk1) "media: PNG work exceeds limit")
+                               (res/ok-p (md/decode-image pdata (funcall at-wk (fx+ base 24576))))
+                               (err-eq? (md/decode-image pdata (funcall at-wk (fx+ base 24575))) "png: work limit exceeded")
+                               (err-eq? (md/decode-image pdata (funcall at-wk (fx- base 1))) "media: PNG work exceeds limit")
                                (err-eq? (md/decode-image pdata m-in1) "media: input exceeds limit")
                                (err-eq? (md/decode-image pdata m-z0) "media: work limit exceeded during admission")
                                (err-eq? (md/decode-image pdata m-pf) "media: work limit exceeded during admission"))
@@ -236,7 +241,7 @@
                                (wk (fx+ (md/pngbudget-work fb) 16)))
                            (and (res/ok-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits wb wk))))
                                 (res/err-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits (fx- wb 1) wk))))
-                                (res/err-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits wb (fx- wk 1))))))))))
+                                (res/err-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits wb 1000)))))))))
                  (r-ok (lambda ((p str))
                          (match (md/png-admit-budget p ml-def)
                            ((res/Err _) nil)
@@ -257,11 +262,15 @@
                  (w1024-ok (match (md/png-admit-budget png-1024 ml-def)
                              ((res/Ok b)
                               (let ((wb (md/pngbudget-working-bytes b))
-                                    (wk (fx+ (md/pngbudget-work b) 16)))
-                                (and (fx>= (md/pngbudget-work b) (fx* 1024 23257))
+                                    (wk (fx+ (md/pngbudget-work b) 16))
+                                    ;; W_pf = 104 + 16 sniff; S = 2; 1,024 dynamic blocks at 24,576 and one stored block at 512
+                                    (lim (fx+ (fx+ 120 (fx+ (fx* 8 (len png-1024)) (fx+ (fx* 40 (len z1024)) (fx+ 52 16))))
+                                              (fx+ (fx* 1024 24576) 512))))
+                                (and (fx>= (md/pngbudget-work b) (fx* 1024 23257)) (fx< lim wk)
                                      (res/ok-p (md/decode-image png-1024 (md/media-limits 65536 fl-def (mf/pipeline-limits wb wk))))
-                                     (err-eq? (md/decode-image png-1024 (md/media-limits 65536 fl-def (mf/pipeline-limits wb (fx- wk 1))))
-                                              "media: PNG work exceeds limit"))))
+                                     (res/ok-p (md/decode-image png-1024 (md/media-limits 65536 fl-def (mf/pipeline-limits wb lim))))
+                                     (err-eq? (md/decode-image png-1024 (md/media-limits 65536 fl-def (mf/pipeline-limits wb (fx- lim 1))))
+                                              "png: work limit exceeded"))))
                              ((res/Err _) nil))))
             (chk (and fok w1024-ok
                       (r-ok png-1s-cont-p) (r-ok png-1s-cont-a)
@@ -735,6 +744,31 @@
     (chk (and (fx= (u8-vec-ref dst 0) 173) (check-u16-samples dst 1))
          "downsample-16-paired-rounding-and-tail" errs)))
 
+;; Fills v[i..n) with pseudorandom bytes.
+(def- noise-u8! ((v !u8-vec) (i i64) (n i64) (x i64)) -> u8-vec
+  (if (fx>= i n) v
+    (let ((x1 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (noise-u8! (u8-vec-set v i (fxand (fxshr x1 16) 255)) (fx+ i 1) n x1))))
+
+;; decode-image takes a PNG over 1,677,721 compressed bytes under the default Wasm limits; the flat bound stays above them.
+(def- test-png-over-flat-bound ((errs (list str))) -> (list str)
+  (match (img/image-make 1000 1801 1 8 (noise-u8! (u8-vec-make 1801000 0) 0 1801000 9))
+    ((res/Err _) (chk nil "png-over-flat-image" errs))
+    ((res/Ok im)
+     (match (png/png-encode im)
+       ((res/Err _) (chk nil "png-over-flat-encode" errs))
+       ((res/Ok p)
+        (let ((wl (md/wasm32-default-limits)))
+          (chk (and (fx> (len p) 1700000)
+                    (match (md/png-admit-budget p wl)
+                      ((res/Ok b) (fx> (md/pngbudget-work b) 4294967296))
+                      ((res/Err _) nil))
+                    (match (md/decode-image p wl)
+                      ((res/Ok f) (equal (bytes-from-tvec (mf/frame-buffer f 0) 0 1801000)
+                                         (bytes-from-tvec (noise-u8! (u8-vec-make 1801000 0) 0 1801000 9) 0 1801000)))
+                      ((res/Err _) nil)))
+               "png-over-flat-bound" errs)))))))
+
 ;; Main entry point returning MEDIA_W5_ADMISSION_OK on success or FAIL list on failure.
 (def main () -> str (!io)
   (let* ((e0 (test-png-admission nil))
@@ -744,7 +778,8 @@
          (e4 (test-lut2d-fusion-admission e3))
          (e5 (test-wide-area-resize-plan e4))
          (e6 (test-par-default-bands-overflow e5))
-         (errs (test-downsample-16 e6)))
+         (e7 (test-downsample-16 e6))
+         (errs (test-png-over-flat-bound e7)))
     (if (null errs)
       "MEDIA_W5_ADMISSION_OK"
       (cat "FAIL: " (string-join (reverse errs) ", ")))))
