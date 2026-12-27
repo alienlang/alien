@@ -4809,7 +4809,7 @@
       (r run-marker-check "dns hot kernels -O2 --fail-on-opt-fallback"
         (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/net/dns_test.aln" "--opt-notes"
           "--fail-on-opt-fallback" "--opt-notes-fn"
-          "dns/dec-default,dns/dec-rrs-fwd,dns/dec-name-wire,dns/dec-soa-rdata,dns/valid-owner-wire,dns/get-valid-owner,dns/enc-plain-str,dns/emit-plain-rrs,dns/emit-soa-body,dns/emit-opt-body,dns/owner-wire-loop")
+          "dns/dec-default,dns/dec-rrs-fwd,dns/dec-name-wire,dns/dec-soa-rdata,dns/valid-owner-wire,dns/get-valid-owner,dns/get-valid-rel,dns/enc-wire,dns/emit-rrs,dns/emit-soa-body,dns/emit-opt-body,dns/owner-wire-loop,dns_fast/parse-name-wire-go")
         nil "0 fallback(s)")
       (ra run-modes "dns --strict-types --caps none" "tests/stdlib/net/dns_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "dns" "tests/stdlib/net/dns_test.aln")

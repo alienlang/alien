@@ -120,6 +120,65 @@
                 (not (dns/dns-message-equal? f-msg real))
                 (err-contains? (dns/dns-make-response f-msg 0 nil nil nil nil) "DnsMessage"))))))
 
+;; Substitutes malformed TXT data into an otherwise valid packed record and checks the encoder boundary.
+(def- (reject-txt? a) ((rd a) (nm dns/DnsName) (hdr dns/DnsHeader)) -> bool
+  (let* ((rr (vec '__struct_dns/dnsrr nm 1048577 60 rd))
+         (msg (vec '__struct_dns/dnsmessage hdr nil (list rr) nil nil))
+         (err "dns: message must be a valid DnsMessage value")
+         (small (dns/dnsopts-with-max-bytes (dns/dns-default-opts) 22)))
+    (and (err-eq? (dns/dns-encode msg) err)
+         (err-eq? (dns/dns-encode-compressed msg) err)
+         (err-eq? (dns/dns-encode-compressed-opts msg small) err))))
+
+;; TXT validation must precede slot access, including when the section count exceeds the cap.
+(def- test-txt-shape ((fails (list str))) -> (list str)
+  (let* ((txt (res/ok-val (dns/dns-rdata-txt (list "abc"))))
+         (rr (res/ok-val (dns/dns-rr "." 16 1 60 txt)))
+         (hdr (res/ok-val (dns/dns-header 1 t 0 nil nil t nil nil nil nil 0)))
+         (msg (res/ok-val (dns/dns-message hdr nil (list rr) nil nil)))
+         (packed (dns/dnsmessage-header msg))
+         (nm (dns/dnsrr-name rr)))
+    (->> fails
+      (append-failure "TXT rejects a different constructor tag" (reject-txt? (vec 'other (list "abc")) nm packed))
+      (append-failure "TXT rejects the correct tag with extra fields"
+        (reject-txt? (car (parse-lisp (cat (forge-pfx txt) " (\"abc\") 7)"))) nm packed))
+      (append-failure "TXT rejects a number" (reject-txt? 42 nm packed))
+      (append-failure "TXT rejects nil" (reject-txt? nil nm packed))
+      (append-failure "TXT rejects an empty vector" (reject-txt? (vec) nm packed))
+      (append-failure "TXT rejects a list in place of an ADT" (reject-txt? (list "abc") nm packed)))))
+
+;; Uncounted items above 512 B keep wire-order error precedence: overflow wins when it comes first.
+;; Three questions with four 60-byte labels each take 12 + 3 * (245 + 4) = 759 B in plain wire form.
+(def- test-undercount-overflow ((fails (list str))) -> (list str)
+  (let* ((big (rep "x" 255))
+         (rr (res/ok-val (dns/dns-rr "." 16 1 60 (res/ok-val (dns/dns-rdata-txt (list big big))))))
+         (hdr (res/ok-val (dns/dns-header 1 t 0 nil nil t nil nil nil nil 0)))
+         (ans (vec '__struct_dns/dnsmessage hdr nil (list rr) nil nil))
+         (auth (vec '__struct_dns/dnsmessage hdr nil nil (list rr) nil))
+         (l60 (rep "a" 60))
+         (nm (res/ok-val (dns/dns-name-from-labels (list l60 l60 l60 l60))))
+         (q (res/ok-val (dns/dns-question nm 1 1)))
+         (qs (vec '__struct_dns/dnsmessage hdr (list q q q) nil nil nil))
+         (d (dns/dns-default-opts))
+         (o513 (dns/dnsopts-with-max-bytes d 513))
+         (o513-h0 (dns/dnsopts-with-max-pointer-hops o513 0))
+         (o600 (dns/dnsopts-with-max-bytes d 600))
+         (o759 (dns/dnsopts-with-max-bytes d 759))
+         (cap "dns: encoded message exceeds max-bytes")
+         (inv "dns: message must be a valid DnsMessage value"))
+    (->> fails
+      (append-failure "uncounted answer overflowing 513 B reports the cap at hop limits 0 and 16"
+           (and (err-eq? (dns/dns-encode-compressed-opts ans o513) cap)
+                (err-eq? (dns/dns-encode-compressed-opts ans o513-h0) cap)))
+      (append-failure "uncounted authority overflowing 513 B reports the cap"
+           (err-eq? (dns/dns-encode-compressed-opts auth o513) cap))
+      (append-failure "uncounted answer that fits still reports the invalid count"
+           (err-eq? (dns/dns-encode-compressed-opts ans o600) inv))
+      (append-failure "three uncounted plain questions overflowing 513 B report the cap"
+           (err-eq? (dns/dns-encode-opts qs o513) cap))
+      (append-failure "three uncounted plain questions fitting exactly 759 B still report the invalid count"
+           (err-eq? (dns/dns-encode-opts qs o759) inv)))))
+
 ;; R73-3: runt TCP frames (declared length < 12) fail closed in every framing helper.
 (def- test-runt-frames ((fails (list str))) -> (list str)
   (let* ((hdr12 (rep "H" 12))
@@ -475,6 +534,6 @@
 
 ;; Runs every round 73 and Wave-7T regression.
 (def main () -> str
-  (let ((fails (->> nil (test-hop-budget) (test-forged-arity) (test-runt-frames) (test-wave7t)
+  (let ((fails (->> nil (test-hop-budget) (test-forged-arity) (test-txt-shape) (test-undercount-overflow) (test-runt-frames) (test-wave7t)
                     (test-swar-lanes-and-4b) (test-exact-errors) (test-cmp-and-guards) (test-comp-hash-collision))))
     (if (null fails) "ALL_TESTS_PASSED" (error (cat "exp_dns_r73_regress failed: " (car fails))))))
