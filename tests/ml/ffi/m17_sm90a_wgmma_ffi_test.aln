@@ -178,7 +178,23 @@
           tok
           "")))))
 
-;; Verifies 2-stage K double-buffering dataflow (dk0/dk1, mbk0/mbk1, wait->same dkbase!=%trdu0->WGMMA B-desc, prefetch pairing).
+;; Checks that the first TMA after a stage's arrive uses that stage's offset and barrier.
+(def- check-k-prefetch? ((win str) (mb str) (off i64)) -> bool
+  (let* ((arrive "mbarrier.arrive.expect_tx.shared::cta.b64 _, [")
+         (p (string-find win (cat arrive mb "],") 0))
+         (next (if (fx>= p 0) (string-find win arrive (fx+ p (len arrive))) -1))
+         (body (if (fx>= p 0) (sub win p (if (fx>= next 0) next (len win))) ""))
+         (add (string-find body "add.u32 %tru0, " 0))
+         (add-end (if (fx>= add 0) (string-find body ";" add) -1))
+         (tma (string-find body "cp.async.bulk.tensor.3d." 0))
+         (tma-end (if (fx>= tma 0) (string-find body ";" tma) -1)))
+    (and (fx>= add 0) (fx> add-end add) (fx> tma add-end) (fx> tma-end tma)
+         (s/ends-with (sub body add add-end) (cat ", " (str off)))
+         (not (s/contains (sub body (fx+ add-end 1) tma) "%tru0, "))
+         (let ((copy (sub body tma (fx+ tma-end 1))))
+           (and (s/contains copy " [%tru0], [") (s/ends-with copy (cat "], [" mb "];")))))))
+
+;; Verifies K waits feed the QK WGMMA B descriptor and both stages prefetch after QK completes.
 (def- check-attn-k2-dataflow? ((bd str) (k0-off i64) (k1-off i64)) -> bool
   (let* ((p-mb (string-find bd ", mbar;" 0))
          (dk0 (find-mov-dst-after bd 0 (cat ", " (str (fxshr k0-off 4)) ";") "mov.u64 " "%trdu0"))
@@ -209,12 +225,15 @@
          (ab-ops (if (fx>= p-ab 0) (s/split-str (sub mma-ln (fx+ p-ab 3) (len mma-ln)) ", ") nil))
          (adesc (if (fx>= (length ab-ops) 2) (at ab-ops 0) ""))
          (bop (if (fx>= (length ab-ops) 2) (at ab-ops 1) ""))
-         (p-bs (if (fx>= w0 0) (string-find bd "bar.sync 0;" w0) -1))
-         (pf-win (if (fx>= p-bs 0) (sub bd p-bs (if (fx< (fx+ p-bs 3600) (len bd)) (fx+ p-bs 3600) (len bd))) ""))
-         (pf0 (if (fx> (len mbk0) 0) (string-find pf-win (cat "mbarrier.arrive.expect_tx.shared::cta.b64 _, [" mbk0 "]") 0) -1))
-         (pf1 (if (fx> (len mbk1) 0) (string-find pf-win (cat "mbarrier.arrive.expect_tx.shared::cta.b64 _, [" mbk1 "]") 0) -1))
-         (pf0-sub (if (fx>= pf0 0) (sub pf-win pf0 (if (fx< (fx+ pf0 900) (len pf-win)) (fx+ pf0 900) (len pf-win))) ""))
-         (pf1-sub (if (fx>= pf1 0) (sub pf-win pf1 (if (fx< (fx+ pf1 900) (len pf-win)) (fx+ pf1 900) (len pf-win))) "")))
+         ;; Stage alternation plus the previous tile's trailing bar.sync 0 quiesce the inactive K slab; the
+         ;; QK commit/wait pair completes the full QK MMA group before prefetch, and the next bar.sync 0 is after PV.
+         (p-commit (if (fx>= p-wf 0) (string-find bd "wgmma.commit_group.sync.aligned;" p-wf) -1))
+         (p-wait (if (fx>= p-wf 0) (string-find bd "wgmma.wait_group.sync.aligned 0;" p-wf) -1))
+         (p-bs (if (fx>= p-wait 0) (string-find bd "bar.sync 0;" p-wait) -1))
+         (pf-cap (fx+ p-wait 3600))
+         (pf-win (if (fx> p-bs p-wait) (sub bd p-wait (if (fx< p-bs pf-cap) p-bs pf-cap)) ""))
+         (no-mma-span (if (and (fx>= p-commit 0) (fx> p-wait p-commit) (fx> (len pf-win) 0))
+                        (sub bd p-commit (fx+ p-wait (len pf-win))) "")))
     (and (fx>= p-mb 0)
          (fx> (len dk0) 0) (fx> (len dk1) 0) (not (equal dk0 dk1))
          (fx> (len mbk0) 0) (fx> (len mbk1) 0) (not (equal mbk0 mbk1))
@@ -223,11 +242,10 @@
          (not (s/contains w0-win (cat ", " dk1 ";")))
          (fx> (len bdesc) 0) (fx> (len adesc) 0) (not (equal adesc bdesc)) (equal bop bdesc)
          (s/contains mma-ln (cat "}, " adesc ", " bdesc ", "))
-         (fx>= pf0 0) (fx>= pf1 0)
-         (s/contains pf0-sub (cat ", " (str k0-off) ";"))
-         (s/contains pf0-sub (cat "], [" mbk0 "];"))
-         (s/contains pf1-sub (cat ", " (str k1-off) ";"))
-         (s/contains pf1-sub (cat "], [" mbk1 "];")))))
+         (fx> p-commit (fx+ p-wf e-mma)) (fx> p-wait p-commit)
+         (not (s/contains no-mma-span "wgmma.mma_async.sync.aligned."))
+         (check-k-prefetch? pf-win mbk0 k0-off)
+         (check-k-prefetch? pf-win mbk1 k1-off))))
 
 ;; Counts setp.gtu.f32 statements in body whose third operand ends with imm-tok (e.g. "0fFF000000;").
 (def- count-setp-gtu-imm ((body str) (imm-tok str) (pos i64) (acc i64)) -> i64
@@ -249,9 +267,7 @@
            (p-tma0 (string-find bd "cp.async.bulk.tensor.3d." 0))
            (p-wq (if (fx>= p-tma0 0) (string-find bd "mbarrier.try_wait.parity." p-tma0) -1))
            (p-wk (if (fx>= p-wq 0) (string-find bd "mbarrier.try_wait.parity." (fx+ p-wq 20)) -1))
-           (p-wg (if (fx>= p-wk 0) (string-find bd "wgmma.mma_async.sync.aligned." p-wk) -1))
-           (p-bs (if (fx>= p-wg 0) (string-find bd "bar.sync 0;" p-wg) -1))
-           (p-pf (if (fx>= p-bs 0) (string-find bd "cp.async.bulk.tensor.3d." p-bs) -1)))
+           (p-wg (if (fx>= p-wk 0) (string-find bd "wgmma.mma_async.sync.aligned." p-wk) -1)))
       (check! (cat nm ": 38 max.NaN, 4 setp.gtu, 0 setp.gt, 4 mbar.init, 2-stage K dataflow")
               (and (fx= (count-occ bd "max.NaN.f32 " 0 0) 38)
                    (fx= (count-occ bd "setp.gtu.f32 " 0 0) 4)
@@ -259,7 +275,7 @@
                    (fx= (count-setp-gtu-imm bd ", 0f00000000;" 0 0) 2)
                    (fx= (count-occ bd "setp.gt.f32 " 0 0) 0)
                    (fx= (count-occ bd "mbarrier.init.shared::cta.b64" 0 0) 4)
-                   (fx>= p-tma0 0) (fx> p-wq p-tma0) (fx> p-wk p-wq) (fx> p-wg p-wk) (fx> p-bs p-wg) (fx> p-pf p-bs)
+                   (fx>= p-tma0 0) (fx> p-wq p-tma0) (fx> p-wk p-wq) (fx> p-wg p-wk)
                    (check-attn-k2-dataflow? bd k0-off k1-off)))
       (check-sm90a-gir-attns! hdr (cdr specs)))))
 
@@ -293,8 +309,42 @@
        "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [%vru8], %vru15, 10000000;\nmov.u64 %vrdu36, %vrdu34;\n"
        "wgmma.fence.sync.aligned;\nadd.u64 %trdu0, %vrdu33, 0;\nadd.u64 %trdu1, %vrdu36, 0;\n"
        "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%ra_s_0}, " mma-a ", " mma-b ", 0, 1, 1, 0, 0;\n"
-       "bar.sync 0;\nmbarrier.arrive.expect_tx.shared::cta.b64 _, [%vru8], %tru0;\nadd.u32 %tru0, %vru6, 8192;\n], [%vru8];\n"
-       "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%vru9], %tru0;\nadd.u32 %tru0, %vru6, 16384;\n], [%vru9];\n"))
+       "wgmma.commit_group.sync.aligned;\nwgmma.wait_group.sync.aligned 0;\n"
+       "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%vru8], %tru0;\nadd.u32 %tru0, %vru6, 8192;\n"
+       "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%tru0], [%vrdu5, {%tru1, %vru12, %vru19}], [%vru8];\n"
+       "mbarrier.arrive.expect_tx.shared::cta.b64 _, [%vru9], %tru0;\nadd.u32 %tru0, %vru6, 16384;\n"
+       "cp.async.bulk.tensor.3d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%tru0], [%vrdu5, {%tru1, %vru12, %vru19}], [%vru9];\n"
+       "bar.sync 0;\n"))
+
+;; Rejects prefetches before QK completion, trailing QK MMAs, clobbered addresses, or wrong stage operands.
+(def- check-k2-prefetch-mutants! () -> bool
+  (let* ((good (mk-k2-snippet "%vrdu36" "%vrdu35" "%trdu0" "%trdu1"))
+         (commit "wgmma.commit_group.sync.aligned;\n")
+         (wait "wgmma.wait_group.sync.aligned 0;\n")
+         (sync "bar.sync 0;\n")
+         (extra-mma "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 {%ra_s_1}, %trdu0, %trdu1, 0, 1, 1, 0, 0;\n")
+         (early (s/replace-all (s/replace-all good wait "") sync (cat wait sync)))
+         (reordered (s/replace-all good (cat commit wait) (cat wait commit)))
+         (mma-after-commit (s/replace-all good commit (cat commit extra-mma)))
+         (mma-after-wait (s/replace-all good wait (cat wait extra-mma)))
+         (mma-in-stage1 (s/replace-all good "add.u32 %tru0, %vru6, 16384;\n"
+                                       (cat extra-mma "add.u32 %tru0, %vru6, 16384;\n")))
+         (clobber-addr (s/replace-all good "add.u32 %tru0, %vru6, 8192;\n"
+                                      "add.u32 %tru0, %vru6, 8192;\nmov.u32 %tru0, 0;\n"))
+         (bad-offset (s/replace-all good "add.u32 %tru0, %vru6, 8192;" "add.u32 %tru0, %vru6, 16384;"))
+         (bad-offset1 (s/replace-all good "add.u32 %tru0, %vru6, 16384;" "add.u32 %tru0, %vru6, 8192;"))
+         (bad-barrier (s/replace-all good "}], [%vru8];" "}], [%vru9];")))
+    (check! "K2 prefetch scanner rejects early/unawaited MMAs, clobbered addr, and mismatched stage buffers or barriers"
+            (and (check-attn-k2-dataflow? good 8192 16384)
+                 (not (check-attn-k2-dataflow? early 8192 16384))
+                 (not (check-attn-k2-dataflow? reordered 8192 16384))
+                 (not (check-attn-k2-dataflow? mma-after-commit 8192 16384))
+                 (not (check-attn-k2-dataflow? mma-after-wait 8192 16384))
+                 (not (check-attn-k2-dataflow? mma-in-stage1 8192 16384))
+                 (not (check-attn-k2-dataflow? clobber-addr 8192 16384))
+                 (not (check-attn-k2-dataflow? bad-offset 8192 16384))
+                 (not (check-attn-k2-dataflow? bad-offset1 8192 16384))
+                 (not (check-attn-k2-dataflow? bad-barrier 8192 16384))))))
 
 ;; Verifies negative mutants on gir-gelu-clamp-strict, gir-relu-strict, and check-attn-k2-dataflow? fail closed.
 (def- check-gir-pin-mutants! () -> bool
@@ -490,6 +540,7 @@
             (fx= (relu-good hdr 0 0) 0)
             (not (s/contains hdr "@%p0 max.f32 ")))))
     (check-gir-pin-mutants!)
+    (check-k2-prefetch-mutants!)
     (check-sm90a-gir-attns! hdr
       '(("alien_sm90a_jag_attn_fwd_bf16_bf16_d64"  8192)
         ("alien_sm90a_jag_attn_fwd_bf16_bf16_d192" 24576)
