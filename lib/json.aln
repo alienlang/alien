@@ -96,7 +96,7 @@
         (cond
           ((fx< u1 0) (values -1 "invalid \\uXXXX escape" j))
           ((and (fx>= u1 55296) (fx<= u1 56319))
-           (if (and (fx<= (fx+ j 12) n) (fx= (byte s (fx+ j 6)) 92) (fx= (byte s (fx+ j 7)) 117))
+           (if (and (fx<= (fx+ j 12) n) (fx= (bytes-u16-at s (fx+ j 6)) 30044))
              (let ((u2 (parse-hex4 s (fx+ j 8) n)))
                (if (and (fx>= u2 56320) (fx<= u2 57343))
                  (values (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320))) "" (fx+ j 12))
@@ -108,12 +108,14 @@
   ;; Handles non-ASCII UTF-8, escapes, and string errors after fast SWAR/SIMD scan stops at j0.
   (def- parse-string-slow ((s str) (i1 i64) (j0 i64) (n i64)) -> (values bool str i64)
     (let ((j (if (and (fx< j0 n) (fx>= (byte s j0) 128)) (scan/scan-plain s j0 n) j0)))
-      (cond
-        ((fx>= j n) (values nil "unterminated JSON string" j))
-        ((fx= (byte s j) 34) (values t (if (fx= j i1) "" (sub s i1 j)) (fx+ j 1)))
-        ((fx= (byte s j) 92) (parse-str-sb (strbuf-new (fx+ (fx- j i1) 32)) s i1 j n))
-        ((fx< (byte s j) 32) (values nil "unescaped control character in JSON string" j))
-        (t (values nil "invalid UTF-8 in JSON string" j)))))
+      (if (fx>= j n)
+        (values nil "unterminated JSON string" j)
+        (let ((b (byte s j)))
+          (cond
+            ((fx= b 34) (values t (if (fx= j i1) "" (sub s i1 j)) (fx+ j 1)))
+            ((fx= b 92) (parse-str-sb (strbuf-new (fx+ (fx- j i1) 32)) s i1 j n))
+            ((fx< b 32) (values nil "unescaped control character in JSON string" j))
+            (t (values nil "invalid UTF-8 in JSON string" j)))))))
 
   ;; Continues scanning a quoted JSON string from p = i1 + 8 after the first 8 bytes (i1..i1+8) were verified plain ASCII.
   (def- parse-string-cont ((s str) (i1 i64) (p i64) (n i64)) -> (values bool str i64)
@@ -423,7 +425,7 @@
 
   ;; Parses a non-empty array whose first element starts at i, routing compact `{"` arrays to parse-obj-array and all others to 5-slot arr-unroll.
   (def- (parse-array v) ((s str) (i i64) (n i64) (du i64)) -> (values bool v i64)
-    (if (and (fx< (fx+ i 1) n) (fx< du 22) (fx= (byte s i) 123) (fx= (byte s (fx+ i 1)) 34))
+    (if (and (fx< (fx+ i 1) n) (fx< du 22) (fx= (bytes-u16-at s i) 8827))
       (parse-obj-array s (fx+ i 1) n du)
       (arr-unroll 0 4 i ())))
 
@@ -643,18 +645,20 @@
          (if (fx>= du 24)
            (parse-deep-vm s p n du 0 (json-node nil) nil)
            (let ((p1 (skip-ws s (fx+ p 1) n)))
-             (cond
-               ((fx>= p1 n) (values nil (json-node "expected string key in JSON object") p1))
-               ((fx= (byte s p1) 125) (values t (json-node (map)) (fx+ p1 1)))
-               ((fx= (byte s p1) 34) (parse-object-first s p1 n du))
-               (t (values nil (json-node "expected string key in JSON object") p1))))))
+             (if (fx>= p1 n)
+               (values nil (json-node "expected string key in JSON object") p1)
+               (let ((b1 (byte s p1)))
+                 (cond
+                   ((fx= b1 125) (values t (json-node (map)) (fx+ p1 1)))
+                   ((fx= b1 34) (parse-object-first s p1 n du))
+                   (t (values nil (json-node "expected string key in JSON object") p1))))))))
         (91
          (if (fx>= du 24)
            (parse-deep-vm s p n du 0 (json-node nil) nil)
            (let ((p1 (skip-ws s (fx+ p 1) n)))
              (if (and (fx< p1 n) (fx= (byte s p1) 93)) (values t (json-node #()) (fx+ p1 1)) (parse-array s p1 n du)))))
         (116 (if (and (fx<= (fx+ p 4) n) (fx= (bytes-u32-at s p) 1702195828)) (values t (json-node 'json-true) (fx+ p 4)) (unexpected-char p)))
-        (102 (if (and (fx<= (fx+ p 5) n) (fx= (bytes-u32-at s p) 1936482662) (fx= (byte s (fx+ p 4)) 101)) (values t (json-node 'json-false) (fx+ p 5)) (unexpected-char p)))
+        (102 (if (and (fx<= (fx+ p 5) n) (fx= (bytes-u32-at s (fx+ p 1)) 1702063201)) (values t (json-node 'json-false) (fx+ p 5)) (unexpected-char p)))
         (110 (if (and (fx<= (fx+ p 4) n) (fx= (bytes-u32-at s p) 1819047278)) (values t (json-node 'json-null) (fx+ p 4)) (unexpected-char p)))
         ((48 49 50 51 52 53 54 55 56 57) (parse-pos-number s p n))
         (45 (parse-num-cold s p (fx+ p 1) n t))
@@ -690,7 +694,7 @@
     (if (not (and (fx<= 0 start) (fx<= start end) (fx<= end (len s))))
       (let ((pr (parse (sub s start end)))) (values (car pr) (cdr pr)))
       (bind ((ok bool) val (pos i64))
-            (if (and (fx< (fx+ start 2) end) (fx= (byte s start) 123) (fx= (byte s (fx+ start 1)) 34))
+            (if (and (fx< (fx+ start 2) end) (fx= (bytes-u16-at s start) 8827))
               (parse-object-first s (fx+ start 1) end 0) (parse-value s (skip-ws s start end) end 0))
         (cond
           ((not ok) (values nil (rebase-error val pos start)))
@@ -706,8 +710,9 @@
 
   ;; Cold non-acyclic whitespace-run scanner shared by skip-ws so call sites stay compact with zero prologue spills.
   (def- skip-ws-slow ((s str) (i i64) (n i64)) -> i64
-    (cond ((fx< (len s) 0) (skip-ws-slow s i n)) ((fx>= i n) i)
-          ((fx= n (len s)) (bytes-skip-ws s i)) (t (bytes-skip-json-ws s i n))))
+    (let ((sn (len s)))
+      (cond ((fx< sn 0) (skip-ws-slow s i n)) ((fx>= i n) i)
+            ((fx= n sn) (bytes-skip-ws s i)) (t (bytes-skip-json-ws s i n)))))
 
   ;; Scans plain UTF-8 bytes in s[i..n) via carry-free 8B u64 SWAR first-word check + SIMD tail (non-acyclic 1 copy).
   (def- scan-str-stop ((s str) (i i64) (n i64)) -> i64
@@ -723,9 +728,11 @@
 
   ;; Escapes s[0..n) from first special byte j into affine !strbuf under 64 MiB limit (non-acyclic, 1 copy).
   (def- quote-str-slow ((s str) (j i64) (n i64)) -> str
-    (if (fx< (len s) 0) (quote-str-slow s j n)
-      (let (((out !strbuf) (write-escape-loop s 0 j n (fx> n 65536) (strbuf-push-byte! (strbuf-new (if (fx< n 65536) (fx+ n 32) (fx+ n 4096))) 34))))
-        (if (or (fx= (strbuf-len out) 1) (fx> (strbuf-len out) 67108864))
+    (if (fx< (len s) 0)
+      (quote-str-slow s j n)
+      (let* (((out !strbuf) (write-escape-loop s 0 j n (fx> n 65536) (strbuf-push-byte! (strbuf-new (if (fx< n 65536) (fx+ n 32) (fx+ n 4096))) 34)))
+             (olen (strbuf-len out)))
+        (if (or (fx= olen 1) (fx> olen 67108864))
           (error "String length limit exceeded (limit 67108864 bytes)\n") (strbuf-to-str out)))))
 
   ;; scan-plain from 0 over a whole string: one SIMD scan, and the validating scanner only past a non-ASCII stop.
@@ -1555,9 +1562,10 @@
       ((fx< (len s) 0) (parse-hex4 s i n))
       ((fx> (fx+ i 4) n) -1)
       (t
-       (let ((d0 (hex-val (byte s i))) (d1 (hex-val (byte s (fx+ i 1))))
-             (d2 (hex-val (byte s (fx+ i 2)))) (d3 (hex-val (byte s (fx+ i 3)))))
-         (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0)) -1
+       (let* ((w (bytes-u32-at s i))
+              (d0 (hex-val (fxand w 255))) (d1 (hex-val (fxand (fxshr w 8) 255)))
+              (d2 (hex-val (fxand (fxshr w 16) 255))) (d3 (hex-val (fxshr w 24))))
+         (if (fx< (fxor d0 (fxor d1 (fxor d2 d3))) 0) -1
            (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3))))))))
 
   ;; Returns the single (key . val) pair of a 1-entry map in one HAMT traversal (no sort, no map-get).

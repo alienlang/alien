@@ -294,9 +294,17 @@
           (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))))
 
   ;; Validate a JSON string starting at the byte AFTER the opening '"'; returns index past closing '"' or -1.
-  ;; Enforces RFC 8259 escapes, strict UTF-16 surrogate pairs, and RFC 3629 UTF-8 via scan-plain, which stops on a non-ASCII byte only when that scalar is invalid.
+  ;; A carry-free u64 word settles the usual short key or value before scan-plain-full, which applies directly
+  ;; because n is always len(s) here and stops on a non-ASCII byte only when that scalar is invalid. Keeping
+  ;; the check in the validator leaves the shared scanners' clean spans on their original SIMD path.
   (def- jv-str ((s str) (i i64) (n i64)) -> i64
-    (let ((j (scan-plain s i n)))
+    (let ((j (if (fx<= (fx+ i 8) n)
+               (let ((m (swar-bad-u64 (bytes-u64-at s i))))
+                 (if (u64= m 0)
+                   (scan-plain-full s (fx+ i 8) n)
+                   (let ((k (fx+ i (fxshr (i64-ctz m) 3))))
+                     (if (fx< (byte s k) 128) k (scan-plain-full s k n)))))
+               (scan-plain-full s i n))))
       (if (fx>= j n) -1
         (let ((b (byte s j)))
           (cond
@@ -401,4 +409,4 @@
   ;; Zero-AST-allocation strict RFC 8259 JSON validator (exact parity with json/json-parse: depth <= 128,
   ;; integer literals <= 4300 digits, finite f64 numbers, strict UTF-8 and UTF-16 surrogate pairs, O(1) stack).
   (def json-valid-p ((s str)) -> bool
-    (if (fx< (len s) 0) (json-valid-p s) (jv-vm s 0 (len s) 0 0 nil))))
+    (let ((n (len s))) (if (fx< n 0) (json-valid-p s) (jv-vm s 0 n 0 0 nil)))))
