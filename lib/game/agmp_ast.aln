@@ -37,77 +37,73 @@
   (def- skip-line ((src str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (fx= (byte src i) 10)) i (skip-line src (fx+ i 1) n)))
 
+  ;; Read each input byte once while skipping whitespace and line comments.
   (def- skip-ws ((src str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx>= i n) i)
-      ((_cu/ws? (byte src i)) (skip-ws src (fx+ i 1) n))
-      ((fx= (byte src i) 59) (skip-ws src (skip-line src (fx+ i 1) n) n))
-      (t i)))
+    (if (fx>= i n)
+      i
+      (let ((b (byte src i)))
+        (cond
+          ((_cu/ws? b) (skip-ws src (fx+ i 1) n))
+          ((fx= b 59) (skip-ws src (skip-line src (fx+ i 1) n) n))
+          (t i)))))
 
   (def- scan-atom ((src str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (delim? (byte src i))) i (scan-atom src (fx+ i 1) n)))
 
   ;; Pure decimal float parser (avoids rt_f64_parse_exact bloat in Wasm32!).
   (def- parse-int-acc ((s str) (i i64) (n i64) (acc i64)) -> (pair i64 i64)
-    (if (or (fx>= i n) (not (_cu/digit? (byte s i))))
+    (if (fx>= i n)
       (cons acc i)
-      (parse-int-acc s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+      (let ((b (byte s i)))
+        (if (_cu/digit? b)
+          (parse-int-acc s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+          (cons acc i)))))
 
   (def- pow10-f64 ((k i64) (acc f64)) -> f64
     (if (fx<= k 0) acc (pow10-f64 (fx- k 1) (f64* acc 10.0))))
 
-  ;; Parses an optional decimal number token, rejecting >12 integer digits to prevent 61-bit fixnum wraparound.
-  (def- parse-number-opt ((tok str)) -> (r/Option f64)
-    (let ((n (len tok)))
-      (if (fx= n 0)
-        (r/None)
-        (let* ((neg (fx= (byte tok 0) 45))
-               (p0 (if (or neg (fx= (byte tok 0) 43)) 1 0)))
-          (if (or (fx>= p0 n) (not (_cu/digit? (byte tok p0))))
-            (r/None)
-            (let* ((ip (parse-int-acc tok p0 n 0))
-                   (ival (car ip))
-                   (p1 (cdr ip)))
-              (cond
-                ((fx> (fx- p1 p0) 12) (r/None))
-                ((fx= p1 n)
-                 (let ((v (gcore/ag-i64->f64 ival)))
-                   (r/Some (gcore/ag-clean-f64 (if neg (f64- 0.0 v) v)))))
-                ((fx= (byte tok p1) 46)
-                 (let* ((fp (parse-int-acc tok (fx+ p1 1) n 0))
-                        (fval (car fp))
-                        (p2 (cdr fp))
-                        (flen (fx- p2 (fx+ p1 1))))
-                   (if (or (not (fx= p2 n)) (fx= flen 0) (fx> flen 9))
-                     (r/None)
-                     (let* ((scale (pow10-f64 flen 1.0))
-                            ;; Clamp the integer part so the scaled numerator stays exact.
-                            (whole (gcore/ag-i64->f64 (_cu/imin ival 1000000)))
-                            (v (f64/ (f64+ (f64* whole scale) (gcore/ag-i64->f64 fval)) scale)))
-                       (r/Some (gcore/ag-clean-f64 (if neg (f64- 0.0 v) v)))))))
-                (t (r/None)))))))))
+  ;; Parse a numeric atom in place. The caller has found its first digit.
+  (def- parse-number-opt ((src str) (p0 i64) (n i64) (neg bool)) -> (r/Option f64)
+    (let* ((ip (parse-int-acc src p0 n 0))
+           (ival (car ip))
+           (p1 (cdr ip)))
+      (cond
+        ((fx> (fx- p1 p0) 12) (r/None))
+        ((fx= p1 n)
+         (let ((v (gcore/ag-i64->f64 ival)))
+           (r/Some (gcore/ag-clean-f64 (if neg (f64- 0.0 v) v)))))
+        ((fx= (byte src p1) 46)
+         (let* ((fp (parse-int-acc src (fx+ p1 1) n 0))
+                (fval (car fp))
+                (p2 (cdr fp))
+                (flen (fx- p2 (fx+ p1 1))))
+           (if (or (not (fx= p2 n)) (fx= flen 0) (fx> flen 9))
+             (r/None)
+             (let* ((scale (pow10-f64 flen 1.0))
+                    ;; Clamp the integer part so the scaled numerator stays exact.
+                    (whole (gcore/ag-i64->f64 (_cu/imin ival 1000000)))
+                    (v (f64/ (f64+ (f64* whole scale) (gcore/ag-i64->f64 fval)) scale)))
+               (r/Some (gcore/ag-clean-f64 (if neg (f64- 0.0 v) v)))))))
+        (t (r/None)))))
 
-  (def- parse-int-exact ((tok str)) -> (r/Option i64)
-    (let ((n (len tok)))
-      (if (or (fx= n 0) (fx> n 12))
-        (r/None)
-        (let* ((neg (fx= (byte tok 0) 45))
-               (p0 (if neg 1 0)))
-          (if (or (fx>= p0 n) (not (_cu/digit? (byte tok p0))))
-            (r/None)
-            (let ((ip (parse-int-acc tok p0 n 0)))
-              (if (not (fx= (cdr ip) n))
-                (r/None)
-                (r/Some (if neg (fx- 0 (car ip)) (car ip))))))))))
+  ;; Parse a bounded signed decimal integer from [start, end).
+  (def- parse-int-exact ((src str) (start i64) (end i64)) -> (r/Option i64)
+    (if (or (fx= start end) (fx> (fx- end start) 12))
+      (r/None)
+      (let* ((neg (fx= (byte src start) 45))
+             (p0 (if neg (fx+ start 1) start))
+             (ip (parse-int-acc src p0 end 0)))
+        (if (or (fx= p0 end) (not (fx= (cdr ip) end)))
+          (r/None)
+          (r/Some (if neg (fx- 0 (car ip)) (car ip)))))))
 
+  ;; Parse a signed integer argument and advance past its source span.
   (def- parse-int-literal ((src str) (pos i64) (n i64)) -> (r/Option (pair i64 i64))
-    (let* ((p0 (skip-ws src pos n))
-           (p1 (scan-atom src p0 n)))
-      (if (fx= p0 p1)
-        (r/None)
-        (match (parse-int-exact (sub src p0 p1))
-          ((r/None) (r/None))
-          ((r/Some v) (r/Some (cons v p1)))))))
+    (let* ((start (skip-ws src pos n))
+           (end (scan-atom src start n)))
+      (match (parse-int-exact src start end)
+        ((r/None) (r/None))
+        ((r/Some v) (r/Some (cons v end))))))
 
   (def- expect-rparen ((src str) (pos i64) (n i64)) -> (r/Option i64)
     (let ((p (skip-ws src pos n)))
@@ -283,7 +279,7 @@
                (ai (tel-alias-index tok)))
           (if (fx>= ai 0)
             (r/Some (cons ai p1))
-            (match (parse-int-exact tok)
+            (match (parse-int-exact tok 0 (len tok))
               ((r/None) (r/None))
               ((r/Some v)
                (if (and (fx>= v 0) (fx< v 64)) (r/Some (cons v p1)) (r/None)))))))))
@@ -423,10 +419,10 @@
                    pend)))))))))))
 
   ;; Parses unary or binary scalar operator forms and (not a).
-  (def- parse-op-form ((head str) (src str) (p1 i64) (n i64) (d1 i64)) -> (r/Option AgmpParseRes)
-    (let ((uc (unop-code head)) (bc (binop-code head)))
-      (cond
-        ((gcore/ag-bytes-eq? head "not")
+  (def- parse-op-form ((uc i64) (bc i64) (is-not bool) (src str) (p1 i64) (n i64) (d1 i64))
+      -> (r/Option AgmpParseRes)
+    (cond
+        (is-not
          (match (parse-expr src p1 n d1)
            ((r/None) (r/None))
            ((r/Some ra)
@@ -450,7 +446,7 @@
                (match (expect-rparen src (agmpparseres-pos rb) n)
                  ((r/None) (r/None))
                  ((r/Some pend) (r/Some (make-agmpparseres (AgmpBinOp bc (agmpparseres-expr ra) (agmpparseres-expr rb)) pend)))))))))
-        (t (r/None)))))
+        (t (r/None))))
 
   ;; Parses game/telemetry/param leaf forms: tel, param, set-param, spawn, fx, repeat, lerp, pulse, clamp.
   (def- parse-game-form ((head str) (src str) (p1 i64) (n i64) (d1 i64)) -> (r/Option AgmpParseRes)
@@ -477,18 +473,20 @@
       ((gcore/ag-bytes-eq? head "spawn") (parse-spawn-form src p1 n d1))
       ((gcore/ag-bytes-eq? head "fx") (parse-fx-form src p1 n d1))
       ((gcore/ag-bytes-eq? head "repeat") (parse-idx-expr-form src p1 n d1 t))
-      (t (parse-op-form head src p1 n d1))))
+      (t (r/None))))
 
   (def- parse-list-form ((src str) (pos i64) (n i64) (depth i64)) -> (r/Option AgmpParseRes)
     (let* ((p0 (skip-ws src pos n))
            (p1 (scan-atom src p0 n)))
       (if (or (fx= p0 p1) (fx> depth 28))
         (r/None)
-        (let ((head (sub src p0 p1))
-              (d1 (fx+ depth 1)))
+        (let* ((head (sub src p0 p1))
+               (d1 (fx+ depth 1))
+               (uc (unop-code head))
+               (bc (if (fx= uc 0) (binop-code head) 0))
+               (is-not (and (fx= uc 0) (fx= bc 0) (gcore/ag-bytes-eq? head "not"))))
           (cond
-            ((or (fx> (unop-code head) 0) (fx> (binop-code head) 0) (gcore/ag-bytes-eq? head "not"))
-             (parse-op-form head src p1 n d1))
+            ((or (fx> uc 0) (fx> bc 0) is-not) (parse-op-form uc bc is-not src p1 n d1))
             ((or (gcore/ag-bytes-eq? head "begin") (gcore/ag-bytes-eq? head "mutate") (gcore/ag-bytes-eq? head "progn"))
              (match (parse-expr-list src p1 n d1 512 nil)
                ((r/None) (r/None))
@@ -514,13 +512,14 @@
          (let ((p1 (scan-atom src p n)))
            (if (fx= p p1)
              (r/None)
-             (let ((tok (sub src p p1)))
-               (match (parse-number-opt tok)
-                 ((r/Some num) (r/Some (make-agmpparseres (AgmpNum num) p1)))
-                 ((r/None)
-                  (if (numeric-like? tok)
-                    (r/None)
-                    (r/Some (make-agmpparseres (AgmpVar tok) p1))))))))))))
+             (let* ((head (byte src p))
+                    (neg (fx= head 45))
+                    (digits (if (or neg (fx= head 43)) (fx+ p 1) p)))
+               (if (and (fx< digits p1) (_cu/digit? (if (fx= digits p) head (byte src digits))))
+                 (match (parse-number-opt src digits p1 neg)
+                   ((r/Some num) (r/Some (make-agmpparseres (AgmpNum num) p1)))
+                   ((r/None) (r/None)))
+                 (r/Some (make-agmpparseres (AgmpVar (sub src p p1)) p1))))))))))
 
   ;; Prepend reversed expression list onto worklist in O(1) stack.
   (def- rev-append-exprs ((rev (list AgmpExpr)) (tail (list AgmpExpr))) -> (list AgmpExpr)
