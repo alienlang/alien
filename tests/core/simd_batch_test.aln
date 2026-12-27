@@ -21,6 +21,29 @@
   (if (fx>= i n) t
     (and (fx= (i32-vec-ref a i) (i32-vec-ref b i)) (eq-i32-vecs a b (fx+ i 1) n))))
 
+;; Columns with one row per year from -3199 to 200000: the month and day cycle so each month meets every century phase.
+(def- fill-year-rows ((v !i32-vec) (col i64) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (fill-year-rows (i32-vec-set v i (cond ((fx= col 0) (fx- i 3199))
+                                           ((fx= col 1) (fx+ (fxmod i 12) 1))
+                                           (t (fx+ (fxmod i 28) 1))))
+                    col (fx+ i 1) n)))
+
+;; ymd-to-days-batch agrees with the independent packed SIMD kernel on every supported year.
+(def- check-ymd-all-years () -> bool
+  (let* ((n 203200)
+         (ys (fill-year-rows (i32-vec-make n 0) 0 0 n))
+         (ms (fill-year-rows (i32-vec-make n 0) 1 0 n))
+         (ds (fill-year-rows (i32-vec-make n 0) 2 0 n)))
+    (match (sb/ymd-to-days-batch ys ms ds)
+      ((res/Err _) nil)
+      ((res/Ok days)
+       (match (sb/days-to-ymd-batch days)
+         ((res/Err _) nil)
+         ((res/Ok b) (and (eq-i32-vecs (sb/civildatebatch-years b) ys 0 n)
+                          (eq-i32-vecs (sb/civildatebatch-months b) ms 0 n)
+                          (eq-i32-vecs (sb/civildatebatch-days b) ds 0 n))))))))
+
 ;; Verify batch civil-date conversions across [-1000000, +1000000] days, leap/century/negative-epoch boundaries, and errors.
 (def- test-civil-date-batch ((tl Tally)) -> Tally
   (let* ((edge-days (i32-vec-from-list (list -1000000 -719528 -719468 -719162 -36524 -1 0 1 10957 11016 11017 47482 1000000)))
@@ -44,7 +67,7 @@
                ((res/Ok pk)
                 (match (sb/packed-to-days-batch pk)
                   ((res/Err _) (chk "p2d-sweep-ok" nil t1))
-                  ((res/Ok rt) (chk "p2d-sweep-rt" (eq-i32-vecs rt sweep 0 n) t1))))))
+                  ((res/Ok rt) (chk "p2d-sweep-rt" (and (eq-i32-vecs rt sweep 0 n) (check-ymd-all-years)) t1))))))
          ;; In-place FBIP kernels and odd tail lengths (0, 1, 2, 3, 5)
          (t3 (let* ((d5 (i32-vec-from-list (list -1000000 -366 0 11016 1000000)))
                     (pk5 (sb/days-to-packed-batch-into! d5 (i32-vec-make 5 0)))
@@ -129,7 +152,9 @@
                ((res/Err _) (chk "b64-k5-new" nil t2))
                ((res/Ok bf0)
                 (let* ((bf1 (sb/bloom64-add-batch bf0 ka))
-                       (a (chk "b64-k5-hits" (fx= (sb/bloom64-count-batch bf1 ka) 5000) t2))
+                       (a (chk "b64-k5-hits" (and (fx= (sb/bloom64-count-batch bf1 ka) 5000)
+                                                  (check-bloom-k-parity (list 1 2 3 5 7 16) 1024)
+                                                  (check-bloom-k-parity (list 1 2 3 5 7 16) 1088)) t2))
                        (b (chk "b64-k5-single" (sb/bloom64-contains? bf1 1234) a))
                        ;; Full signed 64-bit key parity (INT64_MIN / INT64_MAX) between batch and scalar queries
                        (ext-k (i64-vec-from-list (list -9223372036854775808 9223372036854775807)))
@@ -261,10 +286,19 @@
                        (not (sb/ascii-ieq? "AAAAAAAA@AAAAAAA" "aaaaaaaa`aaaaaaa"))
                        (not (sb/ascii-ieq? "AAAAAAAA[AAAAAAA" "aaaaaaaa{aaaaaaa"))
                        (not (sb/ascii-ieq? hi-a16 hi-b16))
-                       (not (sb/ascii-ieq? "abc" "abcd"))) t1))
+                       (not (sb/ascii-ieq? "abc" "abcd")) (not (sb/ascii-ieq? "abcd" "abc"))
+                       (not (sb/ascii-ieq? "abcdefghijk" "abcdefghij")) (not (sb/ascii-ieq? "abcdefgh" "abcdefg"))
+                       (check-ieq-bits 3 1 0 1) (check-ieq-bits 8 0 0 1) (check-ieq-bits 8 7 0 1)
+                       (check-ieq-bits 16 0 0 1) (check-ieq-bits 16 7 0 1)
+                       (check-ieq-bits 16 8 0 1) (check-ieq-bits 16 15 0 1)
+                       (check-ieq-lens 1 41)) t1))
          (t3 (chk "ascii-count-print"
                   (and (fx= (sb/ascii-count-byte fox 0 (len fox) 111) 4)
                        (fx= (sb/ascii-count-byte fox 10 20 111) 2)
+                       (check-cnt-lengths (list 0 1 15 16 17 47 48 49 127 128 129 256 4096 4097 4225 8193) nil)
+                       (check-cnt-strides (list 1 2 3 8 15 16 17 22 23 24 25 26 31 32 33 64 97))
+                       (check-cnt-needles 0)
+                       (check-cnt-long)
                        (sb/ascii-all-printable? fox)
                        ;; Non-printable bytes inside 8-byte SWAR lanes (offset 3 of 16) as well as scalar tail
                        (not (sb/ascii-all-printable? (cat "abc" (bytes-byte 10) "defghijklmno")))
@@ -379,7 +413,8 @@
          (rt-leap (sb/days-to-packed-batch-into! d-leap (i32-vec-make 51 0)))
          (t2 (chk "simd-feb29-leap-51"
                   (and (fx= (length leap-ys) 9) (eq-i32v? pk-leap rt-leap 0 51)
-                       (fx= (i32-vec-ref d-leap 50) 11016)) t1))
+                       (fx= (i32-vec-ref d-leap 50) 11016)
+                       (check-ymd-fast-paths)) t1))
          ;; 3-row CMS SIMD parity vs scalar query across widths 0, 1, 7, 8, 9, 17, 65 + functional immutability
          (k65 (fill-keys-seq (i64-vec-make 65 0) 0 65))
          (c0 (match (sb/sat-cms-new 1024 3 -42) ((res/Ok c) c) ((res/Err m) (error m))))
@@ -409,7 +444,7 @@
                        (equal u-hw hw)
                        (equal i-hw hw)) t3))
          ;; Byte-bitset union!, and!, popcount at every length through the short-word, vector and tail paths
-         (bu-ok (let-check-bu8 0 140))
+         (bu-ok (and (let-check-bu8 0 140) (check-bu8-dirty-dst 0 140)))
          (t5 (chk "bu8-lengths-0-140" bu-ok t4)))
     t5))
 
@@ -439,6 +474,244 @@
            (d (sb/bitset-u8-and! (u8-vec-make n 0) a b)))
       (and (bu8-bytes-ok? u d 0 n 0 0)
            (let-check-bu8 (fx+ n 1) hi)))))
+
+;; The bytes a destination already holds do not matter: a buffer filled with a third pattern gives the same union and
+;; intersection as a zeroed one, at every length n..hi.
+(def- check-bu8-dirty-dst ((n i64) (hi i64)) -> bool
+  (if (fx> n hi) t
+    (let ((a (fill-pat (u8-vec-make n 0) 0 n 3)) (b (fill-pat (u8-vec-make n 0) 0 n 71)))
+      (and (equal (sb/bitset-u8-union! (fill-pat (u8-vec-make n 0) 0 n 29) a b) (sb/bitset-u8-union! (u8-vec-make n 0) a b))
+           (equal (sb/bitset-u8-and! (fill-pat (u8-vec-make n 0) 0 n 29) a b) (sb/bitset-u8-and! (u8-vec-make n 0) a b))
+           (check-bu8-dirty-dst (fx+ n 1) hi)))))
+
+;; String s repeated n times (built by doubling).
+(def- rep-str ((s str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= (fxand n 1) 1) (cat s (rep-str s (fx- n 1))))
+    (t (let ((h (rep-str s (fxshr n 1)))) (cat h h)))))
+
+;; Length-n string of 'd', or 'D' when up?, with byte x at pos ('d' lets a bit carried over from byte x show up).
+(def- mk-letters-at ((n i64) (up? bool) (pos i64) (x i64)) -> str
+  (let ((c (if up? "D" "d")))
+    (cat (rep-str c pos) (bytes-byte x) (rep-str c (fx- (fx- n pos) 1)))))
+
+;; ascii-ieq? on every byte b and b with any one bit flipped, at byte pos of n 'D's: only a letter's case bit may differ.
+(def- check-ieq-bits ((n i64) (pos i64) (b i64) (bit i64)) -> bool
+  (cond
+    ((fx>= b 256) t)
+    ((fx> bit 128) (check-ieq-bits n pos (fx+ b 1) 1))
+    (t (let* ((lo (fxor b 32))
+              (want (and (fx= bit 32) (fx>= lo 97) (fx<= lo 122))))
+         (and (equal (sb/ascii-ieq? (mk-letters-at n t pos b) (mk-letters-at n t pos (fxxor b bit))) want)
+              (check-ieq-bits n pos b (fxshl bit 1)))))))
+
+;; The one byte at pos decides ascii-ieq? in a length-n string: B/b match, '@' and '`' differ, and so do '{' and '['.
+(def- check-ieq-pos ((n i64) (pos i64)) -> bool
+  (if (fx>= pos n) t
+    (and (sb/ascii-ieq? (mk-letters-at n t pos 66) (mk-letters-at n nil pos 98))
+         (not (sb/ascii-ieq? (mk-letters-at n t pos 64) (mk-letters-at n nil pos 96)))
+         (not (sb/ascii-ieq? (mk-letters-at n t pos 91) (mk-letters-at n nil pos 123)))
+         (not (sb/ascii-ieq? (mk-letters-at n nil pos 98) (mk-letters-at n nil pos 99)))
+         (check-ieq-pos n (fx+ pos 1)))))
+
+;; Every byte position is compared at every length n..hi-1: 16-byte steps, then one 8-byte word, then single bytes.
+(def- check-ieq-lens ((n i64) (hi i64)) -> bool
+  (if (fx>= n hi) t
+    (and (check-ieq-pos n 0) (check-ieq-lens (fx+ n 1) hi))))
+
+;; Build a length-n pattern with byte 111 ('o') every stride bytes (0 => none) and 97 ('a') elsewhere.
+(def- mk-cnt-pat ((n i64) (stride i64) (i i64) (out (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse out))
+    (mk-cnt-pat n stride (fx+ i 1)
+                (cons (bytes-byte (if (and (fx> stride 0) (fx= (fxmod i stride) 0)) 111 97)) out))))
+
+;; Scalar reference byte count for differential verification of ascii-count-byte.
+(def- ref-cnt-byte ((s str) (i i64) (end i64) (needle i64) (acc i64)) -> i64
+  (if (fx>= i end) acc
+    (ref-cnt-byte s (fx+ i 1) end needle (if (fx= (byte s i) needle) (fx+ acc 1) acc))))
+
+;; ascii-count-byte agrees with the reference on the 'o' bytes of s[start..end).
+(def- cnt-agrees? ((s str) (start i64) (end i64)) -> bool
+  (fx= (sb/ascii-count-byte s start end 111) (ref-cnt-byte s start end 111 0)))
+
+;; Verify ascii-count-byte for each length in ls and each hit stride in gs: whole string, slice, ends outside the string,
+;; and needles that are not a byte.
+(def- check-cnt-lengths ((ls (list i64)) (gs (list i64))) -> bool
+  (cond
+    ((null ls) t)
+    ((null gs) (check-cnt-lengths (cdr ls) (list 0 1 2 127 128)))
+    (t (let* ((n (car ls)) (s (mk-cnt-pat n (car gs) 0 nil)))
+         (and (cnt-agrees? s 0 n)
+              (cnt-agrees? s 3 (fx- n 2))
+              (fx= (sb/ascii-count-byte s -5 (fx+ n 10) 111) (sb/ascii-count-byte s 0 n 111))
+              (fx= (sb/ascii-count-byte s 0 n -1) 0)
+              (fx= (sb/ascii-count-byte s 0 n 256) 0)
+              (check-cnt-lengths ls (cdr gs)))))))
+
+;; One hit every g bytes for each g in gs, and 40 hits, a gap of 11 * g bytes, 40 hits, a gap of g bytes, 40 hits: dense
+;; and sparse stretches in one string. Checked at every start and end offset 0..8.
+(def- check-cnt-strides ((gs (list i64))) -> bool
+  (if (null gs) t
+    (let* ((g (car gs))
+           (s (mk-cnt-pat 3000 g 0 nil))
+           (run (mk-cnt-pat 80 2 0 nil))
+           (mix (cat run (rep-str "a" (fx* g 11)) run (rep-str "a" g) run)))
+      (and (cnt-agrees? s 0 (len s)) (cnt-agrees? mix 5 (fx- (len mix) 3))
+           (check-cnt-strides (cdr gs))))))
+
+;; Exact match for every needle value next to its nearest look-alikes (one bit off, plus or minus one, complement).
+(def- check-cnt-needles ((v i64)) -> bool
+  (if (fx> v 255) t
+    (let* ((cell (bytes-concat (list (bytes-byte v) (bytes-byte (fxxor v 128)) (bytes-byte (fxand (fx+ v 1) 255))
+                                     (bytes-byte (fxand (fx- v 1) 255)) (bytes-byte (fxxor v 255)) (bytes-byte v))))
+           (s (cat (rep-str (bytes-byte v) 33) (rep-str cell 40))))
+      (and (fx= (sb/ascii-count-byte s 0 (len s) v) 113)
+           (check-cnt-needles (fx+ v 1))))))
+
+;; Several million hits in one call, over the whole string and over a slice of it.
+(def- check-cnt-long () -> bool
+  (let* ((n 4300000) (s (rep-str "o" n)))
+    (and (fx= (sb/ascii-count-byte s 0 n 111) n)
+         (fx= (sb/ascii-count-byte s 7 (fx- n 9) 111) (fx- n 16)))))
+
+;; Verify every month length (max valid day accepted, max+1 rejected) on short and SIMD batches.
+(def- check-month-limits ((m i64) (n i64)) -> bool
+  (if (fx> m 12) t
+    (let* ((maxd (cond ((fx= m 2) 28) ((or (fx= m 4) (fx= m 6) (fx= m 9) (fx= m 11)) 30) (t 31)))
+           (ys (i32-vec-make n 2023))
+           (ms (i32-vec-make n m))
+           (ds-ok (i32-vec-make n maxd))
+           (ds-bad (i32-vec-set (i32-vec-make n maxd) (fx- n 1) (fx+ maxd 1)))
+           (pk-ok (i32-vec-make n (fxor (fxshl 2023 9) (fxor (fxshl m 5) maxd))))
+           (pk-bad (i32-vec-set pk-ok (fx- n 1) (fxor (fxshl 2023 9) (fxor (fxshl m 5) (fx+ maxd 1))))))
+      (and (match (sb/ymd-to-days-batch ys ms ds-ok) ((res/Ok _) t) ((res/Err _) nil))
+           (match (sb/ymd-to-days-batch ys ms ds-bad) ((res/Err _) t) ((res/Ok _) nil))
+           (match (sb/packed-to-days-batch pk-ok) ((res/Ok _) t) ((res/Err _) nil))
+           (match (sb/packed-to-days-batch pk-bad) ((res/Err _) t) ((res/Ok _) nil))
+           (check-month-limits (fx+ m 1) n)))))
+
+;; Verify ymd-to-days-batch / -into! / packed-to-days-batch across short (< 32) and SIMD (>= 32) boundaries.
+(def- check-ymd-roundtrip-ws ((ws (list i64))) -> bool
+  (if (null ws) t
+    (let* ((n (car ws))
+           (days (fill-days-seq (i32-vec-make n 0) 0 n)))
+      (match (sb/days-to-ymd-batch days)
+        ((res/Err _) nil)
+        ((res/Ok b)
+         (let ((ys (sb/civildatebatch-years b)) (ms (sb/civildatebatch-months b)) (ds (sb/civildatebatch-days b)))
+           (and (match (sb/ymd-to-days-batch ys ms ds) ((res/Ok r) (eq-i32v? r days 0 n)) ((res/Err _) nil))
+                (eq-i32v? (sb/ymd-to-days-batch-into! ys ms ds (i32-vec-make n 0)) days 0 n)
+                (check-ymd-roundtrip-ws (cdr ws)))))))))
+
+;; Both Result APIs reject y-02-d as the last of 9 rows.
+(def- feb-rejected? ((y i64) (d i64)) -> bool
+  (and (match (sb/ymd-to-days-batch (i32-vec-make 9 y) (i32-vec-make 9 2) (i32-vec-set (i32-vec-make 9 28) 8 d))
+         ((res/Err _) t) ((res/Ok _) nil))
+       (match (sb/packed-to-days-batch (i32-vec-set (i32-vec-make 9 (fxor (fxshl y 9) 92)) 8 (fxor (fxshl y 9) (fxor 64 d))))
+         ((res/Err _) t) ((res/Ok _) nil))))
+
+;; Month 13 in row i alone is rejected by both Result APIs, for every row i of 9.
+(def- check-bad-row-each ((i i64)) -> bool
+  (if (fx> i 8) t
+    (and (match (sb/ymd-to-days-batch (i32-vec-make 9 2024) (i32-vec-set (i32-vec-make 9 3) i 13) (i32-vec-make 9 15))
+           ((res/Err _) t) ((res/Ok _) nil))
+         (match (sb/packed-to-days-batch (i32-vec-set (i32-vec-make 9 1036399) i (fxor (fxshl 2024 9) (fxor (fxshl 13 5) 15))))
+           ((res/Err _) t) ((res/Ok _) nil))
+         (check-bad-row-each (fx+ i 1)))))
+
+;; Gregorian leap-year reference by remainders, for y >= -3200.
+(def- ref-leap? ((y i64)) -> bool
+  (let ((s (fx+ y 3200)))
+    (and (fx= (fxmod s 4) 0) (or (not (fx= (fxmod s 100) 0)) (fx= (fxmod s 400) 0)))))
+
+;; Both Result APIs accept the single date y-m-d exactly when want is true.
+(def- date-accepted-iff? ((y i64) (m i64) (d i64) (want bool)) -> bool
+  (and (equal want (match (sb/packed-to-days-batch (i32-vec-make 1 (fxor (fxshl y 9) (fxor (fxshl m 5) d))))
+                     ((res/Ok _) t) ((res/Err _) nil)))
+       (equal want (match (sb/ymd-to-days-batch (i32-vec-make 1 y) (i32-vec-make 1 m) (i32-vec-make 1 d))
+                     ((res/Ok _) t) ((res/Err _) nil)))))
+
+;; All 512 month and day field values of a packed date, for each year in ys, against a month-length reference.
+(def- check-date-fields ((ys (list i64)) (md i64)) -> bool
+  (cond
+    ((null ys) t)
+    ((fx> md 511) (check-date-fields (cdr ys) 0))
+    (t (let* ((y (car ys)) (m (fxshr md 5)) (d (fxand md 31))
+              (len (cond ((or (fx< m 1) (fx> m 12)) 0)
+                         ((fx= m 2) (if (ref-leap? y) 29 28))
+                         ((or (fx= m 4) (fx= m 6) (fx= m 9) (fx= m 11)) 30)
+                         (t 31))))
+         (and (date-accepted-iff? y m d (and (fx>= y -3199) (fx<= y 200000) (fx>= d 1) (fx<= d len)))
+              (check-date-fields ys (fx+ md 1)))))))
+
+;; Feb 29 is accepted in exactly the leap years from y to 200000.
+(def- check-feb29-years ((y i64)) -> bool
+  (if (fx> y 200000) t
+    (and (date-accepted-iff? y 2 29 (ref-leap? y)) (check-feb29-years (fx+ y 1)))))
+
+;; Verify short/SIMD ymd-to-days and packed-to-days month limits, leap/non-leap Feb 29, and INT32 extremes.
+(def- check-ymd-fast-paths () -> bool
+  (and (check-month-limits 1 5)
+       (check-month-limits 1 37)
+       (check-ymd-roundtrip-ws (list 0 1 3 4 15 16 31 32 33 65))
+       ;; Leap Feb 29 accepted and non-leap Feb 29 rejected on both short (5) and SIMD (37) paths
+       (match (sb/ymd-to-days-batch (i32-vec-make 37 2024) (i32-vec-make 37 2) (i32-vec-make 37 29))
+         ((res/Ok v) (fx= (i32-vec-ref v 36) 19782)) ((res/Err _) nil))
+       (check-date-fields (list -3200 -3199 1900 2000 2023 2024 199999 200000 200001) 0)
+       (check-feb29-years -3199) (check-bad-row-each 0)
+       (feb-rejected? 2024 30) (feb-rejected? 2024 31) (feb-rejected? 2000 30) (feb-rejected? 2023 29)
+       (match (sb/ymd-to-days-batch (i32-vec-set (i32-vec-make 37 2024) 36 1900)
+                                    (i32-vec-make 37 2) (i32-vec-make 37 29))
+         ((res/Err _) t) ((res/Ok _) nil))
+       ;; Extreme INT32 years/months/days rejected on both short (5) and SIMD (37) paths
+       (match (sb/ymd-to-days-batch (i32-vec-set (i32-vec-make 37 2024) 0 -2147483648)
+                                    (i32-vec-make 37 1) (i32-vec-make 37 1))
+         ((res/Err _) t) ((res/Ok _) nil))
+       (match (sb/ymd-to-days-batch (i32-vec-make 5 2024)
+                                    (i32-vec-set (i32-vec-make 5 1) 4 2147483647) (i32-vec-make 5 1))
+         ((res/Err _) t) ((res/Ok _) nil))
+       (match (sb/ymd-to-days-batch (i32-vec-make 37 2024)
+                                    (i32-vec-make 37 1) (i32-vec-set (i32-vec-make 37 1) 18 -1))
+         ((res/Err _) t) ((res/Ok _) nil))))
+
+;; Reference count of keys[i..n) whose k probe bits are all set: position (h mod 2^32) mod m, stride (h / 2^32 | 1) mod m.
+(def- ref-bloom-count ((w i64-vec) (hs i64-vec) (i i64) (n i64) (m i64) (k i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((h (u64 (i64-vec-ref hs i)))
+           (p (fxmod (fx-lo32 (u64->i64 (u64-and h 4294967295))) m))
+           (st (fxmod (fxor (fx-lo32 (u64->i64 (u64-shr h 32))) 1) m)))
+      (ref-bloom-count w hs (fx+ i 1) n m k (if (ref-bloom-hit? w p st m k) (fx+ acc 1) acc)))))
+
+;; Narrow a value already known to lie in [0, 2^32) to a fixnum.
+(def- fx-lo32 ((x int)) -> i64 (if (fixnump x) x 0))
+
+;; One bit test and one remainder per probe, sharing nothing with the library loops.
+(def- ref-bloom-hit? ((w i64-vec) (p i64) (st i64) (m i64) (k i64)) -> bool
+  (cond
+    ((fx= k 0) t)
+    ((u64= (u64-and (u64-shr (u64 (i64-vec-ref w (fxshr p 6))) (u64 (fxand p 63))) 1) 0) nil)
+    (t (ref-bloom-hit? w (fxmod (fx+ p st) m) st m (fx- k 1)))))
+
+;; Verify Bloom64 arbitrary-k pow2 & non-pow2 parity across count-batch, contains-batch, and contains?.
+(def- check-bloom-k-parity ((ks (list i64)) (nbits i64)) -> bool
+  (if (null ks) t
+    (let* ((k (car ks))
+           (kin (fill-seq-i64 (i64-vec-make 257 0) 0 257 10))
+           (kmiss (fill-seq-i64 (i64-vec-make 257 0) 0 257 90000)))
+      (match (sb/bloom64-new nbits k 0)
+        ((res/Err _) nil)
+        ((res/Ok bf0)
+         (let* ((bf (sb/bloom64-add-batch bf0 kin))
+                (ch (sb/bloom64-count-batch bf kin))
+                (cm (sb/bloom64-count-batch bf kmiss))
+                (hs (sb/murmur3-fmix64-batch! kmiss (i64-vec-make 257 0)))
+                (ph (u8-vec-sum (sb/bloom64-contains-batch bf kin)))
+                (pm (u8-vec-sum (sb/bloom64-contains-batch bf kmiss))))
+           (and (fx= ch 257) (fx= ch ph) (fx= cm pm)
+                (fx= cm (ref-bloom-count (sb/bloom64-words bf) hs 0 257 nbits k 0))
+                (sb/bloom64-contains? bf 10) (sb/bloom64-contains? bf 266)
+                (check-bloom-k-parity (cdr ks) nbits))))))))
 
 (def main () -> str
   (let* ((t0 (make-tally nil 0))

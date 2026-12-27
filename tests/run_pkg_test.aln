@@ -4859,6 +4859,9 @@
       (ra run-modes "simd_batch --strict-types --caps none" "tests/core/simd_batch_test.aln" strict "ALL_TESTS_PASSED 56" all)
       (ra run-modes "simd_batch negative domain & calendar rejections" "tests/core/simd_batch_neg_test.aln" ("--strict-types" "--caps" "try")
         "SIMD_BATCH_NEG_OK" (o2))
+      (r run-marker-check "simd_batch heap-capped date validation"
+        (alien "-O2" "--gc-size" "65536" "--gc-max-heap" "14000000" "--strict-types" "--caps" "try" "--lib-dir" "lib"
+          "--file" "tests/core/simd_batch_neg_test.aln" "--run" "heap-cap-main") nil "SIMD_BATCH_HEAP_CAP_OK")
       (rat run-pure-a64 "simd_batch" "tests/core/simd_batch_test.aln")
       (ra run-modes "sketch >= 5M adds/s and < 1 ms size rejections" "tests/stdlib/data/sketch_scale_test.aln" ("--strict-types" "--caps" "io")
         "SKETCH_SCALE_OK" (o2))))

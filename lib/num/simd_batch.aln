@@ -962,16 +962,17 @@
   ;; Columnar batch of proleptic Gregorian civil dates (parallel i32-vec columns).
   (struct CivilDateBatch (years i32-vec) (months i32-vec) (days i32-vec))
 
-  ;; Inline 8-era Hinnant/Neri-Schneider (y, m, d) -> epoch days for y in [-3199, 200000].
+  ;; Inline (y, m, d) -> epoch days for valid dates with y in [-3199, 200000]. j is -1 in January and February and 0
+  ;; otherwise, so ly = y + j is the last year whose leap day can come before the date. (979 * m - 23025926) >> 5 is the
+  ;; day offset of month m plus the epoch shift, minus 2 in January and February.
   (defmacro batch-y2d-m (y m d)
-    `(let* ((y# ,y) (m# ,m) (d# ,d)
-            (j# (if (fx<= m# 2) 1 0))
-            (ym# (fx+ (fx- y# j#) 3200))
-            (c# (fxshr (fx* ym# 671089) 26))
-            (leaps# (fx+ (fx- (fxshr ym# 2) c#) (fxshr c# 2)))
-            (mp# (if (fx= j# 1) (fx+ m# 9) (fx- m# 3)))
-            (mdoy# (fxshr (fx* (fx+ (fx* 153 mp#) 2) 13108) 16)))
-       (fx- (fx+ (fx+ (fx* ym# 365) leaps#) (fx+ mdoy# d#)) 1888245)))
+    `(let* ((y# ,y) (m# ,m)
+            (j# (fxshr (fx- m# 3) 4))
+            (ly# (fx+ y# j#))
+            (c# (fxshr (fx+ (fx* ly# 671089) 2000) 26))
+            (leaps# (fx+ (fx- (fxshr ly# 2) c#) (fxshr c# 2)))
+            (mdoy# (fx- (fxshr (fx- (fx* m# 979) 23025926) 5) (fx+ j# j#))))
+       (fx+ (fx+ (fx* y# 365) leaps#) (fx+ mdoy# ,d))))
 
   ;; Proleptic Gregorian leap-year check over y in [-3199, 200000] via 3200-year shift (zero division).
   (def- proleptic-leap? ((y i64)) -> bool
@@ -1043,11 +1044,15 @@
       ((fx>= i n) out)
       (t (batch-y2d-loop ys ms ds (i32-vec-set out i (batch-y2d-m (i32-vec-ref ys i) (i32-vec-ref ms i) (i32-vec-ref ds i))) (fx+ i 1) n))))
 
-  ;; Validate all (ys[i], ms[i], ds[i]) proleptic Gregorian dates.
+  ;; Validate all (ys[i], ms[i], ds[i]) proleptic Gregorian dates. Days up to 28 exist in every month, so three range
+  ;; checks settle them. Any other row gets the exact check.
   (def- batch-ymd-ok? ((ys i32-vec) (ms i32-vec) (ds i32-vec) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
-      (and (proleptic-date-ok? (i32-vec-ref ys i) (i32-vec-ref ms i) (i32-vec-ref ds i))
-           (batch-ymd-ok? ys ms ds (fx+ i 1) n))))
+      (let ((m (i32-vec-ref ms i)) (d (i32-vec-ref ds i)))
+        (if (or (and (u64< (u64 (fx- d 1)) 28) (u64< (u64 (fx- m 1)) 12) (u64<= (u64 (fx+ (i32-vec-ref ys i) 3199)) 203199))
+                (proleptic-date-ok? (i32-vec-ref ys i) m d))
+          (batch-ymd-ok? ys ms ds (fx+ i 1) n)
+          nil))))
 
   ;; Zero-allocation FBIP batch conversion of validated (ys, ms, ds) columns into preallocated !i32-vec out.
   (def ymd-to-days-batch-into! ((ys i32-vec) (ms i32-vec) (ds i32-vec) (out !i32-vec)) -> !i32-vec
