@@ -2077,7 +2077,7 @@
      (let* ((lt (cat d "/lt"))
             (leaf250 (os-repeat-str "H" 250 ""))
             (nm256 (os-repeat-str "n" 256 ""))
-            (a2-ra (sh/read-file-or (cat d "/a2_ra.txt") "")))
+            (a2-ra (cat (sh/read-file-or (cat d "/a2_dir.txt") "") "/s1/s2/back/ok_leaf")))
        (list (sh/rm-rf-allowed-p (cat lt "/s1/s2/h/")) (sh/safe-scratch-dir-p (cat lt "/s1/s2/h/"))
              (sh/rm-rf-allowed-p (cat lt "/s1/s3/" leaf250 "/")) (sh/rm-rf-allowed-p (cat lt "/p4/miss_leaf"))
              (sh/rm-rf-allowed-p (cat d "/nm/" nm256)) (sh/rm-rf-allowed-p (cat lt "/bsym_root"))
@@ -2086,6 +2086,19 @@
              (equal (sh/read-file-or (cat d "/lp_home/hc.txt") "") "LP_HOME_OK")
              (equal (sh/read-file-or (cat d "/lp_cwd/cc.txt") "") "LP_CWD_OK")
              (sh/rm-rf-allowed-p (cat d "/benign")))))
+    ((equal mode "long-kernel")
+     (let* ((a2-root (sh/read-file-or (cat d "/a2_dir.txt") ""))
+            (a2-s2 (if (fx> (len a2-root) 0) (cat a2-root (big-str "/../p" 4) "/s1/s2") ""))
+            (safe (if (fx> (len a2-s2) 0) (cat a2-s2 "/back/ok_leaf") "")))
+       (if (fx= (len a2-root) 0)
+         (list "missing-a2-dir")
+         (list (sh/rm-rf-allowed-p (cat a2-s2 "/h/")) (sh/rm-rf (cat a2-s2 "/h/")) (sh/rm-rf (cat a2-s2 "/hc/"))
+               (sh/rm-rf-allowed-p (cat a2-s2 "/hr/tmp")) (sh/rm-rf-allowed-p (cat a2-s2 "/back/../lp_home"))
+               (sh/rm-rf-allowed-p (cat a2-s2 "/back/../lp_cwd"))
+               (sh/rm-rf-allowed-p safe) (sh/rm-rf safe)
+               (sh/dir-p (cat d "/lp_safe/ok_leaf")) (sh/dir-p (cat d "/lp_safe"))
+               (equal (sh/read-file-or (cat d "/lp_home/hc.txt") "") "LP_HOME_OK")
+               (equal (sh/read-file-or (cat d "/lp_cwd/cc.txt") "") "LP_CWD_OK")))))
     ((equal mode "long-home")
      (list (sh/rm-rf-allowed-p (cat d "/benign")) (sh/safe-scratch-dir-p (cat d "/benign"))
            (sh/rm-rf (cat d "/lp_home")) (equal (sh/read-file-or (cat d "/lp_home/hc.txt") "") "LP_HOME_OK")))
@@ -2182,17 +2195,25 @@
           (call test-sh-long-path-pins td ftmp self-bin)
           (do (sh/rm-rf td)))))))
 
-;; Pin ENAMETOOLONG (>4096 & >=1024 macOS PATH_MAX) and NAME_MAX (>255) across all 3 arms in lib/sh.aln.
+;; Run the long-path pins with the a2 chain in its own 0755 root under /tmp: a TMPDIR that is deep or has several
+;; 0700 ancestors would send a2 to the kernel resolver, which follows the chain, instead of the segment walker.
 (def test-sh-long-path-pins (td ftmp self-bin acc) (!io !fs !exec !try)
+  (sh/with-temp-dir-in "/tmp" "sh-long-path"
+    (lambda (a2-top)
+      (let ((_c (sh/chmod "755" a2-top)))
+        (check-long-path-pins td a2-top ftmp self-bin acc)))))
+
+;; Pin ENAMETOOLONG (>4096 & >=1024 macOS PATH_MAX) and NAME_MAX (>255) across all 3 arms in lib/sh.aln.
+;; The a2 parent has exactly 16 segments (segment walker). Four extra /../p hops send it to the kernel resolver.
+(def- check-long-path-pins (td a2-top ftmp self-bin acc) (!io !fs !exec !try)
   (with-subpaths td
     ((lp-home "lp_home" mkdir) (lp-cwd "lp_cwd" mkdir) (lp-safe "lp_safe")
      (_m3 "lp_safe/ok_leaf" mkdir) (lt "lt" mkdir "755") (_m5 "nm" mkdir)
-     (a2-top "a2" mkdir "755")
      (_w1 "lp_home/hc.txt" file "LP_HOME_OK") (_w2 "lp_cwd/cc.txt" file "LP_CWD_OK"))
     (let* ((leaf250 (os-repeat-str "H" 250 ""))
            (pad-n (fx- 13 (os-count-segs a2-top 0 (len a2-top) 0)))
            (a2-dir (os-pad-0755 a2-top (if (fx> pad-n 0) pad-n 0)))
-           (sc (cat "set -e\ncd -P \"$1\"\nb=$(printf '%0255d' 0 | tr 0 a)\nmkdir -p deep && cd -P deep\n"
+           (sc (cat "set -e\numask 022\ncd -P \"$1\"\nb=$(printf '%0255d' 0 | tr 0 a)\nmkdir -p deep && cd -P deep\n"
                     "i=0; while [ \"$i\" -lt 4 ]; do mkdir \"$b\" && cd -P \"$b\"; i=$((i + 1)); done\n"
                     "ln -s \"deep/$b/$b/$b/$b\" \"$1/p4\"\n"
                     "i=0; while [ \"$i\" -lt 4 ]; do mkdir \"$b\" && cd -P \"$b\"; i=$((i + 1)); done\n"
@@ -2204,13 +2225,16 @@
                     "ln -s \"$1/s1/s2/hr\" \"$1/bsym_root\"\n"))
            (rs1 (sh/exec-cmd (list "/bin/sh" "-c" sc "_" lt lp-home lp-cwd lp-safe leaf250) ""))
            (rs2 (sh/exec-cmd (list "/bin/sh" "-c" sc "_" a2-dir lp-home lp-cwd lp-safe leaf250) ""))
-           (_wa (write-file (sh/path-join td "a2_ra.txt") (cat a2-dir "/s1/s2/back/ok_leaf")))
+           (_wa (write-file (sh/path-join td "a2_dir.txt") a2-dir))
            (r-lp (run-canon-pin self-bin lp-cwd lp-home ftmp td "long-path"))
+           (r-lk (run-canon-pin self-bin lp-cwd lp-home ftmp td "long-kernel"))
            (r-lh (run-canon-pin self-bin lp-cwd (cat lt "/s1/s2/h") ftmp td "long-home")))
       (run-checks acc
         (eq "ENAMETOOLONG (>4096 & >=1024) & NAME_MAX (>255) refuse all 3 arms & preserve canaries in sh"
             (and (fx= (at rs1 0) 0) (fx= (at rs2 0) 0) (at r-lp 1))
             (call-out (list nil nil nil nil nil nil nil nil nil nil t t t)))
+        (eq "kernel resolver refuses HOME, cwd & /tmp behind >4096 chain (and fallback refuses /h/, /hc/) while removing only safe leaf in sh"
+            (at r-lk 1) (call-out (list nil nil nil nil nil nil t t nil t t t)))
         (eq "long-path HOME (>=1024/ENAMETOOLONG) fails closed in sh without dropping HOME guard"
             (at r-lh 1) (call-out (list nil nil nil t)))))))
 
