@@ -27,6 +27,7 @@
     "tests/touch_kit/test_zero_bloat.aln"
     "tests/touch_kit/test_web_adapter.aln"
     "tests/touch_kit/test_ui_regression.aln"
+    "tests/touch_kit/test_scroll_reducer.aln"
     "tests/touch_kit/touch_kit_lean_mutants_test.aln"))
 
 ;; Create an isolated 0700 per-suite temp dir under tmp via mktemp -d, returning its path or "".

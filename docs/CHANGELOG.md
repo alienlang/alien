@@ -69,6 +69,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The Android game host reuses its input frame and uses Typed Alien-S to validate rendered frames and plan GLES3 batches.
   The batch planner rejects oversized vertex counts, and host tests cover frame bounds and GLES3 draw calls.
 
+- **The web scroll controller of TouchKit is checked against the proved kernel.** A new test compares the JavaScript scroll
+  step and the touch arbiter with `collapse-step` in `lib/touch_kit/kernel.aln` on 5,955 steps, as numbers and as BigInt, and
+  checks how a list returns to its committed position where the browser rounds scroll positions. Repeated branches in
+  `touch_kit_scroll.mjs` are gone. It behaves as before and is 179 bytes smaller.
 - The Linux periodic audio runner uses Typed Alien-S for deadline arithmetic, clock conversion, timing
   samples, percentile and overrun accounting, and buffer validation. The Linux thread adapter still
   handles absolute sleeps, clock reads, and kernel callbacks.

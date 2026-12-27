@@ -1,0 +1,193 @@
+#!/usr/bin/env alien-run
+;;; tests/touch_kit/test_scroll_reducer.aln -- tkCollapseStepJs and tkGestureStep of touch_kit_scroll.mjs give the same
+;;; results as collapse-step of touch_kit.kernel, which has proofs. Then the check that brings a list back to its committed
+;;; position, in a browser that rounds scroll positions. The JS runs through web_adapter_shim.mjs. Needs node.
+
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+(import touch.proto_ids :as p)
+(import touch_kit.kernel :as k)
+(import web_prog_enc :as wpe)
+
+;; f of each element.
+(def- (each-loop a b) ((f (fn (a) b)) (xs (list a)) (acc (list b))) -> (list b)
+  (if (null xs) (reverse acc) (each-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+(def- (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b) (each-loop f xs nil))
+
+;; One step: expanded, collapsed, header offset, feed scroll, maximum feed scroll and delta, all Q4.
+(type Case (vec i64))
+
+;; Every pair of a header (expanded, collapsed) and an offset in it, also ones that a resize leaves outside its range.
+(def- headers () -> (list (vec i64))
+  (list (vec 0 0 0) (vec 960 0 0) (vec 960 0 1) (vec 960 0 959) (vec 960 0 960) (vec 1600 640 320) (vec 1600 640 960)
+        (vec 1600 640 1200) (vec 640 800 0) (vec 640 800 320) (vec 960 0 -16)))
+
+;; Every pair of a feed scroll and its maximum.
+(def- feeds () -> (list (pair i64 i64))
+  (list (cons 0 0) (cons 0 16000) (cons 1 16000) (cons 1000 1000) (cons 1000 1001) (cons 15999 16000) (cons 16000 1000)
+        (cons 1099511626776 (k/tk-lazy-scroll-max-q4)) (cons -16 16000)))
+
+;; Deltas that a JS number holds exactly, then the bounds of the kernel, which need BigInt.
+(def- small-deltas () -> (list i64)
+  (list 0 1 -1 2 -2 319 -319 320 -320 639 -640 641 -959 959 960 -960 961 -961 1200 -1200 16000 -16000 17000 -17000 1125899906842624 -1125899906842624))
+(def- big-deltas () -> (list i64) (append (small-deltas) (list (p/AM-I-MOB-MIN) (p/AM-I-MOB-MAX))))
+
+;; The case of each header with each feed and each delta, in front of acc.
+(def- cross ((hs (list (vec i64))) (fs (list (pair i64 i64))) (ds (list i64)) (acc (list Case))) -> (list Case)
+  (cond ((null hs) acc)
+        ((null fs) (cross (cdr hs) (feeds) ds acc))
+        (t (let ((h (car hs)) (f (car fs)))
+             (cross hs (cdr fs) ds (append (each (lambda ((d i64)) (vec (at h 0) (at h 1) (at h 2) (car f) (cdr f) d)) ds) acc))))))
+
+;; All combinations.
+(def- cases ((ds (list i64))) -> (list Case) (cross (headers) (feeds) ds nil))
+
+;; The state of a case, with generations that must stay.
+(def- state-of ((c Case)) -> k/CollapseState (k/make-collapsestate (at c 0) (at c 1) (at c 2) (at c 3) (at c 4) 7 9))
+
+;; Consumer, deltas and the new state of a kernel step, joined as in the program.
+(def- want ((c Case)) -> str
+  (let* ((r (k/collapse-step (state-of c) (at c 5))) (n (k/collapsestep-state r)))
+    (cat (string-join
+      (each (lambda ((x i64)) (str x))
+        (list (k/collapsestep-consumer r) (k/collapsestep-header-delta-q4 r) (k/collapsestep-feed-delta-q4 r)
+              (k/collapsestep-deferred-remainder-q4 r) (k/collapsestep-discarded-q4 r)
+              (k/collapsestate-expanded-h-q4 n) (k/collapsestate-collapsed-h-q4 n) (k/collapsestate-header-offset-q4 n)
+              (k/collapsestate-feed-scroll-q4 n) (k/collapsestate-max-feed-scroll-q4 n)
+              (k/collapsestate-geom-gen n) (k/collapsestate-jump-gen n))) ",") ",true")))
+
+;; Vertical finger moves in px of one drag. The first one passes the tap slop.
+(def- moves ((n i64) (x i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) (cons -40 (reverse acc))
+    (let ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))) (moves (fx- n 1) y (cons (fx- (fxmod (fx/ y 256) 121) 60) acc)))))
+
+;; What each move of the drag must give: the arbiter scrolls by the way of the finger, against its direction.
+(def- want-drag ((ds (list i64)) (st k/CollapseState) (acc (list str))) -> (list str)
+  (if (null ds) (reverse acc)
+    (let* ((px (fx- 0 (car ds))) (r (k/collapse-step st (fx* px 16))) (n (k/collapsestep-state r)))
+      (want-drag (cdr ds) n
+        (cons (cat (if (fx= (k/collapsestep-consumer r) 1) "ScrollChrome" "ScrollFeed") ",true,false," (str px) "," (str (k/collapsestep-consumer r)) ","
+                   (str (k/collapsestep-header-delta-q4 r)) "," (str (k/collapsestep-feed-delta-q4 r)) ","
+                   (str (k/collapsestate-header-offset-q4 n)) "," (str (k/collapsestate-feed-scroll-q4 n))) acc)))))
+
+;; Fractional touch positions from lastY 300, with the Q4 delta that Math.round must give. The rows sit either side of
+;; both rounding boundaries, include the halfway ties, and include moves too small to survive truncation.
+(def- frac-rows () -> (list (pair f64 i64))
+  (list (cons 289.96 161) (cons 289.97 160) (cons 289.96875 161) (cons 310.04 -161) (cons 310.03 -160)
+        (cons 310.03125 -160) (cons 299.96 1) (cons 300.04 -1)))
+
+;; What the kernel gives for one fractional row, from a header and a feed that can both move.
+(def- want-frac ((row (pair f64 i64))) -> str
+  (let* ((r (k/collapse-step (k/make-collapsestate 960 0 320 1000 4000 7 9) (cdr row))) (n (k/collapsestep-state r)))
+    (cat (if (fx= (k/collapsestep-consumer r) 1) "ScrollChrome" "ScrollFeed") "," (str (k/collapsestep-consumer r)) ","
+         (str (k/collapsestep-header-delta-q4 r)) "," (str (k/collapsestep-feed-delta-q4 r)) ","
+         (str (k/collapsestate-header-offset-q4 n)) "," (str (k/collapsestate-feed-scroll-q4 n)))))
+
+;; A list of integers as strings, for BigInt and for numbers.
+(def- strs ((c Case)) -> any (cons 'arr (each (lambda ((i i64)) (str (at c i))) (list 0 1 2 3 4 5))))
+
+;; The programs. Number and BigInt turn the strings of a case into the two kinds of integer.
+(def- program () -> any
+  `((do (def step (fn (conv v)
+          (def r (tk-collapse-step-js (obj expanded-h-q4 (conv (at v 0)) collapsed-h-q4 (conv (at v 1)) header-offset-q4 (conv (at v 2))
+                                           feed-scroll-q4 (conv (at v 3)) max-feed-scroll-q4 (conv (at v 4)) geom-gen 7 jump-gen 9) (conv (at v 5))))
+          (def n (get r state))
+          ;; Adding the deltas in JS makes a number among BigInts (or the reverse) throw, where join would hide it.
+          (def kept (=== (+ (get r header-delta-q4) (get r feed-delta-q4) (get r deferred-remainder-q4) (get r discarded-q4)) (conv (at v 5))))
+          (call (arr (get r consumer) (get r header-delta-q4) (get r feed-delta-q4) (get r deferred-remainder-q4) (get r discarded-q4)
+                     (get n expanded-h-q4) (get n collapsed-h-q4) (get n header-offset-q4) (get n feed-scroll-q4) (get n max-feed-scroll-q4)
+                     (get n geom-gen) (get n jump-gen) kept) join ",")))
+        (def all (fn (conv vs) (def o (arr)) (for v vs (call o push (step conv v))) o)))
+    (num (all ^number (arr ,@(each strs (cases (small-deltas))))))
+    (big (all ^big-int (arr ,@(each strs (cases (big-deltas))))))
+    (drag
+      (do (def o (arr)) (def y 5000)
+          (def st (obj expanded-h-q4 960 collapsed-h-q4 0 header-offset-q4 0 feed-scroll-q4 0 max-feed-scroll-q4 4000 geom-gen 7 jump-gen 9))
+          (def g (get (tk-gesture-step (tk-gesture-init) (obj type "touchstart" x 100 y y) st) gesture))
+          (for d (arr ,@(moves 600 7 nil))
+            (set y (+ y d))
+            (def r (tk-gesture-step g (obj type "touchmove" x 100 y y) st))
+            (set g (get r gesture)) (set st (get r scroll))
+            (call o push (call (arr (get g phase) (get r prevent-default) (get r fire-tap) (get r delta-px) (get r consumer) (get r header-delta-q4)
+                                    (get r feed-delta-q4) (get st header-offset-q4) (get st feed-scroll-q4)) join ",")))
+          o))
+    (frac
+      (do (def o (arr))
+          (for y (arr ,@(each (lambda ((r (pair f64 i64))) (car r)) (frac-rows)))
+            (def st (obj expanded-h-q4 960 collapsed-h-q4 0 header-offset-q4 320 feed-scroll-q4 1000 max-feed-scroll-q4 4000 geom-gen 7 jump-gen 9))
+            (def g (obj phase "ScrollFeed" slop-px 10 start-x 100 start-y 300 last-x 100 last-y 300))
+            (def r (tk-gesture-step g (obj type "touchmove" x 100 y y) st))
+            (call o push (call (arr (get r gesture phase) (get r consumer) (get r header-delta-q4) (get r feed-delta-q4)
+                                    (get r scroll header-offset-q4) (get r scroll feed-scroll-q4)) join ",")))
+          o))
+    (bare
+      (do (def g (get (tk-gesture-step (tk-gesture-init) (obj type "touchstart" x 100 y 300) null) gesture))
+          (def r (tk-gesture-step g (obj type "touchmove" x 100 y 260) null))
+          (arr (get r gesture phase) (get r gesture last-y) (=== (get r scroll) null) (get r prevent-default) (get r fire-tap)
+               (get r delta-px) (get r consumer) (get r header-delta-q4) (get r feed-delta-q4))))
+    ;; The element keeps multiples of 3 px. Each row: its top, the writes to it, feed scroll, needsVerify, write count, header.
+    (verify
+      (do (def dm (mock-dom (obj quantize-scroll (fn (v) (* 3 (call ^math round (/ v 3))))))) (def q (arr)) (def o (arr))
+          (def el (call (get dm doc) create-element "div")) (def h-el (call (get dm doc) create-element "div"))
+          (def c (create-mode2-scroll-controller
+                   (obj el el header-el h-el win (get dm win) header-offset-q4 320 max-feed-scroll-q4 16000 supports-scroll-end true
+                        raf (fn (f) (call q push f)) cancel-raf (fn () undefined))))
+          (def check (fn ()
+            (call (get h-el style) remove-property "--tk-header-offset") (put el scroll-top-writes 0)
+            (call c on-scroll-end) (while (get q length) (apply (call q shift)))
+            (def s (call c get-state))
+            (call o push (call (arr (get el scroll-top) (get el scroll-top-writes) (get s feed-scroll-q4) (get s needs-verify) (get s scroll-write-gen)
+                                    (call (get h-el style) get-property-value "--tk-header-offset")) join ","))))
+          (put el scroll-top 99) (call c set-committed-scroll 1584) (check) (call c set-committed-scroll 1600) (check) (check)
+          (put el scroll-top 51) (check) (call c set-committed-scroll 1648) (check)
+          o))
+    ;; A browser that reports fractional positions. Every row is within epsilon of the committed position, so the
+    ;; verifier writes nothing and only its rounding decides the feed state it leaves.
+    (verify-frac
+      (do (def dm (mock-dom (obj))) (def q (arr)) (def o (arr))
+          (def el (call (get dm doc) create-element "div")) (def h-el (call (get dm doc) create-element "div"))
+          (def c (create-mode2-scroll-controller
+                   (obj el el header-el h-el win (get dm win) header-offset-q4 320 max-feed-scroll-q4 16000 supports-scroll-end true
+                        raf (fn (f) (call q push f)) cancel-raf (fn () undefined))))
+          (def check (fn ()
+            (put el scroll-top-writes 0) (call c on-scroll-end) (while (get q length) (apply (call q shift)))
+            (def s (call c get-state))
+            (call o push (call (arr (get el scroll-top) (get el scroll-top-writes) (get s feed-scroll-q4) (get s needs-verify)) join ","))))
+          (put el scroll-top 100.04) (call c set-committed-scroll 1600) (check)
+          (put el scroll-top 100.03) (check) (put el scroll-top 100.03125) (check)
+          (put el scroll-top -0.04) (call c set-committed-scroll 0) (check)
+          (put el scroll-top -0.03125) (check) (put el scroll-top 0.03125) (check)
+          o))))
+
+;; Settled; written, and 99 is as near as the element gets to 100; settled there; brought back from 51; written for 103.
+(def- want-verify () -> (list str)
+  (list "99,0,1584,false,0,-20px" "99,1,1584,false,1,-20px" "99,0,1584,false,1,-20px" "99,1,1584,false,2,-20px" "102,1,1632,false,3,-20px"))
+
+;; Fractional verifier rows: either side of both Q4 boundaries, the halfway ties, and negative overscroll.
+(def- want-verify-frac () -> (list str)
+  (list "100.04,0,1601,false" "100.03,0,1600,false" "100.03125,0,1601,false" "-0.04,0,-1,false" "-0.03125,0,0,false" "0.03125,0,1,false"))
+
+;; Compare one list with what the kernel gives; name the first difference.
+(def- check ((name str) (got (vec any)) (wants (list str)) (i i64)) -> i64 !io
+  (cond ((and (null wants) (fx= i (len got))) (progn (print (cat "[PASS] test_scroll_reducer: " name ", " (str i) " steps")) 0))
+        ((or (null wants) (fx>= i (len got))) (progn (print-err (cat "[FAIL] test_scroll_reducer: " name ": " (str (len got)) " results")) 1))
+        ((equal (at got i) (car wants)) (check name got (cdr wants) (fx+ i 1)))
+        (t (progn (print-err (cat "[FAIL] test_scroll_reducer: " name " #" (str i) ": got " (str (at got i)) ", kernel " (car wants))) 1))))
+
+;; Run the programs and check every result. Exits with 1 on any difference.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((node (sh/sys-which "node")))
+    (if (null node) (progn (print "[SKIP] tests/touch_kit/test_scroll_reducer.aln: node not found") 0)
+      (let ((r (sh/exec-timeout 120 nil (list node "tests/touch_kit/web_adapter_shim.mjs") (wpe/enc (program)))))
+        (if (not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] test_scroll_reducer: shim (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) 1)
+          (let* ((dec (j/decode (s/trim (at r 1)))) (doc (if (eq (car dec) 'ok) (cdr dec) (error "test_scroll_reducer: bad JSON")))
+                 (bare (j/encode (get doc "bare")))
+                 (bad (fx+ (fx+ (check "numbers" (get doc "num") (each want (cases (small-deltas))) 0)
+                                (check "BigInt" (get doc "big") (each want (cases (big-deltas))) 0))
+                           (fx+ (fx+ (check "verify" (get doc "verify") (want-verify) 0)
+                                     (check "fractional verify" (get doc "verifyFrac") (want-verify-frac) 0))
+                                (fx+ (check "drag" (get doc "drag") (want-drag (moves 600 7 nil) (k/make-collapsestate 960 0 0 0 4000 7 9) nil) 0)
+                                     (check "fractional drag" (get doc "frac") (each want-frac (frac-rows)) 0))))))
+            (if (not (equal bare "[\"ScrollFeed\",260,true,true,false,40,0,0,0]")) (progn (print-err (cat "[FAIL] test_scroll_reducer: no scroll state: " bare)) 1)
+              (progn (print "[PASS] test_scroll_reducer: no scroll state") (if (fx= bad 0) 0 1)))))))))
