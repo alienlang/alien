@@ -102,6 +102,15 @@
        (within (s/chi2-ppf 1e-6 1e7) 9978756.435091653 1e-7)
        (relative (s/chi2-cdf 9978756.435091653 1e7) 1e-6 2e-10)))
 
+;; Gamma and chi-squared CDFs can remain positive when the unit-scale argument rounds to zero.
+(def review-gamma-argument-underflow () -> bool
+  (let ((s (bits->f64 1)))
+    (and (equal (s/gamma-cdf 1e-200 1e-300 1e200) (res/Ok 1.0))
+         (relative (s/gamma-cdf 1e-200 0.5 1e200) 1.1283791670955125e-200 2e-13)
+         (relative (s/chi2-cdf s 1.0) 1.7735048886036274e-162 2e-13)
+         (equal (s/gamma-cdf 0.0 0.5 1e200) (res/Ok 0.0))
+         (equal (s/gamma-cdf 1e200 1e308 1e-200) (res/Ok 1.0)))))
+
 ;; T-tests only need second moments, even when fourth moments of finite data overflow.
 (def review-t-scale () -> bool
   (let ((x (f64-vec-from-list (list 1e80 2e80 3e80 4e80)))
@@ -904,6 +913,7 @@
     ((not (review-lp-phase1)) (error "phase-I primal certificate"))
     ((not (review-beta-large)) (error "large-beta normalization"))
     ((not (review-gamma-large)) (error "large-gamma transition"))
+    ((not (review-gamma-argument-underflow)) (error "gamma CDF unit-scale argument underflow"))
     ((not (review-t-scale)) (error "unneeded higher moments in t-test"))
     ((not (review-radius-underflow)) (error "KD radius underflow"))
     ((not (review-kmeans-budget)) (error "k-means iteration budget"))
