@@ -818,12 +818,30 @@
   ;; unique token prefix and two requests with the same prefix walk to the same physical blocks. ref counts the
   ;; live sequences mapping the block; ready is nil while the owner is still computing it (other requests wait
   ;; instead of recomputing). Unreferenced ready leaves are evicted in LRU order when the free list runs dry.
+  ;;
+  ;; The cache state carries a persistent leftist min-heap of evictable leaves keyed by (last-clock, node-id),
+  ;; so a steady-state single-block allocation pops its victim in O(log L) amortized instead of scanning every
+  ;; node. A node gains a fresh heap entry, stamped with a bumped per-node generation, exactly when it becomes
+  ;; evictable, whether a release frees it, mark-ready completes it, or a removal uncovers it as a parent.
+  ;; Pinning, gaining a child and removal leave the old entry in place as lazy-deleted garbage that the
+  ;; generation check rejects when it surfaces, even if the node later becomes a leaf again under its old
+  ;; clock. The state tracks the entry count and the live leaf count, and heap-changing mutations rebuild
+  ;; the heap from its own valid entries once entries pass 2 * live + 32, which keeps stale entries linearly
+  ;; bounded in the live leaves. Because each rebuild drops at least as many stale entries as it keeps,
+  ;; charging its cost to the pushes and transitions that created them leaves every heap operation at
+  ;; O(log L) amortized.
+
+  ;; Persistent leftist min-heap of (last-clock, node-id, generation) leaf entries; rank is the right-spine depth.
+  (data RxLru
+    (RxLruTip)
+    (RxLruNode (last i64) (id i64) (gen i64) (rank i64) (l RxLru) (r RxLru)))
 
   ;; Fresh cache over physical blocks 0..nblocks-1.
   (def rx-new ((nblocks i64)) -> any
     (if (fx< nblocks 0)
       (error "llama3_scheduler: rx-new nblocks must be non-negative")
-      (map 'nodes (map) 'child (map) 'free (range 0 nblocks) 'nfree nblocks 'clock 0 'next 1 'nblocks nblocks 'evictions 0)))
+      (map 'nodes (map) 'child (map) 'free (range 0 nblocks) 'nfree nblocks 'clock 0 'next 1
+           'nblocks nblocks 'evictions 0 'lru (RxLruTip) 'lru-n 0 'lru-live 0)))
 
   ;; Content key of a child block.
   (def- rx-key ((parent i64) (toks (list any))) -> str
@@ -843,6 +861,94 @@
   ;; Number of tree nodes (cached blocks).
   (def rx-node-count ((c any)) -> i64 (map-len (get c 'nodes)))
 
+  ;; True iff radix node nd is an unreferenced, ready leaf eligible for LRU eviction.
+  (def- rx-evictable-p ((nd any)) -> bool
+    (and (fx= (get nd 'ref) 0) (fx= (get nd 'nchild) 0) (get nd 'ready)))
+
+  ;; Strict lexicographic order on (last-clock, node-id) without 61-bit shift wraparound.
+  (def- rx-key-lt-p ((t1 i64) (id1 i64) (t2 i64) (id2 i64)) -> bool
+    (or (fx< t1 t2) (and (fx= t1 t2) (fx< id1 id2))))
+
+  ;; Right-spine rank of a leftist heap (0 for empty), which stays within log2(entries + 1).
+  (def- rx-lru-rank ((h RxLru)) -> i64
+    (match h ((RxLruTip) 0) ((RxLruNode _ _ _ rk _ _) rk)))
+
+  ;; Builds a leftist heap node, keeping the deeper right spine on the left.
+  (def- rx-lru-mk ((last i64) (id i64) (gen i64) (a RxLru) (b RxLru)) -> RxLru
+    (let ((ra (rx-lru-rank a)) (rb (rx-lru-rank b)))
+      (if (fx>= ra rb)
+        (RxLruNode last id gen (fx+ rb 1) a b)
+        (RxLruNode last id gen (fx+ ra 1) b a))))
+
+  ;; Merges two leftist heaps along their right spines in O(log L), sharing untouched subtrees.
+  ;; @opt-hot
+  (def- rx-lru-merge ((a RxLru) (b RxLru)) -> RxLru
+    (match a
+      ((RxLruTip) b)
+      ((RxLruNode at aid ag _ al ar)
+       (match b
+         ((RxLruTip) a)
+         ((RxLruNode bt bid bg _ bl br)
+          (if (rx-key-lt-p bt bid at aid)
+            (rx-lru-mk bt bid bg bl (rx-lru-merge a br))
+            (rx-lru-mk at aid ag al (rx-lru-merge ar b))))))))
+
+  ;; Pushes one leaf entry into a heap in O(log L).
+  (def- rx-lru-push-h ((h RxLru) (last i64) (id i64) (gen i64)) -> RxLru
+    (rx-lru-merge h (RxLruNode last id gen 1 (RxLruTip) (RxLruTip))))
+
+  ;; Pushes a leaf entry into the cache heap and adds dlive to the live leaf count.
+  (def- rx-lru-push ((c any) (last i64) (id i64) (gen i64) (dlive i64)) -> any
+    (put (put (put c 'lru (rx-lru-push-h (get c 'lru) last id gen))
+              'lru-n (fx+ (get c 'lru-n) 1))
+         'lru-live (fx+ (get c 'lru-live) dlive)))
+
+  ;; True iff a heap entry still names a live leaf: present, evictable, and under the same clock and generation.
+  (def- rx-lru-valid-p ((nodes any) (last i64) (id i64) (gen i64)) -> bool
+    (let ((nd (get nodes id)))
+      (and (not (null nd)) (rx-evictable-p nd)
+           (fx= (get nd 'last) last) (fx= (get nd 'lru-gen) gen))))
+
+  ;; Adds a subtree to the rebuild worklist unless it is empty.
+  (def- rx-lru-work-cons ((h RxLru) (work (list RxLru))) -> (list RxLru)
+    (match h ((RxLruTip) work) (_ (cons h work))))
+
+  ;; Rebuild body: collects the still-valid entries as singletons, visiting the right subtree first and
+  ;; skipping empty subtrees, so the worklist tracks the shallow right spines rather than a long left one.
+  (def- rx-lru-rebuild-go ((nodes any) (work (list RxLru)) (acc (list RxLru)) (n i64)) -> (list any)
+    (if (null work)
+      (list acc n)
+      (match (car work)
+        ((RxLruTip) (rx-lru-rebuild-go nodes (cdr work) acc n))
+        ((RxLruNode last id gen _ l r)
+         (let ((live (rx-lru-valid-p nodes last id gen)))
+           (rx-lru-rebuild-go nodes
+                              (rx-lru-work-cons r (rx-lru-work-cons l (cdr work)))
+                              (if live
+                                (cons (RxLruNode last id gen 1 (RxLruTip) (RxLruTip)) acc)
+                                acc)
+                              (if live (fx+ n 1) n)))))))
+
+  ;; One meld round: merges neighboring heaps pairwise, carrying an odd tail heap into the next round.
+  (def- rx-lru-meld-pairs ((xs (list RxLru)) (acc (list RxLru))) -> (list RxLru)
+    (cond ((null xs) (reverse acc))
+          ((null (cdr xs)) (reverse (cons (car xs) acc)))
+          (t (rx-lru-meld-pairs (cdr (cdr xs))
+                                (cons (rx-lru-merge (car xs) (car (cdr xs))) acc)))))
+
+  ;; Melds singletons bottom-up in O(L): each round halves the heaps while merge cost per heap grows by one.
+  (def- rx-lru-meld-all ((xs (list RxLru))) -> RxLru
+    (cond ((null xs) (RxLruTip))
+          ((null (cdr xs)) (car xs))
+          (t (rx-lru-meld-all (rx-lru-meld-pairs xs nil)))))
+
+  ;; Drops stale entries by rebuilding from the heap alone once they outgrow 2 * live + 32, never scanning nodes.
+  (def- rx-lru-maybe-compact ((c any)) -> any
+    (if (fx<= (get c 'lru-n) (fx+ (fx* 2 (get c 'lru-live)) 32))
+      c
+      (let ((r (rx-lru-rebuild-go (get c 'nodes) (rx-lru-work-cons (get c 'lru) nil) nil 0)))
+        (put (put (put c 'lru (rx-lru-meld-all (nth 0 r))) 'lru-n (nth 1 r)) 'lru-live (nth 1 r)))))
+
   ;; Walks the full 16-token blocks of toks (pvec) from the root, up to max-blocks: (ids status); status 'wait when the next block is still being computed by another owner.
   (def rx-match ((c any) (toks any) (max-blocks i64) (owner i64)) -> (list any)
     (let ((lim (imin max-blocks (fx/ (pvec-len toks) 16))))
@@ -861,20 +967,34 @@
                (list (reverse acc) (if (fx= (get (rx-node c id) 'owner) owner) 'ok 'wait)))
               (t (rx-match-go c toks (fx+ i 1) maxb id owner (cons id acc)))))))
 
-  ;; Adds delta to the refcount of every node and stamps it with a fresh LRU clock.
+  ;; Adds delta to the refcount of every node, stamps it with a fresh LRU clock, and pushes leaves a release frees.
   (def- rx-ref ((c any) (ids (list i64)) (delta i64)) -> any
-    (let ((clk (fx+ (get c 'clock) 1)))
-      (put (put c 'nodes (rx-ref-go (get c 'nodes) ids delta clk)) 'clock clk)))
-  ;; Refcount update body.
-  (def- rx-ref-go ((nodes any) (ids (list i64)) (delta i64) (clk i64)) -> any
+    (let* ((clk (fx+ (get c 'clock) 1))
+           (r (rx-ref-go (get c 'nodes) ids delta clk (get c 'lru) (get c 'lru-n) (get c 'lru-live))))
+      (rx-lru-maybe-compact
+        (put (put (put (put (put c 'nodes (nth 0 r)) 'clock clk) 'lru (nth 1 r))
+                  'lru-n (nth 2 r))
+             'lru-live (nth 3 r)))))
+  ;; Refcount update body: a node that ends evictable gets a bumped generation and a heap entry under the new clock.
+  ;; A pinned node's old entry fails the refcount check while it is held, then the clock and generation checks.
+  (def- rx-ref-go ((nodes any) (ids (list i64)) (delta i64) (clk i64)
+                   (h RxLru) (hn i64) (live i64)) -> (list any)
     (if (null ids)
-      nodes
+      (list nodes h hn live)
       (let ((nd (get nodes (car ids))))
         (if (null nd)
           (error (cat "llama3_scheduler: refcount on missing node " (str (car ids))))
-          (let ((r (fx+ (get nd 'ref) delta)))
+          (let* ((r (fx+ (get nd 'ref) delta))
+                 (was (rx-evictable-p nd))
+                 (base (put (put nd 'ref r) 'last clk))
+                 (now (rx-evictable-p base))
+                 (gen (fx+ (get nd 'lru-gen) 1)))
             (if (fx< r 0) (error (cat "llama3_scheduler: negative refcount on node " (str (car ids)))) nil)
-            (rx-ref-go (put nodes (car ids) (put (put nd 'ref r) 'last clk)) (cdr ids) delta clk))))))
+            (rx-ref-go (put nodes (car ids) (if now (put base 'lru-gen gen) base))
+                       (cdr ids) delta clk
+                       (if now (rx-lru-push-h h clk (car ids) gen) h)
+                       (if now (fx+ hn 1) hn)
+                       (fx+ live (fx- (if now 1 0) (if was 1 0)))))))))
 
   ;; Takes one reference on every node.
   (def rx-acquire ((c any) (ids (list i64))) -> any (rx-ref c ids 1))
@@ -894,134 +1014,43 @@
           (list 'oom nil c2)
           (list 'ok (take (get c2 'free) n) (put (put c2 'free (drop (get c2 'free) n)) 'nfree (fx- (get c2 'nfree) n)))))))
 
-  ;; True iff radix node nd is an unreferenced, ready leaf eligible for LRU eviction.
-  (def- rx-evictable-p ((nd any)) -> bool
-    (and (fx= (get nd 'ref) 0) (fx= (get nd 'nchild) 0) (get nd 'ready)))
+  ;; Ends an eviction by folding the deferred parents back into whatever frontier remains.
+  (def- rx-evict-done ((c any) (h RxLru) (hn i64) (dh RxLru) (dn i64)) -> any
+    (rx-lru-maybe-compact (put (put c 'lru (rx-lru-merge h dh)) 'lru-n (fx+ hn dn))))
 
-  ;; Strict lexicographic order on (last-clock, node-id) without 61-bit shift wraparound.
-  (def- rx-key-lt-p ((t1 i64) (id1 i64) (t2 i64) (id2 i64)) -> bool
-    (or (fx< t1 t2) (and (fx= t1 t2) (fx< id1 id2))))
-
-  ;; Finds the single oldest evictable leaf directly via map-fold without sorting keys or allocating a heap.
-  (def- rx-find-min-leaf ((nodes any)) -> i64
-    (car (map-fold
-           (lambda ((best (pair i64 i64)) (id i64) (nd any)) -> (pair i64 i64)
-             (if (rx-evictable-p nd)
-               (let ((lk (get nd 'last))
-                     (bid (car best)))
-                 (if (or (fx< bid 0) (rx-key-lt-p lk id (cdr best) bid))
-                   (cons id lk)
-                   best))
-               best))
-           (cons -1 0) nodes)))
-
-  ;; Collects initial evictable (last . id) pairs and count directly via map-fold (no map-keys sort).
-  (def- rx-collect-leaves ((nodes any)) -> (pair (list (pair i64 i64)) i64)
-    (map-fold
-      (lambda ((acc (pair (list (pair i64 i64)) i64)) (id i64) (nd any)) -> (pair (list (pair i64 i64)) i64)
-        (if (rx-evictable-p nd)
-          (cons (cons (cons (get nd 'last) id) (car acc)) (fx+ (cdr acc) 1))
-          acc))
-      (cons nil 0) nodes))
-
-  ;; Fills packed min-heap buffer h[2*i]=last, h[2*i+1]=id from collected leaf pairs.
+  ;; Eviction body over one frontier wave h, with parents uncovered along the way held apart in dh. Keeping the
+  ;; waves apart is what preserves the frontier order: a parent older than the leaves still waiting in this wave
+  ;; waits for the next one, and its generation-stamped entry lives only in dh, since any entry it left in h
+  ;; from an earlier spell as a leaf fails the generation check. Stale entries surface in key order and drop out.
   ;; @opt-hot
-  (def- rx-heap-fill ((xs (list (pair i64 i64))) (h !i64-vec) (i i64)) -> !i64-vec
-    (if (null xs)
-      h
-      (let* ((pr (car xs))
-             (p (fxshl i 1))
-             ((h1 !i64-vec) (i64-vec-set (i64-vec-set h p (car pr)) (fx+ p 1) (cdr pr))))
-        (rx-heap-fill (cdr xs) h1 (fx+ i 1)))))
+  (def- rx-evict-go ((c any) (need i64) (h RxLru) (hn i64) (dh RxLru) (dn i64)) -> any
+    (if (fx<= need 0)
+      (rx-evict-done c h hn dh dn)
+      (match h
+        ((RxLruTip)
+         (if (fx<= dn 0) (rx-evict-done c h hn dh dn) (rx-evict-go c need dh dn (RxLruTip) 0)))
+        ((RxLruNode last id gen _ l r)
+         (let ((h1 (rx-lru-merge l r)) (hn1 (fx- hn 1)))
+           (if (not (rx-lru-valid-p (get c 'nodes) last id gen))
+             (rx-evict-go c need h1 hn1 dh dn)
+             (let* ((rm (rx-remove-go c id)) (nw (nth 1 rm)))
+               (rx-evict-go (put (nth 0 rm) 'evictions (fx+ (get c 'evictions) 1))
+                            (fx- need 1) h1 hn1
+                            (if (null nw) dh (rx-lru-push-h dh (nth 0 nw) (nth 1 nw) (nth 2 nw)))
+                            (if (null nw) dn (fx+ dn 1))))))))))
 
-  ;; Sifts node i down in packed min-heap h[0..2*sz) ordered by (last, id).
-  ;; @opt-hot
-  (def- rx-heap-sift-down ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
-    (let ((l (fx+ (fxshl i 1) 1)))
-      (if (fx>= l sz)
-        h
-        (let* ((r (fx+ l 1))
-               (pi (fxshl i 1))
-               (pl (fxshl l 1))
-               (ti (i64-vec-ref h pi))
-               (ei (i64-vec-ref h (fx+ pi 1)))
-               (tl (i64-vec-ref h pl))
-               (el (i64-vec-ref h (fx+ pl 1)))
-               (m1 (if (rx-key-lt-p tl el ti ei) l i))
-               (tm1 (if (fx= m1 l) tl ti))
-               (em1 (if (fx= m1 l) el ei))
-               (m2 (if (fx< r sz)
-                     (let* ((pr (fxshl r 1))
-                            (tr (i64-vec-ref h pr))
-                            (er (i64-vec-ref h (fx+ pr 1))))
-                       (if (rx-key-lt-p tr er tm1 em1) r m1))
-                     m1)))
-          (if (fx= m2 i)
-            h
-            (let* ((pm (fxshl m2 1))
-                   (tm (i64-vec-ref h pm))
-                   (em (i64-vec-ref h (fx+ pm 1)))
-                   ((h1 !i64-vec) (i64-vec-set (i64-vec-set h pi tm) (fx+ pi 1) em))
-                   ((h2 !i64-vec) (i64-vec-set (i64-vec-set h1 pm ti) (fx+ pm 1) ei)))
-              (rx-heap-sift-down h2 sz m2)))))))
-
-  ;; Builds packed min-heap h[0..2*sz) bottom-up in O(sz) time.
-  (def- rx-heap-build ((h !i64-vec) (sz i64) (i i64)) -> !i64-vec
-    (if (fx< i 0)
-      h
-      (let (((h1 !i64-vec) (rx-heap-sift-down h sz i)))
-        (rx-heap-build h1 sz (fx- i 1)))))
-
-  ;; Evicts wave-by-wave from current leaf min-heap h[0..sz), deferring newly uncovered parents to next wave. Invariant: each uncovered parent comes from a distinct popped leaf, so w-cnt <= initial_sz and h is reused in place.
-  (def- rx-evict-heap ((c any) (need i64) (h !i64-vec) (sz i64)
-                       (w-ps (list (pair i64 i64))) (w-cnt i64)) -> any
-    (cond
-      ((fx<= need 0) c)
-      ((fx<= sz 0)
-       (if (fx<= w-cnt 0)
-         c
-         (let* (((h0 !i64-vec) (rx-heap-fill w-ps h 0))
-                ((h1 !i64-vec) (rx-heap-build h0 w-cnt (fx- (fxshr w-cnt 1) 1))))
-           (rx-evict-heap c need h1 w-cnt nil 0))))
-      (t
-       (let* ((vid (i64-vec-ref h 1))
-              (nd (rx-node c vid))
-              (pid (get nd 'parent))
-              (c1 (put (rx-remove c vid) 'evictions (fx+ (get c 'evictions) 1)))
-              (pn (if (and (fx> need 1) (fx> pid 0)) (rx-node c1 pid) nil))
-              (has-p (and (not (null pn)) (rx-evictable-p pn)))
-              (w-ps1 (if has-p (cons (cons (get pn 'last) pid) w-ps) w-ps))
-              (w-cnt1 (if has-p (fx+ w-cnt 1) w-cnt))
-              (nsz (fx- sz 1)))
-         (cond
-           ((fx= need 1) c1)
-           ((fx<= nsz 0) (rx-evict-heap c1 (fx- need 1) h 0 w-ps1 w-cnt1))
-           (t
-            (let* ((last-p (fxshl nsz 1))
-                   (lt (i64-vec-ref h last-p))
-                   (le (i64-vec-ref h (fx+ last-p 1)))
-                   ((h1 !i64-vec) (i64-vec-set (i64-vec-set h 0 lt) 1 le))
-                   ((h2 !i64-vec) (rx-heap-sift-down h1 nsz 0)))
-              (rx-evict-heap c1 (fx- need 1) h2 nsz w-ps1 w-cnt1))))))))
-
-  ;; Evicts up to need blocks in O(N + K log L) via wave-by-wave LRU min-heap preserving exact frontier order.
+  ;; Evicts up to need blocks wave by wave off the state heap, so need = 1 takes the exact (last-clock, node-id)
+  ;; minimum leaf in O(log L) amortized and larger needs pay only for the leaves and stale entries they pop.
+  ;; The heap fields of c stay stale while rx-evict-go runs; rx-remove-go touches only the live count, and
+  ;; rx-evict-done writes the finished heap back.
   (def- rx-evict ((c any) (need i64)) -> any
-    (cond
-      ((fx<= need 0) c)
-      ((fx= need 1)
-       (let ((vid (rx-find-min-leaf (get c 'nodes))))
-         (if (fx< vid 0) c (put (rx-remove c vid) 'evictions (fx+ (get c 'evictions) 1)))))
-      (t
-       (let* ((pr (rx-collect-leaves (get c 'nodes)))
-              (cnt (cdr pr)))
-         (if (fx<= cnt 0)
-           c
-           (let* (((h0 !i64-vec) (rx-heap-fill (car pr) (i64-vec-make (fxshl cnt 1) 0) 0))
-                  ((h1 !i64-vec) (rx-heap-build h0 cnt (fx- (fxshr cnt 1) 1))))
-             (rx-evict-heap c need h1 cnt nil 0)))))))
+    (if (fx<= need 0) c (rx-evict-go c need (get c 'lru) (get c 'lru-n) (RxLruTip) 0)))
 
-  ;; Unlinks leaf node id and frees its block, failing closed on missing node or non-leaf.
-  (def- rx-remove ((c any) (id i64)) -> any
+  ;; Unlinks leaf node id and frees its block, failing closed on missing node or non-leaf, and hands back
+  ;; (cache newcomer) where newcomer is (last parent-id generation) when the removal uncovers an evictable
+  ;; parent, else nil. The caller decides which heap takes that entry, so eviction can defer it a wave while a
+  ;; plain drop pushes it straight away. The live count moves here either way.
+  (def- rx-remove-go ((c any) (id i64)) -> (list any)
     (let ((nd (rx-node c id)))
       (cond
         ((null nd) (error (cat "llama3_scheduler: rx-remove missing node " (str id))))
@@ -1029,14 +1058,26 @@
         (t
          (let* ((p (get nd 'parent))
                 (nodes (map-del (get c 'nodes) id))
-                (nodes2 (if (fx<= p 0)
-                          nodes
-                          (let ((pn (get nodes p)))
-                            (if (null pn)
-                              (error (cat "llama3_scheduler: rx-remove missing parent node " (str p)))
-                              (put nodes p (put pn 'nchild (fx- (get pn 'nchild) 1))))))))
-           (rx-free-blocks (put (put c 'nodes nodes2) 'child (map-del (get c 'child) (get nd 'key)))
-                           (list (get nd 'block))))))))
+                (pn (if (fx<= p 0) nil (get nodes p))))
+           (if (and (fx> p 0) (null pn))
+             (error (cat "llama3_scheduler: rx-remove missing parent node " (str p)))
+             nil)
+           (let* ((pn1 (if (null pn) nil (put pn 'nchild (fx- (get pn 'nchild) 1))))
+                  (now (and (not (null pn1)) (rx-evictable-p pn1)))
+                  (gen (if now (fx+ (get pn 'lru-gen) 1) 0))
+                  (nodes2 (if (null pn) nodes (put nodes p (if now (put pn1 'lru-gen gen) pn1))))
+                  (c1 (rx-free-blocks
+                        (put (put (put c 'nodes nodes2) 'child (map-del (get c 'child) (get nd 'key)))
+                             'lru-live (fx+ (get c 'lru-live)
+                                            (fx- (if now 1 0) (if (rx-evictable-p nd) 1 0))))
+                        (list (get nd 'block)))))
+             (list c1 (if now (list (get pn 'last) p gen) nil))))))))
+
+  ;; Unlinks a leaf outside eviction, pushing a parent it uncovers onto the state heap right away.
+  (def- rx-remove ((c any) (id i64)) -> any
+    (let* ((rm (rx-remove-go c id)) (nw (nth 1 rm)))
+      (rx-lru-maybe-compact
+        (if (null nw) (nth 0 rm) (rx-lru-push (nth 0 rm) (nth 0 nw) (nth 1 nw) (nth 2 nw) 0)))))
 
   ;; Inserts a block under parent holding one reference for the inserter: (id dup cache); dup t means an equal block already exists (id is that node, nothing changed: the caller keeps or frees its own block).
   (def rx-insert ((c any) (parent i64) (toks (list any)) (block i64) (owner i64) (ready bool)) -> (list any)
@@ -1047,26 +1088,35 @@
          (error (cat "llama3_scheduler: rx-insert missing parent node " (str parent))))
         (t
          (let* ((id (get c 'next)) (clk (fx+ (get c 'clock) 1))
-                (nd (map 'id id 'parent parent 'key key 'block block 'ref 1 'last clk 'nchild 0 'ready ready 'owner owner))
+                (nd (map 'id id 'parent parent 'key key 'block block 'ref 1 'last clk 'nchild 0
+                         'ready ready 'owner owner 'lru-gen 0))
                 (nodes (put (get c 'nodes) id nd))
-                (nodes2 (if (fx<= parent 0)
-                          nodes
-                          (let ((pn (get nodes parent)))
-                            (put nodes parent (put pn 'nchild (fx+ (get pn 'nchild) 1)))))))
-           (list id nil (put (put (put (put c 'nodes nodes2) 'child (put (get c 'child) key id)) 'next (fx+ id 1)) 'clock clk)))))))
+                (pn (if (fx<= parent 0) nil (get nodes parent)))
+                (nodes2 (if (null pn) nodes (put nodes parent (put pn 'nchild (fx+ (get pn 'nchild) 1))))))
+           (list id nil
+                 (rx-lru-maybe-compact
+                   (put (put (put (put (put c 'nodes nodes2) 'child (put (get c 'child) key id))
+                                  'next (fx+ id 1))
+                             'clock clk)
+                        'lru-live (fx- (get c 'lru-live)
+                                       (if (and (not (null pn)) (rx-evictable-p pn)) 1 0))))))))))
 
-  ;; Marks a pending node computed, failing closed if the node is absent.
+  ;; Marks a pending node computed, failing closed if the node is absent, and pushes it if that frees it to evict.
   (def rx-mark-ready ((c any) (id i64)) -> any
     (let ((nd (rx-node c id)))
       (if (null nd)
         (error (cat "llama3_scheduler: rx-mark-ready missing node " (str id)))
-        (put c 'nodes (put (get c 'nodes) id (put nd 'ready t))))))
+        (let* ((base (put nd 'ready t))
+               (now (and (not (get nd 'ready)) (rx-evictable-p base)))
+               (gen (fx+ (get nd 'lru-gen) 1))
+               (c1 (put c 'nodes (put (get c 'nodes) id (if now (put base 'lru-gen gen) base)))))
+          (rx-lru-maybe-compact (if now (rx-lru-push c1 (get nd 'last) id gen 1) c1))))))
 
   ;; Drops a pending node whose block was never computed (owner abort / preemption) and frees the block.
   (def rx-drop ((c any) (id i64)) -> any
     (rx-remove c id))
 
-  ;; Evicts every unreferenced block in O(N + K log L) via incremental min-heap (leak checks and cache flushes).
+  ;; Evicts every unreferenced block off the state heap in O((K + stale) log L) (leak checks and cache flushes).
   (def rx-evict-all ((c any)) -> any
     (rx-evict c (rx-node-count c)))
 

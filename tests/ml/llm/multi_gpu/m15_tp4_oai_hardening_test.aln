@@ -7,6 +7,8 @@
 ;;;      negative/zero/NaN/Inf/out-of-range temperature/top_p/top_k, malformed chat messages,
 ;;;      non-string model, non-bool stream/ignore_eos.
 ;;;   5. tp4-sched-submit & tp4-meta-image boundary rejections (empty prompt/segment, OOB row/pos).
+;;;   6. Radix LRU heap parity against a brute-force (last-clock, node-id) oracle under randomized
+;;;      insert/touch/pin/release/drop/evict cycles, plus N=256 vs N=2048 steady-state alloc timing.
 
 (import ml.tp4_oai_server :as srv)
 (import ml.llama3_scheduler :as sv)
@@ -326,6 +328,455 @@
         0)))
   t)
 
+;; Radix LRU heap: an independent brute-force model scans every leaf for each victim, which is exactly the
+;; work the state heap exists to avoid. The randomized walk below drives both through the same operations and
+;; compares the whole cache after each step, so a heap that loses a leaf, resurrects a stale entry or breaks a
+;; (last-clock, node-id) tie fails on the step where the damage happens rather than at some later allocation.
+
+;; Unique 16-token block for key k (k >= 1).
+(def- lru-toks ((k i64)) -> (list any)
+  (list k 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0))
+
+;; First n elements of xs, in order.
+(def- lru-take ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (lru-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; xs without its first n elements.
+(def- lru-drop ((xs (list i64)) (n i64)) -> (list i64)
+  (if (or (fx<= n 0) (null xs)) xs (lru-drop (cdr xs) (fx- n 1))))
+
+;; Integers from 0 to n - 1, in order.
+(def- lru-range ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (lru-range (fx- n 1) (cons (fx- n 1) acc))))
+
+;; True iff a model node is an unreferenced, ready leaf.
+(def- lru-evictable-p ((nd any)) -> bool
+  (and (fx= (get nd 'ref) 0) (fx= (get nd 'nchild) 0) (get nd 'ready)))
+
+;; Ids of every evictable model leaf, found by scanning all nodes.
+(def- lru-leaf-ids ((nodes any)) -> (list i64)
+  (map-fold (lambda ((acc (list i64)) (id i64) (nd any)) -> (list i64)
+              (if (lru-evictable-p nd) (cons id acc) acc))
+            nil nodes))
+
+;; Strict (last-clock, node-id) order for the oracle scan.
+(def- lru-key-lt-p ((t1 i64) (id1 i64) (t2 i64) (id2 i64)) -> bool
+  (or (fx< t1 t2) (and (fx= t1 t2) (fx< id1 id2))))
+
+;; Brute-force (last-clock, node-id) minimum of ids, or -1 when ids is empty.
+(def- lru-min-go ((nodes any) (ids (list i64)) (best i64)) -> i64
+  (if (null ids)
+    best
+    (let ((id (car ids)))
+      (lru-min-go nodes (cdr ids)
+                  (if (or (fx< best 0)
+                          (lru-key-lt-p (get (get nodes id) 'last) id (get (get nodes best) 'last) best))
+                    id
+                    best)))))
+
+;; Removes one id from ids.
+(def- lru-del-id ((ids (list i64)) (id i64) (acc (list i64))) -> (list i64)
+  (cond ((null ids) (reverse acc))
+        ((fx= (car ids) id) (append (reverse acc) (cdr ids)))
+        (t (lru-del-id (cdr ids) id (cons (car ids) acc)))))
+
+;; Model removal: (model parent-id) where parent-id names a parent the removal made evictable, else -1.
+(def- lru-m-remove ((m any) (id i64)) -> (list any)
+  (let* ((nd (get (get m 'nodes) id))
+         (p (get nd 'parent))
+         (nodes (map-del (get m 'nodes) id))
+         (pn (if (fx<= p 0) nil (get nodes p)))
+         (pn1 (if (null pn) nil (put pn 'nchild (fx- (get pn 'nchild) 1))))
+         (nodes2 (if (null pn) nodes (put nodes p pn1))))
+    (list (put (put m 'nodes nodes2) 'free (cons (get nd 'block) (get m 'free)))
+          (if (and (not (null pn1)) (lru-evictable-p pn1)) p -1))))
+
+;; Oracle eviction over one frontier wave: each victim comes from a full scan of the wave, and parents the
+;; wave uncovers wait in deferred, which is the order the library has always promised for larger needs.
+(def- lru-m-evict-go ((m any) (need i64) (wave (list i64)) (deferred (list i64))) -> any
+  (cond ((fx<= need 0) m)
+        ((null wave) (if (null deferred) m (lru-m-evict-go m need deferred nil)))
+        (t (let* ((vid (lru-min-go (get m 'nodes) wave -1))
+                  (rm (lru-m-remove m vid))
+                  (p (nth 1 rm)))
+             (lru-m-evict-go (put (nth 0 rm) 'evictions (fx+ (get m 'evictions) 1))
+                             (fx- need 1)
+                             (lru-del-id wave vid nil)
+                             (if (fx< p 0) deferred (cons p deferred)))))))
+
+;; Oracle eviction of up to need blocks, starting from a scan of every node.
+(def- lru-m-evict ((m any) (need i64)) -> any
+  (if (fx<= need 0) m (lru-m-evict-go m need (lru-leaf-ids (get m 'nodes)) nil)))
+
+;; Model allocation: (status blocks model), evicting first when the free list runs short.
+(def- lru-m-alloc ((m any) (n i64)) -> (list any)
+  (if (fx<= n 0)
+    (list 'ok nil m)
+    (let ((m2 (if (fx< (length (get m 'free)) n)
+                (lru-m-evict m (fx- n (length (get m 'free))))
+                m)))
+      (if (fx< (length (get m2 'free)) n)
+        (list 'oom nil m2)
+        (list 'ok (lru-take (get m2 'free) n nil) (put m2 'free (lru-drop (get m2 'free) n)))))))
+
+;; Model insertion of a fresh pinned node under parent.
+(def- lru-m-insert ((m any) (parent i64) (block i64) (ready bool)) -> any
+  (let* ((id (get m 'next))
+         (clk (fx+ (get m 'clock) 1))
+         (nd (map 'parent parent 'block block 'ref 1 'last clk 'nchild 0 'ready ready))
+         (nodes (put (get m 'nodes) id nd))
+         (pn (if (fx<= parent 0) nil (get nodes parent)))
+         (nodes2 (if (null pn) nodes (put nodes parent (put pn 'nchild (fx+ (get pn 'nchild) 1))))))
+    (put (put (put m 'nodes nodes2) 'next (fx+ id 1)) 'clock clk)))
+
+;; Model refcount body: every named node takes delta and the same fresh clock, which is what makes ties.
+(def- lru-m-ref-go ((nodes any) (ids (list i64)) (delta i64) (clk i64)) -> any
+  (if (null ids)
+    nodes
+    (let ((nd (get nodes (car ids))))
+      (lru-m-ref-go (put nodes (car ids) (put (put nd 'ref (fx+ (get nd 'ref) delta)) 'last clk))
+                    (cdr ids) delta clk))))
+
+;; Model pin or release of ids under one fresh clock.
+(def- lru-m-ref ((m any) (ids (list i64)) (delta i64)) -> any
+  (let ((clk (fx+ (get m 'clock) 1)))
+    (put (put m 'nodes (lru-m-ref-go (get m 'nodes) ids delta clk)) 'clock clk)))
+
+;; True iff real and model nodes agree on every listed id.
+(def- lru-nodes-agree ((rn any) (mn any) (ids (list i64))) -> bool
+  (if (null ids)
+    t
+    (let ((r (get rn (car ids))) (x (get mn (car ids))))
+      (and (not (null r))
+           (fx= (get r 'parent) (get x 'parent))
+           (fx= (get r 'block) (get x 'block))
+           (fx= (get r 'ref) (get x 'ref))
+           (fx= (get r 'last) (get x 'last))
+           (fx= (get r 'nchild) (get x 'nchild))
+           (eq (get r 'ready) (get x 'ready))
+           (lru-nodes-agree rn mn (cdr ids))))))
+
+;; Fails unless the real cache matches the oracle model exactly and its heap bookkeeping stays honest: the
+;; live count equals a fresh leaf scan, entries cover the live leaves without passing 2 * live + 32, and
+;; free blocks plus cached blocks still account for every physical block.
+(def- lru-agree! ((lbl str) (c any) (m any)) -> bool
+  (let ((live (length (lru-leaf-ids (get m 'nodes)))))
+    (check! lbl
+            (and (fx= (map-len (get c 'nodes)) (map-len (get m 'nodes)))
+                 (lru-nodes-agree (get c 'nodes) (get m 'nodes) (map-keys (get m 'nodes)))
+                 (equal (get c 'free) (get m 'free))
+                 (fx= (get c 'nfree) (length (get m 'free)))
+                 (fx= (get c 'clock) (get m 'clock))
+                 (fx= (get c 'next) (get m 'next))
+                 (fx= (get c 'evictions) (get m 'evictions))
+                 (fx= (get c 'lru-live) live)
+                 (fx>= (get c 'lru-n) live)
+                 (fx<= (get c 'lru-n) (fx+ (fx* 2 live) 32))
+                 (fx= (fx+ (get c 'nfree) (map-len (get c 'nodes))) (get m 'nblocks))))))
+
+;; Park-Miller step, small enough that the product never leaves the fixnum range.
+(def- lru-rnd ((s i64)) -> i64
+  (fxmod (fx* s 48271) 2147483647))
+
+;; Model ids the named mode allows: 'all, 'held for a positive refcount, or 'leaf for a droppable node.
+(def- lru-candidates ((nodes any) (ids (list i64)) (mode sym) (acc (list i64))) -> (list i64)
+  (if (null ids)
+    (reverse acc)
+    (let ((nd (get nodes (car ids))))
+      (lru-candidates nodes (cdr ids) mode
+                      (if (cond ((eq mode 'held) (fx> (get nd 'ref) 0))
+                                ((eq mode 'leaf) (fx= (get nd 'nchild) 0))
+                                (t t))
+                        (cons (car ids) acc)
+                        acc)))))
+
+;; Up to count distinct ids starting at a rolled offset, wrapping around the candidate list.
+(def- lru-pick-many ((ids (list i64)) (start i64) (count i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i count)
+    (reverse acc)
+    (lru-pick-many ids start count (fx+ i 1)
+                   (cons (nth (fxmod (fx+ start i) (length ids)) ids) acc))))
+
+;; One allocation step against the oracle, handing any blocks straight back so the walk keeps a closed
+;; block budget. An oom still evicts what it can first, and the model has to match that too.
+(def- lru-op-alloc ((c any) (m any) (n i64)) -> (list any)
+  (let ((ar (sv/rx-alloc c n)) (mr (lru-m-alloc m n)))
+    (check! "lru alloc status and blocks match oracle"
+            (and (eq (nth 0 ar) (nth 0 mr)) (equal (nth 1 ar) (nth 1 mr))))
+    (if (eq (nth 0 ar) 'ok)
+      (list (sv/rx-free-blocks (nth 2 ar) (nth 1 ar))
+            (put (nth 2 mr) 'free (append (nth 1 mr) (get (nth 2 mr) 'free))))
+      (list (nth 2 ar) (nth 2 mr)))))
+
+;; One insertion step: allocate a block (evicting if needed), then hang a fresh node under a root, an
+;; adapter root or a surviving node, sometimes still pending.
+(def- lru-op-insert ((c any) (m any) (r2 i64) (r3 i64) (key i64)) -> (list any)
+  (let ((ar (sv/rx-alloc c 1)) (mr (lru-m-alloc m 1)))
+    (check! "lru insert allocation matches oracle"
+            (and (eq (nth 0 ar) (nth 0 mr)) (equal (nth 1 ar) (nth 1 mr))))
+    (if (not (eq (nth 0 ar) 'ok))
+      (list (nth 2 ar) (nth 2 mr))
+      (let* ((m2 (nth 2 mr))
+             (ids (map-keys (get m2 'nodes)))
+             (roll (fxmod r2 5))
+             (parent (cond ((null ids) 0)
+                           ((fx= roll 0) 0)
+                           ((fx= roll 1) -1)
+                           (t (nth (fxmod r3 (length ids)) ids))))
+             (ready (not (fx= (fxmod r3 5) 0)))
+             (block (car (nth 1 ar)))
+             (ir (sv/rx-insert (nth 2 ar) parent (lru-toks key) block 7 ready)))
+        (check! "lru insert id matches oracle"
+                (and (fx= (nth 0 ir) (get m2 'next)) (not (nth 1 ir))))
+        (list (nth 2 ir) (lru-m-insert m2 parent block ready))))))
+
+;; One pin or release step over one to three nodes sharing a clock, which is how exact ties arise.
+(def- lru-op-ref ((c any) (m any) (r2 i64) (delta i64)) -> (list any)
+  (let ((ids (lru-candidates (get m 'nodes) (map-keys (get m 'nodes))
+                             (if (fx> delta 0) 'all 'held) nil)))
+    (if (null ids)
+      (list c m)
+      (let* ((want (fx+ 1 (fxmod r2 3)))
+             (count (if (fx< want (length ids)) want (length ids)))
+             (chosen (lru-pick-many ids (fxmod (fx/ r2 3) (length ids)) count 0 nil)))
+        (list (if (fx> delta 0) (sv/rx-acquire c chosen) (sv/rx-release c chosen))
+              (lru-m-ref m chosen delta))))))
+
+;; One mark-ready or drop step, picked from the nodes that operation accepts.
+(def- lru-op-touch ((c any) (m any) (r2 i64) (drop-p bool)) -> (list any)
+  (let ((ids (lru-candidates (get m 'nodes) (map-keys (get m 'nodes))
+                             (if drop-p 'leaf 'all) nil)))
+    (if (null ids)
+      (list c m)
+      (let ((id (nth (fxmod r2 (length ids)) ids)))
+        (if drop-p
+          (list (sv/rx-drop c id) (nth 0 (lru-m-remove m id)))
+          (list (sv/rx-mark-ready c id)
+                (put m 'nodes (put (get m 'nodes) id
+                                   (put (get (get m 'nodes) id) 'ready t)))))))))
+
+;; The randomized walk itself: inserts, pins, touches, releases, drops, pending completions and single or
+;; multi-block allocations, with a full oracle comparison after every single operation.
+(def- lru-walk ((c any) (m any) (rng i64) (step i64) (steps i64)) -> (list any)
+  (if (fx>= step steps)
+    (list c m)
+    (let* ((r1 (lru-rnd rng))
+           (r2 (lru-rnd r1))
+           (r3 (lru-rnd r2))
+           (op (fxmod r1 100))
+           (res (cond ((fx< op 32) (lru-op-insert c m r2 r3 (fx+ step 1)))
+                      ((fx< op 40) (lru-op-ref c m r2 1))
+                      ((fx< op 64) (lru-op-ref c m r2 -1))
+                      ((fx< op 70) (lru-op-touch c m r2 nil))
+                      ((fx< op 76) (lru-op-touch c m r2 t))
+                      ((fx< op 92) (lru-op-alloc c m 1))
+                      (t (lru-op-alloc c m (fx+ 2 (fxmod r2 4)))))))
+      (lru-agree! (cat "lru oracle walk step " (str step) " op " (str op)) (nth 0 res) (nth 1 res))
+      (lru-walk (nth 0 res) (nth 1 res) r3 (fx+ step 1) steps))))
+
+;; Runs one seeded walk over a tight cache, then checks a full flush against the oracle as well.
+(def- lru-run-seed ((seed i64) (steps i64) (nblocks i64)) -> bool
+  (let* ((m0 (map 'nodes (map) 'free (lru-range nblocks nil) 'clock 0 'next 1 'evictions 0 'nblocks nblocks))
+         (res (lru-walk (sv/rx-new nblocks) m0 seed 0 steps))
+         (c (nth 0 res))
+         (m (nth 1 res)))
+    (check! "lru walk really evicted under pressure" (fx> (get c 'evictions) 20))
+    (lru-agree! "lru evict-all flush matches oracle"
+                (sv/rx-evict-all c) (lru-m-evict m (map-len (get m 'nodes))))
+    t))
+
+;; Builds a full cache of n ready, unreferenced root leaves released in insertion order.
+(def- lru-full-go ((c any) (i i64) (n i64)) -> any
+  (if (fx>= i n)
+    c
+    (let* ((ar (sv/rx-alloc c 1))
+           (ir (sv/rx-insert (nth 2 ar) 0 (lru-toks (fx+ i 1)) (car (nth 1 ar)) 1 t)))
+      (lru-full-go (sv/rx-release (nth 2 ir) (list (nth 0 ir))) (fx+ i 1) n))))
+
+;; Full cache of n unreferenced root leaves over n blocks.
+(def- lru-full ((n i64)) -> any
+  (lru-full-go (sv/rx-new n) 0 n))
+
+;; Acquires and releases one leaf n times, leaving a stale heap entry behind on every cycle.
+(def- lru-churn-touch ((c any) (id i64) (n i64)) -> any
+  (if (fx<= n 0)
+    c
+    (lru-churn-touch (sv/rx-release (sv/rx-acquire c (list id)) (list id)) id (fx- n 1))))
+
+;; Builds a chain of n ready nodes, returning (cache ids) with every node still pinned.
+(def- lru-chain-go ((c any) (parent i64) (i i64) (n i64) (ids (list i64))) -> (list any)
+  (if (fx>= i n)
+    (list c (reverse ids))
+    (let* ((ar (sv/rx-alloc c 1))
+           (ir (sv/rx-insert (nth 2 ar) parent (lru-toks (fx+ i 41)) (car (nth 1 ar)) 1 t)))
+      (lru-chain-go (nth 2 ir) (nth 0 ir) (fx+ i 1) n (cons (nth 0 ir) ids)))))
+
+;; Allocates one block n times from a chain, checking that victims climb leaf to root in block order.
+(def- lru-drain-chain ((c any) (want i64) (n i64)) -> any
+  (if (fx<= n 0)
+    c
+    (let ((ar (sv/rx-alloc c 1)))
+      (check! "lru chain eviction climbs to the uncovered parent"
+              (and (eq (nth 0 ar) 'ok) (fx= (car (nth 1 ar)) want)))
+      (lru-drain-chain (nth 2 ar) (fx- want 1) (fx- n 1)))))
+
+;; Directed cases the random walk might only reach by luck: exact ties under pinning, an old parent that a
+;; larger need must defer past younger leaves, pending completion, duplicates, stale growth and a chain.
+(def- test-rx-lru-directed () -> bool
+  ;; Three leaves released under one clock tie on last, so the lowest node id has to go first. Pinning that
+  ;; node in a branch moves the victim, and the untouched branch still answers the original way.
+  (let* ((a0 (sv/rx-alloc (sv/rx-new 3) 3))
+         (bs (nth 1 a0))
+         (i1 (sv/rx-insert (nth 2 a0) 0 (lru-toks 1) (nth 0 bs) 1 t))
+         (i2 (sv/rx-insert (nth 2 i1) 0 (lru-toks 2) (nth 1 bs) 1 t))
+         (i3 (sv/rx-insert (nth 2 i2) 0 (lru-toks 3) (nth 2 bs) 1 t))
+         (tied (sv/rx-release (nth 2 i3) (list (nth 0 i3) (nth 0 i1) (nth 0 i2)))))
+    (check! "lru tie breaks toward the lowest node id"
+            (fx= (car (nth 1 (sv/rx-alloc tied 1))) 0))
+    (check! "lru pinning the tied minimum moves the victim"
+            (fx= (car (nth 1 (sv/rx-alloc (sv/rx-acquire tied (list (nth 0 i1))) 1))) 1))
+    (check! "lru heap stays persistent across branches"
+            (fx= (car (nth 1 (sv/rx-alloc tied 1))) 0))
+    (let ((again (sv/rx-release (sv/rx-acquire tied (list (nth 0 i1) (nth 0 i1)))
+                                 (list (nth 0 i1) (nth 0 i1)))))
+      (check! "lru duplicate ids in one pin or release list count once for the heap"
+              (and (fx= (get again 'lru-live) 3)
+                   (fx= (car (nth 1 (sv/rx-alloc again 1))) 1))))
+    ;; A duplicate insert changes nothing, heap bookkeeping included.
+    (let ((dup (sv/rx-insert tied 0 (lru-toks 2) 99 1 t)))
+      (check! "lru duplicate insert leaves the heap alone"
+              (and (nth 1 dup)
+                   (fx= (nth 0 dup) (nth 0 i2))
+                   (fx= (get (nth 2 dup) 'lru-n) (get tied 'lru-n))
+                   (fx= (get (nth 2 dup) 'lru-live) (get tied 'lru-live))
+                   (fx= (get (nth 2 dup) 'clock) (get tied 'clock))))))
+  ;; Node A was a leaf, gained child B, and stayed older than leaves B, C and D. A larger need evicts the
+  ;; whole waiting frontier before it touches A, even though A left a stale entry behind when B arrived.
+  (let* ((a1 (sv/rx-alloc (sv/rx-new 4) 1))
+         (ia (sv/rx-insert (nth 2 a1) 0 (lru-toks 11) (car (nth 1 a1)) 1 t))
+         (ca (sv/rx-release (nth 2 ia) (list (nth 0 ia))))
+         (a2 (sv/rx-alloc ca 1))
+         (ib (sv/rx-insert (nth 2 a2) (nth 0 ia) (lru-toks 12) (car (nth 1 a2)) 1 t))
+         (cb (sv/rx-release (nth 2 ib) (list (nth 0 ib))))
+         (a3 (sv/rx-alloc cb 1))
+         (ic (sv/rx-insert (nth 2 a3) 0 (lru-toks 13) (car (nth 1 a3)) 1 t))
+         (cc (sv/rx-release (nth 2 ic) (list (nth 0 ic))))
+         (a4 (sv/rx-alloc cc 1))
+         (id4 (sv/rx-insert (nth 2 a4) 0 (lru-toks 14) (car (nth 1 a4)) 1 t))
+         (full (sv/rx-release (nth 2 id4) (list (nth 0 id4)))))
+    (check! "lru multi-block need defers the uncovered old parent"
+            (equal (nth 1 (sv/rx-alloc full 2)) (list 2 1)))
+    (check! "lru three-block need drains the frontier before the parent"
+            (equal (nth 1 (sv/rx-alloc full 3)) (list 3 2 1)))
+    (check! "lru four-block need reaches the parent in the next wave"
+            (equal (nth 1 (sv/rx-alloc full 4)) (list 0 3 2 1)))
+    (check! "lru single-block need still takes the plain minimum leaf"
+            (equal (nth 1 (sv/rx-alloc full 1)) (list 1))))
+  ;; A pending node owes the heap nothing until it completes, and then its old clock puts it first.
+  (let* ((a0 (sv/rx-alloc (sv/rx-new 2) 2))
+         (ip (sv/rx-insert (nth 2 a0) 0 (lru-toks 21) 0 1 nil))
+         (iq (sv/rx-insert (nth 2 ip) 0 (lru-toks 22) 1 1 t))
+         (c1 (sv/rx-release (sv/rx-release (nth 2 iq) (list (nth 0 ip))) (list (nth 0 iq)))))
+    (check! "lru pending leaf never evicts" (fx= (car (nth 1 (sv/rx-alloc c1 1))) 1))
+    (check! "lru mark-ready pushes the leaf under its old clock"
+            (fx= (car (nth 1 (sv/rx-alloc (sv/rx-mark-ready c1 (nth 0 ip)) 1))) 0))
+    (check! "lru mark-ready twice pushes nothing extra"
+            (fx= (get (sv/rx-mark-ready (sv/rx-mark-ready c1 (nth 0 ip)) (nth 0 ip)) 'lru-n)
+                 (get (sv/rx-mark-ready c1 (nth 0 ip)) 'lru-n))))
+  ;; Four hundred touch cycles on one leaf cannot grow the heap past its bound, and the touched leaf ends
+  ;; up newest, so the next victim is the leaf nobody touched.
+  (let ((c (lru-churn-touch (lru-full 8) 1 400)))
+    (check! "lru stale entries stay bounded under touch churn"
+            (and (fx= (get c 'lru-live) 8) (fx<= (get c 'lru-n) 48)))
+    (check! "lru touched leaf stops being the victim"
+            (fx= (car (nth 1 (sv/rx-alloc c 1))) 1)))
+  ;; A chain released under one clock has a single eligible leaf at a time, so every allocation has to
+  ;; find the parent the previous one uncovered, all the way to the root, with no block left over.
+  (let* ((ch (lru-chain-go (sv/rx-new 16) 0 0 16 nil))
+         (done (lru-drain-chain (sv/rx-release (nth 0 ch) (nth 1 ch)) 15 16)))
+    (check! "lru drained chain leaks nothing"
+            (and (fx= (sv/rx-node-count done) 0) (fx= (get done 'evictions) 16))))
+  ;; Everything pinned means a clean oom with no evictions at all.
+  (let* ((a0 (sv/rx-alloc (sv/rx-new 2) 2))
+         (i1 (sv/rx-insert (nth 2 a0) 0 (lru-toks 31) 0 1 t))
+         (i2 (sv/rx-insert (nth 2 i1) 0 (lru-toks 32) 1 1 t))
+         (ar (sv/rx-alloc (nth 2 i2) 1)))
+    (check! "lru fully pinned cache reports oom without evicting"
+            (and (eq (nth 0 ar) 'oom) (fx= (get (nth 2 ar) 'evictions) 0))))
+  t)
+
+;; The old victim search, kept here as the timing baseline: a map-fold over every node, which understates
+;; the old allocation because that also paid for the removal on top of this scan.
+(def- lru-old-scan ((nodes any)) -> i64
+  (car (map-fold
+         (lambda ((best (pair i64 i64)) (id i64) (nd any)) -> (pair i64 i64)
+           (if (lru-evictable-p nd)
+             (let ((lk (get nd 'last)) (bid (car best)))
+               (if (or (fx< bid 0) (lru-key-lt-p lk id (cdr best) bid)) (cons id lk) best))
+             best))
+         (cons -1 0) nodes)))
+
+;; Repeats the old scan reps times on one full cache.
+(def- lru-scan-loop ((c any) (reps i64) (acc i64)) -> i64
+  (if (fx<= reps 0)
+    acc
+    (lru-scan-loop c (fx- reps 1) (fx+ acc (lru-old-scan (get c 'nodes))))))
+
+;; Repeats a steady-state single-block allocation reps times on one full cache. The cache is persistent, so
+;; every repetition faces the same full frontier the scan just walked.
+(def- lru-alloc-loop ((c any) (reps i64) (acc i64)) -> i64
+  (if (fx<= reps 0)
+    acc
+    (let ((ar (sv/rx-alloc c 1)))
+      (lru-alloc-loop c (fx- reps 1) (fx+ acc (fx+ 1 (car (nth 1 ar))))))))
+
+;; Best total nanoseconds over several rounds of the old scan, since a shared host only ever adds noise.
+(def- lru-time-scan ((c any) (reps i64) (rounds i64) (best i64)) -> i64 (!io)
+  (if (fx<= rounds 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (a (lru-scan-loop c reps 0))
+           (dt (fx- (sys-time-ns) t0)))
+      (check! "lru timing scan finds the first leaf" (fx= a reps))
+      (lru-time-scan c reps (fx- rounds 1) (if (or (fx< best 0) (fx< dt best)) dt best)))))
+
+;; Best total nanoseconds over several rounds of single-block allocation on the same cache.
+(def- lru-time-alloc ((c any) (reps i64) (rounds i64) (best i64)) -> i64 (!io)
+  (if (fx<= rounds 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (a (lru-alloc-loop c reps 0))
+           (dt (fx- (sys-time-ns) t0)))
+      (check! "lru timing allocation returns the first block" (fx= a reps))
+      (lru-time-alloc c reps (fx- rounds 1) (if (or (fx< best 0) (fx< dt best)) dt best)))))
+
+;; Timing at N=256 against N=2048, before and after. Nothing prints, because exact stdout parity matters
+;; more than the numbers here, and the bounds stay far inside the measured gap so a loaded host or an
+;; emulator cannot flake them. A scan sneaking back in would still blow through every one.
+(def- test-rx-lru-timing () -> bool (!io)
+  (let* ((c256 (lru-full 256))
+         (c2048 (lru-full 2048))
+         (scan256 (lru-time-scan c256 800 3 -1))
+         (alloc256 (lru-time-alloc c256 800 3 -1))
+         (scan2048 (lru-time-scan c2048 800 3 -1))
+         (alloc2048 (lru-time-alloc c2048 800 3 -1)))
+    (check! "lru N=256 allocation beats the old node scan"
+            (fx< (fx* 2 alloc256) scan256))
+    (check! "lru N=2048 allocation beats the old node scan by a wide margin"
+            (fx< (fx* 5 alloc2048) scan2048))
+    (check! "lru allocation barely moves from N=256 to N=2048 while the scan grows"
+            (and (fx< alloc2048 (fx* 6 alloc256)) (fx> scan2048 (fx* 3 scan256))))
+    t))
+
+;; Randomized oracle parity, directed transitions and steady-state timing for the radix LRU heap.
+(def- test-rx-lru-heap () -> bool (!io)
+  (lru-run-seed 12345 700 20)
+  (lru-run-seed 987654321 700 12)
+  (lru-run-seed 555555 500 5)
+  (test-rx-lru-directed)
+  (test-rx-lru-timing)
+  t)
+
 ;; Main entrypoint for m15_tp4_oai_hardening_test.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (test-mid-prefill-abort)
@@ -336,5 +787,6 @@
   (test-aged-srpf-and-buckets)
   (test-head-map-and-toks-pair)
   (test-stop-and-radix-hardening)
+  (test-rx-lru-heap)
   (print "M15_TP4_OAI_HARDENING_PASS")
   0)
