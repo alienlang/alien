@@ -1991,9 +1991,10 @@
               dir wine pfx "win64 DLL live: -O2 host calls the DLL through init, GC, an error, detach and shutdown" l2)
             dir wine pfx "win64 DLL live: the same library object linked into a program still runs" s3))))))
 
-;; Run shell command `cmd` on fresh directory d below dir; its output when it passes, else nil.
+;; Run shell command `cmd` on fresh directory d below dir; its output when it passes, else nil. The fixture wants mode 0755
+;; on its directory and 0644 on the files it creates, whatever the caller's umask, and no setgid bit from TMPDIR.
 (def w4-fd-run ((dir str) (cmd str) (d str)) -> (? str) (!io !fs-ro !exec)
-  (let* ((q (sh-single-quote d)) (r (exec-files dir (list "/bin/sh" "-c" (cat "mkdir " q " && cd " q " && mkdir data && " cmd " -- fd data")))) (out (s/replace-all (nth 1 r) "\r" "")))
+  (let* ((q (sh-single-quote d)) (r (exec-files dir (list "/bin/sh" "-c" (cat "umask 022 && mkdir " q " && cd " q " && mkdir data && chmod g-s data && " cmd " -- fd data")))) (out (s/replace-all (nth 1 r) "\r" "")))
     (if (and (fx= (nth 0 r) 0) (s/ends-with out "PASS win64_fs_parity: fd\n")) out
       (progn (print (cat "    " out (nth 2 r))) nil))))
 
