@@ -1,5 +1,5 @@
 ;;; tests/ml/cpu/hot_kernels/m46_cpu_opt_hot_batch3_test.aln -- Wave 9F Batch 3 @opt-hot gates & bit-exact parity.
-;;; Locks in exact active target-function sets and 0 target fallbacks across 38 ;; @opt-hot kernels in 10
+;;; Locks in exact active target-function sets and 0 target fallbacks across 47 ;; @opt-hot kernels in 10
 ;;; pure-Alien lib/ml/ modules, plus adversarial parity checks across all optimized paths.
 ;;;
 ;;; Run:
@@ -40,9 +40,13 @@
 (def- try-err-p ((r any) (needle str)) -> bool
   (and (vecp r) (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) needle 0) 0)))
 
-;; Expected (file expected-targets require-zero-total-bailouts) specs across all 10 Batch 3 modules (38 targets).
+;; Expected (file expected-targets require-zero-total-bailouts) specs across all 10 Batch 3 modules.
 (def- opt-hot-specs () -> (list any)
-  (list (vec "lib/ml/recsys_core_mods/gbdt.aln" (list "ml.gbdt/grad-hess-log") nil)
+  (list (vec "lib/ml/recsys_core_mods/gbdt.aln"
+             (list "ml.gbdt/apply-leaf-preds" "ml.gbdt/build-col-hist-root" "ml.gbdt/compute-leaf-vals"
+                   "ml.gbdt/grad-hess-log" "ml.gbdt/lw-scan-bins" "ml.gbdt/lw-sum-root" "ml.gbdt/pack-obl-feats"
+                   "ml.gbdt/rdx-key-hist" "ml.gbdt/rdx-scat" "ml.gbdt/rdx-unique-cuts?")
+             nil)
         (vec "lib/ml/recsys_core_mods/dmp_shard.aln"
              (list "ml.dmp_shard/exact-scaled-ceil-res" "ml.dmp_shard/rank-heap-down" "ml.dmp_shard/verify-a2a-row")
              t)
@@ -127,7 +131,7 @@
   (let* ((specs (opt-hot-specs))
          (res (sh/run-parallel 4 (make-opt-jobs specs nil)))
          (tot (check-opt-results specs res 0)))
-    (chk "total @opt-hot targets == 38" (fx= tot 38))
+    (chk "total @opt-hot targets == 47" (fx= tot 47))
     t))
 
 ;; Deterministic synthetic tabular dataset generator for GBDT parity tests.
@@ -601,7 +605,7 @@
                 (print "  [PASS] ml.dist pure helper + scale-tree-rt! parity")
                 t))))))))
 
-;; Entry point executing all 38 @opt-hot gates and adversarial bit-exact parity suites.
+;; Entry point executing all 47 @opt-hot gates and adversarial bit-exact parity suites.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
   (print "=== M46 Wave 9F Batch 3 @opt-hot & Big-O Parity Suite ===")
   (test-opt-hot-gates!)
