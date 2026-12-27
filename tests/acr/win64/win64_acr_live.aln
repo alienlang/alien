@@ -3,11 +3,17 @@
 ;;; Usage: win64_acr_live.exe -- <directory of test .exe files> [--only <text>] [--require-cet]
 ;;;   --only <text>   run the cases whose name contains text and report the others as skipped
 ;;;   --require-cet   fail, instead of skipping, when strict hardware shadow stacks are unavailable
-;;; Exit status: 0 when some case passed and none failed (skips are listed and counted), 1 otherwise.
+;;; The last line holds the cases that passed, failed and were skipped, and the size of the case table below, so
+;;; nothing outside this file needs to know how many cases there are. Exit status 0 needs those three counts to add
+;;; up to the table, and every case that was not filtered out and was not the strict shadow stack skip to have run.
+;;; Evidence this suite does not cover and skips inside a child are not cases, so they stay out of the counts.
 ;;;
 ;;; Each case runs one child through CreateProcessW with its own directory, scheduler settings and deadline.
-;;; Exit status, standard output and standard error must all match. The runner first checks itself on children
-;;; that are known to fail. A missing or an unlisted .exe is a failure, so a dropped build step cannot pass.
+;;; Exit status, standard output and standard error must all match. A child may skip part of itself only where
+;;; the runner names that case and that skip in advance, as it does for links Windows may refuse. A failure
+;;; prints the command line, the settings, the exit status and the end of both output streams.
+;;; The runner first checks itself on children that are known to fail. A missing or an unlisted .exe is a failure,
+;;; so a dropped build step cannot pass.
 ;;; WIN64_ACR_LINKER, WIN64_ACR_SDK and WIN64_ACR_BUILD describe the binaries in the summary.
 
 (import acr_pure_helpers :only (has-sub repeat-to))
@@ -51,6 +57,7 @@
 (extern-c wal-attr-set "UpdateProcThreadAttribute" ((attrs c-ptr) (flags u32) (key i64) (value c-ptr) (size i64) (prev c-ptr) (got c-ptr)) -> i32)
 (extern-c wal-attr-free "DeleteProcThreadAttributeList" ((attrs c-ptr)) -> void)
 (extern-c wal-sleep "Sleep" ((ms u32)) -> void)
+(extern-c wal-error-mode "SetErrorMode" ((mode u32)) -> u32)
 (extern-c wal-wsa-start "WSAStartup" ((version u32) (data c-ptr)) -> i32)
 (extern-c wal-wsa-error "WSAGetLastError" () -> i32)
 (extern-c wal-socket "socket" ((family i32) (kind i32) (proto i32)) -> i64)
@@ -69,7 +76,8 @@
 ;;          stdin and stdin-message, -many, -flood  feed its input pipe as stdin-plan describes
 ;;          stdin-none, -invalid, -stale, -write-only, -directory, -file, -limit  like plain, but with that standard input
 ;;          peer   give the child a port whose raw peer half-closes and then counts what arrives
-;;          mem    like plain, with at most 64 MiB of peak working set
+;;          mem    like plain, with at most 64 MiB of peak working set. The child reports that it is done and
+;;                 waits for the last sample, so memory from its final milliseconds cannot slip past the poll
 ;;          cet    like plain, but under strict hardware shadow stacks or not at all
 ;;   cpu    least child CPU time as a percentage of wall time, zero for no demand. Above 100 needs two threads
 ;;          running at once.
@@ -77,9 +85,17 @@
   (name str) (exe str) (args (list str)) (env (list (pair str str))) (ms i64)
   (code i64) (out str) (err str) (mode sym) (cpu i64))
 
-;; What happened to a child. peak is its largest working set in KiB, measured in plain runs only. note is an error of the runner's own side: a peer, pipe or creation failure.
+;; What happened to a child. peak is its largest working set in KiB, measured in file runs only. note is an error of
+;; the runner's own side: a peer, pipe or creation failure. cmd is the command line CreateProcessW got, and cleanup
+;; says how a child that had to be killed answered, which a timeout would otherwise lose.
 (struct LiveRun
-  (ended sym) (code i64) (out str) (err str) (ms i64) (cpu i64) (cet str) (note str) (peak i64))
+  (ended sym) (code i64) (out str) (err str) (ms i64) (cpu i64) (cet str) (note str) (peak i64) (cmd str) (cleanup str))
+
+;; How the case table worked out. Cases that ran, the strict shadow stack skip and the cases a filter left out must
+;; between them cover the whole table, and skipped holds nothing beyond the last two. Child skips are parts of cases
+;; that ran, so they stand beside the case counts rather than inside them.
+(struct LiveTally
+  (passed i64) (failed i64) (skipped i64) (ran i64) (cet i64) (filtered i64) (child i64))
 
 ;;; Win32 values -------------------------------------------------------------------------------------------
 
@@ -338,6 +354,11 @@
     (ffi-free-buf buf 32)
     (if (and ok (fx> wall 0)) (cons (fx/ wall 10000) (fx/ (fx* cpu 100) wall)) (cons 0 0))))
 
+;; The one reason a case of this suite may skip itself. A child that could not be created at all is a failure, so
+;; the judge matches this text instead of trusting that the strict case never started.
+(def- cet-skip-note () -> str
+  "strict shadow stacks are not active on this machine")
+
 ;;; Supervision --------------------------------------------------------------------------------------------
 
 ;; Milliseconds left before an absolute deadline, at least zero.
@@ -447,20 +468,65 @@
   (let* ((now (child-peak proc)) (most (if (fx> now peak) now peak)) (r (poll-child proc 10 deadline)))
     (if (eq r 'run) (await-peak proc deadline most) (cons r most))))
 
+;; Create the release file, saying why not when Windows refuses. Throwing here would leave the child running
+;; with nobody to stop it, so the caller turns this into a broken run and the usual cleanup kills the child.
+(def- release-memory ((path str)) -> str !ffi
+  (let ((h (with-wide path (lambda ((w int)) (wal-open w 1073741824 3 0 2 128 0)))))
+    (if (fx= h -1) (cat "the runner could not release the memory child, error " (str (wal-error)))
+      (progn (wal-close h) ""))))
+
+;; Wait for a memory child, which creates done when its work is over and then waits for sampled. The one sample
+;; comes after done appears and before sampled releases the child. Windows keeps the peak itself, so that sample
+;; holds everything the child ever took, while a poll alone can miss the memory of its final milliseconds and Wine
+;; reports no figure for a process that has ended.
+(def- await-mem ((proc i64) (deadline i64) (done str) (sampled str) (peak i64) (released bool) (note str))
+  -> (tuple sym i64 str) (!io !ffi)
+  (if (and (not released) (exists-p done))
+    (let* ((final (child-peak proc)) (r (poll-child proc 0 deadline)))
+      (cond
+        ((eq r 'exit) (vec 'exit final "memory child ended before the runner took its final sample"))
+        ((eq r 'run)
+         (let ((refused (release-memory sampled)))
+           (if (not (equal refused "")) (vec 'broken final refused)
+             (await-mem proc deadline done sampled final t
+               (if (fx= final 0) "the runner could not take a final memory sample" note)))))
+        (t (vec r final note))))
+    (let ((r (poll-child proc 10 deadline)))
+      (cond
+        ((eq r 'run) (await-mem proc deadline done sampled peak released note))
+        ((and (eq r 'exit) (not released))
+         (vec 'exit peak (if (exists-p done) "memory child ended before the runner took its final sample"
+                           "memory child ended without reporting completion")))
+        ;; A child that never reports is still running at its deadline, and its peak is worth having in the log.
+        ((and (eq r 'timeout) (not released)) (vec 'timeout (child-peak proc) note))
+        (t (vec r peak note))))))
+
+;; Kill what is still running, saying what TerminateProcess and the wait after it answered. A child that exited on
+;; its own in the gap after the last poll, one the system would not kill and one that is still marked as running
+;; look alike in a bare timeout, and the exit status alone cannot tell them apart.
+(def- stop-child ((proc i64) (ended sym)) -> str !ffi
+  (if (eq ended 'exit) ""
+    (let* ((killed (fx> (wal-kill proc 1) 0)) (err (wal-error)) (waited (wal-wait proc 10000)))
+      (cat "TerminateProcess " (if killed "succeeded" (cat "failed, error " (str err)))
+           ", then WaitForSingleObject returned " (str waited)))))
+
 ;; Kill what is still running, then gather status, times and captures. The process handle is closed here.
 (def- finish ((proc i64) (ended sym) (cet str) (out str) (err i64) (note str)) -> LiveRun !ffi
-  (if (eq ended 'exit) nil
-    (progn (wal-kill proc 1)
-      (wal-wait proc 10000)))
-  (let* ((buf (ffi-alloc-buf 8)) (ok (fx> (wal-code proc buf) 0)) (code (fxand (ffi-read-i32 buf 0) 4294967295))
-         (times (child-times proc)))
+  (let* ((cleanup (stop-child proc ended)) (buf (ffi-alloc-buf 8)) (ok (fx> (wal-code proc buf) 0))
+         (code (fxand (ffi-read-i32 buf 0) 4294967295)) (times (child-times proc)))
     (ffi-free-buf buf 8)
     (wal-close proc)
-    (make-LiveRun (if ok ended 'broken) code out (read-capture err) (car times) (cdr times) cet note 0)))
+    (make-LiveRun (if ok ended 'broken) code out (read-capture err) (car times) (cdr times) cet note 0 "" cleanup)))
 
 ;; A child that never ran.
 (def- not-run ((why str)) -> LiveRun
-  (make-LiveRun 'unstarted 0 "" "" 0 0 "unknown" why 0))
+  (make-LiveRun 'unstarted 0 "" "" 0 0 "unknown" why 0 "" ""))
+
+;; Wait for a child that writes to a file and has no peer: a memory case gets the handshake, the rest a poll.
+(def- await-file ((proc i64) (deadline i64) (dir str) (mode sym)) -> (tuple sym i64 str) (!io !ffi)
+  (if (eq mode 'mem)
+    (await-mem proc deadline (cat dir "/memory-done.txt") (cat dir "/memory-sampled.txt") 0 nil "")
+    (let ((r (await-peak proc deadline 0))) (vec (car r) (cdr r) ""))))
 
 ;; Run a child whose output goes to a file. In peer mode extra holds the raw listener.
 (def- run-file ((args (list str)) (dir str) (ms i64) (ls i64) (mode sym)) -> LiveRun (!io !ffi)
@@ -470,14 +536,14 @@
     (cond
       ((fx< proc 0) (progn (wal-close out) (wal-close err) (not-run (cat "CreateProcessW error " (str (fx- 0 proc))))))
       ((and strict (not (equal (cet-state proc) "strict")))
-       (let ((r (finish proc 'unstarted (cet-state proc) "" err "strict shadow stacks are not active on this machine")))
+       (let ((r (finish proc 'unstarted (cet-state proc) "" err (cet-skip-note))))
          (wal-close out)
          r))
       (t
        (let* ((cet (cet-state proc)) (deadline (fx+ (sys-time-ns) (fx* ms 1000000)))
               (buf (ffi-alloc-buf 65544))
-              (end (if (fx< ls 0) (await-peak proc deadline 0) (cons 'run 0)))
-              (r (if (fx< ls 0) (vec (car end) "" "") (await-peer proc deadline ls -1 0 buf nil "")))
+              (end (if (fx< ls 0) (await-file proc deadline dir mode) (vec 'run 0 "")))
+              (r (if (fx< ls 0) (vec (at end 0) "" (at end 2)) (await-peer proc deadline ls -1 0 buf nil "")))
               (note (cond
                       ((not (equal (at r 2) "")) (at r 2))
                       ((or (fx< ls 0) (equal (at r 1) (peer-bytes))) "")
@@ -485,7 +551,7 @@
                               (str (len (peer-bytes))))))))
          (ffi-free-buf buf 65544)
          (let ((run (finish proc (at r 0) cet "" err note)))
-           (LiveRun-with-peak (LiveRun-with-out run (read-capture out)) (cdr end))))))))
+           (LiveRun-with-peak (LiveRun-with-out run (read-capture out)) (at end 1))))))))
 
 ;; Run a child against a real Windows anonymous pipe, draining continuously without stalling.
 (def- run-pipe ((args (list str)) (dir str) (ms i64)) -> LiveRun (!io !ffi)
@@ -599,6 +665,40 @@
 (def- past-fill ((s str) (i i64)) -> i64
   (if (and (fx< i (len s)) (fx= (byte s i) 120)) (past-fill s (fx+ i 1)) i))
 
+;; The next b at or after i, given the one found last time. One that is still ahead stands, and so does none at
+;; all, which is what keeps a log with only one kind of ending from being searched again on every line.
+(def- next-ending ((s str) (i i64) (hit i64) (b i64)) -> i64
+  (if (and (fx>= hit 0) (fx< hit i)) (bytes-find-byte s i b) hit))
+
+;; Lines of s from i, where a carriage return ends a line just as a line feed does and the pair ends one line.
+;; Child output decides what it prints, so a bare carriage return must not hide a second line inside the first.
+;; lf and cr carry the next ending of each kind, so every byte is searched once however many lines there are.
+(def- log-lines-from ((s str) (i i64) (lf i64) (cr i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len s)) (reverse acc)
+    (let* ((lf (next-ending s i lf 10)) (cr (next-ending s i cr 13))
+           (hit (cond
+                  ((and (fx< lf 0) (fx< cr 0)) -1)
+                  ((fx< lf 0) cr)
+                  ((fx< cr 0) lf)
+                  ((fx< lf cr) lf)
+                  (t cr))))
+      (if (fx< hit 0) (reverse (cons (sub s i (len s)) acc))
+        (log-lines-from s
+          (if (and (fx= (byte s hit) 13) (fx< (fx+ hit 1) (len s)) (fx= (byte s (fx+ hit 1)) 10))
+            (fx+ hit 2)
+            (fx+ hit 1))
+          lf cr (cons (sub s i hit) acc))))))
+
+;; Every log line of s, for scanning child output and for showing its end.
+(def- log-lines ((s str)) -> (list str)
+  (log-lines-from s 0 (bytes-find-byte s 0 10) (bytes-find-byte s 0 13) nil))
+
+;; Child lines that report a failure of their own, in the order they appeared.
+(def- fail-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (fail-lines (cdr lines)
+      (if (s/starts-with (s/trim (car lines)) "[FAIL]") (cons (s/trim (car lines)) acc) acc))))
+
 ;; Separate child [SKIP] lines, which are reported, from the lines that must match.
 (def- split-skips ((lines (list str)) (keep (list str)) (skips (list str))) -> (pair str (list str))
   (cond
@@ -700,21 +800,62 @@
      (cat "CPU time was " (str (LiveRun-cpu r)) "% of wall time, expected at least " (str (LiveCase-cpu c)) "%"))
     (t "")))
 
-;; Start of a long output, indented for the log.
-(def- excerpt ((label str) (text str)) -> str
-  (if (equal text "") ""
-    (cat "\n  " label ": " (s/replace-all (if (fx> (len text) 6000) (cat (sub text 0 6000) " ...") text) "\n" "\n    "))))
+;; Skip lines a named case may report from inside itself, by prefix. Windows may refuse symbolic links, and the
+;; link directory this runner builds holds neither a hard link nor a junction, so the file programs say so. Every
+;; other case may report none, and neither may these say anything else.
+(def- child-skip-prefixes ((name str)) -> (list str)
+  (cond
+    ((equal name "stock/files") '("[SKIP] no hard link" "[SKIP] no link " "[SKIP] no file links"))
+    ((or (equal name "dirty/files-w1") (equal name "dirty/files-w4-budget1"))
+     '("[SKIP] win64_dirty_cancel links: cannot create them"))
+    (t nil)))
 
-;; Print skip lines under the case that reported them.
-(def- print-skips ((name str) (skips (list str)) (n i64)) -> i64 !io
+;; True when line starts with one of prefixes.
+(def- any-prefix ((line str) (prefixes (list str))) -> bool
+  (and (pairp prefixes) (or (s/starts-with line (car prefixes)) (any-prefix line (cdr prefixes)))))
+
+;; The child skip lines this case was never declared to report, in the order they appeared. A child can print
+;; any number of them, so this walks the list once with its answer in hand.
+(def- refused-skips-from ((c LiveCase) (skips (list str)) (acc (list str))) -> (list str)
+  (if (null skips) (reverse acc)
+    (refused-skips-from c (cdr skips)
+      (if (any-prefix (car skips) (child-skip-prefixes (LiveCase-name c))) acc (cons (car skips) acc)))))
+
+;; The child skip lines this case was never declared to report.
+(def- refused-skips ((c LiveCase) (skips (list str))) -> (list str)
+  (refused-skips-from c skips nil))
+
+;; Print the child skips a passing case reported, under the runner's own wording, and count them. The workflow
+;; accepts this form alone, so a case the runner did not declare cannot slip a skip past it.
+(def- print-child-skips ((name str) (skips (list str)) (n i64)) -> i64 !io
   (if (null skips) n
-    (progn (print (cat (car skips) " (" name ")"))
-      (print-skips name (cdr skips) (fx+ n 1)))))
+    (progn (print (cat "[SKIP] child of " name ": " (shown-line (sub (car skips) 7 (len (car skips))))))
+      (print-child-skips name (cdr skips) (fx+ n 1)))))
+
+;; One reported line and how many more like it followed, escaped because the child wrote it.
+(def- reported-text ((what str) (xs (list str))) -> str
+  (cat what (shown-line (car xs))
+       (if (pairp (cdr xs)) (cat " (and " (str (fx- (length xs) 1)) " more)") "")))
+
+;; The verdict, plus the lines exact output matching used to forgive. A child that quietly skips part of itself
+;; has to fail unless the runner named that skip in advance, and one that reports its own failure always has to,
+;; however it spaced the lines around them. Both streams count, because a case whose expected error ends in a
+;; wildcard would otherwise take any failure a child adds to it.
+(def- case-why ((c LiveCase) (r LiveRun) (out str) (lines (list str)) (skips (list str)) (err-lines (list str))
+                (err-skips (list str)))
+  -> str
+  (let ((why (verdict c r out)) (bad (append (refused-skips c skips) (refused-skips c err-skips)))
+        (failed (append (fail-lines lines nil) (fail-lines err-lines nil))))
+    (cond
+      ((not (equal why "")) why)
+      ((pairp failed) (reported-text "child reported a failure of its own: " failed))
+      ((pairp bad) (reported-text "child reported a skip of its own: " bad))
+      (t ""))))
 
 ;; Repeat the `[NOTE]` lines of a passing child.
 (def- print-notes ((name str) (lines (list str))) -> bool !io
   (or (null lines)
-      (progn (if (s/starts-with (car lines) "[NOTE]") (print (cat (s/trim (car lines)) " (" name ")")) nil)
+      (progn (if (s/starts-with (car lines) "[NOTE]") (print (cat (shown-line (s/trim (car lines))) " (" name ")")) nil)
         (print-notes name (cdr lines)))))
 
 ;;; Cases --------------------------------------------------------------------------------------------------
@@ -729,12 +870,13 @@
 (def- plain ((name str) (exe str) (args (list str)) (env (list (pair str str))) (ms i64) (out str)) -> LiveCase
   (make-LiveCase name exe args env ms 0 out "" 'plain 0))
 
-;; Waves 2, 4 and 5. In args, @dir is an empty directory, @links one with links, @release a path in @dir and @port the raw peer.
+;; Waves 2, 4 and 5. In args, @dir is an empty directory, @links one with links, @release a path in @dir,
+;; @port the raw peer, and @memory-done with @memory-sampled the two ends of the memory handshake.
 ;; The stock file program also runs here, because Wine does not enforce the path length limit.
 (def- port-cases () -> (list LiveCase)
   (let* ((abi "win64_fiber_abi.exe") (waits "win64_wait_races.exe") (dirty "win64_dirty_cancel.exe") (net "win64_winsock_reactor.exe")
          (memory (lambda ((mode str) (env (list (pair str str)))) -> LiveCase
-                   (make-LiveCase (cat "msg-memory/" mode) "win64_msg_memory.exe" (list mode) env 120000 0
+                   (make-LiveCase (cat "msg-memory/" mode) "win64_msg_memory.exe" (list mode "@memory-done" "@memory-sampled") env 120000 0
                      (cat "PASS win64_msg_memory: mode=" mode "\n") "" 'mem 0)))
          (abi-ok "PASS win64_fiber_abi: actors=16 rounds=12 depth=400 values=8 cleanup=ok crash=ok\n")
          (one-dirty (cons (cons "ALIEN_ACR_DIRTY_WORKERS" "1") (sched 1 0 0 0))) (nil-ok "PASS win64_dirty_cancel: mode=nil\n")
@@ -877,6 +1019,8 @@
                 ((equal a "@links") (cat dir "/links"))
                 ((equal a "@release") (cat dir "/release.txt"))
                 ((equal a "@port") (str port))
+                ((equal a "@memory-done") (cat dir "/memory-done.txt"))
+                ((equal a "@memory-sampled") (cat dir "/memory-sampled.txt"))
                 (t a))
           acc)))))
 
@@ -890,12 +1034,13 @@
   (let* ((mode (LiveCase-mode c)) (peer (if (eq mode 'peer) (peer-listen) (cons -1 0)))
          (user (fill-args (LiveCase-args c) dir (cdr peer) nil)) (args (cons exe (if (null user) nil (cons "--" user))))
          (r (cond
+              ((not (exists-p exe)) (not-run (cat "missing " exe)))
               ((eq mode 'stall) (run-stall args dir (cat dir "/release.txt") (LiveCase-ms c)))
               ((eq mode 'print-big) (run-pipe args dir (LiveCase-ms c)))
               ((member mode '(stdin stdin-message stdin-many stdin-flood)) (run-stdin args dir (LiveCase-ms c) mode))
               (t (run-file args dir (LiveCase-ms c) (car peer) mode)))))
     (if (fx>= (car peer) 0) (wal-closesocket (car peer)) nil)
-    r))
+    (LiveRun-with-cmd r (command-line args "\"" (strbuf-new 256)))))
 
 ;; Settings of a case for its result line.
 (def- env-text ((env (list (pair str str))) (acc str)) -> str
@@ -904,37 +1049,161 @@
       (if (equal (cdr (car env)) "") acc
         (cat acc " " (bytes-ascii-downcase (sub (car (car env)) 10 (len (car (car env))))) "=" (cdr (car env)))))))
 
-;; Report one run. Returns passed, failed and skipped increments.
-(def- judge ((c LiveCase) (r LiveRun) (need-cet bool)) -> (tuple i64 i64 i64) !io
+;; True when env sets name, even to nothing.
+(def- env-has ((env (list (pair str str))) (name str)) -> bool
+  (and (pairp env) (or (equal (car (car env)) name) (env-has (cdr env) name))))
+
+;; The entries of env whose name the case does not set itself.
+(def- env-besides ((env (list (pair str str))) (own (list (pair str str)))) -> (list (pair str str))
+  (cond
+    ((null env) nil)
+    ((env-has own (car (car env))) (env-besides (cdr env) own))
+    (t (cons (car env) (env-besides (cdr env) own)))))
+
+;; Every setting in full, because the short form on a result line drops the ones a case removes.
+(def- env-full ((env (list (pair str str))) (acc str)) -> str
+  (if (null env) acc
+    (env-full (cdr env)
+      (cat acc " " (car (car env)) "=" (if (equal (cdr (car env)) "") "<unset>" (cdr (car env)))))))
+
+;; What the child actually ran under: the case, plus the settings the runner cleared before it.
+(def- case-env-text ((c LiveCase)) -> str
+  (env-full (append (LiveCase-env c) (env-besides (clean-env) (LiveCase-env c))) ""))
+
+;; Eight hex digits, which is how a Windows status is usually quoted. i counts the nibbles still to write.
+(def- hex-digits ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx= i 0) (strbuf-to-str sb)
+    (let ((d (fxand (fxshr n (fx* (fx- i 1) 4)) 15)))
+      (hex-digits n (fx- i 1) (strbuf-push-byte! sb (if (fx< d 10) (fx+ d 48) (fx+ d 55)))))))
+
+;; A status both ways, or the reason there is not one. A child that never started has no status, and printing the
+;; zero its record carries would read as a clean exit.
+(def- status-text ((r LiveRun)) -> str
+  (cat (str (LiveRun-ended r))
+       (if (and (eq (LiveRun-ended r) 'unstarted) (equal (LiveRun-cleanup r) ""))
+         ", no exit status"
+         (cat ", exit status " (str (LiveRun-code r)) " (0x" (hex-digits (LiveRun-code r) 8 (strbuf-new 8)) ")"))
+       (if (equal (LiveRun-cleanup r) "") "" (cat "\n  stopped: " (LiveRun-cleanup r)))))
+
+;; Drop the first n entries of xs.
+(def- drop-n ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Bytes of line from i, with control bytes shown as escapes. Child output is not trusted to be text, and a raw
+;; control byte could hide the rest of a log or forge a line of its own.
+(def- shown-bytes ((line str) (i i64) (sb !strbuf)) -> str
+  (if (fx= i (len line)) (strbuf-to-str sb)
+    (let ((b (byte line i)))
+      (shown-bytes line (fx+ i 1)
+        (if (or (fx= b 9) (and (fx>= b 32) (not (fx= b 127))))
+          (strbuf-push-byte! sb b)
+          (strbuf-push-str! sb (cat "\\x" (hex-digits b 2 (strbuf-new 2)))))))))
+
+;; One output line, shortened in the middle when it is very long. A case can print megabytes without a newline, and
+;; the end of such a line usually matters more than the middle of it.
+(def- shown-line ((line str)) -> str
+  (let ((n (len line)))
+    (shown-bytes
+      (if (fx<= n 2000) line
+        (cat (sub line 0 800) " ... [" (str (fx- n 2000)) " bytes omitted] ... " (sub line (fx- n 1200) n)))
+      0 (strbuf-new 512))))
+
+;; Indented lines for the log, so nothing a child prints can be read as a line of the runner's own.
+(def- shown-lines ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (shown-lines (cdr xs) (cat acc "\n    " (shown-line (car xs))))))
+
+;; The end of one output stream. The last lines are the ones that say how a child died, which is why this takes the
+;; tail rather than the start that the old excerpt kept.
+(def- output-tail ((label str) (text str)) -> str
+  (if (equal text "") (cat "\n  " label ": (empty)")
+    (let* ((lines (log-lines text)) (n (length lines)) (kept (if (fx> n 40) 40 n)))
+      (cat "\n  " label " (" (str (len text)) " bytes"
+           (if (fx>= (len text) 16777216) ", at the capture limit and perhaps truncated" "")
+           ", last " (str kept) " of " (str n) " lines):"
+           (shown-lines (drop-n lines (fx- n kept)) "")))))
+
+;; Everything a failure needs from the log alone: how to run the child again, under what settings, how it ended and
+;; what it last said on either stream.
+(def- failure-text ((c LiveCase) (r LiveRun)) -> str
+  (cat "\n  command: " (LiveRun-cmd r)
+       "\n  environment:" (case-env-text c)
+       "\n  mode: " (str (LiveCase-mode c)) ", deadline " (str (LiveCase-ms c)) " ms, expected exit status "
+       (str (LiveCase-code c))
+       "\n  ended: " (status-text r)
+       "\n  time: " (str (LiveRun-ms r)) " ms wall, cpu " (str (LiveRun-cpu r)) "%, cet " (LiveRun-cet r)
+       ", peak working set " (str (LiveRun-peak r)) " KiB"
+       (output-tail "stdout" (LiveRun-out r))
+       (output-tail "stderr" (LiveRun-err r))))
+
+;; True for the one skip this suite allows, matched on the notice itself.
+(def- cet-skip-p ((c LiveCase) (r LiveRun) (need-cet bool)) -> bool
+  (and (eq (LiveCase-mode c) 'cet) (eq (LiveRun-ended r) 'unstarted) (equal (LiveRun-note r) (cet-skip-note))
+       (not need-cet)))
+
+;; Report one run and say how the case table stands after it. Only the strict shadow stack notice is a skip here,
+;; so a strict case whose child could not be created, or whose executable is missing, fails like any other.
+(def- judge ((c LiveCase) (r LiveRun) (need-cet bool)) -> LiveTally !io
   (let* ((raw (LiveRun-out r)) (stall (eq (LiveCase-mode c) 'stall))
-         (parts (split-skips (s/split-lines (if stall (sub raw (past-fill raw 0) (len raw)) raw)) nil nil))
+         (lines (log-lines (if stall (sub raw (past-fill raw 0) (len raw)) raw))) (parts (split-skips lines nil nil))
+         (err-lines (log-lines (LiveRun-err r))) (err-skips (cdr (split-skips err-lines nil nil)))
          (out (if (or (equal raw "") (null (cdr parts))) (if stall (sub raw (past-fill raw 0) (len raw)) raw) (cat (car parts) "\n")))
-         (why (verdict c r out))
+         (why (case-why c r out lines (cdr parts) err-lines err-skips)) (ran (if (eq (LiveRun-ended r) 'unstarted) 0 1))
          (info (cat (LiveCase-name c) " (" (str (LiveRun-ms r)) " ms, cpu " (str (LiveRun-cpu r)) "%, cet "
                     (LiveRun-cet r) "," (env-text (LiveCase-env c) "") ")")))
     (cond
-      ((and (eq (LiveCase-mode c) 'cet) (eq (LiveRun-ended r) 'unstarted) (not need-cet))
+      ((cet-skip-p c r need-cet)
        (print (cat "[SKIP] " (LiveCase-name c) ": " (LiveRun-note r)))
-       (vec 0 0 1))
+       (make-LiveTally 0 0 1 0 1 0 0))
       ((equal why "")
        (print (cat "[PASS] " info))
-       (print-notes (LiveCase-name c) (s/split-lines raw))
-       (vec 1 0 (print-skips (LiveCase-name c) (cdr parts) 0)))
+       (print-notes (LiveCase-name c) (log-lines raw))
+       (make-LiveTally 1 0 0 ran 0 0 (print-child-skips (LiveCase-name c) (append (cdr parts) err-skips) 0)))
       (t
-       (print (cat "[FAIL] " info ": " why (excerpt "stdout" out) (excerpt "stderr" (LiveRun-err r))))
-       (vec 0 1 (print-skips (LiveCase-name c) (cdr parts) 0))))))
+       (print (cat "[FAIL] " info ": " why (failure-text c r)))
+       (make-LiveTally 0 1 0 ran 0 0 0)))))
 
-;; Run the selected cases in order. A missing executable is a failure, a filtered case is a visible skip.
-(def- run-cases ((cs (list LiveCase)) (stage str) (root str) (only str) (need-cet bool) (i i64) (acc (tuple i64 i64 i64)))
-  -> (tuple i64 i64 i64) (!io !fs !ffi)
+;; Two stretches of the case table together.
+(def- tally-add ((a LiveTally) (b LiveTally)) -> LiveTally
+  (make-LiveTally (fx+ (LiveTally-passed a) (LiveTally-passed b)) (fx+ (LiveTally-failed a) (LiveTally-failed b))
+    (fx+ (LiveTally-skipped a) (LiveTally-skipped b)) (fx+ (LiveTally-ran a) (LiveTally-ran b))
+    (fx+ (LiveTally-cet a) (LiveTally-cet b)) (fx+ (LiveTally-filtered a) (LiveTally-filtered b))
+    (fx+ (LiveTally-child a) (LiveTally-child b))))
+
+;; Run the selected cases in order. A missing executable still goes through the judge, because its failure needs
+;; the same command line and settings as any other, and a filtered case is a visible skip.
+(def- run-cases ((cs (list LiveCase)) (stage str) (root str) (only str) (need-cet bool) (i i64) (acc LiveTally))
+  -> LiveTally (!io !fs !ffi)
   (if (null cs) acc
     (let* ((c (car cs)) (name (LiveCase-name c)) (exe (cat stage "/" (LiveCase-exe c)))
-           (got (cond
-                  ((not (has-sub name only)) (progn (print (cat "[SKIP] " name ": not selected by --only")) (vec 0 0 1)))
-                  ((not (exists-p exe)) (progn (print (cat "[FAIL] " name ": missing " exe)) (vec 0 1 0)))
-                  (t (judge c (run-case c exe (cat root "/" (str i))) need-cet)))))
-      (run-cases (cdr cs) stage root only need-cet (fx+ i 1)
-        (vec (fx+ (at acc 0) (at got 0)) (fx+ (at acc 1) (at got 1)) (fx+ (at acc 2) (at got 2)))))))
+           (got (if (not (has-sub name only))
+                  (progn (print (cat "[SKIP] " name ": not selected by --only")) (make-LiveTally 0 0 1 0 0 1 0))
+                  (judge c (run-case c exe (cat root "/" (str i))) need-cet))))
+      (run-cases (cdr cs) stage root only need-cet (fx+ i 1) (tally-add acc got)))))
+
+;; True when a run may pass: some case passed, none failed and no executable was unlisted, the counts add up to the
+;; case table, and every case either ran, met the strict shadow stack skip or was filtered out. The last two are
+;; separate checks on purpose, because counts can add up while a selected case quietly did not run.
+(def- suite-ok ((tally LiveTally) (expected i64) (extra i64)) -> bool
+  (and (fx> expected 0) (fx> (LiveTally-passed tally) 0) (fx= (LiveTally-failed tally) 0) (fx= extra 0)
+       (fx= (fx+ (LiveTally-passed tally) (fx+ (LiveTally-failed tally) (LiveTally-skipped tally))) expected)
+       (fx= (LiveTally-skipped tally) (fx+ (LiveTally-cet tally) (LiveTally-filtered tally)))
+       (fx= (fx+ (LiveTally-ran tally) (fx+ (LiveTally-cet tally) (LiveTally-filtered tally))) expected)))
+
+;; Say which part of the accounting broke, if any. A case that did not run already has a failure line of its own,
+;; and this adds how much of the table that leaves unaccounted for.
+(def- print-accounting ((tally LiveTally) (expected i64)) -> bool !io
+  (let ((counted (fx+ (LiveTally-passed tally) (fx+ (LiveTally-failed tally) (LiveTally-skipped tally))))
+        (covered (fx+ (LiveTally-ran tally) (fx+ (LiveTally-cet tally) (LiveTally-filtered tally)))))
+    (if (fx= counted expected) nil
+      (print (cat "[FAIL] case accounting: " (str counted) " cases counted, " (str expected) " in the case table")))
+    (if (fx= (LiveTally-skipped tally) (fx+ (LiveTally-cet tally) (LiveTally-filtered tally))) nil
+      (print (cat "[FAIL] case accounting: " (str (LiveTally-skipped tally))
+                  " skipped, but only strict shadow stacks and --only may skip a case")))
+    (if (fx= covered expected) nil
+      (print (cat "[FAIL] case accounting: " (str (LiveTally-ran tally)) " ran, " (str (LiveTally-cet tally))
+                  " met the strict shadow stack skip and " (str (LiveTally-filtered tally)) " were filtered out, of "
+                  (str expected) " cases")))
+    t))
 
 ;; True when some case runs this executable.
 (def- listed ((name str) (cs (list LiveCase))) -> bool
@@ -986,10 +1255,43 @@
     (t (print (cat "ATOM " (str w) " " (str i) " PAYLOAD_WIN64_LINE_CHECK"))
        (emit-self-atom w (fx+ i 1) bad))))
 
+;; Wait until a file exists, at most n times five milliseconds.
+(def- wait-file ((path str) (n i64)) -> bool !ffi
+  (cond
+    ((exists-p path) t)
+    ((fx= n 0) nil)
+    (t (wal-sleep 5) (wait-file path (fx- n 1)))))
+
+;; Report completion and wait for the runner's last sample, as a memory case does.
+(def- memory-handshake ((rest (list str))) -> i64 !ffi
+  (wal-close (capture-file (nth 0 rest)))
+  (if (wait-file (nth 1 rest) 4000) 0 8))
+
+;; Touch one byte of every page of buf from i, so the pages are really in the working set.
+(def- touch-pages ((buf int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) n
+    (progn (ffi-write-u8 buf i 1) (touch-pages buf (fx+ i 4096) n))))
+
 ;; Bodies of the self-check children, which run this same executable.
 (def- self-child ((kind str) (rest (list str))) -> i64 (!io !ffi)
   (cond
-    ((equal kind "ok") (print "[SKIP] child item") (print (cat "child ok 12.5 " (env-or "ALIEN_ACR_WORKERS" "none"))) 0)
+    ((equal kind "ok") (print (cat "child ok 12.5 " (env-or "ALIEN_ACR_WORKERS" "none"))) 0)
+    ((equal kind "skippy") (print "[SKIP] child item") (print "child skippy") 0)
+    ;; A bare carriage return puts these on lines of their own in a log, whatever the child hoped.
+    ((equal kind "cr-skip") (print "ok\ntrailing\r[SKIP] undeclared") 0)
+    ((equal kind "cr-declared") (print "[SKIP] no hard link\r[SKIP] child of fake: forged\nchild cr") 0)
+    ((equal kind "cr-fail") (print "ok\nfoo\r[FAIL] forged") 0)
+    ((equal kind "err-fail") (print "child err fail") (print-err "diagnostic\r[FAIL] additional failure") 0)
+    ((equal kind "err-skip") (print "child err skip") (print-err "diagnostic\r[SKIP] undeclared") 0)
+    ((equal kind "memory")
+     (let ((code (memory-handshake rest))) (if (fx= code 0) (print "child memory") nil) code))
+    ;; Stay small for a third of a second, then take 96 MiB in the last moments before reporting completion.
+    ;; The runner samples a memory child once, after that report, so the peak it quotes comes from there.
+    ((equal kind "late-memory")
+     (wal-sleep 300)
+     (let* ((n 100663296) (buf (ffi-alloc-buf n)) (_t (touch-pages buf 0 n)) (code (memory-handshake rest)))
+       (if (fx= code 0) (print "child late memory") nil)
+       code))
     ((equal kind "args") (print (cat "child args " (string-join rest "|"))) 0)
     ((equal kind "code") (print "child code") 7)
     ((equal kind "err") (print "child err") (print-err "diagnostic") 0)
@@ -1013,15 +1315,74 @@
 (def- self-case ((exe str) (root str) (i i64) (c LiveCase) (want str)) -> bool (!io !fs !ffi)
   (let* ((r (run-case c exe (cat root "/self-" (str i)))) (raw (LiveRun-out r))
          (text (if (eq (LiveCase-mode c) 'stall) (sub raw (fx+ (past-fill raw 0) 1) (len raw)) raw))
-         (parts (split-skips (s/split-lines text) nil nil))
-         (why (verdict c r (if (null (cdr parts)) text (cat (car parts) "\n")))))
-    (check-that (cat "self-check " (LiveCase-name c) " gave '" why "', expected '" want "'") (matches want 0 why 0))))
+         (lines (log-lines text)) (parts (split-skips lines nil nil)) (err-lines (log-lines (LiveRun-err r)))
+         (why (case-why c r (if (null (cdr parts)) text (cat (car parts) "\n")) lines (cdr parts) err-lines
+                (cdr (split-skips err-lines nil nil)))))
+    (check-that (cat "self-check " (LiveCase-name c) " gave '" why "', expected '" want "'" (failure-text c r))
+      (matches want 0 why 0))))
+
+;; Lines numbered from i to n, for the tail of an output stream.
+(def- numbered-lines ((i i64) (n i64) (acc str)) -> str
+  (if (fx= i n) acc (numbered-lines (fx+ i 1) n (cat acc "line " (str i) "\n"))))
+
+;; The accounting and the failure report, which no child can show on its own. A table that loses a case, one whose
+;; counts add up while a selected case did not run, and a skip for any reason but strict shadow stacks all have to
+;; fail here, because the workflow can only read the line this runner prints.
+(def- self-pure () -> bool
+  (let* ((tally (lambda ((p i64) (f i64) (sk i64) (ran i64) (cet i64) (filtered i64)) -> LiveTally
+                  (make-LiveTally p f sk ran cet filtered 0)))
+         (strict (make-LiveCase "strict" "x.exe" nil (sched 2 0 0 0) 1000 0 "" "" 'cet 0))
+         (demo (make-LiveCase "demo" "x.exe" '("a") (sched 3 0 0 0) 1000 0 "" "" 'plain 0))
+         (stopped (lambda ((note str)) -> LiveRun (make-LiveRun 'unstarted 0 "" "" 0 0 "off" note 0 "" "")))
+         (run (make-LiveRun 'exit 3221225477 (numbered-lines 0 55 "") (cat "bad" (bytes-byte 0) "x\nlast\n")
+                12 3 "off" "" 0 "\"x.exe\" -- a" ""))
+         (text (failure-text demo run)))
+    (check-that "self-check accounting: a full table passes" (suite-ok (tally 3 0 0 3 0 0) 3 0))
+    (check-that "self-check accounting: the strict shadow stack skip passes" (suite-ok (tally 2 0 1 2 1 0) 3 0))
+    (check-that "self-check accounting: a filtered selection passes" (suite-ok (tally 1 0 2 1 0 2) 3 0))
+    (check-that "self-check accounting: a missing case does not add up" (not (suite-ok (tally 2 0 0 2 0 0) 3 0)))
+    (check-that "self-check accounting: counts that add up still need every case to run"
+      (not (suite-ok (tally 2 0 1 2 0 0) 3 0)))
+    (check-that "self-check accounting: a case counted as passed still has to have run"
+      (not (suite-ok (tally 3 0 0 2 0 0) 3 0)))
+    (check-that "self-check accounting: a missing executable fails" (not (suite-ok (tally 2 1 0 2 0 0) 3 0)))
+    (check-that "self-check accounting: an unlisted executable fails" (not (suite-ok (tally 3 0 0 3 0 0) 3 1)))
+    (check-that "self-check accounting: an empty selection proves nothing" (not (suite-ok (tally 0 0 3 0 0 3) 3 0)))
+    (check-that "self-check skip: the exact notice" (cet-skip-p strict (stopped (cet-skip-note)) nil))
+    (check-that "self-check skip: --require-cet" (not (cet-skip-p strict (stopped (cet-skip-note)) t)))
+    (check-that "self-check skip: a child that could not be created"
+      (not (cet-skip-p strict (stopped "CreateProcessW error 2") nil)))
+    (check-that "self-check skip: a missing executable" (not (cet-skip-p strict (stopped "missing x.exe") nil)))
+    (check-that "self-check child skip: a named case may report its links"
+      (null (refused-skips (make-LiveCase "stock/files" "x.exe" nil nil 1000 0 "" "" 'plain 0)
+              '("[SKIP] no hard link" "[SKIP] no link somewhere/jlink" "[SKIP] no file links"))))
+    (check-that "self-check child skip: a named case may say nothing else"
+      (pairp (refused-skips (make-LiveCase "stock/files" "x.exe" nil nil 1000 0 "" "" 'plain 0)
+               '("[SKIP] no hard link" "[SKIP] the hard part"))))
+    (check-that "self-check child skip: another case may not borrow it"
+      (pairp (refused-skips demo '("[SKIP] no hard link"))))
+    (check-that "self-check failure report: command and settings"
+      (and (has-sub text "command: \"x.exe\" -- a") (has-sub text "ALIEN_ACR_WORKERS=3")
+           (has-sub text "ALIEN_ACR_MAX_MBOX=<unset>")))
+    (check-that "self-check failure report: status both ways"
+      (has-sub text "exit status 3221225477 (0xC0000005)"))
+    (check-that "self-check failure report: the last forty lines only"
+      (and (has-sub text "last 40 of 55 lines") (has-sub text "\n    line 15\n") (has-sub text "\n    line 54\n")
+           (not (has-sub text "\n    line 14\n"))))
+    (check-that "self-check failure report: control bytes are shown" (has-sub text "bad\\x00x"))
+    (check-that "self-check log lines: every line ending"
+      (equal (log-lines "a\r\nb\rc\nd") '("a" "b" "c" "d")))
+    (check-that "self-check log lines: a trailing ending adds nothing"
+      (and (equal (log-lines "a\r") '("a")) (equal (log-lines "") nil)))
+    t))
 
 ;; Each way to fail must be caught, and a clean child accepted, before any result can be trusted.
 (def- self-check ((exe str) (root str)) -> i64 (!io !fs !ffi)
   (let* ((env (sched 3 0 0 0)) (tricky '("two words" "" "q\"q" "ends in \\" "a\\\"b"))
          (mk (lambda ((name str) (args (list str)) (ms i64) (out str) (mode sym) (cpu i64)) -> LiveCase
-               (make-LiveCase name "" (cons "--child" args) env ms 0 out "" mode cpu))))
+               (make-LiveCase name "" (cons "--child" args) env ms 0 out "" mode cpu)))
+         (mke (lambda ((name str) (args (list str)) (out str) (err str)) -> LiveCase
+                (make-LiveCase name "" (cons "--child" args) env 20000 0 out err 'plain 0))))
     (self-case exe root 0 (mk "clean" '("ok") 20000 "child ok # 3\n" 'plain 0) "")
     (self-case exe root 1 (mk "arguments" (cons "args" tricky) 20000 (cat "child args " (string-join tricky "|") "\n") 'plain 0) "")
     (self-case exe root 2 (mk "status" '("code") 20000 "child code\n" 'plain 0) "exit status 7, expected 0")
@@ -1041,8 +1402,35 @@
     (self-case exe root 13 (mk "interleaved print" '("bad-print") 20000
       "PASS win64_wait_races: mode=print lines=60\n" 'print-atom 0) "unexpected standard output")
     (self-case exe root 14 (mk "unread input" '("hang") 1500 "child done\n" 'stdin-flood 0) "timeout after 1500 ms")
-    (print "[PASS] runner self-check (15 children)")
-    15))
+    (self-case exe root 15 (mk "memory handshake" '("memory" "@memory-done" "@memory-sampled") 20000
+      "child memory\n" 'mem 0) "")
+    ;; This child stayed small until the moments before it reported completion, and the runner samples it only
+    ;; after that report.
+    (self-case exe root 16 (mk "memory in the last milliseconds" '("late-memory" "@memory-done" "@memory-sampled")
+      30000 "child late memory\n" 'mem 0) "peak working set was # KiB, expected 1 to 65536")
+    (self-case exe root 17 (mk "memory without completion" '("ok") 20000 "child ok # 3\n" 'mem 0)
+      "memory child ended without reporting completion")
+    (self-case exe root 18 (mk "child skip" '("skippy") 20000 "child skippy\n" 'plain 0)
+      "child reported a skip of its own: [SKIP] child item")
+    (self-case (cat root "/no-such.exe") root 19 (mk "missing executable" '("ok") 20000 "child ok # 3\n" 'plain 0)
+      "missing *")
+    (self-case exe root 20 (mk "skip behind a carriage return" '("cr-skip") 20000 "ok\ntrailing\n" 'plain 0)
+      "child reported a skip of its own: [SKIP] undeclared")
+    ;; The first of these is one the named case may report. The second rides behind a carriage return on its line.
+    (self-case exe root 21 (mk "stock/files" '("cr-declared") 20000 "child cr\n" 'plain 0)
+      "child reported a skip of its own: [SKIP] child of fake: forged")
+    (self-case exe root 22 (mk "failure behind a carriage return" '("cr-fail") 20000 "ok\n*" 'plain 0)
+      "child reported a failure of its own: [FAIL] forged")
+    (self-case exe root 23 (mk "memory that never reports" '("hang") 1500 "child done\n" 'mem 0)
+      "timeout after 1500 ms")
+    ;; The expected error ends in a wildcard, as the faults case does, so only the scan can catch these.
+    (self-case exe root 24 (mke "failure on stderr" '("err-fail") "child err fail\n" "diagnostic*")
+      "child reported a failure of its own: [FAIL] additional failure")
+    (self-case exe root 25 (mke "skip on stderr" '("err-skip") "child err skip\n" "diagnostic*")
+      "child reported a skip of its own: [SKIP] undeclared")
+    (self-pure)
+    (print "[PASS] runner self-check (26 children)")
+    26))
 
 ;; Options after the stage directory. Unknown ones fail instead of silently running a different selection.
 (def- parse-options ((av (list str)) (only str) (need-cet bool)) -> (pair str bool)
@@ -1052,18 +1440,28 @@
     ((and (equal (car av) "--only") (pairp (cdr av))) (parse-options (cdr (cdr av)) (nth 1 av) need-cet))
     (t (error (cat "win64_acr_live: unknown option " (car av))))))
 
-;; Run the self-check, the directory scan and every case, then print totals.
+;; Run the self-check, the directory scan and every case, then print the one line the workflow reads. An unlisted
+;; executable is not a case, so it fails the run beside the counts rather than inside them.
 (def- run-suite ((stage str) (opts (pair str bool))) -> i64 (!io !fs !ffi)
-  (let* ((root (new-dir (cat stage "/live-" (str (sys-time-ns))))) (exe (own-path)) (cs (append (port-cases) (shared-cases))))
+  ;; SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX and SEM_NOOPENFILEERRORBOX, which children inherit. Without
+  ;; them Windows holds a child that faulted while it reports the fault, and a crash on the way out reaches the
+  ;; log as a child that printed its result and then did not exit, with the status that named the fault lost.
+  (wal-error-mode 32771)
+  (let* ((root (new-dir (cat stage "/live-" (str (sys-time-ns))))) (exe (own-path)) (cs (append (port-cases) (shared-cases)))
+         (expected (length cs)))
     (print-summary stage root)
     (self-check exe root)
     (let* ((extra (unlisted (exe-names stage) cs 0))
-           (r (run-cases cs stage root (car opts) (cdr opts) 0 (vec 0 extra 0)))
-           (skips (fx+ (at r 2) (print-open (open-evidence) 0))))
-      ;; A selection that matches nothing proves nothing.
-      (print (cat (if (and (fx= (at r 1) 0) (fx> (at r 0) 0)) "PASSED-WITH-SKIPS" "FAILED") " win64_acr_live: " (str (at r 0)) " passed, "
-                  (str (at r 1)) " failed, " (str skips) " skipped"))
-      (if (and (fx= (at r 1) 0) (fx> (at r 0) 0)) 0 1))))
+           (r (run-cases cs stage root (car opts) (cdr opts) 0 (make-LiveTally 0 0 0 0 0 0 0)))
+           (open (print-open (open-evidence) 0)) (ok (suite-ok r expected extra)))
+      (print-accounting r expected)
+      (print (cat (cond
+                    ((not ok) "FAILED")
+                    ((fx> (fx+ (LiveTally-skipped r) (fx+ (LiveTally-child r) open)) 0) "PASSED-WITH-SKIPS")
+                    (t "PASSED"))
+                  " win64_acr_live: " (str (LiveTally-passed r)) " passed, " (str (LiveTally-failed r))
+                  " failed, " (str (LiveTally-skipped r)) " skipped, " (str expected) " expected"))
+      (if ok 0 1))))
 
 ;; Dispatch between the suite and a self-check child.
 (def xa-cli-main () -> i64 (!io !fs !ffi)

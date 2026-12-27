@@ -1710,9 +1710,59 @@
        (check-acr-yml-own-step rel (cdr stems) named (fx+ fails 1))))
     (t (check-acr-yml-own-step rel (cdr stems) named fails))))
 
+;; How often a trimmed line of lines is exactly want.
+(def- yml-line-count ((lines (list str)) (want str) (n i64)) -> i64
+  (if (null lines) n (yml-line-count (cdr lines) want (if (equal (s/trim (car lines)) want) (fx+ n 1) n))))
+
+;; True when text holds a number of passed cases of its own. The runner owns the size of its case table, and a
+;; workflow that repeats it conflicts with every lane that adds a case, so even a comment may not carry the number.
+(def- yml-hard-coded-cases ((text str) (pos i64)) -> bool
+  (let ((hit (string-find text " passed" pos)))
+    (and (fx>= hit 0)
+         (or (and (fx> hit 0) (fx>= (byte text (fx- hit 1)) 48) (fx<= (byte text (fx- hit 1)) 57))
+             (yml-hard-coded-cases text (fx+ hit 1))))))
+
+;; The lines the live suite check must hold, as (what it must do . the line). This file compares lines of text and
+;; cannot run PowerShell, so it pins the checker and the made-up logs the checker refuses on every Windows run.
+(def- yml-live-lines () -> (list (pair str str))
+  (list
+      (cons "must name the one skip it accepts" "$cetLine = '[SKIP] fiber-abi/strict-cet: strict shadow stacks are not active on this machine'")
+      (cons "must check the exit status" "if ($code -ne 0) { return $false }")
+      (cons "must need one final line, and need it last" "if ($final.Count -ne 1 -or $lines[-1] -cne $final[0]) { return $false }")
+      (cons "must read the four counts of the final line" "$m = [regex]::Match($final[0], '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: (\\d+) passed, (\\d+) failed, (\\d+) skipped, (\\d+) expected$')")
+      (cons "must refuse other failures and skips" "$bad = @($lines | Where-Object { $_ -cmatch '^\\[FAIL\\]' -or ($_ -cmatch '^\\[SKIP\\]' -and $_ -cne $cetLine -and -not $_.StartsWith('[SKIP] not covered: ') -and -not $_.StartsWith('[SKIP] child of ')) })")
+      (cons "must act on the failures and skips it found" "if ($bad.Count -ne 0 -or $cet -gt 1) { return $false }")
+      (cons "must find the final line" "$final = @($lines | Where-Object { $_ -cmatch '^(PASSED|PASSED-WITH-SKIPS|FAILED) win64_acr_live:' })")
+      (cons "must count the case records in the log" "$records = @($lines | Where-Object { $_ -cmatch '^\\[PASS\\] ' -and -not $_.StartsWith('[PASS] runner self-check (') }).Count")
+      (cons "must match those records against the passes it claims" "if ($records -ne $passed) { return $false }")
+      (cons "must refuse failures in the counts" "if ($failed -ne 0 -or $passed -eq 0 -or $expected -eq 0) { return $false }")
+      (cons "must make the counts add up, with the exact notice as the only skip" "return (($passed + $failed + $skipped) -eq $expected -and $skipped -eq $cet)")
+      (cons "must keep its made-up log with passes the records do not show" "@{ Name = 'passes the records do not show'; Code = 0; Want = $false; Lines = @('[PASS] a', '[SKIP] not covered: x', (New-Final 3 0 0 3)) }")
+      (cons "must keep its made-up log with a skip counted and no notice" "@{ Name = 'a skip counted with no notice'; Code = 0; Want = $false; Lines = @('[PASS] a', '[PASS] b', (New-Final 2 0 1 3)) }")
+      (cons "must keep its made-up log with a case missing" "@{ Name = 'a case is missing from the counts'; Code = 0; Want = $false; Lines = @('[PASS] a', (New-Final 2 0 0 3)) }")
+      (cons "must keep its made-up log that stops early" "@{ Name = 'the suite stops early'; Code = 0; Want = $false; Lines = @('[PASS] a', '[PASS] b') }")
+      (cons "must keep its made-up log with a filtered case" "@{ Name = 'a filtered case'; Code = 0; Want = $false; Lines = @('[SKIP] a: not selected by --only', (New-Final 2 0 1 3)) }")
+      (cons "must keep its made-up log with a skip in other words" "@{ Name = 'a shadow stack skip in other words'; Code = 0; Want = $false; Lines = @('[SKIP] fiber-abi/strict-cet: shadow stacks are off', (New-Final 2 0 1 3)) }")
+      (cons "must run its made-up logs" "if ((Test-LiveLog $v.Lines $v.Code) -ne $v.Want) { throw \"Live log checker self-check failed: $($v.Name)\" }")
+      (cons "must check the real log" "if (-not (Test-LiveLog $lines $code)) {")))
+
+;; Report each line of the live suite check that is missing or repeated, and a hard-coded number of cases.
+(def- check-acr-yml-live ((rel str) (lines (list str)) (text str) (want (list (pair str str))) (fails i64)) -> i64 !io
+  (cond
+    ((pairp want)
+     (check-acr-yml-live rel lines text (cdr want)
+       (if (fx= (yml-line-count lines (cdr (car want)) 0) 1) fails
+         (progn (print-err (cat "[FAIL] " rel ": live suite check " (car (car want)) " exactly once")) (fx+ fails 1)))))
+    ((yml-hard-coded-cases text 0)
+     (progn
+       (print-err (cat "[FAIL] " rel ": live suite check must not hard-code the number of cases, which the runner owns"))
+       (fx+ fails 1)))
+    (t fails)))
+
 ;; Check the files that the Windows workflow builds: the public CLI ACR build step, the live runner, and the sources
 ;; list, whose entries must be exact paths of fixtures and include every other stem of win64, but not the runner. A
-;; path elsewhere in the file counts for nothing. This compares lines of text; it does not follow shell code or step
+;; path elsewhere in the file counts for nothing. The live suite check must also read the runner's own counts
+;; rather than carry a number of cases. This compares lines of text; it does not follow shell code or step
 ;; conditions.
 (def- check-acr-win64 ((root str) (win64 (list str)) (disk (map str str)) (fails i64)) -> i64 (!io !fs-ro !try)
   (let* ((rel ".github/workflows/windows-acr.yml")
@@ -1730,8 +1780,9 @@
              (f2 (check-acr-yml-role rel "live runner" live "win64_acr_live" disk f1))
              (r (check-acr-yml-inputs rel (yml-sources lines nil nil) disk (make-map) f2))
              (own (list "win64_acr_live"))
-             (f3 (check-acr-yml-own-step rel own (at r 0) (at r 1))))
-        (check-acr-wired win64 (list (at r 0) (acr-mark own "" "" (make-map))) (cat "not built by " rel) f3)))))
+             (f3 (check-acr-yml-own-step rel own (at r 0) (at r 1)))
+             (f4 (check-acr-yml-live rel lines text (yml-live-lines) f3)))
+        (check-acr-wired win64 (list (at r 0) (acr-mark own "" "" (make-map))) (cat "not built by " rel) f4)))))
 
 ;; Check that none of the runner files rels uses the registry's list of Windows-only files, outside comments.
 (def- check-acr-no-win64 ((root str) (rels (list str)) (fails i64)) -> i64 (!io !fs-ro !try)

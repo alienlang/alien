@@ -6,7 +6,8 @@
 #              supported link recipes: link.exe without a CRT, and lld-link with the static console CRT.
 #
 # Hosted machines may lack hardware shadow stacks. The runner then prints a [SKIP] line, and a separate native
-# run with --require-cet is still needed. Every other [SKIP] line is repeated in the job summary as well.
+# run with --require-cet is still needed. That notice is the only skip the workflow accepts for a case. The runner
+# prints the size of its own case table, so this file never needs the number of cases.
 name: Windows ACR live suite
 
 on:
@@ -130,6 +131,60 @@ jobs:
       - name: Run the live suite
         shell: pwsh
         run: |
+          # The runner owns the size of its case table and prints it on the last line. This check has no number of
+          # cases of its own, so adding a case touches the runner only. It still insists that the counts add up,
+          # that the final line comes last and alone, that the case records in the log match its counts, that no
+          # case failed, and that the only case it skips is the exact
+          # notice below. Lines listing evidence the suite does not cover, and the child skips the runner declares
+          # for named cases, are not cases and stay outside the counts.
+          $cetLine = '[SKIP] fiber-abi/strict-cet: strict shadow stacks are not active on this machine'
+          function Test-LiveLog($lines, $code) {
+            $lines = @($lines)
+            if ($code -ne 0) { return $false }
+            $final = @($lines | Where-Object { $_ -cmatch '^(PASSED|PASSED-WITH-SKIPS|FAILED) win64_acr_live:' })
+            if ($final.Count -ne 1 -or $lines[-1] -cne $final[0]) { return $false }
+            $m = [regex]::Match($final[0], '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: (\d+) passed, (\d+) failed, (\d+) skipped, (\d+) expected$')
+            if (-not $m.Success) { return $false }
+            $passed = [int]$m.Groups[2].Value
+            $failed = [int]$m.Groups[3].Value
+            $skipped = [int]$m.Groups[4].Value
+            $expected = [int]$m.Groups[5].Value
+            $cet = @($lines | Where-Object { $_ -ceq $cetLine }).Count
+            $bad = @($lines | Where-Object { $_ -cmatch '^\[FAIL\]' -or ($_ -cmatch '^\[SKIP\]' -and $_ -cne $cetLine -and -not $_.StartsWith('[SKIP] not covered: ') -and -not $_.StartsWith('[SKIP] child of ')) })
+            if ($bad.Count -ne 0 -or $cet -gt 1) { return $false }
+            $records = @($lines | Where-Object { $_ -cmatch '^\[PASS\] ' -and -not $_.StartsWith('[PASS] runner self-check (') }).Count
+            if ($records -ne $passed) { return $false }
+            if ($failed -ne 0 -or $passed -eq 0 -or $expected -eq 0) { return $false }
+            return (($passed + $failed + $skipped) -eq $expected -and $skipped -eq $cet)
+          }
+          function New-Final($p, $f, $s, $e) { return "PASSED-WITH-SKIPS win64_acr_live: $p passed, $f failed, $s skipped, $e expected" }
+          # Small made-up logs, so the checker proves on every run that it refuses what the old hard-coded counts
+          # refused. Their size differs from the real suite on purpose: nothing here may depend on how many cases
+          # the runner happens to have.
+          $vectors = @(
+            @{ Name = 'every case ran'; Code = 0; Want = $true; Lines = @('[PASS] runner self-check (1 children)', '[PASS] a', '[PASS] b', '[PASS] c', '[SKIP] not covered: x', (New-Final 3 0 0 3)) }
+            @{ Name = 'strict shadow stacks unavailable'; Code = 0; Want = $true; Lines = @('[PASS] a', '[PASS] b', $cetLine, '[SKIP] not covered: x', (New-Final 2 0 1 3)) }
+            @{ Name = 'a child skip the runner declared'; Code = 0; Want = $true; Lines = @('[PASS] a', '[PASS] b', '[PASS] c', '[SKIP] child of stock/files: no hard link', (New-Final 3 0 0 3)) }
+            @{ Name = 'passes the records do not show'; Code = 0; Want = $false; Lines = @('[PASS] a', '[SKIP] not covered: x', (New-Final 3 0 0 3)) }
+            @{ Name = 'more records than passes'; Code = 0; Want = $false; Lines = @('[PASS] a', '[PASS] b', '[PASS] c', '[PASS] d', (New-Final 3 0 0 3)) }
+            @{ Name = 'a case is missing from the counts'; Code = 0; Want = $false; Lines = @('[PASS] a', (New-Final 2 0 0 3)) }
+            @{ Name = 'a missing executable'; Code = 0; Want = $false; Lines = @('[FAIL] a: missing a.exe', (New-Final 2 1 0 3)) }
+            @{ Name = 'a failure the counts do not admit'; Code = 0; Want = $false; Lines = @('[FAIL] unlisted executable: a.exe', (New-Final 3 0 0 3)) }
+            @{ Name = 'the suite stops early'; Code = 0; Want = $false; Lines = @('[PASS] a', '[PASS] b') }
+            @{ Name = 'output after the final line'; Code = 0; Want = $false; Lines = @((New-Final 3 0 0 3), 'late output') }
+            @{ Name = 'two final lines'; Code = 0; Want = $false; Lines = @((New-Final 3 0 0 3), (New-Final 3 0 0 3)) }
+            @{ Name = 'a nonzero exit status'; Code = 1; Want = $false; Lines = @('[PASS] a', (New-Final 3 0 0 3)) }
+            @{ Name = 'a filtered case'; Code = 0; Want = $false; Lines = @('[SKIP] a: not selected by --only', (New-Final 2 0 1 3)) }
+            @{ Name = 'a skip a child reported'; Code = 0; Want = $false; Lines = @('[SKIP] child item (a)', (New-Final 3 0 0 3)) }
+            @{ Name = 'a shadow stack skip in other words'; Code = 0; Want = $false; Lines = @('[SKIP] fiber-abi/strict-cet: shadow stacks are off', (New-Final 2 0 1 3)) }
+            @{ Name = 'a skip counted with no notice'; Code = 0; Want = $false; Lines = @('[PASS] a', '[PASS] b', (New-Final 2 0 1 3)) }
+            @{ Name = 'the exact notice with no skip counted'; Code = 0; Want = $false; Lines = @($cetLine, (New-Final 3 0 0 3)) }
+            @{ Name = 'the exact notice twice'; Code = 0; Want = $false; Lines = @($cetLine, $cetLine, (New-Final 1 0 2 3)) }
+            @{ Name = 'nothing ran'; Code = 0; Want = $false; Lines = @((New-Final 0 0 0 0)) }
+          )
+          foreach ($v in $vectors) {
+            if ((Test-LiveLog $v.Lines $v.Code) -ne $v.Want) { throw "Live log checker self-check failed: $($v.Name)" }
+          }
           # A native nonzero status must reach the checks below, not stop the script before the summary.
           $PSNativeCommandUseErrorActionPreference = $false
           .\stage\win64_acr_live.exe -- stage 2>&1 | Tee-Object -FilePath live.log
@@ -137,13 +192,8 @@ jobs:
           $lines = @(Get-Content -LiteralPath live.log)
           $notes = @($lines | Where-Object { $_ -match '^(\[SKIP\]|\[NOTE\]|\[FAIL\]|PASSED|FAILED|win64_acr_live:|  linker:|  sdk:)' })
           "### $env:OPT, $env:LINKER", '', '```text', $notes, '```' | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY
-          # Require all 55 live cases to pass with 0 failures (allowing 54 only when the runner itself
-          # lacks active CET shadow stacks and prints the exact fiber-abi/strict-cet skip notice).
-          $cetSkipped = ($lines -contains '[SKIP] fiber-abi/strict-cet: strict shadow stacks are not active on this machine')
-          $okAll = ($lines -match '^(PASSED|PASSED-WITH-SKIPS) win64_acr_live: 55 passed, 0 failed').Count -gt 0
-          $okNoCet = $cetSkipped -and (($lines -match '^PASSED-WITH-SKIPS win64_acr_live: 54 passed, 0 failed').Count -gt 0)
-          if ($code -ne 0 -or (-not $okAll -and -not $okNoCet)) {
-            throw "Live suite failed with status $code (expected 55 passed, 0 failed, or 54 with strict-cet hardware skip)"
+          if (-not (Test-LiveLog $lines $code)) {
+            throw "Live suite failed with status $code, or its final line does not account for the whole case table"
           }
       - name: Keep child output after a failure
         if: failure()

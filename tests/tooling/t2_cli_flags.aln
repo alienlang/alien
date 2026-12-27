@@ -3153,7 +3153,8 @@
   (let ((yml ".github/workflows/windows-acr.yml"))
     (vec name (cat "cp " yml " tests/yml_away; sed '" edit "' tests/yml_away > " yml) (cat "mv tests/yml_away " yml) want "")))
 
-;; Faults in the inputs of the Windows workflow, and a Windows-only fixture in the AArch64 runner.
+;; Faults in the inputs and the live suite check of the Windows workflow, and a Windows-only fixture in the
+;; AArch64 runner.
 (def- hyg-acr-yml-faults () -> (list (vec str))
   (let ((bad "is not the path of an ACR fixture") (yml "windows-acr.yml: input '") (a64 "tests/acr/run-acr-a64-tests.aln")
         (x64 "tests/acr/run-acr-tests.aln"))
@@ -3176,6 +3177,28 @@
         "windows-acr.yml: must build win64_acr_live exactly once as the live runner")
       (hyg-yml-fault "live runner also built as a test" "s|tests/acr/win64/win64_fiber_abi.aln$|&\\ntests/acr/win64/win64_acr_live.aln|"
         "windows-acr.yml: sources must not list win64_acr_live, which has its own build step")
+      ;; The runner owns the number of cases, and the workflow reads its counts instead. Each fault below takes
+      ;; one part of that check away, including the made-up logs it refuses on a Windows machine.
+      (hyg-yml-fault "case count hard-coded in the Windows workflow" "s|^name: Windows ACR live suite|& 51 passed|"
+        "windows-acr.yml: live suite check must not hard-code the number of cases, which the runner owns")
+      (hyg-yml-fault "case table size hard-coded in the Windows workflow" "s|$expected -eq 0|$expected -ne 51|"
+        "windows-acr.yml: live suite check must refuse failures in the counts exactly once")
+      (hyg-yml-fault "Windows workflow trusting passes the records do not show" "/$records -ne $passed/d"
+        "windows-acr.yml: live suite check must match those records against the passes it claims exactly once")
+      (hyg-yml-fault "Windows workflow counting the self-check as a case"
+        "s|runner self-check|runner|"
+        "windows-acr.yml: live suite check must count the case records in the log exactly once")
+      (hyg-yml-fault "Windows workflow accepting a skip it did not name" "s| -and $skipped -eq $cet||"
+        "windows-acr.yml: live suite check must make the counts add up, with the exact notice as the only skip exactly once")
+      (hyg-yml-fault "Windows workflow not needing the final line last" "/$final.Count -ne 1/d"
+        "windows-acr.yml: live suite check must need one final line, and need it last exactly once")
+      (hyg-yml-fault "Windows workflow losing the log that stops early" "/the suite stops early/d"
+        "windows-acr.yml: live suite check must keep its made-up log that stops early exactly once")
+      (hyg-yml-fault "Windows workflow ignoring the exit status of the real run" "s|Test-LiveLog $lines $code|Test-LiveLog $lines 0|"
+        "windows-acr.yml: live suite check must check the real log exactly once")
+      (hyg-yml-fault "Windows workflow loosening the shadow stack notice"
+        "s|strict shadow stacks are not active on this machine|shadow stacks are off|"
+        "windows-acr.yml: live suite check must name the one skip it accepts exactly once")
       (vec "missing Windows workflow" "mv .github/workflows/windows-acr.yml tests/yml_away" "mv tests/yml_away .github/workflows/windows-acr.yml"
            ".github/workflows/windows-acr.yml: missing, unreadable or not a regular file" "")
       (vec "Windows-only list in the Linux runner"
