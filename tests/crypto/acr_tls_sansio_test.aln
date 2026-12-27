@@ -223,6 +223,8 @@
                             (equal (tls/tlscryptoctx-hs-state ctx-rdy) "")
                             (equal (tls/tlspeerfacts-alpn pf) "http/1.1"))
                        (cat "S3 " label ": handshake done + hs-state empty + ALPN") acc))
+              (ok (chk (eq (tls/tlspeerfacts-kex-hybrid pf) (not (fx= kex-pol 2)))
+                       (cat "S3 " label ": a dropped ChangeCipherSpec leaves the hybrid key exchange noted") ok))
               ;; Client -> Server AppData
               (se1 ((tls/tlssansioportv2-seal-app port) ctx-rdy "REQ-1" (tls/tls-span-new 3 256) 256))
               (ctx2 (match se1 ((tls/TlsProgress p) (tls/tlsprogressres-ctx p)) (_ (error "se1"))))
