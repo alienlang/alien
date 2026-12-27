@@ -2,7 +2,7 @@
 ;;; Generates randomized open-phase load plans and table-driven store/seal/engine outcomes, drives the Typed Alien-S
 ;;; walker through the thin C bridge (ldw_walk), replays the same outcome table through the independent legacy C
 ;;; oracle (ldw_ref, a transcription of the retired adm_core.c plan), and compares results and request traces.
-;;; Built and run under ASan/UBSan by c_core_test_core_s_helpers.aln (c_core_test.aln).
+;;; Built and run under ASan/UBSan by c_core_test_core_s_helpers.aln (c_core_suite.aln).
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)

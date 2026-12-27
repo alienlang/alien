@@ -64,30 +64,60 @@
         ((s/starts-with (car xs) "[SHARD] ") (cons (car xs) (shard-lines (cdr xs))))
         (t (shard-lines (cdr xs)))))
 
-;; Items a JNI child completed, or -1 unless its one final shard line says exactly the shard its
-;; file name promises. File names alone can't prove which k/n really ran. A count above the pinned
-;; total of 233 is refused here, so the sum over eight children can't wrap around.
-(def- jni-child-items ((r (vec str))) -> i64 !io
-  (let* ((name (at r 0)) (lines (shard-lines (s/split-lines (at r 1))))
-         (k (if (and (s/starts-with name "jni_leaf_s_") (s/ends-with name "_test.aln") (fx= (len name) 21))
-              (sub name 11 12) ""))
-         (prefix (cat "[SHARD] jni_leaf_s_test " k "/8 items="))
+;; A suite cut into shards: its folder, its label, its wired files <prefix><k>_test.aln for k below n, and all its items.
+;; `n` is at most 10, so a shard number is one digit.
+(struct Sharded (folder str) (label str) (prefix str) (n i64) (total i64))
+
+;; The suites that run as shards. The totals are pinned here too, outside the suites' own coverage checks.
+(def- sharded-suites () -> (list Sharded)
+  (list (make-Sharded "engine_shards" "c_core_test" "c_core_test_" 8 31)
+        (make-Sharded "engine_shards" "seal_sdk_e2e_test" "seal_sdk_e2e_test_" 6 13)
+        (make-Sharded "jni_leaf" "jni_leaf_s_test" "jni_leaf_s_" 8 233)))
+
+;; The sharded suites of one folder.
+(def- folder-shards ((xs (list Sharded)) (folder str)) -> (list Sharded)
+  (cond ((null xs) nil)
+        ((equal (Sharded-folder (car xs)) folder) (cons (car xs) (folder-shards (cdr xs) folder)))
+        (t (folder-shards (cdr xs) folder))))
+
+;; The results of the children whose file name starts with prefix.
+(def- shard-results ((rs (list (vec str))) (prefix str)) -> (list (vec str))
+  (cond ((null rs) nil)
+        ((s/starts-with (at (car rs) 0) prefix) (cons (car rs) (shard-results (cdr rs) prefix)))
+        (t (shard-results (cdr rs) prefix))))
+
+;; Items a child completed, or -1 unless its one final shard line says exactly the shard its file name
+;; promises. File names alone can't prove which k/n really ran. A count above the pinned total is
+;; refused here, so the sum over the children can't wrap around.
+(def- child-items ((sd Sharded) (r (vec str))) -> i64 !io
+  (let* ((name (at r 0)) (lines (shard-lines (s/split-lines (at r 1)))) (at-k (len (Sharded-prefix sd)))
+         (k (if (and (s/ends-with name "_test.aln") (fx= (len name) (fx+ at-k 10))) (sub name at-k (fx+ at-k 1)) ""))
+         (prefix (cat "[SHARD] " (Sharded-label sd) " " k "/" (str (Sharded-n sd)) " items="))
          (count (if (and (fx= (len lines) 1) (s/digits-p k) (s/starts-with (car lines) prefix))
                   (sub (car lines) (len prefix) (len (car lines))) ""))
          (n (if (and (s/digits-p count) (fx<= (len count) 3)) (or (s/parse-pos-int count) 0) 0)))
-    (if (and (fx>= n 1) (fx<= n 233))
+    (if (and (fx>= n 1) (fx<= n (Sharded-total sd)))
       n
-      (progn (print (cat "[FAIL] AlienDB Mobile: " name " didn't complete exactly shard " k "/8 with 1 to 233 items")) -1))))
+      (progn (print (cat "[FAIL] AlienDB Mobile: " name " didn't complete exactly shard " k "/" (str (Sharded-n sd))
+                         " with 1 to " (str (Sharded-total sd)) " items")) -1))))
 
-;; Check every JNI child that ran, and the pinned total when all eight did. An empty list is the
-;; generic runner's explicit skip for a missing timeout, which it already reported.
-(def- check-jni-results ((rs (list (vec str))) (count i64) (total i64)) -> i64 !io
+;; Check every child of one sharded suite that ran, and the pinned total when all of them did. An empty
+;; list is the generic runner's explicit skip for a missing timeout, which it already reported.
+(def- check-shards ((sd Sharded) (rs (list (vec str))) (count i64) (total i64)) -> i64 !io
   (cond ((null rs)
-         (if (and (fx= count 8) (not (fx= total 233)))
-           (progn (print (cat "[FAIL] AlienDB Mobile: JNI shards completed " (str total) " items, not 233")) 1)
+         (if (and (fx= count (Sharded-n sd)) (not (fx= total (Sharded-total sd))))
+           (progn (print (cat "[FAIL] AlienDB Mobile: " (Sharded-label sd) " shards completed " (str total) " items, not "
+                              (str (Sharded-total sd)))) 1)
            0))
-        (t (let ((n (jni-child-items (car rs))))
-             (if (fx< n 0) 1 (check-jni-results (cdr rs) (fx+ count 1) (fx+ total n)))))))
+        (t (let ((n (child-items sd (car rs))))
+             (if (fx< n 0) 1 (check-shards sd (cdr rs) (fx+ count 1) (fx+ total n)))))))
+
+;; Check the children of every sharded suite of a folder: 0, or 1 when one of them fails.
+(def- check-folder ((sds (list Sharded)) (rs (list (vec str))) (rc i64)) -> i64 !io
+  (if (null sds)
+    rc
+    (let ((r (check-shards (car sds) (shard-results rs (Sharded-prefix (car sds))) 0 0)))
+      (check-folder (cdr sds) rs (if (fx= r 0) rc 1)))))
 
 ;; Run the suites of every folder in turn, natively or as wasm32 programs, and return the first nonzero exit code (0 when
 ;; all pass). A failing folder does not stop the later ones.
@@ -98,10 +128,11 @@
     (let* ((sub (car folders))
            (dir (if (equal sub "") "tests/db_mobile" (cat "tests/db_mobile/" sub)))
            (label (cat "AlienDB Mobile" (if (equal sub "") "" (cat " " sub)) (if wasm? " (wasm32)" "")))
+           (sds (folder-shards (sharded-suites) sub))
            (r (cond (wasm? (sr/run-wasm-suite-dir root dir label filt jobs flags))
-                     ((equal sub "jni_leaf")
+                     ((not (null sds))
                       (let ((out (sr/run-suite-dir-results root dir label filt jobs flags)))
-                        (if (fx= (car out) 0) (check-jni-results (cdr out) 0 0) (car out))))
+                        (if (fx= (car out) 0) (check-folder sds (cdr out) 0) (car out))))
                      (t (sr/run-suite-dir root dir label filt jobs flags)))))
       (run-folders root (cdr folders) wasm? filt jobs flags (if (fx= rc 0) r rc)))))
 
@@ -151,20 +182,25 @@
         (need (print (cat "[FAIL] " (lean-suite) ": Lean is required, but no trusted timeout command was found")) 1)
         (t (print (cat "[SKIP] " (lean-suite) ": timeout not found")) 0)))
 
-;; The JNI shard suites in a listing, in listing order.
-(def- jni-shards ((paths (list str))) -> (list str)
+;; The suites of a listing in folders of sharded suites, in listing order.
+(def- listed-shards ((paths (list str))) -> (list str)
   (cond ((null paths) nil)
-        ((s/starts-with (car paths) "jni_leaf/") (cons (car paths) (jni-shards (cdr paths))))
-        (t (jni-shards (cdr paths)))))
+        ((null (folder-shards (sharded-suites) (sh/dirname (car paths)))) (listed-shards (cdr paths)))
+        (t (cons (car paths) (listed-shards (cdr paths))))))
 
-;; True when the listing holds exactly JNI shards 0 through 7. The runner checks this from outside
-;; the folder, so a missing folder, a missing shard and an extra wrapper all fail here.
-(def- jni-shards-ok-p ((paths (list str))) -> bool
-  (equal (jni-shards paths)
-         (list "jni_leaf/jni_leaf_s_0_test.aln" "jni_leaf/jni_leaf_s_1_test.aln"
-               "jni_leaf/jni_leaf_s_2_test.aln" "jni_leaf/jni_leaf_s_3_test.aln"
-               "jni_leaf/jni_leaf_s_4_test.aln" "jni_leaf/jni_leaf_s_5_test.aln"
-               "jni_leaf/jni_leaf_s_6_test.aln" "jni_leaf/jni_leaf_s_7_test.aln")))
+;; The files that wire shards k to n-1 of one suite.
+(def- wired-files ((sd Sharded) (k i64)) -> (list str)
+  (if (fx>= k (Sharded-n sd)) nil
+    (cons (cat (Sharded-folder sd) "/" (Sharded-prefix sd) (str k) "_test.aln") (wired-files sd (fx+ k 1)))))
+
+;; The files that wire every shard of the suites given.
+(def- all-wired ((sds (list Sharded))) -> (list str)
+  (if (null sds) nil (append (wired-files (car sds) 0) (all-wired (cdr sds)))))
+
+;; True when the listing holds exactly the wired shards. The runner checks this from outside the
+;; folders, so a missing folder, a missing shard and an extra wrapper all fail here.
+(def- shards-ok-p ((paths (list str))) -> bool
+  (equal (s/sort-strings (listed-shards paths)) (s/sort-strings (all-wired (sharded-suites)))))
 
 ;; Run the native suites, then the Lean mutants, then the wasm32 pass; stop at the first failure.
 (def- run-selected ((root str) (opts (map str any)) (native-only bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -174,8 +210,8 @@
          (listing (tt/suites (sh/path-join root "tests/db_mobile") (lambda ((p str)) -> bool (s/ends-with p "_test.aln"))
                              (support-folders) nil))
          (broken (fx+ (tt/report "AlienDB Mobile: tests/db_mobile" (cdr listing))
-                      (if (jni-shards-ok-p (car listing)) 0
-                        (progn (print "[FAIL] AlienDB Mobile: jni_leaf must hold exactly shards 0 through 7") 1))))
+                      (if (shards-ok-p (car listing)) 0
+                        (progn (print "[FAIL] AlienDB Mobile: engine_shards and jni_leaf must hold exactly their wired shards") 1))))
          (found (s/sort-strings (map-keys (matching-folders (car listing) filt (make-map)))))
          (lean-only (and lean-p (null found)))
          ;; Without a match, the runner of the directory itself reports the failure.

@@ -1,0 +1,30 @@
+;;; tests/db_mobile/engine_shards/engine_shard_wrapper.aln -- The one place that turns a suite and a shard number into a
+;;; --shard argument. Each wrapper passes its number as a value, and this function derives the file name from it, so a
+;;; wrong argument can't hide behind a comment.
+(module engine_shard_wrapper
+  (import sh :as sh)
+  (import str :as s)
+  (export run-shard)
+
+  ;; Write a child stream unless it's empty. Stderr loses one trailing newline first, since print-err puts it back.
+  (def- relay ((out str) (err str)) -> i64 !io
+    (if (equal out "") 0 (write-stdout out))
+    (if (equal err "") 0 (print-err (s/rstrip-nl err)))
+    0)
+
+  ;; Run shard k of tests/db_mobile/<suite>_suite.aln, wired as <label>_<k>_test.aln with n shards, and end with its status.
+  (def run-shard ((suite str) (label str) (k i64) (n i64)) -> i64 (!io !fs-ro !exec)
+    (let ((script (sh/getenv "ALIEN_SCRIPT_PATH")) (shard (cat (str k) "/" (str n))))
+      (cond
+        ((null script) (print (cat "[FAIL] " label " shard " shard ": ALIEN_SCRIPT_PATH is unset")) 1)
+        ((not (equal (sh/basename script) (cat label "_" (str k) "_test.aln")))
+         (print (cat "[FAIL] " label ": " (sh/basename script) " asked for shard " shard)) 1)
+        (t
+         (let* ((root (sh/dirname (sh/dirname (sh/dirname (sh/dirname script)))))
+                (r (sh/exec-cmd (list (sh/path-join root "build/alien-run")
+                                      "--lib-dir" (sh/path-join root "lib")
+                                      (sh/path-join root (cat "tests/db_mobile/" suite "_suite.aln"))
+                                      "--shard" shard)
+                                nil)))
+           (relay (at r 1) (at r 2))
+           (at r 0)))))))

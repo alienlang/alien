@@ -1,0 +1,8 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/engine_shards/seal_sdk_e2e_test_3_test.aln -- Shard 3 of 6 of seal_sdk_e2e_suite.aln: two of the ten adapter mutants.
+;;; Running seal_sdk_e2e_suite.aln without --shard still does the whole suite in order.
+
+(import engine_shard_wrapper :as w)
+
+;; Entry point: run this shard.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec) (w/run-shard "seal_sdk_e2e" "seal_sdk_e2e_test" 3 6))

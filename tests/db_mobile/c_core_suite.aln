@@ -1,16 +1,21 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/c_core_test.aln -- Native C11 conformance, POSIX fault-injection & multi-profile integration runner.
+;;; tests/db_mobile/c_core_suite.aln -- Native C11 conformance, POSIX fault-injection & multi-profile integration runner.
 ;;; Compiles and runs:
 ;;; (1) tests/db_mobile/c_core/c_store_conformance_suite.aln (+ thin C shim) with strict C11 and best sanitizer.
 ;;; (2) tests/db_mobile/c_core/posix_fault_suite.aln with -DADM_TEST_FAULT_INJECT (ENOSPC, short writes, fsync EIO,
 ;;;     corrupt manifest fallback, orphan/truncated log recovery, and fork/SIGKILL crash suite).
 ;;; (3) tests/db_mobile/c_core/c_core_integration_suite.aln (+ thin C shim) linked against profile_core_native.o,
 ;;;     profile_search_native.o, and profile_full_native.o on x86-64 Linux, plus cross-profile rejection check.
+;;;
+;;; Run without arguments this is the whole suite, in order. The wired engine_shards/c_core_test_<k>_test.aln suites each
+;;; ask for one --shard k/8 instead, so the directory runner puts them beside each other, each with its own work directory,
+;;; process group and deadline.
 
 (import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import san_probe :as sp)
+(import shard_plan :as shard)
 (import wipe_probe_fixtures :as wipe)
 (import c_core_test_core_s_helpers :as cs)
 (import c_core_test_native_policy :as native)
@@ -199,12 +204,14 @@
          (rc (sh/exec-cmd (list cc "-std=c11" "-O1" "-Werror" flag src "-o" bin) "")))
     (if (fx= (at rc 0) 0) (list flag) nil)))
 
-;; Compile each Typed Alien-S module in ms for host target tgt into wd; return nil on success else first stderr.
+;; Compile each Typed Alien-S module in ms for host target tgt into wd, with the C header that the walk and RPC shims
+;; include; return nil on success else first stderr.
 (def- compile-alien-s-all ((alien-bin str) (root str) (wd str) (tgt str) (ms (list (vec str)))) -> (? str) !exec
   (if (null ms)
     nil
     (let* ((m (car ms))
            (rc (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--emit-header" (sh/path-join wd (at m 3))
                                   "--file" (sh/path-join root (at m 1))
                                   "--out-obj" (sh/path-join wd (at m 2))) "")))
       (if (fx= (at rc 0) 0) (compile-alien-s-all alien-bin root wd tgt (cdr ms)) (at rc 2)))))
@@ -305,17 +312,27 @@
           (c11-link-run (append link-cc (append link-in link-fl)) env (list exe)
                         (cat name " compile") (cat name " run") pass-tag ""))))))
 
-;; Compile one profile_*_native.aln object and link c_core_integration_suite.o (+ shim) against it.
+;; Compile lib/db_mobile/profile_<prof>_native.aln into wd unless an earlier item of this shard did, and return the object.
+(def- ensure-profile ((root str) (wd str) (prof str)) -> (? str) (!io !fs-ro !exec)
+  (let ((obj (sh/path-join wd (cat "profile_" prof "_native.o"))))
+    (if (sh/file-p obj)
+      obj
+      (try-cmd (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--target" "x86-64-linux" "--strict-types"
+                                          "--strict-c-abi" "-O1" "--lib")
+                                    (append (if (equal prof "seal") (list "--lib-prefix" "adm_seal_") nil)
+                                            (list "--lib-dir" (sh/path-join root "lib") "--file"
+                                                  (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" prof "_native.aln")))
+                                                  "--out-obj" obj))) "")
+               (cat "profile_" prof "_native.o compile") nil obj))))
+
+;; Link c_core_integration_suite.o (+ shim) against one engine profile.
 (def- build-profile-exe ((root str) (wd str) (cc str) (hc-obj str) (int-obj str) (prof str)) -> (? str)
       (!io !fs-ro !exec)
   (let* ((core-dir (sh/path-join root "ext/db_mobile/core"))
-         (obj (sh/path-join wd (cat "profile_" prof "_native.o")))
-         (exe (sh/path-join wd (cat "c_core_integration_" prof)))
-         (src-aln (sh/path-join root (mp/locate root (cat "lib/db_mobile/profile_" prof "_native.aln")))))
-    (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux" "--strict-types"
-                                "--strict-c-abi" "-O1" "--lib" "--lib-dir" (sh/path-join root "lib")
-                                "--file" src-aln "--out-obj" obj) "")
-             (cat "profile_" prof "_native.o compile") nil
+         (obj (ensure-profile root wd prof))
+         (exe (sh/path-join wd (cat "c_core_integration_" prof))))
+    (if (null obj)
+      nil
       ;; The core, search and full binaries differ only in the profile object: build the C sources once.
       (let* ((c-objs (shared-c-objs wd "c_int"
                                     (c11-cmd cc core-dir (list "-O1" "-g") (list "-DADM_ENABLE_TEST_HOOKS"))
@@ -362,12 +379,7 @@
                                        "tests/db_mobile/c_core/posix_fault_matrix_suite.aln")))
     (if (null suite-obj)
       1
-      (try-cmd (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "x86-64-linux" "--strict-types"
-                                  "--strict-c-abi" "-O1" "--lib" "--lib-prefix" "adm_seal_"
-                                  "--lib-dir" (sh/path-join root "lib")
-                                  "--file" (sh/path-join root "lib/db_mobile/profile_seal_native.aln")
-                                  "--out-obj" seal-obj) "")
-               "profile_seal_native.o compile" 1
+      (progn
         (if (null ubsan-fl) (print "[SKIP] posix_fault_crash_matrix trapping UBSan: compiler support not found") nil)
         (let* ((srcs (append (map-root-paths root (list "ext/db_mobile/core/adm_store_posix.c"
                                                         "ext/db_mobile/core/adm_core.c"
@@ -382,37 +394,26 @@
                         "[PASS] posix_fault_test (381 checks, 0 failures)"
                         "[PASS] posix_fault_crash_matrix: "))))))
 
-;; Build and execute core, search, cross-profile rejection, full integration, R2 white-box, and crash-matrix suites.
+;; Build and execute the core, search, cross-profile rejection and full integration suites.
 (def- run-integration ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
-    (if (not (equal arch "x86_64"))
-      (progn (print "[SKIP] c_core_integration_test: x86_64 host unavailable") 0)
-      (let ((int-obj (compile-suite-obj root wd "c_core_integration_suite"
-                                        "tests/db_mobile/c_core/c_core_integration_suite.aln")))
-        (if (null int-obj)
+  (let ((int-obj (compile-suite-obj root wd "c_core_integration_suite"
+                                    "tests/db_mobile/c_core/c_core_integration_suite.aln")))
+    (if (null int-obj)
+      1
+      (let ((core-exe (build-profile-exe root wd cc hc-obj int-obj "core"))
+            (srch-exe (build-profile-exe root wd cc hc-obj int-obj "search"))
+            (full-exe (build-profile-exe root wd cc hc-obj int-obj "full")))
+        (if (or (null core-exe) (null srch-exe) (null full-exe))
           1
-          (let ((core-exe (build-profile-exe root wd cc hc-obj int-obj "core"))
-                (srch-exe (build-profile-exe root wd cc hc-obj int-obj "search"))
-                (full-exe (build-profile-exe root wd cc hc-obj int-obj "full")))
-            (if (or (null core-exe) (null srch-exe) (null full-exe))
-              1
-              (let ((keep-dir (sh/path-join wd "search_keep")))
-                (sh/mkdir-p keep-dir)
-                (run-steps
-                  (exec-pass-check nil (list core-exe) "integration-core" "[PASS] c_core_integration_test" "")
-                  (exec-pass-check nil (list srch-exe "--keep-root" keep-dir)
-                                   "integration-search" "[PASS] c_core_integration_test" "")
-                  (exec-pass-check nil (list core-exe "--expect-reject" keep-dir "search_e2e_db")
-                                   "integration-core-rejects-search" "[PASS] c_core_integration_test" "")
-                  (exec-pass-check nil (list full-exe) "integration-full" "[PASS] c_core_integration_test" "")
-                  (run-r2-whitebox root wd cc hc-obj)
-                  (run-fault-crash-matrix root wd cc hc-obj)
-                  (run-wave5a-fence-check root wd cc hc-obj)
-                  (run-wave5a-wipe-check root wd cc hc-obj)
-                  (rot/run-w11m-rot-check root wd cc hc-obj)
-                  (rot/run-w12v-scan-check root wd cc hc-obj)
-                  (run-w6a-r3-cabi-check root wd cc)
-                  (native/run-native-policy-checks root wd cc))))))))))
+          (let ((keep-dir (sh/path-join wd "search_keep")))
+            (sh/mkdir-p keep-dir)
+            (run-steps
+              (exec-pass-check nil (list core-exe) "integration-core" "[PASS] c_core_integration_test" "")
+              (exec-pass-check nil (list srch-exe "--keep-root" keep-dir)
+                               "integration-search" "[PASS] c_core_integration_test" "")
+              (exec-pass-check nil (list core-exe "--expect-reject" keep-dir "search_e2e_db")
+                               "integration-core-rejects-search" "[PASS] c_core_integration_test" "")
+              (exec-pass-check nil (list full-exe) "integration-full" "[PASS] c_core_integration_test" ""))))))))
 
 ;; Shared FFI c-string, buffer-free, and fault-offset helpers embedded into Pure-Alien C-ABI drivers.
 (def- aln-drv-cstr-prelude () -> str
@@ -1797,6 +1798,8 @@
          (shdr (sh/path-join wd "adm_store_leaf_s.h"))
          (phdr (sh/path-join wd "adm_store_posix_leaf_s.h"))
          (cshdr (sh/path-join wd "adm_core_s.h"))
+         ;; Check the headers emitted here, not those of the setup.
+         (_h (sh/exec-cmd (list "rm" "-f" "--" hdr shdr phdr cshdr) ""))
          (specs (list (vec "x86-64-linux" nil 62 0)
                       (vec "aarch64-linux" nil 183 0)
                       (vec "aarch64-linux-android" (list "--android-api" "28") 183 0)
@@ -1942,65 +1945,152 @@
     (print (s/rstrip-nl (at r 1)))
     (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] adm_abi_check: " (at r 2))) 1))))
 
-;; Run a table of #(name linux-only srcs-rel extra-defs extra-link) C11 no-engine unit suites.
-(def- run-c-unit-specs ((root str) (wd str) (cc str) (hc-obj str) (os str)
-                        (specs (list (vec any)))) -> i64 (!io !fs !fs-ro !exec)
-  (if (null specs)
-    0
-    (let* ((sp (car specs))
-           (name (at sp 0))
-           (rc (if (and (at sp 1) (not (equal os "Linux")))
-                 (progn (print (cat "[SKIP] " name ": Linux ELF --wrap unavailable")) 0)
-                 (run-c-unit root wd cc hc-obj name (at sp 2) (at sp 3) (at sp 4)))))
-      (if (fx= rc 0) (run-c-unit-specs root wd cc hc-obj os (cdr specs)) rc))))
+;; Every work item in order with the shard that owns it, weighed by measured time. The seven leaf targets, the mutants of the
+;; walks and the engine profiles cost most. A shard compiles for itself the host codec, the host leaves and the profiles its
+;; items link, because independent processes can't safely share a work directory.
+(def- plan () -> (list (pair str i64))
+  (list (cons "abi" 0) (cons "leaf-targets" 0) (cons "names" 0) (cons "walk:load" 0) (cons "walk:ckpt persist" 0)
+        (cons "walk:rotate walk" 2) (cons "walk:open scan" 1) (cons "walk:durable" 1) (cons "walk:vector" 1)
+        (cons "rpc" 2) (cons "persist-wipe" 2) (cons "adrs-step" 2) (cons "crc32c" 2) (cons "destroy-name" 2)
+        (cons "unit:c_store_conformance_test" 3) (cons "unit:c_store_wrap_test" 3) (cons "unit:posix_fault_test" 5)
+        (cons "unit:c_hostile_fuzz_test" 3) (cons "planted" 3) (cons "libfuzzer" 5)
+        (cons "integration" 4) (cons "r2-mmap" 5) (cons "crash-matrix" 5) (cons "fence" 5)
+        (cons "wipe" 6) (cons "rotation" 6) (cons "log-scan" 6) (cons "r3-cabi" 6)
+        (cons "policy:revoke" 7) (cons "policy:vector" 6) (cons "policy:select" 7)))
 
-;; CLI entrypoint: preflight cc, run conformance + fault-injection + multi-profile integration suites.
+;; How many shards the wired suites use.
+(def- shard-count () -> i64 8)
+
+;; Everything the suite must do, pinned independently of the assignment above, so that renaming or dropping an item there
+;; fails the coverage check.
+(def- pinned-items () -> (list str)
+  (list "abi" "leaf-targets" "names" "walk:load" "walk:ckpt persist" "walk:rotate walk" "walk:open scan" "walk:durable"
+        "walk:vector" "rpc" "persist-wipe" "adrs-step" "crc32c" "destroy-name" "unit:c_store_conformance_test"
+        "unit:c_store_wrap_test" "unit:posix_fault_test" "unit:c_hostile_fuzz_test" "planted" "libfuzzer" "integration"
+        "r2-mmap" "crash-matrix" "fence" "wipe" "rotation" "log-scan" "r3-cabi" "policy:revoke" "policy:vector"
+        "policy:select"))
+
+;; The planted faults link the suite objects of the two units before them.
+(def- bundles () -> (list (list str))
+  (list (list "unit:c_store_conformance_test" "unit:c_store_wrap_test" "planted")))
+
+;; Sources, defines and link flags of one C11 no-engine unit suite as #(name linux-only srcs-rel extra-defs extra-link).
+(def- unit-spec ((name str)) -> (? (vec any))
+  (cond
+    ((equal name "c_store_conformance_test")
+     (vec name nil (list "tests/db_mobile/c_core/c_store_conformance_suite.aln"
+                         "tests/db_mobile/c_core/adm_test_posix_shim.c"
+                         "tests/db_mobile/c_core/c_store_conformance_shim.c")
+          nil nil))
+    ((equal name "c_store_wrap_test")
+     (vec name t (list "tests/db_mobile/c_core/c_store_wrap_suite.aln"
+                       "tests/db_mobile/c_core/adm_test_posix_shim.c"
+                       "tests/db_mobile/c_core/c_store_wrap_shim.c")
+          nil (list "-Wl,--wrap=fstatat" "-Wl,--wrap=syscall" "-Wl,--wrap=pread")))
+    ((equal name "posix_fault_test")
+     (vec name nil (list "tests/db_mobile/c_core/posix_fault_suite.aln"
+                         "tests/db_mobile/c_core/adm_test_posix_shim.c"
+                         "tests/db_mobile/c_core/posix_fault_test.c")
+          (list "-DADM_TEST_FAULT_INJECT") nil))
+    ((equal name "c_hostile_fuzz_test")
+     (vec name nil (list "tests/db_mobile/c_core/c_hostile_fuzz_suite.aln"
+                         "tests/db_mobile/c_core/adm_test_posix_shim.c")
+          nil nil))
+    (t nil)))
+
+;; Run one C11 no-engine unit suite: 0 when it passed, 1 when this host can't run it, -1 when it failed.
+(def- run-unit-item ((root str) (wd str) (cc str) (hc-obj str) (os str) (name str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((sp (unit-spec name)))
+    (cond
+      ((null sp) (print-err (cat "[FAIL] c_core_test: unknown unit " name)) -1)
+      ((and (at sp 1) (not (equal os "Linux"))) (print (cat "[SKIP] " name ": Linux ELF --wrap unavailable")) 1)
+      ((fx= (run-c-unit root wd cc hc-obj name (at sp 2) (at sp 3) (at sp 4)) 0) 0)
+      (t -1))))
+
+;; Turn the status of a check, 0 or a failure, into an item result, 0 or -1.
+(def- passed ((rc i64)) -> i64 (if (fx= rc 0) 0 -1))
+
+;; True when every named engine profile is built in wd.
+(def- profiles-ok-p ((root str) (wd str) (profs (list str))) -> bool (!io !fs-ro !exec)
+  (or (null profs) (and (not (null (ensure-profile root wd (car profs)))) (profiles-ok-p root wd (cdr profs)))))
+
+;; The engine profiles that an item links, or nil for an item that links none. "integration" builds its own three.
+(def- item-profiles ((name str)) -> (list str)
+  (cond ((or (equal name "r2-mmap") (equal name "fence")) (list "core"))
+        ((equal name "crash-matrix") (list "core" "seal"))
+        ((or (equal name "wipe") (equal name "rotation") (equal name "log-scan")) (list "full" "seal"))
+        ((or (equal name "r3-cabi") (s/starts-with name "policy:")) (list "full"))
+        (t nil)))
+
+;; Run one item that needs a native engine profile, which only an x86-64 host builds.
+(def- run-engine-item ((root str) (wd str) (cc str) (hc-obj str) (name str)) -> i64 (!io !fs !fs-ro !exec)
+  (cond
+    ((not (equal (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)) "x86_64"))
+     (print (cat "[SKIP] c_core_integration_test (" name "): x86_64 host unavailable")) 1)
+    ((not (profiles-ok-p root wd (item-profiles name))) -1)
+    ((equal name "integration") (passed (run-integration root wd cc hc-obj)))
+    ((equal name "r2-mmap") (passed (run-r2-whitebox root wd cc hc-obj)))
+    ((equal name "crash-matrix") (passed (run-fault-crash-matrix root wd cc hc-obj)))
+    ((equal name "fence") (passed (run-wave5a-fence-check root wd cc hc-obj)))
+    ((equal name "wipe") (passed (run-wave5a-wipe-check root wd cc hc-obj)))
+    ((equal name "rotation") (passed (rot/run-w11m-rot-check root wd cc hc-obj)))
+    ((equal name "log-scan") (passed (rot/run-w12v-scan-check root wd cc hc-obj)))
+    ((equal name "r3-cabi") (passed (run-w6a-r3-cabi-check root wd cc)))
+    ((s/starts-with name "policy:") (passed (native/run-native-policy root wd cc (sub name 7 (len name)))))
+    (t (print-err (cat "[FAIL] c_core_test: unknown work item " name)) -1)))
+
+;; Run one item by name: 0 when it passed, 1 when it was skipped, -1 when it failed.
+(def- run-item ((root str) (wd str) (cc str) (hc-obj str) (os str) (name str)) -> i64 (!io !fs !fs-ro !exec)
+  (cond
+    ((equal name "abi") (passed (run-abi-check root cc)))
+    ((equal name "leaf-targets") (passed (run-leaf-s-6target-check root wd cc)))
+    ((equal name "names") (passed (cs/run-core-s-name-check root wd cc hc-obj)))
+    ((s/starts-with name "walk:")
+     (passed (cs/run-core-s-walk root wd cc (native/host-alien-target) (sub name 5 (len name)))))
+    ((equal name "rpc") (passed (cs/run-rpc-checks root wd cc (native/host-alien-target))))
+    ((equal name "persist-wipe") (passed (cs/run-core-s-persist-wipe-check root wd cc)))
+    ((equal name "adrs-step") (passed (run-hc-adrs-step-check root wd cc hc-obj)))
+    ((equal name "crc32c") (passed (run-hc-crc32c-check root wd cc hc-obj)))
+    ((equal name "destroy-name") (passed (run-wave5a-store-check root wd cc hc-obj)))
+    ((s/starts-with name "unit:") (run-unit-item root wd cc hc-obj os (sub name 5 (len name))))
+    ((equal name "planted")
+     (if (equal os "Linux")
+       (passed (run-planted-memory-check root wd cc hc-obj))
+       (progn (print "[SKIP] planted memory faults: Linux ELF --wrap unavailable") 1)))
+    ((equal name "libfuzzer") (passed (run-libfuzzer-smoke root wd cc hc-obj)))
+    (t (run-engine-item root wd cc hc-obj name))))
+
+;; Print the completion record or the failure of a shard and return its status.
+(def- finish ((r (pair i64 str))) -> i64 !io
+  (if (fx= (car r) 0) (print (cdr r)) (print-err (cdr r)))
+  (car r))
+
+;; Run shard k of n in a private work directory.
+(def- run-shard ((root str) (cc str) (k i64) (n i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((wd (sh/mktemp-dir "dbm-c-core"))
+         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (hc-obj (build-host-codec-obj root wd))
+         (rc (if (null hc-obj)
+               1
+               (finish (shard/run-shard-items "c_core_test" (plan) k n
+                         (lambda ((name str)) -> i64 (run-item root wd cc hc-obj os name)))))))
+    (sh/rm-rf wd)
+    rc))
+
+;; CLI entrypoint: check the plan, preflight cc, and run the whole suite or the --shard k/8 asked for.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
-         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
-    (if (null root)
-      (progn (print-err "[FAIL] c_core_test: run from Alien checkout") (print 1) 1)
-      (let ((cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc"))))
-        (if (null cc)
-          (progn (print "[SKIP] c_core_test: no C compiler found") (print 0) 0)
-          (let* ((wd (sh/mktemp-dir "dbm-c-core"))
-                 (os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
-                 (hc-obj (build-host-codec-obj root wd))
-                 (units (list (vec "c_store_conformance_test" nil
-                                   (list "tests/db_mobile/c_core/c_store_conformance_suite.aln"
-                                         "tests/db_mobile/c_core/adm_test_posix_shim.c"
-                                         "tests/db_mobile/c_core/c_store_conformance_shim.c")
-                                   nil nil)
-                              (vec "c_store_wrap_test" t
-                                   (list "tests/db_mobile/c_core/c_store_wrap_suite.aln"
-                                         "tests/db_mobile/c_core/adm_test_posix_shim.c"
-                                         "tests/db_mobile/c_core/c_store_wrap_shim.c")
-                                   nil (list "-Wl,--wrap=fstatat" "-Wl,--wrap=syscall" "-Wl,--wrap=pread"))
-                              (vec "posix_fault_test" nil
-                                   (list "tests/db_mobile/c_core/posix_fault_suite.aln"
-                                         "tests/db_mobile/c_core/adm_test_posix_shim.c"
-                                         "tests/db_mobile/c_core/posix_fault_test.c")
-                                   (list "-DADM_TEST_FAULT_INJECT") nil)
-                              (vec "c_hostile_fuzz_test" nil
-                                   (list "tests/db_mobile/c_core/c_hostile_fuzz_suite.aln"
-                                         "tests/db_mobile/c_core/adm_test_posix_shim.c")
-                                   nil nil)))
-                 (r3 (if (null hc-obj)
-                       1
-                       (run-steps
-                         (run-abi-check root cc)
-                         (run-leaf-s-6target-check root wd cc)
-                         (cs/run-core-s-name-check root wd cc hc-obj)
-                         (cs/run-core-s-walk-checks root wd cc (native/host-alien-target))
-                         (run-hc-adrs-step-check root wd cc hc-obj)
-                         (run-hc-crc32c-check root wd cc hc-obj)
-                         (run-wave5a-store-check root wd cc hc-obj)
-                         (run-c-unit-specs root wd cc hc-obj os-name units)
-                         (if (equal os-name "Linux")
-                           (run-planted-memory-check root wd cc hc-obj)
-                           (progn (print "[SKIP] planted memory faults: Linux ELF --wrap unavailable") 0))
-                         (run-libfuzzer-smoke root wd cc hc-obj)
-                         (run-integration root wd cc hc-obj)))))
-            (sh/rm-rf wd)
-            (print r3)
-            r3))))))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (sel (shard/parse-shard (cdr (sys-argv)) (shard-count)))
+         (cc (or (sh/sys-which "cc") (sh/sys-which "clang") (sh/sys-which "gcc")))
+         (rc (cond
+               ((null sel) (print-err "[FAIL] c_core_test: usage: c_core_suite.aln [--shard k/8] with 0 <= k < 8") 1)
+               ((null root) (print-err "[FAIL] c_core_test: run from Alien checkout") 1)
+               ((not (shard/plan-ok-p (plan) (shard-count) (pinned-items) (bundles)))
+                (print-err "[FAIL] c_core_test: the shards don't cover the pinned items exactly once") 1)
+               ((null cc)
+                (print "[SKIP] c_core_test: no C compiler found")
+                (finish (shard/run-shard-items "c_core_test" (plan) (car sel) (cdr sel) (lambda ((name str)) -> i64 1))))
+               (t (run-shard root cc (car sel) (cdr sel))))))
+    (print rc)
+    rc))

@@ -6,7 +6,7 @@
 ;;; open_inspect_suspect_batch, open_phase_begin_and_load tail, and open_phase_end calling the real
 ;;; adm_s_open_flow_plan leaf), and compares results, request traces, max log sequences, max checkpoint ids, and
 ;;; has-more verdicts.
-;;; Built and run under ASan/UBSan by c_core_test_core_s_helpers.aln (c_core_test.aln).
+;;; Built and run under ASan/UBSan by c_core_test_core_s_helpers.aln (c_core_suite.aln).
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)

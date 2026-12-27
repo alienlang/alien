@@ -1,4 +1,4 @@
-/* Faults of an engine in the memory that it lends to the Alien fakes of two suites, planted at the C boundary. c_core_test.aln
+/* Faults of an engine in the memory it lends to the Alien fakes of two suites, planted at the C boundary. c_core_suite.aln
  * links this with --wrap and requires a report of each. ADM_PLANT: 1 memory of a function that has returned, 2 freed memory, 3 a
  * block that is one byte short (ASan); 4 a command with 4 unwritten bytes (Memcheck); 5 a misaligned pointer (will-write); 0 nothing. */
 #include "adm_core.h"

@@ -1,0 +1,66 @@
+;;; tests/tooling/shard_plan_test.aln -- Work lists that cover their pinned items exactly once, and plans that must not.
+;;; Run with: build/alien --lib-dir lib --strict-types --caps none --file tests/tooling/shard_plan_test.aln --run main
+
+(import shard_plan :as sp)
+
+;; Four items on three shards, "b" and "c" together.
+(def- plan () -> (list (pair str i64)) (list (cons "a" 1) (cons "b" 0) (cons "c" 0) (cons "d" 2)))
+(def- pinned () -> (list str) (list "a" "b" "c" "d"))
+(def- bundles () -> (list (list str)) (list (list "b" "c")))
+
+;; True when a plan is refused for three shards.
+(def- bad ((p (list (pair str i64)))) -> bool (not (sp/plan-ok-p p 3 (pinned) (bundles))))
+
+;; Shard k of n when the item `broken` fails and "b" is skipped.
+(def- run ((k i64) (n i64) (broken str)) -> (pair i64 str)
+  (sp/run-shard-items "t" (plan) k n
+    (lambda ((name str)) -> i64 (cond ((equal name broken) -1) ((equal name "b") 1) (t 0)))))
+
+;; The number i counts from, of the first check in xs that fails, or 0.
+(def- first-bad ((xs (list bool)) (i i64)) -> i64
+  (cond ((null xs) 0) ((car xs) (first-bad (cdr xs) (fx+ i 1))) (t i)))
+
+;; The number of the first check that fails, or 0.
+(def- failed () -> i64
+  (first-bad
+    (list
+      ;; Only no arguments and --shard k/n with the wired n select anything.
+      (equal (sp/parse-shard nil 3) (cons 0 1))
+      (equal (sp/parse-shard (list "--shard" "0/3") 3) (cons 0 3))
+      (equal (sp/parse-shard (list "--shard" "2/3") 3) (cons 2 3))
+      (null (sp/parse-shard (list "--shard" "3/3") 3))
+      (null (sp/parse-shard (list "--shard" "0/1") 3))
+      (null (sp/parse-shard (list "--shard" "1/4") 3))
+      (null (sp/parse-shard (list "--shard" "-1/3") 3))
+      (null (sp/parse-shard (list "--shard" "x/3") 3))
+      (null (sp/parse-shard (list "--shard" "1") 3))
+      (null (sp/parse-shard (list "--shard") 3))
+      (null (sp/parse-shard (list "--shard" "1/3" "x") 3))
+      (null (sp/parse-shard (list "1/3") 3))
+      ;; A shard keeps plan order, and one shard owns everything.
+      (equal (sp/shard-items (plan) 0 3) (list "b" "c"))
+      (equal (sp/shard-items (plan) 2 3) (list "d"))
+      (equal (sp/shard-items (plan) 0 1) (pinned))
+      (sp/plan-ok-p (plan) 3 (pinned) (bundles))
+      ;; A dropped, renamed, added, repeated or reordered item, an item without a shard, an idle shard and a split bundle fail.
+      (bad (cdr (plan)))
+      (bad (cons (cons "z" 1) (cdr (plan))))
+      (bad (cons (cons "z" 1) (plan)))
+      (bad (cons (cons "a" 0) (plan)))
+      (bad (reverse (plan)))
+      (bad (list (cons "a" 1) (cons "b" 0) (cons "c" 0) (cons "d" 3)))
+      (bad (list (cons "a" -1) (cons "b" 0) (cons "c" 0) (cons "d" 2)))
+      (bad (list (cons "a" 0) (cons "b" 0) (cons "c" 0) (cons "d" 2)))
+      (bad (list (cons "a" 0) (cons "b" 1) (cons "c" 0) (cons "d" 2)))
+      (not (sp/plan-ok-p (plan) 3 (pinned) (list (list "a" "gone"))))
+      (not (sp/plan-ok-p (list (cons "a" 0) (cons "a" 1)) 2 (list "a" "a") nil))
+      ;; Every item of the shard runs, a skip counts as done, and a failure ends the shard without a record.
+      (equal (run 0 3 "") (cons 0 "[SHARD] t 0/3 items=2"))
+      (equal (run 0 1 "") (cons 0 "[SHARD] t 0/1 items=4"))
+      (equal (run 0 1 "c") (cons 1 "[FAIL] t 0/1 stopped after 2 of 4 items"))
+      (equal (run 2 3 "d") (cons 1 "[FAIL] t 2/3 stopped after 0 of 1 items")))
+    1))
+
+;; Entry point: SHARD_PLAN_OK, or which check failed.
+(def main () -> str
+  (let ((n (failed))) (if (fx= n 0) "SHARD_PLAN_OK" (cat "[FAIL] shard_plan check " (str n)))))

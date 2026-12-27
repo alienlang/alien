@@ -3,7 +3,7 @@
 (module c_core_test_native_policy
   (import sh :as sh)
   (import str :as s)
-  (export host-alien-target run-native-policy-checks)
+  (export host-alien-target run-native-policy)
 
   ;; Resolve the Alien --target triple for the current host OS and architecture.
   (def host-alien-target () -> str !exec
@@ -588,16 +588,15 @@
           (vec "(if (!= direct 0) -15 -4)) 0 (call-leaf adm_s_map_status 2 rc)"
                "(if (!= direct 0) -15 -4)) 0 rc" "81")))
 
-  ;; Run native policy fixtures after the C core integration suite has built the engine and leaves.
-  (def run-native-policy-checks ((root str) (wd str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
-    (let* ((core (read-file (sh/path-join root "ext/db_mobile/core/adm_core.c")))
-           (r (run-policy-probe root wd cc "revoke" (revoke-probe core)
-                                (revoke-leaf-mutants) (revoke-adapter-mutants) nil))
-           (v (if (fx= r 0)
-                (run-policy-probe root wd cc "vector" (vector-probe core)
-                                  (vector-leaf-mutants) (vector-adapter-mutants) nil)
-                r)))
-      (if (fx= v 0)
-        (run-policy-probe root wd cc "select" (select-probe core)
-                          (select-leaf-mutants) (select-adapter-mutants) (select-store-mutants))
-        v))))
+  ;; Run one native policy fixture against the full engine profile and the host leaves that the caller built into wd.
+  (def run-native-policy ((root str) (wd str) (cc str) (tag str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((core (read-file (sh/path-join root "ext/db_mobile/core/adm_core.c"))))
+      (cond
+        ((equal tag "revoke")
+         (run-policy-probe root wd cc tag (revoke-probe core) (revoke-leaf-mutants) (revoke-adapter-mutants) nil))
+        ((equal tag "vector")
+         (run-policy-probe root wd cc tag (vector-probe core) (vector-leaf-mutants) (vector-adapter-mutants) nil))
+        ((equal tag "select")
+         (run-policy-probe root wd cc tag (select-probe core)
+                           (select-leaf-mutants) (select-adapter-mutants) (select-store-mutants)))
+        (t (progn (print-err (cat "[FAIL] unknown native policy " tag)) 1))))))

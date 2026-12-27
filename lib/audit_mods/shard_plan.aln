@@ -1,0 +1,82 @@
+;;; lib/audit_mods/shard_plan.aln -- One ordered work list for a long script suite, cut into n shards that the directory
+;;; runner puts beside each other.
+;;; A suite names every work item once, in order, with the shard that owns it. The executor walks exactly the items of its
+;;; shard, and the coverage check reads the same function, so a checked plan that isn't the running plan can't exist.
+(module shard_plan
+  (export parse-shard shard-items plan-ok-p run-shard-items)
+
+  ;; A work item and the shard that owns it.
+  (type Item (pair str i64))
+
+  ;; The k below n for which text is exactly k/n, or nil.
+  (def- shard-number ((text str) (k i64) (n i64)) -> (? i64)
+    (cond ((fx>= k n) nil) ((equal text (cat (str k) "/" (str n))) k) (t (shard-number text (fx+ k 1) n))))
+
+  ;; Shard k of n as (k . n): (0 . 1), the whole suite, without arguments, and k of exactly the wired n for --shard k/n.
+  ;; Anything else is nil, which is an error rather than a quiet full run.
+  (def parse-shard ((args (list str)) (wired i64)) -> (? (pair i64 i64))
+    (cond
+      ((null args) (cons 0 1))
+      ((and (fx= (len args) 2) (equal (car args) "--shard"))
+       (let ((k (shard-number (cadr args) 0 wired))) (if (null k) nil (cons k wired))))
+      (t nil)))
+
+  ;; The items of shard k of n in plan order. One shard owns everything.
+  (def shard-items ((plan (list Item)) (k i64) (n i64)) -> (list str)
+    (cond ((null plan) nil)
+          ((or (fx= n 1) (fx= (cdr (car plan)) k)) (cons (car (car plan)) (shard-items (cdr plan) k n)))
+          (t (shard-items (cdr plan) k n))))
+
+  ;; Every item the shards k to n-1 claim, or nil when one of them has nothing to do.
+  (def- claimed ((plan (list Item)) (k i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= k n)
+      acc
+      (let ((items (shard-items plan k n)))
+        (if (null items) nil (claimed plan (fx+ k 1) n (append acc items))))))
+
+  ;; The shard that owns an item, or -1.
+  (def- owner ((plan (list Item)) (name str)) -> i64
+    (cond ((null plan) -1) ((equal (car (car plan)) name) (cdr (car plan))) (t (owner (cdr plan) name))))
+
+  ;; True when the items of a bundle, which use each other's build products, sit on one real shard.
+  (def- bundle-ok-p ((plan (list Item)) (names (list str))) -> bool
+    (or (null names)
+        (and (fx>= (owner plan (car names)) 0)
+             (or (null (cdr names))
+                 (and (fx= (owner plan (car names)) (owner plan (cadr names))) (bundle-ok-p plan (cdr names)))))))
+
+  ;; True when every bundle holds.
+  (def- bundles-ok-p ((plan (list Item)) (bundles (list (list str)))) -> bool
+    (or (null bundles) (and (bundle-ok-p plan (car bundles)) (bundles-ok-p plan (cdr bundles)))))
+
+  ;; How often each item occurs.
+  (def- counts ((xs (list str)) (acc (map str i64))) -> (map str i64)
+    (if (null xs) acc (counts (cdr xs) (put acc (car xs) (fx+ (get-or acc (car xs) 0) 1)))))
+
+  ;; True when every item occurs once in the counts.
+  (def- once-each-p ((xs (list str)) (seen (map str i64))) -> bool
+    (or (null xs) (and (fx= (get-or seen (car xs) 0) 1) (once-each-p (cdr xs) seen))))
+
+  ;; True when the plan names exactly the pinned items in their order, and its n shards together do each of them once.
+  (def plan-ok-p ((plan (list Item)) (n i64) (pinned (list str)) (bundles (list (list str)))) -> bool
+    (let ((all (claimed plan 0 n nil)))
+      (and (equal (shard-items plan 0 1) pinned)
+           (fx= (len all) (len pinned))
+           (once-each-p pinned (counts all (map)))
+           (bundles-ok-p plan bundles))))
+
+  ;; Run the items in order until one fails. `step` returns 0 for an item that ran, 1 for one it skipped, and anything else
+  ;; for a failure it has reported. Returns the names of the finished items.
+  (def- (walk !e) ((items (list str)) (step (fn (str) i64 !e)) (done (list str))) -> (list str) !e
+    (if (null items)
+      (reverse done)
+      (let ((rc (funcall step (car items))))
+        (if (or (fx= rc 0) (fx= rc 1)) (walk (cdr items) step (cons (car items) done)) (reverse done)))))
+
+  ;; Run shard k of n: (0 . completion record), which the directory's runner checks, or (1 . failure line) when an item
+  ;; failed. The caller prints it, so this module stays free of effects.
+  (def (run-shard-items !e) ((label str) (plan (list Item)) (k i64) (n i64) (step (fn (str) i64 !e))) -> (pair i64 str) !e
+    (let* ((items (shard-items plan k n)) (done (walk items step nil)) (shard (cat label " " (str k) "/" (str n))))
+      (if (equal done items)
+        (cons 0 (cat "[SHARD] " shard " items=" (str (len done))))
+        (cons 1 (cat "[FAIL] " shard " stopped after " (str (len done)) " of " (str (len items)) " items"))))))

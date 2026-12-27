@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/db_mobile/c_core/adm_abi_check.aln -- Compile-only check of adm_abi.aln against the C headers, run by c_core_test.aln.
+;;; tests/db_mobile/c_core/adm_abi_check.aln -- Compile-only check of adm_abi.aln against the C headers, run by c_core_suite.aln.
 ;;;
 ;;;   build/alien-run --lib-dir lib tests/db_mobile/c_core/adm_abi_check.aln <core-dir> <cc> ...
 ;;;

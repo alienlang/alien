@@ -1,0 +1,9 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/engine_shards/c_core_test_3_test.aln -- Shard 3 of 8 of c_core_suite.aln:
+;;; the engine-free C units that share objects, and the planted memory faults.
+;;; Running c_core_suite.aln without --shard still does the whole suite in order.
+
+(import engine_shard_wrapper :as w)
+
+;; Entry point: run this shard.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec) (w/run-shard "c_core" "c_core_test" 3 8))

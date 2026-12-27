@@ -620,6 +620,11 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
   - [`c_core_reopen_suite.aln`](../tests/db_mobile/host/c_core_reopen_suite.aln) (`200` open and shutdown cycles in one
     process with steady memory and threads, shells that overlap on three threads, new shells after an engine trap, forked
     children, and library unload; all four profiles, sealed, and sealed under ASan).
+  - The native C and sealed end-to-end suites run as shards in
+    [`engine_shards/`](../tests/db_mobile/engine_shards), beside each other and each well inside the runner's
+    300-second limit. The runner accepts them only when every wired shard reports its completed items and the
+    items add up. `build/alien-run --lib-dir lib tests/db_mobile/c_core_suite.aln` still runs the whole native C
+    suite in order, and `--shard k/8` runs one part of it.
   - [`web_sdk_runner_test.aln`](../tests/db_mobile/web_sdk_runner_test.aln): `38/38` live Wasm32 + OPFS SDK test suites
     covering concurrent close fencing, trap drain, durability-lost, checkpoint/reopen, two-replica sync convergence,
     end-to-end sealed DB lifecycle + >4 MiB sealed log reopen + trap-drain seal teardown + bidirectional sealed sync,
@@ -632,7 +637,7 @@ All subsystem tests, native/Wasm32 conformance suites, POSIX fault-injection tes
     [`fuzz_r1_test.aln`](../tests/db_mobile/fuzz_r1_test.aln),
     [`seal_test.aln`](../tests/db_mobile/seal_test.aln),
     [`seal_native_test.aln`](../tests/db_mobile/seal_native_test.aln), and
-    [`seal_sdk_e2e_test.aln`](../tests/db_mobile/seal_sdk_e2e_test.aln): adversarial bounds/corruption, R2
+    [`seal_sdk_e2e_suite.aln`](../tests/db_mobile/seal_sdk_e2e_suite.aln): adversarial bounds/corruption, R2
     `ext-bytes` POSIX `mmap` + paired `ADMF`/`ADMD` + bounded streaming checkpoints, persistent `ADMH v1`
     HNSW reopen parity, R1 fuzz/downgrade, ADME v1 KAT/negative-security, and end-to-end Native <-> Wasm32
     sealed SDK interop suites.
