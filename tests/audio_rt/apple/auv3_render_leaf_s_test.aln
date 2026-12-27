@@ -1,0 +1,149 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/audio_rt
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/audio_rt tests/audio_rt/apple/auv3_render_leaf_s_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import audio_rt_host_helpers :only (find-tool repo-root))
+
+;; Return true only for tool success. Build failures and traps cannot kill a mutant.
+(def- ok ((cmd (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-timeout 60 nil cmd "")))
+    (or (fx= (at r 0) 0)
+        (progn (print-err (cat "[FAIL] AUv3 " (at r 1) (at r 2))) nil))))
+
+;; Compile and independently bind the strict post-RA audit to the staged object.
+(def- build-leaf ((root str) (dir str) (src str) (target str) (name str) (header str)) -> bool (!io !exec)
+  (let ((obj (sh/path-join dir (cat name ".o")))
+        (mir (sh/path-join dir (cat name ".mir"))))
+    (and (ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                   "--target" target "--file" src "--out-obj" obj "--emit-mir" mir
+                   "--emit-header" (sh/path-join dir (cat header ".h")) "--emit-struct-defs"))
+         (ok (list (sh/path-join root "build/alien-ir-verify") "--target" target "--strict-unpriv" "--allow-fp-simd"
+                   "--air-file" mir "--obj-file" obj)))))
+
+;; The C caller exposes the generated two-word C ABI results to the hosted Alien corpus.
+(def- pair-bridge () -> str
+  (cat "#include <adsp_auv3_render_leaf_s.h>\n"
+       "#include \"apple/adsp_auv3.h\"\n"
+       "void auv3_test_buffer(const uint8_t *p, int64_t n, int64_t channels, int64_t out[2]) {\n"
+       "  adsp_s_auv3_buffer_view_ret_t r = adsp_s_auv3_buffer_view(p, n, channels);\n"
+       "  out[0] = r.v0; out[1] = r.v1;\n}\n"
+       "void auv3_test_param(const uint8_t *p, int64_t n, int64_t out[2]) {\n"
+       "  adsp_s_auv3_param_view_ret_t r = adsp_s_auv3_param_view(p, n);\n"
+       "  out[0] = r.v0; out[1] = r.v1;\n}\n"
+       "struct render_probe { uint32_t buses, calls; };\n"
+       "static int32_t position(const void *p, uint32_t *out) { (void)p; *out = 0; return 0; }\n"
+       "static int32_t process(void *p, const float *const *in, float *const *out, uint32_t n) {\n"
+       "  struct render_probe *probe = p;\n"
+       "  (void)n; ++probe->calls;\n"
+       "  return (in != NULL) != !!(probe->buses & 1) || (out != NULL) != !!(probe->buses & 2);\n}\n"
+       "int32_t auv3_test_render(float *scratch, float *output, uint32_t frames, uint32_t buses) {\n"
+       "  static const struct adsp_plugin_desc desc = { .abi_version = 1 };\n"
+       "  struct adsp_auv3_adapter ad = { .vt = { .process = process, .position = position }, .desc = &desc };\n"
+       "  struct render_probe probe = { buses, 0 };\n"
+       "  struct adsp_auv3_active_ctx ctx = { .slab = &probe, .max_frames = frames, .h_max = frames,\n"
+       "    .channels_in = buses & 1, .channels_out = buses >> 1, .in_ptrs = { scratch }, .out_ptrs = { scratch } };\n"
+       "  struct adsp_au_buffer input = { 1, frames * 4, scratch }, dest = { 1, frames * 4, output };\n"
+       "  struct adsp_au_buffer_list ib = { 1, &input }, ob = { 1, &dest };\n"
+       "  int32_t rc = adsp_auv3_render_ctx_c(&ad, &ctx, 0, frames, NULL, 0, &ib, &ob);\n"
+       "  return rc ? rc : probe.calls != 1;\n}\n"))
+
+;; Link the driver against one object and distinguish success from a reported mismatch.
+(def- compare-leaf ((root str) (dir str) (name str) (mismatch str)) -> bool (!io !exec)
+  (let ((bin (sh/path-join dir "compare"))
+        (archive (sh/path-join dir "libauv3test.a")))
+    (and (ok (list "ar" "rcs" archive (sh/path-join dir "bridge.o") (sh/path-join dir "render.o")
+                   (sh/path-join dir "transfer.o") (sh/path-join dir "machine.o")))
+         (ok (list (sh/path-join root "build/alien") "--strict-types" "--caps" "io,ffi" "-O2"
+                   "--file" (sh/path-join root "tests/audio_rt/bridges/auv3_render_leaf_driver.aln")
+                   "--link-exe" bin "--link-dir" dir "--link-lib" "auv3test"))
+         (let ((r (sh/exec-timeout 60 nil (list bin) "")))
+           (if (if (equal mismatch "")
+                 (and (fx= (at r 0) 0) (equal (at r 1) "0\n"))
+                 (and (fx= (at r 0) 1) (s/starts-with (at r 1) mismatch)
+                      (s/ends-with (at r 1) "\n1\n")))
+             (progn (if (not (equal mismatch ""))
+                      (print (cat "[OK] AUv3 mutant " name ": " (car (s/split-lines (at r 1)))))) t)
+             (progn (print-err (cat "[FAIL] AUv3 " name " returned " (str (at r 0)) "\n" (at r 1) (at r 2))) nil))))))
+
+;; Each mutation changes exactly one production expression in an isolated source copy.
+(def- mutations () -> (list (vec str))
+  (list (vec "inactive bus" "(= channels 0)" "(= channels 33)")
+        (vec "buffer extent stride" "count bufs 0) 16" "count bufs 0) 8")
+        (vec "descriptor count offset" "AuDescriptor count desc 0" "AuDescriptor abi_version desc 0")
+        (vec "null parameter extent" "(if (= (field-get AuDescriptor params desc 0) 0) 0 (* count 40))" "(* count 40)")
+        (vec "parameter extent stride" "(* count 40)" "(* count 32)")
+        (vec "zero fill" "(v128-splat-u8 0)" "(v128-splat-u8 1)")
+        (vec "disjoint copy" "(load-v128-u8 block-in 48)" "(load-v128-u8 block-in 32)")
+        (vec "overlapping move" "(slice-memmove! dst 0 src 0 (len dst))" "(slice-memmove! dst 0 src 0 (- (len dst) (if (> (len dst) 0) 1 0)))")))
+
+;; Restore the old output-copy route or pass a non-NULL array for one inactive bus.
+(def- callback-mutations () -> (list (vec str))
+  (list (vec "output overlap" "(u>= gap bytes)" "(or (= kind 2) (u>= gap bytes))")
+        (vec "inactive input pointer" "(if (= ci 0) (field-put! AuRender process_in s 0 0))"
+             "(if (= ci 33) (field-put! AuRender process_in s 0 0))")
+        (vec "inactive output pointer" "(if (= co 0) (field-put! AuRender process_out s 0 0))"
+             "(if (= co 33) (field-put! AuRender process_out s 0 0))")))
+
+;; Mutant compilation, verification and linking must all succeed before comparing.
+(def- kill-mutants ((root str) (dir str) (target str) (src str) (object str) (header str)
+                    (mismatch str) (faults (list (vec str)))) -> bool (!io !fs !exec)
+  (if (null faults)
+    t
+    (let* ((fault (car faults)) (old (at fault 1)) (new (at fault 2))
+           (i (string-find src old 0)) (path (sh/path-join dir "mutant.aln")))
+      (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0))
+        (progn (print-err (cat "[FAIL] AUv3 mutant anchor " (at fault 0))) nil)
+        (and (progn (write-file path (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src)))) t)
+             (build-leaf root dir path target object header)
+             (compare-leaf root dir (at fault 0) mismatch)
+             (kill-mutants root dir target src object header mismatch (cdr faults)))))))
+
+;; Audit both leaf modules for every target, retaining the host objects for linking.
+(def- build-pair ((root str) (dir str) (target str) (transfer str) (machine str) (suffix str)) -> bool (!io !exec)
+  (and (build-leaf root dir transfer target (cat "transfer" suffix) "adsp_auv3_render_leaf_s")
+       (build-leaf root dir machine target (cat "machine" suffix) "adsp_plugin_leaf_s")))
+
+;; Build an independent verifier for fresh audio-only builds.
+(def- ensure-verifier ((root str)) -> bool (!io !fs-ro !exec)
+  (or (sh/file-p (sh/path-join root "build/alien-ir-verify"))
+      (and (find-tool "make")
+           (ok (list "make" "-C" root "build/alien-ir-verify")))
+      (progn (print-err "[FAIL] AUv3 independent verifier unavailable") nil)))
+
+;; Cross-target verification stays separate from native execution.
+(def- run-suite ((root str) (target str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((transfer (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln"))
+        (machine (sh/path-join root "ext/audio_rt/native/adsp_plugin_leaf_s.aln"))
+        (audio (sh/path-join root "ext/audio_rt"))
+        (bridge (sh/path-join dir "bridge.c")))
+    (write-file bridge (pair-bridge))
+    (if (and (ensure-verifier root)
+             (build-pair root dir "x86-64-linux" transfer machine "-x64")
+             (build-pair root dir "aarch64-linux" transfer machine "-a64")
+             (build-pair root dir "aarch64-apple-darwin" transfer machine "-mac")
+             (build-pair root dir target transfer machine "")
+             (ok (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" dir "-I" audio "-c" bridge
+                       "-o" (sh/path-join dir "bridge.o")))
+             (ok (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-I" dir "-I" audio
+                       "-c" (sh/path-join audio "apple/adsp_auv3_render_c.c") "-o" (sh/path-join dir "render.o")))
+             (compare-leaf root dir "baseline" "")
+             (kill-mutants root dir target (read-file machine) "machine" "adsp_plugin_leaf_s"
+                           "AUv3 callback mismatch at case " (callback-mutations))
+             (build-leaf root dir machine target "machine" "adsp_plugin_leaf_s")
+             (kill-mutants root dir target (read-file transfer) "transfer" "adsp_auv3_render_leaf_s"
+                           "AUv3 parity mismatch at case " (mutations)))
+      (progn (print "[OK] AUv3 4096 leaf cases, 9 transfer edges, 262 callback cases, 11/11 mutants, 6 target objects verified") 0)
+      1)))
+
+;; Use the standard audio test root and temporary-directory isolation.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((host (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+         (target (cond ((equal host "Linux x86_64") "x86-64-linux")
+                       ((equal host "Linux aarch64") "aarch64-linux")
+                       ((equal host "Darwin arm64") "aarch64-apple-darwin")
+                       (t ""))))
+    (if (or (equal target "") (null (find-tool "cc")) (null (find-tool "ar")))
+      (progn (print "[SKIP] AUv3 differential: native C linker or supported host not found") 0)
+      (sh/with-temp-dir "auv3-leaves"
+        (lambda ((dir str)) -> i64 (run-suite (repo-root) target dir))))))

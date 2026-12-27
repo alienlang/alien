@@ -277,6 +277,16 @@
     ((s/contains nm-out (car forb)) (car forb))
     (t (has-forbidden-sym-p nm-out (cdr forb)))))
 
+;; Build the bytes-and-views leaves used by the AUv3 callback bridge.
+(def- compile-auv3-render-leaf ((root str) (tmp str) (target str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+                             "--target" target "--file" (sh/path-join root "ext/audio_rt/apple/adsp_auv3_render_leaf_s.aln")
+                             "--out-obj" (sh/path-join tmp "adsp_auv3_render_leaf_s.o")
+                             "--emit-header" (sh/path-join tmp "adsp_auv3_render_leaf_s.h")) "")))
+    (if (fx= (at r 0) 0)
+      0
+      (progn (print-err (cat "[FAIL] compile AUv3 render leaf:\n" (at r 1) (at r 2))) 1))))
+
 ;; Compile `adsp_auv3_render_c.c` to `.o` and audit its undefined symbols (`nm -u`).
 (def- audit-auv3-render-symbols ((clang str) (root str) (tmp str)) -> i64 (!io !fs-ro !exec)
   (let* ((inc (sh/path-join root "ext/audio_rt"))
@@ -704,7 +714,7 @@
              (mac (sh/path-join tmp "adsp_plugin_leaf_s_mac.o"))
              (al (sh/path-join root "build/alien"))
              (r1 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt "--file" src "--out-obj" obj
-                                   "--emit-header" (sh/path-join tmp "adsp_plugin_leaf_s.h")) ""))
+                                   "--emit-header" (sh/path-join tmp "adsp_plugin_leaf_s.h") "--emit-struct-defs") ""))
              (r2 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" a64) ""))
              (r3 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" mac) ""))
              (nm (find-tool "nm"))
@@ -2000,6 +2010,7 @@
       ((not (fx= (audit-clap-so-relocs clap-so tag) 0)) 1)
       (t
        (let* ((bin-srcs (list drv-obj leaf-obj plg-obj (at xtra 0) (at xtra 1)
+                              (sh/path-join tmp "adsp_auv3_render_leaf_s.o")
                               (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                               (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")
                               (sh/path-join root "ext/audio_rt/clap/adsp_clap_adapter.c")
@@ -2081,14 +2092,15 @@
                          (let* ((drv-obj (compile-driver-obj root abs-tmp))
                                 (leaf-obj (compile-leaf-s-obj root abs-tmp))
                                 (plg-obj (compile-plugin-leaf-s-obj root abs-tmp))
-                                (r-sym (if (null plg-obj) 1 (audit-auv3-render-symbols clang root abs-tmp)))
+                                (r-au (compile-auv3-render-leaf root abs-tmp tgt))
+                                (r-sym (if (or (null plg-obj) (not (fx= r-au 0))) 1 (audit-auv3-render-symbols clang root abs-tmp)))
                                 (xtra (compile-bridge-objs root abs-tmp))
-                                (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null xtra)) 1
+                                (r-int (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null xtra) (not (fx= r-au 0))) 1
                                          (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj xtra "rt_interpose"
                                                              (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" iso-so
                                                                    (cat "-Wl,-rpath," abs-tmp))
                                                              iso-so)))
-                                (r-ub (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null xtra)) 1
+                                (r-ub (if (or (null drv-obj) (null leaf-obj) (null plg-obj) (null xtra) (not (fx= r-au 0))) 1
                                         (build-and-run-mode clang root abs-tmp k1 k3 k5 bsrc drv-obj leaf-obj plg-obj xtra "ubsan_trap"
                                                             (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined") "")))
                                 (r-vg (if (fx= r-ub 0)

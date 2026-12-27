@@ -2,8 +2,8 @@
 ;;; for Windows WASAPI (`ext/audio_rt/windows/adsp_wasapi.c`), CLAP event decode, and the Apple AUv3
 ;;; render machine behind `ext/audio_rt/apple/adsp_auv3_render_c.c`. Compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir`
 ;;; (unboxed f64 leaves, zero libm) with zero heap, zero locks, zero UND symbols, and strict little-endian ABI assertions.
-;;; `--emit-header adsp_plugin_leaf_s.h` generates the only C declaration of these leaves; `_WIN32` uses
-;;; inline copies in the CLAP and WASAPI headers unless `ADSP_USE_WIN64_COFF_OBJ` is defined.
+;;; `--emit-header adsp_plugin_leaf_s.h` generates the only C declaration of these leaves; `_WIN32`, which has
+;;; no Typed Alien-S object yet, uses inline copies in the CLAP and WASAPI headers instead.
 
 ;; Count trailing zero bits in a 64-bit mask (returns 64 when x == 0).
 (def adsp_s_plg_ctz64 ((x i64)) -> i64
@@ -299,27 +299,21 @@
         (if (= ty 0) (return 2))
         (return (if (= ty 4) 4 3))))))
 
-;;; The AUv3 render state machine below owns every decision in a render call. Typed Alien-S has no
-;;; indirect or external C calls and it can't turn an address read from memory into a slice, so the
-;;; C boundary in `adsp_auv3_render_c.c` runs a small loop over the actions the machine returns:
-;;; gather the buffer lists, collect the event prefix and descriptor, hand over one event, call the
-;;; kernel vtable (`position`, `ring_push_n`, `process`), or copy between host and scratch buffers.
-;;; The machine validates buffers before it asks for the events, exchanges the dirty mask after it
-;;; has them, and keeps the original callback order, failure handling and 32-bit wraparound. The
-;;; boundary also asks `adsp_s_plg_au_chunk_end` for each chunk's end time when it reads the kernel
-;;; position, because the Lean extraction gate pins that call in the C file. Layouts here follow `adsp_auv3.h`; the C file pins every offset
-;;; this code reads with `_Static_assert`, against the macros `--emit-header` generates for AuRender.
+;;; The AUv3 render machine asks the C boundary to borrow buffers and descriptors, follow
+;;; host event pointers, invoke kernel vtable callbacks and borrow the spans for copies.
+;;; It validates buffers before asking for events and exchanges the dirty mask after collection.
+;;; The bridge calls the timestamp leaf on each position reply, as pinned by the extraction gate.
 
-;; Render machine state: scalar words, the four prefix-done words, then one `struct adsp_event`.
-;; After it the C caller puts `chunk_in[32]`, `chunk_out[32]` and 32 copy records of four words each.
+;; Scalar render state. The bridge appends an adsp_event, two arrays of channel pointers,
+;; and 32 copy records of four words each.
 (struct-layout AuRender
   (phase i64) (rc i64) (arg i64) (result i64) (pos i64) (base i64) (frames i64)
-  (suffix_overflow i64) (in_present i64) (out_present i64) (in_n i64) (out_n i64)
-  (prefix_n i64) (param_count i64) (desc_ok i64) (off i64) (chunk i64) (dirty i64)
+  (suffix_overflow i64) (in_present i64) (out_present i64)
+  (process_in u64) (process_out u64) (prefix_n i64) (param_count i64) (desc_ok i64) (off i64) (chunk i64) (dirty i64)
   (ei i64) (chunk_end i64) (is_last i64) (when i64) (scan i64) (drained i64)
   (budget i64) (vc i64) (cur i64) (vel i64) (mask i64) (visited i64)
   (ncopy i64) (done0 i64) (done1 i64) (done2 i64)
-  (done3 i64) (ev0 i64) (ev1 i64) (ev2 i64))
+  (done3 i64))
 
 ;; Exact 0.5-ULP binary64 bits of the MIDI note frequency `440*2^((key-69)/12)` Hz, for keys 0..127.
 ;; This is the formula behind `adsp_s_clap_midi_hz_bits`, repeated here because this module links on
@@ -364,7 +358,7 @@
 
 ;; Fill the state event with one parameter push and return action 1 (the C boundary calls `ring_push_n`).
 (def- au-push ((s (slice u8 mut)) (pid i64) (when i64) (val f64)) -> i64
-  (slice-sub ev s (offsetof AuRender ev0) 24)
+  (slice-sub ev s (sizeof AuRender) 24)
   (call-leaf adsp_s_plg_fill_param_ev ev pid when val)
   (return 1))
 
@@ -397,27 +391,27 @@
 ;; mutates nothing. Channels past 32 are a parameter error here: the C original already refused
 ;; them whenever a buffer list was present, and it overran its own stack arrays when none was.
 (def- au-validate ((s (slice u8 mut)) (ctx (slice u8 mut)) (inb (slice u8)) (outb (slice u8 mut))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (let* ((ci i64 (load-u32 ctx 48))
          (co i64 (load-u32 ctx 52))
          (need i64 (bit-and (* (field-get AuRender frames s 0) 4) 4294967295)))
     (if (or (> ci 32) (> co 32)) (return (call-leaf au-done s -50)))
     (if (and (> ci 0) (!= (field-get AuRender in_present s 0) 0))
-      (if (or (slice-null? inb) (< (field-get AuRender in_n s 0) ci)
+      (if (or (slice-null? inb)
               (= (call-leaf adsp_s_plg_au_check_in inb ci need) 0))
         (return (call-leaf au-done s -50))))
     (if (> co 0)
       (progn
         (slice-sub optrs ctx 328 256)
-        (if (or (slice-null? outb) (< (field-get AuRender out_n s 0) co)
+        (if (or (slice-null? outb)
                 (= (call-leaf adsp_s_plg_au_prep_out outb optrs co need) 0))
           (return (call-leaf au-done s -50)))))
+    (if (= ci 0) (field-put! AuRender process_in s 0 0))
+    (if (= co 0) (field-put! AuRender process_out s 0 0))
     (field-put! AuRender phase s 0 2)
     (return 7)))
 
 ;; Start a chunk, or move to the suffix scan once every frame is done.
 (def- au-chunk ((s (slice u8 mut)) (ctx (slice u8 mut)) (nm (slice u8))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (let ((off i64 (field-get AuRender off s 0)) (frames i64 (field-get AuRender frames s 0)))
     (if (>= off frames)
       (progn
@@ -433,7 +427,6 @@
 ;; Drain pending note-offs up to the ring budget, dropping voices outside the note map as it goes.
 ;; A refused push ends the drain for this chunk and leaves the rest pending.
 (def- au-drain ((s (slice u8 mut)) (ctx (slice u8 mut)) (nm (slice u8))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (while (and (!= (field-get AuRender scan s 0) 0)
               (< (field-get AuRender drained s 0) (field-get AuRender budget s 0)))
     (let* ((scan i64 (field-get AuRender scan s 0))
@@ -451,7 +444,6 @@
 ;; Push every parameter the off-thread setter marked dirty. A refused push puts the remaining
 ;; slots back in the dirty mask, so the next call tries them again instead of losing them.
 (def- au-dirty ((s (slice u8 mut)) (ad (slice u8 mut)) (params (slice u8))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (let ((pc i64 (field-get AuRender param_count s 0)))
     (while (!= (field-get AuRender dirty s 0) 0)
       (let* ((m i64 (field-get AuRender dirty s 0))
@@ -472,7 +464,6 @@
 
 ;; Find the next prefix event this call hasn't applied yet and ask the boundary for it.
 (def- au-ev-scan ((s (slice u8 mut))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (while (< (field-get AuRender ei s 0) (field-get AuRender prefix_n s 0))
     (let* ((ei i64 (field-get AuRender ei s 0))
            (word i64 (load-u64 s (+ (offsetof AuRender done0) (shl (shr ei 6) 3)))))
@@ -496,7 +487,6 @@
 ;; allocates or steals a voice, or a note-off for every voice sounding that note.
 (def- au-apply ((s (slice u8 mut)) (ad (slice u8 mut)) (ctx (slice u8 mut)) (params (slice u8))
                 (nm (slice u8)) (ev (slice u8))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (let* ((et i64 (load-u64 ev 8))
          (off i64 (field-get AuRender off s 0))
          (chunk i64 (field-get AuRender chunk s 0)))
@@ -550,7 +540,6 @@
 
 ;; Push one gate-off per matched voice; a refused push leaves that voice pending for the drain.
 (def- au-noteoff ((s (slice u8 mut)) (nm (slice u8))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (let ((m i64 (field-get AuRender mask s 0)))
     (if (= m 0) (return (call-leaf au-goto s 12)))
     (let ((v i64 (ctz m)))
@@ -560,27 +549,33 @@
       (return (call-leaf au-push s (call-leaf au-vpid nm v (load-u32 nm 12))
                          (field-get AuRender when s 0) 0.0)))))
 
-;; Append one buffer copy to the state's copy list. `kind` picks memmove, zero-fill or memcpy.
-;; Copies batch into one action per chunk side, because no callback runs between them.
+;; Queue one transfer. Either host buffer can overlap scratch, so compare addresses as
+;; unsigned words before choosing a disjoint copy.
 (def- au-copy ((s (slice u8 mut)) (kind i64) (dst i64) (src i64)) -> i64
-  (let ((n i64 (field-get AuRender ncopy s 0)))
-    (let ((at i64 (+ (+ (sizeof AuRender) 512) (shl n 5))))
-      (put-u64! s at dst)
-      (put-u64! s (+ at 8) src)
-      (put-u64! s (+ at 16) (* (field-get AuRender chunk s 0) 4))
-      (put-u64! s (+ at 24) kind)
-      (field-put! AuRender ncopy s 0 (+ n 1))
-      (return 0))))
+  (let* ((n i64 (field-get AuRender ncopy s 0))
+         (at i64 (+ (+ (sizeof AuRender) 536) (shl n 5)))
+         (bytes i64 (* (field-get AuRender chunk s 0) 4))
+         (gap i64 (if (u< dst src) (- src dst) (- dst src))))
+    (put-u64! s at dst)
+    (put-u64! s (+ at 8) src)
+    (put-u64! s (+ at 16) bytes)
+    (put-u64! s
+      (+ at 24)
+      (cond
+        ((= kind 1) 1)
+        ((u>= gap bytes) 2)
+        (t 0)))
+    (field-put! AuRender ncopy s 0 (+ n 1))
+    (return 0)))
 
 ;; Point the kernel at this chunk's inputs, copying host buffers into scratch or zero-filling
 ;; scratch when the host gave none, then ask for the `process` call itself.
 (def- au-copy-in ((s (slice u8 mut)) (ctx (slice u8 mut)) (inb (slice u8))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (field-put! AuRender ncopy s 0 0)
   (let ((c i64 0) (ci i64 (load-u32 ctx 48)) (off i64 (* (field-get AuRender off s 0) 4)))
     (while (< c ci)
       (let ((scratch i64 (load-u64 ctx (+ 72 (shl c 3))))
-            (at i64 (+ (sizeof AuRender) (shl c 3))))
+            (at i64 (+ (+ (sizeof AuRender) 24) (shl c 3))))
         (if (= (field-get AuRender in_present s 0) 0)
           (progn (put-u64! s at scratch) (call-leaf au-copy s 1 scratch 0))
           (let ((src i64 (load-u64 inb (+ (shl c 4) 8))))
@@ -591,17 +586,14 @@
       (set! c (+ c 1)))
     (set! c 0)
     (while (< c (load-u32 ctx 52))
-      (put-u64! s (+ (+ (sizeof AuRender) 256) (shl c 3))
+      (put-u64! s (+ (+ (sizeof AuRender) 280) (shl c 3))
                 (+ (load-u64 ctx (+ 328 (shl c 3))) off))
       (set! c (+ c 1))))
-  (field-put! AuRender arg s 0 (bit-or (if (> (load-u32 ctx 48) 0) 1 0)
-                                      (if (> (load-u32 ctx 52) 0) 2 0)))
   (field-put! AuRender phase s 0 20)
   (return (if (> (field-get AuRender ncopy s 0) 0) 4 -1)))
 
 ;; Copy finished scratch back to host outputs that aren't already the scratch itself.
 (def- au-copy-out ((s (slice u8 mut)) (ctx (slice u8 mut)) (outb (slice u8 mut))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (field-put! AuRender ncopy s 0 0)
   (let ((c i64 0) (co i64 (load-u32 ctx 52)) (off i64 (* (field-get AuRender off s 0) 4)))
     (while (< c co)
@@ -609,7 +601,7 @@
             (dst i64 (load-u64 outb (+ (shl c 4) 8))))
         (if (!= dst scratch)
           (call-leaf au-copy s 2 (+ dst off)
-                     (load-u64 s (+ (+ (sizeof AuRender) 256) (shl c 3))))))
+                     (load-u64 s (+ (+ (sizeof AuRender) 280) (shl c 3))))))
       (set! c (+ c 1))))
   (field-put! AuRender off s 0 (+ (field-get AuRender off s 0) (field-get AuRender chunk s 0)))
   (field-put! AuRender phase s 0 3)
@@ -618,7 +610,6 @@
 ;; Arm pending note-offs from the events past the prefix. Running past the scan limit, or a caller
 ;; that says it truncated the list, arms every active voice, because a note-off may be hiding there.
 (def- au-suffix ((s (slice u8 mut)) (ctx (slice u8 mut)) (nm (slice u8)) (ev (slice u8))) -> i64
-  (if (< (len s) 1840) (return (call-leaf au-done s -10863)))
   (slice-sub vs ctx 584 792)
   (if (or (slice-null? ev) (>= (field-get AuRender visited s 0) 2048))
     (progn
@@ -641,7 +632,7 @@
 (def adsp_s_plg_au_render_step ((s (slice u8 mut)) (ad (slice u8 mut)) (ctx (slice u8 mut))
                                 (params (slice u8)) (nm (slice u8)) (ev (slice u8))
                                 (inb (slice u8)) (outb (slice u8 mut))) -> i64
-  (if (< (len s) 1840) (return (if (>= (len s) 16) (call-leaf au-done s -10863) 0)))
+  (if (< (len s) (+ (sizeof AuRender) 1560)) (return (if (>= (len s) 16) (call-leaf au-done s -10863) 0)))
   (while (= 0 0)
     (let ((ph i64 (field-get AuRender phase s 0)) (a i64 -2))
       (if (= ph 0) (set! a (call-leaf au-begin s ad ctx)))

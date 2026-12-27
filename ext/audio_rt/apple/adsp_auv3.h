@@ -2,7 +2,8 @@
  * over any audited `audio_rt` kernel (docs/ALIEN-AUDIO-DSP-PHASE3-DESIGN.md section 4.3).
  *
  * Separates the real-time render helper (the Typed Alien-S render machine in
- * `../native/adsp_plugin_leaf_s.aln` behind the thin C boundary in `adsp_auv3_render_c.c`,
+ * `../native/adsp_plugin_leaf_s.aln` and checked transfers in `adsp_auv3_render_leaf_s.aln`,
+ * behind the thin C boundary in `adsp_auv3_render_c.c`,
  * symbol-audited for zero `objc_msgSend`, zero ARC/Swift, zero heap/locks, zero `__atomic_*`
  * libcalls) from the Objective-C
  * `AdspAUAudioUnit : AUAudioUnit` wrapper (`adsp_auv3.m`, macOS 14+ / iOS 17+).

@@ -6,6 +6,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved AUv3 buffer and parameter span decoding and audio transfers into checked Typed Alien-S leaves.
+  Overlapping outputs use memmove. Disjoint copies validate their span lengths before the vector loop.
+  With a simple gain kernel, interleaved callback medians on unpinned Linux x86-64, in ns at
+  64/256/512/1024 frames (C baseline to Typed Alien-S), were 279.40 to 302.90, 502.90 to 541.45, 785.55 to 866.95, and 1371.60 to 1538.05
+  with separate buffers (+8.4%, +7.7%, +10.4%, +12.1%). In-place medians were 237.05 to 242.95,
+  438.50 to 444.20, 706.15 to 712.75, and 1250.20 to 1254.80 (+2.5%, +1.3%, +0.9%, +0.4%).
+  For overlapping outputs, the 8-byte `slice-memmove!` increased callback time by
+  13%, 23%, 28%, and 33% at the same frame counts (+19% to +30% at 512 and 1024 frames with an empty kernel).
+  Apple arm64 is the deployment target and was not timed.
 - **Upload filenames can no longer name a Windows device.** `upload-sanitize-filename` returned `CON` unchanged, even
   though `mime-safe-filename` now also guards `CLOCK$` alongside those names. The upload sanitizer now applies the same check and prefixes
   `_`, so `nul.txt` becomes `_nul.txt` on every platform. Because stripping and truncation can create a device name
