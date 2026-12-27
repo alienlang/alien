@@ -7,7 +7,6 @@
  * (alien_os_f32 and alien_os_bf16, PTX 7.0 sm_80, zero .local). */
 
 #define RT_OS_MAXB 64u
-#define RT_OS_FLAG_BYTES (2u * 8u * RT_OS_MAXB * 8u) /* [parity][writer 0..7][block 0..63] u64 */
 
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_dist_oneshot_p2p_ptx.h"

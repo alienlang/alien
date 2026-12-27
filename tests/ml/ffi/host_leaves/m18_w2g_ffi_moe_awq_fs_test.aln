@@ -813,6 +813,7 @@
       "#include <sys/mman.h>"
       "#include <unistd.h>"
       "extern int64_t w2gm_as_blocks(int64_t, int64_t);"
+      "extern int64_t w2gm_as_route_shape(int64_t, int64_t, int64_t);"
       "extern int64_t w2gm_as_move_shape(int64_t, int64_t, int64_t);"
       "extern int64_t w2gm_as_move_kind(int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w2gm_as_route_plan(int64_t, int64_t, int64_t, uint8_t *, int64_t);"

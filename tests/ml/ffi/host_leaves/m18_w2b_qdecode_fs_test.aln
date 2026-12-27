@@ -429,7 +429,7 @@
       "  int8_t qtmp[32]; float dtmp[1]; int32_t ctmp[1]; uint8_t rtmp[34];"
       "  assert(!rt_qd_quant_row(snan_blk, 1, 128, qtmp, dtmp, ctmp, RT_QD_TIER_SCALAR));"
       "  assert(!rt_qd_quantize_row_ref(RT_QD_Q8_0, snan_blk, 1, rtmp));"
-      "  assert(rt_qd_rne(snan_blk[7]) == INT32_MAX);"
+      "  assert(qd_as_rne((int64_t)snan_u) == INT32_MAX);"
       "  fedisableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);"
       "#endif"
       "  printf(\"W2B_UBSAN_PARITY_OK\\n\"); return 0;"

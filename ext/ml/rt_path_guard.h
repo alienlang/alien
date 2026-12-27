@@ -162,17 +162,11 @@ static bool rt_pg_sess_mut_locked(const RtState *owner, const char *leaf, int64_
     return r == 0;
 }
 
-RT_PG_UNUSED static size_t rt_pg_owner_count_locked(const RtState *owner) {
-    return (size_t)rt_pg_sess_call_locked(owner, NULL, 6);
-}
 RT_PG_UNUSED static bool rt_pg_owner_quota_full_locked(const RtState *owner, const char *leaf) {
     return rt_pg_sess_call_locked(owner, leaf, 0) != 0;
 }
 RT_PG_UNUSED static bool rt_pg_reserve_session_locked(const RtState *owner, const char *leaf) {
     return rt_pg_sess_mut_locked(owner, leaf, 2);
-}
-RT_PG_UNUSED static bool rt_pg_register_session_locked(const RtState *owner, const char *leaf) {
-    return rt_pg_sess_mut_locked(owner, leaf, 4);
 }
 RT_PG_UNUSED static void rt_pg_release_session_reservation(const RtState *owner, const char *leaf) {
     pthread_mutex_lock(&g_rt_pg_sess_mu);

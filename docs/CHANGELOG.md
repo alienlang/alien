@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The ML runtime no longer carries C that production never runs. This removes callerless helpers, macros, enum
+  names, leaf prototypes and build-flag guards, including two retired FP8 headers, while tests now call the
+  production functions directly where a test-only wrapper used to hide them. Apart from one Alien-S leaf that
+  only a test used, runtime object code stays the same, and so do the exported symbols, so the gain is a smaller
+  surface to maintain rather than a speed change.
 - Moved the ANN, HSTU shared-prefix, RecSys quant and RL CUDA verbs of the ML runtime to Typed Alien-S call frames
   (`ext/ml/rt_cuda_{ann,hstu_prefix,recsys_quant,rl}.h`: 1,514 to 1,083 lines). Leaves name the arguments of each verb,
   validate the request and queue its driver calls, and C parses tokens, submits the queue and reports errors. Launches,

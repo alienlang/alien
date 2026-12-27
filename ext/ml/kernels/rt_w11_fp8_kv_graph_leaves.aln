@@ -1,11 +1,11 @@
 ;;; ext/ml/kernels/rt_w11_fp8_kv_graph_leaves.aln -- Freestanding Typed Alien-S leaves for FP8, KV-Xfer & CUDA Graphs.
 ;;;
 ;;; Ports pure-integer FP8 autotune gating & positive-f32 candidate selection, FP8 error-code
-;;; classification, FP8 ABI probe key construction, engine teardown flags, KV-transfer bounded
+;;; classification, engine teardown flags, KV-transfer bounded
 ;;; strlen, block/pipe-slot arithmetic, bounded stream-wait grace/timeout state machine, async
 ;;; commit header validation, batch signed-int token parsing with [lo, hi] bounds, and CUDA
 ;;; Graph begin/end/run/pin-budget/ws-fallback gates out of ext/ml/rt_cublaslt_fp8.h,
-;;; ext/ml/rt_cuda_kv_xfer.h, and ext/ml/rt_cuda_graph.h (18 hidden w11_fk_* exports).
+;;; ext/ml/rt_cuda_kv_xfer.h, and ext/ml/rt_cuda_graph.h (17 hidden w11_fk_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
 ;; @fs-prelude: bytes read64 write32 read32
@@ -41,7 +41,7 @@
           (set! i (+ i 1)))
         (return (if (!= neg 0) (- 0 acc) acc))))))
 
-;; cuBLASLt FP8 autotune gate/selection, error-code classification, ABI probe key, and teardown leaves.
+;; cuBLASLt FP8 autotune gate/selection, error-code classification, and teardown leaves.
 (def xa-w11-fk-fp8-src ()
   '(
     ;; Autotune eligibility gate for rt_fp8_tune_entry.
@@ -60,38 +60,6 @@
       (let* ((eid i64 (if (and (>= err_id 1) (<= err_id 15)) err_id 8))
              (cid i64 (if (= eid 1) 0 (if (<= eid 4) 1 (if (= eid 15) 2 3)))))
         (return (bit-or cid (shl eid 8)))))
-
-    ;; Builds RtFp8CacheKey (52 B) for live cuBLASLt FP8 ABI self-test (pair in 0..2, d_idx in 0..4).
-    (def w11_fk_fp8_probe_key ((pair_idx i64) (d_idx i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len out) 52) (< pair_idx 0) (> pair_idx 2) (< d_idx 0) (> d_idx 4)) (return 0))
-      (let* ((a_dt i64 (if (= pair_idx 2) 29 28))
-             (b_dt i64 (if (= pair_idx 1) 29 28))
-             (d_dt i64 (if (= d_idx 0) 14
-                         (if (= d_idx 1) 2
-                           (if (= d_idx 2) 0
-                             (if (= d_idx 3) 28 29)))))
-             (ep_i i64 (bit-and d_idx 3))
-             (epi i64 (if (= ep_i 0) 1 (if (= ep_i 1) 4 (if (= ep_i 2) 6 36))))
-             (z i64 0))
-        (while (< z 52)
-          (put-u8! out z 0)
-          (set! z (+ z 1)))
-        (call-leaf ml_st_u32 out 0 64)
-        (call-leaf ml_st_u32 out 4 64)
-        (call-leaf ml_st_u32 out 8 64)
-        (call-leaf ml_st_u32 out 12 a_dt)
-        (call-leaf ml_st_u32 out 16 b_dt)
-        (call-leaf ml_st_u32 out 20 d_dt)
-        (call-leaf ml_st_u32 out 24 d_dt)
-        (call-leaf ml_st_u32 out 28 14)
-        (call-leaf ml_st_u32 out 32 epi)
-        (call-leaf ml_st_u32 out 40 1)
-        (put-u8! out 44 1)
-        (put-u8! out 45 1)
-        (put-u8! out 47 1)
-        (put-u8! out 48 1)
-        (put-u8! out 49 1)
-        (return 1)))
 
     ;; Teardown capability flags for rt_fp8_lt_engine_free:
     ;; in_flags: bit0=loaded, bit1=poisoned, bit2=is_capturing, bit3=capture_stuck, bit4=has_mem_free.

@@ -195,7 +195,7 @@
                        (tbf-slot i64 4194304) (tbf-slot i64 5242880) (tbf-slot i64 6291456)))
              (fn (tbf-fns)) (a (tbf-args sl)) (lo (alloc! 1 (szof "RtTbeFastLayout") "tbf layout")))
         (fset! (nth 4 sl) "RtSlot.numel" 256)
-        (call-c-fn (c-fn (i64 i64 c-ptr) -> void) (cfn "rt_tbe_fast_layout") 256 64 lo)
+        (call-c-fn (c-fn (i64 i64 c-ptr) -> void) (cfn "c6b_tbe_fast_layout") 256 64 lo)
         (let ((ra (tbf-run st fn lo a 263)))
           (check! (and (not (at ra 0)) (not (at ra 1)) (> (at ra 2) 4)) "tbe-fast-mut: failure on upd4 after setup keeps mutated=false"))
         (let ((rb (tbf-run st fn lo a 264)))

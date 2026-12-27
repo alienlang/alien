@@ -1,5 +1,5 @@
 ;;; ext/ml/kernels/emit_fp8_qgemm.aln -- Pure-Alien GIR kernel emitter for
-;;; ext/ml/rt_cuda_fp8_ptx.h and ext/ml/rt_cuda_fp8_lt_ptx.h.
+;;; the FP8 PTX overlays (rt_cuda_fp8_qgemm_ptx.h).
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local). Emits:
 ;;;   - RT_CUDA_FP8_PTX[]        (PTX 7.0 sm_80: alien_fp8_qgemm software E4M3FN decode)

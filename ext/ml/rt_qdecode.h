@@ -125,11 +125,6 @@ static inline float rt_qd_f16_to_f32(uint16_t h) {
     memcpy(&out, &bits, 4);
     return out;
 }
-static inline int32_t rt_qd_rne(float x) {
-    uint32_t u;
-    memcpy(&u, &x, 4);
-    return (int32_t)qd_as_rne((int64_t)u);
-}
 static inline uint16_t rt_qd_f32_to_f16(float f) {
     uint32_t u;
     memcpy(&u, &f, 4);

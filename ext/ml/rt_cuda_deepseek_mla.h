@@ -62,8 +62,6 @@ typedef struct {
 } RtDsState;
 
 #define RT_DS_ERR(code, ...) do { strcpy(errcode, code); snprintf(errbuf, errsz, __VA_ARGS__); } while (0)
-#define RT_DS_LAT 576u
-#define RT_DS_HALF 32u
 
 static bool rt_ds_ensure_module(RtState *st, char *errcode, char *errbuf, size_t errsz) {
     RtDsState *ds = (RtDsState *)st->ds_state;

@@ -50,9 +50,7 @@
 #include <stdarg.h>
 #include <stdint.h>
 
-#ifndef RT_PA_GEN_ONLY
 #include "rt_common.h"
-#endif
 #ifndef ALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES
 #error "ext/ml/rt_cuda_paged_attn.h requires -DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES and rt_w10_paged_mla_leaves.o"
 #endif
@@ -143,8 +141,6 @@ static inline bool rt_pa_gen_decode_mma_ptx(RtPaBuf *b, int D, bool with_header)
     int vi = (int)w10_pm_pa_decode_var_idx(1, D, 8, 1);
     return vi >= 0 && rt_pa_copy_overlay(b, vi, with_header);
 }
-
-#ifndef RT_PA_GEN_ONLY
 
 /* ---------------------------------------------------------------------------
  * Runtime state (owned through st->cu.paged_attn, torn down by rt_cuda_shutdown)
@@ -664,7 +660,5 @@ static int rt_cuda_paged_attn_try_dispatch(RtState *st, const char *verb, char *
     (void)w10_pm_pa_fmt_plan((const uint8_t *)&pl, (int64_t)sizeof(pl), (uint8_t *)payload, (int64_t)payload_sz);
     return 1;
 }
-
-#endif /* RT_PA_GEN_ONLY */
 
 #endif /* ALIEN_ML_RT_CUDA_PAGED_ATTN_H */

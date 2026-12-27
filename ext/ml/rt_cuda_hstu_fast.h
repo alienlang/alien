@@ -239,20 +239,6 @@ _Static_assert(sizeof(RcfHstuFnInfo) == 40 && HF_O(RcfHstuFnInfo, fast_mode, 0) 
                HF_O(RcfHstuStep, args, 56), "RcfHstuSched ABI");
 #undef HF_O
 
-/* Legacy dispatch-rule compat view delegating directly to rcf_as_hstu_pick. */
-typedef struct RtHstuFastPlan { int v; int32_t bm; unsigned gx, nbl; } RtHstuFastPlan;
-
-__attribute__((unused)) static inline bool rt_hstu_fast_prefer(const RtHstuFastArgs *a, const RtHstuFastPlan *p,
-                                                               const RtHstuFastFns *fn, bool bwd) {
-    RcfHstuReq req = { 0, bwd ? 1 : 0, 0, 0, p->bm, 0, 0, 0,
-                       a->B, a->total_L, a->H, a->D, a->max_S, 0, 0, 0, 0, 0, 0, 0 };
-    RcfHstuPlan pl = { p->v, (int64_t)p->gx, 0, (int64_t)p->nbl, 0, 0, 0, 0, 0, 0, 0, 0, -1 };
-    RcfHstuFnInfo fi = { 1, 0, fn->sms, fn->smem_sm, 0 };
-    RcfHstuPickOut out;
-    return rcf_as_hstu_pick((const uint8_t *)&req, (int64_t)sizeof(req), (const uint8_t *)&pl, (int64_t)sizeof(pl),
-                            (const uint8_t *)&fi, (int64_t)sizeof(fi), (uint8_t *)&out, (int64_t)sizeof(out)) == 1;
-}
-
 /* Resolves fast functions for an eligible call: 1 (use fast), 0 (fallback), -1 (strict mode error). */
 static int rt_hstu_fast_select(RtState *st, bool eligible, int v, RtHstuFastFns *fn,
                                char *errcode, char *errbuf, size_t errsz) {

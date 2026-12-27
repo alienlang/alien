@@ -372,13 +372,6 @@ static inline int rt_fp4_try_gemv_m1_fast(RtState *st, CUdeviceptr px, CUdevicep
                : -1;
 }
 
-static inline bool rt_fp4_slot_overlap(const RtSlot *a, const RtSlot *b) {
-    RtFp4SlotDesc da, db;
-    rt_fp4_pack_slot(a, &da);
-    rt_fp4_pack_slot(b, &db);
-    return fp4_as_slot_overlap((const uint8_t *)&da, sizeof(da), (const uint8_t *)&db, sizeof(db)) != 0;
-}
-
 static inline bool rt_fp4_warm_one(RtState *st, RtFp4LtState *fs, const RtFp4LtEntry *f, CUdeviceptr pa,
                                    CUdeviceptr pb, CUdeviceptr tune_d, float alpha, const RtLtHeuristic *h) {
     struct RtCublasLt *lt = st->cublaslt;
@@ -652,13 +645,6 @@ static inline int rt_fp4_quant_pair_verb(RtState *st, bool is_sw, char **a, char
     void *p_q[] = {&px, &pq, &psf, &ps2, &um, &uk, &u0, &u1};
     void *p_s[] = {&px, &pq, &psf, &um, &uk, &u0, &u1};
     return rt_fp4_launch_1d(st, fn, (unsigned)pl.gx, 256u, is_sw ? p_s : p_q, tag, errcode, errbuf, errsz) ? 1 : -1;
-}
-
-static inline int rt_fp4_quant_nvfp4_verb(RtState *st, char **a, char *ec, char *eb, size_t ez) {
-    return rt_fp4_quant_pair_verb(st, false, a, ec, eb, ez);
-}
-static inline int rt_fp4_swiglu_quant_verb(RtState *st, char **a, char *ec, char *eb, size_t ez) {
-    return rt_fp4_quant_pair_verb(st, true, a, ec, eb, ez);
 }
 
 static inline int rt_fp4_res_rmsnorm_quant_verb(RtState *st, char **a, char *errcode, char *errbuf, size_t errsz) {

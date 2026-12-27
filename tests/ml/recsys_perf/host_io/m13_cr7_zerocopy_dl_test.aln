@@ -5,7 +5,7 @@
 ;;;   gate 2, refusal of a DlBuf by a different session).
 ;;; Gate 2: arena downloads through the pinned staging pipeline (ALIEN_ML_BULK_PIN_ARENA=0) and the
 ;;;   pageable fallback (=pageable) at every piece boundary, against the owned and scoped readbacks.
-;;; Gate 3 (cc): a C harness that includes ext/ml/alien_ml_rt.c checks rt_hstu_fast_prefer against the
+;;; Gate 3 (cc): a C harness that includes ext/ml/alien_ml_rt.c checks rcf_as_hstu_pick, the production dispatch leaf, against the
 ;;;   measured A100 decisions and the ALIEN_ML_HSTU_FAST mode parsing (no GPU needed).
 ;;; Gate 4 (CUDA backend): daemons with ALIEN_ML_HSTU_FAST=0, 1 and 2 agree on forward and backward, and the
 ;;;   auto forward is bit-identical to the kernel family the rule predicts.
@@ -260,7 +260,7 @@
     (print (cat "[PASS] arena downloads with ALIEN_ML_BULK_PIN_ARENA=" mode ": " backend))))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 3: rt_hstu_fast_prefer decisions (C harness, no GPU)
+;; Gate 3: rcf_as_hstu_pick decisions (C harness, no GPU)
 ;; ---------------------------------------------------------------------------
 
 ;; Measured A100 decisions: B, S, H, D, bias mode (0 none, 1 rel, 2 dense), total_L, fwd fast, bwd fast.
@@ -277,15 +277,13 @@
   (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n\n"
        "typedef struct { int64_t B, S, H, D, bm, tl; int fwd, bwd; } Row;\nstatic const Row rows[] = {\n" (rule-rows) "};\n\n"
        "static bool decide(const Row *r, int sms, int smem, bool bwd) {\n"
-       "    RtPrHstuGeo g;\n    memset(&g, 0, sizeof g);\n    g.bmode = (int32_t)r->bm;\n"
-       "    RtHstuFastArgs a;\n    memset(&a, 0, sizeof a);\n"
-       "    a.g = &g; a.B = r->B; a.total_L = r->tl; a.H = r->H; a.D = r->D; a.max_S = r->S;\n"
-       "    RtHstuFastPlan p;\n    memset(&p, 0, sizeof p);\n"
-       "    p.v = r->D <= 32 ? 0 : r->D <= 64 ? 1 : 2; p.bm = (int32_t)r->bm;\n"
-       "    int64_t l = r->S < r->tl ? r->S : r->tl;\n    p.gx = (unsigned)((l + 63) / 64);\n"
-       "    p.nbl = r->bm == 1 ? (unsigned)(2 * r->S - 1) : 0u;\n"
-       "    RtHstuFastFns fn;\n    memset(&fn, 0, sizeof fn);\n    fn.sms = sms; fn.smem_sm = smem;\n"
-       "    return rt_hstu_fast_prefer(&a, &p, &fn, bwd);\n}\n\n"
+       "    int64_t l = r->S < r->tl ? r->S : r->tl;\n"
+       "    RcfHstuReq req = {0, bwd ? 1 : 0, 0, 0, r->bm, 0, 0, 0, r->B, r->tl, r->H, r->D, r->S, 0, 0, 0, 0, 0, 0, 0};\n"
+       "    RcfHstuPlan pl = {r->D <= 32 ? 0 : r->D <= 64 ? 1 : 2, (l + 63) / 64, 0, r->bm == 1 ? 2 * r->S - 1 : 0,\n"
+       "                      0, 0, 0, 0, 0, 0, 0, 0, -1};\n"
+       "    RcfHstuFnInfo fi = {1, 0, sms, smem, 0}; RcfHstuPickOut out;\n"
+       "    return rcf_as_hstu_pick((const uint8_t *)&req, sizeof(req), (const uint8_t *)&pl, sizeof(pl),\n"
+       "                            (const uint8_t *)&fi, sizeof(fi), (uint8_t *)&out, sizeof(out)) == 1;\n}\n\n"
        "int main(void) {\n    int fail = 0;\n"
        "    for (size_t i = 0; i < sizeof rows / sizeof rows[0]; ++i) {\n"
        "        const Row *r = &rows[i];\n"

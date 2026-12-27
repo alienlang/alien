@@ -48,18 +48,8 @@
 #define RT_VLM_D80_SMEM_BM64 45056u
 #define RT_VLM_D80_SMEM_BM128 67584u
 
-enum {
-    RT_VLM_FN_PATCHIFY = 0,
-    RT_VLM_FN_ADD_POS = 1,
-    RT_VLM_FN_VIT_QKV_ROPE_PAD = 2,
-    RT_VLM_FN_VIT_ATTN_UNPAD = 3,
-    RT_VLM_FN_MROPE_GATHER = 4,
-    RT_VLM_FN_SCATTER = 5,
-    RT_VLM_FN_ROPE_GATHER_DELTA = 6,
-    RT_VLM_FN_ADD_BF16 = 7,
-    RT_VLM_FN_PREFILL_QKNORM_MROPE_KV = 8,
-    RT_VLM_FN_COUNT = 9
-};
+/* Kernel indices are the order of the name table in rt_vlm_ensure_module. */
+enum { RT_VLM_FN_COUNT = 9 };
 
 typedef struct {
     uint64_t present, dtype, numel, ptr, nbytes;

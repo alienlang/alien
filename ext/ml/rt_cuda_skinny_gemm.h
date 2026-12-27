@@ -100,17 +100,15 @@ extern int64_t w8f_sk_km_sweep_slots(SK_W, SK_W, SK_R, SK_W, SK_W), w8f_sk_reset
 extern int64_t w8f_sk_km_build_plan(int64_t, int64_t, int64_t, int64_t, int64_t, SK_W),
     w8f_sk_prefill_plan(SK_R, SK_W);
 extern int64_t w8a_fp8_tune_collect(SK_R, int64_t, int64_t, int64_t, int64_t, SK_W);
-extern int64_t sk_as_parse_f32_mode(SK_R), sk_as_prefer_inplace(SK_R), sk_as_parse_budget_ns(SK_R);
+extern int64_t sk_as_parse_f32_mode(SK_R);
 extern int64_t sk_as_swiglu_arch_ok(SK_R), sk_as_abba_reps(int64_t, int64_t, int64_t);
-extern int64_t sk_as_abba_eligible(int64_t, SK_R, int64_t, int64_t, int64_t), sk_as_sort6_u32(SK_W);
 extern int64_t sk_as_plan_argmax(int64_t, int64_t, int64_t, int64_t, SK_W);
 extern int64_t sk_as_plan_gemm(SK_R, SK_W), sk_as_plan_gemm_f32(SK_R, SK_W), sk_as_plan_swiglu(SK_R, SK_W);
 extern int64_t sk_as_plan_rope_qkv(int64_t, int64_t, int64_t, int64_t), sk_as_prefill_eligible(SK_R);
 extern int64_t sk_as_plan_lt_desc(int64_t, int64_t, int64_t, int64_t, SK_W);
-extern int64_t sk_as_cgraph_ok(int64_t, int64_t, int64_t, int64_t, int64_t), sk_as_plan_find(SK_R, SK_R, SK_R);
-extern int64_t sk_as_plan_ht_put(SK_R, SK_W, int64_t), sk_as_km_find(SK_R, SK_R, SK_R);
-extern int64_t sk_as_km_ht_sync(SK_R, SK_W, int64_t), sk_as_graph_buf_find(SK_R, SK_R, SK_R);
-extern int64_t sk_as_graph_ht_sync(SK_R, SK_W, int64_t), sk_as_eager_buf_find(SK_R, int64_t, int64_t);
+extern int64_t sk_as_cgraph_ok(int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t sk_as_km_ht_sync(SK_R, SK_W, int64_t);
+extern int64_t sk_as_graph_ht_sync(SK_R, SK_W, int64_t);
 extern int64_t sk_as_static_weights_check(int64_t, int64_t), sk_as_abba_eval(SK_R, SK_W);
 extern int64_t sk_as_tune_setup(SK_R, SK_R, SK_R, SK_W, SK_W), sk_as_km_lookup(SK_R, SK_R, SK_R, SK_R);
 extern int64_t sk_as_km_commit(SK_R, SK_W, SK_W, SK_W, SK_R);

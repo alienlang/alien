@@ -110,23 +110,4 @@ static inline bool rt_fa4_cg2_encode_half_tmap(
     }
 }
 
-static inline bool rt_fa4_cg2_encode_fp8_tmap(
-    RtFa4TensorMapEncodeTiledFn fn_enc, RtFa4TensorMap *out, CUdeviceptr ptr,
-    int b, int h, int seq, uint32_t box_d, uint32_t box_s, int swizzle, int l2_promo
-) {
-    if (!fn_enc || !out || !ptr || b <= 0 || h <= 0 || seq <= 0 || box_d == 0u || box_s == 0u) return false;
-    if (((uint64_t)ptr & 15ULL) != 0ULL) return false;
-    uint64_t bh = (uint64_t)b * (uint64_t)h;
-    if (bh > (uint64_t)INT32_MAX) return false;
-    uint64_t s_stride = (uint64_t)seq * 128ULL;
-    if (s_stride >= (1ULL << 40)) return false;
-    uint64_t gdim[3] = { 128ULL, (uint64_t)seq, bh };
-    uint64_t gstr[2] = { 128ULL, s_stride };
-    uint32_t box[3]  = { box_d, box_s, 1u };
-    uint32_t estr[3] = { 1u, 1u, 1u };
-    return fn_enc(out, RT_FA4_TMAP_DT_UINT8, 3u, (void *)(uintptr_t)ptr,
-                  gdim, gstr, box, estr, RT_FA4_TMAP_INTERLEAVE_NONE,
-                  swizzle, l2_promo, RT_FA4_TMAP_OOB_NONE) == CUDA_SUCCESS;
-}
-
 #endif /* ALIEN_ML_RT_CUDA_FLASH_FA4_CG2_SM100_H */
