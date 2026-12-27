@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Documented why the Web AudioWorklet code in [`ext/audio_rt/web/`](../ext/audio_rt/web/README.md) stays JavaScript
 - Self-tail loops now keep [`u64`](designs/compiler/alien-u64-design.md) parameters in raw 64-bit registers at any
   number of parameters and blocks, on every target and at `-Os`. Before, loops above 32 AIR blocks boxed high-bit values
   on every iteration unless the source masked them to 60 bits. The caller-buffer Inflate kernels drop those masks and run
