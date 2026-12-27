@@ -215,6 +215,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **Low and high sounds in hybrid Opus files play together again:** sound above 8 kHz came 1.4 ms after the sound below it, which can
   blur attacks. Encode hybrid files again.
 - **Narrowband voice Ogg files no longer play 0.1 ms early.** Nobody can hear that, so nothing needs to be done.
+- **Opus music files that start with silence now start silent:** the first 10 to 50 ms held faint noise, mostly at low bitrates. Nothing
+  needs to be done unless the noise disturbs you. The packets of leading silence change, and sometimes packets with sound after
+  it (mostly the first 30 ms, in rare cases for seconds), nearly always with the same or a smaller error than before.
 - `opus-encoder-delay` gives the delay of an Opus encoder, for programs that write their own files. [Changing the mode inside a
   stream](audio-dsp.md) isn't supported yet.
 - **Win64 large-buffer parity test:**
