@@ -1,0 +1,25 @@
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_afs_test_leaves.aln
+;;; Test-kernel-only Typed Alien-S hook for the AlienFS store authority.
+;;;
+;;; build_unified.aln links this module only into the CAPSTONE_W1_TESTS kernels,
+;;; and its test-only object audit fails when any symbol here turns up in a
+;;; release kernel. The hook therefore lives apart from the production wrapper
+;;; leaves in capstone_kernel/capstone_afs_leaves.aln, which every kernel links.
+;;; Field offsets go through a struct-layout, so the ABI-LEAF-LAYOUT gate
+;;; cross-checks them against kabi_kernel.aln, while kcapstone_afs.inc pins the
+;;; ticket stride with _Static_assert.
+
+;; Reply ticket prefix (the first 64 B of struct reply_ticket, stride 208 B).
+(struct-layout AfsTestTicketHdr
+  (state u8) (err_code u8) (opcode u16) (req_tag u16) (req_tx_id u16)
+  (req_dom_id u32) (dst_dom_id u32)
+  (boot_id u64) (req_dom_gen u64) (dst_dom_gen u64) (reply_tok u64)
+  (slot_ep u64) (expires_ns u64))
+
+;; Expires the ticket END named when the test hook armed it, reporting the hit.
+(def kafs_w_expire_after_end ((tickets (slice u8 mut)) (rc i64) (armed i64)) -> i64
+  (if (or (slice-null? tickets) (< (len tickets) 13312)
+          (= armed 0) (< rc 2) (> rc 65))
+    (return 0))
+  (field-put! AfsTestTicketHdr expires_ns tickets (* (- rc 2) 208) 1)
+  (return 1))

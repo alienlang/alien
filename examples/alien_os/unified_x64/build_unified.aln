@@ -711,6 +711,8 @@
         (vec "capstone_fs/capstone_ufiles_rpc_s.als" "capstone-ufiles-rpc-s" "ufiles.rpc.s")
         (vec "capstone_fs/capstone_ufiles_v21_s.als" "capstone-ufiles-v21-s" "ufiles.v21.s")
         (vec "capstone_kernel/capstone_kafs_s.als" "capstone-kafs-s" "kafs.s")
+        (vec "capstone_kernel/capstone_afs_leaves.aln" "capstone-afs-leaves" "afs.leaves")
+        (vec "capstone_ktest/capstone_afs_test_leaves.aln" "capstone-afs-test-leaves" "afs.test.leaves")
         (vec "capstone_ktest/capstone_kt_run_s.als" "capstone-kt-run-s" "kt.run.s")
         (vec "capstone_ktest/kcapstone_w1w2_leaves.aln" "kcapstone-w1w2-leaves" "kt.w1w2.s")
         (vec "capstone_ktest/capstone_kt_w3_s.als" "capstone-kt-w3-s" "kt.w3.s")
@@ -1503,8 +1505,8 @@
 ;; Shared test-only Capstone leaf objects linked into `k_kcapstone*_test.o`.
 (def- kcap-test-leaf-objs () -> (list str)
   (list "x64_kcap_test_shims.o" "x64_kcap_test2.o" "x64_kcap_test3.o"
-        "capstone-kcap-test-leaves.o" "capstone-kt-run-s.o" "kcapstone-w1w2-leaves.o" "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o"
-        "kcapstone-w3fs-leaves.o"
+        "capstone-kcap-test-leaves.o" "capstone-afs-test-leaves.o" "capstone-kt-run-s.o"
+        "kcapstone-w1w2-leaves.o" "capstone-kt-w3-s.o" "capstone-kt-w3b-s.o" "kcapstone-w3fs-leaves.o"
         "x64_r3_bench.o"))
 
 ;; Kernel C units (with the policy header generated before the Ring-3 services), assembly entry, embedded bench image
@@ -1545,7 +1547,8 @@
          (knb/emit-knb-fsm-obj (cat work "/x64_knb_fsm_test.o") t)
          (link-reloc work ld
            (list "capstone-kcore-leaves.o" "capstone-kcap-leaves.o" "capstone-fspol-leaves.o"
-                 "capstone-fs-cabi.o" "capstone-kafs-s.o" "x64_fspol.o" "x64_kcore_shims.o"
+                 "capstone-fs-cabi.o" "capstone-kafs-s.o" "capstone-afs-leaves.o" "x64_fspol.o"
+                 "x64_kcore_shims.o"
                  "x64_kdom_fsm.o" "x64_kcap_shims.o" "x64_kcap2.o" "x64_kcap3.o")
            "k_kdomain.o")
          (link-reloc work ld (list "x64_knb_shims.o" "x64_knb_fsm.o" "capstone-nb-leaves.o") "k_knetbroker.o")
@@ -2185,12 +2188,12 @@
       (cat acc (leaf-proto-lines (s/split-lines (read-file (cat work "/" (car stems) ".h"))) nil)))))
 
 ;; Requires every struct offset and size compiled into the standalone Typed Alien-S modules to equal the ABI tables.
-;; The exact totals stop a rename from silently dropping a field out of the check: 195 matched, and 40 padding or
+;; The exact totals stop a rename from silently dropping a field out of the check: 342 matched, and 105 padding or
 ;; split-array words without a C member of their own. ktest_table_emit.aln resolves the fields its scripts name itself.
 (def- check-leaf-layouts ((work str) (idx (map str str)) (specs (list (vec str))) (n i64) (u i64)) -> bool (!fs-ro !io)
   (if (null specs)
     (let ((msg (cat "matched=" (str n) " unmatched=" (str u))))
-      (if (and (fx= n 195) (fx= u 40)) (progn (print (cat "ABI-LEAF-LAYOUT PASS " msg " drift=0")) t)
+      (if (and (fx= n 342) (fx= u 105)) (progn (print (cat "ABI-LEAF-LAYOUT PASS " msg " drift=0")) t)
         (progn (print-err (cat "FAIL: ABI leaf layout totals changed: " msg)) nil)))
     (let ((r (abi/leaf-layout-drift idx (s/split-lines (read-file (cat work "/" (at (car specs) 1) ".h"))))))
       (if (equal (at r 2) "") (check-leaf-layouts work idx (cdr specs) (fx+ n (at r 0)) (fx+ u (at r 1)))
@@ -2206,9 +2209,11 @@
                               "capstone-ufiles-v21-s")
                    "#pragma once\n#include <stdint.h>\n"))
     (write-file (cat work "/kernel_leaves.h")
-      (cat (leaf-protos work (list "capstone-kafs-s") "#pragma once\n#include <stdint.h>\n")
+      (cat (leaf-protos work (list "capstone-kafs-s" "capstone-afs-leaves")
+                        "#pragma once\n#include <stdint.h>\n")
            "#ifdef CAPSTONE_W1_TESTS\n"
-           (leaf-protos work (list "capstone-kt-run-s" "kcapstone-w1w2-leaves" "capstone-kt-w3-s" "capstone-kt-w3b-s" "kcapstone-w3fs-leaves") "")
+           (leaf-protos work (list "capstone-afs-test-leaves" "capstone-kt-run-s" "kcapstone-w1w2-leaves"
+                                   "capstone-kt-w3-s" "capstone-kt-w3b-s" "kcapstone-w3fs-leaves") "")
            "#endif\n"))
     t))
 

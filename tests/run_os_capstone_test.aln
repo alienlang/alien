@@ -311,8 +311,15 @@
                            (has-sub (at r9 1) "W3FS-LAYOUT: live kabi locks pass, self-consistent meta/resv swap rejected")
                            (has-sub (at r9 1) "W3FS-LEAVES: mutants=12 killed=12 mir=30/30 x64+a64 strict-unpriv"))
                       "offline: test_kcapstone_w3fs_leaves.aln (layout lock, 30/30 strict MIR, parity, 12/12 mutants)"
-                      (if (fx= (at r9 0) 0) "" (why r9)))))
-    (list st1 st2 st3 st4 st5 st6 st7 st8 st9)))
+                      (if (fx= (at r9 0) 0) "" (why r9))))
+         (r10 (sh/exec-timeout 360 nil
+               (list "build/alien-run" "--lib-dir" "lib"
+                     "examples/alien_os/unified_x64/test_capstone_afs_leaves.aln") ""))
+         (st10 (report (and (fx= (at r10 0) 0) (has-sub (at r10 1) "CAPSTONE-AFS-DIFF: cases=19057 failed=0")
+                           (has-sub (at r10 1) "CAPSTONE-AFS-LEAVES: PASS"))
+                      "offline: test_capstone_afs_leaves.aln (dual-arch strict MIR, 19057 cases, 12 mutants)"
+                      (if (fx= (at r10 0) 0) "" (why r10)))))
+    (list st1 st2 st3 st4 st5 st6 st7 st8 st9 st10)))
 
 ;; ---- Phase 2: Positive Controls & Cold Reboot Persistence ----
 
