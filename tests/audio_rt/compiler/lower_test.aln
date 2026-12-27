@@ -11,9 +11,10 @@
 (import lower_test_mods.lt_node_limits :only (t-node-limits t-node-param-ids))
 (import lower_test_mods.lt_order_state :only (t-graph-order t-lowered-state))
 (import lower_test_mods.lt_param_bindings :only (t-param-bindings t-param-specs))
+(import lower_test_mods.lt_site_vars :only (t-cert-emit-site-vars))
 
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
   (first-fail (list (t-graph-validation) (t-core-nodes) (t-biquad-dsp-parity) (t-cert-emit) (t-graph-limits)
                     (t-node-limits) (t-graph-order) (t-lowered-state) (t-bank-edges) (t-node-param-ids) (t-nodes-edges)
-                    (t-param-bindings) (t-param-specs) (t-rounded-limits)) 1))
+                    (t-param-bindings) (t-param-specs) (t-rounded-limits) (t-cert-emit-site-vars)) 1))

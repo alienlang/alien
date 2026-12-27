@@ -19,7 +19,7 @@
 (import fuzz_proto_huff_live :only (test-live-attr-injection live-tid-loop test-live-misc))
 (import fuzz_proto_huff_hpack :only (test-wasm32-hpack-qpack))
 (import fuzz_proto_huff_hpack_index :only (test-hpack-qpack-mixed-index test-qpack-avl-pred))
-(import fuzz_proto_huff_qpack :only (test-hpack-qpack-scaling test-qpack-evict-bounds))
+(import fuzz_proto_huff_qpack :only (test-hpack-qpack-scaling test-qpack-evict-bounds test-qpack-unacked-fifo-queue))
 
 
 ;; Entry point: run every fuzz family; any property violation raises with its label.
@@ -30,6 +30,7 @@
            (test-qpack-avl-pred)
            (test-hpack-qpack-scaling)
            (test-qpack-evict-bounds)
+           (test-qpack-unacked-fifo-queue)
            (test-jwt-claims)
            (test-jwt-mw)
            (cookie-fuzz-loop 0 300 777)
