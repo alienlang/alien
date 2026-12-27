@@ -411,9 +411,16 @@
                ((res/Err m) (res/Err m))
                ((res/Ok tgt) (res/Ok (res/Some tgt)))))))))))
 
-  ;; Check whether name is a per-worktree root ref (HEAD, ORIG_HEAD, FETCH_HEAD, MERGE_HEAD).
-  (def- worktree-root-ref? ((name str)) -> bool
-    (or (equal name "HEAD") (equal name "ORIG_HEAD") (equal name "FETCH_HEAD") (equal name "MERGE_HEAD")))
+  ;; True iff name[i..] holds only A-Z, '-' and '_', git's syntax for root refs such as HEAD, FETCH_HEAD and CHERRY_PICK_HEAD.
+  (def- root-ref-name? ((name str) (i i64)) -> bool
+    (or (fx>= i (len name))
+        (let ((c (byte name i)))
+          (and (or (and (fx>= c 65) (fx<= c 90)) (fx= c 45) (fx= c 95)) (root-ref-name? name (fx+ i 1))))))
+
+  ;; True iff each worktree keeps its own copy of ref name: root refs and refs/{bisect,worktree,rewritten}/ are never shared.
+  (def- per-worktree-ref? ((name str)) -> bool
+    (or (root-ref-name? name 0) (bytes-span-eq name 0 "refs/bisect/") (bytes-span-eq name 0 "refs/worktree/")
+        (bytes-span-eq name 0 "refs/rewritten/")))
 
   ;; Resolve a loose or packed ref name, chasing symbolic refs up to hops times with cycle detection.
   (def- resolve-ref-fs-loop ((repo GitFsRepo) (name str) (hops i64) (seen (list str)))
@@ -421,15 +428,14 @@
     (cond
       ((fx<= hops 0) (res/Err "git: symbolic ref depth exceeded"))
       ((_cu/str-in-list? name seen) (res/Err "git: symbolic ref cycle detected"))
-      ((and (not (worktree-root-ref? name)) (not (g/valid-ref-name? name)))
-       (res/Err "git: invalid ref name"))
+      ((not (g/valid-ref-name? name)) (res/Err "git: invalid ref name"))
       (t
        (let* ((gd (gitfsrepo-gitdir repo))
               (cd (gitfsrepo-commondir repo))
               (p1 (path-join gd name))
-              ;; Root refs belong to one worktree and never fall back to commondir; FETCH_HEAD holds a line per fetched ref.
-              (root (worktree-root-ref? name))
-              (cap (if root 67108864 4096)))
+              ;; Per-worktree refs never fall back to commondir; FETCH_HEAD holds a line per fetched ref.
+              (own (per-worktree-ref? name))
+              (cap (if own 67108864 4096)))
          (match (read-loose-ref-file p1 cap)
            ((res/Err m) (res/Err m))
            ((res/Ok opt1)
@@ -439,7 +445,7 @@
                  ((g/DirectRef oid) (res/Ok oid))
                  ((g/SymRef next) (resolve-ref-fs-loop repo next (fx- hops 1) (cons name seen)))))
               ((res/None)
-               (let ((p2 (if (or root (equal gd cd)) p1 (path-join cd name))))
+               (let ((p2 (if (or own (equal gd cd)) p1 (path-join cd name))))
                  (match (if (equal p1 p2) (res/Ok (res/None)) (read-loose-ref-file p2 cap))
                    ((res/Err m) (res/Err m))
                    ((res/Ok opt2)
@@ -481,8 +487,7 @@
   (def git-fs-resolve-rev ((repo GitFsRepo) (rev-str str)) -> (res/Result str str) (!fs-ro !try)
     (cond
       ((obj/oid-hex-valid? rev-str) (obj/oid-from-hex rev-str))
-      ((and (not (worktree-root-ref? rev-str)) (not (g/valid-ref-name? rev-str)))
-       (res/Err "git: invalid ref name"))
+      ((not (g/valid-ref-name? rev-str)) (res/Err "git: invalid ref name"))
       (t
        (resolve-rev-candidates repo
                                (list rev-str
