@@ -574,6 +574,63 @@
   (def- sync-step-ok ((st CoreState) (a pr/Mv) (b pr/Mv) (skew bool) (lsn i64) (fb str) (fbp bool)) -> StepOut
     (ss/core-ok-out st (pr/MvList (vec a b (pr/MvBool skew) (pr/MvInt lsn) (pr/MvBytes fb) (pr/MvBool fbp)))))
 
+  ;; Reuse the rejected frame's size to reduce the merge room. One changed row is already the smallest useful prefix.
+  (def- smaller-merge-room ((old sy/SyncReplica) (new sy/SyncReplica) (room i64)) -> i64
+    (let ((changed (sp/sync-extract-changed-rows old new)))
+      (if (or (fx= room 0) (null changed) (null (cdr changed)))
+        -1
+        (let* ((used (sy/sync-merge-frame-bytes old (sy/syncreplica-tables new)))
+               (cap (if (fx< room 0) (sy/SYNC-DUPLEX-ROOM) room)))
+          (fx/ (if (fx< used cap) used cap) 2)))))
+
+  ;; Answer a decoded request, retrying only a capacity refusal from staging against the same replica.
+  (def- answer-sync-step ((st CoreState) (eng en/Engine) (rep sy/SyncReplica) (req sy/SyncReq)
+                          (pt i64) (mrows i64) (free-b i64) (room i64)) -> StepOut
+    (let* ((rr (sy/sync-respond-room rep req pt mrows (sync-heap-max-bytes eng) room))
+           (new-rep (sy/respondresult-replica rr)) (chg (sy/respondresult-changed rr))
+           (skew (sy/respondresult-clock-skew-diag rr)) (r0 (sy/respondresult-resp rr))
+           (rw-r (if (null r0)
+                   (res/Ok (pr/MvNull))
+                   (match (syc/admc-encode-resp r0)
+                     ((res/Err ae) (res/Err (sc/status-from-admc (syc/admc-err-code ae))))
+                     ((res/Ok b) (res/Ok (pr/MvBytes b)))))))
+      (match rw-r
+        ((res/Err code) (ss/core-fail-code st code))
+        ((res/Ok rmv)
+         (if (not chg)
+           (sync-step-ok st rmv (pr/MvBool nil) skew 0 "" nil)
+           (let ((sm (stage-sync-merge st eng rep new-rep (fx+ pt 0) (fx+ free-b 0))))
+             (match (cdr sm)
+               ((res/Ok sr) (sync-step-ok (car sm) rmv (pr/MvBool t) skew (car sr) (car (cdr sr)) (cdr (cdr sr))))
+               ((res/Err code)
+                (if (not (fx= code (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+                  (ss/core-fail-code (car sm) code)
+                  (let ((less (smaller-merge-room rep new-rep room)))
+                    (if (fx>= less 0)
+                      (answer-sync-step (car sm) eng rep req pt mrows free-b less)
+                      (match (syc/admc-encode-resp (sy/make-syncresp (sy/syncreq-hdr req) (sy/RespCapacityExceeded) nil))
+                        ((res/Ok cap-w) (sync-step-ok (car sm) (pr/MvBytes cap-w) (pr/MvBool nil) nil 0 "" nil))
+                        ((res/Err _) (ss/core-fail-code (car sm) code))))))))))))))
+
+  ;; Apply a correlated reply. On capacity refusal the manager still has its original request, so retry it with fewer
+  ;; rows. The accepted step alone advances the cursor, consumes a round trip and returns a frame.
+  (def- take-sync-step ((st CoreState) (eng en/Engine) (rep sy/SyncReplica) (peer str) (resp sy/SyncResp)
+                        (pt i64) (free-b i64) (room i64)) -> StepOut
+    (let* ((pr0 (sy/sync-mgr-on-resp-room (ss/corestate-sync-mgr st) rep peer resp pt room)) (ps (cdr pr0)))
+      (if (null ps)
+        (sync-step-ok (ss/core-state-with-sync st (ss/corestate-sync-rep st) rep (car pr0))
+                      (pr/MvInt 0) (pr/MvNull) nil 0 "" nil)
+        (let ((out (pass-step-out st eng rep (car pr0) ps pt free-b)))
+          (if (not (fx= (bytes-u32-at (ss/stepout-resp out) 12) (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+            out
+            (let* ((new-rep (match ps
+                              ((sy/PassSendReq _ _ next _) next)
+                              ((sy/PassDone _ next _) next)
+                              ((sy/PassPaused _ next _) next)
+                              (_ rep)))
+                   (less (smaller-merge-room rep new-rep room)))
+              (if (fx< less 0) out (take-sync-step (ss/stepout-state out) eng rep peer resp pt free-b less))))))))
+
   ;; OP-SYNC-STEP body: [role (0=responder-req, 1=requester-resp), peer-id, wire-bytes, pt-ms, max-resp-rows, free-b?].
   (def- handle-sync-step ((st CoreState) (body pr/Mv)) -> StepOut
     (let ((eng (ss/corestate-eng st)) (rep (ss/corestate-staged-sync-rep st)))
@@ -595,40 +652,11 @@
                  ((fx= role 0)
                   (match (syc/admc-decode-req wire)
                     ((res/Err ae) (ss/core-fail-code st (sc/status-from-admc (syc/admc-err-code ae))))
-                    ((res/Ok req)
-                     (let* ((rr (sy/sync-respond-budget rep req pt mrows (sync-heap-max-bytes eng)))
-                            (new-rep (sy/respondresult-replica rr)) (chg (sy/respondresult-changed rr))
-                            (skew (sy/respondresult-clock-skew-diag rr)) (r0 (sy/respondresult-resp rr))
-                            (rw-r (if (null r0)
-                                    (res/Ok (pr/MvNull))
-                                    (match (syc/admc-encode-resp r0)
-                                      ((res/Err ae) (res/Err (sc/status-from-admc (syc/admc-err-code ae))))
-                                      ((res/Ok b) (res/Ok (pr/MvBytes b)))))))
-                       (match rw-r
-                         ((res/Err code) (ss/core-fail-code st code))
-                         ((res/Ok rmv)
-                          (if (not chg)
-                            (sync-step-ok st rmv (pr/MvBool nil) skew 0 "" nil)
-                            (let ((sm (stage-sync-merge st eng rep new-rep (fx+ pt 0) (fx+ free-b 0))))
-                              (match (cdr sm)
-                                ((res/Err code)
-                                 (if (fx= code (sc/status-from-eng (en/EngAdmitCapacityExceeded)))
-                                   (match (syc/admc-encode-resp (sy/make-syncresp (sy/syncreq-hdr req) (sy/RespCapacityExceeded) nil))
-                                     ((res/Ok cap-w) (sync-step-ok (car sm) (pr/MvBytes cap-w) (pr/MvBool nil) nil 0 "" nil))
-                                     ((res/Err _) (ss/core-fail-code (car sm) code)))
-                                   (ss/core-fail-code (car sm) code)))
-                                ((res/Ok sr)
-                                 (sync-step-ok (car sm) rmv (pr/MvBool t) skew (car sr) (car (cdr sr)) (cdr (cdr sr)))))))))))))
+                    ((res/Ok req) (answer-sync-step st eng rep req pt mrows free-b -1))))
                  ((fx= role 1)
                   (match (syc/admc-decode-resp wire)
                     ((res/Err ae) (ss/core-fail-code st (sc/status-from-admc (syc/admc-err-code ae))))
-                    ((res/Ok resp)
-                     (let* ((pr0 (sy/sync-mgr-on-resp (ss/corestate-sync-mgr st) rep peer resp pt))
-                            (ps (cdr pr0)))
-                       (if (null ps)
-                         (sync-step-ok (ss/core-state-with-sync st (ss/corestate-sync-rep st) rep (car pr0))
-                                       (pr/MvInt 0) (pr/MvNull) nil 0 "" nil)
-                         (pass-step-out st eng rep (car pr0) ps pt free-b))))))
+                    ((res/Ok resp) (take-sync-step st eng rep peer resp pt free-b -1))))
                  (t (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))))))))))
 
   ;; OP-SYNC-ABORT body: [peer-id].

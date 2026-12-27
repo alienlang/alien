@@ -224,7 +224,7 @@ Reproduce exact per-module size attribution with the same `objcopy` prerequisite
                                   | fixed 16+4 MiB buffers (wasm32)
                                   v
 +-------------------------------------------------------------------+
-|  Pure Alien Engine (lib/db_mobile/, 61 modules, --caps none)      |
+|  Pure Alien Engine (lib/db_mobile/, 63 modules, --caps none)      |
 |  - engine, recover, log, segment, verified_view, row_seg_view     |
 |  - query, live, validate, admit, registers, sync{,_tree,_codec,_persist} |
 |  - search, hybrid_search, search_{norm,attach,seg,util,view}      |

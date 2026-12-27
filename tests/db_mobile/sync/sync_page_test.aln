@@ -1,0 +1,821 @@
+;;; tests/db_mobile/sync/sync_page_test.aln -- Sync pages respect the receiver's log-frame and response limits.
+;;; Two core-profile replicas (lib/db_mobile/step_core.aln) sync through OP-SYNC-PASS and OP-SYNC-STEP. Every staged frame
+;;; is appended to that replica's ADML log, and every scenario ends with a reopen from the log, one more sync, and a
+;;; content check of registers and visible rows. Scenarios cover both granularities, both directions, large values, many
+;;; columns, tombstones, maximum-size rows, rows that grow in the join, interrupted passes, and unchanged ordinary traffic.
+;;; Pure (--caps none --strict-types -O2).
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.segment :as sg)
+(import db_mobile.log :as lg)
+(import db_mobile.proto :as pr)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as syc)
+(import db_mobile.step_codec :as sc)
+(import db_mobile.step_core :as core)
+
+;; Fail the suite with a label unless ok.
+(def- chk ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))
+
+;; One replica: engine state, genesis file, current manifest, the pieces of each log closed by an earlier open (oldest log
+;; and piece first), and the pieces of the active ADML log (newest first).
+(struct Peer (st core/CoreState) (gen str) (man str) (closed (list (list str))) (log (list str)))
+
+;; Result of driving one pass: both peers, messages and message bytes used, whether it finished, the status that ended it
+;; otherwise (0 when the round trips ran out), the size of its largest step response, and a digest of all message bytes.
+(struct Run (a Peer) (b Peer) (msgs i64) (bytes i64) (done bool) (err i64) (largest i64) (digest str))
+
+;; Heap budget of each replica.
+(def- HEAP () -> i64 134217728)
+
+;; Free storage bytes reported by the shell.
+(def- FREE () -> i64 1073741824)
+
+;; Run one ADMQ op and return (state . response).
+(def- call ((st core/CoreState) (op i64) (body pr/Mv)) -> (pair core/CoreState pr/Msg)
+  (match (pr/admq-encode op body)
+    ((res/Err _) (error "request does not encode"))
+    ((res/Ok raw)
+     (let ((o (core/core-step-raw st raw)))
+       (match (pr/admr-decode (core/stepout-resp o) (pr/ADMP-MAX-HEAP-BYTES))
+         ((res/Err _) (error "response does not decode"))
+         ((res/Ok m) (cons (core/stepout-state o) m)))))))
+
+;; Element idx of a list response, or null.
+(def- item ((m pr/Msg) (idx i64)) -> pr/Mv
+  (let ((xs (sc/mv-as-list (pr/msg-body m))))
+    (if (or (null xs) (fx>= idx (vec-len xs))) (pr/MvNull) (vec-ref xs idx))))
+
+;; Integer element idx of a list response, or -1.
+(def- item-int ((m pr/Msg) (idx i64)) -> i64
+  (match (item m idx) ((pr/MvInt n) n) (_ -1)))
+
+;; Bytes element idx of a list response, or "".
+(def- item-bytes ((m pr/Msg) (idx i64)) -> str
+  (match (item m idx) ((pr/MvBytes b) b) (_ "")))
+
+;; True iff a response reports success.
+(def- ok-p ((m pr/Msg)) -> bool (fx= (pr/msg-code m) (sc/STATUS-OK)))
+
+;; Shorthand for a list value.
+(def- mvl ((xs (vec pr/Mv))) -> pr/Mv (pr/MvList xs))
+
+;; Vector of the list xs.
+(def- to-vec ((xs (list pr/Mv))) -> (vec pr/Mv) (fill-vec xs 0 (vec-make (len xs) (pr/MvNull))))
+
+;; Store xs from index i on.
+(def- fill-vec ((xs (list pr/Mv)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
+  (if (null xs) out (fill-vec (cdr xs) (fx+ i 1) (vec-set out i (car xs)))))
+
+;; Column descriptor; a positive mb declares the byte limit that text and bytes columns need.
+(def- col-mv ((cid i64) (nm str) (tag i64) (nullable bool) (mb i64)) -> pr/Mv
+  (mvl (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tag) (pr/MvBool nullable)
+            (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+
+;; Table descriptor with key column 1; gran is 1 (cell) or 2 (row).
+(def- table-mv ((tid i64) (gran i64) (cols (list pr/Mv))) -> pr/Mv
+  (mvl (vec (pr/MvInt tid) (pr/MvStr (if (fx= tid 1) "t_one" "t_two")) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran)
+            (pr/MvInt 0) (mvl (to-vec (cons (col-mv 1 "id" 0 nil 0) cols))))))
+
+;; Two nullable text columns of at most mb bytes each.
+(def- two-texts ((mb i64)) -> (list pr/Mv)
+  (list (col-mv 2 "left" 3 t mb) (col-mv 3 "right" 3 t mb)))
+
+;; Columns 2..n+1 of one type.
+(def- many-cols ((i i64) (n i64) (tag i64) (mb i64) (acc (list pr/Mv))) -> (list pr/Mv)
+  (if (fx< i 1) acc
+    (many-cols (fx- i 1) n tag mb
+               (cons (col-mv (fx+ i 1) (cat "c" (bytes-byte (fx+ 97 (fx/ i 26))) (bytes-byte (fx+ 97 (fxmod i 26)))) tag t mb) acc))))
+
+;; Append staged frame fb (LSN lsn > 0) to the peer's log, then report it written and flushed.
+(def- append-frame ((p Peer) (st core/CoreState) (lsn i64) (fb str)) -> Peer
+  (if (fx<= lsn 0)
+    (make-peer st (peer-gen p) (peer-man p) (peer-closed p) (peer-log p))
+    (let* ((_ (chk "frame within the log limit" (fx<= (len fb) (lg/ADML-MAX-FRAME-BYTES))))
+           (r1 (call st (pr/OP-PERSISTED) (mvl (vec (pr/MvInt lsn)))))
+           (r2 (call (car r1) (pr/OP-FLUSHED) (mvl (vec (pr/MvInt lsn))))))
+      (chk "persisted" (and (ok-p (cdr r1)) (ok-p (cdr r2))))
+      (make-peer (car r2) (peer-gen p) (peer-man p) (peer-closed p) (cons fb (peer-log p))))))
+
+;; Create a replica with these tables and bind it to group 77 (rid 1 creates the group, any other joins it).
+(def- peer-with-heap ((rid i64) (tables (list pr/Mv)) (heap i64)) -> Peer
+  (let* ((c (call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                  (mvl (vec (mvl (to-vec tables)) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
+                            (pr/MvInt heap) (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes (if (fx= rid 1) "saltP001" "saltP002"))
+                            (pr/MvInt rid)))))
+         (_ (chk "create" (ok-p (cdr c))))
+         (p (make-peer (car c) (item-bytes (cdr c) 0) (item-bytes (cdr c) 2) nil (list (item-bytes (cdr c) 1))))
+         (g (call (car c) (if (fx= rid 1) (pr/OP-SYNC-CREATE-GROUP) (pr/OP-SYNC-JOIN))
+                  (mvl (vec (pr/MvInt 77) (pr/MvInt (FREE)))))))
+    (chk "group" (ok-p (cdr g)))
+    (append-frame p (car g) (item-int (cdr g) 1) (item-bytes (cdr g) 2))))
+
+;; Create a peer with the usual test heap budget.
+(def- new-peer ((rid i64) (tables (list pr/Mv))) -> Peer (peer-with-heap rid tables (HEAP)))
+
+;; Name of log n.
+(def- log-name ((n i64)) -> str (cat "log-" (str n) ".adml"))
+
+;; Names of logs i..n.
+(def- log-names ((i i64) (n i64)) -> (list pr/Mv)
+  (if (fx> i n) nil (cons (pr/MvStr (log-name i)) (log-names (fx+ i 1) n))))
+
+;; Reopen a replica from its manifest, genesis and logs; the registers must equal those of the closed replica. Opening
+;; starts a new log and manifest.
+(def- reopen ((p Peer)) -> Peer
+  (let* ((logs (append (peer-closed p) (list (reverse (peer-log p)))))
+         (n (len logs))
+         (salt (cat "saltR00" (str n)))
+         (n1 (car (call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-OPEN-SELECT)
+                        (mvl (vec (pr/MvBytes (peer-man p)) (pr/MvBytes ""))))))
+         (n2 (car (call n1 (pr/OP-OPEN-BEGIN)
+                        (mvl (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
+                                  (pr/MvInt (FREE)) (pr/MvInt 1048576) (pr/MvInt 9))))))
+         (n3 (car (call n2 (pr/OP-INSPECT)
+                        (mvl (vec (mvl (to-vec (cons (pr/MvStr "manifest.0") (cons (pr/MvStr "genesis.adms") (log-names 1 n)))))
+                                  (mvl (vec)) (pr/MvInt 64))))))
+         (n4 (car (call n3 (pr/OP-LOAD)
+                        (mvl (vec (pr/MvInt 0) (pr/MvStr "genesis.adms") (pr/MvBytes (peer-gen p)) (pr/MvBool nil))))))
+         (r5 (call (load-logs n4 logs 1) (pr/OP-LOAD)
+                   (mvl (vec (pr/MvInt 1) (pr/MvStr "") (pr/MvBytes "") (pr/MvBool t)))))
+         (r6 (call (car r5) (pr/OP-OPEN-END) (mvl (vec (pr/MvInt (fx+ n 1)) (pr/MvBytes salt)))))
+         (r7 (call (car r6) (pr/OP-MANIFEST-PUBLISHED) (mvl (vec (pr/MvInt (fx+ n 1)))))))
+    (chk "open" (and (ok-p (cdr r5)) (ok-p (cdr r6)) (ok-p (cdr r7))))
+    (chk "log replays to the same registers" (same-registers-p (peer-st p) (car r7)))
+    (make-peer (car r7) (peer-gen p) (item-bytes (cdr r6) 3) logs (list (item-bytes (cdr r6) 5)))))
+
+;; Load the logs, numbered from i, in order.
+(def- load-logs ((st core/CoreState) (logs (list (list str))) (i i64)) -> core/CoreState
+  (if (null logs)
+    st
+    (load-logs (load-log st (log-name i) (car logs) 0 0 (total-len (car logs) 0)) (cdr logs) (fx+ i 1))))
+
+;; Bytes in all pieces.
+(def- total-len ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total-len (cdr xs) (fx+ acc (len (car xs))))))
+
+;; Load one log of `total` bytes in chunks of at most 1 MiB, as the platform shells do; `at-piece` bytes of the first
+;; piece and `off` bytes of the log are loaded.
+(def- load-log ((st core/CoreState) (name str) (pieces (list str)) (at-piece i64) (off i64) (total i64)) -> core/CoreState
+  (cond
+    ((null pieces) st)
+    ((fx>= at-piece (len (car pieces))) (load-log st name (cdr pieces) 0 off total))
+    (t (let* ((p (car pieces)) (n (len p))
+              (end (if (fx> (fx+ at-piece 1048576) n) n (fx+ at-piece 1048576)))
+              (r (call st (pr/OP-LOAD-CHUNK)
+                       (mvl (vec (pr/MvStr name) (pr/MvInt off) (pr/MvInt total) (pr/MvBytes (sub p at-piece end))
+                                 (pr/MvBool nil))))))
+         (chk "load" (ok-p (cdr r)))
+         (load-log (car r) name pieces end (fx+ off (fx- end at-piece)) total)))))
+
+;; The sync replica of a ready state.
+(def- replica ((st core/CoreState)) -> sy/SyncReplica
+  (let ((r (core/corestate-sync-rep st))) (if (null r) (error "no sync replica") r)))
+
+;; True iff both states hold equal register maps, tombstones included, in tables 1 and (when present) 2.
+(def- same-registers-p ((a core/CoreState) (b core/CoreState)) -> bool
+  (let ((ta (sy/syncreplica-tables (replica a))) (tb (sy/syncreplica-tables (replica b))))
+    (same-tables-p (map-keys ta) ta tb)))
+
+;; Compare the register maps of the listed tables.
+(def- same-tables-p ((tids (list i64)) (ta (map i64 sy/SyncTable)) (tb (map i64 sy/SyncTable))) -> bool
+  (cond
+    ((null tids) t)
+    ((and (equal (sy/synctable-cell-rows (get ta (car tids))) (sy/synctable-cell-rows (get tb (car tids))))
+          (equal (sy/synctable-row-rows (get ta (car tids))) (sy/synctable-row-rows (get tb (car tids)))))
+     (same-tables-p (cdr tids) ta tb))
+    (t nil)))
+
+;; True iff OP-GET returns the same visible row (or none) on both states for keys lo..hi of table tid.
+(def- same-visible-p ((a core/CoreState) (b core/CoreState) (tid i64) (lo i64) (hi i64)) -> bool
+  (if (fx> lo hi)
+    t
+    (let ((q (mvl (vec (pr/MvInt tid) (pr/MvInt lo)))))
+      (and (equal (pr/msg-body (cdr (call a (pr/OP-GET) q))) (pr/msg-body (cdr (call b (pr/OP-GET) q))))
+           (same-visible-p a b tid (fx+ lo 1) hi)))))
+
+;; Text of n copies of one letter chosen by seed.
+(def- text-of ((n i64) (seed i64)) -> str
+  (fill-text n (fx+ 97 (fxmod seed 26)) (strbuf-new n)))
+
+;; Push n copies of byte b, 1,024 at a time.
+(def- fill-text ((n i64) (b i64) (sb !strbuf)) -> str
+  (let ((block (fill-bytes 1024 b (strbuf-new 1024))))
+    (fill-blocks n block sb)))
+
+;; Push n copies of byte b.
+(def- fill-bytes ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill-bytes (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; Push block repeatedly until n bytes are written.
+(def- fill-blocks ((n i64) (block str) (sb !strbuf)) -> str
+  (cond
+    ((fx<= n 0) (strbuf-to-str sb))
+    ((fx< n (len block)) (strbuf-to-str (strbuf-push-str! sb (sub block 0 n))))
+    (t (fill-blocks (fx- n (len block)) block (strbuf-push-str! sb block)))))
+
+;; Commit one write batch at wall clock pt.
+(def- commit ((p Peer) (ops (list pr/Mv)) (pt i64)) -> Peer
+  (let ((w (call (peer-st p) (pr/OP-WRITE) (mvl (vec (mvl (to-vec ops)) (pr/MvInt (FREE)) (pr/MvInt pt))))))
+    (chk "write" (ok-p (cdr w)))
+    (append-frame p (car w) (item-int (cdr w) 0) (item-bytes (cdr w) 1))))
+
+;; Upsert of row pk with these non-key values.
+(def- put-op ((tid i64) (pk i64) (vals (list pr/Mv))) -> pr/Mv
+  (mvl (vec (pr/MvInt 2) (pr/MvInt tid) (mvl (vec (pr/MvInt pk) (mvl (to-vec (cons (pr/MvInt pk) vals))))))))
+
+;; Delete of row pk.
+(def- del-op ((tid i64) (pk i64)) -> pr/Mv (mvl (vec (pr/MvInt 4) (pr/MvInt tid) (pr/MvInt pk))))
+
+;; Commit rows lo..hi, `batch` rows per transaction; row pk gets the values (row-of pk).
+(def- put-range ((p Peer) (tid i64) (lo i64) (hi i64) (batch i64) (pt i64) (row-of (fn (i64) (list pr/Mv)))) -> Peer
+  (if (fx> lo hi)
+    p
+    (let ((end (if (fx> (fx+ lo (fx- batch 1)) hi) hi (fx+ lo (fx- batch 1)))))
+      (put-range (commit p (range-ops tid lo end row-of nil) pt) tid (fx+ end 1) hi batch (fx+ pt 1) row-of))))
+
+;; Upserts for rows lo..hi, in ascending key order.
+(def- range-ops ((tid i64) (lo i64) (hi i64) (row-of (fn (i64) (list pr/Mv))) (acc (list pr/Mv))) -> (list pr/Mv)
+  (if (fx> lo hi) acc (range-ops tid lo (fx- hi 1) row-of (cons (put-op tid hi (row-of hi)) acc))))
+
+;; Deletes for rows lo..hi.
+(def- range-dels ((tid i64) (lo i64) (hi i64) (acc (list pr/Mv))) -> (list pr/Mv)
+  (if (fx> lo hi) acc (range-dels tid lo (fx- hi 1) (cons (del-op tid hi) acc))))
+
+;; Append the frame of step response m (state st) to p, checking the exact size functions of lib/db_mobile/sync.aln against
+;; the real frame and message bytes.
+(def- take-step ((p Peer) (st core/CoreState) (m pr/Msg) (msg str) (msg-size i64)) -> Peer
+  (let* ((fb (item-bytes m 4)) (p1 (append-frame p st (item-int m 3) fb)))
+    (chk "exact frame size"
+         (or (equal fb "")
+             (fx= (len fb) (sy/sync-merge-frame-bytes (replica (peer-st p)) (sy/syncreplica-tables (replica (peer-st p1)))))))
+    (chk "exact message size" (or (equal msg "") (fx= (len msg) msg-size)))
+    p1))
+
+;; Exact size that lib/db_mobile/sync.aln computes for response bytes.
+(def- resp-size ((wire str)) -> i64
+  (match (syc/admc-decode-resp wire) ((res/Ok r) (sy/sync-resp-wire-bytes (sy/syncresp-items r) 70)) ((res/Err _) -1)))
+
+;; Exact size that lib/db_mobile/sync.aln computes for request bytes.
+(def- req-size ((wire str)) -> i64
+  (match (syc/admc-decode-req wire) ((res/Ok r) (sy/sync-req-wire-bytes (sy/syncreq-items r) 70)) ((res/Err _) -1)))
+
+;; Size of the encoded step response m, or `best` if that is larger.
+(def- larger ((m pr/Msg) (best i64)) -> i64
+  (let ((n (fx+ (pr/mv-encoded-size (pr/msg-body m)) 20))) (if (fx> n best) n best)))
+
+;; Status in an answer, 1000 added, or 0 for success.
+(def- answer-status ((wire str)) -> i64
+  (match (syc/admc-decode-resp wire)
+    ((res/Ok r) (let ((c (sy/sync-resp-status-code (sy/syncresp-status r)))) (if (fx= c 0) 0 (fx+ 1000 c))))
+    ((res/Err _) -1)))
+
+;; Deliver request `wire` to b, then its answer to a, until a's pass is done or `limit` round trips are used. The pass is
+;; not done when a step fails, so a page that a receiver cannot store ends the run here.
+(def- drive ((a Peer) (b Peer) (kind i64) (wire str) (pt i64) (rows i64) (limit i64) (msgs i64) (bytes i64) (best i64)
+              (dig str)) -> Run
+  (if (or (not (fx= kind 1)) (fx<= limit 0))
+    (make-run a b msgs bytes (fx= kind 2) 0 best dig)
+    (let ((rb (step-op (peer-st b) 0 wire pt rows)))
+      (if (not (ok-p (cdr rb)))
+        (make-run a b msgs bytes nil (pr/msg-code (cdr rb)) best dig)
+        (let* ((answer (item-bytes (cdr rb) 0))
+               (b1 (take-step b (car rb) (cdr rb) answer (resp-size answer)))
+               (ra (step-op (peer-st a) 1 answer pt rows)))
+          (if (not (ok-p (cdr ra)))
+            (make-run (with-state a (car ra)) b1 (fx+ msgs 1) bytes nil
+                      (let ((st (answer-status answer))) (if (fx> st 0) st (pr/msg-code (cdr ra)))) best dig)
+            (let ((next (item-bytes (cdr ra) 1)))
+              (drive (take-step a (car ra) (cdr ra) next (req-size next)) b1 (item-int (cdr ra) 0) next pt rows
+                     (fx- limit 1) (fx+ msgs 2) (fx+ bytes (fx+ (len wire) (len answer)))
+                     (larger (cdr ra) (larger (cdr rb) best)) (sha256 (cat dig wire answer))))))))))
+
+;; Replace the engine state of a peer.
+(def- with-state ((p Peer) (st core/CoreState)) -> Peer
+  (make-peer st (peer-gen p) (peer-man p) (peer-closed p) (peer-log p)))
+
+;; OP-SYNC-STEP with role 0 (answer a request) or 1 (take an answer).
+(def- step-op ((st core/CoreState) (role i64) (wire str) (pt i64) (rows i64)) -> (pair core/CoreState pr/Msg)
+  (call st (pr/OP-SYNC-STEP)
+        (mvl (vec (pr/MvInt role) (pr/MvStr "peer") (pr/MvBytes wire) (pr/MvInt pt) (pr/MvInt rows) (pr/MvInt (FREE))))))
+
+;; Start (or resume) a's pass with b.
+(def- start ((a Peer) (pass i64)) -> (pair core/CoreState pr/Msg)
+  (call (peer-st a) (pr/OP-SYNC-PASS) (mvl (vec (pr/MvStr "peer") (pr/MvInt pass) (pr/MvInt 100000)))))
+
+;; Run one complete pass from a to b with at most `limit` round trips.
+(def- sync ((a Peer) (b Peer) (pass i64) (pt i64) (rows i64) (limit i64)) -> Run
+  (let ((s (start a pass)))
+    (chk "pass starts" (ok-p (cdr s)))
+    (drive (with-state a (car s)) b (item-int (cdr s) 0) (item-bytes (cdr s) 1) pt rows limit 0 0 0 "")))
+
+;; Check a finished run: converged by content with at most max-msgs messages, both replicas reopen from their logs to the
+;; same registers, and another pass between the reopened replicas needs one round trip and changes nothing.
+(def- converged ((name str) (r Run) (max-msgs i64) (tid i64) (lo i64) (hi i64)) -> bool
+  (chk (cat name ": pass finishes") (run-done r))
+  (chk (cat name ": " (str (run-msgs r)) " messages") (fx<= (run-msgs r) max-msgs))
+  (chk (cat name ": registers equal") (same-registers-p (peer-st (run-a r)) (peer-st (run-b r))))
+  (let* ((a (reopen (run-a r))) (b (reopen (run-b r))) (again (sync a b 900 9000000 10000 2)))
+    (chk (cat name ": idle pass after reopen") (and (run-done again) (fx= (run-msgs again) 2)))
+    (chk (cat name ": visible rows equal") (same-visible-p (peer-st (run-a again)) (peer-st (run-b again)) tid lo hi))))
+;; ---------------------------------------------------------------------------
+;; Scenarios
+;; ---------------------------------------------------------------------------
+
+;; Large values that only one side has, sent as pushes (push? t) or as answers.
+(def- one-sided ((gran i64) (push? bool)) -> bool
+  (let* ((tables (list (table-mv 1 gran (two-texts 100000))))
+         (big (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (text-of 60000 pk)) (pr/MvStr "x"))))
+         (full (put-range (new-peer 1 tables) 1 1 34 17 1000 big))
+         (empty (new-peer 2 tables))
+         (r (if push? (sync full empty 1 5000 10000 40) (sync empty full 2 5000 10000 40))))
+    (chk "a pull that is cut still fills a frame" (or push? (fx> (run-largest r) (sy/SYNC-DUPLEX-ROOM))))
+    (converged (if push? "large values pushed" "large values pulled") r (if push? 10 8) 1 1 34)))
+
+;; The final rows fit an 8 MiB receiver, while admitting the entire page at once exceeds its staging heap.
+(def- tight-admission ((pull? bool)) -> bool
+  (let* ((tables (list (table-mv 1 1 (list (col-mv 2 "value" 3 nil 100000)))))
+         (n (if pull? 34 16)) (bytes (if pull? 60000 100000)) (next (fx+ n 1))
+         (big (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (text-of bytes pk)))))
+         (full (put-range (new-peer 1 tables) 1 1 n (fx/ n 2) 1000 big))
+         (tight (peer-with-heap 2 tables 8388608))
+         (r (if pull?
+              (sync tight full 1 5000 256 40)
+              (sync full (commit tight (list (put-op 1 next (list (pr/MvStr "existing")))) 1000) 1 5000 256 40)))
+         (name (if pull? "heap-limited pull" "heap-limited push with query")))
+    (chk (cat name ": status " (str (run-err r))) (run-done r))
+    (converged name r 24 1 1 next)))
+
+;; Text of a stored row's column idx (1-based among non-key columns), or "" when absent.
+(def- text-at ((p Peer) (tid i64) (pk i64) (idx i64)) -> str
+  (match (sy/sync-replica-read-row (replica (peer-st p)) tid pk)
+    ((res/Ok r) (if (null r) "" (match (vec-ref (dbt/dbrow-vals r) idx) ((dbt/DbText s) s) (_ ""))))
+    ((res/Err _) "")))
+
+;; Large rows on both sides: some on one side only, some on both with either side newer.
+(def- two-sided ((gran i64)) -> bool
+  (let* ((tables (list (table-mv 1 gran (two-texts 100000))))
+         (big-a (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (text-of 50000 pk)) (pr/MvStr "a"))))
+         (big-b (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr "b") (pr/MvStr (text-of 50000 (fx+ pk 7))))))
+         (a0 (put-range (new-peer 1 tables) 1 1 20 20 1000 big-a))
+         (b0 (put-range (new-peer 2 tables) 1 11 45 18 2000 big-b))
+         (a (put-range a0 1 16 25 10 3000 big-a))
+         (r (sync a b0 1 5000 10000 40)))
+    (and (converged "large rows on both sides" r 12 1 1 45)
+         (chk "the newer write wins"
+              (and (equal (text-at (run-b r) 1 5 2) "a") (equal (text-at (run-a r) 1 15 1) "b")
+                   (equal (text-at (run-b r) 1 16 2) "a") (equal (text-at (run-a r) 1 26 1) "b"))))))
+
+;; Rows of 100 short text columns, pulled in full pages.
+(def- many-columns ((gran i64) (rows i64)) -> bool
+  (let* ((tables (list (table-mv 1 gran (many-cols 100 100 3 64 nil))))
+         (row (lambda ((pk i64)) -> (list pr/Mv) (repeat-mv 100 (pr/MvStr (text-of 40 pk)) nil)))
+         (r (sync (new-peer 2 tables) (put-range (new-peer 1 tables) 1 1 rows 150 1000 row) 1 5000 10000 12)))
+    (converged "many columns" r 8 1 1 rows)))
+
+;; List of n references to v.
+(def- repeat-mv ((n i64) (v pr/Mv) (acc (list pr/Mv))) -> (list pr/Mv)
+  (if (fx<= n 0) acc (repeat-mv (fx- n 1) v (cons v acc))))
+
+;; Deletes against large live rows in both directions, and more small tombstones than fit one slice.
+(def- tombstones ((gran i64)) -> bool
+  (let* ((tables (list (table-mv 1 gran (two-texts 100000))))
+         (big (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (text-of 20000 pk)) (pr/MvStr ""))))
+         (small (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr "s") (pr/MvStr ""))))
+         (a0 (put-range (put-range (new-peer 1 tables) 1 1 50 25 1000 big) 1 101 900 800 1100 small))
+         (r0 (sync a0 (new-peer 2 tables) 1 5000 10000 60))
+         (a1 (commit (run-a r0) (range-dels 1 1 20 (range-dels 1 101 900 nil)) 6000))
+         (b1 (put-range (commit (run-b r0) (range-dels 1 31 50 nil) 6100) 1 15 25 11 6200 big))
+         (r (sync a1 b1 2 7000 10000 120)))
+    (and (converged "tombstones" r 70 1 1 120)
+         (chk "deleted and rewritten rows"
+              (and (equal (text-at (run-b r) 1 5 1) "") (equal (text-at (run-a r) 1 40 1) "")
+                   (fx= (len (text-at (run-a r) 1 16 1)) 20000) (equal (text-at (run-b r) 1 500 1) ""))))))
+
+;; Rows of the largest size the schema rules allow, sent both ways in one pass and contended on one key.
+(def- largest-rows ((gran i64)) -> bool
+  (let* ((mb (fx- (val/MAX-ROW-BYTES) (if (fx= gran 1) 68 52)))
+         (tables (list (table-mv 1 gran (list (col-mv 2 "body" 3 t mb)))))
+         (row (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (text-of mb pk)))))
+         (over (call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (pr/OP-CREATE)
+                     (mvl (vec (mvl (vec (table-mv 1 gran (list (col-mv 2 "body" 3 t (fx+ mb 1)))))) (pr/MvInt 1)
+                               (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt (HEAP))
+                               (pr/MvInt 1048576) (pr/MvInt 1) (pr/MvBytes "saltP001") (pr/MvInt 1)))))
+         (a (put-range (put-range (new-peer 1 tables) 1 1 1 1 1000 row) 1 3 3 1 1001 row))
+         (b (put-range (new-peer 2 tables) 1 2 3 1 2000 row))
+         (r (sync a b 1 5000 10000 12)))
+    (and (chk "one byte more is not a valid schema" (not (ok-p (cdr over))))
+         (converged "largest rows both ways" r 12 1 1 3)
+         (chk "largest rows arrive whole" (and (fx= (len (text-at (run-b r) 1 1 1)) mb) (fx= (len (text-at (run-a r) 1 2 1)) mb))))))
+
+;; A pull of `pulled` rows with a large log frame is followed by a push of `pushed` rows of `size` bytes (0: the largest
+;; row the schema allows) from another table.
+(def- pull-then-push ((gran i64) (pulled i64) (pushed i64) (size i64)) -> bool
+  (let* ((mb (fx- (val/MAX-ROW-BYTES) (if (fx= gran 1) 68 52)))
+         (n (if (fx= size 0) mb size))
+         (tables (list (table-mv 1 gran (two-texts 100000)) (table-mv 2 gran (list (col-mv 2 "body" 3 t mb)))))
+         (a (put-range (new-peer 1 tables) 2 1 pushed (if (fx= size 0) 1 20) 1000
+                       (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (text-of n pk))))))
+         (b (put-range (new-peer 2 tables) 1 1 pulled 25 2000
+                       (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (text-of 35000 pk)) (pr/MvStr "")))))
+         (r (sync a b 1 5000 10000 12)))
+    (and (converged "push after a full page" r 14 1 1 pulled)
+         (chk "pushed table" (equal (text-at (run-a r) 2 2 1) (text-at (run-b r) 2 2 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Rows that grow in the join (cell granularity)
+;; ---------------------------------------------------------------------------
+
+;; Row version of replica rid at wall clock ms.
+(def- version ((ms i64) (rid i64)) -> rg/RegVer
+  (match (rg/hlc-pack (rg/make-hlc ms 0)) ((res/Ok h) (rg/make-regver h rid)) ((res/Err _) (error "bad clock"))))
+
+;; Cell row whose column `big` holds n bytes written late, and whose other text column is short and written early.
+(def- half-row ((pk i64) (big i64) (n i64)) -> sy/SyncRow
+  (let* ((late (rg/make-cellreg (version 900 5) (rg/CellValVal (dbt/DbText (text-of n pk)))))
+         (early (rg/make-cellreg (version 500 6) (rg/CellValVal (dbt/DbText "early"))))
+         (cols (put (put (map) big late) (fx- 5 big) early)))
+    (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (version 400 7) (rg/LiveAlive)) cols))))
+
+;; half-row for keys lo..hi.
+(def- half-rows ((lo i64) (hi i64) (big i64) (n i64) (acc (list sy/SyncRow))) -> (list sy/SyncRow)
+  (if (fx> lo hi) acc (half-rows lo (fx- hi 1) big n (cons (half-row hi big n) acc))))
+
+;; A third replica pushes rows into p.
+(def- third-push ((p Peer) (rows (list sy/SyncRow))) -> Peer
+  (let ((hdr (sy/make-syncmsghdr 1 77 (sy/syncreplica-schema-fp (replica (peer-st p))) 5 1)))
+    (match (syc/admc-encode-req (sy/make-syncreq hdr (list (sy/ReqPush 1 rows))))
+      ((res/Err _) (error "third push does not encode"))
+      ((res/Ok wire)
+       (let ((r (step-op (peer-st p) 0 wire 4000 100)))
+         (chk "third push" (ok-p (cdr r)))
+         (append-frame p (car r) (item-int (cdr r) 3) (item-bytes (cdr r) 4)))))))
+
+;; Both sides hold a large value in a different column of the same rows, so each joined row is as large as both together.
+(def- growing-joins () -> bool
+  (let* ((tables (list (table-mv 1 1 (two-texts 100000))))
+         (a (third-push (third-push (new-peer 1 tables) (half-rows 1 20 2 36000 nil)) (half-rows 21 40 2 36000 nil)))
+         (b (third-push (third-push (new-peer 2 tables) (half-rows 1 20 3 36000 nil)) (half-rows 21 40 3 36000 nil)))
+         (r (sync a b 1 5000 10000 20)))
+    (and (converged "rows that grow in the join" r 12 1 1 40)
+         (chk "both halves survive" (and (fx= (len (text-at (run-b r) 1 9 1)) 36000) (fx= (len (text-at (run-a r) 1 9 2)) 36000))))))
+
+;; Joined rows so large that one frame holds a single one, and leaves no room for a second in the answer's step. This is
+;; the slowest case with both sides sending: one key per round trip, plus root, key and final root round trips.
+(def- largest-joins ((n i64)) -> bool
+  (let* ((tables (list (table-mv 1 1 (two-texts 500000))))
+         (a (third-push (third-push (new-peer 1 tables) (half-rows 1 2 2 440000 nil)) (half-rows 3 n 2 440000 nil)))
+         (b (third-push (third-push (new-peer 2 tables) (half-rows 1 2 3 440000 nil)) (half-rows 3 n 3 440000 nil)))
+         (r (sync a b 1 5000 10000 20)))
+    (converged "largest joined rows" r (fx* 2 (fx+ n 3)) 1 1 n)))
+
+;; Deleted row pk with one later text write: large on the wire and in the registers, but never visible.
+(def- hidden-row ((pk i64) (n i64)) -> sy/SyncRow
+  (let ((late (rg/make-cellreg (version 900 5) (rg/CellValVal (dbt/DbText (text-of n pk))))))
+    (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (version 800 7) (rg/LiveDeleted)) (put (map) 2 late)))))
+
+;; Hidden rows for the given keys.
+(def- hidden-rows ((pks (list i64)) (n i64)) -> (list sy/SyncRow)
+  (if (null pks) nil (cons (hidden-row (car pks) n) (hidden-rows (cdr pks) n))))
+
+;; Insert pk into keys sorted by mixed key.
+(def- insert-key ((pk i64) (ks (list i64))) -> (list i64)
+  (if (or (null ks) (fx< (rg/mixedkey-cmp (rg/mix-pk pk) (rg/mix-pk (car ks))) 0))
+    (cons pk ks)
+    (cons (car ks) (insert-key pk (cdr ks)))))
+
+;; Keys 1..n in the order in which a pass visits them.
+(def- visit-order ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx> i n) acc (visit-order (fx+ i 1) n (insert-key i acc))))
+
+;; Keys of ks from position lo up to but not including hi.
+(def- key-range ((ks (list i64)) (lo i64) (hi i64)) -> (list i64)
+  (cond
+    ((or (null ks) (fx<= hi 0)) nil)
+    ((fx> lo 0) (key-range (cdr ks) (fx- lo 1) (fx- hi 1)))
+    (t (cons (car ks) (key-range (cdr ks) 0 (fx- hi 1))))))
+
+;; Each step's log frame and next message are both large: b holds the keys visited first, a the ones after them, so every
+;; request pushes all of a's rows while the answers bring b's.
+(def- full-steps () -> bool
+  (let* ((tables (list (table-mv 1 1 (two-texts 130000))))
+         (ks (visit-order 1 60 nil))
+         (b (third-push (third-push (new-peer 2 tables) (hidden-rows (key-range ks 0 20) 125000))
+                        (hidden-rows (key-range ks 20 40) 125000)))
+         (a (third-push (new-peer 1 tables) (hidden-rows (key-range ks 40 60) 125000)))
+         (r (sync a b 1 5000 10000 20)))
+    (converged "large frame beside a large message" r 14 1 1 60)))
+
+;; The peer receives rows from a third replica after the summaries were exchanged, so its rows grow in the join although
+;; the sender saw none. The same pass still finishes.
+(def- late-rows ((asking? bool)) -> bool
+  (let* ((tables (list (table-mv 1 1 (two-texts 100000))))
+         (full (third-push (third-push (new-peer 1 tables) (half-rows 1 20 2 36000 nil)) (half-rows 21 40 2 36000 nil)))
+         (late (lambda ((p Peer)) -> Peer
+                 (third-push (third-push p (half-rows 1 20 3 36000 nil)) (half-rows 21 40 3 36000 nil))))
+         (empty (new-peer 2 tables)))
+    (if asking?
+      ;; The asking side changes between its request and the answer.
+      (let* ((r1 (sync empty full 1 5000 10000 1)) (r2 (sync (late (run-a r1)) (run-b r1) 1 5000 10000 60)))
+        (converged "asking side grew" r2 16 1 1 40))
+      ;; The answering side changes: it refuses a push that grew, which then goes on with fewer rows.
+      (let* ((r1 (sync full empty 1 5000 10000 1)) (r2 (sync (run-a r1) (late (run-b r1)) 1 5000 10000 60)))
+        (converged "answering side grew" r2 16 1 1 40)))))
+
+;; ---------------------------------------------------------------------------
+;; Exact limits of the receiver
+;; ---------------------------------------------------------------------------
+
+;; Give p a request with these items: the peer after it, and the status in the answer.
+(def- push-to ((p Peer) (items (list sy/SyncReqItem))) -> Run
+  (let ((hdr (sy/make-syncmsghdr 1 77 (sy/syncreplica-schema-fp (replica (peer-st p))) 6 1)))
+    (match (syc/admc-encode-req (sy/make-syncreq hdr items))
+      ((res/Err _) (error "request does not encode"))
+      ((res/Ok wire)
+       (let* ((r (step-op (peer-st p) 0 wire 5000 100)) (answer (item-bytes (cdr r) 0)))
+         (chk "request answered" (ok-p (cdr r)))
+         (make-run p (take-step p (car r) (cdr r) answer (resp-size answer)) 1 (len answer) nil (answer-status answer)
+                   (larger (cdr r) 0) ""))))))
+
+;; Frame that p would log for these rows of table tid.
+(def- frame-for ((p Peer) (tid i64) (rows (list sy/SyncRow))) -> i64
+  (let ((rep (replica (peer-st p))))
+    (match (sy/sync-replica-merge-rows rep tid rows 5000)
+      ((res/Ok m) (sy/sync-merge-frame-bytes rep (sy/syncreplica-tables (sy/syncmergeresult-replica m))))
+      ((res/Err _) (error "rows do not merge")))))
+
+;; A receiver takes every page that its log frame and its step response can hold, to the byte, whoever built the page. One
+;; byte more is refused without a change, or taken in two parts by the side that can ask again.
+(def- exact-limits () -> bool
+  (let* ((cols (list (col-mv 2 "left" 3 t 900000) (col-mv 3 "right" 3 t 100000)))
+         (tables (list (table-mv 1 1 cols) (table-mv 2 1 cols))) (none (new-peer 2 tables))
+         (live (half-rows 1 28 3 60000 nil))
+         ;; hidden-row 60 takes one frame byte for each byte of text.
+         (size (lambda ((k i64)) -> i64 (frame-for none 1 (append live (list (hidden-row 60 k))))))
+         (k (fx+ 1000 (fx- (lg/ADML-MAX-FRAME-BYTES) (size 1000))))
+         (push (lambda ((extra i64)) -> Run (push-to none (list (sy/ReqPush 1 (append live (list (hidden-row 60 extra))))))))
+         (full (push k)) (over (push (fx+ k 1)))
+         ;; The answer to a query for one row of m bytes shares the step response with the frame.
+         (asked (lambda ((m i64)) -> Run
+                  (push-to (third-push none (list (hidden-row 70 m)))
+                           (list (sy/ReqPush 1 (append live (list (hidden-row 60 100000)))) (sy/ReqRowsFor 1 (list 70))))))
+         (m (fx+ 600000 (fx- (pr/ADMR-MAX-BYTES) (run-largest (asked 600000)))))
+         (ans-full (asked m)) (ans-over (asked (fx+ m 1)))
+         ;; The next request shares it with the frame of a pull.
+         (b (third-push (third-push (new-peer 1 tables) (half-rows 1 14 3 60000 nil)) (append (half-rows 15 28 3 60000 nil) (list (hidden-row 60 100000)))))
+         (pull (lambda ((n i64)) -> Run (sync (push-table2 (new-peer 2 tables) n) b 1 5000 10000 20)))
+         (n (fx+ 600000 (fx- (pr/ADMR-MAX-BYTES) (run-largest (pull 600000)))))
+         (req-full (pull n)) (req-over (pull (fx+ n 1))))
+    (and (chk "a full frame is taken" (and (fx= (run-err full) 0) (fx= (len (car (peer-log (run-b full)))) (lg/ADML-MAX-FRAME-BYTES))))
+         (chk "one byte more is refused" (and (fx= (run-err over) 1009) (same-registers-p (peer-st none) (peer-st (run-b over)))))
+         (chk "a full step response is used for an answer" (and (fx= (run-err ans-full) 0) (fx= (run-largest ans-full) (pr/ADMR-MAX-BYTES))))
+         (chk "one byte more is refused there" (and (fx= (run-err ans-over) 1009) (same-registers-p (peer-st (run-a ans-over)) (peer-st (run-b ans-over)))))
+         (chk "a full step response is used for a request" (fx= (run-largest req-full) (pr/ADMR-MAX-BYTES)))
+         (converged "full step response" req-full 10 1 1 60)
+         (chk "one byte more takes another round trip"
+              (and (fx< (run-largest req-over) (pr/ADMR-MAX-BYTES)) (fx= (run-msgs req-over) (fx+ (run-msgs req-full) 2))))
+         (converged "step response one byte over" req-over 12 1 1 60))))
+
+;; p with one hidden row of n bytes in table 2.
+(def- push-table2 ((p Peer) (n i64)) -> Peer (run-b (push-to p (list (sy/ReqPush 2 (list (hidden-row 1 n)))))))
+
+;; ---------------------------------------------------------------------------
+;; Rows left out of a partial merge
+;; ---------------------------------------------------------------------------
+
+;; Register rows of table 1.
+(def- cells ((p Peer)) -> (map i64 rg/CellRow) (sy/synctable-cell-rows (get (sy/syncreplica-tables (replica (peer-st p))) 1)))
+
+;; Rows of table 1 for these keys.
+(def- cell-list ((m (map i64 rg/CellRow)) (ks (list i64))) -> (list sy/SyncRow)
+  (if (null ks) nil (cons (sy/SyncRowCell (get m (car ks))) (cell-list m (cdr ks)))))
+
+;; Row with its large value in column `big`, written at ms.
+(def- timed-row ((pk i64) (big i64) (ms i64)) -> sy/SyncRow
+  (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (version 400 7) (rg/LiveAlive))
+                                   (put (map) big (rg/make-cellreg (version ms 5) (rg/CellValVal (dbt/DbText (text-of 90000 pk))))))))
+
+;; timed-row for every key of ks, each written after the one before it.
+(def- timed-rows ((ks (list i64)) (big i64) (ms i64)) -> (list sy/SyncRow)
+  (if (null ks) nil (cons (timed-row (car ks) big ms) (timed-rows (cdr ks) big (fx+ ms 10)))))
+
+;; Number of keys of ks whose row in `after` is the join of its rows in `before` and `theirs`; every other row must still
+;; be the row of `before`, and rows are taken strictly in the order of ks.
+(def- taken ((ks (list i64)) (before (map i64 rg/CellRow)) (theirs (map i64 rg/CellRow)) (after (map i64 rg/CellRow)) (n i64) (open? bool)) -> i64
+  (if (null ks)
+    n
+    (let* ((k (car ks)) (now (get after k)) (merged (equal now (rg/cell-row-join (get before k) (get theirs k)))))
+      (chk "a row left out keeps its registers" (or merged (equal now (get before k))))
+      (chk "no row is taken after one left out" (or open? (not merged)))
+      (taken (cdr ks) before theirs after (if merged (fx+ n 1) n) merged))))
+
+;; Check p after it took part of the rows ks of `theirs`, written at ms, ms + 10 and so on: nothing records a row left out,
+;; neither its registers, nor the clock, nor the fingerprint, also after a reopen from the log. Returns the reopened peer.
+(def- part-taken ((name str) (before Peer) (p Peer) (theirs (map i64 rg/CellRow)) (ks (list i64)) (ms i64)) -> Peer
+  (let* ((n (taken ks (cells before) theirs (cells p) 0 t))
+         (rep (replica (peer-st p))) (clock (rg/hlc-ms (sy/syncreplica-hlc rep))) (q (reopen p))
+         (empty (match (sy/sync-replica-new 9 (list (sy/synctable-mt (get (sy/syncreplica-tables rep) 1))) nil nil 86400000)
+                  ((res/Ok e) e) ((res/Err _) (error "no replica"))))
+         (fresh (match (sy/sync-replica-merge-rows empty 1 (cell-list (cells p) (map-keys (cells p))) 5000)
+                  ((res/Ok m) (sy/syncmergeresult-replica m)) ((res/Err _) (error "rows do not merge")))))
+    (chk (cat name ": a part is taken") (and (fx> n 0) (fx< n (len ks))))
+    (chk (cat name ": the clock is at the last row taken")
+         (and (fx>= clock (fx+ ms (fx* 10 (fx- n 1)))) (fx< clock (fx+ ms (fx* 10 n)))))
+    (chk (cat name ": the fingerprint covers the rows it holds")
+         (equal (sy/sync-replica-root-summary rep 1) (sy/sync-replica-root-summary fresh 1)))
+    (chk (cat name ": the same after a reopen")
+         ;; Replay receives each row by itself, so its counter can be a few ticks ahead.
+         (and (fx= clock (rg/hlc-ms (sy/syncreplica-hlc (replica (peer-st q)))))
+              (equal (sy/sync-replica-root-summary rep 1) (sy/sync-replica-root-summary (replica (peer-st q)) 1))))
+    q))
+
+;; Both sides change rows that were left out, then sync: the result is the join of everything, in either direction.
+(def- finish-parts ((name str) (a Peer) (b Peer) (left (list i64))) -> bool
+  (let* ((k1 (car left)) (k2 (car (reverse left)))
+         (a1 (commit a (list (put-op 1 k1 (list (pr/MvStr "a wrote") (pr/MvStr "later")))) 90000))
+         (b1 (commit b (list (put-op 1 k2 (list (pr/MvStr "b wrote") (pr/MvStr "later")))) 91000))
+         (want (joined a1 b1)) (r (sync a1 b1 7 95000 10000 60)))
+    (and (converged name r 40 1 1 1)
+         (chk (cat name ": equal to one merge of everything") (equal (cells (run-a r)) want))
+         (chk (cat name ": new writes arrive") (and (equal (text-at (run-b r) 1 k1 1) "a wrote") (equal (text-at (run-a r) 1 k2 1) "b wrote"))))))
+
+;; Table 1 of a after one merge of all rows of b.
+(def- joined ((a Peer) (b Peer)) -> (map i64 rg/CellRow)
+  (match (sy/sync-replica-merge-rows (replica (peer-st a)) 1 (cell-list (cells b) (map-keys (cells b))) 5000)
+    ((res/Ok m) (sy/synctable-cell-rows (get (sy/syncreplica-tables (sy/syncmergeresult-replica m)) 1)))
+    ((res/Err _) (error "rows do not merge"))))
+
+;; A responder and a requester that take only part of a page, are closed and reopened before the rest, and see new writes to
+;; the rows left out on both sides.
+(def- left-out-rows ((asking? bool)) -> bool
+  (let* ((tables (list (table-mv 1 1 (two-texts 200000)))) (ks (visit-order 1 12 nil))
+         (theirs (third-push (new-peer 1 tables) (timed-rows ks 2 6000)))
+         (mine (lambda ((p Peer)) -> Peer (third-push p (timed-rows ks 3 1000)))))
+    (if asking?
+      (let* ((r1 (sync (new-peer 2 tables) theirs 1 5000 10000 1)) (before (mine (run-a r1)))
+             (r2 (sync before (run-b r1) 1 5000 10000 1))
+             (p (part-taken "requester" before (run-a r2) (cells theirs) ks 6000)))
+        (finish-parts "requester parts" p (reopen (run-b r2)) (left-of ks (cells before) (cells p))))
+      (let* ((before (mine (new-peer 2 tables)))
+             (r (push-to before (list (sy/ReqPush 1 (cell-list (cells theirs) ks)) (sy/ReqRowsFor 1 ks))))
+             (p (part-taken "responder" before (run-b r) (cells theirs) ks 6000)))
+        (finish-parts "responder parts" (reopen theirs) p (left-of ks (cells before) (cells p)))))))
+
+;; Keys of ks whose row is the same in both maps.
+(def- left-of ((ks (list i64)) (before (map i64 rg/CellRow)) (after (map i64 rg/CellRow))) -> (list i64)
+  (cond
+    ((null ks) nil)
+    ((equal (get before (car ks)) (get after (car ks))) (cons (car ks) (left-of (cdr ks) before after)))
+    (t (left-of (cdr ks) before after))))
+
+;; ---------------------------------------------------------------------------
+;; Random splits
+;; ---------------------------------------------------------------------------
+
+;; Deterministic pseudo-random successor of x.
+(def- next-rand ((x i64)) -> i64 (fxmod (fx+ (fx* x 48271) 11) 2147483647))
+
+;; Value 0..n-1 from bits of x.
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fx/ x 13) n))
+
+;; Random register of a row with liveness time lms: large, small, null or erased (only before the liveness time).
+(def- random-reg ((x i64) (lms i64)) -> rg/CellReg
+  (let* ((y (next-rand x)) (ms (fx+ 1 (pick y 3000))) (z (next-rand y)) (kind (pick z 10)))
+    (cond
+      ((and (fx= kind 0) (fx> lms 1)) (rg/make-cellreg (version (fx+ 1 (pick y (fx- lms 1))) (fx+ 3 (pick z 3))) (rg/CellValErased)))
+      ((fx= kind 1) (rg/make-cellreg (version ms 4) (rg/CellValVal (dbt/DbNull))))
+      (t (rg/make-cellreg (version ms (fx+ 3 (pick z 3)))
+                          (rg/CellValVal (dbt/DbText (text-of (if (fx< kind 7) (pick (next-rand z) 120000) (pick z 90)) z))))))))
+
+;; Random valid cell row: alive or deleted, with any subset of its two registers.
+(def- random-row ((pk i64) (x i64)) -> sy/SyncRow
+  (let* ((y (next-rand (fx+ x (fx* pk 7919)))) (lms (fx+ 1 (pick y 3000))) (z (next-rand y)) (w (next-rand z))
+         (c2 (if (fx< (pick z 10) 8) (put (map) 2 (random-reg z lms)) (map)))
+         (c3 (if (fx< (pick w 10) 8) (put c2 3 (random-reg w lms)) c2)))
+    (sy/SyncRowCell (rg/make-cellrow pk (rg/make-livereg (version lms 7) (if (fx< (pick w 5) 1) (rg/LiveDeleted) (rg/LiveAlive))) c3))))
+
+;; Random rows for keys lo..hi, leaving out about a quarter.
+(def- random-rows ((lo i64) (hi i64) (x i64)) -> (list sy/SyncRow)
+  (cond
+    ((fx> lo hi) nil)
+    ((fx< (pick (next-rand (fx+ x lo)) 4) 1) (random-rows (fx+ lo 1) hi x))
+    (t (cons (random-row lo x) (random-rows (fx+ lo 1) hi x)))))
+
+;; p with random rows for keys lo..hi, eight keys to a push.
+(def- random-peer ((p Peer) (lo i64) (hi i64) (x i64)) -> Peer
+  (if (fx> lo hi)
+    p
+    (let ((rows (random-rows lo (fx+ lo 7) x)))
+      (random-peer (if (null rows) p (third-push p rows)) (fx+ lo 8) hi (next-rand x)))))
+
+;; Let b store one request of a's pass whose answer is lost.
+(def- lost-answer ((a Peer) (b Peer) (pt i64) (rows i64)) -> Run
+  (let* ((s (start a 1)) (_ (chk "pass starts" (ok-p (cdr s)))) (wire (item-bytes (cdr s) 1)))
+    (if (not (fx= (item-int (cdr s) 0) 1))
+      (make-run (with-state a (car s)) b 0 0 nil 0 0 "")
+      (let* ((r (step-op (peer-st b) 0 wire pt rows)) (answer (item-bytes (cdr r) 0)))
+        (chk "request answered" (ok-p (cdr r)))
+        (make-run (with-state a (car s)) (take-step b (car r) (cdr r) answer (resp-size answer)) 1 (len wire) nil 0 0 "")))))
+
+;; Do n random things to a and b, then sync to the end: cut passes in both directions with random page sizes, answers that
+;; get lost, reopened replicas, and new writes. `want` is the join of every row that ever existed.
+(def- random-steps ((a Peer) (b Peer) (n i64) (x i64) (pt i64) (want (map i64 rg/CellRow))) -> bool
+  (if (fx<= n 0)
+    (let* ((r1 (sync a b 1 pt 10000 200)) (r (if (run-done r1) r1 (sync (run-a r1) (run-b r1) 2 pt 10000 200))))
+      (chk "at most one pass ends early, with a clear error" (or (run-done r1) (fx= (run-err r1) 1009)))
+      (chk "random: pass finishes" (run-done r))
+      (chk "random: both sides equal one merge of everything" (and (equal (cells (run-a r)) want) (equal (cells (run-b r)) want))))
+    (let* ((y (next-rand x)) (z (next-rand y)) (rows (at (vec 1 3 20 10000) (pick z 4))) (pt1 (fx+ pt 1)))
+      (cond
+        ((fx< (pick y 10) 6)
+         (let ((r (sync a b 1 pt rows (fx+ 1 (pick (next-rand z) 4)))))
+           (chk "a pass stops only for a clear error" (or (fx= (run-err r) 0) (fx= (run-err r) 1009)))
+           (random-steps (run-b r) (run-a r) (fx- n 1) z pt1 want)))
+        ((fx< (pick y 10) 7) (let ((r (lost-answer a b pt rows))) (random-steps (run-b r) (run-a r) (fx- n 1) z pt1 want)))
+        ((fx< (pick y 10) 8) (random-steps (reopen b) a (fx- n 1) z pt1 want))
+        (t (let* ((pk (fx+ 1 (pick z 40)))
+                  (a1 (commit a (list (if (fx< (pick z 7) 1) (put-op 1 pk (list (pr/MvNull) (pr/MvStr "w")))
+                                        (put-op 1 pk (list (pr/MvStr (text-of (pick z 100000) z)) (pr/MvNull))))) pt)))
+             (random-steps b a1 (fx- n 1) z pt1 (put want pk (rg/cell-row-join (get-or want pk (rg/cell-row-empty pk)) (get (cells a1) pk))))))))))
+
+;; random-steps for seeds x, x + 1 and so on, n of them.
+(def- random-runs ((x i64) (n i64)) -> bool
+  (if (fx<= n 0)
+    t
+    (let* ((tables (list (table-mv 1 1 (two-texts 200000)))) (y (next-rand (fx* x 7717)))
+           (a (random-peer (new-peer 1 tables) 1 40 y)) (b (random-peer (new-peer 2 tables) 1 40 (next-rand (fx+ y 5)))))
+      (and (random-steps a b (fx+ 3 (pick y 10)) y 10000 (joined a b)) (random-runs (fx+ x 1) (fx- n 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Interrupted passes
+;; ---------------------------------------------------------------------------
+
+;; Run `cut` round trips, let b store one more request whose answer is lost, then continue: with the same pass after a
+;; local write on a (reopen? nil), or with a new pass between replicas reopened from their logs (reopen? t).
+(def- interrupted ((gran i64) (cut i64) (reopen? bool)) -> bool
+  (let* ((tables (list (table-mv 1 gran (two-texts 100000))))
+         (big (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (text-of 50000 pk)) (pr/MvStr "a"))))
+         (a (put-range (new-peer 1 tables) 1 1 30 15 1000 big))
+         (b (put-range (new-peer 2 tables) 1 21 45 13 2000 big))
+         (r1 (sync a b 1 5000 10000 cut))
+         (s (start (run-a r1) 1))
+         (_ (chk "resume" (ok-p (cdr s))))
+         (lost (step-op (peer-st (run-b r1)) 0 (item-bytes (cdr s) 1) 5000 10000))
+         (_2 (chk "answered" (ok-p (cdr lost))))
+         (b1 (append-frame (run-b r1) (car lost) (item-int (cdr lost) 3) (item-bytes (cdr lost) 4)))
+         (a1 (with-state (run-a r1) (car s)))
+         (r (if reopen?
+              (sync (reopen a1) (reopen b1) 2 5000 10000 40)
+              (sync (put-range a1 1 15 35 16 5500 big) b1 1 6000 10000 40))))
+    (converged "interrupted pass" r 14 1 1 45)))
+
+;; ---------------------------------------------------------------------------
+;; Ordinary traffic
+;; ---------------------------------------------------------------------------
+
+;; Small rows and medium pages take exactly the messages they took before pages also counted the receiver's limits: the
+;; same number, bytes and content (measured then).
+(def- ordinary ((name str) (gran i64) (rows i64) (want-msgs i64) (want-bytes i64) (want i64)) -> bool
+  (let* ((tables (list (table-mv 1 gran (list (col-mv 2 "title" 3 nil 65536) (col-mv 3 "score" 0 t 0)))))
+         (note (lambda ((pk i64)) -> (list pr/Mv) (list (pr/MvStr (text-of (fx+ 20 (fxmod pk 40)) pk)) (pr/MvInt pk))))
+         (a (put-range (new-peer 1 tables) 1 1 1200 1200 1000 note))
+         (b (put-range (new-peer 2 tables) 1 1001 2200 1200 2000 note))
+         (r1 (sync a (new-peer 2 tables) 1 5000 rows 4000))
+         (r2 (sync a b 2 5000 rows 4000)))
+    (and (converged name r2 1032 1 901 1100)
+         (ordinary-same name (fx+ (run-msgs r1) (run-msgs r2)) (fx+ (run-bytes r1) (run-bytes r2)) want-msgs want-bytes
+                        (short-digest (cat (run-digest r1) (run-digest r2))) want))))
+
+;; First 56 bits of the digest of s.
+(def- short-digest ((s str)) -> i64
+  (let ((d (sha256 s))) (fx+ (bytes-u32-at d 0) (fx* 4294967296 (fx/ (bytes-u32-at d 4) 256)))))
+
+;; Compare counts and digest, naming the measured values on a mismatch.
+(def- ordinary-same ((name str) (msgs i64) (bytes i64) (want-msgs i64) (want-bytes i64) (got i64) (want i64)) -> bool
+  (chk (cat name ": messages " (str msgs) ", bytes " (str bytes) ", digest " (str got))
+       (and (fx= msgs want-msgs) (fx= bytes want-bytes) (fx= got want))))
+
+;; Twenty integer columns: the byte cap of a page, not its row cap, splits this pull.
+(def- ordinary-pages ((want-msgs i64) (want-bytes i64) (want i64)) -> bool
+  (let* ((tables (list (table-mv 1 1 (many-cols 20 20 0 0 nil))))
+         (row (lambda ((pk i64)) -> (list pr/Mv) (repeat-mv 20 (pr/MvInt pk) nil)))
+         (r (sync (new-peer 2 tables) (put-range (new-peer 1 tables) 1 1 4300 2150 1000 row) 1 5000 10000 20)))
+    (and (converged "integer pages" r 8 1 1 50)
+         (ordinary-same "integer pages" (run-msgs r) (run-bytes r) want-msgs want-bytes
+                        (short-digest (run-digest r)) want))))
+
+;; Scenarios that fit a 256 MiB Wasm instance together; 0 iff all pass.
+(def main () -> i64
+  (if (and (tight-admission t) (tight-admission nil) (one-sided 1 t) (growing-joins) (ordinary "ordinary cell rows" 1 256 1074 724805 25669851029075470)) 0 1))
+
+;; Exercise the receiving heap limit in both roles.
+(def main-heap () -> i64 (if (and (tight-admission t) (tight-admission nil)) 0 1))
+
+;; Every other scenario, run natively by sync_page_all_test.aln; 0 iff all pass.
+(def main-all () -> i64
+  (if (and (one-sided 1 nil) (one-sided 2 t) (one-sided 2 nil) (largest-rows 1) (interrupted 1 3 t) (two-sided 1) (two-sided 2) (many-columns 1 340) (many-columns 2 450)
+           (tombstones 1) (tombstones 2) (largest-rows 2) (pull-then-push 1 50 2 0) (pull-then-push 2 50 2 0) (pull-then-push 1 35 26 69000) (largest-joins 4) (largest-joins 3) (full-steps) (late-rows nil)
+           (late-rows t) (exact-limits) (left-out-rows nil) (left-out-rows t) (random-runs 1 24) (interrupted 1 2 nil) (interrupted 2 2 nil) (interrupted 2 3 t)
+           (ordinary "ordinary rows" 2 10000 1074 531605 18208276250036079) (ordinary-pages 8 2701096 25808223353467447))
+    0 1))

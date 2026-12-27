@@ -429,6 +429,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   reload does, and UIKit shows the error on screen. `AM_RELOAD_FLAG_FORCE_RESET` still starts the state over, and so does
   a plain differential reload (`am_app_hot_reload_diff`) to another schema whose code has no `migrate()`.
 - **AlienDB Mobile step responses:** All profiles restore the previous handle state when a result cannot be encoded.
+- **AlienDB Mobile sync pages:** Updated devices choose page prefixes that fit the receiver's log-frame, response and
+  heap limits. The rest of the page is sent again. Update all devices in a group to use the same page sizing.
 - **AlienDB Mobile engine-level code no longer drops sync, search or vector state:** a checkpoint by an Alien program that
   imports `db_mobile.engine` directly used to lose the sync group, row versions, delete markers and index entries, so
   deleted rows could come back from other devices. It now fails with `EngProfileRequired` (status `115`, "unsupported
