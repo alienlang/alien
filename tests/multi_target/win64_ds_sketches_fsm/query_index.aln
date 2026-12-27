@@ -1,0 +1,282 @@
+;;; Typed query engine and composite index cases for win64_ds_sketches_fsm_parity_test.aln. The snapshot is
+;;; only fixture setup here, because storage itself already has Windows coverage; what runs is the
+;;; order-preserving composite key encoding and the query pipeline above it.
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.cidx :as cx)
+(import db.aql :as aq)
+(import ds_show :as w)
+
+;; A database value in words, keeping float bits and binary payloads.
+(def- val ((v dbt/DbVal)) -> any
+  (match v
+    ((dbt/DbNull) 'null) ((dbt/DbInt n) n) ((dbt/DbReal x) x) ((dbt/DbText x) x)
+    ((dbt/DbBool b) (list 'bool b)) ((dbt/DbBytes x) (list 'bytes x))))
+
+;; One row in words.
+(def- row ((r (vec dbt/DbVal))) -> any (cols r 0))
+
+;; Columns of a row from i.
+(def- cols ((r (vec dbt/DbVal)) (i i64)) -> any
+  (if (fx>= i (len r)) nil (cons (val (at r i)) (cols r (fx+ i 1)))))
+
+;; Rows in words, in the order the engine gave them.
+(def- rows ((rs (list (vec dbt/DbVal)))) -> any
+  (if (null rs) nil (cons (row (car rs)) (rows (cdr rs)))))
+
+;; The first column of each row.
+(def- pks ((rs (list (vec dbt/DbVal)))) -> any
+  (if (null rs) nil (cons (val (at (car rs) 0)) (pks (cdr rs)))))
+
+;; The value of a call that must succeed, naming a database error in words.
+(def- (need a) ((r (res/Result a dbt/DbErr))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; A result in words.
+(def- (either a) ((r (res/Result a dbt/DbErr))) -> any
+  (match r ((res/Ok _) 'ok) ((res/Err e) (dbt/db-err-msg e))))
+
+;; Table 1: id, city, amount, score and a flag, with a hash index and an ordered one.
+(def- sales-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "sales" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "city" 'str nil "")
+      (dbt/make-coldef "amount" 'i64 t "") (dbt/make-coldef "score" 'f64 t "") (dbt/make-coldef "ok" 'bool nil ""))
+    (list (dbt/make-indexdef "idx_city" "city" nil) (dbt/make-indexdef "idx_amt" "amount" t)) 'full))
+
+;; Table 2: one row per city, for joins that do not all match.
+(def- city-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 2 "city" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "name" 'str nil "") (dbt/make-coldef "budget" 'i64 nil ""))
+    nil 'full))
+
+;; One generated sales row, with null amounts and both signed zeros in the score.
+(def- sale ((i i64)) -> dbt/DbRow
+  (dbt/make-dbrow i
+    (vec (dbt/DbInt i) (dbt/DbText (nth (fxmod (fx* i 31) 5) (list "oslo" "lima" "kyiv" "suva" "quito")))
+      (if (fx= (fxmod i 17) 0) (dbt/DbNull) (dbt/DbInt (fxmod (fx* i 104729) 5000)))
+      (cond ((fx= (fxmod i 23) 0) (dbt/DbReal -0.0)) ((fx= (fxmod i 23) 1) (dbt/DbReal 0.0))
+            ((fx= (fxmod i 29) 0) (dbt/DbNull))
+            (t (dbt/DbReal (f64/ (f64 (fx- (fxmod (fx* i 7919) 20000) 10000)) 37.0))))
+      (dbt/DbBool (fx= (fxmod i 3) 0)))))
+
+;; Put generated sales rows from i to n.
+(def- put-sales ((snap st/DbSnap) (i i64) (n i64)) -> st/DbSnap
+  (if (fx>= i n) snap (put-sales (need (st/db-snap-put snap 1 (sale i))) (fx+ i 1) n)))
+
+;; The fixture snapshot.
+(def- fixture () -> st/DbSnap
+  (let* ((e (st/db-empty-snap "dsparity01234567")) (s1 (need (st/db-create-table e (sales-schema))))
+         (s2 (need (st/db-create-table s1 (city-schema)))) (s3 (put-sales s2 0 600)))
+    (need (st/db-snap-put (need (st/db-snap-put (need (st/db-snap-put s3 2 (city-row 10 "oslo" 100000)))
+                            2 (city-row 11 "lima" 50000)))
+            2 (city-row 12 "nowhere" 1)))))
+
+;; One city row.
+(def- city-row ((id i64) (nm str) (budget i64)) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbText nm) (dbt/DbInt budget))))
+
+;; Composite key encoding: the whole point is that byte order and value order are the same order.
+(def- key-cases () -> str
+  (let* ((inf (f64/ 1.0 0.0))
+         (reals (list (dbt/DbReal (f64- 0.0 inf)) (dbt/DbReal -1.5) (dbt/DbReal -0.0) (dbt/DbReal 1.0e-300)
+                  (dbt/DbReal 2.5) (dbt/DbReal inf) (dbt/DbReal (f64/ 0.0 0.0))))
+         (mixed (list (dbt/DbNull) (dbt/DbBool nil) (dbt/DbBool t) (dbt/DbInt (dbt/DB-I61-MIN)) (dbt/DbInt -5)
+                  (dbt/DbInt 0) (dbt/DbInt (dbt/DB-I61-MAX)) (dbt/DbReal 1.0)
+                  (dbt/DbText "a") (dbt/DbText (cat "a" (bytes-byte 0))) (dbt/DbText (cat "a" (bytes-byte 0) "b"))
+                  (dbt/DbText "ab") (dbt/DbBytes "a"))))
+    (cat (w/holds "real keys keep their order" (increasing reals) (encoded reals))
+      (w/holds "mixed keys keep their order" (increasing mixed) (encoded mixed))
+      (w/check "signed zeros share a key" (equal (cx/cidx-enc-one (dbt/DbReal -0.0)) (cx/cidx-enc-one (dbt/DbReal 0.0))) t)
+      (w/line "tuple keys" (list (cx/cidx-encode-key (list (dbt/DbText (cat "a" (bytes-byte 0) "b")) (dbt/DbInt -5)) 77)
+                             (cx/cidx-encode-prefix (list (dbt/DbText "oslo")))
+                             (cx/cidx-encode-prefix nil) (cx/cidx-any-null-p (list (dbt/DbInt 1) (dbt/DbNull)))
+                             (cx/cidx-b01) (cx/cidx-bff))))))
+
+;; True when the encoded keys strictly increase.
+(def- increasing ((vs (list dbt/DbVal))) -> bool
+  (or (null vs) (null (cdr vs))
+      (and (fx< (dbt/dbval-compare (dbt/DbText (cx/cidx-enc-one (car vs))) (dbt/DbText (cx/cidx-enc-one (car (cdr vs))))) 0)
+           (increasing (cdr vs)))))
+
+;; The encoded key of each value.
+(def- encoded ((vs (list dbt/DbVal))) -> any
+  (if (null vs) nil (cons (cx/cidx-enc-one (car vs)) (encoded (cdr vs)))))
+
+;; Seeks and scans over a composite index, including maintenance from transaction operations.
+(def- index-cases ((snap st/DbSnap)) -> str
+  (let* ((x (need (cx/cidx-of-snap snap "city_score" 1 (list 1 3) nil)))
+         (u0 (cx/cidx-create "u" 1 (list 1 3) t))
+         (u1 (need (cx/cidx-put u0 (sale-like 1 "oslo" (dbt/DbReal 0.0)))))
+         (dup (cx/cidx-put u1 (sale-like 2 "oslo" (dbt/DbReal -0.0))))
+         (n1 (need (cx/cidx-put u1 (sale-like 3 "oslo" (dbt/DbNull)))))
+         (n2 (cx/cidx-put n1 (sale-like 4 "oslo" (dbt/DbNull))))
+         (moved (need (cx/cidx-put u1 (sale-like 1 "lima" (dbt/DbReal 0.0)))))
+         (ops (list (st/TxnPut 1 900 (sale-like 900 "oslo" (dbt/DbReal 1.0))) (st/TxnDel 1 5) (st/TxnDel 2 10)))
+         (x1 (need (cx/cidx-maintain x ops))))
+    (cat (w/check "index size" (list (cx/cidx-count x) (cx/cidx-count x1)) (list 600 600))
+      (w/check "maintained entries"
+        (list (cx/cidx-seek x (list (dbt/DbText "oslo") (dbt/DbReal 1.0)))
+          (cx/cidx-seek x1 (list (dbt/DbText "oslo") (dbt/DbReal 1.0)))
+          (null (cx/cidx-key-of x1 5))
+          (equal (cx/cidx-key-of x1 10) (cx/cidx-key-of x 10)))
+        (list nil (list 900) t t))
+      (w/line "seeks" (list (cx/cidx-seek x (list (dbt/DbText "oslo") (dbt/DbReal 0.0)))
+                        (cx/cidx-seek x (list (dbt/DbText "oslo") (dbt/DbReal -0.0)))
+                        (cx/cidx-prefix-scan x (list (dbt/DbText "suva")) 20)
+                        (cx/cidx-range-scan x (list (dbt/DbText "oslo")) (dbt/DbReal -10.0) (dbt/DbReal 10.0) -1)
+                        (cx/cidx-range-scan-desc x (list (dbt/DbText "oslo")) (dbt/DbReal -10.0) (dbt/DbReal 10.0) 15)
+                        (cx/cidx-prefix-scan x1 (list (dbt/DbText "oslo")) 8) (cx/cidx-key-of x 42) (cx/cidx-key-of x 9999)))
+      (w/line "uniqueness" (list (either dup) (match n2 ((res/Ok y) (cx/cidx-count y)) ((res/Err e) (dbt/db-err-msg e)))
+                             (cx/cidx-count moved) (cx/cidx-seek moved (list (dbt/DbText "oslo")))
+                             (cx/cidx-seek moved (list (dbt/DbText "lima") (dbt/DbReal 0.0))))))))
+
+;; A sales-shaped row with a chosen score.
+(def- sale-like ((id i64) (city str) (score dbt/DbVal)) -> dbt/DbRow
+  (dbt/make-dbrow id (vec (dbt/DbInt id) (dbt/DbText city) (dbt/DbInt 1) score (dbt/DbBool t))))
+
+;; Access paths and the relational pipeline, where nulls decide most of the answers.
+(def- pipeline-cases ((snap st/DbSnap)) -> str
+  (let* ((all (aq/aql-scan snap 1)) (x (need (cx/cidx-of-snap snap "city_score" 1 (list 1 3) nil))))
+    (cat (w/check "scan size" (len all) 600)
+      (w/line "access" (list (maybe-row (aq/aql-pk snap 1 42)) (maybe-row (aq/aql-pk snap 1 9999))
+                         (pks (aq/aql-pk-range snap 1 590 700 -1))
+                         (pks (aq/aql-order-by (aq/aql-idx-eq snap 1 "idx_city" (dbt/DbText "suva")) (list (cons 0 nil))))
+                         (pks (aq/aql-idx-range snap 1 "idx_amt" (dbt/DbInt 4900) (dbt/DbInt 5000) -1))
+                         (pks (aq/aql-idx-range-desc snap 1 "idx_amt" (dbt/DbInt 0) (dbt/DbInt 5000) 12))
+                         (pks (aq/aql-cidx-prefix snap x (list (dbt/DbText "quito")) 10))
+                         (pks (aq/aql-cidx-range snap x (list (dbt/DbText "lima")) (dbt/DbReal 0.0) (dbt/DbReal 5.0) -1))))
+      (w/check "IN matches generated amounts"
+        (pks (aq/aql-filter all (aq/AqlIn 2 (list (dbt/DbInt 4729) (dbt/DbNull) (dbt/DbInt 4458)))))
+        (list 1 2))
+      (w/check "NOT IN with a NULL candidate matches no rows"
+        (pks (aq/aql-filter all (aq/AqlNot (aq/AqlIn 2 (list (dbt/DbInt 4729) (dbt/DbNull))))))
+        nil)
+      (w/line "predicates" (predicates all (list (aq/AqlGe 2 (dbt/DbInt 4500)) (aq/AqlNot (aq/AqlGe 2 (dbt/DbInt 4500)))
+                                             (aq/AqlOr (aq/AqlIsNull 2) (aq/AqlEq 1 (dbt/DbText "suva")))
+                                             (aq/AqlAnd (aq/AqlEq 1 (dbt/DbText "oslo")) (aq/AqlLt 3 (dbt/DbReal 0.0)))
+                                             (aq/AqlIn 2 (list (dbt/DbInt 4729) (dbt/DbNull) (dbt/DbInt 4458)))
+                                             (aq/AqlNot (aq/AqlIn 2 (list (dbt/DbInt 4729) (dbt/DbInt 4458))))
+                                             (aq/AqlBetween 3 (dbt/DbReal -0.0) (dbt/DbReal 0.0))
+                                             (aq/AqlNe 1 (dbt/DbText "oslo")) (aq/AqlLe 0 (dbt/DbInt 3))
+                                             (aq/AqlGt 4 (dbt/DbBool nil)) (aq/AqlTrue))))
+      (w/line "shaped" (list (rows (aq/aql-distinct (aq/aql-project all (list 1))))
+                         (rows (aq/aql-top-k all (list (cons 2 t) (cons 0 nil)) 8))
+                         (rows (aq/aql-top-k all (list (cons 3 nil) (cons 0 nil)) 8))
+                         (pks (aq/aql-limit (aq/aql-order-by all (list (cons 1 nil) (cons 2 t))) 100 20))
+                         (aq/aql-limit all 10000 5) (aq/aql-top-k all (list (cons 2 t)) 0))))))
+
+;; An optional row in words.
+(def- maybe-row ((r (? (vec dbt/DbVal)))) -> any (if (null r) nil (row r)))
+
+;; Row counts and the first keys of each predicate, so a three-valued mistake cannot hide in a count.
+(def- predicates ((all (list (vec dbt/DbVal))) (ps (list aq/AqlPred))) -> any
+  (if (null ps) nil
+    (let ((rs (aq/aql-filter all (car ps))))
+      (cons (list (len rs) (pks (aq/aql-limit rs 0 12))) (predicates all (cdr ps))))))
+
+;; Aggregates, windows and both join implementations over the same inputs.
+(def- aggregate-cases ((snap st/DbSnap)) -> str
+  (let* ((all (aq/aql-scan snap 1)) (a (need (aq/aql-agg all 2))) (f (need (aq/aql-agg all 3)))
+         (oslo (aq/aql-filter all (aq/AqlEq 1 (dbt/DbText "oslo"))))
+         (ties (list (vec (dbt/DbInt 10)) (vec (dbt/DbInt 20)) (vec (dbt/DbInt 10))))
+         (l (list (vec (dbt/DbInt 1) (dbt/DbReal 0.0)) (vec (dbt/DbInt 2) (dbt/DbReal -0.0)) (vec (dbt/DbInt 3) (dbt/DbNull))
+              (vec (dbt/DbInt 4) (dbt/DbReal (f64/ 0.0 0.0))) (vec (dbt/DbInt 5) (dbt/DbReal 7.0))))
+         (r (list (vec (dbt/DbReal -0.0) (dbt/DbText "neg")) (vec (dbt/DbReal 0.0) (dbt/DbText "pos"))
+              (vec (dbt/DbNull) (dbt/DbText "nul")) (vec (dbt/DbReal (f64/ 0.0 0.0)) (dbt/DbText "nan"))
+              (vec (dbt/DbReal 8.0) (dbt/DbText "eight"))))
+         (hi (aq/aql-hash-join (aq/AqlInner) l r (list 1) (list 0) 2))
+         (mi (aq/aql-sort-merge-join (aq/AqlInner) l r (list 1) (list 0) 2)))
+    (cat (w/holds "joins agree" (equal (canon hi) (canon mi)) (rows hi))
+      (w/line "aggregates" (list (agg a) (agg f) (agg (need (aq/aql-agg nil 2)))
+                             (either (aq/aql-agg (list (vec (dbt/DbInt (dbt/DB-I61-MAX))) (vec (dbt/DbInt 1))) 0))
+                             (agg (need (aq/aql-agg (list (vec (dbt/DbReal 1.0e16)) (vec (dbt/DbReal 1.0)) (vec (dbt/DbReal -1.0e16))) 0)))
+                             (aq/aql-sum-ge snap 1 2 2500)
+                             (agg (need (aq/aql-agg-merge (need (aq/aql-agg (aq/aql-limit all 0 250) 2))
+                                          (need (aq/aql-agg (aq/aql-limit all 250 -1) 2)))))))
+      (w/line "grouped" (rows (need (aq/aql-agg-group all (list 1) 2))))
+      (w/line "grouped by two" (rows (need (aq/aql-agg-group all (list 1 4) 3))))
+      (w/check "rank ties"
+        (list (lasts (aq/aql-win-rank ties nil (list (cons 0 nil))))
+          (lasts (aq/aql-win-dense-rank ties nil (list (cons 0 nil)))))
+        (list (list 1 1 3) (list 1 1 2)))
+      (partitioned-rank-cases)
+      (w/line "windows" (list
+                          (rows (aq/aql-limit (need (aq/aql-win-running-sum oslo (list 1) (list (cons 0 nil)) 2)) 20 10))
+                          (rows (aq/aql-limit (aq/aql-win-moving-avg oslo (list 1) (list (cons 0 nil)) 2 5) 20 10))
+                          (rows (aq/aql-limit (aq/aql-win-lag-lead oslo (list 1) (list (cons 0 nil)) 2 -2 (dbt/DbInt -1)) 0 8))
+                          (rows (aq/aql-limit (aq/aql-win-lag-lead oslo (list 1) (list (cons 0 nil)) 2 2 (dbt/DbInt -1)) 0 8))
+                          (lasts (aq/aql-win-row-number all (list 1) (list (cons 0 nil))))))
+      (w/check "left joins retain unmatched rows"
+        (list (unmatched (aq/aql-hash-join (aq/AqlLeft) l r (list 1) (list 0) 2))
+          (unmatched (aq/aql-sort-merge-join (aq/AqlLeft) l r (list 1) (list 0) 2)))
+        (list (list 3 4 5) (list 3 4 5)))
+      (w/line "table joins" (list (rows (aq/aql-limit (aq/aql-hash-join (aq/AqlLeft) all (aq/aql-scan snap 2) (list 1) (list 1) 3) 0 6))
+                              (rows (aq/aql-limit (aq/aql-hash-join (aq/AqlInner) all (aq/aql-scan snap 2) (list 1) (list 1) 3) 0 6))
+                              (rows (aq/aql-sort-merge-join (aq/AqlLeft) l r (list 1) (list 0) 2))
+                              (aq/aql-rrf (list (list (cons 10 0.0) (cons 20 0.0) (cons 30 0.0)) (list (cons 30 0.0) (cons 10 0.0))) 3 60.0))))))
+
+;; Descending ranks put NULL last, leave gaps after ties and start over in each partition.
+(def- partitioned-rank-cases () -> str
+  (let ((input (list (vec (dbt/DbInt 2) (dbt/DbInt 10)) (vec (dbt/DbInt 1) (dbt/DbNull))
+                 (vec (dbt/DbInt 1) (dbt/DbInt 20)) (vec (dbt/DbInt 2) (dbt/DbInt 20))
+                 (vec (dbt/DbInt 1) (dbt/DbInt 20))))
+        (partition (list 0)) (descending (list (cons 1 t))))
+    (cat (w/check "descending rank across partitions"
+           (rows (aq/aql-win-rank input partition descending))
+           '((1 20 1) (1 20 1) (1 null 3) (2 20 1) (2 10 2)))
+      (w/check "descending dense rank across partitions"
+        (rows (aq/aql-win-dense-rank input partition descending))
+        '((1 20 1) (1 20 1) (1 null 2) (2 20 1) (2 10 2))))))
+
+;; Primary keys of the left rows with a null-padded right side.
+(def- unmatched ((rs (list (vec dbt/DbVal)))) -> any
+  (pks (aq/aql-order-by (aq/aql-filter rs (aq/AqlIsNull 3)) (list (cons 0 nil)))))
+
+;; An aggregate in words, with its sum and average resolved.
+(def- agg ((a aq/AqlAgg)) -> any
+  (list (aq/aqlagg-rows a) (aq/aqlagg-count a) (val (aq/aqlagg-min a)) (val (aq/aqlagg-max a))
+    (match (aq/aql-agg-sum a) ((res/Ok v) (val v)) ((res/Err e) (dbt/db-err-msg e)))
+    (match (aq/aql-agg-avg a) ((res/Ok v) (val v)) ((res/Err e) (dbt/db-err-msg e)))))
+
+;; Rows sorted by every column, which is how two join orders become comparable.
+(def- canon ((rs (list (vec dbt/DbVal)))) -> any
+  (rows (if (null rs) nil (aq/aql-order-by rs (list (cons 0 nil) (cons 1 nil) (cons 2 nil) (cons 3 nil))))))
+
+;; The last column of each row.
+(def- lasts ((rs (list (vec dbt/DbVal)))) -> any
+  (if (null rs) nil (cons (val (at (car rs) (fx- (len (car rs)) 1))) (lasts (cdr rs)))))
+
+;; Data-defined plans and materialized views, including staleness after the snapshot moves.
+(def- plan-cases ((snap st/DbSnap)) -> str
+  (let* ((plan (aq/AqlPGroup (aq/AqlPFilter (aq/AqlPScan 1) (aq/AqlGe 2 (dbt/DbInt 2500))) (list 1) 2))
+         (jplan (aq/AqlPLimit (aq/AqlPOrder (aq/AqlPProject
+                                  (aq/AqlPHashJoin (aq/AqlInner) (aq/AqlPScan 1) (aq/AqlPScan 2) (list 1) (list 1) 3)
+                                  (list 0 7)) (list (cons 0 t))) 0 10))
+         (r0 (need (aq/aql-matview-create (map) "big_by_city" snap plan)))
+         (snap2 (need (st/db-snap-put-direct snap 1 (sale 905) 1000000)))
+         (mv0 (aq/aql-matview-get r0 "big_by_city"))
+         (r1 (need (aq/aql-matview-refresh r0 "big_by_city" snap2)))
+         (r2 (need (aq/aql-matview-drop r1 "big_by_city")))
+         (old-rows (rows (need (aq/aql-matview-query r0 "big_by_city" (aq/AqlTrue)))))
+         (new-rows (rows (need (aq/aql-matview-query r1 "big_by_city" (aq/AqlTrue))))))
+    (cat (w/line "plans" (list (rows (need (aq/aql-run snap plan))) (rows (need (aq/aql-run snap jplan)))
+                           (rows (need (aq/aql-run snap (aq/AqlPDistinct (aq/AqlPProject (aq/AqlPScan 1) (list 1 4))))))
+                           (pks (need (aq/aql-run snap (aq/AqlPPkRange 1 595 700))))
+                           (pks (need (aq/aql-run snap (aq/AqlPIdxEq 1 "idx_city" (dbt/DbText "kyiv")))))
+                           (either (aq/aql-run snap (aq/AqlPScan 99))) (either (aq/aql-run snap (aq/AqlPPkRange 99 0 10)))))
+      (w/holds "refreshed view tracks the changed snapshot"
+        (and (not (equal old-rows new-rows)) (equal new-rows (rows (need (aq/aql-run snap2 plan)))))
+        new-rows)
+      (w/line "materialized" (list old-rows
+                               (either (aq/aql-matview-create r0 "big_by_city" snap plan))
+                               (and (not (null mv0)) (aq/aql-matview-stale-p mv0 snap2) (not (aq/aql-matview-stale-p mv0 snap)))
+                               (rows (need (aq/aql-matview-query r1 "big_by_city" (aq/AqlEq 0 (dbt/DbText "oslo")))))
+                               (null (aq/aql-matview-get r2 "big_by_city"))
+                               (either (aq/aql-matview-drop r2 "big_by_city")))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((snap (fixture)))
+    (w/finish (cat (key-cases) (index-cases snap) (pipeline-cases snap) (aggregate-cases snap) (plan-cases snap)))))
