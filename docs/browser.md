@@ -21,7 +21,7 @@ It runs **two document tiers** over one shared, formally verified security core 
    - S-expression **Alien Markup Language** (`.aml` text and `.amlb` binary slab) with explicit capability manifests (`(caps none)` by default).
    - Deterministic Q4 (`1/16 px`) Flexbox/Grid layout and a bounded, non-Turing-complete transactional reactive VM (`AMLV1`).
 2. **Tier 2 (Bounded Legacy Web):**
-   - Fail-closed WHATWG HTML5 (`html5`), CSS Selectors Level 4 (`css_selector`), and a fuel-metered Legacy JS engine compiled to flat-register `JBC` bytecode ([`js_compile.aln`](../lib/browser/js_compile.aln)) with transparent AST fallback ([`js_vm.aln`](../lib/browser/js_vm.aln)).
+   - Fail-closed WHATWG HTML5 (`html5`), CSS Selectors Level 4 (`css_selector`), and a fuel-metered Legacy JS engine compiled to flat-register `JBC` bytecode ([`js_compile.aln`](../lib/browser/js_mods/js_compile.aln)) with transparent AST fallback ([`js_vm.aln`](../lib/browser/js_mods/js_vm.aln)).
    - Legacy pages lower automatically to the exact same `AmlDoc` AST, then pass through the same security audit, layout engine, and capability-enforced compositor.
 
 ---
@@ -77,16 +77,16 @@ The runner checks that both paths produce identical drawing commands and `1280x7
   - **Timing:** Failures do not all take the same time. A wrong ID for the site's own passkey is slower, because that record is
     decrypted. This is accepted: it only tells a site about its own credentials, which it already knows.
 - **AML (`.amlb` / `AMLP1`) & Legacy:**
-  - **Pure Modules (`--caps none --strict-types`):** [`aml_ast.aln`](../lib/browser/aml_ast.aln), [`aml_sexp.aln`](../lib/browser/aml_sexp.aln), [`aml_parse.aln`](../lib/browser/aml_parse.aln), [`aml_bin_enc.aln`](../lib/browser/aml_bin_enc.aln), [`aml_bin.aln`](../lib/browser/aml_bin.aln), [`aml_patch.aln`](../lib/browser/aml_patch.aln), [`aml_style.aln`](../lib/browser/aml_style.aln), [`css_parse.aln`](../lib/browser/css_parse.aln), [`legacy_html.aln`](../lib/browser/legacy_html.aln)
+  - **Pure Modules (`--caps none --strict-types`):** [`aml_ast.aln`](../lib/browser/aml_mods/aml_ast.aln), [`aml_sexp.aln`](../lib/browser/aml_mods/aml_sexp.aln), [`aml_parse.aln`](../lib/browser/aml_mods/aml_parse.aln), [`aml_bin_enc.aln`](../lib/browser/aml_mods/aml_bin_enc.aln), [`aml_bin.aln`](../lib/browser/aml_mods/aml_bin.aln), [`aml_patch.aln`](../lib/browser/aml_mods/aml_patch.aln), [`aml_style.aln`](../lib/browser/aml_mods/aml_style.aln), [`css_parse.aln`](../lib/browser/css_mods/css_parse.aln), [`legacy_html.aln`](../lib/browser/legacy_mods/legacy_html.aln)
   - **Binary Format & Streaming:** Canonical `.amlb` v3 binary format (the decoder also reads v1 and v2) and `30 B` `AMLP1` live-patch streaming with strict capability non-escalation.
   - **Legacy Sanitization:** XSS-sanitized HTML5 and CSS4 (`flex-wrap`, `sticky`/`fixed`, `@media`, GET/POST forms).
 - **Sandboxed Execution:**
-  - **Pure Modules (`--caps none --strict-types`):** [`aml_vm.aln`](../lib/browser/aml_vm.aln), `js_vm.aln`, `js_compile.aln`, [`wasm_plugin.aln`](../lib/browser/wasm_plugin.aln)
+  - **Pure Modules (`--caps none --strict-types`):** [`aml_vm.aln`](../lib/browser/aml_mods/aml_vm.aln), `js_vm.aln`, `js_compile.aln`, [`wasm_plugin.aln`](../lib/browser/wasm_plugin.aln)
   - **Formal & Runtime Guarantees:** O(N) static bytecode verifier, transactional `AMLV1` rollback, flat-register `JBC` JS compiler with Lean-verified O(1) `OP-LOOP-ADD1` closed-form fusion (`86 ns` JBC vs `54 ns` AMLV1 in the earlier five-engine scorecard), bounded JS Array methods + `CAP_STORAGE`-mediated `localStorage`, `CAP_WASM` zero-import sandbox
 - **Layout, Text, Paint, A11y & Media:**
   - **Pure Modules (`--caps none --strict-types`):** `layout.aln`,
-    [`text_engine.aln`](../lib/browser/text_engine.aln), [`paint.aln`](../lib/browser/paint.aln),
-    [`paint_band.aln`](../lib/browser/paint_band.aln), [`glyph_atlas.aln`](../lib/browser/glyph_atlas.aln),
+    [`text_engine.aln`](../lib/browser/text_engine.aln), [`paint.aln`](../lib/browser/paint_mods/paint.aln),
+    [`paint_band.aln`](../lib/browser/paint_mods/paint_band.aln), [`glyph_atlas.aln`](../lib/browser/glyph_atlas.aln),
     [`a11y.aln`](../lib/browser/a11y.aln), [`reader.aln`](../lib/browser/reader.aln),
     [`widgets.aln`](../lib/browser/widgets.aln), [`render_rich.aln`](../lib/browser/render_rich.aln),
     [`touch_bridge.aln`](../lib/browser/touch_bridge.aln), [`decode.aln`](../lib/browser/decode.aln),
@@ -101,8 +101,8 @@ The runner checks that both paths produce identical drawing commands and `1280x7
   - **Pure Modules (`--caps none --strict-types`):**
     [`browser_shell.aln`](../lib/browser/browser_shell.aln),
     [`omnibox_search.aln`](../lib/browser/omnibox_search.aln), `storage.aln`,
-    [`storage_wal.aln`](../lib/browser/storage_wal.aln),
-    [`storage_sync.aln`](../lib/browser/storage_sync.aln), `session.aln`,
+    [`storage_wal.aln`](../lib/browser/storage_mods/storage_wal.aln),
+    [`storage_sync.aln`](../lib/browser/storage_mods/storage_sync.aln), `session.aln`,
     [`subresource.aln`](../lib/browser/subresource.aln), [`net.aln`](../lib/browser/net.aln),
     [`net_cache.aln`](../lib/browser/net_cache.aln), [`net_live.aln`](../lib/browser/net_live.aln),
     [`bipc.aln`](../lib/browser/bipc.aln), [`os_browser.aln`](../lib/browser/os_browser.aln)
