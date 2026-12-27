@@ -46,11 +46,16 @@
         "rt_w1d_ecc_p256_vmul:0p" "rt_w1d_ecc_p256_vmul5:0p" "rt_w1d_ecc_inv_n:0p,1p"
         "rt_w1d_ecc_ed_dbl_sw:0p" "rt_w1d_ecc_ed_add_sw:0p,1p,2" "rt_w1d_ecc_p384_mulp:0p,1p,2p"))
 
-;; Controls that must fail at Level A with the needle: the variable-time inverse for public scalars (field VM opcode
-;; `invn` with f = 0) and a bit shift by a secret count that moves whole words.
+;; Controls that must fail at Level A with the needle: two leaks planted by the dump driver (a table load by the secret
+;; window and an early return on the secret mask), and two shipped routines for public inputs: the variable-time inverse
+;; (field VM opcode `invn` with f = 0) and a shift by whole words. The last one is the empty stand-in for a hardware leaf in
+;; the dump, which a spec must not name.
 (def- specs-leaky () -> (list (list str))
-  (list (list "rt_w1d_ecc_inv_n_pub:0p,1p" "secret branch condition")
-        (list "rt_w1d_modexp_shl_bits:0p,1" "secret table lookup")))
+  (list (list "rt_ct_leaky_gather:0p,1p,2" "secret base address")
+        (list "rt_ct_leaky_cmov:0p,1p,3" "secret branch condition")
+        (list "rt_w1d_ecc_inv_n_pub:0p,1p" "secret branch condition")
+        (list "rt_w1d_modexp_shl_bits:0p,1" "secret table lookup")
+        (list "rt_p384_mont_mul_hw:0p,1p,2p" "is never used beyond its type test")))
 
 ;; Routine name of a spec.
 (def- fn-of ((spec str)) -> str (sub spec 0 (string-find spec ":" 0)))
@@ -94,7 +99,7 @@
     fails
     (let ((r (report out (nth 0 (car cases)))))
       (uncaught out cfg (cdr cases)
-                (if (and (s/contains r "levelA=fail") (s/contains r (nth 1 (car cases)))) fails
+                (if (and (or (s/contains r "levelA=fail") (s/contains r " error: ")) (s/contains r (nth 1 (car cases)))) fails
                   (cons (cat cfg " control " (nth 0 (car cases)) " not caught: " r) fails))))))
 
 ;; Dump the routines for one target and optimization level and check every group.
