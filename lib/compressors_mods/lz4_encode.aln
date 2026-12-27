@@ -23,10 +23,6 @@
     `(let ((c# (i64-ctz ,x)))
        (if (fixnump c#) (fxshr c# 3) 0)))
 
-  ;; Freezes uniquely-owned !u8-vec[0..op) into a string in place via zero-copy rt_fbip_bytes_from_tvec.
-  (def- freeze-u8! ((buf !u8-vec) (op i64)) -> str
-    (if (fx= op 0) "" (bytes-from-tvec buf 0 op)))
-
   ;; 32-byte/iter unrolled XOR+CTZ forward match extender for cold/tail matches.
   (def- match-end ((s str) (a i64) (c i64) (end i64)) -> i64
     (cond
@@ -87,26 +83,27 @@
 
   ;; Emits the mandatory final literal-only sequence; overflow tails use !strbuf (0 zero-fill, 0 sub copy, 0 memmove!).
   (def- emit-final ((s str) (anchor i64) (op i64) (buf !u8-vec)) -> (res/Result str str)
-    (let* ((n (fx- (len s) anchor))
+    (let* ((end (len s)) (n (fx- end anchor))
            (ex (ext-size n))
            (out-op (fx- op 16448))
            (tot (fx+ out-op (fx+ 1 (fx+ ex n))))
-           (cur (fx- (u8-vec-len buf) 16576)))
+           (cur (fx- (u8-vec-len buf) 16576))
+           (token (fxshl (b/min-size n 15) 4)))
       (cond
         ((fx> tot 67108864) (res/Err (b/limit-message 67108864)))
         ((fx> tot cur)
          (let* (((sb0 !strbuf) (strbuf-new tot))
                 ((sb1 !strbuf) (if (fx= out-op 0) sb0 (strbuf-push-str! sb0 (bytes-from-tvec buf 16448 out-op))))
-                ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxshl (b/min-size n 15) 4)))
-                ((sb3 !strbuf) (if (fx< n 15) sb2 (strbuf-push-str! sb2 (freeze-u8! (write-ext! (u8-vec-make ex 0) 0 (fx- n 15)) ex)))))
-           (res/Ok (strbuf-to-str (if (fx= n 0) sb3 (strbuf-push-slice! sb3 s anchor (len s)))))))
+                ((sb2 !strbuf) (strbuf-push-byte! sb1 token))
+                ((sb3 !strbuf) (if (fx= ex 0) sb2 (strbuf-push-str! sb2 (bytes-from-tvec (write-ext! (u8-vec-make ex 0) 0 (fx- n 15)) 0 ex)))))
+           (res/Ok (strbuf-to-str (strbuf-push-slice! sb3 s anchor end)))))
         (t
-         (let* (((b1 !u8-vec) (u8-vec-set buf op (fxshl (b/min-size n 15) 4)))
-                ((b2 !u8-vec) (if (fx< n 15) b1 (write-ext! b1 (fx+ op 1) (fx- n 15))))
-                ((b3 !u8-vec) (copy-lits! b2 (fx+ op (fx+ 1 ex)) s anchor (len s)))
+         (let* (((b1 !u8-vec) (u8-vec-set buf op token))
+                ((b2 !u8-vec) (if (fx= ex 0) b1 (write-ext! b1 (fx+ op 1) (fx- n 15))))
+                ((b3 !u8-vec) (copy-lits! b2 (fx+ op (fx+ 1 ex)) s anchor end))
                 (tail (fx- (u8-vec-len b3) tot)))
            (if (or (fx<= tail 4096) (fx>= tot tail))
-             (res/Ok (freeze-u8! (u8-vec-copy b3 0 b3 16448 tot) tot))
+             (res/Ok (bytes-from-tvec (u8-vec-copy b3 0 b3 16448 tot) 0 tot))
              (res/Ok (bytes-from-tvec b3 16448 tot))))))))
 
   ;; Stores (ip, anchor, op, d) in the fixed 16-byte trailer buf[16384..16400) on exit from leaf scan-fast!.

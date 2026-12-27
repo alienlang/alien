@@ -338,10 +338,9 @@
                 (cond
                   ((fx< d0 4) (save-rl v4 r4 l4))
                   ((fx< slot 14) (enc-tree-rev (fx+ 703 (fx- sd slot)) (fxor 1 (fxshl sb 10)) (fx- d0 sd) r4 l4 v4))
-                  (t (let ((suf (fx- d0 sd)) (dbits (fx- sb 4)))
-                       (if (fx= dbits 0)
-                         (enc-rev4 v4 818 (fxand suf 15) r4 l4 r5 l5 v5 (save-rl v5 r5 l5))
-                         (enc-direct-align (fx- dbits 1) (fxshr suf 4) (fxand suf 15) r4 l4 v4))))))))))))
+                  ;; Slots 14..63 have at least two direct bits before the four alignment bits.
+                  (t (let ((suf (fx- d0 sd)))
+                       (enc-direct-align (fx- sb 5) (fxshr suf 4) (fxand suf 15) r4 l4 v4)))))))))))
 
   ;; 6-param leaf length encoder for rep0 (lbase=1348) and new match (lbase=834); unrolls 3-bit low/mid trees.
   (def- enc-len ((lbase i64) (mlen i64) (ps i64) (range i64) (low i64) (v !i32-vec)) -> !i32-vec
@@ -480,8 +479,9 @@
   ;; Writes the range-coded chunk with dictionary, model and properties all reset.
   (def- put-compressed ((dst !strbuf) (size i64) (data str)) -> !strbuf
     (let* ((raw (fx- size 1)) (packed (fx- (len data) 1))
-           ((d1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! dst (fxor 224 (fxshr raw 16))) (fxand (fxshr raw 8) 255)) (fxand raw 255))))
-      (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! d1 (fxshr packed 8)) (fxand packed 255)) 93) data)))
+           (head (fxor (fxor 224 (fxshr raw 16))
+                       (fxor (fxand raw 65280) (fxor (fxshl (fxand raw 255) 16) (fxshl (fxshr packed 8) 24))))))
+      (strbuf-push-str! (strbuf-push-u16! (strbuf-push-u32! dst head) (fxor 23808 (fxand packed 255))) data)))
 
   ;; Stores incompressible data with the smallest legal chunk header.
   (def- put-raw ((dst !strbuf) (s str) (p i64) (q i64) (first bool)) -> !strbuf
@@ -569,7 +569,7 @@
                       ((w !i32-vec) (init-chunk-w! (i32-vec-make (fx+ 75776 csize) -1) 0 n dict rcap csize 1)))
                  (match (phrases-alone s w (strbuf-new (b/min-size rcap (fx+ 64 (fxshr n 2)))))
                    ((res/None) (res/Err "lzma: output exceeds limit"))
-                   ((res/Some coded) (res/Ok (cat (bytes-byte 93) (bytes-u32 dict) (bytes-u32 4294967295) (bytes-u32 4294967295) coded)))))))))
+                   ((res/Some coded) (res/Ok (cat (bytes-byte 93) (bytes-u32 dict) (bytes-u64 -1) coded)))))))))
 
   ;; Writes an LZMA-Alone stream with a 64 KiB advertised dictionary.
   (def lzma-encode ((s str)) -> (res/Result str str) (lzma-encode-opts s 8 (lim/default-limits))))
