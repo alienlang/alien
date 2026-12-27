@@ -1,0 +1,202 @@
+;;; tests/touch/aot/parity/assertions.aln -- Shared assertions of the native codegen parity suite: fail-closed
+;;; checks, substring and constant tables, line builders and file writers, with the macros that expand to them.
+
+(module parity.assertions
+  (import sh :as sh)
+  (import str :as s)
+  (export need run-ok join-lines str-find-idx str-contains? check-sub-pairs check-all-subs check-sub-pfx
+          check-const-pairs lines! check-subs! check-consts! write-files! need-cmd-fail)
+
+  ;; Assert condition or abort with clear diagnostic.
+  (def need ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "test_native_codegen_parity: " msg))))
+
+  ;; Execute command without shell interpolation and require exit code 0.
+  (def run-ok ((argv (list str)) (label str)) -> str (!exec !io)
+    (let ((r (sh/exec-cmd argv "")))
+      (if (= (at r 0) 0)
+        (at r 1)
+        (error (cat "test_native_codegen_parity: " label " failed (rc="
+                    (str (at r 0)) ")\n" (at r 1) "\n" (at r 2))))))
+
+  ;; Tail-recursive O(N) line joiner appending LF after every string in xs.
+  (def- join-lines-loop ((xs (list str)) (b !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str b)
+      (let* (((b1 !strbuf) (strbuf-push-str! b (car xs)))
+             ((b2 !strbuf) (strbuf-push-byte! b1 10)))
+        (join-lines-loop (cdr xs) b2))))
+
+  ;; Join lines xs with trailing LF on each line in O(N) time via strbuf.
+  (def join-lines ((xs (list str))) -> str
+    (join-lines-loop xs (strbuf-new 256)))
+
+  ;; Find the first byte index of needle in hay starting at i, or -1 if absent.
+  (def str-find-idx ((hay str) (needle str) (i i64)) -> i64
+    (if (= (len needle) 0) i (string-find hay needle i)))
+
+  ;; Return true iff hay contains needle as an exact byte substring.
+  (def str-contains? ((hay str) (needle str)) -> bool
+    (s/contains hay needle))
+
+  ;; Return the first needle in needles missing from hay, or nil when all occur.
+  (def- first-missing-sub ((hay str) (needles (list str))) -> (? str)
+    (cond
+      ((null needles) nil)
+      ((not (str-contains? hay (car needles))) (car needles))
+      (t (first-missing-sub hay (cdr needles)))))
+
+  ;; Return the first forbidden needle present in hay, or nil when none occur.
+  (def- first-present-sub ((hay str) (forbid (list str))) -> (? str)
+    (cond
+      ((null forbid) nil)
+      ((str-contains? hay (car forbid)) (car forbid))
+      (t (first-present-sub hay (cdr forbid)))))
+
+  ;; Assert every (needle . msg) pair is present (want-has=t) or absent (want-has=nil) in hay.
+  (def check-sub-pairs ((hay str) (want-has bool) (pairs (list (pair str str)))) -> bool
+    (if (null pairs)
+      t
+      (let ((p (car pairs)))
+        (need (if want-has (str-contains? hay (car p)) (not (str-contains? hay (car p)))) (cdr p))
+        (check-sub-pairs hay want-has (cdr pairs)))))
+
+  ;; Assert every pattern in present appears in hay and every pattern in absent does not.
+  (def check-all-subs ((hay str) (present (list str)) (absent (list str)) (msg str)) -> bool
+    (let* ((miss (first-missing-sub hay present))
+           (bad (first-present-sub hay absent)))
+      (need (and (null miss) (null bad))
+            (cond
+              ((not (null miss)) (cat msg " [missing: " miss "]"))
+              ((not (null bad)) (cat msg " [unexpected: " bad "]"))
+              (t msg)))))
+
+  ;; Assert every pattern in pats is present (want-has=t) or absent (nil) in hay, prefixing diagnostics with pfx.
+  (def check-sub-pfx ((hay str) (want-has bool) (pfx str) (pats (list str))) -> bool
+    (if (null pats)
+      t
+      (let ((pat (car pats)))
+        (need (if want-has (str-contains? hay pat) (not (str-contains? hay pat))) (cat pfx pat))
+        (check-sub-pfx hay want-has pfx (cdr pats)))))
+
+  ;; Verify every (name . expected) pair against parsed constant map kv.
+  (def check-const-pairs ((kv (map str i64)) (pairs (list (pair str i64)))) -> bool
+    (if (null pairs)
+      t
+      (let ((p (car pairs)))
+        (need (= (get kv (car p)) (cdr p)) (cat (car p) " drift"))
+        (check-const-pairs kv (cdr pairs)))))
+
+  ;; Compile-time predicate checking whether every element in xs is a string literal.
+  (def- m-all-strs? (xs)
+    (cond
+      ((null xs) t)
+      ((stringp (car xs)) (m-all-strs? (cdr xs)))
+      (t nil)))
+
+  ;; Compile-time O(N) newline joiner for all-literal lines! invocations.
+  (def- m-join-lines (xs acc)
+    (if (null xs)
+      (string-join (reverse acc) "")
+      (m-join-lines (cdr xs) (cons "\n" (cons (car xs) acc)))))
+
+  ;; Expand line arguments into a compile-time literal string when all are literals, else O(N) join-lines.
+  (defmacro lines! (&rest xs)
+    (if (m-all-strs? xs)
+      (m-join-lines xs nil)
+      (list 'join-lines (cons 'list xs))))
+
+  ;; Build a (list ...) form from a possibly empty list of expressions.
+  (def- m-list-form (xs)
+    (if (null xs) nil (cons 'list xs)))
+
+  ;; Flush accumulated :has or :no (pat . msg) pairs into a check-sub-pairs call.
+  (def- m-flush-sub-batch (h want-has batch acc)
+    (if (null batch)
+      acc
+      (cons (list 'check-sub-pairs h want-has (cons 'list (reverse batch))) acc)))
+
+  ;; Convert check-subs! clauses into compact check-sub-pairs / check-all-subs calls.
+  (def- m-sub-clauses (h clauses mode batch acc)
+    (if (null clauses)
+      (reverse (m-flush-sub-batch h (eq mode ':has) batch acc))
+      (let* ((cl (car clauses))
+             (tag (car cl)))
+        (cond
+          ((or (eq tag ':has) (eq tag ':no))
+           (let* ((pair-f (list 'cons (nth 1 cl) (nth 2 cl))))
+             (if (eq tag mode)
+               (m-sub-clauses h (cdr clauses) mode (cons pair-f batch) acc)
+               (m-sub-clauses h (cdr clauses) tag (list pair-f)
+                              (m-flush-sub-batch h (eq mode ':has) batch acc)))))
+          (t
+           (let* ((acc1 (m-flush-sub-batch h (eq mode ':has) batch acc))
+                  (form
+                    (cond
+                      ((eq tag ':has-all)
+                       (list 'check-all-subs h (m-list-form (cddr cl)) nil (nth 1 cl)))
+                      ((eq tag ':no-all)
+                       (list 'check-all-subs h nil (m-list-form (cddr cl)) (nth 1 cl)))
+                      ((eq tag ':has-pfx)
+                       (list 'check-sub-pfx h t (nth 1 cl) (m-list-form (cddr cl))))
+                      ((eq tag ':no-pfx)
+                       (list 'check-sub-pfx h nil (nth 1 cl) (m-list-form (cddr cl))))
+                      ((eq tag ':both)
+                       (list 'check-all-subs h (m-list-form (nth 2 cl)) (m-list-form (nth 3 cl)) (nth 1 cl)))
+                      (t (error (cat "check-subs!: unknown clause tag " (str tag)))))))
+             (m-sub-clauses h (cdr clauses) nil nil (cons form acc1))))))))
+
+  ;; Hygienically evaluate hay once and assert (:has pat msg), (:no pat msg),
+  ;; (:has-all msg pat...), (:no-all msg pat...), (:has-pfx pfx pat...), (:no-pfx pfx pat...),
+  ;; or (:both msg (has...) (no...)) clauses.
+  (defmacro check-subs! (hay &rest clauses)
+    (let ((h `hay#))
+      (list 'let (list (list h hay))
+        (cons 'progn (m-sub-clauses h clauses nil nil nil)))))
+
+  ;; Strip any module prefix ('/') and convert hyphenated symbol to C UPPER_SNAKE ("AM_STR_MAX_BYTES").
+  (def- m-const-name ((s str) (i i64) (acc (list str))) -> str
+    (if (>= i (len s))
+      (bytes-concat (reverse acc))
+      (let ((b (byte s i)))
+        (if (= b 47)
+          (m-const-name s (+ i 1) nil)
+          (m-const-name s (+ i 1)
+            (cons (bytes-byte (cond ((= b 45) 95) ((and (>= b 97) (<= b 122)) (- b 32)) (t b))) acc))))))
+
+  ;; Expand check-consts! getter symbols into (cons "UPPER_SNAKE" (getter)) pairs.
+  (def- m-const-pairs (names acc)
+    (if (null names)
+      (reverse acc)
+      (let ((g (car names)))
+        (m-const-pairs (cdr names) (cons (list 'cons (m-const-name (str g) 0 nil) (list g)) acc)))))
+
+  ;; Hygienically verify a table of nc/* compiled-C header constants against parsed map kv.
+  (defmacro check-consts! (kv &rest names)
+    (let ((m `kv#))
+      (list 'let (list (list m kv))
+        (list 'check-const-pairs m (cons 'list (m-const-pairs names nil))))))
+
+  ;; Expand one (rel body...) spec for write-files! against bound base symbol b.
+  (def- m-write-one (b spec)
+    (let* ((rel (car spec))
+           (parts (cdr spec))
+           (path-expr (if (stringp rel) (list 'cat b (cat "/" rel)) (list 'cat b "/" rel)))
+           (body-expr (if (null (cdr parts)) (car parts) (cons 'lines! parts))))
+      (list 'write-file path-expr body-expr)))
+
+  ;; Expand specs for write-files! into ordered write-file forms.
+  (def- m-write-forms (b specs acc)
+    (if (null specs)
+      (reverse acc)
+      (m-write-forms b (cdr specs) (cons (m-write-one b (car specs)) acc))))
+
+  ;; Hygienically evaluate base once and write each (rel expr) or (rel line1 line2 ...) file.
+  (defmacro write-files! (base &rest specs)
+    (let ((b `base#))
+      (list 'let (list (list b base))
+        (cons 'progn (m-write-forms b specs nil)))))
+
+  ;; Assert that running argv exits with a non-zero status code.
+  (def need-cmd-fail ((argv (list str)) (msg str)) -> bool !exec
+    (need (not (= (at (sh/exec-cmd argv "") 0) 0)) msg)))

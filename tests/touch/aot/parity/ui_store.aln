@@ -1,0 +1,713 @@
+;;; tests/touch/aot/parity/ui_store.aln -- Emitted UI layout and store regressions of the native codegen parity
+;;; suite, on host stubs of SwiftUI and Compose.
+
+(module parity.ui_store
+  (import parity.assertions)
+  (import parity.probes)
+  (export ui-store-probe-src check-swift-ui-store-regressions check-kotlin-ui-store-regressions)
+
+  ;; Build a UI_V1 probe app exercising active-route isolation, Switch TOGGLE+TAP, Scroll/Lazy/Jump, TextField form props, disable/sibling-bind mid-PAN, and NATIVE(18).
+  (def ui-store-probe-src () -> str
+    (cat "(caps timer native)\n"
+         "(struct State (tap i64) (txt str) (tog i64) (swtap i64) (push i64) (lly i64) (svy i64) (nat i64) (pan i64) (dis i64) (sib i64) (jseq i64))\n"
+         "(def init () -> State (make-State 0 \"\" 0 0 0 0 0 0 0 0 0 0))\n"
+         "(def update ((s State) (ev Event)) -> (pair State (list Effect))\n"
+         "  (let ((ek (ev-kind ev)) (hid (ev-handler-id ev)) (a0 (ev-arg0 ev)))\n"
+         "    (cond\n"
+         "      ((= ek 2)\n"
+         "        (cond\n"
+         "          ((= hid 1) (cons (make-State (+ (State-tap s) 1) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) (State-svy s) (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
+         "          ((= hid 2) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (+ (State-swtap s) 1) (State-push s) (State-lly s) (State-svy s) (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
+         "          ((= hid 4) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) 1 (State-lly s) (State-svy s) (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
+         "          ((= hid 5) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) (State-svy s) (State-nat s) (State-pan s) 1 (State-sib s) (State-jseq s)) nil))\n"
+         "          ((= hid 6) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) (State-svy s) (State-nat s) (State-pan s) 0 (+ (State-sib s) 1) (State-jseq s)) nil))\n"
+         "          ((= hid 9) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) 0 (State-lly s) (State-svy s) (State-nat s) (State-pan s) (State-dis s) (State-sib s) (+ (State-jseq s) 3)) nil))\n"
+         "          (t (cons s nil))))\n"
+         "      ((= ek 4) (cons (make-State (State-tap s) (ev-text ev) (State-tog s) (State-swtap s) (State-push s) (State-lly s) (State-svy s) (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
+         "      ((= ek 5) (cons (make-State (State-tap s) (State-txt s) (+ (State-tog s) 1) (State-swtap s) (State-push s) (State-lly s) (State-svy s) (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
+         "      ((= ek 6)\n"
+         "        (if (= a0 7777) (cons (make-State (/ 1 0) (State-txt s) 0 0 0 0 0 0 0 0 0 0) nil)\n"
+         "          (if (= hid 10)\n"
+         "            (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) a0 (State-svy s) (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil)\n"
+         "            (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) a0 (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))))\n"
+         "      ((= ek 7) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) 0 (State-lly s) (State-svy s) (State-nat s) (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
+         "      ((= ek 16) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) (State-svy s) (State-nat s) (+ (State-pan s) 1) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
+         "      ((= ek 18) (cons (make-State (State-tap s) (State-txt s) (State-tog s) (State-swtap s) (State-push s) (State-lly s) (State-svy s) a0 (State-pan s) (State-dis s) (State-sib s) (State-jseq s)) nil))\n"
+         "      (t (cons s nil)))))\n"
+         "(def view ((s State)) -> VNode\n"
+         "  (let ((sw-binds (if (= (State-tog s) 0) (vec (make-bind 5 20) (make-bind 2 2)) (vec (make-bind 5 20) (make-bind 2 2) (make-bind 3 99))))\n"
+         "        (tap-binds (if (= (State-sib s) 2) (vec (make-bind 2 1) (make-bind 16 16) (make-bind 3 98)) (vec (make-bind 2 1) (make-bind 16 16))))\n"
+         "        (tap-en (if (= (State-dis s) 0) 1 0)))\n"
+         "    (let ((root (v-node 1 1 nil nil\n"
+         "                  (vec (v-node 5 10 (vec (make-prop 11 tap-en) (make-prop 100 \"Tap\")) tap-binds nil (default-style) nil)\n"
+         "                       (v-node 6 11 (vec (make-prop 16 1) (make-prop 30 4) (make-prop 31 1) (make-prop 32 1) (make-prop 100 (State-txt s))) (vec (make-bind 4 40)) nil (default-style) nil)\n"
+         "                       (v-node 10 12 (vec (make-prop 100 \"Sw\")) sw-binds nil (default-style) nil)\n"
+         "                       (v-node 5 13 (vec (make-prop 100 \"Push\")) (vec (make-bind 2 4)) nil (default-style) nil)\n"
+         "                       (v-node 9 14 nil (vec (make-bind 6 10)) nil (default-style) (vec 42 500 640 1 4 0 (State-jseq s)))\n"
+         "                       (v-node 8 15 nil (vec (make-bind 6 11)) (vec (v-node 4 16 (vec (make-prop 100 \"sv\")) nil nil (default-style) nil)) (default-style) nil)\n"
+         "                       (v-node 12 17 (vec (make-prop 108 \"db_bridge\") (make-prop 109 \"cfg\")) (vec (make-bind 18 80)) nil (default-style) nil)\n"
+         "                       (v-node 5 18 (vec (make-prop 100 \"Dis\")) (vec (make-bind 2 5)) nil (default-style) nil)\n"
+         "                       (v-node 5 19 (vec (make-prop 100 \"Sib\")) (vec (make-bind 2 6)) nil (default-style) nil))\n"
+         "                  (default-style) nil)))\n"
+         "      (if (= (State-tap s) -999)\n"
+         "        (v-node 3 99 (vec (make-prop 1 -1) (make-prop 8 200) (make-prop 21 2) (make-prop 103 \"a11y\")) nil\n"
+         "          (vec (v-node 7 98 (vec (make-prop 102 \"img\")) nil nil (default-style) nil)\n"
+         "               (v-node 2 97 nil nil nil (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255 (pack-layout-flags 1 0 0)) nil))\n"
+         "          (default-style) nil)\n"
+         "        (if (= (State-push s) 1)\n"
+         "          (view-tree root (make-present 1 1 \"Detail\" (v-node 5 20 (vec (make-prop 100 \"Sc\")) (vec (make-bind 2 9)) nil (default-style) nil)))\n"
+         "          (if (= (State-push s) 2)\n"
+         "            (view-tree root (make-present 2 2 \"Sheet\" (v-node 4 21 (vec (make-prop 100 \"Sh\")) nil nil (default-style) nil)))\n"
+         "            (if (= (State-push s) 3)\n"
+         "              (view-tree root (make-present 3 3 \"Alert\" (v-node 4 22 (vec (make-prop 100 \"Al\")) nil nil (default-style) nil)))\n"
+         "              root)))))))\n"
+         "(def render-row ((s State) (lid i64) (idx i64)) -> VNode (v-node 4 (+ 100 idx) (vec (make-prop 100 \"r\")) nil nil (default-style) nil))\n"))
+
+  ;; Build SwiftUI Layout/ViewModifier/Environment mock header for Linux layout regressions.
+  (def- sw-ui-layout-mock-head () -> str
+    (cat
+         "import Foundation\n"
+         "public typealias CGFloat = Double\n"
+         "public struct CGSize: Sendable, Equatable { public var width: CGFloat; public var height: CGFloat; public init(width: CGFloat = 0, height: CGFloat = 0) { self.width = width; self.height = height } }\n"
+         "public struct CGPoint: Sendable, Equatable { public var x: CGFloat; public var y: CGFloat; public init(x: CGFloat = 0, y: CGFloat = 0) { self.x = x; self.y = y } }\n"
+         "public struct CGRect: Sendable, Equatable { public var origin: CGPoint; public var size: CGSize; public var minX: CGFloat { origin.x }; public var minY: CGFloat { origin.y }; public var width: CGFloat { size.width }; public var height: CGFloat { size.height }; public init(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) { origin = CGPoint(x: x, y: y); size = CGSize(width: width, height: height) } }\n"
+         "public struct ProposedViewSize: Sendable { public var width: CGFloat?; public var height: CGFloat?; public static let unspecified = ProposedViewSize(width: nil, height: nil); public init(width: CGFloat?, height: CGFloat?) { self.width = width; self.height = height } }\n"
+         "public enum UnitPoint: Sendable { case topLeading, center }\n"
+         "public enum SwiftUI {\n"
+         "  public final class _Box<T>: @unchecked Sendable { public var v: T; public init(_ v: T) { self.v = v } }\n"
+         "  public final class _SlotStore: @unchecked Sendable {\n"
+         "    public static let shared = _SlotStore()\n"
+         "    public var slots: [String: AnyObject] = [:]\n"
+         "    public func reset() { slots.removeAll() }\n"
+         "  }\n"
+         "  public struct State<T>: @unchecked Sendable {\n"
+         "    public let box: _Box<T>\n"
+         "    public init(initialValue: T, file: StaticString = #fileID, line: UInt = #line) {\n"
+         "      let k = \"\\(file):\\(line)\"\n"
+         "      if let b = _SlotStore.shared.slots[k] as? _Box<T> { self.box = b }\n"
+         "      else { let b = _Box(initialValue); _SlotStore.shared.slots[k] = b; self.box = b }\n"
+         "    }\n"
+         "    public var wrappedValue: T { get { box.v } nonmutating set { box.v = newValue } }\n"
+         "  }\n"
+         "  public protocol LayoutValueKey { associatedtype Value; static var defaultValue: Value { get } }\n"
+         "  public protocol Layout {\n"
+         "    typealias Subviews = [MockSubview]\n"
+         "    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize\n"
+         "    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ())\n"
+         "  }\n}\n"
+         "public protocol View {}\n"
+         "@MainActor public protocol ViewModifier { associatedtype Body: View; typealias Content = MockModContent; func body(content: Content) -> Body }\n"
+         "public protocol PreferenceKey { associatedtype Value; static var defaultValue: Value { get }; static func reduce(value: inout Value, nextValue: () -> Value) }\n"
+         "public final class MockEnv: @unchecked Sendable { public static let shared = MockEnv(); public var amRouteActive_SwReg: Bool = true }\n"
+         "@propertyWrapper public struct Environment<Value> {\n"
+         "  let kp: KeyPath<MockEnv, Value>\n"
+         "  public init(_ kp: KeyPath<MockEnv, Value>) { self.kp = kp }\n"
+         "  public var wrappedValue: Value { MockEnv.shared[keyPath: kp] }\n}\n"
+         "@MainActor public final class MockModContent: View {\n"
+         "  public var onPref: (([String: CGFloat]) -> Void)? = nil\n"
+         "  public var onTransform: ((inout [String: CGFloat]) -> Void)? = nil\n"
+         "  public var onApp: (() -> Void)? = nil\n"
+         "  public var onActChg: ((Bool, Bool) -> Void)? = nil\n"
+         "  public var onJsChg: ((UInt32, UInt32) -> Void)? = nil\n"
+         "  public var onDis: (() -> Void)? = nil\n"
+         "  public func onPreferenceChange<K: PreferenceKey>(_ k: K.Type, perform: @escaping (K.Value) -> Void) -> MockModContent { if let fn = perform as? ([String: CGFloat]) -> Void { onPref = fn }; return self }\n"
+         "  public func transformPreference<K: PreferenceKey>(_ k: K.Type, _ cb: @escaping (inout K.Value) -> Void) -> MockModContent { if let fn = cb as? (inout [String: CGFloat]) -> Void { onTransform = fn }; return self }\n"
+         "  public func onAppear(perform: @escaping () -> Void) -> MockModContent { onApp = perform; return self }\n"
+         "  public func onChange(of v: Bool, _ perform: @escaping (Bool, Bool) -> Void) -> MockModContent { onActChg = perform; return self }\n"
+         "  public func onChange(of v: UInt32, _ perform: @escaping (UInt32, UInt32) -> Void) -> MockModContent { onJsChg = perform; return self }\n"
+         "  public func onDisappear(perform: @escaping () -> Void) -> MockModContent { onDis = perform; return self }\n}\n"))
+
+  ;; Build MockSubview Swift helper for Linux layout regressions.
+  (def- sw-ui-layout-mock-subview () -> str
+    (cat
+         "public final class MockSubview {\n"
+         "  public var meta: Any?; public var sizer: (ProposedViewSize) -> CGSize\n"
+         "  public var placedPt: CGPoint? = nil; public var placedSize: CGSize? = nil; public var sizeCalls: Int = 0\n"
+         "  public init(meta: Any? = nil, sizer: @escaping (ProposedViewSize) -> CGSize) { self.meta = meta; self.sizer = sizer }\n"
+         "  public subscript<K: SwiftUI.LayoutValueKey>(key: K.Type) -> K.Value { (meta as? K.Value) ?? K.defaultValue }\n"
+         "  public func sizeThatFits(_ proposal: ProposedViewSize) -> CGSize { sizeCalls += 1; return sizer(proposal) }\n"
+         "  public func place(at pt: CGPoint, anchor: UnitPoint = .topLeading, proposal: ProposedViewSize) { placedPt = pt; let sz = sizer(proposal); placedSize = CGSize(width: proposal.width ?? sz.width, height: proposal.height ?? sz.height) }\n}\n"))
+
+  ;; Build first half of runSwLayoutRegressions() Swift test body.
+  (def- sw-ui-layout-test-part1 () -> str
+    (cat
+         "func runSwLayoutRegressions() {\n"
+         "  func ms(_ w: Int32 = -1, _ h: Int32 = -1, _ grow: Int32 = 0, _ basis: Int32 = -1) -> SwRegRuntime.AmLayoutStyle {\n"
+         "    var st = SwRegRuntime.AmLayoutStyle(); st.wQ4 = w; st.hQ4 = h; st.flexGrow = grow; st.flexBasisQ4 = basis; return st\n"
+         "  }\n"
+         "  var c: () = ()\n"
+         "  let shH = MockSubview(meta: SwRegFlexItemMeta(kind: 2, style: ms(-1, 896))) { _ in CGSize(width: 390, height: 56) }\n"
+         "  let shS = MockSubview(meta: SwRegFlexItemMeta(kind: 8, style: ms(-1, -1, 1, 0))) { _ in CGSize(width: 390, height: 0) }\n"
+         "  let shL = SwRegFlexLayout(axisIsVertical: true, gapQ4: 112, alignItems: 3, justify: 0, tightMain: true, tightCross: true, isScrollContent: false)\n"
+         "  shL.placeSubviews(in: CGRect(x: 0, y: 0, width: 390, height: 400), proposal: ProposedViewSize(width: 390, height: 400), subviews: [shH, shS], cache: &c)\n"
+         "  precondition(shH.placedSize?.height == 56.0 && shS.placedSize?.height == 337.0)\n"
+         "  let lA = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, -1, 1, 0))) { _ in CGSize(width: 100, height: 20) }\n"
+         "  let lB = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, -1, 1, 0))) { _ in CGSize(width: 100, height: 20) }\n"
+         "  let lL = SwRegFlexLayout(axisIsVertical: true, gapQ4: 0, alignItems: 3, justify: 0, tightMain: false, tightCross: true, isScrollContent: false)\n"
+         "  precondition(lL.sizeThatFits(proposal: ProposedViewSize(width: 390, height: 400), subviews: [lA, lB], cache: &c).height == 40.0)\n"
+         "  // Neon H3 / Sol M3: nil main-axis proposal must ALSO return natural 40.0 (not 0.0) and ignore basis=100\n"
+         "  precondition(lL.sizeThatFits(proposal: ProposedViewSize(width: 390, height: nil), subviews: [lA, lB], cache: &c).height == 40.0)\n"
+         "  let lBigB = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, -1, 1, 1600))) { _ in CGSize(width: 100, height: 20) }\n"
+         "  precondition(lL.sizeThatFits(proposal: ProposedViewSize(width: 390, height: nil), subviews: [lBigB], cache: &c).height == 20.0)\n"
+         "  // Neon L5: horizontal FlexLayout probes auto-width child with explicit hQ4 using child's own hQ4\n"
+         "  var sawH: CGFloat? = nil\n"
+         "  let l5Kid = MockSubview(meta: SwRegFlexItemMeta(kind: 1, style: ms(-1, 640))) { p in sawH = p.height; return CGSize(width: (p.height ?? 100) <= 40 ? 80 : 40, height: 40) }\n"
+         "  let l5L = SwRegFlexLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, tightMain: false, tightCross: false, isScrollContent: false)\n"
+         "  precondition(l5L.sizeThatFits(proposal: ProposedViewSize(width: 300, height: 200), subviews: [l5Kid], cache: &c).width == 80.0 && sawH == 40.0)\n"
+         "  let llH = MockSubview(meta: SwRegFlexItemMeta(kind: 2, style: ms(-1, 768))) { _ in CGSize(width: 390, height: 48) }\n"
+         "  let llN = MockSubview(meta: SwRegFlexItemMeta(kind: 9, style: ms(-1, -1, 1, -1))) { _ in CGSize(width: 390, height: 40000) }\n"
+         "  let llL = SwRegFlexLayout(axisIsVertical: true, gapQ4: 0, alignItems: 3, justify: 0, tightMain: true, tightCross: true, isScrollContent: false)\n"
+         "  llL.placeSubviews(in: CGRect(x: 0, y: 0, width: 390, height: 844), proposal: ProposedViewSize(width: 390, height: 844), subviews: [llH, llN], cache: &c)\n"
+         "  precondition(llH.placedSize?.height == 48.0 && llN.placedSize?.height == 796.0 && llN.sizeCalls == 0)\n"
+         "  let sv0 = MockSubview(meta: SwRegFlexItemMeta(kind: 1, style: ms(-1, -1, 1, 0))) { _ in CGSize(width: 390, height: 300) }\n"
+         "  let sv1 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, -1, 1, 3200))) { _ in CGSize(width: 390, height: 100) }\n"
+         "  let svL = SwRegFlexLayout(axisIsVertical: true, gapQ4: 0, alignItems: 3, justify: 0, tightMain: false, tightCross: true, isScrollContent: true)\n"
+         "  precondition(svL.sizeThatFits(proposal: ProposedViewSize(width: 390, height: nil), subviews: [sv0, sv1], cache: &c).height == 400.0)\n"
+         "  let fl0 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(960, 320, 1, -1))) { p in CGSize(width: p.width ?? 60, height: 20) }\n"
+         "  let fl1 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(960, 320, 1, -1))) { p in CGSize(width: p.width ?? 60, height: 20) }\n"
+         "  let flL = SwRegFlowLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, alignContent: 0, reverseLines: false, tightMain: true, tightCross: false)\n"
+         "  flL.placeSubviews(in: CGRect(x: 0, y: 0, width: 100, height: 200), proposal: ProposedViewSize(width: 100, height: 200), subviews: [fl0, fl1], cache: &c)\n"
+         "  precondition(fl0.placedSize?.width == 100.0 && fl1.placedSize?.width == 100.0 && fl1.placedPt?.y == 20.0)\n"
+         "  // Sol M4 / Neon M1: tight 100x100 FlowLayout returns 100x100 and places END/END/WRAP_REVERSE at (40,80)/(40,60)\n"
+         "  let ft0 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(960, 320, 0, -1))) { p in CGSize(width: p.width ?? 60, height: 20) }\n"
+         "  let ft1 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(960, 320, 0, -1))) { p in CGSize(width: p.width ?? 60, height: 20) }\n"
+         "  let ftL = SwRegFlowLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 2, alignContent: 2, reverseLines: true, tightMain: true, tightCross: true)\n"
+         "  let ftSz = ftL.sizeThatFits(proposal: ProposedViewSize(width: 100, height: 100), subviews: [ft0, ft1], cache: &c)\n"
+         "  precondition(ftSz.width == 100.0 && ftSz.height == 100.0)\n"
+         "  ftL.placeSubviews(in: CGRect(x: 0, y: 0, width: ftSz.width, height: ftSz.height), proposal: ProposedViewSize(width: 100, height: 100), subviews: [ft0, ft1], cache: &c)\n"
+         "  precondition(ft0.placedPt == CGPoint(x: 40, y: 80) && ft1.placedPt == CGPoint(x: 40, y: 60))\n"
+         "  // Neon M3 + Opus L9: loose FlowLayout [60(grow=1), 60(grow=1)] in 300pt stays 120x20; wrapped [60, 60] in 100pt reports width 100 matching C min(100, 120)\n"
+         "  let fmL = SwRegFlowLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, alignContent: 0, reverseLines: false, tightMain: false, tightCross: false)\n"
+         "  precondition(fmL.sizeThatFits(proposal: ProposedViewSize(width: 300, height: nil), subviews: [fl0, fl1], cache: &c) == CGSize(width: 120, height: 20))\n"
+         "  precondition(fmL.sizeThatFits(proposal: ProposedViewSize(width: 100, height: nil), subviews: [ft0, ft1], cache: &c) == CGSize(width: 100, height: 40))\n"
+         "  // Sol M2 / M6: RTL mirroring + asymmetric padding (100w, padL=10, padR=20, contentW=70, child=20 -> padR(20)+50 == 70 == C)\n"
+         "  let r0 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(480, 320))) { _ in CGSize(width: 30, height: 20) }\n"
+         "  let r1 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(320, 320))) { _ in CGSize(width: 20, height: 20) }\n"
+         "  let rFlex = SwRegFlexLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, tightMain: true, tightCross: true, isScrollContent: false, rtl: true)\n"
+         "  rFlex.placeSubviews(in: CGRect(x: 0, y: 0, width: 100, height: 20), proposal: ProposedViewSize(width: 100, height: 20), subviews: [r0, r1], cache: &c)\n"
+         "  precondition(r0.placedPt?.x == 70.0 && r1.placedPt?.x == 50.0)\n"
+         "  let rAsym = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(320, 320))) { _ in CGSize(width: 20, height: 20) }\n"
+         "  rFlex.placeSubviews(in: CGRect(x: 20, y: 0, width: 70, height: 20), proposal: ProposedViewSize(width: 70, height: 20), subviews: [rAsym], cache: &c)\n"
+         "  precondition(rAsym.placedPt?.x == 70.0)\n"
+         "  // Sol M4 / Neon M1: HStack(justify=END) preserves x=80 under SlidePaneHost container layout\n"
+         "  let eKid = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(320, 320))) { _ in CGSize(width: 20, height: 20) }\n"
+         "  let eFlex = SwRegFlexLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 2, tightMain: true, tightCross: true, isScrollContent: false, rtl: false)\n"
+         "  eFlex.placeSubviews(in: CGRect(x: 0, y: 0, width: 100, height: 20), proposal: ProposedViewSize(width: 100, height: 20), subviews: [eKid], cache: &c)\n"
+         "  precondition(eKid.placedPt?.x == 80.0)\n"
+         "  // Opus L3: SlideDirBox updates sign live on tab reversal (0 -> 1: +1, 1 -> 0: -1, RTL flips)\n"
+         "  let db = SwRegSlideDirBox(0); db.update(1, false); precondition(db.sign == 1.0)\n"
+         "  db.update(0, false); precondition(db.sign == -1.0)\n"
+         "  db.update(1, true); precondition(db.sign == -1.0)\n"
+         "  // Sol M6 / Neon M3 / Opus L1 / Opus L2 / Sol M2 / Neon L1: NavAnimTracker snaps NONE, refreshes same-ID metadata before pop, and preserves departing timing on pop\n"
+         "  let nt = SwRegNavAnimTracker()\n"
+         "  let dummyRoot = SwRegRuntime.WireTree(wireId: 1, vnode: SwRegRuntime.AlienVNode(kind: 1, key: 1, style: ms(), props: [], binds: [], children: [], fieldId: 0, listId: 0, lazyTotal: 0, lazyItemHQ4: 0, lazyBaseOv: 0, lazyMaxOv: 0, hasJump: false, jumpTargetQ4: 0, jumpSeq: 0), effKey: 1, children: [], rowChildren: [])\n"
+         "  let sc0 = SwRegRuntime.WireScreen(screenId: 1, presKind: 1, title: [], root: dummyRoot)\n"
+         "  let ePush0 = nt.resolve([sc0]) { _ in (0, 0, 1) }; precondition(ePush0.trans == 0)\n"
+         "  let sc1 = SwRegRuntime.WireScreen(screenId: 2, presKind: 1, title: [], root: dummyRoot)\n"
+         "  let ePush1 = nt.resolve([sc0, sc1]) { sc in sc?.screenId == 2 ? (2, 1000, 0) : (0, 0, 1) }\n"
+         "  precondition(ePush1.trans == 2 && ePush1.durMs == 1000 && ePush1.curve == 0)\n"
+         "  // Mutate top screen's transition props while mounted (same IDs), then pop -> MUST use fresh (1, 350, 3)!\n"
+         "  let eMut1 = nt.resolve([sc0, sc1]) { sc in sc?.screenId == 2 ? (1, 350, 3) : (0, 0, 1) }\n"
+         "  precondition(eMut1.trans == 2 && eMut1.durMs == 1000 && eMut1.curve == 0)\n"
+         "  let ePop1 = nt.resolve([sc0]) { sc in sc?.screenId == 2 ? (1, 350, 3) : (0, 0, 1) }\n"
+         "  precondition(ePop1.trans == 1 && ePop1.durMs == 350 && ePop1.curve == 3)\n"))
+
+  ;; Build second half of runSwLayoutRegressions() Swift test body.
+  (def- sw-ui-layout-test-part2 () -> str
+    (cat
+         "  // R21 Sol M5: shrinking replacement [1, 2] -> [3] MUST select new screen 3's SLIDE/400ms, NOT departing screen 2's NONE!\n"
+         "  let sc2 = SwRegRuntime.WireScreen(screenId: 3, presKind: 1, title: [], root: dummyRoot)\n"
+         "  _ = nt.resolve([sc0, sc1]) { _ in (0, 0, 1) }\n"
+         "  let eRep = nt.resolve([sc2]) { sc in sc?.screenId == 3 ? (2, 400, 3) : (0, 0, 1) }\n"
+         "  precondition(eRep.trans == 2 && eRep.durMs == 400 && eRep.curve == 3)\n"
+         "  // R21 Neon M2: minWQ4/minHQ4 floor in loose FlowLayout, FlexLayout, and OverlayLayout!\n"
+         "  let fm0 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, 320, 0, 1600))) { _ in CGSize(width: 60, height: 20) }\n"
+         "  let fm1 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, 320, 0, 1600))) { _ in CGSize(width: 60, height: 20) }\n"
+         "  let fmFlow = SwRegFlowLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, alignContent: 0, reverseLines: false, tightMain: false, tightCross: false, rtl: false, sysRtl: false, minMainQ4: 3840, minCrossQ4: 0)\n"
+         "  let fmSz = fmFlow.sizeThatFits(proposal: ProposedViewSize(width: 390, height: 400), subviews: [fm0, fm1], cache: &c)\n"
+         "  precondition(fmSz.width == 240.0 && fmSz.height == 20.0)\n"
+         "  fmFlow.placeSubviews(in: CGRect(x: 0, y: 0, width: fmSz.width, height: fmSz.height), proposal: ProposedViewSize(width: fmSz.width, height: fmSz.height), subviews: [fm0, fm1], cache: &c)\n"
+         "  precondition(fm0.placedSize?.width == 100.0 && fm1.placedSize?.width == 100.0 && fm1.placedPt?.y == 0.0)\n"
+         "  let fg0 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, 320, 1, -1))) { _ in CGSize(width: 60, height: 20) }\n"
+         "  let fg1 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, 320, 1, -1))) { _ in CGSize(width: 60, height: 20) }\n"
+         "  let fgFlex = SwRegFlexLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, tightMain: false, tightCross: false, isScrollContent: false, rtl: false, sysRtl: false, minMainQ4: 3840, minCrossQ4: 0)\n"
+         "  let fgSz = fgFlex.sizeThatFits(proposal: ProposedViewSize(width: 390, height: 400), subviews: [fg0, fg1], cache: &c)\n"
+         "  precondition(fgSz.width == 240.0)\n"
+         "  fgFlex.placeSubviews(in: CGRect(x: 0, y: 0, width: fgSz.width, height: fgSz.height), proposal: ProposedViewSize(width: fgSz.width, height: fgSz.height), subviews: [fg0, fg1], cache: &c)\n"
+         "  precondition(fg0.placedSize?.width == 120.0 && fg1.placedSize?.width == 120.0)\n"
+         "  let ovMin = MockSubview(meta: SwRegFlexItemMeta(kind: 2, style: ms())) { _ in CGSize(width: 60, height: 20) }\n"
+         "  let ovMinL = SwRegOverlayLayout(alignItems: 3, tightW: false, tightH: false, rtl: false, sysRtl: false, minWQ4: 3840, minHQ4: 1280)\n"
+         "  let ovMinSz = ovMinL.sizeThatFits(proposal: ProposedViewSize(width: 390, height: 400), subviews: [ovMin], cache: &c)\n"
+         "  precondition(ovMinSz.width == 240.0 && ovMinSz.height == 80.0)\n"
+         "  ovMinL.placeSubviews(in: CGRect(x: 0, y: 0, width: 240, height: 80), proposal: ProposedViewSize(width: 240, height: 80), subviews: [ovMin], cache: &c)\n"
+         "  precondition(ovMin.placedSize?.width == 240.0 && ovMin.placedSize?.height == 80.0)\n"
+         "  // R21 Sol M3 + R22 Sol M2: unbounded FlowLayout & FlexLayout (.unspecified) with 0 flexBasis MUST size AND place at intrinsic 60pt each!\n"
+         "  let ub0 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, 320, 0, 0))) { _ in CGSize(width: 60, height: 20) }\n"
+         "  let ub1 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, 320, 0, 0))) { _ in CGSize(width: 60, height: 20) }\n"
+         "  let ubFlow = SwRegFlowLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, alignContent: 0, reverseLines: false, tightMain: false, tightCross: false)\n"
+         "  let ubSz = ubFlow.sizeThatFits(proposal: .unspecified, subviews: [ub0, ub1], cache: &c)\n"
+         "  precondition(ubSz.width == 120.0 && ubSz.height == 20.0)\n"
+         "  ubFlow.placeSubviews(in: CGRect(x: 0, y: 0, width: ubSz.width, height: ubSz.height), proposal: .unspecified, subviews: [ub0, ub1], cache: &c)\n"
+         "  precondition(ub0.placedSize?.width == 60.0 && ub1.placedSize?.width == 60.0 && ub0.placedPt?.x == 0.0 && ub1.placedPt?.x == 60.0)\n"
+         "  let uf0 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, 320, 0, 0))) { _ in CGSize(width: 60, height: 20) }\n"
+         "  let uf1 = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(-1, 320, 0, 0))) { _ in CGSize(width: 60, height: 20) }\n"
+         "  let ubFlex = SwRegFlexLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, tightMain: false, tightCross: false, isScrollContent: false)\n"
+         "  let ufSz = ubFlex.sizeThatFits(proposal: .unspecified, subviews: [uf0, uf1], cache: &c)\n"
+         "  precondition(ufSz.width == 120.0 && ufSz.height == 20.0)\n"
+         "  ubFlex.placeSubviews(in: CGRect(x: 0, y: 0, width: ufSz.width, height: ufSz.height), proposal: .unspecified, subviews: [uf0, uf1], cache: &c)\n"
+         "  precondition(uf0.placedSize?.width == 60.0 && uf1.placedSize?.width == 60.0 && uf0.placedPt?.x == 0.0 && uf1.placedPt?.x == 60.0)\n"
+         "  // R22: padded RTL overflowing child (outerW=110, padL=20, padR=20, inner=70, childW=90, flexShrink=0) clamps to parent x=0 matching C am_layout.c!\n"
+         "  var ovSt = ms(1440, 320); ovSt.flexShrink = 0\n"
+         "  for sysRtl in [false, true] {\n"
+         "    let screenX: (CGFloat, CGFloat) -> CGFloat = { px, w in sysRtl ? (20.0 + 70.0 - (px - 20.0) - w) : px }\n"
+         "    let oCh = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ovSt)) { _ in CGSize(width: 90, height: 20) }\n"
+         "    SwRegOverlayLayout(alignItems: 0, tightW: true, tightH: true, rtl: true, sysRtl: sysRtl, padRightQ4: 320)\n"
+         "      .placeSubviews(in: CGRect(x: 20, y: 0, width: 70, height: 20), proposal: ProposedViewSize(width: 70, height: 20), subviews: [oCh], cache: &c)\n"
+         "    precondition(oCh.placedSize?.width == 90.0 && screenX(oCh.placedPt!.x, 90.0) == 0.0)\n"
+         "    let fCh = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ovSt)) { _ in CGSize(width: 90, height: 20) }\n"
+         "    SwRegFlexLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, tightMain: true, tightCross: true, isScrollContent: false, rtl: true, sysRtl: sysRtl, padRightQ4: 320)\n"
+         "      .placeSubviews(in: CGRect(x: 20, y: 0, width: 70, height: 20), proposal: ProposedViewSize(width: 70, height: 20), subviews: [fCh], cache: &c)\n"
+         "    precondition(fCh.placedSize?.width == 90.0 && screenX(fCh.placedPt!.x, 90.0) == 0.0)\n"
+         "    let wCh = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ovSt)) { _ in CGSize(width: 90, height: 20) }\n"
+         "    SwRegFlowLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, alignContent: 0, reverseLines: false, tightMain: true, tightCross: true, rtl: true, sysRtl: sysRtl, padRightQ4: 320)\n"
+         "      .placeSubviews(in: CGRect(x: 20, y: 0, width: 70, height: 20), proposal: ProposedViewSize(width: 70, height: 20), subviews: [wCh], cache: &c)\n"
+         "    precondition(wCh.placedSize?.width == 90.0 && screenX(wCh.placedPt!.x, 90.0) == 0.0)\n"
+         "  }\n"
+         "  // R21 Sol H1: 2x2 (sysRtl x alienRtl) matrix on OverlayLayout, FlexLayout, FlowLayout simulating SwiftUI automatic RTL mirroring!\n"
+         "  for sysRtl in [false, true] {\n"
+         "    for alienRtl in [false, true] {\n"
+         "      let wantX: CGFloat = alienRtl ? 80.0 : 0.0\n"
+         "      let screenX: (CGFloat, CGFloat, CGFloat) -> CGFloat = { px, w, bw in sysRtl ? (bw - px - w) : px }\n"
+         "      let kO = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(320, 320))) { _ in CGSize(width: 20, height: 20) }\n"
+         "      SwRegOverlayLayout(alignItems: 0, tightW: true, tightH: true, rtl: alienRtl, sysRtl: sysRtl)\n"
+         "        .placeSubviews(in: CGRect(x: 0, y: 0, width: 100, height: 20), proposal: ProposedViewSize(width: 100, height: 20), subviews: [kO], cache: &c)\n"
+         "      precondition(screenX(kO.placedPt!.x, 20.0, 100.0) == wantX)\n"
+         "      let kF = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(320, 320))) { _ in CGSize(width: 20, height: 20) }\n"
+         "      SwRegFlexLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, tightMain: true, tightCross: true, isScrollContent: false, rtl: alienRtl, sysRtl: sysRtl)\n"
+         "        .placeSubviews(in: CGRect(x: 0, y: 0, width: 100, height: 20), proposal: ProposedViewSize(width: 100, height: 20), subviews: [kF], cache: &c)\n"
+         "      precondition(screenX(kF.placedPt!.x, 20.0, 100.0) == wantX)\n"
+         "      let kW = MockSubview(meta: SwRegFlexItemMeta(kind: 4, style: ms(320, 320))) { _ in CGSize(width: 20, height: 20) }\n"
+         "      SwRegFlowLayout(axisIsVertical: false, gapQ4: 0, alignItems: 0, justify: 0, alignContent: 0, reverseLines: false, tightMain: true, tightCross: true, rtl: alienRtl, sysRtl: sysRtl)\n"
+         "        .placeSubviews(in: CGRect(x: 0, y: 0, width: 100, height: 20), proposal: ProposedViewSize(width: 100, height: 20), subviews: [kW], cache: &c)\n"
+         "      precondition(screenX(kW.placedPt!.x, 20.0, 100.0) == wantX)\n"
+         "    }\n"
+         "  }\n"
+         "  let ov0 = MockSubview(meta: SwRegFlexItemMeta(kind: 2, style: ms())) { p in CGSize(width: p.width ?? 116, height: 20) }\n"
+         "  let ovL = SwRegOverlayLayout(alignItems: 3, tightW: true, tightH: false)\n"
+         "  ovL.placeSubviews(in: CGRect(x: 0, y: 0, width: 390, height: 20), proposal: ProposedViewSize(width: 390, height: 400), subviews: [ov0], cache: &c)\n"
+         "  precondition(ov0.placedSize?.width == 390.0 && ov0.placedSize?.height == 20.0)\n}\n"))
+
+  ;; Build runSwScrollMountRegressions() Swift test body.
+  (def- sw-ui-scroll-mount-test () -> str
+    (cat
+         "@MainActor func runSwScrollMountRegressions(_ s: SwRegStore, _ llW: UInt32, _ pushW: UInt32) {\n"
+         "  // Sol H1 + H2 / Neon H1 / Opus M1 / Opus L4 / Neon L4 / R21 Sol M4 + M6: persistent @State + keyed ScrollOffsetKey + dual-order jump dedup!\n"
+         "  var mergedPref: [String: CGFloat] = [\"outer\": 100.0]\n"
+         "  SwRegScrollOffsetKey.reduce(value: &mergedPref) { [\"inner\": 250.0] }\n"
+         "  precondition(mergedPref[\"outer\"] == 100.0 && mergedPref[\"inner\"] == 250.0)\n"
+         "  SwiftUI._SlotStore.shared.reset()\n"
+         "  var jumpCalls = 0; var activeMg: UInt64 = 0\n"
+         "  MockEnv.shared.amRouteActive_SwReg = true\n"
+         "  let curJs0 = s.snapshot.mainRoot!.children[4].jumpSeq\n"
+         "  let mkMod: (UInt32) -> SwRegScrollMountModifier = { js in\n"
+         "    SwRegScrollMountModifier(store: s, prefKey: \"host_ll\", jumpSeq: js,\n"
+         "      onMount: { g in activeMg = g; s.markLazyMounted(listId: 42, mountGen: g) },\n"
+         "      onOffset: { g, q4, j in s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: q4, scrollGen: s.snapshot.mainRoot!.children[4].scrollGen, mountGen: g, expectedJumpSeq: j) },\n"
+         "      onJump: { g, j in jumpCalls += 1; _ = s.beginLazyJump(listId: 42, targetQ4: 0, jumpSeq: j, mountGen: g, maxScrollQ4: 32000, isMount: false) },\n"
+         "      onUnmount: { _ in })\n"
+         "  }\n"
+         "  let mcPre = mkMod(curJs0).body(content: MockModContent()) as! MockModContent\n"
+         "  mcPre.onJsChg?(curJs0, curJs0 + 1); precondition(jumpCalls == 0)\n"
+         "  mcPre.onApp?(); precondition(activeMg != 0 && jumpCalls == 0)\n"
+         "  s.dispatchTap(wireId: pushW, handlerId: 4)\n"
+         "  MockEnv.shared.amRouteActive_SwReg = false\n"
+         "  s.dispatchTap(wireId: s.snapshot.screens.last!.root.wireId, handlerId: 9)\n"
+         "  let curJs1 = s.snapshot.mainRoot!.children[4].jumpSeq; precondition(curJs1 > curJs0)\n"
+         "  let mc1 = mkMod(curJs1).body(content: MockModContent()) as! MockModContent\n"
+         "  mc1.onJsChg?(curJs0, curJs1)\n"
+         "  mc1.onPref?([\"host_ll\": 120.0, \"inner_sv\": 999.0])\n"
+         "  precondition(jumpCalls == 0)\n"
+         "  var tDict: [String: CGFloat] = [\"outer_sv\": 40.0, \"host_ll\": 120.0]\n"
+         "  mc1.onTransform?(&tDict)\n"
+         "  precondition(tDict[\"outer_sv\"] == 40.0 && tDict[\"host_ll\"] == nil)\n"
+         "  let rBefore = s.snapshot.revision\n"
+         "  MockEnv.shared.amRouteActive_SwReg = true\n"
+         "  mc1.onActChg?(false, true)\n"
+         "  mc1.onJsChg?(curJs0, curJs1)\n"
+         "  precondition(jumpCalls == 1)\n"
+         "  mc1.onPref?([\"other_sv\": 500.0])\n"
+         "  mc1.onPref?([\"host_ll\": 0.0])\n"
+         "  mc1.onPref?([\"host_ll\": 100.0])\n"
+         "  mc1.onPref?([\"host_ll\": 200.0])\n"
+         "  precondition(s.snapshot.revision == rBefore + 2)\n"
+         "  s.dispatchTap(wireId: pushW, handlerId: 4)\n"
+         "  MockEnv.shared.amRouteActive_SwReg = false\n"
+         "  s.dispatchTap(wireId: s.snapshot.screens.last!.root.wireId, handlerId: 9)\n"
+         "  let curJs2 = s.snapshot.mainRoot!.children[4].jumpSeq; precondition(curJs2 > curJs1)\n"
+         "  MockEnv.shared.amRouteActive_SwReg = true\n"
+         "  let mc2 = mkMod(curJs2).body(content: MockModContent()) as! MockModContent\n"
+         "  mc2.onJsChg?(curJs1, curJs2)\n"
+         "  mc2.onActChg?(false, true)\n"
+         "  precondition(jumpCalls == 2)\n}\n"))
+
+  ;; Build SwRegMain Swift Store regression driver.
+  (def- sw-ui-store-drv () -> str
+    (cat
+         "import Foundation\n"
+         "@main struct SwRegMain {\n"
+         "  @MainActor static func main() async {\n"
+         "    let fr1 = SwRegRuntime.flexResolve(2, 300, 0, [300_000, 600_000], [0, 0], [536870911, 536870911], [0, 0], [1, 1])\n"
+         "    precondition(fr1 == [100, 200])\n"
+         "    let fr2 = SwRegRuntime.flexResolve(2, 100, 0, [80, 80], [0, 0], [536870911, 536870911], [1, 1], [1, 1])\n"
+         "    precondition(fr2 == [50, 50])\n"
+         "    let fr3 = SwRegRuntime.flexResolve(2, 300, 0, [0, 0], [0, 0], [60, 536870911], [1, 1], [1, 1])\n"
+         "    precondition(fr3 == [60, 240])\n"
+         "    runSwLayoutRegressions()\n"
+         "    let s = SwRegStore()\n"
+         "    let mr = s.snapshot.mainRoot!\n"
+         "    let tapW = mr.children[0].wireId; let tfW = mr.children[1].wireId\n"
+         "    let swW = mr.children[2].wireId; let pushW = mr.children[3].wireId\n"
+         "    let llW = mr.children[4].wireId; let llG = mr.children[4].scrollGen\n"
+         "    let svW = mr.children[5].wireId; let natW = mr.children[6].wireId\n"
+         "    let disW = mr.children[7].wireId; let sibW = mr.children[8].wireId\n"
+         "    let llMg = s.nextScrollMountGen(); s.markLazyMounted(listId: 42, mountGen: llMg)\n"
+         "    let svMg = s.nextScrollMountGen(); s.markScrollViewMounted(wireId: svW, mountGen: svMg)\n"
+         "    _ = s.beginLazyJump(listId: 42, targetQ4: 6400, jumpSeq: 1, mountGen: llMg, maxScrollQ4: 32000, isMount: false)\n"
+         "    _ = s.beginLazyJump(listId: 42, targetQ4: 6416, jumpSeq: 2, mountGen: llMg, maxScrollQ4: 32000, isMount: false)\n"
+         "    let r0 = s.snapshot.revision\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 7777, scrollGen: llG, mountGen: llMg)\n"
+         "    precondition(s.snapshot.revision == r0)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 6400, scrollGen: llG, mountGen: llMg)\n"
+         "    precondition(s.snapshot.revision == r0)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 6416, scrollGen: llG, mountGen: llMg)\n"
+         "    precondition(s.snapshot.revision == r0)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 6400, scrollGen: llG, mountGen: llMg)\n"
+         "    precondition(s.snapshot.revision == r0)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 6500, scrollGen: llG, mountGen: llMg)\n"
+         "    precondition(s.snapshot.revision == r0 + 1)\n"
+         "    let rSw0 = s.snapshot.revision\n"
+         "    s.dispatchSwitchActivate(wireId: swW, toggleHandlerId: 20, tapHandlerId: 2, checked: true, viewEpoch: 999)\n"
+         "    precondition(s.snapshot.revision == rSw0)\n"
+         "    s.dispatchSwitchActivate(wireId: swW, toggleHandlerId: 20, tapHandlerId: 2, checked: true)\n"
+         "    precondition(s.snapshot.revision == rSw0 + 2)\n"
+         "    let rPan0 = s.snapshot.revision\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 16, arg1: 0, arg2: 16, arg4: 0)\n"
+         "    precondition(s.snapshot.revision == rPan0 + 1)\n"
+         "    s.dispatchTap(wireId: pushW, handlerId: 4)\n"
+         "    precondition(s.snapshot.screens.count == 1)\n"
+         "    precondition(s.snapshot.revision == rPan0 + 3)\n"
+         "    let rPush = s.snapshot.revision\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 32, arg1: 0, arg2: 32, arg4: 2)\n"
+         "    s.dispatchTap(wireId: tapW, handlerId: 1)\n"
+         "    s.dispatchTextChange(wireId: tfW, handlerId: 40, text: \"leak\")\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 16, arg1: 0, arg2: 16, arg4: 1)\n"
+         "    s.dispatchSwitchActivate(wireId: swW, toggleHandlerId: 20, tapHandlerId: 2, checked: false)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 1600, scrollGen: llG, mountGen: llMg)\n"
+         "    s.reportScrollView(wireId: svW, handlerId: 11, offsetQ4: 2400, mountGen: svMg)\n"
+         "    precondition(s.snapshot.revision == rPush)\n"
+         "    s.dispatchNativeEvent(wireId: natW, handlerId: 80, code: 888, payload: \"ok\")\n"
+         "    precondition(s.snapshot.revision == rPush + 1)\n"
+         "    let sc = s.snapshot.screens.last!\n"
+         "    s.dismissCommittedScreen(screenId: sc.screenId, rootWireId: sc.root.wireId, expectedRev: s.snapshot.revision, expectedCodeEpoch: s.snapshot.codeEpoch, attemptKey: \"p1\")\n"
+         "    precondition(s.snapshot.screens.isEmpty)\n"
+         "    let rPop = s.snapshot.revision\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 48, arg1: 0, arg2: 48, arg4: 2)\n"
+         "    precondition(s.snapshot.revision == rPop)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 4800, scrollGen: llG, mountGen: llMg)\n"
+         "    s.reportScrollView(wireId: svW, handlerId: 11, offsetQ4: 2400, mountGen: svMg)\n"
+         "    precondition(s.snapshot.revision == rPop + 2)\n"
+         "    // Sol M7 / Neon M3: disable mid-PAN auto-emits CANCEL(3), then stale END is dropped\n"
+         "    let rDis0 = s.snapshot.revision\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 10, arg1: 0, arg2: 10, arg4: 0)\n"
+         "    precondition(s.snapshot.revision == rDis0 + 1)\n"
+         "    s.dispatchTap(wireId: disW, handlerId: 5)\n"
+         "    precondition(s.snapshot.revision == rDis0 + 3)\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 20, arg1: 0, arg2: 20, arg4: 2)\n"
+         "    precondition(s.snapshot.revision == rDis0 + 3)\n"
+         "    // Neon M3: re-enable (sib=1), start PAN, then add sibling bind (sib=2) mid-PAN -> PAN stays alive & END delivers\n"
+         "    s.dispatchTap(wireId: sibW, handlerId: 6)\n"
+         "    let rSib0 = s.snapshot.revision\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 10, arg1: 0, arg2: 10, arg4: 0)\n"
+         "    precondition(s.snapshot.revision == rSib0 + 1)\n"
+         "    s.dispatchTap(wireId: sibW, handlerId: 6)\n"
+         "    precondition(s.snapshot.revision == rSib0 + 2)\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 20, arg1: 0, arg2: 20, arg4: 2)\n"
+         "    precondition(s.snapshot.revision == rSib0 + 3)\n"
+         "    // Sol M9: push B, jump to 0 + pop B (both callback orders swallow stale 8000 and 0 landing)\n"
+         "    s.dispatchTap(wireId: pushW, handlerId: 4)\n"
+         "    let sc2 = s.snapshot.screens.last!\n"
+         "    s.dispatchTap(wireId: sc2.root.wireId, handlerId: 9)\n"
+         "    precondition(s.snapshot.screens.isEmpty)\n"
+         "    let llG2 = s.snapshot.mainRoot!.children[4].scrollGen\n"
+         "    let llJ2 = s.snapshot.mainRoot!.children[4].jumpSeq\n"
+         "    let rJmp = s.snapshot.revision\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 8000, scrollGen: llG2, mountGen: llMg, expectedJumpSeq: 0)\n"
+         "    precondition(s.snapshot.revision == rJmp)\n"
+         "    _ = s.beginLazyJump(listId: 42, targetQ4: 0, jumpSeq: llJ2, mountGen: llMg, maxScrollQ4: 32000, isMount: false)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 8000, scrollGen: llG2, mountGen: llMg, expectedJumpSeq: 0)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 0, scrollGen: llG2, mountGen: llMg, expectedJumpSeq: llJ2)\n"
+         "    precondition(s.snapshot.revision == rJmp)\n"
+         "    // Neon H2 / Opus M1 / Sol M2 Path A: user drag interrupts active jump -> subsequent scrolls MUST continue\n"
+         "    s.dispatchTap(wireId: pushW, handlerId: 4)\n"
+         "    s.dispatchTap(wireId: s.snapshot.screens.last!.root.wireId, handlerId: 9)\n"
+         "    let llG3 = s.snapshot.mainRoot!.children[4].scrollGen; let llJ3 = s.snapshot.mainRoot!.children[4].jumpSeq\n"
+         "    _ = s.beginLazyJump(listId: 42, targetQ4: 0, jumpSeq: llJ3, mountGen: llMg, maxScrollQ4: 32000, isMount: false)\n"
+         "    let rDrag = s.snapshot.revision\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 4000, scrollGen: llG3, mountGen: llMg, expectedJumpSeq: llJ3)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 4800, scrollGen: llG3, mountGen: llMg, expectedJumpSeq: llJ3)\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 5600, scrollGen: llG3, mountGen: llMg, expectedJumpSeq: llJ3)\n"
+         "    precondition(s.snapshot.revision == rDrag + 3)\n"
+         "    // Neon H2 / Opus M1 / Sol M2 Path B: 150ms jump timeout expires -> subsequent scrolls MUST continue\n"
+         "    s.dispatchTap(wireId: pushW, handlerId: 4)\n"
+         "    s.dispatchTap(wireId: s.snapshot.screens.last!.root.wireId, handlerId: 9)\n"
+         "    let llG4 = s.snapshot.mainRoot!.children[4].scrollGen; let llJ4 = s.snapshot.mainRoot!.children[4].jumpSeq\n"
+         "    _ = s.beginLazyJump(listId: 42, targetQ4: 0, jumpSeq: llJ4, mountGen: llMg, maxScrollQ4: 32000, isMount: false)\n"
+         "    try? await _Concurrency.Task.sleep(nanoseconds: 220_000_000)\n"
+         "    let rTmo = s.snapshot.revision\n"
+         "    s.reportLazyScroll(listWireId: llW, listId: 42, handlerId: 10, offsetQ4: 6400, scrollGen: llG4, mountGen: llMg, expectedJumpSeq: llJ4)\n"
+         "    precondition(s.snapshot.revision == rTmo + 1)\n"
+         "    // R19 Sol H1/H2 + Neon H1 + Opus M1: ScrollMountModifier explicit init + inactive preference-change guard\n"
+         "    runSwScrollMountRegressions(s, llW, pushW)\n"
+         "    // Neon L1: migrateFromSnapshot clears activeGestures\n"
+         "    let amst0 = s.snapshot.stateAmst\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 10, arg1: 0, arg2: 10, arg4: 0)\n"
+         "    precondition(s.migrateFromSnapshot(amst0) == 0)\n"
+         "    let rMig = s.snapshot.revision\n"
+         "    s.dispatchGesture(kind: 16, wireId: tapW, handlerId: 16, arg0: 20, arg1: 0, arg2: 20, arg4: 2)\n"
+         "    precondition(s.snapshot.revision == rMig)\n"
+         "    print(\"SWIFT_UI_REG_OK\")\n"
+         "  }\n}\n"))
+
+  ;; Verify emitted SwiftUI Store live on Swift 6 + structural view invariants for R14/R15 fixes.
+  (def check-swift-ui-store-regressions ((work-dir str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/ui_reg_sw"))
+           (_ (run-ok (list "mkdir" "-p" d) "mkdir ui_reg_sw"))
+           (sw-src (sw-emit-ui (ui-store-probe-src) "SwReg" 2))
+           (_ (check-subs! sw-src
+                (:has "_Concurrency.Task.isCancelled" "swiftui _Concurrency.Task.isCancelled")
+                (:no "Swift.Task.isCancelled" "swiftui must not emit Swift.Task.isCancelled")
+                (:has "SecureField(ph, text: bind)" "swiftui SecureField")
+                (:has ".focused($isFocused)" "swiftui AM_PROP_FOCUSED")
+                (:has "_hadDeclFocus" "swiftui AM_PROP_FOCUSED removal blur")
+                (:has ".onChange(of: enabled)" "swiftui AM_PROP_FOCUSED enabled transition")
+                (:has "(retKey == 3 || (retKey == 0 && inputType == 3))" "swiftui retKey precedence")
+                (:has "public struct SwRegImagePolicy" "swiftui opt-in ImagePolicy")
+                (:has "public final class SwRegImageLoader" "swiftui opt-in ImageLoader")
+                (:has "reserveDecodeBytes(" "swiftui aggregate ImageLoader decode budget")
+                (:has "configuration: .ephemeral" "swiftui ephemeral URLSession")
+                (:has "SwRegFlexLayout: SwiftUI.Layout" "swiftui FlexLayout")
+                (:has "SwRegOverlayLayout: SwiftUI.Layout" "swiftui OverlayLayout")
+                (:has "SwRegSlidePaneHost<Content: View>: View" "swiftui SlidePaneHost directional pane transition")
+                (:has "|| (inOverlayParent && effAl == 3)" "swiftui OverlayLayout loose-axis sibling stretch")
+                (:has ".multilineTextAlignment(Self.textAlign(" "swiftui Text alignment prop")
+                (:has ".lineLimit(ml > 0 ? Swift.Int(ml) : nil)" "swiftui Text maxLines prop")
+                (:has "weight: Self.fontWeight(" "swiftui Text fontWeight prop")
+                (:has "accessibilityReduceMotion" "swiftui SlidePaneHost reduced motion")
+                (:has "tightW: true, tightH: true" "swiftui axis-independent tightW/tightH")
+                (:has "(wmV == 1 || wmV == 2) && vn.style.hQ4 >= 0" "swiftui vertical wrap explicit-height guard")
+                (:has "Color.clear.overlay(img.resizable().scaledToFill()).clipped()" "swiftui crop containment")
+                (:has "self.activeWireIds.contains(" "swiftui activeWireIds gate")
+                (:has "fileprivate init(store: SwRegStore, prefKey: Swift.String = \"\", jumpSeq: Swift.UInt32" "swift ScrollMountModifier explicit fileprivate init (Sol H1/M6)")
+                (:has "safeLeft: Swift.Double(sysRtl ? ins.trailing : ins.leading), safeRight: Swift.Double(sysRtl ? ins.leading : ins.trailing)" "swift reportGeo physical safe-area swap on system RTL (Sol H1)")
+                (:has ".onChange(of: sysLayoutDir)" "swift reportGeo re-reports on sysLayoutDir change (Sol H1)")
+                (:has "if act { onOffset(g, oq4, js) }" "swift ScrollMountModifier inactive pref guard (Sol H2 / Neon H1 / Opus M1)")
+                (:has "renderContainerKind(vn: vn, wireKids: wireKids" "swift SlidePaneHost preserves host container layout (Sol M4 / Neon M1)")
+                (:has "leading: effPadRtl ? padR : padL" "swift asymmetric RTL padding swap with system-RTL guard (Sol M2 / Neon L2)")
+                (:has "Self.optI32Prop(vn, 28) ?? 1" "swift default curve EASE_IN_OUT (Neon L1)")
+                (:has ".spring(duration: d, bounce: 0.0)" "swift spring respects durMs (Sol M6)")))
+           (cut3 (str-find-idx sw-src "fileprivate struct SwRegScrollOffsetKey" 0))
+           (pk2 (str-find-idx sw-src "#if canImport(UIKit)\nfileprivate struct SwRegHostWindowAnchor" 0))
+           (nt1 (str-find-idx sw-src "fileprivate final class SwRegNavAnimTracker" 0))
+           (nt2 (str-find-idx sw-src "public struct SwRegRootView<" 0))
+           (sd1 (str-find-idx sw-src "fileprivate final class SwRegSlideDirBox" 0))
+           (sd2 (str-find-idx sw-src "fileprivate struct SwRegDirSlideTransition" 0))
+           (lay1 (str-find-idx sw-src "fileprivate struct SwRegFlexItemMeta" 0))
+           (lay2 (str-find-idx sw-src "fileprivate struct SwRegScrollMountModifier" 0))
+           (sm2 (str-find-idx sw-src "extension SwRegRootView {\n  @ViewBuilder\n  fileprivate func renderScrollView" 0))
+           (_ (need (and (> cut3 0) (> pk2 cut3) (> nt1 cut3) (> nt2 nt1)
+                         (> sd1 cut3) (> sd2 sd1) (> lay1 cut3) (> lay2 lay1) (> sm2 lay2))
+                    "swift store+layout+nav+scrollmod slice bounds"))
+           (store-shim (extract-swift-store-shim sw-src "SwReg"))
+           (lay-shim (cat (sw-ui-layout-mock-head)
+                          (sub sw-src cut3 pk2) "\n"
+                          (sw-ui-layout-mock-subview)
+                          (sub sw-src nt1 nt2) "\n"
+                          (sub sw-src sd1 sd2) "\n"
+                          (sub sw-src lay1 lay2) "\n"
+                          (sub sw-src lay2 sm2) "\n"
+                          (sw-ui-layout-test-part1)
+                          (sw-ui-layout-test-part2)
+                          (sw-ui-scroll-mount-test)))
+           (_ (write-files! d
+                ("SwRegStore.swift" store-shim)
+                ("SwRegLayout.swift" lay-shim)
+                ("SwRegMain.swift" (sw-ui-store-drv))))
+           (_ (run-ok (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-O"
+                            (cat d "/SwRegStore.swift") (cat d "/SwRegLayout.swift") (cat d "/SwRegMain.swift")
+                            "-o" (cat d "/sw_reg"))
+                      "compile Swift R17 Store+Layout regression probe"))
+           (out (run-ok (list (cat d "/sw_reg")) "run Swift R17 Store+Layout probe")))
+      (need (str-contains? out "SWIFT_UI_REG_OK") (cat "Swift R17 Store+Layout probe missing marker: " out))
+      0))
+
+  ;; Build the Kotlin JVM 21 driver exercising KtRegRuntime flexResolve/maxRepHeightForWidth and live KtRegStateHolder.
+  (def- kt-ui-store-driver-code () -> str
+    (lines!
+      "package com.parity.ktreg"
+      "fun main() {"
+      "  check(KtRegRuntime.maxRepHeightForWidth(8190) == 262142)"
+      "  check(KtRegRuntime.maxRepHeightForWidth(8191) == 65534)"
+      "  check(KtRegRuntime.maxRepHeightForWidth(32766) == 65534)"
+      "  check(KtRegRuntime.maxRepHeightForWidth(32767) == 32766)"
+      "  check(KtRegRuntime.maxRepHeightForWidth(65534) == 32766)"
+      "  check(KtRegRuntime.maxRepHeightForWidth(65535) == 8190)"
+      "  val inf = Long.MAX_VALUE / 4L"
+      "  val r0 = KtRegRuntime.flexResolve(2, 300L, 0L, longArrayOf(300_000L, 600_000L), longArrayOf(0L, 0L), longArrayOf(inf, inf), longArrayOf(0L, 0L), longArrayOf(1L, 1L))"
+      "  check(r0[0] == 100L && r0[1] == 200L)"
+      "  val r1 = KtRegRuntime.flexResolve(2, 100L, 0L, longArrayOf(80L, 80L), longArrayOf(0L, 0L), longArrayOf(inf, inf), longArrayOf(1L, 1L), longArrayOf(1L, 1L))"
+      "  check(r1[0] == 50L && r1[1] == 50L)"
+      "  val r2 = KtRegRuntime.flexResolve(2, 300L, 0L, longArrayOf(0L, 0L), longArrayOf(0L, 0L), longArrayOf(60L, inf), longArrayOf(1L, 1L), longArrayOf(1L, 1L))"
+      "  check(r2[0] == 60L && r2[1] == 240L)"
+      "  val r3 = KtRegRuntime.flexResolve(3, 751L, 0L, longArrayOf(60L, 0L, 48L), longArrayOf(0L, 0L, 0L), longArrayOf(inf, inf, inf), longArrayOf(0L, 1L, 0L), longArrayOf(1L, 1L, 1L))"
+      "  check(r3[0] == 60L && r3[1] == 643L && r3[2] == 48L)"
+      "  val r4 = KtRegRuntime.flexResolve(2, 324L, 8L, longArrayOf(24L, 324L), longArrayOf(0L, 0L), longArrayOf(inf, inf), longArrayOf(0L, 0L), longArrayOf(0L, 1L))"
+      "  check(r4[0] == 24L && r4[1] == 292L)"
+      "  val r5 = KtRegRuntime.flexResolve(3, 300L, 16L, longArrayOf(60L, 220L, 90L), longArrayOf(0L, 0L, 0L), longArrayOf(inf, inf, inf), longArrayOf(0L, 0L, 0L), longArrayOf(1L, 1L, 1L))"
+      "  check(r5[0] + r5[1] + r5[2] + 16L == 300L)"
+      "  val r6 = KtRegRuntime.flexResolve(2, 300L, 0L, longArrayOf(250L, 250L), longArrayOf(0L, 0L), longArrayOf(inf, inf), longArrayOf(0L, 1L), longArrayOf(1L, 1L))"
+      "  check(r6[0] == 150L && r6[1] == 150L)"
+      "  val h = KtRegStateHolder()"
+      "  h.updateViewport(390f, 844f, 2f, 47f, 34f, 12f, 12f, 260f)"
+      "  val s0 = h.snapshot.value; val mr = s0.tree.mainRoot!!"
+      "  val mp = h.nodeIdentKey(\"M\", mr)"
+      "  fun midOf(i: Int): Long = h.lookupMountId(h.nodeIdentKey(mp, (mr.children[i] as KtRegRuntime.AlienVal.VNodeVal).n), null)"
+      "  val tapM = midOf(0); val swM = midOf(2); val pushM = midOf(3); val llM = midOf(4); val natM = midOf(6)"
+      "  val disM = midOf(7); val sibM = midOf(8)"
+      "  val mg = h.nextScrollMountGen(); h.markLazyMounted(42L, s0.mountEpoch, mg)"
+      "  val swTogI = h.lookupBindInc(swM, 5, 20L, null); val swTapI = h.lookupBindInc(swM, 2, 2L, null)"
+      "  val rSw = h.snapshot.value.revision"
+      "  check(h.dispatchSwitchActivate(swM, 20L, 2L, 1L, expectedCodeEpoch = s0.codeEpoch, toggleBindInc = swTogI, tapBindInc = swTapI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.snapshot.value.revision == rSw + 2L)"
+      "  val panI = h.lookupBindInc(tapM, 16, 16L, null); val pushI = h.lookupBindInc(pushM, 2, 4L, null)"
+      "  val llI = h.lookupBindInc(llM, 6, 10L, null); val natI = h.lookupBindInc(natM, 18, 80L, null)"
+      "  val disI = h.lookupBindInc(disM, 2, 5L, null); val sibI = h.lookupBindInc(sibM, 2, 6L, null)"
+      "  val rPan = h.snapshot.value.revision"
+      "  check(h.dispatchUI(16, tapM, 16L, arg0 = 16L, arg2 = 16, arg4 = 0L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = panI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.snapshot.value.revision == rPan + 1L)"
+      "  check(h.dispatchUI(2, pushM, 4L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = pushI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.snapshot.value.tree.screens.size == 1 && h.snapshot.value.revision == rPan + 3L)"
+      "  val rPush = h.snapshot.value.revision"
+      "  check(h.dispatchUI(16, tapM, 16L, arg0 = 32L, arg2 = 32, arg4 = 2L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = panI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.dispatchLazyScroll(llM, 10L, 42L, 1600L, s0.codeEpoch, s0.mountEpoch, mg, llI) == 0)"
+      "  check(h.snapshot.value.revision == rPush)"
+      "  check(h.dispatchUI(18, natM, 80L, arg0 = 888L, text = \"ok\", expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = natI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.snapshot.value.revision == rPush + 1L)"
+      "  val sc = h.snapshot.value.tree.screens.last()"
+      "  val scKey = h.nodeIdentKey(\"S${sc.screenId}\", sc.root)"
+      "  val scCache = HashMap<String, Long>()"
+      "  // R20 Sol M5: covered route (routeActive = false) STILL caches live mountId so double-pop exit keeps exact ID!"
+      "  val scM = KtRegResolveMountId(h, scKey, null, false, scCache)"
+      "  check(scM != 0L && scCache[scKey] == scM)"
+      "  h.dismissCommittedScreen(sc.screenId, scM, h.snapshot.value.uiRevision, s0.codeEpoch, \"k1\")"
+      "  check(h.snapshot.value.tree.screens.isEmpty())"
+      "  // R19 Opus M2 + R20 Sol M5: holder drops popped screen path, but KtRegResolveMountId returns frozen mountId while departing!"
+      "  check(h.lookupMountId(scKey, null) == 0L)"
+      "  check(KtRegResolveMountId(h, scKey, null, false, scCache) == scM)"
+      "  // R22 Neon L2: stale active-route snapshot (isStale=true) preserves cached mountId, live active-route (isStale=false) returns 0L!"
+      "  check(KtRegResolveMountId(h, scKey, null, true, scCache, true) == scM)"
+      "  check(KtRegResolveMountId(h, scKey, null, true, scCache, false) == 0L)"
+      "  val rPop = h.snapshot.value.revision"
+      "  // Sol M6: stale PAN END after route return is dropped"
+      "  check(h.dispatchUI(16, tapM, 16L, arg0 = 48L, arg2 = 48, arg4 = 2L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = panI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.snapshot.value.revision == rPop)"
+      "  check(h.dispatchLazyScroll(llM, 10L, 42L, 1600L, s0.codeEpoch, s0.mountEpoch, mg, llI) == 0)"
+      "  check(h.snapshot.value.revision == rPop + 1L)"
+      "  // Sol M7 / Neon M3 / Neon L2: disable mid-PAN with active insets auto-emits CANCEL(3), then stale END is dropped"
+      "  val rDis = h.snapshot.value.revision"
+      "  check(h.dispatchUI(16, tapM, 16L, arg0 = 10L, arg2 = 10, arg4 = 0L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = panI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.snapshot.value.revision == rDis + 1L)"
+      "  check(h.dispatchUI(2, disM, 5L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = disI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.snapshot.value.revision == rDis + 3L)"
+      "  check(h.dispatchUI(16, tapM, 16L, arg0 = 20L, arg2 = 20, arg4 = 2L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = panI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.snapshot.value.revision == rDis + 3L)"
+      "  check(h.dispatchUI(2, sibM, 6L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = sibI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  val panI2 = h.lookupBindInc(tapM, 16, 16L, null)"
+      "  val rSib = h.snapshot.value.revision"
+      "  check(h.dispatchUI(16, tapM, 16L, arg0 = 10L, arg2 = 10, arg4 = 0L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = panI2, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.dispatchUI(2, sibM, 6L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = sibI, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.dispatchUI(16, tapM, 16L, arg0 = 20L, arg2 = 20, arg4 = 2L, expectedCodeEpoch = s0.codeEpoch, expectedBindingIncarnation = panI2, expectedMountEpoch = s0.mountEpoch) == 0)"
+      "  check(h.snapshot.value.revision == rSib + 3L)"
+      "  h.close()"
+      "  println(\"KT_UI_REG_OK\")"
+      "}"))
+
+  ;; Verify Kotlin flexResolve, maxRepHeightForWidth, and live StateHolder on JVM 21 + Compose invariants.
+  (def check-kotlin-ui-store-regressions ((work-dir str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/ui_reg_kt"))
+           (_ (run-ok (list "mkdir" "-p" d (cat d "/src")) "mkdir ui_reg_kt"))
+           (kt-fs (kt-emit-ui (ui-store-probe-src) "KtReg" "com.parity.ktreg"))
+           (ui-src (find-kt-content kt-fs "KtRegUi.kt"))
+           (_ (check-subs! ui-src
+                (:has "applyPadding = (vn.kind != 5 && vn.kind != 6 && vn.kind != 8)" "compose Button+TextField+ScrollView padding")
+                (:has "KtRegOverlayBox(" "compose OverlayBox stretch")
+                (:has "KtRegSlidePaneHost(" "compose SlidePaneHost directional pane transition")
+                (:has "KtRegNavStackHost(" "compose NavStackHost keeps covered screens mounted (Sol M5)")
+                (:has "KtRegRenderContainer(vn, listOf(pe.node), Modifier, rtl)" "compose SlidePaneHost preserves host container layout (Sol M4 / Neon M1)")
+                (:has "KtRegMountCacheLocal" "compose MountCacheLocal preserves departing mountIds (Opus M2)")
+                (:has "val lastRowBox = remember(rowInst)" "compose RenderLazyList per-row O(visible) freeze cache (Neon M1 / Sol M4)")
+                (:has "val tightMain = (availMain != Constraints.Infinity) || (parentMainQ4 >= 0)" "compose FlowBox tight intrinsic parity (Sol M3)")
+                (:has "if (!isScrollContent && boundedMain && st != null && st.flexBasisQ4 >= 0)" "compose FlexBox unboundedMain ignores flexBasisQ4 (Neon L2)")
+                (:has "val pL = if (padRtl) s.padRightQ4 else s.padLeftQ4" "compose asymmetric RTL padding swap (Sol M2 / Neon L4)")
+                (:has "val fp = KtRegSlideFloatSpec(d, curve)" "compose FADE honors curve + durMs (Sol M6)")
+                (:has "rememberModalBottomSheetState(skipPartiallyExpanded = true)" "compose full-expanded sheet")
+                (:has "if (jumpSeq > 0L && holder.shouldApplyLazyJump(listId, jumpSeq)) return@LaunchedEffect" "compose scroll observer survives jump")
+                (:has "Bitmap.Config.ARGB_8888" "compose ImageLoader ARGB_8888 decode")
+                (:has "if (!stored) { bmp.recycle(); return null }" "compose ImageLoader fail-closed budget")
+                (:has "rtl: Boolean = false" "compose explicit RTL layout flag")
+                (:has "private fun rawCrossBounds(" "compose FlexBox natural loose-cross bounds")
+                (:has "isScrollContent: Boolean = false" "compose ScrollView ignores flexBasis")
+                (:has "committedSheetHeightQ4()" "compose tight ModalBottomSheet height")
+                (:has "baseBindExistIncs" "compose continuous bindExistInc for disable cancel")
+                (:has "mod = mod.widthIn(" "compose widthIn cross bounds")
+                (:has "((wmV == 1 || wmV == 2) && vn.style.hQ4 >= 0)" "compose vertical wrap explicit-height guard")
+                (:has "override fun IntrinsicMeasureScope.maxIntrinsicHeight" "compose explicit MeasurePolicy intrinsics")
+                (:has "PasswordVisualTransformation()" "compose password masking")
+                (:has "retKey == 1 -> ImeAction.Done" "compose retKey precedence")
+                (:has "FocusRequester()" "compose AM_PROP_FOCUSED")
+                (:has "var hadDeclFocus by remember" "compose AM_PROP_FOCUSED removal blur")
+                (:has "KtRegRouteActiveLocal" "compose RouteActiveLocal focus gate")
+                (:has "KtRegExitingRouteLocal" "compose ExitingRouteLocal live-behind-modal gate (Neon M1 / Opus L2)")
+                (:has "lastRowBox" "compose O(visible) per-row lastRowBox (Sol M4 / Neon M1)")
+                (:has "rowMountCache" "compose O(visible) per-row mountCache (Neon M1 / Opus L3)")
+                (:has "initialPresent" "compose NavStackHost no push-replay on fresh composition (Opus L1)")
+                (:has "10000 + entry.zDepth" "compose NavStackHost pre-pop zDepth ordering (Neon L3)")
+                (:has "alpha = p.coerceIn(0f, 1f)" "compose fade alpha clamped to [0, 1] (Neon L3)")
+                (:has "SpringStiffness(d, 0.92f)" "compose spring duration scaling across 50..10000ms (Sol M6)")
+                (:has "left = ((if (rtl) st.padRightQ4 else st.padLeftQ4)" "compose Button asymmetric RTL padding swap (Neon L2)")
+                (:has "if (!exitingRef.value && mCache[pathKey] == midRef.value) mCache.remove(pathKey)" "compose RenderNode mount-ID ownership check (Sol M2 / Opus L1)")
+                (:has "val renderLive = !exitingRoute && isLiveSnap" "compose RenderLazyList stale-snapshot preservation (Neon L1)")
+                (:has "(!routeActive || isStale) && cache != null" "compose ResolveMountId stale-snapshot cache fallback (R22 Neon L2)")
+                (:has "padRightQ4: Int = 0" "compose padded RTL overflow clamp (R22)")
+                (:has "propagateMinConstraints = true" "compose tight container propagation")
+                (:has "ke.nativeKeyEvent.repeatCount > 0" "compose FocusableActivate initial down")
+                (:has "armedBindKey" "compose FocusableActivate binding pin")
+                (:has "evKind != 18 && !isOwnedTeardown && !activeMountIds.contains(targetMountId)" "compose NATIVE+teardown route gate")
+                (:has "tapBindInc != null && curTapInc != tapBindInc" "compose Switch stale TAP rejection")
+                (:has "maxRedirects: Int = 5" "compose ImagePolicy maxRedirects=5 parity")
+                (:has "normalizedHosts" "compose ImageLoader lowercase host normalization")))
+           (rm-a (str-find-idx ui-src "private fun KtRegResolveMountId(" 0))
+           (rm-b (str-find-idx ui-src "private fun KtRegFindI32Prop(" 0))
+           (_ (need (and (> rm-a 0) (> rm-b rm-a)) "kotlin resolveMount slice bounds"))
+           (sh-shim (kt-extract-holder-shim ui-src "KtReg" "com.parity.ktreg" nil
+                      "import java.util.LinkedHashMap\n"
+                      (cat "internal " (sub ui-src (fx+ rm-a 8) rm-b) "\n")))
+           (_ (write-file (cat d "/src/KtRegStateHolderShim.kt") sh-shim))
+           (non-ui-paths (write-kt-non-ui (cat d "/src") kt-fs))
+           (_ (write-file (cat d "/KtRegDrv.kt") (kt-ui-store-driver-code)))
+           (src-paths (cons (cat d "/KtRegDrv.kt") (cons (cat d "/src/KtRegStateHolderShim.kt") non-ui-paths)))
+           (_ (run-ok (append (list kotlinc "-include-runtime" "-d" (cat d "/drv.jar")) src-paths)
+                      "compile Kotlin R16 Runtime+StateHolder+Driver"))
+           (out (run-ok (list java-bin "-cp" (cat d "/drv.jar") "com.parity.ktreg.KtRegDrvKt")
+                        "run Kotlin R16 flex+StateHolder probe")))
+      (need (str-contains? out "KT_UI_REG_OK") (cat "Kotlin R16 flex+StateHolder probe missing marker: " out))
+      0)))

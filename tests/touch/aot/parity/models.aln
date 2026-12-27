@@ -1,0 +1,221 @@
+;;; tests/touch/aot/parity/models.aln -- Generated Swift and Kotlin models of the native codegen parity suite:
+;;; very wide structs, hostile field values, punctuation in names, and colliding names.
+
+(module parity.models
+  (import touch.aot_native_common :as nc)
+  (import result :as res)
+  (import touch.aot_swift :as sw)
+  (import touch.aot_kotlin :as kt)
+  (import touch.fe :as fe)
+  (import str :as s)
+  (import parity.assertions)
+  (import parity.probes)
+  (import parity.ui_store)
+  (export check-kotlin-wide-struct check-hostile-codegen-hardening check-punct-model-codegen
+          check-kt-model-collision-codegen)
+
+  ;; Build a 105-i64-field (210 JVM slots) wide Kotlin struct fixture with raw-fields collision field.
+  (def- wide-struct-fields ((i i64) (acc (list str))) -> str
+    (if (>= i 104)
+      (bytes-concat (reverse acc))
+      (wide-struct-fields (+ i 1) (cons (cat " (f" (str i) " i64)") acc))))
+
+  ;; Build positional integer arguments for the 105-field WideState constructor.
+  (def- wide-struct-args ((i i64) (acc (list str))) -> str
+    (if (>= i 104)
+      (bytes-concat (reverse acc))
+      (wide-struct-args (+ i 1) (cons (cat " " (str i)) acc))))
+
+  ;; Build a valid AlienTouch app whose WideState struct exceeds 200 JVM parameter slots.
+  (def- wide-struct-src () -> str
+    (cat "(struct WideState (raw-fields i64)" (wide-struct-fields 0 nil) ")\n"
+         "(def init () -> WideState (make-WideState 77" (wide-struct-args 0 nil) "))\n"
+         "(def update ((s WideState) (ev Event)) -> (pair WideState (list Effect)) (cons s nil))\n"
+         "(def view ((s WideState)) -> VNode (v-text 1 (default-style) (int->str (WideState-raw-fields s))))\n"))
+
+  ;; Verify Kotlin wide struct (> 200 JVM slots) Builder defensive cloning on JVM 21.
+  (def check-kotlin-wide-struct ((work-dir str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/kt_wide"))
+           (_ (run-ok (list "mkdir" "-p" d (cat d "/src")) "mkdir kt_wide"))
+           (kt-w (kt/kotlin-ok-files
+                   (kt/aot-compile-kotlin-src (wide-struct-src)
+                     (nc/make-kotlinemitopts "WideMod" "com.parity.widemod" nil nil 2 63))))
+           (kt-wp (write-kt-files (cat d "/src") kt-w nil))
+           (_ (run-ok (append (list kotlinc "-d" (cat d "/wide.jar")) kt-wp) "kotlin wide struct compile"))
+           (drv (cat "package com.parity.widemod\n"
+                     "fun main() {\n"
+                     "  val b = WideModModels.Widestate.Builder().set_rawFields(77L)\n"
+                     "  for (i in 0 until 104) {\n"
+                     "    val m = b.javaClass.getMethod(\"set_f\" + i, Long::class.javaPrimitiveType)\n"
+                     "    m.invoke(b, i.toLong())\n"
+                     "  }\n"
+                     "  val s1 = b.build()\n"
+                     "  b.set_rawFields(999L)\n"
+                     "  val s2 = b.build()\n"
+                     "  check(s1.rawFields == 77L && s2.rawFields == 999L && s1.f103 == 103L && s1 != s2)\n"
+                     "  println(\"KOTLIN_WIDE_STRUCT_OK\")\n"
+                     "}\n"))
+           (_ (write-file (cat d "/WideDrv.kt") drv))
+           (_ (run-kt-driver kotlinc java-bin (cat d "/wide.jar") (cat d "/WideDrv.kt")
+                             (cat d "/wide_drv.jar") "com.parity.widemod.WideDrvKt"
+                             "kotlin wide struct")))
+      (print "[PASS] Kotlin wide struct (210 JVM slots + rawFields + Builder defensive clone) verified on JVM 21")
+      0))
+
+  ;; Verify hostile Kotlin model names (wide Builder struct/ADT, BooleanArray, IllegalStateException),
+  ;; Kotlin I_MOB AMST/Utf8String/ATSC bounds, and Swift toQ4 finite clamping against SIGILL.
+  (def check-hostile-codegen-hardening ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/hostile_hard"))
+           (_ (run-ok (list "mkdir" "-p" d (cat d "/s1") (cat d "/s2")) "mkdir hostile_hard"))
+           (src1 (cat "(struct Builder (raw-fields i64)" (wide-struct-fields 0 nil) ")\n"
+                      "(struct boolean-array (x i64))\n"
+                      "(struct illegal-state-exception (x i64))\n"
+                      "(def init () -> Builder (make-Builder 77" (wide-struct-args 0 nil) "))\n"
+                      "(def update ((s Builder) (ev Event)) -> (pair Builder (list Effect)) (cons s nil))\n"
+                      "(def view ((s Builder)) -> VNode (v-text 1 (default-style) \"ok\"))\n"))
+           (src2 (cat "(data WideAdt (Empty) (Builder (raw-fields i64)" (wide-struct-fields 0 nil) "))\n"
+                      "(def init () -> WideAdt (Builder 77" (wide-struct-args 0 nil) "))\n"
+                      "(def update ((s WideAdt) (ev Event)) -> (pair WideAdt (list Effect)) (cons s nil))\n"
+                      "(def view ((s WideAdt)) -> VNode (v-text 1 (default-style) \"ok\"))\n"))
+           (k1 (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src1 (nc/make-kotlinemitopts "HostMod" "com.parity.host1" nil nil 2 63))))
+           (k2 (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src2 (nc/make-kotlinemitopts "HostAdt" "com.parity.host2" nil nil 2 63))))
+           (p1 (write-kt-files (cat d "/s1") k1 nil))
+           (p2 (write-kt-files (cat d "/s2") k2 nil))
+           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/h1.jar")) p1) "compile hostile Builder/BooleanArray Kotlin"))
+           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/h2.jar")) p2) "compile hostile WideAdt.Builder Kotlin"))
+           (drv (cat "package com.parity.host1\n"
+                     "fun main() {\n"
+                     "  val ctx = HostModRuntime.ExecCtx(2, 63L, HostModKernel.STR_POOL)\n"
+                     "  val st0 = HostModKernel.entryInit(ctx)\n"
+                     "  val m = HostModModels.fromAlienVal_Builder_2(st0)\n"
+                     "  check(HostModRuntime.valEq(ctx, st0, HostModModels.toAlienVal_Builder_2(ctx, m)))\n"
+                     "  val badInt = HostModRuntime.AlienVal.IntVal(Long.MAX_VALUE)\n"
+                     "  val i59d = byteArrayOf(0, 0, 2)\n"
+                     "  var c1 = 0; try { HostModRuntime.amStateConforms(ctx, badInt, i59d) } catch (t: HostModRuntime.AlienTrap) { c1 = t.code }\n"
+                     "  var c2 = 0; try { HostModRuntime.amstEncode(ctx, badInt, i59d) } catch (t: HostModRuntime.AlienTrap) { c2 = t.code }\n"
+                     "  var c3 = 0; try { HostModUtf8String.fromBytes(ByteArray(65536) { 65 }) } catch (t: HostModRuntime.AlienTrap) { c3 = t.code }\n"
+                     "  check(c1 == -10 && c2 == -10 && c3 == -1)\n"
+                     "  HostModRuntime.HeadlessSession(HostModKernel.callbacks(), 2, 63L).use { sess ->\n"
+                     "    val negCmd = byteArrayOf(65, 84, 83, 67, 0, 0, 0, (-128).toByte())\n"
+                     "    val bigCmd = byteArrayOf(65, 84, 83, 67, (-1).toByte(), (-1).toByte(), (-1).toByte(), 127)\n"
+                     "    var a1 = 0; try { HostModRuntime.AtobSerializer.runAtscScript(sess, negCmd) } catch (t: HostModRuntime.AlienTrap) { a1 = t.code }\n"
+                     "    var a2 = 0; try { HostModRuntime.AtobSerializer.runAtscScript(sess, bigCmd) } catch (t: HostModRuntime.AlienTrap) { a2 = t.code }\n"
+                     "    check(a1 == -1 && a2 == -1)\n"
+                     "  }\n"
+                     "  println(\"HOSTILE_KT_OK\")\n"
+                     "}\n"))
+           (_ (write-file (cat d "/HostDrv.kt") drv))
+           (_ (run-kt-driver kotlinc java-bin (cat d "/h1.jar") (cat d "/HostDrv.kt")
+                             (cat d "/hdrv.jar") "com.parity.host1.HostDrvKt" "hostile Kotlin runtime hardening"))
+           (sw-ui (sw/swift-ok-src (sw/aot-compile-swift-src (ui-store-probe-src) (nc/make-swiftemitopts "HostSw" t nil 2 63))))
+           (_ (need (s/contains sw-ui "(!s.isFinite || s >= 536870911.0) ? 536870911 : Swift.Int64(s)")
+                    "Swift toQ4 must clamp large finite CGFloat before Int64 conversion"))
+           (sw-probe (cat "import Foundation\n"
+                          "func toQ4(_ pt: Double) -> Int64 {\n"
+                          "  guard pt.isFinite && pt > 0 else { return 0 }\n"
+                          "  let s = floor(pt * 16.0 + 0.5)\n"
+                          "  return (!s.isFinite || s >= 536870911.0) ? 536870911 : Int64(s)\n"
+                          "}\n"
+                          "precondition(toQ4(Double.greatestFiniteMagnitude) == 536870911)\n"
+                          "precondition(toQ4(1e20) == 536870911)\n"
+                          "precondition(toQ4(.infinity) == 0 && toQ4(.nan) == 0 && toQ4(-5.0) == 0)\n"))
+           (_ (write-file (cat d "/sw_toq4.swift") sw-probe))
+           (_ (run-ok (list swiftc "-swift-version" "6" (cat d "/sw_toq4.swift") "-o" (cat d "/sw_toq4")) "compile Swift toQ4 clamp probe"))
+           (_ (run-ok (list (cat d "/sw_toq4")) "run Swift toQ4 clamp probe")))
+      (print "[PASS] hostile codegen hardening (Kotlin Builder/BooleanArray/I_MOB/ATSC + Swift toQ4 finite clamp)")
+      0))
+
+  ;; Build N i59 fields f0..f{n-1} for wide-struct codegen testing.
+  (def- mk-punct-wide-fields ((i i64) (n i64)) -> (list fe/MirField)
+    (if (>= i n) nil (cons (fe/make-mirfield (cat "f" (str i)) (fe/MTI59)) (mk-punct-wide-fields (+ i 1) n))))
+
+  ;; Build a validated MirMod for direct-MIR punctuation-name model emission tests.
+  (def- mk-punct-mir ((types (list fe/MirTypeDef)) (st-ty fe/MirType) (init-e fe/MirExpr)) -> fe/MirMod
+    (let* ((desc (match (nc/encode-amsd-desc types st-ty)
+                   ((res/Ok d) d)
+                   ((res/Err e) (error (cat "punct amsd err: " e)))))
+           (h8 (sub (sha256 desc) 0 8))
+           (fns (list (fe/make-mirfn "init" 0 nil nil (fe/MTAny) init-e)
+                      (fe/make-mirfn "update" 1 nil
+                        (list (fe/make-mirparam "s" (fe/MTAny)) (fe/make-mirparam "e" (fe/MTAny)))
+                        (fe/MTAny) (fe/MEPrim "cons" (list (fe/MEVar "s") (fe/MENil))))
+                      (fe/make-mirfn "view" 2 nil (list (fe/make-mirparam "s" (fe/MTAny)))
+                        (fe/MTAny) (fe/MENil)))))
+      (fe/make-mirmod 0 types st-ty desc h8 fns 0 1 2 65535 65535)))
+
+  ;; Verify punctuation-only and symbol-leading type names ("---", "$") compile cleanly under kotlinc -Werror and swiftc 6.
+  (def check-punct-model-codegen ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/punct_models"))
+           (_ (run-ok (list "mkdir" "-p" (cat d "/z") (cat d "/a") (cat d "/w")) "mkdir punct_models"))
+           (m-zero (mk-punct-mir (list (fe/make-mirtypedef "---" 0 nil nil nil)
+                                       (fe/make-mirtypedef "$" 1 nil (list (fe/make-mirfield "x" (fe/MTI59))) nil))
+                                 (fe/MTRef 0 "---") (fe/MEMkStruct 0 0 nil)))
+           (m-adt (mk-punct-mir (list (fe/make-mirtypedef "---" 0 t nil
+                                        (list (fe/make-mirctor "A" 0 nil)
+                                              (fe/make-mirctor "B" 1 (list (fe/make-mirfield "n" (fe/MTI59)))))))
+                                (fe/MTRef 0 "---") (fe/MEMkStruct 0 0 nil)))
+           (m-wide (mk-punct-mir (list (fe/make-mirtypedef "---" 0 nil (mk-punct-wide-fields 0 105) nil))
+                                 (fe/MTI59) (fe/MEInt 0)))
+           (kz (write-kt-files (cat d "/z") (kt/kotlin-ok-files (kt/aot-emit-kotlin m-zero (nc/make-kotlinemitopts "PzApp" "com.parity.pz" nil nil 2 63))) nil))
+           (ka (write-kt-files (cat d "/a") (kt/kotlin-ok-files (kt/aot-emit-kotlin m-adt (nc/make-kotlinemitopts "PaApp" "com.parity.pa" nil nil 2 63))) nil))
+           (kw (write-kt-files (cat d "/w") (kt/kotlin-ok-files (kt/aot-emit-kotlin m-wide (nc/make-kotlinemitopts "PwApp" "com.parity.pw" nil nil 2 63))) nil))
+           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pz.jar")) kz) "kotlinc zero-struct ---"))
+           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pa.jar")) ka) "kotlinc adt ---"))
+           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pw.jar")) kw) "kotlinc wide-struct ---"))
+           (_ (write-file (cat d "/PaDrv.kt")
+                (cat "package com.parity.pa\nfun main() {\n"
+                     "  val ctx = PaAppRuntime.ExecCtx(2, 0L, PaAppKernel.STR_POOL)\n"
+                     "  val enc = PaAppModels.toAlienVal_V(ctx, PaAppModels.V.B(77L))\n"
+                     "  val dec = PaAppModels.fromAlienVal_V(enc)\n"
+                     "  check(dec == PaAppModels.V.B(77L))\n}\n")))
+           (_ (run-kt-driver kotlinc java-bin (cat d "/pa.jar") (cat d "/PaDrv.kt") (cat d "/padrv.jar") "com.parity.pa.PaDrvKt" "punct ADT roundtrip"))
+           (_ (sw-typecheck swiftc (cat d "/pz.swift")
+                (sw/swift-ok-src (sw/aot-emit-swift m-zero (nc/make-swiftemitopts "PzApp" nil nil 2 63))) "zero-struct ---"))
+           (_ (sw-typecheck swiftc (cat d "/pa.swift")
+                (sw/swift-ok-src (sw/aot-emit-swift m-adt (nc/make-swiftemitopts "PaApp" nil nil 2 63))) "adt ---")))
+      0))
+
+  ;; Verify Kotlin struct/ctor named "suppress" and app-wrapper-clashing ADT ctors compile cleanly under -Werror and round-trip.
+  (def check-kt-model-collision-codegen ((work-dir str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((d (cat work-dir "/kt_collide"))
+           (_ (run-ok (list "mkdir" "-p" d) "mkdir kt_collide"))
+           (wfs (mk-punct-wide-fields 0 105))
+           (m (mk-punct-mir
+                (list (fe/make-mirtypedef "suppress" 0 nil nil nil)
+                      (fe/make-mirtypedef "wide-rec" 1 nil wfs nil)
+                      (fe/make-mirtypedef "shape" 2 t nil
+                        (list (fe/make-mirctor "suppress" 0 wfs)
+                              (fe/make-mirctor "pk-app-utf8-string" 1 (list (fe/make-mirfield "s" (fe/MTStr))))
+                              (fe/make-mirctor "pk-app-list" 2 (list (fe/make-mirfield "xs" (fe/MTList (fe/MTI59)))))
+                              (fe/make-mirctor "pk-app-runtime" 3 (list (fe/make-mirfield "t" (fe/MTStr))))
+                              (fe/make-mirctor "pk-app-models" 4 (list (fe/make-mirfield "r" (fe/MTRef 0 "suppress")))))))
+                (fe/MTRef 0 "suppress") (fe/MEMkStruct 0 0 nil)))
+           (kfs (kt/kotlin-ok-files (kt/aot-emit-kotlin m (nc/make-kotlinemitopts "PkApp" "com.parity.pk" nil nil 2 63))))
+           (kmods (find-kt-content kfs "PkAppModels.kt"))
+           (_ (need (> (str-find-idx kmods "@kotlin.Suppress(\"UNCHECKED_CAST\")" 0) 0) "wide getters must qualify @kotlin.Suppress"))
+           (kp (write-kt-files d kfs nil))
+           (_ (run-ok (append (list kotlinc "-Werror" "-jvm-target" "21" "-d" (cat d "/pk.jar")) kp) "kotlinc suppress/wrapper collision"))
+           (_ (write-file (cat d "/PkDrv.kt")
+                (cat "package com.parity.pk\nfun main() {\n"
+                     "  val ctx = PkAppRuntime.ExecCtx(2, 0L, PkAppKernel.STR_POOL)\n"
+                     "  val s0 = PkAppModels.Suppress_2\n"
+                     "  check(PkAppModels.fromAlienVal_Suppress_2(PkAppModels.toAlienVal_Suppress_2(ctx, s0)) == s0)\n"
+                     "  val u = PkAppModels.Shape.PkAppUtf8String_2(PkAppUtf8String.fromString(\"ok\"))\n"
+                     "  check(PkAppModels.fromAlienVal_Shape(PkAppModels.toAlienVal_Shape(ctx, u)) == u)\n"
+                     "  val l = PkAppModels.Shape.PkAppList_2(PkAppList(listOf(11L, 22L)))\n"
+                     "  check(PkAppModels.fromAlienVal_Shape(PkAppModels.toAlienVal_Shape(ctx, l)) == l)\n"
+                     "  val rt = PkAppModels.Shape.PkAppRuntime_2(PkAppUtf8String.fromString(\"rt\"))\n"
+                     "  check(PkAppModels.fromAlienVal_Shape(PkAppModels.toAlienVal_Shape(ctx, rt)) == rt)\n"
+                     "  val md = PkAppModels.Shape.PkAppModels_2(s0)\n"
+                     "  check(PkAppModels.fromAlienVal_Shape(PkAppModels.toAlienVal_Shape(ctx, md)) == md)\n"
+                     "  val wb = PkAppModels.WideRec.Builder(); val sb = PkAppModels.Shape.Suppress_2.Builder()\n"
+                     "  val mW = wb.javaClass.methods.associateBy { it.name }; val mS = sb.javaClass.methods.associateBy { it.name }\n"
+                     "  for (i in 0 until 105) { mW[\"set_f$i\"]!!.invoke(wb, i.toLong()); mS[\"set_f$i\"]!!.invoke(sb, (i + 1).toLong()) }\n"
+                     "  val wr = wb.build(); val sr = sb.build()\n"
+                     "  check(PkAppModels.fromAlienVal_WideRec(PkAppModels.toAlienVal_WideRec(ctx, wr)).f104 == 104L)\n"
+                     "  val dsr = PkAppModels.fromAlienVal_Shape(PkAppModels.toAlienVal_Shape(ctx, sr)) as PkAppModels.Shape.Suppress_2\n"
+                     "  check(dsr.f104 == 105L)\n}\n")))
+           (_ (run-kt-driver kotlinc java-bin (cat d "/pk.jar") (cat d "/PkDrv.kt") (cat d "/pkdrv.jar") "com.parity.pk.PkDrvKt" "suppress/wrapper collision roundtrip"))
+           (_ (sw-typecheck swiftc (cat d "/pk.swift")
+                (sw/swift-ok-src (sw/aot-emit-swift m (nc/make-swiftemitopts "PkApp" nil nil 2 63))) "suppress/wrapper collision")))
+      0)))

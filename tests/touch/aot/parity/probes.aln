@@ -1,0 +1,399 @@
+;;; tests/touch/aot/parity/probes.aln -- Toolchain lookup and probe harnesses of the native codegen parity
+;;; suite: Swift and Kotlin UI emission, store and holder shims cut from emitted code, UI stubs, and
+;;; compile-and-run helpers.
+
+(module parity.probes
+  (import touch.aot_native_common :as nc)
+  (import touch.aot_swift :as sw)
+  (import touch.aot_kotlin :as kt)
+  (import touch.fe :as fe)
+  (import sh :as sh)
+  (import str :as s)
+  (import parity.assertions)
+  (export sw-emit-ui kt-emit-ui find-kt-content kt-emit-ui-src write-kt-except write-kt-non-ui sw-obs-stub
+          extract-swift-store-shim extract-swift-noop-shim sw-compile-run sw-run-noop-probe kt-extract-holder-shim
+          kt-run-holder-probe aln-noop-app sw-typecheck sw-run-direct-probe run-kt-direct-stub-harness sw-noop-hooks
+          mk-simple-mir build-v-progn-app find-swiftc find-kotlinc find-kt-stdlib run-kt-driver find-jdk-tool
+          write-kt-files check-jdk21-version find-arm64-runner)
+
+  ;; Compile AlienTouch source to Swift UI source under profile prof and policy 63.
+  (def sw-emit-ui ((src str) (app str) (prof i64)) -> str
+    (sw/swift-ok-src (sw/aot-compile-swift-src src (nc/make-swiftemitopts app t nil prof 63))))
+
+  ;; Compile AlienTouch source to Kotlin UI KotlinFiles under profile 2 and policy 63.
+  (def kt-emit-ui ((src str) (app str) (pkg str)) -> (list kt/KotlinFile)
+    (kt/kotlin-ok-files (kt/aot-compile-kotlin-src src (nc/make-kotlinemitopts app pkg t nil 2 63))))
+
+  ;; Find an emitted KotlinFile's content by exact path suffix, or empty string if absent.
+  (def find-kt-content ((fs (list kt/KotlinFile)) (want str)) -> str
+    (cond
+      ((null fs) "")
+      ((equal (kt/kotlinfile-path (car fs)) want) (kt/kotlinfile-content (car fs)))
+      (t (find-kt-content (cdr fs) want))))
+
+  ;; Compile AlienTouch source to Kotlin UI and return <app>Ui.kt content directly.
+  (def kt-emit-ui-src ((src str) (app str) (pkg str)) -> str
+    (find-kt-content (kt-emit-ui src app pkg) (cat app "Ui.kt")))
+
+  ;; Write all emitted KotlinFiles except skip-name and return their output paths.
+  (def write-kt-except ((dir str) (fs (list kt/KotlinFile)) (skip-name str)) -> (list str) !fs
+    (if (null fs)
+      nil
+      (let* ((f (car fs))
+             (p (kt/kotlinfile-path f))
+             (rest (write-kt-except dir (cdr fs) skip-name)))
+        (if (equal p skip-name)
+          rest
+          (let* ((full (cat dir "/" p))
+                 (_ (write-file full (kt/kotlinfile-content f))))
+            (cons full rest))))))
+
+  ;; Write all emitted KotlinFiles except KtRegUi.kt and return their output paths.
+  (def write-kt-non-ui ((dir str) (fs (list kt/KotlinFile))) -> (list str) !fs
+    (write-kt-except dir fs "KtRegUi.kt"))
+
+  ;; Minimal Linux Observation stub shared by standalone Swift Store harnesses.
+  (def sw-obs-stub () -> str
+    (lines!
+      "public enum Observation {"
+      "  public protocol Observable {}"
+      "  public final class ObservationRegistrar: @unchecked Sendable {"
+      "    public init() {}"
+      "    public func access<S, M>(_ s: S, keyPath: KeyPath<S, M>) {}"
+      "    public func withMutation<S, M, T>(of s: S, keyPath: KeyPath<S, M>, _ b: () throws -> T) rethrows -> T { try b() }"
+      "  }"
+      "}"))
+
+  ;; Public EffectReceipt stub matching emitted Swift Store expectations on Linux.
+  (def- sw-receipt-stub ((app str)) -> str
+    (cat "public struct " app "EffectReceipt: Swift.Sendable, Swift.Hashable {\n"
+         "  public let storeInstanceId: Swift.UInt64; public let receiptGen: Swift.UInt64\n"
+         "  public let codeEpoch: Swift.UInt32; public let effectId: Swift.UInt32; public let completionKind: Swift.UInt8\n}\n"))
+
+  ;; Extract a Linux-compilable Swift Store shim (with Observation stub) from generated Swift UI source.
+  (def extract-swift-store-shim ((sw-src str) (app-name str)) -> str
+    (let* ((cut1 (str-find-idx sw-src "#if canImport(SwiftUI)" 0))
+           (cut2 (str-find-idx sw-src (cat "@MainActor\npublic final class " app-name "Store") 0))
+           (cut3-so (str-find-idx sw-src (cat "fileprivate struct " app-name "ScrollOffsetKey") 0))
+           (cut3-ha (str-find-idx sw-src (cat "#if canImport(UIKit)\nfileprivate struct " app-name "HostWindowAnchor") 0))
+           (cut3 (if (> cut3-so 0) cut3-so cut3-ha))
+           (_ (need (and (> cut1 0) (> cut2 cut1) (> cut3 cut2)) (cat "swift store shim bounds for " app-name))))
+      (cat (sub sw-src 0 cut1)
+           "\n#if canImport(Foundation)\nimport Foundation\n#endif\n"
+           (sw-obs-stub)
+           (sw-receipt-stub app-name)
+           (sub sw-src cut2 cut3) "\n")))
+
+  ;; Extract a Linux-compilable Swift noop Store shim from generated Swift UI source.
+  (def extract-swift-noop-shim ((sw-src str) (app str) (use-stub-obs bool)) -> str
+    (let* ((a (str-find-idx sw-src "\n#if canImport(SwiftUI)" 0))
+           (b (str-find-idx sw-src (if use-stub-obs (cat "public struct " app "EffectReceipt")
+                                     (cat "\n@MainActor\npublic final class " app "Store:")) 0))
+           (c (str-find-idx sw-src (if use-stub-obs (cat "public struct " app "RootView<")
+                                     (cat "\npublic struct " app "RootView<")) 0))
+           (_ (need (and (> a 0) (> b a) (> c b)) (cat app " noop sw bounds"))))
+      (cat (if use-stub-obs "import Foundation\n" "")
+           (sub sw-src 0 a)
+           (if use-stub-obs
+             (cat "\n" (sw-obs-stub))
+             (cat "\n#if canImport(Foundation)\nimport Foundation\n#endif\nimport Observation\n"
+                  (sw-receipt-stub app)))
+           (sub sw-src b c) "\n")))
+
+  ;; Write code to dir/stem.swift, compile with Swift 6 strict concurrency, and execute.
+  (def sw-compile-run ((swiftc str) (dir str) (stem str) (code str)
+                        (extra-flags (list str)) (label str)) -> str (!io !fs !exec)
+    (let* ((sf (cat dir "/" stem ".swift"))
+           (bf (cat dir "/" stem "_bin"))
+           (_ (write-file sf code))
+           (_ (run-ok (append (list swiftc "-parse-as-library" "-swift-version" "6"
+                                    "-strict-concurrency=complete")
+                              (append extra-flags (list sf "-o" bf)))
+                      (cat "swiftc " label))))
+      (run-ok (list bf) (cat "run " label))))
+
+  ;; Compile AlienTouch source as Swift noop Store shim, append main-code, compile, and run.
+  (def sw-run-noop-probe ((swiftc str) (dir str) (stem str) (app str) (src str)
+                           (main-code str) (label str)) -> str (!io !fs !exec)
+    (let* ((sw-src (sw-emit-ui src app 2))
+           (shim (extract-swift-noop-shim sw-src app nil)))
+      (sw-compile-run swiftc dir stem (cat shim "\n" main-code) nil label)))
+
+  ;; Shared Kotlin StateFlow (and optional MutableState) stub for host JVM StateHolder shims.
+  (def- kt-stateflow-stub ((with-mstate bool)) -> str
+    (cat (if with-mstate
+           (lines!
+             "public interface MutableState<T> { var value: T }"
+             "public fun <T> mutableStateOf(v: T): MutableState<T> = object : MutableState<T> { override var value: T = v }")
+           "")
+         (lines!
+           "public interface StateFlow<out T> { val value: T }"
+           "public class MutableStateFlow<T>(override var value: T) : StateFlow<T>"
+           "public fun <T> MutableStateFlow<T>.asStateFlow(): StateFlow<T> = this")))
+
+  ;; Slice EffectReceipt + StateHolder from emitted <app>Ui.kt into a JVM-compilable Kotlin shim.
+  (def kt-extract-holder-shim ((ui-src str) (app str) (pkg str) (with-mstate bool)
+                                (extra-imports str) (extra-tail str)) -> str
+    (let* ((sa (str-find-idx ui-src (cat "public data class " app "EffectReceipt") 0))
+           (sb (str-find-idx ui-src (cat "public typealias " app "NativeViewSlot") 0))
+           (sc (str-find-idx ui-src (cat "public class " app "StateHolder(") 0))
+           (sd (str-find-idx ui-src (cat "public class " app "ViewModel") 0))
+           (_ (need (and (> sa 0) (> sb sa) (> sc sb) (> sd sc)) (cat app " kt shim bounds"))))
+      (cat "package " pkg "\n"
+           extra-imports
+           "import java.util.concurrent.atomic.AtomicLong\n"
+           (kt-stateflow-stub with-mstate)
+           (sub ui-src sa sb) "\n"
+           (sub ui-src sc sd) "\n"
+           extra-tail)))
+
+  ;; Emit Kotlin UI, build JVM StateHolder shim + main driver, compile jar, and execute.
+  (def kt-run-holder-probe ((kotlinc str) (java-bin str) (dir str) (app str) (pkg str) (src str)
+                             (with-mstate bool) (main-code str) (label str)) -> str (!io !fs !exec)
+    (let* ((sd (cat dir "/src"))
+           (_ (run-ok (list "mkdir" "-p" sd) (cat "mkdir " label)))
+           (kt-fs (kt-emit-ui src app pkg))
+           (ui-src (find-kt-content kt-fs (cat app "Ui.kt")))
+           (shim (kt-extract-holder-shim ui-src app pkg with-mstate "" ""))
+           (shim-p (cat sd "/" app "Shim.kt"))
+           (main-p (cat sd "/" app "Main.kt"))
+           (jar (cat dir "/" app ".jar"))
+           (_ (write-file shim-p shim))
+           (non-ui (write-kt-except sd kt-fs (cat app "Ui.kt")))
+           (_ (write-file main-p main-code))
+           (_ (run-ok (append (list kotlinc "-include-runtime" "-d" jar shim-p main-p) non-ui)
+                      (cat "kotlinc " label))))
+      (run-ok (list java-bin "-jar" jar) (cat "run " label))))
+
+  ;; Build a minimal SwiftUI mock stub for compiling DirectView harnesses on Linux.
+  (def- sw-direct-mock-stub ((with-localized bool) (with-lazy bool)) -> str
+    (cat
+      (lines!
+        "nonisolated(unsafe) var swOut: [String] = []"
+        "public protocol View { associatedtype Body: View; @MainActor var body: Self.Body { get } }"
+        "public enum Align { case leading, top, topLeading, topTrailing }"
+        "public enum LayoutDir { case leftToRight, rightToLeft }"
+        "public struct EnvVals { public var layoutDirection: LayoutDir = .leftToRight }"
+        "public struct NeverView: View { public var body: NeverView { self } }"
+        "extension View {"
+        "  // EXACT two SwiftUI frame overloads (rejects mixing maxWidth: with height:)"
+        "  public func frame(width: Double? = nil, height: Double? = nil, alignment: Align = .topLeading) -> NeverView { NeverView() }"
+        "  public func frame(minWidth: Double? = nil, idealWidth: Double? = nil, maxWidth: Double? = nil, minHeight: Double? = nil, idealHeight: Double? = nil, maxHeight: Double? = nil, alignment: Align = .topLeading) -> NeverView { NeverView() }"
+        "  public func environment<V>(_ kp: WritableKeyPath<EnvVals, V>, _ v: V) -> NeverView { NeverView() }"
+        "}"
+        "@resultBuilder public struct VB { public static func buildBlock(_ xs: any View...) -> NeverView { NeverView() }; public static func buildEither(first: any View) -> NeverView { NeverView() }; public static func buildEither(second: any View) -> NeverView { NeverView() } }"
+        "public enum FontWeight { case ultraLight, thin, light, regular, medium, semibold, bold, heavy, black }"
+        "public enum FontStyle { case system(size: Double, weight: FontWeight = .regular) }"
+        "public enum ColorSpace { case sRGB }"
+        "public struct Color: View, Sendable { public static let clear = Color(.sRGB, red: 0, green: 0, blue: 0, opacity: 0); public init(_ cs: ColorSpace, red: Double, green: Double, blue: Double, opacity: Double) {}; public var body: NeverView { NeverView() } }")
+      (if with-localized
+        (lines!
+          "public struct LocalizedStringKey: ExpressibleByStringLiteral { public init(stringLiteral: String) {} }"
+          "public struct Text: View { public init(_ k: LocalizedStringKey) { swOut.append(\"LOCALIZED_BUG\") }; public init(verbatim s: String) { swOut.append(s) }; public func font(_ f: FontStyle) -> Text { self }; public func foregroundStyle(_ c: Color) -> Text { self }; public var body: NeverView { NeverView() } }")
+        (lines!
+          "public struct Text: View { public init(verbatim s: String) { swOut.append(s) }; public func font(_ f: FontStyle) -> Text { self }; public func foregroundStyle(_ c: Color) -> Text { self }; public var body: NeverView { NeverView() } }"))
+      (lines!
+        "public struct VStack: View { public init(alignment: Align = .leading, spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }"
+        "public struct ZStack: View { public init(alignment: Align = .topLeading, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }"
+        "public struct Group: View { public init(@VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }")
+      (if with-lazy
+        (lines!
+          "public struct Spacer: View { public init() {}; public var body: NeverView { NeverView() } }"
+          "public struct EmptyView: View { public init() {}; public var body: NeverView { NeverView() } }"
+          "public struct ScrollView: View { public init(@VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }"
+          "public struct LazyVStack: View { public init(spacing: Double = 0, @VB content: () -> NeverView) { _ = content() }; public var body: NeverView { NeverView() } }"
+          "public struct ForEach: View { public init(_ r: Range<Int>, id: KeyPath<Int, Int>, @VB content: (Int) -> NeverView) { for i in r { _ = content(i) } }; public var body: NeverView { NeverView() } }")
+        "")))
+
+  ;; Build shared Kotlin DirectView Compose mock header for package pkg.
+  (def- kt-direct-harness-head ((pkg str) (extra str)) -> str
+    (cat "package " pkg "\n"
+         (lines!
+           "annotation class Composable"
+           "fun <T> remember(c: () -> T): T = c()"
+           "enum class LayoutDirection { Ltr, Rtl }"
+           "object LocalLayoutDirection { infix fun provides(d: LayoutDirection) = d }"
+           "fun CompositionLocalProvider(v: Any, content: () -> Unit) { content() }"
+           "val Int.dp: Float get() = this.toFloat()"
+           "val Int.sp: Float get() = this.toFloat()"
+           "object Modifier { fun fillMaxSize() = this; fun fillMaxWidth() = this; fun fillMaxHeight() = this; fun width(v: Float) = this; fun height(v: Float) = this; fun background(c: Any) = this }"
+           "fun Box(modifier: Modifier = Modifier, propagateMinConstraints: Boolean = false, content: () -> Unit) { content() }")
+         extra))
+
+  ;; Build a standard noop-update AlienTouch app source from state fields, init expr, view expr, and extra defs.
+  (def aln-noop-app ((st-fields str) (init-e str) (view-e str) (extra str)) -> str
+    (cat "(struct State " st-fields ")\n"
+         "(def init () -> State " init-e ")\n"
+         "(def update ((s State) (e Event)) (cons s nil))\n"
+         "(def view ((s State)) " view-e ")\n"
+         extra))
+
+  ;; Write code to path and typecheck it under Swift 6 strict concurrency as a library.
+  (def sw-typecheck ((swiftc str) (path str) (code str) (label str)) -> str (!io !fs !exec)
+    (write-file path code)
+    (run-ok (list swiftc "-swift-version" "6" "-strict-concurrency=complete" "-parse-as-library" "-typecheck" path)
+            (cat "swiftc " label)))
+
+  ;; Slice <app>DirectState..#endif from direct-native Swift source, wrap in mock stub + main-code, compile, and run.
+  (def sw-run-direct-probe ((swiftc str) (dd str) (stem str) (app str) (sw-src str)
+                             (with-loc bool) (with-lazy bool) (flags (list str))
+                             (main-code str) (label str)) -> str (!io !fs !exec)
+    (let* ((s0 (str-find-idx sw-src (cat "public struct " app "DirectState") 0))
+           (s1 (str-find-idx sw-src "#endif" s0))
+           (_ (need (and (> s0 0) (> s1 s0)) (cat app " DirectState bounds"))))
+      (sw-compile-run swiftc dd stem
+        (cat (sw-direct-mock-stub with-loc with-lazy) (sub sw-src s0 s1) "\n" main-code)
+        flags label)))
+
+  ;; Compile and run a Kotlin DirectView harness against shared Compose/BasicText stubs in dd/src.
+  (def run-kt-direct-stub-harness ((dd str) (sub-dir str) (app str) (pkg str)
+                                    (kt-fs (list kt/KotlinFile)) (ui-src str) (anchor str)
+                                    (extra-head str) (main-code str)
+                                    (kotlinc str) (java-bin str) (label str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((idx (str-find-idx ui-src anchor 0))
+           (_ (need (> idx 0) (cat label ": " app " Kotlin emitted DirectView")))
+           (kd (cat dd "/" sub-dir))
+           (_ (run-ok (list "mkdir" "-p" kd) (cat "mkdir " sub-dir)))
+           (non-ui (write-kt-except kd kt-fs (cat app "Ui.kt")))
+           (hp (cat kd "/" app "Harness.kt"))
+           (jar (cat dd "/" sub-dir ".jar")))
+      (write-file hp (cat (kt-direct-harness-head pkg extra-head) (sub ui-src idx (len ui-src)) "\n" main-code))
+      (run-ok (append (list kotlinc "-include-runtime" "-d" jar hp
+                            (cat dd "/src/ComposeStubs.kt") (cat dd "/src/ColorStubs.kt")
+                            (cat dd "/src/BasicTextStubs.kt") (cat dd "/src/TextStyleStubs.kt"))
+                      non-ui) (cat "kotlinc " label))
+      (run-ok (list java-bin "-jar" jar) (cat "run " label " on host JVM"))
+      0))
+
+  ;; Build a Swift KernelHooks(_noopWithNoCustomUpdate: ...) expression forwarding base metadata.
+  (def sw-noop-hooks ((app str) (base str) (prof str) (has-rr str) (fn-i str) (fn-v str) (fn-r str)) -> str
+    (cat app "Runtime.KernelHooks(_noopWithNoCustomUpdate: (), profile: " prof ", policyMask: " base
+         ".policyMask, moduleCapMask: " base ".moduleCapMask, schemaDesc: " base ".schemaDesc, schemaHash: "
+         base ".schemaHash, strPool: " base ".strPool, hasRenderRow: " has-rr ", fnInit: " fn-i
+         ", fnView: " fn-v ", fnRenderRow: " fn-r ")"))
+
+  ;; Build a minimal valid i59-state MirMod with custom init expression for direct-MIR negative/stress tests.
+  (def mk-simple-mir ((init-e fe/MirExpr)) -> fe/MirMod
+    (let* ((desc (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 2)))
+           (h8 (sub (sha256 desc) 0 8))
+           (f-init (fe/make-mirfn "init" 0 nil nil (fe/MTI59) init-e))
+           (f-upd (fe/make-mirfn "update" 1 nil
+                    (list (fe/make-mirparam "s" (fe/MTI59)) (fe/make-mirparam "e" (fe/MTEvent)))
+                    (fe/MTPair (fe/MTI59) (fe/MTList (fe/MTEffect)))
+                    (fe/MEPrim "cons" (list (fe/MEVar "s") (fe/MENil)))))
+           (f-view (fe/make-mirfn "view" 2 nil (list (fe/make-mirparam "s" (fe/MTI59))) (fe/MTVNode) (fe/MENil))))
+      (fe/make-mirmod 0 nil (fe/MTI59) desc h8 (list f-init f-upd f-view) 0 1 2 65535 65535)))
+
+  ;; Build a standard (struct State (v i64)) app wrapping progn body and view expression.
+  (def build-v-progn-app ((init-v str) (extra-defs str) (body str) (view-tail str)) -> str
+    (cat "(struct State (v i64))\n" extra-defs
+         "(def init () -> State (make-State " init-v "))\n"
+         "(def update ((s State) (ev Event)) -> (pair State (list Effect)) (cons s nil))\n"
+         "(def view ((s State)) -> VNode (progn\n" body view-tail "))\n"))
+
+  ;; Check whether a candidate swiftc binary supports Swift 6.
+  (def- swiftc-is-v6 ((bin str)) -> bool (!exec !fs-ro)
+    (if (or (equal bin "") (not (sh/exec-p bin)))
+      nil
+      (let ((r (sh/exec-cmd (list bin "--version") "")))
+        (and (= (at r 0) 0)
+             (s/contains (cat (at r 1) (at r 2)) "Swift version 6.")))))
+
+  ;; Find Swift 6 swiftc binary (SWIFTC env, PATH/sh/which, or ~/.local/opt/swift-6.1).
+  (def find-swiftc () -> (? str) (!exec !fs-ro)
+    (let* ((env-p (sh/getenv "SWIFTC"))
+           (home (sh/getenv "HOME"))
+           (opt6 (if (null home) "" (cat home "/.local/opt/swift-6.1/usr/bin/swiftc")))
+           (w-p (sh/which "swiftc"))
+           (loc (if (null home) "" (cat home "/.local/bin/swiftc"))))
+      (cond
+        ((and (not (null env-p)) (swiftc-is-v6 env-p)) env-p)
+        ((and (not (null w-p)) (swiftc-is-v6 w-p)) w-p)
+        ((swiftc-is-v6 opt6) opt6)
+        ((swiftc-is-v6 loc) loc)
+        (t nil))))
+
+  ;; Find kotlinc binary (KOTLINC env, PATH/sh/which, or ~/.local/bin/kotlinc).
+  (def find-kotlinc () -> (? str) (!exec !fs-ro)
+    (let* ((env-p (sh/getenv "KOTLINC"))
+           (p (sh/which "kotlinc")))
+      (cond
+        ((and (not (null env-p)) (sh/exec-p env-p)) env-p)
+        ((not (null p)) p)
+        (t (let* ((home (sh/getenv "HOME"))
+                  (cand (if (null home) "" (cat home "/.local/bin/kotlinc"))))
+             (if (and (not (equal cand "")) (sh/exec-p cand)) cand nil))))))
+
+  ;; Locate kotlin-stdlib.jar relative to resolved kotlinc, falling back to standard paths or nil (-include-runtime).
+  (def find-kt-stdlib ((kotlinc str)) -> (? str) (!exec !fs-ro)
+    (let* ((r-real (sh/exec-cmd (list "readlink" "-f" kotlinc) ""))
+           (kreal (if (= (at r-real 0) 0) (s/trim (at r-real 1)) kotlinc))
+           (r-dir (sh/exec-cmd (list "dirname" kreal) ""))
+           (bin-d (if (= (at r-dir 0) 0) (s/trim (at r-dir 1)) ""))
+           (r-root (sh/exec-cmd (list "dirname" bin-d) ""))
+           (kroot (if (= (at r-root 0) 0) (s/trim (at r-root 1)) ""))
+           (c0 (if (equal kroot "") "" (cat kroot "/lib/kotlin-stdlib.jar")))
+           (home (sh/getenv "HOME"))
+           (c1 (if (null home) "" (cat home "/.local/opt/kotlinc/lib/kotlin-stdlib.jar")))
+           (c2 "/usr/share/kotlin/lib/kotlin-stdlib.jar"))
+      (cond
+        ((and (not (equal c0 "")) (sh/file-p c0)) c0)
+        ((and (not (equal c1 "")) (sh/file-p c1)) c1)
+        ((sh/file-p c2) c2)
+        (t nil))))
+
+  ;; Compile and run a standalone Kotlin JVM driver against dep-jar, falling back to -include-runtime when stdlib is absent.
+  (def run-kt-driver ((kotlinc str) (java-bin str) (dep-jar str) (drv-src str) (out-jar str)
+                       (main-cls str) (label str)) -> str (!exec !io !fs-ro)
+    (let* ((kt-std (if (equal kotlinc "") nil (find-kt-stdlib kotlinc)))
+           (_ (if (null kt-std)
+                (run-ok (list kotlinc "-include-runtime" "-cp" dep-jar drv-src "-d" out-jar) (cat label " compile"))
+                (run-ok (list kotlinc "-cp" dep-jar drv-src "-d" out-jar) (cat label " compile"))))
+           (cp (if (null kt-std) (cat out-jar ":" dep-jar) (cat out-jar ":" dep-jar ":" kt-std))))
+      (run-ok (list java-bin "-cp" cp main-cls) (cat label " run"))))
+
+  ;; Resolve java/javap/jar binary strictly from JAVA_HOME or PATH (portable OSS resolution).
+  (def find-jdk-tool ((name str)) -> (? str) (!exec !fs-ro)
+    (let* ((jh (sh/getenv "JAVA_HOME"))
+           (c1 (if (null jh) "" (cat jh "/bin/" name))))
+      (if (and (not (equal c1 "")) (sh/exec-p c1))
+        c1
+        (sh/which name))))
+
+  ;; Write all KotlinFile outputs into dst-dir and return list of written file paths.
+  (def write-kt-files ((dst-dir str) (files (list kt/KotlinFile)) (acc (list str))) -> (list str) (!fs !exec)
+    (if (null files)
+      (reverse acc)
+      (let* ((f (car files))
+             (p (cat dst-dir "/" (kt/kotlinfile-path f))))
+        (write-file p (kt/kotlinfile-content f))
+        (write-kt-files dst-dir (cdr files) (cons p acc)))))
+
+  ;; Verify resolved `java -version` reports major version >= 21 (never mislabel Java 8 as JVM 21).
+  (def check-jdk21-version ((java-bin str)) -> bool (!exec !io)
+    (let* ((r (sh/exec-cmd (list java-bin "-version") ""))
+           (txt (cat (at r 1) "\n" (at r 2)))
+           (maj (if (= (at r 0) 0) (nc/parse-java-major-version txt) -1)))
+      (need (>= maj 21) (cat "expected JDK >= 21, got \"" (s/trim txt) "\" from " java-bin))
+      t))
+
+  ;; Find ARM64 AOT runner (cc . qemu-bin) for ELF64 aarch64 objects, preflighting cross-QEMU linkage.
+  (def find-arm64-runner ((work-dir str)) -> (? (pair str str)) (!fs !exec !fs-ro)
+    (let* ((os-r (sh/exec-cmd (list "uname" "-s") ""))
+           (os (if (= (at os-r 0) 0) (s/trim (at os-r 1)) ""))
+           (arch-r (sh/exec-cmd (list "uname" "-m") ""))
+           (arch (if (= (at arch-r 0) 0) (s/trim (at arch-r 1)) "")))
+      (if (and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64")))
+        (cons "cc" "")
+        (let ((xgcc (sh/which "aarch64-linux-gnu-gcc"))
+              (qemu (sh/which "qemu-aarch64")))
+          (if (and (equal os "Linux") (not (null xgcc)) (not (null qemu)))
+            (let* ((pd (cat work-dir "/arm64_preflight"))
+                   (_ (sh/exec-cmd (list "mkdir" "-p" pd) ""))
+                   (src (cat pd "/probe.c"))
+                   (bin (cat pd "/probe"))
+                   (_ (write-file src "int main(void){return 0;}\n"))
+                   (c-r (sh/exec-cmd (list xgcc "-static" src "-o" bin) ""))
+                   (ok (if (= (at c-r 0) 0) (= (at (sh/exec-cmd (list qemu bin) "") 0) 0) nil)))
+              (if ok (cons xgcc qemu) nil))
+            nil))))))

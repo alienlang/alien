@@ -1,0 +1,235 @@
+;;; tests/touch/aot/parity/class_budget.aln -- JVM class-file limits of the native codegen parity suite: a pure
+;;; .class reader, its self-test on synthetic classes, and the constant-pool and method-size check of every
+;;; generated class in a jar.
+
+(module parity.class_budget
+  (import sh :as sh)
+  (import str :as s)
+  (import parity.assertions)
+  (export check-bytecode-gate-selftest check-kotlin-bytecode)
+
+  ;; Big-endian u16 reader for direct binary JVM .class file parsing (JVMS Section 4.1).
+  (def- rd-u16-be ((b str) (off i64)) -> i64
+    (+ (* (byte b off) 256) (byte b (+ off 1))))
+
+  ;; Big-endian u32 reader for direct binary JVM .class file parsing (JVMS Section 4.1).
+  (def- rd-u32-be ((b str) (off i64)) -> i64
+    (+ (* (rd-u16-be b off) 65536) (rd-u16-be b (+ off 2))))
+
+  ;; Check whether an integer appears in a list of constant-pool indices.
+  (def- list-has-i64 ((xs (list i64)) (v i64)) -> bool
+    (cond
+      ((null xs) nil)
+      ((= (car xs) v) t)
+      (t (list-has-i64 (cdr xs) v))))
+
+  ;; Walk JVM constant_pool entries 1..(cp-count - 1); returns (end-pos . list-of-Code-utf8-idxs).
+  (def- class-walk-cp ((b str) (pos i64) (idx i64) (cp-cnt i64) (code-idxs (list i64))) -> (pair i64 (list i64))
+    (cond
+      ((>= idx cp-cnt) (cons pos code-idxs))
+      ((>= pos (len b)) (cons -1 nil))
+      (t
+       (let ((tag (byte b pos)))
+         (cond
+           ((= tag 1)
+            (if (> (+ pos 3) (len b))
+              (cons -1 nil)
+              (let* ((slen (rd-u16-be b (+ pos 1)))
+                     (nxt (+ pos 3 slen)))
+                (if (> nxt (len b))
+                  (cons -1 nil)
+                  (let ((nc (if (and (= slen 4) (equal (sub b (+ pos 3) nxt) "Code"))
+                              (cons idx code-idxs)
+                              code-idxs)))
+                    (class-walk-cp b nxt (+ idx 1) cp-cnt nc))))))
+           ((or (= tag 5) (= tag 6)) (class-walk-cp b (+ pos 9) (+ idx 2) cp-cnt code-idxs))
+           ((or (= tag 3) (= tag 4) (= tag 9) (= tag 10) (= tag 11) (= tag 12) (= tag 17) (= tag 18))
+            (class-walk-cp b (+ pos 5) (+ idx 1) cp-cnt code-idxs))
+           ((or (= tag 7) (= tag 8) (= tag 16) (= tag 19) (= tag 20))
+            (class-walk-cp b (+ pos 3) (+ idx 1) cp-cnt code-idxs))
+           ((= tag 15) (class-walk-cp b (+ pos 4) (+ idx 1) cp-cnt code-idxs))
+           (t (cons -1 nil)))))))
+
+  ;; Skip `rem` JVM attributes; returns new byte offset (or -1 on truncation).
+  (def- class-skip-attrs ((b str) (pos i64) (rem i64)) -> i64
+    (cond
+      ((<= rem 0) pos)
+      ((> (+ pos 6) (len b)) -1)
+      (t
+       (let ((alen (rd-u32-be b (+ pos 2))))
+         (if (> (+ pos 6 alen) (len b))
+           -1
+           (class-skip-attrs b (+ pos 6 alen) (- rem 1)))))))
+
+  ;; Skip `rem` JVM field_info structures.
+  (def- class-skip-fields ((b str) (pos i64) (rem i64)) -> i64
+    (cond
+      ((<= rem 0) pos)
+      ((> (+ pos 8) (len b)) -1)
+      (t
+       (let* ((ac (rd-u16-be b (+ pos 6)))
+              (nxt (class-skip-attrs b (+ pos 8) ac)))
+         (if (< nxt 0) -1 (class-skip-fields b nxt (- rem 1)))))))
+
+  ;; Scan `rem` method attributes, tracking max Code.code_length (for ALL methods incl. private/synthetic)
+  ;; across ANY duplicate UTF-8 "Code" constant-pool index and validating attribute bounds.
+  (def- class-scan-mattrs ((b str) (pos i64) (rem i64) (code-idxs (list i64)) (max-c i64)) -> (pair i64 i64)
+    (cond
+      ((<= rem 0) (cons pos max-c))
+      ((> (+ pos 6) (len b)) (cons -1 -1))
+      (t
+       (let* ((nm (rd-u16-be b pos))
+              (alen (rd-u32-be b (+ pos 2)))
+              (nxt (+ pos 6 alen)))
+         (cond
+           ((> nxt (len b)) (cons -1 -1))
+           ((list-has-i64 code-idxs nm)
+            (if (< alen 12)
+              (cons -1 -1)
+              (let ((clen (rd-u32-be b (+ pos 10))))
+                (if (> (+ 12 clen) alen)
+                  (cons -1 -1)
+                  (class-scan-mattrs b nxt (- rem 1) code-idxs (if (> clen max-c) clen max-c))))))
+           (t (class-scan-mattrs b nxt (- rem 1) code-idxs max-c)))))))
+
+  ;; Scan ALL `rem` method_info entries (public, private, synthetic, bridge).
+  (def- class-scan-methods ((b str) (pos i64) (rem i64) (code-idxs (list i64)) (max-c i64)) -> (pair i64 i64)
+    (cond
+      ((<= rem 0) (cons pos max-c))
+      ((> (+ pos 8) (len b)) (cons -1 -1))
+      (t
+       (let* ((ac (rd-u16-be b (+ pos 6)))
+              (ar (class-scan-mattrs b (+ pos 8) ac code-idxs max-c)))
+         (if (< (car ar) 0)
+           (cons -1 -1)
+           (class-scan-methods b (car ar) (- rem 1) code-idxs (cdr ar)))))))
+
+  ;; Parse a raw JVM .class binary; returns (constant_pool_count . max_code_length) or (-1 . -1).
+  (def- parse-class-budgets ((b str)) -> (pair i64 i64)
+    (if (or (< (len b) 10) (not (= (rd-u32-be b 0) 3405691582)))
+      (cons -1 -1)
+      (let* ((cp-cnt (rd-u16-be b 8))
+             (cpr (class-walk-cp b 10 1 cp-cnt nil))
+             (p1 (car cpr))
+             (cidxs (cdr cpr)))
+        (if (or (< p1 0) (> (+ p1 8) (len b)))
+          (cons -1 -1)
+          (let* ((ic (rd-u16-be b (+ p1 6)))
+                 (p2 (+ p1 8 (* ic 2))))
+            (if (> (+ p2 2) (len b))
+              (cons -1 -1)
+              (let* ((fc (rd-u16-be b p2))
+                     (p3 (class-skip-fields b (+ p2 2) fc)))
+                (if (or (< p3 0) (> (+ p3 2) (len b)))
+                  (cons -1 -1)
+                  (let* ((mc (rd-u16-be b p3))
+                         (mr (class-scan-methods b (+ p3 2) mc cidxs 0)))
+                    (if (< (car mr) 0) (cons -1 -1) (cons cp-cnt (cdr mr))))))))))))
+
+  ;; Check whether a raw .class binary satisfies CP < 60000 and every Code.code_length < 60000.
+  (def- class-budget-ok? ((b str)) -> bool
+    (let ((st (parse-class-budgets b)))
+      (and (> (car st) 0) (< (car st) 60000) (>= (cdr st) 0) (< (cdr st) 60000))))
+
+  ;; Encode a 16-bit big-endian unsigned integer for synthetic .class fixtures.
+  (def- enc-u16-be ((v i64)) -> str
+    (bytes-concat (list (bytes-byte (mod (/ v 256) 256)) (bytes-byte (mod v 256)))))
+
+  ;; Encode a 32-bit big-endian unsigned integer for synthetic .class fixtures.
+  (def- enc-u32-be ((v i64)) -> str
+    (bytes-concat (list (enc-u16-be (/ v 65536)) (enc-u16-be (mod v 65536)))))
+
+  ;; Repeat n zero bytes using 1024-byte chunks for synthetic Code payloads.
+  (def- repeat-zero-bytes ((n i64) (acc (list str))) -> str
+    (if (<= n 0)
+      (bytes-concat acc)
+      (let ((chunk (if (>= n 1024) 1024 n)))
+        (repeat-zero-bytes (- n chunk)
+                           (cons (if (= chunk 1024)
+                                   (bytes-concat (list (make-zero-64) (make-zero-64) (make-zero-64) (make-zero-64)
+                                                       (make-zero-64) (make-zero-64) (make-zero-64) (make-zero-64)
+                                                       (make-zero-64) (make-zero-64) (make-zero-64) (make-zero-64)
+                                                       (make-zero-64) (make-zero-64) (make-zero-64) (make-zero-64)))
+                                   (make-zeros-small chunk nil))
+                                 acc)))))
+
+  ;; Return a 64-byte all-zero chunk for synthetic bytecode construction.
+  (def- make-zero-64 () -> str
+    (let ((z8 (bytes-concat (list (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                  (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))))
+      (bytes-concat (list z8 z8 z8 z8 z8 z8 z8 z8))))
+
+  ;; Return n zero bytes for small remainders under 1024 bytes.
+  (def- make-zeros-small ((n i64) (acc (list str))) -> str
+    (if (<= n 0) (bytes-concat acc) (make-zeros-small (- n 1) (cons (bytes-byte 0) acc))))
+
+  ;; Build a synthetic minimal .class binary containing one private method with exact `code-len` bytes.
+  (def- synth-private-class ((code-len i64) (dup-code bool)) -> str
+    ;; CP #1: Utf8 "Code", #2: Utf8 "m", #3: Utf8 "()V", #4: Class #2, optional #5: duplicate Utf8 "Code"
+    (let ((attr-len (+ 12 code-len))
+          (cp-cnt (if dup-code 6 5))
+          (extra-cp (if dup-code (bytes-concat (list (bytes-byte 1) (enc-u16-be 4) "Code")) "")))
+      (bytes-concat
+       (list (bytes-byte 202) (bytes-byte 254) (bytes-byte 186) (bytes-byte 190) ;; CAFEBABE
+             (enc-u16-be 0) (enc-u16-be 65)                                      ;; minor 0, major 65 (JDK 21)
+             (enc-u16-be cp-cnt)                                                 ;; cp_count
+             (bytes-byte 1) (enc-u16-be 4) "Code"
+             (bytes-byte 1) (enc-u16-be 1) "m"
+             (bytes-byte 1) (enc-u16-be 3) "()V"
+             (bytes-byte 7) (enc-u16-be 2)
+             extra-cp
+             (enc-u16-be 33) (enc-u16-be 4) (enc-u16-be 0)                       ;; flags, this, super
+             (enc-u16-be 0) (enc-u16-be 0)                                       ;; interfaces=0, fields=0
+             (enc-u16-be 1)                                                      ;; methods=1
+             (enc-u16-be 4098) (enc-u16-be 2) (enc-u16-be 3) (enc-u16-be 1)      ;; ACC_PRIVATE|ACC_SYNTHETIC, "m", "()V", attrs=1
+             (enc-u16-be 1) (enc-u32-be attr-len)                                ;; first "Code" (#1), attr_len
+             (enc-u16-be 1) (enc-u16-be 1) (enc-u32-be code-len)                 ;; max_stack, max_locals, code_length
+             (repeat-zero-bytes code-len nil)
+             (enc-u16-be 0) (enc-u16-be 0)                                       ;; ex_table=0, code_attrs=0
+             (enc-u16-be 0))))) ;; class_attrs=0
+
+  ;; Self-test the binary JVM bytecode budget gate against synthetic boundary .class binaries.
+  (def check-bytecode-gate-selftest () -> bool
+    (need (class-budget-ok? (synth-private-class 59999 nil))
+          "bytecode gate selftest: 59999 B private method must PASS")
+    (need (not (class-budget-ok? (synth-private-class 60000 nil)))
+          "bytecode gate selftest: 60000 B private method must FAIL")
+    (need (not (class-budget-ok? (synth-private-class 60001 nil)))
+          "bytecode gate selftest: 60001 B private method must FAIL")
+    (need (not (class-budget-ok? (synth-private-class 60000 t)))
+          "bytecode gate selftest: duplicate Code UTF-8 CP entry with 60000 B method must FAIL")
+    t)
+
+  ;; Check every extracted .class file in cls against JVM constant-pool and method-size budgets.
+  (def- check-class-files-loop ((ex-dir str) (cls (list str)) (label str)) -> bool !fs-ro
+    (if (null cls)
+      t
+      (let* ((rel (car cls))
+             (raw (read-file (cat ex-dir "/" rel)))
+             (st (parse-class-budgets raw)))
+        (need (and (> (car st) 0) (< (car st) 60000))
+              (cat label " (" rel "): constant_pool_count out of budget: " (str (car st))))
+        (need (and (>= (cdr st) 0) (< (cdr st) 60000))
+              (cat label " (" rel "): Code.code_length exceeds 60000 budget: " (str (cdr st))))
+        (check-class-files-loop ex-dir (cdr cls) label))))
+
+  ;; Inspect ALL .class files directly in binary (including private & synthetic methods).
+  (def check-kotlin-bytecode ((jar-bin str) (jar-path str) (ex-dir str) (label str)) -> bool (!exec !io !fs !fs-ro)
+    (let* ((out-tf (run-ok (list jar-bin "tf" jar-path) (cat label " jar tf")))
+           (classes (filter-user-classes (s/split-lines (s/trim out-tf)) nil)))
+      (need (> (len classes) 0) (cat label ": no generated user classes in " jar-path))
+      (run-ok (list "rm" "-rf" ex-dir) (cat label " rm ex-dir"))
+      (run-ok (list "mkdir" "-p" ex-dir) (cat label " mkdir ex-dir"))
+      (let ((r (sh/exec-cmd (list "sh" "-c" (cat "cd \"$1\" && \"$2\" xf \"$3\"") "_" ex-dir jar-bin jar-path) "")))
+        (need (= (at r 0) 0) (cat label ": jar xf failed: " (at r 2))))
+      (check-class-files-loop ex-dir classes label)
+      t))
+
+  ;; Keep only generated com/parity/* .class file paths.
+  (def- filter-user-classes ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (if (and (s/starts-with x "com/parity/") (s/ends-with x ".class"))
+          (filter-user-classes (cdr xs) (cons x acc))
+          (filter-user-classes (cdr xs) acc))))))

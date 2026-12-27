@@ -1,0 +1,592 @@
+;;; tests/touch/aot/parity/wave2_r12.aln -- Wave 2 probes of the native codegen parity suite, rounds R12 to R19:
+;;; mount keys, key 0, wildcard screens and list work, on Swift and on Compose stubs.
+
+(module parity.wave2_r12
+  (import touch.aot_native_common :as nc)
+  (import touch.aot_native_features :as nf)
+  (import touch.aot_swift :as sw)
+  (import touch.aot_kotlin :as kt)
+  (import touch.fe :as fe)
+  (import parity.assertions)
+  (import parity.probes)
+  (export check-wave2-r12-r16-probes)
+
+  ;; Build multi-node 50-elem vec state source shared by Swift & Kotlin R12..R16 work-parity probes.
+  (def- w2-r12-mn-src () -> str
+    (lines!
+      "(struct State (xs (vec i64)))"
+      "(def- mk-xs ((n i64) (acc (vec i64))) -> (vec i64) (if (<= n 0) acc (mk-xs (- n 1) (vec-push acc n))))"
+      "(def init () (make-state (mk-xs 50 (vec))))"
+      "(def update ((s State) (ev Event)) (cons s nil))"
+      "(def view ((s State)) (v-text 0 (default-style) \"ok\"))"))
+
+  ;; Verify R12..R13 Swift multi-node variable-size state work parity across boot, resize, migrate, and reset.
+  (def- check-w2-r12-sw-work ((d str) (swiftc str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((main-code (cat
+                     "\n@main struct MnWorkMain {\n  @MainActor static func main() {\n"
+                     "    let base = MnWorkKernel.defaultHooks()\n"
+                     "    final class Ctl: @unchecked Sendable { var lastWork: Swift.Int64 = -1; var failFirst = false }\n"
+                     "    let ctl = Ctl()\n"
+                     "    let h2 = " (sw-noop-hooks "MnWork" "base" "2" "false" "base.fnInit"
+                       "{ c, s in ctl.lastWork = c.work; if ctl.failFirst { ctl.failFirst = false; throw MnWorkRuntime.AlienTrap(MnWorkRuntime.AmStatus.errInvalid) }; return try base.fnView(c, s) }"
+                       "nil") "\n"
+                     "    // 50-elem vec struct has 52 AMSD nodes -> 10 + 52 = 62 -> 999938 work on mount, unmounted retry, resize, migrate->202, reset->52\n"
+                     "    ctl.failFirst = true\n"
+                     "    let stU = MnWorkStore(hooks: h2)\n"
+                     "    precondition(stU.snapshot.revision == 0 && ctl.lastWork == 999938)\n"
+                     "    stU.updateViewport(widthPt: 400, heightPt: 800, scale: 2.0)\n"
+                     "    precondition(stU.snapshot.revision == 1 && ctl.lastWork == 999938)\n"
+                     "    stU.updateViewport(widthPt: 401, heightPt: 800, scale: 2.0)\n"
+                     "    precondition(stU.snapshot.revision == 2 && ctl.lastWork == 999938)\n"
+                     "    let eCtx = MnWorkRuntime.ExecCtx(profile: 2, effectiveCapMask: 0, strPool: base.strPool)\n"
+                     "    var bigArr: [MnWorkRuntime.AlienVal] = []; for i in 0..<200 { bigArr.append(.intVal(Swift.Int64(i))) }\n"
+                     "    let bigSt = MnWorkRuntime.AlienVal.structVal(MnWorkRuntime.AlienStruct(tag: (1 << 16), fields: [.vecVal(MnWorkRuntime.AlienVec(bigArr))]))\n"
+                     "    let bigAmst = try! MnWorkRuntime.amstEncode(eCtx, bigSt, base.schemaDesc)\n"
+                     "    precondition(stU.migrateFromSnapshot(bigAmst) == 0)\n"
+                     "    stU.updateViewport(widthPt: 402, heightPt: 800, scale: 2.0)\n"
+                     "    precondition(stU.snapshot.revision == 4 && ctl.lastWork == 999788)\n"
+                     "    precondition(stU.resetStore() == 0)\n"
+                     "    stU.updateViewport(widthPt: 403, heightPt: 800, scale: 2.0)\n"
+                     "    precondition(stU.snapshot.revision == 6 && ctl.lastWork == 999938)\n"
+                     "    // R13 Opus L1: profile-0 updateViewport skips identical zero-inset geometry and bumps on non-zero kbBot\n"
+                     "    let h0 = " (sw-noop-hooks "MnWork" "base" "0" "false" "base.fnInit" "base.fnView" "nil") "\n"
+                     "    let st0 = MnWorkStore(hooks: h0)\n"
+                     "    precondition(st0.snapshot.revision == 1)\n"
+                     "    st0.updateViewport(widthPt: 401, heightPt: 800, scale: 2.0)\n"
+                     "    precondition(st0.snapshot.revision == 2)\n"
+                     "    st0.updateViewport(widthPt: 401, heightPt: 800, scale: 2.0)\n"
+                     "    precondition(st0.snapshot.revision == 2)\n"
+                     "    st0.updateViewport(widthPt: 401, heightPt: 800, scale: 2.0, kbBot: 50)\n"
+                     "    precondition(st0.snapshot.revision == 3)\n"
+                     "    // R13 Opus M1 (Swift): boot view ERR_FUEL recovers cleanly via resetStore()\n"
+                     "    let initSt0 = try! base.fnInit(MnWorkRuntime.ExecCtx(profile: 2, effectiveCapMask: 0, strPool: base.strPool))\n"
+                     "    let hRec = " (sw-noop-hooks "MnWork" "base" "2" "false" "{ _ in initSt0 }" "{ c, s in try c.chargeWork(999935); return try base.fnView(c, s) }" "nil") "\n"
+                     "    let stRec = MnWorkStore(hooks: hRec)\n"
+                     "    precondition(stRec.snapshot.revision == 0 && stRec.initError == MnWorkRuntime.AmStatus.errFuel)\n"
+                     "    precondition(stRec.resetStore() == 0 && stRec.snapshot.revision == 1 && stRec.initError == 0)\n"
+                     "  }\n}\n")))
+      (sw-run-noop-probe swiftc d "mn_work" "MnWork" (w2-r12-mn-src) main-code "r12 multi-node work parity")
+      0))
+
+  ;; Build Kotlin mock-Compose MnKtShim header for R12..R16 StateHolder/RootView/AppEntry harness.
+  (def- kt-r12-mock-compose-head () -> str
+    (cat
+      "package com.shake.mnkt\nimport androidx.lifecycle.ViewModel\nimport java.util.concurrent.atomic.AtomicLong\n"
+      "@Target(AnnotationTarget.FUNCTION) public annotation class Composable\n"
+      "public interface MutableState<T> { var value: T }\n"
+      "public fun <T> mutableStateOf(v: T): MutableState<T> = object : MutableState<T> { override var value: T = v }\n"
+      "public operator fun <T> MutableState<T>.getValue(thisRef: Any?, prop: Any?): T = value\n"
+      "public operator fun <T> MutableState<T>.setValue(thisRef: Any?, prop: Any?, v: T) { value = v }\n"
+      "public interface StateFlow<out T> { val value: T }\n"
+      "public class MutableStateFlow<T>(override var value: T) : StateFlow<T>\n"
+      "public fun <T> MutableStateFlow<T>.asStateFlow(): StateFlow<T> = this\n"
+      "public class Density(public val density: Float)\n"
+      "public object LocalContext { public var current: android.content.Context = android.content.Context() }\n"
+      "public object LocalDensity { public val current: Density = Density(2f) }\n"
+      "public object LocalLayoutDirection { public val current: Int = 0 }\n"
+      "public class WindowInsets(private val t: Int, private val b: Int, private val l: Int, private val r: Int) {\n"
+      "  public fun union(o: WindowInsets): WindowInsets = this\n"
+      "  public fun getTop(d: Density): Int = t\n"
+      "  public fun getBottom(d: Density): Int = b\n"
+      "  public fun getLeft(d: Density, ld: Int): Int = l\n"
+      "  public fun getRight(d: Density, ld: Int): Int = r\n"
+      "  public companion object {\n"
+      "    public val systemBars: WindowInsets = WindowInsets(40, 20, 0, 0)\n"
+      "    public val displayCutout: WindowInsets = WindowInsets(0, 0, 0, 0)\n"
+      "  }\n"
+      "}\n"
+      "public class IntSize(public val width: Int, public val height: Int)\n"
+      "public interface DisposableEffectResult { public fun dispose() }\n"
+      "public class DisposableEffectScope { public fun onDispose(cb: () -> Unit): DisposableEffectResult = object : DisposableEffectResult { override fun dispose() { cb() } } }\n"
+      "public object MockComp {\n"
+      "  public var activeKey: List<Any?>? = null\n"
+      "  public var lastHolder: MnKtStateHolder? = null\n"
+      "  public val outerSlots: ArrayList<Any?> = ArrayList()\n"
+      "  public val outerKeys: ArrayList<Any?> = ArrayList()\n"
+      "  public var outerIdx: Int = 0\n"
+      "  public var inKey: Boolean = false\n"
+      "  public val slots: ArrayList<Any?> = ArrayList()\n"
+      "  public val slotKeys: ArrayList<Any?> = ArrayList()\n"
+      "  public var slotIdx: Int = 0\n"
+      "  public var lastEffKeys: List<Any?>? = null\n"
+      "  public var lastSizeCb: ((IntSize) -> Unit)? = null\n"
+      "  public var lastPlacedSz: IntSize? = null\n"
+      "  public val disposes: ArrayList<DisposableEffectResult> = ArrayList()\n"
+      "  public var lastDispKey: Any? = null\n"
+      "  public val savedRows: HashMap<List<Any?>, Int> = HashMap()\n"
+      "  public var restoredRow: Int = 0\n"
+      "  public fun reset() { activeKey = null; lastHolder = null; outerSlots.clear(); outerKeys.clear(); outerIdx = 0; inKey = false; slots.clear(); slotKeys.clear(); slotIdx = 0; lastEffKeys = null; lastSizeCb = null; lastPlacedSz = null; lastDispKey = null; restoredRow = 0 }\n"
+      "  public fun disposeAll() { for (d in disposes) d.dispose(); disposes.clear() }\n"
+      "  public fun compose(h: MnKtStateHolder, sz: IntSize) {\n"
+      "    outerIdx = 0; slotIdx = 0; inKey = false; lastSizeCb = null\n"
+      "    MnKtRootView(h)\n"
+      "    val placed = lastPlacedSz\n"
+      "    if (placed == null || placed.width != sz.width || placed.height != sz.height) {\n"
+      "      lastPlacedSz = sz\n"
+      "      lastSizeCb?.invoke(sz)\n"
+      "      outerIdx = 0; slotIdx = 0; inKey = false; lastSizeCb = null\n"
+      "      MnKtRootView(h)\n"
+      "    }\n"
+      "  }\n"
+      "  public fun composeAppEntry(sz: IntSize) {\n"
+      "    outerIdx = 0; slotIdx = 0; inKey = false; lastSizeCb = null\n"
+      "    MnKtAppEntry()\n"
+      "    val placed = lastPlacedSz\n"
+      "    if (placed == null || placed.width != sz.width || placed.height != sz.height) {\n"
+      "      lastPlacedSz = sz\n"
+      "      lastSizeCb?.invoke(sz)\n"
+      "      outerIdx = 0; slotIdx = 0; inKey = false; lastSizeCb = null\n"
+      "      MnKtAppEntry()\n"
+      "    }\n"
+      "  }\n"
+      "}\n"
+      "public open class Modifier {\n"
+      "  public companion object : Modifier()\n"
+      "  public fun fillMaxSize(): Modifier = this\n"
+      "  public fun windowInsetsPadding(w: WindowInsets): Modifier = this\n"
+      "  public fun onSizeChanged(cb: (IntSize) -> Unit): Modifier { MockComp.lastSizeCb = cb; return this }\n"
+      "}\n"
+      "public fun Box(modifier: Modifier = Modifier, propagateMinConstraints: Boolean = false, content: () -> Unit = {}) { content() }\n"
+      "public fun <T> key(vararg ks: Any?, block: () -> T): T {\n"
+      "  val kl = ks.toList()\n"
+      "  if (MockComp.activeKey != kl) { MockComp.activeKey = kl; MockComp.slots.clear(); MockComp.slotKeys.clear(); MockComp.lastEffKeys = null; MockComp.lastPlacedSz = null }\n"
+      "  val prev = MockComp.inKey; MockComp.inKey = true; MockComp.slotIdx = 0\n"
+      "  try { return block() } finally { MockComp.inKey = prev }\n"
+      "}\n"
+      "public fun <T> remember(calc: () -> T): T {\n"
+      "  val sl = if (MockComp.inKey) MockComp.slots else MockComp.outerSlots\n"
+      "  val sk = if (MockComp.inKey) MockComp.slotKeys else MockComp.outerKeys\n"
+      "  val idx = if (MockComp.inKey) MockComp.slotIdx++ else MockComp.outerIdx++\n"
+      "  if (idx < sl.size) { @Suppress(\"UNCHECKED_CAST\") return sl[idx] as T }\n"
+      "  val v = calc(); sl.add(v); sk.add(null); return v\n"
+      "}\n"
+      "public fun <T> remember(k1: Any?, calc: () -> T): T {\n"
+      "  val sl = if (MockComp.inKey) MockComp.slots else MockComp.outerSlots\n"
+      "  val sk = if (MockComp.inKey) MockComp.slotKeys else MockComp.outerKeys\n"
+      "  val idx = if (MockComp.inKey) MockComp.slotIdx++ else MockComp.outerIdx++\n"
+      "  if (idx < sl.size && sk[idx] === k1) { @Suppress(\"UNCHECKED_CAST\") return sl[idx] as T }\n"
+      "  val v = calc()\n"
+      "  if (idx < sl.size) { sl[idx] = v; sk[idx] = k1 }\n"
+      "  else { sl.add(v); sk.add(k1) }\n"
+      "  return v\n"
+      "}\n"
+      "public fun DisposableEffect(k1: Any?, effect: DisposableEffectScope.() -> DisposableEffectResult) {\n"
+      "  if (MockComp.lastDispKey !== k1) { MockComp.lastDispKey = k1; MockComp.disposes.add(DisposableEffectScope().effect()) }\n"
+      "}\n"
+      "public fun LaunchedEffect(vararg ks: Any?, block: () -> Unit) {\n"
+      "  val kl = ks.toList()\n"
+      "  if (MockComp.lastEffKeys != kl) { MockComp.lastEffKeys = kl; block() }\n"
+      "}\n"
+      "public fun MnKtRenderNode(vn: MnKtRuntime.AlienVNode, holder: MnKtStateHolder, rev: Long, mountEpoch: Long, availHQ4: Int) {\n"
+      "  MockComp.lastHolder = holder\n"
+      "  val k = MockComp.activeKey\n"
+      "  MockComp.restoredRow = if (k != null) (MockComp.savedRows[k] ?: 0) else 0\n"
+      "}\n"))
+
+  ;; Build first half of MnKtMain.kt R12..R16 noop StateHolder work and inset parity tests.
+  (def- kt-r12-mnkt-main-part1 () -> str
+    (cat
+      "package com.shake.mnkt\n"
+      "import android.content.Context\n"
+      "import android.content.ContextWrapper\n"
+      "import androidx.lifecycle.ViewModelStore\n"
+      "import androidx.lifecycle.ViewModelStoreOwner\n"
+      "import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner\n"
+      "private class MockOwner(override val viewModelStore: ViewModelStore) : Context(), ViewModelStoreOwner\n"
+      "fun main() {\n"
+      "  val b = MnKtKernel.callbacks()\n"
+      "  val eCtx = MnKtRuntime.ExecCtx(2, 0L, b.strPool)\n"
+      "  val bigArr = Array<MnKtRuntime.AlienVal>(200) { i -> MnKtRuntime.AlienVal.IntVal(i.toLong()) }\n"
+      "  val bigSt = MnKtRuntime.AlienVal.StructVal(MnKtRuntime.AlienStruct((1L shl 16), arrayOf(MnKtRuntime.AlienVal.VecVal(MnKtRuntime.AlienVec(bigArr)))))\n"
+      "  val bigAmst = MnKtRuntime.amstEncode(eCtx, bigSt, b.schemaDesc)\n"
+      "  for (p in intArrayOf(0, 1, 2)) {\n"
+      "    var vw = -1L; var failFirst = false; var calls = 0; var rootKey = 1L; var enFlag = 1; var addBind = false; var retNil = false\n"
+      "    val cb = MnKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+      "      { c, s ->\n"
+      "        calls += 1; vw = c.work\n"
+      "        if (failFirst) { failFirst = false; throw MnKtRuntime.AlienTrap(MnKtRuntime.AmStatus.ERR_INVALID) }\n"
+      "        if (retNil) MnKtRuntime.AlienVal.NilVal\n"
+      "        else if (rootKey == 1L && enFlag == 1 && !addBind) b.entryView(c, s)\n"
+      "        else {\n"
+      "          val ps = if (enFlag == 1) emptyArray() else arrayOf(MnKtRuntime.PropEntry(11, false, 0, null))\n"
+      "          val bs = if (addBind) arrayOf(MnKtRuntime.BindEntry(4, 1L)) else emptyArray()\n"
+      "          MnKtRuntime.AlienVal.VNodeVal(MnKtRuntime.AlienVNode(4, rootKey, MnKtRuntime.AmLayoutStyle(), ps, bs, emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+      "        }\n"
+      "      }, null, null)\n"
+      "    MnKtStateHolder(cb = cb, profile = p).use { h ->\n"
+      "      val expW = if (p == 0) 1000000L else 999938L\n"
+      "      check(h.snapshot.value.revision == 1L && h.snapshot.value.uiRevision == 1L && vw == expW)\n"
+      "      h.updateViewport(401f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 2L && h.snapshot.value.uiRevision == 1L && vw == expW)\n"
+      "      val cBefore = calls\n"
+      "      h.updateViewport(401f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 2L && calls == cBefore)\n"
+      "      val preUiRev = h.snapshot.value.uiRevision\n"
+      "      rootKey = 2L\n"
+      "      h.updateViewport(404f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 3L && h.snapshot.value.uiRevision == preUiRev + 1L)\n"
+      "      check(h.dispatchUI(7, 0L, 0L, expectedRevision = preUiRev) == 0 && h.snapshot.value.revision == 3L)\n"
+      "      check(h.dispatchUI(7, 0L, 0L, expectedRevision = h.snapshot.value.uiRevision) == 0 && h.snapshot.value.revision == 4L && h.snapshot.value.uiRevision == preUiRev + 2L)\n"
+      "      enFlag = 0\n"
+      "      h.updateViewport(405f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 5L && h.snapshot.value.uiRevision == preUiRev + 3L)\n"
+      "      addBind = true\n"
+      "      h.updateViewport(406f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 6L && h.snapshot.value.uiRevision == preUiRev + 4L)\n"
+      "      enFlag = 1; addBind = false\n"
+      "      check(h.dispatchUI(7, 0L, 0L) == 0 && h.snapshot.value.revision == 7L && h.snapshot.value.uiRevision == preUiRev + 5L)\n"
+      "      h.updateViewport(407f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 8L && h.snapshot.value.uiRevision == preUiRev + 5L)\n"
+      "      rootKey = 1L\n"
+      "      check(h.migrateFromSnapshot(bigAmst) == 0 && h.snapshot.value.revision == 9L && h.snapshot.value.uiRevision == preUiRev + 6L)\n"
+      "      h.updateViewport(402f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 10L && vw == (if (p == 0) 1000000L else 999788L))\n"
+      "      check(h.resetStore() == 0 && h.snapshot.value.revision == 11L && h.snapshot.value.uiRevision == preUiRev + 7L)\n"
+      "      h.updateViewport(403f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 12L && vw == expW)\n"
+      "      check(h.dispatchUI(7, 0L, 0L) == 0 && h.snapshot.value.revision == 13L && h.snapshot.value.uiRevision == preUiRev + 8L && vw == 999938L)\n"
+      "      if (p != 0) {\n"
+      "        check(h.dispatchUI(14, 0L, 0L, text = \"/home\") == 0 && h.snapshot.value.revision == 14L && h.snapshot.value.uiRevision == preUiRev + 9L && vw == 999937L)\n"
+      "      }\n"
+      "    }\n"
+      "    val badInitCb = MnKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, { _ -> throw MnKtRuntime.AlienTrap(MnKtRuntime.AmStatus.ERR_FUEL) }, b.entryUpdate, b.entryView, null, null)\n"
+      "    var initThrew = false\n"
+      "    try { MnKtStateHolder(cb = badInitCb, profile = p).close() } catch (t: MnKtRuntime.AlienTrap) { initThrew = (t.code == MnKtRuntime.AmStatus.ERR_FUEL) }\n"
+      "    check(initThrew)\n"
+      "    failFirst = true; vw = -1L\n"
+      "    val expFailW = if (p == 0) 1000000L else 999938L\n"
+      "    MnKtStateHolder(cb = cb, profile = p).use { h ->\n"
+      "      check(h.snapshot.value.revision == 0L && h.snapshot.value.lastError == MnKtRuntime.AmStatus.ERR_INVALID && vw == expFailW)\n"
+      "      check(h.dispatchUI(7, 0L, 0L) == MnKtRuntime.AmStatus.ERR_INVALID && h.snapshot.value.revision == 0L)\n"
+      "      check(h.renderRow(1L, 0L, 0L).first == MnKtRuntime.AmStatus.ERR_NO_ROW_RENDERER)\n"
+      "      h.updateViewport(400f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 1L && h.snapshot.value.uiRevision == 1L && h.snapshot.value.lastError == null && vw == expFailW)\n"
+      "      check(h.resetStore() == 0 && h.snapshot.value.revision == 2L && h.snapshot.value.lastError == null)\n"
+      "    }\n"
+      "    failFirst = true; retNil = true\n"
+      "    MnKtStateHolder(cb = cb, profile = p).use { h ->\n"
+      "      check(h.snapshot.value.revision == 0L && h.snapshot.value.uiRevision == 0L)\n"
+      "      h.updateViewport(400f, 800f, 2f)\n"
+      "      check(h.snapshot.value.revision == 1L && h.snapshot.value.uiRevision == 0L && h.snapshot.value.lastError == null)\n"
+      "      check(h.dispatchUI(7, 0L, 0L, expectedRevision = 0L) == 0 && h.snapshot.value.revision == 2L && h.snapshot.value.uiRevision == 1L)\n"
+      "    }\n"
+      "    retNil = false\n"))
+
+  ;; Build second half of MnKtMain.kt R15..R17 mock-Compose RootView and ViewModel AppEntry tests.
+  (def- kt-r12-mnkt-main-part2 () -> str
+    (cat
+      "  }\n"
+      "  // R13 Neon H1: hasNonzeroInsets propagates through updateViewport, migrateFromSnapshot, and resetStore (profile-2 reserveBack(16))\n"
+      "  val baseStyle = MnKtRuntime.AmLayoutStyle()\n"
+      "  val sBig = MnKtRuntime.AlienBytes(ByteArray(65528) { 'x'.code.toByte() }, false)\n"
+      "  val sFull = MnKtRuntime.AlienBytes(ByteArray(64552) { 'a'.code.toByte() }, false)\n"
+      "  val sRoom = MnKtRuntime.AlienBytes(ByteArray(64536) { 'a'.code.toByte() }, false)\n"
+      "  fun mkCapTree(lastStr: MnKtRuntime.AlienBytes): MnKtRuntime.AlienVal {\n"
+      "    val props = Array<MnKtRuntime.PropEntry>(96) { i -> MnKtRuntime.PropEntry(100, true, 0, if (i < 95) sBig else lastStr) }\n"
+      "    return MnKtRuntime.AlienVal.VNodeVal(MnKtRuntime.AlienVNode(4, 1L, baseStyle, props, emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+      "  }\n"
+      "  var useFullCap = true\n"
+      "  val exactCb = MnKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+      "    { _, _ -> mkCapTree(if (useFullCap) sFull else sRoom) }, null, null)\n"
+      "  MnKtStateHolder(cb = exactCb, profile = 2).use { h ->\n"
+      "    check(h.snapshot.value.revision == 1L && h.snapshot.value.lastError == null)\n"
+      "    val amst0 = h.snapshot.value.stateAmst\n"
+      "    h.updateViewport(390f, 844f, 2f, 44f, 34f, 0f, 0f, 100f)\n"
+      "    check(h.snapshot.value.revision == 1L && h.committedOfferedHeightQ4() == 12016)\n"
+      "    useFullCap = false\n"
+      "    h.updateViewport(390f, 844f, 2f, 44f, 34f, 0f, 0f, 100f)\n"
+      "    check(h.snapshot.value.revision == 2L && h.committedOfferedHeightQ4() == (844 - 44 - 100) * 16)\n"
+      "    useFullCap = true\n"
+      "    check(h.migrateFromSnapshot(amst0) == MnKtRuntime.AmStatus.ERR_FRAME_LIMIT && h.snapshot.value.revision == 2L)\n"
+      "    check(h.resetStore() == MnKtRuntime.AmStatus.ERR_FRAME_LIMIT && h.snapshot.value.revision == 2L)\n"
+      "  }\n"
+      "  // R15 Sol M1 + Neon M1 + Opus L1: live mock-Compose MnKtRootView mount, fixed-geometry holder swap, and boot-trap recovery\n"
+      "  MockComp.reset()\n"
+      "  val sz = IntSize(800, 1200)\n"
+      "  val h1 = MnKtStateHolder(cb = b, profile = 2)\n"
+      "  MockComp.compose(h1, sz)\n"
+      "  check(h1.snapshot.value.revision == 2L && h1.committedOfferedHeightQ4() == 9120)\n"
+      "  val h2 = MnKtStateHolder(cb = b, profile = 2)\n"
+      "  MockComp.compose(h2, sz)\n"
+      "  check(h2.snapshot.value.revision == 2L && h2.committedOfferedHeightQ4() == 9120)\n"
+      "  var trapBoot = true\n"
+      "  val trapCb = MnKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+      "    { c, s -> if (trapBoot) { trapBoot = false; throw MnKtRuntime.AlienTrap(MnKtRuntime.AmStatus.ERR_INVALID) }; b.entryView(c, s) }, null, null)\n"
+      "  val hTrap = MnKtStateHolder(cb = trapCb, profile = 2)\n"
+      "  check(hTrap.snapshot.value.revision == 0L && hTrap.snapshot.value.lastError == MnKtRuntime.AmStatus.ERR_INVALID)\n"
+      "  MockComp.compose(hTrap, sz)\n"
+      "  check(hTrap.snapshot.value.revision == 1L && hTrap.snapshot.value.lastError == null && hTrap.committedOfferedHeightQ4() == 9120)\n"
+      "  h1.close(); h2.close(); hTrap.close()\n"
+      "  // R16 Sol M2: MnKtAppEntry retains ViewModel-backed holder across Activity recreation so key(holder, me) restores lazy-list row 42\n"
+      "  val retainedStore = ViewModelStore()\n"
+      "  MockComp.reset(); MockComp.savedRows.clear()\n"
+      "  LocalViewModelStoreOwner.current = MockOwner(retainedStore)\n"
+      "  LocalContext.current = Context()\n"
+      "  MockComp.composeAppEntry(sz)\n"
+      "  val aeH1 = MockComp.lastHolder!!\n"
+      "  val aeK1 = MockComp.activeKey!!\n"
+      "  check(aeH1.snapshot.value.revision == 2L && aeH1.committedOfferedHeightQ4() == 9120 && MockComp.restoredRow == 0)\n"
+      "  MockComp.savedRows[aeK1] = 42\n"
+      "  // Recreate Activity with fresh owner sharing retainedStore: must preserve holder identity & restore row 42\n"
+      "  MockComp.reset()\n"
+      "  LocalViewModelStoreOwner.current = MockOwner(retainedStore)\n"
+      "  MockComp.composeAppEntry(sz)\n"
+      "  val aeH2 = MockComp.lastHolder!!\n"
+      "  check(aeH2 === aeH1 && MockComp.activeKey == aeK1 && MockComp.restoredRow == 42)\n"
+      "  // R17 Opus L2: swapping LocalViewModelStoreOwner in-place without reset must re-key remember(owner)\n"
+      "  val otherStore = ViewModelStore()\n"
+      "  LocalViewModelStoreOwner.current = MockOwner(otherStore)\n"
+      "  MockComp.composeAppEntry(sz)\n"
+      "  val aeH3 = MockComp.lastHolder!!\n"
+      "  check(aeH3 !== aeH1 && aeH3.snapshot.value.revision == 2L)\n"
+      "  retainedStore.clear(); otherStore.clear()\n"
+      "  // ContextWrapper unwrapping fallback when LocalViewModelStoreOwner.current == null\n"
+      "  val wrapStore = ViewModelStore()\n"
+      "  MockComp.reset(); MockComp.savedRows.clear()\n"
+      "  LocalViewModelStoreOwner.current = null\n"
+      "  LocalContext.current = ContextWrapper(ContextWrapper(MockOwner(wrapStore)))\n"
+      "  MockComp.composeAppEntry(sz)\n"
+      "  val wrapH1 = MockComp.lastHolder!!\n"
+      "  MockComp.savedRows[MockComp.activeKey!!] = 19\n"
+      "  MockComp.reset()\n"
+      "  LocalContext.current = ContextWrapper(MockOwner(wrapStore))\n"
+      "  MockComp.composeAppEntry(sz)\n"
+      "  check(MockComp.lastHolder === wrapH1 && MockComp.restoredRow == 19)\n"
+      "  wrapStore.clear()\n"
+      "  // Ownerless fallback uses DisposableEffect to dispose fallback holder cleanly\n"
+      "  MockComp.reset(); MockComp.disposeAll()\n"
+      "  LocalViewModelStoreOwner.current = null; LocalContext.current = Context()\n"
+      "  MockComp.composeAppEntry(sz)\n"
+      "  check(MockComp.lastHolder != null && MockComp.disposes.size == 1)\n"
+      "  MockComp.disposeAll()\n"
+      "}\n"))
+
+  ;; Verify Kotlin noop StateHolder + ViewModel + RootView + AppEntry live mock-Compose JVM 21 harness (R12..R16).
+  (def- check-w2-r12-kt-compose ((d str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((mn-kt (kt-emit-ui (w2-r12-mn-src) "MnKt" "com.shake.mnkt"))
+           (mn-ui (find-kt-content mn-kt "MnKtUi.kt"))
+           (ka (str-find-idx mn-ui "public data class MnKtEffectReceipt" 0))
+           (kb (str-find-idx mn-ui "public typealias MnKtNativeViewSlot" 0))
+           (kc (str-find-idx mn-ui "public class MnKtStateHolder(" 0))
+           (kd3 (str-find-idx mn-ui "private fun MnKtRgbaToColor(" 0))
+           (ke (str-find-idx mn-ui "@Composable\npublic fun MnKtRootView(" 0))
+           (kg (str-find-idx mn-ui "@Composable\nprivate fun MnKtRenderNode(" 0))
+           (_ (need (and (> ka 0) (> kb ka) (> kc kb) (> kd3 kc) (> ke kd3) (> kg ke)) "mnkt shim bounds"))
+           (mnd (cat d "/mn_kt"))
+           (sd (cat mnd "/src"))
+           (_ (run-ok (list "mkdir" "-p" sd) "mkdir mn_kt"))
+           (_ (write-files! sd
+                ("MockAndroid.kt"
+                  "package android.content"
+                  "public open class Context"
+                  "public open class ContextWrapper(public val baseContext: Context) : Context()")
+                ("MockLifecycle.kt"
+                  "package androidx.lifecycle"
+                  "public open class ViewModel { public open fun onCleared() {} }"
+                  "public class ViewModelStore {"
+                  "  public val map: HashMap<String, ViewModel> = HashMap()"
+                  "  public fun clear() { for (v in map.values) v.onCleared(); map.clear() }"
+                  "}"
+                  "public interface ViewModelStoreOwner { public val viewModelStore: ViewModelStore }"
+                  "public class ViewModelProvider(private val owner: ViewModelStoreOwner, private val factory: Factory) {"
+                  "  public interface Factory { public fun <T : ViewModel> create(modelClass: Class<T>): T }"
+                  "  public operator fun <T : ViewModel> get(modelClass: Class<T>): T {"
+                  "    val k = modelClass.name"
+                  "    val ex = owner.viewModelStore.map[k]"
+                  "    if (ex != null) { @Suppress(\"UNCHECKED_CAST\") return ex as T }"
+                  "    val created = factory.create(modelClass)"
+                  "    owner.viewModelStore.map[k] = created"
+                  "    return created"
+                  "  }"
+                  "}")
+                ("MockVmCompose.kt"
+                  "package androidx.lifecycle.viewmodel.compose"
+                  "import androidx.lifecycle.ViewModelStoreOwner"
+                  "public object LocalViewModelStoreOwner { public var current: ViewModelStoreOwner? = null }")
+                ("MnKtShim.kt"
+                  (cat (kt-r12-mock-compose-head) (sub mn-ui ka kb) "\n" (sub mn-ui kc kd3) "\n" (sub mn-ui ke kg) "\n"))
+                ("MnKtMain.kt"
+                  (cat (kt-r12-mnkt-main-part1) (kt-r12-mnkt-main-part2)))))
+           (mn-non-ui (write-kt-except sd mn-kt "MnKtUi.kt"))
+           (mn-jar (cat mnd "/mnkt.jar")))
+      (run-ok (append (list kotlinc "-include-runtime" "-d" mn-jar
+                            (cat sd "/MockAndroid.kt") (cat sd "/MockLifecycle.kt") (cat sd "/MockVmCompose.kt")
+                            (cat sd "/MnKtShim.kt") (cat sd "/MnKtMain.kt"))
+                      mn-non-ui) "kotlinc r12..r16 noop holder + AppEntry parity")
+      (run-ok (list java-bin "-jar" mn-jar) "run kotlinc r12..r16 noop holder + AppEntry parity")
+      0))
+
+  ;; Build UsKtMain.kt R17..R19 MountKey O(N) deep-chain, colliding-hash, and shrink tests.
+  (def- kt-r13-uskt-main () -> str
+    (cat
+      "package com.shake.uskt\nfun main() {\n"
+      "  UsKtStateHolder().use { h -> check(h.snapshot.value.revision == 1L && h.snapshot.value.lastError == null) }\n"
+      "  // R17 Sol M1 + R18 Opus L1/Neon L1: O(N) fixed-size Comparable<MountKey> + stable ID reuse on uniform-key 251-node deep chain,\n"
+      "  // handler-ID-only rebind, cross-parent move, resetStore + edit, and 2000-way colliding-hash treeification\n"
+      "  val b = UsKtKernel.callbacks(); val baseStyle = UsKtRuntime.AmLayoutStyle()\n"
+      "  var leafEn = 1; var leafKey = 0L; var leafBind = false; var leafHandler = 9L\n"
+      "  fun mkDeepChain(depth: Int): UsKtRuntime.AlienVal {\n"
+      "    val lp = arrayOf(UsKtRuntime.PropEntry(11, false, leafEn, null))\n"
+      "    val lb = if (leafBind) arrayOf(UsKtRuntime.BindEntry(4, leafHandler)) else emptyArray()\n"
+      "    var cur = UsKtRuntime.AlienVNode(4, leafKey, baseStyle, lp, lb, emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L)\n"
+      "    for (i in 1 until depth) {\n"
+      "      cur = UsKtRuntime.AlienVNode(1, 0L, baseStyle, emptyArray(), emptyArray(), arrayOf(UsKtRuntime.AlienVal.VNodeVal(cur)), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L)\n"
+      "    }\n"
+      "    return UsKtRuntime.AlienVal.VNodeVal(cur)\n"
+      "  }\n"
+      "  val deepCb = UsKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+      "    { _, _ -> mkDeepChain(251) }, null, null)\n"
+      "  UsKtStateHolder(cb = deepCb, profile = 2).use { h ->\n"
+      "    val fIds = h.javaClass.getDeclaredField(\"baseMountIds\").apply { isAccessible = true }\n"
+      "    val fNext = h.javaClass.getDeclaredField(\"nextMountId\").apply { isAccessible = true }\n"
+      "    val ids0 = fIds.get(h) as Map<*, *>\n"
+      "    check(ids0 is java.util.TreeMap<*, *> && ids0.size == 251 && ids0.keys.none { it is String } && (fNext.get(h) as Long) == 251L)\n"
+      "    @Suppress(\"UNCHECKED_CAST\") val sk0 = ids0.keys.map { it as Comparable<Any> }.sorted()\n"
+      "    for (i in 1 until sk0.size) check(sk0[i - 1].compareTo(sk0[i]) < 0)\n"
+      "    val u0 = h.snapshot.value.uiRevision\n"
+      "    for (step in 1..20) h.updateViewport(390f + step, 844f, 2f)\n"
+      "    check(h.snapshot.value.uiRevision == u0 && (fNext.get(h) as Long) == 251L)\n"
+      "    leafEn = 0; h.updateViewport(420f, 844f, 2f)\n"
+      "    check(h.snapshot.value.uiRevision == u0 + 1L && (fNext.get(h) as Long) == 251L)\n"
+      "    leafBind = true; h.updateViewport(421f, 844f, 2f)\n"
+      "    check(h.snapshot.value.uiRevision == u0 + 2L && (fNext.get(h) as Long) == 251L)\n"
+      "    leafHandler = 10L; h.updateViewport(422f, 844f, 2f)\n"
+      "    check(h.snapshot.value.uiRevision == u0 + 3L && (fNext.get(h) as Long) == 251L)\n"
+      "    leafKey = 2L; h.updateViewport(423f, 844f, 2f)\n"
+      "    check(h.snapshot.value.uiRevision == u0 + 4L && (fNext.get(h) as Long) == 252L)\n"
+      "    check(h.resetStore() == 0 && (fNext.get(h) as Long) == 251L)\n"
+      "    val uR = h.snapshot.value.uiRevision\n"
+      "    leafKey = 3L; h.updateViewport(424f, 844f, 2f)\n"
+      "    check(h.snapshot.value.uiRevision == uR + 1L && (fNext.get(h) as Long) == 252L)\n"
+      "  }\n"
+      "  // Cross-parent move of identically keyed leaf + 2000-node colliding-hash siblings (Comparable<MountKey> treeification)\n"
+      "  var underB = false\n"
+      "  val moveCb = UsKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+      "    { _, _ ->\n"
+      "      val lf = UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(4, 1L, baseStyle, emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+      "      val cA = UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 10L, baseStyle, emptyArray(), emptyArray(), if (underB) emptyArray() else arrayOf(lf), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+      "      val cB = UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 20L, baseStyle, emptyArray(), emptyArray(), if (underB) arrayOf(lf) else emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+      "      UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 0L, baseStyle, emptyArray(), emptyArray(), arrayOf(cA, cB), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+      "    }, null, null)\n"
+      "  UsKtStateHolder(cb = moveCb, profile = 2).use { h ->\n"
+      "    val u0 = h.snapshot.value.uiRevision\n"
+      "    underB = true; h.updateViewport(400f, 800f, 2f)\n"
+      "    check(h.snapshot.value.uiRevision == u0 + 1L)\n"
+      "  }\n"
+      "  val colKids = Array<UsKtRuntime.AlienVal>(2000) { i ->\n"
+      "    val k = ((i + 1).toLong() shl 32) or (i + 1).toLong()\n"
+      "    UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(4, k, baseStyle, emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+      "  }\n"
+      "  val colCb = UsKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+      "    { _, _ -> UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 0L, baseStyle, emptyArray(), emptyArray(), colKids, 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L)) }, null, null)\n"
+      "  UsKtStateHolder(cb = colCb, profile = 2).use { h ->\n"
+      "    val fIds = h.javaClass.getDeclaredField(\"baseMountIds\").apply { isAccessible = true }\n"
+      "    val ids = fIds.get(h) as Map<*, *>\n"
+      "    check(ids is java.util.TreeMap<*, *> && ids.size == 2001)\n"
+      "    @Suppress(\"UNCHECKED_CAST\") val sk = ids.keys.map { it as Comparable<Any> }.sorted()\n"
+      "    for (i in 1 until sk.size) check(sk[i - 1].compareTo(sk[i]) < 0)\n"
+      "    val u0 = h.snapshot.value.uiRevision\n"
+      "    h.updateViewport(401f, 800f, 2f)\n"
+      "    check(h.snapshot.value.uiRevision == u0)\n"
+      "  }\n"
+      "  // R19 Sol M1: shrink from 10,001 nodes to 1 node must swap baseMountIds/baseMountSig (no retained peak bucket array)\n"
+      "  var big = true\n"
+      "  val bigKids = Array<UsKtRuntime.AlienVal>(10000) { i ->\n"
+      "    UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(4, (i + 1).toLong(), baseStyle, emptyArray(), emptyArray(), emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+      "  }\n"
+      "  val shrinkCb = UsKtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+      "    { _, _ -> UsKtRuntime.AlienVal.VNodeVal(UsKtRuntime.AlienVNode(1, 0L, baseStyle, emptyArray(), emptyArray(), if (big) bigKids else emptyArray(), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L)) }, null, null)\n"
+      "  UsKtStateHolder(cb = shrinkCb, profile = 2).use { h ->\n"
+      "    val fIds = h.javaClass.getDeclaredField(\"baseMountIds\").apply { isAccessible = true }\n"
+      "    val fSig = h.javaClass.getDeclaredField(\"baseMountSig\").apply { isAccessible = true }\n"
+      "    val idsBig = fIds.get(h) as Map<*, *>\n"
+      "    val sigBig = fSig.get(h) as Map<*, *>\n"
+      "    check(idsBig is java.util.TreeMap<*, *> && idsBig.size == 10001 && sigBig.size == 10001)\n"
+      "    big = false\n"
+      "    for (step in 1..21) h.updateViewport(390f + step, 844f, 2f)\n"
+      "    val idsSmall = fIds.get(h) as Map<*, *>\n"
+      "    val sigSmall = fSig.get(h) as Map<*, *>\n"
+      "    check(idsSmall is java.util.TreeMap<*, *> && idsSmall.size == 1 && sigSmall.size == 1 && idsSmall !== idsBig && sigSmall !== sigBig)\n"
+      "  }\n}\n"))
+
+  ;; Verify R13 wildcard `_` fail-closed rejection and R17..R19 Kotlin MountKey O(N)/shrink + Swift pure-discard parity.
+  (def- check-w2-r13-wildcard-and-mountkey ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((us-bad-src (lines!
+                         "(struct State (n i64))" "(def init () (make-state 0))"
+                         "(def update ((s State) (ev Event)) (cons s nil))"
+                         "(def- mk-v ((_ (vec i64))) (let ((_ nil)) (v-vstack 0 _ (vec (v-text 1 (default-style) \"hi\")))))"
+                         "(def view ((s State)) (mk-v (vec -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 1)))"))
+           (_ (need (match (sw/aot-compile-swift-src us-bad-src (nc/make-swiftemitopts "UsBad" t nil 2 63))
+                      ((sw/SwiftErr _ _) t) (_ nil)) "r13 wildcard _ read rejected by Swift emitter"))
+           (_ (need (match (kt/aot-compile-kotlin-src us-bad-src (nc/make-kotlinemitopts "UsBad" "com.shake.usbad" t nil 2 63))
+                      ((kt/KotlinErr _ _) t) (_ nil)) "r13 wildcard _ read rejected by Kotlin emitter"))
+           (_ (match (fe/fe-compile us-bad-src)
+                ((fe/FeOk m) (need (nf/mf-has-flow? (nf/analyze-mir-features m))
+                                   "r13 analyze-mir-features must conservatively retain FlowBox on wildcard _ read"))
+                ((fe/FeErr _ _) (need nil "fe-compile us-bad-src"))))
+           (us-src (lines!
+                     "(struct State (n i64))" "(def init () (make-state 0))"
+                     "(def update ((s State) (ev Event)) (cons s nil))"
+                     "(def- mk-v ((_ (vec i64))) (let ((_ nil)) (v-vstack 0 (default-style) (vec (v-text 1 (default-style) \"hi\")))))"
+                     "(def view ((s State)) (mk-v (vec -1 -1 0 536870911 0 536870911 0 0 0 0 0 0 1 -1 3 0 255 1)))"))
+           (us-sw-main (lines!
+                         "@main struct UsSwMain {"
+                         "  @MainActor static func main() {"
+                         "    let s = UsSwStore(); precondition(s.snapshot.revision == 1 && s.initError == 0)"
+                         "  }"
+                         "}")))
+      (kt-run-holder-probe kotlinc java-bin (cat d "/us_kt") "UsKt" "com.shake.uskt" us-src t
+                           (kt-r13-uskt-main) "r13 underscore shadow parity")
+      (sw-run-noop-probe swiftc d "us_sw" "UsSw" us-src us-sw-main "r13 underscore shadow parity")
+      0))
+
+  ;; Verify R17 Swift noop key-0 lazy-row effKey persistence and R19 Kotlin MountKey aux listId distinction.
+  (def- check-w2-r17-r19-key0-aux ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (let ((k0-src (lines!
+                    "(struct State (n i64))" "(def init () -> State (make-State 0))"
+                    "(def update ((s State) (e Event)) (cons s nil))"
+                    "(def view ((s State)) (v-vstack 1 (default-style) (vec (v-lazy-list 2 (make-style -1 -1 0 536870911 0 536870911 0 0 0 0 0 1 1 -1 0 0 255 0) 42 50 640 2 4 0 0 0))))"
+                    "(def render-row ((s State) (lid i64) (idx i64)) (v-text 0 (default-style) (int->str idx)))"))
+          (k0-sw-main (cat
+                       "\n@main struct K0SwMain {\n  @MainActor static func main() {\n"
+                       "    let s = K0SwStore()\n"
+                       "    s.updateViewport(widthPt: 400, heightPt: 600, scale: 2)\n"
+                       "    let l0 = s.snapshot.mainRoot!.children[0]\n"
+                       "    precondition(l0.rowChildren.count == 17)\n"
+                       "    for i in 0..<l0.rowChildren.count { precondition(l0.rowChildren[i].vnode.key == 0 && l0.rowChildren[i].effKey == Int64(i)) }\n"
+                       "    let ids0 = l0.rowChildren.map { $0.wireId }\n"
+                       "    s.updateViewport(widthPt: 400, heightPt: 1000, scale: 2)\n"
+                       "    let l1 = s.snapshot.mainRoot!.children[0]\n"
+                       "    precondition(l1.rowChildren.count == 27 && l1.scrollGen == 1)\n"
+                       "    for i in 0..<ids0.count { precondition(l1.rowChildren[i].wireId == ids0[i] && l1.rowChildren[i].effKey == Int64(i)) }\n"
+                       "  }\n}\n"))
+          (k0-kt-main (cat
+                       "package com.shake.k0kt\nfun main() {\n"
+                       "  val b = K0KtKernel.callbacks(); val st = K0KtRuntime.AmLayoutStyle()\n"
+                       "  var lid = 42L\n"
+                       "  val cb = K0KtRuntime.KernelCallbacks(b.capMask, b.schemaDesc, b.schemaHash, b.strPool, b.entryInit, b.entryUpdate,\n"
+                       "    { _, _ ->\n"
+                       "      val ll = K0KtRuntime.AlienVal.VNodeVal(K0KtRuntime.AlienVNode(9, 2L, st, emptyArray(), emptyArray(), emptyArray(), 0L, lid, 50L, 640, 2, 4, false, 0L, 0L))\n"
+                       "      K0KtRuntime.AlienVal.VNodeVal(K0KtRuntime.AlienVNode(1, 1L, st, emptyArray(), emptyArray(), arrayOf(ll), 0L, 0L, 0L, 0, 0, 0, false, 0L, 0L))\n"
+                       "    }, null, b.entryRenderRow)\n"
+                       "  K0KtStateHolder(cb = cb, profile = 2).use { h ->\n"
+                       "    val fNext = h.javaClass.getDeclaredField(\"nextMountId\").apply { isAccessible = true }\n"
+                       "    val u0 = h.snapshot.value.uiRevision\n"
+                       "    check((fNext.get(h) as Long) == 2L)\n"
+                       "    lid = 99L; h.updateViewport(400f, 800f, 2f)\n"
+                       "    check(h.snapshot.value.uiRevision == u0 + 1L && (fNext.get(h) as Long) == 3L)\n"
+                       "  }\n}\n")))
+      (sw-run-noop-probe swiftc d "k0_sw" "K0Sw" k0-src k0-sw-main "r17 key-0 lazy row effKey persistence")
+      (kt-run-holder-probe kotlinc java-bin (cat d "/k0_kt") "K0Kt" "com.shake.k0kt" k0-src t k0-kt-main
+                           "r19 aux listId parity")
+      0))
+
+  ;; Verify Wave-2 Round-12..16 guarantees: multi-node work parity, inset propagation, wildcard `_` fail-closed,
+  ;; noop Compose RootView key(holder, me) + ViewModel-backed AppEntry Activity-recreation preservation, and
+  ;; empty-tree NilVal uiRevision parity.
+  (def check-wave2-r12-r16-probes ((d str) (swiftc str) (kotlinc str) (java-bin str)) -> i64 (!io !fs !fs-ro !exec)
+    (check-w2-r12-sw-work d swiftc)
+    (check-w2-r12-kt-compose d kotlinc java-bin)
+    (check-w2-r13-wildcard-and-mountkey d swiftc kotlinc java-bin)
+    (check-w2-r17-r19-key0-aux d swiftc kotlinc java-bin)
+    0))
