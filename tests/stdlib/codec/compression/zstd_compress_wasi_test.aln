@@ -1,0 +1,37 @@
+;;; All Zstandard compression levels in one context, small enough for the default WebAssembly memory. Built without tail
+;;; calls and with a small stack, it also shows that every encoder loop is a direct self call.
+(import zstd :as z)
+(import compress_bytes :as b)
+(import result :as r)
+
+;; Appends n pseudo-random bytes below `alpha`.
+(def- noise ((i i64) (n i64) (x i64) (alpha i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (let ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))) (noise (fx+ i 1) n y alpha (strbuf-push-byte! out (fxmod (fxshr y 12) alpha))))))
+
+;; Grows text-like data from short literals and copies.
+(def- mixed ((x i64) (n i64) (out !strbuf)) -> str
+  (let ((m (strbuf-len out)))
+    (if (fx>= m n) (sub (strbuf-to-str out) 0 n)
+      (let* ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)) (l (fx+ 1 (fxand (fxshr y 5) 31))))
+        (mixed y n (if (or (fx< m 100) (fx< (fxand (fxshr y 20) 7) 3)) (strbuf-push-byte! out (fx+ 32 (fxand (fxshr y 12) 63)))
+                     (strbuf-push-backref! out (fx+ 1 (fxmod (fxshr y 9) m)) l)))))))
+
+;; Copies the frame out of the context.
+(def- frame-of ((x &u8-vec)) -> str (bytes-from-tvec (z/cctx-output x) 0 (z/cctx-compressed-len x)))
+
+;; Round-trips s at levels lv to 19.
+(def- levels ((x z/CCtx) (s str) (lv i64) (label str)) -> z/CCtx
+  (if (fx> lv 19) x
+    (let* (((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) lv))
+           (ok (with-arena (match (z/decompress (frame-of x1)) ((r/Ok q) (equal q s)) ((r/Err _) nil)))))
+      (if ok (levels x1 s (fx+ lv 1) label) (error (cat "FAIL " label " L" (str lv)))))))
+
+;; Long runs, periods, noise and mixed data of more than one block each.
+(def main () -> str
+  (let* (((x1 z/CCtx) (levels (z/make-cctx 1) (mixed 5 200000 (strbuf-new 200100)) 1 "mixed"))
+         ((x2 z/CCtx) (levels x1 (b/repeat-byte 65 300000) 1 "run")) (seed (noise 0 257 9 256 (strbuf-new 257)))
+         ((x3 z/CCtx) (levels x2 (b/repeat-pattern seed 262144) 1 "period"))
+         ((x4 z/CCtx) (levels x3 (noise 0 140000 77 256 (strbuf-new 140000)) 1 "noise"))
+         ((x5 z/CCtx) (levels x4 (noise 0 140000 78 5 (strbuf-new 140000)) 1 "five letters")))
+    (if (fx> (z/cctx-compressed-len x5) 0) "ALL_TESTS_PASSED zstd_compress_wasi" "FAIL")))

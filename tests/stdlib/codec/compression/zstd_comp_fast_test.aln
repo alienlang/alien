@@ -1,0 +1,205 @@
+;;; Round trips, window and epoch guards, block fallbacks and fuzzing for Zstandard levels 1 to 3.
+;;; Every entry runs with --caps none. run_zstd_comp_fast_oracle.aln checks the same frames against the zstd CLI.
+(import compress.zstd_comp_fast :as f)
+(import compress.zstd_comp :as zc)
+(import compress.zstd_cctx :as c)
+(import zstd_opt_frame :as fr)
+(import zstd :as z)
+(import result :as res)
+(import compress_bytes :as b)
+
+;; Advances a 31-bit linear congruential generator.
+(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Uniform-enough draw in [0, n) from the generator's high bits.
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fxshr x 12) n))
+
+;; Decodes with the in-tree decoder and compares every byte.
+(def- decodes? ((frame str) (want str)) -> bool
+  (match (z/decompress frame) ((res/Ok got) (equal got want)) ((res/Err _) nil)))
+
+;; Raises with a label so a failure names its case.
+(def- must ((label str) (ok bool)) -> i64 (if ok 1 (error (cat "zstd_comp_fast: " label))))
+
+;; n incompressible bytes.
+(def- noise-loop ((n i64) (x i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (noise-loop (fx- n 1) (rnd x) (strbuf-push-byte! out (fxand (fxshr x 11) 255)))))
+
+;; n incompressible bytes from a seed.
+(def- noise ((n i64) (seed i64)) -> str (noise-loop n seed (strbuf-new n)))
+
+;; n copies of one byte.
+(def- run-of ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+;; Structured records with a counter, like service logs.
+(def- records-loop ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= (strbuf-len out) n) (sub (strbuf-to-str out) 0 n)
+    (records-loop (fx+ i 1) n
+                  (strbuf-push-str! out (cat "{\"ts\":" (str (fx+ 1700000000 i)) ",\"host\":\"edge-" (str (fxand (fx* i 7) 31))
+                                             "\",\"status\":" (str (fx+ 200 (fxand (rnd i) 3))) ",\"bytes\":" (str (fxand (rnd (fx+ i 9)) 65535)) "}\n")))))
+
+;; n bytes of structured records.
+(def- records ((n i64)) -> str (records-loop 0 n (strbuf-new (fx+ n 128))))
+
+;; Little-endian 64-bit counters with small steps, whose matches sit at distance 8.
+(def- column-loop ((i i64) (n i64) (v i64) (x i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (column-loop (fx+ i 1) n (fx+ v (fxand (fxshr x 9) 511)) (rnd x) (strbuf-push-u64! out v))))
+
+;; Copies the last frame out of a context.
+(def- frame-of ((x &u8-vec)) -> str (bytes-from-tvec (c/cctx-output x) 0 (c/cctx-compressed-len x)))
+
+;; Compresses s[lo..hi) with a new context.
+(def- fresh ((s str) (lo i64) (hi i64) (level i64) (ck bool)) -> str
+  (let (((x !u8-vec) (zc/compress-into-cctx-checksum! (zc/make-cctx level) s lo hi level ck))) (frame-of x)))
+
+;; Round-trips one input at levels 1 to 3 with and without checksum, within the advertised bound.
+(def- all-levels ((label str) (s str) (level i64)) -> i64
+  (if (fx> level 3) 1
+    (let* ((n (len s)) (a (fresh s 0 n level nil)) (c (fresh s 0 n level t)))
+      (must (cat label " L" (str level)) (and (decodes? a s) (decodes? c s) (fx= (len c) (fx+ (len a) 4))
+                                              (fx<= (len c) (zc/compress-bound n)) (equal (sub a 5 (len a)) (sub c 5 (len a)))))
+      (all-levels label s (fx+ level 1)))))
+
+;; Every length from 0 to n, which covers the header forms, raw blocks and the scanner's end guards.
+(def- lengths ((s str) (n i64)) -> i64
+  (if (fx< n 0) 1 (progn (all-levels (cat "length " (str n)) (sub s 0 n) 1) (lengths s (fx- n 1)))))
+
+;; Frames around the 256, 65792 and 1 MiB header boundaries and the 128 KiB block boundary.
+(def- boundaries ((s str) (xs (list i64))) -> i64
+  (if (null xs) 1 (progn (all-levels (cat "boundary " (str (car xs))) (sub s 0 (car xs)) 1) (boundaries s (cdr xs)))))
+
+;; Literal runs and matches long enough for the largest length codes, plus RLE and incompressible blocks.
+(def- shapes () -> i64
+  (let* ((r (noise 70000 5)) (txt (records 200000)))
+    (all-levels "run of one byte" (run-of 300000 65) 1)
+    (all-levels "run with a different last byte" (cat (run-of 131071 65) "x" (run-of 300 66) "y") 1)
+    (all-levels "literal run over 65536" (cat r (sub r 100 60000)) 1)
+    (all-levels "match over 65539" (cat (sub r 0 900) (run-of 130000 7) (sub r 0 900)) 1)
+    (all-levels "long periods" (cat (sub r 0 1000) (sub r 0 1000) (sub r 0 1000) (run-of 131072 0) (sub r 0 1000)) 1)
+    (all-levels "noise then text" (cat (noise 400000 77) txt) 1)
+    (all-levels "text then noise then text" (cat txt (noise 300000 78) txt) 1)
+    (all-levels "columns" (column-loop 0 40000 1000000 3 (strbuf-new 320000)) 1)))
+
+;; Replays every block of s against the decoder's rules, with distances limited to 1 MiB.
+(def- blocks-ok? ((x !u8-vec) (s str) (pos i64) (level i64) (r1 i64) (r2 i64) (r3 i64)) -> bool
+  (let* ((n (len s)) (e (b/min-size n (fx+ pos 131072))) ((x1 !u8-vec) (f/fast-match-block! x s 0 n pos e level)) (k (c/cctx-nseq x1)))
+    (cond ((not (fr/seqs-ok? x1 s 0 pos e 1048576 r1 r2 r3)) nil) ((fx= e n) t)
+          (t (let ((rp (fr/reps-after x1 0 k (cons r1 (cons r2 r3))))) (blocks-ok? (f/fast-commit-block! x1) s e level (car rp) (cadr rp) (cddr rp)))))))
+
+;; A copy just inside the 1 MiB window must be found and one just outside it must not be referenced.
+(def- window-guard ((level i64)) -> i64
+  (if (fx> level 3) 1
+    (let* ((p (noise 65536 9)) (near (cat p (run-of 917504 0) p)) (far (cat p (run-of 1048576 0) p (sub p 0 4096)))
+           (sn (fresh near 0 (len near) level t)) (sf (fresh far 0 (len far) level t))
+           (ok (blocks-ok? (f/fast-begin-frame! (f/fast-init! (c/cctx-new 64 (f/fast-tab-bytes)) t) 0 (len far)) far 0 level 1 4 8)))
+      (must (cat "near copy L" (str level)) (and (decodes? sn near) (fx< (len sn) 70000)))
+      (must (cat "far copy L" (str level)) (and (decodes? sf far) (fx> (len sf) 131072) ok))
+      (window-guard (fx+ level 1)))))
+
+;; Compresses the same input again and again in one context; every frame must equal a fresh context's frame.
+(def- reuse-loop ((c !u8-vec) (s str) (want str) (level i64) (i i64)) -> !u8-vec
+  (if (fx= i 0) c
+    (let* (((c1 !u8-vec) (zc/compress-into-cctx! c s 0 (len s) level)) (got (frame-of c1)))
+      (must (cat "context reuse L" (str level) " frame " (str i)) (equal got want))
+      (reuse-loop c1 s want level (fx- i 1)))))
+
+;; Reuse across different inputs and levels, and across the point where table positions wrap.
+(def- reuse () -> i64
+  (let* ((a (records 300000)) (b (cat (sub a 1000 90000) (noise 5000 3) (sub a 0 100000)))
+         (a1 (fresh a 0 (len a) 1 t)) (a3 (fresh a 0 (len a) 3 t)) (b2 (fresh b 0 (len b) 2 t))
+         ((x !u8-vec) (reuse-loop (reuse-loop (reuse-loop (zc/make-cctx 1) a a1 1 2) b b2 2 2) a a3 3 2))
+         ((x !u8-vec) (reuse-loop (f/fast-set-epoch! x 16000000) a a1 1 5)) ((x !u8-vec) (reuse-loop (f/fast-set-epoch! x 16600000) b b2 2 5))
+         ((x !u8-vec) (reuse-loop x a a3 3 1)))
+    (must "error stays clear" (equal (c/cctx-err x) ""))))
+
+;; Noise in which the first n runs of 20 bytes are each followed by 5 bytes from about 128 KiB earlier. The distances
+;; differ but share one offset code, so every lane of such a block is uniform.
+(def- planted ((prev str) (seed i64) (n i64)) -> str
+  (let ((r (noise 131072 seed)))
+    (cat (plant-loop prev r 0 n (strbuf-new 131072)) (sub r (fx* n 25) 131072))))
+
+;; Builds the planted prefix.
+(def- plant-loop ((prev str) (r str) (k i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= k n) (strbuf-to-str out)
+    (let ((p (fx* k 25)) (q (fx+ (fx* k 25) (fx+ 2 (fxmod k 3)))))
+      (plant-loop prev r (fx+ k 1) n (strbuf-push-str! (strbuf-push-str! out (sub r p (fx+ p 20))) (sub prev q (fx+ q 5)))))))
+
+;; A block whose sequences section announces RLE tables but loses to a raw block must not leave them repeatable.
+(def- dropped-tables () -> i64
+  (let* ((a (noise 131072 101)) (b (planted a 102 3)) (d (planted b 103 40)) (s (cat a b d)) (fr (fresh s 0 (len s) 3 t)))
+    (must "starts raw" (fx= (fxand (byte fr 9) 6) 0))
+    (must "dropped tables" (decodes? fr s))))
+
+;; A block that opens with a match at the carried repeat offset and continues with a period of 4 bytes. The second
+;; repeat offset the decoder holds is 1, so the period must not be coded as a repeat.
+(def- carried-offsets () -> i64
+  (let* ((n (noise 1000 55)) (b1 (b/repeat-pattern n 131072)) (m (sub n 73 100))
+         (s (cat b1 "!" m (sub m 23 27) (sub m 23 27) (noise 5000 56))))
+    (all-levels "carried repeat offsets" s 1)))
+
+;; A frame depends only on its bytes: slices far into a string must equal the frame of a copy.
+(def- slices ((s str) (lo i64) (level i64)) -> i64
+  (cond ((fx> level 3) 1)
+        ((fx> (fx+ lo 150000) (len s)) (slices s 3 (fx+ level 1)))
+        (t (let ((part (sub s lo (fx+ lo 150000))))
+             (let ((a (fresh s lo (fx+ lo 150000) level t)) (b (fresh part 0 150000 level t)))
+               (must (cat "slice at " (str lo)) (and (decodes? a part) (equal a b))))
+             (slices s (fx+ lo 70001) level)))))
+
+;; Fixtures and guards that finish quickly at every optimization level.
+(def main () -> str
+  (let ((s (records 1200000)))
+    (lengths (cat (sub s 0 60) (sub s 0 100)) 160)
+    (boundaries s (list 255 256 257 4095 4096 65791 65792 131071 131072 131073 131103 131104 262144 1048575 1048576 1048577))
+    (shapes)
+    (window-guard 1)
+    (dropped-tables)
+    (carried-offsets)
+    (reuse)
+    (slices (sub s 0 400000) 3 1)
+    (must "one-shot" (match (zc/compress-level s 2) ((res/Ok w) (equal w (fresh s 0 (len s) 2 t))) ((res/Err _) nil)))
+    "ALL_TESTS_PASSED"))
+
+;; One 17 MiB frame per level: positions pass 2^24 and the window slides through 136 blocks.
+(def large-frame () -> str
+  (let* ((unit (records 1000003)) (s (cat unit (noise 700001 4) unit unit unit unit unit unit unit unit unit unit unit unit unit unit unit unit (sub unit 5 600000))))
+    (must "over 16 MiB" (fx> (len s) 16777216))
+    (must "L1" (decodes? (fresh s 0 (len s) 1 t) s))
+    (must "L2" (decodes? (fresh s 0 (len s) 2 nil) s))
+    (must "L3" (decodes? (fresh s 0 (len s) 3 t) s))
+    "ALL_TESTS_PASSED"))
+
+;; Grows a random input from literal runs, back copies and byte runs.
+(def- fuzz-input ((n i64) (x i64) (alpha i64) (acc str)) -> str
+  (if (fx>= (len acc) n) acc
+    (let* ((k (pick x 4)) (y (rnd x)) (z (rnd y)) (m (fx+ 1 (pick y (if (fx= (pick z 9) 0) 400 24)))) (have (len acc)))
+      (fuzz-input n (rnd z) alpha
+                  (cat acc (cond ((fx= k 0) (noise m z))
+                                 ((and (fx= k 1) (fx> have 0)) (let ((at0 (pick z have))) (sub acc at0 (if (fx> (fx+ at0 m) have) have (fx+ at0 m)))))
+                                 ((and (fx= k 2) (fx> have 8)) (sub acc (fx- have (fx+ 1 (pick z 8))) have))
+                                 (t (run-of m (fx+ 97 (pick z alpha))))))))))
+
+;; Round-trips count random frames in one context, cycling through levels and checksum settings.
+(def- fuzz-loop ((c !u8-vec) (i i64) (count i64) (x i64)) -> i64
+  (if (fx>= i count) count
+    (let* ((n (if (fx= (fxmod i 50) 0) (pick x 9000) (pick x 1500))) (s (fuzz-input n (rnd x) (fx+ 1 (pick (rnd x) 26)) ""))
+           (level (fx+ 1 (fxmod i 3))) ((c1 !u8-vec) (zc/compress-into-cctx-checksum! c s 0 (len s) level (fx= (fxand i 1) 0))))
+      (must (cat "fuzz frame " (str i) " seed " (str x)) (and (equal (c/cctx-err c1) "") (decodes? (frame-of c1) s)))
+      (fuzz-loop c1 (fx+ i 1) count (rnd (fx+ x i))))))
+
+;; 30,000 random frames through one context whose table positions also wrap.
+(def fuzz () -> str
+  (must "fuzz count" (fx= (fuzz-loop (zc/make-cctx 1) 0 30000 20261226) 30000))
+  "ALL_TESTS_PASSED")
+
+;; Compresses the same input count times in one context and returns the last frame length.
+(def- steady-loop ((x !u8-vec) (s str) (level i64) (count i64)) -> i64
+  (if (fx= count 0) (c/cctx-compressed-len x) (steady-loop (zc/compress-into-cctx! x s 0 (len s) level) s level (fx- count 1))))
+
+;; 200 frames per level through three contexts. The runner caps ALLOC_BYTES, so any per-frame allocation fails it.
+(def steady-state () -> str
+  (let ((s (cat (records 90000) (noise 3000 8) (sub (noise 4000 8) 0 3000))))
+    (must "steady state" (and (fx> (steady-loop (zc/make-cctx 1) s 1 200) 0) (fx> (steady-loop (zc/make-cctx 2) s 2 200) 0)
+                              (fx> (steady-loop (zc/make-cctx 3) s 3 200) 0)))
+    "ALL_TESTS_PASSED"))

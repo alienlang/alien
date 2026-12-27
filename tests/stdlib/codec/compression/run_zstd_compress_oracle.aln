@@ -1,0 +1,57 @@
+#!/usr/bin/env alien-run
+;;; Live zstd interoperability. Binary data stays in strings and is compared byte for byte.
+(import sh :as sh)
+(import str :as s)
+
+;; Uses a bounded invocation for all external oracle commands.
+(def- run ((args (list str)) (input str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-timeout 20 nil args input))
+
+;; Calls Alien's frame encoder and checks the resulting bytes with the reference decoder.
+(def- alien-round ((zstd str) (bin str) (path str) (src str) (lv str) (threads str)) -> bool (!fs-ro !exec)
+  (let ((frame (run (list bin "--call" "oracle-encode" "--args" (cat "(" lv " " threads ")") "--file-arg" path "--raw") "")))
+    (and (fx= (at frame 0) 0) (fx> (len (at frame 1)) 0)
+         (let ((p (run (list zstd "-qdc") (at frame 1))))
+           (and (fx= (at p 0) 0) (equal (at p 1) src))))))
+
+;; Encodes with reference zstd and compares through the Alien decoder. zstd interprets level 0 as its default.
+(def- reference-round ((zstd str) (bin str) (path str) (wire-path str) (src str) (lv str)) -> bool (!fs !exec)
+  (let ((frame (run (list zstd "-qcf" (cat "-" lv) "--" path) "")))
+    (and (fx= (at frame 0) 0) (fx> (len (at frame 1)) 0) (bytes-write-file (at frame 1) wire-path 384)
+         (let ((p (run (list bin "--call" "oracle-decode" "--file-arg" wire-path "--file-arg" path "--raw") "")))
+           (and (fx= (at p 0) 0) (equal (at p 1) "ZSTD_ORACLE_OK"))))))
+
+;; Sweeps the CLI level and Alien serial and parallel encoder paths on one corpus.
+(def- levels ((zstd str) (bin str) (path str) (wire str) (src str) (kind i64) (lv i64)) -> bool (!io !fs !exec)
+  (if (fx> lv 19) t
+    (let ((label (str lv)))
+      (cond
+        ((not (alien-round zstd bin path src label "0"))
+         (print (cat "[FAIL] reusable Alien -> zstd corpus " (str kind) " level " label)) nil)
+        ((not (alien-round zstd bin path src label "4"))
+         (print (cat "[FAIL] parallel Alien -> zstd corpus " (str kind) " level " label)) nil)
+        ((not (reference-round zstd bin path wire src label))
+         (print (cat "[FAIL] zstd -> Alien corpus " (str kind) " level " label)) nil)
+        (t (levels zstd bin path wire src kind (fx+ lv 1)))))))
+
+;; Generates inputs with the pure test binary and reuses only two files in a private scratch directory.
+(def- corpora ((zstd str) (bin str) (path str) (wire str) (kind i64)) -> bool (!io !fs !exec)
+  (if (fx>= kind 10) t
+    (let* ((p (run (list bin "--call" "oracle-input" "--args" (cat "(" (str kind) ")") "--raw") ""))
+           (src (at p 1)))
+      (if (and (fx= (at p 0) 0) (bytes-write-file src path 384) (levels zstd bin path wire src kind 0))
+        (corpora zstd bin path wire (fx+ kind 1))
+        nil))))
+
+;; Prints the live version, checks both directions and fails closed if any comparison fails.
+(def- check ((zstd str) (bin str) (dir str)) -> i64 (!io !fs !exec)
+  (let ((v (run (list zstd "--version") "")))
+    (if (and (fx= (at v 0) 0) (corpora zstd bin (sh/path-join dir "reference-input") (sh/path-join dir "reference.zst") 0))
+      (progn (print (cat "ZSTD_LIVE_ORACLE_OK " (s/rstrip-nl (at v 1)))) 0)
+      1)))
+
+;; Expects absolute paths to the preflighted CLI, compiled test and unique scratch directory.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (fx= (len args) 3) (check (car args) (cadr args) (car (cddr args)))
+      (progn (print "usage: run_zstd_compress_oracle.aln ZSTD TEST-BIN SCRATCH") 2))))

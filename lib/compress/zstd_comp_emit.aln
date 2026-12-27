@@ -1,0 +1,121 @@
+;;; RFC 8878 block writer: turns the literals and sequence words of a parsed block into the smallest of a compressed,
+;;; RLE or raw block. It keeps the decoder's view of the entropy tables: a tree or table is repeated only when an
+;;; accepted block announced it.
+(module compress.zstd_comp_emit
+  (export emit-init! emit-begin-frame! emit-raw! emit-rle! emit-block! block-rle?)
+  (import compress.zstd_cctx :as ctx)
+  (import compress.zstd_huff_enc :as h)
+  (import compress.zstd_fse_enc :as f)
+
+  ;; Builds the constant tables of a new context.
+  (def emit-init! ((c !u8-vec)) -> !u8-vec (h/huff-reset! (f/fse-enc-init! c)))
+
+  ;; Forgets the tables of the previous frame.
+  (def emit-begin-frame! ((c !u8-vec)) -> !u8-vec (h/huff-reset! (f/fse-enc-reset! c)))
+
+  ;; True when s[p..end) repeats the byte before p.
+  (def block-rle? ((s str) (p i64) (end i64)) -> bool
+    (cond ((fx<= (fx+ p 8) end) (if (u64= (bytes-u64-at s p) (bytes-u64-at s (fx- p 1))) (block-rle? s (fx+ p 8) end) nil))
+          ((fx< p end) (if (fx= (byte s p) (byte s (fx- p 1))) (block-rle? s (fx+ p 1) end) nil))
+          (t t)))
+
+  ;; Writes the 3-byte block header at op: last flag, kind (0 raw, 1 RLE, 2 compressed) and size.
+  (def- block-header! ((c !u8-vec) (op i64) (last i64) (kind i64) (n i64)) -> !u8-vec
+    (let ((w (fxor last (fxor (fxshl kind 1) (fxshl n 3)))))
+      (u8-vec-set (u8-vec-set-u16 c op (fxand w 65535)) (fx+ op 2) (fxshr w 16))))
+
+  ;; Writes s[pos..end) as a raw block at the output cursor.
+  (def emit-raw! ((c !u8-vec) (s str) (pos i64) (end i64) (last i64)) -> !u8-vec
+    (let* ((op (ctx/cctx-op c)) (n (fx- end pos)) (p (fx+ op 3)))
+      (ctx/cctx-set-op! (ctx/copy-in! (block-header! c op last 0 n) p s pos end) (fx+ p n))))
+
+  ;; Writes n copies of byte b as an RLE block at the output cursor.
+  (def emit-rle! ((c !u8-vec) (b i64) (n i64) (last i64)) -> !u8-vec
+    (let ((op (ctx/cctx-op c)))
+      (ctx/cctx-set-op! (u8-vec-set (block-header! c op last 1 n) (fx+ op 3) b) (fx+ op 4))))
+
+  ;; Literal section kinds.
+  (defmacro kind-raw () 0)
+  ;; One repeated byte.
+  (defmacro kind-rle () 1)
+  ;; Huffman-coded with a new tree.
+  (defmacro kind-fresh () 2)
+  ;; Huffman-coded with the committed tree.
+  (defmacro kind-repeat () 3)
+  ;; Already written with the committed tree.
+  (defmacro kind-done () 7)
+
+  ;; Packs a literal plan: section kind | estimated section bytes << 3.
+  (defmacro plan (kind size) `(fxor ,kind (fxshl ,size 3)))
+
+  ;; Header and jump table of a coded section with n literals.
+  (defmacro coded-overhead (n) `(cond ((fx< ,n 1024) 4) ((fx< ,n 16384) 14) (t 15)))
+
+  ;; Bytes of a raw section with n literals.
+  (defmacro raw-size (n) `(fx+ ,n (cond ((fx< ,n 32) 1) ((fx< ,n 4096) 2) (t 3))))
+
+  ;; Plans the cheapest section for n counted literals. A committed tree that codes them within 1/64 of their entropy
+  ;; plus the least a new tree header costs is taken without planning a new one. Literals whose entropy leaves no room
+  ;; for a tree stay raw.
+  (def- plan-counted! ((c !u8-vec) (n i64)) -> !u8-vec
+    (let* ((over (coded-overhead n)) (rb (h/huff-repeat-bits c)) (rep (if (fx< rb 0) 1048576 (fx+ over (fxshr rb 3))))
+           (most (fx- (raw-size n) (fx+ 2 (fxshr n 6)))) (hb (h/huff-entropy-bits c n)))
+      (cond ((fx>= (fx+ (fxshr hb 3) (fx+ over 24)) most) (put-plan! c (plan (kind-raw) (raw-size n))))
+        ((and (fx< rep most) (fx<= rb (fx+ hb (fx+ 240 (fxshr rb 6)))))
+        (put-plan! c (plan (kind-repeat) rep)))
+        (t (let* (((c1 !u8-vec) (h/huff-plan! c)) (tree (h/huff-plan-tree-size c1))
+               (fresh (if (fx= tree 0) 1048576 (fx+ (fx+ over tree) (fxshr (h/huff-plan-bits c1) 3)))))
+          (put-plan! c1 (cond ((fx>= (if (fx<= rep fresh) rep fresh) most) (plan (kind-raw) (raw-size n)))
+                              ((fx<= rep fresh) (plan (kind-repeat) rep)) (t (plan (kind-fresh) fresh)))))))))
+
+  ;; Counts the literals and plans their section, leaving the plan in the end slot. Short runs are not worth a tree, a
+  ;; flat histogram cannot be compressed, and `quick` first tests both ends of long runs for noise: above 7.8 bits per
+  ;; byte they stay raw.
+  (def- plan-literals! ((c !u8-vec) (n i64) (quick bool)) -> !u8-vec
+    (if (fx< n 32) (put-plan! c (plan (kind-raw) (raw-size n)))
+      (let* ((big (and quick (fx>= n 16384))) ((ca !u8-vec) (if big (h/huff-sample! c n 0) c)) (n1 (and big (fx> (h/huff-entropy-bits ca 4096) 31948)))
+             ((cb !u8-vec) (if n1 (h/huff-sample! ca n 1) ca)))
+        (if (and n1 (fx> (h/huff-entropy-bits cb 4096) 31948)) (put-plan! cb (plan (kind-raw) (raw-size n)))
+          (let* (((c1 !u8-vec) (h/huff-histogram! cb n)) (top (h/huff-max-count c1)))
+            (cond ((fx= top n) (put-plan! c1 (plan (kind-rle) 4)))
+                  ((fx<= top (fx+ (fxshr n 7) 4)) (put-plan! c1 (plan (kind-raw) (raw-size n))))
+                  (t (plan-counted! c1 n))))))))
+
+  ;; Stores a literal plan where the caller reads it.
+  (def- put-plan! ((c !u8-vec) (p i64)) -> !u8-vec (u8-vec-set-u32 c (ctx/slot-end) p))
+
+  ;; Tries the committed tree without counting first. The section is taken when it needs at most 1/32 more bits per
+  ;; literal than on the literals the tree was made for, or on up to 1,024 literals when it saves an eighth of them.
+  ;; That leaves the plan (kind-done) with its size.
+  (def- try-repeat! ((c !u8-vec) (n i64) (op i64)) -> !u8-vec
+    (let* (((c1 !u8-vec) (h/huff-put-repeat! c n op)) (e (ctx/cctx-end c1)) (size (fx- e op)) (cost (h/huff-repeat-cost c1)))
+      (put-plan! c1 (if (or (fx= e 0) (fx> (fx* size 8192) (fx* n (if (fx<= n 1024) 7168 (fx+ cost (fxshr cost 5)))))) 0 (plan (kind-done) size)))))
+
+  ;; Writes the planned literals section at op.
+  (def- put-literals! ((c !u8-vec) (n i64) (op i64) (kind i64)) -> !u8-vec
+    (cond ((fx= kind (kind-fresh)) (h/huff-put-fresh! c n op))
+          ((fx= kind (kind-repeat)) (h/huff-put-repeat! c n op))
+          (t (h/huff-put-plain! c n op (fx= kind (kind-rle))))))
+
+  ;; Writes the parsed block s[pos..end) at the output cursor as a compressed block, or raw when that is not smaller.
+  ;; A raw block drops the FSE tables, whose lanes prepare! has already overwritten, but keeps the committed tree.
+  ;; `quick` favors repeated tables over the last bytes of size.
+  ;; cctx-end is nonzero only for a compressed block, so the caller knows whether the decoder saw the sequences.
+  (def emit-block! ((c !u8-vec) (s str) (pos i64) (end i64) (last i64) (quick bool)) -> !u8-vec
+    (let* ((n (fx- end pos)) (k (ctx/cctx-lit-len c)) (nseq (ctx/cctx-nseq c)) (op (ctx/cctx-op c)) (p (fx+ op 3))
+           (gain (fx+ 2 (fxshr n 7)))
+           ((ca !u8-vec) (if (and quick (fx>= k 32) (fx< (fx+ (fx* k (h/huff-repeat-cost c)) 1048576) (fxshl k 13))) (try-repeat! c k p) (put-plan! c 0)))
+           ((c1 !u8-vec) (if (fx= (ctx/cctx-end ca) 0) (plan-literals! ca k quick) ca)) (lp (ctx/cctx-end c1)) (kind (fxand lp 7)) (ls (fxshr lp 3))
+           ((c2 !u8-vec) (if (fx= nseq 0) c1 (f/fse-enc-prepare! c1 nseq (if quick 1 0))))
+           (est (fx+ ls (if (fx= nseq 0) 1 (f/fse-enc-size-hint c2)))))
+      (if (or (fx>= (fx+ est gain) n) (and (fx> nseq 0) (fx< (f/fse-enc-status c2) 0))) (reject! c2 s pos end last)
+        (let* (((c3 !u8-vec) (if (fx= kind (kind-done)) (put-plan! c2 (fx+ p ls)) (put-literals! c2 k p kind))) (lend (ctx/cctx-end c3)))
+          (if (fx= lend 0) (reject! c3 s pos end last)
+            (let* (((c4 !u8-vec) (f/fse-enc-write! c3 nseq lend (fx+ p n))) (e (ctx/cctx-end c4)) (size (fx- e p)))
+              (if (or (fx= e 0) (fx>= size n)) (reject! c4 s pos end last)
+                (let (((c5 !u8-vec) (ctx/cctx-set-op! (block-header! c4 op last 2 size) e)))
+                  (if (fx= kind (kind-fresh)) (h/huff-commit-tree! c5 k) c5)))))))))
+
+  ;; Falls back to a raw block and clears cctx-end.
+  (def- reject! ((c !u8-vec) (s str) (pos i64) (end i64) (last i64)) -> !u8-vec
+    (u8-vec-set-u32 (emit-raw! (f/fse-enc-reset! c) s pos end last) (ctx/slot-end) 0)))

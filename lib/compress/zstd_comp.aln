@@ -1,0 +1,186 @@
+;;; Allocation-free Zstandard frame encoder for levels 1 to 19. Each block runs one match finder and one entropy stage:
+;;;   levels 1 to 3    compress.zstd_comp_fast (single and double hash)
+;;;   levels 4 to 9    compress.zstd_comp_lazy (hash buckets with lookahead)
+;;;   levels 10 to 12  the same with a denser index, or the trees of compress.zstd_comp_opt for data with long matches
+;;;   levels 13 to 19  compress.zstd_comp_opt (rows and trees, lazy up to 15 and optimal from 16)
+;;;   all levels       compress.zstd_comp_emit (Huffman literals, FSE sequences, raw and RLE fallback)
+;;; A frame depends only on its bytes and level, never on what the context encoded before.
+(module compress.zstd_comp
+  (export compress compress-level compress-bound make-cctx compress-into-cctx! compress-into-cctx-checksum!
+          encode-frame encode-span clamp-level)
+  (import compress_bytes :as b)
+  (import compress.zstd_cctx :as c)
+  (import compress.zstd_comp_emit :as e)
+  (import compress.zstd_comp_fast :as fast)
+  (import compress.zstd_comp_lazy :as lazy)
+  (import compress.zstd_comp_opt :as opt)
+  (import result :as res)
+
+  ;; Maps any integer to a supported level: 0 and negative values select the default 3, and values above 19 select 19.
+  (def clamp-level ((level i64)) -> i64 (cond ((fx<= level 0) 3) ((fx> level 19) 19) (t level)))
+
+  ;; Upper bound on the frame size for `n` input bytes: header, one 3-byte header per block, checksum.
+  (def compress-bound ((n i64)) -> i64
+    (if (or (fx< n 0) (fx> n 67108864)) 0
+      (fx+ (fx+ n 14) (fx* 3 (if (fx= n 0) 1 (fxshr (fx+ n 131071) 17))))))
+
+  ;; Match-table bytes of a level for frames of n bytes.
+  (def- level-tab-bytes ((lv i64) (n i64)) -> i64
+    (cond ((fx<= lv 3) (fast/fast-tab-bytes)) ((fx<= lv 9) (lazy/lazy-tab-bytes lv n)) ((fx>= lv 13) (opt/opt-tab-bytes lv n))
+          (t (let ((a (lazy/lazy-tab-bytes lv n)) (b (opt/opt-tab-bytes lv n))) (if (fx< a b) b a)))))
+
+  ;; Largest match distance of a level.
+  (def- level-window ((lv i64)) -> i64 (cond ((fx<= lv 3) 1048576) ((fx<= lv 9) (lazy/lazy-window lv)) (t 8388608)))
+
+  ;; Match finders. Levels 10 to 12 start every frame with the lazy one.
+  (defmacro by-fast () 1)
+  ;; compress.zstd_comp_lazy.
+  (defmacro by-lazy () 2)
+  ;; compress.zstd_comp_opt.
+  (defmacro by-opt () 3)
+
+  ;; Names the match finder and its table layout, so that a context is cleared only when they change.
+  (def- layout-id ((by i64) (lv i64) (n i64)) -> i64
+    (if (fx= by (by-fast)) 1 (fxor by (fxshl (fxor lv (fxshl (fxshr (level-tab-bytes lv n) 6) 5)) 2))))
+
+  ;; Match finder that owns the tables.
+  (defmacro finder (c) `(fxand (c/cctx-owner ,c) 3))
+
+  ;; Prepares the tables of match finder `by` for the frame s[lo..hi), taking them over from another layout if
+  ;; necessary.
+  (def- begin-with! ((c !u8-vec) (by i64) (lo i64) (hi i64) (lv i64)) -> !u8-vec
+    (let* ((n (fx- hi lo)) (id (layout-id by lv n)) (clean (fx= (c/cctx-owner c) 0))
+           ((c1 !u8-vec)
+            (cond ((fx= (c/cctx-owner c) id) c)
+                  ((fx= by (by-fast)) (fast/fast-init! c clean)) ((fx= by (by-lazy)) (lazy/lazy-init! c lv n clean)) (t (opt/opt-init! c))))
+           ((c2 !u8-vec) (c/cctx-set-scan! (c/cctx-set-owner! c1 id) 0 0)))
+      (cond ((fx= by (by-fast)) (fast/fast-begin-frame! c2 lo n)) ((fx= by (by-lazy)) (lazy/lazy-begin-frame! c2 lo n))
+            (t (opt/opt-begin-frame! c2 lv lo hi (level-window lv))))))
+
+  ;; Prepares the match tables for one frame.
+  (def- begin-match! ((c !u8-vec) (lo i64) (hi i64) (lv i64)) -> !u8-vec
+    (begin-with! c (cond ((fx<= lv 3) (by-fast)) ((fx<= lv 12) (by-lazy)) (t (by-opt))) lo hi lv))
+
+  ;; Parses block s[pos..end) of frame s[lo..hi) into the shared sequence and literal regions. At levels 10 to 12 the
+  ;; tree parser takes over for good once a block turns out to consist of long matches: at once for the first block of a
+  ;; frame, and from the next block on otherwise.
+  (def- match-block! ((c !u8-vec) (s str) (lo i64) (hi i64) (pos i64) (end i64) (lv i64)) -> !u8-vec
+    (cond ((fx= (finder c) (by-fast)) (fast/fast-match-block! c s lo hi pos end lv))
+          ((fx= (finder c) (by-opt)) (opt/opt-parse-block! c s pos end))
+          ((fx< lv 10) (lazy/lazy-block! c s lo hi pos end))
+          ((and (fx> pos lo) (fx>= (fx- hi pos) 65536) (long-matches? c 131072))
+           (let* ((r1 (lazy/lazy-rep c 0)) (r2 (lazy/lazy-rep c 1)) (r3 (lazy/lazy-rep c 2)))
+             (opt/opt-parse-block! (opt/opt-set-reps! (begin-with! c (by-opt) pos hi lv) r1 r2 r3) s pos end)))
+          (t (let (((c1 !u8-vec) (lazy/lazy-block! c s lo hi pos end)))
+               (if (and (fx= pos lo) (fx>= (fx- end pos) 65536) (long-matches? c1 (fx- end pos)))
+                 (opt/opt-parse-block! (begin-with! c1 (by-opt) lo hi lv) s pos end) c1)))))
+
+  ;; True when the last block, of n bytes, was parsed into sequences of more than 28 bytes on average, in which case
+  ;; trees find longer matches than hash buckets do. A block of only a few huge matches does not need them, and a parser
+  ;; that takes over inside a frame would not know where the data came from.
+  (def- long-matches? ((c &u8-vec) (n i64)) -> bool
+    (let ((k (c/cctx-nseq c))) (and (fx>= (fx* k 128) n) (fx< (fx* k 28) n) (fx< (fx* (c/cctx-lit-len c) 2) n))))
+
+  ;; Keeps the repeat offsets of an accepted block, or restores the ones the decoder still holds.
+  (def- settle-reps! ((c !u8-vec) (seen bool)) -> !u8-vec
+    (cond ((fx= (finder c) (by-fast)) (if seen (fast/fast-commit-block! c) c)) (seen c)
+          ((fx= (finder c) (by-lazy)) (lazy/lazy-undo-reps! c)) (t (opt/opt-restore-reps! c))))
+
+  ;; Encodes block s[pos..end). The optimal parser prices each block from the ones before it, so it parses even a run.
+  (def- put-block! ((c !u8-vec) (s str) (lo i64) (hi i64) (pos i64) (end i64) (lv i64)) -> !u8-vec
+    (let* ((n (fx- end pos)) (last (if (fx= end hi) 1 0)) (run (and (fx> n 3) (e/block-rle? s (fx+ pos 1) end))))
+      (cond
+        ((and run (or (fx< lv 13) (fx= last 1))) (e/emit-rle! c (byte s pos) n last))
+        ((fx< n 24) (e/emit-raw! c s pos end last))
+        (t
+         (let (((c1 !u8-vec) (match-block! c s lo hi pos end lv)))
+           (if run (settle-reps! (e/emit-rle! c1 (byte s pos) n last) nil)
+             (let* (((c2 !u8-vec) (e/emit-block! c1 s pos end last (fx<= lv 4))) (seen (fx> (c/cctx-end c2) 0)))
+               (settle-reps! c2 seen))))))))
+
+  ;; Encodes s[pos..hi) in blocks of up to 128 KiB. An empty frame has one empty block.
+  (def- put-blocks! ((c !u8-vec) (s str) (lo i64) (hi i64) (pos i64) (lv i64)) -> !u8-vec
+    (let* ((end (b/min-size hi (fx+ pos 131072))) ((c1 !u8-vec) (put-block! c s lo hi pos end lv)))
+      (if (fx= end hi) c1 (put-blocks! c1 s lo hi end lv))))
+
+  ;; Writes the magic number and the shortest frame header for n content bytes at the output start. Frames that fit in
+  ;; the window form a single segment.
+  (def- frame-header! ((c !u8-vec) (n i64) (win i64) (ck i64)) -> !u8-vec
+    (let* ((op (c/cctx-out-start c)) (fd (fx+ op 4)) ((c1 !u8-vec) (u8-vec-set-u32 c op 4247762216)))
+      (cond
+        ((fx< n 256) (c/cctx-set-op! (u8-vec-set-u16 c1 fd (fxor (fxor 32 ck) (fxshl n 8))) (fx+ op 6)))
+        ((fx< n 65792) (c/cctx-set-op! (u8-vec-set-u16 (u8-vec-set c1 fd (fxor 96 ck)) (fx+ op 5) (fx- n 256)) (fx+ op 7)))
+        ((fx<= n win) (c/cctx-set-op! (u8-vec-set-u32 (u8-vec-set c1 fd (fxor 160 ck)) (fx+ op 5) n) (fx+ op 9)))
+        (t (let ((wd (fxshl (fx- 53 (i64-clz win)) 3)))
+             (c/cctx-set-op! (u8-vec-set-u32 (u8-vec-set-u16 c1 fd (fxor (fxor 128 ck) (fxshl wd 8))) (fx+ op 6) n) (fx+ op 10)))))))
+
+  ;; Encodes the frame s[lo..hi) into a large enough context and returns with its end at the output cursor.
+  (def- put-frame! ((c !u8-vec) (s str) (lo i64) (hi i64) (lv i64) (checksum bool)) -> !u8-vec
+    (let* ((n (fx- hi lo)) ((c1 !u8-vec) (frame-header! c n (level-window lv) (if checksum 4 0)))
+           ((c2 !u8-vec) (put-blocks! (e/emit-begin-frame! (begin-match! c1 lo hi lv)) s lo hi lo lv))
+           ((c3 !u8-vec) (if (fx= (finder c2) (by-opt)) c2 (fast/fast-end-frame! c2 n))) (op (c/cctx-op c3)))
+      (if checksum (c/cctx-set-op! (u8-vec-set-u32 c3 op (bytes-xxh64-low s lo hi 0)) (fx+ op 4)) c3)))
+
+  ;; Reserves a context for frames of n bytes at a level.
+  (def- new-cctx ((out i64) (tab i64)) -> !u8-vec (e/emit-init! (c/cctx-new out tab)))
+
+  ;; Creates a reusable context at a level hint. The input size determines the first growth.
+  (def make-cctx ((level i64)) -> c/CCtx (new-cctx 64 (level-tab-bytes (clamp-level level) 0)))
+
+  ;; Grows the output and table capacities independently; a smaller frame never shrinks them.
+  (def- ensure-cctx ((c c/CCtx) (n i64) (lv i64)) -> c/CCtx
+    (let ((out (compress-bound n)) (tab (level-tab-bytes lv n)))
+      (if (not (c/cctx-valid? c)) (new-cctx out tab)
+        (let ((cap (c/cctx-out-cap c)) (tab0 (c/cctx-tab-bytes c)))
+          (if (and (fx<= out cap) (fx<= tab tab0)) c
+            (new-cctx (cond ((fx<= out cap) cap) ((fx> out (fxshl cap 1)) out) (t (b/min-size (fxshl cap 1) 67110414)))
+                      (if (fx> tab tab0) tab tab0)))))))
+
+  ;; Compresses [lo,hi) and publishes only a complete frame. With adequate workspace, this allocates nothing.
+  ;; A false checksum flag omits the XXH64 trailer; subsequent default calls still include it.
+  (def compress-into-cctx-checksum! ((c c/CCtx) (s str) (lo i64) (hi i64) (level i64) (checksum bool)) -> c/CCtx
+    (cond
+      ((or (fx< lo 0) (fx< hi lo) (fx> hi (len s))) (c/cctx-fail! (if (c/cctx-valid? c) c (make-cctx 3)) 1))
+      ((fx> (fx- hi lo) 67108864) (c/cctx-fail! (if (c/cctx-valid? c) c (make-cctx 3)) 2))
+      (t (let* ((lv (clamp-level level)) ((c1 c/CCtx) (ensure-cctx c (fx- hi lo) lv))
+                ((c2 c/CCtx) (put-frame! c1 s lo hi lv checksum)) (n (frame-len c2)))
+           (if (fx> n 67108864) (c/cctx-fail! c2 2) (c/cctx-finish! c2 n))))))
+
+  ;; The default reusable encoder always emits the RFC 8878 content checksum.
+  (def compress-into-cctx! ((c c/CCtx) (s str) (lo i64) (hi i64) (level i64)) -> c/CCtx
+    (compress-into-cctx-checksum! c s lo hi level t))
+
+  ;; Length of the frame that ends at the output cursor.
+  (def- frame-len ((c &u8-vec)) -> i64 (fx- (c/cctx-op c) (c/cctx-out-start c)))
+
+  ;; Copies that frame without transferring ownership of the context that will encode the next one.
+  (def- frame-str ((c &u8-vec)) -> str
+    (let ((n (frame-len c))) (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 c (c/cctx-out-start c) n) 0 n)))
+
+  ;; Reserves a context for one or more frames of up to n bytes.
+  (def- cctx-for ((n i64) (lv i64)) -> !u8-vec (new-cctx (compress-bound n) (level-tab-bytes lv n)))
+
+  ;; Encodes one bounded frame for the parallel encoder.
+  (def encode-frame ((s str) (lo i64) (hi i64) (level i64)) -> str
+    (let* ((lv (clamp-level level)) ((c !u8-vec) (put-frame! (cctx-for (fx- hi lo) lv) s lo hi lv t))) (frame-str c)))
+
+  ;; Reuses one workspace for all bounded frames assigned to a parallel worker.
+  (c/def-comp-runner encode-span-loop ((s str) (p i64) (hi i64) (fsz i64) (lv i64)) -> str
+    ((c !u8-vec) (acc !strbuf))
+    (fx>= p hi) (strbuf-to-str acc)
+    ((end (b/min-size hi (fx+ p fsz))) ((c1 !u8-vec) (put-frame! c s p end lv t)) (frame (frame-str c1)))
+    (s end hi fsz lv c1 (strbuf-push-str! acc frame)))
+
+  ;; Sizes a worker's workspace to its largest frame, independently of the number of frames assigned.
+  (def encode-span ((s str) (lo i64) (hi i64) (fsz i64) (level i64)) -> str
+    (let ((n (b/min-size fsz (fx- hi lo))) (lv (clamp-level level)))
+      (encode-span-loop s lo hi fsz lv (cctx-for n lv) (strbuf-new (fx+ 64 (fxshr n 1))))))
+
+  ;; Encodes one checksummed frame.
+  (def compress-level ((s str) (level i64)) -> (res/Result str str)
+    (if (fx> (len s) 67108864) (res/Err (b/limit-message 67108864))
+      (let* ((n (len s)) (lv (clamp-level level)) ((c !u8-vec) (put-frame! (cctx-for n lv) s 0 n lv t)))
+        (if (fx> (frame-len c) 67108864) (res/Err (b/limit-message 67108864)) (res/Ok (frame-str c))))))
+
+  ;; Uses the default level 3 with a content checksum.
+  (def compress ((s str)) -> (res/Result str str) (compress-level s 3)))

@@ -1,0 +1,61 @@
+#!/usr/bin/env alien-run
+;;; Live zstd CLI checks for the levels 10-19 matcher. The codec ELF always compiles with --caps none.
+;;; Usage: run_zstd_comp_opt_oracle.aln ALIEN WORKDIR [CORPUS_BYTES]
+(import sh :as sh)
+(import str :as s)
+(import crypto :as crypto)
+(import zstd_opt_frame :as fr)
+(import result :as res)
+
+;; One encode job: a label, a level and its input.
+(struct Job (label str) (level i64) (plain str))
+
+;; Every corpus at levels 10, 12, 16 and 19.
+(def- corpus-jobs ((names (list str)) (levels (list i64)) (n i64) (acc (list Job))) -> (list Job)
+  (cond ((null names) (reverse acc))
+        ((null levels) (corpus-jobs (cdr names) (list 10 12 16 19) n acc))
+        (t (corpus-jobs names (cdr levels) n (cons (make-job (cat (car names) " L" (str (car levels))) (car levels) (fr/corpus (car names) n)) acc)))))
+
+;; Strips the string quotes of --call and decodes the hex frame.
+(def- frame-of ((text str)) -> (res/Result str str)
+  (let* ((z (s/trim text)) (n (len z)))
+    (if (and (fx> n 2) (fx= (byte z 0) 34) (fx= (byte z (fx- n 1)) 34)) (crypto/hex-decode (sub z 1 (fx- n 1))) (res/Err "not a string"))))
+
+;; Encodes each job, decodes it with the zstd CLI and requires the same frame digest in every mode.
+(def- run-jobs ((xs (list Job)) (label str) (cmd (list str)) (dir str) (zstd str) (first bool) (k i64)) -> bool (!io !fs !fs-ro !exec)
+  (if (null xs) (progn (print (cat "[PASS] " label ": " (str k) " frames decoded by zstd and zstd/decompress")) t)
+    (let* ((j (car xs)) (src (job-plain j)) (path (sh/path-join dir "opt-job")) (sum (sh/path-join dir (cat "opt-sha-" (str k))))
+           (_w (bytes-write-file (cat (bytes-byte (job-level j)) src) path 384))
+           (r (sh/exec-timeout 120 nil (append cmd (list "--call" "oracle-encode" "--file-arg" path)) "")))
+      (match (if (fx= (at r 0) 0) (frame-of (at r 1)) (res/Err (at r 2)))
+        ((res/Err e) (progn (print (cat "[FAIL] " label " " (job-label j) ": " e)) nil))
+        ((res/Ok f)
+         (let* ((d (sh/exec-timeout 60 nil (list zstd "-dc") f)) (h (sha256 f)))
+           (cond ((not (and (fx= (at d 0) 0) (equal (at d 1) src)))
+                  (progn (print (cat "[FAIL] " label " " (job-label j) ": zstd -dc " (at d 2))) nil))
+                 ((not (if first (bytes-write-file h sum 384) (equal h (read-file sum))))
+                  (progn (print (cat "[FAIL] " label " " (job-label j) ": frame differs from -O1")) nil))
+                 (t (run-jobs (cdr xs) label cmd dir zstd first (fx+ k 1))))))))))
+
+;; Builds the pure test at one optimization level.
+(def- build ((alien str) (mode str) (bin str)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 120 nil (list alien mode "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                                       "tests/stdlib/codec/compression/zstd_comp_opt_test.aln" "--bin" bin) "")))
+    (if (fx= (at r 0) 0) t (progn (print (cat "[FAIL] build " mode ": " (at r 1) (at r 2))) nil))))
+
+;; Runs the three native modes over the corpora, then one frame longer than 16 MiB per parser.
+(def- run-all ((alien str) (dir str) (zstd str) (n i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((o1 (sh/path-join dir "opt-o1")) (o2 (sh/path-join dir "opt-o2")) (jobs (corpus-jobs (fr/corpus-names) (list 10 12 16 19) n nil))
+         (long (fr/corpus "json" 18000000)))
+    (and (build alien "-O1" o1) (build alien "-O2" o2)
+         (run-jobs jobs "-O1" (list o1) dir zstd t 0) (run-jobs jobs "-O2" (list o2) dir zstd nil 0)
+         (run-jobs jobs "-O2 GC64K" (list o2 "--gc-size" "65536") dir zstd nil 0)
+         (run-jobs (list (make-job "18 MB L10" 10 long) (make-job "18 MB L16" 16 long)) "-O2 past 16 MiB" (list o2) dir zstd t 0))))
+
+;; Fails closed on any mismatch and reports a missing zstd CLI as a skip.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((a (cdr (sys-argv))) (zstd (sh/which "zstd")))
+    (cond ((or (null a) (null (cdr a))) (progn (print-err "usage: run_zstd_comp_opt_oracle.aln ALIEN WORKDIR [CORPUS_BYTES]") 2))
+          ((not (stringp zstd)) (progn (print "[SKIP] zstd live oracle: zstd not found") (print "ZSTD_COMP_OPT_ORACLE_OK (SKIPPED)") 0))
+          ((run-all (car a) (cadr a) zstd (if (null (cddr a)) 1048576 (int (car (cddr a))))) (progn (print "ZSTD_COMP_OPT_ORACLE_OK") 0))
+          (t 1))))

@@ -1,0 +1,90 @@
+#!/usr/bin/env alien-run
+;;; Runs every native gate of the Zstandard compressor: the public API suite with its size limit and allocation checks, the
+;;; suites of the three match finders, their frames decoded by the reference zstd tool, and the optimizer notes of the
+;;; innermost loops. Usage: run_zstd_compress.aln ALIEN SCRATCH
+(import sh :as sh)
+(import str :as s)
+
+;; Directory of the suites.
+(def- suites () -> str "tests/stdlib/codec/compression/")
+
+;; True when a line of `out` is the marker, alone or followed by details.
+(def- has-marker? ((out str) (marker str)) -> bool
+  (let ((text (cat "\n" out "\n"))) (or (s/contains text (cat "\n" marker "\n")) (s/contains text (cat "\n" marker " ")))))
+
+;; Runs one bounded command, requires `marker` at the start of an output line and reports the result.
+(def- check ((label str) (argv (list str)) (marker (? str))) -> bool (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 900 nil argv "")) (ok (and (fx= (at r 0) 0) (or (null marker) (has-marker? (at r 1) marker)))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label (if ok "" (cat ": " (at r 1) (at r 2)))))
+    ok))
+
+;; Parses a counter of the GC statistics, or returns -1.
+(def- counter ((out str) (key str)) -> i64
+  (let ((p (s/index-of out key)))
+    (if (fx< p 0) -1
+      (let* ((tail (sub out (fx+ p (len key)) (len out))) (end (s/index-of tail " ")))
+        (if (fx< end 0) -1 (or (s/parse-uint (sub tail 0 end)) -1))))))
+
+;; GC counters after n frames, or "". ALLOC_BYTES leaves out large vectors, so the collection count and the peak of the
+;; large-object space are part of the result.
+(def- gc-stats ((bin str) (n str)) -> str (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 300 nil (list bin "--gc-stats" "--raw" "--call" "gc-probe" "--args" (cat "(" n ")")) "")) (out (cat (at r 1) (at r 2))))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "ZSTD_CCTX_ALLOC_OK") (fx> (counter out "ALLOC_BYTES=") 0))
+      (cat (str (counter out "ALLOC_BYTES=")) "/" (str (counter out "GC_COLLECTIONS=")) "/" (str (counter out "PEAK_LOS="))) "")))
+
+;; The first round of levels 1 to 19 grows the context. Two more rounds must not allocate at all.
+(def- no-allocation? ((label str) (bin str)) -> bool (!io !fs-ro !exec)
+  (let* ((cold (gc-stats bin "19")) (warm (gc-stats bin "57")) (ok (and (fx> (len cold) 0) (equal cold warm))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") label " bytes/collections/peak after 19 and 57 frames: " cold " and " warm))
+    ok))
+
+;; Compiles one suite with --caps none.
+(def- build? ((alien str) (opt str) (name str) (bin str)) -> bool (!io !fs-ro !exec)
+  (check (cat "build " name " " opt) (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" (cat (suites) name ".aln") "--bin" bin) nil))
+
+;; Runs one entry point of a suite with the default and with a 64 KiB nursery.
+(def- both-heaps? ((label str) (bin str) (call (list str)) (marker str)) -> bool (!io !fs-ro !exec)
+  (and (check label (cons bin (append (list "--raw" "--call") call)) marker)
+       (check (cat label " GC64K") (cons bin (append (list "--gc-size" "65536" "--raw" "--call") call)) marker)))
+
+;; All suites at one optimization level.
+(def- level-gates? ((alien str) (dir str) (opt str)) -> bool (!io !fs-ro !exec)
+  (let ((api (sh/path-join dir (cat "api" opt))) (fast (sh/path-join dir (cat "fast" opt))) (lazy (sh/path-join dir (cat "lazy" opt)))
+        (opt-bin (sh/path-join dir (cat "opt" opt))))
+    (and (build? alien opt "zstd_compress_test" api) (build? alien opt "zstd_comp_fast_test" fast)
+         (build? alien opt "zstd_comp_lazy_test" lazy) (build? alien opt "zstd_comp_opt_test" opt-bin)
+         (check (cat "64 MiB limit " opt) (list api "--raw" "--call" "limit") "ZSTD_COMPRESS_LIMIT_OK")
+         (no-allocation? (cat "no allocation " opt) api)
+         (both-heaps? (cat "levels 1 to 3 " opt) fast (list "main") "ALL_TESTS_PASSED")
+         (both-heaps? (cat "levels 1 to 3 random frames " opt) fast (list "fuzz") "ALL_TESTS_PASSED")
+         (check (cat "levels 1 to 3 over 16 MiB " opt) (list fast "--raw" "--call" "large-frame") "ALL_TESTS_PASSED")
+         (both-heaps? (cat "levels 4 to 9 " opt) lazy (list "main") "ZSTD_COMP_LAZY_OK ALL_TESTS_PASSED")
+         (check (cat "levels 4 to 12 over 16 MiB " opt) (list lazy "--raw" "--call" "wrap-main" "--args" "(6)") "ZSTD_COMP_LAZY_WRAP_OK")
+         (both-heaps? (cat "levels 10 to 19 " opt) opt-bin (list "main") "ZSTD_COMP_OPT_OK ALL_TESTS_PASSED"))))
+
+;; Decodes the frames of each match finder and of the public API with the reference tool, in both directions.
+(def- oracles? ((alien str) (dir str) (zstd str)) -> bool (!io !fs-ro !exec)
+  (let ((script (lambda ((name str)) -> (list str) (list "build/alien-run" "--lib-dir" "lib" (cat (suites) name ".aln")))))
+    (and (check "zstd CLI, levels 1 to 3" (script "run_zstd_comp_fast_oracle") "ZSTD_COMP_FAST_ORACLE_OK")
+         (check "zstd CLI, levels 4 to 9" (append (script "run_zstd_comp_lazy_oracle") (list alien dir)) "ZSTD_COMP_LAZY_ORACLE_OK")
+         (check "zstd CLI, levels 10 to 19" (append (script "run_zstd_comp_opt_oracle") (list alien dir)) "ZSTD_COMP_OPT_ORACLE_OK")
+         (check "zstd CLI, API in both directions" (append (script "run_zstd_compress_oracle") (list zstd (sh/path-join dir "api-O2") dir)) nil))))
+
+;; The innermost loops of levels 10 to 19 must compile without optimizer fallbacks.
+(def- opt-notes? ((alien str) (target str)) -> bool (!io !fs-ro !exec)
+  (check (cat "no optimizer fallback, " target)
+    (list alien "-O2" "--target" target "--strict-types" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--no-shake"
+          "--opt-notes-fn" (cat "compress.zstd_comp_opt/bt-walk!,compress.zstd_comp_opt/dt-sort!,compress.zstd_comp_opt/row-scan,"
+                                "compress.zstd_comp_opt/row-lazy!,compress.zstd_comp_opt/row-pend!,compress.zstd_comp_opt/dp-visit!,"
+                                "compress.zstd_comp_opt/offer-list!")
+          "--lib-dir" "lib" "--file" "lib/compress/zstd_comp_opt.aln") nil))
+
+;; Prints the final marker only when every gate passed. A missing zstd tool is an explicit skip.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let ((args (cdr (sys-argv))) (zstd (sh/which "zstd")))
+    (if (not (fx= (len args) 2)) (progn (print "usage: run_zstd_compress.aln ALIEN SCRATCH") 2)
+      (let* ((alien (car args)) (dir (cadr args))
+             (ok (and (level-gates? alien dir "-O1") (level-gates? alien dir "-O2")
+                      (or (null zstd) (oracles? alien dir zstd)) (opt-notes? alien "x86-64-linux") (opt-notes? alien "aarch64-linux"))))
+        (if (null zstd) (print "[SKIP] zstd compressor live oracle: zstd not found") nil)
+        (if ok (progn (print (if zstd "PASSED" "PASSED-WITH-SKIPS")) (print "ZSTD_COMPRESS_GATES_OK") 0) 1)))))

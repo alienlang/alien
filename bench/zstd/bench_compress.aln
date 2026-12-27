@@ -105,37 +105,31 @@
 (def- frame-has-checksum ((wire str)) -> i64
   (if (and (fx>= (len wire) 5) (fx> (fxand (byte wire 4) 4) 0)) 1 0))
 
-;; Highest distinct level the wired encoder supports, which isn't its API ceiling.
-;; `zstd-compress-opts-par` accepts 0..9 and clamps anything higher to 9, but every level
-;; from 6 up picks the same scan parameters, so 7..9 repeat level 6 byte for byte on every
-;; input. Declaring 9 would let a digest probe pass a ceiling it can't possibly see, because
-;; levels 6 and 9 are the same function. The worker therefore declares the effective ceiling
-;; of 6 and reports the API ceiling separately, as the library documents it. Digests can't
-;; verify that API value while the plateau hides it. Raise both when the unified L1-L19
-;; encoder lands; `--self-test` fails if the effective value goes stale.
-(def- alien-max-level () -> i64 6)
+;; Highest distinct level of the encoder, which `--self-test` checks against the level below.
+(def- alien-max-level () -> i64 19)
 
 ;; Highest level the library API accepts before it clamps, reported beside the effective one.
-(def- alien-api-max-level () -> i64 9)
+(def- alien-api-max-level () -> i64 19)
 
 ;; Compression context mode this worker times, disclosed in every RESULT line.
-;; Plug point: a reusable `zstd/make-cctx` lands by threading its context through the timed
-;; loop below and returning "reusable-cctx" here, and the driver needs no matching change.
-(def- alien-context-mode () -> str "stateless")
+(def- alien-context-mode () -> str "reusable-cctx")
 
 ;; Encoder entry point this worker times, disclosed beside the context mode.
-(def- alien-compress-api () -> str "zstd-compress-opts-par")
+(def- alien-compress-api () -> str "compress-into-cctx-checksum!")
 
-;; Raw single-frame compression call (16 MiB frame ceiling, single-threaded), without guards.
-;; Only the capability probes call this directly, because they must observe clamping and any
-;; ignored checksum request instead of having a guard hide either behavior. The current API
-;; takes no checksum option, so `check` is dropped here. Pass it through when the options
-;; encoder lands, and the caps probe will move the driver's comparison on its own.
+;; Compresses the whole input as one frame into the reused context, the counterpart of ZSTD_compressCCtx.
+(def- compress-once! ((c z/CCtx) (raw str) (level i64) (check i64)) -> z/CCtx
+  (z/compress-into-cctx-checksum! c raw 0 (len raw) level (fx= check 1)))
+
+;; Copies the frame out of the context for the untimed checks.
+(def- frame-str ((c &u8-vec)) -> str
+  (if (equal (z/cctx-err c) "") (bytes-from-tvec (z/cctx-output c) 0 (z/cctx-compressed-len c))
+    (error (cat "zstd compress failed: " (z/cctx-err c)))))
+
+;; Untimed single-frame compression with a new context, without guards. Only the capability probes call this directly,
+;; because they must observe clamping and any ignored checksum request instead of having a guard hide either behavior.
 (def- alien-compress-raw ((raw str) (level i64) (check i64)) -> str
-  (let ((_ check))
-    (match (z/zstd-compress-opts-par raw level 16777216 1)
-      ((r/Ok out) out)
-      ((r/Err e) (error (cat "zstd compress failed: " e))))))
+  (frame-str (compress-once! (z/make-cctx level) raw level check)))
 
 ;; Guarded compression: refuses an ignored checksum request rather than timing it anyway.
 (def- alien-compress-once ((raw str) (level i64) (check i64)) -> str
@@ -178,27 +172,24 @@
                 " above_sha256=" above " l19_sha256=" at-19))
     0))
 
-;; Timed warmup + measurement loop for single-frame compression.
-;; It asserts the output length on every iteration, then hashes the final timed frame
-;; itself after the last sample is recorded. The caller only ever proved an untimed frame
-;; before, so a byte flip that the timed path alone produced reaches this check and stops
-;; the worker. Keeping each frame costs the hash no timed time, and it also means the last
-;; sample runs under exactly the same rules as the rest.
-(def- bench-compress-loop! ((raw str) (level i64) (check i64) (want-comp i64) (want-sha str)
-                            (it i64) (iters i64) (samples !i64-vec) (last str))
+;; Timed warmup and measurement loop over one context. The first warmup call grows it, as the first call does for libzstd.
+;; It asserts the output length on every iteration, then hashes the final timed frame itself after the last sample is
+;; recorded, so a byte flip that the timed path alone produced stops the worker.
+(def- bench-compress-loop! ((c z/CCtx) (raw str) (level i64) (check i64) (want-comp i64) (want-sha str)
+                            (it i64) (iters i64) (samples !i64-vec))
   -> !i64-vec !io
   (if (fx>= it iters)
-    (let ((timed-sha (crypto/sha256-hex last)))
+    (let ((timed-sha (crypto/sha256-hex (frame-str c))))
       (if (equal timed-sha want-sha)
         samples
         (error (cat "alien timed compress sha256 mismatch: got=" timed-sha " want=" want-sha))))
     (let* ((t0 (sys-time-ns))
-           (out (with-arena (alien-compress-once raw level check)))
-           (dt (fx- (sys-time-ns) t0)))
-      (if (not (fx= (len out) want-comp))
-        (error (cat "zstd timed compress size drift: got=" (str (len out)) " want=" (str want-comp)))
+           ((c1 z/CCtx) (compress-once! c raw level check))
+           (dt (fx- (sys-time-ns) t0)) (got (z/cctx-compressed-len c1)))
+      (if (not (fx= got want-comp))
+        (error (cat "zstd timed compress size drift: got=" (str got) " want=" (str want-comp)))
         (let (((s1 !i64-vec) (if (fx>= it 0) (i64-vec-set samples it dt) samples)))
-          (bench-compress-loop! raw level check want-comp want-sha (fx+ it 1) iters s1 out))))))
+          (bench-compress-loop! c1 raw level check want-comp want-sha (fx+ it 1) iters s1))))))
 
 ;; Runs compression verification, optional `.zst` dump for cross-codec check, and timed iterations.
 (def- run-compress ((input-path str) (level i64) (check i64) (iters i64) (warmup i64) (out-zst str)) -> i64 (!io !fs-ro !fs)
@@ -226,7 +217,7 @@
                (scap (fx+ (if (fx< iters 1024) 1024 iters) 3))
                ((samples0 !i64-vec) (i64-vec-make scap 0))
                ((samples !i64-vec)
-                (bench-compress-loop! raw level check comp-len comp-sha (fx- 0 warmup) iters samples0 ""))
+                (bench-compress-loop! (z/make-cctx level) raw level check comp-len comp-sha (fx- 0 warmup) iters samples0))
                (v0 (i64-vec-ref samples 0))
                (mn (min-v samples 1 iters v0))
                (mx (max-v samples 1 iters v0))

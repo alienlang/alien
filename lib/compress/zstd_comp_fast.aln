@@ -1,0 +1,369 @@
+;;; Pure RFC 8878 Zstandard compressor for levels 1 to 3: a paired-probe fast matcher (1, 2) and a double-fast
+;;; matcher (3). All state lives in the shared encoder context, so a warm context allocates nothing.
+;;;
+;;; A hash cell packs `position << 8 | tag` into 32 bits, and one comparison against the farthest usable distance checks
+;;; tag and range before any input is read. Positions carry a per-context epoch, so cells of an earlier frame lie before
+;;; the current window. They wrap at 2^24: a frame that could meet such stale cells clears the tables first, and within
+;;; one frame every candidate is compared with the input, so a wrapped distance is only a lucky guess.
+;;;
+;;; Speed depends on the compiler keeping the scanner loops unboxed and free of bounds checks. Positions are therefore
+;;; u64 values narrowed by masks, limits come from enter-scan! as parameters, and no call inside a loop returns the
+;;; context.
+;;;
+;;; Match-table region in bytes from its start: short hash [0..65536), long hash [65536..196608).
+;;; The scanners leave sequence words and literals in the shared regions of compress.zstd_cctx.
+(module compress.zstd_comp_fast
+  (export fast-tab-bytes fast-init! fast-begin-frame! fast-match-block! fast-commit-block! fast-end-frame! fast-set-epoch! fast-lend-block! fast-next-rep)
+  (import compress_bytes :as b)
+  (import compress.zstd_cctx :as ctx)
+  (import compress.zstd_fse_enc :as f)
+
+  ;; Start of the 2^14-entry table of 5-byte prefixes used by the double-fast matcher.
+  (defmacro ht-short () `(ctx/tab-base))
+
+  ;; Start of the 2^15-entry table: 6-byte prefixes at levels 1 and 2, 8-byte prefixes at level 3.
+  (defmacro ht-long () `(fx+ (ctx/tab-base) 65536))
+
+  ;; Bytes in both hash tables, which are adjacent.
+  (defmacro ht-bytes () 196608)
+
+  ;; Smallest context: every fixed region plus both tables.
+  (defmacro min-ctx () 710704)
+
+  ;; Largest distance this encoder emits. Offset values stay below 2^20, so that only long lengths make wide sequences.
+  (defmacro max-window () 1048568)
+
+  ;; Epoch limit; frames that would pass it start over with cleared tables.
+  (defmacro epoch-limit () 16777216)
+
+  ;; Header slots: epoch and committed repeat offsets.
+  (defmacro sl-epoch () 72)
+  ;; Newest repeat offset the decoder holds.
+  (defmacro sl-r1 () 76)
+  ;; Second repeat offset the decoder holds.
+  (defmacro sl-r2 () 80)
+
+  ;; Count of consecutive blocks without a match, which speeds up the next block's skipping.
+  (defmacro sl-dry () 92)
+
+  ;; Nonzero when at least three quarters of the last block's matches repeated an offset. Level 1 then speeds up its
+  ;; table probes, which contribute little. The value is 2 when hardly any match followed another one directly, so that
+  ;; the second repeat offset is not worth a look behind a match at the first one.
+  (defmacro sl-reps () 124)
+
+  ;; Cursors handed from the scan and gather loops to their callers.
+  (defmacro sl-ip () 96)
+  ;; First literal not yet assigned to a sequence.
+  (defmacro sl-anchor () 100)
+  ;; Newest repeat offset after this block.
+  (defmacro sl-x1 () 104)
+  ;; Second repeat offset after this block.
+  (defmacro sl-x2 () 108)
+  ;; Sequence write cursor.
+  (defmacro sl-sp () 112)
+  ;; Literal write cursor.
+  (defmacro sl-op () 116)
+
+  ;; Set when the scanner stopped only because of a long sequence.
+  (defmacro sl-more () 120)
+
+  ;; Index of the lowest nonzero byte of a nonzero word.
+  (defmacro ctz-byte (x) `(let ((c# (i64-ctz ,x))) (if (fixnump c#) (fxshr c# 3) 0)))
+
+  ;; XOR of the words at a + k and c + k.
+  (defmacro diff-at (s a c k) `(u64-xor (bytes-u64-at ,s (fx+ ,a ,k)) (bytes-u64-at ,s (fx+ ,c ,k))))
+
+  ;; Narrows an index below 2^28 to an unboxed fixnum. A bound that is tested on the narrowed value covers all loads at
+  ;; constant offsets from it.
+  (defmacro ix (x) `(let ((ix# (u64-and (u64 ,x) 268435455))) (if (fixnump ix#) ix# 0)))
+
+  ;; Extends a match by whole words, then bytes, to its first difference or end.
+  (def- tail-end ((s str) (a i64) (c i64) (end i64)) -> i64
+    (cond
+      ((fx<= (fx+ c 8) end)
+       (let ((d (diff-at s a c 0))) (if (u64= d 0) (tail-end s (fx+ a 8) (fx+ c 8) end) (fx+ c (ctz-byte d)))))
+      ((and (fx< c end) (fx= (byte s a) (byte s c))) (tail-end s (fx+ a 1) (fx+ c 1) end))
+      (t c)))
+
+  ;; Compares n words from byte k on with one early exit per word, then evaluates `next`.
+  (defmacro words-end (s a c n k next)
+    (if (fx= n 0) next
+      `(let ((z# (diff-at ,s ,a ,c ,k))) (if (not (u64= z# 0)) (fx+ ,c (fx+ ,k (ctz-byte z#))) (words-end ,s ,a ,c ,(fx- n 1) ,(fx+ k 8) ,next)))))
+
+  ;; Extends a match in steps of 160 bytes, because most matches that outgrow the scanners' inline words end within one.
+  ;; It calls itself, not a helper, so that it stays a loop on targets without tail calls.
+  ;; `lim` is 160 bytes before the end of s, which spares every load its own check.
+  (def- long-step ((s str) (a0 i64) (c0 i64) (lim i64) (end i64)) -> i64
+    (let ((a (ix a0)) (c (ix c0)))
+      (cond ((or (fx> a lim) (fx> c lim)) (tail-end s a c end))
+            ((fx>= c end) c)
+            (t (words-end s a c 20 0 (long-step s (fx+ a 160) (fx+ c 160) lim end))))))
+
+  ;; Calls long-step where its bound holds. The result may pass end by up to 159 bytes; callers clip it.
+  (defmacro long-from (s a c end)
+    `(let* ((n# (len ,s)) (l# (fx- n# 160))) (if (and (fx>= n# 160) (fx< l# 268435456)) (long-step ,s ,a ,c l# ,end) (tail-end ,s ,a ,c ,end))))
+
+  ;; Hands the loop state to the caller.
+  (def- scan-exit! ((buf !u8-vec) (ip i64) (anchor i64) (r1 i64) (r2 i64) (sp i64) (lop i64)) -> !u8-vec
+    (let* (((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 buf (sl-ip) ip) (sl-anchor) anchor))
+           ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b1 (sl-x1) r1) (sl-x2) r2)))
+      (u8-vec-set-u32 (u8-vec-set-u32 b2 (sl-sp) sp) (sl-op) lop)))
+
+  ;; Multiplicative hash of the low bytes of a word.
+  (defmacro mul7 (w) `(u64* ,w 14923729446516384512))
+  ;; Hash of six bytes.
+  (defmacro mul6 (w) `(u64* ,w 14923729446515703808))
+
+  ;; Hash of five bytes.
+  (defmacro mul5 (w) `(u64* ,w 14923729446438436864))
+  ;; Hash of eight bytes.
+  (defmacro mul8 (w) `(u64* ,w 14923729446438436861))
+
+  ;; Byte offsets of a hash's slot in the 2^15-entry and the 2^14-entry table.
+  (defmacro slot-of (h) `(fx+ (ht-long) (u64-fx (u64-shr ,h 47) 131068)))
+  ;; Slot of a hash in the short table.
+  (defmacro short-slot-of (h) `(fx+ (ht-short) (u64-fx (u64-shr ,h 48) 65532)))
+
+  ;; Table entry for hash h at a logical position, given as cu8 = position << 8:
+  ;; position << 8 | eight hash bits that do not select the slot.
+  (defmacro entry (h cu8) `(u64-fx (u64+ ,cu8 (u64-and (u64-shr ,h 34) 255)) 4294967295))
+
+  ;; Distance from entry v back to the stored entry e. A tag mismatch lands in the high bits, so one unsigned comparison
+  ;; against the farthest usable distance rejects foreign tags, stale entries and far positions before any input is
+  ;; read.
+  (defmacro entry-dist (v e) `(u64-rotr (u64-and (u64- (u64 ,v) (u64 ,e)) 4294967295) 8))
+  ;; True for a distance from 1 to mx.
+  (defmacro near? (d mx) `(u64< (u64- ,d 1) (u64 ,mx)))
+
+  ;; Masked bits of a u64 as an unboxed fixnum.
+  (defmacro u64-fx (x mask) `(let ((uf# (u64-and ,x ,mask))) (if (fixnump uf#) uf# 0)))
+
+  ;; Input word at a raw u64 position. Position arithmetic of the scanners is on u64 values, which stay unboxed.
+  (defmacro in8 (s u) `(bytes-u64-at ,s (u64-fx ,u 268435455)))
+  ;; Four input bytes at u64 position u.
+  (defmacro in4 (s u) `(u64 (bytes-u32-at ,s (u64-fx ,u 268435455))))
+
+  ;; Index of the lowest nonzero byte of a nonzero word, as a u64.
+  (defmacro low-byte (x) `(u64-shr (i64-ctz ,x) 3))
+
+  ;; End of a match at position c with source q, both at most flim, whose first k bytes are known equal. Constant
+  ;; offsets from checked positions need no check of their own. n words, at most 72 - k bytes, are compared inline.
+  (defmacro stop-from (s c q n k bend)
+    `(stop-words ,s ,c ,q ,n ,k (u64 (long-from ,s (fx+ ,q ,(+ k (fxshl n 3))) (fx+ ,c ,(+ k (fxshl n 3))) ,bend))))
+  ;; The inline part of stop-from: n words from byte k on, then `next`.
+  (defmacro stop-words (s c q n k next)
+    (if (fx= n 0) next
+      `(let ((z# (diff-at ,s ,q ,c ,k))) (if (not (u64= z# 0)) (u64+ (u64+ (u64 ,c) ,k) (low-byte z#)) (stop-words ,s ,c ,q ,(fx- n 1) ,(fx+ k 8) ,next)))))
+
+  ;; Position d bytes before u64 position i as an unboxed index.
+  (defmacro back-from (i d) `(u64-fx (u64- ,i ,d) 268435455))
+
+  ;; Smaller of two u64 values.
+  (defmacro umin (a b) `(let ((m# ,a) (n# ,b)) (if (u64< m# n#) m# n#)))
+
+  ;; Records and counts the match s[st..me) with offset code oc and remaining offset value bits ovx, and resumes the
+  ;; scanner `self` behind it. Both stores are checked against `room`, 32 bytes before the context's end. More than 31
+  ;; literals or a length beyond the value counters take a detour through take-long!, so that no call returns the
+  ;; context inside the loop.
+  (defmacro take (self s buf st me oc ovx n1 n2 next)
+    `(let* ((ll (u64- ,st an)) (ml1 (u64- (u64- ,me ,st) 3)))
+       (if (u64< 63 (u64-or (u64-shl ll 1) (u64-shr ml1 2)))
+         (let ((end (umin ,me (u64 bend))))
+           (take-long! ,s ,buf (u64-fx end 268435455) anchor (u64-fx ,n1 268435455) (u64-fx ,n2 268435455) sp lop (u64-fx ll 131071)
+                       (u64-fx (u64- (u64- end ,st) 3) 131071) (u64-fx ,oc 31) (u64-fx ,ovx 16777215)))
+         (let* ((po (ctx/tally (ctx/of-tally) ,oc 31)) (pl (ctx/tally (ctx/ll-tally) ll 63)) (pm (ctx/tally (ctx/ml-tally) ml1 255))
+                ((t1 !u8-vec) (ctx/count! ,buf po)) ((t2 !u8-vec) (ctx/count! t1 pl)) ((t3 !u8-vec) (ctx/count! t2 pm))
+                (anchor (ix anchor)) (e1 (u64-fx ,me 268435455)))
+           (if (or (fx> sp room) (fx< sp 0) (fx> lop room) (fx< lop 0) (fx> anchor ilim)) (scan-exit! t3 ip anchor r1 r2 sp lop)
+             (let* (((b1 !u8-vec) (u8-vec-set-u64 t3 sp ,(if (eq oc 0) `(u64+ ll (u64-shl ml1 17)) `(ctx/pack-seq ll ml1 ,oc ,ovx))))
+                    ((b2 !u8-vec) (u8-vec-set-u64 b1 lop (bytes-u64-at ,s anchor)))
+                    ((b3 !u8-vec) (if (u64<= ll 8) b2
+                                    (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 b2 (fx+ lop 8) (bytes-u64-at ,s (fx+ anchor 8)))
+                                                                    (fx+ lop 16) (bytes-u64-at ,s (fx+ anchor 16)))
+                                                    (fx+ lop 24) (bytes-u64-at ,s (fx+ anchor 24))))))
+               (,self ,s e1 ,next e1 (u64-fx ,n1 268435455) (u64-fx ,n2 268435455) (u64-fx (u64+ (u64 sp) 8) 1048575) low bias ilim bend room sh
+                      (u64-fx (u64+ (u64 lop) ll) 1048575) b3)))))))
+
+  ;; Records a sequence of any lengths, whose ll literals start at anchor and whose match ends at ip, and asks the
+  ;; caller to restart the scanner there.
+  (def- take-long! ((s str) (buf !u8-vec) (ip i64) (anchor i64) (r1 i64) (r2 i64) (sp i64) (lop i64) (ll i64) (ml1 i64) (oc i64) (ovx i64)) -> !u8-vec
+    (let* ((po (fx+ (ctx/of-tally) (fxshl (fxand oc 31) 3)))
+           ((b1 !u8-vec) (f/fse-count-long! (ctx/count! buf po) ll ml1)) (mark (if (or (fx> ll 63) (fx> ml1 255)) (ctx/seq-wide) (u64 0)))
+           ((b2 !u8-vec) (u8-vec-set-u64 b1 sp (u64-or (ctx/pack-seq (u64 ll) (u64 ml1) (u64 oc) (u64 ovx)) mark)))
+           ((b3 !u8-vec) (ctx/copy-in! b2 lop s anchor (fx+ anchor ll))))
+      (u8-vec-set-u32 (scan-exit! b3 ip ip r1 r2 (fx+ sp 8) (fx+ lop ll)) (sl-more) 1)))
+
+  ;; Shared scanner loop. A match may end behind bend, and trim-last! cuts the last one of a block. `fresh` is 1 right
+  ;; after a match, when the second repeat offset is tried at ip itself. `sh` holds the shift that sets the step after
+  ;; misses, plus 16 when that also applies behind matches at the first one. The newest repeat offset is tried one and
+  ;; two bytes ahead with one word comparison before any table access, because chains of repeats are common and need no
+  ;; candidates. `probe` then looks positions up; it sees the word w0 at i = ip.
+  (defmacro scan-body (self probe)
+    `(let ((ip (ix ip))) (if (or (fx> ip ilim) (fx< (u8-vec-len buf) (min-ctx)))
+       (scan-exit! buf ip anchor r1 r2 sp lop)
+       (let* ((i (u64 ip)) (an (u64 anchor)) (w0 (bytes-u64-at s ip)))
+         (if (and (fx= fresh 1) (let ((q2 (back-from i (u64 r2)))) (and (fx<= q2 ilim) (u64= (bytes-u32-at s q2) (u64-and w0 4294967295)))))
+           (let* ((q2 (back-from i (u64 r2))) (me (stop-from s ip q2 5 4 bend))) (take ,self s buf i me 0 0 (u64 r2) (u64 r1) 1))
+           (let ((q1 (back-from i (u64 r1))))
+             (if (fx> q1 ilim) (scan-exit! buf ip anchor r1 r2 sp lop)
+               (let ((x (u64-xor w0 (bytes-u64-at s q1))))
+                 (if (u64= (u64-and x 281474976645120) 0)
+                   (let* ((me (if (u64< x 281474976710656) (stop-from s ip q1 8 8 bend) (u64+ i (low-byte (u64-and x 18446744073709486080)))))
+                          (st (u64+ i (if (u64= (u64-and x 65280) 0) 1 2))))
+                     (take ,self s buf st me 0 0 (u64 r1) (u64 r2) (fxshr sh 4)))
+                   (,probe ,self))))))))))
+
+  ;; Resumes `self` at u64 position p after a miss with everything else unchanged.
+  (defmacro skip-to (self p buf) `(,self s (u64-fx ,p 268435455) 0 anchor r1 r2 sp low bias ilim bend room sh lop ,buf))
+
+  ;; Next position after a miss that covered k positions: the step grows with the distance from the last match.
+  (defmacro after-miss (k) `(u64+ (u64+ i ,k) (u64-shr (u64- i an) (u64 (fxand sh 15)))))
+
+  ;; Takes the verified 4-byte match of position p at u64 distance d, grown backwards by up to 8 bytes over the pending
+  ;; literals.
+  (defmacro take-far (self p d buf)
+    `(let* ((q (back-from (u64 ,p) ,d)))
+       (if (fx> q ilim) (scan-exit! ,buf ip anchor r1 r2 sp lop)
+         (let* ((me (stop-from s ,p q 5 4 bend))
+                (k (if (or (fx= ,p anchor) (fx< q (fx+ low 8)) (not (fx= (byte s (fxand (fx- ,p 1) 268435455)) (byte s (fxand (fx- q 1) 268435455))))) 0
+                     (umin (u64-shr (i64-clz (u64-or (u64-xor (in8 s (u64- (u64 ,p) 8)) (in8 s (u64- (u64 q) 8))) 1)) 3) (u64- (u64 ,p) an)))))
+           (let* ((ov (u64+ ,d 3)) (oc (u64-xor (i64-clz ov) 63)) (ovx (u64-xor ov (u64-shl 1 oc)))) (take ,self s ,buf (u64- (u64 ,p) k) me oc ovx ,d (u64 r1) 1))))))
+
+  ;; Looks up two adjacent positions in one table keyed by the hash `mul`. The first position is stored before the
+  ;; second is looked up, which keeps fewer values alive and also finds runs. One test skips both when neither is near.
+  (defmacro probe-pair (mul self)
+    `(let* ((cu (u64-shl (u64+ i (u64 bias)) 8)) (mx (u64 (fx- ip low))) (g0 (,mul w0)) (h0 (slot-of g0)) (v0 (entry g0 cu)))
+       (if (fx> h0 room) (scan-exit! buf ip anchor r1 r2 sp lop)
+         (let* ((d0 (entry-dist v0 (u8-vec-u32-at buf h0))) ((b1 !u8-vec) (u8-vec-set-u32 buf h0 v0))
+                (g1 (,mul (u64-shr w0 8))) (h1 (slot-of g1)) (v1 (entry g1 (u64+ cu 256))))
+           (if (fx> h1 room) (scan-exit! b1 ip anchor r1 r2 sp lop)
+             (let* ((d1 (entry-dist v1 (u8-vec-u32-at b1 h1))) ((b2 !u8-vec) (u8-vec-set-u32 b1 h1 v1)))
+               (cond ((and (near? d0 mx) (u64= (in4 s (u64- i d0)) (u64-and w0 4294967295))) (take-far ,self ip d0 b2))
+                     ((and (near? d1 mx) (u64= (in4 s (u64- (u64+ i 1) d1)) (u64-and (u64-shr w0 8) 4294967295)))
+                      (let ((ip1 (fx+ ip 1))) (take-far ,self ip1 d1 b2)))
+                     (t (skip-to ,self (after-miss 2) b2)))))))))
+  ;; Pair probe with the seven-byte hash.
+  (defmacro probe-pair7 (self) `(probe-pair mul7 ,self))
+  ;; Pair probe with the six-byte hash.
+  (defmacro probe-pair6 (self) `(probe-pair mul6 ,self))
+
+  ;; Looks up one position in an eight-byte and a five-byte table and prefers the longer match.
+  (defmacro probe-double (self)
+    `(let* ((g0 (mul8 w0)) (h0 (slot-of g0)) (cu (u64-shl (u64+ i (u64 bias)) 8)) (v0 (entry g0 cu)) (g1 (mul5 w0)) (h1 (short-slot-of g1)) (v1 (entry g1 cu))
+            (mx (u64 (fx- ip low))) (d0 (entry-dist v0 (u8-vec-u32-at buf h0))) (d1 (entry-dist v1 (u8-vec-u32-at buf h1))))
+       (if (or (fx> h0 room) (fx> h1 room)) (scan-exit! buf ip anchor r1 r2 sp lop)
+         (let* (((b1 !u8-vec) (u8-vec-set-u32 buf h0 v0)) ((b2 !u8-vec) (u8-vec-set-u32 b1 h1 v1)))
+           (cond ((and (near? d0 mx) (u64= (in8 s (u64- i d0)) w0)) (take-far ,self ip d0 b2))
+                 ((and (near? d1 mx) (u64= (in4 s (u64- i d1)) (u64-and w0 4294967295))) (take-far ,self ip d1 b2))
+                 (t (skip-to ,self (after-miss 1) b2)))))))
+
+  ;; Level 1: the hash covers seven bytes, so in text with few symbols only longer matches are found.
+  (def- scan-fast! ((s str) (ip i64) (fresh i64) (anchor i64) (r1 i64) (r2 i64) (sp i64) (low i64) (bias i64) (ilim i64) (bend i64) (room i64) (sh i64) (lop i64)
+                    (buf !u8-vec)) -> !u8-vec
+    (scan-body scan-fast! probe-pair7))
+
+  ;; Level 2: a six-byte hash.
+  (def- scan-fast6! ((s str) (ip i64) (fresh i64) (anchor i64) (r1 i64) (r2 i64) (sp i64) (low i64) (bias i64) (ilim i64) (bend i64) (room i64) (sh i64) (lop i64)
+                     (buf !u8-vec)) -> !u8-vec
+    (scan-body scan-fast6! probe-pair6))
+
+  ;; Level 3: an eight-byte and a five-byte hash at every position.
+  (def- scan-dfast! ((s str) (ip i64) (fresh i64) (anchor i64) (r1 i64) (r2 i64) (sp i64) (low i64) (bias i64) (ilim i64) (bend i64) (room i64) (sh i64) (lop i64)
+                     (buf !u8-vec)) -> !u8-vec
+    (scan-body scan-dfast! probe-double))
+
+  ;; Establishes the span facts that let the scanners run on raw indices, and picks one. Blocks that skip quickly
+  ;; (sh 3) need only the level 1 scanner.
+  (def- enter-scan! ((s str) (hi i64) (level i64) (ip i64) (fresh i64) (anchor i64) (r1 i64) (r2 i64) (sp i64) (low i64) (bias i64) (ilim i64) (sh i64) (lop i64)
+                     (buf !u8-vec)) -> !u8-vec
+    (let* ((un (u8-vec-len buf)) (room (fx- un 32)) (n (len s)) (most (fx- n 73)) (last (fx- hi 73)) (lim0 (if (fx< ilim last) ilim last)) (lim (if (fx< lim0 most) lim0 most))
+           (bend (fx+ ilim 16)))
+      (if (and (fx>= room 0) (fx< room 1073741824) (fx>= n 74) (fx< most 268435456)
+               (fx>= ip 0) (fx<= ip lim) (fx>= anchor 0) (fx<= anchor ip) (fx>= r1 0) (fx>= r2 0) (fx<= r1 (max-window)) (fx<= r2 (max-window))
+               (fx>= sp 0) (fx< sp 524288) (fx>= low 0) (fx<= low ip) (fx>= lim 0) (fx<= bend n))
+        (cond ((or (fx= level 1) (fx= (fxand sh 15) 3)) (scan-fast! s ip fresh anchor r1 r2 sp low bias lim bend room sh lop buf))
+              ((fx= level 2) (scan-fast6! s ip fresh anchor r1 r2 sp low bias lim bend room sh lop buf))
+              (t (scan-dfast! s ip fresh anchor r1 r2 sp low bias lim bend room sh lop buf)))
+        (scan-exit! buf ip anchor r1 r2 sp lop))))
+
+  ;; Restarts the scanner behind every long sequence until the block ends.
+  (def- restart! ((s str) (hi i64) (level i64) (low i64) (bias i64) (ilim i64) (sh i64) (buf !u8-vec)) -> !u8-vec
+    (if (fx= (u8-vec-u32-at buf (sl-more)) 0) buf
+      (let* ((ip (u8-vec-u32-at buf (sl-ip))) (r1 (u8-vec-u32-at buf (sl-x1))) (r2 (u8-vec-u32-at buf (sl-x2)))
+             (sp (u8-vec-u32-at buf (sl-sp))) (lop (u8-vec-u32-at buf (sl-op))) ((b1 !u8-vec) (u8-vec-set-u32 buf (sl-more) 0)))
+        (restart! s hi level low bias ilim sh (enter-scan! s hi level ip 1 ip r1 r2 sp low bias ilim sh lop b1)))))
+
+  ;; Cuts the last match of a block back to the block's end and corrects its count.
+  (def- trim-last! ((buf !u8-vec) (bend i64)) -> !u8-vec
+    (let* ((over (fx- (u8-vec-u32-at buf (sl-anchor)) bend)) (p (fx- (u8-vec-u32-at buf (sl-sp)) 8)))
+      (if (fx<= over 0) buf
+        (let* ((w (u8-vec-u64-at buf p)) (ml1 (ctx/seq-ml1 w)) (new (fx- ml1 over)) (mark (if (or (fx> (ctx/seq-ll w) 63) (fx> new 255)) (ctx/seq-wide) (u64 0)))
+               (w1 (u64-or (u64- (u64-and w 9223372036854775807) (u64-shl (u64 over) 17)) mark)))
+          (u8-vec-set-u32 (f/fse-recount-match! (u8-vec-set-u64 buf p w1) ml1 new) (sl-anchor) bend)))))
+
+  ;; Appends the literals behind the last match and publishes the counts.
+  (def- finish-lits! ((buf0 !u8-vec) (s str) (bend i64) (n i64)) -> !u8-vec
+    (let* (((buf !u8-vec) (trim-last! buf0 bend)) (o (u8-vec-u32-at buf (sl-op))) (p (u8-vec-u32-at buf (sl-anchor))))
+      (ctx/cctx-mark-counted! (ctx/cctx-set-scan! (ctx/copy-in! buf o s p bend) n (fx- (fx+ o (fx- bend p)) (ctx/lit-base))))))
+
+  ;; Match-table bytes of levels 1 to 3.
+  (def fast-tab-bytes () -> i64 (ht-bytes))
+
+  ;; Takes over the match-table region and clears it unless it is known to be clean.
+  (def fast-init! ((buf !u8-vec) (clean bool)) -> !u8-vec
+    (let (((b1 !u8-vec) (if clean buf (u8-vec-fill buf (ht-short) (ht-bytes) 0)))) (u8-vec-set-u32 b1 (sl-epoch) 1)))
+
+  ;; Moves the epoch, so tests can reach the wrap-around without compressing gigabytes first.
+  (def fast-set-epoch! ((buf !u8-vec) (epoch i64)) -> !u8-vec (u8-vec-set-u32 buf (sl-epoch) epoch))
+
+  ;; Retires the hash cells of a finished frame of n bytes.
+  (def fast-end-frame! ((buf !u8-vec) (n i64)) -> !u8-vec
+    (let ((ep (u8-vec-u32-at buf (sl-epoch)))) (u8-vec-set-u32 buf (sl-epoch) (fx+ ep n))))
+
+  ;; Starts a frame over s[lo..lo+n): retires older hash cells and restores the RFC 8878 initial repeat offsets.
+  (def fast-begin-frame! ((buf !u8-vec) (lo i64) (n i64)) -> !u8-vec
+    (let* ((e0 (u8-vec-u32-at buf (sl-epoch))) (e1 e0)
+           (wrap (fx> (fx+ e1 n) (epoch-limit)))
+           ((b1 !u8-vec) (if wrap (u8-vec-fill buf (ht-short) (ht-bytes) 0) buf))
+           (ep (if wrap 1 e1))
+           ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b1 (sl-epoch) ep) (sl-dry) 0))
+           ((b3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b2 (sl-reps) 0) (sl-more) 0)))
+      (u8-vec-set-u32 (u8-vec-set-u32 b3 (sl-r1) 1) (sl-r2) 4)))
+
+  ;; First position a hash match in the block ending at bend may start from, so that no distance exceeds the window.
+  ;; Repeat offsets were such distances earlier in the same frame, so they stay valid without a check.
+  (defmacro window-low (lo bend)
+    `(let ((wl# (fx- ,bend (max-window)))) (if (fx> wl# ,lo) wl# ,lo)))
+
+  ;; Finds the matches of block s[pos..bend) (24 B to 128 KiB) of the frame s[lo..hi). The last 73 bytes of a frame stay
+  ;; unmatched, so that wide reads never leave it.
+  ;; The search starts at the second byte, because a repeat code means a different offset when no literals precede it.
+  ;; Blocks of cheap literals are skipped through quickly. Noise gets a slower step, because it may repeat earlier data.
+  (def fast-match-block! ((buf !u8-vec) (s str) (lo i64) (hi i64) (pos i64) (bend i64) (level i64)) -> !u8-vec
+    (let* ((low (window-low lo bend)) (bias (fx- (u8-vec-u32-at buf (sl-epoch)) lo)) (ip (fx+ pos 1)) (lop (ctx/lit-base))
+           (r1 (u8-vec-u32-at buf (sl-r1))) (r2 (u8-vec-u32-at buf (sl-r2))) (sb (ctx/seq-base))
+           (dry (u8-vec-u32-at buf (sl-dry))) (rich (or (fx= pos lo) (fx>= (ctx/cctx-lit-len buf) 16384)))
+           ((bs !u8-vec) (if rich (ctx/sample-block! buf s pos (fx- bend pos)) buf)) (ilim (fx- bend 16))
+           (reps (u8-vec-u32-at bs (sl-reps)))
+           (sh (fxor (cond ((and rich (ctx/noisy-block? bs)) 8) ((and rich (ctx/skip-block? bs)) 3) ((and (fx= level 1) (fx> reps 0)) 2) ((fx= level 1) 5) (t (fx- 8 (fx* 2 dry))))
+                     (if (fx= reps 2) 0 16)))
+           ((b0 !u8-vec) (f/fse-clear-counts! bs))
+           ((b1 !u8-vec) (restart! s hi level low bias ilim sh (enter-scan! s hi level ip 0 pos r1 r2 sb low bias ilim sh lop b0)))
+           (n (fxshr (fx- (u8-vec-u32-at b1 (sl-sp)) sb) 3)))
+      (if (fx= n 0)
+        (let (((b2 !u8-vec) (u8-vec-set-u32 b1 (sl-dry) (b/min-size 2 (fx+ dry 1)))))
+          (ctx/cctx-set-scan! (ctx/copy-in! b2 (ctx/lit-base) s pos bend) 0 (fx- bend pos)))
+        (let ((reps (u8-vec-u32-at b1 (ctx/of-tally))) (none (u8-vec-u32-at b1 (ctx/ll-tally))))
+          (finish-lits! (u8-vec-set-u32 (u8-vec-set-u32 b1 (sl-dry) 0) (sl-reps) (cond ((fx< (fxshl reps 2) (fx* n 3)) 0) ((fx<= (fxshl none 5) n) 2) (t 1))) s bend n)))))
+
+  ;; Parses a block for the match finder of a higher level, whose newest repeat offsets are r1 and r2, as level 3.
+  (def fast-lend-block! ((buf !u8-vec) (s str) (lo i64) (hi i64) (pos i64) (bend i64) (r1 i64) (r2 i64)) -> !u8-vec
+    (fast-match-block! (u8-vec-set-u32 (u8-vec-set-u32 buf (sl-r1) r1) (sl-r2) r2) s lo hi pos bend 3))
+
+  ;; Repeat offset k (0 or 1) after the last parsed block.
+  (def fast-next-rep ((buf &u8-vec) (k i64)) -> i64 (if (fx= k 0) (u8-vec-u32-at buf (sl-x1)) (u8-vec-u32-at buf (sl-x2))))
+
+  ;; Installs the decoder's repeat offsets once a block is accepted as compressed; skip it for raw and RLE blocks.
+  (def fast-commit-block! ((buf !u8-vec)) -> !u8-vec
+    (let ((x1 (u8-vec-u32-at buf (sl-x1))) (x2 (u8-vec-u32-at buf (sl-x2))))
+      (u8-vec-set-u32 (u8-vec-set-u32 buf (sl-r1) x1) (sl-r2) x2))))

@@ -1,539 +1,475 @@
-;;; RFC 8878 literal sections. The caller owns input, output, and one reusable
-;;; workspace (initialized by huff-workspace, and otherwise opaque). Planning
-;;; does not replace the last committed tree. Commit only after the enclosing
-;;; block is accepted, and reset at every frame boundary.
+;;; RFC 8878 literal sections over the shared encoder context (compress.zstd_cctx). Literals are read from the literal
+;;; region, and sections are written at any later offset. Planning does not replace the last committed tree: commit only
+;;; after the enclosing block is accepted, and reset at every frame boundary.
 (module compress.zstd_huff_enc
-  (export huff-workspace huff-reset! huff-histogram! huff-count huff-plan! huff-plan-depth
-          huff-size huff-emit-planned! huff-commit-tree! huff-try-treeless-fast!)
-  (import codec_emit :as emit)
+  (export huff-workspace huff-reset! huff-histogram! huff-sample! huff-count huff-max-count huff-plan! huff-plan-tree-size
+          huff-plan-bits huff-repeat-bits huff-entropy-bits huff-put-fresh! huff-put-repeat! huff-repeat-cost huff-put-plain! huff-commit-tree!)
+  (import compress.zstd_cctx :as ctx)
 
-  ;; Workspace slots: four 256-bin banks at 0, sorted leaves at 1024, internal
-  ;; weights at 1280, parents at 1536, candidate and repeat tables at 2048 and
-  ;; 2304, length ranks at 2560, and at most 224 tree bytes at 2576. Weight FSE
-  ;; uses 2800 (counts), 2816 (probabilities), 2832 (cursors), 2848 (spread),
-  ;; and 2912 (inverse). Plan metadata at 2976: tree bytes, depth, RLE byte
-  ;; (-1 if not RLE), repeat depth, planned input length, and fresh bit cost.
-  ;; Slots 2982 and 2983 are scratch for scalar results from planning helpers.
-  ;; Four more histogram banks at 3072 are zero except during a long count.
-  (def huff-workspace () -> (!i32-vec 4096)
-    (i32-vec-set (i32-vec-make 4096 0) 2980 -1))
+  ;; Workspace lanes: symbol counts at 0 (four banks of u64 counters up to lane 2047 while counting), sorted leaves at
+  ;; 1024, internal weights at 1280, parents at 1536, candidate table at 2048, length ranks at 2560, and at most 224
+  ;; tree bytes at 2576. Weight FSE uses 2800 (counts), 2816 (probabilities), 2832 (cursors), 2848 (spread), and 2912
+  ;; (inverse). Plan metadata: tree bytes at 2976, depth 2977, repeat depth 2979 and cost 2980 (bits per 1,024
+  ;; literals), and fresh bit cost 2981. Lanes 2982 and 2983 are scratch for scalar results.
+  (defmacro wget (wk i) `(u8-vec-u32-at ,wk (fx+ (ctx/huf-base) (fxshl ,i 2))))
+  ;; Writes one lane.
+  (defmacro wset (wk i v) `(u8-vec-set-u32 ,wk (fx+ (ctx/huf-base) (fxshl ,i 2)) ,v))
 
-  ;; Invalidates both trees at a frame boundary without clearing scratch.
-  (def huff-reset! ((wk (!i32-vec 4096))) -> (!i32-vec 4096)
-    (i32-vec-set (clear wk 2976 2980) 2980 -1))
+  ;; Forgets the repeat tree at a frame boundary.
+  (def huff-reset! ((wk !u8-vec)) -> !u8-vec (wset wk 2979 0))
+
+  ;; Creates a context for coding literal sections on their own, with room for the largest one.
+  (def huff-workspace () -> !u8-vec (huff-reset! (ctx/cctx-new 131072 0)))
 
   ;; Clears a bounded workspace span before reusing it for a new block.
-  (def- clear ((wk (!i32-vec 4096)) (p i64) (end i64)) -> (!i32-vec 4096)
-    (if (fx>= p end) wk (clear (i32-vec-set wk (fxand p 4095) 0) (fx+ p 1) end)))
+  (def- clear ((wk !u8-vec) (p i64) (end i64)) -> !u8-vec
+    (u8-vec-fill wk (fx+ (ctx/huf-base) (fxshl p 2)) (fxshl (fx- end p) 2) 0))
 
   ;; Converts a masked unsigned machine word without allocating an integer.
   (defmacro word-fx (x mask)
     `(let ((v# (u64-and ,x ,mask))) (if (fixnump v#) v# 0)))
 
-  ;; One literal increments its own bank. Counts fit in 18 bits, so the zero
-  ;; and sign extensions are identities: they select a load that forwards from
-  ;; a recent store, and leave the update without a mask.
-  (defmacro hist-inc (wk src p bank)
-    `(let ((i# (fx+ ,bank (fxand (u8-vec-ref ,src ,p) 255))))
-       (i32-vec-set ,wk i# (fxshr (fxshl (fx+ (fxand (i32-vec-ref ,wk i#) 4294967295) 1) 29) 29))))
+  ;; True when the fixed regions are present, which lets loops drop the checks of their table and literal accesses.
+  (defmacro fixed-ok? (c) `(fx>= (u8-vec-len ,c) (ctx/tab-base)))
 
-  ;; Counts eight literals at p: four in the lower banks, and four in the banks
-  ;; from hi up, so one symbol need not wait on its own last store.
-  (defmacro hist-eight (wk src p hi)
-    `(let* (((a# (!i32-vec 4096)) (hist-inc ,wk ,src ,p 0))
-            ((b# (!i32-vec 4096)) (hist-inc a# ,src (fx+ ,p 1) 256))
-            ((c# (!i32-vec 4096)) (hist-inc b# ,src (fx+ ,p 2) 512))
-            ((d# (!i32-vec 4096)) (hist-inc c# ,src (fx+ ,p 3) 768))
-            ((e# (!i32-vec 4096)) (hist-inc d# ,src (fx+ ,p 4) ,hi))
-            ((f# (!i32-vec 4096)) (hist-inc e# ,src (fx+ ,p 5) ,(+ hi 256)))
-            ((g# (!i32-vec 4096)) (hist-inc f# ,src (fx+ ,p 6) ,(+ hi 512))))
-       (hist-inc g# ,src (fx+ ,p 7) ,(+ hi 768))))
+  ;; Adds one to the u64 counter of byte k of word w in bank `bank`.
+  (defmacro count-byte (c w k bank)
+    `(let ((p# (fx+ (fx+ (ctx/huf-base) ,(fxshl bank 11)) ,(if (fx= k 0) `(fxshl (word-fx ,w 255) 3) `(word-fx (u64-shr ,w ,(- (fxshl k 3) 3)) 2040)))))
+       (u8-vec-set-u64 ,c p# (u64+ (u8-vec-u64-at ,c p#) 1))))
 
-  ;; Counts n groups of eight literals, last group first, in the lower banks.
-  (def- histogram-short ((src &u8-vec) (p i64) (n i64) (wk (!i32-vec 4096))) -> (!i32-vec 4096)
-    (if (and (fx> n 0) (fx>= p 0) (fx< p (fx- (u8-vec-len src) 7)))
-      (let (((wk (!i32-vec 4096)) (hist-eight wk src p 0)))
-        (histogram-short src (fx- p 8) (fx- n 1) wk))
-      wk))
+  ;; Counts eight literals per step in four banks of u64 counters, so that equal neighbors rarely wait for each other.
+  (def- count-loop! ((c !u8-vec) (p i64) (end i64)) -> !u8-vec
+    (if (or (fx> p end) (fx< p 0) (fx> p (fx- (ctx/tab-base) 16)) (fx< (u8-vec-len c) (ctx/tab-base))) c
+      (let* ((w (u8-vec-u64-at c p))
+             ((c1 !u8-vec) (count-byte c w 0 0)) ((c2 !u8-vec) (count-byte c1 w 1 1))
+             ((c3 !u8-vec) (count-byte c2 w 2 2)) ((c4 !u8-vec) (count-byte c3 w 3 3))
+             ((c5 !u8-vec) (count-byte c4 w 4 0)) ((c6 !u8-vec) (count-byte c5 w 5 1))
+             ((c7 !u8-vec) (count-byte c6 w 6 2)) ((c8 !u8-vec) (count-byte c7 w 7 3)))
+        (count-loop! c8 (fx+ p 8) end))))
 
-  ;; Counts n groups of sixteen literals, last group first, in all eight banks.
-  (def- histogram-bulk ((src &u8-vec) (p i64) (n i64) (wk (!i32-vec 4096))) -> (!i32-vec 4096)
-    (if (and (fx> n 0) (fx>= p 0) (fx< p (fx- (u8-vec-len src) 15)))
-      (let* (((lo (!i32-vec 4096)) (hist-eight wk src p 3072))
-             ((wk (!i32-vec 4096)) (hist-eight lo src (fx+ p 8) 3072)))
-        (histogram-bulk src (fx- p 16) (fx- n 1) wk))
-      wk))
+  ;; Counts the last literals one by one.
+  (def- count-tail! ((c !u8-vec) (p i64) (end i64)) -> !u8-vec
+    (if (fx>= p end) c
+      (let* ((i (u8-vec-ref c p)) (n (fx+ (wget c i) 1))) (count-tail! (wset c i n) (fx+ p 1) end))))
 
-  ;; Moves one count from its upper bank to the lower one.
-  (defmacro fold-count (wk ix)
-    `(let* ((i# ,ix) (n# (fxand (fx+ (i32-vec-ref ,wk i#) (i32-vec-ref ,wk (fx+ i# 3072))) 262143)))
-       (i32-vec-set (i32-vec-set ,wk i# n#) (fx+ i# 3072) 0)))
+  ;; Clears the banks and counts whole words. A function of its own, so that the loop is compiled on its own.
+  (def- count-banks! ((c !u8-vec) (p i64) (end i64)) -> !u8-vec (count-loop! (clear c 0 2048) p end))
 
-  ;; Moves the four upper banks into the lower ones, leaving the upper ones zero
-  ;; for the next call. No other phase writes to them.
-  (def- fold-banks ((wk (!i32-vec 4096)) (i i64)) -> (!i32-vec 4096)
-    (if (fx>= i 1024) wk
-      (let* ((j (fxand i 1020))
-             ((wk (!i32-vec 4096)) (fold-count wk (fxor j 0)))
-             ((wk (!i32-vec 4096)) (fold-count wk (fxor j 1)))
-             ((wk (!i32-vec 4096)) (fold-count wk (fxor j 2)))
-             ((wk (!i32-vec 4096)) (fold-count wk (fxor j 3))))
-        (fold-banks wk (fx+ i 4)))))
+  ;; Sums the banks and packs the totals into the u32 lanes 0 to 255. Lane i never overtakes the counters still to read.
+  (def- fold-banks! ((c !u8-vec) (i i64)) -> !u8-vec
+    (if (or (fx>= i 256) (fx< (u8-vec-len c) (ctx/tab-base))) c
+      (let* ((j (fxand i 255)) (n (word-fx (u64+ (u64+ (bank-at c j 0) (bank-at c j 1)) (u64+ (bank-at c j 2) (bank-at c j 3))) 262143)))
+        (fold-banks! (wset c j n) (fx+ i 1)))))
 
-  ;; Zeroes the four lower banks.
-  (def- clear-banks ((wk (!i32-vec 4096)) (i i64)) -> (!i32-vec 4096)
-    (if (fx>= i 1024) wk
-      (let* ((j (fxand i 1020))
-             ((wk (!i32-vec 4096)) (i32-vec-set (i32-vec-set wk j 0) (fxor j 1) 0))
-             ((wk (!i32-vec 4096)) (i32-vec-set (i32-vec-set wk (fxor j 2) 0) (fxor j 3) 0)))
-        (clear-banks wk (fx+ i 4)))))
+  ;; Counter i of bank k.
+  (defmacro bank-at (c i k) `(u8-vec-u64-at ,c (fx+ (fx+ (ctx/huf-base) ,(fxshl k 11)) (fxshl ,i 3))))
 
-  ;; Counts the final zero to fifteen bytes, without reading past the input.
-  (def- histogram-tail ((src &u8-vec) (p i64) (left i64) (wk (!i32-vec 4096))) -> (!i32-vec 4096)
-    (if (fx<= left 0) wk (histogram-tail src (fx+ p 1) (fx- left 1) (hist-inc wk src p 0))))
+  ;; Counts the first n bytes of the literal region (at most 128 KiB) and finds the largest count.
+  (def huff-histogram! ((c !u8-vec) (n i64)) -> !u8-vec
+    (let* ((p (ctx/lit-base)) (e (fx+ p n)))
+      (max-loop! (if (fx< n 512) (count-tail! (clear c 0 256) p e)
+                   (count-tail! (fold-banks! (count-banks! c p (fx- e 8)) 0) (fx+ p (fxand n -8)) e)) 0 0)))
 
-  ;; Builds four independent byte histograms for a span of at most 128 KiB.
-  ;; Invalid spans leave an empty histogram. Does not change the repeat tree.
-  ;; Spans from 4 KiB up repay folding eight banks, and count pairs of groups.
-  (def huff-histogram! ((src &u8-vec) (p i64) (n i64) (wk (!i32-vec 4096))) -> (!i32-vec 4096)
-    (let (((wk (!i32-vec 4096)) (clear-banks wk 0)))
-      (if (and (fx<= n 131072) (emit/check-lit-span (u8-vec-len src) p n))
-        (let* ((groups (if (fx< n 4096) (fxshr n 3) (fxshl (fxshr n 4) 1))) (pairs (fxshr groups 1))
-               ((wk (!i32-vec 4096)) (if (fx< groups 512) (histogram-short src (fx+ p (fxshl (fx- groups 1) 3)) groups wk)
-                                       (fold-banks (histogram-bulk src (fx+ p (fxshl (fx- pairs 1) 4)) pairs wk) 0))))
-          (histogram-tail src (fx+ p (fxshl groups 3)) (fx- n (fxshl groups 3)) wk)) wk)))
+  ;; Leaves the largest count in lane 2983.
+  (def- max-loop! ((c !u8-vec) (i i64) (top i64)) -> !u8-vec
+    (if (or (fx>= i 256) (not (fixed-ok? c))) (wset c 2983 top) (let ((n (wget c (fxand i 255)))) (max-loop! c (fx+ i 1) (if (fx> n top) n top)))))
 
-  ;; Reduces the four banks for one symbol, or returns zero outside the byte alphabet.
-  (def huff-count ((wk (&i32-vec 4096)) (sym i64)) -> i64
-    (if (or (fx< sym 0) (fx> sym 255)) 0
-      (let ((s (fxand sym 255)))
-        (fx+ (fx+ (i32-vec-ref wk s) (i32-vec-ref wk (fxor s 256)))
-             (fx+ (i32-vec-ref wk (fxor s 512)) (i32-vec-ref wk (fxor s 768)))))))
+  ;; Counts the first or, from k = 1, the last 4 KiB of n >= 16384 literals.
+  (def huff-sample! ((c !u8-vec) (n i64) (k i64)) -> !u8-vec
+    (let ((p (fx+ (ctx/lit-base) (fxand (fx* k (fx- n 4096)) 131071)))) (fold-banks! (count-banks! c p (fx+ p 4088)) 0)))
+
+  ;; Largest symbol count, valid until a tree is planned.
+  (def huff-max-count ((wk &u8-vec)) -> i64 (wget wk 2983))
+
+  ;; Count of one symbol, or zero outside the byte alphabet.
+  (def huff-count ((wk &u8-vec) (sym i64)) -> i64 (if (or (fx< sym 0) (fx> sym 255)) 0 (wget wk sym)))
 
   ;; Packs nonzero frequencies in symbol order; returns count and highest symbol.
-  (def- collect-leaves ((wk (!i32-vec 4096)) (s i64) (n i64) (last i64)) -> (!i32-vec 4096)
+  (def- collect-leaves ((wk !u8-vec) (s i64) (n i64) (last i64)) -> !u8-vec
     (if (fx>= s 256)
-      (i32-vec-set (i32-vec-set wk 2982 (fxand n 511)) 2983 (fxand last 255))
+      (wset (wset wk 2982 (fxand n 511)) 2983 (fxand last 255))
       (let ((freq (huff-count wk s)))
         (if (fx= freq 0) (collect-leaves wk (fx+ s 1) n last)
-          (collect-leaves (i32-vec-set wk (fxor 1024 (fxand n 255)) (fxand (fxor (fxshl freq 8) s) 67108863))
+          (collect-leaves (wset wk (fxor 1024 (fxand n 255)) (fxand (fxor (fxshl freq 8) s) 67108863))
                           (fx+ s 1) (fx+ n 1) s)))))
 
   ;; Restores a max heap by moving its larger children up into the hole.
-  (def- sift ((wk (!i32-vec 4096)) (p i64) (n i64) (key i64)) -> (!i32-vec 4096)
+  (def- sift ((wk !u8-vec) (p i64) (n i64) (key i64)) -> !u8-vec
     (let* ((left (fx+ (fxshl p 1) 1)) (right (fx+ left 1)) (pi (fxor 1024 (fxand p 255))))
-      (if (fx>= left n) (i32-vec-set wk pi key)
-        (let* ((a (i32-vec-ref wk (fxor 1024 (fxand left 255))))
-               (b (if (fx< right n) (i32-vec-ref wk (fxor 1024 (fxand right 255))) -1))
+      (if (fx>= left n) (wset wk pi key)
+        (let* ((a (wget wk (fxor 1024 (fxand left 255))))
+               (b (if (fx< right n) (wget wk (fxor 1024 (fxand right 255))) -1))
                (v (if (fx> b a) b a)))
-          (if (fx>= key v) (i32-vec-set wk pi key)
-            (sift (i32-vec-set wk pi v) (if (fx> b a) right left) n key))))))
+          (if (fx>= key v) (wset wk pi key)
+            (sift (wset wk pi v) (if (fx> b a) right left) n key))))))
 
   ;; Heapifies the leaves in linear time before the sort phase.
-  (def- heapify ((wk (!i32-vec 4096)) (p i64) (n i64)) -> (!i32-vec 4096)
+  (def- heapify ((wk !u8-vec) (p i64) (n i64)) -> !u8-vec
     (if (fx< p 0) wk
-      (let ((key (i32-vec-ref wk (fxor 1024 (fxand p 255)))))
+      (let ((key (wget wk (fxor 1024 (fxand p 255)))))
         (heapify (sift wk p n key) (fx- p 1) n))))
 
   ;; Sorts by frequency, then symbol, in place and with bounded worst-case work.
-  (def- sort-leaves ((wk (!i32-vec 4096)) (n i64)) -> (!i32-vec 4096)
+  (def- sort-leaves ((wk !u8-vec) (n i64)) -> !u8-vec
     (if (fx<= n 1) wk
       (let* ((j (fx- n 1)) (p (fxor 1024 (fxand j 255)))
-             (key (i32-vec-ref wk p)) (root (i32-vec-ref wk 1024)))
-        (sort-leaves (sift (i32-vec-set wk p root) 0 j key) j))))
+             (key (wget wk p)) (root (wget wk 1024)))
+        (sort-leaves (sift (wset wk p root) 0 j key) j))))
 
   ;; Selects the cheaper head of the sorted leaf and internal queues.
-  (def- leaf-first? ((wk (&i32-vec 4096)) (leaf i64) (node i64) (n i64) (end i64)) -> bool
+  (def- leaf-first? ((wk &u8-vec) (leaf i64) (node i64) (n i64) (end i64)) -> bool
     (and (fx< leaf n)
          (or (fx>= node end)
-             (fx<= (fxshr (i32-vec-ref wk (fxor 1024 (fxand leaf 255))) 8)
-                   (i32-vec-ref wk (fxor 1280 (fxand node 255)))))))
+             (fx<= (fxshr (wget wk (fxor 1024 (fxand leaf 255))) 8)
+                   (wget wk (fxor 1280 (fxand node 255)))))))
 
   ;; Builds an ordinary Huffman tree by merging two FIFO queues. Node IDs 0..255
   ;; are leaves; internal IDs start at 256. Parents always have a larger ID.
-  (def- merge-tree ((wk (!i32-vec 4096)) (leaf i64) (node i64) (n i64) (end i64)) -> (!i32-vec 4096)
+  (def- merge-tree ((wk !u8-vec) (leaf i64) (node i64) (n i64) (end i64)) -> !u8-vec
     (if (fx>= end (fx- n 1)) wk
       (let* ((al (leaf-first? wk leaf node n end)) (l1 (fx+ leaf (if al 1 0))) (n1 (fx+ node (if al 0 1)))
              (bl (leaf-first? wk l1 n1 n end)) (l2 (fx+ l1 (if bl 1 0))) (n2 (fx+ n1 (if bl 0 1)))
-             (aw (if al (fxshr (i32-vec-ref wk (fxor 1024 (fxand leaf 255))) 8)
-                   (i32-vec-ref wk (fxor 1280 (fxand node 255)))))
-             (bw (if bl (fxshr (i32-vec-ref wk (fxor 1024 (fxand l1 255))) 8)
-                   (i32-vec-ref wk (fxor 1280 (fxand n1 255)))))
+             (aw (if al (fxshr (wget wk (fxor 1024 (fxand leaf 255))) 8)
+                   (wget wk (fxor 1280 (fxand node 255)))))
+             (bw (if bl (fxshr (wget wk (fxor 1024 (fxand l1 255))) 8)
+                   (wget wk (fxor 1280 (fxand n1 255)))))
              (ai (if al leaf (fx+ node 256))) (bi (if bl l1 (fx+ n1 256)))
              (parent (fxor 256 (fxand end 255)))
-             ((wk (!i32-vec 4096)) (i32-vec-set wk (fxor 1536 (fxand ai 511)) parent))
-             ((wk (!i32-vec 4096)) (i32-vec-set wk (fxor 1536 (fxand bi 511)) parent)))
-        (merge-tree (i32-vec-set wk (fxor 1280 (fxand end 255)) (fxand (fx+ aw bw) 262143)) l2 n2 n (fx+ end 1)))))
+             ((wk !u8-vec) (wset wk (fxor 1536 (fxand ai 511)) parent))
+             ((wk !u8-vec) (wset wk (fxor 1536 (fxand bi 511)) parent)))
+        (merge-tree (wset wk (fxor 1280 (fxand end 255)) (fxand (fx+ aw bw) 262143)) l2 n2 n (fx+ end 1)))))
 
   ;; Replaces each internal parent link with its already-known depth, top-down.
-  (def- internal-depths ((wk (!i32-vec 4096)) (p i64)) -> (!i32-vec 4096)
+  (def- internal-depths ((wk !u8-vec) (p i64)) -> !u8-vec
     (if (fx< p 256) wk
-      (let* ((i (fxor 1536 (fxand p 511))) (par (i32-vec-ref wk i))
-             (d (fx+ (i32-vec-ref wk (fxor 1536 (fxand par 511))) 1)))
-        (internal-depths (i32-vec-set wk i (fxand d 255)) (fx- p 1)))))
+      (let* ((i (fxor 1536 (fxand p 511))) (par (wget wk i))
+             (d (fx+ (wget wk (fxor 1536 (fxand par 511))) 1)))
+        (internal-depths (wset wk i (fxand d 255)) (fx- p 1)))))
 
   ;; Clamps leaf depths to 11 and counts the excess in units of a deepest leaf.
-  (def- length-counts ((wk (!i32-vec 4096)) (p i64) (slots i64) (longest i64)) -> (!i32-vec 4096)
+  (def- length-counts ((wk !u8-vec) (p i64) (slots i64) (longest i64)) -> !u8-vec
     (if (fx< p 0)
-      (i32-vec-set (i32-vec-set wk 2982 (fxand (fx- slots 2048) 511)) 2977 (fxand longest 15))
-      (let* ((par (i32-vec-ref wk (fxor 1536 (fxand p 255))))
-             (d0 (fx+ (i32-vec-ref wk (fxor 1536 (fxand par 511))) 1)) (d (if (fx> d0 11) 11 d0))
-             (r (fxor 2560 (fxand d 15))) (c (fxand (fx+ (i32-vec-ref wk r) 1) 511))
+      (wset (wset wk 2982 (fxand (fx- slots 2048) 511)) 2977 (fxand longest 15))
+      (let* ((par (wget wk (fxor 1536 (fxand p 255))))
+             (d0 (fx+ (wget wk (fxor 1536 (fxand par 511))) 1)) (d (if (fx> d0 11) 11 d0))
+             (r (fxor 2560 (fxand d 15))) (c (fxand (fx+ (wget wk r) 1) 511))
              (s (fxshl 1 (fxand (fx- 11 d) 15))))
-        (length-counts (i32-vec-set wk r c) (fx- p 1) (fx+ slots s) (if (fx> d longest) d longest)))))
+        (length-counts (wset wk r c) (fx- p 1) (fx+ slots s) (if (fx> d longest) d longest)))))
 
   ;; Split a shallower leaf and drop one depth-11 leaf. This preserves leaf
   ;; count and reduces the integer Kraft excess by exactly one each time.
-  (def- limit-lengths ((wk (!i32-vec 4096)) (excess i64) (d i64)) -> (!i32-vec 4096)
+  (def- limit-lengths ((wk !u8-vec) (excess i64) (d i64)) -> !u8-vec
     (if (fx<= excess 0) wk
-      (let* ((i (fxor 2560 (fxand d 15))) (c (i32-vec-ref wk i)))
+      (let* ((i (fxor 2560 (fxand d 15))) (c (wget wk i)))
         (if (fx= c 0) (limit-lengths wk excess (fx- d 1))
-          (let* ((j (fx+ i 1)) (c1 (i32-vec-ref wk j))
-                 ((wk (!i32-vec 4096)) (i32-vec-set wk i (fxand (fx- c 1) 511)))
-                 ((wk (!i32-vec 4096)) (i32-vec-set wk j (fxand (fx+ c1 2) 511)))
-                 (deep (fxand (fx- (i32-vec-ref wk 2571) 1) 511)))
-            (limit-lengths (i32-vec-set wk 2571 deep) (fx- excess 1) 10))))))
+          (let* ((j (fx+ i 1)) (c1 (wget wk j))
+                 ((wk !u8-vec) (wset wk i (fxand (fx- c 1) 511)))
+                 ((wk !u8-vec) (wset wk j (fxand (fx+ c1 2) 511)))
+                 (deep (fxand (fx- (wget wk 2571) 1) 511)))
+            (limit-lengths (wset wk 2571 deep) (fx- excess 1) 10))))))
 
   ;; Assigns the longest widths to the cheapest leaves. Records total bit cost
   ;; and replaces each length count with its initial RFC canonical code.
-  (def- assign-lengths ((wk (!i32-vec 4096)) (d i64) (p i64) (left i64) (rank i64) (cost i64)) -> (!i32-vec 4096)
-    (cond ((fx<= d 0) (i32-vec-set wk 2981 (fxand cost 2097151)))
+  (def- assign-lengths ((wk !u8-vec) (d i64) (p i64) (left i64) (rank i64) (cost i64)) -> !u8-vec
+    (cond ((fx<= d 0) (wset wk 2981 (fxand cost 2097151)))
           ((fx= left 0)
-           (let* ((d1 (fx- d 1)) (i (fxor 2560 (fxand d1 15))) (count (i32-vec-ref wk i)) (start (fxshr rank 1)))
-             (assign-lengths (i32-vec-set wk i (fxand start 4095)) d1 p count start cost)))
-          (t (let* ((leaf (i32-vec-ref wk (fxor 1024 (fxand p 255)))) (s (fxand leaf 255)))
-               (assign-lengths (i32-vec-set wk (fxor 2048 s) (fxand d 15)) d (fx+ p 1) (fx- left 1)
+           (let* ((d1 (fx- d 1)) (i (fxor 2560 (fxand d1 15))) (count (wget wk i)) (start (fxshr rank 1)))
+             (assign-lengths (wset wk i (fxand start 4095)) d1 p count start cost)))
+          (t (let* ((leaf (wget wk (fxor 1024 (fxand p 255)))) (s (fxand leaf 255)))
+               (assign-lengths (wset wk (fxor 2048 s) (fxand d 15)) d (fx+ p 1) (fx- left 1)
                                (fx+ rank 1) (fx+ cost (fx* d (fxshr leaf 8))))))))
 
-  ;; Finishes canonical codes in byte order: width in the low six bits, code
-  ;; from bit 15 up, all below 2^26. A missing symbol is -2^26 with width zero,
-  ;; so its sign survives the largest 33-bit packing shift past three 11-bit codes.
-  (def- canonical ((wk (!i32-vec 4096)) (s i64)) -> (!i32-vec 4096)
+  ;; Finishes canonical codes in byte order within each rank. An entry holds the width in its low six bits and the
+  ;; code from bit 15 up. A missing symbol is zero.
+  (def- canonical ((wk !u8-vec) (s i64)) -> !u8-vec
     (if (fx>= s 256) wk
-      (let* ((p (fxor 2048 (fxand s 255))) (d (fxand (i32-vec-ref wk p) 15)) (r (fxor 2560 d)))
-        (if (fx= d 0) (canonical (i32-vec-set wk p -67108864) (fx+ s 1))
-          (let* ((code (i32-vec-ref wk r))
-                 ((wk (!i32-vec 4096)) (i32-vec-set wk p (fxand (fxor (fxshl code 15) d) 67108863))))
-            (canonical (i32-vec-set wk r (fxand (fx+ code 1) 4095)) (fx+ s 1)))))))
+      (let* ((d (wget wk (fxor 2048 (fxand s 255)))))
+        (if (fx= d 0) (canonical wk (fx+ s 1))
+          (let* ((r (fxor 2560 (fxand d 15))) (code (wget wk r)) (e (fxor (fxshl code 15) d))
+                 ((wk !u8-vec) (wset wk (fxor 2048 (fxand s 255)) e)))
+            (canonical (wset wk r (fx+ code 1)) (fx+ s 1)))))))
 
   ;; Converts a planned width to its wire weight; zero denotes an absent symbol.
-  (def- weight ((wk (&i32-vec 4096)) (s i64) (depth i64)) -> i64
-    (let ((d (fxand (i32-vec-ref wk (fxor 2048 (fxand s 255))) 15)))
+  (def- weight ((wk &u8-vec) (s i64) (depth i64)) -> i64
+    (let ((d (fxand (wget wk (fxor 2048 (fxand s 255))) 15)))
       (if (fx= d 0) 0 (fx- (fx+ depth 1) d))))
 
   ;; Direct weights are high-nibble first and omit the last nonzero symbol.
-  (def- direct-tree ((wk (!i32-vec 4096)) (n i64) (depth i64) (i i64)) -> (!i32-vec 4096)
+  (def- direct-tree ((wk !u8-vec) (n i64) (depth i64) (i i64)) -> !u8-vec
     (if (fx>= i n)
-      (i32-vec-set (i32-vec-set wk 2576 (fxand (fx+ 127 n) 255)) 2976 (fxand (fx+ 1 (fxshr i 1)) 255))
+      (wset (wset wk 2576 (fxand (fx+ 127 n) 255)) 2976 (fxand (fx+ 1 (fxshr i 1)) 255))
       (let* ((a (weight wk i depth)) (b (if (fx< (fx+ i 1) n) (weight wk (fx+ i 1) depth) 0)))
-        (direct-tree (i32-vec-set wk (fx+ 2577 (fxand (fxshr i 1) 127)) (fxand (fxor (fxshl a 4) b) 255)) n depth (fx+ i 2)))))
+        (direct-tree (wset wk (fx+ 2577 (fxand (fxshr i 1) 127)) (fxand (fxor (fxshl a 4) b) 255)) n depth (fx+ i 2)))))
 
   ;; Counts weights, not literals, for the finite-state header alphabet (0..11).
-  (def- weight-counts ((wk (!i32-vec 4096)) (n i64) (depth i64)) -> (!i32-vec 4096)
+  (def- weight-counts ((wk !u8-vec) (n i64) (depth i64)) -> !u8-vec
     (if (fx<= n 0) wk
       (let* ((i (fx- n 1)) (p (fxor 2800 (fxand (weight wk i depth) 15)))
-             (c (fxand (fx+ (i32-vec-ref wk p) 1) 255)))
-        (weight-counts (i32-vec-set wk p c) i depth))))
+             (c (fxand (fx+ (wget wk p) 1) 255)))
+        (weight-counts (wset wk p c) i depth))))
 
   ;; Finds the mode and number of distinct weights before scaling probabilities.
-  (def- weight-stats ((wk (&i32-vec 4096)) (i i64) (live i64) (best i64) (top i64)) -> (values i64 i64)
+  (def- weight-stats ((wk &u8-vec) (i i64) (live i64) (best i64) (top i64)) -> (values i64 i64)
     (if (fx>= i 12) (values live best)
-      (let ((n (i32-vec-ref wk (fxor 2800 (fxand i 15)))))
+      (let ((n (wget wk (fxor 2800 (fxand i 15)))))
         (weight-stats wk (fx+ i 1) (fx+ live (if (fx= n 0) 0 1)) (if (fx> n top) i best) (if (fx> n top) n top)))))
 
   ;; Assigns at least one of 64 states per live weight and gives rounding slack
   ;; to the mode. A singleton reserves one state for an unused weight.
-  (def- normalize ((wk (!i32-vec 4096)) (i i64) (free i64) (left i64) (n i64) (best i64)) -> (!i32-vec 4096)
+  (def- normalize ((wk !u8-vec) (i i64) (free i64) (left i64) (n i64) (best i64)) -> !u8-vec
     (if (fx>= i 12)
-      (let* ((p (fxor 2816 (fxand best 15))) (v (fxand (fx+ left (i32-vec-ref wk p)) 63)))
-        (i32-vec-set wk p v))
-      (let* ((c (i32-vec-ref wk (fxor 2800 (fxand i 15))))
+      (let* ((p (fxor 2816 (fxand best 15))) (v (fxand (fx+ left (wget wk p)) 63)))
+        (wset wk p v))
+      (let* ((c (wget wk (fxor 2800 (fxand i 15))))
              (v (if (fx> c 0) (fx+ 1 (fx/ (fx* c free) n)) 0)))
-        (normalize (i32-vec-set wk (fxor 2816 (fxand i 15)) (fxand v 63)) (fx+ i 1) free (fx- left v) n best))))
+        (normalize (wset wk (fxor 2816 (fxand i 15)) (fxand v 63)) (fx+ i 1) free (fx- left v) n best))))
 
   ;; Appends up to seven low bits to the zeroed weight wire, little-endian.
-  (def- weight-bits ((wk (!i32-vec 4096)) (p i64) (v i64)) -> (!i32-vec 4096)
+  (def- weight-bits ((wk !u8-vec) (p i64) (v i64)) -> !u8-vec
     (let* ((i (fx+ 2577 (fxshr p 3))) (word (fxshl v (fxand p 7)))
-           (lo (fxand (fxor (i32-vec-ref wk i) word) 255))
-           (hi (fxand (fxor (i32-vec-ref wk (fx+ i 1)) (fxshr word 8)) 255)))
-      (i32-vec-set (i32-vec-set wk i lo) (fx+ i 1) hi)))
+           (lo (fxand (fxor (wget wk i) word) 255))
+           (hi (fxand (fxor (wget wk (fx+ i 1)) (fxshr word 8)) 255)))
+      (wset (wset wk i lo) (fx+ i 1) hi)))
 
   ;; Encodes a zero-run in 2-bit chunks after a zero normalized count.
-  (def- norm-run ((wk (!i32-vec 4096)) (i i64) (left i64) (p i64) (run i64)) -> (!i32-vec 4096)
-    (if (fx= (i32-vec-ref wk (fxor 2816 (fxand i 15))) 0)
+  (def- norm-run ((wk !u8-vec) (i i64) (left i64) (p i64) (run i64)) -> !u8-vec
+    (if (fx= (wget wk (fxor 2816 (fxand i 15))) 0)
       (if (fx= run 2) (norm-run (weight-bits wk p 3) (fx+ i 1) left (fx+ p 2) 0)
         (norm-run wk (fx+ i 1) left p (fx+ run 1)))
       (norm-wire (weight-bits wk p run) i left (fx+ p 2))))
 
   ;; Inverts RFC 8878 truncated-binary normalized counts, byte-aligning only
   ;; after the count distribution reaches a total of 64.
-  (def- norm-wire ((wk (!i32-vec 4096)) (i i64) (left i64) (p i64)) -> (!i32-vec 4096)
-    (if (fx= left 0) (i32-vec-set wk 2982 (fxand (fx+ p 7) 2040))
-      (let* ((n (i32-vec-ref wk (fxor 2816 (fxand i 15)))) (v (fx+ n 1))
+  (def- norm-wire ((wk !u8-vec) (i i64) (left i64) (p i64)) -> !u8-vec
+    (if (fx= left 0) (wset wk 2982 (fxand (fx+ p 7) 2040))
+      (let* ((n (wget wk (fxor 2816 (fxand i 15)))) (v (fx+ n 1))
              (k (fx- 63 (i64-clz (fx+ left 1)))) (half (fxshl 1 k)) (short (fx- (fx- (fxshl half 1) 2) left))
              (p1 (fx+ p (if (fx< v short) k (fx+ k 1))))
-             ((wk (!i32-vec 4096)) (weight-bits wk p (if (fx>= v half) (fx+ v short) v))))
+             ((wk !u8-vec) (weight-bits wk p (if (fx>= v half) (fx+ v short) v))))
         (if (fx= n 0) (norm-run wk (fx+ i 1) left p1 0)
           (norm-wire wk (fx+ i 1) (fx- left n) p1)))))
 
   ;; Spreads all positive weights with the RFC's stride 43 for a 64-state table.
-  (def- spread ((wk (!i32-vec 4096)) (s i64) (pos i64) (n i64) (start i64)) -> (!i32-vec 4096)
+  (def- spread ((wk !u8-vec) (s i64) (pos i64) (n i64) (start i64)) -> !u8-vec
     (cond ((fx> n 0)
-           (spread (i32-vec-set wk (fx+ 2848 (fxand pos 63)) (fxand (fx- s 1) 15)) s (fxand (fx+ pos 43) 63) (fx- n 1) start))
+           (spread (wset wk (fx+ 2848 (fxand pos 63)) (fxand (fx- s 1) 15)) s (fxand (fx+ pos 43) 63) (fx- n 1) start))
           ((fx>= s 12) wk)
-          (t (let ((c (i32-vec-ref wk (fxor 2816 (fxand s 15)))))
-               (spread (i32-vec-set wk (fxor 2832 (fxand s 15)) (fxand start 127))
+          (t (let ((c (wget wk (fxor 2816 (fxand s 15)))))
+               (spread (wset wk (fxor 2832 (fxand s 15)) (fxand start 127))
                        (fx+ s 1) pos c (fx+ start c))))))
 
   ;; Transposes the spread table into state-position lists grouped by symbol.
-  (def- inverse ((wk (!i32-vec 4096)) (p i64)) -> (!i32-vec 4096)
+  (def- inverse ((wk !u8-vec) (p i64)) -> !u8-vec
     (if (fx>= p 64) wk
-      (let* ((s (fxand (i32-vec-ref wk (fx+ 2848 (fxand p 63))) 15))
-             (i (fxor 2832 s)) (next (i32-vec-ref wk i))
-             ((wk (!i32-vec 4096)) (i32-vec-set wk (fx+ 2912 (fxand next 63)) (fxand p 63))))
-        (inverse (i32-vec-set wk i (fxand (fx+ next 1) 127)) (fx+ p 1)))))
+      (let* ((s (fxand (wget wk (fx+ 2848 (fxand p 63))) 15))
+             (i (fxor 2832 s)) (next (wget wk i))
+             ((wk !u8-vec) (wset wk (fx+ 2912 (fxand next 63)) (fxand p 63))))
+        (inverse (wset wk i (fxand (fx+ next 1) 127)) (fx+ p 1)))))
 
   ;; Starts a lane at the first inverse entry, whose decoding width is nonzero
   ;; so a reader can detect the end by exhausting the bitstream.
-  (def- seed ((wk (&i32-vec 4096)) (s i64)) -> i64
-    (let* ((s (fxand s 15)) (f (i32-vec-ref wk (fxor 2816 s)))
-           (end (i32-vec-ref wk (fxor 2832 s))))
-      (i32-vec-ref wk (fx+ 2912 (fxand (fx- end f) 63)))))
+  (def- seed ((wk &u8-vec) (s i64)) -> i64
+    (let* ((s (fxand s 15)) (f (wget wk (fxor 2816 s)))
+           (end (wget wk (fxor 2832 s))))
+      (wget wk (fx+ 2912 (fxand (fx- end f) 63)))))
 
   ;; Walks the weight sequence backwards, alternating the even and odd FSE
   ;; lanes. The state inverse chooses the unique transition containing q.
-  (def- weight-stream ((wk (!i32-vec 4096)) (depth i64) (i i64) (p i64) (even i64) (odd i64)) -> (!i32-vec 4096)
+  (def- weight-stream ((wk !u8-vec) (depth i64) (i i64) (p i64) (even i64) (odd i64)) -> !u8-vec
     (if (fx< i 0)
-      (let* (((wk (!i32-vec 4096)) (weight-bits wk p odd))
-             ((wk (!i32-vec 4096)) (weight-bits wk (fx+ p 6) even))
-             ((wk (!i32-vec 4096)) (weight-bits wk (fx+ p 12) 1))
+      (let* (((wk !u8-vec) (weight-bits wk p odd))
+             ((wk !u8-vec) (weight-bits wk (fx+ p 6) even))
+             ((wk !u8-vec) (weight-bits wk (fx+ p 12) 1))
              (size (fxshr (fx+ p 20) 3)))
         (if (fx>= size 128) wk
-          (i32-vec-set (i32-vec-set wk 2576 (fxand size 127)) 2976 (fxand (fx+ size 1) 255))))
+          (wset (wset wk 2576 (fxand size 127)) 2976 (fxand (fx+ size 1) 255))))
       (let* ((s (fxand (weight wk i depth) 15)) (e? (fx= (fxand i 1) 0))
-             (q (if e? even odd)) (f (i32-vec-ref wk (fxor 2816 s)))
+             (q (if e? even odd)) (f (wget wk (fxor 2816 s)))
              (wide (fx- (i64-clz f) 57)) (full (fx+ q 64))
              (nb (if (fx< full (fxshl f wide)) (fx- wide 1) wide))
-             (ix (fx+ (fx- (i32-vec-ref wk (fxor 2832 s)) (fxshl f 1)) (fxshr full nb)))
-             (state (i32-vec-ref wk (fx+ 2912 (fxand ix 63))))
+             (ix (fx+ (fx- (wget wk (fxor 2832 s)) (fxshl f 1)) (fxshr full nb)))
+             (state (wget wk (fx+ 2912 (fxand ix 63))))
              (bits (fxand full (fx- (fxshl 1 nb) 1))))
         (weight-stream (weight-bits wk p bits) depth (fx- i 1) (fx+ p nb) (if e? state even) (if e? odd state)))))
 
   ;; Writes an FSE-compressed weight header; zero tree size means it did not fit
   ;; the one-byte size field. The final symbol's weight is implicit as in Direct.
-  (def- fse-tree ((wk (!i32-vec 4096)) (n i64) (depth i64)) -> (!i32-vec 4096)
-    (let (((wk (!i32-vec 4096)) (weight-counts (clear (clear wk 2576 2800) 2800 2812) n depth)))
+  (def- fse-tree ((wk !u8-vec) (n i64) (depth i64)) -> !u8-vec
+    (let (((wk !u8-vec) (weight-counts (clear (clear wk 2576 2800) 2800 2812) n depth)))
       (bind ((live i64) (best i64)) (weight-stats wk 0 0 0 0)
-        (let* (((wk (!i32-vec 4096))
+        (let* (((wk !u8-vec)
                  (if (fx= live 1)
-                   (let* ((alt (if (fx= best 0) 1 0)) ((wk (!i32-vec 4096)) (clear wk 2816 2828)))
-                     (i32-vec-set (i32-vec-set wk (fxor 2816 (fxand best 15)) 63) (fxor 2816 alt) 1))
+                   (let* ((alt (if (fx= best 0) 1 0)) ((wk !u8-vec) (clear wk 2816 2828)))
+                     (wset (wset wk (fxor 2816 (fxand best 15)) 63) (fxor 2816 alt) 1))
                    (normalize wk 0 (fx- 64 live) 64 n best)))
-               ((wk (!i32-vec 4096)) (inverse (spread wk 0 0 0 0) 0))
+               ((wk !u8-vec) (inverse (spread wk 0 0 0 0) 0))
                (a (seed wk (weight wk (fx- n 1) depth))) (b (seed wk (weight wk (fx- n 2) depth)))
                (odd? (fx= (fxand n 1) 0))
-               ((wk (!i32-vec 4096)) (norm-wire (weight-bits wk 0 1) 0 64 4))
-               (p (i32-vec-ref wk 2982)))
+               ((wk !u8-vec) (norm-wire (weight-bits wk 0 1) 0 64 4))
+               (p (wget wk 2982)))
           (weight-stream wk depth (fx- n 3) p (if odd? b a) (if odd? a b))))))
 
-  ;; Plans RAW, RLE or a fresh Huffman tree for this exact input span. Invalid
-  ;; spans invalidate the plan; repeat tree contents never change here.
-  (def huff-plan! ((src u8-vec) (p i64) (n i64) (wk (!i32-vec 4096))) -> (!i32-vec 4096)
-    (let* ((ok (and (fx<= n 131072) (emit/check-lit-span (u8-vec-len src) p n)))
-           ((wk (!i32-vec 4096)) (i32-vec-set (clear wk 2976 2979) 2980 (if ok (fxand n 262143) -1)))
-           ((wk (!i32-vec 4096)) (i32-vec-set wk 2978 -1)))
-      (if (or (not ok) (fx= n 0)) wk
-        (let* (((w (!i32-vec 4096)) (collect-leaves (huff-histogram! src p n wk) 0 0 -1))
-               (live (i32-vec-ref w 2982)) (last (i32-vec-ref w 2983)))
-          (if (fx= live 1) (i32-vec-set w 2978 (fxand last 255))
-            (let* (((w (!i32-vec 4096)) (sort-leaves (heapify w (fx- (fxshr live 1) 1) live) live))
-                   ((w (!i32-vec 4096)) (merge-tree w 0 0 live 0))
-                   (root (fx+ 254 live))
-                   ((w (!i32-vec 4096)) (internal-depths (i32-vec-set w (fxor 1536 (fxand root 511)) 0) (fx- root 1)))
-                   ((w (!i32-vec 4096)) (length-counts (clear w 2560 2576) (fx- live 1) 0 0))
-                   (excess (i32-vec-ref w 2982)) (depth (i32-vec-ref w 2977))
-                   ((w (!i32-vec 4096)) (limit-lengths w excess 10))
-                   (rank (fxor 2560 (fxand depth 15))) (count (i32-vec-ref w rank))
-                   ((w (!i32-vec 4096)) (i32-vec-set (clear w 2048 2304) rank 0))
-                   ((w (!i32-vec 4096)) (canonical (assign-lengths w depth 0 count 0 0) 0)))
-              (if (fx<= last 128) (direct-tree w last depth 0) (fse-tree w last depth))))))))
+  ;; Plans a fresh Huffman tree for the counted literals, which must hold at least two distinct symbols. The repeat
+  ;; tree never changes here.
+  (def huff-plan! ((wk !u8-vec)) -> !u8-vec
+    (let* (((w !u8-vec) (collect-leaves wk 0 0 -1)) (live (wget w 2982)) (last (wget w 2983)))
+      (if (fx< live 2) (wset w 2976 0)
+        (let* (((w !u8-vec) (sort-leaves (heapify w (fx- (fxshr live 1) 1) live) live))
+               ((w !u8-vec) (merge-tree w 0 0 live 0))
+               (root (fx+ 254 live))
+               ((w !u8-vec) (internal-depths (wset w (fxor 1536 (fxand root 511)) 0) (fx- root 1)))
+               ((w !u8-vec) (length-counts (clear w 2560 2576) (fx- live 1) 0 0))
+               (excess (wget w 2982)) (depth (wget w 2977))
+               ((w !u8-vec) (limit-lengths w excess 10))
+               (rank (fxor 2560 (fxand depth 15))) (count (wget w rank))
+               ((w !u8-vec) (wset (clear w 2048 2304) rank 0))
+               ((w !u8-vec) (canonical (assign-lengths (wset w 2976 0) depth 0 count 0 0) 0)))
+          (if (fx<= last 128) (direct-tree w last depth 0) (fse-tree w last depth))))))
 
-  ;; Reports candidate depth, or zero for RAW, RLE, and invalid spans.
-  (def huff-plan-depth ((wk (&i32-vec 4096))) -> i64 (i32-vec-ref wk 2977))
+  ;; Wire bytes of the planned tree, or zero when there is no usable plan.
+  (def huff-plan-tree-size ((wk &u8-vec)) -> i64 (wget wk 2976))
+  ;; Payload bits of the counted literals under the planned tree.
+  (def huff-plan-bits ((wk &u8-vec)) -> i64 (wget wk 2981))
 
-  ;; True only when the plan carries a real tree and even its worst-case coded
-  ;; size (header, jump table, and one rounding byte per stream) beats RAW, so
-  ;; emission cannot fall back. Emitter and commit guard share this one test.
-  (def- compressed-plan? ((wk (&i32-vec 4096))) -> bool
-    (let* ((n (i32-vec-ref wk 2980)) (tree (i32-vec-ref wk 2976))
-           (bound (fx+ tree (fx+ (fxshr (i32-vec-ref wk 2981) 3) (cond ((fx< n 1024) 4) ((fx< n 16384) 14) (t 15))))))
-      (and (fx> tree 0) (fx> (i32-vec-ref wk 2977) 0) (fx< (i32-vec-ref wk 2978) 0)
-           (fx< bound (fx+ n (raw-header-size n))))))
+  ;; Payload bits of the counted literals under the committed tree, or -1 when it lacks one of them or does not exist.
+  (def huff-repeat-bits ((wk &u8-vec)) -> i64 (if (fx= (wget wk 2979) 0) -1 (repeat-bits wk 0 0)))
 
-  ;; Copies one candidate into the repeat slot after a fresh block is accepted.
-  (def- copy-codes ((wk (!i32-vec 4096)) (i i64)) -> (!i32-vec 4096)
+  ;; Sums count times width over all symbols.
+  (def- repeat-bits ((wk &u8-vec) (i i64) (acc i64)) -> i64
+    (if (or (fx>= i 256) (not (fixed-ok? wk))) acc
+      (let* ((j (fxand i 255)) (n (wget wk j)) (w (word-fx (u8-vec-u64-at wk (fx+ (repeat-table) (fxshl j 3))) 63)))
+        (if (and (fx= w 0) (fx> n 0)) -1 (repeat-bits wk (fx+ i 1) (fx+ acc (fx* n w)))))))
+
+  ;; Rounded-down order-0 entropy of the n counted literals in bits: a lower bound for every tree, up to 1/64.
+  (def huff-entropy-bits ((wk &u8-vec) (n i64)) -> i64 (fxshr (fx- (fx* n (log2-q8 n)) (sum-nlogn wk 0 0)) 8))
+
+  ;; Fixed-point log2(x) in 1/256 bits for x >= 1, with a quadratic correction (error below 0.02 bit).
+  (defmacro log2-q8 (x)
+    `(let* ((y# ,x) (e# (fxxor (i64-clz y#) 63)) (f# (fxand (fxshr (fxshl y# 8) e#) 255)))
+       (fx+ (fxshl e# 8) (fx+ f# (fxshr (fx* (fx* f# (fx- 256 f#)) 88) 16)))))
+
+  ;; Sums n * log2(n) over all counts in 1/256 bits.
+  (def- sum-nlogn ((wk &u8-vec) (i i64) (acc i64)) -> i64
+    (if (or (fx>= i 256) (not (fixed-ok? wk))) acc
+      (let ((n (wget wk (fxand i 255)))) (sum-nlogn wk (fx+ i 1) (if (fx< n 2) acc (fx+ acc (fx* n (log2-q8 n))))))))
+
+  ;; First byte of the repeat table: 256 u64 entries in unused lanes of the FSE workspace. An entry has the layout of a
+  ;; candidate entry, and a missing symbol has only high bits set, which survive arithmetic shifts.
+  (defmacro repeat-table () `(fx+ (ctx/fse-base) 13568))
+
+  ;; Makes the planned tree the repeat tree and records its cost for n literals. Call it only after accepting a block
+  ;; with a fresh Compressed section: raw, RLE and treeless sections keep the prior tree.
+  (def huff-commit-tree! ((wk !u8-vec) (n i64)) -> !u8-vec
+    (let ((depth (wget wk 2977)) (cost (fx/ (fxshl (wget wk 2981) 10) n))) (wset (wset (copy-codes wk 0) 2979 depth) 2980 cost)))
+
+  ;; Copies the candidate table into the repeat table.
+  (def- copy-codes ((wk !u8-vec) (i i64)) -> !u8-vec
     (if (fx>= i 256) wk
-      (let* ((s (fxand i 255)) (e (i32-vec-ref wk (fxor 2048 s))))
-        (copy-codes (i32-vec-set wk (fxor 2304 s) e) (fx+ i 1)))))
-
-  ;; Call only after accepting an emitted Compressed (type 2) section. A plan
-  ;; that is not genuinely compressed, RAW and RLE fallback included, does
-  ;; nothing here and leaves the prior tree in place.
-  (def huff-commit-tree! ((wk (!i32-vec 4096))) -> (!i32-vec 4096)
-    (if (not (compressed-plan? wk)) wk
-      (let ((depth (i32-vec-ref wk 2977)))
-        (i32-vec-set (copy-codes wk 0) 2979 depth))))
+      (let ((e (wget wk (fx+ 2048 i))) (p (fx+ (repeat-table) (fxshl i 3))))
+        (copy-codes (u8-vec-set-u64 wk p (if (fx= e 0) 18446744073709518848 (u64 e))) (fx+ i 1)))))
 
   ;; Selects the RAW/RLE size format: 5, 12 or 20 regenerated size bits.
   (def- raw-header-size ((n i64)) -> i64 (cond ((fx< n 32) 1) ((fx< n 4096) 2) (t 3)))
 
-  ;; Serializes a short little-endian header without touching bytes after it.
-  (def- put-header ((dst !u8-vec) (p i64) (n i64) (word i64)) -> !u8-vec
-    (if (fx<= n 0) dst
-      (put-header (u8-vec-set dst p (fxand word 255)) (fx+ p 1) (fx- n 1) (fxshr word 8))))
+  ;; Records the end of a section, or 0 for one that did not fit.
+  (defmacro stamp (c p) `(u8-vec-set-u32 ,c (ctx/slot-end) ,p))
 
-  ;; Reads the last emission's byte count (zero on failure) from the final
-  ;; four bytes of the destination. The trailer is never part of the wire.
-  (def huff-size ((dst &u8-vec)) -> i64
-    (let ((p (fx- (u8-vec-len dst) 4))) (if (fx< p 0) 0 (u8-vec-u32-at dst p))))
+  ;; Writes n literals as an RLE section (rle) or a raw one at op. The section may use up to eight bytes of slack.
+  (def huff-put-plain! ((c !u8-vec) (n i64) (op i64) (rle bool)) -> !u8-vec
+    (let* ((hs (raw-header-size n)) (fmt (cond ((fx= hs 1) 0) ((fx= hs 2) 4) (t 12))) (p (fx+ op hs))
+           ((c1 !u8-vec) (u8-vec-set-u32 c op (fxor (if rle 1 0) (fxor fmt (fxshl n (if (fx= hs 1) 3 4)))))))
+      (if rle (let ((b (u8-vec-ref c1 (ctx/lit-base)))) (stamp (u8-vec-set c1 p b) (fx+ p 1)))
+        (stamp (u8-vec-copy c1 p c1 (ctx/lit-base) n) (fx+ p n)))))
 
-  ;; Writes the current cursor or final size to the caller-owned trailer.
-  (def- stamp ((dst !u8-vec) (size i64)) -> !u8-vec
-    (let ((p (fx- (u8-vec-len dst) 4))) (if (fx< p 0) dst (u8-vec-set-u32 dst p size))))
+  ;; Copies the planned tree header to p.
+  (def- put-tree ((c !u8-vec) (i i64) (n i64) (p i64)) -> !u8-vec
+    (if (fx>= i n) c (let ((v (wget c (fx+ 2576 i)))) (put-tree (u8-vec-set c p v) (fx+ i 1) n (fx+ p 1)))))
 
-  ;; Writes RAW/RLE into the checked output span and stamps the section length.
-  (def- emit-plain ((src u8-vec) (p i64) (n i64) (dst !u8-vec) (op i64) (end i64) (rle i64)) -> !u8-vec
-    (let* ((hs (raw-header-size n)) (r? (fx>= rle 0)) (size (fx+ hs (if r? 1 n))))
-      (if (fx> size (fx- end op)) (stamp dst 0)
-        (let* ((fmt (cond ((fx= hs 1) 0) ((fx= hs 2) 4) (t 12)))
-               (head (fxor (if r? 1 0) (fxor fmt (fxshl n (if (fx= hs 1) 3 4)))))
-               ((dst !u8-vec) (put-header dst op hs head)))
-          (stamp (if r? (u8-vec-set dst (fx+ op hs) (fxand rle 255))
-                   (u8-vec-copy dst (fx+ op hs) src p n)) size)))))
+  ;; Encodes the first symbols of a stream one by one over the planned (rep nil) or the committed table and adds the end
+  ;; marker. A symbol without a code ends the section with 0.
+  (def- stream-tail ((c !u8-vec) (p i64) (lo i64) (rep bool) (op i64) (acc i64) (nb i64)) -> !u8-vec
+    (cond ((fx>= nb 8) (stream-tail (u8-vec-set c op (fxand acc 255)) p lo rep (fx+ op 1) (fxshr acc 8) (fx- nb 8)))
+          ((fx<= p lo) (stamp (u8-vec-set c op (fxor acc (fxshl 1 nb))) (fx+ op 1)))
+          (t (let* ((p1 (fx- p 1)) (s (u8-vec-ref c p1))
+                    (e (if rep (word-fx (u8-vec-u64-at c (fx+ (repeat-table) (fxshl s 3))) 1073741823) (wget c (fx+ 2048 s)))) (w (fxand e 63)))
+               (if (fx= w 0) (stamp c 0) (stream-tail c p1 lo rep op (fxor acc (fxshl (fxshr e 15) nb)) (fx+ nb w)))))))
 
-  ;; Copies the precomputed tree wire before starting the first literal stream.
-  (def- put-tree ((wk (&i32-vec 4096)) (i i64) (n i64) (dst !u8-vec) (p i64)) -> !u8-vec
-    (if (fx>= i n) dst
-      (put-tree wk (fx+ i 1) n (u8-vec-set dst p (fxand (i32-vec-ref wk (fx+ 2576 (fxand i 127))) 255)) (fx+ p 1))))
+  ;; Loads the packed code of the literal in byte k of word w.
+  (defmacro fresh-code (c w k)
+    `(u64-or (u8-vec-u32-at ,c (fx+ (fx+ (ctx/huf-base) 8192) ,(if (fx= k 0) `(fxshl (word-fx ,w 255) 2) `(word-fx (u64-shr ,w ,(- (fxshl k 3) 2)) 1020)))) 0))
+  ;; As fresh-code, for the repeat table.
+  (defmacro repeat-code (c w k)
+    `(u8-vec-u64-at ,c (fx+ (repeat-table) ,(if (fx= k 0) `(fxshl (word-fx ,w 255) 3) `(word-fx (u64-shr ,w ,(- (fxshl k 3) 3)) 2040)))))
 
-  ;; Handles the last symbols or a tight output bound bytewise, adding the
-  ;; reverse-stream end marker. A miss returns zero, not a partial length.
-  (def- stream-tail ((src u8-vec) (p i64) (lo i64) (wk (&i32-vec 4096)) (base i64)
-                     (dst !u8-vec) (op i64) (end i64) (acc i64) (nb i64)) -> !u8-vec
-    (cond ((fx>= op end) (stamp dst 0))
-          ((fx>= nb 8)
-           (stream-tail src p lo wk base (u8-vec-set dst op (fxand acc 255)) (fx+ op 1) end (fxshr acc 8) (fx- nb 8)))
-          ((fx<= p lo) (stamp (u8-vec-set dst op (fxand (fxor acc (fxshl 1 nb)) 255)) (fx+ op 1)))
-          (t (let* ((p1 (fx- p 1)) (s (fxand (u8-vec-ref src p1) 255)) (e (i32-vec-ref wk (fxor base s))))
-               (if (fx< e 0) (stamp dst 0)
-                 (stream-tail src p1 lo wk base dst op end
-                              (fxor acc (fxshl (fxshr e 15) nb)) (fx+ nb (fxand e 63))))))))
-
-  ;; Loads the packed code of the literal k bytes after p.
-  (defmacro load-code (wk base src p k)
-    `(u64-or (i32-vec-ref ,wk (fx+ ,base (fxand (u8-vec-ref ,src (fx+ ,p ,k)) 255))) 0))
-
-  ;; Packs the four literals at p+k-3..p+k, last first, after nb pending bits, and
-  ;; evaluates the body with the new word and its total width in sum mod 64.
-  (defmacro with-pack4 (word sum wk base src p k acc nb body)
-    `(let* ((a# (load-code ,wk ,base ,src ,p ,(- k 0))) (b# (load-code ,wk ,base ,src ,p ,(- k 1)))
+  ;; Packs bytes k-3..k of w, last first, after nb pending bits, and evaluates the body with the new word and its total
+  ;; width in sum mod 64. `load` fetches a code and `down` shifts right.
+  (defmacro with-pack4 (word sum load down c w k acc nb body)
+    `(let* ((a# (,load ,c ,w ,k)) (b# (,load ,c ,w ,(- k 1)))
             (ab# (u64+ a# b#)) (lo# (u64-or a# (u64-shl b# a#)))
-            (c# (load-code ,wk ,base ,src ,p ,(- k 2))) (d# (load-code ,wk ,base ,src ,p ,(- k 3)))
+            (c# (,load ,c ,w ,(- k 2))) (d# (,load ,c ,w ,(- k 3)))
             (,sum (u64+ (u64+ ab# ,nb) (u64+ c# d#)))
             (hi# (u64-shl (u64-and (u64-or c# (u64-shl d# c#)) -32768) ab#))
-            (,word (u64-or ,acc (u64-shl (u64-sar (u64-or lo# hi#) 15) ,nb))))
+            (,word (u64-or ,acc (u64-shl (,down (u64-or lo# hi#) 15) ,nb))))
        ,body))
 
-  ;; Encodes eight reversed literals with two wide stores and no capacity test:
-  ;; the caller sized the group count for the worst case. The guard also lets
-  ;; the compiler keep every loop variable untagged. Offset bp is in bits.
-  (defmacro wide-body (self base)
-    `(if (and (fx> left 0) (fx>= p 0) (fx< p (fx- (u8-vec-len src) 7)))
-       (with-pack4 w0 t0 wk ,base src p 7 acc nb
-         (let* (((dst !u8-vec) (u8-vec-set-u64 dst (fxshr bp 3) w0))
-                (k0 (u64-and t0 56)) (bp1 (fx+ bp (word-fx k0 56)))
-                (acc1 (u64-sar w0 k0)) (nb1 (u64-and t0 7)))
-           (with-pack4 w1 t1 wk ,base src p 3 acc1 nb1
-             (let* (((dst !u8-vec) (u8-vec-set-u64 dst (fxshr bp1 3) w1)) (k1 (u64-and t1 56)) (acc2 (u64-sar w1 k1)))
-               (if (u64< 127 acc2) (stamp dst 0)
-                 (,self src (fx- p 8) (fx- left 1) lo wk dst (fx+ bp1 (word-fx k1 56)) end
-                        (word-fx acc2 127) (word-fx t1 7)))))))
-       (if (fx> left 0) (stamp dst 0) (stream-next src (fx+ p 8) lo wk ,base dst (fxshr bp 3) end acc nb))))
+  ;; Encodes eight reversed literals per step with two wide stores. A step writes at most 88 bits, and the caller leaves
+  ;; room for all of them. Offset bp is in bits. A missing symbol leaves high bits in the carry, which `check` tests.
+  (defmacro wide-body (self rep load down check)
+    `(if (and (fx>= p lo) (fx>= p 0) (fx< p 524288) (fixed-ok? c))
+       (let ((w (u8-vec-u64-at c (fxand p 524287))))
+         (with-pack4 w0 t0 ,load ,down c w 7 acc nb
+           (let* (((c !u8-vec) (u8-vec-set-u64 c (fxshr bp 3) w0))
+                  (k0 (u64-and t0 56)) (bp1 (fx+ bp (word-fx k0 56))) (acc1 (,down w0 k0)) (nb1 (u64-and t0 7)))
+             (with-pack4 w1 t1 ,load ,down c w 3 acc1 nb1
+               (let* (((c !u8-vec) (u8-vec-set-u64 c (fxshr bp1 3) w1)) (k1 (u64-and t1 56)) (acc2 (,down w1 k1)))
+                 (if ,(if check `(u64< 127 acc2) nil) (stamp c 0)
+                   (,self c (fx- p 8) lo (fx+ bp1 (word-fx k1 56)) (word-fx acc2 127) (word-fx t1 7))))))))
+       (stream-tail c (fx+ p 8) lo ,rep (fxshr bp 3) acc nb)))
 
-  ;; Wide loop over the candidate table.
-  (def- wide-fresh ((src u8-vec) (p i64) (left i64) (lo i64) (wk (&i32-vec 4096))
-                    (dst !u8-vec) (bp i64) (end i64) (acc i64) (nb i64)) -> !u8-vec
-    (wide-body wide-fresh 2048))
+  ;; Wide loop over the planned table, which covers every counted literal.
+  (def- wide-fresh ((c !u8-vec) (p i64) (lo i64) (bp i64) (acc i64) (nb i64)) -> !u8-vec
+    (wide-body wide-fresh nil fresh-code u64-shr nil))
 
-  ;; Wide loop over the committed table.
-  (def- wide-repeat ((src u8-vec) (p i64) (left i64) (lo i64) (wk (&i32-vec 4096))
-                     (dst !u8-vec) (bp i64) (end i64) (acc i64) (nb i64)) -> !u8-vec
-    (wide-body wide-repeat 2304))
+  ;; Wide loop over the committed table, which may lack a literal.
+  (def- wide-repeat ((c !u8-vec) (p i64) (lo i64) (bp i64) (acc i64) (nb i64)) -> !u8-vec
+    (wide-body wide-repeat t repeat-code u64-sar t))
 
-  ;; Runs as many eight-literal groups as fit even at eleven bits per literal,
-  ;; then retries with the space they left, and ends in the scalar tail.
-  (def- stream-next ((src u8-vec) (p i64) (lo i64) (wk (&i32-vec 4096)) (base i64)
-                     (dst !u8-vec) (op i64) (end i64) (acc i64) (nb i64)) -> !u8-vec
-    (let* ((want (fxshr (fx- p lo) 3)) (room (fxshr (fx- end op) 4)) (left (if (fx< room want) room want)))
-      (cond ((fx<= left 0) (stream-tail src p lo wk base dst op end acc nb))
-            ((fx= base 2048) (wide-fresh src (fx- p 8) left lo wk dst (fxshl op 3) end acc nb))
-            (t (wide-repeat src (fx- p 8) left lo wk dst (fxshl op 3) end acc nb)))))
+  ;; Encodes literals [lo, hi) as one reversed stream at op.
+  (defmacro stream (c hi lo rep op)
+    `(if ,rep (wide-repeat ,c (fx- ,hi 8) ,lo (fxshl ,op 3) 0 0) (wide-fresh ,c (fx- ,hi 8) ,lo (fxshl ,op 3) 0 0)))
 
-  ;; Emits four adjacent streams; only the first three sizes go in the jump table.
-  (def- four-streams ((src u8-vec) (p i64) (n i64) (wk (&i32-vec 4096)) (base i64)
-                      (dst !u8-vec) (op i64) (end i64)) -> !u8-vec
-    (let* ((seg (fxshr (fx+ n 3) 2)) (p1 (fx+ p seg)) (p2 (fx+ p1 seg)) (p3 (fx+ p2 seg)) (a0 (fx+ op 6))
-           ((dst !u8-vec) (stream-next src p1 p wk base dst a0 end 0 0)) (a (huff-size dst))
-           ((dst !u8-vec) (if (fx= a 0) dst (stream-next src p2 p1 wk base dst a end 0 0))) (b (huff-size dst))
-           ((dst !u8-vec) (if (fx= b 0) dst (stream-next src p3 p2 wk base dst b end 0 0))) (c (huff-size dst))
-           ((dst !u8-vec) (if (fx= c 0) dst (stream-next src (fx+ p n) p3 wk base dst c end 0 0))))
-      (if (fx= (huff-size dst) 0) dst
-        (let* (((dst !u8-vec) (u8-vec-set-u16 dst op (fx- a a0)))
-               ((dst !u8-vec) (u8-vec-set-u16 dst (fx+ op 2) (fx- b a))))
-          (u8-vec-set-u16 dst (fx+ op 4) (fx- c b))))))
+  ;; Emits four adjacent streams; only the first three sizes go in the jump table. A failed stream leaves an end of 0.
+  (def- four-streams ((c !u8-vec) (n i64) (rep bool) (op i64)) -> !u8-vec
+    (let* ((p (ctx/lit-base)) (seg (fxshr (fx+ n 3) 2)) (p1 (fx+ p seg)) (p2 (fx+ p1 seg)) (p3 (fx+ p2 seg)) (a0 (fx+ op 6))
+           ((c !u8-vec) (stream c p1 p rep a0)) (a (ctx/cctx-end c))
+           ((c !u8-vec) (if (fx= a 0) c (stream c p2 p1 rep a))) (b (ctx/cctx-end c))
+           ((c !u8-vec) (if (fx= b 0) c (stream c p3 p2 rep b))) (d (ctx/cctx-end c))
+           ((c !u8-vec) (if (fx= d 0) c (stream c (fx+ p n) p3 rep d))))
+      (if (fx= (ctx/cctx-end c) 0) c
+        (let (((c !u8-vec) (u8-vec-set-u16 (u8-vec-set-u16 c op (fx- a a0)) (fx+ op 2) (fx- b a)))) (u8-vec-set-u16 c (fx+ op 4) (fx- d b))))))
 
-  ;; Reserves the header and limits speculative stores to the caller's window
-  ;; and a size strictly smaller than RAW. On failure, the span is scratch.
-  (def- emit-coded ((src u8-vec) (p i64) (n i64) (wk (&i32-vec 4096)) (repeat? bool)
-                    (dst !u8-vec) (op i64) (end i64) (tree i64)) -> !u8-vec
-    (let* ((raw (fx+ (raw-header-size n) n)) (cap (fx+ op (fx- raw 1))) (end (if (fx< cap end) cap end))
-           (fmt (cond ((fx< n 1024) 0) ((fx< n 16384) 2) (t 3)))
-           (hs (if (fx= fmt 0) 3 (fx+ fmt 2))) (szbits (cond ((fx= fmt 0) 10) ((fx= fmt 2) 14) (t 18)))
-           (start (fx+ op hs)) (payload (fx+ start tree)) (base (if repeat? 2304 2048)))
-      (if (fx>= payload end) (stamp dst 0)
-        (let* (((dst !u8-vec) (if repeat? dst (put-tree wk 0 tree dst start)))
-               ((dst !u8-vec) (if (fx= fmt 0) (stream-next src (fx+ p n) p wk base dst payload end 0 0)
-                                (four-streams src p n wk base dst payload end)))
-               (next (huff-size dst)) (size (fx- next start)))
-          (if (or (fx= next 0) (fx>= size (fxshl 1 szbits))) (stamp dst 0)
-            (let ((word (fxor (if repeat? 3 2) (fxor (fxshl fmt 2) (fxor (fxshl n 4) (fxshl size (fx+ szbits 4)))))))
-              (stamp (put-header dst op hs word) (fx- next op))))))))
+  ;; Writes the section header and streams for n literals at op, after `tree` header bytes.
+  (def- put-coded ((c !u8-vec) (n i64) (rep bool) (op i64) (tree i64)) -> !u8-vec
+    (let* ((fmt (cond ((fx< n 1024) 0) ((fx< n 16384) 2) (t 3))) (hs (if (fx= fmt 0) 3 (fx+ fmt 2)))
+           (szbits (cond ((fx= fmt 0) 10) ((fx= fmt 2) 14) (t 18))) (start (fx+ op hs)) (payload (fx+ start tree))
+           (lo (ctx/lit-base)) (hi (fx+ lo n))
+           ((c !u8-vec) (if (fx= fmt 0) (stream c hi lo rep payload) (four-streams c n rep payload)))
+           (end (ctx/cctx-end c)) (size (fx- end start)))
+      (if (or (fx= end 0) (fx>= size (fxshl 1 szbits))) (stamp c 0)
+        (let ((w (fxor (if rep 3 2) (fxor (fxshl fmt 2) (fxor (fxshl n 4) (fxshl size (fx+ szbits 4)))))))
+          (if (fx= hs 5) (u8-vec-set (u8-vec-set-u32 c op w) (fx+ op 4) (fxshr w 32))
+            (u8-vec-set (u8-vec-set-u16 (if (fx= hs 4) (u8-vec-set c (fx+ op 3) (fxand (fxshr w 24) 255)) c) op (fxand w 65535))
+                        (fx+ op 2) (fxand (fxshr w 16) 255)))))))
 
-  ;; The wire window excludes the four-byte trailer, and intermediate stream
-  ;; ends must fit in that trailer before they are replaced by the final size.
-  (def- valid-output? ((dst &u8-vec) (op i64) (end i64)) -> bool
-    (and (fx>= op 0) (fx< op end) (fx<= end 4294967295) (fx<= end (fx- (u8-vec-len dst) 4))))
+  ;; Writes a Compressed section for the n counted literals with the planned tree. The caller must leave
+  ;; `huff-plan-tree-size` plus `huff-plan-bits` / 8 plus 27 bytes at op. cctx-end is the section end, or 0 on failure.
+  (def huff-put-fresh! ((c !u8-vec) (n i64) (op i64)) -> !u8-vec
+    (let* ((tree (wget c 2976)) (hs (cond ((fx< n 1024) 3) ((fx< n 16384) 4) (t 5))))
+      (put-coded (put-tree c 0 tree (fx+ op hs)) n nil op tree)))
 
-  ;; Tries the committed tree without a histogram. huff-size is zero on a
-  ;; missing symbol, insufficient room, or no size win. Reuse state is unchanged.
-  ;; dst[op..end) may be overwritten; end must exclude the four-byte trailer.
-  (def huff-try-treeless-fast! ((src u8-vec) (p i64) (n i64) (wk (&i32-vec 4096))
-                                 (dst !u8-vec) (op i64) (end i64)) -> !u8-vec
-    (if (and (fx>= n 4) (fx<= n 131072) (fx> (i32-vec-ref wk 2979) 0)
-             (emit/check-lit-span (u8-vec-len src) p n) (valid-output? dst op end))
-      (emit-coded src p n wk t dst op end 0)
-      (stamp dst 0)))
+  ;; Writes a Treeless section with the committed tree. cctx-end is 0 when the tree lacks one of the n literals or does
+  ;; not exist. The section never takes more than 11 bits per literal plus 16 bytes.
+  (def huff-put-repeat! ((c !u8-vec) (n i64) (op i64)) -> !u8-vec (if (fx= (wget c 2979) 0) (stamp c 0) (put-coded c n t op 0)))
 
-  ;; Emits the selected mode for the exact span passed to huff-plan!. huff-size
-  ;; is zero on invalid arguments or insufficient room. dst[op..end) is scratch
-  ;; except for the published wire prefix; end must exclude the four-byte trailer.
-  (def huff-emit-planned! ((src u8-vec) (p i64) (n i64) (wk (&i32-vec 4096))
-                           (dst !u8-vec) (op i64) (end i64)) -> !u8-vec
-    (if (not (and (fx<= n 131072) (fx= n (i32-vec-ref wk 2980)) (emit/check-lit-span (u8-vec-len src) p n)
-                  (valid-output? dst op end)))
-      (stamp dst 0)
-      (let* ((rle (i32-vec-ref wk 2978)) (tree (i32-vec-ref wk 2976)))
-        (if (not (compressed-plan? wk))
-          (emit-plain src p n dst op end rle)
-          (let (((dst !u8-vec) (emit-coded src p n wk nil dst op end tree)))
-            (if (fx> (huff-size dst) 0) dst (emit-plain src p n dst op end -1))))))))
+  ;; Bits per 1,024 literals that the committed tree took on the literals it was made for.
+  (def huff-repeat-cost ((c &u8-vec)) -> i64 (if (fx= (wget c 2979) 0) 0 (wget c 2980))))

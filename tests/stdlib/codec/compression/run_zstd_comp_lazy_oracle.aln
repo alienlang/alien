@@ -1,0 +1,55 @@
+#!/usr/bin/env alien-run
+;;; Live check that `zstd -dc` decodes every parse of compress.zstd_comp_lazy. The codec ELF compiles with --caps none.
+(import sh :as sh)
+(import str :as s)
+(import crypto :as crypto)
+(import testkit :as tk)
+(import compress_bytes :as b)
+(import result :as res)
+
+;; Test program that owns the frame writer and the fuzz generator.
+(def- suite-file () -> str "tests/stdlib/codec/compression/zstd_comp_lazy_test.aln")
+
+;; Decodes the quoted hex string printed by --call, or "" when it is anything else.
+(def- hex-result ((rr (vec any))) -> str
+  (let* ((z (s/trim (at rr 1))) (n (len z)))
+    (if (or (not (fx= (at rr 0) 0)) (fx< n 2)) "" (match (crypto/hex-decode (sub z 1 (fx- n 1))) ((res/Ok d) d) ((res/Err _) "")))))
+
+;; True when the zstd CLI decodes `wire` to exactly `want`.
+(def- cli-decodes? ((zstd str) (wire str) (want str)) -> bool (!fs-ro !exec)
+  (let ((rr (sh/exec-timeout 60 nil (list zstd "-dc") wire))) (and (fx> (len wire) 0) (fx= (at rr 0) 0) (equal (at rr 1) want))))
+
+;; Decodes `left` batches of 500 fuzz frames, each batch as one concatenated stream.
+(def- fuzz-batches ((zstd str) (cmd (list str)) (left i64)) -> bool (!fs-ro !exec)
+  (if (fx= left 0) t
+    (let ((d (hex-result (sh/exec-timeout 120 nil (append cmd (list "--call" "oracle-fuzz" "--args" (cat "(500 " (str (fx* left 7919)) ")"))) ""))))
+      (if (fx< (len d) 4) nil
+        (let ((n (bytes-u32-at d 0)))
+          (and (cli-decodes? zstd (sub d (fx+ n 4) (len d)) (sub d 4 (fx+ n 4))) (fuzz-batches zstd cmd (fx- left 1))))))))
+
+;; Round-trips `src` at levels `level` to 9 through both decoders.
+(def- file-levels ((zstd str) (cmd (list str)) (path str) (src str) (level i64)) -> bool (!io !fs !fs-ro !exec)
+  (if (fx> level 9) t
+    (let ((_w (bytes-write-file (cat (bytes-byte level) src) path 384)))
+      (and (cli-decodes? zstd (hex-result (sh/exec-timeout 120 nil (append cmd (list "--call" "oracle-file" "--file-arg" path)) "")) src)
+           (file-levels zstd cmd path src (fx+ level 1))))))
+
+;; Builds one mode and runs the fuzz batches plus source, periodic and mixed files.
+(def- one-mode ((alien str) (zstd str) (dir str) (opt str) (tail (list str)) (batches i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((bin (sh/path-join dir (cat "zstd-lazy" opt))) (cmd (cons bin tail)) (path (sh/path-join dir "zstd-lazy-input"))
+         (r (sh/exec-timeout 120 nil (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" (suite-file) "--bin" bin) ""))
+         (src (read-file "src/air/rt/xa_air_rt_w1_data.aln"))
+         (ok (and (fx= (at r 0) 0) (fuzz-batches zstd cmd batches) (file-levels zstd cmd path src 4)
+                  (file-levels zstd cmd path (b/repeat-pattern (sub src 0 3001) 700000) 4))))
+    (print (cat (if ok "[PASS] " "[FAIL] ") opt (if (null tail) "" " GC64K") " zstd -dc: " (str (fx* batches 500)) " fuzz frames, 12 file frames"))
+    ok))
+
+;; Accepts the compiler and a scratch directory from the package runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let ((args (cdr (sys-argv))) (zstd (sh/which "zstd")))
+    (cond ((not (fx= (len args) 2)) (progn (print "usage: run_zstd_comp_lazy_oracle.aln ALIEN SCRATCH") 2))
+          ((null zstd) (progn (tk/skip-suite! "Zstandard lazy parser live oracle" "zstd not found") 0))
+          (t (let ((alien (car args)) (dir (cadr args)))
+               (if (and (one-mode alien zstd dir "-O2" nil 12) (one-mode alien zstd dir "-O1" nil 2)
+                        (one-mode alien zstd dir "-O2" (list "--gc-size" "65536") 2))
+                 (progn (print "ZSTD_COMP_LAZY_ORACLE_OK") 0) 1))))))
