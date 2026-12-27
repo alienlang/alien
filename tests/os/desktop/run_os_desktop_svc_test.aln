@@ -342,6 +342,15 @@
                   "SYS/keystore: single attempt, boot/display-instance checks, backoff, detach/restart void & barrier" ok)))
     ok))
 
+;; A w x 1 reply verifies when fully opaque and is refused when any one pixel's alpha drops to 254, for w = 1..20.
+(def- alpha-each-p ((w i64) (i i64)) -> bool
+  (let* ((job (dec/make-uidecodejob 1 3 10 0 1 "d" 32 1))
+         (ok-p (lambda ((px u8-vec)) -> bool
+                 (res/ok-p (dec/os-ui-decode-verify-reply job (dec/make-uidecodereply 1 3 10 0 1 "d" w 1 (fx* 4 w) px))))))
+    (cond ((fx> w 20) t)
+          ((fx>= i w) (and (ok-p (u8-vec-make (fx* 4 w) 255)) (alpha-each-p (fx+ w 1) 0)))
+          (t (and (not (ok-p (u8-vec-set (u8-vec-make (fx* 4 w) 255) (fx+ (fx* 4 i) 3) 254))) (alpha-each-p w (fx+ i 1)))))))
+
 ;; Group 2 (PICKER/decode): dom=17 PNG header limit, SVG refusal, real decode+downscale, opaque-alpha & reply check.
 (def- test-ui-decode () -> bool !io
   (let* ((rgba (make-rgba 32 16 120 200 80))
@@ -361,7 +370,7 @@
          (ok (chk (and (res/ok-p (dec/os-ui-decode-verify-reply job rep))
                        (fx= (dec/uidecodereply-w rep) 16) (fx= (dec/uidecodereply-h rep) 8)
                        (fx= (u8-vec-ref (dec/uidecodereply-rgba rep) 3) 255)
-                       (rcodes= "ERR_STALE" r-stale) (rcodes= "ERR_CORRUPT" r-nonop r-svg) (rcodes= "ERR_LIMIT" r-huge))
+                       (rcodes= "ERR_STALE" r-stale) (rcodes= "ERR_CORRUPT" r-nonop r-svg) (rcodes= "ERR_LIMIT" r-huge) (alpha-each-p 1 0))
                   "PICKER/decode: dom=17 header pixel limit, SVG refusal, non-opaque alpha rejection & job binding" ok)))
     ok))
 

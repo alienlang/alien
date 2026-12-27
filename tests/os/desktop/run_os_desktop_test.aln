@@ -50,6 +50,7 @@
 (import sh :as sh)
 (import os.ui_access :as ui)
 (import os.ui_font :as font)
+(import os.ui_json_lite :as json)
 (import os.ui_profiles :as prof)
 (import os.ui_caps :as caps)
 (import os.display :as disp)
@@ -743,8 +744,9 @@
       ("exposure: a tile painted by more than UI-TILE-OWNERS surfaces is unstable for all of them"
        (let* ((rp (win (d0) 5 16 0 68)) (dp (dmade (d0) rp))
               (s9 (disp/os-display-scene (tiny-subs dp (dsid rp) 9 1 70))) (e9 (expose0 s9 1000000))
+              (s8 (disp/os-display-scene (tiny-subs dp (dsid rp) 8 1 70))) (e8 (expose0 s8 1000000))
               (s7 (disp/os-display-scene (tiny-subs dp (dsid rp) 7 1 70))) (e7 (expose0 s7 1000000)))
-         (and (call-none disp/os-display-hit-stable (s9 e9 3 72 9000000) (s9 e9 50 100 9000000))
+         (and (call-none disp/os-display-hit-stable (s9 e9 3 72 9000000) (s9 e9 50 100 9000000) (s8 e8 3 72 9000000))
               (call-all disp/os-display-hit-stable (s7 e7 3 72 9000000) (s9 e9 300 300 9000000))))))))
 
 
@@ -2583,6 +2585,157 @@
                ("strip-verify-tamper-row19" (not (paint/os-paint-strip-verify tamp 40 s-long "12:34"))))))
     (if ok (progn (print "[PASS] test-u8vec-bulk-and-strip-verify-regress") t) nil)))
 
+;; Brute-force owner class of pixel (x, y): the last painted rectangle containing it wins, negative for a placeholder
+;; in phs and 0 on the strip; surface skip never owns a pixel.
+(def- ref-class ((ps (list disp/UiPaint)) (phs (list i64)) (skip i64) (sth i64) (x i64) (y i64) (best i64)) -> i64
+  (cond
+    ((fx< y sth) 0)
+    ((null ps) (if (and (fx> best 0) (in-list-p best phs)) (fx- 0 best) best))
+    (t (let ((p (car ps)))
+         (ref-class (cdr ps) phs skip sth x y
+                    (if (and (not (fx= (disp/uipaint-surface-id p) skip))
+                             (fx>= x (disp/uipaint-x p)) (fx< x (fx+ (disp/uipaint-x p) (disp/uipaint-w p)))
+                             (fx>= y (disp/uipaint-y p)) (fx< y (fx+ (disp/uipaint-y p) (disp/uipaint-h p))))
+                      (disp/uipaint-surface-id p)
+                      best))))))
+
+;; True when x is a member of xs.
+(def- in-list-p ((x i64) (xs (list i64))) -> bool
+  (and (not (null xs)) (or (fx= x (car xs)) (in-list-p x (cdr xs)))))
+
+;; Per-pixel reference for a tile signature: runs "<cls>@x0-x1;" on every row of [x0, x1) x [y, y1).
+(def- ref-sig ((ps (list disp/UiPaint)) (phs (list i64)) (skip i64) (sth i64) (x0 i64) (x i64) (x1 i64) (y i64) (y1 i64)
+               (start i64) (out str)) -> str
+  (if (fx>= y y1) out
+    (let ((c (ref-class ps phs skip sth x y 0)) (e (fx+ x 1)))
+      (if (and (fx< e x1) (fx= c (ref-class ps phs skip sth e y 0)))
+        (ref-sig ps phs skip sth x0 e x1 y y1 start out)
+        (let ((o1 (cat out (if (fx< c 0) (cat "P" (str (fx- 0 c))) (str c)) "@" (str start) "-" (str e) ";")))
+          (if (fx< e x1)
+            (ref-sig ps phs skip sth x0 e x1 y y1 e o1)
+            (ref-sig ps phs skip sth x0 x0 x1 (fx+ y 1) y1 x0 (cat o1 "\n"))))))))
+
+;; Per-pixel reference signature of tile k of the 130 x 100 test scenes (3 x 2 tiles).
+(def- ref-tile ((sc disp/UiScene) (phs (list i64)) (skip i64) (k i64)) -> str
+  (let ((tx (fx* 64 (fxmod k 3))) (ty (fx* 64 (fx/ k 3))))
+    (ref-sig (disp/uiscene-paints sc) phs skip (disp/uiscene-strip-h sc) tx tx (if (fx= tx 128) 130 (fx+ tx 64))
+             ty (if (fx= ty 64) 100 64) tx "")))
+
+;; Seeded list of n paints of surfaces 1..12, some with zero, negative, off-screen or 61-bit extreme coordinates.
+(def- seeded-paints ((s i64) (n i64) (acc (list disp/UiPaint))) -> (list disp/UiPaint)
+  (if (fx<= n 0) acc
+    (let* ((r (lambda ((k i64) (m i64)) -> i64 (fxmod (fxshr (fx* (fx+ s k) 2654435761) 11) m)))
+           (far (cond ((fx= (r 9 23) 0) 1152921504606846975) ((fx= (r 9 23) 1) -1152921504606846976) (t 0))))
+      (seeded-paints (fx+ s 17) (fx- n 1)
+        (cons (disp/make-uipaint (fx+ 1 (r 1 12)) (fx+ far (fx- (r 2 150) 15)) (fx- (r 3 110) 9) (fx- (r 4 90) 4)
+                                 (fx- (r 5 70) 4) nil) acc)))))
+
+;; The reference exposure rule for surface sid on tile k, stated over per-pixel signatures.
+(def- ref-clock-ok-p ((a disp/UiScene) (b disp/UiScene) (pa (list i64)) (pb (list i64)) (xs (list i64)) (old (map str i64))
+                      (nw (map str i64)) (k i64) (sid i64)) -> bool
+  (let* ((key (cat (str sid) ":" (str k))) (sig (cat ";" (s/replace-all (ref-tile b pb 0 k) "\n" ";")))
+         (own (or (fx>= (string-find sig (cat ";" (str sid) "@") 0) 0) (fx>= (string-find sig (cat ";P" (str sid) "@") 0) 0)))
+         (same (equal (ref-tile a pa 0 k) (ref-tile b pb 0 k)))
+         (exempt (and (in-list-p sid xs) (eq (in-list-p sid pa) (in-list-p sid pb))
+                      (equal (ref-tile a pa sid k) (ref-tile b pb sid k)))))
+    (cond ((not (has nw key)) (or (not own) (fx> (owner-count sig 1 0) (disp/UI-TILE-OWNERS))))
+          ((not own) nil)
+          (t (fx= (get nw key) (if (and (has old key) (or same exempt)) (get old key) 900))))))
+
+;; Number of surfaces 1..12 that own a segment of the normalized signature sig.
+(def- owner-count ((sig str) (sid i64) (acc i64)) -> i64
+  (if (fx> sid 12) acc
+    (owner-count sig (fx+ sid 1)
+      (if (or (fx>= (string-find sig (cat ";" (str sid) "@") 0) 0) (fx>= (string-find sig (cat ";P" (str sid) "@") 0) 0)) (fx+ acc 1) acc))))
+
+;; Check every (tile, surface) pair of one scene transition.
+(def- ref-clocks-p ((a disp/UiScene) (b disp/UiScene) (pa (list i64)) (pb (list i64)) (xs (list i64)) (old (map str i64))
+                    (nw (map str i64)) (k i64) (sid i64)) -> bool
+  (cond ((fx>= k 6) t)
+        ((fx> sid 12) (ref-clocks-p a b pa pb xs old nw (fx+ k 1) 1))
+        (t (and (ref-clock-ok-p a b pa pb xs old nw k sid) (ref-clocks-p a b pa pb xs old nw k (fx+ sid 1))))))
+
+;; Every tile signature of sc equals its per-pixel reference.
+(def- ref-sigs-p ((sc disp/UiScene) (phs (list i64)) (k i64)) -> bool
+  (or (fx>= k 6) (and (equal (disp/os-display-tile-signature-ph sc phs k) (ref-tile sc phs 0 k)) (ref-sigs-p sc phs (fx+ k 1)))))
+
+;; Seeded transitions: signatures and exposure clocks match the per-pixel references.
+(def- partition-oracle-p ((s i64) (n i64)) -> bool
+  (or (fx<= n 0)
+      (let* ((ps (seeded-paints s (fxmod s 15) nil)) (more (seeded-paints (fx+ s 500) 1 nil)) (sth (fxmod s 71))
+             (eps (map 1 1 2 1 3 1 4 1 5 1 6 1 7 1 8 1 9 1 10 1 11 1 12 1))
+             (a (disp/make-uiscene 130 100 sth ps eps (map)))
+             (b (disp/make-uiscene 130 100 sth (if (fx= (fxand n 1) 0) (append ps more) (append more ps)) eps (map)))
+             (pa (list 2 5)) (pb (if (fx= (fxmod n 3) 0) (list 5) pa)) (xs (list (disp/uipaint-surface-id (car more)) 2))
+             (e0 (disp/os-display-expose-ex a pa nil a pa nil (map) 100 nil))
+             (e1 (disp/os-display-expose-ex a pa nil b pb nil e0 900 xs)))
+        (and (ref-sigs-p a pa 0) (ref-sigs-p b pb 0) (ref-clocks-p a b pa pb xs e0 e1 0 1)
+             (partition-oracle-p (fx+ s 7919) (fx- n 1))))))
+
+;; Every pixel of dim below row y is the opaque 90/256 scaling of the same pixel in full.
+(def- dimmed-p ((full paint/UiFramebuffer) (dim paint/UiFramebuffer) (x i64) (y i64)) -> bool
+  (cond ((fx>= y (paint/uiframebuffer-h full)) t)
+        ((fx>= x (paint/uiframebuffer-w full)) (dimmed-p full dim 0 (fx+ y 1)))
+        (t (let* ((p (px-at full x y)) (ch (lambda ((sh i64)) -> i64 (fxshr (fx* (fxand (fxshr p sh) 255) 90) 8))))
+             (and (fx= (px-at dim x y) (rgb (ch 24) (ch 16) (ch 8))) (dimmed-p full dim (fx+ x 1) y))))))
+
+;; n little-endian pixels whose channels and alpha all vary.
+(def- noise-px ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (noise-px (fx+ i 1) n (strbuf-push-u32! sb (fxand (fx* (fx+ i 1) 2654435761) 4294967295)))))
+
+;; The raw byte string holding bs.
+(def- bytes-of ((bs (list i64))) -> str
+  (raw-bytes bs (strbuf-new 8)))
+
+;; Loop behind bytes-of.
+(def- raw-bytes ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs) (strbuf-to-str sb) (raw-bytes (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; With seq at every offset of ASCII strings up to 40 bytes, the JSON codec accepts the text exactly when good is true.
+(def- utf8-seq-p ((seq str) (good bool) (j i64) (l i64)) -> bool
+  (cond ((fx> l 40) t)
+        ((fx> j l) (utf8-seq-p seq good 0 (fx+ l 1)))
+        (t (let ((a "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"))
+             (and (eq good (car (json/parse-capped (cat "\"" (sub a 0 j) seq (sub a 0 (fx- l j)) "\"") 2)))
+                  (utf8-seq-p seq good (fx+ j 1) l))))))
+
+;; Span-based tile ownership, row-reusing secure dimming and SIMD UTF-8 skipping against brute-force references.
+(def- test-span-dim-utf8-oracles () -> bool !io
+  (let* ((w 517) (h 90) (n (paint/os-paint-overlay-none))
+         (px (noise-px 0 6000 (strbuf-new 24000)))
+         (d (disp/make-uidisplay w h 40 1 2 2 (map) (map) (map) (map)
+              (map 1 (disp/make-uiframe (disp/FMT-PIXEL) 1 200 30 1 0 nil nil px (vec))) (map) (map) (map)))
+         (sc (disp/make-uiscene w h 40 (list (disp/make-uipaint 1 301 45 200 30 nil)) (map 1 1)
+                                (map 1 (vec 0 3 301 45 200 30 (ui/KIND-WINDOW) 3 (ui/LAYER-APP)))))
+         (meta (paint/make-uipaintmeta (map) (map) 0 nil))
+         (st-n (disp/os-display-strip-normal "A" "system" (idle-slots) (vec 0 0 0 1)))
+         (st-s (disp/os-display-strip-secure "k" "A" "system" "B" "system" (idle-slots) (vec 0 0 0 1)))
+         (dim-ok (lambda ((bg i64)) -> bool
+                   (let ((rn (seal-frame d sc meta st-n n bg 1)) (rs (seal-frame d sc meta st-s n bg 2)))
+                     (and (res/ok-p rn) (res/ok-p rs)
+                          (dimmed-p (paint/uisealedframe-fb (res/ok-val rn)) (paint/uisealedframe-fb (res/ok-val rs)) 0 40)))))
+         ;; Visible pixels of a 20 x 20 surface at (10, 10) under one occluder.
+         (vis (lambda ((x i64) (y i64) (ow i64) (oh i64)) -> i64
+                (disp/os-display-visible-pixels
+                  (disp/make-uiscene 90 90 0 (list (disp/make-uipaint 1 10 10 20 20 nil) (disp/make-uipaint 2 x y ow oh nil))
+                                     (map) (map)) 1))))
+    (check-all t
+      ("exposure: tile signatures and clocks match per-pixel ownership on 150 seeded scene transitions"
+       (partition-oracle-p 11 150))
+      ("visible pixels: an occluder touching an edge hides nothing and one pixel of overlap hides one line, on all sides"
+       (fx=-all 400 (vis 10 0 20 10) (vis 0 10 10 20) (vis 30 10 9 20) (vis 10 30 20 9) (vis 15 15 0 5))
+       (fx=-all 380 (vis 10 0 20 11) (vis 0 10 11 20) (vis 29 10 9 20) (vis 10 29 20 9)))
+      ("paint: secure dimming is exact per pixel over noise, repeated and half-equal rows, the wallpaper and an odd width"
+       (dim-ok 118692607) (dim-ok 219224063))
+      ("json-lite: every malformed UTF-8 class is rejected and valid text accepted at every offset"
+       (utf8-seq-p (bytes-of (list 195 169)) t 0 0) (utf8-seq-p (bytes-of (list 240 159 152 128)) t 0 0)
+       (utf8-seq-p (bytes-of (list 127)) t 0 0)
+       (utf8-seq-p (bytes-of (list 128)) nil 0 0) (utf8-seq-p (bytes-of (list 192 128)) nil 0 0)
+       (utf8-seq-p (bytes-of (list 224 159 191)) nil 0 0)
+       (utf8-seq-p (bytes-of (list 237 160 128)) nil 0 0) (utf8-seq-p (bytes-of (list 244 144 128 128)) nil 0 0)
+       (utf8-seq-p (bytes-of (list 230 151)) nil 0 0)
+       (utf8-seq-p (bytes-of (list 255)) nil 0 0)))))
+
 ;; CLI entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((ok (run-groups test-disp-font test-mod-mint test-mod-check test-mod-derive
@@ -2594,8 +2747,8 @@
                          test-wm-v2-snap-and-geom test-wm-v2-ingress-and-parity
                          test-wm-v2-adversarial-regress test-r429-adversarial-regress
                          test-display-ring-o1-stack-regress test-shell-61bit-wrap-regress
-                         test-u8vec-bulk-and-strip-verify-regress))
+                         test-u8vec-bulk-and-strip-verify-regress test-span-dim-utf8-oracles))
          (_ (print-skips)))
     (if ok
-      (progn (print "[PASS] run_os_desktop_test: all 31 DISP, INPUT, WM, WM2, SHELL, LOCK, MOD and JSON-LITE test groups OK") 0)
+      (progn (print "[PASS] run_os_desktop_test: all 32 DISP, INPUT, WM, WM2, SHELL, LOCK, MOD and JSON-LITE test groups OK") 0)
       1)))

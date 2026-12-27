@@ -466,14 +466,11 @@
             (draw-text-loop! b1 bw x y s (fx+ i 1) n le-px cx0 cy0 cx1 cy1))))))
 
   ;; Copy one clipped scanline of an RGBA8 source string into buf at row dy, forcing every alpha byte to 255
-  ;; via one packed u8-vec-set-u32 store per pixel (4x fewer runtime calls than per-byte stores).
+  ;; via one packed 32-bit load and store per pixel.
   (def- blit-row-opaque! ((buf !u8-vec) (src str) (dst-off i64) (src-off i64) (rem i64)) -> !u8-vec
     (if (fx<= rem 0)
       buf
-      (let* ((le (fxor (byte src src-off)
-                       (fxor (fxshl (byte src (fx+ src-off 1)) 8)
-                             (fxor (fxshl (byte src (fx+ src-off 2)) 16) (fxshl 255 24)))))
-             ((b1 !u8-vec) (u8-vec-set-u32 buf dst-off le)))
+      (let (((b1 !u8-vec) (u8-vec-set-u32 buf dst-off (fxor (bytes-u32-at src src-off) 4278190080))))
         (blit-row-opaque! b1 src (fx+ dst-off 4) (fx+ src-off 4) (fx- rem 1)))))
 
   ;; Blit RGBA8 pixel buffer src (sw x sh) at (dx, dy) opaque (alpha forced to 255), hard-clipped to clip.
@@ -634,18 +631,37 @@
            ((b2 !u8-vec) (fill-rect! b1 bw bh x y tag-w 18 992217343 clip)))
       (draw-text! b2 bw bh (fx+ x 4) (fx+ y 1) name 4259744511 clip)))
 
-  ;; Multiply RGB channels of pixel byte range [off, end) by 90/256 (~35% luminance, Section 5.4), keeping alpha 255,
-  ;; using packed 32-bit load/store per pixel (2 runtime calls per pixel instead of 7).
+  ;; One opaque little-endian pixel with RGB channels multiplied by 90/256 (~35% luminance, Section 5.4): red and blue
+  ;; share one product (each lane is at most 22950, so red never carries into blue).
+  (def- dim-px ((px i64)) -> i64
+    (fxor (fxor (fxand (fxshr (fx* (fxand px 16711935) 90) 8) 16711935)
+                (fxand (fxshr (fx* (fxand px 65280) 90) 8) 65280))
+          4278190080))
+
+  ;; Dim pixel byte range [off, end) in place, four pixels per step.
   (def- dim-loop! ((buf !u8-vec) (off i64) (end i64)) -> !u8-vec
-    (if (fx>= off end)
-      buf
-      (let* ((px (u8-vec-u32-at buf off))
-             (r (fxshr (fx* (fxand px 255) 90) 8))
-             (g (fxshr (fx* (fxand (fxshr px 8) 255) 90) 8))
-             (b (fxshr (fx* (fxand (fxshr px 16) 255) 90) 8))
-             (out (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24)))))
-             ((b1 !u8-vec) (u8-vec-set-u32 buf off out)))
-        (dim-loop! b1 (fx+ off 4) end))))
+    (cond
+      ((fx<= (fx+ off 16) end)
+       (let* ((p0 (u8-vec-u32-at buf off)) (p1 (u8-vec-u32-at buf (fx+ off 4)))
+              (p2 (u8-vec-u32-at buf (fx+ off 8))) (p3 (u8-vec-u32-at buf (fx+ off 12)))
+              ((b0 !u8-vec) (u8-vec-set-u32 buf off (dim-px p0)))
+              ((b1 !u8-vec) (u8-vec-set-u32 b0 (fx+ off 4) (dim-px p1)))
+              ((b2 !u8-vec) (u8-vec-set-u32 b1 (fx+ off 8) (dim-px p2)))
+              ((b3 !u8-vec) (u8-vec-set-u32 b2 (fx+ off 12) (dim-px p3))))
+         (dim-loop! b3 (fx+ off 16) end)))
+      ((fx< off end) (dim-loop! (u8-vec-set-u32 buf off (dim-px (u8-vec-u32-at buf off))) (fx+ off 4) end))
+      (t buf)))
+
+  ;; Dim pixel rows [off, end) of stride bytes each. src keeps the undimmed bytes of the row above off (when seen is
+  ;; true), so a row equal to it copies the finished row instead of dimming every pixel again.
+  (def- dim-rows! ((buf !u8-vec) (src !u8-vec) (seen bool) (stride i64) (off i64) (end i64)) -> !u8-vec
+    (cond
+      ((fx>= off end) buf)
+      ((and seen (u8-vec-eq-range buf off src 0 stride))
+       (dim-rows! (u8-vec-copy buf off buf (fx- off stride) stride) src t stride (fx+ off stride) end))
+      (t
+       (let (((s1 !u8-vec) (u8-vec-copy src 0 buf off stride)))
+         (dim-rows! (dim-loop! buf off (fx+ off stride)) s1 t stride (fx+ off stride) end)))))
 
   ;; Draw TCB secure overlay card on layer 3 at full luminance after dimming layers 0..2.
   (def- draw-overlay! ((buf !u8-vec) (bw i64) (bh i64) (strip-h i64) (ov UiOverlayPaint)) -> !u8-vec
@@ -1421,11 +1437,13 @@
         (res/Err "ERR_ARG: invalid framebuffer dimensions or submission identity")
         (let* ((phs (os-paint-plan-placeholders d sc (uipaintmeta-placeholders meta)))
                ((b0 !u8-vec) (u8-vec-make (fxshl (fx* bw bh) 2) 255))
-               ((b1 !u8-vec) (fill-span! b0 0 (fxshl (fx* bw bh) 2) bg-rgba))
-               ((b1w !u8-vec) (if (fx= bg-rgba 118692607) (draw-wallpaper-motif! b1 bw bh sh) b1))
+               ;; Wallpaper bands cover every row below the strip, and the strip is always painted last over its own.
+               ((b1w !u8-vec) (if (fx= bg-rgba 118692607)
+                                (draw-wallpaper-motif! b0 bw bh sh)
+                                (fill-span! b0 0 (fxshl (fx* bw bh) 2) bg-rgba)))
                ((b2 !u8-vec) (paint-scene-loop! b1w bw bh d sc (disp/uiscene-paints sc) meta phs nil))
                ((b3 !u8-vec) (if (disp/uistrip-secure st)
-                               (dim-loop! b2 (fxshl (fx* sh bw) 2) (fxshl (fx* bh bw) 2))
+                               (dim-rows! b2 (u8-vec-make (fxshl bw 2) 0) nil (fxshl bw 2) (fxshl (fx* sh bw) 2) (fxshl (fx* bh bw) 2))
                                b2))
                ((b4 !u8-vec) (paint-scene-loop! b3 bw bh d sc (disp/uiscene-paints sc) meta phs t))
                ((b5 !u8-vec) (if (disp/uistrip-secure st) (draw-overlay! b4 bw bh sh ov) b4))

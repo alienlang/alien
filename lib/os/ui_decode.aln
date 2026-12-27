@@ -328,14 +328,15 @@
                                (uidecodejob-desc-digest job)
                                dw dh stride out))))))))))))
 
-  ;; Verify every pixel alpha channel in RGBA8 reply is 255 (compositor never trusts decoder alpha).
+  ;; Verify every pixel alpha channel in RGBA8 reply is 255 (compositor never trusts decoder alpha), 32 bytes per step.
   (def- all-opaque-p ((rgba u8-vec) (off i64) (n i64)) -> bool
     (cond
-      ((fx<= (fx+ off 16) n)
-       (if (fx>= (fxand (fxand (u8-vec-u32-at rgba off) (u8-vec-u32-at rgba (fx+ off 4)))
-                        (fxand (u8-vec-u32-at rgba (fx+ off 8)) (u8-vec-u32-at rgba (fx+ off 12))))
-                 4278190080)
-         (all-opaque-p rgba (fx+ off 16) n)
+      ((fx<= (fx+ off 32) n)
+       (if (u64= (u64-and (u64-and (u64-and (u8-vec-u64-at rgba off) (u8-vec-u64-at rgba (fx+ off 8)))
+                                   (u64-and (u8-vec-u64-at rgba (fx+ off 16)) (u8-vec-u64-at rgba (fx+ off 24))))
+                          18374686483949813760)
+                 18374686483949813760)
+         (all-opaque-p rgba (fx+ off 32) n)
          nil))
       ((fx>= off n) t)
       ((not (fx= (u8-vec-ref rgba (fx+ off 3)) 255)) nil)
