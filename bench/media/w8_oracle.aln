@@ -1,7 +1,7 @@
 ;;; bench/media/w8_oracle.aln -- Wave 8 SIMD-disabled portable-C VP8 / ALPH / ANIM differential oracle shard.
 
 (module w8_oracle
-  (export build-w8-portable-oracle run-w8-oracle arm-sizes-ok frozen-raster-bytes pair-value vec-pairs)
+  (export build-oracle-obj build-w8-portable-oracle run-w8-oracle arm-sizes-ok frozen-raster-bytes pair-value vec-pairs)
   (import str :as s)
   (import sh :as sh)
 
@@ -12,8 +12,17 @@
         (s/trim (at r 1))
         (error (cat "w8_oracle: command failed (rc=" (str (at r 0)) "): " (at r 2))))))
 
-  ;; Builds SIMD-disabled libwebp-1.6.0 (libwebp.a + libwebpdemux.a + libsharpyuv.a with -DWEBP_DISABLE_SIMD)
-  ;; and links bench/media/c/vp8_portable_oracle.c into out-bin.
+  ;; Builds one Alien oracle entry point into an object its C boundary links against, with the same strict flags
+  ;; every time: the plain, sanitized, fault-cap, fault-test and portable binaries differ only in their libraries.
+  ;; The earlier object goes first, so a build that writes nothing can't leave one to be linked.
+  (def build-oracle-obj ((root str) (alien str) (file str) (obj str)) -> str (!fs !fs-ro !exec !try)
+    (progn (sh/rm-rf obj)
+           (run-step root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib" "--lib-dir" "bench/media"
+                                "--file" file "--out-obj" obj))
+           (if (sh/file-p obj) obj (error (cat "bench/media: the build exited 0 without writing " obj)))))
+
+  ;; Builds SIMD-disabled libwebp-1.6.0 (libwebp.a + libwebpdemux.a + libsharpyuv.a with -DWEBP_DISABLE_SIMD),
+  ;; then links the Alien oracle and its small C boundary against it into out-bin.
   (def build-w8-portable-oracle ((root str) (deps str) (cc str) (cmake str) (out-bin str)) -> str (!io !fs !fs-ro !exec !try)
     (let* ((src (sh/path-join deps "libwebp-1.6.0"))
            (bdir (sh/path-join deps "w8-nosimd-b"))
@@ -34,9 +43,12 @@
                                "-DWEBP_BUILD_WEBPINFO=OFF" "-DWEBP_BUILD_WEBPMUX=OFF" "-DWEBP_BUILD_EXTRAS=OFF"))
           (run-step root (list cmake "--build" bdir "--target" "webp" "webpdemux" "-j" "4"))))
       (sh/rm-rf out-bin)
+      (build-oracle-obj root (let ((a (sh/getenv "ALIEN")))
+                               (if (and (stringp a) (fx> (len a) 0)) a (sh/path-join root "build/alien")))
+                        "bench/media/vp8_portable_oracle.aln" (cat out-bin ".o"))
       (run-step root (append (list cc "-O2" "-std=c11" "-DWEBP_DISABLE_SIMD"
                                    "-Ibench/media/c" (cat "-I" (sh/path-join src "src"))
-                                   "bench/media/c/vp8_portable_oracle.c"
+                                   "bench/media/c/vp8_portable_oracle.c" (cat out-bin ".o")
                                    "bench/media/c/alloc_hooks.c" "-o" out-bin
                                    libd libw)
                              (if (sh/file-p libs) (list libs "-lm") (list "-lm"))))
@@ -57,13 +69,43 @@
         (cat mode ":" (s/trim a-out))
         (error (cat "w8_oracle mismatch on " file " (" mode "):\n  alien=" a-out "\n  libwebp=" c-out)))))
 
+  ;; Byte builders for the timestamp fixture below.
+  (def- b1 ((b i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand b 255))))
+  (def- le32 ((v i64)) -> str (cat (b1 v) (b1 (fxshr v 8)) (b1 (fxshr v 16)) (b1 (fxshr v 24))))
+  (def- riff-chunk ((tag str) (payload str)) -> str
+    (cat tag (le32 (len payload)) payload (if (fx= (fxand (len payload) 1) 0) "" (b1 0))))
+
+  ;; frame repeated n times in one buffer.
+  (def- repeated ((frame str) (n i64) (sb !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str sb) (repeated frame (fx- n 1) (strbuf-push-str! sb frame))))
+
+  ;; 140 one-pixel frames of 0xffffff ms, built around the committed 1x1 VP8L chunk. Their total wraps libwebp's
+  ;; signed timestamp, which is exactly where defined 32-bit duration arithmetic matters; the oracle must still
+  ;; report the duration the file declared for every frame, with this digest.
+  (def- check-wrapped-timestamp ((root str) (c-bin str) (tmp-dir str)) -> i64 (!fs !fs-ro !exec !try)
+    (let* ((src (read-file (sh/path-join root "tests/data/media/vp8l_1x1.webp")))
+           (frame (riff-chunk "ANMF" (cat (repeated (b1 0) 12 (strbuf-new 12)) (b1 255) (b1 255) (b1 255) (b1 0)
+                                          (sub src 12 (len src)))))
+           (vp8x (riff-chunk "VP8X" (cat (b1 2) (repeated (b1 0) 9 (strbuf-new 9)))))
+           (body (cat "WEBP" vp8x (riff-chunk "ANIM" (repeated (b1 0) 6 (strbuf-new 6)))
+                      (repeated frame 140 (strbuf-new 8192))))
+           (path (sh/path-join tmp-dir "w8_wrapped_timestamp.webp")))
+      (write-file path (cat "RIFF" (le32 (len body)) body))
+      (let ((out (run-step "." (list c-bin "anim" path (sh/path-join tmp-dir "w8_wrapped_timestamp.frames"))))
+            (want (cat "ok w=1 h=1 frames=140 loops=0 durations="
+                       (sub (repeated "16777215," 140 (strbuf-new 1400)) 0 1259)
+                       " sha256=616eec0c9749cc0acb968566a3117c399fb109a65c285ddf4f847d7d69ae295e")))
+        (if (equal out want) 0 (error (cat "w8_oracle: the wrapped-timestamp animation reported\n  " out
+                                           "\n  instead of\n  " want))))))
+
   ;; Runs Stage 1 YUV + Stage 2 portable-C RGBA differential checks on photo1080_q75.webp and returns summary lines.
   (def run-w8-oracle ((root str) (deps str) (cc str) (cmake str) (bin str)
                       (alien-bin str) (vp8-file str) (tmp-dir str)) -> (list str) (!io !fs !fs-ro !exec !try)
     (let* ((c-bin (build-w8-portable-oracle root deps cc cmake (sh/path-join bin "vp8_portable_oracle")))
            (r1 (check-one alien-bin c-bin "yuv" vp8-file (sh/path-join tmp-dir "w8_p1080.yuv")))
-           (r2 (check-one alien-bin c-bin "rgba" vp8-file (sh/path-join tmp-dir "w8_p1080.rgba"))))
-      (print "[PASS] w8 portable-C SIMD-disabled oracle: photo1080_q75 YUV + RGBA 0-diff parity verified")
+           (r2 (check-one alien-bin c-bin "rgba" vp8-file (sh/path-join tmp-dir "w8_p1080.rgba")))
+           (_ (check-wrapped-timestamp root c-bin tmp-dir)))
+      (print "[PASS] w8 portable-C SIMD-disabled oracle: photo1080_q75 YUV + RGBA 0-diff parity, and the wrapped-timestamp animation")
       (list r1 r2)))
 
   ;; True when each arm's output_bytes is want (a decode row, want >= 0) or its "arm=bytes" entry of sizes (an encode row).

@@ -1,0 +1,403 @@
+;;; bench/media/fault_tests.aln -- fault tests of the oracle harness (design Section 9.1); fault-test builds only.
+;;;
+;;; run.aln links this against a libwebp whose WEBP_MAX_ALLOCABLE_MEMORY is lowered to 1 MiB and against allocation
+;;; hooks built with injection, so every test drives the production tracks in oracle_core.aln and asserts the outcome
+;;; the classifier assigns:
+;;;   precedence               every step of the classification precedence, including an unexplained out-of-memory
+;;;   cap      <512x512.webp>  the cap refuses the 1,083,392-byte ARGB cache (the 1,048,576-byte RGBA output fits):
+;;;                            scap, with that refused size recorded and no request of that size reaching the allocator
+;;;   inject   <small.webp>    an injected NULL inside WebPSafeMalloc (the malloc hook only): a harness failure, never
+;;;                            a refusal; inject-calloc does the same through WebPSafeCalloc
+;;;   probe-null <small.webp>  an injected NULL at each allocation of the diagnostic group probe: a harness failure
+;;;   probe-bind <lossy.webp>  the diagnostics skip a VP8L chunk after a lossy image chunk (libwebp decodes the lossy
+;;;                            one) and an over-limit VP8L header (writes <lossy.webp>.bind.webp)
+;;;   pngwarn  <base.png>      an injected NULL on libpng's zTXt path: a harness failure although the decode succeeds
+;;;   pngcap   <base.png>      a lowered chunk cap skips a large zTXt: an acceptance with the normal-cap pixels (sha=)
+;;;   pngmixed <base.png>      a chunk-cap warning followed by a fatal data error: an ordinary rejection
+;;;   warnheavy <gama.png> <phys.png>  4,096 warnings keep exact tagged counts but only 16 examples; both decode
+;;;   trnsbound <rgb8.png>     otherwise identical RGB8 files without and with tRNS around a lowered byte limit
+;;;   mkztxt   <base.png> <out>  writes the zTXt-augmented PNG the pngcap test decodes (for the Alien comparison)
+;;;   mkraw    <out> <w> <h>   writes a deterministic RGBA8 raster for the cap fixture
+;;; Each test prints "FAULT_OK <name> ..." or exits nonzero with a reason. Lowered caps and limits are arguments to the
+;;; production track, so no test has to reach into a global the oracle itself could then inherit.
+
+(import oracle_core :as o)
+
+(extern-c c-fail-arm "media_fail_arm" ((countdown i64) (kind i64)) -> void)
+(extern-c c-fail-disarm "media_fail_disarm" () -> void)
+(extern-c c-fail-left "media_fail_left" () -> i64)
+(extern-c c-fail-hit "media_fail_hit_kind" () -> i64)
+(extern-c c-last-refused "media_last_refused_bytes" () -> u64)
+(extern-c c-largest "media_largest_bytes" () -> u64)
+(extern-c c-largest-reset "media_largest_reset" () -> void)
+(extern-c c-compress "compress" ((dst c-ptr) (dst-len c-ptr) (src c-ptr) (n u64)) -> i32)
+(extern-c c-compress-bound "compressBound" ((n u64)) -> u64)
+(extern-c c-exit "exit" ((code i32)) -> void)
+
+;; The production libpng chunk cap and raster bound, which several tests lower for one track.
+(def- chunk-max () -> i64 8388608)
+(def- png-max-bytes () -> i64 1073741824)
+
+;; Outcomes by name, so an expectation reads as the precedence does.
+(def- rej () -> i64 0)
+(def- acc () -> i64 1)
+(def- lim () -> i64 2)
+(def- scap () -> i64 4)
+(def- harness () -> i64 -1)
+
+;; A failed test with a reason.
+(def- fail ((m str)) -> i64 !io (print-err (cat "fault test failed: " m)) 1)
+
+;; 0 when got is want, else a printed reason and 1.
+(def- expect ((got i64) (want i64) (what str)) -> i64 !io
+  (if (fx= got want)
+    0
+    (progn (print-err (cat "fault test failed: " what ": outcome " (o/outcome-name got)
+                           ", expected " (o/outcome-name want)))
+           1)))
+
+;; Every step of the classification precedence.
+(def- t-precedence () -> i64 !io
+  (let ((bad (fx+ (expect (o/outcome 1 0 0 1 0) (harness) "decoded with a recorded NULL")
+                  (fx+ (expect (o/outcome 1 0 0 0 0) (acc) "decoded")
+                       (fx+ (expect (o/outcome 0 1 1 0 1) (lim) "limit before cap and out-of-memory")
+                            (fx+ (expect (o/outcome 0 0 1 0 1) (scap) "cap signal before out-of-memory")
+                                 (fx+ (expect (o/outcome 0 0 1 0 0) (harness) "unexplained out-of-memory")
+                                      (expect (o/outcome 0 0 0 0 0) (rej) "ordinary rejection"))))))))
+    (if (fx= bad 0) (progn (print "FAULT_OK precedence 6 cases") 0) 1)))
+
+;; An input a test can't do without.
+(def- slurp ((path str)) -> o/Buf (!io !ffi)
+  (let ((in (o/read-all path)))
+    (if (= (o/Buf-p in) 0) (progn (c-exit (fail "cannot read input")) in) in)))
+
+;; The cap refuses the 512x512 ARGB cache before it reaches the allocator.
+(def- t-cap ((path str)) -> i64 (!io !ffi)
+  (let* ((in (slurp path)) (_ (c-largest-reset)) (r (o/webp-track (o/Buf-p in) (o/Buf-n in) 0 0)))
+    (o/release (o/Buf-p in))
+    (cond ((not (fx= (expect (o/Wres-outcome r) (scap) "the 1 MiB cap on the 512x512 ARGB cache") 0)) 1)
+          ((not (= (c-last-refused) 1083392))
+           (fail "the refused request is not the 512x512 ARGB cache (1,083,392 bytes)"))
+          ((>= (c-largest) 1083392) (fail "a request of the refused size reached the allocator"))
+          (t (print (cat "FAULT_OK cap outcome=scap refused=" (str (c-last-refused))
+                         " status=" (str (o/Wres-status r))))
+             0))))
+
+;; The diagnostic group probe under an injected NULL at each of its allocations in turn: every injection must flag a
+;; harness failure, and the clean run after the last one must not.
+(def- t-probe-null ((path str)) -> i64 (!io !ffi)
+  (let* ((in (slurp path)) (d (o/Buf-p in)) (n (o/Buf-n in))
+         (out (probe-null-loop d n 1 0)))
+    (o/release d)
+    out))
+
+;; One injection per allocation, counting them until a run comes back clean.
+(def- probe-null-loop ((d int) (n i64) (k i64) (injected i64)) -> i64 (!io !ffi)
+  (if (fx>= k 100000)
+    (probe-null-done injected 0)
+    (progn (c-fail-arm k 0)
+           (let* ((got (o/vp8l-groups (ffi-ptr-add d 20) (fx- n 20))) (left (c-fail-left)) (_ (c-fail-disarm)))
+             (cond ((fx> left 0)
+                    (if (or (not (fx= (nth 1 got) 0)) (fx< (nth 0 got) 1))
+                      (progn (print-err (cat "FAULT_FAIL probe-null: the uninjected probe returned " (str (nth 0 got))
+                                             " with harness flag " (str (nth 1 got))))
+                             1)
+                      (probe-null-done injected 1)))
+                   ((fx= (nth 1 got) 0)
+                    (print-err (cat "FAULT_FAIL probe-null: a NULL at allocation " (str k) " returned "
+                                    (str (nth 0 got)) " without a harness flag"))
+                    1)
+                   (t (probe-null-loop d n (fx+ k 1) (fx+ injected 1))))))))
+
+;; The verdict once the probe has run clean, which needs at least its decoder and one header allocation injected.
+(def- probe-null-done ((injected i64) (clean i64)) -> i64 !io
+  (if (or (fx= clean 0) (fx< injected 2))
+    (progn (print-err (cat "FAULT_FAIL probe-null: " (str injected) " injections, clean run " (str clean)
+                           " (expected at least VP8LNew and one header allocation)"))
+           1)
+    (progn (print (cat "FAULT_OK probe-null a NULL at each of the group probe's " (str injected)
+                       " allocations is flagged as a harness failure"))
+           0)))
+
+;; A VP8L chunk whose 5-byte header declares 4000x4000, above the pixel limit, padded to an even size.
+(def- over-limit-vp8l ((out int) (at i64)) -> i64 !ffi
+  (put-tag out at "VP8L")
+  (o/put-le32 out (fx+ at 4) 5)
+  (o/put-u8 out (fx+ at 8) 47)
+  (o/put-le32 out (fx+ at 9) (fx+ 3999 (fxshl 3999 14)))
+  (o/put-u8 out (fx+ at 13) 0)
+  14)
+
+;; Four tag bytes into a buffer.
+(def- put-tag ((p int) (at i64) (tag str)) -> i64 !ffi
+  (o/put-u8 p at (byte tag 0)) (o/put-u8 p (fx+ at 1) (byte tag 1))
+  (o/put-u8 p (fx+ at 2) (byte tag 2)) (o/put-u8 p (fx+ at 3) (byte tag 3)))
+
+;; The diagnostics skip a VP8L chunk after a lossy image chunk, and an over-limit VP8L header.
+(def- t-probe-bind ((lossy str)) -> i64 (!io !ffi)
+  (let* ((in (slurp lossy)) (d (o/Buf-p in)) (n (o/Buf-n in)))
+    (cond ((or (fx< n 20) (not (o/tag-at d 12 "VP8 "))) (fail "probe-bind needs a simple lossy WebP file"))
+          ((fx> (fx+ 12 (fx+ 8 (fx+ (o/le32 d 16) (fxand (o/le32 d 16) 1)))) n)
+           (fail "probe-bind: truncated lossy chunk"))
+          (t (probe-bind-lossy lossy d (fx+ 8 (fx+ (o/le32 d 16) (fxand (o/le32 d 16) 1))))))))
+
+;; The lossy file with an over-limit VP8L chunk after its image chunk, then the over-limit header on its own.
+(def- probe-bind-lossy ((lossy str) (d int) (vp8 i64)) -> i64 (!io !ffi)
+  (let ((a (o/alloc (fx+ 12 (fx+ vp8 14)))))
+    (if (= a 0)
+      (fail "probe-bind: allocation")
+      (progn (o/copy-bytes a 0 d 0 12)
+             (o/copy-bytes a 12 d 12 vp8)
+             (let* ((an (fx+ 12 (fx+ vp8 (over-limit-vp8l a (fx+ 12 vp8)))))
+                    (_ (o/put-le32 a 4 (fx- an 8)))
+                    (found (o/vp8l-find a an)))
+               (o/release a)
+               (o/release d)
+               (if (not (fx= (nth 0 found) -1))
+                 (progn (print-err (cat "FAULT_FAIL probe-bind: a VP8L chunk after a lossy image chunk was selected "
+                                        "(size " (str (nth 0 found)) ")"))
+                        1)
+                 (probe-bind-over lossy)))))))
+
+;; An over-limit VP8L header alone, which the inspection must skip without a harness flag.
+(def- probe-bind-over ((lossy str)) -> i64 (!io !ffi)
+  (let* ((b (o/zeroed 26)) (_ (put-tag b 0 "RIFF")) (_ (put-tag b 8 "WEBP"))
+         (bn (fx+ 12 (over-limit-vp8l b 12))) (_ (o/put-le32 b 4 (fx- bn 8)))
+         (path (cat lossy ".bind.webp")) (wrote (o/write-bytes-file path b bn)))
+    (o/release b)
+    (if (fx= wrote 0)
+      (fail "probe-bind: cannot write the over-limit header file")
+      (let ((r (o/inspect-one path)))
+        (print-err (o/Ires-text r))
+        (if (or (not (fx= (o/Ires-code r) 1)) (not (fx= (o/Ires-harness r) 0)))
+          (progn (print-err (cat "FAULT_FAIL probe-bind: the inspection of an over-limit VP8L header returned "
+                                 (str (o/Ires-code r)) " (harness " (str (o/Ires-harness r)) ")"))
+                 1)
+          (progn (print (cat "FAULT_OK probe-bind the diagnostics skip a VP8L chunk after a lossy image chunk "
+                             "and an over-limit VP8L header"))
+                 0))))))
+
+;; An injected NULL at the first request through one recording hook. The decode must be a harness failure, that hook
+;; must be the one that returned the NULL, and no cap refusal may explain it.
+(def- t-inject-hook ((path str) (kind i64) (name str)) -> i64 (!io !ffi)
+  (let ((in (slurp path)))
+    (c-fail-arm 1 kind)
+    (let* ((r (o/webp-track (o/Buf-p in) (o/Buf-n in) 0 0)) (hit (c-fail-hit)) (_ (c-fail-disarm))
+           (sig (o/signals)))
+      (o/release (o/Buf-p in))
+      (cond ((not (fx= (expect (o/Wres-outcome r) (harness)
+                               (if (fx= kind 1) "an injected NULL in WebPSafeMalloc"
+                                 "an injected NULL in WebPSafeCalloc")) 0)) 1)
+            ((or (not (fx= hit kind)) (fx< (nth 0 sig) 1) (not (fx= (nth 1 sig) 0)))
+             (print-err (cat "FAULT_FAIL " name ": hook=" (str hit) " null_returns=" (str (nth 0 sig))
+                             " cap_refusals=" (str (nth 1 sig))))
+             1)
+            (t (print (cat "FAULT_OK " name " outcome=harness status=" (str (o/Wres-status r))
+                           " null_returns=" (str (nth 0 sig)) " cap_refusals=0 hook="
+                           (if (fx= kind 1) "WebPSafeMalloc" "WebPSafeCalloc")))
+               0)))))
+
+;; The compressed text of a zTXt fixture, as (pointer bytes).
+(def- ztxt-stream ((text-len i64)) -> o/Buf (!io !ffi)
+  (let* ((text (o/alloc text-len)) (bound (c-compress-bound text-len)) (z (o/alloc (fx+ bound 16)))
+         (len-at (o/zeroed 8)))
+    (fill-text text text-len 0)
+    (ffi-write-i64 len-at 0 bound)
+    (if (not (fx= (c-compress z len-at text text-len) 0)) (c-exit (fail "cannot build the zTXt fixture")) nil)
+    (let ((zl (ffi-read-i64 len-at 0))) (o/release text) (o/release len-at) (o/make-Buf z zl))))
+
+;; Deterministic fixture text, a through z repeating.
+(def- fill-text ((p int) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (o/put-u8 p i (fx+ 97 (fxmod i 26))) (fill-text p n (fx+ i 1)))))
+
+;; A copy of base with a zTXt chunk of text-len decompressed bytes inserted before the first IDAT.
+(def- with-ztxt ((b int) (n i64) (text-len i64)) -> o/Buf (!io !ffi)
+  (let ((idat (o/find-chunk b n 8 "IDAT")))
+    (if (fx= idat 0) (c-exit (fail "cannot build the zTXt fixture")) nil)
+    (let* ((z (ztxt-stream text-len)) (plen (fx+ 9 (o/Buf-n z))) (out (o/alloc (fx+ n (fx+ 12 plen)))))
+      (o/copy-bytes out 0 b 0 idat)
+      (o/put-be32 out idat plen)
+      (put-tag out (fx+ idat 4) "zTXt")
+      (put-comment out (fx+ idat 8))
+      (o/put-u8 out (fx+ idat 15) 0)
+      (o/put-u8 out (fx+ idat 16) 0)
+      (o/copy-bytes out (fx+ idat 17) (o/Buf-p z) 0 (o/Buf-n z))
+      (o/put-be32 out (fx+ (fx+ idat 8) plen) (o/crc32-of out (fx+ idat 4) (fx+ 4 plen)))
+      (o/copy-bytes out (fx+ (fx+ idat 12) plen) b idat (fx- n idat))
+      (o/release (o/Buf-p z))
+      (o/make-Buf out (fx+ n (fx+ 12 plen))))))
+
+;; The seven keyword bytes of the zTXt chunk.
+(def- put-comment ((p int) (at i64)) -> i64 !ffi (put-word p at "Comment" 0))
+
+;; A short ASCII word into a buffer.
+(def- put-word ((p int) (at i64) (word str) (i i64)) -> i64 !ffi
+  (if (fx>= i (len word)) 0 (progn (o/put-u8 p (fx+ at i) (byte word i)) (put-word p at word (fx+ i 1)))))
+
+;; The first kept warning of a track, which the tests below print as their evidence.
+(def- kept0 ((r o/Png)) -> str (if (null (o/Png-kept r)) "" (car (o/Png-kept r))))
+
+;; An injected NULL that libpng downgrades to a warning on a decode that still succeeds.
+(def- t-pngwarn ((b int) (n i64)) -> i64 (!io !ffi)
+  (let* ((z (with-ztxt b n 4096)) (out (pngwarn-loop (o/Buf-p z) (o/Buf-n z) 1)))
+    (o/release (o/Buf-p z))
+    out))
+
+;; One injection per libpng allocation, until one lands on the zTXt path.
+(def- pngwarn-loop ((z int) (zn i64) (k i64)) -> i64 (!io !ffi)
+  (if (fx>= k 64)
+    (fail "no injected libpng allocation failure was downgraded to a warning on a successful decode")
+    (progn (c-fail-arm k 0)
+           (let* ((r (o/png-track z zn 0 (chunk-max) (png-max-bytes))) (left (c-fail-left))
+                  (decoded (not (= (o/Png-raster r) 0))) (_ (c-fail-disarm)))
+             (o/release (o/Png-raster r))
+             (if (and (fx= left 0) decoded (fx> (o/Png-warnings r) 0) (fx= (o/Png-outcome r) (harness)))
+               (progn (print (cat "FAULT_OK pngwarn allocation=" (str k) " warning=" (kept0 r)
+                                  " outcome=harness (the decode itself succeeded)"))
+                      0)
+               (pngwarn-loop z zn (fx+ k 1)))))))
+
+;; A lowered chunk cap skips a large zTXt and still accepts, with the normal-cap pixels.
+(def- t-pngcap ((b int) (n i64)) -> i64 (!io !ffi)
+  (let* ((z (with-ztxt b n 4096))
+         (r1 (o/png-track (o/Buf-p z) (o/Buf-n z) 0 (chunk-max) (png-max-bytes)))
+         (r2 (o/png-track (o/Buf-p z) (o/Buf-n z) 0 64 (png-max-bytes)))
+         (same (and (fx= (o/Png-outcome r1) (acc)) (fx= (o/Png-outcome r2) (acc))
+                    (fx= (o/Png-raster-len r1) (o/Png-raster-len r2))
+                    (same-bytes (o/Png-raster r1) (o/Png-raster r2) (o/Png-raster-len r1))))
+         (sha (if (= (o/Png-raster r2) 0) "-" (o/sha-hex (o/Png-raster r2) (o/Png-raster-len r2)))))
+    (o/release (o/Png-raster r1))
+    (o/release (o/Png-raster r2))
+    (o/release (o/Buf-p z))
+    (cond ((not same) (fail "the capped decode is not an acceptance with the normal-cap pixels"))
+          ((fx= (o/Png-chunk-cap r2) 0) (fail "the lowered chunk cap produced no chunk-cap warning"))
+          (t (print (cat "FAULT_OK pngcap outcome=acc warning=" (kept0 r2) " sha=" sha)) 0))))
+
+;; True when two C buffers hold the same n bytes, compared eight at a time.
+(def- same-bytes ((a int) (b int) (n i64)) -> bool !ffi (same-go a b n 0))
+
+;; The tail loop of same-bytes.
+(def- same-go ((a int) (b int) (n i64) (i i64)) -> bool !ffi
+  (cond ((fx< (fx+ i 8) (fx+ n 1))
+         (and (= (ffi-read-i64 a i) (ffi-read-i64 b i)) (same-go a b n (fx+ i 8))))
+        ((fx< i n) (and (fx= (o/u8 a i) (o/u8 b i)) (same-go a b n (fx+ i 1))))
+        (t t)))
+
+;; A chunk-cap warning followed by a fatal data error is an ordinary rejection.
+(def- t-pngmixed ((b int) (n i64)) -> i64 (!io !ffi)
+  (let* ((z (with-ztxt b n 4096)) (d (o/Buf-p z)) (idat (o/find-chunk d (o/Buf-n z) 8 "IDAT"))
+         (ilen (o/be32 d idat)))
+    (o/put-u8 d (fx+ idat 8) (fxxor (o/u8 d (fx+ idat 8)) 15))
+    (o/put-be32 d (fx+ (fx+ idat 8) ilen) (o/crc32-of d (fx+ idat 4) (fx+ 4 ilen)))
+    (let ((r (o/png-track d (o/Buf-n z) 0 64 (png-max-bytes))))
+      (o/release (o/Png-raster r))
+      (o/release d)
+      (cond ((not (fx= (expect (o/Png-outcome r) (rej) "a chunk-cap warning followed by a fatal data error") 0)) 1)
+            ((fx= (o/Png-chunk-cap r) 0) (fail "the chunk-cap warning was missing"))
+            (t (print (cat "FAULT_OK pngmixed outcome=rej warning=" (kept0 r) " error=" (o/Png-error r))) 0)))))
+
+;; 4,096 warnings keep exact tagged counts but only sixteen examples, and both files decode.
+(def- t-warnheavy ((gama str) (phys str)) -> i64 (!io !ffi)
+  (let* ((a-in (slurp gama)) (b-in (slurp phys))
+         (a (o/png-track (o/Buf-p a-in) (o/Buf-n a-in) 0 (chunk-max) (png-max-bytes)))
+         (b (o/png-track (o/Buf-p b-in) (o/Buf-n b-in) 0 (chunk-max) (png-max-bytes))))
+    (o/release (o/Png-raster a))
+    (o/release (o/Png-raster b))
+    (o/release (o/Buf-p a-in))
+    (o/release (o/Buf-p b-in))
+    (cond ((or (not (fx= (expect (o/Png-outcome a) (acc) "4,096 zero-length gAMA chunks") 0))
+               (not (fx= (expect (o/Png-outcome b) (acc) "4,096 zero-length pHYs chunks") 0))) 1)
+          ((or (fx< (o/Png-warnings a) 4096) (fx< (o/Png-warnings b) 4096)) (fail "fewer warnings than chunks"))
+          ((or (not (fx= (o/Png-kept-n a) 16)) (not (fx= (o/Png-kept-n b) 16)))
+           (fail "the kept examples are not bounded at 16"))
+          ((not (fx= (fx+ (o/Png-user-limit a) (fx+ (o/Png-chunk-cap a) (o/Png-other a))) (o/Png-warnings a)))
+           (fail "the tagged counts do not add up"))
+          (t (print (cat "FAULT_OK warnheavy gama_warnings=" (str (o/Png-warnings a))
+                         " phys_warnings=" (str (o/Png-warnings b)) " kept=" (str (o/Png-kept-n a))
+                         " omitted=" (str (fx- (o/Png-warnings a) (o/Png-kept-n a)))))
+             0))))
+
+;; Otherwise identical RGB8 files without and with tRNS, around a lowered byte limit: the expanded raster doesn't fit.
+(def- t-trnsbound ((b int) (n i64)) -> i64 (!io !ffi)
+  (if (or (fx< n 29) (not (fx= (o/u8 b 25) 2)) (not (fx= (o/u8 b 24) 8)))
+    (fail "the tRNS boundary test needs an RGB8 PNG")
+    (let* ((idat (o/find-chunk b n 8 "IDAT")) (d (o/alloc (fx+ n 18))))
+      (o/copy-bytes d 0 b 0 idat)
+      (o/put-be32 d idat 6)
+      (put-tag d (fx+ idat 4) "tRNS")
+      (ffi-memset (ffi-ptr-add d (fx+ idat 8)) 0 6)
+      (o/put-be32 d (fx+ idat 14) (o/crc32-of d (fx+ idat 4) 10))
+      (o/copy-bytes d (fx+ idat 18) b idat (fx- n idat))
+      (let* ((limit (* (o/be32 b 16) (* (o/be32 b 20) 3)))
+             (r1 (o/png-track b n 0 (chunk-max) limit))
+             (_ (o/release (o/Png-raster r1)))
+             (r2 (o/png-track d (fx+ n 18) 0 (chunk-max) limit)))
+        (o/release (o/Png-raster r2))
+        (o/release d)
+        (if (or (not (fx= (expect (o/Png-outcome r1) (acc) "RGB8 at the byte limit") 0))
+                (not (fx= (expect (o/Png-outcome r2) (lim) "the same RGB8 with tRNS") 0)))
+          1
+          (progn (print (cat "FAULT_OK trnsbound limit=" (str limit) " rgb8=acc rgb8+tRNS=lim")) 0))))))
+
+;; A deterministic RGBA8 raster for the cap fixture.
+(def- mkraw ((path str) (w i64) (h i64)) -> i64 (!io !ffi)
+  (let* ((pixels (fx* w h)) (px (o/alloc (fx* pixels 4))))
+    (raw-pixels px w pixels 0)
+    (let ((wrote (o/write-bytes-file path px (fx* pixels 4))))
+      (o/release px)
+      (if (fx= wrote 0) (fail "cannot write raster") 0))))
+
+;; The pixels of mkraw.
+(def- raw-pixels ((px int) (w i64) (pixels i64) (i i64)) -> i64 !ffi
+  (if (fx>= i pixels)
+    0
+    (progn (o/put-u8 px (fx* 4 i) (fx* i 7))
+           (o/put-u8 px (fx+ (fx* 4 i) 1) (fx* (fx/ i w) 3))
+           (o/put-u8 px (fx+ (fx* 4 i) 2) (fxmod i 251))
+           (o/put-u8 px (fx+ (fx* 4 i) 3) (if (fx= (fxmod i 3) 0) 128 255))
+           (raw-pixels px w pixels (fx+ i 1)))))
+
+;; A decimal integer the way atoi read it: leading blanks, an optional sign, then digits until something else.
+(def- atoi-of ((text str)) -> i64
+  (atoi-sign text (atoi-blanks text 0)))
+
+;; The index after any leading blanks.
+(def- atoi-blanks ((text str) (i i64)) -> i64
+  (if (and (fx< i (len text)) (or (fx= (byte text i) 32) (and (fx>= (byte text i) 9) (fx<= (byte text i) 13))))
+    (atoi-blanks text (fx+ i 1))
+    i))
+
+;; The signed digits from i on.
+(def- atoi-sign ((text str) (i i64)) -> i64
+  (cond ((and (fx< i (len text)) (fx= (byte text i) 45)) (fx- 0 (atoi-digits text (fx+ i 1) 0)))
+        ((and (fx< i (len text)) (fx= (byte text i) 43)) (atoi-digits text (fx+ i 1) 0))
+        (t (atoi-digits text i 0))))
+
+;; The digits from i on, folded into acc.
+(def- atoi-digits ((text str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len text)) (fx>= (byte text i) 48) (fx<= (byte text i) 57))
+    (atoi-digits text (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte text i) 48)))
+    acc))
+
+;; One fault test, named exactly as run.aln calls it.
+(def main () -> i64 (!io !ffi)
+  (let* ((args (cdr (sys-argv))) (n (len args)) (name (if (fx= n 0) "" (car args))))
+    (cond ((and (fx= n 1) (equal name "precedence")) (t-precedence))
+          ((and (fx= n 4) (equal name "mkraw")) (mkraw (nth 1 args) (atoi-of (nth 2 args)) (atoi-of (nth 3 args))))
+          ((and (fx= n 3) (equal name "mkztxt"))
+           (let* ((in (slurp (nth 1 args))) (z (with-ztxt (o/Buf-p in) (o/Buf-n in) 4096))
+                  (wrote (o/write-bytes-file (nth 2 args) (o/Buf-p z) (o/Buf-n z))))
+             (if (fx= wrote 0) (fail "cannot write the zTXt fixture") 0)))
+          ((and (fx= n 3) (equal name "warnheavy")) (t-warnheavy (nth 1 args) (nth 2 args)))
+          ((not (fx= n 2)) (fail "usage: see the header comment of bench/media/fault_tests.aln"))
+          ((equal name "cap") (t-cap (nth 1 args)))
+          ((equal name "inject") (t-inject-hook (nth 1 args) 1 "inject"))
+          ((equal name "inject-calloc") (t-inject-hook (nth 1 args) 2 "inject-calloc"))
+          ((equal name "probe-null") (t-probe-null (nth 1 args)))
+          ((equal name "probe-bind") (t-probe-bind (nth 1 args)))
+          (t (let ((in (slurp (nth 1 args))))
+               (cond ((equal name "pngwarn") (t-pngwarn (o/Buf-p in) (o/Buf-n in)))
+                     ((equal name "pngcap") (t-pngcap (o/Buf-p in) (o/Buf-n in)))
+                     ((equal name "pngmixed") (t-pngmixed (o/Buf-p in) (o/Buf-n in)))
+                     ((equal name "trnsbound") (t-trnsbound (o/Buf-p in) (o/Buf-n in)))
+                     (t (fail "unknown fault test"))))))))

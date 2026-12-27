@@ -165,13 +165,17 @@ bench/media/run.aln --self-test                           # offline parser check
   - The Section 9.2 acceptance set: one stored block per row, a sync flush per row, empty stored blocks, a 1x1 image with 1 MiB of IDAT.
   - The 18 report-only files. Both sets are pinned in `fixtures.manifest`.
   - The 2,000 + 2,000 presubmit mutants that `tests/media/{png,vp8l}_mutants_test.aln` check, dumped with `--run dump` into fresh directories.
-- **Arms:** Alien, four libpng tracks, Wuffs on every input, and libwebp ([`c/oracle.c`](c/oracle.c)).
+- **Arms:** Alien, four libpng tracks, Wuffs on every input, and libwebp.
+  - [`oracle_core.aln`](oracle_core.aln) owns the parsing, limits, classification, digests and records, and it never calls an Alien decoder.
+  - [`c/oracle.c`](c/oracle.c) keeps only the setjmp sequences, the header-only Wuffs decoder and libwebp's internal VP8L probe.
+  - That file also asserts every struct offset the Alien side addresses, so a library upgrade can't move a field quietly.
   - The libpng tracks: API default, strict CRC, unexpanded palette, and `png_read_end` with the info object.
   - Wuffs's limit check uses Alien's raster size, so an over-limit raster is a limit rejection even when Wuffs's RGBA8 copy would fit.
-  - Each arm is built plainly and with AddressSanitizer and UndefinedBehaviorSanitizer together with sanitized libraries.
+  - Each arm is built plainly and in a sanitized form. That form instruments only the pinned libraries, the C arms, `c/oracle.c` (Wuffs included) and `c/alloc_hooks.c`; the Alien objects are the plain strict builds.
+  - AddressSanitizer therefore checks the libraries' own accesses, not the buffers the Alien side reaches through FFI.
   - The sanitized run must exit cleanly with outcomes identical to the plain run.
   - Every producer's output (an Alien transcript, a classifier summary, a mutant dump) is deleted first and must exist after it runs.
-- **Precedence:** every C outcome comes from one classifier ([`c/alloc_hooks.h`](c/alloc_hooks.h)), in this order:
+- **Precedence:** every reference outcome comes from one classifier in [`oracle_core.aln`](oracle_core.aln), in this order:
   1. an allocator NULL is a harness failure;
   2. success;
   3. a limit rejection;
@@ -202,7 +206,7 @@ bench/media/run.aln --self-test                           # offline parser check
   - a fixture that differs from its manifest row (every outcome, the full Wuffs digest of an accepted Wuffs decode, the file's SHA-256);
   - a scored or acceptance input that is not both-accept, or a scored decode whose Alien or C geometry is not its frozen row;
   - an unlisted split, a split where only one side rejects on the limits, or a cap refusal of an input Alien decodes.
-- **Fault tests:** [`c/fault_tests.c`](c/fault_tests.c) and [`c/fault_asan.c`](c/fault_asan.c) assert the classified outcome of each precedence path.
+- **Fault tests:** [`fault_tests.aln`](fault_tests.aln) and [`c/fault_asan.c`](c/fault_asan.c) assert the classified outcome of each precedence path.
   - A cap refusal of exactly the 1,083,392-byte ARGB cache.
   - An injected NULL through libwebp's malloc hook, and separately through its calloc hook, each naming the hook that failed.
   - An injected NULL at each allocation of the diagnostic group probe.
@@ -227,8 +231,9 @@ bench/media/run.aln --self-test                           # offline parser check
 
 - [`run.aln`](run.aln): dependencies, fixtures, parity, oracle job, telemetry, timed rounds, results, and golden regeneration (`--golden`).
 - [`alien_arm.aln`](alien_arm.aln), [`c/media_arms.c`](c/media_arms.c), [`c/wuffs_arm.c`](c/wuffs_arm.c): the timed arms.
-- [`c/oracle.c`](c/oracle.c), [`classify.aln`](classify.aln), [`divergences.manifest`](divergences.manifest), [`gen_divergences.aln`](gen_divergences.aln), [`divergences/`](divergences/): the oracle job.
-- [`c/alloc_hooks.c`](c/alloc_hooks.c), [`c/fault_tests.c`](c/fault_tests.c), [`c/fault_asan.c`](c/fault_asan.c): allocation signals and fault tests.
+- [`oracle.aln`](oracle.aln), [`oracle_core.aln`](oracle_core.aln), [`c/oracle.c`](c/oracle.c), [`classify.aln`](classify.aln), [`divergences.manifest`](divergences.manifest), [`gen_divergences.aln`](gen_divergences.aln), [`divergences/`](divergences/): the oracle job.
+- [`c/alloc_hooks.c`](c/alloc_hooks.c), [`fault_tests.aln`](fault_tests.aln), [`c/fault_asan.c`](c/fault_asan.c): allocation signals and fault tests.
+- [`vp8_portable_oracle.aln`](vp8_portable_oracle.aln), [`c/vp8_portable_oracle.c`](c/vp8_portable_oracle.c): the SIMD-disabled VP8 oracle and its layout checks.
 - [`golden_gen.aln`](golden_gen.aln), built by [`golden_build.aln`](golden_build.aln) with [`c/golden_gen.c`](c/golden_gen.c): the golden vectors of `tests/data/media/`, the acceptance set, and the prefix-group vectors.
 - [`gen_fixtures.aln`](gen_fixtures.aln), [`fixtures.manifest`](fixtures.manifest): the scored fixtures.
 - [`gen_charts.aln`](gen_charts.aln): the cards under `docs/assets/bench/media/` and the `BENCH:MEDIA` block; `--check` runs in the media test runner.
