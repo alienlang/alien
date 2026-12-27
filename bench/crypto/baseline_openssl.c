@@ -1,9 +1,12 @@
 /* bench/crypto/baseline_openssl.c -- OpenSSL 3.5+ EVP arm for the classical + PQC crypto benchmark suite.
  * Build: gcc -std=c11 -O3 -march=native -Wall -Wextra -Werror baseline_openssl.c -o openssl-arm -lcrypto
  * Usage: openssl-arm verify | openssl-arm <workload>
- * Every workload mirrors bench/crypto/alien_arm.aln exactly: same inputs, same iteration counts, same
- * chaining, and `verify` prints the SHA-256 of each workload's final output for bit-exact cross-checks.
- * Timed regions include the same one-time per-workload setup (inputs, keys, reference signature) as Alien. */
+ * Every workload has the inputs and iteration counts of bench/crypto/alien_arm.aln, and `verify` prints the SHA-256 of its final
+ * output, which must be the same in every arm. The timed run differs from `verify` only in the nonces of p256_sign, see below.
+ * Timed regions include the same one-time per-workload setup (inputs, keys, reference signature) as Alien.
+ * Keys are loaded once, outside the loop, and contexts are reused, as in a program that uses a key more than once. The
+ * *_new_key workloads load the key inside the loop. `verify` signs with the deterministic nonce of RFC 6979, so that all arms
+ * give the same bytes; the timed run uses OpenSSL's default random nonce, which is faster. */
 #define _POSIX_C_SOURCE 200809L
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
@@ -119,23 +122,47 @@ static void w_sha256(int n, Out *o) { hash_loop(g_sha256, 65536, n, o); }
 static void w_sha512(int n, Out *o) { hash_loop(g_sha512, 65536, n, o); }
 static void w_sha3(int n, Out *o) { hash_loop(g_sha3, 16384, n, o); }
 
-/* RFC 7748 section 5.2 iteration (k, u) <- (X25519(k, u), k) through the EVP derive API. */
+/* 1 in `verify`: deterministic ECDSA nonces. 0 in timed runs: the library default. */
+static int g_deterministic;
+
+/* One private key against a chain of peers: the shared secret is the next peer's public key. The private key and its
+ * context are set up once; each peer key is loaded in the loop. */
 static void w_x25519(int n, Out *o) {
-  unsigned char k[32] = {9}, u[32] = {9}, r[32];
+  unsigned char k[32], u[32] = {9};
+  gen(k, 32, 37, 1);
+  EVP_PKEY *sk = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, k, 32);
+  EVP_PKEY_CTX *c = sk ? EVP_PKEY_CTX_new_from_pkey(NULL, sk, NULL) : NULL;
+  must(c && EVP_PKEY_derive_init(c) > 0, "x25519 init");
   for (int i = 0; i < n; i++) {
     size_t len = 32;
+    EVP_PKEY *pk = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, u, 32);
+    must(pk && EVP_PKEY_derive_set_peer_ex(c, pk, 0) > 0 && EVP_PKEY_derive(c, u, &len) > 0 && len == 32, "x25519");
+    EVP_PKEY_free(pk);
+  }
+  put(o, u, 32);
+  EVP_PKEY_CTX_free(c);
+  EVP_PKEY_free(sk);
+}
+
+/* RFC 7748 section 5.2 iteration (k, u) <- (X25519(k, u), k) with a new private key each time. Loading a private key computes
+ * its public key, which the output includes, so every arm does both multiplications. */
+static void w_x25519_new(int n, Out *o) {
+  unsigned char k[32] = {9}, u[32] = {9}, r[64];
+  for (int i = 0; i < n; i++) {
+    size_t len = 32, plen = 32;
     EVP_PKEY *sk = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, k, 32);
     EVP_PKEY *pk = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, u, 32);
     EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, sk, NULL);
     must(sk && pk && c && EVP_PKEY_derive_init(c) > 0, "x25519 init");
     must(EVP_PKEY_derive_set_peer_ex(c, pk, 0) > 0 && EVP_PKEY_derive(c, r, &len) > 0 && len == 32, "x25519");
+    must(EVP_PKEY_get_raw_public_key(sk, r + 32, &plen) && plen == 32, "x25519 public");
     EVP_PKEY_CTX_free(c);
     EVP_PKEY_free(pk);
     EVP_PKEY_free(sk);
     memcpy(u, k, 32);
     memcpy(k, r, 32);
   }
-  put(o, k, 32);
+  put(o, r, 64);
 }
 
 static EVP_PKEY *ed_key(void) {
@@ -209,62 +236,58 @@ static EVP_PKEY *p256_key(void) {
   return k;
 }
 
-/* RFC 6979 deterministic ECDSA P-256/SHA-256 sign with r||s extraction from the DER signature. */
-static void p256_sign_rs(EVP_PKEY_CTX *c, EVP_MD_CTX *mc, const unsigned char *msg, size_t mlen, unsigned char *rs) {
-  unsigned char dg[32], der[80];
-  size_t dlen = sizeof der;
+/* ECDSA P-256/SHA-256 signature of msg as DER; returns its length. */
+static size_t p256_sign_der(EVP_PKEY_CTX *c, EVP_MD_CTX *mc, const unsigned char *msg, size_t mlen, unsigned char *der) {
+  unsigned char dg[32];
+  size_t dlen = 80;
   digest(mc, g_sha256, msg, mlen, dg);
   must(EVP_PKEY_sign(c, der, &dlen, dg, 32) > 0, "p256 sign");
-  const unsigned char *pp = der;
-  ECDSA_SIG *s = d2i_ECDSA_SIG(NULL, &pp, (long)dlen);
-  must(s != NULL, "der decode");
-  must(BN_bn2binpad(ECDSA_SIG_get0_r(s), rs, 32) == 32 && BN_bn2binpad(ECDSA_SIG_get0_s(s), rs + 32, 32) == 32,
-       "rs");
-  ECDSA_SIG_free(s);
+  return dlen;
 }
 
-static EVP_PKEY_CTX *p256_signer(EVP_PKEY *k) {
+static EVP_PKEY_CTX *p256_signer(EVP_PKEY *k, int deterministic) {
   unsigned int nonce_type = 1;
   OSSL_PARAM ps[] = {OSSL_PARAM_construct_uint(OSSL_SIGNATURE_PARAM_NONCE_TYPE, &nonce_type),
                      OSSL_PARAM_construct_utf8_string(OSSL_SIGNATURE_PARAM_DIGEST, "SHA256", 0),
                      OSSL_PARAM_construct_end()};
   EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k, NULL);
-  must(c && EVP_PKEY_sign_init_ex(c, ps) > 0, "p256 sign init");
+  must(c && EVP_PKEY_sign_init_ex(c, deterministic ? ps : NULL) > 0, "p256 sign init");
   return c;
 }
 
+/* Sign chain: the first 64 bytes of each DER signature are the next message. */
 static void w_p256_sign(int n, Out *o) {
-  unsigned char msg[64];
+  unsigned char msg[64], der[80];
+  size_t dlen = 0;
   EVP_PKEY *k = p256_key();
-  EVP_PKEY_CTX *c = p256_signer(k);
+  EVP_PKEY_CTX *c = p256_signer(k, g_deterministic);
   EVP_MD_CTX *mc = EVP_MD_CTX_new();
   gen(msg, 64, 37, 7);
-  for (int i = 0; i < n; i++) p256_sign_rs(c, mc, msg, 64, msg);
-  put(o, msg, 64);
+  for (int i = 0; i < n; i++) {
+    dlen = p256_sign_der(c, mc, msg, 64, der);
+    must(dlen >= 64, "p256 sign length");
+    memcpy(msg, der, 64);
+  }
+  put(o, der, dlen);
   EVP_MD_CTX_free(mc);
   EVP_PKEY_CTX_free(c);
   EVP_PKEY_free(k);
 }
 
 static void w_p256_verify(int n, Out *o) {
-  unsigned char msg[64], rs[64], dg[32], der[80], *dp = der;
+  unsigned char msg[64], dg[32], der[80];
   EVP_PKEY *k = p256_key();
-  EVP_PKEY_CTX *c = p256_signer(k);
+  EVP_PKEY_CTX *c = p256_signer(k, 1);
   EVP_MD_CTX *mc = EVP_MD_CTX_new();
   gen(msg, 64, 37, 7);
-  p256_sign_rs(c, mc, msg, 64, rs);
-  ECDSA_SIG *s = ECDSA_SIG_new();
-  must(s && ECDSA_SIG_set0(s, BN_bin2bn(rs, 32, NULL), BN_bin2bn(rs + 32, 32, NULL)), "sig");
-  int dlen = i2d_ECDSA_SIG(s, &dp);
-  must(dlen > 0, "der encode");
+  size_t dlen = p256_sign_der(c, mc, msg, 64, der);
   EVP_PKEY_CTX *v = EVP_PKEY_CTX_new_from_pkey(NULL, k, NULL);
   must(v && EVP_PKEY_verify_init(v) > 0, "p256 verify init");
   for (int i = 0; i < n; i++) {
     digest(mc, g_sha256, msg, 64, dg);
-    must(EVP_PKEY_verify(v, der, (size_t)dlen, dg, 32) == 1, "p256 verify");
+    must(EVP_PKEY_verify(v, der, dlen, dg, 32) == 1, "p256 verify");
   }
-  put(o, rs, 64);
-  ECDSA_SIG_free(s);
+  put(o, der, dlen);
   EVP_PKEY_CTX_free(v);
   EVP_MD_CTX_free(mc);
   EVP_PKEY_CTX_free(c);
@@ -295,17 +318,23 @@ static void kem_inputs(unsigned char *d, unsigned char *z, unsigned char *m) {
   gen(m, 32, 37, 11);
 }
 
+/* Keygen chain on one context: the first 32 bytes of ek are the next d. */
 static void w_kem_keygen(int n, Out *o) {
-  unsigned char d[32], z[32], m[32], ek[1184];
-  kem_inputs(d, z, m);
+  unsigned char seed[64], m[32], ek[1184];
+  kem_inputs(seed, seed + 32, m);
+  OSSL_PARAM ps[] = {OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_ML_KEM_SEED, seed, 64), OSSL_PARAM_construct_end()};
+  EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, "ML-KEM-768", NULL);
+  must(c && EVP_PKEY_keygen_init(c) > 0, "mlkem keygen init");
   for (int i = 0; i < n; i++) {
     size_t len = sizeof ek;
-    EVP_PKEY *k = kem_key(d, z);
+    EVP_PKEY *k = NULL;
+    must(EVP_PKEY_CTX_set_params(c, ps) > 0 && EVP_PKEY_generate(c, &k) > 0, "mlkem keygen");
     must(EVP_PKEY_get_raw_public_key(k, ek, &len) && len == 1184, "mlkem ek");
     EVP_PKEY_free(k);
-    memcpy(d, ek, 32);
+    memcpy(seed, ek, 32);
   }
   put(o, ek, 1184);
+  EVP_PKEY_CTX_free(c);
 }
 
 /* Derandomized ML-KEM-768 encapsulation with explicit message m via the OpenSSL `ikme` parameter. */
@@ -341,6 +370,26 @@ static void w_kem_encaps(int n, Out *o) {
   EVP_PKEY_free(k);
 }
 
+/* The same chain with the public key loaded from its bytes for every message. */
+static void w_kem_encaps_new(int n, Out *o) {
+  unsigned char d[32], z[32], m[32], ek[1184], buf[1088 + 32];
+  size_t len = sizeof ek;
+  kem_inputs(d, z, m);
+  EVP_PKEY *k = kem_key(d, z);
+  must(EVP_PKEY_get_raw_public_key(k, ek, &len), "mlkem ek");
+  for (int i = 0; i < n; i++) {
+    EVP_PKEY *pub = EVP_PKEY_new_raw_public_key_ex(NULL, "ML-KEM-768", NULL, ek, len);
+    EVP_PKEY_CTX *c = pub ? EVP_PKEY_CTX_new_from_pkey(NULL, pub, NULL) : NULL;
+    must(c != NULL, "mlkem pub ctx");
+    kem_encaps(c, m, buf, buf + 1088);
+    memcpy(m, buf + 1088, 32);
+    EVP_PKEY_CTX_free(c);
+    EVP_PKEY_free(pub);
+  }
+  put(o, buf, sizeof buf);
+  EVP_PKEY_free(k);
+}
+
 static void w_kem_decaps(int n, Out *o) {
   unsigned char d[32], z[32], m[32], ct[1088], ss[32], got[32];
   kem_inputs(d, z, m);
@@ -366,28 +415,31 @@ static EVP_PKEY *dsa_key(void) {
   return pq_keygen("ML-DSA-65", OSSL_PKEY_PARAM_ML_DSA_SEED, xi, 32);
 }
 
-/* ML-DSA-65 key generation from a seed; the next seed is the first 32 bytes of the public key. */
+/* ML-DSA-65 key generation chain on one context: the first 32 bytes of the public key are the next seed. */
 static void w_dsa_keygen(int n, Out *o) {
   unsigned char xi[32], pk[1952];
   gen(xi, 32, 37, 12);
+  OSSL_PARAM ps[] = {OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_ML_DSA_SEED, xi, 32), OSSL_PARAM_construct_end()};
+  EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-65", NULL);
+  must(c && EVP_PKEY_keygen_init(c) > 0, "mldsa keygen init");
   for (int i = 0; i < n; i++) {
     size_t len = sizeof pk;
-    EVP_PKEY *k = pq_keygen("ML-DSA-65", OSSL_PKEY_PARAM_ML_DSA_SEED, xi, 32);
+    EVP_PKEY *k = NULL;
+    must(EVP_PKEY_CTX_set_params(c, ps) > 0 && EVP_PKEY_generate(c, &k) > 0, "mldsa keygen");
     must(EVP_PKEY_get_raw_public_key(k, pk, &len) && len == 1952, "mldsa pk");
     EVP_PKEY_free(k);
     memcpy(xi, pk, 32);
   }
   put(o, pk, 1952);
+  EVP_PKEY_CTX_free(c);
 }
 
 /* Deterministic (rnd = 0^32) pure ML-DSA-65 signature with empty context. */
-static size_t dsa_sign(EVP_PKEY *k, EVP_SIGNATURE *alg, const unsigned char *msg, size_t mlen, unsigned char *sig) {
+static size_t dsa_sign(EVP_PKEY_CTX *c, EVP_SIGNATURE *alg, const unsigned char *msg, size_t mlen, unsigned char *sig) {
   int det = 1;
   size_t slen = 3309;
   OSSL_PARAM ps[] = {OSSL_PARAM_construct_int(OSSL_SIGNATURE_PARAM_DETERMINISTIC, &det), OSSL_PARAM_construct_end()};
-  EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k, NULL);
-  must(c && EVP_PKEY_sign_message_init(c, alg, ps) > 0 && EVP_PKEY_sign(c, sig, &slen, msg, mlen) > 0, "mldsa sign");
-  EVP_PKEY_CTX_free(c);
+  must(EVP_PKEY_sign_message_init(c, alg, ps) > 0 && EVP_PKEY_sign(c, sig, &slen, msg, mlen) > 0, "mldsa sign");
   return slen;
 }
 
@@ -396,13 +448,15 @@ static void w_dsa_sign(int n, Out *o) {
   size_t mlen = 64;
   EVP_PKEY *k = dsa_key();
   EVP_SIGNATURE *alg = EVP_SIGNATURE_fetch(NULL, "ML-DSA-65", NULL);
-  must(alg != NULL, "mldsa fetch");
+  EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k, NULL);
+  must(alg != NULL && c != NULL, "mldsa fetch");
   gen(msg, 64, 37, 7);
   for (int i = 0; i < n; i++) {
-    mlen = dsa_sign(k, alg, msg, mlen, sig);
+    mlen = dsa_sign(c, alg, msg, mlen, sig);
     memcpy(msg, sig, mlen);
   }
   put(o, msg, mlen);
+  EVP_PKEY_CTX_free(c);
   EVP_SIGNATURE_free(alg);
   EVP_PKEY_free(k);
 }
@@ -413,15 +467,38 @@ static void w_dsa_verify(int n, Out *o) {
   EVP_SIGNATURE *alg = EVP_SIGNATURE_fetch(NULL, "ML-DSA-65", NULL);
   must(alg != NULL, "mldsa fetch");
   gen(msg, 64, 37, 7);
-  size_t slen = dsa_sign(k, alg, msg, 64, sig);
   EVP_PKEY_CTX *c = EVP_PKEY_CTX_new_from_pkey(NULL, k, NULL);
   must(c != NULL, "mldsa verify ctx");
+  size_t slen = dsa_sign(c, alg, msg, 64, sig);
   for (int i = 0; i < n; i++) {
     must(EVP_PKEY_verify_message_init(c, alg, NULL) > 0 && EVP_PKEY_verify(c, sig, slen, msg, 64) == 1,
          "mldsa verify");
   }
   put(o, sig, slen);
   EVP_PKEY_CTX_free(c);
+  EVP_SIGNATURE_free(alg);
+  EVP_PKEY_free(k);
+}
+
+/* The same check with the public key loaded from its bytes for every signature. */
+static void w_dsa_verify_new(int n, Out *o) {
+  static unsigned char msg[64], sig[3309], pk[1952];
+  size_t plen = sizeof pk;
+  EVP_PKEY *k = dsa_key();
+  EVP_SIGNATURE *alg = EVP_SIGNATURE_fetch(NULL, "ML-DSA-65", NULL);
+  EVP_PKEY_CTX *sc = EVP_PKEY_CTX_new_from_pkey(NULL, k, NULL);
+  must(alg && sc && EVP_PKEY_get_raw_public_key(k, pk, &plen), "mldsa setup");
+  gen(msg, 64, 37, 7);
+  size_t slen = dsa_sign(sc, alg, msg, 64, sig);
+  for (int i = 0; i < n; i++) {
+    EVP_PKEY *pub = EVP_PKEY_new_raw_public_key_ex(NULL, "ML-DSA-65", NULL, pk, plen);
+    EVP_PKEY_CTX *c = pub ? EVP_PKEY_CTX_new_from_pkey(NULL, pub, NULL) : NULL;
+    must(c && EVP_PKEY_verify_message_init(c, alg, NULL) > 0 && EVP_PKEY_verify(c, sig, slen, msg, 64) == 1, "mldsa verify");
+    EVP_PKEY_CTX_free(c);
+    EVP_PKEY_free(pub);
+  }
+  put(o, sig, slen);
+  EVP_PKEY_CTX_free(sc);
   EVP_SIGNATURE_free(alg);
   EVP_PKEY_free(k);
 }
@@ -443,13 +520,25 @@ static const Workload W[] = {
     {"p256_verify", 1000, w_p256_verify}, {"mlkem768_keygen", 1000, w_kem_keygen},
     {"mlkem768_encaps", 1000, w_kem_encaps}, {"mlkem768_decaps", 1000, w_kem_decaps},
     {"mldsa65_keygen", 300, w_dsa_keygen}, {"mldsa65_sign", 100, w_dsa_sign},
-    {"mldsa65_verify", 300, w_dsa_verify},
+    {"mldsa65_verify", 3000, w_dsa_verify},
+    {"x25519_new_key", 1000, w_x25519_new}, {"mlkem768_encaps_new_key", 1000, w_kem_encaps_new},
+    {"mldsa65_verify_new_key", 3000, w_dsa_verify_new},
 };
 
 static double now_ms(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+/* Print " cpus=<list>": the CPUs this process may use, read back from the kernel. Some containers accept a taskset request and
+ * ignore it, so the runner compares this with the CPU it asked for. */
+static void print_cpus(void) {
+  char line[4096];
+  FILE *f = fopen("/proc/self/status", "r");
+  while (f && fgets(line, sizeof line, f))
+    if (!strncmp(line, "Cpus_allowed_list:", 18)) printf(" cpus=%s", line + 18 + strspn(line + 18, " \t"));
+  if (f) fclose(f);
 }
 
 int main(int argc, char **argv) {
@@ -469,6 +558,7 @@ int main(int argc, char **argv) {
   }
   if (!strcmp(argv[1], "verify")) {
     EVP_MD_CTX *c = EVP_MD_CTX_new();
+    g_deterministic = 1;
     for (size_t i = 0; i < nw; i++) {
       unsigned char d[32];
       W[i].run(W[i].iters, &o);
@@ -485,7 +575,8 @@ int main(int argc, char **argv) {
     W[i].run(W[i].iters < 10 ? 1 : W[i].iters / 10, &o);
     double t0 = now_ms();
     W[i].run(W[i].iters, &o);
-    printf("%.6f\n", now_ms() - t0);
+    printf("%.6f", now_ms() - t0);
+    print_cpus();
     return 0;
   }
   fprintf(stderr, "unknown workload: %s\n", argv[1]);

@@ -11,16 +11,19 @@
     "status": "internally verified (Lean 4 + OpenSSL 3.5.9 diff + CT taint + CT leaf), not yet externally audited or FIPS 140-3 validated",
     "x25519_note": "The X25519 comparison was withdrawn because the OpenSSL and Go loops also loaded a new private key for every multiplication and computed its public key; a corrected measurement follows.",
     "mlkem768_encaps_note": "The comparison with Go was withdrawn because the Go loop used a test-only entry point that loads the key for every call; a corrected measurement follows.",
-    "p256_sign_note": "The comparison with OpenSSL was withdrawn because OpenSSL was forced into deterministic nonces and decoded each signature again; a corrected measurement follows.",
+    "p256_sign_note": "The comparison with OpenSSL was withdrawn because OpenSSL was forced into deterministic nonces and decoded each signature again. The comparison with Go was withdrawn because the Go loop decoded each signature again. A corrected measurement follows.",
+    "p256_verify_note": "The comparison with OpenSSL was withdrawn because the Alien loop started from an already decoded signature, while OpenSSL decoded it in every call. The comparison with Go was withdrawn because the Go loop encoded the signature again for every call. A corrected measurement follows.",
+    "mlkem768_keygen_note": "The comparison with OpenSSL was withdrawn because the OpenSSL loop created a new context for every operation; a corrected measurement follows.",
+    "mldsa65_sign_note": "The comparison with OpenSSL was withdrawn because the OpenSSL loop created a new context for every operation; a corrected measurement follows.",
     "mldsa65_verify_note": "The ratios are for a key that is kept; when the key arrives as bytes the advantage is smaller.",
     "sha256_note": "sha256_64k: parity at the SHA-NI sha256rnds2 dependency-chain floor (1,449 Alien vs 1,451 OpenSSL and 1,448 Go MB/s; 1.00x across all three arms at the hardware chain limit; perf stat: 1.479G vs 1.485G cycles)"
   },
   "workloads": {
     "mlkem768_encaps": {"unit": "ops/s", "alien": 73392, "openssl": 29296, "go": null},
     "mlkem768_decaps": {"unit": "ops/s", "alien": 47822, "openssl": 19397, "go": 14848},
-    "mlkem768_keygen": {"unit": "ops/s", "alien": 39628, "openssl": 20013, "go": 14967},
+    "mlkem768_keygen": {"unit": "ops/s", "alien": 39628, "openssl": null, "go": 14967},
     "mldsa65_verify": {"unit": "ops/s", "alien": 18943, "openssl": 5416, "go": 4769},
-    "mldsa65_sign": {"unit": "ops/s", "alien": 1907, "openssl": 1006, "go": 1377},
+    "mldsa65_sign": {"unit": "ops/s", "alien": 1907, "openssl": null, "go": 1377},
     "aes128gcm_16k": {"unit": "MB/s", "alien": 8503, "openssl": 7476, "go": 2316},
     "aes256gcm_16k": {"unit": "MB/s", "alien": 7187, "openssl": 6557, "go": 2129},
     "chacha20poly1305_16k": {"unit": "MB/s", "alien": 2180, "openssl": 1641, "go": null},
@@ -29,7 +32,7 @@
     "sha3_256_16k": {"unit": "MB/s", "alien": 495, "openssl": 433, "go": 314},
     "ed25519_sign": {"unit": "ops/s", "alien": 63670, "openssl": 30720, "go": 46307},
     "ed25519_verify": {"unit": "ops/s", "alien": 23168, "openssl": 11478, "go": 19585},
-    "p256_sign": {"unit": "ops/s", "alien": 54920, "openssl": null, "go": 37111},
-    "p256_verify": {"unit": "ops/s", "alien": 19779, "openssl": 17050, "go": 14602}
+    "p256_sign": {"unit": "ops/s", "alien": 54920, "openssl": null, "go": null},
+    "p256_verify": {"unit": "ops/s", "alien": 19779, "openssl": null, "go": null}
   }
 }
