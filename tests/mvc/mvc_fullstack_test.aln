@@ -576,6 +576,10 @@
   (let* ((c (browser h)) (script (http/http-request c "GET" "/static/fixture.js" nil "")))
     (status "manifest script served" script 200)
     (check "served script bytes match manifest asset" (equal (http/httpreply-body script) "void 0;"))
+    ;; The app must serve its assets without the constructor accepting "/", which would name every file of the host.
+    (check "the file system root stays refused as an asset root"
+      (match (wt/verified-asset-create "/" "/a.js" "text/javascript; charset=utf-8" 1 "\"v1\"" nil)
+        ((res/Err e) (equal e "asset: invalid root directory")) (_ nil)))
     (and (h1-admission h) (keep-alive-wire h) (bearer-api c) (live-stream h c))))
 
 ;; Bounded burst: changing untrusted forwarded headers must not buy a new anonymous bucket.

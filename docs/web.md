@@ -304,6 +304,7 @@ For HS256 tokens, double-submit CSRF, OAuth2 PKCE and rate limiting without the 
 
 - **Registration:** start from `static-bundle-empty` (Profile A Wasm CSP on, `/` mapped to `/index.html`) and register assets with `static-bundle-add-asset` (in-memory body) or `static-bundle-add-manifest-asset` (disk-backed, served through `resp-asset-id`).
   - Both go through `verified-asset-create`, so traversal and raw SVG are rejected at startup, and HTML must be opted in per asset.
+  - An in-memory asset needs a root directory too, and the rules are the same: `/` is refused. The body comes from the bundle and the path is never opened, so the directory doesn't have to exist.
 - **Responses & caching:** `static-bundle-handle-req` (or the `static-bundle-handler` adapter for `web-server-start`) answers `GET` and `HEAD` with exact MIME types, `nosniff`, `ETag`, frame denial, and the bundle's `CspCfg`. `If-Match` uses strong comparison and can return `412`; `If-None-Match` uses weak comparison and can return `304`.
   - Sets generation-aware `Cache-Control`: `no-cache` for HTML, manifests and service-worker files, and immutable for hashed `/v/` assets.
 - **Policy setters & aliases:** `static-bundle-with-csp`, `static-bundle-with-sw-scope` and `static-bundle-with-default-index` adjust the policy (`static-bundle-new` and `static-bundle-serve` are aliases of `static-bundle-empty` and `static-bundle-handle-req`).

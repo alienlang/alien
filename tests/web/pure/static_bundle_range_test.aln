@@ -275,9 +275,32 @@
                (equal (resp-hdr mr "content-encoding") "gzip")
                (equal (resp-hdr mr "etag") "W/\"mgz-1\"")))))))
 
+;; True when r is refused for its root directory, and not for another field.
+(def- (root-refused-p a) ((r (res/Result a str))) -> bool
+  (match r ((res/Err e) (equal e "asset: invalid root directory")) (_ nil)))
+
+;; The first root that the constructor or either bundle entry point accepts, or "" when all of them refuse every root.
+(def- first-accepted-root ((roots (list str))) -> str
+  (cond
+    ((null roots) "")
+    ((and (root-refused-p (wt/verified-asset-create (car roots) "/a.js" "text/javascript; charset=utf-8" 1 "\"v1\"" nil))
+          (root-refused-p (sb/static-bundle-add-asset (sb/static-bundle-new) (car roots) "/a.js" "x" "\"v1\"" nil))
+          (root-refused-p (sb/static-bundle-add-manifest-asset (sb/static-bundle-new) (car roots) "/a.js" 1 "\"v1\"" nil)))
+     (first-accepted-root (cdr roots)))
+    (t (car roots))))
+
+;; An in-memory bundle checks its root like a disk one, so no root may name the whole file system, a share or a
+;; device. A root that holds no files works, because the body comes from the bundle and the path is never opened.
+(def- test-asset-roots () -> bool
+  (let* ((bad (first-accepted-root (list "/" "//" "//server/share" "C:" "C:srv" "C:\\srv" "\\srv" "/srv/nul" "/srv/.." "srv" "")))
+         (b (ok-b (sb/static-bundle-add-asset (sb/static-bundle-new) "/dev/null" "/static/a.js" "void 0;" "\"v1\"" nil)))
+         (r (sb/static-bundle-serve b (mk-req "/static/a.js" nil) (mk-env))))
+    (and (chk (cat "asset-root-refused: " bad) (equal bad ""))
+         (chk "asset-root-in-memory-served" (and (fx= (wt/webresp-status r) 200) (equal (resp-body-str r) "void 0;"))))))
+
 ;; Run all Range and compression tests for web.static_bundle.
 (def main () -> i64
   (if (and (test-parse-byte-range (byte-range-cases)) (test-range-serving) (test-compressed-negotiation)
-           (test-w4-negotiation) (test-w4-range-etag))
+           (test-w4-negotiation) (test-w4-range-etag) (test-asset-roots))
     0
     1))

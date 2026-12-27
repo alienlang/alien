@@ -343,6 +343,10 @@
          (cons (mig/disk-db-with-ckpt-thresh (car up) (mig/diskdb-ckpt-thresh d))
            (match (cdr up) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok t))))))))
 
+  ;; Root for the file paths in MVC asset records. The bodies are served from memory, so no file is opened. No
+  ;; file can exist below /dev/null, so a path used by mistake fails to open and cannot serve a file of the host.
+  (def- MEMORY-ASSET-ROOT () -> str "/dev/null")
+
   ;; Only registered, non-redirecting in-memory JavaScript URLs can enter the script manifest.
   (def- build-bundle ((xs (list MvcAsset)) (b assets/StaticBundle) (scripts (map sym str)))
       -> (res/Result (pair assets/StaticBundle html/ScriptManifest) str)
@@ -355,7 +359,7 @@
           ((and (not (null id)) (or (has scripts id) (not (string-eq-at mime 0 "text/javascript"))))
            (res/Err "mvc: duplicate script id or non-JavaScript asset"))
           (t (let ((etag (cat "\"" (crypto/base64url-nopad-encode (crypto/sha256 bytes)) "\"")))
-               (match (assets/static-bundle-add-asset b "/" p bytes etag nil)
+               (match (assets/static-bundle-add-asset b (MEMORY-ASSET-ROOT) p bytes etag nil)
                  ((res/Err e) (res/Err e))
                  ((res/Ok next) (build-bundle (cdr xs) next (if (null id) scripts (put scripts id p)))))))))))
 
