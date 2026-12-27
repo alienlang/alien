@@ -246,15 +246,6 @@
              (ridx (i64-vec-ref perm (fx+ lo j))))
         (mavg-direct-loop perm vals (f64-vec-set out ridx (f64/ wsum (f64 wlen))) lo (fx+ j 1) cnt k))))
 
-  ;; Van Herk block-prefix fill: pfx[j] = sum of elements from start of block (j - j%w) through j.
-  ;; @opt-hot
-  (def- vh-fill-pfx ((perm i64-vec) (vals f64-vec) (pfx !f64-vec) (lo i64) (j i64) (cnt i64) (w i64) (acc f64)) -> f64-vec
-    (if (fx>= j cnt)
-      pfx
-      (let* ((v (f64-vec-ref vals (i64-vec-ref perm (fx+ lo j))))
-             (ns (if (fx= (fxmod j w) 0) v (f64+ acc v))))
-        (vh-fill-pfx perm vals (f64-vec-set pfx j ns) lo (fx+ j 1) cnt w ns))))
-
   ;; Van Herk block-suffix fill: sfx[j] = sum of elements from j through end of block.
   ;; @opt-hot
   (def- vh-fill-sfx ((perm i64-vec) (vals f64-vec) (sfx !f64-vec) (lo i64) (j i64) (cnt i64) (w i64) (acc f64)) -> f64-vec
@@ -265,20 +256,22 @@
              (ns (if at-end v (f64+ acc v))))
         (vh-fill-sfx perm vals (f64-vec-set sfx j ns) lo (fx- j 1) cnt w ns))))
 
-  ;; Van Herk subtraction-free O(N) sliding AVG emit: EVERY window is exact sfx[wlo] + pfx[j] (or pfx[j])!
-  ;; Zero subtraction => immune to catastrophic cancellation ([1e17, 1, 1]) AND Inf/NaN cross-window poisoning!
+  ;; Emit each average as its block prefix plus any preceding suffix, preserving the two fold orders.
+  ;; Carry the prefix and block position in the loop instead of materializing a second scratch vector.
   ;; @opt-hot
-  (def- vh-emit-loop ((perm i64-vec) (pfx f64-vec) (sfx f64-vec) (out !f64-vec)
-                      (lo i64) (j i64) (cnt i64) (k i64) (w i64)) -> !f64-vec
+  (def- vh-emit-loop ((perm i64-vec) (vals f64-vec) (sfx f64-vec) (out !f64-vec)
+                      (lo i64) (j i64) (cnt i64) (k i64) (last i64) (pos i64) (acc f64)) -> !f64-vec
     (if (fx>= j cnt)
       out
-      (let* ((wlo (if (fx> j k) (fx- j k) 0))
+      (let* ((ridx (i64-vec-ref perm (fx+ lo j)))
+             (v (f64-vec-ref vals ridx))
+             (prefix (if (fx= pos 0) v (f64+ acc v)))
+             (block-end (fx= pos last))
+             (wlo (if (fx> j k) (fx- j k) 0))
              (wlen (fx+ (fx- j wlo) 1))
-             (wsum (if (fx= (fxmod wlo w) 0)
-                     (f64-vec-ref pfx j)
-                     (f64+ (f64-vec-ref sfx wlo) (f64-vec-ref pfx j))))
-             (ridx (i64-vec-ref perm (fx+ lo j))))
-        (vh-emit-loop perm pfx sfx (f64-vec-set out ridx (f64/ wsum (f64 wlen))) lo (fx+ j 1) cnt k w))))
+             (wsum (if (or (fx= wlo 0) block-end) prefix (f64+ (f64-vec-ref sfx wlo) prefix))))
+        (vh-emit-loop perm vals sfx (f64-vec-set out ridx (f64/ wsum (f64 wlen)))
+                      lo (fx+ j 1) cnt k last (if block-end 0 (fx+ pos 1)) prefix))))
 
   ;; Iterate all partitions for subtraction-free O(N) moving AVG (direct for k <= 16, Van Herk O(N) for k > 16!).
   (def- mavg-parts-loop ((starts i64-vec) (perm i64-vec) (vals f64-vec) (out !f64-vec)
@@ -291,9 +284,10 @@
         (if (or (fx<= k 16) (fx<= cnt 16))
           (mavg-parts-loop starts perm vals (mavg-direct-loop perm vals out lo 0 cnt k) (fx+ p 1) np k)
           (let* ((w (if (fx< k cnt) (fx+ k 1) cnt))
-                 (pfx (vh-fill-pfx perm vals (s/dw-make-f64-vec-mut cnt 0.0) lo 0 cnt w 0.0))
-                 (sfx (vh-fill-sfx perm vals (s/dw-make-f64-vec-mut cnt 0.0) lo (fx- cnt 1) cnt w 0.0)))
-            (mavg-parts-loop starts perm vals (vh-emit-loop perm pfx sfx out lo 0 cnt k w) (fx+ p 1) np k))))))
+                 (sfx (if (fx= w cnt) (f64-vec-make 0 0.0)
+                        (vh-fill-sfx perm vals (s/dw-make-f64-vec-mut cnt 0.0) lo (fx- cnt 1) cnt w 0.0))))
+            (mavg-parts-loop starts perm vals (vh-emit-loop perm vals sfx out lo 0 cnt k (fx- w 1) 0 0.0)
+                             (fx+ p 1) np k))))))
 
   ;; Evaluate `AVG(vals) OVER (PARTITION BY ... ORDER BY ... ROWS BETWEEN k PRECEDING AND CURRENT ROW)`.
   (def dw-win-moving-avg-f64 ((lay DwWinLayout) (vals f64-vec) (k-preceding i64)) -> (res/Result f64-vec s/DwErr)

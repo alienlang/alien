@@ -1159,9 +1159,8 @@
            (valid-amts vs kbm vbm (fx+ i 1) hi (fx+ j 1) (f64-vec-set out j (if (c/dw-valid-get vbm i) (f64-vec-ref vs i) 0.0))))
           (t (valid-amts vs kbm vbm (fx+ i 1) hi j out))))
 
-  ;; Next rows at cur, as (keys amounts cursor), for cur-no < cur-hi. NULL-free chunks are shared whole. Nullable ones are
-  ;; compacted 2,048 rows at a time, so a scan holds one small window and never a compacted copy of the table. The opaque
-  ;; return of a mistyped chunk, which has no rows, stops -O2 from adding an unboxed clone of this function.
+  ;; Return the next batch of keys and amounts. Share a whole key vector when only amounts are nullable.
+  ;; Compact in batches of 2,048 rows. The opaque mistyped-chunk return keeps -O2 from adding an unboxed clone.
   (def- q3-rows ((cur Q3Cur)) -> (tuple i64-vec f64-vec Q3Cur)
     (let* ((sts (q3cur-sts cur)) (kc (q3cur-key-c cur)) (ac (q3cur-amt-c cur)) (r0 (q3cur-at cur)) (no (q3cur-no cur))
            (c (q3-chunk-at sts (q3cur-si cur) (q3cur-ci cur))) (ch (vec-ref c 0)) (si (vec-ref c 1)) (ci (vec-ref c 2))
@@ -1173,8 +1172,11 @@
            ((c/ChunkF64 vs vbm)
             (if (and (null kbm) (null vbm))
               (vec ks vs next)
-              (let* ((hi (if (fx> (fx- nr r0) 2048) (fx+ r0 2048) nr)) (n (valid-rows kbm r0 hi 0)))
-                (vec (valid-keys ks kbm r0 hi 0 (i64-vec-make n 0)) (valid-amts vs kbm vbm r0 hi 0 (s/dw-make-f64-vec-mut n 0.0))
+              (let* ((hi (if (fx> (fx- nr r0) 2048) (fx+ r0 2048) nr))
+                     (share-keys (and (null kbm) (fx= r0 0) (fx= hi (i64-vec-len ks))))
+                     (n (if share-keys hi (valid-rows kbm r0 hi 0)))
+                     (keys (if share-keys ks (valid-keys ks kbm r0 hi 0 (i64-vec-make n 0)))))
+                (vec keys (valid-amts vs kbm vbm r0 hi 0 (s/dw-make-f64-vec-mut n 0.0))
                      (if (fx< hi nr) (make-q3cur sts kc ac si ci hi no (q3cur-hi cur)) next)))))
            (_ (at (vec (vec (i64-vec-make 0 0) (f64-vec-make 0 0.0) next)) 0))))
         (_ (at (vec (vec (i64-vec-make 0 0) (f64-vec-make 0 0.0) next)) 0)))))
