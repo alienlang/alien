@@ -148,15 +148,18 @@
   (def- absi ((x i64)) -> i64 (if (fx< x 0) (fx- 0 x) x))
   (def- clamp-coord ((v i64)) -> i64 (clampi v (COORD-MIN-FP256) (COORD-MAX-FP256)))
   (def- safe-dt ((t1 i64) (t0 i64)) -> i64 (if (or (fx< t0 0) (fx<= t1 t0)) 0 (fx- t1 t0)))
+  ;; Find the greatest root whose square fits, within the supplied integer bounds.
   (def- isqrt-loop ((n i64) (lo i64) (hi i64)) -> i64
     (if (fx>= lo hi) lo
       (let ((mid (fx+ lo (fxshr (fx+ (fx- hi lo) 1) 1))))
         (if (fx<= (fx* mid mid) n) (isqrt-loop n mid hi) (isqrt-loop n lo (fx- mid 1))))))
+
+  ;; The larger coordinate already fits under the root, so skip the lower part of the search.
   (def gesture-hypot-fp256 ((dx i64) (dy i64)) -> i64
     (let* ((adx (absi (clampi dx -33554432 33554432)))
            (ady (absi (clampi dy -33554432 33554432)))
            (sq (fx+ (fx* adx adx) (fx* ady ady))))
-      (if (fx<= sq 0) 0 (isqrt-loop sq 0 (fx+ adx ady)))))
+      (if (fx<= sq 0) 0 (isqrt-loop sq (maxi adx ady) (fx+ adx ady)))))
 
   ;; Edge-zone policy constructors and validation (Mobile vs Desktop vs custom).
   (def gesture-policy-mobile () -> EdgeZonePolicy

@@ -165,10 +165,21 @@
                  (utf8-feed-loop s (fx+ i 1) n 0 0 0))
                (utf8-feed-loop s (fx+ i 1) n nneed ncp min-cp))))))))
 
+  ;; Skip complete ASCII words before entering the streaming scalar state machine.
+  (def- utf8-ascii-end ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((and (fx<= (fx+ i 4) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
+       (utf8-ascii-end s (fx+ i 4) n))
+      ((and (fx< i n) (fx< (byte s i) 128)) (utf8-ascii-end s (fx+ i 1) n))
+      (t i)))
+
   ;; Feed a chunk of bytes into the streaming UTF-8 validator.
   (def os-net-ws-utf8-feed ((st WsUtf8State) (chunk str)) -> (res/Result WsUtf8State str)
-    (utf8-feed-loop chunk 0 (len chunk)
-                    (wsutf8state-need st) (wsutf8state-cp st) (wsutf8state-min-cp st)))
+    (let ((n (len chunk)) (need (wsutf8state-need st)))
+      (if (and (fx> n 64) (fx= need 0)
+               (fx= (fxand (bytes-u32-at chunk 0) 2155905152) 0))
+        (utf8-feed-loop chunk (utf8-ascii-end chunk 4 n) n 0 0 0)
+        (utf8-feed-loop chunk 0 n need (wsutf8state-cp st) (wsutf8state-min-cp st)))))
 
   ;; True iff status code is valid on the wire per RFC 6455 Section 7.4.
   (def os-net-ws-close-code-valid-p ((code i64)) -> bool
@@ -289,61 +300,40 @@
   ;; ---------------------------------------------------------------------------
 
   ;; 4-byte SWAR XOR payload masking loop into !strbuf with 1-byte tail.
-  (def- push-masked-u32-loop ((sb !strbuf) (payload str) (mask4 str) (m32 i64) (i i64) (n i64)) -> !strbuf
+  (def- push-masked-u32-loop ((sb !strbuf) (payload str) (m32 i64) (i i64) (n i64)) -> !strbuf
     (cond
       ((fx<= (fx+ i 4) n)
        (push-masked-u32-loop
          (strbuf-push-u32! sb (fxxor (bytes-u32-at payload i) m32))
-         payload mask4 m32 (fx+ i 4) n))
+         payload m32 (fx+ i 4) n))
       ((fx< i n)
        (push-masked-u32-loop
-         (strbuf-push-byte! sb (fxxor (byte payload i) (byte mask4 (fxand i 3))))
-         payload mask4 m32 (fx+ i 1) n))
+         (strbuf-push-byte! sb (fxxor (byte payload i) (fxand (fxshr m32 (fxshl (fxand i 3) 3)) 255)))
+         payload m32 (fx+ i 1) n))
       (t sb)))
 
-  ;; XOR payload bytes with 4-byte masking key and push into sb (4-byte SWAR fast path).
-  (def- push-masked-loop ((sb !strbuf) (payload str) (mask4 str) (i i64) (n i64)) -> !strbuf
-    (if (fx>= i n)
-      sb
-      (push-masked-u32-loop sb payload mask4 (bytes-u32-at mask4 0) i n)))
-
-  ;; Fast-path UTF-8 validation for a complete string: 4-byte SWAR ASCII fast path with streaming fallback.
+  ;; Validate a complete string with the same scalar-boundary checks as the streaming codec.
   (def- utf8-str-valid-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((and (fx<= (fx+ i 4) n) (fx= (fxand (bytes-u32-at s i) 2155905152) 0))
-       (utf8-str-valid-p s (fx+ i 4) n))
-      ((fx>= i n) t)
-      ((fx< (byte s i) 128) (utf8-str-valid-p s (fx+ i 1) n))
-      (t
-       (match (utf8-feed-loop s i n 0 0 0)
-         ((res/Err _e) nil)
-         ((res/Ok u1) (fx= (wsutf8state-need u1) 0))))))
+    (let ((tail (utf8-ascii-end s i n)))
+      (or (fx= tail n)
+          (match (utf8-feed-loop s tail n 0 0 0)
+            ((res/Err _e) nil)
+            ((res/Ok st) (os-net-ws-utf8-done-p st))))))
 
   ;; Encode an already-validated outbound RFC 6455 client frame with MASK=1.
   (def- encode-client-frame-body ((fin bool) (opcode i64) (mask4 str) (payload str) (plen i64)) -> str
     (let* ((b0 (fxor (if fin 128 0) (fxand opcode 15)))
-           (hdr-extra (cond ((fx< plen 126) 0) ((fx<= plen 65535) 2) (t 8)))
-           ((sb !strbuf) (strbuf-new (fx+ 6 (fx+ hdr-extra plen))))
-           ((s1 !strbuf) (strbuf-push-byte! sb b0))
+           (m32 (bytes-u32-at mask4 0))
+           ((sb !strbuf) (strbuf-new (fx+ 14 plen)))
            ((s2 !strbuf)
             (cond
-              ((fx< plen 126) (strbuf-push-byte! s1 (fxor 128 plen)))
+              ((fx< plen 126) (strbuf-push-u16! sb (fxor b0 (fxshl (fxor 128 plen) 8))))
               ((fx<= plen 65535)
-               (let* (((a1 !strbuf) (strbuf-push-byte! s1 (fxor 128 126)))
-                      ((a2 !strbuf) (strbuf-push-byte! a1 (fxand (fxshr plen 8) 255))))
-                 (strbuf-push-byte! a2 (fxand plen 255))))
-              (t
-               (let* (((a1 !strbuf) (strbuf-push-byte! s1 (fxor 128 127)))
-                      ((a2 !strbuf) (strbuf-push-byte! a1 0))
-                      ((a3 !strbuf) (strbuf-push-byte! a2 0))
-                      ((a4 !strbuf) (strbuf-push-byte! a3 0))
-                      ((a5 !strbuf) (strbuf-push-byte! a4 0))
-                      ((a6 !strbuf) (strbuf-push-byte! a5 (fxand (fxshr plen 24) 255)))
-                      ((a7 !strbuf) (strbuf-push-byte! a6 (fxand (fxshr plen 16) 255)))
-                      ((a8 !strbuf) (strbuf-push-byte! a7 (fxand (fxshr plen 8) 255))))
-                 (strbuf-push-byte! a8 (fxand plen 255))))))
-           ((s3 !strbuf) (strbuf-push-str! s2 mask4))
-           ((s4 !strbuf) (push-masked-loop s3 payload mask4 0 plen)))
+               (strbuf-push-u32! sb (fxor (fxor b0 65024)
+                                        (fxor (fxshl (fxshr plen 8) 16) (fxshl (fxand plen 255) 24)))))
+              (t (strbuf-push-u64! (strbuf-push-u16! sb (fxor b0 65280)) (u64-bswap plen)))))
+           ((s3 !strbuf) (strbuf-push-u32! s2 m32))
+           ((s4 !strbuf) (push-masked-u32-loop s3 payload m32 0 plen)))
       (strbuf-to-str s4)))
 
   ;; Encode an outbound RFC 6455 client frame with mandatory MASK=1 and 4-byte masking key.
@@ -362,12 +352,7 @@
     (let ((plen (len ping-payload)))
       (if (or (not (fx= (len mask4) 4)) (fx> plen 125))
         (res/Err "ERR_ARG")
-        (let* (((sb !strbuf) (strbuf-new (fx+ 6 plen)))
-               ((s1 !strbuf) (strbuf-push-byte! sb 138))
-               ((s2 !strbuf) (strbuf-push-byte! s1 (fxor 128 plen)))
-               ((s3 !strbuf) (strbuf-push-str! s2 mask4))
-               ((s4 !strbuf) (push-masked-loop s3 ping-payload mask4 0 plen)))
-          (res/Ok (strbuf-to-str s4))))))
+        (res/Ok (encode-client-frame-body t (WS-OP-PONG) mask4 ping-payload plen)))))
 
   ;; Encode a masked RFC 6455 Close frame with valid status code and UTF-8 reason.
   (def os-net-ws-encode-close-frame ((mask4 str) (code i64) (reason str)) -> (res/Result str str)

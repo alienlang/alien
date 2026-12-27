@@ -123,7 +123,7 @@
     (if (fx<= v 0) fallback (clampi v 1 4096)))
   (def- clamp-vp-dim ((v i64)) -> i64 (clampi v 0 4096))
   (def- byte-to-str ((ch i64)) -> str
-    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand ch 127))))
+    (bytes-byte (fxand ch 127)))
   (def- mk-act ((st ImeState) (kind i64) (code i64) (txt str) (layer i64)) -> ImeAction
     (make-ImeAction kind code txt layer (imestate-session-id st) (imestate-private-field st)))
   (def- act-none ((st ImeState)) -> ImeAction (mk-act st (IME-ACT-NONE) 0 "" (imestate-layer st)))
@@ -242,15 +242,23 @@
       ((fx= row 1) (cond ((fx= layer 1) "ASDFGHJKL") ((fx= layer 2) "-/:;()$&@") (t "asdfghjkl")))
       (t (cond ((fx= layer 1) "ZXCVBNM") ((fx= layer 2) ".,?!'\"_") (t "zxcvbnm")))))
 
-  ;; Append n evenly spaced character keys from string chars onto accumulator vec acc.
-  (def- push-char-row ((acc (vec ImeKey)) (row i64) (chars str) (i i64) (n i64)
-                       (start-x i64) (y i64) (kw i64) (kh i64) (gap-x i64)) -> (vec ImeKey)
-    (if (fx>= i n)
+  ;; Unpack up to seven nonzero ASCII keycaps into the owned layout vector.
+  (def- fill-char-word ((acc (!vec ImeKey 32)) (row i64) (codes i64) (idx i64)
+                       (x i64) (y i64) (kw i64) (kh i64) (pitch i64)) -> (!vec ImeKey 32)
+    (if (fx= codes 0)
       acc
-      (let* ((ch (byte chars i))
-             (x (fx+ start-x (fx* i (fx+ kw gap-x))))
-             (k (make-ImeKey (len acc) row x y kw kh (IME-KEY-CHAR) ch (byte-to-str ch))))
-        (push-char-row (vec-push acc k) row chars (fx+ i 1) n start-x y kw kh gap-x))))
+      (let* ((ch (fxand codes 255))
+             (k (make-ImeKey idx row x y kw kh (IME-KEY-CHAR) ch (bytes-byte ch))))
+        (fill-char-word (put acc idx k) row (fxshr codes 8) (fx+ idx 1) (fx+ x pitch) y kw kh pitch))))
+
+  ;; The three character rows contain 10, 9, and 7 bytes. Read any remainder from the final seven bytes.
+  (def- fill-char-row ((acc (!vec ImeKey 32)) (row i64) (chars str)
+                       (x i64) (y i64) (kw i64) (kh i64) (pitch i64)) -> (!vec ImeKey 32)
+    (let* ((n (len chars)) (idx (fx* row 10))
+           ((first (!vec ImeKey 32)) (fill-char-word acc row (bytes-u56-at chars 0) idx x y kw kh pitch)))
+      (if (fx<= n 7) first
+        (let ((tail (fxshr (bytes-u56-at chars (fx- n 7)) (fxshl (fx- 14 n) 3))))
+          (fill-char-word first row tail (fx+ idx 7) (fx+ x (fx* 7 pitch)) y kw kh pitch)))))
 
   ;; Lay out the 32 keys for a validated viewport, shrinking margins on very small surfaces.
   (def- layout-keys ((vw i64) (vh i64) (layer i64)) -> (vec ImeKey)
@@ -262,6 +270,7 @@
            (avail-w (fx- vw (fxshl pad-x 1)))
            (row-h (/ (fx- (fx- ph (fxshl pad-y 1)) (fx* 3 gap-y)) 4))
            (kw (/ (fx- avail-w (fx* 9 gap-x)) 10))
+           (pitch (fx+ kw gap-x))
            (r0-x (fx+ pad-x (fxshr (fx- avail-w (fx+ (fx* 10 kw) (fx* 9 gap-x))) 1)))
            (r1-x (fx+ pad-x (fxshr (fx- avail-w (fx+ (fx* 9 kw) (fx* 8 gap-x))) 1)))
            (r2-rem (fx- avail-w (fx+ (fx* 7 kw) (fx* 8 gap-x))))
@@ -269,16 +278,17 @@
            (r2-x (fx+ pad-x (fxshr (fx- avail-w (fx+ (fx+ (fxshl mod-w 1) (fx* 7 kw)) (fx* 8 gap-x))) 1)))
            (y0 (fx+ py pad-y)) (y1 (fx+ (fx+ y0 row-h) gap-y))
            (y2 (fx+ (fx+ y1 row-h) gap-y)) (y3 (fx+ (fx+ y2 row-h) gap-y))
-           (v0 (push-char-row (vec) 0 (layer-row-str 0 layer) 0 10 r0-x y0 kw row-h gap-x))
-           (v1 (push-char-row v0 1 (layer-row-str 1 layer) 0 9 r1-x y1 kw row-h gap-x))
            (left-key (if (fx= layer 2)
-                       (make-ImeKey (len v1) 2 r2-x y2 mod-w row-h (IME-KEY-CHAR) 61 "=")
-                       (make-ImeKey (len v1) 2 r2-x y2 mod-w row-h (IME-KEY-SHIFT) 0
+                       (make-ImeKey 19 2 r2-x y2 mod-w row-h (IME-KEY-CHAR) 61 "=")
+                       (make-ImeKey 19 2 r2-x y2 mod-w row-h (IME-KEY-SHIFT) 0
                                     (if (fx= layer 1) "CAP" "SHF"))))
+           ((v0 (!vec ImeKey 32)) (vec-make 32 left-key))
+           ((v1 (!vec ImeKey 32)) (fill-char-row v0 0 (layer-row-str 0 layer) r0-x y0 kw row-h pitch))
+           ((v2 (!vec ImeKey 32)) (fill-char-row v1 1 (layer-row-str 1 layer) r1-x y1 kw row-h pitch))
            (r2-mid-x (fx+ (fx+ r2-x mod-w) gap-x))
-           (v2b (push-char-row (vec-push v1 left-key) 2 (layer-row-str 2 layer) 0 7 r2-mid-x y2 kw row-h gap-x))
-           (v2 (vec-push v2b (make-ImeKey (len v2b) 2 (fx+ r2-mid-x (fx* 7 (fx+ kw gap-x))) y2
-                                          mod-w row-h (IME-KEY-BACKSPACE) 8 "DEL")))
+           ((v3 (!vec ImeKey 32)) (fill-char-row v2 2 (layer-row-str 2 layer) r2-mid-x y2 kw row-h pitch))
+           ((v4 (!vec ImeKey 32)) (put v3 27 (make-ImeKey 27 2 (fx+ r2-mid-x (fx* 7 pitch)) y2
+                                                    mod-w row-h (IME-KEY-BACKSPACE) 8 "DEL")))
            (r3-usable (fx- avail-w (fx* 3 gap-x)))
            (w-num (clampi (/ (fx* r3-usable 18) 100) 1 r3-usable))
            (w-ret (clampi (/ (fx* r3-usable 20) 100) 1 r3-usable))
@@ -286,11 +296,11 @@
            (x-spc (fx+ (fx+ pad-x w-num) gap-x))
            (x-ret (fx+ (fx+ x-spc w-spc) gap-x))
            (x-hide (fx+ (fx+ x-ret w-ret) gap-x))
-           (v3a (vec-push v2 (make-ImeKey (len v2) 3 pad-x y3 w-num row-h (IME-KEY-NUM) 0
-                                          (if (fx= layer 2) "ABC" "123"))))
-           (v3b (vec-push v3a (make-ImeKey (len v3a) 3 x-spc y3 w-spc row-h (IME-KEY-SPACE) 32 "SPACE")))
-           (v3c (vec-push v3b (make-ImeKey (len v3b) 3 x-ret y3 w-ret row-h (IME-KEY-ENTER) 10 "RET"))))
-      (vec-push v3c (make-ImeKey (len v3c) 3 x-hide y3 w-num row-h (IME-KEY-DISMISS) 0 "HIDE"))))
+           ((v5 (!vec ImeKey 32)) (put v4 28 (make-ImeKey 28 3 pad-x y3 w-num row-h (IME-KEY-NUM) 0
+                                                    (if (fx= layer 2) "ABC" "123"))))
+           ((v6 (!vec ImeKey 32)) (put v5 29 (make-ImeKey 29 3 x-spc y3 w-spc row-h (IME-KEY-SPACE) 32 "SPACE")))
+           ((v7 (!vec ImeKey 32)) (put v6 30 (make-ImeKey 30 3 x-ret y3 w-ret row-h (IME-KEY-ENTER) 10 "RET"))))
+      (put v7 31 (make-ImeKey 31 3 x-hide y3 w-num row-h (IME-KEY-DISMISS) 0 "HIDE"))))
 
   ;; Build the deterministic 32-key layout, or empty vec if the viewport cannot fit it.
   (def ime-layout-keys ((vp-w i64) (vp-h i64) (layer i64)) -> (vec ImeKey)
@@ -364,6 +374,10 @@
         ((fx= phase (TOUCH-CANCEL)) (make-ImeStep (with-press-wm st layer -1 -1 tms eseq) none))
         ((and (fx>= owner 0) (not (fx= owner cid)))
          (make-ImeStep (with-press-wm st layer owner pressed tms eseq) none))
+        ((or (and (fx= phase (TOUCH-UP)) (fx< pressed 0))
+             (and (fx= phase (TOUCH-MOVE)) (fx= owner -1) (fx= pressed -1))
+             (and (fx= phase (TOUCH-DOWN)) (fx>= owner 0)))
+         (make-ImeStep (with-press-wm st layer -1 -1 tms eseq) none))
         (t
          (let* ((keys (layout-keys (imestate-vp-w st) (imestate-vp-h st) layer))
                 (idx (hit-scan keys 0 (len keys) (imetouch-x-fp256 ev) (imetouch-y-fp256 ev))))
