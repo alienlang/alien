@@ -17,7 +17,7 @@
     RangeOutcome RangeOk RangeNotSatisfiable RangeNone range-resolve range-select
     if-range-permits-p content-range-value content-range-unsatisfied content-range-parse range-field
     content-range-unsatisfied-parse
-    valid-port-suffix-p valid-http-authority-p)
+    valid-port-suffix-p valid-http-authority-p ascii-ci-at-p has-field-in-p)
   (import result :as res)
   (import web.types :as wt)
 
@@ -38,30 +38,64 @@
       ((CodingIdentity) "identity") ((CodingGzip) "gzip") ((CodingDeflate) "deflate")
       ((CodingZstd) "zstd") ((CodingBr) "br")))
 
+  ;; Compare lit with s from offset i, treating two bytes as equal when they are one ASCII letter in either case.
+  (def- ci-eq-loop ((s str) (i i64) (lit str) (k i64) (n i64)) -> bool
+    (or (fx>= k n)
+        (let* ((a (byte s i)) (b (byte lit k)))
+          (and (or (fx= a b) (and (fx= (fxxor a b) 32) (let ((lc (fxor a 32))) (and (fx>= lc 97) (fx<= lc 122)))))
+               (ci-eq-loop s (fx+ i 1) lit (fx+ k 1) n)))))
+
+  ;; True iff s holds lit at byte offset off, ignoring ASCII case (false when out of range), without allocating.
+  (def ascii-ci-at-p ((s str) (off i64) (lit str)) -> bool
+    (let ((n (len lit))) (and (fx>= off 0) (fx<= off (fx- (len s) n)) (ci-eq-loop s off lit 0 n))))
+
+  ;; True iff two field names are equal ignoring ASCII case.
+  (def- name-eq-p ((a str) (b str)) -> bool (and (fx= (len a) (len b)) (ci-eq-loop a 0 b 0 (len b))))
+
+  ;; True iff name equals some element of names ignoring ASCII case.
+  (def- name-in-p ((name str) (names (list str))) -> bool
+    (and (not (null names)) (or (name-eq-p name (car names)) (name-in-p name (cdr names)))))
+
+  ;; True iff some field of hs has one of names, ignoring ASCII case, without allocating.
+  (def has-field-in-p ((hs (list (pair str str))) (names (list str))) -> bool
+    (and (not (null hs)) (or (name-in-p (car (car hs)) names) (has-field-in-p (cdr hs) names))))
+
+  ;; Offset of the first byte of s[i..end) that is not OWS, or end.
+  (def- ows-start ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (ows-start s (fx+ i 1) end) i))
+
+  ;; End of s[lo..j) once its trailing OWS is removed.
+  (def- ows-end ((s str) (lo i64) (j i64)) -> i64
+    (if (and (fx> j lo) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9))) (ows-end s lo (fx- j 1)) j))
+
+  ;; Recognize the coding named by the trimmed span s[a..b).
+  (def- coding-span ((s str) (a i64) (b i64)) -> (? Coding)
+    (case (fx- b a)
+      (2 (if (ascii-ci-at-p s a "br") (CodingBr) nil))
+      (4 (cond ((ascii-ci-at-p s a "gzip") (CodingGzip)) ((ascii-ci-at-p s a "zstd") (CodingZstd)) (t nil)))
+      (6 (if (ascii-ci-at-p s a "x-gzip") (CodingGzip) nil))
+      (7 (if (ascii-ci-at-p s a "deflate") (CodingDeflate) nil))
+      (8 (if (ascii-ci-at-p s a "identity") (CodingIdentity) nil))
+      (else nil)))
+
   ;; Recognize only supported coding names, including the legacy gzip alias.
   (def coding-parse ((token str)) -> (? Coding)
-    (let ((s (wt/ascii-lower (wt/trim-ows token))))
-      (cond ((equal s "identity") (CodingIdentity))
-            ((or (equal s "gzip") (equal s "x-gzip")) (CodingGzip))
-            ((equal s "deflate") (CodingDeflate)) ((equal s "zstd") (CodingZstd))
-            ((equal s "br") (CodingBr)) (t nil))))
+    (let ((a (ows-start token 0 (len token)))) (coding-span token a (ows-end token a (len token)))))
 
   ;; Collect all field values in wire order without collapsing duplicates.
   (def- collect-fields ((hs (list (pair str str))) (key str) (acc (list str))) -> (list str)
     (if (null hs) (reverse acc)
-      (let ((h (car hs)))
-        (collect-fields (cdr hs) key (if (equal (wt/ascii-lower (car h)) key) (cons (cdr h) acc) acc)))))
+      (let ((h (car hs))) (collect-fields (cdr hs) key (if (name-eq-p (car h) key) (cons (cdr h) acc) acc)))))
 
   ;; Read repeated response or trailer fields case-insensitively.
   (def header-values ((hs (list (pair str str))) (key str)) -> (list str)
-    (collect-fields hs (wt/ascii-lower key) nil))
+    (collect-fields hs key nil))
 
   ;; Filter known fields while preserving the order and spelling of everything else.
   (def- filter-fields ((hs (list (pair str str))) (keys (list str)) (keep bool)
                       (acc (list (pair str str)))) -> (list (pair str str))
     (if (null hs) (reverse acc)
-      (let* ((h (car hs)) (hit (not (null (member (wt/ascii-lower (car h)) keys)))))
-        (filter-fields (cdr hs) keys keep (if (eq hit keep) (cons h acc) acc)))))
+      (let ((h (car hs))) (filter-fields (cdr hs) keys keep (if (eq (name-in-p (car h) keys) keep) (cons h acc) acc)))))
 
   ;; Remove all instances of each lower-case field name.
   (def headers-drop ((hs (list (pair str str))) (keys (list str))) -> (list (pair str str))
@@ -86,37 +120,34 @@
     (if (fx>= p (len line))
       (if (null xs) (reverse acc) (commas (car xs) 0 (cdr xs) acc))
       (let* ((hit (bytes-find-byte line p 44)) (end (if (fx< hit 0) (len line) hit))
-             (token (wt/trim-ows (sub line p end))))
-        (commas line (fx+ end 1) xs (if (equal token "") acc (cons token acc))))))
+             (a (ows-start line p end)) (b (ows-end line a end)))
+        (commas line (fx+ end 1) xs (if (fx>= a b) acc (cons (sub line a b) acc))))))
 
   ;; Equivalent to joining simple field lists with commas and then splitting them.
   (def comma-tokens ((lines (list str))) -> (list str)
     (commas "" 0 lines nil))
 
   ;; Accumulate up to three qvalue digits in integer milli-units.
-  (def- q-digits ((s str) (i i64) (scale i64) (q i64) (one bool)) -> i64
-    (if (fx>= i (len s)) q
+  (def- q-digits ((s str) (i i64) (end i64) (scale i64) (q i64) (one bool)) -> i64
+    (if (fx>= i end) q
       (let ((d (fx- (byte s i) 48)))
         (if (or (fx< d 0) (fx> d 9) (and one (fx> d 0))) 0
-          (q-digits s (fx+ i 1) (fx/ scale 10) (fx+ q (fx* d scale)) one)))))
+          (q-digits s (fx+ i 1) end (fx/ scale 10) (fx+ q (fx* d scale)) one)))))
 
-  ;; A malformed weight refuses that named coding instead of falling through to wildcard.
-  (def- weight ((s str) (semi i64)) -> i64
-    (if (fx< semi 0) 1000
-      (let* ((param (wt/ascii-lower (wt/trim-ows (sub s (fx+ semi 1) (len s)))))
-             (n (len param)))
-        (if (or (fx< n 3) (fx> n 7) (not (string-eq-at param 0 "q="))) 0
-          (let ((d (byte param 2)))
-            (if (and (or (fx= d 48) (fx= d 49)) (or (fx= n 3) (fx= (byte param 3) 46)))
-              (q-digits param 4 100 (if (fx= d 49) 1000 0) (fx= d 49)) 0))))))
+  ;; Weight of the parameter text s[p..hi): malformed text refuses that named coding instead of falling through to wildcard.
+  (def- weight ((s str) (p i64) (hi i64)) -> i64
+    (let* ((a (ows-start s p hi)) (b (ows-end s a hi)) (n (fx- b a)))
+      (if (or (fx< n 3) (fx> n 7) (not (ascii-ci-at-p s a "q="))) 0
+        (let ((d (byte s (fx+ a 2))))
+          (if (and (or (fx= d 48) (fx= d 49)) (or (fx= n 3) (fx= (byte s (fx+ a 3)) 46)))
+            (q-digits s (fx+ a 4) b 100 (if (fx= d 49) 1000 0) (fx= d 49)) 0)))))
 
-  ;; Canonicalize names before keeping the lowest weight for this coding.
-  (def- ae-weight ((item str) (m (map str i64))) -> (map str i64)
-    (let* ((semi (bytes-find-byte item 0 59))
-           (name (wt/trim-ows (if (fx< semi 0) item (sub item 0 semi))))
-           (coding (coding-parse name)) (key (if (null coding) name (coding-token coding))))
-      (if (and (null coding) (not (equal key "*"))) m
-        (let ((q (weight item semi)) (old (get m key)))
+  ;; Keep the lowest weight of the coding or wildcard named by the trimmed member s[a..b); ignore any other name.
+  (def- ae-weight ((s str) (a i64) (b i64) (m (map str i64))) -> (map str i64)
+    (let* ((semi (bytes-find-byte-in s a b 59)) (hi (ows-end s a (if (fx< semi 0) b semi))) (coding (coding-span s a hi))
+           (key (cond ((not (null coding)) (coding-token coding)) ((and (fx= (fx- hi a) 1) (fx= (byte s a) 42)) "*") (t ""))))
+      (if (fx= (len key) 0) m
+        (let ((q (if (fx< semi 0) 1000 (weight s (fx+ semi 1) b))) (old (get m key)))
           (if (and (not (null old)) (fx<= old q)) m (put m key q))))))
 
   ;; Stop on the first extra nonempty member rather than building an unbounded token list.
@@ -124,10 +155,10 @@
     (if (fx>= p (len s))
       (if (null lines) (AeList m) (ae-members (car lines) 0 (cdr lines) left m))
       (let* ((hit (bytes-find-byte s p 44)) (end (if (fx< hit 0) (len s) hit))
-             (item (wt/trim-ows (sub s p end))))
-        (cond ((equal item "") (ae-members s (fx+ end 1) lines left m))
+             (a (ows-start s p end)) (b (ows-end s a end)))
+        (cond ((fx>= a b) (ae-members s (fx+ end 1) lines left m))
               ((fx= left 0) (AeOversize))
-              (t (ae-members s (fx+ end 1) lines (fx- left 1) (ae-weight item m)))))))
+              (t (ae-members s (fx+ end 1) lines (fx- left 1) (ae-weight s a b m)))))))
 
   ;; Parse every field line under the byte and nonempty member bounds.
   (def ae-parse ((lines (list str))) -> AeParse
@@ -153,29 +184,35 @@
                     (get-or m "identity" (get-or m "*" (IDENTITY-IMPLICIT-Q)))))
       (_ (CodingIdentity))))
 
-  ;; Preserve first spelling and order of Vary tokens, with star subsuming the list.
-  (def- vary-unique ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+  ;; Add the lowercase form of every name to seen.
+  (def- lower-set ((names (list str)) (seen (map str bool))) -> (map str bool)
+    (if (null names) seen (lower-set (cdr names) (put seen (wt/ascii-lower (car names)) t))))
+
+  ;; Preserve first spelling and order of Vary tokens, with star subsuming the list. The first 8 tokens are compared
+  ;; directly (left counts down); later ones use the seen map, so a hostile list never costs a quadratic scan.
+  (def- vary-unique ((xs (list str)) (left i64) (seen (map str bool)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc)
-      (let* ((s (wt/trim-ows (car xs))) (k (wt/ascii-lower s)))
-        (cond ((equal k "*") (list "*"))
-              ((or (equal k "") (has seen k)) (vary-unique (cdr xs) seen acc))
-              (t (vary-unique (cdr xs) (put seen k t) (cons s acc)))))))
+      (let ((s (wt/trim-ows (car xs))))
+        (cond ((equal s "*") (list "*"))
+              ((or (equal s "") (if (fx> left 0) (name-in-p s acc) (has seen (wt/ascii-lower s)))) (vary-unique (cdr xs) left seen acc))
+              ((fx> left 1) (vary-unique (cdr xs) (fx- left 1) seen (cons s acc)))
+              (t (let ((acc1 (cons s acc))) (vary-unique (cdr xs) 0 (if (fx> left 0) (lower-set acc1 seen) (put seen (wt/ascii-lower s) t)) acc1)))))))
 
   ;; Read canonical Vary tokens across all field lines.
   (def vary-tokens ((headers (list (pair str str)))) -> (list str)
-    (vary-unique (comma-tokens (header-values headers "vary")) (map) nil))
+    (vary-unique (comma-tokens (header-values headers "vary")) 8 (map) nil))
 
   ;; Replace all Vary fields with one deterministic field, if tokens remain.
   (def vary-merge ((headers (list (pair str str))) (add (list str))) -> (list (pair str str))
-    (let ((tokens (vary-unique (append (vary-tokens headers) add) (map) nil))
+    (let ((tokens (vary-unique (append (comma-tokens (header-values headers "vary")) add) 8 (map) nil))
           (rest (headers-drop headers (list "vary"))))
       (if (null tokens) rest (cons (cons "Vary" (join-fields tokens ", " (strbuf-new 64))) rest))))
 
   ;; Scan a configured prefix for ambiguous or non-normalized segments.
   (def- prefix-segments-p ((p str) (i i64)) -> bool
-    (let* ((slash (bytes-find-byte p i 47)) (end (if (fx< slash 0) (len p) slash))
-           (seg (sub p i end)))
-      (and (not (or (equal seg "") (equal seg ".") (equal seg "..")))
+    (let* ((slash (bytes-find-byte p i 47)) (n (fx- (if (fx< slash 0) (len p) slash) i)))
+      (and (fx> n 0)
+           (not (and (fx<= n 2) (fx= (byte p i) 46) (fx= (byte p (fx+ i (fx- n 1))) 46)))
            (or (fx< slash 0) (prefix-segments-p p (fx+ slash 1))))))
 
   ;; Only normalized absolute paths can be configured as bindings.
@@ -185,8 +222,8 @@
 
   ;; Match a validated prefix only at a path segment boundary.
   (def path-prefix-match-p ((p str) (path str)) -> bool
-    (and (path-prefix-valid-p p) (string-eq-at path 0 p)
-         (or (equal p "/") (fx= (len p) (len path)) (fx= (byte path (len p)) 47))))
+    (and (string-eq-at path 0 p)
+         (or (equal p "/") (fx= (len p) (len path)) (fx= (byte path (len p)) 47)) (path-prefix-valid-p p)))
 
   ;; Identify the actual matched route, not the method of a HEAD fallback request.
   (struct RouteKey (method str) (pattern str))
@@ -203,20 +240,31 @@
   ;; Bound a joined If-Match or If-None-Match value before parsing.
   (def IF-MAX-BYTES () -> i64 4096)
 
-  ;; Validate every opaque byte against RFC 9110 etagc (including obs-text).
-  (def- etagc-p ((s str) (i i64) (end i64)) -> bool
-    (or (fx>= i end)
-        (let ((b (byte s i)))
-          (and (or (fx= b 33) (and (fx>= b 35) (not (fx= b 127))))
-               (etagc-p s (fx+ i 1) end)))))
+  ;; Bit 7 of some byte is set iff the 7-byte word w holds a byte that is not RFC 9110 etagc (<= 32, 34 or 127).
+  (defmacro etag-bad-w (w)
+    `(let* ((w# ,w) (q# (fxxor w# 9607679205057058)) (d# (fxxor w# 35887507618889599)) (one# 282578800148737))
+       (fxor (fxand (fx- w# 9325100404908321) (fxxor w# 72057594037927935))
+             (fxor (fxand (fx- q# one#) (fxxor q# 72057594037927935)) (fxand (fx- d# one#) (fxxor d# 72057594037927935))))))
 
-  ;; Parse one exact entity-tag; a lower-case weak prefix or bare wildcard is invalid.
-  (def etag-parse ((value str)) -> (? EtagTag)
-    (let* ((s (wt/trim-ows value)) (weak (string-eq-at s 0 "W/"))
-           (pos (if weak 2 0)) (end (fx- (len s) 1)))
-      (if (and (fx< pos end) (fx= (byte s pos) 34) (fx= (byte s end) 34)
-               (etagc-p s (fx+ pos 1) end))
+  ;; Validate every opaque byte against RFC 9110 etagc (including obs-text), 7 bytes at a time.
+  (def- etagc-p ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((fx<= (fx+ i 7) end)
+       (and (fx= (fxand (etag-bad-w (bytes-u56-at s i)) 36170086419038336) 0) (etagc-p s (fx+ i 7) end)))
+      (t (let ((b (byte s i)))
+           (and (or (fx= b 33) (and (fx>= b 35) (not (fx= b 127)))) (etagc-p s (fx+ i 1) end))))))
+
+  ;; Parse the trimmed span s[lo..hi) as one exact entity-tag; a lower-case weak prefix or bare wildcard is invalid.
+  (def- etag-span ((s str) (lo i64) (hi i64)) -> (? EtagTag)
+    (let* ((weak (and (fx>= (fx- hi lo) 2) (fx= (byte s lo) 87) (fx= (byte s (fx+ lo 1)) 47)))
+           (pos (if weak (fx+ lo 2) lo)) (end (fx- hi 1)))
+      (if (and (fx< pos end) (fx= (byte s pos) 34) (fx= (byte s end) 34) (etagc-p s (fx+ pos 1) end))
         (make-etagtag weak (sub s (fx+ pos 1) end)) nil)))
+
+  ;; Parse one entity-tag surrounded by optional whitespace.
+  (def etag-parse ((value str)) -> (? EtagTag)
+    (let ((a (ows-start value 0 (len value)))) (etag-span value a (ows-end value a (len value)))))
 
   ;; Serialize a parsed entity-tag without changing its opaque bytes.
   (def etag-render ((tag EtagTag)) -> str
@@ -236,23 +284,25 @@
     (and (not (etagtag-weak a)) (not (etagtag-weak b)) (etag-weak-eq a b)))
 
   ;; Locate list separators without splitting legal commas inside an opaque tag.
-  (def- if-member-end ((s str) (i i64) (quoted bool)) -> i64
-    (cond ((fx>= i (len s)) i) ((fx= (byte s i) 34) (if-member-end s (fx+ i 1) (not quoted)))
-          ((and (not quoted) (fx= (byte s i) 44)) i) (t (if-member-end s (fx+ i 1) quoted))))
+  (def- if-member-end ((s str) (i i64)) -> i64
+    (cond ((fx>= i (len s)) i)
+          ((fx= (byte s i) 34) (let ((q (bytes-find-byte s (fx+ i 1) 34))) (if (fx< q 0) (len s) (if-member-end s (fx+ q 1)))))
+          ((fx= (byte s i) 44) i) (t (if-member-end s (fx+ i 1)))))
 
   ;; Reject a malformed member or an over-budget list as a whole.
   (def- if-members ((s str) (i i64) (n i64) (acc (list EtagTag))) -> IfList
     (if (fx>= i (len s)) (if (null acc) (IfMalformed) (IfTags (reverse acc)))
-      (let* ((end (if-member-end s i nil)) (member (wt/trim-ows (sub s i end))) (tag (etag-parse member)))
-        (cond ((equal member "") (if-members s (fx+ end 1) n acc))
-              ((or (null tag) (fx>= n (IF-MAX-TAGS))) (IfMalformed))
-              (t (if-members s (fx+ end 1) (fx+ n 1) (cons tag acc)))))))
+      (let* ((end (if-member-end s i)) (a (ows-start s i end)) (b (ows-end s a end)))
+        (if (fx>= a b) (if-members s (fx+ end 1) n acc)
+          (let ((tag (etag-span s a b)))
+            (if (or (null tag) (fx>= n (IF-MAX-TAGS))) (IfMalformed)
+              (if-members s (fx+ end 1) (fx+ n 1) (cons tag acc))))))))
 
   ;; Parse repeated conditional fields with one wildcard allowed only as the entire value.
   (def if-list-parse ((lines (list str))) -> IfList
     (cond ((null lines) (IfAbsent))
           ((not (fits-join-p lines (IF-MAX-BYTES))) (IfMalformed))
-          (t (let ((s (wt/trim-ows (join-fields lines "," (strbuf-new 64)))))
+          (t (let ((s (wt/trim-ows (if (null (cdr lines)) (car lines) (join-fields lines "," (strbuf-new 64))))))
                (if (equal s "*") (IfStar) (if-members s 0 0 nil))))))
 
   ;; Search the bounded set using the comparison required by the precondition.
@@ -407,7 +457,7 @@
   ;; specs are nil, so the field is ignored and the full representation is served.
   (def range-spec-parse ((hdr str)) -> (? RangeSpec)
     (let* ((t0 (wt/trim-ows hdr)) (n (len t0)))
-      (if (or (fx< n 7) (not (equal (wt/ascii-lower (sub t0 0 6)) "bytes=")))
+      (if (or (fx< n 7) (not (ascii-ci-at-p t0 0 "bytes=")))
         nil
         (let* ((spec (wt/trim-ows (sub t0 6 n))) (dash (bytes-find-byte spec 0 45)))
           (if (or (fx= (len spec) 0) (fx>= (bytes-find-byte spec 0 44) 0) (fx< dash 0)
@@ -452,7 +502,7 @@
 
   ;; True iff s starts with the range unit prefix p (lowercase), matching the unit case-insensitively (RFC 9110 14.1).
   (def- unit-prefix-p ((s str) (p str)) -> bool
-    (and (fx>= (len s) (len p)) (equal (wt/ascii-lower (sub s 0 (len p))) p)))
+    (ascii-ci-at-p s 0 p))
 
   ;; Parse and resolve one Range field value against total bytes.
   (def range-select ((hdr str) (total i64)) -> RangeOutcome

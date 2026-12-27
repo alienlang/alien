@@ -93,7 +93,7 @@
       -> (res/Result (list str) str)
     (if (null hs)
       (res/Ok (reverse acc))
-      (let ((k (wt/ascii-lower (wt/trim-ows (car hs)))))
+      (let ((k (bytes-ascii-downcase (wt/trim-ows (car hs)))))
         (cond
           ((or (equal k "") (equal k "*") (equal k "accept-encoding") (not (wt/valid-header-name-p k)))
            (res/Err (cat "response-cache: disallowed vary header: " k)))
@@ -192,9 +192,9 @@
   (def- req-authority-lower ((req wt/WebReq)) -> str
     (let ((a (wt/webreq-authority req)))
       (if (not (equal a ""))
-        (wt/ascii-lower a)
+        (bytes-ascii-downcase a)
         (let ((h (wt/req-header-get req "host")))
-          (if (null h) "" (wt/ascii-lower (wt/trim-ows h)))))))
+          (if (null h) "" (bytes-ascii-downcase (wt/trim-ows h)))))))
 
   ;; Build the injective framed CacheKey after all lookup preconditions and authz checks pass.
   (def- build-http-key ((plan ResponseCachePlan) (req wt/WebReq) (tenant str)
@@ -222,7 +222,7 @@
     (or (match (wt/webreq-body req)
           ((wt/ReqEmpty) nil)
           ((wt/ReqBytes b) (fx> (len b) 0)))
-        (not (null (wt/req-header-get req "transfer-encoding")))
+        (hc/has-field-in-p (wt/webreq-headers req) '("transfer-encoding"))
         (cl-nonzero-p (wt/req-headers-all req "content-length"))))
 
   ;; Evaluate all §4.4 lookup preconditions (including per-principal authz BEFORE lookup); returns CacheKey or nil (bypass).
@@ -234,7 +234,7 @@
                            (or (equal m "GET")
                                (and (equal m "HEAD") (cacheroute-head-equivalent-to-get route))))))
       (cond
-        ((or (not method-ok) (req-has-body-p req) (not (null (wt/req-header-get req "range")))) nil)
+        ((or (not method-ok) (req-has-body-p req) (hc/has-field-in-p (wt/webreq-headers req) '("range"))) nil)
         (t
          (let* ((req-ten (responsecachecfg-require-tenant cfg))
                 (ten (wt/reqenv-tenant env)))
@@ -245,9 +245,7 @@
                 (if (or (wt/reqenv-authenticated env)
                         (not (equal (wt/reqenv-principal env) ""))
                         (not (equal (wt/webreq-tls-peer-cert req) ""))
-                        (not (null (wt/req-header-get req "authorization")))
-                        (not (null (wt/req-header-get req "proxy-authorization")))
-                        (not (null (wt/req-header-get req "cookie"))))
+                        (hc/has-field-in-p (wt/webreq-headers req) '("authorization" "proxy-authorization" "cookie")))
                   nil
                   (build-http-key plan req ten "s" "" "" "")))
                ((CachePerPrincipal)
@@ -266,41 +264,119 @@
 
   ;; True iff lowercased header name is hop-by-hop, Date, Content-Length, or a security header not stored in cache.
   (def- strip-envelope-hdr-p ((lk str)) -> bool
-    (not (null (member lk
-                 (list "connection" "keep-alive" "proxy-authenticate" "proxy-authorization"
-                       "te" "trailer" "transfer-encoding" "upgrade" "date" "content-length"
-                       "x-content-type-options" "content-security-policy" "strict-transport-security"
-                       "x-frame-options" "referrer-policy")))))
+    (case (len lk)
+      (2 (equal lk "te"))
+      (4 (equal lk "date"))
+      (7 (or (equal lk "trailer") (equal lk "upgrade")))
+      (10 (or (equal lk "connection") (equal lk "keep-alive")))
+      (14 (equal lk "content-length"))
+      (15 (or (equal lk "x-frame-options") (equal lk "referrer-policy")))
+      (17 (equal lk "transfer-encoding"))
+      (18 (equal lk "proxy-authenticate"))
+      (19 (equal lk "proxy-authorization"))
+      (22 (equal lk "x-content-type-options"))
+      (23 (equal lk "content-security-policy"))
+      (25 (equal lk "strict-transport-security"))
+      (else nil)))
 
   ;; True iff lowercased header name is forbidden in AWC1 envelopes (stripped framing/security or cookie headers).
   (def- forbidden-env-hdr-p ((lk str)) -> bool
     (or (strip-envelope-hdr-p lk) (equal lk "set-cookie") (equal lk "set-cookie2")))
 
-  ;; Lowercase every token nominated in Connection header values (RFC 9110 section 7.6.1).
-  (def- lower-tokens-loop ((ts (list str)) (acc (list str))) -> (list str)
-    (if (null ts)
-      acc
-      (lower-tokens-loop (cdr ts) (cons (wt/ascii-lower (car ts)) acc))))
+  ;; Private balanced binary search tree for Connection-nominated hop-by-hop header names (O(n log n) build, O(log n) lookup).
+  (data TokTree (TokEmpty) (TokNode (key str) (left TokTree) (right TokTree)))
 
-  ;; Collect lowercased header names nominated as hop-by-hop by Connection headers.
-  (def- conn-nominated-hdrs ((hs (list (pair str str)))) -> (list str)
+  ;; Private bytewise string comparison (-1 if a<b, 0 if a==b, 1 if a>b) using only compiler primitives.
+  (def- tok-cmp-loop ((a str) (b str) (i i64) (m i64)) -> i64
+    (if (fx>= i m)
+      (cond ((fx< (len a) (len b)) -1) ((fx> (len a) (len b)) 1) (t 0))
+      (let ((ba (byte a i)) (bb (byte b i)))
+        (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (tok-cmp-loop a b (fx+ i 1) m))))))
+
+  ;; Compare two lowercased header names privately without calling shadowable stdlib helpers.
+  (def- tok-cmp ((a str) (b str)) -> i64
+    (let ((la (len a)) (lb (len b)))
+      (tok-cmp-loop a b 0 (if (fx< la lb) la lb))))
+
+  ;; Lowercase raw Connection token list privately (accumulates reversed; order does not affect sort).
+  (def- lower-tokens-rev ((ts (list str)) (acc (list str))) -> (list str)
+    (if (null ts) acc (lower-tokens-rev (cdr ts) (cons (bytes-ascii-downcase (car ts)) acc))))
+
+  ;; Split list into two halves by alternating elements (tail-recursive, O(n)).
+  (def- tok-split ((xs (list str)) (a (list str)) (b (list str))) -> (pair (list str) (list str))
+    (if (null xs) (cons a b) (tok-split (cdr xs) b (cons (car xs) a))))
+
+  ;; Reverse a token list privately (tail-recursive).
+  (def- tok-rev ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (tok-rev (cdr xs) (cons (car xs) acc))))
+
+  ;; Merge two sorted deduplicated token lists privately (tail-recursive, O(n)).
+  (def- tok-merge-go ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null a) (tok-rev acc b))
+      ((null b) (tok-rev acc a))
+      (t
+       (let ((c (tok-cmp (car a) (car b))))
+         (cond
+           ((fx< c 0) (tok-merge-go (cdr a) b (cons (car a) acc)))
+           ((fx> c 0) (tok-merge-go a (cdr b) (cons (car b) acc)))
+           (t (tok-merge-go (cdr a) (cdr b) (cons (car a) acc))))))))
+
+  ;; Sort and deduplicate token list in O(n log n) time and O(n log n) cons cells (recursion depth <= ceil(log2 n)).
+  (def- tok-msort ((xs (list str))) -> (list str)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (tok-split xs nil nil)))
+        (tok-merge-go (tok-msort (car sp)) (tok-msort (cdr sp)) nil))))
+
+  ;; Count list elements privately.
+  (def- tok-list-len ((ts (list str)) (acc i64)) -> i64
+    (if (null ts) acc (tok-list-len (cdr ts) (fx+ acc 1))))
+
+  ;; Build a perfectly balanced TokTree of n nodes from sorted deduplicated list xs in O(n) time (depth <= ceil(log2 n)).
+  (def- tok-build-bal ((xs (list str)) (n i64)) -> (pair TokTree (list str))
+    (if (fx<= n 0)
+      (cons (TokEmpty) xs)
+      (let* ((nl (fxshr n 1))
+             (lp (tok-build-bal xs nl))
+             (rem (cdr lp))
+             (rp (tok-build-bal (cdr rem) (fx- (fx- n nl) 1))))
+        (cons (TokNode (car rem) (car lp) (car rp)) (cdr rp)))))
+
+  ;; O(log n) membership lookup in balanced TokTree (tail-recursive, zero shadowable stdlib calls).
+  (def- toktree-has ((tr TokTree) (k str)) -> bool
+    (match tr
+      ((TokEmpty) nil)
+      ((TokNode tk l r)
+       (let ((c (tok-cmp k tk)))
+         (cond
+           ((fx= c 0) t)
+           ((fx< c 0) (toktree-has l k))
+           (t (toktree-has r k)))))))
+
+  ;; Collect lowercased header names nominated as hop-by-hop by Connection headers (nil when none -> zero alloc).
+  (def- conn-nominated-hdrs ((hs (list (pair str str)))) -> (? TokTree)
     (let ((vals (hc/header-values hs "connection")))
-      (if (null vals) nil (lower-tokens-loop (hc/comma-tokens vals) nil))))
+      (if (null vals)
+        nil
+        (let* ((ts (tok-msort (lower-tokens-rev (hc/comma-tokens vals) nil)))
+               (n (tok-list-len ts 0)))
+          (if (fx= n 0) nil (car (tok-build-bal ts n)))))))
 
   ;; Filter and validate headers for AWC1 storage using the exact decode rules (<= 64 headers, <= 8192 bytes).
   ;; Rejects Set-Cookie/Set-Cookie2 even when listed in Connection, and strips both static and Connection-nominated hop-by-hop headers.
-  (def- collect-env-hdrs ((hs (list (pair str str))) (conn-nom (list str)) (cnt i64) (nb i64) (acc (list (pair str str))))
+  (def- collect-env-hdrs ((hs (list (pair str str))) (conn-nom (? TokTree)) (cnt i64) (nb i64) (acc (list (pair str str))))
       -> (? (list (pair str str)))
     (if (null hs)
       (reverse acc)
       (let* ((h (car hs))
              (k (car h))
              (v (cdr h))
-             (lk (wt/ascii-lower k)))
+             (lk (bytes-ascii-downcase k)))
         (cond
           ((or (not (wt/valid-header-name-p k)) (not (wt/valid-header-val-p v))) nil)
           ((or (equal lk "set-cookie") (equal lk "set-cookie2")) nil)
-          ((or (strip-envelope-hdr-p lk) (not (null (member lk conn-nom))))
+          ((or (strip-envelope-hdr-p lk) (and (not (null conn-nom)) (toktree-has conn-nom lk)))
            (collect-env-hdrs (cdr hs) conn-nom cnt nb acc))
           (t
            (let ((ncnt (fx+ cnt 1))
@@ -356,8 +432,10 @@
         (let* ((raw-hdrs (wt/webresp-headers resp))
                (conn-nom (conn-nominated-hdrs raw-hdrs))
                (hdrs (collect-env-hdrs raw-hdrs conn-nom 0 0 nil)))
+          ;; An unfiltered header list was already validated with this status and body.
           (if (or (null hdrs)
-                  (res/err-p (wt/validate-resp-headers (wt/make-webresp status hdrs nil b (wt/webresp-raw-html-unsafe resp)))))
+                  (and (not (fx= (len hdrs) (len raw-hdrs)))
+                       (res/err-p (wt/validate-resp-headers (wt/make-webresp status hdrs nil b (wt/webresp-raw-html-unsafe resp))))))
             nil
             (let* ((body (car pair-bf))
                    (total (fx+ 13 (fx+ (env-hdrs-wire-bytes hdrs 0) (len body)))))
@@ -426,23 +504,27 @@
   ;; True iff any CSP header line contains "'nonce-" (ASCII case-insensitive).
   (def- csp-nonce-hdr-p ((hs (list str))) -> bool
     (and (not (null hs))
-         (or (fx>= (string-find (wt/ascii-lower (car hs)) "'nonce-" 0) 0)
+         (or (fx>= (string-find (bytes-ascii-downcase (car hs)) "'nonce-" 0) 0)
              (csp-nonce-hdr-p (cdr hs)))))
+
+  ;; True iff some '=' of s at or after p follows "nonce" (ASCII case-insensitive). After a miss at e the next possible
+  ;; match ends at e + 6 or later, because "nonce" itself holds no '='.
+  (def- nonce-attr-p ((s str) (p i64)) -> bool
+    (let ((e (if (fx< p (len s)) (bytes-find-byte s p 61) -1)))
+      (and (fx>= e 0) (or (hc/ascii-ci-at-p s (fx- e 5) "nonce") (nonce-attr-p s (fx+ e 6))))))
 
   ;; True iff body contains "nonce=" (ASCII case-insensitive) across RespBytes or single-part RespHtml.
   (def- body-nonce-p ((body wt/RespBody)) -> bool
     (match body
-      ((wt/RespBytes s) (fx>= (string-find (wt/ascii-lower s) "nonce=" 0) 0))
-      ((wt/RespHtml d)
-       (and (fx= (html/safehtml-part-count d) 1)
-            (fx>= (string-find (wt/ascii-lower (html/safehtml-bytes d)) "nonce=" 0) 0)))
+      ((wt/RespBytes s) (nonce-attr-p s 0))
+      ((wt/RespHtml d) (and (fx= (html/safehtml-part-count d) 1) (nonce-attr-p (html/safehtml-bytes d) 0)))
       (_ nil)))
 
   ;; True iff every response Vary token is allowed by configured vary-headers (forbids "*" and "accept-encoding").
   (def- vary-admissible-p ((tokens (list str)) (allowed (list str))) -> bool
     (if (null tokens)
       t
-      (let ((k (wt/ascii-lower (car tokens))))
+      (let ((k (bytes-ascii-downcase (car tokens))))
         (and (not (equal k "*"))
              (not (equal k "accept-encoding"))
              (not (null (member k allowed)))
@@ -534,7 +616,7 @@
         (t
          (let ((k-end (cc-scan-unquoted s p n t)))
            (if (fx< k-end 0) (cons t (cons -1 -1))
-             (let ((name (wt/ascii-lower (wt/trim-ows (sub s p k-end)))))
+             (let ((name (bytes-ascii-downcase (wt/trim-ows (sub s p k-end)))))
                (if (fx= (len name) 0) (cons t (cons -1 -1))
                  (bind ((nxt i64) (val str)) (scan-cc-val s k-end n)
                    (if (fx< nxt 0) (cons t (cons -1 -1))
@@ -546,10 +628,6 @@
     (if (null ls) (cons nil (if (and shared (fx>= sma 0)) sma ma))
       (let* ((line (car ls)) (st (scan-cc-line line 0 (len line) shared ma sma)))
         (if (car st) (cons t -1) (scan-cc-lines (cdr ls) shared (car (cdr st)) (cdr (cdr st)))))))
-
-  ;; True iff header name k appears in either hdrs or trl.
-  (def- any-hdr-p ((hdrs (list (pair str str))) (trl (list (pair str str))) (k str)) -> bool
-    (or (not (null (hc/header-values hdrs k))) (not (null (hc/header-values trl k)))))
 
   ;; Decide whether resp is admissible for plan and req; returns (envelope-bytes . ttl-ms) or nil.
   (def response-cache-admit ((plan ResponseCachePlan) (req wt/WebReq) (resp wt/WebResp)) -> (? (pair str i64))
@@ -563,7 +641,8 @@
            (allowed-vary (responsecacheplan-vary-headers plan)))
       (cond
         ((or (not (equal (wt/webreq-method req) "GET")) (req-has-body-p req) (not (fx= (wt/webresp-status resp) 200))) nil)
-        ((or (any-hdr-p hdrs trl "set-cookie") (any-hdr-p hdrs trl "set-cookie2") (any-hdr-p hdrs trl "content-encoding")) nil)
+        ((or (hc/has-field-in-p hdrs '("set-cookie" "set-cookie2" "content-encoding"))
+             (hc/has-field-in-p trl '("set-cookie" "set-cookie2" "content-encoding"))) nil)
         ((or (cmpc/compress-secret-signal-p resp) (csp-nonce-hdr-p csp-lines) (body-nonce-p (wt/webresp-body resp))) nil)
         ((or (not (vary-admissible-p (hc/vary-tokens hdrs) allowed-vary))
              (not (vary-admissible-p (hc/vary-tokens trl) allowed-vary)) (car cc-res)) nil)

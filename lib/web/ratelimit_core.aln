@@ -313,39 +313,35 @@
         (let ((v (wt/parse-nonneg-i64-strict (sub s lo hi))))
           (and (not (null v)) (fx>= v 1) (fx<= v 65535))))))
 
+  ;; Pair host with its parsed address, or nil when it is not an IP of width w (any width when w is 0).
+  (def- parsed-host ((host str) (w i64)) -> (? (pair str cidr/IpAddr))
+    (match (cidr/ip-parse host)
+      ((res/Ok ip) (if (or (fx= w 0) (fx= (cidr/ipaddr-width ip) w)) (cons host ip) nil))
+      ((res/Err _) nil)))
+
+  ;; Split an optional :port from IPv4 or [ipv6]:port into (host . address), or nil. An address holds no colon (IPv4)
+  ;; or at least two (IPv6), so exactly one colon always separates a port. Longest valid input is [45-char IPv6]:65535 (53 B).
+  (def- peer-host ((peer str)) -> (? (pair str cidr/IpAddr))
+    (let ((n (len peer)))
+      (if (or (fx<= n 0) (fx> n 53))
+        nil
+        (let ((col (bytes-find-byte peer 0 58)))
+          (cond
+            ((fx= (byte peer 0) 91)
+             (let ((rb (bytes-find-byte peer 1 93)))
+               (if (and (fx> rb 1)
+                        (or (fx= (fx+ rb 1) n)
+                            (and (fx= (byte peer (fx+ rb 1)) 58) (valid-port-slice-p peer (fx+ rb 2) n))))
+                 (parsed-host (sub peer 1 rb) 128)
+                 nil)))
+            ((and (fx>= col 0) (fx< (bytes-find-byte peer (fx+ col 1) 58) 0))
+             (if (valid-port-slice-p peer (fx+ col 1) n) (parsed-host (sub peer 0 col) 32) nil))
+            (t (parsed-host peer 0)))))))
+
   ;; Strip optional :port from IPv4 or [ipv6]:port, returning a cidr/ip-parse-validated IP string or nil.
   ;; Mirrors mvc.transport_core/mvc-strip-peer-port fail-closed semantics.
   (def rate-peer-strip-port ((peer str)) -> (? str)
-    (let ((n (len peer)))
-      (cond
-        ((fx<= n 0) nil)
-        ((fx= (byte peer 0) 91)
-         (let ((rb (bytes-find-byte peer 1 93)))
-           (if (fx<= rb 1)
-             nil
-             (let ((inner (sub peer 1 rb)))
-               (match (cidr/ip-parse inner)
-                 ((res/Err _) nil)
-                 ((res/Ok ip)
-                  (if (and (fx= (cidr/ipaddr-width ip) 128)
-                           (or (fx= (fx+ rb 1) n)
-                               (and (fx= (byte peer (fx+ rb 1)) 58)
-                                    (valid-port-slice-p peer (fx+ rb 2) n))))
-                    inner
-                    nil)))))))
-        (t
-         (match (cidr/ip-parse peer)
-           ((res/Ok _) peer)
-           ((res/Err _)
-            (let ((col (bytes-find-byte peer 0 58)))
-              (if (and (fx> col 0)
-                       (fx< (bytes-find-byte peer (fx+ col 1) 58) 0)
-                       (valid-port-slice-p peer (fx+ col 1) n))
-                (let ((v4 (sub peer 0 col)))
-                  (match (cidr/ip-parse v4)
-                    ((res/Ok ip) (if (fx= (cidr/ipaddr-width ip) 32) v4 nil))
-                    ((res/Err _) nil)))
-                nil))))))))
+    (let ((h (peer-host peer))) (if (null h) nil (car h))))
 
   ;; True iff every byte in s[i..n) is lowercase hex [0-9a-f].
   (def- lower-hex-loop ((s str) (i i64) (n i64)) -> bool
@@ -401,21 +397,15 @@
 
   ;; Derive canonical masked network identity from a port-stripped IP string under plan, or nil if invalid.
   (def- derive-network-id ((plan RateKeyPlan) (raw-peer str) (raw-client str) (trusted bool)) -> (? str)
-    (let ((peer-s (rate-peer-strip-port raw-peer)))
-      (if (null peer-s)
+    (let* ((peer (peer-host raw-peer)) (chosen (if (and trusted (not (null peer))) (peer-host raw-client) peer)))
+      (if (null chosen)
         nil
-        (let ((chosen-s (if trusted (rate-peer-strip-port raw-client) peer-s)))
-          (if (null chosen-s)
-            nil
-            (match (cidr/ip-parse chosen-s)
-              ((res/Err _) nil)
-              ((res/Ok ip0)
-               (let* ((ip (cidr/ip-unwrap-mapped ip0))
-                      (is-v4 (fx= (cidr/ipaddr-width ip) 32))
-                      (pfx (if is-v4 (ratekeyplan-v4-prefix plan) (ratekeyplan-v6-prefix plan))))
-                 (match (cidr/cidr-make ip pfx)
-                   ((res/Err _) nil)
-                   ((res/Ok c) (cat (if is-v4 "n4:" "n6:") (cidr/cidr-format c))))))))))))
+        (let* ((ip (cidr/ip-unwrap-mapped (cdr chosen)))
+               (is-v4 (fx= (cidr/ipaddr-width ip) 32))
+               (pfx (if is-v4 (ratekeyplan-v4-prefix plan) (ratekeyplan-v6-prefix plan))))
+          (match (cidr/cidr-make ip pfx)
+            ((res/Err _) nil)
+            ((res/Ok c) (cat (if is-v4 "n4:" "n6:") (cidr/cidr-format c))))))))
 
   ;; Derive a validated RateKey from untrusted RateSubject inputs under plan and validated policy pid.
   (def rate-key-derive ((plan RateKeyPlan) (s RateSubject) (pid RatePolicyId)) -> (res/Result RateKey RateErr)
@@ -442,11 +432,11 @@
 
   ;; Encode a RateKey injectively using canonical decimal length prefixes for all four components.
   (def rate-key-encode ((k RateKey)) -> str
-    (let ((ctag (match (ratekey-cls k) ((KeyPrincipal) "p") ((KeyNetwork) "n") ((KeyAnonymous) "a")))
+    (let ((ctag (match (ratekey-cls k) ((KeyPrincipal) "1:p") ((KeyNetwork) "1:n") ((KeyAnonymous) "1:a")))
           (ten (ratekey-tenant k))
           (id (ratekey-id k))
           (pol (ratekey-policy-id k)))
-      (cat (str (len ctag)) ":" ctag
+      (cat ctag
            (str (len ten)) ":" ten
            (str (len id)) ":" id
            (str (len pol)) ":" pol)))
@@ -704,15 +694,13 @@
   (def rate-limit-429 ((d GcraDecision)) -> wt/WebResp
     (let* ((ra (gcradecision-retry-after-s d))
            (ra-eff (if (fx< ra 1) 1 ra))
-           (r0 (wt/resp-text 429 "Too Many Requests"))
-           (r1 (wt/resp-with-header r0 "retry-after" (str ra-eff)))
-           (r2 (wt/resp-with-header r1 "cache-control" "no-store"))
-           (r3 (wt/resp-with-header r2 "ratelimit-limit" (str (gcradecision-limit d))))
-           (r4 (wt/resp-with-header r3 "ratelimit-remaining" (str (gcradecision-remaining d)))))
-      (wt/resp-with-header r4 "ratelimit-reset" (str (gcradecision-reset-s d)))))
+           (r0 (wt/resp-text 429 "Too Many Requests")))
+      (wt/webresp-with-headers r0
+        (append (reverse (rate-limit-headers d))
+          (cons (cons "cache-control" "no-store") (cons (cons "retry-after" (str ra-eff)) (wt/webresp-headers r0)))))))
 
   ;; Build a fail-closed 503 Service Unavailable response with Retry-After: 1 and Cache-Control: no-store.
   (def rate-limit-503 () -> wt/WebResp
-    (let* ((r0 (wt/resp-text 503 "Service Unavailable"))
-           (r1 (wt/resp-with-header r0 "retry-after" "1")))
-      (wt/resp-with-header r1 "cache-control" "no-store"))))
+    (let ((r0 (wt/resp-text 503 "Service Unavailable")))
+      (wt/webresp-with-headers r0
+        (cons (cons "cache-control" "no-store") (cons (cons "retry-after" "1") (wt/webresp-headers r0)))))))

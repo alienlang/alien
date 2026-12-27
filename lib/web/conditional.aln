@@ -9,21 +9,17 @@
   (import web.mw :as mw)
   (import web.http_cond :as hc)
   (import crypto :as crypto)
+  (import internal_util :only (u64->fx u32-to-hex8))
   (import compress_xxh :as xx)
 
   ;; Name exact bytes with the first 128 bits of SHA-256.
   (def etag-strong ((body str)) -> str
     (cat "\"" (sub (crypto/sha256-hex body) 0 32) "\""))
 
-  ;; Format the unsigned hash with exact arithmetic even above the fixnum range.
-  (def- hex16 ((n int) (left i64) (acc str)) -> str
-    (if (fx= left 0) acc
-      (let* ((m (mod n 16)) (i (if (fixnump m) m 0)))
-        (hex16 (/ n 16) (fx- left 1) (cat (sub "0123456789abcdef" i (fx+ i 1)) acc)))))
-
   ;; Fast weak validator for content no adversary controls; never use as a write pin.
   (def etag-weak-fast ((body str)) -> str
-    (cat "W/\"" (hex16 (xx/xxh64 body) 16 "") "\""))
+    (let ((h (xx/xxh64 body)))
+      (cat "W/\"" (u32-to-hex8 (u64->fx (u64-shr h 32))) (u32-to-hex8 (u64->fx (u64-and h 4294967295))) "\"")))
 
   ;; Normalize a valid tag to its weak wire form without changing the opaque value.
   (def etag-weak ((tag str)) -> (? str) (hc/etag-weak tag))
@@ -39,7 +35,7 @@
   ;; Solicit preconditions only for the complete GET or HEAD representation.
   (def owned-request-p ((req wt/WebReq)) -> bool
     (and (or (equal (wt/webreq-method req) "GET") (equal (wt/webreq-method req) "HEAD"))
-         (null (wt/req-header-get req "range")) (null (wt/req-header-get req "if-range"))))
+         (not (hc/has-field-in-p (wt/webreq-headers req) '("range" "if-range")))))
 
   ;; Withhold all validators from inner handlers while the outer layer owns selection.
   (def strip-validators ((req wt/WebReq)) -> wt/WebReq
@@ -63,7 +59,7 @@
   (def edit-etag ((resp wt/WebResp) (tag (? str))) -> wt/WebResp
     (cond
       ((null tag)
-       (if (null (hc/header-values (wt/webresp-headers resp) "etag")) resp
+       (if (not (hc/has-field-in-p (wt/webresp-headers resp) '("etag"))) resp
          (wt/make-webresp (wt/webresp-status resp) (hc/headers-drop (wt/webresp-headers resp) (list "etag"))
            (wt/webresp-trailers resp) (wt/webresp-body resp) (wt/webresp-raw-html-unsafe resp))))
       ((equal (response-etag resp) tag) resp)
@@ -99,8 +95,7 @@
 
   ;; Do not suppress a response that sets cookies in either section.
   (def- has-cookie-p ((resp wt/WebResp)) -> bool
-    (or (not (null (hc/header-values (wt/webresp-headers resp) "set-cookie")))
-        (not (null (hc/header-values (wt/webresp-trailers resp) "set-cookie")))))
+    (or (hc/has-field-in-p (wt/webresp-headers resp) '("set-cookie")) (hc/has-field-in-p (wt/webresp-trailers resp) '("set-cookie"))))
 
   ;; Evaluate against selected metadata only on success, and retain a cookie-bearing response on a weak match.
   (def precondition-outcome ((req wt/WebReq) (resp wt/WebResp) (tag (? str))) -> hc/CondOutcome
