@@ -84,7 +84,7 @@
              (list "ml.tensor/matmul-dot-loop" "ml.tensor/matmul-row-axpy1" "ml.tensor/matmul-row-axpy4")
              nil)
         (vec "lib/ml/models_mods/llama3_scheduler.aln"
-             (list "ml.llama3_scheduler/rx-heap-fill" "ml.llama3_scheduler/rx-heap-sift-down")
+             (list "ml.llama3_scheduler/rx-evict-go" "ml.llama3_scheduler/rx-lru-merge")
              nil)))
 
 ;; Builds parallel sh/run-parallel jobs for --fail-on-opt-fallback --json checks.
