@@ -1,6 +1,6 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_p2w3f1_elastic_tbe_gir_test.aln -- Wave P2-W3F-1 Pure-Alien Structured GIR
-;;; verification suite for ext/ml/kernels/emit_elastic_tbe.aln & ext/ml/rt_cuda_elastic_tbe.h (25 kernels).
+;;; verification suite for ext/ml/kernels/emit_core_mods/emit_elastic_tbe.aln & ext/ml/rt_cuda_elastic_tbe.h (25 kernels).
 ;;;
 ;;; Verifies:
 ;;;   1. Pure --caps none compilation, <= 1500 LOC, max fn <= 150 LOC, 0 B raw PTX in emit_elastic_tbe.aln,
@@ -904,7 +904,7 @@
 
 ;; Verifies Gate 1: emitter purity, LOC caps, zero raw PTX strings, and retired header overlay wiring.
 (def- verify-source-and-header! ((alien str)) -> bool (!io !fs-ro !exec !try)
-  (let* ((ef "ext/ml/kernels/emit_elastic_tbe.aln")
+  (let* ((ef "ext/ml/kernels/emit_core_mods/emit_elastic_tbe.aln")
          (hf "ext/ml/rt_cuda_elastic_tbe.h")
          (cap-res (sh/exec-cmd (list alien "--caps" "none" "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--file" ef "--check-only") ""))
          (eraw (read-file ef))

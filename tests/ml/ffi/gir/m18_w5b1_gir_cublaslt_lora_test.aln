@@ -294,7 +294,7 @@
 
 ;; Gate 1: verifies --caps none purity and zero raw PTX strings in all 3 target emitters.
 (def- test-purity-and-zero-raw-ptx ((alien str)) -> bool (!io !fs-ro !exec !try)
-  (let ((files (list "ext/ml/kernels/emit_cublaslt_fp8_ptx.aln"
+  (let ((files (list "ext/ml/kernels/emit_core_mods/emit_cublaslt_fp8_ptx.aln"
                      "ext/ml/kernels/emit_lora.aln"
                      "ext/ml/kernels/emit_lora_sgmv.aln")))
     (check-purity-loop alien files)

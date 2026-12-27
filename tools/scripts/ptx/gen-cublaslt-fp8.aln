@@ -2,7 +2,7 @@
 ;;; tools/scripts/ptx/gen-cublaslt-fp8.aln -- Pure-Alien CLI wrapper for the FP8 auxiliary PTX overlay
 ;;;
 ;;; Delegates to the single canonical Pure-Alien PTX emitter (ext/ml/kernels/emit_ml_ptx.aln
-;;; --only fp8, backed by ext/ml/kernels/emit_cublaslt_fp8_ptx.aln) to write or verify
+;;; --only fp8, backed by ext/ml/kernels/emit_core_mods/emit_cublaslt_fp8_ptx.aln) to write or verify
 ;;; ext/ml/build/rt_cublaslt_fp8_ptx.h without embedding PTX in tracked ext/ml/rt_cublaslt_fp8.h.
 ;;;
 ;;; Usage:
