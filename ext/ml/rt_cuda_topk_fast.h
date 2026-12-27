@@ -32,8 +32,8 @@
 #ifndef RT_CUDA_TOPK_FAST_PTX_DONE
 #define RT_CUDA_TOPK_FAST_PTX_DONE 1
 
-/* Pure-Alien PTX emitted into build-time overlay rt_cuda_topk_fast_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_topk_fast.aln). */
+/* PTX overlay rt_cuda_topk_fast_ptx.h
+ * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_serve_mods/emit_topk_fast.aln). */
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_topk_fast_ptx.h"
 #else

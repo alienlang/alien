@@ -23,8 +23,8 @@
 #define RT_TRAIN_TILE_THREADS 128u
 #define RT_TRAIN_THREADS 256u
 
-/* Pure-Alien PTX emitted into build-time overlay rt_cuda_train_fused_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_train_fused.aln;
+/* PTX overlay rt_cuda_train_fused_ptx.h
+ * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_serve_mods/emit_train_fused.aln;
  * 4 .visible .entry kernels, PTX 7.0 sm_80, 0 .local, 0 spills, 0 B stack).
  * Dtype bits: 0 = bf16 logits, 1 = i64 targets, 2 = bf16 dlogits, 3 = packed bf16 reads,
  * 4 = packed bf16 writes, 5 = packed float4 f32 reads, 6 = packed float4 f32 writes. */

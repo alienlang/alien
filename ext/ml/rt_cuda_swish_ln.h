@@ -1,6 +1,6 @@
 /* C11 CUDA Driver runtime wrapper for Fused SwishLN / RMSNorm + FP8.
- * Build-time PTX overlay (rt_cuda_swish_ln_ptx.h) is emitted by ext/ml/kernels/emit_ml_ptx.aln
- * from Pure-Alien emitter ext/ml/kernels/emit_swish_ln.aln.
+ * PTX overlay rt_cuda_swish_ln_ptx.h from ext/ml/kernels/emit_ml_ptx.aln
+ * uses ext/ml/kernels/emit_serve_mods/emit_swish_ln.aln.
  *
  * Self-contained zero-Python C11 CUDA Driver runtime for:
  *   - Fused SwishLN / SiLU-LayerNorm / SwishRMSNorm Forward & Deterministic Backward

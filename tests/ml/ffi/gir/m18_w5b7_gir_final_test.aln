@@ -4,9 +4,9 @@
 ;;; Verifies all 19 converted Hopper sm_90/sm_90a kernels across all 5 Wave 5B-7 files:
 ;;;   * ext/ml/kernels/emit_dist_oneshot.aln     (3 sm_90 NVSwitch-5 multimem kernels)
 ;;;   * ext/ml/hopper/hopper_ggemm.aln           (2 sm_90a 3-WG TMA+WGMMA grouped GEMM kernels)
-;;;   * ext/ml/kernels/emit_sm90a_wgmma_gemm.aln (5 sm_90a 3-WG TMA+WGMMA grouped GEMM kernels)
-;;;   * ext/ml/kernels/emit_sm90a_wgmma_attn.aln (9 sm_90a 1-WG 3D-TMA+WGMMA attention kernels)
-;;;   * ext/ml/kernels/emit_sm90a_wgmma.aln      (PTX module header & 3-arch array wrapper)
+;;;   * ext/ml/kernels/emit_serve_mods/emit_sm90a_wgmma_gemm.aln (5 sm_90a 3-WG TMA+WGMMA grouped GEMM kernels)
+;;;   * ext/ml/kernels/emit_serve_mods/emit_sm90a_wgmma_attn.aln (9 sm_90a 1-WG 3D-TMA+WGMMA attention kernels)
+;;;   * ext/ml/kernels/emit_serve_mods/emit_sm90a_wgmma.aln      (PTX module header & 3-arch array wrapper)
 ;;; Checks: positive + negative GIR validation (PTX version floors, WGMMA/TMA/multimem/sync-bar/
 ;;; cvta-shared/generic/copysign/div-approx), determinism, O(N) C-ABI parity, HAMT per-entry
 ;;; ptxas -v 0-stack/0-spill scanner + signal fail-closed self-tests, and live ptxas verification.
