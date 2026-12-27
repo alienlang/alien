@@ -10,6 +10,7 @@
 ;;; runner also decodes every frame with the reference zstd -dc when present.
 (import compress.zstd_fse_enc :as fe)
 (import compress.zstd_huff_enc :as he)
+(import compress.zstd_cctx :as c)
 (import zstd :as z)
 (import zstd_checked :as zc)
 (import result :as res)
@@ -126,9 +127,24 @@
     (check (and (fx= kind want-type) (fx= fmt want-fmt) (fx< (len wire) n))
            (cat label ": literal type " (str kind) " format " (str fmt) " at n=" (str n)))))
 
-;; Builds one compressed block the way a frame writer would, binding
-;; (block huffman-workspace fse-workspace) for the body. It is a macro because
-;; the affine workspaces cannot travel through a multiple-value return. The
+;; An encoder context with room for one block. Both entropy stages share it.
+(def- new-context () -> !u8-vec (he/huff-reset! (fe/fse-enc-init! (c/cctx-new 200000 0))))
+
+;; Stores the sequences of three vectors as the words that the encoder reads.
+(def- load-seqs! ((x !u8-vec) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) x
+    (let* ((ov (i32-vec-ref ofs i)) (oc (fx- 63 (i64-clz ov))) (p (fx+ (c/seq-base) (fxshl i 3)))
+           (w (c/pack-seq (u64 (i32-vec-ref lls i)) (u64 (fx- (i32-vec-ref mls i) 3)) (u64 oc) (u64 (fx- ov (fxshl 1 oc))))))
+      (load-seqs! (u8-vec-set-u64 x p w) lls ofs mls (fx+ i 1) n))))
+
+;; Bytes [p, end) of the context.
+(def- slice ((x &u8-vec) (p i64) (end i64)) -> str
+  (let ((n (fx- end p))) (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 x p n) 0 n)))
+
+;; Builds one compressed block in the order of the block writer: both stages
+;; plan before either writes, so neither may disturb the other's workspace.
+;; Binds (block context) for the body. It is a macro because
+;; the affine context cannot travel through a multiple-value return. The
 ;; block carries Huffman literals, fresh or treeless against the committed
 ;; tree, with FSE sequences behind them, so a caller can repeat the entropy
 ;; state in a later block.
@@ -136,28 +152,26 @@
   `(let* (((label# str) ,(nth 0 args)) ((src# u8-vec) ,(nth 1 args))
           ((lead# i64) ,(nth 2 args)) ((extra# i64) ,(nth 3 args))
           ((treeless# bool) ,(nth 4 args)) ((mode# i64) ,(nth 5 args))
-          ((hwk# (!i32-vec 4096)) ,(nth 6 args)) ((fwk# (!i32-vec 4096)) ,(nth 7 args))
-          ((last# i64) ,(nth 8 args)) (n# (u8-vec-len src#)))
+          ((x# !u8-vec) ,(nth 6 args)) ((last# i64) ,(nth 7 args)) (n# (u8-vec-len src#)))
      (bind ((lls# i32-vec) (ofs# i32-vec) (mls# i32-vec) (nseq# i64)) (make-seqs lead# extra#)
-       (let* (((hwk1# (!i32-vec 4096)) (if treeless# hwk# (he/huff-plan! src# 0 n# hwk#)))
-              ((dst# !u8-vec) (if treeless#
-                                (he/huff-try-treeless-fast! src# 0 n# hwk1# (u8-vec-make (fx+ n# 512) 0) 0 (fx+ n# 256))
-                                (he/huff-emit-planned! src# 0 n# hwk1# (u8-vec-make (fx+ n# 512) 0) 0 (fx+ n# 256))))
-              (hsize# (he/huff-size dst#)))
-         (check (fx> hsize# 0) (cat label# ": Huffman section refused"))
-         (let ((lits# (bytes-from-tvec dst# 0 hsize#)))
+       (let* (((x1# !u8-vec) (u8-vec-copy x# (c/lit-base) src# 0 n#))
+              ((x2# !u8-vec) (if treeless# x1# (he/huff-plan! (he/huff-histogram! x1# n#))))
+              ((x3# !u8-vec) (fe/fse-enc-prepare-modes! (load-seqs! x2# lls# ofs# mls# 0 nseq#) nseq# mode# mode# mode# 0 0 0))
+              (ready# (fx= (fe/fse-enc-status x3#) 0)) (op# (c/cctx-out-start x3#))
+              ((x4# !u8-vec) (if treeless# (he/huff-put-repeat! x3# n# op#) (he/huff-put-fresh! x3# n# op#)))
+              (lend# (c/cctx-end x4#)))
+         (check (fx> lend# op#) (cat label# ": Huffman section refused"))
+         (check ready# (cat label# ": FSE modes refused"))
+         (let* ((lits# (slice x4# op# lend#)) ((x5# !u8-vec) (fe/fse-enc-write! x4# nseq# lend# (fx+ lend# 8000))) (end# (c/cctx-end x5#)))
            (check-literal-header label# lits# n# (if treeless# 3 2))
-           (fe/fse-enc-emit-modes! (fwk# lls# ofs# mls# nseq# mode# mode# mode# 0 0 0 (u8-vec-make 8192 0) 0 8000)
-                                   (fwk1# fout# fpos#)
-             (check (and (fx> fpos# 0) (fx= (fe/fse-enc-status fwk1#) 0)) (cat label# ": FSE section refused"))
-             (let* ((seqs# (bytes-from-tvec fout# 0 fpos#))
-                    (want-mb# (fxor (fxshl mode# 6) (fxor (fxshl mode# 4) (fxshl mode# 2)))))
-               (check (and (fx= (byte seqs# 0) nseq#) (fx= (byte seqs# 1) want-mb#))
-                      (cat label# ": sequence header does not carry the requested modes"))
-               (let* (((,(nth 0 outputs) str) (block last# 2 (cat lits# seqs#) (fx+ (len lits#) (len seqs#))))
-                      ((,(nth 1 outputs) (!i32-vec 4096)) (if treeless# hwk1# (he/huff-commit-tree! hwk1#)))
-                      ((,(nth 2 outputs) (!i32-vec 4096)) fwk1#))
-                 ,@body))))))))
+           (check (fx> end# lend#) (cat label# ": FSE section refused"))
+           (let* ((seqs# (slice x5# lend# end#))
+                  (want-mb# (fxor (fxshl mode# 6) (fxor (fxshl mode# 4) (fxshl mode# 2)))))
+             (check (and (fx= (byte seqs# 0) nseq#) (fx= (byte seqs# 1) want-mb#))
+                    (cat label# ": sequence header does not carry the requested modes"))
+             (let* (((,(nth 0 outputs) str) (block last# 2 (cat lits# seqs#) (fx+ (len lits#) (len seqs#))))
+                    ((,(nth 1 outputs) !u8-vec) (if treeless# x5# (he/huff-commit-tree! x5# n#))))
+               ,@body)))))))
 
 ;; Simulates one combined block onto dst, carrying the repeat distances.
 (def- sim-combined ((src &u8-vec) (lead-ov i64) (extra-ml i64) (r1 i64) (r2 i64) (r3 i64)
@@ -204,7 +218,7 @@
 ;; about how matches or repeat offsets execute.
 (def- threshold-case ((n i64) (seed i64)) -> (pair str str)
   (let ((src (make-lits n seed)))
-    (with-combined ((cat "threshold-" (str n)) src 0 0 nil 2 (he/huff-workspace) (fe/make-fse-enc-ws) 1) (blk _h _f)
+    (with-combined ((cat "threshold-" (str n)) src 0 0 nil 2 (new-context) 1) (blk _x)
       (bind ((d u8-vec) (o i64) (_r1 i64) (_r2 i64) (_r3 i64))
             (sim-combined src 0 0 1 4 8 (u8-vec-make (fx+ n 1024) 0) 0)
         (check (fx= o (fx+ n 455)) "the shared sequences add a fixed match total")
@@ -221,8 +235,8 @@
 ;; close the frame.
 (def- chain-case () -> (pair str str)
   (let* ((src (make-lits 2048 424243)) (raw-pay (bytes-from-tvec (make-lits 257 991) 0 257)))
-    (with-combined ("chain-fresh" src 0 0 nil 2 (he/huff-workspace) (fe/make-fse-enc-ws) 0) (b1 hwk fwk)
-      (with-combined ("chain-repeat" src 2 0 t 3 hwk fwk 0) (b5 _h _f)
+    (with-combined ("chain-fresh" src 0 0 nil 2 (new-context) 0) (b1 x)
+      (with-combined ("chain-repeat" src 2 0 t 3 x 0) (b5 _x)
         (bind ((d1 u8-vec) (o1 i64) (r1 i64) (r2 i64) (r3 i64))
               (sim-combined src 0 0 1 4 8 (u8-vec-make 16384 0) 0)
           (let* (((d2 !u8-vec) (u8-vec-fill (u8-vec-copy (u8-vec-make 16384 0) 0 d1 0 o1) o1 4096 81))
@@ -243,7 +257,7 @@
 ;; with sequence tables the frame never sent.
 (def- cross-block-case () -> (pair str str)
   (let ((src (make-lits 1024 13579)))
-    (with-combined ("cross-block" src 131075 0 nil 0 (he/huff-workspace) (fe/make-fse-enc-ws) 1) (blk _h _f)
+    (with-combined ("cross-block" src 131075 0 nil 0 (new-context) 1) (blk _x)
       (let (((d0 !u8-vec) (u8-vec-fill (u8-vec-make 140000 0) 0 131072 90)))
         (bind ((d u8-vec) (o i64) (_r1 i64) (_r2 i64) (_r3 i64)) (sim-combined src 131075 0 1 4 8 d0 131072)
           (finish "cross-block" (cat (rle-block 0 131072 90) blk) (bytes-from-tvec d 0 o) 2 t))))))
@@ -254,7 +268,7 @@
 ;; passes the second.
 (def- max-block-case ((total i64)) -> (pair str str)
   (let* ((src (make-lits 16384 777001)) (extra (fx- total (fx+ 16384 455))))
-    (with-combined ((cat "max-" (str total)) src 0 extra nil 0 (he/huff-workspace) (fe/make-fse-enc-ws) 1) (blk _h _f)
+    (with-combined ((cat "max-" (str total)) src 0 extra nil 0 (new-context) 1) (blk _x)
       (bind ((d u8-vec) (o i64) (_r1 i64) (_r2 i64) (_r3 i64))
             (sim-combined src 0 extra 1 4 8 (u8-vec-make 131072 0) 0)
         (check (fx= o total) "max block simulation landed off its total")

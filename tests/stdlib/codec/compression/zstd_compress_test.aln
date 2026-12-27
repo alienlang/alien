@@ -1,0 +1,469 @@
+;;; Differential tests for the affine Zstandard compression API, with no ambient capabilities.
+(import zstd :as z)
+(import compress_bytes :as b)
+(import compress.zstd_cctx :as cc)
+(import result :as r)
+
+;; Gives each failed invariant a searchable label on every target.
+(def- need ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "zstd compression: " label))))
+
+;; Unwraps the frame or decoded payload, preserving the codec's error in the diagnostic.
+(def- want-ok ((res (r/Result str str)) (label str)) -> str
+  (match res ((r/Ok s) s) ((r/Err e) (error (cat label ": " e)))))
+
+;; Compares the exact expected error as well as its Result variant.
+(def- want-err ((res (r/Result str str)) (want str)) -> bool
+  (match res ((r/Err e) (equal e want)) ((r/Ok _) nil)))
+
+;; Makes deterministic incompressible bytes without depending on the host RNG.
+(def- noise-loop ((i i64) (n i64) (seed i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (let ((x (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295)))
+      (noise-loop (fx+ i 1) n x (strbuf-push-byte! out (fxshr x 24))))))
+
+;; Exercises raw, RLE, small-dictionary and long-repeat inputs from a shared corpus generator.
+(def- payload ((family i64) (n i64) (seed i64)) -> str
+  (case family
+    ((0) (noise-loop 0 n seed (strbuf-new n)))
+    ((1) (b/repeat-byte (fxand seed 255) n))
+    ((2) (b/repeat-pattern (noise-loop 0 257 seed (strbuf-new 257)) n))
+    ((3) (b/repeat-pattern "aaaaBaaaaCaaCCCCaaaaBaaDD" n))
+    ((4) (b/repeat-pattern (noise-loop 0 17 seed (strbuf-new 17)) n))
+    (else (b/repeat-pattern "{\"name\":\"codec\",\"id\":1593}\n" n))))
+
+;; Snapshots only the bytes published by a completed compression call.
+(def- ctx-str ((x &u8-vec)) -> str
+  (bytes-from-tvec (z/cctx-output x) 0 (z/cctx-compressed-len x)))
+
+;; Compares a reusable call with the one-shot API and an independent decoder path.
+(def- check-context ((x &u8-vec) (s str) (lv i64) (label str)) -> bool
+  (let ((f (ctx-str x)))
+    (need (and (equal (z/cctx-err x) "") (fx> (len f) 0) (fx<= (len f) (z/compress-bound (len s)))
+               (equal f (want-ok (z/compress-level s lv) label)) (equal s (want-ok (z/decompress f) label))) label)))
+
+;; Repeats one payload across a contiguous range of supported levels without rebuilding scratch each time.
+(def- check-levels ((x z/CCtx) (s str) (lv i64) (last i64) (label str)) -> z/CCtx
+  (if (fx> lv last) x
+    (let (((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) lv)))
+      (if (with-arena (check-context x1 s lv (cat label " L" (str lv))))
+        (check-levels x1 s (fx+ lv 1) last label) (error label)))))
+
+;; Covers empty and short inputs, including the transition to match scanning.
+(def- small-sweep ((x z/CCtx) (n i64)) -> z/CCtx
+  (if (fx> n 64) x
+    (small-sweep (check-levels x (payload (fxmod n 6) n 5) 0 19 "small") (fx+ n 1))))
+
+;; Crosses block, single-segment and window boundaries on nontrivial inputs.
+(def- boundary-sweep ((x z/CCtx) (sizes (list i64))) -> z/CCtx
+  (if (null sizes) x
+    (let* ((n (car sizes)) (s (payload 2 n n)))
+      (boundary-sweep (check-levels x s 0 3 (cat "boundary " (str n))) (cdr sizes)))))
+
+;; Exercises cross-block matches and both raw and RLE fallback between compressed blocks.
+(def- carryover ((x z/CCtx)) -> z/CCtx
+  (let* ((p37 (b/repeat-pattern (payload 0 37 5) 131072)) (p11 (payload 4 131072 9))
+         (noise (payload 0 131072 77)) (noise2 (payload 0 131072 12345)) (run (payload 1 131072 90))
+         (s (cat p37 noise run p37 p11 noise2 p11 (payload 2 50000 3))))
+    (check-levels x s 0 19 "carryover")))
+
+;; Generates many short matches with varying offsets and lengths to exercise reverse FSE transitions.
+(def- many-seqs ((i i64) (out !strbuf)) -> str
+  (if (fx>= i 8500) (strbuf-to-str out)
+    (let* ((word (fx* (fxand (fx* i 43) 255) 3200313))
+           ((o1 !strbuf) (strbuf-push-u32! out word)))
+      (many-seqs (fx+ i 1) (strbuf-push-byte! o1 (fxand (fxshr i 3) 255))))))
+
+;; Confirms the API's level normalization, framing, and error contract.
+(def- api-contract () -> bool
+  (let* ((s (payload 3 4097 5)) (zero (want-ok (z/compress-level s 0) "level 0"))
+         (d (want-ok (z/compress s) "default")) (empty (want-ok (z/compress "") "empty")))
+    (and (need (and (equal d zero) (equal d (want-ok (z/compress-level s -1) "negative"))) "level 0 and negative levels default to 3")
+         (need (equal (z/compress-level s 999) (z/compress-level s 19)) "high level clamps")
+         (need (and (fx= (bytes-u32-at d 0) 4247762216) (fx= (fxand (byte d 4) 4) 4)) "magic and checksum")
+         (need (and (fx<= (len empty) (z/compress-bound 0)) (equal "" (want-ok (z/decompress empty) "empty"))) "empty frame")
+         (need (and (fx= (z/compress-bound -1) 0) (fx= (z/compress-bound 67108865) 0)) "bound domain"))))
+
+;; Checks that the frame can be read in place and that a foreign vector is replaced rather than trusted.
+(def- cctx-contract () -> bool
+  (let* ((s (payload 3 20001 5)) ((x z/CCtx) (z/compress-into-cctx! (z/make-cctx 3) s 0 (len s) 3))
+         (n (z/cctx-compressed-len x)) (o (z/cctx-out-start x)) (magic (u8-vec-u32-at x o)) (f (ctx-str x))
+         ((bad z/CCtx) (u8-vec-make 40 7)) (none (and (fx= (z/cctx-compressed-len bad) 0) (not (equal (z/cctx-err bad) ""))))
+         ((y z/CCtx) (z/compress-into-cctx! bad s 0 (len s) 3)))
+    (need (and none (fx= magic 4247762216) (fx= (len f) n) (fx<= (fx+ o n) (u8-vec-len x)) (equal (ctx-str y) f)) "context contract")))
+
+;; Two slices of one string in one context must give the frames of their copies at a level of every match finder.
+(def- slice-reuse ((levels (list i64))) -> bool
+  (if (null levels) t
+    (let* ((lv (car levels)) (a (payload 2 220001 31)) (b1 (payload 4 220017 55)) (s (cat a b1)) (n (len a))
+           ((x z/CCtx) (z/compress-into-cctx! (z/make-cctx lv) s 0 n lv)) (fa (ctx-str x))
+           ((x1 z/CCtx) (z/compress-into-cctx! x s n (len s) lv)))
+      (and (need (equal fa (want-ok (z/compress-level a lv) "slice")) (cat "first slice L" (str lv)))
+           (need (equal (ctx-str x1) (want-ok (z/compress-level b1 lv) "slice")) (cat "second slice L" (str lv)))
+           (slice-reuse (cdr levels))))))
+
+;; Skewed letters from a linear generator whose bits 12 to 15 repeat after 65,536 steps.
+(def- order1 ((i i64) (n i64) (x i64) (out !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str out)
+    (let ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (order1 (fx+ i 1) n y (strbuf-push-byte! out (fx+ 97 (at #(4 19 0 14 4 8 13 4 18 4 19 0 4 1 22 9) (fxand (fxshr y 12) 15))))))))
+
+;; Blocks of one long match, whose literals reuse the tree of the block
+;; before, and a match that runs across the block's end.
+(def- long-matches ((lv i64)) -> bool
+  (if (fx> lv 19) t
+    (let* ((s (order1 0 (if (fx< lv 10) 786432 200000) 7 (strbuf-new 800000))) (f (want-ok (z/compress-level s lv) "long matches")))
+      (and (need (equal s (want-ok (z/decompress f) "long matches")) (cat "long matches L" (str lv))) (long-matches (fx+ lv 1))))))
+
+;; An invalid range must clear the published length and not disturb the ability to encode again.
+(def- reset-error ((x z/CCtx) (s str) (kind i64)) -> z/CCtx
+  (let* ((lo (case kind ((0) -1) ((1) 4) (else 0))) (hi (if (fx= kind 2) (fx+ (len s) 1) 0))
+         ((x1 z/CCtx) (z/compress-into-cctx! x s lo hi 3)))
+    (if (need (and (equal (z/cctx-err x1) "zstd: invalid input range")
+                   (fx= (z/cctx-compressed-len x1) 0) (fx= (u8-vec-len (z/cctx-output x1)) 0)) "invalid range clears output")
+      x1 (error "invalid range"))))
+
+;; Fuzzes ownership reuse with mixed sizes, data families, subranges and deliberately failed calls.
+(def- reuse-fuzz ((x z/CCtx) (i i64) (n i64) (seed i64)) -> z/CCtx
+  (if (fx>= i n) x
+    (let* ((seed1 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (size (fxmod seed1 18433)) (lo (fxand (fxshr seed1 27) 31))
+           (s (payload (fxmod (fxshr seed1 12) 6) (fx+ (fx+ lo size) 3) seed1))
+           (end (fx+ lo size)) (lv (fxmod seed1 20))
+           ((x1 z/CCtx) (if (fx= (fxand i 7) 0) (reset-error x s (fxmod i 3)) x))
+           ((x2 z/CCtx) (z/compress-into-cctx! x1 s lo end lv)))
+      (if (with-arena (check-context x2 (sub s lo end) lv (cat "reuse " (str i))))
+        (reuse-fuzz x2 (fx+ i 1) n seed1) (error "reuse")))))
+
+;; Advances the 31-bit test generator.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Appends n bytes from the first `alpha` values.
+(def- letters ((x i64) (n i64) (alpha i64) (out !strbuf)) -> !strbuf
+  (if (fx<= n 0) out (let ((y (lcg x))) (letters y (fx- n 1) alpha (strbuf-push-byte! out (fxmod (fxshr y 12) alpha))))))
+
+;; Grows an input from fresh bytes, one-byte runs and near or far copies, whose lengths are mostly short.
+(def- grow ((x i64) (n i64) (alpha i64) (out !strbuf)) -> str
+  (let ((m (strbuf-len out)))
+    (if (fx>= m n) (sub (strbuf-to-str out) 0 n)
+      (let* ((a (lcg x)) (b (lcg a)) (d (lcg b)) (k (fxand (fxshr a 20) 7)) (l (fx+ 1 (fxmod (fxshr b 9) (if (fx= (fxand (fxshr d 20) 31) 0) 3000 40)))))
+        (grow d n alpha
+              (cond ((or (fx= m 0) (fx< k 2)) (letters d l alpha out)) ((fx= k 2) (strbuf-push-backref! out 1 l))
+                    (t (strbuf-push-backref! out (fx+ 1 (fxmod (fxshr d 7) (if (fx< k 5) (b/min-size m 300) m))) l))))))))
+
+;; Multi-block frames of random structure and level through one context. Every frame must decode, and every fourth must
+;; equal the frame of a new context, whatever match finder used the context before.
+(def- mixed-fuzz ((x z/CCtx) (i i64) (n i64) (seed i64)) -> z/CCtx
+  (if (fx>= i n) x
+    (let* ((s1 (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295)) (s2 (fxand (fx+ (fx* s1 1664525) 1013904223) 4294967295))
+           (size (fxmod (fxshr s1 4) (if (fx= (fxand (fxshr s2 9) 3) 0) 400000 9000))) (lo (fxand (fxshr s2 20) 63)) (lv (fx+ 1 (fxmod (fxshr s2 8) 19)))
+           (s (grow s2 (fx+ (fx+ lo size) 9) (fx+ 1 (fxmod (fxshr s1 11) 256)) (strbuf-new (fx+ size 9000)))) (p (sub s lo (fx+ lo size)))
+           ((x1 z/CCtx) (z/compress-into-cctx! x s lo (fx+ lo size) lv)) (f (ctx-str x1)) (label (cat "mixed " (str i) " L" (str lv))))
+      (if (and (need (equal p (want-ok (z/decompress f) label)) label)
+               (or (not (fx= (fxand i 3) 0)) (need (equal f (want-ok (z/compress-level p lv) label)) (cat label " reuse"))))
+        (mixed-fuzz x1 (fx+ i 1) n s2) (error label)))))
+
+;; Both checksum modes must decode; toggling it changes only its flag and trailer.
+(def- checksum () -> bool
+  (let* ((s (payload 3 200021 0))
+         ((x z/CCtx) (z/compress-into-cctx-checksum! (z/make-cctx 3) s 0 (len s) 3 nil))
+         (without (ctx-str x))
+         ((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) 3)) (with (ctx-str x1)))
+    (and (need (fx= (fxand (byte without 4) 4) 0) "checksum disabled bit")
+         (need (fx= (fxxor (byte without 4) (byte with 4)) 4)
+               (cat "checksum descriptor " (str (byte without 4)) " vs " (str (byte with 4))))
+         (need (fx= (len with) (fx+ (len without) 4)) "checksum trailer length")
+         (need (equal (sub without 5 (len without)) (sub with 5 (len without))) "unchanged block bytes")
+         (need (equal s (want-ok (z/decompress without) "no checksum")) "decode without checksum")
+         (need (equal s (want-ok (z/decompress with) "checksum")) "decode with checksum"))))
+
+;; Checks deterministic output at every worker count and decodes both sequentially and in parallel.
+(def- par-threads ((s str) (wire str) (fsz i64) (lv i64) (counts (list i64))) -> bool
+  (if (null counts) t
+    (let* ((n (car counts)) (got (want-ok (z/zstd-compress-opts-par s lv fsz n) "parallel encode")))
+      (and (need (equal wire got) (cat "parallel bytes T" (str n)))
+           (need (equal s (want-ok (z/zstd-decompress-par got n) "parallel decode")) "parallel round trip")
+           (par-threads s wire fsz lv (cdr counts))))))
+
+;; Checks each selected level using T=1 as a reference for T=2,4,8, including worker spans with multiple frames.
+(def- par-levels ((s str) (fsz i64) (levels (list i64))) -> bool
+  (if (null levels) t
+    (let* ((lv (car levels)) (f (want-ok (z/zstd-compress-opts-par s lv fsz 1) "sequential frames")))
+      (and (need (equal s (want-ok (z/decompress f) "sequential frames")) "frame concatenation")
+           (par-threads s f fsz lv (list 2 4 8)) (par-levels s fsz (cdr levels))))))
+
+;; Checks exact public parameter errors for the multi-frame encoder.
+(def- par-contract () -> bool
+  (need (and (want-err (z/zstd-compress-opts-par "" 1 4096 0) "zstd: threads out of allowed range")
+             (want-err (z/zstd-compress-opts-par "" 1 4096 257) "zstd: threads out of allowed range")
+             (want-err (z/zstd-compress-opts-par "" 1 4095 2) "zstd: frame-size out of allowed range")
+             (want-err (z/zstd-compress-opts-par "" 1 16777217 2) "zstd: frame-size out of allowed range")) "parallel bounds"))
+
+;; Rejects arbitrary malformed input without accepting incorrect output from a damaged real frame.
+(def- rejected-or-exact ((wire str) (s str)) -> bool
+  (match (z/decompress-limits wire (len s) 8388608) ((r/Err _) t) ((r/Ok p) (equal p s))))
+
+;; Exercises every single-bit flip of a checksummed frame, and every nonempty truncation.
+(def- damage ((wire str) (s str) (i i64)) -> bool
+  (if (fx>= i (fx* (len wire) 8)) t
+    (let* ((p (fxshr i 3)) (bit (fxshl 1 (fxand i 7)))
+           (changed (cat (sub wire 0 p) (bytes-byte (fxxor (byte wire p) bit)) (sub wire (fx+ p 1) (len wire)))))
+      (and (need (rejected-or-exact changed s) "damaged checksum or payload")
+           (need (or (fx= p 0) (not (fx= (fxand i 7) 0)) (rejected-or-exact (sub wire 0 p) s)) "truncated frame")
+           (damage wire s (fx+ i 1))))))
+
+;; Runs targeted corruption against frames produced from each level.
+(def- hostile-levels ((lv i64)) -> bool
+  (if (fx> lv 19) t
+    (let* ((s (payload (fxmod lv 6) 121 (fx+ lv 1))) (f (want-ok (z/compress-level s lv) "hostile fixture")))
+      (and (damage f s 0) (hostile-levels (fx+ lv 1))))))
+
+;; Detects accidental window and total-output limit bypasses on a tiny, high-expansion input.
+(def- bomb () -> bool
+  (let* ((s (payload 1 262145 10)) (f (want-ok (z/compress s) "bomb fixture")))
+    (and (need (want-err (z/decompress-limits f (fx- (len s) 1) 8388608) "compression: output exceeds limit") "output cap")
+         (need (rejected-or-exact f s) "full output cap")
+         (need (want-err (z/zstd-decompress-opts-par f 100 8388608 4) "compression: output exceeds limit") "parallel output cap"))))
+
+;; Keeps specialized compressor scratch vectors affine across calls without packaging them in a tuple.
+(z/def-comp-runner spin ((s str) (i i64)) -> i64
+  ((x z/CCtx) (hash !i32-vec) (scratch !u8-vec))
+  (fx= i 0) (fx+ (z/cctx-compressed-len x) (fx+ (i32-vec-ref hash 0) (u8-vec-ref scratch 0)))
+  (((x0 z/CCtx) (if (fx= (fxand i 7) 0) (z/compress-into-cctx! x s -1 0 3) x))
+   ((x1 z/CCtx) (z/compress-into-cctx-checksum! x0 s 0 (len s) (fx+ 1 (fxmod i 19)) (fx= (fxand i 1) 0)))
+   ((h1 !i32-vec) (i32-vec-set hash 0 (fxand i 255)))
+   ((s1 !u8-vec) (u8-vec-set scratch 0 (fxand i 255))))
+  (s (fx- i 1) x1 h1 s1))
+
+;; `ALLOC_BYTES` under --gc-stats must match at 0 and 400 mixed-level calls in the same binary.
+(def gc-probe ((n i64)) -> str
+  (let* ((s (cat (payload 0 131072 9987) (payload 1 131072 21) (payload 2 8000 31)))
+         ((x z/CCtx) (z/compress-into-cctx! (z/make-cctx 3) s 0 (len s) 3)))
+    (if (fx> (spin s n x (i32-vec-make 256 0) (u8-vec-make 256 0)) 0) "ZSTD_CCTX_ALLOC_OK" "FAIL")))
+
+;; Native-only regression: a frame of incompressible bytes just below the 64 MiB ceiling fits, and one byte more than fits
+;; is an error that hides the earlier frame.
+(def limit () -> str
+  (let* ((n 67107314) (s (noise-loop 0 (fx+ n 1) 77 (strbuf-new (fx+ n 8))))
+         ((a z/CCtx) (z/compress-into-cctx! (z/make-cctx 1) s 0 n 1))
+         (fit (and (fx= (z/cctx-compressed-len a) 67108864) (equal (z/cctx-err a) "")))
+         ((x z/CCtx) (z/compress-into-cctx! a s 0 (len s) 1))
+         (bad (want-err (z/compress-level s 1) (b/limit-message 67108864))))
+    (if (need (and fit bad (fx= (z/cctx-compressed-len x) 0) (equal (z/cctx-err x) (b/limit-message 67108864))) "64 MiB ceiling")
+      "ZSTD_COMPRESS_LIMIT_OK" "FAIL")))
+
+;; Places the same prefix just inside and just outside the encoder's 1 MiB window.
+(def- window-payload ((gap i64)) -> str
+  (let ((p (payload 0 29 1123)))
+    (cat p (payload 1 (fx- gap 29) 90) p (payload 1 9000 90))))
+
+;; Generates one pure oracle input per requested corpus index.
+(def oracle-input ((kind i64)) -> str
+  (case kind
+    ((0) "")
+    ((1) "a")
+    ((2) (payload 0 65537 17))
+    ((3) (payload 1 144001 77))
+    ((4) (payload 2 131073 7))
+    ((5) (payload 3 5601 2))
+    ((6) (payload 4 120201 1))
+    ((7) (cat (payload 5 65591 19) (payload 0 65537 71) (payload 5 65591 19)))
+    ((8) (window-payload 1048576))
+    (else (window-payload 1048577))))
+
+;; Emits a binary frame through the native runner's --raw interface for the live external oracle.
+(def oracle-encode ((level i64) (threads i64) (s str)) -> str
+  (if (fx> threads 0) (want-ok (z/zstd-compress-opts-par s level 4096 threads) "oracle parallel encoder")
+    (ctx-str (z/compress-into-cctx! (z/make-cctx 3) s 0 (len s) level))))
+
+;; Checks an externally emitted frame without exposing file I/O to the pure test module.
+(def oracle-decode ((wire str) (expected str)) -> str
+  (if (need (equal expected (want-ok (z/decompress wire) "oracle decoder")) "reference output") "ZSTD_ORACLE_OK" "FAIL"))
+
+;; Noise that occurs twice, 200,000 bytes apart, and noise with a period of 5,000 bytes. No byte of it compresses alone, so
+;; a matcher that skips noise too quickly finds neither. The size must stay near that of the first copy.
+(def- repeated-noise ((x z/CCtx) (lv i64)) -> z/CCtx
+  (if (fx> lv 19) x
+    (let* ((a (payload 0 200000 4242)) (s (cat a a)) (q (b/repeat-pattern (sub a 0 5000) 300000))
+           ((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) lv)) (n (z/cctx-compressed-len x1)) (ok1 (equal (want-ok (z/decompress (ctx-str x1)) "twice") s))
+           ((x2 z/CCtx) (z/compress-into-cctx! x1 q 0 (len q) lv)) (k (z/cctx-compressed-len x2)) (ok2 (equal (want-ok (z/decompress (ctx-str x2)) "period") q)))
+      (if (need (and ok1 ok2 (fx< n 240000) (fx< k 12000)) (cat "repeated noise L" (str lv) ": " (str n) " and " (str k))) (repeated-noise x2 (fx+ lv 1))
+        (error "repeated noise")))))
+
+;; Length k of the 42 match lengths of a first block, from 5 up, without `skip`: more codes than 32 table slots.
+(def- length-at ((k i64) (skip i64)) -> i64
+  (let ((m (if (fx< k 30) (fx+ 5 k) (vec-ref #(35 37 39 41 43 47 51 59 67 83 99 131) (fx- k 30))))) (if (fx= m skip) 5 m)))
+
+;; Length of match i in the second block: mostly `main`, sometimes the length that the first block lacks.
+(def- short-length ((i i64) (seed i64) (main i64) (skip i64)) -> i64
+  (let ((r (fxshr (lcg (fx+ seed (fx* i 7919))) 9)))
+    (cond ((fx= (fxmod i 40) 7) skip) ((fx< (fxmod r 10) 6) main) (t (fx+ 5 (fxmod (fxshr r 4) 30))))))
+
+;; Appends random bytes and the m bytes that start at p.
+(def- copy-of ((out !strbuf) (x i64) (p i64) (m i64)) -> !strbuf
+  (let* (((o1 !strbuf) (letters x (fx+ 2 (fxand (fxshr x 9) 3)) 256 out)) (d (fx- (strbuf-len o1) p))) (strbuf-push-backref! o1 d m)))
+
+;; First block: fresh bytes, each run copied once five steps later, so that every length occurs exactly. Lanes from 2048
+;; of `at` keep where the runs for the second block start.
+(def- first-part ((at !i32-vec) (out !strbuf) (k i64) (x i64) (n i64) (main i64) (skip i64) (seed i64)) -> str
+  (if (fx> (strbuf-len out) 130400) (second-part at (letters x (fx- 131072 (strbuf-len out)) 256 out) 0 (lcg x) n main skip seed)
+    (let* ((m1 (if (fx< k n) (fx+ 3 (short-length k seed main skip)) 0)) ((a1 !i32-vec) (i32-vec-set at (fxor 2048 (fxand k 2047)) (strbuf-len out)))
+           ((o1 !strbuf) (letters x m1 256 out)) ((a2 !i32-vec) (i32-vec-set a1 (fxand k 2047) (strbuf-len o1))) (y (lcg (fx+ x 77)))
+           ((o2 !strbuf) (letters y (fx+ 3 (length-at (fxmod (fx* k 11) 42) skip)) 256 o1)) (z (lcg (fx+ y 77))) (j (fx- k 5)))
+      (if (fx< j 0) (first-part a2 o2 (fx+ k 1) (lcg z) n main skip seed)
+        (let ((p (i32-vec-ref a2 (fxand j 2047)))) (first-part a2 (copy-of o2 z p (length-at (fxmod (fx* j 11) 42) skip)) (fx+ k 1) (lcg (fx+ z 99)) n main skip seed))))))
+
+;; Second block: n copies of runs from the first one.
+(def- second-part ((at !i32-vec) (out !strbuf) (i i64) (x i64) (n i64) (main i64) (skip i64) (seed i64)) -> str
+  (if (fx>= i n) (strbuf-to-str (letters x 120 256 out))
+    (let* ((j (fxmod (fx* i 97) n)) (p (i32-vec-ref at (fxor 2048 j)))) (second-part at (copy-of out x p (short-length j seed main skip)) (fx+ i 1) (lcg (fx+ x 55)) n main skip seed))))
+
+;; A block with 41 match length codes, then one of n sequences, below 256, that needs a table of its own.
+(def- crowded-tables ((n i64) (main i64) (skip i64) (seed i64)) -> str
+  (first-part (i32-vec-make 4096 0) (strbuf-new 140000) 0 (lcg (fx+ seed 99)) n main skip seed))
+
+;; Levels 1 to 4 keep the codes of the last table in a new one. When it had fewer slots than codes, the frames were corrupt
+;; or the encoder never returned, and garbage in the context changed later frames.
+(def- crowded ((x z/CCtx) (shapes (list (list i64)))) -> z/CCtx
+  (if (null shapes) x
+    (let* ((p (car shapes)) (s (crowded-tables (at p 0) (at p 1) (at p 2) (at p 3))))
+      (crowded (check-levels x s 1 4 (cat "crowded table " (str (at p 3)))) (cdr shapes)))))
+
+;; Appends for each 40-byte word its first n bytes and one wrong byte, for n from the full length down to 5.
+(def- stairs ((words str) (w i64) (n i64) (x i64) (out !strbuf)) -> !strbuf
+  (cond ((fx< n 5) out) ((fx>= w (len words)) (stairs words 0 (fx- n 1) x out))
+        (t (let* ((y (lcg x)) (e (fx+ w n)) (b (if (fx< e (len words)) (byte words e) 0)) ((o1 !strbuf) (strbuf-push-str! out (sub words w e))))
+             (stairs words (fx+ w 40) n y (strbuf-push-byte! o1 (fxxor b (fx+ 1 (fxmod (fxshr y 9) 255)))))))))
+
+;; Fills up to the next block boundary and `more` bytes beyond.
+(def- pad-letters ((out !strbuf) (x i64) (more i64)) -> !strbuf
+  (let ((n (fx- 131072 (fxand (strbuf-len out) 131071)))) (letters x (fx+ n more) 10 out)))
+
+;; Optimal levels list the matches of a whole block before several pricing passes. Here every position of the words has up
+;; to 36 matches of growing length, which use up the list area, and the ten-letter text after them still finds two per
+;; position. Those lists ran over the saved parse, and the next pass read wrong matches.
+(def- full-lists () -> str
+  (let* ((words (strbuf-to-str (letters 5 91040 256 (strbuf-new 91040)))) (run (b/repeat-byte 7 131072))
+         ((o1 !strbuf) (pad-letters (stairs words 0 40 9 (strbuf-new 2900000)) 11 131072)) (even (fx= (fxand (fxshr (strbuf-len o1) 17) 1) 0))
+         ((o2 !strbuf) (strbuf-push-str! (strbuf-push-str! o1 run) (if even "" run))))
+    (strbuf-to-str (letters 13 40032 10 (strbuf-push-str! o2 words)))))
+
+;; Appends n bytes of two values, of which the second one has probability odds/256.
+(def- two-letters ((x i64) (n i64) (odds i64) (out !strbuf)) -> !strbuf
+  (if (fx<= n 0) out (let ((y (lcg x))) (two-letters y (fx- n 1) odds (strbuf-push-byte! out (if (fx< (fxand (fxshr y 14) 255) odds) 98 97))))))
+
+;; Two-letter text, then copies of m bytes from its first half with two new ones between them: matches of almost every
+;; length, up to the end of the input.
+(def- binary-text ((x i64) (n i64) (odds i64) (m i64) (out !strbuf)) -> str
+  (let ((k (strbuf-len out)) (y (lcg x)) (half (fxshr n 1)))
+    (cond ((fx>= k n) (sub (strbuf-to-str out) 0 n))
+          ((fx= k 0) (binary-text y n odds m (two-letters x half odds out)))
+          (t (let ((q (fxmod (fxshr x 7) (fx- half m)))) (binary-text (lcg y) n odds m (strbuf-push-backref! (two-letters y 2 odds out) (fx- (fx+ k 2) q) m)))))))
+
+;; Binary text at one tree level each, as a slice with other bytes around it, after the same slice at another level.
+(def- binary-case ((x z/CCtx) (seed i64) (n i64) (lv0 i64) (lv i64)) -> z/CCtx
+  (let* ((a (lcg seed)) (s (binary-text a n (fx+ 20 (fxmod (fxshr a 8) 100)) (fx+ 56 (fxmod (fxshr a 16) 30)) (strbuf-new (fx+ n 400))))
+         (text (cat "abaab" s (if (fx= (fxand seed 1) 0) "" "bbbbbbbbabababab")))
+         ((x1 z/CCtx) (z/compress-into-cctx! (z/compress-into-cctx! x text 5 (fx+ n 5) lv0) text 5 (fx+ n 5) lv)))
+    (if (with-arena (check-context x1 s lv (cat "binary text " (str seed) " L" (str lv)))) x1 (error "binary text"))))
+
+;; Fills the match tables with large values once another level owns them. Each match finder must clear what it reads when
+;; it takes them over, so the frame still equals that of a new context. The optimal parser once read prices of nodes that
+;; it had not reached yet.
+(def- poisoned ((x z/CCtx) (s str) (lv i64)) -> z/CCtx
+  (if (fx> lv 19) x
+    (let* (((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) (if (fx< lv 13) 19 5))) (end (z/cctx-out-start x1))
+           ((x2 z/CCtx) (z/compress-into-cctx! (u8-vec-fill x1 (cc/tab-base) (fx- end (cc/tab-base)) 63) s 0 (len s) lv)))
+      (if (with-arena (check-context x2 s lv (cat "poisoned tables L" (str lv)))) (poisoned x2 s (fx+ lv 1)) (error "poisoned")))))
+
+
+;; Builds an input where a 4096-byte optimal parse window ends on a 2-byte repeat across the 128 KiB block boundary
+;; (levels 16-19 previously stored illegal `flen=2` in `offer!` and emitted an undecodable frame).
+(def- xs30 ((x i64)) -> i64
+  (let* ((a (fxxor x (fxshl (fxand x 65535) 13)))
+         (b (fxxor a (fxshr a 17)))
+         (c (fxxor b (fxshl (fxand b 33554431) 5))))
+    (fxand c 1073741823)))
+
+(def- xs-bytes ((x i64) (n i64) (out !strbuf)) -> !strbuf
+  (if (fx<= n 0) out (let ((y (xs30 x))) (xs-bytes y (fx- n 1) (strbuf-push-byte! out (fxand (fxshr y 8) 255))))))
+
+(def- short-tail-end ((idx i64)) -> i64
+  (cond ((fx= idx 581) 4084) ((fx= idx 582) 4095) (t (fx+ 12 (fx* idx 7)))))
+
+(def- short-tail-chunks ((r str) (t2 str) (step i64) (x i64) (out !strbuf)) -> !strbuf
+  (if (fx>= step 583) out
+    (let* ((idx (fxmod (fx* step 197) 583))
+           (b (short-tail-end idx))
+           (a (if (fx> b 23) (fx- b 23) 0))
+           ((o1 !strbuf) (strbuf-push-str! out (sub r a b)))
+           (x1 (xs30 x))
+           ((o2 !strbuf) (if (and (fx>= idx 576) (fx< idx 582))
+                           (strbuf-push-str! (strbuf-push-str! (xs-bytes x1 (fx- 4094 b) o1) (sub r 4094 4095)) t2)
+                           o1)))
+      (short-tail-chunks r t2 (fx+ step 1) (xs30 x1) (xs-bytes (xs30 x1) 5 o2)))))
+
+(def- short-tail-win ((base str) (i i64) (x i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i 60) out
+    (let* ((y (xs30 x)) (q (fx+ 10 (fxmod (fxshr y 8) 1390)))
+           ((o1 !strbuf) (strbuf-push-str! out (sub base q (fx+ q 22)))))
+      (short-tail-win base (fx+ i 1) (xs30 y) (xs-bytes (xs30 y) 8 o1)))))
+
+(def- short-tail-rep ((seed i64)) -> str
+  (let* ((r (strbuf-to-str (xs-bytes (fx+ seed 101) 4095 (strbuf-new 4095))))
+         (t2 (strbuf-to-str (xs-bytes (fx+ seed 202) 2 (strbuf-new 2))))
+         ((o0 !strbuf) (xs-bytes (fx+ seed 303) 1500 (strbuf-new 140000)))
+         ((o1 !strbuf) (short-tail-chunks r t2 0 (fx+ seed 404) o0))
+         (pad-n (fx- (fx- 131072 4096) (fx+ (strbuf-len o1) 1803)))
+         (base (strbuf-to-str (xs-bytes (fx+ seed 505) (if (fx> pad-n 0) pad-n 0) o1)))
+         ((o2 !strbuf) (short-tail-win base 0 (fx+ seed 606) (strbuf-push-str! (strbuf-new 140000) base)))
+         ((o3 !strbuf) (strbuf-push-str! (strbuf-push-str! (xs-bytes (fx+ seed 707) 3 o2) r) t2)))
+    (strbuf-to-str (xs-bytes (fx+ seed 808) 4000 o3))))
+
+;; Builds a 1 MiB zero-dominated sparse buffer (1 non-zero byte every 1..1000 bytes). `trim-parse!` must apply the
+;; 1-bit-per-literal Huffman floor so levels 12-19 keep sequences instead of blowing up >25x to ~131 KiB.
+(def- sparse-zeros-loop ((x i64) (n i64) (out !strbuf)) -> str
+  (let ((k (strbuf-len out)))
+    (if (fx>= k n) (sub (strbuf-to-str out) 0 n)
+      (let* ((y (lcg x))
+             (gap (fx+ 1 (fxmod (fxshr y 10) 1000)))
+             (rem (fx- n (fx+ k 1)))
+             (run (if (fx< gap rem) gap rem))
+             ((o1 !strbuf) (strbuf-push-byte! out (fx+ 1 (fxmod (fxshr x 10) 3)))))
+        (sparse-zeros-loop y n (if (fx> run 0) (strbuf-push-str! o1 (b/repeat-byte 0 run)) o1))))))
+
+(def- sparse-ratio-ok? ((x z/CCtx) (s str) (lv i64) (cap i64)) -> z/CCtx
+  (let* (((x1 z/CCtx) (z/compress-into-cctx! x s 0 (len s) lv))
+         (clen (z/cctx-compressed-len x1)))
+    (if (and (fx<= clen cap) (with-arena (check-context x1 s lv (cat "sparse-zeros L" (str lv)))))
+      x1
+      (error (cat "sparse-zeros L" (str lv) " len=" (str clen) " cap=" (str cap))))))
+
+;; Isolates the compression corpus sweep so its context does not stay live during parallel execution.
+(def- scan-cases () -> bool
+  (let* (((x z/CCtx) (small-sweep (z/make-cctx 3) 0))
+         ((x1 z/CCtx) (boundary-sweep x (list 131071 131072 131073 262144 1048575 1048576 1048577)))
+         ((x3 z/CCtx) (check-levels x1 (many-seqs 0 (strbuf-new 65536)) 1 19 "many sequences"))
+         ((x4 z/CCtx) (carryover x3))
+         ((x5 z/CCtx) (reuse-fuzz x4 0 400 20261226))
+         ;; The first frame of the second run once ended a block with a two-byte match at level 15.
+         ((x6 z/CCtx) (repeated-noise (mixed-fuzz (mixed-fuzz x5 0 200 1) 0 40 3179791790) 1))
+         ;; The first shape gave corrupt frames at levels 1 to 4, and the second one never finished at levels 2 to 4.
+         ((x7 z/CCtx) (crowded x6 (list (list 223 39 13 16) (list 239 140 13 108) (list 247 90 13 48))))
+         ((x8 z/CCtx) (check-levels x7 (full-lists) 19 19 "full match lists"))
+         ;; The end of the first text once made level 19 read past it.
+         ((x9 z/CCtx) (binary-case (binary-case x8 25 120000 16 19) 24 140000 19 17))
+         ((xa z/CCtx) (poisoned x9 (grow 11 133000 2 (strbuf-new 142000)) 1))
+         ((xb z/CCtx) (check-levels (check-levels xa (short-tail-rep 2) 16 19 "short-tail-rep 2") (short-tail-rep 3) 16 19 "short-tail-rep 5"))
+         (sp (sparse-zeros-loop 7 1048576 (strbuf-new 1048576)))
+         ((xc z/CCtx) (sparse-ratio-ok? (sparse-ratio-ok? (sparse-ratio-ok? xb sp 12 10000) sp 16 10000) sp 19 10000)))
+    (fx> (z/cctx-compressed-len xc) 0)))
+
+;; Runs the differential, reuse, parallel and hostile cases in all native and WASI modes.
+(def main () -> str
+  (let ((s (cat (payload 2 200000 8) (payload 0 100000 8) (payload 5 90000 8) (payload 4 130001 8))))
+    (if (and (scan-cases)
+             (api-contract) (cctx-contract) (slice-reuse (list 1 3 4 7 10 16)) (long-matches 1) (checksum) (par-contract)
+             (par-levels s 65536 (list 0 1 2 3 5 9 10 15 19)) (par-levels s 4096 (list 1 7 19))
+             (par-levels s 262144 (list 0 3 12)) (hostile-levels 0) (bomb))
+      "ALL_TESTS_PASSED zstd_compress" "FAIL zstd_compress")))

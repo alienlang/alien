@@ -1,0 +1,98 @@
+;;; Corpora and an independent sequence replay for the Zstandard encoder tests.
+(module zstd_opt_frame
+  (export corpus corpus-names seqs-ok? reps-after)
+  (import compress.zstd_cctx :as c)
+
+  ;; Fields of sequence i of the last parsed block: literal length, offset value and match length.
+  (def- seq-at ((ws &u8-vec) (i i64)) -> (values i64 i64 i64)
+    (let ((w (u8-vec-u64-at ws (fx+ (c/seq-base) (fxshl i 3)))))
+      (values (c/seq-ll w) (fx+ (fxshl 1 (c/seq-oc w)) (c/seq-ovx w)) (fx+ (c/seq-ml1 w) 3))))
+
+  ;; Distance that offset value ov selects after ll literals (RFC 8878 Section 3.1.1.5).
+  (def- distance ((ov i64) (ll i64) (r1 i64) (r2 i64) (r3 i64)) -> i64
+    (let ((rank (if (fx> ll 0) ov (fx+ ov 1))))
+      (cond ((fx> ov 3) (fx- ov 3)) ((fx= rank 1) r1) ((fx= rank 2) r2) ((fx= rank 3) r3) (t (fx- r1 1)))))
+
+  ;; Replays sequences i..n over s from position p, checking lengths, window, repeat codes, literals and every matched
+  ;; byte. Returns the covered end, or -1 for a parse that a decoder would reject or decode differently.
+  (def- replay ((ws &u8-vec) (s str) (i i64) (n i64) (p i64) (lit i64) (lo i64) (win i64) (r1 i64) (r2 i64) (r3 i64)) -> i64
+    (if (fx>= i n) p
+      (bind ((ll i64) (ov i64) (ml i64)) (seq-at ws i)
+        (let* ((q (fx+ p ll)) (rank (if (fx> ll 0) ov (fx+ ov 1))) (d (distance ov ll r1 r2 r3)))
+          (if (or (fx< ll 0) (fx< ov 1) (fx< ml 3) (fx< d 1) (fx> d win) (fx< (fx- q d) lo) (fx> (fx+ q ml) (len s))
+                  (not (same-lits? ws lit s p ll)) (not (same-bytes? s q (fx- q d) ml))) -1
+            (replay ws s (fx+ i 1) n (fx+ q ml) (fx+ lit ll) lo win d (if (fx= rank 1) r2 r1) (if (fx<= rank 2) r3 r2)))))))
+
+  ;; Compares n gathered literals at lit with the input at p.
+  (def- same-lits? ((ws &u8-vec) (lit i64) (s str) (p i64) (n i64)) -> bool
+    (cond ((fx<= n 0) t) ((fx= (u8-vec-ref ws lit) (byte s p)) (same-lits? ws (fx+ lit 1) s (fx+ p 1) (fx- n 1))) (t nil)))
+
+  ;; Compares n bytes at p and q.
+  (def- same-bytes? ((s str) (p i64) (q i64) (n i64)) -> bool
+    (cond ((fx>= n 8) (if (u64= (bytes-u64-at s p) (bytes-u64-at s q)) (same-bytes? s (fx+ p 8) (fx+ q 8) (fx- n 8)) nil))
+          ((fx<= n 0) t)
+          (t (if (fx= (byte s p) (byte s q)) (same-bytes? s (fx+ p 1) (fx+ q 1) (fx- n 1)) nil))))
+
+  ;; True when the last parse exactly covers s[pos..bend) under repeats (r1, r2, r3) and its literals add up.
+  (def seqs-ok? ((ws &u8-vec) (s str) (lo i64) (pos i64) (bend i64) (win i64) (r1 i64) (r2 i64) (r3 i64)) -> bool
+    (let* ((n (c/cctx-nseq ws)) (e (replay ws s 0 n pos (c/lit-base) lo win r1 r2 r3)) (rest (fx- bend e)))
+      (and (fx>= e 0) (fx>= rest 0) (fx= (fx+ (matched ws 0 n 0) (c/cctx-lit-len ws)) (fx- bend pos))
+           (same-lits? ws (fx+ (c/lit-base) (fx- (c/cctx-lit-len ws) rest)) s e rest))))
+
+  ;; Sum of the match lengths of sequences i..n.
+  (def- matched ((ws &u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (bind ((_l i64) (_o i64) (ml i64)) (seq-at ws i) (matched ws (fx+ i 1) n (fx+ acc ml)))))
+
+  ;; Repeat offsets after sequences i..n, starting from (r1 r2 . r3).
+  (def reps-after ((ws &u8-vec) (i i64) (n i64) (r (pair i64 (pair i64 i64)))) -> (pair i64 (pair i64 i64))
+    (if (fx>= i n) r
+      (bind ((ll i64) (ov i64) (_m i64)) (seq-at ws i)
+        (let* ((rank (if (fx> ll 0) ov (fx+ ov 1))) (a (car r)) (b (cadr r)) (e (cddr r)) (d (distance ov ll a b e)))
+          (reps-after ws (fx+ i 1) n (cons d (cons (if (fx= rank 1) b a) (if (fx<= rank 2) e b))))))))
+
+  ;; Names of the six corpora, matching the generators of bench/zstd.
+  (def corpus-names () -> (list str) (list "source" "json" "int64" "huff" "match" "binary"))
+
+  ;; Appends one record of a text corpus.
+  (def- record ((kind str) (i i64)) -> str
+    (let ((h (fxand (fx+ (fx* i 2654435761) (if (equal kind "json") 17 97)) 65535)))
+      (cond
+        ((equal kind "json")
+         (cat "{\"ts\":" (str (fx+ 1700000000 i)) ",\"svc\":\""
+              (at #("edge-gw" "auth-api" "billing" "search-idx" "media-cdn" "metrics" "ingest" "router") (fxand h 7))
+              "\",\"region\":\"" (at #("us-east-1" "us-west-2" "eu-west-1" "ap-south-1") (fxand (fxshr h 3) 3))
+              "\",\"status\":" (at #("200" "200" "200" "201" "204" "304" "404" "503") (fxand (fxshr h 5) 7))
+              ",\"lat_us\":" (str (fx+ 120 (fxand (fxshr h 8) 255))) ",\"bytes\":" (str (fx* (fx+ 1 (fxand i 63)) 64))
+              ",\"req\":\"req-" (str (fxand (fx* i 131) 99999)) "\"}\n"))
+        ((equal kind "match")
+         (cat "RECORD_HDR|cluster=prod-east-04|service=storage-shard-019|schema=v12|flags=0x0000001f|seq=" (str i)
+              "|payload=0000000000000000aaaaaaaaaaaaaaaa1111111111111111bbbbbbbbbbbbbbbb|\n"))
+        (t (let ((m (at #("air_opt" "be_x64" "zstd_seq" "parquet" "http_h2" "tls_hs" "db_wal" "ml_plan") (fxand h 7))))
+             (cat ";; " m " step " (str i) ": branchless fold and bounds check\n(def- " m "-step-" (str (fxand i 255)) " ((x "
+                  (at #("i64" "u64" "str" "u8-vec" "i64-vec" "bool" "f64" "list") (fxand (fxshr h 6) 7))
+                  ") (n i64) (acc i64)) -> i64\n  (let* ((k (" (at #("fx+" "fx-" "fxand" "fxor" "fxshl" "fxshr" "u64-and" "u64-shr")
+                  (fxand (fxshr h 3) 7)) " n " (str (fxand (fxshr h 9) 63)) ")))\n    (if (fx<= n 0) k (" m "-step-"
+                  (str (fxand (fx+ i 1) 255)) " x (fx- n 1) k))))\n\n"))))))
+
+  ;; Fills a text corpus with whole records and cuts it at n bytes.
+  (def- text ((kind str) (n i64) (i i64) (out !strbuf)) -> str
+    (if (fx>= (strbuf-len out) n) (sub (strbuf-to-str out) 0 n) (text kind n (fx+ i 1) (strbuf-push-str! out (record kind i)))))
+
+  ;; Fills the numeric columns, the skewed 24-letter text or uniform random bytes from one linear generator.
+  (def- noise ((kind str) (n i64) (i i64) (x i64) (out !strbuf)) -> str
+    (if (fx>= (strbuf-len out) n) (sub (strbuf-to-str out) 0 n)
+      (let* ((x1 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)) (r (fxand (fxshr x1 16) 255)))
+        (cond
+          ((equal kind "int64")
+           (let ((v (if (fx= (fxand i 63) 0) (fx* i 1000) (fx+ x (fx- (fxand (fx* (fx+ i 7) 1103515245) 511) 200)))))
+             (noise kind n (fx+ i 1) v (strbuf-push-u64! out v))))
+          ((equal kind "binary") (noise kind n (fx+ i 1) x1 (strbuf-push-byte! out r)))
+          (t (noise kind n (fx+ i 1) x1
+                    (strbuf-push-byte! out (cond ((fx< r 70) 101) ((fx< r 120) 116) ((fx< r 155) 97) ((fx< r 182) 111)
+                                                 ((fx< r 204) 105) ((fx< r 222) 110) ((fx< r 236) 115)
+                                                 (t (fx+ 97 (fxmod (fxshr x1 8) 24)))))))))))
+
+  ;; Builds n bytes of a named corpus.
+  (def corpus ((kind str) (n i64)) -> str
+    (if (or (equal kind "source") (equal kind "json") (equal kind "match")) (text kind n 0 (strbuf-new (fx+ n 512)))
+      (noise kind n 0 (if (equal kind "int64") 1000000 123456789) (strbuf-new (fx+ n 16))))))

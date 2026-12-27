@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Zstandard compression, levels 1 to 19:** `z/compress`, `z/compress-level` and the reusable `z/CCtx` now encode complete
+  RFC 8878 frames in pure Alien, with Huffman literals, FSE sequence tables, repeated tables and raw or RLE fallback at
+  every level. Levels 1 to 3 use hash tables, 4 to 12 hash buckets with lookahead, and 13 to 19 rows and binary trees
+  with an optimal parser from level 16. Level 0 and negative levels select 3. A warm context allocates nothing per frame
+  at `-O1` and `-O2`; `-Os` still boxes 64-bit stores.
+  The Huffman and FSE writers below now work on that shared context.
+  `z/zstd-compress-par` and its variants use the same encoder, so their output bytes change and levels up to 19 are
+  accepted. Decoder code is unchanged.
 - The native, duplex, and plugin audio shim suites no longer check in C test bridges. Their kernel
   wrappers, platform mocks, and race pthreads now run in Pure-Alien `--lib` bridges, with Typed
   Alien-S atomics keeping cross-thread flags visible to ThreadSanitizer. Each runner generates only

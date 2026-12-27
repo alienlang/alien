@@ -1,0 +1,98 @@
+#!/usr/bin/env alien-run
+;;; Decodes frames of the level 1 to 3 Zstandard compressor with the reference zstd command line tool.
+;;; Usage: run_zstd_comp_fast_oracle.aln [zstd]; prints [SKIP] when no zstd is installed.
+(import compress.zstd_comp :as zc)
+(import compress.zstd_cctx :as c)
+(import zstd :as z)
+(import result :as res)
+(import sh :as sh)
+
+;; Advances a 31-bit linear congruential generator.
+(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Appends one unit of corpus `kind`: source text, JSON logs, delta-coded integers, long repeats, sparse integers or
+;; skewed letters. These follow the generators in bench/zstd/run_bench.aln.
+(def- unit ((kind i64) (i i64) (x i64) (out !strbuf)) -> !strbuf
+  (let ((h (fxand (fx+ (fx* i 2654435761) 97) 65535)))
+    (case kind
+      ((0) (strbuf-push-str! out (cat "(def- " (at #("air_opt" "be_x64" "zstd_seq" "tls_hs") (fxand h 3)) "-step-" (str (fxand i 255))
+                                      " ((x i64) (n i64)) -> i64\n  (if (fx<= n 0) x (fx+ n " (str (fxshr h 9)) ")))\n\n")))
+      ((1) (strbuf-push-str! out (cat "{\"ts\":" (str (fx+ 1700000000 i)) ",\"svc\":\"" (at #("edge-gw" "auth-api" "billing" "ingest") (fxand h 3))
+                                      "\",\"status\":" (str (fx+ 200 (fxand (fxshr h 5) 7))) ",\"lat_us\":" (str (fx+ 120 (fxshr h 8))) "}\n")))
+      ((2) (strbuf-push-u64! out (fx+ (fx* i 300) (fxand (fxshr x 9) 511))))
+      ((3) (strbuf-push-str! out (cat "RECORD_HDR|cluster=prod-east-04|service=storage-shard-019|schema=v12|seq=" (str i)
+                                      "|payload=0000000000000000aaaaaaaaaaaaaaaa1111111111111111bbbbbbbbbbbbbbbb|\n")))
+      ((4) (strbuf-push-u64! out (fx* (fx+ i 1) 2654435761)))
+      (else (strbuf-push-byte! out (fx+ 97 (at #(4 19 0 14 4 8 13 4 18 4 19 0 4 1 22 9) (fxand (fxshr x 12) 15))))))))
+
+;; Grows a corpus to n bytes.
+(def- corpus ((kind i64) (n i64) (i i64) (x i64) (out !strbuf)) -> str
+  (if (fx>= (strbuf-len out) n) (sub (strbuf-to-str out) 0 n) (corpus kind n (fx+ i 1) (rnd x) (unit kind i x out))))
+
+;; n incompressible bytes.
+(def- noise ((n i64) (x i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (noise (fx- n 1) (rnd x) (strbuf-push-byte! out (fxand (fxshr x 11) 255)))))
+
+;; Requires that both the reference tool and the in-tree decoder restore the input.
+(def- agree ((zstd str) (label str) (frame str) (plain str)) -> i64 (!fs-ro !exec)
+  (let* ((r (sh/exec-timeout 60 nil (list zstd "-dcq") frame))
+         (own (match (z/decompress frame) ((res/Ok got) (equal got plain)) ((res/Err _) nil))))
+    (cond ((not (fx= (at r 0) 0)) (error (cat label ": zstd rejected the frame: " (at r 2))))
+          ((not (equal (at r 1) plain)) (error (cat label ": zstd decoded different bytes")))
+          ((not own) (error (cat label ": the in-tree decoder failed")))
+          (t 1))))
+
+;; Copies the last frame out of a context.
+(def- frame-of ((x &u8-vec)) -> str (bytes-from-tvec (c/cctx-output x) 0 (c/cctx-compressed-len x)))
+
+;; Compresses s at one level with or without a checksum.
+(def- frame ((s str) (level i64) (ck bool)) -> str
+  (let (((x !u8-vec) (zc/compress-into-cctx-checksum! (zc/make-cctx level) s 0 (len s) level ck))) (frame-of x)))
+
+;; Checks levels 1 to 3 with the checksum off and on; returns the number of frames.
+(def- levels ((zstd str) (label str) (s str) (level i64) (n i64)) -> i64 (!fs-ro !exec)
+  (if (fx> level 3) n
+    (progn (agree zstd (cat label " level " (str level)) (frame s level nil) s)
+           (agree zstd (cat label " level " (str level) " with checksum") (frame s level t) s)
+           (levels zstd label s (fx+ level 1) (fx+ n 2)))))
+
+;; Runs six corpora at 1 MiB and 4 MiB.
+(def- corpora ((zstd str) (kind i64) (n i64)) -> i64 (!fs-ro !exec)
+  (if (fx> kind 5) n
+    (let ((s (corpus kind 4194304 0 7 (strbuf-new 4200000))))
+      (corpora zstd (fx+ kind 1) (levels zstd (cat "corpus " (str kind) " 4 MiB") s 1
+                                         (levels zstd (cat "corpus " (str kind) " 1 MiB") (sub s 0 1048576) 1 n))))))
+
+;; Copies just outside the 1 MiB window, and a frame past 16 MiB.
+(def- edges ((zstd str) (n i64)) -> i64 (!fs-ro !exec)
+  (let* ((p (noise 65536 9 (strbuf-new 65536))) (zeros (bytes-from-tvec (u8-vec-make 1048576 0) 0 1048576)) (j (corpus 1 4194304 0 7 (strbuf-new 4200000))))
+    (->> n
+      (levels zstd "copy outside the window" (cat p zeros p) 1)
+      (levels zstd "frame over 16 MiB" (cat j p j zeros j p j j) 1))))
+
+;; Appends count random frames and their contents. zstd decodes the whole concatenation in one run.
+(def- fuzz-batch! ((c !u8-vec) (base str) (i i64) (count i64) (x i64) (big bool) (frames !strbuf) (plain !strbuf)) -> (pair str str)
+  (if (fx>= i count) (cons (strbuf-to-str frames) (strbuf-to-str plain))
+    (let* ((n (fxmod (fxshr x 8) (if big 400000 1500))) (y (rnd x)) (z1 (rnd y)) (cut (fxmod (fxshr y 8) (fx+ n 1)))
+           (a (fxmod (fxshr z1 6) (fx- (len base) n))) (b1 (fxmod (fxshr (rnd z1) 6) (fx- (len base) n)))
+           (s (cat (sub base a (fx+ a cut)) (sub base b1 (fx+ b1 (fx- n cut)))))
+           ((c1 !u8-vec) (zc/compress-into-cctx-checksum! c s 0 n (fx+ 1 (fxmod i 3)) (fx= (fxand i 1) 0))) (fr (frame-of c1)))
+      (fuzz-batch! c1 base (fx+ i 1) count (rnd (fx+ x i)) big (strbuf-push-str! frames fr) (strbuf-push-str! plain s)))))
+
+;; 12,000 small frames and 120 multi-block frames cut from mixed corpora, all through one context each.
+(def- fuzz ((zstd str)) -> i64 (!fs-ro !exec)
+  (let* ((base (cat (corpus 1 300000 0 3 (strbuf-new 310000)) (noise 200000 5 (strbuf-new 200000)) (corpus 0 300000 0 3 (strbuf-new 310000))
+                    (corpus 2 200000 0 3 (strbuf-new 210000)) (corpus 5 200000 0 3 (strbuf-new 210000))))
+         (small (fuzz-batch! (zc/make-cctx 1) base 0 12000 11 nil (strbuf-new 9000000) (strbuf-new 9000000)))
+         (large (fuzz-batch! (zc/make-cctx 1) base 0 120 12 t (strbuf-new 30000000) (strbuf-new 30000000))))
+    (agree zstd "small frames" (car small) (cdr small))
+    (agree zstd "multi-block frames" (car large) (cdr large))
+    12120))
+
+;; Runs every group against the installed zstd.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (let* ((args (cdr (sys-argv))) (zstd (if (null args) (sh/which "zstd") (car args))))
+    (if (null zstd) (progn (print "[SKIP] zstd compressor oracle: zstd not found") 0)
+      (let* ((n (edges zstd (corpora zstd 0 0))) (m (fuzz zstd)))
+        (print (cat "ZSTD_COMP_FAST_ORACLE_OK " (str n) " frames, " (str m) " fuzz frames"))
+        0))))

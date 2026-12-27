@@ -1,0 +1,152 @@
+;;; Round-trip, reuse and window tests for Zstandard levels 4 to 9 (compress.zstd_comp_lazy behind the frame encoder).
+(import compress.zstd_comp_lazy :as lz)
+(import compress.zstd_comp :as zc)
+(import compress.zstd_cctx :as c)
+(import compress_bytes :as b)
+(import zstd :as z)
+(import crypto :as crypto)
+(import result :as r)
+(import zstd_opt_frame :as fr)
+
+;; Copies the last frame out of a context.
+(def- frame-of ((x &u8-vec)) -> str (bytes-from-tvec (c/cctx-output x) 0 (c/cctx-compressed-len x)))
+
+;; Encodes s[lo..hi) with a new context.
+(def- slice-frame ((level i64) (s str) (lo i64) (hi i64)) -> str
+  (let (((x !u8-vec) (zc/compress-into-cctx! (zc/make-cctx level) s lo hi level))) (frame-of x)))
+
+;; Encodes a whole string with a new context.
+(def one-frame ((level i64) (s str)) -> str (slice-frame level s 0 (len s)))
+
+;; Match tables for frames of n bytes at a level, with the frame begun.
+(def- begun ((level i64) (n i64)) -> !u8-vec
+  (lz/lazy-begin-frame! (lz/lazy-init! (c/cctx-new 64 (lz/lazy-tab-bytes level n)) level n t) 0 n))
+
+;; Decodes with an output limit of 64 MiB and compares with the original.
+(def- decodes-to? ((wire str) (want str)) -> bool
+  (match (z/decompress wire) ((r/Ok got) (equal got want)) ((r/Err _) nil)))
+
+;; Next state of the test generator.
+(def- rnd ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Appends `n` bytes drawn from an alphabet of `k` symbols.
+(def- push-noise ((out !strbuf) (x i64) (n i64) (k i64)) -> !strbuf
+  (if (fx<= n 0) out (let ((y (rnd x))) (push-noise (strbuf-push-byte! out (fxmod (fxshr y 12) k)) y (fx- n 1) k))))
+
+;; Mixes noise, short and long back references and runs until `n` bytes exist.
+(def- mix ((out !strbuf) (x i64) (n i64)) -> str
+  (let ((have (strbuf-len out)))
+    (if (fx>= have n) (sub (strbuf-to-str out) 0 n)
+      (let* ((y (rnd x)) (v (rnd y)) (kind (fxand (fxshr y 16) 7)) (m (fx+ 1 (fxand (fxshr v 14) 63))) (d (fx+ 1 (fxmod (fxshr v 8) (fx+ have 1)))))
+        (cond
+          ((or (fx= have 0) (fx= kind 0)) (mix (push-noise out v m 256) v n))
+          ((fx< kind 3) (mix (push-noise out v (fxand m 15) (fx+ 2 (fxand (fxshr y 20) 30))) v n))
+          ((fx= kind 3) (mix (strbuf-push-backref! out 1 (fxshl m 2)) v n))
+          (t (mix (strbuf-push-backref! out (if (fx> d have) have d) (if (fx= kind 4) (fxshl m 4) (fx+ 3 (fxand m 15)))) v n)))))))
+
+;; Deterministic mixed input of `n` bytes.
+(def mixed ((seed i64) (n i64)) -> str (mix (strbuf-new (fx+ n 64)) seed n))
+
+;; Sizes for fuzz case `i`: mostly small, with some frames over one and two blocks.
+(def- case-size ((i i64) (x i64)) -> i64
+  (let ((y (fxshr x 6)))
+    (cond ((fx= (fxmod i 97) 0) (fx+ 131000 (fxmod y 150000))) ((fx= (fxmod i 7) 0) (fx+ 500 (fxmod y 12000))) (t (fx+ 1 (fxmod y 700))))))
+
+;; Round-trips cases i..n of one level through a reused context. Frames start at varying offsets, and every eighth is
+;; compared with a new context.
+(def- fuzz-level ((x !u8-vec) (level i64) (i i64) (n i64) (seed i64)) -> i64
+  (if (fx>= i n) -1
+    (let* ((s (mixed seed (case-size i seed))) (hi (len s)) (lo (b/min-size (fxmod i 40) (fx- hi 1)))
+           ((x1 !u8-vec) (zc/compress-into-cctx! x s lo hi level)) (wire (frame-of x1)))
+      (if (or (not (decodes-to? wire (sub s lo hi))) (and (fx= (fxand i 7) 0) (not (equal wire (slice-frame level s lo hi))))) i
+        (fuzz-level x1 level (fx+ i 1) n (rnd (fx+ seed i)))))))
+
+;; Runs `n` cases at every level. Returns "" or the first failure.
+(def fuzz ((level i64) (n i64) (seed i64)) -> str
+  (if (fx> level 12) ""
+    (let ((bad (fuzz-level (zc/make-cctx level) level 0 n (fx+ seed level))))
+      (if (fx< bad 0) (fuzz (fx+ level 1) n seed) (cat "level " (str level) " case " (str bad))))))
+
+;; Round-trips one input at levels `level` to 9.
+(def- all-levels? ((level i64) (s str)) -> bool
+  (cond ((fx> level 12) t) ((decodes-to? (one-frame level s) s) (all-levels? (fx+ level 1) s)) (t nil)))
+
+;; Round-trips every length from `n` up to 700 at one level, which crosses the tail-scan and wide-load limits.
+(def- all-sizes? ((s str) (n i64)) -> bool
+  (cond ((fx> n 700) t) ((decodes-to? (one-frame (fx+ 4 (fxmod n 6)) (sub s 0 n)) (sub s 0 n)) (all-sizes? s (fx+ n 1))) (t nil)))
+
+;; Number of sequences in the first block of a string, or -1 when they do not reproduce it.
+(def- nseq-of ((level i64) (s str)) -> i64
+  (let* ((n (len s)) (e (b/min-size n 131072)) ((x !u8-vec) (lz/lazy-block! (begun level n) s 0 n 0 e)))
+    (if (fr/seqs-ok? x s 0 0 e (lz/lazy-window level) 1 4 8) (c/cctx-nseq x) -1)))
+
+;; Replays every block of a string against the decoder's rules, with matches limited to the level's window.
+(def- blocks-ok? ((x !u8-vec) (level i64) (s str) (pos i64) (r1 i64) (r2 i64) (r3 i64)) -> bool
+  (let* ((n (len s)) (e (b/min-size n (fx+ pos 131072))) ((x1 !u8-vec) (lz/lazy-block! x s 0 n pos e)) (k (c/cctx-nseq x1)))
+    (cond ((not (fr/seqs-ok? x1 s 0 pos e (lz/lazy-window level) r1 r2 r3)) nil) ((fx= e n) t)
+          (t (let* ((rp (fr/reps-after x1 0 k (cons r1 (cons r2 r3)))) (d (lz/lazy-rep x1 2)))
+             ;; The parser must know the offsets of the decoder, except for a third one that it gave up as 0.
+             (and (fx= (lz/lazy-rep x1 0) (car rp)) (fx= (lz/lazy-rep x1 1) (cadr rp)) (or (fx= d 0) (fx= d (cddr rp)))
+                  (blocks-ok? x1 level s e (car rp) (cadr rp) (cddr rp))))))))
+
+;; Undoing a block restores the repeat offsets it started with.
+(def- undo-ok? ((s str)) -> bool
+  (let* ((n (len s)) ((x !u8-vec) (lz/lazy-block! (begun 6 n) s 0 n 0 n)) (moved (not (fx= (lz/lazy-rep x 0) 1)))
+         ((x1 !u8-vec) (lz/lazy-undo-reps! x)))
+    (and moved (fx= (lz/lazy-rep x1 0) 1) (fx= (lz/lazy-rep x1 1) 4) (fx= (lz/lazy-rep x1 2) 8))))
+
+;; Frames that start inside periodic data at every level: the bytes before a frame also match, and no match may use them.
+(def- slices-ok? ((level i64) (k i64) (s str)) -> bool
+  (cond
+    ((fx> level 12) t)
+    ((fx>= k 40) (slices-ok? (fx+ level 1) 0 s))
+    ((decodes-to? (slice-frame level s (fx+ 900 k) (len s)) (sub s (fx+ 900 k) (len s))) (slices-ok? level (fx+ k 1) s))
+    (t nil)))
+
+;; Long runs and short periods: matches overlap their source and cross block boundaries.
+(def- periodic? ((k i64) (seed str)) -> bool
+  (cond ((fx> k 9) t) ((all-levels? 4 (b/repeat-pattern (sub seed 0 (at #(1 2 3 4 5 7 8 13 64 700) k)) 300001)) (periodic? (fx+ k 1) seed)) (t nil)))
+
+;; Repeats a block of incompressible data beyond the 2 MiB and 4 MiB windows, then once more inside them.
+(def- far-input ((n i64)) -> str
+  (let ((a (mixed 7 65536)) (noise (strbuf-to-str (push-noise (strbuf-new n) 99 n 256)))) (cat a noise a (sub noise 0 100000) a)))
+
+;; Checks one named condition.
+(def- check ((name str) (ok bool) (rest str)) -> str (if ok rest (cat "FAIL " name)))
+
+;; Round-trips a frame larger than 16 MiB, where 24-bit table positions wrap.
+(def wrap-main ((level i64)) -> str
+  (let* ((s (b/repeat-pattern (mixed 41 3000001) 17900000)))
+    (if (decodes-to? (one-frame level s) s) "ZSTD_COMP_LAZY_WRAP_OK" "FAIL wrap")))
+
+;; Appends fuzz cases i..n of every level to parallel plain and wire buffers.
+(def- oracle-loop ((i i64) (n i64) (x i64) (plain !strbuf) (wire !strbuf)) -> str
+  (if (fx>= i n) (let ((p (strbuf-to-str plain))) (cat (bytes-u32 (len p)) p (strbuf-to-str wire)))
+    (let ((s (mixed x (case-size i x))))
+      (oracle-loop (fx+ i 1) n (rnd (fx+ x i)) (strbuf-push-str! plain s) (strbuf-push-str! wire (one-frame (fx+ 4 (fxmod i 6)) s))))))
+
+;; Hex of [plain length, plain bytes, concatenated frames] for `n` fuzz cases, for an external decoder.
+(def oracle-fuzz ((n i64) (seed i64)) -> str (crypto/hex-encode (oracle-loop 0 n seed (strbuf-new 65536) (strbuf-new 65536))))
+
+;; Hex of the frame for a file whose first byte is the level. Fails when the library decoder disagrees.
+(def oracle-file ((data str)) -> str
+  (let* ((s (sub data 1 (len data))) (wire (one-frame (byte data 0) s))) (if (decodes-to? wire s) (crypto/hex-encode wire) "FAIL decode")))
+
+;; Runs the bounded suite.
+(def main () -> str
+  (let* ((s (mixed 3 200000)) (four "abcd1234567890QRSTUVabcdWXYZ!@#$%^&*") (bad (fuzz 4 60 1)))
+    (->> "ZSTD_COMP_LAZY_OK ALL_TESTS_PASSED"
+      (check "one byte" (all-levels? 4 "x"))
+      (check "isolated 4-byte match" (and (fx= (nseq-of 4 four) 1) (fx= (nseq-of 6 four) 1) (fx= (nseq-of 9 four) 1)))
+      (check "every size to 700" (all-sizes? s 1))
+      (check "two blocks" (all-levels? 4 s))
+      (check "frame offset" (slices-ok? 4 0 (cat (b/repeat-pattern (sub s 0 37) 3000) (b/repeat-pattern (sub s 100 300) 3000))))
+      (check "undo repeat offsets" (undo-ok? (sub s 0 100000)))
+      (check "periodic input" (periodic? 0 s))
+      (check "2 MiB window" (all-levels? 4 (far-input 2200000)))
+      (check "window bound" (let ((far (far-input 2200000))) (and (blocks-ok? (begun 4 (len far)) 4 far 0 1 4 8) (blocks-ok? (begun 6 (len far)) 6 far 0 1 4 8))))
+      (check (cat "fuzz " bad) (equal bad "")))))
+
+;; Fuzzes `n` cases per level from a caller-chosen seed.
+(def fuzz-main ((n i64) (seed i64)) -> str
+  (let ((bad (fuzz 4 n seed))) (if (equal bad "") (cat "ZSTD_COMP_LAZY_FUZZ_OK " (str (fx* n 6))) (cat "FAIL " bad))))

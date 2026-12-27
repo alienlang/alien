@@ -1811,8 +1811,22 @@
                   (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)
                   nil nil))))
     (if (sh/file-p bin)
-      (run-zstd-fse-enc-alloc bin (run-zstd-oracle "zstd_fse_enc" 113 bin ran))
+      (run-zstd-fse-enc-alloc bin (run-zstd-oracle "zstd_fse_enc" 114 bin ran))
       ran)))
+
+;; Runs the Zstandard compressor: the API suite in every mode and on AArch64, all levels on compact WASI at the default
+;; memory limit, and the driver of its stage suites, allocation checks and live zstd oracles.
+(def- run-zstd-compress ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((file "tests/stdlib/codec/compression/zstd_compress_test.aln"))
+    (->> tally
+      (run-modes repo-dir alien "zstd_compress --strict-types --caps none" file (list "--strict-types" "--caps" "none")
+        "ALL_TESTS_PASSED zstd_compress" (all-modes))
+      (run-pure-a64 repo-dir alien tmp-dir "zstd_compress" file)
+      (run-pure-wasm32-compact repo-dir alien tmp-dir "zstd_compress_wasi" "tests/stdlib/codec/compression/zstd_compress_wasi_test.aln")
+      (run-line-check repo-dir "zstd compressor stages, allocation and live oracles"
+        (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"
+              "tests/stdlib/codec/compression/run_zstd_compress.aln" alien tmp-dir)
+        nil "ZSTD_COMPRESS_GATES_OK"))))
 
 ;; Exercises lib/zstd compress/decompress/limits/xxh64 under the default 256 MiB (4096-page) compact Wasm32 heap cap.
 (def- run-zstd-wasm32-4096p ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -1912,6 +1926,7 @@
            " compact/no-tail-call" "_cmp")
          (run-zstd-fse-enc repo-dir alien tmp-dir)
          (run-zstd-rfc8878-parity repo-dir alien tmp-dir)
+         (run-zstd-compress repo-dir alien tmp-dir)
          (run-named-checked-codec repo-dir alien tmp-dir "zstd_checked")
          (run-line-check repo-dir "zstd Huffman encoder literal and allocation matrix"
            (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib"

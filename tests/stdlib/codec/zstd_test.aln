@@ -2093,14 +2093,16 @@
          (reject "zstd par dual-err ba T16" (z/zstd-decompress-par dual-ba 16) e-ba)
          (vec-ref nested 0) (vec-ref nested 1) (vec-ref nested 2) (vec-ref nested 3))))
 
-;; Builds a 131,072-byte block with >= 32,512 4-byte LZ77 matches (zero hash collisions -> verified seq0=255, nseq=32548).
+;; Builds a 131,072-byte block of 191 four-byte words in changing order, for a count of at least 32,512 sequences. The
+;; first and last byte of a word are unique and no two words meet twice, so no match can be longer than one word.
 (def- mk-zstd-3byte-nseq-block ((i i64) (sb !strbuf)) -> str
   (if (fx>= i 32768) (strbuf-to-str sb)
-    (let* ((blk (fx/ i 199))
-           (pos (fxmod i 199))
-           (step (fx+ 1 (fxmod blk 198)))
-           (sym (fxmod (fx* pos step) 199))
-           (w (fxor (fx+ 1 (fxand sym 63)) (fxshl (fx+ sym 1) 20))))
+    (let* ((blk (fx/ i 191))
+           (pos (fxmod i 191))
+           (step (fx+ 1 (fxmod blk 190)))
+           (sym (fxmod (fx* pos step) 191))
+           (w (fxor (fxor sym (fxshl (fxand (fx+ (fx* sym 167) 13) 255) 8))
+                    (fxor (fxshl (fxand (fx+ (fx* sym 91) 57) 255) 16) (fxshl sym 24)))))
       (mk-zstd-3byte-nseq-block (fx+ i 1) (strbuf-push-u32! sb w)))))
 
 ;; Builds a >131,072 B payload exercising all 6 repeat-offset branches (ll>0 r1/r2/r3, ll==0 r2/r3/r1-1) across 2 blocks.
@@ -2132,7 +2134,7 @@
 ;; R3 mutant-killing ZSTD checks: 3-byte nseq (>=32512), repeat-offset order across blocks, 64 MiB error message, no-FCS waves.
 (def- w3f4-zstd-r3-mutants () -> bool
   (let* ((blk-3b (mk-zstd-3byte-nseq-block 0 (strbuf-new 131072)))
-         (c-3b (match (z/zstd-compress-opts-par blk-3b 9 131072 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-3b (match (z/zstd-compress-opts-par blk-3b 19 131072 1) ((res/Ok c) c) ((res/Err e) (error e))))
          ;; Verify c-3b genuinely emitted a compressed block (kind=2) with 3-byte nseq header (seq0 == 255).
          (c3b-kind (fxand (fxshr (byte c-3b 9) 1) 3))
          (c3b-lh0 (byte c-3b 12))
@@ -2152,7 +2154,7 @@
          ;; 129 x 512 KiB = 64.5 MiB no-FCS bomb -> triggers orig64 message in zstd-dec-par-tail!
          (bomb65m (b/repeat-pattern nf-a (fx* (len nf-a) 129)))
          (want-64m-err (b/limit-message 67108864)))
-    (and (fx= c3b-kind 2)
+    (and (fx= c3b-kind 2) (fx= (fxand c3b-lh0 3) 0)
          (fx= c3b-seq0 255)
          (expect "zstd R3 3-byte nseq scalar" (z/decompress c-3b) blk-3b)
          (expect "zstd R3 3-byte nseq par T4" (z/zstd-decompress-par c-3b 4) blk-3b)

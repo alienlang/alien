@@ -1,0 +1,108 @@
+;;; Zstandard levels 10-19: round trips, window bounds, context reuse and index limits. Runs with --caps none.
+(import compress.zstd_comp_opt :as o)
+(import compress.zstd_comp :as zc)
+(import compress.zstd_cctx :as c)
+(import zstd :as z)
+(import zstd_opt_frame :as fr)
+(import crypto :as crypto)
+(import result :as res)
+
+;; Requires the shipped decoder to return exactly s.
+(def- decodes? ((label str) (frame str) (s str)) -> bool
+  (match (z/decompress frame)
+    ((res/Ok got) (if (equal got s) t (error (cat label ": decoded bytes differ"))))
+    ((res/Err e) (error (cat label ": " e)))))
+
+;; Copies the last frame out of a context.
+(def- frame-of ((x &u8-vec)) -> str (bytes-from-tvec (c/cctx-output x) 0 (c/cctx-compressed-len x)))
+
+;; Compresses s on a reused context.
+(def- pack! ((x !u8-vec) (s str) (level i64)) -> !u8-vec (zc/compress-into-cctx! x s 0 (len s) level))
+
+;; Compresses s on a new context.
+(def- fresh ((s str) (level i64)) -> str (frame-of (pack! (zc/make-cctx level) s level)))
+
+;; Round-trips s on a reused context and returns the context.
+(def- trip! ((x !u8-vec) (label str) (s str) (level i64)) -> !u8-vec
+  (let* (((x1 !u8-vec) (pack! x s level)) (ok (decodes? (cat label " L" (str level)) (frame-of x1) s))) (if ok x1 (error label))))
+
+;; Advances the 31-bit test generator.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Emits n random bytes from the first `alpha` letters.
+(def- letters ((x i64) (n i64) (alpha i64) (out !strbuf)) -> !strbuf
+  (if (fx<= n 0) out (letters (lcg x) (fx- n 1) alpha (strbuf-push-byte! out (fx+ 32 (fxmod (fxshr x 8) alpha))))))
+
+;; Grows fuzz input from fresh letters, one-byte runs and copies of earlier text at random distances.
+(def- grow ((x i64) (n i64) (s str)) -> str
+  (if (fx>= (len s) n) (sub s 0 n)
+    (let* ((a (lcg x)) (b (lcg a)) (c (lcg b)) (k (fx+ 1 (fxmod (fxshr b 9) (if (fx= (fxand (fxshr c 7) 7) 0) 700 40)))) (m (len s)))
+      (grow (lcg c) n
+            (cond ((or (fx= m 0) (fx< (fxand (fxshr a 7) 7) 2))
+                   (cat s (strbuf-to-str (letters c k (if (fx= (fxand (fxshr a 12) 1) 0) 200 4) (strbuf-new k)))))
+                  ((fx= (fxand (fxshr a 7) 7) 2) (cat s (strbuf-to-str (letters c k 1 (strbuf-new k)))))
+                  (t (let* ((p (fxmod (fxshr c 5) m)) (e (if (fx< (fx+ p k) m) (fx+ p k) m))) (cat s (sub s p e)))))))))
+
+;; Round-trips `left` fuzz inputs over every level on one context.
+(def- fuzz! ((ws !u8-vec) (x i64) (left i64)) -> !u8-vec
+  (if (fx= left 0) ws
+    (let* ((n (fxmod (fxshr x 6) (cond ((fx= (fxmod left 9) 0) 40000) ((fx= (fxmod left 3) 0) 40) (t 3000)))) (lv (fx+ 10 (fxmod left 10))))
+      (fuzz! (trip! ws (cat "fuzz " (str left)) (grow x n "") lv) (lcg (lcg x)) (fx- left 1)))))
+
+;; Round-trips empty, tiny and long constant inputs, where every tail guard matters.
+(def- edges! ((ws !u8-vec) (n i64)) -> !u8-vec
+  (if (fx> n 40) ws
+    (let* ((s (strbuf-to-str (letters 7 n 1 (strbuf-new 64)))) (lv (fx+ 10 (fxmod n 10))))
+      (edges! (trip! (trip! ws "run" s lv) "short" (grow (fx+ n 99) n "") (fx+ 10 (fxmod (fx+ n 5) 10))) (fx+ n 1)))))
+
+;; Round-trips each corpus at levels lv, lv+step, ... 19 on one shared context.
+(def- corpora! ((ws !u8-vec) (names (list str)) (lv i64)) -> !u8-vec
+  (cond ((null names) ws)
+        ((fx> lv 19) (corpora! ws (cdr names) 10))
+        (t (corpora! (trip! ws (car names) (fr/corpus (car names) 300000) lv) names (fx+ lv 3)))))
+
+;; Parses s in blocks under a small window and replays every block against the decoder's rules.
+(def- windowed ((ws !u8-vec) (s str) (pos i64) (win i64) (r1 i64) (r2 i64) (r3 i64)) -> bool
+  (let* ((n (len s)) (bend (if (fx< (fx+ pos 65536) n) (fx+ pos 65536) n)) ((w1 !u8-vec) (o/opt-parse-block! ws s pos bend)))
+    (cond ((not (fr/seqs-ok? w1 s 0 pos bend win r1 r2 r3)) (error "a match breaks the window or the replay"))
+          ((fx= bend n) t)
+          (t (let ((rp (fr/reps-after w1 0 (c/cctx-nseq w1) (cons r1 (cons r2 r3)))))
+               (windowed w1 s bend win (car rp) (cadr rp) (cddr rp)))))))
+
+;; A context whose tables are sized for frames of n bytes at a level.
+(def- tables ((lv i64) (n i64)) -> !u8-vec (o/opt-init! (c/cctx-new 64 (o/opt-tab-bytes lv n))))
+
+;; Exercises 1 KiB and 100 kB windows at a lazy and an optimal level.
+(def- windows () -> bool
+  (let* ((s (fr/corpus "json" 200000)) (f (lambda ((lv i64) (w i64)) -> bool
+                                            (windowed (o/opt-begin-frame! (tables lv 200000) lv 0 200000 w) s 0 w 1 4 8))))
+    (and (f 10 1024) (f 15 100000) (f 16 1024) (f 19 100000))))
+
+;; Starts frames just under the 31-bit index limit, so the tables must restart between blocks of one frame.
+(def- index-limit ((s str) (lv i64)) -> bool
+  (if (fx> lv 19) t
+    (let (((ws !u8-vec) (trip! (o/opt-set-top! (trip! (zc/make-cctx lv) "warm" s lv) 2147000000) "index limit" s lv)))
+      (if (equal (frame-of (pack! ws s lv)) (fresh s lv)) (index-limit s (fx+ lv 9)) (error "a restarted context parses differently")))))
+
+;; Tables far smaller than the frame must shrink the tree rather than fail or write out of bounds.
+(def- small-ctx ((s str)) -> bool
+  (let ((n (len s)))
+    (and (windowed (o/opt-begin-frame! (tables 10 2000) 10 0 n 8388608) s 0 8388608 1 4 8)
+         (windowed (o/opt-begin-frame! (tables 19 2000) 19 0 n 8388608) s 0 8388608 1 4 8))))
+
+;; Parsing on a context last used at another level must equal parsing on a fresh one.
+(def- reuse ((s str) (lv i64)) -> bool
+  (if (fx> lv 19) t
+    (let (((ws !u8-vec) (trip! (zc/make-cctx 19) "warm" (sub s 0 90000) (fx+ 10 (fxmod (fx* lv 3) 10)))))
+      (if (equal (frame-of (pack! ws s lv)) (fresh s lv)) (reuse s (fx+ lv 1)) (error (cat "stale context state at L" (str lv)))))))
+
+;; Runs the whole pure suite.
+(def main () -> str
+  (let* ((js (fr/corpus "json" 300000))
+         ((ws !u8-vec) (corpora! (zc/make-cctx 19) (fr/corpus-names) 10))
+         ((_w !u8-vec) (fuzz! (edges! ws 0) 20261226 400)))
+    (if (and (reuse (sub js 0 150000) 10) (windows) (index-limit js 10) (small-ctx js)) "ZSTD_COMP_OPT_OK ALL_TESTS_PASSED" "failed")))
+
+;; Encodes `level byte | input` and returns the frame in hex for the live zstd checks. The shipped decoder checks it too.
+(def oracle-encode ((job str)) -> str
+  (let* ((s (sub job 1 (len job))) (f (fresh s (byte job 0)))) (progn (decodes? "oracle" f s) (crypto/hex-encode f))))

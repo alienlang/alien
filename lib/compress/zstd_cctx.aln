@@ -1,0 +1,198 @@
+;;; Affine Zstandard encoder context: one flat byte vector that every encoder stage shares.
+;;;
+;;; Layout in bytes. All regions before the match tables have fixed offsets, so table accesses need no base register:
+;;;   header [0..256), Huffman workspace [256..16640), FSE workspace [16640..33024), sequences [33280..382848),
+;;;   literals [382848..514096), match tables from 514096, then the output frame.
+;;; A sequence is one u64: literal length | (match length - 3) << 17 | offset value without its top bit << 34 | offset
+;;; code << 58 | a mark for long fields in bit 63. Offset values follow RFC 8878: 1 to 3 name repeat offsets and larger
+;;; values, below 2^25, are the distance plus 3. The offset code is the position of the value's top bit.
+(module compress.zstd_cctx
+  (export CCtx def-comp-runner huf-base fse-base seq-base lit-base tab-base pack-seq seq-ll seq-ml1 seq-ovx seq-oc seq-wide seq-wide?
+          slot-end slot-counted ml-tally ll-tally of-tally tally count!
+          cctx-new cctx-valid? cctx-output cctx-out-start cctx-compressed-len cctx-err cctx-out-cap cctx-tab-bytes
+          cctx-owner cctx-set-owner! cctx-op cctx-set-op! cctx-nseq cctx-lit-len cctx-end cctx-set-scan! cctx-mark-counted!
+          cctx-finish! cctx-fail! copy-in! sample-block! skip-block? noisy-block?)
+
+  ;; A unique context holds the encoder's scratch, its match tables and the output with its store slack.
+  (type CCtx !u8-vec)
+
+  ;; Build a private self-tail loop. Typed workspace params follow normal params. Step bindings
+  ;; compute the next arguments in order; neither the workspace nor the results need a heap tuple.
+  ;; (def-comp-runner loop ((i i64)) -> i64 ((out !u8-vec) (tab !i32-vec))
+  ;;   (fx= i 0) (u8-vec-len out) (((o !u8-vec) (u8-vec-set out 0 i))) ((fx- i 1) o tab))
+  (defmacro def-comp-runner (name params arrow ret work done? finish step next)
+    (let ((full-params (append params work)))
+      `(def- ,name ,full-params ,arrow ,ret
+         (if ,done? ,finish (let* ,step (,name ,@next))))))
+
+  ;; First byte of the Huffman workspace (4096 u32 lanes).
+  (defmacro huf-base () 256)
+
+  ;; First byte of the FSE workspace (4096 u32 lanes).
+  (defmacro fse-base () 16640)
+
+  ;; First byte of the sequence words; a 128 KiB block has at most 43,690 of them.
+  (defmacro seq-base () 33280)
+
+  ;; First byte of the block's literals: 128 KiB plus 176 bytes of copy slack.
+  (defmacro lit-base () 382848)
+
+  ;; First byte of the match tables. With the 16-byte vector header it starts a cache line.
+  (defmacro tab-base () 514096)
+
+  ;; Header slots: sequence count, literal count, and the end cursor of the last entropy section (0 means it did not
+  ;; fit).
+  (defmacro slot-nseq () 32)
+  ;; Literal count of the parsed block.
+  (defmacro slot-nlit () 36)
+  ;; End cursor of the last entropy section; 0 means it did not fit.
+  (defmacro slot-end () 40)
+  ;; 1 when the matcher has counted the block's sequences.
+  (defmacro slot-counted () 64)
+
+  ;; Packs one sequence word as a u64 from u64 fields: oc is the offset code and ovx the offset value without its top
+  ;; bit.
+  (defmacro pack-seq (ll ml1 oc ovx) `(u64+ (u64+ ,ll (u64-shl ,ml1 17)) (u64+ (u64-shl ,ovx 34) (u64-shl ,oc 58))))
+
+  ;; Fields of a sequence word as fixnums.
+  (defmacro seq-field (w sh mask) `(let ((sw# (u64-and (u64-shr ,w ,sh) ,mask))) (if (fixnump sw#) sw# 0)))
+  ;; Literal length.
+  (defmacro seq-ll (w) `(seq-field ,w 0 131071))
+  ;; Match length minus 3.
+  (defmacro seq-ml1 (w) `(seq-field ,w 17 131071))
+  ;; Offset value without its top bit.
+  (defmacro seq-ovx (w) `(seq-field ,w 34 16777215))
+  ;; Offset code.
+  (defmacro seq-oc (w) `(seq-field ,w 58 31))
+
+  ;; Bit 63 marks a sequence with a literal length above 63, a match length above 258 or an offset code above 19. All
+  ;; others have at most 30 extra bits, so that one store of the FSE stage holds them.
+  (defmacro seq-wide () 9223372036854775808)
+  ;; True for a word marked as wide.
+  (defmacro seq-wide? (w) `(u64>= ,w (seq-wide)))
+
+  ;; u64 counters of the block's sequences: by value for match lengths 3 to 258 and literal lengths 0 to 63, and by code
+  ;; for offsets. The first table is at the end of the Huffman workspace, which that stage leaves alone.
+  (defmacro ml-tally () `(fx+ (huf-base) 14336))
+  ;; Counters by literal length.
+  (defmacro ll-tally () `(fx+ (fse-base) 12800))
+  ;; Counters by offset code.
+  (defmacro of-tally () `(fx+ (fse-base) 13312))
+
+  ;; Byte offset of the counter that the masked bits of the u64 x select in the table at byte `base`.
+  (defmacro tally (base x mask) `(fx+ ,base (let ((tx# (u64-and ,x ,mask))) (if (fixnump tx#) (fxshl tx# 3) 0))))
+
+  ;; Adds one to the u64 counter at byte p.
+  (defmacro count! (c p) `(u8-vec-set-u64 ,c ,p (u64+ (u8-vec-u64-at ,c ,p) 1)))
+
+  ;; Bytes past the output capacity that speculative writes may touch: a block of 128 KiB literals under a repeated tree
+  ;; takes at most 11 bits each before it is rejected.
+  (defmacro out-slack () 49664)
+
+  ;; Reserves the fixed regions, `tab` bytes of match tables and `out` bytes of output.
+  (def cctx-new ((out i64) (tab i64)) -> CCtx
+    (let (((c CCtx) (u8-vec-make (fx+ (fx+ (tab-base) tab) (fx+ out (out-slack))) 0)))
+      (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 c 0 1481917252) 4 out) 8 tab)))
+
+  ;; Output capacity without slack.
+  (def cctx-out-cap ((c &u8-vec)) -> i64 (u8-vec-u32-at c 4))
+
+  ;; Bytes reserved for match tables.
+  (def cctx-tab-bytes ((c &u8-vec)) -> i64 (u8-vec-u32-at c 8))
+
+  ;; Rejects an empty or foreign vector before any region arithmetic.
+  (def cctx-valid? ((c &u8-vec)) -> bool
+    (and (fx>= (u8-vec-len c) (tab-base)) (fx= (u8-vec-u32-at c 0) 1481917252)
+         (fx= (fx+ (fx+ (tab-base) (cctx-tab-bytes c)) (fx+ (cctx-out-cap c) (out-slack))) (u8-vec-len c))))
+
+  ;; First byte of the output frame.
+  (def cctx-out-start ((c &u8-vec)) -> i64 (fx+ (tab-base) (cctx-tab-bytes c)))
+
+  ;; Identifies the match finder whose tables the context holds; zero means they are unused or stale.
+  (def cctx-owner ((c &u8-vec)) -> i64 (u8-vec-u32-at c 12))
+  ;; Records the owner of the match tables.
+  (def cctx-set-owner! ((c CCtx) (id i64)) -> CCtx (u8-vec-set-u32 c 12 id))
+
+  ;; Output cursor between blocks.
+  (def cctx-op ((c &u8-vec)) -> i64 (u8-vec-u32-at c 16))
+  ;; Moves the output cursor without publishing a frame.
+  (def cctx-set-op! ((c CCtx) (p i64)) -> CCtx (u8-vec-set-u32 c 16 p))
+
+  ;; Sequence count of the current block.
+  (def cctx-nseq ((c &u8-vec)) -> i64 (u8-vec-u32-at c (slot-nseq)))
+  ;; Literal count of the current block.
+  (def cctx-lit-len ((c &u8-vec)) -> i64 (u8-vec-u32-at c (slot-nlit)))
+  ;; End cursor of the last literals or sequences section, or 0 when it did not fit.
+  (def cctx-end ((c &u8-vec)) -> i64 (u8-vec-u32-at c (slot-end)))
+
+  ;; Publishes the sequence and literal counts of a parsed block.
+  (def cctx-set-scan! ((c CCtx) (nseq i64) (nlit i64)) -> CCtx
+    (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 c (slot-nseq) nseq) (slot-nlit) nlit) (slot-counted) 0))
+
+  ;; Tells the FSE stage that the tallies already hold the published sequences.
+  (def cctx-mark-counted! ((c CCtx)) -> CCtx (u8-vec-set-u32 c (slot-counted) 1))
+
+  ;; Copies s[p..end) bytewise where a wider read could leave the input.
+  (def- copy-tail! ((c !u8-vec) (o i64) (s str) (p i64) (end i64)) -> !u8-vec
+    (if (fx>= p end) c (copy-tail! (u8-vec-set c o (byte s p)) (fx+ o 1) s (fx+ p 1) end)))
+
+  ;; Copies s[p..end) to offset o without allocating: `min(x, x)` is the vectorized byte copy that accepts a string.
+  ;; Short runs may write up to seven bytes past their end.
+  (def copy-in! ((c !u8-vec) (o i64) (s str) (p i64) (end i64)) -> !u8-vec
+    (let ((n (fx- end p)))
+      (cond ((fx>= n 32) (u8-vec-byte-op 4 c o s p s p n))
+            ((fx> (fx+ p 32) (len s)) (copy-tail! c o s p end))
+            (t (let* (((c1 !u8-vec) (u8-vec-set-u64 c o (bytes-u64-at s p)))
+                      ((c2 !u8-vec) (if (fx> n 8) (u8-vec-set-u64 c1 (fx+ o 8) (bytes-u64-at s (fx+ p 8))) c1))
+                      ((c3 !u8-vec) (if (fx> n 16) (u8-vec-set-u64 c2 (fx+ o 16) (bytes-u64-at s (fx+ p 16))) c2)))
+                 (if (fx> n 24) (u8-vec-set-u64 c3 (fx+ o 24) (bytes-u64-at s (fx+ p 24))) c3))))))
+
+  ;; Counts 256 pseudo-randomly placed bytes of s[pos..pos+n) in u16 counters at the Huffman workspace.
+  (def- sample-loop! ((c !u8-vec) (s str) (pos i64) (n i64) (i i64)) -> !u8-vec
+    (if (fx>= i 256) c
+      (let* ((o (fx+ (huf-base) (fxshl (byte s (fx+ pos (fxshr (fx* (fxand (fx* i 40503) 65535) n) 16))) 1))) (k (fx+ (u8-vec-u16-at c o) 1)))
+        (sample-loop! (u8-vec-set-u16 c o k) s pos n (fx+ i 1)))))
+
+  ;; Sum of count * log2(count) over the counters, in sixteenths, with a linear fraction between powers of two.
+  (def- sample-sum ((c &u8-vec) (o i64) (acc i64)) -> i64
+    (if (fx>= o (fx+ (huf-base) 512)) acc
+      (let ((n (u8-vec-u16-at c o)))
+        (if (fx< n 2) (sample-sum c (fx+ o 2) acc)
+          (let ((e (fxxor (i64-clz n) 63))) (sample-sum c (fx+ o 2) (fx+ acc (fx* n (fx+ (fxshl (fx- e 1) 4) (fxshr (fxshl n 4) e))))))))))
+
+  ;; Estimates the order-0 entropy of s[pos..pos+n) from a sample, in 1/256 bits per byte, for skip-block?.
+  (def sample-block! ((c !u8-vec) (s str) (pos i64) (n i64)) -> !u8-vec
+    (let* (((c1 !u8-vec) (sample-loop! (u8-vec-fill c (huf-base) 512 0) s pos n 0)) (h (fx- 2048 (fxshr (sample-sum c1 (huf-base) 0) 4))))
+      (u8-vec-set-u32 c1 44 h)))
+
+  ;; True when matching is not worth a full search in the sampled block: below about 3.3 bits per byte a literal is
+  ;; cheaper than a short match, and above 6.9 bits there is little to find.
+  (def skip-block? ((c &u8-vec)) -> bool (let ((h (u8-vec-u32-at c 44))) (or (fx< h 845) (fx> h 1766))))
+
+  ;; True for a sampled block above 6.9 bits. Its bytes do not compress, but it may still repeat earlier data.
+  (def noisy-block? ((c &u8-vec)) -> bool (fx> (u8-vec-u32-at c 44) 1766))
+
+  ;; Publishes a completed frame of n bytes and clears any prior error.
+  (def cctx-finish! ((c CCtx) (n i64)) -> CCtx (u8-vec-set-u32 (u8-vec-set-u32 c 20 n) 24 0))
+
+  ;; Hides stale output after an invalid slice or an oversized result.
+  (def cctx-fail! ((c CCtx) (code i64)) -> CCtx (u8-vec-set-u32 (u8-vec-set-u32 c 20 0) 24 code))
+
+  ;; Length of the published frame, or zero for an uninitialized or failed context.
+  (def cctx-compressed-len ((c &u8-vec)) -> i64
+    (if (cctx-valid? c)
+      (let ((n (u8-vec-u32-at c 20))) (if (and (fx<= n 67108864) (fx<= n (cctx-out-cap c))) n 0))
+      0))
+
+  ;; Copies the published frame; borrowing the context does not transfer its ownership.
+  (def cctx-output ((c &u8-vec)) -> u8-vec
+    (let ((n (cctx-compressed-len c)))
+      (if (fx= n 0) (u8-vec-make 0 0) (u8-vec-copy (u8-vec-make n 0) 0 c (cctx-out-start c) n))))
+
+  ;; Error of the most recent call, or the empty string.
+  (def cctx-err ((c &u8-vec)) -> str
+    (if (not (cctx-valid? c)) "zstd: invalid compression context"
+      (case (u8-vec-u32-at c 24)
+        ((0) "")
+        ((1) "zstd: invalid input range")
+        (else "String length limit exceeded (limit 67108864 bytes)")))))
