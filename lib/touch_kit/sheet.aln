@@ -41,9 +41,10 @@
                         (p/AM-PROP-BG-RGBA) (th/themetokens-chip th)) (p/AM-PROP-FG-RGBA) (th/themetokens-fg th)))
            (hdr (ui/v-hstack (fx+ sid 1000) hdr-st (list (th/kit-text-title (fx+ sid 1002) th title) close-btn)))
            (rst (ui/style-with-gap (ui/style-with-pad (ui/default-style) pad pad pad pad) pad))
-           (root (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/vnode-set-i32 (ui/v-vstack (fx+ sid 999) rst (cons hdr body))
-                   (p/AM-PROP-BG-RGBA) (th/themetokens-surface th))
-                   (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-lg-q4 th)) (p/AM-PROP-SHEET-DETENT) det)))
+           (root (ui/vnode-with-props-i32 (ui/v-vstack (fx+ sid 999) rst (cons hdr body))
+                   (list (ui/make-propi32 (p/AM-PROP-BG-RGBA) (th/themetokens-surface th))
+                         (ui/make-propi32 (p/AM-PROP-RADIUS-Q4) (th/themetokens-radius-lg-q4 th))
+                         (ui/make-propi32 (p/AM-PROP-SHEET-DETENT) det)))))
       (ui/make-present-entry sid root (p/AM-PRES-SHEET) title)))
 
   ;; Build a sheet PresentEntry directly from a NavPresentEntry managed by touch_kit.nav.

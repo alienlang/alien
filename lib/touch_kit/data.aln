@@ -100,22 +100,22 @@
   ;; O(1) pending/acked counts, membership checks, and pending op lookup.
   (def outbox-pending-count ((ob OutboxState)) -> i64 (len (outboxstate-pending-by-id ob)))
   (def outbox-acked-count ((ob OutboxState)) -> i64 (len (outboxstate-acked-dedup ob)))
-  (def outbox-has-pending? ((ob OutboxState) (op-id str)) -> bool (has (outboxstate-pending-by-id ob) op-id))
-  (def outbox-is-acked? ((ob OutboxState) (op-id str)) -> bool (has (outboxstate-acked-dedup ob) op-id))
+  (def outbox-has-pending? ((ob OutboxState) (op-id str)) -> bool (map-has (outboxstate-pending-by-id ob) op-id))
+  (def outbox-is-acked? ((ob OutboxState) (op-id str)) -> bool (map-has (outboxstate-acked-dedup ob) op-id))
   (def outbox-get-pending ((ob OutboxState) (op-id str)) -> (? OutboxOp)
-    (let ((seq (get (outboxstate-pending-by-id ob) op-id)))
-      (if (null seq) nil (let ((nd (get (outboxstate-pend-nodes ob) seq))) (if (null nd) nil (pendnode-op nd))))))
+    (let ((seq (map-get (outboxstate-pending-by-id ob) op-id)))
+      (if (null seq) nil (let ((nd (map-get (outboxstate-pend-nodes ob) seq))) (if (null nd) nil (pendnode-op nd))))))
 
   ;; Append op at tail of the intrusive doubly-linked pend-nodes HAMT in O(1) worst-case.
   (def- append-pend ((ob OutboxState) (op OutboxOp)) -> OutboxState
     (let* ((seq (outboxop-seq op))
            (tail (outboxstate-pend-tail ob))
-           (n0 (put (outboxstate-pend-nodes ob) seq (make-pendnode op tail 0)))
+           (n0 (map-put (outboxstate-pend-nodes ob) seq (make-pendnode op tail 0)))
            (n1 (if (fx= tail 0) n0
-                 (let ((tn (get n0 tail)))
-                   (if (null tn) n0 (put n0 tail (make-pendnode (pendnode-op tn) (pendnode-prev tn) seq))))))
+                 (let ((tn (map-get n0 tail)))
+                   (if (null tn) n0 (map-put n0 tail (make-pendnode (pendnode-op tn) (pendnode-prev tn) seq))))))
            (hd (if (fx= tail 0) seq (outboxstate-pend-head ob))))
-      (make-outboxstate (put (outboxstate-pending-by-id ob) (outboxop-client-op-id op) seq)
+      (make-outboxstate (map-put (outboxstate-pending-by-id ob) (outboxop-client-op-id op) seq)
         n1 hd seq (fx+ seq 1) (outboxstate-max-pending ob)
         (outboxstate-acked-dedup ob) (outboxstate-acked-order ob)
         (outboxstate-ack-head ob) (outboxstate-ack-tail ob) (outboxstate-max-dedup-history ob))))
@@ -125,7 +125,7 @@
     (cond
       ((not (outbox-op-id-valid? op-id)) (OutboxErr ob "invalid client_op_id"))
       ((not (or (equal op-kind "put") (equal op-kind "del"))) (OutboxErr ob "invalid op_kind"))
-      ((or (has (outboxstate-pending-by-id ob) op-id) (has (outboxstate-acked-dedup ob) op-id)) (OutboxDup ob))
+      ((or (map-has (outboxstate-pending-by-id ob) op-id) (map-has (outboxstate-acked-dedup ob) op-id)) (OutboxDup ob))
       ((fx>= (len (outboxstate-pending-by-id ob)) (outboxstate-max-pending ob)) (OutboxFull ob))
       (t (let ((op (make-outboxop (outboxstate-next-seq ob) op-id table-id pk op-kind payload)))
            (OutboxOk (append-pend ob op) op)))))
@@ -135,40 +135,40 @@
     (let* ((ad0 (outboxstate-acked-dedup ob)) (ao0 (outboxstate-acked-order ob))
            (ah0 (outboxstate-ack-head ob)) (at0 (outboxstate-ack-tail ob))
            (ev? (fx>= (len ad0) (outboxstate-max-dedup-history ob)))
-           (old (if ev? (get ao0 ah0) nil))
-           (ad1 (if (null old) ad0 (del ad0 old))) (ao1 (if ev? (del ao0 ah0) ao0))
+           (old (if ev? (map-get ao0 ah0) nil))
+           (ad1 (if (null old) ad0 (map-del ad0 old))) (ao1 (if ev? (map-del ao0 ah0) ao0))
            (ah1 (if ev? (fx+ ah0 1) ah0)))
       (make-outboxstate (outboxstate-pending-by-id ob) (outboxstate-pend-nodes ob)
         (outboxstate-pend-head ob) (outboxstate-pend-tail ob) (outboxstate-next-seq ob)
-        (outboxstate-max-pending ob) (put ad1 op-id at0) (put ao1 at0 op-id)
+        (outboxstate-max-pending ob) (map-put ad1 op-id at0) (map-put ao1 at0 op-id)
         ah1 (fx+ at0 1) (outboxstate-max-dedup-history ob))))
 
   ;; Unlink seq from pend-nodes in O(1) and push op-id into the bounded FIFO acked dedup ring in O(1).
   (def- unlink-and-record-ack ((ob OutboxState) (op-id str) (seq i64) (nd PendNode)) -> OutboxState
-    (let* ((pr (pendnode-prev nd)) (nx (pendnode-next nd)) (n0 (del (outboxstate-pend-nodes ob) seq))
-           (n1 (if (fx= pr 0) n0 (let ((pn (get n0 pr)))
-                 (if (null pn) n0 (put n0 pr (make-pendnode (pendnode-op pn) (pendnode-prev pn) nx))))))
-           (n2 (if (fx= nx 0) n1 (let ((nn (get n1 nx)))
-                 (if (null nn) n1 (put n1 nx (make-pendnode (pendnode-op nn) pr (pendnode-next nn)))))))
+    (let* ((pr (pendnode-prev nd)) (nx (pendnode-next nd)) (n0 (map-del (outboxstate-pend-nodes ob) seq))
+           (n1 (if (fx= pr 0) n0 (let ((pn (map-get n0 pr)))
+                 (if (null pn) n0 (map-put n0 pr (make-pendnode (pendnode-op pn) (pendnode-prev pn) nx))))))
+           (n2 (if (fx= nx 0) n1 (let ((nn (map-get n1 nx)))
+                 (if (null nn) n1 (map-put n1 nx (make-pendnode (pendnode-op nn) pr (pendnode-next nn)))))))
            (hd (if (fx= pr 0) nx (outboxstate-pend-head ob))) (tl (if (fx= nx 0) pr (outboxstate-pend-tail ob))))
       (push-acked
-        (make-outboxstate (del (outboxstate-pending-by-id ob) op-id) n2 hd tl (outboxstate-next-seq ob)
+        (make-outboxstate (map-del (outboxstate-pending-by-id ob) op-id) n2 hd tl (outboxstate-next-seq ob)
           (outboxstate-max-pending ob) (outboxstate-acked-dedup ob) (outboxstate-acked-order ob)
           (outboxstate-ack-head ob) (outboxstate-ack-tail ob) (outboxstate-max-dedup-history ob))
         op-id)))
 
   ;; O(1) keyed acknowledgement moving op-id from pending into the 1024-entry FIFO dedup ring.
   (def outbox-ack ((ob OutboxState) (op-id str)) -> OutboxRes
-    (if (has (outboxstate-acked-dedup ob) op-id) (OutboxDup ob)
-      (let ((seq (get (outboxstate-pending-by-id ob) op-id)))
+    (if (map-has (outboxstate-acked-dedup ob) op-id) (OutboxDup ob)
+      (let ((seq (map-get (outboxstate-pending-by-id ob) op-id)))
         (if (null seq) (OutboxNotFound ob)
-          (let ((nd (get (outboxstate-pend-nodes ob) seq)))
+          (let ((nd (map-get (outboxstate-pend-nodes ob) seq)))
             (if (null nd) (OutboxNotFound ob) (OutboxAckOk (unlink-and-record-ack ob op-id seq nd) (pendnode-op nd))))))))
 
   ;; Traverse live pend-nodes from pend-head in exact FIFO order in O(k) time (0 history scans).
   (def- drain-loop ((nodes (map i64 PendNode)) (cur i64) (rem i64) (acc (list OutboxOp))) -> (list OutboxOp)
     (if (or (fx= cur 0) (fx<= rem 0)) (reverse acc)
-      (let ((nd (get nodes cur)))
+      (let ((nd (map-get nodes cur)))
         (if (null nd) (reverse acc) (drain-loop nodes (pendnode-next nd) (fx- rem 1) (cons (pendnode-op nd) acc))))))
   (def outbox-drain ((ob OutboxState)) -> (list OutboxOp)
     (drain-loop (outboxstate-pend-nodes ob) (outboxstate-pend-head ob) (len (outboxstate-pending-by-id ob)) nil))

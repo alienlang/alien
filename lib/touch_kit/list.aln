@@ -86,13 +86,10 @@
     (let ((st (ui/style-with-gap (ui/default-style) (th/themetokens-space-sm-q4 th))))
       (ui/v-hstack key st cells)))
 
-  ;; Return an empty typed persistent vector of FeedItems.
-  (def- empty-feed-items () -> (pvec FeedItem) (pvec-empty))
-
   ;; Initialize an empty FeedState with ascending (0) or descending (1) provider ID order.
   (def feed-init ((sort-dir i64)) -> FeedState
     (let ((sd (if (fx= sort-dir (SORT-DESC)) (SORT-DESC) (SORT-ASC))))
-      (make-feedstate (FEED-IDLE) nil 0 0 sd "" t (empty-feed-items) 0 nil "" 0)))
+      (make-feedstate (FEED-IDLE) nil 0 0 sd "" t (pvec-empty) 0 nil "" 0)))
 
   ;; Return the number of loaded items in FeedState in O(1) time.
   (def feed-item-count ((st FeedState)) -> i64 (pvec-len (feedstate-items st)))
@@ -119,17 +116,15 @@
                         (feedstate-items st) (feedstate-last-item-id st) (feedstate-has-last-id st) ""
                         (feedstate-last-caps-epoch st)))))
 
-  ;; Verify strictly monotonic provider IDs across page-items and return (ok . (has-last . last-id)).
-  (def- check-order-loop ((xs (list FeedItem)) (sort-dir i64) (has-prev bool) (prev-id i64))
-      -> (pair bool (pair bool i64))
-    (if (null xs)
-      (cons t (cons has-prev prev-id))
-      (let* ((id (feeditem-id (car xs)))
-             (ok (or (not has-prev)
-                     (if (fx= sort-dir (SORT-DESC)) (fx< id prev-id) (fx> id prev-id)))))
-        (if ok
-          (check-order-loop (cdr xs) sort-dir t id)
-          (cons nil (cons has-prev prev-id))))))
+  ;; Verify provider ID order and the page's remaining capacity in one walk.
+  (def- check-page ((xs (list FeedItem)) (desc bool) (has-prev bool) (prev-id i64) (room i64)) -> (? i64)
+    (cond
+      ((null xs) (if (fx< room 0) nil prev-id))
+      ((fx<= room 0) nil)
+      (t
+       (let ((id (feeditem-id (car xs))))
+         (if (and has-prev (if desc (fx>= id prev-id) (fx<= id prev-id))) nil
+           (check-page (cdr xs) desc t id (fx- room 1)))))))
 
   ;; Push incoming page items onto persistent vector pv in O(1) amortized per item (O(k) per page).
   (def- push-page-items ((pv (pvec FeedItem)) (xs (list FeedItem))) -> (pvec FeedItem)
@@ -145,24 +140,23 @@
         (let* ((is-refresh (fx= (feedstate-phase st) (FEED-REFRESHING)))
                (has-prev (if is-refresh nil (feedstate-has-last-id st)))
                (prev-id (if is-refresh 0 (feedstate-last-item-id st)))
-               (ord (check-order-loop page-items (feedstate-sort-dir st) has-prev prev-id))
-               (base-items (if is-refresh (empty-feed-items) (feedstate-items st)))
+               (base-items (if is-refresh (pvec-empty) (feedstate-items st)))
                (next-act (k/pageconsumeresult-next-req-active cr))
-               (cnt-ok (fx<= (fx+ (pvec-len base-items) (len page-items)) (p/AM-MAX-LAZY-TOTAL))))
-          (if (or (not (car ord)) (not cnt-ok))
+               (room (fx- (p/AM-MAX-LAZY-TOTAL) (pvec-len base-items)))
+               (last-id (check-page page-items (fx= (feedstate-sort-dir st) (SORT-DESC)) has-prev prev-id room)))
+          (if (null last-id)
             (res/Err
               (PageOrderViolation
                 (make-feedstate (FEED-ERROR) next-act (feedstate-gen st) (feedstate-req-tok st)
                                 (feedstate-sort-dir st) (feedstate-next-cursor st) (feedstate-has-more st)
                                 (feedstate-items st) (feedstate-last-item-id st) (feedstate-has-last-id st)
                                 "page order violation" (feedstate-last-caps-epoch st))))
-            (let ((tail-info (cdr ord)))
-              (res/Ok
-                (make-feedstate (FEED-IDLE) next-act
-                                (feedstate-gen st) (feedstate-req-tok st) (feedstate-sort-dir st)
-                                next-cursor has-more (push-page-items base-items page-items)
-                                (cdr tail-info) (car tail-info) ""
-                                (feedstate-last-caps-epoch st)))))))))
+            (res/Ok
+              (make-feedstate (FEED-IDLE) next-act
+                              (feedstate-gen st) (feedstate-req-tok st) (feedstate-sort-dir st)
+                              next-cursor has-more (push-page-items base-items page-items)
+                              last-id (or has-prev (not (null page-items))) ""
+                              (feedstate-last-caps-epoch st))))))))
 
   ;; Apply a terminal error reply via kernel/page-consume-terminal, clearing req-active on match.
   (def list-apply-error ((st FeedState) (req-gen i64) (req-tok i64) (msg str)) -> (res/Result FeedState FeedPageErr)

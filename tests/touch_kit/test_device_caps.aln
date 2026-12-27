@@ -1,7 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch_kit/test_device_caps.aln -- Exact am_native_service_val.h wire corpus,
 ;;; KitCapSet attenuation, real C11 am_runtime.c -23 cap denial, and AM_SLAB_FEED
-;;; composed-turn stress test (512 B route across 32 patterns + collapse-step + max tk-device-* JSON).
+;;; composed-turn stress test (512 B route across 32 patterns + collapse-step + max tk-device-* JSON),
+;;; plus boundary pins for the kit scanners that share its byte-level fast paths (icons, int ranges, routes).
 
 (import result :as res)
 (import sh :as sh)
@@ -12,6 +13,9 @@
 (import touch_kit.kernel :as k)
 (import touch_kit.bundle :as bun)
 (import touch_kit.device :as dev)
+(import touch_kit.forms :as fm)
+(import touch_kit.icons :as ic)
+(import touch_kit.nav :as nav)
 (import touch_kit_test_helpers :only (byte-str))
 
 ;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
@@ -75,6 +79,54 @@
             ((dev/PayloadTooLarge) (fx= kind-tag 3))
             ((dev/NeedsStdEscaper) (fx= kind-tag 4)))))))
 
+;; Exercise every mutant byte at the start, across the scan boundary, and at the end.
+(def- clipboard-byte-mutations-ok? ((caps dev/KitCapSet) (b i64)) -> bool
+  (if (fx= b 256) t
+    (let* ((raw (byte-str b))
+           (esc (case b (9 "\\t") (10 "\\n") (13 "\\r") (34 "\\\"") (92 "\\\\") (else raw)))
+           (prefix "native.clipboard\n{\"text\":\"")
+           (plain "0123456789abcdefghijklmnopq")
+           (r0 (dev/device-clipboard-write caps (cat raw plain)))
+           (r1 (dev/device-clipboard-write caps (cat "abcdefghijklmno" raw plain)))
+           (r2 (dev/device-clipboard-write caps (cat plain raw)))
+           (ok (or (and (fx>= b 32) (fx< b 127)) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (and (if ok
+             (and (equal (ok-payload r0) (cat prefix esc plain "\"}"))
+                  (equal (ok-payload r1) (cat prefix "abcdefghijklmno" esc plain "\"}"))
+                  (equal (ok-payload r2) (cat prefix plain esc "\"}")))
+             (and (is-dev-err? r0 2 (p/AM-ERR-INVALID))
+                  (is-dev-err? r1 2 (p/AM-ERR-INVALID))
+                  (is-dev-err? r2 2 (p/AM-ERR-INVALID))))
+           (clipboard-byte-mutations-ok? caps (fx+ b 1))))))
+
+;; True iff pat fails router compilation as an invalid path.
+(def- route-invalid? ((pat str)) -> bool
+  (match (nav/deep-link-router-build (list (nav/make-routepattern pat "r")))
+    ((res/Ok _) nil)
+    ((res/Err e) (match e ((nav/DlInvalidPath) t) (_ nil)))))
+
+;; Place every byte at every offset of an 8-byte lowercase run: only [A-Za-z0-9_-] or an interior slash may compile.
+(def- route-byte-mutations-ok? ((b i64) (pos i64)) -> bool
+  (cond
+    ((fx= b 256) t)
+    ((fx= pos 8) (route-byte-mutations-ok? (fx+ b 1) 0))
+    (t (let ((ok (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+                     (fx= b 45) (fx= b 95) (and (fx= b 47) (fx> pos 0) (fx< pos 7))))
+             (pat (cat "/" (sub "azazazaz" 0 pos) (byte-str b) (sub "zazazaz" pos 7))))
+         (and (equal ok (not (route-invalid? pat))) (route-byte-mutations-ok? b (fx+ pos 1)))))))
+
+;; Pin near-miss icon names, integers, and routes that a loosened bucket, digit, or boundary check would accept.
+(def- test-scanner-boundaries () -> i64 !io
+  (let ((wide (fx* 2 288230376151711744)))
+    (fx+ (chk (and (ic/icon-name-valid? "heart") (not (ic/icon-name-valid? "eart ")) (not (ic/icon-name-valid? "hexxt")))
+              "icon names match whole catalog entries only")
+         (fx+ (chk (and (res/some-p (fm/validate-int-range "1x" -100 100 "m"))
+                        (res/none-p (fm/validate-int-range "288230376151711743" 0 wide "m"))
+                        (res/some-p (fm/validate-int-range "288230376151711744" 0 wide "m")))
+                   "integer range rejects trailing bytes and values above AM_I_MOB_MAX")
+              (chk (and (route-invalid? "/:idx") (not (route-invalid? "/:id")) (route-byte-mutations-ok? 0 0))
+                   "route segments reject :idx and every byte outside the grammar at every offset")))))
+
 ;; Pure Alien tests covering all 6 device services, escaping, size limits, and KitCapSet attenuation.
 (def- test-pure-device-corpus () -> i64 !io
   (let* ((full-caps (dev/kit-cap-set (fxor (p/AM-CAP-NATIVE) (p/AM-CAP-HAPTIC)) 255))
@@ -105,7 +157,8 @@
          (cb-7800 (dev/device-clipboard-write full-caps (repeat-byte 120 7800)))
          (cb-7801 (dev/device-clipboard-write full-caps (repeat-byte 120 7801)))
          (cb-esc-big (dev/device-clipboard-write full-caps (repeat-byte 34 5000))) ;; 5000 '"' -> 10000 B > 8192!
-         (f2 (chk (and (equal cb-pay "native.clipboard\n{\"text\":\"Hello\\nWorld\"}")
+         (f2 (chk (and (clipboard-byte-mutations-ok? full-caps 0)
+                       (equal cb-pay "native.clipboard\n{\"text\":\"Hello\\nWorld\"}")
                        (not (s/contains cb-pay "\"action\""))
                        (s/starts-with (ok-payload cb-7800) "native.clipboard\n{\"text\":\"")
                        (is-dev-err? cb-7801 3 (p/AM-ERR-PAYLOAD-TOO-LARGE))
@@ -712,7 +765,7 @@
 
 ;; Entrypoint executing device service wire corpus, iOS flat-JSON harness, C11 -23 denial, and AM_SLAB_FEED stress checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((fails (fx+ (test-pure-device-corpus)
+  (let ((fails (fx+ (fx+ (test-pure-device-corpus) (test-scanner-boundaries))
                     (fx+ (test-ios-adapter-flat-json) (test-c11-runtime-and-stress)))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_device_caps (am_native_service_val.h + iOS flat-JSON + -23 denial + 255/256/257/258 esc + AM_SLAB_FEED)") 0)
