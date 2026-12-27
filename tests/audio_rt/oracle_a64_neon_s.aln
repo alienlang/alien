@@ -1,5 +1,10 @@
 ;;; tests/audio_rt/oracle_a64_neon_s.aln -- Freestanding Typed Alien-S AArch64 NEON 18-kernel
-;;; differential oracle driver (`--target aarch64-none --alien-s --hidden -O2 --verify-ir`).
+;;; differential oracle driver (`--target aarch64-none --alien-s --hidden -O2 --verify-ir
+;;; --allow-syscall --embed-blob a64_neon_offs=<layout offsets>`).
+;;; This module also decides whether each kernel call kept its callee-saved registers and its
+;;; hostile FPCR/FPSR, and it writes output and exits through `a64-svc0`. The C trampoline only
+;;; maps memory (six syscall arguments), calls kernels indirectly, and reports raw observations
+;;; in `cmd[9..13]`: sentinel difference, then actual and hostile FPCR and FPSR.
 
 ;; Check low 32 bits of return value `got` against `want`.
 (def- rc_eq ((got i64) (want i64)) -> i64
@@ -116,6 +121,8 @@
   (ptr-put-u64! cmd 2 a0) (ptr-put-u64! cmd 3 a1)
   (ptr-put-u64! cmd 4 a2) (ptr-put-u64! cmd 5 a3)
   (ptr-put-u64! cmd 7 (shr op_fn_code 24))
+  (ptr-put-u64! cmd 9 0) (ptr-put-u64! cmd 10 0) (ptr-put-u64! cmd 11 0)
+  (ptr-put-u64! cmd 12 0) (ptr-put-u64! cmd 13 0)
   (return (bit-and op_fn_code 255)))
 
 ;; Emit a `WRITE` command for `ws[32768..32768+n)`.
@@ -552,9 +559,46 @@
                             (return (call-leaf emit_write cmd base (- p2 32768))))))
     (return 0)))
 
-;; Advance the freestanding AArch64 NEON 18-kernel differential oracle state machine by one step.
-(def a64_neon_step ((ws (slice u8 mut)) (slab (slice u8 mut)) (cmd (ptr u64 mut))) -> i64
-  (if (or (< (len ws) 65536) (ptr-null? cmd)) (return -1))
+;; Write `n` bytes at integer address `addr` to stdout, ignoring the result as the old harness did.
+(def- sys_write ((addr i64) (n i64)) -> i64
+  (return (a64-svc0 64 1 addr n 0)))
+
+;; Exit the process with `code`. The kernel doesn't return from this call.
+(def- sys_exit ((code i64)) -> i64
+  (return (a64-svc0 94 code 0 0 0)))
+
+;; Print `"A64_NEON_FAIL <decimal4>\n"` for a trampoline failure and exit with `code`.
+(def- fail_dec ((ws (slice u8 mut)) (base i64) (code i64)) -> i64
+  (let ((p0 i64 (call-leaf put_tag ws 32768 5642805061025543745 35512018617951 14))
+        (u i64 (mod code 10000))
+        (i i64 3))
+    (while (>= i 0)
+      (put! ws (+ p0 i) (+ 48 (mod u 10)))
+      (set! u (/ u 10))
+      (set! i (- i 1)))
+    (put! ws (+ p0 4) 10)
+    (let ((r i64 (call-leaf sys_write (+ base 32768) 19)))
+      (return (+ (call-leaf sys_exit code) (* r 0))))))
+
+;; Decide what the trampoline's raw observations in `cmd[9..13]` mean.
+;; A register difference fails with the call's code, a changed FPCR adds 1000, and a changed FPSR adds 2000.
+(def- call_fail_code ((cmd (ptr u64 mut))) -> i64
+  (if (!= (ptr-load-u64 cmd 9) 0) (return (ptr-load-u64 cmd 7)))
+  (if (!= (ptr-load-u64 cmd 10) (ptr-load-u64 cmd 11)) (return (+ (ptr-load-u64 cmd 7) 1000)))
+  (if (!= (ptr-load-u64 cmd 12) (ptr-load-u64 cmd 13)) (return (+ (ptr-load-u64 cmd 7) 2000)))
+  (return 0))
+
+;; Copy the 14 certified layout offsets that the runner embedded into `ws[0..112)`.
+(def- init_offsets ((ws (slice u8 mut))) -> i64
+  (if (!= (len (extern-blob a64_neon_offs)) 112) (return -1))
+  (let ((i i64 0))
+    (while (< i 14)
+      (put-u64! ws (shl i 3) (load-u64 (extern-blob a64_neon_offs) (shl i 3)))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Advance the oracle state machine by one state, returning its next command.
+(def- step_once ((ws (slice u8 mut)) (slab (slice u8 mut)) (cmd (ptr u64 mut))) -> i64
   (let ((st i64 (load-u32 ws 256)))
     (put-u32! ws 256 (+ st 1))
     (if (< st 30) (return (call-leaf step_gm_a ws slab cmd st)))
@@ -562,3 +606,25 @@
     (if (< st 95) (return (call-leaf step_k6_k12 ws slab cmd st)))
     (if (< st 102) (return (call-leaf step_opus ws cmd st)))
     (return (call-leaf step_r1_xfs ws cmd st))))
+
+;; Check the previous kernel call, then run states until the trampoline must map memory or call a kernel.
+;; Writes, failures and completion happen here, so the C loop only ever sees commands 2, 3 and 4.
+(def a64_neon_step ((ws (slice u8 mut)) (slab (slice u8 mut)) (cmd (ptr u64 mut))) -> i64
+  (if (or (< (len ws) 65536) (ptr-null? cmd)) (return -1))
+  (if (= (load-u32 ws 256) 0)
+    (if (!= (call-leaf init_offsets ws) 0) (return -1)))
+  (let ((bad i64 (call-leaf call_fail_code cmd)))
+    (if (!= bad 0) (return (call-leaf fail_dec ws (ptr-load-u64 cmd 0) bad))))
+  (while (= 1 1)
+    (ptr-put-u64! cmd 4 0)
+    (let ((op i64 (call-leaf step_once ws slab cmd)))
+      (if (= op 1)
+        (progn
+          (let ((r i64 (call-leaf sys_write (ptr-load-u64 cmd 1) (ptr-load-u64 cmd 2))))
+            (ptr-put-u64! cmd 8 (* r 0)))))
+      (if (= op 0) (return (call-leaf sys_exit 0)))
+      (if (< op 0)
+        (let ((r i64 (call-leaf sys_write (ptr-load-u64 cmd 1) (ptr-load-u64 cmd 2))))
+          (return (+ (call-leaf sys_exit (ptr-load-u64 cmd 3)) (* r 0)))))
+      (if (!= op 1) (return op))))
+  (return -1))

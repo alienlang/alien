@@ -1,5 +1,8 @@
-/* tests/audio_rt/oracle_a64_neon.c -- Minimal freestanding AArch64 syscall, AAPCS64 callee-save
- * sentinel, and hostile FPCR/FPSR trampoline for tests/audio_rt/oracle_a64_neon_s.aln (Typed Alien-S). */
+/* tests/audio_rt/oracle_a64_neon.c -- Freestanding AArch64 trampoline for the Typed Alien-S oracle
+ * in tests/audio_rt/oracle_a64_neon_s.aln. C keeps only what Typed Alien-S can't express here:
+ * the bare _start, a six-argument mmap, indirect calls through the kernel table, and inline
+ * assembly that loads callee-saved registers and reads FPCR/FPSR. The Alien module owns the
+ * layout offsets, every decision about the raw observations below, output, and exit. */
 #include <stddef.h>
 #include <stdint.h>
 #include "adsp_abi.h"
@@ -22,14 +25,9 @@
 #include "adsp_opus_pitch_xcorr.h"
 #include "adsp_r1_sound.h"
 #include "adsp_xf_safe.h"
-#include "a64_oracle_offs.h"
 
 extern int64_t a64_neon_step(uint8_t *ws, int64_t ws_len, uint8_t *slab, int64_t slab_len, uint64_t *cmd);
 
-static void sys_write(int fd, const void *buf, size_t n) {
-  register long x0 __asm__("x0") = fd, x1 __asm__("x1") = (long)buf, x2 __asm__("x2") = (long)n, x8 __asm__("x8") = 64;
-  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x8) : "memory");
-}
 static void sys_exit(int code) {
   register long x0 __asm__("x0") = code, x8 __asm__("x8") = 94;
   __asm__ volatile("svc #0" : : "r"(x0), "r"(x8));
@@ -41,15 +39,9 @@ static uint8_t *alloc_mmap(size_t bytes) {
   __asm__ volatile("svc #0" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8) : "memory");
   return ((unsigned long)x0 > (unsigned long)-4096L) ? NULL : (uint8_t *)x0;
 }
-static void fail_code(int code) {
-  char b[32] = "A64_NEON_FAIL 0000\n"; unsigned u = (unsigned)code;
-  for (int i = 17; i >= 14; i--) { b[i] = (char)('0' + (u % 10u)); u /= 10u; }
-  sys_write(1, b, 19u); sys_exit(code);
-}
-
 /* AAPCS64 callee-saved sentinel trampoline (verifies x19..x28, d8..d15, and sp survive verbatim). */
 static __attribute__((noinline)) uint64_t a64_call_sentinel(
-    const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t d0u, uint64_t *ok_out) {
+    const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t d0u, uint64_t *diff_out) {
   static const uint64_t SENTS[18] = {
     0xA11E001900001919ull, 0xA11E002000002020ull, 0xA11E002100002121ull, 0xA11E002200002222ull,
     0xA11E002300002323ull, 0xA11E002400002424ull, 0xA11E002500002525ull, 0xA11E002600002626ull,
@@ -95,24 +87,24 @@ static __attribute__((noinline)) uint64_t a64_call_sentinel(
     : : "x4","x5","x6","x7","x8","x11","x12","x13","x14","x15","x16","x17","x30",
         "v1","v2","v3","v4","v5","v6","v7","v16","v17","v18","v19","v20","v21","v22","v23",
         "v24","v25","v26","v27","v28","v29","v30","v31","cc","memory");
-  *ok_out = (diff == 0ull) ? 1ull : 0ull;
+  *diff_out = diff;
   return ret;
 }
 
-static int32_t call_s(const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t d0u, int code) {
-  uint64_t ok = 0, r = a64_call_sentinel(fn, a0, a1, a2, a3, d0u, &ok);
-  if (ok != 1ull) fail_code(code);
+/* cmd[9] takes the sentinel difference. A hostile call also fills cmd[10..13] with the actual
+ * and hostile FPCR and FPSR, read before the originals go back. */
+static int32_t call_s(const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t d0u, uint64_t *cmd) {
+  uint64_t r = a64_call_sentinel(fn, a0, a1, a2, a3, d0u, &cmd[9]);
   return (int32_t)(uint32_t)r;
 }
-static int32_t call_hostile_fp(const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t d0u, int code) {
+static int32_t call_hostile_fp(const void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t d0u, uint64_t *cmd) {
   uint64_t oc = adsp_a64_read_fpcr(), os = adsp_a64_read_fpsr();
   uint64_t hc = oc | (1ull << 24) | (1ull << 25) | (3ull << 22), hs = (1ull << 0);
   adsp_a64_write_fpcr(hc); adsp_a64_write_fpsr(hs);
-  int32_t rc = call_s(fn, a0, a1, a2, a3, d0u, code);
-  uint64_t ac = adsp_a64_read_fpcr(), as = adsp_a64_read_fpsr();
+  int32_t rc = call_s(fn, a0, a1, a2, a3, d0u, cmd);
+  cmd[10] = adsp_a64_read_fpcr(); cmd[11] = hc;
+  cmd[12] = adsp_a64_read_fpsr(); cmd[13] = hs;
   adsp_a64_write_fpcr(oc); adsp_a64_write_fpsr(os);
-  if (ac != hc) fail_code(code + 1000);
-  if (as != hs) fail_code(code + 2000);
   return rc;
 }
 
@@ -128,25 +120,18 @@ static const void *const g_fns[234] = {
   KF(adsp_licm_hyg), KF(adsp_edge_f), KF(adsp_opus_celt_imdct_960), KF(adsp_opus_celt_mdct_960),
   KF(adsp_opus_silk_resamp_16_to_48k), KF(adsp_opus_pitch_xcorr), KF(adsp_r1_sound), KF(adsp_xf_safe)
 };
-static const uint64_t g_offs[14] = {
-  OFF_OPS_ST_F32, OFF_OPS_ST_F64, OFF_OPS_ST_I32, OFF_OPS_ST_I64, OFF_OPS_ST_I16_S, OFF_GM_STATS,
-  OFF_BQ_STATS, OFF_BQ_STAGE, OFF_CC_PACC, OFF_CC_ST_BLK, OFF_CC_ST_CTL, OFF_CC_SCHED, OFF_ED_STAGE, OFF_ED_SCHED
-};
 
 void _start(void) {
   uint8_t *ws = alloc_mmap(262144u), *slab = ws;
   int64_t slab_len = 262144, last = 0;
-  uint64_t cmd[9] = {0};
+  uint64_t cmd[14] = {0};
   if (!ws) sys_exit(1);
-  __builtin_memcpy(ws, g_offs, sizeof(g_offs));
   for (;;) {
-    cmd[0] = (uint64_t)(uintptr_t)ws; cmd[4] = 0; cmd[8] = (uint64_t)last;
+    cmd[0] = (uint64_t)(uintptr_t)ws; cmd[8] = (uint64_t)last;
     int64_t op = a64_neon_step(ws, 262144, slab, slab_len, cmd);
-    if (op == 0) sys_exit(0);
-    if (op == 1) { sys_write(1, (const void *)cmd[1], (size_t)cmd[2]); last = 0; }
-    else if (op == 2) { slab = alloc_mmap((size_t)cmd[1]); slab_len = slab ? (int64_t)cmd[1] : 0; last = (int64_t)(uintptr_t)slab; }
-    else if (op == 3) { last = (int64_t)(uint32_t)call_s(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6], (int)cmd[7]); }
-    else if (op == 4) { last = (int64_t)(uint32_t)call_hostile_fp(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6], (int)cmd[7]); }
-    else { sys_write(1, (const void *)cmd[1], (size_t)cmd[2]); sys_exit((int)cmd[3]); }
+    if (op == 2) { slab = alloc_mmap((size_t)cmd[1]); slab_len = slab ? (int64_t)cmd[1] : 0; last = (int64_t)(uintptr_t)slab; }
+    else if (op == 3) { last = (int64_t)(uint32_t)call_s(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6], cmd); }
+    else if (op == 4) { last = (int64_t)(uint32_t)call_hostile_fp(g_fns[cmd[1]], cmd[2], cmd[3], cmd[4], cmd[5], cmd[6], cmd); }
+    else sys_exit(1);
   }
 }
