@@ -10,7 +10,6 @@
 
 (module os.boot_blob
   (import result :as res)
-  (import os.boot_codec :as bc)
   (export BlobState blobstate-cid blobstate-chunk blobstate-size blobstate-fed blobstate-levels
           bpk-blob-leaf bpk-blob-node bpk-blob-cid bpk-blob-new bpk-blob-feed bpk-blob-finish bpk-blob-check)
 
@@ -32,109 +31,100 @@
     (let ((clen (len chunk)))
       (bytes-sha256-slice (leaf-hdr clen) chunk 0 clen)))
 
-  ;; The CID of one leaf slice data[off..end) with zero payload copy via bytes-sha256-slice.
-  (def- leaf-slice-cid ((data str) (off i64) (end i64)) -> str
-    (let ((clen (fx- end off)))
-      (bytes-sha256-slice (leaf-hdr clen) data off clen)))
-
   ;; Append every child CID into !strbuf without intermediate string concatenations.
   (def- push-cids ((xs (list str)) (sb !strbuf)) -> !strbuf
     (if (null xs) sb (push-cids (cdr xs) (strbuf-push-str! sb (car xs)))))
 
   ;; The CID of one node over 2..64 child CIDs given in order.
   (def bpk-blob-node ((children (list str))) -> str
-    (let* ((k (len children))
-           ((sb !strbuf) (strbuf-new (fx+ 10 (fx* k 32))))
-           ((sb !strbuf) (strbuf-push-str! sb "AOSB1"))
-           ((sb !strbuf) (strbuf-push-byte! sb 1))
-           ((sb !strbuf) (strbuf-push-u32! sb k))
-           ((sb !strbuf) (push-cids children sb)))
-      (sha256 (strbuf-to-str sb))))
+    (let ((k (len children))) (sha256 (strbuf-to-str (push-cids children (node-hdr k (fx+ 10 (fxshl k 5))))))))
 
-  ;; Fast single-node Merkle CID for 2..64 chunks: reuses prebuilt full-chunk prefix and zero-copy bytes-sha256-slice.
-  (def- flat-leaves-node ((data str) (dlen i64) (off i64) (cs i64) (hdr-full str) (sb !strbuf)) -> str
-    (if (fx>= off dlen)
-        (sha256 (strbuf-to-str sb))
-      (let* ((end (if (fx> (fx+ off cs) dlen) dlen (fx+ off cs)))
-             (clen (fx- end off))
-             (cid (bytes-sha256-slice (if (fx= clen cs) hdr-full (leaf-hdr clen)) data off clen)))
-        (flat-leaves-node data dlen end cs hdr-full (strbuf-push-str! sb cid)))))
+  ;; A buffer of capacity cap holding the 10-byte prefix of a node over k CIDs: "AOSB" and "1\x01" as little-endian
+  ;; words, then u32 k.
+  (def- node-hdr ((k i64) (cap i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-u32! (strbuf-new cap) 1112756033) 305) k))
 
-  ;; The CID of a whole in-memory blob ("" for an invalid chunk size).
-  (def bpk-blob-cid ((data str) (chunk i64)) -> str
-    (let ((dlen (len data)))
+  ;; The CID of one node over the k child CIDs concatenated at cids[off..).
+  (def- node-cid ((cids str) (off i64) (k i64)) -> str
+    (bytes-sha256-slice (strbuf-to-str (node-hdr k 10)) cids off (fxshl k 5)))
+
+  ;; The leaf CID of the chunk data[off..off+n): reuses the prebuilt full-chunk prefix and zero-copy bytes-sha256-slice.
+  (def- leaf-cid ((data str) (off i64) (n i64) (cs i64) (hdr-full str)) -> str
+    (bytes-sha256-slice (if (fx= n cs) hdr-full (leaf-hdr n)) data off n))
+
+  ;; The CID of one group of 1..64 chunks data[off..end) (a lone chunk is promoted to its leaf CID).
+  (def- flat-leaves-node ((data str) (off i64) (end i64) (cs i64) (hdr-full str)) -> str
+    (let ((n (fx- end off)))
+      (if (fx<= n cs) (leaf-cid data off n cs hdr-full)
+        (let ((k (fx/ (fx+ n (fx- cs 1)) cs)))
+          (sha256 (strbuf-to-str (push-leaves data off end cs hdr-full (node-hdr k (fx+ 10 (fxshl k 5))))))))))
+
+  ;; Append the leaf CID of every chunk of data[off..end).
+  (def- push-leaves ((data str) (off i64) (end i64) (cs i64) (hdr-full str) (sb !strbuf)) -> !strbuf
+    (if (fx>= off end) sb
+      (let ((e (min2 (fx+ off cs) end)))
+        (push-leaves data e end cs hdr-full (strbuf-push-str! sb (leaf-cid data off (fx- e off) cs hdr-full))))))
+
+  ;; Append the CID of every 64-chunk group of data[off..n).
+  (def- push-groups ((data str) (off i64) (n i64) (cs i64) (hdr-full str) (sb !strbuf)) -> str
+    (if (fx>= off n) (strbuf-to-str sb)
+      (let ((e (min2 (fx+ off (fxshl cs 6)) n)))
+        (push-groups data e n cs hdr-full (strbuf-push-str! sb (flat-leaves-node data off e cs hdr-full))))))
+
+  ;; The root over the concatenated 32-byte CIDs of one level: 64 at a time become a node (a trailing lone CID is
+  ;; promoted) until one remains.
+  (def- fold-cids ((cids str) (off i64) (sb !strbuf)) -> str
+    (let* ((n (len cids)) (k (fx- (min2 (fx+ off 2048) n) off)))
       (cond
-        ((not (chunk-ok-p chunk)) "")
-        ((fx<= dlen chunk) (bpk-blob-leaf data))
-        ((fx<= dlen (fxshl chunk 6))
-         (let* ((k (fx/ (fx+ dlen (fx- chunk 1)) chunk))
-                (hdr-full (leaf-hdr chunk))
-                ((sb !strbuf) (strbuf-new (fx+ 10 (fxshl k 5))))
-                ((sb !strbuf) (strbuf-push-str! sb "AOSB1"))
-                ((sb !strbuf) (strbuf-push-byte! sb 1))
-                ((sb !strbuf) (strbuf-push-u32! sb k)))
-           (flat-leaves-node data dlen 0 chunk hdr-full sb)))
-        (t (let ((st (feed-all (bpk-blob-new "" chunk dlen) data 0)))
-             (if (res/ok-p st) (root-of (res/ok-val st)) ""))))))
+        ((fx= n 32) cids)
+        ((fx= k 0) (fold-cids (strbuf-to-str sb) 0 (strbuf-new 2048)))
+        (t (fold-cids cids (fx+ off k)
+                      (if (fx= k 32) (strbuf-push-slice! sb cids off n)
+                        (strbuf-push-str! sb (node-cid cids off (fxshr k 5)))))))))
 
-  ;; Feed a pre-validated chunk length and leaf CID into BlobState (caller already validated state and chunk bounds).
-  (def- push-leaf-cid ((st BlobState) (fed i64) (lcid str)) -> (res/Result BlobState str)
-    (let ((lv (push-level (blobstate-levels st) 0 lcid)))
-      (if (null lv)
-          (bc/bpk-corrupt "blob deeper than 4 levels")
-        (res/Ok (make-blobstate (blobstate-cid st) (blobstate-chunk st) (blobstate-size st) fed lv)))))
+  ;; The smaller of two integers.
+  (def- min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
-  ;; Feed every chunk of data from offset off without intermediate sub-string copies (validates state before slicing).
-  (def- feed-all ((st BlobState) (data str) (off i64)) -> (res/Result BlobState str)
-    (cond
-      ((not (state-ok-p st)) (bc/bpk-corrupt "blob verifier state"))
-      ((and (fx>= off (len data)) (fx> (blobstate-fed st) 0)) (res/Ok st))
-      (t (let* ((cs (blobstate-chunk st))
-                (end (if (fx> (fx+ off cs) (len data)) (len data) (fx+ off cs)))
-                (clen (fx- end off))
-                (fed (fx+ (blobstate-fed st) clen))
-                (r (cond
-                     ((fx> fed (blobstate-size st)) (bc/bpk-corrupt "blob longer than its declared size"))
-                     ((and (fx= clen 0) (fx> (blobstate-size st) 0)) (bc/bpk-corrupt "empty chunk"))
-                     (t (push-leaf-cid st fed (leaf-slice-cid data off end))))))
-           (if (or (res/err-p r) (fx>= end (len data))) r (feed-all (res/ok-val r) data end))))))
+  ;; The CID of a whole in-memory blob ("" for an invalid chunk size or more than 64^4 chunks).
+  (def bpk-blob-cid ((data str) (chunk i64)) -> str
+    (let ((n (len data)))
+      (cond
+        ((not (and (chunk-ok-p chunk) (fx<= n (fx* 16777216 chunk)))) "")
+        ((fx<= n chunk) (bpk-blob-leaf data))
+        ((fx<= n (fxshl chunk 6)) (flat-leaves-node data 0 n chunk (leaf-hdr chunk)))
+        (t (fold-cids (push-groups data 0 n chunk (leaf-hdr chunk) (strbuf-new 2048)) 0 (strbuf-new 2048))))))
 
   ;; A fresh verifier for a blob of size bytes in chunk-size leaves whose CID must equal cid (levels 0..3 hold
   ;; up to 64 pending CIDs each; level 4 holds only the root of a full 64^4-leaf tree).
   (def bpk-blob-new ((cid str) (chunk i64) (size i64)) -> BlobState
     (make-blobstate cid chunk size 0 (list nil nil nil nil nil)))
 
-  ;; Push cid onto level i of levels, collapsing a full group of 64 into a node one level up; nil when the
-  ;; tree would exceed depth 4 (a second CID at level 4).
-  (def- push-level ((levels (list (list str))) (i i64) (cid str)) -> (? (list (list str)))
-    (let ((acc (cons cid (nth-level levels i))))
+  ;; Push cid onto the first of levels, collapsing a full group of 64 into a node one level up; nil when the tree would
+  ;; exceed depth 4 (a second CID at the last level).
+  (def- push-level ((levels (list (list str))) (cid str)) -> (? (list (list str)))
+    (let ((acc (cons cid (car levels))) (up (cdr levels)))
       (cond
-        ((fx= i 4) (if (null (cdr acc)) (set-level levels i acc) nil))
-        ((fx< (len acc) 64) (set-level levels i acc))
-        (t (push-level (set-level levels i nil) (fx+ i 1) (bpk-blob-node (reverse acc)))))))
-
-  ;; Level i of levels.
-  (def- nth-level ((levels (list (list str))) (i i64)) -> (list str)
-    (if (fx= i 0) (car levels) (nth-level (cdr levels) (fx- i 1))))
-
-  ;; levels with level i replaced by acc.
-  (def- set-level ((levels (list (list str))) (i i64) (acc (list str))) -> (list (list str))
-    (if (fx= i 0) (cons acc (cdr levels)) (cons (car levels) (set-level (cdr levels) (fx- i 1) acc))))
+        ((null up) (if (null (cdr acc)) (list acc) nil))
+        ((fx< (len acc) 64) (cons acc up))
+        (t (let ((u (push-level up (bpk-blob-node (reverse acc))))) (if (null u) nil (cons nil u)))))))
 
   ;; Feed the next chunk: a valid state (chunk size, 32-byte expected CID, 0 <= size <= 64^4 chunks), every chunk
   ;; but the last exactly chunk bytes, the last 1..chunk bytes (a 0-byte blob is one empty feed), never beyond size.
   (def bpk-blob-feed ((st BlobState) (chunk str)) -> (res/Result BlobState str)
-    (let* ((fed (fx+ (blobstate-fed st) (len chunk)))
-           (last (fx= fed (blobstate-size st))))
+    (let* ((n (len chunk)) (cs (blobstate-chunk st)) (size (blobstate-size st)) (fed0 (blobstate-fed st)) (fed (fx+ fed0 n))
+           (lvs (blobstate-levels st))
+           (no (cond
+                 ((not (state-ok-p st)) "blob verifier state")
+                 ((and (fx= fed0 size) (not (all-empty-p lvs))) "blob already complete")
+                 ((fx> fed size) "blob longer than its declared size")
+                 ((fx> n cs) "blob chunk longer than chunk_size")
+                 ((not (or (fx= fed size) (fx= n cs))) "blob chunk length")
+                 ((and (fx= n 0) (fx> size 0)) "empty chunk")
+                 (t nil)))
+           (lv (if (null no) (push-level lvs (bpk-blob-leaf chunk)) nil)))
       (cond
-        ((not (state-ok-p st)) (bc/bpk-corrupt "blob verifier state"))
-        ((and (fx= (blobstate-fed st) (blobstate-size st)) (not (higher-empty-p (blobstate-levels st) 0)))
-         (bc/bpk-corrupt "blob already complete"))
-        ((fx> fed (blobstate-size st)) (bc/bpk-corrupt "blob longer than its declared size"))
-        ((fx> (len chunk) (blobstate-chunk st)) (bc/bpk-corrupt "blob chunk longer than chunk_size"))
-        ((and (not last) (not (fx= (len chunk) (blobstate-chunk st)))) (bc/bpk-corrupt "blob chunk length"))
-        ((and (fx= (len chunk) 0) (fx> (blobstate-size st) 0)) (bc/bpk-corrupt "empty chunk"))
-        (t (push-leaf-cid st fed (bpk-blob-leaf chunk))))))
+        ((not (null lv)) (res/Ok (make-blobstate (blobstate-cid st) cs size fed lv)))
+        (t (corrupt (if (null no) "blob deeper than 4 levels" no))))))
 
   ;; A verifier state is usable: a valid chunk size, a 32-byte expected CID (or "" for CID computation) and a size
   ;; of at most 64^4 chunks.
@@ -147,48 +137,41 @@
   (def- chunk-ok-p ((cs i64)) -> bool
     (and (fx>= cs 1) (fx<= cs 65536) (fx= (fxand cs (fx- cs 1)) 0)))
 
-  ;; True when every level with index >= from is empty.
-  (def- higher-empty-p ((levels (list (list str))) (from i64)) -> bool
-    (or (null levels)
-        (and (or (fx> from 0) (null (car levels))) (higher-empty-p (cdr levels) (fx- from 1)))))
+  ;; True when every level is empty.
+  (def- all-empty-p ((levels (list (list str)))) -> bool
+    (or (null levels) (and (null (car levels)) (all-empty-p (cdr levels)))))
 
-  ;; The root CID of a completely fed state (the cascade that closes every trailing group).
-  (def- root-of ((st BlobState)) -> str
-    (close-level (blobstate-levels st) 0))
-
-  ;; Close level i: an empty level passes up; a lone CID with nothing above is the root; otherwise the trailing
-  ;; group (promoted when it is a singleton) is pushed to level i + 1.
-  (def- close-level ((levels (list (list str))) (i i64)) -> str
-    (let ((acc (nth-level levels i)))
+  ;; The root CID of a completely fed state (the cascade that closes every trailing group from its lowest level): an
+  ;; empty level passes up; a lone CID with nothing above is the root; otherwise the trailing group (promoted when it is
+  ;; a singleton) is pushed one level up.
+  (def- close-level ((levels (list (list str)))) -> str
+    (let* ((acc (car levels)) (up (cdr levels)) (one (and (not (null acc)) (null (cdr acc)))))
       (cond
-        ((fx>= i 4) (if (and (not (null acc)) (null (cdr acc))) (car acc) ""))
-        ((null acc) (close-level levels (fx+ i 1)))
-        ((and (null (cdr acc)) (higher-empty-p levels (fx+ i 1))) (car acc))
-        (t (let ((up (push-level (set-level levels i nil) (fx+ i 1)
-                                 (if (null (cdr acc)) (car acc) (bpk-blob-node (reverse acc))))))
-             (if (null up) "" (close-level up (fx+ i 1))))))))
+        ((null up) (if one (car acc) ""))
+        ((null acc) (close-level up))
+        ((and one (all-empty-p up)) (car acc))
+        (t (let ((u (push-level up (if one (car acc) (bpk-blob-node (reverse acc)))))) (if (null u) "" (close-level u)))))))
 
   ;; Finish: a valid state with a 32-byte expected CID, the whole declared size fed (a 0-byte blob is the empty
   ;; leaf), and a root equal to the expected CID.
   (def bpk-blob-finish ((st BlobState)) -> (res/Result bool str)
-    (let ((root (cond
-                  ((not (higher-empty-p (blobstate-levels st) 0)) (root-of st))
-                  ((fx= (blobstate-size st) 0) (bpk-blob-leaf ""))
-                  (t ""))))
-      (cond
-        ((not (and (state-ok-p st) (fx= (len (blobstate-cid st)) 32))) (bc/bpk-corrupt "blob verifier state"))
-        ((not (fx= (blobstate-fed st) (blobstate-size st))) (bc/bpk-corrupt "blob shorter than its declared size"))
-        ((not (fx= (len root) 32)) (bc/bpk-corrupt "blob tree incomplete"))
-        ((equal root (blobstate-cid st)) (res/Ok t))
-        (t (bc/bpk-corrupt "blob CID mismatch")))))
+    (let* ((lvs (blobstate-levels st)) (size (blobstate-size st)) (cid (blobstate-cid st))
+           (root (cond ((not (all-empty-p lvs)) (close-level lvs)) ((fx= size 0) (bpk-blob-leaf "")) (t "")))
+           (no (cond
+                 ((not (and (state-ok-p st) (fx= (len cid) 32))) "blob verifier state")
+                 ((not (fx= (blobstate-fed st) size)) "blob shorter than its declared size")
+                 ((not (fx= (len root) 32)) "blob tree incomplete")
+                 ((equal root cid) nil)
+                 (t "blob CID mismatch"))))
+      (if (null no) (res/Ok t) (corrupt no))))
 
-  ;; Verify an in-memory blob against its CID (validates chunk size and 32-byte CID before slicing; fast single-node path <= 64 chunks).
+  ;; Verify an in-memory blob against its CID (a 32-byte CID, a valid chunk size and at most 64^4 chunks).
   (def bpk-blob-check ((data str) (cid str) (chunk i64)) -> (res/Result bool str)
-    (let ((dlen (len data)))
+    (let ((got (if (fx= (len cid) 32) (bpk-blob-cid data chunk) "")))
       (cond
-        ((or (not (chunk-ok-p chunk)) (not (fx= (len cid) 32))) (bc/bpk-corrupt "blob verifier state"))
-        ((fx<= dlen (fxshl chunk 6))
-         (let ((got (bpk-blob-cid data chunk)))
-           (if (equal got cid) (res/Ok t) (bc/bpk-corrupt "blob CID mismatch"))))
-        (t (let ((st (feed-all (bpk-blob-new cid chunk dlen) data 0)))
-             (if (res/err-p st) (res/Err (res/err-err st)) (bpk-blob-finish (res/ok-val st)))))))))
+        ((equal got "") (corrupt "blob verifier state"))
+        ((equal got cid) (res/Ok t))
+        (t (corrupt "blob CID mismatch")))))
+
+  ;; The refusal ERR_CORRUPT with detail why.
+  (def- corrupt ((why str)) -> (res/Result any str) (res/Err (cat "ERR_CORRUPT: " why))))

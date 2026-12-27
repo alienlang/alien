@@ -9,11 +9,10 @@
 ;;; rollover Steps 1 to 4), the BootBackend execution wrappers (the read-slice/write-slice/erase-block/is-range-blank/
 ;;; flush subset of AlienFS FsBackend), the injected FloorPort floor sequencing of Section 7.3, and the anchor-copy
 ;;; planner of Section 7.4. AOSC is untrusted steering (P1): nothing here grants authority, so a hostile medium can
-;;; only deny service. Imports result, os.sys (error tokens) and os.boot_access only: no keystore, no crypto, no codec.
+;;; only deny service. Imports result, os.boot_access and os.boot_sm only: no keystore, no crypto, no codec.
 
 (module os.boot_ctl
   (import result :as res)
-  (import os.sys :as sys)
   (import os.boot_access :as ba)
   (import os.boot_sm :as sm)
   (export
@@ -86,95 +85,79 @@
     (flags i64) (bcb-seq i64) (boot-seq i64) (active i64) (state-a i64) (tries-a i64) (state-b i64) (tries-b i64)
     (release-a str) (release-b str) (svn-a i64) (svn-b i64) (rel-seq-a i64) (rel-seq-b i64))
 
-  ;; Read u16 at p.
-  (def- rd16 ((b str) (p i64)) -> i64
-    (bytes-u16-at b p))
-
-  ;; Read u32 at p.
-  (def- rd32 ((b str) (p i64)) -> i64
-    (bytes-u32-at b p))
-
   ;; Read u64 at p, or -1 above BA-MAX-ID (never valid).
   (def- rd64 ((b str) (p i64)) -> i64
     (let ((hi (bytes-u32-at b (fx+ p 4))))
       (if (fx> hi 1048575) -1 (fx+ (bytes-u32-at b p) (fxshl hi 32)))))
 
-  ;; n zero bytes (fast 4x u64 path for n=32, single !strbuf otherwise).
-  (def- zeros ((n i64)) -> str
-    (if (fx= n 32)
-        (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 32) 0) 0) 0) 0))
-      (repeat-byte 0 n (strbuf-new (if (fx> n 0) n 0)))))
+  ;; 32 zero bytes (the digest of an EMPTY slot).
+  (def- zeros () -> str
+    (strbuf-to-str (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 32) 0) 0) 0) 0)))
 
-  ;; True when every byte of b is zero (fast u32-word path for 32-byte digests).
+  ;; True when b is 32 zero bytes.
   (def- all-zero-p ((b str)) -> bool
-    (if (fx= (len b) 32)
-        (fx= (fxor (fxor (fxor (bytes-u32-at b 0) (bytes-u32-at b 4)) (fxor (bytes-u32-at b 8) (bytes-u32-at b 12)))
-                   (fxor (fxor (bytes-u32-at b 16) (bytes-u32-at b 20)) (fxor (bytes-u32-at b 24) (bytes-u32-at b 28)))) 0)
-      (all-zero-from b 0)))
+    (and (fx= (len b) 32)
+         (fx= (fxor (fxor (fxor (bytes-u32-at b 0) (bytes-u32-at b 4)) (fxor (bytes-u32-at b 8) (bytes-u32-at b 12)))
+                    (fxor (fxor (bytes-u32-at b 16) (bytes-u32-at b 20)) (fxor (bytes-u32-at b 24) (bytes-u32-at b 28)))) 0)))
 
-  ;; Check from i.
-  (def- all-zero-from ((b str) (i i64)) -> bool
-    (or (fx>= i (len b)) (and (fx= (byte b i) 0) (all-zero-from b (fx+ i 1)))))
+  ;; True when d is a non-zero 32-byte digest.
+  (def- digest-ok-p ((d str)) -> bool
+    (and (fx= (len d) 32) (not (all-zero-p d))))
 
   ;; Castagnoli CRC32C of all of b (the runtime builtin).
   (def bpk-crc32c ((b str)) -> i64
     (bytes-crc32c b 0 (len b)))
 
-  ;; Little-endian u32 (single !strbuf).
-  (def- le32 ((x i64)) -> str
-    (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) x)))
-
-  ;; Eight little-endian bytes of x (0 <= x <= BA-MAX-ID).
-  (def- le64 ((x i64)) -> str
-    (strbuf-to-str (strbuf-push-u64! (strbuf-new 8) x)))
-
-  ;; u16 little-endian.
-  (def- le16 ((x i64)) -> str
-    (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxand x 255)) (fxand (fxshr x 8) 255))))
-
-  ;; The 124 bytes before the CRC.
-  (def- aosc-body ((r BootControl)) -> str
-    (cat "AOSC" (le16 1) (le16 (bootcontrol-flags r)) (le64 (bootcontrol-bcb-seq r)) (le64 (bootcontrol-boot-seq r))
-         (bytes-byte (bootcontrol-active r)) (bytes-byte (bootcontrol-state-a r)) (bytes-byte (bootcontrol-tries-a r))
-         (bytes-byte (bootcontrol-state-b r)) (bytes-byte (bootcontrol-tries-b r)) (zeros 3) (bootcontrol-release-a r)
-         (bootcontrol-release-b r) (le32 (bootcontrol-svn-a r)) (le32 (bootcontrol-svn-b r)) (le64 (bootcontrol-rel-seq-a r))
-         (le64 (bootcontrol-rel-seq-b r)) (zeros 4)))
-
-  ;; The 128-byte record: body || crc32c(body). Emitters encode only records that pass bpk-aosc-valid-p.
+  ;; The 128-byte record: 124 bytes of magic, version and little-endian fields || crc32c(them). Emitters encode only
+  ;; records that pass bpk-aosc-valid-p.
   (def bpk-aosc-encode ((r BootControl)) -> str
-    (let ((b (aosc-body r)))
-      (cat b (le32 (bpk-crc32c b)))))
+    (let* (((sb !strbuf) (strbuf-push-u16! (strbuf-push-str! (strbuf-new 128) "AOSC") 1))
+           ((sb !strbuf) (strbuf-push-u16! sb (bootcontrol-flags r)))
+           ((sb !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb (bootcontrol-bcb-seq r)) (bootcontrol-boot-seq r)))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (bootcontrol-active r)) (bootcontrol-state-a r)))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (bootcontrol-tries-a r)) (bootcontrol-state-b r)))
+           ((sb !strbuf) (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! sb (bootcontrol-tries-b r)) 0) 0))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-push-str! sb (bootcontrol-release-a r)) (bootcontrol-release-b r)))
+           ((sb !strbuf) (strbuf-push-u32! (strbuf-push-u32! sb (bootcontrol-svn-a r)) (bootcontrol-svn-b r)))
+           ((sb !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb (bootcontrol-rel-seq-a r)) (bootcontrol-rel-seq-b r)))
+           (b (strbuf-to-str (strbuf-push-u32! sb 0))))
+      (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! (strbuf-new 128) b) (bpk-crc32c b)))))
 
   ;; One slot's fields are consistent: EMPTY has zero tries, release, svn and rel_seq; non-EMPTY has a non-zero
   ;; release, 1 <= svn <= BA-MAX-U32 and 1 <= rel_seq <= BA-MAX-ID; state 0..3, tries 0..7.
   (def- slot-fields-ok-p ((st i64) (tr i64) (rel str) (svn i64) (seq i64)) -> bool
-    (and (fx>= st 0) (fx<= st 3) (fx>= tr 0) (fx<= tr 7) (fx= (len rel) 32)
-         (if (fx= st 0)
-             (and (fx= tr 0) (all-zero-p rel) (fx= svn 0) (fx= seq 0))
-           (and (not (all-zero-p rel)) (fx>= svn 1) (fx<= svn (ba/BA-MAX-U32)) (ba/os-ba-valid-id-p seq)))))
+    (and (fx= (fxand st 3) st) (fx= (fxand tr 7) tr)
+         (if (fx= st 0) (and (fx= (fxor tr (fxor svn seq)) 0) (all-zero-p rel))
+           (and (digest-ok-p rel) (fx>= svn 1) (fx<= svn (ba/BA-MAX-U32)) (ba/os-ba-valid-id-p seq)))))
 
   ;; The validity predicate of Appendix B.7 over the decoded fields (the CRC, magic, version and reserved bytes are
   ;; the decoder's): flags bits 0 to 3 only, both sequences in 1..BA-MAX-ID, active 0 or 1, consistent slots.
   (def bpk-aosc-valid-p ((r BootControl)) -> bool
-    (and (fx>= (bootcontrol-flags r) 0) (fx<= (bootcontrol-flags r) 15) (ba/os-ba-valid-id-p (bootcontrol-bcb-seq r))
-         (ba/os-ba-valid-id-p (bootcontrol-boot-seq r)) (or (fx= (bootcontrol-active r) 0) (fx= (bootcontrol-active r) 1))
+    (and (ba/os-ba-valid-id-p (bootcontrol-bcb-seq r)) (ba/os-ba-valid-id-p (bootcontrol-boot-seq r))
+         (fx= (fxand (bootcontrol-flags r) 15) (bootcontrol-flags r)) (slot-id-p (bootcontrol-active r))
          (slot-fields-ok-p (bootcontrol-state-a r) (bootcontrol-tries-a r) (bootcontrol-release-a r) (bootcontrol-svn-a r)
                            (bootcontrol-rel-seq-a r))
          (slot-fields-ok-p (bootcontrol-state-b r) (bootcontrol-tries-b r) (bootcontrol-release-b r) (bootcontrol-svn-b r)
                            (bootcontrol-rel-seq-b r))))
 
+  ;; True for a system slot or block number (0 or 1).
+  (def- slot-id-p ((x i64)) -> bool
+    (fx= (fxand x 1) x))
+
   ;; Decode one 128-byte slot: the CRC first, then magic, version, reserved bytes and the validity predicate
   ;; (ERR_CORRUPT on any failure; a scan classifies such a slot INVALID).
   (def bpk-aosc-decode ((b str)) -> (res/Result BootControl str)
-    (cond
-      ((not (fx= (len b) 128)) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC record length")))
-      ((not (fx= (bytes-u32-at b 124) (bytes-crc32c b 0 124))) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC CRC")))
-      ((not (and (fx= (bytes-u32-at b 0) 1129533249) (fx= (bytes-u16-at b 4) 1))) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC magic or version")))
-      ((not (and (fx= (fxor (byte b 29) (fxor (byte b 30) (byte b 31))) 0) (fx= (bytes-u32-at b 120) 0)))
-       (res/Err (sys/os-err "ERR_CORRUPT" "AOSC reserved bytes")))
-      (t (let ((r (make-bootcontrol (rd16 b 6) (rd64 b 8) (rd64 b 16) (byte b 24) (byte b 25) (byte b 26) (byte b 27) (byte b 28)
-                                    (sub b 32 64) (sub b 64 96) (rd32 b 96) (rd32 b 100) (rd64 b 104) (rd64 b 112))))
-           (if (bpk-aosc-valid-p r) (res/Ok r) (res/Err (sys/os-err "ERR_CORRUPT" "AOSC validity predicate")))))))
+    (let ((no (cond
+                ((not (fx= (len b) 128)) "record length")
+                ((not (fx= (bytes-u32-at b 124) (bytes-crc32c b 0 124))) "CRC")
+                ((not (and (fx= (bytes-u32-at b 0) 1129533249) (fx= (bytes-u16-at b 4) 1))) "magic or version")
+                ((not (and (fx= (fxshr (bytes-u32-at b 28) 8) 0) (fx= (bytes-u32-at b 120) 0))) "reserved bytes")
+                (t nil))))
+      (if (not (null no)) (res/Err (cat "ERR_CORRUPT: AOSC " no))
+        (let ((r (make-bootcontrol (bytes-u16-at b 6) (rd64 b 8) (rd64 b 16) (byte b 24) (byte b 25) (byte b 26) (byte b 27)
+                                   (byte b 28) (sub b 32 64) (sub b 64 96) (bytes-u32-at b 96) (bytes-u32-at b 100)
+                                   (rd64 b 104) (rd64 b 112))))
+          (if (bpk-aosc-valid-p r) (res/Ok r) (res/Err "ERR_CORRUPT: AOSC validity predicate"))))))
 
   ;; The successor rule over two valid records: bcb_seq = old + 1 (no successor of BA-MAX-ID); boot_seq advances by
   ;; one (saturating) at a boot's first publication and is unchanged by later ones in the same boot.
@@ -201,10 +184,10 @@
   ;; A geometry is usable: 128 <= stride <= block-size <= 2^30, 2 <= slots <= block-size / stride, and two
   ;; non-overlapping blocks whose ends stay below BA-MAX-ID (so no offset arithmetic can overflow).
   (def bpk-geom-ok-p ((g BootGeom)) -> bool
-    (let ((bs (bootgeom-block-size g)) (st (bootgeom-stride g)) (o0 (bootgeom-off0 g)) (o1 (bootgeom-off1 g)))
-      (and (fx>= st 128) (fx<= st bs) (fx<= bs 1073741824) (fx>= (bootgeom-slots g) 2) (fx<= (bootgeom-slots g) (fx/ bs st))
-           (fx>= o0 0) (fx>= o1 0) (fx<= o0 (fx- (ba/BA-MAX-ID) bs)) (fx<= o1 (fx- (ba/BA-MAX-ID) bs))
-           (or (fx>= o1 (fx+ o0 bs)) (fx>= o0 (fx+ o1 bs))))))
+    (let* ((bs (bootgeom-block-size g)) (st (bootgeom-stride g)) (n (bootgeom-slots g)) (o0 (bootgeom-off0 g))
+           (o1 (bootgeom-off1 g)))
+      (and (fx>= st 128) (fx<= st bs) (fx<= bs 1073741824) (fx>= n 2) (fx<= n (fx/ bs st)) (fx>= o0 0) (fx>= o1 0)
+           (fx<= o0 (fx- (ba/BA-MAX-ID) bs)) (fx<= o1 (fx- (ba/BA-MAX-ID) bs)) (or (fx>= o1 (fx+ o0 bs)) (fx>= o0 (fx+ o1 bs))))))
 
   ;; The byte offset of slot i of block b (for a usable geometry and 0 <= i < slots).
   (def bpk-slot-off ((g BootGeom) (b i64) (i i64)) -> i64
@@ -236,17 +219,23 @@
 
   ;; The placeholder record of a scan or selection without one (never valid: bcb_seq 0).
   (def bpk-no-record () -> BootControl
-    (make-bootcontrol 0 0 0 0 0 0 0 0 (zeros 32) (zeros 32) 0 0 0 0))
+    (let ((z (zeros))) (make-bootcontrol 0 0 0 0 0 0 0 0 z z 0 0 0 0)))
 
   ;; The class of one slot read, with its record when VALID (the placeholder otherwise); a data read that is not
   ;; exactly 128 bytes is incomplete, so UNKNOWN.
   (def bpk-slot-class ((r SlotRead)) -> (pair i64 BootControl)
+    (if (data-read-p r)
+        (let ((d (bpk-aosc-decode (slotread-bytes r))))
+          (if (res/ok-p d) (cons (BPK-SL-VALID) (res/ok-val d)) (cons (BPK-SL-INVALID) (bpk-no-record))))
+      (cons (if (fx= (slotread-status r) 0) (BPK-SL-BLANK) (BPK-SL-UNKNOWN)) (bpk-no-record))))
+
+  ;; The class of one slot read without its record.
+  (def- slot-code ((r SlotRead)) -> i64
     (cond
-      ((fx= (slotread-status r) 0) (cons (BPK-SL-BLANK) (bpk-no-record)))
-      ((and (fx= (slotread-status r) 1) (fx= (len (slotread-bytes r)) 128))
-       (let ((d (bpk-aosc-decode (slotread-bytes r))))
-         (if (res/ok-p d) (cons (BPK-SL-VALID) (res/ok-val d)) (cons (BPK-SL-INVALID) (bpk-no-record)))))
-      (t (cons (BPK-SL-UNKNOWN) (bpk-no-record)))))
+      ((fx= (slotread-status r) 0) (BPK-SL-BLANK))
+      ((not (data-read-p r)) (BPK-SL-UNKNOWN))
+      ((res/ok-p (bpk-aosc-decode (slotread-bytes r))) (BPK-SL-VALID))
+      (t (BPK-SL-INVALID))))
 
   ;; A block's scan: its class, its selected record (VALID blocks; the placeholder otherwise), the highest VALID
   ;; bcb_seq in it and the highest VALID boot_seq in it (0 if none).
@@ -259,30 +248,30 @@
         (scan-acc rs t nil 0 0 nil)
       (make-blockscan (BPK-BK-UNKNOWN) (bpk-no-record) 0 0)))
 
-  ;; Accumulate: all blank so far, any unknown, the highest VALID bcb_seq and boot_seq, the records at that bcb_seq.
+  ;; Accumulate: all blank so far, any unknown, the highest VALID bcb_seq and boot_seq (both 0 without a VALID slot), the
+  ;; records at that bcb_seq.
   (def- scan-acc ((rs (list SlotRead)) (blank bool) (unknown bool) (high i64) (hboot i64) (top (list BootControl))) -> BlockScan
     (if (null rs)
-        (cond
-          (unknown (make-blockscan (BPK-BK-UNKNOWN) (bpk-no-record) high hboot))
-          (blank (make-blockscan (BPK-BK-BLANK) (bpk-no-record) 0 0))
-          ((null top) (make-blockscan (BPK-BK-NOVALID) (bpk-no-record) 0 0))
-          ((all-same-p (cdr top) (car top)) (make-blockscan (BPK-BK-VALID) (car top) high hboot))
-          (t (make-blockscan (BPK-BK-CONFLICT) (bpk-no-record) high hboot)))
+        (let ((c (cond
+                   (unknown (BPK-BK-UNKNOWN))
+                   (blank (BPK-BK-BLANK))
+                   ((null top) (BPK-BK-NOVALID))
+                   ((all-same-p (cdr top) (car top)) (BPK-BK-VALID))
+                   (t (BPK-BK-CONFLICT)))))
+          (make-blockscan c (if (fx= c (BPK-BK-VALID)) (car top) (bpk-no-record)) high hboot))
       (let* ((sr (car rs)) (st (slotread-status sr)))
         (cond
           ((fx= st 0) (scan-acc (cdr rs) blank unknown high hboot top))
-          ((and (fx= st 1) (fx= (len (slotread-bytes sr)) 128))
-           (let ((d (bpk-aosc-decode (slotread-bytes sr))))
-             (if (res/err-p d)
-                 (scan-acc (cdr rs) nil unknown high hboot top)
-               (let* ((r (res/ok-val d))
-                      (bs (bootcontrol-bcb-seq r))
-                      (hb (if (fx> (bootcontrol-boot-seq r) hboot) (bootcontrol-boot-seq r) hboot)))
-                 (cond
-                   ((fx> bs high) (scan-acc (cdr rs) nil unknown bs hb (list r)))
-                   ((fx= bs high) (scan-acc (cdr rs) nil unknown high hb (cons r top)))
-                   (t (scan-acc (cdr rs) nil unknown high hb top)))))))
-          (t (scan-acc (cdr rs) nil t high hboot top))))))
+          ((not (data-read-p sr)) (scan-acc (cdr rs) nil t high hboot top))
+          (t (let ((d (bpk-aosc-decode (slotread-bytes sr))))
+               (if (res/err-p d) (scan-acc (cdr rs) nil unknown high hboot top)
+                 (let* ((r (res/ok-val d)) (bs (bootcontrol-bcb-seq r)))
+                   (scan-acc (cdr rs) nil unknown (max2 bs high) (max2 (bootcontrol-boot-seq r) hboot)
+                             (cond ((fx> bs high) (list r)) ((fx= bs high) (cons r top)) (t top)))))))))))
+
+  ;; True when sr is a complete data read (status 1, exactly 128 bytes).
+  (def- data-read-p ((sr SlotRead)) -> bool
+    (and (fx= (slotread-status sr) 1) (fx= (len (slotread-bytes sr)) 128)))
 
   ;; True when every record in rs encodes identically to r (identical duplicates count as one).
   (def- all-same-p ((rs (list BootControl)) (r BootControl)) -> bool
@@ -292,25 +281,20 @@
   ;; and highest VALID bcb_seq and boot_seq, then every slot in order with its class and, for a complete data read,
   ;; its bytes (so another record, a slot that turned INVALID or a moved copy is a change, not only another class).
   (def bpk-scan-sig ((g BootGeom) (rs (list SlotRead))) -> str
-    (let ((b (bpk-block-scan g rs)))
-      (cat (bytes-byte (blockscan-class b)) (bpk-aosc-encode (blockscan-record b)) (le64 (fxand (blockscan-high b) (ba/BA-MAX-ID)))
-           (le64 (fxand (blockscan-high-boot b) (ba/BA-MAX-ID))) (slot-sigs-buf rs (strbuf-new 256) 0))))
+    (let* ((b (bpk-block-scan g rs))
+           ((sb !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-new 256) (blockscan-class b)) (bpk-aosc-encode (blockscan-record b)))))
+      (slot-sigs-buf rs (strbuf-push-u64! (strbuf-push-u64! sb (fxand (blockscan-high b) (ba/BA-MAX-ID)))
+                                          (fxand (blockscan-high-boot b) (ba/BA-MAX-ID))) 145)))
 
   ;; Append each slot's class byte and (for complete 128-byte data reads) raw bytes into !strbuf in O(N),
-  ;; preserving the exact 64 MiB string-length ceiling during accumulation.
+  ;; preserving the exact 64 MiB string-length ceiling during accumulation (n counts the bytes appended so far).
   (def- slot-sigs-buf ((rs (list SlotRead)) (sb !strbuf) (n i64)) -> str
-    (if (null rs)
-        (strbuf-to-str sb)
-      (let* ((sr (car rs)) (st (slotread-status sr))
-             (is-data (and (fx= st 1) (fx= (len (slotread-bytes sr)) 128)))
-             (n1 (fx+ n (if is-data 129 1))))
-        (cond
-          ((fx> n1 67108864) (error "String length limit exceeded (limit 67108864 bytes)\n"))
-          (is-data
-           (let* ((raw (slotread-bytes sr))
-                  (cls (if (res/ok-p (bpk-aosc-decode raw)) (BPK-SL-VALID) (BPK-SL-INVALID))))
-             (slot-sigs-buf (cdr rs) (strbuf-push-str! (strbuf-push-byte! sb cls) raw) n1)))
-          (t (slot-sigs-buf (cdr rs) (strbuf-push-byte! sb (if (fx= st 0) (BPK-SL-BLANK) (BPK-SL-UNKNOWN))) n1))))))
+    (if (null rs) (strbuf-to-str sb)
+      (let* ((sr (car rs)) (c (slot-code sr)) (data (or (fx= c (BPK-SL-VALID)) (fx= c (BPK-SL-INVALID))))
+             (n1 (fx+ n (if data 129 1))))
+        (if (fx> n1 67108864) (error "String length limit exceeded (limit 67108864 bytes)\n")
+          (let (((sb !strbuf) (strbuf-push-byte! sb c)))
+            (slot-sigs-buf (cdr rs) (if data (strbuf-push-str! sb (slotread-bytes sr)) sb) n1))))))
 
   ;; Selection outcomes.
   (def BPK-SEL-RESTRICTED () -> i64 1)
@@ -336,32 +320,33 @@
   ;; (any block UNKNOWN) routes by the other block's VALID record, restricted, and never resets; a selected record
   ;; with flags bit 2 (reset_requested) runs BCB-RESET in the other rows.
   (def bpk-select ((b0 BlockScan) (b1 BlockScan)) -> Selection
-    (let* ((h (max2 (blockscan-high b0) (blockscan-high b1))) (hb (max2 (blockscan-high-boot b0) (blockscan-high-boot b1)))
-           (c0 (blockscan-class b0)) (c1 (blockscan-class b1)) (v0 (fx= c0 (BPK-BK-VALID))) (v1 (fx= c1 (BPK-BK-VALID))))
-      (cond
-        ((or (fx= c0 (BPK-BK-UNKNOWN)) (fx= c1 (BPK-BK-UNKNOWN)))
-         (make-selection 1 (BPK-SEL-RESTRICTED) (cond (v0 (blockscan-record b0)) (v1 (blockscan-record b1)) (t (bpk-no-record)))
-                         (cond (v0 0) (v1 1) (t -1)) h hb nil))
-        ((or (and (fx= c0 (BPK-BK-CONFLICT)) (fx= (blockscan-high b0) h)) (and (fx= c1 (BPK-BK-CONFLICT)) (fx= (blockscan-high b1) h)))
-         (make-selection 2 (BPK-SEL-RESET-CONFLICT) (bpk-no-record) -1 h hb t))
-        (t
-         (let* ((eq-rec (and v0 v1 (equal (bpk-aosc-encode (blockscan-record b0)) (bpk-aosc-encode (blockscan-record b1)))))
-                (w (sm/sm-ctl-mirror-winner (if v0 1 0) (blockscan-high b0) (if v1 1 0) (blockscan-high b1) (if eq-rec 1 0))))
-           (cond
-             (eq-rec (with-bit2 (make-selection 3 (BPK-SEL-DURABLE-DUAL) (blockscan-record b0) 2 h hb nil)))
-             ((fx= w -1) (make-selection 4 (BPK-SEL-RESET-CONFLICT) (bpk-no-record) -1 h hb t))
-             ((and v0 v1 (fx= w 1)) (with-bit2 (make-selection 5 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b0) 0 h hb nil)))
-             ((and v0 v1 (fx= w 2)) (with-bit2 (make-selection 5 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b1) 1 h hb nil)))
-             ((fx= w 1) (with-bit2 (make-selection 6 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b0) 0 h hb nil)))
-             ((fx= w 2) (with-bit2 (make-selection 6 (BPK-SEL-DURABLE-SINGLE) (blockscan-record b1) 1 h hb nil)))
-             (t (make-selection 7 (BPK-SEL-RESET-NO-SELECTION) (bpk-no-record) -1 h hb t))))))))
-
-  ;; A selection whose record has flags bit 2 (reset_requested) also runs BCB-RESET.
-  (def- with-bit2 ((s0 Selection)) -> Selection
-    (if (fx= (fxand (bootcontrol-flags (selection-record s0)) 4) 4)
-        (make-selection (selection-row s0) (selection-outcome s0) (selection-record s0) (selection-block s0) (selection-high s0)
-                        (selection-high-boot s0) t)
-      s0))
+    (let* ((h0 (blockscan-high b0)) (h1 (blockscan-high b1)) (h (max2 h0 h1)) (c0 (blockscan-class b0)) (c1 (blockscan-class b1))
+           (v0 (fx= c0 (BPK-BK-VALID))) (v1 (fx= c1 (BPK-BK-VALID))) (both (and v0 v1))
+           (same (and both (equal (bpk-aosc-encode (blockscan-record b0)) (bpk-aosc-encode (blockscan-record b1)))))
+           (w (sm/sm-ctl-mirror-winner (if v0 1 0) h0 (if v1 1 0) h1 (if same 1 0)))
+           (row (cond
+                  ((or (fx= c0 (BPK-BK-UNKNOWN)) (fx= c1 (BPK-BK-UNKNOWN))) 1)
+                  ((or (and (fx= c0 (BPK-BK-CONFLICT)) (fx= h0 h)) (and (fx= c1 (BPK-BK-CONFLICT)) (fx= h1 h))) 2)
+                  (same 3)
+                  ((fx= w -1) 4)
+                  ((fx= w 0) 7)
+                  (both 5)
+                  (t 6)))
+           (blk (cond
+                  ((fx= row 1) (cond (v0 0) (v1 1) (t -1)))
+                  ((fx= row 3) 2)
+                  ((or (fx= row 5) (fx= row 6)) (fx- w 1))
+                  (t -1)))
+           (rec (cond ((fx= blk -1) (bpk-no-record)) ((fx= blk 1) (blockscan-record b1)) (t (blockscan-record b0)))))
+      (make-selection row
+                      (cond
+                        ((fx= row 1) (BPK-SEL-RESTRICTED))
+                        ((fx= row 3) (BPK-SEL-DURABLE-DUAL))
+                        ((fx= row 7) (BPK-SEL-RESET-NO-SELECTION))
+                        ((fx= blk -1) (BPK-SEL-RESET-CONFLICT))
+                        (t (BPK-SEL-DURABLE-SINGLE)))
+                      rec blk h (max2 (blockscan-high-boot b0) (blockscan-high-boot b1))
+                      (and (not (fx= row 1)) (or (fx= blk -1) (fx= (fxand (bootcontrol-flags rec) 4) 4))))))
 
   ;; The writer's pre-publication check (Section 6.2 step 7, Section 7.4): the fresh scan's selection still selects,
   ;; outside row 1, exactly the expected predecessor record (a bit-2 record included, over which R_c is published by
@@ -426,8 +411,8 @@
   ;; release_seq (an envelope that does not admit is not read).
   (def- env-ok-p ((e Envelope)) -> bool
     (or (not (envelope-admits e))
-        (and (fx= (len (envelope-aosu1 e)) 32) (not (all-zero-p (envelope-aosu1 e))) (fx>= (envelope-svn e) 1)
-             (fx<= (envelope-svn e) (ba/BA-MAX-U32)) (ba/os-ba-valid-id-p (envelope-rel-seq e)))))
+        (and (digest-ok-p (envelope-aosu1 e)) (fx>= (envelope-svn e) 1) (fx<= (envelope-svn e) (ba/BA-MAX-U32))
+             (ba/os-ba-valid-id-p (envelope-rel-seq e)))))
 
   ;; The reset record R_c from the envelopes alone (Section 7.2): each admissible system slot PENDING with one try,
   ;; every other slot EMPTY; active the admissible slot with the higher (svn, release_seq), ties to A, 0 when none;
@@ -436,16 +421,16 @@
   ;; outside 0..BA-MAX-ID; refused when the ledger n + 1 + a + 1 + 2r does not fit (the exhausted path, which never
   ;; writes AOSC again and boots restricted with bcb_degraded = 1).
   (def bpk-reset-record ((ea Envelope) (eb Envelope) (n i64) (hboot i64)) -> Pub
-    (let* ((aa (envelope-admits ea)) (ab (envelope-admits eb)) (a (fx+ (if aa 1 0) (if ab 1 0)))
-           (r (if (or (and aa (envelope-rotating ea)) (and ab (envelope-rotating eb))) 1 0))
-           (active (cond ((and aa ab) (if (env-ge-p ea eb) 0 1)) (ab 1) (t 0))))
+    (let* ((aa (envelope-admits ea)) (ab (envelope-admits eb)) (na (if aa 1 0)) (nb (if ab 1 0)))
       (cond
         ((not (and (env-ok-p ea) (env-ok-p eb) (fx>= n 0) (fx<= n (ba/BA-MAX-ID)) (fx>= hboot 0) (fx<= hboot (ba/BA-MAX-ID)))) (invalid))
-        ((not (bpk-ledger-ok-p n 1 a r)) (refused))
+        ((not (bpk-ledger-ok-p n 1 (fx+ na nb) (if (or (and aa (envelope-rotating ea)) (and ab (envelope-rotating eb))) 1 0)))
+         (refused))
+        ;; PENDING (1) with one try, or EMPTY (0) with none.
         (t (make-pub (BPK-PUB-WRITE)
-                     (make-bootcontrol 8 (fx+ n 1) (next-boot-seq hboot t) active (if aa (BPK-ST-PENDING) (BPK-ST-EMPTY)) (if aa 1 0)
-                                       (if ab (BPK-ST-PENDING) (BPK-ST-EMPTY)) (if ab 1 0) (if aa (envelope-aosu1 ea) (zeros 32))
-                                       (if ab (envelope-aosu1 eb) (zeros 32)) (if aa (envelope-svn ea) 0) (if ab (envelope-svn eb) 0)
+                     (make-bootcontrol 8 (fx+ n 1) (next-boot-seq hboot t) (if (and ab (not (and aa (env-ge-p ea eb)))) 1 0)
+                                       na na nb nb (if aa (envelope-aosu1 ea) (zeros)) (if ab (envelope-aosu1 eb) (zeros))
+                                       (if aa (envelope-svn ea) 0) (if ab (envelope-svn eb) 0)
                                        (if aa (envelope-rel-seq ea) 0) (if ab (envelope-rel-seq eb) 0)))))))
 
   ;; True when two records agree on every steering field (everything except bcb_seq and boot_seq), compared field by
@@ -458,11 +443,11 @@
          (fx= (bootcontrol-svn-a a) (bootcontrol-svn-a b)) (fx= (bootcontrol-svn-b a) (bootcontrol-svn-b b))
          (fx= (bootcontrol-rel-seq-a a) (bootcontrol-rel-seq-a b)) (fx= (bootcontrol-rel-seq-b a) (bootcontrol-rel-seq-b b))))
 
-  ;; r with bcb_seq and boot_seq replaced.
-  (def- with-seqs ((r BootControl) (bcb i64) (boot i64)) -> BootControl
-    (make-bootcontrol (bootcontrol-flags r) bcb boot (bootcontrol-active r) (bootcontrol-state-a r) (bootcontrol-tries-a r)
-                      (bootcontrol-state-b r) (bootcontrol-tries-b r) (bootcontrol-release-a r) (bootcontrol-release-b r)
-                      (bootcontrol-svn-a r) (bootcontrol-svn-b r) (bootcontrol-rel-seq-a r) (bootcontrol-rel-seq-b r)))
+  ;; r with flags, bcb_seq, boot_seq and active replaced.
+  (def- with-header ((r BootControl) (flags i64) (bcb i64) (boot i64) (active i64)) -> BootControl
+    (make-bootcontrol flags bcb boot active (bootcontrol-state-a r) (bootcontrol-tries-a r) (bootcontrol-state-b r)
+                      (bootcontrol-tries-b r) (bootcontrol-release-a r) (bootcontrol-release-b r) (bootcontrol-svn-a r)
+                      (bootcontrol-svn-b r) (bootcontrol-rel-seq-a r) (bootcontrol-rel-seq-b r)))
 
   ;; True when s0 can precede an ordinary publication: a valid record without flags bit 2 (a bit-2 record is first
   ;; superseded by BCB-RESET, Section 7.2).
@@ -474,15 +459,14 @@
   ;; equal s0's (compared before any sequence is assigned), refused at sequence exhaustion, else bcb_seq + 1 and
   ;; boot_seq by the successor rule.
   (def- publish ((s0 BootControl) (st BootControl) (first-pub bool)) -> Pub
-    (let ((st3 (with-flags-active st (fxand (bootcontrol-flags st) 7) (bootcontrol-active st))))
+    (let* ((nxt (sm/sm-ctl-seq-next (bootcontrol-bcb-seq s0) 0))
+           (st3 (with-header st (fxand (bootcontrol-flags st) 7) (max2 nxt 1) (next-boot-seq (bootcontrol-boot-seq s0) first-pub)
+                             (bootcontrol-active st))))
       (cond
-        ((not (and (pred-ok-p s0) (bpk-aosc-valid-p (with-seqs st3 1 1)))) (invalid))
+        ((not (and (pred-ok-p s0) (bpk-aosc-valid-p st3))) (invalid))
         ((bpk-steering-equal-p st3 s0) (noop))
-        (t (let ((nxt-seq (sm/sm-ctl-seq-next (bootcontrol-bcb-seq s0) 0)))
-             (if (fx< nxt-seq 0)
-                 (refused)
-               (make-pub (BPK-PUB-WRITE)
-                         (with-seqs st3 nxt-seq (next-boot-seq (bootcontrol-boot-seq s0) first-pub)))))))))
+        ((fx< nxt 0) (refused))
+        (t (make-pub (BPK-PUB-WRITE) st3)))))
 
   ;; r with slot x (0 A, 1 B) set to state st and tries tr (release, svn and rel_seq kept).
   (def- with-slot-state ((r BootControl) (x i64) (st i64) (tr i64)) -> BootControl
@@ -492,19 +476,12 @@
 
   ;; r with slot x replaced by (state, tries, release, svn, rel_seq).
   (def- with-slot ((r BootControl) (x i64) (st i64) (tr i64) (rel str) (svn i64) (seq i64)) -> BootControl
-    (if (fx= x 0)
-        (make-bootcontrol (bootcontrol-flags r) (bootcontrol-bcb-seq r) (bootcontrol-boot-seq r) (bootcontrol-active r) st tr
-                          (bootcontrol-state-b r) (bootcontrol-tries-b r) rel (bootcontrol-release-b r) svn (bootcontrol-svn-b r) seq
-                          (bootcontrol-rel-seq-b r))
+    (let ((a (fx= x 0)))
       (make-bootcontrol (bootcontrol-flags r) (bootcontrol-bcb-seq r) (bootcontrol-boot-seq r) (bootcontrol-active r)
-                        (bootcontrol-state-a r) (bootcontrol-tries-a r) st tr (bootcontrol-release-a r) rel (bootcontrol-svn-a r) svn
-                        (bootcontrol-rel-seq-a r) seq)))
-
-  ;; r with flags and active replaced.
-  (def- with-flags-active ((r BootControl) (flags i64) (active i64)) -> BootControl
-    (make-bootcontrol flags (bootcontrol-bcb-seq r) (bootcontrol-boot-seq r) active (bootcontrol-state-a r) (bootcontrol-tries-a r)
-                      (bootcontrol-state-b r) (bootcontrol-tries-b r) (bootcontrol-release-a r) (bootcontrol-release-b r)
-                      (bootcontrol-svn-a r) (bootcontrol-svn-b r) (bootcontrol-rel-seq-a r) (bootcontrol-rel-seq-b r)))
+                        (if a st (bootcontrol-state-a r)) (if a tr (bootcontrol-tries-a r)) (if a (bootcontrol-state-b r) st)
+                        (if a (bootcontrol-tries-b r) tr) (if a rel (bootcontrol-release-a r)) (if a (bootcontrol-release-b r) rel)
+                        (if a svn (bootcontrol-svn-a r)) (if a (bootcontrol-svn-b r) svn) (if a seq (bootcontrol-rel-seq-a r))
+                        (if a (bootcontrol-rel-seq-b r) seq))))
 
   ;; The state of slot x.
   (def- state-of ((r BootControl) (x i64)) -> i64
@@ -527,26 +504,24 @@
   (def bpk-publish-step7 ((s0 BootControl) (c i64) (bad-a bool) (bad-b bool) (first-pub bool)) -> Pub
     (let ((m (mark-bad (mark-bad s0 0 bad-a) 1 bad-b)))
       (cond
-        ((not (pred-ok-p s0)) (invalid))
-        ((or (and bad-a (not (fx= (state-of s0 0) (BPK-ST-PENDING)))) (and bad-b (not (fx= (state-of s0 1) (BPK-ST-PENDING))))) (invalid))
-        ((and (or (fx= c 0) (fx= c 1)) (or (fx< (tries-of m c) 1) (fx= (state-of m c) (BPK-ST-BAD)) (fx= (state-of m c) (BPK-ST-EMPTY))))
-         (refused))
-        ((or (fx= c 0) (fx= c 1))
-         (let* ((st-c (state-of m c)) (tr-c (tries-of m c))
-                (nst (if (fx= st-c (BPK-ST-PENDING)) (sm/sm-ctl-trial-next-state st-c tr-c 0) st-c))
-                (ntr (if (fx= st-c (BPK-ST-PENDING)) (sm/sm-ctl-trial-next-tries st-c tr-c 0) (fx- tr-c 1))))
-           (publish s0 (with-flags-active (with-slot-state m c nst ntr) (bootcontrol-flags m) c) first-pub)))
-        ((and (fx>= c 2) (fx<= c 4)) (publish s0 m first-pub))
-        (t (invalid)))))
+        ((or (not (pred-ok-p s0)) (and bad-a (not (fx= (state-of s0 0) (BPK-ST-PENDING))))
+             (and bad-b (not (fx= (state-of s0 1) (BPK-ST-PENDING)))) (fx< c 0) (fx> c 4))
+         (invalid))
+        ((fx> c 1) (publish s0 m first-pub))
+        (t (let* ((st (state-of m c)) (tr (tries-of m c)) (pend (fx= st (BPK-ST-PENDING))))
+             (if (or (fx< tr 1) (not (or pend (fx= st (BPK-ST-GOOD))))) (refused)
+               (publish s0 (with-header (with-slot-state m c (if pend (sm/sm-ctl-trial-next-state st tr 0) st)
+                                                         (if pend (sm/sm-ctl-trial-next-tries st tr 0) (fx- tr 1)))
+                                        (bootcontrol-flags m) 0 0 c) first-pub)))))))
 
   ;; W1: the target slot x, never the active (running) one, EMPTY "if it is not already" (Section 7.4): an EMPTY
   ;; target is a no-op whatever bit 3 holds.
   (def bpk-pub-w1-clear ((s0 BootControl) (x i64) (first-pub bool)) -> Pub
     (cond
-      ((not (and (or (fx= x 0) (fx= x 1)) (pred-ok-p s0))) (invalid))
+      ((not (and (slot-id-p x) (pred-ok-p s0))) (invalid))
       ((fx= x (bootcontrol-active s0)) (refused))
       ((fx= (state-of s0 x) (BPK-ST-EMPTY)) (noop))
-      (t (publish s0 (with-slot s0 x (BPK-ST-EMPTY) 0 (zeros 32) 0 0) first-pub))))
+      (t (publish s0 (with-slot s0 x (BPK-ST-EMPTY) 0 (zeros) 0 0) first-pub))))
 
   ;; W3: arm target x PENDING with max_tries (1..7) tries, its digest, svn and release_seq, active = x. Invalid input
   ;; comes first; a record that already carries exactly that arming is then a no-op (before any precondition or
@@ -554,16 +529,15 @@
   ;; n + 1 + max_tries + 1 + 2r must fit (r = 1 for a rotating release); refused otherwise (ERR_LIMIT at the caller).
   (def bpk-pub-w3-arm ((s0 BootControl) (x i64) (aosu1 str) (svn i64) (seq i64) (max-tries i64) (rotating bool) (first-pub bool))
     -> Pub
-    (if (not (and (or (fx= x 0) (fx= x 1)) (fx>= max-tries 1) (fx<= max-tries 7)))
-        (invalid)
-      (let ((st (with-flags-active (with-slot s0 x (BPK-ST-PENDING) max-tries aosu1 svn seq) (fxand (bootcontrol-flags s0) 7) x)))
+    (if (not (and (slot-id-p x) (fx>= max-tries 1) (fx<= max-tries 7))) (invalid)
+      (let ((st (with-header (with-slot s0 x (BPK-ST-PENDING) max-tries aosu1 svn seq) (fxand (bootcontrol-flags s0) 7) 1 1 x)))
         (cond
-          ((not (and (pred-ok-p s0) (bpk-aosc-valid-p (with-seqs st 1 1)))) (invalid))
+          ((not (and (pred-ok-p s0) (bpk-aosc-valid-p st))) (invalid))
           ((bpk-steering-equal-p st s0) (noop))
           ((or (fx= x (bootcontrol-active s0)) (not (fx= (state-of s0 x) (BPK-ST-EMPTY)))
-               (not (fx= (state-of s0 (bootcontrol-active s0)) (BPK-ST-GOOD))))
+               (not (fx= (state-of s0 (bootcontrol-active s0)) (BPK-ST-GOOD)))
+               (not (bpk-ledger-ok-p (bootcontrol-bcb-seq s0) 1 max-tries (if rotating 1 0))))
            (refused))
-          ((not (bpk-ledger-ok-p (bootcontrol-bcb-seq s0) 1 max-tries (if rotating 1 0))) (refused))
           (t (publish s0 st first-pub))))))
 
   ;; C2 (live token): the running slot x (the active one) GOOD with max_tries tries; also every later token-holding
@@ -571,7 +545,7 @@
   ;; refused.
   (def bpk-pub-c2-confirm ((s0 BootControl) (x i64) (max-tries i64) (first-pub bool)) -> Pub
     (cond
-      ((not (and (or (fx= x 0) (fx= x 1)) (fx>= max-tries 1) (fx<= max-tries 7) (pred-ok-p s0))) (invalid))
+      ((not (and (slot-id-p x) (fx>= max-tries 1) (fx<= max-tries 7) (pred-ok-p s0))) (invalid))
       ((not (and (fx= x (bootcontrol-active s0)) (or (fx= (state-of s0 x) (BPK-ST-PENDING)) (fx= (state-of s0 x) (BPK-ST-GOOD))))) (refused))
       (t (publish s0 (with-slot-state s0 x (BPK-ST-GOOD) max-tries) first-pub))))
 
@@ -579,9 +553,9 @@
   ;; no longer admits (the caller's proven-failure verdict; a skipped or unknown verdict never retires a peer).
   (def bpk-pub-c5-retire ((s0 BootControl) (x i64) (proven-failure bool) (first-pub bool)) -> Pub
     (cond
-      ((not (and (or (fx= x 0) (fx= x 1)) (pred-ok-p s0))) (invalid))
-      ((or (not proven-failure) (fx= x (bootcontrol-active s0))) (refused))
-      (t (bpk-pub-w1-clear s0 x first-pub))))
+      (proven-failure (bpk-pub-w1-clear s0 x first-pub))
+      ((and (slot-id-p x) (pred-ok-p s0)) (refused))
+      (t (invalid))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. The sans-I/O dual-mirror protocol over a trusted geometry (Section 7.2, AlienFS Section 5.1)
@@ -608,8 +582,9 @@
   ;; One operation of a plan.
   (struct BootOp (kind i64) (off i64) (bytes str) (tag i64) (sig0 str) (sig1 str))
 
-  ;; A plan under construction: the predicted slot reads of both blocks after the ops so far, and the ops (reversed).
-  (struct PlanSt (rs0 (list SlotRead)) (rs1 (list SlotRead)) (ops (list BootOp)))
+  ;; A plan under construction over geometry g (re-classifying before every erase and write when rescan): the predicted
+  ;; slot reads of both blocks after the ops so far, and the ops (reversed).
+  (struct PlanSt (g BootGeom) (rescan bool) (rs0 (list SlotRead)) (rs1 (list SlotRead)) (ops (list BootOp)))
 
   ;; The index of the first slot after the highest non-blank slot of a block's reads (0 for an all-blank block), or -1
   ;; when no blank slot remains after it.
@@ -632,57 +607,46 @@
   (def- reads ((st PlanSt) (b i64)) -> (list SlotRead)
     (if (fx= b 0) (planst-rs0 st) (planst-rs1 st)))
 
-  ;; st with block b's predicted reads replaced.
-  (def- with-reads ((st PlanSt) (b i64) (rs (list SlotRead))) -> PlanSt
-    (if (fx= b 0) (make-planst rs (planst-rs1 st) (planst-ops st)) (make-planst (planst-rs0 st) rs (planst-ops st))))
-
-  ;; st with op o appended.
-  (def- emit ((st PlanSt) (o BootOp)) -> PlanSt
-    (make-planst (planst-rs0 st) (planst-rs1 st) (cons o (planst-ops st))))
-
   ;; An op without bytes, tag or signatures.
   (def- op ((k i64) (off i64)) -> BootOp
     (make-bootop k off "" 0 "" ""))
 
-  ;; st with a SCAN of the predicted state appended (unless the last op already is that SCAN).
-  (def- scan-now ((g BootGeom) (st PlanSt)) -> PlanSt
-    (if (and (not (null (planst-ops st))) (fx= (bootop-kind (car (planst-ops st))) (BPK-OP-SCAN)))
-        st
-      (emit st (make-bootop (BPK-OP-SCAN) 0 "" 0 (bpk-scan-sig g (planst-rs0 st)) (bpk-scan-sig g (planst-rs1 st))))))
+  ;; st advanced to ops (its own plus new ones, reversed) with block b's predicted reads replaced by rs.
+  (def- advance ((st PlanSt) (b i64) (rs (list SlotRead)) (ops (list BootOp))) -> PlanSt
+    (make-planst (planst-g st) (planst-rescan st) (if (fx= b 0) rs (planst-rs0 st)) (if (fx= b 0) (planst-rs1 st) rs) ops))
 
-  ;; Tail-recursive replacement of slot i in rs with r (O(1) stack on Wasm32).
+  ;; st with a SCAN of the predicted state appended (unless the last op already is that SCAN).
+  (def- scan-now ((st PlanSt)) -> PlanSt
+    (let ((g (planst-g st)) (ops (planst-ops st)) (r0 (planst-rs0 st)))
+      (if (and (not (null ops)) (fx= (bootop-kind (car ops)) (BPK-OP-SCAN))) st
+        (advance st 0 r0 (cons (make-bootop (BPK-OP-SCAN) 0 "" 0 (bpk-scan-sig g r0) (bpk-scan-sig g (planst-rs1 st))) ops)))))
+
+  ;; rs with slot i read as r (tail-recursive: O(1) stack on Wasm32).
   (def- set-read-loop ((rs (list SlotRead)) (i i64) (r SlotRead) (acc (list SlotRead))) -> (list SlotRead)
     (cond
       ((null rs) (reverse acc))
       ((fx= i 0) (append (reverse acc) (cons r (cdr rs))))
       (t (set-read-loop (cdr rs) (fx- i 1) r (cons (car rs) acc)))))
 
-  ;; rs with slot i read as r.
-  (def- set-read ((rs (list SlotRead)) (i i64) (r SlotRead)) -> (list SlotRead)
-    (set-read-loop rs i r nil))
-
-  ;; Tail-recursive builder for n blank reads (O(1) stack on Wasm32).
+  ;; n blank reads onto acc (tail-recursive: O(1) stack on Wasm32).
   (def- blank-reads-loop ((n i64) (acc (list SlotRead))) -> (list SlotRead)
     (if (fx<= n 0) acc (blank-reads-loop (fx- n 1) (cons (make-slotread 0 "") acc))))
 
-  ;; n blank reads.
-  (def- blank-reads ((n i64)) -> (list SlotRead)
-    (blank-reads-loop n nil))
-
   ;; Program bytes w into slot i of block b: (a re-classification when rescan) the slot's blank certificate, write,
   ;; flush, then the byte-compared readback tagged tag.
-  (def- program ((g BootGeom) (st PlanSt) (b i64) (i i64) (w str) (tag i64) (rescan bool)) -> PlanSt
-    (let* ((off (bpk-slot-off g b i)) (s1 (if rescan (scan-now g st) st))
-           (s2 (emit (emit (emit (emit s1 (op (BPK-OP-BLANK-SLOT) off)) (make-bootop (BPK-OP-WRITE) off w 0 "" "")) (op (BPK-OP-FLUSH) 0))
-                     (make-bootop (BPK-OP-READBACK) off w tag "" ""))))
-      (with-reads s2 b (set-read (reads s2 b) i (make-slotread 1 w)))))
+  (def- program ((st PlanSt) (b i64) (i i64) (w str) (tag i64)) -> PlanSt
+    (let* ((off (bpk-slot-off (planst-g st) b i)) (s1 (if (planst-rescan st) (scan-now st) st)))
+      (advance s1 b (set-read-loop (reads s1 b) i (make-slotread 1 w) nil)
+               (cons (make-bootop (BPK-OP-READBACK) off w tag "" "")
+                     (cons (op (BPK-OP-FLUSH) 0)
+                           (cons (make-bootop (BPK-OP-WRITE) off w 0 "" "") (cons (op (BPK-OP-BLANK-SLOT) off) (planst-ops s1))))))))
 
   ;; The qualified erase of block b: (a re-classification when rescan) erase-block, flush, then the block's
   ;; is-range-blank certificate (never byte fills).
-  (def- erase ((g BootGeom) (st PlanSt) (b i64) (rescan bool)) -> PlanSt
-    (let* ((off (bpk-slot-off g b 0)) (s1 (if rescan (scan-now g st) st))
-           (s2 (emit (emit (emit s1 (op (BPK-OP-ERASE) off)) (op (BPK-OP-FLUSH) 0)) (op (BPK-OP-BLANK) off))))
-      (with-reads s2 b (blank-reads (bootgeom-slots g)))))
+  (def- erase ((st PlanSt) (b i64)) -> PlanSt
+    (let* ((off (bpk-slot-off (planst-g st) b 0)) (s1 (if (planst-rescan st) (scan-now st) st)))
+      (advance s1 b (blank-reads-loop (bootgeom-slots (planst-g st)) nil)
+               (cons (op (BPK-OP-BLANK) off) (cons (op (BPK-OP-FLUSH) 0) (cons (op (BPK-OP-ERASE) off) (planst-ops s1)))))))
 
   ;; The index of the last slot of rs holding exactly w, or -1.
   (def- last-holding ((rs (list SlotRead)) (w str) (i i64) (found i64)) -> i64
@@ -694,7 +658,7 @@
   ;; True when some slot of rs after index v is INVALID (readable, not a VALID record).
   (def- invalid-after-p ((rs (list SlotRead)) (v i64) (i i64)) -> bool
     (and (not (null rs))
-         (or (and (fx> i v) (fx= (car (bpk-slot-class (car rs))) (BPK-SL-INVALID))) (invalid-after-p (cdr rs) v (fx+ i 1)))))
+         (or (and (fx> i v) (fx= (slot-code (car rs)) (BPK-SL-INVALID))) (invalid-after-p (cdr rs) v (fx+ i 1)))))
 
   ;; True when the geometry is usable and each block has exactly one read per slot.
   (def- shape-ok-p ((g BootGeom) (r0 (list SlotRead)) (r1 (list SlotRead))) -> bool
@@ -719,41 +683,36 @@
   ;; newest record is durable elsewhere and the selected block is still written last (Section 7.2).
   (def bpk-publish-plan ((g BootGeom) (r0 (list SlotRead)) (r1 (list SlotRead)) (prev BootControl) (w str) (first-pub bool))
     -> (res/Result (list BootOp) str)
-    (let ((s0 (bpk-select (bpk-block-scan g r0) (bpk-block-scan g r1))) (d (bpk-aosc-decode w)))
-      (cond
-        ((not (shape-ok-p g r0 r1)) (res/Err (sys/os-err "ERR_ARG" "AOSC plan geometry or scan shape")))
-        ((not (bpk-predecessor-ok-p s0 prev)) (res/Err (sys/os-err "ERR_STATE" "AOSC predecessor is no longer selected")))
-        ((selection-reset s0) (res/Err (sys/os-err "ERR_STATE" "AOSC selection runs BCB-RESET first")))
-        ((or (res/err-p d) (fx= (fxand (bootcontrol-flags (res/ok-val d)) 8) 8) (not (bpk-aosc-successor-p prev (res/ok-val d) first-pub))
-             (bpk-steering-equal-p prev (res/ok-val d)))
-         (res/Err (sys/os-err "ERR_ARG" "AOSC record to publish is not a valid successor")))
-        (t (plan-ops g r0 r1 (if (fx= (selection-block s0) 0) 1 0) prev w nil)))))
+    (let* ((s0 (bpk-select (bpk-block-scan g r0) (bpk-block-scan g r1))) (d (bpk-aosc-decode w))
+           (no (cond
+                 ((not (shape-ok-p g r0 r1)) "ERR_ARG: AOSC plan geometry or scan shape")
+                 ((not (bpk-predecessor-ok-p s0 prev)) "ERR_STATE: AOSC predecessor is no longer selected")
+                 ((selection-reset s0) "ERR_STATE: AOSC selection runs BCB-RESET first")
+                 ((or (res/err-p d) (fx= (fxand (bootcontrol-flags (res/ok-val d)) 8) 8)
+                      (not (bpk-aosc-successor-p prev (res/ok-val d) first-pub)) (bpk-steering-equal-p prev (res/ok-val d)))
+                  "ERR_ARG: AOSC record to publish is not a valid successor")
+                 (t nil))))
+      (if (null no) (res/Ok (reverse (planst-ops (publish-ops (make-planst g nil r0 r1 nil) (selection-block s0) prev w)))) (res/Err no))))
 
-  ;; The checked ops of a publication of w over prev with first block f (re-classifying before every erase and write
-  ;; when rescan).
-  (def- plan-ops ((g BootGeom) (r0 (list SlotRead)) (r1 (list SlotRead)) (f i64) (prev BootControl) (w str) (rescan bool))
-    -> (res/Result (list BootOp) str)
-    (res/Ok (reverse (planst-ops (publish-ops g (make-planst r0 r1 nil) f prev w rescan)))))
-
-  ;; The ops of a checked publication with first block f, opening with a re-classification before any mutation.
-  (def- publish-ops ((g BootGeom) (st PlanSt) (f i64) (prev BootControl) (w str) (rescan bool)) -> PlanSt
-    (let* ((s0 (scan-now g st)) (sb (fx- 1 f)) (pw (bpk-aosc-encode prev)) (rolled (fx< (bpk-blanks-left (reads s0 f)) 2))
-           (s1 (if rolled (program g (erase g (step1 g s0 sb pw rescan) f rescan) f 0 w 1 rescan)
-                 (program g s0 f (bpk-next-blank (reads s0 f)) w 1 rescan)))
-           (s2 (scan-now g s1)) (rs (reads s2 sb))
-           (append-s (and (fx>= (bpk-blanks-left rs) 2) (not (and rolled (invalid-after-p rs -1 0))))))
-      (if append-s (program g s2 sb (bpk-next-blank rs) w 1 rescan) (program g (erase g s2 sb rescan) sb 0 w 1 rescan))))
+  ;; The ops of a checked publication of w over prev, which block sel holds (2 for both), opening with a
+  ;; re-classification before any mutation: the first block f is the one that does not hold prev.
+  (def- publish-ops ((st PlanSt) (sel i64) (prev BootControl) (w str)) -> PlanSt
+    (let* ((sb (if (fx= sel 0) 0 1)) (f (fx- 1 sb)) (s0 (scan-now st)) (rolled (fx< (bpk-blanks-left (reads s0 f)) 2))
+           (s2 (scan-now (program (if rolled (erase (step1 s0 sb (bpk-aosc-encode prev)) f) s0) f
+                                  (if rolled 0 (bpk-next-blank (reads s0 f))) w 1)))
+           (rs (reads s2 sb)) (app (and (fx>= (bpk-blanks-left rs) 2) (not (and rolled (invalid-after-p rs -1 0))))))
+      (program (if app s2 (erase s2 sb)) sb (if app (bpk-next-blank rs) 0) w 1)))
 
   ;; Rollover Step 1 on the peer block sb holding the predecessor bytes pw, before anything is erased: when INVALID
   ;; slots follow its last copy and a blank slot remains, a verified copy is appended past them (the clean suffix of
   ;; AlienFS Section 5.1); otherwise the peer is flushed and its last copy read back, so the pinned copy is durable,
   ;; never only cached (a peer without a blank slot keeps its trailing INVALID slots, which the Section 7.2 table
   ;; selects past: "whatever torn slots trail it"). Neither readback is commit evidence (tag 0).
-  (def- step1 ((g BootGeom) (st PlanSt) (sb i64) (pw str) (rescan bool)) -> PlanSt
+  (def- step1 ((st PlanSt) (sb i64) (pw str)) -> PlanSt
     (let* ((rs (reads st sb)) (v (last-holding rs pw 0 -1)))
-      (if (and (invalid-after-p rs v 0) (fx>= (bpk-blanks-left rs) 1))
-          (program g st sb (bpk-next-blank rs) pw 0 rescan)
-        (emit (emit st (op (BPK-OP-FLUSH) 0)) (make-bootop (BPK-OP-READBACK) (bpk-slot-off g sb (if (fx< v 0) 0 v)) pw 0 "" "")))))
+      (if (and (invalid-after-p rs v 0) (fx>= (bpk-blanks-left rs) 1)) (program st sb (bpk-next-blank rs) pw 0)
+        (advance st sb rs (cons (make-bootop (BPK-OP-READBACK) (bpk-slot-off (planst-g st) sb (max2 v 0)) pw 0 "" "")
+                                (cons (op (BPK-OP-FLUSH) 0) (planst-ops st)))))))
 
   ;; The BCB-RESET plan (Section 7.2) over reads r0 and r1 whose selection runs a reset, with R_c built here from the
   ;; authenticated envelopes ea and eb and the scan's maxima H and highest boot_seq (bpk-reset-record): Ok (plan .
@@ -764,18 +723,18 @@
   ;; first mirror), and only then block 1 the same way, each erase and write after an exact re-classification.
   (def bpk-reset-plan ((g BootGeom) (r0 (list SlotRead)) (r1 (list SlotRead)) (ea Envelope) (eb Envelope))
     -> (res/Result (pair (list BootOp) BootControl) str)
-    (let* ((s0 (bpk-select (bpk-block-scan g r0) (bpk-block-scan g r1))) (p (bpk-reset-record ea eb (selection-high s0) (selection-high-boot s0)))
-           (rc (pub-record p)) (w (bpk-aosc-encode rc)))
-      (cond
-        ((not (shape-ok-p g r0 r1)) (res/Err (sys/os-err "ERR_ARG" "AOSC plan geometry or scan shape")))
-        ((or (not (selection-reset s0)) (fx= (selection-row s0) 1)) (res/Err (sys/os-err "ERR_STATE" "AOSC scan selects no reset")))
-        ((fx= (pub-kind p) (BPK-PUB-REFUSED)) (res/Err (sys/os-err "ERR_LIMIT" "BCB-RESET ledger exhausted")))
-        ((not (fx= (pub-kind p) (BPK-PUB-WRITE))) (res/Err (sys/os-err "ERR_ARG" "BCB-RESET envelope malformed")))
-        ((fx>= (selection-block s0) 0)
-         (let ((r (plan-ops g r0 r1 (if (fx= (selection-block s0) 0) 1 0) (selection-record s0) w t)))
-           (if (res/err-p r) (res/Err (res/err-err r)) (res/Ok (cons (res/ok-val r) rc)))))
-        (t (let* ((st (make-planst r0 r1 nil)) (b0 (program g (erase g st 0 t) 0 0 w 1 t)) (b1 (program g (erase g b0 1 t) 1 0 w 1 t)))
-             (res/Ok (cons (reverse (planst-ops b1)) rc)))))))
+    (let* ((s0 (bpk-select (bpk-block-scan g r0) (bpk-block-scan g r1)))
+           (p (bpk-reset-record ea eb (selection-high s0) (selection-high-boot s0))) (rc (pub-record p)) (w (bpk-aosc-encode rc))
+           (no (cond
+                 ((not (shape-ok-p g r0 r1)) "ERR_ARG: AOSC plan geometry or scan shape")
+                 ((or (not (selection-reset s0)) (fx= (selection-row s0) 1)) "ERR_STATE: AOSC scan selects no reset")
+                 ((fx= (pub-kind p) (BPK-PUB-REFUSED)) "ERR_LIMIT: BCB-RESET ledger exhausted")
+                 ((not (fx= (pub-kind p) (BPK-PUB-WRITE))) "ERR_ARG: BCB-RESET envelope malformed")
+                 (t nil))))
+      (if (not (null no)) (res/Err no)
+        (let ((st (make-planst g t r0 r1 nil)))
+          (res/Ok (cons (reverse (planst-ops (if (fx>= (selection-block s0) 0) (publish-ops st (selection-block s0) (selection-record s0) w)
+                                               (program (erase (program (erase st 0) 0 0 w 1) 1) 1 0 w 1)))) rc))))))
 
   ;; The publication result of a plan from the number of its ops that succeeded before the first failure (or all of
   ;; them), derived from completed tag-1 readbacks of the new record: 2 PUB-DUAL (every op completed and at least two
@@ -814,11 +773,14 @@
 
   ;; True when a BootBackend's geometry, program unit and erased byte are usable and erase-block/program-unit aligned.
   (def bpk-backend-ok-p ((be BootBackend)) -> bool
-    (let* ((g (bootbackend-geom be)) (bs (bootgeom-block-size g)) (pu (bootbackend-prog-unit be))
+    (let* ((g (bootbackend-geom be)) (bs (bootgeom-block-size g)) (st (bootgeom-stride g)) (pu (bootbackend-prog-unit be))
            (eb (bootbackend-erased-byte be)))
-      (and (bpk-geom-ok-p g) (fx>= pu 1) (fx<= pu (bootgeom-stride g)) (fx= (fxmod (bootgeom-stride g) pu) 0)
-           (fx= (fxmod bs pu) 0) (fx= (fxmod (bootgeom-off0 g) bs) 0) (fx= (fxmod (bootgeom-off1 g) bs) 0)
-           (fx>= eb 0) (fx<= eb 255))))
+      (and (bpk-geom-ok-p g) (fx>= pu 1) (fx<= pu st) (multiple-p st pu) (multiple-p bs pu) (multiple-p (bootgeom-off0 g) bs)
+           (multiple-p (bootgeom-off1 g) bs) (fx= (fxand eb 255) eb))))
+
+  ;; True when a is a multiple of b (b >= 1).
+  (def- multiple-p ((a i64) (b i64)) -> bool
+    (fx= (fxmod a b) 0))
 
   ;; Snapshot of a dual-mirror scan over a BootBackend.
   (struct ScanSnap
@@ -856,30 +818,24 @@
   (def- all-byte-p ((b str) (i i64) (v i64)) -> bool
     (or (fx>= i (len b)) (and (fx= (byte b i) v) (all-byte-p b (fx+ i 1) v))))
 
-  ;; Scan one slot of block blk on backend be. Writable erase-qualified backends require the physical is-range-blank
-  ;; certificate and read the full slot stride so ECC faults anywhere in [0..stride) classify UNKNOWN (matching AlienFS
-  ;; os.fs_log); read-only or non-erase-qualified backends (T0/T1, Section 6.6) read the full slot stride and apply the
-  ;; erased-looking observation across all stride bytes without calling is-range-blank (and never publish).
-  (def- scan-one-slot ((be BootBackend) (st any) (blk i64) (idx i64)) -> SlotRead
-    (let* ((g (bootbackend-geom be)) (stride (bootgeom-stride g)) (off (bpk-slot-off g blk idx)))
-      (if (and (bootbackend-writable be) (bootbackend-erase-evidence-ok be))
-          (let ((br ((bootbackend-is-range-blank be) st off stride)))
-            (cond
-              ((res/err-p br) (make-slotread 2 ""))
-              ((res/ok-val br) (make-slotread 0 ""))
-              (t (let ((rd ((bootbackend-read-slice be) st off stride)))
-                   (if (and (res/ok-p rd) (fx= (len (res/ok-val rd)) stride))
-                       (make-slotread 1 (sub (res/ok-val rd) 0 128))
-                     (make-slotread 2 ""))))))
-        (let ((rd ((bootbackend-read-slice be) st off stride)))
-          (cond
-            ((or (res/err-p rd) (not (fx= (len (res/ok-val rd)) stride))) (make-slotread 2 ""))
-            ((all-byte-p (res/ok-val rd) 0 (bootbackend-erased-byte be)) (make-slotread 0 ""))
-            (t (make-slotread 1 (sub (res/ok-val rd) 0 128))))))))
-
-  ;; Scan slots [i..slots) of block blk in slot order.
+  ;; Scan slots [i..slots) of block blk in slot order. Writable erase-qualified backends require the physical
+  ;; is-range-blank certificate and read the full slot stride so ECC faults anywhere in [0..stride) classify UNKNOWN
+  ;; (matching AlienFS os.fs_log); read-only or non-erase-qualified backends (T0/T1, Section 6.6) read the full slot stride
+  ;; and apply the erased-looking observation across all stride bytes without calling is-range-blank (and never publish).
   (def- scan-slots-loop ((be BootBackend) (st any) (blk i64) (i i64) (n i64) (acc (list SlotRead))) -> (list SlotRead)
-    (if (fx>= i n) (reverse acc) (scan-slots-loop be st blk (fx+ i 1) n (cons (scan-one-slot be st blk i) acc))))
+    (if (fx>= i n) (reverse acc)
+      (let* ((g (bootbackend-geom be)) (stride (bootgeom-stride g)) (off (bpk-slot-off g blk i))
+             (cert (and (bootbackend-writable be) (bootbackend-erase-evidence-ok be)))
+             (br (if cert ((bootbackend-is-range-blank be) st off stride) (res/Ok nil)))
+             (blank (and (res/ok-p br) (res/ok-val br)))
+             (raw (if (or blank (res/err-p br)) ""
+                    (let ((rd ((bootbackend-read-slice be) st off stride))) (if (res/ok-p rd) (res/ok-val rd) ""))))
+             (full (fx= (len raw) stride)))
+        (scan-slots-loop be st blk (fx+ i 1) n
+                         (cons (cond
+                                 ((or blank (and full (not cert) (all-byte-p raw 0 (bootbackend-erased-byte be)))) (make-slotread 0 ""))
+                                 (full (make-slotread 1 (sub raw 0 128)))
+                                 (t (make-slotread 2 ""))) acc)))))
 
   ;; Scan all slots of block blk (0 or 1) on backend be (empty list if backend is invalid).
   (def bpk-exec-scan-block ((be BootBackend) (st any) (blk i64)) -> (list SlotRead)
@@ -896,70 +852,61 @@
                    (fx= (selection-row sel) 1))))
       (make-scansnap r0 r1 b0 b1 sel fr)))
 
-  ;; Step one BootOp against backend be; returns (state . (code . err)) where code is 1 ok, 0 failure, 2 SCAN saw UNKNOWN.
-  (def- exec-one-op ((be BootBackend) (st any) (o BootOp)) -> (pair any (pair i64 str))
-    (let ((k (bootop-kind o)) (g (bootbackend-geom be)) (off (bootop-off o)))
-      (cond
-        ((fx= k (BPK-OP-ERASE))
-         (let ((r ((bootbackend-erase-block be) st off)))
-           (if (and (res/ok-p (cdr r)) (res/ok-val (cdr r))) (cons (car r) (cons 1 ""))
-             (cons (car r) (cons 0 (if (res/err-p (cdr r)) (res/err-err (cdr r)) "erase returned false"))))))
-        ((fx= k (BPK-OP-WRITE))
-         (if (not (fx= (len (bootop-bytes o)) 128))
-             (cons st (cons 0 (sys/os-err "ERR_ARG" "AOSC write bytes must be 128 B")))
-           (let* ((padded (pad-slot (bootop-bytes o) (bootgeom-stride g) (bootbackend-erased-byte be)))
-                  (r ((bootbackend-write-slice be) st off padded)))
-             (if (and (res/ok-p (cdr r)) (res/ok-val (cdr r))) (cons (car r) (cons 1 ""))
-               (cons (car r) (cons 0 (if (res/err-p (cdr r)) (res/err-err (cdr r)) "write returned false")))))))
-        ((fx= k (BPK-OP-FLUSH))
-         (let ((r ((bootbackend-flush be) st)))
-           (if (and (res/ok-p (cdr r)) (res/ok-val (cdr r))) (cons (car r) (cons 1 ""))
-             (cons (car r) (cons 0 (if (res/err-p (cdr r)) (res/err-err (cdr r)) "flush returned false"))))))
-        ((fx= k (BPK-OP-READBACK))
-         (if (not (fx= (len (bootop-bytes o)) 128))
-             (cons st (cons 0 (sys/os-err "ERR_ARG" "AOSC readback bytes must be 128 B")))
-           (let* ((stride (bootgeom-stride g)) (r ((bootbackend-read-slice be) st off stride)))
-             (if (and (res/ok-p r) (fx= (len (res/ok-val r)) stride)
-                      (equal (sub (res/ok-val r) 0 128) (bootop-bytes o)))
-                 (cons st (cons 1 ""))
-               (cons st (cons 0 (if (res/err-p r) (res/err-err r) "readback byte mismatch")))))))
-        ((fx= k (BPK-OP-BLANK))
-         (let ((r ((bootbackend-is-range-blank be) st off (bootgeom-block-size g))))
-           (if (and (res/ok-p r) (res/ok-val r)) (cons st (cons 1 "")) (cons st (cons 0 "block blank certificate failed")))))
-        ((fx= k (BPK-OP-BLANK-SLOT))
-         (let ((r ((bootbackend-is-range-blank be) st off (bootgeom-stride g))))
-           (if (and (res/ok-p r) (res/ok-val r)) (cons st (cons 1 "")) (cons st (cons 0 "slot blank certificate failed")))))
-        ((fx= k (BPK-OP-SCAN))
-         (let* ((r0 (bpk-exec-scan-block be st 0)) (r1 (bpk-exec-scan-block be st 1))
-                (b0 (bpk-block-scan g r0)) (b1 (bpk-block-scan g r1))
-                (unk (or (fx= (blockscan-class b0) (BPK-BK-UNKNOWN)) (fx= (blockscan-class b1) (BPK-BK-UNKNOWN))))
-                (ok (and (not unk) (equal (bpk-scan-sig g r0) (bootop-sig0 o)) (equal (bpk-scan-sig g r1) (bootop-sig1 o)))))
-           (cond
-             (ok (cons st (cons 1 "")))
-             (unk (cons st (cons 2 "re-classification found UNKNOWN block")))
-             (t (cons st (cons 0 "re-classification mismatch"))))))
-        (t (cons st (cons 0 "unknown boot op"))))))
+  ;; Private checked-plan executor: run ops (the rest of plan after done of them) sequentially on be, stopping at the first
+  ;; failure (reachable only through bpk-exec-publish and bpk-exec-reset). An op yields its next state and Ok t (done),
+  ;; Ok nil (failed: its op-fail text) or Err; only a SCAN that meets an UNKNOWN block (the first byte of a block's
+  ;; signature is its class) is Err there.
+  (def- exec-plan ((be BootBackend) (st any) (plan (list BootOp)) (ops (list BootOp)) (done i64) (rec BootControl)
+                   (is-reset bool)) -> ExecResult
+    (if (null ops) (exec-done be st (bpk-pub-result plan done) done nil "" rec is-reset)
+      (let* ((o (car ops)) (k (bootop-kind o)) (off (bootop-off o)) (w (bootop-bytes o)) (g (bootbackend-geom be))
+             (stride (bootgeom-stride g))
+             (r (cond
+                  ((fx= k (BPK-OP-ERASE)) ((bootbackend-erase-block be) st off))
+                  ((fx= k (BPK-OP-FLUSH)) ((bootbackend-flush be) st))
+                  ((and (or (fx= k (BPK-OP-WRITE)) (fx= k (BPK-OP-READBACK))) (not (fx= (len w) 128)))
+                   (cons st (res/Err (if (fx= k (BPK-OP-WRITE)) "ERR_ARG: AOSC write bytes must be 128 B"
+                                       "ERR_ARG: AOSC readback bytes must be 128 B"))))
+                  ((fx= k (BPK-OP-WRITE))
+                   ((bootbackend-write-slice be) st off (pad-slot w stride (bootbackend-erased-byte be))))
+                  ((fx= k (BPK-OP-READBACK))
+                   (let ((rd ((bootbackend-read-slice be) st off stride)))
+                     (cons st (if (res/err-p rd) (res/Err (res/err-err rd))
+                                (res/Ok (and (fx= (len (res/ok-val rd)) stride) (equal (sub (res/ok-val rd) 0 128) w)))))))
+                  ((fx= k (BPK-OP-SCAN))
+                   (let ((s0 (bpk-scan-sig g (bpk-exec-scan-block be st 0))) (s1 (bpk-scan-sig g (bpk-exec-scan-block be st 1))))
+                     (cons st (if (or (fx= (byte s0 0) (BPK-BK-UNKNOWN)) (fx= (byte s1 0) (BPK-BK-UNKNOWN)))
+                                  (res/Err "re-classification found UNKNOWN block")
+                                (res/Ok (and (equal s0 (bootop-sig0 o)) (equal s1 (bootop-sig1 o))))))))
+                  ((or (fx= k (BPK-OP-BLANK)) (fx= k (BPK-OP-BLANK-SLOT)))
+                   (let ((b ((bootbackend-is-range-blank be) st off (if (fx= k (BPK-OP-BLANK)) (bootgeom-block-size g) stride))))
+                     (cons st (res/Ok (and (res/ok-p b) (res/ok-val b))))))
+                  (t (cons st (res/Err "unknown boot op")))))
+             (v (cdr r)))
+        (if (and (res/ok-p v) (res/ok-val v)) (exec-plan be (car r) plan (cdr ops) (fx+ done 1) rec is-reset)
+          (exec-done be (car r) (bpk-pub-result plan done) done (and (fx= k (BPK-OP-SCAN)) (res/err-p v))
+                     (if (res/err-p v) (res/err-err v) (op-fail k)) rec is-reset)))))
 
-  ;; Run ops sequentially on be, stopping at the first failure; returns (state . (done . (saw-unk . err))).
-  (def- exec-ops-loop ((be BootBackend) (st any) (ops (list BootOp)) (done i64)) -> (pair any (pair i64 (pair bool str)))
-    (if (null ops)
-        (cons st (cons done (cons nil "")))
-      (let* ((r (exec-one-op be st (car ops))) (st1 (car r)) (code (car (cdr r))) (err (cdr (cdr r))))
-        (if (fx= code 1) (exec-ops-loop be st1 (cdr ops) (fx+ done 1)) (cons st1 (cons done (cons (fx= code 2) err)))))))
+  ;; The failure text of an op of kind k that completed without success.
+  (def- op-fail ((k i64)) -> str
+    (cond
+      ((fx= k (BPK-OP-ERASE)) "erase returned false")
+      ((fx= k (BPK-OP-WRITE)) "write returned false")
+      ((fx= k (BPK-OP-FLUSH)) "flush returned false")
+      ((fx= k (BPK-OP-READBACK)) "readback byte mismatch")
+      ((fx= k (BPK-OP-BLANK)) "block blank certificate failed")
+      ((fx= k (BPK-OP-SCAN)) "re-classification mismatch")
+      (t "slot blank certificate failed")))
 
-  ;; Private checked-plan executor over backend be, applying Section 7.2's commit-evidence, UNKNOWN-peer latch and
-  ;; BCB-RESET stop rules (reachable only through bpk-exec-publish and bpk-exec-reset).
-  (def- exec-plan ((be BootBackend) (st any) (plan (list BootOp)) (rec BootControl) (is-reset bool)) -> ExecResult
-    (let* ((r (exec-ops-loop be st plan 0)) (st1 (car r)) (done (car (cdr r)))
-           (saw-unk (car (cdr (cdr r)))) (err (cdr (cdr (cdr r)))) (res (bpk-pub-result plan done)))
-      (cond
-        ((fx= res 2) (make-execresult st1 (BPK-EXEC-DUAL) done nil rec ""))
-        ((fx= res 1)
-         (let* ((post (bpk-exec-scan be st1)) (psel (scansnap-sel post))
-                (fr (or is-reset saw-unk (fx= (selection-row psel) 1) (not (bpk-predecessor-ok-p psel rec))
-                        (selection-reset psel))))
-           (make-execresult st1 (if fr (BPK-EXEC-SINGLE-FROZEN) (BPK-EXEC-SINGLE)) done fr rec err)))
-        (t (make-execresult st1 (BPK-EXEC-NONE) done t (bpk-no-record) err)))))
+  ;; Close an execution whose plan reached publication result res (bpk-pub-result) after done ops, applying Section
+  ;; 7.2's commit-evidence, UNKNOWN-peer latch and BCB-RESET stop rules.
+  (def- exec-done ((be BootBackend) (st any) (res i64) (done i64) (saw-unk bool) (err str) (rec BootControl) (is-reset bool)) -> ExecResult
+    (cond
+      ((fx= res 2) (make-execresult st (BPK-EXEC-DUAL) done nil rec ""))
+      ((fx= res 0) (make-execresult st (BPK-EXEC-NONE) done t (bpk-no-record) err))
+      (t (let* ((sel (scansnap-sel (bpk-exec-scan be st)))
+                (fr (or is-reset saw-unk (fx= (selection-row sel) 1) (not (bpk-predecessor-ok-p sel rec)) (selection-reset sel))))
+           (make-execresult st (if fr (BPK-EXEC-SINGLE-FROZEN) (BPK-EXEC-SINGLE)) done fr rec err)))))
 
   ;; High-level ordinary publication wrapper: fresh scan -> predecessor & plan check -> execution (Section 7.2).
   ;; A no-op verifies the live scan and expected predecessor without writing (propagating any UNKNOWN freeze);
@@ -967,53 +914,42 @@
   ;; mirror 0 commits or an UNKNOWN scan latches frozen = t, while a failed second mirror with a readable peer returns
   ;; BPK-EXEC-SINGLE (ordinary post-commit repair).
   (def bpk-exec-publish ((be BootBackend) (st any) (prev BootControl) (pub Pub) (first-pub bool) (frozen bool)) -> ExecResult
-    (cond
-      ((not (bpk-backend-ok-p be))
-       (make-execresult st (BPK-EXEC-NONE) 0 t (bpk-no-record) (sys/os-err "ERR_ARG" "bcb backend geometry or alignment invalid")))
-      ((fx= (pub-kind pub) (BPK-PUB-NOOP))
-       (let* ((snap (bpk-exec-scan be st)) (sel (scansnap-sel snap)))
-         (cond
-           ((fx= (selection-row sel) 1)
-            (make-execresult st (BPK-EXEC-NONE) 0 t (bpk-no-record) (sys/os-err "ERR_STATE" "AOSC scan found UNKNOWN block")))
-           ((not (bpk-predecessor-ok-p sel prev))
-            (make-execresult st (BPK-EXEC-NONE) 0 (or frozen (scansnap-frozen snap)) (bpk-no-record)
-                             (sys/os-err "ERR_STATE" "AOSC predecessor is no longer selected")))
-           ((selection-reset sel)
-            (make-execresult st (BPK-EXEC-NONE) 0 (or frozen (scansnap-frozen snap)) (bpk-no-record)
-                             (sys/os-err "ERR_STATE" "AOSC selection runs BCB-RESET first")))
-           (t (make-execresult st (BPK-EXEC-NOOP) 0 (or frozen (scansnap-frozen snap)) prev "")))))
-      ((or frozen (not (bootbackend-writable be)) (not (bootbackend-erase-evidence-ok be)))
-       (make-execresult st (BPK-EXEC-NONE) 0 t (bpk-no-record) (sys/os-err "ERR_STATE" "AOSC writes are frozen or unavailable")))
-      ((fx= (pub-kind pub) (BPK-PUB-REFUSED))
-       (make-execresult st (BPK-EXEC-NONE) 0 frozen (bpk-no-record) (sys/os-err "ERR_LIMIT" "AOSC transition refused")))
-      ((not (fx= (pub-kind pub) (BPK-PUB-WRITE)))
-       (make-execresult st (BPK-EXEC-NONE) 0 frozen (bpk-no-record) (sys/os-err "ERR_ARG" "AOSC transition invalid")))
-      ((not (bpk-aosc-valid-p (pub-record pub)))
-       (make-execresult st (BPK-EXEC-NONE) 0 frozen (bpk-no-record) (sys/os-err "ERR_ARG" "AOSC record to publish has out-of-range fields")))
-      (t (let ((snap (bpk-exec-scan be st)))
-           (if (scansnap-frozen snap)
-               (make-execresult st (BPK-EXEC-NONE) 0 t (bpk-no-record) (sys/os-err "ERR_STATE" "AOSC scan found UNKNOWN block"))
-             (let ((pr (bpk-publish-plan (bootbackend-geom be) (scansnap-r0 snap) (scansnap-r1 snap) prev
-                                         (bpk-aosc-encode (pub-record pub)) first-pub)))
-               (if (res/err-p pr)
-                   (make-execresult st (BPK-EXEC-NONE) 0 frozen (bpk-no-record) (res/err-err pr))
-                 (exec-plan be st (res/ok-val pr) (pub-record pub) nil))))))))
+    (let ((k (pub-kind pub)) (rec (pub-record pub)) (g (bootbackend-geom be)))
+      (cond
+        ((not (bpk-backend-ok-p be)) (exec-none st t "ERR_ARG: bcb backend geometry or alignment invalid"))
+        ((fx= k (BPK-PUB-NOOP))
+         (let* ((snap (bpk-exec-scan be st)) (sel (scansnap-sel snap)) (frz (or frozen (scansnap-frozen snap))))
+           (cond
+             ((fx= (selection-row sel) 1) (exec-none st t "ERR_STATE: AOSC scan found UNKNOWN block"))
+             ((not (bpk-predecessor-ok-p sel prev)) (exec-none st frz "ERR_STATE: AOSC predecessor is no longer selected"))
+             ((selection-reset sel) (exec-none st frz "ERR_STATE: AOSC selection runs BCB-RESET first"))
+             (t (make-execresult st (BPK-EXEC-NOOP) 0 frz prev "")))))
+        ((or frozen (not (bootbackend-writable be)) (not (bootbackend-erase-evidence-ok be)))
+         (exec-none st t "ERR_STATE: AOSC writes are frozen or unavailable"))
+        ((fx= k (BPK-PUB-REFUSED)) (exec-none st nil "ERR_LIMIT: AOSC transition refused"))
+        ((not (fx= k (BPK-PUB-WRITE))) (exec-none st nil "ERR_ARG: AOSC transition invalid"))
+        ((not (bpk-aosc-valid-p rec)) (exec-none st nil "ERR_ARG: AOSC record to publish has out-of-range fields"))
+        (t (let ((snap (bpk-exec-scan be st)))
+             (if (scansnap-frozen snap) (exec-none st t "ERR_STATE: AOSC scan found UNKNOWN block")
+               (let ((pr (bpk-publish-plan g (scansnap-r0 snap) (scansnap-r1 snap) prev (bpk-aosc-encode rec) first-pub)))
+                 (if (res/err-p pr) (exec-none st nil (res/err-err pr)) (exec-plan be st (res/ok-val pr) (res/ok-val pr) 0 rec nil)))))))))
+
+  ;; An execution that wrote nothing: its frozen latch and error.
+  (def- exec-none ((st any) (frozen bool) (err str)) -> ExecResult
+    (make-execresult st (BPK-EXEC-NONE) 0 frozen (bpk-no-record) err))
 
   ;; High-level BCB-RESET execution wrapper: fresh scan -> R_c construction & plan -> execution (Section 7.2).
   ;; An exhausted reset ledger (ERR_LIMIT), UNKNOWN scan, or any mid-reset stop (even after mirror 0 commits) latches
   ;; frozen = t so nothing further writes AOSC in this boot; non-reset/malformed pre-dispatch refusals preserve frozen.
   (def bpk-exec-reset ((be BootBackend) (st any) (ea Envelope) (eb Envelope) (frozen bool)) -> ExecResult
     (if (or frozen (not (bpk-backend-ok-p be)) (not (bootbackend-writable be)) (not (bootbackend-erase-evidence-ok be)))
-        (make-execresult st (BPK-EXEC-NONE) 0 t (bpk-no-record) (sys/os-err "ERR_STATE" "BCB-RESET unavailable or frozen"))
+        (exec-none st t "ERR_STATE: BCB-RESET unavailable or frozen")
       (let ((snap (bpk-exec-scan be st)))
-        (if (scansnap-frozen snap)
-            (make-execresult st (BPK-EXEC-NONE) 0 t (bpk-no-record) (sys/os-err "ERR_STATE" "AOSC scan found UNKNOWN block"))
+        (if (scansnap-frozen snap) (exec-none st t "ERR_STATE: AOSC scan found UNKNOWN block")
           (let ((pr (bpk-reset-plan (bootbackend-geom be) (scansnap-r0 snap) (scansnap-r1 snap) ea eb)))
             (if (res/err-p pr)
-                (let* ((e (res/err-err pr))
-                       (fr (or frozen (and (fx>= (len e) 9) (equal (sub e 0 9) "ERR_LIMIT")))))
-                  (make-execresult st (BPK-EXEC-NONE) 0 fr (bpk-no-record) e))
-              (exec-plan be st (car (res/ok-val pr)) (cdr (res/ok-val pr)) t)))))))
+                (let ((e (res/err-err pr))) (exec-none st (and (fx>= (len e) 9) (equal (sub e 0 9) "ERR_LIMIT")) e))
+              (let ((plan (car (res/ok-val pr)))) (exec-plan be st plan plan 0 (cdr (res/ok-val pr)) t))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. FloorPort and single-step anti-rollback floor sequencing (Section 7.3)
@@ -1057,7 +993,14 @@
                     (lambda ((st any) (tgt i64)) -> PortRes (make-portres st (BPK-PORT-OK) 0 ""))
                     (lambda ((st any)) -> PortRes (make-portres st (BPK-PORT-OK) handoff-floor ""))
                     (lambda ((st any)) -> PortRes
-                      (make-portres st (BPK-PORT-CLEAN) 0 (sys/os-err "ERR_NOSYS" "floor port is read-only")))))
+                      (make-portres st (BPK-PORT-CLEAN) 0 "ERR_NOSYS: floor port is read-only"))))
+
+  ;; A floor outcome: committed exactly at status OK and frozen exactly at status INDET.
+  (def- floor-res ((st any) (status i64) (floor i64) (steps i64) (used i64) (err str)) -> FloorResult
+    (make-floorresult st status floor steps used (fx= status (BPK-PORT-OK)) (fx= status (BPK-PORT-INDET)) err))
+
+  ;; The status of a failed port call: INDET stays INDET, anything else is a definite rejection.
+  (def- port-fail ((status i64)) -> i64 (if (fx= status (BPK-PORT-INDET)) (BPK-PORT-INDET) (BPK-PORT-CLEAN)))
 
   ;; Single-step loop advancing the counter from val toward target, charging issued steps against the per-boot N_STEP
   ;; budget and acquiring EXACTLY ONE fresh target-bound live claim per increment (used for both the Root 9 gate and
@@ -1067,72 +1010,51 @@
   (def- floor-step-loop ((port FloorPort) (st any) (val i64) (target i64) (call-steps i64) (used i64) (budget i64))
     -> FloorResult
     (cond
-      ((fx>= val target) (make-floorresult st (BPK-PORT-OK) val call-steps used (fx= val target) nil ""))
-      ((fx>= used budget) (make-floorresult st (BPK-PORT-PARTIAL) val call-steps used nil nil ""))
+      ((fx>= val target) (make-floorresult st (BPK-PORT-OK) val call-steps used t nil ""))
+      ((fx>= used budget) (floor-res st (BPK-PORT-PARTIAL) val call-steps used ""))
       (t (let ((cl ((floorport-floor-claim port) st target)))
            (cond
-             ((fx= (portres-status cl) (BPK-PORT-INDET))
-              (make-floorresult (portres-state cl) (BPK-PORT-INDET) val call-steps used nil t (portres-err cl)))
              ((not (fx= (portres-status cl) (BPK-PORT-OK)))
-              (make-floorresult (portres-state cl) (BPK-PORT-CLEAN) val call-steps used nil nil (portres-err cl)))
+              (floor-res (portres-state cl) (port-fail (portres-status cl)) val call-steps used (portres-err cl)))
              ((not (fx= (ba/os-ba-floor-next val 1 1 target (floorport-usable-bound port)) target))
-              (make-floorresult (portres-state cl) (BPK-PORT-CLEAN) val call-steps used nil nil
-                                (sys/os-err "ERR_ARG" "root 9 denied floor advance")))
+              (floor-res (portres-state cl) (BPK-PORT-CLEAN) val call-steps used "ERR_ARG: root 9 denied floor advance"))
              (t (let ((sr ((floorport-floor-step port) (portres-state cl))))
-                  (cond
-                    ((fx= (portres-status sr) (BPK-PORT-INDET))
-                     (make-floorresult (portres-state sr) (BPK-PORT-INDET) val (fx+ call-steps 1) (fx+ used 1) nil t
-                                       (portres-err sr)))
-                    ((not (fx= (portres-status sr) (BPK-PORT-OK)))
-                     (let ((chg (if (fx> (portres-val sr) 0) 1 0)))
-                       (make-floorresult (portres-state sr) (BPK-PORT-CLEAN) val (fx+ call-steps chg) (fx+ used chg)
-                                         nil nil (portres-err sr))))
-                    (t (let* ((cs1 (fx+ call-steps 1)) (u1 (fx+ used 1))
-                              (rr ((floorport-floor-read port) (portres-state sr))))
-                         (cond
-                           ((not (fx= (portres-status rr) (BPK-PORT-OK)))
-                            (make-floorresult (portres-state rr) (BPK-PORT-INDET) val cs1 u1 nil t (portres-err rr)))
-                           ((or (fx< (portres-val rr) val) (fx> (portres-val rr) target))
-                            (make-floorresult (portres-state rr) (BPK-PORT-INDET) val cs1 u1 nil t
-                                              (sys/os-err "ERR_CORRUPT" "post-step floor readback outside [old, target]")))
-                           ((fx= (portres-val rr) val)
-                            (make-floorresult (portres-state rr) (BPK-PORT-CLEAN) val cs1 u1 nil nil
-                                              (sys/os-err "ERR_IO" "post-step floor readback confirmed no progress")))
-                           (t (floor-step-loop port (portres-state rr) (portres-val rr) target cs1 u1 budget)))))))))))))
+                  (if (not (fx= (portres-status sr) (BPK-PORT-OK)))
+                      (let* ((f (port-fail (portres-status sr))) (chg (if (or (fx= f (BPK-PORT-INDET)) (fx> (portres-val sr) 0)) 1 0)))
+                        (floor-res (portres-state sr) f val (fx+ call-steps chg) (fx+ used chg) (portres-err sr)))
+                    (let* ((cs1 (fx+ call-steps 1)) (u1 (fx+ used 1))
+                           (rr ((floorport-floor-read port) (portres-state sr))) (v (portres-val rr)))
+                      (cond
+                        ((not (fx= (portres-status rr) (BPK-PORT-OK)))
+                         (floor-res (portres-state rr) (BPK-PORT-INDET) val cs1 u1 (portres-err rr)))
+                        ((and (fx> v val) (fx<= v target)) (floor-step-loop port (portres-state rr) v target cs1 u1 budget))
+                        ((fx= v val)
+                         (floor-res (portres-state rr) (BPK-PORT-CLEAN) val cs1 u1 "ERR_IO: post-step floor readback confirmed no progress"))
+                        (t (floor-res (portres-state rr) (BPK-PORT-INDET) val cs1 u1
+                                      "ERR_CORRUPT: post-step floor readback outside [old, target]"))))))))))))
 
   ;; Checked anti-rollback floor advance (Section 7.3, Root 9): runs all no-step checks first (freeze, range,
   ;; usable-bound ERR_LIMIT, readback, cur > target ERR_CORRUPT, cur == target committed, read-only ERR_NOSYS,
   ;; n-step range and remaining per-boot budget) so no-step calls mint ZERO claims; then acquires exactly one claim per
   ;; increment inside floor-step-loop.
   (def bpk-floor-advance ((port FloorPort) (st any) (fstate FloorState) (run-svn i64)) -> FloorResult
-    (let ((ub (floorport-usable-bound port)) (used (floorstate-steps-used fstate)))
+    (let ((ub (floorport-usable-bound port)) (used (floorstate-steps-used fstate)) (ns (floorport-n-step port)))
       (cond
-        ((floorstate-frozen fstate)
-         (make-floorresult st (BPK-PORT-INDET) 0 0 used nil t (sys/os-err "ERR_STATE" "counter frozen until next boot")))
+        ((floorstate-frozen fstate) (floor-res st (BPK-PORT-INDET) 0 0 used "ERR_STATE: counter frozen until next boot"))
         ((or (fx< ub 0) (fx> ub (ba/BA-MAX-U32)) (fx< run-svn 1) (fx> run-svn (ba/BA-MAX-U32)) (fx< used 0))
-         (make-floorresult st (BPK-PORT-CLEAN) 0 0 used nil nil (sys/os-err "ERR_ARG" "floor bound, target or step count out of range")))
-        ((fx> run-svn ub)
-         (make-floorresult st (BPK-PORT-CLEAN) 0 0 used nil nil (sys/os-err "ERR_LIMIT" "target exceeds usable counter bound")))
-        (t (let ((rr ((floorport-floor-read port) st)))
+         (floor-res st (BPK-PORT-CLEAN) 0 0 used "ERR_ARG: floor bound, target or step count out of range"))
+        ((fx> run-svn ub) (floor-res st (BPK-PORT-CLEAN) 0 0 used "ERR_LIMIT: target exceeds usable counter bound"))
+        (t (let* ((rr ((floorport-floor-read port) st)) (cur (portres-val rr)) (st1 (portres-state rr)))
              (cond
-               ((fx= (portres-status rr) (BPK-PORT-INDET))
-                (make-floorresult (portres-state rr) (BPK-PORT-INDET) 0 0 used nil t (portres-err rr)))
-               ((not (fx= (portres-status rr) (BPK-PORT-OK)))
-                (make-floorresult (portres-state rr) (BPK-PORT-CLEAN) 0 0 used nil nil (portres-err rr)))
-               ((or (fx< (portres-val rr) 0) (fx> (portres-val rr) ub))
-                (make-floorresult (portres-state rr) (BPK-PORT-CLEAN) 0 0 used nil nil (sys/os-err "ERR_CORRUPT" "counter readback out of bound")))
-               (t (let ((cur (portres-val rr)) (st1 (portres-state rr)) (wr (floorport-writable port)))
-                    (cond
-                      ((fx> cur run-svn)
-                       (make-floorresult st1 (BPK-PORT-CLEAN) cur 0 used nil nil
-                                         (sys/os-err "ERR_CORRUPT" "floor readback exceeds requested target")))
-                      ((fx= run-svn cur) (make-floorresult st1 (BPK-PORT-OK) cur 0 used t nil ""))
-                      ((not wr)
-                       (make-floorresult st1 (BPK-PORT-CLEAN) cur 0 used nil nil (sys/os-err "ERR_NOSYS" "floor port is read-only")))
-                      ((fx< (floorport-n-step port) 1)
-                       (make-floorresult st1 (BPK-PORT-CLEAN) cur 0 used nil nil (sys/os-err "ERR_ARG" "writable FloorPort requires n-step >= 1")))
-                      ((fx>= used (floorport-n-step port)) (make-floorresult st1 (BPK-PORT-PARTIAL) cur 0 used nil nil ""))
-                      (t (floor-step-loop port st1 cur run-svn 0 used (floorport-n-step port))))))))))))
+               ((not (fx= (portres-status rr) (BPK-PORT-OK))) (floor-res st1 (port-fail (portres-status rr)) 0 0 used (portres-err rr)))
+               ((or (fx= cur run-svn) (and (fx>= cur 0) (fx< cur run-svn) (floorport-writable port) (fx>= ns 1)))
+                (floor-step-loop port st1 cur run-svn 0 used ns))
+               ((or (fx< cur 0) (fx> cur ub)) (floor-res st1 (BPK-PORT-CLEAN) 0 0 used "ERR_CORRUPT: counter readback out of bound"))
+               (t (floor-res st1 (BPK-PORT-CLEAN) cur 0 used
+                             (cond
+                               ((fx> cur run-svn) "ERR_CORRUPT: floor readback exceeds requested target")
+                               ((not (floorport-writable port)) "ERR_NOSYS: floor port is read-only")
+                               (t "ERR_ARG: writable FloorPort requires n-step >= 1"))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Anchor-copy planner (Section 7.4)
@@ -1159,7 +1081,7 @@
   ;; True when slot x (0 or 1) of steering is PENDING or GOOD and carries a 32-byte uncommitted rotation digest.
   (def- slot-rot-ok-p ((r BootControl) (x i64) (rot str)) -> bool
     (let ((st (state-of r x)))
-      (and (fx= (len rot) 32) (not (all-zero-p rot)) (or (fx= st (BPK-ST-PENDING)) (fx= st (BPK-ST-GOOD))))))
+      (and (digest-ok-p rot) (or (fx= st (BPK-ST-PENDING)) (fx= st (BPK-ST-GOOD))))))
 
   ;; True when slot A of steering has higher or equal (svn, rel_seq) than slot B (ties to A).
   (def- slot-a-ge-b-p ((r BootControl)) -> bool
@@ -1174,19 +1096,15 @@
            (pa (and oka (fx= (bootcontrol-state-a r) (BPK-ST-PENDING))))
            (pb (and okb (fx= (bootcontrol-state-b r) (BPK-ST-PENDING))))
            (act (bootcontrol-active r)))
+      ;; Once neither slot is PENDING, an eligible slot is GOOD.
       (cond
         ((and (fx= chosen-slot 0) oka) rot-a)
         ((and (fx= chosen-slot 1) okb) rot-b)
-        ((and pa pb) (if (slot-a-ge-b-p r) rot-a rot-b))
-        (pa rot-a)
+        ((and pa (or (not pb) (slot-a-ge-b-p r))) rot-a)
         (pb rot-b)
-        ((and (fx= act 0) oka (fx= (bootcontrol-state-a r) (BPK-ST-GOOD))) rot-a)
-        ((and (fx= act 1) okb (fx= (bootcontrol-state-b r) (BPK-ST-GOOD))) rot-b)
+        ((and (fx= act 0) oka) rot-a)
+        ((and (fx= act 1) okb) rot-b)
         (t ""))))
-
-  ;; True when d is a valid non-zero 32-byte anchor digest.
-  (def- digest-ok-p ((d str)) -> bool
-    (and (fx= (len d) 32) (not (all-zero-p d))))
 
   ;; Classify one anchor copy digest against hw-epoch, hw-aost1 and res-aost1.
   (def- copy-state ((hw-epoch i64) (hw-aost1 str) (copy str) (res-aost1 str)) -> i64
@@ -1199,10 +1117,8 @@
   ;; Compute per-copy anchor states (st-a . st-b) from Section 7.4: at epoch 1 no copy is matching; if both copies
   ;; hash to the reserving rotation, copy B is reserved and copy A is free.
   (def bpk-anchor-states ((hw-epoch i64) (hw-aost1 str) (copy-a str) (copy-b str) (res-aost1 str)) -> (pair i64 i64)
-    (let ((sa (copy-state hw-epoch hw-aost1 copy-a res-aost1)) (sb (copy-state hw-epoch hw-aost1 copy-b res-aost1)))
-      (if (and (fx= sa (BPK-ANC-RESERVED)) (fx= sb (BPK-ANC-RESERVED)))
-          (cons (BPK-ANC-FREE) (BPK-ANC-RESERVED))
-        (cons sa sb))))
+    (let ((sa (copy-state hw-epoch hw-aost1 copy-a res-aost1)) (sb (copy-state hw-epoch hw-aost1 copy-b res-aost1)) (rv (BPK-ANC-RESERVED)))
+      (cons (if (and (fx= sa rv) (fx= sb rv)) (BPK-ANC-FREE) sa) sb)))
 
   ;; Evaluate the Section 7.4 anchor-copy planner table for R0 (epoch >= 2 repair of committed set) and W0 (writing a
   ;; prepared rotation set prep-aost1, or "" when no rotation is being prepared). Fails closed (empty R0, W0 refused)
@@ -1219,21 +1135,15 @@
                  (or (not (digest-ok-p prep-aost1)) (and (fx>= hw-epoch 2) (equal prep-aost1 hw-aost1)))))
         (make-anchorplan (BPK-ANC-FREE) (BPK-ANC-FREE) nil (BPK-ANC-REFUSED))
       (let* ((sts (bpk-anchor-states hw-epoch hw-aost1 copy-a copy-b res-aost1))
-             (sa (car sts)) (sb (cdr sts)) (want-w0 (not (equal prep-aost1 "")))
-             (m (BPK-ANC-MATCH)) (f (BPK-ANC-FREE)) (rv (BPK-ANC-RESERVED))
-             (r0 (cond
-                   ((fx< hw-epoch 2) nil)
-                   ((and (fx= sa m) (fx= (sm/sm-ctl-anchor-copy-safe sb) 1)) (list 1))
-                   ((and (fx= (sm/sm-ctl-anchor-copy-safe sa) 1) (fx= sb m)) (list 0))
-                   ((and (fx= (sm/sm-ctl-anchor-copy-safe sa) 1) (fx= (sm/sm-ctl-anchor-copy-safe sb) 1)) (list 0 1))
-                   ((and (fx= sa rv) (fx= (sm/sm-ctl-anchor-copy-safe sb) 1)) (list 1))
-                   ((and (fx= (sm/sm-ctl-anchor-copy-safe sa) 1) (fx= sb rv)) (list 0))
-                   (t nil)))
-             (w0 (cond
-                   ((not want-w0) (BPK-ANC-NONE))
-                   ((or (fx= sa rv) (fx= sb rv))
-                    (if (equal (if (fx= sa rv) copy-a copy-b) prep-aost1) (BPK-ANC-NONE) (BPK-ANC-REFUSED)))
-                   ((not (null r0)) (BPK-ANC-WAIT-R0))
-                   ((fx< hw-epoch 2) 0)
-                   (t 1))))
-        (make-anchorplan sa sb r0 w0)))))
+             (sa (car sts)) (sb (cdr sts)) (rv (BPK-ANC-RESERVED))
+             (fa (fx= (sm/sm-ctl-anchor-copy-safe sa) 1)) (fb (fx= (sm/sm-ctl-anchor-copy-safe sb) 1))
+             ;; R0 rewrites exactly the FREE copies at epoch >= 2.
+             (r0 (cond ((fx< hw-epoch 2) nil) (fa (if fb (list 0 1) (list 0))) (fb (list 1)) (t nil))))
+        (make-anchorplan sa sb r0
+                         (cond
+                           ((equal prep-aost1 "") (BPK-ANC-NONE))
+                           ((or (fx= sa rv) (fx= sb rv))
+                            (if (equal (if (fx= sa rv) copy-a copy-b) prep-aost1) (BPK-ANC-NONE) (BPK-ANC-REFUSED)))
+                           ((not (null r0)) (BPK-ANC-WAIT-R0))
+                           ((fx< hw-epoch 2) 0)
+                           (t 1)))))))
