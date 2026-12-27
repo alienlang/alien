@@ -1,0 +1,33 @@
+;;; Pure policy for adsp_oboe_host.hpp. The C++ adapter owns SDK calls, atomics and render dispatch.
+
+;; Reject invalid comparator dimensions once, before the callback can access the gate.
+(def adsp_s_oboe_config_ok ((h_max i64) (chans i64)) -> i64
+  (return (if (and (> h_max 0) (<= h_max 65536) (> chans 0) (<= chans 32)) 1 0)))
+
+;; Plan effects after gate acquisition. Low bits are stop=1, exit=2, mark-gap=4,
+;; render=8, count-gap=16, oversized=32 and bad-buffer=64. High bits carry
+;; the number of samples to silence.
+(def adsp_s_oboe_callback_plan ((gate i64) (validation i64) (frames i64) (chans i64) (gap i64)) -> i64
+  (let ((error i64 (if (= validation 0) 0 (if (= validation 1) 32 64))))
+    (if (= gate 1) (return (+ error 1)))
+    (if (!= error 0) (return (+ error (if (= gate 2) 1 7))))
+    (if (= gate 2) (return (shl (* frames chans) 7)))
+    (if (= frames 0) (return (if (= gap 0) 2 6)))
+    (return (if (= gap 0) 10 26))))
+
+;; A failed render silences the entire admitted span; a successful render keeps it.
+(def adsp_s_oboe_render_silence ((status i64) (frames i64) (chans i64)) -> i64
+  (return (if (= status 0) 0 (* frames chans))))
+
+;; A quiesced gate is required before touching the stream. A missing stream needs no SDK call.
+(def adsp_s_oboe_close_begin ((quiesced i64) (has_stream i64)) -> i64
+  (if (= quiesced 0) (return -1))
+  (return has_stream))
+
+;; An already disconnected or closed stream may proceed from stop to close.
+(def adsp_s_oboe_stop_result ((status i64) (disconnected i64) (closed i64)) -> i64
+  (return (if (or (= status 0) (= status disconnected) (= status closed)) 0 -2)))
+
+;; Close accepts success or an already closed stream.
+(def adsp_s_oboe_close_result ((status i64) (closed i64)) -> i64
+  (return (if (or (= status 0) (= status closed)) 0 -3)))

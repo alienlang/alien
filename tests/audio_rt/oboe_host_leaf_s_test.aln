@@ -1,0 +1,108 @@
+#!/usr/bin/env alien-run
+;;; Verify both native objects and run parity and real-source mutation checks on the host.
+(import sh :as sh)
+(import str :as s)
+
+;; Run one tool and print both diagnostics on failure.
+(def- run-ok ((cmd (list str))) -> bool (!exec !io)
+  (let ((r (sh/exec-cmd cmd "")))
+    (if (= (at r 0) 0) t
+      (progn (print-err (cat "[FAIL] " (car cmd) "\n" (at r 1) (at r 2))) nil))))
+
+;; Emit and independently verify the exact machine code in the object, under strict unprivileged MIR rules.
+(def- compile-checked ((build str) (target str) (src str) (obj str)) -> bool (!exec !io)
+  (let ((mir (cat obj ".mir")))
+    (and (run-ok (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+                       "--target" target "--file" src "--out-obj" obj "--emit-mir" mir))
+         (run-ok (list (sh/path-join build "alien-ir-verify") "--target" target "--strict-unpriv"
+                       "--air-file" mir "--obj-file" obj)))))
+
+;; Each mutant is a unique replacement in the live source, checked with the ordinary test binary.
+(def- mutations () -> (list (list str))
+  (list (list "exclusive frame cap" "(<= h_max 65536)" "(< h_max 65536)")
+        (list "exclusive channel cap" "(<= chans 32)" "(< chans 32)")
+        (list "oversized counted as a bad buffer" "(if (= validation 1) 32 64)" "(if (= validation 1) 64 64)")
+        (list "held continues" "(if (= gate 1) (return (+ error 1)))" "(if (= gate 1) (return error))")
+        (list "closed ignores invalid buffers" "(if (= gate 2) 1 7)" "(if (= gate 2) 0 7)")
+        (list "closed clears frames instead of samples" "(shl (* frames chans) 7)" "(shl frames 7)")
+        (list "invalid callback loses GAP" "(if (= gate 2) 1 7)" "(if (= gate 2) 1 3)")
+        (list "zero-frame callback loses GAP" "(if (= gap 0) 2 6)" "(if (= gap 0) 2 2)")
+        (list "render does not count GAP" "(if (= gap 0) 10 26)" "(if (= gap 0) 10 10)")
+        (list "positive render status counts as success" "(if (= status 0) 0 (* frames chans))"
+              "(if (>= status 0) 0 (* frames chans))")
+        (list "stop bypasses quiescence" "(if (= quiesced 0) (return -1))" "(if (= quiesced 0) (return 0))")
+        (list "stop rejects disconnect" "(= status disconnected)" "(= status 1)")
+        (list "close rejects an already closed stream" "(= status closed)) 0 -3)" "(= status 1)) 0 -3)")))
+
+;; Require test failure with the parity diagnostic, never a build failure or crash.
+(def- run-parity ((dir str) (leaf str) (mutant bool)) -> bool (!exec !io)
+  (let ((bin (sh/path-join dir "oboe-parity")))
+    (and (run-ok (list "cc" (sh/path-join dir "driver.o") leaf (sh/path-join dir "shim.o") "-o" bin))
+         (let* ((r (sh/exec-cmd (list bin) ""))
+                (out (s/trim (at r 1)))
+                (ok (if mutant
+                        (and (= (at r 0) 1) (s/starts-with out "[FAIL] oboe leaf"))
+                        (and (= (at r 0) 0) (equal out "[OK] oboe leaf parity: 12859 cases")))))
+           (if ok (progn (if (not mutant) (print out)) t)
+             (progn (print-err (cat "[FAIL] parity process rc=" (str (at r 0)) "\n" out "\n" (at r 2))) nil))))))
+
+;; Compile each fault from scratch. Reuse the same driver and validator objects for all runs.
+(def- kill-mutations ((build str) (target str) (dir str) (source str) (rows (list (list str))) (kills i64))
+    -> i64 (!exec !io !fs)
+  (if (null rows)
+    (progn (print (cat "[OK] oboe leaf mutation kills: " (str kills) "/" (str (len (mutations))))) 0)
+    (let* ((row (car rows)) (old (nth 1 row)) (at-old (string-find source old 0))
+           (src (sh/path-join dir "mutant.aln")) (obj (sh/path-join dir "mutant.o")))
+      (if (or (< at-old 0) (>= (string-find source old (+ at-old (len old))) 0))
+        (progn (print-err (cat "[FAIL] non-unique mutation site: " (car row))) 1)
+        (progn
+          (write-file src (s/replace-all source old (nth 2 row)))
+          (if (and (compile-checked build target src obj) (run-parity dir obj t))
+            (progn (print (cat "[OK] killed: " (car row)))
+                   (kill-mutations build target dir source (cdr rows) (+ kills 1)))
+            (progn (print-err (cat "[FAIL] mutant survived or could not run: " (car row))) 1)))))))
+
+;; Select the platform for linking and running the portable differential driver.
+(def- host-target () -> str !exec
+  (let ((os (s/trim (at (sh/exec-cmd '("uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd '("uname" "-m") "") 1))))
+    (cond ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+          ((and (equal os "Linux") (equal arch "aarch64")) "aarch64-linux")
+          ((and (equal os "Darwin") (equal arch "arm64")) "aarch64-apple-darwin")
+          (t ""))))
+
+;; Verify the two Linux targets even when the test runs on Darwin.
+(def- verify-and-test ((root str) (build str) (target str) (dir str)) -> i64 (!exec !io !fs !fs-ro)
+  (let* ((src (sh/path-join root "ext/audio_rt/android/adsp_oboe_host_leaf_s.aln"))
+         (x64 (sh/path-join dir "x64.o"))
+         (a64 (sh/path-join dir "a64.o"))
+         (host (cond ((equal target "x86-64-linux") x64) ((equal target "aarch64-linux") a64)
+                     (t (sh/path-join dir "darwin.o")))))
+    (if (and (compile-checked build "x86-64-linux" src x64)
+             (compile-checked build "aarch64-linux" src a64))
+      (progn
+        (print "[OK] Oboe objects: x86-64 and AArch64 strict unprivileged verification")
+        (cond ((equal target "") (print "[SKIP] Oboe parity and mutants: unsupported host target") 0)
+              ((not (= (at (sh/exec-cmd '("sh" "-c" "command -v cc") "") 0) 0))
+               (print "[SKIP] Oboe parity and mutants: cc not found") 0)
+              ((and (or (equal host x64) (equal host a64) (compile-checked build target src host))
+                    (run-ok (list (sh/path-join build "alien") "--alien-s" "--hidden" "-O2"
+                                  "--allow-fp-simd" "--verify-ir" "--target" target
+                                  "--file" (sh/path-join root "ext/audio_rt/native/adsp_shim_leaf_s.aln")
+                                  "--out-obj" (sh/path-join dir "shim.o")))
+                    (run-ok (list (sh/path-join build "alien") "--strict-types" "-O2" "--verify-ir"
+                                  "--caps" "ffi,io" "--target" target
+                                  "--file" (sh/path-join root "tests/audio_rt/bridges/oboe_host_leaf_driver.aln")
+                                  "--out-obj" (sh/path-join dir "driver.o")))
+                    (run-parity dir host nil))
+               (kill-mutations build target dir (read-file src) (mutations) 0))
+              (t 1)))
+      1)))
+
+;; Run from the checkout root or via the audio suite's isolated job directories.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((root (or (sh/getenv "ALIEN_AUDIO_RT_ROOT") (sh/cwd) "."))
+         (build (sh/path-join root "build"))
+         (target (host-target)))
+    (sh/with-temp-dir "oboe-host-leaf"
+      (lambda ((dir str)) -> i64 (verify-and-test root build target dir)))))

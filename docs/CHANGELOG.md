@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Oboe comparator now uses verified Typed Alien-S for channel and frame limits, callback actions, and stream
+  shutdown decisions. Its C++ adapter applies those decisions through the Oboe SDK, render callback and gate.
+
 - **Dual-arch P1-B Batch-2B Composed RecSys Pipelines certification vs official PyTorch cu128 wheel `2.11.0+cu128`:**
   Replaced the provisional `2.17.0a0` eager-only offline-host scorecards across all 7 Batch-2B composed pipeline JSONs
   (`results_a100_p1b_b2b_pipelines_pure_aln.json`, `results_a100_recsys_{e2e,fullstack,fullstack_v2}_pure_aln.json`,
