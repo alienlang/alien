@@ -718,12 +718,16 @@
                    "--file" (cat core "/" stem ".aln") "--out-obj" obj))
     obj))
 
-;; Bridge kernels behind am_wasm_exports.c: admission, output records, buffer planning and sticky headers.
-(def- web-leaf ((alien str) (web str) (tmp str)) -> str !exec
-  (let ((obj (cat tmp "/am_wasm_exports_s.o")))
+;; Both engines use the bridge policy and the separate Wasm linear-memory leaf.
+(def- web-leaves ((alien str) (web str) (tmp str)) -> (list str) !exec
+  (let ((bridge (cat tmp "/am_wasm_exports_s.o")) (memory (cat tmp "/am_wasm_memory_s.o")))
+    (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir"
+                   "--file" (cat web "/am_wasm_exports_s.als") "--emit-header" (cat tmp "/am_wasm_exports_s.h")
+                   "--out-obj" bridge))
     (command (list alien "--alien-s" "--hidden" "--target" "wasm32-none" "-Os" "--verify-ir" "--allow-wasm-grow"
-                   "--file" (cat web "/am_wasm_exports_s.als") "--out-obj" obj))
-    obj))
+                   "--file" (cat web "/am_wasm_memory_s.als") "--emit-header" (cat tmp "/am_wasm_memory_s.h")
+                   "--out-obj" memory))
+    (list bridge memory)))
 
 ;; Keep the VM and AOT core lists identical.
 (def- core-leaves ((alien str) (core str) (tmp str)) -> (list str) !exec
@@ -750,17 +754,17 @@
          (base-flags (append (list cc "--target=wasm32" "-std=c11" "-ffreestanding" "-fno-builtin"
                                    "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
                                    "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
-                                   (cat "-I" core))
+                                   (cat "-I" core) (cat "-I" tmp))
                              (if dev nil (list "-DALIEN_TOUCH_RELEASE"))))
          (core-flags (append base-flags (list "-Oz" "-flto")))
          (aux-flags (append base-flags (list "-Oz" "-flto")))
          (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
-    (let ((objects (append (compile-files aux-src aux-flags tmp nil)
+    (let ((objects (append (web-leaves alien web tmp) (compile-files aux-src aux-flags tmp nil)
                            (vm-leaves alien core tmp) (core-leaves alien core tmp)
                            (compile-files core-src core-flags tmp nil)
-                           (if dev (reload-leaves alien core tmp) nil) (list (web-leaf alien web tmp)))))
+                           (if dev (reload-leaves alien core tmp) nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
                             "--lto-O3" "-o" wasm) objects)))
@@ -815,11 +819,11 @@
                       "-mbulk-memory" "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"
                       "-mllvm" "-inline-threshold=-10"
                       "-DAM_NO_HOST_ALLOC" "-DAM_WASM_HAS_PROFILES" "-DAM_WASM_OUTLINE_HELPERS"
-                      "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core)))
+                      "-DALIEN_TOUCH_RELEASE" "-DAM_WASM_AOT_ONLY" (cat "-I" core) (cat "-I" tmp)))
          (file "alien_touch_core.wasm")
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
-    (let ((objects (append (core-leaves alien core tmp) (list (web-leaf alien web tmp)) (compile-files src flags tmp nil))))
+    (let ((objects (append (core-leaves alien core tmp) (web-leaves alien web tmp) (compile-files src flags tmp nil))))
       ;; Remove padded LEB slots from the mixed C/Alien-S AOT module.
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--compress-relocations" "--merge-data-segments" "--lto-O3"

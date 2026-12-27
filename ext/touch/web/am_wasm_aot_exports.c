@@ -19,12 +19,15 @@ static AmAotVTable g_aot_vt;
 
 /* Headroom for 1 root + 64 nested AOT calls x 48 args + 8 guard slots. */
 _Static_assert(AM_AOT_ARGSTACK_SLOTS >= 1U + 64U * 48U + 8U, "AOT argstack headroom");
-_Static_assert(sizeof(void *) == 4U && offsetof(AmExecCtx, arena) == 4U && offsetof(AmExecCtx, spaces) == 8U &&
-               offsetof(AmExecCtx, nspaces) == 40U && offsetof(AmExecCtx, depth) == 44U && offsetof(AmExecCtx, fuel) == 48U &&
-               offsetof(AmExecCtx, work) == 56U && offsetof(AmExecCtx, cap_mask) == 64U && offsetof(AmExecCtx, trap) == 68U,
-               "AmExecCtx wasm32 ABI offsets");
-_Static_assert(offsetof(AmArena, base) == 0U && offsetof(AmArena, cap) == 4U && offsetof(AmArena, used) == 8U &&
-               offsetof(AmArena, arena_id) == 12U, "AmArena wasm32 ABI offsets");
+_Static_assert(sizeof(AmAotVTable) == 48 && AT(AmAotVTable, abi_version, 0, 4) && AT(AmAotVTable, cap_mask, 4, 4) &&
+               AT(AmAotVTable, schema_desc, 16, 4) && AT(AmAotVTable, schema_desc_len, 20, 4) &&
+               AT(AmAotVTable, fn_render_row, 40, 4) && AM_AOT_RODATA_BYTES == 65536, "AOT metadata leaf view");
+_Static_assert(sizeof(void *) == 4 && sizeof(AmExecCtx) == 80 && AT(AmExecCtx, arena, 4, 4) &&
+               AT(AmExecCtx, spaces, 8, 32) && AT(AmExecCtx, nspaces, 40, 4) && AT(AmExecCtx, depth, 44, 4) &&
+               AT(AmExecCtx, fuel, 48, 8) && AT(AmExecCtx, work, 56, 8) && AT(AmExecCtx, cap_mask, 64, 4) &&
+               AT(AmExecCtx, trap, 68, 4), "AmExecCtx wasm32 ABI");
+_Static_assert(sizeof(AmArena) == 16 && AT(AmArena, base, 0, 4) && AT(AmArena, cap, 4, 4) &&
+               AT(AmArena, used, 8, 4) && AT(AmArena, arena_id, 12, 1), "AmArena wasm32 ABI");
 _Static_assert(AM_CAP_TIMER == (1U << (AM_EFF_TIMER - 1U)) && AM_CAP_LOG == (1U << (AM_EFF_LOG - 1U)) &&
                AM_CAP_HAPTIC == (1U << (AM_EFF_HAPTIC - 1U)) && AM_CAP_NET == (1U << (AM_EFF_HTTP - 1U)) &&
                AM_CAP_STORAGE == (1U << (AM_EFF_STORAGE - 1U)), "AM_CAP bit positions");
@@ -40,17 +43,11 @@ AM_WASM_EXPORT(am_wasm_rodata_cap) uint32_t am_wasm_rodata_cap(void) { return AM
 AM_WASM_EXPORT(am_wasm_argstack_base) uint32_t am_wasm_argstack_base(void) { return offset(g_aot_argstack); }
 
 AM_WASM_EXPORT(am_wasm_register_aot) int32_t am_wasm_register_aot(void) {
-    int32_t rc = admit(AM_WASM_IN_LOAD, AM_ERR_BUSY, false);
+    int32_t rc = admit(WASM_LOAD, 0, 0);
     if (rc != AM_OK) return rc;
     uint64_t off = am_aot_app_meta(0U), len = am_aot_app_meta(1U), cap = am_aot_app_meta(3U), rrow = am_aot_app_meta(4U);
-    if (rrow > 1U || cap > UINT32_MAX || off > AM_AOT_RODATA_BYTES || len > AM_AOT_RODATA_BYTES - off)
-        return finish(AM_ERR_INVALID);
-    /* Every other field stays zero from start-up. */
-    g_aot_vt.cap_mask = (uint32_t)cap;
-    g_aot_vt.abi_version = 1U;
-    g_aot_vt.schema_desc = g_aot_rodata + (uint32_t)off;
-    g_aot_vt.schema_desc_len = (uint32_t)len;
-    g_aot_vt.fn_render_row = (int (*)(AmExecCtx *, AmVal, int64_t, int64_t, AmVal *))(uintptr_t)rrow; /* 0 or 1: a presence flag */
+    rc = (int32_t)am_wasm_s_aot((void *)&g_aot_vt, offset(g_aot_rodata), (int64_t)off, (int64_t)len, (int64_t)cap, (int64_t)rrow);
+    if (rc != AM_OK) return finish(rc);
     return finish(am_app_register_aot(app, &g_aot_vt));
 }
 

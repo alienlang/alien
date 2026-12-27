@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Touch browser exports now share verified Typed Alien-S turn, buffer, animation handle, and AOT metadata checks.
+  The Wasm engines grew 1.5% to 1.8% gzipped, and a small full turn took about 3% longer.
+
+- **Touch browser bridge:** Turn admission, output records, buffer planning, lazy memory regions and sticky headers of the Wasm bridge are now Typed Alien-S in `ext/touch/web/am_wasm_exports_s.als`, and the AOT core exports its runtime calls directly instead of through 22 C wrappers. The exports are unchanged, and sticky-header lookups run 2.4x to 11x faster.
+
 - Retired `tests/audio_rt/periodic_probe.c` (-26 C LOC) and the unused C function it wrapped. The periodic audio probe
   callbacks are now verified Typed Alien-S (`tests/audio_rt/periodic_probe_s.als`, no undefined symbols on x86-64 or
   AArch64). The probe checks the exact peak bits and output hash of the Linux runner, including runs where an early

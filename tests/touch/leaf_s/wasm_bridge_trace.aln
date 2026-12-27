@@ -1,0 +1,369 @@
+;;; Deterministic Touch ABI scenarios. The web test bridge only invokes Wasm and reads its memory.
+
+(module wasm_bridge_trace
+  (export run probe policy)
+  (import sjson :as j)
+  (import str :as s)
+  (import crypto :as c)
+  (import slice_w_wasm_ops :as ops)
+  (import web_bridge :as b)
+
+  ;; Instantiate a production module, supplying metadata imports only for the AOT core.
+  (def- inst ((path str) (mode str)) -> str
+    (j/encode (map "op" "inst" "path" path "aot" (if (equal mode "aot") (j/json-true) (j/json-false)))))
+
+  ;; Capture the status and the complete output record after a call; compare prior bytes on rejection.
+  (def- call ((name str) (args (vec any)) (reject bool)) -> str
+    (j/encode (map "op" "call" "fn" name "args" args "capture" (j/json-true)
+                   "chk" (if reject (j/json-true) (j/json-false)))))
+
+  ;; Stage exact wire bytes using the reported buffer ABI.
+  (def- stage ((kind i64) (bytes str)) -> str
+    (j/encode (map "op" "stage" "kind" kind "hex" (s/bytes-to-hex bytes))))
+
+  ;; Encode a small unsigned wire integer as little endian.
+  (def- le ((x i64) (w i64)) -> str
+    (if (= w 0) "" (cat (bytes-byte (fxand x 255)) (le (fxshr x 8) (- w 1)))))
+
+  ;; Build a viewport or back-button AMEV batch with a high-bit environment generation.
+  (def- event ((kind i64) (view i64) (frame i64)) -> str
+    (cat "AMEV" (le 1 2) (le 0 2) (le view 4) (le frame 4) (le 1 4) (le kind 1) (le 0 15)
+         (le (if (= kind 1) 16 0) 8) (le (if (= kind 1) 5000 0) 4) (le (if (= kind 1) 10000 0) 4)
+         (le (if (= kind 7) 1 0) 4) (le 0 4) (le (if (= kind 1) 2147483649 0) 4)))
+
+  ;; Construct a stream header, followed by one complete AMBP.
+  (def- stream-packet () -> str
+    (cat "AMBS" (le 2 2) (le 1 2) (le 9 4) (le 12 4) (le 0 2) (le 1 2) (le 0 4) (le 20 4)
+         "AMBP" (le 1 2) (le 1 2) (le 9 4) (le 12 4) (le 0 4)))
+
+  ;; Advance the seed with a fixed 32-bit LCG.
+  (def- next ((x i64)) -> i64 (fxand (+ (* x 1664525) 1013904223) 4294967295))
+
+  ;; Encode a signed Wasm i64 without passing through a JavaScript double.
+  (def- bi ((x i64)) -> str (cat (str x) "n"))
+
+  ;; Cover init priority, tier memory, dead and out-of-range buffers on every build.
+  (def- init-cases () -> (list str)
+    (list (call "init" (vec 4294967295 0 0) t) (call "init" (vec 0 0 4294967295) t)
+          (call "step" (vec 4294967295) t) (call "buf_cap" (vec 4294967295) t)
+          (call "init" (vec 2 0 2) nil) "{\"op\":\"state\"}"
+          (call "init" (vec 4294967295 0 4294967295) t)
+          (call "destroy" (vec) nil) (call "init" (vec 1 0 1) nil) "{\"op\":\"state\"}"
+          (call "destroy" (vec) nil) (call "init" (vec 0 2 0) nil) "{\"op\":\"state\"}"
+          (call "buf_ptr" (vec 3) t) (call "buf_cap" (vec 3) t)
+          (call "step" (vec 4294967295) t)))
+
+  ;; Load the counter and drive it to the first pending measure.
+  (def- measure-start ((counter str)) -> (list str)
+    (let ((first (event 1 0 0)))
+      (list (stage 0 counter) (call "load_bytecode" (vec (len counter)) nil)
+            (call "load_bytecode" (vec 0) t) (call "emit_recovery_reset" (vec) t)
+            (stage 1 first) (call "step" (vec (len first)) nil))))
+
+  ;; Generate and deliver the measure reply from the actual pending request.
+  (def- measure-reply () -> (list str)
+    (list "{\"op\":\"measure_reply\",\"save\":true}" "{\"op\":\"measure_reply\"}"
+          (call "provide_measures" (vec "$TOK" "$MEAS_LEN") nil)))
+
+  ;; Get both pending envelopes, reject mismatched tokens without clearing output, and acknowledge an actual effect.
+  (def- turn-cases ((counter str) (effects str)) -> (list str)
+    (let ((first (event 1 0 0)) (back (event 7 1 1)))
+      (append (measure-start counter)
+        (append (list (call "provide_measures" (vec "$TOK_FLIP" 24) t)
+                      (call "provide_measures" (vec "$TOK" 6169) t)
+                      (call "step" (vec 4294967295) t))
+          (append (measure-reply)
+            ;; Invalid abort reasons belong here, where no later call needs the envelope a fault would clear.
+            (list (call "abort" (vec "$TOK" 0) t) (call "abort" (vec "$TOK" 3) t)
+                  (call "provide_measures" (vec "$TOK" "$MEAS_LEN") t)
+                  (stage 1 (stream-packet)) (call "ambs_feed" (vec (len (stream-packet))) nil)
+                  (call "ambs_abort" (vec) nil)
+                  (call "abort" (vec "$TOK" 2) nil)
+                  (call "destroy" (vec) nil) (call "init" (vec 0 2 1) nil)
+                  (stage 0 effects) (call "load_bytecode" (vec (len effects)) nil)
+                  (stage 1 first) (call "step" (vec (len first)) nil)
+                  (call "commit" (vec "$TOK_FLIP") t) (call "commit" (vec "$TOK") nil)
+                  (stage 1 back) (call "step" (vec (len back)) nil) (call "commit" (vec "$TOK") nil)
+                  (call "step" (vec 4294967295) t) (call "read_effects" (vec) nil)
+                  (call "ack_effects" (vec) nil) (call "read_effects" (vec) nil)))))))
+
+  ;; Exercise the full delta span, overflow rejection, tape replay diagnostics, and stale staged events.
+  (def- dev-cases ((effects str)) -> (list str)
+    (let* ((n (len effects))
+           (hash (sub effects (- n 32) n))
+           (diff (cat "AMDP" (le 1 2) (le 0 2) hash hash (le 0 12)))
+           (vp (event 1 1 2)))
+      (list
+        (stage 1 (cat effects diff)) (call "apply_delta" (vec n (len diff)) nil)
+        ;; The admitted malformed spans clear out, while the oversized spans preserve it.
+        (call "step" (vec "$CAP1_1") t) (call "step" (vec "$CAP1") t)
+        (call "apply_delta" (vec n (len diff)) nil)
+        (call "apply_delta" (vec 1 4294967295) t) (call "apply_delta" (vec 4294967295 1) t)
+        (call "apply_delta" (vec 1 "$CAP1") t) (call "apply_delta" (vec 1 "$CAP1_-1") t)
+        (call "apply_delta" (vec 0 84) t) (call "tape_replay_reload" (vec n 0) t)
+        (call "tape_start" (vec) nil)
+        (stage 1 vp) (call "step" (vec (len vp)) nil) (call "commit" (vec "$TOK") nil)
+        (call "tape_count" (vec) nil)
+        (stage 1 (event 1 1 3)) (call "step" (vec (len vp)) nil)
+        (call "abort" (vec "$TOK" 1) nil) (call "emit_recovery_reset" (vec) nil)
+        (call "commit" (vec "$TOK") nil) (call "tape_count" (vec) nil)
+        (stage 0 "bad") (call "tape_replay_reload" (vec 3 0) nil) (call "tape_stop" (vec) nil)
+        (stage 0 effects) (call "hot_reload_live" (vec n 0 1) nil) (call "abort" (vec "$TOK" 1) nil))))
+
+  ;; A stale async reply supplies valid AMEV padding without running application update code.
+  ;; The wire record header is 44 bytes, so an n-byte batch carries n - 64 text bytes.
+  (def- tape-batch ((n i64)) -> str
+    (let ((text (- n 64)))
+      (cat "AMEV" (le 1 2) (le 0 2) (le 0 8) (le 1 4)
+           (le 9 1) (le 0 1) (le text 2) (le 0 40)
+           (s/repeat "x" text))))
+
+  ;; Start before the first measure and check that its eventual commit records the original event.
+  (def- tape-measure ((counter str)) -> (list str)
+    (let ((first (event 1 0 0)))
+      (append (list (call "destroy" (vec) nil) (call "init" (vec 0 0 0) nil)
+                    (stage 0 counter) (call "load_bytecode" (vec (len counter)) nil)
+                    (call "tape_start" (vec) nil)
+                    (stage 1 first) (call "step" (vec (len first)) nil))
+        (append (measure-reply) (list (call "commit" (vec "$TOK") nil) (call "tape_count" (vec) nil))))))
+
+  ;; An exact-size batch records one turn. An oversized pending turn stops recording even if aborted.
+  (def- tape-bound ((effects str) (n i64)) -> (list str)
+    (let ((first (event 1 0 0)))
+      (append (list (call "destroy" (vec) nil) (call "init" (vec 0 2 1) nil)
+                    (stage 0 effects) (call "load_bytecode" (vec (len effects)) nil) (call "tape_start" (vec) nil)
+                    (stage 1 (tape-batch n)) (call "step" (vec n) nil))
+        (append (if (= n 65536) nil
+                  (list (call "abort" (vec "$TOK" 1) nil)
+                        (stage 1 first) (call "step" (vec (len first)) nil)))
+          (list (call "commit" (vec "$TOK") nil) (call "tape_count" (vec) nil))))))
+
+  ;; A valid delta still requires loaded code. Keep out nonempty so a premature call is observable.
+  (def- delta-no-code ((effects str)) -> (list str)
+    (let* ((n (len effects)) (hash (sub effects (- n 32) n))
+           (diff (cat "AMDP" (le 1 2) (le 0 2) hash hash (le 0 12)))
+           (pkt (stream-packet)))
+      (list (call "destroy" (vec) nil) (call "init" (vec 0 2 0) nil)
+            (stage 1 pkt) (call "ambs_feed" (vec (len pkt)) nil)
+            (stage 1 (cat effects diff)) (call "apply_delta" (vec n (len diff)) t))))
+
+  ;; Stage dev-only probes before the next fixture resets the engine.
+  (def- dev-probes ((counter str) (effects str)) -> (list str)
+    (append (delta-no-code effects)
+      (append (tape-measure counter)
+        (append (tape-bound effects 65536) (tape-bound effects 65537)))))
+
+  ;; A random gate call keeps the instance in its current turn state.
+  (def- gate-case ((i i64) (x i64) (dev bool)) -> str
+    (let* ((n (at (vec 0 1 6168 6169 "$CAP1_1" "$CAP0_1" 4294967295 x) (fxand (fxshr x 8) 7)))
+           (y (at (vec 0 1 2 6168 6169 4294967295) (fxmod (fxshr x 16) 6))))
+      (cond
+        ((= i 0) (call "step" (vec n) nil))
+        ((= i 1) (call "load_bytecode" (vec n) nil))
+        ((= i 2) (call "provide_measures" (vec "$TOK_FLIP" y) t))
+        ((= i 3) (call "abort" (vec "$TOK_FLIP" y) t))
+        ((= i 4) (call "commit" (vec "$TOK_FLIP") t))
+        ((= i 5) (call "ambs_admit_direct" (vec n) nil))
+        ((= i 6) (call "ambs_feed" (vec n) nil))
+        ((= i 7) (call "emit_recovery_reset" (vec) nil))
+        (dev (call "apply_delta" (vec n y) nil))
+        ;; AMEV capacity is the linker-dependent remainder of the tier.
+        (t (call "buf_cap" (vec (if (equal n 1) 2 n)) t)))))
+
+  ;; Generate independent ready and measure samples from reproducible seeds.
+  (def- gate-random ((n i64) (x i64) (dev bool) (acc (list str))) -> (list str)
+    (if (= n 0) (reverse acc)
+      (gate-random (- n 1) (next x) dev (cons (gate-case (fxmod (fxshr x 25) 9) x dev) acc))))
+
+  ;; Observe complete row range and the four extra words through the real host adapter.
+  (def- window ((y i64) (vp i64) (overscan i64)) -> str
+    (j/encode (map "op" "vl" "fn" "win" "scroll" (bi y) "vp" vp "over" overscan)))
+
+  ;; Generate list, spring, and sticky-header cases, including unsigned length and signed coordinate extremes.
+  (def- aux-random ((n i64) (x i64) (acc (list str))) -> (list str)
+    (if (= n 0) (reverse acc)
+      (let* ((y (if (= (fxmod n 5) 0)
+                  (at (vec -70368744177665 -70368744177664 70368744177664 70368744177665) (fxand x 3))
+                  (- (fxmod x 120000) 800)))
+             (rows (cat (le (+ x 4294967296) 8) (le 0 8) (le (fxmod x 1000) 8)
+                        (le 9 8) (le (if (= (fxmod n 13) 0) -1 200) 8) (le (fxmod x 1000) 8)))
+             (count (at (vec 0 1 256 4095 4096 4097 4294967295) (fxmod (fxshr x 12) 7)))
+             (fmt (fxand (fxshr x 14) 3))
+             (pk (fxand (fxshr x 19) 511)))
+        (aux-random (- n 1) (next x)
+          (cons (call "anim_cancel" (vec (+ 65536 (fxand x 63))) nil)
+            (cons (call "anim_start_spring" (vec 1 pk fmt 0 0 100 300 26) nil)
+              (cons (call "prim_sticky_header" (vec (if (= (fxmod n 31) 0) 4294967295 2) (bi y)) nil)
+                (cons (stage 1 rows)
+                  (cons (window y (+ 1 (fxmod x 2048)) (fxmod x 10))
+                    (cons (call "varlist_init" (vec count 64) nil) acc))))))))))
+
+  ;; Compose the VM trace, including production runtime calls and rejected preflights.
+  (def- vm-cases ((counter str) (effects str) (dev bool)) -> (list str)
+    (let ((first (event 1 0 0)) (stream (stream-packet)))
+      (append (init-cases)
+        (append (turn-cases counter effects)
+          (append (if dev (dev-cases effects) nil)
+            (append
+              (append (list (call "ambs_feed" (vec 0) t) (stage 1 stream) (call "ambs_feed" (vec (len stream)) nil)
+                            (call "ambs_commit" (vec 9 12) nil))
+                (append (if dev (dev-probes counter effects) nil)
+                  (list (call "destroy" (vec) nil) (call "varlist_init" (vec 10 64) nil)
+                    (call "init" (vec 0 0 0) nil) (stage 0 counter) (call "load_bytecode" (vec (len counter)) nil))))
+              (append (gate-random 1600 2172651825 dev nil)
+                (append
+                  (list (stage 1 first) (call "step" (vec (len first)) nil))
+                  (append (gate-random 1600 241001001 dev nil)
+                    (append
+                      (list (call "abort" (vec "$TOK" 2) nil)
+                            (call "varlist_init" (vec 4097 64) nil) (call "varlist_init" (vec 4096 64) nil)
+                            (window 64 129 0)
+                            (call "anim_start_spring" (vec 1 256 0 0 0 100 300 26) nil)
+                            (call "anim_start_spring" (vec 1 255 2 0 0 100 300 26) nil)
+                            (call "anim_start_spring" (vec 1 255 1 0 0 100 300 26) nil)
+                            (call "anim_start_spring" (vec 1 255 1 0 0 100 300 26) nil)
+                            (call "anim_cancel" (vec 65536) nil) (call "anim_cancel" (vec 131073) nil))
+                      (aux-random 800 3343552925 nil)))))))))))
+
+  ;; Each row names an AmWasmOp, valid arguments, and admission statuses ordered
+  ;; UNINIT, IDLE_NO_CODE, IDLE_READY, MEASURE, PATCH, first without and then with pending effects.
+  (def- policy-cases () -> (vec any)
+    (let ((token 4294967297))
+      (vec (vec "step" 64 0 (vec -1 -1 0 -16 -16) (vec -1 -1 -17 -16 -16))
+           (vec "provide_measures" token 36 (vec -1 -1 -1 0 -1) (vec -1 -1 -1 0 -1))
+           (vec "commit" token 0 (vec -1 -1 -1 -1 0) (vec -1 -1 -1 -1 0))
+           (vec "abort" token 1 (vec -1 -1 -1 0 0) (vec -1 -1 -1 0 0))
+           (vec "emit_recovery_reset" 0 0 (vec -1 -1 0 -16 -16) (vec -1 -1 -17 -16 -16))
+           (vec "ready" 0 0 (vec -1 -1 0 -16 -16) (vec -1 -1 0 -16 -16))
+           (vec "load_bytecode" 64 0 (vec -1 0 -21 -21 -21) (vec -1 0 -21 -21 -21))
+           (vec "hot_reload" 64 64 (vec -1 -1 0 -16 -16) (vec -1 -1 -17 -16 -16))
+           (vec "apply_delta" 64 64 (vec -1 -1 0 -16 -16) (vec -1 -1 0 -16 -16))
+           (vec "tape_replay_reload" 64 1 (vec -1 -1 0 -16 -16) (vec -1 -1 -17 -16 -16))
+           (vec "ambs_admit_direct" 20 0 (vec -1 0 0 0 0) (vec -1 0 0 0 0))
+           (vec "ambs_feed" 48 0 (vec -1 0 0 0 0) (vec -1 0 0 0 0)))))
+
+  ;; Write only the fields the leaf reads. Synthetic states exercise effect flags
+  ;; even where the runtime cannot have an in-flight effect (UNINIT has a null app).
+  (def- policy-row () -> (list any)
+    (list
+      (b/s-call0 (list "d" "setUint8") (list 192824 (b/jcond (b/jge (b/r "state") 2) 1 0)))
+      (b/s-call0 (list "d" "setUint32") (list 195232 (b/jcond (b/jge (b/r "state") 3) (b/jsub (b/r "state") 2) 0) (b/jt)))
+      (b/s-call0 (list "d" "setUint8") (list 193082 (b/r "effects")))
+      (b/s-call0 (list "out" "fill") (list 165))
+      (b/s-call "rc" (list "w" "am_wasm_s_admit")
+        (list (b/jcond (b/jeq (b/r "state") 0) 0 (b/r "app")) (b/r "base") (b/jadd (b/r "base") 32)
+              (b/bi (b/r "op")) (b/bi (b/rp (list "row" 1))) (b/bi (b/rp (list "row" 2)))))
+      (b/s-let "want" (b/rp (list "row" (b/jadd 3 (b/r "effects")) (b/r "state"))))
+      (b/s-let "bytes" (b/jcond (b/jeq (b/r "want") 0) (s/repeat "00" 32) (s/repeat "a5" 32)))
+      (b/s-if (b/jor (list (b/jne (b/r "rc") (b/bi (b/r "want"))) (b/jne (b/hexof (b/r "out")) (b/r "bytes"))))
+        (list (b/s-throw (b/jcat (list (b/rp (list "row" 0)) " state " (b/r "state") " effects " (b/r "effects")
+                                      " status " (b/r "rc") " expected " (b/r "want") " out " (b/hexof (b/r "out")))) "")))
+      (b/s-inc "count" 1)))
+
+  ;; Check the production Wasm leaf in isolation, so a core-level rejection cannot
+  ;; hide an admission fault. Every denied row preserves all 32 sentinel bytes.
+  (def policy ((node str) (path str)) -> i64 (!exec !io)
+    (let* ((steps (list
+                    (b/s-read "wasm" path "bin") (b/s-wasm-inst "inst" (b/r "wasm") (b/jmap nil))
+                    (b/s-let "w" (b/rp (list "inst" "exports")))
+                    (b/s-let "base" (b/rp (list "w" "__heap_base" "value")))
+                    (b/s-let "app" (b/jadd (b/r "base") 64))
+                    (b/s-new "out" "Uint8Array" (list (b/rp (list "w" "memory" "buffer")) (b/r "base") 32))
+                    (b/s-new "caps" "DataView" (list (b/rp (list "w" "memory" "buffer")) (b/jadd (b/r "base") 32) 24))
+                    (b/s-new "d" "DataView" (list (b/rp (list "w" "memory" "buffer")) (b/r "app") 197600))
+                    (b/s-for "i" 3 6 (list (b/s-call0 (list "caps" "setUint32") (list (b/jmul (b/r "i") 4) 128 (b/jt)))))
+                    (b/s-call0 (list "d" "setUint8") (list 193080 1))
+                    (b/s-call0 (list "d" "setBigUint64") (list 195248 (b/bi 4294967297) (b/jt)))
+                    (b/s-let "rows" (b/jraw (policy-cases))) (b/s-let "count" 0)
+                    (b/s-for "op" 0 (b/jlen (b/r "rows"))
+                      (list (b/s-let "row" (b/rp (list "rows" (b/r "op"))))
+                            (b/s-for "effects" 0 2 (list (b/s-for "state" 0 5 (policy-row))))))
+                    (b/s-out "count" (b/r "count"))))
+           (res (b/run-steps (list node) "." steps "touch_wasm_admission")))
+      (if (= (j/jget-int res "count" 0) 120)
+        (progn (print "[OK] Wasm admission: 120 status and output rows") 0)
+        (error "Missing Wasm admission rows"))))
+
+  ;; Present app-supplied AOT metadata as exact full-width integers in import order.
+  (def- meta ((off str) (size str) (cap str) (row str)) -> str
+    (j/encode (map "op" "call" "fn" "register_aot" "args" (vec) "capture" (j/json-true)
+                   "meta" (vec off size "0" cap row))))
+
+  ;; Mix valid endpoint, wraparound, and high-word metadata values.
+  (def- meta-random ((n i64) (x i64) (acc (list str))) -> (list str)
+    (if (= n 0) (reverse acc)
+      (let* ((v (vec "0" "1" "65535" "65536" "65537" "4294967295" "4294967296" "18446744073709551615"
+                     "9223372036854775808" (str (fxmod x 65536))))
+             (a (at v (fxmod (fxshr x 8) 10))) (b (at v (fxmod (fxshr x 16) 10))) (c (at v (fxmod (fxshr x 24) 10))))
+        (meta-random (- n 1) (next x) (cons (meta a b c (str (fxmod n 3))) acc)))))
+
+  ;; Normalize linker-selected pointers before comparing traces. Preserve all wire fields and borrowing presence.
+  (def- normalized ((x any)) -> any
+    (let ((o (j/jget-map x "out" (map))))
+      (if (not (has o "status")) x
+        (let ((wire (put o "ptr" (if (= (j/jget-int o "ptr" 0) 0) 0 1))))
+          (if (has x "ptrs")
+            (let* ((p (j/jget-vec x "ptrs" (vec))) (caps (j/jget-vec x "caps" (vec)))
+                   (a (at p 0)) (e (at p 1)) (m (at p 2)) (b (at caps 0)) (c (at caps 1)) (r (at caps 2))
+                   (adjacent (and (or (= a 0) (= (+ a b) e)) (= (+ e c) m) (<= (+ m r) (j/jget-int x "mem" 0))
+                                  (>= c 6144) (= r 6168))))
+              (put (put (put x "out" wire) "ptrs" (vec (= a 0) adjacent)) "caps" (vec b r)))
+            (put x "out" wire))))))
+
+  ;; Read the same command vector through WebAssembly and retain one row for every command.
+  (def- read-trace ((node str) (dir str) (mode str) (rows (list str))) -> (vec any) !exec
+    (let ((file (cond ((equal mode "aot") "alien_touch_core.wasm")
+                     ((equal mode "dev") "alien_touch_vm_dev.wasm")
+                     (t "alien_touch_vm.wasm"))))
+      (ops/run-sw-cmds node (cons (inst (cat dir "/" file) mode) rows))))
+
+  ;; Serialize normalized observations in command order, so the baseline digest is stable across toolchains.
+  (def- digest-data ((rows (vec any)) (i i64) (acc (list str))) -> (list str)
+    (if (= i (len rows)) (reverse acc)
+      (digest-data rows (+ i 1) (cons (j/encode (normalized (at rows i))) acc))))
+
+  ;; Locate the first changed observation for live baseline comparisons.
+  (def- difference ((a (list str)) (b (list str)) (i i64)) -> i64
+    (cond ((and (null a) (null b)) -1)
+          ((or (null a) (null b) (not (equal (car a) (car b)))) i)
+          (t (difference (cdr a) (cdr b) (+ i 1)))))
+
+  ;; Stop at the mutated call when later commands would depend on its successful reply.
+  (def probe ((node str) (dir str) (ref str) (counter str) (reply bool)) -> i64 (!exec !fs-ro)
+    (let* ((cmds (append (init-cases)
+                   (append (measure-start (read-file counter)) (if reply (measure-reply) nil))))
+           (actual (read-trace node dir "release" cmds))
+           (expected (read-trace node ref "release" cmds)))
+      (cond
+        ((or (not (= (len actual) (+ (len cmds) 1))) (not (= (len actual) (len expected))))
+         (error "Missing Wasm probe observations"))
+        ((>= (difference (digest-data actual 1 nil) (digest-data expected 1 nil) 0) 0)
+         42)
+        (t 0))))
+
+  ;; These digests were recorded from the pre-migration Wasm builds with the same input sequences.
+  (def- expected ((mode str)) -> str
+    (cond ((equal mode "release") "d7500bb99f2b27b4faaf7beeace3125486b695cddf84dc077138e0aee06504a4")
+          ((equal mode "dev") "2f0cc2840fcff27d4649aa3347eb07335625306637a71ee93853568642145e17")
+          (t "b5d37f49e2bba59f16f8ffc10e0c901dc553d6a5dbffeea43d607e99fc1630e6")))
+
+  ;; Return 42 only for observed semantic divergence, so build or transport failure never kills a mutation.
+  (def run ((node str) (dir str) (bc (list str)) (mode str) (ref str)) -> i64 (!exec !fs-ro !io)
+    (let* ((aot (equal mode "aot"))
+           (cmds (if aot
+                   (append (init-cases)
+                     (append (list (call "rodata_cap" (vec) nil) (meta "65537" "0" "0" "0")
+                                   (meta "1" "65536" "0" "0") (meta "0" "0" "4294967296" "0") (meta "0" "0" "0" "2")
+                                   (meta "65536" "0" "0" "1") (meta "0" "65536" "0" "0") (meta "0" "0" "4294967295" "0"))
+                       (meta-random 2080 544459172 nil)))
+                   (vm-cases (read-file (car bc)) (read-file (car (cdr bc))) (equal mode "dev"))))
+           (got (read-trace node dir mode cmds))
+           (lines (digest-data got 1 nil))
+           (hash (c/sha256-hex (string-join lines "\n")))
+           (mismatch (if (equal ref "") -1 (difference lines (digest-data (read-trace node ref mode cmds) 1 nil) 0))))
+      (cond
+        ((not (= (len got) (+ (len cmds) 1))) (error "Missing Wasm observations"))
+        ((>= mismatch 0) (print-err (cat "[PARITY] " mode " differential row " (str mismatch))) 42)
+        ((not (equal hash (expected mode)))
+         (print-err (cat "[PARITY] " mode " baseline digest differs: " hash)) 42)
+        (t (print (cat mode ": " (str (len cmds)) " observations, sha256 " hash)) 0)))))
