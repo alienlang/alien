@@ -1070,6 +1070,7 @@
              (vec (pl/p-list (cons (pl/p-atom "map" l0 c0 (vec-ref elc 0) (vec-ref elc 1) "" "" nil nil) (vec-ref rm 0))
                              l0 c0 (vec-ref rm 1) (vec-ref rm 2) "" "" lead (vec-ref rm 3))
                   (pt/ps-with-depth (vec-ref rm 4) d) (vec-ref rm 5)))))
+        ((eq k 'eof) (pt/p-fail ps "unexpected end of file; expected an expression or '}'"))
         (t (pt/p-fail ps (cat "unexpected token '" (pt/ps-text ps) "' in expression"))))))
 
   ;; ---- Control-Flow & Block-Like Forms ----

@@ -795,6 +795,13 @@
         "fn f(x: any) -> i64 { case x { false => 1, else => 0 } }\n"
         "'(nil)'"))))
 
+;; Test that an error at end of file, after trailing blanks without a final newline, points just past the last byte.
+(def- test-eof-column ((fails i64)) -> i64 !io
+  (->> (reject-al-msg "eof_col_space" "fn f() -> i64 {\n  g(1) " "2:8: expected ';' or '}'" fails)
+       (reject-al-msg "eof_col_blanks" "const LIMIT: i64 =  \t " "1:23: unexpected end of file" )
+       (reject-al-msg "eof_missing_brace" "fn f() -> i64 {\n  g(1);\n" "3:1: unexpected end of file")
+       (reject-al-msg "eof_col_comment" "fn f(a: /* c */ " "1:17: expected type")))
+
 ;; Entrypoint running all grammar, semantics, loop, FFI, hardened regression, and capped stress tests inside an isolated temp dir.
 (def main () -> i64 (!io !fs !exec !try)
   (let ((fails
@@ -811,7 +818,7 @@
                      (f9 (test-r5-regressions td f8))
                      (f10 (test-r7-wildcard-prescan f9))
                      (f11 (test-option-a-syntax td f10))
-                     (f12 (test-nil-type-and-key td f11)))
+                     (f12 (test-eof-column (test-nil-type-and-key td f11))))
                 (test-stress-and-depth-capped td f12))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_grammar") 0)
