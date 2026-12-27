@@ -4737,6 +4737,43 @@
       ("deflate w7l det Mode 0 (mode==0, >=512B): short-dist 1..32 (len<=dist & len>dist)"
        (w7l-sd-det-ok?)))))
 
+;; True when a budgeted result is exactly DeflateCorrupt msg.
+(def- corrupt-is? ((r (res/Result str z/DeflateErr)) (msg str)) -> bool
+  (match r ((res/Err (z/DeflateCorrupt m)) (equal m msg)) (_ nil)))
+
+;; True when raw DEFLATE stream src fails with msg through caller-buffer raw and zlib, single-member
+;; gzip, and budgeted zlib, so no framing can turn a corrupt block into a checksum error or output.
+(def- nodist-all-apis? ((src str) (msg str)) -> bool
+  (let* ((zl (cat (unhex "789c") src (unhex "00000001")))
+         (gz (cat (gz-hdr-ff) src (unhex "0000000000000000")))
+         ((b !u8-vec) (z/zlib-decompress-into! zl (u8-vec-make 0 0) 1048576)))
+    (and (raw-into-err-is? src 0 1048576 msg)
+      (fx< (z/deflate-into-len b) 0)
+      (equal (z/deflate-into-err b) msg)
+      (corrupt-is? (z/gzip-decompress-single gz 1048576 64) msg)
+      (corrupt-is? (z/zlib-decompress-budget zl 1048576 64) msg))))
+
+;; Regression streams for the literal kernel. The first defines length symbols but no distance code, so
+;; its length entries must not be read as secondary literal links. The second first fills the reused
+;; distance table in a valid block, then defines length symbols with no distance code in the next block,
+;; so the stale distances must not decode a match either. The third produces exactly 1,000 bytes in a
+;; 2,048-byte caller buffer and pins the exact-limit replay at limits 997, 998 and 999, where a fast
+;; token crosses the limit even though wildcopy slack remains in the buffer.
+(def- t-nodist-and-exact-limit ((tl Tally)) -> Tally
+  (let* ((b2 (unhex (cat "0de00190244992244946" (rep "44" 126) "646682" (rep "a0" 599) "e07f80" (rep "90" 19) "d03f")))
+         (a2 (unhex (cat "0ce00190244992244946" (rep "44" 126) "6466a2e0" (rep "7ffffdf7df" 170)
+                         "7ffffd63000f80244992244932" (rep "22" 127) "3313b4fefb3700")))
+         (f3 (unhex (cat "04e00190244992244946" (rep "44" 31) "8448" (rep "44" 64) (rep "66" 30) "26"
+                         (rep "00" 500) "fc174000010410400001041040800100"))))
+    (checks tl
+      ("length symbols with no distance code rejected through raw/zlib-into, gzip-single and zlib-budget"
+       (nodist-all-apis? b2 (e-msg :dist-bad)))
+      ("stale distance table from the previous block rejected through raw/zlib-into, gzip-single and zlib-budget"
+       (nodist-all-apis? a2 (e-msg :dist-bad)))
+      ("exact-limit replay: 1000-byte stream in a 2048-byte buffer gives limit at 997/998/999 and output at 1000"
+       (and (raw-into-err-is? f3 2048 997 (e-msg :lim)) (raw-into-err-is? f3 2048 998 (e-msg :lim))
+            (raw-into-err-is? f3 2048 999 (e-msg :lim)) (raw-into-ok? f3 2048 1000 (rep "A" 1000)))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (run-suites (make-tally nil 0)
@@ -4749,7 +4786,7 @@
               t-fused-inf-regress t-fused-inf-modes-regress t-fused-inf-w4-regress t-match-len-regress
               t-fused-inf-w5-regress t-fused-inf-w6-regress t-fused-inf-w7-regress t-fused-inf-w8-regress
               t-enc-w9b-regress t-w7g-table t-w7g-pairs t-w7g-route t-w7g-dist32k t-w7g-l1-sweep
-              t-w7h t-w7i t-w7j t-w7k t-w7l)))
+              t-w7h t-w7i t-w7j t-w7k t-w7l t-nodist-and-exact-limit)))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
