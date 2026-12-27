@@ -333,10 +333,14 @@
         (progn (print (at cfg 5)) 0)
         (progn (print-err (cat "[FAIL] test_android_leaf_s " (at cfg 4) ":\n" out)) -1))))
 
-  ;; 1-based line of the first occurrence of needle in text (0 when absent).
-  (def- line-of ((text str) (needle str)) -> i64
-    (let ((i (string-find text needle 0)))
-      (if (< i 0) 0 (len (s/split-lines (cat (sub text 0 i) "x"))))))
+  ;; GCC reports the opening line of a multiline CHK; Clang reports the closing line.
+  (def- check-lines ((text str) (needle str)) -> (pair i64 i64)
+    (let* ((last (string-find text needle 0))
+           (first (if (< last 0) -1 (s/last-index-of (sub text 0 (+ last (len needle))) "CHK("))))
+      (if (< first 0)
+        (error (cat "unit assertion anchor not found: " needle))
+        (cons (len (s/split-lines (cat (sub text 0 first) "x")))
+              (len (s/split-lines (cat (sub text 0 last) "x")))))))
 
   ;; 1 iff raw sys-exec status raw is a normal exit whose status byte is code & 255; signal deaths never match.
   (def- exit-raw-ok ((raw i64) (code i64)) -> bool
@@ -366,7 +370,7 @@
                  c1)))
       (if (= (car c2) 0) (sys-exec (list mb "ev") "") (list -1 "" (nth 2 c2)))))
 
-  ;; Run each leaf mutant [label needle replacement code chk], requiring exact raw exit status and diagnostic line.
+  ;; Require the exact raw exit status and a diagnostic for the anchored assertion.
   (def- leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (lsrc str) (usrc str) (ms (list (vec str)))
                       (bad i64)) -> i64 (!io !fs !exec)
     (if (null ms)
@@ -375,14 +379,19 @@
              (patched (replace-once lsrc (at m 1) (at m 2)))
              (r (run-unit-ev alien cc htgt wd (if (null patched) lsrc patched)))
              (code (int (at m 3)))
-             (want (cat "UNIT FAIL " (at m 3) " line " (str (line-of usrc (at m 4))) "\n")))
-        (if (and (not (null patched)) (exit-raw-ok (car r) code) (equal (cadr r) "") (equal (nth 2 r) want))
+             (lines (check-lines usrc (at m 4)))
+             (prefix (cat "UNIT FAIL " (at m 3) " line "))
+             (first (cat prefix (str (car lines)) "\n"))
+             (last (cat prefix (str (cdr lines)) "\n"))
+             (err (nth 2 r)))
+        (if (and (not (null patched)) (exit-raw-ok (car r) code) (equal (cadr r) "")
+                 (or (equal err first) (equal err last)))
           (progn (print (cat "[OK] test_android_leaf_s leaf mutant killed: " (at m 0) " (exit " (str (car r)) ", "
-                             (s/trim want) ")"))
+                             (s/trim err) ")"))
                  (leaf-mutants alien cc htgt wd lsrc usrc (cdr ms) bad))
           (progn (print-err (cat "[FAIL] test_android_leaf_s leaf mutant survived: " (at m 0) " raw exit "
-                                 (str (car r)) " (want exit " (str (mod code 256)) ", " (s/trim want) ")\n" (cadr r)
-                                 (nth 2 r)))
+                                 (str (car r)) " (want exit " (str (mod code 256)) ", " (s/trim first)
+                                 (if (equal first last) "" (cat " or line " (str (cdr lines)))) ")\n" (cadr r) err))
                  (leaf-mutants alien cc htgt wd lsrc usrc (cdr ms) (+ bad 1)))))))
 
   ;; Unmutated leaf baseline must pass `unit ev` with raw exit 0 and empty stdout / stderr.

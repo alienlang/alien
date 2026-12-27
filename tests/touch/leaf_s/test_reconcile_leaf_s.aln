@@ -492,10 +492,6 @@ int run(void) {
       (run (append base (split) (list "-c" (car srcs) "-o") obj) 0)
       (append obj (objects base (cdr srcs) dir)))))
 
-;; The C compiler and coreutils timeout are the only hard host prerequisites.
-(def- required ((path (? str)) (name str)) -> str
-  (if path path (error (cat "missing " name))))
-
 ;; Count one optional check that cannot run on this host.
 (def- skip ((check str) (tool str)) -> i64 !io
   (progn (print (cat "[SKIP] " check ": " tool " not found")) 1))
@@ -695,15 +691,20 @@ int main(void) {
                        (print (cat "[PASS] reconcile " opt " Valgrind")) 0))))
       (+ s1 s2 (matcher args dir obj san target) (check-so cc opt dir obj target)))))
 
-;; Each optimization level owns all its artifacts; do not reuse an audit or binary across levels.
-(def- suite ((cc str) (opt str) (dir str) (target str)) -> i64 (!io !exec !fs !fs-ro)
-  (if (not (sh/mkdir-p dir)) (error "reconcile scratch creation failed"))
-  (let* ((regs (audit dir opt))
-         (driver (cat (move-oracle) (metric-oracle) (ambs-reference) (ambs-steps) (ambs-cases)))
+;; Run the C-dependent checks against the objects audited for this optimization level.
+(def- c-suite ((cc str) (opt str) (dir str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((driver (cat (move-oracle) (metric-oracle) (ambs-reference) (ambs-steps) (ambs-cases)))
          (host (if (equal target "")
                  (skip (cat "reconcile " opt " native") "supported host (Linux x86-64/AArch64 or macOS arm64)")
                  (native cc opt dir driver target))))
-    (+ regs host (check-imports cc opt dir) (cross-arm cc opt dir driver) (cross-wasm cc opt dir driver))))
+    (+ host (check-imports cc opt dir) (cross-arm cc opt dir driver) (cross-wasm cc opt dir driver))))
+
+;; Each optimization level owns its artifacts and runs the Alien object audit on every host.
+(def- suite ((cc (? str)) (opt str) (dir str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+  (if (not (sh/mkdir-p dir)) (error "reconcile scratch creation failed"))
+  (+ (audit dir opt)
+     (if cc (c-suite cc opt dir target)
+       (skip (cat "reconcile " opt " C oracle and bridge checks") "clang"))))
 
 ;; Minimal little-endian field of `n` bytes for the synthetic audit fixtures.
 (def- le ((x i64) (n i64)) -> str
@@ -955,17 +956,20 @@ int main(void) {
       (kill cc target dir src (cdr cases) (+ idx 1) timeout-bin objs))))
 
 ;; Kill exactly 23 move, 28 metric, 60 feed and 35 gate mutants against the -O2 native oracle left in `dir`.
-(def- mutants ((cc str) (target str) (dir str) (timeout-bin str)) -> i64 (!io !exec !fs !fs-ro)
+(def- mutants ((cc (? str)) (target str) (dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let ((moves (move-mutants)) (metrics (metric-mutants)) (feed (ambs-feed-mutants)) (gate (ambs-gate-mutants)))
     (if (not (and (= (len moves) 23) (= (len metrics) 28) (= (len feed) 60) (= (len gate) 35)))
       (error "mutant table drift: want 23 move + 28 metric + 60 feed + 35 gate"))
-    (if (equal target "")
-      (skip "reconcile mutants" "supported host (Linux x86-64/AArch64 or macOS arm64)")
-      (let ((n (kill cc target dir (read-file (source)) (append moves metrics feed gate) 0 timeout-bin
-                 (object-paths dir (cons "native.c" (engine))))))
-        (if (not (= n 146)) (error (cat "mutant count: expected 146, got " (str n))))
-        (print "[PASS] reconcile exact-exit mutants: 146/146 (23 move + 28 metric + 60 feed + 35 gate)")
-        0))))
+    (cond
+      ((null cc) (skip "reconcile mutants" "clang"))
+      ((equal target "") (skip "reconcile mutants" "supported host (Linux x86-64/AArch64 or macOS arm64)"))
+      (t
+       (let* ((timeout-bin (or (oa/find-tool "timeout") (oa/find-tool "gtimeout") (error "missing timeout")))
+              (n (kill cc target dir (read-file (source)) (append moves metrics feed gate) 0 timeout-bin
+                   (object-paths dir (cons "native.c" (engine))))))
+         (if (not (= n 146)) (error (cat "mutant count: expected 146, got " (str n))))
+         (print "[PASS] reconcile exact-exit mutants: 146/146 (23 move + 28 metric + 60 feed + 35 gate)")
+         0)))))
 
 ;; The only accepted argument is `--strict`.
 (def- strict-arg ((args (list str))) -> bool
@@ -983,15 +987,14 @@ int main(void) {
 ;; Optional checks may skip; `--strict` turns any skip into a failure.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (let* ((strict (strict-arg (cdr (sys-argv))))
-         (cc (required (or (sh/getenv "ALIEN_ML_SAN_CC") (oa/find-tool "clang")) "clang"))
-         (timeout-bin (required (or (oa/find-tool "timeout") (oa/find-tool "gtimeout")) "timeout"))
+         (cc (or (sh/getenv "ALIEN_ML_SAN_CC") (oa/find-tool "clang")))
          (target (host-target (s/trim (run (list "uname" "-s") 0)) (s/trim (run (list "uname" "-m") 0)))))
     (fixtures)
     (let ((skips (sh/with-temp-dir "touch-reconcile-leaf"
                    (lambda (dir) -> i64
                      (let ((o2 (suite cc "-O2" (cat dir "/o2") target))
                            (os (suite cc "-Os" (cat dir "/os") target)))
-                       (+ o2 os (mutants cc target (cat dir "/o2") timeout-bin)))))))
+                       (+ o2 os (mutants cc target (cat dir "/o2"))))))))
       (cond
         ((= skips 0) (progn (print "[PASS] test_reconcile_leaf_s: PASSED") 0))
         (strict (error (cat "--strict: " (str skips) " optional checks skipped")))

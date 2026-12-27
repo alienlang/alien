@@ -2,7 +2,8 @@
 ;;; for the branch-metering and hot-reload parity suites.
 
 (module touch_aot_probe
-  (export core-srcs have? shell run-labeled compile-probe-and-leaves clang-resource-include)
+  (import sh :as sh)
+  (export core-srcs shell run-labeled run-valgrind compile-probe-and-leaves)
 
   ;; Core C11 sources linked into every VM/AOT parity probe (with the am_vm_leaf_s object built below).
   (def core-srcs () -> (list str)
@@ -28,10 +29,6 @@
         ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux")
         (t "x86-64-linux"))))
 
-  ;; True when a host tool is available on PATH.
-  (def have? ((tool str)) -> bool !exec
-    (= (car (sys-exec (list "sh" "-c" (cat "command -v " tool " >/dev/null 2>&1")) "")) 0))
-
   ;; Execute argv, echo stdout and stderr, and return the raw exit status.
   (def shell ((argv (list str))) -> i64 (!io !exec)
     (let* ((r (sys-exec argv ""))
@@ -49,6 +46,12 @@
       (if (> (len out) 0) (print out) nil)
       (print (cat (if (= (car r) 0) "[PASS] " "[FAIL] ") label))
       (if (= (car r) 0) 0 1)))
+
+  ;; Execute the same absolute Valgrind path that tool discovery found.
+  (def run-valgrind ((label str) (bin str) (dir str)) -> i64 (!io !exec !fs-ro)
+    (if-some (vg (sh/which "valgrind"))
+      (run-labeled label (list vg "--error-exitcode=1" "--leak-check=full" "-q" bin dir))
+      (progn (print (cat "[SKIP] " label ": valgrind not found")) 0)))
 
   ;; Use the reload probe's split stream and raw status, or the branch probe's labeled stdout.
   (def- run-step ((quiet bool) (lbl str) (cmd (list str))) -> i64 (!io !exec)
@@ -92,13 +95,4 @@
            (f8 (run-step quiet "am_codec_leaf_s build"
                  (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                        "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o))))
-      (+ f0 f1 f2 f3 f4 f5 f6 f7 f8)))
-
-  ;; Discover clang's freestanding builtin-header include directory.
-  (def clang-resource-include () -> str (!exec !io)
-    (let* ((r (sys-exec (list "clang" "-print-resource-dir") ""))
-           (rc (car r))
-           (out (car (cdr r))))
-      (if (= rc 0)
-        (cat (strip-nl out) "/include")
-        "/usr/include"))))
+      (+ f0 f1 f2 f3 f4 f5 f6 f7 f8))))
