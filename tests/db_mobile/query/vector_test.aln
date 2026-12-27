@@ -1,4 +1,4 @@
-;;; Pure tests for lib/db_mobile/vector.aln (docs/ALIEN-DB-MOBILE-DESIGN.md sections 8.1 to 8.5):
+;;; Pure tests for lib/db_mobile/vector_mods/vector.aln (docs/ALIEN-DB-MOBILE-DESIGN.md sections 8.1 to 8.5):
 ;;; 1. Domain validation (dim 0/4097, wrong length, NaN/±Inf/|x|>2^30, ±2^30 accepted), cosine degenerate (zero &
 ;;;    exact 2^-100 floor boundary), deterministic normalization, L2/IP/Cosine scalar kernel, & exact byte cap.
 ;;; 2. Persistent 64-vector flat delta chunks (>64 inserts), row incarnation coupling, shard promotion with

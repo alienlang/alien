@@ -27,7 +27,7 @@
 
 ## 1. Summary, Goals, and Non-Goals
 
-- **Motivation & baseline:** Reading immutable `ADRS v2` ([`row_seg_view.aln`](../../../lib/db_mobile/row_seg_view.aln)) and `ADMF v1` ([`search_seg.aln`](../../../lib/db_mobile/search_seg.aln)) via `pread` -> `str` -> `sub` created dirty anonymous RSS (`245.8 MiB` `VmHWM` on 100k docs vs SQLite `8.8 MiB` / `4.0 MiB` reopen in [`results.json`](../../../bench/db_mobile/results.json) ,
+- **Motivation & baseline:** Reading immutable `ADRS v2` ([`row_seg_view.aln`](../../../lib/db_mobile/row_seg_view.aln)) and `ADMF v1` ([`search_seg.aln`](../../../lib/db_mobile/search_mods/search_seg.aln)) via `pread` -> `str` -> `sub` created dirty anonymous RSS (`245.8 MiB` `VmHWM` on 100k docs vs SQLite `8.8 MiB` / `4.0 MiB` reopen in [`results.json`](../../../bench/db_mobile/results.json) ,
   [`results_w3w4.json`](../../../bench/db_mobile/results_w3w4.json) ; `24.323 ms` / `19.6 MiB` durable OLTP reopen vs SQLite `0.386 ms` / `4.2 MiB` in [`bench_w3_durable.c`](../../../bench/db_mobile/bench_w3_durable.c) ).
 - **Core design:**
   - Unified 48-byte heap descriptor (tag 5, header kind `64`) holding one GC-traced backing slot (`nil` for host-mapped, immutable `str` for heap-backed).
@@ -98,8 +98,8 @@
   - Resolves `4 MiB` `ADMR` cap ([`proto.aln`](../../../lib/db_mobile/proto.aln)) for up to `64 MiB` segments under a uniform quiescent entry guard (`engine-pub-lsn == engine-durable-frontier`), exclusive write serialization (`op_mu` / `_enqueue` across all 4 profiles incl. [`step_search.aln`](../../../lib/db_mobile/step_search.aln) and [`step_full.aln`](../../../lib/db_mobile/step_full.aln) ), immediate attempt-ID advance, and
     whole-attempt storage reservation ([`admit.aln`](../../../lib/db_mobile/admit.aln)).
   - Encodes one segment at a time with conservative pre-allocation working-set heap reserve (`ADRS`/`ADRG` `8192 + 3*est`, `ADMF` `+ 64*n_docs`, `ADMD` `+ 128*n_del`), pre-manifest durability (`fdatasync`/`F_FULLFSYNC` + dir `fsync`, or OPFS `flushFile`), and replacement backing attachment BEFORE manifest slot write (aborting cleanly pre-manifest, never deleting staged files post-manifest-start).
-- **In-place CRC & paired `ADMF` +`ADMD` search recovery:** [`recover.aln`](../../../lib/db_mobile/recover.aln) verifies exact header length, stored 4-byte trailer, and `SegEntry.crc32c` directly over `ext-bytes` (`adms-decode-ext` returns zero-copy slice); sealed `ADME` checks outer length/trailer/CRC before `seal/open-adms-segment` + inner `ADMS` check. Acyclic [`search_view.aln`](../../../lib/db_mobile/search_view.aln) (checked by
-  [`xa_cli_bundle.aln`](../../../tools/alien_cli/xa_cli_bundle.aln) ) hosts `SearchSegView` /`SearchDelRec`/`SearchSegAttached`; [`search.aln`](../../../lib/db_mobile/search.aln) adds `(SegMapped att)`; zero-pair reopen yields empty index when `live_rows_at_cut == 0` and `index-unavailable` when `> 0`; advancing row checkpoints retain `ADMF` and emit fresh cut-`L` `ADMD` + delta flush.
+- **In-place CRC & paired `ADMF` +`ADMD` search recovery:** [`recover.aln`](../../../lib/db_mobile/recover.aln) verifies exact header length, stored 4-byte trailer, and `SegEntry.crc32c` directly over `ext-bytes` (`adms-decode-ext` returns zero-copy slice); sealed `ADME` checks outer length/trailer/CRC before `seal/open-adms-segment` + inner `ADMS` check. Acyclic [`search_view.aln`](../../../lib/db_mobile/search_mods/search_view.aln) (checked by
+  [`xa_cli_bundle.aln`](../../../tools/alien_cli/xa_cli_bundle.aln) ) hosts `SearchSegView` /`SearchDelRec`/`SearchSegAttached`; [`search.aln`](../../../lib/db_mobile/search_mods/search.aln) adds `(SegMapped att)`; zero-pair reopen yields empty index when `live_rows_at_cut == 0` and `index-unavailable` when `> 0`; advancing row checkpoints retain `ADMF` and emit fresh cut-`L` `ADMD` + delta flush.
 
 ## 7. Formal Verification Plan (Lean 4) and Safety Argument
 

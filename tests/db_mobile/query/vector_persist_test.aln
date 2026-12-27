@@ -1,4 +1,4 @@
-;;; Pure tests for lib/db_mobile/vector_seg.aln (`ADMV` v1 persistent HNSW snapshots + `G-HNSW` overlay):
+;;; Pure tests for lib/db_mobile/vector_mods/vector_seg.aln (`ADMV` v1 persistent HNSW snapshots + `G-HNSW` overlay):
 ;;; 1. Round-trip serialize -> reopen -> bit-identical ANN & exact search parity across L2, Cosine, Dot (IP),
 ;;;    dimensions 4/32/128, f32 & f64 payloads, empty snapshot, and VecShard/VecSidecar zero-rebuild reopen.
 ;;; 2. Incremental post-reopen inserts (>64 chunk boundary), updates (tombstone+delta), deletes, filtered search,

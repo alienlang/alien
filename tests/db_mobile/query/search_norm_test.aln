@@ -1,4 +1,4 @@
-;;; Pure tests for lib/db_mobile/search_norm.aln: exact 218-code-point fold-v1 conformance vectors (all 26 ASCII A..Z
+;;; Pure tests for lib/db_mobile/search_mods/search_norm.aln: exact 218-code-point fold-v1 conformance vectors (all 26 ASCII A..Z
 ;;; and all 192 U+00C0..U+017F code points), +/-1 separator range boundaries across all blocks, 4-byte UTF-8 tokens &
 ;;; strict RFC 3629 malformed boundaries, exhaustive 0..255 norm-codec bijection + bucket transitions, and bit-exact
 ;;; IEEE-754 golden vectors for bm25-ln, bm25-idf, and bm25-field-score (pure --caps none --strict-types).

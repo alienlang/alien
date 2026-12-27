@@ -11,7 +11,7 @@
 - **Status**: Approved (v8.1; Claude Opus 5.5 + Gemini 4 Neon `APPROVE`, GPT-6.2 Sol Round 8 clarifications `R8-01..04` folded under [`docs/design-review.md`](../../design-review.md)).
 - **Parent design**: [`alien-ext-bytes-r2-design.md`](alien-ext-bytes-r2-design.md) (approved v15; Waves R2-1..R2-3 landed).
 - **Scope**:
-  - **Part 1 (`VectorSegView` for Standalone `ADMH v1`):** Zero-copy `ext-bytes` POSIX `mmap` views over existing `ADMH v1` HNSW snapshots via `adm_db_vec_{reopen_file,rebuild,drop,export_file}` (`lib/db_mobile/vector_seg_view.aln`), retaining legacy ADMQ `OP-MAINTAIN` actions `25`/`26`.
+  - **Part 1 (`VectorSegView` for Standalone `ADMH v1`):** Zero-copy `ext-bytes` POSIX `mmap` views over existing `ADMH v1` HNSW snapshots via `adm_db_vec_{reopen_file,rebuild,drop,export_file}` (`lib/db_mobile/vector_mods/vector_seg_view.aln`), retaining legacy ADMQ `OP-MAINTAIN` actions `25`/`26`.
   - **Part 2 (`ADMS v2` for `SEG-KIND-ROWS` `ADRS v2`):** Opt-in 64 KiB plain 4-byte block-CRC32C envelope (`ADMS v2` + `ADMB` footer) + opaque `VerifiedView`/`VerifiedCache` + lazy P5 bisect eliminating eager `O(file_size)` CRC and `O(nrows)` open scans.
   - **Formal verification & benchmarks:** 7 new Init-only Lean 4 public theorems (`0 sorry`) + `SearchSegViewValid`/`decAdmfOpenView` live-layout fix in [`DbMobileProofs.lean`](../../../bench/verify/db_mobile/DbMobileProofs.lean), and matched isolated-process benchmarks in [`r2_reopen_driver.aln`](../../../bench/db_mobile/r2_reopen_driver.aln).
 
@@ -35,18 +35,18 @@
   - Zero crypto edits ([`seal.aln`](../../../lib/db_mobile/seal.aln) untouched, `CRYPTO_HITS = 0`; sealed databases stay inner `ADMS v1`).
   - Wave P2-1a and P2-2 need zero compiler/runtime changes (`rt_ext_bytes_crc32c` in [`src/air/rt/xa_air_rt_w1_data_siv.aln`](../../../src/air/rt/xa_air_rt_w1_data_siv.aln) untouched; [`src/xa_air_rt_w1_num.aln`](../../../src/xa_air_rt_w1_num.aln) explains why per-lane `bits->f64` is avoided). Optional Wave P2-1b adds two unaligned-LE general-purpose leaves (`ext-bytes-f32-{dot,l2}-at`, GC-capable AIR P1, gated strictly on `lanes-certified == true`,
     `0 B` Wasm32 delta on non-full profiles via [`src/be/wasm/xa_be_wasm_vec.aln`](../../../src/be/wasm/xa_be_wasm_vec.aln) ).
-- **Deferrals:** Manifest-tracked `SEG-KIND-VECTOR` checkpoints and lazy `ADMF` search reopen ([`search_attach.aln`](../../../lib/db_mobile/search_attach.aln)) remain deferred to future addenda. CRC32C remains non-cryptographic (use `ADME v1` for active tampering).
+- **Deferrals:** Manifest-tracked `SEG-KIND-VECTOR` checkpoints and lazy `ADMF` search reopen ([`search_attach.aln`](../../../lib/db_mobile/search_mods/search_attach.aln)) remain deferred to future addenda. CRC32C remains non-cryptographic (use `ADME v1` for active tampering).
 
 ## 2. Part 1: Standalone `ADMH v1` Zero-Copy HNSW Vector `ext-bytes` `mmap` View (`VectorSegView`)
 
-- **Exact `ADMH v1` layout reuse (`lib/db_mobile/vector_seg_view.aln` over
-  [`vector_seg.aln`](../../../lib/db_mobile/vector_seg.aln) /
-  [`admv-decode`](../../../lib/db_mobile/vector_seg.aln#L1316)):** 80 B header -> canonical `f32`/`f64` vector section
+- **Exact `ADMH v1` layout reuse (`lib/db_mobile/vector_mods/vector_seg_view.aln` over
+  [`vector_seg.aln`](../../../lib/db_mobile/vector_mods/vector_seg.aln) /
+  [`admv-decode`](../../../lib/db_mobile/vector_mods/vector_seg.aln#L1316)):** 80 B header -> canonical `f32`/`f64` vector section
   -> CSR graph (`levels`, `l0_off`/`l0_nbr`, `up_off`/`up_nbr`) -> PK section (`node_pks` 24 B + strictly-ascending
   `sorted_pk_ord` 12 B) -> tombstone bitmap -> 4 B LE CRC32C trailer.
 - **Fail-closed open (`admh-open-view-ext`):** Length preflight (`84..67,108,864 B`) -> in-place hardware CRC32C -> checked u60 header & section bounds + zero padding gaps -> single-pass `levels` /`up-base` (`40 KiB` `i32-vec` ), exact `tomb_off` popcount, and global `node_pks <-> sorted_pk_ord` bijection certification. Default `certify-lanes = false` validates visited CSR edges (incl. duplicate edges) & lanes lazily;
   `ADM_VEC_IMPORT_CERTIFY_LANES` (and legacy `action 26` ) certifies all lanes + CSR upfront.
-- **Distance evaluation & 3-regime filtered CSR planner ([`vector.aln`](../../../lib/db_mobile/vector.aln)):** Separate canonical `f32` (`flags=0`) vs pre-demotion `f64` (`flags=1`) validators (enforced unconditionally on `vec-rebuild-shards` and clean export); bit-identical `vc/vec-scalar-dist` for `exact = true` and final ANN rescoring; reusable `1.25 KiB` visited bitset, bridge-node traversal through tombstoned/disallowed nodes,
+- **Distance evaluation & 3-regime filtered CSR planner ([`vector.aln`](../../../lib/db_mobile/vector_mods/vector.aln)):** Separate canonical `f32` (`flags=0`) vs pre-demotion `f64` (`flags=1`) validators (enforced unconditionally on `vec-rebuild-shards` and clean export); bit-identical `vc/vec-scalar-dist` for `exact = true` and final ANN rescoring; reusable `1.25 KiB` visited bitset, bridge-node traversal through tombstoned/disallowed nodes,
   3-regime selectivity planner (`Plan 0` empty, `Plan 1` prefilter exact, `Plan 2` ACORN 2-hop, `Plan 3` widened beam), `(score ASC, pk ASC)` tie-break, and `O(log N)` `vseg-find-pk` binary search.
 - **`VecSidecar` redesign & single-`ShardMapped` state machine:** `VecShardBacking = ShardHeap | ShardMapped(view, fixed_u8_overlay_bm, ov_count)`. At most 1 `ShardMapped` per sidecar (bypassing `vec-shard-cap-for-dim` for mapped shards; zero `pk-map` entries for mapped PKs; empty `ADMH v1` preserves `[0, 0]` per [`step_test.aln`](../../../tests/db_mobile/step_test.aln) ); mapped shards charge only `~42.5 KiB` fixed heap metadata (0
   growth on delete); peak `old + new` admission on replacement; inline `action 25` capped at `4,194,274 B` ([`proto.aln`](../../../lib/db_mobile/proto.aln), [`step_full.aln`](../../../lib/db_mobile/step_full.aln) , preserving legacy `ADMV` fallback) while `adm_db_vec_export_file` handles up to `64 MiB` `ADMH v1`.
