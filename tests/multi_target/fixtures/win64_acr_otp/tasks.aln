@@ -1,0 +1,309 @@
+;;; tests/multi_target/fixtures/win64_acr_otp/tasks.aln -- task pools, futures, fan-out, sessions, bounded channels and tables
+;;; Built for Linux and Win64 by win64_acr_otp_parity_test.aln, which compares the two transcripts.
+
+(import acr_otp :as otp)
+(import acr_ets_core :as core)
+(import acr_qos :as qos)
+(import acr_session :as ses)
+(import acr_parity :only (chk await-down await-tag leftover in-green))
+
+;;; Task pool ----------------------------------------------------------------------------------------------
+
+;; Square n, crash on -1, and on -2 report at-gate and wait for open. Every run is reported to boss as (ran n).
+(def- work ((boss pid) (n i64)) -> i64 !actors
+  (cond
+    ((fx= n -1) (error "deliberate task crash"))
+    ((fx= n -2) (send boss (list 'at-gate (self))) (recv-match ('open 0)))
+    (t (send boss (list 'ran n)) (fx* n n))))
+
+;; Submit n and report the answer to boss as (tag answer).
+(def- submit-from ((boss pid) pool (tag sym) (n i64)) (!io !actors)
+  (spawn (lambda () (send boss (list tag (otp/task-pool-submit pool n 60000)))) nil))
+
+;; Submit n three times to a pool whose worker is held and whose queue has room for two. Whichever comes last finds the
+;; queue full and is answered at once.
+(def- fill-queue ((boss pid) pool (n i64)) (!io !actors)
+  (submit-from boss pool 'queued n) (submit-from boss pool 'queued n) (submit-from boss pool 'queued n))
+
+;; Submit 1 to n in turn and report the sum of the answers.
+(def- submit-many ((boss pid) pool (n i64) (acc i64)) (!io !actors)
+  (if (fx= n 0) (send boss (list 'sum acc))
+    (let ((r (otp/task-pool-submit pool n 60000)))
+      (submit-many boss pool (fx- n 1) (if (null r) acc (fx+ acc r))))))
+
+;; Start k submitters of 10 tasks each.
+(def- start-submitters ((boss pid) pool (k i64)) (!io !actors)
+  (if (fx= k 0) t
+    (progn (spawn (lambda () (submit-many boss pool 10 0)) nil) (start-submitters boss pool (fx- k 1)))))
+
+;; Sum the payloads of k (tag n) messages.
+(def- sum-tag ((tag sym) (k i64) (acc i64)) -> i64 !actors
+  (if (fx= k 0) acc (sum-tag tag (fx- k 1) (fx+ acc (await-tag tag)))))
+
+;; Crashes, a full queue, a task that expires while queued, and a stop with work in flight.
+(def- test-pool () (!io !actors)
+  (let* ((me (self)) (pool (otp/task-pool-start-opts 1 2 (lambda ((n i64)) -> i64 (work me n)))))
+    (chk "pool crash fails its caller" "nil" (otp/task-pool-submit pool -1 60000))
+    (chk "pool replaces the worker" "49" (otp/task-pool-submit pool 7 60000))
+    (submit-from me pool 'gated -2)
+    (let ((gate (await-tag 'at-gate)))
+      (chk "pool queued task expires" "nil" (otp/task-pool-submit pool 11 20))
+      (fill-queue me pool 3)
+      (chk "pool refuses beyond its queue" "nil" (await-tag 'queued))
+      (send gate 'open))
+    (chk "pool runs its queue" "(0 9 9)" (list (await-tag 'gated) (await-tag 'queued) (await-tag 'queued)))
+    (chk "pool never ran the expired task" "(7 3 3)" (list (await-tag 'ran) (await-tag 'ran) (await-tag 'ran)))
+    (submit-from me pool 'gated -2)
+    (let ((gate (await-tag 'at-gate)))
+      ;; The refusal shows that two tasks are in the queue, so the stop cannot overtake them.
+      (fill-queue me pool 6)
+      (chk "pool is full before its stop" "nil" (await-tag 'queued))
+      (monitor pool)
+      (otp/task-pool-stop pool)
+      (chk "pool stop fails running and queued tasks" "(nil nil nil)" (list (await-tag 'gated) (await-tag 'queued) (await-tag 'queued)))
+      (chk "pool exit" "normal" (await-down pool))
+      (send gate 'open))
+    (chk "pool is gone" "nil" (otp/task-pool-submit pool 2 60000)))
+  (let* ((me (self)) (pool (otp/task-pool-start 4 (lambda ((n i64)) -> i64 (fx* n n)))))
+    (start-submitters me pool 12)
+    (chk "pool answers 120 tasks" "4620" (sum-tag 'sum 12 0))
+    (otp/task-pool-stop pool))
+  (chk "pool leaves no mail" "none" (leftover)))
+
+;;; Futures and parallel maps ------------------------------------------------------------------------------
+
+;; Sum of 1 to n.
+(def- sum-to ((n i64) (acc i64)) -> i64 (if (fx= n 0) acc (sum-to (fx- n 1) (fx+ acc n))))
+
+;; 1 to n.
+(def- upto ((n i64) acc) (if (fx= n 0) acc (upto (fx- n 1) (cons n acc))))
+
+;; Futures of sum-to 1 .. n, first the last one.
+(def- futures ((n i64) acc) !actors
+  (if (fx= n 0) (reverse acc) (futures (fx- n 1) (cons (future (sum-to (fx* n 100) 0)) acc))))
+
+;; Force every future.
+(def- force-all (fs (acc i64)) -> i64 !actors
+  (if (null fs) acc (force-all (cdr fs) (fx+ acc (force (car fs))))))
+
+;; Recursive fork and join with a future at each branch.
+(def- fork-sum ((lo i64) (hi i64)) -> i64 !actors
+  (if (fx< (fx- hi lo) 8) (span-sum lo hi 0)
+    (let* ((mid (fx/ (fx+ lo hi) 2)) (l (future (fork-sum lo mid))) (r (fork-sum mid hi))) (fx+ (force l) r))))
+
+;; Sum of lo to hi - 1.
+(def- span-sum ((lo i64) (hi i64) (acc i64)) -> i64 (if (fx>= lo hi) acc (span-sum (fx+ lo 1) hi (fx+ acc lo))))
+
+;; Text of the error that f raises, or ok.
+(def- outcome (f) (!try !dyn)
+  (let ((r (xa-try f))) (if (eq (at r 0) 'err) (at r 1) 'ok)))
+
+;; Values, order and errors of every fork-join form.
+(def- test-futures () (!io !actors !try !dyn)
+  (chk "32 futures" "57226400" (force-all (futures 32 nil) 0))
+  (chk "future of a compound value" "(\"x\" #(1 2.5) (a b))" (force (future (list "x" (vec 1 2.5) '(a b)))))
+  (chk "nested futures" "499500" (fork-sum 0 1000))
+  (let ((f (future (error "deliberate future error"))))
+    (chk "future error" "\"deliberate future error\"" (outcome (lambda () (force f))))
+    (chk "future error again" "\"deliberate future error\"" (outcome (lambda () (force f)))))
+  (chk "par-let" "(5050 \"465\" 20100)" (par-let ((a (sum-to 100 0)) (b (str (sum-to 30 0))) (c (sum-to 200 0))) (list a b c)))
+  (chk "pmap keeps its order" "(1 4 9 16 25 36 49 64 81 100)" (pmap (lambda (x) (fx* x x)) (upto 10 nil)))
+  (chk "pmap-vec" "#(2 3 4)" (pmap-vec (lambda (x) (fx+ x 1)) (vec 1 2 3)))
+  (chk "pmap error" "\"deliberate pmap error\"" (outcome (lambda () (pmap (lambda (x) (if (fx= x 5) (error "deliberate pmap error") x)) (upto 9 nil)))))
+  ;; Joining text depends on the order of the parts, unlike adding numbers.
+  (chk "pfold keeps its order" "\"123456789101112131415161718192021222324252627282930\""
+    (pfold (lambda (x) (str x)) (lambda (a b) (cat a b)) "" (upto 30 nil)))
+  ;; The actor waits for go, so that it cannot end before it is monitored.
+  (let* ((me (self)) (f (future (sum-to 1000 0)))
+         (p (spawn (lambda () (progn (recv-match ('go t)) (send me (list 'forced (fx+ (force f) 1))))) nil)))
+    (monitor p)
+    (send p 'go)
+    (chk "future shared with an actor" "(500501 500500 normal)" (list (await-tag 'forced) (force f) (await-down p))))
+  (chk "futures leave no mail" "none" (leftover)))
+
+;;; Fan-out ------------------------------------------------------------------------------------------------
+
+;; Add up events until end, then report the sum.
+(def- listener ((boss pid) (acc i64)) !actors
+  (recv-match
+    ((list 'event n) (listener boss (fx+ (fx* acc 3) n)))
+    ('end (send boss (list 'heard (mod acc 1000003))))))
+
+;; Start k listeners.
+(def- listeners ((boss pid) (k i64) acc) !actors
+  (if (fx= k 0) acc (listeners boss (fx- k 1) (cons (spawn (lambda () (listener boss 0)) nil) acc))))
+
+;; Send m to every pid.
+(def- broadcast (ps m) !actors
+  (if (null ps) t (progn (send (car ps) m) (broadcast (cdr ps) m))))
+
+;; Broadcast events 1 to n.
+(def- events (ps (i i64) (n i64)) !actors
+  (if (fx> i n) (broadcast ps 'end) (progn (broadcast ps (list 'event i)) (events ps (fx+ i 1) n))))
+
+;; Forty listeners must each hear all events in order: the sum they report depends on it.
+(def- test-fan-out () (!io !actors)
+  (events (listeners (self) 40 nil) 1 30)
+  (let ((one (await-tag 'heard)))
+    (chk "listener" "817316" one)
+    (chk "all listeners agree" "t" (fx= (sum-tag 'heard 39 0) (fx* 39 one)))))
+
+;;; Sessions and bounded channels --------------------------------------------------------------------------
+
+;; Reply value, or the reason a session closed.
+(def- (result a) ((r (ses/SessionResult a)))
+  (if (ses/sessionreply-p r) (ses/sessionreply-value r) (list 'closed (ses/sessionclosed-reason r))))
+
+;; Reason of a refused channel operation, or its value.
+(def- refusal ((r (or bool ses/SessionClosed)))
+  (if (ses/sessionclosed-p r) (ses/sessionclosed-reason r) r))
+
+;; Double a number, then add it to the next one.
+(def- adder (peer) !actors
+  (let ((a (result (ses/session-recv peer))))
+    (ses/session-send peer (fx* a 2))
+    (let ((b (result (ses/session-recv peer)))) (ses/session-send peer (fx+ a b)))))
+
+;; Report every item in order, then the reason the channel closed.
+(def- consumer (rx (boss pid) (acc i64)) !actors
+  (let ((r (ses/bounded-chan-recv rx)))
+    (if (ses/sessionreply-p r) (consumer rx boss (mod (fx+ (fx* acc 31) (ses/sessionreply-value r)) 1000003))
+      (send boss (list 'consumed (list acc (ses/sessionclosed-reason r)))))))
+
+;; Send i to n and count what was accepted.
+(def- produce (ch (i i64) (n i64) (ok i64)) !actors
+  (if (fx> i n) ok (produce ch (fx+ i 1) n (if (eq (ses/bounded-chan-send ch i) t) (fx+ ok 1) ok))))
+
+;; Calls that answer, crash and end silently, a conversation, and a channel with three credits.
+(def- test-sessions () (!io !actors)
+  (chk "session call" "42" (result (ses/session-call (lambda ((n i64)) (ses/make-sessionreply (fx* n 2))) 21)))
+  (chk "session crash" "(closed error)" (result (ses/session-call (lambda ((_n i64)) (error "deliberate session crash")) 21)))
+  (chk "session without a reply" "(closed normal)" (result (ses/session-call (lambda ((_n i64)) nil) 21)))
+  (let ((peer (ses/session-spawn adder)))
+    (ses/session-send peer 20)
+    (chk "session first answer" "40" (result (ses/session-recv peer)))
+    (ses/session-send peer 5)
+    (chk "session second answer" "25" (result (ses/session-recv peer)))
+    (chk "session end" "(closed normal)" (result (ses/session-recv peer))))
+  (let* ((me (self)) (ch (ses/bounded-chan-new 3 (lambda (rx) (consumer rx me 7)))))
+    (chk "channel accepts 100 items" "100" (produce ch 1 100 0))
+    (chk "channel close" "t" (ses/bounded-chan-close ch))
+    (chk "channel order" "(89575 closed)" (await-tag 'consumed))
+    (chk "closed channel" "closed" (refusal (ses/bounded-chan-send ch 1))))
+  (let ((ch (ses/bounded-chan-new 1 (lambda (rx) (progn (ses/bounded-chan-recv rx) (error "deliberate consumer crash"))))))
+    (ses/bounded-chan-send ch 1)
+    (chk "channel crash" "error" (refusal (ses/bounded-chan-close ch))))
+  (chk "sessions leave no mail" "none" (leftover)))
+
+;;; Back-pressure and quotas -------------------------------------------------------------------------------
+
+;; Readable result of a send.
+(def- sent (r)
+  (match r
+    ((qos/QosAccepted n) (list 'accepted n))
+    ((qos/QosFull n) (list 'full n))
+    ((qos/QosTimedOut) 'timed-out)
+    ((qos/QosClosed) 'closed)
+    (_ 'other)))
+
+;; Item of a receive, or empty.
+(def- taken (r)
+  (match r ((qos/QosGot v) v) ((qos/QosEmpty) 'empty) (_ 'other)))
+
+;; Try to send i to n and list the results.
+(def- try-sends (ch (i i64) (n i64) acc) (!io !actors)
+  (if (fx> i n) (reverse acc) (try-sends ch (fx+ i 1) n (cons (sent (qos/qos-try-send ch i)) acc))))
+
+;; Receive n items.
+(def- take (ch (n i64) acc) (!io !actors)
+  (if (fx= n 0) (reverse acc) (take ch (fx- n 1) (cons (taken (qos/qos-recv ch 30000)) acc))))
+
+;; Reason of the next quota notice.
+(def- quota-reason ((id sym)) !actors
+  (recv-match ((qos/QosDown i why _ _ _) :when (eq i id) why) ((:after 30000) 'lost)))
+
+;; Charge 16 KiB at a time for ever.
+(def- hog (m) (!actors !try) (hog (qos/qos-charge m 16384)))
+
+;; A channel refuses at its high mark, admits again at its low mark, and keeps its order.
+(def- test-pressure () (!io !fs-ro !actors !try)
+  (let* ((me (self)) (ch (qos/qos-chan-new 4 1)))
+    (chk "pressure at the high mark" "((accepted 1) (accepted 2) (accepted 3) (accepted 4) (full 4))" (try-sends ch 1 5 nil))
+    (chk "pressure times out" "timed-out" (sent (qos/qos-send-backpressure ch 6 20)))
+    (spawn (lambda () (send me (list 'sent (sent (qos/qos-send-backpressure ch 7 60000))))) nil)
+    (chk "pressure order" "(1 2 3 4 7)" (take ch 5 nil))
+    (chk "pressure lets the producer go" "accepted" (car (await-tag 'sent)))
+    (chk "pressure poll" "empty" (taken (qos/qos-recv ch 0)))
+    (chk "pressure close" "(t closed)" (list (qos/qos-chan-close ch) (sent (qos/qos-try-send ch 8)))))
+  (let ((me (self)))
+    (qos/qos-spawn-quota me 'fine 65536 (lambda (m) (progn (qos/qos-charge m 1024) 0)))
+    (chk "quota normal" ":normal" (quota-reason 'fine))
+    (qos/qos-spawn-quota me 'bad 65536 (lambda (_m) (error "deliberate quota crash")))
+    (chk "quota crash" ":error" (quota-reason 'bad))
+    (qos/qos-spawn-quota me 'hog 65536 hog)
+    (chk "quota exceeded" ":heap_quota_exceeded" (quota-reason 'hog)))
+  (chk "pressure leaves no mail" "none" (leftover)))
+
+;;; Shared table -------------------------------------------------------------------------------------------
+
+;; Table owner around the packed hash table of acr_ets, which itself does not build for Win64 yet.
+(def- table ((tab !i64-vec)) !actors
+  (recv-match
+    ((list 'add k d)
+     (let ((old (core/i64t-get tab k))) (table (core/i64t-put tab k (if (null old) d (fx+ old d))))))
+    ((list 'del k) (table (core/i64t-del tab k)))
+    ((list 'get from k) (send from (list 'got (core/i64t-get tab k))) (table tab))
+    ((list 'dump from) (send from (list 'dumped (list (core/i64t-size tab) (core/i64t-keys tab)))) (table tab))
+    ('stop 'done)))
+
+;; Add 1 to keys 0 to 49 in a stride that differs for each writer, then report.
+(def- writer ((boss pid) (tab pid) (w i64) (i i64)) !actors
+  (if (fx= i 0) (send boss (list 'wrote 1))
+    (progn (send tab (list 'add (mod (fx* i (fx+ (fx* w 2) 1)) 50) 1)) (writer boss tab w (fx- i 1)))))
+
+;; Start k writers.
+(def- start-writers ((boss pid) (tab pid) (k i64)) !actors
+  (if (fx= k 0) t (progn (spawn (lambda () (writer boss tab k 200)) nil) (start-writers boss tab (fx- k 1)))))
+
+;; Delete keys below n.
+(def- drop-keys ((tab pid) (n i64)) !actors
+  (if (fx= n 0) t (progn (send tab (list 'del (fx- n 1))) (drop-keys tab (fx- n 1)))))
+
+;; Sum of the values of keys below n.
+(def- sum-keys ((tab pid) (n i64) (acc i64)) !actors
+  (if (fx= n 0) acc
+    (progn (send tab (list 'get (self) (fx- n 1)))
+      (let ((v (await-tag 'got))) (sum-keys tab (fx- n 1) (if (null v) acc (fx+ acc v)))))))
+
+;; Map with each element of ks as a key. map-keys returns them sorted.
+(def- key-set ((ks (list i64)) m) (if (null ks) m (key-set (cdr ks) (put m (car ks) t))))
+
+;; Size and sorted keys.
+(def- dump ((tab pid)) !actors
+  (send tab (list 'dump (self)))
+  (let ((d (await-tag 'dumped))) (list (car d) (map-keys (key-set (nth 1 d) (make-map))))))
+
+;; Sixteen writers lose no update, whatever their order.
+(def- test-table () (!io !actors !dyn)
+  (let* ((me (self)) (tab (spawn (lambda () (table (core/i64t-new 8))) nil)))
+    (start-writers me tab 16)
+    (chk "table writers" "16" (sum-tag 'wrote 16 0))
+    (chk "table total" "3200" (sum-keys tab 50 0))
+    (chk "table size" "50" (car (dump tab)))
+    (drop-keys tab 40)
+    (chk "table after deletes" "(10 (40 41 42 43 44 45 46 47 48 49))" (dump tab))
+    (send tab (list 'get me 3))
+    (chk "table deleted key" "nil" (await-tag 'got))
+    (send tab 'stop))
+  (chk "table leaves no mail" "none" (leftover)))
+
+;; All sections, from a green actor and from the native main thread.
+(def- run-all ((from str)) (!io !fs-ro !actors !dyn !try)
+  (print (cat "--- from " from))
+  (test-pool) (test-futures) (test-fan-out) (test-sessions) (test-pressure) (test-table))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !try)
+  (run-all "main")
+  (in-green (lambda () (run-all "green")))
+  (print "PASS tasks")
+  0)
