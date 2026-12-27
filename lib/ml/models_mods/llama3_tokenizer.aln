@@ -428,30 +428,26 @@
   (def- ws-at-p ((s str) (i i64) (n i64)) -> bool
     (and (fx< i n)
          (let ((b (byte s i)))
-           (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 11) (fx= b 12)))))
+           (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))))
 
   ;; Returns t iff byte at i is CR or LF.
   (def- crlf-at-p ((s str) (i i64) (n i64)) -> bool
     (and (fx< i n) (let ((b (byte s i))) (or (fx= b 10) (fx= b 13)))))
 
-  ;; Case-insensitive ASCII byte equality against lowercase target lc.
-  (def- ci-byte-p ((s str) (i i64) (n i64) (lc i64)) -> bool
-    (and (fx< i n)
-         (let ((b (byte s i)))
-           (or (fx= b lc) (and (fx>= b 65) (fx<= b 90) (fx= (fx+ b 32) lc))))))
-
-  ;; Checks contraction (?i:'s|'t|'re|'ve|'m|'ll|'d) at i: returns end index or -1.
+  ;; Match a case-insensitive contraction after the apostrophe at i.
   (def- match-contraction ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((or (fx>= i n) (not (fx= (byte s i) 39))) -1)
-      ((or (ci-byte-p s (fx+ i 1) n 115) (ci-byte-p s (fx+ i 1) n 116)
-           (ci-byte-p s (fx+ i 1) n 109) (ci-byte-p s (fx+ i 1) n 100))
-       (fx+ i 2))
-      ((or (and (ci-byte-p s (fx+ i 1) n 114) (ci-byte-p s (fx+ i 2) n 101))
-           (and (ci-byte-p s (fx+ i 1) n 118) (ci-byte-p s (fx+ i 2) n 101))
-           (and (ci-byte-p s (fx+ i 1) n 108) (ci-byte-p s (fx+ i 2) n 108)))
-       (fx+ i 3))
-      (t -1)))
+    (let ((first (fx+ i 1)))
+      (if (fx>= first n) -1
+        (let* ((b (fxor (byte s first) 32))
+               (second (fx+ first 1)))
+          (cond
+            ((or (fx= b 115) (fx= b 116) (fx= b 109) (fx= b 100)) second)
+            ((fx>= second n) -1)
+            (t (let ((c (fxor (byte s second) 32)))
+                 (if (or (and (fx= c 101) (or (fx= b 114) (fx= b 118)))
+                         (and (fx= b 108) (fx= c 108)))
+                   (fx+ second 1)
+                   -1))))))))
 
   ;; Advances across a run of letters (\p{L}+) with fast inline ASCII loop (skips utf8-char-len on ASCII).
   (def- scan-letters ((s str) (i i64) (n i64)) -> i64
@@ -507,9 +503,8 @@
                     (nx (fx+ i cl)))
                (cond
                  ((letter-at-p s i n) (scan-letters s nx n))
-                 ((and (not (crlf-at-p s i n)) (not (digit-at-p s i n)) (letter-at-p s nx n))
+                 ((and (not (or (fx= b0 10) (fx= b0 13))) (letter-at-p s nx n))
                   (scan-letters s (fx+ nx (utf8-char-len s nx n)) n))
-                 ((digit-at-p s i n) (if sd (fx+ i 1) (scan-digits3 s (fx+ i 1) n 1)))
                  ((punct-at-p s i n) (scan-punct-crlf s nx n))
                  ((and (fx= b0 32) (punct-at-p s (fx+ i 1) n))
                   (scan-punct-crlf s (fx+ (fx+ i 1) (utf8-char-len s (fx+ i 1) n)) n))
@@ -532,7 +527,7 @@
   (def- piece-fill-vec ((s str) (i0 i64) (k i64) (plen i64) (b2i i64-vec) (buf !i64-vec)) -> !i64-vec
     (if (fx>= k plen) buf
       (let ((tid (i64-vec-ref b2i (byte s (fx+ i0 k)))))
-        (piece-fill-vec s i0 (fx+ k 1) plen b2i (put buf k (if (fx>= tid 0) tid 0))))))
+        (piece-fill-vec s i0 (fx+ k 1) plen b2i (i64-vec-set buf k (if (fx>= tid 0) tid 0))))))
 
   ;; Scans borrowed &i64-vec buf[0..plen) for leftmost lowest-rank mergeable pair, returning its index or -1 (0 allocs).
   (def- best-merge-vec ((buf &i64-vec) (mt i64-vec) (k i64) (lim i64) (bi i64) (br i64)) -> i64
@@ -545,22 +540,23 @@
               (best-merge-vec buf mt (fx+ k 1) lim bi br)))
           (best-merge-vec buf mt (fx+ k 1) lim bi br)))))
 
-  ;; Compacts buf[0..plen) in place replacing non-overlapping left-to-right (a, b) with nid; writes new length at buf[32].
+  ;; Compacts the suffix starting at the first winning pair, leaving the prefix intact.
+  ;; Replaces non-overlapping (a, b) pairs left to right and writes the length at buf[32].
   (def- apply-merge-vec ((buf !i64-vec) (r i64) (w i64) (plen i64) (a i64) (b i64) (nid i64)) -> !i64-vec
     (cond
-      ((fx>= r plen) (put buf 32 w))
+      ((fx>= r plen) (i64-vec-set buf 32 w))
       ((and (fx< (fx+ r 1) plen) (fx= (at buf r) a) (fx= (at buf (fx+ r 1)) b))
-       (apply-merge-vec (put buf w nid) (fx+ r 2) (fx+ w 1) plen a b nid))
-      (t (apply-merge-vec (put buf w (at buf r)) (fx+ r 1) (fx+ w 1) plen a b nid))))
+       (apply-merge-vec (i64-vec-set buf w nid) (fx+ r 2) (fx+ w 1) plen a b nid))
+      (t (apply-merge-vec (i64-vec-set buf w (at buf r)) (fx+ r 1) (fx+ w 1) plen a b nid))))
 
   ;; Runs priority-ranked BPE merges in-place on short pieces (<= 32 B) inside reusable buf[0..32] (zero heap allocs!).
   (def- bpe-merge-small-vec ((buf !i64-vec) (plen i64) (mt i64-vec)) -> !i64-vec
-    (if (fx<= plen 1) (put buf 32 plen)
+    (if (fx<= plen 1) (i64-vec-set buf 32 plen)
       (let ((bi (best-merge-vec buf mt 0 (fx- plen 1) -1 -1)))
-        (if (fx< bi 0) (put buf 32 plen)
+        (if (fx< bi 0) (i64-vec-set buf 32 plen)
           (let* ((a (at buf bi)) (b (at buf (fx+ bi 1)))
                  (nid (fxand (mtab-get mt a b) 262143))
-                 ((b1 !i64-vec) (apply-merge-vec buf 0 0 plen a b nid))
+                 ((b1 !i64-vec) (apply-merge-vec buf bi bi plen a b nid))
                  (n1 (at b1 32)))
             (bpe-merge-small-vec b1 n1 mt))))))
 
