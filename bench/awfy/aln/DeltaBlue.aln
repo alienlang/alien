@@ -2,6 +2,9 @@
 ;; Single linear FBIP !i32-vec arena (zero COW copies, full bounds safety):
 ;; Header slots 0..15:
 ;;   0: mark, 1: ne, 2: qt, 3: pn, 4: un, 5: ok, 6: vb(=16), 7: cb, 8: eb, 9: qb, 10: pb, 11: ub
+;; Variable, constraint, and adjacency-edge handles are direct arena offsets, just as the
+;; matched C port stores `DBVar *` and `DBCon *` pointers. Only construction and destruction
+;; translate canonical ids, while `qt` and `pn` are absolute queue and plan tail offsets.
 
 ;; Compute variable slot offset (stride 8).
 (def- voff ((vid i64)) -> i64 (fx+ 16 (fxshl vid 3)))
@@ -20,103 +23,98 @@
          ((a5 !i32-vec) (i32-vec-set a4 (fx+ b 4) 0)))
     (i32-vec-set a5 (fx+ b 5) -1)))
 
-;; Prepend constraint `cid` to variable `vid` constraint adjacency list.
-(def- var-add-c ((a !i32-vec) (vid i64) (cid i64)) -> !i32-vec
-  (let* ((hb (fx+ (voff vid) 5))
+;; Prepend constraint at `cid` to the variable at `b` constraint adjacency list.
+(def- var-add-c ((a !i32-vec) (b i64) (cid i64)) -> !i32-vec
+  (let* ((hb (fx+ b 5))
          (oldh (i32-vec-ref a hb))
          (ne (i32-vec-ref a 1))
          (eb (i32-vec-ref a 8))
          (eo (eoff eb ne))
          ((a1 !i32-vec) (i32-vec-set a eo cid))
          ((a2 !i32-vec) (i32-vec-set a1 (fx+ eo 1) oldh))
-         ((a3 !i32-vec) (i32-vec-set a2 hb ne)))
+         ((a3 !i32-vec) (i32-vec-set a2 hb eo)))
     (i32-vec-set a3 1 (fx+ ne 1))))
 
-;; Walk variable adjacency list to unlink `cid` after `prev`.
-(def- edge-rm-walk ((a !i32-vec) (eb i64) (prev i64) (cur i64) (cid i64)) -> !i32-vec
+;; Walk variable adjacency list to unlink the constraint at offset `cid` after `prev`.
+(def- edge-rm-walk ((a !i32-vec) (prev i64) (cur i64) (cid i64)) -> !i32-vec
   (if (fx= cur -1)
     a
-    (let* ((eo (eoff eb cur))
+    (let* ((eo cur)
            (nxt (i32-vec-ref a (fx+ eo 1))))
       (if (fx= (i32-vec-ref a eo) cid)
-        (i32-vec-set a (fx+ (eoff eb prev) 1) nxt)
-        (edge-rm-walk a eb cur nxt cid)))))
+        (i32-vec-set a (fx+ prev 1) nxt)
+        (edge-rm-walk a cur nxt cid)))))
 
-;; Remove constraint `cid` from variable `vid` adjacency list and clear `det` if it matched.
-(def- var-rm-c ((a !i32-vec) (vid i64) (cid i64)) -> !i32-vec
-  (let* ((b (voff vid))
-         (eb (i32-vec-ref a 8))
-         (det (i32-vec-ref a (fx+ b 1)))
+;; Remove constraint at `cid` from the variable at `b` adjacency list and clear `det` if it matched.
+(def- var-rm-c ((a !i32-vec) (b i64) (cid i64)) -> !i32-vec
+  (let* ((det (i32-vec-ref a (fx+ b 1)))
          ((a1 !i32-vec) (if (fx= det cid) (i32-vec-set a (fx+ b 1) -1) a))
          (hd (i32-vec-ref a1 (fx+ b 5))))
     (if (fx= hd -1)
       a1
-      (let* ((eo (eoff eb hd))
+      (let* ((eo hd)
              (nxt (i32-vec-ref a1 (fx+ eo 1))))
         (if (fx= (i32-vec-ref a1 eo) cid)
           (i32-vec-set a1 (fx+ b 5) nxt)
-          (edge-rm-walk a1 eb hd nxt cid))))))
+          (edge-rm-walk a1 hd nxt cid))))))
 
-;; Execute constraint `cid` according to its kind (2=Equality, 3=Scale) and direction (1=fwd, 2=bwd).
-(def- c-exec ((a !i32-vec) (cb i64) (cid i64)) -> !i32-vec
-  (let* ((b (coff cb cid))
-         (k (i32-vec-ref a b)))
+;; Execute the constraint at offset `b` according to its kind (2=Equality, 3=Scale) and direction (1=fwd, 2=bwd).
+(def- c-exec ((a !i32-vec) (b i64)) -> !i32-vec
+  (let* ((k (i32-vec-ref a b)))
     (cond
       ((fx= k 2)
-       (let ((v1 (voff (i32-vec-ref a (fx+ b 3))))
-             (v2 (voff (i32-vec-ref a (fx+ b 4))))
+       (let ((v1 (i32-vec-ref a (fx+ b 3)))
+             (v2 (i32-vec-ref a (fx+ b 4)))
              (d (i32-vec-ref a (fx+ b 2))))
          (if (fx= d 1)
            (let ((val (i32-vec-ref a v1))) (i32-vec-set a v2 val))
            (let ((val (i32-vec-ref a v2))) (i32-vec-set a v1 val)))))
       ((fx= k 3)
-       (let ((v1 (voff (i32-vec-ref a (fx+ b 3))))
-             (v2 (voff (i32-vec-ref a (fx+ b 4))))
-             (sv (i32-vec-ref a (voff (i32-vec-ref a (fx+ b 5)))))
-             (ov (i32-vec-ref a (voff (i32-vec-ref a (fx+ b 6)))))
+       (let ((v1 (i32-vec-ref a (fx+ b 3)))
+             (v2 (i32-vec-ref a (fx+ b 4)))
+             (sv (i32-vec-ref a (i32-vec-ref a (fx+ b 5))))
+             (ov (i32-vec-ref a (i32-vec-ref a (fx+ b 6))))
              (d (i32-vec-ref a (fx+ b 2))))
          (if (fx= d 1)
            (let ((nv (fx+ (fx* (i32-vec-ref a v1) sv) ov))) (i32-vec-set a v2 nv))
            (let ((nv (fx/ (fx- (i32-vec-ref a v2) ov) sv))) (i32-vec-set a v1 nv)))))
       (t a))))
 
-;; Recalculate output variable walkStrength and stay flag for constraint `cid`, executing binary/scale constraints if constant.
-(def- c-recalc ((a !i32-vec) (cb i64) (cid i64)) -> !i32-vec
-  (let* ((b (coff cb cid))
-         (k (i32-vec-ref a b))
+;; Recalculate output variable walkStrength and stay flag for the constraint at offset `b`, executing binary/scale constraints if constant.
+(def- c-recalc ((a !i32-vec) (b i64)) -> !i32-vec
+  (let* ((k (i32-vec-ref a b))
          (str-v (i32-vec-ref a (fx+ b 1))))
     (if (fx<= k 1)
-      (let* ((ob (voff (i32-vec-ref a (fx+ b 3))))
+      (let* ((ob (i32-vec-ref a (fx+ b 3)))
              (stay (if (fx= k 1) 0 1))
              ((a1 !i32-vec) (i32-vec-set a (fx+ ob 2) str-v))
              ((a2 !i32-vec) (i32-vec-set a1 (fx+ ob 3) stay)))
         a2)
       (let* ((fwd (fx= (i32-vec-ref a (fx+ b 2)) 1))
-             (ib (voff (if fwd (i32-vec-ref a (fx+ b 3)) (i32-vec-ref a (fx+ b 4)))))
-             (ob (voff (if fwd (i32-vec-ref a (fx+ b 4)) (i32-vec-ref a (fx+ b 3)))))
+             (ib (if fwd (i32-vec-ref a (fx+ b 3)) (i32-vec-ref a (fx+ b 4))))
+             (ob (if fwd (i32-vec-ref a (fx+ b 4)) (i32-vec-ref a (fx+ b 3))))
              (iws (i32-vec-ref a (fx+ ib 2)))
              (ws (if (fx> str-v iws) str-v iws))
              (st0 (i32-vec-ref a (fx+ ib 3)))
              (stay (if (and (fx= k 3) (fx= st0 1))
-                     (if (and (fx= (i32-vec-ref a (fx+ (voff (i32-vec-ref a (fx+ b 5))) 3)) 1)
-                              (fx= (i32-vec-ref a (fx+ (voff (i32-vec-ref a (fx+ b 6))) 3)) 1))
+                     (if (and (fx= (i32-vec-ref a (fx+ (i32-vec-ref a (fx+ b 5)) 3)) 1)
+                              (fx= (i32-vec-ref a (fx+ (i32-vec-ref a (fx+ b 6)) 3)) 1))
                        1 0)
                      st0))
              ((a1 !i32-vec) (i32-vec-set a (fx+ ob 2) ws))
              ((a2 !i32-vec) (i32-vec-set a1 (fx+ ob 3) stay)))
-        (if (fx= stay 1) (c-exec a2 cb cid) a2)))))
+        (if (fx= stay 1) (c-exec a2 b) a2)))))
 
-;; Choose satisfaction direction for constraint `cid` given current `mark`.
-(def- c-choose ((a !i32-vec) (cb i64) (cid i64) (mark i64)) -> !i32-vec
-  (let* ((b (coff cb cid))
-         (k (i32-vec-ref a b))
+;; Choose satisfaction direction for the constraint at offset `b` given current `mark`.
+(def- c-choose ((a !i32-vec) (b i64) (mark i64)) -> !i32-vec
+  (let* ((k (i32-vec-ref a b))
          (st (i32-vec-ref a (fx+ b 1))))
     (if (fx<= k 1)
-      (let* ((ob (voff (i32-vec-ref a (fx+ b 3))))
+      (let* ((ob (i32-vec-ref a (fx+ b 3)))
              (ok (and (not (fx= (i32-vec-ref a (fx+ ob 4)) mark)) (fx< st (i32-vec-ref a (fx+ ob 2))))))
         (i32-vec-set a (fx+ b 2) (if ok 1 0)))
-      (let* ((v1b (voff (i32-vec-ref a (fx+ b 3))))
-             (v2b (voff (i32-vec-ref a (fx+ b 4))))
+      (let* ((v1b (i32-vec-ref a (fx+ b 3)))
+             (v2b (i32-vec-ref a (fx+ b 4)))
              (m1 (i32-vec-ref a (fx+ v1b 4)))
              (m2 (i32-vec-ref a (fx+ v2b 4)))
              (w1 (i32-vec-ref a (fx+ v1b 2)))
@@ -128,10 +126,9 @@
                     (t (if (fx< st w2) 1 0)))))
         (i32-vec-set a (fx+ b 2) dir)))))
 
-;; Stamp `mark` on all input variables of satisfied constraint `cid`.
-(def- c-mark-inputs ((a !i32-vec) (cb i64) (cid i64) (mark i64)) -> !i32-vec
-  (let* ((b (coff cb cid))
-         (k (i32-vec-ref a b)))
+;; Stamp `mark` on all input variables of the satisfied constraint at offset `b`.
+(def- c-mark-inputs ((a !i32-vec) (b i64) (mark i64)) -> !i32-vec
+  (let* ((k (i32-vec-ref a b)))
     (if (fx<= k 1)
       a
       (let* ((in-v (if (fx= (i32-vec-ref a (fx+ b 2)) 1)
@@ -139,59 +136,58 @@
                      (i32-vec-ref a (fx+ b 4))))
              (sc-v (i32-vec-ref a (fx+ b 5)))
              (of-v (i32-vec-ref a (fx+ b 6)))
-             ((a1 !i32-vec) (i32-vec-set a (fx+ (voff in-v) 4) mark)))
+             ((a1 !i32-vec) (i32-vec-set a (fx+ in-v 4) mark)))
         (if (fx= k 3)
-          (let* (((a2 !i32-vec) (i32-vec-set a1 (fx+ (voff sc-v) 4) mark)))
-            (i32-vec-set a2 (fx+ (voff of-v) 4) mark))
+          (let* (((a2 !i32-vec) (i32-vec-set a1 (fx+ sc-v 4) mark)))
+            (i32-vec-set a2 (fx+ of-v 4) mark))
           a1)))))
 
-;; Walk variable adjacency list pushing satisfied non-determining constraints onto `qb`.
-(def- push-consuming-walk ((a !i32-vec) (cb i64) (eb i64) (qb i64) (e i64) (det i64) (qt i64)) -> !i32-vec
+;; Walk variable adjacency list pushing satisfied non-determining constraints.
+(def- push-consuming-walk ((a !i32-vec) (e i64) (det i64) (qt i64)) -> !i32-vec
   (if (fx= e -1)
     (i32-vec-set a 2 qt)
-    (let* ((eo (eoff eb e))
+    (let* ((eo e)
            (cid (i32-vec-ref a eo))
            (nxt (i32-vec-ref a (fx+ eo 1)))
-           (sat (not (fx= (i32-vec-ref a (fx+ (coff cb cid) 2)) 0))))
+           (sat (not (fx= (i32-vec-ref a (fx+ cid 2)) 0))))
       (if (and (not (fx= cid det)) sat)
-        (push-consuming-walk (i32-vec-set a (fx+ qb qt) cid) cb eb qb nxt det (fx+ qt 1))
-        (push-consuming-walk a cb eb qb nxt det qt)))))
+        (push-consuming-walk (i32-vec-set a qt cid) nxt det (fx+ qt 1))
+        (push-consuming-walk a nxt det qt)))))
 
-;; Enqueue all satisfied constraints consuming variable `vid` onto `qb`.
-(def- push-consuming ((a !i32-vec) (cb i64) (eb i64) (qb i64) (vid i64)) -> !i32-vec
-  (let* ((b (voff vid))
-         (hd (i32-vec-ref a (fx+ b 5)))
+;; Enqueue all satisfied constraints consuming the variable at `b`.
+(def- push-consuming ((a !i32-vec) (b i64)) -> !i32-vec
+  (let* ((hd (i32-vec-ref a (fx+ b 5)))
          (det (i32-vec-ref a (fx+ b 1)))
          (qt (i32-vec-ref a 2)))
-    (push-consuming-walk a cb eb qb hd det qt)))
+    (push-consuming-walk a hd det qt)))
 
 ;; Propagate walkStrength updates downstream after adding a constraint, detecting cycles via `mark`.
-(def- add-prop-loop ((a !i32-vec) (cb i64) (eb i64) (qb i64) (qh i64) (mark i64)) -> !i32-vec
+(def- add-prop-loop ((a !i32-vec) (qh i64) (mark i64)) -> !i32-vec
   (if (fx>= qh (i32-vec-ref a 2))
     (i32-vec-set a 5 1)
-    (let* ((d (i32-vec-ref a (fx+ qb qh)))
-           (db (coff cb d))
+    (let* ((d (i32-vec-ref a qh))
+           (db d)
            (dk (i32-vec-ref a db))
            (outv
              (cond
                ((fx<= dk 1) (i32-vec-ref a (fx+ db 3)))
                ((fx= (i32-vec-ref a (fx+ db 2)) 1) (i32-vec-ref a (fx+ db 4)))
                (t (i32-vec-ref a (fx+ db 3))))))
-      (if (fx= (i32-vec-ref a (fx+ (voff outv) 4)) mark)
+      (if (fx= (i32-vec-ref a (fx+ outv 4)) mark)
         (i32-vec-set a 5 0)
-        (let* (((a1 !i32-vec) (c-recalc a cb d))
-               ((a2 !i32-vec) (push-consuming a1 cb eb qb outv)))
-          (add-prop-loop a2 cb eb qb (fx+ qh 1) mark))))))
+        (let* (((a1 !i32-vec) (c-recalc a d))
+               ((a2 !i32-vec) (push-consuming a1 outv)))
+          (add-prop-loop a2 (fx+ qh 1) mark))))))
 
-;; Iteratively satisfy constraint `cid` and any overridden determining constraints.
-(def- satisfy-loop ((a !i32-vec) (cb i64) (eb i64) (qb i64) (cid i64) (mark i64)) -> !i32-vec
+;; Iteratively satisfy the constraint at offset `cid` and any overridden determining constraints.
+(def- satisfy-loop ((a !i32-vec) (qb i64) (cid i64) (mark i64)) -> !i32-vec
   (if (fx= cid -1)
     (i32-vec-set a 5 1)
-    (let* (((a1 !i32-vec) (c-choose a cb cid mark))
-           (b (coff cb cid))
+    (let* (((a1 !i32-vec) (c-choose a cid mark))
+           (b cid)
            (sat (not (fx= (i32-vec-ref a1 (fx+ b 2)) 0))))
       (if sat
-        (let* (((a2 !i32-vec) (c-mark-inputs a1 cb cid mark))
+        (let* (((a2 !i32-vec) (c-mark-inputs a1 cid mark))
                (dk (i32-vec-ref a2 b))
                (outv
                  (cond
@@ -199,72 +195,70 @@
                    ((fx= (i32-vec-ref a2 (fx+ b 2)) 1)
                     (i32-vec-ref a2 (fx+ b 4)))
                    (t (i32-vec-ref a2 (fx+ b 3)))))
-               (ob (voff outv))
+               (ob outv)
                (ovr (i32-vec-ref a2 (fx+ ob 1)))
-               ((a3 !i32-vec) (if (not (fx= ovr -1)) (i32-vec-set a2 (fx+ (coff cb ovr) 2) 0) a2))
+               ((a3 !i32-vec) (if (not (fx= ovr -1)) (i32-vec-set a2 (fx+ ovr 2) 0) a2))
                ((a4 !i32-vec) (i32-vec-set a3 (fx+ ob 1) cid))
                ((a5 !i32-vec) (i32-vec-set a4 qb cid))
-               ((a6 !i32-vec) (i32-vec-set a5 2 1))
-               ((a7 !i32-vec) (add-prop-loop a6 cb eb qb 0 mark)))
+               ((a6 !i32-vec) (i32-vec-set a5 2 (fx+ qb 1)))
+               ((a7 !i32-vec) (add-prop-loop a6 qb mark)))
           (if (fx= (i32-vec-ref a7 5) 0)
             a7
-            (satisfy-loop (i32-vec-set a7 (fx+ ob 4) mark) cb eb qb ovr mark)))
+            (satisfy-loop (i32-vec-set a7 (fx+ ob 4) mark) qb ovr mark)))
         (let ((okv (if (not (fx= (i32-vec-ref a1 (fx+ b 1)) -800)) 1 0)))
           (i32-vec-set a1 5 okv))))))
 
-;; Attach constraint `cid` to all participating variable adjacency lists.
-(def- c-add-to-graph ((a !i32-vec) (cb i64) (cid i64)) -> !i32-vec
-  (let* ((b (coff cb cid))
-         (k (i32-vec-ref a b))
+;; Attach the constraint at offset `b` to all participating variable adjacency lists.
+(def- c-add-to-graph ((a !i32-vec) (b i64)) -> !i32-vec
+  (let* ((k (i32-vec-ref a b))
          (v1 (i32-vec-ref a (fx+ b 3)))
          (v2 (i32-vec-ref a (fx+ b 4)))
          (sc (i32-vec-ref a (fx+ b 5)))
          (of (i32-vec-ref a (fx+ b 6)))
          ((a1 !i32-vec) (i32-vec-set a (fx+ b 2) 0)))
     (if (fx<= k 1)
-      (var-add-c a1 v1 cid)
-      (let* (((a2 !i32-vec) (var-add-c a1 v1 cid))
-             ((a3 !i32-vec) (var-add-c a2 v2 cid)))
+      (var-add-c a1 v1 b)
+      (let* (((a2 !i32-vec) (var-add-c a1 v1 b))
+             ((a3 !i32-vec) (var-add-c a2 v2 b)))
         (if (fx= k 3)
-          (let* (((a4 !i32-vec) (var-add-c a3 sc cid)))
-            (var-add-c a4 of cid))
+          (let* (((a4 !i32-vec) (var-add-c a3 sc b)))
+            (var-add-c a4 of b))
           a3)))))
 
-;; Detach constraint `cid` from all participating variable adjacency lists.
-(def- c-rm-from-graph ((a !i32-vec) (cb i64) (cid i64)) -> !i32-vec
-  (let* ((b (coff cb cid))
-         (k (i32-vec-ref a b))
+;; Detach the constraint at offset `b` from all participating variable adjacency lists.
+(def- c-rm-from-graph ((a !i32-vec) (b i64)) -> !i32-vec
+  (let* ((k (i32-vec-ref a b))
          (v1 (i32-vec-ref a (fx+ b 3)))
          (v2 (i32-vec-ref a (fx+ b 4)))
          (sc (i32-vec-ref a (fx+ b 5)))
          (of (i32-vec-ref a (fx+ b 6)))
          ((a1 !i32-vec) (i32-vec-set a (fx+ b 2) 0)))
     (if (fx<= k 1)
-      (var-rm-c a1 v1 cid)
-      (let* (((a2 !i32-vec) (var-rm-c a1 v1 cid))
-             ((a3 !i32-vec) (var-rm-c a2 v2 cid)))
+      (var-rm-c a1 v1 b)
+      (let* (((a2 !i32-vec) (var-rm-c a1 v1 b))
+             ((a3 !i32-vec) (var-rm-c a2 v2 b)))
         (if (fx= k 3)
-          (let* (((a4 !i32-vec) (var-rm-c a3 sc cid)))
-            (var-rm-c a4 of cid))
+          (let* (((a4 !i32-vec) (var-rm-c a3 sc b)))
+            (var-rm-c a4 of b))
           a3)))))
 
 ;; Walk edges of a removed-propagation variable, collecting unsatisfied constraints into `ub` and recalculating satisfied ones.
-(def- rem-prop-edges ((a !i32-vec) (cb i64) (eb i64) (qb i64) (ub i64) (e i64) (det i64)) -> !i32-vec
+(def- rem-prop-edges ((a !i32-vec) (ub i64) (e i64) (det i64)) -> !i32-vec
   (if (fx= e -1)
     a
-    (let* ((eo (eoff eb e))
+    (let* ((eo e)
            (cid (i32-vec-ref a eo))
            (nxt (i32-vec-ref a (fx+ eo 1)))
-           (b (coff cb cid))
+           (b cid)
            (sat (not (fx= (i32-vec-ref a (fx+ b 2)) 0))))
       (cond
         ((not sat)
          (let* ((un (i32-vec-ref a 4))
                 ((a1 !i32-vec) (i32-vec-set a (fx+ ub un) cid))
                 ((a2 !i32-vec) (i32-vec-set a1 4 (fx+ un 1))))
-           (rem-prop-edges a2 cb eb qb ub nxt det)))
+           (rem-prop-edges a2 ub nxt det)))
         ((not (fx= cid det))
-         (let* (((a1 !i32-vec) (c-recalc a cb cid))
+         (let* (((a1 !i32-vec) (c-recalc a cid))
                 (qt (i32-vec-ref a1 2))
                 (dk (i32-vec-ref a1 b))
                 (ov
@@ -273,94 +267,92 @@
                     ((fx= (i32-vec-ref a1 (fx+ b 2)) 1)
                      (i32-vec-ref a1 (fx+ b 4)))
                     (t (i32-vec-ref a1 (fx+ b 3)))))
-                ((a2 !i32-vec) (i32-vec-set a1 (fx+ qb qt) ov))
+                ((a2 !i32-vec) (i32-vec-set a1 qt ov))
                 ((a3 !i32-vec) (i32-vec-set a2 2 (fx+ qt 1))))
-           (rem-prop-edges a3 cb eb qb ub nxt det)))
-        (t (rem-prop-edges a cb eb qb ub nxt det))))))
+           (rem-prop-edges a3 ub nxt det)))
+        (t (rem-prop-edges a ub nxt det))))))
 
 ;; BFS queue loop propagating constraint removal across dependent variables.
-(def- rem-prop-loop ((a !i32-vec) (cb i64) (eb i64) (qb i64) (ub i64) (qh i64)) -> !i32-vec
+(def- rem-prop-loop ((a !i32-vec) (ub i64) (qh i64)) -> !i32-vec
   (if (fx>= qh (i32-vec-ref a 2))
     a
-    (let* ((v (i32-vec-ref a (fx+ qb qh)))
-           (b (voff v))
+    (let* ((v (i32-vec-ref a qh))
+           (b v)
            (hd (i32-vec-ref a (fx+ b 5)))
            (det (i32-vec-ref a (fx+ b 1)))
-           ((a1 !i32-vec) (rem-prop-edges a cb eb qb ub hd det)))
-      (rem-prop-loop a1 cb eb qb ub (fx+ qh 1)))))
+           ((a1 !i32-vec) (rem-prop-edges a ub hd det)))
+      (rem-prop-loop a1 ub (fx+ qh 1)))))
 
 ;; Insertion-sort inner shift ordering unsatisfied constraints by strength ascending.
-(def- unsat-sort-shift ((a !i32-vec) (cb i64) (ub i64) (j i64) (key i64) (ks i64)) -> !i32-vec
-  (if (and (fx>= j 0) (fx> (i32-vec-ref a (fx+ (coff cb (i32-vec-ref a (fx+ ub j))) 1)) ks))
+(def- unsat-sort-shift ((a !i32-vec) (ub i64) (j i64) (key i64) (ks i64)) -> !i32-vec
+  (if (and (fx>= j 0) (fx> (i32-vec-ref a (fx+ (i32-vec-ref a (fx+ ub j)) 1)) ks))
     (let ((uj (i32-vec-ref a (fx+ ub j))))
-      (unsat-sort-shift (i32-vec-set a (fx+ ub (fx+ j 1)) uj) cb ub (fx- j 1) key ks))
+      (unsat-sort-shift (i32-vec-set a (fx+ ub (fx+ j 1)) uj) ub (fx- j 1) key ks))
     (i32-vec-set a (fx+ ub (fx+ j 1)) key)))
 
 ;; Sort unsatisfied constraints in `ub[0..n)` by strength ascending.
-(def- unsat-sort ((a !i32-vec) (cb i64) (ub i64) (i i64) (n i64)) -> !i32-vec
+(def- unsat-sort ((a !i32-vec) (ub i64) (i i64) (n i64)) -> !i32-vec
   (if (fx>= i n) a
     (let* ((key (i32-vec-ref a (fx+ ub i)))
-           (ks (i32-vec-ref a (fx+ (coff cb key) 1)))
-           ((a1 !i32-vec) (unsat-sort-shift a cb ub (fx- i 1) key ks)))
-      (unsat-sort a1 cb ub (fx+ i 1) n))))
+           (ks (i32-vec-ref a (fx+ key 1)))
+           ((a1 !i32-vec) (unsat-sort-shift a ub (fx- i 1) key ks)))
+      (unsat-sort a1 ub (fx+ i 1) n))))
 
 ;; Incrementally re-satisfy sorted unsatisfied constraints after removal.
-(def- readd-unsat ((a !i32-vec) (cb i64) (eb i64) (qb i64) (ub i64) (i i64) (n i64)) -> !i32-vec
+(def- readd-unsat ((a !i32-vec) (qb i64) (ub i64) (i i64) (n i64)) -> !i32-vec
   (if (fx>= i n) a
     (let* ((nm (fx+ (i32-vec-ref a 0) 1))
            ((a1 !i32-vec) (i32-vec-set a 0 nm))
            (uc (i32-vec-ref a1 (fx+ ub i)))
-           ((a2 !i32-vec) (satisfy-loop a1 cb eb qb uc nm)))
-      (readd-unsat a2 cb eb qb ub (fx+ i 1) n))))
+           ((a2 !i32-vec) (satisfy-loop a1 qb uc nm)))
+      (readd-unsat a2 qb ub (fx+ i 1) n))))
 
 ;; Destroy constraint `cid`, propagate removal, and re-satisfy any freed constraints.
 (def- destroy-c ((a !i32-vec) (cid i64)) -> !i32-vec
   (let* ((cb (i32-vec-ref a 7))
-         (eb (i32-vec-ref a 8))
          (qb (i32-vec-ref a 9))
          (ub (i32-vec-ref a 11))
          (b (coff cb cid)))
     (if (fx= (i32-vec-ref a (fx+ b 2)) 0)
-      (c-rm-from-graph a cb cid)
+      (c-rm-from-graph a b)
       (let* ((dk (i32-vec-ref a b))
              (outv
                (cond
                  ((fx<= dk 1) (i32-vec-ref a (fx+ b 3)))
                  ((fx= (i32-vec-ref a (fx+ b 2)) 1) (i32-vec-ref a (fx+ b 4)))
                  (t (i32-vec-ref a (fx+ b 3)))))
-             ((a1 !i32-vec) (c-rm-from-graph a cb cid))
-             (ob (voff outv))
+             ((a1 !i32-vec) (c-rm-from-graph a b))
+             (ob outv)
              ((a2 !i32-vec) (i32-vec-set a1 (fx+ ob 1) -1))
              ((a3 !i32-vec) (i32-vec-set a2 (fx+ ob 2) 10000))
              ((a4 !i32-vec) (i32-vec-set a3 (fx+ ob 3) 1))
              ((a5 !i32-vec) (i32-vec-set a4 qb outv))
-             ((a6 !i32-vec) (i32-vec-set a5 2 1))
+             ((a6 !i32-vec) (i32-vec-set a5 2 (fx+ qb 1)))
              ((a7 !i32-vec) (i32-vec-set a6 4 0))
-             ((a8 !i32-vec) (rem-prop-loop a7 cb eb qb ub 0))
+             ((a8 !i32-vec) (rem-prop-loop a7 ub qb))
              (un (i32-vec-ref a8 4))
-             ((a9 !i32-vec) (unsat-sort a8 cb ub 1 un)))
-        (readd-unsat a9 cb eb qb ub 0 un)))))
+             ((a9 !i32-vec) (unsat-sort a8 ub 1 un)))
+        (readd-unsat a9 qb ub 0 un)))))
 
-;; Return true if variable `vid` is known (marked, constant stay, or undetermined).
-(def- v-known? ((a &i32-vec) (vid i64) (mark i64)) -> bool
-  (let ((b (voff vid)))
-    (or (fx= (i32-vec-ref a (fx+ b 4)) mark)
+;; Return true if the variable at `b` is known (marked, constant stay, or undetermined).
+(def- v-known? ((a &i32-vec) (b i64) (mark i64)) -> bool
+  (or (fx= (i32-vec-ref a (fx+ b 4)) mark)
         (fx= (i32-vec-ref a (fx+ b 3)) 1)
-        (fx= (i32-vec-ref a (fx+ b 1)) -1))))
+        (fx= (i32-vec-ref a (fx+ b 1)) -1)))
 
-;; Build execution plan in topological order starting from queue `qb` into `pb`.
-(def- make-plan-loop ((a !i32-vec) (cb i64) (eb i64) (qb i64) (pb i64) (qh i64) (mark i64)) -> !i32-vec
+;; Build execution plan in topological order from queue offset `qh`.
+(def- make-plan-loop ((a !i32-vec) (qh i64) (mark i64)) -> !i32-vec
   (if (fx>= qh (i32-vec-ref a 2))
     a
-    (let* ((cid (i32-vec-ref a (fx+ qb qh)))
-           (b (coff cb cid))
+    (let* ((cid (i32-vec-ref a qh))
+           (b cid)
            (dk (i32-vec-ref a b))
            (outv
              (cond
                ((fx<= dk 1) (i32-vec-ref a (fx+ b 3)))
                ((fx= (i32-vec-ref a (fx+ b 2)) 1) (i32-vec-ref a (fx+ b 4)))
                (t (i32-vec-ref a (fx+ b 3)))))
-           (ob (voff outv))
+           (ob outv)
            (ok-m (not (fx= (i32-vec-ref a (fx+ ob 4)) mark)))
            (ok-in
              (cond
@@ -376,35 +368,34 @@
                     (t t)))))))
       (if ok-in
         (let* ((pn (i32-vec-ref a 3))
-               ((a1 !i32-vec) (i32-vec-set a (fx+ pb pn) cid))
+               ((a1 !i32-vec) (i32-vec-set a pn cid))
                ((a2 !i32-vec) (i32-vec-set a1 3 (fx+ pn 1)))
                ((a3 !i32-vec) (i32-vec-set a2 (fx+ ob 4) mark))
-               ((a4 !i32-vec) (push-consuming a3 cb eb qb outv)))
-          (make-plan-loop a4 cb eb qb pb (fx+ qh 1) mark))
-        (make-plan-loop a cb eb qb pb (fx+ qh 1) mark)))))
+               ((a4 !i32-vec) (push-consuming a3 outv)))
+          (make-plan-loop a4 (fx+ qh 1) mark))
+        (make-plan-loop a (fx+ qh 1) mark)))))
 
-;; Execute planned constraints `pb[0..pn)` in order.
-(def- exec-plan ((a !i32-vec) (cb i64) (pb i64) (i i64) (pn i64)) -> !i32-vec
-  (if (fx>= i pn) a
-    (let ((cid (i32-vec-ref a (fx+ pb i))))
-      (exec-plan (c-exec a cb cid) cb pb (fx+ i 1) pn))))
+;; Execute planned constraints in `[p, end)` in order.
+(def- exec-plan ((a !i32-vec) (p i64) (end i64)) -> !i32-vec
+  (if (fx>= p end) a
+    (let ((cid (i32-vec-ref a p)))
+      (exec-plan (c-exec a cid) (fx+ p 1) end))))
 
 ;; Create constraint `cid`, attach to graph, and incrementally satisfy.
 (def- add-constraint ((a !i32-vec) (cid i64) (kind i64) (st i64) (v1 i64) (v2 i64) (sc i64) (of i64)) -> !i32-vec
   (let* ((cb (i32-vec-ref a 7))
-         (eb (i32-vec-ref a 8))
          (qb (i32-vec-ref a 9))
          (b (coff cb cid))
          ((a1 !i32-vec) (i32-vec-set a b kind))
          ((a2 !i32-vec) (i32-vec-set a1 (fx+ b 1) st))
-         ((a3 !i32-vec) (i32-vec-set a2 (fx+ b 3) v1))
-         ((a4 !i32-vec) (i32-vec-set a3 (fx+ b 4) v2))
-         ((a5 !i32-vec) (i32-vec-set a4 (fx+ b 5) sc))
-         ((a6 !i32-vec) (i32-vec-set a5 (fx+ b 6) of))
-         ((a7 !i32-vec) (c-add-to-graph a6 cb cid))
+         ((a3 !i32-vec) (i32-vec-set a2 (fx+ b 3) (voff v1)))
+         ((a4 !i32-vec) (i32-vec-set a3 (fx+ b 4) (voff v2)))
+         ((a5 !i32-vec) (i32-vec-set a4 (fx+ b 5) (voff sc)))
+         ((a6 !i32-vec) (i32-vec-set a5 (fx+ b 6) (voff of)))
+         ((a7 !i32-vec) (c-add-to-graph a6 b))
          (nm (fx+ (i32-vec-ref a7 0) 1))
          ((a8 !i32-vec) (i32-vec-set a7 0 nm)))
-    (satisfy-loop a8 cb eb qb cid nm)))
+    (satisfy-loop a8 qb b nm)))
 
 ;; Allocate compact linear DeltaBlue arena (pb and ub share one disjoint region).
 (def- make-arena ((nv i64) (nc i64) (ne i64) (nq i64)) -> !i32-vec
@@ -435,14 +426,14 @@
     (build-chain-eq (add-constraint a i 2 -800 i (fx+ i 1) 0 0) (fx+ i 1) n)))
 
 ;; Run 100 chain edits verifying value propagation from var 0 to var `n`.
-(def- run-chain-100 ((a !i32-vec) (cb i64) (pb i64) (pn i64) (n i64) (i i64)) -> !i32-vec
+(def- run-chain-100 ((a !i32-vec) (pb i64) (pn i64) (n i64) (i i64)) -> !i32-vec
   (if (fx>= i 100) a
     (let* (((a1 !i32-vec) (i32-vec-set a 16 i))
-           ((a2 !i32-vec) (exec-plan a1 cb pb 0 pn))
+           ((a2 !i32-vec) (exec-plan a1 pb pn))
            (got (i32-vec-ref a2 (voff n))))
       (if (not (fx= got i))
         (i32-vec-set a2 5 0)
-        (run-chain-100 a2 cb pb pn n (fx+ i 1))))))
+        (run-chain-100 a2 pb pn n (fx+ i 1))))))
 
 ;; Canonical AWFY DeltaBlue chainTest over `n` equality constraints.
 (def- chain-test ((n i64)) -> bool
@@ -453,52 +444,50 @@
          (ecid (fx+ n 1))
          ((a4 !i32-vec) (add-constraint a3 ecid 1 -400 0 0 0 0))
          (cb (i32-vec-ref a4 7))
-         (eb (i32-vec-ref a4 8))
          (qb (i32-vec-ref a4 9))
          (pb (i32-vec-ref a4 10))
          (nm (fx+ (i32-vec-ref a4 0) 1))
          ((a5 !i32-vec) (i32-vec-set a4 0 nm))
-         ((a6 !i32-vec) (i32-vec-set a5 3 0))
+         ((a6 !i32-vec) (i32-vec-set a5 3 pb))
          (sat (not (fx= (i32-vec-ref a6 (fx+ (coff cb ecid) 2)) 0)))
          ((a7 !i32-vec)
           (if sat
-            (let* (((t1 !i32-vec) (i32-vec-set a6 qb ecid))
-                   ((t2 !i32-vec) (i32-vec-set t1 2 1)))
-              (make-plan-loop t2 cb eb qb pb 0 nm))
+            (let* (((t1 !i32-vec) (i32-vec-set a6 qb (coff cb ecid)))
+                   ((t2 !i32-vec) (i32-vec-set t1 2 (fx+ qb 1))))
+              (make-plan-loop t2 qb nm))
             a6))
          (pn (i32-vec-ref a7 3))
          ((a8 !i32-vec) (i32-vec-set a7 5 1))
-         ((a9 !i32-vec) (run-chain-100 a8 cb pb pn n 0))
+         ((a9 !i32-vec) (run-chain-100 a8 pb pn n 0))
          (ok (fx= (i32-vec-ref a9 5) 1))
          ((a10 !i32-vec) (destroy-c a9 ecid)))
     (and ok (fx>= (i32-vec-ref a10 0) 0))))
 
-;; Execute 10 edits of variable `vid` to `nval` using compiled plan `pb[0..pn)`.
-(def- change-10 ((a !i32-vec) (cb i64) (pb i64) (pn i64) (vid i64) (nval i64) (i i64)) -> !i32-vec
+;; Execute 10 edits of variable `vid` to `nval` using the compiled plan in `[pb, pn)`.
+(def- change-10 ((a !i32-vec) (pb i64) (pn i64) (vid i64) (nval i64) (i i64)) -> !i32-vec
   (if (fx>= i 10) a
     (let* (((a1 !i32-vec) (i32-vec-set a (voff vid) nval))
-           ((a2 !i32-vec) (exec-plan a1 cb pb 0 pn)))
-      (change-10 a2 cb pb pn vid nval (fx+ i 1)))))
+           ((a2 !i32-vec) (exec-plan a1 pb pn)))
+      (change-10 a2 pb pn vid nval (fx+ i 1)))))
 
 ;; Add temporary PREFERRED EditConstraint on `vid`, plan, run 10 updates to `nval`, and destroy edit.
 (def- planner-change ((a !i32-vec) (cid i64) (vid i64) (nval i64)) -> !i32-vec
   (let* (((a1 !i32-vec) (add-constraint a cid 1 -400 vid 0 0 0))
          (cb (i32-vec-ref a1 7))
-         (eb (i32-vec-ref a1 8))
          (qb (i32-vec-ref a1 9))
          (pb (i32-vec-ref a1 10))
          (nm (fx+ (i32-vec-ref a1 0) 1))
          ((a2 !i32-vec) (i32-vec-set a1 0 nm))
-         ((a3 !i32-vec) (i32-vec-set a2 3 0))
+         ((a3 !i32-vec) (i32-vec-set a2 3 pb))
          (sat (not (fx= (i32-vec-ref a3 (fx+ (coff cb cid) 2)) 0)))
          ((a4 !i32-vec)
           (if sat
-            (let* (((t1 !i32-vec) (i32-vec-set a3 qb cid))
-                   ((t2 !i32-vec) (i32-vec-set t1 2 1)))
-              (make-plan-loop t2 cb eb qb pb 0 nm))
+            (let* (((t1 !i32-vec) (i32-vec-set a3 qb (coff cb cid)))
+                   ((t2 !i32-vec) (i32-vec-set t1 2 (fx+ qb 1))))
+              (make-plan-loop t2 qb nm))
             a3))
          (pn (i32-vec-ref a4 3))
-         ((a5 !i32-vec) (change-10 a4 cb pb pn vid nval 0)))
+         ((a5 !i32-vec) (change-10 a4 pb pn vid nval 0)))
     (destroy-c a5 cid)))
 
 ;; Build `n` source/dest projection pairs with NORMAL StayConstraint and REQUIRED ScaleConstraint.

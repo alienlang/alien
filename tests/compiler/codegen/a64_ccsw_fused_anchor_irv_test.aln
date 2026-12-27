@@ -392,8 +392,10 @@
                     "tests/regress/codegen/gvn_and_loops/loop_iv_a64_shrinkwrap_bitmask_parity.aln" (cat work "/loop_iv_o1.mir")))
          (f1 (ck (any-rec-bridge-scrub-p lv-recs "rt_add2")
                "Fix 1: Case-A cold-call bridge nil-scrubs saved GC slots after reload" ""))
+         ;; Fix 3a and Fix 2g pin exact MIR shifts and SSA names, so they read the hash-pinned
+         ;; frozen DeltaBlue rather than the live benchmark, whose source legitimately evolves.
          (db-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
-                    "bench/awfy/aln/DeltaBlue.aln" (cat work "/deltablue_o2.mir")))
+                    "bench/perf_guard/awfy/DeltaBlue.aln" (cat work "/deltablue_o2.mir")))
          (cch-rec (find-mir-rec db-recs "c-choose"))
          (f3a (ck (and (rec-retargeted-ubfm-p cch-rec "" 19 22)
                        (rec-retargeted-ubfm-p cch-rec "_r12fs_s_" 0 7))
