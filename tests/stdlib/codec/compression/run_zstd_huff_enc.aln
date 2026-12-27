@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Builds the literals test for both optimizer profiles, then checks both
+;;; Builds the literals test for all three optimizer profiles, then checks both
 ;;; decoders and allocation counters with normal and 64 KiB GC nurseries.
 (import sh :as sh)
 (import str :as s)
@@ -53,13 +53,14 @@
 (def- suite ((alien str) (dir str) (zstd (? str)) (cmp (? str))) -> bool (!io !fs-ro !exec !actors !try)
   (let* ((src "tests/stdlib/codec/compression/zstd_huff_enc_test.aln")
          (args (list "--strict-types" "--caps" "fs" "--lib-dir" "lib" "--file" src "--bin"))
-         (b1 (sh/path-join dir "o1")) (b2 (sh/path-join dir "o2"))
+         (b1 (sh/path-join dir "o1")) (b2 (sh/path-join dir "o2")) (bs (sh/path-join dir "os"))
          (jobs (list (vec "-O1" (append (list alien "-O1") args (list b1)) nil nil 120)
-                     (vec "-O2" (append (list alien "-O2") args (list b2)) nil nil 120))))
-    (and (builds-ok (sh/run-parallel 2 jobs))
+                     (vec "-O2" (append (list alien "-O2") args (list b2)) nil nil 120)
+                     (vec "-Os" (append (list alien "-Os") args (list bs)) nil nil 120))))
+    (and (builds-ok (sh/run-parallel 3 jobs))
          (profile b1 dir nil zstd cmp) (profile b1 dir t zstd cmp)
          (profile b2 dir nil zstd cmp) (profile b2 dir t zstd cmp)
-         (no-allocation b1 0) (no-allocation b2 0))))
+         (no-allocation b1 0) (no-allocation b2 0) (no-allocation bs 0))))
 
 ;; CLI entry wired into the stdlib zstd package, with an explicit optional-oracle skip.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)

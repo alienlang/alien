@@ -84,17 +84,22 @@
   ;; Stores a literal plan where the caller reads it.
   (def- put-plan! ((c !u8-vec) (p i64)) -> !u8-vec (u8-vec-set-u32 c (ctx/slot-end) p))
 
+  ;; Header byte 68 holds the speculative treeless section size at the block payload, or zero when there is none.
+  ;; Planning and FSE preparation touch only the workspaces, so a later repeat plan can keep those exact bytes.
+  (defmacro slot-tried () 68)
+
   ;; Tries the committed tree without counting first. The section is taken when it needs at most 1/32 more bits per
   ;; literal than on the literals the tree was made for, or on up to 1,024 literals when it saves an eighth of them.
   ;; That leaves the plan (kind-done) with its size.
   (def- try-repeat! ((c !u8-vec) (n i64) (op i64)) -> !u8-vec
     (let* (((c1 !u8-vec) (h/huff-put-repeat! c n op)) (e (ctx/cctx-end c1)) (size (fx- e op)) (cost (h/huff-repeat-cost c1)))
-      (put-plan! c1 (if (or (fx= e 0) (fx> (fx* size 8192) (fx* n (if (fx<= n 1024) 7168 (fx+ cost (fxshr cost 5)))))) 0 (plan (kind-done) size)))))
+      (put-plan! (u8-vec-set-u32 c1 (slot-tried) (if (fx= e 0) 0 size)) (if (or (fx= e 0) (fx> (fx* size 8192) (fx* n (if (fx<= n 1024) 7168 (fx+ cost (fxshr cost 5)))))) 0 (plan (kind-done) size)))))
 
   ;; Writes the planned literals section at op.
   (def- put-literals! ((c !u8-vec) (n i64) (op i64) (kind i64)) -> !u8-vec
     (cond ((fx= kind (kind-fresh)) (h/huff-put-fresh! c n op))
-          ((fx= kind (kind-repeat)) (h/huff-put-repeat! c n op))
+          ((fx= kind (kind-repeat)) (let ((tried (u8-vec-u32-at c (slot-tried))))
+                                      (if (fx> tried 0) (put-plan! c (fx+ op tried)) (h/huff-put-repeat! c n op))))
           (t (h/huff-put-plain! c n op (fx= kind (kind-rle))))))
 
   ;; Writes the parsed block s[pos..end) at the output cursor as a compressed block, or raw when that is not smaller.
@@ -104,7 +109,7 @@
   (def emit-block! ((c !u8-vec) (s str) (pos i64) (end i64) (last i64) (quick bool)) -> !u8-vec
     (let* ((n (fx- end pos)) (k (ctx/cctx-lit-len c)) (nseq (ctx/cctx-nseq c)) (op (ctx/cctx-op c)) (p (fx+ op 3))
            (gain (fx+ 2 (fxshr n 7)))
-           ((ca !u8-vec) (if (and quick (fx>= k 32) (fx< (fx+ (fx* k (h/huff-repeat-cost c)) 1048576) (fxshl k 13))) (try-repeat! c k p) (put-plan! c 0)))
+           ((ca !u8-vec) (if (and quick (fx>= k 32) (fx< (fx+ (fx* k (h/huff-repeat-cost c)) 1048576) (fxshl k 13))) (try-repeat! c k p) (put-plan! (u8-vec-set-u32 c (slot-tried) 0) 0)))
            ((c1 !u8-vec) (if (fx= (ctx/cctx-end ca) 0) (plan-literals! ca k quick) ca)) (lp (ctx/cctx-end c1)) (kind (fxand lp 7)) (ls (fxshr lp 3))
            ((c2 !u8-vec) (if (fx= nseq 0) c1 (f/fse-enc-prepare! c1 nseq (if quick 1 0))))
            (est (fx+ ls (if (fx= nseq 0) 1 (f/fse-enc-size-hint c2)))))
