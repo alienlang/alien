@@ -628,6 +628,305 @@
              (match (http/http-parse-request req-ctl) ((res/Err _) t) ((res/Ok _) nil))
              (match (http/http-parse-request req-spc) ((res/Err _) t) ((res/Ok _) nil)))))))
 
+;; Flattens a finished decode into text: body, trailers, decoded size and chunk count.
+(def- show-done ((data str) (trs (list (pair str str))) (tot i64) (cnt i64)) -> str
+  (cat data "|" (format-sexp trs) "|" (str tot) "|" (str cnt)))
+
+;; One-shot decode of raw as show-done text, or "incomplete" / "error".
+(def- whole-text ((raw str)) -> str
+  (match (http/http-decode-chunked raw)
+    ((res/Err _) "error")
+    ((res/Ok o)
+     (match o
+       ((http/Incomplete _) "incomplete")
+       ((http/Complete c)
+        (show-done (http/httpchunked-body c) (http/httpchunked-trailers c) (len (http/httpchunked-body c)) (http/httpchunked-chunk-count c)))))))
+
+;; Streams raw[i ..) as one piece of first bytes and then pieces of k bytes, as show-done text, or "incomplete" / "error".
+(def- stream-text ((dec http/HttpChunkDecoder) (raw str) (i i64) (first i64) (k i64) (acc str)) -> str
+  (if (fx>= i (len raw)) "incomplete"
+    (let* ((e0 (fx+ i first)) (e (if (fx< e0 (len raw)) e0 (len raw))))
+      (match (http/http-chunk-decoder-feed dec (sub raw i e))
+        ((res/Err _) "error")
+        ((res/Ok st)
+         (match st
+           ((http/ChunkMore d2 data used)
+            (if (fx= used (fx- e i)) (stream-text d2 raw e k k (cat acc data)) "bad consumed count"))
+           ((http/ChunkDone data trs _ tot cnt) (show-done (cat acc data) trs tot cnt))))))))
+
+;; True when streaming raw under opts gives want for every first piece length i .. (len raw) followed by k-byte pieces.
+(def- all-splits? ((opts http/HttpOpts) (raw str) (i i64) (k i64) (want str)) -> bool
+  (cond
+    ((fx> i (len raw)) t)
+    ((equal (stream-text (http/http-chunk-decoder-new-opts opts) raw 0 i k "") want) (all-splits? opts raw (fx+ i 1) k want))
+    (t nil)))
+
+;; True when raw decodes to want in one call and at every split point, with long, medium and one-byte later pieces.
+(def- splits-to? ((raw str) (want str)) -> bool
+  (and (equal (whole-text raw) want)
+       (all-splits? (http/default-http-opts) raw 1 100000 want)
+       (all-splits? (http/default-http-opts) raw 1 7 want)
+       (all-splits? (http/default-http-opts) raw 1 1 want)))
+
+;; True when every wire in raws is rejected in one call and at every split point.
+(def- all-rejected? ((raws (list str))) -> bool
+  (cond ((null raws) t) ((splits-to? (car raws) "error") (all-rejected? (cdr raws))) (t nil)))
+
+;; Tests that the streaming chunked decoder resumes in every state: size line, extension, data, CR, LF and trailers.
+(def- t-stream-resume ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((big (rep-b 98 300 (strbuf-new 300)))
+         (plain (cat "5\r\nhello\r\n1\r\n,\r\n12c\r\n" big "\r\n0\r\n\r\n"))
+         (ext "5;a=b;c=\"q\\\"x\"\r\nhello\r\n0006\r\n world\r\n00;last\r\nX-A: 1\r\nX-B:\t2 \r\n\r\n")
+         (opts (http/make-httpopts 24 2 10 20 2))
+         (fed (lambda ((raw str) (k i64)) (stream-text (http/http-chunk-decoder-new-opts opts) raw 0 k k "")))
+         (both (lambda ((raw str) (want str))
+                 (and (equal (funcall fed raw 1) want) (equal (funcall fed raw 2) want) (equal (funcall fed raw 4) want)
+                      (equal (funcall fed raw 99) want))))
+         (short (http/make-httpopts 100 2 1000 2 9)))
+    (->> tl
+      (ck "stream: plain chunks decode alike at every split point" (splits-to? plain (cat "hello," big "|nil|306|3")))
+      (ck "stream: extensions, padded sizes and trailers decode alike at every split point"
+        (splits-to? ext (show-done "hello world" (list (cons "X-A" "1") (cons "X-B" "2")) 11 2)))
+      (ck "stream: malformed wires are rejected at every split point"
+        (all-rejected?
+          (list "5\r\nhelloX\r\n0\r\n\r\n" "5\r\nhelloX\n0\r\n\r\n" "5\r\nhello\n0\r\n\r\n" "5\r\nhello\rX0\r\n\r\n" "5\nhello\r\n0\r\n\r\n"
+                "\r\n5\r\nhello\r\n0\r\n\r\n" "-5\r\nhello\r\n0\r\n\r\n" "0x5\r\nhello\r\n0\r\n\r\n" "5 \r\nhello\r\n0\r\n\r\n"
+                "00000000000000005\r\nhello\r\n0\r\n\r\n" "FFFFFFFFFFFFFFFF\r\nx" "1000001\r\nx" "5;\r\nhello\r\n0\r\n\r\n"
+                "0\r\nA: b\r\n c\r\n\r\n" "0\r\nA : b\r\n\r\n" "0\r\nContent-Length: 5\r\n\r\n" "0\r\nA: b\n\r\n")))
+      (ck "stream: the header budget admits a trailer of exactly its size and an empty trailer block, at every split point"
+        (let ((budget (lambda ((h i64) (raw str) (want str))
+                        (let ((o (http/make-httpopts h 9 100 100 9))) (and (all-splits? o raw 1 100 want) (all-splits? o raw 1 1 want))))))
+          (and (funcall budget 6 "0\r\nA: b\r\n\r\n" (show-done "" (list (cons "A" "b")) 0 0))
+               (funcall budget 5 "0\r\nA: b\r\n\r\n" "error")
+               (funcall budget 0 "0\r\n\r\n" "|nil|0|0")
+               (funcall budget 4 "0\r\nA: \n\r\n" "error")
+               (match (http/http-chunk-decoder-feed (http/http-chunk-decoder-new-opts (http/make-httpopts 4 9 100 100 9)) "0\r\nA: ")
+                 ((res/Err _) nil)
+                 ((res/Ok st)
+                  (match st
+                    ((http/ChunkDone _ _ _ _ _) nil)
+                    ((http/ChunkMore d2 _ _)
+                     (match (http/http-chunk-decoder-feed d2 "\n\r\n")
+                       ((res/Err e) (equal e "http1: headers exceed max-header-bytes"))
+                       ((res/Ok _) nil)))))))))
+      (ck "stream: the line limit counts a size or trailer line as a whole at every split point"
+        (let ((lined (lambda ((raw str) (want str))
+                       (let ((o (http/make-httpopts 100 9 100 8 9))) (and (all-splits? o raw 1 100 want) (all-splits? o raw 1 1 want))))))
+          (and (funcall lined "0\r\nA: 12345\r\n\r\n" (show-done "" (list (cons "A" "12345")) 0 0))
+               (funcall lined "0\r\nA: 123456\r\n\r\n" "error")
+               (funcall lined "1;abcdef\r\nx\r\n0\r\n\r\n" "x|nil|1|1")
+               (funcall lined "1;abcdefg\r\nx\r\n0\r\n\r\n" "error"))))
+      (ck "stream: a feed that is all chunk data comes back whole, and later feeds resume through the CRLF"
+        (equal (stream-text (http/http-chunk-decoder-new) (cat "258\r\n" big big "\r\n1\r\nz\r\n0\r\n\r\n") 0 5 300 "")
+               (cat big big "z|nil|601|2")))
+      (ck "stream: body, chunk-count, line and extension limits hold at small and large feeds"
+        (and (funcall both "5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n" "helloworld|nil|10|2")
+             (funcall both "5\r\nhello\r\n6\r\nworld!\r\n0\r\n\r\n" "error")
+             (funcall both "1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n" "error")
+             (equal (stream-text (http/http-chunk-decoder-new-opts short) "02\r\nab\r\n0\r\n\r\n" 0 99 99 "") "ab|nil|2|1")
+             (equal (stream-text (http/http-chunk-decoder-new-opts short) "002\r\nab\r\n0\r\n\r\n" 0 99 99 "") "error")
+             (res/ok-p (http/http-decode-chunked-opts "02\r\nab\r\n0\r\n\r\n" short))
+             (res/err-p (http/http-decode-chunked-opts "002\r\nab\r\n0\r\n\r\n" short))
+             (res/err-p (http/http-decode-chunked-opts "2\r\nab\r\n0002\r\ncd\r\n0\r\n\r\n" short))
+             (funcall both "1;aaaaaaaaaaaaaaaaaaaa\r\nx\r\n0\r\n\r\n" "error")
+             (funcall both "1;aaaaaaaaaaa\r\nx\r\n1;bbbbbbbbbbb\r\ny\r\n0\r\n\r\n" "xy|nil|2|2")
+             (funcall both "1;aaaaaaaaaaaa\r\nx\r\n1;bbbbbbbbbbb\r\ny\r\n0\r\n\r\n" "error"))))))
+
+;; True when a size line made of pre, octet b and post is accepted exactly when b is a hex digit (or ';' before an
+;; extension name), for b .. 255.
+(def- size-octet-ok? ((pre str) (post str) (b i64)) -> bool
+  (if (fx> b 255) t
+    (let* ((hex (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))
+                    (and (fx= b 59) (fx> (len post) 0))))
+           (raw (cat pre (bytes-byte b) post "\r\n"))
+           (one (match (http/http-decode-chunked raw) ((res/Err _) nil) ((res/Ok _) t)))
+           (two (match (http/http-chunk-decoder-feed (http/http-chunk-decoder-new) raw) ((res/Err _) nil) ((res/Ok _) t))))
+      (if (and (eq one hex) (eq two hex)) (size-octet-ok? pre post (fx+ b 1)) nil))))
+
+;; True when n data bytes under every size spelling in heads decode to exactly n bytes, alone and before a second chunk.
+(def- size-heads-ok? ((heads (list str)) (n i64)) -> bool
+  (if (null heads) t
+    (let* ((d (rep-b 100 n (strbuf-new n))) (one (cat (car heads) "\r\n" d "\r\n0\r\n\r\n")) (two (cat "2\r\nab\r\n" one)))
+      (and (equal (whole-text one) (show-done d nil n 1)) (equal (whole-text two) (show-done (cat "ab" d) nil (fx+ n 2) 2))
+           (equal (stream-text (http/http-chunk-decoder-new) two 0 100000 100000 "") (show-done (cat "ab" d) nil (fx+ n 2) 2))
+           (size-heads-ok? (cdr heads) n)))))
+
+;; Reference chunked encoding of the first n bytes of body in chunks of c bytes, whose size prints as hex.
+(def- ref-chunks ((body str) (i i64) (n i64) (c i64) (hex str) (sb !strbuf)) -> str
+  (if (fx< (fx- n i) c)
+    (let ((rest (fx- n i)))
+      (strbuf-to-str (strbuf-push-str! sb (if (fx= rest 0) "0\r\n\r\n" (cat (sub "0123456789abcdef" rest (fx+ rest 1)) "\r\n" (sub body i n) "\r\n0\r\n\r\n")))))
+    (ref-chunks body (fx+ i c) n c hex (strbuf-push-str! sb (cat hex "\r\n" (sub body i (fx+ i c)) "\r\n")))))
+
+;; True when http-encode-chunked matches ref-chunks for every body length n .. (len body) at chunk size c.
+(def- encode-ok? ((body str) (n i64) (c i64) (hex str)) -> bool
+  (cond
+    ((fx> n (len body)) t)
+    ((equal (http/http-encode-chunked (sub body 0 n) c) (res/Ok (ref-chunks body 0 n c hex (strbuf-new 512)))) (encode-ok? body (fx+ n 1) c hex))
+    (t nil)))
+
+;; Tests every digit count of the inline chunk-size reader and the buffer sizing for bodies above 64 KiB.
+(def- t-chunk-sizes ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((small (rep-s "1\r\na\r\n" 70 (strbuf-new 500))) (k2 (rep-b 107 2000 (strbuf-new 2000)))
+         (large (rep-s (cat "7d0\r\n" k2 "\r\n") 60 (strbuf-new 130000))) (tail (rep-b 90 70000 (strbuf-new 70000)))
+         (body (cat (rep-b 97 70 (strbuf-new 70)) (rep-b 107 120000 (strbuf-new 120000)))))
+    (->> tl
+      (ck "chunk size: each of the four inline digits and a fifth accepts exactly the hex octets"
+        (and (size-octet-ok? "" "" 0) (size-octet-ok? "1" "" 0) (size-octet-ok? "0" "1" 0) (size-octet-ok? "001" "" 0) (size-octet-ok? "0001" "" 0)))
+      (ck "chunk size: one to sixteen digits in either case give the same length"
+        (and (size-heads-ok? (list "a" "A" "0a" "00A" "000a" "0000a" "000000000000000A") 10)
+             (size-heads-ok? (list "fF" "0Ff" "00ff" "000ff") 255) (size-heads-ok? (list "fff" "0FFF") 4095)
+             (size-heads-ok? (list "1000" "01000") 4096) (size-heads-ok? (list "FfFf" "0ffff") 65535) (size-heads-ok? (list "10000") 65536)))
+      (ck "chunk encoder: chunk sizes 1, 2, 9 and 16 match the reference around the 16-chunk shared separator"
+        (let ((b (rep-s "0123456789abcdefghijklmnopqrstuvwxyz" 8 (strbuf-new 288))))
+          (and (encode-ok? (sub b 0 40) 0 1 "1") (encode-ok? (sub b 0 70) 0 2 "2") (encode-ok? (sub b 0 170) 120 9 "9") (encode-ok? b 230 16 "10"))))
+      (ck "chunk size: a body above 64 KiB grows past the size guessed from its first 64 chunks, before pipelined bytes"
+        (match (http/http-decode-chunked (cat small large "0\r\n\r\n" tail))
+          ((res/Err _) nil)
+          ((res/Ok o)
+           (match o
+             ((http/Incomplete _) nil)
+             ((http/Complete c)
+              (and (equal (http/httpchunked-body c) body) (fx= (http/httpchunked-chunk-count c) 130)
+                   (fx= (http/httpchunked-consumed-bytes c) (fx+ (fx+ (len small) (len large)) 5)))))))))))
+
+;; Value of header X in a request whose X line is line, "error" when rejected or "missing" when absent.
+(def- x-value ((line str)) -> str
+  (match (http/http-parse-request (cat "GET / HTTP/1.1\r\nHost: a\r\n" line "\r\nY: z\r\n\r\n"))
+    ((res/Err _) "error")
+    ((res/Ok o)
+     (match o
+       ((http/Incomplete _) "incomplete")
+       ((http/Complete q)
+        (if (equal (http/http-header-get (http/httprequest-headers q) "Y") (res/Some "z"))
+          (match (http/http-header-get (http/httprequest-headers q) "X") ((res/Some v) v) ((res/None) "missing"))
+          "lost header"))))))
+
+;; True when value octet b at offset p of an n-byte value is kept when it is a field byte and rejected otherwise.
+(def- value-octet-ok? ((b i64) (p i64) (n i64)) -> bool
+  (let ((v (cat (rep-b 118 p (strbuf-new n)) (bytes-byte b) (rep-b 119 (fx- (fx- n p) 1) (strbuf-new n)))))
+    (equal (x-value (cat "X: " v)) (if (oracle-field? b) v "error"))))
+
+;; value-octet-ok? for every octet in bs at each offset in ps that lies strictly inside an n-byte value.
+(def- value-grid-ok? ((bs (list i64)) (ps (list i64)) (n i64) (ps0 (list i64))) -> bool
+  (cond
+    ((null bs) t)
+    ((null ps) (value-grid-ok? (cdr bs) ps0 n ps0))
+    ((or (fx< (car ps) 1) (fx>= (car ps) (fx- n 1))) (value-grid-ok? bs (cdr ps) n ps0))
+    ((value-octet-ok? (car bs) (car ps) n) (value-grid-ok? bs (cdr ps) n ps0))
+    (t nil)))
+
+;; value-grid-ok? over value lengths ns.
+(def- value-lens-ok? ((ns (list i64))) -> bool
+  (cond
+    ((null ns) t)
+    ((value-grid-ok? (list 0 9 10 13 31 34 92 126 127 128 195 255) (list 1 7 8 15 16 62 126 127 128 129 135 190 191 192 193 255 256 257)
+                     (car ns) (list 1 7 8 15 16 62 126 127 128 129 135 190 191 192 193 255 256 257))
+     (value-lens-ok? (cdr ns)))
+    (t nil)))
+
+;; True when a name of n letters with octet b at offset p is accepted exactly when b is a tchar, for p .. n - 1.
+(def- name-octet-ok? ((b i64) (p i64) (n i64)) -> bool
+  (if (fx>= p n) t
+    (let* ((nm (cat (rep-b 78 p (strbuf-new n)) (bytes-byte b) (rep-b 110 (fx- (fx- n p) 1) (strbuf-new n))))
+           (got (match (http/http-parse-request (cat "GET / HTTP/1.1\r\nHost: a\r\n" nm ":v\r\n\r\n"))
+                  ((res/Err _) nil)
+                  ((res/Ok o) (match o ((http/Incomplete _) nil)
+                                ((http/Complete q) (equal (http/http-header-get (http/httprequest-headers q) nm) (res/Some "v"))))))))
+      (if (eq got (oracle-tchar? b)) (name-octet-ok? b (fx+ p 1) n) nil))))
+
+;; name-octet-ok? for name lengths n .. 20 over octets around every tchar range edge except ':'.
+(def- names-ok? ((n i64) (bs (list i64)) (bs0 (list i64))) -> bool
+  (cond ((fx> n 20) t) ((null bs) (names-ok? (fx+ n 1) bs0 bs0)) ((name-octet-ok? (car bs) 0 n) (names-ok? n (cdr bs) bs0)) (t nil)))
+
+;; True when all-field-bytes-loop agrees with oracle-field? on n printable bytes with octet b at each offset p .. n - 1,
+;; for n .. 40 and every octet in bs.
+(def- field-spans-ok? ((n i64) (p i64) (bs (list i64)) (bs0 (list i64))) -> bool
+  (cond
+    ((fx> n 40) t)
+    ((null bs) (field-spans-ok? (fx+ n 1) 0 bs0 bs0))
+    ((fx>= p n) (field-spans-ok? n 0 (cdr bs) bs0))
+    ((eq (h1x/all-field-bytes-loop (cat ">" (rep-b 120 p (strbuf-new n)) (bytes-byte (car bs)) (rep-b 121 (fx- (fx- n p) 1) (strbuf-new n)) "<")
+                                   1 (fx+ n 1))
+         (oracle-field? (car bs)))
+     (field-spans-ok? n (fx+ p 1) bs bs0))
+    (t nil)))
+
+;; Tests header lines at every stride and at the word-to-SIMD hand-off after 128 value bytes.
+(def- t-header-strides ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let ((edges (list 0 9 32 33 34 44 45 46 47 48 57 59 64 65 90 91 94 95 96 97 122 123 124 125 126 127 128 255)))
+    (->> tl
+      (ck "header value: the serializer check agrees with the field-byte oracle at each offset of 1..40 byte values"
+        (field-spans-ok? 1 0 edges edges))
+      (ck "header value: each octet class at each stride edge is kept or rejected as field-value bytes are"
+        (value-lens-ok? (list 3 9 17 64 129 130 191 192 193 194 260 400)))
+      (ck "header value: quotes every 1, 63, 64 and 65 bytes around the SIMD hand-off are kept, with DEL after them rejected; so is a quote before CR or DEL"
+        (let ((chk (lambda ((gap i64)) (let ((v (rep-s (cat "\"" (rep-b 120 gap (strbuf-new 80))) 9 (strbuf-new 700))))
+                     (and (equal (x-value (cat "X: " v)) v) (equal (x-value (cat "X: " v (bytes-byte 127) "y")) "error"))))))
+          (and (funcall chk 0) (funcall chk 62) (funcall chk 63) (funcall chk 64) (funcall chk 65)
+               (let ((q (cat (rep-b 120 200 (strbuf-new 201)) "\"")))
+                 (and (equal (x-value (cat "X: " q)) q) (equal (x-value (cat "X: " q (bytes-byte 127))) "error"))))))
+      (ck "header name: each octet class at each offset of 1..20 byte names is accepted as tchar bytes are" (names-ok? 1 edges edges))
+      (ck "header value: a line with obs-text keeps framing rules on the headers after it"
+        (let ((after (lambda ((rest str)) (match (http/http-parse-request (cat "POST / HTTP/1.1\r\nHost: a\r\nX: " (bytes-byte 195) (bytes-byte 182) "\t.\r\n" rest))
+                       ((res/Err e) e) ((res/Ok o) (match o ((http/Incomplete _) "incomplete") ((http/Complete q) (http/httprequest-body q))))))))
+          (and (equal (funcall after "Content-Length: 2\r\n\r\nhi") "hi")
+               (equal (funcall after "Host: a\r\n\r\n") "http1: duplicate Host header")
+               (equal (funcall after "Content-Length: 2\r\nContent-Length: 3\r\n\r\nhi!") "http1: conflicting duplicate Content-Length values")
+               (equal (funcall after "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+                      "http1: conflicting Transfer-Encoding and Content-Length headers")
+               (equal (funcall after "Y: a\r\n b\r\n\r\n") "http1: obs-fold header continuation not allowed")
+               (equal (funcall after "Y : a\r\n\r\n") "http1: whitespace before colon in header name")
+               (equal (funcall after "Y: a\nZ: b\r\n\r\n") "http1: bare LF not allowed")))))))
+
+;; Formats a request with headers hs and body, giving the wire text or the error text.
+(def- fmt-text ((hs (list (pair str str))) (body str)) -> str
+  (match (http/http-format-request "GET" "/" "HTTP/1.1" hs body) ((res/Ok s) s) ((res/Err e) e)))
+
+;; Tests head-only parsers on their one-pass start lines and the serializer loop on framing names in any letter case.
+(def- t-heads-and-format ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((line "GET / HTTP/1.1\r\n") (h (cons "Host" "a.b"))
+         (req (lambda ((s str)) (match (http/http-parse-request-head s) ((res/Err e) e)
+                (  (res/Ok o) (match o ((http/Incomplete _) "incomplete")
+                  ((http/Complete q) (cat (http/httprequesthead-method q) " " (http/httprequesthead-target q) " " (str (http/httprequesthead-consumed-bytes q)))))))))
+         (rsp (lambda ((s str)) (match (http/http-parse-response-head s) ((res/Err e) e)
+                ((res/Ok o) (match o ((http/Incomplete _) "incomplete")
+                  ((http/Complete q) (cat (str (http/httpresponsehead-status q)) " " (http/httpresponsehead-reason q) " " (str (http/httpresponsehead-consumed-bytes q))))))))))
+    (->> tl
+      (ck "request head: fast, general and rejected start lines"
+        (and (equal (funcall req "GET /x HTTP/1.1\r\nHost: a\r\n\r\nrest") "GET /x 28") (equal (funcall req "BREW /x HTTP/1.0\r\n\r\n") "BREW /x 20")
+             (equal (funcall req "GET /x HTTP/1.1\r") "incomplete") (equal (funcall req "GET /x#y HTTP/1.1\r\n\r\n") "http1: invalid character in request target")
+             (equal (funcall req "GET /x HTTP/1.2\r\n\r\n") "http1: unsupported or malformed HTTP version") (equal (funcall req "GET /x HTTP/1.1\n\n") "http1: bare LF not allowed")
+             (equal (funcall req " GET /x HTTP/1.1\r\n\r\n") "http1: invalid request line")))
+      (ck "response head: fast, general and rejected status lines"
+        (and (equal (funcall rsp "HTTP/1.1 200 OK\r\nA: b\r\n\r\nrest") "200 OK 25") (equal (funcall rsp "HTTP/1.0 404 Not Found\r\n\r\n") "404 Not Found 26")
+             (equal (funcall rsp "HTTP/1.1 200 O") "incomplete") (equal (funcall rsp "HTTP/1.1 600 X\r\n\r\n") "http1: HTTP status code out of 100..599 range")
+             (equal (funcall rsp "HTTP/1.1  200 OK\r\n\r\n") "http1: non-digit HTTP status code")
+             (equal (funcall rsp "HTTP/1.1 200 OK\r\nContent-Length: 16777217\r\nA b\r\n\r\n") "http1: Content-Length exceeds max-body-bytes")
+             (equal (funcall rsp "HTTP/1.1 304 X\r\nContent-Length: 16777217\r\n\r\n") "304 X 44")))
+      (ck "serializer: lower-case framing names, ports and names as long as a framing name are written unchanged"
+        (equal (fmt-text (list (cons "host" "a_b.c:8443") (cons "ETag" "1") (cons "Sec-Fetch-Site" "none") (cons "connection" "Close") (cons "content-length" "2")
+                               (cons "X-Seventeen-Bytes" "q")) "hi")
+               (cat line "host: a_b.c:8443\r\nETag: 1\r\nSec-Fetch-Site: none\r\nconnection: Close\r\ncontent-length: 2\r\nX-Seventeen-Bytes: q\r\n\r\nhi")))
+      (ck "serializer: framing conflicts are refused in any letter case and after other headers"
+        (and (equal (fmt-text (list h (cons "host" "a.b")) "") "http1: duplicate Host header")
+             (equal (fmt-text (list (cons "host" "a.b:65536")) "") "http1: invalid Host header value")
+             (equal (fmt-text (list (cons "Host" "a b")) "") "http1: invalid Host header value")
+             (equal (fmt-text (list (cons "Host" "a.b\r\nX: y")) "") "http1: invalid control character in header value")
+             (equal (fmt-text (list h (cons "content-length" "2") (cons "Content-Length" "3")) "hi") "http1: conflicting duplicate Content-Length values")
+             (equal (fmt-text (list h (cons "content-length" "3")) "hi") "http1: Content-Length header does not match body length")
+             (equal (fmt-text (list h (cons "content-length" "2x")) "hi") "http1: invalid Content-Length digit")
+             (equal (fmt-text (list h (cons "transfer-encoding" "chunked") (cons "Content-Length" "2")) "hi")
+                    "http1: conflicting Transfer-Encoding and Content-Length headers")
+             (equal (fmt-text (list h (cons "content-length" "2") (cons "transfer-encoding" "Chunked")) "hi")
+                    "http1: conflicting Transfer-Encoding and Content-Length headers")
+             (equal (fmt-text (list h (cons "Transfer-Encoding" "chunked") (cons "transfer-encoding" "chunked")) "hi")
+                    "http1: duplicate chunked in Transfer-Encoding")
+             (equal (fmt-text (list h (cons "connection" "a b")) "") "http1: invalid token in Connection header")
+             (equal (fmt-text (list h (cons "ETag" (bytes-byte 127))) "") "http1: invalid control character in header value")
+             (equal (fmt-text (list h (cons "Sec Fetch Site" "x")) "") "http1: invalid header name in serializer")
+             (equal (fmt-text (list h (cons "" "x")) "") "http1: invalid header name in serializer"))))))
+
 ;; Joins failure labels into a readable diagnostic string.
 (def- join-errs ((xs (list str)) (sb !strbuf)) -> str
   (if (null xs) (strbuf-to-str sb)
@@ -647,7 +946,11 @@
                (t-wasm-stack-safety)
                (t-hpack-huff-edge)
                (t-hpack-dyn-varint)
-               (t-h1-prefix-smuggle))))
+               (t-h1-prefix-smuggle)
+               (t-stream-resume)
+               (t-chunk-sizes)
+               (t-header-strides)
+               (t-heads-and-format))))
     (if (null (cdr tl))
       (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
       (error (cat "http1_w8c_test failed:" (join-errs (reverse (cdr tl)) (strbuf-new 256)))))))
