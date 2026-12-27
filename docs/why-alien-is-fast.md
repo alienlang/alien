@@ -257,11 +257,11 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 - **CDCL SAT ([`sat.aln`](https://github.com/alienlang/alien-sci/blob/main/lib/sat.aln), [`sat_arena.aln`](https://github.com/alienlang/alien-sci/blob/main/lib/sat_arena.aln)):** Packs the entire solver state (watch lists, trail, EVSIDS heap, clauses, DRAT log) into one flat affine `!i32-vec` with zero bytes allocated between conflicts.
 - **TSDB, Protobuf, DNS, HTTP/2, Raft & SQLite ([`tsdb.aln`](../lib/store/tsdb.aln), [`protobuf.aln`](../lib/data/protobuf.aln), [`dns.aln`](../lib/net_mods/dns.aln), [`http2.aln`](../lib/http/http2.aln), [`raft.aln`](../lib/store/raft.aln), [`sqlite.aln`](../lib/store/sqlite.aln)):** 56-bit word-packed Gorilla bitstreams, bounded 16-entry `FieldOrder` spines, 61-bit wire fixnums, streaming zero-materialization B-tree cursor folds, and O(1) `!i64-vec` visited-page bitmaps.
 
-### Built-In Constant-Time SIMD Cryptography ([`cryptography.md`](cryptography.md))
+### Built-In SIMD Cryptography ([`cryptography.md`](cryptography.md))
 
 - **Zero OpenSSL/EVP indirection:** Eliminates OpenSSL's `EVP_*` provider dispatch, heap-allocated context structs, `OSSL_PARAM` lookups, and PLT calls by invoking CPUID-gated, tree-shaken machine-code SIMD leaves directly ([`xa_comp_aead_x64.aln`](../src/xa_comp_aead_x64.aln), [`xa_comp_aead_simd_x64.aln`](../src/comp/xa_comp_aead_simd_x64.aln), [`xa_comp_aead_a64.aln`](../src/comp/xa_comp_aead_a64.aln)).
 - **Non-moving `SecretSlot` slabs + zero-alloc FBIP AEAD ([`xa_air_rt_w1_data_siv.aln`](../src/air/rt/xa_air_rt_w1_data_siv.aln)):** Lock-free 16-shard pre-expanded AES-GCM, TLS 1.3, and zero-frame AES-128-ECB HP key caches live in `MADV_DONTDUMP`/`MADV_WIPEONFORK` slabs with zero GC tracing, zero per-call key expansion, linear multi-core scaling, and Linux x86-64 `--lib` HW parity, feeding affine `AeadStream` into TLS 1.3, gRPC, QUIC, and Noise.
-- **Hand-emitted SIMD leaves and C-ABI shims audited by `--ct-leaf` (864 suite checks: 608 ELF/object/negative + 1 JIT fuel + 255 synthetic `--ct-leaf-hex`, plus 96 unit tests in `alien-ir-verify --selftest`), alongside `--ct-check` (3,926 IR/MIR checks):**
+- **Hand-emitted SIMD leaves and C-ABI shims audited by `--ct-leaf` (913 suite checks: 657 ELF/object/negative + 1 JIT fuel + 255 synthetic `--ct-leaf-hex`, plus 122 unit tests in `alien-ir-verify --selftest`), alongside `--ct-check` (4,232 suite checks: compiler IR/MIR dumps, hand-written dumps and the command line):**
   - 16-block ZMM VAES + Karatsuba GHASH (with fused 11/8/4-block AVX-512 tails and stitched seal flush) and Montgomery POLYVAL: **7,743 MB/s** `AES-256-GCM-SIV` (**22.6x** OpenSSL `342 MB/s`, separate pinned measurement).
   - Stitched 16-block ZMM ChaCha20 + 8-way AVX-512 IFMA Poly1305: **2,180 MB/s** (**1.33x** OpenSSL).
   - Pure 128-bit EVEX AVX-512VL Keccak in `xmm0..xmm24` (zero 512-bit downclocking, zero stack frame) + 4-lane AVX2 SHAKE + 4-lane AVX2 PQC NTT: **73.4k ops/s** ML-KEM-768 encap (**2.51x** OpenSSL; the comparison with Go was [withdrawn](../bench/crypto/README.md#baseline-measurements)).
@@ -595,7 +595,7 @@ Low-level compiler and kernel tuning normally stalls when subtle miscompilations
   - [`alien-flamegraph.aln`](../tools/scripts/alien-flamegraph.aln) for hotspot profiling.
   - [`xa_ir_verify.aln`](../tools/xa_ir_verify.aln) (`--verify-ir`) for post-RA MIR and GC-rooting soundness.
   - [`audit-all-ptx-sass.aln`](../tools/scripts/ptx/audit-all-ptx-sass.aln) enforcing `0 B` PTX register spills and [`verify-ptx-repro.aln`](../tools/scripts/ptx/verify-ptx-repro.aln).
-  - `--ct-check` and `--ct-leaf` ELF constant-time cryptographic auditors.
+  - `--ct-check` and `--ct-leaf`, which look for secret-dependent branches, addresses and divides: the first in compiler dumps at `-O1` and `-O2`, the second in the machine code of named functions.
   - `make test-sanitizers` (ASan/UBSan/TSan/Valgrind on C11 host adapters) and [`check-test-hygiene.aln`](../tools/scripts/check-test-hygiene.aln) (forbidding orphan tests and unwired Lean proofs).
 - **Regression ratchets:** File/function modularity caps ([`size_ratchet.sexp`](../tools/size_ratchet.sexp)), Wasm32/mobile binary-size ratchets, macro-expansion caching (ensuring compile benchmarks never reward source bloat), and automated `--check` gates on benchmark SVGs, showcase GIFs, and documentation links ([`sync-doc-links.aln`](../tools/scripts/sync-doc-links.aln)).
 
@@ -1218,7 +1218,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     [`bench/alien_os/results/aliennet_wl_crypto_results.json`](../bench/alien_os/results/aliennet_wl_crypto_results.json)
     ([`lib/crypto_wl.aln`](../lib/crypto_wl.aln) + [`lib/crypto_wl_ecc.aln`](../lib/crypto_wl_ecc.aln),
     reproduced via [`bench/alien_os/run_wl_crypto_bench.aln`](../bench/alien_os/run_wl_crypto_bench.aln),
-    **64/64** `lib/crypto_wl.aln` + **60/60** `lib/crypto_wl_ecc.aln` dual-ISA `--ct-check-all` PASS,
+    **64/64** `lib/crypto_wl.aln` + **52/52** `lib/crypto_wl_ecc.aln` dual-ISA `--ct-check-all` PASS,
     **8/8** full SHA-256 byte-exact parity across all 5 interleaved ABBA rounds vs OpenSSL 3.5.9), pure
     Alien CT is faster on **6/6** vs OpenSSL and on **2/2** (SAE) vs our own code on OpenSSL's big-number functions: `AES-128-CMAC` **0.13** vs `0.14 us` (**1.08x**), `AES-128-CCM*` (fused
     single-expand AES-NI CBC-MAC+CTR32BE + branchless CT output mask) **0.58** vs `0.69 us` (**1.19x**),

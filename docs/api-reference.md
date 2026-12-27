@@ -2042,13 +2042,21 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **[`i64-vec-ntt`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L1136):**
   - **Signature:** `(i64-vec-ntt v mode o n)`
   - **Cap:** `pure`
-  - **Description:** Constant-time NTT transform over `n` consecutive 256-coeff polynomials at offset `o` of `v` (modes `0`/`1`: FIPS 204 NTT/invNTT; `2`/`3`: FIPS 203 NTT/invNTT; updates `!i64-vec` in place, copies shared; bit-identical to [`crypto_mldsa_ntt`](../lib/crypto_mldsa_ntt.aln) / [`crypto_mlkem_ntt`](../lib/crypto_mlkem_ntt.aln); outputs sign-extended from bit 60).
-  - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf for exact-range lanes (`|x| < 2^30, 2^29, 2^15, 2^13`); AArch64 Linux ASIMD 2-lane Montgomery leaf; `ALIEN_NO_HW_PQC=1` forces portable code; invalid mode or out-of-range slice is fatal.
+  - **Description:** NTT transform over `n` consecutive 256-coeff polynomials at offset `o` of `v` (modes `0`/`1`: FIPS 204 NTT/invNTT; `2`/`3`: FIPS 203 NTT/invNTT; updates `!i64-vec` in place, copies shared; bit-identical to [`crypto_mldsa_ntt`](../lib/crypto_mldsa_ntt.aln) / [`crypto_mlkem_ntt`](../lib/crypto_mlkem_ntt.aln); outputs sign-extended from bit 60).
+  - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf for each polynomial whose 256 input lanes are all in range; AArch64 Linux ASIMD 2-lane Montgomery leaf in standalone executables, with no range test; portable code elsewhere. An invalid mode or an out-of-bounds slice is fatal.
+  - **AVX2 input range:** Every lane `x` must satisfy `-2^30 <= x < 2^30` in mode `0`, `-2^29 <= x < 2^29` in mode `1`, `-2^15 <= x < 2^15` in mode `2` and `-2^13 <= x < 2^13` in mode `3`.
+  - **Outside the range:** The AVX2 code returns without writing and portable code computes the same result. Control flow, and so timing, can then depend on the input, so keep secret lanes in range. `--ct-check` [does not check the range](cryptography.md#3-known-side-channel-gaps-explicitly-tracked--actively-being-closed).
+  - **`ALIEN_NO_HW_PQC=1`:** Forces portable code in standalone Linux executables (`--bin`). x86-64 programs linked from an object file (`--lib`, `--out-obj`, `--link-exe`, `--link-shared`) do not read it. They can still use the AVX2 leaf when the CPU supports it. AArch64 programs linked from one always use portable code.
 - **[`i64-vec-pqmul`](../src/air/rt/xa_air_rt_w1_data_aead.aln#L1204):**
   - **Signature:** `(i64-vec-pqmul d a b spec)`
   - **Cap:** `pure`
-  - **Description:** Constant-time NTT-domain products into polynomial `o` of `d` (in-place on `!i64-vec`; `spec = mode | k << 2 | o << 5 | ao << 13 | as << 21 | bo << 29`): mode `0` ML-DSA `montgomery-reduce(a b)`, `1` add+`reduce32`, `2` ML-KEM `k`-term BaseCaseMultiply (bit-identical to [`crypto_mldsa_ntt/product-at`](../lib/crypto_mldsa_ntt.aln) and [`crypto_mlkem_ntt/basemul-acc-at`](../lib/crypto_mlkem_ntt.aln)).
-  - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf (`|x| < 2^29` ML-DSA, `2^15` ML-KEM) and AArch64 Linux ASIMD 2-lane leaf unless `ALIEN_NO_HW_PQC=1`; invalid spec or OOB index is fatal.
+  - **Description:** NTT-domain products into polynomial `o` of `d` (in-place on `!i64-vec`; `spec = mode | k << 2 | o << 5 | ao << 13 | as << 21 | bo << 29`): mode `0` ML-DSA `montgomery-reduce(a b)`, `1` add+`reduce32`, `2` ML-KEM `k`-term BaseCaseMultiply (bit-identical to [`crypto_mldsa_ntt/product-at`](../lib/crypto_mldsa_ntt.aln) and [`crypto_mlkem_ntt/basemul-acc-at`](../lib/crypto_mlkem_ntt.aln)).
+  - **Hardware Dispatch:** x86-64 AVX2 4-lane leaf when the selected input lanes are all in range; AArch64 Linux ASIMD 2-lane leaf in standalone executables, with no range test; portable code elsewhere. An invalid spec or an out-of-bounds index is fatal.
+  - **AVX2 input range:** Applies only to the polynomials that `spec` selects, not to other lanes of `d`, `a` or `b`:
+    - Modes `0` and `1` (ML-DSA): `-2^29 <= x < 2^29` for every lane `x` of polynomial `ao` of `a` and polynomial `bo` of `b`. Mode `1` also tests the old contents of polynomial `o` of `d`, which it adds to.
+    - Mode `2` (ML-KEM): `-2^15 <= x < 2^15` for every lane `x` of polynomials `ao + j*as` of `a` and `bo + j` of `b`, for `0 <= j < k`.
+  - **Outside the range:** As for `i64-vec-ntt`: the AVX2 code returns without writing, portable code computes the same result, and control flow and timing can depend on the input.
+  - **`ALIEN_NO_HW_PQC=1`:** Forces portable code in standalone Linux executables (`--bin`). x86-64 programs linked from an object file (`--lib`, `--out-obj`, `--link-exe`, `--link-shared`) do not read it. They can still use the AVX2 leaf when the CPU supports it. AArch64 programs linked from one always use portable code.
 - **[`i64-vec-ecc`](../src/air/rt/xa_air_rt_w1_data_modexp.aln#L1328):**
   - **Signature:** `(i64-vec-ecc st code lo hi)`
   - **Cap:** `pure`
@@ -2154,15 +2162,18 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **`ffi-aes128-gcm-open` / `ffi-aes128-gcm-open-noclobb`** ([`rt_ffi_zc_aes128_gcm_open`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L410), [`rt_ffi_zc_aes128_gcm_open_noclobb`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L411)):
   - **Signature:** `(ffi-aes128-gcm-open key key-len nonce nonce-len aad aad-len src src-len tag tag-len dst dst-cap)` / `(ffi-aes128-gcm-open-noclobb ...)`
   - **Cap:** `!ffi`
-  - **Description:** Zero-copy AES-128-GCM open over borrowed C pointers with constant-time tag verification (`tag-len == 16`). Returns `src-len` on success or `-1` on invalid span/overlap (zero writes); on auth failure (`-2`), `open` performs DSE-immune zeroing of `dst[0..src-len)` whereas `open-noclobb` authenticates first and leaves `dst` untouched (both disjoint and `dst == src`).
+  - **Description:** Zero-copy AES-128-GCM open over borrowed C pointers (`tag-len == 16`). Returns `src-len` on success, `-1` on invalid span/overlap (zero writes) or `-2` when the tag does not match.
+    - Both need exclusive access to `dst`: no other thread may read or write it during the call.
+    - `open` may hold unauthenticated plaintext in `dst` during the call. It zeroes `dst[0..src-len)` before it returns `-2`.
+    - `open-noclobb` writes no plaintext before the tag matches. On `-2` the contents of `dst[0..src-len)` are unchanged (both disjoint and `dst == src`), but portable code may write the same bytes back.
 - **`ffi-aes256-gcm-seal` / `ffi-aes256-gcm-open` / `ffi-aes256-gcm-open-noclobb`** ([`rt_ffi_zc_aes256_gcm_seal`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L412), [`rt_ffi_zc_aes256_gcm_open`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L413), [`rt_ffi_zc_aes256_gcm_open_noclobb`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L414)):
   - **Signature:** Same 12-argument layout as AES-128-GCM with `key-len == 32` (`tag-cap` on seal, `tag-len` on open)
   - **Cap:** `!ffi`
-  - **Description:** Zero-copy AES-256-GCM seal, open (DSE-immune zeroing on `-2`), and verify-first `open-noclobb` (unmodified `dst` on `-2`) over borrowed C buffers.
+  - **Description:** Zero-copy AES-256-GCM seal, open and verify-first `open-noclobb` over borrowed C buffers. `dst` behaves as for AES-128-GCM: both opens need exclusive access to it during the call; `open` may hold unauthenticated plaintext there and zeroes `dst[0..src-len)` before it returns `-2`; `open-noclobb` leaves its contents unchanged on `-2`.
 - **`ffi-chacha20-poly1305-seal` / `ffi-chacha20-poly1305-open` / `ffi-chacha20-poly1305-open-noclobb`** ([`rt_ffi_zc_chacha20_poly1305_seal`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L415), [`rt_ffi_zc_chacha20_poly1305_open`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L416), [`rt_ffi_zc_chacha20_poly1305_open_noclobb`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L417)):
   - **Signature:** Same 12-argument layout with `key-len == 32` (`tag-cap` on seal, `tag-len` on open)
   - **Cap:** `!ffi`
-  - **Description:** Zero-copy RFC 8439 ChaCha20-Poly1305 seal, open (DSE-immune wipe on `-2`), and verify-first `open-noclobb` (unmodified `dst` on `-2`) over borrowed C buffers.
+  - **Description:** Zero-copy RFC 8439 ChaCha20-Poly1305 seal, open and verify-first `open-noclobb` over borrowed C buffers. `dst` behaves as for AES-128-GCM: both opens need exclusive access to it during the call; `open` may hold unauthenticated plaintext there and zeroes `dst[0..src-len)` before it returns `-2`; `open-noclobb` leaves its contents unchanged on `-2`.
 - **`ffi-sha256`** ([`rt_ffi_zc_sha256`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L381)):
   - **Signature:** `(ffi-sha256 msg msg-len out out-cap)`
   - **Cap:** `!ffi`
@@ -2198,7 +2209,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
 - **`ffi-aes128-gcm-ctx-{init,seal,open,open-noclobb,wipe}` & `ffi-aes256-gcm-ctx-{init,seal,open,open-noclobb,wipe}`** ([`xa-air-rt-w1d-zc-ffi-ctx-gcm-one`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L666), [`xa-air-rt-w1d-zc-ffi-ctx-hkdf-wrappers`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L696)):
   - **Signature:** `init(ctx, key, key-len)`, `seal(ctx, nonce, nonce-len, aad, aad-len, src, src-len, dst, dst-cap, tag-out, tag-cap)`, `open(ctx, nonce, nonce-len, aad, aad-len, src, src-len, tag, tag-len, dst, dst-cap)`, `open-noclobb(...)`, `wipe(ctx)`
   - **Cap:** `!ffi`
-  - **Description:** Pre-expanded reusable AES-128/256-GCM context (`2048` B, `64`-byte aligned) caching expanded round keys and GHASH `H..H^16` / pre-packed SW schedules for zero-rekey AEAD seal/open/open-noclobb with exact in-place and contiguous `ct || tag` support, fail-closed validation (`-1`), DSE-immune auth-failure wipe on `open` vs untouched `dst` on `open-noclobb` (`-2`), and lock-free read-only concurrent reuse.
+  - **Description:** Pre-expanded reusable AES-128/256-GCM context (`2048` B, `64`-byte aligned) caching expanded round keys and GHASH `H..H^16` / pre-packed SW schedules for zero-rekey AEAD seal/open/open-noclobb with exact in-place and contiguous `ct || tag` support, fail-closed validation (`-1`), the same `dst` rules as the one-shot calls (exclusive access during both opens; `-2` zeroes `dst[0..src-len)` on `open` and leaves its contents unchanged on `open-noclobb`), and lock-free read-only concurrent reuse.
 - **`ffi-hkdf-sha256-{extract,expand,expand-label}`** ([`xa-air-rt-w1d-zc-ffi-6arg-one`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L683), [`rt_ffi_zc_hkdf_sha256_expand_label`](../src/air/rt/xa_air_rt_w1_data_zc_crypto.aln#L721)):
   - **Signature:** `extract(salt, salt-len, ikm, ikm-len, prk-out, prk-cap)`, `expand(prk, prk-len, info, info-len, okm-out, okm-len)`, `expand-label(secret, secret-len, label, label-len, ctx, ctx-len, okm-out, okm-len)`
   - **Cap:** `!ffi`
