@@ -20,6 +20,9 @@ tests/ml_mobile/mlm_plan_cases.aln plan,fmt,size
 tests/ml_mobile/mlm_view.aln plan,fmt,size
 tests/ml_mobile/runtime/rt_view.aln plan,fmt,size
 tests/ml_mobile/test_kernels_bitexact.aln kernels,w7_kernels,fmt,size
+tests/ml_mobile/kernels_bitexact/harness.aln kernels,w7_kernels,fmt,size
+tests/ml_mobile/kernels_bitexact/math_vectors.aln kernels,w7_kernels,fmt,size
+tests/ml_mobile/kernels_bitexact/quant_vectors.aln kernels,w7_kernels,fmt,size
 tests/ml_mobile/test_kernel_builds.aln builds,fmt,size
 tests/ml_mobile/test_kernel_asm.aln builds,fmt,size
 tests/ml_mobile/test_fp_symbols.aln builds,fmt,size

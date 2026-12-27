@@ -49,7 +49,7 @@
 (def- lean-suite () -> str "db_mobile_lean_mutants_suite.aln")
 
 ;; The folders under tests/db_mobile that hold shared drivers and data but no suite.
-(def- support-folders () -> (list str) (list "c_core" "core_s_helpers" "playground" "posix_cases" "web_sdk" "posix_fixtures_b"))
+(def- support-folders () -> (list str) (list "c_core" "core_s_helpers" "playground" "posix_cases" "web_sdk" "posix_fixtures_b" "step_cases"))
 
 ;; The set of the folders ("" for tests/db_mobile itself) of the suite paths whose file name contains filt.
 (def- matching-folders ((paths (list str)) (filt str) (acc (map str bool))) -> (map str bool)
