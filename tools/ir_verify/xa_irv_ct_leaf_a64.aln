@@ -831,6 +831,7 @@
       ((not (xcl-pin-rela-selftest-ok-p)) (cons nil "xcl relocation in a pinned leaf regression"))
       ((not (xcl-pin-selftest-ok-p)) (cons nil "xcl pinned leaf regression"))
       ((not (xcl-range-gate-selftest-ok-p)) (cons nil "xcl range gate regression"))
+      ((not (xcl-open-paths-selftest-ok-p)) (cons nil "xcl open path regression"))
       ((not (xcl-envp-selftest-ok-p)) (cons nil "xcl envp slot / probe literal load regression"))
       (t (xcl-selftest-loop (xcl-unit-cases) 0 emap smap)))))
 
