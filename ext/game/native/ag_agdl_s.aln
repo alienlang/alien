@@ -30,18 +30,10 @@
   (c0 u32) (c1 u32) (c2 u32) (c3 u32) (a_byte u32)
   (cur_off u32) (cur_hdr u32) (cur_zf u32))
 
-;; Exact unsigned integer division (num >= 0, den > 0) in O(log(num/den)) shifts.
+;; Use native division for fixed-point geometry and PCM counters with nonnegative inputs.
 (def- ag_udiv ((num i64) (den i64)) -> i64
   (if (or (<= den 0) (< num den)) (return 0))
-  (let ((q i64 0) (r i64 num) (d i64 den) (b i64 1))
-    (while (and (> d 0) (<= d (shr r 1)))
-      (set! d (shl d 1))
-      (set! b (shl b 1)))
-    (while (> b 0)
-      (if (>= r d) (progn (set! r (- r d)) (set! q (bit-or q b))))
-      (set! d (shr d 1))
-      (set! b (shr b 1)))
-    (return q)))
+  (return (udiv num den)))
 
 ;; Integer floor(sqrt(n)) for 0 <= n < 2^62.
 (def- ag_isqrt ((n i64)) -> i64
@@ -181,78 +173,83 @@
 (def- ag_u8_to_f32 ((u i64)) -> i64
   (let ((u0 i64 (bit-and u 255)))
     (if (= u0 0) (return 0))
-    (return (call-leaf ag_q32_to_f32 (call-leaf ag_udiv (+ (shl u0 32) 127) 255)))))
+    (return (call-leaf ag_q32_to_f32 (/ (+ (shl u0 32) 127) 255)))))
 
-;; Validate AGDL v1 binary header and write clamped (cmd_count, total, vw, vh) to out_meta[0..16).
-;; Returns 0 on success, -1 on bad slice lengths, -2 on bad magic/version/flags, -3 on bad total.
-(def ag_agdl_validate_hdr ((dl (slice u8)) (out_meta (slice u8 mut))) -> i64
+;; Return the declared byte length, or the shared validation error.
+(def- ag_agdl_checked_total ((dl (slice u8))) -> i64
   (let ((n i64 (len dl)))
-    (if (or (< n 40) (> n 524288) (< (len out_meta) 16))
-      (return -1))
-    (if (!= (field-get AgdlHdr magic dl 0) 1279543105)
+    (if (or (< n 40) (> n 524288)) (return -1))
+    (if (or (!= (field-get AgdlHdr magic dl 0) 1279543105)
+            (!= (field-get AgdlHdr ver_flags dl 0) 1))
       (return -2))
-    (let ((vf i64 (field-get AgdlHdr ver_flags dl 0)))
-      (if (or (!= (bit-and vf 65535) 1) (!= (bit-and (shr vf 16) 65535) 0))
-        (return -2)))
     (let ((total i64 (field-get AgdlHdr total dl 0)))
       (if (or (< total 40) (> total n) (!= (bit-and total 3) 0))
         (return -3))
-      (let* ((cc0 i64 (field-get AgdlHdr cmd_count dl 0))
-             (cc i64 (if (> cc0 4096) 4096 cc0))
-             (w0 i64 (field-get AgdlHdr vw dl 0))
-             (h0 i64 (field-get AgdlHdr vh dl 0))
-             (vw i64 (if (or (= w0 0) (> w0 8192)) 1 w0))
-             (vh i64 (if (or (= h0 0) (> h0 8192)) 1 h0)))
-        (field-put! AgdlMeta cmd_count out_meta 0 cc)
-        (field-put! AgdlMeta total out_meta 0 total)
-        (field-put! AgdlMeta vw out_meta 0 vw)
-        (field-put! AgdlMeta vh out_meta 0 vh)
-        (return 0)))))
+      (return total))))
 
-;; Return exact byte length of an AGDL v1 command record from its 32-bit header word, or 0 if invalid.
+;; A rendered frame must fit the backing buffer and account for every returned byte.
+(def ag_agdl_render_ready ((dl (slice u8)) (cap i64)) -> i64
+  (if (> (len dl) cap) (return 0))
+  (let ((total i64 (call-leaf ag_agdl_checked_total dl)))
+    (return (if (and (>= total 0) (= total (len dl))) 1 0))))
+
+;; Validate the v1 header and write clamped command count, size and viewport to out_meta.
+(def ag_agdl_validate_hdr ((dl (slice u8)) (out_meta (slice u8 mut))) -> i64
+  (if (or (< (len out_meta) 16) (< (len dl) 40)) (return -1))
+  (let ((total i64 (call-leaf ag_agdl_checked_total dl)))
+    (if (< total 0) (return total))
+    (let* ((span i64 (load-u64 dl 8))
+           (cc i64 (bit-and span 4294967295))
+           (w i64 (field-get AgdlHdr vw dl 0))
+           (h i64 (field-get AgdlHdr vh dl 0))
+           (vw i64 (if (or (< w 1) (> w 8192)) 1 w))
+           (vh i64 (if (or (< h 1) (> h 8192)) 1 h)))
+      (put-u64! out_meta 0 (bit-or (bit-and span -4294967296) (if (> cc 4096) 4096 cc)))
+      (put-u64! out_meta 8 (bit-or vw (shl vh 32)))
+      (return 0))))
+
+;; Return the size of a v1 command record, or zero for an invalid opcode or text length.
 (def ag_agdl_cmd_bytes ((hdr i64)) -> i64
-  (let ((op i64 (bit-and hdr 255))
-        (b i64 (bit-and (shr hdr 16) 65535)))
-    (if (= op 1) (return 8))
-    (if (= op 2) (return 28))
-    (if (= op 3) (return 24))
-    (if (= op 4) (return 28))
-    (if (= op 5) (return 32))
+  (let ((op i64 (bit-and hdr 255)))
+    (if (> op 12) (return 0))
     (if (= op 6)
-      (progn
+      (let ((b i64 (bit-and (shr hdr 16) 65535)))
         (if (> b 128) (return 0))
         (return (+ 24 (bit-and (+ b 3) -4)))))
-    (if (= op 7) (return 20))
-    (if (= op 8) (return 28))
-    (if (= op 9) (return 36))
-    (if (= op 10) (return 20))
-    (if (= op 11) (return 12))
-    (if (= op 12) (return 20))
-    (return 0)))
+    ;; One nibble per opcode in 4-byte units, with opcode 0 in the low nibble.
+    ;; Sizes in bytes: 0, 8, 28, 24, 28, 32, variable text, 20, 28, 36, 20, 12, 20.
+    (return (* 4 (bit-and (shr 0x5359750876720 (* op 4)) 15)))))
 
-;; Validate an AGDL v1 stream and scan its command records for the last nonzero op=10 SFX id.
-;; Returns >= 0 (last_sfx_id, 0 if none) on valid header, or negative validation error (-1/-2/-3).
+;; Validate an AGDL v1 stream and return its last nonzero op=10 SFX ID.
 (def ag_agdl_scan_sfx ((dl (slice u8))) -> i64
-  (let ((n i64 (len dl)))
-    (if (or (< n 40) (> n 524288)) (return -1))
-    (if (!= (field-get AgdlHdr magic dl 0) 1279543105) (return -2))
-    (let ((vf i64 (field-get AgdlHdr ver_flags dl 0)))
-      (if (or (!= (bit-and vf 65535) 1) (!= (bit-and (shr vf 16) 65535) 0)) (return -2)))
-    (let ((total i64 (field-get AgdlHdr total dl 0)))
-      (if (or (< total 40) (> total n) (!= (bit-and total 3) 0)) (return -3))
-      (let* ((cc0 i64 (field-get AgdlHdr cmd_count dl 0))
-             (cc i64 (if (> cc0 4096) 4096 cc0))
-             (i i64 0) (off i64 40) (sfx i64 0))
-        (while (and (< i cc) (<= (+ off 4) total))
-          (let* ((hdr i64 (load-u32 dl off))
-                 (rec i64 (call-leaf ag_agdl_cmd_bytes hdr)))
-            (if (or (= rec 0) (> (+ off rec) total)) (break))
-            (if (= (bit-and hdr 255) 10)
-              (let ((a i64 (bit-and (shr hdr 8) 255)))
-                (if (> a 0) (set! sfx a))))
-            (set! off (+ off rec))
-            (set! i (+ i 1))))
-        (return sfx)))))
+  (let ((total i64 (call-leaf ag_agdl_checked_total dl)))
+    (if (< total 0) (return total))
+    (let* ((cc0 i64 (field-get AgdlHdr cmd_count dl 0))
+           (cc i64 (if (> cc0 4096) 4096 cc0))
+           (i i64 0) (off i64 40) (sfx i64 0))
+      (while (and (< i cc) (<= (+ off 4) total))
+        (let* ((hdr i64 (load-u32 dl off))
+               (rec i64 (call-leaf ag_agdl_cmd_bytes hdr)))
+          (if (or (= rec 0) (> (+ off rec) total)) (break))
+          (if (= (bit-and hdr 255) 10)
+            (let ((a i64 (bit-and (shr hdr 8) 255)))
+              (if (> a 0) (set! sfx a))))
+          (set! off (+ off rec))
+          (set! i (+ i 1))))
+      (return sfx))))
+
+;; Describe the three GLES3 passes in depth, alpha, additive order, or reject oversized counts.
+(def ag_agdl_batch_plan ((st (slice u8)) (plan (slice u8 mut))) -> i64
+  (if (or (< (len st) 52) (< (len plan) 24)) (return -1))
+  (let ((pass i64 0))
+    (while (< pass 3)
+      (let ((count i64 (load-u32 st (+ 36 (* pass 4))))
+            (slot i64 (* pass 8)))
+        (if (> count 49152) (return -1))
+        (put-u32! plan slot (* pass 1376256))
+        (put-u32! plan (+ slot 4) count))
+      (set! pass (+ pass 1))))
+  (return 3))
 
 ;; Store unpacked RGBA f32 bits and effective alpha byte into GlesSt scratch fields.
 ;; When is_halo != 0, applies 0.30x alpha scale with exact <= 0.004f (a0 <= 3) cull parity.
@@ -271,7 +268,7 @@
         (field-put! GlesSt c3 st 0 0)
         (field-put! GlesSt a_byte st 0 0)
         (return 0)))
-    (let ((q32 i64 (call-leaf ag_udiv (+ (* a0 1288490189) 127) 255))
+    (let ((q32 i64 (/ (+ (* a0 1288490189) 127) 255))
           (aeff i64 (shr (* a0 77) 8)))
       (field-put! GlesSt c3 st 0 (call-leaf ag_q32_to_f32 q32))
       (field-put! GlesSt a_byte st 0 (if (< aeff 2) 2 aeff))

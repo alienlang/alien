@@ -45,7 +45,6 @@ _Static_assert(offsetof(AgGlesRenderer, last_sfx_id) == 48, "GlesSt last_sfx_id 
 _Static_assert(offsetof(AgGlesRenderer, last_sfx_id) + sizeof(uint32_t) == 52, "GlesSt prefix must be 52 bytes");
 _Static_assert(sizeof(void *) != 8 || offsetof(AgGlesRenderer, verts) == 56, "verts pointer must sit at offset 56 on LP64");
 
-/* Freestanding Typed Alien-S leaf from ext/game/native/ag_agdl_s.aln (hidden visibility). */
 __attribute__((visibility("hidden")))
 extern int64_t ag_agdl_parse_gles3(const uint8_t *dl, int64_t dl_len,
                                    uint8_t *st, int64_t st_len,
@@ -138,33 +137,40 @@ AG_HIDDEN void ag_gles3_destroy_gl(AgGlesRenderer *ren) {
     if (ren->prog) { glDeleteProgram(ren->prog); ren->prog = 0; }
 }
 
+typedef struct { uint32_t offset, count; } AgGlesBatch;
+_Static_assert(sizeof(AgGlesBatch) == 8, "AgGlesBatch must match the Typed Alien-S upload plan");
+AG_HIDDEN extern int64_t ag_agdl_batch_plan(const uint8_t *st, int64_t st_len, uint8_t *plan, int64_t plan_len);
+
 AG_HIDDEN void ag_gles3_draw_gl(AgGlesRenderer *ren, int vw, int vh) {
     if (!ren || !ren->prog || !ren->verts || vw <= 0 || vh <= 0) return;
+    AgGlesBatch batches[3];
+    int64_t passes = ag_agdl_batch_plan((const uint8_t *)ren, 52, (uint8_t *)batches, sizeof(batches));
+    if (passes > 3) passes = 3;
     glViewport(0, 0, vw, vh);
     glClearColor(ren->clear_r, ren->clear_g, ren->clear_b, 1.0f);
     glClearDepthf(1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glUseProgram(ren->prog); glBindVertexArray(ren->vao); glBindBuffer(GL_ARRAY_BUFFER, ren->vbo);
-    if (ren->depth_count > 0u) {
-        glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE); glDepthFunc(GL_LEQUAL); glDisable(GL_BLEND);
-        glUniform2f(ren->u_light_pos, ren->lx, ren->ly);
-        glUniform3f(ren->u_light_col, ren->lr, ren->lg, ren->lb);
-        glUniform1f(ren->u_light_en, ren->enabled);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(ren->depth_count * sizeof(AgGlesVert)), ren->verts);
-        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)ren->depth_count);
-        glDisable(GL_DEPTH_TEST);
-    }
-    if (ren->alpha_count > 0u) {
-        glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glUniform1f(ren->u_light_en, 0.0f);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(ren->alpha_count * sizeof(AgGlesVert)), ren->verts + AG_GLES3_MAX_VERTS);
-        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)ren->alpha_count);
-    }
-    if (ren->add_count > 0u) {
-        glDisable(GL_DEPTH_TEST); glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-        glUniform1f(ren->u_light_en, 0.0f);
-        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(ren->add_count * sizeof(AgGlesVert)), ren->verts + 2u * AG_GLES3_MAX_VERTS);
-        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)ren->add_count);
+    for (int pass = 0; pass < passes; ++pass) {
+        AgGlesBatch batch = batches[pass];
+        if (batch.count == 0) continue;
+        if (pass == 0) {
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+            glDepthFunc(GL_LEQUAL);
+            glDisable(GL_BLEND);
+            glUniform2f(ren->u_light_pos, ren->lx, ren->ly);
+            glUniform3f(ren->u_light_col, ren->lr, ren->lg, ren->lb);
+        } else {
+            glDisable(GL_DEPTH_TEST);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, pass == 1 ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
+        }
+        glUniform1f(ren->u_light_en, pass == 0 ? ren->enabled : 0.0f);
+        glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(batch.count * sizeof(AgGlesVert)),
+                        (const uint8_t *)ren->verts + batch.offset);
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)batch.count);
+        if (pass == 0) glDisable(GL_DEPTH_TEST);
     }
     glBindVertexArray(0);
 }

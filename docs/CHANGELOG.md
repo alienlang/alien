@@ -66,6 +66,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   A differential test covers 3,622 cases against the old C decisions, with ABI numbers rendered from
   `kabi_*.aln`, and it kills all ten planted faults.
 - Offline outbox WAL-limit tests run large checkpoints and acknowledgement batches in separate Wasm instances so each case fits the existing heap limit.
+- The Android game host reuses its input frame and uses Typed Alien-S to validate rendered frames and plan GLES3 batches.
+  The batch planner rejects oversized vertex counts, and host tests cover frame bounds and GLES3 draw calls.
+
 - The Linux periodic audio runner uses Typed Alien-S for deadline arithmetic, clock conversion, timing
   samples, percentile and overrun accounting, and buffer validation. The Linux thread adapter still
   handles absolute sleeps, clock reads, and kernel callbacks.

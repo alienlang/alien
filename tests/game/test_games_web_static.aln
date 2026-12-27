@@ -426,6 +426,43 @@
       (progn (print "[SKIP] test_games_web_static (JNI version script): Linux, ld.lld, readelf or cmake not found") t)
       (sh/with-temp-dir "ag-jni-vs-" (lambda ((wd str)) -> bool (run-jni-version-script ld re wd))))))
 
+;; Build and exercise the Android GL calls against a generated host header and the real batch planner.
+(def- run-gles3-draw ((cc str) (wd str) (fs-tgt str) (host-tgt str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((hdr-dir (sh/path-join wd "GLES3"))
+         (ag-o (sh/path-join wd "ag_agdl_s.o"))
+         (drv-o (sh/path-join wd "gles3_drv.o"))
+         (bin (sh/path-join wd "test_android_gles3_draw"))
+         (hdr (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "tests/game/write_mock_gles3.aln") ""))
+         (_h (chk (fx= (at hdr 0) 0) (cat "GLES3 mock header generation failed: " (at hdr 2))))
+         (_d (sh/mkdir-p hdr-dir))
+         (_w (write-file (sh/path-join hdr-dir "gl3.h") (at hdr 1)))
+         (ag (sh/exec-cmd (list "./build/alien" "--alien-s" "--target" fs-tgt "-O2" "--verify-ir" "--hidden"
+                                "--file" "ext/game/native/ag_agdl_s.aln" "--out-obj" ag-o) ""))
+         (drv (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "-O2" "--strict-types" "--verify-ir"
+                                 "--caps" "ffi,io" "--target" host-tgt
+                                 "--file" "tests/game/test_android_gles3_draw_driver.aln" "--out-obj" drv-o) ""))
+         (_o (chk (and (fx= (at ag 0) 0) (fx= (at drv 0) 0))
+                  (cat "GLES3 test Alien objects failed: " (at ag 2) (at drv 2))))
+         (link (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-D__ANDROID__"
+                                  (cat "-I" wd) drv-o ag-o "ext/game/android/jni/alien_game_gles3.c"
+                                  "tests/game/test_android_jni_lifecycle.c" "-pthread" "-lm" "-o" bin) ""))
+         (_l (chk (fx= (at link 0) 0) (cat "GLES3 test link failed: " (at link 2))))
+         (r (sh/exec-timeout 120 nil (list bin) "")))
+    (chk (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "[PASS] test_android_gles3_draw"))
+         (cat "GLES3 test failed: " (at r 1) (at r 2)))
+    (print (s/trim (at r 1)))
+    t))
+
+;; Select the host ELF targets for the Android draw test and isolate its generated files.
+(def- check-gles3-draw () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (prefix (cond ((equal arch "x86_64") "x86-64") ((equal arch "aarch64") "aarch64") (t "")))
+         (cc (find-tool "cc")))
+    (if (or (not (equal os "Linux")) (equal prefix "") (null cc))
+      (progn (print "[SKIP] test_android_gles3_draw: requires Linux x86-64 or AArch64 and cc") t)
+      (sh/with-temp-dir "ag-gles3-" (lambda ((wd str)) -> bool
+        (run-gles3-draw cc wd (cat prefix "-none") (cat prefix "-linux")))))))
 
 ;; Build the lifecycle test with the draw buffer one byte short. AddressSanitizer must catch it,
 ;; which it only does while the mock copies through libc memcpy instead of a foreign-memory copy.
@@ -496,6 +533,7 @@
   (check-android-jni)
   (check-mobile-cross-objs)
   (check-jni-version-script)
+  (check-gles3-draw)
   (check-jni-asan-mutant)
   (check-signed-mutator-cli)
   (print "[PASS] test_games_web_static: gzip-9 budgets + worker zero-net + 8 HTML/CSP/PWA/SW guards + 7/7 Android JNI + iOS Mach-O / Android ELF + signed AGMP1 CLI")
