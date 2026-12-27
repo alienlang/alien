@@ -1028,6 +1028,219 @@
                       0)
                     1))))))))))
 
+;; Assembles a small ELF64 relocation fixture with the same clang used by the OS suite.
+(def- assemble-linker-fixture ((clang str) (work str) (tag str) (src str)) -> str (!fs-ro !fs !io !exec)
+  (let* ((asm (cat work "/" tag ".S"))
+         (obj (cat work "/" tag ".o"))
+         (_ (write-file asm src))
+         (r (sh/exec-timeout 30 nil
+              (list clang "--target=aarch64-unknown-none-elf" "-c" asm "-o" obj) "")))
+    (if (fx= (at r 0) 0) obj
+      (progn (print-err (cat "FAIL assemble " tag ": " (at r 2))) ""))))
+
+;; Compares the slots in relocation order after the input rodata.
+(def- got-slot-values-p ((b str) (off i64) (expected (list i64))) -> bool
+  (or (null expected)
+      (and (fx= (rd-i64 b off) (car expected))
+           (got-slot-values-p b (fx+ off 8) (cdr expected)))))
+
+;; Checks that exactly the requested slots follow 4097 bytes of rodata and alignment padding.
+(def- got-slots-in-read-only-load-p ((b str) (expected (list i64)) (i i64)) -> bool
+  (if (fx>= i (rd-u16 b 56)) nil
+    (let* ((ph (fx+ (rd-i64 b 32) (fx* i (rd-u16 b 54))))
+           (flags (rd-u32 b (fx+ ph 4))))
+      (if (and (fx= (rd-u32 b ph) 1) (fx= flags 4))
+        (and (fx= (rd-i64 b (fx+ ph 32)) (fx+ 4104 (fx* 8 (len expected))))
+             (fx= (fxand (rd-i64 b (fx+ ph 16)) 4095) 0)
+             (got-slot-values-p b (fx+ (rd-i64 b (fx+ ph 8)) 4104) expected))
+        (got-slots-in-read-only-load-p b expected (fx+ i 1))))))
+
+;; Links an ELF fixture using the production linker in the selected mode.
+(def- link-a64-fixture ((mode str) (out str) (objs (list str))) -> bool (!fs-ro !io !exec)
+  (let ((rl (sh/exec-timeout 30 nil (append (list "./build/alien-run" "--lib-dir" "lib"
+                "examples/alien_os/unified_a64/a64_elf_linker.aln" "--mode" mode "-o" out) objs) "")))
+    (if (fx= (at rl 0) 0) t
+      (progn (print-err (cat "FAIL link " out ": " (at rl 2))) nil))))
+
+;; Checks the fixture's exit status, with the same QEMU requirement as the suite.
+(def- expect-a64-fixture-exit ((out str) (tag str) (expected i64) (req-user bool)
+                              (static-passed str)) -> i64 (!fs-ro !io !exec)
+  (let ((q (find-qemu-user)))
+    (cond
+      ((null q)
+       (if req-user
+         (progn (print-err (cat "FAIL " tag " execution: --require-a64-user set but qemu-aarch64 not found")) 1)
+         (progn (print (cat "[SKIP] " tag " execution: qemu-aarch64 not found (" static-passed ")")) 0)))
+      (t
+       (let* ((rx (sh/exec-timeout 10 nil (list "chmod" "+x" out) ""))
+              (rc (if (fx= (at rx 0) 0)
+                    (at (sh/exec-timeout 15 nil (list (car q) out) "") 0)
+                    (at rx 0))))
+         (if (fx= rc expected)
+           (progn (print (cat "PASS " tag)) 0)
+           (progn (print-err (cat "FAIL " tag ": exit " (str rc) ", expected " (str expected))) 1)))))))
+
+;; Checks GOT slots unconditionally before exercising their loads under QEMU.
+(def- expect-got-value ((work str) (tag str) (objs (list str)) (expected i64) (req-user bool)) -> i64 (!fs-ro !io !exec)
+  (let ((out (cat work "/" tag ".elf")))
+    (cond
+      ((not (link-a64-fixture "el0" out objs)) 1)
+      ((not (got-slots-in-read-only-load-p (read-file out) (list expected) 0))
+       (progn (print-err (cat "FAIL GOT " tag ": expected exactly one aligned slot in the read-only load")) 1))
+      (t (expect-a64-fixture-exit out (cat "GOT " tag) expected req-user "static slot checks passed")))))
+
+;; Names each negative fixture's result and verifies the linker did not emit a file.
+(def- expect-got-reject ((work str) (tag str) (objs (list str)) (needle str)) -> i64 (!fs-ro !io !exec)
+  (let ((rc (expect-linker-reject "el0" (cat work "/" tag ".elf") objs needle tag)))
+    (if (fx= rc 0) (print (cat "PASS GOT " tag)) nil)
+    rc))
+
+;; Checks COMMON allocation and distinct local/global slots directly in the linked read-only load.
+(def- check-got-layout ((work str) (mode str) (tag str) (objs (list str)) (common bool)) -> i64 (!fs-ro !io !exec)
+  (let ((out (cat work "/got-" tag "-" mode ".elf")))
+    (if (not (link-a64-fixture mode out objs)) 1
+      (let* ((b (read-file out))
+             (expected (if common
+                         (let ((sym (get-or (elf-parse-all-syms b) "target" nil)))
+                           (if (and sym (fx= (nth 2 sym) 4) (fx= (nth 4 sym) 8)
+                                    (not (fx= (nth 3 sym) 0)) (fx= (fxand (nth 3 sym) 15) 0))
+                             (list (nth 3 sym)) nil))
+                         (list (rd-i64 b 24) 29))))
+        (if (and expected (got-slots-in-read-only-load-p b expected 0))
+          (progn (print (cat "PASS GOT " tag " (" mode ")")) 0)
+          (progn (print-err (cat "FAIL GOT " tag " (" mode "): unexpected read-only slots")) 1))))))
+
+;; Covers the scaled low-12 addend and slot identity for local, global and COMMON symbols.
+(def- check-extra-got-fixtures ((clang str) (work str) (body str) (load9 str) (strong-def str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((common (assemble-linker-fixture clang work "got_common" (cat body "\n.comm target,8,16\n")))
+         (local (assemble-linker-fixture clang work "got_local" (cat ".text\n.local target\ntarget:\n" body)))
+         (global (assemble-linker-fixture clang work "got_global" (cat ".text\n.globl target\n" load9)))
+         (addend (assemble-linker-fixture clang work "got_low_addend"
+                   (cat ".text\n.globl _start\n.weak target\n_start:\n"
+                        "  .inst 0xf9400129\n  .reloc _start, R_AARCH64_LD64_GOT_LO12_NC, target+8\n"))))
+    (cond
+      ((member "" (list common local global addend)) 1)
+      ((member 1 (list (check-got-layout work "el0" "common" (list common) t)
+                       (check-got-layout work "el1" "common" (list common) t)
+                       (check-got-layout work "el0" "local-and-global" (list local global strong-def) nil)
+                       (expect-got-reject work "nonzero-low12-addend" (list addend)
+                         "GOT relocation requires a zero addend")))
+       1)
+      (t 0))))
+
+;; Checks one branch fixture's instruction words and optional trailing weak ABS64 reference.
+(def- check-weak-branch-image ((out str) (tag str) (call bool)) -> i64 (!fs-ro !io)
+  (let* ((b (read-file out))
+         (text (elf-find-text-sec b))
+         (off (nth 2 text)))
+    (if (and (fx>= (nth 0 text) 0)
+             (if call
+               (and (fx>= (nth 3 text) 24)
+                    (fx= (rd-u32 b off) 2483027969) ;; bl .+4
+                    (fx= (rd-i64 b (fx+ off 16)) 0))
+               (and (fx>= (nth 3 text) 16)
+                    (fx= (rd-u32 b off) 335544321) ;; b .+4
+                    (fx= (rd-u32 b (fx+ off 4)) 1409286176) ;; b.eq .+4
+                    (fx= (rd-u32 b (fx+ off 8)) 905969696)))) ;; tbz x0, #0, .+4
+      (progn (print (cat "PASS " tag " static")) 0)
+      (progn (print-err (cat "FAIL " tag ": expected branch displacement +4 and weak ABS64 zero")) 1))))
+
+;; Checks all four weak branch relocations in each mode and executes the EL0 call fixture.
+(def- check-weak-branches-mode ((work str) (mode str) (call str) (jumps str) (addend str)
+                               (req-user bool)) -> i64 (!fs-ro !io !exec)
+  (let* ((call-tag (cat "weak-call-" mode))
+         (jump-tag (cat "weak-jumps-" mode))
+         (addend-tag (cat "weak-call-addend-" mode))
+         (call-out (cat work "/" call-tag ".elf"))
+         (jump-out (cat work "/" jump-tag ".elf"))
+         (call-rc (if (link-a64-fixture mode call-out (list call))
+                    (let* ((static (check-weak-branch-image call-out call-tag t))
+                           (execution (if (and (fx= static 0) (equal mode "el0"))
+                                        (expect-a64-fixture-exit call-out call-tag 0 req-user "static branch checks passed")
+                                        0)))
+                      (fx+ static execution))
+                    1))
+         (jump-rc (if (link-a64-fixture mode jump-out (list jumps))
+                    (check-weak-branch-image jump-out jump-tag nil) 1))
+         (addend-rc (expect-linker-reject mode (cat work "/" addend-tag ".elf") (list addend)
+                      "undefined weak branch requires a zero addend" addend-tag)))
+    (if (fx= (fx+ call-rc (fx+ jump-rc addend-rc)) 0)
+      (progn (print (cat "PASS " addend-tag " rejected")) 0)
+      1)))
+
+;; Assembles real weak branch relocations, including a call with an unsupported addend.
+(def- check-weak-branches ((clang str) (work str) (req-user bool)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((start ".text\n.globl _start\n.weak missing\n_start:\n")
+         (call (assemble-linker-fixture clang work "weak_call"
+                 (cat start "  bl missing\n  mov x0, #0\n  mov x8, #94\n  svc #0\n  .quad missing\n")))
+         (jumps (assemble-linker-fixture clang work "weak_jumps"
+                  (cat start "  b missing\n  b.eq missing\n  tbz x0, #0, missing\n  ret\n")))
+         (addend (assemble-linker-fixture clang work "weak_call_addend" (cat start "  bl missing+4\n  ret\n"))))
+    (cond
+      ((member "" (list call jumps addend)) 1)
+      ((member 1 (list (check-weak-branches-mode work "el0" call jumps addend req-user)
+                       (check-weak-branches-mode work "el1" call jumps addend req-user)))
+       1)
+      (t 0))))
+
+;; Unit-tests imm21 boundaries in the production checker. Both image windows are too small to reach +/-4 GiB.
+(def- check-got-page-range ((work str)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((src (read-file "examples/alien_os/unified_a64/a64_elf_linker.aln"))
+         (probe (cat work "/got_range.aln"))
+         (cases (cat "\n(def xa-cli-main () -> i64 !io\n"
+                     "  (let* ((hi (check-one-rela 8188 4294967296 311))\n"
+                     "         (over (check-one-rela 8188 4294971392 311))\n"
+                     "         (lo (check-one-rela 4294971388 0 311))\n"
+                     "         (under (check-one-rela 4294975484 0 311))\n"
+                     "         (align (check-one-rela 4096 4100 312)))\n"
+                     "    (if (and (equal hi \"\") (equal lo \"\")\n"
+                     "             (s/starts-with over \"R_AARCH64_ADR_GOT_PAGE out of range\")\n"
+                     "             (s/starts-with under \"R_AARCH64_ADR_GOT_PAGE out of range\")\n"
+                     "             (s/starts-with align \"GOT slot misaligned\"))\n"
+                     "      (progn (print \"PASS GOT imm21 limits and slot alignment\") 0)\n"
+                     "      (progn (print-err (str (list hi over lo under align))) 1))))\n"))
+         ;; Replace just the CLI entry name so the probe can call the same private code as the linker.
+         (_ (write-file probe (cat (s/replace-all src "(def xa-cli-main" "(def- original-cli-main") cases)))
+         (r (sh/exec-timeout 60 nil (list "./build/alien-run" "--lib-dir" "lib" probe) "")))
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "PASS GOT imm21 limits and slot alignment"))
+      (progn (print (s/trim (at r 1))) 0)
+      (progn (print-err (cat "FAIL GOT range and slot alignment: " (at r 1) (at r 2))) 1))))
+
+;; Exercises weak/strong resolution, shared slots and page crossing with real ET_REL inputs.
+(def- check-linker-got ((clang str) (work str) (req-user bool)) -> i64 (!fs-ro !fs !io !exec)
+  (let* ((load9 "  adrp x9, :got:target\n  ldr x9, [x9, :got_lo12:target]\n")
+         (body (cat ".text\n.globl _start\n_start:\n" load9
+                    "  b next_page\n  .balign 4096\nnext_page:\n"
+                    "  adrp x10, :got:target\n  ldr x10, [x10, :got_lo12:target]\n"
+                    "  cmp x9, x10\n  mov x0, #255\n  csel x0, x9, x0, eq\n  mov x8, #94\n  svc #0\n"
+                    ".section .rodata,\"a\"\n  .zero 4097\n"))
+         (weak (assemble-linker-fixture clang work "got_weak_ref" (cat ".weak target\n" body)))
+         (strong (assemble-linker-fixture clang work "got_strong_ref" body))
+         (weak-def (assemble-linker-fixture clang work "got_weak_def" ".weak target\n.set target, 17\n"))
+         (strong-def (assemble-linker-fixture clang work "got_strong_def" ".globl target\n.set target, 29\n"))
+         (extra (assemble-linker-fixture clang work "got_extra_ref" (cat ".text\n.weak target\n" load9)))
+         (bad (assemble-linker-fixture clang work "got_bad_place"
+                (cat ".text\n.globl _start\n_start:\n  nop\n  .byte 0\n" load9)))
+         (addend (assemble-linker-fixture clang work "got_bad_addend"
+                   (cat ".text\n.globl _start\n.weak target\n_start:\n"
+                        "  .inst 0x90000009\n  .reloc _start, R_AARCH64_ADR_GOT_PAGE, target+8\n"))))
+    (if (or (equal weak "") (equal strong "") (equal weak-def "") (equal strong-def "")
+            (equal extra "") (equal bad "") (equal addend "")) 1
+      (let ((results
+              (list (expect-got-value work "weak-undefined-shared-page-boundary" (list weak extra) 0 req-user)
+                    (expect-got-value work "weak-defined-after-reference" (list weak weak-def) 17 req-user)
+                    (expect-got-value work "weak-defined-before-reference" (list weak-def weak) 17 req-user)
+                    (expect-got-value work "strong-wins-before-weak" (list weak strong-def weak-def) 29 req-user)
+                    (expect-got-value work "strong-wins-after-weak" (list weak weak-def strong-def) 29 req-user)
+                    (expect-got-reject work "strong-undefined" (list strong) "undefined symbol: target")
+                    (expect-got-reject work "strong-undefined-after-weak" (list extra strong) "undefined symbol: target")
+                    (expect-got-reject work "strong-undefined-before-weak" (list strong extra) "undefined symbol: target")
+                    (expect-got-reject work "misaligned-instruction" (list bad strong-def) "instruction relocation misaligned")
+                    (expect-got-reject work "nonzero-addend" (list addend) "GOT relocation requires a zero addend")
+                    (check-got-page-range work)
+                    (check-extra-got-fixtures clang work body load9 strong-def))))
+        (if (member 1 results) 1 0)))))
+
 ;; Verifies a64_elf_linker.aln rejects out-of-range R_AARCH64_PREL32 (type 261) instead of truncating.
 (def- check-linker-prel32-range ((clang str) (work str)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((src (cat work "/neg_prel32.S"))
@@ -1056,7 +1269,7 @@
 ;; + REAL a64_hal_leaves.o + REAL a64_tier2_leaves.o + REAL mldsa65-leaf.a64.o using ld.lld/GNU ld
 ;; when available or pure-Alien a64_elf_linker.aln (--mode el1), verifying 64/64 Tier-2 + 20/20 ML-DSA-65
 ;; SHA-256 provenance, 13/13 HW-HAL leaves, Class (b) absent, high-half entry VMA, and 0 FP/SIMD insns.
-(def- check-tier2-elf-link-prov ((clang str) (work str) (pmap (map str str)) (req-qemu bool)) -> i64 (!fs-ro !fs !io !exec)
+(def- check-tier2-elf-link-prov ((clang str) (work str) (pmap (map str str)) (req-user bool)) -> i64 (!fs-ro !fs !io !exec)
   (let* ((ld (find-a64-linker clang))
          (hal-dir (cat work "/hal"))
          (hal-o (cat hal-dir "/a64_hal_leaves.o"))
@@ -1089,8 +1302,7 @@
                     (list (car ld) "-static" "-T" "examples/alien_os/unified_a64/linker_a64.ld"
                           (cat work "/entry_a64.S.o") (cat work "/boot_a64.als.o")
                           hal-o (cat work "/a64_tier2_leaves.o") pq-o
-                          "-o" out-elf) ""))))
-         (_ req-qemu))
+                          "-o" out-elf) "")))))
     (if (not (fx= (at r-ld 0) 0))
       (progn (print-err (cat "FAIL A64-T1b ZERO-STUB unified_a64_full.elf link (" linker-label "):\n" (at r-ld 2))) 1)
       (let* ((eb (read-file out-elf))
@@ -1124,6 +1336,8 @@
           ((not (fx= (verify-bootinfo-nonoverlap eb) 0)) 1)
           ((not (dispatch/check-boot work ld)) 1)
           ((not (fx= (check-linker-prel32-range clang work) 0)) 1)
+          ((not (fx= (check-linker-got clang work req-user) 0)) 1)
+          ((not (fx= (check-weak-branches clang work req-user) 0)) 1)
           (t
            (print (cat "PASS A64-T1b ZERO-STUB unified_a64_full.elf (" linker-label ", " (str (len eb)) " B): "
                        (str (len exp)) "/" (str (len exp)) " Tier-2 + "
@@ -1134,7 +1348,7 @@
 ;; Compiles every Tier-2 freestanding AArch64 kernel source + a64_tier2_leaves.S with clang, verifies
 ;; EM_AARCH64 (183), real .symtab/.text per-symbol SHA-256 provenance of all 64 leaves against the receipt,
 ;; strict absence of Class (b) elf_hdr_check, and optional linked unified_a64.elf provenance.
-(def- check-tier2-compile ((work str) (pmap (map str str)) (req-user bool) (req-qemu bool)) -> i64 (!fs-ro !fs !io !exec)
+(def- check-tier2-compile ((work str) (pmap (map str str)) (req-user bool)) -> i64 (!fs-ro !fs !io !exec)
   (let ((clang (sh/which "clang")))
     (if (null clang)
       (if req-user
@@ -1166,7 +1380,7 @@
                    (print (cat "PASS A64-T1b Tier-2 a64_tier2_leaves.o: EM_AARCH64 (183), "
                                (str (len exp)) "/" (str (len exp))
                                " .text symtab slices SHA-256 == receipt, Class (b) elf_hdr_check excluded"))
-                   (check-tier2-elf-link-prov clang work pmap req-qemu)))))))))))
+                   (check-tier2-elf-link-prov clang work pmap req-user)))))))))))
 
 ;; Flips bit 0 at byte offset pos inside string b.
 (def- flip-byte-at ((b str) (pos i64)) -> str
@@ -1893,7 +2107,7 @@
                  (let* ((q-rc (run-tier1-qemu-parity work q-list req-user))
                         (t2-map (if (fx= q-rc 0) (verify-tier2-provenance work) (map)))
                         (hal-rc (if (fx> (len t2-map) 0) (emit-real-hal-leaves work) 1))
-                        (t2c-rc (if (fx= hal-rc 0) (check-tier2-compile work t2-map req-user req-qemu) 1))
+                        (t2c-rc (if (fx= hal-rc 0) (check-tier2-compile work t2-map req-user) 1))
                         (hu-rc (if (fx= t2c-rc 0) (run-tier2-host-unit-harness work) 1))
                         (live-rc (if (fx= hu-rc 0) (run-live-qemu-a64-boot work req-qemu) 1))
                         (pk-rc (if (fx= live-rc 0) (check-a64-packer-gate work) 1)))
