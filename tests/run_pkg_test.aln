@@ -4232,8 +4232,12 @@
       ("sjson-escapes" "sjson-unicode" "json-escapes" "json-unique-unicode" "jsonl-escapes" "jsonrpc-escapes" "lsp-escapes" "lsp-unicode"
         "lsp-reader-escapes" "sjson-encode" "sjson-encode-pretty" "sjson-json-escape" "json-quote-str" "json-stringify" "json-invalid-key"
         "lsp-json-quote" "lsp-json-encode" "jsonrpc-encode-result") "JSON_MEM_OK" (mem 100663296 2147483648 0) (o1 o2))
-    (rat run-peak-live-cases-rt "json_mem skewed-first-element & DAG-wrap presize (GC64K)" "tests/stdlib/formats/json/json_mem_test.aln" ("--caps" "none")
-      ("sjson-encode-skewed" "json-stringify-skewed" "sjson-encode-dag-wrap" "json-stringify-dag-wrap") "JSON_MEM_OK" (mem 100663296 536870912 0)
+    (rat run-peak-live-cases-rt "json_mem skewed-first-element & DAG-wrap presize, long escaped keys (GC64K)" "tests/stdlib/formats/json/json_mem_test.aln" ("--caps" "none")
+      ("sjson-encode-skewed" "json-stringify-skewed" "sjson-encode-dag-wrap" "json-stringify-dag-wrap"
+        (pair "sjson-long-key" (mem 100663296 160000000 0)) (pair "sjson-many-long-keys" (mem 100663296 160000000 0))
+        (pair "sjson-nested-long-keys" (mem 100663296 30000000 0))
+        (pair "sjson-sibling-long-keys" (mem 100663296 30000000 0)))
+      "JSON_MEM_OK" (mem 100663296 536870912 0)
       (o1gc o2gc))
     (rat run-peak-live-cases "sse_mem" "tests/stdlib/net/sse_mem_test.aln" ("--caps" "none")
       ("ff-events" "alt-events" "ff-chunk" "ff-line" "held-tail" "data-lines" "data-empty" "chunk-lines") "SSE_MEM_OK" (mem 100663296 1073741824 0)

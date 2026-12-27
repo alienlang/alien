@@ -424,6 +424,136 @@
          (_75 (assert-eq "jget-vec-miss" (j/jget-vec jm "m" nil) nil)))
     'sjson-ok))
 
+;; Checks that every (text . expected-encoding) row decodes and encodes back to the expected compact JSON.
+(def- check-json-rows (name rows)
+  (if (null rows)
+    t
+    (let ((r (j/decode (car (car rows)))))
+      (progn
+        (assert-eq (cat name " " (car (car rows))) (if (eq (car r) 'ok) (j/encode (cdr r)) (cdr r)) (cdr (car rows)))
+        (check-json-rows name (cdr rows))))))
+
+;; Builds n records with a short key, an escaped key, a non-ASCII key and a value of each scalar shape.
+(def- json-recs (i n acc)
+  (if (fx>= i n)
+    acc
+    (json-recs (fx+ i 1) n (put acc i (map "id" i "q\"k" (cat "v" (str i)) (cat (bytes-byte 195) (bytes-byte 169)) (j/json-true) "sub" (map "x" 1.5))))))
+
+;; Joins the compact or pretty text of records i..n of json-recs, as the expected output of the shaped emitters.
+(def- recs-text (i n pretty acc)
+  (if (fx>= i n)
+    acc
+    (recs-text (fx+ i 1) n pretty
+      (cat acc (if (fx= i 0) "" ",")
+        (if pretty
+          (cat "\n  {\n    \"id\": " (str i) ",\n    \"q\\\"k\": \"v" (str i) "\",\n    \"sub\": {\n      \"x\": 1.5\n    },\n    \""
+               (bytes-byte 195) (bytes-byte 169) "\": true\n  }")
+          (cat "{\"id\":" (str i) ",\"q\\\"k\":\"v" (str i) "\",\"sub\":{\"x\":1.5},\"" (bytes-byte 195) (bytes-byte 169) "\":true}"))))))
+
+;; Compares shaped arrays of 1..40 records with independently joined text, in both encodings.
+(def- check-recs (n)
+  (if (fx> n 40)
+    t
+    (let ((v (json-recs 0 n (vec-make n nil))))
+      (progn
+        (assert-eq (cat "recs compact " (str n)) (j/encode v) (cat "[" (recs-text 0 n nil "") "]"))
+        (assert-eq (cat "recs pretty " (str n)) (j/encode-pretty v) (cat "[" (recs-text 0 n t "") "\n]"))
+        (check-recs (fx+ n 1))))))
+
+;; Checks n copies of v in both encodings against n copies of its compact text c and its pretty text p inside an array.
+(def- check-copies (name n v c p)
+  (let ((arr (vec-make n v)))
+    (progn
+      (assert-eq (cat "compact " name) (j/encode arr) (cat "[" c (s/repeat (cat "," c) (fx- n 1)) "]"))
+      (assert-eq (cat "pretty " name) (j/encode-pretty arr) (cat "[\n  " p (s/repeat (cat ",\n  " p) (fx- n 1)) "\n]"))
+      (assert-eq (cat "decode " name) (j/decode (j/encode arr)) (cons 'ok arr)))))
+
+;; Checks n maps {key: {key: 1}} whose key repeats u, escaped as esc, k times, for k on each side of the shape's prefix
+;; limit; the nested key never has room left for a prefix.
+(def- check-long-key (n u esc k)
+  (let ((key (s/repeat u k)) (e (cat "\"" (s/repeat esc k) "\":")))
+    (check-copies (cat (str n) " keys of " (str k) " " esc) n (map key (map key 1))
+      (cat "{" e "{" e "1}}") (cat "{\n    " e " {\n      " e " 1\n    }\n  }"))))
+
+;; Wraps v in d one-element arrays.
+(def- nest-vec (d v)
+  (if (fx<= d 0) v (nest-vec (fx- d 1) (vec v))))
+
+;; Checks 3 records with a quoted key where the middle one has a different key, and a one-key map inside 16 arrays.
+(def- check-shape-misses ()
+  (let* ((a (map "q\"k" 1)) (nest (s/repeat "[" 16)) (end (s/repeat "]" 16)))
+    (progn
+      (assert-eq "mixed keys compact" (j/encode (vec a (map "q\"z" 2) a)) "[{\"q\\\"k\":1},{\"q\\\"z\":2},{\"q\\\"k\":1}]")
+      (assert-eq "mixed keys pretty" (j/encode-pretty (vec a (map "q\"z" 2) a))
+        "[\n  {\n    \"q\\\"k\": 1\n  },\n  {\n    \"q\\\"z\": 2\n  },\n  {\n    \"q\\\"k\": 1\n  }\n]")
+      (assert-eq "map in 16 arrays compact" (j/encode (nest-vec 16 a)) (cat nest "{\"q\\\"k\":1}" end))
+      (assert-eq "map in 16 arrays pretty" (j/encode-pretty (nest-vec 16 a))
+        (s/replace-all (nest-pretty 16 0) "7" (cat "{\n" (s/repeat "  " 17) "\"q\\\"k\": 1\n" (s/repeat "  " 16) "}"))))))
+
+;; Checks 3 two-key records that share their first key while the middle one has a different second key.
+(def- check-second-key-miss ()
+  (let ((v (vec (map "a" 1 "b" 2) (map "a" 3 "c" 4) (map "a" 5 "b" 6))))
+    (progn
+      (assert-eq "second key differs compact" (j/encode v) "[{\"a\":1,\"b\":2},{\"a\":3,\"c\":4},{\"a\":5,\"b\":6}]")
+      (assert-eq "second key differs pretty" (j/encode-pretty v)
+        "[\n  {\n    \"a\": 1,\n    \"b\": 2\n  },\n  {\n    \"a\": 3,\n    \"c\": 4\n  },\n  {\n    \"a\": 5,\n    \"b\": 6\n  }\n]"))))
+
+;; Pretty text of d nested one-element arrays around 7, for every indentation push size and the deep encoder.
+(def- nest-pretty (d i)
+  (if (fx>= i d)
+    "7"
+    (cat "[\n" (s/repeat "  " (fx+ i 1)) (nest-pretty d (fx+ i 1)) "\n" (s/repeat "  " i) "]")))
+
+;; Compares pretty nesting at each depth 1..70.
+(def- check-nest (d v)
+  (if (fx> d 70)
+    t
+    (progn (assert-eq (cat "pretty depth " (str d)) (j/encode-pretty v) (nest-pretty d 0)) (check-nest (fx+ d 1) (vec v)))))
+
+;; Checks each byte in each lane of a \uXXXX escape against the hex digit set.
+(def- check-hex-lanes (i)
+  (if (fx>= i 1024)
+    t
+    (let* ((b (fxand i 255))
+           (lane (fxshr i 8))
+           (hex (cat (sub "00e9" 0 lane) (bytes-byte b) (sub "00e9" (fx+ lane 1) 4)))
+           (ok (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+           (r (j/decode (cat "\"\\u" hex "\""))))
+      (progn
+        (assert-eq (cat "hex lane " (str lane) " byte " (str b)) (eq (car r) 'ok) ok)
+        (check-hex-lanes (fx+ i 1))))))
+
+;; Verifies the sjson number, escape, indentation and shaped-map fast paths against independent expectations.
+(def- test-sjson-fast-paths ()
+  (let* ((_1 (check-json-rows "num"
+               '(("[0,-0,7,-7,12,-123]" . "[0,0,7,-7,12,-123]") ("-0.0" . "-0.0") ("[-0e5,-0.0e-3,0e9]" . "[-0.0,-0.0,0.0]")
+                 ("-1152921504606846976" . "-1152921504606846976") ("-1152921504606846977" . "-1152921504606846977")
+                 ("[1152921504606846975,1152921504606846976]" . "[1152921504606846975,1152921504606846976]")
+                 ("[999999999999999999,-1234567890123456789]" . "[999999999999999999,-1234567890123456789]")
+                 ("[1e0,1e+2,2E-2,12e-1,-5e3]" . "[1.0,100.0,0.02,1.2,-5000.0]") ("1.234e-05" . "1.234e-5")
+                 ("[0.1e1,3.25e2,123.456e-3]" . "[1.0,325.0,0.123456]") ("[1e15,1e16,1e-15,1e-16]" . "[1.0e+15,1.0e+16,1.0e-15,1.0e-16]")
+                 ("9007199254740991e1" . "9.00719925474099e+16") ("9007199254740993e1" . "9.007199254740994e+16")
+                 ("0.1234567890123456789" . "0.12345678901234568") ("-0.30000000000000004" . "-0.30000000000000004")
+                 ("1e0001" . "10.0") ("[5e-324,1.7976931348623157e308]" . "[5.0e-324,1.7976931348623157e+308]"))))
+         (_2 (check-json-rows "num-err"
+               '(("[-01]" . "sjson: leading zero not allowed at offset 2") ("00" . "sjson: leading zero not allowed at offset 0")
+                 ("[1.e5]" . "sjson: expected digit after decimal point at offset 3")
+                 ("[-1e]" . "sjson: expected digit in exponent at offset 4") ("[-12e+x]" . "sjson: expected digit in exponent at offset 6")
+                 ("[-1e999]" . "sjson: number overflows f64 range at offset 1") ("-x" . "sjson: expected digit in number at offset 1"))))
+         (_3 (check-json-rows "esc-err"
+               '(("\"\\ud83d\\u12g4\"" . "sjson: invalid low surrogate at offset 7") ("\"a\\ud83d\"" . "sjson: lone high surrogate at offset 2")
+                 ("\"\\udE00\"" . "sjson: lone low surrogate at offset 1") ("\"\\u12\"" . "sjson: invalid \\uXXXX escape at offset 1"))))
+         (_4 (check-hex-lanes 0))
+         (_5 (check-recs 1))
+         (_6 (check-nest 1 (vec 7)))
+         (b1 (bytes-byte 1))
+         (_7 (list (check-long-key 3 b1 "\\u0001" 1013) (check-long-key 3 b1 "\\u0001" 1014) (check-long-key 32 b1 "\\u0001" 10912)
+                   (check-long-key 32 b1 "\\u0001" 10913) (check-long-key 3 "k" "k" 6080) (check-long-key 3 "k" "k" 6081)
+                   (check-long-key 32 "k" "k" 65472) (check-long-key 32 "k" "k" 65473)))
+         (_8 (check-shape-misses))
+         (_9 (check-second-key-miss)))
+    'sjson-fast-ok))
+
 ;; Verifies cli result helpers, declarative argument parsing, strict errors, and usage formatting.
 (def- test-cli ()
   (let* ((specs (list (list "jobs" 'pos-int "-j" 4 "Parallel worker count")
@@ -729,6 +859,7 @@
           (test-str-basic)
           (test-str-fmt-sort-hex)
           (test-sjson)
+          (test-sjson-fast-paths)
           (test-cli)
           (test-wave1-sjson)
           (test-wave1-str)
