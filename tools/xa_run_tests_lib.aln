@@ -479,7 +479,9 @@
       "tests/ml_mobile/speech/common.aln"
       "tests/ml_mobile/speech/cases_a.aln"
       "tests/ml_mobile/speech/cases_b.aln"
-      "tests/ml_mobile/speech/cases_c.aln"))
+      "tests/ml_mobile/speech/cases_c.aln"
+      "tests/db_mobile/c_core_runner/c_core_suite_build.aln" "tests/db_mobile/c_core_runner/c_core_suite_store.aln"
+      "tests/db_mobile/c_core_runner/c_core_suite_leaf.aln" "tests/db_mobile/c_core_runner/c_core_suite_native.aln"))
 
   ;; Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
   (def xrt-fmt-check-test-files () -> (list str)
