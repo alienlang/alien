@@ -576,6 +576,21 @@
            ((res/Err m) (res/Err m))
            ((res/Ok pr) (res/Ok (cons (mb-drop-marked cands (car pr) nil) (cdr pr)))))))))
 
+  ;; Queue candidates by committer date; clock skew can make the paint loop reach an older base before a newer one.
+  (def- mb-queue-cands ((cands (list str)) (metas (map str obj/GitCommitMeta)) (heap PQHeap) (ctr i64)) -> PQHeap
+    (if (null cands)
+      heap
+      (let ((cm (get metas (car cands))))
+        (mb-queue-cands (cdr cands) metas
+                        (if (null cm) heap (pq-push heap (make-pqitem (obj/gitcommitmeta-committer-time cm) ctr cm)))
+                        (fx+ ctr 1)))))
+
+  ;; Drain heap into a list of commit OIDs, newest first and FIFO within one timestamp.
+  (def- pq-drain-oids ((heap PQHeap) (acc (list str))) -> (list str)
+    (match heap
+      ((PQEmpty) (reverse acc))
+      ((PQNode _ top l r) (pq-drain-oids (pq-merge l r) (cons (obj/gitcommitmeta-oid (pqitem-meta top)) acc)))))
+
   ;; Compute all lowest common ancestors (merge-bases) of oid-a and oid-b in descending committer-date order.
   (def (merge-base-with s !e)
     ((st s) (oid-a str) (oid-b str) (lim obj/GitLimits)
@@ -604,7 +619,9 @@
                 (match (mb-loop st2 h0 fl0 op0 mt0 nil 2 0 max-steps loader)
                   ((res/Err m) (res/Err m))
                   ((res/Ok r3)
-                   (mb-remove-redundant (at r3 2) (at r3 0) (at r3 1) max-steps loader)))))))))))
+                   (mb-remove-redundant (at r3 2)
+                                        (pq-drain-oids (mb-queue-cands (at r3 0) (at r3 1) (PQEmpty) 0) nil)
+                                        (at r3 1) max-steps loader)))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Tree Listing (`ls-tree` and `ls-tree -r`) and Tree-to-Tree Diff
