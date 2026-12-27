@@ -419,6 +419,100 @@
       (check (is-git-err? (g/idx-parse (cat (sub idx-raw 0 (fx- (len idx-raw) 1)) "X"))) "idx bad checksum")
       (check (is-git-err? (g/pack-parse-header (cat (sub pack-raw 0 (fx- (len pack-raw) 1)) "X"))) "pack bad checksum"))))
 
+;; Vary the seven bytes after 255 to control the hash independently of the row ordinal.
+(def- prefixed-offset-oid ((prefix str) (i i64)) -> str
+  (let* (((sb !strbuf) (strbuf-push-byte! (strbuf-new 20) 255))
+         ((sb !strbuf) (strbuf-push-str! sb prefix))
+         ((sb !strbuf) (push-be32 sb i)))
+    (strbuf-to-str (strbuf-push-str! sb "end-tail"))))
+
+;; Keep the first eight bytes fixed so these OIDs share both bucket and tag.
+(def- large-offset-oid ((i i64)) -> str
+  (prefixed-offset-oid "abcdefg" i))
+
+;; These sorted prefixes all hash to bucket 106 in the 128-slot table, with tags 970, 938, 1382 and 1268.
+;; Rows 3 through 63 share the fourth tag, so finding the last row still requires a full OID comparison.
+(def- mixed-tag-offset-oid ((i i64)) -> str
+  (prefixed-offset-oid (cond ((fx= i 0) "aacdefg") ((fx= i 1) "jtcdefg") ((fx= i 2) "ktcdefg") (t "nhcdefg")) i))
+
+;; Set independent high and low words for every slot in the 64-bit table.
+(def- large-offset-rows ((n i64) (mixed-tags bool) (rows (list (tuple str i64 i64)))) -> (list (tuple str i64 i64))
+  (if (fx= n 0) rows
+    (let* ((i (fx- n 1))
+           (oid (if mixed-tags (mixed-tag-offset-oid i) (large-offset-oid i)))
+           (off (if (fx= i 0) 1152921504606846975 (fx+ 2147483648 (fx* i 4294967297)))))
+      (large-offset-rows i mixed-tags (cons (vec oid 0 off) rows)))))
+
+;; Parse an index whose 64 colliders all fit within one probe chain (ht-complete).
+(def- complete-collision-idx ((mixed-tags bool)) -> pk/GitIdx
+  (match (pk/idx-parse (build-idx-v2 (large-offset-rows 64 mixed-tags nil) (large-offset-oid 0) t))
+    ((res/Ok idx) idx)
+    ((res/Err m) (error m))))
+
+;; Compare both lookup APIs with the expected row and byte offset in the same-tag chain.
+(def- check-same-tag-row ((idx pk/GitIdx) (i i64) (off i64)) -> bool
+  (let ((oid (large-offset-oid i)))
+    (and (check (equal (pk/idx-find-index idx oid) (res/Ok (res/Some i))) (cat "same-tag index at probe " (str i)))
+         (check (equal (pk/idx-find-offset idx oid) (res/Ok (res/Some off))) (cat "same-tag offset at probe " (str i))))))
+
+;; A complete same-tag chain must return its last entry at probe 63 (the 64th probe), not miss.
+(def- test-complete-same-tag-probes () -> bool
+  (let ((idx (complete-collision-idx nil)))
+    (and (check-same-tag-row idx 0 1152921504606846975)
+         (check-same-tag-row idx 1 6442450945)
+         (check-same-tag-row idx 62 268435456062)
+         (check-same-tag-row idx 63 272730423359))))
+
+;; The second and third packed hits must use their own 64-bit offsets, not the bucket's first row.
+;; Three mismatched tags must resume probing at slot 3 and reach slot 63 on the last step.
+(def- test-complete-mixed-tag-probes () -> bool
+  (let ((idx (complete-collision-idx t)))
+    (and
+      (check (equal (pk/idx-find-offset idx (mixed-tag-offset-oid 1)) (res/Ok (res/Some 6442450945))) "mixed-tag offset at probe 1")
+      (check (equal (pk/idx-find-offset idx (mixed-tag-offset-oid 2)) (res/Ok (res/Some 10737418242))) "mixed-tag offset at probe 2")
+      (check (equal (pk/idx-find-offset idx (mixed-tag-offset-oid 3)) (res/Ok (res/Some 15032385539))) "mixed-tag offset at probe 3")
+      (check (equal (pk/idx-find-offset idx (mixed-tag-offset-oid 63)) (res/Ok (res/Some 272730423359))) "mixed-tag offset at probe 63"))))
+
+;; Replace one word in a fixture without changing its extent or fanout.
+(def- idx-replace-u32 ((raw str) (p i64) (word i64)) -> str
+  (cat (sub raw 0 p) (strbuf-to-str (push-be32 (strbuf-new 4) word)) (sub raw (fx+ p 4) (len raw))))
+
+;; Check both lookup APIs against packed hits, collided probes and the fanout fallback.
+(def- test-packed-large-offsets () -> bool
+  (let* ((n 70)
+         (oid (large-offset-oid 0))
+         (raw (build-idx-v2 (large-offset-rows n nil nil) oid t))
+         (lim (obj/fast-limits))
+         (idx64 (fx+ 1032 (fx* n 28)))
+         (idx32 (fx+ 1032 (fx* n 24)))
+         (parsed (lambda ((s str)) -> pk/GitIdx
+                   (match (pk/idx-parse-with s lim) ((res/Ok idx) idx) ((res/Err m) (error m)))))
+         (idx (funcall parsed raw))
+         (mixed (funcall parsed (idx-replace-u32 raw idx32 2147483647)))
+         (bad-slot (funcall parsed (idx-replace-u32 raw idx32 (fx+ 2147483648 n))))
+         (overflow (funcall parsed (idx-replace-u32 raw idx64 268435456)))
+         (out-of-range (res/Err "git: idx 64-bit offset index out of range"))
+         (too-wide (res/Err "git: idx 64-bit offset overflow")))
+    (and
+      (check (and (fx= (len oid) 20) (fx= (byte oid 0) 255) (fx= (byte oid 1) 97)) "large offset raw oid")
+      (check (equal (pk/idx-find-offset idx oid) (res/Ok (res/Some 1152921504606846975))) "large offset first packed hit")
+      (check (equal (pk/idx-find-offset idx (large-offset-oid 2)) (res/Ok (res/Some 10737418242))) "large offset third probe")
+      (check (equal (pk/idx-find-offset idx (large-offset-oid 9)) (res/Ok (res/Some 40802189321))) "large offset collided tag")
+      (check (equal (pk/idx-find-offset idx (large-offset-oid 69)) (res/Ok (res/Some 298500227141))) "large offset fanout fallback")
+      (check (equal (pk/idx-find-offset idx (large-offset-oid n)) (res/Ok (res/None))) "large offset missing key")
+      ;; The incomplete 256-slot table fills buckets 180..243; this absent OID starts at empty bucket 51.
+      (check (equal (pk/idx-find-offset idx (prefixed-offset-oid "bbcdefg" 0)) (res/Ok (res/None)))
+             "incomplete index miss at empty bucket")
+      (check (equal (pk/idx-find-offset idx (idx-replace-u32 oid 16 0)) (res/Ok (res/None))) "packed hit must match final four bytes")
+      (check (equal (pk/idx-find-index idx (large-offset-oid 9)) (res/Ok (res/Some 9))) "index ordinal after collided tags")
+      (check (equal (pk/idx-find-index idx (large-offset-oid 69)) (res/Ok (res/Some 69))) "index ordinal after probe exhaustion")
+      (check (equal (pk/idx-offset-at idx 0) (res/Ok 1152921504606846975)) "large offset largest fixnum")
+      (check (equal (pk/idx-find-offset mixed oid) (res/Ok (res/Some 2147483647))) "packed 32-bit offset boundary")
+      (check (equal (pk/idx-find-offset bad-slot oid) out-of-range) "packed offset table index out of range")
+      (check (equal (pk/idx-offset-at bad-slot 0) out-of-range) "ordinal offset table index out of range")
+      (check (equal (pk/idx-find-offset overflow oid) too-wide) "packed 64-bit offset overflow")
+      (check (equal (pk/idx-offset-at overflow 0) too-wide) "ordinal 64-bit offset overflow"))))
+
 ;; ---------------------------------------------------------------------------
 ;; 4. Synthetic DIRC Index v2 and v3 Tests
 ;; ---------------------------------------------------------------------------
@@ -1267,6 +1361,9 @@
   (if (and (test-sha1-and-loose)
            (test-obj-parsers)
            (test-pack-and-delta)
+           (test-complete-same-tag-probes)
+           (test-complete-mixed-tag-probes)
+           (test-packed-large-offsets)
            (test-index-parser)
            (test-revwalk-and-diff)
            (test-review-regressions)
