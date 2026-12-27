@@ -273,10 +273,33 @@
 
   ;; Wake-lock list operations and window-bound cumulative app hold budget helpers.
   (def- valid-ts? ((cur-ms i64) (ts i64)) -> bool (and (fx>= ts 0) (fx>= ts cur-ms) (fx<= ts (MAX-TS-MS))))
-  (def- expire-locks ((xs (list WakeLock)) (now-ms i64) (acc (list WakeLock))) -> (list WakeLock)
+  ;; Copy xs without the locks that have expired at now-ms.
+  (def- expire-locks-loop ((xs (list WakeLock)) (now-ms i64) (acc (list WakeLock))) -> (list WakeLock)
     (cond ((null xs) (reverse acc))
-          ((fx>= now-ms (wakelock-expires-ms (car xs))) (expire-locks (cdr xs) now-ms acc))
-          (t (expire-locks (cdr xs) now-ms (cons (car xs) acc)))))
+          ((fx>= now-ms (wakelock-expires-ms (car xs))) (expire-locks-loop (cdr xs) now-ms acc))
+          (t (expire-locks-loop (cdr xs) now-ms (cons (car xs) acc)))))
+  ;; Live locks at now-ms. The list is shared unchanged unless scan, a suffix of xs, reaches an expired lock.
+  (def- expire-locks ((xs (list WakeLock)) (now-ms i64) (scan (list WakeLock))) -> (list WakeLock)
+    (cond ((null scan) xs)
+          ((fx>= now-ms (wakelock-expires-ms (car scan))) (expire-locks-loop xs now-ms nil))
+          (t (expire-locks xs now-ms (cdr scan)))))
+  ;; Unexpired wake-locks of st at now-ms.
+  (def- live-locks ((st PowerThermalState) (now-ms i64)) -> (list WakeLock)
+    (expire-locks (powerthermalstate-wakelocks st) now-ms (powerthermalstate-wakelocks st)))
+  ;; Replace power state, lock fence, clocks and wake-locks in one copy.
+  (def- with-step ((st PowerThermalState) (ps i64) (now-ms i64) (act-ms i64)
+                   (locks (list WakeLock))) -> PowerThermalState
+    (make-PowerThermalState ps (powerthermalstate-thermal-zone st) (powerthermalstate-soc-bp st)
+      (powerthermalstate-voltage-mv st) (powerthermalstate-temp-mc st) (powerthermalstate-charging st)
+      (powerthermalstate-sensor-fault-inhibit st) (powerthermalstate-user-low-power st)
+      (powerthermalstate-auto-low-power st)
+      (or (powerthermalstate-device-locked st) (fx>= ps 3) (fx>= (powerthermalstate-power-state st) 3))
+      (powerthermalstate-crit-temp-streak st) (powerthermalstate-crit-soc-streak st)
+      (powerthermalstate-crit-uv-streak st) (powerthermalstate-crit-ov-streak st) now-ms
+      (powerthermalstate-last-temp-telemetry-ms st) (powerthermalstate-last-batt-telemetry-ms st)
+      (powerthermalstate-wakelock-now-ms st) act-ms (powerthermalstate-next-lock-id st)
+      (powerthermalstate-budget-epoch st) locks (powerthermalstate-wakelock-budgets st)
+      (powerthermalstate-override-count st) (powerthermalstate-broker-tag st)))
   (def- filter-sys-locks ((xs (list WakeLock)) (want-sys? bool) (acc (list WakeLock))) -> (list WakeLock)
     (cond ((null xs) (reverse acc))
           ((equal (wakelock-is-system (car xs)) want-sys?)
@@ -382,7 +405,7 @@
              (fx> (fx- now-ms last-tick) (fx- cap ttl-ms))) (make-PtResult st 6 0))
         ((pt-critical-condition? st) (make-PtResult st 10 0))
         ((fx>= (powerthermalstate-next-lock-id st) (MAX-ID)) (make-PtResult st 17 0))
-        (t (let* ((live (expire-locks (powerthermalstate-wakelocks st) now-ms nil))
+        (t (let* ((live (live-locks st now-ms))
                   (bep (powerthermalstate-budget-epoch st))
                   (raw-b (powerthermalstate-wakelock-budgets st))
                   (ex-b (find-budget raw-b owner-app))
@@ -414,7 +437,7 @@
         ((or (fx<= ttl-ms 0) (fx> ttl-ms cap) (fx> ttl-ms (fx- (MAX-TS-MS) now-ms))
              (fx> (fx- now-ms last-tick) (fx- cap ttl-ms))) (make-PtResult st 6 0))
         ((fx>= (powerthermalstate-next-lock-id st) (MAX-ID)) (make-PtResult st 17 0))
-        (t (let ((live (expire-locks (powerthermalstate-wakelocks st) now-ms nil)))
+        (t (let ((live (live-locks st now-ms)))
              (if (fx>= (len live) (MAX-WAKELOCKS)) (make-PtResult st 7 0)
                (let* ((lid (powerthermalstate-next-lock-id st))
                       (wl (make-WakeLock lid sys-owner tag t now-ms (fx+ now-ms ttl-ms)
@@ -489,7 +512,7 @@
            (already-shut? (fx= (powerthermalstate-power-state st) 4))
            (next-sensor-inhibit (cond (sensor-charge-inhibit? t) ((fx= err-code 0) nil)
                                       (t (powerthermalstate-sensor-fault-inhibit st))))
-           (live (expire-locks (powerthermalstate-wakelocks st) now-ms nil))
+           (live (live-locks st now-ms))
            (next-temp (if temp-ok? (min-i64 temp-mc (THERM-EXTREME-MAX-MC)) (powerthermalstate-temp-mc st)))
            (next-zone (cond (temp-extreme? 3)
                             (temp-normal-ok? (pt-thermal-step (powerthermalstate-thermal-zone st) temp-mc))
@@ -570,31 +593,17 @@
   (def pt-tick ((st PowerThermalState) (now-ms i64)) -> PtResult
     (if (not (valid-ts? (powerthermalstate-now-ms st) now-ms))
       (make-PtResult st 1 0)
-      (let* ((live (expire-locks (powerthermalstate-wakelocks st) now-ms nil))
+      (let* ((live (live-locks st now-ms))
              (next-ps (next-idle-power-state (powerthermalstate-power-state st)
                         (fx- now-ms (powerthermalstate-last-activity-ms st))
-                        (not (null live)) (has-system-lock? live)))
-             (st1 (powerthermalstate-with-wakelocks
-                    (powerthermalstate-with-now-ms
-                      (powerthermalstate-with-device-locked
-                        (powerthermalstate-with-power-state st next-ps)
-                        (or (powerthermalstate-device-locked st) (fx>= next-ps 3)))
-                      now-ms) live)))
-        (make-PtResult st1 0 0))))
+                        (not (null live)) (has-system-lock? live))))
+        (make-PtResult (with-step st next-ps now-ms (powerthermalstate-last-activity-ms st) live) 0 0))))
   (def pt-on-user-activity ((st PowerThermalState) (now-ms i64)) -> PtResult
     (cond
       ((not (valid-ts? (powerthermalstate-now-ms st) now-ms)) (make-PtResult st 1 0))
       ((fx= (powerthermalstate-power-state st) 4) (make-PtResult st 12 0))
       ((pt-critical-condition? st) (make-PtResult st 10 0))
-      (t (let ((live (expire-locks (powerthermalstate-wakelocks st) now-ms nil)))
-           (make-PtResult
-             (powerthermalstate-with-wakelocks
-               (powerthermalstate-with-last-activity-ms
-                 (powerthermalstate-with-now-ms
-                   (powerthermalstate-with-device-locked
-                     (powerthermalstate-with-power-state st 0)
-                     (or (powerthermalstate-device-locked st) (fx>= (powerthermalstate-power-state st) 3)))
-                   now-ms) now-ms) live) 0 0)))))
+      (t (make-PtResult (with-step st 0 now-ms now-ms (live-locks st now-ms)) 0 0))))
   (def pt-set-user-low-power ((st PowerThermalState) (enabled bool)) -> PowerThermalState
     (powerthermalstate-with-user-low-power st enabled))
   (def pt-request-power-state ((st PowerThermalState) (target-state i64) (now-ms i64)) -> PtResult
@@ -605,7 +614,7 @@
         ((fx= cur 4) (make-PtResult st 12 0))
         ((and (pt-critical-condition? st) (not (fx= target-state 4))
               (or (fx= target-state 0) (fx<= target-state cur))) (make-PtResult st 10 0))
-        (t (let ((live (expire-locks (powerthermalstate-wakelocks st) now-ms nil)))
+        (t (let ((live (live-locks st now-ms)))
              (cond
                ((and (fx< target-state cur) (not (fx= target-state 0))) (make-PtResult st 11 0))
                ((and (fx= target-state 2) (has-system-lock? live)) (make-PtResult st 13 0))
@@ -619,18 +628,10 @@
                                      (powerthermalstate-wakelock-budgets st)))
                          (s1 (powerthermalstate-with-override-count
                                (powerthermalstate-with-wakelock-budgets
-                                 (powerthermalstate-with-wakelocks
-                                   (powerthermalstate-with-last-activity-ms
-                                     (powerthermalstate-with-now-ms
-                                       (powerthermalstate-with-device-locked
-                                         (powerthermalstate-with-charging
-                                           (powerthermalstate-with-power-state st target-state)
-                                           (if shut? nil (powerthermalstate-charging st)))
-                                         (or (powerthermalstate-device-locked st)
-                                             (fx>= cur 3) (fx>= target-state 3)))
-                                       now-ms)
-                                     (if (fx= target-state 0) now-ms (powerthermalstate-last-activity-ms st)))
-                                   locks1) budgets1)
+                                 (powerthermalstate-with-charging
+                                   (with-step st target-state now-ms
+                                     (if (fx= target-state 0) now-ms (powerthermalstate-last-activity-ms st)) locks1)
+                                   (if shut? nil (powerthermalstate-charging st))) budgets1)
                                (sat-add (powerthermalstate-override-count st) evicted-n))))
                     (make-PtResult s1 0 target-state)))))))))
 

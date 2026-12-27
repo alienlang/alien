@@ -148,98 +148,99 @@
   (def- b01 ((b bool)) -> str (if b "1" "0"))
   (def- lp ((s str)) -> str (cat (str (len s)) ":" s))
 
-  ;; Overflow-safe Euclidean arithmetic, clamping, printable-ASCII sanitization, and string formatting.
-  (def fdiv ((a i64) (b i64)) -> i64
-    (if (<= b 0) 0 (let* ((q (/ a b)) (r (- a (* q b)))) (if (< r 0) (- q 1) q))))
-  (def fmod ((a i64) (b i64)) -> i64 (if (<= b 0) 0 (- a (* (fdiv a b) b))))
-  (def clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64 (cond ((< x lo) lo) ((> x hi) hi) (t x)))
+  ;; Overflow-safe Euclidean arithmetic (`/` and `mod` already floor), clamping, printable-ASCII
+  ;; sanitization, and string formatting.
+  (def fdiv ((a i64) (b i64)) -> i64 (if (fx<= b 0) 0 (/ a b)))
+  (def fmod ((a i64) (b i64)) -> i64 (if (fx<= b 0) 0 (mod a b)))
+  (def clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64 (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
   (def clamp-ts-ms ((ts i64)) -> i64 (clamp-i64 ts 0 (MAX-TS-MS)))
   (def clamp-tz-offset ((offset-min i64)) -> i64
     (clamp-i64 offset-min (MIN-TZ-OFFSET-MIN) (MAX-TZ-OFFSET-MIN)))
   (def sat-add-ts ((a i64) (b i64)) -> i64
     (let ((sa (clamp-ts-ms a)) (sb (clamp-ts-ms b)))
-      (if (> sa (- (MAX-TS-MS) sb)) (MAX-TS-MS) (+ sa sb))))
+      (if (fx> sa (- (MAX-TS-MS) sb)) (MAX-TS-MS) (+ sa sb))))
   (def- sanitize-ascii-loop ((s str) (i i64) (n i64) (out i64) (max-len i64) (sb !strbuf)) -> str
-    (if (or (>= i n) (>= out max-len)) (strbuf-to-str sb)
+    (if (or (fx>= i n) (fx>= out max-len)) (strbuf-to-str sb)
       (let ((c (byte s i)))
-        (if (and (>= c 32) (<= c 126))
-          (sanitize-ascii-loop s (+ i 1) n (+ out 1) max-len (strbuf-push-byte! sb c))
-          (sanitize-ascii-loop s (+ i 1) n out max-len sb)))))
+        (if (and (fx>= c 32) (fx<= c 126))
+          (sanitize-ascii-loop s (fx+ i 1) n (+ out 1) max-len (strbuf-push-byte! sb c))
+          (sanitize-ascii-loop s (fx+ i 1) n out max-len sb)))))
   (def sanitize-ascii ((s str) (max-len i64)) -> str
-    (if (<= max-len 0) ""
+    (if (fx<= max-len 0) ""
       (let ((n (len s)))
-        (sanitize-ascii-loop s 0 n 0 max-len (strbuf-new (if (< n max-len) n max-len))))))
+        (sanitize-ascii-loop s 0 n 0 max-len (strbuf-new (if (fx< n max-len) n max-len))))))
   (def clamp-str ((s str) (max-len i64)) -> str (sanitize-ascii s max-len))
   (def pad2 ((v i64)) -> str
-    (let ((n (fmod (if (< v 0) 0 v) 100))) (if (< n 10) (cat "0" (str n)) (str n))))
+    (let ((n (if (fx< v 100) v (mod v 100))))
+      (if (fx< n 10) (cat "0" (str (if (fx< n 0) 0 n))) (str n))))
   (def- pad2-open ((v i64)) -> str
-    (let ((n (if (< v 0) 0 v))) (if (< n 10) (cat "0" (str n)) (str n))))
+    (let ((n (if (fx< v 0) 0 v))) (if (fx< n 10) (cat "0" (str n)) (str n))))
   (def pad4 ((v i64)) -> str
     (let ((y (clamp-i64 v (MIN-YEAR) (MAX-YEAR))))
-      (cond ((< y 0) (cat "-" (pad4 (- 0 y)))) ((< y 10) (cat "000" (str y)))
-            ((< y 100) (cat "00" (str y))) ((< y 1000) (cat "0" (str y))) (t (str y)))))
+      (cond ((fx< y 0) (cat "-" (pad4 (- 0 y)))) ((fx< y 10) (cat "000" (str y)))
+            ((fx< y 100) (cat "00" (str y))) ((fx< y 1000) (cat "0" (str y))) (t (str y)))))
   (def month-name-short ((m i64)) -> str
-    (cond ((= m 1) "JAN") ((= m 2) "FEB") ((= m 3) "MAR") ((= m 4) "APR")
-          ((= m 5) "MAY") ((= m 6) "JUN") ((= m 7) "JUL") ((= m 8) "AUG")
-          ((= m 9) "SEP") ((= m 10) "OCT") ((= m 11) "NOV") ((= m 12) "DEC") (t "???")))
+    (cond ((fx= m 1) "JAN") ((fx= m 2) "FEB") ((fx= m 3) "MAR") ((fx= m 4) "APR")
+          ((fx= m 5) "MAY") ((fx= m 6) "JUN") ((fx= m 7) "JUL") ((fx= m 8) "AUG")
+          ((fx= m 9) "SEP") ((fx= m 10) "OCT") ((fx= m 11) "NOV") ((fx= m 12) "DEC") (t "???")))
   (def dow-name-short ((dow i64)) -> str
     (let ((d (fmod dow 7)))
-      (cond ((= d 0) "SUN") ((= d 1) "MON") ((= d 2) "TUE") ((= d 3) "WED")
-            ((= d 4) "THU") ((= d 5) "FRI") (t "SAT"))))
+      (cond ((fx= d 0) "SUN") ((fx= d 1) "MON") ((fx= d 2) "TUE") ((fx= d 3) "WED")
+            ((fx= d 4) "THU") ((fx= d 5) "FRI") (t "SAT"))))
   (def format-date-iso ((y i64) (m i64) (d i64)) -> str (cat (pad4 y) "-" (pad2 m) "-" (pad2 d)))
   (def format-hhmm ((hh i64) (mm i64)) -> str (cat (pad2 hh) ":" (pad2 mm)))
   (def format-hhmmss ((hh i64) (mm i64) (ss i64)) -> str (cat (pad2 hh) ":" (pad2 mm) ":" (pad2 ss)))
   (def format-duration-ms ((ms i64)) -> str
-    (let* ((safe (if (< ms 0) 0 ms)) (tot-s (/ safe 1000)) (hh (/ tot-s 3600))
+    (let* ((safe (if (fx< ms 0) 0 ms)) (tot-s (/ safe 1000)) (hh (/ tot-s 3600))
            (mm (fmod (/ tot-s 60) 60)) (ss (fmod tot-s 60)) (ds (fmod (/ safe 100) 10)))
-      (if (> hh 0) (cat (pad2-open hh) ":" (pad2 mm) ":" (pad2 ss) "." (str ds))
+      (if (fx> hh 0) (cat (pad2-open hh) ":" (pad2 mm) ":" (pad2 ss) "." (str ds))
         (cat (pad2 mm) ":" (pad2 ss) "." (str ds)))))
   (def format-min-of-day ((mins i64)) -> str
     (let ((c (clamp-i64 mins 0 1440))) (cat (pad2 (/ c 60)) ":" (pad2 (fmod c 60)))))
   (def format-tz-offset ((offset-min i64)) -> str
     (let ((off (clamp-tz-offset offset-min)))
-      (if (= off 0) "UTC"
-        (let ((mag (if (< off 0) (- 0 off) off)))
-          (cat "UTC" (if (< off 0) "-" "+") (pad2 (/ mag 60)) ":" (pad2 (fmod mag 60)))))))
+      (if (fx= off 0) "UTC"
+        (let ((mag (if (fx< off 0) (- 0 off) off)))
+          (cat "UTC" (if (fx< off 0) "-" "+") (pad2 (/ mag 60)) ":" (pad2 (fmod mag 60)))))))
 
   ;; Proleptic Gregorian calendar arithmetic (Hinnant civil/days conversions + Sakamoto weekday).
   (def leap-year? ((y i64)) -> bool
     (let ((cy (clamp-i64 y (MIN-YEAR) (MAX-YEAR))))
-      (and (= (fmod cy 4) 0) (or (not (= (fmod cy 100) 0)) (= (fmod cy 400) 0)))))
+      (and (fx= (fmod cy 4) 0) (or (not (fx= (fmod cy 100) 0)) (fx= (fmod cy 400) 0)))))
   (def days-in-month ((y i64) (m i64)) -> i64
-    (cond ((or (< y (MIN-YEAR)) (> y (MAX-YEAR))) 0)
-          ((or (= m 1) (= m 3) (= m 5) (= m 7) (= m 8) (= m 10) (= m 12)) 31)
-          ((or (= m 4) (= m 6) (= m 9) (= m 11)) 30)
-          ((= m 2) (if (leap-year? y) 29 28))
+    (cond ((or (fx< y (MIN-YEAR)) (fx> y (MAX-YEAR))) 0)
+          ((or (fx= m 1) (fx= m 3) (fx= m 5) (fx= m 7) (fx= m 8) (fx= m 10) (fx= m 12)) 31)
+          ((or (fx= m 4) (fx= m 6) (fx= m 9) (fx= m 11)) 30)
+          ((fx= m 2) (if (leap-year? y) 29 28))
           (t 0)))
   (def valid-civil-date? ((y i64) (m i64) (d i64)) -> bool
-    (let ((dim (days-in-month y m))) (and (> dim 0) (>= d 1) (<= d dim))))
+    (let ((dim (days-in-month y m))) (and (fx> dim 0) (fx>= d 1) (fx<= d dim))))
   (def civil-to-days ((y i64) (m i64) (d i64)) -> i64
     (let* ((cy (clamp-i64 y (MIN-YEAR) (MAX-YEAR))) (cm (clamp-i64 m 1 12)) (cd (clamp-i64 d 1 31))
-           (y0 (if (<= cm 2) (- cy 1) cy)) (era (fdiv y0 400)) (yoe (- y0 (* era 400)))
-           (doy (- (+ (/ (+ (* 153 (if (> cm 2) (- cm 3) (+ cm 9))) 2) 5) cd) 1))
-           (doe (+ (- (+ (* yoe 365) (/ yoe 4)) (/ yoe 100)) doy)))
-      (- (+ (* era 146097) doe) 719468)))
+           (y0 (if (fx<= cm 2) (fx- cy 1) cy)) (era (fdiv y0 400)) (yoe (fx- y0 (fx* era 400)))
+           (doy (fx- (fx+ (/ (fx+ (fx* 153 (if (fx> cm 2) (fx- cm 3) (fx+ cm 9))) 2) 5) cd) 1))
+           (doe (fx+ (fx- (fx+ (fx* yoe 365) (/ yoe 4)) (/ yoe 100)) doy)))
+      (fx- (fx+ (fx* era 146097) doe) 719468)))
   (def days-to-civil ((z i64)) -> CivilDate
-    (let* ((z1 (+ (clamp-i64 z (MIN-DAY-NUM) (MAX-DAY-NUM)) 719468))
-           (era (fdiv z1 146097)) (doe (- z1 (* era 146097)))
-           (yoe (/ (- (+ (- doe (/ doe 1460)) (/ doe 36524)) (/ doe 146096)) 365))
-           (y0 (+ yoe (* era 400)))
-           (doy (- doe (- (+ (* 365 yoe) (/ yoe 4)) (/ yoe 100))))
-           (mp (/ (+ (* 5 doy) 2) 153))
-           (d (+ (- doy (/ (+ (* 153 mp) 2) 5)) 1))
-           (m (if (< mp 10) (+ mp 3) (- mp 9))))
-      (make-CivilDate (if (<= m 2) (+ y0 1) y0) m d)))
+    (let* ((z1 (fx+ (clamp-i64 z (MIN-DAY-NUM) (MAX-DAY-NUM)) 719468))
+           (era (fdiv z1 146097)) (doe (fx- z1 (fx* era 146097)))
+           (yoe (/ (fx- (fx+ (fx- doe (/ doe 1460)) (/ doe 36524)) (/ doe 146096)) 365))
+           (y0 (fx+ yoe (fx* era 400)))
+           (doy (fx- doe (fx- (fx+ (fx* 365 yoe) (/ yoe 4)) (/ yoe 100))))
+           (mp (/ (fx+ (fx* 5 doy) 2) 153))
+           (d (fx+ (fx- doy (/ (fx+ (fx* 153 mp) 2) 5)) 1))
+           (m (if (fx< mp 10) (fx+ mp 3) (fx- mp 9))))
+      (make-CivilDate (if (fx<= m 2) (fx+ y0 1) y0) m d)))
   (def- sakamoto-offset ((m i64)) -> i64
-    (cond ((= m 1) 0) ((= m 2) 3) ((= m 3) 2) ((= m 4) 5) ((= m 5) 0) ((= m 6) 3)
-          ((= m 7) 5) ((= m 8) 1) ((= m 9) 4) ((= m 10) 6) ((= m 11) 2) (t 4)))
+    (cond ((fx= m 1) 0) ((fx= m 2) 3) ((fx= m 3) 2) ((fx= m 4) 5) ((fx= m 5) 0) ((fx= m 6) 3)
+          ((fx= m 7) 5) ((fx= m 8) 1) ((fx= m 9) 4) ((fx= m 10) 6) ((fx= m 11) 2) (t 4)))
   (def day-of-week ((y i64) (m i64) (d i64)) -> i64
     (let* ((cy (clamp-i64 y (MIN-YEAR) (MAX-YEAR))) (cm (clamp-i64 m 1 12))
-           (y0 (if (< cm 3) (- cy 1) cy)))
-      (fmod (+ (+ (- (+ y0 (fdiv y0 4)) (fdiv y0 100)) (fdiv y0 400))
-               (+ (sakamoto-offset cm) (clamp-i64 d 1 31))) 7)))
+           (y0 (if (fx< cm 3) (fx- cy 1) cy)))
+      (fmod (fx+ (fx+ (fx- (fx+ y0 (fdiv y0 4)) (fdiv y0 100)) (fdiv y0 400))
+               (fx+ (sakamoto-offset cm) (clamp-i64 d 1 31))) 7)))
   (def days-to-dow ((day-num i64)) -> i64
-    (fmod (+ (clamp-i64 day-num (MIN-DAY-NUM) (MAX-DAY-NUM)) 4) 7))
+    (fmod (fx+ (clamp-i64 day-num (MIN-DAY-NUM) (MAX-DAY-NUM)) 4) 7))
   (def epoch-ms-to-datetime ((epoch-ms i64)) -> CivilDateTime
     (let* ((safe-e (clamp-i64 epoch-ms (MIN-EPOCH-MS) (MAX-TS-MS)))
            (day-num (fdiv safe-e 86400000)) (day-ms (fmod safe-e 86400000))
@@ -252,19 +253,19 @@
       (epoch-ms-to-datetime
         (clamp-i64 (+ safe-e (* (clamp-tz-offset tz-offset-min) 60000)) (MIN-EPOCH-MS) (MAX-TS-MS)))))
   (def datetime-to-epoch-ms ((y i64) (m i64) (d i64) (hh i64) (mm i64) (ss i64) (ms i64)) -> i64
-    (+ (* (civil-to-days y m d) 86400000)
-       (+ (* (clamp-i64 hh 0 23) 3600000)
-          (+ (* (clamp-i64 mm 0 59) 60000) (+ (* (clamp-i64 ss 0 59) 1000) (clamp-i64 ms 0 999))))))
+    (fx+ (fx* (civil-to-days y m d) 86400000)
+       (fx+ (fx* (clamp-i64 hh 0 23) 3600000)
+          (fx+ (fx* (clamp-i64 mm 0 59) 60000) (fx+ (fx* (clamp-i64 ss 0 59) 1000) (clamp-i64 ms 0 999))))))
   (def prev-month ((y i64) (m i64)) -> CivilDate
     (let ((cy (clamp-i64 y (MIN-YEAR) (MAX-YEAR))) (cm (clamp-i64 m 1 12)))
-      (cond ((and (<= cy (MIN-YEAR)) (<= cm 1)) (make-CivilDate (MIN-YEAR) 1 1))
-            ((<= cm 1) (make-CivilDate (- cy 1) 12 1))
-            (t (make-CivilDate cy (- cm 1) 1)))))
+      (cond ((and (fx<= cy (MIN-YEAR)) (fx<= cm 1)) (make-CivilDate (MIN-YEAR) 1 1))
+            ((fx<= cm 1) (make-CivilDate (fx- cy 1) 12 1))
+            (t (make-CivilDate cy (fx- cm 1) 1)))))
   (def next-month ((y i64) (m i64)) -> CivilDate
     (let ((cy (clamp-i64 y (MIN-YEAR) (MAX-YEAR))) (cm (clamp-i64 m 1 12)))
-      (cond ((and (>= cy (MAX-YEAR)) (>= cm 12)) (make-CivilDate (MAX-YEAR) 12 1))
-            ((>= cm 12) (make-CivilDate (+ cy 1) 1 1))
-            (t (make-CivilDate cy (+ cm 1) 1)))))
+      (cond ((and (fx>= cy (MAX-YEAR)) (fx>= cm 12)) (make-CivilDate (MAX-YEAR) 12 1))
+            ((fx>= cm 12) (make-CivilDate (fx+ cy 1) 1 1))
+            (t (make-CivilDate cy (fx+ cm 1) 1)))))
 
   ;; Engine initialization, timezone offset update, and DST-safe monotonic tick advancement.
   (def- stopwatch-init () -> StopwatchState (make-StopwatchState nil 0 0 0 0 (vec)))
@@ -273,83 +274,95 @@
                          (clamp-ts-ms init-mono-ms) 0 0 0 1 (vec) (vec) (stopwatch-init) (vec)))
   (def engine-set-tz-offset ((st ClockCalEngine) (offset-min i64)) -> ClockCalEngine
     (let* ((new-tz (clamp-tz-offset offset-min))
-           (prev-tz (if (<= (len (clockcalengine-alarms st)) 0) new-tz
+           (prev-tz (if (fx<= (len (clockcalengine-alarms st)) 0) new-tz
                       (clockcalengine-prev-tz-offset-min st))))
       (clockcalengine-with-prev-tz-offset-min (clockcalengine-with-tz-offset-min st new-tz) prev-tz)))
   (def- alarm-dow-match? ((mask i64) (dow i64)) -> bool
-    (or (= mask 0) (not (= (fxand mask (fxshl 1 (fmod dow 7))) 0))))
+    (or (fx= mask 0) (not (fx= (fxand mask (fxshl 1 (fmod dow 7))) 0))))
   (def- scan-alarm-days ((al Alarm) (d i64) (min-day i64)
                          (prev-local i64) (cur-local i64) (cur-tz i64)) -> Alarm
-    (if (< d min-day) al
+    (if (fx< d min-day) al
       (let* ((trig-ms (+ (* d 86400000) (+ (* (alarm-hour al) 3600000) (* (alarm-minute al) 60000))))
-             (trig-slot (fdiv trig-ms 60000)) (trig-utc (- trig-slot cur-tz))
-             (cur-utc (- (fdiv cur-local 60000) cur-tz))
-             (prev-slot (alarm-last-fired-slot al)) (prev-utc (alarm-last-fired-utc-slot al))
-             (live? (and (alarm-has-fired al) (fx<= (fx- prev-utc cur-utc) 1440)))
-             (already? (and live? (or (<= trig-utc prev-utc)
-                                      (and (<= trig-slot prev-slot)
-                                           (<= (- trig-utc prev-utc) (DST-FALLBACK-WINDOW-MIN))))))
+             (trig-slot (fdiv trig-ms 60000))
              (in-win? (and (>= cur-local trig-ms) (< cur-local (+ trig-ms 60000))))
              (crossed? (and (< prev-local trig-ms) (<= trig-ms cur-local))))
-        (if (and (alarm-dow-match? (alarm-repeat-mask al) (days-to-dow d))
-                 (not already?) (or in-win? crossed?))
-          (let ((next-slot (if (and live? (> prev-slot trig-slot)
-                                    (<= (- trig-utc prev-utc) (DST-FALLBACK-WINDOW-MIN)))
-                             prev-slot trig-slot))
-                (next-utc (if (and live? (> prev-utc trig-utc)) prev-utc trig-utc)))
-            (make-Alarm (alarm-id al) (alarm-hour al) (alarm-minute al) (alarm-repeat-mask al)
-                        t t nil 0 t next-slot next-utc (+ (alarm-fire-count al) 1) (alarm-label al)))
-          (scan-alarm-days al (- d 1) min-day prev-local cur-local cur-tz)))))
-  (def- tick-one-alarm ((al Alarm) (prev-local i64) (cur-local i64)
-                        (cur-tz i64) (mono-ms i64) (eval-wall? bool)) -> Alarm
+        (if (not (and (or in-win? crossed?) (alarm-dow-match? (alarm-repeat-mask al) (days-to-dow d))))
+          (scan-alarm-days al (- d 1) min-day prev-local cur-local cur-tz)
+          (let* ((trig-utc (- trig-slot cur-tz)) (cur-utc (- (fdiv cur-local 60000) cur-tz))
+                 (prev-slot (alarm-last-fired-slot al)) (prev-utc (alarm-last-fired-utc-slot al))
+                 (live? (and (alarm-has-fired al) (fx<= (fx- prev-utc cur-utc) 1440)))
+                 (already? (and live? (or (fx<= trig-utc prev-utc)
+                                          (and (fx<= trig-slot prev-slot)
+                                               (<= (- trig-utc prev-utc) (DST-FALLBACK-WINDOW-MIN)))))))
+            (if already? (scan-alarm-days al (- d 1) min-day prev-local cur-local cur-tz)
+              (let ((next-slot (if (and live? (fx> prev-slot trig-slot)
+                                        (<= (- trig-utc prev-utc) (DST-FALLBACK-WINDOW-MIN)))
+                                 prev-slot trig-slot))
+                    (next-utc (if (and live? (fx> prev-utc trig-utc)) prev-utc trig-utc)))
+                (make-Alarm (alarm-id al) (alarm-hour al) (alarm-minute al) (alarm-repeat-mask al)
+                            t t nil 0 t next-slot next-utc (+ (alarm-fire-count al) 1) (alarm-label al)))))))))
+  (def- tick-one-alarm ((al Alarm) (prev-local i64) (cur-local i64) (cur-tz i64) (mono-ms i64)
+                        (end-day i64) (min-day i64)) -> Alarm
     (cond
       ((or (not (alarm-enabled al)) (alarm-ringing al)) al)
       ((alarm-snoozed al)
-       (if (>= mono-ms (alarm-snooze-until-mono al))
+       (if (fx>= mono-ms (alarm-snooze-until-mono al))
          (alarm-with-fire-count
            (alarm-with-snooze-until-mono
              (alarm-with-snoozed (alarm-with-ringing al t) nil) 0)
            (+ (alarm-fire-count al) 1))
          al))
-      ((not eval-wall?) al)
-      (t (let* ((end-day (fdiv cur-local 86400000))
-                (start-day (if (< cur-local prev-local) end-day (fdiv prev-local 86400000)))
-                (win-lo (- end-day 7)))
-           (scan-alarm-days al end-day (if (> start-day win-lo) start-day win-lo)
-                            prev-local cur-local cur-tz)))))
-  (def- tick-alarms-loop ((as (vec Alarm)) (i i64) (n i64) (prev-local i64) (cur-local i64)
-                          (cur-tz i64) (mono-ms i64) (eval-wall? bool) (acc (vec Alarm))) -> (vec Alarm)
-    (if (>= i n) acc
-      (tick-alarms-loop as (+ i 1) n prev-local cur-local cur-tz mono-ms eval-wall?
-                        (vec-push acc (tick-one-alarm (at as i) prev-local cur-local
-                                                      cur-tz mono-ms eval-wall?)))))
+      (t (scan-alarm-days al end-day min-day prev-local cur-local cur-tz))))
+  ;; Tick alarms i..n-1 into acc. A null acc only probes: it returns nil when no alarm would change.
+  (def- tick-alarms-loop ((as (vec Alarm)) (i i64) (n i64) (prev-local i64) (cur-local i64) (cur-tz i64)
+                          (mono-ms i64) (end-day i64) (min-day i64) (acc (? (vec Alarm)))) -> (? (vec Alarm))
+    (if (fx>= i n) acc
+      (let* ((al (at as i)) (nl (tick-one-alarm al prev-local cur-local cur-tz mono-ms end-day min-day)))
+        (cond ((not (null acc)) (tick-alarms-loop as (fx+ i 1) n prev-local cur-local cur-tz mono-ms end-day min-day
+                                                  (vec-push acc nl)))
+              ((eq al nl) (tick-alarms-loop as (fx+ i 1) n prev-local cur-local cur-tz mono-ms end-day min-day nil))
+              (t (tick-alarms-loop as 0 n prev-local cur-local cur-tz mono-ms end-day min-day (vec)))))))
+  ;; At most the trailing week is scanned, and an invalid wall clock scans no day at all.
+  (def- tick-alarms ((as (vec Alarm)) (prev-local i64) (cur-local i64) (cur-tz i64) (mono-ms i64)
+                     (eval-wall? bool)) -> (vec Alarm)
+    (if (fx= (len as) 0) as
+      (let* ((end-day (fdiv cur-local 86400000)) (win-lo (- end-day 7))
+             (start-day (if (fx< cur-local prev-local) end-day (fdiv prev-local 86400000)))
+             (out (tick-alarms-loop as 0 (len as) prev-local cur-local cur-tz mono-ms end-day
+                    (cond ((not eval-wall?) (+ end-day 1)) ((fx> start-day win-lo) start-day) (t win-lo)) nil)))
+        (if (null out) as out))))
+  ;; Copy of tm with its remaining time, run state, completion flag and fire count replaced together.
+  (def- timer-with ((tm CountdownTimer) (rem i64) (running bool) (completed bool) (fires i64)) -> CountdownTimer
+    (make-CountdownTimer (countdowntimer-id tm) (countdowntimer-label tm) (countdowntimer-duration-ms tm)
+                         rem running completed fires))
   (def- tick-one-timer ((tm CountdownTimer) (delta-ms i64)) -> CountdownTimer
     (let ((rem (countdowntimer-remaining-ms tm)))
       (cond
-        ((or (not (countdowntimer-running tm)) (<= delta-ms 0) (<= rem 0)) tm)
-        ((>= delta-ms rem)
-         (make-CountdownTimer (countdowntimer-id tm) (countdowntimer-label tm)
-                              (countdowntimer-duration-ms tm) 0 nil t
-                              (+ (countdowntimer-fire-count tm) 1)))
-        (t (countdowntimer-with-remaining-ms tm (- rem delta-ms))))))
+        ((or (not (countdowntimer-running tm)) (fx<= delta-ms 0) (fx<= rem 0)) tm)
+        ((fx>= delta-ms rem)
+         (timer-with tm 0 nil t (+ (countdowntimer-fire-count tm) 1)))
+        (t (timer-with tm (- rem delta-ms) t (countdowntimer-completed tm) (countdowntimer-fire-count tm))))))
+  ;; True when no timer is running, so a tick can keep the timer vector.
+  (def- timers-idle? ((ts (vec CountdownTimer)) (i i64)) -> bool
+    (or (fx>= i (len ts)) (and (not (countdowntimer-running (at ts i))) (timers-idle? ts (fx+ i 1)))))
   (def- tick-timers-loop ((ts (vec CountdownTimer)) (i i64) (n i64) (delta-ms i64)
                           (acc (vec CountdownTimer))) -> (vec CountdownTimer)
-    (if (>= i n) acc
-      (tick-timers-loop ts (+ i 1) n delta-ms (vec-push acc (tick-one-timer (at ts i) delta-ms)))))
+    (if (fx>= i n) acc
+      (tick-timers-loop ts (fx+ i 1) n delta-ms (vec-push acc (tick-one-timer (at ts i) delta-ms)))))
   (def- tick-stopwatch ((sw StopwatchState) (mono-ms i64)) -> StopwatchState
     (if (not (stopwatchstate-running sw)) sw
       (let* ((safe-m (clamp-ts-ms mono-ms)) (anchor (clamp-ts-ms (stopwatchstate-run-start-mono sw)))
              (elapsed (sat-add-ts (stopwatchstate-accum-ms sw)
-                                  (if (> safe-m anchor) (- safe-m anchor) 0))))
+                                  (if (fx> safe-m anchor) (- safe-m anchor) 0))))
         (stopwatchstate-with-elapsed-ms (stopwatchstate-with-run-start-mono sw anchor) elapsed))))
   (def engine-tick ((st ClockCalEngine) (epoch-ms i64) (mono-ms i64)) -> ClockCalEngine
     (let* ((init? (clockcalengine-clock-init st)) (prev-e (clockcalengine-last-epoch-ms st))
            (prev-m (clockcalengine-last-mono-ms st)) (cur-tz (clockcalengine-tz-offset-min st))
            (prev-tz (clockcalengine-prev-tz-offset-min st))
-           (safe-m (if (> mono-ms (MAX-TS-MS)) (MAX-TS-MS) mono-ms)))
-      (if (or (< mono-ms 0) (and init? (< safe-m prev-m)))
+           (safe-m (if (fx> mono-ms (MAX-TS-MS)) (MAX-TS-MS) mono-ms)))
+      (if (or (fx< mono-ms 0) (and init? (fx< safe-m prev-m)))
         (clockcalengine-with-rejected-regressions st (+ (clockcalengine-rejected-regressions st) 1))
-        (let* ((valid-ep? (and (>= epoch-ms (MIN-EPOCH-MS)) (<= epoch-ms (MAX-TS-MS))))
+        (let* ((valid-ep? (and (fx>= epoch-ms (MIN-EPOCH-MS)) (fx<= epoch-ms (MAX-TS-MS))))
                (delta-m (if init? (- safe-m prev-m) 0))
                (next-e (if valid-ep? epoch-ms prev-e))
                (next-rej (+ (clockcalengine-rejected-regressions st) (if valid-ep? 0 1)))
@@ -358,15 +371,15 @@
                (as (clockcalengine-alarms st)) (ts (clockcalengine-timers st)))
           (make-ClockCalEngine t next-e safe-m cur-tz (if valid-ep? cur-tz prev-tz)
                                next-rej (clockcalengine-next-id st)
-                               (tick-alarms-loop as 0 (len as) prev-loc cur-loc cur-tz safe-m valid-ep? (vec))
-                               (tick-timers-loop ts 0 (len ts) delta-m (vec))
+                               (tick-alarms as prev-loc cur-loc cur-tz safe-m valid-ep?)
+                               (if (timers-idle? ts 0) ts (tick-timers-loop ts 0 (len ts) delta-m (vec)))
                                (tick-stopwatch (clockcalengine-stopwatch st) safe-m)
                                (clockcalengine-events st))))))
 
   ;; Bounded alarm operations (max 32 alarms): add, remove, toggle, snooze, dismiss, and count.
   (def alarm-add ((st ClockCalEngine) (hour i64) (minute i64) (repeat-mask i64) (label str)) -> ClockCalEngine
     (let ((as (clockcalengine-alarms st)))
-      (if (or (>= (len as) (MAX-ALARMS)) (< hour 0) (> hour 23) (< minute 0) (> minute 59)) st
+      (if (or (fx>= (len as) (MAX-ALARMS)) (fx< hour 0) (fx> hour 23) (fx< minute 0) (fx> minute 59)) st
         (let* ((nid (clockcalengine-next-id st)) (cur-tz (clockcalengine-tz-offset-min st))
                (init? (clockcalengine-clock-init st))
                (seed-loc (if init? (fdiv (+ (clockcalengine-last-epoch-ms st) (* cur-tz 60000)) 60000) 0))
@@ -374,104 +387,92 @@
                                seed-loc (if init? (- seed-loc cur-tz) 0) 0 (sanitize-ascii label 32))))
           (clockcalengine-with-alarms (clockcalengine-with-next-id st (+ nid 1)) (vec-push as al))))))
   (def- alarm-remove-loop ((as (vec Alarm)) (i i64) (n i64) (id i64) (acc (vec Alarm))) -> (vec Alarm)
-    (if (>= i n) acc
+    (if (fx>= i n) acc
       (let ((al (at as i)))
-        (alarm-remove-loop as (+ i 1) n id (if (= (alarm-id al) id) acc (vec-push acc al))))))
+        (alarm-remove-loop as (fx+ i 1) n id (if (fx= (alarm-id al) id) acc (vec-push acc al))))))
   (def alarm-remove ((st ClockCalEngine) (id i64)) -> ClockCalEngine
     (let ((as (clockcalengine-alarms st)))
       (clockcalengine-with-alarms st (alarm-remove-loop as 0 (len as) id (vec)))))
+  ;; Silence an alarm, setting its enabled flag and snooze deadline together.
+  (def- alarm-quiet ((al Alarm) (enabled bool) (snoozed bool) (until-mono i64)) -> Alarm
+    (make-Alarm (alarm-id al) (alarm-hour al) (alarm-minute al) (alarm-repeat-mask al) enabled nil snoozed
+                until-mono (alarm-has-fired al) (alarm-last-fired-slot al) (alarm-last-fired-utc-slot al)
+                (alarm-fire-count al) (alarm-label al)))
   (def- alarm-toggle-one ((al Alarm) (clock-init bool) (cur-loc i64) (cur-tz i64)) -> Alarm
     (if (not (alarm-enabled al))
       (let* ((cur-slot (fdiv cur-loc 60000)) (cur-utc (- cur-slot cur-tz))
              (prev-slot (alarm-last-fired-slot al)) (prev-utc (alarm-last-fired-utc-slot al))
              (live? (and (alarm-has-fired al) (fx<= (fx- prev-utc cur-utc) 1440)))
              (hf (or clock-init live?))
-             (slot (if (and live? (> prev-slot cur-slot)) prev-slot cur-slot))
-             (uslot (if (and live? (> prev-utc cur-utc)) prev-utc cur-utc)))
+             (slot (if (and live? (fx> prev-slot cur-slot)) prev-slot cur-slot))
+             (uslot (if (and live? (fx> prev-utc cur-utc)) prev-utc cur-utc)))
         (make-Alarm (alarm-id al) (alarm-hour al) (alarm-minute al) (alarm-repeat-mask al)
                     t nil nil 0 hf (if hf slot 0) (if hf uslot 0) (alarm-fire-count al) (alarm-label al)))
-      (alarm-with-snooze-until-mono
-        (alarm-with-snoozed (alarm-with-ringing (alarm-with-enabled al nil) nil) nil) 0)))
+      (alarm-quiet al nil nil 0)))
   (def- alarm-toggle-loop ((as (vec Alarm)) (i i64) (n i64) (id i64) (clock-init bool)
                            (cur-loc i64) (cur-tz i64) (acc (vec Alarm))) -> (vec Alarm)
-    (if (>= i n) acc
+    (if (fx>= i n) acc
       (let ((al (at as i)))
-        (alarm-toggle-loop as (+ i 1) n id clock-init cur-loc cur-tz
-                           (vec-push acc (if (= (alarm-id al) id)
+        (alarm-toggle-loop as (fx+ i 1) n id clock-init cur-loc cur-tz
+                           (vec-push acc (if (fx= (alarm-id al) id)
                                            (alarm-toggle-one al clock-init cur-loc cur-tz) al))))))
   (def alarm-toggle ((st ClockCalEngine) (id i64)) -> ClockCalEngine
     (let* ((as (clockcalengine-alarms st)) (cur-tz (clockcalengine-tz-offset-min st))
            (cur-loc (+ (clockcalengine-last-epoch-ms st) (* cur-tz 60000))))
       (clockcalengine-with-alarms st
         (alarm-toggle-loop as 0 (len as) id (clockcalengine-clock-init st) cur-loc cur-tz (vec)))))
-  (def- alarm-snooze-loop ((as (vec Alarm)) (i i64) (n i64) (id i64) (until-mono i64)
+  ;; Snooze one ringing alarm until until-mono, or dismiss a ringing or snoozed one when until-mono is negative.
+  (def- alarm-silence-loop ((as (vec Alarm)) (i i64) (n i64) (id i64) (until-mono i64)
                             (acc (vec Alarm))) -> (vec Alarm)
-    (if (>= i n) acc
-      (let* ((al (at as i))
-             (upd (if (and (= (alarm-id al) id) (alarm-ringing al))
-                    (alarm-with-snooze-until-mono
-                      (alarm-with-snoozed (alarm-with-ringing (alarm-with-enabled al t) nil) t) until-mono)
-                    al)))
-        (alarm-snooze-loop as (+ i 1) n id until-mono (vec-push acc upd)))))
-  (def alarm-snooze ((st ClockCalEngine) (id i64)) -> ClockCalEngine
-    (let ((as (clockcalengine-alarms st))
-          (until (sat-add-ts (clockcalengine-last-mono-ms st) (SNOOZE-DURATION-MS))))
-      (clockcalengine-with-alarms st (alarm-snooze-loop as 0 (len as) id until (vec)))))
-  (def- alarm-dismiss-loop ((as (vec Alarm)) (i i64) (n i64) (id i64) (acc (vec Alarm))) -> (vec Alarm)
-    (if (>= i n) acc
-      (let* ((al (at as i))
-             (upd (if (and (= (alarm-id al) id) (or (alarm-ringing al) (alarm-snoozed al)))
-                    (alarm-with-snooze-until-mono
-                      (alarm-with-snoozed
-                        (alarm-with-ringing
-                          (alarm-with-enabled al (if (= (alarm-repeat-mask al) 0) nil (alarm-enabled al)))
-                          nil) nil) 0)
-                    al)))
-        (alarm-dismiss-loop as (+ i 1) n id (vec-push acc upd)))))
-  (def alarm-dismiss ((st ClockCalEngine) (id i64)) -> ClockCalEngine
+    (if (fx>= i n) acc
+      (let* ((al (at as i)) (snooze? (fx>= until-mono 0)))
+        (alarm-silence-loop as (fx+ i 1) n id until-mono
+          (vec-push acc
+            (if (and (fx= (alarm-id al) id) (or (alarm-ringing al) (and (not snooze?) (alarm-snoozed al))))
+              (alarm-quiet al (or snooze? (and (not (fx= (alarm-repeat-mask al) 0)) (alarm-enabled al)))
+                           snooze? (if snooze? until-mono 0))
+              al))))))
+  (def- alarm-silence ((st ClockCalEngine) (id i64) (until-mono i64)) -> ClockCalEngine
     (let ((as (clockcalengine-alarms st)))
-      (clockcalengine-with-alarms st (alarm-dismiss-loop as 0 (len as) id (vec)))))
+      (clockcalengine-with-alarms st (alarm-silence-loop as 0 (len as) id until-mono (vec)))))
+  (def alarm-snooze ((st ClockCalEngine) (id i64)) -> ClockCalEngine
+    (alarm-silence st id (sat-add-ts (clockcalengine-last-mono-ms st) (SNOOZE-DURATION-MS))))
+  (def alarm-dismiss ((st ClockCalEngine) (id i64)) -> ClockCalEngine (alarm-silence st id -1))
   (def- ringing-count-loop ((as (vec Alarm)) (i i64) (n i64) (cnt i64)) -> i64
-    (if (>= i n) cnt (ringing-count-loop as (+ i 1) n (if (alarm-ringing (at as i)) (+ cnt 1) cnt))))
+    (if (fx>= i n) cnt (ringing-count-loop as (fx+ i 1) n (if (alarm-ringing (at as i)) (+ cnt 1) cnt))))
   (def alarm-ringing-count ((st ClockCalEngine)) -> i64
     (let ((as (clockcalengine-alarms st))) (ringing-count-loop as 0 (len as) 0)))
 
   ;; Bounded countdown timer operations (max 16 timers): add, remove, start, pause, toggle, and reset.
   (def timer-add ((st ClockCalEngine) (label str) (duration-ms i64)) -> ClockCalEngine
     (let ((ts (clockcalengine-timers st)))
-      (if (or (>= (len ts) (MAX-TIMERS)) (< duration-ms (MIN-DURATION-MS)) (> duration-ms (MAX-DURATION-MS))) st
+      (if (or (fx>= (len ts) (MAX-TIMERS)) (fx< duration-ms (MIN-DURATION-MS)) (fx> duration-ms (MAX-DURATION-MS))) st
         (let* ((nid (clockcalengine-next-id st))
                (tm (make-CountdownTimer nid (sanitize-ascii label 32) duration-ms duration-ms nil nil 0)))
           (clockcalengine-with-timers (clockcalengine-with-next-id st (+ nid 1)) (vec-push ts tm))))))
   (def- timer-remove-loop ((ts (vec CountdownTimer)) (i i64) (n i64) (id i64)
                            (acc (vec CountdownTimer))) -> (vec CountdownTimer)
-    (if (>= i n) acc
+    (if (fx>= i n) acc
       (let ((tm (at ts i)))
-        (timer-remove-loop ts (+ i 1) n id (if (= (countdowntimer-id tm) id) acc (vec-push acc tm))))))
+        (timer-remove-loop ts (fx+ i 1) n id (if (fx= (countdowntimer-id tm) id) acc (vec-push acc tm))))))
   (def timer-remove ((st ClockCalEngine) (id i64)) -> ClockCalEngine
     (let ((ts (clockcalengine-timers st)))
       (clockcalengine-with-timers st (timer-remove-loop ts 0 (len ts) id (vec)))))
+  ;; Apply pause (mode 0), start (1), toggle (2) or reset (3), restarting from the full duration once expired.
   (def- timer-update-one ((tm CountdownTimer) (mode i64)) -> CountdownTimer
-    (cond
-      ((= mode 0) (countdowntimer-with-running tm nil))
-      ((= mode 1)
-       (let ((rem (if (<= (countdowntimer-remaining-ms tm) 0)
-                    (countdowntimer-duration-ms tm) (countdowntimer-remaining-ms tm))))
-         (countdowntimer-with-completed
-           (countdowntimer-with-running (countdowntimer-with-remaining-ms tm rem) t) nil)))
-      ((= mode 2) (timer-update-one tm (if (countdowntimer-running tm) 0 1)))
-      (t (countdowntimer-with-completed
-           (countdowntimer-with-running
-             (countdowntimer-with-remaining-ms tm (countdowntimer-duration-ms tm)) nil) nil))))
-  (def- timer-update-loop ((ts (vec CountdownTimer)) (i i64) (n i64) (id i64) (mode i64)
+    (let* ((rem (countdowntimer-remaining-ms tm))
+           (pause? (or (fx= mode 0) (and (fx= mode 2) (countdowntimer-running tm)))))
+      (timer-with tm (if (or (fx= mode 3) (and (not pause?) (fx<= rem 0))) (countdowntimer-duration-ms tm) rem)
+                  (not (or pause? (fx= mode 3))) (and pause? (countdowntimer-completed tm))
+                  (countdowntimer-fire-count tm))))
+  (def- timer-update-loop ((ts (vec CountdownTimer)) (i i64) (id i64) (mode i64)
                            (acc (vec CountdownTimer))) -> (vec CountdownTimer)
-    (if (>= i n) acc
+    (if (fx>= i (len ts)) acc
       (let ((tm (at ts i)))
-        (timer-update-loop ts (+ i 1) n id mode
-                           (vec-push acc (if (= (countdowntimer-id tm) id) (timer-update-one tm mode) tm))))))
+        (timer-update-loop ts (fx+ i 1) id mode
+                           (vec-push acc (if (fx= (countdowntimer-id tm) id) (timer-update-one tm mode) tm))))))
   (def- timer-set-mode ((st ClockCalEngine) (id i64) (mode i64)) -> ClockCalEngine
-    (let ((ts (clockcalengine-timers st)))
-      (clockcalengine-with-timers st (timer-update-loop ts 0 (len ts) id mode (vec)))))
+    (clockcalengine-with-timers st (timer-update-loop (clockcalengine-timers st) 0 id mode (vec))))
   (def timer-start ((st ClockCalEngine) (id i64)) -> ClockCalEngine (timer-set-mode st id 1))
   (def timer-pause ((st ClockCalEngine) (id i64)) -> ClockCalEngine (timer-set-mode st id 0))
   (def timer-toggle ((st ClockCalEngine) (id i64)) -> ClockCalEngine (timer-set-mode st id 2))
@@ -490,7 +491,7 @@
       (if (not (stopwatchstate-running sw)) st
         (let* ((now-m (clamp-ts-ms (clockcalengine-last-mono-ms st)))
                (anchor (clamp-ts-ms (stopwatchstate-run-start-mono sw)))
-               (total (sat-add-ts (stopwatchstate-accum-ms sw) (if (> now-m anchor) (- now-m anchor) 0))))
+               (total (sat-add-ts (stopwatchstate-accum-ms sw) (if (fx> now-m anchor) (- now-m anchor) 0))))
           (clockcalengine-with-stopwatch st
             (make-StopwatchState nil total 0 total (stopwatchstate-last-lap-ms sw)
                                  (stopwatchstate-laps sw)))))))
@@ -498,57 +499,61 @@
     (if (stopwatchstate-running (clockcalengine-stopwatch st)) (stopwatch-pause st) (stopwatch-start st)))
   (def stopwatch-lap ((st ClockCalEngine)) -> ClockCalEngine
     (let* ((sw (clockcalengine-stopwatch st)) (laps (stopwatchstate-laps sw)))
-      (if (or (>= (len laps) (MAX-LAPS))
-              (and (not (stopwatchstate-running sw)) (= (stopwatchstate-elapsed-ms sw) 0))) st
+      (if (or (fx>= (len laps) (MAX-LAPS))
+              (and (not (stopwatchstate-running sw)) (fx= (stopwatchstate-elapsed-ms sw) 0))) st
         (let* ((total (stopwatchstate-elapsed-ms sw)) (prev (stopwatchstate-last-lap-ms sw))
-               (lap (make-StopwatchLap (+ (len laps) 1) (if (>= total prev) (- total prev) 0) total)))
+               (lap (make-StopwatchLap (+ (len laps) 1) (if (fx>= total prev) (- total prev) 0) total)))
           (clockcalengine-with-stopwatch st
             (stopwatchstate-with-laps (stopwatchstate-with-last-lap-ms sw total) (vec-push laps lap)))))))
   (def stopwatch-reset ((st ClockCalEngine)) -> ClockCalEngine
     (clockcalengine-with-stopwatch st (stopwatch-init)))
 
   ;; Bounded calendar events (max 128), O(E log E) merge sort, month expansion, and O(E) conflict sweeps.
-  (def event-occurs-on-day? ((ev CalEvent) (day-num i64)) -> bool
+  ;; Occurrence test for an in-range day whose weekday mask bit is already known.
+  (def- occurs? ((ev CalEvent) (day-num i64) (bit i64)) -> bool
     (let ((sd (calevent-start-day ev)) (rk (calevent-recur-kind ev)))
       (cond
-        ((or (< day-num (MIN-DAY-NUM)) (> day-num (MAX-DAY-NUM)) (< day-num sd)) nil)
-        ((and (calevent-has-until ev) (> day-num (calevent-recur-until-day ev))) nil)
-        ((= rk 0) (= day-num sd))
-        ((= rk 1) t)
-        ((= rk 2)
+        ((fx< day-num sd) nil)
+        ((and (calevent-has-until ev) (fx> day-num (calevent-recur-until-day ev))) nil)
+        ((fx= rk 0) (fx= day-num sd))
+        ((fx= rk 1) t)
+        ((fx= rk 2)
          (let ((rm (calevent-recur-mask ev)))
-           (if (= rm 0) (= (fmod (- day-num sd) 7) 0)
-             (not (= (fxand rm (fxshl 1 (days-to-dow day-num))) 0)))))
+           (if (fx= rm 0) (fx= (fmod (- day-num sd) 7) 0) (not (fx= (fxand rm bit) 0)))))
         (t nil))))
+  ;; Weekday mask bit of a day.
+  (def- dow-bit ((day-num i64)) -> i64 (fxshl 1 (days-to-dow day-num)))
+  (def event-occurs-on-day? ((ev CalEvent) (day-num i64)) -> bool
+    (and (fx>= day-num (MIN-DAY-NUM)) (fx<= day-num (MAX-DAY-NUM)) (occurs? ev day-num (dow-bit day-num))))
   (def event-add ((st ClockCalEngine) (title str) (y i64) (m i64) (d i64)
                   (start-min i64) (end-min i64) (recur-kind i64) (recur-mask i64)
                   (has-until bool) (until-y i64) (until-m i64) (until-d i64)
                   (color-tag i64)) -> ClockCalEngine
     (let ((es (clockcalengine-events st)))
       (cond
-        ((or (>= (len es) (MAX-EVENTS)) (not (valid-civil-date? y m d))
-             (< start-min 0) (>= start-min 1440) (<= end-min start-min) (> end-min 1440)
-             (< recur-kind 0) (> recur-kind 2)
+        ((or (fx>= (len es) (MAX-EVENTS)) (not (valid-civil-date? y m d))
+             (fx< start-min 0) (fx>= start-min 1440) (fx<= end-min start-min) (fx> end-min 1440)
+             (fx< recur-kind 0) (fx> recur-kind 2)
              (and has-until (not (valid-civil-date? until-y until-m until-d)))) st)
         (t (let ((sd (civil-to-days y m d))
                  (ud (if has-until (civil-to-days until-y until-m until-d) 0)))
-             (if (and has-until (< ud sd)) st
+             (if (and has-until (fx< ud sd)) st
                (let* ((nid (clockcalengine-next-id st))
                       (ev (make-CalEvent nid (sanitize-ascii title 40) sd start-min end-min
                                          recur-kind (fxand recur-mask 127) has-until ud
-                                         (fmod (if (< color-tag 0) 0 color-tag) 5))))
+                                         (fmod (if (fx< color-tag 0) 0 color-tag) 5))))
                  (clockcalengine-with-events (clockcalengine-with-next-id st (+ nid 1))
                                              (vec-push es ev)))))))))
   (def- event-remove-loop ((es (vec CalEvent)) (i i64) (n i64) (id i64) (acc (vec CalEvent))) -> (vec CalEvent)
-    (if (>= i n) acc
+    (if (fx>= i n) acc
       (let ((ev (at es i)))
-        (event-remove-loop es (+ i 1) n id (if (= (calevent-id ev) id) acc (vec-push acc ev))))))
+        (event-remove-loop es (fx+ i 1) n id (if (fx= (calevent-id ev) id) acc (vec-push acc ev))))))
   (def event-remove ((st ClockCalEngine) (id i64)) -> ClockCalEngine
     (let ((es (clockcalengine-events st)))
       (clockcalengine-with-events st (event-remove-loop es 0 (len es) id (vec)))))
   (def- ev-lt? ((a CalEvent) (b CalEvent)) -> bool
-    (or (< (calevent-start-min a) (calevent-start-min b))
-        (and (= (calevent-start-min a) (calevent-start-min b)) (< (calevent-id a) (calevent-id b)))))
+    (or (fx< (calevent-start-min a) (calevent-start-min b))
+        (and (fx= (calevent-start-min a) (calevent-start-min b)) (fx< (calevent-id a) (calevent-id b)))))
   (def- rev-append-evs ((xs (list CalEvent)) (acc (list CalEvent))) -> (list CalEvent)
     (if (null xs) acc (rev-append-evs (cdr xs) (cons (car xs) acc))))
   (def- split-evs ((xs (list CalEvent)) (left (list CalEvent))
@@ -562,32 +567,32 @@
     (if (or (null xs) (null (cdr xs))) xs
       (let ((halves (split-evs xs nil nil)))
         (reverse (merge-evs-rev (sort-evs (at halves 0)) (sort-evs (at halves 1)) nil)))))
-  (def- collect-events-on-day ((es (vec CalEvent)) (i i64) (n i64) (day-num i64)
+  (def- collect-events-on-day ((es (vec CalEvent)) (i i64) (n i64) (day-num i64) (bit i64)
                                (acc (list CalEvent))) -> (list CalEvent)
-    (if (>= i n) acc
+    (if (fx>= i n) acc
       (let ((ev (at es i)))
-        (collect-events-on-day es (+ i 1) n day-num
-                               (if (event-occurs-on-day? ev day-num) (cons ev acc) acc)))))
-  (def- events-on-day-loop ((es (vec CalEvent)) (i i64) (n i64) (day-num i64)) -> (list CalEvent)
-    (sort-evs (collect-events-on-day es i n day-num nil)))
+        (collect-events-on-day es (fx+ i 1) n day-num bit (if (occurs? ev day-num bit) (cons ev acc) acc)))))
+  (def- events-on-day ((es (vec CalEvent)) (day-num i64)) -> (list CalEvent)
+    (sort-evs (collect-events-on-day es 0 (len es) day-num (dow-bit day-num) nil)))
   (def cal-events-on-day ((st ClockCalEngine) (y i64) (m i64) (d i64)) -> (list CalEvent)
     (if (not (valid-civil-date? y m d)) nil
-      (let ((es (clockcalengine-events st))) (events-on-day-loop es 0 (len es) (civil-to-days y m d)))))
-  (def- count-on-day-loop ((es (vec CalEvent)) (i i64) (n i64) (day-num i64) (cnt i64)) -> i64
-    (if (>= i n) cnt
-      (count-on-day-loop es (+ i 1) n day-num
-                         (if (event-occurs-on-day? (at es i) day-num) (+ cnt 1) cnt))))
+      (events-on-day (clockcalengine-events st) (civil-to-days y m d))))
+  (def- count-on-day-loop ((es (vec CalEvent)) (i i64) (n i64) (day-num i64) (bit i64) (cnt i64)) -> i64
+    (if (fx>= i n) cnt
+      (count-on-day-loop es (fx+ i 1) n day-num bit (if (occurs? (at es i) day-num bit) (fx+ cnt 1) cnt))))
+  (def- count-on-day ((es (vec CalEvent)) (day-num i64)) -> i64
+    (count-on-day-loop es 0 (len es) day-num (dow-bit day-num) 0))
   (def cal-day-event-count ((st ClockCalEngine) (y i64) (m i64) (d i64)) -> i64
     (if (not (valid-civil-date? y m d)) 0
-      (let ((es (clockcalengine-events st))) (count-on-day-loop es 0 (len es) (civil-to-days y m d) 0))))
+      (count-on-day (clockcalengine-events st) (civil-to-days y m d))))
   (def- month-counts-loop ((es (vec CalEvent)) (base-day i64) (d i64) (dim i64)
                            (acc (vec i64))) -> (vec i64)
-    (if (> d dim) acc
-      (month-counts-loop es base-day (+ d 1) dim
-                         (vec-push acc (count-on-day-loop es 0 (len es) (+ base-day (- d 1)) 0)))))
+    (if (fx> d dim) acc
+      (month-counts-loop es base-day (fx+ d 1) dim
+                         (vec-push acc (count-on-day es (fx+ base-day (fx- d 1)))))))
   (def cal-month-day-counts ((st ClockCalEngine) (y i64) (m i64)) -> (vec i64)
     (let ((dim (days-in-month y m)))
-      (if (<= dim 0) (vec) (month-counts-loop (clockcalengine-events st) (civil-to-days y m 1) 1 dim (vec)))))
+      (if (fx<= dim 0) (vec) (month-counts-loop (clockcalengine-events st) (civil-to-days y m 1) 1 dim (vec)))))
   (def- evs-to-occs ((evs (list CalEvent)) (day-num i64) (y i64) (m i64) (d i64)
                      (acc (list DayOccurrence))) -> (list DayOccurrence)
     (if (null evs) acc
@@ -596,23 +601,46 @@
                      (cons (make-DayOccurrence day-num y m d (calevent-id ev) (calevent-start-min ev)
                                                (calevent-end-min ev) (calevent-title ev)
                                                (calevent-color-tag ev)) acc)))))
-  (def- expand-month-loop ((st ClockCalEngine) (y i64) (m i64) (base-day i64) (d i64) (dim i64)
-                           (acc (list DayOccurrence))) -> (list DayOccurrence)
-    (if (> d dim) (reverse acc)
-      (let* ((dn (+ base-day (- d 1))) (es (clockcalengine-events st)))
-        (expand-month-loop st y m base-day (+ d 1) dim
-                           (evs-to-occs (events-on-day-loop es 0 (len es) dn) dn y m d acc)))))
+  ;; Events that can occur in days lo..hi, sorted once in descending (start, id) order so each day only
+  ;; filters them into ascending order.
+  (def- collect-month ((es (vec CalEvent)) (i i64) (n i64) (lo i64) (hi i64) (acc (list CalEvent))) -> (list CalEvent)
+    (if (fx>= i n) (rev-append-evs (sort-evs acc) nil)
+      (let ((ev (at es i)))
+        (collect-month es (fx+ i 1) n lo hi
+          (if (or (fx> (calevent-start-day ev) hi)
+                  (and (calevent-has-until ev) (fx< (calevent-recur-until-day ev) lo))
+                  (and (fx= (calevent-recur-kind ev) 0) (fx< (calevent-start-day ev) lo))) acc (cons ev acc))))))
+  ;; True when every adjacent pair of a descending list has distinct (start, id) keys.
+  (def- strict-order? ((xs (list CalEvent))) -> bool
+    (or (null xs) (null (cdr xs)) (and (ev-lt? (car (cdr xs)) (car xs)) (strict-order? (cdr xs)))))
+  ;; Events of a descending month list that occur on one day, in ascending order.
+  (def- filter-day ((xs (list CalEvent)) (day-num i64) (bit i64) (acc (list CalEvent))) -> (list CalEvent)
+    (if (null xs) acc
+      (filter-day (cdr xs) day-num bit (if (occurs? (car xs) day-num bit) (cons (car xs) acc) acc))))
+  ;; Sorted events of one day from the month list, or from a fresh per-day sort when the caller-built store
+  ;; repeats a (start, id) key and the shared order would not be unique.
+  (def- month-day-events ((es (vec CalEvent)) (ms (list CalEvent)) (uniq? bool) (day-num i64)) -> (list CalEvent)
+    (if uniq? (filter-day ms day-num (dow-bit day-num) nil) (events-on-day es day-num)))
+  (def- expand-month-loop ((es (vec CalEvent)) (ms (list CalEvent)) (uniq? bool) (y i64) (m i64) (base-day i64)
+                           (d i64) (dim i64) (acc (list DayOccurrence))) -> (list DayOccurrence)
+    (if (fx> d dim) (reverse acc)
+      (let ((dn (fx+ base-day (fx- d 1))))
+        (expand-month-loop es ms uniq? y m base-day (fx+ d 1) dim
+                           (evs-to-occs (month-day-events es ms uniq? dn) dn y m d acc)))))
   (def cal-expand-month ((st ClockCalEngine) (y i64) (m i64)) -> (list DayOccurrence)
     (let ((dim (days-in-month y m)))
-      (if (<= dim 0) nil (expand-month-loop st y m (civil-to-days y m 1) 1 dim nil))))
+      (if (fx<= dim 0) nil
+        (let* ((es (clockcalengine-events st)) (base (civil-to-days y m 1))
+               (ms (collect-month es 0 (len es) base (fx+ base (fx- dim 1)) nil)))
+          (expand-month-loop es ms (strict-order? ms) y m base 1 dim nil)))))
   (def events-overlap? ((a CalEvent) (b CalEvent)) -> bool
-    (and (< (calevent-start-min a) (calevent-end-min b)) (< (calevent-start-min b) (calevent-end-min a))))
+    (and (fx< (calevent-start-min a) (calevent-end-min b)) (fx< (calevent-start-min b) (calevent-end-min a))))
   (def- sorted-sweep-conflict? ((xs (list CalEvent)) (max-end i64) (has-prev bool)) -> bool
     (if (null xs) nil
       (let ((ev (car xs)))
-        (if (and has-prev (< (calevent-start-min ev) max-end)) t
+        (if (and has-prev (fx< (calevent-start-min ev) max-end)) t
           (sorted-sweep-conflict? (cdr xs)
-            (if (or (not has-prev) (> (calevent-end-min ev) max-end)) (calevent-end-min ev) max-end) t)))))
+            (if (or (not has-prev) (fx> (calevent-end-min ev) max-end)) (calevent-end-min ev) max-end) t)))))
   (def cal-sorted-day-has-conflict? ((xs (list CalEvent))) -> bool (sorted-sweep-conflict? xs 0 nil))
   (def cal-day-has-conflict? ((st ClockCalEngine) (y i64) (m i64) (d i64)) -> bool
     (if (not (valid-civil-date? y m d)) nil (cal-sorted-day-has-conflict? (cal-events-on-day st y m d))))
@@ -621,40 +649,41 @@
     (if (null rest) acc
       (let ((other (car rest)))
         (cond
-          ((>= (calevent-start-min other) (calevent-end-min ev)) acc)
+          ((fx>= (calevent-start-min other) (calevent-end-min ev)) acc)
           ((events-overlap? ev other)
            (let ((id1 (calevent-id ev)) (id2 (calevent-id other)))
              (conflicts-against ev (cdr rest) day-num
-                                (cons (make-EventConflict day-num (if (< id1 id2) id1 id2)
-                                                          (if (< id1 id2) id2 id1)) acc))))
+                                (cons (make-EventConflict day-num (if (fx< id1 id2) id1 id2)
+                                                          (if (fx< id1 id2) id2 id1)) acc))))
           (t (conflicts-against ev (cdr rest) day-num acc))))))
   (def- conflicts-pairs ((xs (list CalEvent)) (day-num i64)
                          (acc (list EventConflict))) -> (list EventConflict)
-    (if (null xs) (reverse acc)
+    (if (null xs) acc
       (conflicts-pairs (cdr xs) day-num (conflicts-against (car xs) (cdr xs) day-num acc))))
   (def cal-day-conflicts ((st ClockCalEngine) (y i64) (m i64) (d i64)) -> (list EventConflict)
     (if (not (valid-civil-date? y m d)) nil
-      (conflicts-pairs (cal-events-on-day st y m d) (civil-to-days y m d) nil)))
-  (def- rev-prepend-conflicts ((xs (list EventConflict)) (acc (list EventConflict))) -> (list EventConflict)
-    (if (null xs) acc (rev-prepend-conflicts (cdr xs) (cons (car xs) acc))))
-  (def- month-conflicts-loop ((st ClockCalEngine) (y i64) (m i64) (d i64) (dim i64)
+      (reverse (conflicts-pairs (cal-events-on-day st y m d) (civil-to-days y m d) nil))))
+  (def- month-conflicts-loop ((es (vec CalEvent)) (ms (list CalEvent)) (uniq? bool) (dn i64) (end i64)
                               (acc (list EventConflict))) -> (list EventConflict)
-    (if (> d dim) (reverse acc)
-      (month-conflicts-loop st y m (+ d 1) dim
-                            (rev-prepend-conflicts (cal-day-conflicts st y m d) acc))))
+    (if (fx> dn end) (reverse acc)
+      (month-conflicts-loop es ms uniq? (fx+ dn 1) end
+                            (conflicts-pairs (month-day-events es ms uniq? dn) dn acc))))
   (def cal-conflicts-in-month ((st ClockCalEngine) (y i64) (m i64)) -> (list EventConflict)
     (let ((dim (days-in-month y m)))
-      (if (<= dim 0) nil (month-conflicts-loop st y m 1 dim nil))))
+      (if (fx<= dim 0) nil
+        (let* ((es (clockcalengine-events st)) (base (civil-to-days y m 1)) (end (fx+ base (fx- dim 1)))
+               (ms (collect-month es 0 (len es) base end nil)))
+          (month-conflicts-loop es ms (strict-order? ms) base end nil)))))
   (def cal-event-overlaps-list? ((ev CalEvent) (xs (list CalEvent))) -> bool
     (cond ((null xs) nil)
-          ((and (not (= (calevent-id ev) (calevent-id (car xs)))) (events-overlap? ev (car xs))) t)
+          ((and (not (fx= (calevent-id ev) (calevent-id (car xs)))) (events-overlap? ev (car xs))) t)
           (t (cal-event-overlaps-list? ev (cdr xs)))))
   (def cal-event-has-conflict? ((st ClockCalEngine) (ev CalEvent) (y i64) (m i64) (d i64)) -> bool
     (if (not (valid-civil-date? y m d)) nil (cal-event-overlaps-list? ev (cal-events-on-day st y m d))))
 
   ;; Canonical deterministic state serialization and 56-bit / SHA-256 hashing (full and lock-redacted).
   (def- canon-alarms! ((as (vec Alarm)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (>= i n) sb
+    (if (fx>= i n) sb
       (let* ((a (at as i))
              (seg (cat (str (alarm-id a)) ":" (str (alarm-hour a)) ":" (str (alarm-minute a)) ":"
                        (str (alarm-repeat-mask a)) ":" (b01 (alarm-enabled a)) ":"
@@ -662,30 +691,30 @@
                        (str (alarm-snooze-until-mono a)) ":" (b01 (alarm-has-fired a)) ":"
                        (str (alarm-last-fired-slot a)) ":" (str (alarm-last-fired-utc-slot a)) ":"
                        (str (alarm-fire-count a)) ":" (lp (alarm-label a)) ";")))
-        (canon-alarms! as (+ i 1) n (strbuf-push-str! sb seg)))))
+        (canon-alarms! as (fx+ i 1) n (strbuf-push-str! sb seg)))))
   (def- canon-timers! ((ts (vec CountdownTimer)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (>= i n) sb
+    (if (fx>= i n) sb
       (let* ((tm (at ts i))
              (seg (cat (str (countdowntimer-id tm)) ":" (lp (countdowntimer-label tm)) ":"
                        (str (countdowntimer-duration-ms tm)) ":" (str (countdowntimer-remaining-ms tm)) ":"
                        (b01 (countdowntimer-running tm)) ":" (b01 (countdowntimer-completed tm)) ":"
                        (str (countdowntimer-fire-count tm)) ";")))
-        (canon-timers! ts (+ i 1) n (strbuf-push-str! sb seg)))))
+        (canon-timers! ts (fx+ i 1) n (strbuf-push-str! sb seg)))))
   (def- canon-laps! ((ls (vec StopwatchLap)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (>= i n) sb
+    (if (fx>= i n) sb
       (let ((l (at ls i)))
-        (canon-laps! ls (+ i 1) n
+        (canon-laps! ls (fx+ i 1) n
           (strbuf-push-str! sb (cat (str (stopwatchlap-index l)) ":" (str (stopwatchlap-split-ms l))
                                     ":" (str (stopwatchlap-total-ms l)) ";"))))))
   (def- canon-events! ((es (vec CalEvent)) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (>= i n) sb
+    (if (fx>= i n) sb
       (let* ((ev (at es i))
-             (seg (cat (str (calevent-id ev)) ":" (lp (calevent-title ev)) ":"
+             (seg (cat (str (calevent-id ev)) ":" (str (len (calevent-title ev))) ":" (calevent-title ev) ":"
                        (str (calevent-start-day ev)) ":" (str (calevent-start-min ev)) ":"
                        (str (calevent-end-min ev)) ":" (str (calevent-recur-kind ev)) ":"
                        (str (calevent-recur-mask ev)) ":" (b01 (calevent-has-until ev)) ":"
                        (str (calevent-recur-until-day ev)) ":" (str (calevent-color-tag ev)) ";")))
-        (canon-events! es (+ i 1) n (strbuf-push-str! sb seg)))))
+        (canon-events! es (fx+ i 1) n (strbuf-push-str! sb seg)))))
   (def clock-cal-state-canon ((st ClockCalEngine)) -> str
     (let* ((sw (clockcalengine-stopwatch st)) (as (clockcalengine-alarms st))
            (ts (clockcalengine-timers st)) (es (clockcalengine-events st))
