@@ -128,15 +128,13 @@
 
   ;; --- 256-bit byte-set classification (hardware-accelerated span dispatch) ---
 
-  ;; Checks whether bs equals a single contiguous byte range [lo..hi], returning (lo<<8)|hi or -1.
-  (def- bset-range-loop ((bs i32-vec) (b i64) (lo i64) (hi i64) (state i64)) -> i64
-    (cond
-      ((fx>= b 256) (if (fx>= state 1) (fxor (fxshl lo 8) hi) -1))
-      ((syn/bset-has? bs b)
-       (if (fx= state 2) -1 (bset-range-loop bs (fx+ b 1) (if (fx= state 0) b lo) b 1)))
-      ;; Outside the range. An empty 32-bit word is skipped at once.
-      (t (bset-range-loop bs (fx+ b (if (and (fx= (fxand b 31) 0) (fx= (i32-vec-ref bs (fxshr b 5)) 0)) 32 1))
-                          lo hi (if (fx= state 1) 2 state)))))
+  ;; Finds the next set byte (invert = 0) or unset byte (invert = -1), using 256 as the end sentinel.
+  (def- bset-next ((bs i32-vec) (b i64) (invert i64)) -> i64
+    (if (fx>= b 256) 256
+      (let* ((wi (fxshr b 5)) (off (fxand b 31))
+             (w (fxshr (fxand (fxxor (i32-vec-ref bs wi) invert) 4294967295) off)))
+        (if (fx= w 0) (bset-next bs (fxshl (fx+ wi 1) 5) invert)
+          (fx+ b (i64-ctz w))))))
 
   ;; Classifies a 256-bit byte set into packed (extra<<4)|kind for fast runtime scanning.
   ;; Kinds: 0=lut, 1=json-ws, 2=json-ascii-str, 3=range[lo..hi], 4=not-byte(c), 5=ascii, 6=not-html.
@@ -153,11 +151,13 @@
         ((and (fx= w0 -1) (fx= w1 -1342177477) (fx= w2 -1) (fx= w3 -1)
               (fx= w4 -1) (fx= w5 -1) (fx= w6 -1) (fx= w7 -1)) 6)
         (t
-         (let ((neg-b (syn/bset-singleton-byte (syn/bset-negate bs))))
-           (if (fx>= neg-b 0)
-             (fxor (fxshl neg-b 4) 4)
-             (let ((rg (bset-range-loop bs 0 0 0 0)))
-               (if (fx>= rg 0) (fxor (fxshl rg 4) 3) 0))))))))
+         (let ((gap (bset-next bs 0 -1)))
+           (if (and (fx< gap 256) (fx= (bset-next bs (fx+ gap 1) -1) 256))
+             (fxor (fxshl gap 4) 4)
+             (let* ((lo (bset-next bs 0 0)) (end (bset-next bs lo -1)))
+               (if (and (fx< lo 256) (fx= (bset-next bs end 0) 256))
+                 (fxor (fxshl (fxor (fxshl lo 8) (fx- end 1)) 4) 3)
+                 0))))))))
 
   ;; --- PegExpr -> OptExpr conversion & structural queries ---
 
@@ -972,14 +972,14 @@
   (def- make-femit ((max-insns i64)) -> FastEmit
     (make-fastemit nil nil 0 (fx* max-insns 4) nil 0 (map) nil 0 nil 0 (map) nil 0 (map) nil nil))
 
-  ;; Appends one 4-word instruction (op, a, b, c) in O(1) time.
+  ;; Appends one instruction in O(1) time, sharing a list cell between the opcode and operand a.
   (def- femit ((fe FastEmit) (op i64) (a i64) (b i64) (c i64)) -> FastEmit
     (if (fastemit-err fe) fe
       (let ((pc (fastemit-pc fe)) (mx (fastemit-max-pc fe)))
         (if (fx> (fx+ pc 4) mx)
           (fastemit-with-err fe t)
           (make-fastemit
-            (cons c (cons b (cons a (cons op (fastemit-code fe)))))
+            (cons c (cons b (cons (fxor (fxshl a 5) op) (fastemit-code fe))))
             (fastemit-patches fe) (fx+ pc 4) mx
             (fastemit-sets fe) (fastemit-nsets fe) (fastemit-set-map fe)
             (fastemit-luts fe) (fastemit-nluts fe)
@@ -1053,27 +1053,23 @@
                 (fe2 (femit (cdr lp) (fop-lit) (car lp) (fx+ 1 (fxshr n 4)) 0)))
            (if (fx>= cap-id 0) (femit fe2 (fop-close-cap) cap-id 0 0) fe2))))))
 
-  ;; Scans bs bytes once, packing up to 2 ASCII ranges (14 bits each) and up to 2 missing bytes.
-  (def- bset-swar-loop ((bs i32-vec) (b i64) (nr i64) (lo i64) (rg i64) (nm i64) (miss i64)) -> (values i64 i64 i64 i64)
-    (if (fx> b 256) (values nr rg nm miss)
-      (let ((on (and (fx< b 256) (not (fx= (fxand (i32-vec-ref bs (fxshr b 5)) (fxshl 1 (fxand b 31))) 0)))))
-        (cond
-          (on (bset-swar-loop bs (fx+ b 1) nr (if (fx< lo 0) b lo) rg nm miss))
-          (t (let* ((close (fx>= lo 0)) (ok (and close (fx< nr 2) (fx< b 129)))
-                    (rg2 (if ok (fxor rg (fxshl (fxor lo (fxshl (fx- b 1) 7)) (fx* nr 14))) rg))
-                    (nr2 (if close (if ok (fx+ nr 1) 99) nr))
-                    (miss2 (if (and (fx< b 256) (fx< nm 2)) (fxor miss (fxshl b (fx* nm 8))) miss)))
-               (bset-swar-loop bs (fx+ b 1) nr2 -1 rg2 (if (fx< b 256) (fx+ nm 1) nm) miss2)))))))
-  ;; Returns (descriptor . kind) for SWAR spans: 7=missing 2 bytes, 8=2 ASCII ranges, else kind 0.
-  (def- bset-swar-desc ((bs i32-vec)) -> (pair i64 i64)
-    (bind (nr rg nm miss) (bset-swar-loop bs 0 0 -1 0 0 0)
-      (cond ((fx= nm 2) (cons miss 7)) ((fx= nr 2) (cons rg 8)) (t (cons 0 0)))))
+  ;; Packs the SWAR span descriptor as (extra << 4) | kind. A zero result needs a byte table.
+  (def- bset-swar-desc ((bs i32-vec)) -> i64
+    (let* ((m0 (bset-next bs 0 -1)) (m1 (bset-next bs (fx+ m0 1) -1)))
+      (if (and (fx< m1 256) (fx= (bset-next bs (fx+ m1 1) -1) 256))
+        (fxor (fxshl (fxor m0 (fxshl m1 8)) 4) 7)
+        (let* ((lo (bset-next bs 0 0)) (end (bset-next bs lo -1))
+               (lo2 (bset-next bs end 0)) (end2 (bset-next bs lo2 -1)))
+          (if (and (fx<= end2 128) (fx= (bset-next bs end2 0) 256))
+            (fxor 8 (fxshl (fxor lo (fxor (fxshl (fx- end 1) 7)
+                                         (fxor (fxshl lo2 14) (fxshl (fx- end2 1) 21)))) 4))
+            0)))))
 
   ;; Emits a SWAR span descriptor when bits qualifies, else interns the byte-set table.
   (def- femit-span ((fe FastEmit) (bits i32-vec) (op i64) (c i64)) -> FastEmit
-    (let ((d (bset-swar-desc bits)))
-      (if (fx= (cdr d) 0) (let ((sp (fintern-set fe bits))) (femit (cdr sp) op (car sp) 0 c))
-        (femit fe op (car d) (cdr d) c))))
+    (let ((ke (bset-swar-desc bits)))
+      (if (fx= ke 0) (let ((sp (fintern-set fe bits))) (femit (cdr sp) op (car sp) 0 c))
+        (femit fe op (fxshr ke 4) (fxand ke 15) c))))
   ;; Emits a 0+ character-class span with classified hardware-accelerated kind.
   (def- compile-fspan ((bits i32-vec) (fe FastEmit)) -> FastEmit
     (let ((ke (classify-bset bits)))
@@ -1088,12 +1084,23 @@
         ((not (fx= kind 0)) (femit fe (fop-span-plus) 0 ke (fx+ cap-id 1)))
         (t (femit-span fe bits (fop-span-plus) (fx+ cap-id 1))))))
 
-  ;; Fills lut[b] = pc for every byte b present in 256-bit set bs.
+  ;; Drains set bits in 32-bit word w at byte offset base into lut[base+bit] = pc.
+  (def- fill-lut-word ((lut !i32-vec) (w i64) (base i64) (pc i64)) -> !i32-vec
+    (if (fx= w 0) lut
+      (fill-lut-word (i32-vec-set lut (fx+ base (i64-ctz w)) pc) (fxand w (fx- w 1)) base pc)))
+
+  ;; Fills lut[b] = pc for every byte b present in the 8-word bitset (0 out-of-line calls per bit).
+  (def- fill-lut-bset-words ((lut !i32-vec) (bs i32-vec) (pc i64) (wi i64)) -> !i32-vec
+    (if (fx>= wi 8) lut
+      (let ((w (fxand (i32-vec-ref bs wi) 4294967295)))
+        (fill-lut-bset-words (if (fx= w 0) lut (fill-lut-word lut w (fxshl wi 5) pc)) bs pc (fx+ wi 1)))))
+
+  ;; Fills lut[b] = pc for every byte b present in the set.
   (def- fill-lut-bset ((lut !i32-vec) (bs i32-vec) (pc i64) (b i64)) -> !i32-vec
-    (if (fx>= b 256) lut
-      (let ((w (i32-vec-ref bs (fxshr b 5))))
-        (if (and (fx= (fxand b 31) 0) (fx= w 0)) (fill-lut-bset lut bs pc (fx+ b 32))
-          (fill-lut-bset (if (not (fx= (fxand w (fxshl 1 (fxand b 31))) 0)) (i32-vec-set lut b pc) lut) bs pc (fx+ b 1))))))
+    (if (fx= b 0) (fill-lut-bset-words lut bs pc 0)
+      (let ((hit (bset-next bs b 0)))
+        (if (fx= hit 256) lut
+          (fill-lut-bset (i32-vec-set lut hit pc) bs pc (fx+ hit 1))))))
 
   ;; Counts leading consecutive disjoint non-nullable cut-free arms in xs.
   (def- count-disjoint-prefix ((xs (list OptExpr)) (sufs (list (pair bool i32-vec))) (ctx FastCtx) (cnt i64)) -> i64
@@ -1836,10 +1843,16 @@
              (fe5 (emit-delim-stubs stubs ctx (fastemit-with-stubs fe4 nil))))
         (compile-frules-loop (fx+ i 1) nr ctx rpcs2 fe5))))
 
-  ;; Materializes reversed instruction list into a unique !i32-vec.
+  ;; Unpacks reversed (c, b, (a << 5) | op) groups into the stride-4 bytecode.
   ;; @opt-hot
-  (def- fill-rev ((xs (list i64)) (i i64) (dst !i32-vec)) -> !i32-vec
-    (if (null xs) dst (fill-rev (cdr xs) (fx- i 1) (i32-vec-set dst i (car xs)))))
+  (def- fill-rev ((xs (list i64)) (pc i64) (dst !i32-vec)) -> !i32-vec
+    (if (null xs) dst
+      (let* ((rest (cddr xs)) (head (car rest))
+             ((d1 !i32-vec) (i32-vec-set dst pc (fxand head 31)))
+             ((d2 !i32-vec) (i32-vec-set d1 (fx+ pc 1) (fxshr head 5)))
+             ((d3 !i32-vec) (i32-vec-set d2 (fx+ pc 2) (cadr xs)))
+             ((d4 !i32-vec) (i32-vec-set d3 (fx+ pc 3) (car xs))))
+        (fill-rev (cdr rest) (fx- pc 4) d4))))
 
   ;; Applies deferred (lane . val) patches to code.
   ;; @opt-hot
@@ -1855,14 +1868,18 @@
           (patch-fcalls (i32-vec-set code (fx+ pc 1) (i32-vec-ref rpcs (fx- -1 a))) (fx+ pc 4) end rpcs)
           (patch-fcalls code (fx+ pc 4) end rpcs)))))
 
-  ;; Expands one 8-word bitset into 256 u8 bytes at out[dbase..dbase+255].
+  ;; Drains set bits in 32-bit word w at byte offset base into out[base+bit] = 1.
   ;; @opt-hot
-  (def- expand-one-set ((bs i32-vec) (dbase i64) (b i64) (out !u8-vec)) -> !u8-vec
-    (if (fx>= b 256) out
-      (let ((w (i32-vec-ref bs (fxshr b 5))))
-        (cond ((and (fx= (fxand b 31) 0) (fx= w 0)) (expand-one-set bs dbase (fx+ b 32) out))
-              ((fx= (fxand w (fxshl 1 (fxand b 31))) 0) (expand-one-set bs dbase (fx+ b 1) out))
-              (t (expand-one-set bs dbase (fx+ b 1) (u8-vec-set out (fx+ dbase b) 1)))))))
+  (def- expand-set-word ((w i64) (base i64) (out !u8-vec)) -> !u8-vec
+    (if (fx= w 0) out
+      (expand-set-word (fxand w (fx- w 1)) base (u8-vec-set out (fx+ base (i64-ctz w)) 1))))
+
+  ;; Expands one 8-word bitset into 256 u8 bytes at out[dbase..dbase+255] with 8 loads and inline bit-drain.
+  ;; @opt-hot
+  (def- expand-one-set ((bs i32-vec) (dbase i64) (wi i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= wi 8) out
+      (let ((w (fxand (i32-vec-ref bs wi) 4294967295)))
+        (expand-one-set bs dbase (fx+ wi 1) (if (fx= w 0) out (expand-set-word w (fx+ dbase (fxshl wi 5)) out))))))
 
   ;; Materializes reversed list of 256-bit sets into one flat ns*256 u8-vec.
   (def- pack-fbsets ((rev-sets (list i32-vec)) (idx i64) (out !u8-vec)) -> u8-vec
@@ -1921,7 +1938,7 @@
                   (if (fastemit-err fef)
                     nil
                     (let* ((pend (fastemit-pc fef))
-                           ((c0 !i32-vec) (fill-rev (fastemit-code fef) (fx- pend 1) (i32-vec-make pend 0)))
+                           ((c0 !i32-vec) (fill-rev (fastemit-code fef) (fx- pend 4) (i32-vec-make pend 0)))
                            ((c1 !i32-vec) (apply-fpatches c0 (reverse (fastemit-patches fef))))
                            (code (patch-fcalls c1 0 pend rpcs))
                            (ns (fastemit-nsets fef))
