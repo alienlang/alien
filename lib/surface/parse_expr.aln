@@ -147,24 +147,22 @@
     (or (eq k 'dot) (eq k 'lparen) (eq k 'lbrack) (eq k 'pipe-gt)))
 
   ;; Classifies brace-terminated statements so recognition and parsing share one keyword lookup.
-  (def- block-like-kind ((ps pt/ParseState)) -> (? sym)
-    (let* ((tok (pt/ps-cur ps))
-           (k (lx/tok-kind tok)))
-      (cond
-        ((eq k 'lbrace) 'lbrace)
-        ((not (eq k 'ident)) nil)
-        (t
-         (let* ((s (lx/tok-text tok))
-                (b0 (if (fx> (len s) 0) (byte s 0) 0)))
-           (case b0
-             (105 (cond ((equal s "if") 'if) ((equal s "if_some") 'if-some) ((equal s "if_match") 'if-match) (t nil)))
-             (109 (if (equal s "match") 'match nil))
-             (99 (cond ((equal s "cond") 'cond) ((equal s "case") 'case) ((equal s "catch_return") 'catch-return) (t nil)))
-             (108 (cond ((equal s "loop") 'loop) ((equal s "let_par") 'let-par) (t nil)))
-             (100 (if (equal s "do") 'do nil))
-             (112 (if (equal s "par_let") 'par-let nil))
-             (119 (cond ((equal s "with_arena") 'arena) ((equal s "when_some") 'when-some) ((equal s "when_match") 'when-match) (t nil)))
-             (else nil)))))))
+  (def- block-like-kind ((tok lx/Tok) (k sym)) -> (? sym)
+    (cond
+      ((eq k 'lbrace) 'lbrace)
+      ((not (eq k 'ident)) nil)
+      (t
+       (let* ((s (lx/tok-text tok))
+              (b0 (if (fx> (len s) 0) (byte s 0) 0)))
+         (case b0
+           (105 (cond ((equal s "if") 'if) ((equal s "if_some") 'if-some) ((equal s "if_match") 'if-match) (t nil)))
+           (109 (if (equal s "match") 'match nil))
+           (99 (cond ((equal s "cond") 'cond) ((equal s "case") 'case) ((equal s "catch_return") 'catch-return) (t nil)))
+           (108 (cond ((equal s "loop") 'loop) ((equal s "let_par") 'let-par) (t nil)))
+           (100 (if (equal s "do") 'do nil))
+           (112 (if (equal s "par_let") 'par-let nil))
+           (119 (cond ((equal s "with_arena") 'arena) ((equal s "when_some") 'when-some) ((equal s "when_match") 'when-match) (t nil)))
+           (else nil))))))
 
   ;; Zero-alloc span accessors for a PNode or wrapped EmitNode (avoids temporary 2-element vec allocations).
   (def- pn-l0 ((pn any)) -> i64
@@ -186,7 +184,7 @@
   (def- pn-lead ((pn any)) -> any
     (if (eq (at pn 0) 'emit) (at (at pn 1) 8) (at pn 8)))
 
-  ;; Strips leading trivia from a PNode while preserving depth and optional slot-11 form tag/meta (inline <= 12 slots).
+  ;; Reuses a PNode without leading trivia. Copies preserve depth and the optional form slot.
   (def- pn-strip-lead ((pn any)) -> any
     (let ((tag (at pn 0)))
       (cond
@@ -194,6 +192,7 @@
         ((eq tag 'lcall)
          (vec 'lcall (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6)
               nil (at pn 8) (at pn 9) (at pn 10) (pl/pnode-fslot pn)))
+        ((null (at pn 8)) pn)
         ((fx> (vec-len pn) 11)
          (vec tag (at pn 1) (at pn 2) (at pn 3) (at pn 4) (at pn 5) (at pn 6) (at pn 7)
               nil (at pn 9) (at pn 10) (vec-ref pn 11)))
@@ -211,13 +210,13 @@
              nil (at pn 9) (at pn 10)))
       (pn-strip-lead pn)))
 
-  ;; Collects all Comment records from a list of strictly 'cmt PNodes, or returns nil if any non-'cmt is present.
-  (def- collect-all-cmts ((xs (list any)) (acc (list any))) -> any
+  ;; Collects comments with a separate success flag so executable bodies need no result allocation.
+  (def- collect-all-cmts ((xs (list any)) (acc (list any))) -> (values bool (list any))
     (cond
-      ((null xs) (vec t acc))
+      ((null xs) (values t acc))
       ((eq (at (car xs) 0) 'cmt)
        (collect-all-cmts (cdr xs) (append-cmts acc (trivia->list (at (car xs) 1)))))
-      (t (vec nil nil))))
+      (t (values nil nil))))
 
   ;; Splits items into #(ok pre-cmts single-expr post-cmts) iff items has exactly one non-'cmt PNode.
   (def- extract-single-item ((xs (list any)) (pre (list any))) -> any
@@ -226,9 +225,9 @@
       ((eq (at (car xs) 0) 'cmt)
        (extract-single-item (cdr xs) (append-cmts pre (trivia->list (at (car xs) 1)))))
       (t
-       (let ((post (collect-all-cmts (cdr xs) nil)))
-         (if (at post 0)
-           (vec t pre (car xs) (at post 1))
+       (bind ((all-cmts bool) (post (list any))) (collect-all-cmts (cdr xs) nil)
+         (if all-cmts
+           (vec t pre (car xs) post)
            (vec nil nil nil nil))))))
 
   ;; Wraps a list of body PNodes into a single PNode using the Section 6.1 single-expression slot rule, preserving trivia.
@@ -1667,88 +1666,97 @@
 
   ;; Tail-recursively parses statements inside '{ ... }' into rev-items until '}', returning #(items l1 c1 trail ps1 acc1).
   (def- parse-block-stmts ((ps any) (env any) (acc any) (tail-p bool) (rev-items (list any))) -> any
-    (cond
-      ((eq (pt/ps-kind ps) 'rbrace)
-       (let ((elc (pt/tok-end-lc ps)))
-         (vec (finish-rbrace-items ps rev-items) (at elc 0) (at elc 1) (pt/ps-trail ps) (pt/ps-next ps) acc)))
-      ;; Reject local tuple const (a, b) = ... cleanly instead of looping infinitely
-      ((and (pt/ps-is-kw ps "const") (eq (pt/ps-peek-kind ps 1) 'lparen))
-       (pt/p-fail ps "tuple destructuring is not supported for local const; use let (a, b) = ..."))
-      ;; let (a, b) = e; -> (bind (a b) e rest...)
-      ((and (pt/ps-is-kw ps "let") (eq (pt/ps-peek-kind ps 1) 'lparen))
-       (let ((d (pt/ps-depth ps)))
-         (if (fx>= d 512)
-           (pt/p-fail ps "nesting depth exceeds maximum (512)")
-           (p-let* ((l0 (pt/ps-line ps))
-                    (c0 (pt/ps-col ps))
-                    (lead (pt/ps-lead ps))
-                    (:try rt (parse-bind-targets (pt/ps-next (pt/ps-next ps)) env acc nil))
-                    (:try ps1 (pt/ps-expect (at rt 3) 'eq "expected '=' after let (...) destructuring"))
-                    (:try re (parse-expr ps1 env (at rt 2) nil))
-                    (st-trail (pt/ps-trail (at re 1)))
-                    (:try ps2 (pt/ps-expect (at re 1) 'semi "expected ';' after let (...) destructuring"))
-                    (prod (pn-append-trail (at re 0) nil st-trail))
-                    (:try rr (parse-block-stmts (pt/ps-with-depth ps2 (fx+ d 1)) (at rt 1) (at re 2) tail-p nil))
-                    (body (ensure-body-expr (at rr 0) (at rr 1) (at rr 2) (at rr 1) (at rr 2)))
-                    (tlist (pl/p-list (at rt 0) l0 c0 l0 (fx+ c0 3) "" "" nil nil))
-                    (bn (pl/p-form 'bind-form nil
-                                   (cons (pl/p-atom "bind" l0 c0 l0 (fx+ c0 4) "" "" nil nil)
-                                         (cons tlist (cons prod body)))
-                                   l0 c0 (at rr 1) (at rr 2) "" "" lead nil)))
-             (vec (reverse (cons bn rev-items)) (at rr 1) (at rr 2) (at rr 3)
-                  (pt/ps-with-depth (at rr 4) d) (at rr 5))))))
-      ;; Consecutive let/const bindings -> single (let* (...) rest...)
-      ((or (pt/ps-is-kw ps "let") (pt/ps-is-kw ps "const"))
-       (let ((d (pt/ps-depth ps)))
-         (if (fx>= d 512)
-           (pt/p-fail ps "nesting depth exceeds maximum (512)")
-           (p-let* ((l0 (pt/ps-line ps))
-                    (c0 (pt/ps-col ps))
-                    (lead (pt/ps-lead ps))
-                    (:try rl (parse-let-star-binds ps env acc nil))
-                    (:try rr (parse-block-stmts (pt/ps-with-depth (at rl 3) (fx+ d 1)) (at rl 1) (at rl 2) tail-p nil))
-                    (body (ensure-body-expr (at rr 0) (at rr 1) (at rr 2) (at rr 1) (at rr 2)))
-                    (blist (pl/p-list (at rl 0) l0 c0 (at rr 1) (at rr 2) "" "" nil nil))
-                    (ln (pl/p-form 'let-star nil
-                                   (cons (pl/p-atom "let*" l0 c0 l0 (fx+ c0 4) "" "" nil nil)
-                                         (cons blist body))
-                                   l0 c0 (at rr 1) (at rr 2) "" "" lead nil)))
-             (vec (reverse (cons ln rev-items)) (at rr 1) (at rr 2) (at rr 3)
-                  (pt/ps-with-depth (at rr 4) d) (at rr 5))))))
-      ;; Both statement forms share terminator and trivia handling.
-      (t
-       (p-let* ((block-like (block-like-kind ps))
-                (loop-tail (and tail-p (fx> (pl/env-loop-depth env) 0)))
-                (lc0 (if loop-tail (pl/acc-lcall-count acc) 0))
-                (:try rs (if block-like (parse-block-like-expr block-like ps env acc tail-p)
-                             (parse-expr ps env acc tail-p)))
-                (spn (vec-ref rs 0))
-                (ps1 (vec-ref rs 1))
-                (acc1 (vec-ref rs 2))
-                (k1 (pt/ps-kind ps1)))
-         (cond
-           ((eq k1 'rbrace)
-            (bind ((l1 i64) (c1 i64)) (pt/tok-end-lc-mv ps1)
-              (vec (finish-rbrace-items ps1 (cons spn rev-items)) l1 c1 (pt/ps-trail ps1) (pt/ps-next ps1) acc1)))
-           ((and (not block-like) (not (eq k1 'semi)))
-            (pt/p-fail ps1 "expected ';' or '}' after expression statement"))
-           ((and loop-tail (not (fx= lc0 (pl/acc-lcall-count acc1))))
-            (check-nontail-lcall env t (pt/ps-line ps) (pt/ps-col ps)))
-           ((eq k1 'semi)
-            (let* ((rev1t (cons (pn-append-trail spn nil (pt/ps-trail ps1)) rev-items))
-                   (ps2 (pt/ps-next ps1)))
-              (if (eq (pt/ps-kind ps2) 'rbrace)
-                (bind ((l1 i64) (c1 i64)) (pt/tok-end-lc-mv ps2)
-                  (let ((npn (pl/p-atom "nil" (pt/ps-line ps1) (pt/ps-col ps1) l1 c1 "" "" (pt/ps-lead ps2) nil)))
-                    (vec (reverse (cons npn rev1t)) l1 c1 (pt/ps-trail ps2) (pt/ps-next ps2) acc1)))
-                (parse-block-stmts ps2 env acc1 tail-p rev1t))))
-           (t (parse-block-stmts ps1 env acc1 tail-p (cons spn rev-items))))))))
+    (let* ((tok (pt/ps-cur ps))
+           (k (lx/tok-kind tok))
+           (binding (if (eq k 'ident)
+                      (let ((text (lx/tok-text tok)))
+                        (case (len text)
+                          (3 (if (equal text "let") 'let nil))
+                          (5 (if (equal text "const") 'const nil))
+                          (else nil)))
+                      nil)))
+      (cond
+        ((eq k 'rbrace)
+         (let ((elc (pt/tok-end-lc ps)))
+           (vec (finish-rbrace-items ps rev-items) (at elc 0) (at elc 1) (pt/ps-trail ps) (pt/ps-next ps) acc)))
+        ;; Reject local tuple const (a, b) = ... cleanly instead of looping infinitely
+        ((and (eq binding 'const) (eq (pt/ps-peek-kind ps 1) 'lparen))
+         (pt/p-fail ps "tuple destructuring is not supported for local const; use let (a, b) = ..."))
+        ;; let (a, b) = e; -> (bind (a b) e rest...)
+        ((and (eq binding 'let) (eq (pt/ps-peek-kind ps 1) 'lparen))
+         (let ((d (pt/ps-depth ps)))
+           (if (fx>= d 512)
+             (pt/p-fail ps "nesting depth exceeds maximum (512)")
+             (p-let* ((l0 (pt/ps-line ps))
+                      (c0 (pt/ps-col ps))
+                      (lead (pt/ps-lead ps))
+                      (:try rt (parse-bind-targets (pt/ps-next (pt/ps-next ps)) env acc nil))
+                      (:try ps1 (pt/ps-expect (at rt 3) 'eq "expected '=' after let (...) destructuring"))
+                      (:try re (parse-expr ps1 env (at rt 2) nil))
+                      (st-trail (pt/ps-trail (at re 1)))
+                      (:try ps2 (pt/ps-expect (at re 1) 'semi "expected ';' after let (...) destructuring"))
+                      (prod (pn-append-trail (at re 0) nil st-trail))
+                      (:try rr (parse-block-stmts (pt/ps-with-depth ps2 (fx+ d 1)) (at rt 1) (at re 2) tail-p nil))
+                      (body (ensure-body-expr (at rr 0) (at rr 1) (at rr 2) (at rr 1) (at rr 2)))
+                      (tlist (pl/p-list (at rt 0) l0 c0 l0 (fx+ c0 3) "" "" nil nil))
+                      (bn (pl/p-form 'bind-form nil
+                                     (cons (pl/p-atom "bind" l0 c0 l0 (fx+ c0 4) "" "" nil nil)
+                                           (cons tlist (cons prod body)))
+                                     l0 c0 (at rr 1) (at rr 2) "" "" lead nil)))
+               (vec (reverse (cons bn rev-items)) (at rr 1) (at rr 2) (at rr 3)
+                    (pt/ps-with-depth (at rr 4) d) (at rr 5))))))
+        ;; Consecutive let/const bindings -> single (let* (...) rest...)
+        (binding
+         (let ((d (pt/ps-depth ps)))
+           (if (fx>= d 512)
+             (pt/p-fail ps "nesting depth exceeds maximum (512)")
+             (p-let* ((l0 (pt/ps-line ps))
+                      (c0 (pt/ps-col ps))
+                      (lead (pt/ps-lead ps))
+                      (:try rl (parse-let-star-binds ps env acc nil))
+                      (:try rr (parse-block-stmts (pt/ps-with-depth (at rl 3) (fx+ d 1)) (at rl 1) (at rl 2) tail-p nil))
+                      (body (ensure-body-expr (at rr 0) (at rr 1) (at rr 2) (at rr 1) (at rr 2)))
+                      (blist (pl/p-list (at rl 0) l0 c0 (at rr 1) (at rr 2) "" "" nil nil))
+                      (ln (pl/p-form 'let-star nil
+                                     (cons (pl/p-atom "let*" l0 c0 l0 (fx+ c0 4) "" "" nil nil)
+                                           (cons blist body))
+                                     l0 c0 (at rr 1) (at rr 2) "" "" lead nil)))
+               (vec (reverse (cons ln rev-items)) (at rr 1) (at rr 2) (at rr 3)
+                    (pt/ps-with-depth (at rr 4) d) (at rr 5))))))
+        ;; Both statement forms share terminator and trivia handling.
+        (t
+         (p-let* ((block-like (block-like-kind tok k))
+                  (loop-tail (and tail-p (fx> (pl/env-loop-depth env) 0)))
+                  (lc0 (if loop-tail (pl/acc-lcall-count acc) 0))
+                  (:try rs (if block-like (parse-block-like-expr block-like ps env acc tail-p)
+                               (parse-expr ps env acc tail-p)))
+                  (spn (vec-ref rs 0))
+                  (ps1 (vec-ref rs 1))
+                  (acc1 (vec-ref rs 2))
+                  (k1 (pt/ps-kind ps1)))
+           (cond
+             ((eq k1 'rbrace)
+              (bind ((l1 i64) (c1 i64)) (pt/tok-end-lc-mv ps1)
+                (vec (finish-rbrace-items ps1 (cons spn rev-items)) l1 c1 (pt/ps-trail ps1) (pt/ps-next ps1) acc1)))
+             ((and (not block-like) (not (eq k1 'semi)))
+              (pt/p-fail ps1 "expected ';' or '}' after expression statement"))
+             ((and loop-tail (not (fx= lc0 (pl/acc-lcall-count acc1))))
+              (check-nontail-lcall env t (pt/ps-line ps) (pt/ps-col ps)))
+             ((eq k1 'semi)
+              (let* ((rev1t (cons (pn-append-trail spn nil (pt/ps-trail ps1)) rev-items))
+                     (ps2 (pt/ps-next ps1)))
+                (if (eq (pt/ps-kind ps2) 'rbrace)
+                  (bind ((l1 i64) (c1 i64)) (pt/tok-end-lc-mv ps2)
+                    (let ((npn (pl/p-atom "nil" (pt/ps-line ps1) (pt/ps-col ps1) l1 c1 "" "" (pt/ps-lead ps2) nil)))
+                      (vec (reverse (cons npn rev1t)) l1 c1 (pt/ps-trail ps2) (pt/ps-next ps2) acc1)))
+                  (parse-block-stmts ps2 env acc1 tail-p rev1t))))
+             (t (parse-block-stmts ps1 env acc1 tail-p (cons spn rev-items)))))))))
 
   ;; Ensures a body-item list contains at least one executable expression (appending 'nil' if empty or comments-only).
   (def- ensure-body-expr ((items (list any)) (l0 i64) (c0 i64) (l1 i64) (c1 i64)) -> (list any)
-    (let ((chk (collect-all-cmts items nil)))
-      (if (at chk 0)
-        (list (pl/p-atom "nil" l0 c0 l1 c1 "" "" (at chk 1) nil))
+    (bind ((all-cmts bool) (cmts (list any))) (collect-all-cmts items nil)
+      (if all-cmts
+        (list (pl/p-atom "nil" l0 c0 l1 c1 "" "" cmts nil))
         items)))
 
   ;; Internal worker parsing '{ ... }' body-list slot, optionally attaching '{' leading comments onto the first item.
@@ -1786,6 +1794,6 @@
 
   ;; Parses a single statement or expression (delegates to parse-expr or block-like expr).
   (def parse-stmt-or-expr ((ps any) (env any) (acc any) (tail-p bool)) -> any
-    (let ((kind (block-like-kind ps)))
+    (let* ((tok (pt/ps-cur ps)) (kind (block-like-kind tok (lx/tok-kind tok))))
       (if kind (parse-block-like-expr kind ps env acc tail-p)
         (parse-expr ps env acc tail-p)))))

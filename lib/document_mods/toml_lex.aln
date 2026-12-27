@@ -642,22 +642,22 @@
              i
              (scan-basic-del-utf8 s (fx+ i 1) n))))))
 
-  ;; Non-loop 3-word (24B) + 25th-byte quote check carry-free u64 SWAR basic-string finder for clean-lf? input (no DEL).
-  (def- scan-basic-short ((s str) (i i64) (n i64)) -> i64
-    (let ((hi (clamp-n s n)) (lo (if (fx< i 0) 0 i)))
+  ;; Finds a basic-string special in a bounded span via three words and a 25th-byte quote check.
+  (def- scan-basic-short-in ((s str) (lo i64) (hi i64)) -> i64
+    (let ((remaining (fx- hi lo)))
       (cond
-        ((fx>= lo hi) hi)
-        ((fx<= 8 (fx- hi lo))
+        ((fx<= remaining 0) hi)
+        ((fx<= 8 remaining)
          (let ((m0 (basic-spec-u64 (bytes-u64-at s lo))))
            (if (not (u64= m0 0))
              (fx+ lo (swar8-hit m0))
              (let ((i1 (fx+ lo 8)))
-               (if (fx<= 8 (fx- hi i1))
+               (if (fx<= 16 remaining)
                  (let ((m1 (basic-spec-u64 (bytes-u64-at s i1))))
                    (if (not (u64= m1 0))
                      (fx+ i1 (swar8-hit m1))
                      (let ((i2 (fx+ lo 16)))
-                       (if (fx<= 8 (fx- hi i2))
+                       (if (fx<= 24 remaining)
                          (let ((m2 (basic-spec-u64 (bytes-u64-at s i2))))
                            (if (not (u64= m2 0))
                              (fx+ i2 (swar8-hit m2))
@@ -666,6 +666,10 @@
                          (bytes-find-json-special s i2 hi)))))
                  (bytes-find-json-special s i1 hi))))))
         (t (bytes-find-json-special s lo hi)))))
+
+  ;; Clamps the caller's bounds before the DEL-free basic-string scan.
+  (def- scan-basic-short ((s str) (i i64) (n i64)) -> i64
+    (scan-basic-short-in s (if (fx< i 0) 0 i) (clamp-n s n)))
 
   ;; Shared 16B+8B+1B wrap-free carry-free SWAR loop body for 1-byte and 2-byte finders (zero loads >= n).
   (defmacro swar16-find-body (step16 step8 step1 m0-expr m1-expr tail-hit miss-val)
@@ -724,7 +728,7 @@
 
   ;; Finds the next '"', '\', or invalid control byte (< 32 except tab 9, or DEL 127) skipping validated UTF-8 >= 128.
   (def- scan-basic-stop ((s str) (i i64) (n i64) (no-del? bool)) -> i64
-    (let ((j (if no-del? (scan-basic-short s i n) (scan-basic-del-utf8 s i n))))
+    (let ((j (if no-del? (scan-basic-short-in s i n) (scan-basic-del-utf8 s i n))))
       (if (fx>= j n)
         n
         (let ((b (byte s j)))
