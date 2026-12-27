@@ -227,10 +227,11 @@
                         ((xaf-is-sym-node lhs-nd) (at lhs-nd 2))
                         ((and (eq (at lhs-nd 0) 'list) (fx= (xaf-list-len (at lhs-nd 1)) 2))
                          (xaf-sym-low (xaf-item-node (car (at lhs-nd 1)))))
-                        (t nil))))
+                        (t nil)))
+               (b2 (if (xaf-t18-valid-binder-p vname) (put bound vname t) bound)))
           (bind (tchg lhs2)
             (if (and (eq (at lhs-nd 0) 'list) (fx= (xaf-list-len (at lhs-nd 1)) 2))
-              (bind (tc ty2) (xaf-xform-type-node (xaf-item-node (cadr (at lhs-nd 1))) bound flags)
+              (bind (tc ty2) (xaf-xform-type-node (xaf-item-node (cadr (at lhs-nd 1))) b2 flags)
                 (if tc
                   (values t (xaf-mk-list-node (list (car (at lhs-nd 1)) (xaf-item-with-node (cadr (at lhs-nd 1)) ty2))
                                               (at lhs-nd 2)))
@@ -243,8 +244,7 @@
                               (xaf-mk-list-node (list (if tchg (xaf-item-with-node lhs-it lhs2) lhs-it)
                                                       (if echg (xaf-item-with-node rhs-it rhs2) rhs-it))
                                                 (at bnd 2)))
-                            bi))
-                     (b2 (if (xaf-t18-valid-binder-p vname) (put bound vname t) bound)))
+                            bi)))
                 (xaf-t18-xform-some-bnds-loop (cdr xs) b2 flags (cons bi2 acc) (or any-chg chg))))))
         (xaf-t18-xform-some-bnds-loop (cdr xs) bound flags (cons bi acc) any-chg)))))
 
