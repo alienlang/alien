@@ -413,11 +413,17 @@
                                                                                9.5 (f64/ (f64 (fxmod (fx* i 7919) 1000)) 200.0)))
                                                               (range 0 (fx* 2 bigv))))))))
          (apv (alloc! sess "f32" 64)) (api (alloc! sess "i32" 64)) (asem (alloc! sess "i32" 2)) (aout (alloc! sess "i32" 2))
-         (_az (x!! sess (jn (list "SV_SET_I32" asem "73,55"))))
-         (_am (x!! sess (jn (list "SV_ARGMAX" big 2 bigv apv api asem aout 1 0 32))))
-         (amv (sv/sv-get-i32! sess aout 0 2)))
+         ;; The caller zeroes the arrival counters once. The last CTA of a row resets its counter, so a second launch works
+         ;; without zeroing. The output is overwritten before each launch, so that a launch without a result shows.
+         (_az (x!! sess (jn (list "SV_ZERO" asem 2))))
+         (amv (lmap (lambda (run)
+                      (let* ((_o (x!! sess (jn (list "SV_SET_I32" aout "-1,-1"))))
+                             (_am (x!! sess (jn (list "SV_ARGMAX" big 2 bigv apv api asem aout 1 0 32)))))
+                        (list run (sv/sv-get-i32! sess aout 0 2) (sv/sv-get-i32! sess asem 0 2))))
+                    (list 1 2))))
     (l3/l3-free-all! sess (list lgb tb pb sb rs rp pr out big apv api asem aout))
-    (check! (cat "kernels: SV_ARGMAX 32-CTA exact argmax with ties -> lowest index " (str amv)) (equal amv (list 31337 777)))
+    (check! (cat "kernels: SV_ARGMAX 32-CTA exact argmax with ties -> lowest index, twice on one counter that ends at 0 " (str amv))
+            (equal amv (list (list 1 (list 31337 777) (list 0 0)) (list 2 (list 31337 777) (list 0 0)))))
     (check! (cat "kernels: SV_SAMPLE top-p probabilities == host filter (max err " (str perr) ")") (f64< perr 0.00002))
     (check! (cat "kernels: SV_SAMPLE " (str rr) " seeded draws ~ top-p(softmax/T): chi2 " (s/fmt-f64-2 (car c2)) " (df "
                  (str (nth 1 c2)) ", crit " (s/fmt-f64-2 (chi2-crit (nth 1 c2))) ")")
