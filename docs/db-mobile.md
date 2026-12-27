@@ -412,6 +412,8 @@ Build the 16 KiB ELF page-aligned (`-Wl,-z,max-page-size=16384`, Android 15 SDK 
 ./ext/db_mobile/android/build_android_so.aln --profile search --api 26
 ```
 
+If the app shrinks its release build, list [`consumer-rules.pro`](../ext/db_mobile/android/consumer-rules.pro) in `proguardFiles`, or in `consumerProguardFiles` of the library module that has `AlienDB.kt`, because R8 may otherwise change the parameters that the native library reads.
+
 Use `com.alien.dbmobile.AlienDB` from a Kotlin coroutine. As in the Swift
 example, provision `notes_app` with `create` and an encoded ADMQ create request
 before its first open.

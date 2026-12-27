@@ -405,6 +405,9 @@ Every standard module under [`lib/touch_kit/`](../lib/touch_kit/) compiles under
     ([`tkRunReload:`](../ext/touch_kit/ios/AMTouchKitAdapter.h)), and serialized sheet-delegate +
     [`dismissPresentation:`](../ext/touch_kit/ios/AMTouchKitAdapter.h) dismissal.
 - **Android ([`TouchKitAndroidAdapter.java`](../ext/touch_kit/android/TouchKitAndroidAdapter.java)):**
+  - An app that shrinks its release build needs [`consumer-rules.pro`](../ext/touch/android/consumer-rules.pro) in
+    `proguardFiles`, unless it has the module from `touch_cli.aln pack`. With `shrinkResources`, see the
+    [AlienTouch guide](touch.md#build-live-reload--zero-runtime-native-codegen-commands) for pictures that only bytecode names.
   - [`TouchKitAndroidAdapter`](../ext/touch_kit/android/TouchKitAndroidAdapter.java) wraps
     `AndroidViewBackend` via dynamic proxy
     ([`wrapBackend`](../ext/touch_kit/android/TouchKitAndroidAdapter.java) /
