@@ -18,14 +18,14 @@
 
 static __thread uint32_t t_last_err;
 static volatile int64_t g_tlsget_calls;
-static struct { const char *name; void *fn; } g_extra[40];
+static struct { const char *name; void *fn; } g_extra[48];
 static int g_nextra;
 
 uint32_t w64_get_last_err(void) { return t_last_err; }
 void w64_set_last_err(uint32_t e) { t_last_err = e; }
 int64_t w64_get_tls_calls(void) { return __atomic_load_n(&g_tlsget_calls, __ATOMIC_SEQ_CST); }
 void w64_register_extra(const char *name, void *fn) {
-  if (g_nextra < 40) { g_extra[g_nextra].name = name; g_extra[g_nextra].fn = fn; g_nextra++; }
+  if (g_nextra < 48) { g_extra[g_nextra].name = name; g_extra[g_nextra].fn = fn; g_nextra++; }
 }
 void *w64_mmap_rwx(uint64_t sz) {
   void *p = mmap(NULL, (size_t)sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

@@ -3,13 +3,16 @@
 ;;; Validates PE/COFF AMD64 .obj + .pdata/.xdata SEH unwind via llvm-readobj/llvm-objdump/llvm-nm & clang reference,
 ;;; proves tc-r15 2-root GC + xa-try LIVE on Linux (-O1 == -O2 with counted collections), and exercises SysV FFI v2 LIVE
 ;;; with gcc -O2 -fomit-frame-pointer -Wall -Wextra -Werror (16-arg extern-c/export-c, callbacks, reentrant GC).
+;;; Windows programs run under WINE (else `wine` on PATH) in a private prefix, stopped by WINESERVER (else the one beside
+;;; Wine or on PATH). The caller's WINEPREFIX is never read or changed. A skip fails the suite with --no-skip,
+;;; ALIEN_REQUIRE_WINE=1, ALIEN_NO_SKIP=1 or CI set, except that hosted CI (exactly CI=true ALIEN_NO_SKIP=1) may skip.
 
 (import sh :as sh)
 (import str :as s)
 (import pe :as pe)
 (import result :as res)
 (import runner_fixtures :only (count-substr-from has-substr-p))
-(import mt_test_helpers :only (exec-argv exec-sh first-exe mingw-import-libs wine-run hex-nib rd-u16 rd-u32 seh-epi-pops-p seh-starts-rec-p
+(import mt_test_helpers :only (exec-argv exec-files exec-sh first-exe mingw-import-libs sh-single-quote wine-exec wine-server wine-verdict with-private-wine hex-nib rd-u16 rd-u32 seh-epi-pops-p seh-starts-rec-p
                                seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p tally3-check
                                tally3-skip text-after))
 
@@ -1367,7 +1370,7 @@
                       (w4-has-expr-p (list rts)
                         '((sb i64 (ptr->i64 (alloca 1040))) (w i64 sb) (cap i64 520)
                           (res i64 -36)))
-                      (fx= (w4-wpath-scratch (cons nil rts) nil 0) 7)))))
+                      (fx= (w4-wpath-scratch (cons nil rts) nil 0) 8)))))
     (if (fx= (len gcc) 0)
       (tally3-skip st2b "win64 PAL live: execution" "gcc")
       (let* ((exe (cat dir "/pal_host"))
@@ -1380,7 +1383,7 @@
                    (exec-argv (list gcc "-std=gnu11" "-O2" "-Wall" "-Wextra" "-o" exe hobj
                                 (cat fix "/win64_msabi_bridge.c") "-lm" "-pthread")) b1))
              (d (cat dir "/pal"))
-             (mk (exec-sh (cat "mkdir -p '" d "' && cd '" d "' && "
+             (mk (exec-sh (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d) " && "
                             "printf hello >file.txt && printf old >old.txt && "
                             "touch -d '2021-03-04 05:06:07.123456789 UTC' file.txt && "
                             "touch -d '1960-01-02 03:04:05.678912345 UTC' old.txt && "
@@ -1606,14 +1609,28 @@
        "         (d2 (detach)) (_p5 (print (cons d2 (probe)))) (s (shutdown)) (_p6 (print (cons s (probe)))))\n"
        "    (print (list (tls-get a) (tls-get b) (tls-get c)))\n    0))\n"))
 
+;; Import libraries of the live Windows programs, or nil.
+(def w4-win-libs () -> (list str) (!fs-ro !exec)
+  (mingw-import-libs (w4-find-tool (list "x86_64-w64-mingw32-gcc")) (list "kernel32" "ws2_32" "bcrypt") nil))
+
+;; The Wine command, or "".
+(def w4-wine () -> str (!fs-ro !exec) (first-exe (list (sh/getenv "WINE") (sh/which "wine"))))
+
+;; What is missing to run Windows programs in a private prefix, or "". The server is needed to stop them.
+(def w4-wine-gap ((wine str)) -> str (!fs-ro !exec)
+  (cond ((equal wine "") "wine") ((equal (wine-server wine) "") "wineserver") (t "")))
+
+;; What is missing to link and run them with GNU ld, or "".
+(def w4-live-gap ((wine str) (ld str) (libs (list str))) -> str (!fs-ro !exec)
+  (cond ((not (equal (w4-wine-gap wine) "")) (w4-wine-gap wine)) ((equal ld "") "x86_64-w64-mingw32-ld")
+        ((null libs) "mingw import libraries") (t "")))
+
 ;; Load a `--lib --otel` DLL into a separate Alien executable under Wine and check the TLS lookup of alien_otel_after_fork
 ;; over the whole attach / detach lifecycle: -1 without an attached thread, -3 (no tracer) with one.
-(def w4-test-otel-dll-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def w4-test-otel-dll-live ((st (list i64)) (dir str) (pfx str)) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((label "win64 DLL live: alien_otel_after_fork TLS lifecycle and GetLastError under wine")
-         (wine (first-exe (list (sh/getenv "WINE") (sh/which "wine"))))
-         (ld (w4-find-tool (list "x86_64-w64-mingw32-ld")))
-         (libs (mingw-import-libs (w4-find-tool (list "x86_64-w64-mingw32-gcc")) (list "kernel32" "ws2_32" "bcrypt") nil))
-         (why (cond ((equal wine "") "wine") ((equal ld "") "x86_64-w64-mingw32-ld") ((null libs) "mingw import libraries") (t ""))))
+         (wine (w4-wine)) (ld (w4-find-tool (list "x86_64-w64-mingw32-ld")))
+         (libs (w4-win-libs)) (why (w4-live-gap wine ld libs)))
     (if (not (equal why ""))
       (tally3-skip st label why)
       (let* ((src (cat dir "/dll_lib.aln")) (obj (cat dir "/dll_lib.obj")) (dll (cat dir "/dll_lib.dll")) (imp (cat dir "/dll_lib.a"))
@@ -1626,7 +1643,7 @@
              ;; alien_abi_version always returns 1, which is what a DLL entry point returns to report success.
              (k1 (exec-argv (append (list ld "-shared" "-e" "d_alien_abi_version" "--out-implib" imp "-o" dll obj) libs)))
              (k2 (exec-argv (append (list ld "-e" "main" "--subsystem" "console" "-o" exe hobj imp) libs)))
-             (r (wine-run wine dir exe))
+             (r (wine-exec dir pfx "120" (list wine exe)))
              (want (cat "(-1 1234)\n(0 -1 1234)\n(42 -3 1234)\n(0 -1 1234)\n(7 -3 1234)\n(0 -1 1234)\n(0 -1 1234)\n"
                         "(4097 4098 4099)\n"))
              (ok (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0) (fx= (nth 0 k1) 0) (fx= (nth 0 k2) 0) (fx= (nth 0 r) 0)
@@ -1917,9 +1934,9 @@
     (list (tally3-check st (cat "win64 DLL exports: -" opt " /dll exports ten symbols and no runtime local, and the host links against its .lib") ok)
           dll exe ok)))
 
-;; Run a linked host under Wine and check the exact lifecycle transcript.
-(def w4-dll-wine ((st (list i64)) (dir str) (wine str) (label str) (linked (list any))) -> (list i64) (!io !fs-ro !exec)
-  (let* ((r (if (nth 3 linked) (wine-run wine dir (nth 2 linked)) (list 1 "" "the host did not link")))
+;; Run a linked host under Wine in prefix pfx and check the exact lifecycle transcript.
+(def w4-dll-wine ((st (list i64)) (dir str) (wine str) (pfx str) (label str) (linked (list any))) -> (list i64) (!io !fs-ro !exec)
+  (let* ((r (if (nth 3 linked) (wine-exec dir pfx "120" (list wine (nth 2 linked))) (list 1 "" "the host did not link")))
          (ok (and (fx= (nth 0 r) 0) (equal (nth 1 r) "(1 0 500500 42 15 5050 -7 1 3 0 0 0 0)\n")))
          (_ (if ok nil (print (cat "    rc=" (str (nth 0 r)) " " (nth 1 r) (nth 2 r))))))
     (tally3-check st label ok)))
@@ -1944,10 +1961,10 @@
 
 ;; The live half: stock DLLs at -O1 and -O2, hosts linked only against the import libraries lld-link wrote, and
 ;; the same library object linked straight into a program, since a .drectve in an executable must stay harmless.
-(def w4-test-dll-live ((st (list i64)) (dir str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def w4-test-dll-live ((st (list i64)) (dir str) (pfx str)) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((label "win64 DLL live: stock -O1/-O2 DLL hosts and a statically linked host under wine")
          (lld (w4-lld-link))
-         (libs (mingw-import-libs (w4-find-tool (list "x86_64-w64-mingw32-gcc")) (list "kernel32" "ws2_32" "bcrypt") nil))
+         (libs (w4-win-libs))
          (why (cond ((equal lld "") "lld-link") ((null libs) "mingw import libraries") (t ""))))
     (if (not (equal why ""))
       (tally3-skip st label why)
@@ -1965,20 +1982,62 @@
              (s2 (tally3-check (nth 0 l2) "win64 DLL exports: the library object also links straight into a program"
                    (fx= (nth 0 k) 0)))
              (s3 (list s2 "" exe (fx= (nth 0 k) 0)))
-             (wine (first-exe (list (sh/getenv "WINE") (sh/which "wine")))))
-        (if (equal wine "")
-          (tally3-skip s2 label "wine")
+             (wine (w4-wine)) (gap (w4-wine-gap wine)))
+        (if (not (equal gap ""))
+          (tally3-skip s2 label gap)
           (w4-dll-wine
             (w4-dll-wine
-              (w4-dll-wine s2 dir wine "win64 DLL live: -O1 host calls the DLL through init, GC, an error, detach and shutdown" l1)
-              dir wine "win64 DLL live: -O2 host calls the DLL through init, GC, an error, detach and shutdown" l2)
-            dir wine "win64 DLL live: the same library object linked into a program still runs" s3))))))
+              (w4-dll-wine s2 dir wine pfx "win64 DLL live: -O1 host calls the DLL through init, GC, an error, detach and shutdown" l1)
+              dir wine pfx "win64 DLL live: -O2 host calls the DLL through init, GC, an error, detach and shutdown" l2)
+            dir wine pfx "win64 DLL live: the same library object linked into a program still runs" s3))))))
+
+;; Run shell command `cmd` on fresh directory d below dir; its output when it passes, else nil.
+(def w4-fd-run ((dir str) (cmd str) (d str)) -> (? str) (!io !fs-ro !exec)
+  (let* ((q (sh-single-quote d)) (r (exec-files dir (list "/bin/sh" "-c" (cat "mkdir " q " && cd " q " && mkdir data && " cmd " -- fd data")))) (out (s/replace-all (nth 1 r) "\r" "")))
+    (if (and (fx= (nth 0 r) 0) (s/ends-with out "PASS win64_fs_parity: fd\n")) out
+      (progn (print (cat "    " out (nth 2 r))) nil))))
+
+;; The same for Windows program exe in Wine prefix pfx, for at most two minutes.
+(def w4-fd-wine ((dir str) (wine str) (pfx str) (exe str) (d str)) -> (? str) (!io !fs-ro !exec)
+  (w4-fd-run dir (cat "timeout -k 10 120 env " (sh-single-quote (cat "WINEPREFIX=" pfx)) " WINEDEBUG=-all " (sh-single-quote wine) " " (sh-single-quote exe)) d))
+
+;; Descriptor builtins under Wine: every fd-open flag, its errno values, UTF-8 names, directories, positional I/O, flock,
+;; and a file that was unlinked while open. pc_win64_fs_parity.aln must print the same lines as its Linux build.
+(def w4-test-fd-live ((st (list i64)) (dir str) (pfx str) (opts (list str))) -> (list i64) (!io !fs-ro !exec)
+  (if (null opts) st
+    (let* ((opt (car opts)) (label (cat "win64 fd live " opt ": open, read, write, pread, pwrite, size, close, flock equal Linux under wine"))
+           (wine (w4-wine)) (ld (w4-find-tool (list "x86_64-w64-mingw32-ld")))
+           (libs (w4-win-libs)) (why (w4-live-gap wine ld libs))
+           (src "tests/multi_target/fixtures/leaf_cabi/pc_win64_fs_parity.aln")
+           (base (cat dir "/fd" opt)) (obj (cat base ".obj")) (exe (cat base ".exe")))
+      (w4-test-fd-live
+        (if (not (equal why "")) (tally3-skip st label why)
+          (let* ((c1 (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--file" src "--bin" base)))
+                 (c2 (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" obj)))
+                 (k (exec-argv (append (list ld "-e" "main" "--subsystem" "console" "-o" exe obj) libs)))
+                 (built (and (fx= (nth 0 c1) 0) (fx= (nth 0 c2) 0) (fx= (nth 0 k) 0)))
+                 (_ (if built nil (print (cat "    " (nth 2 c1) (nth 2 c2) (nth 2 k)))))
+                 (want (if built (w4-fd-run dir (sh-single-quote base) (cat base ".l")) nil))
+                 (got (if (null want) nil (w4-fd-wine dir wine pfx exe (cat base ".w")))))
+            (tally3-check st label (and (not (null want)) (equal got want)))))
+        dir pfx (cdr opts)))))
+
+;; The checks that run Windows programs, in Wine prefix pfx, and the DLL link checks between them. Without Wine pfx is "".
+(def w4-live-tests ((st (list i64)) (dir str) (pfx str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((st1 (w4-test-otel-dll-live st dir pfx))
+         (st2 (w4-test-dll-exports st1 dir))
+         (st3 (w4-test-dll-bundle st2))
+         (st4 (w4-test-dll-lld st3 dir))
+         (st5 (w4-test-dll-gnu st4 dir))
+         (st6 (w4-test-dll-live st5 dir pfx)))
+    (w4-test-fd-live st6 dir pfx (list "-O1" "-O2"))))
 
 ;; Entrypoint running all W4 Win64 COFF, tc-r15, and SysV FFI v2 verification suites.
 (def xa-cli-main () (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-w4-coff"
-    (lambda ((dir str)) -> i64
-      (let* ((_ (print "=== W4 Win64 COFF, tc-r15 & x64 FFI v2 Test Suite ==="))
+    (lambda ((tmp str)) -> i64
+      (let* ((dir (or (sh/realpath-existing tmp) (error (cat "no physical path of " tmp)))) (wine (w4-wine))
+             (_ (print "=== W4 Win64 COFF, tc-r15 & x64 FFI v2 Test Suite ==="))
              (st0 (list 0 0 0))
              (st1 (w4-test-fail-closed st0))
              (st1p (w4-test-pal-bridges st1))
@@ -1996,14 +2055,11 @@
              (st12a (w4-test-coff-bounds st11))
              (st12b (w4-test-coff-fail-closed st12a))
              (st12c (w4-test-win64-otel-lib st12b dir))
-             (st12d (w4-test-otel-dll-live st12c dir))
-             (st12e (w4-test-dll-exports st12d dir))
-             (st12f (w4-test-dll-bundle st12e))
-             (st12g (w4-test-dll-lld st12f dir))
-             (st12h (w4-test-dll-gnu st12g dir))
-             (st12 (w4-test-dll-live st12h dir))
+             ;; One private prefix serves every Wine run. The caller's WINEPREFIX is never read or changed.
+             (st12 (if (not (equal (w4-wine-gap wine) "")) (w4-live-tests st12c dir "")
+                     (with-private-wine (wine-server wine) dir (lambda ((pfx str)) -> (list i64) (w4-live-tests st12c dir pfx)))))
              (p (nth 0 st12))
              (f (nth 1 st12))
              (sk (nth 2 st12)))
         (print (cat "=== SUMMARY: PASS=" (cat (str p) (cat " FAIL=" (cat (str f) (cat " SKIP=" (cat (str sk) " ===")))))))
-        (if (fx= f 0) 0 1)))))
+        (wine-verdict "win64_coff_test" st12)))))

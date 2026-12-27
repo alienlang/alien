@@ -1,13 +1,17 @@
 ;;; tests/multi_target/fixtures/leaf_cabi/w64_fs_threads_lib.aln -- descriptor calls for a threaded C host
 ;;; Built with --lib by win64_fs_parity_test.aln, which also holds the host. It calls these from several threads at once.
 
-;; File k of the working directory.
-(def- path ((k i64)) -> str (if (fx= k 0) "victim" "other"))
+;; File k of the working directory, or the pipe of the host.
+(def- path ((k i64)) -> str (cond ((fx= k 0) "victim") ((fx= k 1) "other") (t "\\\\.\\pipe\\alien-fs-threads")))
 
 (def t-open ((k i64) (flags i64)) -> i64 !fs (fd-open (path k) flags 420))
 (def t-close ((fd i64)) -> i64 !fs (fd-close fd))
 (def t-append ((fd i64) (b i64)) -> i64 !fs (fd-write-append fd (bytes-byte b)))
 (def t-pwrite ((fd i64) (b i64) (off i64)) -> i64 !fs (fd-pwrite fd (bytes-byte b) off))
+(def t-flock ((fd i64) (op i64)) -> i64 !fs (fd-flock fd op))
+(def t-unlink ((k i64)) -> i64 !fs (fd-unlinkat -100 (path k) 0))
+(def t-map ((fd i64) (n i64)) -> i64 !fs-ro (fd-mmap-ro fd n 0))
+(def t-unmap ((h i64)) -> i64 !fs-ro (fd-munmap h))
 
 ;; The byte at `off`, or -1 past the end.
 (def t-pread ((fd i64) (off i64)) -> i64 !fs
@@ -16,6 +20,10 @@
 
 (export-c "t_open" t-open ((k i64) (flags i64)) -> i64)
 (export-c "t_close" t-close ((fd i64)) -> i64)
+(export-c "t_flock" t-flock ((fd i64) (op i64)) -> i64)
 (export-c "t_append" t-append ((fd i64) (b i64)) -> i64)
 (export-c "t_pwrite" t-pwrite ((fd i64) (b i64) (off i64)) -> i64)
 (export-c "t_pread" t-pread ((fd i64) (off i64)) -> i64)
+(export-c "t_unlink" t-unlink ((k i64)) -> i64)
+(export-c "t_map" t-map ((fd i64) (n i64)) -> i64)
+(export-c "t_unmap" t-unmap ((h i64)) -> i64)

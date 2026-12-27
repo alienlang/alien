@@ -6,7 +6,7 @@
 (import sh :as sh)
 (import str :as s)
 (import testkit :as tk)
-(import mt_test_helpers :only (first-exe mingw-import-libs wine-run seh-epi-pops-p seh-starts-rec-p seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p
+(import mt_test_helpers :only (first-exe mingw-import-libs wine-run wine-server seh-epi-pops-p seh-starts-rec-p seh-strip-comment seh-wr-rbp-p seh-wr-rsp-p
                                text-after))
 
 ;; Sum two (pass fail skip) 3-element counter lists.
@@ -430,9 +430,11 @@
 ;; Build, link (mingw ld with import libraries libs) and run the live program under Wine at each optimization level,
 ;; comparing its exact output.
 (def test-wine-live ((alien str) (ld str) (libs (list str)) (wine str) (scratch str) (opts (list str)) (acc (list i64))) -> (list i64)
-  (!io !fs !exec)
+  (!io !fs !fs-ro !exec)
   (let ((why (cond ((equal wine "") "wine not found") ((equal ld "") "x86_64-w64-mingw32-ld not found")
-                   ((null libs) "mingw import libraries not found") (t ""))))
+                   ((null libs) "mingw import libraries not found")
+                   ;; wine-run always uses a private prefix and must stop its server.
+                   ((equal (wine-server wine) "") "wineserver not found") (t ""))))
     (cond
       ((null opts) acc)
       ((not (equal why "")) (add-res acc (skp "Win64 live stack walk, 8-argument FFI and static-quote unpack under wine" why)))

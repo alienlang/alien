@@ -1,10 +1,15 @@
 ;;; tests/acr/win64/win64_fiber_abi.aln -- Wave 2 fiber, register and unwind checks for the Windows ACR port.
 ;;; Run by win64_acr_live.exe, normally with several workers, a budget of one and a 64 KiB nursery.
-;;; Usage: win64_fiber_abi.exe -- [run | fault-entry | fault-actors | exit-actors]
+;;; Usage: win64_fiber_abi.exe -- [run | fault-entry | fault-actors | exit-actors | trace-<what>]
 ;;;   run           every check below, then one PASS line with fixed counts
 ;;;   fault-entry   uncaught error on main before any actor exists: status 1 and a diagnostic
 ;;;   fault-actors  the same error while CPU loops and parked actors are live
 ;;;   exit-actors   main returns 37 while the same actors are live
+;;;   trace-main    an uncaught error below three calls: its backtrace
+;;;   trace-deep    an uncaught error below forty calls: the first 24 frames
+;;;   trace-actor   an error ends an actor, which prints nothing, and then main, which prints its backtrace
+;;;   trace-cleanup an uncaught error passes two cleanups, each of which catches another one: the first one's frames
+;;;   trace-replace a cleanup fails with an error of its own, which replaces the first one with its frames
 ;;; Nothing here can read MXCSR, the x87 control word, TIB bounds or the shadow stack. This program observes their
 ;;; effects: rounding, deep stacks after a switch, and returns that must match their calls. The shadow and sentinel
 ;;; builds of it (win64_acr_build.aln) check them directly.
@@ -249,6 +254,30 @@
   (check "residents started"
     (and (pairp (recv-timeout 20000)) (pairp (recv-timeout 20000)) (pairp (recv-timeout 20000)))))
 
+;; Fail below k more calls. The addition keeps every frame.
+(def- trace-below ((k i64)) -> i64
+  (if (fx<= k 0) (error "win64_fiber_abi traced error" 7) (fx+ 1 (trace-below (fx- k 1)))))
+
+;; The same under another name, for errors that must leave no trace.
+(def- trace-caught ((k i64)) -> i64
+  (if (fx<= k 0) (error "win64_fiber_abi caught error" 8) (fx+ 1 (trace-caught (fx- k 1)))))
+(def- catch-one ((k i64)) -> bool !try
+  (check "caught error" (equal (xa-try (lambda () (trace-caught k))) (vec 'err "win64_fiber_abi caught error 8"))))
+
+;; Fail below k calls inside two cleanups that each catch an error, or inside one that fails itself.
+(def- trace-inner ((k i64)) -> i64 !try (fx+ 1 (unwind-protect (trace-below k) (catch-one 4))))
+(def- trace-outer ((k i64)) -> i64 !try (fx+ 1 (unwind-protect (trace-inner k) (catch-one 0))))
+(def- trace-replaced ((k i64)) -> i64 !try (fx+ 1 (unwind-protect (trace-caught k) (trace-below 0))))
+
+;; Fail below k calls, but only once told to.
+(def- trace-told ((k i64)) -> i64 !actors
+  (progn (check "go message" (eq (recv) 'go)) (trace-caught k)))
+
+;; Let an actor fail below k calls, and require its notice. It must not fail before the monitor is installed.
+(def- trace-actor ((k i64)) -> bool !actors
+  (let* ((c (spawn trace-told (list k))) (_m (monitor c)) (_go (send c 'go)) (down (recv-timeout 20000)))
+    (check "traced actor notice" (and (pairp down) (equal (cdr down) (list 'down c 'error))))))
+
 ;; Main also switches: run the escape checks on its own native stack, then the actor passes.
 (def- run-all () -> i64 (!io !actors !try)
   (let* ((me (self)) (peer (spawn echo-actor nil)) (log (spawn log-actor (list nil)))
@@ -275,4 +304,14 @@
       ((equal mode "exit-actors")
        (start-residents (self))
        37)
+      ((equal mode "trace-main")
+       (catch-one 5)
+       (trace-below 2))
+      ((equal mode "trace-cleanup") (trace-outer 1))
+      ((equal mode "trace-replace") (trace-replaced 3))
+      ((equal mode "trace-deep") (trace-below 40))
+      ((equal mode "trace-actor")
+       (trace-actor 30)
+       (print "actor ended")
+       (trace-below 1))
       (t (error (cat "win64_fiber_abi: unknown mode " mode))))))

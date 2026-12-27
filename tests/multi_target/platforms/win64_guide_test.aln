@@ -1238,18 +1238,37 @@
 "
       (list "" 0 "(\"2345\" 2 (10 10) 0 4 0 0 t)")
       nil)
-    (list "missing descriptor calls" ""
+    (list "fd-open flags" ""
+      "(def opened ((flags i64) (path str)) -> i64 !fs
+  (let ((fd (fd-open path flags 0))) (if (fx< fd 0) fd (fd-close fd))))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((_0 (write-file \"a.txt\" \"hello\")) (_1 (sys-mkdir \"sub\")))
+    (print (list (opened 64 \"a.txt\") (opened 128 \"a.txt\") (opened 256 \"a.txt\")
+                 (opened 512 \"sub\") (opened 1 \"sub\")))
+    0))
+"
+      (list "" 0 "(0 0 0 0 -21)")
+      (list "" 0 "(-38 -38 -38 -38 -13)"))
+    (list "stock locks, maps and directory flushes" ""
       "(def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((_0 (write-file \"a.txt\" \"hello\"))
          (_1 (sys-mkdir \"sub\"))
-         (fd (fd-open \"a.txt\" 2 0)))
-    (print (list (fd-open \".\" 512 0) (sys-rename-exchange \"a.txt\" \"c.txt\")
-                 (fd-mkdirat -100 \"d\" 493) (fd-fsync-dir \"sub\")
-                 (fd-fallocate fd 0 100) (fd-flock fd 2)
-                 (fd-mmap-ro fd 5 0) (fd-readdir 3)))
+         (fd (fd-open \"a.txt\" 2 0))
+         (m (fd-mmap-ro fd 5 0)))
+    (print (list (fd-flock fd 2) (fd-mmap-len m) (fd-munmap m) (fd-fsync-dir \"sub\")))
     0))
 "
-      (list "" 0 "(-38 -38 -38 -38 -38 -38 -38 -38)")
+      (list "" 0 "(0 5 0 0)")
+      nil)
+    (list "missing descriptor calls" ""
+      "(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((_0 (write-file \"a.txt\" \"hello\"))
+         (fd (fd-open \"a.txt\" 2 0)))
+    (print (list (sys-rename-exchange \"a.txt\" \"c.txt\") (fd-mkdirat -100 \"d\" 493)
+                 (fd-fallocate fd 0 100) (fd-readdir 3)))
+    0))
+"
+      (list "" 0 "(-38 -38 -38 -38)")
       nil)
     (list "sys-readlink on a file" ""
       "(def xa-cli-main () -> i64 (!io !fs !fs-ro)

@@ -473,6 +473,9 @@
         ((and up (equal ins '(5 "e" ".Lm4b_up_rethrow")))
          (xa-acr-win-esc-tramps (xa-acr-win-esc-skip rest ".Lm4b_up_rethrow") fn seen begin end
            (xa-acr-win-up-resume (cons ins acc))))
+        ;; The error is not new: keep the backtrace of its first raise.
+        ((and up (equal ins '(7 "rt_fatal_str")))
+         (xa-acr-win-esc-tramps rest fn seen begin end (cons '(7 "rt_win_rethrow") acc)))
         ((and (equal ins '(9 "rt_call_clo")) (or up (equal fn "rt_b_xa_try")))
          (xa-acr-win-esc-tramps rest fn (+ seen 1) begin end
            (cond
@@ -753,7 +756,8 @@
 ;; Terminal producers that return on this route. A tail transfer to rt_tail_guard is an ordinary exit.
 (def- xa-acr-esc-trap-p (l)
   (and (stringp l) (not (equal l "rt_tail_guard"))
-       (or (xa-acr-cfg-known-trap-p l) (equal l "rt_win_raise") (equal l "rt_win_raise_ret") (equal l "rt_bad_ret"))))
+       (or (xa-acr-cfg-known-trap-p l) (equal l "rt_win_raise") (equal l "rt_win_raise_ret") (equal l "rt_win_rethrow")
+           (equal l "rt_bad_ret"))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Dataflow shared by the lowering (check = nil) and the verifier (check = t)

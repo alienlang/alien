@@ -1235,6 +1235,10 @@
 (def- plain ((name str) (exe str) (args (list str)) (env (list (pair str str))) (ms i64) (out str)) -> LiveCase
   (make-LiveCase name exe args env ms 0 out "" 'plain 0))
 
+;; What an uncaught error leaves on standard error: msg and the names of its frames, innermost first.
+(def- traced ((msg str) (frames (list str)) (acc str)) -> str
+  (if (null frames) (cat "LispError: " msg "\nBacktrace:\n" acc) (traced msg (cdr frames) (cat acc "  at " (car frames) "\n"))))
+
 ;; Waves 2, 4 and 5. In args, @dir is an empty directory, @links one with links, @release a path in @dir,
 ;; @port the raw peer, @memory-done with @memory-sampled the two ends of the memory handshake, and @ports with
 ;; @ports-tried those of the port handshake. takeover is what takeover-answer says about this machine.
@@ -1247,6 +1251,7 @@
          (sends "win64_try_send.exe") (sends-ok "PASS win64_try_send: cap=ok order=ok dead=ok\n") (mbox4 (cons "ALIEN_ACR_MAX_MBOX" "4"))
          (abi-ok "PASS win64_fiber_abi: actors=16 rounds=12 depth=400 values=8 cleanup=ok crash=ok\n")
          (one-dirty (cons (cons "ALIEN_ACR_DIRTY_WORKERS" "1") (sched 1 0 0 0))) (nil-ok "PASS win64_dirty_cancel: mode=nil\n")
+         (traced-msg "win64_fiber_abi traced error 7")
          (files-ok "PASS win64_dirty_cancel: mode=files bodies=5 writers=24 reopens=5000 closures=ok errors=ok\n")
          (net-ok "PASS win64_winsock_reactor: mode=loopback clients=140 packets=4 rebinds=120 kills=5 queries=200\n")
          (edges-ok "PASS win64_winsock_reactor: mode=edges shared=1600 accept-kills=100 queries=200\n"))
@@ -1257,9 +1262,19 @@
       (plain "fiber-abi/w8" abi '("run") (sched 8 1 64 0) 60000 abi-ok)
       (make-LiveCase "fiber-abi/strict-cet" abi '("run") (sched 2 1 64 0) 60000 0 abi-ok "" 'cet 0)
       (make-LiveCase "fiber-abi/fault-entry" abi '("fault-entry") (sched 2 0 0 0) 10000 1 ""
-        "LispError: win64_fiber_abi deliberate entry error\n*" 'plain 0)
+        (traced "win64_fiber_abi deliberate entry error" '("xa-cli-main") "") 'plain 0)
       (make-LiveCase "fiber-abi/fault-actors" abi '("fault-actors") (sched 2 0 0 0) 10000 1 ""
-        "LispError: win64_fiber_abi deliberate live error\n*" 'plain 0)
+        (traced "win64_fiber_abi deliberate live error" '("xa-cli-main") "") 'plain 0)
+      (make-LiveCase "fiber-abi/trace-main" abi '("trace-main") (sched 2 0 0 0) 10000 1 ""
+        (traced traced-msg '("trace-below" "trace-below" "trace-below") "") 'plain 0)
+      (make-LiveCase "fiber-abi/trace-deep" abi '("trace-deep") (sched 1 0 0 0) 10000 1 ""
+        (traced traced-msg nil (repeat-to "  at trace-below\n" (fx* 24 17))) 'plain 0)
+      (make-LiveCase "fiber-abi/trace-actor" abi '("trace-actor") (sched 2 1 64 0) 30000 1 "actor ended\n"
+        (traced traced-msg '("trace-below" "trace-below") "") 'plain 0)
+      (make-LiveCase "fiber-abi/trace-cleanup" abi '("trace-cleanup") (sched 1 0 0 0) 10000 1 ""
+        (traced traced-msg '("trace-below" "trace-below" "trace-inner" "trace-outer") "") 'plain 0)
+      (make-LiveCase "fiber-abi/trace-replace" abi '("trace-replace") (sched 1 0 0 0) 10000 1 ""
+        (traced traced-msg '("trace-below" "trace-replaced") "") 'plain 0)
       (make-LiveCase "fiber-abi/exit-actors" abi '("exit-actors") (sched 2 0 0 0) 10000 37 "" "" 'plain 0)
       (plain "wait-races/w1" waits '("1") (sched 1 0 0 0) 120000
         "PASS win64_wait_races: workers=1 races=16 timers=4 hog_samples=20 shares=24\n")

@@ -5,12 +5,16 @@
 ;;; same lines. A C host then shares the descriptors of a library between threads. A capped heap must stop the same allocation on both. Win64 links come from `mklink`, since Wine
 ;;; opens links that Linux made differently from its own.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_fs_parity_test.aln
-;;; Env: CLANG (for the C host), WIN64_LINK (executable run as `$WIN64_LINK <obj> <exe> [<obj>]`), WIN64_RUN (Windows program runner, else `wine`
-;;; on PATH), WINEPREFIX (gains a drive for the empty-root check), TMPDIR (parent of the private scratch directory).
+;;; Env: CLANG (for the C host), WIN64_LINK (executable run as `$WIN64_LINK <obj> <exe> [<obj>]`), WIN64_RUN (Wine command, else `wine`
+;;; on PATH), WINESERVER (else the one beside Wine or on PATH), TMPDIR (parent of the private scratch directory).
+;;; Every Wine run uses a private prefix in the scratch directory, whose server ends with the suite. The caller's
+;;; WINEPREFIX is never read or changed. A skip fails the suite with --no-skip, ALIEN_REQUIRE_WINE=1, ALIEN_NO_SKIP=1 or CI
+;;; set, except that hosted CI (exactly CI=true ALIEN_NO_SKIP=1) has no Wine and may skip.
 
 (import sh :as sh)
 (import str :as s)
-(import mt_test_helpers :only (exec-argv exec-sh sh-single-quote env-or which-or-empty tally3-check tally3-skip))
+(import mt_test_helpers :only (exec-argv exec-files sh-single-quote env-or which-or-empty wine-exec wine-server wine-skips-fail-p wine-verdict with-private-wine
+                               tally3-check tally3-skip))
 
 (def- fixture () -> str "tests/multi_target/fixtures/leaf_cabi/pc_win64_fs_parity.aln")
 
@@ -20,47 +24,56 @@
     (if (fx= (nth 0 r) 0) t
       (progn (print (cat "    " (nth 2 r))) nil))))
 
+;; Run a shell command with its output in files below dir, since what Wine leaves running would keep a pipe open.
+(def- run-sh ((dir str) (cmd str)) -> (list any) (!fs-ro !exec) (exec-files dir (list "/bin/sh" "-c" cmd)))
+
+;; Shell words that run a Windows program with command `wine` in prefix `pfx` for at most two minutes.
+(def- runner ((wine str) (pfx str)) -> str
+  (cat "timeout -k 10 120 env " (sh-single-quote (cat "WINEPREFIX=" pfx)) " WINEDEBUG=-all " (sh-single-quote wine)))
+
 ;; Shell commands that fill the link directory, on Linux or through the Windows runner.
 (def- mk-links ((run str)) -> str
   (if (equal run "") "ln -s nowhere dang && ln -s real/in deep && ln -s foo./bar dot && ln -s real dlink && ln -s real jlink && ln -s real/keep flink && ln real/keep hard"
-    (cat (sh-single-quote run) " cmd /c 'mklink dang nowhere && mklink /D deep real\\in && mklink /D dot foo.\\bar && mklink /D dlink real && mklink /J jlink real && mklink flink real\\keep && mklink /H hard real\\keep' >/dev/null")))
+    (cat run " cmd /c 'mklink dang nowhere && mklink /D deep real\\in && mklink /D dot foo.\\bar && mklink /D dlink real && mklink /J jlink real && mklink flink real\\keep && mklink /H hard real\\keep' >/dev/null")))
 
-;; Run shell-quoted command `cmd` on a fresh directory with known metadata for the symlink target.
-(def- run-files ((cmd str) (run str) (dir str) (tag str)) -> (? str) (!io !exec)
+;; Run shell-quoted command `cmd` on a fresh directory with known metadata for the data directory and the symlink target;
+;; returns its output when it passes, else nil.
+(def- run-files ((cmd str) (run str) (dir str) (tag str)) -> (? str) (!io !fs-ro !exec)
   (let* ((d (cat dir "/" tag))
-         (r (exec-sh (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d)
-                       " && mkdir -p data links/real/in && chmod g-s links/real && chmod 0755 links/real"
-                       " && touch links/fd && chmod 0644 links/fd"
-                       " && printf keep >links/real/keep && echo r >links/ro1 && echo r >links/ro2 && chmod 444 links/ro1 links/ro2 && "
-                       "(cd links && " (mk-links run) ") && " cmd " -- files data links")))
+         (r (run-sh dir (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d)
+                          " && mkdir -p data links/real/in && chmod g-s data links/real && chmod 0755 data links/real"
+                          " && touch links/fd && chmod 0644 links/fd"
+                          " && printf keep >links/real/keep && echo r >links/ro1 && echo r >links/ro2 && chmod 444 links/ro1 links/ro2 && "
+                          "(cd links && " (mk-links run) ") && " cmd " -- files data links")))
          (out (s/replace-all (nth 1 r) "\r" "")))
     (if (and (fx= (nth 0 r) 0) (s/ends-with out "PASS win64_fs_parity: files\n")) out
       (progn (print (cat "    " out (nth 2 r))) nil))))
 
-;; True when `cmd` passes the checks of standard descriptors, with its output in a pipe.
-(def- std-ok ((cmd str)) -> bool (!io !exec)
-  (let ((r (exec-sh (cat "echo x | " cmd " -- std"))))
-    (or (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "PASS win64_fs_parity: std"))
+;; True when `cmd` passes the checks of standard descriptors, with its input and output in pipes. The reader stops at the
+;; last line and has a time limit, because a process left behind could hold its pipe open.
+(def- std-ok ((dir str) (cmd str)) -> bool (!io !fs-ro !exec)
+  (let ((r (exec-files dir (list "timeout" "-k" "5" "150" "/bin/sh" "-c"
+                             (cat "{ echo x | " cmd " -- std; echo \"rc=$?\" >&2; } | sed '/^PASS win64_fs_parity: std/q'")))))
+    (or (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "PASS win64_fs_parity: std") (s/ends-with (nth 2 r) "rc=0\n"))
         (progn (print (cat "    " (nth 1 r) (nth 2 r))) nil))))
 
-;; Check what only Windows does, with an empty directory as the root of drive U, whose verbatim name looks like UNC.
-(def- check-root ((st (list i64)) (dir str) (opt str) (cmd str)) -> (list i64) (!io !exec)
-  (let ((name (cat "Win64 " opt " empty volume root and device names")) (pfx (env-or "WINEPREFIX" "")))
-    (if (equal pfx "") (tally3-skip st name "WINEPREFIX")
-      (let* ((d (sh-single-quote (cat dir "/root" opt))) (link (sh-single-quote (cat pfx "/dosdevices/u:")))
-             (r (exec-sh (cat "mkdir " d " && printf keep >" d ".ro && chmod 444 " d ".ro && rm -f " link " && ln -s " d " " link " && " cmd " -- win 'U:\\' " d ".ro; rc=$?; rm -f " link "; exit $rc")))
-             (ok (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "PASS win64_fs_parity: win"))))
-        (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))
-        (tally3-check st name ok)))))
+;; Check what only Windows does, with an empty directory as the root of drive U of the private prefix `pfx`, whose
+;; verbatim name looks like UNC.
+(def- check-root ((st (list i64)) (dir str) (opt str) (cmd str) (pfx str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((d (sh-single-quote (cat dir "/root" opt))) (link (sh-single-quote (cat pfx "/dosdevices/u:")))
+         (r (run-sh dir (cat "mkdir " d " && printf keep >" d ".ro && chmod 444 " d ".ro && ln -sfn " d " " link " && " cmd " -- win 'U:\\' " d ".ro")))
+         (ok (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "PASS win64_fs_parity: win"))))
+    (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))
+    (tally3-check st (cat "Win64 " opt " empty volume root and device names") ok)))
 
 ;; True when 32 MiB stops the heap mode of `cmd`, and no limit lets it finish.
-(def- heap-ok ((cmd str)) -> bool (!io !exec)
-  (let ((free (exec-sh (cat "unset ALIEN_MAX_HEAP; " cmd " -- heap")))
-        (capped (exec-sh (cat "ALIEN_MAX_HEAP=33554432 " cmd " -- heap")))
-        (bad (exec-sh (cat "ALIEN_MAX_HEAP=32M " cmd " -- heap")))
+(def- heap-ok ((dir str) (cmd str)) -> bool (!fs-ro !exec)
+  (let ((free (run-sh dir (cat "unset ALIEN_MAX_HEAP; " cmd " -- heap")))
+        (capped (run-sh dir (cat "ALIEN_MAX_HEAP=33554432 " cmd " -- heap")))
+        (bad (run-sh dir (cat "ALIEN_MAX_HEAP=32M " cmd " -- heap")))
         ;; Longer than any fixed buffer: leading zeros still cap, and a huge value saturates.
-        (padded (exec-sh (cat "ALIEN_MAX_HEAP=" (s/repeat "0" 3000) "33554432 " cmd " -- heap")))
-        (huge (exec-sh (cat "ALIEN_MAX_HEAP=" (s/repeat "9" 3000) " " cmd " -- heap"))))
+        (padded (run-sh dir (cat "ALIEN_MAX_HEAP=" (s/repeat "0" 3000) "33554432 " cmd " -- heap")))
+        (huge (run-sh dir (cat "ALIEN_MAX_HEAP=" (s/repeat "9" 3000) " " cmd " -- heap"))))
     (and (fx= (nth 0 free) 0) (fx= (nth 0 bad) 0) (fx= (nth 0 huge) 0) (fx= (nth 0 capped) 1) (fx= (nth 0 padded) 1)
          (s/contains (nth 2 capped) "Out of memory") (s/contains (nth 2 padded) "Out of memory"))))
 
@@ -79,9 +92,13 @@
     "W32 H CreateFileA(const char *, U, U, H, U, U, H), CreateThread(H, I, U (*)(H), H, U, H), GetStdHandle(U);\n"
     "W32 int ReadFile(H, void *, U, U *, H), WriteFile(H, const void *, U, U *, H), CloseHandle(H), SetStdHandle(U, H);\n"
     "W32 int SetFileAttributesA(const char *, U);\n"
-    "W32 U WaitForSingleObject(H, U), GetFileType(H); W32 void ExitProcess(U);\n"
+    "W32 U WaitForSingleObject(H, U), GetFileType(H); W32 void ExitProcess(U), SetLastError(U);\n"
+    "W32 H CreateEventA(H, int, int, H), GetModuleHandleA(const char *); W32 int SetEvent(H), ResetEvent(H); W32 U GetLastError(void);\n"
+    "W32 H CreateNamedPipeA(const char *, U, U, U, U, U, U, H), FindFirstFileA(const char *, void *); W32 int FindNextFileA(H, void *), FindClose(H);\n"
+    "W32 int ConnectNamedPipe(H, H), GetExitCodeThread(H, U *), TerminateThread(H, U);\n"
+    "typedef int (*Lock)(H, U, U, U, U, H); typedef H (*Reopen)(H, U, U, U); typedef int (*Delete)(const void *); typedef int (*Set)(H, int, void *, U); typedef H (*Create)(const void *, U, U, H, U, U, H); W32 void *GetProcAddress(H, const char *);\n"
     "extern int alien_lib_init(void), alien_lib_thread_detach(void), alien_lib_shutdown(void);\n"
-    "extern I t_open(I, I), t_close(I), t_append(I, I), t_pwrite(I, I, I), t_pread(I, I);\n"
+    "extern I t_open(I, I), t_close(I), t_flock(I, I), t_append(I, I), t_pwrite(I, I, I), t_pread(I, I), t_unlink(I), t_map(I, I), t_unmap(I);\n"
     "enum { READ = 0x80000000u, WRITE = 0x40000000, APPEND = 4 | 0x100000, OPEN = 3, CREATE = 2, RDWR = 2, NEW = 22, ROUNDS = 3000, BYTES = 4000 };\n"
     "\n"
     "static volatile long turn, stop, failures;\n"
@@ -97,8 +114,9 @@
     "/* File contents through an unrelated handle. */\n"
     "static U slurp(const char *p) { U n = 0; H h = CreateFileA(p, READ, 7, 0, OPEN, 0, 0); ReadFile(h, buf, sizeof buf, &n, 0); CloseHandle(h); return n; }\n"
     "\n"
-    "/* Open disk files of this process, by probing small handle values. */\n"
-    "static int disks(void) { int n = 0; for (I h = 4; h < 4096; h += 4) n += GetFileType((H)h) == 1; return n; }\n"
+    "/* Open disk files (1) or pipes (3) of this process, by probing small handle values. Wine does not count handles itself. */\n"
+    "static int handles(U type) { int n = 0; for (I h = 4; h < 4096; h += 4) n += GetFileType((H)h) == type; return n; }\n"
+    "static int disks(void) { return handles(1); }\n"
     "\n"
     "/* First positional call on whatever descriptor the main thread is about to close and reuse. */\n"
     "static U late(H unused) {\n"
@@ -140,10 +158,167 @@
     "  check(name, !bad);\n"
     "}\n"
     "\n"
+    "/* The library's own lock call, linked here instead of the import, to tell when a lock was refused. */\n"
+    "static H refused; static Lock real;\n"
+    "int LockFileEx(H h, U flags, U zero, U lo, U hi, H ov) {\n"
+    "  int ok = real(h, flags, zero, lo, hi, ov); if (!ok) { U e = GetLastError(); SetEvent(refused); SetLastError(e); } return ok;\n"
+    "}\n"
+    "/* A thread waits for a lock until its holder unlocks, or until its own descriptor is closed and reused. The main thread\n"
+    " * goes on once the first attempt was refused. */\n"
+    "static U waiter(H fd) { shared = t_flock((I)fd, 2); alien_lib_thread_detach(); return 0; }\n"
+    "static H wait_on(I fd) { shared = 99; ResetEvent(refused); H t = CreateThread(0, 0, waiter, (H)fd, 0, 0); WaitForSingleObject(refused, ~0u); return t; }\n"
+    "static void locks(void) {\n"
+    "  I a = t_open(0, NEW), b = t_open(0, RDWR), c; int ok = t_flock(a, 2) == 0 && t_flock(b, 6) == -11;\n"
+    "  H t = wait_on(b); ok = ok && shared == 99 && t_append(a, 'x') == 1 && t_append(b, 'y') == 1;\n"
+    "  t_flock(a, 8); WaitForSingleObject(t, ~0u); CloseHandle(t);\n"
+    "  check(\"a waiter takes a released lock and blocks no other call\", ok && shared == 0 && t_flock(a, 5) == -11);\n"
+    "  t_flock(b, 8); ok = t_flock(a, 2) == 0; t = wait_on(b); ok = ok && t_close(b) == 0; c = t_open(1, NEW);\n"
+    "  WaitForSingleObject(t, ~0u); CloseHandle(t);\n"
+    "  check(\"a close ends the wait and spares the next file\", ok && b == c && shared == -9 && t_flock(c, 6) == 0);\n"
+    "  t_close(a); t_close(c);\n"
+    "}\n"
+    "\n"
+    "/* Two standard descriptors on one HANDLE get no lock, so closing one cannot confuse another holder. */\n"
+    "static void std_locks(H o, H e) {\n"
+    "  H h = CreateFileA(\"other\", READ | WRITE, 7, 0, CREATE, 0, 0); SetStdHandle(-11, h); SetStdHandle(-12, h);\n"
+    "  I f = t_open(1, RDWR); int ok = t_flock(1, 6) == -38 && t_flock(2, 1) == -38 && t_flock(f, 6) == 0 && t_flock(f, 8) == 0;\n"
+    "  ok = ok && t_close(1) == 0 && t_flock(1, 6) == -9 && t_flock(2, 8) == -38 && t_flock(f, 6) == 0 && t_append(2, 'z') == 1;\n"
+    "  t_close(2); t_close(f); SetStdHandle(-11, o); SetStdHandle(-12, e); check(\"standard descriptors have no lock\", ok);\n"
+    "}\n"
+    "/* The library's ReOpenFile and DeleteFileW, which fail with \"access denied\" while `deny` is set, and its CreateFileW. While\n"
+    " * `hold` is set, whichever call deletes a file says so and waits. */\n"
+    "static volatile long deny, denied, opens, deleted; static Reopen reopen; static Delete delete; static Create create; static Set set;\n"
+    "static volatile long hold; static H held, go; static void holds(void) { if (hold) { SetEvent(held); WaitForSingleObject(go, 5000); } }\n"
+    "static int denies(void) { if (!deny) return 0; denied++; SetLastError(5); return 1; }\n"
+    "H ReOpenFile(H h, U access, U share, U flags) { return denies() ? (H)-1 : reopen(h, access, share, flags); }\n"
+    "int SetFileInformationByHandle(H h, int k, void *p, U n) { if (k == 21) holds(); return set(h, k, p, n); }\n"
+    "int DeleteFileW(const void *p) { deleted++; holds(); return denies() ? 0 : delete(p); }\n"
+    "H CreateFileW(const void *p, U a, U s, H z, U d, U f, H t) { opens++; return create(p, a, s, z, d, f, t); }\n"
+    "static void fill(const char *p) { U n; H h = CreateFileA(p, WRITE, 7, 0, CREATE, 0, 0); WriteFile(h, \"kept\", 4, &n, 0); CloseHandle(h); }\n"
+    "static int kept(const char *p) { return slurp(p) == 4 && buf[0] == 'k' && buf[1] == 'e' && buf[2] == 'p' && buf[3] == 't'; }\n"
+    "/* TRUNC (16) for reading only, also with NOFOLLOW (64) and CREAT (4): when no HANDLE may write, the file keeps its contents. */\n"
+    "static void truncations(void) {\n"
+    "  static const I flags[] = { 16, 80, 20, 84 }; int bad = 0, before = disks();\n"
+    "  for (int i = 0; i < 4; i++) {\n"
+    "    fill(\"victim\"); denied = 0; deny = 1; I fd = t_open(0, flags[i]); deny = 0;\n"
+    "    if (fd != -13 || denied != 1 || disks() != before || !kept(\"victim\")) bad++;\n"
+    "    fd = t_open(0, flags[i]); if (fd < 3 || disks() != before + 1 || slurp(\"victim\") || t_append(fd, 'x') >= 0) bad++;\n"
+    "    t_close(fd);\n"
+    "  }\n"
+    "  check(\"a refused truncation keeps the file and leaves no handle\", !bad && disks() == before);\n"
+    "}\n"
+    "/* Entries of the working directory, and whether something other than the two files is one. */\n"
+    "static int extra(void) {\n"
+    "  static char data[1024]; int n = 0; H h = FindFirstFileA(\"*\", data); if (h == (H)-1) return -1;\n"
+    "  do { const char *p = data + 44; if (p[0] != '.' || (p[1] && (p[1] != '.' || p[2]))) if (p[0] != 'v' && p[0] != 'o') n++; } while (FindNextFileA(h, data));\n"
+    "  FindClose(h); return n;\n"
+    "}\n"
+    "/* Another program that wants the name of the mapped file: it must never get it while the unlink is refused. */\n"
+    "static volatile long taken, tries;\n"
+    "static U rival(H unused) {\n"
+    "  while (!stop) { H h = CreateFileA(\"victim\", WRITE, 7, 0, 1, 0, 0); if (h != (H)-1) { taken++; CloseHandle(h); } else if (GetLastError() != 80) taken++; tries++; }\n"
+    "  return 0;\n"
+    "}\n"
+    "/* An unlink of a mapped file is refused and changes nothing. Other files go at once meanwhile, and it does after its unmap. */\n"
+    "static void unlinks(void) {\n"
+    "  fill(\"victim\"); I fd = t_open(0, 0), m = t_map(fd, 4), m2 = t_map(fd, 1); t_close(fd); int before = disks(), bad = 0;\n"
+    "  stop = taken = tries = 0; H t = CreateThread(0, 0, rival, 0, 0, 0); while (!tries) {}\n"
+    "  for (int i = 0; i < 1000; i++) if (t_unlink(0) != -13) bad++;\n"
+    "  long seen = tries; while (tries < seen + 2) {}\n"
+    "  stop = 1; WaitForSingleObject(t, ~0u); CloseHandle(t);\n"
+    "  check(\"a refused unlink of a mapped file never gives up its name or contents\", m > 0 && m2 > 0 && !bad && !taken && kept(\"victim\") && !extra() && disks() == before);\n"
+    "  fill(\"other\"); bad = t_unlink(1) != 0 || t_open(1, 0) != -2;\n"
+    "  check(\"another file goes at once meanwhile\", !bad && t_unmap(m2) == 0 && t_unlink(0) == -13 && kept(\"victim\"));\n"
+    "  check(\"the file goes once its last map does\", t_unmap(m) == 0 && t_unlink(0) == 0 && t_open(0, 0) == -2 && !extra() && disks() == before);\n"
+    "}\n"
+    "/* The delete itself starts, a map appears, and only then does it go on: it is refused. Without a reader, an open that comes\n"
+    " * in between waits for the delete, so that no map can follow. */\n"
+    "static U remover(H unused) { shared = t_unlink(0); alien_lib_thread_detach(); return 0; }\n"
+    "static volatile I opened; static U opener(H unused) { opened = t_open(0, 0); alien_lib_thread_detach(); return 0; }\n"
+    "static void held_deletes(void) {\n"
+    "  fill(\"victim\"); I fd = t_open(0, 0), m; hold = 1; H t = CreateThread(0, 0, remover, 0, 0, 0), u; int ok = !WaitForSingleObject(held, 5000);\n"
+    "  m = t_map(fd, 4); t_close(fd); hold = 0; SetEvent(go); WaitForSingleObject(t, ~0u); CloseHandle(t);\n"
+    "  check(\"a map that appears during an unlink stops it\", ok && m > 0 && shared == -13 && kept(\"victim\") && !extra());\n"
+    "  hold = 1; ok = t_unmap(m) == 0; t = CreateThread(0, 0, remover, 0, 0, 0); ok = ok && !WaitForSingleObject(held, 5000);\n"
+    "  u = CreateThread(0, 0, opener, 0, 0, 0); ok = ok && WaitForSingleObject(u, 50) == 258; hold = 0; SetEvent(go);\n"
+    "  WaitForSingleObject(t, ~0u); WaitForSingleObject(u, ~0u); CloseHandle(t); CloseHandle(u);\n"
+    "  check(\"an open waits for a delete that began without a reader\", ok && shared == 0 && opened == -2 && !extra());\n"
+    "}\n"
+    "/* A map and an unlink of one file at once, from two threads: the unlink either frees the name or changes nothing. */\n"
+    "static volatile I mapped;\n"
+    "static U mapper(H unused) { for (long i = 0; i < ROUNDS; i++) { while (turn < 2 * i + 1) {} mapped = t_map(shared, 4); turn = 2 * i + 2; } alien_lib_thread_detach(); return 0; }\n"
+    "static void map_races(void) {\n"
+    "  turn = 0; int bad = 0; H t = CreateThread(0, 0, mapper, 0, 0, 0);\n"
+    "  for (long i = 0; i < ROUNDS; i++) {\n"
+    "    fill(\"victim\"); shared = t_open(0, 0); turn = 2 * i + 1; for (volatile int spin = (i % 200) * 2000; spin; spin--) {}\n"
+    "    I rc = t_unlink(0); while (turn < 2 * i + 2) {}\n"
+    "    t_close(shared); H h = CreateFileA(\"victim\", WRITE, 7, 0, 1, 0, 0); int free = h != (H)-1; if (free) CloseHandle(h);\n"
+    "    if (mapped <= 0 || free != (rc == 0) || (rc && (rc != -13 || !kept(\"victim\")))) bad++;\n"
+    "    if (t_unmap(mapped) || t_unlink(0)) bad++;\n"
+    "  }\n"
+    "  WaitForSingleObject(t, ~0u); CloseHandle(t); check(\"a map and an unlink at once free the name or change nothing\", !bad && !extra());\n"
+    "}\n"
+    "/* Without a reader, an unlink is one DeleteFileW and opens nothing. A denied one still tries through a handle. */\n"
+    "static void deletes(void) {\n"
+    "  int bad = 0; opens = deleted = 0;\n"
+    "  for (int i = 0; i < 3000; i++) { fill(\"victim\"); if (t_unlink(0)) bad++; }\n"
+    "  check(\"3000 unlinks are 3000 calls of DeleteFileW and no open\", !bad && opens == 0 && deleted == 3000);\n"
+    "  fill(\"victim\"); deny = 1; bad = t_unlink(0); deny = 0; check(\"a denied DeleteFileW falls back to a handle\", bad == 0 && opens == 1 && t_open(0, 0) == -2);\n"
+    "}\n"
+    "/* Open the client end of a new pipe whose server end only reads (1), only writes (2) or does both (3). A refused open must\n"
+    " * never have connected: the server then fails with 536, but with 109 or 232 once a client came and went. */\n"
+    "static I client(I flags, U mode, H *server) {\n"
+    "  U n; char c = 0; *server = CreateNamedPipeA(\"\\\\\\\\.\\\\pipe\\\\alien-fs-threads\", mode, 0, 1, 64, 64, 0, 0);\n"
+    "  I fd = t_open(2, flags); if (fd == -38 && ((mode == 2 ? WriteFile(*server, &c, 1, &n, 0) : ReadFile(*server, &c, 1, &n, 0)) || GetLastError() != 536)) failures++;\n"
+    "  return fd;\n"
+    "}\n"
+    "/* A server that waits in ConnectNamedPipe sees no refused open, and its next client gets through. */\n"
+    "static U serve(H s) { return ConnectNamedPipe(s, 0) ? 1 : GetLastError(); }\n"
+    "static void waiting(void) {\n"
+    "  static const I flags[] = { 128, 129, 130, 144, 148, 192, 386, 511 & ~1 }; int bad = 0;\n"
+    "  for (U mode = 1; mode <= 3; mode++) {\n"
+    "    H s = CreateNamedPipeA(\"\\\\\\\\.\\\\pipe\\\\alien-fs-threads\", mode, 0, 1, 64, 64, 0, 0), t = CreateThread(0, 0, serve, s, 0, 0); U n, rc = 0; char c = 0;\n"
+    "    if (WaitForSingleObject(t, 50) != 258) bad++;\n"
+    "    for (int i = 0; i < 8; i++) if (t_open(2, flags[i]) != -38) bad++;\n"
+    "    if (WaitForSingleObject(t, 50) != 258) bad++;\n"
+    "    H h = CreateFileA(\"\\\\\\\\.\\\\pipe\\\\alien-fs-threads\", mode == 1 ? WRITE : mode == 2 ? READ : READ | WRITE, 0, 0, OPEN, 0, 0); if (h == (H)-1) { bad++; TerminateThread(t, 0); }\n"
+    "    if (WaitForSingleObject(t, 5000) || !GetExitCodeThread(t, &rc) || rc != 1) bad++;\n"
+    "    if (t_open(2, 128) != -38 || t_open(2, 148) != -38) bad++;\n"
+    "    H from = mode == 2 ? s : h, to = mode == 2 ? h : s; if (!WriteFile(from, \"q\", 1, &n, 0) || !ReadFile(to, &c, 1, &n, 0) || c != 'q') bad++;\n"
+    "    CloseHandle(h); CloseHandle(t); CloseHandle(s);\n"
+    "  }\n"
+    "  check(\"a waiting pipe server keeps waiting and gets the next client\", !bad); check(\"a missing pipe is reported as such\", t_open(2, 130) == -2 && t_open(2, 134) == -2);\n"
+    "}\n"
+    "/* Refused with O_NONBLOCK (128), whichever way the pipe goes: each access mode with every mix of CREAT (4), EXCL (8), TRUNC (16),\n"
+    " * APPEND (32), NOFOLLOW (64) and REGONLY (256), so each kind of file descriptor, also while another client has the pipe. Without\n"
+    " * O_NONBLOCK it opens for what it serves, TRUNC does nothing, and REGONLY alone still tells it from a file (-22). */\n"
+    "static void pipes(void) {\n"
+    "  U n; char c = 0; H s; int bad = 0, tried = 0, before = handles(3);\n"
+    "  for (U mode = 1; mode <= 3; mode++) for (I f = 128; f < 512; f++) {\n"
+    "    if (!(f & 128) || (f & 3) == 3) continue;\n"
+    "    if (client(f, mode, &s) != -38) bad++;\n"
+    "    CloseHandle(s); tried++;\n"
+    "  }\n"
+    "  check(\"a named pipe of any direction refuses O_NONBLOCK with any other flags\", !bad && tried == 576);\n"
+    "  I first = client(2, 3, &s); check(\"a taken pipe refuses it too\", first >= 3 && t_open(2, 128) == -38 && t_open(2, 148) == -38); t_close(first); CloseHandle(s);\n"
+    "  check(\"a refused pipe leaves no handle\", handles(3) == before); bad = 0;\n"
+    "  for (I f = 1; f <= 2; f++) {\n"
+    "    I fd = client(f, 3, &s); if (fd < 3 || t_append(fd, 'p') != 1 || !ReadFile(s, &c, 1, &n, 0) || c != 'p') bad++;\n"
+    "    t_close(fd); CloseHandle(s); c = 0;\n"
+    "  }\n"
+    "  if (client(258, 3, &s) != -22) bad++;\n"
+    "  CloseHandle(s);\n"
+    "  static const I flags[] = { 0, 16, 1, 17 };\n"
+    "  for (int i = 0; i < 4; i++) { I fd = client(flags[i], i < 2 ? 2 : 1, &s); if (fd < 3 || t_close(fd)) bad++; CloseHandle(s); }\n"
+    "  check(\"a named pipe opens without O_NONBLOCK\", !bad && handles(3) == before);\n"
+    "}\n"
+    "\n"
     "int main(void) {\n"
     "  U n; int before; I fd; H h, o = GetStdHandle(-11), e = GetStdHandle(-12); out = o;\n"
     "  if (alien_lib_init()) ExitProcess(2);\n"
-    "  stale();\n"
+    "  H k = GetModuleHandleA(\"kernel32\"); refused = CreateEventA(0, 0, 0, 0); held = CreateEventA(0, 0, 0, 0); go = CreateEventA(0, 0, 0, 0); set = GetProcAddress(k, \"SetFileInformationByHandle\"); real = GetProcAddress(k, \"LockFileEx\");\n"
+    "  reopen = GetProcAddress(k, \"ReOpenFile\"); delete = GetProcAddress(k, \"DeleteFileW\"); create = GetProcAddress(k, \"CreateFileW\"); if (!refused || !held || !go || !set || !real || !reopen || !delete || !create) ExitProcess(3);\n"
+    "  stale(); locks(); std_locks(o, e); pipes(); waiting(); truncations(); unlinks(); held_deletes(); map_races(); deletes();\n"
     "  fd = t_open(0, NEW); mixed(\"positional and sequential calls on one descriptor\", fd, fd); t_close(fd);\n"
     "  fd = t_open(0, NEW); SetFileAttributesA(\"victim\", 1);\n"
     "  mixed(\"the same on a file that became read-only\", fd, fd); t_close(fd); SetFileAttributesA(\"victim\", 128);\n"
@@ -181,50 +356,93 @@
              (_w (write-file src (threads-host-c)))
              (c (exec-argv (list cc "--target=x86_64-pc-windows-msvc" "-O1" "-Wall" "-Werror" "-c" src "-o" host)))
              (l (exec-argv (list link lib exe host)))
-             (h (exec-sh (cat "mkdir " (sh-single-quote d) " && cd " (sh-single-quote d) " && " (sh-single-quote run) " " (sh-single-quote exe))))
+             (h (run-sh dir (cat "mkdir " (sh-single-quote d) " && cd " (sh-single-quote d) " && " run " " (sh-single-quote exe))))
              (ok (and (fx= (nth 0 r) 0) (fx= (nth 0 c) 0) (fx= (nth 0 l) 0) (fx= (nth 0 h) 0)
                       (s/contains (nth 1 h) "ok shutdown closes positional handles"))))
         (if ok nil (print (cat "    " (nth 2 r) (nth 2 c) (nth 2 l) (nth 1 h) (nth 2 h))))
         (tally3-check st name ok)))))
 
-;; Compare the Win64 build at `opt` with the Linux output `want`.
-(def- check-win ((st (list i64)) (dir str) (opt str) (want (? str)) (link str) (run str)) -> (list i64) (!io !fs !fs-ro !exec)
+;; Compare the Win64 build at `opt` with the Linux output `want`. `gap` names what is missing to run it.
+(def- check-win ((st (list i64)) (dir str) (opt str) (want (? str)) (link str) (run str) (pfx str) (gap str)) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((obj (cat dir "/win" opt ".obj")) (exe (cat dir "/win" opt ".exe"))
          (built (build opt (list "--target" "x86-64-pc-windows-msvc" "--out-obj" obj)))
          (st1 (tally3-check st (cat "Win64 " opt " compiles") built))
          (left (if built
                  (missing (read-file obj)
                    (list "FindFirstFileW" "FindNextFileW" "FindClose" "GetFinalPathNameByHandleW" "ReOpenFile" "GetOverlappedResult" "DeleteFileW" "GetFullPathNameW" "MoveFileExW" "CompareStringOrdinal"
-                         "SetFilePointerEx" "SetFileInformationByHandle" "FlushFileBuffers" "GetEnvironmentVariableA") nil)
+                         "SetFilePointerEx" "SetFileInformationByHandle" "FlushFileBuffers" "LockFileEx" "UnlockFileEx" "CreateFileMappingW" "MapViewOfFile" "UnmapViewOfFile" "WaitNamedPipeW" "GetEnvironmentVariableA") nil)
                  nil))
          (st2 (tally3-check st1 (cat "Win64 " opt " imports each Win32 file call, missing " (str left)) (and built (null left))))
          (name (cat "Win64 " opt " output equals Linux")))
     (cond
       ((not built) st2)
-      ((equal link "") (tally3-skip st2 name "WIN64_LINK"))
-      ((equal run "") (tally3-skip st2 name "wine"))
+      ((not (equal gap "")) (tally3-skip st2 name gap))
       (t
-       (let* ((lr (exec-argv (list link obj exe))) (cmd (cat (sh-single-quote run) " " (sh-single-quote exe)))
+       (let* ((lr (exec-argv (list link obj exe))) (cmd (cat run " " (sh-single-quote exe)))
               (st3 (tally3-check st2 (cat "Win64 " opt " links") (fx= (nth 0 lr) 0))))
          (if (not (fx= (nth 0 lr) 0)) st3
            (let* ((st4 (tally3-check st3 name (let ((got (run-files cmd run dir (cat "w" opt)))) (and (not (null got)) (equal got want)))))
-                  (st5 (tally3-check st4 (cat "Win64 " opt " standard descriptors") (std-ok cmd))))
-             (check-threads (check-root (tally3-check st5 (cat "Win64 " opt " honors ALIEN_MAX_HEAP") (heap-ok cmd)) dir opt cmd)
+                  (st5 (tally3-check st4 (cat "Win64 " opt " standard descriptors") (std-ok dir cmd))))
+             (check-threads (check-root (tally3-check st5 (cat "Win64 " opt " honors ALIEN_MAX_HEAP") (heap-ok dir cmd)) dir opt cmd pfx)
                dir opt link run))))))))
 
 ;; Run the Linux build at `opt`, then the Win64 build against it.
-(def- check-opt ((st (list i64)) (dir str) (opt str) (link str) (run str)) -> (list i64) (!io !fs !fs-ro !exec)
+(def- check-opt ((st (list i64)) (dir str) (opt str) (link str) (run str) (pfx str) (gap str)) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((bin (cat dir "/linux" opt)) (cmd (sh-single-quote bin)) (built (build opt (list "--bin" bin)))
          (want (if built (run-files cmd "" dir (cat "l" opt)) nil))
          (st1 (tally3-check st (cat "Linux " opt " passes") (not (null want))))
-         (st1b (tally3-check st1 (cat "Linux " opt " standard descriptors") (and built (std-ok cmd))))
-         (st2 (tally3-check st1b (cat "Linux " opt " honors ALIEN_MAX_HEAP") (and built (heap-ok cmd)))))
-    (check-win st2 dir opt want link run)))
+         (st1b (tally3-check st1 (cat "Linux " opt " standard descriptors") (and built (std-ok dir cmd))))
+         (st2 (tally3-check st1b (cat "Linux " opt " honors ALIEN_MAX_HEAP") (and built (heap-ok dir cmd)))))
+    (check-win st2 dir opt want link run pfx gap)))
+
+;; What the environment decides for a skip: rows of (--no-skip ALIEN_REQUIRE_WINE ALIEN_NO_SKIP CI fails).
+(def- policy-ok ((rows (list any))) -> bool
+  (or (null rows)
+      (let ((r (car rows)))
+        (and (eq (wine-skips-fail-p (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)) (nth 4 r)) (policy-ok (cdr rows))))))
+
+;; Contents of a file, or "" without one.
+(def- slurp ((path str)) -> str !fs-ro (if (null (sys-stat path)) "" (read-file path)))
+
+;; Check how the suite treats Wine, with stand-ins that leave a process behind which holds their output open. Through
+;; `link/..` the prefix must be in the physical directory, no call may wait for that process, and the server must be told to
+;; stop, also after an error.
+(def- check-harness ((st (list i64)) (dir str)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((h (cat dir "/harness")) (q (sh-single-quote h)) (phys (cat h "/a/wineprefix")) (scratch (cat h "/link/.."))
+         (stub (cat "#!/bin/sh\nsleep 60 &\necho $! >>" q "/pids\n"))
+         (mk (run-sh dir (cat "mkdir -p " q "/a/b && ln -s a/b " q "/link")))
+         (_w (write-file (cat h "/wine") (cat stub "echo \"$WINEPREFIX $1\"\n")))
+         (_s (write-file (cat h "/wineserver") (cat stub "echo \"$1 $WINEPREFIX\" >>" q "/log\n")))
+         (_x (run-sh dir (cat "chmod 755 " q "/wine " q "/wineserver"))) (t0 (sys-time-ns)) (server (cat h "/wineserver"))
+         (r (xa-try (lambda () (with-private-wine server scratch
+                                 (lambda ((pfx str)) -> (list any) (wine-exec scratch pfx "20" (list (cat h "/wine") "prog")))))))
+         (stops (cat "-k " phys "\n-w " phys "\n")) (log1 (slurp (cat h "/log")))
+         (bad (xa-try (lambda () (with-private-wine server scratch (lambda ((_ str)) -> i64 (error "stop here"))))))
+         (log2 (slurp (cat h "/log"))) (ms (/ (- (sys-time-ns) t0) 1000000))
+         (_k (run-sh dir (cat "kill $(cat " q "/pids)")))
+         (st1 (tally3-check st "a Wine prefix below link/.. is private to the physical directory"
+                (and (fx= (nth 0 mk) 0) (eq (at r 0) 'ok) (equal (nth 1 (at r 1)) (cat phys " prog\n")) (not (null (sys-stat phys)))
+                     (null (sys-stat (cat h "/wineprefix"))))))
+         (st2 (tally3-check st1 "the Wine server is told to stop, also after an error"
+                (and (equal log1 stops) (equal log2 (cat stops stops)) (eq (at bad 0) 'err) (s/contains (str (at bad 1)) "stop here"))))
+         (st3 (tally3-check st2 (cat "a process left behind delays no Wine call (" (str ms) " ms)") (< ms 30000))))
+    (tally3-check st3 "a skip fails with --no-skip, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP or CI, but not on hosted CI"
+      (policy-ok
+        (list (list nil "" "" "" nil) (list nil "" "1" "true" nil) (list nil "0" "1" "true" nil) (list nil "0" "0" "0" nil)
+              (list t "" "" "" t) (list t "" "1" "true" t) (list t "" "" "true" t) (list nil "1" "" "" t) (list nil "1" "1" "true" t)
+              (list nil "1" "" "true" t) (list nil "" "1" "" t) (list nil "" "1" "1" t) (list nil "" "1" "TRUE" t) (list nil "" "yes" "true" t)
+              (list nil "" "" "1" t) (list nil "" "" "yes" t) (list nil "" "" "true" t) (list nil "" "0" "true" t) (list nil "" "1" "false" t))))))
+
+;; Check both optimization levels.
+(def- check-both ((st (list i64)) (dir str) (link str) (run str) (pfx str) (gap str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (check-opt (check-opt st dir "-O1" link run pfx gap) dir "-O2" link run pfx gap))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-win64-fs"
-    (lambda ((dir str)) -> i64
-      (let* ((link (env-or "WIN64_LINK" "")) (run (env-or "WIN64_RUN" (which-or-empty "wine")))
-             (st (check-opt (check-opt (list 0 0 0) dir "-O1" link run) dir "-O2" link run)))
+    (lambda ((tmp str)) -> i64
+      (let* ((dir (or (sh/realpath-existing tmp) (error (cat "no physical path of " tmp)))) (st0 (check-harness (list 0 0 0) dir)) (link (env-or "WIN64_LINK" "")) (wine (env-or "WIN64_RUN" (which-or-empty "wine")))
+             (gap (cond ((equal link "") "WIN64_LINK") ((equal wine "") "wine") ((equal (wine-server wine) "") "wineserver (WINESERVER)") (t "")))
+             (st (if (equal gap "") (with-private-wine (wine-server wine) dir (lambda ((pfx str)) -> (list i64) (check-both st0 dir link (runner wine pfx) pfx "")))
+                   (check-both st0 dir link "" "" gap))))
         (print (cat "=== win64_fs_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " ==="))
-        (if (fx= (nth 1 st) 0) 0 1)))))
+        (wine-verdict "win64_fs_parity_test" st)))))

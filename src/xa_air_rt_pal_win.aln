@@ -15,11 +15,15 @@
 ;;; rt_pal_futex_table layout (8192 zero-initialized bytes): [0,512) SRWLOCK[64], [512,1024)
 ;;; CONDITION_VARIABLE[64] (SRWLOCK_INIT / CONDITION_VARIABLE_INIT are all zero, so no runtime init),
 ;;; 1032 QPC frequency, 1040 WSAStartup state, [1048,1456) WSADATA, 1568 fd table pointer,
-;;; 1576 ALIEN_NODE_COOKIE block, 1584 munmap lock, [2048,2560) per-bucket waiter counts.
+;;; 1576 ALIEN_NODE_COOKIE block, 1584 munmap lock, 1592 readers and 1600 fast deletes (see rt_win_reader), [2048,2560) per-bucket waiter counts,
+;;; [2560,2760) the count and up to 24 function names of an uncaught ACR error (see rt_win_bt_save).
 ;;;
 ;;; The fd table holds (HANDLE, kind) per descriptor, from byte 65536 the two HANDLEs of its positional
-;;; reads and writes (-1: use its own), and from byte 131072 its lock word (see rt_win_fd_lock).
-;;; Kinds: 0 closed, 1 file, 2 socket, 3 append that must seek, 5 append.
+;;; reads and writes (-1: use its own), from byte 131072 its lock word (see rt_win_fd_lock), and from byte 163840
+;;; the flock mode it holds (0 none, 1 shared, 2 exclusive) plus 4 for each earlier close of that descriptor, and
+;;; from byte 196608 the HANDLE that holds its flock when its own cannot (0: its own does).
+;;; Kinds: 0 closed, 1 file, 2 socket, 3 append that must seek, 4 directory, 5 append; plus 8 in the table alone for
+;;; a file open for reading, which counts as a reader.
 
 ;; Return static (data ...) forms for the Win32 PAL (all Win32 PAL state lives inside rt_pal_futex_table).
 (def xa-air-rt-pal-win-data () nil)
@@ -132,7 +136,7 @@
       (let*
         ((sp ptr (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1568))) (cur i64 (load-acq i64 sp 0)))
         (if (!= cur 0) (ret cur))
-        ($x9 (nt (call-ext-raw "VirtualAlloc" 0 0 163840 12288 4)) ($x13 nt (ret 0))
+        ($x9 (nt (call-ext-raw "VirtualAlloc" 0 0 229376 12288 4)) ($x13 nt (ret 0))
           (let-mv ((old i64) (ok b1)) (cas i64 sp 0 0 nt) ($x14 ok nt)
             (call-ext-raw-void "VirtualFree" 0 nt 0 32768) (ret old)))))
     (routine "rt_win_fd_alloc" (($x7 h kind)) -> (i64) (attrs noguard no-tc)
@@ -141,14 +145,15 @@
           (let ((kp ptr (i64->ptr (+ ft (+ (shl i 4) 8)))))
             ($x13 (load-acq i64 kp 0)
               (let-mv ((old i64) (ok b1)) (cas i64 kp 0 0 -1)
-                ($x11 ok (store i64 (i64->ptr (+ ft (shl i 4))) 0 h) (store-rel i64 kp 0 kind) (ret i)))))
+                ($x11 ok (if (!= (and kind 8) 0) (xadd i64 (i64->ptr (sym-addr "rt_pal_futex_table")) 1592 1))
+                  (store i64 (i64->ptr (+ ft (shl i 4))) 0 h) (store-rel i64 kp 0 kind) (ret i)))))
           (set! i (+ i 1)))
         (ret -24)))
     (parse-s "rt_win_fd_kind" ((fd i64)) (i64) (attrs noguard no-tc)
       "(routine \"rt_win_fd_kind\" ((fd i64)) -> (i64) (attrs noguard no-tc) (if (and (>= fd 0) (< fd 3)) (ret 1))
       (if (or (< fd 3) (>= fd 4096)) (ret 0)) ($x9
       (ft (load-acq i64 (i64->ptr (+ (sym-addr \"rt_pal_futex_table\") 1568)) 0)) ($x13 ft (ret 0))
-      ($x9 (k (load-acq i64 (i64->ptr (+ ft (+ (shl fd 4) 8))) 0)) (if (< k 0) (ret 0) (ret k)))))")
+      ($x9 (k (load-acq i64 (i64->ptr (+ ft (+ (shl fd 4) 8))) 0)) (if (< k 0) (ret 0) (ret (and k 7))))))")
     (routine "rt_win_fd_to_handle" ((fd i64)) -> (i64) (attrs noguard no-tc)
       ($x14 (== fd 0) (call-ext-raw "GetStdHandle" 0 -10))
       ($x14 (== fd 1) (call-ext-raw "GetStdHandle" 0 -11))
@@ -163,7 +168,8 @@
     ;; 33. Bit 32 marks one exclusive holder, which keeps new calls out: close, which waits for positional calls, so
     ;; that their HANDLEs stay valid and none is stored on a closed descriptor, and a call that moves the shared
     ;; pointer, which waits for sequential ones. Close does not wait for those: a read of a pipe may never end.
-    (routine "rt_win_fd_lock" (($x7 fd wait)) -> (i64) (attrs noguard)
+    ;; Returns the lock word, or 0 when `fd` is out of range or there is no memory for the table.
+    (routine "rt_win_fd_lock" (($x7 fd wait)) -> (i64) (attrs noguard) (if (u>= fd 4096) (ret 0))
       (let ((lk i64 (call "rt_win_fdt")) (won i64 0)) (if (== lk 0) (ret 0)) (set! lk (+ lk (+ 131072 (shl fd 3))))
         (while (== won 0)
           (let ((v i64 (load-acq i64 (i64->ptr lk) 0)))
@@ -173,32 +179,122 @@
         (while (!= (and (load-acq i64 (i64->ptr lk) 0) wait) 0) (call-void "rt_pal_sched_yield"))
         (ret lk)))
     ;; Count a call on `fd` in as `unit`; returns the lock word, or 0 without one: sequential calls on a standard
-    ;; handle need none, and there is no table when memory is out.
-    (routine "rt_win_fd_hold" (($x7 fd unit)) -> (i64) (attrs noguard) (if (and (< fd 3) (== unit 1)) (ret 0))
+    ;; handle need none, a number out of range names no descriptor, and there is no table when memory is out.
+    (routine "rt_win_fd_hold" (($x7 fd unit)) -> (i64) (attrs noguard) (if (or (u>= fd 4096) (and (< fd 3) (== unit 1))) (ret 0))
       (let ((lk i64 (call "rt_win_fdt"))) (if (== lk 0) (ret 0)) (set! lk (+ lk (+ 131072 (shl fd 3))))
         (while (!= (and (xadd i64 (i64->ptr lk) 0 unit) 4294967296) 0)
           (xadd i64 (i64->ptr lk) 0 (- 0 unit)) (call-void "rt_pal_sched_yield"))
         (ret lk)))
     ;; Give back `unit`, 4294967296 for an exclusive holder.
     (routine "rt_win_fd_drop" (($x7 lk unit)) -> () (attrs noguard)
-      (if (!= lk 0) (xadd i64 (i64->ptr lk) 0 (- 0 unit))) (ret))))
+      (if (!= lk 0) (xadd i64 (i64->ptr lk) 0 (- 0 unit))) (ret))
+    ;; Count one more reader: a file open for reading here, which fd-mmap-ro could map, an open that may become one, or a
+    ;; map. While there is none, rt_win_delete may use DeleteFileW, so wait for the calls that began before. Each
+    ;; side writes its own count before it reads the other one, so one of them always sees the other.
+    (routine "rt_win_reader" () -> () (attrs noguard)
+      (let ((t ptr (i64->ptr (sym-addr "rt_pal_futex_table")))) (xadd i64 t 1592 1)
+        (while (!= (load-acq i64 t 1600) 0) (call-void "rt_pal_sched_yield")) (ret)))))
 
 ;; Open, close, read, write, and stat Win32 files and console handles.
 (def- xa-air-rt-pal-win-fd-io ()
   '((routine "rt_pal_open" (($x7 path pal_flags mode)) i64
+      (if (== (and pal_flags 3) 1) (tailcall "rt_win_open_fd" path pal_flags))
+      (call-void "rt_win_reader")
+      ;; A new descriptor for reading has counted itself by now.
+      (let ((fd i64 (call "rt_win_open_fd" path pal_flags)))
+        (xadd i64 (i64->ptr (sym-addr "rt_pal_futex_table")) 1592 -1) (ret fd)))
+    (routine "rt_win_open_fd" (($x7 path pal_flags)) i64
       ($x9 (amode (and pal_flags 3) access 2147483648 disp 3 kind 1)
+        ;; Refuse access mode 3 before anything is opened, as fd-openat does.
+        (if (== amode 3) (ret -22))
         ($x15 (== amode 1) access 1073741824) ($x15 (== amode 2) access 3221225472)
-        ($x9 (creat (and pal_flags 4) trunc_f (and pal_flags 8))
+        (if (!= (and pal_flags 128) 0) (tailcall "rt_win_open_dir" path pal_flags -20))
+        ($x9 (creat (and pal_flags 4) trunc_f (and pal_flags 8) link (and pal_flags 64) cut 0)
           ($x12 (if (== amode 0) 0 (and pal_flags 16))
             ($x13 trunc_f (progn (set! access (or (if (== amode 2) 2147483648 0) 1048580)) (set! kind 5)) (set! kind 3)))
           (if (and (!= creat 0) (!= trunc_f 0)) (set! disp 2) ($x12 creat (set! disp 4) ($x12 trunc_f (set! disp 5))))
-          (if (== (and pal_flags 36) 36) (set! disp 1)))
-        ;; An exclusive create must not follow a link to a missing target, nor report a device as a new file.
-        ($x9 (h (call "rt_win_create_file" path access disp (if (== disp 1) 2097280 128)))
-          ($x14 (and (< h 0) (> h -4096)) h)
-          (if (== disp 1)
-            (if (!= (trunc i32 (call-ext-raw "GetFileType" 0 h)) 1) (progn (call-ext-raw-void "CloseHandle" 0 h) (ret -22))))
-          ($x9 (fd (call "rt_win_fd_alloc" h kind)) (if (< fd 0) (call-ext-raw-void "CloseHandle" 0 h)) (ret fd)))))
+          (if (== (and pal_flags 36) 36) (progn (set! disp 1) (set! link 0)))
+          ;; Truncating by disposition needs write access and would act on a link itself. Without the one or for the
+          ;; other, rt_win_fd_cut truncates last. A file that this call creates has nothing to cut.
+          (if (and (!= trunc_f 0) (!= disp 1) (or (== amode 0) (!= link 0)))
+            (progn (set! cut 1) (if (== disp 2) (set! disp 4)) (if (== disp 5) (set! disp 3))))
+          ;; Reads and writes of a pipe would still wait after O_NONBLOCK (256), so refuse one, whatever the other flags.
+          (if (!= (and pal_flags 256) 0) (let ((e i64 (call "rt_win_no_pipe" path))) (if (< e 0) (ret e))))
+          ;; An exclusive create must not follow a link to a missing target, nor report a device as a new file.
+          ($x9 (h (call "rt_win_create_file" path access disp (if (or (== disp 1) (!= link 0)) 2097280 128)))
+            ;; Win32 denies a directory (5) here, whatever the access.
+            (if (== h -13) (tailcall "rt_win_open_dir" path pal_flags -13))
+            (if (!= link 0) (if (or (>= h 0) (<= h -4096)) (set! h (call "rt_win_no_link" path h access))))
+            ($x14 (and (< h 0) (> h -4096)) h)
+            ;; A link may still lead to a pipe, which only an open tells.
+            (if (!= (and pal_flags 256) 0)
+              (if (== (trunc i32 (call-ext-raw "GetFileType" 0 h)) 3) (progn (call-ext-raw-void "CloseHandle" 0 h) (ret -38))))
+            (if (== disp 1)
+              (if (!= (trunc i32 (call-ext-raw "GetFileType" 0 h)) 1) (progn (call-ext-raw-void "CloseHandle" 0 h) (ret -22))))
+            (if (!= amode 1) (set! kind (or kind 8)))
+            (if (!= cut 0) (tailcall "rt_win_fd_cut" h kind amode))
+            (tailcall "rt_win_fd_new" h kind)))))
+    ;; Descriptor for new HANDLE `h`, whose disk file is then cut to length 0. That comes last, once nothing else can
+    ;; fail, so a failed open leaves the contents alone.
+    (routine "rt_win_fd_cut" (($x7 h kind amode)) i64
+      (let ((fd i64 (call "rt_win_fd_new" h kind)) (rc i64 0)) (if (< fd 0) (ret fd))
+        (if (!= (trunc i32 (call-ext-raw "GetFileType" 0 h)) 1) (ret fd))
+        (set! rc (call "rt_win_cut" h amode)) (if (== rc 0) (ret fd)) (call "rt_pal_close" fd) (ret rc)))
+    ;; Cut the file of `h` to length 0; returns 0 or -errno. When `h` only reads (`amode` 0), a second HANDLE, open only
+    ;; here, does the writing.
+    (routine "rt_win_cut" (($x7 h amode)) i64
+      (if (== amode 0)
+        (let ((w i64 (call "rt_win_reopen" h 1073741824 0))) (if (and (< w 0) (> w -4096)) (ret w))
+          (let ((rc i64 (call "rt_win_cut" w 1))) (call-ext-raw-void "CloseHandle" 0 w) (ret rc))))
+      (let ((sz ptr (alloca 8))) (store i64 sz 0 0)
+        (if (== (trunc i32 (call-ext-raw "SetFileInformationByHandle" 0 h 6 (ptr->i64 sz) 8)) 0) (ret (call "rt_pal_neg_errno")))
+        (ret 0)))
+    ;; Open the file of `h` again with other access; returns the HANDLE or -errno. Wine opens it by its name, which
+    ;; another file has once this one was unlinked or replaced: that is -2, as when nothing has the name.
+    (routine "rt_win_reopen" (($x7 h access flags)) i64
+      (let* ((st ptr (alloca 96)) (sp i64 (ptr->i64 st)) (rc i64 0) (w i64 (call-ext-raw "ReOpenFile" 0 h access 7 flags)))
+        (if (== w -1) (ret (call "rt_pal_neg_errno")))
+        (set! rc (call "rt_win_stat_handle" h 0 sp)) (if (== rc 0) (set! rc (call "rt_win_stat_handle" w 0 (+ sp 48))))
+        (if (== rc 0) (if (or (!= (load i64 st 32) (load i64 st 80)) (!= (load i64 st 40) (load i64 st 88))) (set! rc -2)))
+        (if (== rc 0) (ret w)) (call-ext-raw-void "CloseHandle" 0 w) (ret rc)))
+    ;; Descriptor for a new HANDLE, which is closed when the table is full.
+    (routine "rt_win_fd_new" (($x7 h kind)) i64
+      ($x9 (fd (call "rt_win_fd_alloc" h kind)) (if (< fd 0) (call-ext-raw-void "CloseHandle" 0 h)) (ret fd)))
+    ;; Finish an open that must not follow a link, given HANDLE `h` of `path` itself. Returns the HANDLE to use, or -40
+    ;; for a link. A deduplicated or cloud-backed file is a reparse point too: `h` reads its raw form, so open it again
+    ;; and require the same file, in case a link took the name meanwhile. File systems without reparse points refuse
+    ;; the tag query, so ask for the tag only when the basic attributes call for it.
+    (routine "rt_win_no_link" (($x7 path h access)) i64
+      (let ((tp ptr (alloca 8)) (st ptr (alloca 96)) (rc i64 0))
+        (if (!= (trunc i32 (call-ext-raw "GetFileType" 0 h)) 1) (ret h))
+        (if (== (trunc i32 (call-ext-raw "GetFileInformationByHandle" 0 h (ptr->i64 st))) 0) (set! rc (call "rt_pal_neg_errno"))
+          (if (!= (and ($x29 st 0) 1024) 0)
+            (if (== (trunc i32 (call-ext-raw "GetFileInformationByHandleEx" 0 h 9 (ptr->i64 tp) 8)) 0) (set! rc (call "rt_pal_neg_errno"))
+              (if (!= (and ($x29 tp 4) 536870912) 0) (set! rc -40)
+                (let ((g i64 (call "rt_win_create_file" path access 3 128)) (sp i64 (ptr->i64 st)))
+                  (if (and (< g 0) (> g -4096)) (set! rc g)
+                    (progn (set! rc (call "rt_win_stat_handle" h 0 sp)) (if (== rc 0) (set! rc (call "rt_win_stat_handle" g 0 (+ sp 48))))
+                      (if (== rc 0) (if (or (!= (load i64 st 32) (load i64 st 80)) (!= (load i64 st 40) (load i64 st 88))) (set! rc -40)))
+                      (if (== (trunc i32 (call-ext-raw "CloseHandle" 0 h)) 0) (set! rc (call "rt_pal_neg_errno")))
+                      (set! h g))))))))
+        (if (== rc 0) (ret h)) (call-ext-raw-void "CloseHandle" 0 h) (ret rc)))
+    ;; Open `path` as a directory, which only permits reading: Win32 needs its own flag for that. `other` is the error
+    ;; for a file: -20 when the caller asked for a directory, or -13, the error of the file open that this retries.
+    (routine "rt_win_open_dir" (($x7 path pal_flags other)) i64
+      (if (and (== other -20) (!= (and pal_flags 4) 0)) (ret -22))
+      (let* ((st ptr (alloca 48)) (sp i64 (ptr->i64 st)) (link i64 (and pal_flags 64)) (rc i64 (call "rt_pal_stat" path link sp)))
+        (if (< rc 0) (ret (if (== other -20) rc other)))
+        (if (== (load i32 st 0) (trunc i32 41471)) (ret (if (== other -20) other -40)))
+        (if (!= (load i32 st 0) (trunc i32 16877)) (ret other))
+        (if (!= (and pal_flags 15) 0) (ret -21))
+        (let ((h i64 (call "rt_win_create_file" path 2147483648 3 (if (!= link 0) 35651584 33554432))))
+          (if (and (< h 0) (> h -4096)) (ret h))
+          ;; The name may lead elsewhere by now, also to a link, which gets the same errors as above.
+          (set! rc (call "rt_win_stat_handle" h 1 sp))
+          (if (== rc 0) (if (!= (load i32 st 0) (trunc i32 16877))
+              (set! rc (if (and (== (load i32 st 0) (trunc i32 41471)) (!= other -20)) -40 -20))))
+          (if (!= rc 0) (progn (call-ext-raw-void "CloseHandle" 0 h) (ret rc)))
+          (tailcall "rt_win_fd_new" h 4))))
     (routine "rt_pal_close" ((fd i64)) i64
       ;; Empty the process slot of a standard handle first: Windows may give its value to the next file. For the same
       ;; reason a HANDLE that another slot shares lives until that one is closed. The word of descriptor 0 orders these
@@ -217,18 +313,23 @@
         (if (<= k 0) (progn (call-void "rt_win_fd_drop" lk 4294967296) (ret -9)))
         (store-rel i64 sp 8 -1)
         (call-void "rt_win_pos_drop" sp 65536) (call-void "rt_win_pos_drop" sp 65544)
+        (call-void "rt_win_flock_end" lk)
         (call-void "rt_win_fd_drop" lk 4294967296)
         (if (== k 2)
           (if (!= (trunc i32 (call-ext-raw "closesocket" 0 h)) 0) (set! res (call "rt_win_wsa_neg_errno")))
           (if (== (trunc i32 (call-ext-raw "CloseHandle" 0 h)) 0) (set! res (call "rt_pal_neg_errno"))))
+        (if (!= (and k 8) 0) (xadd i64 (i64->ptr (sym-addr "rt_pal_futex_table")) 1592 -1))
         (call-void "rt_win_fd_release" fd) (ret res)))
+    ;; Forget the flock of the descriptor with lock word `lk`, which goes with its HANDLEs, and count this close.
+    (routine "rt_win_flock_end" ((lk i64)) -> () (attrs noguard no-tc) (if (== lk 0) (ret))
+      (store i64 (i64->ptr (+ lk 32768)) 0 (and (+ ($x6 lk 32768) 4) -4)) (tailcall "rt_win_pos_drop" (i64->ptr lk) 65536))
     ;; Close the positional HANDLE at `sp`+`off`, if any.
     (routine "rt_win_pos_drop" ((sp ptr) (off i64)) -> () (attrs noguard no-tc)
       (let ((h i64 (load i64 sp off))) (store i64 sp off 0)
         (if (> h 0) (call-ext-raw-void "CloseHandle" 0 h)) (ret)))
     (routine "rt_pal_read" (($x7 fd buf n)) i64 (if (< n 0) (ret -22))
       ($x9 (k (call "rt_win_fd_kind" fd)) (if (== k 0) (ret -9))
-        ($x14 (== k 2) (call "rt_pal_recvfrom" fd buf n 0 0 0))
+        ($x14 (== k 2) (call "rt_pal_recvfrom" fd buf n 0 0 0)) (if (== k 4) (ret -21))
         (let ((lk i64 (call "rt_win_fd_hold" fd 1)) (h i64 (call "rt_win_fd_to_handle" fd)) (nr ptr (alloca 8)) (cnt i64 n) (rc i64 0))
           ($x15 (> cnt 2147483647) cnt 2147483647) (store i64 nr 0 0)
           (if (!= (trunc i32 (call-ext-raw "ReadFile" 0 h buf cnt (ptr->i64 nr) 0)) 0) (set! rc ($x29 nr 0))
@@ -237,7 +338,7 @@
           (call-void "rt_win_fd_drop" lk 1) (ret rc))))
     (routine "rt_pal_write" (($x7 fd buf n)) i64 (if (< n 0) (ret -22))
       ($x9 (k (call "rt_win_fd_kind" fd)) (if (== k 0) (ret -9))
-        ($x14 (== k 2) (call "rt_pal_sendto" fd buf n 0 0 0))
+        ($x14 (== k 2) (call "rt_pal_sendto" fd buf n 0 0 0)) (if (== k 4) (ret -9))
         (let ((lk i64 (call "rt_win_fd_hold" fd 1)) (h i64 (call "rt_win_fd_to_handle" fd)) (nw ptr (alloca 8)) (cnt i64 n) (rc i64 0))
           (if (== k 3)
             (if (== (trunc i32 (call-ext-raw "SetFilePointerEx" 0 h 0 0 2)) 0) (set! rc (call "rt_pal_neg_errno"))))
@@ -303,6 +404,23 @@
           (let ((h i64 (call-ext-raw "CreateFileW" 0 w access 7 0 disp flags 0)))
             (if (== h -1) (set! h (call "rt_win_path_errno" w)))
             (call-void "rt_win_wfree" w sb) (ret h))))
+    ;; -38 when `path` names a pipe, -2 when that pipe is missing, or 0 for any other path. Never open a pipe to find
+    ;; out: that takes the place of the next client. WaitNamedPipeW connects nothing. Its limit is 1 ms, since 0 stands
+    ;; for a time that the server chose; 121 means that all instances are taken. Under `\\.\pipe\` and `\\?\pipe\` there
+    ;; are only pipes, so say -2 for a missing one instead of trying to open it: a server may start meanwhile.
+    (routine "rt_win_no_pipe" ((path i64)) i64
+      (let* ((sb i64 (ptr->i64 (alloca 1040))) (w i64 (call "rt_win_wpath" path sb)) (e i64 0) (rc i64 0)) (if (< w 0) (ret 0))
+        (if (== (trunc i32 (call-ext-raw "WaitNamedPipeW" 0 w 1)) 0) (set! e (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+        (if (or (== e 0) (== e 121)) (set! rc -38)
+          (if (!= (call "rt_win_pipe_ns" w) 0) (set! rc (if (== e 2) -2 -38))))
+        (call-void "rt_win_wfree" w sb) (ret rc)))
+    ;; Whether `w` starts with `\\.\pipe\` or `\\?\pipe\`, in any letter case and with either separator.
+    (routine "rt_win_pipe_ns" ((w i64)) -> (i64) (attrs noguard no-tc)
+      (if (or (== (call "rt_win_sep" w 0) 0) (== (call "rt_win_sep" w 2) 0)) (ret 0))
+      (let ((c i64 (call "rt_win_wc" w 4))) (if (and (!= c 46) (!= c 63)) (ret 0)))
+      (if (== (call "rt_win_sep" w 6) 0) (ret 0))
+      ;; `pipe` in UTF-16, after setting the bit of small letters.
+      (if (!= (or ($x6 w 8) 9007336695791648) 28429453690994800) (ret 0)) (tailcall "rt_win_sep" w 16))
     ;; Encode NUL-terminated UTF-16 `w` as UTF-8 into buf[0..buflen), buflen > 0; returns the
     ;; byte count including the NUL, or -errno (-34 when buf is too small).
     (routine "rt_win_put_utf8" (($x7 w buf buflen)) i64
@@ -622,8 +740,8 @@
               (set! acc (call "rt_b_cons" s acc)) (set! k (- k 1))))
           (ret acc)))))
 
-;; Wrap Windows path operations and descriptor flags; stub unsupported calls.
-(def- xa-air-rt-pal-win-paths-and-flags ()
+;; Create directories, and remove files, links and directories.
+(def- xa-air-rt-pal-win-remove ()
   '((routine "rt_pal_mkdir" (($x7 path mode)) i64
         ;; The new name may end in a separator.
         (let* ((sb i64 (ptr->i64 (alloca 1040))) (w i64 (call "rt_win_wpath_raw" path sb)) (x i64 w) (rc i64 0))
@@ -649,31 +767,45 @@
       (let ((k i64 (call "rt_win_tail" w)) (x i64 (call "rt_win_finish" w 0)) (rc i64 -21)) (if (< x 0) (ret x))
         (if (< k 2) (set! rc (call "rt_win_delete" x dir k)) (if (!= dir 0) (set! rc (if (== k 2) -22 -39))))
         (if (!= x w) (call "rt_pal_munmap_raw" x 0)) (ret rc)))
-    ;; Delete finished path `w`; `tail` is set when it must name a directory. DeleteFileW settles
-    ;; every plain file. For the rest, one no-follow HANDLE classifies and deletes, so a swapped name cannot
-    ;; redirect it. As for sys-lstat, a junction is a link. FileDispositionInfoEx (21) frees the name at
-    ;; once, as DeleteFileW does, and may ignore the read-only attribute; older systems only have
-    ;; FileDispositionInfo (4).
+    ;; Delete finished path `w`; `tail` is set when it must name a directory. DeleteFileW settles every plain file
+    ;; while there is no reader (see rt_win_reader). With one, Wine would report success but keep the name until the
+    ;; last HANDLE or map of the file is gone. So then, and for the rest, one no-follow HANDLE deletes, and a swapped name
+    ;; cannot redirect it. Without FILE_FLAG_BACKUP_SEMANTICS it cannot be a directory; if that is denied, one with it is
+    ;; classified first. As for sys-lstat, a junction is a link. FileDispositionInfoEx (21) frees the name at once
+    ;; and may ignore the read-only attribute; older systems only have FileDispositionInfo (4). Both refuse a mapped
+    ;; file (-13), which then keeps its name and contents.
     (routine "rt_win_delete" (($x7 w dir tail)) i64
-      (let ((st ptr (alloca 48)) (ip ptr (alloca 8)) (rc i64 0)) (call-void "rt_win_trim" w)
-        (if (and (== dir 0) (== tail 0))
-          (progn (if (!= (trunc i32 (call-ext-raw "DeleteFileW" 0 w)) 0) (ret 0))
+      (let ((st ptr (alloca 48)) (ip ptr (alloca 8)) (rc i64 0) (t ptr (i64->ptr (sym-addr "rt_pal_futex_table")))
+            (look i64 (or dir tail)) (h i64 -1))
+        (call-void "rt_win_trim" w)
+        (if (== look 0)
+          (progn (xadd i64 t 1600 1) (set! rc -13)
+            (if (== (load-acq i64 t 1592) 0)
+              (set! rc (if (== (trunc i32 (call-ext-raw "DeleteFileW" 0 w)) 0) (call "rt_pal_neg_errno") 0)))
+            (xadd i64 t 1600 -1)
             ;; Only a denied delete goes on, with `w` still whole: rt_win_path_errno would cut it down to a parent.
-            (if (!= (call "rt_pal_neg_errno") -13) (ret (call "rt_win_path_errno" w)))))
-        (let ((h i64 (call-ext-raw "CreateFileW" 0 w 65664 7 0 3 35651584 0)))
-          (if (== h -1) (ret (call "rt_win_path_errno" w)))
-          (set! rc (call "rt_win_stat_handle" h 1 (ptr->i64 st)))
-          (if (== rc 0)
-            (if (== (load i32 st 0) (trunc i32 16877)) (if (== dir 0) (set! rc -21)) (if (!= (or dir tail) 0) (set! rc -20))))
-          (if (== rc 0)
-            (progn (store i32 ip 0 (trunc i32 19))
-              (if (== (trunc i32 (call-ext-raw "SetFileInformationByHandle" 0 h 21 (ptr->i64 ip) 4)) 0)
-                (progn (set! rc (call "rt_pal_neg_errno"))
-                  (if (or (== rc -22) (== rc -5))
-                    (progn (store i32 ip 0 (trunc i32 1))
-                      (set! rc (if (== (trunc i32 (call-ext-raw "SetFileInformationByHandle" 0 h 4 (ptr->i64 ip) 1)) 0) (call "rt_pal_neg_errno") 0))))))))
-          (call-ext-raw-void "CloseHandle" 0 h) (ret rc))))
-    (routine "rt_pal_unlink" ((path i64)) i64 (tailcall "rt_win_remove" path 0))
+            (if (!= rc -13) (ret (if (== rc 0) 0 (call "rt_win_path_errno" w))))
+            (set! rc 0) (set! h (call-ext-raw "CreateFileW" 0 w 65664 7 0 3 2097152 0))
+            (if (== h -1) (if (== (call "rt_pal_neg_errno") -13) (set! look 1)))))
+        (if (!= look 0) (set! h (call-ext-raw "CreateFileW" 0 w 65664 7 0 3 35651584 0)))
+        (if (== h -1) (ret (call "rt_win_path_errno" w)))
+        (if (!= look 0)
+          (progn (set! rc (call "rt_win_stat_handle" h 1 (ptr->i64 st)))
+            (if (== rc 0)
+              (if (== (load i32 st 0) (trunc i32 16877)) (if (== dir 0) (set! rc -21)) (if (!= (or dir tail) 0) (set! rc -20))))))
+        (if (== rc 0)
+          (progn (store i32 ip 0 (trunc i32 19))
+            (if (== (trunc i32 (call-ext-raw "SetFileInformationByHandle" 0 h 21 (ptr->i64 ip) 4)) 0)
+              (progn (set! rc (call "rt_pal_neg_errno"))
+                (if (or (== rc -22) (== rc -5))
+                  (progn (store i32 ip 0 (trunc i32 1))
+                    (set! rc (if (== (trunc i32 (call-ext-raw "SetFileInformationByHandle" 0 h 4 (ptr->i64 ip) 1)) 0) (call "rt_pal_neg_errno") 0))))))))
+        (call-ext-raw-void "CloseHandle" 0 h) (ret rc)))
+    (routine "rt_pal_unlink" ((path i64)) i64 (tailcall "rt_win_remove" path 0))))
+
+;; Wrap Windows path operations and descriptor flags; stub unsupported calls.
+(def- xa-air-rt-pal-win-paths-and-flags ()
+  '(
     ;; Win32 reports a rename onto another name of the same file as done. Return -EEXIST when finished path `y`
     ;; names an entry, looked up without following it, or 0 when `x` may be renamed to it. Only a new spelling of
     ;; the final name in letter case may: the full paths `fx` and `fy` then match except there.
@@ -1153,7 +1285,10 @@
       ($x14 (!= (and flags 32) 0) (call "rt_pal_mmap_anon" sz)) (ret -38))
     (routine "rt_pal_sys_openat" (($x7 dirfd path lfl mode)) -> (i64) (attrs noguard) (if (!= dirfd -100) (ret -38)) ($x9 (pf (and lfl 3))
       ($x15 (!= (and lfl 64) 0) pf (or pf 4)) ($x15 (!= (and lfl 512) 0) pf (or pf 8))
-      ($x15 (!= (and lfl 1024) 0) pf (or pf 16)) ($x15 (!= (and lfl 128) 0) pf (or pf 32)) (ret (call "rt_pal_open" path pf mode))))
+      ($x15 (!= (and lfl 1024) 0) pf (or pf 16)) ($x15 (!= (and lfl 128) 0) pf (or pf 32))
+      ($x15 (!= (and lfl 131072) 0) pf (or pf 64)) ($x15 (!= (and lfl 65536) 0) pf (or pf 128))
+      ;; O_NOCTTY and O_CLOEXEC ask for what every Win32 open does, and so does O_NONBLOCK (2048) except on a pipe.
+      ($x15 (!= (and lfl 2048) 0) pf (or pf 256)) (ret (call "rt_pal_open" path pf mode))))
     (routine "rt_pal_sys_getrandom" (($x7 buf n flags)) i64 (ret (call "rt_pal_getrandom" buf n)))
     (routine "rt_win_ft_sum_ns" (($x7 kp up)) -> (i64) (attrs noguard no-tc) (ret (* (+ ($x6 kp 0) ($x6 up 0)) 100)))
     (parse-s "rt_pal_sys_clock_gettime" (($x7 clk ts_i)) (i64) (attrs noguard)
@@ -1204,7 +1339,58 @@
     (routine "rt_pal_sys_prlimit64" (($x7 pid res newlim oldlim)) i64 (ret -38))
     (routine "rt_pal_sys_getrlimit" (($x7 res rlim)) i64 (ret -38))
     (routine "rt_pal_sys_statx" (($x7 dirfd path flags mask out_buf)) i64 (ret -38))
-    (routine "rt_pal_sys_flock" (($x7 fd op)) i64 (ret -38))))
+    ;; As on Linux, asking for the mode already held changes nothing, and any other mode first gives up the old one.
+    ;; The locked byte lies past the end of any file: Win32 locks are mandatory, and those of POSIX must not disturb
+    ;; reads and writes. Each attempt holds the descriptor and then lets go, so a waiter blocks neither its close nor
+    ;; other calls; after a close the count beside the mode has changed, and the wait ends with -9.
+    ;; A standard HANDLE belongs to the host, which may share it between descriptors, duplicate or replace it. A lock
+    ;; would follow the HANDLE and not the descriptor, so none is given (-38).
+    (routine "rt_pal_sys_flock" (($x7 fd op)) i64
+      (let (($x2 want (and op -5) gen -1 rc -11))
+        (if (and (!= want 1) (!= want 2) (!= want 8)) (ret -22)) (if (u>= fd 4096) (ret -9))
+        (if (< fd 3) (let ((h i64 (call "rt_win_disk_of" fd -38))) (ret (if (and (< h 0) (> h -4096)) h -38))))
+        (while (== rc -11)
+          (let ((lk i64 (call "rt_win_fd_lock" fd 0))) (if (== lk 0) (ret -12))
+            (let ((held i64 ($x6 lk 32768))) (if (== gen -1) (set! gen (and held -4)))
+              (set! rc (if (!= (and held -4) gen) -9 (call "rt_win_flock_try" fd want lk))))
+            (call-void "rt_win_fd_drop" lk 4294967296))
+          (if (!= (and op 4) 0) (break)) (if (== rc -11) (call "rt_pal_nanosleep" 1000000)))
+        (ret rc)))
+    ;; One attempt to give `fd`, whose lock word `lk` the caller holds, the mode `want` (8 for none): 0, -11 while
+    ;; another descriptor is in the way, or -errno. Win32 has no locks on directories (-38), and wants the right to read
+    ;; or write data, which an append-only HANDLE lacks (5): then lock through another HANDLE of the same file.
+    (routine "rt_win_flock_try" (($x7 fd want lk)) i64
+      (let* ((mp ptr (i64->ptr (+ lk 32768))) (hp ptr (i64->ptr (+ lk 65536))) (held i64 (load i64 mp 0)) (e i64 0)
+             (h i64 (call "rt_win_disk_of" fd (if (== (call "rt_win_fd_kind" fd) 4) -38 -22))))
+        (if (and (< h 0) (> h -4096)) (ret h)) (if (== (and held 3) want) (ret 0))
+        (if (!= (load i64 hp 0) 0) (set! h (load i64 hp 0)))
+        ;; A lock that could not be given up is still held. Without one (158) there is nothing to give up.
+        (if (!= (and held 3) 0)
+          (progn (set! e (call "rt_win_lock_byte" h 8)) (if (and (!= e 0) (!= e 158)) (ret (- 0 (call "rt_pal_map_os_errno" e))))
+            (store i64 mp 0 (and held -4))))
+        (if (== want 8) (ret 0))
+        (set! e (call "rt_win_lock_byte" h want))
+        (if (and (== e 5) (== (load i64 hp 0) 0))
+          (let ((g i64 (call "rt_win_reopen" h 2147483648 0)))
+            (if (and (< g 0) (> g -4096)) (set! g (call "rt_win_reopen" h 1073741824 0)))
+            (if (or (>= g 0) (<= g -4096)) (progn (store i64 hp 0 g) (set! e (call "rt_win_lock_byte" g want))))))
+        (if (== e 0) (progn (store i64 mp 0 (or (and held -4) want)) (ret 0)))
+        (ret (if (== e 33) -11 (- 0 (call "rt_pal_map_os_errno" e))))))
+    ;; Share (1), exclude (2) or unlock (8) the byte through HANDLE `h` without waiting for its other holders; 0 or the
+    ;; Win32 error. On an asynchronous HANDLE Win32 answers later (997) and writes to `ov` until it has, so wait for that
+    ;; on an event of our own. Its low bit, which Win32 ignores otherwise, keeps the answer from a completion port of the
+    ;; HANDLE, whose reader would get `ov` when this frame is gone.
+    (routine "rt_win_lock_byte" (($x7 h want)) i64
+      (let ((ov ptr (alloca 32)) (nr ptr (alloca 8)) (ok i64 0) (e i64 0) (ev i64 (call-ext-raw "CreateEventW" 0 0 1 0 0)))
+        (if (== ev 0) (ret (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+        (memset ov (trunc i8 0) 32) (store i64 ov 16 4611686018427387904) (store i64 ov 24 (or ev 1))
+        (if (== want 8) (set! ok (call-ext-raw "UnlockFileEx" 0 h 0 1 0 (ptr->i64 ov)))
+          (set! ok (call-ext-raw "LockFileEx" 0 h (if (== want 2) 3 1) 0 1 0 (ptr->i64 ov))))
+        (if (== (trunc i32 ok) 0) (set! e (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+        (if (== e 997)
+          (set! e (if (== (trunc i32 (call-ext-raw "GetOverlappedResult" 0 h (ptr->i64 ov) (ptr->i64 nr) 1)) 0)
+              (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0))) 0)))
+        (call-ext-raw-void "CloseHandle" 0 ev) (ret e)))))
 
 ;; Descriptor metadata, positional I/O, truncation and flushing.
 (def- xa-air-rt-pal-win-files ()
@@ -1224,7 +1410,7 @@
         (ret (call "rt_win_linux_stat" (call "rt_pal_stat" path flags (ptr->i64 ps)) ps out_buf))))
     ;; HANDLE of disk file `fd`, -9 for a bad descriptor, or `bad` for a pipe, console or socket.
     (routine "rt_win_disk_of" (($x7 fd bad)) i64
-      (let ((k i64 (call "rt_win_fd_kind" fd))) (if (== k 0) (ret -9)) (if (== k 2) (ret bad))
+      (let ((k i64 (call "rt_win_fd_kind" fd))) (if (== k 0) (ret -9)) (if (or (== k 2) (== k 4)) (ret bad))
         (let* ((h i64 (call "rt_win_fd_to_handle" fd)) (ty i64 (zext i64 (trunc i32 (call-ext-raw "GetFileType" 0 h)))))
           (if (== ty 1) (ret h))
           (if (== ty 0) (if (== (trunc i32 (call-ext-raw "GetLastError" 0)) (trunc i32 6)) (ret -9))) (ret bad))))
@@ -1247,15 +1433,16 @@
           (progn (memset nw (trunc i8 0) 16)
             (if (== (trunc i32 (call-ext-raw "DeviceIoControl" 0 h 622792 (ptr->i64 nw) 16 0 0 (ptr->i64 (alloca 8)) 0)) 0)
               (if (== (trunc i32 (call-ext-raw "GetLastError" 0)) (trunc i32 5)) (set! k 5)))))
-        (let ((p i64 (call-ext-raw "ReOpenFile" 0 h (if (== wr 0) 2147483648 (if (== k 1) 1073741824 1048580)) 7 1073741824)))
-          (if (== slot 0) (ret (if (== p -1) (call "rt_pal_neg_errno") p)))
+        (let ((p i64 (call "rt_win_reopen" h (if (== wr 0) 2147483648 (if (== k 1) 1073741824 1048580)) 1073741824)))
+          (if (== slot 0) (ret p)) (if (and (< p 0) (> p -4096)) (set! p -1))
           (let-mv ((old i64) (won b1)) (cas i64 (i64->ptr slot) 0 0 p) (if (not won) (progn
             (if (!= p -1) (call-ext-raw-void "CloseHandle" 0 p)) (set! p old))))
           (ret (if (== p -1) h p)))))
     ;; One positional read or write, waiting on its own event. Close waits for it (see rt_win_fd_lock). On the
     ;; descriptor's own HANDLE, keep sequential calls out while the pointer is moved and put back.
     (routine "rt_win_pio" (($x7 fd buf n off wr)) i64
-      (if (or (< n 0) (< off 0)) (ret -22)) (if (== (call "rt_win_fd_kind" fd) 0) (ret -9))
+      (if (or (< n 0) (< off 0)) (ret -22))
+      (let ((k i64 (call "rt_win_fd_kind" fd))) (if (== k 0) (ret -9)) (if (== k 4) (ret (if (== wr 0) -21 -9))))
       (let* ((lk i64 (call "rt_win_fd_hold" fd 8589934592)) (own i64 (call "rt_win_disk_of" fd -29)) (h i64 own) (unit i64 8589934592)
              (pos ptr (alloca 8)) (ov ptr (alloca 32)) (nr ptr (alloca 8)) (rc i64 0) (ok i64 0))
         (if (or (>= own 0) (<= own -4096)) (set! h (call "rt_win_pos_handle" fd own wr)))
@@ -1292,7 +1479,7 @@
         (if (== (trunc i32 (call-ext-raw "SetFileInformationByHandle" 0 h 6 (ptr->i64 sp) 8)) 0)
           (ret (call "rt_pal_neg_errno")))
         (ret 0)))
-    (routine "rt_pal_sys_fsync" ((fd i64)) i64
+    (routine "rt_pal_sys_fsync" ((fd i64)) i64 (if (== (call "rt_win_fd_kind" fd) 4) (ret -38))
       (let ((h i64 (call "rt_win_disk_of" fd -22))) (if (and (< h 0) (> h -4096)) (ret h))
         (tailcall "rt_win_flush" h)))
     ;; Flush disk HANDLE `h`. Win32 refuses a read-only handle, while POSIX flushes the file through any
@@ -1300,13 +1487,40 @@
     (routine "rt_win_flush" ((h i64)) i64
       (if (!= (trunc i32 (call-ext-raw "FlushFileBuffers" 0 h)) 0) (ret 0))
       (let ((rc i64 (call "rt_pal_neg_errno"))) (if (!= rc -13) (ret rc))
-        (let ((w i64 (call-ext-raw "ReOpenFile" 0 h 1073741824 7 0))) (if (== w -1) (ret (call "rt_pal_neg_errno")))
+        (let ((w i64 (call "rt_win_reopen" h 1073741824 0))) (if (and (< w 0) (> w -4096)) (ret w))
           (set! rc (if (== (trunc i32 (call-ext-raw "FlushFileBuffers" 0 w)) 0) (call "rt_pal_neg_errno") 0))
           (call-ext-raw-void "CloseHandle" 0 w) (ret rc))))
-    ;; Win32 cannot flush a directory. Report that as -38 only once the path is known to be one.
+    ;; Flush the entries of a directory. Win32 does so only through a HANDLE that may add files, and not on every
+    ;; file system: a refusal (1, 5, 50, 87) is -38, any other failure an I/O error, and neither passes for a flush.
     (routine "rt_win_fsync_dir" ((path i64)) i64
       (let* ((st ptr (alloca 48)) (rc i64 (call "rt_pal_stat" path 0 (ptr->i64 st)))) (if (< rc 0) (ret rc))
-        (ret (if (== (load i32 st 0) (trunc i32 16877)) -38 -20))))
+        (if (!= (load i32 st 0) (trunc i32 16877)) (ret -20))
+        (let ((h i64 (call "rt_win_create_file" path 1073741824 3 33554432))) (if (and (< h 0) (> h -4096)) (ret h))
+          ;; The name may lead to a file by now.
+          (set! rc (call "rt_win_stat_handle" h 0 (ptr->i64 st)))
+          (if (== rc 0)
+            (if (!= (load i32 st 0) (trunc i32 16877)) (set! rc -20)
+              (if (== (trunc i32 (call-ext-raw "FlushFileBuffers" 0 h)) 0)
+                (let ((e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+                  (set! rc (if (or (or (== e 1) (== e 5)) (or (== e 50) (== e 87))) -38 (- 0 (call "rt_pal_map_os_errno" e))))))))
+          (call-ext-raw-void "CloseHandle" 0 h) (ret rc))))
+    ;; Map `sz` bytes of `fd` from page-aligned offset `off` for reading. A view starts at a multiple of 64 KiB in the
+    ;; file and in memory, so rt_win_unmap_view finds its start again. It outlives the descriptor, so it is a reader
+    ;; itself, counted before the view exists and until it is gone.
+    (routine "rt_win_map_view" (($x7 fd off sz)) i64
+      (let* ((lk i64 (call "rt_win_fd_hold" fd 8589934592)) (h i64 (call "rt_win_disk_of" fd -19)) (at i64 (and off -65536)) (v i64 0))
+        (call-void "rt_win_reader")
+        (if (or (>= h 0) (<= h -4096))
+          (let ((m i64 (call-ext-raw "CreateFileMappingW" 0 h 0 2 0 0 0)))
+            (if (== m 0) (set! h (call "rt_pal_neg_errno"))
+              (progn (set! v (call-ext-raw "MapViewOfFile" 0 m 4 (shr at 32) (and at 4294967295) (+ sz (- off at))))
+                (set! h (if (== v 0) (call "rt_pal_neg_errno") (+ v (- off at))))
+                (call-ext-raw-void "CloseHandle" 0 m)))))
+        (if (== v 0) (xadd i64 (i64->ptr (sym-addr "rt_pal_futex_table")) 1592 -1))
+        (call-void "rt_win_fd_drop" lk 8589934592) (ret h)))
+    (routine "rt_win_unmap_view" ((p i64)) i64
+      (if (== (trunc i32 (call-ext-raw "UnmapViewOfFile" 0 (and p -65536))) 0) (ret (call "rt_pal_neg_errno")))
+      (xadd i64 (i64->ptr (sym-addr "rt_pal_futex_table")) 1592 -1) (ret 0))
     (routine "rt_pal_sys_fdatasync" ((fd i64)) i64 (tailcall "rt_pal_sys_fsync" fd))))
 
 ;; Directory listing and the ALIEN_MAX_HEAP limit.
@@ -1551,7 +1765,7 @@
         (store-rel i64 (i64->ptr (sym-addr "rt_const_frozen")) 0 0) (call-void "rt_win_lib_drain")
         (call-void "rt_lib_free_perm_slabs") (call-void "rt_ffi_slab_shutdown") (call-void "rt_pal_futex_table_destroy")
         ;; No thread is attached any more. Descriptors belong to the caller, but only this runtime knows their
-        ;; positional HANDLEs.
+        ;; positional HANDLEs. The one that holds a flock stays, like the lock, until its descriptor is closed.
         (let ((ft ptr (load ptr (i64->ptr (sym-addr "rt_pal_futex_table")) 1568)) (i i64 65536))
           (if (!= (ptr->i64 ft) 0) (while (< i 131072) (call-void "rt_win_pos_drop" ft i) (set! i (+ i 8)))))
         (call-void "rt_lib_lock_release") (ret 0)))
@@ -1589,6 +1803,7 @@
     (xa-append-fast (xa-air-rt-pal-win-cookie))
     (xa-append-fast (xa-air-rt-pal-win-process-and-threads))
     (xa-append-fast (xa-air-rt-pal-win-paths-and-flags))
+    (xa-append-fast (xa-air-rt-pal-win-remove))
     (xa-append-fast (xa-air-rt-pal-win-argv))
     (xa-append-fast (xa-air-rt-pal-win-stat))
     (xa-append-fast (xa-air-rt-pal-win-resolve))
