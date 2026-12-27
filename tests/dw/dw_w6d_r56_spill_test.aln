@@ -22,6 +22,29 @@
     ((res/Err e) (fx>= (string-find (s/dw-err-msg e) want 0) 0))
     ((res/Ok _) nil)))
 
+;; Permute consecutive ranks across runs and give each three ranks the same key.
+(def- fill-sort-ties ((ks !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n)
+    ks
+    (let ((rank (fxmod (fx* i 13) n)))
+      (fill-sort-ties (i64-vec-set ks i (fx- (fx/ rank 3) 23)) (fx+ i 1) n))))
+
+;; Check every output key against the known order and duplicate counts.
+(def- sorted-ties-p ((ks i64-vec) (i i64) (n i64)) -> bool
+  (or (fx>= i n)
+      (and (fx= (i64-vec-ref ks i) (fx- (fx/ i 3) 23)) (sorted-ties-p ks (fx+ i 1) n))))
+
+;; Exercise empty, single-run, partial final run and maximum run-count merges.
+(def- sort-run-boundaries-p ((dir str) (sizes (list i64))) -> bool (!io !fs !fs-ro !try)
+  (if (null sizes)
+    (match (sp/dw-spill-merge-sort-i64 dir 16 (i64-vec-make 4097 7))
+      ((res/Err (s/DwErrInvalidArg msg)) (equal msg "spill-merge-sort: run count exceeds 256; increase run-rows"))
+      (_ nil))
+    (let ((n (car sizes)))
+      (match (sp/dw-spill-merge-sort-i64 dir 16 (fill-sort-ties (i64-vec-make n 0) 0 n))
+        ((res/Ok ks) (and (fx= (i64-vec-len ks) n) (sorted-ties-p ks 0 n) (sort-run-boundaries-p dir (cdr sizes))))
+        (_ nil)))))
+
 ;; Skewed hot key past the cap, INT64_MIN keys for join and sort, and a small join that still spills and cleans up.
 (def main () -> str (!io !fs !fs-ro !try)
   (let* ((dir (cat "/tmp/dw_w6d_r56_" (str (fxand (sys-time-ns) 1048575))))
@@ -48,9 +71,10 @@
          (small-ok (match (sp/dw-spill-grace-hash-join-i64-f64 dir 8 (car l2) (cdr l2) (car one) (cdr one))
                      ((res/Ok pr) (and (fx= (car pr) 237) (f64= (cdr pr) 237.0)))
                      ((res/Err _) nil)))
+         (sort-ok (sort-run-boundaries-p dir (list 0 1 15 16 17 31 32 33 257 4096)))
          (clean (null (sys-readdir dir))))
-    (if (and cap-ok bad-j bad-r bad-s bad-agg bad-kv-dec bad-run-dec small-ok clean)
+    (if (and cap-ok bad-j bad-r bad-s bad-agg bad-kv-dec bad-run-dec small-ok sort-ok clean)
       "DW_W6D_R56_SPILL_OK ALL_TESTS_PASSED"
       (cat "FAIL dw w6d r56 spill cap=" (str cap-ok) " bad-j=" (str bad-j) " bad-r=" (str bad-r) " bad-s=" (str bad-s)
            " bad-agg=" (str bad-agg) " bad-kv=" (str bad-kv-dec) " bad-run=" (str bad-run-dec)
-           " small=" (str small-ok) " clean=" (str clean)))))
+           " small=" (str small-ok) " sort=" (str sort-ok) " clean=" (str clean)))))
