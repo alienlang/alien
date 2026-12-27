@@ -1530,7 +1530,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       "sys_rename" "sys_unlink" "sys_lstat" "sys_readlink" "sys_getcwd" "sys_readdir" "sys_exec"
       "proc_spawn" "proc_write" "proc_read_line" "proc_wait" "fd_fdatasync" "fd_open" "fd_close"
       "sys_fd_read_bytes" "sys_fd_write_bytes" "write_stdout" "read_line"
-      "sys_readdir_result" "sys_rename_noreplace" "fd_fsync")
+      "sys_readdir_result" "sys_rename_noreplace" "fd_fsync" "fd_pread" "fd_pwrite" "fd_size" "fd_mmap_ro" "fd_munmap")
     (xa-acr-win-dio-bclo-fn-lbls (xa-acr-all-bclo-fn-lbls (map)))
     (xa-acr-index-asm-roots (xa-acr-parse-sigs
       (cat "rt_acr_poll_slow:: rt_acr_send_move:vv:v rt_acr_recv_deadline:v:v rt_acr_sys_time_ns::v rt_acr_sys_wall_seconds::v "
@@ -1545,7 +1545,10 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
     ("rt_b_fd_close" . "rt_acr_io_fd_close") ("rt_b_sys_fd_read_bytes" . "rt_acr_io_sys_fd_read_bytes")
     ("rt_b_sys_fd_write_bytes" . "rt_acr_io_sys_fd_write_bytes") ("rt_b_fd_fsync" . "rt_acr_io_fd_fsync")
     ("rt_b_sys_readdir_result" . "rt_acr_io_sys_readdir_result")
-    ("rt_b_sys_rename_noreplace" . "rt_acr_io_sys_rename_noreplace")))
+    ("rt_b_sys_rename_noreplace" . "rt_acr_io_sys_rename_noreplace")
+    ("rt_b_fd_pread" . "rt_acr_io_fd_pread") ("rt_b_fd_pwrite" . "rt_acr_io_fd_pwrite")
+    ("rt_b_fd_size" . "rt_acr_io_fd_size") ("rt_b_fd_mmap_ro" . "rt_acr_io_fd_mmap_ro")
+    ("rt_b_fd_munmap" . "rt_acr_io_fd_munmap")))
 
 ;; Redirect only what the manifest implements. Anything else keeps its stock name and is refused later.
 (def- xa-acr-coff-io-map (names sigs m)
@@ -1562,10 +1565,13 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 (def- xa-acr-coff-io-irs (irs m acc)
   (if (null irs) (reverse acc) (xa-acr-coff-io-irs (cdr irs) m (cons (xa-acr-coff-io-ir (car irs) m nil) acc))))
 
-;; Reject synchronous stock I/O, including specialized print calls and first-class aliases. These paths
-;; must stay closed until routed through Windows dirty operations, not the stock Windows PAL.
+;; Only length queries and bounds-checked copies from registered views can use the stock
+;; descriptor routines here. Calls that touch native descriptors go through the dirty pool.
 (def- xa-acr-coff-stock-denied (s)
-  (or (string-eq-at s 0 "fd_") (string-eq-at s 0 "print") (string-eq-at s 0 "write_")
+  (or (and (string-eq-at s 0 "fd_")
+           (not (member s '("fd_mmap_len" "fd_mmap_read_u8" "fd_mmap_read_i64" "fd_mmap_read_i64_vec"
+                            "fd_mmap_read_f64_vec" "fd_mmap_read_i32_vec" "fd_mmap_read_f32_vec"))))
+      (string-eq-at s 0 "print") (string-eq-at s 0 "write_")
       (string-eq-at s 0 "read_") (string-eq-at s 0 "proc_") (string-eq-at s 0 "uring_")
       (string-eq-at s 0 "shm_") (string-eq-at s 0 "node_") (string-eq-at s 0 "unix_")
       (string-eq-at s 0 "mmap_") (string-eq-at s 0 "ffi_") (string-eq-at s 0 "xa_jit_")

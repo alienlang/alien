@@ -166,6 +166,7 @@ The lists below come from probe programs. The test compiles them for stock and A
 - **Arguments, clocks and randomness.** `sys-argv`, `sys-time-ns`, `sys-wall-seconds` and `sys-random-bytes` all work. Randomness comes from `BCryptGenRandom`.
 - **Whole-file operations.** `read-file`, `write-file`, `append-file`, `sys-stat`, `sys-lstat`, `sys-mkdir`, `sys-rename`, `sys-rename-noreplace`, `sys-unlink` and `sys-getcwd` work. Directory listing works too, through both `sys-readdir` and `sys-readdir-result`.
 - **A small file-descriptor surface.** `fd-open` with exclusive creation, `fd-close`, `fd-fsync`, `fd-fdatasync`, `sys-fd-read-bytes` and `sys-fd-write-bytes` work in both.
+- **Positional descriptor I/O.** `fd-pread`, `fd-pwrite` and `fd-size` work in both runtimes. Positional calls preserve the sequential cursor. `fd-pread` raises `File I/O error` on failure and returns an empty string at EOF or for a zero-length read with valid arguments. Win64 ACR requires a descriptor from `fd-open` for `fd-size` and nonempty positional transfers, so those calls refuse inherited descriptors 0 through 2.
 - **Timers for the calling actor.** `recv-timeout` and the `:after` clause of `recv-match` honour their deadlines in both runtimes, although only ACR gives you another actor to hear from.
 - **Parallel forms return correct results.** `par-let`, `future` and `force`, `pmap`, `pmap-vec` and `pfold` keep their order in both. Only ACR spreads the work over threads, because the stock pool can't start a worker and falls back to the calling thread.
 - **Hashes and ciphers.** SHA-256, HMAC-SHA256, HKDF, SHA-1, SHA-384, SHA-512, BLAKE2b, Keccak, CRC32 and CRC32C give the same answers as on Linux. ChaCha20-Poly1305 and AES-GCM seal and open correctly. See the [cryptography audit scope](designs/crypto/crypto-audit-scope.md), because none of this is externally audited or FIPS validated.
@@ -187,13 +188,14 @@ The lists below come from probe programs. The test compiles them for stock and A
   - `proc-spawn` never reports `127`. It raises `File I/O error` for all of these.
   - Batch files are refused like an invalid program. Run `cmd.exe /c` yourself when you need one, or a shell built-in such as `echo`.
   - The [ACR Reference](acr.md#bounded-dirty-io-pool--dedicated-epoll-reactor) has the quoting, inheritance and shutdown rules.
+- **Read-only descriptor mappings.** `fd-mmap-ro` accepts 4 KiB-aligned offsets. Check the logical view with `fd-mmap-len`, copy from it with `fd-mmap-read-u8` and release it with `fd-munmap`. Closing the descriptor leaves the view live. Win64 ACR requires a descriptor from `fd-open` to create a view, so inherited descriptors 0 through 2 are refused.
 - **Reading links.** `sys-readlink` returns the target of a symbolic link or a junction, and `nil` for anything else.
 
 ### Stock Only
 
 - **C libraries and foreign calls.** `--lib`, `export-c` and `extern-c` belong to stock, as [Libraries and C](#libraries-and-c) explains.
 - **Memory-mapped files.** `mmap-file` reads the file. ACR rejects it while compiling.
-- **The wider descriptor surface.** Positional reads and writes, `fd-fstat`, `fd-fstatat`, `fd-size`, `fd-ftruncate`, `fd-write-append`, `fd-renameat2`, `fd-unlinkat` including directory removal, `fd-openat` from the current directory, `fd-fsync-dir`, `fd-flock`, read-only maps through `fd-mmap-ro` and `sys-eaccess-x` work in stock. ACR rejects them while compiling.
+- **The wider descriptor surface.** `fd-fstat`, `fd-fstatat`, `fd-ftruncate`, `fd-write-append`, `fd-renameat2`, `fd-unlinkat` including directory removal, `fd-openat` from the current directory, `fd-fsync-dir`, `fd-flock`, and `sys-eaccess-x` work in stock. ACR rejects them while compiling.
 - **Every `fd-open` flag.** Stock accepts `NONBLOCK`, `NOFOLLOW`, `REGONLY` and `DIRECTORY`, so you can open a directory for reading. ACR compiles such a call and returns `-38`. Even stock refuses `NONBLOCK` for a named pipe with `-38`, because its reads and writes would still wait.
 
 ## What Doesn't Work, and What You See
@@ -252,7 +254,6 @@ Stock is quieter, which makes it more dangerous. A stock program usually compile
   - The runtime reads its own variables, such as `ALIEN_ACR_WORKERS`, directly from Windows, so those work.
 - **Stock actor threads don't run.** `spawn` raises `Thread spawn/pool error`, so actors, links, supervisors, sockets and distributed nodes all stop there. Parallel forms don't raise, because an empty pool makes them compute on the calling thread. That keeps the answer right, but it also means a stock benchmark measures one thread whatever the program asked for. Use `--acr` when the work itself matters.
 - **Some descriptor calls aren't there in either runtime.** Reading a directory through a descriptor, `fd-mkdirat`, `fd-fallocate` and `sys-rename-exchange` don't work. Stock returns `-38`, and ACR rejects them while compiling.
-  - Positional I/O, metadata through a descriptor, truncation, locks, maps and the newer `fd-open` flags belong to stock alone, as the list above says.
 - **You can't delete a file mapped by the same process.** On Linux you can unlink a file while `fd-mmap-ro` maps it, and the map keeps the contents. On Windows stock, while the same process maps the file, `sys-unlink` returns `nil` and `fd-unlinkat` returns `-13`. The file keeps its name and contents, so call `fd-munmap` first. That holds when two threads in the same process map and unlink at the same time. When another process maps the file and closes its descriptor, this process's counter does not see that map: under Wine an unlink returns success, the path stays reserved until the other process's map ends, and then the file disappears (real Windows behavior may differ and is untested). While the program has any file open for reading, each unlink takes an extra system call or two. We test this under Wine.
 - **Stock can't tell where a link leads.** `sys-lstat` reports a symbolic link or junction as a link in both runtimes, but `sys-readlink` returns `nil` for it in stock. ACR reads the target.
 - **Don't rely on `fs_safe` to confine paths on Windows, in either runtime.** The library builds in both, but it only understands paths that start with `/` and separate their parts with `/`.

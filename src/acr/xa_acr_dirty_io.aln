@@ -599,10 +599,10 @@ act) 192) 2) (if (== (load i64 (i64->ptr (tc-load base)) 130952) 0) (call-void \
 act)))))) (routine \"rt_acr_win_dio_job\" ((job i64) (op i64) (path val) (arg val) (off i64) (n i64) (fd
 i64)) -> (i64) (let* ((act i64 (call \"rt_acr_current_actor\")) (err i64 0) (r i64 (if (== op 27) (call
 \"rt_acr_win_dio_take_close\" fd) (call \"rt_acr_win_dio_new\" op)))) (if (== r 0) (ret (if (== op 27) -9
--12))) (store i64 (i64->ptr r) 40 n) (store i64 (i64->ptr r) 48 fd) (if (or (and (>= op 1) (<= op 8)) (==
+-12))) (store i64 (i64->ptr r) 40 n) (store i64 (i64->ptr r) 48 fd) (if (or (== op 32) (== op 33) (== op 35)) (store i64 (i64->ptr r) 176 off)) (if (or (and (>= op 1) (<= op 8)) (==
 op 10) (== op 11) (== op 13) (== op 26)) (set! err (call \"rt_acr_win_dio_path\" r 24 path (if (== op 13)
 1 0)))) (if (and (== err 0) (== op 7)) (set! err (call \"rt_acr_win_dio_path\" r 32 arg 0))) (if (and (==
-err 0) (or (and (>= op 2) (<= op 4)) (== op 29))) (set! err (call \"rt_acr_win_dio_copy\" r arg off n))) (
+err 0) (or (and (>= op 2) (<= op 4)) (== op 29) (== op 32))) (set! err (call \"rt_acr_win_dio_copy\" r arg (if (== op 32) 0 off) n))) (
 if (!= err 0) (progn (call-void \"rt_acr_win_dio_drop\" r) (ret err))) (let ((rc i64 (call
 \"rt_acr_win_dio_submit\" act job r))) (call-void \"rt_acr_win_dio_dead_exit\" rc) (ret rc))))"))
 
@@ -698,6 +698,92 @@ nv)) (job i64 (ptr->i64 (alloca 128)))) (call-void \"rt_w1s_chk_cap\" (if (u<= i
 (load i64 (i64->ptr base) 8))) (if (or (u> off size) (u> n (- size off))) (progn (call-void
 \"rt_prim_oob\") (ret (nil)))))) (if (!= (call \"rt_acr_win_dio_job\" job 29 (nil) buf off n id) 0)
 (progn (call-void \"rt_w1s_io_err\") (ret (nil)))) (tailcall \"rt_i64_to_val\" n)))"))
+
+;; The dirty worker only borrows a descriptor and native buffers. Box reads after it
+;; releases the descriptor, with the same TC scratch ownership as other file reads.
+(def- xa-acr-win-dio-pos-abi ()
+  '((routine "rt_acr_io_fd_pread" ((fdv val) (nv val) (ov val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 2)
+      (if (!= (and (or (val->i64 fdv) (or (val->i64 nv) (val->i64 ov))) 7) 0)
+        (progn (call-void "rt_err_not_num") (ret (nil))))
+      (let* ((fd i64 (sar (val->i64 fdv) 3)) (n i64 (sar (val->i64 nv) 3)) (off i64 (sar (val->i64 ov) 3))
+             (job i64 (ptr->i64 (alloca 128))))
+        (if (or (u> fd 2147483647) (< off 0) (u> n 67108864))
+          (progn (call-void "rt_w1s_io_err") (ret (nil))))
+        (if (== n 0) (tailcall "rt_w1s_str_from_buf" 0 0))
+        (let ((rc i64 (call "rt_acr_win_dio_job" job 35 (nil) (nil) off n fd)))
+          (if (< rc 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
+          (ret (call "rt_acr_win_dio_result" job 35)))))
+    (routine "rt_acr_io_fd_pwrite" ((fdv val) (s val) (ov val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 4)
+      (if (!= (and (val->i64 s) 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+      (if (!= (and (or (val->i64 fdv) (val->i64 ov)) 7) 0)
+        (progn (call-void "rt_err_not_num") (ret (nil))))
+      (let* ((fd i64 (sar (val->i64 fdv) 3)) (off i64 (sar (val->i64 ov) 3))
+             (n i64 (load i64 (i64->ptr (- (val->i64 s) 2)) 8)) (job i64 (ptr->i64 (alloca 128))))
+        (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
+        (if (< off 0) (ret (fix-word (shl -22 3))))
+        (if (== n 0) (ret (fix-word 0)))
+        (let ((rc i64 (call "rt_acr_win_dio_job" job 32 (nil) s off n fd)))
+          (ret (fix-word (shl (if (< rc 0) rc (load i64 (i64->ptr job) 64)) 3))))))
+    (routine "rt_acr_io_fd_size" ((fdv val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 2)
+      (if (!= (and (val->i64 fdv) 7) 0) (progn (call-void "rt_err_not_num") (ret (nil))))
+      (let* ((job i64 (ptr->i64 (alloca 128)))
+             (rc i64 (call "rt_acr_win_dio_job" job 34 (nil) (nil) 0 0 (sar (val->i64 fdv) 3))))
+        (tailcall "rt_i64_to_val" (if (< rc 0) rc (load i64 (i64->ptr job) 64)))))))
+
+;; Reuse the stock generation and reader-count table for logical views. ACR owns
+;; each native view from dirty completion until registration or disposal.
+(def- xa-acr-win-dio-mmap-abi ()
+  '((routine "rt_acr_io_fd_mmap_ro" ((fdv val) (nv val) (ov val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 2)
+      (if (!= (and (or (val->i64 fdv) (or (val->i64 nv) (val->i64 ov))) 7) 0)
+        (progn (call-void "rt_err_not_num") (ret (nil))))
+      (let* ((fd i64 (sar (val->i64 fdv) 3)) (n i64 (sar (val->i64 nv) 3)) (off i64 (sar (val->i64 ov) 3))
+             (job i64 (ptr->i64 (alloca 128))))
+        (if (u> fd 2147483647) (ret (fix-word (shl -9 3))))
+        (if (or (<= n 0) (< off 0) (!= (and off 4095) 0)) (ret (fix-word (shl -22 3))))
+        (let ((rc i64 (call "rt_acr_win_dio_job" job 33 (nil) (nil) off n fd)))
+          (if (< rc 0) (ret (fix-word (shl rc 3))))
+          (tailcall "rt_acr_win_dio_publish_map" (load i64 (i64->ptr job) 56) n))))
+    (routine "rt_acr_win_dio_publish_map" ((base i64) (n i64)) -> (val)
+      (attrs noguard)
+      (call-void "rt_w1u_lock")
+      (let ((idx i64 0))
+        (while (< idx 256)
+          (let* ((slot ptr (i64->ptr (call "rt_w1u_slot_addr" idx))) (gen i64 (load i64 slot 16)))
+            (if (== (load i64 slot 0) 0)
+              (progn
+                (if (== gen 0) (set! gen 1))
+                (store i64 slot 0 base)
+                (store i64 slot 8 n)
+                (store i64 slot 16 gen)
+                (call-void "rt_w1u_unlock")
+                (ret (fix-word (shl (or (shl gen 8) idx) 3))))))
+          (set! idx (+ idx 1))))
+      (call-void "rt_w1u_unlock")
+      (call-void "rt_acr_win_dio_release_result" 33 base)
+      (ret (fix-word (shl -24 3))))
+    (routine "rt_acr_io_fd_munmap" ((hv val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 2)
+      (if (or (!= (and (val->i64 hv) 7) 0) (<= (val->i64 hv) 0)) (ret (fix-word (shl -22 3))))
+      (call-void "rt_w1u_lock")
+      (let* ((handle i64 (sar (val->i64 hv) 3))
+             (slot i64 (call "rt_w1u_slot_addr" (and handle 255)))
+             (base i64 (load i64 (i64->ptr slot) 0)))
+        (if (or (u<= base 1) (!= (shr handle 8) (load i64 (i64->ptr slot) 16)))
+          (progn (call-void "rt_w1u_unlock") (ret (fix-word (shl -22 3)))))
+        (if (!= (load i64 (i64->ptr slot) 24) 0) (progn (call-void "rt_w1u_unlock") (ret (fix-word (shl -16 3)))))
+        (store i64 (i64->ptr slot) 0 1)
+        (call-void "rt_w1u_unlock")
+        (let ((rc i64 (call "rt_acr_win_dio_unmap" base)))
+          (call-void "rt_w1u_lock")
+          (if (== rc 0)
+            (progn (store i64 (i64->ptr slot) 0 0) (store i64 (i64->ptr slot) 8 0) (store i64 (i64->ptr slot) 16 (+ (load i64 (i64->ptr slot) 16) 1)))
+            (store i64 (i64->ptr slot) 0 base))
+          (call-void "rt_w1u_unlock")
+          (ret (fix-word (shl rc 3))))))))
 
 ;; Match the stock argc/argv and specialized string entry ABIs. Format each argument on
 ;; the actor into one linear-time native buffer and submit one serialized op-29 write.
@@ -892,7 +978,8 @@ i64 (i64->ptr job) 56)))))))"))
     ("proc_spawn" . 1) ("proc_write" . 2) ("proc_read_line" . 1) ("proc_wait" . 1) ("fd_fdatasync" . 1)
     ("fd_open" . 3) ("fd_close" . 1) ("sys_fd_read_bytes" . 2) ("sys_fd_write_bytes" . 4)
     ("write_stdout" . 1) ("read_line" . 0)
-    ("sys_readdir_result" . 1) ("sys_rename_noreplace" . 2) ("fd_fsync" . 1)))
+    ("sys_readdir_result" . 1) ("sys_rename_noreplace" . 2) ("fd_fsync" . 1)
+    ("fd_pread" . 3) ("fd_pwrite" . 3) ("fd_size" . 1) ("fd_mmap_ro" . 3) ("fd_munmap" . 1)))
 
 ;; Keep the lane words aligned through the last native wake, separately from closure data.
 ;; Layout: +0..+63 state, +64..+127 slow lane, +128..+191 fast lane, +192..+255 stdout slot,
@@ -930,6 +1017,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
 \"acr_win_sexec_post2\" \"string\" \"'\\n\")")
       (xa-acr-win-dio-pool-routines) (xa-acr-win-dio-path-policy) (xa-acr-win-dio-stage)
       (xa-acr-win-dio-results) (xa-acr-win-dio-path-abi) (xa-acr-win-dio-fd-abi)
+      (xa-acr-win-dio-pos-abi) (xa-acr-win-dio-mmap-abi)
       (xa-acr-win-dio-console-abi) (xa-acr-win-dio-stdin-abi) (xa-acr-win-dio-argv-abi)
       (xa-acr-win-dio-subproc-abi) (xa-acr-win-dio-proc-abi))))
 
@@ -938,7 +1026,7 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
   (xa-acr-parse-sigs
     (cat "rt_acr_win_dio_free:i: rt_acr_win_dio_new:i:i rt_acr_win_dio_drop:i: rt_acr_win_dio_signal:i: "
       "rt_acr_win_dio_push:ii: rt_acr_win_dio_remove:i: rt_acr_win_dio_queue:ii: rt_acr_win_dio_dequeue:i: "
-      "rt_acr_win_dio_table::i rt_acr_win_dio_offer:ii:i rt_acr_win_dio_lookup:i:i rt_acr_win_dio_take_close:i:i "
+      "rt_acr_win_dio_table::i rt_acr_win_dio_offer:iii:i rt_acr_win_dio_lookup:i:i rt_acr_win_dio_take_close:i:i "
       "rt_acr_win_dio_recycle:i: rt_acr_win_dio_chain:i: rt_acr_win_dio_unpin:i:i rt_acr_win_dio_abandon:i: "
       "rt_acr_win_dio_finish:ii:i rt_acr_win_dio_notify:i: rt_acr_win_dio_pin_locked:i:i rt_acr_win_dio_cancel:i: "
       "rt_acr_win_dio_push_thr:i: rt_acr_win_start_dirty:ii:i rt_acr_win_dio_reconcile_locked:ii:i "
@@ -957,6 +1045,11 @@ data \"acr_win_nl\" \"string\" \"\\n\") (data \"acr_win_rl_toolarge\" \"string\"
       "rt_acr_win_dio_rl_loop:ii:i rt_acr_win_dio_stdin:i:i rt_acr_win_dio_name:ii:i rt_acr_win_dio_dir:ii:i "
       "rt_acr_win_dio_exec:i:i rt_acr_win_dio_device:iii:i rt_acr_win_dio_check_path:ii:i rt_acr_win_dio_path:iivi:i "
       "rt_acr_win_dio_copy:ivii:i rt_acr_win_dio_job:iivviii:i rt_acr_win_dio_unpack:ii:v rt_acr_win_dio_bytes:ii:v "
+      "rt_acr_win_dio_pos_handle:iii:i rt_acr_win_dio_close_file:ii:i "
+      "rt_acr_win_dio_overlapped:iiiiii:i rt_acr_win_dio_pos_transfer:iii:i rt_acr_win_dio_file_size:ii:i "
+      "rt_acr_win_dio_map:ii:i rt_acr_win_dio_unmap:i:i rt_acr_win_dio_release_result:ii: rt_acr_win_dio_positioned:iii:i "
+      "rt_acr_io_fd_pread:vvv:v rt_acr_io_fd_pwrite:vvv:v rt_acr_io_fd_size:v:v "
+      "rt_acr_io_fd_mmap_ro:vvv:v rt_acr_win_dio_publish_map:ii:v rt_acr_io_fd_munmap:v:v "
       "rt_acr_win_dio_result:ii:v rt_acr_win_dio_box_stat:i:v rt_acr_win_dio_query:vi:v rt_acr_io_read_file:v:v "
       "rt_acr_io_sys_stat:v:v rt_acr_io_sys_lstat:v:v rt_acr_io_sys_getcwd::v rt_acr_io_sys_readdir:v:v "
       "rt_acr_io_sys_readdir_result:v:v rt_acr_io_sys_rename_noreplace:vv:v rt_acr_io_fd_fsync:v:v "

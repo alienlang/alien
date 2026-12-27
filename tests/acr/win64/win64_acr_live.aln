@@ -1308,6 +1308,8 @@
       (plain "udp-batch/w8" "win64_udp_batch.exe" '("windows") (sched 8 0 64 0) 60000 batch-ok)
       (plain "dirty/files-w1" dirty '("files" "@dir" "@links") (sched 1 0 0 0) 90000 files-ok)
       (plain "dirty/files-w4-budget1" dirty '("files" "@dir" "@links") (sched 4 1 64 0) 90000 files-ok)
+      (plain "dirty/positional-w4" dirty '("positional" "@dir") (sched 4 0 64 0) 90000
+        "PASS win64_dirty_cancel: mode=positional workers=16 rounds=16 truncate=ok fallback=ok cancel=ok high=ok\n")
       (plain "stock/files" "win64_fs_parity.exe" '("files" "@dir" "@links") (sched 0 0 0 0) 90000 "ok empty directory\n*")
       (plain "dirty/cleanup-w1" dirty '("cleanup" "@dir") (sched 1 0 0 0) 60000
         "PASS win64_dirty_cancel: mode=cleanup kills=2 storm=32\n")
