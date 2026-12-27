@@ -2955,6 +2955,9 @@
   (let ((files (list "Makefile" "tools/xa_run_tests.aln" "bench/verify/run_verify.aln" "tests/crypto/run_verify_crypto.aln"
                      ".github/workflows/multi-target.yml" "tools/ci/multi-target.yml" ".github/workflows/windows-acr.yml"
                      ".github/workflows/windows-host.yml" "tests/multi_target/platforms/win64_host_live.aln"
+                     ".github/workflows/windows-bench.yml" "bench/win64/win64_runtime_bench.aln"
+                     "bench/win64/compare_win64_bench.aln" "bench/win64/caps_full/bench_caps.aln"
+                     "bench/win64/caps_win_acr/bench_caps.aln"
                      "tests/web/run_web_tests.aln" "tests/browser/run_browser_tests.aln" "tests/mvc/run_mvc_tests.aln"
                      "tests/audio_rt/run_audio_rt_tests.aln" "tests/media/run_media_tests.aln"
                      "tests/multi_target/toolchain/compiler_concat_test.aln" "tests/multi_target/platforms/phase2b_apple_test.aln"
@@ -3154,11 +3157,20 @@
   (let ((yml ".github/workflows/windows-acr.yml"))
     (vec name (cat "cp " yml " tests/yml_away; sed '" edit "' tests/yml_away > " yml) (cat "mv tests/yml_away " yml) want "")))
 
+;; A fault made by the sed script edit in the manual Windows benchmark workflow.
+(def- hyg-bench-fault ((name str) (edit str) (want str)) -> (vec str)
+  (let ((yml ".github/workflows/windows-bench.yml"))
+    (vec name (cat "cp " yml " tests/yml_away; sed '" edit "' tests/yml_away > " yml) (cat "mv tests/yml_away " yml) want "")))
+
 ;; Faults in the inputs and the live suite check of the Windows workflow, and a Windows-only fixture in the
 ;; AArch64 runner.
 (def- hyg-acr-yml-faults () -> (list (vec str))
   (let ((bad "is not the path of an ACR fixture") (yml "windows-acr.yml: input '") (a64 "tests/acr/run-acr-a64-tests.aln")
-        (x64 "tests/acr/run-acr-tests.aln"))
+        (x64 "tests/acr/run-acr-tests.aln") (bench "windows-bench.yml: ")
+        (step "windows-acr.yml: jobs, steps and their keys must be exactly as pinned: expected '- name: Run the live suite, shell: pwsh, run: |', found '- ")
+        (job "windows-acr.yml: jobs, steps and their keys must be exactly as pinned: expected 'native:, needs: cross-build, runs-on: windows-latest, ")
+        (late "jobs, steps and their keys must be exactly as pinned: expected '- name: Bootstrap the compiler and CLI, run: |', found '- name: ")
+        (unlinked "jobs, steps and their keys must be exactly as pinned: expected '- uses: actions/download-artifact@SHA, with:, name: win64-"))
     (list
       (hyg-yml-fault "missing path in the Windows workflow" "s|tests/acr/scheduler/t09_work|tests/acr/moved/t09_work|"
         (cat yml "tests/acr/moved/t09_work_stealing.aln' " bad))
@@ -3204,11 +3216,109 @@
       (hyg-yml-fault "Windows workflow loosening the shadow stack notice"
         "s|strict shadow stacks are not active on this machine|shadow stacks are off|"
         "windows-acr.yml: live suite check must name the one skip it accepts exactly once")
+      (hyg-yml-fault "live suite step switched off" "s|- name: Run the live suite|&\\n        if: ${{ false }}|" step)
+      (hyg-yml-fault "live suite step switched off behind a quoted key" "s|- name: Run the live suite|&\\n        \"if\" : false|" step)
+      (hyg-yml-fault "live suite step switched off after its script" "s|^ *- name: Keep child output|        if: false\\n&|" step)
+      (hyg-yml-fault "live suite step switched off before its name" "s|- name: Run the live suite|- if: false\\n        name: Run the live suite|" step)
+      (hyg-yml-fault "live suite step that may fail" "s|- name: Run the live suite|&\\n        continue-on-error: true|" step)
+      (hyg-yml-fault "live suite job switched off" "s|    runs-on: windows-latest|    if: false\\n&|" job)
+      (hyg-yml-fault "the one condition moved to the live suite job"
+        "/^ *if: failure()/d; s|    runs-on: windows-latest|    if: failure()\\n&|" job)
+      (hyg-yml-fault "live suite job that may fail" "s|    runs-on: windows-latest|&\\n    continue-on-error: true|" job)
+      (hyg-yml-fault "live suite job that may fail by a single-quoted value"
+        "s|    runs-on: windows-latest|&\\n    continue-on-error: '\\''true'\\''|" job)
+      (hyg-yml-fault "live suite job that may fail by a double-quoted value"
+        "s|    runs-on: windows-latest|&\\n    continue-on-error: \"true\"|" job)
+      (hyg-yml-fault "live suite job that may fail behind a quoted key"
+        "s|    runs-on: windows-latest|&\\n    \"continue-on-error\" : true|" job)
+      ;; Each step needs what the one before it made, so a workflow with the same steps in another order is broken.
+      (hyg-yml-fault "Windows objects built before the bootstrap"
+        "/- name: Bootstrap the compiler/,/ build.alien$/{H;d;}; /ls -lR stage/G" (cat "windows-acr.yml: " late "Emit COFF objects via public CLI"))
+      (hyg-yml-fault "Windows objects built before the CLI" "/^ *make NO_CACHE=1 .* build.alien$/{H;d;}; /ls -lR stage/G"
+        "windows-acr.yml: compiler bootstrap: its lines must stand together in order exactly once, found 0 time(s)")
+      (hyg-yml-fault "Windows objects linked before their download"
+        "/- uses: actions.download-artifact/,/path: obj/{H;d;}; /echo WIN64_ACR_SDK/G"
+        (cat "windows-acr.yml: " unlinked "acr-objects, path: obj', found '- name: Link with the x64 Windows SDK"))
       (vec "missing Windows workflow" "mv .github/workflows/windows-acr.yml tests/yml_away" "mv tests/yml_away .github/workflows/windows-acr.yml"
            ".github/workflows/windows-acr.yml: missing, unreadable or not a regular file" "")
       (vec "Windows-only list in the Linux runner"
            (cat "cp " x64 " tests/r_away; sed 's|(reg/x64-core-fixtures)|(append & (reg/win64-fixtures))|' tests/r_away > " x64)
            (cat "mv tests/r_away " x64) "tests/acr/run-acr-tests.aln: uses win64-fixtures" "")
+      (hyg-bench-fault "benchmark build dropped from the workflow"
+        "/--file bench.win64.win64_runtime_bench.aln --out-obj stage.win-acr.obj/d"
+        "windows-bench.yml: four builds and the comparator: missing exact line: --file bench/win64/win64_runtime_bench.aln --out-obj stage/win-acr.obj")
+      (hyg-bench-fault "benchmark built without assembling the compiler" "/^ *make assemble$/d"
+        (cat bench "compiler bootstrap: missing exact line: make assemble"))
+      (hyg-bench-fault "benchmark built without bootstrapping the compiler" "/^ *build.stage0_vm --bootstrap/d"
+        (cat bench "compiler bootstrap: missing exact line: build/stage0_vm --bootstrap"))
+      (hyg-bench-fault "benchmark built before the bootstrap"
+        "/- name: Bootstrap the compiler/,/ build.alien$/{H;d;}; /ls -l stage/G" (cat bench late "Build the benchmark four ways"))
+      (hyg-bench-fault "benchmark linked before its download"
+        "/^  windows:/,/- name: Record/{/- uses: actions.download-artifact/,/path: stage/{H;d;}; /echo WIN64_BENCH_LINKER/G;}"
+        (cat bench unlinked "bench-build, path: stage', found '- name: Link with the x64 Windows SDK"))
+      (hyg-bench-fault "benchmark job that may fail" "s|    runs-on: windows-latest|&\\n    continue-on-error: true|"
+        (cat bench "jobs, steps and their keys must be exactly as pinned: expected 'windows:, "))
+      (hyg-bench-fault "benchmark linked without the SDK environment" "/vcvars64.bat/d"
+        (cat bench "Windows links: missing exact line: call \"%VSROOT%\\VC\\Auxiliary\\Build\\vcvars64.bat\" || exit /b 1"))
+      (hyg-bench-fault "benchmark linked after a failed SDK setup" "/vcvars64.bat/s/ || exit .b 1//"
+        (cat bench "Windows links: missing exact line: call \"%VSROOT%\\VC\\Auxiliary\\Build\\vcvars64.bat\" || exit /b 1"))
+      (hyg-bench-fault "benchmark that never looks for the SDK" "/vswhere.exe/d"
+        (cat bench "Windows links: missing exact line: \"%ProgramFiles(x86)%\\Microsoft Visual Studio"))
+      (hyg-bench-fault "benchmark widened to every branch" "s|win-bench-\\*|main|" (cat bench "triggers must be exactly"))
+      (hyg-bench-fault "benchmark run on pull requests" "s|  workflow_dispatch:|&\\n  pull_request:|"
+        (cat bench "must not run on pull requests"))
+      (hyg-bench-fault "benchmark run on pull requests with repository rights" "s|  workflow_dispatch:|&\\n  pull_request_target:|"
+        (cat bench "must not run on pull requests"))
+      (hyg-bench-fault "benchmark run after another workflow" "s|  workflow_dispatch:|&\\n  workflow_run:|"
+        (cat bench "must not run after another workflow"))
+      (hyg-bench-fault "benchmark run on a trigger with no rule of its own" "s|  workflow_dispatch:|&\\n  issue_comment:|"
+        (cat bench "triggers must be exactly"))
+      (hyg-bench-fault "benchmark that may write to the repository" "s|  contents: read|  contents: write|"
+        (cat bench "must not ask for write access"))
+      (hyg-bench-fault "one benchmark job with its own permissions" "s|    runs-on: windows-latest|    permissions: {}\\n&|"
+        (cat bench "triggers must be exactly"))
+      (hyg-bench-fault "benchmark action named by tag" "s|actions/checkout@[0-9a-f]*|actions/checkout@v7|"
+        (cat bench "action is not pinned to a full commit SHA: - uses: actions/checkout@v7"))
+      (hyg-bench-fault "benchmark action pinned to a short SHA" "s|download-artifact@\\([0-9a-f]\\{12\\}\\)[0-9a-f]*|download-artifact@\\1|"
+        (cat bench "action is not pinned to a full commit SHA: - uses: actions/download-artifact@"))
+      (hyg-bench-fault "benchmark exit status lost in a pipe" "/win-stock.exe --/s/ || (echo.& echo WIN64_BENCH_EXIT_FAIL)//"
+        (cat bench "Windows runs and counts: missing exact line: (stage\\win-stock.exe -- "))
+      (hyg-bench-fault "benchmark work directory without quotes" "s|\"%CD%.work.acr4\"|%CD%/work/acr4|"
+        (cat bench "Windows runs and counts: missing exact line: (stage\\win-acr.exe -- \"%CD%\\work\\acr4\""))
+      (hyg-bench-fault "benchmark linked by another linker" "s|link.exe /nologo|lld-&|"
+        (cat bench "Windows links: missing exact line: link.exe /nologo /subsystem:console /entry:main /nodefaultlib /cetcompat"))
+      (hyg-bench-fault "benchmark run dropped on Linux" "/WORKERS=4 stage.linux-acr/,+1d"
+        (cat bench "Linux runs and counts: missing exact line: ALIEN_ACR_WORKERS=4 stage/linux-acr -- "))
+      (hyg-bench-fault "benchmark label and workers that disagree on Linux" "s|WORKERS=4 stage|WORKERS=1 stage|"
+        (cat bench "Linux runs and counts: missing exact line: ALIEN_ACR_WORKERS=4 stage/linux-acr -- "))
+      (hyg-bench-fault "benchmark accepting fewer measurements on Linux" "s|linux.txt)\" = 78|linux.txt)\" = 52|"
+        (cat bench "Linux runs and counts: missing exact line: test \"$(grep -c "))
+      (hyg-bench-fault "benchmark label and workers that disagree on Windows" "s|WORKERS=4\"|WORKERS=1\"|"
+        (cat bench "Windows runs and counts: missing exact line: set \"ALIEN_ACR_WORKERS=4\""))
+      (hyg-bench-fault "benchmark worker counts swapped on Windows" "s|WORKERS=1\"|WORKERS=9\"|; s|WORKERS=4\"|WORKERS=1\"|; s|WORKERS=9\"|WORKERS=4\"|"
+        (cat bench "Windows runs and counts: its lines must stand together in order exactly once, found 0 time(s)"))
+      (hyg-bench-fault "benchmark run twice on Windows" "/win-stock.exe --/p"
+        (cat bench "'win-stock.exe -- ' must be on exactly 1 line(s), found 2"))
+      (hyg-bench-fault "benchmark linked twice" "/^ *link.exe .*win-stock/p" (cat bench "'link.exe' must be on exactly 3 line(s), found 4"))
+      (hyg-bench-fault "benchmark failure found but not thrown" "s|throw \"A benchmark|Write-Host \"A benchmark|"
+        (cat bench "Windows runs and counts: missing exact line: throw \"A benchmark run ended with a nonzero exit status\""))
+      (hyg-bench-fault "benchmark step that may fail" "s|- name: Check that every run finished|&\\n        continue-on-error: true|"
+        (cat bench "must not carry on after a failed step"))
+      (hyg-bench-fault "benchmark step switched off" "s|- name: Run the benchmark on Linux|&\\n        if : false|"
+        (cat bench "'if:' must be on exactly 1 line(s), found 2"))
+      (hyg-bench-fault "benchmark action named by tag behind a spaced key" "s|uses: actions/checkout@[0-9a-f]*|uses : actions/checkout@v7|"
+        (cat bench "action is not pinned to a full commit SHA: - uses : actions/checkout@v7"))
+      (hyg-bench-fault "benchmark action named by tag behind a quoted key" "s|uses: actions/checkout@[0-9a-f]*|\"uses\": actions/checkout@v7|"
+        (cat bench "action is not pinned to a full commit SHA: - \"uses\": actions/checkout@v7"))
+      (hyg-bench-fault "benchmark run on a schedule behind a quoted key" "s|  workflow_dispatch:|&\\n  \"schedule\" :|"
+        (cat bench "must not run on a schedule"))
+      (hyg-bench-fault "benchmark that may write behind two blanks" "s|  contents: read|  contents:  write|"
+        (cat bench "must not ask for write access"))
+      (vec "missing benchmark workflow" "mv .github/workflows/windows-bench.yml tests/yml_away" "mv tests/yml_away .github/workflows/windows-bench.yml"
+           ".github/workflows/windows-bench.yml: missing, unreadable or not a regular file" "")
+      (vec "benchmark source that is gone" "mv bench/win64/caps_win_acr/bench_caps.aln tests/caps_away"
+           "mv tests/caps_away bench/win64/caps_win_acr/bench_caps.aln"
+           "windows-bench.yml: source is not a regular file: bench/win64/caps_win_acr/bench_caps.aln" "")
       (vec "Windows-only fixture in the AArch64 runner"
            (cat "cp " a64 " tests/r_away; sed 's|(bin-step \"t01_basic_ping_pong\" \"O1\"|(bin-step \"win64_fiber_abi\" \"O1\" nil w2 60) &|' tests/r_away > " a64)
            (cat "mv tests/r_away " a64) "names unregistered or Windows-only fixture(s): win64_fiber_abi" ""))))
@@ -3667,6 +3777,146 @@
              (v1 (skip-json-num txt v0 n)))
         (if (fx<= v1 v0) "" (cat (sub txt 0 v0) repl (sub txt v1 n)))))))
 
+;; The measurement names in the source of the Windows benchmark: the last quoted word of each line of its suite that
+;; calls measure or measure-if.
+(def- win64-names ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (car lines)))
+      (win64-names (cdr lines)
+        (if (s/starts-with ln "    (measure") (let ((parts (s/split-str ln "\""))) (cons (nth (fx- (length parts) 2) parts) acc)) acc)))))
+
+;; One line of a Windows benchmark results file for each of these measurements, by default with a median of 2 ns.
+(def- win64-rows ((names (list str)) (who str) (acc str)) -> str
+  (if (null names) acc
+    (win64-rows (cdr names) who
+      (cat acc "WIN64_BENCH name=" (car names) " status=ok median_ns_per_op=2.000 spread_ns_per_op=1" who "\n"))))
+
+;; Who measured the one line that the examples below break. It is the measurement called cpu_integer.
+(def- win64-who () -> str " workers=4 runtime=acr driver=actor")
+
+;; Compare two results files with these texts.
+(def- win64-compare ((cmp (list str)) (tdir str) (env-base (list (pair str str))) (linux str) (windows str)) -> (tuple i64 str str) (!fs !exec !try)
+  (let ((lin (sh/path-join tdir "win64_cmp_linux.txt")) (win (sh/path-join tdir "win64_cmp_windows.txt")))
+    (write-file lin linux)
+    (write-file win windows)
+    (sh/exec-env env-base (append cmp (list lin win)) "")))
+
+;; Verify the Windows benchmark comparator through its own examples (ranking, malformed times, duplicates, one-sided
+;; rows), then through files that hold every measurement of the benchmark's own source in the three configurations of
+;; the workflow. A skip must stay harmless there. A repeated measurement, a missing one, and one that both files
+;; replaced alike must not.
+(def- run-win64-compare-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((cmp (list alien-run "--lib-dir" "lib" "bench/win64/compare_win64_bench.aln" "--"))
+         (names (win64-names (s/split-lines (read-file "bench/win64/win64_runtime_bench.aln")) nil))
+         (rest (->> ""
+                 (win64-rows names " workers=1 runtime=acr driver=actor")
+                 (win64-rows (cdr names) (win64-who))
+                 (win64-rows names " workers=0 runtime=stock driver=main")))
+         (good (cat "WIN64_BENCH name=cpu_integer status=ok median_ns_per_op=4 spread_ns_per_op=1" (win64-who) "\n"))
+         (both (cat rest good))
+         (self (sh/exec-env env-base (append cmp (list "--self-check")) ""))
+         (none (sh/exec-env env-base cmp ""))
+         (against (lambda ((windows str)) (win64-compare cmp tdir env-base both windows)))
+         (odd (lambda ((text str)) (win64-compare cmp tdir env-base both (cat rest "WIN64_BENCH name=cpu_integer " text "\n"))))
+         (same (against both))
+         (skip (odd (cat "status=skip reason=absent_call" (win64-who))))
+         (gone (against rest))
+         (twice (against (cat both good)))
+         (junk (odd (cat "status=ok median_ns_per_op=3.125junk spread_ns_per_op=1" (win64-who))))
+         (weird (odd (cat "status=weird median_ns_per_op=4 spread_ns_per_op=1" (win64-who))))
+         (over (odd (cat "status=ok median_ns_per_op=bad median_ns_per_op=4 spread_ns_per_op=1" (win64-who))))
+         (anon (odd "status=ok median_ns_per_op=4 spread_ns_per_op=1 workers=4 driver=actor"))
+         (slash (odd "status=ok median_ns_per_op=4 spread_ns_per_op=1 workers=4/actor runtime=acr driver=actor"))
+         (bogus (cat rest "WIN64_BENCH name=bogus_exercise status=ok median_ns_per_op=4 spread_ns_per_op=1" (win64-who) "\n"))
+         (alike (win64-compare cmp tdir env-base bogus bogus))
+         (short (win64-compare cmp tdir env-base rest rest))
+         (f1 (chk (and (fx= (length names) 26) (equal (car names) "cpu_integer") (fx= (at self 0) 0)
+                       (s/contains (at self 1) "WIN64_COMPARE_SELF_CHECK_PASSED") (fx= (at none 0) 2)
+                       (fx= (at same 0) 0) (s/contains (at same 1) "WIN64_COMPARE matched=78 unmeasured_or_unmatched=0 faults=0")
+                       (fx= (at skip 0) 0) (s/contains (at skip 1) "side=linux name=cpu_integer")
+                       (fx= (at gone 0) 1) (s/contains (at gone 1) "reason=absent_on_windows")
+                       (fx= (at twice 0) 1) (s/contains (at twice 1) "status=duplicate")
+                       (fx= (at junk 0) 1) (s/contains (at junk 1) "status=malformed")
+                       (fx= (at weird 0) 1) (s/contains (at weird 1) "reason=unknown_status:weird")
+                       (fx= (at over 0) 1) (s/contains (at over 1) "reason=repeated_field:median_ns_per_op")
+                       (fx= (at anon 0) 1) (s/contains (at anon 1) "reason=missing_field:runtime")
+                       (fx= (at slash 0) 1) (s/contains (at slash 1) "faults=2"))
+                  "compare_win64_bench passes its self-check, tolerates skips, and rejects one-sided, repeated and malformed measurements" fail)))
+    (chk (and (fx= (at alike 0) 1) (s/contains (at alike 1) "side=both name=cpu_integer runtime=acr workers=4 driver=actor status=missing")
+              (s/contains (at alike 1) "side=windows name=bogus_exercise") (s/contains (at alike 1) "faults=3")
+              (fx= (at short 0) 1) (s/contains (at short 1) "matched=77") (s/contains (at short 1) "faults=1"))
+         "compare_win64_bench rejects a measurement that both files lack or replaced alike" f1)))
+
+;; Argument lists that do not name one benchmark run.
+(def- win64-bad-args () -> (list (list str))
+  (list nil (list "w") (list "w" "stock") (list "w" "other" "4") (list "w" "stock" "1") (list "w" "stock" "") (list "w" "stock" "00")
+        (list "w" "acr" "0") (list "w" "acr" "257") (list "w" "acr" "-1") (list "w" "acr" "+4") (list "w" "acr" "04") (list "w" "acr" "4x")
+        (list "w" "acr" "4294967300") (list "" "acr" "4") (list "w" "acr" "4" "exe" "extra") (list "noop" "extra")))
+
+;; The bad argument lists that the benchmark takes anyway, or refuses without saying how to call it.
+(def- win64-args-taken ((run (list str)) (env-base (list (pair str str))) (cases (list (list str))) (acc (list str))) -> (list str) !exec
+  (if (null cases) acc
+    (let ((r (sh/exec-env env-base (append run (car cases)) "")))
+      (win64-args-taken run env-base (cdr cases)
+        (if (and (fx= (at r 0) 2) (s/contains (at r 2) "usage: win64_runtime_bench")) acc
+          (cons (cat "[" (string-join (car cases) " ") "]") acc))))))
+
+;; Verify that the Windows benchmark measures nothing for a worker count its runtime cannot have, or for extra arguments.
+(def- run-win64-bench-args-checks ((alien-run str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((run (list alien-run "--lib-dir" "lib" "--lib-dir" "bench/win64/caps_full" "bench/win64/win64_runtime_bench.aln" "--"))
+         (noop (sh/exec-env env-base (append run (list "noop")) ""))
+         (taken (win64-args-taken run env-base (win64-bad-args) nil)))
+    (chk (and (fx= (at noop 0) 0) (null taken))
+         (cat "win64_runtime_bench refuses " (str (length (win64-bad-args))) " bad argument lists"
+              (if (null taken) "" (cat "; taken: " (string-join taken ", ")))) fail)))
+
+;; Run the stock benchmark program bin in the work directory work under this shell setup, without its printed dots.
+(def- win64-bench-run ((env-base (list (pair str str))) (setup str) (bin str) (work str)) -> (tuple i64 str str) (!io !fs !exec !try)
+  (sh/exec-env env-base
+    (list "sh" "-c" (cat setup "; \"$1\" -- \"$2\" stock 0 \"$1\" > \"$2.log\" 2>&1; st=$?; grep -v '^\\.$' \"$2.log\"; exit $st") "sh" bin work) ""))
+
+;; True when the benchmark stops at once over a link at name in its work directory, and leaves the file or folder that
+;; the link leads to as it was.
+(def- win64-link-refused ((env-base (list (pair str str))) (bin str) (tdir str) (names (list str))) -> bool (!io !fs !exec !try)
+  (or (null names)
+      (let* ((work (sh/path-join tdir "win64_links")) (away (sh/path-join tdir "win64_away")) (many (equal (car names) "many"))
+             (target (if many away (sh/path-join away "sentinel")))
+             (_rw (sh/rm-rf work)) (_ra (sh/rm-rf away)) (_ma (sh/mkdir-p away))
+             (_ws (write-file (sh/path-join away "sentinel") "keep"))
+             (_mm (sh/mkdir-p (if many work (sh/path-join work "many"))))
+             (_ln (sh/exec-cmd (list "ln" "-s" "--" target (sh/path-join work (car names))) ""))
+             (r (win64-bench-run env-base ":" bin work)))
+        (and (fx= (at r 0) 1) (s/contains (at r 1) "win64_runtime_bench refuses to ") (not (s/contains (at r 1) "WIN64_BENCH_BEGIN"))
+             (equal (read-file (sh/path-join away "sentinel")) "keep") (fx= (length (sys-readdir away)) 1)
+             (win64-link-refused env-base bin tdir (cdr names))))))
+
+;; Verify that the Windows benchmark ends with status 1 instead of writing through a link, calling a failed child
+;; start an absent call, or measuring on beside a descriptor that would not close. The last one runs a copy whose
+;; close reports a failure and whose slow first measurements are gone.
+(def- run-win64-bench-fault-checks ((alien str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* ((src "bench/win64/win64_runtime_bench.aln") (bin (sh/path-join tdir "win64_bench")) (work (sh/path-join tdir "win64_work"))
+         (leaky (sh/path-join tdir "win64_leaky.aln")) (leaky-bin (sh/path-join tdir "win64_leaky"))
+         (build (lambda ((file str) (out str))
+                  (sh/exec-env env-base (list alien "--lib-dir" "lib" "--lib-dir" "bench/win64/caps_full" "--file" file "--bin" out) "")))
+         (b1 (build src bin))
+         (sed (sh/exec-cmd (list "sed" "/^    (measure ctx \"\\(cpu\\|clock\\|alloc\\|timer\\)_/d; s/(if (fx= (fd-close fd) 0) t (error/(if (fx= (fd-close fd) 1) t (error/" src) ""))
+         (_wl (write-file leaky (at sed 1)))
+         (b2 (build leaky leaky-bin))
+         (_mk (sh/mkdir-p work))
+         (twin (sh/path-join tdir "win64_twin"))
+         (_wt (write-file twin "keep"))
+         (_ln (sh/exec-cmd (list "ln" "--" twin (sh/path-join work "small.bin")) ""))
+         (starved (win64-bench-run env-base "ulimit -n 8" bin work))
+         (leaked (win64-bench-run env-base ":" leaky-bin work))
+         (f1 (chk (and (fx= (at b1 0) 0) (win64-link-refused env-base bin tdir (list "write.bin" "data.bin" "small.bin" "scratch.bin" "many" "many/entry-255.txt")))
+                  "win64_runtime_bench refuses to write through a link in its work directory" fail))
+         (f2 (chk (and (fx= (at starved 0) 1) (s/contains (at starved 1) "sys-exec failed: ") (not (s/contains (at starved 1) "process_unavailable"))
+                       (equal (read-file twin) "keep"))
+                  "win64_runtime_bench leaves a hard link's other name alone, and fails instead of skipping when a child cannot start" f1)))
+    (chk (and (fx= (at b2 0) 0) (fx= (at leaked 0) 1) (s/contains (at leaked 1) "name=file_open_close status=error")
+              (s/contains (at leaked 1) "file_open_close helpers_outlived_cleanup") (not (s/contains (at leaked 1) "name=file_read_4k")))
+         "win64_runtime_bench ends when a descriptor will not close" f2)))
+
 ;; Verify gen_stdlib_verif_charts CLI/validation/vmax hardening and update-bench-docs partial stdlib/verif fail-closed checks.
 (def- run-stdlib-verif-chart-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec !try)
   (let* ((gen (list alien-run "--lib-dir" "lib" "bench/gen_stdlib_verif_charts.aln"))
@@ -3843,7 +4093,10 @@
              (f50 (hyg-group alien-run tdir "hyg_acr_tbl" env-base f50b))
              (f50m (run-mt-ci-selection-checks alien-run tdir env-base f50))
              (f51 (run-lean-emit-prelude-conflict-checks alien-lean tdir env-base f50m))
-             (f52 (run-stdlib-verif-chart-checks alien-run tdir env-base f51))
+             (f51w (run-win64-compare-checks alien-run tdir env-base f51))
+             (f51a (run-win64-bench-args-checks alien-run env-base f51w))
+             (f51b (run-win64-bench-fault-checks alien tdir env-base f51a))
+             (f52 (run-stdlib-verif-chart-checks alien-run tdir env-base f51b))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
         (if (fx= f52 0) 0 1)))))

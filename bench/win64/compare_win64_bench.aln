@@ -1,0 +1,494 @@
+;;; bench/win64/compare_win64_bench.aln -- Rank Windows runtime time over Linux runtime time.
+;;;
+;;; Usage: compare_win64_bench -- <linux-results.txt> <windows-results.txt>
+;;;        compare_win64_bench -- --self-check
+;;;
+;;; It matches measurements by runtime, worker count, driver and name, divides the Windows median by the
+;;; Linux median, and prints the largest gaps first. Spreads travel with every ratio, because hosted
+;;; machines are noisy and a ratio without one invites more confidence than the run earned. Skips, errors
+;;; and measurements that only one side has get their own list at the end rather than vanishing, since a
+;;; call Windows lacks is also a finding.
+;;;
+;;; No ratio can fail this program. It returns 1 when the files are not one whole run each, after printing
+;;; everything it could still compare: nothing matched, a measurement appears twice, a time is not a
+;;; number, or a measurement that the workflow runs is missing. Agreement between the files is not enough,
+;;; since both could lose the same one, so required-keys lists all of them and any other one counts as well.
+;;; A line that does not say exactly what it measured counts too: a field missing, repeated or empty, or a
+;;; status other than ok, skip and error. A file with more than max-rows lines gets refused unranked. It
+;;; returns 2 for a bad command line. --self-check runs the examples at the end of this file.
+
+(import str :as s)
+
+;; What makes two rows the same measurement: runtime, workers, driver and name. Worker count belongs in it: one
+;; worker and four can tell opposite stories about the same scheduler. So does the driver, since native main
+;; and an actor pay different costs for the same call. The parts stay apart, because joining them would let
+;; runtime=x/1 workers=4 pass for runtime=x workers=1/4.
+(type Key (tuple str str str str))
+
+;; One measurement line. Times are thousandths of a nanosecond per operation, exactly as printed, so
+;; comparing them needs no floating point. A time that is not a number is -1. fault says what is wrong with
+;; the line, or is empty, and keyed is nil when the line does not say for certain which measurement it is.
+(struct Row (key Key) (keyed bool) (status str) (median i64) (spread i64) (ops str) (reason str) (fault str))
+
+;; A report under construction, newest line first, with how many lines it lists and how many are faults.
+(struct Report (lines (list str)) (listed i64) (faults i64))
+
+;;; Numbers ----------------------------------------------------------------------------------------------
+
+;; A decimal count of nanoseconds as thousandths, or -1 when any part of the text is not a number. Twelve
+;; whole digits are a thousand seconds an operation, and they keep a thousand times the result, which
+;; ratio-of needs, inside a 61-bit fixnum. Digits past the third are checked and then dropped.
+(def- thousandths ((text str)) -> i64
+  (let* ((dot (string-find text "." 0))
+         (whole (if (fx< dot 0) text (sub text 0 dot)))
+         (frac (if (fx< dot 0) "0" (sub text (fx+ dot 1) (len text)))))
+    (if (and (fx> (len whole) 0) (fx<= (len whole) 12) (s/digits-p whole)
+             (fx> (len frac) 0) (s/digits-p frac))
+      (fx+ (fx* (int whole) 1000) (int (sub (cat frac "00") 0 3))) -1)))
+
+;; Thousandths as decimal text.
+(def- decimal ((x1000 i64)) -> str
+  (cat (str (fx/ x1000 1000)) "." (sub (str (fx+ 1000 (fxmod x1000 1000))) 1 4)))
+
+;;; Reading ----------------------------------------------------------------------------------------------
+
+;; The key=value fields of one line, and the first thing wrong with their form. A repeated field is a fault
+;; even when both values look fine, because nothing says which one was meant.
+(def- fields ((tokens (list str)) (acc (map str str)) (fault str)) -> (pair (map str str) str)
+  (if (null tokens) (cons acc fault)
+    (let* ((token (car tokens)) (n (len token)) (eq-at (string-find token "=" 0))
+           (key (if (fx> eq-at 0) (sub token 0 eq-at) ""))
+           (bad (cond
+                  ((not (equal fault "")) fault)
+                  ((or (equal key "") (fx= (fx+ eq-at 1) n)) (cat "not_a_field:" token))
+                  ((has acc key) (cat "repeated_field:" key))
+                  (t ""))))
+      (fields (cdr tokens)
+              (if (or (equal key "") (has acc key)) acc (put acc key (sub token (fx+ eq-at 1) n))) bad))))
+
+;; One field, or a fallback when the line never carried it.
+(def- field ((m (map str str)) (key str) (fallback str)) -> str
+  (if (has m key) (get m key) fallback))
+
+;; The first of these fields that the line lacks, as a fault, or "".
+(def- missing-field ((m (map str str)) (keys (list str))) -> str
+  (cond
+    ((null keys) "")
+    ((has m (car keys)) (missing-field m (cdr keys)))
+    (t (cat "missing_field:" (car keys)))))
+
+;; What is wrong with the result a line reports, or "". Only ok promises a time.
+(def- result-fault ((status str) (median i64) (spread i64)) -> str
+  (cond
+    ((equal status "ok") (if (and (fx> median 0) (fx>= spread 0)) "" "time_is_not_a_positive_number"))
+    ((or (equal status "skip") (equal status "error")) "")
+    (t (cat "unknown_status:" status))))
+
+;; A measurement line as a row, or nil for headers, dots and anything else a run prints.
+(def- row-of ((line str)) -> (? Row)
+  (let ((tokens (s/split-ws line)))
+    (if (or (null tokens) (not (equal (car tokens) "WIN64_BENCH"))) nil
+      (let* ((r (fields (cdr tokens) (make-map) "")) (m (car r))
+             (lacks (missing-field m (list "runtime" "workers" "driver" "name" "status")))
+             (form (if (equal (cdr r) "") lacks (cdr r)))
+             (status (field m "status" "missing"))
+             (median (thousandths (field m "median_ns_per_op" ""))) (spread (thousandths (field m "spread_ns_per_op" ""))))
+        (make-row (vec (field m "runtime" "?") (field m "workers" "?") (field m "driver" "?") (field m "name" "?"))
+                  (equal form "") status median spread (field m "ops" "0") (field m "reason" "none")
+                  (if (equal form "") (result-fault status median spread) form))))))
+
+;; Most measurement lines a results file may hold. The workflow prints 78, so this leaves room to list what is
+;; wrong with a damaged file and still keeps a runaway one from being compared at all.
+(def- max-rows () -> i64 256)
+
+;; Up to left measurements of a results file, in the order it printed them.
+(def- rows-of ((lines (list str)) (left i64) (acc (list Row))) -> (list Row)
+  (if (or (null lines) (fx<= left 0)) (reverse acc)
+    (let ((row (row-of (car lines))))
+      (if (null row) (rows-of (cdr lines) left acc) (rows-of (cdr lines) (fx- left 1) (cons row acc))))))
+
+;; Rows by key. The first of two equal keys stays, and add-side reports the other. A row without a certain
+;; key stays out, so it can never stand in for the measurement it might have been.
+(def- index-rows ((rows (list Row)) (acc (map Key Row))) -> (map Key Row)
+  (if (null rows) acc
+    (let ((key (Row-key (car rows))))
+      (index-rows (cdr rows) (if (or (has acc key) (not (Row-keyed (car rows)))) acc (put acc key (car rows)))))))
+
+;; True when this side produced a number worth dividing.
+(def- measured-p ((row Row)) -> bool
+  (and (equal (Row-status row) "ok") (equal (Row-fault row) "")))
+
+;;; What a whole run holds ------------------------------------------------------------------------------
+
+;; Every measurement of win64_runtime_bench.aln, in the order it prints them. A command line test reads the same
+;; names from the benchmark itself, so neither list can change alone.
+(def- workloads () -> (list str)
+  (list "cpu_integer" "clock_read" "alloc_transient" "alloc_retained_gc" "actor_spawn_exit"
+        "msg_roundtrip_small" "msg_roundtrip_8k" "msg_oneway_small" "msg_oneway_8k" "timer_poll_0ms"
+        "timer_1ms" "timer_many_128" "preempt_ping_32_hogs" "file_open_close" "file_read_4k"
+        "file_write_4k" "fd_read_4k" "fd_write_4k" "fd_pread_4k" "file_stat" "dir_list_256"
+        "tcp_connect_close" "tcp_roundtrip_small" "tcp_roundtrip_8k" "print_pipe_line" "process_start"))
+
+;; These measurements in one configuration, in front of acc.
+(def- config-keys ((runtime str) (workers str) (driver str) (names (list str)) (acc (list Key))) -> (list Key)
+  (if (null names) acc
+    (cons (vec runtime workers driver (car names)) (config-keys runtime workers driver (cdr names) acc))))
+
+;; Every measurement each file must mention: the three configurations windows-bench.yml runs.
+(def- required-keys () -> (list Key)
+  (->> nil
+    (config-keys "stock" "0" "main" (workloads))
+    (config-keys "acr" "4" "actor" (workloads))
+    (config-keys "acr" "1" "actor" (workloads))))
+
+;; Keys as a set.
+(def- key-set ((keys (list Key)) (acc (map Key bool))) -> (map Key bool)
+  (if (null keys) acc (key-set (cdr keys) (put acc (car keys) t))))
+
+;;; Ranking ----------------------------------------------------------------------------------------------
+
+;; Windows over Linux, in thousandths. thousandths keeps the product within a fixnum.
+(def- ratio-of ((pair (pair Row Row))) -> i64
+  (fx/ (fx* (Row-median (cdr pair)) 1000) (Row-median (car pair))))
+
+;; Pairs that both sides measured, from the keys of one side.
+(def- matched ((keys (list Key)) (linux (map Key Row)) (windows (map Key Row)) (acc (list (pair Row Row))))
+  -> (list (pair Row Row))
+  (if (null keys) acc
+    (let* ((key (car keys)) (row (get windows key)) (other (if (has linux key) (get linux key) nil)))
+      (matched (cdr keys) linux windows
+               (if (and (measured-p row) (not (null other)) (measured-p other))
+                 (cons (cons other row) acc) acc)))))
+
+;; Merge two ranked lists into one, largest ratio first. acc holds the merged front in reverse. Equal ratios
+;; keep their order, a before b.
+(def- merge-ranked ((a (list (pair Row Row))) (b (list (pair Row Row))) (acc (list (pair Row Row))))
+  -> (list (pair Row Row))
+  (cond
+    ((null a) (append (reverse acc) b))
+    ((null b) (append (reverse acc) a))
+    ((fx>= (ratio-of (car a)) (ratio-of (car b))) (merge-ranked (cdr a) b (cons (car a) acc)))
+    (t (merge-ranked a (cdr b) (cons (car b) acc)))))
+
+;; The list after its first n pairs.
+(def- skip-pairs ((pairs (list (pair Row Row))) (n i64)) -> (list (pair Row Row))
+  (if (fx<= n 0) pairs (skip-pairs (cdr pairs) (fx- n 1))))
+
+;; The first n pairs, largest gap first: a merge sort, O(n log n) in any input order.
+(def- rank ((pairs (list (pair Row Row))) (n i64)) -> (list (pair Row Row))
+  (cond
+    ((fx<= n 0) nil)
+    ((fx= n 1) (list (car pairs)))
+    (t (let ((half (fx/ n 2)))
+         (merge-ranked (rank pairs half) (rank (skip-pairs pairs half) (fx- n half)) nil)))))
+
+;; Which measurement a line of the report is about.
+(def- key-text ((key Key)) -> str
+  (cat "name=" (at key 3) " runtime=" (at key 0) " workers=" (at key 1) " driver=" (at key 2)))
+
+;; One ranked line, readable as text and parseable as key=value.
+(def- ratio-line ((pair (pair Row Row))) -> str
+  (let ((linux (car pair)) (windows (cdr pair)))
+    (cat "- ratio=" (decimal (ratio-of pair)) "x " (key-text (Row-key windows))
+         " windows_ns_per_op=" (decimal (Row-median windows))
+         " linux_ns_per_op=" (decimal (Row-median linux))
+         " windows_spread_ns_per_op=" (decimal (Row-spread windows))
+         " linux_spread_ns_per_op=" (decimal (Row-spread linux))
+         " windows_ops=" (Row-ops windows) " linux_ops=" (Row-ops linux))))
+
+;; Every ranked line, last one first.
+(def- ratio-lines ((pairs (list (pair Row Row))) (acc (list str))) -> (list str)
+  (if (null pairs) acc (ratio-lines (cdr pairs) (cons (ratio-line (car pairs)) acc))))
+
+;;; What did not match -----------------------------------------------------------------------------------
+
+;; List one measurement of one side with what is wrong. fault says whether the file itself is at fault.
+(def- note ((report Report) (side str) (key Key) (status str) (reason str) (fault bool)) -> Report
+  (make-report
+    (cons (cat "- side=" side " " (key-text key) " status=" status " reason=" reason)
+          (Report-lines report))
+    (fx+ (Report-listed report) 1)
+    (fx+ (Report-faults report) (if fault 1 0))))
+
+;; Everything about one side that keeps a row out of the ranking. Both sides go through here, so a
+;; measurement that only Linux has is as visible as one that only Windows has. known holds the measurements a
+;; run may have, or is nil when any name will do.
+(def- add-side ((report Report) (known (? (map Key bool))) (side str) (other-side str) (rows (list Row))
+                (others (map Key Row)) (seen (map Key bool))) -> Report
+  (if (null rows) report
+    (let* ((row (car rows)) (key (Row-key row)) (keyed (Row-keyed row))
+           (other (if (has others key) (get others key) nil))
+           (next
+             (cond
+               ((and keyed (has seen key)) (note report side key "duplicate" "measured_twice" t))
+               ((not (equal (Row-fault row) "")) (note report side key "malformed" (Row-fault row) t))
+               ((and (not (null known)) (not (has known key)))
+                (note report side key "unexpected" "not_a_measurement_of_this_benchmark" t))
+               ((null other) (note report side key "unmatched" (cat "absent_on_" other-side) t))
+               ((not (measured-p row)) (note report side key (Row-status row) (Row-reason row) nil))
+               ((not (measured-p other))
+                (note report side key "unmatched" (cat "no_" other-side "_measurement") nil))
+               (t report))))
+      (add-side next known side other-side (cdr rows) others (if keyed (put seen key t) seen)))))
+
+;; List every required measurement that neither side mentions. add-side already lists one that a single side
+;; lacks.
+(def- add-missing ((report Report) (required (list Key)) (linux (map Key Row)) (windows (map Key Row))) -> Report
+  (if (null required) report
+    (let ((key (car required)))
+      (add-missing (if (or (has linux key) (has windows key)) report
+                     (note report "both" key "missing" "required_measurement" t))
+                   (cdr required) linux windows))))
+
+;; The whole comparison of two results files, as its exit status and its lines. Both must hold exactly the
+;; required measurements, unless that list is empty, which only examples with made-up names ask for.
+(def- compare ((required (list Key)) (linux-text str) (windows-text str)) -> (pair i64 (list str))
+  (let ((linux-rows (rows-of (s/split-lines linux-text) (fx+ (max-rows) 1) nil))
+        (windows-rows (rows-of (s/split-lines windows-text) (fx+ (max-rows) 1) nil)))
+    (if (or (fx> (length linux-rows) (max-rows)) (fx> (length windows-rows) (max-rows)))
+      (cons 1 (list (cat "WIN64_COMPARE refused=more_than_" (str (max-rows)) "_measurement_lines")))
+      (compare-rows required linux-rows windows-rows))))
+
+;; compare for two files of an acceptable size.
+(def- compare-rows ((required (list Key)) (linux-rows (list Row)) (windows-rows (list Row))) -> (pair i64 (list str))
+  (let* ((linux (index-rows linux-rows (make-map)))
+         (windows (index-rows windows-rows (make-map)))
+         (found (matched (map-keys windows) linux windows nil))
+         (n (length found))
+         (known (if (null required) nil (key-set required (make-map))))
+         (rest (add-missing
+                 (add-side (add-side (make-report nil 0 0) known "linux" "windows" linux-rows windows (make-map))
+                           known "windows" "linux" windows-rows linux (make-map))
+                 required linux windows)))
+    (cons (if (and (fx> n 0) (fx= (Report-faults rest) 0)) 0 1)
+          (append
+            (list "Windows over Linux, largest gap first. Each ratio divides medians of 7 repetitions,"
+                  "and the spread beside it is the slowest repetition minus the fastest. Read"
+                  "cpu_integer first: hosted machines are not twins, and part of every gap may be the"
+                  "processor. No ratio here can fail anything."
+                  "")
+            (reverse (ratio-lines (rank found n) nil))
+            (list "" "Not measured, or measured on one side only:")
+            (if (null (Report-lines rest)) (list "- nothing") (reverse (Report-lines rest)))
+            (list ""
+                  (cat "WIN64_COMPARE matched=" (str n) " unmeasured_or_unmatched=" (str (Report-listed rest))
+                       " faults=" (str (Report-faults rest))))))))
+
+;;; Self-check -------------------------------------------------------------------------------------------
+
+;; A results line with these fields after its name, on four workers and an actor.
+(def- example-as ((name str) (rest str)) -> str
+  (cat "WIN64_BENCH name=" name " ops=10 " rest " workers=4 runtime=acr driver=actor\n"))
+
+;; The usual measured line of the examples below, plus any more fields in tail.
+(def- example ((name str) (median str) (tail str)) -> str
+  (example-as name (cat "status=ok median_ns_per_op=" median " spread_ns_per_op=0.500 " tail)))
+
+;; True when text contains every wanted part.
+(def- contains-all-p ((text str) (want (list str))) -> bool
+  (or (null want) (and (s/contains text (car want)) (contains-all-p text (cdr want)))))
+
+;; Diagnose an example whose exit status is wrong or whose report lacks one of the wanted texts.
+(def- expect ((label str) (linux str) (windows str) (status i64) (want (list str)) (bad (list str)))
+  -> (list str)
+  (let* ((r (compare nil linux windows)) (text (string-join (cdr r) "\n")))
+    (if (and (fx= (car r) status) (contains-all-p text want)) bad
+      (cons (cat label ": status " (str (car r)) "\n" text) bad))))
+
+;; The ranking of a report: the ratio and the name of each ranked line, in order.
+(def- ranking ((lines (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((s/starts-with (car lines) "- ratio=")
+     (let ((words (s/split-ws (car lines)))) (ranking (cdr lines) (cons (cat (nth 1 words) " " (nth 2 words)) acc))))
+    (t (ranking (cdr lines) acc))))
+
+;; Diagnose an example whose ranked lines are not exactly these, in this order.
+(def- expect-ranking ((label str) (linux str) (windows str) (want (list str)) (bad (list str))) -> (list str)
+  (let ((got (ranking (cdr (compare nil linux windows)) nil)))
+    (if (equal got want) bad
+      (cons (cat label ": ranked " (string-join got ", ") " instead of " (string-join want ", ")) bad))))
+
+;; Lines for measurements i to n-1. Measurement i takes 1 ns on Linux, and on Windows 37 * i mod 101 + 1 ns, a
+;; different time for each i below 101 and in no useful order.
+(def- shuffled-rows ((windows bool) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (string-join acc "")
+    (shuffled-rows windows (fx+ i 1) n
+      (cons (example (cat "r" (str i)) (if windows (str (fx+ (fxmod (fx* i 37) 101) 1)) "1") "") acc))))
+
+;; The right ranking of the first n shuffled rows, found without sorting: 71 undoes 37 modulo 101, so each
+;; ratio from the largest down names its own measurement.
+(def- shuffled-ranking ((ratio i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= ratio 0) (reverse acc)
+    (let ((i (fxmod (fx* (fx- ratio 1) 71) 101)))
+      (shuffled-ranking (fx- ratio 1) n
+        (if (fx< i n) (cons (cat "ratio=" (str ratio) ".000x name=r" (str i)) acc) acc)))))
+
+;; Diagnose every size up to n whose shuffled rows come out in another order.
+(def- ranking-faults ((n i64) (bad (list str))) -> (list str)
+  (if (fx< n 0) bad
+    (ranking-faults (fx- n 1)
+      (expect-ranking (cat (str n) " shuffled rows") (shuffled-rows nil 0 n nil) (shuffled-rows t 0 n nil)
+                      (shuffled-ranking 101 n nil) bad))))
+
+;; A results file with one line for each of these measurements.
+(def- run-text ((keys (list Key)) (acc (list str))) -> str
+  (if (null keys) (string-join acc "")
+    (run-text (cdr keys)
+      (cons (cat "WIN64_BENCH " (key-text (car keys)) " status=ok median_ns_per_op=2.000 spread_ns_per_op=0.500\n") acc))))
+
+;; The same keys, with every measurement called old renamed to new.
+(def- renamed ((keys (list Key)) (old str) (new str) (acc (list Key))) -> (list Key)
+  (if (null keys) (reverse acc)
+    (let ((k (car keys)))
+      (renamed (cdr keys) old new (cons (if (equal (at k 3) old) (vec (at k 0) (at k 1) (at k 2) new) k) acc)))))
+
+;; Diagnose a comparison of whole runs that does not end with this status and these texts.
+(def- expect-run ((label str) (linux (list Key)) (windows (list Key)) (status i64) (want (list str)) (bad (list str)))
+  -> (list str)
+  (let* ((r (compare (required-keys) (run-text linux nil) (run-text windows nil))) (text (string-join (cdr r) "\n")))
+    (if (and (fx= (car r) status) (contains-all-p text want)) bad
+      (cons (cat label ": status " (str (car r)) "\n" text) bad))))
+
+;; Whole runs, and runs that agree with each other about the wrong set of measurements.
+(def- run-faults ((bad (list str))) -> (list str)
+  (let* ((all (required-keys)) (bogus (renamed all "cpu_integer" "bogus_exercise" nil)) (extra (vec "acr" "2" "actor" "cpu_integer"))
+         (stock (config-keys "stock" "0" "main" (workloads) nil)))
+    (->> bad
+      (expect-run "whole runs" all all 0 (list "WIN64_COMPARE matched=78 unmeasured_or_unmatched=0 faults=0"))
+      (expect-run "a renamed measurement on both sides" bogus bogus 1
+                  (list "side=both name=cpu_integer runtime=stock workers=0 driver=main status=missing reason=required_measurement"
+                        "side=linux name=bogus_exercise runtime=acr workers=1 driver=actor status=unexpected"
+                        "side=windows name=bogus_exercise" "matched=78 unmeasured_or_unmatched=9 faults=9"))
+      (expect-run "a measurement missing on both sides" (cdr all) (cdr all) 1
+                  (list "side=both name=cpu_integer runtime=acr workers=1 driver=actor status=missing" "matched=77" "faults=1"))
+      (expect-run "a measurement missing on Windows" all (cdr all) 1 (list "side=linux name=cpu_integer" "absent_on_windows" "faults=1"))
+      (expect-run "only the stock runtime on both sides" stock stock 1 (list "matched=26" "faults=52"))
+      (expect-run "another worker count on both sides" (cons extra all) (cons extra all) 1
+                  (list "side=linux name=cpu_integer runtime=acr workers=2" "status=unexpected" "matched=79" "faults=2")))))
+
+;; Diagnose a file size limit that refuses a full file or lets a longer one through, on either side.
+(def- size-faults ((bad (list str))) -> (list str)
+  (let* ((a (example "a" "2.000" "")) (full (string-join (repeated a (max-rows) nil) "")) (over (cat full a))
+         (no (list "WIN64_COMPARE refused=more_than_256_measurement_lines")))
+    (->> bad
+      (expect "as many lines as allowed" full a 1 (list "matched=1" "faults=255"))
+      (expect "one Linux line too many" over a 1 no)
+      (expect "one Windows line too many" a over 1 no))))
+
+;; n copies of one text.
+(def- repeated ((x str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeated x (fx- n 1) (cons x acc))))
+
+;; Diagnose the texts that wrongly pass for a time.
+(def- misread ((texts (list str)) (bad (list str))) -> (list str)
+  (if (null texts) bad
+    (misread (cdr texts)
+             (if (fx= (thousandths (car texts)) -1) bad (cons (cat "accepted as a time: '" (car texts) "'") bad)))))
+
+;; Tokens that must not pass for a time, and a few that must.
+(def- number-faults () -> (list str)
+  (misread
+    (list "" "." ".5" "5." "3.125junk" "3.1junk" "3junk" "junk" "-1.000" "+1" "1.2.3" "1e3" "0x10"
+          "1234567890123" "99999999999999999999999.000")
+    (if (and (fx= (thousandths "3.125") 3125) (fx= (thousandths "7") 7000) (fx= (thousandths "0.05") 50)
+             (fx= (thousandths "1.23456") 1234) (equal (decimal 1000007) "1000.007")) nil
+      (list "a plain decimal was misread"))))
+
+;; Diagnose every broken line that does not end the comparison with exactly these faults and this reason, on
+;; either side. A line whose identity is uncertain leaves its good twin unmatched, which is the second fault.
+(def- line-faults ((good str) (cases (list (tuple str str str))) (bad (list str))) -> (list str)
+  (if (null cases) bad
+    (let* ((c (car cases)) (broken (cat good (at c 0) "\n")) (whole (cat good (example "b" "4.000" "")))
+           (want (list "status=malformed" (cat "reason=" (at c 1)) "matched=1" (cat " faults=" (at c 2)))))
+      (line-faults good (cdr cases)
+        (->> bad
+          (expect (cat "Windows " (at c 1)) whole broken 1 (cons "side=windows" want))
+          (expect (cat "Linux " (at c 1)) broken whole 1 (cons "side=linux" want)))))))
+
+;; Lines that must never pass for the measurement b, each with its reason and how many faults it makes.
+(def- broken-lines () -> (list (tuple str str str))
+  (let ((times "median_ns_per_op=4.000 spread_ns_per_op=0.500") (who "workers=4 runtime=acr driver=actor"))
+    (list
+      (vec (cat "WIN64_BENCH name=b status=weird " times " " who) "unknown_status:weird" "1")
+      (vec (cat "WIN64_BENCH name=b status=OK " times " " who) "unknown_status:OK" "1")
+      (vec (cat "WIN64_BENCH name=b " times " " who) "missing_field:status" "2")
+      (vec (cat "WIN64_BENCH name=b status= " times " " who) "not_a_field:status=" "2")
+      (vec (cat "WIN64_BENCH status=ok " times " " who) "missing_field:name" "2")
+      (vec (cat "WIN64_BENCH name=b status=ok " times " workers=4 driver=actor") "missing_field:runtime" "2")
+      (vec (cat "WIN64_BENCH name=b status=ok " times " runtime=acr driver=actor") "missing_field:workers" "2")
+      (vec (cat "WIN64_BENCH name=b status=ok " times " workers=4 runtime=acr") "missing_field:driver" "2")
+      (vec (cat "WIN64_BENCH name=b status=ok median_ns_per_op=bad " times " " who) "repeated_field:median_ns_per_op" "2")
+      (vec (cat "WIN64_BENCH name=b status=ok " times " spread_ns_per_op=bad " who) "repeated_field:spread_ns_per_op" "2")
+      (vec (cat "WIN64_BENCH name=b status=error status=ok " times " " who) "repeated_field:status" "2")
+      (vec (cat "WIN64_BENCH name=b name=b status=ok " times " " who) "repeated_field:name" "2")
+      (vec (cat "WIN64_BENCH name=b status=ok " times " " who " stray") "not_a_field:stray" "2")
+      (vec (cat "WIN64_BENCH name=b status=ok " times " " who " =4") "not_a_field:=4" "2")
+      (vec (cat "WIN64_BENCH name=b status=ok spread_ns_per_op=0.500 " who) "time_is_not_a_positive_number" "1")
+      (vec (cat "WIN64_BENCH name=b status=ok median_ns_per_op=4.000 " who) "time_is_not_a_positive_number" "1"))))
+
+;; Every example that did not behave.
+(def- self-check () -> (list str)
+  (let* ((a (example "a" "2.000" "")) (b (example "b" "4.000" "")) (both (cat a b))
+         (top (example "a" "999999999999.999" "")) (low (example "a" "0.001" ""))
+         (skip (example-as "b" "status=skip median_ns_per_op=0 reason=absent_call"))
+         (other (lambda ((who str)) -> str (cat "WIN64_BENCH name=b status=ok median_ns_per_op=4 spread_ns_per_op=0 " who "\n"))))
+    (->> (number-faults)
+      (expect "ranked" both (cat (example "a" "3.000" "") (example "b" "40.000" "")) 0
+              (list "- ratio=10.000x name=b" "- ratio=1.500x name=a" "- nothing" "matched=2 unmeasured_or_unmatched=0 faults=0"))
+      (expect-ranking "largest first" both (cat (example "a" "3.000" "") (example "b" "40.000" ""))
+                      (list "ratio=10.000x name=b" "ratio=1.500x name=a"))
+      (expect-ranking "largest already first" both (cat (example "a" "20.000" "") (example "b" "4.000" ""))
+                      (list "ratio=10.000x name=a" "ratio=1.000x name=b"))
+      (ranking-faults 40)
+      (run-faults)
+      (size-faults)
+      (line-faults a (broken-lines))
+      (expect "Windows line ends" (cat "WIN64_BENCH_BEGIN schema=1\n" a)
+              "commit x\r\nWIN64_BENCH name=a status=ok median_ns_per_op=6 spread_ns_per_op=0 workers=4 runtime=acr driver=actor\r\n" 0
+              (list "- ratio=3.000x name=a" "faults=0"))
+      (expect "Linux only" both a 1
+              (list "side=linux name=b" "reason=absent_on_windows" "matched=1 unmeasured_or_unmatched=1 faults=1"))
+      (expect "Windows only" a both 1
+              (list "side=windows name=b" "reason=absent_on_linux" "matched=1 unmeasured_or_unmatched=1 faults=1"))
+      (expect "Windows skip" both (cat a skip) 0
+              (list "side=linux name=b" "reason=no_windows_measurement" "status=skip reason=absent_call"
+                    "matched=1 unmeasured_or_unmatched=2 faults=0"))
+      (expect "Linux skip" (cat a skip) both 0
+              (list "side=windows name=b" "reason=no_linux_measurement" "matched=1 unmeasured_or_unmatched=2 faults=0"))
+      (expect "Linux duplicate" (cat both (example "a" "9.000" "")) both 1
+              (list "side=linux name=a" "status=duplicate" "- ratio=1.000x name=a" "matched=2" "faults=1"))
+      (expect "Windows duplicate" both (cat both b) 1 (list "side=windows name=b" "status=duplicate" "faults=1"))
+      (expect "another worker count" both (cat a (other "runtime=acr workers=1 driver=actor")) 1 (list "matched=1" "faults=2"))
+      (expect "another driver" both (cat a (other "runtime=acr workers=4 driver=main")) 1 (list "matched=1" "faults=2"))
+      (expect "slashes that would collide in a joined key" (cat a (other "runtime=x/1 workers=4 driver=actor"))
+              (cat a (other "runtime=x workers=1/4 driver=actor")) 1
+              (list "runtime=x/1 workers=4" "runtime=x workers=1/4" "matched=1" "faults=2"))
+      (expect "slashes in a name" (cat a (other "runtime=x workers=4 driver=d/b")) (cat a (other "runtime=x workers=4/d driver=b")) 1
+              (list "matched=1" "faults=2"))
+      (expect "error row" both (cat a (example-as "b" "status=error reason=raised")) 0
+              (list "status=error reason=raised" "matched=1 unmeasured_or_unmatched=2 faults=0"))
+      (expect "malformed median" both (cat a (example "b" "3.125junk" "")) 1
+              (list "side=windows name=b" "status=malformed" "matched=1" "faults=1"))
+      (expect "malformed spread" (cat a (example-as "b" "status=ok median_ns_per_op=4.000 spread_ns_per_op=1.0x")) both 1
+              (list "side=linux name=b" "status=malformed" "faults=1"))
+      (expect "largest ratio" low top 0 (list "- ratio=999999999999999.000x name=a"))
+      (expect "nothing" "" "" 1 (list "matched=0")))))
+
+;; Print every line.
+(def- print-all ((lines (list str))) -> bool !io
+  (or (null lines) (progn (print (car lines)) (print-all (cdr lines)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let ((args (cli-args)))
+    (cond
+      ((equal args (list "--self-check"))
+       (let ((bad (self-check)))
+         (print-all (if (null bad) (list "WIN64_COMPARE_SELF_CHECK_PASSED") bad))
+         (if (null bad) 0 1)))
+      ((not (fx= (length args) 2))
+       (progn (print-err "usage: compare_win64_bench -- <linux-results.txt> <windows-results.txt> | --self-check") 2))
+      (t (let ((r (compare (required-keys) (read-file (nth 0 args)) (read-file (nth 1 args)))))
+           (print-all (cdr r))
+           (car r))))))

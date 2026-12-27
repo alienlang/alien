@@ -4,8 +4,9 @@
 ;;; ACR registry wiring (every entry of the registry's fixture folders a regular, wired .aln, every registered stem
 ;;; resolvable), zero unwired Lean proofs recursively across all of bench/verify/** and lib/**, and complete
 ;;; non-duplicate Makefile verify: prerequisites.
-;;; Also: tests/multicore suites and their make target, identical multi-target CI copies, and the native
-;;; Windows host workflow with the live runner that only a Windows machine can run.
+;;; Also: tests/multicore suites and their make target, identical multi-target CI copies, the native
+;;; Windows host workflow with the live runner that only a Windows machine can run, and the manual Windows
+;;; benchmark workflow, which no other gate would notice breaking.
 ;;; Run from the repository root with --lib-dir lib --lib-dir tests/acr: the ACR folder rules come from
 ;;; tests/acr/acr_fixture_registry.aln.
 
@@ -1760,11 +1761,63 @@
        (fx+ fails 1)))
     (t fails)))
 
+;; How many spaces ln starts with.
+(def- yml-indent ((ln str) (i i64)) -> i64
+  (if (and (fx< i (len ln)) (fx= (byte ln i) 32)) (yml-indent ln (fx+ i 1)) i))
+
+;; The layout of a workflow: each line but blanks, comments and the script below a `run: |`, joined into one entry per
+;; step, job or outer key. A full commit SHA reads @SHA, so updating a pinned action does not change the layout. Lines
+;; indented deeper than skip belong to a script.
+(def- yml-outline ((lines (list str)) (skip i64) (cur str) (acc (list str))) -> (list str)
+  (if (null lines) (reverse (if (equal cur "") acc (cons cur acc)))
+    (let* ((ln (car lines)) (bare (s/trim ln)) (col (yml-indent ln 0)))
+      (if (or (equal bare "") (s/starts-with bare "#") (fx> col skip)) (yml-outline (cdr lines) skip cur acc)
+        (let ((key (if (yml-pinned-p bare) (cat (sub bare 0 (string-find bare "@" 0)) "@SHA") bare))
+              (next (if (equal bare "run: |") col 1000000)))
+          (if (or (equal cur "") (fx<= col 2) (s/starts-with bare "- "))
+            (yml-outline (cdr lines) next key (if (equal cur "") acc (cons cur acc)))
+            (yml-outline (cdr lines) next (cat cur ", " key) acc)))))))
+
+;; The first place where the layout of a workflow leaves the pinned one. Every step needs what the steps before it
+;; made, and one key on a job or a step can skip it or excuse its failure, so any other order or key is a fault.
+(def- yml-outline-faults ((have (list str)) (want (list str))) -> (list str)
+  (cond
+    ((and (null have) (null want)) nil)
+    ((and (pairp have) (pairp want) (equal (car have) (car want))) (yml-outline-faults (cdr have) (cdr want)))
+    (t (list (cat "jobs, steps and their keys must be exactly as pinned: expected '" (if (null want) "end of file" (car want))
+                  "', found '" (if (null have) "end of file" (car have)) "'")))))
+
+;; The step that builds the compiler and the CLI, which every later build of a Windows workflow needs.
+(def- yml-bootstrap () -> (list str)
+  (list "compiler bootstrap"
+        "- name: Bootstrap the compiler and CLI"
+        "run: |"
+        "set -euo pipefail"
+        "make assemble"
+        "cc -O3 -std=c11 -Wall -Wextra -o build/stage0_vm tools/bootstrap/stage0_vm.c -lm"
+        "build/stage0_vm --bootstrap build/xa_compiler_all.aln build/alien-compiler"
+        "make NO_CACHE=1 COMPILER=build/alien-compiler build/alien"))
+
+;; The layout of the Windows ACR workflow. No key can switch the live suite off or excuse its failure, and the one
+;; condition keeps the output of a failed run.
+(def- acr-yml-outline () -> (list str)
+  (list "name: Windows ACR live suite" "on:" "push:, branches: ['win-acr-live-*']" "workflow_dispatch:"
+        "permissions:" "contents: read" "concurrency:" "group: windows-acr-${{ github.ref }}"
+        "cancel-in-progress: true" "jobs:" "cross-build:, runs-on: ubuntu-24.04, timeout-minutes: 45, steps:"
+        "- uses: actions/checkout@SHA, with:, persist-credentials: false"
+        "- name: Bootstrap the compiler and CLI, run: |" "- name: Emit COFF objects via public CLI, run: |"
+        "- uses: actions/upload-artifact@SHA, with:, name: win64-acr-objects, path: stage, if-no-files-found: error, overwrite: true, retention-days: 1"
+        "native:, needs: cross-build, runs-on: windows-latest, timeout-minutes: 60, strategy:, fail-fast: false, matrix:, opt: [o1, o2], linker: [msvc, lld], env:, OPT: ${{ matrix.opt }}, LINKER: ${{ matrix.linker }}, WIN64_ACR_BUILD: ${{ github.sha }} ${{ matrix.opt }}, steps:"
+        "- uses: actions/download-artifact@SHA, with:, name: win64-acr-objects, path: obj"
+        "- name: Link with the x64 Windows SDK, shell: cmd, run: |"
+        "- name: Run the live suite, shell: pwsh, run: |"
+        "- name: Keep child output after a failure, if: failure(), uses: actions/upload-artifact@SHA, with:, name: win64-acr-output-${{ matrix.opt }}-${{ matrix.linker }}, path: |, live.log, stage/live-*/**/std*.txt, if-no-files-found: ignore, retention-days: 7"))
+
 ;; Check the files that the Windows workflow builds: the public CLI ACR build step, the live runner, and the sources
 ;; list, whose entries must be exact paths of fixtures and include every other stem of win64, but not the runner. A
 ;; path elsewhere in the file counts for nothing. The live suite check must also read the runner's own counts
-;; rather than carry a number of cases. This compares lines of text; it does not follow shell code or step
-;; conditions.
+;; rather than carry a number of cases, and the jobs and steps must have the pinned order and keys. This compares lines
+;; of text; it does not follow shell code.
 (def- check-acr-win64 ((root str) (win64 (list str)) (disk (map str str)) (fails i64)) -> i64 (!io !fs-ro !try)
   (let* ((rel ".github/workflows/windows-acr.yml")
          (text (if (fx= (acr-fmt root rel) 32768) (sh/read-file-or (sh/path-join root rel) "") "")))
@@ -1790,7 +1843,10 @@
              (r (check-acr-yml-inputs rel (yml-sources lines nil nil) disk (make-map) f2))
              (own (list "win64_acr_build" "win64_acr_live"))
              (f3 (check-acr-yml-own-step rel own (at r 0) (at r 1)))
-             (f4 (check-acr-yml-live rel lines text (yml-live-lines) f3)))
+             (f4 (fx+ (check-acr-yml-live rel lines text (yml-live-lines) f3)
+                      (report-diags rel
+                        (yml-block-faults (yml-active (yml-trimmed lines nil) nil) (list (yml-bootstrap))
+                          (yml-outline-faults (yml-outline lines 1000000 "" nil) (acr-yml-outline)))))))
         (check-acr-wired win64 (list (at r 0) (acr-mark own "" "" (make-map))) (cat "not built by " rel) f4)))))
 
 ;; Check that none of the runner files rels uses the registry's list of Windows-only files, outside comments.
@@ -2370,6 +2426,270 @@
       (t (report-diags "CI parity" (list (cat live " differs from " tmpl
                                               " (or is empty): keep identical bytes")))))))
 
+;; Trimmed lines of a workflow, so indentation cannot hide a changed command.
+(def- yml-trimmed ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc) (yml-trimmed (cdr lines) (cons (s/trim (car lines)) acc))))
+
+;; Lines without comments and blanks, so text about a trigger is not mistaken for one.
+(def- yml-active ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (yml-active (cdr lines) (if (or (equal (car lines) "") (s/starts-with (car lines) "#")) acc (cons (car lines) acc)))))
+
+;; How many lines contain needle.
+(def- yml-count ((lines (list str)) (needle str) (n i64)) -> i64
+  (if (null lines) n (yml-count (cdr lines) needle (if (s/contains (car lines) needle) (fx+ n 1) n))))
+
+;; True when lines begins with every line of want.
+(def- yml-prefix-p ((lines (list str)) (want (list str))) -> bool
+  (or (null want)
+      (and (not (null lines)) (equal (car lines) (car want)) (yml-prefix-p (cdr lines) (cdr want)))))
+
+;; True when the lines of want stand somewhere in lines without a gap.
+(def- yml-has-run-p ((lines (list str)) (want (list str))) -> bool
+  (and (not (null lines)) (or (yml-prefix-p lines want) (yml-has-run-p (cdr lines) want))))
+
+;; True when every byte of s from i on is a lowercase hex digit.
+(def- yml-hex-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (and (or (and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (and (fx>= (byte s i) 97) (fx<= (byte s i) 102)))
+           (yml-hex-p s (fx+ i 1)))))
+
+;; A line without blanks and quotes, because YAML reads uses :, "uses": and uses: as the same key.
+(def- yml-squeeze ((line str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all (s/replace-all line " " "") "\t" "") "\"" "") "'" ""))
+
+;; Every line squeezed.
+(def- yml-squeezed ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc) (yml-squeezed (cdr lines) (cons (yml-squeeze (car lines)) acc))))
+
+;; True for the one accepted spelling of a pinned action: [- ]uses: owner/name@ and 40 hex digits.
+(def- yml-pinned-p ((line str)) -> bool
+  (let* ((words (s/split-ws line)) (rest (if (and (pairp words) (equal (car words) "-")) (cdr words) words))
+         (name (if (and (pairp rest) (equal (car rest) "uses:") (pairp (cdr rest))) (nth 1 rest) ""))
+         (at-sign (string-find name "@" 0)))
+    (and (fx> at-sign 0) (fx= (fx- (len name) at-sign) 41) (yml-hex-p name (fx+ at-sign 1)))))
+
+;; Diagnostics for actions that a tag or branch names, since whoever owns the action can move either one. Any
+;; other spelling of the key gets the same answer, so it cannot hide a tag.
+(def- yml-unpinned ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let* ((line (car lines)) (bare (yml-squeeze line)))
+      (yml-unpinned (cdr lines)
+        (if (or (yml-pinned-p line) (not (or (s/contains bare "uses:") (s/contains bare "?uses")))) acc
+          (cons (cat "action is not pinned to a full commit SHA: " line) acc))))))
+
+;; Diagnostics for forbidden words, each with the reason it is forbidden.
+(def- yml-forbidden ((lines (list str)) (rules (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null rules) acc
+    (yml-forbidden lines (cdr rules)
+      (if (fx= (yml-count lines (car (car rules)) 0) 0) acc
+        (cons (cat (cdr (car rules)) " (" (car (car rules)) ")") acc)))))
+
+;; What starts a manual workflow and what it may touch. The exact block decides; the named words only make
+;; the usual mistakes easier to read. pull_request also covers pull_request_target.
+(def- yml-manual-only ((lines (list str))) -> (list str)
+  (let ((bare (yml-squeezed lines nil)))
+   (append
+    (if (and (yml-has-run-p lines (list "on:" "push:" "branches: ['win-bench-*']" "workflow_dispatch:" "permissions:"
+                                        "contents: read" "concurrency:"))
+             (fx= (yml-count lines "permissions" 0) 1)) nil
+      (list "triggers must be exactly pushes to win-bench-* and workflow_dispatch, with contents: read and no other permissions"))
+    (yml-forbidden bare
+      (list (cons "pull_request" "must not run on pull requests") (cons "workflow_run" "must not run after another workflow")
+            (cons "schedule:" "must not run on a schedule") (cons ":write" "must not ask for write access")
+            (cons "write-all" "must not ask for write access")
+            (cons "continue-on-error" "must not carry on after a failed step")) nil)
+    (yml-unpinned lines nil))))
+
+;; How many times the lines of want stand somewhere in lines without a gap.
+(def- yml-runs ((lines (list str)) (want (list str)) (n i64)) -> i64
+  (if (null lines) n (yml-runs (cdr lines) want (if (yml-prefix-p lines want) (fx+ n 1) n))))
+
+;; The first line of want that lines never has, or nil.
+(def- yml-first-missing ((lines (list str)) (want (list str))) -> (? str)
+  (cond
+    ((null want) nil)
+    ((member (car want) lines) (yml-first-missing lines (cdr want)))
+    (t (car want))))
+
+;; Diagnostics for blocks, each a label and then its lines, that a workflow does not hold exactly once and
+;; unbroken. A line that is there, but moved, repeated or interrupted, is a different command sequence.
+(def- yml-block-faults ((lines (list str)) (blocks (list (list str))) (acc (list str))) -> (list str)
+  (if (null blocks) acc
+    (let* ((label (car (car blocks))) (want (cdr (car blocks))) (n (yml-runs lines want 0))
+           (gone (yml-first-missing lines want)))
+      (yml-block-faults lines (cdr blocks)
+        (cond
+          ((fx= n 1) acc)
+          ((stringp gone) (cons (cat label ": missing exact line: " gone) acc))
+          (t (cons (cat label ": its lines must stand together in order exactly once, found " (str n) " time(s)") acc)))))))
+
+;; Diagnostics for words that stand on another number of lines than expected, so nothing can run, link or
+;; count a second time outside the pinned blocks.
+(def- yml-count-faults ((lines (list str)) (rules (list (pair str i64))) (acc (list str))) -> (list str)
+  (if (null rules) acc
+    (let ((n (yml-count lines (car (car rules)) 0)))
+      (yml-count-faults lines (cdr rules)
+        (if (fx= n (cdr (car rules))) acc
+          (cons (cat "'" (car (car rules)) "' must be on exactly " (str (cdr (car rules))) " line(s), found " (str n)) acc))))))
+
+;; Diagnostics for source files a workflow names that are not regular files any more.
+(def- yml-missing-sources ((root str) (paths (list str)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null paths) acc
+    (yml-missing-sources root (cdr paths)
+      (if (fx= (acr-fmt root (car paths)) 32768) acc (cons (cat "source is not a regular file: " (car paths)) acc)))))
+
+;; What the Linux side of the benchmark workflow must hold: the bootstrap that every build needs, every build,
+;; each run with its own worker count, the counts of finished runs and measurements, and a comparison whose
+;; status survives the pipe.
+(def- bench-yml-linux () -> (list (list str))
+  (list
+    (yml-bootstrap)
+    (list "four builds and the comparator"
+          "set -euo pipefail"
+          "mkdir -p stage"
+          "build/alien --acr -O2 --lib-dir lib --lib-dir bench/win64/caps_full \\"
+          "--file bench/win64/win64_runtime_bench.aln --bin stage/linux-acr"
+          "build/alien -O2 --lib-dir lib --lib-dir bench/win64/caps_full \\"
+          "--file bench/win64/win64_runtime_bench.aln --bin stage/linux-stock"
+          "build/alien --acr --target x86-64-pc-windows-msvc -O2 --lib-dir lib \\"
+          "--lib-dir bench/win64/caps_win_acr \\"
+          "--file bench/win64/win64_runtime_bench.aln --out-obj stage/win-acr.obj"
+          "build/alien --target win64 -O2 --lib-dir lib --lib-dir bench/win64/caps_full \\"
+          "--file bench/win64/win64_runtime_bench.aln --out-obj stage/win-stock.obj"
+          "build/alien -O2 --lib-dir lib \\"
+          "--file bench/win64/compare_win64_bench.aln --bin stage/compare-win64-bench"
+          "stage/compare-win64-bench -- --self-check")
+    (list "Linux run settings"
+          "- name: Run the benchmark on Linux"
+          "run: |"
+          "set -euo pipefail")
+    (list "Linux runs and counts"
+          "} > linux.txt"
+          "ALIEN_ACR_WORKERS=1 stage/linux-acr -- \"$PWD/work/acr1\" acr 1 \"$PWD/stage/linux-acr\" \\"
+          "| grep '^WIN64_BENCH' >> linux.txt"
+          "ALIEN_ACR_WORKERS=4 stage/linux-acr -- \"$PWD/work/acr4\" acr 4 \"$PWD/stage/linux-acr\" \\"
+          "| grep '^WIN64_BENCH' >> linux.txt"
+          "stage/linux-stock -- \"$PWD/work/stock\" stock 0 \"$PWD/stage/linux-stock\" \\"
+          "| grep '^WIN64_BENCH' >> linux.txt"
+          "cat linux.txt"
+          "test \"$(grep -c '^WIN64_BENCH_END ' linux.txt)\" = 3"
+          "test \"$(grep -c '^WIN64_BENCH ' linux.txt)\" = 78")
+    (list "comparison settings"
+          "- name: Rank Windows over Linux"
+          "run: |"
+          "set -euo pipefail")
+    (list "comparison status"
+          "status=0"
+          "stage/compare-win64-bench -- results/linux.txt results/windows.txt | tee comparison.txt || status=$?")
+    (list "comparison exit"
+          "} >> \"$GITHUB_STEP_SUMMARY\""
+          "exit \"$status\"")))
+
+;; What the Windows side must hold: the SDK setup that puts the linker on the path, both links, each run with
+;; its own worker count, and the step that reads the marker. Without that marker a pipe reports only findstr,
+;; and a benchmark could crash unnoticed.
+(def- bench-yml-windows () -> (list (list str))
+  (list
+    (list "Windows links"
+          "- name: Link with the x64 Windows SDK"
+          "shell: cmd"
+          "run: |"
+          "\"%ProgramFiles(x86)%\\Microsoft Visual Studio\\Installer\\vswhere.exe\" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath > vsroot.txt || exit /b 1"
+          "set \"VSROOT=\""
+          "set /p VSROOT=<vsroot.txt"
+          "if not defined VSROOT exit /b 1"
+          "call \"%VSROOT%\\VC\\Auxiliary\\Build\\vcvars64.bat\" || exit /b 1"
+          "set \"SYSLIBS=kernel32.lib ws2_32.lib bcrypt.lib\""
+          "link.exe /nologo /subsystem:console /entry:main /nodefaultlib /cetcompat /stack:8388608 /out:stage\\win-acr.exe stage\\win-acr.obj %SYSLIBS% synchronization.lib || exit /b 1"
+          "dumpbin /nologo /headers stage\\win-acr.exe | findstr /r /c:\"^ *800000 size of stack reserve\" || (echo stack reserve of win-acr.exe is not 8 MiB& exit /b 1)"
+          "link.exe /nologo /subsystem:console /entry:main /nodefaultlib /out:stage\\win-stock.exe stage\\win-stock.obj %SYSLIBS% || exit /b 1")
+    (list "Windows runs and counts"
+          "- name: Run the benchmark on Windows"
+          "shell: cmd"
+          "run: |"
+          "mkdir work\\acr1 work\\acr4 work\\stock || exit /b 1"
+          "set \"ALIEN_ACR_WORKERS=1\""
+          "(stage\\win-acr.exe -- \"%CD%\\work\\acr1\" acr 1 \"%CD%\\stage\\win-acr.exe\" || (echo.& echo WIN64_BENCH_EXIT_FAIL)) | findstr /b WIN64_BENCH >> windows.txt || exit /b 1"
+          "set \"ALIEN_ACR_WORKERS=4\""
+          "(stage\\win-acr.exe -- \"%CD%\\work\\acr4\" acr 4 \"%CD%\\stage\\win-acr.exe\" || (echo.& echo WIN64_BENCH_EXIT_FAIL)) | findstr /b WIN64_BENCH >> windows.txt || exit /b 1"
+          "set \"ALIEN_ACR_WORKERS=\""
+          "(stage\\win-stock.exe -- \"%CD%\\work\\stock\" stock 0 \"%CD%\\stage\\win-stock.exe\" || (echo.& echo WIN64_BENCH_EXIT_FAIL)) | findstr /b WIN64_BENCH >> windows.txt || exit /b 1"
+          "type windows.txt"
+          "- name: Check that every run finished"
+          "shell: pwsh"
+          "run: |"
+          "$lines = @(Get-Content -LiteralPath windows.txt)"
+          "if (@($lines | Where-Object { $_ -like 'WIN64_BENCH_EXIT_FAIL*' }).Count -ne 0) {"
+          "throw \"A benchmark run ended with a nonzero exit status\""
+          "}"
+          "$ended = @($lines | Where-Object { $_ -like 'WIN64_BENCH_END *' }).Count"
+          "$measured = @($lines | Where-Object { $_ -like 'WIN64_BENCH *' }).Count"
+          "if ($ended -ne 3 -or $measured -ne 78) {"
+          "throw \"Expected 3 finished runs and 78 measurements, got $ended and $measured\""
+          "}")))
+
+;; The layout of the benchmark workflow: every build after the bootstrap, every link and run after its download.
+(def- bench-yml-outline () -> (list str)
+  (list "name: Windows runtime benchmark" "on:" "push:, branches: ['win-bench-*']" "workflow_dispatch:"
+        "permissions:" "contents: read" "concurrency:" "group: windows-bench-${{ github.ref }}"
+        "cancel-in-progress: true" "jobs:" "cross-build:, runs-on: ubuntu-24.04, timeout-minutes: 45, steps:"
+        "- uses: actions/checkout@SHA, with:, persist-credentials: false"
+        "- name: Bootstrap the compiler and CLI, run: |"
+        "- name: Build the benchmark four ways, plus the comparator, run: |"
+        "- uses: actions/upload-artifact@SHA, with:, name: win64-bench-build, path: stage, if-no-files-found: error, overwrite: true, retention-days: 1"
+        "linux:, needs: cross-build, runs-on: ubuntu-24.04, timeout-minutes: 20, steps:"
+        "- uses: actions/download-artifact@SHA, with:, name: win64-bench-build, path: stage"
+        "- name: Run the benchmark on Linux, run: |"
+        "- uses: actions/upload-artifact@SHA, with:, name: win64-bench-linux, path: linux.txt, if-no-files-found: error, overwrite: true, retention-days: 7"
+        "windows:, needs: cross-build, runs-on: windows-latest, timeout-minutes: 30, steps:"
+        "- uses: actions/download-artifact@SHA, with:, name: win64-bench-build, path: stage"
+        "- name: Link with the x64 Windows SDK, shell: cmd, run: |"
+        "- name: Record the machine, shell: pwsh, run: |"
+        "- name: Run the benchmark on Windows, shell: cmd, run: |"
+        "- name: Check that every run finished, shell: pwsh, run: |"
+        "- uses: actions/upload-artifact@SHA, with:, name: win64-bench-windows, path: windows.txt, if-no-files-found: error, overwrite: true, retention-days: 7"
+        "compare:, needs: [cross-build, linux, windows], runs-on: ubuntu-24.04, timeout-minutes: 10, steps:"
+        "- uses: actions/download-artifact@SHA, with:, name: win64-bench-build, path: stage"
+        "- uses: actions/download-artifact@SHA, with:, name: win64-bench-linux, path: results"
+        "- uses: actions/download-artifact@SHA, with:, name: win64-bench-windows, path: results"
+        "- name: Rank Windows over Linux, run: |"
+        "- uses: actions/upload-artifact@SHA, if: ${{ !cancelled() }}, with:, name: win64-bench-comparison, path: |, comparison.txt, results/linux.txt, results/windows.txt, if-no-files-found: error, overwrite: true, retention-days: 7"))
+
+;; Words of the benchmark workflow with the number of lines that hold them, the pinned blocks included.
+(def- bench-yml-counts () -> (list (pair str i64))
+  (list (cons "stage/linux-acr -- " 2) (cons "stage/linux-stock -- " 1) (cons "win-acr.exe -- " 2) (cons "win-stock.exe -- " 1)
+        (cons "ALIEN_ACR_WORKERS" 5) (cons "link.exe" 3) (cons "WIN64_BENCH_EXIT_FAIL" 4) (cons "throw " 2)
+        (cons "grep -c " 2) (cons "linux.txt" 11) (cons "windows.txt" 10)))
+
+;; Lines of a cmd script without its rem comments, which may change freely.
+(def- yml-no-rem ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (yml-no-rem (cdr lines) (if (s/starts-with (car lines) "rem ") acc (cons (car lines) acc)))))
+
+;; Check the manual Windows benchmark workflow. Nothing else runs it, so a renamed source or a dropped
+;; build could sit broken until somebody asks for numbers and gets a red job instead. This reads lines of
+;; text, like the Windows ACR check above; it does not follow shell code, and it says nothing about any
+;; measured number.
+(def- check-windows-bench ((root str)) -> i64 (!io !fs-ro !try)
+  (let* ((rel ".github/workflows/windows-bench.yml")
+         (text (if (fx= (acr-fmt root rel) 32768) (sh/read-file-or (sh/path-join root rel) "") "")))
+    (if (equal text "")
+      (report-diags rel (list "missing, unreadable or not a regular file"))
+      (let* ((raw (s/split-lines text)) (lines (yml-no-rem (yml-active (yml-trimmed raw nil) nil) nil)))
+        (report-diags rel
+          (append (yml-block-faults lines (append (bench-yml-linux) (bench-yml-windows))
+                    (yml-outline-faults (yml-outline raw 1000000 "" nil) (bench-yml-outline)))
+                  (append (yml-count-faults lines (bench-yml-counts) nil)
+                          ;; The only condition in the file keeps the comparison of a failed run.
+                          (append (yml-count-faults (yml-squeezed lines nil) (list (cons "if:" 1)) nil)
+                                  (append (yml-manual-only lines)
+                                          (yml-missing-sources root
+                                            (list "bench/win64/win64_runtime_bench.aln" "bench/win64/compare_win64_bench.aln"
+                                                  "bench/win64/caps_full/bench_caps.aln"
+                                                  "bench/win64/caps_win_acr/bench_caps.aln")
+                                            nil))))))))))
+
 ;; Run all v2 test & formal-verification hygiene gates (or, with --only-ml-mobile, just the ml_mobile manifest
 ;; audit) and exit 0 iff zero violations, failing closed with exit 2 on unknown arguments.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
@@ -2424,11 +2744,11 @@
                                    (check-ml-mobile-recipe (s/split-lines mk))))))
              (f9 (fx+ (fx+ f8 (check-multicore-tests root))
                       (fx+ (check-multicore-recipe (s/split-lines mk))
-                           (check-win64-host root (check-ci-parity root))))))
+                           (check-win64-host root (fx+ (check-ci-parity root) (check-windows-bench root)))))))
         (if (fx= f9 0)
           (progn
             (print (cat "[PASS] check-test-hygiene: 0 unwired tests, 0 unwired Lean proofs, "
-                        "complete verify: prerequisites, multi-target CI copies identical"))
+                        "complete verify: prerequisites, multi-target CI copies identical, Windows benchmark wired"))
             0)
           (progn
             (print-err (cat "[FAIL] check-test-hygiene: " (str f9) " violation(s)"))
