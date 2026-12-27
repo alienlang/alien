@@ -74,7 +74,7 @@
     (progn (if ok (print "[PASS] noticed: a zone reader that the proof file does not name") (print-err (cat "[FAIL] not noticed: unnamed zone reader: " (string-join es "; ")))) (if ok 0 1))))
 (def- wrappers () -> (list (pair str str))
   (list (cons "db-protocol" "quorum-p in lib/db/acr_dist_alnr_node.aln") (cons "mvc-guard" "cs-for-create in lib/mvc/changeset.aln")
-        (cons "mvc-guard" "admin-errs->changeset in lib/mvc/admin_core.aln")))
+        (cons "mvc-guard" "admin-errs->changeset in lib/mvc/shell_mods/admin_core.aln")))
 
 ;; ---- Every listed call, broken ----
 

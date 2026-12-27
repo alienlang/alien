@@ -54,13 +54,13 @@
         (list (boundary "tests/mvc/mvc_guard_boundary_test.aln" "tests/mvc" "42")
               (bj/make-Native "tests/mvc/mvc_write_gate_acr_test.aln" (list "--lib-dir" "tests/mvc" "--acr" "--strict-types") (list "42")))
         (list "mvc.changeset/cs-for-create" "mvc.changeset/cs-for-update" "mvc.admin_core/admin-errs->changeset")
-        (qualify "touch.mvc/" (list "cs-new" "cs-for-create" "cs-for-update" "cs-add-error" "cs-valid-p") nil) (list "lib/mvc/admin_core.aln" "lib/touch/mvc.aln") nil)
+        (qualify "touch.mvc/" (list "cs-new" "cs-for-create" "cs-for-update" "cs-add-error" "cs-valid-p") nil) (list "lib/mvc/shell_mods/admin_core.aln" "lib/touch/mvc.aln") nil)
       (make-Suite "mvc-sync" (list "mvc.sync") ""
         (list "result/result" "mvc.sync/sync-max-seq" "mvc.sync/sync-err" "mvc.sync/syncdelta" "mvc.sync/syncwireevent"
               "mvc.sync/syncstate" "mvc.sync/synccursor" "mvc.sync/resync-max" "mvc.sync/cursor-ret" "mvc.sync/cursor-with-state"
               "mvc.sync/cursor-resync-if-live" "mvc.sync/sync-cursor-advance" "mvc.sync/sync-cursor-apply-snapshot"
               "mvc.sync/sync-cursor-reauthorize")
-        nil (list "lib/mvc/sync.aln") "bench/verify/mvc/SyncCursorProofs.lean" "bench/verify/mvc/sync_cursor_mutants.sexp"
+        nil (list "lib/mvc/sync_mods/sync.aln") "bench/verify/mvc/SyncCursorProofs.lean" "bench/verify/mvc/sync_cursor_mutants.sexp"
         (list (boundary "tests/mvc/mvc_sync_cursor_boundary_test.aln" "tests/mvc" "42")) nil
         (qualify "mvc.sync/" (list "sync-max-seq" "sync-err" "sync-cursor-apply-snapshot" "sync-cursor-reauthorize") nil) nil nil)
       (make-Suite "dw-zone" (list "dw.column") ""

@@ -106,7 +106,7 @@
       (def _ ((model-tag sym) (op-kind sym) (expected-ver i64) (data a)) -> _ (core/changeset-new model-tag op-kind expected-ver data nil)))
     (call "lib/mvc/schema.aln" emit-cs-body
       (let* _ (mvc.core/changeset-new (quote ,(sym n)) (quote ,op-sym) ,ver-expr mvc_d ,(cdr th))))
-    (call "lib/mvc/admin_core.aln" admin-errs->changeset
+    (call "lib/mvc/shell_mods/admin_core.aln" admin-errs->changeset
       (def _ ((es (list (pair str str)))) -> _ (core/changeset-new 'admin 'update 0 0 (fixed-errs es nil)))))
   (root "mvc.core/changeset-with-error"
     (call "lib/mvc/changeset.aln" cs-add-error
@@ -442,7 +442,7 @@
 
 ("mvc.admin_core"
   (root "mvc.admin_core/admin-errs->changeset"
-    (call "lib/mvc/admin.aln" invalid-resp
+    (call "lib/mvc/shell_mods/admin.aln" invalid-resp
       (chg/cs-errors->json (ac/admin-errs->changeset es)))))
 
 ("dw.query_dsl"

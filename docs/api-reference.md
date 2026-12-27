@@ -2454,14 +2454,14 @@ Under ACR, `monitor` of a remote PID returns a reference and delivers `(:DOWN re
 
 Compile with `--lib-dir lib` (`mvc.admin` also needs `--acr`). These are imports, not additional builtins; the user guide is [AlienMVC §12.7](mvc.md#127-auto-generated-admin-console-mvcadmin).
 
-- [`mvc.admin_core`](../lib/mvc/admin_core.aln) (pure, `--caps none --strict-types`, `--target wasm32`):
+- [`mvc.admin_core`](../lib/mvc/shell_mods/admin_core.aln) (pure, `--caps none --strict-types`, `--target wasm32`):
   - Types: `TenantScope` (`TenantOnly id`, `TenantGlobal`, `TenantNone`), `AdminTableSpec`, `AdminTable`, `AdminRegistry`, `AdminAuditEntry`, `AdminPin`, `AdminOp` (`AdmAssert`, `AdmPut`, `AdmDel`), `AdminWritePlan`, `AdminActor`, `AdminStepUp` (`StepUpNone`, `StepUpRefused`, `StepUpPins`), `AdminEdit`, `AdminMutReq`, `AdminCheck`, `AdminPlanOut`, `AdminRead` and `AdminPage`.
   - `admin-registry-validate role audit-tid specs schemas epoch-schema` returns `(res/Result AdminRegistry str)` under the §5.9 rules, and `admin-schema-mismatch want got` is `""` when a live schema matches.
   - `admin-project-row`, `admin-filter-params`, `admin-error-text`, `admin-errors-fixed`, `admin-errs->changeset`, `admin-changed-cols` and `admin-summary` cover projection, the field allowlist, fixed texts, their 422 changeset and names-only summaries.
   - `admin-plan-check`, `admin-plan-finish` and `admin-plan-write` plan the conditional write; `admin-if-match`, `admin-row-tag` and `admin-repo-err-status` give the validator rules and the exact error map.
   - `admin-list-read`, `admin-search-read`, `admin-audit-read`, `admin-page-step`, `admin-page-more-p` and `admin-page-next` compute keyset reads and bounded pages.
   - `admin-audit-schema`, `admin-audit-row` and `admin-audit-decode` define the audit table, and `mvc__admin-edit` is the typed `:edit`-only changeset step of an expansion.
-- [`mvc.admin`](../lib/mvc/admin.aln) (`--acr`):
+- [`mvc.admin`](../lib/mvc/shell_mods/admin.aln) (`--acr`):
   - `defadmin` generates the console controller and its support definitions.
   - `admin-boot-check repo registry` runs the live schema check, and `admin-run-write repo plan` executes a planned batch, returning `Ok` with the new validator or `Err` with the admin status.
   - `admin-read-row`, `admin-stepup-of` (maps a `(:step-up ...)` result, refusing anything but `OpAssertNotExpired` checks), `admin-pin->precond`, `admin-op->write` and `admin-read->subop` map between the pure plan and `mvc.model`.

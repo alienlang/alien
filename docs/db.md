@@ -863,14 +863,14 @@ node examples/db/offline_wasm_demo.mjs /tmp/offline.wasm
 
 **[Universal AlienMVC (`mvc`)](mvc.md)** uses AlienDB (`db.types`, `db.store`, `db.storage/DiskDb`, and typed AQL/MVCC queries) as its single storage layer across all four application targets:
 
-- **Web servers ([`mvc.model`](../lib/mvc/model.aln))**: single-writer `DiskDb` (`MvcRepo`) with `O(|ops|)` delta-replicated reader actors, `AmortizedLease`, optimistic `row-ver` CAS, and forward-only migrations ([`mvc.migrate`](../lib/mvc/migrate.aln)).
+- **Web servers ([`mvc.model`](../lib/mvc/model.aln))**: single-writer `DiskDb` (`MvcRepo`) with `O(|ops|)` delta-replicated reader actors, `AmortizedLease`, optimistic `row-ver` CAS, and forward-only migrations ([`mvc.migrate`](../lib/mvc/shell_mods/migrate.aln)).
 - **AlienTouch & WebAssembly**: direct `--caps none --strict-types` import of pure `db.store` repositories and `defschema`/`Changeset` codecs for AOT and `wasm32-web` builds (or `alien-mvc gen touch-schema` for `.ambc`).
-- **Native Desktop ([`mvc.desktop`](../lib/mvc/desktop.aln))**: one authoritative local `DiskDb` opened explicitly via `disk-db-open-mode` / empty-dir-only `disk-db-create`, executing app writes and local sync metadata (reserved table `65500`) in one atomic `disk-db-exec-txn-checked` transaction.
+- **Native Desktop ([`mvc.desktop`](../lib/mvc/shell_mods/desktop.aln))**: one authoritative local `DiskDb` opened explicitly via `disk-db-open-mode` / empty-dir-only `disk-db-create`, executing app writes and local sync metadata (reserved table `65500`) in one atomic `disk-db-exec-txn-checked` transaction.
 - **AlienOS ([`mvc.os`](../lib/mvc/os.aln))**: pure `db.store` MVCC tables persisted as compact versioned JSON snapshots (`<= 65,536 B`) through an injected `/app` `FileCap`.
 
 See the **[AlienMVC User Guide](mvc.md)**, **[Alien App Builder Guide](app-builder.md)**, and the 4-platform **[Universal AlienPic](../examples/alienpic/mvc/README.md)** sample sharing [`alienpic_store.aln`](../examples/alienpic/mvc/alienpic_store.aln) across every platform.
 
-For Level 2-4 apps, AlienDB also hosts the restart-durable privacy deny fence and cleanup journal ([`lib/privacy/erasure.aln`](../lib/privacy/erasure.aln), tables `65510..65511`) feeding privacy-filtered AlienDW CDC ([`lib/mvc/warehouse.aln`](../lib/mvc/warehouse.aln)) and Alien-ML ([`lib/mvc/ml.aln`](../lib/mvc/ml.aln)); see the **[Verified Privacy Guide](privacy.md)**.
+For Level 2-4 apps, AlienDB also hosts the restart-durable privacy deny fence and cleanup journal ([`lib/privacy/erasure.aln`](../lib/privacy/erasure.aln), tables `65510..65511`) feeding privacy-filtered AlienDW CDC ([`lib/mvc/shell_mods/warehouse.aln`](../lib/mvc/shell_mods/warehouse.aln)) and Alien-ML ([`lib/mvc/ml.aln`](../lib/mvc/ml.aln)); see the **[Verified Privacy Guide](privacy.md)**.
 
 ---
 
