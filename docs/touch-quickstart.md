@@ -156,7 +156,7 @@ Every AlienTouch app declares one root `(struct State ...)` and three pure funct
 
 ## 4. Crash Symbolication & Debugging
 
-Every `touch_cli.aln build` and `touch_cli.aln pack` emits a compact `app.linemap.tsv` source table (compiled into `16 B` binary `AotLineEntry` records in memory) alongside the compiled AOT artifact. A release `android-apk` build also strips the library it ships and writes `libalien_touch_jni.so.unstripped` beside `app.apk`, since no Gradle step does that job here. The ELF inside the APK carries the same build id as the unstripped file, so archive that file with the release.
+Every `touch_cli.aln build` and `touch_cli.aln pack` emits a compact `app.linemap.tsv` source table (compiled into `16 B` binary `AotLineEntry` records in memory) alongside the compiled AOT artifact. A release `android-apk` build also strips the library it ships and writes `libalien_touch_jni.so.unstripped` beside `app.apk`, since no Gradle step does that job here. The ELF inside the APK carries the same build id as the unstripped file, so archive that file with the release. The library in the APK is stored uncompressed and 16 KiB aligned (`extractNativeLibs="false"`), so an installed app keeps one copy of it.
 
 - **Resolve a production AOT trap `(fn_id, pc_offset)` back to source `file:line`:**
   ```sh

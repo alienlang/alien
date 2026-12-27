@@ -209,7 +209,7 @@ static inline void adm_put_le64(uint8_t *p, uint64_t v) {
     adm_put_le32(p + 4, (uint32_t)((v >> 32) & 0xFFFFFFFFu));
 }
 
-/* Castagnoli CRC32C (0x82F63B78), backed by Pure-Alien HW ffi-crc32c-update (host_codec_native.aln). */
+/* Castagnoli CRC32C (0x82F63B78), from adm_codec_s.als. */
 uint32_t adm_hc_crc32c_update_hw(uint32_t crc, const uint8_t *data, int64_t len);
 uint32_t adm_hc_crc32c_hw(const uint8_t *data, int64_t len);
 static inline uint32_t adm_crc32c_update(uint32_t crc, const uint8_t *data, size_t len) {
@@ -254,7 +254,7 @@ AdmStatus adm_admf_decode(const uint8_t *buf, size_t len, const char *exp_ed, co
 /* Shared ADMN 64 KiB manifest slot structural validator & header parser. */
 AdmStatus adm_admn_slot_header(const uint8_t *slot, size_t len, AdmSlotHeader *out);
 
-/* Wave 2A pure-Alien core/store helpers (lib/db_mobile/host_codec_native.aln, --lib-prefix adm_hc_). */
+/* Core/store helpers. */
 uint32_t adm_hc_parse_mountinfo_class(const char *text, uint64_t tlen, uint64_t dev_major, uint64_t dev_minor);
 int32_t adm_hc_classify_edition_state(bool any_unreadable, bool has_created, uint32_t cm, uint32_t cc, uint64_t chb,
                                       bool has_stable, uint32_t sm, uint32_t sc, uint64_t shb, bool ev);

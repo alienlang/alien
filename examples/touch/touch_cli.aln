@@ -6,6 +6,7 @@
 (import touch.aot_wasm32 :as wasm32)
 (import touch.ambp_stream :as amb)
 (import touch.dev_server :as ds)
+(import touch.apk_check :as ac)
 (import touch.web_bundle :as wb)
 (import result :as res)
 (import sh :as sh)
@@ -333,12 +334,13 @@
      (cons (cat dir "/" (car entries)) (java-files dir (cdr entries))))
     (t (java-files dir (cdr entries)))))
 
-;; Package one arbitrary app with the existing generic viewport/VM adapter activity.
+;; Package one arbitrary app with the existing generic viewport/VM adapter activity. extractNativeLibs="false" keeps one
+;; copy of the library on the device, mapped from the APK; assemble-apk must then store it uncompressed and aligned.
 (def- apk-manifest ((release bool)) -> str
   (cat "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=\"com.alien.touch.sdk\">"
        "<uses-sdk android:minSdkVersion=\"29\" android:targetSdkVersion=\"35\"/>"
        "<application android:allowBackup=\"false\" android:label=\"AlienTouch\" android:debuggable=\""
-       (if release "false" "true") "\" android:extractNativeLibs=\"true\" android:theme=\"@android:style/Theme.DeviceDefault.Light.NoActionBar\">"
+       (if release "false" "true") "\" android:extractNativeLibs=\"false\" android:theme=\"@android:style/Theme.DeviceDefault.Light.NoActionBar\">"
        "<activity android:name=\"com.alien.touch.sdk.AlienPulseFeedActivity\" android:exported=\"true\">"
        "<intent-filter><action android:name=\"android.intent.action.MAIN\"/><category android:name=\"android.intent.category.LAUNCHER\"/></intent-filter>"
        "</activity></application></manifest>"))
@@ -468,7 +470,13 @@
                          (list "--out" apk (cat dir "/aligned.apk"))))
             (run (list signer "verify" "--min-sdk-version" "29" apk)))))))
 
-;; Assemble against SDK 35 without Gradle, then validate alignment and signature.
+;; Refuse an APK whose libraries Android could not map in place. zipalign -c passes a compressed library.
+(def- libs-mappable ((apk str)) -> bool (!io !fs-ro)
+  (let ((bad (ac/apk-error (read-file apk))))
+    (or (null bad) (progn (fail (cat "APK cannot run with extractNativeLibs=false: " bad)) nil))))
+
+;; Assemble against SDK 35 without Gradle, then validate alignment and signature. The library goes in with a second jar
+;; call, because --no-compress applies to every entry one call adds.
 (def- assemble-apk ((tools str) (jdk str) (platform str) (dir str) (pack str) (out str) (release bool))
   -> bool (!io !fs !fs-ro !exec)
   (let* ((classes (cat dir "/classes"))
@@ -487,10 +495,12 @@
            (list jar "--create" "--file" jars "-C" classes ".")
            (list (cat tools "d8") "--lib" platform "--min-api" "29" "--output" pack jars)
            (list (cat tools "aapt2") "link" "-I" platform "--manifest" manifest "-o" raw)
-           (list jar "--update" "--file" raw "-C" pack "classes.dex" "-C" pack "lib" "-C" pack "assets")
+           (list jar "--update" "--file" raw "-C" pack "classes.dex" "-C" pack "assets")
+           (list jar "--update" "--no-compress" "--file" raw "-C" pack "lib")
            (list align "-P" "16" "-f" "4" raw (cat dir "/aligned.apk"))))
          (sign-apk tools jdk dir out release)
-         (run (list align "-c" "-P" "16" "4" (cat dir "/app.apk"))))))
+         (run (list align "-c" "-P" "16" "4" (cat dir "/app.apk")))
+         (libs-mappable (cat dir "/app.apk")))))
 
 ;; Require every SDK/JDK executable before the first build stage runs.
 (def- tools-ready ((tools (list str))) -> bool (!io !fs-ro)

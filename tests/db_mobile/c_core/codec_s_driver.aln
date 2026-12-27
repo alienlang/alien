@@ -1,0 +1,562 @@
+;;; tests/db_mobile/c_core/codec_s_driver.aln -- Differential driver for ext/db_mobile/core/adm_codec_s.als, built and run
+;;; by tests/db_mobile/codec_s_test.aln. Every call goes to the shipped leaf (symbols prefixed nw_) and to the reference
+;;; codec lib/db_mobile/host_codec_native.aln, and the results and every output byte must agree. Inputs and outputs end
+;;; at a page without access, so a read or write past either one ends the process. Argument 1 is "1" when the CPU has
+;;; CRC32C instructions.
+
+(extern-c c-page "getpagesize" () -> i32)
+(extern-c c-mmap "mmap" ((block c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((block c-ptr) (n u64) (prot i32)) -> i32)
+
+;; Declare (o-NAME reference, n-NAME leaf) for one C signature.
+(defmacro pair-c (o n c params ret)
+  `(progn (extern-c ,o ,c ,params -> ,ret) (extern-c ,n ,(cat "nw_" c) ,params -> ,ret)))
+
+(extern-c n-cpu "nw_adm_codec_s_cpu" ((hw i64)) -> i64)
+(pair-c o-crc1 n-crc1 "adm_hc_crc32c_hw" ((p c-ptr) (n i64)) u32)
+(pair-c o-crcu n-crcu "adm_hc_crc32c_update_hw" ((crc u32) (p c-ptr) (n i64)) u32)
+(pair-c o-crc n-crc "adm_crc32c" ((p c-ptr) (n u64)) u32)
+(pair-c o-crcs n-crcs "adm_crc32c_update" ((crc u32) (p c-ptr) (n u64)) u32)
+(pair-c o-dur n-dur "adm_durability_valid" ((mode u32) (cls u32)) bool)
+(pair-c o-ed n-ed "adm_edition_id_valid" ((p c-ptr)) bool)
+(pair-c o-dir n-dir "adm_edition_dir_valid" ((p c-ptr)) bool)
+(pair-c o-raw n-raw "adm_raw_name_valid" ((p c-ptr)) bool)
+(pair-c o-enc n-enc "adm_enc_name_valid" ((p c-ptr)) bool)
+(pair-c o-boot n-boot "adm_boot_id_valid" ((p c-ptr)) bool)
+(pair-c o-tag n-tag "adm_bridge_query_tag_valid" ((p c-ptr)) bool)
+(pair-c o-file n-file "adm_engine_file_name_valid" ((p c-ptr)) bool)
+(pair-c o-post n-post "adm_post_create_engine_file" ((p c-ptr)) i32)
+(pair-c o-sid n-sid "adm_bridge_validate_store_id" ((p c-ptr)) i32)
+(pair-c o-seq n-seq "adm_hc_parse_seq_name" ((mode i32) (p c-ptr)) u64)
+(pair-c o-encode n-encode "adm_encode_name" ((p c-ptr) (out c-ptr) (cap u64)) i32)
+(pair-c o-mark n-mark "adm_intent_failed_filename" ((known bool) (p c-ptr) (out c-ptr) (cap u64)) i32)
+(pair-c o-act n-act "adm_intent_failed_active" ((p c-ptr) (known bool) (cur c-ptr)) i32)
+(pair-c o-ek n-ek "adm_admk_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) i32)
+(pair-c o-et n-et "adm_admt_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) i32)
+(pair-c o-ee n-ee "adm_admd_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) i32)
+(pair-c o-ef n-ef "adm_admf_encode" ((rec c-ptr) (out c-ptr) (cap u64) (olen c-ptr)) i32)
+(pair-c o-dk n-dk "adm_admk_decode" ((b c-ptr) (n u64) (ed c-ptr) (nm c-ptr) (out c-ptr)) i32)
+(pair-c o-dt n-dt "adm_admt_decode" ((b c-ptr) (n u64) (ed c-ptr) (nm c-ptr) (out c-ptr)) i32)
+(pair-c o-dd n-dd "adm_admd_decode" ((b c-ptr) (n u64) (ed c-ptr) (nm c-ptr) (out c-ptr)) i32)
+(pair-c o-df n-df "adm_admf_decode" ((b c-ptr) (n u64) (ed c-ptr) (nm c-ptr) (out c-ptr)) i32)
+(pair-c o-slot n-slot "adm_admn_slot_header" ((b c-ptr) (n u64) (out c-ptr)) i32)
+(pair-c o-mi n-mi "adm_hc_parse_mountinfo_class" ((p c-ptr) (n u64) (maj u64) (min u64)) u32)
+
+;; ---- Memory ----
+
+;; Five guarded buffer ends: input, expected edition, expected name, output, output length.
+(type Mem (vec int))
+
+;; End of a 17-page buffer that a page without access follows.
+(def- guarded-end () -> int (!io !ffi !dyn)
+  (let* ((pg (c-page)) (p (c-mmap 0 (fx* 18 pg) 3 34 -1 0)))
+    (if (and (> p 0) (fx= (c-mprotect (+ p (fx* 17 pg)) pg 0) 0))
+      (+ p (fx* 17 pg))
+      (error "guard page"))))
+
+;; Copy s so that it ends at end; nil is NULL.
+(def- place ((end int) (s (? str))) -> int !ffi
+  (if (null s) 0
+    (let ((p (- end (len s)))) (if (fx> (len s) 0) (ffi-write-bytes p (len s) s) nil) p)))
+
+;; The one-byte string of byte c.
+(def- byte-str ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+
+;; One NUL byte, and the filler of untouched output.
+(def- nul () -> str (byte-str 0))
+(def- a5 () -> str (byte-str 165))
+
+;; Place s as a C string.
+(def- place-z ((end int) (s (? str))) -> int !ffi (place end (if (null s) nil (cat s (nul)))))
+
+;; n bytes of filler c.
+(def- fill ((c str) (n i64)) -> str
+  (cond
+    ((fx<= n 0) "")
+    ((fx= n 1) c)
+    (t (cat (fill c (fx/ n 2)) (fill c (fx- n (fx/ n 2)))))))
+
+;; The first 300 bytes of s.
+(def- brief ((s str)) -> str (if (fx> (len s) 300) (sub s 0 300) s))
+
+;; End the run with the case unless the reference result a equals the leaf's b; counts one comparison.
+(def- (same v) ((what str) (a v) (b v) (input str)) -> i64
+  (if (equal a b)
+    1
+    (error (cat "[FAIL] codec_s " what ": reference " (brief (format-sexp a)) ", leaf " (brief (format-sexp b)) " on " (str (len input)) " bytes: "
+                (hex input 0 "")))))
+
+;; Lowercase hex of up to 200 bytes of s.
+(def- hex ((s str) (i i64) (acc str)) -> str
+  (if (or (fx>= i (len s)) (fx>= i 200)) acc
+    (let ((c (char-code-at s i)) (d "0123456789abcdef"))
+      (hex s (fx+ i 1) (cat acc (sub d (fx/ c 16) (fx+ 1 (fx/ c 16))) (sub d (fxand c 15) (fx+ 1 (fxand c 15))))))))
+
+;; ---- Generators ----
+
+;; One step of a 31-bit generator; every run sees the same cases.
+(def- step ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; A number in 0..n-1 from the high bits of x.
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fxshr x 9) n))
+
+;; s with byte i set to c.
+(def- with-byte ((s str) (i i64) (c i64)) -> str (cat (sub s 0 i) (byte-str c) (sub s (fx+ i 1) (len s))))
+
+;; Bytes at the edges of every character class, and a few plain ones.
+(def- edges () -> str (cat (nul) (byte-str 1) "\t\r\n +,-./09:;@AZ[_`az{" (byte-str 127) (byte-str 128) (byte-str 255) "fgu1"))
+
+;; One of: s unchanged, a byte replaced, removed, inserted or doubled, or s cut short.
+(def- mutate ((s str) (x i64)) -> str
+  (let* ((n (len s)) (y (step x)) (i (if (fx= n 0) 0 (pick y n))) (e (edges)) (c (char-code-at e (pick (step y) (len e)))))
+    (cond
+      ((fx= n 0) (byte-str c))
+      (t (case (pick x 6)
+           ((0) s)
+           ((1 2) (with-byte s i c))
+           ((3) (cat (sub s 0 i) (sub s (fx+ i 1) n)))
+           ((4) (cat (sub s 0 i) (byte-str c) (sub s i n)))
+           (else (sub s 0 i)))))))
+
+;; Names and file names of every accepted form, near misses, and the length limits.
+(def- names () -> (vec str)
+  (vec "" "a" "Notes" "my_db-01" "+a+b" "+" "++" "a+" "+A" "." ".." "..." "a..b" "a.b:c-d_e" "unknown" "UNKNOWN" "Unknown1" "unKnown"
+       "unknowm" "0123456789abcdef" "0123456789abcdeF" "0123456789abcde" "0123456789abcdef0" "ed-0123456789abcdef" "ed-0123456789abcdeg"
+       "Ed-0123456789abcdef" "ed_0123456789abcdef" "manifest.0" "manifest.1" "manifest.2" "manifest.10" "manifest0" "genesis.adms" "genesis.admt"
+       "log-1.adml" "log-2.adml" "log-0.adml" "log-01.adml" "log-.adml" "log-12.admlx" "log-1152921504606846975.adml"
+       "log-1152921504606846976.adml" "log-9999999999999999999.adml" "log-18446744073709551617.adml" "log-1.adms" "log-" "log-007x" "log-x"
+       "seg-1-0.adms" "seg-12-0.adms" "seg-0-0.adms" "seg-01-0.adms" "seg-1-00.adms" "seg-1-01.adms" "seg-7-19.adms" "seg-1-0.adml" "seg--0.adms"
+       "seg-1-.adms" "seg-1-0-0.adms" "seg-1152921504606846975-0.adms" "seg-1152921504606846976-0.adms" "seg-1152921504606846975-1.adms"
+       "seg-1152921504606846975-123.adms" "seg-1152921504606846975-1234.adms" "seg-11529215046068469-1152921.adms" "seg-1152921504606846-11529215.adms" (cat "log-7" (fill "x" 59)) (cat "log-7" (fill "x" 60)) ".intent-failed-" ".intent-failed-unknown" ".intent-failed-b1"
+       ".intent-failed-b2" ".intent-failed-.." ".intent-failed" ".intent-failedxb1" "xintent-failed-b1" "8f14e45f-ceea-467a-9575-1b3a9c1f0d11"
+       (fill "a" 64) (fill "a" 65) (fill "A" 120) (fill "a" 120) (fill "a" 121) (fill "+a" 120) (fill "b" 128) (fill "b" 129)
+       (cat (fill "c" 119) "+d") (cat (fill "c" 119) "+de") (cat (fill "+c" 120) "d") (fill "e" 240) (fill "e" 241)
+       (cat ".intent-failed-" (fill "b" 128)) (cat ".intent-failed-" (fill "b" 129))))
+
+;; Case i: every name as is, then mutants of random names.
+(def- name-at ((i i64) (x i64)) -> str
+  (let* ((v (names)) (n (len v))) (if (fx< i n) (at v i) (mutate (at v (pick x n)) (step x)))))
+
+;; ---- Validators and names ----
+
+;; The one-string functions on s (nil = NULL).
+(def- check-string ((m Mem) (s (? str))) -> i64 (!io !ffi !dyn)
+  (let ((p (place-z (at m 0) s)) (k (or s "NULL")))
+    (same "edition_id_valid" (o-ed p) (n-ed p) k)
+    (same "edition_dir_valid" (o-dir p) (n-dir p) k)
+    (same "raw_name_valid" (o-raw p) (n-raw p) k)
+    (same "enc_name_valid" (o-enc p) (n-enc p) k)
+    (same "boot_id_valid" (o-boot p) (n-boot p) k)
+    (same "bridge_query_tag_valid" (o-tag p) (n-tag p) k)
+    (same "engine_file_name_valid" (o-file p) (n-file p) k)
+    (same "post_create_engine_file" (o-post p) (n-post p) k)
+    (same "bridge_validate_store_id" (o-sid p) (n-sid p) k)
+    (same "parse_seq_name log" (o-seq 0 p) (n-seq 0 p) k)
+    (same "parse_seq_name seg" (o-seq 1 p) (n-seq 1 p) k)
+    (same "parse_seq_name other" (o-seq 2 p) (n-seq 2 p) k)
+    12))
+
+;; Bytes of an output of n bytes after f ran on it with the filler A5h, as (result . bytes).
+(def- into ((m Mem) (n i64) (f (fn (int) i64))) -> (pair i64 str) (!ffi !dyn)
+  (let* ((p (place (at m 3) (fill (a5) n))) (r (funcall f p))) (cons r (if (fx= n 0) "" (ffi-read-str p n)))))
+
+;; encode_name and intent_failed_filename on s with an output of cap bytes.
+(def- check-writers ((m Mem) (s (? str)) (cap i64)) -> i64 (!io !ffi !dyn)
+  (let ((p (place-z (at m 0) s)) (k (cat (str cap) ":" (or s "NULL"))))
+    (same "encode_name" (into m cap (lambda ((q int)) (o-encode p q cap))) (into m cap (lambda ((q int)) (n-encode p q cap))) k)
+    (same "intent_failed_filename" (into m cap (lambda ((q int)) (o-mark t p q cap))) (into m cap (lambda ((q int)) (n-mark t p q cap))) k)
+    (same "intent_failed_filename unknown" (into m cap (lambda ((q int)) (o-mark nil p q cap))) (into m cap (lambda ((q int)) (n-mark nil p q cap))) k)
+    (same "encode_name NULL out" (o-encode p 0 cap) (n-encode p 0 cap) k)
+    (same "intent_failed_filename NULL out" (o-mark t p 0 cap) (n-mark t p 0 cap) k)
+    5))
+
+;; intent_failed_active for marker f and current boot b.
+(def- check-active ((m Mem) (f (? str)) (b (? str))) -> i64 (!io !ffi !dyn)
+  (let ((p (place-z (at m 0) f)) (q (place-z (at m 1) b)) (k (cat (or f "NULL") "|" (or b "NULL"))))
+    (same "intent_failed_active" (o-act p t q) (n-act p t q) k)
+    (same "intent_failed_active unknown" (o-act p nil q) (n-act p nil q) k)
+    2))
+
+;; Every string case i..n.
+(def- strings ((m Mem) (i i64) (n i64) (x i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= i n) acc
+    (let* ((s (name-at i x)) (y (step (step x))) (b (at (vec "b1" "b2" "unknown" "" s) (pick y 5)))
+           (cap (case (pick (step y) 5) ((0) 0) ((1) (len s)) ((2) (fx+ 1 (len s))) ((3) (fx+ 16 (len s))) (else 300))))
+      (strings m (fx+ i 1) n (step y)
+        (fx+ acc (fx+ (check-string m s)
+                      (fx+ (check-writers m s cap)
+                           (fx+ (check-active m s b) (check-active m (cat ".intent-failed-" s) b)))))))))
+
+;; encode_name at each capacity 0..300 for one name with capitals: only the exact size and more fit.
+(def- caps ((m Mem) (cap i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx> cap 300) acc (caps m (fx+ cap 1) (fx+ acc (check-writers m "Ab-Cd_9Z" cap)))))
+
+;; Every (mode, class) byte pair, with garbage above the low byte.
+(def- durs ((i i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= i 65536) acc
+    (let ((a (fx+ (fxshr i 8) 65280)) (b (fx+ (fxand i 255) 256)))
+      (durs (fx+ i 1) (fx+ acc (same "durability_valid" (o-dur a b) (n-dur a b) (str i)))))))
+
+;; ---- Records ----
+
+;; Little-endian w-byte v.
+(def- le ((v int) (w i64)) -> str (if (fx= w 0) "" (cat (byte-str (mod v 256)) (le (/ v 256) (fx- w 1)))))
+
+;; A C string field of n bytes: s, a NUL and filler. A string that does not fit leaves no NUL inside the field.
+(def- field ((s str) (n i64)) -> str (sub (cat s (nul) (fill "Z" n)) 0 n))
+
+;; AdmCreationRec, AdmDestroyRec or AdmWriteFailedRec (kind 0, 1, 2) with these fields and NUL padding.
+(def- rec-of ((kind i64) (a i64) (b i64) (hb int) (ed str) (nm str) (boot str)) -> str
+  (case kind
+    ((0) (cat (byte-str a) (byte-str b) "ZZZZZZ" (le hb 8) (field ed 17) (field nm 241) "ZZZZZZ"))
+    ((1) (cat (byte-str a) (byte-str b) (field ed 17) (field nm 241)))
+    (else (cat (byte-str a) (field boot 129) (field ed 17) (field nm 241)))))
+
+;; Heap budgets around both limits.
+(def- budgets () -> (vec int)
+  (vec 1 0 67108864 1152921504606846975 1152921504606846976 9223372036854775808 18446744073709551615 4294967296))
+
+;; Encode with function k (0..3 = ADMK, ADMT, ADMD, ADMF) of side nw into cap bytes: (rc . output and length bytes).
+(def- encode ((m Mem) (nw bool) (k i64) (p int) (cap i64)) -> (pair i64 str) !ffi
+  (let* ((q (place (at m 3) (fill (a5) cap))) (l (place (at m 4) (fill (a5) 8)))
+         (r (case k
+              ((0) (if nw (n-ek p q cap l) (o-ek p q cap l)))
+              ((1) (if nw (n-et p q cap l) (o-et p q cap l)))
+              ((2) (if nw (n-ee p q cap l) (o-ee p q cap l)))
+              (else (if nw (n-ef p q cap l) (o-ef p q cap l))))))
+    (cons r (cat (if (fx= cap 0) "" (ffi-read-str q cap)) (ffi-read-str l 8)))))
+
+;; Decode with function k of side nw: (rc . output struct bytes).
+(def- decode ((m Mem) (nw bool) (k i64) (p int) (n int) (ed int) (nm int)) -> (pair i64 str) !ffi
+  (let* ((sz (at (vec 280 280 260 388) k)) (q (place (at m 3) (fill (a5) sz)))
+         (r (case k
+              ((0) (if nw (n-dk p n ed nm q) (o-dk p n ed nm q)))
+              ((1) (if nw (n-dt p n ed nm q) (o-dt p n ed nm q)))
+              ((2) (if nw (n-dd p n ed nm q) (o-dd p n ed nm q)))
+              (else (if nw (n-df p n ed nm q) (o-df p n ed nm q))))))
+    (cons r (ffi-read-str q sz))))
+
+;; b with its last four bytes replaced by the CRC32C of the rest.
+(def- reseal ((b str)) -> str
+  (let ((n (fx- (len b) 4))) (if (fx< n 0) b (cat (sub b 0 n) (le (bytes-crc32c b 0 n) 4)))))
+
+;; Compare both decoders on b against the expected strings.
+(def- check-decode ((m Mem) (k i64) (b (? str)) (ed (? str)) (nm (? str))) -> i64 (!io !ffi !dyn)
+  (let ((p (place (at m 0) b)) (e (place-z (at m 1) ed)) (n (place-z (at m 2) nm)) (l (if (null b) 60 (len b))))
+    (same (cat "decode " (str k)) (decode m nil k p l e n) (decode m t k p l e n) (or b "NULL"))))
+
+;; One record case: encode at three capacities, then decode the good record and three damaged ones, most of them resealed.
+(def- record ((m Mem) (x i64)) -> i64 (!io !ffi !dyn)
+  (let* ((k (pick x 4)) (x1 (step x)) (x2 (step x1)) (x3 (step x2)) (x4 (step x3)) (x5 (step x4))
+         (ed (if (fx= (pick x1 8) 0) (mutate "0123456789abcdef" x2) "0123456789abcdef"))
+         (nm (if (fx= (pick x2 4) 0) (mutate (at (names) (pick x3 (len (names)))) x4)
+               (at (vec "notes" "+my_db-7" (fill "+z" 120) (fill "q" 120) "a") (pick x3 5))))
+         (boot (if (fx= (pick x4 3) 0) (name-at (pick x5 90) x5) (at (vec "b1" "" (fill "b" 128)) (pick x5 3))))
+         (mode (pick x5 4)) (cls (pick (step x5) 4)) (hb (at (budgets) (if (fx= (pick x3 3) 0) (pick x5 8) 0)))
+         (r (rec-of (at (vec 0 0 1 2) k) (if (fx= k 3) (at (vec 0 1 1 255) mode) mode) cls hb ed nm boot))
+         (p (place (at m 0) r))
+         (full (encode m nil k p 420))
+         (n (if (fx= (car full) 0) (bytes-u32-at (cdr full) 420) 50)))
+    (same (cat "encode " (str k)) full (encode m t k p 420) r)
+    (same (cat "encode exact " (str k)) (encode m nil k p n) (encode m t k p n) r)
+    (same (cat "encode short " (str k)) (encode m nil k p (fx- n 1)) (encode m t k p (fx- n 1)) r)
+    (if (not (fx= (car full) 0)) 3
+      (let* ((b (sub (cdr full) 0 n)) (z (step (step x5))) (bad (mutate b z)) (bad2 (mutate bad (step z))) (low (with-byte b (pick z 40) (pick x5 4))))
+        (check-decode m k b ed nm)
+        (check-decode m k bad ed nm)
+        (check-decode m k (reseal bad) ed nm)
+        (check-decode m k (reseal bad2) ed nm)
+        (check-decode m k (reseal low) ed nm)
+        (check-decode m (fxxor k 1) b ed nm)
+        (check-decode m k b (mutate ed z) nm)
+        (check-decode m k b ed (mutate nm z))
+        (if (fx= k 3) (check-decode m k (reseal (with-byte (with-byte b 14 (pick z 6)) 8 (pick x5 3))) ed nm) 1)
+        12))))
+
+;; A sealed record of kind k from raw parts, valid or not, with the stated name and boot lengths.
+(def- raw-rec ((k i64) (head str) (hb int) (nl i64) (bl i64) (ed str) (nm str) (boot str)) -> str
+  (reseal (cat (at (vec "ADMK" "ADMT" "ADMD" "ADMF") k) (le 1 4) head (if (fx< k 2) (le hb 8) "") (le nl 2) (if (fx= k 3) (le bl 2) "")
+               ed nm (if (fx= k 3) boot "") "crc!")))
+
+;; Decode raw records whose edition, name and boot id are the i-th string against expectations equal to them, so only
+;; the validity rules can reject; then against other valid strings of the same length.
+(def- raw-strings ((m Mem) (i i64) (x i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= i 1200) acc
+    (let* ((s (name-at i x)) (y (step (step (step x)))) (ed "0123456789abcdef") (k (fxmod i 4)) (hd (if (fx= k 3) (cat (byte-str 1) (fill (nul) 3)) (cat (byte-str 1) (byte-str 1) (fill (nul) 2)))))
+      (check-decode m k (raw-rec k hd 7 (len s) 2 ed s "b1") ed s)
+      (check-decode m k (raw-rec k hd 7 5 2 (field s 16) "notes" "b1") (field s 16) "notes")
+      (check-decode m 3 (raw-rec 3 (cat (byte-str (pick x 2)) (fill (nul) 3)) 0 5 (len s) ed "notes" s) ed "notes")
+      (check-decode m k (raw-rec k hd 7 5 2 ed "notes" "b1") "0123456789abcdee" "notes")
+      (check-decode m k (raw-rec k hd 7 5 2 ed "notes" "b1") ed "notez")
+      (raw-strings m (fx+ i 1) y (fx+ acc 5)))))
+
+;; Encode and decode kind k with every budget and every mode and class 0..3.
+(def- raw-limits ((m Mem) (k i64) (i i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (cond
+    ((fx>= k 4) acc)
+    ((fx>= i 128) (raw-limits m (fx+ k 1) 0 acc))
+    (t (let* ((hb (at (budgets) (fx/ i 16))) (a (fxand i 3)) (b (fxand (fxshr i 2) 3)) (ed "0123456789abcdef")
+              (p (place (at m 0) (rec-of (at (vec 0 0 1 2) k) a b hb ed "notes" (if (fx= a 0) "" "b1")))))
+         (same (cat "encode limits " (str k)) (encode m nil k p 420) (encode m t k p 420) (str i))
+         (check-decode m k (raw-rec k (cat (byte-str a) (byte-str (if (fx= k 3) 0 b)) (fill (nul) 2)) hb 5 2 ed "notes" "b1") ed "notes")
+         (check-decode m k (raw-rec k (cat (byte-str a) (byte-str (if (fx= k 3) 0 b)) (byte-str (fxand i 1)) (byte-str (fxand (fxshr i 1) 1))) hb 5 0 ed "notes" "") ed "notes")
+         (raw-limits m k (fx+ i 1) (fx+ acc 3))))))
+
+;; Random record cases i..n.
+(def- records ((m Mem) (i i64) (n i64) (x i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= i n) acc (records m (fx+ i 1) n (step (step (step x))) (fx+ acc (record m x)))))
+
+;; NULL in every pointer position of the record functions, and lengths a size_t cannot really have.
+(def- record-nulls ((m Mem) (k i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= k 4) acc
+    (let* ((r (rec-of (at (vec 0 0 1 2) k) 1 1 1 "0123456789abcdef" "notes" "b1")) (p (place (at m 0) r))
+           (f (encode m nil k p 420)) (n (bytes-u32-at (cdr f) 420)) (b (sub (cdr f) 0 n))
+           (ends (lambda ((nw bool)) (case k ((0) (if nw (vec (n-ek 0 p 9 p) (n-ek p 0 420 p) (n-ek p p 420 0)) (vec (o-ek 0 p 9 p) (o-ek p 0 420 p) (o-ek p p 420 0))))
+                                  ((1) (if nw (vec (n-et 0 p 9 p) (n-et p 0 420 p) (n-et p p 420 0)) (vec (o-et 0 p 9 p) (o-et p 0 420 p) (o-et p p 420 0))))
+                                  ((2) (if nw (vec (n-ee 0 p 9 p) (n-ee p 0 420 p) (n-ee p p 420 0)) (vec (o-ee 0 p 9 p) (o-ee p 0 420 p) (o-ee p p 420 0))))
+                                  (else (if nw (vec (n-ef 0 p 9 p) (n-ef p 0 420 p) (n-ef p p 420 0)) (vec (o-ef 0 p 9 p) (o-ef p 0 420 p) (o-ef p p 420 0))))))))
+      (same "encode NULL" (funcall ends nil) (funcall ends t) r)
+      (check-decode m k nil "0123456789abcdef" "notes")
+      (check-decode m k b nil "notes")
+      (check-decode m k b "0123456789abcdef" nil)
+      (let ((q (place (at m 0) b)) (e (place-z (at m 1) "0123456789abcdef")) (z (place-z (at m 2) "notes")))
+        (same "decode huge length" (decode m nil k q 18446744073709551615 e z) (decode m t k q 18446744073709551615 e z) b)
+        (same "decode NULL out"
+              (case k ((0) (o-dk q n e z 0)) ((1) (o-dt q n e z 0)) ((2) (o-dd q n e z 0)) (else (o-df q n e z 0)))
+              (case k ((0) (n-dk q n e z 0)) ((1) (n-dt q n e z 0)) ((2) (n-dd q n e z 0)) (else (n-df q n e z 0))) b))
+      (record-nulls m (fx+ k 1) (fx+ acc 6)))))
+
+;; ---- ADMN slot header ----
+
+;; Both header parsers on b.
+(def- check-slot ((m Mem) (b (? str)) (n i64)) -> i64 (!io !ffi !dyn)
+  (let ((p (place (at m 0) b)))
+    (same "admn_slot_header" (into m 24 (lambda ((q int)) (o-slot p n q))) (into m 24 (lambda ((q int)) (n-slot p n q)))
+          (if (null b) "NULL" (sub b 0 (if (fx< (len b) 40) (len b) 40))))))
+
+;; A 64 KiB slot with these header fields.
+(def- slot-of ((gen int) (mode i64) (cls i64) (hb int)) -> str
+  (reseal (cat "ADMN" (le 1 4) (le gen 8) (byte-str mode) (byte-str cls) (byte-str 7) (byte-str 9) (le hb 8) (fill (nul) 65508))))
+
+;; Slots with every mode and class 0..3, budgets and generations at the limits, and damaged headers.
+(def- slots ((m Mem) (i i64) (x i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= i 200) acc
+    (let* ((v (budgets)) (b (slot-of (if (fx< i 16) 1 (at v (pick x 8))) (pick (fxshl i 9) 4) (fx/ (fxmod i 16) 4) (at v (pick (step x) 8)))))
+      (check-slot m b 65536)
+      (check-slot m (with-byte b (pick x 40) (pick (step x) 256)) 65536)
+      (check-slot m (reseal (with-byte b (pick x 40) (pick (step x) 4))) 65536)
+      (check-slot m (with-byte b (fx+ 40 (pick (step x) 65490)) 1) 65536)
+      (slots m (fx+ i 1) (step (step x)) (fx+ acc 4)))))
+
+;; ---- Overlapping buffers and sizes past 2^63 ----
+
+;; Run f on the address of image img and return (result . the image afterwards).
+(def- on-image ((m Mem) (img str) (f (fn (int) i64))) -> (pair i64 str) (!ffi !dyn)
+  (let* ((p (place (at m 0) img)) (r (funcall f p))) (cons r (ffi-read-str p (len img)))))
+
+;; Encode or decode at raw addresses with function k of side nw.
+(def- enc-at ((nw bool) (k i64) (p int) (q int) (cap int) (l int)) -> i64 !ffi
+  (case k
+    ((0) (if nw (n-ek p q cap l) (o-ek p q cap l)))
+    ((1) (if nw (n-et p q cap l) (o-et p q cap l)))
+    ((2) (if nw (n-ee p q cap l) (o-ee p q cap l)))
+    (else (if nw (n-ef p q cap l) (o-ef p q cap l)))))
+(def- dec-at ((nw bool) (k i64) (p int) (n int) (ed int) (nm int) (q int)) -> i64 !ffi
+  (case k
+    ((0) (if nw (n-dk p n ed nm q) (o-dk p n ed nm q)))
+    ((1) (if nw (n-dt p n ed nm q) (o-dt p n ed nm q)))
+    ((2) (if nw (n-dd p n ed nm q) (o-dd p n ed nm q)))
+    (else (if nw (n-df p n ed nm q) (o-df p n ed nm q)))))
+
+;; The input at offset 450 of a filled image and the output d bytes from it: both codecs must leave the same image. The
+;; record kinds also run with the length going into the input struct, and with the expected strings inside the output.
+(def- overlap ((m Mem) (k i64) (d i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx> d 420) (if (fx= k 3) acc (overlap m (fx+ k 1) -420 acc))
+    (let* ((img (lambda ((s str)) (cat (fill (a5) 450) s (fill (a5) (fx- 1300 (fx+ 450 (len s)))))))
+           (raw (cat (fill "aB" 30) "zZZ" (nul))) (id (cat "8f14e45f-ceea-467a-9575-1b3a9c1f0d11" (nul))) (out (fx+ 450 d))
+           (r (rec-of (at (vec 0 0 1 2) k) 1 1 (* 77 4294967299) "0123456789abcdef" (fill "+q" 70) "b1:7"))
+           (full (encode m nil k (place (at m 0) r) 420)) (b (sub (cdr full) 0 (bytes-u32-at (cdr full) 420)))
+           (l (at m 4)) (ed (at (vec 16 16 2 130) k)) (nm (at (vec 33 33 19 147) k)))
+      (same "encode_name overlap" (on-image m (funcall img raw) (lambda ((p int)) (o-encode (+ p 450) (+ p out) 200)))
+            (on-image m (funcall img raw) (lambda ((p int)) (n-encode (+ p 450) (+ p out) 200))) (str d))
+      (same "intent_failed_filename overlap" (on-image m (funcall img id) (lambda ((p int)) (o-mark t (+ p 450) (+ p out) 200)))
+            (on-image m (funcall img id) (lambda ((p int)) (n-mark t (+ p 450) (+ p out) 200))) (str d))
+      (same "encode overlap" (on-image m (funcall img r) (lambda ((p int)) (enc-at nil k (+ p 450) (+ p out) 420 (- l 8))))
+            (on-image m (funcall img r) (lambda ((p int)) (enc-at t k (+ p 450) (+ p out) 420 (- l 8)))) (str d))
+      (same "encode length into input" (on-image m (funcall img r) (lambda ((p int)) (enc-at nil k (+ p 450) (+ p out) 420 (+ p 458))))
+            (on-image m (funcall img r) (lambda ((p int)) (enc-at t k (+ p 450) (+ p out) 420 (+ p 458)))) (str d))
+      (let ((e (place-z (at m 1) "0123456789abcdef")) (z (place-z (at m 2) (fill "+q" 70))) (n (len b)))
+        (same "decode overlap" (on-image m (funcall img b) (lambda ((p int)) (dec-at nil k (+ p 450) n e z (+ p out))))
+              (on-image m (funcall img b) (lambda ((p int)) (dec-at t k (+ p 450) n e z (+ p out)))) (str d)))
+      (let ((q (place (at m 1) b)) (n (len b)))
+        (same "decode expected strings in output"
+              (on-image m (funcall img r) (lambda ((p int)) (dec-at nil k q n (+ p 450 ed) (+ p 450 nm) (+ p out))))
+              (on-image m (funcall img r) (lambda ((p int)) (dec-at t k q n (+ p 450 ed) (+ p 450 nm) (+ p out)))) (str d)))
+      (overlap m k (fx+ d 1) (fx+ acc 6)))))
+
+;; The slot header written over the slot b it came from, which holds generation 5, mode 1, class 2 and budget 99. The
+;; reference reads fields after its first writes here, so this checks the exact bytes instead.
+(def- slot-overlap ((m Mem) (b str) (d i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx> d 40) acc
+    (let ((want (cat (sub b 0 d) (le 5 8) (le 513 2) (sub b (fx+ d 10) (fx+ d 16)) (le 99 8) (sub b (fx+ d 24) 65536))))
+      (same "admn_slot_header overlap" (cons 0 want) (on-image m b (lambda ((p int)) (n-slot p 65536 (+ p d)))) (str d))
+      (slot-overlap m b (fx+ d 1) (fx+ acc 1)))))
+
+;; An output size of 2^63 - 1 works as before. From 2^63 up every writer refuses and writes nothing.
+(def- huge-caps ((m Mem) (k i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= k 4) acc
+    (let* ((q (place (at m 3) (fill (a5) 420))) (l (place (at m 4) (fill (a5) 8))) (nm (place-z (at m 1) "aB")) (big 9223372036854775807)
+           (p (place (at m 0) (rec-of (at (vec 0 0 1 2) k) 1 1 7 "0123456789abcdef" "notes" "b1")))
+           (none (vec -1 -1 -1 -1 -1 -1)))
+      (same "size 2^63" none (vec (n-encode nm q 9223372036854775808) (n-mark t nm q 9223372036854775808) (n-mark nil 0 q 9223372036854775808)
+                                  (enc-at t k p q 9223372036854775808 l) (enc-at t k p q 18446744073709551615 l) (n-encode nm q 18446744073709551615)) (str k))
+      (same "size 2^63 leaves the output alone" (cat (fill (a5) 420) (fill (a5) 8)) (cat (ffi-read-str q 420) (ffi-read-str l 8)) (str k))
+      (same "size 2^63 - 1" (vec (o-encode nm q big) (o-mark t nm q big) (enc-at nil k p q big l)) (vec (n-encode nm q big) (n-mark t nm q big) (enc-at t k p q big l)) (str k))
+      (huge-caps m (fx+ k 1) (fx+ acc 3)))))
+
+;; ---- Mount table ----
+
+;; Pieces of a mount line, each list mixing accepted forms with near misses.
+(def- devs () -> (vec str)
+  (vec "8:1" "8:1" "8:1" "8:1" "8:1" "8:1" "8:1" "8:1" "8:1" "8:1" "8:1" "8:1" "8:2" "259:0" "08:1" "8:01" "8:" ":1" "8" "8:1:1" "18:1" "8:11" "x:1" "1152921504606846975:0" "1152921504606846976:0"))
+(def- types () -> (vec str) (vec "ext4" "ext4" "f2fs" "f2fs" "ext3" "ext" "ext44" "f2f" "xfs" "overlay" "EXT4"))
+(def- opts () -> (vec str)
+  (vec "rw" "rw,relatime" "rw,nobarrier" "nobarrier" "barrier=0" "barrier=1,rw" "rw,barrier=0,x" "nobarriers" "xnobarrier" "rw,fsync_mode=posix"
+       "fsync_mode=strict" "fsync_mode=nobarrier" "fsync_mode=posix,checkpoint=disable" "fsync_mode=strict,checkpoint=disable:10%,rw"
+       "fsync_mode=strict,checkpoint=disabled" "checkpoint=enable,fsync_mode=posix" "nobarrier:1" "fsync_mode=posix:1" "," "rw,,fsync_mode=posix," "fsync_mode=posi"
+       "fsync_mode=stricx" "fsync_mode=ptrict" "checkpoint=dixable" "barriex=0" "fsync_moxe=strict" "fsync_mode=strict,checkpoixt=disable" "fsync_mode=strict,checkpoinx=disable"))
+
+;; One mount line without its newline; some lack fields or the separator, some are padded past the 2 KiB line limit.
+(def- mount-line ((x i64)) -> str
+  (let* ((x1 (step x)) (x2 (step x1)) (x3 (step x2)) (x4 (step x3)) (x5 (step x4))
+         (d (at (devs) (pick x1 (len (devs))))) (o (at (opts) (pick x2 (len (opts))))) (u (at (opts) (pick x3 (len (opts)))))
+         (sep (at (vec " - " " - " " - " " shared:1 master:2 - " " " " -- " "  -  ") (pick x4 7)))
+         (pad (at (vec "" "" "" "" (fill "p" 1980) (fill "p" 2010) (fill "p" (fx+ 1960 (pick x5 80)))) (pick x5 7)))
+         (l (cat "36 35 " d " / /mnt" pad " " o sep (at (types) (pick x5 (len (types)))) " /dev/root " u)))
+    (case (pick x 12)
+      ((0) (sub l 0 (pick x5 (fx+ 1 (len l)))))
+      ((1) (mutate l x5))
+      ((2) "")
+      (else l))))
+
+;; A mount table of n lines.
+(def- mounts ((n i64) (x i64) (acc str)) -> str
+  (if (fx= n 0) acc (mounts (fx- n 1) (step (step x)) (cat acc (mount-line x) "\n"))))
+
+;; Both parsers on table s for device a:b.
+(def- check-mounts ((m Mem) (s (? str)) (a int) (b int)) -> i64 (!io !ffi !dyn)
+  (let ((p (place (at m 0) s)) (n (if (null s) 9 (len s))))
+    (same (cat "parse_mountinfo_class " (str a) ":" (str b)) (o-mi p n a b) (n-mi p n a b) (or s "NULL"))))
+
+;; Random tables i..n, each also cut short, with one byte changed, and for devices that cannot match.
+(def- tables ((m Mem) (i i64) (n i64) (x i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= i n) acc
+    (let* ((s (mounts (fx+ 1 (pick x 3)) (step x) "")) (y (step (step (step x)))))
+      (check-mounts m s 8 1)
+      (check-mounts m s 1152921504606846975 0)
+      (check-mounts m s 1152921504606846976 0)
+      (check-mounts m (mutate s y) 8 1)
+      (check-mounts m (sub s 0 (fx- (len s) 1)) 8 1)
+      (tables m (fx+ i 1) n (step y) (fx+ acc 5)))))
+
+;; Device numbers at the limit of 60 bits, on a table that names them.
+(def- device-limits ((m Mem)) -> i64 (!io !ffi !dyn)
+  (let* ((line (lambda ((d str)) (cat "36 35 " d " / /m rw - ext4 /dev/x rw\n"))) (u "1152921504606846975") (v "1152921504606846976")
+         (s (cat (funcall line (cat u ":0")) (funcall line (cat "0:" u)) (funcall line (cat v ":1")) (funcall line (cat "1:" v)))))
+    (check-mounts m s 1152921504606846975 0)
+    (check-mounts m s 0 1152921504606846975)
+    (check-mounts m s 1152921504606846976 1)
+    (check-mounts m s 1 1152921504606846976)
+    4))
+
+;; The 4 MiB text limit and the 256 MiB checksum limit, in one mapping of zero pages that starts with one good mount
+;; line and has newlines up to just past the text limit.
+(def- big-spans ((hw bool)) -> i64 (!io !ffi !dyn)
+  (let* ((line "36 35 8:1 / /m rw - ext4 /dev/x rw\n") (p (c-mmap 0 268439552 3 16418 -1 0)) (n (fx- 4194305 (len line))))
+    (ffi-write-bytes p (len line) line)
+    (ffi-write-bytes (+ p (len line)) n (fill "\n" n))
+    (same "text of 4 MiB" (vec (o-mi p 4194304 8 1) (o-mi p 4194305 8 1)) (vec (n-mi p 4194304 8 1) (n-mi p 4194305 8 1)) "")
+    (same "text of 4 MiB is accepted" 2 (n-mi p 4194304 8 1) "")
+    (if hw (fx+ (fx+ 2 (same "crc over 256 MiB" (vec (o-crc p 268435459) (o-crcs 9 p 268439552)) (vec (n-crc p 268435459) (n-crcs 9 p 268439552)) "")) (same "crc of 256 MiB" (vec (o-crc1 p 268435456) (o-crcu 9 p 268435456)) (vec (n-crc1 p 268435456) (n-crcu 9 p 268435456)) "")) 2)))
+
+;; How many of the first n tables the reference calls power-safe: the generator must reach both answers.
+(def- safe-tables ((m Mem) (i i64) (n i64) (x i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx>= i n) acc
+    (let* ((s (mounts (fx+ 1 (pick x 3)) (step x) "")) (p (place (at m 0) s)))
+      (safe-tables m (fx+ i 1) n (step (step (step (step x)))) (fx+ acc (if (fx= (o-mi p (len s) 8 1) 2) 1 0))))))
+
+;; ---- CRC32C ----
+
+;; Every checksum function on s, and its continuation from seed.
+(def- check-crc ((m Mem) (s str) (seed i64)) -> i64 (!io !ffi !dyn)
+  (let ((p (place (at m 0) s)) (n (len s)))
+    (same "crc32c_hw pure" (bytes-crc32c s 0 n) (n-crc1 p n) s)
+    (same "crc32c_hw" (o-crc1 p n) (n-crc1 p n) s)
+    (same "crc32c_update_hw" (o-crcu seed p n) (n-crcu seed p n) s)
+    (same "crc32c" (o-crc p n) (n-crc p n) s)
+    (same "crc32c_update" (o-crcs seed p n) (n-crcs seed p n) s)
+    5))
+
+;; Lengths 0..n of a non-repeating pattern.
+(def- crcs ((m Mem) (s str) (i i64) (n i64) (x i64) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (fx> i n) acc (crcs m s (fx+ i 1) n (step x) (fx+ acc (check-crc m (sub s 0 i) (fx* 2 x))))))
+
+;; n pseudo-random bytes.
+(def- noise ((n i64) (x i64) (sb !strbuf)) -> str
+  (if (fx= n 0) (strbuf-to-str sb) (noise (fx- n 1) (step x) (strbuf-push-byte! sb (pick x 256)))))
+
+;; NULL, negative and oversized spans, which must not be read.
+(def- crc-edges ((m Mem)) -> i64 (!io !ffi !dyn)
+  (let ((p (place (at m 0) "abc")))
+    (same "crc NULL" (vec (o-crc1 0 0) (o-crc1 0 5) (o-crcu 7 0 0) (o-crcu 7 0 5) (o-crc 0 5) (o-crcs 7 0 5))
+          (vec (n-crc1 0 0) (n-crc1 0 5) (n-crcu 7 0 0) (n-crcu 7 0 5) (n-crc 0 5) (n-crcs 7 0 5)) "")
+    (same "crc bad length" (vec (o-crc1 p -1) (o-crc1 p 268435457) (o-crcu 7 p -1) (o-crcu 7 p 268435457))
+          (vec (n-crc1 p -1) (n-crc1 p 268435457) (n-crcu 7 p -1) (n-crcu 7 p 268435457)) "")
+    2))
+
+;; 20 checksums of the 64 KiB at p with the one-shot or the continuing entry point.
+(def- crc-loop ((p int) (one bool) (i i64)) -> i64 !ffi
+  (if (fx= i 0) 0 (progn (if one (n-crc1 p 65536) (n-crcu 1 p 65536)) (crc-loop p one (fx- i 1)))))
+
+;; Shortest time in ns of i runs.
+(def- crc-time ((p int) (one bool) (i i64) (best i64)) -> i64 (!io !ffi)
+  (if (fx= i 0) best
+    (let* ((a (sys-time-ns)) (_ (crc-loop p one 20)) (d (fx- (sys-time-ns) a)))
+      (crc-time p one (fx- i 1) (if (fx< d best) d best)))))
+
+;; The tables must be the default, and adm_codec_s_cpu must select the instructions, which are more than twice as fast,
+;; and the tables again. This runs before anything else calls adm_codec_s_cpu.
+(def- check-select ((m Mem) (one bool)) -> i64 (!io !ffi)
+  (let* ((p (place (at m 0) (noise 65536 5 (strbuf-new 65536)))) (top 1000000000) (start (crc-time p one 5 top))
+         (_ (n-cpu 1)) (hw (crc-time p one 5 top)) (_1 (n-cpu 0)) (sw (crc-time p one 5 top)))
+    (if (and (fx> start (fx* 2 hw)) (fx> sw (fx* 2 hw))) 1
+      (error (cat "[FAIL] codec_s CRC selection: default " (str start) " ns, instructions " (str hw) " ns, tables " (str sw) " ns")))))
+
+;; All checksum cases on one CPU setting.
+(def- crc-all ((m Mem) (hw i64)) -> i64 (!io !ffi !dyn)
+  (n-cpu hw)
+  (let ((s (noise 65536 99 (strbuf-new 65536))))
+    (fx+ (crcs m s 0 400 77 0) (fx+ (check-crc m s 4294967295) (fx+ (check-crc m (sub s 1 4097) 1) (crc-edges m))))))
+
+;; Run everything and print the number of comparisons.
+(def xa-cli-main () -> i64 (!io !ffi !dyn)
+  (let* ((hw (equal (nth 1 (sys-argv)) "1"))
+         (m (vec (guarded-end) (guarded-end) (guarded-end) (guarded-end) (guarded-end)))
+         (sel (if hw (fx+ (check-select m t) (check-select m nil)) 0))
+         (c0 (fx+ sel (crc-all m 0)))
+         (c1 (if hw (crc-all m 1) 0))
+         (a (strings m 0 6000 20261227 0))
+         (n (fx+ (check-string m nil) (fx+ (check-writers m nil 40) (fx+ (check-active m nil "b1") (check-active m ".intent-failed-b1" nil)))))
+         (b (caps m 0 0))
+         (d (durs 0 0))
+         (r (records m 0 6000 424242 0))
+         (rn (fx+ (record-nulls m 0 0) (fx+ (raw-strings m 0 8080 0) (fx+ (raw-limits m 0 0 0) (fx+ (overlap m 0 -420 0) (fx+ (slot-overlap m (slot-of 5 1 2 99) 0 0) (huge-caps m 0 0)))))))
+         (s (fx+ (slots m 0 5 0) (fx+ (check-slot m nil 65536) (check-slot m (fill "x" 65535) 65535))))
+         (safe (safe-tables m 0 3000 31337 0))
+         (mt (fx+ (tables m 0 3000 31337 0) (fx+ (check-mounts m nil 8 1) (fx+ (check-mounts m "" 8 1) (fx+ (device-limits m) (big-spans hw)))))))
+    (n-cpu 0)
+    (if (or (fx< safe 50) (fx> safe 2900))
+      (progn (print (cat "[FAIL] codec_s mount generator: " (str safe) " of 3000 tables are power-safe")) 1)
+      (progn
+        (print (cat "[PASS] codec_s: " (str (fx+ c0 (fx+ c1 (fx+ a (fx+ n (fx+ b (fx+ d (fx+ r (fx+ rn (fx+ s mt)))))))))) " comparisons, hw_crc=" (if hw "1" "0")))
+        0))))

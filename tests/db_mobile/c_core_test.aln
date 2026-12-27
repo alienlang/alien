@@ -199,10 +199,6 @@
          (rc (sh/exec-cmd (list cc "-std=c11" "-O1" "-Werror" flag src "-o" bin) "")))
     (if (fx= (at rc 0) 0) (list flag) nil)))
 
-;; True iff obj defines interned symbols or quoted constants, which link a 64K-bucket symbol-table walk into its init.
-(def- has-const-globals-p ((obj str)) -> bool !fs-ro
-  (let ((raw (read-file obj))) (or (s/contains raw "xsym_") (s/contains raw "xq_"))))
-
 ;; Compile each Typed Alien-S module in ms for host target tgt into wd; return nil on success else first stderr.
 (def- compile-alien-s-all ((alien-bin str) (root str) (wd str) (tgt str) (ms (list (vec str)))) -> (? str) !exec
   (if (null ms)
@@ -213,23 +209,16 @@
                                   "--out-obj" (sh/path-join wd (at m 2))) "")))
       (if (fx= (at rc 0) 0) (compile-alien-s-all alien-bin root wd tgt (cdr ms)) (at rc 2)))))
 
-;; Compile host_codec_native.aln plus Typed Alien-S adm_{core,store,store_posix}_leaf_s.aln and ext adm_core_s.aln
+;; Compile the shipped host codec ext adm_codec_s.als plus adm_{core,store,store_posix}_leaf_s.aln and ext adm_core_s.aln
 ;; into wd once for all C11 links.
 (def- build-host-codec-obj ((root str) (wd str)) -> (? str) (!io !fs-ro !exec)
   (let* ((alien-bin (sh/path-join root "build/alien"))
-         (lib-dir (sh/path-join root "lib"))
          (tgt (native/host-alien-target))
-         (hc-obj (sh/path-join wd "host_codec_native.o"))
-         (hc-src (sh/path-join root "lib/db_mobile/host_codec_native.aln"))
-         (rc1 (sh/exec-cmd (list alien-bin "--target" tgt "--strict-types" "--strict-c-abi"
-                                 "-O2" "--lib" "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
-                                 "--file" hc-src "--out-obj" hc-obj) ""))
+         (hc-obj (sh/path-join wd "adm_codec_s.o"))
+         (rc1 (sh/exec-cmd (list alien-bin "--hidden" "--target" tgt "-O2" "--allow-static-mut" "--allow-crc32" "--verify-ir"
+                                 "--file" (sh/path-join root "ext/db_mobile/core/adm_codec_s.als") "--out-obj" hc-obj) ""))
          (err (if (fx= (at rc1 0) 0) (compile-alien-s-all alien-bin root wd tgt (alien-s-modules)) (at rc1 2))))
-    (cond
-      ((not (null err))
-       (progn (print-err (cat "[FAIL] host_codec/adm_*_leaf_s/adm_core_s compile: " err)) nil))
-      ((has-const-globals-p hc-obj) (print-err "[FAIL] host codec interns symbols or quotes") nil)
-      (t hc-obj))))
+    (if (null err) hc-obj (progn (print-err (cat "[FAIL] adm_codec_s/adm_*_leaf_s/adm_core_s compile: " err)) nil))))
 
 ;; Build a C11 binary and run it with exec-pass-check; returns 0 on PASS else 1.
 (def- c11-link-run ((cmd (list str)) (env (list (pair str str))) (argv (list str))
@@ -1590,7 +1579,7 @@
          (_ (write-file drv-c (string-join parts "")))
          (inputs (list drv-c (sh/path-join core-dir "adm_store_posix.c")
                        (sh/path-join wd "adm_core_leaf_s.o") (sh/path-join wd "adm_store_leaf_s.o")
-                       (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "host_codec_native.o")))
+                       (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "adm_codec_s.o")))
          (cmd (append (c11-cmd cc core-dir (list "-O2") nil) (append inputs (list "-lpthread" "-o" drv-exe)))))
     (c11-link-run cmd nil (list drv-exe wd) "adm_leaf_s unit build" "adm_leaf_s unit run"
                   "[PASS] adm_{core,store}_leaf_s unit" "")))
@@ -1606,7 +1595,7 @@
              (so (sh/path-join wd "libadm_leaf_vis.so"))
              (inputs (append (list (sh/path-join core-dir "adm_store_posix.c")
                                    (sh/path-join core-dir "adm_core.c"))
-                             (append (leaf-objs wd) (list (sh/path-join wd "host_codec_native.o")))))
+                             (append (leaf-objs wd) (list (sh/path-join wd "adm_codec_s.o")))))
              (rc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-DADM_NO_NATIVE_ENGINE"
                                             (cat "-I" core-dir))
                                       (append inputs (list "-lpthread" "-o" so))) "")))
@@ -1773,7 +1762,7 @@
          (_ (write-file drv-c (cat (w6a-r3-cabi-src-a) (w6a-ckpt-rb-src) (cs/vec-export-probe) (w6a-r3-cabi-main))))
          (inputs (append (list drv-c (sh/path-join core-dir "adm_store_posix.c")
                                (sh/path-join wd "profile_full_native.o"))
-                         (append (leaf-objs wd) (list (sh/path-join wd "host_codec_native.o")))))
+                         (append (leaf-objs wd) (list (sh/path-join wd "adm_codec_s.o")))))
          (rc (sh/exec-cmd (append (c11-cmd cc core-dir (list "-O2") nil)
                                   (append inputs (list "-lpthread" "-lm" "-o" drv-exe))) "")))
     (if (not (fx= (at rc 0) 0))

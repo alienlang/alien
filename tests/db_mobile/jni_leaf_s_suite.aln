@@ -361,8 +361,8 @@
         (count-exports (cdr lines) jni other)))))
 
 ;; Check the captured production build object by object. Removing --function-sections from the engine alone
-;; grows the core library by about 68 KB while the flag still appears beside the host codec, so each Alien
-;; object has to name .text.<fn> sections itself. The recorded calls hold one argument per line and
+;; grows the core library by about 68 KB, so the object has to name .text.<fn> sections itself. The host codec
+;; object must not bring a second Alien runtime. The recorded calls hold one argument per line and
 ;; linker_args expands -Wl lists and -Xlinker pairs, so --gc-sections-typo, a later cancellation hiding in
 ;; -Wl,-O1,--no-gc-sections, or a second version script all fail here. The C compiles in its own calls, so
 ;; the core call carries the section flags and the link call carries collection and the script.
@@ -370,11 +370,13 @@
   (let* ((objs (sh/path-join wd "captured_objs"))
          (log-p (sh/path-join wd "captured_tools.log"))
          (calls (la/arg-calls (s/split-lines (if (sh/file-p log-p) (read-file log-p) "")) nil nil))
-         (eng (sh/path-join objs "adm_engine.o")) (hc (sh/path-join objs "adm_host_codec.o"))
+         (eng (sh/path-join objs "adm_engine.o")) (hc-o (sh/path-join objs "adm_codec_s.o"))
+         (hc (if (sh/file-p hc-o) (read-file hc-o) ""))
          (link (la/call-with calls "-shared"))
          (core-c (la/call-with-suffix calls "/adm_core.c")))
     (and (s/contains (if (sh/file-p eng) (read-file eng) "") ".text.")
-         (s/contains (if (sh/file-p hc) (read-file hc) "") ".text.")
+         (s/contains hc "adm_raw_name_valid")
+         (not (s/contains hc "rt_lib_attach_tc"))
          (la/selfcheck)
          (not (null core-c)) (la/sections-ok core-c) (la/arg-in "-mno-outline-atomics" core-c)
          (not (null link))
@@ -447,11 +449,8 @@
                                 "--lib-dir" lib-dir "--file" (sh/path-join root "lib/db_mobile/profile_core_native.aln")
                                 "--out-obj" eng-o) ""))
          (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list alien "--target" htgt "--strict-types" "--strict-c-abi" "-Os" "--lib"
-                                  "--function-sections" "--hidden"
-                                  "--lib-prefix" "adm_hc_" "--lib-dir" lib-dir
-                                  "--file" (sh/path-join root "lib/db_mobile/host_codec_native.aln")
-                                  "--out-obj" hc-o) "") r1))
+               (sh/exec-cmd (list alien "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--allow-crc32"
+                                  "--file" (sh/path-join core-dir "adm_codec_s.als") "--out-obj" hc-o) "") r1))
          (r3 (if (fx= (at r2 0) 0)
                (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
                                   "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
@@ -489,14 +488,19 @@
                  (co (sh/exec-cmd (list re "-sW" co-o) ""))
                  (so-s (sh/exec-cmd (list re "-sW" so) ""))
                  (dropped (and (s/contains (at co 1) "adm_db_vec_reopen_file")
-                               (not (s/contains (at so-s 1) "adm_db_vec_reopen_file")))))
+                               (not (s/contains (at so-s 1) "adm_db_vec_reopen_file"))))
+                 ;; Every Alien runtime defines rt_lib_attach_tc. A second one means a --lib object came back beside
+                 ;; the engine, with its own collector and one more thread context for every calling thread.
+                 (rts (fx- (len (s/split-str (at so-s 1) " rt_lib_attach_tc\n")) 1)))
             ;; adm_db_vec_reopen_file is a C API the JNI surface never calls. It has to be in the core
             ;; object and gone from the library, which only happens when the C gets per-function
             ;; sections, stays hidden and the linker collects sections.
             (cond ((fx< vr 0) vr)
                   ((not dropped)
                    (progn (print-err "[FAIL] section collection kept adm_db_vec_reopen_file, or the core object lost it") -1))
-                  (t (progn (print "[OK] jni_leaf_s_test (real .so: 0 JUMP_SLOT, 0 adm_jni_s_*, unused C API collected)") 0)))))))))
+                  ((not (fx= rts 1))
+                   (progn (print-err (cat "[FAIL] libaliendb_mobile.so has " (str rts) " Alien runtimes, not 1")) -1))
+                  (t (progn (print "[OK] jni_leaf_s_test (real .so: 0 JUMP_SLOT, 0 adm_jni_s_*, unused C API collected, 1 runtime)") 0)))))))))
 
 ;; The objects build-real-so left in the work directory, in link order.
 (def- so-objects ((wd str) (jleaf-o str) (shleaf-o str)) -> (list str)

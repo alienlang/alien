@@ -193,7 +193,7 @@
            (core-o (sh/path-join wd "adm_core_leaf_s.o")) (store-o (sh/path-join wd "adm_store_leaf_s.o"))
            (objs (list obj posix (sh/path-join wd "profile_full_native.o")
                        (sh/path-join wd "adm_store_posix_leaf_s.o") (sh/path-join wd "adm_core_s.o")
-                       (sh/path-join wd "host_codec_native.o") "-pthread" "-lm" "-o" exe))
+                       (sh/path-join wd "adm_codec_s.o") "-pthread" "-lm" "-o" exe))
            (cr (sh/exec-cmd (list cc "-std=c11" inc "-c" (sh/path-join dir "adm_store_posix.c") "-o" posix) ""))
            (n (str (+ (len cm) (len sm) (len store-ms))))
            (normal (cons cc (cons core-o (cons store-o objs)))))

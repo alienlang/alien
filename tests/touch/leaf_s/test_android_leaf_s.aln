@@ -17,6 +17,7 @@
 (import android_leaf_s_bridge_fixtures :as bridge)
 (import android_leaf_s_settle_helpers :as alsh)
 (import android_leaf_s_track_helpers :as tr)
+(import android_apk_fixture :as af)
 
 ;; Uniform [OK] / [SKIP] / [FAIL] status reporters returning 0, 1, or -1.
 (def- log-ok ((msg str)) -> i64 !io (progn (print (cat "[OK] test_android_leaf_s " msg)) 0))
@@ -1856,6 +1857,7 @@
 ;; One stand-in Android tool. It records every command line, copies a version script it's handed (and fails
 ;; when that file isn't there, which is how a wrong name shows up), and writes the output each real tool
 ;; would. llvm-strip replaces the library's contents, so a test can tell the stripped copy from the other one.
+;; zipalign writes the archive AM_FAKE_APK names and apksigner passes it on, so the CLI checks a real archive.
 (def- fake-android-tool () -> str
   (cat "#!/bin/sh\n"
        "name=$(basename \"$0\")\n"
@@ -1867,7 +1869,9 @@
        "  prev=$a\n  last=$a\ndone\n"
        "case $name in\n"
        "  llvm-strip) printf stripped > \"$last\" ;;\n"
-       "  zipalign) [ \"$1\" = -c ] || printf apk > \"$last\" ;;\n"
+       "  zipalign) [ \"$1\" = -c ] || cp \"$AM_FAKE_APK\" \"$last\" ;;\n"
+       "  apksigner) [ -z \"$out\" ] || cp \"$last\" \"$out\" ;;\n"
+       "  aapt2) prev=; for a in \"$@\"; do [ \"$prev\" != --manifest ] || cp \"$a\" \"$AM_FAKE_LOG.xml\"; prev=$a; done ;;\n"
        "  d8) printf dex > \"$out/classes.dex\" ;;\n"
        "  javac|keytool) ;;\n"
        "  *) [ -n \"$out\" ] && printf 'fake-%s' \"$name\" > \"$out\" ;;\n"
@@ -1921,7 +1925,8 @@
     (if ready
       (list (cons "ANDROID_HOME" sdk) (cons "ANDROID_NDK_HOME" ndk) (cons "JAVA_HOME" jdk)
             (cons "TOUCH_LLVM_NM" nm) (cons "TOUCH_KEYSTORE" ks) (cons "TOUCH_KEY_ALIAS" "release")
-            (cons "TOUCH_STORE_PASS" "stand-in") (cons "AM_FAKE_LOG" (sh/path-join base "tools.log")))
+            (cons "TOUCH_STORE_PASS" "stand-in") (cons "AM_FAKE_LOG" (sh/path-join base "tools.log"))
+            (cons "AM_FAKE_APK" (sh/path-join base "aligned.apk")))
       nil)))
 
 ;; One release APK build under strace, which fails every rename touching victim with EIO and writes the
@@ -1978,12 +1983,16 @@
 ;; compiler line is the evidence: it has to carry section collection, visibility and per-function sections,
 ;; and the version script it names has to exist with exactly the JNI names plus the AOT registry entry point.
 ;; The second build puts a directory where the unstripped library belongs, beside an APK from an earlier
-;; release, and that APK has to survive untouched.
+;; release, and that APK has to survive untouched. So it must when the archive holds a compressed library, which
+;; the stand-in zipalign -c accepts, as the real one does.
 (def- check-fake-apk ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((base (sh/path-join wd "fake-android"))
          (fenv (fake-android-env base))
-         (out (sh/path-join base "out")) (out2 (sh/path-join base "out-blocked"))
+         (out (sh/path-join base "out"))
+         (out2 (sh/path-join base "out-blocked"))
          (log-p (sh/path-join base "tools.log"))
+         (lib (lambda ((method i64)) (af/apk (list (af/make-item (af/so-name) method (af/elf 0 0 16384) 16384 0)) 64 "")))
+         (_ (write-file (sh/path-join base "aligned.apk") (funcall lib 0)))
          (r1 (if (null fenv) (vec -1 "" "stand-in toolchain setup failed") (fake-apk-build root fenv out)))
          (log-t (if (sh/file-p log-p) (read-file log-p) ""))
          (calls (la/arg-calls (s/split-lines log-t) nil nil))
@@ -1992,27 +2001,55 @@
          (map-t (if (sh/file-p (cat log-p ".map")) (read-file (cat log-p ".map")) "")))
     (sh/mkdir-p (sh/path-join out2 "libalien_touch_jni.so.unstripped"))
     (write-file (sh/path-join out2 "app.apk") "previous-apk")
-    (let ((r2 (if (= (at r1 0) 0) (fake-apk-build root fenv out2) r1))
-          (syms (sh/path-join out "libalien_touch_jni.so.unstripped")))
-      (let ((built (gate! (and (not (null fenv)) (= (at r1 0) 0) (sh/file-p (sh/path-join out "app.apk"))
-                  (equal (if (sh/file-p syms) (read-file syms) "") "fake-aarch64-linux-android29-clang")
-                  (not (null strip-args)) (la/arg-in "--strip-unneeded" strip-args)
-                  (equal map-t (cat "{\n  global:\n    Java_com_alien_touch_*;\n"
-                                    "    am_jni_register_aot_vtable;\n  local:\n    *;\n};\n"))
-                  (not (null cc-args)) (apk-link-ok cc-args)
-                  (la/selfcheck)
-                  (not (= (at r2 0) 0))
-                  (equal (read-file (sh/path-join out2 "app.apk")) "previous-apk"))
-             "(stand-in release APK: recorded link flags and version script, and a blocked symbols path keeps the old pair)"
-             (cat "test_android_leaf_s stand-in release APK:\n" (at r1 1) (at r1 2) "\nlog=" log-t "\nmap=" map-t
-                  "\nblocked rc=" (str (at r2 0)) " " (at r2 2)))))
-        (if (< built 0) built (let ((rc (check-rename-failures root fenv base)))
-                                (if (< rc 0) -1 (+ built rc))))))))
+    (let* ((r2 (if (= (at r1 0) 0) (fake-apk-build root fenv out2) r1))
+           (_1 (write-file (sh/path-join base "aligned.apk") (funcall lib 8)))
+           (r3 (if (= (at r1 0) 0) (fake-apk-build root fenv out) r1))
+          (_2 (write-file (sh/path-join base "aligned.apk") (funcall lib 0)))
+           (xml (if (sh/file-p (cat log-p ".xml")) (read-file (cat log-p ".xml")) ""))
+           (syms (sh/path-join out "libalien_touch_jni.so.unstripped"))
+           (built (gate! (and (not (null fenv)) (= (at r1 0) 0) (sh/file-p (sh/path-join out "app.apk"))
+                 (equal (if (sh/file-p syms) (read-file syms) "") "fake-aarch64-linux-android29-clang")
+                 (not (null strip-args)) (la/arg-in "--strip-unneeded" strip-args)
+                 (equal map-t (cat "{\n  global:\n    Java_com_alien_touch_*;\n"
+                                   "    am_jni_register_aot_vtable;\n  local:\n    *;\n};\n"))
+                 (not (null cc-args)) (apk-link-ok cc-args)
+                 (la/selfcheck)
+                 (not (= (at r2 0) 0))
+                 (= (at r3 0) 1) (s/contains (at r3 2) "is compressed") (equal (read-file (sh/path-join out "app.apk")) (funcall lib 0))
+                 (s/contains xml "android:extractNativeLibs=\"false\"")
+                 (equal (read-file (sh/path-join out2 "app.apk")) "previous-apk"))
+            (cat "(stand-in release APK: recorded link flags and version script, extractNativeLibs=false; a blocked symbols "
+                 "path and a compressed library keep the old pair)")
+            (cat "test_android_leaf_s stand-in release APK:\n" (at r1 1) (at r1 2) "\nlog=" log-t "\nmap=" map-t
+                 "\nblocked rc=" (str (at r2 0)) " " (at r2 2) "\ncompressed rc=" (str (at r3 0)) " " (at r3 2) "\nxml=" xml))))
+      (if (< built 0) built (let ((rc (check-rename-failures root fenv base)))
+                              (if (< rc 0) -1 (+ built rc)))))))
+
+;; The argument lists of the recorded jar --update calls, without the words of drop.
+(def- jar-cmds ((calls (list (list str))) (drop (list str))) -> (list (list str))
+  (cond ((null calls) nil)
+        ((and (la/arg-in "--update" (car calls)) (equal (car (car calls)) "jar"))
+         (cons (without (cdr (car calls)) drop) (jar-cmds (cdr calls) drop)))
+        (t (jar-cmds (cdr calls) drop))))
+(def- without ((xs (list str)) (drop (list str))) -> (list str)
+  (cond ((null xs) nil) ((member (car xs) drop) (without (cdr xs) drop)) (t (cons (car xs) (without (cdr xs) drop)))))
+
+;; The jar commands the CLI ran, repeated with a real JDK's jar, must give an archive that passes once aligned, and must
+;; fail for the right reason without --no-compress. Only zipalign itself is a model here.
+(def- check-apk-jar ((wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((home (sh/getenv-or "JAVA_HOME" "")) (jar (if (sh/exec-p (cat home "/bin/jar")) (cat home "/bin/jar") (sh/which "jar")))
+         (log-p (sh/path-join wd "fake-android/tools.log")) (calls (la/arg-calls (s/split-lines (if (sh/file-p log-p) (read-file log-p) "")) nil nil)))
+    (if (null jar) (log-skip "(APK built by the real jar): jar not found")
+      (let ((good (af/replay-jar jar (sh/path-join wd "jar-ok") (jar-cmds calls nil)))
+            (bad (af/replay-jar jar (sh/path-join wd "jar-bad") (jar-cmds calls (list "--no-compress")))))
+        (gate! (and (not (null (jar-cmds calls nil))) (equal good "") (s/contains bad "is compressed"))
+               "(APK built by the real jar: library stored and aligned, and refused when compressed)"
+               (cat "test_android_leaf_s APK built by the real jar: '" good "', without --no-compress '" bad "'"))))))
 
 ;; touch_cli wiring gate: export audit table, source wiring, Studio CMake probe, and the SDK-gated APK link.
 (def- run-cli-checks ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
   (chain-ok! (check-export-audit-cases) (check-cli-wiring root)
-             (check-studio-export root wd re) (check-studio-cmake-abi wd) (check-fake-apk root wd)
+             (check-studio-export root wd re) (check-studio-cmake-abi wd) (check-fake-apk root wd) (check-apk-jar wd)
              (check-apk-export root wd re)))
 
 ;; Java source of the fresh-JVM probe, part 1: reflection helper, lazy-bind entry points, O(1) length caps.

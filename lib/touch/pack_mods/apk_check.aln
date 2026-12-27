@@ -1,0 +1,115 @@
+;;; lib/touch/pack_mods/apk_check.aln -- Pure check of an APK whose manifest says extractNativeLibs="false".
+;;; Android then maps each library straight out of the archive, so an entry under lib/ must be stored, not deflated, and
+;;; its bytes must start on a page boundary; 16 KiB covers both page sizes in use. zipalign -c alone is not enough: it
+;;; passes a deflated library, which such an app cannot load. The other rules are those of `zipalign -c -P 16 4`, which
+;;; exempts folders, and of the platform's ZIP reader and ELF loader as far as the headers go: a pass means the library
+;;; can be mapped, not that its symbols resolve.
+
+(module touch.apk_check
+  (export apk-error)
+
+  ;; Page size every library offset and ELF segment must allow.
+  (def- PAGE () -> i64 16384)
+
+  ;; Little-endian loads that read as -1 past the end of b.
+  (def- u16 ((b str) (i i64)) -> i64
+    (if (or (< i 0) (> i (- (len b) 2))) -1 (+ (byte b i) (* 256 (byte b (+ i 1))))))
+  (def- u32 ((b str) (i i64)) -> i64
+    (if (or (< i 0) (> i (- (len b) 4))) -1 (bytes-u32-at b i)))
+
+  ;; A 64-bit value below 2^32, or -1. No offset or size in these files comes near that limit; callers must refuse -1.
+  (def- u64 ((b str) (i i64)) -> i64 (if (= (u32 b (+ i 4)) 0) (u32 b i) -1))
+
+  ;; True when nm ends in end.
+  (def- ends-p ((nm str) (end str)) -> bool (and (>= (len nm) (len end)) (string-eq-at nm (- (len nm) (len end)) end)))
+
+  ;; True when nm has a "/" at i or later.
+  (def- slash-p ((nm str) (i i64)) -> bool (and (< i (len nm)) (or (= (byte nm i) 47) (slash-p nm (+ i 1)))))
+
+  ;; Offset of the end-of-central-directory record, searching back over a comment, or -1.
+  (def- eocd ((b str) (i i64) (low i64)) -> i64
+    (cond ((< i low) -1)
+          ((and (= (u32 b i) 101010256) (= (+ i 22 (u16 b (+ i 20))) (len b))) i)
+          (t (eocd b (- i 1) low))))
+
+  ;; True when the loadable segment p of a library of size bytes lies inside it and fits a 16 KiB page: a power-of-two
+  ;; alignment of at least that, and an address that equals the file offset modulo the page.
+  (def- segment-ok ((b str) (p i64) (size i64)) -> bool
+    (let ((off (u64 b (+ p 8))) (addr (u64 b (+ p 16))) (fsz (u64 b (+ p 32))) (msz (u64 b (+ p 40))) (al (u64 b (+ p 48))))
+      (and (>= off 0) (>= addr 0) (>= fsz 0) (>= msz fsz) (<= (+ off fsz) size)
+           (>= al (PAGE)) (= (fxand al (- al 1)) 0) (= (mod (- off addr) (PAGE)) 0))))
+
+  ;; First problem with program headers i..n of the library b[o..o+size), or nil when none is bad and at least one of
+  ;; them is loadable.
+  (def- segments ((b str) (o i64) (size i64) (i i64) (n i64) (loads i64)) -> (? str)
+    (if (>= i n) (if (= loads 0) "has no loadable ELF segment" nil)
+      (let ((p (+ o (u64 b (+ o 32)) (* i 56))))
+        (cond ((not (= (u32 b p) 1)) (segments b o size (+ i 1) n loads))
+              ((segment-ok b p size) (segments b o size (+ i 1) n (+ loads 1)))
+              (t "has an ELF segment that a 16 KiB page cannot hold")))))
+
+  ;; Problem with the stored library b[o..o+size), or nil. arm64 is true for one that must run on arm64-v8a.
+  (def- library ((b str) (o i64) (size i64) (arm64 bool)) -> (? str)
+    (let ((phoff (u64 b (+ o 32))) (phnum (u16 b (+ o 56))))
+      (cond
+        ((not (= (mod o (PAGE)) 0)) (cat "starts at offset " (str o) ", which is not a multiple of 16384"))
+        ((or (< size 64) (not (= (u32 b o) 1179403647)) (not (= (u16 b (+ o 4)) 258)) (not (= (u16 b (+ o 16)) 3)))
+         "is not a 64-bit little-endian ELF shared library")
+        ((not (= (u32 b (+ o 20)) 1)) "has an unknown ELF version")
+        ((and arm64 (not (= (u16 b (+ o 18)) 183))) "is not built for arm64")
+        ((or (< phoff 64) (not (= (u16 b (+ o 54)) 56)) (< phnum 1) (> (+ phoff (* 56 phnum)) size)) "has a damaged program header table")
+        (t (segments b o size 0 phnum 0)))))
+
+  ;; True when the local record at lfh says the same as directory record p: flags, method, name (nl bytes) and, unless a
+  ;; data descriptor holds them, checksum and sizes. The platform compares these too.
+  (def- same-local ((b str) (p i64) (lfh i64) (nl i64)) -> bool
+    (and (= (u32 b lfh) 67324752) (= (u32 b (+ lfh 6)) (u32 b (+ p 8))) (= (u16 b (+ lfh 26)) nl)
+         (equal (sub b (+ lfh 30) (+ lfh 30 nl)) (sub b (+ p 46) (+ p 46 nl)))
+         (or (not (= (fxand (u16 b (+ p 8)) 8) 0))
+             (and (= (u32 b (+ lfh 14)) (u32 b (+ p 16))) (= (u32 b (+ lfh 18)) (u32 b (+ p 20))) (= (u32 b (+ lfh 22)) (u32 b (+ p 24)))))))
+
+  ;; Problem with central directory record p, whose name is nm, or nil. cd is where the directory starts.
+  (def- entry ((b str) (p i64) (nm str) (cd i64)) -> (? str)
+    (let* ((flags (u16 b (+ p 8))) (method (u16 b (+ p 10))) (packed (u32 b (+ p 20))) (size (u32 b (+ p 24))) (lfh (u32 b (+ p 42)))
+           (o (+ lfh 30 (len nm) (u16 b (+ lfh 28)))) (so (ends-p nm ".so")) (lib (and so (string-eq-at nm 0 "lib/")))
+           (arm64 (string-eq-at nm 0 "lib/arm64-v8a/")))
+      (cond
+        ((or (> (+ lfh 30 (len nm)) cd) (not (same-local b p lfh (len nm))) (> packed (- cd o))) "has a damaged local header")
+        ;; Bits 0, 6 and 13: encryption, strong encryption and masked local headers.
+        ((not (= (fxand flags 8257) 0)) "is encrypted")
+        ((ends-p nm "/") nil)
+        ((and lib (slash-p nm (if arm64 14 (abi-end nm 4)))) "is in a subfolder, where Android does not look for libraries")
+        ((and lib (not (= method 0))) "is compressed, so Android cannot load it from the APK")
+        ((not (= method 0)) nil)
+        ((not (= packed size)) "is stored with two different sizes")
+        (lib (library b o size arm64))
+        ((not (= (mod o (if so (PAGE) 4)) 0)) (cat "starts at offset " (str o) ", which is not aligned"))
+        (t nil))))
+
+  ;; Offset after the "/" that ends the ABI folder of nm, searching from i, or the length of nm.
+  (def- abi-end ((nm str) (i i64)) -> i64
+    (cond ((>= i (len nm)) i) ((= (byte nm i) 47) (+ i 1)) (t (abi-end nm (+ i 1)))))
+
+  ;; First problem in directory records i..n from p, or nil when there is none and at least one was an arm64 library.
+  ;; seen holds the names so far.
+  (def- records ((b str) (p i64) (i i64) (n i64) (cd i64) (end i64) (libs i64) (seen (map str bool))) -> (? str)
+    (cond
+      ((>= i n) (cond ((not (= p end)) "APK: damaged central directory") ((= libs 0) "APK: no library under lib/arm64-v8a/") (t nil)))
+      ((or (> (+ p 46) end) (not (= (u32 b p) 33639248))) "APK: damaged central directory")
+      (t (let* ((nl (u16 b (+ p 28))) (next (+ p 46 nl (u16 b (+ p 30)) (u16 b (+ p 32)))))
+           (if (> next end) "APK: damaged central directory"
+             (let* ((nm (sub b (+ p 46) (+ p 46 nl))) (bad (if (has seen nm) "is in the archive twice" (entry b p nm cd))))
+               (if (null bad)
+                 (records b next (+ i 1) n cd end (if (and (string-eq-at nm 0 "lib/arm64-v8a/") (ends-p nm ".so")) (+ libs 1) libs)
+                          (put seen nm t))
+                 (cat nm " " bad))))))))
+
+  ;; nil when apk holds at least one arm64 library and every entry can be mapped in place, else what is wrong. ZIP64 and
+  ;; archives of more than one disk are refused: no SDK tool writes them for an app this small.
+  (def apk-error ((apk str)) -> (? str)
+    (let ((e (eocd apk (- (len apk) 22) (if (> (len apk) 65557) (- (len apk) 65557) 0))))
+      (if (< e 0) "APK: not a ZIP archive"
+        (let ((n (u16 apk (+ e 10))) (size (u32 apk (+ e 12))) (cd (u32 apk (+ e 16))))
+          (if (or (not (= (u32 apk (+ e 4)) 0)) (not (= (u16 apk (+ e 8)) n)) (not (= (+ cd size) e)))
+            "APK: damaged central directory"
+            (records apk cd 0 n cd e 0 (map))))))))

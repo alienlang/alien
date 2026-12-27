@@ -15,6 +15,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `--work-dir`, and lists the other phases as skipped. `--version` finds its package however the program was started.
 - **Typed Lean extraction with shared preludes:** `alien-lean --import-prelude` emits native Lean definitions by default. Use `--untyped` for legacy boxed output. The extraction and mutation gates pin the output mode and check the generated bridges.
 - Added a 38-request default-limit thumbnail test at 12 MP and 48 MP. Fourteen baseline JPEG requests work, including EXIF orientation and grouped 4:4:4 and 4:2:2 sampling. Progressive JPEG, PNG, and lossy and lossless WebP hit the 16 MiB working-memory limit. The PNG fixtures also exceed the 536,870,912-unit work budget. The media guide shows how to set full-decode limits and Web SDK buffers. Reduced-size and row-wise decoding improvements are in progress.
+- **Default AlienDB Mobile builds ship one Alien runtime instead of two.** The host codec (names, adapter records,
+  manifest headers, mount table, CRC32C) is now Typed Alien-S in `ext/db_mobile/core/adm_codec_s.als` for Android and
+  Apple builds. The stripped `core` Android library is 4.1% smaller (`local` 5.2%, `full` 2.7%), an app thread that
+  calls the codec no longer gets a heap for it, and the codec keeps working after the engine shuts down. The new test
+  makes 272,765 comparisons, nearly all with the old codec, which remains as the reference.
+- `touch_cli.aln build --target android-apk` stores the library uncompressed and 16 KiB aligned, sets
+  `extractNativeLibs="false"`, and refuses an APK Android could not map in place, such as one with a compressed or
+  misaligned library, a segment outside the library or two entries of one name. An installed app keeps one copy of the
+  library, not two. No device has run such an APK yet.
 - **AlienOS FPU state in Typed Alien-S:** The unified x86-64 kernel no longer hand-emits its per-domain
   XSAVE and FXSAVE helpers. The boot CPU caches the CPU profile once, after it sets `XCR0`, so a context
   switch still runs no `CPUID` and no `XGETBV`, while the transfer leaves now check the area, the mask and

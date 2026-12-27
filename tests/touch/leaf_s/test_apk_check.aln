@@ -1,0 +1,129 @@
+;;; tests/touch/leaf_s/test_apk_check.aln -- Unit tests of touch.apk_check on archives built here byte by byte: a good
+;;; APK passes, and breaking any single rule of extractNativeLibs="false" fails with the reason that names it.
+
+(import touch.apk_check :as ac)
+(import android_apk_fixture :only (le zeros Item make-item elf apk so-name align))
+
+;; The usual entries: the library, compressed dex, and a stored table.
+(def- lib ((method i64) (data str) (align i64) (skew i64)) -> Item (make-item (so-name) method data align skew))
+(def- good-lib () -> Item (lib 0 (elf 16384 32768 16384) 16384 0))
+(def- dex () -> Item (make-item "classes.dex" 8 "dex" 1 0))
+(def- table () -> Item (make-item "resources.arsc" 0 "arsc" 4 0))
+
+;; b with n bytes at i replaced by those of v.
+(def- patch ((b str) (i i64) (v str)) -> str (cat (sub b 0 i) v (sub b (+ i (len v)) (len b))))
+
+;; True when b holds want at i or later.
+(def- within ((b str) (want str) (i i64)) -> bool
+  (and (<= i (- (len b) (len want))) (or (string-eq-at b i want) (within b want (+ i 1)))))
+
+;; Expect no error (want = "") or one that contains want.
+(def- expect ((label str) (want str) (b str)) -> i64 !io
+  (let* ((e (ac/apk-error b)) (got (if (null e) "" e)))
+    (if (if (equal want "") (equal got "") (within got want 0)) 0
+      (progn (print (cat "[FAIL] apk_check " label ": expected '" want "', got '" got "'")) 1))))
+
+;; Archives cut at lengths i..n, and archives with byte i of the last n spoiled: each must be answered, never trap. A
+;; cut archive must also be refused.
+(def- cuts ((b str) (i i64) (n i64) (bad i64)) -> i64
+  (if (>= i n) bad (cuts b (+ i 1) n (if (null (ac/apk-error (sub b 0 i))) (+ bad 1) bad))))
+(def- spoils ((b str) (i i64) (seen i64)) -> i64
+  (if (>= i (len b)) seen
+    (spoils b (+ i 1) (+ seen (if (null (ac/apk-error (patch b i (le 255 1)))) 0 1)))))
+
+;; Run every case; 0 when all agree.
+(def main () -> i64 !io
+  (let* ((plain (list (dex) (table) (good-lib)))
+         (good (apk plain 0 ""))
+         (cd (- (len good) 22 (+ (* 3 56) 11 14 (len (so-name)))))
+         (one (lambda ((x Item)) (apk (list (dex) x) 0 "")))
+         (bad (+
+           (expect "good" "" good)
+           (expect "good with a signing block and a comment" "" (apk plain 4096 "note"))
+           (expect "good at 64 KiB" "" (funcall one (lib 0 (elf 0 65536 65536) 65536 0)))
+           (expect "other ABI beside arm64" "" (apk (list (good-lib) (make-item "lib/armeabi-v7a/x.txt" 0 "t" 4 0)) 0 ""))
+           (expect "stored folders at any offset" ""
+                   (apk (list (make-item "lib/" 0 "" 4 1) (make-item "lib/arm64-v8a/" 0 "" 4 3) (good-lib)) 0 ""))
+           (expect "sizes in a data descriptor" "" (patch (patch (patch good 6 (le 8 2)) (+ cd 8) (le 8 2)) 14 (zeros 12)))
+           (expect "aligned by the zipalign model" ""
+                   (align (apk (list (make-item "a.txt" 0 "abc" 1 0) (dex) (lib 0 (elf 0 0 16384) 1 0) (table)) 0 "")))
+           (expect "compressed library" "compressed" (funcall one (lib 8 (elf 16384 32768 16384) 16384 0)))
+           (expect "compressed library of another ABI" "lib/x86_64/a.so is compressed"
+                   (apk (list (good-lib) (make-item "lib/x86_64/a.so" 8 (elf 0 0 16384) 16384 0)) 0 ""))
+           (expect "library on a 4 KiB boundary" "not a multiple of 16384" (funcall one (lib 0 (elf 0 0 16384) 16384 4096)))
+           (expect "library one byte off" "not a multiple of 16384" (funcall one (lib 0 (elf 0 0 16384) 16384 1)))
+           (expect "segment alignment of 4 KiB" "16 KiB page" (funcall one (lib 0 (elf 0 0 4096) 16384 0)))
+           (expect "segment alignment of 24 KiB" "16 KiB page" (funcall one (lib 0 (elf 0 0 24576) 16384 0)))
+           (expect "segment alignment of 48 KiB" "16 KiB page" (funcall one (lib 0 (elf 0 0 49152) 16384 0)))
+           (expect "segment offset and address past 4 GiB" "16 KiB page"
+                   (funcall one (lib 0 (patch (patch (elf 0 0 16384) 76 (le 1 4)) 84 (le 1 4)) 16384 0)))
+           (expect "segment address past 4 GiB" "16 KiB page" (funcall one (lib 0 (patch (elf 0 16384 16384) 84 (le 1 4)) 16384 0)))
+           (expect "segment size past 4 GiB" "16 KiB page" (funcall one (lib 0 (patch (elf 0 0 16384) 100 (le 1 4)) 16384 0)))
+           (expect "segment one byte past the library" "16 KiB page"
+                   (funcall one (lib 0 (patch (elf 16384 0 16384) 96 (cat (le 201 8) (le 201 8))) 16384 0)))
+           (expect "segment smaller in memory than in the file" "16 KiB page" (funcall one (lib 0 (patch (elf 0 0 16384) 104 (le 199 8)) 16384 0)))
+           (expect "segment larger in memory" "" (funcall one (lib 0 (patch (elf 0 0 16384) 104 (le 70000 8)) 16384 0)))
+           (expect "segment without file bytes" "" (funcall one (lib 0 (patch (elf 0 0 16384) 96 (le 0 8)) 16384 0)))
+           (expect "segment at the end of the library" "" (funcall one (lib 0 (patch (patch (elf 0 0 16384) 72 (cat (le 200 8) (le 200 8))) 96 (le 0 8)) 16384 0)))
+           (expect "segment starting past the library" "16 KiB page"
+                   (funcall one (lib 0 (patch (patch (elf 0 0 16384) 72 (cat (le 201 8) (le 201 8))) 96 (le 0 8)) 16384 0)))
+           (expect "ELF version 0" "unknown ELF version" (funcall one (lib 0 (patch (elf 0 0 16384) 20 (le 0 4)) 16384 0)))
+           (expect "nothing after the program headers" ""
+                   (funcall one (lib 0 (sub (patch (elf 0 0 16384) 96 (cat (le 120 8) (le 120 8))) 0 120) 16384 0)))
+           (expect "no loadable segment" "no loadable" (funcall one (lib 0 (patch (elf 0 0 16384) 64 (le 2 4)) 16384 0)))
+           (expect "big-endian" "little-endian ELF" (funcall one (lib 0 (patch (elf 0 0 16384) 5 (le 2 1)) 16384 0)))
+           (expect "an executable" "shared library" (funcall one (lib 0 (patch (elf 0 0 16384) 16 (le 2 2)) 16384 0)))
+           (expect "x86-64 code for arm64" "not built for arm64" (funcall one (lib 0 (patch (elf 0 0 16384) 18 (le 62 2)) 16384 0)))
+           (expect "x86-64 code for x86_64" "" (apk (list (good-lib) (make-item "lib/x86_64/a.so" 0 (patch (elf 0 0 16384) 18 (le 62 2)) 16384 0)) 0 ""))
+           (expect "program header size" "program header" (funcall one (lib 0 (patch (elf 0 0 16384) 54 (le 57 2)) 16384 0)))
+           (expect "program headers past 4 GiB" "program header" (funcall one (lib 0 (patch (elf 0 0 16384) 36 (le 1 4)) 16384 0)))
+           (expect "second segment bad" "16 KiB page"
+                   (funcall one (lib 0 (patch (cat (elf 0 0 16384) (zeros 100)) 56 (cat (le 2 2) (zeros 62) (sub (elf 0 0 4096) 64 120))) 16384 0)))
+           (expect "segment address opposite its offset" "16 KiB page" (funcall one (lib 0 (elf 4096 12288 16384) 16384 0)))
+           (expect "segment address and offset differ" "16 KiB page" (funcall one (lib 0 (elf 4096 8192 16384) 16384 0)))
+           (expect "not ELF" "not a 64-bit little-endian ELF" (funcall one (lib 0 (zeros 200) 16384 0)))
+           (expect "32-bit ELF" "not a 64-bit little-endian ELF" (funcall one (lib 0 (patch (elf 0 0 16384) 4 (le 1 1)) 16384 0)))
+           (expect "short library" "not a 64-bit little-endian ELF" (funcall one (lib 0 (sub (elf 0 0 16384) 0 63) 16384 0)))
+           (expect "program headers past the end" "program header" (funcall one (lib 0 (sub (elf 0 0 16384) 0 119) 16384 0)))
+           (expect "no program headers" "program header" (funcall one (lib 0 (patch (elf 0 0 16384) 56 (le 0 2)) 16384 0)))
+           (expect "library in a subfolder" "lib/arm64-v8a/sub/a.so is in a subfolder"
+                   (apk (list (good-lib) (make-item "lib/arm64-v8a/sub/a.so" 0 (elf 0 0 16384) 16384 0)) 0 ""))
+           (expect "library in a subfolder of another ABI" "lib/x86_64/sub/a.so is in a subfolder"
+                   (apk (list (good-lib) (make-item "lib/x86_64/sub/a.so" 0 (elf 0 0 16384) 16384 0)) 0 ""))
+           (expect "one name twice" "is in the archive twice" (apk (list (good-lib) (good-lib)) 0 ""))
+           (expect "one name twice, not a library" "classes.dex is in the archive twice" (apk (list (dex) (good-lib) (dex)) 0 ""))
+           (expect "local name differs" "classes.dex has a damaged local header" (patch good 30 "k"))
+           (expect "local name length differs" "classes.dex has a damaged local header" (patch good 26 (le 10 2)))
+           (expect "encrypted" "classes.dex is encrypted" (patch (patch good 6 (le 1 2)) (+ cd 8) (le 1 2)))
+           (expect "strongly encrypted" "classes.dex is encrypted" (patch (patch good 6 (le 64 2)) (+ cd 8) (le 64 2)))
+           (expect "masked local header" "classes.dex is encrypted" (patch (patch good 6 (le 8192 2)) (+ cd 8) (le 8192 2)))
+           (expect "encrypted in one header" "local header" (patch good (+ cd 8) (le 1 2)))
+           (expect "local checksum differs" "local header" (patch good 14 (le 7 4)))
+           (expect "local packed size differs" "local header" (patch good 18 (le 4 4)))
+           (expect "local size differs" "local header" (patch good 22 (le 4 4)))
+           (expect "stored table off by two" "resources.arsc starts at" (apk (list (make-item "resources.arsc" 0 "arsc" 4 2) (good-lib)) 0 ""))
+           (expect "stored .so outside lib/" "assets/a.so starts at" (apk (list (good-lib) (make-item "assets/a.so" 0 "x" 16384 4)) 0 ""))
+           (expect "no arm64 library" "no library" (apk (list (dex) (make-item "lib/x86_64/a.so" 0 (elf 0 0 16384) 16384 0)) 0 ""))
+           (expect "library under another folder" "no library" (apk (list (dex) (make-item "x/lib/arm64-v8a/a.so" 0 "x" 16384 0)) 0 ""))
+           (expect "empty archive" "no library" (apk nil 0 ""))
+           (expect "not an archive" "not a ZIP" "apk")
+           (expect "cut archive" "not a ZIP" (sub good 0 (- (len good) 1)))
+           (expect "trailing byte" "not a ZIP" (cat good "x"))
+           (expect "directory offset off by one" "central directory" (patch good (- (len good) 6) (le (+ cd 1) 4)))
+           (expect "one record too many" "central directory" (patch good (- (len good) 14) (cat (le 4 2) (le 4 2))))
+           (expect "one record too few" "central directory" (patch good (- (len good) 14) (cat (le 2 2) (le 2 2))))
+           (expect "two disks" "central directory" (patch good (- (len good) 18) (le 1 2)))
+           (expect "bad directory signature" "central directory" (patch good cd "XK"))
+           (expect "local offset inside the directory" "local header" (patch good (+ cd 42) (le cd 4)))
+           (expect "local method differs" "local header" (patch good 8 (le 0 2)))
+           (expect "bad local signature" "local header" (patch good 0 "XK"))
+           (expect "entry runs into the directory" "local header" (patch good (+ cd 20) (le (len good) 4)))
+           (expect "both headers run into the directory" "local header"
+                   (patch (patch good (+ cd 20) (le (len good) 4)) 18 (le (len good) 4)))
+           (expect "two sizes for a stored entry" "two different sizes" (patch (patch good (+ cd 56 11 24) (le 3 4)) (+ 30 11 3 22) (le 3 4)))))
+         (all (+ bad (cuts good 0 300 0) (cuts good (- (len good) 300) (len good) 0)))
+         (seen (spoils (sub good 0 (len good)) (- (len good) 270) 0)))
+    (cond
+      ((not (= all 0)) (print (cat "[FAIL] test_apk_check: " (str all) " problems")) all)
+      ((< seen 60) (print (cat "[FAIL] test_apk_check: only " (str seen) " spoiled bytes noticed")) 1)
+      (t (print (cat "[PASS] test_apk_check: 72 archives, 600 cut and 270 spoiled ones (" (str seen) " refused)")) 0))))
