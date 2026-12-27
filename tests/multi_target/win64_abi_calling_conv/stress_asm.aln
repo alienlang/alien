@@ -1,0 +1,192 @@
+;;; The independent Microsoft x64 caller that the driver assembles into its temporary directory.
+;;; The plain suite's guard passes one integer argument, so this one takes the argument bits, a mask
+;;; saying which of the first four slots are doubles, and the arity. It can therefore put any mixed
+;;; signature of up to twelve arguments around a full set of nonvolatile registers, which is what
+;;; the heavy exports need. Nothing here is built by the Alien compiler, so a compiler that agrees
+;;; with itself about a wrong convention still fails.
+;;; Every function that moves RSP has unwind data and keeps RSP still between its prologue and its
+;;; epilogue, so Windows can unwind through all of this at any instruction.
+(module win64_abi_calling_conv.stress_asm
+  (export register-guard-source)
+
+  ;; The nonvolatile general registers, a distinct pattern for each, before the call's seed is folded
+  ;; in, and its offset in a Windows CONTEXT. RSP is covered by the frame itself: a callee that
+  ;; unbalances it does not return here.
+  (def- gprs () -> (list (tuple str str i64))
+    (list (vec "rbx" "0x99663322116611aa" 144) (vec "rbp" "0x88337744227722bb" 160)
+          (vec "rdi" "0x77558855338833cc" 176) (vec "rsi" "0x66449966449944dd" 168)
+          (vec "r12" "0x5533aa7755aa55ee" 216) (vec "r13" "0x4422bb8866bb66ff" 224)
+          (vec "r14" "0x3311cc9977cc7700" 232) (vec "r15" "0x2200ddaa88dd8811" 240)))
+
+  ;; Assembly for f over each general register, in order.
+  (def- for-gprs ((f (fn (str str i64) str)) (xs (list (tuple str str i64)))) -> str
+    (if (null xs) "" (cat (f (at (car xs) 0) (at (car xs) 1) (at (car xs) 2)) (for-gprs f (cdr xs)))))
+
+  ;; Assembly for f over the integers from lo to hi, inclusive.
+  (def- for-range ((f (fn (i64) str)) (lo i64) (hi i64)) -> str
+    (if (fx> lo hi) "" (cat (f lo) (for-range f (fx+ lo 1) hi))))
+
+  ;; Nonvolatile XMM register i of ten, and the place of its host value in the guard's frame.
+  (def- xmm ((i i64)) -> str (cat "xmm" (str (fx+ 6 i))))
+  (def- host-slot ((i i64)) -> str (str (fx+ 96 (fx* 16 i))))
+
+  ;; A global function with unwind data.
+  (def- function ((name str) (body str)) -> str
+    (cat "\n.globl " name "\n.seh_proc " name "\n" name ":\n" body ".seh_endproc\n"))
+
+  ;; Prologue steps, each with its unwind code.
+  (def- push-reg ((reg str)) -> str (cat "  push " reg "\n  .seh_pushreg " reg "\n"))
+  (def- alloc ((n i64)) -> str (cat "  sub rsp, " (str n) "\n  .seh_stackalloc " (str n) "\n"))
+  ;; The save does not assume alignment, since a misaligned caller has to be reported, not crash here.
+  (def- save-xmm ((i i64)) -> str
+    (cat "  movdqu [rsp+" (host-slot i) "], " (xmm i) "\n  .seh_savexmm " (xmm i) ", " (host-slot i) "\n"))
+
+  ;; Give the host one XMM register back.
+  (def- restore-xmm ((i i64)) -> str (cat "  movdqu " (xmm i) ", [rsp+" (host-slot i) "]\n"))
+
+  ;; Build this call's pattern for one XMM register in the frame, and load it. Both halves are
+  ;; distinct, so a save or restore of only the low 64 bits is noticed.
+  (def- seed-xmm ((i i64)) -> str
+    (let ((want (fx+ 256 (fx* 16 i))))
+      (cat "  movabs rax, 0x1133557799bbdd00+" (str i) "\n  xor rax, [rsp+448]\n  mov [rsp+" (str want) "], rax\n"
+           "  movabs rax, 0xf0e2d4c6b8aa9c80+" (str i) "\n  xor rax, [rsp+448]\n  mov [rsp+" (str (fx+ want 8)) "], rax\n"
+           "  movdqu " (xmm i) ", [rsp+" (str want) "]\n")))
+
+  ;; Compare all 128 bits of one XMM register with those at [rsp+at], and run otherwise when they differ.
+  (def- compare-xmm ((i i64) (at i64) (otherwise str)) -> str
+    (cat "  movdqu xmm0, [rsp+" (str at) "]\n  pcmpeqb xmm0, " (xmm i) "\n  pmovmskb eax, xmm0\n"
+         "  cmp eax, 65535\n  je 1f\n  " otherwise "\n1:\n"))
+
+  ;; Copy one stack argument into the outgoing area. Slot 4 sits at [rsp+32], right past the
+  ;; shadow space, and the guard's frame is 16-byte aligned, so the callee sees RSP%16=8.
+  (def- stack-arg ((slot i64)) -> str
+    (cat "  mov rax, [r11+" (str (fx* 8 slot)) "]\n  mov [rsp+" (str (fx* 8 slot)) "], rax\n"))
+
+  ;; Poison in one shadow slot. Register arguments do not live there, and the callee owns the
+  ;; space, so a callee that reads an argument out of it gets a value it must reject.
+  (def- shadow-poison ((slot i64)) -> str
+    (cat "  mov qword ptr [rsp+" (str (fx* 8 slot)) "], " (str (fx- -1000 slot)) "\n"))
+
+  ;; Load one register slot from the argument bits: an XMM register when the mask has the slot's
+  ;; bit, the general register of the same position otherwise, and poison when there is no argument.
+  (def- register-arg ((slot i64)) -> str
+    (let ((reg (nth slot (list "rcx" "rdx" "r8" "r9"))) (id (str slot)))
+      (cat "  cmp qword ptr [rsp+456], " id "\n  jbe .Larg_done_" id "\n"
+           "  mov rax, [rsp+424]\n  mov rax, [rax+" (str (fx* 8 slot)) "]\n"
+           "  test qword ptr [rsp+432], " (str (fxshl 1 slot)) "\n  jz .Larg_int_" id "\n"
+           "  movq xmm" id ", rax\n  jmp .Larg_done_" id "\n"
+           ".Larg_int_" id ":\n  mov " reg ", rax\n.Larg_done_" id ":\n")))
+
+  ;; Two helpers of the guard that move RSP, so that the guard itself never does. stress_df answers
+  ;; the direction flag in EAX. stress_poison fills the 4 KiB that the callee's frame will use. An
+  ;; earlier call may have left patterns there, and an export that restores registers without saving
+  ;; them would then load the right values by accident. It goes downwards, since Windows commits the
+  ;; stack one guard page at a time.
+  (def- helpers () -> str
+    (cat (function "stress_df"
+           (cat "  pushfq\n  .seh_stackalloc 8\n  .seh_endprologue\n  mov eax, [rsp]\n  and eax, 1024\n  add rsp, 8\n  ret\n"))
+         (function "stress_poison"
+           (cat (alloc 4088) "  .seh_endprologue\n  movabs rax, 0x5c5c5c5c5c5c5c5c\n  mov ecx, 511\n"
+                "1:\n  mov [rsp+rcx*8-8], rax\n  dec ecx\n  jnz 1b\n  add rsp, 4088\n  ret\n"))))
+
+  ;; stress_guard(callee, bits, float_mask, expected, seed, nargs) returns a bitmap: 1 for a general
+  ;; register, 2 for an XMM register, 4 for the direction flag, 8 for the result, 16 when the guard
+  ;; itself was entered misaligned and 32 when it was entered with the direction flag set. Those
+  ;; last two judge the Alien caller's outgoing frame. A misaligned entry ends there, without the
+  ;; call: the callee would inherit the misalignment, and may fault on it through no fault of its own.
+  (def- guard () -> str
+    (function "stress_guard"
+      (cat (for-gprs (lambda ((reg str) (_b str) (_o i64)) -> str (push-reg reg)) (gprs))
+           "  # 96 bytes of outgoing arguments, 160 host XMM saves, 160 patterns, locals, alignment.\n"
+           (alloc 488) (for-range save-xmm 0 9) "  .seh_endprologue\n"
+           "  xor r10d, r10d\n  test spl, 15\n  jz 1f\n  or r10d, 16\n1:\n"
+           "  call stress_df\n  test eax, eax\n  jz 1f\n  or r10d, 32\n1:\n  cld\n"
+           "  test r10d, 16\n  jnz .Lguard_restore\n"
+           "  mov [rsp+464], r10\n  mov [rsp+416], rcx\n  mov [rsp+424], rdx\n  mov [rsp+432], r8\n"
+           "  mov [rsp+440], r9\n"
+           "  mov rax, [rsp+592]\n  mov [rsp+448], rax\n  mov rax, [rsp+600]\n  mov [rsp+456], rax\n"
+           "  call stress_poison\n"
+           (for-range shadow-poison 0 3)
+           "  mov r11, [rsp+424]\n"
+           (for-range stack-arg 4 11)
+           (for-range seed-xmm 0 9)
+           "  mov r10, [rsp+448]\n"
+           (for-gprs (lambda ((reg str) (bits str) (_o i64)) -> str
+                       (cat "  movabs " reg ", " bits "\n  xor " reg ", r10\n")) (gprs))
+           "  mov ecx, -17\n  mov edx, -18\n  mov r8d, -19\n  mov r9d, -20\n"
+           "  pxor xmm0, xmm0\n  pxor xmm1, xmm1\n  pxor xmm2, xmm2\n  pxor xmm3, xmm3\n"
+           "  pcmpeqd xmm4, xmm4\n  pcmpeqd xmm5, xmm5\n"
+           (for-range register-arg 0 3)
+           "  mov r11, [rsp+416]\n  call r11\n"
+           "  mov r10, [rsp+464]\n"
+           "  cmp rax, [rsp+440]\n  je 1f\n  or r10d, 8\n1:\n"
+           (for-gprs (lambda ((reg str) (bits str) (_o i64)) -> str
+                       (cat "  movabs r11, " bits "\n  xor r11, [rsp+448]\n  cmp " reg ", r11\n"
+                            "  je 1f\n  or r10d, 1\n1:\n")) (gprs))
+           (for-range (lambda ((i i64)) -> str (compare-xmm i (fx+ 256 (fx* 16 i)) "or r10d, 2")) 0 9)
+           "  call stress_df\n  test eax, eax\n  jz 1f\n  or r10d, 4\n1:\n  cld\n"
+           ".Lguard_restore:\n" (for-range restore-xmm 0 9)
+           "  mov eax, r10d\n  add rsp, 488\n"
+           "  pop r15\n  pop r14\n  pop r13\n  pop r12\n  pop rsi\n  pop rdi\n  pop rbp\n  pop rbx\n  ret\n")))
+
+  ;; The host callback that overwrites the nonvolatile XMM registers, and a callee that breaks three
+  ;; rules on purpose so the client can prove the guard notices. The callback also overwrites its
+  ;; shadow space and every volatile register. It answers 123 only when the Alien frame that called it
+  ;; was 16-byte aligned with the direction flag clear. The low half of XMM15 survives the faulty
+  ;; callee, so a checker that compares only 64 bits misses that one, and the guard must report
+  ;; exactly 1+2+4. That callee never moves RSP and has no unwind data, which Windows allows for a leaf.
+  (def- callbacks () -> str
+    (cat (function "stress_dirty"
+           (cat (alloc 40) "  .seh_endprologue\n  test spl, 15\n  jnz 1f\n"
+                "  call stress_df\n  test eax, eax\n  jnz 1f\n"
+                "  mov qword ptr [rsp+48], -71\n  mov qword ptr [rsp+56], -72\n"
+                "  mov qword ptr [rsp+64], -73\n  mov qword ptr [rsp+72], -74\n"
+                "  .irp r,rcx,rdx,r8,r9,r10,r11\n    mov \\r, -77\n  .endr\n"
+                "  .irp x,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n    pcmpeqd xmm\\x, xmm\\x\n  .endr\n"
+                "  mov eax, 123\n  jmp 2f\n1:\n  cld\n  mov eax, -1\n2:\n  add rsp, 40\n  ret\n"))
+         "\nstress_clobber:\n  xor r12d, r12d\n  movq xmm15, xmm15\n  std\n  mov eax, 123\n  ret\n"))
+
+  ;; Two cases that judge the guard, each called through another guard, so that the inner one also has
+  ;; to give back every register it was entered with.
+  ;; stress_misaligned enters the guard with RSP%16=0 and answers the bitmap. The callee it names is the
+  ;; faulty one, so any bit other than 16 means that the guard called it.
+  ;; stress_unwind has a guard with other patterns call stress_walk, which captures its own CONTEXT and
+  ;; unwinds two frames with it, itself and the guard. That CONTEXT must then hold what is true in
+  ;; stress_unwind right after the call: the return address, RSP, and all the nonvolatile registers,
+  ;; which are those of the outer guard. It answers 77.
+  (def- guard-cases () -> str
+    (cat (function "stress_misaligned"
+           (cat (alloc 64) "  .seh_endprologue\n  lea rcx, [rip+stress_clobber]\n  mov rdx, rsp\n  xor r8d, r8d\n"
+                "  mov r9d, 123\n  mov qword ptr [rsp+32], 5\n  mov qword ptr [rsp+40], 0\n"
+                "  call stress_guard\n  add rsp, 64\n  ret\n"))
+         (function "stress_walk"
+           (cat (push-reg "rbx") (push-reg "rsi") (alloc 88) "  .seh_endprologue\n"
+                "  mov rbx, rcx\n  xor esi, esi\n  call RtlCaptureContext\n"
+                "1:\n  mov rcx, [rbx+248]\n  lea rdx, [rsp+64]\n  xor r8d, r8d\n  call RtlLookupFunctionEntry\n"
+                "  test rax, rax\n  jz 2f\n"
+                "  xor ecx, ecx\n  mov rdx, [rsp+64]\n  mov r8, [rbx+248]\n  mov r9, rax\n  mov [rsp+32], rbx\n"
+                "  lea rax, [rsp+72]\n  mov [rsp+40], rax\n  lea rax, [rsp+80]\n  mov [rsp+48], rax\n"
+                "  mov qword ptr [rsp+56], 0\n  call RtlVirtualUnwind\n"
+                "  inc esi\n  cmp esi, 2\n  jb 1b\n2:\n  mov eax, esi\n  add rsp, 88\n  pop rsi\n  pop rbx\n  ret\n"))
+         (function "stress_unwind"
+           (cat "  # 48 bytes of outgoing arguments, 96 argument bits, 1,232 for the CONTEXT, alignment.\n"
+                (alloc 1384) "  .seh_endprologue\n  lea rax, [rsp+144]\n  mov [rsp+48], rax\n"
+                "  lea rcx, [rip+stress_walk]\n  lea rdx, [rsp+48]\n  xor r8d, r8d\n  mov r9d, 2\n"
+                "  movabs rax, 0x13579bdf02468ace\n  mov [rsp+32], rax\n  mov qword ptr [rsp+40], 1\n"
+                "  call stress_guard\n.Lunwound:\n  test eax, eax\n  jnz 2f\n"
+                "  lea rax, [rip+.Lunwound]\n  cmp [rsp+392], rax\n  jne 2f\n  cmp [rsp+296], rsp\n  jne 2f\n"
+                (for-gprs (lambda ((reg str) (_b str) (offset i64)) -> str
+                            (cat "  cmp [rsp+" (str (fx+ 144 offset)) "], " reg "\n  jne 2f\n")) (gprs))
+                (for-range (lambda ((i i64)) -> str (compare-xmm i (fx+ 656 (fx* 16 i)) "jmp 2f")) 0 9)
+                "  mov eax, 77\n  jmp 3f\n2:\n  mov eax, -1\n3:\n  add rsp, 1384\n  ret\n"))))
+
+  ;; A function that answers the address of another one, for the client to pass on.
+  (def- address-of ((names (list str))) -> str
+    (if (null names) ""
+      (cat ".globl " (car names) "_addr\n" (car names) "_addr:\n  lea rax, [rip+" (car names) "]\n  ret\n"
+           (address-of (cdr names)))))
+
+  ;; The whole assembler file.
+  (def register-guard-source () -> str
+    (cat ".intel_syntax noprefix\n.text\n" (helpers) (guard) (callbacks) (guard-cases) "\n"
+         (address-of (list "stress_guard" "stress_dirty" "stress_clobber" "stress_misaligned" "stress_unwind")))))

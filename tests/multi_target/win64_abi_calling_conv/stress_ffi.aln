@@ -1,0 +1,56 @@
+;;; The C-frame cases of the stress DLLs: hops between two libraries, re-entry through a C address,
+;;; a peer that raises, and a host callback that overwrites the nonvolatile XMM registers. These live
+;;; apart from the payload because a standalone program may not contain call-c-fn, and the parity
+;;; program has to run that payload with no C ABI in the way.
+(module stress_ffi
+  (import stress_gc :as g)
+  (import stress_payload :as p)
+  (export hop recurse call-throw throw-after-dirty dirty-gc)
+
+  ;; True for the invariant arguments that every hop, recursion and callback case carries.
+  (def- carried-p ((x f64) (a i64) (y f64) (b i64)) -> bool
+    (and (f64= x 3.625) (fx= a -4300000004) (f64= y -5.75) (fx= b 6700000006)))
+
+  ;; The payload's work, and proof from this library's own counters that it collected.
+  (def- worked ((seed i64) (n i64)) -> bool !ffi
+    (let ((before (g/collections))) (and (fx>= before 0) (p/work seed n) (fx> (g/collections) before))))
+
+  ;; One hop between two DLLs. The peer gets this DLL's own address, so the two call each other in
+  ;; turn through the C ABI, and each frame collects and then rechecks what it carried across.
+  (def hop ((who i64) (peer int) (mine int) (depth i64) (x f64) (a i64) (y f64) (b i64)) -> i64 !ffi
+    (let* ((before (and (carried-p x a y b) (worked (fx+ who depth) 700)))
+           (below (if (fx<= depth 0) 0
+                    (call-c-fn (c-fn (c-ptr c-ptr i64 f64 i64 f64 i64) -> i64)
+                      peer mine peer (fx- depth 1) x a y b))))
+      (if (and before (carried-p x a y b) (worked (fx+ who (fx+ depth 500)) 300) (fx>= below 0))
+        (fx+ who below) -1000000)))
+
+  ;; Re-enter this same export through its C address, which puts a fresh C frame and a collection
+  ;; between every two Alien frames of one library.
+  (def recurse ((who i64) (self-addr int) (depth i64) (x f64) (a i64) (y f64) (b i64)) -> i64 !ffi
+    (let* ((before (and (carried-p x a y b) (worked (fx+ who depth) 700)))
+           (below (if (fx<= depth 0) 0
+                    (call-c-fn (c-fn (c-ptr i64 f64 i64 f64 i64) -> i64)
+                      self-addr self-addr (fx- depth 1) x a y b))))
+      (if (and before (carried-p x a y b) (fx>= below 0)) (fx+ 1 below) -1000000)))
+
+  ;; Call a peer export that raises. Its sentinel has to come back as an ordinary value, and this
+  ;; library must still collect and answer correctly afterwards.
+  (def call-throw ((who i64) (peer int) (dirty int) (x f64) (a i64) (y f64) (b i64)) -> i64 !ffi
+    (let* ((before (and (carried-p x a y b) (worked (fx+ who 900) 700)))
+           (sentinel (call-c-fn (c-fn (c-ptr f64 i64 f64 i64) -> i64) peer dirty x a y b)))
+      (if (and before (fx= sentinel -77) (carried-p x a y b) (worked (fx+ who 901) 700)) (fx+ who 77) -1000000)))
+
+  ;; Collect, let the host callback overwrite every nonvolatile XMM register, and then raise. No
+  ;; float is live across the callback, since a callback that breaks the ABI owes the caller none.
+  ;; The trampoline's own save is the only thing that can give the host its registers back.
+  (def throw-after-dirty ((who i64) (dirty int) (x f64) (a i64) (y f64) (b i64)) -> i64 (!ffi !try)
+    (let ((ok (and (carried-p x a y b) (worked (fx+ who 950) 2000))))
+      (if (and ok (fx= (call-c-fn (c-fn () -> i64) dirty) 123))
+        (error "abi stress throw")
+        -1000000)))
+
+  ;; The same shape on the ordinary return path, with more churn before the callback.
+  (def dirty-gc ((who i64) (dirty int) (x f64) (a i64) (y f64) (b i64)) -> i64 !ffi
+    (let ((ok (and (carried-p x a y b) (worked (fx+ who 980) 4000))))
+      (if (and ok (fx= (call-c-fn (c-fn () -> i64) dirty) 123)) (fx+ who 123) -1000000))))

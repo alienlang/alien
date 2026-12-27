@@ -1,0 +1,343 @@
+;;; The Win64 client. It links no Alien library at all: both stress DLLs come from LoadLibraryW and
+;;; GetProcAddress, and every export call goes through the assembled register guard in stress_asm.aln.
+;;; So the registers are judged around calls that collect, hop between libraries, raise, and run a
+;;; host callback, rather than around light exports that only compare their arguments. Each call must
+;;; also raise the collection count of every library it works in, read from that library itself.
+;;; The driver runs this program in the directory that holds the DLLs.
+(import str :as s)
+
+(extern-c load-dll "LoadLibraryW" ((path c-ptr)) -> c-ptr)
+(extern-c dll-symbol "GetProcAddress" ((handle c-ptr) (name c-str)) -> c-ptr)
+(extern-c free-dll "FreeLibrary" ((handle c-ptr)) -> i32)
+(extern-c module-handle "GetModuleHandleW" ((name c-ptr)) -> c-ptr)
+(extern-c utf8-to-wide "MultiByteToWideChar" ((code u32) (flags u32) (src c-str) (n i32) (dst c-ptr) (cap i32)) -> i32)
+(extern-c guard "stress_guard" ((callee c-ptr) (bits c-ptr) (mask i64) (expected i64) (seed i64) (nargs i64)) -> i64)
+(extern-c guard-addr "stress_guard_addr" () -> c-ptr)
+(extern-c dirty-addr "stress_dirty_addr" () -> c-ptr)
+(extern-c clobber-addr "stress_clobber_addr" () -> c-ptr)
+(extern-c misaligned-addr "stress_misaligned_addr" () -> c-ptr)
+(extern-c unwind-addr "stress_unwind_addr" () -> c-ptr)
+(extern-c function-entry "RtlLookupFunctionEntry" ((pc c-ptr) (base c-ptr) (history c-ptr)) -> c-ptr)
+(extern-c tls-alloc "TlsAlloc" () -> u32)
+(extern-c tls-free "TlsFree" ((slot u32)) -> i32)
+(extern-c virtual-query "VirtualQuery" ((p c-ptr) (info c-ptr) (n i64)) -> i64)
+
+;; A loaded library: its module handle and the prefix of its lifecycle exports.
+(struct Lib (handle int) (prefix str))
+
+;; Print one record and keep the result, so a failure does not hide the cases after it.
+(def- report ((name str) (ok bool)) -> bool !io
+  (progn (print (cat (if ok "PASS " "FAIL ") name)) ok))
+
+;; The same, with the guard bitmap in the record when the registers were not preserved.
+(def- report-bits ((name str) (bits i64)) -> bool !io
+  (report (if (fx= bits 0) name (cat name " bitmap=" (str bits))) (fx= bits 0)))
+
+;; Widen an ASCII path or module name into dst, terminator included.
+(def- widen ((text str) (dst int)) -> bool !ffi
+  (fx= (utf8-to-wide 65001 8 text -1 dst 512) (fx+ (len text) 1)))
+
+;; An export address, or 0. Callers check for 0 before they call anything.
+(def- symbol ((lib Lib) (name str)) -> int !ffi (dll-symbol (lib-handle lib) name))
+
+;; A lifecycle export of this library, by its suffix.
+(def- lifecycle ((lib Lib) (name str)) -> i64 !ffi
+  (let ((at (symbol lib (cat (lib-prefix lib) name))))
+    (if (= at 0) -999 (call-c-fn (c-fn () -> i32) at))))
+
+;; What an export without arguments answers, called directly.
+(def- ask ((lib Lib) (name str)) -> i64 !ffi
+  (let ((at (symbol lib name))) (if (= at 0) -999 (call-c-fn (c-fn () -> i64) at))))
+
+;; The identity of a library. This is also the lazy-init case, so it must be able to run before any
+;; explicit alien_lib_init.
+(def- who ((lib Lib)) -> i64 !ffi (ask lib "stress_who"))
+
+;; The text of a NUL-terminated string at p, up to a bound so a bad pointer cannot run away.
+(def- c-text ((p int) (i i64) (acc str)) -> str !ffi
+  (let ((b (ffi-read-u8 p i)))
+    (if (or (fx= b 0) (fx>= i 200)) acc (c-text p (fx+ i 1) (cat acc (bytes-byte b))))))
+
+;; This library's last error text, or "" when it has none.
+(def- last-error ((lib Lib)) -> str !ffi
+  (let* ((at (symbol lib (cat (lib-prefix lib) "alien_last_error")))
+         (p (if (= at 0) 0 (call-c-fn (c-fn () -> c-ptr) at))))
+    (if (= p 0) "" (c-text p 0 ""))))
+
+;; ---- Argument buffers ----
+;; A slot is ("i" integer), ("f" double) or ("b" raw bits). Raw bits carry the NaN payload and the
+;; negative zero, which must not pass through any floating operation on their way to the callee.
+
+;; True when the slot belongs in an XMM register.
+(def- float-slot-p ((slot any)) -> bool (not (equal (nth 0 slot) "i")))
+
+;; Write slots into buf from position i, eight bytes each.
+(def- write-slots ((buf int) (i i64) (slots (list any))) -> any !ffi
+  (if (null slots) nil
+    (let ((slot (car slots)))
+      (if (equal (nth 0 slot) "f")
+        (ffi-write-f64 buf (fx* 8 i) (nth 1 slot))
+        (ffi-write-i64 buf (fx* 8 i) (nth 1 slot)))
+      (write-slots buf (fx+ i 1) (cdr slots)))))
+
+;; Twelve argument slots, and after them the number of guarded calls so far.
+(def- buf-bytes () -> i64 104)
+
+;; Zero twelve slots, then write this case's arguments over them.
+(def- fill ((buf int) (slots (list any))) -> any !ffi
+  (progn (ffi-write-bytes buf 96 (s/repeat (bytes-byte 0) 96)) (write-slots buf 0 slots)))
+
+;; Which of the first four slots are doubles, as the guard's mask.
+(def- mask-of ((i i64) (slots (list any)) (acc i64)) -> i64
+  (if (or (null slots) (fx>= i 4)) acc
+    (mask-of (fx+ i 1) (cdr slots) (if (float-slot-p (car slots)) (fxor acc (fxshl 1 i)) acc))))
+
+;; Count one more guarded call, and make its seed. No two calls of a run share one, so the register
+;; patterns never repeat and an export that restores a value from any earlier call is noticed.
+(def- next-seed ((buf int)) -> i64 !ffi
+  (let ((n (fx+ (ffi-read-i64 buf 96) 1)))
+    (ffi-write-i64 buf 96 n)
+    (fx+ 1099511627776 (fx* n 2654435761))))
+
+;; Call one address through the guard. A missing export is its own bitmap, not a crash.
+(def- guarded-only ((buf int) (callee int) (slots (list any)) (expected i64)) -> i64 !ffi
+  (if (= callee 0) 64
+    (progn (fill buf slots) (guard callee buf (mask-of 0 slots 0) expected (next-seed buf) (len slots)))))
+
+;; How often each library has collected on this thread.
+(def- collections ((libs (list Lib))) -> (list i64) !ffi
+  (if (null libs) nil (cons (ask (car libs) "stress_collections") (collections (cdr libs)))))
+
+;; True when every count is valid and higher than before.
+(def- grew-p ((before (list i64)) (after (list i64))) -> bool
+  (or (null before)
+      (and (fx>= (car before) 0) (fx> (car after) (car before)) (grew-p (cdr before) (cdr after)))))
+
+;; Call one export through the guard. The bitmap has 256 more when one of libs did not collect.
+(def- guarded ((buf int) (libs (list Lib)) (callee int) (slots (list any)) (expected i64)) -> i64 !ffi
+  (let* ((before (collections libs)) (bits (guarded-only buf callee slots expected)))
+    (if (grew-p before (collections libs)) bits (fx+ bits 256))))
+
+;; The invariant arguments of the hop, recursion and callback cases.
+(def- carried () -> (list any) (list (list "f" 3.625) (list "i" -4300000004) (list "f" -5.75) (list "i" 6700000006)))
+
+;; The arity cases, with the arguments each export checks after its work. The shapes are chosen so
+;; that the register banks and the stack both carry doubles and wide integers: a prefix of one
+;; alternating signature would leave several positions untested.
+(def- arity-cases () -> (list any)
+  (list
+    (list "stress_0" 7100 nil)
+    (list "stress_1" 7101 (list (list "b" -9223372036854775808)))
+    (list "stress_4" 7104 (list (list "f" 2.125) (list "i" -5000000001) (list "f" -4.5) (list "i" 4000000003)))
+    (list "stress_5" 7105
+      (list (list "i" 11000000001) (list "f" -2.25) (list "i" -3300000003) (list "f" 4.75) (list "f" -6.125)))
+    (list "stress_6" 7106
+      (list (list "f" 1.5) (list "f" -2.5) (list "i" 3000000003) (list "i" -4000000004)
+            (list "i" 5000000005) (list "f" -6.375)))
+    (list "stress_8" 7108
+      (list (list "i" -1100000001) (list "i" 2200000002) (list "f" 3.375) (list "f" -4.625)
+            (list "f" 5.875) (list "i" -6600000006) (list "f" -7.0625) (list "i" 8800000008)))
+    (list "stress_12" 7112 (twelve-slots))))
+
+;; Twelve arguments: eight of them on the stack, ending in a quiet NaN payload.
+(def- twelve-slots () -> (list any)
+  (list (list "f" -1.375) (list "i" 2200000002) (list "i" -3300000003) (list "f" 4.5625)
+        (list "i" 5500000005) (list "f" -6.6875) (list "i" -7700000007) (list "f" 8.8125)
+        (list "i" 9900000009) (list "f" -10.9375) (list "i" -11000000011) (list "b" 9221120237041095220)))
+
+;; Guarded calls of one case, n of them, or the first bitmap that was not clean. Repeating matters:
+;; later calls collect with a heap the earlier ones left behind.
+(def- rounds ((buf int) (lib Lib) (name str) (slots (list any)) (expected i64) (n i64)) -> i64 !ffi
+  (if (fx<= n 0) 0
+    (let ((bits (guarded buf (list lib) (symbol lib name) slots expected)))
+      (if (fx= bits 0) (rounds buf lib name slots expected (fx- n 1)) bits))))
+
+;; Every arity case of one library, one record each.
+(def- arity-records ((buf int) (lib Lib) (cases (list any)) (acc bool)) -> bool (!io !ffi)
+  (if (null cases) acc
+    (let* ((case (car cases))
+           (ok (report-bits (cat "guarded-" (nth 0 case))
+                 (rounds buf lib (nth 0 case) (nth 2 case) (nth 1 case) 4))))
+      (arity-records buf lib (cdr cases) (and acc ok)))))
+
+;; One guarded twelve-argument call, which is how the client asks whether a library still works.
+(def- twelve ((buf int) (lib Lib)) -> i64 !ffi (rounds buf lib "stress_12" (twelve-slots) 7112 1))
+
+;; One guarded hop that starts in the library from and alternates with to, depth more times.
+(def- hop ((buf int) (from Lib) (to Lib) (depth i64) (sum i64)) -> i64 !ffi
+  (guarded buf (list from to) (symbol from "stress_hop")
+    (append (list (list "i" (symbol to "stress_hop")) (list "i" (symbol from "stress_hop")) (list "i" depth)) (carried)) sum))
+
+;; One guarded call of an export that takes slots and then the invariant arguments.
+(def- carrying ((buf int) (lib Lib) (name str) (slots (list any)) (sum i64)) -> i64 !ffi
+  (guarded buf (list lib) (symbol lib name) (append slots (carried)) sum))
+
+;; Guarded hops between the libraries in both directions, re-entry through a C address in each, the
+;; callback that overwrites XMM6 to XMM15, and a peer that raises. Depth 47 alternating from either
+;; side visits each library 24 times, so the sum identifies every level.
+(def- c-frame-records ((buf int) (a Lib) (b Lib)) -> bool (!io !ffi)
+  (let* ((dirty (list (list "i" (dirty-addr))))
+         (r1 (report-bits "guarded-hop-a-b" (hop buf a b 47 72000)))
+         (r2 (report-bits "guarded-hop-b-a" (hop buf b a 47 72000)))
+         (r3 (report-bits "guarded-recurse-a"
+               (carrying buf a "stress_recurse" (list (list "i" (symbol a "stress_recurse")) (list "i" 63)) 64)))
+         (r4 (report-bits "guarded-recurse-b"
+               (carrying buf b "stress_recurse" (list (list "i" (symbol b "stress_recurse")) (list "i" 31)) 32)))
+         (r5 (report-bits "guarded-dirty-a" (carrying buf a "stress_dirty" dirty 1123)))
+         (r6 (report-bits "guarded-dirty-b" (carrying buf b "stress_dirty" dirty 2123)))
+         (r7 (report-bits "guarded-call-throw-a"
+               (guarded buf (list a b) (symbol a "stress_call_throw")
+                 (cons (list "i" (symbol b "stress_throw")) (append dirty (carried))) 1077)))
+         (r8 (report-bits "guarded-call-throw-b"
+               (guarded buf (list b a) (symbol b "stress_call_throw")
+                 (cons (list "i" (symbol a "stress_throw")) (append dirty (carried))) 2077))))
+    (and r1 r2 r3 r4 r5 r6 r7 r8)))
+
+;; True when Windows finds the unwind data of the guard, from its first byte on: version 1 without a
+;; handler, and 30 codes for eight pushes, an allocation of 488 bytes (two) and ten XMM saves (two
+;; each). The faulty callee is a leaf and must have none, so the lookup can fail.
+(def- unwind-data-p () -> bool !ffi
+  (let* ((base (ffi-alloc-buf 8)) (leaf (function-entry (clobber-addr) base 0))
+         (at (guard-addr)) (entry (function-entry at base 0)) (image (ffi-read-i64 base 0)))
+    (ffi-free-buf base 8)
+    (and (= leaf 0) (not (= entry 0)) (= (+ image (ffi-read-u32 entry 0)) at)
+         (let ((info (+ image (ffi-read-u32 entry 8)))) (and (fx= (ffi-read-u8 info 0) 1) (fx= (ffi-read-u8 info 2) 30))))))
+
+;; The guard itself: Windows can unwind through it back to its caller's registers, and it reports a
+;; misaligned caller instead of crashing.
+(def- guard-records ((buf int)) -> bool (!io !ffi)
+  (let* ((r1 (report "guard-has-unwind-data" (unwind-data-p)))
+         (r2 (report-bits "guard-unwinds-to-its-caller" (guarded-only buf (unwind-addr) nil 77)))
+         (r3 (report-bits "misaligned-entry-is-bit-16" (guarded-only buf (misaligned-addr) nil 16))))
+    (and r1 r2 r3)))
+
+;; The slots with position i replaced.
+(def- replace-slot ((slots (list any)) (i i64) (slot any)) -> (list any)
+  (cond ((null slots) nil) ((fx= i 0) (cons slot (cdr slots)))
+    (t (cons (car slots) (replace-slot (cdr slots) (fx- i 1) slot)))))
+
+;; The guard and the exports have to be able to fail: a callee that breaks three rules, an expected
+;; result that is wrong by one, a stack argument with one bit flipped, an export that does no work and
+;; so does not collect, and an absent symbol.
+(def- negative-records ((buf int) (a Lib)) -> bool (!io !ffi)
+  (let* ((slots (twelve-slots))
+         (flipped (replace-slot slots 8 (list "i" 9900000008)))
+         (r1 (report "guard-notices-clobbers" (fx= (guarded-only buf (clobber-addr) nil 123) 7)))
+         (r2 (report "guard-notices-wrong-result" (fx= (guarded buf (list a) (symbol a "stress_0") nil 7101) 8)))
+         (r3 (report-bits "export-rejects-flipped-stack-argument"
+               (guarded buf (list a) (symbol a "stress_12") flipped -7112)))
+         (r4 (report "client-notices-no-collection" (fx= (guarded buf (list a) (symbol a "stress_who") nil 1000) 256)))
+         (r5 (report "missing-symbol" (= (symbol a "stress_symbol_that_does_not_exist") 0))))
+    (and r1 r2 r3 r4 r5)))
+
+;; Load a DLL by its relative path, or a library with handle 0.
+(def- load ((path str) (prefix str) (wide int)) -> Lib !ffi
+  (make-lib (if (widen path wide) (load-dll wide) 0) prefix))
+
+;; True when no module of this name is loaded.
+(def- absent-p ((name str) (wide int)) -> bool !ffi
+  (and (widen name wide) (= (module-handle wide) 0)))
+
+;; The lowest free TLS slot. Slots are handed out from the lowest up, so a library that took the lowest
+;; one gives back a slot below all the free ones, as long as those with lower slots still hold theirs.
+(def- free-slot () -> i64 !ffi (let ((slot (tls-alloc))) (tls-free slot) slot))
+
+;; Bytes of private memory in the process, from address p on. In a MEMORY_BASIC_INFORMATION the region
+;; has its size at 24, its state at 32 (65536 is free) and its type at 40 (131072 is private).
+(def- private-bytes ((info int) (p i64) (n i64)) -> i64 !ffi
+  (if (fx= (virtual-query p info 48) 0) n
+    (let ((size (ffi-read-i64 info 24)))
+      (private-bytes info (fx+ (ffi-read-i64 info 0) size)
+        (if (and (not (fx= (ffi-read-u32 info 32) 65536)) (fx= (ffi-read-u32 info 40) 131072)) (fx+ n size) n)))))
+
+;; True when a library that answered 0 to alien_lib_shutdown really is down: it stays down when asked
+;; to start again, a call gets the default 0 and leaves the reason, and a second shutdown is harmless.
+(def- closed-p ((lib Lib)) -> bool !ffi
+  (and (fx= (lifecycle lib "alien_lib_init") -1) (fx= (who lib) 0)
+       (s/contains (last-error lib) "library has been shut down") (fx= (lifecycle lib "alien_lib_shutdown") 0)))
+
+;; Detach this thread, shut the library down and unload it, in that order. The library must refuse to
+;; stop while this thread is attached. Stopping must then free its TLS slot and at least the 512 KiB of
+;; its symbol table, neither of which unloading the DLL would do. Answers "" or what went wrong.
+(def- retire ((lib Lib) (wide int)) -> str !ffi
+  (let* ((busy (lifecycle lib "alien_lib_shutdown")) (alive (fx> (who lib) 0))
+         (detached (lifecycle lib "alien_lib_thread_detach")) (slot (free-slot)) (held (private-bytes wide 0 0))
+         (stopped (lifecycle lib "alien_lib_shutdown")) (freed (fx- held (private-bytes wide 0 0)))
+         (lower (fx< (free-slot) slot)) (closed (closed-p lib)) (unloaded (free-dll (lib-handle lib))))
+    (cond
+      ((not (and (fx= busy -1) alive)) " stopped-while-attached")
+      ((not (and (fx= detached 0) (fx= stopped 0))) " did-not-stop")
+      ((not lower) " kept-its-tls-slot")
+      ((fx< freed 524288) (cat " freed-only=" (str freed)))
+      ((not closed) " still-answers")
+      ((fx= unloaded 0) " not-unloaded")
+      (t ""))))
+
+;; Record that a library was torn down and is gone.
+(def- report-retired ((name str) (lib Lib) (module str) (wide int)) -> bool (!io !ffi)
+  (let* ((why (retire lib wide)) (gone (absent-p module wide)))
+    (report (cat name why (if gone "" " still-loaded")) (and (equal why "") gone))))
+
+;; Both libraries up, one of them lazily, then every guarded case while they share the process.
+(def- shared-records ((buf int) (a Lib) (b Lib) (wide int)) -> bool (!io !ffi)
+  (let* ((lazy (who a)) (init-a (list (lifecycle a "alien_lib_init") (lifecycle a "alien_lib_init")))
+         (init-b (list (lifecycle b "alien_lib_init") (lifecycle b "alien_lib_init")))
+         (r1 (report "lazy-and-idempotent-init"
+               (and (fx= lazy 1000) (equal init-a (list 0 0)) (equal init-b (list 0 0)) (fx= (who b) 2000))))
+         (again (load ".\\alien-abi-stress-a.dll" "sa_" wide))
+         (r2 (report "second-load-is-a-reference"
+               (and (= (lib-handle again) (lib-handle a)) (not (fx= (free-dll (lib-handle again)) 0))
+                    (fx= (who a) 1000))))
+         (r3 (arity-records buf a (arity-cases) t))
+         (r4 (report-bits "guarded-b-stress_12" (rounds buf b "stress_12" (twelve-slots) 7112 4)))
+         (r5 (c-frame-records buf a b))
+         (before (collections (list a)))
+         (thrown (guarded-only buf (symbol a "stress_throw") (cons (list "i" (dirty-addr)) (carried)) -77))
+         (message (last-error a))
+         (r6 (report-bits "guarded-throw-a" (if (grew-p before (collections (list a))) thrown (fx+ thrown 256))))
+         (r7 (report "throw-leaves-its-message" (s/contains message "abi stress throw")))
+         (r8 (report-bits "library-works-after-a-throw" (twelve buf a)))
+         (detached (lifecycle a "alien_lib_thread_detach"))
+         (r9 (report-bits "thread-reattaches-after-detach" (if (fx= detached 0) (twelve buf a) 128)))
+         (r10 (guard-records buf)) (r11 (negative-records buf a)))
+    (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10 r11)))
+
+;; Write the collections since each library was loaded again, and the nursery sizes, to the errors, where
+;; the driver shows them. They follow the collector's own policy, so the records do not pin them.
+(def- log-collections ((a Lib) (b Lib)) -> any (!io !ffi)
+  (print-err (cat "collections a=" (str (ask a "stress_collections")) " b=" (str (ask b "stress_collections"))
+               " nursery a=" (str (ask a "stress_nursery")) " b=" (str (ask b "stress_nursery")))))
+
+;; Take each library away while the other keeps working, load it again, and hop once more. A shared
+;; runtime, a leaked module or state that survives shutdown shows up somewhere in here.
+(def- lifecycle-records ((buf int) (a Lib) (b Lib) (wide int)) -> bool (!io !ffi)
+  (let* ((r1 (report-retired "shutdown-and-unload-b" b "alien-abi-stress-b.dll" wide))
+         (r2 (report-bits "a-works-without-b" (twelve buf a)))
+         (b2 (load ".\\alien-abi-stress-b.dll" "sb_" wide))
+         (r3 (report "reload-b" (and (not (= (lib-handle b2) 0)) (fx= (lifecycle b2 "alien_lib_init") 0)
+                                     (fx= (who b2) 2000))))
+         (r4 (report-bits "hop-after-reloading-b" (hop buf a b2 15 24000)))
+         (r5 (report-retired "shutdown-and-unload-a" a "alien-abi-stress-a.dll" wide))
+         (r6 (report-bits "b-works-without-a" (twelve buf b2)))
+         (a2 (load ".\\alien-abi-stress-a.dll" "sa_" wide))
+         (r7 (report "reload-a" (and (not (= (lib-handle a2) 0)) (fx= (lifecycle a2 "alien_lib_init") 0)
+                                     (fx= (who a2) 1000))))
+         (r8 (report-bits "hop-after-reloading-a" (hop buf b2 a2 15 24000)))
+         (_ (log-collections a2 b2))
+         (r9 (report-retired "shutdown-and-unload-b-again" b2 "alien-abi-stress-b.dll" wide))
+         (r10 (report-retired "shutdown-and-unload-a-again" a2 "alien-abi-stress-a.dll" wide)))
+    (and r1 r2 r3 r4 r5 r6 r7 r8 r9 r10)))
+
+;; Load both DLLs before anything else, since the point is that they coexist.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((buf (ffi-alloc-buf (buf-bytes))) (wide (ffi-alloc-buf 1024))
+         (a (load ".\\alien-abi-stress-a.dll" "sa_" wide)) (b (load ".\\alien-abi-stress-b.dll" "sb_" wide))
+         (_ (ffi-write-i64 buf 96 0))
+         (loaded (report "two-dlls-loaded"
+                   (and (not (= (lib-handle a) 0)) (not (= (lib-handle b) 0))
+                        (not (= (lib-handle a) (lib-handle b))))))
+         (ok (and loaded (let* ((shared (shared-records buf a b wide)) (life (lifecycle-records buf a b wide)))
+                           (and shared life)))))
+    (ffi-free-buf wide 1024)
+    (ffi-free-buf buf (buf-bytes))
+    (if ok 0 1)))

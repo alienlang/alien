@@ -1,0 +1,108 @@
+;;; Shared payload for the Win64 ABI stress DLLs and for the Linux and Win64 parity program.
+;;; The plain calling-convention suite already checks light exports of every arity, so every export here
+;;; does real work before it answers. It keeps some objects alive, walks a mutually recursive chain that
+;;; holds heap values in every frame, and at the bottom of that chain allocates more than a whole nursery.
+;;; A library thread starts with 4 MiB, which no compiler option changes: --gc-size sizes the main thread
+;;; of a program and does nothing with --lib. So a collection runs inside the export while its arguments
+;;; are still live, and the export checks those arguments only after that work has finished. The DLLs count
+;;; their collections (stress_gc.aln), and the client rejects a call that ran without one.
+(module stress_payload
+  (export work fact arity-0 arity-1 arity-4 arity-5 arity-6 arity-8 arity-12)
+
+  ;; Text of at least n bytes, made from copies of p.
+  (def- tile ((p str) (n i64)) -> str (if (fx>= (len p) n) p (tile (cat p p) n)))
+
+  ;; Product of acc and the integers up to k. The result is a bignum for the values used here.
+  (def fact ((k i64) (acc int)) -> int (if (fx<= k 1) acc (fact (fx- k 1) (* acc k))))
+
+  ;; One heap object that is described fully by k and seed.
+  (def- make-obj ((k i64) (seed i64)) -> any
+    (case (mod k 4)
+      (0 (cat (str (fx+ k seed)) (tile "stress-text-" (fx+ 40 (mod (fx* k 37) 300)))))
+      (1 (vec k (str seed) (list k (fx* k k) seed) (f64 k)))
+      (2 (put (put (make-map) (str k) (list k seed)) "seed" seed))
+      (else (fact 24 (fx+ (fx+ k seed) 1)))))
+
+  ;; Allocate n objects and drop most of them, keeping an odd survivor so that some are promoted.
+  ;; The count comes back only when every object still reads as it was built.
+  (def- churn ((n i64) (seed i64) (keep (list any)) (acc i64)) -> i64
+    (if (fx<= n 0)
+      acc
+      (let ((o (make-obj n seed)))
+        (if (equal o (make-obj n seed))
+          (churn (fx- n 1) seed
+            (cond ((fx= (mod n 97) 0) nil) ((fx= (mod n 7) 0) (cons o keep)) (t keep))
+            (fx+ acc 1))
+          -1000000))))
+
+  ;; True when n strings of 24 KiB each have their length. Smaller than the 32 KiB from which objects skip
+  ;; the nursery, and with the halves that tile makes on the way, each one takes 48 KiB of it.
+  (def- flood ((n i64)) -> bool
+    (or (fx<= n 0) (and (fx= (len (tile "flood-text--" 24000)) 24576) (flood (fx- n 1)))))
+
+  ;; The end of the chain below, 0 or a negative marker. 120 strings are 5.6 MiB, more than the nursery
+  ;; holds, so this collects at least once with every frame of the chain live.
+  (def- bottom ((seed i64)) -> i64
+    (if (and (fx= (churn 600 seed nil 0) 600) (flood 120)) 0 -1000000))
+
+  ;; Half of a mutually recursive chain. Each frame holds a string, a vector and a bignum across the
+  ;; call below it.
+  (def- ping ((k i64) (seed i64)) -> i64
+    (let* ((s (cat "ping-" (str k) "-" (str seed) (tile "frame-" 90))) (v (vec k s (fact 22 (fx+ k 1))))
+           (below (if (fx<= k 0) (bottom seed) (pong (fx- k 1) seed))))
+      (if (and (equal (at v 1) s) (equal (at v 2) (fact 22 (fx+ k 1))) (fx>= below 0)) (fx+ below 1) -1000000)))
+
+  ;; The other half of the chain, with a map in place of the vector.
+  (def- pong ((k i64) (seed i64)) -> i64
+    (let* ((s (cat "pong-" (str k) "-" (str seed) (tile "frame-" 90))) (m (put (make-map) s (fact 23 (fx+ k 1))))
+           (below (if (fx<= k 0) (bottom seed) (ping (fx- k 1) seed))))
+      (if (and (equal (get m s) (fact 23 (fx+ k 1))) (fx>= below 0)) (fx+ below 1) -1000000)))
+
+  ;; True when n objects of churn, a 40-frame mutual recursion and a closure over heap values all
+  ;; survive the collections they cause. Every call collects, whatever n is, because of `bottom`.
+  (def work ((seed i64) (n i64)) -> bool
+    (let* ((s (cat "live-" (str seed) (tile "root-" 200))) (b (fact 30 (fx+ seed 1)))
+           (f (lambda ((k i64)) -> i64 (fx+ (len s) (fx+ (mod (+ b k) 1000003) k)))) (want (f 11))
+           (made (churn n seed nil 0)) (deep (ping 40 seed)))
+      (and (fx= made n) (fx= deep 41) (fx= (f 11) want) (equal b (fact 30 (fx+ seed 1))))))
+
+  ;; The code for an arity, or a negative marker when the arguments or the work were wrong.
+  (def- answer ((ok bool) (code i64)) -> i64 (if ok code (fx- 0 code)))
+
+  ;; No arguments at all, so only the shadow space and the alignment are in play.
+  (def arity-0 () -> i64 (answer (work 100 4000) 7100))
+
+  ;; One double in XMM0, and a negative zero, which a comparison with f64= could not tell from zero.
+  (def arity-1 ((a f64)) -> i64
+    (let ((ok (work 101 4000))) (answer (and ok (= (f64->bits a) 9223372036854775808)) 7101)))
+
+  ;; All four register slots, with the doubles in XMM0 and XMM2 and wide integers in RDX and R9.
+  (def arity-4 ((a f64) (b i64) (c f64) (d i64)) -> i64
+    (let ((ok (work 104 4000)))
+      (answer (and ok (f64= a 2.125) (fx= b -5000000001) (f64= c -4.5) (fx= d 4000000003)) 7104)))
+
+  ;; The first stack argument is a double here, just past the 32-byte shadow space.
+  (def arity-5 ((a i64) (b f64) (c i64) (d f64) (e f64)) -> i64
+    (let ((ok (work 105 4000)))
+      (answer (and ok (fx= a 11000000001) (f64= b -2.25) (fx= c -3300000003) (f64= d 4.75) (f64= e -6.125)) 7105)))
+
+  ;; Two doubles, then two integers in registers, then an integer and a double on the stack.
+  (def arity-6 ((a f64) (b f64) (c i64) (d i64) (e i64) (f f64)) -> i64
+    (let ((ok (work 106 4000)))
+      (answer (and ok (f64= a 1.5) (f64= b -2.5) (fx= c 3000000003) (fx= d -4000000004)
+                   (fx= e 5000000005) (f64= f -6.375)) 7106)))
+
+  ;; Integers in RCX and RDX and doubles in XMM2 and XMM3, with four more arguments on the stack.
+  (def arity-8 ((a i64) (b i64) (c f64) (d f64) (e f64) (f i64) (g f64) (h i64)) -> i64
+    (let ((ok (work 108 4000)))
+      (answer (and ok (fx= a -1100000001) (fx= b 2200000002) (f64= c 3.375) (f64= d -4.625)
+                   (f64= e 5.875) (fx= f -6600000006) (f64= g -7.0625) (fx= h 8800000008)) 7108)))
+
+  ;; The widest case: eight stack arguments, and the last one is a quiet NaN whose payload must
+  ;; arrive unchanged, so a callee that does arithmetic on it in passing is noticed.
+  (def arity-12 ((a f64) (b i64) (c i64) (d f64) (e i64) (f f64) (g i64) (h f64) (i i64) (j f64) (k i64) (l f64)) -> i64
+    (let ((ok (work 112 4000)))
+      (answer (and ok (f64= a -1.375) (fx= b 2200000002) (fx= c -3300000003) (f64= d 4.5625)
+                   (fx= e 5500000005) (f64= f -6.6875) (fx= g -7700000007) (f64= h 8.8125)
+                   (fx= i 9900000009) (f64= j -10.9375) (fx= k -11000000011)
+                   (= (f64->bits l) 9221120237041095220)) 7112))))
