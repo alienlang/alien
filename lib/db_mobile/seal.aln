@@ -172,10 +172,13 @@
 
   ;; Backend vtable abstracting native SecretSlot and wasm32 Option 6A key operations. new-ring derives a ring from the two
   ;; input keys and is one of two functions of this module:
-  ;; - new-ring-guarded wipes every key when a step raises. The native backend has it, and so must any other whose keys take
-  ;;   SecretSlots or something else that runs out.
-  ;; - new-ring-plain does nothing in that case. Both Wasm32 backends have it. A --wasm-no-eh module must not contain the
-  ;;   guarded one: its `unwind-protect` would double the size and stop uncaught errors from trapping.
+  ;; - new-ring-guarded wipes the keys it has when a step raises because no SecretSlot is left. The native backend has it, and
+  ;;   so must any other whose keys take something that runs out, except in a --wasm-no-eh module.
+  ;;   An exhausted heap is not fully covered: the code still allocates between taking a slot and registering its cleanup.
+  ;;   When that fails and the caller catches the error, this one key stays until the process ends.
+  ;; - new-ring-plain wipes nothing in that case. Both Wasm32 backends have it, because they are for --wasm-no-eh modules.
+  ;;   Such a module must not contain the guarded one: its `unwind-protect` would double the size and stop uncaught errors
+  ;;   from trapping.
   (struct SealBackend
     (from-bytes (fn (str) SealKey))
     (hkdf-expand-32 (fn (SealKey str) SealKey))
@@ -487,8 +490,9 @@
                            done)))))))))))))
 
   ;; Derive a ring and leave no key behind when a step raises because the process has no SecretSlot left. For SealBackend
-  ;; only: it does not validate suite-id, db-id, group-id or the keys, except that the two keys must differ. Callers use
-  ;; seal-keyring-new or a constructor that takes handles, which validate everything first.
+  ;; only: it does not validate suite-id, db-id, group-id or the keys, except that one key must be there and that two must
+  ;; differ. Callers use seal-keyring-new or a constructor that takes handles, which validate the rest first; the
+  ;; prechecked one leaves only the check for all-zero keys to its own caller.
   (def new-ring-guarded ((be SealBackend) (suite-id i64) (db-id str) (dek-in (fn () (? SealKey))) (group-id i64)
                          (sy-in (fn () (? SealKey)))) -> (res/Result SealKeyRing SealErr)
     (ring-set-up guarded-input guarded-role))
@@ -511,7 +515,7 @@
 
   ;; Construct a validated SealKeyRing from imported SealKey handles whose bytes the caller already checked to be
   ;; non-zero. Everything else is checked here: a handle without a live 32-byte key of be gives SealBadKey. Wipes the
-  ;; input keys on every validation error, right after derivation, and, with new-ring-guarded, when the runtime raises.
+  ;; input keys on every validation error, right after derivation, and, with new-ring-guarded, when no SecretSlot is left.
   (def seal-keyring-new-from-keys-prechecked ((be SealBackend) (suite-id i64) (db-id (? str)) (dek-k (? SealKey))
                                               (group-id i64) (sy-k (? SealKey))) -> (res/Result SealKeyRing SealErr)
     (keyring-from-handles be suite-id db-id dek-k group-id sy-k nil))
