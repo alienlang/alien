@@ -1,0 +1,169 @@
+;;; AArch64 assembly audit helpers and the GCC cross-compiler audit.
+
+(module harness.mlm_a64_audit
+  (export unit-isa to-asm reassemble audit-march run-a64-gcc-audit)
+  (import sh :as sh)
+  (import str :as s)
+  (import test_kernel_asm :as ka)
+  (import mlm_test_common :as tc)
+
+  ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
+  ;; Makefile: MLM_ISA for baseline units, MLM_ISA_DOTPROD for DotProd, and MLM_ISA_I8MM for I8MM (Section 7.1).
+  (def unit-isa ((cnd str) (feat str)) -> (list str) !fs-ro
+    (tc/mk-flags cnd (cond ((equal feat "dotprod+i8mm") "MLM_ISA_I8MM")
+                           ((equal feat "dotprod") "MLM_ISA_DOTPROD")
+                           (t "MLM_ISA"))))
+
+  ;; Compile src to assembly at s-path with cc and flags: the result #(rc out err).
+  (def to-asm ((cc str) (flags (list str)) (src str) (s-path str)) -> (vec any) (!io !fs-ro !exec)
+    (sh/exec-cmd (cons cc (append flags (list "-S" src "-o" s-path))) ""))
+
+  ;; Reassemble s-path (directives stripped) with the allowed feature flags: the result #(rc out err).
+  (def reassemble ((cc str) (flags (list str)) (s-path str) (dir str)) -> (vec any) (!io !fs !fs-ro !exec)
+    (let ((clean (cat s-path ".clean.s")))
+      (write-file clean (string-join (ka/strip-arch (s/split-lines (read-file s-path))) "\n"))
+      (sh/exec-cmd (cons cc (append flags (list "-c" "-x" "assembler" clean "-o" (cat dir "/reasm.o")))) "")))
+
+  ;; Both assemblers enforce the dispatch features, independently of each unit's production compile flags.
+  (def audit-march ((feat str)) -> str
+    (if (equal feat "") "-march=armv8-a" (cat "-march=armv8-a+" feat)))
+
+  ;; An AArch64 GCC: $AARCH64_CC when it is a GCC, else aarch64-linux-gnu-gcc on PATH, else the host gcc when
+  ;; gcc -dumpmachine reports aarch64; nil otherwise.
+  (def- find-a64-gcc () -> (? str) (!io !fs-ro !exec)
+    (let ((env (sh/getenv "AARCH64_CC")) (cross (sh/which "aarch64-linux-gnu-gcc")) (gc (sh/sys-which "gcc")))
+      (cond
+        ((and (stringp env) (sh/exec-p env) (s/contains (sh/basename env) "gcc")) env)
+        ((not (null cross)) cross)
+        ((and (not (null gc)) (s/starts-with (at (sh/exec-cmd (list gc "-dumpmachine") "") 1) "aarch64")) gc)
+        (t nil))))
+
+  ;; Ask the same GCC driver which GAS it invoked, not a possibly unrelated host assembler on PATH.
+  (def- gas-diagnostic ((gcc str) (src str) (dir str) (feat str)) -> str !exec
+    (let* ((r (sh/exec-cmd (list gcc "-Wa,--version" "-c" src "-o" (cat dir "/gas-version.o")) ""))
+           (lines (s/split-lines (cat (at r 1) (at r 2)))))
+      (cat "positive " (audit-march feat) " failed with " (if (pairp lines) (car lines) "unknown assembler")
+           "; GNU as before 2.42 may reject narrow DotProd/I8MM flags. Use binutils 2.42 or newer.\n")))
+
+  ;; Test one instruction both ways through the real stripping and GAS path. A broken tool must not pass.
+  (def- gcc-feature-canary ((gcc str) (dir str) (directive str) (insn str) (base str) (feat str)) -> i64
+    (!io !fs !fs-ro !exec)
+    (let* ((op (car (s/split-ws insn))) (src (cat dir "/gcc-" op ".s"))
+           (_ (write-file src (cat ".text\n\t" directive "\n\t" insn "\n")))
+           (allow (reassemble gcc (list (audit-march feat)) src dir))
+           (deny (reassemble gcc (list (audit-march base)) src dir)))
+      (if (and (fx= (at allow 0) 0) (not (fx= (at deny 0) 0)) (s/contains (at deny 2) (cat op " ")))
+        (progn (print (cat "[PASS] AArch64 GCC ISA canary: " op " rejected at " (audit-march base))) 0)
+        (let ((hint (if (and (not (fx= (at allow 0) 0)) (s/contains feat "dotprod"))
+                      (gas-diagnostic gcc src dir feat) "")))
+          (print-err (cat "[FAIL] AArch64 GCC ISA canary: " op ": " hint (at allow 2) (at deny 2))) 1))))
+
+  ;; Check the target C headers before auditing any unit. Use C diagnostics to distinguish missing headers from other
+  ;; toolchain errors.
+  (def- gcc-header-probe ((gcc str) (mode (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-env (list (cons "LC_ALL" "C"))
+      (append (list gcc "-std=c11" (audit-march "")) (append mode (list "-x" "c" "-fsyntax-only" "-")))
+      (cat "#include <stdint.h>\n"
+           (if (null mode) "#include <pthread.h>\n#include <sys/mman.h>\n" "")
+           "_Static_assert(sizeof(uint32_t) == 4, \"uint32_t size\");\n")))
+
+  ;; Match a missing-header fatal error on one diagnostic line. Skip warnings, #error text and quoted source lines, which
+  ;; can repeat the same words. Color escapes may split the text before "fatal error: ", so do not match the colon there.
+  (def- gcc-missing-header-line-p ((lines (list str))) -> bool
+    (if (null lines)
+      nil
+      (let ((line (car lines)))
+        (or (and (s/contains line "fatal error: ") (s/contains line ".h: No such file or directory")
+                 (not (or (s/contains line "warning:") (s/contains line "#error") (s/contains line " | "))))
+            (gcc-missing-header-line-p (cdr lines))))))
+
+  ;; Probe stdint.h and the POSIX headers that gate hosted code. Retry with GCC's freestanding stdint.h only when
+  ;; the hosted probe reports a missing header.
+  (def- gcc-audit-mode ((gcc str)) -> (tuple (list str) (tuple i64 str str)) !exec
+    (let ((hosted (gcc-header-probe gcc nil)) (freestanding (list "-ffreestanding")))
+      (if (and (not (fx= (at hosted 0) 0)) (gcc-missing-header-line-p (s/split-lines (at hosted 2))))
+        (vec freestanding (gcc-header-probe gcc freestanding))
+        (vec nil hosted))))
+
+  ;; GCC emits GAS syntax (including sign-extended movi and unaligned prfm) that Clang MC may reject.
+  (def run-a64-gcc-audit ((units (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (or (null units) (null opts))
+      (progn
+        (print-err (cat "[FAIL] AArch64 GCC ISA audit: expected a nonempty matrix, got " (str (len units))
+                        " units x " (str (len opts)) " levels"))
+        1)
+      (let ((gcc (find-a64-gcc)))
+        (if (null gcc)
+          (tc/skip "AArch64 GCC ISA audit: aarch64-linux-gnu-gcc not found (set AARCH64_CC)")
+          (let* ((dot (gcc-feature-canary gcc dir ".arch armv8.2-a+dotprod" "sdot v0.4s,v1.16b,v2.16b" "" "dotprod"))
+                 (lse (gcc-feature-canary gcc dir ".arch_extension lse" "ldaddal x0,x1,[x2]" "" "lse"))
+                 (i8 (gcc-feature-canary gcc dir ".cpu generic+i8mm" "smmla v0.4s,v1.16b,v2.16b" "dotprod" "dotprod+i8mm"))
+                 (unit-results (run-a64-gcc-units gcc units opts dir)))
+            (fx+ (fx+ dot lse) (fx+ i8 unit-results)))))))
+
+  ;; A failed probe in the selected mode is fatal. Freestanding mode disables hosted C library builtins such as
+  ;; bare fmaf. Explicit builtins such as __builtin_fmaf still lower and are audited.
+  (def- run-a64-gcc-units ((gcc str) (units (list (pair str str))) (opts (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((mode-result (gcc-audit-mode gcc)) (mode (at mode-result 0)) (probe (at mode-result 1))
+           (mode-name (if (pairp mode) "freestanding" "hosted")))
+      (if (not (fx= (at probe 0) 0))
+        (progn (print-err (cat "[FAIL] AArch64 GCC ISA audit: " mode-name " header probe failed:\n" (at probe 2))) 1)
+        (let* ((skips (if (pairp mode)
+                       (tc/skip (cat "AArch64 GCC hosted C variants: target C headers/sysroot unavailable. "
+                                     "-ffreestanding disables hosted C library builtins like fmaf. "
+                                     "Explicit builtins like __builtin_fmaf are still audited."))
+                       0))
+               (unit-fails (gcc-units gcc mode units opts dir))
+               (fails (fx+ unit-fails (gcc-fma-canary gcc mode dir))))
+          (if (fx= fails 0)
+            (print (cat "[PASS] AArch64 GCC ISA audit: " (str (len units)) " units x " (str (len opts))
+                        " levels (" mode-name "), no fused multiply-add"))
+            nil)
+          (fx+ skips fails)))))
+
+  ;; Force a fused instruction with the selected GCC C mode and require the ordinary unit scan to catch it.
+  (def- gcc-fma-canary ((gcc str) (mode (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (cat dir "/gcc-fma-canary.c"))
+           (_ (write-file src "#include <stdint.h>\nfloat audit_fma(float a, float b, float c) { return __builtin_fmaf(a, b, c); }\n"))
+           (r (gcc-unit-audit gcc mode (cons src "") "-O2" dir)))
+      (if (and (fx= (at r 0) 0) (fx> (at r 1) 0))
+        (progn (print "[PASS] AArch64 GCC ISA canary: C unit scan rejected a fused multiply-add") 0)
+        (progn (print-err (cat "[FAIL] AArch64 GCC ISA canary: expected a fused multiply-add after reassembly\n" (at r 2))) 1))))
+
+  ;; Compile each unit with the AArch64 GCC, then reassemble and scan it as audit-a64 does.
+  (def- gcc-units ((gcc str) (mode (list str)) (us (list (pair str str))) (opts (list str)) (dir str)) -> i64
+    (!io !fs !fs-ro !exec)
+    (if (null us)
+      0
+      (fx+ (gcc-unit-opts gcc mode (car us) opts dir) (gcc-units gcc mode (cdr us) opts dir))))
+
+  ;; Compile, reassemble and scan one unit. Return the tool status, the number of forbidden encodings, and stderr.
+  (def- gcc-unit-audit ((gcc str) (mode (list str)) (u (pair str str)) (opt str) (dir str)) -> (tuple i64 i64 str)
+    (!io !fs !fs-ro !exec)
+    (let* ((s-path (cat dir "/gcc" opt "-" (sh/basename (car u)) ".s"))
+           ;; Use the same pool shim as the Clang cross audit to keep the threaded code visible without POSIX headers.
+           (extra (cond ((s/contains (car u) "fenv") (list "-frounding-math"))
+                        ((and (pairp mode) (s/contains (car u) "ampk_pool")) (list "-DAMPK_AUDIT_POSIX_SHIM"))
+                        (t nil)))
+           (flags (append (tc/prod-flags) (append (unit-isa "aarch64" (cdr u)) (cons opt extra))))
+           (c (to-asm gcc (append flags mode) (car u) s-path)))
+      (if (fx= (at c 0) 0)
+        (let* ((r (reassemble gcc (list (audit-march (cdr u))) s-path dir))
+               (ls (s/split-lines (read-file s-path)))
+               (banned (fx+ (ka/count-insns ls (ka/a64-banned)) (ka/count-raw-in-text ls t))))
+          (vec (at r 0) banned (at r 2)))
+        (vec (at c 0) 0 (at c 2)))))
+
+  ;; Audit one unit at every optimization level with the selected GCC C mode.
+  (def- gcc-unit-opts ((gcc str) (mode (list str)) (u (pair str str)) (opts (list str)) (dir str)) -> i64
+    (!io !fs !fs-ro !exec)
+    (if (null opts)
+      0
+      (let* ((r (gcc-unit-audit gcc mode u (car opts) dir))
+             (banned (at r 1))
+             (bad (or (not (fx= (at r 0) 0)) (fx> banned 0))))
+        (if bad
+          (print-err (cat "[FAIL] AArch64 GCC ISA audit " (cat (car u) (cat (car opts) (cat ": " (if (fx> banned 0)
+                          (cat (str banned) " raw .inst, fused multiply-add or estimate instructions") (at r 2)))))))
+          nil)
+        (fx+ (if bad 1 0) (gcc-unit-opts gcc mode u (cdr opts) dir))))))
