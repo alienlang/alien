@@ -105,9 +105,22 @@
         ((let ((c (byte p i))) (or (fx< c 32) (fx= c 127))) t)
         (t (path-ctrl-p p (fx+ i 1) n))))
 
-(def- safe-path-p ((p str)) -> bool
+;; True when Windows, whose current directory is `wd`, could open `p` along a route the link walk below does not see. The walk
+;; splits on `/` only, but Windows also splits on `\`, reads `:` as a drive or stream, and treats a leading `//` (server share or
+;; device) or `/??/` (NT path) as another namespace. The current directory is `X:\...` or `\\...` on Windows and `/...` elsewhere.
+(def- win-refused-p ((p str) (wd str)) -> bool
+  (and (or (string-eq-at wd 0 "\\\\") (and (fx>= (len wd) 2) (not (fx= (byte wd 0) 47)) (fx= (byte wd 1) 58)))
+       (or (fx>= (bytes-find-byte p 0 92) 0) (fx>= (bytes-find-byte p 0 58) 0)
+           (string-eq-at p 0 "//") (string-eq-at p 0 "/??/"))))
+
+;; `win-refused-p` for the running system; always false on Linux and macOS.
+(def- win-unsafe-p ((p str)) -> bool (!fs-ro !try)
+  (let ((wd (xa-try (lambda () (sys-getcwd)))))
+    (and (eq (at wd 0) 'ok) (stringp (at wd 1)) (win-refused-p p (at wd 1)))))
+
+(def- safe-path-p ((p str)) -> bool (!fs-ro !try)
   (let ((n (len p)))
-    (and (fx>= n 1) (fx<= n 1024) (not (path-ctrl-p p 0 n)))))
+    (and (fx>= n 1) (fx<= n 1024) (not (path-ctrl-p p 0 n)) (not (win-unsafe-p p)))))
 
 ;; Split path p on '/' into non-empty segments in order.
 (def- split-segs ((p str) (i i64) (n i64) (acc (list str))) -> (list str)
@@ -121,12 +134,14 @@
 (def- join-seg ((dir str) (seg str)) -> str
   (if (equal dir "/") (cat "/" seg) (cat dir "/" seg)))
 
-;; Anchor relative path p onto sys-getcwd, returning "" on failure.
+;; Anchor relative path p onto sys-getcwd, returning "" on failure or for a path that Windows must refuse.
 (def- anchor-path ((p str)) -> str (!fs-ro !try)
-  (if (and (fx> (len p) 0) (fx= (byte p 0) 47)) p
-    (let ((wd (xa-try (lambda () (sys-getcwd)))))
-      (if (and (eq (at wd 0) 'ok) (stringp (at wd 1)) (fx> (len (at wd 1)) 0) (fx= (byte (at wd 1) 0) 47))
-        (join-seg (at wd 1) p) ""))))
+  (cond
+    ((win-unsafe-p p) "")
+    ((and (fx> (len p) 0) (fx= (byte p 0) 47)) p)
+    (t (let ((wd (xa-try (lambda () (sys-getcwd)))))
+         (if (and (eq (at wd 0) 'ok) (stringp (at wd 1)) (fx> (len (at wd 1)) 0) (fx= (byte (at wd 1) 0) 47))
+           (join-seg (at wd 1) p) "")))))
 
 ;; Probe sys-lstat under xa-try: (ok . stat-or-nil) or (err . nil) on EACCES/ELOOP.
 (def- lstat-try ((p str)) -> (pair sym (? (list i64))) (!fs-ro !try)

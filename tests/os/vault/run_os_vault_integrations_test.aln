@@ -50,6 +50,7 @@
 (import x509 :as x509)
 (import x509_ext :as xext)
 (import sh :as sh)
+(import str :as s)
 (import os_test_util :only (u32-be))
 
 (def- chk ((b (pair i64 i64)) (ok bool) (lbl str)) -> (pair i64 i64) !io
@@ -813,6 +814,39 @@
                              (if (fx= (at rr 0) 0) "" (cat " ERR=" (at rr 2))))))))))
     t2))
 
+;; Build a script from the path functions of tools/alienkey.aln (everything before its entry point) and `main-src`, with
+;; `sys-getcwd` replaced by the string `wd` unless it is empty, and return its output.
+(def- alienkey-path-probe ((td str) (wd str) (main-src str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file "tools/alienkey.aln")) (fns (sub src 0 (string-find src "(def xa-cli-main" 0)))
+         (body (if (fx= (len wd) 0) fns (s/replace-all fns "(sys-getcwd)" (cat "\"" (s/replace-all wd "\\" "\\\\") "\""))))
+         (f (sh/path-join td "ak_probe.aln")) (_ (write-file f (cat body main-src)))
+         (r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" f) "")))
+    (cat (at r 1) (at r 2))))
+
+;; Windows path rules of tools/alienkey.aln, on any host. The link walk splits on `/` only, so with a Windows current directory
+;; every other spelling must be refused before it. On Linux and macOS the same names stay valid.
+(def- run-alienkey-windows-path-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "vlt_cli_win_"
+    (lambda ((td str)) -> (pair i64 i64)
+      (let* ((paths (cat "(def- b () -> str (bytes-byte 92))\n"
+               "(def- odd () -> (list str) (list (cat \"/ws\" (b) \"j\" (b) \"o\") (cat \"/ws/sub\" (b) \"..\" (b) \"s\") (cat (b) \"ws\") (cat (b) (b) \"srv\" (b) \"c\")\n"
+               "  \"C:/ws/f\" \"C:f\" \"/ws/f:stream\" \"//?/C:/ws/j/o\" \"//?/GLOBALROOT/ws/j/o\" \"//srv/share/f\" \"/??/GLOBALROOT/ws/j/o\"))\n"
+               "(def- count ((ps (list str)) (safe i64) (anchored i64)) -> str (!fs-ro !try)\n"
+               "  (if (null ps) (cat (str safe) \" safe, \" (str anchored) \" anchored\")\n"
+               "    (count (cdr ps) (if (safe-path-p (car ps)) (fx+ safe 1) safe) (if (fx= (len (anchor-path (car ps))) 0) anchored (fx+ anchored 1)))))\n"))
+             (show (cat paths "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (cat (count (odd) 0 0) \"; \" (count (list \"/ws/f\" \"/ws/../ws/f\" \"/ws//f\") 0 0))) 0))\n"))
+             (win-want "0 safe, 0 anchored; 3 safe, 3 anchored")
+             (name (cat "a" (bytes-byte 92) "b:c"))
+             (_w (write-file (sh/path-join td name) "posix"))
+             (read-odd (cat "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try) (progn (print (match (read-reg-capped (cat \"/\" \"" td "/a\" (bytes-byte 92) \"b:c\") 64 t)"
+                            " ((res/Ok x) x) ((res/Err e) e))) 0))\n"))
+             (t1 (chk t0 (and (fx>= (string-find (alienkey-path-probe td "C:\\ws" show) win-want 0) 0)
+                              (fx>= (string-find (alienkey-path-probe td "\\\\srv\\share" show) win-want 0) 0))
+                   "tools/alienkey.aln on Windows refuses backslash, colon, share, device and NT paths before the link walk")))
+        (chk t1 (and (fx>= (string-find (alienkey-path-probe td "" show) "11 safe, 11 anchored; 3 safe, 3 anchored" 0) 0)
+                     (fx>= (string-find (alienkey-path-probe td "" read-odd) "posix" 0) 0))
+          "tools/alienkey.aln on Linux and macOS still accepts names with backslash and colon")))))
+
 ;; Hardening regressions for tools/alienkey.aln: symlinked ancestors, .., dangling leaf, control bytes,
 ;; deleted cwd, deep cwd ENAMETOOLONG (>=4094 B), dir target, missing --cat, non-hanging FIFO, and 0600 mode.
 (def- run-alienkey-hardening-tests ((t0 (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
@@ -896,8 +930,9 @@
          (t8 (run-tls13-and-secretslot-tests t7b))
          (t9 (run-ssh-and-cli-tests t8))
          (t10 (run-alienkey-hardening-tests t9))
-         (pass (car t10))
-         (fail (cdr t10)))
+         (t11 (run-alienkey-windows-path-tests t10))
+         (pass (car t11))
+         (fail (cdr t11)))
     (print (cat (if (fx= fail 0) "[PASS] " "[FAIL] ")
                 "run_os_vault_integrations_test: " (str pass) " passed, " (str fail) " failed"))
     (if (fx= fail 0) 0 1)))
