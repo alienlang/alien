@@ -1186,7 +1186,7 @@
     (match a
       ((jp/JInt n) (if (fx< n 0) (int-val (- 0 n)) a))
       ((jp/JBig d) (if (and (fx> (len d) 0) (fx= (byte d 0) 45)) (jp/JBig (sub d 1 (len d))) a))
-      ((jp/JFloat x) (if (f64< x 0.0) (jp/JFloat (f64* x -1.0)) a))
+      ((jp/JFloat x) (cond ((f64< x 0.0) (jp/JFloat (f64* x -1.0))) ((f64= x 0.0) (jp/JFloat 0.0)) (t a)))
       (_ a)))
 
   ;; JInt or JBig for an exact integer.
