@@ -3,13 +3,14 @@
 ;;; Compiles with `--caps none --strict-types` and zero external dependencies.
 ;;; Implements FIPS 180-4 SHA-384, Bleichenbacher-safe RSA PKCS#1 v1.5 and RSA-PSS
 ;;; verification, ECDSA P-256 (RFC 6979 comb signing and wNAF verification, re-exported from
-;;; crypto_p256), BigInt ECDSA P-384/P-521 verification, and Ed25519.
+;;; crypto_p256), ECDSA P-384 verification on the `i64-vec-ecc` field VM, BigInt ECDSA P-521 verification, and Ed25519.
 
 (module x509_crypto
   (import result :as r)
   (import crypto :as crypto)
   (import crypto_hash :as chash)
   (import crypto_p256 :as p256)
+  (import crypto_ecc_vm :as vm)
   (export sha384 sha384-hex hash-digest hash-len
           bytes->uint uint->bytes-be int-bit-len mod-pow mod-inv
           rsa-max-public-exponent rsa-max-modulus-bits rsa-public-exponent-ok? rsa-verify-work-units
@@ -495,7 +496,7 @@
       ((r/Err err) (r/Err err))
       ((r/Ok d) (p256-verify-digest pub-sec1 d r-val s-val))))
 
-  ;; 5. BigInt Jacobian ECDSA P-384 & P-521 Verification + DER Signature Codec
+  ;; 5. ECDSA P-384 (field VM) & P-521 (BigInt Jacobian) Verification + DER Signature Codec
 
   ;; Short-Weierstrass curve parameters (a = -3 mod p) for P-384 and P-521 verification.
   (struct BigCurve (p int) (b int) (n int) (gx int) (gy int) (coord-bytes i64) (bit-size i64))
@@ -536,7 +537,7 @@
              (x3 (mod (- (* alpha alpha) (* 8 beta)) p))
              (z3 (mod (- (- (* (+ y1 z1) (+ y1 z1)) gamma) delta) p))
              (y3 (mod (- (* alpha (- (* 4 beta) x3)) (* 8 (* gamma gamma))) p)))
-        (make-bigjac (mod (+ x3 p) p) (mod (+ y3 p) p) (mod (+ z3 p) p) nil))))
+        (make-bigjac x3 y3 z3 nil))))
 
   ;; Add two BigInt Jacobian points modulo p.
   (def- big-add ((c BigCurve) (p1 BigJac) (p2 BigJac)) -> BigJac
@@ -558,7 +559,7 @@
                   (x3 (mod (- (- (* rr rr) hhh) (* 2 v)) p))
                   (y3 (mod (- (* rr (- v x3)) (* s1 hhh)) p))
                   (z3 (mod (* (* z1 z2) h) p)))
-             (make-bigjac (mod (+ x3 p) p) (mod (+ y3 p) p) (mod (+ z3 p) p) nil)))))))
+             (make-bigjac x3 y3 z3 nil)))))))
 
   ;; Decode an uncompressed or compressed SEC1 point on P-384 or P-521 and verify curve membership.
   (def- big-decode-point ((c BigCurve) (pt str)) -> (r/Result BigJac str)
@@ -601,11 +602,8 @@
       (let* ((d (big-double c acc))
              (b1 (big-bit 0 u1b cb bit))
              (b2 (big-bit 0 u2b cb bit))
-             (next (cond
-                     ((and (fx= b1 1) (fx= b2 1)) (big-add c d gq))
-                     ((fx= b1 1) (big-add c d g))
-                     ((fx= b2 1) (big-add c d q))
-                     (t d))))
+             (addend (cond ((fx= b1 0) q) ((fx= b2 0) g) (t gq)))
+             (next (if (fx= (fxor b1 b2) 0) d (big-add c d addend))))
         (big-shamir-loop c g q gq u1b u2b cb (fx- bit 1) next))))
 
   ;; Truncate a digest byte string to the leftmost bit-size bits per FIPS 186-4 (exact for every digest, including all-zero).
@@ -617,9 +615,100 @@
            (extra (fx- (fx* take 8) bit-size)))
       (if (fx> extra 0) (/ v (fxshl 1 extra)) v)))
 
+  ;; P-384 VM instruction word with field bit 0 and no count or entry operands.
+  (def- p384-w ((op sym) (d int) (a int) (b int)) -> int
+    (vm/ecc-w 0 op d a b 0 0))
+
+  ;; Compile-time P-384 verification program: does x(u1*G + u2*Q) equal r or r2 modulo p? No inversion is needed.
+  ;; Constants are lanes 0..31: R, R^2, b*R, Gx*R, Gy*R (6 words each). Inputs are 8 radix-2^48 lanes each: u1 (32),
+  ;; u2 (40), Qx (48), Qy (56), r (64), r2 (72). Leaves 0/1 flags in lanes 80 (sum is infinity), 81 (x = r) and
+  ;; 82 (x = r2). 'p384-mulp returns (0, 0, 0) for u1 = 0, so Y is set to 1 there: the complete addition needs (0:1:0).
+  (def- p384-verify-prog () -> (list int)
+    (let ((x1 86) (y1 92) (z1 98) (x2 104) (y2 110) (z2 116)
+          (t0 122) (t1 128) (t2 134) (t3 140) (t4 146) (t5 152) (t6 158) (t7 164) (t8 170) (t9 176) (u 182) (v 188))
+      (list (vm/ecc-w 0 'ldc 0 0 0 8 0)
+            (p384-w 'p384-pack u 32 0) (p384-w 'p384-mulp x1 u 18)
+            (p384-w 'p384-pack t0 48 0) (p384-w 'p384-mul t0 t0 6)
+            (p384-w 'p384-pack t1 56 0) (p384-w 'p384-mul t1 t1 6)
+            (p384-w 'p384-pack u 40 0) (p384-w 'p384-mulp x2 u t0)
+            (p384-w 'p384-isz 80 z1 0) (p384-w 'p384-cmov y1 0 80)
+            ;; Jacobian to homogeneous: (X*Z, Y, Z^3).
+            (p384-w 'p384-mul x1 x1 z1) (p384-w 'p384-sqr u z1 1) (p384-w 'p384-mul z1 z1 u)
+            (p384-w 'p384-mul x2 x2 z2) (p384-w 'p384-sqr u z2 1) (p384-w 'p384-mul z2 z2 u)
+            ;; Complete a = -3 addition (Renes-Costello-Batina Algorithm 4) without its Y output.
+            (p384-w 'p384-mul t0 x1 x2) (p384-w 'p384-mul t1 y1 y2) (p384-w 'p384-mul t2 z1 z2)
+            (p384-w 'p384-add t3 x1 y1) (p384-w 'p384-add t4 x2 y2) (p384-w 'p384-mul t3 t3 t4)
+            (p384-w 'p384-add t4 t0 t1) (p384-w 'p384-sub t3 t3 t4)
+            (p384-w 'p384-add t4 y1 z1) (p384-w 'p384-add t5 y2 z2) (p384-w 'p384-mul t4 t4 t5)
+            (p384-w 'p384-add t5 t1 t2) (p384-w 'p384-sub t4 t4 t5)
+            (p384-w 'p384-add t5 x1 z1) (p384-w 'p384-add t6 x2 z2) (p384-w 'p384-mul t5 t5 t6)
+            (p384-w 'p384-add t6 t0 t2) (p384-w 'p384-sub t5 t5 t6)
+            (p384-w 'p384-mul t6 12 t2) (p384-w 'p384-sub t6 t5 t6) (p384-w 'p384-add t7 t6 t6)
+            (p384-w 'p384-add t6 t7 t6) (p384-w 'p384-sub t7 t1 t6) (p384-w 'p384-add t6 t1 t6)
+            (p384-w 'p384-add t8 t2 t2) (p384-w 'p384-add t8 t8 t2)
+            (p384-w 'p384-mul t9 12 t5) (p384-w 'p384-sub t9 t9 t8) (p384-w 'p384-sub t9 t9 t0)
+            (p384-w 'p384-add u t9 t9) (p384-w 'p384-add t9 u t9)
+            (p384-w 'p384-add u t0 t0) (p384-w 'p384-add u u t0) (p384-w 'p384-sub u u t8)
+            (p384-w 'p384-mul v t3 t6) (p384-w 'p384-mul t8 t4 t9) (p384-w 'p384-sub x1 v t8)
+            (p384-w 'p384-mul v t4 t7) (p384-w 'p384-mul t8 t3 u) (p384-w 'p384-add z1 v t8)
+            ;; x = X/Z, so compare X with r*Z and r2*Z.
+            (p384-w 'p384-isz 80 z1 0) (p384-w 'p384-mul z1 z1 6)
+            (p384-w 'p384-pack u 64 0) (p384-w 'p384-mul u u z1) (p384-w 'p384-sub u u x1) (p384-w 'p384-isz 81 u 0)
+            (p384-w 'p384-pack u 72 0) (p384-w 'p384-mul u u z1) (p384-w 'p384-sub u u x1) (p384-w 'p384-isz 82 u 0))))
+
+  ;; Static P-384 verification program followed by its Montgomery constants (R = 2^384), derived from curve-p384.
+  (defmacro p384-verify-code ()
+    (let* ((c (curve-p384)) (p (bigcurve-p c))
+           (w384 (* (pow2-240) (pow2-120) 16777216))
+           (rm (mod w384 p))
+           (mont (lambda (x) (mod (* x rm) p)))
+           (words (+ rm (* w384 (+ (mont rm) (* w384 (+ (mont (bigcurve-b c))
+                       (* w384 (+ (mont (bigcurve-gx c)) (* w384 (mont (bigcurve-gy c)))))))))))
+           (w256 (* (pow2-240) 65536))
+           (slots (lambda (self x k) (if (= k 0) nil (cons (mod x w256) (self self (/ x w256) (- k 1)))))))
+      (vm/ecc-assemble (list (cons 'verify (p384-verify-prog))) (list (cons 'consts (slots slots words 8))))))
+
+  ;; Return the static P-384 verification code string.
+  (def- p384-verify-code-str () -> str (p384-verify-code))
+
+  ;; Run the P-384 verification program on st.
+  (defmacro p384-verify-run (st)
+    `(i64-vec-ecc ,st (p384-verify-code-str) 0 ,(length (p384-verify-prog))))
+
+  ;; Write x < 2^384 into the zeroed lanes st[i..i+8) as little-endian radix-2^48 limbs.
+  (def- put-limbs48 ((st !i64-vec) (i i64) (x int)) -> !i64-vec
+    (if (= x 0)
+      st
+      (put-limbs48 (put st i (narrow-i64 (mod x 281474976710656))) (fx+ i 1) (/ x 281474976710656))))
+
+  ;; True iff x(u1*G + u2*q) mod n = r on P-384, for q on the curve, 0 <= u1 < n and 1 <= u2, r < n. As n < p < 2n, x is
+  ;; r or r + n; r + n >= p is not a coordinate, and r is then tested twice.
+  (def- p384-lincomb-is-r? ((q BigJac) (u1 int) (u2 int) (r-val int)) -> bool
+    (let* ((c (curve-p384))
+           (rn (+ r-val (bigcurve-n c)))
+           ((st !i64-vec) (put-limbs48 (i64-vec-make 194 0) 32 u1))
+           ((st !i64-vec) (put-limbs48 st 40 u2))
+           ((st !i64-vec) (put-limbs48 st 48 (bigjac-x q)))
+           ((st !i64-vec) (put-limbs48 st 56 (bigjac-y q)))
+           ((st !i64-vec) (put-limbs48 st 64 r-val))
+           ((st !i64-vec) (put-limbs48 st 72 (if (< rn (bigcurve-p c)) rn r-val)))
+           ((st !i64-vec) (p384-verify-run st)))
+      (and (fx= (at st 80) 0) (fx= (fxor (at st 81) (at st 82)) 1))))
+
+  ;; True iff x(u1*G + u2*q) mod n = r on P-521 by 1-bit BigInt Shamir.
+  (def- big-lincomb-is-r? ((c BigCurve) (q BigJac) (u1b str) (u2b str) (r-val int)) -> bool
+    (let* ((p (bigcurve-p c))
+           (g (make-bigjac (bigcurve-gx c) (bigcurve-gy c) 1 nil))
+           (pt (big-shamir-loop c g q (big-add c g q) u1b u2b (bigcurve-coord-bytes c) (fx- (bigcurve-bit-size c) 1)
+                                (make-bigjac 0 1 0 t))))
+      (if (bigjac-inf pt)
+        nil
+        (let ((zinv (mod-inv (bigjac-z pt) p)))
+          (= (mod (mod (* (bigjac-x pt) (mod (* zinv zinv) p)) p) (bigcurve-n c)) r-val)))))
+
   ;; Verify an ECDSA signature on a BigCurve (P-384 or P-521) over an already-computed digest.
   (def- big-ecdsa-verify-digest ((c BigCurve) (pub-sec1 str) (digest str) (r-val int) (s-val int)) -> (r/Result bool str)
-    (let ((n (bigcurve-n c)) (p (bigcurve-p c)) (cb (bigcurve-coord-bytes c)))
+    (let ((n (bigcurve-n c)) (cb (bigcurve-coord-bytes c)))
       (if (or (<= r-val 0) (>= r-val n) (<= s-val 0) (>= s-val n))
         (r/Ok nil)
         (match (big-decode-point c pub-sec1)
@@ -628,21 +717,15 @@
            (let* ((z (big-digest->int digest (bigcurve-bit-size c)))
                   (w (mod-inv s-val n))
                   (u1 (mod (* z w) n))
-                  (u2 (mod (* r-val w) n))
-                  (g (make-bigjac (bigcurve-gx c) (bigcurve-gy c) 1 nil))
-                  (gq (big-add c g q)))
-             (match (uint->bytes-be u1 cb)
-               ((r/Err err) (r/Err err))
-               ((r/Ok u1b)
-                (match (uint->bytes-be u2 cb)
-                  ((r/Err err) (r/Err err))
-                  ((r/Ok u2b)
-                   (let ((pt (big-shamir-loop c g q gq u1b u2b cb (fx- (bigcurve-bit-size c) 1) (make-bigjac 0 1 0 t))))
-                     (if (bigjac-inf pt)
-                       (r/Ok nil)
-                       (let* ((zinv (mod-inv (bigjac-z pt) p))
-                              (ax (mod (* (bigjac-x pt) (mod (* zinv zinv) p)) p)))
-                         (r/Ok (= (mod ax n) r-val)))))))))))))))
+                  (u2 (mod (* r-val w) n)))
+             (if (fx= cb 48)
+               (r/Ok (p384-lincomb-is-r? q u1 u2 r-val))
+               (match (uint->bytes-be u1 cb)
+                 ((r/Err err) (r/Err err))
+                 ((r/Ok u1b)
+                  (match (uint->bytes-be u2 cb)
+                    ((r/Err err) (r/Err err))
+                    ((r/Ok u2b) (r/Ok (big-lincomb-is-r? c q u1b u2b r-val)))))))))))))
 
   ;; Validate that pub-sec1 is a canonical, non-infinity, on-curve SEC1 point for 'p256, 'p384, or 'p521.
   (def ecdsa-validate-public-key ((curve sym) (pub-sec1 str)) -> (r/Result bool str)
