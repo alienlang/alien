@@ -237,17 +237,22 @@
     ((fx= mode 2) (list (seal sec 0 22 (bytes-concat ms))))
     (t (seal-all sec 0 (halves ms nil) nil))))
 
+;; True iff a key slot that ctx names is in use: its own, or from the i-th on one of the four in its handshake state.
+(def- key-live-p ((ctx core/SansIoCoreCtx) (i i64)) -> bool
+  (let* ((hs (core/sansiocorectx-hs-state ctx)) (o (fx+ 2 (fx* i 8))))
+    (if (or (fx>= i 4) (fx< (len hs) 34)) (secret-slot-live-p (core/sansiocorectx-slot-handle ctx))
+      (or (secret-slot-live-p (fxor (fxshl (tc/u24-be-at hs (fx+ o 2)) 24) (tc/u24-be-at hs (fx+ o 5)))) (key-live-p ctx (fx+ i 1))))))
+
 ;; Feed buffers in order. Everything before the last must be accepted; the verdict is the last one's: "ok", "done",
 ;; "retry", or "fatal CODE", with "fatal-live CODE" when a handshake key slot survived the failure.
 (def- drive ((k Pki) (ctx core/SansIoCoreCtx) (bufs (list str))) -> str
-  (let ((sl (core/sansiocorectx-slot-handle ctx)))
-    (match (feed k ctx (car bufs))
-      ((core/SansStepOk c1 _ _)
-       (if (null (cdr bufs)) (progn (core/sansio-scrub-ctx! c1) "ok") (drive k c1 (cdr bufs))))
-      ((core/SansStepDone c1 _ _) (progn (core/sansio-scrub-ctx! c1) (if (null (cdr bufs)) "done" "early done")))
-      ((core/SansStepRetry c1 _) (progn (core/sansio-scrub-ctx! c1) "retry"))
-      ((core/SansStepFatal _ e)
-       (if (null (cdr bufs)) (cat (if (secret-slot-live-p sl) "fatal-live " "fatal ") e) (cat "early " e))))))
+  (match (feed k ctx (car bufs))
+    ((core/SansStepOk c1 _ _)
+     (if (null (cdr bufs)) (progn (core/sansio-scrub-ctx! c1) "ok") (drive k c1 (cdr bufs))))
+    ((core/SansStepDone c1 _ _) (progn (core/sansio-scrub-ctx! c1) (if (null (cdr bufs)) "done" "early done")))
+    ((core/SansStepRetry c1 _) (progn (core/sansio-scrub-ctx! c1) "retry"))
+    ((core/SansStepFatal _ e)
+     (if (null (cdr bufs)) (cat (if (key-live-p ctx 0) "fatal-live " "fatal ") e) (cat "early " e)))))
 
 ;; A receiver stage: the messages that lead to it and the types allowed next.
 (struct Stage (name str) (prefix (list i64)) (allowed (list i64)))
@@ -462,16 +467,20 @@
     (total (list (funcall odd 0 "two ChangeCipherSpecs") (funcall odd 3 "ChangeCipherSpec inside the header")
                  (funcall odd 5 "ChangeCipherSpec inside the body")))))
 
-;; A client that also offers X25519MLKEM768, whose second ClientHello does not fit in 400 bytes, asks for the same input buf
-;; again with more room and then accepts it.
-(def- ccs-retry ((k Pki) (buf str)) -> bool
-  (let ((cfg (core/make-sansiocfg 1 0 "order.example" "" (list (pki-root k)) nil 100)))
-    (match (core/sansio-init-ch cfg (sha256 "order-client-seed") 4096)
-      ((r/Ok p)
-       (match (core/sansio-on-hs-record (car p) cfg buf 3 1750000000000 1750000005000 400)
-         ((core/SansStepRetry c1 _)
-          (match (core/sansio-on-hs-record c1 cfg buf 3 1750000000000 1750000005000 4096)
-            ((core/SansStepOk c2 _ _) (progn (core/sansio-scrub-ctx! c2) t)) (_ nil)))
+;; A client that also offers X25519MLKEM768, whose second ClientHello does not fit in 400 bytes, asks for the same input
+;; again with more room. With one, that is a ChangeCipherSpec and hrr in one call, and it is accepted then. Otherwise the
+;; ChangeCipherSpec came in a call of its own, which is not repeated, so another one is refused.
+(def- ccs-retry ((k Pki) (hrr str) (one bool)) -> bool
+  (let* ((cfg (core/make-sansiocfg 1 0 "order.example" "" (list (pki-root k)) nil 100)) (ccs (our-ccs))
+         (step (lambda ((c core/SansIoCoreCtx) (buf str) (cap i64)) -> core/SansIoStep
+                 (core/sansio-on-hs-record c cfg buf 3 1750000000000 1750000005000 cap)))
+         (c0 (match (core/sansio-init-ch cfg (sha256 "order-client-seed") 4096) ((r/Ok p) (car p)) ((r/Err e) (error e))))
+         (c1 (if one c0 (must-ok (funcall step c0 ccs 400) "ChangeCipherSpec"))))
+    (match (funcall step c1 (if one (cat ccs hrr) hrr) 400)
+      ((core/SansStepRetry c2 _)
+       (match (funcall step c2 (if one (cat ccs hrr) ccs) 4096)
+         ((core/SansStepOk c3 _ _) (progn (core/sansio-scrub-ctx! c3) one))
+         ((core/SansStepFatal _ e) (and (not one) (equal e "ERR_NET_PROTO") (not (key-live-p c2 0))))
          (_ nil)))
       (_ nil))))
 
@@ -514,7 +523,8 @@
       (let* ((cl (cli-hello k nil)) (sec (get (cli-hk cl) 's-hs)) (ms (script k (cli-tr cl) sec (list 8 11) nil)))
         (ran (equal (drive k (cli-ctx cl) (list (seal sec 0 22 (cat (car ms) (sub (cadr ms) 0 3))) ccs)) "fatal ERR_NET_PROTO")
           "client: ChangeCipherSpec after the start of Certificate"))
-      (ran (ccs-retry k (cat ccs hrr)) "client: ChangeCipherSpec and HelloRetryRequest again after a short output buffer")
+      (ran (ccs-retry k hrr t) "client: ChangeCipherSpec and HelloRetryRequest again after a short output buffer")
+      (ran (ccs-retry k hrr nil) "client: two ChangeCipherSpecs with a short output buffer between them")
       (ran (funcall last t) "client: ChangeCipherSpec after Finished in one call")
       (ran (funcall last nil) "client: ChangeCipherSpec after the handshake")))))
 
@@ -1427,7 +1437,7 @@
     0))
 
 ;; Markers with the full case counts, so that a sweep that lost cases fails the run. Update them when cases change.
-(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5151 cases, QUIC 8238 cases")
+(def- pure-marker () -> str "ORDER_PURE_OK sans-I/O TLS 5152 cases, QUIC 8238 cases")
 (def- sockets-marker () -> str "ORDER_SOCKETS_OK client 639 cases, server 518 cases")
 
 ;; Run one built binary's part and require its marker.
