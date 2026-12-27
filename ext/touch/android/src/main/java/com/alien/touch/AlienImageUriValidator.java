@@ -13,11 +13,10 @@ public final class AlienImageUriValidator {
     public static final String BUNDLE_SCHEME = "bundle://";
     public static final String HTTPS_SCHEME  = "https://";
 
-    /* Every grammar is ASCII-only. nativeLeafUri reads the String's UTF-16 units in 256-unit GetStringRegion chunks
-     * (0 Java heap bytes) and maps each non-ASCII unit, including each half of a surrogate pair, to one rejected
-     * byte, so byte index == char index. Modes are documented on am_and_s_uri; capped modes reject > 2,048 units in
-     * O(1) and uncapped mode 3 streams. The path modes 3 / 4 first apply the O(1) shape gate (non-empty, leading
-     * '/', no trailing '/' unless exactly "/"). */
+    /* nativeLeafUri reads 256 UTF-16 units at a time without Java allocations. Every grammar rejects
+     * non-ASCII units, including surrogate halves. Modes 3 (image paths) and 8 (ASCII identifiers) stream.
+     * Other modes reject > 2048 units in O(1). Path modes 3 / 4 require a leading '/' and reject a
+     * trailing '/' except in "/". */
     private static long uri(String s, int mode) {
         if (s == null) return 0L;
         int n = s.length();

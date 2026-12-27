@@ -701,7 +701,7 @@
 
   ;; Mutation needles name the actual host and reconciler decisions, including the post-bind fact sampling point.
   (def- host-mutants () -> (list (vec str))
-    (list (vec "track stale reply accepted" "(v & 1024L) == 0L" "v == 0L" "stale track")
+    (list (vec "track stale reply accepted" "requireLeaf((v & 1024L) != 0," "requireLeaf(v != 0L," "stale track")
           (vec "track stale snapshot" "trackPlan(kind, 0, n.textRev, prior)" "trackPlan(kind, 0, n.textRev, 0L)"
                "older snapshot")
           (vec "track snapshot as receipt" "trackPlan(kind, 0, n.textRev, prior)" "trackPlan(kind, 4, n.textRev, prior)"
@@ -736,7 +736,7 @@
   ;; Mutate the real reconciler, not its oracle. Every wrong verdict must fail at the named check.
   (def- scroll-host-mutants () -> (list (vec str))
     (let ((f "AlienViewReconciler.java"))
-      (list (vec "scroll stale bit" "(v & 1024L) == 0L" "v == 0L" "stale scroll" f)
+      (list (vec "scroll stale bit" "requireLeaf((v & 1024L) != 0," "requireLeaf(v != 0L," "stale scroll" f)
             (vec "scroll skips new" "validateSet(AmProtocol.VIEW_SCROLL_VIEW, createdScrollViewIds);" ""
                  "new scroll first" f)
             (vec "scroll skips live" "validateSet(AmProtocol.VIEW_SCROLL_VIEW, scroll);" "validateSet(8, null);"
@@ -759,7 +759,7 @@
   ;; Mutate the real shadow writes, facts and error gates, not the reference policy.
   (def- stage-host-mutants () -> (list (vec str))
     (let ((f "AlienViewReconciler.java"))
-      (list (vec "stage validity lost" "(plan & (1024L << 32)) == 0" "plan == 0" "stale stage" f)
+      (list (vec "stage validity lost" "requireLeaf((plan & (1024L << 32)) != 0," "requireLeaf(plan != 0L," "stale stage" f)
             (vec "stage rename accepted" "n.nativeKind.equals(s) ? 1 : 2" "1" "native rename" f)
             (vec "stage candidate skipped" "(flags & 2) != 0" "false" "wave candidate" f)
             (vec "stage unset defaults lost" "mut.enabled = v != 0" "mut.enabled = op.i1 != 0" "wave defaults" f)

@@ -161,11 +161,7 @@ public final class AmProtocol {
     /** Strict ASCII identifier [a-z0-9._-]{1,maxLen} (C11 am_ascii_id_valid; am_and_s_ascii_id via mode 8). */
     public static boolean isValidAsciiId(String s, int maxLen) {
         if (s == null || maxLen <= 0 || s.length() > maxLen || s.isEmpty()) return false;
-        for (int o = 0, n = s.length(); o < n; o += 2048) {
-            int e = Math.min(n, o + 2048);
-            if (AlienJniBridge.leafUri(o == 0 && e == n ? s : s.substring(o, e), 8) != 1L) return false;
-        }
-        return true;
+        return AlienJniBridge.leafUri(s, 8) == 1L;
     }
 
     public static boolean isI32Prop(int propId) { return propId >= PROP_BG_RGBA && propId <= PROP_SCROLL_CONTENT_H; }

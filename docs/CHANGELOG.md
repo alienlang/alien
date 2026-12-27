@@ -142,6 +142,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The AlienDB Mobile POSIX adapter uses Typed Alien-S to match fault rules and update
   storage-handle cache and stabilization state.
 - AlienGames stages rollback input records, selects the earliest conflicting tick in each bundle, and plans the rewind in the shared Wasm core.
+- Android reconciler patches use one JNI decode call when the tape fits, and long ASCII identifiers avoid
+  substring allocations. The host checks both native capabilities before creating an app.
+
 - The Linux periodic audio runner uses Typed Alien-S for deadline arithmetic, clock conversion, timing
   samples, percentile and overrun accounting, and buffer validation. The Linux thread adapter still
   handles absolute sleeps, clock reads, and kernel callbacks.

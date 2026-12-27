@@ -641,20 +641,12 @@
       (if (!= pos n) (return -9))
       (return cnt))))
 
-;; Fixed operand bytes (after the opcode byte) of AMBP v1 opcode op; 0 for unknown opcodes.
+;; Fixed AMBP operand bytes, with one nibble per opcode to avoid a separate data section.
+;; Opcodes 12..15 store widths in four-byte units (5, 14, 4, 4).
 (def am_and_s_op_need ((op i64)) -> i64
-  (if (or (= op 2) (= op 5)) (return 4))
-  (if (= op 1) (return 5))
-  (if (= op 3) (return 1))
-  (if (or (= op 4) (= op 9)) (return 8))
-  (if (or (= op 6) (= op 7)) (return 12))
-  (if (= op 8) (return 10))
-  (if (= op 10) (return 6))
-  (if (= op 11) (return 9))
-  (if (= op 12) (return 20))
-  (if (= op 13) (return 56))
-  (if (or (= op 14) (= op 15)) (return 16))
-  (return 0))
+  (if (u> op 15) (return 0))
+  (let ((width i64 (bit-and (shr 0x44e5968acc481450 (shl op 2)) 15)))
+    (return (if (< op 12) width (shl width 2)))))
 
 ;; AMBP v1 header + freshness gate shared by am_and_s_ambp_hdr and am_and_s_plan over b = the packet's first >= 20
 ;; bytes (n = the whole packet length) and a tape capacity of tc bytes: op_count, or a negative reason (1 scale, 2
@@ -2000,13 +1992,14 @@
     (return (call-leaf am_and_s_ev_args e out))))
 
 ;; Staging plan behind nativeLeafCall for the ops run on a private stage (1 AMEF, 2 AMBP, 4 AMMQ, 5 service JSON,
-;; 8 AMBP header, 9 image / 12 insets ledger) over h = the packet's first min(alen, 24) bytes, output capacities
+;; 8 AMBP header, 9 image ledger, 12 insets ledger, 18 AMBP with tape retry) over h = the packet's first
+;; min(alen, 24) bytes, output capacities
 ;; bc / cc (bytes) and am_and_s_call's s0..s3. Returns the op's own result when these already decide a reject (the
 ;; leaf then writes nothing, so JNI returns it before any pin, copy or allocation), else 0 with out = [b extent,
 ;; c extent, a extent]: b / c byte prefixes, each <= its capacity, past which the op neither reads nor writes nor
 ;; tests its output lengths differently, and the input prefix (in a's elements) the op reads: alen, or <= len(h)
 ;; for a header-only op, which then runs on the header copy alone (never pinning the packet). Reads only h; -1 on
-;; bad operands or another op.
+;; bad operands or another op. Op 18 returns INT32_MIN + wb when the tape is too small, with wb in words.
 (def am_and_s_plan ((op i64) (h (slice u8)) (alen i64) (bc i64) (cc i64) (out (slice u8 mut)) (s0 i64) (s1 i64)
                     (s2 i64) (s3 i64)) -> i64
   (if (or (= (call-leaf am_and_s_ok h) 0) (= (call-leaf am_and_s_ok out) 0) (< (len out) 24) (< alen (len h))
@@ -2014,7 +2007,7 @@
     (return -1))
   (let ((k i64 -1) (wb i64 bc) (wc i64 cc) (wa i64 alen))
     (if (= op 1) (set! k (call-leaf am_and_s_amef_chk h alen bc)))
-    (if (= op 2) (set! k (call-leaf am_and_s_ambp_chk h alen s1 s2 s3 bc)))
+    (if (or (= op 2) (= op 18)) (set! k (call-leaf am_and_s_ambp_chk h alen s1 s2 s3 bc)))
     (if (= op 4) (set! k (call-leaf am_and_s_ammq_chk h alen s0 s1 s2 s3 bc cc)))
     (if (= op 5) (set! k (if (or (< cc 48) (< s0 1) (> s0 3)) -26 0)))
     (if (= op 8) (set! k (call-leaf am_and_s_ambp_chk h alen s0 s1 s2 bc)))
@@ -2022,7 +2015,16 @@
     (if (= op 12) (set! k (if (= bc 176) 0 -1)))
     (if (< k 0) (return k))
     (if (= op 1) (set! wb (* 8 (+ 1 (shl k 1)))))
-    (if (= op 2) (set! wb (* 8 (+ 4 (* 9 k)))))
+    (if (or (= op 2) (= op 18))
+      (progn
+        (set! wb (+ 4 (* 9 k)))
+        (if (= op 18)
+          (let ((max_words i64 (+ (shr alen 1) 8)))
+            ;; At most one tape word per two wire bytes, plus the header and the last-op lookahead.
+            (if (< max_words wb) (set! wb max_words))
+            ;; Report needed words outside the wire error range, without touching the tape.
+            (if (> (shl wb 3) bc) (return (+ -2147483648 wb)))))
+        (set! wb (shl wb 3))))
     (if (= op 4) (set! wb (+ 24 (* 12 k))))
     (if (= op 4) (set! wc (* 24 k)))
     (if (= op 5) (set! wb alen))
@@ -2043,7 +2045,7 @@
     (return -1))
   (if (= op 0) (return (call-leaf am_and_s_utf8_ok a)))
   (if (= op 1) (return (call-leaf am_and_s_amef a b)))
-  (if (= op 2) (return (call-leaf am_and_s_ambp a b s0 s1 s2 s3)))
+  (if (or (= op 2) (= op 18)) (return (call-leaf am_and_s_ambp a b s0 s1 s2 s3)))
   (if (= op 3) (return (call-leaf am_and_s_gesture a b s0 s1 s2 s3 s4 s5)))
   (if (= op 4) (return (call-leaf am_and_s_ammq a b c s0 s1 s2 s3)))
   (if (= op 5) (return (call-leaf am_and_s_svc_json a b c s0)))

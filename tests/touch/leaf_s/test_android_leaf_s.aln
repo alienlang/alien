@@ -2054,7 +2054,8 @@
 
 ;; Java source of the fresh-JVM probe, part 1: reflection helper, lazy-bind entry points, O(1) length caps.
 (def-text! jvm-probe-1
-  "package com.alien.touch;\nimport java.lang.reflect.Method;\nimport com.sun.management.ThreadMXBean;"
+  "package com.alien.touch;\nimport static com.alien.touch.AmProtocol.isValidAsciiId;"
+  "import java.lang.reflect.Method;\nimport com.sun.management.ThreadMXBean;"
   "public final class LeafJvmProbe {\n  private static Method m;"
   "  private static void chk(boolean c, String msg) { if (!c) throw new AssertionError(msg); }"
   "  private static long call(int op, Object a, int off, int len, Object b, Object c, long s1) throws Exception {"
@@ -2089,6 +2090,37 @@
   "      chk(!AlienImageUriValidator.isValidAssetId(huge) && !AlienImageUriValidator.isValidDeepLinkRoute(huge)"
   "          && !AlienNativeRegistries.isValidHttpsUrl(hugeUrl), \"oversized strings rejected\");"
   "      chk(w == 0 || alloc(t) - a0 < 4096L, \"O(1) caps allocate nothing: \" + (alloc(t) - a0));\n    }\n  }")
+
+;; JVM mode-8 parity across chunk and legacy cap boundaries, including UTF-16 narrowing and caller limits.
+(def-text! jvm-ascii-ids
+  "  private static void checkAsciiIds(ThreadMXBean t) {"
+  "    chk(!isValidAsciiId(null, 64) && !isValidAsciiId(\"\", 64)"
+  "        && !isValidAsciiId(\"a\", 0) && !isValidAsciiId(\"a\", -1), \"ASCII id guards\");"
+  "    String ascii = new String(new char[5000]).replace('\\0', 'a');"
+  "    for (int len : new int[]{255, 256, 257, 2048, 2049, 5000}) {"
+  "      String id = ascii.substring(0, len - 4) + \"0._-\";"
+  "      chk(isValidAsciiId(id, len), \"ASCII id exact maxLen at \" + len);"
+  "      chk(isValidAsciiId(id, Integer.MAX_VALUE), \"ASCII id large maxLen at \" + len);"
+  "      chk(!isValidAsciiId(id, len - 1), \"ASCII id above maxLen at \" + len);"
+  "      chk(!isValidAsciiId(id.substring(0, len - 1) + \"!\", len), \"ASCII id invalid final unit at \" + len);"
+  "    }"
+  "    for (int unit = 128; unit <= 255; unit++) {"
+  "      chk(!isValidAsciiId(ascii.substring(0, 256) + (char) unit, 257), \"ASCII id rejects byte \" + unit);"
+  "    }"
+  "    // U+0161 narrows to valid 'a' if JNI truncates the UTF-16 unit."
+  "    for (String invalid : new String[]{\"\\u0161\", \"\\uD800\", \"\\uDC00\", \"\\uD83D\\uDE00\"}) {"
+  "      for (int border : new int[]{256, 2048}) {"
+  "        String id = ascii.substring(0, border - 1) + invalid + \"a\";"
+  "        chk(!isValidAsciiId(id, id.length()), \"ASCII id rejects UTF-16 unit \""
+  "            + (int) invalid.charAt(0) + \" at \" + (border - 1));"
+  "      }"
+  "    }"
+  "    for (int w = 0; w < 2; w++) {"
+  "      long before = alloc(t);"
+  "      for (int i = 0; i < 100; i++) chk(isValidAsciiId(ascii, 5000), \"long ASCII id\");"
+  "      chk(w == 0 || alloc(t) - before < 4096L, \"long ASCII identifiers avoid substring allocations\");"
+  "    }"
+  "  }")
 
 ;; Java source of the fresh-JVM probe, part 3: JNI op 8 header gate and O(1) / pre-allocation body and path caps.
 (def-text! jvm-probe-3
@@ -2458,7 +2490,8 @@
   "    if (k0 < 0) {\n      checkNoDso();\n      System.out.println(\"[OK] LeafJvmProbe \" + k0);\n      return;"
   "    }\n    chk(first(k0), \"first call \" + k0);\n    for (int k = 0; k < 4; k++) chk(first(k), \"call \" + k);"
   "    ThreadMXBean t = (ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();"
-  "    t.setThreadAllocatedMemoryEnabled(true);\n    checkCaps(t);\n    checkArrayKinds();\n    checkImgRollback();"
+  "    t.setThreadAllocatedMemoryEnabled(true);\n    checkAsciiIds(t);\n    checkCaps(t);"
+  "    checkArrayKinds();\n    checkImgRollback();"
   "    AlienViewReconciler r = new AlienViewReconciler();"
   "    byte[] over = new byte[AmProtocol.AM_PATCH_BUF_BYTES + 1], bad = new byte[AmProtocol.AM_PATCH_BUF_BYTES];"
   "    byte[] one = new byte[AmProtocol.AM_PATCH_BUF_BYTES];\n    AmProtocol.wrU32(one, 0, 0x50424D41L);"
@@ -2513,7 +2546,7 @@
       (let* ((jdir (sh/path-join root "ext/touch/android/src/main/java/com/alien/touch"))
              (pdir (sh/path-join wd "probe/com/alien/touch"))
              (_ (sh/mkdir-p pdir))
-             (leaf-src (cat (jvm-probe-1) (jvm-probe-3) (jvm-probe-4) (jvm-probe-5) (jvm-probe-6a)
+             (leaf-src (cat (jvm-probe-1) (jvm-ascii-ids) (jvm-probe-3) (jvm-probe-4) (jvm-probe-5) (jvm-probe-6a)
                             (jvm-probe-6b) (jvm-probe-7a) (jvm-probe-7b) (alh/jvm-probe-staging) (jvm-probe-2)))
              (probes (write-probes pdir
                        (list (cons "LeafJvmProbe.java" leaf-src) (cons "HostProbe.java" (alh/host-probe-java))
@@ -2559,7 +2592,7 @@
                (progn
                  (log-ok* (cat "fresh JVM -Xcheck:jni: 4 lazy-bind entry points + AAR libalientouch-only lazy load,"
                                " O(1) caps, array kinds, AMBP pre-allocation + op 8 header rejects, body/path caps,"
-                               " streamed mode-3 paths, broken-trace and AMEV bounds, UTF-8 bound parity, LongTable"
+                               " streamed mode-3 paths and mode-8 ASCII IDs, broken-trace and AMEV bounds, UTF-8 bound parity, LongTable"
                                " rehash layout parity + aliased-array rejects, no-DSO pure-Java LongTable growth,"
                                " 200,000-event host admission parity + op 17 rejects, heap-staged 300-op AMBP +"
                                " stack-staged framed 512-record AMMQ with exact rejects"))
