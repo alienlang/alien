@@ -1,0 +1,34 @@
+;;; bench/ml/infer/cuda_h100_infer_ptx.aln -- Dual-Arch (sm_80 + sm_90a) Part 2 Inference PTX Composer.
+;;;
+;;; 100% pure (--caps none, zero effects, zero !dyn, zero raw PTX strings).
+;;; Combines infer.cuda_h100_infer_core_ptx (21 kernels), infer.cuda_h100_infer_f32_ptx (10 kernels),
+;;; and infer.cuda_h100_infer_w8_ptx (7 kernels) into a single dual-arch PTX module (38 kernels total).
+
+(module infer.cuda_h100_infer_ptx
+  (import ptx_emit_cabi :as cg)
+  (import infer.cuda_h100_infer_core_ptx :as core)
+  (import infer.cuda_h100_infer_f32_ptx :as f32k)
+  (import infer.cuda_h100_infer_w8_ptx :as w8k)
+  (export infer-ptx-for-arch infer-schemas-for-arch infer-ptx-sm80 infer-ptx-sm90a)
+
+  ;; Emits all 38 dual-arch Pure-Alien inference kernels for target arch ('sm_80 PTX 7.8 or 'sm_90a PTX 8.5).
+  (def infer-ptx-for-arch ((arch sym)) -> (pair sym any)
+    (cond
+      ((eq arch 'sm_80)
+       (cg/emit-cabi-module-ver 'sm_80 "7.8" (append (core/infer-core-kernels) (append (f32k/infer-f32-kernels) (w8k/infer-w8-kernels)))))
+      ((eq arch 'sm_90a)
+       (cg/emit-cabi-module-ver 'sm_90a "8.5" (append (core/infer-core-kernels) (append (f32k/infer-f32-kernels) (w8k/infer-w8-kernels)))))
+      (t (cons 'err (cat "unsupported target arch (expected sm_80 or sm_90a): " (str arch))))))
+
+  ;; Returns ordered (name reqntid smem-bytes) schema tuples for all 38 kernels (sm_80 or sm_90a only).
+  (def infer-schemas-for-arch ((arch sym)) -> (list any)
+    (if (or (eq arch 'sm_80) (eq arch 'sm_90a))
+      (append (core/infer-core-schemas) (append (f32k/infer-f32-schemas) (w8k/infer-w8-schemas)))
+      nil))
+
+  ;; Emits the complete sm_80 (Ampere A100) Part 2 inference PTX module.
+  (def infer-ptx-sm80 () -> (pair sym any) (infer-ptx-for-arch 'sm_80))
+
+  ;; Emits the complete sm_90a (Hopper H100) Part 2 inference PTX module.
+  (def infer-ptx-sm90a () -> (pair sym any) (infer-ptx-for-arch 'sm_90a))
+)
