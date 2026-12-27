@@ -24,7 +24,6 @@ static inline void wire_wr_i32(uint8_t *p, int32_t v) { __builtin_memcpy(p, &v, 
 static inline void wire_wr_i64(uint8_t *p, int64_t v) { __builtin_memcpy(p, &v, sizeof v); }
 static inline void wire_wr_u16(uint8_t *p, uint16_t v) { __builtin_memcpy(p, &v, sizeof v); }
 static inline void wire_wr_u32(uint8_t *p, uint32_t v) { __builtin_memcpy(p, &v, sizeof v); }
-static inline void wire_wr_u64(uint8_t *p, uint64_t v) { __builtin_memcpy(p, &v, sizeof v); }
 #ifndef __wasm__
 /* Compile-time ABI pinning for structs and constants mirrored in lib/touch/am_core_leaf_s.aln. */
 #define AM_O(f, o) (offsetof(AmBpOp, f) == (o))
@@ -71,8 +70,8 @@ int64_t am_codec_s_scan(const uint8_t *s_base, int64_t s_len, int64_t limit, int
 int64_t am_codec_s_event(const uint8_t *w_base, int64_t w_len, uint8_t *r_base, int64_t r_len, int64_t profile, int64_t text);
 #pragma GCC visibility pop
 
-enum { AM_CODEC_SCAN_ID, AM_CODEC_SCAN_ROUTE, AM_CODEC_SCAN_NUL };
-_Static_assert(AM_CODEC_SCAN_ID == 0 && AM_CODEC_SCAN_ROUTE == 1 && AM_CODEC_SCAN_NUL == 2,
+enum { AM_CODEC_SCAN_ID, AM_CODEC_SCAN_ROUTE, AM_CODEC_SCAN_BYTE };
+_Static_assert(AM_CODEC_SCAN_ID == 0 && AM_CODEC_SCAN_ROUTE == 1 && AM_CODEC_SCAN_BYTE == 2,
                "am_codec_s_scan mode ABI drift");
 #define EV(f, o, T) (offsetof(AmEvRec, f) == (o) && _Generic(((AmEvRec *)0)->f, T: 1, default: 0))
 _Static_assert(EV(kind, 0, uint8_t) && EV(str_len, 2, uint16_t) && EV(target_node_id, 4, uint32_t) &&
@@ -95,6 +94,18 @@ _Static_assert(AM_EV_VIEWPORT == 1 && AM_EV_TAP == 2 && AM_EV_LONG_PRESS == 3 &&
                AM_SCALE_Q4_MIN == 16 && AM_SCALE_Q4_MAX == 128 && AM_Q4_COORD_MIN == -536870912 &&
                AM_Q4_COORD_MAX == 536870911 && AM_I_MOB_MAX == (INT64_C(1) << 58) - 1 && AM_I_MOB_MIN == -(INT64_C(1) << 58) &&
                AM_OK == 0 && AM_ERR_INVALID == -1, "AMEV/core leaf constants drift");
+#define AM_WORD(a, b) ((int64_t)((uint64_t)(uint32_t)(a) | ((uint64_t)(uint32_t)(b) << 32)))
+/* Packet headers are three little-endian words at most, truncated to the header's own size. */
+static inline void codec_hdr(uint8_t *b, int64_t a, int64_t c, int64_t d, uint32_t n) {
+    int64_t m[3] = {a, c, d};
+    am_memcpy(b, m, n);
+}
+#define AM_HDR(magic, x) AM_WORD(magic, AM_PROTO_VERSION | ((uint32_t)(x) << 16))
+/* Every packet starts with a magic and the protocol version, read only once the length proves them present. */
+static bool codec_hdr_ok(const uint8_t *b, size_t len, uint32_t magic, size_t min, size_t max) {
+    return b != NULL && len >= min && len <= max && wire_rd_u32(b) == magic &&
+           wire_rd_u16(b + 4) == AM_PROTO_VERSION;
+}
 
 bool am_deep_link_route_valid(const uint8_t *s, uint32_t len) {
     return am_codec_s_scan(s, len, 2048, AM_CODEC_SCAN_ROUTE) != 0;
@@ -105,10 +116,10 @@ bool am_ascii_id_valid(const uint8_t *s, uint32_t len, uint32_t max_len) {
 }
 
 bool am_bytes_have_nul(const uint8_t *s, uint32_t len) {
-    return am_codec_s_scan(s, len, 0, AM_CODEC_SCAN_NUL) != 0;
+    return am_codec_s_scan(s, len, 0, AM_CODEC_SCAN_BYTE) != 0;
 }
 
-/* One shared copy natively: inlining it costs bytes and, with Clang -Os, speed. Wasm already shares one am_utf8_valid. */
+/* Share the UTF-8 status check in native builds. */
 #ifdef __wasm__
 #define text_status(s, len) (am_utf8_valid(s, len) ? AM_OK : AM_ERR_UTF8)
 #else
@@ -116,21 +127,17 @@ static int text_status(const uint8_t *s, size_t len) { return am_utf8_valid(s, l
 #endif
 
 int am_eff_native_validate_payload(const uint8_t *s, uint32_t len) {
-    if (s == NULL || len == 0U) return AM_ERR_INVALID;
-    uint32_t lf = len;
-    for (uint32_t i = 0; i < len; ++i) { if (s[i] == 0x0AU) { lf = i; break; } }
-    if (lf == len || !am_ascii_id_valid(s, lf, AM_NATIVE_EFF_SVC_MAX)) return AM_ERR_INVALID;
-    uint32_t blen = len - lf - 1U;
-    const uint8_t *body = s + lf + 1U;
-    if (blen > AM_NATIVE_EFF_BODY_MAX || am_bytes_have_nul(body, blen)) return AM_ERR_INVALID;
-    return text_status(body, blen);
+    int64_t body = am_codec_s_scan(s, len, '\n', AM_CODEC_SCAN_BYTE);
+    if (body == 0 || !am_ascii_id_valid(s, (uint32_t)body - 1U, AM_NATIVE_EFF_SVC_MAX)) return AM_ERR_INVALID;
+    uint32_t blen = len - (uint32_t)body;
+    if (blen > AM_NATIVE_EFF_BODY_MAX || am_bytes_have_nul(s + body, blen)) return AM_ERR_INVALID;
+    return text_status(s + body, blen);
 }
 
 int am_amev_decode_profile(uint32_t profile, const uint8_t *buf, size_t len, AmEvHdr *hdr,
                            AmEvRec *recs, uint32_t max_recs) {
-    if (!am_profile_valid(profile) || buf == NULL || hdr == NULL ||
-        len < AM_AMEV_HDR_SIZE || len > AM_EVENT_BUF_MAX_BYTES ||
-        wire_rd_u32(buf) != AM_MAGIC_AMEV || wire_rd_u16(buf + 4) != AM_PROTO_VERSION) {
+    if (profile > AM_PROFILE_MAX || hdr == NULL ||
+        !codec_hdr_ok(buf, len, AM_MAGIC_AMEV, AM_AMEV_HDR_SIZE, AM_EVENT_BUF_MAX_BYTES)) {
         return AM_ERR_INVALID;
     }
     uint16_t flags = wire_rd_u16(buf + 6);
@@ -166,18 +173,21 @@ int am_amev_decode(const uint8_t *buf, size_t len, AmEvHdr *hdr,
 }
 
 #ifndef __wasm__
+/* Host writers share the core leaf's capacity clamp. */
+__attribute__((noinline)) static int codec_wire(uint8_t *buf, size_t cap, int64_t mode, int64_t *m,
+                                        const uint8_t *s, int64_t n) {
+    return (int)am_core_s_wire_op(buf, cap > (size_t)INT64_MAX ? INT64_MAX : (int64_t)cap, mode, m, s, n);
+}
 int am_amev_write_header(uint8_t *buf, size_t cap, uint16_t flags, uint32_t view_epoch,
                          uint32_t frame_seq, uint32_t event_count) {
     int64_t m[4] = {flags, view_epoch, frame_seq, event_count};
-    int64_t cap64 = cap > (size_t)INT64_MAX ? INT64_MAX : (int64_t)cap;
-    return (int)am_core_s_wire_op(buf, cap64, 0, m, NULL, 0);
+    return codec_wire(buf, cap, 0, m, NULL, 0);
 }
 int am_amev_write_record(uint8_t *buf, size_t cap, const AmEvRec *r) {
     if (r == NULL) return AM_ERR_INVALID;
     int64_t m[10] = {r->kind, r->target_node_id, r->handler_id, r->timestamp_ms,
                      r->arg0, r->arg1, r->arg2, r->arg3, r->arg4, r->aux_seq};
-    int64_t cap64 = cap > (size_t)INT64_MAX ? INT64_MAX : (int64_t)cap;
-    return (int)am_core_s_wire_op(buf, cap64, 1, m, r->str, r->str_len);
+    return codec_wire(buf, cap, 1, m, r->str, r->str_len);
 }
 #endif
 
@@ -191,22 +201,18 @@ void am_amef_begin(AmEfWriter *w, uint8_t *buf, uint32_t cap) {
 
 int am_amef_add(AmEfWriter *w, uint32_t effect_id, uint8_t kind,
                 const uint8_t *payload, uint32_t payload_len) {
-    _Static_assert(AM_STR_MAX_BYTES <= 0xFFFFU, "AMEF payload length must fit in u16");
-    uint32_t need = 8U + payload_len;
-    if (payload_len > AM_STR_MAX_BYTES || w->count >= AM_MAX_EFFECTS_LIVE ||
-        w->buf == NULL || w->len > w->cap || need > w->cap - w->len ||
-        (payload_len != 0U && payload == NULL)) return AM_ERR_EFFECT_CAP;
-    uint8_t *p = w->buf + w->len;
-    wire_wr_u32(p, effect_id); p[4] = kind; p[5] = 0; wire_wr_u16(p + 6, (uint16_t)payload_len);
-    if (payload_len != 0U) am_memcpy(p + 8, payload, payload_len);
-    w->len += need; w->count += 1U;
+    if (payload_len > AM_STR_MAX_BYTES || w->count >= AM_MAX_EFFECTS_LIVE || w->buf == NULL ||
+        w->len > w->cap || 8U + payload_len > w->cap - w->len || (payload_len != 0U && payload == NULL))
+        return AM_ERR_EFFECT_CAP;
+    codec_hdr(w->buf + w->len, AM_WORD(effect_id, (uint32_t)kind | (payload_len << 16)), 0, 0, 8);
+    if (payload_len != 0U) am_memcpy(w->buf + w->len + 8, payload, payload_len);
+    w->len += 8U + payload_len; w->count += 1U;
     return AM_OK;
 }
 
 void am_amef_finish(AmEfWriter *w, uint32_t code_epoch) {
     if (w->buf == NULL || w->cap < AM_AMEF_HDR_SIZE) return;
-    wire_wr_u32(w->buf, AM_MAGIC_AMEF); wire_wr_u16(w->buf + 4, AM_PROTO_VERSION); wire_wr_u16(w->buf + 6, 0);
-    wire_wr_u32(w->buf + 8, code_epoch); wire_wr_u32(w->buf + 12, w->count);
+    codec_hdr(w->buf, AM_HDR(AM_MAGIC_AMEF, 0), AM_WORD(code_epoch, w->count), 0, AM_AMEF_HDR_SIZE);
 }
 
 #ifndef __wasm__
@@ -226,28 +232,17 @@ int am_amef_parse_header(const uint8_t *buf, size_t len, uint32_t *code_epoch, u
 /* AMMQ / AMMR v1 (24-byte naturally aligned headers)                        */
 /* ========================================================================= */
 
-static int amm_write_hdr(uint8_t *buf, uint32_t magic, uint16_t round, uint64_t token,
-                         uint32_t measure_env_gen, uint32_t count) {
-    wire_wr_u32(buf, magic);
-    wire_wr_u16(buf + 4, AM_PROTO_VERSION);
-    wire_wr_u16(buf + 6, round);
-    wire_wr_u64(buf + 8, token);
-    wire_wr_u32(buf + 16, measure_env_gen);
-    wire_wr_u32(buf + 20, count);
-    return (int)AM_AMMQ_HDR_SIZE;
-}
-
 int am_ammq_write_header(uint8_t *buf, uint16_t round, uint64_t token,
                          uint32_t measure_env_gen, uint32_t req_count) {
     if (buf == NULL) return AM_ERR_INVALID;
-    return amm_write_hdr(buf, AM_MAGIC_AMMQ, round, token, measure_env_gen, req_count);
+    codec_hdr(buf, AM_HDR(AM_MAGIC_AMMQ, round), (int64_t)token, AM_WORD(measure_env_gen, req_count), AM_AMMQ_HDR_SIZE);
+    return (int)AM_AMMQ_HDR_SIZE;
 }
 
 int am_ammr_parse_header(const uint8_t *buf, size_t len, uint16_t *round, uint64_t *token,
                          uint32_t *measure_env_gen, uint32_t *res_count) {
-    if (buf == NULL || round == NULL || token == NULL || measure_env_gen == NULL ||
-        res_count == NULL || len < AM_AMMR_HDR_SIZE ||
-        wire_rd_u32(buf) != AM_MAGIC_AMMR || wire_rd_u16(buf + 4) != AM_PROTO_VERSION) {
+    if (round == NULL || token == NULL || measure_env_gen == NULL || res_count == NULL ||
+        !codec_hdr_ok(buf, len, AM_MAGIC_AMMR, AM_AMMR_HDR_SIZE, (size_t)-1)) {
         return AM_ERR_INVALID;
     }
     *round = wire_rd_u16(buf + 6);
@@ -263,8 +258,7 @@ int am_ammr_parse_header(const uint8_t *buf, size_t len, uint16_t *round, uint64
 int am_ammr_write_header(uint8_t *buf, size_t cap, uint16_t round, uint64_t token,
                          uint32_t measure_env_gen, uint32_t res_count) {
     int64_t m[4] = {round, (int64_t)token, measure_env_gen, res_count};
-    int64_t cap64 = cap > (size_t)INT64_MAX ? INT64_MAX : (int64_t)cap;
-    return (int)am_core_s_wire_op(buf, cap64, 3, m, NULL, 0);
+    return codec_wire(buf, cap, 3, m, NULL, 0);
 }
 #endif
 
@@ -279,14 +273,15 @@ void am_pw_begin(AmPw *w, uint8_t *buf, uint32_t cap, bool count_only) {
 }
 
 static uint8_t *pw_reserve(AmPw *w, uint32_t n, bool is_op) {
+    uint64_t end = (uint64_t)w->len + n;
+    bool limit = is_op && w->ops >= AM_MAX_PATCH_OPS;
     if (w->count_only) {
-        uint64_t len = (uint64_t)w->len + n;
-        if ((is_op && w->ops >= AM_MAX_PATCH_OPS) || len > w->cap) w->overflow = true;
-        w->len = len > 0xFFFFFFFFU ? 0xFFFFFFFFU : (uint32_t)len;
-        if (is_op && w->ops != 0xFFFFFFFFU) w->ops += 1U;
+        if (limit || end > w->cap) w->overflow = true;
+        w->len = end > UINT32_MAX ? UINT32_MAX : (uint32_t)end;
+        if (is_op && w->ops != UINT32_MAX) w->ops += 1U;
         return NULL;
     }
-    if (w->overflow || (is_op && w->ops >= AM_MAX_PATCH_OPS) || n > w->cap - w->len) {
+    if (w->overflow || w->buf == NULL || limit || end > w->cap) {
         w->overflow = true;
         return NULL;
     }
@@ -298,12 +293,7 @@ static uint8_t *pw_reserve(AmPw *w, uint32_t n, bool is_op) {
 
 void am_pw_finish(AmPw *w, uint16_t flags, uint32_t view_epoch, uint32_t frame_seq) {
     if (w->count_only || w->overflow) return;
-    wire_wr_u32(w->buf, AM_MAGIC_AMBP);
-    wire_wr_u16(w->buf + 4, AM_PROTO_VERSION);
-    wire_wr_u16(w->buf + 6, flags);
-    wire_wr_u32(w->buf + 8, view_epoch);
-    wire_wr_u32(w->buf + 12, frame_seq);
-    wire_wr_u32(w->buf + 16, w->ops);
+    codec_hdr(w->buf, AM_HDR(AM_MAGIC_AMBP, flags), AM_WORD(view_epoch, frame_seq), w->ops, AM_AMBP_HDR_SIZE);
 }
 
 static void pw_one(AmPw *w, uint8_t op, uint32_t a) {
@@ -432,9 +422,8 @@ void am_pw_scroll_restore(AmPw *w, uint32_t id, int64_t restore, uint32_t jump_s
 
 int am_ambp_parse_header(const uint8_t *buf, size_t len, uint16_t *flags,
                          uint32_t *view_epoch, uint32_t *frame_seq, uint32_t *op_count) {
-    if (buf == NULL || flags == NULL || view_epoch == NULL || frame_seq == NULL ||
-        op_count == NULL || len < AM_AMBP_HDR_SIZE || len > AM_PATCH_BUF_BYTES) return AM_ERR_INVALID;
-    if (wire_rd_u32(buf) != AM_MAGIC_AMBP || wire_rd_u16(buf + 4) != AM_PROTO_VERSION) return AM_ERR_INVALID;
+    if (flags == NULL || view_epoch == NULL || frame_seq == NULL || op_count == NULL ||
+        !codec_hdr_ok(buf, len, AM_MAGIC_AMBP, AM_AMBP_HDR_SIZE, AM_PATCH_BUF_BYTES)) return AM_ERR_INVALID;
     *flags = wire_rd_u16(buf + 6);
     if ((*flags & (uint16_t)~AMBP_FLAG_FULL_RESET) != 0U) return AM_ERR_INVALID;
     *view_epoch = wire_rd_u32(buf + 8);
@@ -677,10 +666,10 @@ static int conf_val(SdWalk *w, AmVal v, uint32_t tpos, uint32_t depth) {
 }
 
 static int sd_begin(SdWalk *w, AmExecCtx *ctx, const uint8_t *desc, uint32_t desc_len) {
-    am_memset(w, 0, sizeof(*w));
     w->ctx = ctx;
     w->d = desc;
     w->len = desc_len;
+    w->nodes = 0; /* Each caller sets its own input or output fields before walking. */
     int root = sd_walk(ctx->arena, desc, desc_len, &w->types, true);
     if (root >= 0) w->type_count = wire_rd_u16(desc);
     return root;
@@ -841,11 +830,9 @@ int am_amst_encode(AmExecCtx *ctx, AmVal state, const uint8_t *desc, uint32_t de
         rc = AM_ERR_STATE_TOO_LARGE;
         goto done;
     }
-    am_wr_u32(out, AM_MAGIC_AMST);
-    am_wr_u16(out + 4, AM_PROTO_VERSION);
-    am_wr_u16(out + 6, 0);
+    /* The hash keeps am_wr_u64's second caller, so enc_val keeps its audited shape. */
+    codec_hdr(out, AM_HDR(AM_MAGIC_AMST, 0), 0, desc_len, 20);
     am_wr_u64(out + 8, am_schema_hash(desc, desc_len));
-    am_wr_u32(out + 16, desc_len);
     am_memcpy(out + 20, desc, desc_len);
     w.out = out;
     w.out_cap = cap;
@@ -860,9 +847,8 @@ done:
 
 int am_amst_header(const uint8_t *buf, uint32_t len, uint64_t *schema_hash,
                    const uint8_t **desc, uint32_t *desc_len, uint32_t *values_off) {
-    if (buf == NULL || schema_hash == NULL || desc == NULL || desc_len == NULL ||
-        values_off == NULL || len < AM_AMST_HDR_SIZE + 4U || len > AM_AMST_MAX_BYTES) return AM_ERR_INVALID;
-    if (am_rd_u32(buf) != AM_MAGIC_AMST || am_rd_u16(buf + 4) != AM_PROTO_VERSION) return AM_ERR_INVALID;
+    if (schema_hash == NULL || desc == NULL || desc_len == NULL || values_off == NULL ||
+        !codec_hdr_ok(buf, len, AM_MAGIC_AMST, AM_AMST_HDR_SIZE + 4U, AM_AMST_MAX_BYTES)) return AM_ERR_INVALID;
     if (am_rd_u16(buf + 6) != 0U) return AM_ERR_INVALID;
     *schema_hash = am_rd_u64(buf + 8);
     uint32_t dl = am_rd_u32(buf + 16);
@@ -879,6 +865,22 @@ int am_amst_header(const uint8_t *buf, uint32_t len, uint64_t *schema_hash,
 /* AMST v1 decode                                                            */
 /* ========================================================================= */
 
+/* Parse the header both decoders share and point the walk at the values. */
+__attribute__((noinline)) static int amst_begin(AmExecCtx *ctx, const uint8_t *buf, uint32_t len, SdWalk *w,
+                                        const uint8_t **edesc, uint32_t *edl) {
+    uint64_t sh;
+    uint32_t voff;
+    int rc = am_amst_header(buf, len, &sh, edesc, edl, &voff);
+    if (rc != AM_OK) return rc;
+    w->ctx = ctx; w->nodes = 0; w->in = buf; w->in_len = len; w->in_pos = voff;
+    return AM_OK;
+}
+
+/* A decode only succeeds when it consumes the packet exactly. */
+static int amst_done(const SdWalk *w, int rc) {
+    return rc != AM_OK ? rc : (w->in_pos == w->in_len ? AM_OK : AM_ERR_INVALID);
+}
+
 static bool in_take(SdWalk *w, uint32_t n, const uint8_t **p) {
     if (w->in_len - w->in_pos < n) return false;
     *p = w->in + w->in_pos;
@@ -887,12 +889,12 @@ static bool in_take(SdWalk *w, uint32_t n, const uint8_t **p) {
 }
 
 static bool in_name(SdWalk *w, const uint8_t **s, uint16_t *l) {
-    const uint8_t *p;
-    if (!in_take(w, 2, &p)) return false;
-    *l = am_rd_u16(p);
-    if (*l == 0U || *l > 255U) return false;
-    if (!in_take(w, *l, s)) return false;
-    return am_utf8_valid(*s, *l);
+    int end = sd_name_end(w->in, w->in_len, w->in_pos, true);
+    if (end < 0) return false;
+    *s = w->in + w->in_pos + 2U;
+    *l = (uint16_t)((uint32_t)end - w->in_pos - 2U);
+    w->in_pos = (uint32_t)end;
+    return true;
 }
 
 static bool name_eq_desc(const SdWalk *w, uint32_t off, const uint8_t *s, uint16_t l) {
@@ -1041,18 +1043,14 @@ static int dec_direct(SdWalk *w, uint32_t tpos, uint32_t depth, AmVal *out) {
 int am_amst_decode_direct(AmExecCtx *ctx, const uint8_t *buf, uint32_t len,
                           const uint8_t *desc, uint32_t desc_len, AmVal *out) {
     if (ctx == NULL || ctx->arena == NULL || desc == NULL || out == NULL) return AM_ERR_INVALID;
-    uint64_t sh;
     const uint8_t *edesc;
-    uint32_t edl, voff;
-    int rc = am_amst_header(buf, len, &sh, &edesc, &edl, &voff);
+    uint32_t edl;
+    SdWalk w;
+    int rc = amst_begin(ctx, buf, len, &w, &edesc, &edl);
     if (rc != AM_OK) return rc;
     if (edl != desc_len || am_memcmp(edesc, desc, desc_len) != 0) return AM_ERR_SCHEMA_MISMATCH;
-    SdWalk w;
     int root = sd_begin(&w, ctx, desc, desc_len);
-    if (root < 0) return root;
-    w.in = buf; w.in_len = len; w.in_pos = voff;
-    rc = dec_direct(&w, (uint32_t)root, 1U, out);
-    return (rc == AM_OK && w.in_pos == len) ? AM_OK : (rc != AM_OK ? rc : AM_ERR_INVALID);
+    return root < 0 ? root : amst_done(&w, dec_direct(&w, (uint32_t)root, 1U, out));
 }
 
 static AmVal amst_ctor(SdWalk *w, uint16_t ctor, const AmVal *f, uint32_t n, int *err) {
@@ -1138,14 +1136,9 @@ static int dec_generic(SdWalk *w, uint32_t depth, AmVal *out) {
 
 int am_amst_decode_amstval(AmExecCtx *ctx, const uint8_t *buf, uint32_t len, AmVal *out) {
     if (ctx == NULL || ctx->arena == NULL || out == NULL) return AM_ERR_INVALID;
-    uint64_t sh;
     const uint8_t *edesc;
-    uint32_t edl, voff;
-    int rc = am_amst_header(buf, len, &sh, &edesc, &edl, &voff);
-    if (rc != AM_OK) return rc;
+    uint32_t edl;
     SdWalk w;
-    am_memset(&w, 0, sizeof(w));
-    w.ctx = ctx; w.in = buf; w.in_len = len; w.in_pos = voff;
-    rc = dec_generic(&w, 1U, out);
-    return (rc == AM_OK && w.in_pos == len) ? AM_OK : (rc != AM_OK ? rc : AM_ERR_INVALID);
+    int rc = amst_begin(ctx, buf, len, &w, &edesc, &edl);
+    return rc != AM_OK ? rc : amst_done(&w, dec_generic(&w, 1U, out));
 }

@@ -146,3 +146,42 @@
     (put! b 1802 8)
     (put-u16! b 1803 (+ past 299))
     (return 1805)))
+
+;; Write the 13-byte payload the patch cases carry at p. It holds a NUL and a high byte on purpose.
+(def- pw-payload ((b (slice u8 mut)) (p i64)) -> i64
+  (put-u64! b p 0x6f77006f6c6c6568)
+  (put-u64! b (+ p 5) 0xff2d646c726f7700)
+  (return 0))
+
+;; Write patch record k (1 to 15 are opcodes, 16 is a presentation entry) with the fixture's arguments, and
+;; return its length. This is the expected wire form, field by field, not a copy of the writer's packing.
+(def am_codec_t_pw ((b (slice u8 mut)) (k i64)) -> i64
+  (if (< k 16) (put! b 0 k))
+  (cond
+    ((= k 1) (put-u32! b 1 0x11223344) (put! b 5 0xab) (return 6))
+    ((= k 2) (put-u32! b 1 0xdeadbeef) (return 5))
+    ((= k 3) (put! b 1 7) (return 2))
+    ((= k 4) (put-u32! b 1 1) (put-u32! b 5 4294967295) (return 9))
+    ((= k 5) (put-u32! b 1 42) (return 5))
+    ((= k 6) (put-u32! b 1 3) (put-u32! b 5 4) (put-u32! b 9 0x80000000) (return 13))
+    ((= k 7) (put-u32! b 1 5) (put-u32! b 5 6) (put-u32! b 9 7) (return 13))
+    ((= k 8) (put-u32! b 1 9) (put-u16! b 5 0xbeef) (put-u32! b 7 0x80000000) (return 11))
+    ((= k 9)
+     (put-u32! b 1 10) (put-u16! b 5 0x1234) (put-u16! b 7 13) (call-leaf pw-payload b 9) (return 22))
+    ((= k 10) (put-u32! b 1 11) (put-u16! b 5 65535) (return 7))
+    ((= k 11) (put-u32! b 1 12) (put! b 5 0x7f) (put-u32! b 6 0x89abcdef) (return 10))
+    ((= k 12)
+     (put-u32! b 1 13) (put-u32! b 5 4294967295) (put-u32! b 9 0x80000000)
+     (put-u32! b 13 0x7fffffff) (put-u32! b 17 0x1234567) (return 21))
+    ((= k 13)
+     (put-u32! b 1 14) (put-u32! b 5 15) (put-u32! b 9 16) (put-u32! b 13 17) (put-u32! b 17 18)
+     (put-u32! b 21 4294967277) (put-u64! b 25 -9223372036854775808) (put-u64! b 33 -1)
+     (put-u64! b 41 9223372036854775807) (put-u32! b 49 20) (put-u32! b 53 21) (return 57))
+    ((= k 14) (put-u32! b 1 22) (put-u64! b 5 -9223372036854775808) (put-u32! b 13 23) (return 17))
+    ((= k 15) (put-u32! b 1 24) (put-u64! b 5 -1234567890123) (put-u32! b 13 25) (return 17)))
+  (put-u32! b 0 26)
+  (put-u32! b 4 27)
+  (put! b 8 3)
+  (put-u16! b 9 13)
+  (call-leaf pw-payload b 11)
+  (return 24))
