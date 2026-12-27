@@ -161,7 +161,7 @@
 
 ;; H2: rate precision
 
-;; Nanosecond timestamps 50 ns apart give the exact Prometheus rate (2.0 per second here), and coinciding
+;; Nanosecond timestamps 50 ns apart give the exact Prometheus rate (1.5 per second here), and coinciding
 ;; window timestamps give no rate or increase value.
 (def- h2-precision () -> bool
   (let* ((ps (list (cons "__name__" "req")))
@@ -175,11 +175,36 @@
          (bind ((ok bool) (v f64)) (q/irate-at dup 100 1000) (not ok)))))
 
 ;; The Prometheus extrapolatedRate of h2-precision from exact integer differences: result 10, sampled 0.05 s,
-;; start gap 9.95 s cut to the 0.05 s zero point, end gap 0, window 10 s.
+;; start gap 9.95 s cut to half the spacing (the zero point lies 0.05 s back), end gap 0, window 10 s.
 (def- expected-rate () -> f64
-  (let* ((sampled (f64/ 50.0 1000.0)) (dstart (f64* sampled (f64/ 10.0 10.0))) (thr (f64* sampled 1.1))
-         (ext (f64+ (f64+ sampled (if (f64< dstart thr) dstart (f64/ sampled 2.0))) 0.0)))
-    (f64/ (f64* 10.0 (f64/ ext sampled)) (f64/ 10000.0 1000.0))))
+  (let ((sampled (f64/ 50.0 1000.0)))
+    (f64/ (f64* 10.0 (f64/ (f64+ (f64+ sampled (f64/ sampled 2.0)) 0.0) sampled)) (f64/ 10000.0 1000.0))))
+
+;; The increase of the counter sm shifted by base over (te - win, te] is want in the single evaluation, the
+;; one-step range query and a range query with a step past the packed-step limit.
+(def- increase-is ((ts (list int)) (vs (list f64)) (base int) (te int) (win int) (want f64)) -> bool
+  (let ((sm (sm-of (shift-ts ts base nil) vs)) (t0 (+ base te)))
+    (bind ((ok bool) (v f64)) (q/increase-at sm t0 win)
+      (and ok (same v want) (same (eval1 sm t0 1000 win 1) want) (same (eval1 sm t0 600000000 win 1) want)))))
+
+;; Each timestamp of ts plus base, in order.
+(def- shift-ts ((ts (list int)) (base int) (acc (list int))) -> (list int)
+  (if (null ts) (reverse acc) (shift-ts (cdr ts) base (cons (+ (car ts) base) acc))))
+
+;; Prometheus limits the start gap by the 1.1 x spacing threshold first and by the zero point of the counter
+;; second: a zero point between half the spacing and the threshold must not widen a gap already cut to half. The
+;; three samples 10 s apart rise by 20 from 8, 2 and 0 (zero point 8 s, 2 s and 0 s back) with a 20 s start gap,
+;; then from 8 with a 10 s start gap below the threshold. Bases cover the positive, pre-epoch and BigInt loops.
+(def- rate-zero-point () -> bool
+  (and (zero-point-at 0) (zero-point-at -1000000000) (zero-point-at 1700000000000000000)))
+
+;; The four rate-zero-point cases shifted by base.
+(def- zero-point-at ((base int)) -> bool
+  (let ((ts (list 20000 30000 40000)))
+    (and (increase-is ts (list 8.0 18.0 28.0) base 40000 40000 25.0)
+         (increase-is ts (list 2.0 12.0 22.0) base 40000 40000 22.0)
+         (increase-is ts (list 0.0 10.0 20.0) base 40000 40000 20.0)
+         (increase-is ts (list 8.0 18.0 28.0) base 40000 30000 28.0))))
 
 ;; H3: quantiles
 
@@ -534,14 +559,14 @@
          (sm2 (g/make-samples (i64-vec-from-list (list 90000 95000)) (f64-vec-from-list (list 10.5 20.5))))
          (sm3 (g/make-samples (i64-vec-from-list (list 10000 11000)) (f64-vec-from-list (list 10.0 20.0))))
          (sm4 (g/make-samples (i64-vec-from-list (list 0 1000)) (f64-vec-from-list (list 10.5 20.5))))
-         (ok1 (and (same (eval1 sm1 100000 10000 60000 0) 0.5)
-                   (same (eval1 sm1 100000 10000 60000 1) 30.0)
-                   (same (eval1 sm1 100000 600000000 60000 0) 0.5)
-                   (near (eval1 sm2 100000 10000 60000 0) 0.5083333333333333)
+         (ok1 (and (near (eval1 sm1 100000 10000 60000 0) 0.4166666666666667)
+                   (same (eval1 sm1 100000 10000 60000 1) 25.0)
+                   (near (eval1 sm1 100000 600000000 60000 0) 0.4166666666666667)
+                   (near (eval1 sm2 100000 10000 60000 0) 0.4166666666666667)
                    (check-steps-parity sm2 100000 100000 10000 60000 0)
-                   (same (eval1 sm3 11000 1 10000 1) 20.0)
-                   (same (eval1 sm3 11000 536870912 10000 1) 20.0)
-                   (same (eval1 sm4 10000 15000 300000 1) 25.5)))
+                   (same (eval1 sm3 11000 1 10000 1) 15.0)
+                   (same (eval1 sm3 11000 536870912 10000 1) 15.0)
+                   (same (eval1 sm4 10000 15000 300000 1) 20.0)))
          (ok-e2e (match (db/tsdb-ingest-series (db/tsdb-new) (list (cons "__name__" "c"))
                           (i64-vec-from-list (list 0 1000)) (f64-vec-from-list (list 10.5 20.5)))
                    ((r/Ok d1)
@@ -552,7 +577,7 @@
                           (and (fx= (length sds) 1)
                                (let ((rs (db/seriesdata-samples (car sds))))
                                  (and (fx= (q/samples-len rs) 1)
-                                      (same (f64-vec-ref (g/samples-vals rs) 0) 25.5)))))
+                                      (same (f64-vec-ref (g/samples-vals rs) 0) 20.0)))))
                          (_ nil)))
                       (_ nil)))
                    (_ nil)))
@@ -2052,6 +2077,7 @@
   (list (cons "c1-step-cap" c1-step-cap) (cons "c1-eval-direct" c1-eval-direct) (cons "c2-big-chunk" c2-big-chunk)
         (cons "c2-big-snapshot" c2-big-snapshot) (cons "c2-vec-bits" c2-vec-bits) (cons "c3-int64-min" c3-int64-min)
         (cons "c4-wide-span" c4-wide-span) (cons "h1-dotall" h1-dotall) (cons "h2-precision" h2-precision)
+        (cons "rate-zero-point" rate-zero-point)
         (cons "h3-quantile" h3-quantile) (cons "m1-variance" m1-variance) (cons "m2-max-chunks" m2-max-chunks)
         (cons "m3-options" m3-options) (cons "l1-head-appends" l1-head-appends)
         (cons "w4-labels-o1-stack" w4-labels-o1-stack)

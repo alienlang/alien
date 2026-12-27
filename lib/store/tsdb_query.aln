@@ -232,7 +232,8 @@
     (if (f64< d thr) d (f64/ avg 2.0)))
 
   ;; Prometheus extrapolatedRate over samples [a, b) (b - a >= 2) for the window (end - win, end]: the
-  ;; counter increase extrapolated to the window edges, divided by the window in seconds when is-rate.
+  ;; counter increase extrapolated to the window edges, divided by the window in seconds when is-rate. The start
+  ;; gap is limited by the spacing threshold first and by the counter's zero point second, as in Prometheus.
   ;; Timestamps are milliseconds; every step follows the reference evaluation order.
   (def- extrapolated ((ts i64-vec) (vs f64-vec) (resets i64-vec) (rk i64) (a i64) (b i64) (end int) (win int) (is-rate bool)) -> f64
     (let* ((va (f64-vec-ref vs a))
@@ -242,11 +243,12 @@
            (dend (f64/ (f64 (- end last-t)) 1000.0))
            (sampled (f64/ (f64 (- last-t first-t)) 1000.0))
            (avg (f64/ sampled (f64 (fx- (fx- b a) 1))))
-           (dstart (if (and (f64> result 0.0) (or (f64> va 0.0) (f64= va 0.0)))
-                     (fmin2 (f64* sampled (f64/ va result)) dstart0)
-                     dstart0))
            (thr (f64* avg 1.1))
-           (ext (f64+ (f64+ sampled (end-gap dstart thr avg)) (end-gap dend thr avg)))
+           (gap0 (end-gap dstart0 thr avg))
+           (dstart (if (and (f64> result 0.0) (or (f64> va 0.0) (f64= va 0.0)))
+                     (fmin2 (f64* sampled (f64/ va result)) gap0)
+                     gap0))
+           (ext (f64+ (f64+ sampled dstart) (end-gap dend thr avg)))
            (scaled (f64* result (f64/ ext sampled))))
       (if is-rate (f64/ scaled (f64/ (f64 win) 1000.0)) scaled)))
 
@@ -389,12 +391,11 @@
            (dend (f64/ (f64 dde) 1000.0))
            (avg (f64/ sampled (f64 cnt1)))
            (thr (f64* avg 1.1))
-           (havg (f64/ avg 2.0))
-           (dstart (if (and (f64> result 0.0) (not (f64< va 0.0)))
-                     (fmin2 (f64* sampled (f64/ va result)) dstart0)
-                     dstart0))
-           (g1 (if (f64< dstart thr) dstart havg))
-           (g2 (if (f64< dend thr) dend havg))
+           (gap0 (end-gap dstart0 thr avg))
+           (g1 (if (and (f64> result 0.0) (not (f64< va 0.0)))
+                 (fmin2 (f64* sampled (f64/ va result)) gap0)
+                 gap0))
+           (g2 (end-gap dend thr avg))
            (scaled (f64* result (f64/ (f64+ (f64+ sampled g1) g2) sampled))))
       (if is-rate (f64/ scaled win-sec) scaled)))
 
