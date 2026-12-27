@@ -205,7 +205,6 @@ _Static_assert(DT_F32 == 0 && DT_F64 == 1 && DT_I32 == 2 && DT_I64 == 4 && DT_F1
                RT_LV_ATTN_STACK_CAP == 256,
                "RtDtype, pool, QD, WPACK & LV ABI constants");
 
-extern int64_t w7cf_mul_i64_nonneg(int64_t a, int64_t b, uint8_t *out, int64_t out_len);
 extern int64_t w7cf_partition_units(int64_t n, int64_t unit, int64_t tid, int64_t nt, uint8_t *out, int64_t out_len);
 extern int64_t w7cf_f32_all_finite(const uint8_t *buf, int64_t buf_len, int64_t n);
 extern int64_t w7cf_parse_gemm_epi_act(const uint8_t *s, int64_t s_len);
@@ -2628,14 +2627,6 @@ typedef struct {
     _Alignas(64) _Atomic int64_t dyn_down;
     _Alignas(64) _Atomic int64_t dyn_lm;
 } RtLvCtx;
-
-/* Overflow-checked non-negative i64 multiply (also used by rt_cpu_pr1_ops.h). */
-static inline bool rt_lv_mul_i64(int64_t a, int64_t b, int64_t *out) {
-    int64_t prod = 0;
-    if (!w7cf_mul_i64_nonneg(a, b, (uint8_t *)&prod, sizeof(prod))) return false;
-    *out = prod;
-    return true;
-}
 
 /* Validates every reachable page in bt[0..max_bi] is in [0, num_blocks) and rejects any writable
  * physical page [w0..max_bi] that aliases another writable page or an earlier prefix page [0..w0-1].

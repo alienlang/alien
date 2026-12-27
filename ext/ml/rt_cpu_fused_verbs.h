@@ -297,22 +297,6 @@ static inline __m512 rt_cfo_exp_neg_ps(__m512 d) {
     }
     return _mm512_mask_mov_ps(e, nan_m, d);
 }
-
-/* Stable logistic sigmoid; lanes with g > 87 saturate to 1, g <= -104 saturate to 0,
- * and -104 < g < -87 preserve subnormal expf(g). */
-static inline __m512 rt_cfo_sigmoid_ps(__m512 g) {
-    const __m512 one = _mm512_set1_ps(1.0f);
-    const __m512i vabs = _mm512_set1_epi32(0x7fffffff);
-    const __m512i vinf = _mm512_set1_epi32(0x7f800000);
-    __m512i gi = _mm512_castps_si512(g);
-    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(gi, vabs));
-    __m512 e = rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_setzero_ps(), ax));
-    __m512 inv = _mm512_div_ps(one, _mm512_add_ps(one, e));
-    /* Sign bit from integer bits: Clang lowers _CMP_LT_OQ to signaling vcmpltps on NaN. */
-    __mmask16 neg = (__mmask16)(_mm512_cmplt_epi32_mask(gi, _mm512_setzero_si512())
-                                & ~rt_cfo_nan_mask_ps(g, vabs, vinf));
-    return _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
-}
 #endif
 
 /* Sum of x in f64. */
@@ -390,25 +374,6 @@ static inline double rt_cfo_ddot_f32(const float *a, const float *b, int64_t n) 
 #else
     double s = 0.0;
     for (int64_t j = 0; j < n; ++j) s += (double)a[j] * (double)b[j];
-    return s;
-#endif
-}
-
-/* Sum of a*b*c in f64 (a*b exact in f64). */
-static inline double rt_cfo_ddot3_f32(const float *a, const float *b, const float *c, int64_t n) {
-#if defined(__AVX512F__)
-    __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
-    for (int64_t j = 0; j < n; j += 16) {
-        __mmask16 m = rt_cfo_m16(n - j);
-        __m512 va = _mm512_maskz_loadu_ps(m, a + j), vb = _mm512_maskz_loadu_ps(m, b + j);
-        __m512 vc = _mm512_maskz_loadu_ps(m, c + j);
-        a0 = _mm512_fmadd_pd(_mm512_mul_pd(rt_cfo_lo_pd(va), rt_cfo_lo_pd(vb)), rt_cfo_lo_pd(vc), a0);
-        a1 = _mm512_fmadd_pd(_mm512_mul_pd(rt_cfo_hi_pd(va), rt_cfo_hi_pd(vb)), rt_cfo_hi_pd(vc), a1);
-    }
-    return _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
-#else
-    double s = 0.0;
-    for (int64_t j = 0; j < n; ++j) s += ((double)a[j] * (double)b[j]) * (double)c[j];
     return s;
 #endif
 }
@@ -3706,10 +3671,16 @@ typedef struct {
     RtSlot *const *direct_slots;
 } RtCfoCtx;
 
-static bool rt_cfo_fail(RtCfoCtx *c, const char *code, const char *msg) {
-    snprintf(c->errcode, 64, "%s", code);
+static __attribute__((noinline)) bool rt_cfo_fail_msg(RtCfoCtx *c, const char *msg) {
     snprintf(c->errbuf, c->errsz, "%s: %s", c->toks[0], msg);
     return false;
+}
+
+/* code is a literal shorter than errcode's 64 bytes. Inlined, so that copying it is one store: printing it cost as much
+ * as the rest of a small rejected call. */
+static inline __attribute__((always_inline)) bool rt_cfo_fail(RtCfoCtx *c, const char *code, const char *msg) {
+    memcpy(c->errcode, code, strlen(code) + 1);
+    return rt_cfo_fail_msg(c, msg);
 }
 
 static bool rt_cfo_fail_id(RtCfoCtx *c, int64_t id) {

@@ -1,17 +1,17 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
 ;;; tests/ml/runtime_leaves/m18_w7_cpu_fused_fs_test.aln
 ;;; Comprehensive 4-gate certification suite for Wave 7-CPU-Fused freestanding Typed Alien-S leaves:
-;;;   - ext/ml/kernels/rt_w7_cpufused_core_leaves.aln  (16 exports)
+;;;   - ext/ml/kernels/rt_w7_cpufused_core_leaves.aln  (15 exports)
 ;;;   - ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln (11 exports)
 ;;;   - ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln (17 exports)
 ;;;   - ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln (9 exports)
-;;;   Total: 53 exported global leaves (0 dead exports, 100% live C callers).
+;;;   Total: 52 exported global leaves (0 dead exports, 100% live C callers).
 ;;;
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES -> #error on both target headers.
 ;;;   Gate 2: Dual-target pure-Alien ELF64 (0 relocs, 0 UND, STV_HIDDEN, exact counts) + Mach-O 64
 ;;;           (0xFEEDFACF, LC_SEGMENT_64 nreloc == 0, LC_SYMTAB 0 UND, N_PEXT, exact counts) +
 ;;;           deterministic SHA-256 + 0 leaked dynamic symbols in ext/ml/build/libalien_ml_rt.{so,dylib}.
-;;;   Gate 3: Direct Pure-Alien C-ABI + seeded hostile fuzz across ALL 53 exports + Valgrind Memcheck
+;;;   Gate 3: Direct Pure-Alien C-ABI + seeded hostile fuzz across ALL 52 exports + Valgrind Memcheck
 ;;;           + Clang trapping-UBSan (-fsanitize=undefined -fsanitize-trap=undefined) C11 boundary,
 ;;;           64-bit fuzz, M2/M3 regressions, bad poss[1], production rt_ls_optimal_k, O(1) scans,
 ;;;           and 4096-page R1 single-bucket colliding BT timing.
@@ -252,7 +252,7 @@
       (audit-macho64! o1 stem want-n))
     o1))
 
-;; Gate 2b: verifies libalien_ml_rt.{so,dylib} leaks 0 of all 53 defined W7 CPU-fused leaf globals.
+;; Gate 2b: verifies libalien_ml_rt.{so,dylib} leaks 0 of all 52 defined W7 CPU-fused leaf globals.
 (def- audit-so-no-leaks! ((os str) (objs (list str))) -> bool (!io !fs-ro !exec)
   (let* ((is-mac (equal os "Darwin"))
          (so "ext/ml/build/libalien_ml_rt.so")
@@ -276,7 +276,7 @@
            (ks (map-keys leaf-syms))
            (n-leaf (len ks))
            (leaked (find-leaked-sym ks exp-syms)))
-      (chk! (cat "expected 53 defined globals in W7 CPU-fused leaves, got " (str n-leaf)) (fx= n-leaf 53))
+      (chk! (cat "expected 52 defined globals in W7 CPU-fused leaves, got " (str n-leaf)) (fx= n-leaf 52))
       (chk! (cat lib " leaks W7 CPU-fused leaf symbol: " leaked) (fx= (len leaked) 0))
       (print (cat "[PASS] Gate 2: pure-Alien ELF64+Mach-O64 0 relocs/0 UND/HIDDEN+N_PEXT + " lib " leaks 0 of " (str n-leaf) " globals"))
       t)))
@@ -299,13 +299,12 @@
     (print "[PASS] Gate 1: fail-closed #error verified for rt_cpu_fused_ops.h and rt_cpu_fused_verbs.h")
     t))
 
-;; Direct C-ABI extern declarations for all 53 exported w7cf_* leaves.
+;; Direct C-ABI extern declarations for all 52 exported w7cf_* leaves.
 (def- driver-externs () -> str
   (string-join
     (list
       "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
       "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
-      "(extern-c w-mul \"w7cf_mul_i64_nonneg\" ((a i64) (b i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c w-part \"w7cf_partition_units\" ((n i64) (u i64) (t i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
       "(extern-c w-allfin \"w7cf_f32_all_finite\" ((b c-ptr) (bl i64) (n i64)) -> i64)"
       "(extern-c w-act \"w7cf_parse_gemm_epi_act\" ((s c-ptr) (sl i64)) -> i64)"
@@ -363,14 +362,12 @@
       "  (if (fx>= i (len s)) (len s) (progn (ffi-write-u8 p i (byte s i)) (write-str! p s (fx+ i 1)))))")
     "\n"))
 
-;; Direct C-ABI parity checks for core (16) + wpack (11) leaves.
+;; Direct C-ABI parity checks for core (15) + wpack (11) leaves.
 (def- driver-part1 () -> str
   (string-join
     (list
       "(def- test-core-wpack! () -> bool (!io !ffi)"
       "  (let ((buf (c-calloc 1 4096)) (out (c-calloc 1 4096)) (dst (c-calloc 1 4096)) (sc (c-calloc 1 1024)))"
-      "    (chk! \"mul ok\" (and (fx= (w-mul 7 9 out 8) 1) (fx= (ffi-read-i64-fx out 0) 63)))"
-      "    (chk! \"mul ovf\" (fx= (w-mul 1099511627776 1099511627776 out 8) 0))"
       "    (chk! \"part_units\" (and (fx= (w-part 100 16 0 2 out 16) 1) (fx= (ffi-read-i64-fx out 0) 0) (fx= (ffi-read-i64-fx out 8) 64)))"
       "    (let ((n (write-str! buf \"gelu_tanh\" 0))) (chk! \"act gelu_tanh\" (fx= (w-act buf n) 4)))"
       "    (let ((n (write-str! buf \"relu_bwd\" 0))) (chk! \"act relu_bwd\" (fx= (w-act buf n) 6)))"
@@ -470,7 +467,7 @@
       "    (c-free buf) (c-free out) (c-free ht) (c-free aux) t))")
     "\n"))
 
-;; Seeded hostile fuzz pass exercising ALL 53 exported w7cf_* symbols with adversarial args/lengths.
+;; Seeded hostile fuzz pass exercising ALL 52 exported w7cf_* symbols with adversarial args/lengths.
 (def- driver-fuzz () -> str
   (string-join
     (list
@@ -494,7 +491,7 @@
       "           (s3 (xorsh s2)) (c (pick-adv s3)) (s4 (xorsh s3)) (d (pick-adv s4))"
       "           (l1 (pick-len (fxshr s1 4))) (l2 (pick-len (fxshr s2 4))))"
       "      (ffi-write-i64 b1 0 a) (ffi-write-i64 b1 8 b) (ffi-write-i64 b1 16 c) (ffi-write-i64 b1 24 d)"
-      "      (w-mul a b b2 l2) (w-part a b c d b2 l2) (w-allfin b1 l1 c)"
+      "      (w-part a b c d b2 l2) (w-allfin b1 l1 c)"
       "      (w-act b1 l1) (w-mb a) (w-gpb a b c d (pick-adv s4) b2 l2) (w-gepi b1 l1 b1 l1 b2 l2)"
       "      (w-lnf a b c d a b c d a b c b2 l2) (w-lnb a b c d a b c d a b c b2 l2)"
       "      (w-ewcp b1 l1 b2 l2) (w-ewc a b c d a) (w-ewp a b1 l1 b c d a b c d)"
@@ -538,7 +535,6 @@
       "#include <time.h>"
       "#include <limits.h>"
       "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"UBSAN FAIL: %s\\n\", (msg)); return 1; } } while (0)"
-      "extern int64_t w7cf_mul_i64_nonneg(int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w7cf_partition_units(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w7cf_f32_all_finite(const uint8_t *, int64_t, int64_t);"
       "extern int64_t w7cf_parse_gemm_epi_act(const uint8_t *, int64_t);"
@@ -852,7 +848,7 @@
       "    int64_t a = vals[st % 12], b = vals[(st >> 5) % 12], c = vals[(st >> 10) % 12], d = vals[(st >> 15) % 12];"
       "    int64_t l1 = lens[(st >> 20) % 6], l2 = lens[(st >> 24) % 6];"
       "    memcpy(b1, &a, 8); memcpy(b1 + 8, &b, 8); memcpy(b1 + 16, &c, 8); memcpy(b1 + 24, &d, 8);"
-      "    (void)w7cf_mul_i64_nonneg(a, b, b2, l2); (void)w7cf_partition_units(a, b, c, d, b2, l2);"
+      "    (void)w7cf_partition_units(a, b, c, d, b2, l2);"
       "    (void)w7cf_f32_all_finite(b1, l1, c); (void)w7cf_parse_gemm_epi_act(b1, l1); (void)w7cf_gemm_epi_mb_step(a);"
       "    (void)w7cf_gemm_epi_pool_bounds(a, b, c, d, vals[(st >> 28) % 12], b2, l2);"
       "    (void)w7cf_plan_gemm_epi(b1, l1, b1, l1, b2, l2);"
@@ -897,14 +893,14 @@
          (rr (sh/exec-cmd (list exe) "")))
     (chk! (cat "direct C-ABI + hostile fuzz failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
           (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7_CPUFUSED_DIRECT_CABI_AND_FUZZ_OK")))
-    (print "[PASS] Gate 3a: direct C-ABI parity + 128-iter seeded hostile fuzz across all 53 w7cf_* exports")
+    (print "[PASS] Gate 3a: direct C-ABI parity + 128-iter seeded hostile fuzz across all 52 w7cf_* exports")
     (let ((vg (sh/which "valgrind")))
       (if (stringp vg)
         (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
                                      "--errors-for-leak-kinds=definite,indirect" exe) "")))
           (chk! (cat "Valgrind Memcheck failed: " (at vr 2))
                 (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_CPUFUSED_DIRECT_CABI_AND_FUZZ_OK")))
-          (print "[PASS] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks across all 53 w7cf_* exports"))
+          (print "[PASS] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks across all 52 w7cf_* exports"))
         (print "[SKIP] Gate 3b: valgrind not installed")))
     (let* ((cl (or (sh/which "clang") cc))
            (osrc (sh/path-join tmp "w7cf_optk.c"))
@@ -1082,11 +1078,11 @@
                         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
                         (_cc (chk! "C11 compiler required" (stringp cc)))
                         (_g1 (gate1-fail-closed! tmp (str cc)))
-                        (x1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_x64" "x86-64-none" "elf64" 16))
+                        (x1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_x64" "x86-64-none" "elf64" 15))
                         (x2 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "wpack_x64" "x86-64-none" "elf64" 11))
                         (x3 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "llama_x64" "x86-64-none" "elf64" 17))
                         (x4 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "verbs_x64" "x86-64-none" "elf64" 9))
-                        (a1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_a64" "aarch64-none" "macho64" 16))
+                        (a1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_a64" "aarch64-none" "macho64" 15))
                         (a2 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "wpack_a64" "aarch64-none" "macho64" 11))
                         (a3 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "llama_a64" "aarch64-none" "macho64" 17))
                         (a4 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "verbs_a64" "aarch64-none" "macho64" 9))
@@ -1097,7 +1093,7 @@
                                      ((and (not (equal os "Darwin")) (not is-arm)) (list x1 x2 x3 x4))
                                      (t (let ((ht (if is-arm "aarch64-none" "x86-64-none"))
                                               (hf (if (equal os "Darwin") "macho64" "elf64")))
-                                          (list (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_host" ht hf 16)
+                                          (list (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_host" ht hf 15)
                                                 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "wpack_host" ht hf 11)
                                                 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "llama_host" ht hf 17)
                                                 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "verbs_host" ht hf 9))))))
