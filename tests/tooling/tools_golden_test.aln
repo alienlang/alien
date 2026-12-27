@@ -389,7 +389,7 @@
 ;; Check the badge of chart stem, ignoring where its lines wrap. Only ratio badges that report
 ;; no loss (they start with a digit) are teal; others are gray.
 (def- tg-badge (f stem label want) (!io !fs)
-  (let* ((svg (read-file (sh/path-join f (cat "docs/assets/bench/" stem "-light.svg"))))
+  (let* ((svg (read-file (sh/path-join f (cat "docs/assets/bench/ml/" stem "-light.svg"))))
          (color (cond ((equal stem "ml-a100-1") "") ((fx<= (at want 0) 57) "#0f766e")
                   (t "#57606a")))
          (text (cat " " (tg-svg-text svg (cat color "\">") nil))))

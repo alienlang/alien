@@ -2623,7 +2623,7 @@
       (cons (cat dir (car stems) "-light.svg") (cons (cat dir (car stems) "-dark.svg") acc)))))
 
 ;; Independent manifest of the 140 files update-bench-docs writes under docs/assets/ (12 combined charts + 128 panels:
-;; README.md-linked panels flat in docs/assets/bench/, every other panel under its docs/assets/bench/<domain>/ subdir).
+;; pinned README.md panels flat in docs/assets/bench/, every other panel under its docs/assets/bench/<domain>/ subdir).
 (def- ubd-expected-manifest () -> (list str)
   (append
     (list "docs/assets/charts/bench-code-and-binary.svg" "docs/assets/charts/bench-compile-time.svg"
@@ -2632,16 +2632,16 @@
           "docs/assets/charts/bench-steady-state.svg" "docs/assets/charts/bench-tokens.svg"
           "docs/assets/charts/bench-verification.svg" "docs/assets/charts/bench-web.svg")
     (expand-panel-groups
-      (list (cons "docs/assets/bench/" (list "conc-2" "db-1" "db-2" "db-3" "db-4" "dw-1" "dw-2" "dw-3" "dw-4"
-                                             "lang-compile" "lang-parse" "ml-a100-1" "ml-a100-2" "ml-a100-3" "ml-a100-4"
+      (list (cons "docs/assets/bench/" (list "conc-2" "lang-compile" "lang-parse"
                                              "ml-overview-1" "ml-overview-2" "ml-overview-3" "ml-overview-4"
                                              "mvc-1" "mvc-3" "os-den-1" "os-den-3" "os-kvm-1" "os-kvm-3" "te-1" "te-5"
                                              "web-2" "web-3"))
             (cons "docs/assets/bench/conc/" (list "conc-1" "conc-3" "conc-4"))
             (cons "docs/assets/bench/crypto/" (list "crypto-1" "crypto-2"))
+            (cons "docs/assets/bench/db/" (list "db-1" "db-2" "db-3" "db-4" "dw-1" "dw-2" "dw-3" "dw-4"))
             (cons "docs/assets/bench/lang/" (list "code-1" "code-2" "lang-eval" "lang-parallel" "tokens-1" "tokens-2"
                                                   "verif-1" "verif-2" "verif-3"))
-            (cons "docs/assets/bench/ml/" (list "ml-1" "ml-inf-1" "ml-inf-2"))
+            (cons "docs/assets/bench/ml/" (list "ml-1" "ml-a100-1" "ml-a100-2" "ml-a100-3" "ml-a100-4" "ml-inf-1" "ml-inf-2"))
             (cons "docs/assets/bench/os/" (list "os-1" "os-2" "os-3" "os-4" "os-den-2" "os-den-4" "os-kvm-2" "os-kvm-4"))
             (cons "docs/assets/bench/web/" (list "mvc-2" "mvc-4" "mvc-5" "mvc-6" "te-2" "te-3" "te-4" "te-6" "web-1" "web-4")))
       nil)))

@@ -20,7 +20,7 @@
 ;;;
 ;;; Generates 140 self-contained publication-grade SVG charts (12 combined under
 ;;; docs/assets/charts/bench-*.svg + 128 responsive Light/Dark per-panel SVGs under
-;;; docs/assets/bench/<domain>/, README.md-linked panels flat in docs/assets/bench/) and updates 4 Markdown files (144 managed outputs total):
+;;; docs/assets/bench/<domain>/, pinned README.md panels flat in docs/assets/bench/) and updates 4 Markdown files (144 managed outputs total):
 ;;;
 ;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md,
 ;;; docs/concurrency-guide.md, and docs/ML-GUIDE.md. Validates every generated SVG as
