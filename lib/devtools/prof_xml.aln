@@ -12,15 +12,15 @@
     (or (fx= v 9) (fx= v 10) (fx= v 13) (and (fx>= v 32) (fx<= v 55295)) (and (fx>= v 57344) (fx<= v 65533))
         (and (fx>= v 65536) (fx<= v 1114111))))
 
-  ;; True when every byte of s[i..n) forms valid UTF-8 XML characters, skipping ASCII 32..127 by 4-byte fixnum SWAR.
+  ;; True when every byte of s[i..n) forms valid UTF-8 XML characters, skipping seven ASCII bytes at a time with SWAR.
   (def- xml-chars-ok ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
-      (let* ((w (word4 s i n))
-             (m (fxand (fxor w (fx- w 538976288)) 2155905152))
+      (let* ((w (word7 s i n))
+             (m (fxand (fxor w (fx- w 9042521604759584)) 36170086419038336))
              (j (fx+ i (fxshr (i64-ctz m) 3))))
         (cond
-          ((fx= m 0) (xml-chars-ok s (fx+ i 4) n))
+          ((fx= m 0) (xml-chars-ok s (fx+ i 7) n))
           ((fx>= j n) t)
           (t
            (let* ((b (byte s j))
@@ -37,7 +37,8 @@
           -1
           (xc-digits s (fx+ i 1) j base (if (fx> acc 1114111) acc (fx+ (fx* acc base) d)))))))
 
-  ;; Code point of entity reference s[i..j] ('&' through ';'), or -1. Numeric references have no length limit.
+  ;; Code point of entity reference s[i..j] ('&' through ';'), or -1. Numeric references have no length limit; the names
+  ;; amp, lt, gt, quot and apos are compared, in this order, as little-endian words.
   (def- entity-cp-at ((s str) (i i64) (j i64)) -> i64
     (cond
       ((fx<= j (fx+ i 1)) -1)
@@ -46,35 +47,34 @@
          ((and (fx> j (fx+ i 3)) (string-eq-at s i "&#x")) (xc-digits s (fx+ i 3) j 16 0))
          ((and (fx> j (fx+ i 2)) (string-eq-at s i "&#")) (xc-digits s (fx+ i 2) j 10 0))
          (t -1)))
-      ((fx> (fx- j i) 6) -1)
-      (t (let ((nm (sub s (fx+ i 1) j)))
-           (cond ((equal nm "amp") 38) ((equal nm "lt") 60) ((equal nm "gt") 62)
-                 ((equal nm "quot") 34) ((equal nm "apos") 39) (t -1))))))
+      (t (let ((w (word7 s (fx+ i 1) j)))
+           (cond ((fx= w 7368033) 38) ((fx= w 29804) 60) ((fx= w 29799) 62)
+                 ((fx= w 1953461617) 34) ((fx= w 1936683105) 39) (t -1))))))
 
   ;; Validates the entity reference at s[i] ('&'), returning the index after its ';' or -1.
   (def- xc-entity ((s str) (i i64) (n i64)) -> i64
     (let ((j (if (fx< (fx+ i 1) n) (bytes-find-byte s (fx+ i 1) 59) -1)))
       (if (or (fx< j 0) (not (xml-code-p (entity-cp-at s i j)))) -1 (fx+ j 1))))
 
-  ;; Index of the first '&' or byte repeated in pat of s[i..e), or >= e, by 4-byte SWAR + ctz.
-  (def- skip-to2 ((s str) (i i64) (e i64) (pat i64)) -> i64
+  ;; Find the first invalid entity, '<' in an attribute or ']]>' in text, returning -1 when valid. Scan seven bytes at
+  ;; a time for '&' or the byte repeated in pat ('<' for attributes, ']' for text).
+  (def- content-bad ((s str) (i i64) (e i64) (pat i64)) -> i64
     (if (fx>= i e)
-      e
-      (let* ((w (word4 s i e))
-             (m (fxand (fxor (eq4 w 640034342) (eq4 w pat)) 2155905152)))
-        (if (fx= m 0) (skip-to2 s (fx+ i 4) e pat) (fx+ i (fxshr (i64-ctz m) 3))))))
-
-  ;; Index of the first invalid entity reference, '<' (attribute value, pat '<') or ']]>' (text, pat ']') of s[i0..e), or
-  ;; -1 when the content is valid.
-  (def- content-bad ((s str) (i0 i64) (e i64) (pat i64)) -> i64
-    (let ((i (skip-to2 s i0 e pat)))
-      (if (fx>= i e)
-        -1
-        (let ((j (cond
-                   ((fx= (byte s i) 38) (xc-entity s i e))
-                   ((or (fx= (byte s i) 60) (string-eq-at s i "]]>")) -1)
-                   (t (fx+ i 1)))))
-          (if (fx< j 0) i (content-bad s j e pat))))))
+      -1
+      (let* ((w (word7 s i e))
+             (x (fxxor w 10737994405652006))
+             (y (fxxor w pat))
+             (m (fxand (fxor (fxand (fx- x 282578800148737) (fxxor x -1)) (fxand (fx- y 282578800148737) (fxxor y -1)))
+                       36170086419038336)))
+        (if (fx= m 0)
+          (content-bad s (fx+ i 7) e pat)
+          (let* ((k (fx+ i (fxshr (i64-ctz m) 3)))
+                 (b (byte s k))
+                 (j (cond
+                      ((fx= b 38) (xc-entity s k e))
+                      ((or (fx= b 60) (string-eq-at s k "]]>")) -1)
+                      (t (fx+ k 1)))))
+            (if (fx< j 0) k (content-bad s j e pat)))))))
 
   ;; True for a byte that may appear in an XML name.
   (def- xc-name-byte-p ((b i64)) -> bool
@@ -157,7 +157,7 @@
              ((not (xc-name-ok s j ne)) (err-at "invalid attribute name" j))
              ((has seen nm) (err-at (cat "duplicate attribute " nm) j))
              ((fx< close 0) (err-at (cat "attribute " nm " needs a quoted value") j))
-             ((fx>= (content-bad s (fx+ q1 1) close 1010580540) 0) (r/Err (cat "invalid character or entity in attribute " nm)))
+             ((fx>= (content-bad s (fx+ q1 1) close 16954728008924220) 0) (r/Err (cat "invalid character or entity in attribute " nm)))
              (t (xc-attrs s (fx+ close 1) n (put seen nm t) (if (script-attr-p nm s (fx+ q1 1) close) (fx+ acts 1) acts)))))))))
 
   ;; Validates a processing instruction or XML declaration starting at i ("<?"), returning the index after "?>".
@@ -241,7 +241,7 @@
       (t
        (let* ((j (bytes-find-byte s i 60))
               (e (if (fx< j 0) n j))
-              (bad (content-bad s i e 1566399837)))
+              (bad (content-bad s i e 26279828413832541)))
          (cond
            ((fx< bad 0) (xc-loop s e n stack depth elems scripts))
            ((fx= (byte s bad) 38) (err-at "invalid entity reference" bad))

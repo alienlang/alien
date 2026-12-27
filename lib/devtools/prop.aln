@@ -194,28 +194,28 @@
   (def- (lseq-to-list-loop a) ((s (LSeq a)) (acc (list a))) -> (list a)
     (match s
       ((LNil) (reverse acc))
-      ((LCons h _tl) (lseq-to-list-loop (lseq-rest s) (cons h acc)))))
+      ((LCons h tl) (lseq-to-list-loop (force tl) (cons h acc)))))
 
   ;; Lazily applies f to each element (f runs only when a cell is forced).
   (def (lseq-map a b) ((f (fn (a) b)) (s (LSeq a))) -> (LSeq b)
     (match s
       ((LNil) (LNil))
-      ((LCons h _tl) (LCons (funcall f h) (lambda () (lseq-map f (lseq-rest s)))))))
+      ((LCons h tl) (LCons (funcall f h) (lambda () (lseq-map f (force tl)))))))
 
   ;; Lazily concatenates s with the stream more produces; more runs only once s is exhausted.
   (def (lseq-append a) ((s (LSeq a)) (more (fn () (LSeq a)))) -> (LSeq a)
     (match s
       ((LNil) (force more))
-      ((LCons h _tl) (LCons h (lambda () (lseq-append (lseq-rest s) more))))))
+      ((LCons h tl) (LCons h (lambda () (lseq-append (force tl) more))))))
 
   ;; Lazily keeps the elements satisfying pred, skipping each run of rejected elements in a loop.
   (def (lseq-filter a) ((pred (fn (a) bool)) (s (LSeq a))) -> (LSeq a)
     (match s
       ((LNil) (LNil))
-      ((LCons h _tl)
+      ((LCons h tl)
        (if (funcall pred h)
-         (LCons h (lambda () (lseq-filter pred (lseq-rest s))))
-         (lseq-filter pred (lseq-rest s))))))
+         (LCons h (lambda () (lseq-filter pred (force tl))))
+         (lseq-filter pred (force tl))))))
 
   ;; The stream without its first k elements (LNil when it is shorter).
   (def- (lseq-drop a) ((s (LSeq a)) (k i64)) -> (LSeq a)
@@ -223,7 +223,7 @@
       s
       (match s
         ((LNil) (LNil))
-        ((LCons _h _tl) (lseq-drop (lseq-rest s) (fx- k 1))))))
+        ((LCons _h tl) (lseq-drop (force tl) (fx- k 1))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Rose trees and shrinking primitives
@@ -408,9 +408,9 @@
   (def- (replace-seq a) ((kids (LSeq (Rose a))) (rest (list (Rose a))) (pre (list (Rose a))) (n i64) (min-len i64)) -> (LSeq (Rose (list a)))
     (match kids
       ((LNil) (shrink-one-seq (cdr rest) (cons (car rest) pre) n min-len))
-      ((LCons c _tl)
+      ((LCons c tl)
        (LCons (rose-interleave (rev-onto pre (cons c (cdr rest))) n min-len)
-              (lambda () (replace-seq (lseq-rest kids) rest pre n min-len))))))
+              (lambda () (replace-seq (force tl) rest pre n min-len))))))
 
   ;; Pair tree: shrinks the first component, then the second.
   (def- (rose-zip a b) ((ta (Rose a)) (tb (Rose b))) -> (Rose (pair a b))
@@ -559,7 +559,7 @@
              (r2 (rng-fold r 1))
              (c (cond
                   ((fx< pick 7) (rng-range r2 32 126))
-                  ((fx< pick 9) (at (vec 9 10 11 12 13 32) (rng-below r2 6)))
+                  ((fx< pick 9) (let ((k (rng-below r2 6))) (if (fx= k 5) 32 (fx+ 9 k))))
                   (t (rng-below r2 128)))))
         (chars-from (rose-int c 97)))))
 
@@ -816,23 +816,25 @@
             (cons 2 (gen-map-val (lambda ((s str)) (SexpStr s)) (gen-sexp-string)))
             (cons 1 (gen-map-val (lambda ((x f64)) (SexpF64 x)) (gen-f64 nil))))))
 
-  ;; S-expressions nested at most depth levels, with up to 4 elements per container.
-  (def- gen-sexp-depth ((depth i64)) -> (Gen Sexp)
+  ;; Build depth nesting levels from the same atom generator, with up to four elements per container.
+  (def- gen-sexp-depth ((depth i64) (atom (Gen Sexp))) -> (Gen Sexp)
     (if (fx<= depth 0)
-      (gen-sexp-atom)
-      (let ((sub (gen-sexp-depth (fx- depth 1))))
+      atom
+      (let* ((sub (gen-sexp-depth (fx- depth 1) atom))
+             (items (gen-list-range sub 0 4)))
         (gen-frequency
-          (list (cons 4 (gen-sexp-atom))
-                (cons 3 (gen-map-val (lambda ((xs (list Sexp))) (SexpList xs)) (gen-list-range sub 0 4)))
-                (cons 1 (gen-map-val (lambda ((xs (list Sexp))) (SexpVec xs)) (gen-list-range sub 0 4)))
+          (list (cons 4 atom)
+                (cons 3 (gen-map-val (lambda ((xs (list Sexp))) (SexpList xs)) items))
+                (cons 1 (gen-map-val (lambda ((xs (list Sexp))) (SexpVec xs)) items))
                 (cons 1 (gen-map-val (lambda ((p (pair (list Sexp) Sexp))) (SexpDot (car p) (cdr p)))
                                      (gen-pair (gen-list-range sub 1 3) sub)))
                 (cons 1 (gen-map-val (lambda ((x Sexp)) (SexpQuote x)) sub)))))))
 
   ;; Structured S-expressions whose nesting grows with size (depth 1 + size/25, at most 4).
   (def gen-sexp-tree () -> (Gen Sexp)
-    (gen-sized (lambda ((size i64))
-                 (gen-sexp-depth (let ((d (fx+ 1 (fx/ size 25)))) (if (fx> d 4) 4 d))))))
+    (let ((atom (gen-sexp-atom)))
+      (gen-sized (lambda ((size i64))
+                   (gen-sexp-depth (fx+ 1 (fx/ (if (fx> size 75) 75 size) 25)) atom)))))
 
   ;; Valid Alien source text of one S-expression (see sexp-render); parse-lisp reads it back as exactly one form.
   (def gen-sexp () -> (Gen str)
@@ -854,13 +856,25 @@
        (plain-tail-p name (fx+ i 1) n))
       (t nil)))
 
-  ;; Backslash-escapes the bytes q (the closing delimiter) and backslash in s[i..n).
-  (def- escape-loop ((s str) (q i64) (i i64) (n i64) (start i64) (acc (list str))) -> str
-    (cond
-      ((fx>= i n) (bytes-concat (reverse (cons (sub s start n) acc))))
-      ((let ((b (byte s i))) (or (fx= b q) (fx= b 92)))
-       (escape-loop s q (fx+ i 1) n (fx+ i 1) (cons (sub s i (fx+ i 1)) (cons "\\" (cons (sub s start i) acc)))))
-      (t (escape-loop s q (fx+ i 1) n start acc))))
+  ;; Appends s[seg..n) into reversed segments with a backslash before each byte q (the delimiter) or backslash, then the delimiter; i is
+  ;; the next byte to test, and q7 repeats q so clean runs are skipped 7 bytes at a time.
+  (def- escape-loop ((s str) (q i64) (q7 i64) (i i64) (n i64) (seg i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse (cons (bytes-byte q) (cons (sub s seg n) acc))))
+      (let* ((wide (fx<= (fx+ i 7) n))
+             (w (if wide (bytes-u56-at s i) (byte s i)))
+             (x (fxxor w q7))
+             (y (fxxor w 25997249613683804))
+             (m (fxand (fxor (fxand (fx- x 282578800148737) (fxxor x -1)) (fxand (fx- y 282578800148737) (fxxor y -1)))
+                       (if wide 36170086419038336 128))))
+        (if (fx= m 0)
+          (escape-loop s q q7 (fx+ i (if wide 7 1)) n seg acc)
+          (let ((k (fx+ i (fxshr (i64-ctz m) 3))))
+            (escape-loop s q q7 (fx+ k 1) n k (cons "\\" (cons (sub s seg k) acc))))))))
+
+  ;; s between two bytes q, with q and backslash escaped inside.
+  (def- quoted ((s str) (q i64)) -> str
+    (escape-loop s q (fx* q 282578800148737) 0 (len s) 0 (list (bytes-byte q))))
 
   ;; Worklist item for O(1)-stack S-expression rendering into a single strbuf.
   (data SexpEmit
@@ -888,8 +902,8 @@
        (match x
          ((SexpInt d) (tok d rest))
          ((SexpF64 v) (tok (str v) rest))
-         ((SexpStr s) (tok (cat "\"" (escape-loop s 34 0 (len s) 0 nil) "\"") rest))
-         ((SexpSym s) (tok (if (plain-sym-p s) s (cat "|" (escape-loop s 124 0 (len s) 0 nil) "|")) rest))
+         ((SexpStr s) (tok (quoted s 34) rest))
+         ((SexpSym s) (tok (if (plain-sym-p s) s (quoted s 124)) rest))
          ((SexpList xs) (group "(" xs (tok ")" rest)))
          ((SexpDot xs tail) (if (null xs) (cons (SEVal tail) rest) (group "(" xs (tok " . " (cons (SEVal tail) (tok ")" rest))))))
          ((SexpVec xs) (group "#(" xs (tok ")" rest)))
@@ -932,38 +946,46 @@
          (if (cond ((fx= b 240) (fx< c 36864)) ((fx= b 244) (fx>= c 36864)) (t (fx> b 244))) 0 4))
         (t 0))))
 
-  ;; True when s[i..n) is valid UTF-8.
-  (def- utf8-valid-loop ((s str) (i i64) (n i64)) -> bool
+  ;; Index (n when there is none) of the first byte of s[i..n) that starts no valid UTF-8 sequence or, when ctl is -1
+  ;; rather than 0, is a control byte (< 32 or 127), skipping plain ASCII 7 bytes at a time.
+  (def- valid-end ((s str) (i i64) (n i64) (ctl i64)) -> i64
     (if (fx>= i n)
-      t
-      (let ((k (utf8-seq-len s i n)))
-        (if (fx= k 0) nil (utf8-valid-loop s (fx+ i k) n)))))
+      n
+      (let ((w (if (fx<= (fx+ i 7) n) (bytes-u56-at s i) -1)))
+        (if (fx= (fxand (fxor w (fxand (fxor (fx- w 9042521604759584) (fx+ w 282578800148737)) ctl)) 36170086419038336) 0)
+          (valid-end s (fx+ i 7) n ctl)
+          (let ((b (byte s i))
+                (k (utf8-seq-len s i n)))
+            (if (or (fx= k 0) (and (fx< ctl 0) (or (fx< b 32) (fx= b 127)))) i (valid-end s (fx+ i k) n ctl)))))))
 
   ;; True when s is well-formed UTF-8 (RFC 3629).
   (def utf8-valid-p ((s str)) -> bool
-    (utf8-valid-loop s 0 (len s)))
+    (fx= (valid-end s 0 (len s) 0) (len s)))
 
   ;; Lowercase hex digit of d in 0..15.
   (def- hex-digit ((d i64)) -> str
     (sub "0123456789abcdef" d (fx+ d 1)))
 
-  ;; Byte b as a \xNN escape.
+  ;; The text \xNN for byte b, built as one little-endian word.
   (def- hex-esc ((b i64)) -> str
-    (cat "\\x" (hex-digit (fxshr b 4)) (hex-digit (fxand b 15))))
+    (let ((hi (fxshr b 4))
+          (lo (fxand b 15)))
+      (bytes-u32 (fxor 30812 (fxor (fxshl (fx+ hi (if (fx< hi 10) 48 87)) 16) (fxshl (fx+ lo (if (fx< lo 10) 48 87)) 24))))))
 
-  ;; Copies s[i..n) replacing each byte that starts no valid sequence by \xNN text (and controls when ctl-p).
-  (def- sanitize-loop ((s str) (i i64) (ctl-p bool) (acc (list str))) -> str
-    (if (fx>= i (len s))
-      (bytes-concat (reverse acc))
-      (let* ((k (utf8-seq-len s i (len s)))
-             (b (byte s i)))
-        (if (or (fx= k 0) (and ctl-p (or (fx< b 32) (fx= b 127))))
-          (sanitize-loop s (fx+ i 1) ctl-p (cons (hex-esc b) acc))
-          (sanitize-loop s (fx+ i k) ctl-p (cons (sub s i (fx+ i k)) acc))))))
+  ;; Copies plain runs and escapes each byte where valid-end stops.
+  (def- sanitize-loop ((s str) (i i64) (n i64) (bad i64) (ctl i64) (acc (list str))) -> str
+    (let ((out (cons (sub s i bad) acc)))
+      (if (fx>= bad n)
+        (bytes-concat (reverse out))
+        (let ((next (fx+ bad 1)))
+          (sanitize-loop s next n (valid-end s next n ctl) ctl (cons (hex-esc (byte s bad)) out))))))
 
-  ;; Valid UTF-8 copy of s: invalid bytes become \xNN text (control bytes too when ctl-p), valid text is unchanged.
+  ;; Copies s, replacing invalid UTF-8 and optionally control bytes by \xNN escapes.
   (def utf8-sanitize ((s str) (ctl-p bool)) -> str
-    (if (and (not ctl-p) (utf8-valid-p s)) s (sanitize-loop s 0 ctl-p nil)))
+    (let* ((n (len s))
+           (ctl (if ctl-p -1 0))
+           (bad (valid-end s 0 n ctl)))
+      (if (fx= bad n) s (sanitize-loop s 0 n bad ctl nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; Verdicts and properties
@@ -1031,20 +1053,19 @@
 
   ;; Greedy shrink walk at a failing candidate: tests its candidate stream in order, one evaluation per attempt, and
   ;; descends into the first failing one in a single self-tail-recursive loop (O(1) stack on Wasm32 --wasm-no-tail-call).
-  ;; It stops at a local minimum, or exhausted once attempts reach budget, which is checked before the next candidate is
-  ;; built; cell is the stream cell tested last, nil before the first.
-  (def- (walk !e) ((cand PropCand) (msg str) (cell (? (LSeq PropCand))) (idx i64) (path (list i64)) (steps i64) (attempts i64) (budget i64) (ev (fn (PropCand) Verdict !e))) -> ShrinkEnd !e
+  ;; It stops at a local minimum, or exhausted once attempts reach budget, which is checked before next, the thunk of the
+  ;; candidates still to test, builds one.
+  (def- (walk !e) ((cand PropCand) (msg str) (next (fn () (LSeq PropCand))) (idx i64) (path (list i64)) (steps i64) (attempts i64) (budget i64) (ev (fn (PropCand) Verdict !e))) -> ShrinkEnd !e
     (if (fx>= attempts budget)
       (make-shrinkend cand msg (reverse path) steps attempts t)
-      (let ((kids (if (null cell) (force (propcand-kids cand)) (lseq-rest cell))))
-        (match kids
-          ((LNil) (make-shrinkend cand msg (reverse path) steps attempts nil))
-          ((LCons k _tl)
-           (let* ((ok (propcand-ok k))
-                  (att (if ok (fx+ attempts 1) attempts)))
-             (match (if ok (ev k) (Pass))
-               ((Fail m) (walk k m nil 0 (cons idx path) (fx+ steps 1) att budget ev))
-               (_ (walk cand msg kids (fx+ idx 1) path steps att budget ev)))))))))
+      (match (force next)
+        ((LNil) (make-shrinkend cand msg (reverse path) steps attempts nil))
+        ((LCons k tl)
+         (let* ((ok (propcand-ok k))
+                (att (if ok (fx+ attempts 1) attempts)))
+           (match (if ok (ev k) (Pass))
+             ((Fail m) (walk k m (propcand-kids k) 0 (cons idx path) (fx+ steps 1) att budget ev))
+             (_ (walk cand msg tl (fx+ idx 1) path steps att budget ev))))))))
 
   ;; Report for a run whose trials all passed (or that stopped on discards when status is gave-up).
   (def- quiet-report ((pc PropCase) (cfg PropConfig) (status sym) (passed i64) (discarded i64)) -> PropReport
@@ -1053,7 +1074,7 @@
 
   ;; Shrinks a failing trial and reports its original and minimal counterexamples.
   (def- (fail-report !e) ((pc PropCase) (cfg PropConfig) (ev (fn (PropCand) Verdict !e)) (trial i64) (size i64) (passed i64) (discarded i64) (cand PropCand) (msg str)) -> PropReport !e
-    (let ((se (walk cand msg nil 0 nil 0 0 (propconfig-shrink-budget cfg) ev)))
+    (let ((se (walk cand msg (propcand-kids cand) 0 nil 0 0 (propconfig-shrink-budget cfg) ev)))
       (make-propreport (propcase-name pc) 'fail (propconfig-seed cfg) (propconfig-trials cfg) passed discarded trial
                        size (shrinkend-steps se) (shrinkend-attempts se) (shrinkend-exhausted se) (shrinkend-path se)
                        (funcall (propcand-show cand)) (funcall (propcand-show (shrinkend-cand se))) (shrinkend-msg se))))
