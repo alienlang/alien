@@ -103,8 +103,27 @@
 ;;   rt_pqmul_avx2  ML-DSA 8380416, ML-KEM 4095.
 ;; These bounds were derived by hand. tests/crypto/constant_time/pq_range_gate_test.aln runs both libraries with the
 ;; out-of-range exit turned into a trap. A program that gives the builtins secret lanes outside the gates does branch on them.
-(def- xcl-range-bits ((leaf str)) -> (list i64)
+(def xcl-range-bits ((leaf str)) -> (list i64)
   (cond ((equal leaf "rt_ntt_avx2") '(30 29 15 13)) ((equal leaf "rt_pqmul_avx2") '(29 15)) (t nil)))
+
+;; Remember in --ct-check context c that secret lanes reach a builtin with range gates: k = "ntt" or "mul", s = lane taint.
+(def xct-range-note ((c xai-cfg-map) (k str) (s bool)) -> xai-cfg-map
+  (if s (put c (cat "range-" k) t) c))
+
+;; Message of a passing check at one level: "OK", or one note line per builtin that `xct-range-note` recorded.
+(def xct-range-notes ((c xai-cfg-map)) -> str
+  (let* ((bits (lambda ((leaf str)) -> str (string-join (xcl-mapl (lambda ((b i64)) -> str (str b)) (xcl-range-bits leaf)) ", ")))
+         (line (lambda ((fn str) (b str) (modes str)) -> str
+                 (cat "  note: secret lanes reach " fn ", which on x86-64 branches on whether an input lane x is outside -2^b <= x < 2^b, b = " b " for " modes
+                      "; this check does not test that range (for crypto_mlkem and crypto_mldsa see pq_range_gate_test.aln)")))
+         (n (if (get c "range-ntt") (line "i64-vec-ntt" (bits "rt_ntt_avx2") "modes 0, 1, 2, 3") ""))
+         (m (if (get c "range-mul") (line "i64-vec-pqmul" (bits "rt_pqmul_avx2") "ML-DSA (modes 0, 1), ML-KEM (mode 2)") "")))
+    (cond ((and (equal n "") (equal m "")) "OK") ((equal n "") m) ((equal m "") n) (t (cat n "\n" m)))))
+
+;; Report lines for the messages a and b of the two levels of a passing check, each note once.
+(def xct-range-note-lines ((a str) (b str)) -> (list str)
+  (let ((note (lambda ((s str)) -> bool (xav-str-starts-with-p s "  note: "))))
+    (cond ((not (note a)) (if (note b) (list b) nil)) ((or (not (note b)) (xav-str-contains-p a b)) (list a)) ((xav-str-contains-p b a) (list b)) (t (list a b)))))
 
 ;; True when policy detail x is a range gate tag `(range-gate leaf)`.
 (def xcl-range-gate-p (x) -> bool (and (pairp x) (eq (car x) 'range-gate)))
@@ -436,6 +455,10 @@
          (null (xcl-unpinned "aarch64"))
          (equal (xcl-unpinned "x86-64") '("rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512"
                                            "rt_aead_aes256_gcm_siv_hw"))
+         ;; Notes of the two levels of --ct-check: one that both give appears once, and none is lost.
+         (equal (xct-range-note-lines "  note: a" "  note: b") '("  note: a" "  note: b")) (equal (xct-range-note-lines "  note: a" "  note: a") '("  note: a"))
+         (equal (xct-range-note-lines "  note: a\n  note: b" "  note: b") '("  note: a\n  note: b")) (equal (xct-range-note-lines "  note: a" "  note: a\n  note: b") '("  note: a\n  note: b"))
+         (equal (xct-range-note-lines "OK" "  note: b") '("  note: b")) (equal (xct-range-note-lines "  note: a" "OK") '("  note: a")) (null (xct-range-note-lines "OK" "OK"))
          ;; An unknown or missing pin name must not switch the check off.
          (says (aud a (vec 1 1 '(sha256 no-such-leaf))) fix) (says (aud a (vec 1 1 '(sha256))) fix))))
 

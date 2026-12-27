@@ -16,6 +16,8 @@
 ;;;    stay precise (a secret branch or table index on the digest FAILS with its class, a branch on the public digest
 ;;;    length PASSES); --ct-check-all without annotations or with an annotation detached from its def, and a
 ;;;    malformed spec, fail closed.
+;;; 5. Secret lanes in `i64-vec-ntt` and `i64-vec-pqmul` pass with a note that names the input limits outside which those
+;;;    take another branch on x86-64. Public lanes and AArch64 give no note.
 ;;; Prints "PASS user_ct_ergonomics_test n=<checks>" and exits 0, or the failures and exits 1; a missing tool fails
 ;;; closed (`make` always builds build/alien, build/alien-ir-verify and build/alien-compiler).
 
@@ -166,6 +168,31 @@
       (note (and (fx= (car r4) 0) (has (cdr r4) "CT-CHECK SUMMARY PASS: 2 of 2 checks passed"))
             "exact ';; ct-declassify' directive did not accept a result-only decision"))))
 
+;; Number of times needle occurs in s from index i.
+(def- count-of ((s str) (needle str) (i i64)) -> i64
+  (let ((k (string-find s needle i))) (if (fx< k 0) 0 (fx+ 1 (count-of s needle (fx+ k 1))))))
+
+;; Secret lanes in the two NTT builtins pass with a note that names the limits, on x86-64 only; public lanes give no note.
+(def- range-notes ((irv str) (comp str) (dir str) (acc Acc)) -> Acc (!fs !exec)
+  (let* ((p (cat dir "/ntt.aln"))
+         (_w (write-file p
+               (cat ";; Secret lanes.\n;; ct-check: 0v\n(def f ((v i64-vec)) -> i64-vec (i64-vec-ntt v 3 0 1))\n"
+                    ";; One secret operand.\n;; ct-check: 1v\n(def g ((a i64-vec) (b i64-vec)) -> i64-vec (i64-vec-pqmul (i64-vec-make 256 0) a b 6))\n"
+                    ";; Public lanes only.\n;; ct-check: 1x\n(def h ((v i64-vec) (k i64)) -> i64 (fx+ k (i64-vec-ref (i64-vec-ntt v 3 0 1) 0)))\n"
+                    ";; Calls f.\n;; ct-check: 0v\n(def c ((v i64-vec)) -> i64-vec (f v))\n"
+                    "(def main () -> i64 (let ((v (i64-vec-make 256 1))) (fx+ (h v 1) (i64-vec-ref (c (g v v)) 0))))\n")))
+         (go (lambda ((more (list str))) -> (pair i64 str) (run (append (list irv "--compiler" comp "--file" p) more))))
+         (x (go (list "--ct-check-all"))) (a (go (list "--ct-check-all" "--arch" "aarch64")))
+         (h (go (list "--ct-check" "h:1x"))) (fa (go (list "--ct-check" "f:0v" "--ct-level" "a"))) (fb (go (list "--ct-check" "f:0v" "--ct-level" "b")))
+         (n1 "  note: secret lanes reach i64-vec-ntt, which on x86-64 branches on whether an input lane x is outside -2^b <= x < 2^b, b = 30, 29, 15, 13 for modes 0, 1, 2, 3;")
+         (n2 "  note: secret lanes reach i64-vec-pqmul, which on x86-64 branches on whether an input lane x is outside -2^b <= x < 2^b, b = 29, 15 for ML-DSA (modes 0, 1), ML-KEM (mode 2);"))
+    (->> acc
+      (note (and (fx= (car x) 0) (has (cdr x) "CT-CHECK SUMMARY PASS: 8 of 8 checks passed")) (cat "NTT fixture did not pass: " (cdr x)))
+      (note (and (fx= (count-of (cdr x) n1 0) 4) (fx= (count-of (cdr x) n2 0) 2) (fx= (count-of (cdr x) "  note:" 0) 6)) (cat "NTT fixture notes: " (cdr x)))
+      (note (and (fx= (car h) 0) (not (has (cdr h) "  note:"))) (cat "public lanes gave a note: " (cdr h)))
+      (note (and (fx= (car fa) 0) (fx= (count-of (cdr fa) n1 0) 2) (fx= (car fb) 0) (fx= (count-of (cdr fb) n1 0) 2)) (cat "NTT note at one level: " (cdr fa) (cdr fb)))
+      (note (and (fx= (car a) 0) (has (cdr a) "CT-CHECK SUMMARY PASS: 8 of 8 checks passed") (not (has (cdr a) "  note:"))) (cat "AArch64 NTT fixture: " (cdr a))))))
+
 ;; Private temporary directory under /tmp, or "" on failure.
 (def- make-dir () -> str !exec
   (let* ((r (run (list "/usr/bin/env" "mktemp" "-d" "/tmp/user_ct.XXXXXX")))
@@ -195,6 +222,7 @@
                   (acc (extras irv comp path (list "--arch" "aarch64") "a64-" "aarch64" acc))
                   (acc (cli irv comp path opath acc))
                   (acc (annots irv comp dir acc))
+                  (acc (range-notes irv comp dir acc))
                   (_rm (run (list "/usr/bin/env" "rm" "-rf" "--" dir))))
              (if (null (car acc))
                (progn (print (cat "PASS user_ct_ergonomics_test n=" (str (cdr acc)))) 0)
