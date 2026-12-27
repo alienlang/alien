@@ -961,8 +961,7 @@
          (lret (if (null sub) (nth 3 lh) (xa-trat-subst-sub (nth 3 lh) sub)))
          (benv (xa-tr-params-env lps env))
          (r (xa-tr-rw-body (nth 4 lh) benv (xa-trmp-want-put tps (if (nth 2 lh) lret nil)) ctx st nil))
-         (pfx0 (if (nth 2 lh) (list hd lps '-> lret) (list hd lps)))
-         (pfx (if (nth 5 lh) (xa-append-fast pfx0 (list (nth 6 lh))) pfx0)))
+         (pfx (if (nth 2 lh) (list hd lps '-> lret) (list hd lps))))
     (list (xa-append-fast pfx (nth 0 r)) nil (nth 2 r))))
 
 ;; Positional value types produced by a `bind`/`mv-let` producer type (`(values T1 T2 ...)` -> `(T1 T2 ...)`,

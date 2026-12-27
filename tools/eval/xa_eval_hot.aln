@@ -450,13 +450,6 @@
     (cadr forms)
     (xae-raise (cat who " -> requires return type and body"))))
 
-;; True when symbol `csym` matches any parameter name in `ps` (case-insensitively).
-(def- xae-sym-in-params-p (csym ps) -> bool
-  (cond
-    ((not (pairp ps)) nil)
-    ((or (eq (car ps) csym) (equal (string-downcase (str (car ps))) (string-downcase (str csym)))) t)
-    (t (xae-sym-in-params-p csym (cdr ps)))))
-
 ;; Builds a closure from a lambda, validating its parameter and return annotations in the lexical type scope.
 (def- xae-eval-lambda-form (args lenv genv)
   (if (or (not (pairp args)) (not (pairp (cdr args))))
@@ -474,22 +467,11 @@
            (rr (if has-ret (xae-t12e-split-lam-ret rawret smap tpset) (cons nil nil)))
            (_rchk (if has-ret (xae-validate-ret-type-nobang (car rr) smap tpset effset) t))
            (_mvchk (if has-ret (xae-check-ret-values-arity (car rr) smap tpset) t))
-           (after1 (if has-ret (cddr after) after))
-           (lspec (xae-caps-clause after1))
-           (_lcol (if (and (pairp lspec) (null (cdr lspec)))
-                    (let ((csym (car lspec)))
-                      (if (or (xae-sym-in-params-p csym params)
-                              (not (null (xae-lenv-find csym lenv)))
-                              (has (at genv 0) csym))
-                        (xae-raise (cat "Capability error: (" (str csym) ") collides with a defined function"))
-                        t))
-                    t))
-           (body0 (xae-split-defun-cap after1 effset))
-           (lcaps (xae-caps-of-lam lspec effset))
+           (body0 (if has-ret (cddr after) after))
            (body (xae-t12e-wrap-lam-body (car args) (cdr rr) body0 smap tpset))
            (ptypes (xae-opt-pts (xae-params-ptypes (car args) tpset smap)))
            (rt (if has-ret (xae-lam-ret-marker (car rr) tpset smap) nil)))
-      (values (xae-make-lam-clo params body lenv genv ptypes rt rest-idx lcaps) genv))))
+      (values (xae-make-lam-clo params body lenv genv ptypes rt rest-idx) genv))))
 
 ;; Defines a global function with its validated signature, contracts, and trait constraints.
 (def- xae-eval-def-form (args lenv genv)

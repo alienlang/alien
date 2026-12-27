@@ -337,7 +337,7 @@
 ;; Only a file that this user may execute counts as a tool. Mode 0010 grants its owner nothing, but root may run it.
 (def- access-ok ((dir str)) -> bool (!fs !fs-ro !exec)
   (let* ((file (cat dir "/access")) (root (equal (s/trim (at (sh/exec-cmd (list "id" "-u") "") 1)) "0"))
-         (usable (lambda ((mode str)) -> bool (!fs !fs-ro !exec)
+         (usable (lambda ((mode str)) -> bool
                    (and (sh/chmod mode file) (not (null (resolve file)))))))
     (and (= (at (sh/exec-cmd (list "cp" "/bin/sh" file) "") 0) 0)
          (usable "0700") (not (usable "0600")) (eq (usable "0010") root) (null (resolve dir)))))
@@ -477,10 +477,10 @@
                   (build end (list "cp" dll (cat dir "/" (unicode-dir) "/" (dll-name))))
                   (lld-exe end lld exe (cons caller libs))))
          (st1 (live-case st (cat "Win64 " opt " DLL ASCII path, loaded twice, and system imports") missing
-                (lambda () -> bool (!io !fs-ro !exec)
+                (lambda () -> bool
                   (and ready (run-windows ts dir exe "ascii" (list (cat ".\\" (dll-name))) (dynamic-output)))))))
     (live-case st1 (cat "Win64 " opt " DLL path with spaces and UTF-8, loaded twice, and system imports") missing
-      (lambda () -> bool (!io !fs-ro !exec)
+      (lambda () -> bool
         (and ready (run-windows ts dir exe "unicode" (list (cat ".\\" (unicode-dir) "\\" (dll-name)))
                (dynamic-output)))))))
 
@@ -494,14 +494,14 @@
          (st1 (live-case st (cat "Win64 " opt (if wrapped " WIN64_LINK" " lld-link") " Alien .obj pair")
                 (wine-and ts (list (cons "lld-link" (or wrapped (have lld)))
                                (cons "Win64 import libraries" (or wrapped have-libs))))
-                (lambda () -> bool (!io !fs-ro !exec)
+                (lambda () -> bool
                   (and objs-ok
                        (if wrapped (build end (list wrapper caller exe obj))
                          (lld-exe end lld exe (cons caller (cons obj libs))))
                        (run-windows ts dir exe "static" nil (static-output)))))))
     (live-case st1 (cat "Win64 " opt " GNU ld Alien .obj pair")
       (wine-and ts (list (cons "x86_64-w64-mingw32-ld" (have gnu)) (cons "Win64 import libraries" have-libs)))
-      (lambda () -> bool (!io !fs-ro !exec)
+      (lambda () -> bool
         (and objs-ok
              (build end (append (list gnu "-m" "i386pep" "--subsystem" "console" "--entry" "main"
                                   "--stack" "8388608" "-o" gnu-exe caller obj) libs))

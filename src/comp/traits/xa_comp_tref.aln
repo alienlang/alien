@@ -307,15 +307,12 @@
 ;; Tests whether a datum is the `!pure` symbol, which a definition or lambda clause may not spell out.
 (def xa-tref-pure-sym-p (x) (and (symbolp x) (not (null x)) (equal (string-downcase (str x)) "!pure")))
 
-;; Removes a `!pure` clause written right after `params` or `-> R` in a lambda form (left there by substituting a pure set).
+;; Removes a `!pure` clause written right after `-> R` in a lambda form (left there by substituting a pure set).
 (def- xa-tref-drop-pure-clause (xs acc)
   (cond
     ((null (pairp xs)) (xa-obj-wasm-bs acc xs))
-    ((and (null acc) (pairp (cdr xs)) (pairp (cdr (cdr xs))) (pairp (cdr (cdr (cdr xs))))
-          (xa-tref-pure-sym-p (nth 2 xs)))
-     (cons (car xs) (cons (nth 1 xs) (cdr (cdr (cdr xs))))))
     ((and (symbolp (car xs)) (equal (str (car xs)) "->") (pairp (cdr xs)) (pairp (cdr (cdr xs)))
-       (pairp (cdr (cdr (cdr xs)))) (xa-tref-pure-sym-p (nth 2 xs)))
+       (xa-tref-pure-sym-p (nth 2 xs)))
      (xa-obj-wasm-bs acc (cons (car xs) (cons (nth 1 xs) (cdr (cdr (cdr xs)))))))
     (t (xa-tref-drop-pure-clause (cdr xs) (cons (car xs) acc)))))
 

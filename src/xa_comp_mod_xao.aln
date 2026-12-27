@@ -1145,8 +1145,7 @@
                (let* ((lh (xa-parse-lambda-hdr args))
                       (nshad (xa-sym-set-add-list (nth 1 lh) shad))
                       (body (nth 4 lh))
-                      (pfx0 (if (nth 2 lh) (list hd (car args) '-> (nth 3 lh)) (list hd (car args))))
-                      (pfx (if (nth 5 lh) (xa-append-fast pfx0 (list (nth 6 lh))) pfx0)))
+                      (pfx (if (nth 2 lh) (list hd (car args) '-> (nth 3 lh)) (list hd (car args)))))
                  (if (null body)
                    (xa-xao-eta-cont expr funs globs stypes kstk)
                    (xa-xao-eta-eval (car body) nshad funs globs stypes

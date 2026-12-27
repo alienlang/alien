@@ -79,7 +79,7 @@
         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xae-uses-loop (xae-uses-let x hn bnd rem) acc))
         ((or (equal hn "lambda") (equal hn "bind") (equal hn "mv-let"))
          (xae-uses-loop
-           (xae-uses-push (if (equal hn "lambda") (xae-def-body (xae-list-tail x 2)) (xae-list-tail x 3))
+           (xae-uses-push (xae-list-tail x (if (equal hn "lambda") 2 3))
              (xae-sym-set-loop (list (xae-list-nth x 1)) bnd)
              (if (equal hn "lambda") rem (xae-uses-push (list (xae-list-nth x 2)) bnd rem)))
            acc))
@@ -161,27 +161,20 @@
     stk
     (xae-uses-cond-clauses (cdr cs) bnd (if (pairp (car cs)) (xae-uses-push (car cs) bnd stk) stk))))
 
-;; Body forms of a definition: skip leading `-> <type>` and effect tags when a body follows them.
+;; Body forms of a definition: the `-> <type>` return annotation and the effect tags after it name types and effects,
+;; not calls, so the scanner starts after them.
 (def xae-def-body (rest) -> any
   (cond
     ((not (pairp rest)) nil)
     ((and (symbolp (car rest)) (equal (str (car rest)) "->")) (xae-def-body (xae-list-tail rest 2)))
-    ((and (pairp (cdr rest)) (xae-eff-form-p (car rest))) (xae-def-body (cdr rest)))
+    ((xae-eff-form-p (car rest)) (xae-def-body (cdr rest)))
     (t rest)))
 
-;; Whether every element of proper list `xs` is a `!`-prefixed capability/effect symbol.
-(def- xae-eff-list-p (xs) -> bool
-  (cond
-    ((null xs) t)
-    ((not (pairp xs)) nil)
-    ((and (symbolp (car xs)) (not (null (car xs))) (xae-bang-name-p (str (car xs)))) (xae-eff-list-p (cdr xs)))
-    (t nil)))
-
-;; Whether a form is an effect tag (`!io`) or a proper list of them (never a call like `(!bang x)`).
+;; Whether a form is an effect tag (`!io`) or a list of them.
 (def xae-eff-form-p (x) -> bool
   (cond
     ((and (symbolp x) (not (null x))) (xae-bang-name-p (str x)))
-    ((pairp x) (xae-eff-list-p x))
+    ((and (pairp x) (symbolp (car x)) (not (null (car x)))) (xae-bang-name-p (str (car x))))
     (t nil)))
 
 ;; Whether a symbol name starts with `!`.

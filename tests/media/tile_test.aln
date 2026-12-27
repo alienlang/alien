@@ -1233,7 +1233,7 @@
          (thumb (lambda ((p str) (mx i64) (auto bool) (work i64)) -> (res/Result mt/ThumbResult str)
                   (mt/media-decode-thumbnail-meta p mx mx auto
                                                   (mt/make-tilelimits 67108864 32768 32768 16777216 16777216 16777216 work nil))))
-         (turned (lambda ((p str) (label str)) -> i64 (!io)
+         (turned (lambda ((p str) (label str)) -> i64
                    (let ((dm (unwrap-ok (mdc/decode-image-raster-limits-only-opts p (mdc/media-default-limits) 'all t) label))
                          (th (unwrap-ok (funcall thumb p 100 t full) label)))
                      (check (and (fx= (mt/thumbresult-orientation th) (mdc/decodedmedia-orientation dm))
@@ -1243,7 +1243,7 @@
                 (match (mdc/png-admit-budget-with p (mdc/media-default-limits) 16 nil)
                   ((res/Ok b) (mdc/pngbudget-work b))
                   ((res/Err _) -1))))
-         (edge (lambda ((mx i64) (auto bool) (work i64) (label str)) -> i64 (!io)
+         (edge (lambda ((mx i64) (auto bool) (work i64) (label str)) -> i64
                  (progn (unwrap-ok (funcall thumb one mx auto work) (cat label " at the limit"))
                         (check-err (funcall thumb one mx auto (fx- work 1)) (cat label " one unit under")))))
          (w (funcall adm one)))

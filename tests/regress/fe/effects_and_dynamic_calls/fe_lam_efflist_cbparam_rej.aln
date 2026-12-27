@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Reject invoking a typed `!io` callback parameter inside a lambda declaring only `!try`.
-
-;; Calls `!io` callback parameter `cb` inside a lambda declaring only `!try`.
-(def main () -> i64 (!io !try !dyn)
-  (let ((f (lambda ((cb (fn () i64 !io))) -> i64 !try (cb))))
-    (f (lambda () -> i64 !io (print 42) 42))))

@@ -1087,9 +1087,7 @@
 (def xae-t12s-walk-lambda (args env cx)
   (if (not (pairp args))
     t
-    (let* ((rest (xae-t12s-body (cdr args)))
-           (body (if (and (pairp rest) (pairp (cdr rest)) (xae-cap-spec-shape-p (car rest))) (cdr rest) rest)))
-      (xae-t12s-walk-list body (xae-t12s-bind-params (car args) env cx) cx))))
+    (xae-t12s-walk-list (xae-t12s-body (cdr args)) (xae-t12s-bind-params (car args) env cx) cx)))
 
 ;; Walks each binding's initializer, checking typed singleton binders, in parallel or sequential scope.
 (def xae-t12s-walk-bnds (bnds (seq bool) env0 env cx)

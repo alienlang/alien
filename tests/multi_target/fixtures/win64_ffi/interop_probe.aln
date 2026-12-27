@@ -78,10 +78,10 @@
                   (f (check (= (f64->bits (call-c-fn (c-fn (f64 i64 f32 i32 f64) -> f64)
                                             floats 2.5 3 0.1 -2 1.25))
                               (mixed-float-bits)) "mixed floating-point arguments and return bits"))
-                  (b (check (buffer-case (lambda ((p int) (n i64)) -> int !ffi
+                  (b (check (buffer-case (lambda ((p int) (n i64)) -> int
                                            (call-c-fn (c-fn (c-ptr i64) -> c-ptr) buffer p n)))
                        "buffer bytes and returned pointer"))
-                  (r (check (record-case (lambda ((p int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) record p)))
+                  (r (check (record-case (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr) -> i32) record p)))
                        "struct layout, writes and signed status"))
                   (d (check (= (call-c-fn (c-fn () -> i32) detach) 0) "library thread detach"))
                   (s (check (= (call-c-fn (c-fn () -> i32) stop) 0) "library shutdown")))

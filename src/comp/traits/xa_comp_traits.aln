@@ -492,16 +492,8 @@
     (xa-str-in nm "t" "nil" "result" "requires" "ensures" "decreases" "trait" "impl" "type" "extern-c"
       "export-c" "law" "bidi-law" "verify-theorem" "->")))
 
-;; Tests whether a datum is a capability clause: a `!cap` symbol or a non-empty proper list of `!cap` symbols.
-(def xa-tr-cap-spec-p (x)
-  (cond
-    ((and (symbolp x) (let ((s (str x))) (and (> (len s) 1) (equal (at s 0) 33)))) t)
-    ((and (pairp x) (symbolp (car x)) (let ((s (str (car x)))) (and (> (len s) 1) (equal (at s 0) 33))))
-     (cond
-       ((null (cdr x)) t)
-       ((pairp (cdr x)) (xa-tr-cap-spec-p (cdr x)))
-       (t nil)))
-    (t nil)))
+;; Tests whether a datum is a capability clause: a `!cap` symbol or a list headed by one.
+(def xa-tr-cap-spec-p (x) (or (xa-sym-bang-p x) (and (pairp x) (xa-sym-bang-p (car x)))))
 
 ;; Validates the contract clauses that may follow a trait method's return type and effect clause: each must be a
 ;; `(requires e)`, `(ensures e)` or `(decreases e ...)` form; anything else is a malformed effect clause.
@@ -1134,12 +1126,12 @@
   (cons (car x)
     (cons (xa-tr-dm-binders (nth 1 x) tp tysym nil) (xa-tr-dm-lam-rest (cdr (cdr x)) tp tysym))))
 
-;; Rewrites a lambda's optional `-> R` return annotation and optional capability spec, then its body.
+;; Rewrites a lambda's optional `-> R` return annotation and then everything after it.
 (def- xa-tr-dm-lam-rest (rest tp tysym)
-  (let* ((sig (xa-split-defun-sig rest))
-         (b0 (xa-tr-dm-list (nth 4 sig) tp tysym nil))
-         (b1 (if (nth 2 sig) (cons (nth 3 sig) b0) b0)))
-    (if (car sig) (cons '-> (cons (xa-tr-subst-tp (nth 1 sig) tp tysym) b1)) b1)))
+  (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)))
+    (cons (car rest)
+      (cons (xa-tr-subst-tp (nth 1 rest) tp tysym) (xa-tr-dm-list (cdr (cdr rest)) tp tysym nil)))
+    (xa-tr-dm-list rest tp tysym nil)))
 
 ;; Capability clause of an inherited default method, or nil when the trait declares it pure: the clause a `def`
 ;; takes, which names no capability at all for a pure method.

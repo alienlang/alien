@@ -2005,8 +2005,24 @@
                  ((case c0 ((97 98 99 102 105 115 117 118) t) (else nil)) (xa-word-ret-type hname argc))
                  (t 0))))))))))
 
-;; Extracts the executable body forms of a `lambda` tail `(params [-> Ret] [eff-spec] body...)`.
-(def xa-mfl-lam-body (tl) (if (null (pairp tl)) nil (nth 4 (xa-parse-lambda-hdr tl))))
+;; Skips leading `!cap` effect markers before an executable `lambda` body.
+(def- xa-mfl-skip-caps (xs)
+  (if (and (pairp xs) (pairp (cdr xs)) (symbolp (car xs)) (not (null (car xs)))
+           (let ((s (str (car xs)))) (and (> (len s) 1) (equal (at s 0) 33))))
+    (xa-mfl-skip-caps (cdr xs))
+    xs))
+
+;; Extracts the executable body forms of a `lambda` tail `(params [-> Ret] [!cap ...] body...)`.
+(def xa-mfl-lam-body (tl)
+  (if (null (pairp tl))
+    nil
+    (let* ((a1 (cdr tl))
+           (a2 (if (and (pairp a1) (symbolp (car a1)) (not (null (car a1)))
+                        (equal (string-downcase (str (car a1))) "->")
+                        (pairp (cdr a1)))
+                 (cdr (cdr a1))
+                 a1)))
+      (xa-mfl-skip-caps a2))))
 
 ;; True for higher-order builtins that invoke user closures and can propagate a `return-val`.
 (def xa-mfl-ho-bi-p (hn)

@@ -1304,9 +1304,9 @@
 ;; Sweeps of n tiles and a view of as many in every order.
 (def- worst-of ((n i64) (z i64)) -> i64 !io
   (let* ((ks (met 0 n (map))) (long 1000000000000)
-         (sweep (lambda ((mode i64)) -> i64 !io
+         (sweep (lambda ((mode i64)) -> i64
                   (let ((used (aged ks mode 0 n (map)))) (sweep-time (shelf 0 n used (mc/pyr-new)) used 2 long))))
-         (strip (lambda ((mode i64)) -> i64 !io (strip-time mode z 3 long))))
+         (strip (lambda ((mode i64)) -> i64 (strip-time mode z 3 long))))
     (fx+ (even-times (cat "sweeps of " (str n)) (list (sweep 0) (sweep 1) (sweep 2) (sweep 3) (sweep 4)) long 0)
          (even-times (cat "views at level " (str z)) (list (strip 0) (strip 1) (strip 2) (strip 3) (strip 4)) long 0))))
 

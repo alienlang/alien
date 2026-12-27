@@ -1,1 +1,0 @@
-COMPILE-ERROR: Capability error: functions are pure by default; !pure is removed

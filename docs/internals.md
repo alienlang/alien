@@ -345,10 +345,10 @@ tools/bootstrap/stage0_vm.c  (C11 + libm, one-time)
   this fast gate instead of only a full corpus run. Finally it holds the compiler's
   [init prefix](#init-prefix-and-static-quote-images) to its budget.
 - **Macro expansion under Stage-0**: the compiler's own `defmacro`s expand through the same sandboxed walker
-  during the cold bootstrap. [`xa-umac-scratch-caps`](../src/xa_comp_mod_macro.aln#L1494) passes the
+  during the cold bootstrap. [`xa-umac-scratch-caps`](../src/xa_comp_mod_macro.aln#L1485) passes the
   non-forgeable `xa-macro-scratch-caps` vector (its only effect: the scratch compile drops `--strict-types`)
   on native hosts and `"none"` on the Stage-0 VM, whose interpreted `xa-jit-sandbox` accepts only caps
-  strings and never type-checks; [`xa-umac-stage0-host-p`](../src/xa_comp_mod_macro.aln#L1489) tells them
+  strings and never type-checks; [`xa-umac-stage0-host-p`](../src/xa_comp_mod_macro.aln#L1480) tells them
   apart by the VM's 2-slot `xa-jit-sandbox-stats` results.
 - **Stage-0 C VM & Phase 0 full typing/effect syntax**: Both
   [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) and Phase 0 of `alien-test` support
@@ -369,7 +369,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
   before the codegen type table, the let-annotation strip and the unboxed `f64` calling convention, so every
   front end (stock, multi-target object, JIT, per-unit XAO) erases. A newtype program then emits the same
   AIR-L as its hand-written base-type twin (the Phase 21 `t21a_air_identity_*` gate).
-- **Type alias expansion (`xa-ta-*`)**: Runs **before [`xa-mac-collect-structs`](../src/comp/macro/xa_comp_mac_struct.aln#L1188)**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `lambda`, `bind`/`mv-let`, and `let`/`let*`/`par-let` annotations before macro/struct expansion.
+- **Type alias expansion (`xa-ta-*`)**: Runs **before [`xa-mac-collect-structs`](../src/comp/macro/xa_comp_mac_struct.aln#L1194)**, validating alias headers, rejecting direct/mutual cycles and arity mismatches, and expanding `(type ...)` references across `struct`, `data`, `def`, `lambda`, `bind`/`mv-let`, and `let`/`let*`/`par-let` annotations before macro/struct expansion.
 - **Declaration and expression validation**: The frontend rejects duplicate `struct` or `data` type names and collisions between them. Dotted lists are valid data, but an application or `recv-match` clause list must have a proper argument list. The macro and validation passes diagnose malformed syntax before code generation.
 - **Unified generic, nullable, tuple, future, multi-value & effect checker (`xa-gtyp-*`)**: Runs
   unification-based checking ([`xa-gtyp-check-mod-lim`](../src/comp/types/xa_comp_types_chk.aln#L1399)) over
@@ -1354,13 +1354,13 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
 
 - **Constrained generics across separately compiled units**: a trait-constrained generic is monomorphized by
   its caller, so a unit's `XIF1` interface publishes one `__xa_tgen_meta` record for every template a public
-  constrained generic reaches ([`xa-tgx-plan`](../src/comp/traits/xa_comp_traits.aln#L2132)): the template exactly
+  constrained generic reaches ([`xa-tgx-plan`](../src/comp/traits/xa_comp_traits.aln#L2124)): the template exactly
   as Pass B of the defining unit sees it (module-flattened, alias- and macro-expanded, so no private macro
   is needed by the caller), a link list naming each ordinary function of the defining unit the body calls
   (with its arity, unique-parameter and capability masks and a signature stub), and the body's other free
   references. A caller's Pass B instantiates the imported templates at its own impls, unit-local structs
-  included ([`xa-tgx-inject`](../src/comp/traits/xa_comp_traits.aln#L2311),
-  [`xa-tr-pass-b-x`](../src/comp/traits/xa_comp_traits_mono.aln#L1620)), and its compile type-, uniqueness- and
+  included ([`xa-tgx-inject`](../src/comp/traits/xa_comp_traits.aln#L2303),
+  [`xa-tr-pass-b-x`](../src/comp/traits/xa_comp_traits_mono.aln#L1619)), and its compile type-, uniqueness- and
   capability-checks each instance like its own code, so `str/sort-ord` called from another manifest entry
   links and runs on both targets. The defining unit compiles the private functions on that list as linkable
   symbols kept out of the name-addressable export table, and link-time `CAP_EXPORT`/`UNIQ_EXPORT` equality

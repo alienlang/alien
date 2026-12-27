@@ -680,9 +680,9 @@
                        (xae-validate-ret-type-nobang (car rr) smap tpset effset)
                        (xae-check-ret-values-arity (car rr) smap tpset)
                        (if (null (cdr rr)) t (xae-validate-expr-types (cdr rr) smap tpset effset))
-                       (xae-validate-exprs-types (xae-split-defun-cap (cddr after) effset) smap tpset effset))
+                       (xae-validate-exprs-types (cddr after) smap tpset effset))
                      (xae-raise "lambda -> requires return type and body"))
-                   (xae-validate-exprs-types (xae-split-defun-cap after effset) smap tpset effset)))
+                   (xae-validate-exprs-types after smap tpset effset)))
                t))
             ((or (equal hn "mv-let") (equal hn "bind"))
              (if (pairp args)
@@ -985,24 +985,12 @@
     ((pairp c0) (xae-check-cap-list-loop c0 effset))
     (t (xae-raise "Unknown capability annotation: invalid capability spec"))))
 
-;; True when every element of proper list `xs` is a `!`-prefixed capability/effect symbol (len > 1).
-(def xae-all-bang-syms-loop (xs) -> bool
-  (cond
-    ((null xs) t)
-    ((not (pairp xs)) nil)
-    ((and (xae-sym-bang-p (car xs)) (fx> (len (str (car xs))) 1)) (xae-all-bang-syms-loop (cdr xs)))
-    (t nil)))
-
-;; True when `c0` is a `!`-prefixed capability/effect symbol or a non-empty proper list of them (never `(!bang x)`).
-(def xae-cap-spec-shape-p (c0) -> bool
-  (or (and (xae-sym-bang-p c0) (fx> (len (str c0)) 1))
-      (and (pairp c0) (xae-all-bang-syms-loop c0))))
-
 ;; Consumes and validates an optional capability/effect-var specification immediately before a function's contracts/body.
 (def xae-split-defun-cap (rest effset)
   (if (and (pairp rest) (pairp (cdr rest)))
     (let ((c0 (car rest)))
-      (if (xae-cap-spec-shape-p c0)
+      (if (or (xae-sym-bang-p c0)
+              (and (pairp c0) (xae-sym-bang-p (car c0))))
         (progn
           (xae-check-cap-spec c0 effset)
           (cdr rest))

@@ -1118,16 +1118,13 @@
        (xae-smv-walk-qq (car e) depth ctx)
        (xae-smv-walk-qq (cdr e) depth ctx)))))
 
-;; The body of a `lambda` after its parameter list, optional `-> T`, and optional capability spec.
+;; The body of a `lambda` after its parameter list and optional `-> T` (xa-parse-lambda-hdr).
 (def xae-smv-lambda-body (args)
   (if (pairp args)
-    (let* ((rest (cdr args))
-           (after (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)) (pairp (cddr rest)))
-                    (cddr rest)
-                    rest)))
-      (if (and (pairp after) (pairp (cdr after)) (xae-cap-spec-shape-p (car after)))
-        (cdr after)
-        after))
+    (let ((rest (cdr args)))
+      (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)) (pairp (cddr rest)))
+        (cddr rest)
+        rest))
     nil))
 
 ;; Mirrors xa-mac-body-binders: every name a definition body may rebind (let/lambda/bind binders, nested definition

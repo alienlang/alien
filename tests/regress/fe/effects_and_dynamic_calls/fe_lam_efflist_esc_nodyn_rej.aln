@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Reject escaping an effectful closure from an annotated `!io` lambda that does not declare `!dyn`.
-
-;; Returns an inner `!fs-ro` closure from an annotated `!io` lambda lacking `!dyn`.
-(def main () -> i64 (!io !fs-ro !dyn)
-  (let* ((mk (lambda () -> (fn () i64) !io (lambda () -> i64 !fs-ro (len (read-file "/etc/hostname")))))
-         (g (mk)))
-    (g)))

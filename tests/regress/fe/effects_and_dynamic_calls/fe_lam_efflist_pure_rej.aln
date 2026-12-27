@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Reject removed `!pure` annotation on a lambda identically to `def`.
-
-;; Attempts to annotate a lambda with removed `!pure`.
-(def main () -> i64
-  (let ((f (lambda ((x i64)) -> i64 !pure (+ x 1))))
-    (f 1)))

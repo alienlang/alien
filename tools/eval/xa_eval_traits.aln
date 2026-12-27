@@ -914,8 +914,9 @@
 
 ;; Reads back the optional capability specification xae-split-defun-cap consumes, without validating it twice.
 (def xae-defun-cap-spec (rest)
-  (if (and (pairp rest) (pairp (cdr rest)) (xae-cap-spec-shape-p (car rest)))
-    (car rest)
+  (if (and (pairp rest) (pairp (cdr rest)))
+    (let ((c0 (car rest)))
+      (if (or (xae-sym-bang-p c0) (and (pairp c0) (xae-sym-bang-p (car c0)))) c0 nil))
     nil))
 
 ;; Tests whether a surface type expression mentions a `!` uniqueness annotation anywhere inside it. Any `!` type in a

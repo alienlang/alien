@@ -296,7 +296,7 @@
 ;; Each U+0001 takes 7 bytes in the package, so 9,571,429 of them pass the 67,000,000-byte part limit. The writer
 ;; must see that before it builds the escaped text, which for 40,000,000 passes the runtime string limit and raised.
 (def- test-xstring-limit () -> bool (!io !try)
-  (let ((mode-ok? (lambda ((mode i64) (name str)) -> bool (!io !try)
+  (let ((mode-ok? (lambda ((mode i64) (name str)) -> bool
                     (and (chk (cat "XSTR-under-" name) (equal (write-controls mode 9571300) "ok"))
                          (chk (cat "XSTR-over-" name) (equal (write-controls mode 9571429) "err"))
                          (chk (cat "XSTR-40m-" name) (equal (write-controls mode 40000000) "err")))))

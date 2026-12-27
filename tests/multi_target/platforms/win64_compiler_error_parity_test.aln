@@ -267,7 +267,7 @@
 
 ;; Take each tool from its override, or from its usual place when that is unset or empty.
 (def- windows-tools ((repo str)) -> WindowsTools (!fs-ro !exec)
-  (let* ((pick (lambda ((key str) (fallback str)) -> str !exec
+  (let* ((pick (lambda ((key str) (fallback str)) -> str
                  (let ((value (sh/getenv-or key ""))) (if (equal value "") fallback value))))
          (wine (executable (pick "ALIEN_WINE" "wine"))))
     (make-windowstools wine
