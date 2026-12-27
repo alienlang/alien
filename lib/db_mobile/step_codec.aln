@@ -779,6 +779,11 @@
   ;; Single-buffer fused ADML(ADMW)+ADMR OP-WRITE OK response encoder: eliminates intermediate 85 KiB raw0 allocation.
   (def encode-write-ok-resp-direct ((salt str) (lsn i64) (ops (list cd/WriteOp)) (plen i64)
                                     (fbp bool) (tids (list i64))) -> str
+    (encode-write-ok-resp-direct-w salt lsn ops plen fbp tids))
+
+  ;; Body of encode-write-ok-resp-direct. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  (def- encode-write-ok-resp-direct-w ((salt str) (lsn i64) (ops (list cd/WriteOp)) (plen i64)
+                                       (fbp bool) (tids (list i64))) -> str
     (let* ((ntids (len tids)) (flen (fx+ plen 24))
            (total (fx+ 45 (fx+ flen (fx* ntids 9)))))
       (cond

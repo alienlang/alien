@@ -570,6 +570,11 @@
   ;; eng replayed, which proves that nothing in the older logs was skipped.
   (def eng-promote-writable-open ((eng Engine) (m sg/Manifest) (log-sizes (map i64 i64)) (tslot i64) (max-ckpt-id i64)
                                   (fence-req bool)) -> (res/Result Engine EngErr)
+    (eng-promote-writable-open-w eng m log-sizes tslot max-ckpt-id fence-req))
+
+  ;; Body of eng-promote-writable-open. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  (def- eng-promote-writable-open-w ((eng Engine) (m sg/Manifest) (log-sizes (map i64 i64)) (tslot i64) (max-ckpt-id i64)
+                                     (fence-req bool)) -> (res/Result Engine EngErr)
     (let* ((snap (engine-pub-snap eng)) (plsn (engine-published-lsn eng))
            (listed-logs (sg/manifest-logs m)) (listed-segs (sg/manifest-segs m)) (nseq (sg/manifest-active-log-seq m))
            (ale (rc/active-log listed-logs nseq))
@@ -1742,8 +1747,14 @@
   (def eng-load-row-segment-ext-v2-pre ((eng Engine) (seg-name str) (seg-bytes ext-bytes) (exp-crc i64)
                                         (host-mapped bool) (open-verify i64)
                                         (pre-vv (? (pair sg/SegHeader vv/VerifiedView)))) -> (res/Result Engine EngErr)
+    (eng-load-row-segment-ext-v2-pre-w eng seg-name seg-bytes exp-crc host-mapped open-verify pre-vv))
+
+  ;; Body of eng-load-row-segment-ext-v2-pre. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  (def- eng-load-row-segment-ext-v2-pre-w ((eng Engine) (seg-name str) (seg-bytes ext-bytes) (exp-crc i64)
+                                           (host-mapped bool) (open-verify i64)
+                                           (pre-vv (? (pair sg/SegHeader vv/VerifiedView)))) -> (res/Result Engine EngErr)
     (cond
-      ((fx< (len seg-name) 0) (eng-load-row-segment-ext-v2-pre eng seg-name seg-bytes exp-crc host-mapped open-verify pre-vv))
+      ((fx< (len seg-name) 0) (eng-load-row-segment-ext-v2-pre-w eng seg-name seg-bytes exp-crc host-mapped open-verify pre-vv))
       ((engine-poisoned eng) (eng-err (EngPoisoned)))
       ((or (not (engine-open-phase eng)) (not (null (engine-staged eng))) (not (null (engine-pub-unflushed eng)))
            (match (engine-pending-pub eng) ((PubNone) nil) (_ t))

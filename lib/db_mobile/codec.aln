@@ -18,8 +18,7 @@
     ADMW-VERSION ops-admw-size push-ops-validated!
     admm-encode admm-decode
     adrs-encode adrs-decode
-    mig-col-limit-ok-p mig-cols-extend-ok-p mig-prefix-vecs-ok-p mt-exact-eq-p sync-gran-eq-p mobile-idxs-eq-p
-    mig-table-ok-p
+    mig-col-limit-ok-p mt-exact-eq-p mig-table-ok-p
     fast-validate-row-enc-bytes
     CHUNK-VEC-BYTES packed-chunk-bytes row-mv-wire-size
     PackedChunk packedchunk-data packedchunk-offs packedchunk-cnts pack-chunk-mv
@@ -832,14 +831,14 @@
 
   ;; Delegate schema-migration and table-equality checks to db_mobile.validate so sync avoids importing codec.
   (def mig-col-limit-ok-p ((col dbt/ColDef) (lim val/ColLimit)) -> bool (val/mig-col-limit-ok-p col lim))
-  (def mig-cols-extend-ok-p ((ocs (list dbt/ColDef)) (ncs (list dbt/ColDef)) (lim-last val/ColLimit)) -> bool
+  (def- mig-cols-extend-ok-p ((ocs (list dbt/ColDef)) (ncs (list dbt/ColDef)) (lim-last val/ColLimit)) -> bool
     (val/mig-cols-extend-ok-p ocs ncs lim-last))
-  (def mig-prefix-vecs-ok-p ((ocids (vec i64)) (ncids (vec i64)) (olims (vec val/ColLimit))
+  (def- mig-prefix-vecs-ok-p ((ocids (vec i64)) (ncids (vec i64)) (olims (vec val/ColLimit))
                              (nlims (vec val/ColLimit)) (i i64) (n i64)) -> bool
     (val/mig-prefix-vecs-ok-p ocids ncids olims nlims i n))
   (def mt-exact-eq-p ((a val/MobileTable) (b val/MobileTable)) -> bool (val/mt-exact-eq-p a b))
-  (def sync-gran-eq-p ((a val/SyncGran) (b val/SyncGran)) -> bool (val/sync-gran-eq-p a b))
-  (def mobile-idxs-eq-p ((a (list val/MobileIndex)) (b (list val/MobileIndex))) -> bool (val/mobile-idxs-eq-p a b))
+  (def- sync-gran-eq-p ((a val/SyncGran) (b val/SyncGran)) -> bool (val/sync-gran-eq-p a b))
+  (def- mobile-idxs-eq-p ((a (list val/MobileIndex)) (b (list val/MobileIndex))) -> bool (val/mobile-idxs-eq-p a b))
   (def mig-table-ok-p ((a val/MobileTable) (b val/MobileTable) (new-ver i64)) -> bool (val/mig-table-ok-p a b new-ver))
 
   ;; ---------------------------------------------------------------------------

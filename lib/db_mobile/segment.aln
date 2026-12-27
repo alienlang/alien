@@ -530,6 +530,10 @@
 
   ;; Decode n SegEntry records starting at off.
   (def dec-segs ((raw str) (off i64) (n i64) (acc (list SegEntry))) -> (res/Result (list SegEntry) SegErr)
+    (dec-segs-w raw off n acc))
+
+  ;; Body of dec-segs. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  (def- dec-segs-w ((raw str) (off i64) (n i64) (acc (list SegEntry))) -> (res/Result (list SegEntry) SegErr)
     (if (fx<= n 0)
       (res/Ok (reverse acc))
       (let ((k (at raw off)) (nlen (read-u16 raw (fx+ off 4))) (pad2 (read-u16 raw (fx+ off 38)))
@@ -542,7 +546,7 @@
           ((or (fx< nlen 1) (fx> nlen 32)) (seg-err (SegBadSeg)))
           ((not (all-zero-p raw (fx+ (fx+ off 6) nlen) (fx+ off 38))) (seg-err (SegBadPadding)))
           ((or (fx< ln 0) (fx< cut 0)) (seg-err (SegBadSeg)))
-          (t (dec-segs raw (fx+ off (ADMN-SEG-BYTES)) (fx- n 1)
+          (t (dec-segs-w raw (fx+ off (ADMN-SEG-BYTES)) (fx- n 1)
                        (cons (make-segentry k (sub raw (fx+ off 6) (fx+ (fx+ off 6) nlen)) ln crc cut oid dv)
                              acc)))))))
 

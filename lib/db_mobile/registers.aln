@@ -163,6 +163,11 @@
   ;; when `local-event` or `succ(highest-overwritten)` would reach ceiling C.
   (def hlc-write-version ((local Hlc) (pt i64) (highest-overwritten Hlc) (has-overwritten bool)
                           (self-replica i64)) -> (res/Result WriteVerResult RegErr)
+    (hlc-write-version-w local pt highest-overwritten has-overwritten self-replica))
+
+  ;; Body of hlc-write-version. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  (def- hlc-write-version-w ((local Hlc) (pt i64) (highest-overwritten Hlc) (has-overwritten bool)
+                             (self-replica i64)) -> (res/Result WriteVerResult RegErr)
     (if (or (fx< self-replica 1) (fx> self-replica (sl/DBM-U60-MAX)))
       (res/Err (RegBadArg))
       (match (hlc-local-event local pt)

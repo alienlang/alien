@@ -273,8 +273,15 @@
                                          (rep r) (srep r) (pglsn i64) (pfl i64)
                                          (stm (map i64 (StagedWriteInfo r))) (last-lsn i64)
                                          (ops (list cd/WriteOp)) (drops (list (pair i64 i64)))) -> (CoreState r m)
+    (core-state-with-ready-step-w st eng reg rep srep pglsn pfl stm last-lsn ops drops))
+
+  ;; Body of core-state-with-ready-step. The entry above has checked the numbers, so the compiler needs one copy of it, not two.
+  (def- (core-state-with-ready-step-w r m) ((st (CoreState r m)) (eng (? en/Engine)) (reg lv/LiveRegistry)
+                                            (rep r) (srep r) (pglsn i64) (pfl i64)
+                                            (stm (map i64 (StagedWriteInfo r))) (last-lsn i64)
+                                            (ops (list cd/WriteOp)) (drops (list (pair i64 i64)))) -> (CoreState r m)
     (if (fx< (len (r2extstate-chunk-name (corestate-r2 st))) 0)
-      (core-state-with-ready-step st eng reg rep srep pglsn pfl stm last-lsn ops drops)
+      (core-state-with-ready-step-w st eng reg rep srep pglsn pfl stm last-lsn ops drops)
       (make-corestate (corestate-profile st) (corestate-handle-id st) (PHASE-READY) eng reg rep srep
                       (corestate-sync-mgr st) pglsn pfl (corestate-sel-slot st) (corestate-sel-manifest st)
                       (corestate-require-writable st) (corestate-read-only-req st) (corestate-dur-degraded st)
