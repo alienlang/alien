@@ -18,6 +18,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added a size check for stripped ML runtime artifacts that does not scan legacy sources.
   The gate rejects empty files and repeated path flags instead of silently replacing earlier inputs.
 
+- **AlienDB Mobile sync after a power loss:** with `normal` durability (the Web default), a crash could lose a write that
+  another device had already received, and the next write could then get the same version. Two different writes shared one
+  version, and a merge could show a row that nobody had written. Every open now marks its writes with a random id of its
+  own, so an updated device can no longer cause this. Update the app on every device of a sync group: a device that still
+  runs the old version can still cause it by a crash of its own. Message and file formats are unchanged, so both versions
+  sync with each other. The update does not repair what happened before it: rows already mixed stay as they are, and two
+  writes that already share a version can still mix when they first meet in a sync. Writing the whole row again
+  afterwards, on a device that shows it, repairs it everywhere.
 - **AlienDB Mobile keeps a database readable after a crash and a later power cut:** when the app was killed with writes that
   were not flushed yet, was opened again, and the power failed soon after, the database could no longer be opened
   (`database-corrupt`). The open called the recovered writes durable without flushing them. It could also overwrite the last

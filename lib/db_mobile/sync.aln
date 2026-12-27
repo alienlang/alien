@@ -31,6 +31,7 @@
     syncreplica-hlc syncreplica-tables syncreplica-table-ids
     SyncMergeResult syncmergeresult-replica
     sync-replica-new sync-create-group sync-join-group sync-confirm-group sync-set-read-only sync-set-hlc
+    sync-start-session
     sync-replica-extend
     sync-local-upsert-cell sync-local-delete-cell sync-local-upsert-row sync-local-delete-row
     sync-replica-read-row sync-replica-root-summary sync-replica-merge-rows sync-replica-est-bytes
@@ -208,7 +209,8 @@
     (row-rows (map i64 rg/RowGranRow))
     (fp-tree ft/FpTree))
 
-  ;; Replicated sync state of one database replica.
+  ;; Replicated sync state of one database replica. replica-id goes into the version of every local write: the database's own
+  ;; id until its first open for writing, then the writer id of the open session (sync-start-session).
   (struct SyncReplica
     (replica-id i64)
     (schema-fp str)
@@ -1911,4 +1913,18 @@
 
   ;; Restore an exact checkpointed HLC onto a replica (used by ADRG register checkpoint recovery).
   (def sync-set-hlc ((rep SyncReplica) (hlc rg/Hlc)) -> SyncReplica
-    (rep-upd rep (syncreplica-bind rep) (syncreplica-read-only rep) hlc (syncreplica-tables rep))))
+    (rep-upd rep (syncreplica-bind rep) (syncreplica-read-only rep) hlc (syncreplica-tables rep)))
+
+  ;; Give the local writes of one writable open a writer id of their own in place of the database's replica id: 60 bits of
+  ;; SHA-256 over that id and the sequence and random salt of the open's new log (a u60 and 8 bytes, as the engine has
+  ;; checked). A crash can lose writes that a peer has already seen, and with them their versions. No later write gets such
+  ;; a version again, except with the chance of two equal random 60-bit numbers. Only the session that creates a database
+  ;; writes under the replica id itself, and that happens once.
+  (def sync-start-session ((rep SyncReplica) (log-seq i64) (log-salt str)) -> SyncReplica
+    (let* (((s0 !strbuf) (strbuf-push-u64! (strbuf-new 32) (syncreplica-replica-id rep)))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u64! s0 log-seq) log-salt))
+           (h (sha256 (strbuf-to-str s1)))
+           (id (fxor (bytes-u32-at h 0) (fxshl (fxand (bytes-u32-at h 4) 268435455) 32))))
+      (make-syncreplica (if (fx= id 0) 1 id) (syncreplica-schema-fp rep) (syncreplica-bind rep)
+                        (syncreplica-read-only rep) (syncreplica-strict-clock rep) (syncreplica-max-skew-ms rep)
+                        (syncreplica-hlc rep) (syncreplica-tables rep) (syncreplica-table-ids rep)))))
