@@ -969,6 +969,28 @@
          (u8vec-exact-eq? (tbins/bins-row-ids bt-s) (tbins/bins-row-ids bt-p) 0 (fx* 30000 140))
          (kmeans-bits-eq? km-s km-p))))
 
+;; Counts the cuts strictly below a value, including all repeated cuts and the final bin.
+(def- count-lower-cuts ((cuts f64-vec) (value f64) (i i64)) -> i64
+  (if (and (fx< i 255) (f64> value (f64-vec-ref cuts i)))
+    (count-lower-cuts cuts value (fx+ i 1)) i))
+
+;; Checks both bin layouts against a direct scan of the thresholds for one feature.
+(def- guided-bins-match? ((x f64-vec) (b tbins/Bins) (i i64)) -> bool
+  (or (fx= i (f64-vec-len x))
+    (let ((want (count-lower-cuts (tbins/bins-thresholds b) (f64-vec-ref x i) 0)))
+      (and (fx= want (u8-vec-ref (tbins/bins-ids b) i))
+           (fx= want (u8-vec-ref (tbins/bins-row-ids b) i))
+           (guided-bins-match? x b (fx+ i 1))))))
+
+;; Exercises coarse buckets with duplicate cuts, empty buckets, and values above the last cut.
+(def- guided-bins? () -> bool
+  (let* ((rows 1024) (x (randomize (n/fresh-f64 rows) 32 rows 4379))
+         (x (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set x 0 -0.0) 1 0.0) 2 -100.0) 3 100.0))
+         (b (tbins/bin-matrix x rows 1)))
+    (and (fx= 0 (u8-vec-ref (tbins/bins-ids b) 2))
+         (fx= 255 (u8-vec-ref (tbins/bins-ids b) 3))
+         (guided-bins-match? x b 0))))
+
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
   (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges))) (error "KD tree"))
@@ -980,6 +1002,7 @@
     ((not (bucket-ties?)) (error "KD leaf ties and tiny radius"))
     ((not (gradient-overflow?)) (error "gradient finiteness fallback"))
     ((not (bins-and-hist-edge?)) (error "bins sort-merge and hist tie-break"))
+    ((not (guided-bins?)) (error "guided bins lower bound"))
     ((not (subnormal-fast-scan?)) (error "subnormal algebraic scan pruning"))
     ((not (high-dim-deep-gbdt?)) (error "high-dim deep GBDT pool cap"))
     ((not (dim0-build-tree?)) (error "dim=0 build-tree single leaf"))
