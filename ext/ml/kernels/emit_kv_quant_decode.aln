@@ -19,45 +19,54 @@
           (cg/cparam-scalar "mbps" 'u32) (cg/cparam-scalar "nblocks" 'u32) (cg/cparam-scalar "pb" 'u32)
           (cg/cparam-scalar "np" 'u32) (cg/cparam-scalar "win" 'u32) (cg/cparam-scalar "sl2" 'f32)))
 
+  ;; Value of up to eight hex digits, so that packed constants and prmt byte selectors stand here as in the PTX. Other text is an error.
+  (def- hex ((digits str)) -> i64
+    (if (or (fx= (len digits) 0) (fx> (len digits) 8)) (error (cat "emit_kv_quant_decode: bad hex constant " digits)) (hex-from digits 0 0)))
+  ;; Loop of hex: adds the digits from i on to acc.
+  (def- hex-from ((digits str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len digits)) acc
+      (let* ((c (byte digits i)) (v (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t -1))))
+        (if (fx< v 0) (error (cat "emit_kv_quant_decode: bad hex constant " digits)) (hex-from digits (fx+ i 1) (fx+ (fx* acc 16) v))))))
+
   ;; Unpacks 4 INT8 or finite-fast FP8-E4M3FN bytes in u32 src-e into 2 bf16x2 u32 vars lo-v, hi-v.
   (def- unpack4-bf16x2 ((is-fp8 bool) (src-e any) (lo-v str) (hi-v str)) -> (list any)
     (if (not is-fp8)
-      (let* ((one (cg/c-lit 'u32 1065369472)) (c43 (cg/c-lit 'u32 1124090624)) (cc3 (cg/c-lit 'u32 3271590656))
+      (let* ((one (cg/c-lit 'u32 (hex "3F803F80"))) (c43 (cg/c-lit 'u32 (hex "43004300"))) (cc3 (cg/c-lit 'u32 (hex "C300C300")))
             (do1 (lambda ((dst str) (sel i64)) -> (list any)
                    (cg/c-seq
                      (list
                        (cg/c-let "__u0" 'u32 (cg/c-prmt src-e (cg/c-lit 'u32 0) (cg/c-lit 'u32 sel)))
-                       (cg/c-let "__u1" 'u32 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "__u0") (cg/c-lit 'u32 8323199)) c43))
-                       (cg/c-let "__ux" 'u32 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "__u0") (cg/c-lit 'u32 8388736)) cc3))
+                       (cg/c-let "__u1" 'u32 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "__u0") (cg/c-lit 'u32 (hex "007F007F"))) c43))
+                       (cg/c-let "__ux" 'u32 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "__u0") (cg/c-lit 'u32 (hex "00800080"))) cc3))
                        (cg/c-set dst 'u32 (cg/c-bf16x2-fma (cg/c-var 'u32 "__u1") one (cg/c-var 'u32 "__ux"))))))))
-        (cg/c-seq (list (do1 lo-v 16704) (do1 hi-v 17218))))
-      (let* ((csc (cg/c-lit 'u32 2072017792)) (csg (cg/c-lit 'u32 2147516416))
+        (cg/c-seq (list (do1 lo-v (hex "4140")) (do1 hi-v (hex "4342")))))
+      (let* ((csc (cg/c-lit 'u32 (hex "7B807B80"))) (csg (cg/c-lit 'u32 (hex "80008000")))
             (do1 (lambda ((dst str) (sel i64)) -> (list any)
                    (cg/c-seq
                      (list
                        (cg/c-let "__u0" 'u32 (cg/c-prmt src-e (cg/c-lit 'u32 0) (cg/c-lit 'u32 sel)))
-                       (cg/c-let "__u1" 'u32 (cg/c-binop 'u32 'shr (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "__u0") (cg/c-lit 'u32 2130738944)) (cg/c-lit 'u32 4)))
+                       (cg/c-let "__u1" 'u32 (cg/c-binop 'u32 'shr (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "__u0") (cg/c-lit 'u32 (hex "7F007F00"))) (cg/c-lit 'u32 4)))
                        (cg/c-let "__ux" 'u32 (cg/c-binop 'u32 'bit-or (cg/c-binop 'u32 'bit-and (cg/c-var 'u32 "__u0") csg) (cg/c-var 'u32 "__u1")))
                        (cg/c-set dst 'u32 (cg/c-bf16x2-fma (cg/c-var 'u32 "__ux") csc csg)))))))
-        (cg/c-seq (list (do1 lo-v 5124) (do1 hi-v 13348))))))
+        (cg/c-seq (list (do1 lo-v (hex "1404")) (do1 hi-v (hex "3424")))))))
 
   ;; Unpacks 4 INT8 or finite-fast FP8-E4M3FN bytes in u32 src-e into reg-array df[base..base+3].
   (def- unpack4-f32 ((is-fp8 bool) (src-e any) (base i64)) -> (list any)
     (if (not is-fp8)
-      (let ((c4b (cg/c-lit 'u32 1258291200)) (cbias (cg/c-lit 'f32 8388736.0))
+      (let ((c4b (cg/c-lit 'u32 (hex "4B000000"))) (cbias (cg/c-lit 'f32 8388736.0))
             (ux (cg/c-var 'u32 "__u8x")))
         (cg/c-seq
           (list
-            (cg/c-let "__u8x" 'u32 (cg/c-binop 'u32 'bit-xor src-e (cg/c-lit 'u32 2155905152)))
-            (cg/c-ra-set "df" 'f32 base (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt ux c4b (cg/c-lit 'u32 30288))) cbias))
-            (cg/c-ra-set "df" 'f32 (fx+ base 1) (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt ux c4b (cg/c-lit 'u32 30289))) cbias))
-            (cg/c-ra-set "df" 'f32 (fx+ base 2) (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt ux c4b (cg/c-lit 'u32 30290))) cbias))
-            (cg/c-ra-set "df" 'f32 (fx+ base 3) (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt ux c4b (cg/c-lit 'u32 30291))) cbias)))))
+            (cg/c-let "__u8x" 'u32 (cg/c-binop 'u32 'bit-xor src-e (cg/c-lit 'u32 (hex "80808080"))))
+            (cg/c-ra-set "df" 'f32 base (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt ux c4b (cg/c-lit 'u32 (hex "7650")))) cbias))
+            (cg/c-ra-set "df" 'f32 (fx+ base 1) (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt ux c4b (cg/c-lit 'u32 (hex "7651")))) cbias))
+            (cg/c-ra-set "df" 'f32 (fx+ base 2) (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt ux c4b (cg/c-lit 'u32 (hex "7652")))) cbias))
+            (cg/c-ra-set "df" 'f32 (fx+ base 3) (cg/c-binop 'f32 'sub (cg/c-bitcast 'f32 'u32 (cg/c-prmt ux c4b (cg/c-lit 'u32 (hex "7653")))) cbias)))))
       (au/awq-unroll-n 4
         (lambda ((i i64)) -> (list any)
           (let* ((b (if (fx= i 0) src-e (cg/c-binop 'u32 'shr src-e (cg/c-lit 'u32 (fx* i 8)))))
                  (m (cg/c-binop 'u32 'bit-and b (cg/c-lit 'u32 127)))
-                 (v (cg/c-binop 'f32 'mul (cg/c-bitcast 'f32 'u32 (cg/c-binop 'u32 'shl m (cg/c-lit 'u32 20))) (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 2071986176))))
+                 (v (cg/c-binop 'f32 'mul (cg/c-bitcast 'f32 'u32 (cg/c-binop 'u32 'shl m (cg/c-lit 'u32 20))) (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 (hex "7B800000")))))
                  (sgn (cg/c-binop 'u32 'shl (cg/c-binop 'u32 'bit-and b (cg/c-lit 'u32 128)) (cg/c-lit 'u32 24))))
             (cg/c-ra-set "df" 'f32 (fx+ base i) (cg/c-bitcast 'f32 'u32 (cg/c-binop 'u32 'bit-or (cg/c-bitcast 'u32 'f32 v) sgn))))))))
 
@@ -112,8 +121,8 @@
 
   ;; Emits softmax + v_scale folding + hi/lo P staging + O rescale + 4-MMA quantized PV pass.
   (def- kvq-mma-softmax-pv ((is-fp8 bool) (p-hi-off i64) (w0-only bool) (use-cta-sync bool)) -> (list any)
-    (let ((ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688)))
-          (mask (cg/c-lit 'u32 4294967295)) (cl (cg/c-lit 'u32 31))
+    (let ((ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 (hex "FF800000"))))
+          (mask (cg/c-lit 'u32 (hex "FFFFFFFF"))) (cl (cg/c-lit 'u32 31))
           (stage-p
             (lambda () -> (list any)
               (let ((pn (list "wp00" "wp10" "wp01" "wp11")) (po (list 0 16 32 48))
@@ -176,7 +185,7 @@
           (cg/c-let "bl1" 'u32 (cg/c-ld 'u32 'shared (cg/c-binop 'u32 'add (cg/c-var 'u32 "psr") (cg/c-lit 'u32 (fx+ p-hi-off 16)))))
           (au/awq-unroll-n 4
             (lambda ((j i64)) -> (list any)
-              (let ((b (fx* j 4)) (r (fxshr j 1)) (sel (if (fx= (fxand j 1) 1) 30562 20800)))
+              (let ((b (fx* j 4)) (r (fxshr j 1)) (sel (if (fx= (fxand j 1) 1) (hex "7362") (hex "5140"))))
                 (cg/c-seq
                   (list
                     (cg/c-ra-set "o" 'f32 b (cg/c-binop 'f32 'mul (cg/c-ra-get 'f32 "o" b) (cg/c-var 'f32 "al0")))
@@ -207,8 +216,8 @@
   (def k-kvq-decode-mma-d64 ((is-fp8 bool) (sc-f16 bool)) -> cg/CabiKernel
     (let* ((sc-es (if sc-f16 2 4))
            (name (cat "alien_kvq_decode_" (if is-fp8 "fp8" "int8") "_bf16_" (if sc-f16 "sf16" "sf32") "_mma_d64"))
-           (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688)))
-           (mask (cg/c-lit 'u32 4294967295)) (cl (cg/c-lit 'u32 31)))
+           (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 (hex "FF800000"))))
+           (mask (cg/c-lit 'u32 (hex "FFFFFFFF"))) (cl (cg/c-lit 'u32 31)))
       (cg/with-minnctapersm
         (cg/make-cabikernel
           name (kvq-dec-params) (list 128 1 1) nil
@@ -323,7 +332,7 @@
 
   ;; Emits direct global epilogue (single partition or split-KV) for 2-warp D=128 KV-Quant MMA decode.
   (def- kvq-d128-epilogue () -> (list any)
-    (let ((mask (cg/c-lit 'u32 4294967295)) (cl (cg/c-lit 'u32 31))
+    (let ((mask (cg/c-lit 'u32 (hex "FFFFFFFF"))) (cl (cg/c-lit 'u32 31))
           (out-head
             (lambda ((ho i64)) -> (list any)
               (let ((lr (cg/c-var 'f32 (if (fx= ho 0) "l0" "l1")))
@@ -371,7 +380,7 @@
   (def k-kvq-decode-mma-d128 ((is-fp8 bool) (sc-f16 bool)) -> cg/CabiKernel
     (let* ((sc-es (if sc-f16 2 4))
            (name (cat "alien_kvq_decode_" (if is-fp8 "fp8" "int8") "_bf16_" (if sc-f16 "sf16" "sf32") "_mma_d128"))
-           (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688))))
+           (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 (hex "FF800000")))))
       (cg/with-minnctapersm
         (cg/make-cabikernel
           name (kvq-dec-params) (list 64 1 1) nil
@@ -476,7 +485,7 @@
                   ((null ms) (reverse acc))
                   ((fx< cnt 2)
                    (self self 1 (cdr ms) (cdr bs)
-                         (cons (cg/c-ra-set "s" 'f32 0 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 "s" 0) (cg/c-shfl 'f32 'bfly (cg/c-ra-get 'f32 "s" 0) (cg/c-lit 'u32 (car ms)) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))) acc)))
+                         (cons (cg/c-ra-set "s" 'f32 0 (cg/c-binop 'f32 'add (cg/c-ra-get 'f32 "s" 0) (cg/c-shfl 'f32 'bfly (cg/c-ra-get 'f32 "s" 0) (cg/c-lit 'u32 (car ms)) (cg/c-lit 'u32 31) (cg/c-lit 'u32 (hex "FFFFFFFF"))))) acc)))
                   (t
                    (let* ((half (fx/ cnt 2)) (m (car ms)) (bv (cg/c-var 'bool (car bs)))
                           (step (au/awq-unroll-n half
@@ -486,14 +495,14 @@
                                         (list
                                           (cg/c-let "__snd" 'f32 (cg/c-select 'f32 bv a b))
                                           (cg/c-let "__kp" 'f32 (cg/c-select 'f32 bv b a))
-                                          (cg/c-ra-set "s" 'f32 idx (cg/c-binop 'f32 'add (cg/c-var 'f32 "__kp") (cg/c-shfl 'f32 'bfly (cg/c-var 'f32 "__snd") (cg/c-lit 'u32 m) (cg/c-lit 'u32 31) (cg/c-lit 'u32 4294967295)))))))))))
+                                          (cg/c-ra-set "s" 'f32 idx (cg/c-binop 'f32 'add (cg/c-var 'f32 "__kp") (cg/c-shfl 'f32 'bfly (cg/c-var 'f32 "__snd") (cg/c-lit 'u32 m) (cg/c-lit 'u32 31) (cg/c-lit 'u32 (hex "FFFFFFFF"))))))))))))
                      (self self half (cdr ms) (cdr bs) (cons step acc))))))))
       (cg/c-seq (go go ns masks bits nil))))
 
   ;; Emits one 16-token block step for F32 CUDA-core quantized KV-Quant decode.
   (def- kvq-f32-block-step ((is-fp8 bool) (sc-f16 bool) (d-val i64) (gc i64) (ch i64) (rw i64) (ff i64) (grp i64)) -> (list any)
-    (let ((sc-es (if sc-f16 2 4)) (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688)))
-          (mask (cg/c-lit 'u32 4294967295)) (cl (cg/c-lit 'u32 31)))
+    (let ((sc-es (if sc-f16 2 4)) (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 (hex "FF800000"))))
+          (mask (cg/c-lit 'u32 (hex "FFFFFFFF"))) (cl (cg/c-lit 'u32 31)))
       (cg/c-seq
         (list
           (cg/c-let "phys" 'u32 (cg/c-cast 'u32 'i32 (cg/c-binop 'i32 'min (cg/c-binop 'i32 'max (cg/c-var 'i32 "physn") (cg/c-lit 'i32 0)) (cg/c-cast 'i32 'u32 (cg/c-var 'u32 "nbm1")))))
@@ -602,8 +611,8 @@
     (let* ((ch (fx/ d-val 16)) (rw (fx/ ch 4)) (ns (fx* 8 gc))
            (ff (if (fx>= gc 2) (fx/ gc 2) 1)) (grp (fx/ 16 gc)) (alw (if (fx< gc 4) 4 gc))
            (name (cat "alien_kvq_decode_" (if is-fp8 "fp8" "int8") "_f32_" (if sc-f16 "sf16" "sf32") "_d" (str d-val) "_g" (str gc)))
-           (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 4286578688)))
-           (mask (cg/c-lit 'u32 4294967295)) (cl (cg/c-lit 'u32 31)))
+           (ninf (cg/c-bitcast 'f32 'u32 (cg/c-lit 'u32 (hex "FF800000"))))
+           (mask (cg/c-lit 'u32 (hex "FFFFFFFF"))) (cl (cg/c-lit 'u32 31)))
       (cg/with-minnctapersm
         (cg/make-cabikernel
           name (kvq-dec-params) (list 128 1 1) nil

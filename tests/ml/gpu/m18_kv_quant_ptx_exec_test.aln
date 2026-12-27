@@ -1,0 +1,212 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir tests/ml/gpu
+;;; tests/ml/gpu/m18_kv_quant_ptx_exec_test.aln -- int8 and fp8 KV caches against a BF16 cache, without a GPU.
+;;;
+;;; Runs the emitted PTX on the CPU (ml_gpu_ptx_exec) as a server does: write the keys and values of a prompt, append one
+;;; token (l3_rope_kv_write_*), then decode it. Covers the 8 kernels alien_kvq_decode_{int8,fp8}_bf16_{sf16,sf32}_mma_d{64,128}
+;;; with two sequences of different length in one batch, scattered blocks and several context lengths.
+;;; The BF16 decode must agree with a plain softmax attention, and the quantized decode with the BF16 one, by cosine and by
+;;; relative L2 error in each of the 8 output columns that the unpacking treats alike, because a fault there can leave the
+;;; other columns right.
+;;; Not checked: the F32 decode kernels, split-KV partitions, sliding windows, data races.
+;;;
+;;; Regression: from 2026-12-22 on, two wrong constants corrupted all int8 output, and columns 3 and 7 of every 8 with fp8.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/kernels --lib-dir tests/ml/gpu tests/ml/gpu/m18_kv_quant_ptx_exec_test.aln
+
+(import emit_kv_quant :as kq)
+(import emit_llama3 :as l3)
+(import emit_paged_attn :as pa)
+(import f32_math :as fm)
+(import ml_gpu_ptx_exec :as px)
+
+;; ---- inputs ----
+
+;; Shape shared by all launches: sequences, query heads, KV heads, block-table width, blocks. Block 0 stays unused.
+(def- seqs () -> i64 2)
+(def- hq () -> i64 8)
+(def- hkv () -> i64 2)
+(def- mbps () -> i64 4)
+(def- nblocks () -> i64 9)
+
+;; Value 0 to 511 from a hash of (seed, i).
+(def- hash ((seed i64) (i i64)) -> i64 (fxmod (fxshr (fxand (fx* (fx+ (fx* seed 7919) (fx+ i 1)) 2654435761) 4294967295) 9) 511))
+;; Value -2 to 2. Each run of 128 values has its own magnitude, up to 4 times smaller, so that the scales of tokens differ.
+(def- noise ((seed i64) (i i64)) -> f64
+  (f64/ (f64 (fx- (hash seed i) 255)) (nth (fxmod (hash (fx+ seed 50) (fxshr i 7)) 3) '(128.0 256.0 512.0))))
+;; The same rounded to bf16, as bits.
+(def- noise-bf ((seed i64) (i i64)) -> i64 (px/bf16-round (px/bits-of (noise seed i))))
+(def- bf-val ((h i64)) -> f64 (px/f32-of (fxshl h 16)))
+;; Pool slot of token pos of a sequence: sequence 0 has blocks 1 3 5 7, sequence 1 has 2 4 6 8.
+(def- slot-of ((sq i64) (pos i64)) -> i64 (fx+ (fx* 16 (fx+ (fx+ 1 sq) (fx* 2 (fxshr pos 4)))) (fxand pos 15)))
+
+;; Head dimension, prompt length of sequence 0, cache type ('bf16, 'int8 or 'fp8) and whether scales are f16.
+(struct Run (d i64) (len i64) (kind sym) (f16 bool))
+;; Prompt length of a sequence. Sequence 1 is 4 tokens shorter, so that a kernel that reads the length of the wrong sequence
+;; fails. Its cache still gets run-len tokens: the appended token replaces the first extra one, decode must ignore the rest.
+(def- len-of ((r Run) (sq i64)) -> i64 (fx- (run-len r) (fx* 4 sq)))
+
+;; Key (seed 1) or value (seed 2) of token pos: from the prompt, or from the appended token (after the queries in qkv).
+(def- kv-at ((r Run) (seed i64) (sq i64) (pos i64) (h i64) (c i64)) -> f64
+  (let ((d (run-d r)))
+    (bf-val
+      (if (fx< pos (len-of r sq)) (noise-bf seed (fx+ c (fx* d (fx+ h (fx* (hkv) (fx+ pos (fx* sq (run-len r))))))))
+        (noise-bf 3 (fx+ c (fx* d (fx+ (fx+ (hq) (fx+ h (fx* (hkv) (fx- seed 1)))) (fx* sq (fx+ (hq) (fx* 2 (hkv))))))))))))
+(def- q-at ((r Run) (sq i64) (h i64) (c i64)) -> f64 (bf-val (noise-bf 3 (fx+ c (fx* (run-d r) (fx+ h (fx* sq (fx+ (hq) (fx* 2 (hkv))))))))))
+
+;; ---- memory ----
+
+;; Writes words from start word at on: two bf16 of a seed each, the slots of the first per tokens of each sequence, one word x.
+(def- put-bf ((c px/Mach) (v !i64-vec) (at i64) (seed i64) (i i64) (n i64)) -> !i64-vec
+  (if (fx= i n) v (put-bf c (px/poke c v (fx+ at i) (fxor (fxshl (noise-bf seed (fx+ (fx* 2 i) 1)) 16) (noise-bf seed (fx* 2 i)))) at seed (fx+ i 1) n)))
+(def- put-slots ((c px/Mach) (v !i64-vec) (at i64) (per i64) (i i64)) -> !i64-vec
+  (if (fx= i (fx* per (seqs))) v (put-slots c (px/poke c v (fx+ at i) (slot-of (fx/ i per) (fxmod i per))) at per (fx+ i 1))))
+(def- put-same ((c px/Mach) (v !i64-vec) (at i64) (x i64) (n i64)) -> !i64-vec (if (fx= n 0) v (put-same c (px/poke c v at x) (fx+ at 1) x (fx- n 1))))
+(def- put-table ((c px/Mach) (v !i64-vec) (at i64) (i i64)) -> !i64-vec
+  (if (fx= i (fx* (seqs) (mbps))) v (put-table c (px/poke c v (fx+ at i) (fxshr (slot-of (fx/ i (mbps)) (fx* 16 (fxmod i (mbps)))) 4)) at (fx+ i 1))))
+;; Writes list xs to memory, and reads n words into a list.
+(def- put-words ((c px/Mach) (v !i64-vec) (at i64) (xs (list i64))) -> !i64-vec (if (null xs) v (put-words c (px/poke c v at (car xs)) (fx+ at 1) (cdr xs))))
+(def- get-words ((c px/Mach) (v &i64-vec) (at i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (get-words c v at (fx- n 1) (cons (px/peek c v (fx+ at (fx- n 1))) acc))))
+;; Writes several buffers: (start . words) pairs.
+(def- put-bufs ((c px/Mach) (v !i64-vec) (bs (list any))) -> !i64-vec (if (null bs) v (put-bufs c (put-words c v (car (car bs)) (cdr (car bs))) (cdr bs))))
+;; Contents of consecutive buffers with the given word counts.
+(def- get-bufs ((c px/Mach) (v &i64-vec) (starts (list i64)) (ns (list i64))) -> (list any)
+  (if (null ns) nil (cons (get-words c v (car starts) (car ns) nil) (get-bufs c v (cdr starts) (cdr ns)))))
+
+;; ---- launches ----
+
+(def- buf ((n i64)) -> any (cons 'buf n))
+(def- val ((n i64)) -> any (cons 'val n))
+(def- vals ((ns (list i64))) -> (list any) (if (null ns) nil (cons (val (car ns)) (vals (cdr ns)))))
+(def- bufs ((ns (list i64))) -> (list any) (if (null ns) nil (cons (buf (car ns)) (bufs (cdr ns)))))
+(def- zeros ((n i64) (acc (list i64))) -> (list i64) (if (fx= n 0) acc (zeros (fx- n 1) (cons 0 acc))))
+(def- quant? ((r Run)) -> bool (not (eq (run-kind r) 'bf16)))
+(def- slots () -> i64 (fx* 16 (nblocks)))
+
+;; Word counts of the cache: keys and values, then for a quantized cache the two scale buffers.
+(def- cache-sizes ((r Run)) -> (list i64)
+  (let* ((n (fx* (slots) (hkv))) (kv (fx/ (fx* n (run-d r)) (if (quant? r) 4 2))) (sc (if (run-f16 r) (fx/ n 2) n)))
+    (if (quant? r) (list kv kv sc sc) (list kv kv))))
+;; List without its first n elements.
+(def- rest-from ((n i64) (xs (list any))) -> (list any) (if (fx= n 0) xs (rest-from (fx- n 1) (cdr xs))))
+;; Pairs start words with contents.
+(def- zip ((a (list i64)) (b (list any))) -> (list any) (if (null b) nil (cons (cons (car a) (car b)) (zip (cdr a) (cdr b)))))
+;; Raises when a launch made a bad access.
+(def- no-fault! ((what str) (c px/Mach) (v &i64-vec)) -> bool
+  (let ((f (px/fault-of c v))) (if (null f) t (error (cat what ": " f)))))
+(def- type-name ((r Run)) -> str (case (run-kind r) (bf16 "bf16") (int8 "int8") (else "fp8")))
+
+;; Writes the prompt of both sequences to an empty cache and returns the cache.
+(def- write-prompt ((ptx str) (r Run)) -> (list any)
+  (let* ((d (run-d r)) (tt (fx* (seqs) (run-len r))) (rows (fx* tt (hkv))) (kv (fx/ (fx* rows d) 2)) (cs (cache-sizes r))
+         (name (if (quant? r) (cat "alien_paged_kv_write_" (type-name r) "_d" (str d)) "alien_paged_kv_write")) (threads (if (quant? r) 128 256))
+         (c (px/make-machine ptx name threads
+              (append (bufs (list kv kv)) (append (bufs cs) (cons (buf tt) (vals (if (quant? r) (list tt (hkv) 16 (slots) 1 (if (run-f16 r) 1 0)) (list tt (hkv) (fx/ d 8) 16 (slots)))))))))
+         (at (px/mach-starts c)) (nx (if (quant? r) (fxshr (fx+ rows 3) 2) (fxshr (fx+ (fx* rows (fx/ d 8)) 255) 8)))
+         ((v0 !i64-vec) (put-bf c (put-bf c (px/make-state c) (nth 0 at) 1 0 kv) (nth 1 at) 2 0 kv))
+         ((v1 !i64-vec) (px/run-grid c (put-slots c v0 (nth (fx+ 2 (length cs)) at) (run-len r) 0) threads nx 1 nil)))
+    (no-fault! name c v1)
+    (get-bufs c v1 (rest-from 2 at) cs)))
+
+;; Appends one token to both sequences. Returns its queries and the cache. The rotation is the identity.
+(def- append-token ((ptx str) (r Run) (cache (list any))) -> (list any)
+  (let* ((d (run-d r)) (heads (fx+ (hq) (fx* 2 (hkv)))) (nq (fx/ (fx* (seqs) (fx* (hq) d)) 2)) (nqkv (fx/ (fx* (seqs) (fx* heads d)) 2)) (nt (fx/ (fx* (seqs) d) 2)) (cs (cache-sizes r))
+         (name (cat "l3_rope_kv_write_" (type-name r)))
+         (c (px/make-machine ptx name 128
+              (append (bufs (append (list nqkv nt nt (seqs) nq) cs)) (vals (append (list (seqs) (hq) (hkv) d 16 (slots)) (if (quant? r) (list (if (run-f16 r) 1 0)) nil))))))
+         (at (px/mach-starts c))
+         ((v0 !i64-vec) (put-same c (put-bf c (px/make-state c) (nth 0 at) 3 0 nqkv) (nth 1 at) (px/bits-of 1.0) nt))
+         ((v1 !i64-vec) (put-bufs c (put-words c v0 (nth 3 at) (list (slot-of 0 (len-of r 0)) (slot-of 1 (len-of r 1)))) (zip (rest-from 5 at) cache)))
+         ((v2 !i64-vec) (px/run-grid c v1 128 (fxshr (fx* (seqs) heads) 2) 1 nil)))
+    (no-fault! name c v2)
+    (get-bufs c v2 (rest-from 4 at) (cons nq cs))))
+
+;; Decodes one token per sequence and returns the output words. The output starts as NaN.
+(def- decode ((ptx str) (r Run) (qc (list any))) -> (list i64)
+  (let* ((d (run-d r)) (no (fx/ (fx* (seqs) (fx* (hq) d)) 2)) (threads (if (fx= d 128) 64 128)) (cs (cache-sizes r)) (nc (length cs))
+         (name (if (quant? r) (cat "alien_kvq_decode_" (type-name r) (if (run-f16 r) "_bf16_sf16_mma_d" "_bf16_sf32_mma_d") (str d)) (cat "alien_paged_attn_decode_bf16_mma_d" (str d))))
+         (sl2 (px/bits-of (f64/ 1.4426950408889634 (f64sqrt (f64 d)))))
+         (c (px/make-machine ptx name threads
+              (append (bufs (append (list no no) (append cs (list (fx* (seqs) (mbps)) (seqs) 0 0 0))))
+                      (vals (append (list (hq) (hkv) (fx/ (hq) (hkv)) 1 (mbps) (nblocks) (mbps) 1) (if (quant? r) (list 0 sl2) (list sl2)))))))
+         (at (px/mach-starts c))
+         ((v0 !i64-vec) (put-table c (put-same c (px/make-state c) (nth 0 at) 2143322048 no) (nth (fx+ 2 nc) at) 0))
+         ((v1 !i64-vec) (put-bufs c (put-words c v0 (nth (fx+ 3 nc) at) (list (fx+ (len-of r 0) 1) (fx+ (len-of r 1) 1))) (zip (cdr at) qc)))
+         ((v2 !i64-vec) (px/run-grid3 c v1 threads 1 (hkv) (seqs) nil)))
+    (no-fault! name c v2)
+    (get-words c v2 (nth 0 at) no nil)))
+
+;; ---- comparison ----
+
+;; Plain attention: the scaled score of one token, its exponential, then the weighted mean of column c of the values.
+(def- score ((r Run) (sq i64) (h i64) (pos i64) (c i64) (acc f64)) -> f64
+  (if (fx= c (run-d r)) (f64/ acc (f64sqrt (f64 (run-d r))))
+    (score r sq h pos (fx+ c 1) (f64+ acc (f64* (q-at r sq h c) (kv-at r 1 sq pos (fx/ h (fx/ (hq) (hkv))) c))))))
+(def- weights ((r Run) (sq i64) (h i64) (pos i64)) -> (list f64)
+  (if (fx> pos (len-of r sq)) nil (cons (fm/exp2f (f64* 1.4426950408889634 (score r sq h pos 0 0.0))) (weights r sq h (fx+ pos 1)))))
+(def- mean ((r Run) (ws (list f64)) (sq i64) (h i64) (c i64) (pos i64) (num f64) (den f64)) -> f64
+  (if (null ws) (f64/ num den)
+    (mean r (cdr ws) sq h c (fx+ pos 1) (f64+ num (f64* (car ws) (kv-at r 2 sq pos (fx/ h (fx/ (hq) (hkv))) c))) (f64+ den (car ws)))))
+;; Plain attention of one row, and of all rows.
+(def- plain-row ((r Run) (ws (list f64)) (sq i64) (h i64) (c i64)) -> (list f64)
+  (if (fx= c (run-d r)) nil (cons (mean r ws sq h c 0 0.0 0.0) (plain-row r ws sq h (fx+ c 1)))))
+(def- plain ((r Run) (row i64)) -> (list f64)
+  (if (fx= row (fx* (seqs) (hq))) nil
+    (let ((sq (fx/ row (hq))) (h (fxmod row (hq)))) (append (plain-row r (weights r sq h 0) sq h 0) (plain r (fx+ row 1))))))
+;; Values of packed bf16 words.
+(def- unpack ((ws (list i64))) -> (list f64)
+  (if (null ws) nil (cons (bf-val (fxand (car ws) 65535)) (cons (bf-val (fxshr (car ws) 16)) (unpack (cdr ws))))))
+
+;; Cosine over the elements i with i % 8 = col.
+(def- cosine ((a (list f64)) (b (list f64)) (i i64) (col i64) (ab f64) (aa f64) (bb f64)) -> f64
+  (cond ((null a) (f64/ ab (f64sqrt (f64* aa bb))))
+        ((not (fx= (fxand i 7) col)) (cosine (cdr a) (cdr b) (fx+ i 1) col ab aa bb))
+        (t (let ((x (car a)) (y (car b))) (cosine (cdr a) (cdr b) (fx+ i 1) col (f64+ ab (f64* x y)) (f64+ aa (f64* x x)) (f64+ bb (f64* y y)))))))
+;; Relative L2 error of b against a over the same elements.
+(def- rel-error ((a (list f64)) (b (list f64)) (i i64) (col i64) (dd f64) (aa f64)) -> f64
+  (cond ((null a) (f64sqrt (f64/ dd aa)))
+        ((not (fx= (fxand i 7) col)) (rel-error (cdr a) (cdr b) (fx+ i 1) col dd aa))
+        (t (let* ((x (car a)) (d (f64- x (car b)))) (rel-error (cdr a) (cdr b) (fx+ i 1) col (f64+ dd (f64* d d)) (f64+ aa (f64* x x)))))))
+;; Columns 0 to 7 whose cosine is not above low or whose relative error is not below high, as text.
+(def- bad-columns ((a (list f64)) (b (list f64)) (low f64) (high f64) (col i64)) -> str
+  (if (fx= col 8) ""
+    (let ((x (cosine a b 0 col 0.0 0.0 0.0)) (e (rel-error a b 0 col 0.0 0.0)))
+      (cat (if (and (f64> x low) (f64< e high)) "" (cat " column " (str col) " mod 8: cosine " (str x) ", relative error " (str e)))
+           (bad-columns a b low high (fx+ col 1))))))
+
+;; ---- cases ----
+
+;; PTX texts: the BF16 cache, the quantized cache, the appended token, and the decode kernels of both head dimensions.
+(struct Ptx (pa str) (kq str) (l3 str))
+
+;; Text of an emitter result.
+(def- text ((r (pair sym any))) -> str (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+(def- decode-ptx ((r Run)) -> str
+  (let ((i (if (fx= (run-d r) 128) 1 0)))
+    (text (if (quant? r) (kq/emit-kv-quant-dec-result (fx+ i (fx+ (if (run-f16 r) 2 0) (if (eq (run-kind r) 'fp8) 4 0)))) (pa/emit-paged-attn-dec-result (fx+ 11 (fx* 4 i)))))))
+;; Output of prompt, append and decode.
+(def- output ((p Ptx) (r Run)) -> (list f64)
+  (unpack (decode (decode-ptx r) r (append-token (ptx-l3 p) r (write-prompt (if (quant? r) (ptx-kq p) (ptx-pa p)) r)))))
+;; Prints a failure. Returns 1 when columns are wrong, else 0.
+(def- report! ((what str) (r Run) (bad str)) -> i64 !io
+  (if (equal bad "") 0 (progn (print (cat "  FAIL " what " d" (str (run-d r)) " prompt " (str (run-len r)) (if (run-f16 r) " f16 scales:" " f32 scales:") bad)) 1)))
+
+;; Checks int8 and fp8 with both scale types against the BF16 output.
+(def- check-quant! ((p Ptx) (rs (list Run)) (ref (list f64)) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let ((r (car rs)))
+      (check-quant! p (cdr rs) ref (fx+ bad (report! (type-name r) r (let ((int8 (eq (run-kind r) 'int8))) (bad-columns ref (output p r) (if int8 0.9999 0.998) (if int8 0.015 0.06) 0))))))))
+;; Checks every case (d . prompt length).
+(def- check! ((p Ptx) (cs (list any)) (bad i64)) -> i64 !io
+  (if (null cs) bad
+    (let* ((d (car (car cs))) (n (cdr (car cs))) (r (make-run d n 'bf16 nil)) (ref (output p r)) (b0 (report! "bf16" r (bad-columns (plain r 0) ref 0.99999 0.005 0))))
+      (check! p (cdr cs) (check-quant! p (list (make-run d n 'int8 t) (make-run d n 'int8 nil) (make-run d n 'fp8 t) (make-run d n 'fp8 nil)) ref (fx+ bad b0))))))
+
+;; Prompts of sequence 0 that end inside a block, just before and at its end, and in the second block.
+(def xa-cli-main () -> i64 !io
+  (let* ((cs (list (cons 64 5) (cons 128 5) (cons 64 15) (cons 128 16) (cons 64 21) (cons 128 21)))
+         (bad (check! (make-ptx (pa/emit-paged-attn-ptx) (kq/emit-kv-quant-ptx) (l3/emit-llama3-ptx)) cs 0)))
+    (if (fx= bad 0)
+      (progn (print (cat "KV quant PTX: 8 kernels, " (str (fx* 4 (length cs))) " int8 and fp8 runs agree with a BF16 cache")) (print "M18_KV_QUANT_PTX_EXEC_ALL_PASSED") 0)
+      (error (cat "m18_kv_quant_ptx_exec_test: " (str bad) " of " (str (fx* 5 (length cs))) " runs are wrong")))))

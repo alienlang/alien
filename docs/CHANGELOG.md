@@ -773,6 +773,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   stays byte-identical, libpng warnings now fail fixture building, and the build checks every lowered C declaration
   against the pinned headers in both the scored and sanitized flavors.
 - The native-codegen oracle and the ARM64 struct/vector parity driver now run in Pure Alien on the shared Touch ABI table, with byte-identical ATOB traces and a small freestanding C kernel left for startup and syscalls. Benchmark size, link-time and runtime rows now use app-only hosts and turn drivers of equal scope in every language, rather than the oracle or a generated parity main. Their next published numbers will therefore be smaller because the method changed, not because the app code improved.
+- **Fixed: attention over int8 and fp8 KV caches.** The BF16 decode kernels behind `PAGED_ATTN_DECODE_INT8` and
+  `PAGED_ATTN_DECODE_FP8` unpacked cached values wrongly. Attention output could be wrong from the first affected decode
+  on, which could change generated tokens.
+  - Wrong since `75a95ce51f` (2026-12-22), for single requests and batches: all int8 output, and with fp8 output
+    columns 3 and 7 of every 8.
+  - Affected: Llama-3 serving (`llama3_serve`) and W8A8 serving with an int8 or fp8 KV cache, AWQ and GPTQ serving with an
+    fp8 KV cache, and the Llama-3 tensor-parallel engine (`LLAMA3_INIT`) with `kv=int8` or `kv=fp8`.
+  - Prefill is not affected in the servers, but it is in the tensor-parallel engine, which runs prompts through the same
+    kernels.
+  - Not affected: BF16 KV caches, the kernels that write the cache, and F32 queries.
+  - A new CPU test writes a prompt, appends a token and decodes it with the emitted PTX, and compares int8 and fp8 with a
+    BF16 cache.
 - **Fixed: correct weight group addressing in the W4 GEMM kernels.** For every group of 128 columns, `l3_w4_gemm_m16`,
   `m32`, `m64`, `m64_fast` and `sk_m64_fast` read weight group 0 of the next 8 rows and scale 0 of the next row.
   - Wrong since `1591ee2ebb` (2026-12-21), in every launch of these kernels: `L3_W4_GEMM` and the Llama-3 tensor-parallel
