@@ -1,0 +1,332 @@
+#!/usr/bin/env alien-run
+;; Differential and mutation checks for capstone_ktest/kcapstone_w1w2_leaves.aln, the Typed Alien-S
+;; module that plans every Wave-1 and Wave-2 Capstone test action.
+;;   1. The module is built with --alien-s --verify-ir for x86-64 and AArch64, then the MIR dump and
+;;      object of each target go through alien-ir-verify --strict-unpriv on their own. The compiler
+;;      has no --strict-unpriv flag of its own, because --verify-ir already runs that policy.
+;;   2. A C harness written from the branches of the executors this module replaced compares the
+;;      effect and all twelve descriptor words for every action, sub-operation and argument shape,
+;;      plus trap frames, timer state, atomics, the ring fill and the consent-table scan. The test
+;;      renders its ABI numbers from kabi_*.aln, so a leaf that drifts from the kernel layout fails.
+;;   3. Ten planted faults must each compile cleanly and then fail the harness.
+;; Usage: build/alien-run --lib-dir lib examples/alien_os/unified_x64/test_kcapstone_w1w2_leaves.aln
+
+(import sh :as sh)
+(import str :as s)
+(import kabi_pins :as pins)
+(import kabi_spec :as abi)
+
+;; Prints one check result.
+(def- check ((name str) (ok bool) (why str)) -> bool !io
+  (progn (if ok (print (cat "[PASS] " name)) (print-err (cat "[FAIL] " name ": " why))) ok))
+
+;; Runs a bounded command; returns #(rc stdout stderr).
+(def- run ((argv (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 120 nil argv ""))
+
+;; Value of ABI pin `name`, or a marker no C compiler accepts when the pin is gone.
+(def- pin ((rows (list (list any))) (name str)) -> str
+  (cond ((null rows) "MISSING_PIN")
+        ((equal (car (car rows)) name) (str (nth 1 (car rows))))
+        (t (pin (cdr rows) name))))
+
+;; Renders one `#define` per (macro key) row, taking values from `f`.
+(def- defines ((rows (list (list str))) (f (fn (str) str)) (acc str)) -> str
+  (if (null rows) acc
+    (defines (cdr rows) f
+      (cat acc "#define " (car (car rows)) " " (funcall f (nth 1 (car rows))) "\n"))))
+
+;; The struct sizes, field offsets and constants the leaves spell, taken from the ABI tables.
+(def- abi-h () -> str
+  (let ((idx (abi/leaf-layout-index))
+        (rows (append (pins/shared-pins) (pins/kernel-pins))))
+    (cat (defines '(("K_W1_SIZE" "kt_w1_ctx") ("K_W1_TEXT" "kt_w1_ctx.str_buf") ("K_W1_RING" "kt_w1_ctx.ring")
+                    ("K_W1_ENT" "kt_w1_ctx.ent") ("K_W1_BUF" "kt_w1_ctx.buf") ("K_W2_SIZE" "kt_w2_ctx")
+                    ("K_W2_TEXT" "kt_w2_ctx.str_buf") ("K_W2_PL" "kt_w2_ctx.pl") ("K_DOM" "dom")
+                    ("K_DOM_SVC_READY" "dom.svc_ready") ("K_DOM_READY_VER" "dom.ready_ver")
+                    ("K_DOM_ACTIVE" "dom.active_syscalls") ("K_DOM_INP_RESTARTED" "dom.inp_restarted")
+                    ("K_DOM_INP_DEADLINE" "dom.inp_deadline_ns") ("K_KCS_SIZE" "kcap_state")
+                    ("K_KCS_HEALTH" "kcap_state.health_state") ("K_PERCPU_TIMER_ON" "percpu.timer_on")
+                    ("K_PERCPU_STOPPED" "percpu.stopped"))
+                  (lambda ((k str)) (get-or idx k "MISSING_LAYOUT")) "")
+         (defines '(("K_ST_LEN" "ST_LEN") ("K_ST_STOP" "ST_STOP") ("K_F_R10" "F_R10") ("K_F_R8" "F_R8")
+                    ("K_F_RDI" "F_RDI") ("K_F_RSI" "F_RSI") ("K_F_RDX" "F_RDX") ("K_F_RAX" "F_RAX")
+                    ("K_F_RIP" "F_RIP") ("K_CAP_SELF" "CAP_SELF") ("K_CAP_INP" "CAP_INP")
+                    ("K_CAP_FLOOR" "CAP_FLOOR") ("K_CAP_GPU" "CAP_GPU")
+                    ("K_FLOOR_OP_ADVANCE" "FLOOR_OP_ADVANCE") ("K_G_DMA_GPU_FB" "G_DMA_GPU_FB")
+                    ("K_G_DMA_GPU_OVL" "G_DMA_GPU_OVL") ("K_VGPU_W" "VGPU_W")
+                    ("K_VGPU_CLIENT_H" "VGPU_CLIENT_H") ("K_VGPU_OVL_H" "VGPU_OVL_H")
+                    ("K_OBJ_CONSENT" "OBJ_CONSENT") ("K_AOS_R_USE" "AOS_R_USE")
+                    ("K_CAP32_FLAG_LIVE" "CAP32_FLAG_LIVE") ("K_CAP32_FLAG_ONESHOT" "CAP32_FLAG_ONESHOT"))
+                  (lambda ((k str)) (pin rows k)) ""))))
+
+;; Source of the module under test.
+(def- leaf-src () -> str "examples/alien_os/unified_x64/capstone_ktest/kcapstone_w1w2_leaves.aln")
+
+;; Builds one target with --verify-ir, then verifies its MIR and object again under --strict-unpriv.
+(def- build-target ((work str) (target str) (stem str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((obj (cat work "/" stem ".o")) (mir (cat work "/" stem ".mir"))
+         (b (run (list "build/alien" "--alien-s" "--verify-ir" "--target" target "-Os"
+                       "--file" (leaf-src) "--out-obj" obj "--emit-mir" mir)))
+         (v (if (fx= (at b 0) 0)
+              (run (list "build/alien-ir-verify" "--strict-unpriv" "--target" target
+                         "--air-file" mir "--obj-file" obj))
+              b)))
+    (check (cat "W1/W2 leaves: --alien-s --verify-ir and standalone --strict-unpriv (" target ")")
+      (and (fx= (at b 0) 0) (fx= (at v 0) 0) (s/contains (at v 1) "IR-VERIFY PASS"))
+      (cat (at b 1) (at b 2) (at v 1) (at v 2)))))
+
+;; Compiles the harness against `obj` and runs it; returns #(rc stdout stderr).
+(def- harness-run ((work str) (cc str) (obj str) (exe str)) -> (vec any) (!fs-ro !fs !exec)
+  (let ((l (run (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I" work
+                      (cat work "/h.c") obj "-o" exe))))
+    (if (fx= (at l 0) 0) (run (list exe)) l)))
+
+;; Planted faults: (name exact source text replacement). Each one changes a decision the kernel
+;; tests rely on, so the harness has to catch it rather than the compiler.
+(def- mutants () -> (list (list str))
+  '(("receive frame RIP" "4194306" "4194307")
+    ("client framebuffer height" "(if (= client 1) 168 32)" "(if (= client 1) 169 32)")
+    ("consent flags offset" "(* s 32) 26" "(* s 32) 24")
+    ("timer stop word" "(atomic-store-rel-u64! st 6144 1)" "(atomic-store-rel-u64! st 6144 0)")
+    ("svc_ready offset" "(return (if (< o 0) 0 (atomic-load-u32 doms (+ o 392))))))"
+     "(return (if (< o 0) 0 (atomic-load-u32 doms (+ o 396))))))")
+    ("ticket expiry rewrite" "(put-u64! ctx 48 1)" "(put-u64! ctx 48 2)")
+    ("minted object" "(+ 16 a4)" "(+ 15 a4)")
+    ("Cap32 permit lock" "(u>= a0 7)" "(u>= a0 8)")
+    ("spawn slot shift" "(shr handle 52)" "(shr handle 51)")
+    ("RPC page marker" "(= a2 4096)" "(= a2 4097)")))
+
+;; One mutant must be present in the source, compile with --verify-ir, and fail the harness.
+(def- mutant-dies ((work str) (cc str) (src str) (m (list str)) (n i64)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((stem (cat work "/m" (str n))) (from (nth 1 m))
+         (_ (write-file (cat stem ".aln") (s/replace-all src from (nth 2 m))))
+         (b (run (list "build/alien" "--alien-s" "--verify-ir" "--target" "x86-64-none" "-Os"
+                       "--file" (cat stem ".aln") "--out-obj" (cat stem ".o"))))
+         (r (if (fx= (at b 0) 0) (harness-run work cc (cat stem ".o") (cat stem ".exe")) b)))
+    (check (cat "planted fault killed: " (car m))
+      (and (fx>= (string-find src from 0) 0) (fx= (at b 0) 0) (not (fx= (at r 0) 0))
+           (s/contains (at r 1) "KCAPSTONE-W1W2-DIFF:"))
+      (cat "build rc=" (str (at b 0)) " harness rc=" (str (at r 0)) " " (at b 2) (at r 1) (at r 2)))))
+
+;; Runs every mutant in turn and counts the kills.
+(def- mutants-loop ((work str) (cc str) (src str) (ms (list (list str))) (n i64) (k i64)) -> i64 (!fs-ro !fs !exec !io)
+  (if (null ms) k
+    (mutants-loop work cc src (cdr ms) (fx+ n 1)
+      (if (mutant-dies work cc src (car ms) n) (fx+ k 1) k))))
+
+;; Minimal C-ABI caller: the reference decisions and the buffers a hosted check can observe.
+(def- harness-c () -> str
+  (cat
+       "#include <stdint.h>\n"
+       "#include <stdio.h>\n"
+       "#include <string.h>\n"
+       "#include \"kt_abi.h\"\n"
+       "typedef int64_t i64; typedef uint64_t u64; typedef uint32_t u32; typedef uint8_t u8;\n"
+       "i64 kt_w1w2_ctx_init(void*,i64,i64);\n"
+       "i64 kt_w1w2_ms_cycles(i64,i64);\n"
+       "i64 kt_w1w2_spawn_slot(i64);\n"
+       "i64 kt_w1w2_svc_ready(void*,i64,i64);\n"
+       "i64 kt_w1w2_timer_state(void*,i64,void*,i64,i64,i64,i64);\n"
+       "i64 kt_w1w2_frame_pack(void*,i64,i64,i64,i64,i64,i64);\n"
+       "i64 kt_w1w2_frame_get(const void*,i64,i64);\n"
+       "i64 kt_w1w2_plan(i64,i64,void*,i64,void*,i64);\n"
+       "i64 kt_w1w2_atomic(void*,i64,void*,i64,void*,i64,const void*,i64);\n"
+       "i64 kt_w1w2_ring_entry(void*,i64,i64);\n"
+       "i64 kt_w1w2_consent_next(const void*,i64,i64,void*,i64);\n"
+       "i64 kt_w1w2_inp_arm_finish(void*,i64,i64,i64);\n"
+       "static u64 cases, bad;\n"
+       "#define CHECK(c) do { ++cases; if (!(c)) { if (bad < 8) printf(\"bad %s:%d\\n\", __FILE__, __LINE__); ++bad; } } while (0)\n"
+       "static void put64(u8*p,u64 o,u64 v){memcpy(p+o,&v,8);}\n"
+       "static u64 get64(const u8*p,u64 o){u64 v;memcpy(&v,p+o,8);return v;}\n"
+       "static void put32(u8*p,u64 o,u32 v){memcpy(p+o,&v,4);}\n"
+       "static u32 get32(const u8*p,u64 o){u32 v;memcpy(&v,p+o,4);return v;}\n"
+       "/* Reference for the decisions the old C executors made, written from their branches. It writes the\n"
+       " * documented descriptor so the two can be compared word for word, and it takes every ABI number\n"
+       " * from kt_abi.h, which the test renders from kabi_*.aln. */\n"
+       "static i64 ref_plan(int wave, i64 act, u8 *ctx, u64 *d) {\n"
+       "  u64 a[6]; for (int i=0;i<6;i++) a[i]=get64(ctx,48+8*i);\n"
+       "  memset(d,0,96);\n"
+       "  u64 a0=a[0],a1=a[1],a2=a[2],a3=a[3],a4=a[4],a5=a[5];\n"
+       "  if (wave==1) {\n"
+       "    if (act<=2) { if(act==1){d[0]=a0;return 1;} d[0]=act==0; d[3]=K_W1_RING-K_W1_TEXT; return 2; }\n"
+       "    if (act==3) { d[0]=a1==2?1:a1==3?2:0; return 3; }\n"
+       "    if (act==4) { d[0]=(a0==0||a0==2)?a0:a0==1?1:3; return 5; }\n"
+       "    if (act==5) { d[0]=a0;d[1]=a1;d[2]=a2; return 6; }\n"
+       "    if (act==6) { d[0]=a0;d[1]=a1; return 7; }\n"
+       "    if (act==7) { d[0]=a0==0?0:a0==1?1:2; d[1]=a1;d[2]=a2;d[3]=a0==3; return 8; }\n"
+       "    if (act==8) {\n"
+       "      if(a0==0){d[0]=a1;d[1]=a2;d[2]=a3;d[3]=a4;return 9;}\n"
+       "      if(a0==1||a0==2){d[0]=a0==1;d[1]=a1;d[2]=a2;d[3]=a3;d[4]=K_W1_BUF;return 10;}\n"
+       "      d[0]=a1;d[1]=a2;d[2]=a3; return a0==3?11:12; }\n"
+       "    if (act==9) { if(a0){d[0]=a1;return 14;} d[1]=a1;d[2]=a2;d[3]=a3;d[4]=a4;d[5]=a5;d[6]=1; return 13; }\n"
+       "    if (act==10) { d[0]=a0==0?0:a0==1?1:2; d[1]=a1;d[2]=a2; return 15; }\n"
+       "    if (act==11) { if(a0==6){put64(ctx,48,1);put64(ctx,56,a2);put64(ctx,64,a3);d[0]=1;d[1]=a1;} return 16; }\n"
+       "    if (act==12) {\n"
+       "      if(a0==0){d[1]=a1;return 17;} if(a0==1){d[0]=1;d[1]=a1;d[2]=a2;d[3]=a3;return 17;}\n"
+       "      if(a0==2){d[0]=2;return 17;} if(a0==4){d[0]=3;d[1]=a1;return 17;} return 0; }\n"
+       "    if (act==13) {\n"
+       "      if(a0==0){d[0]=a1;d[1]=a2;d[2]=a3;d[3]=a4;d[4]=a5;return 18;}\n"
+       "      if(a0<=2){d[0]=a0==1;d[1]=a1;return 19;}\n"
+       "      if(a0==4){d[0]=a1!=0;d[1]=a2;d[2]=a3|((u64)(16+a4)<<32);d[3]=a5;return 20;}\n"
+       "      if(a0==5){d[1]=a2;d[2]=a3;d[3]=a4;d[4]=a5;d[7]=1;d[8]=16+a1;return 13;}\n"
+       "      if(a0==3){d[0]=1;d[1]=a1;d[2]=K_CAP_FLOOR;d[3]=K_FLOOR_OP_ADVANCE;d[6]=1;return 13;}\n"
+       "      d[0]=a1;d[1]=a2;d[2]=a3;d[3]=a4; return 21; }\n"
+       "    if (act==14) {\n"
+       "      if(a0==6){d[0]=5;return 22;}\n"
+       "      if(a0==0){d[0]=2;d[1]=a1;d[2]=a2;d[3]=a3;d[4]=a4;d[5]=a5;return 13;}\n"
+       "      if(a0==2){d[1]=a1;d[2]=a2;d[3]=a3;d[4]=a4;d[5]=a5;return 22;}\n"
+       "      if(a0==3){d[0]=1;d[1]=a1;return 22;}\n"
+       "      if(a0==4){d[0]=2;d[1]=a1;d[2]=a2;d[3]=a3;return 22;}\n"
+       "      if(a0==5){d[0]=3;d[1]=a1;return 22;}\n"
+       "      d[0]=4;d[1]=a0-1;d[2]=a1;d[3]=a2; return 22; }\n"
+       "    return 0;\n"
+       "  }\n"
+       "  if (act<=1) { if(act==1){d[0]=a0;return 1;} d[0]=1;d[1]=a0!=0;d[2]=a1;d[3]=K_W2_PL-K_W2_TEXT; return 2; }\n"
+       "  if (act==3) {\n"
+       "    if(a0==0||a0==1){d[0]=a0;return 5;} if(a0==2){d[0]=3;return 5;} if(a0==3) return 4;\n"
+       "    d[0]=a0==5?2:0; return 3; }\n"
+       "  if (act==4) { d[0]=a0;d[1]=a1;d[2]=a2==1;d[3]=a2==2;d[4]=a3;d[5]=1; return 6; }\n"
+       "  if (act==5) { d[0]=a0;d[1]=a1; return 7; }\n"
+       "  if (act==6) {\n"
+       "    if(a0==0){d[0]=1;d[1]=a1;d[2]=a2;return 8;} if(a0==1){d[0]=a1;return 23;}\n"
+       "    if(a0==2){d[0]=4;d[1]=a1;return 17;} if(a0==3){d[0]=5;d[1]=a1;d[2]=a2;return 17;} return 24; }\n"
+       "  if (act==7) {\n"
+       "    if(a0==0){d[0]=a1;d[1]=a2;d[2]=a3;d[3]=a4;return 9;}\n"
+       "    d[0]=a0!=1;d[1]=a1;d[2]=a3;d[3]=a4;d[4]=a2;d[5]=a2==4096; return 10; }\n"
+       "  if (act==8) { if(a0){d[0]=a1;return 14;} d[1]=a1;d[2]=a2;d[3]=a3;d[4]=a4;d[5]=a5;d[6]=1; return 13; }\n"
+       "  if (act==9) {\n"
+       "    u64 pb=(a0==1&&a1)?K_G_DMA_GPU_FB:K_G_DMA_GPU_OVL;\n"
+       "    u64 plen=K_VGPU_W*((a0==1&&a1)?K_VGPU_CLIENT_H:K_VGPU_OVL_H)*4;\n"
+       "    if(a0<=1){d[1]=a0;d[2]=pb;d[3]=plen;d[4]=a0?a2:a1;return 25;}\n"
+       "    if(a0==2){d[0]=1;d[1]=pb;d[2]=a1;return 25;}\n"
+       "    if(a0==3){d[0]=2;d[1]=a1;d[2]=K_CAP_GPU;d[3]=a2;d[4]=a3;d[5]=a4;d[6]=a5;return 25;}\n"
+       "    if(a0==4){d[0]=3;return 25;} d[0]=4;d[1]=a1; return 25; }\n"
+       "  if (act==10) {\n"
+       "    d[0]=a0>=7;\n"
+       "    if(a0==8){d[1]=5;return 26;}\n"
+       "    if(a0==0){d[2]=a1;d[3]=a2;d[4]=a3;d[5]=a4;return 26;}\n"
+       "    if(a0==1){d[1]=1;d[2]=a4!=0;d[3]=a1;d[4]=a2;return 26;}\n"
+       "    if(a0==2){d[1]=2;d[2]=a1;d[3]=a2;return 26;}\n"
+       "    if(a0==3){d[1]=3;d[2]=a1;return 26;}\n"
+       "    d[1]=4;d[2]=a0-4;d[3]=a1;d[4]=a2; return 26; }\n"
+       "  if (act==11) { d[0]=a0==0?0:a0==1?1:2; d[1]=a1;d[2]=a2; return 27; }\n"
+       "  return 0;\n"
+       "}\n"
+       "static const u64 A0[]={0,1,2,3,4,5,6,7,8,9,10,4096,(u64)-1};\n"
+       "static const u64 V[6][5]={\n"
+       " {0,0,0,0,0},{1,4096,3,4,5},{2,17,0x40110000,1,0},{3,0,99,2,7},\n"
+       " {14,0x40164000,16,0xdeadbeefULL,1},{(u64)-3,(u64)-1,1ULL<<40,15,0x8000000000000000ULL}};\n"
+       "int main(void){\n"
+       "  static u8 ctx[4096], ref[4096], doms[K_DOM*16], kcs[512], st[K_ST_LEN], pc[1024];\n"
+       "  for(int wave=1;wave<=2;wave++) for(i64 act=-2;act<=17;act++)\n"
+       "    for(unsigned i=0;i<sizeof A0/8;i++) for(int v=0;v<6;v++){\n"
+       "      memset(ctx,0x5a,sizeof ctx); u64 clen=wave==1?K_W1_SIZE:K_W2_SIZE;\n"
+       "      put64(ctx,48,A0[i]); for(int j=0;j<5;j++) put64(ctx,56+8*j,V[v][j]);\n"
+       "      memcpy(ref,ctx,sizeof ctx); u64 d[12],e[12]; memset(d,0xa5,96);\n"
+       "      i64 fx=kt_w1w2_plan(wave,act,ctx,(i64)clen,d,96);\n"
+       "      i64 want=ref_plan(wave,act,ref,e);\n"
+       "      CHECK(fx==want && !memcmp(d,e,96) && !memcmp(ctx,ref,96));\n"
+       "    }\n"
+       "  /* Context, clock and handle helpers. */\n"
+       "  memset(ctx,0xff,512); CHECK(kt_w1w2_ctx_init(ctx,K_W2_SIZE,152)==0);\n"
+       "  CHECK(get64(ctx,8)==152 && get64(ctx,0)==0 && ctx[K_W2_SIZE-1]==0);\n"
+       "  CHECK(kt_w1w2_ctx_init(ctx,95,1)==-1 && kt_w1w2_plan(1,3,ctx,100,ctx,96)==0);\n"
+       "  CHECK(kt_w1w2_ms_cycles(3000,2500000)==7500000000LL && kt_w1w2_ms_cycles(-1,7)==-7);\n"
+       "  for(i64 s=0;s<16;s++) CHECK(kt_w1w2_spawn_slot((s<<52)|12345)==s);\n"
+       "  CHECK(kt_w1w2_spawn_slot(-117)==-1 && kt_w1w2_spawn_slot(0)==0);\n"
+       "  /* Timer state for every CPU count the kernel can boot, plus the guards. */\n"
+       "  for(i64 n=0;n<=8;n++) for(i64 start=0;start<=1;start++){\n"
+       "    memset(st,0xee,sizeof st); memset(pc,0xee,sizeof pc);\n"
+       "    u64 mask=n>1?(((1ULL<<n)-1)&~1ULL):0;\n"
+       "    CHECK(kt_w1w2_timer_state(st,K_ST_LEN,pc,1024,0,n,start)==(i64)(start?mask:0));\n"
+       "    CHECK(get64(st,K_ST_STOP)==0);\n"
+       "    CHECK(kt_w1w2_timer_state(st,K_ST_LEN,pc,1024,1,n,0)==0);\n"
+       "    CHECK(get64(pc,K_PERCPU_STOPPED)==0 && get64(pc,K_PERCPU_TIMER_ON)==1);\n"
+       "    CHECK(kt_w1w2_timer_state(st,K_ST_LEN,pc,1024,2,n,0)==(i64)mask);\n"
+       "    CHECK(get64(st,K_ST_STOP)==1);\n"
+       "  }\n"
+       "  CHECK(kt_w1w2_timer_state(st,100,pc,1024,0,4,1)==-1);\n"
+       "  CHECK(kt_w1w2_timer_state(st,K_ST_LEN,pc,100,0,4,1)==-1);\n"
+       "  /* Trap frames: every word, not only the ones a syscall reads. */\n"
+       "  for(i64 kind=0;kind<=3;kind++){\n"
+       "    u64 fr[24],want[24]; memset(fr,0xff,sizeof fr); memset(want,0,sizeof want);\n"
+       "    CHECK(kt_w1w2_frame_pack(fr,sizeof fr,kind,11,22,33,44)==0);\n"
+       "    if(kind==1){want[K_F_RDI]=K_CAP_SELF;want[K_F_RIP]=0x400002;}\n"
+       "    else if(kind==2){want[K_F_RDI]=K_CAP_INP;want[K_F_RSI]=11;want[K_F_RDX]=1;}\n"
+       "    else {want[K_F_RDI]=11;want[K_F_RSI]=22;want[K_F_RDX]=33;want[K_F_R10]=44;}\n"
+       "    CHECK(!memcmp(fr,want,sizeof fr));\n"
+       "    fr[K_F_RAX]=(u64)-11; fr[K_F_R8]=0x40180000;\n"
+       "    CHECK(kt_w1w2_frame_get(fr,sizeof fr,0)==-11);\n"
+       "    CHECK(kt_w1w2_frame_get(fr,sizeof fr,1)==(i64)want[K_F_RDX]);\n"
+       "    CHECK(kt_w1w2_frame_get(fr,sizeof fr,2)==0x40180000);\n"
+       "    CHECK(kt_w1w2_frame_get(fr,sizeof fr,3)==(i64)want[K_F_R10]);\n"
+       "  }\n"
+       "  { u64 fr[4]; CHECK(kt_w1w2_frame_pack(fr,32,0,1,2,3,4)==-1); CHECK(kt_w1w2_frame_get(fr,32,0)==-1); }\n"
+       "  /* Atomics and ready polling, against the exact words the C __atomic calls touched. */\n"
+       "  for(i64 s=0;s<16;s++){\n"
+       "    memset(doms,0,sizeof doms); memset(kcs,0,sizeof kcs); memset(ctx,0,512);\n"
+       "    u8 *dm=doms+s*K_DOM; u64 d[12]={0};\n"
+       "    put32(dm,K_DOM_SVC_READY,1); put64(dm,K_DOM_READY_VER,9); put64(dm,K_DOM_ACTIVE,41);\n"
+       "    put64(kcs,K_KCS_HEALTH,4);\n"
+       "    CHECK(kt_w1w2_svc_ready(doms,sizeof doms,s)==1);\n"
+       "    d[1]=(u64)s; CHECK(kt_w1w2_atomic(ctx,512,doms,sizeof doms,kcs,K_KCS_SIZE,d,96)==0 && get64(ctx,32)==1);\n"
+       "    d[0]=4; CHECK(kt_w1w2_atomic(ctx,512,doms,sizeof doms,kcs,K_KCS_SIZE,d,96)==0 && get64(ctx,24)==1);\n"
+       "    d[0]=1; d[2]=0x100000000ULL; d[3]=77;\n"
+       "    CHECK(kt_w1w2_atomic(ctx,512,doms,sizeof doms,kcs,K_KCS_SIZE,d,96)==0);\n"
+       "    CHECK(get32(dm,K_DOM_SVC_READY)==0 && get64(dm,K_DOM_READY_VER)==77);\n"
+       "    d[0]=5; d[2]=1; CHECK(kt_w1w2_atomic(ctx,512,doms,sizeof doms,kcs,K_KCS_SIZE,d,96)==0 && get32(dm,K_DOM_SVC_READY)==1);\n"
+       "    d[0]=2; CHECK(kt_w1w2_atomic(ctx,512,doms,sizeof doms,kcs,K_KCS_SIZE,d,96)==0 && get64(ctx,16)==4);\n"
+       "    d[0]=3; CHECK(kt_w1w2_atomic(ctx,512,doms,sizeof doms,kcs,K_KCS_SIZE,d,96)==0 && get64(dm,K_DOM_ACTIVE)==42);\n"
+       "    CHECK(kt_w1w2_inp_arm_finish(doms,sizeof doms,s,1000000)==0);\n"
+       "    CHECK(dm[K_DOM_INP_RESTARTED]==1 && get64(dm,K_DOM_INP_DEADLINE)==999000);\n"
+       "  }\n"
+       "  { u64 d[12]={0,16}; CHECK(kt_w1w2_atomic(ctx,512,doms,sizeof doms,kcs,K_KCS_SIZE,d,96)==-1);\n"
+       "    CHECK(kt_w1w2_svc_ready(doms,sizeof doms,16)==0 && kt_w1w2_svc_ready(doms,sizeof doms,-1)==0);\n"
+       "    CHECK(kt_w1w2_inp_arm_finish(doms,sizeof doms,16,0)==-1); }\n"
+       "  /* Ring fill and the consent-table scan the caller mints from. */\n"
+       "  memset(ctx,0x77,4096);\n"
+       "  for(i64 i=0;i<18;i++){ i64 r=kt_w1w2_ring_entry(ctx,K_W1_SIZE,i);\n"
+       "    CHECK(r==(i<16)); if(i<16) CHECK(get64(ctx,K_W1_ENT)==0x2000+(u64)i && get64(ctx,K_W1_ENT+8)==0x7777777777777777ULL); }\n"
+       "  for(int pat=0;pat<6;pat++){\n"
+       "    static u8 tbl[1024]; memset(tbl,0,sizeof tbl);\n"
+       "    for(int s=0;s<32;s++){ int live=pat==0?0:pat==1?1:pat==2?(s&1):pat==3?(s<31):pat==4?(s>0):(s%3==0);\n"
+       "      if(live) tbl[s*32+26]=K_CAP32_FLAG_LIVE|K_CAP32_FLAG_ONESHOT; }\n"
+       "    i64 from=-1;\n"
+       "    for(int s=0;s<32;s++) if(!(tbl[s*32+26]&1)){\n"
+       "      u64 m[2]={0,0}; i64 got=kt_w1w2_consent_next(tbl,1024,from+1,m,16);\n"
+       "      CHECK(got==s && m[0]==((u64)s|((u64)K_OBJ_CONSENT<<32)));\n"
+       "      CHECK(m[1]==(K_AOS_R_USE|((u64)(K_CAP32_FLAG_LIVE|K_CAP32_FLAG_ONESHOT)<<32)));\n"
+       "      from=got;\n"
+       "    }\n"
+       "    u64 m[2]; CHECK(kt_w1w2_consent_next(tbl,1024,from+1,m,16)==-1);\n"
+       "  }\n"
+       "  printf(\"KCAPSTONE-W1W2-DIFF: cases=%llu failed=%llu\\n\",(unsigned long long)cases,(unsigned long long)bad);\n"
+       "  return bad!=0;\n"
+       "}\n"))
+
+;; Builds both targets, runs the differential harness, then plants every fault.
+(def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (progn (print "[SKIP] test_kcapstone_w1w2_leaves: cc not found")
+             (if (equal (sh/getenv "ALIEN_NO_SKIP") "1") 1 77))
+      (sh/with-temp-dir "os-kt-w1w2"
+        (lambda ((work str)) -> i64
+          (progn
+            (write-file (cat work "/kt_abi.h") (abi-h))
+            (write-file (cat work "/h.c") (harness-c))
+            (let* ((c (cat cc ""))
+                   (x (build-target work "x86-64-none" "x64"))
+                   (a (build-target work "aarch64-none" "a64"))
+                   (r (if x (harness-run work c (cat work "/x64.o") (cat work "/h")) (vec 1 "" "")))
+                   (d (check "W1/W2 leaves: planner, frames, timer, atomics and scans (3622 cases)"
+                        (and (fx= (at r 0) 0)
+                             (equal (s/trim (at r 1)) "KCAPSTONE-W1W2-DIFF: cases=3622 failed=0"))
+                        (cat (at r 1) (at r 2))))
+                   (k (if d (mutants-loop work c (read-file (leaf-src)) (mutants) 0 0) 0))
+                   (m (check "W1/W2 leaves: planted faults" (fx= k (length (mutants)))
+                        (cat "killed=" (str k) "/" (str (length (mutants)))))))
+              (if (and x a d m)
+                (progn (print (cat "KCAPSTONE-W1W2: PASS cases=3622 mutants=" (str k) "/" (str (length (mutants))))) 0)
+                (progn (print "KCAPSTONE-W1W2: FAIL") 1)))))))))

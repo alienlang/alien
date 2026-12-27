@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Capstone Wave-1 and Wave-2 kernel tests now plan every action in MIR-verified Typed Alien-S
+  (`capstone_ktest/kcapstone_w1w2_leaves.aln`), so C keeps only the locks, privileged instructions and
+  kernel calls (355 to 305 lines across both waves). The scripts and their assertions haven't changed.
+  A differential test covers 3,622 cases against the old C decisions, with ABI numbers rendered from
+  `kabi_*.aln`, and it kills all ten planted faults.
 - The Linux periodic audio runner uses Typed Alien-S for deadline arithmetic, clock conversion, timing
   samples, percentile and overrun accounting, and buffer validation. The Linux thread adapter still
   handles absolute sleeps, clock reads, and kernel callbacks.
