@@ -449,6 +449,26 @@
                       (equal (vec-ref (sm/sqlgrouprow-aggs (car oob-grs)) 3) (dbt/DbNull)))))
     (and rej-proj rej-gb rej-whr rej-big rej-inf agg-ok oob-ok)))
 
+;; Verify repeated SELECT items retain their labels and values after sorting.
+(def- check-order ((snap en/DbSnap) (sql str) (label str) (expected (list (vec dbt/DbVal)))) -> bool
+  (match (sm/sql-exec-snap snap sql 1000)
+    ((res/Err _) nil)
+    ((res/Ok sr)
+     (and (equal (sm/sqlresult-cols sr) (vec label label))
+          (equal (sm/sqlresult-rows sr) expected)))))
+
+;; Repeating a plain column or a grouped aggregate leaves an unambiguous sort key.
+(def- g6-sql-repeated-order-key () -> bool
+  (let* ((snap (en/engine-pub-snap (mk-seeded-engine)))
+         (col (check-order snap "SELECT id, id FROM users ORDER BY id DESC" "id"
+                (list (vec (dbt/DbInt 3) (dbt/DbInt 3))
+                      (vec (dbt/DbInt 2) (dbt/DbInt 2))
+                      (vec (dbt/DbInt 1) (dbt/DbInt 1)))))
+         (agg (check-order snap "SELECT COUNT(*), COUNT(*) FROM users GROUP BY region ORDER BY COUNT(*) DESC" "COUNT(*)"
+                (list (vec (dbt/DbInt 2) (dbt/DbInt 2))
+                      (vec (dbt/DbInt 1) (dbt/DbInt 1))))))
+    (and col agg)))
+
 ;; Run all test groups; return 0 on pass else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -457,4 +477,5 @@
     ((not (g3-sql-hardening)) 3)
     ((not (g4-sql-join-lit-regress)) 4)
     ((not (g5-sql-dos-and-finite)) 5)
+    ((not (g6-sql-repeated-order-key)) 6)
     (t 0)))
