@@ -51,9 +51,38 @@
     ((res/Ok _) nil)
     ((res/Err e) (fx>= (string-find e "max-nodes" 0) 0))))
 
+;; Builds a 64-member object with 62 scalars plus 2 empty arrays under keys sharing prefix pfx.
+(def- wide-pfx-obj ((i i64) (m (map str jp/JVal)) (pfx str)) -> jp/JVal
+  (if (fx>= i 62)
+    (jp/JObj (put (put m (cat pfx "a") (jp/JArr (vec))) (cat pfx "b") (jp/JArr (vec))))
+    (wide-pfx-obj (fx+ i 1) (put m (cat "k" (str i)) (jp/JInt i)) pfx)))
+
+;; True when a compiled query over doc fails with an error mentioning needle.
+(def- compiled-rejects? ((q jp/JPath) (doc jp/JVal) (needle str)) -> bool
+  (match (jp/jpath-select q doc)
+    ((res/Ok _) nil)
+    ((res/Err e) (fx>= (string-find e needle 0) 0))))
+
+;; Runs 100 selections of compiled query q over doc, returning true iff all fail with needle.
+(def- compiled-rejects-100? ((q jp/JPath) (doc jp/JVal) (needle str) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((compiled-rejects? q doc needle)
+     (compiled-rejects-100? q doc needle (fx- k 1)))
+    (t nil)))
+
 ;; Runs bomb kind (0 query, 1 copy patch) once, returning whether it was rejected as expected.
 (def- run-once ((kind i64) (q str) (doc jp/JVal) (needle str)) -> bool
-  (if (fx= kind 1) (copy-rejected?) (rejects? q doc needle)))
+  (cond
+    ((fx= kind 1) (copy-rejected?))
+    ((fx= kind 2)
+     (match (jp/jpath-opts 65536 3 100000 4)
+       ((res/Err _) nil)
+       ((res/Ok opts)
+        (match (jp/jpath-compile-opts q opts)
+          ((res/Err _) nil)
+          ((res/Ok cq) (compiled-rejects-100? cq doc needle 100))))))
+    (t (rejects? q doc needle))))
 
 ;; Best wall time in microseconds over k runs, or -1 when any run is not rejected as expected.
 (def- best-us ((kind i64) (q str) (doc jp/JVal) (needle str) (k i64) (best i64)) -> i64 !io
@@ -80,6 +109,8 @@
          (y (jp/jval-array (append (copies (jp/JInt 0) 19999 nil) (list (jp/JInt 1)))))
          (eqdoc (jp/jval-array (cons x (copies y 2000 nil))))
          (bigs (jp/jval-array (copies (jp/JBig (cat "1" (rep "7" 3999))) 2000 nil)))
+         (pfx4m (wide-pfx-obj 0 (map) (rep "a" 4194304)))
+         (pfxdoc (jp/jval-array (copies pfx4m 4 nil)))
          (r (->> (cons "" "")
               (check "desc3" 0 "$..*..*..*" doc "max-nodes" 10000)
               (check "desc5" 0 "$..*..*..*..*..*" doc "max-nodes" 10000)
@@ -89,5 +120,6 @@
               (check "memberfilter" 0 "$..[?@.a==1]..[?@.a==1]..*" (obj-tree 4 7) "max-" 1000000)
               (check "unions" 0 (cat "$[*][" (rep "1," 30000) "1]") (jp/jval-array (copies (jp/JInt 1) 20000 nil)) "max-steps" 1000000)
               (check "equality" 0 "$[?@ == $[0]]" eqdoc "max-steps" 1000000)
-              (check "jbig" 0 "$[?@ == $[0]]" bigs "max-steps" 1000000))))
+              (check "jbig" 0 "$[?@ == $[0]]" bigs "max-steps" 1000000)
+              (check "hintkey4m" 2 "$..x" pfxdoc "max-steps" 50000))))
     (if (equal (cdr r) "") (cat "JPATH_DOS_OK best_us:" (car r)) (cdr r))))

@@ -8,14 +8,9 @@
     validate-length validate-utf8-length validate-range-i64 validate-inclusion validate-format validate-custom
     utf8-length cs-errors->json cs-errors->json-redacted)
 
-  (import result :as res)
-  (import common_util :as _cu)
-  (import mvc.core :as core)
-  (import json :as json)
-  (import regex :as rx)
-  ;; Longest accepted validate-format pattern in bytes.
+  (import result :as res) (import common_util :as _cu) (import mvc.core :as core) (import json :as json) (import regex :as rx)
+  ;; Longest accepted validate-format pattern and input sizes (in bytes).
   (def MVC-MAX-FORMAT-PATTERN-BYTES () -> i64 256)
-  ;; Longest input validate-format matches (longer inputs fail validation without running the regex).
   (def MVC-MAX-FORMAT-INPUT-BYTES () -> i64 16384)
 
   ;; == 1. Constructors & accessors ==
@@ -168,59 +163,51 @@
   ;; Push "{\"errors\":{" (11B), "{\"errors\":{\"" (12B), or inline JSON string body (preserves straight-line !strbuf PWF chain).
   (defmacro push-err-head! (sb) `(strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u64! ,sb (u64-or 1919230587 (u64-shl 1936879474 32))) 14882) 123))
   (defmacro push-err-headq! (sb) `(strbuf-push-u32! (strbuf-push-u64! ,sb (u64-or 1919230587 (u64-shl 1936879474 32))) 578501154))
-  (defmacro push-jstr-body! (sb s)
-    `(let* ((pj-s# ,s) (pj-n# (len pj-s#)))
-       (if (fx= (bytes-find-json-special pj-s# 0 pj-n#) pj-n#) (strbuf-push-str! ,sb pj-s#) (json/strbuf-push-json-field-str-open! ,sb "" pj-s#))))
+  (def- push-jstr! ((sb !strbuf) (s str)) -> !strbuf
+    (let ((n (len s))) (if (fx= (bytes-find-json-special s 0 n) n) (strbuf-push-str! sb s) (json/strbuf-push-json-field-str-open! sb "" s))))
+  (def- push-f1! ((sb !strbuf) (f str) (m str)) -> !strbuf (push-jstr! (strbuf-push-u32! (push-jstr! sb f) 576404002) m))
+  (def- push-f2! ((sb !strbuf) (f str) (m1 str) (m2 str)) -> !strbuf (push-jstr! (strbuf-push-byte! (strbuf-push-u16! (push-f1! sb f m1) 11298) 34) m2))
   ;; Single-pass scan for <= 16 small errors (<= 1 MiB raw bytes): returns (sz<<5)|((cnt-1)<<1)|sorted?, or -1 on overflow.
   (def- es-scan-small ((es (list core/FieldErr)) (cnt i64) (acc i64) (prev (? str)) (plen i64) (sorted bool)) -> i64
     (cond ((null es) (fxor (fxshl acc 5) (fxor (fxshl (fx- cnt 1) 1) (if sorted 1 0)))) ((fx>= cnt 16) -1)
           (t (let* ((e (car es)) (f (core/fielderr-field e)) (fl (len f)) (nsz (fx+ acc (fx+ fl (len (core/fielderr-msg e))))))
                (if (fx> nsz 1048576) -1
-                 (es-scan-small (cdr es) (fx+ cnt 1) nsz f fl (and sorted (or (null prev) (eq f prev) (fx>= (str-cmp f prev fl plen) 0)))))))))
+                 (es-scan-small (cdr es) (fx+ cnt 1) nsz f fl
+                   (and sorted (or (null prev) (eq f prev)
+                                   (if (and (fx> fl 0) (fx> plen 0) (not (fx= (byte f 0) (byte prev 0)))) (fx> (byte f 0) (byte prev 0)) (fx>= (str-cmp f prev fl plen) 0))))))))))
   ;; Single-pass O(E) JSON emitter for non-empty field-sorted errors using fused u32 delimiters ("\":[\"", "\"],\"", "\"]}}").
   (def- emit-sorted-errs! ((sb !strbuf) (es (list core/FieldErr)) (prev str) (plen i64)) -> !strbuf
     (if (null es) (strbuf-push-u32! sb 2105367842)
       (let* ((e (car es)) (f (core/fielderr-field e)) (fl (len f)))
         (if (or (eq f prev) (and (fx= fl plen) (equal f prev)))
-          (emit-sorted-errs! (push-jstr-body! (strbuf-push-byte! (strbuf-push-u16! sb 11298) 34) (core/fielderr-msg e)) (cdr es) prev plen)
-          (let (((s1 !strbuf) (strbuf-push-u32! (push-jstr-body! (strbuf-push-u32! sb 573332770) f) 576404002)))
-            (emit-sorted-errs! (push-jstr-body! s1 (core/fielderr-msg e)) (cdr es) f fl))))))
+          (emit-sorted-errs! (push-jstr! (strbuf-push-byte! (strbuf-push-u16! sb 11298) 34) (core/fielderr-msg e)) (cdr es) prev plen)
+          (emit-sorted-errs! (push-f1! (strbuf-push-u32! sb 573332770) f (core/fielderr-msg e)) (cdr es) f fl)))))
   ;; Zero-alloc 6-arg scan finding first occurrence & bitmask of smallest un-emitted field in es (0 TLS spills; first-byte fast reject).
   (def- find-min-mask ((es (list core/FieldErr)) (bit i64) (done i64) (be core/FieldErr) (bf str) (bmask i64)) -> (values core/FieldErr i64)
-    (cond ((null es) (values be bmask))
-          ((not (fx= (fxand done bit) 0)) (find-min-mask (cdr es) (fxshl bit 1) done be bf bmask))
+    (cond ((null es) (values be bmask)) ((not (fx= (fxand done bit) 0)) (find-min-mask (cdr es) (fxshl bit 1) done be bf bmask))
           (t (let* ((e (car es)) (f (core/fielderr-field e)) (nb (fxshl bit 1)))
                (cond ((eq f bf) (find-min-mask (cdr es) nb done be bf (fxor bmask bit)))
                      ((and (fx> (len f) 0) (fx> (len bf) 0) (not (fx= (byte f 0) (byte bf 0))))
                       (if (fx< (byte f 0) (byte bf 0)) (find-min-mask (cdr es) nb done e f bit) (find-min-mask (cdr es) nb done be bf bmask)))
                      (t (let ((c (str-cmp f bf (len f) (len bf))))
-                          (cond ((fx= c 0) (find-min-mask (cdr es) nb done be bf (fxor bmask bit)))
-                                ((fx< c 0) (find-min-mask (cdr es) nb done e f bit))
-                                (t (find-min-mask (cdr es) nb done be bf bmask))))))))))
+                          (cond ((fx= c 0) (find-min-mask (cdr es) nb done be bf (fxor bmask bit))) ((fx< c 0) (find-min-mask (cdr es) nb done e f bit)) (t (find-min-mask (cdr es) nb done be bf bmask))))))))))
   ;; Push remaining error messages whose bits are set in rem in exact insertion order (stops when rem == 0).
   (def- push-mask-msgs! ((sb !strbuf) (es (list core/FieldErr)) (bit i64) (rem i64)) -> !strbuf
     (cond ((or (fx= rem 0) (null es)) sb)
-          ((not (fx= (fxand rem bit) 0))
-           (push-mask-msgs! (push-jstr-body! (strbuf-push-byte! (strbuf-push-u16! sb 11298) 34) (core/fielderr-msg (car es))) (cdr es) (fxshl bit 1) (fx- rem bit)))
+          ((not (fx= (fxand rem bit) 0)) (push-mask-msgs! (push-jstr! (strbuf-push-byte! (strbuf-push-u16! sb 11298) 34) (core/fielderr-msg (car es))) (cdr es) (fxshl bit 1) (fx- rem bit)))
           (t (push-mask-msgs! sb (cdr es) (fxshl bit 1) rem))))
   ;; Zero-alloc bitmask emitter for <= 16 unsorted errors: trims leading done prefix, skips scan when 1 error left.
   (def- emit-mask-fields! ((sb !strbuf) (es (list core/FieldErr)) (bit i64) (done i64) (all-mask i64)) -> !strbuf
-    (cond
-      ((null es) (strbuf-push-u32! sb 2105367842))
-      ((not (fx= (fxand done bit) 0)) (emit-mask-fields! sb (cdr es) (fxshl bit 1) done all-mask))
-      (t (let ((e0 (car es)) (rem (fx- all-mask done)))
-           (bind ((be core/FieldErr) (bmask i64))
-                 (if (fx= rem bit) (values e0 bit) (find-min-mask (cdr es) (fxshl bit 1) done e0 (core/fielderr-field e0) bit))
-             (let* (((s1 !strbuf) (if (fx= done 0) sb (strbuf-push-u32! sb 573332770)))
-                    ((s2 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! s1 (core/fielderr-field be)) 576404002) (core/fielderr-msg be)))
-                    (extra (fxand bmask (fx- bmask 1)))
-                    ((s3 !strbuf) (if (fx= extra 0) s2 (push-mask-msgs! s2 es bit extra))) (done2 (fxor done bmask)))
-               (if (fx= done2 all-mask) (strbuf-push-u32! s3 2105367842) (emit-mask-fields! s3 es bit done2 all-mask))))))))
+    (cond ((null es) (strbuf-push-u32! sb 2105367842)) ((not (fx= (fxand done bit) 0)) (emit-mask-fields! sb (cdr es) (fxshl bit 1) done all-mask))
+          (t (let ((e0 (car es)) (rem (fx- all-mask done)))
+               (bind ((be core/FieldErr) (bmask i64)) (if (fx= rem bit) (values e0 bit) (find-min-mask (cdr es) (fxshl bit 1) done e0 (core/fielderr-field e0) bit))
+                 (let* (((s1 !strbuf) (if (fx= done 0) sb (strbuf-push-u32! sb 573332770))) ((s2 !strbuf) (push-f1! s1 (core/fielderr-field be) (core/fielderr-msg be)))
+                        (extra (fxand bmask (fx- bmask 1))) ((s3 !strbuf) (if (fx= extra 0) s2 (push-mask-msgs! s2 (cdr es) (fxshl bit 1) extra))) (done2 (fxor done bmask)))
+                   (if (fx= done2 all-mask) (strbuf-push-u32! s3 2105367842) (emit-mask-fields! s3 es bit done2 all-mask))))))))
   ;; Append "field":[msgs] members for sorted map keys directly into sb (rare >16-error or >1 MiB path).
   (def- push-map-fields! ((sb !strbuf) (ks (list str)) (g (map str (list str))) (first bool)) -> !strbuf
     (if (null ks) sb
-      (let* ((k (car ks)) (ms (get g k))
-             ((sb1 !strbuf) (cap-push-u16! (cap-push-json-str! (if first sb (cap-push-byte! sb 44)) k) 23354))
+      (let* ((k (car ks)) (ms (get g k)) ((sb1 !strbuf) (cap-push-u16! (cap-push-json-str! (if first sb (cap-push-byte! sb 44)) k) 23354))
              ((sb2 !strbuf) (push-msgs! sb1 (if (or (null ms) (null (cdr ms))) (if (null ms) nil ms) (reverse ms)) t)))
         (push-map-fields! (cap-push-byte! sb2 93) (cdr ks) g nil))))
   ;; Canonical error document: bytewise field order, insertion order within each field, zero-alloc fast paths for <=16 errors.
@@ -229,23 +216,25 @@
       ((null es) "{\"errors\":{}}")
       ((null (cdr es))
        (let* ((e (car es)) (f (core/fielderr-field e)) (m (core/fielderr-msg e)) (sz (fx+ (len f) (len m))))
-         (if (fx<= sz 1048576)
-           (strbuf-to-str (strbuf-push-u32! (push-jstr-body! (strbuf-push-u32! (push-jstr-body! (push-err-headq! (strbuf-new (fx+ sz 24))) f) 576404002) m) 2105367842))
+         (if (fx<= sz 1048576) (strbuf-to-str (strbuf-push-u32! (push-f1! (push-err-headq! (strbuf-new (fx+ sz 24))) f m) 2105367842))
            (strbuf-to-str (cap-push-u16! (cap-push-byte! (cap-push-json-str! (cap-push-u16! (cap-push-json-str! (push-err-head! (strbuf-new 64)) f) 23354) m) 93) 32125)))))
       (t (let ((tag (es-scan-small es 0 0 nil 0 t)))
            (if (fx>= tag 0)
              (let* ((sz (fxshr tag 5)) (cnt (fx+ (fxand (fxshr tag 1) 15) 1))
                     ((sb0 !strbuf) (push-err-headq! (strbuf-new (fx+ sz (if (fx<= cnt 6) 64 (fx+ 24 (fxshl cnt 3))))))))
                (cond
-                 ((fx= (fxand tag 1) 1)
-                  (let* ((e0 (car es)) (f0 (core/fielderr-field e0))
-                         ((s0 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! sb0 f0) 576404002) (core/fielderr-msg e0))))
-                    (strbuf-to-str (emit-sorted-errs! s0 (cdr es) f0 (len f0)))))
-                 ((fx= cnt 2)
-                  (let* ((e0 (car es)) (e1 (car (cdr es)))
-                         ((s1 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! sb0 (core/fielderr-field e1)) 576404002) (core/fielderr-msg e1)))
-                         ((s2 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! (strbuf-push-u32! s1 573332770) (core/fielderr-field e0)) 576404002) (core/fielderr-msg e0))))
-                    (strbuf-to-str (strbuf-push-u32! s2 2105367842))))
+                 ((fx= (fxand tag 1) 1) (let* ((e0 (car es)) (f0 (core/fielderr-field e0))) (strbuf-to-str (emit-sorted-errs! (push-f1! sb0 f0 (core/fielderr-msg e0)) (cdr es) f0 (len f0)))))
+                 ((fx= cnt 2) (let ((e0 (car es)) (e1 (car (cdr es)))) (strbuf-to-str (strbuf-push-u32! (push-f1! (strbuf-push-u32! (push-f1! sb0 (core/fielderr-field e1) (core/fielderr-msg e1)) 573332770) (core/fielderr-field e0) (core/fielderr-msg e0)) 2105367842))))
+                 ((fx= cnt 3)
+                  (let* ((e0 (car es)) (r1 (cdr es)) (e1 (car r1)) (e2 (car (cdr r1))) (f0 (core/fielderr-field e0)) (f1 (core/fielderr-field e1)))
+                    (cond ((eq f0 f1) (strbuf-to-str (strbuf-push-u32! (push-f2! (strbuf-push-u32! (push-f1! sb0 (core/fielderr-field e2) (core/fielderr-msg e2)) 573332770) f0 (core/fielderr-msg e0) (core/fielderr-msg e1)) 2105367842)))
+                          ((eq f1 (core/fielderr-field e2)) (strbuf-to-str (strbuf-push-u32! (push-f1! (strbuf-push-u32! (push-f2! sb0 f1 (core/fielderr-msg e1) (core/fielderr-msg e2)) 573332770) f0 (core/fielderr-msg e0)) 2105367842)))
+                          (t (strbuf-to-str (emit-mask-fields! sb0 es 1 0 7))))))
+                 ((fx= cnt 4)
+                  (let* ((e0 (car es)) (r1 (cdr es)) (e1 (car r1)) (r2 (cdr r1)) (e2 (car r2)) (e3 (car (cdr r2))))
+                    (if (and (eq (core/fielderr-field e0) (core/fielderr-field e1)) (eq (core/fielderr-field e2) (core/fielderr-field e3)))
+                      (strbuf-to-str (strbuf-push-u32! (push-f2! (strbuf-push-u32! (push-f2! sb0 (core/fielderr-field e2) (core/fielderr-msg e2) (core/fielderr-msg e3)) 573332770) (core/fielderr-field e0) (core/fielderr-msg e0) (core/fielderr-msg e1)) 2105367842))
+                      (strbuf-to-str (emit-mask-fields! sb0 es 1 0 15)))))
                  (t (strbuf-to-str (emit-mask-fields! sb0 es 1 0 (fx- (fxshl 1 cnt) 1))))))
              (let* ((g (group-errors es (map))) ((sb1 !strbuf) (push-map-fields! (push-err-head! (strbuf-new 128)) (map-keys g) g t)))
                (strbuf-to-str (cap-push-u16! sb1 32125))))))))
