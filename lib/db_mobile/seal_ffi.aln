@@ -5,6 +5,7 @@
 ;;; into non-moving wipeable SecretSlots with `secret-slot-from-ffi`; no key bytes reach the GC heap, and the caller wipes
 ;;; its own C/Swift/Kotlin buffers. The input keys are wiped when the ring is made. The role keys of a ring live in
 ;;; SecretSlots until the ring is closed, or until an operation on it raises.
+;;; An object key lives in a SecretSlot only while its operation runs.
 ;;; Under Wasm32 Option 6A, `open-keyring-common` reads the input keys with `ffi-read-str`, key wipe is logical inside the
 ;;; Wasm heap, and physical key erasure requires ending the Worker. The default Worker is shared and outlives a close, so
 ;;; use a dedicated Worker (dedicatedWorker: true) or call disposeSharedWorker().

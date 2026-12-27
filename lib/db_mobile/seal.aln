@@ -19,6 +19,7 @@
     SealKey make-sealkey sealkey-id sealkey-box seal-key-empty
     SealBackend make-sealbackend sealbackend-from-bytes sealbackend-hkdf-expand-32
     sealbackend-aead-seal sealbackend-aead-open sealbackend-ct-eq sealbackend-wipe! sealbackend-live-p sealbackend-new-ring
+    sealbackend-use-key KeyUse
     new-ring-guarded new-ring-plain
     SealErr SealUnsupportedSuite SealKeySeparationViolation SealBadKey SealBadSalt SealRepeatedSalt
     SealBadDbId SealAuthFailed SealRollbackDetected SealBadLength SealBadMagic SealBadVersion
@@ -178,6 +179,8 @@
   ;; - new-ring-plain wipes nothing in that case. Both Wasm32 backends have it, because they are for --wasm-no-eh modules.
   ;;   Such a module must not contain the guarded one: its `unwind-protect` would double the size and stop uncaught errors
   ;;   from trapping.
+  ;; use-key derives an object key from a role key and info, runs an operation with it and wipes it. A backend with
+  ;; new-ring-guarded wipes it also when the operation raises; one with new-ring-plain does not, for the same reasons.
   (struct SealBackend
     (from-bytes (fn (str) SealKey))
     (hkdf-expand-32 (fn (SealKey str) SealKey))
@@ -186,7 +189,17 @@
     (ct-eq (fn (SealKey SealKey) bool))
     (wipe! (fn (SealKey) bool))
     (live-p (fn (SealKey) bool))
-    (new-ring (fn (SealBackend i64 str (fn () (? SealKey)) i64 (fn () (? SealKey))) (res/Result SealKeyRing SealErr))))
+    (new-ring (fn (SealBackend i64 str (fn () (? SealKey)) i64 (fn () (? SealKey))) (res/Result SealKeyRing SealErr)))
+    (use-key (fn (SealKey str (fn (SealKey) KeyUse)) KeyUse)))
+
+  ;; What an operation with an object key gives: one type, because one backend field runs all of them.
+  (data KeyUse
+    (UseBytes (v str))
+    (UseOpt (v (? str)))
+    (UseResult (v (res/Result str SealErr)))
+    (UseFrame (v SealedLogNext))
+    (UseScan (v (res/Result SealedLogScan SealErr)))
+    (UseFlag (v bool)))
 
   ;; Typed fail-closed errors for ADME v1 sealing, opening, and key management.
   (data SealErr
@@ -494,8 +507,8 @@
   ;; prechecked one leaves only the check for all-zero keys to its own caller.
   ;; Known limit: a slot is taken first and its cleanup is registered next. Registering makes two closures; when that
   ;; raises, this one key stays live until the process ends. The same holds for each input key that secret-slot-from-ffi
-  ;; imports in seal_ffi.aln. Pure code has no variable that both closures could share, so
-  ;; the order cannot be turned round here.
+  ;; imports in seal_ffi.aln and for the object key in native-use-key. Pure code has no variable that both closures could
+  ;; share, so the order cannot be turned round here.
   (def new-ring-guarded ((be SealBackend) (suite-id i64) (db-id str) (dek-in (fn () (? SealKey))) (group-id i64)
                          (sy-in (fn () (? SealKey)))) -> (res/Result SealKeyRing SealErr)
     (ring-set-up guarded-input guarded-role))
@@ -612,19 +625,19 @@
       ((not (funcall (sealbackend-live-p (sealkeyring-backend kr)) (sealkeyring-prk-sync kr))) (SealKeyWiped))
       (t nil)))
 
-  ;; Derive one ephemeral object key, run AEAD seal, and immediately wipe the ephemeral key.
-  (def- ephem-seal ((be SealBackend) (prk SealKey) (info str) (nonce str) (aad str) (pt str)) -> str
-    (let* ((k (funcall (sealbackend-hkdf-expand-32 be) prk info))
-           (ct (funcall (sealbackend-aead-seal be) k nonce aad pt))
-           (_w (funcall (sealbackend-wipe! be) k)))
-      ct))
+  ;; Value of body with name bound to the object key of be for prk and info. ctor is the case of KeyUse for that value.
+  (defmacro with-object-key (be prk info name ctor body)
+    `(match (funcall (sealbackend-use-key ,be) ,prk ,info (lambda ((,name SealKey)) -> KeyUse (,ctor ,body)))
+       ((,ctor r#) r#)
+       (_ (error "seal: a backend changed the value of a key use"))))
 
-  ;; Derive one ephemeral object key, run AEAD open, and immediately wipe the ephemeral key.
+  ;; Derive one ephemeral object key, run AEAD seal, and wipe the ephemeral key.
+  (def- ephem-seal ((be SealBackend) (prk SealKey) (info str) (nonce str) (aad str) (pt str)) -> str
+    (with-object-key be prk info k UseBytes (funcall (sealbackend-aead-seal be) k nonce aad pt)))
+
+  ;; Derive one ephemeral object key, run AEAD open, and wipe the ephemeral key.
   (def- ephem-open ((be SealBackend) (prk SealKey) (info str) (nonce str) (aad str) (ct str)) -> (? str)
-    (let* ((k (funcall (sealbackend-hkdf-expand-32 be) prk info))
-           (pt (funcall (sealbackend-aead-open be) k nonce aad ct))
-           (_w (funcall (sealbackend-wipe! be) k)))
-      pt))
+    (with-object-key be prk info k UseOpt (funcall (sealbackend-aead-open be) k nonce aad ct)))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Object Class 1: Sealed Manifest (ADMN 64 KiB Fixed Slot)
@@ -1041,15 +1054,14 @@
                                        cnt)
                                      plen))
                      (hdr80 (strbuf-to-str h1))
-                     (k-seg (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-segment kr1)
-                                     (seg-key-info did seg-salt filename)))
-                     (total (fx+ (fx+ 84 plen) (fx* cnt 16)))
-                     ((b0 !strbuf) (seal-seg-chunks! be k-seg hdr80 filename plaintext chunk-size 0 cnt
-                                                     (strbuf-push-str! (strbuf-new total) hdr80)))
-                     (_w (funcall (sealbackend-wipe! be) k-seg))
-                     (body (strbuf-to-str b0))
-                     (crc (bytes-crc32c body 0 (len body))))
-                (res/Ok (make-sealout kr1 (strbuf-to-str (strbuf-push-u32! b0 crc)))))))))))
+                     (total (fx+ (fx+ 84 plen) (fx* cnt 16))))
+                (res/Ok (make-sealout kr1
+                          (with-object-key be (sealkeyring-prk-segment kr1) (seg-key-info did seg-salt filename) k-seg UseBytes
+                            (let* (((b0 !strbuf) (seal-seg-chunks! be k-seg hdr80 filename plaintext chunk-size 0 cnt
+                                                                   (strbuf-push-str! (strbuf-new total) hdr80)))
+                                   (body (strbuf-to-str b0))
+                                   (crc (bytes-crc32c body 0 (len body))))
+                              (strbuf-to-str (strbuf-push-u32! b0 crc)))))))))))))
 
   ;; Decode and validate the 80-byte outer header of a sealed ADMS segment.
   (def open-segment-header ((raw str)) -> (res/Result SealedSegHeader SealErr)
@@ -1161,14 +1173,11 @@
                   ((not (ct-bytes-eq (sealedsegheader-db-id hdr) (sealkeyring-db-id kr))) (res/Err (SealBadDbId)))
                   ((not (fx= (bytes-crc32c raw 0 (fx- want 4)) (bytes-u32-at raw (fx- want 4))))
                    (res/Err (SealBadCrc)))
-                  (t (let* ((be (sealkeyring-backend kr))
-                            (k-seg (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-segment kr)
-                                            (seg-key-info (sealedsegheader-db-id hdr)
-                                                          (sealedsegheader-salt hdr) filename)))
-                            (res (open-seg-chunks! be k-seg (sub raw 0 80) filename raw
-                                                   (sealedsegheader-chunk-size hdr) plen 0 cnt (strbuf-new plen)))
-                            (_w (funcall (sealbackend-wipe! be) k-seg)))
-                       res))))))))))
+                  (t (let ((be (sealkeyring-backend kr)))
+                       (with-object-key be (sealkeyring-prk-segment kr)
+                         (seg-key-info (sealedsegheader-db-id hdr) (sealedsegheader-salt hdr) filename) k-seg UseResult
+                         (open-seg-chunks! be k-seg (sub raw 0 80) filename raw
+                                           (sealedsegheader-chunk-size hdr) plen 0 cnt (strbuf-new plen)))))))))))))
 
   ;; Map an inner ADMS codec SegErr to the corresponding ADME SealErr.
   (def- map-seg-err ((e sg/SegErr)) -> SealErr
@@ -1329,7 +1338,7 @@
            (tcrc (crc32c-str (salted-crc log-salt f12 0 12) ct-tag 0 (len ct-tag))))
       (cat f12 (bytes-u32 hcrc) ct-tag (bytes-u32 tcrc))))
 
-  ;; Seal one ADML frame at file-offset; derives K_log ephemerally and wipes it immediately.
+  ;; Seal one ADML frame at file-offset; derives K_log ephemerally and wipes it.
   ;; Caller MUST never reuse an LSN within the same (log_seq, log_salt) log (recovery always opens a fresh log).
   (def seal-log-frame ((kr SealKeyRing) (log-seq i64) (log-salt str) (file-offset i64)
                        (lsn i64) (opcode i64) (payload str)) -> (res/Result str SealErr)
@@ -1344,12 +1353,9 @@
         ((fx> (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD)) (ADME-MAX-LOG-FRAME-BYTES)) (res/Err (SealBadLength)))
         ((fx> file-offset (fx- (ADME-MAX-LOG-BYTES) (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD)))) (res/Err (SealBadLength)))
         (t (let* ((be (sealkeyring-backend kr))
-                  (did (sealkeyring-db-id kr))
-                  (k-log (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-log kr)
-                                  (log-key-info did log-seq log-salt)))
-                  (out (seal-log-frame-with-key be k-log did log-seq log-salt file-offset lsn opcode payload))
-                  (_w (funcall (sealbackend-wipe! be) k-log)))
-             (res/Ok out))))))
+                  (did (sealkeyring-db-id kr)))
+             (res/Ok (with-object-key be (sealkeyring-prk-log kr) (log-key-info did log-seq log-salt) k-log UseBytes
+                       (seal-log-frame-with-key be k-log did log-seq log-salt file-offset lsn opcode payload))))))))
 
   ;; Open and authenticate one sealed log frame at file-offset using an already-derived K_log.
   (def- open-log-frame-with-key ((be SealBackend) (k-log SealKey) (did str) (lseq i64) (salt str)
@@ -1397,12 +1403,9 @@
         ((or (not (log-lsn-valid-p log-seq)) (not (log-lsn-valid-p expected-lsn))) (SLogNextInvalid (SealBadHeader)))
         ((or (not (fx= (len log-salt) 24)) (not (ct-nonzero-p log-salt))) (SLogNextInvalid (SealBadSalt)))
         (t (let* ((be (sealkeyring-backend kr))
-                  (did (sealkeyring-db-id kr))
-                  (k-log (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-log kr)
-                                  (log-key-info did log-seq log-salt)))
-                  (out (open-log-frame-with-key be k-log did log-seq log-salt raw file-offset expected-lsn))
-                  (_w (funcall (sealbackend-wipe! be) k-log)))
-             out)))))
+                  (did (sealkeyring-db-id kr)))
+             (with-object-key be (sealkeyring-prk-log kr) (log-key-info did log-seq log-salt) k-log UseFrame
+               (open-log-frame-with-key be k-log did log-seq log-salt raw file-offset expected-lsn)))))))
 
   ;; Finalize a sealed log scan result.
   (def- slog-done ((hdr SealedLogHeader) (acc (list SealedLogFrame)) (last i64) (off i64)
@@ -1470,15 +1473,13 @@
              ((or (fx< end -1) (fx< max-frames 0)) (res/Err (SealBadHeader)))
              ((and end-recorded? (fx< end 0)) (res/Err (SealBadHeader)))
              ((and (fx>= end 0) (or (fx< end (fx- first 1)) (fx< end required))) (res/Err (SealBadHeader)))
-             (t (let* ((be (sealkeyring-backend kr))
-                       (k-log (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-log kr)
-                                       (log-key-info (sealedlogheader-db-id hdr) seq salt)))
-                       (out (slog-loop be k-log raw hdr (ADME-LOG-HEADER-BYTES) first cut
-                                       (slog-eff-req first cut required end end-recorded?)
-                                       (if (fx< end 0) (sg/U60-MAX) end)
-                                       (fx< end 0) (and (fx>= end 0) (not end-recorded?)) max-frames nil))
-                       (_w (funcall (sealbackend-wipe! be) k-log)))
-                  out))))))))
+             (t (let ((be (sealkeyring-backend kr)))
+                  (with-object-key be (sealkeyring-prk-log kr) (log-key-info (sealedlogheader-db-id hdr) seq salt)
+                    k-log UseScan
+                    (slog-loop be k-log raw hdr (ADME-LOG-HEADER-BYTES) first cut
+                               (slog-eff-req first cut required end end-recorded?)
+                               (if (fx< end 0) (sg/U60-MAX) end)
+                               (fx< end 0) (and (fx>= end 0) (not end-recorded?)) max-frames nil))))))))))
 
   ;; Tail-recursively scan every byte offset in [off .. n - 40] of a higher unlisted sealed log for ANY
   ;; authentic sealed frame matching hdr's (did, lseq, salt) with LSN >= 1, enforcing a linear cumulative CRC
@@ -1533,12 +1534,10 @@
                 (let* ((be (sealkeyring-backend kr))
                        (did (sealedlogheader-db-id hdr))
                        (salt (sealedlogheader-salt hdr))
-                       (k-log (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-log kr)
-                                       (log-key-info did expected-seq salt)))
                        (budget (if (fx> (fx* 4 n) 65536) (fx* 4 n) 65536))
-                       (found (scan-any-sealed-frame-p be k-log did expected-seq salt raw
-                                                       (ADME-LOG-HEADER-BYTES) n 1024 budget))
-                       (_w (funcall (sealbackend-wipe! be) k-log)))
+                       (found (with-object-key be (sealkeyring-prk-log kr) (log-key-info did expected-seq salt) k-log UseFlag
+                                (scan-any-sealed-frame-p be k-log did expected-seq salt raw
+                                                         (ADME-LOG-HEADER-BYTES) n 1024 budget))))
                   (if found (res/Err (SealLogCorrupt)) (res/Ok nil))))))))))
 
   ;; Verify a higher unlisted sealed log against expected-seq (from filename): fails closed on bad/tampered

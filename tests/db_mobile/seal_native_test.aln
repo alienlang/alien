@@ -12,6 +12,8 @@
 ;;;     slots of the ring are free again, the handle is dead, and a new ring works. The failed write is also tested with a log
 ;;;     header, whose operation returns an updated ring. 70 failures in a row use up no handle.
 ;;;     A handle that another call holds is refused and its ring stays. A full handle table answers FULL and takes no slot.
+;;; (2d) At each of the eight places in seal.aln that derive an object key, the slot of that key is free again after the
+;;;     operation and after an AEAD that raises. Sealing and opening a frame then also fail 70 times in a row as in (2c).
 ;;; (3) Compilation and live execution of both profile_seal.aln (Wasm32) and profile_seal_native.aln (native .o),
 ;;;     asserting adm_seal_version==1, adm_seal_suite==1, adm_seal_self_test==0, and magic/manifest detectors.
 ;;; The argument --no-memory-scan leaves out (2) and runs everything else.
@@ -720,7 +722,10 @@
       (lambda ((k sl/SealKey)) -> bool
         (let ((live (secret-slot-live-p (sl/sealkey-id k))) (r ((sl/sealbackend-wipe! be) k)))
           (if live (plant-stranger (sl/sealkey-id k) nil) r)))
-      (sl/sealbackend-live-p be) (sl/sealbackend-new-ring be))))
+      (sl/sealbackend-live-p be) (sl/sealbackend-new-ring be)
+      (lambda ((k sl/SealKey) (info str) (use (fn (sl/SealKey) sl/KeyUse))) -> sl/KeyUse
+        (if (and (fx> n 0) (fx>= (len info) n) (equal (sub info 0 n) bad-label)) (error "injected derivation failure")
+          ((sl/sealbackend-use-key be) k info use))))))
 
 ;; Live SecretSlots of n bytes created between the marker slots lo and hi.
 (def- live-of-len ((gen i64) (hi-gen i64) (idx i64) (n i64) (acc i64)) -> i64
@@ -829,21 +834,25 @@
             (fx= (sf/r1-seal-keyring-close h) (sf/SEAL-FFI-ERR-BAD-HANDLE)))
        (cat who ": the handle must be dead")))
 
-;; Require a new ring to open, to seal a frame and open it again, and to close.
+;; Open on h the frame that seal-frame-64 makes with the same keys.
+(def- open-frame-64 ((h int) (out int)) -> i64 !ffi
+  (let* ((g (open-r1 (skn/seal-backend-native))) (dst (ffi-alloc-buf 256)) (n (seal-frame-64 g dst 256)) (_c (sf/r1-seal-keyring-close g))
+         (req (cat (bytes-u64 2) (seq-bytes 33 24) (bytes-u64 100) (bytes-u64 11) (zeros 100) (ffi-read-str dst n))))
+    (sf/r1-seal-log-frame-open h (write-raw (ffi-alloc-buf (len req)) req 0) (len req) out 256)))
+
+;; Require a new ring to open, to open a frame, and to close.
 (def- chk-new-ring ((who str)) -> bool !ffi
-  (let* ((h (open-r1 (skn/seal-backend-native))) (dst (ffi-alloc-buf 256)) (n (seal-frame-64 h dst 256))
-         (req (cat (bytes-u64 2) (seq-bytes 33 24) (bytes-u64 100) (bytes-u64 11) (zeros 100) (ffi-read-str dst n)))
-         (out (ffi-alloc-buf 256))
-         (m (sf/r1-seal-log-frame-open h (write-raw (ffi-alloc-buf (len req)) req 0) (len req) out 256)))
+  (let* ((h (open-r1 (skn/seal-backend-native))) (out (ffi-alloc-buf 256)) (m (open-frame-64 h out)))
     (chk (and (fx= m 88) (equal (ffi-read-str (ffi-ptr-add out 24) 64) (seq-bytes 1 64))) (cat who ": a new ring must work"))
     (chk (fx= (sf/r1-seal-keyring-close h) 0) (cat who ": a new ring must close"))))
 
-;; Operation k on h, one for each way into the ring: a byte span, a number and a byte span, and a log header.
+;; Operation k on h, one for each way into the ring: a byte span, a number and a byte span, and a log header; then opening a frame.
 (def- op-k ((k i64) (h int) (dst int)) -> i64 !ffi
   (let ((admc (mk-dummy-admc 1 42)))
     (case k
       (0 (seal-frame-64 h dst 256))
       (1 (sf/r1-seal-sync-seal h 1 (write-raw (ffi-alloc-buf 92) (cat (seq-bytes 33 24) admc) 0) 92 dst 256))
+      (3 (open-frame-64 h dst))
       (else (sf/r1-seal-log-header-seal h 2 11 (write-raw (ffi-alloc-buf 24) (seq-bytes 33 24) 0) dst 256)))))
 
 ;; Operation k raises while it derives its key, whose label starts with label. The open gives back 3 slots and the cleanup
@@ -892,20 +901,27 @@
     (chk (fx= h (sf/SEAL-FFI-ERR-FULL)) (cat "a full handle table must answer FULL, not " (str h)))
     (chk (fx= (free-slot-count) base) "a full handle table loses a slot")))
 
-;; The native backend with a derivation of the log key that fails, and with the plain wipe.
-(def- log-key-fails-backend () -> sl/SealBackend
-  (let ((be (skn/seal-backend-native)))
-    (sl/make-sealbackend (sl/sealbackend-from-bytes be) (sl/sealbackend-hkdf-expand-32 (failing-backend "" "adme-v1-log-key"))
-      (sl/sealbackend-aead-seal be) (sl/sealbackend-aead-open be) (sl/sealbackend-ct-eq be) (sl/sealbackend-wipe! be)
-      (sl/sealbackend-live-p be) (sl/sealbackend-new-ring be))))
+;; The native backend with an AEAD that raises for associated data starting with prefix, while the object key is live. With
+;; key? unset, the derivation of a log key raises instead.
+(def- raising-backend ((key? bool) (prefix str)) -> sl/SealBackend
+  (let* ((be (skn/seal-backend-native))
+         (hit (lambda ((k sl/SealKey) (aad str)) -> bool
+                (and (s/starts-with aad prefix) (or (secret-slot-live-p (sl/sealkey-id k)) (error "no live key"))))))
+    (sl/make-sealbackend (sl/sealbackend-from-bytes be) (sl/sealbackend-hkdf-expand-32 be)
+      (lambda ((k sl/SealKey) (nonce str) (aad str) (pt str)) -> str
+        (if (hit k aad) (error "injected AEAD failure") ((sl/sealbackend-aead-seal be) k nonce aad pt)))
+      (lambda ((k sl/SealKey) (nonce str) (aad str) (ct str)) -> (? str)
+        (if (hit k aad) (error "injected AEAD failure") ((sl/sealbackend-aead-open be) k nonce aad ct)))
+      (sl/sealbackend-ct-eq be) (sl/sealbackend-wipe! be) (sl/sealbackend-live-p be) (sl/sealbackend-new-ring be)
+      (sl/sealbackend-use-key (if key? be (failing-backend "" "adme-v1-log-key"))))))
 
-;; Let n rings in a row fail, more than there are handles.
-(def- fail-often ((n i64) (be sl/SealBackend)) -> bool (!io !try !ffi)
+;; Let operation k fail on n rings in a row, more than there are handles, with text as the error.
+(def- fail-often ((n i64) (k i64) (be sl/SealBackend) (text str)) -> bool (!io !try !ffi)
   (if (fx<= n 0) t
-    (let* ((h (open-r1 be)) (r (xa-try (lambda () (op-k 0 h (ffi-alloc-buf 256))))))
-      (chk (and (fx> h 0) (eq (at r 0) 'err) (equal (at r 1) "injected derivation failure")) (cat "repeated failure, " (str n) " left"))
+    (let* ((h (open-r1 be)) (r (xa-try (lambda () (op-k k h (ffi-alloc-buf 256))))))
+      (chk (and (fx> h 0) (eq (at r 0) 'err) (equal (at r 1) text)) (cat "repeated failure of " (str k) ", " (str n) " left: " (str (at r 1))))
       (chk-dead h "repeated failure")
-      (fail-often (fx- n 1) be))))
+      (fail-often (fx- n 1) k be text))))
 
 ;; An error code is not a raise: the ring stays open after a too small buffer, with its salt history.
 (def- chk-code-keeps-ring () -> bool !ffi
@@ -914,6 +930,48 @@
     (chk (fx= (sf/r1-seal-log-header-seal h 2 11 salt dst 256) -5) "the salt of the short call counts as used")
     (chk (fx= (seal-frame-64 h dst 256) 104) "the ring still works after a code")
     (chk (fx= (sf/r1-seal-keyring-close h) 0) "the ring still closes after a code")))
+
+;; Operation k of seal.aln on ring kr, one for each place that derives an object key. lh and fr are the header and the frame of
+;; log 2, seg a segment.
+(def- key-op ((k i64) (kr sl/SealKeyRing) (lh str) (fr str) (seg str)) -> bool
+  (let ((salt (seq-bytes 33 24)))
+    (case k
+      (0 (res/ok-p (sl/seal-log-header kr 2 11 (seq-bytes 34 24))))
+      (1 (res/ok-p (sl/open-log-header kr lh)))
+      (2 (res/ok-p (sl/seal-segment kr 2 "seg-1-0.adms" (seq-bytes 35 24) 4096 (seq-bytes 7 5000))))
+      (3 (res/ok-p (sl/open-segment kr 2 "seg-1-0.adms" seg)))
+      (4 (res/ok-p (sl/seal-log-frame kr 2 salt 100 11 1 "frame")))
+      (5 (match (sl/open-log-frame kr 2 salt (cat lh fr) 100 11) ((sl/SLogNextFrame _) t) (_ nil)))
+      (6 (res/ok-p (sl/scan-sealed-log kr (cat lh fr) 2 salt 11 10 11 11 t 10)))
+      (else (not (res/ok-p (sl/check-sealed-higher-unlisted-log kr 2 (cat lh fr))))))))
+
+;; A native ring on backend be from the keys of the C interface tests.
+(def- ring-on ((be sl/SealBackend)) -> sl/SealKeyRing
+  (match (sl/seal-keyring-new-from-keys-prechecked be 1 (seq-bytes 16 32) (native-key 50) 42 (native-key 90))
+    ((res/Ok kr) kr) ((res/Err e) (error (sl/seal-err-msg e)))))
+
+;; Each place that derives an object key, from k on: it works, and when its AEAD raises, the error text stays the same, the slot
+;; of the object key is free again and the four of the ring are not, until the ring is wiped.
+(def- chk-key-ops ((k i64) (good sl/SealKeyRing) (lh str) (fr str) (seg str)) -> bool (!io !try)
+  (if (fx> k 7) t
+    (let* ((nm (cat "object key place " (str k))) (_w (chk (key-op k good lh fr seg) (cat nm " must work")))
+           (kr (ring-on (raising-backend t (cond ((fx< k 2) "ADME-v1-LHDR") ((fx< k 4) (cat "ADME" (bytes-byte 1))) (t "ADME-v1-FRM")))))
+           (base (free-slot-count)) (r (xa-try (lambda () (key-op k kr lh fr seg)))))
+      (chk (and (eq (at r 0) 'err) (equal (at r 1) "injected AEAD failure")) (cat nm " must raise: " (str (at r 1))))
+      (chk (fx= (free-slot-count) base) (cat nm " loses the slot of its key"))
+      (sl/seal-keyring-wipe! kr)
+      (chk (fx= (free-slot-count) (fx+ base 4)) (cat nm " wipes the ring"))
+      (chk-key-ops (fx+ k 1) good lh fr seg))))
+
+;; The eight places of key-op, each with a ring of its own for the failure.
+(def- test-object-keys () -> bool (!io !try)
+  (let* ((base (free-slot-count)) (kr (ring-on (skn/seal-backend-native))) (salt (seq-bytes 33 24)))
+    (chk-key-ops 0 kr (unwrap-out (sl/seal-log-header kr 2 11 salt) "lh") (unwrap-str (sl/seal-log-frame kr 2 salt 100 11 1 "frame") "fr")
+                 (unwrap-out (sl/seal-segment kr 2 "seg-1-0.adms" (seq-bytes 49 24) 4096 (seq-bytes 7 5000)) "seg"))
+    (sl/seal-keyring-wipe! kr)
+    (chk (fx= (free-slot-count) base) "object keys lose a slot")
+    (print "  [object keys] slot free after the operation and after a raising AEAD, at all 8 places")
+    t))
 
 ;; An operation on an open native ring raises.
 (def- test-op-raises () -> bool (!io !try !ffi)
@@ -925,7 +983,9 @@
     (chk-write-raises "write with an updated ring" 2)
     (chk-busy-refused)
     (chk-full-handles)
-    (fail-often 70 (log-key-fails-backend))
+    (fail-often 70 0 (raising-backend nil "none") "injected derivation failure")
+    (fail-often 70 0 (raising-backend t "ADME-v1-FRM") "injected AEAD failure")
+    (fail-often 70 3 (raising-backend t "ADME-v1-FRM") "injected AEAD failure")
     (chk-code-keeps-ring)
     (chk-new-ring "after failures")
     (chk (fx= (free-slot-count) base) "a raising operation loses a slot")
@@ -952,6 +1012,7 @@
   (test-ffi-full-table 0)
   (test-each-step-fails)
   (test-op-raises)
+  (test-object-keys)
   (if scan? (test-secret-slot-slab-wipe) (print "[SKIP] /proc/self/mem audit: --no-memory-scan"))
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
