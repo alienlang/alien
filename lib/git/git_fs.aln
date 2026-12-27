@@ -689,20 +689,11 @@
              ((res/Err m) (res/Err m))
              ((res/Ok txt) (shallow-loop txt 0 (map)))))))))
 
-  ;; Return the offset just past the run of 48-byte "parent <40-hex>\n" lines starting at pos.
-  (def- skip-parent-lines ((data str) (pos i64)) -> i64
-    (if (and (fx<= (fx+ pos 48) (len data)) (bytes-span-eq data pos "parent "))
-      (skip-parent-lines data (fx+ pos 48))
-      pos))
-
-  ;; Copy commit o without its parent lines (they follow the 46-byte tree line) so a walk sees a root commit.
-  (def- as-root-commit ((o obj/GitObject)) -> obj/GitObject
-    (let* ((data (obj/gitobject-data o))
-           (end (skip-parent-lines data 46)))
-      (if (fx= end 46)
-        o
-        (let ((body (cat (sub data 0 46) (sub data end (len data)))))
-          (obj/make-gitobject (obj/gitobject-kind o) (obj/gitobject-oid o) (len body) body)))))
+  ;; Rebuild object o from its parsed commit fields without parents, so a walk sees a root commit.
+  (def- as-root-commit ((o obj/GitObject) (cm obj/GitCommitMeta)) -> obj/GitObject
+    (let ((body (cat "tree " (obj/oid-to-hex (obj/gitcommitmeta-tree cm))
+                     "\ncommitter - <> " (str (obj/gitcommitmeta-committer-time cm)) " +0000\n")))
+      (obj/make-gitobject (obj/gitobject-kind o) (obj/gitobject-oid o) (len body) body)))
 
   ;; Commit walk state: the repo plus its shallow set, or the error to report on the first load if that file is bad.
   (type WalkState (pair GitFsRepo (res/Result (map str bool) str)))
@@ -711,7 +702,8 @@
   (def- walk-state ((repo GitFsRepo)) -> WalkState (!fs-ro !try)
     (cons repo (load-shallow repo)))
 
-  ;; Object loader for commit walks: commits listed in the shallow file load as roots, since their parents may be absent.
+  ;; Object loader for commit walks: a commit listed in the shallow file must parse, then loads as a root, since its parents
+  ;; may be absent.
   (def- walk-loader ((st WalkState) (oid str)) -> (res/Result (pair obj/GitObject WalkState) str) (!fs-ro !try)
     (match (cdr st)
       ((res/Err m) (res/Err m))
@@ -719,8 +711,13 @@
        (match (git-fs-read-object-cached (car st) oid)
          ((res/Err m) (res/Err m))
          ((res/Ok pr)
-          (let ((o (car pr)))
-            (res/Ok (cons (if (has shallow oid) (as-root-commit o) o) (cons (cdr pr) (cdr st))))))))))
+          (let ((o (car pr))
+                (st1 (cons (cdr pr) (cdr st))))
+            (if (not (has shallow oid))
+              (res/Ok (cons o st1))
+              (match (obj/parse-commit-meta oid (obj/gitobject-data o))
+                ((res/Err m) (res/Err m))
+                ((res/Ok cm) (res/Ok (cons (as-root-commit o cm) st1)))))))))))
 
   ;; Walk commits reachable from tips in reverse committer-date order matching `git rev-list`.
   (def git-fs-rev-list ((repo GitFsRepo) (tips (list str))) -> (res/Result (list str) str) (!fs-ro !try)

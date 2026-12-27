@@ -576,6 +576,45 @@
              "shallow boundary object bytes unchanged")
       (check (res/err-p r-bad) "malformed shallow file returns Err"))))
 
+;; Compare git-fs-rev-list from tip with `git rev-list`; both must fail or list the same commits.
+(def- check-rev-list-match ((git-bin str) (dir str) (tip str) (label str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((want (git-or-err git-bin dir (list "rev-list" (obj/oid-to-hex tip))))
+         (r (gfs/git-fs-rev-list (open-or-die dir) (list tip)))
+         (got (if (res/err-p r) "ERR" (oids-or-err r))))
+    (check (equal got want) (cat label " rev-list: got " (oids-or-err r) " want " want))))
+
+;; Store each (label . headers) as a commit, list it in the shallow file, and compare the walk with git.
+(def- check-shallow-commits ((git-bin str) (dir str) (cases (list (pair str str)))) -> bool (!io !fs !exec !try)
+  (if (null cases)
+    t
+    (let* ((hex (chomp (git-cmd git-bin dir (list "hash-object" "-t" "commit" "-w" "--literally" "--stdin") "1700002100"
+                                (cat (cdr (car cases)) "\nmsg\n"))))
+           (_s (write-file (sh/path-join dir ".git/shallow") (cat hex "\n"))))
+      (and (check-rev-list-match git-bin dir (nth 0 (parse-hex-lines hex 0 40 nil)) (cat "shallow commit " (car (car cases))))
+           (check-shallow-commits git-bin dir (cdr cases))))))
+
+;; A shallow commit loses its parents wherever they stand in the header, but a malformed parent line still fails the walk.
+(def- test-shallow-commit-headers ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
+  (let* ((r (sh/path-join td "sh_headers"))
+         (_mk (sh/mkdir-p r))
+         (_i (git-cmd git-bin r (list "init" "-q" "-b" "main") "1700002100" ""))
+         (tree (cat "tree " (chomp (git-cmd git-bin r (list "hash-object" "-w" "-t" "tree" "--stdin") "1700002100" "")) "\n"))
+         (par "parent 1111111111111111111111111111111111111111\n")
+         (bad "parent zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\n")
+         (au "author A <a@a> 1700002100 +0000\n")
+         (co "committer A <a@a> 1700002100 +0000\n")
+         (long-au "author AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA <a@a> 1700002100 +0000\n"))
+    (check-shallow-commits git-bin r
+      (list (cons "one parent" (cat tree par au co))
+            (cons "three parents" (cat tree par par par au co))
+            (cons "no parent" (cat tree au co))
+            (cons "parent after other header" (cat tree "note x\n" par au co))
+            (cons "parent after author" (cat tree au par co))
+            (cons "bad parent" (cat tree bad au co))
+            (cons "bad second parent" (cat tree par bad au co))
+            (cons "short parent" (cat tree "parent 1234\n" long-au co))
+            (cons "parent with CR" (cat tree (sub par 0 47) "\r\n" au co))))))
+
 ;; An index written with index.skipHash=true ends in zero bytes and must list the same entries as git ls-files.
 (def- test-skip-hash-index ((git-bin str) (td str)) -> bool (!io !fs !exec !try)
   (let* ((r (sh/path-join td "repo_skiphash"))
@@ -806,7 +845,7 @@
          ;; Phase H: M2/M3/M4/LOW live hardening regressions
          (_p7 (run-live-hardening git-bin td))
          ;; Phase I: shallow clones, index.skipHash, and pseudo refs
-         (_p8 (test-shallow-clone git-bin td))
+         (_p8 (and (test-shallow-clone git-bin td) (test-shallow-commit-headers git-bin td)))
          (_p9 (test-skip-hash-index git-bin td))
          (_p10 (test-pseudo-refs git-bin td))
          (_p11 (test-per-worktree-refs git-bin td))
