@@ -2,6 +2,7 @@
 ;;; build/alien --acr --strict-types -O2 --lib-dir lib --file examples/web/starter_api.aln --out-elf /tmp/starter-api
 ;;; /tmp/starter-api -- --self-test   # no args for port 8080; -- 0 for an ephemeral port
 (import result :as res)
+(import acr_net :as net)
 (import db.store :as db)
 (import db.types :as dt)
 (import web.html :as html)
@@ -106,9 +107,15 @@
          (port (if (null args) 8080 (web/parse-nonneg-i64-strict (car args)))))
     (cond
       ((equal args (list "--self-test")) (self-test eng))
-      ((or (null port) (fx> port 65535)) (print "Usage: starter-api -- [PORT | --self-test]") 2)
+      ((or (and (not (null args)) (not (null (cdr args)))) (null port) (fx> port 65535))
+       (print "Usage: starter-api -- [PORT | --self-test]") 2)
+      ((not (net/acr-signal-arm)) (print-err "starter-api: failed to arm shutdown signals") 1)
       (t
        (let* (((owner (pid CounterCommand)) (spawn (lambda () (serve-db eng)) nil)))
          (match (server/web-server-start port (lambda ((req web/WebReq) (env web/ReqEnv)) -> web/WebResp (handle r owner req)))
            ((res/Err err) (print err) 1)
-           ((res/Ok live) (print (cat "READY " (str (server/web-server-port live)))) (recv-match ('stop 0)))))))))
+           ((res/Ok live)
+            (print (cat "READY " (str (server/web-server-port live))))
+            (let ((signal (net/acr-signal-wait -1)))
+              (server/web-server-stop live)
+              (if (null signal) 1 0)))))))))

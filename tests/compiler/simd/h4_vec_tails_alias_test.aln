@@ -963,6 +963,24 @@
         (error (cat "[FAIL] const-bound overlap parity: O1=" o1 " O2=" o2 " AVX2=" o2a " SSE2=" o2s))))
     0))
 
+;; Check CLI argument arity and wait for a live listener before testing shutdown.
+(def- check-starter-api-cli ((bin str) (dir str)) -> i64 (!io !exec !try)
+  (let* ((extra (sh/exec-cmd (list "timeout" "2" bin "--" "0" "extra") ""))
+         (cmd (cat "\"$1\" -- 0 >\"$2\" 2>&1 & pid=$!\n"
+                   "while kill -0 \"$pid\" 2>/dev/null; do\n"
+                   "  if grep -q '^READY ' \"$2\"; then kill -TERM \"$pid\"; break; fi\n"
+                   "  sleep 0.05\n"
+                   "done\n"
+                   "wait \"$pid\"; rc=$?; cat \"$2\"; exit \"$rc\""))
+         (term (sh/exec-cmd (list "timeout" "-k" "2" "10" "sh" "-c" cmd "sh" bin (cat dir "/starter.log")) ""))
+         (extra-ok (and (fx= (at extra 0) 2) (equal (at extra 1) "Usage: starter-api -- [PORT | --self-test]\n")))
+         (term-ok (and (fx= (at term 0) 0) (s/starts-with (at term 1) "READY "))))
+    (print (cat (if extra-ok "[PASS] " "[FAIL] ") "starter-api rejects a second port argument"
+                (if extra-ok "" (cat " (rc=" (str (at extra 0)) "): " (at extra 1) (at extra 2)))))
+    (print (cat (if term-ok "[PASS] " "[FAIL] ") "starter-api exits cleanly on SIGTERM"
+                (if term-ok "" (cat " (rc=" (str (at term 0)) "): " (at term 1) (at term 2)))))
+    (if (and extra-ok term-ok) 0 (error "starter-api CLI checks failed"))))
+
 ;; Inner body of Gate 3-7 runner (wrapped by `xa-cli-main` to guarantee scratch cleanup on failure).
 (def- run-gates ((alien str) (irv str) (dir str)) -> i64 (!io !fs !exec !try)
   (let* ((src-f (cat dir "/corpus.aln"))
@@ -1063,8 +1081,9 @@
     (run-acr-revoke-unit air-f)
     ;; Gate 6b starter_api.aln --acr build check
     (let ((sapi (cat dir "/starter_api_acr")))
-      (must-exec (list alien "-O2" "--acr" "--lib-dir" "lib" "--file" "examples/web/starter_api.aln" "--bin" sapi) "Gate 6b starter_api.aln --acr")
-      (print "[PASS] Gate 6b: examples/web/starter_api.aln --acr"))
+      (must-exec (list alien "-O2" "--acr" "--strict-types" "--lib-dir" "lib" "--file" "examples/web/starter_api.aln" "--bin" sapi) "Gate 6b starter_api.aln --acr")
+      (print "[PASS] Gate 6b: examples/web/starter_api.aln --acr")
+      (check-starter-api-cli sapi dir))
     0))
 
 ;; Main Gate 3-7 verification runner (always cleans up temporary scratch directory).
