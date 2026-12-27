@@ -87,6 +87,8 @@ curl -si -X POST "http://127.0.0.1:$PORT/api/users/42"
 
 Stop the demo with Ctrl+C. [`web-server-start`](../lib/web/server.aln) creates four `SO_REUSEPORT` listeners by default, with one acceptor actor per listener, so it is not necessary to run four processes.
 
+On Windows, listeners cannot share the same address and port, so a `SO_REUSEPORT` group of more than one fails to start. The AlienWeb server does not build for Windows yet. Use [`acr-http-start`](../lib/acr_http.aln) without `:reuseport t`: its acceptors share one listener by default.
+
 The handler itself is pure; the server owns networking, time and actor lifecycle. In a longer-running application, keep the handle and use `web-server-stop` to request shutdown of the acceptors.
 
 ## Typed Routing and Canonical Paths

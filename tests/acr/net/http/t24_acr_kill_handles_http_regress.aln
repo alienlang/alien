@@ -9,10 +9,14 @@
 ;;;      closes the connection, so a pipelined request is never answered behind it.
 ;;;   5. HTTP framing: handler or caller Transfer-Encoding / Content-Length never reaches the wire beside the
 ;;;      framing actually used (no TE + CL pair, no Content-Length that disagrees with the body).
+;;;   6. Server stop: acceptors that ended before acr-http-stop, because their listener was gone, still count, so
+;;;      an HTTP or HTTPS stop does not wait 3 s for reports that it already had. An acceptor that the supervisor
+;;;      restarts after such a report counts once, so the drain still waits for its slower siblings.
 
 (import acr_net :as net)
 (import acr_http :as http)
 (import acr_supervisor :as sup)
+(import acr_tls :as tls)
 (import acr_pure_helpers :only (has-sub))
 
 ;; Assert that cond-ok is truthy, aborting with a clear diagnostic otherwise.
@@ -345,8 +349,51 @@
       (and (fx= (count-sub req "ontent-" 0 0) 1) (has-sub req "Content-Length: 23\r\n"))))
   t)
 
+;; Close the listener behind the server's back, give its acceptors time to end, then stop the server.
+(def- check-early-drain ((label str) (srv any)) -> bool (!io !actors !dyn)
+  (assert-ok (cat label " server started") (mapp srv))
+  (assert-ok (cat label " listener closed") (net/acr-tcp-close (get srv ':lfd)))
+  (pause-ms 600)
+  (let* ((t0 (sys-time-ns)) (ok (http/acr-http-stop srv)) (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (assert-ok (cat label " stop took " (str ms) " ms") (and ok (fx< ms 2000)))))
+
+;; The pid of the first acceptor under supervisor sup.
+(def- first-acceptor ((sup pid)) !actors
+  (send sup (list 'which-children (self)))
+  (recv-match ((list 'children kids) (cadr (car kids))) ((:after 5000) nil)))
+
+;; Let the first acceptor report and end, then kill it. Its successor reports again. A drain for the server's own n
+;; acceptors plus this actor, in the role of a slow sibling that still holds an accepted socket, must wait for the
+;; late report and close that socket.
+(def- check-restarted-slot ((label str) (srv any) (n i64) (wrap (fn (i64) any))) -> bool (!io !actors !dyn)
+  (assert-ok (cat label " server started") (mapp srv))
+  (let* ((_c (net/acr-tcp-close (get srv ':lfd))) (_p (pause-ms 300)) (sup (get srv ':sup)) (old (first-acceptor sup))
+         (_k (sup/exit-actor old 'kill)) (_q (pause-ms 300)) (new (first-acceptor sup)) (reaper (get srv ':reaper))
+         (l (net/acr-tcp-listen 0)) (c (net/acr-tcp-connect "127.0.0.1" (cdr l) 5000)) (held (net/acr-tcp-accept (car l) 5000)))
+    (assert-ok (cat label " acceptor restarted") (and (pidp old) (pidp new) (not (equal old new))))
+    (send reaper (list 'drain (fx+ n 1) (self)))
+    (if (fx> n 1) (net/acr-tcp-close (nth 1 (get srv ':listeners))) nil)
+    (assert-ok (cat label " drain waits for the slow sibling")
+      (recv-match ((list 'reaper-drained _) nil) ((:after 500) t)))
+    (send reaper (wrap held))
+    (send reaper (list 'drained 'slow-sibling))
+    (assert-ok (cat label " drain ends with the last report")
+      (recv-match ((list 'reaper-drained _) t) ((:after 1500) nil)))
+    (assert-ok (cat label " late socket closed") (equal (net/acr-tcp-read c 1 2000) ""))
+    (assert-ok (cat label " cleanup") (and (net/acr-tcp-close c) (net/acr-tcp-close (car l)) (http/acr-http-stop srv)))))
+
+;; Phase 6: four acceptors on one plain listener, then the single HTTPS acceptor.
+(def- phase-early-drain () (!io !fs-ro !actors !dyn)
+  (let ((cp (tls/acr-tls-self-signed-cert)) (opts (map ':accept-poll-ms 50)))
+    (check-early-drain "early drain: HTTP" (http/acr-http-start 0 (make-handler) opts))
+    (check-early-drain "early drain: HTTPS" (http/acr-https-serve-opts 0 (make-handler) (car cp) (cdr cp) opts))
+    (check-restarted-slot "restarted slot: HTTP" (http/acr-http-start 0 (make-handler) (map ':accept-poll-ms 50 ':acceptors 2 ':reuseport t))
+      2 (lambda (fd) fd))
+    (check-restarted-slot "restarted slot: HTTPS" (http/acr-https-serve-opts 0 (make-handler) (car cp) (cdr cp) opts)
+      1 (lambda (fd) (list 'accept-fd fd)))))
+
 ;; Run every phase and print the PASS line.
-(def xa-cli-main () (!io !net !fs !actors !dyn)
+(def xa-cli-main () (!io !net !fs !fs-ro !actors !dyn)
   (phase-genwrap)
   (phase-kill-parked (str (sys-time-ns)))
   (let* ((srv (http/acr-http-start 0 (make-handler) (map ':read-timeout-ms 2000)))
@@ -356,5 +403,6 @@
     (phase-informational port)
     (phase-framing port)
     (http/acr-http-stop srv)
-    (print "PASS t24_acr_kill_handles_http_regress: genwrap=ok kill_parked=4 cookies=ok informational=ok framing=ok")
+    (phase-early-drain)
+    (print "PASS t24_acr_kill_handles_http_regress: genwrap=ok kill_parked=4 cookies=ok informational=ok framing=ok early_drain=ok")
     0))

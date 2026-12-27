@@ -1523,7 +1523,7 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
     '("self" "spawn" "spawn_link" "send" "recv" "recv_timeout" "recv_mbox_raw" "recv_i64_vec" "recv_f64_vec"
       "link" "unlink" "monitor" "demonitor" "trap_exit" "exit_signal" "pid_alive" "make_ref" "future" "force"
       "pmap" "pmap_vec" "pfold" "par_run" "monotonic_ns" "dns_local_only" "dns_udp_bind" "dns_udp_close"
-      "tcp_listen" "tcp6_listen" "tcp_accept" "tcp_connect"
+      "tcp_listen" "tcp6_listen" "tcp_listen_reuseport" "tcp6_listen_reuseport" "tcp_accept" "tcp_connect"
       "tcp6_connect" "tcp_read" "tcp_write" "tcp_peer_addr" "tcp_owner_cas" "tcp_close" "udp_bind" "udp_send_to"
       "udp_recv_from" "udp_close" "read_file" "write_file" "append_file" "bytes_write_file" "sys_stat" "sys_mkdir"
       "sys_rename" "sys_unlink" "sys_lstat" "sys_getcwd" "sys_readdir" "fd_fdatasync" "fd_open" "fd_close"

@@ -1701,6 +1701,8 @@ routine \"rt_acr_win_net_deadline\" ((tmo i64)) i64 ($x14 (<= tmo 0) 0) ($x9 (no
 
 ;; Serialize the lazy WSAStartup under admission, never after shutdown has closed it. The provisional socket belongs to
 ;; this request until commit observes no forced exit under the mailbox lock; otherwise reactor teardown owns it.
+;; rt_acr_win_net_live tells whether key names an open socket of any kind, without borrowing or touching it. A listener
+;; whose accept lane is terminal (+176) can never accept again, so report it closed or its accept loop would spin forever.
 (def- xa-acr-win-net-owner ()
   (xa-std-parse-lisp
 "(routine \"rt_acr_win_net_ready\" () -> (i64) ($x9 (act (call \"rt_acr_current_actor\")) ($x14 (== (
@@ -1725,8 +1727,11 @@ key (call \"rt_acr_win_reactor_register\" s 4)) ($x11 (== key 0) (call-void \"rt
 node) (ret (nil))) ($x11 (== (call \"rt_acr_win_dns_own_attach\" act key node) 0) (call
 \"rt_acr_win_reactor_close\" key 0) (ret (nil))) ($x3 (i64->ptr (- (val->i64 cell) 1)) 8 (shl key 3) 16 (
 shl port 3)) (ret cell)))) (routine \"rt_acr_win_net_stream\" ((key i64)) i64 ($x9 (r (call
-\"rt_acr_win_reactor_get\" key 2)) (ret (if (== r 0) (call \"rt_acr_win_reactor_get\" key 3) r)))) (
-routine \"rt_acr_win_net_stream_kind\" ((key i64)) i64 ($x9 (r (call \"rt_acr_win_net_stream\" key) kind 0
+\"rt_acr_win_reactor_get\" key 2)) (ret (if (== r 0) (call \"rt_acr_win_reactor_get\" key 3) r))))
+(routine \"rt_acr_win_net_live\" ((key i64)) i64 (call-void \"rt_acr_win_reactor_lock\") ($x9 (r (call
+\"rt_acr_win_reactor_slot\" key) ok 0) (if (!= r 0) (if (and (== ($x6 r 24) 1) (or (!= ($x6 r 16) 1)
+(== ($x6 r 176) 0))) (set! ok 1))) (call-void \"rt_acr_win_reactor_unlock\") (ret ok))) (routine
+\"rt_acr_win_net_stream_kind\" ((key i64)) i64 ($x9 (r (call \"rt_acr_win_net_stream\" key) kind 0
 ) ($x11 (!= r 0) (set! kind ($x6 r 16)) (call-void \"rt_acr_win_reactor_put\" r)) (ret kind)))"))
 
 ;; Windows constants throughout: AF_INET6 23, SOL_SOCKET 65535, SO_EXCLUSIVEADDRUSE -5, IPPROTO_IPV6 41,
@@ -1765,6 +1770,8 @@ call-void \"rt_acr_win_net_encode\" sa 23 port 0) (ret (call \"rt_acr_parse_ipv6
 sa) 0)) 23) (tailcall \"rt_acr_fmt_ipv6\" (+ sa 8))) (tailcall \"rt_acr_fmt_ipv4\" (+ sa 4)))") '$__0 (xa-acr-rn-sa-port 'sa)))
 
 ;; Listeners: a negative port binds every interface, otherwise loopback only, as on the other targets.
+;; Windows cannot share a port between listeners safely: SO_REUSEADDR lets any process take it over. The reuseport forms
+;; bind exclusively, so the first listener of a group works and every further one on its port fails with nil.
 (def- xa-acr-win-net-listen ()
   (xa-air-rt-tmpl-s1 (xa-std-parse-lisp
 "(routine \"rt_acr_win_net_listen\" ((port_val val) (af i64)) -> (val) (call-void \"rt_w1s_chk_cap\" 8) (
@@ -1775,8 +1782,9 @@ sa af port (if (< raw 0) 0 16777343)) (if (and (== af 23) (>= raw 0)) ($x4 (i64-
 call \"rt_acr_win_net_bound\" sa 1)) ($x14 (== s -1) (nil)) ($x11 (!= (trunc i32 (call-ext-raw \"listen\"
 0 s 2147483647)) (trunc i32 0)) (call-void \"rt_acr_win_net_discard\" s) (ret (nil))) (ret (call
 \"rt_acr_win_net_publish\" act s 1 cell)))))))) (routine \"rt_acr_tcp_listen\" ((port_val val)) -> (val) (
-tailcall \"rt_acr_win_net_listen\" port_val 2)) (routine \"rt_acr_tcp6_listen\" ((port_val val)) -> (val)
-(tailcall \"rt_acr_win_net_listen\" port_val 23))")
+tailcall \"rt_acr_win_net_listen\" port_val 2)) (routine \"rt_acr_tcp6_listen\" ((port_val val)) -> (val) (tailcall \"rt_acr_win_net_listen\" port_val 23))
+(routine \"rt_acr_tcp_listen_reuseport\" ((port_val val)) -> (val) (tailcall \"rt_acr_win_net_listen\" port_val 2))
+(routine \"rt_acr_tcp6_listen_reuseport\" ((port_val val)) -> (val) (tailcall \"rt_acr_win_net_listen\" port_val 23))")
     '$__0 (xa-acr-rn-chk-tag '(pw) 0 "rt_err_not_num" '(ret (nil)))))
 
 ;; WSAEWOULDBLOCK means pending. Only FD_CONNECT without a latched error, then a clear SO_ERROR (4103) on the same
@@ -1831,6 +1839,7 @@ act key) 0) (nil)) (ret (fix-word (shl key 3))))))))")
 
 ;; One receive loop serves streams (sa 0) and datagrams. Buffers are native and never move across a park. The TC
 ;; scratch words own a mapped buffer only while boxing, when an allocation failure may escape.
+;; Accept loops probe an idle listener with a zero-byte read: "" while the handle is open, nil once closed.
 (def- xa-acr-win-net-read ()
   (xa-air-rt-tmpl-s1 (xa-std-parse-lisp
 "(routine \"rt_acr_win_net_recv\" (($x7 act op mode buf n sa)) i64 ($x9 (alen (ptr->i64 (alloca 8))) (while
@@ -1845,9 +1854,10 @@ i64->ptr tc) 88 buf 312 cap) (let ((out val (call \"rt_w1s_str_from_buf\" buf n)
 312 0) (call-void \"rt_acr_win_reactor_free\" buf) (ret out)))) (routine \"rt_acr_tcp_read\" ((fd_val val)
 (max_bytes_val val) (timeout_ms_val val)) -> (val) (call-void \"rt_w1s_chk_cap\" 8) ($x9 (fw (val->i64
 fd_val) mw (val->i64 max_bytes_val) tw (val->i64 timeout_ms_val)) $__0 ($x8 (n (sar mw 3) tmo (sar tw 3)
-key (sar fw 3) cap (if (> n 4096) n 0) buf (ptr->i64 (alloca 4096))) ($x14 (or (< n 0) (> n 16777216)) (
-nil)) ($x9 (kind (call \"rt_acr_win_net_stream_kind\" key) act (call \"rt_acr_current_actor\") rc -1) (
-$x14 (== kind 0) (nil)) ($x14 (== n 0) (data \"acr_d_reactor_empty\")) ($x11 (!= cap 0) (set! buf (call
+key (sar fw 3) cap (if (> n 4096) n 0) buf (ptr->i64 (alloca 4096))) ($x14 (or (< n 0) (> n 16777216)) (nil))
+($x11 (== n 0) (if (== (call \"rt_acr_win_net_live\" key) 0) (ret (nil))) (ret (data \"acr_d_reactor_empty\")))
+($x9 (kind (call \"rt_acr_win_net_stream_kind\" key) act (call \"rt_acr_current_actor\") rc -1) (
+$x14 (== kind 0) (nil)) ($x11 (!= cap 0) (set! buf (call
 \"rt_pal_mmap_anon_raw\" cap)) ($x14 (<= buf 0) (nil))) ($x9 (op (call \"rt_acr_win_net_start\" act key
 kind 0 (call \"rt_acr_win_net_deadline\" tmo))) ($x11 (!= op 0) (set! rc (call \"rt_acr_win_net_recv\" act
 op (if (== tmo 0) 1 0) buf n 0)) (call-void \"rt_acr_win_net_finish\" act op))) ($x11 (< rc 0) (if (!= cap
@@ -1966,7 +1976,7 @@ shl port 3)) (nil))) (addr val (call \"rt_b_cons\" ip tail))) (tailcall \"rt_b_c
 ;; Hooks with fixed arities, in the order of their static closure descriptors.
 (def- xa-acr-win-net-bclo-specs ()
   '(("dns_local_only" . 0) ("dns_udp_bind" . 2) ("dns_udp_close" . 1)
-    ("tcp_listen" . 1) ("tcp6_listen" . 1) ("tcp_accept" . 2) ("tcp_connect" . 3) ("tcp6_connect" . 3)
+    ("tcp_listen" . 1) ("tcp6_listen" . 1) ("tcp_listen_reuseport" . 1) ("tcp6_listen_reuseport" . 1) ("tcp_accept" . 2) ("tcp_connect" . 3) ("tcp6_connect" . 3)
     ("tcp_read" . 3) ("tcp_write" . 3) ("tcp_peer_addr" . 1) ("tcp_owner_cas" . 4) ("tcp_close" . 1)
     ("udp_bind" . 2) ("udp_send_to" . 5) ("udp_recv_from" . 3) ("udp_close" . 1)))
 
@@ -1976,7 +1986,7 @@ shl port 3)) (nil))) (addr val (call \"rt_b_cons\" ip tail))) (tailcall \"rt_b_c
     (xa-acr-win-net-bclos (cdr specs)
       (xa-rt-data-bclo (cat "rt_acr_clo_" (caar specs)) (cat "rt_acr_" (caar specs)) (cdar specs) acc))))
 
-;; Static closure descriptors for the 17 Winsock and DNS hooks.
+;; Static closure descriptors for the 19 Winsock and DNS hooks.
 (def- xa-acr-win-net-data-ir ()
   (reverse (xa-acr-win-net-bclos (xa-acr-win-net-bclo-specs) (xa-asm nil (align8)))))
 
@@ -2020,13 +2030,13 @@ data \"acr_d_tcp_peer_mapped\" \"raw\" \"::ffff:\")")
       "rt_acr_win_net_finish:ii: rt_acr_win_net_wait:ii: rt_acr_win_net_yield:ii: rt_acr_win_net_turn:iii:i "
       "rt_acr_win_net_done:iiiii:i rt_acr_win_net_deadline:i:i rt_acr_win_net_ready::i rt_acr_win_net_discard:i: "
       "rt_acr_win_net_commit:ii:i rt_acr_win_net_publish:iiiv:v rt_acr_win_net_publish_dns:iiiv:v "
-      "rt_acr_win_net_stream:i:i rt_acr_win_net_stream_kind:i:i "
+      "rt_acr_win_net_stream:i:i rt_acr_win_net_live:i:i rt_acr_win_net_stream_kind:i:i "
       "rt_acr_win_net_option:iiii:i rt_acr_win_net_configure:iiii:i rt_acr_win_net_socket:iii:i rt_acr_win_net_bound:ii:i "
       "rt_acr_win_net_encode:iiii: rt_acr_win_net_parse:viii:i rt_acr_win_net_dest:ii:i rt_acr_win_net_peer_ip:i:v "
       "rt_acr_win_net_listen:vi:v rt_acr_win_net_attempt:iii:i rt_acr_win_net_handshake:iiiii:i rt_acr_win_net_connect:vvvi:v "
       "rt_acr_win_net_take:iii:i rt_acr_win_net_recv:iiiiii:i rt_acr_win_net_box:iii:v rt_acr_win_net_send:iiiv:i "
       "rt_acr_win_net_sendto:iiiiv:i rt_acr_win_net_close:vi:v rt_acr_tcp_listen:v:v rt_acr_tcp6_listen:v:v rt_acr_tcp_accept:vv:v "
-      "rt_acr_tcp_connect:vvv:v rt_acr_tcp6_connect:vvv:v rt_acr_tcp_read:vvv:v rt_acr_tcp_write:vvv:v "
+      "rt_acr_tcp_listen_reuseport:v:v rt_acr_tcp6_listen_reuseport:v:v rt_acr_tcp_connect:vvv:v rt_acr_tcp6_connect:vvv:v rt_acr_tcp_read:vvv:v rt_acr_tcp_write:vvv:v "
       "rt_acr_tcp_peer_addr:v:v rt_acr_tcp_owner_cas:vvvv:v rt_acr_tcp_close:v:v rt_acr_udp_bind:vv:v "
       "rt_acr_dns_udp_bind:vv:v rt_acr_dns_udp_close:v:v "
       "rt_acr_udp_send_to:vvvvv:v rt_acr_udp_recv_from:vvv:v rt_acr_udp_close:v:v rt_acr_parse_ipv6:iii:i "
