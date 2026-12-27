@@ -147,17 +147,11 @@
   (def sim-nvme-make-id-ns ((nsze i64) (lba-size i64) (meta-size i64) (nsfeat i64)
                             (nawupf i64) (nabo i64) (nabspf i64)) -> str
     (let* ((lbads (cond ((fx= lba-size 512) 9) ((fx= lba-size 4096) 12) (t 0)))
-           (b0 (sim-fill-bytes 4096 0))
-           (b1 (sim-set-u64 b0 0 nsze))
-           (b2 (sim-set-u8 b1 24 nsfeat))
-           (b3 (sim-set-u8 b2 25 0))
-           (b4 (sim-set-u8 b3 26 0))
-           (b5 (sim-set-u16 b4 36 nawupf))
-           (b6 (sim-set-u16 b5 42 nabo))
-           (b7 (sim-set-u16 b6 44 nabspf))
-           (b8 (sim-set-u16 b7 128 meta-size))
-           (b9 (sim-set-u8 b8 130 lbads)))
-      b9))
+           (id (sim-set-u64 (sim-fill-bytes 4096 0) 0 nsze))
+           (with-features (sim-set-u8 id 24 nsfeat))
+           (with-awupf (sim-set-u16 with-features 36 nawupf))
+           (with-boundaries (sim-set-u32 with-awupf 42 (fxor (fxand nabo 65535) (fxshl nabspf 16)))))
+      (sim-set-u32 with-boundaries 128 (fxor (fxand meta-size 65535) (fxshl lbads 16)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Deterministic NVMe Controller Simulator
