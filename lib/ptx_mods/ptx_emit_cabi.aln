@@ -61,9 +61,9 @@
   ;; Wraps msg in an err pair.
   (def- err ((msg str)) -> (pair sym any) (cons 'err msg))
 
-  ;; Looks up key k in a small constant association list of (k . v) pairs.
-  (def- tbl-get ((k any) (xs (list any)) (dflt any)) -> any
-    (cond ((null xs) dflt) ((equal k (car (car xs))) (cdr (car xs))) (t (tbl-get k (cdr xs) dflt))))
+  ;; Looks up a symbol in a small constant association list.
+  (def- tbl-get ((k sym) (xs (list any)) (dflt any)) -> any
+    (cond ((null xs) dflt) ((eq k (car (car xs))) (cdr (car xs))) (t (tbl-get k (cdr xs) dflt))))
 
   ;; Returns t iff symbol k appears in a small constant list xs.
   (def- mem-sym-p ((k sym) (xs (list sym))) -> bool
@@ -527,12 +527,15 @@
   ;; Appends one PTX instruction line to state (compact: no redundant leading indent).
   (def- emit-ln ((st CabiState) (line str)) -> CabiState
     (cabistate-with-lines st (cons line (cabistate-lines st))))
-  ;; Appends multiple indented PTX instruction lines in order.
+  ;; Reverses lines onto an existing tail without rebuilding compiler state.
+  (def- reverse-lines-onto ((lines (list str)) (tail (list str))) -> (list str)
+    (if (null lines) tail (reverse-lines-onto (cdr lines) (cons (car lines) tail))))
+  ;; Appends a sequence of instructions to the reversed body in one state update.
   (def- emit-lns ((st CabiState) (ls (list str))) -> CabiState
-    (if (null ls) st (emit-lns (emit-ln st (car ls)) (cdr ls))))
+    (if (null ls) st (cabistate-with-lines st (reverse-lines-onto ls (cabistate-lines st)))))
   ;; Appends one unindented PTX label line to state.
   (def- emit-lbl ((st CabiState) (lbl str)) -> CabiState
-    (cabistate-with-lines st (cons (cat lbl ":") (cabistate-lines st))))
+    (emit-ln st (cat lbl ":")))
   ;; Formats an unsigned 32-bit integer as 8 uppercase hex digits (delegated to ptx_emit_cabi_sm100).
   (def- u32-hex8 ((v i64)) -> str (s100/u32-hex8 v))
   ;; Formats a typed literal as a PTX immediate token string (delegated to ptx_emit_cabi_sm100).
@@ -911,8 +914,8 @@
         ((eq tag 'c-math-f64)
          (with-ok ((ra (emit-expr st (nth 3 e))))
            (let* ((op (nth 2 e))
-                  (opc (tbl-get op '((sqrt-rn . "sqrt.rn.f64") (rcp-rn . "rcp.rn.f64")) "")))
-             (if (fx= (len opc) 0)
+                  (opc (and (symbolp op) (tbl-get op '((sqrt-rn . "sqrt.rn.f64") (rcp-rn . "rcp.rn.f64")) nil))))
+             (if (not opc)
                (err (cat "unsupported f64 math op: " (str op)))
                (let ((d (alloc-treg (cdr ra) 'fd)))
                  (ok (cons (car d) (emit-ln (cdr d) (cat opc " " (car d) ", " (car ra) ";")))))))))
@@ -1870,15 +1873,15 @@
               (cdr ps)))))))
 
   ;; Collects static shared memory declarations and populates smem symbol & PTX-id tables for one kernel.
-  (def- build-smems ((ss (list any)) (sm any) (ids any) (decls (list str))) -> (pair sym any)
+  (def- build-smems ((ss (list any)) (sm any) (ids any) (decls (list str))) -> (list any)
     (if (null ss)
-      (ok (list sm ids (reverse decls)))
-      (let* ((s (car ss)) (nm (cabismem-name s)) (id (sm80/ptx-ident nm)) (k (cabismem-kind s)))
-        (if (eq k 'extern)
-          (build-smems (cdr ss) (put sm nm id) (put ids id t) decls)
-          (build-smems (cdr ss) (put sm nm id) (put ids id t)
-                       (cons (cat ".shared .align " (str (cabismem-align s)) " .b8 " id
-                                  "[" (str (cabismem-bytes s)) "];") decls))))))
+      (list sm ids (reverse decls))
+      (let* ((s (car ss)) (nm (cabismem-name s)) (id (sm80/ptx-ident nm)))
+        (build-smems (cdr ss) (put sm nm id) (put ids id t)
+          (if (eq (cabismem-kind s) 'extern)
+            decls
+            (cons (cat ".shared .align " (str (cabismem-align s)) " .b8 " id
+                       "[" (str (cabismem-bytes s)) "];") decls))))))
 
   ;; Formats .reg declarations for permanent (%v<cls>) and temporary (%t<cls>) register banks (delegated to s100).
   (def- fmt-reg-decls ((vm any) (tm any) (specs (list any)) (acc (list str))) -> (list str) (s100/fmt-reg-decls vm tm specs acc))
@@ -1888,22 +1891,21 @@
 
   ;; Compiles one CabiKernel into its .visible .entry PTX block.
   (def- emit-one-kernel ((k CabiKernel) (target sym) (vp any) (ext-ids any)) -> (pair sym any)
-    (with-ok ((sr (build-smems (cabikernel-smem k) (map) ext-ids nil))
-              (pl (fmt-param-decls (cabikernel-params k) (map) (map) (nth 1 sr) nil))
-              (st0 (prescan-ra (make-cabistate target vp (map) (map) (map) 0 (map) (map) 0 (map) (nth 0 sr) (map) nil nil)
-                               (cabikernel-body k)))
-              (st1 (emit-stmts (emit-prologue st0 (cabikernel-params k)) (cabikernel-body k)))
-              (_cg (s100/check-tcgen05-group-lines (cabistate-lines st1) 0)))
-      (let* ((st-e (emit-ln st1 "ret;"))
-             (specs '((p . "pred") (r . "s32") (ru . "u32") (rd . "s64") (rdu . "u64")
-                      (f . "f32") (fd . "f64") (rb . "b32") (rdb . "b64") (rhu . "u16") (rhb . "b16")))
-             (rdecls (append (fmt-reg-decls (cabistate-vregs st-e) (cabistate-tmax st-e) specs nil)
-                             (reverse (cabistate-ra-decls st-e))))
-             (hdr (cat ".visible .entry " (sm80/sanitize-kernel-name (cabikernel-name k)) "("
-                       (if (null pl) "" (cat "\n" (string-join pl ",\n") "\n")) ")"
-                       (fmt-ntid-dir k) "\n{"))
-             (body-parts (append (nth 2 sr) rdecls (reverse (cabistate-lines st-e)))))
-        (ok (cat hdr "\n" (string-join body-parts "\n") "\n}\n")))))
+    (let ((sr (build-smems (cabikernel-smem k) (map) ext-ids nil)))
+      (with-ok ((pl (fmt-param-decls (cabikernel-params k) (map) (map) (nth 1 sr) nil))
+                (st0 (prescan-ra (make-cabistate target vp (map) (map) (map) 0 (map) (map) 0 (map) (nth 0 sr) (map) nil nil)
+                                 (cabikernel-body k)))
+                (st1 (emit-stmts (emit-prologue st0 (cabikernel-params k)) (cabikernel-body k)))
+                (_cg (s100/check-tcgen05-group-lines (cabistate-lines st1) 0)))
+        (let* ((specs '((p . "pred") (r . "s32") (ru . "u32") (rd . "s64") (rdu . "u64")
+                        (f . "f32") (fd . "f64") (rb . "b32") (rdb . "b64") (rhu . "u16") (rhb . "b16")))
+               (rdecls (append (fmt-reg-decls (cabistate-vregs st1) (cabistate-tmax st1) specs nil)
+                               (reverse (cabistate-ra-decls st1))))
+               (hdr (cat ".visible .entry " (sm80/sanitize-kernel-name (cabikernel-name k)) "("
+                         (if (null pl) "" (cat "\n" (string-join pl ",\n") "\n")) ")"
+                         (fmt-ntid-dir k) "\n{"))
+               (body (reverse-lines-onto (cabistate-lines st1) '("ret;" "}\n"))))
+          (ok (string-join (cons hdr (append (nth 2 sr) rdecls body)) "\n"))))))
 
   ;; Collects deduplicated module-scope .extern .shared declarations and PTX symbol IDs across all kernels.
   (def- collect-extern-smems ((ks (list any)) (seen any) (acc (list str))) -> (pair sym any)
@@ -1916,11 +1918,14 @@
   (def- collect-kernel-externs ((ss (list any)) (seen any) (acc (list str))) -> (pair sym any)
     (if (null ss)
       (ok (cons seen acc))
-      (let* ((s (car ss)) (nm (cabismem-name s)) (id (sm80/ptx-ident nm)))
-        (if (or (not (eq (cabismem-kind s) 'extern)) (has seen id))
+      (let ((s (car ss)))
+        (if (not (eq (cabismem-kind s) 'extern))
           (collect-kernel-externs (cdr ss) seen acc)
-          (with-ok ((dr (sm80/emit-extern-smem-decl (cabismem-align s) id)))
-            (collect-kernel-externs (cdr ss) (put seen id t) (cons (car dr) acc)))))))
+          (let ((id (sm80/ptx-ident (cabismem-name s))))
+            (if (has seen id)
+              (collect-kernel-externs (cdr ss) seen acc)
+              (with-ok ((dr (sm80/emit-extern-smem-decl (cabismem-align s) id)))
+                (collect-kernel-externs (cdr ss) (put seen id t) (cons (car dr) acc)))))))))
 
   ;; Emits all kernels sequentially into a list of entry blocks.
   (def- emit-kernels-loop ((ks (list any)) (target sym) (vp any) (ext-ids any) (acc (list str))) -> (pair sym any)
@@ -1937,16 +1942,28 @@
         (with-ok ((dr (sm80/emit-extern-smem-decl (cabismem-align s) id)))
           (ok (cat (car dr) "\n"))))))
 
+  ;; Formats the common module header with the caller's trailing separator.
+  (def- fmt-module-header ((target sym) (ver str) (exts (list str)) (ending str)) -> str
+    (cat ".version " ver "\n.target " (str target) "\n.address_size 64"
+         (if (null exts) "" (string-join (cons "" exts) "\n")) ending))
+
   ;; Emits a PTX module header (.version, .target, .address_size 64, optional extern smem decls).
   (def cabi-module-header ((target sym) (ver str) (smems (list any))) -> (pair sym any)
     (if (not (or (ir/target-arch-p target) (s100/legacy-target-p target)))
       (err (cat "unsupported target: " (str target)))
       (with-ok ((vp (s100/parse-ptx-ver ver))
-                (_tv (s100/target-ver-ok-p target vp))
-                (r (collect-kernel-externs smems (map) nil)))
-        (let ((exts (reverse (cdr r))))
-          (ok (cat ".version " ver "\n.target " (str target) "\n.address_size 64"
-                   (if (null exts) "" (cat "\n" (string-join exts "\n"))) "\n\n"))))))
+                (_tv (s100/target-ver-ok-p target vp)))
+        (cond
+          ((null smems) (ok (fmt-module-header target ver nil "\n\n")))
+          ((null (cdr smems))
+           (let ((s (car smems)))
+             (if (eq (cabismem-kind s) 'extern)
+               (with-ok ((d (sm80/emit-extern-smem-decl (cabismem-align s) (sm80/ptx-ident (cabismem-name s)))))
+                 (ok (fmt-module-header target ver (list (car d)) "\n\n")))
+               (ok (fmt-module-header target ver nil "\n\n")))))
+          (t
+           (with-ok ((r (collect-kernel-externs smems (map) nil)))
+             (ok (fmt-module-header target ver (reverse (cdr r)) "\n\n"))))))))
 
   ;; Emits a complete multi-entry PTX module with explicit version string (e.g. "7.0" or "8.7").
   (def emit-cabi-module-ver ((target sym) (ver str) (kernels (list any))) -> (pair sym any)
@@ -1959,10 +1976,7 @@
                  (_tv (s100/target-ver-ok-p target vp))
                  (ext-r (collect-extern-smems kernels (map) nil))
                  (blks (emit-kernels-loop kernels target vp (car ext-r) nil)))
-         (let* ((exts (cdr ext-r))
-                (hdr (cat ".version " ver "\n.target " (str target) "\n.address_size 64"
-                          (if (null exts) "" (cat "\n" (string-join exts "\n"))) "\n\n"))
-                (ptx (cat hdr (string-join blks "\n"))))
+         (let ((ptx (string-join (cons (fmt-module-header target ver (cdr ext-r) "\n") blks) "\n")))
            (if (s100/legacy-target-p target)
              (with-ok ((_ (cv/verify-cabi-ptx ptx))) (ok ptx))
              (ok ptx)))))))

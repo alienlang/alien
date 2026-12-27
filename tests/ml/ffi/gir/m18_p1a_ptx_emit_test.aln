@@ -282,8 +282,43 @@
       (check! (cat p ": zero .version") (not (s/contains src ".version ")))
       (verify-retired-headers! (cdr hs)))))
 
+;; Checks the opcode suffixes emitted for signed aliases and unsigned integers.
+(def- check-int-opcodes ((rows (list any))) -> bool !io
+  (if (null rows) t
+    (let* ((row (car rows)) (ty (car row)) (operand (cg/c-var ty "x"))
+           (body (list
+                   (cg/c-let "right" ty (cg/c-binop ty 'shr operand (cg/c-lit 'u32 1)))
+                   (cg/c-let "left" ty (cg/c-binop ty 'shl operand (cg/c-lit 'u32 1)))
+                   (cg/c-let "product" ty (cg/c-binop ty 'mul operand operand))
+                   (cg/c-let "less" 'bool (cg/c-cmp 'lt ty operand operand))))
+           (k (cg/make-cabikernel "k_int_opcodes" (list (cg/cparam-scalar "x" ty)) 32 nil nil body))
+           (r (cg/emit-cabi-module 'sm_80 (list k)))
+           (ptx (cdr r)))
+      (check! (cat "integer opcode suffixes for " (str ty))
+              (and (eq (car r) 'ok)
+                   (s/contains ptx (nth 1 row))
+                   (s/contains ptx (nth 2 row))
+                   (s/contains ptx (nth 3 row))
+                   (s/contains ptx (nth 4 row))))
+      (check-int-opcodes (cdr rows)))))
+
+;; Checks the emitter's exact error for a non-symbol f64 operator in a raw expression.
+(def- check-f64-string-op () -> bool !io
+  (let* ((expr (list 'c-math-f64 'f64 "sqrt-rn" (cg/c-var 'f64 "x")))
+         (k (cg/make-cabikernel "k_f64_string_op" (list (cg/cparam-scalar "x" 'f64)) 32 nil nil
+                               (list (cg/c-let "result" 'f64 expr)))))
+    (check! "string c-math-f64 operator returns the exact unsupported-op error"
+            (equal (cg/emit-cabi-module 'sm_80 (list k)) '(err . "unsupported f64 math op: sqrt-rn")))))
+
 ;; CLI entrypoint running all P1A overlay, ABI, ISA, O2, and header-retirement checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (check-f64-string-op)
+  (check-int-opcodes '((i32 "shr.s32 " "shl.b32 " "mul.lo.s32 " "setp.lt.s32 ")
+                      (s32 "shr.s32 " "shl.b32 " "mul.lo.s32 " "setp.lt.s32 ")
+                      (u32 "shr.b32 " "shl.b32 " "mul.lo.u32 " "setp.lt.u32 ")
+                      (i64 "shr.s64 " "shl.b64 " "mul.lo.s64 " "setp.lt.s64 ")
+                      (s64 "shr.s64 " "shl.b64 " "mul.lo.s64 " "setp.lt.s64 ")
+                      (u64 "shr.b64 " "shl.b64 " "mul.lo.u64 " "setp.lt.u64 ")))
   (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" "alien-run"))
          (dir (sh/mktemp-dir "m18-p1a-ptx")))
     (if (null dir) (error "mktemp-dir failed")
