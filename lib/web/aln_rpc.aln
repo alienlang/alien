@@ -173,19 +173,26 @@
     (let ((n (len k)))
       (and (fx>= n 1) (fx<= n 128) (meta-key-loop k 0 n))))
 
-  ;; Reject CR, LF, and NUL inside metadata values.
+  ;; Scan short values once, avoiding three byte-search calls on typical metadata.
   (def- meta-val-no-ctl ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
+    (if (fx>= i n) t
       (let ((b (byte s i)))
-        (if (or (fx= b 0) (fx= b 10) (fx= b 13))
-          nil
-          (meta-val-no-ctl s (fx+ i 1) n)))))
+        (and (not (or (fx= b 0) (fx= b 10) (fx= b 13)))
+             (meta-val-no-ctl s (fx+ i 1) n)))))
 
   ;; True iff val is valid UTF-8 (0..4096 B) containing no CR, LF, or NUL.
   (def alnr-meta-val-valid-p ((v str)) -> bool
     (let ((n (len v)))
-      (and (fx<= n 4096) (meta-val-no-ctl v 0 n) (jscan/valid-utf8-p v))))
+      (cond
+        ((fx= n 0) t)
+        ((fx< n 32)
+         (and (meta-val-no-ctl v 0 n) (jscan/valid-utf8-p v)))
+        ((fx> n 4096) nil)
+        (t
+         (and (fx< (bytes-find-byte v 0 0) 0)
+              (fx< (bytes-find-byte v 0 10) 0)
+              (fx< (bytes-find-byte v 0 13) 0)
+              (jscan/valid-utf8-p v))))))
 
   ;; Check whether flags and stream-id are permitted for ALNR v1 frame kind.
   (def alnr-flags-valid-p ((kind i64) (flags i64) (sid i64)) -> bool
@@ -227,20 +234,23 @@
     (let ((n (len buf)))
       (cond
         ((or (fx< off 0) (fx> off n) (fx< (fx- n off) 16)) (res/Err "alnr: truncated frame header"))
-        ((not (string-eq-at buf off "ALNR")) (res/Err "alnr: bad frame magic"))
-        ((not (fx= (byte buf (fx+ off 4)) 1)) (res/Err "alnr: unsupported version"))
+        ((not (fx= (bytes-u32-at buf off) 1380863041)) (res/Err "alnr: bad frame magic"))
         (t
-         (let* ((k (byte buf (fx+ off 5)))
-                (fl (read-u16 buf (fx+ off 6)))
-                (sid (read-u32 buf (fx+ off 8)))
-                (plen (read-u32 buf (fx+ off 12))))
-           (cond
-             ((not (alnr-flags-valid-p k fl sid)) (res/Err "alnr: invalid kind, flags, or stream_id"))
-             ((or (fx< plen 0) (fx> plen max-frame)) (res/Err "alnr: payload_len exceeds max_frame_bytes"))
-             ((fx> plen (fx- n (fx+ off 16))) (res/Err "alnr: truncated frame payload"))
-             (t
-              (let ((end (fx+ (fx+ off 16) plen)))
-                (res/Ok (cons (make-alnrframe k fl sid (sub buf (fx+ off 16) end)) end))))))))))
+         (let ((fields (bytes-u32-at buf (fx+ off 4))))
+           (if (not (fx= (fxand fields 255) 1))
+             (res/Err "alnr: unsupported version")
+             (let* ((k (fxand (fxshr fields 8) 255))
+                    (fl (fxshr fields 16))
+                    (sid (read-u32 buf (fx+ off 8)))
+                    (plen (read-u32 buf (fx+ off 12)))
+                    (start (fx+ off 16)))
+               (cond
+                 ((not (alnr-flags-valid-p k fl sid)) (res/Err "alnr: invalid kind, flags, or stream_id"))
+                 ((or (fx< plen 0) (fx> plen max-frame)) (res/Err "alnr: payload_len exceeds max_frame_bytes"))
+                 ((fx> plen (fx- n start)) (res/Err "alnr: truncated frame payload"))
+                 (t
+                  (let ((end (fx+ start plen)))
+                    (res/Ok (cons (make-alnrframe k fl sid (sub buf start end)) end))))))))))))
 
   ;; Encode metadata pairs into !strbuf while checking count <= 32, key/val grammar, and total <= 16 KiB.
   (def- enc-meta-loop ((ms (list (pair str str))) (cnt i64) (tot i64) (sb !strbuf)) -> (res/Result str str)
