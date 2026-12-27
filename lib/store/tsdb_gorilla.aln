@@ -82,15 +82,15 @@
              (fixnump (at v 7)) (fx>= (at v 7) 0)))
       nil))
 
-  ;; Effective per-chunk sample ceiling: the caller's limit clamped to the packed-vector ceiling (-1 on forged limits).
+  ;; Effective sample ceiling of already validated limits, clamped to the packed-vector ceiling.
+  ;; Every caller checks limits-raw-ok? first, so a chunk entry point validates the record once
+  ;; rather than once per ceiling.
   (def- sample-cap ((lim TsdbLimits)) -> i64
-    (if (not (limits-raw-ok? lim)) -1
-      (let ((m (tsdblimits-max-samples lim))) (if (fx< m (vec-cap)) m (vec-cap)))))
+    (let ((m (tsdblimits-max-samples lim))) (if (fx< m (vec-cap)) m (vec-cap))))
 
-  ;; Effective byte ceiling: the caller's limit clamped to the string-builder ceiling (-1 on forged limits).
+  ;; Effective byte ceiling of already validated limits, clamped to the string-builder ceiling.
   (def- bytes-cap ((lim TsdbLimits)) -> i64
-    (if (not (limits-raw-ok? lim)) -1
-      (let ((m (tsdblimits-max-bytes lim))) (if (fx< m (byte-cap)) m (byte-cap)))))
+    (let ((m (tsdblimits-max-bytes lim))) (if (fx< m (byte-cap)) m (byte-cap))))
 
   ;; ---------------------------------------------------------------------------
   ;; Native IEEE-754 bit casts and hardware bit counting
@@ -589,17 +589,27 @@
 
   ;; ZigZag map of a signed int64 onto [0, 2^64): 0, -1, 1, -2 ... become 0, 1, 2, 3 ...
   (def zigzag-encode ((x int)) -> int
-    (if (>= x 0) (* x 2) (- (* x -2) 1)))
+    (cond
+      ((and (fixnump x) (fx> x -576460752303423488) (fx< x 576460752303423488))
+       (if (fx>= x 0) (fxshl x 1) (fx- (fxshl (fx- 0 x) 1) 1)))
+      ((>= x 0) (* x 2))
+      (t (- (* x -2) 1))))
 
   ;; Inverse of zigzag-encode.
   (def zigzag-decode ((u int)) -> int
-    (if (= (mod u 2) 0) (/ u 2) (- 0 (/ (+ u 1) 2))))
+    (cond
+      ((fixnump u)
+       (if (fx= (fxand u 1) 0) (fxshr u 1) (fx- -1 (fxshr u 1))))
+      ((= (mod u 2) 0) (/ u 2))
+      (t (- 0 (/ (+ u 1) 2)))))
 
   ;; Appends the LEB128 varint of the nonnegative exact integer u (below 2^64: at most 10 bytes; no-op on u < 0).
   (def varint-push ((sb !strbuf) (u int)) -> !strbuf
     (cond
       ((< u 0) sb)
       ((and (fixnump u) (fx< u 128)) (strbuf-push-byte! sb u))
+      ((and (fixnump u) (fx< u 16384))
+       (strbuf-push-u16! sb (fxor (fxor 128 (fxand u 127)) (fxshl (fxshr u 7) 8))))
       ((fixnump u) (varint-push (strbuf-push-byte! sb (fxor 128 (fxand u 127))) (fxshr u 7)))
       (t (let ((lo (+ 128 (mod u 128))))
            (varint-push (strbuf-push-byte! sb (if (fixnump lo) lo 128)) (/ u 128))))))
@@ -607,7 +617,20 @@
   ;; The varint at byte p of s as (values u next-p); next-p is -1 when p < 0, truncated, longer than 10 bytes,
   ;; not minimal or at least 2^64.
   (def varint-read ((s str) (p i64)) -> (values int i64)
-    (if (fx< p 0) (values 0 -1) (varint-loop s p 0 0 1)))
+    (if (fx< p 0) (values 0 -1)
+      (bind ((u int) (q i64)) (varint-loop-fx s p 0 0)
+        (if (fx= q -2) (varint-loop s p 0 0 1) (values u q)))))
+
+  ;; Fixnum varint reader for the first seven bytes, where the value can't leave fixnum range.
+  ;; It shares varint-loop's truncation and minimality checks and returns next -2 only when a
+  ;; seventh continuation byte means the general exact-integer loop should start over.
+  (def- varint-loop-fx ((s str) (p i64) (acc i64) (k i64)) -> (values int i64)
+    (if (fx>= p (len s)) (values 0 -1)
+      (let* ((b (byte s p)) (v (fxor acc (fxshl (fxand b 127) (fx* k 7)))))
+        (cond
+          ((fx< b 128) (if (and (fx= b 0) (fx> k 0)) (values 0 -1) (values v (fx+ p 1))))
+          ((fx>= k 6) (values 0 -2))
+          (t (varint-loop-fx s (fx+ p 1) v (fx+ k 1)))))))
 
   ;; Accumulates varint bytes from p: acc so far, k bytes read, scale = 128^k.
   (def- varint-loop ((s str) (p i64) (acc int) (k i64) (scale int)) -> (values int i64)

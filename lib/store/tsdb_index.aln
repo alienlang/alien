@@ -395,11 +395,15 @@
   (def- pvec-list ((pv (pvec i64)) (i i64) (acc (list i64))) -> (list i64)
     (if (fx< i 0) acc (pvec-list pv (fx- i 1) (cons (pvec-ref pv i) acc))))
 
+  ;; Reverses xs onto acc in one pass, so a merge never copies its prefix twice.
+  (def- rev-ids-onto ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-ids-onto (cdr xs) (cons (car xs) acc))))
+
   ;; Merges two ascending id lists.
   (def- merge-ids ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
     (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
+      ((null a) (rev-ids-onto acc b))
+      ((null b) (rev-ids-onto acc a))
       ((fx< (car a) (car b)) (merge-ids (cdr a) b (cons (car a) acc)))
       (t (merge-ids a (cdr b) (cons (car b) acc)))))
 
@@ -421,9 +425,60 @@
         (matching-lists m vm (cdr vs)
           (if (value-match-p m v) (let ((pv (get vm v))) (cons (pvec-list pv (fx- (pvec-len pv) 1) nil) acc)) acc)))))
 
-  ;; Union (ascending) of the postings of every value of vm that satisfies m.
-  (def- union-values ((m Matcher) (vm (map str (pvec i64)))) -> (list i64)
-    (merge-all (matching-lists m vm (map-keys vm) nil)))
+  ;; Matching posting vectors and their total length, collected by one HAMT fold. The union of
+  ;; ascending postings doesn't depend on traversal order, so this avoids sorting every label
+  ;; value and looking each value up again, which dominated prefix queries over many hosts.
+  (def- matching-pvecs ((m Matcher) (vm (map str (pvec i64)))) -> (pair i64 (list (pvec i64)))
+    (map-fold (lambda ((acc (pair i64 (list (pvec i64)))) (v str) (pv (pvec i64))) -> (pair i64 (list (pvec i64)))
+                (if (value-match-p m v)
+                  (cons (fx+ (car acc) (pvec-len pv)) (cons pv (cdr acc)))
+                  acc))
+              (cons 0 nil) vm))
+
+  ;; Posting vectors as id lists for the counting pass.
+  (def- pvec-lists ((pvs (list (pvec i64))) (acc (list (list i64)))) -> (list (list i64))
+    (if (null pvs) acc
+      (let ((pv (car pvs)))
+        (pvec-lists (cdr pvs) (cons (pvec-list pv (fx- (pvec-len pv) 1) nil) acc)))))
+
+  ;; Tallies the current id list and the remaining lists into counts, or an empty vector for
+  ;; an id outside the index or a decrease, neither of which index-add can produce. Converting
+  ;; the postings first keeps persistent-vector trie calls out of this affine loop.
+  (def- tally-lists ((counts !i64-vec) (xs (list i64)) (rest (list (list i64))) (prev i64) (first bool)) -> !i64-vec
+    (cond
+      ((null xs) (if (null rest) counts (tally-lists counts (car rest) (cdr rest) 0 t)))
+      (t
+       (let ((x (car xs)))
+         (if (or (and (not first) (fx< x prev)) (fx< x 0) (fx>= x (i64-vec-len counts)))
+           (i64-vec-make 0 0)
+           (let ((c (i64-vec-ref counts x)))
+             (tally-lists (i64-vec-set counts x (fx+ (if (fixnump c) c 0) 1)) (cdr xs) rest x nil)))))))
+
+  ;; Conses c copies of id onto acc.
+  (def- cons-copies ((id i64) (c i64) (acc (list i64))) -> (list i64)
+    (if (fx<= c 0) acc (cons-copies id (fx- c 1) (cons id acc))))
+
+  ;; Ascending ids from counts[0..i], built backwards so the result needs no reverse.
+  (def- emit-tally ((counts i64-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc
+      (let ((c (i64-vec-ref counts i)))
+        (emit-tally counts (fx- i 1) (cons-copies i (if (fixnump c) c 0) acc)))))
+
+  ;; Union (ascending) of the postings of every value of vm that satisfies m. Many matching
+  ;; postings that cover a reasonable share of the index go through a counting pass, which is
+  ;; linear in the index and the matches instead of building a merge tree of tiny lists. Other
+  ;; cases, including a posting index-add couldn't have built, keep the original sorted-values
+  ;; path exactly.
+  (def- union-values ((m Matcher) (vm (map str (pvec i64))) (total i64)) -> (list i64)
+    (let* ((found (matching-pvecs m vm)) (n (car found)) (pvs (cdr found)) (k (length pvs)))
+      (cond
+        ((fx= n 0) nil)
+        ((and (fx> k 8) (fx> total 0) (fx<= total 33554432) (fx<= total (fx+ (fxshl n 4) 1024)))
+         (let ((res (tally-lists (i64-vec-make total 0) nil (pvec-lists pvs nil) 0 t)))
+           (if (fx> (i64-vec-len res) 0)
+             (emit-tally res (fx- total 1) nil)
+             (merge-all (matching-lists m vm (map-keys vm) nil)))))
+        (t (merge-all (matching-lists m vm (map-keys vm) nil))))))
 
   ;; Candidate ids for m alone, or nil-and-false when m also matches absent labels (no narrowing possible).
   (def- matcher-ids ((ix Index) (m Matcher)) -> (values bool (list i64))
@@ -431,7 +486,7 @@
       (let ((vm (get-or (index-postings ix) (matcher-name m) (map))))
         (match m
           ((MEq _ v) (let ((pv (get-or vm v (pvec-empty)))) (values t (pvec-list pv (fx- (pvec-len pv) 1) nil))))
-          (_ (values t (union-values m vm)))))))
+          (_ (values t (union-values m vm (index-count ix))))))))
 
   ;; Binary search for the smallest index in [lo, hi) with (pvec-ref pv k) >= target.
   (def- pvec-bsearch-ge ((pv (pvec i64)) (lo i64) (hi i64) (target i64)) -> i64

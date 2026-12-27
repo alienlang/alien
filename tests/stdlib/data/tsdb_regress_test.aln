@@ -1986,6 +1986,67 @@
                        (r/err-p (db/tsdb-scan db3 ms 500000 60000 (lambda ((_sd db/SeriesData)) -> i64 0))))))
     (and ok-raw ok-tiers ok-steps ok-bkt (check-index-dedup) (check-r2-edge-parity) (check-r3-seal-parity) ok-scan)))
 
+;; Builds n indexed series with distinct hosts, so prefix unions take the counting path.
+(def- w18-index ((x ix/Index) (i i64) (n i64)) -> ix/Index
+  (if (fx>= i n) x
+    (w18-index (ix/index-add x (list (ix/make-label "env" (if (fx= (fxmod i 2) 0) "prod" "staging"))
+                                     (ix/make-label "host" (cat (if (fx= (fxmod i 4) 3) "db-" "web-") (str i)))
+                                     (ix/make-label "tier" (str (fxmod i 8)))))
+               (fx+ i 1) n)))
+
+;; True when each varint value in xs round-trips through one builder in order.
+(def- w18-varints ((xs (list int)) (s str) (p i64)) -> bool
+  (if (null xs) (fx= p (len s))
+    (bind ((u int) (q i64)) (g/varint-read s p)
+      (and (= u (car xs)) (fx> q p) (w18-varints (cdr xs) s q)))))
+
+;; Appends each varint in xs to sb.
+(def- w18-push-varints ((xs (list int)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (w18-push-varints (cdr xs) (g/varint-push sb (car xs)))))
+
+;; Packed downsampling keeps sequential bucket semantics for unsorted, sparse, negative,
+;; NaN-first and wide timestamps; the index counting union returns the same ids; and fixnum
+;; varints agree at every width and validation boundary.
+(def- w18-packed-rollup-index-varint () -> bool
+  (let* ((sm (sm-of (list 0 50 150 20 250 260 1000) (list (nan) -0.0 5.0 2.0 10.0 20.0 7.0)))
+         (wide (sm-of (list 0 72057594037927936 50) (list 1.0 2.0 3.0)))
+         (neg (sm-of (list -150 -50 50) (list 1.0 2.0 3.0)))
+         (x (w18-index (ix/index-empty) 0 64))
+         (pref (ix/index-candidates x (list (ix/matcher-prefix "host" "web-"))))
+         (eq (ix/index-candidates x (list (ix/matcher-eq "env" "prod") (ix/matcher-eq "tier" "2"))))
+         (xs (list 0 1 127 128 300 16383 16384 2097151 2097152 268435455 268435456 34359738367 18446744073709551615))
+         (wire (strbuf-to-str (w18-push-varints xs (strbuf-new 64)))))
+    (and (samples-same (q/bucket-agg sm 100 1) (sm-of (list 0 100 200 1000) (list -0.0 2.0 10.0 7.0)))
+         (samples-same (q/bucket-agg sm 100 2) (sm-of (list 0 100 200 1000) (list -0.0 5.0 20.0 7.0)))
+         (samples-same (q/bucket-agg sm 100 4) (sm-of (list 0 100 200 1000) (list 2.0 2.0 2.0 1.0)))
+         (samples-same (q/bucket-agg sm 100 5) (sm-of (list 0 100 200 1000) (list (nan) 5.0 10.0 7.0)))
+         (samples-same (q/bucket-agg sm 100 8) (sm-of (list 0 100 200 1000) (list -0.0 4.85 19.5 7.0)))
+         (equal (q/bucket-bounds sm 100)
+                (list (cons 0 (cons 0 2)) (cons 100 (cons 2 4)) (cons 200 (cons 4 6)) (cons 1000 (cons 6 7))))
+         (samples-same (q/bucket-agg wide 100 4) (sm-of (list 0 72057594037927900) (list 1.0 2.0)))
+         (samples-same (q/bucket-agg neg 100 3) (sm-of (list -200 -100 0) (list 1.0 2.0 3.0)))
+         (fx= (length pref) 48) (fx= (car pref) 0) (fx= (nth 47 pref) 62)
+         (equal eq (list 2 10 18 26 34 42 50 58))
+         (fx= (length (ix/index-candidates x (list (ix/matcher-neq "env" "prod")))) 64)
+         (w18-varints xs wire 0)
+         (= (g/zigzag-encode -576460752303423488) 1152921504606846975)
+         (= (g/zigzag-decode 1152921504606846975) -576460752303423488)
+         (match (g/int-encode (i64-vec-from-list (list 0 -576460752303423488 0)) (g/default-limits))
+           ((r/Ok wire2)
+            (match (g/int-decode wire2 (g/default-limits))
+              ((r/Ok vec2)
+               (and (fx= (i64-vec-len vec2) 3)
+                    (= (i64-vec-ref vec2 0) 0)
+                    (= (i64-vec-ref vec2 1) -576460752303423488)
+                    (= (i64-vec-ref vec2 2) 0)))
+              ((r/Err _e) nil)))
+           ((r/Err _e) nil))
+         (= (g/zigzag-decode (g/zigzag-encode -9223372036854775808)) -9223372036854775808)
+         (bind ((u int) (qq i64)) (g/varint-read (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) 128) 0)) 0)
+           (fx= qq -1))
+         (bind ((u int) (qq i64)) (g/varint-read (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 128)) 0)
+           (fx= qq -1)))))
+
 ;; The checks by name.
 (def- checks () -> (list (pair str (fn () bool)))
   (list (cons "c1-step-cap" c1-step-cap) (cons "c1-eval-direct" c1-eval-direct) (cons "c2-big-chunk" c2-big-chunk)
@@ -2006,7 +2067,8 @@
         (cons "w14-gorilla-dec-many-2pow56" w14-gorilla-dec-many-2pow56)
         (cons "w15-pre-epoch-negative-rate" w15-pre-epoch-negative-rate)
         (cons "w16-tsdb-opt-parity" w16-tsdb-opt-parity)
-        (cons "w17-no1-opt-parity" w17-no1-opt-parity)))
+        (cons "w17-no1-opt-parity" w17-no1-opt-parity)
+        (cons "w18-packed-rollup-index-varint" w18-packed-rollup-index-varint)))
 
 ;; Runs every check (or only the one named only) and counts failures.
 (def- run-all ((cs (list (pair str (fn () bool)))) (only str) (fails i64) (ran i64)) -> (pair i64 i64) (!io !try)
