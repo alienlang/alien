@@ -1,4 +1,4 @@
-// bench/media/c/alloc_hooks.c -- allocation-failure and cap-refusal signals and the outcome precedence of the C arms
+// bench/media/c/alloc_hooks.c -- allocation-failure and cap-refusal signals of the C arms
 // (design Section 9.1).
 //
 // The harness build of libwebp patches src/utils/utils.c (bench/media/run.aln applies the patch and records its
@@ -64,21 +64,29 @@ void media_signals_reset(void) {
   media_last_refused = 0;
 }
 
-int media_outcome(int decoded, int limit_rejection, int terminal_oom, unsigned long nulls, unsigned long caps) {
-  if (nulls) return MEDIA_HARNESS;      // 1. an allocator failure, whatever the decoder reports
-  if (decoded) return MEDIA_ACCEPT;     // 2. a successful decode is the API outcome
-  if (limit_rejection) return MEDIA_LIMIT;  // 3. the preflight or a decoder limit
-  if (caps) return MEDIA_SCAP;          // 4. a positive cap signal
-  if (terminal_oom) return MEDIA_HARNESS;  // 5. unexplained out-of-memory
-  return MEDIA_REJECT;                  // 6. an ordinary rejection
+int64_t media_null_count(void) { return (int64_t)media_null_returns; }
+
+int64_t media_cap_count(void) { return (int64_t)media_cap_refusals; }
+
+#ifdef MEDIA_FAULT_BUILD
+void media_fail_arm(int64_t countdown, int64_t kind) {
+  media_fail_countdown = (long)countdown;
+  media_fail_kind = (int)kind;
+  media_fail_hit = 0;
 }
 
-const char *media_outcome_name(int o) {
-  switch (o) {
-    case MEDIA_ACCEPT: return "acc";
-    case MEDIA_LIMIT: return "lim";
-    case MEDIA_SCAP: return "scap";
-    case MEDIA_HARNESS: return "harness";
-    default: return "rej";
-  }
+void media_fail_disarm(void) {
+  media_fail_countdown = 0;
+  media_fail_kind = 0;
 }
+
+int64_t media_fail_left(void) { return media_fail_countdown; }
+
+int64_t media_fail_hit_kind(void) { return media_fail_hit; }
+
+uint64_t media_last_refused_bytes(void) { return media_last_refused; }
+
+uint64_t media_largest_bytes(void) { return media_largest_request; }
+
+void media_largest_reset(void) { media_largest_request = 0; }
+#endif

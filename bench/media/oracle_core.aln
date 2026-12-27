@@ -1,0 +1,726 @@
+;;; bench/media/oracle_core.aln -- the differential oracle of the mobile media job (design Sections 7.4 and 9.1).
+;;;
+;;; The oracle runs the pinned reference libraries under the effective limits, classifies each outcome and prints one
+;;; line per input. Everything that decides anything is here: container parsing, limits, the outcome precedence,
+;;; warning tags, digests, the zlib facts, the libwebp track, and the printed records. bench/media/c/oracle.c keeps
+;;; only what needs a C compiler -- the libpng and libjpeg sequences a live setjmp frame has to own, the header-only
+;;; Wuffs decoder, and libwebp's internal VP8L header probe -- and that file calls back into the plans below at the
+;;; point where each sequence needs a decision, never while a longjmp could cross an Alien frame. Nothing here calls
+;;; an Alien decoder, so the oracle stays independent of the code it judges.
+;;;
+;;; Buffers stay in C memory end to end. An input is read straight into the malloc'd block the libraries decode, and a
+;;; raster is hashed where the library left it, so the sanitized memory bound in run.aln doesn't grow a copy.
+
+(module oracle_core
+  (export Rec make-Rec Rec-text Rec-harness Ires Ires-code Ires-text Ires-harness Buf make-Buf Buf-p Buf-n
+          Png Png-raster Png-raster-len Png-outcome Png-decoded Png-w Png-h Png-ch Png-bd Png-pal-max Png-pal-n
+          Png-warnings Png-user-limit Png-chunk-cap Png-other Png-kept-n Png-kept Png-error
+          Wres Wres-outcome Wres-sha Wres-status Wres-last-w Wres-last-h
+          outcome outcome-name read-all release alloc zeroed copy-bytes u8 put-u8 be32 put-be32 put-le32 le32
+          find-chunk tag-at png-track webp-track vp8l-groups vp8l-find inspect-one
+          png-one webp-one jpeg-one hash-free sha-hex crc32-of write-bytes-file signals)
+
+  ;; The C boundary. Records come back in a flat result block whose offsets bench/media/c/oracle.c asserts one by one.
+  (extern-c c-png "media_oracle_png" ((d c-ptr) (n u64) (flags i64) (chunk-max u64) (max-bytes i64) (max-dim i64) (res c-ptr)) -> void)
+  (extern-c c-wuffs "media_oracle_wuffs"
+            ((d c-ptr) (n u64) (fmt i64) (bpp i64) (alien-bytes i64) (max-bytes i64) (res c-ptr)) -> void)
+  (extern-c c-jpeg "media_oracle_jpeg" ((d c-ptr) (n u64) (res c-ptr)) -> void)
+  (extern-c c-probe "media_oracle_vp8l_probe" ((d c-ptr) (n u64) (detail i64) (res c-ptr)) -> void)
+
+  ;; Allocation signals of bench/media/c/alloc_hooks.c, which the patched libwebp and libpng's callbacks record.
+  (extern-c c-signals-reset "media_signals_reset" () -> void)
+  (extern-c c-nulls "media_null_count" () -> i64)
+  (extern-c c-caps "media_cap_count" () -> i64)
+
+  ;; libc and the pinned zlib and libwebp, whose public structs oracle.c asserts the layout of.
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+  (extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+  (extern-c c-fseek "fseek" ((f c-ptr) (off i64) (whence i32)) -> i32)
+  (extern-c c-ftell "ftell" ((f c-ptr)) -> i64)
+  (extern-c c-fread "fread" ((p c-ptr) (size u64) (n u64) (f c-ptr)) -> u64)
+  (extern-c c-fwrite "fwrite" ((p c-ptr) (size u64) (n u64) (f c-ptr)) -> u64)
+  (extern-c c-zlib-version "zlibVersion" () -> c-ptr)
+  (extern-c c-inflate-init "inflateInit_" ((s c-ptr) (version c-ptr) (size i32)) -> i32)
+  (extern-c c-inflate "inflate" ((s c-ptr) (flush i32)) -> i32)
+  (extern-c c-inflate-end "inflateEnd" ((s c-ptr)) -> i32)
+  (extern-c c-crc32 "crc32" ((crc u64) (p c-ptr) (n u32)) -> u64)
+  (extern-c c-webp-init-config "WebPInitDecoderConfigInternal" ((cfg c-ptr) (abi i32)) -> i32)
+  (extern-c c-webp-features "WebPGetFeaturesInternal" ((d c-ptr) (n u64) (features c-ptr) (abi i32)) -> i32)
+  (extern-c c-webp-decode "WebPDecode" ((d c-ptr) (n u64) (cfg c-ptr)) -> i32)
+  (extern-c c-exit "exit" ((code i32)) -> void)
+  (extern-c c-webp-free-buffer "WebPFreeDecBuffer" ((output c-ptr)) -> void)
+
+  ;; Effective limits, matching Alien's decoders: PNG 16384 x 16384, 268,435,456 pixels and 1 GiB of raster;
+  ;; VP8L 16384 x 16384, 8,388,608 pixels, 32 MiB of RGBA and 64 MiB of input.
+  (def- png-max-dim () -> i64 16384)
+  (def- png-max-pixels () -> i64 268435456)
+  (def- png-max-bytes () -> i64 1073741824)
+  (def- webp-max-dim () -> i64 16384)
+  (def- webp-max-pixels () -> i64 8388608)
+  (def- webp-max-bytes () -> i64 33554432)
+  (def- webp-max-input () -> i64 67108864)
+  ;; The 64 MiB input envelope the oracle's memory bound assumes, and libpng's chunk cap from alloc_hooks.h.
+  (def- input-max () -> i64 67108864)
+  (def- png-chunk-max () -> i64 8388608)
+  ;; The largest in-limit Wuffs work buffer: the raster bound plus the largest height.
+  (def- wuffs-max-workbuf () -> int 1073758208)
+
+  ;; Outcomes in the classification precedence of Section 9.1.
+  (def- rej () -> i64 0)
+  (def- acc () -> i64 1)
+  (def- lim () -> i64 2)
+  (def- scap () -> i64 4)
+  (def- harness () -> i64 -1)
+
+  ;; The one outcome classifier of every oracle track and fault test, in precedence order: a recorded allocator NULL
+  ;; is a harness failure whatever the decoder reports, then acceptance, a limit rejection, a positive cap signal, an
+  ;; unexplained out-of-memory (also a harness failure), and otherwise an ordinary rejection. Warnings never decide.
+  (def outcome ((decoded i64) (limit i64) (terminal-oom i64) (nulls i64) (caps i64)) -> i64
+    (cond ((not (fx= nulls 0)) (harness))
+          ((not (fx= decoded 0)) (acc))
+          ((not (fx= limit 0)) (lim))
+          ((not (fx= caps 0)) (scap))
+          ((not (fx= terminal-oom 0)) (harness))
+          (t (rej))))
+
+  ;; The printed name of an outcome.
+  (def outcome-name ((o i64)) -> str
+    (cond ((fx= o (acc)) "acc") ((fx= o (lim)) "lim") ((fx= o (scap)) "scap") ((fx= o (harness)) "harness") (t "rej")))
+
+  ;; The allocator NULL and cap-refusal counts since the last reset, as (nulls caps).
+  (def signals () -> (list i64) !ffi (list (c-nulls) (c-caps)))
+
+  ;; An input in C memory; p is 0 when the read failed.
+  (struct Buf (p int) (n i64))
+  ;; One printed record and whether a harness failure was recorded while making it.
+  (struct Rec (text str) (harness i64))
+  ;; A VP8L inspection: 0 ok, 1 skipped, 2 harness, with its record.
+  (struct Ires (code i64) (text str) (harness i64))
+  ;; A truncated-file probe: the outcome name, its harness flag, and the geometry it left behind.
+  (struct Cut (name str) (harness i64) (last-w i64) (last-h i64))
+  ;; The tRNS-masked track, or a dash when no key sample needed masking.
+  (struct Masked (name str) (sha str) (harness i64))
+
+  ;; A libpng track's result. The raster is in C memory and belongs to the caller, who frees it once it's hashed.
+  (struct Png (raster int) (raster-len i64) (outcome i64) (decoded i64) (w i64) (h i64) (ch i64) (bd i64)
+              (pal-max i64) (pal-n i64) (warnings i64) (user-limit i64) (chunk-cap i64) (other i64)
+              (kept-n i64) (kept (list str)) (error str))
+
+  ;; A libwebp track's result. last-w and last-h are the geometry of the last accepted decode's buffer, which the
+  ;; caller threads through its probes because only that payload may be inspected.
+  ;; A Wuffs decode.
+  (struct Wuf (raster int) (raster-len i64) (outcome i64) (w i64) (h i64) (bpp i64) (scored i64) (decoded i64))
+
+  (struct Wres (outcome i64) (sha str) (status i64) (last-w i64) (last-h i64))
+
+  ;; A small scratch block the C arm kept on its stack. If even that can't be allocated, the run ends with the
+  ;; harness status rather than handing a null pointer to a library or printing a record nobody measured.
+  (def- need ((p int)) -> int !ffi (if (= p 0) (progn (c-exit 3) p) p))
+
+  ;; malloc, calloc and free for blocks the boundary owns.
+  (def alloc ((n i64)) -> int !ffi (c-malloc n))
+  (def zeroed ((n i64)) -> int !ffi (c-calloc 1 n))
+  (def release ((p int)) -> i64 !ffi (c-free p) 0)
+
+  ;; Byte access over a C buffer. Callers bounds-check against the length they hold before any of these run.
+  (def u8 ((p int) (i i64)) -> i64 !ffi (ffi-read-u8 p i))
+  (def put-u8 ((p int) (i i64) (v i64)) -> i64 !ffi (ffi-write-u8 p i (fxand v 255)) 0)
+  (def copy-bytes ((dst int) (dst-off i64) (src int) (src-off i64) (n i64)) -> i64 !ffi
+    (if (fx= n 0) 0 (ffi-copy-at dst dst-off src src-off n)))
+
+  ;; A big-endian or little-endian u32 at p[i..], and the matching stores.
+  (def be32 ((p int) (i i64)) -> i64 !ffi (ffi-read-u32-be p i))
+  (def le32 ((p int) (i i64)) -> i64 !ffi
+    (fx+ (u8 p i) (fx+ (fxshl (u8 p (fx+ i 1)) 8) (fx+ (fxshl (u8 p (fx+ i 2)) 16) (fxshl (u8 p (fx+ i 3)) 24)))))
+  (def put-be32 ((p int) (i i64) (v int)) -> i64 !ffi (ffi-write-u32-be p i v) 0)
+  (def put-le32 ((p int) (i i64) (v i64)) -> i64 !ffi
+    (put-u8 p i v) (put-u8 p (fx+ i 1) (fxshr v 8)) (put-u8 p (fx+ i 2) (fxshr v 16)) (put-u8 p (fx+ i 3) (fxshr v 24)))
+
+  ;; True when the four bytes at p[i..] are the tag, which the caller has already shown to be inside the buffer.
+  (def tag-at ((p int) (i i64) (tag str)) -> bool !ffi
+    (and (fx= (u8 p i) (byte tag 0)) (fx= (u8 p (fx+ i 1)) (byte tag 1))
+         (fx= (u8 p (fx+ i 2)) (byte tag 2)) (fx= (u8 p (fx+ i 3)) (byte tag 3))))
+
+  ;; The offset of the first well-framed PNG chunk of type tag at or after pos, or 0.
+  (def find-chunk ((d int) (n i64) (pos i64) (tag str)) -> i64 !ffi
+    (if (fx> (fx+ pos 12) n)
+      0
+      (let ((clen (be32 d pos)))
+        (cond ((fx> clen (fx- (fx- n pos) 12)) 0)
+              ((tag-at d (fx+ pos 4) tag) pos)
+              (t (find-chunk d n (fx+ (fx+ pos 12) clen) tag))))))
+
+  ;; Reads a whole input after checking its size against the input envelope. A missing, unreadable or larger input
+  ;; is a harness failure, never a codec outcome, so it comes back with a null pointer.
+  (def read-all ((path str)) -> Buf !ffi
+    (let ((f (c-fopen path "rb")))
+      (if (= f 0)
+        (make-Buf 0 0)
+        (let ((sz (if (fx= (c-fseek f 0 2) 0) (c-ftell f) -1)))
+          (if (or (fx< sz 0) (fx> sz (input-max)) (not (fx= (c-fseek f 0 0) 0)))
+            (progn (c-fclose f) (make-Buf 0 0))
+            (let ((b (c-malloc (if (fx= sz 0) 1 sz))))
+              (if (or (= b 0) (not (= (c-fread b 1 sz f) sz)))
+                (progn (c-free b) (c-fclose f) (make-Buf 0 0))
+                (progn (c-fclose f) (make-Buf b sz)))))))))
+
+  ;; Writes n bytes to path, returning 1 only when every byte landed and the file closed cleanly.
+  (def write-bytes-file ((path str) (p int) (n i64)) -> i64 !ffi
+    (let ((f (c-fopen path "wb")))
+      (if (= f 0) 0 (let ((ok (if (and (= (c-fwrite p 1 n f) n) (fx= (c-fclose f) 0)) 1 0))) ok))))
+
+  ;; True when text holds needle.
+  (def- has ((text str) (needle str)) -> bool (fx>= (string-find text needle 0) 0))
+
+  ;; A diagnostic as a field value, with spaces, separators and control bytes replaced so fields stay
+  ;; space-separated. Bytes above ASCII go too, because the C side read them as signed and replaced them.
+  (def- field-text ((m str)) -> str
+    (if (fx= (len m) 0) "-" (field-text-go m 0 (strbuf-new (len m)))))
+
+  ;; The tail loop of field-text.
+  (def- field-text-go ((m str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len m))
+      (strbuf-to-str sb)
+      (let ((b (byte m i)))
+        (field-text-go m (fx+ i 1)
+                       (strbuf-push-byte! sb (if (or (fx<= b 32) (fx>= b 128) (fx= b 61) (fx= b 124)) 95 b))))))
+
+  ;; True for a fatal message that names memory, read after field-text has replaced its spaces.
+  (def- oom-message ((m str)) -> bool
+    (or (has m "out_of_memory") (has m "Out_of_memory") (has m "insufficient_memory") (has m "Insufficient_memory")))
+
+  ;; The tag of one libpng warning: 1 for a user limit, 2 for a chunk cap, 3 for anything else. The C callback asks
+  ;; here because the counts have to stay exact while only the first sixteen examples are kept, and a memory warning
+  ;; only means a chunk cap when no allocator NULL was recorded -- with one, it reports that failure instead.
+  (def- warn-tag ((m int) (nulls i64)) -> i64 !ffi
+    (let ((text (or (ffi-read-cstr m 1048576) "")))
+      (cond ((has text "exceeds user limit") 1)
+            ((or (has text "length exceeds libpng limit") (has text "no space in chunk cache")) 2)
+            ((and (fx= nulls 0)
+                  (or (has text "out of memory") (has text "insufficient memory") (has text "Insufficient memory"))) 2)
+            (t 3))))
+  (export-c "media_oracle_warn_tag" warn-tag ((m c-ptr) (nulls i64)) -> i64)
+
+  ;; The SHA-256 of a C buffer as lowercase hex. ffi-sha256 refuses anything past 1 GiB, so a larger buffer goes
+  ;; through the streaming midstate in 64 MiB windows and keeps the digest the C arm printed.
+  (def sha-hex ((p int) (n i64)) -> str !ffi
+    (hex-of (if (fx<= n 1073741824) (sha-one-shot p n) (sha-stream p n)) 0 (strbuf-new 64)))
+
+  ;; One ffi-sha256 call, whose result has to be the 32 digest bytes: a refusal must never print as zeroes.
+  (def- sha-one-shot ((p int) (n i64)) -> str !ffi
+    (let ((out (need (c-calloc 1 32))))
+      (if (not (fx= (ffi-sha256 p n out 32) 32)) (c-exit 3) nil)
+      (let ((raw (ffi-read-str out 32))) (c-free out) raw)))
+
+  ;; A digest past the one-shot bound, finalized from the midstate of every whole window before the tail.
+  (def- sha-stream ((p int) (n i64)) -> str !ffi
+    (sha-windows p n 67108864 (bytes-sha256-midstate (ffi-read-str p 67108864))))
+
+  ;; Folds each remaining 64 MiB window into the midstate, leaving at most one window for the finalizer.
+  (def- sha-windows ((p int) (n i64) (at i64) (st str)) -> str !ffi
+    (if (fx<= (fx- n at) 67108864)
+      (bytes-sha256-from-midstate st "" (ffi-read-str (ffi-ptr-add p at) (fx- n at)) at 32)
+      (sha-windows p n (fx+ at 67108864)
+                   (bytes-sha256-compress st (ffi-read-str (ffi-ptr-add p at) 67108864)))))
+
+  ;; Lowercase hex of a byte string.
+  (def- hex-of ((raw str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len raw))
+      (strbuf-to-str sb)
+      (hex-of raw (fx+ i 1)
+              (strbuf-push-str! sb (cat (sub "0123456789abcdef" (fxshr (byte raw i) 4) (fx+ 1 (fxshr (byte raw i) 4)))
+                                        (sub "0123456789abcdef" (fxand (byte raw i) 15)
+                                             (fx+ 1 (fxand (byte raw i) 15))))))))
+
+  ;; The digest of a raster, freeing it at once so at most one diagnostic raster is live; "-" when there is none.
+  (def hash-free ((p int) (n i64)) -> str !ffi
+    (if (= p 0) "-" (let ((h (sha-hex p n))) (c-free p) h)))
+
+  ;; zlib's CRC-32 of p[off .. off+n), the same function the chunks were written with.
+  (def crc32-of ((p int) (off i64) (n i64)) -> int !ffi (c-crc32 0 (ffi-ptr-add p off) n))
+
+  ;; ------------------------------------------------------------------------------------------------ plans the C boundary asks for
+  ;; How a libpng track expands an image, written to out as (channels row-bytes over-limit transforms). The track
+  ;; flags are 1 strict, 2 palette indices left unexpanded and 4 for png_read_end given the info object; the
+  ;; transforms are 1 packing, 2 palette to RGB, 4 gray 1/2/4 to 8 and 8 tRNS to alpha. Products are exact
+  ;; integers here, so a header far past the limits can't wrap into them.
+  (def- png-plan ((w i64) (h i64) (ct i64) (bd i64) (trns i64) (flags i64) (max-bytes i64) (out int)) -> i64 !ffi
+    (let* ((raw-pal (and (not (fx= (fxand flags 2) 0)) (fx= ct 3)))
+           (base (cond ((fx= ct 0) 1) ((fx= ct 4) 2) ((fx= ct 6) 4) (t 3)))
+           (ch (cond (raw-pal 1)
+                     ((and (not (fx= trns 0)) (or (fx= ct 0) (fx= ct 2) (fx= ct 3))) (fx+ base 1))
+                     (t base)))
+           (rb (* w (* ch (if (fx= bd 16) 2 1))))
+           (over (if (or (fx= w 0) (fx= h 0) (fx> w (png-max-dim)) (fx> h (png-max-dim))
+                         (> (* w h) (png-max-pixels)) (> (* rb h) max-bytes)) 1 0))
+           (xf (if raw-pal
+                 (if (fx< bd 8) 1 0)
+                 (fx+ (if (fx= ct 3) 2 0)
+                      (fx+ (if (and (fx= ct 0) (fx< bd 8)) 4 0) (if (not (fx= trns 0)) 8 0))))))
+      (ffi-write-i64 out 0 ch)
+      (ffi-write-i64 out 8 rb)
+      (ffi-write-i64 out 16 over)
+      (ffi-write-i64 out 24 xf)
+      0))
+  (export-c "media_oracle_png_plan" png-plan
+            ((w i64) (h i64) (ct i64) (bd i64) (trns i64) (flags i64) (max-bytes i64) (out c-ptr)) -> i64)
+
+  ;; The Wuffs destination, written to out as (bytes over-limit). The effective limits apply to Alien's raster as
+  ;; well as to this diagnostic layout, so an over-limit raster is a limit rejection before any destination or
+  ;; work-buffer check runs.
+  (def- wuffs-plan ((w i64) (h i64) (bpp i64) (alien-bytes i64) (max-bytes i64) (out int)) -> i64 !ffi
+    (let ((bytes (* w (* h bpp))))
+      (ffi-write-i64 out 0 (if (> bytes 1099511627776) 1099511627776 bytes))
+      (ffi-write-i64 out 8 (if (or (fx= w 0) (fx= h 0) (fx> w (png-max-dim)) (fx> h (png-max-dim))
+                                   (> (* w h) (png-max-pixels)) (> bytes (png-max-bytes))
+                                   (fx> alien-bytes max-bytes)) 1 0))
+      0))
+  (export-c "media_oracle_wuffs_plan" wuffs-plan
+            ((w i64) (h i64) (bpp i64) (alien-bytes i64) (max-bytes i64) (out c-ptr)) -> i64)
+
+  ;; True when Wuffs wants a larger work buffer than the harness allows, which is a positive cap signal.
+  (def- workbuf-over ((n int)) -> i64 (if (> n (wuffs-max-workbuf)) 1 0))
+  (export-c "media_oracle_workbuf_over" workbuf-over ((n u64)) -> i64)
+
+  ;; The libjpeg output color space for a source one: gray stays gray, CMYK and YCCK decode to CMYK, and everything
+  ;; else becomes RGB. oracle.c asserts the three constants.
+  (def- jpeg-colorspace ((cs i64)) -> i64 (cond ((fx= cs 1) 1) ((or (fx= cs 4) (fx= cs 5)) 4) (t 2)))
+  (export-c "media_oracle_jpeg_colorspace" jpeg-colorspace ((cs i64)) -> i64)
+
+  ;; True when a JPEG raster leaves the effective limits, which are the PNG ones.
+  (def- jpeg-limit ((w i64) (h i64) (ch i64)) -> i64
+    (if (or (fx= w 0) (fx= h 0) (fx> w (png-max-dim)) (fx> h (png-max-dim))
+            (> (* w h) (png-max-pixels)) (> (* w (* h ch)) (png-max-bytes))) 1 0))
+  (export-c "media_oracle_jpeg_limit" jpeg-limit ((w i64) (h i64) (ch i64)) -> i64)
+
+  ;; ------------------------------------------------------------------------------------------------ result blocks
+  ;; One i64 field of a result block, its raster pointer, and a diagnostic the block holds already truncated.
+  (def- fld ((r int) (off i64)) -> i64 !ffi (ffi-read-i64 r off))
+  (def- res-ptr ((r int)) -> int !ffi (ffi-read-ptr r 0))
+  (def- res-text ((r int) (off i64) (cap i64)) -> str !ffi (field-text (or (ffi-read-cstr (ffi-ptr-add r off) cap) "")))
+
+  ;; The kept warning examples of a result block, in order.
+  (def- kept-of ((r int) (n i64) (i i64) (acc (list str))) -> (list str) !ffi
+    (if (fx>= i n) (reverse acc) (kept-of r n (fx+ i 1) (cons (res-text r (fx+ 256 (fx* i 48)) 48) acc))))
+
+  ;; A fresh result block. The C side fills every field, so nothing stale can survive a track.
+  (def- res-new () -> int !ffi (need (c-calloc 1 1024)))
+
+  ;; ------------------------------------------------------------------------------------------------ libpng
+  ;; One libpng track. The C sequence reports what happened and this side classifies it: the harness's own layout
+  ;; prediction failing is never a codec outcome, and libpng's user-limit warning followed by a fatal IHDR error is
+  ;; a limit rejection, which no signal in the block alone could say.
+  (def png-track ((d int) (n i64) (flags i64) (chunk-max i64) (max-bytes i64)) -> Png !ffi
+    (let ((r (res-new)))
+      (c-png d n flags chunk-max max-bytes (png-max-dim) r)
+      (let* ((err (res-text r 160 96))
+             (decoded (fld r 16))
+             (nulls (c-nulls))
+             (o (cond ((not (fx= (fld r 32) 0)) (harness))
+                      ((not (fx= decoded 0)) (outcome 1 0 0 nulls 0))
+                      (t (outcome 0
+                                  (if (or (not (fx= (fld r 24) 0))
+                                          (and (not (fx= (fld r 120) 0)) (has err "IHDR"))) 1 0)
+                                  (if (or (not (fx= (fld r 48) 0)) (oom-message err)) 1 0)
+                                  nulls 0))))
+             (out (make-Png (res-ptr r) (fld r 8) o decoded (fld r 64) (fld r 72) (fld r 80) (fld r 88)
+                            (fld r 96) (fld r 104) (fld r 112) (fld r 120) (fld r 128) (fld r 136)
+                            (fld r 144) (kept-of r (fld r 144) 0 nil) err)))
+        (c-free r)
+        out)))
+
+  ;; ------------------------------------------------------------------------------------------------ Wuffs
+  ;; The bytes of Alien's raster for a PNG, from its IHDR and whether a tRNS chunk precedes the first IDAT; 0 when the
+  ;; file has no complete IHDR. A header far past the limits is capped instead of wrapping, because the only question
+  ;; asked of this is whether an in-limit image's raster fits.
+  (def- alien-png-bytes ((d int) (n i64)) -> i64 !ffi
+    (if (or (fx< n 29) (not (tag-at d 12 "IHDR")))
+      0
+      (let* ((w (be32 d 16)) (h (be32 d 20)) (bd (u8 d 24)) (ct (u8 d 25))
+             (tr (find-chunk d n 8 "tRNS")) (id (find-chunk d n 8 "IDAT"))
+             (base (cond ((fx= ct 0) 1) ((fx= ct 4) 2) ((fx= ct 6) 4) (t 3)))
+             (ch (if (and (not (fx= tr 0)) (or (fx= id 0) (fx< tr id)) (or (fx= ct 0) (fx= ct 2) (fx= ct 3)))
+                   (fx+ base 1) base))
+             (bytes (* w (* h (* ch (if (fx= bd 16) 2 1))))))
+        (if (> bytes 1099511627776) 1099511627776 bytes))))
+
+  ;; A Wuffs decode. Scored layouts (8-bit gray, RGB, RGBA, palette without tRNS) decode to Alien's layout; every
+  ;; other layout decodes to RGBA8.
+  (def- wuffs-track ((d int) (n i64)) -> Wuf !ffi
+    (let* ((bd (if (fx> n 24) (u8 d 24) 0)) (ct (if (fx> n 25) (u8 d 25) 0))
+           (tr (find-chunk d n 8 "tRNS")) (id (find-chunk d n 8 "IDAT"))
+           (scored (and (fx= bd 8) (not (fx= ct 4))
+                        (not (and (not (fx= tr 0)) (or (fx= id 0) (fx< tr id))))))
+           (fmt (cond ((and scored (fx= ct 0)) 1) ((and scored (not (fx= ct 6))) 2) (t 0)))
+           (bpp (cond ((fx= fmt 1) 1) ((fx= fmt 2) 3) (t 4)))
+           (r (res-new)))
+      (c-wuffs d n fmt bpp (alien-png-bytes d n) (png-max-bytes) r)
+      (let ((out (make-Wuf (res-ptr r) (fld r 8)
+                       (outcome (fld r 16) (fld r 24) (fld r 48) (c-nulls) (fld r 40))
+                       (fld r 64) (fld r 72) bpp (if scored 1 0) (fld r 16))))
+        (c-free r)
+        out)))
+
+  ;; ------------------------------------------------------------------------------------------------ zlib facts
+  ;; The PNG specification's expected scanline bytes, filter bytes included, from raw IHDR fields. It's -1 unless the
+  ;; fields are valid, and it saturates at 2^59, far beyond any stream the oracle inflates. The products are exact,
+  ;; so no input overflows.
+  (def- expected-bytes ((w i64) (h i64) (ct i64) (bd i64) (il i64)) -> int
+    (let ((ok-bd (cond ((fx= ct 0) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8) (fx= bd 16)))
+                       ((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8)))
+                       ((or (fx= ct 2) (fx= ct 4) (fx= ct 6)) (or (fx= bd 8) (fx= bd 16)))
+                       (t nil))))
+      (if (or (not ok-bd) (fx= w 0) (fx= h 0) (fx> w 2147483647) (fx> h 2147483647)
+              (and (not (fx= il 0)) (not (fx= il 1))))
+        -1
+        (expected-passes w h (cond ((or (fx= ct 0) (fx= ct 3)) 1) ((fx= ct 2) 3) ((fx= ct 4) 2) (t 4))
+                         bd il 0 0))))
+
+  ;; The scanline bytes of the Adam7 passes from p on, added to tot.
+  (def- expected-passes ((w i64) (h i64) (chs i64) (bd i64) (il i64) (p i64) (tot int)) -> int
+    (if (fx>= p (if (fx= il 0) 1 7))
+      tot
+      (let* ((x0 (nth p (list 0 4 0 2 0 1 0)))
+             (y0 (nth p (list 0 0 4 0 2 0 1)))
+             (dx (nth p (list 8 8 4 4 2 2 1)))
+             (dy (nth p (list 8 8 8 4 4 2 2)))
+             (pw
+               (cond
+                 ((fx= il 0) w)
+                 ((fx> w x0) (fx/ (fx+ (fx- w x0) (fx- dx 1)) dx))
+                 (t 0)))
+             (ph
+               (cond
+                 ((fx= il 0) h)
+                 ((fx> h y0) (fx/ (fx+ (fx- h y0) (fx- dy 1)) dy))
+                 (t 0))))
+        (if (or (fx= pw 0) (fx= ph 0))
+          (expected-passes w h chs bd il (fx+ p 1) tot)
+          (let ((next (+ tot (* ph (fx+ 1 (fx/ (fx+ (fx* pw (fx* chs bd)) 7) 8))))))
+            (if (> next 576460752303423488) 576460752303423488
+              (expected-passes w h chs bd il (fx+ p 1) next)))))))
+
+  ;; The concatenated IDAT data in a fresh block, as (pointer bytes harness).
+  (def- idat-of ((d int) (n i64)) -> (list int) !ffi
+    (let* ((cap (idat-size d n (find-chunk d n 8 "IDAT") 0)) (z (c-malloc (if (fx= cap 0) 1 cap))))
+      (if (= z 0) (list 0 0 1) (list z (idat-copy d n (find-chunk d n 8 "IDAT") z 0) 0))))
+
+  ;; The total IDAT payload from pos on.
+  (def- idat-size ((d int) (n i64) (pos i64) (acc i64)) -> i64 !ffi
+    (if (fx= pos 0) acc (idat-size d n (find-chunk d n (fx+ (fx+ pos 12) (be32 d pos)) "IDAT") (fx+ acc (be32 d pos)))))
+
+  ;; Copies each IDAT payload into z, returning how many bytes landed.
+  (def- idat-copy ((d int) (n i64) (pos i64) (z int) (len i64)) -> i64 !ffi
+    (if (fx= pos 0)
+      len
+      (progn (copy-bytes z len d (fx+ pos 8) (be32 d pos))
+             (idat-copy d n (find-chunk d n (fx+ (fx+ pos 12) (be32 d pos)) "IDAT") z (fx+ len (be32 d pos))))))
+
+  ;; zlib facts of the concatenated IDAT data, as (out end tail err-after harness): output bytes, stream end, input
+  ;; left after the end, and an inflate error after the expected scanline bytes were produced. The z_stream offsets
+  ;; are asserted in oracle.c, and an allocation failure inside inflate is a harness failure, never a data fact.
+  (def- zlib-facts ((d int) (n i64) (expected int)) -> (list int) !ffi
+    (let ((idat (idat-of d n)))
+      (if (not (= (nth 2 idat) 0))
+        (list 0 0 0 0 1)
+        (let* ((z (nth 0 idat)) (len (nth 1 idat)) (s (need (c-calloc 1 112))) (buf (need (c-malloc 65536))))
+          (if (not (fx= (c-inflate-init s (c-zlib-version) 112) 0))
+            (progn (c-free s) (c-free buf) (c-free z) (list 0 0 0 0 1))
+            (progn
+              (ffi-write-ptr s 0 z)
+              (ffi-write-i32 s 8 len)
+              (let* ((done (inflate-loop s buf 0 0)) (total (nth 0 done)) (rc (nth 1 done))
+                     (out (list total (if (= rc 1) 1 0) (if (= rc 1) (ffi-read-i32 s 8) 0)
+                                (if (and (or (= rc -3) (= rc 2)) (>= expected 0) (>= total expected)) 1 0)
+                                (if (= rc -4) 1 0))))
+                (c-inflate-end s) (c-free s) (c-free buf) (c-free z)
+                out)))))))
+
+  ;; Inflates into a 64 KiB window until zlib stops or the raster bound is passed, as (bytes status).
+  (def- inflate-loop ((s int) (buf int) (total int) (rc int)) -> (list int) !ffi
+    (if (or (not (= rc 0)) (>= total 1073807360))
+      (list total rc)
+      (progn (ffi-write-ptr s 24 buf) (ffi-write-i32 s 32 65536)
+             (let* ((next (c-inflate s 0)) (got (+ total (- 65536 (ffi-read-i32 s 32)))))
+               (if (and (fx= next -5) (fx= (ffi-read-i32 s 8) 0))
+                 (list got next)
+                 (inflate-loop s buf got next))))))
+
+  ;; A copy of a gray or truecolor PNG whose tRNS key samples are masked to the bit depth, with the chunk CRC fixed,
+  ;; as (pointer harness). The pointer is 0 when no key sample exceeds 2^bd - 1.
+  (def- masked-variant ((d int) (n i64)) -> (list int) !ffi
+    (if (fx< n 29)
+      (list 0 0)
+      (let* ((bd (u8 d 24)) (ct (u8 d 25)) (tr (find-chunk d n 8 "tRNS"))
+             (clen (if (fx= tr 0) 0 (be32 d tr))))
+        (if (or (fx= tr 0) (fx>= bd 16)
+                (not (or (and (fx= ct 0) (fx= clen 2)) (and (fx= ct 2) (fx= clen 6)))))
+          (list 0 0)
+          (let ((mask (fx- (fxshl 1 bd) 1)))
+            (if (not (key-exceeds d (fx+ tr 8) clen 0 mask))
+              (list 0 0)
+              (let ((m (c-malloc n)))
+                (if (= m 0)
+                  (list 0 1)
+                  (progn (copy-bytes m 0 d 0 n)
+                         (mask-keys m (fx+ tr 8) clen 0 mask)
+                         (put-be32 m (fx+ (fx+ tr 8) clen) (crc32-of m (fx+ tr 4) (fx+ 4 clen)))
+                         (list m 0))))))))))
+
+  ;; True when a tRNS key sample is above mask.
+  (def- key-exceeds ((d int) (at i64) (clen i64) (i i64) (mask i64)) -> bool !ffi
+    (cond ((fx>= i clen) nil)
+          ((fx> (fx+ (fxshl (u8 d (fx+ at i)) 8) (u8 d (fx+ at (fx+ i 1)))) mask) t)
+          (t (key-exceeds d at clen (fx+ i 2) mask))))
+
+  ;; Masks every tRNS key sample in place.
+  (def- mask-keys ((m int) (at i64) (clen i64) (i i64) (mask i64)) -> i64 !ffi
+    (if (fx>= i clen)
+      0
+      (let ((v (fxand (fx+ (fxshl (u8 m (fx+ at i)) 8) (u8 m (fx+ at (fx+ i 1)))) mask)))
+        (put-u8 m (fx+ at i) (fxshr v 8))
+        (put-u8 m (fx+ at (fx+ i 1)) v)
+        (mask-keys m at clen (fx+ i 2) mask))))
+
+  ;; ------------------------------------------------------------------------------------------------ libwebp
+  ;; Decodes to RGBA8 under the effective VP8L limits. A config libwebp won't initialize is an unexplained
+  ;; out-of-memory, and a failed decode leaves its buffer to libwebp exactly as the C arm did.
+  (def webp-track ((d int) (n i64) (last-w i64) (last-h i64)) -> Wres !ffi
+    (c-signals-reset)
+    (if (fx> n (webp-max-input))
+      (make-Wres (outcome 0 1 0 (c-nulls) 0) "-" -1 last-w last-h)
+      (let ((cfg (need (c-calloc 1 240))))
+        (if (fx= (c-webp-init-config cfg 528) 0)
+          (progn (c-free cfg) (make-Wres (outcome 0 0 1 (c-nulls) 0) "-" -1 last-w last-h))
+          (let ((st (c-webp-features d n cfg 528)))
+            (if (not (fx= st 0))
+              (progn (c-free cfg)
+                     (make-Wres (outcome 0 0 (if (fx= st 1) 1 0) (c-nulls) (c-caps)) "-" st last-w last-h))
+              (let ((w (ffi-read-i32 cfg 0)) (h (ffi-read-i32 cfg 4)))
+                (if (or (fx<= w 0) (fx<= h 0) (fx> w (webp-max-dim)) (fx> h (webp-max-dim))
+                        (> (* w h) (webp-max-pixels)) (> (* 4 (* w h)) (webp-max-bytes)))
+                  (progn (c-free cfg) (make-Wres (outcome 0 1 0 (c-nulls) 0) "-" st last-w last-h))
+                  (progn
+                    (ffi-write-i32 cfg 40 1)
+                    (let ((st2 (c-webp-decode d n cfg)))
+                      (if (fx= st2 0)
+                        (let* ((sha (sha-hex (ffi-read-ptr cfg 56) (* 4 (* w h))))
+                               (ow (ffi-read-i32 cfg 44)) (oh (ffi-read-i32 cfg 48)))
+                          (c-webp-free-buffer (ffi-ptr-add cfg 40))
+                          (c-free cfg)
+                          (make-Wres (outcome 1 0 0 (c-nulls) (c-caps)) sha st2 ow oh))
+                        (progn (c-free cfg)
+                               (make-Wres (outcome 0 0 (if (fx= st2 1) 1 0) (c-nulls) (c-caps))
+                                          "-" st2 last-w last-h)))))))))))))
+
+  ;; The VP8L chunk of a WebP file as (size rest offset), found by walking the RIFF chunks inside the declared extent.
+  ;; All three are -1 when there is no VP8L chunk, or when the first image chunk is lossy or an animation frame, so
+  ;; the chunk found is always the one libwebp decodes.
+  (def vp8l-find ((d int) (n i64)) -> (list i64) !ffi
+    (if (or (fx< n 12) (not (tag-at d 0 "RIFF")) (not (tag-at d 8 "WEBP")))
+      (list -1 -1 -1)
+      (vp8l-walk d (let ((end (fx+ 8 (le32 d 4)))) (if (fx< end n) end n)) 12)))
+
+  ;; The chunk walk of vp8l-find.
+  (def- vp8l-walk ((d int) (end i64) (p i64)) -> (list i64) !ffi
+    (if (fx> (fx+ p 8) end)
+      (list -1 -1 -1)
+      (let ((sz (le32 d (fx+ p 4))))
+        (cond ((tag-at d p "VP8L") (list sz (fx- end (fx+ p 8)) (fx+ p 8)))
+              ((or (tag-at d p "VP8 ") (tag-at d p "ANMF")) (list -1 -1 -1))
+              (t (vp8l-walk d end (+ p (+ 8 (+ sz (fxand sz 1))))))))))
+
+  ;; The dimensions a VP8L payload's header declares, as (w h), or zeroes when the span is short or mis-signed.
+  (def- vp8l-dims ((p int) (cs i64)) -> (list i64) !ffi
+    (if (or (fx< cs 5) (not (fx= (u8 p 0) 47)))
+      (list 0 0)
+      (let ((b (le32 p 1))) (list (fx+ 1 (fxand b 16383)) (fx+ 1 (fxand (fxshr b 14) 16383))))))
+
+  ;; True when the VP8L payload is the one libwebp just decoded under the effective limits. Only then may a
+  ;; diagnostic header decode run on it, so its allocations stay bounded by that decode's.
+  (def- vp8l-probe-ok ((p int) (cs i64) (last-w i64) (last-h i64)) -> bool !ffi
+    (let ((dims (vp8l-dims p cs)))
+      (and (fx> (nth 0 dims) 0) (fx<= (nth 0 dims) (webp-max-dim)) (fx<= (nth 1 dims) (webp-max-dim))
+           (<= (* (nth 0 dims) (nth 1 dims)) (webp-max-pixels))
+           (<= (* 4 (* (nth 0 dims) (nth 1 dims))) (webp-max-bytes))
+           (fx= (nth 0 dims) last-w) (fx= (nth 1 dims) last-h))))
+
+  ;; libwebp's own header decode, as (present header-ok oom groups transforms cache maxlen). Detail asks for the
+  ;; labels too; the group probe doesn't, because it never scanned the tables.
+  (def- vp8l-probe ((d int) (n i64) (detail i64)) -> (list i64) !ffi
+    (let ((r (need (c-calloc 1 56))))
+      (c-probe d n detail r)
+      (let ((out (list (fld r 0) (fld r 8) (fld r 16) (fld r 24) (fld r 32) (fld r 40) (fld r 48))))
+        (c-free r)
+        out)))
+
+  ;; True when a diagnostic header decode met an allocation problem: an allocator NULL, a cap refusal (the input was
+  ;; already decoded under the same cap, so none is expected), or an out-of-memory status.
+  (def- probe-failed ((probe (list i64))) -> bool !ffi
+    (or (fx= (nth 0 probe) 0) (not (fx= (c-nulls) 0)) (not (fx= (c-caps) 0)) (not (fx= (nth 2 probe) 0))))
+
+  ;; libwebp's own count of the Huffman groups a VP8L payload uses, as (groups harness), or -1 when its decode fails.
+  (def vp8l-groups ((d int) (n i64)) -> (list i64) !ffi
+    (let ((probe (vp8l-probe d n 0)))
+      (list (if (and (not (fx= (nth 0 probe) 0)) (not (fx= (nth 1 probe) 0))) (nth 3 probe) -1)
+            (if (probe-failed probe) 1 0))))
+
+  ;; ------------------------------------------------------------------------------------------------ records
+  ;; 1 when x is a harness outcome, which every record has to carry out to the exit status.
+  (def- noted ((o i64)) -> i64 (if (fx= o (harness)) 1 0))
+
+  ;; Kept warnings joined for the record, or "-" when there were none.
+  (def- kept-text ((xs (list str))) -> str
+    (if (null xs) "-" (kept-join (cdr xs) (car xs))))
+
+  ;; The tail of kept-text.
+  (def- kept-join ((xs (list str)) (acc str)) -> str
+    (if (null xs) acc (kept-join (cdr xs) (cat acc "|" (car xs)))))
+
+  ;; WxHxCHANNELSxDEPTH of an accepted decode, else "-".
+  (def- meta-of ((decoded i64) (w i64) (h i64) (ch i64) (bd i64)) -> str
+    (if (fx= decoded 0) "-" (cat (str w) "x" (str h) "x" (str ch) "x" (str bd))))
+
+  ;; The tRNS-masked variant decoded, when the file has one.
+  (def- masked-track ((m int) (n i64)) -> Masked !ffi
+    (if (= m 0)
+      (make-Masked "-" "-" 0)
+      (let ((r (png-track m n 0 (png-chunk-max) (png-max-bytes))))
+        (make-Masked (outcome-name (Png-outcome r)) (hash-free (Png-raster r) (Png-raster-len r))
+                     (noted (Png-outcome r))))))
+
+  ;; One PNG record: libpng's four tracks, Wuffs, the tRNS-masked variant, and the zlib facts. Every raster is hashed
+  ;; and freed before the next track starts.
+  (def png-one ((path str)) -> Rec !ffi
+    (let ((in (read-all path)))
+      (if (= (Buf-p in) 0)
+        (make-Rec (cat "path=" path " api=missing") 1)
+        (let* ((d (Buf-p in)) (n (Buf-n in))
+               (api (png-track d n 0 (png-chunk-max) (png-max-bytes)))
+               (ha (hash-free (Png-raster api) (Png-raster-len api)))
+               (st (png-track d n 1 (png-chunk-max) (png-max-bytes)))
+               (_ (hash-free (Png-raster st) (Png-raster-len st)))
+               (pal (png-track d n 2 (png-chunk-max) (png-max-bytes)))
+               (_ (hash-free (Png-raster pal) (Png-raster-len pal)))
+               (en (png-track d n 4 (png-chunk-max) (png-max-bytes)))
+               (_ (hash-free (Png-raster en) (Png-raster-len en)))
+               (wu (wuffs-track d n))
+               (hw (hash-free (Wuf-raster wu) (Wuf-raster-len wu)))
+               (mv (masked-variant d n))
+               (mk (masked-track (nth 0 mv) n))
+               (expected (if (fx>= n 29) (expected-bytes (be32 d 16) (be32 d 20) (u8 d 25) (u8 d 24) (u8 d 28)) -1))
+               (z (zlib-facts d n expected))
+               (bad (if (or (not (fx= (noted (Png-outcome api)) 0)) (not (fx= (noted (Png-outcome st)) 0))
+                            (not (fx= (noted (Png-outcome pal)) 0)) (not (fx= (noted (Png-outcome en)) 0))
+                            (not (fx= (noted (Wuf-outcome wu)) 0))
+                            (not (fx= (Masked-harness mk) 0))
+                            (not (= (nth 1 mv) 0)) (not (= (nth 4 z) 0))) 1 0))
+               (text (cat "path=" path " api=" (outcome-name (Png-outcome api)) " api_sha=" ha
+                          " api_meta=" (meta-of (Png-decoded api) (Png-w api) (Png-h api) (Png-ch api)
+                                                (if (fx= (Png-bd api) 16) 16 8))
+                          " strict=" (outcome-name (Png-outcome st)) " pal_raw=" (outcome-name (Png-outcome pal))
+                          " pal_max=" (str (Png-pal-max pal)) " pal_n=" (str (Png-pal-n pal))
+                          " end_info=" (outcome-name (Png-outcome en)) " wuffs=" (outcome-name (Wuf-outcome wu))
+                          " wuffs_layout=" (if (fx= (Wuf-scored wu) 0) "rgba8" "scored") " wuffs_sha=" hw
+                          " wuffs_meta=" (meta-of (Wuf-decoded wu) (Wuf-w wu) (Wuf-h wu) (Wuf-bpp wu) 8)
+                          " api_masked=" (Masked-name mk) " api_masked_sha=" (Masked-sha mk)
+                          " z_expected=" (str expected) " z_out=" (str (nth 0 z)) " z_end=" (str (nth 1 z))
+                          " z_tail=" (str (nth 2 z)) " z_err_after=" (str (nth 3 z))
+                          " warn_n=" (str (Png-warnings api)) " warn_user=" (str (Png-user-limit api))
+                          " warn_cap=" (str (Png-chunk-cap api)) " warn_other=" (str (Png-other api))
+                          " warn_kept=" (kept-text (Png-kept api))
+                          " warn_omitted=" (str (if (fx> (Png-warnings api) (Png-kept-n api))
+                                                  (fx- (Png-warnings api) (Png-kept-n api)) 0))
+                          " api_error=" (Png-error api))))
+          (c-free (nth 0 mv))
+          (c-free d)
+          (make-Rec text bad)))))
+
+  ;; The file cut to its first keep bytes with the RIFF size rewritten to match, decoded by libwebp, as
+  ;; (name harness last-w last-h). A failed probe allocation is a harness failure, never a missing fact.
+  (def- cut-probe ((d int) (keep i64) (last-w i64) (last-h i64)) -> Cut !ffi
+    (let ((b (c-calloc keep 1)))
+      (if (= b 0)
+        (make-Cut "harness" 1 last-w last-h)
+        (progn (copy-bytes b 0 d 0 keep)
+               (put-le32 b 4 (fx- keep 8))
+               (let ((r (webp-track b keep last-w last-h)))
+                 (c-free b)
+                 (make-Cut (outcome-name (Wres-outcome r)) (noted (Wres-outcome r)) (Wres-last-w r) (Wres-last-h r)))))))
+
+  ;; One WebP record: libwebp, the chunk-truncated variants, and its own Huffman group count.
+  (def webp-one ((path str)) -> Rec !ffi
+    (let ((in (read-all path)))
+      (if (= (Buf-p in) 0)
+        (make-Rec (cat "path=" path " webp=missing") 1)
+        (let* ((d (Buf-p in)) (n (Buf-n in)) (r (webp-track d n 0 0))
+               (meta (if (fx= (Wres-outcome r) (acc))
+                       (cat (str (Wres-last-w r)) "x" (str (Wres-last-h r)) "x4x8") "-"))
+               (f (vp8l-find d n)) (cs (nth 0 f)) (rest (nth 1 f)) (off (nth 2 f))
+               (padded (fx+ cs (fxand cs 1)))
+               (tr (if (and (fx>= cs 0) (fx< padded rest))
+                     (cut-probe d (fx+ off padded) (Wres-last-w r) (Wres-last-h r))
+                     (make-Cut "-" 0 (Wres-last-w r) (Wres-last-h r))))
+               (np (if (and (fx>= cs 0) (not (fx= (fxand cs 1) 0)) (fx< cs rest))
+                     (cut-probe d (fx+ off cs) (Cut-last-w tr) (Cut-last-h tr))
+                     (make-Cut "-" 0 (Cut-last-w tr) (Cut-last-h tr))))
+               (gr (if (and (fx= (Wres-outcome r) (acc)) (fx>= cs 0) (fx<= cs rest)
+                            (vp8l-probe-ok (ffi-ptr-add d off) cs (Cut-last-w np) (Cut-last-h np)))
+                     (vp8l-groups (ffi-ptr-add d off) cs)
+                     (list -1 0)))
+               (text (cat "path=" path " webp=" (outcome-name (Wres-outcome r)) " sha=" (Wres-sha r)
+                          " meta=" meta " status=" (str (Wres-status r)) " vp8l_cs=" (str cs)
+                          " vp8l_rest=" (str rest) " webp_trunc=" (Cut-name tr) " webp_trunc_nopad=" (Cut-name np)
+                          " vp8l_groups=" (str (nth 0 gr)))))
+          (c-free d)
+          (make-Rec text (if (or (not (fx= (noted (Wres-outcome r)) 0)) (not (fx= (Cut-harness tr) 0))
+                                 (not (fx= (Cut-harness np) 0)) (not (fx= (nth 1 gr) 0))) 1 0))))))
+
+  ;; libwebp's own header decode of a VP8L file: the transform bitset, main color-cache size, longest code and group
+  ;; count. It runs only on a file libwebp decodes under the effective limits, and only on the payload that decode used.
+  (def inspect-one ((path str)) -> Ires !ffi
+    (let ((in (read-all path)))
+      (if (= (Buf-p in) 0)
+        (make-Ires 2 (cat "path=" path " inspect=missing") 1)
+        (let* ((d (Buf-p in)) (n (Buf-n in)) (f (vp8l-find d n)) (cs (nth 0 f)) (rest (nth 1 f)) (off (nth 2 f)))
+          (if (or (fx< cs 0) (fx> cs rest))
+            (progn (c-free d) (make-Ires 1 (cat "path=" path " inspect=not-vp8l") 0))
+            (let ((r (webp-track d n 0 0)))
+              (if (or (not (fx= (Wres-outcome r) (acc)))
+                      (not (vp8l-probe-ok (ffi-ptr-add d off) cs (Wres-last-w r) (Wres-last-h r))))
+                (let ((bad (noted (Wres-outcome r))))
+                  (c-free d)
+                  (make-Ires (if (fx= bad 0) 1 2) (cat "path=" path " inspect=not-decoded") bad))
+                (let* ((probe (vp8l-probe (ffi-ptr-add d off) cs 1)) (failed (if (probe-failed probe) 1 0))
+                       (text (if (or (fx= (nth 0 probe) 0) (fx= (nth 1 probe) 0))
+                               (cat "path=" path " inspect=header-rejected")
+                               (cat "path=" path " inspect=ok transforms=" (str (nth 4 probe))
+                                    " cache=" (str (nth 5 probe)) " maxlen=" (str (nth 6 probe))
+                                    " groups=" (str (nth 3 probe))))))
+                  (c-free d)
+                  (make-Ires (if (fx= failed 0) 0 2) text failed)))))))))
+
+  ;; One libjpeg-turbo record. The C sequence hands back the raster only when the whole decode finished, because a
+  ;; warning-heavy file that fails in jpeg_finish_decompress has no digest.
+  (def jpeg-one ((path str)) -> Rec !ffi
+    (let ((in (read-all path)))
+      (if (= (Buf-p in) 0)
+        (make-Rec (cat "path=" path " jpeg=missing") 1)
+        (let ((r (res-new)))
+          (c-jpeg (Buf-p in) (Buf-n in) r)
+          (if (not (fx= (fld r 56) 0))
+            (progn (c-free r) (c-free (Buf-p in)) (make-Rec (cat "path=" path " jpeg=harness") 1))
+            (let* ((err (res-text r 160 96)) (decoded (fld r 16))
+                   (o (if (fx= decoded 0)
+                        (outcome 0 (fld r 24) (if (or (not (fx= (fld r 48) 0)) (oom-message err)) 1 0) (c-nulls) 0)
+                        (outcome 1 0 0 (c-nulls) 0)))
+                   (sha (hash-free (res-ptr r) (fld r 8)))
+                   (text (cat "path=" path " jpeg=" (outcome-name o) " sha=" sha
+                              " meta=" (meta-of decoded (fld r 64) (fld r 72) (fld r 80) 8)
+                              " warn_n=" (str (fld r 112)) " warn_code=" (str (fld r 152)) " error=" err)))
+              (c-free r)
+              (c-free (Buf-p in))
+              (make-Rec text (noted o)))))))))

@@ -624,14 +624,15 @@
         ((or (fx= (len (s/trim (car ls))) 0) (s/starts-with (car ls) "#")) (data-lines-loop (cdr ls) acc))
         (t (data-lines-loop (cdr ls) (cons (s/trim (car ls)) acc)))))
 
-;; Builds the C oracle (plain, or sanitized with cc and its libraries) into bin.
+;; Builds the oracle into bin; the sanitized form instruments the libraries and C files, not the Alien object.
 (def- build-oracle ((t0 Tools) (cc str) (deps str) (prefix str) (bin str) (san bool)) -> str (!exec !try !fs-ro)
   (progn
+    (w8o/build-oracle-obj (tools-root t0) (tools-alien t0) "bench/media/oracle.aln" (cat bin ".o"))
     (build-into (tools-root t0) (append (append (list cc "-std=c11" "-w" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
                                                 (cat "-I" (sh/path-join deps "libwebp-1.6.0")) (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))
                                                 (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\""))
                                           (if san (san-flags) (list "-O2")))
-                                  (append (list "bench/media/c/oracle.c" "-o" bin) (c-libs-decoder prefix))) bin)
+                                  (append (list "bench/media/c/oracle.c" (cat bin ".o") "-o" bin) (c-libs-decoder prefix))) bin)
     bin))
 
 ;; Builds an Alien script into bin.
@@ -1046,9 +1047,10 @@
          (lossy-copy (sh/path-join dir "probe_bind_lossy.webp"))
          (_ (write-file lossy-copy (read-file lossy)))
          (fbin (sh/path-join dir "fault_tests"))
+         (_ (w8o/build-oracle-obj (tools-root t0) (tools-alien t0) "bench/media/fault_tests.aln" (cat fbin ".o")))
          (_ (build-into root (list (tools-cc t0) "-std=c11" "-O1" "-w" "-DMEDIA_FAULT_BUILD" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
                              (cat "-I" (sh/path-join deps "libwebp-1.6.0")) (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))
-                             (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"") "bench/media/c/fault_tests.c"
+                             (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"") "bench/media/c/oracle.c" (cat fbin ".o")
                              "bench/media/c/alloc_hooks.c" (sh/path-join fprefix "lib/libwebpdecoder.a")
                              (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread" "-o" fbin) fbin))
          (raw (sh/path-join dir "fault_512.rgba"))
@@ -1115,9 +1117,10 @@
 ;; mutant group and fail it in the scored group.
 (def- production-scap ((t0 Tools) (deps str) (prefix str) (fprefix str) (ob OBins) (dir str) (cap-webp str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((root (tools-root t0)) (foracle (sh/path-join dir "oracle_fault"))
+         (_ (w8o/build-oracle-obj (tools-root t0) (tools-alien t0) "bench/media/oracle.aln" (cat foracle ".o")))
          (_ (build-into root (append (list (tools-cc t0) "-std=c11" "-w" "-O2" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
                                      (cat "-I" (sh/path-join deps "libwebp-1.6.0")) (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))
-                                     (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"") "bench/media/c/oracle.c" "-o" foracle
+                                     (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"") "bench/media/c/oracle.c" (cat foracle ".o") "-o" foracle
                                      "bench/media/c/alloc_hooks.c" (sh/path-join fprefix "lib/libwebpdecoder.a") (sh/path-join prefix "lib/libpng16.a")
                                      (sh/path-join prefix "lib/libjpeg.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread")) foracle))
          (full (read-file cap-webp))

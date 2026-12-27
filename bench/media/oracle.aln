@@ -1,0 +1,62 @@
+;;; bench/media/oracle.aln -- entry point of the mobile media oracle (design Sections 7.4 and 9.1).
+;;;
+;;;   oracle png <list-file>          per PNG path: four libpng tracks, Wuffs, and zlib stream facts
+;;;   oracle webp <list-file>         per WebP path: libwebp, plus the chunk-truncated variants
+;;;   oracle vp8l-inspect <list-file> per VP8L path: libwebp's own header decode
+;;;   oracle jpeg <list-file>         per JPEG path: libjpeg-turbo
+;;;
+;;; One line of space-separated key=value fields comes out per input, and a harness failure on any track still prints
+;;; its line before the run exits with status 3. oracle_core.aln holds the work; run.aln builds this once plainly and
+;;; once against the sanitized libraries.
+
+(import oracle_core :as o)
+
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fgets "fgets" ((buf c-ptr) (size i32) (f c-ptr)) -> c-ptr)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-exit "exit" ((code i32)) -> void)
+
+;; A line with its trailing newlines and carriage returns removed.
+(def- strip-eol ((line str)) -> str
+  (let ((n (len line)))
+    (if (and (fx> n 0) (or (fx= (byte line (fx- n 1)) 10) (fx= (byte line (fx- n 1)) 13)))
+      (strip-eol (sub line 0 (fx- n 1)))
+      line)))
+
+;; Runs one input in the chosen mode.
+(def- one ((mode str) (path str)) -> o/Rec !ffi
+  (cond ((equal mode "png") (o/png-one path))
+        ((equal mode "webp") (o/webp-one path))
+        ((equal mode "jpeg") (o/jpeg-one path))
+        (t (let ((r (o/inspect-one path))) (o/make-Rec (o/Ires-text r) (o/Ires-harness r))))))
+
+;; Every path of the list, read a bounded line at a time and printed as it finishes, with the harness flags folded
+;; together. fgets into a 4,096-byte buffer is what gives the old split of a longer line, stops a line at its NUL,
+;; and lets a list of any size through without holding it.
+(def- run-list ((mode str) (f int) (buf int) (bad i64)) -> i64 (!io !ffi)
+  (if (= (c-fgets buf 4096 f) 0)
+    bad
+    (let ((line (strip-eol (or (ffi-read-cstr buf 4096) ""))))
+      (if (fx= (len line) 0)
+        (run-list mode f buf bad)
+        (let ((r (one mode line)))
+          (print (o/Rec-text r))
+          (run-list mode f buf (if (or (not (fx= bad 0)) (not (fx= (o/Rec-harness r) 0))) 1 0)))))))
+
+(def main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (or (not (fx= (len args) 2))
+            (not (or (equal (car args) "png") (equal (car args) "webp")
+                     (equal (car args) "vp8l-inspect") (equal (car args) "jpeg"))))
+      (progn (print-err "usage: oracle png|webp|vp8l-inspect|jpeg <list-file>") 2)
+      (let* ((f (c-fopen (nth 1 args) "r")) (buf (c-calloc 1 4096)))
+        (if (= buf 0) (c-exit 3) nil)
+        (cond
+          ((= f 0) (c-free buf) 2)
+          ((let ((bad (run-list (car args) f buf 0))) (c-fclose f) (c-free buf) (fx= bad 0)) 0)
+          (t
+           (progn
+             (print-err "oracle: a harness failure (allocator NULL, unexplained out-of-memory, or missing input) was recorded")
+             3)))))))

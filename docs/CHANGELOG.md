@@ -78,6 +78,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   instead of leaving a fixture the manifest misdescribes, and the build checks every struct layout, field type,
   constant, and lowered C declaration against the pinned headers.
 - The Android game lifecycle test now supplies its mock JNI table and game fixture from the Pure-Alien driver, deleting 55 net C lines while the shipped JNI, GLES3, and iOS bridge objects stay byte-identical.
+- The mobile media oracle now runs in Alien. Parsing, limits, outcome classification, digests and the fault tests
+  moved out of C, which keeps only the libpng and libjpeg sequences a live setjmp frame owns, the header-only Wuffs
+  decoder, libwebp's internal VP8L probe and the struct-layout assertions. Every record still matches the C oracle
+  byte for byte, plain and sanitized, and the untimed oracle finishes its PNG corpus about 3.6x sooner because the
+  raster digest uses the hardware SHA-256 path.
 - The pure-Alien Zstandard encoder gained its FSE sequence writer, covering all four RFC 8878 modes in
   every combination at about 105 million sequences per second for packed blocks, with 0 bytes allocated
   per warm block and no size change for decompress-only programs. Repeat tables commit only after a block

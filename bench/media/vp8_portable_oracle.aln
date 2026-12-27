@@ -1,0 +1,244 @@
+;;; bench/media/vp8_portable_oracle.aln -- SIMD-disabled WebP VP8 / VP8X / ALPH / ANIM oracle (Addendum Section 9).
+;;;
+;;;   yuv  <in.webp> <out.yuv>     Stage 1 WebPDecodeYUV packed Y|U|V planes
+;;;   rgba <in.webp> <out.rgba>    Stage 2 portable WebPDecode MODE_RGBA
+;;;   anim <in.webp> <out.frames>  WebPAnimDecoderGetNext RGBA frames plus loop and count on stdout
+;;;
+;;; It links libwebp 1.6.0 compiled with -DWEBP_DISABLE_SIMD, clears VP8GetCPUInfo before any libwebp call and turns
+;;; alpha dithering off, so the reference is the portable path rather than whichever SIMD this host happens to have.
+;;; bench/media/c/vp8_portable_oracle.c keeps only that global and the layout assertions for the public structs this
+;;; file addresses through typed FFI. Nothing here calls an Alien decoder.
+
+(extern-c c-disable-cpu-info "media_vp8_disable_cpu_info" () -> void)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fclose "fclose" ((f c-ptr)) -> i32)
+(extern-c c-fseek "fseek" ((f c-ptr) (off i64) (whence i32)) -> i32)
+(extern-c c-ftell "ftell" ((f c-ptr)) -> i64)
+(extern-c c-fread "fread" ((p c-ptr) (size u64) (n u64) (f c-ptr)) -> u64)
+(extern-c c-fwrite "fwrite" ((p c-ptr) (size u64) (n u64) (f c-ptr)) -> u64)
+(extern-c webp-free "WebPFree" ((p c-ptr)) -> void)
+(extern-c webp-decode-yuv "WebPDecodeYUV"
+          ((d c-ptr) (n u64) (w c-ptr) (h c-ptr) (u c-ptr) (v c-ptr) (stride c-ptr) (uv-stride c-ptr)) -> c-ptr)
+(extern-c webp-init-config "WebPInitDecoderConfigInternal" ((cfg c-ptr) (abi i32)) -> i32)
+(extern-c webp-decode "WebPDecode" ((d c-ptr) (n u64) (cfg c-ptr)) -> i32)
+(extern-c webp-free-buffer "WebPFreeDecBuffer" ((output c-ptr)) -> void)
+(extern-c anim-options-init "WebPAnimDecoderOptionsInitInternal" ((opt c-ptr) (abi i32)) -> i32)
+(extern-c anim-new "WebPAnimDecoderNewInternal" ((data c-ptr) (opt c-ptr) (abi i32)) -> c-ptr)
+(extern-c anim-info "WebPAnimDecoderGetInfo" ((dec c-ptr) (info c-ptr)) -> i32)
+(extern-c anim-more "WebPAnimDecoderHasMoreFrames" ((dec c-ptr)) -> i32)
+(extern-c anim-next "WebPAnimDecoderGetNext" ((dec c-ptr) (buf c-ptr) (timestamp c-ptr)) -> i32)
+(extern-c c-exit "exit" ((code i32)) -> void)
+(extern-c anim-delete "WebPAnimDecoderDelete" ((dec c-ptr)) -> void)
+
+;; A small scratch block the C arm kept on its stack, or the run's allocation-failure status.
+(def- need ((p int)) -> int !ffi (if (= p 0) (progn (c-exit 2) p) p))
+
+;; A buffer in C memory; p is 0 when the read failed.
+(struct Buf (p int) (n i64))
+
+;; A whole input, with no size envelope: the caller names one fixture it just generated.
+(def- read-all ((path str)) -> Buf !ffi
+  (let ((f (c-fopen path "rb")))
+    (cond ((= f 0) (make-Buf 0 0))
+          ((not (fx= (c-fseek f 0 2) 0)) (c-fclose f) (make-Buf 0 0))
+          (t (let ((sz (c-ftell f)))
+               (if (fx< sz 0)
+                 (progn (c-fclose f) (make-Buf 0 0))
+                 (progn (c-fseek f 0 0)
+                        (let ((b (c-malloc (fx+ sz 1))))
+                          (if (or (= b 0) (and (fx> sz 0) (not (= (c-fread b 1 sz f) sz))))
+                            (progn (c-free b) (c-fclose f) (make-Buf 0 0))
+                            (progn (c-fclose f) (make-Buf b sz)))))))))))
+
+;; Writes n bytes, returning 1 only when they all landed. The close isn't checked, as it wasn't in C.
+(def- write-all ((path str) (p int) (n i64)) -> i64 !ffi
+  (let ((f (c-fopen path "wb")))
+    (if (= f 0)
+      0
+      (let ((ok (if (or (fx= n 0) (= (c-fwrite p 1 n f) n)) 1 0))) (c-fclose f) ok))))
+
+;; The SHA-256 of a C buffer as lowercase hex. ffi-sha256 refuses anything past 1 GiB, so a larger buffer goes
+;; through the streaming midstate in 64 MiB windows and keeps the digest the C arm printed.
+(def- sha-hex ((p int) (n i64)) -> str !ffi
+  (hex-of (if (fx<= n 1073741824) (sha-one-shot p n) (sha-stream p n)) 0 (strbuf-new 64)))
+
+;; One ffi-sha256 call, whose result has to be the 32 digest bytes: a refusal must never print as zeroes.
+(def- sha-one-shot ((p int) (n i64)) -> str !ffi
+  (let ((out (need (c-calloc 1 32))))
+    (if (not (fx= (ffi-sha256 p n out 32) 32)) (c-exit 2) nil)
+    (let ((raw (ffi-read-str out 32))) (c-free out) raw)))
+
+;; A digest past the one-shot bound, finalized from the midstate of every whole window before the tail.
+(def- sha-stream ((p int) (n i64)) -> str !ffi
+  (sha-windows p n 67108864 (bytes-sha256-midstate (ffi-read-str p 67108864))))
+
+;; Folds each remaining 64 MiB window into the midstate, leaving at most one window for the finalizer.
+(def- sha-windows ((p int) (n i64) (at i64) (st str)) -> str !ffi
+  (if (fx<= (fx- n at) 67108864)
+    (bytes-sha256-from-midstate st "" (ffi-read-str (ffi-ptr-add p at) (fx- n at)) at 32)
+    (sha-windows p n (fx+ at 67108864)
+                 (bytes-sha256-compress st (ffi-read-str (ffi-ptr-add p at) 67108864)))))
+
+;; Lowercase hex of a byte string.
+(def- hex-of ((raw str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len raw))
+    (strbuf-to-str sb)
+    (hex-of raw (fx+ i 1)
+            (strbuf-push-str! sb (cat (sub "0123456789abcdef" (fxshr (byte raw i) 4) (fx+ 1 (fxshr (byte raw i) 4)))
+                                      (sub "0123456789abcdef" (fxand (byte raw i) 15)
+                                           (fx+ 1 (fxand (byte raw i) 15))))))))
+
+;; Copies n bytes between C buffers in windows, because one ffi-copy-at is bounded and a canvas of frames isn't.
+(def- copy-span ((dst int) (dst-off i64) (src int) (src-off i64) (n i64)) -> i64 !ffi
+  (if (fx<= n 0)
+    0
+    (let ((k (if (fx> n 67108864) 67108864 n)))
+      (ffi-copy-at dst dst-off src src-off k)
+      (copy-span dst (fx+ dst-off k) src (fx+ src-off k) (fx- n k)))))
+
+;; Packs one plane: rows of width bytes taken at stride, written back to back from at. Returns where the next plane
+;; starts.
+(def- pack-plane ((out int) (at i64) (plane int) (stride i64) (width i64) (rows i64) (r i64)) -> i64 !ffi
+  (if (fx>= r rows)
+    at
+    (progn (copy-span out at plane (fx* r stride) width)
+           (pack-plane out (fx+ at width) plane stride width rows (fx+ r 1)))))
+
+;; An i32 or pointer out-parameter inside a scratch block.
+(def- word ((b int) (off i64)) -> i64 !ffi (ffi-read-i32 b off))
+
+;; Stage 1: the Y, U and V planes packed tightly, which is what makes the digest stride-independent.
+(def- mode-yuv ((data int) (n i64) (out-path str)) -> i64 (!io !ffi)
+  (let* ((b (need (c-calloc 1 64)))
+         (y (webp-decode-yuv data n b (ffi-ptr-add b 4) (ffi-ptr-add b 16) (ffi-ptr-add b 24)
+                             (ffi-ptr-add b 8) (ffi-ptr-add b 12))))
+    (c-free data)
+    (if (= y 0)
+      (progn (print-err "WebPDecodeYUV failed") (c-free b) 1)
+      (let* ((w (word b 0)) (h (word b 4)) (cw (fx/ (fx+ w 1) 2)) (ch (fx/ (fx+ h 1) 2))
+             (tot (fx+ (fx* w h) (fx* 2 (fx* cw ch)))) (out (c-malloc tot)))
+        (if (= out 0)
+          (progn (webp-free y) (c-free b) 2)
+          (let* ((a (pack-plane out 0 y (word b 8) w h 0))
+                 (c (pack-plane out a (ffi-read-ptr b 16) (word b 12) cw ch 0))
+                 (_ (pack-plane out c (ffi-read-ptr b 24) (word b 12) cw ch 0))
+                 (hex (sha-hex out tot)) (ok (write-all out-path out tot)))
+            (c-free out)
+            (webp-free y)
+            (c-free b)
+            (if (fx= ok 0)
+              2
+              (progn (print (cat "ok w=" (str w) " h=" (str h) " bytes=" (str tot) " sha256=" hex)) 0))))))))
+
+;; Stage 2: the portable RGBA decode, with fancy upsampling on and both dithering strengths at zero.
+(def- mode-rgba ((data int) (n i64) (out-path str)) -> i64 (!io !ffi)
+  (let ((cfg (need (c-calloc 1 240))))
+    (if (fx= (webp-init-config cfg 528) 0)
+      (progn (c-free data) (c-free cfg) 2)
+      (progn (ffi-write-i32 cfg 40 1)
+             (ffi-write-i32 cfg 164 0)
+             (ffi-write-i32 cfg 204 0)
+             (ffi-write-i32 cfg 212 0)
+             (let ((st (webp-decode data n cfg)))
+               (c-free data)
+               (if (not (fx= st 0))
+                 (progn (print-err (cat "WebPDecode failed (" (str st) ")")) (c-free cfg) 1)
+                 (let* ((w (word cfg 44)) (h (word cfg 48)) (tot (fx* w (fx* h 4)))
+                        (hex (sha-hex (ffi-read-ptr cfg 56) tot))
+                        (ok (write-all out-path (ffi-read-ptr cfg 56) tot)))
+                   (webp-free-buffer (ffi-ptr-add cfg 40))
+                   (c-free cfg)
+                   (if (fx= ok 0)
+                     2
+                     (progn (print (cat "ok w=" (str w) " h=" (str h) " bytes=" (str tot) " sha256=" hex)) 0)))))))))
+
+;; The frames of an animation, as (status count). Every frame is written and the ones the header promised are also
+;; kept for the digest, because a decoder that yields more frames than it declared must still be counted.
+(def- anim-frames ((dec int) (f int) (fbytes i64) (frames i64) (all int) (durs int)
+                   (count i64) (prev i64)) -> (list i64) !ffi
+  (if (fx= (anim-more dec) 0)
+    (list 0 count)
+    (let ((b (need (c-calloc 1 16))))
+      (cond ((fx= (anim-next dec b (ffi-ptr-add b 8)) 0) (c-free b) (list 1 count))
+            ((not (= (c-fwrite (ffi-read-ptr b 0) 1 fbytes f) fbytes)) (c-free b) (list 2 count))
+            (t (let ((ts (word b 8)))
+                 (if (fx< count frames)
+                   (progn (copy-span all (fx* count fbytes) (ffi-read-ptr b 0) 0 fbytes)
+                          (ffi-write-i32 durs (fx* count 4) (duration ts prev)))
+                   nil)
+                 (c-free b)
+                 (anim-frames dec f fbytes frames all durs (fx+ count 1) ts)))))))
+
+;; One frame's duration, in the defined 32-bit arithmetic libwebp's signed timestamp needs: enough long frames
+;; wrap that timestamp, and the difference is still the duration the file declared.
+(def- duration ((ts i64) (prev i64)) -> i64
+  (let ((d (fxand (fx- ts prev) 4294967295))) (if (fx>= d 2147483648) (fx- d 4294967296) d)))
+
+;; Comma-joined frame durations, built in one buffer because an animation can carry any number of frames.
+(def- durations ((durs int) (n i64)) -> str !ffi (durations-go durs n 0 (strbuf-new 64)))
+
+;; The tail loop of durations.
+(def- durations-go ((durs int) (n i64) (i i64) (sb !strbuf)) -> str !ffi
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (durations-go durs n (fx+ i 1)
+                  (strbuf-push-str! sb (cat (if (fx= i 0) "" ",") (str (ffi-read-i32 durs (fx* i 4))))))))
+
+;; An animation's frames on disk, with its loop count, durations and digest on stdout.
+(def- mode-anim ((data int) (n i64) (out-path str)) -> i64 (!io !ffi)
+  (let ((opt (need (c-calloc 1 36))))
+    (if (fx= (anim-options-init opt 263) 0)
+      (progn (c-free data) (c-free opt) 2)
+      (progn (ffi-write-i32 opt 0 1)
+             (ffi-write-i32 opt 4 0)
+             (let ((wd (need (c-calloc 1 16))))
+               (ffi-write-ptr wd 0 data)
+               (ffi-write-i64 wd 8 n)
+               (let ((dec (anim-new wd opt 263)))
+                 (if (= dec 0)
+                   (progn (c-free wd) (c-free opt) (c-free data) (print-err "WebPAnimDecoderNew failed") 1)
+                   (anim-run data opt wd out-path dec))))))))
+
+;; Frees an animation's decoder, input and scratch blocks, returning its status.
+(def- anim-done ((data int) (opt int) (wd int) (info int) (dec int) (code i64)) -> i64 !ffi
+  (anim-delete dec) (c-free info) (c-free wd) (c-free opt) (c-free data) code)
+
+;; The animation once libwebp has a decoder for it.
+(def- anim-run ((data int) (opt int) (wd int) (out-path str) (dec int)) -> i64 (!io !ffi)
+  (let ((info (need (c-calloc 1 36))))
+    (if (fx= (anim-info dec info) 0)
+      (anim-done data opt wd info dec 1)
+      (let ((f (c-fopen out-path "wb")))
+        (if (= f 0)
+          (anim-done data opt wd info dec 2)
+          (let* ((w (word info 0)) (h (word info 4)) (loops (word info 8)) (frames (word info 16))
+                 (fbytes (fx* w (fx* h 4))) (slots (if (fx> frames 0) frames 1))
+                 (all (c-malloc (if (fx> (fx* fbytes slots) 0) (fx* fbytes slots) 1)))
+                 (durs (c-malloc (fx* 4 slots))))
+            (if (or (= all 0) (= durs 0))
+              (progn (c-free all) (c-free durs) (c-fclose f) (anim-done data opt wd info dec 2))
+              (let ((got (anim-frames dec f fbytes frames all durs 0 0)))
+                (if (not (fx= (nth 0 got) 0))
+                  (progn (c-free all) (c-free durs) (c-fclose f) (anim-done data opt wd info dec (nth 0 got)))
+                  (progn (c-fclose f)
+                         (let* ((count (nth 1 got)) (kept (if (fx<= count frames) count frames))
+                                (hex (sha-hex all (fx* kept fbytes))))
+                           (print (cat "ok w=" (str w) " h=" (str h) " frames=" (str count) " loops=" (str loops)
+                                       " durations=" (durations durs kept) " sha256=" hex))
+                           (c-free all) (c-free durs)
+                           (anim-done data opt wd info dec 0))))))))))))
+
+(def main () -> i64 (!io !ffi)
+  (c-disable-cpu-info)
+  (let ((args (sys-argv)))
+    (if (not (fx= (len args) 4))
+      (progn (print-err (cat "usage: " (car args) " <yuv|rgba|anim> <in.webp> <out>")) 2)
+      (let* ((mode (nth 1 args)) (in (read-all (nth 2 args))))
+        (cond ((= (Buf-p in) 0) (print-err (cat "cannot read " (nth 2 args))) 2)
+              ((equal mode "yuv") (mode-yuv (Buf-p in) (Buf-n in) (nth 3 args)))
+              ((equal mode "rgba") (mode-rgba (Buf-p in) (Buf-n in) (nth 3 args)))
+              ((equal mode "anim") (mode-anim (Buf-p in) (Buf-n in) (nth 3 args)))
+              (t (c-free (Buf-p in)) (print-err (cat "unknown mode: " mode)) 2))))))
