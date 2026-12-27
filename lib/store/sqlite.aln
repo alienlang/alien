@@ -70,10 +70,11 @@
   (def- ascii-lower-fast ((s str)) -> str
     (if (has-upper? s 0 (len s)) (s/schema-table-key s) s))
 
-  ;; Fills v[i..2099) with successive doublings starting from x (matching store.sqlite_hdr/pow2-table bit-for-bit).
+  ;; Fills v[i..2099) with successive doublings starting from x, two per step so that only every second value waits for
+  ;; the one before it; 2099 - i must be even (matching store.sqlite_hdr/pow2-table bit-for-bit).
   (def- fill-pow2 ((v !f64-vec) (i i64) (x f64)) -> f64-vec
     (if (fx>= i 2099) v
-      (fill-pow2 (f64-vec-set v i x) (fx+ i 1) (f64* x 2.0))))
+      (fill-pow2 (f64-vec-set (f64-vec-set v i x) (fx+ i 1) (f64* x 2.0)) (fx+ i 2) (f64* x 4.0))))
 
   ;; Exact 2,099-entry power-of-two table built in place in !f64-vec (zero cons/box allocations).
   (def- fast-pow2-table () -> f64-vec
@@ -97,10 +98,16 @@
   (def- limits-of ((opts (list h/SqliteLimits))) -> h/SqliteLimits
     (h/clamp-limits (if (pairp opts) (car opts) (h/default-limits))))
 
+  ;; Page accessor over data and wal with overlay wm: page size ps, usable size us, n pages, readable of them backed by
+  ;; bytes, text encoding enc.
+  (def- pager-of ((data str) (wal str) (wm w/WalMap) (ps i64) (us i64) (n i64) (readable i64) (enc i64) (pow2 f64-vec)
+                  (lim h/SqliteLimits)) -> h/Pager
+    (h/make-pager data wal (w/walmap-frames wm) ps us n readable (h/lock-page-of ps) enc pow2 lim (w/walmap-xmap wm)
+                  (w/walmap-xoffs wm)))
+
   ;; Database with no pages (a zero-byte file): no tables.
   (def- empty-db ((wal str) (info w/WalInfo) (lim h/SqliteLimits)) -> SqliteDb
-    (make-sqlitedb (h/make-pager "" wal (i64-vec-make 0 0) 4096 4096 0 0 (h/lock-page-of 4096) 1 (fast-pow2-table) lim (map)
-                                 (i64-vec-make 0 0))
+    (make-sqlitedb (pager-of "" wal (w/empty-wal-map) 4096 4096 0 0 1 (fast-pow2-table) lim)
                    (h/empty-header 4096) info (s/make-schema nil (map))))
 
   ;; Page count SQLite uses: the in-header size when it is nonzero and the change counter matches
@@ -115,10 +122,9 @@
   ;; fixes the page count and reads the schema.
   (def- open-pages ((data str) (wal str) (wm w/WalMap) (ps i64) (file-pages i64) (info w/WalInfo) (lim h/SqliteLimits))
       -> (res/Result SqliteDb str)
-    (let* ((pow2 (fast-pow2-table)) (frames (w/walmap-frames wm))
-           (readable (let ((m (fx/ (len data) ps)) (w (fx- (len frames) 1))) (if (fx> w m) w m)))
-           (pg0 (h/make-pager data wal frames ps ps file-pages readable (h/lock-page-of ps) 1 pow2 lim (w/walmap-xmap wm)
-                              (w/walmap-xoffs wm)))
+    (let* ((pow2 (fast-pow2-table))
+           (readable (let ((m (fx/ (len data) ps)) (w (fx- (len (w/walmap-frames wm)) 1))) (if (fx> w m) w m)))
+           (pg0 (pager-of data wal wm ps ps file-pages readable 1 pow2 lim))
            (base (h/page-base pg0 1)))
       (if (fx< base 0) (res/Err "sqlite: file is not a database")
         (match (h/parse-header (h/page-src pg0 1) base)
@@ -128,8 +134,8 @@
              (cond ((not (fx= (h/sqliteheader-page-size hd) ps)) (res/Err "sqlite: WAL page size does not match the database"))
                    ((fx< n 0) (res/Err "sqlite: database disk image is malformed (header page count exceeds file)"))
                    ((fx> n (h/sqlitelimits-max-pages lim)) (res/Err "sqlite: page count exceeds limit"))
-                   (t (let ((pg (h/make-pager data wal frames ps (h/sqliteheader-usable-size hd) n readable (h/lock-page-of ps)
-                                              (h/sqliteheader-encoding hd) pow2 lim (w/walmap-xmap wm) (w/walmap-xoffs wm))))
+                   (t (let ((pg (pager-of data wal wm ps (h/sqliteheader-usable-size hd) n readable (h/sqliteheader-encoding hd)
+                                          pow2 lim)))
                         (match (s/read-schema pg)
                           ((res/Err m) (res/Err m))
                           ((res/Ok sc) (res/Ok (make-sqlitedb pg hd info sc)))))))))))))

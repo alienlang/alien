@@ -1015,12 +1015,40 @@
                 (match (ddl/text-to-number s-inf) ((sv/SqlReal x) (not (f64= (f64- x x) 0.0))) (_ nil))
                 (match (ddl/text-to-number s-64m) ((sv/SqlReal x) (not (f64= (f64- x x) 0.0))) (_ nil))))))
 
+;; "cN REAL DEFAULT v" for the integers of xs, joined by commas.
+(def- real-default-cols ((xs (list int)) (i i64) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) ", ")
+    (real-default-cols (cdr xs) (fx+ i 1) (cons (cat "c" (str i) " REAL DEFAULT " (str (car xs))) acc))))
+
+;; True when v[i..] holds the nearest reals of the integers xs.
+(def- nearest-reals? ((v (vec sv/SqliteValue)) (i i64) (xs (list int))) -> bool
+  (or (null xs) (and (real? (at v i) (f64 (str (car xs)))) (nearest-reals? v (fx+ i 1) (cdr xs)))))
+
+;; 2^k + 2^(k-53) and 2^k + 3 * 2^(k-53) for k = 53..62: halfway cases that need the exact power of two of every size.
+(def- wide-ints ((k i64) (p int) (u int) (acc (list int))) -> (list int)
+  (if (fx> k 62) (reverse acc) (wide-ints (fx+ k 1) (* p 2) (* u 2) (cons (+ p (* u 3)) (cons (+ p u) acc)))))
+
+;; The power-of-two table an opened database carries: a REAL column whose DEFAULT is an integer above 2^53 is scaled by
+;; it when a row is too short to hold the column. The reserved bytes of the header must also reach the page accessor.
+(def- test-open-tables ((fx str)) -> bool
+  (let* ((xs (wide-ints 53 9007199254740992 1 nil)) (n (length xs))
+         (d0 (th/sqlite-schema-db fx (cat "CREATE TABLE w(" (real-default-cols xs 0 nil) ")")))
+         (d1 (put-be16 (put-be16 (put-be16 d0 65539 1) 65541 65000) 65544 65000))
+         (d2 (put-byte (put-byte (put-byte d1 130536 1) 130537 1) 130538 1))
+         (db (db-of "open REAL defaults" (sq/sqlite-open d2)))
+         (rows (rows-of "scan REAL defaults" (sq/sqlite-scan-table db "w"))))
+    (and (check "one short row" (fx= (length rows) 1))
+         (check "integer defaults above 2^53 read as the nearest reals"
+                (and (fx= (len (vals (car rows))) n) (nearest-reals? (vals (car rows)) 0 xs)))
+         (check "reserved bytes shrink the usable page" (t-fails? (put-byte fx 20 32) "corrupt cell"))
+         (check "zero-byte file has no pages" (fx= (sq/sqlite-page-count (db-of "open empty" (sq/sqlite-open ""))) 0)))))
+
 ;; Runs every group; prints nothing (the result marker is the return value).
 (def main ((fx str) (wdb str) (wal str) (u16 str) (rg str)) -> str
   (if (and (test-varints) (test-reals) (test-utf16) (test-records) (test-header fx) (test-affinity) (test-ddl) (test-fixture fx)
            (test-wal wdb wal) (test-utf16-db u16) (test-hostile fx) (test-sparse-wal wdb) (test-wal-frame-limit wdb wal)
            (test-review-tables fx rg) (test-overflow-chain rg) (test-hostile-schemas fx) (test-without-rowid-key fx) (test-strict-schema fx)
-           (test-r58-generated-type fx)
+           (test-r58-generated-type fx) (test-open-tables fx)
            (test-leaf-5k-stack fx) (test-bounds-wrap-guards) (test-eof-overlong-varint)
            (test-record-near-end-of-buf) (test-forged-struct-guards) (test-long-text-to-number))
     "ALL_TESTS_PASSED sqlite"

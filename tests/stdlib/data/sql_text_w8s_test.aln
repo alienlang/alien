@@ -1,6 +1,7 @@
 ;;; Wave-8S differential, carry-free 8B SWAR, UTF-8, LIKE/REPLACE boundary, and O(1)-stack Wasm32 parity test for store.sql_text.
 
 (import store.sql_text :as st)
+(import store.sql_num :as sn)
 
 ;; Raises on failed assertion so every backend exits non-zero on mismatch.
 (def- assert-eq ((ok bool) (msg str)) -> i64
@@ -402,6 +403,212 @@
                      ((o2 !strbuf) (push-int (push-int (push-int (push-int (push-int o1 (len r)) (len r2)) (len r3)) (len r4)) (len r5))))
                 (values (strbuf-to-str o2) (fx+ cnt 33))))))))))
 
+;; ---------------------------------------------------------------------------
+;; store.sql_num: number text, parsing and 64-bit boxes
+;; ---------------------------------------------------------------------------
+
+;; Next state of the 48-bit linear congruential generator.
+(def- lcg48 ((x i64)) -> i64 (fxand (fx+ (fx* x 25214903917) 11) 281474976710655))
+
+;; a * 10^e by single exact or rounded steps (inputs only; the same on every target).
+(def- scale10 ((a f64) (e i64)) -> f64
+  (cond ((fx= e 0) a) ((fx< e 0) (scale10 (f64/ a 10.0) (fx+ e 1))) (t (scale10 (f64* a 10.0) (fx- e 1)))))
+
+;; The double u steps (of one unit in the last place) after positive x.
+(def- ulp-step ((x f64) (u i64)) -> f64 (bits->f64 (u64+ (f64->bits x) u)))
+
+;; Asserts one text result.
+(def- num-eq ((what str) (got str) (want str)) -> i64
+  (assert-eq (equal got want) (cat what " got=" got " want=" want)))
+
+;; (value, %!.15g text, %!.20e text) of real-text and real-text-e20, computed with exact decimal arithmetic outside
+;; Alien: fast paths, both sides of their limits, exact halves at digit 16, carries into a new digit, subnormals and
+;; special values.
+(def- real-cases () -> (list (vec str))
+  (list
+    (vec "0.0" "0.0" "0.0e+00") (vec "1.0" "1.0" "1.0e+00") (vec "-12.5" "-12.5" "-1.25e+01")
+    (vec "0.05" "0.05" "5.00000000000000027756e-02") (vec "1234.0001" "1234.0001" "1.2340000999999999749e+03")
+    (vec "0.1" "0.1" "1.00000000000000005551e-01") (vec "0.30000000000000004" "0.3" "3.00000000000000044409e-01")
+    (vec "0.12345" "0.12345" "1.23450000000000004174e-01") (vec "0.0001" "0.0001" "1.00000000000000004792e-04")
+    (vec "0.00009999999999999999" "0.0001" "9.99999999999999912396e-05")
+    (vec "0.000099" "9.9e-05" "9.89999999999999940378e-05") (vec "1.0e-7" "1.0e-07" "9.99999999999999954748e-08")
+    (vec "9.999999999999999e-8" "1.0e-07" "9.99999999999999954748e-08") (vec "9999999999.0" "9999999999.0" "9.999999999e+09")
+    (vec "9999999999.99999" "9999999999.99999" "9.99999999999999046326e+09")
+    (vec "10000000000.5" "10000000000.5" "1.00000000005e+10")
+    (vec "999999999999999.0" "999999999999999.0" "9.99999999999999e+14")
+    (vec "999999999999999.4" "999999999999999.0" "9.99999999999999375e+14")
+    (vec "999999999999999.5" "1.0e+15" "9.999999999999995e+14") (vec "999999999999999.9" "1.0e+15" "9.99999999999999875e+14")
+    (vec "1.0e15" "1.0e+15" "1.0e+15") (vec "1000000000000005.0" "1.00000000000001e+15" "1.000000000000005e+15")
+    (vec "1000000000000004.0" "1.0e+15" "1.000000000000004e+15") (vec "1.0e22" "1.0e+22" "1.0e+22")
+    (vec "1.0e23" "1.0e+23" "9.99999999999999916114e+22")
+    (vec "0.5000000000000005" "0.500000000000001" "5.00000000000000555112e-01")
+    (vec "0.1000000000000005" "0.100000000000001" "1.00000000000000505151e-01")
+    (vec "0.00048828125" "0.00048828125" "4.8828125e-04") (vec "1.0000000000000002" "1.0" "1.00000000000000022204e+00")
+    (vec "562949953421312.5" "562949953421313.0" "5.629499534213125e+14")
+    (vec "562949953421311.5" "562949953421312.0" "5.629499534213115e+14")
+    (vec "4.9e-324" "4.94065645841247e-324" "4.94065645841246544177e-324")
+    (vec "2.2250738585072014e-308" "2.2250738585072e-308" "2.22507385850720138309e-308")
+    (vec "1.7976931348623157e308" "1.79769313486232e+308" "1.79769313486231570815e+308") (vec "inf" "Inf" "Inf")
+    (vec "-inf" "-Inf" "-Inf")
+    (vec "9.9876543210987654e-206" "9.98765432109876e-206" "9.98765432109876445105e-206")
+    (vec "9.98765432109876549e-206" "9.98765432109876e-206" "9.98765432109876445105e-206")
+    (vec "nan" "NaN" "NaN")))
+
+;; Checks every real-cases row.
+(def- check-reals ((xs (list (vec str))) (cnt i64)) -> i64
+  (if (null xs) cnt
+    (let* ((v (car xs)) (r (f64 (at v 0)))
+           (_ (num-eq (cat "real-text " (at v 0)) (sn/real-text r) (at v 1)))
+           (_ (num-eq (cat "real-text-e20 " (at v 0)) (sn/real-text-e20 r) (at v 2))))
+      (check-reals (cdr xs) (fx+ cnt 1)))))
+
+;; (value, places, SQLite's fixed text) of fmt-fixed, from exact fractions outside Alien: halves, the 3e-16 allowance on and
+;; off, the 16-digit cap, negative places and values too small to show. round-fixed-f64 must read back the same text.
+(def- fixed-cases () -> (list (vec str))
+  (list
+    (vec "1.005" "2" "1.01") (vec "2.675" "2" "2.68") (vec "0.5" "0" "1.") (vec "1.5" "0" "2.") (vec "98765.0" "-2" "988.")
+    (vec "123.456" "-1" "12.") (vec "0.3" "17" "0.29999999999999990") (vec "0.30000000000000004" "17" "0.30000000000000000")
+    (vec "1234567890123.45" "4" "1234567890123.4500") (vec "1234567890123.45" "2" "1234567890123.45")
+    (vec "99999999999999.99" "1" "100000000000000.0") (vec "0.1" "25" "0.1000000000000000000000000")
+    (vec "1.0e20" "3" "100000000000000000000.000") (vec "1.0e-300" "3" "0.000") (vec "9999999.995" "2" "10000000.00")
+    (vec "10000000.005" "2" "10000000.01") (vec "8388608.5" "7" "8388608.5000000") (vec "16777216.5" "7" "16777216.5000000")
+    (vec "4503599627370495.5" "3" "4503599627370495.000") (vec "0.000012345678" "9" "0.000012346")
+    (vec "1.0e-308" "323" (cat "0." (rep-str "0" 307 (strbuf-new 323)) "1000000000000000"))
+    (vec "0.5" "33" "0.500000000000000000000000000000000")
+    (vec "1.25" "64" "1.2500000000000000000000000000000000000000000000000000000000000000")
+    (vec "0.1" "55" "0.1000000000000000000000000000000000000000000000000000000")
+    (vec "0.1" "56" "0.10000000000000000000000000000000000000000000000000000000")
+    (vec "0.1" "60" "0.100000000000000000000000000000000000000000000000000000000000")
+    (vec "123456789012345678.0" "40" "123456789012345600.0000000000000000000000000000000000000000")
+    (vec "3.0" "100" (cat "3." (rep-str "0" 100 (strbuf-new 100))))
+    (vec "1.449908021243454e-308" "323" (cat "0." (rep-str "0" 307 (strbuf-new 323)) "1449908021243455"))
+    (vec "1.0e-308" "300" (cat "0." (rep-str "0" 300 (strbuf-new 300)) ""))))
+
+;; Checks every fixed-cases row.
+(def- check-fixed ((xs (list (vec str))) (cnt i64)) -> i64
+  (if (null xs) cnt
+    (let* ((v (car xs)) (r (f64 (at v 0))) (n (int (at v 1)))
+           (_ (num-eq (cat "fmt-fixed " (at v 0) " " (at v 1)) (sn/fmt-fixed r n) (at v 2)))
+           (_ (assert-eq (u64= (f64->bits (sn/round-fixed-f64 r n)) (f64->bits (f64 (at v 2)))) (cat "round-fixed-f64 " (at v 0) " " (at v 1)))))
+      (check-fixed (cdr xs) (fx+ cnt 1)))))
+
+;; (text, return code, value) of text-to-int around the 18 and 19 digit limits, 2^63, signs, spaces and trailing text.
+(def- int-cases () -> (list (vec str))
+  (list
+    (vec "" "-1" "0") (vec "-" "-1" "0") (vec "abc" "-1" "0") (vec "0" "0" "0") (vec "-0" "0" "0") (vec "+7" "0" "7") (vec " 42 " "0" "42") (vec "42x" "1" "42")
+    (vec "999999999999999999" "0" "999999999999999999") (vec "-999999999999999999" "0" "-999999999999999999") (vec "1000000000000000000" "0" "1000000000000000000")
+    (vec "1152921504606846976" "0" "1152921504606846976") (vec "-1152921504606846977" "0" "-1152921504606846977")
+    (vec "9223372036854775799" "0" "9223372036854775799") (vec "9223372036854775807" "0" "9223372036854775807") (vec "9223372036854775807 x" "1" "9223372036854775807")
+    (vec "9223372036854775808" "3" "9223372036854775807") (vec "9223372036854775809" "2" "9223372036854775807") (vec "9223372036854775810" "2" "9223372036854775807")
+    (vec "-9223372036854775807" "0" "-9223372036854775807") (vec "-9223372036854775808" "0" "-9223372036854775808") (vec "-9223372036854775808x" "1" "-9223372036854775808")
+    (vec "-9223372036854775809" "2" "-9223372036854775808") (vec "9999999999999999999" "2" "9223372036854775807") (vec "10000000000000000000" "2" "9223372036854775807")
+    (vec "-10000000000000000000" "2" "-9223372036854775808") (vec "00000000000000000000000000012" "0" "12") (vec "0009223372036854775808z" "3" "9223372036854775807")))
+
+;; Return code and value of text-to-int.
+(def- int-text ((s str)) -> str
+  (let ((r (sn/text-to-int s))) (cat (str (sn/intscan-rc r)) ":" (str (sn/box64-v (sn/intscan-val r))))))
+
+;; Checks every int-cases row.
+(def- check-ints ((xs (list (vec str))) (cnt i64)) -> i64
+  (if (null xs) cnt
+    (let* ((v (car xs)) (_ (num-eq (cat "text-to-int '" (at v 0) "'") (int-text (at v 0)) (cat (at v 1) ":" (at v 2)))))
+      (check-ints (cdr xs) (fx+ cnt 1)))))
+
+;; (text, fix-num-text) rows: a zero goes before a leading and after a trailing point of the mantissa only.
+(def- fix-cases () -> (list (pair str str))
+  (list (cons "" "") (cons "12" "12") (cons "1.5" "1.5") (cons ".5" "0.5") (cons "5." "5.0") (cons "-.5" "-0.5") (cons "+5." "+5.0") (cons "." "0.0") (cons "-." "-0.0")
+        (cons ".5e3" "0.5e3") (cons "5.e-3" "5.0e-3") (cons "5.E7" "5.0E7") (cons "1e.5" "1e.5") (cons "e" "e") (cons "1..2" "1..2") (cons "1..e2" "1..0e2")))
+
+;; Checks every fix-cases row and that text-to-real reads the text as the fixed one.
+(def- check-fixes ((xs (list (pair str str))) (cnt i64)) -> i64
+  (if (null xs) cnt
+    (let* ((p (car xs)) (_ (num-eq (cat "fix-num-text '" (car p) "'") (sn/fix-num-text (car p)) (cdr p)))
+           (_ (assert-eq (u64= (f64->bits (sn/text-to-real (car p))) (f64->bits (sn/text-to-real (cdr p)))) (cat "text-to-real '" (car p) "'"))))
+      (check-fixes (cdr xs) (fx+ cnt 1)))))
+
+;; Double number i of the sweep: random bits, decimals, halves at a random digit, powers of ten and their neighbours,
+;; integers, subnormals and 16-digit values.
+(def- sweep-real ((i i64) (x i64) (y i64)) -> f64
+  (let ((a (fxshr x 8)) (b (fxshr y 8)))
+    (case (fxmod i 9)
+      (0 (bits->f64 (u64-or (u64-shl (fxand a 2145386495) 32) (fxand b 4294967295))))
+      (1 (scale10 (f64 (fxmod a 100000000)) (fx- 0 (fxmod b 16))))
+      (2 (scale10 (f64 (fx+ (fx* 10 (fxmod a 100000000)) 5)) (fx- 0 (fxmod b 18))))
+      (3 (ulp-step (scale10 1.0 (fx- (fxmod b 60) 30)) (fx- (fxmod a 7) 3)))
+      (4 (f64 (fxmod a (fxshl 1 (fxmod b 41)))))
+      (5 (bits->f64 (fxmod a (fxshl 1 (fx+ 1 (fxmod b 39))))))
+      (6 (scale10 (f64 (fx+ 1000000000000000 (fxmod (fx* a 7919) 8000000000000000))) (fx- (fxmod b 40) 28)))
+      (7 (scale10 (f64 (fx+ 1 (fxmod a 1000))) (fx- (fxmod b 600) 300)))
+      (else (f64/ (f64 (fx+ (fx* 2 a) 1)) (f64 (fxshl 1 (fx+ 20 (fxmod b 28)))))))))
+
+;; Appends every number-to-text and rounding result of n sweep values to out.
+(def- sweep-reals ((i i64) (n i64) (x i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i n) out
+    (let* ((y (lcg48 x)) (z (lcg48 y)) (r (sweep-real i x y)) (nd (fxmod (fxshr z 11) 31)))
+      (sweep-reals (fx+ i 1) n (lcg48 z)
+        (push-lstr (push-lstr (push-lstr (push-lstr out (sn/real-text (if (fx= (fxand i 1) 0) r (f64* r -1.0)))) (sn/real-text-e20 r)) (sn/fmt-fixed r nd))
+                   (str (sn/round-fixed-f64 r (if (fx= nd 0) 2 nd))))))))
+
+;; k random bytes of alphabet al.
+(def- rand-str ((k i64) (x i64) (al str) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out)
+    (rand-str (fx- k 1) (lcg48 x) al (strbuf-push-byte! out (byte al (fxmod (fxshr x 11) (len al)))))))
+
+;; Appends the parse results and hex text of n random strings, number-like and damaged, to out.
+(def- sweep-strs ((i i64) (n i64) (x i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i n) out
+    (let* ((y (lcg48 x)) (al (case (fxmod i 4) (0 "0123456789") (1 "0123456789.") (2 "0123456789+-.eE") (else (cat "019.eE+-x " (b3 9 0 200) (b2 255 11)))))
+           (s (rand-str (fxmod (fxshr y 13) 26) y al (strbuf-new 26))))
+      (sweep-strs (fx+ i 1) n (lcg48 y)
+        (push-lstr (push-lstr (push-lstr (push-lstr out (int-text s)) (str (sn/text-to-real s))) (sn/fix-num-text s)) (sn/hex-text s 0 (len s) nil))))))
+
+;; Appends shl, shr, and, or and both signed-count shifts of n operand pairs to out.
+(def- sweep-boxes ((i i64) (n i64) (x i64) (vals (vec str)) (out !strbuf)) -> !strbuf
+  (if (fx>= i n) out
+    (let* ((m (len vals)) (a (sn/intscan-val (sn/text-to-int (at vals (fxmod i m))))) (b (sn/intscan-val (sn/text-to-int (at vals (fxmod (fx/ i m) m)))))
+           (k (fx- (fxmod (fxshr x 9) 150) 75)) (kb (sn/make-box64 k)))
+      (sweep-boxes (fx+ i 1) n (lcg48 x) vals
+        (push-lstr out (cat (str (sn/box64-v (sn/shl64-box a k))) "," (str (sn/box64-v (sn/shr64-box a k))) "," (str (sn/box64-v (sn/bit-op-box 17 a b))) ","
+                            (str (sn/box64-v (sn/bit-op-box 18 a b))) "," (str (sn/box64-v (sn/bit-op-box 19 a kb))) "," (str (sn/box64-v (sn/bit-op-box 20 a kb)))))))))
+
+;; Operands of the 64-bit box sweep: small, fixnum-limit and 64-bit-limit values of both signs.
+(def- box-operands () -> (vec str)
+  (vec "0" "1" "-1" "7" "-12345678901" "1152921504606846975" "1152921504606846976" "-1152921504606846976" "-1152921504606846977"
+       "4611686018427387904" "9223372036854775807" "-9223372036854775808" "-9223372036854775807" "4294967296" "-4294967297"))
+
+;; Decimal texts of i .. n - 1 in reverse order.
+(def- count-strs ((i i64) (n i64) (acc (list str))) -> (list str) (if (fx>= i n) acc (count-strs (fx+ i 1) n (cons (str i) acc))))
+
+;; Hex SHA-256 of s.
+(def- sha-hex ((s str)) -> str (hex-str (sha256 s) 0 (strbuf-new 64)))
+
+;; hex-text over every byte, offset ranges, an empty range, a reversed prefix list and a long input.
+(def- check-hex () -> i64
+  (let* ((all (cat (rand-str 300 99 (cat (b4 0 9 10 15) (b4 16 154 160 169) (b4 170 240 249 255)) (strbuf-new 300)) "Zz"))
+         (_ (num-eq "hex-text all" (sn/hex-text all 0 (len all) nil) (hex-str all 0 (strbuf-new 604))))
+         (_ (num-eq "hex-text range" (sn/hex-text all 3 11 nil) (hex-str (sub all 3 11) 0 (strbuf-new 16))))
+         (_ (num-eq "hex-text empty" (sn/hex-text all 5 5 nil) ""))
+         (_ (num-eq "hex-text one" (sn/hex-text (bytes-byte 175) 0 1 nil) "af"))
+         (_ (num-eq "hex-text acc" (sn/hex-text "ab" 0 2 (list "third" "" "second " "first ")) "first second third6162"))
+         (_ (num-eq "hex-text acc empty" (sn/hex-text "ab" 2 2 (list "yz" "x")) "xyz"))
+         (_ (num-eq "hex-text long acc" (sha-hex (sn/hex-text "ab" 0 2 (count-strs 0 3000 nil))) (sha-hex (cat (string-join (reverse (count-strs 0 3000 nil)) "") "6162"))))
+         (big (rep-chunks (rep-str "0Zz~" 1024 (strbuf-new 4096)) 32 nil)) (h (sn/hex-text big 0 (len big) nil))
+         (_ (assert-eq (and (fx= (len h) 262144) (equal (sub h 262128 262144) "305a7a7e305a7a7e") (fx= (st/count-occ h "305a7a7e" 0 0) 32768)) "128K hex-text")))
+    9))
+
+;; Expected SHA-256 of the sql_num sweeps, pinned against unmodified baseline 22b74a0be58d.
+(def- expected-num-sha256 () -> str "7aae94778f84120fecce83d6bada9383d1424c9e8201742480a433fde011b3c9")
+
+;; Runs the sql_num vectors and sweeps; returns the number of cases.
+(def- check-num () -> i64
+  (let* ((c1 (check-reals (real-cases) 0)) (c2 (check-ints (int-cases) c1)) (c3 (check-fixes (fix-cases) c2)) (c4 (check-fixed (fixed-cases) (fx+ c3 (check-hex))))
+         ((o1 !strbuf) (sweep-reals 0 1800 20261227 (strbuf-new 65536)))
+         ((o2 !strbuf) (sweep-strs 0 1200 777 o1))
+         ((o3 !strbuf) (sweep-boxes 0 900 4242 (box-operands) o2))
+         (got (hex-str (sha256 (strbuf-to-str o3)) 0 (strbuf-new 64)))
+         (_ (assert-eq (equal got (expected-num-sha256)) (cat "sql_num digest mismatch got=" got))))
+    (fx+ c4 3900)))
+
 ;; Expected SHA-256 hex digest pinned against unmodified baseline 5efc72128b10.
 (def- expected-sha256 () -> str
   "b0502fb992557b654e5cf6eb19c90b30f52ea4d731ce506e3d7d6388642e0f30")
@@ -414,7 +621,9 @@
         (bind (s4 c4) (check-like-cases (like-matrix) (strbuf-new 1024) c3)
           (bind (s5 c5) (check-ops-matrix (strbuf-new 1024) c4)
             (bind (s6 c6) (check-wasm-stack (strbuf-new 256) c5)
-              (let* ((_ (assert-eq (fx= c6 2623) (cat "case count mismatch got=" (str c6))))
+              (let* ((num-cases (check-num))
+                     (_ (assert-eq (fx= num-cases 4022) (cat "sql_num case count " (str num-cases))))
+                     (_ (assert-eq (fx= c6 2623) (cat "case count mismatch got=" (str c6))))
                      ((all !strbuf) (strbuf-new 131072))
                      ((all1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! all s1) s2) s3) s4) s5) s6))
                      ((all2 !strbuf) (push-int all1 c6))
