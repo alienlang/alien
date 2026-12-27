@@ -16,7 +16,7 @@
     oidcflow-stepup-tag oidcflow-state oidcflow-nonce oidcflow-verifier oidcflow-provider oidcflow-return-to
     oidc-flow-encode oidc-flow-decode oidc-start-url oidc-callback-check oidc-token-request oidc-token-id-token
     oidc-verify-claims oidc-email-claims OidcLink LnLogin LnLinkSession LnTryEmail LnCreate LnRefuse oidc-link-decision
-    oidc-email-authoritative-p oidc-host-tenant oidc-token-kid OidcJwks oidcjwks-doc oidc-jwks-index oidc-jwks-has-kid
+    oidc-email-authoritative-p oidc-host-tenant oidc-token-kid OidcJwks oidc-jwks-index oidc-jwks-has-kid
     oidc-basic-auth)
 
   (import result :as res)
@@ -204,10 +204,11 @@
       ((res/Err e) (res/Err e))
       ((res/Ok tr) (res/Ok (oidc/oidctokenresp-id-token tr)))))
 
-  ;; Verify the ID token (exact iss, aud, nonce, exp, iat window, pinned algorithms) against a JWKS document.
-  (def oidc-verify-claims ((p OidcProvider) (id-token str) (jwks str) (nonce str) (now-unix i64))
+  ;; Verify the ID token (exact iss, aud, nonce, exp, iat window, pinned algorithms) against an indexed JWKS, without
+  ;; parsing it again.
+  (def oidc-verify-claims ((p OidcProvider) (id-token str) (d OidcJwks) (nonce str) (now-unix i64))
       -> (res/Result oidc/OidcIdTokenClaims str)
-    (oidc/oidc-verify-id-token-jwks-json id-token jwks (oidcprovider-allowed-algs p)
+    (oidc/oidc-verify-id-token-jwks id-token (oidcjwks-keys d) (oidcprovider-allowed-algs p)
       (oidc/oidc-verify-cfg (oidcprovider-disc p) (oidcprovider-client p) nonce now-unix)))
 
   ;; Erase the declared type of a raw JSON node already narrowed by a runtime predicate.
@@ -286,9 +287,10 @@
                      (if (stringp k) (let ((ks (erase k))) (if (webauth/jwks-kid-valid-p ks) ks nil)) nil))
                    nil)))))))))
 
-  ;; A fetched JWKS document with the kids of its usable keys. Only oidc-jwks-index builds one (the constructor is not
-  ;; exported), from a single parse of doc, so the two never disagree and a kid lookup never parses again.
-  (struct OidcJwks (doc str) (kids (map str bool)))
+  ;; A fetched JWKS: its parsed usable keys and their kids. Only oidc-jwks-index builds one, from a single parse (neither
+  ;; the constructor nor an accessor is exported). The document text is not kept, so nothing can disagree with the keys, and
+  ;; neither a kid lookup nor a login parses again.
+  (struct OidcJwks (keys webauth/Jwks) (kids (map str bool)))
 
   ;; Set of the kids in ks.
   (def- kid-set ((ks (list str)) (acc (map str bool))) -> (map str bool)
@@ -296,11 +298,11 @@
 
   ;; Index a fetched JWKS body (1 byte to 64 KiB) with the same strict RFC 7517 parser the ID token check uses, or nil when
   ;; it is not a set with a usable signing key: a 200 error page, a truncated document or a set with a private
-  ;; member name in an entry never becomes a document, so it never replaces the last good one.
+  ;; member name in an entry is never indexed, so it never replaces the last good set.
   (def oidc-jwks-index ((body str)) -> (? OidcJwks)
     (if (fx> (len body) 65536) nil
       (match (webauth/jwks-parse body)
-        ((res/Ok ks) (make-oidcjwks body (kid-set (webauth/jwks-usable-kids ks) (map))))
+        ((res/Ok ks) (make-oidcjwks ks (kid-set (webauth/jwks-usable-kids ks) (map))))
         ((res/Err _) nil))))
 
   ;; True iff a token naming kid can select a usable key of d. A kid whose key was refused does not count, so the JWKS

@@ -28,9 +28,12 @@
 (import mvc.auth_oidc :as ao)
 (import mvc_test_kit :only (chk must bs u32 ok-p))
 
-;; True iff body is indexed as a JWKS document, and the index keeps exactly that text.
-(def- index-p ((body str)) -> bool
-  (let ((d (ao/oidc-jwks-index body))) (and (not (null d)) (equal (ao/oidcjwks-doc d) body))))
+;; True iff body is indexed as a JWKS document.
+(def- index-p ((body str)) -> bool (not (null (ao/oidc-jwks-index body))))
+
+;; The index of body (fails the test when it is refused).
+(def- must-index ((body str)) -> ao/OidcJwks
+  (let ((d (ao/oidc-jwks-index body))) (if (null d) (error "FAIL: JWKS not indexed") d)))
 
 ;; True iff body is indexed as a JWKS document in which a token can name kid.
 (def- index-has-p ((body str) (kid str)) -> bool
@@ -681,6 +684,44 @@
       (and (null (ao/oidc-flow-decode (set-byte-at enc (car offs) 16)))
            (flow-hi-offsets-rejected-p enc (cdr offs)))))
 
+;; Verified subject or the exact error of one ID token check.
+(def- claims-verdict ((x (res/Result oidc/OidcIdTokenClaims str))) -> str
+  (match x ((res/Ok c) (cat "OK " (oidc/oidcidtokenclaims-sub c))) ((res/Err e) e)))
+
+;; An indexed JWKS gives the verdict, error text included, that parsing the same document again for each login gives.
+(def- test-oidc-index-parity () -> bool
+  (let* ((disc (must "parity disc"
+                 (oidc/oidc-parse-discovery-cfg
+                   (cat "{\"issuer\":\"https://idp.example\",\"authorization_endpoint\":\"https://idp.example/auth\""
+                        ",\"token_endpoint\":\"https://idp.example/token\",\"jwks_uri\":\"https://idp.example/jwks\""
+                        ",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"]}")
+                   (oidc/make-oidcprovidercfg "https://idp.example" nil))))
+         (cli (must "parity client" (oidc/oidc-client-cfg-build "cid" "https://app.example/auth/oidc/idp/callback" nil)))
+         (p (ao/make-oidcprovider "idp" disc cli (ao/ClientPublic) (list "EdDSA") nil))
+         (nonce "nonce-0123456789abcdef") (s1 (ed-seed)) (s2 (crypto/sha256 "parity second key"))
+         (key (lambda ((seed str) (extra str)) -> str
+                (cat "{\"kty\":\"OKP\",\"crv\":\"Ed25519\"" extra ",\"x\":" (json/quote-str (b64 (must "parity pub" (crypto/ed25519-public-key seed)))) "}")))
+         (tok (lambda ((seed str) (extra str)) -> str
+                (let ((inp (cat (b64 (cat "{\"alg\":\"EdDSA\"" extra "}")) "."
+                                (b64 (cat "{\"iss\":\"https://idp.example\",\"sub\":\"s\",\"aud\":\"cid\",\"exp\":2000,\"iat\":1000,\"nonce\":\"" nonce "\"}")))))
+                  (cat inp "." (b64 (must "parity sign" (crypto/ed25519-sign seed inp)))))))
+         (k1 (funcall key s1 ",\"kid\":\"k1\"")) (k2 (funcall key s2 ",\"kid\":\"k2\"")) (bad1 "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":\"AA\"}")
+         (same (lambda ((keys str) (t0 str) (want str)) -> bool
+                 (let* ((doc (cat "{\"keys\":[" keys "]}")) (got (claims-verdict (ao/oidc-verify-claims p t0 (must-index doc) nonce 1500)))
+                        (again (claims-verdict (oidc/oidc-verify-id-token-jwks-json t0 doc (list "EdDSA") (oidc/oidc-verify-cfg disc cli nonce 1500)))))
+                   (and (chk (cat "index parity: " got " / " again) (equal got again)) (chk (cat "index verdict: " got) (equal got want))))))
+         (t1 (funcall tok s1 ",\"kid\":\"k1\"")) (no-kid (funcall tok s1 "")) (unusable "oidc: signature verifier rejected token: webauth: JWS kid names an unusable JWKS key"))
+    (and (funcall same k1 t1 "OK s") (funcall same k1 no-kid "OK s") (funcall same (cat k1 "," k2) t1 "OK s")
+         (funcall same (cat k1 "," k2) no-kid "oidc: signature verifier rejected token: kid is required when the JWKS holds more than one key")
+         (funcall same (cat k1 "," k2) (funcall tok s2 ",\"kid\":\"k1\"") "oidc: signature verification failed")
+         (funcall same k1 (funcall tok s1 ",\"kid\":\"nope\"") "oidc: signature verifier rejected token: webauth: no matching JWKS key")
+         ;; Refused kids stay refused, and an ignored key type does not block a shared kid.
+         (funcall same (cat k2 "," bad1) t1 unusable) (funcall same (cat k1 "," bad1 "," k2) t1 unusable)
+         (funcall same (cat k1 "," bad1 "," k2) no-kid "oidc: signature verification failed")
+         (funcall same (cat "{\"kty\":\"AKP\",\"kid\":\"k1\"}," k1) t1 "OK s")
+         (funcall same (cat k1 "," (funcall key s2 ",\"kid\":\"k1\"")) (funcall tok s2 ",\"kid\":\"k1\"") "OK s")
+         (funcall same k1 (funcall tok s1 ",\"kid\":\"k1\",\"cty\":\"JWT\"") "oidc: nested JWT refused (cty=JWT)"))))
+
 ;; Wave 16 hostile-input regressions for mvc.auth_oidc (provider mix-up, PKCE, email, kid, flow wrap, link decisions).
 (def- test-wave16-oidc () -> bool
   (let* ((pol (whc/make-ssrfpolicy nil (list 443) nil 0 nil))
@@ -713,7 +754,7 @@
                          (pay (b64 (cat "{\"iss\":\"https://idp.example\",\"sub\":\"sub1\",\"aud\":\"cid\",\"exp\":2000,\"iat\":1000,\"nonce\":\"nonce-0123456789abcdef\"" extra "}")))
                          (inp (cat hdr "." pay))
                          (sig (b64 (must "w16 ed sign" (crypto/ed25519-sign (ed-seed) inp)))))
-                    (must "w16 verify claims" (ao/oidc-verify-claims p-ed (cat inp "." sig) jwks "nonce-0123456789abcdef" 1500)))))
+                    (must "w16 verify claims" (ao/oidc-verify-claims p-ed (cat inp "." sig) (must-index jwks) "nonce-0123456789abcdef" 1500)))))
          (jpfx (cat (sub jwks 0 (fx- (len jwks) 1)) ",\"pad\":\""))
          (jsfx "\"}")
          (j64k (cat jpfx (fill 97 (fx- 65536 (fx+ (len jpfx) (len jsfx)))) jsfx))
@@ -978,6 +1019,7 @@
     (test-oidc)
     (test-bounds-safety)
     (test-wave16-oidc)
+    (test-oidc-index-parity)
     (test-wave16-mfa ks)
     (test-wave17-hardening ks)
     42))

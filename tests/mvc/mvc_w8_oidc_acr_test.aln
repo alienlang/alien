@@ -624,7 +624,6 @@
 ;; fetched-ms on an empty or oversize refresh.
 (def- test-jwks-refresh-expiry () -> bool
   (let* ((ix (lambda ((body str)) -> (? ao/OidcJwks) (ao/oidc-jwks-index body)))
-         (text (lambda ((x (? ao/OidcJwks))) -> str (if (null x) "" (ao/oidcjwks-doc x))))
          (txt (jwks-json)) (d (funcall ix txt)) (old (funcall ix (jwks-two-json t)))
          ;; An empty body and one past 64 KiB (valid JSON with a usable key) never become a document.
          (empty (funcall ix "")) (over (funcall ix (cat (sub txt 0 (fx- (len txt) 1)) ",\"pad\":\"" (rep-str "a" 65537 nil) "\"}")))
@@ -633,31 +632,32 @@
          (e-nil (as/jwks-refresh-entry nil d 10 3599000))
          (e-ok (as/jwks-refresh-entry d old 10 3600011))
          (e-exp (as/jwks-refresh-entry nil d 10 3600010)))
-    (chk "an empty or oversize body is no document" (and (not (null d)) (not (null old)) (null empty) (null over)))
-    (chk "failed refresh can fall back to a still-fresh JWKS" (equal (funcall text (as/jwks-refresh-doc nil d 10 3600009)) txt))
+    (chk "an empty or oversize body is no document, and different sets index differently"
+      (and (not (null d)) (not (null old)) (null empty) (null over) (not (equal d old))))
+    (chk "failed refresh can fall back to a still-fresh JWKS" (equal (as/jwks-refresh-doc nil d 10 3600009) d))
     (chk "failed refresh refuses a JWKS at exact expiry" (null (as/jwks-refresh-doc nil d 10 3600010)))
     (chk "failed refresh refuses an older JWKS" (null (as/jwks-refresh-doc nil d 10 3600011)))
-    (chk "a successful refresh replaces the expired JWKS" (equal (funcall text (as/jwks-refresh-doc d old 10 3600011)) txt))
+    (chk "a successful refresh replaces the expired JWKS" (equal (as/jwks-refresh-doc d old 10 3600011) d))
     (chk "w18 future fetched-ms > now is never fresh" (null (as/jwks-refresh-doc nil d 5000 4999)))
     (chk "w18 negative fetched-ms wraparound is never fresh" (null (as/jwks-refresh-doc nil d -1000000000000000000 1000000000000000000)))
     (chk "w18 empty cached doc is never fresh" (null (as/jwks-refresh-doc nil empty 10 20)))
     (chk "w18 >64KiB cached doc is never fresh" (null (as/jwks-refresh-doc nil over 10 20)))
-    (chk "w18 empty refresh falls back to fresh cache" (equal (funcall text (as/jwks-refresh-doc empty d 10 20)) txt))
-    (chk "w18 >64KiB refresh falls back to fresh cache" (equal (funcall text (as/jwks-refresh-doc over d 10 20)) txt))
+    (chk "w18 empty refresh falls back to fresh cache" (equal (as/jwks-refresh-doc empty d 10 20) d))
+    (chk "w18 >64KiB refresh falls back to fresh cache" (equal (as/jwks-refresh-doc over d 10 20) d))
     (chk "w18 >64KiB refresh with expired cache returns nil" (null (as/jwks-refresh-doc over d 10 3600010)))
     (chk "w18 empty refresh preserves fetched-ms (does not extend stale lifetime)"
-      (and (equal (funcall text (car e-empty)) txt) (fx= (cdr e-empty) 10)))
+      (and (equal (car e-empty) d) (fx= (cdr e-empty) 10)))
     (chk "w18 >64KiB refresh preserves fetched-ms (does not extend stale lifetime)"
-      (and (equal (funcall text (car e-over)) txt) (fx= (cdr e-over) 10)))
+      (and (equal (car e-over) d) (fx= (cdr e-over) 10)))
     (chk "w18 nil refresh preserves fetched-ms"
-      (and (equal (funcall text (car e-nil)) txt) (fx= (cdr e-nil) 10)))
+      (and (equal (car e-nil) d) (fx= (cdr e-nil) 10)))
     (chk "w18 valid refresh updates doc and fetched-ms to now"
-      (and (equal (funcall text (car e-ok)) txt) (fx= (cdr e-ok) 3600011)))
+      (and (equal (car e-ok) d) (fx= (cdr e-ok) 3600011)))
     (chk "w18 stale doc expires on schedule with preserved fetched-ms"
       (and (null (car e-exp)) (fx= (cdr e-exp) 10)))
-    (chk "w18 jwks-doc-for-kid accepts matching kid" (equal (as/jwks-doc-for-kid d "k1") txt))
+    (chk "w18 jwks-doc-for-kid accepts matching kid" (equal (as/jwks-doc-for-kid d "k1") d))
     (chk "w18 jwks-doc-for-kid rejects unknown kid" (null (as/jwks-doc-for-kid d "unknown-kid")))
-    (chk "w18 jwks-doc-for-kid accepts nil kid" (equal (as/jwks-doc-for-kid d nil) txt))
+    (chk "w18 jwks-doc-for-kid accepts nil kid" (equal (as/jwks-doc-for-kid d nil) d))
     (chk "w18 jwks-doc-for-kid rejects nil doc" (null (as/jwks-doc-for-kid nil "k1")))))
 
 ;; Wave 18 hostile-input hardening for jwks-get: unknown kid on throttled warm cache and slow-fetch timeout
@@ -705,6 +705,16 @@
 (def- jwks-answers ((j (pid as/JwksMsg)) (p str) (kid str) (n i64) (acc i64)) -> i64 (!io !actors !try)
   (if (fx<= n 0) acc (jwks-answers j p kid (fx- n 1) (if (null (as/jwks-get j p kid 2000)) acc (fx+ acc 1)))))
 
+;; Subject that an ID token signed by seed under kid yields against a set taken from the cache, or "refused".
+(def- cached-login ((e Env) (p ao/OidcProvider) (d (? ao/OidcJwks)) (seed str) (kid str)) -> str
+  (let* ((now 1800000000) (nonce "nonce-0123456789abcdef")
+         (inp (cat (b64 (cat "{\"alg\":\"EdDSA\",\"kid\":" (json/quote-str kid) "}")) "."
+                   (b64 (cat "{\"iss\":" (json/quote-str (env-base e)) ",\"sub\":\"cached\",\"aud\":\"aw8-client\",\"exp\":" (str (fx+ now 300)) ",\"iat\":" (str now)
+                             ",\"nonce\":\"" nonce "\"}")))))
+    (if (null d) "no set"
+      (match (ao/oidc-verify-claims p (cat inp "." (b64 (must "cached sign" (crypto/ed25519-sign seed inp)))) d nonce now)
+        ((res/Ok c) (oidc/oidcidtokenclaims-sub c)) ((res/Err _) "refused")))))
+
 ;; The kid of a refused key is not a cache hit: a repaired key is fetched again once the throttle allows it, a flood of
 ;; tokens naming a refused kid never fetches more than once per 60 s, and the usable key is served throughout.
 (def- test-jwks-refused-kid ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
@@ -727,7 +737,14 @@
          (_w (recv-match ((:after 1600) t)))
          (late-k2 (as/jwks-get js "repair" "k2" 2000))
          (late-hits (jwks-hits c "/jwks-repair"))
+         (rp (funcall mk "repair" "/jwks-repair")) (k2-seed (crypto/sha256 "aw8 second key"))
          (_s1 (as/jwks-stop j60 1000)) (_s2 (as/jwks-stop js 1000)) (_s3 (wc/client-stop cl 1000)))
+    ;; The keys behind each answer are those of the fetch it came from, also after the cache that sent them stopped.
+    (chk "a login verifies against the cached keys" (equal (cached-login e rp rep-k1 (idp-seed) "k1") "cached"))
+    (chk "the malformed key refuses its own token" (equal (cached-login e rp rep-k1 k2-seed "k2") "refused"))
+    (chk "the repaired key verifies, the first key still does" (and (equal (cached-login e rp late-k2 k2-seed "k2") "cached")
+                                                                   (equal (cached-login e rp late-k2 (idp-seed) "k1") "cached")))
+    (chk "a cached key never verifies another key's token" (equal (cached-login e rp late-k2 k2-seed "k1") "refused"))
     (chk "a set with one malformed key is served for its good key" (and (not (null odd-k1)) (not (null rep-k1))))
     (chk (cat "a refused kid is never a cache hit: " (str flood)) (fx= flood 0))
     (chk (cat "300 lookups of a refused kid fetch nothing within 60 s: " (str odd-hits)) (fx= odd-hits 1))
@@ -761,9 +778,9 @@
          (_s1 (as/jwks-stop j60 1000)) (_s2 (as/jwks-stop js 1000)) (_s3 (wc/client-stop cl 1000)))
     (chk "a set with a private key is never served" (and (fx= leaky-k1 0) (fx= leaky-k2 0) (null leaky-nil)))
     (chk (cat "301 lookups of a refused set fetch once per 60 s: " (str leaky-hits)) (fx= leaky-hits 1))
-    (chk "the healthy set is cached first" (equal healthy (jwks-json)))
+    (chk "the healthy set is cached first" (equal healthy (ao/oidc-jwks-index (jwks-json))))
     (chk "a refresh that brings a private key is refused" (and (null refresh-k2) (fx= hits2 2)))
-    (chk "the healthy cached set survives the refused one" (equal after (jwks-json)))
+    (chk "the healthy cached set survives the refused one" (equal after (ao/oidc-jwks-index (jwks-json))))
     (chk (cat "a flood after a refused refresh stays within the throttle: " (str hits3)) (and (fx= flood 0) (fx<= hits3 (fx+ 2 windows))))))
 
 ;; Run n warm jwks-get cache hits alternating providers, returning count of non-nil hits.
