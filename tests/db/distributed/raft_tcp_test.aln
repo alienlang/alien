@@ -163,6 +163,76 @@
              (check-parity-once ports (cdr ids) target-rows ref-cidx ref-crc))
             (t nil)))))))
 
+;; Inspect all 3 nodes once. Returns (leader-id . term) if every node replied with role in {leader, follower},
+;; there is exactly one leader, every other node is a follower, and all 3 nodes agree on the same term;
+;; returns nil if any RPC failed (retryable); returns a string error if any node is a candidate, terms diverge,
+;; there is split-brain, or there are 0 leaders when all 3 replied.
+(def- probe-cluster-once ((ports (vec i64)) (ids (list i64)) (ldr i64) (term i64) (lcnt i64) (replied i64))
+    -> (res/Result (? (pair i64 i64)) str) !io
+  (if (null ids)
+    (cond
+      ((not (fx= replied 3)) (res/Ok nil))
+      ((fx= lcnt 1) (res/Ok (cons ldr term)))
+      ((fx= lcnt 0) (res/Err "no leader in 3-node status snapshot"))
+      (t (res/Err (cat "split-brain: " (str lcnt) " leaders"))))
+    (let ((st (probe-status ports (car ids))))
+      (if (null st)
+        (probe-cluster-once ports (cdr ids) ldr term lcnt replied)
+        (let ((role (rtcp/rafttcpnodestatus-role st))
+              (nid (rtcp/rafttcpnodestatus-node-id st))
+              (tm (rtcp/rafttcpnodestatus-term st)))
+          (cond
+            ((and (fx>= term 0) (not (fx= tm term)))
+             (res/Err (cat "term mismatch on node " (str nid) ": expected term=" (str term) ", got term=" (str tm))))
+            ((eq role 'leader)
+             (probe-cluster-once ports (cdr ids) nid tm (fx+ lcnt 1) (fx+ replied 1)))
+            ((eq role 'follower)
+             (probe-cluster-once ports (cdr ids) ldr tm lcnt (fx+ replied 1)))
+            (t (res/Err (cat "unstable role on node " (str nid) ": " (str role))))))))))
+
+;; Observe the 3-node cluster across 7 consecutive matching samples (40 ms apart).
+;; When `allow-reset` is true (before local reads), any transient probe error, role instability, or
+;; (leader, term) change resets the 7-sample streak until the deadline so an election in progress can settle.
+;; When `allow-reset` is false (after local reads), any instability or change from (want-ldr, want-term) fails.
+;; Accepts the restarted node as either a stable follower or the sole stable leader of that term.
+(def- check-cluster-samples ((ports (vec i64)) (want-ldr i64) (want-term i64) (left i64)
+                             (allow-reset bool) (dl-ns i64)) -> (res/Result (pair i64 i64) str) (!io !actors)
+  (if (fx>= (net/acr-monotonic-ns) dl-ns)
+    (res/Err (if allow-reset "cluster did not settle with one stable leader before deadline"
+               "cluster stability sample deadline expired"))
+    (match (probe-cluster-once ports (list 0 1 2) -1 -1 0 0)
+      ((res/Err e)
+       (if allow-reset
+         (let ((_ (sleep-ms 40)))
+           (check-cluster-samples ports -1 -1 7 t dl-ns))
+         (res/Err e)))
+      ((res/Ok snap)
+       (if (null snap)
+         (let ((_ (sleep-ms 40)))
+           (if allow-reset
+             (check-cluster-samples ports -1 -1 7 t dl-ns)
+             (check-cluster-samples ports want-ldr want-term left nil dl-ns)))
+         (let ((ldr (car snap)) (tm (cdr snap)))
+           (cond
+             ((and (fx>= want-ldr 0) (or (not (fx= ldr want-ldr)) (not (fx= tm want-term))))
+              (if allow-reset
+                (let ((_ (sleep-ms 40)))
+                  (check-cluster-samples ports ldr tm 6 t dl-ns))
+                (res/Err (cat "cluster leadership changed: expected leader=" (str want-ldr) " term=" (str want-term)
+                              ", got leader=" (str ldr) " term=" (str tm)))))
+             ((fx= left 1) (res/Ok snap))
+             (t (let ((_ (sleep-ms 40)))
+                  (check-cluster-samples ports ldr tm (fx- left 1) allow-reset dl-ns))))))))))
+
+;; Bracket local reads with stability checks requiring exactly one leader and one stable term across all 3 nodes.
+(def- check-cluster-stable ((ports (vec i64)) (want-ldr i64) (want-term i64) (before bool))
+    -> (? (pair i64 i64)) (!io !actors)
+  (let ((budget (if before 6000000000 3000000000)))
+    (match (check-cluster-samples ports want-ldr want-term 7 before (fx+ (net/acr-monotonic-ns) budget))
+      ((res/Ok snap) snap)
+      ((res/Err err)
+       (progn (print (cat "[FAIL] step7c: cluster " (if before "before" "after") " local reads: " err)) nil)))))
+
 ;; Verify linearizable ClientGet on leader returns exact expected values for pk in [lo..hi].
 (def- verify-initial-rows ((ports (vec i64)) (ldr i64) (pk i64) (hi i64)) -> bool !io
   (if (fx> pk hi)
@@ -246,21 +316,24 @@
                   (procs2 (set-proc-slot procs old-ldr cp-new)))
              (if (null cp-new)
                (progn (print "[FAIL] step7a: failed to restart killed node") (cons nil procs2))
-               (let ((par2 (wait-parity ports (list 0 1 2) 23 (fx+ (net/acr-monotonic-ns) 10000000000))))
+               (let* ((dl (fx+ (net/acr-monotonic-ns) 10000000000))
+                      (par2 (wait-parity ports (list 0 1 2) 23 dl)))
                  (if (null par2)
                    (progn (print "[FAIL] step7b: restarted node failed to reach parity") (cons nil procs2))
                    (let* ((cu-ms (fx/ (fx- (net/acr-monotonic-ns) re-t0) 1000000))
-                          (st-old (probe-status ports old-ldr))
-                          (is-foll (and (not (null st-old)) (eq (rtcp/rafttcpnodestatus-role st-old) 'follower)))
-                          (reads-ok (verify-restarted-reads ports old-ldr)))
-                     (if (and is-foll reads-ok)
-                       (progn
-                         (print (cat "[PASS] step7: restarted node " (str old-ldr)
-                                     " caught up as follower rows=23 commit_idx=" (str (car par2))
-                                     " crc=" (str (cdr par2)) " (" (str cu-ms) " ms)"))
-                         (cons t procs2))
-                       (progn (print "[FAIL] step7c: restarted node role or reads mismatch")
-                              (cons nil procs2))))))))))))))
+                          (st1 (check-cluster-stable ports -1 -1 t)))
+                     (cond
+                       ((null st1) (cons nil procs2))
+                       ((not (verify-restarted-reads ports old-ldr))
+                        (progn (print "[FAIL] step7c: restarted node local reads mismatch") (cons nil procs2)))
+                       ((null (check-cluster-stable ports (car st1) (cdr st1) nil)) (cons nil procs2))
+                       (t
+                        (let ((rrole (if (fx= old-ldr (car st1)) "leader" "follower")))
+                          (print (cat "[PASS] step7: restarted node " (str old-ldr)
+                                      " caught up as " rrole " rows=23 commit_idx=" (str (car par2))
+                                      " crc=" (str (cdr par2)) " term=" (str (cdr st1))
+                                      " (" (str cu-ms) " ms)"))
+                          (cons t procs2)))))))))))))))
 
 ;; Verify length-prefixed CRC32C framing, tamper rejection, >4 MiB cap, and SnapReq codec round-trip.
 (def- test-framing-and-codec () -> bool !io

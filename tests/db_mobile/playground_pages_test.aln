@@ -863,10 +863,9 @@
           (s-out "coord-p2" (ja (list (rf (list "c2" "0" "stale")) (rf (list "c2" "1" "stale"))
                                       (rf (list "c2" "1" "mode")) (ex "len" (rf (list "c2" "1" "result" "hits")))))))))
 
-;; Serialize a lexical timer that fires this._emit(type, ev) after delay ms from inside a mock Worker method.
-(def- emit-later ((type str) (ev str) (delay str)) -> str
-  (s-call "" (list "global" "setTimeout")
-          (list (cb nil nil (list (s-call "" (list "$this" "_emit") (list type ev))) "null" t) delay)))
+;; Serialize a lexical callback that delivers a Worker event after postMessage returns.
+(def- emit-reply ((type str) (ev str)) -> str
+  (cb nil nil (list (s-call "" (list "$this" "_emit") (list type ev))) "null" t))
 
 ;; Serialize a successful mock Worker reply for the current message with raw JSON result res.
 (def- worker-ok ((res str)) -> str
@@ -880,13 +879,13 @@
     (ex "cond" (ja (list (var-is (list "msg" "cmd") "checkCapabilities") (worker-ok "{\"ok\":true}")
                          (ex "cond" (ja (list (var-is (list "msg" "cmd") "setPersisted") persisted quota))))))))
 
-;; Expression: true when the current mock Worker message is a handshake or open the stall Worker answers at once.
-(def- stall-prompt () -> str
-  (ex "or" (ja (list (var-is (list "msg" "cmd") "checkCapabilities") (var-is (list "msg" "cmd") "setPersisted")
-                     (var-is (list "msg" "cmd") "open")))))
+;; Only the shared Worker replies to close. A stalled catalog must be retired without waiting for close.
+(def- stall-prompt ((shared bool)) -> str
+  (ex "or" (ja (append (list (var-is (list "msg" "cmd") "checkCapabilities")
+                             (var-is (list "msg" "cmd") "setPersisted") (var-is (list "msg" "cmd") "open"))
+                       (if shared (list (var-is (list "msg" "cmd") "close")) nil)))))
 
-;; Serialize the stall-after-open reply: the probe, persistence, and catalog open succeed; anything later gets an
-;; empty success only after the boot deadline (a late reply).
+;; Serialize the stall Worker's reply: vary the handshake and open payloads; other commands get an empty success.
 (def- stall-reply () -> str
   (ex "cond" (ja (list (var-is (list "msg" "cmd") "checkCapabilities") (worker-ok "{\"ok\":true}")
                        (ex "cond" (ja (list (var-is (list "msg" "cmd") "setPersisted")
@@ -896,20 +895,22 @@
                                                                                  "\"profile\":\"full\"}"))
                                                                  (worker-ok "{}")))))))))))
 
-;; Expression: the stall Worker's reply delay (1 ms when prompt, else 400 ms, far past the 30 ms deadline).
-(def- stall-delay () -> str
-  (ex "cond" (ja (list (stall-prompt) "1" "400"))))
-
-;; Serialize the mock Worker postMessage body for fallback mode: error / messageerror fire that event, a
-;; fail-after-catalog worker replies per command, a stall worker opens the catalog then only replies late, and a
-;; hang worker never answers.
+;; Serialize postMessage: prompt events run as microtasks, so they cannot race the real deadline timer.
+;; The stalled reply is held until the driver explicitly releases it after fallback; hang never replies.
 (def- worker-post ((mode str)) -> (list str)
-  (cond
-    ((or (equal mode "error") (equal mode "messageerror"))
-     (list (emit-later (jq mode) (cat "{\"type\":" (jq mode) ",\"message\":\"worker load failed\"}") "5")))
-    ((equal mode "fail-after-catalog") (list (emit-later (jq "message") (cat "{\"data\":" (catalog-reply) "}") "1")))
-    ((equal mode "stall") (list (emit-later (jq "message") (cat "{\"data\":" (stall-reply) "}") (stall-delay))))
-    (t nil)))
+  (let ((prompt (list "global" "queueMicrotask")))
+    (cond
+      ((or (equal mode "error") (equal mode "messageerror"))
+       (list (s-call "" prompt (list (emit-reply (jq mode) (cat "{\"type\":" (jq mode) ",\"message\":\"worker load failed\"}"))))))
+      ((equal mode "fail-after-catalog")
+       (list (s-call "" prompt (list (emit-reply (jq "message") (cat "{\"data\":" (catalog-reply) "}"))))))
+      ((or (equal mode "stall") (equal mode "shared"))
+       (let* ((reply (emit-reply (jq "message") (cat "{\"data\":" (stall-reply) "}")))
+              (save (st "set" (list (ja (list (jq "$this"))) (jq "_lateReply") reply)))
+              (hold (st "if" (list (var-is (list "msg" "cmd") "close") "[]" (ja (list save))))))
+         (list (st "if" (list (stall-prompt (equal mode "shared"))
+                             (ja (list (s-call "" prompt (list reply)))) (ja (list hold)))))))
+      (t nil))))
 
 ;; Serialize a mock Worker class for fallback mode with listener registration, emission (dispatchEvent included),
 ;; and mode-driven replies.
@@ -947,29 +948,43 @@
        "},\"locks\":{\"request\":" (cb t nil nil "null" nil) "}}"
        (if (equal mode "none") "" (cat ",\"Worker\":" (worker-class mode))) "}"))
 
-;; Boot behind a mock OPFS Worker in fallback mode (30 ms deadline when stalling, else 120 ms; a stall run then
-;; outlives the Worker's late replies) and emit under key k the controller's [isOpfs, storageMode, fallbackReason,
-;; docCount, hits, fallbackMessage, boot wall ms, last Worker terminated] plus the extra expressions.
+;; While booting, record the actual timer delay without changing how or when the timer runs.
+(def- fallback-boot ((stall bool)) -> (list str)
+  (let ((boot (s-call "" (list "fb" "boot") (list (small-boot)))))
+    (if (not stall) (list boot)
+      (let* ((restore (st "set" (list (ja (list (jq "global"))) (jq "setTimeout") (rf (list "fbTimer")))))
+             (wrapper (cb nil (list "fn" "delay")
+                          (list (st "push" (list (ja (list (jq "fbDelays"))) (rf (list "delay"))))
+                                (s-call-var "id" "fbTimer" (list (rf (list "fn")) (rf (list "delay")))))
+                          (rf (list "id")) nil)))
+        (list (st "let" (list (jq "fbTimer") (rf (list "global" "setTimeout"))))
+              (st "set" (list (ja (list (jq "global"))) (jq "setTimeout") wrapper))
+              (st "try_block" (list (ja (list boot)) "null" "[]" (ja (list restore)))))))))
+
+;; Boot with a real deadline (30 ms for stall, 120 ms otherwise), then release the held reply and let its effects run.
+;; Emit the final state, search results and timer observations, plus whether the Worker was terminated at boot return.
 (def- fallback-run ((mode str) (k str) (extra (list str))) -> (list str)
   (let ((stall (equal mode "stall")))
     (append
       (list (st "set" (list (ja (list (jq "global"))) (jq "pgLastWorker") "null"))
+            (st "let" (list (jq "fbDelays") "[]"))
             (st "new" (list (jq "fb") (ja (jqs (list "app" "PlaygroundController") nil))
                             (ja (list (cat "{\"manifest\":" (rf (list "mf")) ",\"coreWasmBytes\":" (rf (list "core"))
                                            ",\"fullWasmBytes\":" (rf (list "full")) ",\"codecWasmBytes\":"
                                            (rf (list "codec")) ",\"preferOpfsWorker\":true,\"opfsTimeoutMs\":"
                                            (if stall "30" "120") ",\"workerEnv\":" (worker-env mode)
-                                           ",\"workerUrl\":\"mock://worker.mjs\"}")))))
-            (st "let" (list (jq "fbt0") "{\"$now\":1}")) (s-call "fbb" (list "fb" "boot") (list (small-boot)))
-            (st "let" (list (jq "fbt1") "{\"$now\":1}")))
-      (if stall (list (st "sleep" (list "500"))) nil)
-      (list (s-call "fbw" (list "fb" "searchBm25") (list (jq "wasm") (bi "4")))
+                                           ",\"workerUrl\":\"mock://worker.mjs\"}"))))))
+      (fallback-boot stall)
+      (list (st "let" (list (jq "fbTerminated") (rf-opt (list "global" "pgLastWorker" "_term") t)))
+            (st "let" (list (jq "fbLate") (rf-opt (list "global" "pgLastWorker" "_lateReply") t)))
+            (st "if" (list (rf (list "fbLate")) (ja (list (s-call-var "" "fbLate" nil) (st "sleep" (list "25"))))))
+            (s-call "fbw" (list "fb" "searchBm25") (list (jq "wasm") (bi "4")))
             (s-out k
                    (ja (append (list (rf (list "fb" "isOpfs")) (rf (list "fb" "storageMode"))
                                      (rf (list "fb" "fallbackReason")) (rf (list "fb" "docCount"))
                                      (ex "len" (rf (list "fbw" "hits"))) (rf (list "fb" "fallbackMessage"))
-                                     (ex "sub" (ja (list (rf (list "fbt1")) (rf (list "fbt0")))))
-                                     (rf-opt (list "global" "pgLastWorker" "_term") t))
+                                     (ex "cond" (ja (list (rf (list "fbLate")) "true" "false")))
+                                     (rf (list "fbTerminated")) (rf (list "fbDelays")))
                                extra)))
             (s-call "" (list "fb" "dispose") nil)))))
 
@@ -985,7 +1000,7 @@
     (list (st "set" (list (ja (list (jq "global"))) (jq "pgLastWorker") "null"))
           (s-call "w1db" (list "idx" "AlienDBMobile" "open")
                   (list (cat "{\"name\":\"w1\",\"profile\":\"full\",\"workerUrl\":\"mock://worker.mjs\",\"env\":"
-                             (worker-env "stall") "}")))
+                             (worker-env "shared") "}")))
           (st "let" (list (jq "w1") (rf (list "global" "pgLastWorker")))))
     (fallback-run "stall" "fb-two" (list (rf-opt (list "w1" "_term") t) (rf (list "w1db" "closed"))))
     (list (s-call "" (list "w1db" "close") nil)
@@ -1003,30 +1018,29 @@
     (and (j/json-false-p (va v 0)) (is-str (va v 1) "In-Memory Fallback") (is-str (va v 2) reason) (is-int (va v 3) 40)
          (fixnump (va v 4)) (fx>= (va v 4) 1) (stringp (va v 5)) (s/contains (va v 5) needle))))
 
-;; True when stall-after-open run k fell back on its 30 ms deadline without waiting out the 400 ms stalled replies
-;; (under a CI-safe 250 ms of boot wall time), terminated the wedged Worker, and stayed in memory after them.
+;; Boot must time out and terminate the Worker while its reply is still held, then stay in memory after delivery.
 (def- stall-ok ((o any) (k str)) -> bool
   (let ((v (ov o k)))
-    (and (fallback-ok o k "timeout" "timed out after 30ms") (finite-ms-p (va v 6)) (f64< (numf (va v 6)) 250.0)
-         (j/json-true-p (va v 7)))))
+    (and (fallback-ok o k "timeout" "timed out after 30ms") (j/json-true-p (va v 6)) (j/json-true-p (va v 7))
+         (equal (j/encode (va v 8)) "[30]"))))
 
 ;; True when the two-Worker run fell back like a lone stall while shared Worker #1 stayed alive (never terminated)
 ;; and its SDK handle stayed open.
 (def- two-workers-ok ((o any)) -> bool
   (let ((v (ov o "fb-two")))
-    (and (stall-ok o "fb-two") (j/json-null-p (va v 8)) (j/json-false-p (va v 9)))))
+    (and (stall-ok o "fb-two") (j/json-null-p (va v 9)) (j/json-false-p (va v 10)))))
 
 ;; Coordinator race and Worker fallback checks over decoded outputs o.
 (def- checks-races ((o any)) -> (list any)
   (list (cons "coord-p1" (equal (j/encode (ov o "coord-p1")) "[true,true,false,\"\"]"))
         (cons "coord-p2" (equal (j/encode (ov o "coord-p2")) "[true,false,\"vector\",5]"))
-        (cons "fallback"
-              (and (fallback-ok o "fb-error" "handle-poisoned" "worker load failed")
-                   (fallback-ok o "fb-messageerror" "handle-poisoned" "worker load failed")
-                   (fallback-ok o "fb-hang" "timeout" "timed out after 120ms")
-                   (fallback-ok o "fb-fail-after-catalog" "quota-exceeded" "simulated quota")
-                   (fallback-ok o "fb-none" "opfs-unavailable" "Web Locks unavailable") (stall-ok o "fb-stall")
-                   (two-workers-ok o)))))
+        (cons "fb-error" (fallback-ok o "fb-error" "handle-poisoned" "worker load failed"))
+        (cons "fb-messageerror" (fallback-ok o "fb-messageerror" "handle-poisoned" "worker load failed"))
+        (cons "fb-hang" (and (fallback-ok o "fb-hang" "timeout" "timed out after 120ms")
+                             (j/json-true-p (va (ov o "fb-hang") 7))))
+        (cons "fb-fail-after-catalog" (fallback-ok o "fb-fail-after-catalog" "quota-exceeded" "simulated quota"))
+        (cons "fb-none" (fallback-ok o "fb-none" "opfs-unavailable" "Web Locks unavailable"))
+        (cons "fb-stall" (stall-ok o "fb-stall")) (cons "fb-two" (two-workers-ok o))))
 
 ;; Serialize a controller toggleSeal invocation expression (on, optional payload text JSON) for "all".
 (def- toggle-inv ((on bool) (text str)) -> str
@@ -1329,8 +1343,10 @@
         0)
       (progn
         (print-err (cat "[FAIL] playground E2E scenario check: " bad " rc=" (str (at r 0)) " " (clip (at r 2) 2000)))
-             (if (null o) 0 (print-err (clip (at r 1) 4000)))
-             1))))
+        (cond ((null o) 0)
+              ((s/starts-with bad "fb-") (print-err (j/encode (ov o bad))))
+              (t (print-err (clip (at r 1) 4000))))
+        1))))
 
 ;; ---- Instrumented scenarios: faulty cores (hooked WebAssembly.Instance) and the core-scripted fake-DOM UI ----
 
