@@ -5,12 +5,14 @@
 ;;;   window (`la` frames, covering both incoming and delayed peaks) and true dB-domain gain reduction
 ;;;   `gain = (thr / max(thr, env))^(1 - 1/ratio)` computed via IEEE-754 log2/exp2 polynomials (zero libm,
 ;;;   zero `Inf/Inf` NaN, exact 1:1 bypass at `ratio = 1.0`, matching `lib/num/dsp.aln` `dsp-compress`).
+;;; - `lower-comp3-sum`: three stereo `lower-comp` bands summed to stereo. It widens the scalar compressor's own statements to
+;;;   `TF32x4` with one band per lane, so every band computes exactly what `lower-comp` computes.
 ;;; - `lower-limiter`: stereo/multi-channel linked lookahead brickwall peak limiter holding peaks across the
 ;;;   full `la`-frame lookahead window so isolated & asymmetric transients receive exact linked stereo gain
 ;;;   without premature release, plus a rounding-backstop clamp guaranteeing `|y| <= ceil`.
 ;;; - `lower-meter`: stereo/multi-channel peak-hold decay and overflow-free binary64 RMS meter (`chans` -> 2).
 (module audio_rt.nodes_dyn
-  (export lower-comp lower-limiter lower-meter)
+  (export lower-comp lower-comp3-sum lower-limiter lower-meter)
 
   (import audio_rt.ir :as ir)
   (import audio_rt.fft_common :as fc)
@@ -50,6 +52,10 @@
                     (fc/safe-f raw-y))))
         (emit-la-outs (fx+ c 1) chans gain-e clamp-ceil (cons (ir/SOut c y-e) acc)))))
 
+  ;; Horner steps `acc = x * acc + c` over the coefficients `cs`.
+  (def- horner ((fused bool) (x ir/Expr) (cs (list f64)) (acc ir/Expr)) -> ir/Expr
+    (if (null cs) acc (horner fused x (cdr cs) (fc/fmac-f32 fused x acc (fc/kf32 (car cs))))))
+
   ;; Pure IEEE-754 `u^e` for `u` in `[1e-30, 1.0]` and `e` in `[0, 1)` (gain floor -240 dB): computes
   ;; `exp2(e * log2(u))` via exact exponent extraction + `(m-1)/(m+1)` odd log2 series (< 2e-5) + 5th-order
   ;; exp2 polynomial (< 2e-4 relative, < 0.002 dB), zero libm. Exact 1.0f identity when `e == 0` or `u == 1`.
@@ -83,26 +89,21 @@
         (ir/SLet "kf" i32 (ir/XSelect i32 (ir/XFCmp (ir/FLt) f32 (ir/XVar "lg") (ir/XVar "ktf"))
                             (ir/XIBin (ir/ISubW) i32 (ir/XVar "kt") (ir/XInt i32 1)) (ir/XVar "kt")))
         (ir/SLet "rf" f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "lg") (ir/XCvt (ir/CvtS) i32 f32 (ir/XVar "kf"))))
-        ;; 2^rf polynomial on [0, 1)
-        (ir/SLet "e1" f32 (fc/fmac-f32 fused (ir/XVar "rf") (fc/kf32 1.3333558146428443e-3) (fc/kf32 9.618129107628477e-3)))
-        (ir/SLet "e2" f32 (fc/fmac-f32 fused (ir/XVar "rf") (ir/XVar "e1") (fc/kf32 5.550410866482158e-2)))
-        (ir/SLet "e3" f32 (fc/fmac-f32 fused (ir/XVar "rf") (ir/XVar "e2") (fc/kf32 2.402265069591007e-1)))
-        (ir/SLet "e4" f32 (fc/fmac-f32 fused (ir/XVar "rf") (ir/XVar "e3") (fc/kf32 6.931471805599453e-1)))
-        (ir/SLet "e5" f32 (fc/fmac-f32 fused (ir/XVar "rf") (ir/XVar "e4") (fc/kf32 1.0)))
+        ;; 2^rf polynomial on [0, 1), nested because every extra local costs a store and a reload
+        (ir/SLet "e5" f32
+          (horner fused (ir/XVar "rf") (list 9.618129107628477e-3 5.550410866482158e-2 2.402265069591007e-1 6.931471805599453e-1 1.0)
+                  (fc/kf32 1.3333558146428443e-3)))
         (ir/SLet "scb" i32 (ir/XIBin (ir/IShl) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "kf") (ir/XInt i32 127))
                                      (ir/XInt i32 23)))
         (ir/SLet "sc" f32 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "scb")) (fc/kf32 1.0)))
         (ir/SLet "gr_pow" f32 (fc/clamp-f (ir/XFBin (ir/FMul) f32 (ir/XVar "sc") (ir/XVar "e5")) 0.0 1.0 1.0)))))
 
-  ;; Lower `NComp`: stereo/multi-channel linked lookahead dB-domain compressor with peak hold across `la` frames.
-  ;; State `st` holds 2 floats `[env, hold_ctr]`; `dls` holds `chans` lookahead delay lines.
-  (def lower-comp ((fused bool) (st str) (dls (list str)) (chans i64) (la-frames i64)
-                   (thr-p i64) (rat-p i64) (atk-p i64) (rel-p i64) (mk-p i64)) -> (list ir/Stmt)
+  ;; Gain computer of `lower-comp`: from peak `pk`, update `[env, hold_ctr]` in `st` and bind `gain`.
+  (def- comp-gain-stmts ((fused bool) (st str) (la-frames i64) (thr-p i64) (rat-p i64) (atk-p i64) (rel-p i64) (mk-p i64))
+      -> (list ir/Stmt)
     (let* ((f32 (ir/TF32))
            (la-f (fc/kf32 (f64 la-frames)))
-           (io-pre (read-write-la dls 0 la-frames nil))
            (env-ss (list
-                     (ir/SLet "pk" f32 (linked-la-peak 0 chans (fc/kf32 0.0)))
                      (ir/SLet "thr" f32 (fc/clamp-f (fc/ld-param thr-p) 0.001 1.0 0.5))
                      (ir/SLet "rat" f32 (fc/clamp-f (fc/ld-param rat-p) 1.0 100.0 4.0))
                      (ir/SLet "atk" f32 (fc/clamp-f (fc/ld-param atk-p) 0.0 0.9999 0.9))
@@ -137,7 +138,113 @@
                                        (ir/XSelect f32 (ir/XFCmp (ir/FLe) f32 (ir/XVar "rat") (fc/kf32 1.0))
                                                    (fc/kf32 1.0) (ir/XVar "gr_pow"))))
                    (ir/SLet "gain" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "gr") (ir/XVar "mk"))))))
-      (append io-pre (append env-ss (append pow-ss (append g-ss (emit-la-outs 0 chans (ir/XVar "gain") nil nil)))))))
+      (append env-ss (append pow-ss g-ss))))
+
+  ;; Lower `NComp`: stereo/multi-channel linked lookahead dB-domain compressor with peak hold across `la` frames.
+  ;; State `st` holds 2 floats `[env, hold_ctr]`; `dls` holds `chans` lookahead delay lines.
+  (def lower-comp ((fused bool) (st str) (dls (list str)) (chans i64) (la-frames i64)
+                   (thr-p i64) (rat-p i64) (atk-p i64) (rel-p i64) (mk-p i64)) -> (list ir/Stmt)
+    (append (read-write-la dls 0 la-frames nil)
+      (cons (ir/SLet "pk" (ir/TF32) (linked-la-peak 0 chans (fc/kf32 0.0)))
+        (append (comp-gain-stmts fused st la-frames thr-p rat-p atk-p rel-p mk-p)
+                (emit-la-outs 0 chans (ir/XVar "gain") nil nil)))))
+
+  ;; Pack band expressions `f 0 .. f 2` into lanes 0..2; lane 3 repeats band 2.
+  (def- pack-bands ((f (fn (i64) ir/Expr))) -> ir/Expr
+    (let ((v4 (ir/TF32x4)))
+      (ir/XInsert v4 1 (ir/XInsert v4 0 (ir/XSplat v4 (f 2)) (f 0)) (f 1))))
+
+  ;; Rebuild float or integer operation `e` with `f` applied to its operands, and with `TF32` replaced by `ty`.
+  (def- map-operands ((ty ir/Ty) (f (fn (ir/Expr) ir/Expr)) (e ir/Expr)) -> ir/Expr
+    (match e
+      ((ir/XFBin op _ x y) (ir/XFBin op ty (f x) (f y)))
+      ((ir/XFUn op _ x) (ir/XFUn op ty (f x)))
+      ((ir/XFma _ x y z) (ir/XFma ty (f x) (f y) (f z)))
+      ((ir/XFCmp op _ x y) (ir/XFCmp op ty (f x) (f y)))
+      ((ir/XSelect sty m x y) (ir/XSelect (if (equal sty (ir/TF32)) ty sty) (f m) (f x) (f y)))
+      ((ir/XGuard _ x y) (ir/XGuard ty (f x) (f y)))
+      ((ir/XIBin op ity x y) (ir/XIBin op ity (f x) (f y)))
+      ((ir/XCvt op fr to x) (ir/XCvt op fr to (f x)))
+      (_ e)))
+
+  ;; Band `b` of scalar expression `e`, whose float locals live in lanes of `TF32x4` and integer locals (named in `ints`) in
+  ;; one scalar per band.
+  (def- band-expr ((ints (list str)) (b i64) (e ir/Expr)) -> ir/Expr
+    (match e
+      ((ir/XVar n) (if (null (member n ints)) (ir/XExtract (ir/TF32x4) b e) (ir/XVar (cat n (str b)))))
+      (_ (map-operands (ir/TF32) (lambda ((x ir/Expr)) -> ir/Expr (band-expr ints b x)) e))))
+
+  ;; True when scalar float expression `e` is a conversion from integer lanes, guarded or not.
+  (def- from-int-p ((e ir/Expr)) -> bool
+    (match e ((ir/XCvt _ _ _ _) t) ((ir/XGuard _ x _) (from-int-p x)) (_ nil)))
+
+  ;; Widen scalar `TF32` / `TMask` expression `e` of band 0 to all bands: parameter `p` becomes `p, p + 5, p + 10`, state word
+  ;; `i` becomes the vector at `4 * i`, and integer conversions run per band.
+  (def- widen-expr ((ints (list str)) (e ir/Expr)) -> ir/Expr
+    (if (from-int-p e) (pack-bands (lambda ((b i64)) -> ir/Expr (band-expr ints b e)))
+      (match e
+        ((ir/XF32 _) (ir/XSplat (ir/TF32x4) e))
+        ((ir/XLoad _ rn (ir/IConst i))
+         (if (equal rn "g_params") (pack-bands (lambda ((b i64)) -> ir/Expr (fc/ld-param (fx+ i (fx* 5 b)))))
+           (ir/XLoad (ir/TF32x4) rn (ir/IConst (fx* 4 i)))))
+        (_ (map-operands (ir/TF32x4) (lambda ((x ir/Expr)) -> ir/Expr (widen-expr ints x)) e)))))
+
+  ;; Bind integer local `n` of band `b` to its share of `e`.
+  (def- band-let ((ints (list str)) (n str) (e ir/Expr) (b i64)) -> ir/Stmt
+    (ir/SLet (cat n (str b)) (ir/TI32) (band-expr ints b e)))
+
+  ;; Widen the statements of `comp-gain-stmts` (`SLet` and constant-index `SStore` only) from band 0 to all three bands.
+  (def- widen-bands ((ints (list str)) (ss (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null ss) nil
+      (match (car ss)
+        ((ir/SLet n (ir/TI32) e)
+         (cons (band-let ints n e 0) (cons (band-let ints n e 1) (cons (band-let ints n e 2) (widen-bands (cons n ints) (cdr ss))))))
+        ((ir/SLet n ty e)
+         (cons (ir/SLet n (if (equal ty (ir/TMask)) (ir/TMask4) (ir/TF32x4)) (widen-expr ints e)) (widen-bands ints (cdr ss))))
+        ((ir/SStore _ rn (ir/IConst i) e)
+         (cons (ir/SStore (ir/TF32x4) rn (ir/IConst (fx* 4 i)) (widen-expr ints e)) (widen-bands ints (cdr ss))))
+        (_ (error "audio_rt.nodes_dyn: widen-bands: unsupported statement")))))
+
+  ;; Lookahead for one side of three bands: bind guarded input `x` and delayed `d`, then store the flushed input. Like
+  ;; `lower-comp`, the peak sees the guarded input before the denormal flush. Lane 3 is cleared here and stays silent up to
+  ;; the sum, so it can neither reach the output nor raise a floating-point exception.
+  (def- la-side ((x str) (d str) (dl str) (slot ir/IExpr) (in-e ir/Expr)) -> (list ir/Stmt)
+    (let ((v4 (ir/TF32x4)))
+      (list (ir/SLet x v4 (ir/XGuard v4 (ir/XInsert v4 3 in-e (fc/kf32 0.0)) (fc/kf32x4 0.0)))
+            (ir/SLet d v4 (ir/XLoad v4 dl slot))
+            (ir/SStore v4 dl slot (fc/safe-t v4 (ir/XVar x))))))
+
+  ;; Larger magnitude of vector locals `a` and `b` per lane.
+  (def- mag2 ((a str) (b str)) -> ir/Expr
+    (let ((v4 (ir/TF32x4)))
+      (ir/XFBin (ir/FPmax) v4 (ir/XFUn (ir/FAbs) v4 (ir/XVar a)) (ir/XFUn (ir/FAbs) v4 (ir/XVar b)))))
+
+  ;; Output `c`: guarded sum of the gain-scaled bands of `d`, as `(lo + mid) + (hi + 0)`. Every lane is `safe32`, so the
+  ;; silent lane 3 cannot change the guarded sum.
+  (def- sum-bands ((c i64) (d str)) -> ir/Stmt
+    (let ((v4 (ir/TF32x4)))
+      (ir/SOut c
+        (fc/safe-f (ir/XHadd v4 (fc/safe-t v4 (ir/XFBin (ir/FMul) v4 (ir/XVar d) (ir/XVar "gain"))))))))
+
+  ;; Lower three stereo `lower-comp` bands plus their guarded stereo sum to outputs 0 and 1. `in-l` / `in-r` are `TF32x4`
+  ;; left / right inputs with band `b` in lane `b`; lane 3 is ignored. Band `b` uses parameters `base + 5 * b ..` in
+  ;; `lower-comp` order. State: `st` = 8 floats (`env` lanes, `hold_ctr` lanes), `dl-l` / `dl-r` = `2^la-bits` vector
+  ;; lookahead slots per channel, `wp` = their shared cursor. A slot is read just before it is overwritten, so the lookahead
+  ;; is exactly `2^la-bits` frames.
+  (def lower-comp3-sum ((fused bool) (in-l ir/Expr) (in-r ir/Expr) (st str) (dl-l str) (dl-r str) (wp str)
+                        (la-bits i64) (base i64)) -> (list ir/Stmt)
+    (let* ((i32 (ir/TI32)) (v4 (ir/TF32x4)) (la (fxshl 1 la-bits))
+           (slot (ir/IMulc 4 (ir/IMask la-bits (ir/IVar "wp")))))
+      (append
+        (cons (ir/SLet "wp" i32 (ir/XLoad i32 wp (ir/IConst 0)))
+              (append (la-side "xl" "dl" dl-l slot in-l) (la-side "xr" "dr" dl-r slot in-r)))
+        (append
+          (list
+            (ir/SStore i32 wp (ir/IConst 0)
+                       (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wp") (ir/XInt i32 1)) (ir/XInt i32 (fx- la 1))))
+            (ir/SLet "pk" v4 (ir/XFBin (ir/FPmax) v4 (mag2 "xl" "dl") (mag2 "xr" "dr"))))
+          (append (widen-bands nil (comp-gain-stmts fused st la base (fx+ base 1) (fx+ base 2) (fx+ base 3) (fx+ base 4)))
+                  (list (sum-bands 0 "dl") (sum-bands 1 "dr")))))))
 
   ;; Lower `NLimiter`: stereo/multi-channel linked lookahead brickwall peak limiter with `la`-frame peak hold.
   ;; State `st` holds 2 floats `[env, hold_ctr]`; `dls` holds `chans` lookahead delay lines.
