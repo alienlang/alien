@@ -179,7 +179,10 @@
               (equal (dec "" 0 t) "=") (equal (b32/base32-encode-ct "" t) "")
               (fx= (b32/base32-pads-ct "") 0) (fx= (b32/base32-pads-ct "=") 1) (fx= (b32/base32-pads-ct "=A=") 1)
               (fx= (b32/base32-pads-ct "===========") 8) (equal (strip "") "=")
-              (equal (show (b32/base32-read-kit-ct "" 0 0)) "!5") (equal (show (b32/base32-read-kit-ct "" 0 1)) "!1"))
+              (equal (show (b32/base32-read-kit-ct "" 0 0)) "!5") (equal (show (b32/base32-read-kit-ct "" 0 1)) "!1")
+              (equal (show (b32/base32-read-kit-ct "xy   " 2 2)) "!5") (equal (show (b32/base32-read-kit-ct "xy   " 2 3)) "!1")
+              (equal (show (b32/base32-read-kit-ct "xy \n" 3 0)) "!5") (equal (show (b32/base32-read-kit-ct "xyA" 3 3)) "!5")
+              (equal (show (b32/base32-read-kit-ct "xyA" 4 0)) "!1") (equal (show (b32/base32-read-kit-ct "xyA" -1 0)) "!1"))
          "arguments"))
 
 ;; Run all checks.
