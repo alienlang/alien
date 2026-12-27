@@ -339,6 +339,8 @@
     (chk "normalization drops dashes and spaces, uppercases" (equal (mf/rc-normalize "abcd-efgh ijkl-mnop") "ABCDEFGHIJKLMNOP"))
     (chk "non-base32 refused" (null (mf/rc-normalize "ABCD-EFGH-IJKL-MNO1")))
     (chk "wrong length refused" (null (mf/rc-normalize "ABCDEFGHIJKLMNO")))
+    (chk "no characters, and two to four codes in a row refused"
+      (and (null (mf/rc-normalize "")) (null (mf/rc-normalize (fill 65 32))) (null (mf/rc-normalize (fill 65 48))) (null (mf/rc-normalize (fill 65 64)))))
     (chk "every byte value at every place" (and (rc-grid "Z234-567a bcdeXYZ-A" 0 0) (rc-grid "abcdefghijklmnopq" 0 0) (rc-grid "ABCDEFGHIJKLMNO" 0 0)))
     (chk "at most 64 characters" (and (equal (mf/rc-normalize (cat (sub (bytes-concat (list "----------------" "----------------" "----------------" "-")) 0 48) "ABCDEFGHIJKLMNOP")) "ABCDEFGHIJKLMNOP")
                                       (null (mf/rc-normalize (cat (sub (bytes-concat (list "----------------" "----------------" "----------------" "-")) 0 49) "ABCDEFGHIJKLMNOP")))))
@@ -832,7 +834,10 @@
     (chk "client secret: sizes 1..300, as the URI encoders" (secret-sizes-p disc cli 1))
     (chk "client secret: size limit"
       (and (secret-sent-as-p disc cli (repeat-to (repeat-to "a" 4096 "") 65536 "")) (secret-sent-as-p disc cli (repeat-to (repeat-to "a" 4096 "") 65537 ""))
-           (secret-sent-as-p disc cli (repeat-to (repeat-to ":" 4096 "") 21846 ""))))
+           (secret-sent-as-p disc cli (repeat-to (repeat-to ":" 4096 "") 21846 ""))
+           ;; 65,536 and 65,537 encoded bytes, of which only the last one or two are not escaped.
+           (secret-sent-as-p disc cli (cat (repeat-to (repeat-to ":" 4096 "") 21845 "") "a"))
+           (secret-sent-as-p disc cli (cat (repeat-to (repeat-to ":" 4096 "") 21845 "") "aa"))))
     (chk "w16 oidc-start-url pins flow provider"
       (and (ok-p (ao/oidc-start-url p-pub fl-ok))
            (equal (ao/oidc-start-url p-pub fl-bad) (res/Err "oidc: provider mismatch"))))
