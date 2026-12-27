@@ -408,29 +408,36 @@
                        (equal (sb/bloom64-words bf-hw2) hw)
                        (equal u-hw hw)
                        (equal i-hw hw)) t3))
-         ;; Byte-bitset single-latch 4B-main + 1B-tail union!, and!, popcount across odd lengths 0..13
-         (bu-ok (let-check-bu8 0 13))
-         (t5 (chk "bu8-odd-lengths-0-13" bu-ok t4)))
+         ;; Byte-bitset union!, and!, popcount at every length through the short-word, vector and tail paths
+         (bu-ok (let-check-bu8 0 140))
+         (t5 (chk "bu8-lengths-0-140" bu-ok t4)))
     t5))
 
-;; Verify every byte of u8-vec v in [i..n) equals expected byte val.
-(def- all-u8-eq? ((v u8-vec) (i i64) (n i64) (val i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((not (fx= (u8-vec-ref v i) val)) nil)
-    (t (all-u8-eq? v (fx+ i 1) n val))))
+;; Byte i of a length-specific pattern, so a word written at the wrong offset cannot match.
+(def- pat-byte ((n i64) (i i64) (k i64)) -> i64 (fxand (fxshr (fx* (fx+ (fx* i 167) (fx+ n k)) 40503) 5) 255))
 
-;; Verify bitset-u8-union!, bitset-u8-and!, and bitset-u8-popcount across byte lengths len0..hi (exact bytes + popcount).
+;; Fills v[i..n) with the pattern.
+(def- fill-pat ((v !u8-vec) (i i64) (n i64) (k i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-pat (u8-vec-set v i (pat-byte n i k)) (fx+ i 1) n k)))
+
+;; Set bits of the low byte of x.
+(def- byte-pop ((x i64) (acc i64)) -> i64 (if (fx= x 0) acc (byte-pop (fxshr x 1) (fx+ acc (fxand x 1)))))
+
+;; Verify u = a | b, d = a & b byte by byte and the two popcounts.
+(def- bu8-bytes-ok? ((u u8-vec) (d u8-vec) (i i64) (n i64) (pu i64) (pd i64)) -> bool
+  (if (fx>= i n) (and (fx= (sb/bitset-u8-popcount u) pu) (fx= (sb/bitset-u8-popcount d) pd))
+    (let* ((x (pat-byte n i 3)) (y (pat-byte n i 71)) (o (fxor x y)) (a (fxand x y)))
+      (and (fx= (u8-vec-ref u i) o) (fx= (u8-vec-ref d i) a)
+           (bu8-bytes-ok? u d (fx+ i 1) n (byte-pop o pu) (byte-pop a pd))))))
+
+;; Verify bitset-u8-union!, bitset-u8-and!, and bitset-u8-popcount across byte lengths n..hi (exact bytes + popcount).
 (def- let-check-bu8 ((n i64) (hi i64)) -> bool
   (if (fx> n hi) t
-    (let* ((a (u8-vec-make n 170))
-           (b (u8-vec-make n 240))
+    (let* ((a (fill-pat (u8-vec-make n 0) 0 n 3))
+           (b (fill-pat (u8-vec-make n 0) 0 n 71))
            (u (sb/bitset-u8-union! (u8-vec-make n 0) a b))
            (d (sb/bitset-u8-and! (u8-vec-make n 0) a b)))
-      (and (all-u8-eq? u 0 n 250)
-           (all-u8-eq? d 0 n 160)
-           (fx= (sb/bitset-u8-popcount u) (fx* n 6))
-           (fx= (sb/bitset-u8-popcount d) (fx* n 2))
+      (and (bu8-bytes-ok? u d 0 n 0 0)
            (let-check-bu8 (fx+ n 1) hi)))))
 
 (def main () -> str

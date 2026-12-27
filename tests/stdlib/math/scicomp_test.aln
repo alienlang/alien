@@ -1261,6 +1261,99 @@
     (assert-err (sp/csr-spmv-par amv-ovf xmv-big) "spmv8 last-strip overflow")
     (test-sparse-spmm-dt-and-2phase)))
 
+;; Row ends 0, d, 2d, ... of a matrix with d stored lanes per row.
+(def- even-ends ((v !i32-vec) (i i64) (n i64) (d i64)) -> i32-vec
+  (if (fx> i n) v (even-ends (i32-vec-set v i (fx* i d)) (fx+ i 1) n d)))
+
+;; Columns that jump by st inside each row: distinct for st coprime to nc, and out of order unless st is small.
+(def- jump-cols ((v !i32-vec) (k i64) (n i64) (d i64) (st i64) (nc i64)) -> i32-vec
+  (if (fx>= k n) v
+    (jump-cols (i32-vec-set v k (fxmod (fx+ (fx* 13 (fx/ k d)) (fx* st (fxmod k d))) nc)) (fx+ k 1) n d st nc)))
+
+;; Small signed integers times 1/4, so sums cancel to exact zeros often; big puts one 1e308 in the last lane.
+(def- cancel-vals ((v !f64-vec) (k i64) (n i64) (big bool)) -> f64-vec
+  (cond ((fx>= k n) (if big (f64-vec-set v (fx- n 1) 1.0e308) v))
+        (t (cancel-vals (f64-vec-set v k (f64* 0.25 (f64 (fx- (fxmod (fx* (fx+ k 3) 7919) 5) 2)))) (fx+ k 1) n big))))
+
+;; Row i of A * B by the definition, dense over the columns, summed in A-lane order.
+(def- ref-row ((ai i32-vec) (ad f64-vec) (bi i32-vec) (bd f64-vec) (da i64) (db i64) (ka i64) (kb i64) (end i64) (out !f64-vec)) -> !f64-vec
+  (cond
+    ((fx>= ka end) out)
+    ((fx>= kb db) (ref-row ai ad bi bd da db (fx+ ka 1) 0 end out))
+    (t (let* ((k (fx+ (fx* (i32-vec-ref ai ka) db) kb)) (j (i32-vec-ref bi k)))
+         (ref-row ai ad bi bd da db ka (fx+ kb 1) end
+                  (f64-vec-set out j (f64+ (f64-vec-ref out j) (f64* (f64-vec-ref ad ka) (f64-vec-ref bd k)))))))))
+
+;; Result row lanes [k, end) are exactly the non-zero lanes of the dense row from column j, ascending, with equal bits.
+(def- row-exact? ((ci i32-vec) (cd f64-vec) (row &f64-vec) (k i64) (end i64) (j i64) (nc i64)) -> bool
+  (cond
+    ((fx>= j nc) (fx= k end))
+    ((f64= (f64-vec-ref row j) 0.0) (row-exact? ci cd row k end (fx+ j 1) nc))
+    (t (and (fx< k end) (fx= (i32-vec-ref ci k) j) (u64= (f64->bits (f64-vec-ref cd k)) (f64->bits (f64-vec-ref row j)))
+            (row-exact? ci cd row (fx+ k 1) end (fx+ j 1) nc)))))
+
+;; Every result row from i on against its reference row.
+(def- rows-exact? ((c (tuple i32-vec i32-vec f64-vec)) (ai i32-vec) (ad f64-vec) (bi i32-vec) (bd f64-vec) (da i64) (db i64)
+                   (i i64) (nr i64) (nc i64)) -> bool
+  (or (fx>= i nr)
+      (let* (((row !f64-vec) (ref-row ai ad bi bd da db (fx* i da) 0 (fx* (fx+ i 1) da) (f64-vec-make nc 0.0))))
+        (and (row-exact? (at c 1) (at c 2) row (i32-vec-ref (at c 0) i) (i32-vec-ref (at c 0) (fx+ i 1)) 0 nc)
+             (rows-exact? c ai ad bi bd da db (fx+ i 1) nr nc)))))
+
+;; A (nr x nk, da lanes per row) times B (nk x nc, db lanes per row): the result must match the definition, the exact
+;; non-zero count must pass as the limit, and one less must be refused whenever that count is what is limited (mode says
+;; which route ran). With big, one product overflows and the call must fail.
+(def- spmm-exact ((nr i64) (nk i64) (nc i64) (da i64) (db i64) (st i64) (mode sym) (msg str)) -> bool
+  (let* ((na (fx* nr da)) (nb (fx* nk db)) (work (fx* na db))
+         (ap (even-ends (i32-vec-make (fx+ nr 1) 0) 0 nr da)) (ai (jump-cols (i32-vec-make na 0) 0 na da 5 nk)) (ad (cancel-vals (f64-vec-make na 0.0) 0 na nil))
+         (bp (even-ends (i32-vec-make (fx+ nk 1) 0) 0 nk db)) (bi (jump-cols (i32-vec-make nb 0) 0 nb db st nc)) (bd (cancel-vals (f64-vec-make nb 0.0) 0 nb nil))
+         (r1 (spmm/spmm-run-with-plan nr nc ap ai ad bp bi bd work 33554432))
+         (c (ok (at r1 0) msg)) (nz (i32-vec-len (at c 1)))
+         (ovf (spmm/spmm-run-with-plan nr nc ap ai (f64-vec-make na 4.0) bp bi (cancel-vals (f64-vec-make nb 0.0) 0 nb t) work 33554432)))
+    (assert-true (eq (at r1 1) mode) (cat msg (cat " route " (str (at r1 1)))))
+    (assert-true (and (fx= (f64-vec-len (at c 2)) nz) (rows-exact? c ai ad bi bd da db 0 nr nc)) (cat msg " exact rows"))
+    (assert-true (match (at ovf 0) ((r/Ok _v) nil) ((r/Err e) (equal e "sparse: spmm overflow"))) (cat msg " overflow"))
+    (if (eq mode 'seq-gate) t
+      (assert-true (and (match (at (spmm/spmm-run-with-plan nr nc ap ai ad bp bi bd work nz) 0) ((r/Ok c2) (fx= (i32-vec-len (at c2 1)) nz)) ((r/Err _e) nil))
+                        (match (at (spmm/spmm-run-with-plan nr nc ap ai ad bp bi bd work (fx- nz 1)) 0) ((r/Ok _v) nil) ((r/Err e) (equal e "sparse: spmm result exceeds nnz limit"))))
+                   (cat msg " nnz limit")))))
+
+;; Gustavson routes against the definition with exact cancellation: tiny and empty shapes, insertion and counting sorts,
+;; several chunks in one strip, a width past the shared accumulator vector, and parallel strips in one and two phases.
+(def- test-sparse-spmm-exact () -> bool
+  (progn
+    (spmm-exact 1 1 1 1 1 1 'seq-gate "spmm exact 1x1")
+    (spmm-exact 3 4 7 2 3 2 'seq-gate "spmm exact 3x7")
+    (spmm-exact 40 30 50 5 4 7 'seq-gate "spmm exact short unsorted rows")
+    (spmm-exact 50 60 997 12 6 311 'seq-gate "spmm exact long unsorted rows")
+    (spmm-exact 9 20 16777217 4 7 7340033 'seq-gate "spmm exact wide columns")
+    (spmm-exact 12000 11 100003 11 9 40009 'seq-gate "spmm exact several chunks")
+    (spmm-exact 300 400 97 40 20 29 'par-1fork "spmm exact one-fork strips")
+    (spmm-exact 400 300 700 40 20 211 'par-2phase "spmm exact two-phase strips")))
+
+;; Dense LU sizes on both sides of the packed and long-row limits: decoupled decay reaches exp(-1) in every component, and
+;; a first step that makes M = I / (h / 2) - J exactly zero is refused and retried.
+(def- test-stiff-sizes ((n i64)) -> bool
+  (if (fx> n 36) t
+    (let* ((o (ode/ode-opts-full 1.0e-6 1.0e-9 5000 (f64/ 1.0 0.0) 0.0 0.0)) (os (ode/ode-opts-full 1.0e-6 1.0e-9 5000 (f64/ 1.0 0.0) 0.5 0.0))
+           (r1 (ok (ode/ode-rosenbrock (lambda ((_t f64) (y f64-vec)) -> f64-vec (f64-vec-scale y -1.0)) 0.0 1.0 (f64-vec-make n 1.0)
+                                       (f64-vec-make 1 1.0) o) "stiff size"))
+           (r2 (ok (ode/ode-rosenbrock-jac (lambda ((_t f64) (y f64-vec)) -> f64-vec (f64-vec-scale y 4.0))
+                                           (lambda ((_t f64) (_y f64-vec)) -> f64-vec (diag-mat (f64-vec-make (fx* n n) 0.0) 0 n 4.0))
+                                           0.0 1.0 (f64-vec-make n 1.0) (f64-vec-make 1 1.0) os) "stiff singular first step")))
+      (assert-true (fx= (ode/oderesult-status r1) 0) (cat "stiff size status n=" (str n)))
+      (close (yat r1 0 0) 0.36787944117144233 1.0e-5 (cat "stiff size first n=" (str n)))
+      (close (yat r1 0 (fx- n 1)) 0.36787944117144233 1.0e-5 (cat "stiff size last n=" (str n)))
+      (assert-true (and (fx= (ode/oderesult-status r2) 0) (fx>= (ode/oderesult-nreject r2) 1)
+                        (fx= (ode/oderesult-nlu r2) (fx+ (ode/oderesult-naccept r2) (ode/oderesult-nreject r2))))
+                   (cat "stiff singular retry n=" (str n)))
+      (close (yat r2 0 (fx- n 1)) 54.598150033144236 1.0e-2 (cat "stiff singular value n=" (str n)))
+      (test-stiff-sizes (if (fx< n 18) (fx+ n 1) (fx+ n 9))))))
+
+;; x on the diagonal of a zeroed n x n buffer.
+(def- diag-mat ((v !f64-vec) (i i64) (n i64) (x f64)) -> f64-vec
+  (if (fx>= i n) v (diag-mat (f64-vec-set v (fx* i (fx+ n 1)) x) (fx+ i 1) n x)))
+
 ;; Runs every num.sparse / num.ode / num.interp test and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
@@ -1270,9 +1363,11 @@
     (test-sparse-hostile)
     (test-sparse-validation)
     (test-sparse-par-spmm-and-large-spmv)
+    (test-sparse-spmm-exact)
     (test-solvers)
     (test-rk45)
     (test-stiff)
+    (test-stiff-sizes 1)
     (test-verlet)
     (test-ode-hostile)
     (test-splines)

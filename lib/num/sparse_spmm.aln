@@ -1,10 +1,11 @@
 ;;; lib/num/sparse_spmm.aln -- Pure work-balanced parallel & sequential Gustavson CSR SpMM
 ;;;
 ;;; Pure (`--caps none --strict-types`, imports only `result`). Provides Gustavson CSR matrix-matrix
-;;; multiplication (`spmm-run-with-mode`), allocation-aware <= 64 MiB extra parallel scratch admission
-;;; (`spmm-choose-strips`, `spmm-strip-extra-bytes`, `spmm-strip-extra-upper`, `spmm-phase2-admit?`),
-;;; in-place insertion sort for sparse rows (<= 32), zero-sort ascending detection (`spmm-sorted-p`),
-;;; and cache-bounded 64K-entry chunked linear O(nnz + ncb) double-transpose per parallel strip.
+;;; multiplication (`spmm-run-with-mode`) and its allocation-aware <= 64 MiB extra parallel scratch admission
+;;; (`spmm-choose-strips`, `spmm-strip-extra-bytes`, `spmm-strip-extra-upper`, `spmm-phase2-admit?`).
+;;; Every strip (or the whole product when sequential) is computed in cache-sized row chunks. A chunk runs three
+;;; sweeps, each a tight loop over one in-place workspace: structure (row-stamped first touches), column sort
+;;; (insertion for short rows, else one linear counting pass) and values (dense accumulator, moved out row by row).
 
 (module num.sparse_spmm
   (export spmm-work spmm-choose-strips spmm-strip-extra-bytes spmm-strip-extra-upper
@@ -13,37 +14,21 @@
 
   (import result :as res)
 
-  ;; True iff every lane of v[i..n) is finite (non-NaN, non-Inf).
-  (def- vec-finite-loop ((v &f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((x (f64-vec-ref v i))) (f64= (f64- x x) 0.0)) (vec-finite-loop v (fx+ i 1) n))
-      (t nil)))
+  ;; Copies src[so..so+n) into unique dst[do..do+n).
+  (def- spmm-icopy ((dst !i32-vec) (do i64) (src &i32-vec) (so i64) (k i64) (n i64)) -> !i32-vec
+    (if (fx>= k n) dst
+      (spmm-icopy (i32-vec-set dst (fx+ do k) (i32-vec-ref src (fx+ so k))) do src so (fx+ k 1) n)))
 
-  ;; True iff every lane of v is finite.
-  (def- spmm-vec-finite-p ((v &f64-vec)) -> bool
-    (vec-finite-loop v 0 (f64-vec-len v)))
+  ;; Rebases row ends src[k..n) into unique dst[do+k..): v is the new end of the row before k and prev its old one.
+  (def- spmm-rebase ((dst !i32-vec) (do i64) (src &i32-vec) (k i64) (n i64) (prev i64) (v i64)) -> !i32-vec
+    (if (fx>= k n) dst
+      (let* ((e (i32-vec-ref src k)) (v1 (fx+ v (fx- e prev))))
+        (spmm-rebase (i32-vec-set dst (fx+ do k) v1) do src (fx+ k 1) n e v1))))
 
-  ;; Copies the first n lanes of src into unique dst.
-  (def- spmm-i32-prefix ((src &i32-vec) (dst !i32-vec) (k i64) (n i64)) -> !i32-vec
-    (if (fx>= k n) dst (spmm-i32-prefix src (i32-vec-set dst k (i32-vec-ref src k)) (fx+ k 1) n)))
-
-  ;; Copies the first n lanes of f64-vec src into unique dst.
-  (def- spmm-f64-prefix ((src &f64-vec) (dst !f64-vec) (k i64) (n i64)) -> !f64-vec
-    (if (fx>= k n) dst (spmm-f64-prefix src (f64-vec-set dst k (f64-vec-ref src k)) (fx+ k 1) n)))
-
-  ;; Copies src[0..cnt) into unique dst[off..off+cnt).
-  (def- spmm-i32-prefix-at ((dst !i32-vec) (off i64) (src &i32-vec) (k i64) (cnt i64)) -> !i32-vec
-    (if (fx>= k cnt) dst (spmm-i32-prefix-at (i32-vec-set dst (fx+ off k) (i32-vec-ref src k)) off src (fx+ k 1) cnt)))
-
-  ;; Copies f64-vec src[0..cnt) into unique dst[off..off+cnt).
-  (def- spmm-f64-prefix-at ((dst !f64-vec) (off i64) (src &f64-vec) (k i64) (cnt i64)) -> !f64-vec
-    (if (fx>= k cnt) dst (spmm-f64-prefix-at (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off src (fx+ k 1) cnt)))
-
-  ;; Copies strip indptr src[0..cnt) shifted by base into unique dst[r0..r0+cnt).
-  (def- spmm-copy-shifted ((dst !i32-vec) (r0 i64) (src &i32-vec) (base i64) (k i64) (cnt i64)) -> !i32-vec
-    (if (fx>= k cnt) dst
-      (spmm-copy-shifted (i32-vec-set dst (fx+ r0 k) (fx+ (i32-vec-ref src k) base)) r0 src base (fx+ k 1) cnt)))
+  ;; Copies f64-vec src[so..so+n) into unique dst[do..do+n).
+  (def- spmm-fcopy ((dst !f64-vec) (do i64) (src &f64-vec) (so i64) (k i64) (n i64)) -> !f64-vec
+    (if (fx>= k n) dst
+      (spmm-fcopy (f64-vec-set dst (fx+ do k) (f64-vec-ref src (fx+ so k))) do src so (fx+ k 1) n)))
 
   ;; Counts keys[k..n) into cnt[key + 1] (caller already range-checked keys).
   (def- spmm-count-keys ((keys &i32-vec) (cnt !i32-vec) (k i64) (n i64)) -> !i32-vec
@@ -58,11 +43,11 @@
       v
       (spmm-prefix-sum (i32-vec-set v i (fx+ (i32-vec-ref v i) (i32-vec-ref v (fx- i 1)))) (fx+ i 1) n)))
 
-  ;; Shifts cursor array right by one slot with v[0] = 0 to recover CSR indptr after scatter.
-  (def- spmm-unshift ((v !i32-vec) (i i64)) -> !i32-vec
-    (if (fx<= i 0)
-      (i32-vec-set v 0 0)
-      (spmm-unshift (i32-vec-set v i (i32-vec-ref v (fx- i 1))) (fx- i 1))))
+  ;; Shifts row ends v[lo..i) up one slot and restores the first row start v[lo] = v0.
+  (def- spmm-unshift ((v !i32-vec) (i i64) (lo i64) (v0 i64)) -> !i32-vec
+    (if (fx<= i lo)
+      (i32-vec-set v lo v0)
+      (spmm-unshift (i32-vec-set v i (i32-vec-ref v (fx- i 1))) (fx- i 1) lo v0)))
 
   ;; Sums multiply-add work of A B (stopping once past cap or on corrupt A column index).
   (def spmm-work ((ap i32-vec) (ai i32-vec) (bp i32-vec) (nb i64) (k i64) (end i64) (acc i64) (cap i64)) -> i64
@@ -73,6 +58,13 @@
            (if (and (fx>= j 0) (fx< j nb))
              (spmm-work ap ai bp nb (fx+ k 1) end (fx+ acc (fx- (i32-vec-ref bp (fx+ j 1)) (i32-vec-ref bp j))) cap)
              (fx+ cap 1))))))
+
+  ;; Sums multiply-add work of one A row [k, end).
+  (def- spmm-row-work ((ai &i32-vec) (bp &i32-vec) (k i64) (end i64) (acc i64)) -> i64
+    (if (fx>= k end)
+      acc
+      (let ((j (i32-vec-ref ai k)))
+        (spmm-row-work ai bp (fx+ k 1) end (fx+ acc (fx- (i32-vec-ref bp (fx+ j 1)) (i32-vec-ref bp j)))))))
 
   ;; Structural nnz of A B over non-empty rows [i, r1) counted with row-stamped mark lanes; stops once past cap.
   (def- spmm-count ((ap i32-vec) (ai i32-vec) (bp i32-vec) (bi i32-vec) (mark !i32-vec) (i i64) (ka i64) (kb i64)
@@ -92,204 +84,304 @@
       ((fx< (fx+ i 1) r1) (spmm-count ap ai bp bi mark (fx+ i 1) (i32-vec-ref ap (fx+ i 1)) 0 0 r1 cnt cap))
       (t cnt)))
 
-  ;; Shifts larger column indices right for small-row insertion sort of touched[0..nt).
-  (def- spmm-ins-shift ((tv !i32-vec) (j i64) (key i64)) -> !i32-vec
-    (if (and (fx>= j 0) (fx> (i32-vec-ref tv j) key))
-      (spmm-ins-shift (i32-vec-set tv (fx+ j 1) (i32-vec-ref tv j)) (fx- j 1) key)
-      (i32-vec-set tv (fx+ j 1) key)))
+  ;; One strip product: A rows ap[0..nr] over shared (ai, ad), B, the output width, and the offset from a ws column lane to
+  ;; its vals lane.
+  (struct SpmmCtx (ap i32-vec) (ai i32-vec) (ad f64-vec) (bp i32-vec) (bi i32-vec) (bd f64-vec) (nr i64) (ncb i64) (sh i64))
 
-  ;; Insertion-sorts touched[1..nt) ascending in place for sparse rows (nt <= 32) to skip double transpose.
-  (def- spmm-sort-small ((tv !i32-vec) (i i64) (nt i64)) -> !i32-vec
-    (if (fx>= i nt)
-      tv
-      (let ((key (i32-vec-ref tv i)))
-        (spmm-sort-small (spmm-ins-shift tv (fx- i 1) key) (fx+ i 1) nt))))
+  ;; True when vals holds no accumulator because ncb + c lanes (c <= ncb or 1M) could pass the 32M-lane vector limit.
+  (defmacro wide? (ncb) `(fx> ,ncb 16777216))
 
-  ;; Returns t iff touched[i..nt) is strictly ascending (skips double-transpose on pre-sorted rows such as A * dense B).
-  (def- spmm-sorted-p ((tv &i32-vec) (i i64) (nt i64)) -> bool
+  ;; The product of A rows ap[0..nr] and B.
+  (def- spmm-ctx ((ap i32-vec) (ai i32-vec) (ad f64-vec) (bp i32-vec) (bi i32-vec) (bd f64-vec) (nr i64) (ncb i64)) -> SpmmCtx
+    (make-spmmctx ap ai ad bp bi bd nr ncb (fx- (if (wide? ncb) (fx- -1 ncb) -1) nr)))
+
+  ;; Lanes one row chunk may hold: about 64K, at least a full row of ncb, and never more than the whole strip. Its
+  ;; workspaces are ws = [row ends nr + 1 | row stamps ncb | columns] and vals = [accumulator ncb | values].
+  (def- spmm-chunk-lanes ((cap i64) (ncb i64)) -> i64
+    (let* ((wide (if (fx> ncb 65536) ncb 65536)) (d (if (fx< cap wide) cap wide)) (c (fxshr (fx+ (fx* 3 d) ncb) 2)))
+      (if (fx< cap c) cap c)))
+
+  ;; Chunk lanes when cap counts lanes after cancellation, so a single row may need up to mr lanes before it.
+  (def- spmm-chunk-exact ((cap i64) (ncb i64) (mr i64)) -> i64
+    (let ((c (spmm-chunk-lanes cap ncb))) (if (fx< c mr) mr c)))
+
+  ;; Structure sweep from row i: columns are appended at w in first-touch order and ws[i + 1] records where row i ends
+  ;; (it stays -1 for rows not reached). A later row starts only if ncb more lanes fit (w <= soft) or its work does.
+  (def- spmm-symbolic ((ap &i32-vec) (ai &i32-vec) (bp &i32-vec) (bi &i32-vec) (ws !i32-vec) (nr i64) (soft i64) (i i64)
+                       (ka i64) (kb i64) (kend i64) (w i64)) -> !i32-vec
     (cond
-      ((fx>= i nt) t)
-      ((fx> (i32-vec-ref tv i) (i32-vec-ref tv (fx- i 1))) (spmm-sorted-p tv (fx+ i 1) nt))
-      (t nil)))
+      ((fx< kb kend)
+       (let* ((j (i32-vec-ref bi kb)) (mj (fx+ (fx+ nr 1) j)))
+         (if (fx= (i32-vec-ref ws mj) i)
+           (spmm-symbolic ap ai bp bi ws nr soft i ka (fx+ kb 1) kend w)
+           (spmm-symbolic ap ai bp bi (i32-vec-set (i32-vec-set ws mj i) w j) nr soft i ka (fx+ kb 1) kend (fx+ w 1)))))
+      ((fx< ka (i32-vec-ref ap (fx+ i 1)))
+       (let ((k (i32-vec-ref ai ka)))
+         (spmm-symbolic ap ai bp bi ws nr soft i (fx+ ka 1) (i32-vec-ref bp k) (i32-vec-ref bp (fx+ k 1)) w)))
+      (t (let* ((i1 (fx+ i 1)) ((ws1 !i32-vec) (i32-vec-set ws i1 w)))
+           (if (and (fx< i1 nr)
+                    (or (fx<= w soft) (fx<= (spmm-row-work ai bp ka (i32-vec-ref ap (fx+ i1 1)) w) (i32-vec-len ws1))))
+             (spmm-symbolic ap ai bp bi ws1 nr soft i1 ka 0 0 w)
+             ws1)))))
 
-  ;; First transpose pass over unsorted strip chunk rows [0, rcnt) starting at cp[base..base+rcnt].
-  (def- spmm-t1-scatter ((cp &i32-vec) (ci &i32-vec) (cd &f64-vec) (cur !i32-vec)
-                         (ti !i32-vec) (td !f64-vec) (base i64) (r i64) (rcnt i64) (k i64) (end i64))
-      -> (tuple i32-vec i32-vec f64-vec)
-    (if (fx< k end)
-      (let* ((col (i32-vec-ref ci k))
-             (pos (i32-vec-ref cur col)))
-        (spmm-t1-scatter cp ci cd (i32-vec-set cur col (fx+ pos 1))
-                         (i32-vec-set ti pos r) (f64-vec-set td pos (f64-vec-ref cd k))
-                         base r rcnt (fx+ k 1) end))
-      (let ((r1 (fx+ r 1)))
-        (if (fx>= r1 rcnt)
-          (let ((nm (fx- (i32-vec-len cur) 1)))
-            (vec (spmm-unshift cur nm) ti td))
-          (spmm-t1-scatter cp ci cd cur ti td base r1 rcnt k (i32-vec-ref cp (fx+ base (fx+ r1 1))))))))
+  ;; First row at or after i the structure sweep did not reach.
+  (def- spmm-chunk-end ((ws &i32-vec) (i i64) (nr i64)) -> i64
+    (if (or (fx>= i nr) (fx< (i32-vec-ref ws (fx+ i 1)) 0)) i (spmm-chunk-end ws (fx+ i 1) nr)))
 
-  ;; Transposes unsorted chunk [s0, s1) sitting at ci[off..w), cd[off..w) into column-major (tp, ti, td).
-  (def- spmm-t1-slice ((cp &i32-vec) (ci &i32-vec) (cd &f64-vec)
-                       (r0 i64) (s0 i64) (s1 i64) (off i64) (w i64) (ncb i64))
-      -> (tuple i32-vec i32-vec f64-vec)
-    (let* ((sw (fx- w off))
-           (base (fx- s0 r0))
-           ((cur !i32-vec) (spmm-prefix-sum (spmm-count-keys ci (i32-vec-make (fx+ ncb 1) 0) off w) 1 ncb)))
-      (spmm-t1-scatter cp ci cd cur (i32-vec-make sw 0) (f64-vec-make sw 0.0)
-                       base 0 (fx- s1 s0) off (i32-vec-ref cp (fx+ base 1)))))
-
-  ;; Full O(nnz + n) CSR transpose for sequential double-transpose fallback (caller validated all indices).
-  (def- spmm-transpose-checked ((nr i64) (nc i64) (ap &i32-vec) (ai &i32-vec) (ad &f64-vec))
-      -> (tuple i32-vec i32-vec f64-vec)
-    (let* ((nnz (i32-vec-len ai))
-           ((cur !i32-vec) (spmm-prefix-sum (spmm-count-keys ai (i32-vec-make (fx+ nc 1) 0) 0 nnz) 1 nc)))
-      (if (fx= nr 0)
-        (vec cur (i32-vec-make 0 0) (f64-vec-make 0 0.0))
-        (spmm-t1-scatter ap ai ad cur (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) 0 0 nr 0 (i32-vec-ref ap 1)))))
-
-  ;; Copies src[base..base+n) into dst[0..n) as mutable row scatter cursors for in-place Transpose 2.
-  (def- spmm-copy-sub ((src &i32-vec) (base i64) (dst !i32-vec) (k i64) (n i64)) -> !i32-vec
-    (if (fx>= k n) dst (spmm-copy-sub src base (i32-vec-set dst k (i32-vec-ref src (fx+ base k))) (fx+ k 1) n)))
-
-  ;; Scatters sorted column indices from (tp, ti) back in place into unique ci using row cursors cur.
-  (def- spmm-scatter-ci ((tp i32-vec) (ti i32-vec) (cur !i32-vec) (ci !i32-vec)
-                         (col i64) (ncb i64) (k i64) (end i64)) -> !i32-vec
+  ;; True when some row of [i, end) with more than lim columns is not ascending (k walks its lanes).
+  (def- spmm-long-unsorted? ((ws &i32-vec) (lim i64) (i i64) (end i64) (k i64)) -> bool
     (cond
-      ((fx< k end)
-       (let* ((r (i32-vec-ref ti k))
-              (pos (i32-vec-ref cur r)))
-         (spmm-scatter-ci tp ti (i32-vec-set cur r (fx+ pos 1)) (i32-vec-set ci pos col) col ncb (fx+ k 1) end)))
-      ((fx>= (fx+ col 1) ncb) ci)
-      (t (let ((c1 (fx+ col 1)))
-           (spmm-scatter-ci tp ti cur ci c1 ncb k (i32-vec-ref tp (fx+ c1 1)))))))
+      ((fx>= i end) nil)
+      ((and (fx< k (i32-vec-ref ws (fx+ i 1))) (fx> (fx- (i32-vec-ref ws (fx+ i 1)) (i32-vec-ref ws i)) lim))
+       (or (fx> (i32-vec-ref ws (fx- k 1)) (i32-vec-ref ws k)) (spmm-long-unsorted? ws lim i end (fx+ k 1))))
+      (t (spmm-long-unsorted? ws lim (fx+ i 1) end (fx+ (i32-vec-ref ws (fx+ i 1)) 1)))))
 
-  ;; Scatters sorted values from (tp, ti, td) back in place into unique cd using row cursors cur.
-  (def- spmm-scatter-cd ((tp i32-vec) (ti i32-vec) (td f64-vec) (cur !i32-vec) (cd !f64-vec)
-                         (col i64) (ncb i64) (k i64) (end i64)) -> !f64-vec
+  ;; Insertion-sorts the columns of rows [i, end) of ws (key is being shifted down from lane j when j >= 0).
+  (def- spmm-sort-rows ((ws !i32-vec) (i i64) (end i64) (k i64) (j i64) (key i64)) -> !i32-vec
     (cond
-      ((fx< k end)
-       (let* ((r (i32-vec-ref ti k))
-              (pos (i32-vec-ref cur r)))
-         (spmm-scatter-cd tp ti td (i32-vec-set cur r (fx+ pos 1)) (f64-vec-set cd pos (f64-vec-ref td k))
-                          col ncb (fx+ k 1) end)))
-      ((fx>= (fx+ col 1) ncb) cd)
-      (t (let ((c1 (fx+ col 1)))
-           (spmm-scatter-cd tp ti td cur cd c1 ncb k (i32-vec-ref tp (fx+ c1 1)))))))
+      ((fx>= j 0)
+       (let ((v (i32-vec-ref ws j)))
+         (if (and (fx>= j (i32-vec-ref ws i)) (fx> v key))
+           (spmm-sort-rows (i32-vec-set ws (fx+ j 1) v) i end k (fx- j 1) key)
+           (spmm-sort-rows (i32-vec-set ws (fx+ j 1) key) i end k -1 0))))
+      ((fx>= i end) ws)
+      ((fx< k (i32-vec-ref ws (fx+ i 1)))
+       (let ((c (i32-vec-ref ws k)))
+         (if (fx> c (i32-vec-ref ws (fx- k 1)))
+           (spmm-sort-rows ws i end (fx+ k 1) -1 0)
+           (spmm-sort-rows ws i end (fx+ k 1) (fx- k 1) c))))
+      (t (let ((k1 (fx+ (i32-vec-ref ws (fx+ i 1)) 1))) (spmm-sort-rows ws (fx+ i 1) end k1 -1 0)))))
 
-  ;; Read-only loop-invariant SpMM context packed into one struct so spmm-loop keeps direct bi/bd registers with fewer args.
-  (struct SpmmCtx (ap i32-vec) (ai i32-vec) (ad f64-vec) (bp i32-vec) (ncb i64) (r0 i64) (r1 i64) (chunk-lim i64))
-
-  ;; Exact post-cancellation nnz of A B over rows [i, r1) in the identical summation order as spmm-loop
-  ;; (phase 0=row, 1=alanes, 2=blanes, 3=count); returns -1 on non-finite overflow, or > cap if exceeding cap.
-  (def- spmm-count-exact ((phase i64) (ctx SpmmCtx) (bi i32-vec) (bd f64-vec)
-                          (i i64) (ka i64) (kb i64) (kend i64) (av f64)
-                          (te i64) (nt i64) (cnt i64) (cap i64)
-                          (acc !f64-vec) (mark !i32-vec) (touched !i32-vec)) -> i64
+  ;; Appends the row index of every lane of rows [i, end) to its column's list: cur = [column cursors ncb + 1 | row
+  ;; indices ...], where each cursor is the absolute lane of its column's next free slot.
+  (def- spmm-rows-by-col ((ws &i32-vec) (cur !i32-vec) (end i64) (i i64) (k i64)) -> !i32-vec
     (cond
-      ((fx= phase 2)
-       (if (fx>= kb kend)
-         (spmm-count-exact 1 ctx bi bd i (fx+ ka 1) 0 0 0.0 0 nt cnt cap acc mark touched)
-         (let ((j (i32-vec-ref bi kb)) (bv (f64-vec-ref bd kb)))
-           (if (fx= (i32-vec-ref mark j) i)
-             (spmm-count-exact 2 ctx bi bd i ka (fx+ kb 1) kend av 0 nt cnt cap
-                               (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* av bv))) mark touched)
-             (spmm-count-exact 2 ctx bi bd i ka (fx+ kb 1) kend av 0 (fx+ nt 1) cnt cap
-                               (f64-vec-set acc j (f64* av bv)) (i32-vec-set mark j i) (i32-vec-set touched nt j))))))
-      ((fx= phase 3)
-       (if (fx>= te nt)
-         (spmm-count-exact 0 ctx bi bd (fx+ i 1) 0 0 0 0.0 0 0 cnt cap acc mark touched)
-         (let ((v (f64-vec-ref acc (i32-vec-ref touched te))))
-           (cond
-             ((f64= v 0.0)
-              (spmm-count-exact 3 ctx bi bd i ka 0 0 0.0 (fx+ te 1) nt cnt cap acc mark touched))
-             ((not (f64= (f64- v v) 0.0)) -1)
-             (t
-              (let ((c1 (fx+ cnt 1)))
-                (if (fx> c1 cap)
-                  c1
-                  (spmm-count-exact 3 ctx bi bd i ka 0 0 0.0 (fx+ te 1) nt c1 cap acc mark touched))))))))
-      ((fx= phase 1)
-       (if (fx>= ka (i32-vec-ref (spmmctx-ap ctx) (fx+ i 1)))
-         (spmm-count-exact 3 ctx bi bd i ka 0 0 0.0 0 nt cnt cap acc mark touched)
-         (let ((kk (i32-vec-ref (spmmctx-ai ctx) ka)) (bp (spmmctx-bp ctx)))
-           (spmm-count-exact 2 ctx bi bd i ka (i32-vec-ref bp kk) (i32-vec-ref bp (fx+ kk 1))
-                             (f64-vec-ref (spmmctx-ad ctx) ka) 0 nt cnt cap acc mark touched))))
-      (t
-       (if (fx>= i (spmmctx-r1 ctx))
-         cnt
-         (spmm-count-exact 1 ctx bi bd i (i32-vec-ref (spmmctx-ap ctx) i) 0 0 0.0 0 0 cnt cap acc mark touched)))))
+      ((fx>= i end) cur)
+      ((fx< k (i32-vec-ref ws (fx+ i 1)))
+       (let* ((c (i32-vec-ref ws k)) (pos (i32-vec-ref cur c)))
+         (spmm-rows-by-col ws (i32-vec-set (i32-vec-set cur pos i) c (fx+ pos 1)) end i (fx+ k 1))))
+      (t (spmm-rows-by-col ws cur end (fx+ i 1) k))))
 
-  ;; Unified Gustavson CSR SpMM state machine over rows [r0, r1) (phase 0=row, 1=alanes, 2=blanes, 3=emit, 4=flush;
-  ;; O(1) stack, 100% in-place unique vector mutations). Rows <= 32 insertion-sort in place, ascending rows stay
-  ;; zero-sort, and longer unsorted rows flush via 64K-chunked linear double-transpose when chunk-lim > 0.
-  (def- spmm-loop ((phase i64) (ctx SpmmCtx) (bi i32-vec) (bd f64-vec)
-                   (i i64) (ka i64) (kb i64) (kend i64) (av f64)
-                   (te i64) (nt i64) (w i64) (s0 i64) (off i64) (sorted-p bool)
-                   (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (acc !f64-vec) (mark !i32-vec) (touched !i32-vec))
-      -> (tuple i32-vec i32-vec f64-vec i64 bool)
+  ;; Deals columns back in ascending order: lane k of the by-column list (column c while k < cur[c]) goes to the next free
+  ;; lane of its row, with ws[r] as that row's cursor.
+  (def- spmm-cols-by-row ((cur &i32-vec) (ws !i32-vec) (c i64) (k i64)) -> !i32-vec
     (cond
-      ((fx= phase 2)
-       (if (fx>= kb kend)
-         (spmm-loop 1 ctx bi bd i (fx+ ka 1) 0 0 0.0 0 nt w s0 off sorted-p cp ci cd acc mark touched)
-         (let ((j (i32-vec-ref bi kb)) (bv (f64-vec-ref bd kb)))
-           (if (fx= (i32-vec-ref mark j) i)
-             (spmm-loop 2 ctx bi bd i ka (fx+ kb 1) kend av 0 nt w s0 off sorted-p
-                        cp ci cd (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* av bv))) mark touched)
-             (spmm-loop 2 ctx bi bd i ka (fx+ kb 1) kend av 0 (fx+ nt 1) w s0 off sorted-p
-                        cp ci cd (f64-vec-set acc j (f64* av bv)) (i32-vec-set mark j i) (i32-vec-set touched nt j))))))
-      ((fx= phase 3)
-       (if (fx>= te nt)
-         (let ((i1 (fx+ i 1)))
-           (spmm-loop 0 ctx bi bd i1 0 0 0 0.0 0 0 w (if sorted-p i1 s0) (if sorted-p w off)
-                      sorted-p cp ci cd acc mark touched))
-         (let* ((j (i32-vec-ref touched te)) (v (f64-vec-ref acc j)))
-           (if (f64= v 0.0)
-             (spmm-loop 3 ctx bi bd i ka 0 0 0.0 (fx+ te 1) nt w s0 off sorted-p cp ci cd acc mark touched)
-             (spmm-loop 3 ctx bi bd i ka 0 0 0.0 (fx+ te 1) nt (fx+ w 1) s0 off sorted-p
-                        cp (i32-vec-set ci w j) (f64-vec-set cd w v) acc mark touched)))))
-      ((fx= phase 1)
-       (if (fx>= ka (i32-vec-ref (spmmctx-ap ctx) (fx+ i 1)))
-         (cond
-           ((and sorted-p (fx<= nt 32))
-            (spmm-loop 3 ctx bi bd i ka 0 0 0.0 0 nt w s0 off t cp ci cd acc mark
-                       (if (fx> nt 1) (spmm-sort-small touched 1 nt) touched)))
-           ((and sorted-p (spmm-sorted-p touched 1 nt))
-            (spmm-loop 3 ctx bi bd i ka 0 0 0.0 0 nt w s0 off t cp ci cd acc mark touched))
-           ((and (fx> (spmmctx-chunk-lim ctx) 0) (not sorted-p) (fx> i s0)
-                 (fx> (fx+ (fx- w off) nt) (spmmctx-chunk-lim ctx)))
-            (spmm-loop 4 ctx bi bd i ka 0 0 0.0 0 nt w s0 off nil cp ci cd acc mark touched))
-           (t (spmm-loop 3 ctx bi bd i ka 0 0 0.0 0 nt w s0 off nil cp ci cd acc mark touched)))
-         (let ((kk (i32-vec-ref (spmmctx-ai ctx) ka)) (bp (spmmctx-bp ctx)))
-           (spmm-loop 2 ctx bi bd i ka (i32-vec-ref bp kk) (i32-vec-ref bp (fx+ kk 1))
-                      (f64-vec-ref (spmmctx-ad ctx) ka) 0 nt w s0 off sorted-p cp ci cd acc mark touched))))
-      ((fx= phase 0)
-       (let ((r0 (spmmctx-r0 ctx)) (r1 (spmmctx-r1 ctx)) (clim (spmmctx-chunk-lim ctx)))
-         (if (fx>= i r1)
-           (let (((cp1 !i32-vec) (i32-vec-set cp (fx- i r0) w)))
-             (if (and (fx> clim 0) (not sorted-p) (fx> w off))
-               (spmm-loop 4 ctx bi bd i 0 0 0 0.0 0 0 w s0 off nil cp1 ci cd acc mark touched)
-               (vec cp1 ci cd w (if (fx> clim 0) t sorted-p))))
-           (spmm-loop 1 ctx bi bd i (i32-vec-ref (spmmctx-ap ctx) i) 0 0 0.0 0 0 w s0 off sorted-p
-                      (i32-vec-set cp (fx- i r0) w) ci cd acc mark touched))))
-      (t
-       (let ((r0 (spmmctx-r0 ctx)) (r1 (spmmctx-r1 ctx)) (ncb (spmmctx-ncb ctx)))
-         (cond
-           ((fx> w off)
-            (let* ((rcnt (fx- i s0))
-                   (base (fx- s0 r0))
-                   (t1 (spmm-t1-slice cp ci cd r0 s0 i off w ncb))
-                   (tp (at t1 0)) (ti (at t1 1)) (td (at t1 2))
-                   (e0 (i32-vec-ref tp 1))
-                   ((ci1 !i32-vec) (spmm-scatter-ci tp ti (spmm-copy-sub cp base (i32-vec-make rcnt 0) 0 rcnt)
-                                                    ci 0 ncb 0 e0))
-                   ((cd1 !f64-vec) (spmm-scatter-cd tp ti td (spmm-copy-sub cp base (i32-vec-make rcnt 0) 0 rcnt)
-                                                    cd 0 ncb 0 e0)))
-              (if (fx>= i r1)
-                (vec cp ci1 cd1 w t)
-                (spmm-loop 3 ctx bi bd i ka 0 0 0.0 0 nt w i w nil cp ci1 cd1 acc mark touched))))
-           ((fx>= i r1) (vec cp ci cd w t))
-           (t
-            (spmm-loop 3 ctx bi bd i ka 0 0 0.0 0 nt w i w nil cp ci cd acc mark touched)))))))
+      ((fx>= k (i32-vec-len cur)) ws)
+      ((fx>= k (i32-vec-ref cur c)) (spmm-cols-by-row cur ws (fx+ c 1) k))
+      (t (let* ((r (i32-vec-ref cur k)) (pos (i32-vec-ref ws r)))
+           (spmm-cols-by-row cur (i32-vec-set (i32-vec-set ws pos c) r (fx+ pos 1)) c (fx+ k 1))))))
+
+  ;; Empty by-column list for the lanes [base, top) of ws: column cursors from the column counts, then the free lanes.
+  (def- spmm-col-cursors ((ws &i32-vec) (ncb i64) (base i64) (top i64)) -> !i32-vec
+    (let ((o (fx+ ncb 1)))
+      (spmm-prefix-sum (spmm-count-keys ws (i32-vec-set (i32-vec-make (fx+ o (fx- top base)) 0) 0 o) base top) 1 ncb)))
+
+  ;; One linear counting pass over rows [i, end) of ws: rows by column, then columns by row.
+  (def- spmm-count-sort ((ws !i32-vec) (ncb i64) (i i64) (end i64)) -> !i32-vec
+    (let* ((base (i32-vec-ref ws i))
+           (cur (spmm-rows-by-col ws (spmm-col-cursors ws ncb base (i32-vec-ref ws end)) end i base)))
+      (spmm-unshift (spmm-cols-by-row cur ws 0 (fx+ ncb 1)) end i base)))
+
+  ;; Sorts the columns of rows [i, end) of ws, by insertion unless a row past 16 lanes is out of order.
+  (def- spmm-sort-chunk ((ws !i32-vec) (ncb i64) (i i64) (end i64)) -> !i32-vec
+    (let ((k (fx+ (i32-vec-ref ws i) 1)))
+      (cond
+        ((fx>= k (i32-vec-ref ws end)) ws)
+        ((and (fx> (fx- (i32-vec-ref ws end) k) 15) (spmm-long-unsorted? ws 16 i end k)) (spmm-count-sort ws ncb i end))
+        (t (spmm-sort-rows ws i end k -1 0)))))
+
+  ;; Values of rows [i, end) for the structure ws into out[k + sh] for each lane k: row sums build up in the all-zero
+  ;; accumulator out[0..ncb), then move to their lanes. Starting from 0.0 instead of the first product can only turn a
+  ;; -0.0 sum into 0.0, and zero sums are dropped later.
+  (def- spmm-values ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec) (bp &i32-vec) (bi &i32-vec) (bd &f64-vec) (ws &i32-vec)
+                     (out !f64-vec) (end i64) (sh i64) (i i64) (ka i64) (kb i64) (kend i64) (av f64) (k i64)) -> !f64-vec
+    (cond
+      ((fx< kb kend)
+       (let ((j (i32-vec-ref bi kb)))
+         (spmm-values ap ai ad bp bi bd ws (f64-vec-set out j (f64+ (f64-vec-ref out j) (f64* av (f64-vec-ref bd kb))))
+                      end sh i ka (fx+ kb 1) kend av k)))
+      ((fx>= i end) out)
+      ((fx< ka (i32-vec-ref ap (fx+ i 1)))
+       (let ((r (i32-vec-ref ai ka)))
+         (spmm-values ap ai ad bp bi bd ws out end sh i (fx+ ka 1) (i32-vec-ref bp r) (i32-vec-ref bp (fx+ r 1))
+                      (f64-vec-ref ad ka) k)))
+      ((fx< k (i32-vec-ref ws (fx+ i 1)))
+       (let ((j (i32-vec-ref ws k)))
+         (spmm-values ap ai ad bp bi bd ws (f64-vec-set (f64-vec-set out (fx+ k sh) (f64-vec-ref out j)) j 0.0)
+                      end sh i ka 0 0 0.0 (fx+ k 1))))
+      (t (spmm-values ap ai ad bp bi bd ws out end sh (fx+ i 1) ka 0 0 0.0 k))))
+
+  ;; The same sweep with a separate all-zero accumulator acc, for widths whose accumulator and values would not fit one
+  ;; vector together.
+  (def- spmm-values-wide ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec) (bp &i32-vec) (bi &i32-vec) (bd &f64-vec) (ws &i32-vec)
+                     (out !f64-vec) (acc !f64-vec) (end i64) (sh i64) (i i64) (ka i64) (kb i64) (kend i64) (av f64) (k i64)) -> !f64-vec
+    (cond
+      ((fx< kb kend)
+       (let ((j (i32-vec-ref bi kb)))
+         (spmm-values-wide ap ai ad bp bi bd ws out (f64-vec-set acc j (f64+ (f64-vec-ref acc j) (f64* av (f64-vec-ref bd kb))))
+                      end sh i ka (fx+ kb 1) kend av k)))
+      ((fx>= i end) out)
+      ((fx< ka (i32-vec-ref ap (fx+ i 1)))
+       (let ((r (i32-vec-ref ai ka)))
+         (spmm-values-wide ap ai ad bp bi bd ws out acc end sh i (fx+ ka 1) (i32-vec-ref bp r) (i32-vec-ref bp (fx+ r 1))
+                      (f64-vec-ref ad ka) k)))
+      ((fx< k (i32-vec-ref ws (fx+ i 1)))
+       (let ((j (i32-vec-ref ws k)))
+         (spmm-values-wide ap ai ad bp bi bd ws (f64-vec-set out (fx+ k sh) (f64-vec-ref acc j)) (f64-vec-set acc j 0.0)
+                      end sh i ka 0 0 0.0 (fx+ k 1))))
+      (t (spmm-values-wide ap ai ad bp bi bd ws out acc end sh (fx+ i 1) ka 0 0 0.0 k))))
+
+  ;; cnt plus the non-zero lanes of v[k..n), stopping at the first non-finite lane (-1) or once past cap (cap + 1).
+  ;; This careful version only settles which came first when a scan found both.
+  (def- spmm-nz-exact ((v &f64-vec) (k i64) (n i64) (cnt i64) (cap i64)) -> i64
+    (if (fx>= k n) cnt
+      (let ((x (f64-vec-ref v k)))
+        (cond
+          ((f64= x 0.0) (spmm-nz-exact v (fx+ k 1) n cnt cap))
+          ((not (f64= (f64- x x) 0.0)) -1)
+          ((fx>= cnt cap) (fx+ cap 1))
+          (t (spmm-nz-exact v (fx+ k 1) n (fx+ cnt 1) cap))))))
+
+  ;; #(cnt + non-zero lanes, non-finite lanes) over v[k..n). Both counts accumulate without a branch per lane,
+  ;; because which sums cancel is exactly what a predictor can't guess.
+  (def- spmm-nz-scan ((v &f64-vec) (k i64) (n i64) (cnt i64) (bad i64)) -> (tuple i64 i64)
+    (if (fx>= k n) (vec cnt bad)
+      (let ((x (f64-vec-ref v k)))
+        (spmm-nz-scan v (fx+ k 1) n (fx+ cnt (if (f64= x 0.0) 0 1)) (fx+ bad (if (f64= (f64- x x) 0.0) 0 1))))))
+
+  ;; cnt plus the non-zero lanes of v[k..n): -1 on a non-finite lane, else cap + 1 once past cap.
+  (def- spmm-nz-finite ((v &f64-vec) (k i64) (n i64) (cnt i64) (cap i64)) -> i64
+    (let* ((o (spmm-nz-scan v k n cnt 0)) (c (at o 0)))
+      (cond ((fx= (at o 1) 0) (if (fx> c cap) (fx+ cap 1) c))
+            ((fx<= c cap) -1)
+            (t (spmm-nz-exact v k n cnt cap)))))
+
+  ;; Fresh structure workspace for chunks of c lanes.
+  (defmacro new-ws (nr ncb c) `(i32-vec-make (fx+ (fx+ (fx+ ,nr 1) ,ncb) ,c) -1))
+
+  ;; Fresh value workspace for c lanes.
+  (defmacro new-vals (ncb c) `(f64-vec-make (if (wide? ,ncb) ,c (fx+ ,ncb ,c)) 0.0))
+
+  ;; Structure of the chunk starting at row i.
+  (def- spmm-chunk-structure ((x SpmmCtx) (ws !i32-vec) (i i64)) -> !i32-vec
+    (let* ((nr (spmmctx-nr x)) (base (fx+ (fx+ nr 1) (spmmctx-ncb x))) (soft (fx- (i32-vec-len ws) (spmmctx-ncb x)))
+           (ap (spmmctx-ap x)))
+      (spmm-symbolic ap (spmmctx-ai x) (spmmctx-bp x) (spmmctx-bi x) (i32-vec-set ws i base) nr soft i
+                     (i32-vec-ref ap i) 0 0 base)))
+
+  ;; Values of the chunk rows [i, end).
+  (def- spmm-chunk-values ((x SpmmCtx) (ws &i32-vec) (vals !f64-vec) (i i64) (end i64)) -> !f64-vec
+    (let* ((ap (spmmctx-ap x)) (ka (i32-vec-ref ap i)) (k (i32-vec-ref ws i)) (sh (spmmctx-sh x)))
+      (if (wide? (spmmctx-ncb x))
+        (spmm-values-wide ap (spmmctx-ai x) (spmmctx-ad x) (spmmctx-bp x) (spmmctx-bi x) (spmmctx-bd x) ws vals
+                          (f64-vec-make (spmmctx-ncb x) 0.0) end sh i ka 0 0 0.0 k)
+        (spmm-values ap (spmmctx-ai x) (spmmctx-ad x) (spmmctx-bp x) (spmmctx-bi x) (spmmctx-bd x) ws vals end sh i ka 0 0 0.0 k))))
+
+  ;; Exact post-cancellation nnz of the strip rows from i, scanning sums in the row and first-touch order of the rows;
+  ;; returns -1 on non-finite overflow, or cap + 1 once the count exceeds cap.
+  (def- spmm-count-exact ((x SpmmCtx) (i i64) (cnt i64) (cap i64) (ws !i32-vec) (vals !f64-vec)) -> i64
+    (if (fx>= i (spmmctx-nr x)) cnt
+      (let* (((ws1 !i32-vec) (spmm-chunk-structure x ws i)) (end (spmm-chunk-end ws1 i (spmmctx-nr x)))
+             ((v1 !f64-vec) (spmm-chunk-values x ws1 vals i end)) (sh (spmmctx-sh x))
+             (c (spmm-nz-finite v1 (fx+ (i32-vec-ref ws1 i) sh) (fx+ (i32-vec-ref ws1 end) sh) cnt cap)))
+        (if (or (fx< c 0) (fx> c cap)) c (spmm-count-exact x end c cap ws1 v1)))))
+
+  ;; Non-zero sums of chunk rows [i, end), compacted in place in one pass over the structural lanes: lane k sits in row
+  ;; i, which ends at rend, its sum is vals[k + sh], and kept lanes go to w and up. Every lane writes to w and only a
+  ;; kept lane advances it, so there's no branch on whether a sum cancelled. A row end lands in ws as the pass leaves
+  ;; the row, while bad counts the non-finite sums, so the chunk needs no separate counting scan either. The plain
+  ;; copies then emit row ends, columns and values whether anything cancelled or not.
+  (def- spmm-kept ((ws !i32-vec) (vals !f64-vec) (sh i64) (i i64) (end i64) (k i64) (rend i64) (w i64) (bad i64))
+      -> (tuple i32-vec f64-vec i64)
+    (if (fx< k rend)
+      (let ((v (f64-vec-ref vals (fx+ k sh))) (col (i32-vec-ref ws k)))
+        (spmm-kept (i32-vec-set ws w col) (f64-vec-set vals (fx+ w sh) v) sh i end (fx+ k 1) rend
+                   (fx+ w (if (f64= v 0.0) 0 1)) (fx+ bad (if (f64= (f64- v v) 0.0) 0 1))))
+      (let* ((i1 (fx+ i 1)) ((ws1 !i32-vec) (i32-vec-set ws i1 w)))
+        (if (fx>= i1 end)
+          (vec ws1 vals bad)
+          (let ((r1 (i32-vec-ref ws1 (fx+ i1 1)))) (spmm-kept ws1 vals sh i1 end k r1 w bad))))))
+
+  ;; Chunk rows [i, end) copied to (cp, ci, cd) from lane w, whose kept lanes are the c lanes from base.
+  (defmacro chunk-copies (cp ci cd ws vals sh i end base w c)
+    `(vec (spmm-rebase ,cp 0 ,ws (fx+ ,i 1) (fx+ ,end 1) ,base ,w) (spmm-icopy ,ci ,w ,ws ,base 0 ,c)
+          (spmm-fcopy ,cd ,w ,vals (fx+ ,base ,sh) 0 ,c)))
+
+  ;; The same compacting pass inside a strip, where every vector stays unique for the chunks after this one. A tuple
+  ;; can't carry that uniqueness back to a caller, so the pass copies its chunk out and hands the vectors to spmm-next.
+  (def- spmm-kept-strip ((x SpmmCtx) (ws !i32-vec) (vals !f64-vec) (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (sh i64)
+                         (i0 i64) (i i64) (end i64) (k i64) (rend i64) (w i64) (bad i64) (cap i64)) -> (tuple i32-vec i32-vec f64-vec i64 bool)
+    (if (fx< k rend)
+      (let ((v (f64-vec-ref vals (fx+ k sh))) (col (i32-vec-ref ws k)))
+        (spmm-kept-strip x (i32-vec-set ws w col) (f64-vec-set vals (fx+ w sh) v) cp ci cd sh i0 i end (fx+ k 1) rend
+                         (fx+ w (if (f64= v 0.0) 0 1)) (fx+ bad (if (f64= (f64- v v) 0.0) 0 1)) cap))
+      (let* ((i1 (fx+ i 1))
+             ((ws1 !i32-vec) (i32-vec-set ws i1 w)))
+        (cond
+          ((fx< i1 end)
+           (let ((r1 (i32-vec-ref ws1 (fx+ i1 1)))) (spmm-kept-strip x ws1 vals cp ci cd sh i0 i1 end k r1 w bad cap)))
+          ((fx> bad 0) (spmm-no-strip 1 nil))
+          (t
+           (let* ((base (i32-vec-ref ws1 i0)) (w0 (i32-vec-ref cp i0)) (c (fx- w base))
+                ((ci0 !i32-vec) (if (fx= (i32-vec-len ci) 0) (i32-vec-make cap 0) ci))
+                ((cd0 !f64-vec) (if (fx= (f64-vec-len cd) 0) (f64-vec-make cap 0.0) cd))
+                ((cp1 !i32-vec) (spmm-rebase cp 0 ws1 (fx+ i0 1) (fx+ end 1) base w0))
+                ((ci1 !i32-vec) (spmm-icopy ci0 w0 ws1 base 0 c))
+                ((cd1 !f64-vec) (spmm-fcopy cd0 w0 vals (fx+ base sh) 0 c)))
+             (spmm-next x end (fx+ w0 c) cp1 ci1 cd1 ws1 vals)))))))
+
+  ;; Strip result once rows before end are in, w lanes of it: computes the next chunk, or finishes at the last row.
+  (def- spmm-next ((x SpmmCtx) (end i64) (w i64) (cp !i32-vec) (ci !i32-vec) (cd !f64-vec)
+                   (ws !i32-vec) (vals !f64-vec)) -> (tuple i32-vec i32-vec f64-vec i64 bool)
+    (if (fx>= end (spmmctx-nr x))
+      (vec cp ci cd w t)
+      (let* (((ws1 !i32-vec) (spmm-chunk-structure x ws end)) (end2 (spmm-chunk-end ws1 end (spmmctx-nr x)))
+             ((ws2 !i32-vec) (spmm-sort-chunk ws1 (spmmctx-ncb x) end end2))
+             ((v2 !f64-vec) (spmm-chunk-values x ws2 vals end end2)))
+        (spmm-append x end end2 cp ci cd ws2 v2 0))))
+
+  ;; Appends chunk rows [i, end) to the strip result and computes the chunks after it. Empty ci/cd mark the first
+  ;; chunk, whose cap result lanes aren't allocated until its sums are known finite.
+  (def- spmm-append ((x SpmmCtx) (i i64) (end i64) (cp !i32-vec) (ci !i32-vec) (cd !f64-vec)
+                     (ws !i32-vec) (vals !f64-vec) (cap i64)) -> (tuple i32-vec i32-vec f64-vec i64 bool)
+    (let* ((base (i32-vec-ref ws i)) (rend (i32-vec-ref ws (fx+ i 1))))
+      (spmm-kept-strip x ws vals cp ci cd (spmmctx-sh x) i i end base rend base 0 cap)))
+
+  ;; Empty strip result of nr rows: finite-p nil reports an overflow instead.
+  (def- spmm-no-strip ((nr i64) (finite-p bool)) -> (tuple i32-vec i32-vec f64-vec i64 bool)
+    (vec (i32-vec-make (fx+ nr 1) 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) 0 finite-p))
+
+  ;; Computes the strip x of at most cap result lanes in chunks of c lanes. The result lanes are allocated only once the
+  ;; first chunk is known finite, and a caller that needs them exact trims the strip when cancellation left it short.
+  (def- spmm-strip ((x SpmmCtx) (cap i64) (c i64)) -> (tuple i32-vec i32-vec f64-vec i64 bool)
+    (let ((nr (spmmctx-nr x)) (ncb (spmmctx-ncb x)))
+      (if (or (fx<= nr 0) (fx<= cap 0)) (spmm-no-strip nr t)
+        (let* (((ws0 !i32-vec) (spmm-chunk-structure x (new-ws nr ncb c) 0)) (end (if (fx>= (i32-vec-ref ws0 nr) 0) nr (spmm-chunk-end ws0 0 nr)))
+               ((ws !i32-vec) (spmm-sort-chunk ws0 ncb 0 end))
+               (lanes (if (fx>= end nr) (fx- (i32-vec-ref ws nr) (i32-vec-ref ws 0)) c))
+               ((vals !f64-vec) (spmm-chunk-values x ws (new-vals ncb lanes) 0 end)))
+          (spmm-append x 0 end (i32-vec-make (fx+ nr 1) 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) ws vals cap)))))
+
+  ;; Strip t of the product x (A rows sb[t]..sb[t + 1]) as its own product; the padding index -1 is an empty strip.
+  (def- spmm-strip-ctx ((x SpmmCtx) (sb i32-vec) (t i64)) -> SpmmCtx
+    (let* ((r0 (if (fx< t 0) 0 (i32-vec-ref sb t))) (n (if (fx< t 0) 0 (fx- (i32-vec-ref sb (fx+ t 1)) r0))))
+      (spmm-ctx (spmm-icopy (i32-vec-make (fx+ n 1) 0) 0 (spmmctx-ap x) r0 0 (fx+ n 1)) (spmmctx-ai x) (spmmctx-ad x)
+                (spmmctx-bp x) (spmmctx-bi x) (spmmctx-bd x) n (spmmctx-ncb x))))
+
+  ;; Structural nnz of the product x, or more than max-nnz once it passes that limit.
+  (def- spmm-structural ((x SpmmCtx) (max-nnz i64)) -> i64
+    (if (fx<= (spmmctx-nr x) 0) 0
+      (spmm-count (spmmctx-ap x) (spmmctx-ai x) (spmmctx-bp x) (spmmctx-bi x) (i32-vec-make (spmmctx-ncb x) -1)
+                  0 (i32-vec-ref (spmmctx-ap x) 0) 0 0 (spmmctx-nr x) 0 max-nnz)))
+
+  ;; Widest gap ptr[k + 1] - ptr[k] over k in [k, n): the longest row of a CSR matrix or the tallest strip.
+  (def- spmm-max-gap ((ptr &i32-vec) (k i64) (n i64) (mx i64)) -> i64
+    (if (fx>= k n) mx
+      (let ((g (fx- (i32-vec-ref ptr (fx+ k 1)) (i32-vec-ref ptr k)))) (spmm-max-gap ptr (fx+ k 1) n (if (fx> g mx) g mx)))))
+
+  ;; Bound min(ncb, longest A row * longest B row) on the structural lanes of one product row.
+  (def- spmm-row-bound ((ap &i32-vec) (bp &i32-vec) (nr i64) (ncb i64)) -> i64
+    (let ((w (fx* (spmm-max-gap ap 0 nr 0) (spmm-max-gap bp 0 (fx- (i32-vec-len bp) 1) 0)))) (if (fx< w ncb) w ncb)))
 
   ;; Exact upper bound on Alien's LOS slab backing bytes for object size totb (payload + 16 B):
   ;; matches rt_w1s_slab_leaf_bytes (power-of-two + 16 KiB up to 8 MiB + 16 KiB) and 2 MiB THP alignment above.
@@ -323,7 +415,7 @@
       (let ((totb (fx+ payload 16)))
         (if (fx>= totb 1048576) (spmm-slab-bytes totb) totb))))
 
-  ;; Allocation-aware worker accumulator backing bytes (acc, mark, touched) for one strip of width ncb.
+  ;; Allocation-aware worker accumulator backing bytes (accumulator plus two i32 lanes per column) for one strip of width ncb.
   (def- spmm-acc-backing ((ncb i64)) -> i64
     (fx+ (spmm-vec-backing (fx* 8 ncb))
          (fxshl (spmm-vec-backing (fx* 4 ncb)) 1)))
@@ -332,59 +424,45 @@
   (def- spmm-work-nl-bytes ((raw i64)) -> i64
     (if (fx<= raw 122880) raw (fxand (fx+ raw 8388607) -8388608)))
 
-  ;; Computes per-strip extra scratch components #(los dec def-w dec-nl nl-w) for (rcnt, cap, ncb):
+  ;; Slab bytes of a vector of totb bytes, 0 below the 1 MiB LOS threshold.
+  (def- spmm-los-bytes ((totb i64)) -> i64 (if (fx>= totb 1048576) (spmm-slab-bytes totb) 0))
+
+  ;; Bytes one worker's row chunks take besides the result: ws, vals, the counting-sort list and the strip's row starts,
+  ;; for chunks of max(spmm-chunk-lanes, mr) lanes. mr is 0 for a structural cap and ncb, any row's width, when cap may be
+  ;; a count after cancellation. Vectors past the LOS threshold also stay in the non-LOS sum up to 1 MiB each, so both
+  ;; sums grow with cap.
+  (def- spmm-scratch-bytes ((rcnt i64) (cap i64) (ncb i64) (mr i64)) -> (tuple i64 i64 i64)
+    (if (fx<= cap 0) (vec 0 0 0)
+      (let* ((c (spmm-chunk-exact cap ncb mr))
+             (ws (fx+ (fx* 4 (fx+ (fx+ rcnt 1) (fx+ ncb c))) 16)) (vs (fx+ (fx* 8 (fx+ ncb c)) 16))
+             (cu (fx+ (fx* 4 (fx+ (fx+ ncb 1) c)) 16)) (ap (fx+ (fx* 4 (fx+ rcnt 1)) 16))
+             (m1 (if (fx< ws 1048576) ws 1048576)) (m2 (if (fx< vs 1048576) vs 1048576)) (m3 (if (fx< cu 1048576) cu 1048576)))
+        (vec (fx+ (fx+ (spmm-los-bytes ws) (spmm-los-bytes vs)) (spmm-los-bytes cu))
+             (fx+ (fx+ (fx+ m1 m2) m3) ap)
+             (fx+ (fx+ (fx+ ws vs) cu) ap)))))
+
+  ;; Computes per-strip extra scratch components #(los dec def-w dec-nl nl-w) for (rcnt, cap, ncb, mr):
   ;; los    = default-allocator result LOS slabs (>= 1 MiB) retained in caller sbin across waves until GC;
   ;; dec    = default-allocator non-LOS result vectors decoded onto caller heap;
   ;; def-w  = default-allocator per-active-worker concurrent backing = worker 8 MiB old-gen block (when non-LOS
-  ;;          worker allocs exceed 120 KiB nursery) + worker LOS scratch (acc/mark/touched/t1 >= 1 MiB) + xf block;
+  ;;          worker allocs exceed 120 KiB nursery) + worker LOS chunk scratch + xf block;
   ;; dec-nl = ALIEN_MAX_HEAP caller-heap decoded strip copy (all result vectors are non-LOS);
   ;; nl-w   = ALIEN_MAX_HEAP per-active-worker concurrent backing = worker 8 MiB old-gen block + full xf block.
-  (def- spmm-strip-metrics ((rcnt i64) (cap i64) (ncb i64)) -> (tuple i64 i64 i64 i64 i64)
+  (def- spmm-strip-metrics ((rcnt i64) (cap i64) (ncb i64) (mr i64)) -> (tuple i64 i64 i64 i64 i64)
     (let* ((cpb (fx+ (fx* 4 (fx+ rcnt 1)) 16))
            (cib (fx+ (fx* 4 cap) 16))
            (cdb (fx+ (fx* 8 cap) 16))
-           (los (fx+ (fx+ (if (fx>= cpb 1048576) (spmm-slab-bytes cpb) 0)
-                          (if (fx>= cib 1048576) (spmm-slab-bytes cib) 0))
-                     (if (fx>= cdb 1048576) (spmm-slab-bytes cdb) 0)))
-           (dec (fx+ (fx+ (if (fx< cpb 1048576) cpb 0)
-                          (if (fx< cib 1048576) cib 0))
-                     (if (fx< cdb 1048576) cdb 0)))
-           (xf-l0 (spmm-xf-bytes (fx+ 64 dec)))
-           (xf-los (fx+ xf-l0 (if (fx>= xf-l0 16777216) 4194304 0)))
+           (los (fx+ (fx+ (spmm-los-bytes cpb) (spmm-los-bytes cib)) (spmm-los-bytes cdb)))
+           (dec (fx+ (fx+ (if (fx< cpb 1048576) cpb 0) (if (fx< cib 1048576) cib 0)) (if (fx< cdb 1048576) cdb 0)))
            (dec-nl (fx+ (fx+ cpb cib) cdb))
-           (xf-n0 (spmm-xf-bytes (fx+ 64 dec-nl)))
-           (xf-nl (fx+ xf-n0 (if (fx>= xf-n0 16777216) 4194304 0)))
-           (ab8 (fx+ (fx* 8 ncb) 16))
-           (ab4 (fx+ (fx* 4 ncb) 16))
-           (acc-los (fx+ (if (fx>= ab8 1048576) (spmm-slab-bytes ab8) 0)
-                         (fxshl (if (fx>= ab4 1048576) (spmm-slab-bytes ab4) 0) 1)))
-           (acc-nl (fx+ (if (fx< ab8 1048576) ab8 0)
-                        (fxshl (if (fx< ab4 1048576) ab4 0) 1)))
-           (dt-cap (if (fx<= cap 0)
-                     0
-                     (let* ((mc (if (fx< cap ncb) cap ncb))
-                            (lim (if (fx> mc 65536) mc 65536)))
-                       (if (fx< cap lim) cap lim))))
-           (dt-p (if (fx<= dt-cap 0) 0 (fx+ (fx* 4 (fx+ ncb 1)) 16)))
-           (dt-i (if (fx<= dt-cap 0) 0 (fx+ (fx* 4 dt-cap) 16)))
-           (dt-d (if (fx<= dt-cap 0) 0 (fx+ (fx* 8 dt-cap) 16)))
-           (dt-los (if (fx<= dt-cap 0)
-                     0
-                     (fx+ (fx+ (if (fx>= dt-p 1048576) (spmm-slab-bytes dt-p) 0)
-                               (if (fx>= dt-i 1048576) (spmm-slab-bytes dt-i) 0))
-                          (if (fx>= dt-d 1048576) (spmm-slab-bytes dt-d) 0))))
-           (dt-nl-def (if (fx<= dt-cap 0)
-                        0
-                        (fx+ (fx+ (fx+ (if (fx< dt-p 1048576) dt-p 0)
-                                       (if (fx< dt-i 1048576) dt-i 0))
-                                  (if (fx< dt-d 1048576) dt-d 0))
-                             (fxshl cpb 1))))
-           (dt-raw (if (fx<= dt-cap 0) 0 (fx+ (fx+ (fx+ dt-p dt-i) dt-d) (fxshl cpb 1))))
-           (work-def-nl (spmm-work-nl-bytes (fx+ (fx+ dec acc-nl) dt-nl-def)))
-           (work-nl (spmm-work-nl-bytes (fx+ (fx+ (fx+ (fx* 20 ncb) 64) dec-nl) dt-raw)))
-           (def-w (fx+ (fx+ (fx+ work-def-nl acc-los) dt-los) xf-los))
-           (nl-w (fx+ work-nl xf-nl)))
+           (sc (spmm-scratch-bytes rcnt cap ncb mr))
+           (def-w (fx+ (fx+ (spmm-work-nl-bytes (fx+ dec (at sc 1))) (at sc 0)) (spmm-xf-peak (fx+ 64 dec))))
+           (nl-w (fx+ (spmm-work-nl-bytes (fx+ (fx+ 64 dec-nl) (at sc 2))) (spmm-xf-peak (fx+ 64 dec-nl)))))
       (vec los dec def-w dec-nl nl-w)))
+
+  ;; Transfer block backing of used bytes plus the 4 MiB growth step past the largest class.
+  (def- spmm-xf-peak ((used i64)) -> i64
+    (let ((x (spmm-xf-bytes used))) (fx+ x (if (fx>= x 16777216) 4194304 0))))
 
   ;; Component-wise maximum of two 5-lane strip metric tuples.
   (def- spmm-metrics-max ((a (tuple i64 i64 i64 i64 i64)) (b (tuple i64 i64 i64 i64 i64)))
@@ -396,10 +474,10 @@
            (if (fx> b3 a3) b3 a3) (if (fx> b4 a4) b4 a4))))
 
   ;; Component-wise monotonic upper bound over all 0 <= c <= est-cap (checks 1 MiB LOS cliffs at 131,069 and 262,139).
-  (def- spmm-strip-metrics-upper ((rcnt i64) (est-cap i64) (ncb i64)) -> (tuple i64 i64 i64 i64 i64)
-    (let* ((m0 (spmm-strip-metrics rcnt est-cap ncb))
-           (m1 (if (fx>= est-cap 131070) (spmm-metrics-max m0 (spmm-strip-metrics rcnt 131069 ncb)) m0)))
-      (if (fx>= est-cap 262140) (spmm-metrics-max m1 (spmm-strip-metrics rcnt 262139 ncb)) m1)))
+  (def- spmm-strip-metrics-upper ((rcnt i64) (est-cap i64) (ncb i64) (mr i64)) -> (tuple i64 i64 i64 i64 i64)
+    (let* ((m0 (spmm-strip-metrics rcnt est-cap ncb mr))
+           (m1 (if (fx>= est-cap 131070) (spmm-metrics-max m0 (spmm-strip-metrics rcnt 131069 ncb mr)) m0)))
+      (if (fx>= est-cap 262140) (spmm-metrics-max m1 (spmm-strip-metrics rcnt 262139 ncb mr)) m1)))
 
   ;; Exact concurrent extra parallel scratch peak for streamed Phase-2 waves (sum-los across all ns strips PLUS
   ;; w active workers and w wave-decoded strips on default allocator, vs w active workers + w decoded on ALIEN_MAX_HEAP).
@@ -444,24 +522,24 @@
   ;; Allocation-aware extra parallel scratch backing bytes for a single strip (rcnt rows, cap entries, ncb cols),
   ;; summing concurrent worker old-gen blocks, LOS slabs, xf blocks, and caller decode on both allocators.
   (def spmm-strip-extra-bytes ((rcnt i64) (cap i64) (ncb i64)) -> i64
-    (let ((m (spmm-strip-metrics rcnt cap ncb)))
+    (let ((m (spmm-strip-metrics rcnt cap ncb ncb)))
       (spmm-peak-stream (at m 0) (at m 1) (at m 2) (at m 3) (at m 4) 1)))
 
   ;; Exact monotonic upper bound on spmm-strip-extra-bytes(rcnt, c, ncb) over all 0 <= c <= est-cap.
   (def spmm-strip-extra-upper ((rcnt i64) (est-cap i64) (ncb i64)) -> i64
-    (let ((m (spmm-strip-metrics-upper rcnt est-cap ncb)))
+    (let ((m (spmm-strip-metrics-upper rcnt est-cap ncb ncb)))
       (spmm-peak-stream (at m 0) (at m 1) (at m 2) (at m 3) (at m 4) 1)))
 
   ;; Exact total extra parallel scratch backing bytes for ns concurrent uniform strips of (rcnt, cap, ncb)
   ;; (sum of active worker 8 MiB old-gen blocks + xf transfer blocks + LOS slabs + caller decode on both allocators).
   (def spmm-strips-total-bytes ((rcnt i64) (cap i64) (ncb i64) (ns i64)) -> i64
-    (let ((m (spmm-strip-metrics rcnt cap ncb)))
+    (let ((m (spmm-strip-metrics rcnt cap ncb ncb)))
       (spmm-peak-stream (fx* ns (at m 0)) (at m 1) (at m 2) (at m 3) (at m 4) ns)))
 
   ;; Exact concurrent extra parallel scratch backing bytes for ns uniform strips run in streamed waves of width w
   ;; (sums all ns retained LOS result slabs concurrently with w active workers' old-gen blocks, xf, and wave decode).
   (def spmm-wave-extra-bytes ((rcnt i64) (cap i64) (ncb i64) (ns i64) (w i64)) -> i64
-    (let ((m (spmm-strip-metrics rcnt cap ncb)))
+    (let ((m (spmm-strip-metrics rcnt cap ncb ncb)))
       (spmm-peak-stream (fx* ns (at m 0)) (at m 1) (at m 2) (at m 3) (at m 4) w)))
 
   ;; Phase-2 extra-scratch admission predicate: true iff exact strip extra backing stays <= 64 MiB.
@@ -485,8 +563,8 @@
            (rc-lo (fx/ nr ns))
            (sw-hi (fx/ (fx+ work (fx- ns 1)) ns))
            (sw-lo (fx/ work ns))
-           (m-hi (spmm-strip-metrics rc-hi (spmm-est-strip-cap rc-hi sw-hi ncb) ncb))
-           (m-lo (spmm-strip-metrics rc-lo (spmm-est-strip-cap rc-lo sw-lo ncb) ncb))
+           (m-hi (spmm-strip-metrics rc-hi (spmm-est-strip-cap rc-hi sw-hi ncb) ncb 0))
+           (m-lo (spmm-strip-metrics rc-lo (spmm-est-strip-cap rc-lo sw-lo ncb) ncb 0))
            (mm (spmm-metrics-max m-hi m-lo))
            (slos (fx* ns (at mm 0)))
            (w (spmm-wave-w-stream slos (at mm 1) (at mm 2) (at mm 3) (at mm 4) ns))
@@ -539,13 +617,6 @@
                  (k2 (if (fx< k1 by-init) k1 by-init)))
             (if (fx< k2 4) 1 (spmm-search-strips 4 (if (fx> k2 36) 36 k2) nr work ncb 1 0)))))))
 
-  ;; Sums multiply-add work of one A row [k, end).
-  (def- spmm-row-work ((ai i32-vec) (bp i32-vec) (k i64) (end i64) (acc i64)) -> i64
-    (if (fx>= k end)
-      acc
-      (let ((j (i32-vec-ref ai k)))
-        (spmm-row-work ai bp (fx+ k 1) end (fx+ acc (fx- (i32-vec-ref bp (fx+ j 1)) (i32-vec-ref bp j)))))))
-
   ;; Computes ns work-balanced SpMM strip bounds sb[0..ns] and prefix work pw[0..ns] in one O(nnza) pass;
   ;; returns empty sb if any single row holds > 75% of total work.
   (def- spmm-strip-bounds ((ap i32-vec) (ai i32-vec) (bp i32-vec) (nr i64)
@@ -580,7 +651,7 @@
                  ((fx<= rcnt 0) 0)
                  ((fx>= (fx/ sw ncb) rcnt) (fx* rcnt ncb))
                  (t sw)))
-             (m (spmm-strip-metrics-upper rcnt ecap ncb))
+             (m (spmm-strip-metrics-upper rcnt ecap ncb 0))
              (dw (at m 2)) (nw (at m 4)))
         (spmm-par-extra-est sb pw (fx+ i 1) ns ncb
                             (fx+ s-los (at m 0)) (fx+ s-dec (at m 1)) (if (fx> dw m-dw) dw m-dw)
@@ -594,7 +665,7 @@
       (let ((w (spmm-wave-w-stream s-los m-dec m-dw m-dnl m-nw ns)))
         (cons (spmm-peak-stream s-los m-dec m-dw m-dnl m-nw w) w))
       (let* ((rcnt (fx- (i32-vec-ref sb (fx+ i 1)) (i32-vec-ref sb i)))
-             (m (spmm-strip-metrics rcnt (vec-ref caps i) ncb))
+             (m (spmm-strip-metrics rcnt (vec-ref caps i) ncb ncb))
              (dc (at m 1)) (dw (at m 2)) (dn (at m 3)) (nw (at m 4)))
         (spmm-par-extra-wave sb caps (fx+ i 1) ns ncb
                              (fx+ s-los (at m 0))
@@ -608,23 +679,6 @@
       ((fx> need 0) (spmm-range-vec i hi (fx- need 1) (cons -1 acc)))
       (t (apply vec (reverse acc)))))
 
-  ;; Runs numeric Gustavson SpMM on rows [r0, r1) with size cap (short-circuits empty or cap <= 0 strips).
-  (def- spmm-strip-numeric ((ap i32-vec) (ai i32-vec) (ad f64-vec) (bp i32-vec) (bi i32-vec) (bd f64-vec)
-                            (r0 i64) (r1 i64) (cap i64) (ncb i64)) -> (tuple i32-vec i32-vec f64-vec i64 bool)
-    (cond
-      ((fx<= r1 r0) (vec (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) 0 t))
-      ((fx<= cap 0) (vec (i32-vec-make (fx+ (fx- r1 r0) 1) 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) 0 t))
-      (t
-       (let* ((ctx (make-spmmctx ap ai ad bp ncb r0 r1 65536))
-              (r (spmm-loop 0 ctx bi bd r0 0 0 0 0.0 0 0 0 r0 0 t
-                            (i32-vec-make (fx+ (fx- r1 r0) 1) 0) (i32-vec-make cap 0) (f64-vec-make cap 0.0)
-                            (f64-vec-make ncb 0.0) (i32-vec-make ncb -1) (i32-vec-make ncb 0)))
-              (w (at r 3))
-              (cd (at r 2)))
-         (if (fx= w 0)
-           (vec (at r 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) 0 (spmm-vec-finite-p cd))
-           (vec (at r 0) (at r 1) cd w (spmm-vec-finite-p cd)))))))
-
   ;; Scans parallel SpMM strip metadata: returns total-w if all finite, else -1 on overflow.
   (def- spmm-scan-parts ((parts (vec (tuple i32-vec i32-vec f64-vec i64 bool)))
                          (i i64) (ns i64) (tw i64)) -> i64
@@ -635,27 +689,15 @@
           (spmm-scan-parts parts (fx+ i 1) ns (fx+ tw (at p 3)))
           -1))))
 
-  ;; Merges parallel SpMM strips into canonical CSR tuple (cp, ci, cd).
-  (def- spmm-merge-parts ((parts (vec (tuple i32-vec i32-vec f64-vec i64 bool)))
-                          (sb i32-vec) (i i64) (ns i64) (off i64) (nr i64)
-                          (cp !i32-vec) (ci !i32-vec) (cd !f64-vec)) -> (tuple i32-vec i32-vec f64-vec)
-    (if (fx>= i ns)
-      (vec (i32-vec-set cp nr off) ci cd)
-      (let* ((p (vec-ref parts i)) (r0 (i32-vec-ref sb i)) (r1 (i32-vec-ref sb (fx+ i 1)))
-             (rcnt (fx- r1 r0)) (w (at p 3)))
-        (spmm-merge-parts parts sb (fx+ i 1) ns (fx+ off w) nr
-          (if (fx> rcnt 0) (spmm-copy-shifted cp r0 (at p 0) off 0 rcnt) cp)
-          (if (fx> w 0) (spmm-i32-prefix-at ci off (at p 1) 0 w) ci)
-          (if (fx> w 0) (spmm-f64-prefix-at cd off (at p 2) 0 w) cd)))))
-
-  ;; Finalizes merged parallel SpMM strips (every row is already canonically sorted in parallel).
+  ;; Merges all ns strips of a single fork into one canonical CSR result (every row is already sorted).
   (def- spmm-finish-par ((parts (vec (tuple i32-vec i32-vec f64-vec i64 bool)))
                         (sb i32-vec) (ns i64) (nr i64)) -> (res/Result (tuple i32-vec i32-vec f64-vec) str)
     (let ((tw (spmm-scan-parts parts 0 ns 0)))
       (if (fx< tw 0)
         (res/Err "sparse: spmm overflow")
-        (res/Ok (spmm-merge-parts parts sb 0 ns 0 nr (i32-vec-make (fx+ nr 1) 0)
-                                  (i32-vec-make tw 0) (f64-vec-make tw 0.0))))))
+        (res/Ok (vec (i32-vec-set (spmm-wave-copy-cp parts sb 0 0 ns 0 (i32-vec-make (fx+ nr 1) 0)) nr tw)
+                     (spmm-wave-copy-ci parts 0 ns 0 (i32-vec-make tw 0))
+                     (spmm-wave-copy-cd parts 0 ns 0 (f64-vec-make tw 0.0)))))))
 
   ;; Sums parallel exact strip counts capped at lim + 1; returns -1 if any strip overflowed.
   (def- spmm-sum-caps ((caps (vec i64)) (i i64) (ns i64) (acc i64) (lim i64)) -> i64
@@ -667,28 +709,19 @@
           ((fx> acc lim) (spmm-sum-caps caps (fx+ i 1) ns acc lim))
           (t (spmm-sum-caps caps (fx+ i 1) ns (fx+ acc c) lim))))))
 
-  ;; Tail-called second transpose pass so spmm-numeric's unsorted (ci, cd) frame is popped before t2 allocates.
-  (def- spmm-finish-dt ((nr i64) (ncb i64) (t1 (tuple i32-vec i32-vec f64-vec)))
-      -> (res/Result (tuple i32-vec i32-vec f64-vec) str)
-    (res/Ok (spmm-transpose-checked ncb nr (at t1 0) (at t1 1) (at t1 2))))
-
-  ;; Sequential Gustavson numeric pass with structural cap (tail-called linear double-transpose for unsorted >32 rows).
-  (def- spmm-numeric ((nr i64) (ncb i64) (ap i32-vec) (ai i32-vec) (ad f64-vec)
-                      (bp i32-vec) (bi i32-vec) (bd f64-vec) (cap i64) (max-nnz i64))
-      -> (res/Result (tuple i32-vec i32-vec f64-vec) str)
+  ;; Sequential SpMM of at most cap result lanes in chunks of c lanes; a result shorter than its vectors is trimmed by
+  ;; merging it as a single strip.
+  (def- spmm-numeric ((x SpmmCtx) (cap i64) (c i64) (max-nnz i64)) -> (res/Result (tuple i32-vec i32-vec f64-vec) str)
     (if (fx> cap max-nnz)
       (res/Err "sparse: spmm result exceeds nnz limit")
-      (let* ((ctx (make-spmmctx ap ai ad bp ncb 0 nr 0))
-             (r (spmm-loop 0 ctx bi bd 0 0 0 0 0.0 0 0 0 0 0 t
-                           (i32-vec-make (fx+ nr 1) 0) (i32-vec-make cap 0) (f64-vec-make cap 0.0)
-                           (f64-vec-make ncb 0.0) (i32-vec-make ncb -1) (i32-vec-make ncb 0)))
-             (w (at r 3))
-             (ci (if (fx= w cap) (at r 1) (spmm-i32-prefix (at r 1) (i32-vec-make w 0) 0 w)))
-             (cd (if (fx= w cap) (at r 2) (spmm-f64-prefix (at r 2) (f64-vec-make w 0.0) 0 w))))
-        (cond
-          ((not (spmm-vec-finite-p cd)) (res/Err "sparse: spmm overflow"))
-          ((at r 4) (res/Ok (vec (at r 0) ci cd)))
-          (t (spmm-finish-dt nr ncb (spmm-transpose-checked nr ncb (at r 0) ci cd)))))))
+      (let ((p (spmm-strip x cap c)) (nr (spmmctx-nr x)))
+        (if (and (at p 4) (fx= (at p 3) (i32-vec-len (at p 1))))
+          (res/Ok (vec (at p 0) (at p 1) (at p 2)))
+          (spmm-finish-par (vec p) (i32-vec-set (i32-vec-make 2 0) 1 nr) 1 nr)))))
+
+  ;; Sequential SpMM sized by the structural count.
+  (def- spmm-numeric-counted ((x SpmmCtx) (max-nnz i64)) -> (res/Result (tuple i32-vec i32-vec f64-vec) str)
+    (let ((cap (spmm-structural x max-nnz))) (spmm-numeric x cap (spmm-chunk-lanes cap (spmmctx-ncb x)) max-nnz)))
 
   ;; Prepends the first cnt elements of i64 vec src onto acc.
   (def- spmm-take-i64s ((src (vec i64)) (i i64) (cnt i64) (acc (list i64))) -> (list i64)
@@ -714,7 +747,7 @@
              (r0 (i32-vec-ref sb sidx))
              (rcnt (fx- (i32-vec-ref sb (fx+ sidx 1)) r0)))
         (spmm-wave-copy-cp wparts sb lo (fx+ i 1) cnt (fx+ off (at p 3))
-                           (if (fx> rcnt 0) (spmm-copy-shifted cp r0 (at p 0) off 0 rcnt) cp)))))
+                           (if (fx> rcnt 0) (spmm-rebase cp r0 (at p 0) 0 rcnt 0 off) cp)))))
 
   ;; Copies wave strip column indices wparts[0..cnt) into unique final ci starting at off.
   (def- spmm-wave-copy-ci ((wparts (vec (tuple i32-vec i32-vec f64-vec i64 bool)))
@@ -723,7 +756,7 @@
       ci
       (let* ((p (vec-ref wparts i)) (w (at p 3)))
         (spmm-wave-copy-ci wparts (fx+ i 1) cnt (fx+ off w)
-                           (if (fx> w 0) (spmm-i32-prefix-at ci off (at p 1) 0 w) ci)))))
+                           (if (fx> w 0) (spmm-icopy ci off (at p 1) 0 0 w) ci)))))
 
   ;; Copies wave strip values wparts[0..cnt) into unique final cd starting at off.
   (def- spmm-wave-copy-cd ((wparts (vec (tuple i32-vec i32-vec f64-vec i64 bool)))
@@ -732,7 +765,7 @@
       cd
       (let* ((p (vec-ref wparts i)) (w (at p 3)))
         (spmm-wave-copy-cd wparts (fx+ i 1) cnt (fx+ off w)
-                           (if (fx> w 0) (spmm-f64-prefix-at cd off (at p 2) 0 w) cd)))))
+                           (if (fx> w 0) (spmm-fcopy cd off (at p 2) 0 0 w) cd)))))
 
   ;; Executes Phase-2 numeric waves k..nwaves-1, streaming each wave in place into exact-sized final (cp, ci, cd)
   ;; and dropping wparts via tail call before the next wave (zero temporary over-allocated output or trim copy).
@@ -760,11 +793,10 @@
       -> (tuple (res/Result (tuple i32-vec i32-vec f64-vec) str) sym i64 i64)
     (let* ((bpair (spmm-strip-bounds ap ai bp nr 0 1 ns 0 work (i32-vec-make (fx+ ns 1) 0) (i64-vec-make (fx+ ns 1) 0)))
            (sb (car bpair))
-           (pw (cdr bpair)))
+           (pw (cdr bpair))
+           (x (spmm-ctx ap ai ad bp bi bd nr ncb)))
       (if (fx= (i32-vec-len sb) 0)
-        (vec (spmm-numeric nr ncb ap ai ad bp bi bd
-                           (spmm-count ap ai bp bi (i32-vec-make ncb -1) 0 0 0 0 nr 0 max-nnz) max-nnz)
-             'seq-dom 1 1)
+        (vec (spmm-numeric-counted x max-nnz) 'seq-dom 1 1)
         (let* ((idxs (spmm-range-vec 0 ns ns nil))
                (est (spmm-par-extra-est sb pw 0 ns ncb 0 0 0 0 0 0))
                (single-fork-p (and (fx<= (at est 2) max-nnz)
@@ -773,25 +805,15 @@
           (if single-fork-p
             (let* ((w1 (at est 1))
                    (fn1 (lambda ((t-idx i64)) -> (tuple i32-vec i32-vec f64-vec i64 bool)
-                          (if (fx< t-idx 0)
-                            (vec (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) 0 t)
-                            (let ((r0 (i32-vec-ref sb t-idx)) (r1 (i32-vec-ref sb (fx+ t-idx 1))))
-                              (if (fx<= r1 r0)
-                                (vec (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) 0 t)
-                                (let ((cap (spmm-count ap ai bp bi (i32-vec-make ncb -1)
-                                                       r0 (i32-vec-ref ap r0) 0 0 r1 0 max-nnz)))
-                                  (spmm-strip-numeric ap ai ad bp bi bd r0 r1 cap ncb)))))))
+                          (let* ((s (spmm-strip-ctx x sb t-idx)) (cap (spmm-structural s max-nnz)))
+                            (spmm-strip s cap (spmm-chunk-lanes cap ncb)))))
                    (parts (pmap-vec fn1 idxs)))
               (vec (spmm-finish-par parts sb ns nr) 'par-1fork ns w1))
-            (let* ((p1-fn (lambda ((t-idx i64)) -> i64
-                            (if (fx< t-idx 0)
-                              0
-                              (let ((r0 (i32-vec-ref sb t-idx)) (r1 (i32-vec-ref sb (fx+ t-idx 1))))
-                                (if (fx<= r1 r0) 0
-                                  (spmm-count-exact 0 (make-spmmctx ap ai ad bp ncb r0 r1 0) bi bd
-                                                    r0 0 0 0 0.0 0 0 0 max-nnz
-                                                    (f64-vec-make ncb 0.0) (i32-vec-make ncb -1) (i32-vec-make ncb 0)))))))
-                   (p1-raw (fx+ (fx* 16 ncb) 48))
+            (let* ((mr (spmm-row-bound ap bp nr ncb))
+                   (p1-fn (lambda ((t-idx i64)) -> i64
+                            (let* ((s (spmm-strip-ctx x sb t-idx)) (n (spmmctx-nr s)))
+                              (if (fx<= n 0) 0 (spmm-count-exact s 0 0 max-nnz (new-ws n ncb mr) (new-vals ncb mr))))))
+                   (p1-raw (fx+ (fx* 12 (fx+ ncb mr)) (fx+ (fx* 8 (spmm-max-gap sb 0 ns 0)) 64)))
                    (p1-w (cond
                            ((fx<= (fx* p1-raw ns) 122880) ns)
                            ((fx<= p1-raw 122880) (if (fx< ns 16) ns 16))
@@ -807,7 +829,8 @@
                 ((fx< tot-cap 0) (vec (res/Err "sparse: spmm overflow") 'par-2phase ns 0))
                 ((fx> tot-cap max-nnz) (vec (res/Err "sparse: spmm result exceeds nnz limit") 'err-nnz ns 0))
                 ((not (spmm-phase2-admit? (car p2w)))
-                 (vec (spmm-numeric nr ncb ap ai ad bp bi bd tot-cap max-nnz) 'seq-p2-fallback 1 1))
+                 (vec (spmm-numeric x tot-cap (spmm-chunk-exact tot-cap ncb mr) max-nnz)
+                      'seq-p2-fallback 1 1))
                 ((fx= tot-cap 0)
                  (vec (res/Ok (vec (i32-vec-make (fx+ nr 1) 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
                       'par-2phase ns 0))
@@ -815,27 +838,44 @@
                  (let* ((w2 (cdr p2w))
                         (nwaves (fx/ (fx+ ns (fx- w2 1)) w2))
                         (fn2 (lambda ((t-idx i64)) -> (tuple i32-vec i32-vec f64-vec i64 bool)
-                               (if (fx< t-idx 0)
-                                 (vec (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) 0 t)
-                                 (spmm-strip-numeric ap ai ad bp bi bd
-                                                     (i32-vec-ref sb t-idx) (i32-vec-ref sb (fx+ t-idx 1))
-                                                     (vec-ref caps t-idx) ncb)))))
+                               (let ((cap (if (fx< t-idx 0) 0 (vec-ref caps t-idx))))
+                                 (spmm-strip (spmm-strip-ctx x sb t-idx) cap (spmm-chunk-exact cap ncb mr))))))
                    (vec (spmm-run-p2-waves fn2 sb 0 nwaves ns nr 0
                                            (i32-vec-make (fx+ nr 1) 0) (i32-vec-make tot-cap 0) (f64-vec-make tot-cap 0.0))
                         'par-2phase ns w2))))))))))
 
-  ;; Dispatches validated CSR SpMM arrays returning #(result mode ns wave-w) from the sole production call site.
+  ;; One-chunk product without the strip bookkeeping: work > 0 bounds the structure, and ncb spare lanes keep every row
+  ;; inside the structure sweep's cheap fit test. (The unreachable self-call keeps one shared copy of this function.)
+  (def- spmm-small ((nr i64) (ncb i64) (ap i32-vec) (ai i32-vec) (ad f64-vec)
+                    (bp i32-vec) (bi i32-vec) (bd f64-vec) (work i64)) -> (res/Result (tuple i32-vec i32-vec f64-vec) str)
+    (let* ((base (fx+ (fx+ nr 1) ncb)) (soft (fx+ base work)) (sh (fx- -1 nr)) (ka (i32-vec-ref ap 0))
+           ((ws0 !i32-vec) (i32-vec-set (i32-vec-make (fx+ soft ncb) -1) 0 base))
+           ((ws !i32-vec) (spmm-sort-chunk (spmm-symbolic ap ai bp bi ws0 nr soft 0 ka 0 0 base) ncb 0 nr))
+           (top (i32-vec-ref ws nr))
+           ((vals !f64-vec) (spmm-values ap ai ad bp bi bd ws (f64-vec-make (fx+ top sh) 0.0) nr sh 0 ka 0 0 0.0 base))
+           (rend (i32-vec-ref ws 1)) (o (spmm-kept ws vals sh 0 nr base rend base 0)) (bad (at o 2))
+           (w (fx- (i32-vec-ref (at o 0) nr) base)))
+      (cond
+        ((fx< bad 0) (at (vec (spmm-small nr ncb ap ai ad bp bi bd work)) 0))
+        ((fx> bad 0) (res/Err "sparse: spmm overflow"))
+        (t (res/Ok (chunk-copies (i32-vec-make (fx+ nr 1) 0) (i32-vec-make w 0) (f64-vec-make w 0.0)
+                                 (at o 0) (at o 1) sh 0 nr base 0 w))))))
+
+  ;; Sequential route: small products skip the counting sweep and the strip bookkeeping.
+  (def- spmm-seq ((nr i64) (ncb i64) (ap i32-vec) (ai i32-vec) (ad f64-vec)
+                  (bp i32-vec) (bi i32-vec) (bd f64-vec) (work i64) (max-nnz i64)) -> (res/Result (tuple i32-vec i32-vec f64-vec) str)
+    (if (and (fx> work 0) (fx> nr 0) (fx<= work 1048576) (fx<= work max-nnz) (not (wide? ncb)))
+      (spmm-small nr ncb ap ai ad bp bi bd work)
+      (spmm-numeric-counted (spmm-ctx ap ai ad bp bi bd nr ncb) max-nnz)))
+
+  ;; Dispatches validated CSR SpMM arrays returning #(result mode ns wave-w); work is their exact multiply-add count.
   (def spmm-run-with-plan ((nr i64) (ncb i64) (ap i32-vec) (ai i32-vec) (ad f64-vec)
                            (bp i32-vec) (bi i32-vec) (bd f64-vec) (work i64) (max-nnz i64))
       -> (tuple (res/Result (tuple i32-vec i32-vec f64-vec) str) sym i64 i64)
     (let ((ns (spmm-choose-strips nr work ncb)))
       (if (fx> ns 1)
         (spmm-par nr ncb ap ai ad bp bi bd work ns max-nnz)
-        (vec (spmm-numeric nr ncb ap ai ad bp bi bd
-                           (if (fx= nr 0) 0
-                             (spmm-count ap ai bp bi (i32-vec-make ncb -1) 0 0 0 0 nr 0 max-nnz))
-                           max-nnz)
-             'seq-gate 1 1))))
+        (vec (spmm-seq nr ncb ap ai ad bp bi bd work max-nnz) 'seq-gate 1 1))))
 
   ;; Dispatches validated CSR SpMM arrays through parallel or sequential Gustavson, returning (cons result mode).
   (def spmm-run-with-mode ((nr i64) (ncb i64) (ap i32-vec) (ai i32-vec) (ad f64-vec)

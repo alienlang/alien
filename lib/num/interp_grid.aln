@@ -127,7 +127,8 @@
   (def- corner-finite-p ((z f64-vec) (zx f64-vec) (zy f64-vec) (zxy f64-vec) (k i64)) -> bool
     (finite4-p (f64-vec-ref z k) (f64-vec-ref zx k) (f64-vec-ref zy k) (f64-vec-ref zxy k)))
 
-  ;; Bicubic Hermite patch value on cell (i, j) with inline unboxed basis weights (zero tuple allocations!).
+  ;; Bicubic Hermite patch value on cell (i, j) with inline unboxed basis weights (zero tuple allocations!). A non-finite
+  ;; nodal field always makes the weighted sum non-finite (0 * Inf is NaN), so the corners are only checked in that case.
   (def- patch ((g Grid2D) (i i64) (j i64) (s f64) (u f64) (hx f64) (hy f64)) -> f64
     (let* ((ny (f64-vec-len (grid2d-y g)))
            (s1 (f64- 1.0 s)) (ss (f64* s s)) (s11 (f64* s1 s1))
@@ -137,12 +138,13 @@
            (vy0 (f64* (f64+ 1.0 (f64* 2.0 u)) u11)) (dy0 (f64* hy (f64* u u11)))
            (vy1 (f64* uu (f64- 3.0 (f64* 2.0 u)))) (dy1 (f64* hy (f64* uu (f64- u 1.0))))
            (k00 (fx+ (fx* i ny) j)) (k01 (fx+ k00 1)) (k10 (fx+ k00 ny)) (k11 (fx+ k10 1))
-           (z (grid2d-z g)) (zx (grid2d-zx g)) (zy (grid2d-zy g)) (zxy (grid2d-zxy g)))
-      (if (and (corner-finite-p z zx zy zxy k00) (corner-finite-p z zx zy zxy k01)
-               (corner-finite-p z zx zy zxy k10) (corner-finite-p z zx zy zxy k11))
-        (f64+ (f64+ (corner z zx zy zxy k00 vx0 dx0 vy0 dy0) (corner z zx zy zxy k01 vx0 dx0 vy1 dy1))
-              (f64+ (corner z zx zy zxy k10 vx1 dx1 vy0 dy0) (corner z zx zy zxy k11 vx1 dx1 vy1 dy1)))
-        (f64/ 0.0 0.0))))
+           (z (grid2d-z g)) (zx (grid2d-zx g)) (zy (grid2d-zy g)) (zxy (grid2d-zxy g))
+           (v (f64+ (f64+ (corner z zx zy zxy k00 vx0 dx0 vy0 dy0) (corner z zx zy zxy k01 vx0 dx0 vy1 dy1))
+                    (f64+ (corner z zx zy zxy k10 vx1 dx1 vy0 dy0) (corner z zx zy zxy k11 vx1 dx1 vy1 dy1)))))
+      (if (or (finite-p v)
+              (and (corner-finite-p z zx zy zxy k00) (corner-finite-p z zx zy zxy k01)
+                   (corner-finite-p z zx zy zxy k10) (corner-finite-p z zx zy zxy k11)))
+        v (f64/ 0.0 0.0))))
 
   ;; Computes normalized cell coordinate (q - a) / (b - a) without overflowing when b - a or q - a exceeds f64 range.
   (def- cell-coord ((a f64) (b f64) (q f64)) -> (values f64 f64)
