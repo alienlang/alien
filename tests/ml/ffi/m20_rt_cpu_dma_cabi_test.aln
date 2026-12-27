@@ -227,9 +227,9 @@
 ;; Checks RL_RECORD_TOKS hb bound: hb = INT32_MAX - 64 (2147483583) is accepted (rc 1), hb = INT32_MAX - 63 (2147483584) and
 ;; INT32_MAX are rejected with ERR_PARSE and "RL bad scalar args", so a wrong op index or a moved bound fails immediately.
 (def- rl-check-rec-toks! ((st int) (dc int)) -> bool (!io !ffi)
-  (let ((cx (alloc! 1 (szof "RtRlCtx") "RtRlCtx")))
+  (let ((cx (alloc! 1 (+ (szof "RtRlCtx") (* 8 16)) "RtRlCtx")))
     (fset! cx "RtRlCtx.mod" 1)
-    (ffi-write-u64 cx (+ (k "RtRlCtx.fn") (* 8 (k "RL_FN_REC_TOKS"))) 1)
+    (ffi-write-u64 cx (+ (szof "RtRlCtx") (* 8 13)) 1) ;; rl_record_toks
     (init-slot! st 3 "DT_I32" 4294967296 0 4294967296)
     (init-slot! st 4 "DT_I32" 4294967296 0 21474836480)
     (init-slot! st 5 "DT_I32" 4 0 38654705664)

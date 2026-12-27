@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved the ANN, HSTU shared-prefix, RecSys quant and RL CUDA verbs of the ML runtime to Typed Alien-S call frames
+  (`ext/ml/rt_cuda_{ann,hstu_prefix,recsys_quant,rl}.h`: 1,514 to 1,083 lines). Leaves name the arguments of each verb,
+  validate the request and queue its driver calls, and C parses tokens, submits the queue and reports errors. Launches,
+  errors, `errno` and FP exception flags match the previous C in
+  `tests/ml/ffi/cuda_leaves/m18_ann_rl_verb_frames_fs_test.aln` (100 cases, all 67 kernels), and host dispatch runs about
+  12% fewer instructions at the median, with no more stack than before.
 - CPU PR1 operators: Conv1d now plans and runs as a one-row Conv2d, 1D padding as a one-row image, and all eight share
   one argument parser. iSTFT buffer offsets and window tables moved to Typed Alien-S. Results are bit-identical.
 - Moved the elastic giant-TBE verbs of the ML runtime (`ETBE_*`, `ext/ml/rt_cuda_elastic_tbe.h`: 1,259 to 1,020 lines) to

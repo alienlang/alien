@@ -1,0 +1,490 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
+;;; tests/ml/ffi/cuda_leaves/m18_ann_rl_verb_frames_fs_test.aln
+;;; Differential test of the ANN, HSTU prefix, RecSys quant and RL verb dispatchers
+;;; (ext/ml/rt_cuda_{ann,hstu_prefix,recsys_quant,rl}.h) and the call-frame leaves behind them
+;;; (w4b_{ann,hstup}_{verb,run}, w4d_{rq,rl}_{verb,run}).
+;;;
+;;; Every case drives a real dispatcher over a recording CUDA driver: module loads, launches with grid, block, shared memory
+;;; and parameter bytes (sized by the kernel's own PTX declaration), memsets and copies, then the reply, error code and text,
+;;; launch count, poison, captured tensors and module state. Each case string is run 400 times with seeded token, tensor and verb
+;;; mutations, warm and cold modules, capture, odd sessions and one failing driver call, then once per argument and integer
+;;; range bound. The digests come from the C dispatchers that these leaves replaced. A mismatch prints the case number: rerun
+;;; the binary as `ann-rl-frames 400 <case>` in both trees and compare the traces.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (check!))
+
+;; Recording CUDA driver.
+(def- driver-src () -> str
+  (string-join
+    (list
+      "/* Differential trace of the ANN, HSTUP, RQ and RL verb dispatchers on a recording CUDA driver. */"
+      "#define main rt_daemon_main"
+      "#include \"alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      "typedef struct { char name[64]; int n; unsigned size[24]; bool used; } FkFn;"
+      "static uint64_t g_h, g_fh; static int g_bad, g_quiet, g_print, g_calls, g_fail;"
+      "static FkFn *g_fns[128]; static int g_nfn; static const char *g_text; static bool g_plain; /* the request is unmodified */"
+      "static int g_null; /* 1: loads succeed with a null module, 2: lookups with a null kernel */"
+      "static void lg(const char *f, ...) {"
+      "  if (g_quiet) return;"
+      "  char b[1024]; va_list ap; va_start(ap, f); int n = vsnprintf(b, sizeof b, f, ap); va_end(ap);"
+      "  if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;"
+      "  for (int i = 0; i < n; ++i) g_h = (g_h ^ (uint8_t)b[i]) * UINT64_C(1099511628211);"
+      "  if (g_print) fwrite(b, 1, (size_t)n, stdout);"
+      "}"
+      "/* Every driver call is numbered; g_fail makes one of them fail. */"
+      "static CUresult step(void) { return ++g_calls == g_fail ? 700 : CUDA_SUCCESS; }"
+      "/* Parameter sizes come from the real kernel declarations in the loaded PTX. */"
+      "static CUresult f_load(CUmodule *m, const void *p, unsigned n, CUjit_option *o, void **v) {"
+      "  (void)n; (void)o; (void)v; g_text = p; lg(\" load\"); *m = (CUmodule)(uintptr_t)(g_null == 1 ? 0 : 0x77); return step();"
+      "}"
+      "static CUresult f_unload(CUmodule m) { lg(\" unload(%p)\", (void *)m); return 0; }"
+      "static CUresult f_getfn(CUfunction *f, CUmodule m, const char *name) {"
+      "  (void)m; if (g_null == 2) { *f = NULL; return step(); }"
+      "  for (int i = 0; i < g_nfn; ++i) if (!strcmp(g_fns[i]->name, name)) { *f = (CUfunction)g_fns[i]; return step(); }"
+      "  char key[96]; snprintf(key, sizeof key, \".entry %s(\", name); const char *p = strstr(g_text, key); assert(p && g_nfn < 128);"
+      "  const char *e = strchr(p + strlen(key), ')'); FkFn *k = calloc(1, sizeof *k); assert(k && e); snprintf(k->name, sizeof k->name, \"%s\", name);"
+      "  for (const char *q = p; (q = strstr(q, \".param \")) && q < e; ++q) { assert(k->n < 24); k->size[k->n++] = strstr(q, \"64 \") == q + 9 ? 8u : 4u; }"
+      "  g_fns[g_nfn++] = k; *f = (CUfunction)k; return step();"
+      "}"
+      "static CUresult f_launch(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **p, void **e) {"
+      "  FkFn *k = (FkFn *)f; assert(k && !e); if (g_plain) k->used = true;"
+      "  lg(\" %s(%u,%u,%u/%u,%u,%u sm=%u s=%p\", k->name, gx, gy, gz, bx, by, bz, sm, (void *)s);"
+      "  for (int i = 0; i < k->n; ++i) { uint64_t v = 0; memcpy(&v, p[i], k->size[i]); lg(\" %\" PRIx64, v); }"
+      "  lg(\")\"); return step();"
+      "}"
+      "static CUresult f_set32(CUdeviceptr d, unsigned v, size_t n, CUstream s) { lg(\" m32(%\" PRIx64 \",%u,%zu,%p)\", (uint64_t)d, v, n, (void *)s); return step(); }"
+      "static CUresult f_copy(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream q) { lg(\" dd(%\" PRIx64 \",%\" PRIx64 \",%zu,%p)\", (uint64_t)d, (uint64_t)s, n, (void *)q); return step(); }"
+      "static CUresult f_attr(int *v, int a, CUdevice d) { (void)d; lg(\" attr(%d)\", a); *v = 8; return step(); }")
+    "\n"))
+
+;; Fresh session and case parser. $f8:4 moves a tensor 4 bytes on, $f8+4 passes it with an element offset, and =1 is the first tensor again.
+(def- runner-src-a () -> str
+  (string-join
+    (list
+      "static RtState *g_st; static uint32_t g_rng; static int g_sweep; /* first case number of the boundary sweep */"
+      "static uint32_t rnd(uint32_t n) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng % n; }"
+      "/* Fresh session per case. */"
+      "static void fresh(void) {"
+      "  RtState *st = g_st; CudaApi *c = &st->cu;"
+      "  memset(&st->cu, 0, sizeof st->cu); memset(&st->cgraphs[1], 0, sizeof st->cgraphs[1]);"
+      "  st->is_cuda = c->loaded = true; st->poisoned = false; st->cuda_launches = 0; strcpy(st->sm_arch, \"sm_80\");"
+      "  c->stream = (CUstream)(uintptr_t)0x30; c->cuModuleLoadDataEx = f_load; c->cuModuleUnload = f_unload; c->cuModuleGetFunction = f_getfn;"
+      "  c->cuLaunchKernel = f_launch; c->cuMemsetD32Async = f_set32; c->cuMemcpyDtoDAsync_v2 = f_copy; c->cuDeviceGetAttribute = f_attr;"
+      "}"
+      "static char g_tok[64][40]; static char *g_toks[64]; static int g_nt, g_ns;"
+      "static void build(const char *c) {"
+      "  char b[512]; snprintf(b, sizeof b, \"%s\", c); g_nt = 2; g_ns = 0; strcpy(g_tok[0], \"V1\"); strcpy(g_tok[1], \"1\");"
+      "  for (char *sv = NULL, *t = strtok_r(b, \" \", &sv); t; t = strtok_r(NULL, \" \", &sv)) {"
+      "    if (*t == '$') {"
+      "      RtSlot *s = &g_st->slots[++g_ns]; memset(s, 0, sizeof *s); s->in_use = s->is_cuda = true; s->gen = 1; s->numel = atoll(t + 2);"
+      "      s->dtype = t[1] == 'f' ? DT_F32 : t[1] == 'b' ? DT_BF16 : t[1] == 'i' ? DT_I32 : t[1] == 'w' ? DT_U32 : t[1] == 'l' ? DT_I64 : DT_U8;"
+      "      s->nbytes = s->alloc_bytes = (size_t)s->numel * rt_dtype_size(s->dtype); s->dev_ptr = (UINT64_C(1) << 58) / 16 * (unsigned)g_ns; if (strchr(t, ':')) s->dev_ptr += (unsigned)atoi(strchr(t, ':') + 1);"
+      "      snprintf(g_tok[g_nt++], 40, \"%\" PRIu64 \"%s\", rt_make_handle(g_ns, 1), strchr(t, '+') ? strchr(t, '+') : \"\");"
+      "    } else if (*t == '=') snprintf(g_tok[g_nt++], 40, \"%\" PRIu64, rt_make_handle(atoi(t + 1), 1));"
+      "    else snprintf(g_tok[g_nt++], 40, \"%s\", t);"
+      "  }"
+      "  for (int i = 0; i < 64; ++i) g_toks[i] = g_tok[i];"
+      "}")
+    "\n"))
+
+;; Mutations and the case runner.
+(def- runner-src-b () -> str
+  (string-join
+    (list
+      "static const char *const k_edge[] = {\"0\", \"1\", \"-1\", \"2147483647\", \"2147483648\", \"-2147483649\", \"9223372036854775807\", \"9223372036854775808\", \"abc\", \"\", \"1e39\", \"1e300\", \"nan\", \"inf\", \"-inf\", \"-0.0\", \"1e-46\","
+      "  \"2.36e38\", \"-1e-9\", \"0.5\", \"2\", \"3\", \"7\", \"8\", \"16\", \"31\", \"64\", \"65535\", \"65536\", \"1.5x\", \" 1\", \"+1\", \"16777217\", \"9\", \"0x10\", \"1024\", \"none\", \"f32\", \"bf16\", \"f16\", \"1+\", \"+\", \"5+3\", \"0+1\", \"00\", \"1e-310\", \"18446744073709551615\", \"18446744073709551616\"};"
+      "/* Both sides of every integer range the verbs accept. */"
+      "static const int64_t k_bound[] = {-2147483649, INT32_MIN, -1, 0, 1, 2, 3, 4, 5, 7, 8, 9, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, 2048, 2049, 4095, 4096, 4097, 8191, 8192, 8193, 65535, 65536, 65537,"
+      "  1048576, 1048577, 1073741823, 1073741824, 2147418112, 2147418113, 2147482623, 2147482624, 2147483391, 2147483392, 2147483583, 2147483584, 2147483616, 2147483617, INT32_MAX, INT64_C(1) << 31, INT64_C(1) << 32, INT64_MAX - 255, INT64_MAX};"
+      "enum { N_BOUND = sizeof k_bound / sizeof *k_bound };"
+      "static void mutate(void) {"
+      "  uint32_t k = rnd(12);"
+      "  if (k < 7 && g_nt > 3) {"
+      "    char *t = g_tok[3 + rnd((uint32_t)g_nt - 3)]; const uint32_t e = rnd(sizeof k_edge / sizeof *k_edge), i = rnd((uint32_t)g_ns + 1u), stale = rnd(8), off = rnd(6);"
+      "    if (k < 5 || !i) snprintf(t, 40, \"%s\", k_edge[e]);"
+      "    else snprintf(t, 40, \"%\" PRIu64 \"%s\", rt_make_handle((int)i, stale ? 1 : 2), off < 4 ? \"\" : off < 5 ? \"+8\" : \"+1\");"
+      "  } else if (k < 11 && g_ns) {"
+      "    RtSlot *s = &g_st->slots[1 + rnd((uint32_t)g_ns)];"
+      "    switch (rnd(12)) {"
+      "      case 0: s->dtype = (RtDtype)(int[]){DT_F32, DT_BF16, DT_I32, DT_I64, DT_U8, DT_U32}[rnd(6)]; break;"
+      "      case 1: s->numel += rnd(2) ? 1 : -1; break;"
+      "      case 2: s->numel /= 2; break;"
+      "      case 3: s->numel = (int64_t)((uint64_t)s->numel * 2u); s->nbytes *= 2; break;"
+      "      case 4: s->nbytes -= s->nbytes ? 1 : 0; break;"
+      "      case 5: s->dev_ptr += 1u << rnd(5); break;"
+      "      case 6: s->dev_ptr = rnd(3) ? g_st->slots[1 + rnd((uint32_t)g_ns)].dev_ptr : 0; break;"
+      "      case 7: s->is_cuda = false; break;"
+      "      case 8: s->numel = -1; break;"
+      "      case 9: s->in_use = false; break;"
+      "      case 10: s->alloc_bytes = rnd(2) ? s->nbytes * 2 : UINT64_C(1) << 57; break;"
+      "      default: s->numel = (int64_t)((uint64_t)s->numel * 1024u); s->nbytes *= 1024; break;"
+      "    }"
+      "  } else if (rnd(3) == 0) { /* corrupt, truncate or extend the verb after its family prefix */"
+      "    char *v = g_tok[2]; const size_t n = strlen(v), pre = strcspn(v, \"_\") + 1u; const size_t at = pre + rnd((uint32_t)(n - pre) + 1u);"
+      "    if (at >= n) { v[n] = \"XD_\"[rnd(3)]; v[n + 1] = '\\0'; } else v[at] = rnd(2) ? '\\0' : \"_XFBD32\"[rnd(7)];"
+      "  } else g_nt += rnd(2) ? 1 : g_nt > 3 ? -1 : 0;"
+      "}"
+      "static int dispatch(char *pay, size_t pn, char *ec, char *eb, size_t en) {"
+      "  int r = rt_cuda_ann_try_dispatch(g_st, g_tok[2], g_toks, g_nt, pay, pn, ec, eb, en);"
+      "  if (!r) r = rt_cuda_hstup_try_dispatch(g_st, g_tok[2], g_toks, g_nt, pay, pn, ec, eb, en);"
+      "  if (!r) r = rt_cuda_rq_try_dispatch(g_st, g_tok[2], g_toks, g_nt, pay, pn, ec, eb, en);"
+      "  return r ? r : rt_cuda_rl_try_dispatch(g_st, g_tok[2], g_toks, g_nt, ec, eb, en);"
+      "}"
+      "/* Loads the module of the request's family. */"
+      "static void warm_up(char f) {"
+      "  char pay[64], ec[64], eb[256]; g_quiet = 1; g_fail = 0; build(f == 'A' ? \"ANN_PREPARE\" : f == 'H' ? \"HSTUP_PREPARE\" : f == 'Q' ? \"RQ_PREPARE\" : \"RL_WARMUP\");"
+      "  assert(dispatch(pay, sizeof pay, ec, eb, sizeof eb) == 1); g_quiet = 0;"
+      "}"
+      "/* FP exception flags as the same bits on every host. */"
+      "static int fp_flags(void) {"
+      "  const int e = fetestexcept(FE_ALL_EXCEPT);"
+      "  return (e & FE_INVALID ? 1 : 0) | (e & FE_DIVBYZERO ? 2 : 0) | (e & FE_OVERFLOW ? 4 : 0) | (e & FE_UNDERFLOW ? 8 : 0) | (e & FE_INEXACT ? 16 : 0);"
+      "}"
+      "/* Frees the module state, sometimes in a stuck capture or a poisoned session. */"
+      "static void drop_state(int how) {"
+      "  RtState *st = g_st; const uint64_t held = g_cublas_stuck_total; st->is_cuda = st->cu.loaded = true; st->cu.is_mock = false;"
+      "  st->cu.is_capturing = how == 1; st->cu.capture_stuck = how == 2; st->poisoned = how == 3; if (how == 4) st->cu.loaded = false;"
+      "  if (st->cu.rq_teardown) st->cu.rq_teardown(st);"
+      "  if (st->cu.rl_teardown) st->cu.rl_teardown(st);"
+      "  assert(!st->cu.rq_state && !st->cu.rl_ctx && !st->cu.rq_teardown && !st->cu.rl_teardown); lg(\" held=%d\\n\", (int)(g_cublas_stuck_total - held));"
+      "}"
+      "/* One case: optional warm module load, mutations, session state, capture and one injected driver failure. The first two"
+      " * runs keep the request as it is, cold then warm. */"
+      "static void run_case(const char *c, int i) {"
+      "  char pay[256], ec[64] = \"\", eb[256] = \"KEEP\"; RtState *st = g_st; const char f = c[0] == 'R' ? c[1] : c[0]; fresh();"
+      "  const bool sweep = i >= g_sweep, warm = sweep || (i > 0 && rnd(8) != 0), cap = i > 1 && !sweep && rnd(warm ? 4 : 16) == 0;"
+      "  st->comp_epoch = 7; if (warm) warm_up(f); build(c); strcpy(pay, \"P\"); st->cuda_launches = 0;"
+      "  if (sweep) snprintf(g_tok[3 + (i - g_sweep) / N_BOUND], 40, \"%\" PRId64, k_bound[(i - g_sweep) % N_BOUND]);"
+      "  else if (i > 1) for (uint32_t m = rnd(3); m; --m) mutate();"
+      "  const int odd = i > 1 && !sweep && rnd(12) == 0 ? 1 + (int)rnd(7) : 0;"
+      "  if (odd == 1) strcpy(st->sm_arch, \"sm_75\"); else if (odd == 2) st->cu.is_mock = true; else if (odd == 3) st->cu.loaded = false; else if (odd == 4) st->is_cuda = false;"
+      "  else if (odd == 5) { if (f == 'A') st->cu.cuMemcpyDtoDAsync_v2 = NULL; else if (f == 'L' && !warm) st->cu.cuLaunchKernel = NULL; } else if (odd == 6) st->cu.cuDeviceGetAttribute = NULL; else if (odd == 7) strcpy(st->sm_arch, \"x_80\");"
+      "  st->cu.is_capturing = cap; st->cu.capturing_gid = 1; st->cgraphs[1].in_use = cap; g_calls = 0; g_fail = i > 1 && !sweep && rnd(4) == 0 ? 1 + (int)rnd(warm ? 9 : 30) : 0;"
+      "  lg(\"%s\", g_tok[2]); for (int t = 3; t < g_nt; ++t) lg(\" %s\", g_tok[t]);"
+      "  lg(\" [w%d c%d o%d f%d] ->\", warm, cap, odd, g_fail);"
+      "  g_plain = i < 2; errno = 0; feclearexcept(FE_ALL_EXCEPT);"
+      "  const int r = dispatch(pay, sizeof pay, ec, eb, sizeof eb), en = errno, fx = fp_flags(); g_plain = false;"
+      "  g_fh = (g_fh ^ (uint64_t)(unsigned)(en * 32 + fx)) * UINT64_C(1099511628211); if (g_print) printf(\" e%d x%d\", en, fx);"
+      "  lg(\" => %d %s|%s|%s n=%\" PRIu64 \" p%d F%d m%d%d%d%d\", r, ec, eb, pay, (uint64_t)st->cuda_launches, st->poisoned, st->cgraphs[1].failed_capture, !!st->cu.ann_mod, !!st->cu.hstup_mod, !!st->cu.rq_state, !!st->cu.rl_ctx);"
+      "  for (int k = 1; k <= g_ns; ++k) lg(\" %d\", (int)st->slots[k].last_use_epoch);"
+      "  RtCudaGraph *cg = &st->cgraphs[1]; for (int k = 1; k <= g_ns; ++k) for (size_t j = 0; j < cg->n_flash_handles; ++j) if (cg->flash_handles[j] == rt_make_handle(k, 1)) { lg(\" h%d\", k); break; } /* a set: old C added some twice */"
+      "  free(cg->flash_handles); cg->flash_handles = NULL; drop_state(i > 1 ? (int)rnd(8) : 0);"
+      "}")
+    "\n"))
+
+;; Direct leaf checks: verb contracts, cut frames, ops that do not exist, unreadable pages and launched kernels.
+(def- checks-src () -> str
+  (string-join
+    (list
+      "/* Every kernel of the loaded modules ran for some valid request. */"
+      "static void test_launched(void) {"
+      "  for (int i = 0; i < g_nfn; ++i) if (!g_fns[i]->used) { fprintf(stderr, \"kernel %s: never launched\\n\", g_fns[i]->name); g_bad = 1; }"
+      "  assert(!g_bad && g_nfn == RT_ANN_NFN + RT_HSTUP_FN_COUNT + RT_RQ_FN_COUNT + RL_FN_COUNT);"
+      "}"
+      "/* A driver that reports success with a null handle: the load fails with code 0 and keeps no state, and the next one works. */"
+      "static void test_null(void) {"
+      "  static const struct { const char *verb; int mode, calls; const char *err; } t[] = {"
+      "    {\"ANN_PREPARE\", 1, 1, \"cuModuleLoadDataEx(ann) failed: 0\"}, {\"HSTUP_PREPARE\", 1, 1, \"cuModuleLoadDataEx(RT_HSTUP_PTX) failed (0)\"},"
+      "    {\"HSTUP_PREPARE\", 2, 2, \"cuModuleGetFunction(hstup_layernorm_f32) failed (0)\"},"
+      "    {\"RQ_PREPARE\", 1, 2, \"RT_RQ_PTX module load failed: 0\"}, {\"RL_WARMUP\", 1, 1, \"RL cuModuleLoadData failed: 0\"}};"
+      "  for (size_t i = 0; i < sizeof t / sizeof *t; ++i) {"
+      "    char pay[64], ec[64] = \"\", eb[256] = \"\"; fresh(); build(t[i].verb); g_calls = g_fail = 0; g_null = t[i].mode;"
+      "    const int r = dispatch(pay, sizeof pay, ec, eb, sizeof eb); g_null = 0;"
+      "    if (r != -1 || strcmp(ec, \"ERR_CUDA\") || strcmp(eb, t[i].err) || g_calls != t[i].calls || g_st->cu.ann_mod || g_st->cu.hstup_mod || g_st->cu.rq_state || g_st->cu.rl_ctx) {"
+      "      fprintf(stderr, \"%s with null handle %d: got %d %s|%s after %d calls\\n\", t[i].verb, t[i].mode, r, ec, eb, g_calls); g_bad = 1; fflush(NULL);"
+      "    } else assert(dispatch(pay, sizeof pay, ec, eb, sizeof eb) == 1);"
+      "    drop_state(0);"
+      "  }"
+      "}"
+      "/* Replies and errors for buffers of 0, 1, 2, 3, 7, 8 and 9 bytes, one byte short and exact: the full text, cut like snprintf, and"
+      " * no byte outside. Every family has always written the empty reply before anything else, whatever the size. */"
+      "static void test_caps(void) {"
+      "  static const char *const extra[] = {\"ANN_NOPE\", \"HSTUP_NOPE\", \"RQ_NOPE\", \"RL_NOPE\"}; const int nc = (int)(sizeof k_cases / sizeof *k_cases); unsigned seen = 0;"
+      "  for (int c = 0; c < nc + 4; ++c) for (int v = 0; v < 10; ++v) {"
+      "    const char *req = c < nc ? k_cases[c] : extra[c - nc]; const char f = req[0] == 'R' ? req[1] : req[0]; char full[2][512], ec0[64]; int r0 = 0;"
+      "    for (int k = -1; k < 9; ++k) for (int which = 0; which < 2; ++which) {"
+      "      char buf[2][512], ec[64] = \"\"; memset(buf, 0xA5, sizeof buf); fresh(); if (v != 1 && v < 7) warm_up(f); build(req);"
+      "      if (v == 2) strcpy(g_tok[g_nt++], \"7\"); else if (v == 3 && g_nt > 3) strcpy(g_tok[g_nt - 1], \"1.5x\"); else if (v == 4 && g_nt > 3) strcpy(g_tok[3], \"999\"); else if (v == 5) g_st->slots[1].numel = 0;"
+      "      else if (v == 6) { strcpy(g_st->sm_arch, \"sm_75\"); g_st->cu.is_mock = true; } else if (v == 9) { g_st->cu.is_capturing = g_st->cgraphs[1].in_use = true; g_st->cu.capturing_gid = 1; }"
+      "      g_calls = 0; g_fail = v == 0 ? 0 : v == 7 ? 2 : v == 8 ? 4 : v == 1 ? 1 : 0; g_quiet = 1;"
+      "      const size_t len = k < 0 ? 0 : strlen(full[which]), cap = k < 0 ? 512 : k < 7 ? (size_t[]){0, 1, 2, 3, 7, 8, 9}[k] : len + (size_t)(k - 7);"
+      "      const int r = dispatch(buf[0], k >= 0 && which == 0 ? cap : 512, ec, buf[1], k >= 0 && which == 1 ? cap : 512); g_fail = 0;"
+      "      free(g_st->cgraphs[1].flash_handles); g_st->cgraphs[1].flash_handles = NULL; drop_state(0); g_quiet = 0;"
+      "      if (k < 0) { r0 = r; strcpy(ec0, ec); for (int b = 0; b < 2; ++b) { full[b][0] = '\\0'; if ((uint8_t)buf[b][0] != 0xA5) snprintf(full[b], 512, \"%s\", buf[b]); } seen |= 1u << (r < 0 ? v : 10 + (full[0][0] != 0)); continue; }"
+      "      char want[512]; memset(want, 0xA5, sizeof want); const bool touched = full[which][0] != 0;"
+      "      if (touched) snprintf(want, cap, \"%s\", full[which]);"
+      "      if (which == 0 && (f != 'L') && (uint8_t)buf[0][0] != 0xA5 && !(touched && cap > 0)) want[0] = '\\0';"
+      "      if (r != r0 || strcmp(ec, ec0) || (uint8_t)buf[0][511] != 0xA5 || memcmp(buf[which] + (cap ? cap : which == 0), want + (cap ? cap : which == 0), 512 - (cap ? cap : which == 0)) || (touched && cap && strcmp(buf[which], want))) {"
+      "        fprintf(stderr, \"%s variant %d %s cap %zu: got %d %s\\n\", req, v, which ? \"error\" : \"reply\", cap, r, ec); g_bad = 1; fflush(NULL);"
+      "      }"
+      "    }"
+      "  }"
+      "  assert((seen & 0x3fe) == 0x3fe && (seen & 0xc00) == 0xc00); /* every kind of refusal, and accepted requests with and without a reply */"
+      "}"
+      "/* Copies n bytes so that they end at an unreadable page. */"
+      "static uint8_t *at_guard(uint8_t *map, const void *p, size_t n) { uint8_t *q = map + 4096 - n; memcpy(q, p, n); return q; }"
+      "typedef int64_t (*VerbFn)(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "static const VerbFn k_verb[4] = {w4b_ann_verb, w4b_hstup_verb, w4d_rq_verb, w4d_rl_verb};"
+      "/* Contracts: exact names only, nothing written for others, and argument kinds that fill nargs. */"
+      "static void test_verbs(uint8_t *m0, uint8_t *m1) {"
+      "  unsigned seen[4] = {0};"
+      "  for (size_t c = 0; c < sizeof k_cases / sizeof *k_cases; ++c) for (size_t n = strcspn(k_cases[c], \" \") + 1, full = n - 1; n-- > 0;) for (int f = 0; f < 4; ++f) {"
+      "    RtVfVerb none; memset(&none, 0xaa, sizeof none); const uint8_t *v = at_guard(m0, k_cases[c], n); uint8_t *o = at_guard(m1, &none, sizeof none);"
+      "    const int64_t op = k_verb[f](v, (int64_t)n, o, sizeof none); const char d = k_cases[c][0] == 'R' ? k_cases[c][1] : k_cases[c][0];"
+      "    if (op < 0) { assert(op == -1 && !memcmp(o, &none, sizeof none) && (n != full || d != \"AHQL\"[f] || !strcmp(k_cases[c], \"RQ_PREPARE\") || !strcmp(k_cases[c], \"RL_WARMUP\"))); continue; }"
+      "    RtVfVerb r; memcpy(&r, o, sizeof r); int na = 0, ns = 0; assert(n == full && d == \"AHQL\"[f] && op < 32); seen[f] |= 1u << op;"
+      "    for (; na < 32; ++na) { const unsigned k = (unsigned)((na < 16 ? r.lo >> 4 * na : r.hi >> (4 * na - 64)) & 15u); if (!k) break; ns += k <= RT_VF_OFF; }"
+      "    assert(ns == r.nslots && na + (f == 1 ? r.aux : f == 0 && op == 16) == r.nargs); /* the seed of op 16 is parsed first */ assert(k_verb[f](v, (int64_t)n, o + 1, sizeof none - 1) == -1 && k_verb[f](v, -1, o, sizeof none) == -1);"
+      "    assert(k_verb[f](NULL, (int64_t)n, o, sizeof none) == -1 && k_verb[f](v, (int64_t)n, NULL, sizeof none) == -1);"
+      "  }"
+      "  assert(seen[0] == 0x1ffff && seen[1] == 0x7fff && seen[2] == 0x1ff && seen[3] == 0x3fff);"
+      "}"
+      "/* Runs the leaf of family f on a frame whose three parts end at unreadable pages, with a part cut by one byte (1 to 3) or null at its full length (4 to 6). Returns its code. */"
+      "static int64_t run_frame(int f, uint8_t *const m[3], const void *req, const void *slots, int cut, uint8_t **out) {"
+      "  const int64_t rl = (int64_t[]){sizeof(W4bAnnReq), sizeof(W4bHstupReq), sizeof(W4dRqReq), sizeof(W4dRlReq)}[f] - (cut == 1), sl = (int64_t)(f == 2 ? sizeof(((RtRqFrame *)0)->slots) : sizeof(((RtRlFrame *)0)->slots)) - (cut == 2);"
+      "  const int64_t ol = (int64_t[]){RT_ANN_FRAME(*(const uint32_t *)req == 13 ? 8 : 2) - offsetof(RtAnnFrame, plan), sizeof(RtHstupFrame) - offsetof(RtHstupFrame, plan), sizeof(RtRqFrame) - offsetof(RtRqFrame, plan), sizeof(RtRlFrame) - offsetof(RtRlFrame, plan)}[f] - (cut == 3);"
+      "  static uint8_t zero[1024]; uint8_t *r = at_guard(m[0], req, (size_t)rl), *s = at_guard(m[1], slots, (size_t)sl), *o = *out = at_guard(m[2], zero, (size_t)ol);"
+      "  if (cut == 4) r = NULL;"
+      "  if (cut == 5) s = NULL;"
+      "  if (cut == 6) o = NULL;"
+      "  if (f == 0) return w4b_ann_run(r, rl, o, ol);"
+      "  if (f == 1) return w4b_hstup_run(r, rl, o, ol);"
+      "  if (f == 2) return w4d_rq_run(r, rl, s, sl, o, ol);"
+      "  return w4d_rl_run(r, rl, s, sl, o, ol);"
+      "}"
+      "/* Every accepted request fails closed with a cut or null buffer or an op that does not exist, and random operands stay in bounds. */"
+      "static void test_frames(void) {"
+      "  uint8_t *m[3]; int passed = 0; static uint64_t raw[256], sl[64]; static union { RtAnnFrame a; uint8_t room[RT_ANN_FRAME(8)]; RtHstupFrame h; RtRqFrame q; RtRlFrame l; } u;"
+      "  for (int i = 0; i < 3; ++i) { m[i] = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0); assert(m[i] != MAP_FAILED && mprotect(m[i] + 4096, 4096, PROT_NONE) == 0); }"
+      "  test_verbs(m[0], m[1]);"
+      "  for (size_t c = 0; c < sizeof k_cases / sizeof *k_cases; ++c) {"
+      "    fresh(); build(k_cases[c]); memset(&u, 0, sizeof u); RtVfVerb v; const char d = g_tok[2][0] == 'R' ? g_tok[2][1] : g_tok[2][0]; const int f = d == 'A' ? 0 : d == 'H' ? 1 : d == 'Q' ? 2 : 3;"
+      "    const int64_t op = k_verb[f]((const uint8_t *)g_tok[2], (int64_t)strlen(g_tok[2]), (uint8_t *)&v, sizeof v); if (op < 0 || v.nargs == 0) continue;"
+      "    int bad = 0; const void *req = &u, *slots = &u; uint8_t *o; char **a = g_toks + 3;"
+      "    if (f == 0) { u.a.req.op = (uint32_t)op; bad = rt_vf_args(g_st, a, &v, rt_ann_slot, u.a.req.slots, sizeof(W4bAnnSlot), u.a.req.p, &u.a.req.f0); }"
+      "    else if (f == 1) { u.h.req.op = (uint32_t)op; bad = rt_vf_args(g_st, a, &v, rt_hstup_slot, u.h.req.slots, sizeof(W4bHstupSlot), u.h.req.p, &u.h.req.f0); if (v.aux) bad |= !rt_hstup_parse_dt(a[v.nargs - v.aux], &u.h.req.dt0); if (v.aux == 2) bad |= !rt_hstup_parse_dt(a[v.nargs - 1], &u.h.req.dt1); }"
+      "    else if (f == 2) { u.q.req.op = (uint64_t)op; u.q.req.nslots = v.nslots; slots = u.q.slots; bad = rt_vf_args(g_st, a, &v, rt_rq_slot, u.q.slots, sizeof(W4dRqSlot), u.q.req.p, &u.q.req.f0); }"
+      "    else { u.l.req.op = (uint64_t)op; u.l.req.nslots = v.nslots; slots = u.l.slots; bad = rt_vf_args(g_st, a, &v, rt_rl_slot, u.l.slots, sizeof(W4dRlSlot), u.l.req.p, u.l.req.f); }"
+      "    assert(!bad); if (run_frame(f, m, req, slots, 0, &o) != 0) continue;"
+      "    ++passed; for (int cut = 1; cut < 7; ++cut) if (cut % 3 != 2 || f > 1) assert(run_frame(f, m, req, slots, cut, &o) < 0);"
+      "    for (int64_t x = 17; x < 20; ++x) { if (f < 2) { const uint32_t w = (uint32_t)x; memcpy(&u, &w, 4); } else memcpy(&u, &x, 8); assert(run_frame(f, m, req, slots, 0, &o) < 0); }"
+      "  }"
+      "  assert(passed > 70);"
+      "  for (int i = 0; i < 40000; ++i) { /* mostly small operands, so that some requests pass */"
+      "    for (size_t k = 0; k < 256; ++k) raw[k] = rnd(4) ? rnd(3) * 8u : (uint64_t)rnd(1u << 30) << rnd(34);"
+      "    for (size_t k = 0; k < 64; ++k) sl[k] = raw[128 + k];"
+      "    const int f = i & 3; uint8_t *o; const uint64_t op = rnd(18); if (f < 2) { const uint32_t w = (uint32_t)op; memcpy(raw, &w, 4); } else raw[0] = op;"
+      "    (void)run_frame(f, m, raw, sl, 0, &o);"
+      "  }"
+      "  for (int i = 0; i < 3; ++i) munmap(m[i], 8192);"
+      "}"
+      "static void run_checks(void) { test_frames(); }")
+    "\n"))
+
+;; Harness main: traces every case, then runs the checks.
+(def- main-src () -> str
+  (string-join
+    (list
+      "int main(int argc, char **argv) {"
+      "  g_st = calloc(1, sizeof *g_st); assert(g_st); const int n = argc > 1 ? atoi(argv[1]) : 1, only = argc > 2 ? atoi(argv[2]) : -1;"
+      "  g_print = only >= 0;"
+      "  for (int c = 0; c < (int)(sizeof k_cases / sizeof *k_cases); ++c) if (only < 0 || only == c) {"
+      "    g_h = g_fh = UINT64_C(14695981039346656037); g_rng = 0x9e3779b9u + (uint32_t)c * 7919u;"
+      "    build(k_cases[c]); g_sweep = n;"
+      "    for (int i = 0, e = n + (n > 1 ? (g_nt - 3) * N_BOUND : 0); i < e; ++i) run_case(k_cases[c], i);"
+      "#if defined(__GLIBC__) && !defined(__clang__) /* clang does not preserve FP exception flags */"
+      "    printf(\"%016\" PRIx64 \" %016\" PRIx64 \"\\n\", g_h, g_fh);"
+      "#else"
+      "    printf(\"%016\" PRIx64 \"\\n\", g_h);"
+      "#endif"
+      "  }"
+      "  if (only < 0) run_checks();"
+      "  if (only < 0) { test_null(); test_caps(); test_launched(); }"
+      "  for (int i = 0; i < g_nfn; ++i) free(g_fns[i]);"
+      "  free(g_st); return 0;"
+      "}")
+    "\n"))
+
+;; Trace digest and base case. $f, $b, $i, $w, $l and $u allocate an f32, bf16, i32, u32, i64 or u8 tensor of n elements.
+(def- cases-a () -> (list (pair str str))
+  (list
+    (cons "4fdc238d3c84a069 2c1b93daafb34265" "ANN_PREPARE")
+    (cons "f48484b0ffc1ddab 4c8827829b98a55d" "ANN_QKNORM_ROPE_SPLIT_BF16 $b240 $b10 $b10 $f35 $f35 $i3 $b120 $b60 $b60 3 4 2 10 1e-6")
+    (cons "0d3101a880d5cb3c 933d909a69262405" "ANN_ATTN_MERGE_LSE_BF16 $b42 $f6 $b42 $f6 $b42 2 3 7")
+    (cons "e648a21a2e0a8530 0e5435ebba74cb45" "ANN_POOL_L2NORM_BF16 $b35 $i3 $f21 $b21 3 5 7 1e-6")
+    (cons "6a0089d6f38012ca 46e6bb5082a301f1" "ANN_POOL_L2NORM_BF16 $b35 $i3 0 $b21 3 5 7 0")
+    (cons "4459aeabcef92e22 f208e37a8be4c99f" "ANN_RERANK_SCORE_BF16 $b35 $i3 $b7 $b7 $f3 $f3 3 5 7")
+    (cons "d6db2d3f29756df9 f208e37a8be4c99f" "ANN_RERANK_SCORE_BF16 $b35 $i3 $b7 $b7 $f3 0 3 5 7")
+    (cons "fc3a67ee44b7d887 f21e8f3c19a6fdd7" "ANN_TOPK_PLAN 2 100000 10")
+    (cons "c8a33a14d3f58f2b f21e8f3c19a6fdd7" "ANN_TOPK_PLAN 65535 70000 128")
+    (cons "b0096385296d0258 933d909a69262405" "ANN_TOPK_F32 $f128 $f8 $i8 0 0 2 64 4")
+    (cons "d4c269f97cf87a4b 933d909a69262405" "ANN_TOPK_F32 $f24576 $f12 $i12 $f24 $i24 3 8192 4")
+    (cons "cb06d3f97a6f487c 933d909a69262405" "ANN_TOPK_F32 $f24576 $f12 $i12 $f23 $i24 3 8192 4")
+    (cons "56e4d81c23fefa3b eab749d5943f6347" "ANN_TOPK_MERGE_F32 $f32 $i32 $f8 $i8 2 16 4")
+    (cons "6f51576b9b8f5c67 fdd8fa0e6d7796af" "ANN_QUANT_QUERY_SQ8 $b384 $u384 $f3 3 128")
+    (cons "148ac3d7eef1679f fdd8fa0e6d7796af" "ANN_QUANT_QUERY_SQ8 $f512 $u512 $f4 2 256")
+    (cons "ed92fbb6cf9964de 84e245fb728200b5" "ANN_IVF_COUNT $i64 $i16 64 16")
+    (cons "675ef5626af2c3e0 f21e8f3c19a6fdd7" "ANN_IVF_PREFIX_SUM $i16 $i17 16")
+    (cons "9663a9492b7a2501 4efcea6cfecb728d" "ANN_IVF_SCATTER_SQ8 $b1024+512 $i4 $i6 $u1024 $f8 $i8 4 128 6 5")
+    (cons "f801a5d06c6e0fc3 4efcea6cfecb728d" "ANN_IVF_SCATTER_SQ8 $f256 $i2 $i5 $u1024 $f8 $i8 2 128 5 3")
+    (cons "67db8dfcdc6581f8 84e245fb728200b5" "ANN_IVF_PLAN 4 64 8 10")
+    (cons "7533fb6996a1bd9c 84e245fb728200b5" "ANN_IVF_PLAN 32 64 8 10")
+    (cons "1d6e26665fab0964 369407e04c8e5d97" "ANN_IVF_SEARCH_SQ8 $u256 $f2 $i10 $i11 $u1024 $f8 $i8 $f240 $i240 $f6 $i6 0 0 0 2 128 10 5 3")
+    (cons "27404ef796da9f73 369407e04c8e5d97" "ANN_IVF_SEARCH_SQ8 $u4096 $f32 $i64 $i11 $u1024 $f8 $i8 $f320 $i320 $f160 $i160 $i10 $i11 $w64 32 128 10 2 5")
+    (cons "ea9da3d0af60bf49 369407e04c8e5d97" "ANN_IVF_SEARCH_SQ8 $u4096 $f32 $i64 $i11 $u1024 $f8 $i8 $f320 $i320 $f160 $i160 0 0 0 32 128 10 2 5")
+    (cons "112d0c94fd38f332 eab749d5943f6347" "ANN_KMEANS_ACCUM $b112+64 $i6 $f32 $i4 6 8 4")
+    (cons "c45c3db45580af86 fdd8fa0e6d7796af" "ANN_KMEANS_NORM $f32 $i4 $b32 4 8")
+    (cons "2abd74bac84d3203 221d4c8f206e1a0f" "ANN_GEN_CLUSTERED_BF16 $b32 $b48 $i6 3 6 4 8 0.1 -42")
+    (cons "e6615b8a34bb1b8d 6dbee4873f435f27" "ANN_GEN_CLUSTERED_BF16 $b32 $b48 0 0 6 4 8 0.1 42")
+    (cons "1fa59d248570217d 2c1b93daafb34265" "HSTUP_PREPARE")
+    (cons "408ce6c7907c423a ef1fc907405cdbdd" "HSTUP_LAYERNORM $f42 $f7 $f7 $f42 6 7 1e-5 f32")
+    (cons "9fa45ff07cc46f12 cba2da3262825f25" "HSTUP_LAYERNORM $b42 $f7 $f7 $b42 6 7 1e-5 bf16")
+    (cons "f6f1734bdd2c8339 4efcea6cfecb728d" "HSTUP_BIAS_SILU_SPLIT_UVQK $f280 $f56 $f70 $f70 $f70 $f70 5 2 7 f32")
+    (cons "6508c12433dfe12e 4efcea6cfecb728d" "HSTUP_BIAS_SILU_SPLIT_UVQK $b280 $f56 $b70 $b70 $b70 $b70 5 2 7 bf16")
+    (cons "a64375a673859cbf f04cd48b4e45dc59" "HSTUP_PREFIX_ATTN $f288 $f288 $f288 $i18 $f10 $f6 $f288 18 2 8 5 3 1.5 f32")
+    (cons "3d6d6e5086f2c949 5a6fbd5ef0f92c5d" "HSTUP_PREFIX_ATTN $b2304 $b2304 $b2304 $i18 $f10 $f6 $b2304 18 2 64 5 3 1.5 bf16")
+    (cons "1b64075c255d5ceb 970815260895d481" "HSTUP_CAND_ATTN $f64 $f64 $f64 $f288 $f288 $i18 $f10 $f6 $f448 $f64 4 18 2 8 5 3 1000 1.5 7 f32")
+    (cons "ef8e7da643344d8d 7a504d9577750be1" "HSTUP_CAND_ATTN $b512 $b512 $b512 $b2304 $b2304 $i18 $f10 $f6 $f3584 $b512 4 18 2 64 5 3 -5 1.5 7 bf16")
+    (cons "5556c15ee6e77d00 9a2bbb61d9adeb8d" "HSTUP_CAND_ATTN $b16384 $b16384 $b16384 $b2304 $b2304 $i18 $f10 $f6 $f114688 $b16384 128 18 2 64 5 3 9 1.5 7 bf16")
+    (cons "779433c7b446c4e2 098b1b1a9cca9aed" "HSTUP_POST_LN_GATE $f70 $f70 $f14 $f14 $f70 5 2 7 1e-5 f32")
+    (cons "4c0e60cfa88bbe05 0789dd2bbf1bbb39" "HSTUP_POST_LN_GATE $b70 $b70 $f14 $f14 $b70 5 2 7 1e-5 bf16")
+    (cons "c0d6dc1869b93cdd eab749d5943f6347" "HSTUP_RES_BIAS $f42 $f42 $f7 $f42 6 7 f32")
+    (cons "9c6f0fbb7be0ca8b eab749d5943f6347" "HSTUP_RES_BIAS $b42 $b42 $f7 $b42 6 7 bf16")
+    (cons "1fe1c0da68b1ef04 9c6e427a35c4f5b7" "HSTUP_SCORE_HEAD $f42 $f7 $f1 none $f6 6 7 1e-5 f32")
+    (cons "94bc31f62757dfc7 373f42d70714f447" "HSTUP_SCORE_HEAD $b42 $f7 $f1 $f6 $f6 6 7 1e-5 bf16")
+    (cons "ef181a547d26f59b eab749d5943f6347" "HSTUP_TOPK_MERGE_512 $f64 $i64 $f8 $i8 2 32 4")
+    (cons "572a08cc80b71679 fdd8fa0e6d7796af" "HSTUP_TOPK_1D_F32 $f64 $f8 $i8 64 8")
+    (cons "96e385b1b2048ba5 933d909a69262405" "HSTUP_GATHER_TBE_CSR $i4 $i30 $l24 $l9 4 2 3 5")
+    (cons "cb23fb20c2cfb2a7 f208e37a8be4c99f" "HSTUP_PRERANK_CONCAT $i4 $f4 $f10 $f12 $f24 4 2 3 5")
+    (cons "e73cc3741551dc88 fdd8fa0e6d7796af" "HSTUP_BIAS_SILU_F32 $f42 $f7 $f42 6 7")
+    (cons "cbe5c0bc71c9c054 4efcea6cfecb728d" "HSTUP_GATHER_CAND_EMB $i6 $i4 $f40 $i4 $f32 4 8 5 f32 f32")))
+
+;; The other base cases.
+(def- cases-b () -> (list (pair str str))
+  (list
+    (cons "fef623f8ddc49462 4efcea6cfecb728d" "HSTUP_GATHER_CAND_EMB $i6 $i4 $b40 $i4 $b32 4 8 5 bf16 bf16")
+    (cons "8ce765a7aba85b40 4efcea6cfecb728d" "HSTUP_GATHER_CAND_EMB $i6 $i4 $b40 $i4 $f32 4 8 5 bf16 f32")
+    (cons "93ee5e4bf6dbe61d 4efcea6cfecb728d" "HSTUP_GATHER_CAND_EMB $i6 $i4 $f40 $i4 $b32 4 8 5 f32 bf16")
+    (cons "4e5ed29387dd6448 fdd8fa0e6d7796af" "HSTUP_COPY_RANGE $f64 3 $f64 8 16")
+    (cons "5882232ef400f6fc fdd8fa0e6d7796af" "HSTUP_COPY_RANGE $l1152921504606846975 3 $l1152921504606846975 5 1099511627776")
+    (cons "a64913b843bb53d0 fdd8fa0e6d7796af" "HSTUP_COPY_RANGE $f64 9 =1 9 16")
+    (cons "40ec7d43fe73a924 fdd8fa0e6d7796af" "HSTUP_COPY_RANGE $f64 40 =1 9 16")
+    (cons "cea09c0e0b1f1057 2c1b93daafb34265" "RQ_PREPARE")
+    (cons "6ab3137a36bf9362 4efcea6cfecb728d" "RQ_BIAS_ACT_QUANT_S8 $b48 $f8 $b48 $f8 $b48 $u48 $f6 6 8 2")
+    (cons "b0e4430313318d18 4efcea6cfecb728d" "RQ_BIAS_ACT_QUANT_S8 $b35 $b7 0 0 0 $u35 $f5 5 7 1")
+    (cons "d22ba186940ec68d eab749d5943f6347" "RQ_BIAS_ACT_BF16 $b48 $f8 $b48 $b48 6 8 2")
+    (cons "389d0ba4e665d411 eab749d5943f6347" "RQ_BIAS_ACT_BF16 $b35 0 0 $f35 5 7 0")
+    (cons "945cebd609101f27 33d8121a138dfc55" "RQ_TBE_FP8_FWD_BF16 $u80 $f10 $l3 $i9 $i11 $b240 5 2 8 6 3 1")
+    (cons "50f11231fa4160d7 33d8121a138dfc55" "RQ_TBE_FP8_FWD_BF16 $u80 $f10 $l3 $l7 $i11 $b240 5 2 8 6 3 0")
+    (cons "bfa4beb9bed5dc28 33d8121a138dfc55" "RQ_TBE_FP8_FWD_BF16 $u68719476736 $f8589934592 $l3 $i8589934593 $l11 $b240 5 2 8 6 3 0")
+    (cons "b25ecdf3ba3c8b6e 96262127600dcf85" "RQ_RMSNORM_QUANT $b48 $b48 $b8 $f8 $b48 $u48 $f6 6 8 1e-6")
+    (cons "4828255d9215b5e0 240a44a622b44f51" "RQ_RMSNORM_QUANT $b35 0 $b7 0 $b35 0 0 5 7 0")
+    (cons "754141878cb9f74c aef977f90c06e597" "RQ_WUKONG_FM_BF16 $b60 $b30 $b24 3 4 2 5")
+    (cons "ca74872689500538 709a63019ca8bc57" "RQ_WUKONG_FM_BF16 $b1536 $b256 $b768 2 48 8 16")
+    (cons "5cb6d9b364e611fc 453fe86d7dc0e0d5" "RQ_HSTU_ATTN_BF16 $b240 $b240 $b240 $b240 3 8 2 5")
+    (cons "1f429fb42143291e eab749d5943f6347" "RQ_ACT_BWD_BF16 $b48 $b48 $b48 $f8 6 8 2")
+    (cons "95058a42981aa6db eab749d5943f6347" "RQ_ACT_BWD_BF16 $b35 $b35 $b35 0 5 7 0")
+    (cons "cf46645ad73790b2 eecf1d45f4a0713b" "RQ_BCE_KL_GRAD $f64 $f64 $f64 $f64 $f1 64 0.5")
+    (cons "2a2566f40691a38e 23f8d1a0281c8b1b" "RQ_BCE_KL_GRAD $f300 $f300 0 $b300 0 300 0")
+    (cons "0c5c14984c7fb53b fe6cf94971b4ad1f" "RQ_MSE_GRAD_BF16 $b64 $b64 $b64 64 0.25")
+    (cons "0aab0fce6e64f6e6 9ab0f89bc0dff0c7" "RQ_MSE_GRAD_BF16 $b8589934592 $b8589934592 $b8589934592 8589934592 -0.25")
+    (cons "4b7a8f213d5a7c77 2c1b93daafb34265" "RL_WARMUP")
+    (cons "aade2653c8e7eddc 146a662ffdf6aebd" "RL_LOGPROB_FWD $f32 $i4 $f4 4 8 -100")
+    (cons "297895070e9feff4 146a662ffdf6aebd" "RL_LOGPROB_FWD $b64+32 $i4 $f4 4 8 2147483647")
+    (cons "e3a923a367d70461 eab749d5943f6347" "RL_WEIGHTED_XENT_BWD $b128 $i8 $f8 $b128 8 16 -100")
+    (cons "89d747c71b571a00 6d79a4000dc1b9c1" "RL_GRPO_FWD_BWD $b128 $i8 $f8 $f8 $f8 $f8 $f4 $b128 8 16 -100 0.2 0.04 0.125")
+    (cons "66a184a4458f6b3c 6c7564730a494259" "RL_GRPO_FWD_BWD $f128 $i8 0 $f8 $f8 0 $f4 0 8 16 -100 0.2 0.04 0.125")
+    (cons "8e87f6808064fcbb fa68f0883f656ed1" "RL_W4_DECODE_GEMM $b4864 $w1024 $f64 $f152 $b256 $b608 19 32 256 128 8 0.5")
+    (cons "2186060b81aaab6c 938a10b9929987b1" "RL_W4_DECODE_GEMM $b5120 $i512 $f64 $f320 $b256 $b1280 40 32 128 64 8 0.5")
+    (cons "0033c015589f156a 6dc534e97a341a51" "RL_W4_DECODE_GEMM $b128 $w576 $f144 0 0 $b36 1 36 128 32 0 0.0")
+    (cons "e3686c53b38e72c0 032dddb883ab4701" "RL_W4_DECODE_GEMM $b256 $w1024 $f64 $f16 $b512 $b32 1 32 256 128 16 0.0")
+    (cons "8ce78cb51e9fd1b5 708091c58b721d55" "RL_W4_DECODE_GEMM $b8448 $w1024 $f64 $f264 $b256 $b1056 33 32 256 128 8 -1e-46")
+    (cons "3a71fca7a46503bd 933d909a69262405" "RL_KV_BROADCAST $b640 $b2688 2 3 4 5 7 16")
+    (cons "294ed3778f349765 eab749d5943f6347" "RL_PACK_QKV $b64 $b32 $b32 $b128 4 16 8")
+    (cons "bd65a200cfa20930 933d909a69262405" "RL_TP_LOGPROB_PART $f32 $i4 $f4 $f4 4 8 16 -100")
+    (cons "5cee562733a351f7 933d909a69262405" "RL_TP_LOGPROB_PART $b32 $i4 $f4 $f4 4 8 16 -100")
+    (cons "4ab79e6645429856 4efcea6cfecb728d" "RL_TP_LOGPROB_FINISH 0 $f8 $f8 $f8 0 0 0 0 8 -100")
+    (cons "bd6e9d4f5f0a12f9 4efcea6cfecb728d" "RL_TP_LOGPROB_FINISH 1 0 $f8 $f8 $f8 $i8 $f8 $f8 8 -100")
+    (cons "d4493c652f18795a 5d616e24363625f9" "RL_TP_GRPO_WEIGHTS $f8 $f8 $f8 $f8 $i8 $f8 $f4 8 -100 0.2 0.04 0.125")
+    (cons "f798ef67e17e187d 24593a828772406d" "RL_TP_GRPO_WEIGHTS $f8 0 $f8 $f8 $i8 $f8 $f4 8 -100 0.2 0.04 0.125")
+    (cons "982aa5673fc2eaa9 f208e37a8be4c99f" "RL_TP_SOFTMAX_BWD $b32 $i4 $f4 $f4 $b32 4 8 16 -100")
+    (cons "2ad753471f685502 b76ccd1674862863" "RL_TP_DPO_WEIGHTS $f32 $f32 $i32 $f32 $f3 2 8 -100 0.1")
+    (cons "c360107d8b37d930 933d909a69262405" "RL_RECORD_TOKS $i4 $i48 $i1 $i1 2 16 4 3")
+    (cons "0126dedc95f71d9a 146a662ffdf6aebd" "RL_LORA_A_BF16 $b48 $b32 $b24 6 4 8")
+    (cons "26658dcbfbf5d790 ab5491bacb3e558f" "RL_LORA_B_ADD_BF16 $b32 $b64 $b128 8 16 4 0.5")))
+
+;; Quotes each case as one C array element.
+(def- case-lines ((cs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null cs) (reverse acc) (case-lines (cdr cs) (cons (cat "  \"" (cdr (car cs)) "\",") acc))))
+
+;; Renders the case table as a C array.
+(def- case-array ((cs (list (pair str str)))) -> str
+  (cat "static const char *const k_cases[] = {\n" (string-join (case-lines cs nil) "\n") "\n};\n"))
+
+;; Compares digests in case order and names every mismatch. A case has a digest of the trace and one of errno and the FP
+;; exception flags, which the harness prints only where the compiler preserves them. Returns the number of mismatches.
+(def- compare! ((cs (list (pair str str))) (got (list str)) (i i64) (bad i64)) -> i64 !io
+  (cond
+    ((null cs) (if (null got) bad (fx+ bad 1)))
+    ((null got) (print (cat "missing digest for case " (str i))) (fx+ bad 1))
+    ((or (equal (car (car cs)) (s/trim (car got)))
+         (and (fx= (len (s/trim (car got))) 16) (s/starts-with (car (car cs)) (s/trim (car got)))))
+     (compare! (cdr cs) (cdr got) (fx+ i 1) bad))
+    (t (print (cat "trace differs, case " (str i) ": " (cdr (car cs)) " got " (car got) " want " (car (car cs))))
+       (compare! (cdr cs) (cdr got) (fx+ i 1) (fx+ bad 1)))))
+
+;; Builds the harness with cc and flags, and returns the binary path.
+(def- build! ((cc str) (dir str) (name str) (src str) (flags (list str)) (ov (list str))) -> str (!io !exec)
+  (let* ((bin (sh/path-join dir name))
+         (r (sh/exec-cmd (append (append (list cc "-std=c11" "-g" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror") flags)
+                                 (append (list "-I." "-Iext/ml" src) (append ov (list "-rdynamic" "-pthread" "-ldl" "-lm" "-o" bin)))) "")))
+    (check! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+    bin))
+
+;; Runs a harness binary over every case and checks the digests.
+(def- check-digests! ((bin str) (label str) (cs (list (pair str str)))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd (list bin "400") "")))
+    (check! (cat label " run failed: " (at r 2)) (fx= (at r 0) 0))
+    (check! (cat label " trace digests differ") (fx= (compare! cs (s/split-lines (s/trim (at r 1))) 0 0) 0))
+    (print (cat "[OK] " label ": " (str (len cs)) " cases x 400 plus the bound sweep match the C reference traces"))))
+
+;; Checks the traces under the host compiler, Clang trapping UBSan and Valgrind.
+(def- run-all! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pdir (sh/realpath dir))
+         (cs (append (cases-a) (cases-b)))
+         (ov (rb/emit-ptx-overlays-into "." pdir "ptx"))
+         (_ov (check! (cat "emit PTX overlays: " (str (cdr ov))) (eq (car ov) 'ok)))
+         (src (sh/path-join pdir "ann-rl-frames.c"))
+         (_w (write-file src (cat (driver-src) "\n" (runner-src-a) "\n" (case-array cs) (runner-src-b) "\n" (checks-src) "\n" (main-src) "\n")))
+         (bin (build! cc pdir "ann-rl-frames" src (list "-O2") (cdr ov)))
+         (clang (sh/which "clang"))
+         (vg (sh/which "valgrind")))
+    (check-digests! bin "host compiler" cs)
+    (if (stringp clang)
+      (check-digests! (build! clang pdir "ann-rl-frames-ubsan" src (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (cdr ov))
+                      "Clang trapping UBSan" cs)
+      (print "[SKIP] Clang trapping UBSan ANN/RL verb frames: clang not found"))
+    (if (stringp vg)
+      (let ((r (sh/exec-cmd (list vg "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect" bin "12") "")))
+        (check! (cat "Valgrind: " (at r 2)) (fx= (at r 0) 0))
+        (print "[OK] Valgrind Memcheck: 0 errors, 0 leaks"))
+      (print "[SKIP] Valgrind ANN/RL verb frames: valgrind not found"))
+    t))
+
+;; Entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] ANN/RL verb frames: C compiler not found") (print "M18_ANN_RL_VERB_FRAMES_FS_SKIPPED") 0)
+      (let* ((dir (sh/mktemp-dir "m18_ann_rl_frames_"))
+             (_d (check! "mktemp-dir failed" (stringp dir)))
+             (r (xa-try (lambda () -> bool (run-all! (str dir) (str cc))))))
+        (sh/rm-rf (str dir))
+        (if (eq (at r 0) 'ok)
+          (progn (print "M18_ANN_RL_VERB_FRAMES_FS_OK") 0)
+          (progn (print-err (str (at r 1))) 1))))))
