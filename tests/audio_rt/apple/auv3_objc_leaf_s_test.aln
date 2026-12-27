@@ -1,0 +1,200 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/audio_rt
+;;; C-ABI parity, semantic mutants, and ELF/Mach-O symbol audits for the AUv3 wrapper leaf.
+
+(import sh :as sh)
+(import str :as s)
+(import bridges.auv3_objc_leaf_driver :as drv)
+
+;; Fail on a missing or ambiguous source anchor so each run changes exactly one predicate.
+(def- plant ((source str) (before str) (after str)) -> str
+  (let ((pos (string-find source before 0)))
+    (if (or (< pos 0) (>= (string-find source before (+ pos (len before))) 0))
+      (error (cat "mutant anchor must occur once " before))
+      (s/replace-all source before after))))
+
+;; Every mutant must compile, pass strict IR verification, and disagree at the C ABI.
+(def- mutations () -> (list (vec str))
+  (list (vec "channel clamp" "(if (> n 32) 32 n)" "(if (>= n 32) 31 n)")
+        (vec "frame fallback" "(if (= asked 0)" "(if (= asked 1)")
+        (vec "rate ceiling" "(f64-le rate 384000.0)" "(f64-lt rate 384000.0)")
+        (vec "rate rounding" "(f64+ rate 0.5)" "(f64+ rate 0.0)")
+        (vec "frame cap" "(> n (bit-and h_max 4294967295))" "(>= n (bit-and h_max 4294967295))")
+        (vec "pulled mono buffers" "(put-u32! dst (shl i 4) 1)" "(put-u32! dst (shl i 4) 2)")
+        (vec "silence flag" "(if (!= (bit-and (bit-and flags 4294967295) (bit-and silence 4294967295)) 0) (return 0))"
+              "(if (= (bit-and (bit-and flags 4294967295) (bit-and silence 4294967295)) 0) (return 0))")
+        (vec "short input buffer" "(< (load-u32 src (+ (shl i 4) 4)) bytes)" "(<= (load-u32 src (+ (shl i 4) 4)) bytes)")
+        (vec "event link" "(put-u64! nodes (- off 40) node)" "(put-u64! nodes off node)")
+        (vec "MIDI type" "(= type 8)" "(= type 9)")
+        (vec "timestamp ceiling" "9223372036854774784.0" "9223372036854775808.0")
+        (vec "failed render writeback" "(if (!= status 0) (return status))" "(if (= status 999) (return status))")
+        (vec "span guard" "(< (len dst) (shl n 4)) (< (len src) (shl n 4))))\n      (return 0))"
+              "(<= (len dst) (shl n 4)) (< (len src) (shl n 4))))\n      (return 0))")))
+
+;; Report tool output and stop if a build or verification subprocess fails.
+(def- run! ((args (list str))) -> i64 (!io !exec)
+  (let ((result (sh/exec-cmd args "")))
+    (if (= (at result 0) 0) 0
+      (error (cat (car args) "\n" (at result 1) (at result 2))))))
+
+;; Compile one exact production or mutated source and audit its MIR against the object.
+(def- compile-leaf ((root str) (dir str) (source str) (target str) (name str)) -> str (!io !exec)
+  (let ((obj (sh/path-join dir (cat name ".o")))
+        (mir (sh/path-join dir (cat name ".mir")))
+        (header (sh/path-join dir "adsp_auv3_objc_leaf_s.h"))
+        (extra (cond ((equal target "aarch64-apple-darwin") (list "--minos" "14.0"))
+                     ((s/starts-with target "aarch64-apple-ios") (list "--minos" "17.0"))
+                     (t nil))))
+    (run! (append (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
+                        "--ir-verify-bin" (sh/path-join root "build/alien-ir-verify") "--target" target
+                        "--hidden" "--emit-header" header "--emit-mir" mir "--file" source "--out-obj" obj)
+                  extra))
+    (run! (append (list (sh/path-join root "build/alien-ir-verify") "--strict-unpriv" "--allow-fp-simd"
+                        "--target" target "--air-file" mir "--obj-file" obj)
+                  extra))
+    obj))
+
+;; True when exactly the six leaf symbols appear, each with hidden ELF visibility.
+(def- elf-hidden-p ((lines (list str)) (seen i64)) -> bool
+  (cond ((null lines) (fx= seen 6))
+        ((s/contains (car lines) "adsp_s_auv3o_")
+         (if (and (s/contains (car lines) "HIDDEN") (not (s/contains (car lines) "DEFAULT")))
+           (elf-hidden-p (cdr lines) (fx+ seen 1))
+           nil))
+        (t (elf-hidden-p (cdr lines) seen))))
+
+;; Audit one ELF object for zero undefined symbols and hidden visibility, with honest skips.
+(def- audit-elf ((obj str) (label str)) -> i64 (!io !exec)
+  (let ((nm (sh/which "nm")) (re (sh/which "readelf")))
+    (if (null nm)
+      (print (cat "[SKIP] auv3_objc_leaf_s_test (" label " 0 UND): nm not found"))
+      (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
+        (if (or (not (= (at r 0) 0)) (not (equal (s/trim (at r 1)) "")))
+          (error (cat label " has undefined symbols\n" (at r 1) (at r 2))))))
+    (if (null re)
+      (print (cat "[SKIP] auv3_objc_leaf_s_test (" label " hidden symbols): readelf not found"))
+      (let ((r (sh/exec-cmd (list re "-sW" obj) "")))
+        (if (or (not (= (at r 0) 0)) (not (elf-hidden-p (s/split-lines (at r 1)) 0)))
+          (error (cat label " needs exactly 6 hidden adsp_s_auv3o_ symbols\n" (at r 1) (at r 2))))))
+    0))
+
+;; Read a little-endian u32 from a binary string.
+(def- rd-u32 ((b str) (o i64)) -> i64
+  (fx+ (byte b o) (fx+ (fx* (byte b (fx+ o 1)) 256)
+                        (fx+ (fx* (byte b (fx+ o 2)) 65536) (fx* (byte b (fx+ o 3)) 16777216)))))
+
+;; Find the end of a NUL-terminated string within its table.
+(def- cstr-end ((b str) (i i64) (lim i64)) -> i64
+  (cond ((fx>= i lim) lim) ((fx= (byte b i) 0) i) (t (cstr-end b (fx+ i 1) lim))))
+
+;; Count private-external leaf symbols, rejecting any undefined or exported one.
+(def- macho-syms ((b str) (symoff i64) (stroff i64) (strsz i64) (i i64) (nsyms i64) (seen i64)) -> i64
+  (if (fx>= i nsyms)
+    seen
+    (let* ((o (fx+ symoff (fx* i 16)))
+           (strx (rd-u32 b o))
+           (ntype (byte b (fx+ o 4)))
+           (name (if (and (fx>= strx 0) (fx< strx strsz))
+                   (sub b (fx+ stroff strx) (cstr-end b (fx+ stroff strx) (fx+ stroff strsz)))
+                   "")))
+      (cond ((and (fx= (fxand ntype 14) 0) (fx= (byte b (fx+ o 5)) 0)) -1)
+            ((s/contains name "adsp_s_auv3o_")
+             (if (not (fx= (fxand ntype 16) 0))
+               (macho-syms b symoff stroff strsz (fx+ i 1) nsyms (fx+ seen 1))
+               -1))
+            (t (macho-syms b symoff stroff strsz (fx+ i 1) nsyms seen))))))
+
+;; Walk Mach-O64 load commands to LC_SYMTAB and require 0 UND with 6 N_PEXT symbols.
+(def- macho-find ((b str) (off i64) (left i64)) -> i64
+  (if (or (fx<= left 0) (fx> (fx+ off 8) (len b)))
+    -1
+    (let ((cmd (rd-u32 b off)) (cmdsz (rd-u32 b (fx+ off 4))))
+      (cond ((fx< cmdsz 8) -1)
+            ((fx= cmd 2)
+             (if (fx> (fx+ off 24) (len b))
+               -1
+               (let ((symoff (rd-u32 b (fx+ off 8))) (nsyms (rd-u32 b (fx+ off 12)))
+                     (stroff (rd-u32 b (fx+ off 16))) (strsz (rd-u32 b (fx+ off 20))))
+                 (if (or (fx> (fx+ symoff (fx* nsyms 16)) (len b)) (fx> (fx+ stroff strsz) (len b)))
+                   -1
+                   (macho-syms b symoff stroff strsz 0 nsyms 0)))))
+            (t (macho-find b (fx+ off cmdsz) (fx- left 1)))))))
+
+;; Audit a Mach-O64 object directly, without needing an Apple toolchain.
+(def- audit-macho ((obj str) (label str)) -> i64 (!fs-ro)
+  (let ((b (read-file obj)))
+    (if (or (fx< (len b) 32) (not (fx= (rd-u32 b 0) 4277009103))
+            (not (fx= (macho-find b 32 (rd-u32 b 16)) 6)))
+      (error (cat label " needs Mach-O64 magic, 0 UND, and 6 N_PEXT leaf symbols"))
+      0)))
+
+;; Link the minimal C caller to the exact object emitted for the host ABI.
+(def- exercise ((root str) (dir str) (cc str) (target str) (source str) (driver str)) -> (vec any) (!io !exec)
+  (let* ((obj (compile-leaf root dir source target "host"))
+         (bin (sh/path-join dir "oracle")))
+    (run! (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fno-fast-math"
+                "-I" dir "-I" (sh/path-join root "ext/audio_rt") driver obj "-lm" "-o" bin))
+    (sh/exec-cmd (list bin) "")))
+
+;; Rebuild one source mutant per iteration in the private test directory.
+(def- kill-mutants ((root str) (dir str) (cc str) (target str) (source str) (driver str)
+                    (mutants (list (vec str))) (count i64)) -> i64 (!io !fs !exec)
+  (if (null mutants)
+    count
+    (let* ((mutant (car mutants))
+           (path (sh/path-join dir "mutant.aln"))
+           (_ (write-file path (plant source (at mutant 1) (at mutant 2))))
+           (result (exercise root dir cc target path driver)))
+      (if (and (= (at result 0) 42) (s/starts-with (at result 1) "MISMATCH "))
+        (progn
+          (print (cat "[KILLED] " (at mutant 0) " (" (s/trim (at result 1)) ")"))
+          (kill-mutants root dir cc target source driver (cdr mutants) (+ count 1)))
+        (error (cat "Mutant failed to produce a semantic mismatch " (at mutant 0) "\n" (at result 1) (at result 2)))))))
+
+;; Check the wrapper itself whenever an Apple SDK is present, header and assertions included.
+(def- check-wrapper ((root str) (dir str)) -> i64 (!io !exec)
+  (let ((xc (sh/which "xcrun")))
+    (if (null xc)
+      (progn (print "[SKIP] auv3_objc_leaf_s_test (Apple SDK adsp_auv3.m): xcrun not found") 0)
+      (progn
+        (run! (list xc "clang" "-fobjc-arc" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                    (cat "-I" dir) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                    (sh/path-join root "ext/audio_rt/apple/adsp_auv3.m")))
+        (print "[OK] Apple SDK syntax check for adsp_auv3.m with the generated leaf header")
+        0))))
+
+;; Audit both Linux ELFs and the Apple Mach-O objects, then run the native differential.
+(def- check-leaf ((root str) (dir str) (cc str) (target str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((source (sh/path-join root "ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln"))
+         (driver (sh/path-join dir "oracle.c")))
+    (audit-elf (compile-leaf root dir source "x86-64-linux" "x64") "x86-64-linux")
+    (audit-elf (compile-leaf root dir source "aarch64-linux" "a64") "aarch64-linux")
+    (audit-macho (compile-leaf root dir source "aarch64-apple-darwin" "macos") "aarch64-apple-darwin")
+    (audit-macho (compile-leaf root dir source "aarch64-apple-ios" "ios") "aarch64-apple-ios")
+    (print "[OK] strict IR, 0 UND, and 6 hidden symbols for Linux ELF and Apple Mach-O targets")
+    (check-wrapper root dir)
+    (write-file driver (drv/auv3-objc-driver-c))
+    (let* ((result (exercise root dir cc target source driver))
+           (output (s/trim (at result 1))))
+      (if (or (not (= (at result 0) 0)) (not (equal output "12858 parity cases")))
+        (error (cat "Clean AUv3 wrapper differential failed\n" output "\n" (at result 2))))
+      (print (cat "[OK] " output))
+      (let ((kills (kill-mutants root dir cc target (read-file source) driver (mutations) 0)))
+        (print (cat "[OK] " (str kills) " semantic mutation kills"))
+        0))))
+
+;; The audio runner supplies the checkout when running from a temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/getenv-or "ALIEN_AUDIO_RT_ROOT" (or (sh/cwd) ".")))
+         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (machine (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (target (cond ((and (equal os "Linux") (equal machine "x86_64")) "x86-64-linux")
+                       ((and (equal os "Linux") (equal machine "aarch64")) "aarch64-linux")
+                       ((and (equal os "Darwin") (equal machine "arm64")) "aarch64-apple-darwin")
+                       (t "")))
+         (cc (sh/which "cc")))
+    (cond
+      ((equal target "")
+       (print "[SKIP] auv3_objc_leaf_s_test: x86-64/AArch64 Linux or arm64 macOS required") 0)
+      ((null cc)
+       (print "[SKIP] auv3_objc_leaf_s_test: cc not found") 0)
+      (t (sh/with-temp-dir "adsp-auv3-objc" (lambda (dir) (check-leaf root dir cc target)))))))

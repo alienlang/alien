@@ -50,7 +50,8 @@
         "studio/synth_p3_test.aln" "compiler/x64_coff_test.aln" "plugin_shim_test.aln" "opus_test.aln" "dsp/opus_parity_test.aln" "dsp/rnnoise_test.aln" "dsp/rnnoise_parity_test.aln"
         "native_plan_ref_test.aln" "event_mirror_ref_test.aln" "studio/os_media_gate_leaf_s_test.aln"
         "android/aaudio_duplex_leaf_s_test.aln" "apple/auv3_render_leaf_s_test.aln"
-        "linux/rt_interpose_leaf_s_test.aln"))
+        "linux/rt_interpose_leaf_s_test.aln"
+        "apple/auv3_objc_leaf_s_test.aln"))
 
 ;; Heavy toolchain / million-quantum / upstream-comparator parity suites skipped only under `--fast`.
 (def- heavy-suites () -> (list str)
@@ -96,7 +97,8 @@
 ;; Effectful suites invoked via `build/alien-run` (`xa-cli-main` exit code) instead of `--run main`.
 (def- cli-suites () -> (list str)
   (list "native_leaf_s_test.aln" "oboe_host_leaf_s_test.aln" "apple/coreaudio_core_leaf_s_test.aln" "coreaudio_host_leaf_s_test.aln" "aaudio_host_leaf_s_test.aln" "android/aaudio_core_leaf_s_test.aln" "bench_wasm_runner_test.aln" "linux_periodic_leaf_s_test.aln" "apple/auv3_render_leaf_s_test.aln"
-        "apple/coreaudio_duplex_leaf_s_test.aln" "apple/a64_smoke_leaf_s_test.aln"))
+        "apple/coreaudio_duplex_leaf_s_test.aln" "apple/a64_smoke_leaf_s_test.aln"
+        "apple/auv3_objc_leaf_s_test.aln"))
 
 ;; Build one suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made.
 (def- make-job ((root str) (tmp str) (path-env str) (home str) (idx i64) (name str)) -> (? art-job) (!fs !fs-ro)

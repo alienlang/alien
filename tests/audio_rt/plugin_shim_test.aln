@@ -2068,14 +2068,23 @@
     (progn (print "[SKIP] plugin_shim_test (valgrind): valgrind not found") 0)))
 
 ;; Optional Apple SDK compile check for `ext/audio_rt/apple/adsp_auv3.m`.
-(def- probe-apple-auv3 ((root str)) -> i64 (!io !exec)
+(def- probe-apple-auv3 ((root str)) -> i64 (!io !fs !exec !try)
   (if-some (xc (find-tool "xcrun"))
-    (let ((r (sh/exec-cmd (list xc "clang" "-fobjc-arc" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
-                                (cat "-I" (sh/path-join root "ext/audio_rt"))
-                                (sh/path-join root "ext/audio_rt/apple/adsp_auv3.m")) "")))
-      (if (fx= (at r 0) 0)
-        (progn (print "[OK] plugin_shim_test (Apple SDK adsp_auv3.m)") 0)
-        (progn (print-err (cat "[FAIL] Apple SDK adsp_auv3.m:\n" (at r 2))) 1)))
+    (sh/with-temp-dir "adsp-auv3-objc-probe"
+      (lambda ((tmp str)) -> i64
+        (let* ((leaf (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--allow-fp-simd" "-O2" "--verify-ir"
+                                        "--target" "aarch64-apple-darwin" "--minos" "14.0" "--hidden"
+                                        "--emit-header" (sh/path-join tmp "adsp_auv3_objc_leaf_s.h")
+                                        "--file" (sh/path-join root "ext/audio_rt/apple/adsp_auv3_objc_leaf_s.aln")
+                                        "--out-obj" (sh/path-join tmp "adsp_auv3_objc_leaf_s.o")) ""))
+               (r (if (fx= (at leaf 0) 0)
+                    (sh/exec-cmd (list xc "clang" "-fobjc-arc" "-fsyntax-only" "-Wall" "-Wextra" "-Werror"
+                                       (cat "-I" tmp) (cat "-I" (sh/path-join root "ext/audio_rt"))
+                                       (sh/path-join root "ext/audio_rt/apple/adsp_auv3.m")) "")
+                    leaf)))
+          (if (fx= (at r 0) 0)
+            (progn (print "[OK] plugin_shim_test (Apple SDK adsp_auv3.m)") 0)
+            (progn (print-err (cat "[FAIL] Apple SDK adsp_auv3.m:\n" (at r 2))) 1)))))
     (progn (print "[SKIP] plugin_shim_test (Apple SDK adsp_auv3.m): xcrun not found") 0)))
 
 ;; Entry point: emit W1/W3/W5 C11, build RT interposer, audit AUv3 render symbols, run interposer/UBSan/Valgrind.
