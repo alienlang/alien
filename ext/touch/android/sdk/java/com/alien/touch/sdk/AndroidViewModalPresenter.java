@@ -1,5 +1,6 @@
 package com.alien.touch.sdk;
 
+import static com.alien.touch.sdk.AndroidViewChromeStyle.animatorsEnabled;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
@@ -154,7 +155,7 @@ final class AndroidViewModalPresenter {
     private AlienNavTransition.TransitionPlan defaultSlideIfUnset(PresentationEntry[] entries,
                                                                   AlienNavTransition.TransitionPlan transition) {
         if (suppressNextTransition || (transition != null && transition.isAnimated())
-                || entries == null || !ValueAnimator.areAnimatorsEnabled()) {
+                || entries == null || !animatorsEnabled(rootContainer)) {
             return transition;
         }
         PresentationEntry[] prev = activePresentations;
@@ -178,7 +179,7 @@ final class AndroidViewModalPresenter {
         cancelNavTransitionOverlay();
         AlienNavTransition.TransitionPlan effective = defaultSlideIfUnset(entries, transition);
         boolean animated = (effective != null && effective.isAnimated()
-            && ValueAnimator.areAnimatorsEnabled());
+            && animatorsEnabled(rootContainer));
         if (animated) {
             NodeRecord outRec = (effective.outgoingRootId != 0L) ? host.node(effective.outgoingRootId) : null;
             View outgoing = (outRec != null) ? outRec.view : null;
@@ -282,7 +283,7 @@ final class AndroidViewModalPresenter {
                     sheetBackCallbacks.add(back);
                 }
                 if (!suppressNextTransition && i == entries.length - 1 && entries.length > prevDepth
-                        && ValueAnimator.areAnimatorsEnabled()) {
+                        && animatorsEnabled(rootContainer)) {
                     sheetScroll.setTranslationY(sg[2] * 0.5f);
                     sheetScrim.setAlpha(0f);
                     sheetScrim.animate().alpha(1f).setDuration(220L).start();
@@ -296,7 +297,7 @@ final class AndroidViewModalPresenter {
                 scrim.addView(screenRoot);
                 if (!suppressNextTransition && entry.presKind == AmProtocol.PRES_ALERT
                         && i == entries.length - 1 && entries.length > prevDepth
-                        && ValueAnimator.areAnimatorsEnabled()
+                        && animatorsEnabled(rootContainer)
                         && TextMeasureCache.xformOp(screenRec.state, 2,
                             screenRec.transformAnimator != null ? 1 : 0, 1, 0, 0, 0, null) != 0) {
                     scrim.setAlpha(0f);
@@ -304,8 +305,7 @@ final class AndroidViewModalPresenter {
                     AndroidViewChromeStyle.startFeedbackScale(screenRec, 0.92f, 200L);
                 }
             }
-            modalLayer.addView(scrim, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            modalLayer.addView(scrim);
         }
     }
 
@@ -315,7 +315,7 @@ final class AndroidViewModalPresenter {
         pendingTransitionBitmap = null;
         pendingTransitionPlan = AlienNavTransition.TransitionPlan.SNAP_NONE;
         if (snap == null || snap.isRecycled() || plan == null || !plan.isAnimated()
-                || !ValueAnimator.areAnimatorsEnabled()) {
+                || !animatorsEnabled(rootContainer)) {
             if (snap != null && !snap.isRecycled()) snap.recycle();
             return;
         }
@@ -326,8 +326,7 @@ final class AndroidViewModalPresenter {
         overlay.setFocusable(false);
         overlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         transitionOverlayLayer.removeAllViews();
-        transitionOverlayLayer.addView(overlay, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        transitionOverlayLayer.addView(overlay);
         transitionOverlayLayer.setVisibility(View.VISIBLE);
 
         final float widthPx = (float) rootContainer.getWidth();

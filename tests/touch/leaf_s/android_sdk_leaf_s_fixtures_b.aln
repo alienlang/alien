@@ -5,7 +5,7 @@
   (import str :as s)
   (import android_sdk_leaf_s_fixtures_c :as deco)
   (export c11-unit-src-13 jvm-runner-part-26 jvm-runner-part-27 jvm-runner-part-28 jvm-runner-part-29
-          jvm-runner-part-30 jvm-runner-part-31 c11-style jvm-style check-style-mutants button-stub)
+          jvm-runner-part-30 jvm-runner-part-31 c11-style jvm-style check-style-mutants check-draw-mutants button-stub)
 
   ;; Return length of proper list xs, or -1 for dotted or non-list values so macros fail closed.
   (def- sl-plen (xs n)
@@ -683,17 +683,24 @@
   (def- jvm-frame-probe () -> str
     (src-lines (:indent 2)
       ;; Drive the real animator callbacks retained by the stub, including stale, cancelled and rejected frames.
+      (block "private static Object animatorField(android.animation.ValueAnimator a, String name)"
+        (chain ("try"
+                "java.lang.reflect.Field f = android.animation.ValueAnimator.class.getDeclaredField(name);"
+                "f.setAccessible(true);"
+                "return f.get(a);")
+               ("catch (ReflectiveOperationException e)"
+                "throw new AssertionError(e);")))
       (block "private static void tick(android.animation.ValueAnimator a, float u)"
         (chain ("try"
-                "java.lang.reflect.Field f = a.getClass().getDeclaredField(\"cur\");"
+                "java.lang.reflect.Field f = android.animation.ValueAnimator.class.getDeclaredField(\"cur\");"
                 "f.setAccessible(true);"
                 "f.setFloat(a, u);")
                ("catch (ReflectiveOperationException e)"
                 "throw new AssertionError(e);"))
-        (block "for (Object l : (java.util.List<?>) field(a, \"ul\"))"
+        (block "for (Object l : (java.util.List<?>) animatorField(a, \"ul\"))"
           "((android.animation.ValueAnimator.AnimatorUpdateListener) l).onAnimationUpdate(a);"))
       (block "private static void finishAnim(android.animation.ValueAnimator a)"
-        (block "for (Object l : (java.util.List<?>) field(a, \"ll\"))"
+        (block "for (Object l : (java.util.List<?>) animatorField(a, \"ll\"))"
           "((android.animation.Animator.AnimatorListener) l).onAnimationEnd(a);"))
       (block "private static String transformSnap(AndroidViewTypes.NodeRecord r)"
         "android.view.View v = r.view;"
@@ -752,15 +759,222 @@
         "tick(a, 0f);"
         "finishAnim(a);"
         "if (!before.equals(transformSnap(r))) return 123;"
-        "tick(feedback, 0.98f);"
+        "feedback.pulse(2f / 3f);"
         "if (v.getScaleX() != 0.98f || v.getScaleY() != 0.98f) return 122;"
         "feedback.cancel();"
         "finishAnim(feedback);"
         "if (r.transformAnimator != null || (r.dirtyFlags & 32) == 0) return 122;"
         "AndroidViewChromeStyle.startFeedbackScale(r, 0.94f, 180);"
-        "tick(r.transformAnimator, 1f);"
-        "finishAnim(r.transformAnimator);"
-        "return r.transformAnimator == null && (r.dirtyFlags & 32) == 0 ? restProbe(ctx) : 122;")))
+        "r.transformAnimator.pulse(1f);"
+        "if (r.transformAnimator != null || (r.dirtyFlags & 32) != 0) return 122;"
+        "return restProbe(ctx);")
+      (block "private static int feedbackProbe(Context ctx)"
+        "int oldApi = android.os.Build.VERSION.SDK_INT;"
+        (chain ("try"
+                (block "for (int api = 24; api <= 36; api++)"
+                  "android.os.Build.VERSION.SDK_INT = api;"
+                  "AndroidViewBackend b = new AndroidViewBackend(ctx, windowRoot(ctx));"
+                  "b.createView(1, AmProtocol.VIEW_BUTTON);"
+                  "b.setRoot(1);"
+                  "AndroidViewTypes.NodeRecord rec = recOf(b, 1);"
+                  "android.view.View v = rec.view;"
+                  "b.bindEvent(1, AmProtocol.EV_TAP, 1, 1);"
+                  "android.animation.ValueAnimator.animatorsEnabled = false;"
+                  "if (!v.performClick() || rec.transformAnimator != null || v.getScaleX() != 1f) return 1;"
+                  "android.animation.ValueAnimator.animatorsEnabled = true;"
+                  "v.performClick();"
+                  "android.animation.ValueAnimator a = rec.transformAnimator;"
+                  "if (!(a instanceof android.animation.ObjectAnimator)) return 2;"
+                  "int requests = v.layoutRequests, layouts = v.layouts, recordings = v.recordings;"
+                  (block "for (int frame = 1; frame <= 10; frame++)" "a.pulse(frame / 10f);")
+                  "if (v.layoutRequests != requests || v.layouts != layouts || v.recordings != recordings"
+                  "    || rec.transformAnimator != null || v.getScaleX() != 1f || v.getScaleY() != 1f) return 3;"
+                  "if (!((java.util.List<?>) animatorField(a, \"ul\")).isEmpty()) return 2;"
+                  "v.performClick();"
+                  "a = rec.transformAnimator;"
+                  "b.destroyView(1);"
+                  "b.createView(2, AmProtocol.VIEW_BUTTON);"
+                  "a.pulse(0.5f);"
+                  "if (b.getMountedView(2) != v || v.getScaleX() != 1f || v.getScaleY() != 1f) return 4;"
+                  "b.setRoot(2);"
+                  "b.bindEvent(2, AmProtocol.EV_TAP, 1, 1);"
+                  "b.setTapListener((id, handler, epoch) -> b.setRoot(0));"
+                  "v.performClick();"
+                  "if (recOf(b, 2).transformAnimator != null || v.getScaleX() != 1f) return 5;"
+                  "int modal = modalMotion(ctx, api);"
+                  "if (modal != 0) return modal;")
+                "return 0;")
+               ("finally"
+                "android.os.Build.VERSION.SDK_INT = oldApi;"
+                "android.animation.ValueAnimator.animatorsEnabled = true;")))))
+
+  ;; Alert scale starts inside a detached scrim. Exercise sheet and both nav gates with the same API settings.
+  (def- jvm-modal-motion () -> str
+    (src-lines (:indent 2)
+      (block "private static int modalMotion(Context ctx, int api)"
+        (chain ("try"
+                (block "for (boolean motion : new boolean[]{true, false})"
+                  "android.animation.ValueAnimator.animatorsEnabled = motion;"
+                  "FrameLayout window = windowRoot(ctx);"
+                  "AndroidViewBackend b = new AndroidViewBackend(ctx, window);"
+                  "b.createView(1, AmProtocol.VIEW_BOX);"
+                  "b.createView(2, AmProtocol.VIEW_BOX);"
+                  "b.setRoot(1);"
+                  "b.getMountedView(1).layout(0, 0, 64, 64);"
+                  "b.onCommitPublished(1, 1, 1);"
+                  "View alert = b.getMountedView(2);"
+                  "if (alert.isAttachedToWindow()) return 6;"
+                  "b.presentStackEntries(new PresentationEntry[]{new PresentationEntry(1, 2, AmProtocol.PRES_ALERT, null)});"
+                  "if (!alert.isAttachedToWindow() || (recOf(b, 2).transformAnimator != null) != motion"
+                  "    || alert.getScaleX() != (motion ? 0.92f : 1f)) return 6;"
+                  "b.destroyView(2); b.presentStackEntries(null);"
+                  "b.createView(3, AmProtocol.VIEW_BOX);"
+                  "b.presentStackEntries(new PresentationEntry[]{new PresentationEntry(1, 3, AmProtocol.PRES_SHEET, null)});"
+                  "View sheetScroll = (View) b.getMountedView(3).getParent();"
+                  "if (sheetScroll.isAttachedToWindow() || (((View) sheetScroll.getParent()).getAlpha() == 0f) != motion) return 7;"
+                  "android.app.Dialog.all.get(android.app.Dialog.all.size() - 1).traverse();"
+                  "if (!sheetScroll.isAttachedToWindow()) return 7;"
+                  "b.presentStackEntries(null);"
+                  "b.createView(4, AmProtocol.VIEW_BOX);"
+                  "PresentationEntry[] nav = {new PresentationEntry(1, 4, AmProtocol.PRES_NAV, null)};"
+                  "b.presentStackWithTransition(nav, null);"
+                  "b.onCommitPublished(1, 1, 2);"
+                  "if ((window.getChildAt(2).getVisibility() == View.VISIBLE) != motion) return 8;"
+                  "b.destroy();")
+                "return 0;")
+               ("catch (NoSuchMethodError e)"
+                "if (api >= 26) throw e;"
+                "return 9;")))))
+
+  ;; Drive nested clips through production frame, topology, decoration and pooling entry points.
+  (def- jvm-clip-probe () -> str
+    (src-lines (:indent 2)
+      (block "private static int clips(android.view.View v)"
+        "int n = v.getClipToOutline() ? 1 : 0;"
+        (block "if (v instanceof android.view.ViewGroup)"
+          "android.view.ViewGroup g = (android.view.ViewGroup) v;"
+          (block "for (int i = 0; i < g.getChildCount(); i++)" "n += clips(g.getChildAt(i));"))
+        "return n;")
+      (block "private static void layoutCircle(AndroidViewBackend b, android.view.View outer)"
+        "int px = b.q4ToPx(1024);"
+        "int exact = android.view.View.MeasureSpec.makeMeasureSpec(px, android.view.View.MeasureSpec.EXACTLY);"
+        "outer.measure(exact, exact);"
+        "outer.layout(0, 0, px, px);")
+      (block "private static int clipProbe(Context ctx)"
+        "int previous = android.os.Build.VERSION.SDK_INT;"
+        (chain ("try"
+                (block "for (int api = 24; api <= 36; api++)"
+                  "android.os.Build.VERSION.SDK_INT = api;"
+                  "int code = clipCase(ctx);"
+                  "if (code != 0) return code;")
+                "return 0;")
+               ("catch (NoSuchMethodError e)"
+                "if (android.os.Build.VERSION.SDK_INT >= 26) throw e;"
+                "return 124;")
+               ("finally" "android.os.Build.VERSION.SDK_INT = previous;")))
+      (block "private static int clipCompositing(AndroidViewBackend b, View outer, View middle)"
+        "b.setPropInt(1, AmProtocol.PROP_OPACITY_Q8, 128);"
+        "if (outer.getAlpha() != 128 / 255f || !outer.getClipToOutline()) return 118;"
+        "b.setPropInt(1, AmProtocol.PROP_OPACITY_Q8, 255);"
+        "if (outer.getClipToOutline()) return 118;"
+        "b.setPropInt(2, AmProtocol.PROP_OPACITY_Q8, 200);"
+        "if (!outer.getClipToOutline() || !middle.getClipToOutline()) return 119;"
+        "b.setPropInt(2, AmProtocol.PROP_OPACITY_Q8, 255);"
+        "if (clips(outer) != 1) return 119;"
+        "b.setPropInt(2, AmProtocol.PROP_ROTATE_Q4, 96);"
+        "b.setPropInt(2, AmProtocol.PROP_SCALE_Q8, 230);"
+        "if (!middle.getClipToOutline()) return 120;"
+        "b.setPropInt(2, AmProtocol.PROP_ROTATE_Q4, 0);"
+        "b.setPropInt(2, AmProtocol.PROP_SCALE_Q8, 256);"
+        "if (clips(outer) != 1) return 120;"
+        "b.setFrame(1, 0, 0, 1024, 1024);"
+        "b.setPropInt(1, AmProtocol.PROP_ANIM_DURATION_MS, 180);"
+        "b.setPropInt(1, AmProtocol.PROP_OPACITY_Q8, 128);"
+        "if (outer.getAlpha() != 1f || !outer.getClipToOutline()) return 121;"
+        "outer.animate().finish();"
+        "if (outer.getAlpha() != 128 / 255f || !outer.getClipToOutline()) return 121;"
+        "b.setPropInt(1, AmProtocol.PROP_OPACITY_Q8, 255);"
+        "outer.animate().finish();"
+        "if (outer.getAlpha() != 1f || clips(outer) != 1) return 122;"
+        "b.setPropInt(1, AmProtocol.PROP_ANIM_DURATION_MS, 0);"
+        "return 0;")
+      (block "private static int clipDescendantFade(AndroidViewBackend b, View outer, View image)"
+        "b.setPropInt(3, AmProtocol.PROP_ANIM_DURATION_MS, 180);"
+        "b.setPropInt(3, AmProtocol.PROP_OPACITY_Q8, 128);"
+        "layoutCircle(b, outer);"
+        "if (image.getAlpha() != 1f || clips(outer) != 3) return 125;"
+        "image.animate().finish();"
+        "b.setPropInt(3, AmProtocol.PROP_OPACITY_Q8, 255);"
+        "layoutCircle(b, outer);"
+        "if (image.getAlpha() != 128 / 255f || clips(outer) != 3) return 125;"
+        "image.animate().finish();"
+        "if (image.getAlpha() != 1f || clips(outer) != 1) return 126;"
+        "b.setPropInt(3, AmProtocol.PROP_ANIM_DURATION_MS, 0);"
+        "return 0;")
+      (block "private static int clipCase(Context ctx)"
+        "AndroidViewBackend b = new AndroidViewBackend(ctx, new android.widget.FrameLayout(ctx));"
+        (block "for (int id = 1; id <= 3; id++)"
+          "b.createView(id, id == 3 ? AmProtocol.VIEW_IMAGE : AmProtocol.VIEW_BOX);"
+          "b.setPropInt(id, AmProtocol.PROP_CLIP, 1);"
+          "b.setPropInt(id, AmProtocol.PROP_RADIUS_Q4, 512);"
+          (block "if (id > 1)"
+            "b.insertChild(id - 1, id, 0);"
+            "b.setFrame(id, 0, 0, 1024, 1024);"))
+        "android.view.View outer = b.getMountedView(1), middle = b.getMountedView(2), image = b.getMountedView(3);"
+        "b.setRoot(1);"
+        "layoutCircle(b, outer);"
+        "if (clips(outer) != 1 || outer.getClipToOutline() || middle.getClipToOutline() || !image.getClipToOutline()) return 110;"
+        "int compositing = clipCompositing(b, outer, middle);"
+        "if (compositing != 0) return compositing;"
+        "int fade = clipDescendantFade(b, outer, image);"
+        "if (fade != 0) return fade;"
+        "b.bindEvent(1, AmProtocol.EV_TAP, 1, 1);"
+        "outer.requestFocus();"
+        "if (!outer.getClipToOutline() || clips(outer) != 2) return 116;"
+        "outer.clearFocus();"
+        "if (outer.getClipToOutline() || clips(outer) != 1) return 117;"
+        "b.setPropInt(1, AmProtocol.PROP_BG_RGBA, 0x446688ff);"
+        "if (!outer.getClipToOutline()) return 111;"
+        "b.unsetProp(1, AmProtocol.PROP_BG_RGBA);"
+        "b.setPropInt(1, AmProtocol.PROP_BORDER_W_Q4, 16);"
+        "if (!outer.getClipToOutline() || outer.getForeground() == null) return 112;"
+        "b.unsetProp(1, AmProtocol.PROP_BORDER_W_Q4);"
+        "outer.setForeground(new android.graphics.drawable.ColorDrawable(0x446688ff));"
+        "b.setPropInt(1, AmProtocol.PROP_RADIUS_Q4, 496);"
+        "if (!outer.getClipToOutline()) return 112;"
+        "outer.setForeground(null);"
+        "b.setPropInt(1, AmProtocol.PROP_RADIUS_Q4, 512);"
+        "b.setPropInt(2, AmProtocol.PROP_Z_INDEX, 3);"
+        "if (clips(outer) != 3) return 113;"
+        "b.unsetProp(2, AmProtocol.PROP_Z_INDEX);"
+        "if (clips(outer) != 1) return 113;"
+        "b.setFrame(3, 16, 0, 1024, 1024);"
+        "if (!middle.getClipToOutline()) return 115;"
+        "b.setFrame(3, 0, 0, 1024, 1024);"
+        "b.setFrame(2, 0, 0, 768, 1024);"
+        "layoutCircle(b, outer);"
+        "if (!outer.getClipToOutline()) return 115;"
+        "b.setFrame(2, 0, 0, 1024, 1024);"
+        "layoutCircle(b, outer);"
+        "b.setPropInt(3, AmProtocol.PROP_RADIUS_Q4, 256);"
+        "if (!middle.getClipToOutline() || clips(outer) != 2) return 112;"
+        "b.setPropInt(3, AmProtocol.PROP_RADIUS_Q4, 512);"
+        "b.setPropInt(3, AmProtocol.PROP_TRANSLATE_X_Q4, 16);"
+        "if (!middle.getClipToOutline()) return 115;"
+        "b.setPropInt(3, AmProtocol.PROP_TRANSLATE_X_Q4, 0);"
+        "b.createView(4, AmProtocol.VIEW_SPACER); b.insertChild(2, 4, 1);"
+        "layoutCircle(b, outer);"
+        "if (!middle.getClipToOutline()) return 111;"
+        "b.removeChild(2, 4);"
+        "layoutCircle(b, outer);"
+        "if (clips(outer) != 1) return 110;"
+        "b.destroyView(3);"
+        "layoutCircle(b, outer);"
+        "if (!middle.getClipToOutline()) return 111;"
+        "b.destroyView(2); b.createView(5, AmProtocol.VIEW_BOX);"
+        "if (b.getMountedView(5) != middle || middle.getClipToOutline()"
+        "    || middle.getOutlineProvider() != android.view.ViewOutlineProvider.BACKGROUND) return 113;"
+        "return 0;")))
 
   ;; Return-to-identity, setter-bit, reentrant animation probes, and Java float frame parity.
   (def- jvm-rest-probes () -> str
@@ -1165,6 +1379,7 @@
         "b.setPropInt(1, AmProtocol.PROP_INPUT_TYPE, 2);"
         "b.setPropInt(1, AmProtocol.PROP_RETURN_KEY, 4);"
         "if (SdkLeafJniProbe.calls() != calls + 2 || !java.util.Arrays.equals(before, r.state)) return 64;"
+        "b.setRoot(3);"
         "b.setPropInt(3, AmProtocol.PROP_FOCUSED, -1);"
         "if (!et.isFocused() || !r.textField.desiredFocused) return 65;"
         "b.setPropInt(3, AmProtocol.PROP_FOCUSED, 0);"
@@ -1271,14 +1486,17 @@
         "if (v.isClickable() || (button.dirtyFlags & AndroidViewTypes.DIRTY_TAP) == 0) return 77;"
         "b.destroyView(5);"
         "b.createView(5, AmProtocol.VIEW_BUTTON);"
+        "b.setRoot(5);"
         "if (recOf(b, 5) != button || button.view != v || !v.isClickable() || v.performClick()) return 81;"
         (anon-call "b.setTapListener((id, h, ep) ->"
           "b.destroyView(id);"
-          "b.createView(id, AmProtocol.VIEW_BUTTON);")
+          "b.createView(id, AmProtocol.VIEW_BUTTON);"
+          "b.setRoot(id);")
         "b.bindEvent(5, AmProtocol.EV_TAP, 4, 1);"
         "if (!v.performClick() || recOf(b, 5) != button || button.view != v || !v.isClickable()"
         "    || button.transformAnimator != null || v.getScaleX() != 1f) return 78;"
         "b.setTapListener(null);"
+        "b.setRoot(5);"
         "b.bindEvent(5, AmProtocol.EV_TAP, 5, 2);"
         "if (!v.performClick() || button.transformAnimator == null || v.getScaleX() != 0.94f) return 79;"
         "b.bindEvent(3, AmProtocol.EV_TEXT_CHANGE, 17, 19);"
@@ -1346,7 +1564,7 @@
         "int walk = walkProbe(ctx);"
         (block "if (walk != 0)"
           "return walk;")
-        "AndroidViewBackend b = new AndroidViewBackend(ctx, new FrameLayout(ctx));"
+        "AndroidViewBackend b = new AndroidViewBackend(ctx, windowRoot(ctx));"
         "b.setProfile(AmProtocol.PROFILE_WAVE3_V1);"
         "b.createView(1, AmProtocol.VIEW_IMAGE);"
         "AndroidViewTypes.NodeRecord r = recOf(b, 1);"
@@ -1412,6 +1630,8 @@
       (splice (jvm-motion-probes))
       (splice (jvm-motion-parities))
       (splice (jvm-frame-probe))
+      (splice (jvm-modal-motion))
+      (splice (jvm-clip-probe))
       (splice (jvm-rest-probes))
       (splice (jvm-pool-probes))
       (splice (jvm-walk-probes))
@@ -1458,7 +1678,7 @@
   (def- motion-specs () -> (list (vec str))
     (mutant-specs
       (chrome "defBg instanceof ColorDrawable" "false" "135")
-      (chrome " && rec.view.getBackground() == defBg" "" "136")
+      (chrome " && v.getBackground() == defBg" "" "136")
       (leaf "0 pid a0 x y arm out" "0 pid a0 x y 0 out" "137")
       (leaf "am_sdk_s_f32_round a1) 0 db" "am_sdk_s_f32_round a2) 0 db" "138")
       (leaf "(= (bit-and a3 18) 18)" "(= (bit-and a3 18) 16)" "139")
@@ -1611,16 +1831,16 @@
       (if (= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] SDK host build: " (at r 1) (at r 2))) -1))))
 
   ;; Require the raw exit (negative signals never match), exact probe marker and no stderr diagnostics.
-  (def- style-run ((java str) (cls str) (so str) (code str)) -> bool (!io !exec)
+  (def- jvm-probe-run ((java str) (cls str) (so str) (mode str) (code str)) -> bool (!io !exec)
     (let* ((r (sys-exec (list java "-Xcheck:jni" (cat "-Dalien.sdk.leaf.lib=" so) "-cp" cls
-                              "com.alien.touch.sdk.SdkLeafJvmRunner" "style") ""))
-           (want (cat "STYLE " code "\n"))
+                              "com.alien.touch.sdk.SdkLeafJvmRunner" mode) ""))
+           (want (cat (if (equal mode "draw") "DRAW " "STYLE ") code "\n"))
            ;; JDK 8's launcher can emit this exact line before main, even for a no-op class.
            (jdk8 (cat "WARNING in native method: JNI call made without checking exceptions when required to from "
                       "CallStaticObjectMethod\n" want)))
       (if (and (= (car r) (int code)) (or (equal (cadr r) want) (equal (cadr r) jdk8)) (equal (nth 2 r) ""))
         t
-        (progn (print-err (cat "[FAIL] SDK style expected " code ", got " (str (car r)) "\n" (cadr r) (nth 2 r)))
+        (progn (print-err (cat "[FAIL] SDK " mode " expected " code ", got " (str (car r)) "\n" (cadr r) (nth 2 r)))
                nil))))
 
   ;; The stale-leaf edit sends tagged requests through the old untagged path, so class initialization must reject it.
@@ -1640,7 +1860,7 @@
              (rc (cond ((not once) -1)
                        (native (style-leaf wd body compile link lib))
                        (t (style-host javac cls dir body (at (style-files) idx))))))
-        (if (and (= rc 0) (style-run java cp lib (at m 3)))
+        (if (and (= rc 0) (jvm-probe-run java cp lib "style" (at m 3)))
           (progn (print (cat "[OK] SDK " (at m 0) " mutant killed: " (at m 1) " (exit " (at m 3) ")"))
                  (style-loop java javac wd cls so leaf hosts compile link (cdr specs) (+ n 1)))
           (progn (print-err (cat "[FAIL] SDK style mutant survived or drifted: " (at m 1))) -1)))))
@@ -1648,6 +1868,69 @@
   ;; Keep the source and javac output names paired for each host mutant family.
   (def- style-files () -> (vec str)
     (vec "AndroidViewBackend.java" "AndroidViewChromeStyle.java" "AndroidViewTypes.java"))
+
+  ;; Drive faults through the draw probe in fresh JVMs so they cannot shadow unrelated SDK mutants.
+  (def- draw-mutants ((java str) (javac str) (wd str) (cls str) (so str) (dir str)
+                       (specs (list (vec str))) (n i64)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null specs)
+      (progn (print (cat "[OK] Android draw: " (str n) " exact-exit negative controls")) 0)
+      (let* ((m (car specs))
+             (name (at m 0))
+             (src-dir (if (equal name "ViewGroup.java") (sh/path-join wd "stubs/android/view") dir))
+             (src (read-file (sh/path-join src-dir name)))
+             (out (sh/path-join wd (cat "draw-" (str n))))
+             (needle (at m 1)))
+        (if (and (= (len (s/split-str src needle)) 2)
+                 (= (style-host javac cls out (s/replace-all src needle (at m 2)) name) 0)
+                 (jvm-probe-run java (cat out ":" cls) so "draw" (at m 3)))
+          (draw-mutants java javac wd cls so dir (cdr specs) (+ n 1))
+          (progn (print-err (cat "[FAIL] Android draw negative control: " needle)) -1)))))
+
+  ;; Require distinct failures for the feedback and clip invariants, including framebuffer work in a pulse.
+  (def check-draw-mutants ((root str) (wd str) (java str) (javac str) (cls str) (so str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((dir (sh/path-join root "ext/touch/android/sdk/java/com/alien/touch/sdk"))
+           (chrome "AndroidViewChromeStyle.java")
+           (layout "AlienLayoutViewGroup.java")
+           (modal "AndroidViewModalPresenter.java")
+           (backend "AndroidViewBackend.java")
+           (feedback-start "va.setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f));"))
+      (if (jvm-probe-run java cls so "draw" "0")
+        (draw-mutants java javac wd cls so dir
+          (list
+            (vec chrome "        if (!animatorsEnabled(rec.view)) return;" "" "101")
+            (vec "AndroidViewBackend.java" "rec.view != v || !v.isAttachedToWindow()" "rec.view != v" "105")
+            (vec chrome "if (!animatorsEnabled(rec.view)) return;"
+              "if (!rec.view.isAttachedToWindow() || !animatorsEnabled(rec.view)) return;" "106")
+            (vec modal "&& animatorsEnabled(rootContainer)\n                        && TextMeasureCache.xformOp"
+              "&& ValueAnimator.areAnimatorsEnabled()\n                        && TextMeasureCache.xformOp" "109")
+            (vec modal "&& animatorsEnabled(rootContainer)) {\n                    sheetScroll.setTranslationY"
+              "&& sheetScroll.isAttachedToWindow() && animatorsEnabled(rootContainer)) {\n                    sheetScroll.setTranslationY"
+              "107")
+            (vec backend "AndroidViewChromeStyle.animatorsEnabled(v) ? 2 : 0"
+              "android.animation.ValueAnimator.areAnimatorsEnabled() ? 2 : 0" "124")
+            (vec layout "&& getAlpha() == 1f && " "&& " "118")
+            (vec layout "child.getAlpha() == 1f && " "" "119")
+            (vec layout "&& getMatrix().isIdentity() && " "&& " "120")
+            (vec layout " && !hasTransientState()" "" "121")
+            (vec backend "rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);\n                        AlienLayoutViewGroup.refreshRoundedClips(v);"
+              "rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);" "122")
+            (vec "ViewGroup.java" "    for (View v : kids) if (v.hasTransientState()) return true;" "" "125")
+            (vec layout "node = ((View) node).getParent()"
+              "node = node == view ? view.getParent() : null" "126")
+            (vec layout "!isFocused() && " "" "116")
+            (vec layout "super.onFocusChanged(gain, direction, old);\n        refreshRoundedClip();"
+              "super.onFocusChanged(gain, direction, old);" "116")
+            (vec chrome "rec.transformAnimator.cancel();" "" "104")
+            (vec chrome feedback-start (cat feedback-start " va.addUpdateListener(a -> v.requestLayout());") "103")
+            (vec chrome feedback-start (cat feedback-start " va.addUpdateListener(a -> v.draw(null));") "103")
+            (vec layout "if (getClipToOutline() == elide) setClipToOutline(!elide);" "" "110")
+            (vec layout "getBackground() == null && " "" "111")
+            (vec layout "getForeground() == null && " "" "112")
+            (vec layout "getZ() == 0f && child.getZ() == 0f" "true" "113")
+            (vec layout "child.getMatrix().isIdentity() && " "" "115")
+            (vec layout "&& ((RoundRectOutlineProvider) child.getOutlineProvider()).radius >= parent.radius" "" "112"))
+          0)
+        -1)))
 
   ;; Reject a failing baseline before trying either family of single-site production mutants.
   (def check-style-mutants ((root str) (wd str) (java str) (javac str) (cls str) (so str) (target str)
@@ -1661,7 +1944,7 @@
                        (read-file (sh/path-join dir (at names 2)))))
            (compile (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "--target"
                           target "-O2")))
-      (if (style-run java cls so "0")
+      (if (jvm-probe-run java cls so "style" "0")
         (style-loop java javac wd cls so leaf hosts compile link
           (append (deco/decoration-specs)
             (append (motion-specs) (append (frame-specs) (append (pool-specs) (append (walk-specs) (style-specs)))))) 0)

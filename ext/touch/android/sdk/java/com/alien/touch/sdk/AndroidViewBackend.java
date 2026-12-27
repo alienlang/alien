@@ -1,6 +1,5 @@
 package com.alien.touch.sdk;
 
-import android.animation.ValueAnimator;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
@@ -21,7 +20,6 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.view.ViewOutlineProvider;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
@@ -230,9 +228,9 @@ public final class AndroidViewBackend implements AlienViewBackend {
             View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
 
         rootContainer.removeAllViews();
-        rootContainer.addView(mainLayer, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
-        rootContainer.addView(modalLayer, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
-        rootContainer.addView(transitionOverlayLayer, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+        for (View layer : new View[] {mainLayer, modalLayer, transitionOverlayLayer}) {
+            rootContainer.addView(layer, new FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT));
+        }
 
         this.modalPresenter = new AndroidViewModalPresenter(
             context, rootContainer, mainLayer, modalLayer, transitionOverlayLayer, this);
@@ -1498,7 +1496,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
         } else if (propId == AmProtocol.PROP_OPACITY_Q8) {
             final float targetA = Math.max(0f, Math.min(1f, value / 255.0f));
             int ap = TextMeasureCache.alphaPlan(rec.state, targetA, v.getAlpha(),
-                (rec.alphaEndAction != null ? 1 : 0) | (ValueAnimator.areAnimatorsEnabled() ? 2 : 0),
+                (rec.alphaEndAction != null ? 1 : 0) | (AndroidViewChromeStyle.animatorsEnabled(v) ? 2 : 0),
                 rec.dirtyFlags, propOut);
             // Alpha plan: 1 cancel, 2 set, 4 animate, ap >>> 3 gives the new dirty flags.
             if ((ap & 1) != 0) AndroidViewChromeStyle.cancelAlphaAnimation(rec);
@@ -1511,6 +1509,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                         if (rec.alphaEndAction != this) return;
                         rec.alphaEndAction = null;
                         rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, targetA != 1f);
+                        AlienLayoutViewGroup.refreshRoundedClips(v);
                     }
                 };
                 rec.alphaEndAction = endAction;
@@ -1518,6 +1517,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
             }
             if (nodes.get(id) == rec && rec.view == v) {
                 rec.setDirty(AndroidViewTypes.DIRTY_ALPHA, ((ap >>> 3) & AndroidViewTypes.DIRTY_ALPHA) != 0);
+                AlienLayoutViewGroup.refreshRoundedClips(v);
             }
         } else if (propId == AmProtocol.PROP_CHECKED) {
             setCommittedToggle(rec, on, true);
@@ -1537,17 +1537,7 @@ public final class AndroidViewBackend implements AlienViewBackend {
                 ((ViewGroup) v).setClipChildren(on || rec.scrollView != null);
                 ((ViewGroup) v).setClipToPadding(on || rec.scrollView != null);
                 rec.setDirty(AndroidViewTypes.DIRTY_GROUP_CLIP, on);
-                int ca = TextMeasureCache.clipPlan(rec.state, value,
-                    (rec.dirtyFlags & AndroidViewTypes.DIRTY_OUTLINE) != 0 ? 1 : 0);
-                if (ca == 1) {
-                    v.setOutlineProvider(ViewOutlineProvider.BOUNDS);
-                    v.setClipToOutline(true);
-                    rec.dirtyFlags |= AndroidViewTypes.DIRTY_OUTLINE;
-                } else if (ca == 2) {
-                    // Keep the outline for shadows until recycle.
-                    v.setClipToOutline(false);
-                }
-                AndroidViewChromeStyle.applyRoundedClip(rec, viewPool);
+                AndroidViewChromeStyle.applyRoundedClip(rec, viewPool, true);
             }
         } else if (propId == AmProtocol.PROP_TEXT_REV) {
             if (rec.textField != null && v instanceof EditText) {
@@ -1692,7 +1682,6 @@ public final class AndroidViewBackend implements AlienViewBackend {
             applyImageFit(rec, ScaleType.CENTER_CROP);
             if (rec.staleAsset(inc, seq)) return;
             if (applyBatchDepth > 0) markBackgroundDirty(id, rec);
-            else AndroidViewChromeStyle.applyRoundedClip(rec, viewPool);
         }
     }
 
@@ -1865,8 +1854,8 @@ public final class AndroidViewBackend implements AlienViewBackend {
             long incarnation = rec.incarnation;
             target.setOnClickListener(act != 9 ? null : view -> {
                 if (tapListener != null) tapListener.onTap(id, handlerId, viewEpoch);
-                if (nodes.get(id) != rec || rec.incarnation != incarnation || rec.view != v) return;
-                if (ValueAnimator.areAnimatorsEnabled() && TextMeasureCache.xformOp(
+                if (nodes.get(id) != rec || rec.incarnation != incarnation || rec.view != v || !v.isAttachedToWindow()) return;
+                if (TextMeasureCache.xformOp(
                         rec.state, 2, rec.transformAnimator != null ? 1 : 0, 0, 0, 0, 0, null) != 0) {
                     AndroidViewChromeStyle.startFeedbackScale(rec, 0.94f, 180L);
                 }

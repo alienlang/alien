@@ -301,7 +301,7 @@
     "prop_int_op" "f32_mul" "f32_one_minus" "mul_q54" "anim_ease_f32" "xform_op"
     "pool_typo_op" "modal_diff" "img_asset_op" "chrome_transition" "layout_op" "modal_geom"
     "touch_fsm_op" "f32_round" "f64_round" "scalar_plan" "chrome_apply_d" "f32_eq"
-    "xform_apply" "compositor_plan" "clip_plan" "px_q4_rational" "viewport_op"
+    "xform_apply" "compositor_plan" "px_q4_rational" "viewport_op"
     "child_frame_plan" "bench_stats" "viewport_plan" "measured_q4" "sat_sub"
     "scroll_host_op" "list_window_op" "asset_op" "alpha_plan" "text_rev_op" "surface_op"
     "gesture_classify" "gesture_op" "image_commit_op" "m3_tint_plan" "prop_int_raw"
@@ -341,7 +341,7 @@
                 (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) nseen bits)))
             (scan-elf-syms bs symoff entsz nsyms stroff strend (fx+ i 1) seen bits)))))))
 
-;; Locate ELF64 SHT_SYMTAB (type=2) and require the exact 57-bit mask of GLOBAL HIDDEN functions.
+;; Locate ELF64 SHT_SYMTAB (type=2) and require the exact 56-bit mask of GLOBAL HIDDEN functions.
 (def- audit-elf-symtab ((bs str) (shoff i64) (shent i64) (shnum i64) (i i64) (bits any)) -> i64
   (if (fx>= i shnum)
     -1
@@ -363,7 +363,7 @@
               (cond
                 ((or (fx< stroff 0) (fx< strsz 0) (fx> stroff blen) (fx> strsz (fx- blen stroff))) -1)
                 ((fx= (scan-elf-syms bs symoff entsz (fx/ symsz entsz)
-                        stroff (fx+ stroff strsz) 1 0 bits) (fx- (fxshl 1 57) 1)) 0)
+                        stroff (fx+ stroff strsz) 1 0 bits) (fx- (fxshl 1 56) 1)) 0)
                 (t -1)))))))))
 
 ;; Verify ELF64 relocatable object magic, e_machine, 0 UND and exact hidden leaves (0=ok, 1=skip, -1=fail).
@@ -407,7 +407,7 @@
         (progn (print-err (cat "[FAIL] test_android_sdk_leaf_s target " tgt ":\n" (at rc 1) (at rc 2))) -1)
         (progn
           (print (cat "[OK] test_android_sdk_leaf_s target " tgt
-                      " (" (str (len (read-file obj))) " B, 0 UND, 57 hidden)"))
+                      " (" (str (len (read-file obj))) " B, 0 UND, 56 hidden)"))
           (run-target-specs alien src wd hdr nm irv (cdr xs) nil (fx+ skips vr)))))))
 
 ;; Return true iff `text` contains register token `reg` bounded by non-identifier characters.
@@ -746,10 +746,10 @@
     (:eq "chrome_apply_d" ("NULL, 36, 2, 0, fbits(2.0f), out" "0"))
     (:eq "color_math_op" ("10, 21, 0" "1") ("10, 107, 0" "2") ("10, 105, 0" "0") ("10, 24, 0" "0"))))
 
-;; Emit part 4 of the C11 unit (f32_eq, xform_apply, compositor_plan, clip_plan vs original Java logic).
+;; Emit part 4 of the C11 unit (f32_eq, xform_apply, compositor_plan vs original Java logic).
 (def- c11-unit-src-4 () -> str
   (c-code!
-    "  /* 9. f32_eq / xform_apply / compositor_plan / clip_plan vs original Java float logic */"
+    "  /* 9. f32_eq / xform_apply / compositor_plan vs original Java float logic */"
     (:eq "f32_eq" ("fbits(0.0f), fbits(-0.0f)" "1") ("fbits(NAN), fbits(NAN)" "0"))
     "  long xf_n = full ? 20000000L : 200000L;"
     "  for (long i = 0; i < xf_n; i++) {"
@@ -790,20 +790,7 @@
     "    if (r2 & 1) assert(o1[4] == (wp < 0 ? 0 : wp) && o1[5] == (hp < 0 ? 0 : hp));"
     "    else assert(o1[4] == -7 && o1[5] == -7);"
     "  }"
-    (:eq "compositor_plan" ("NULL, 36, fbits(1.0f), 0, 0, 0, 0, 0, 0, out" "0"))
-    "  for (long i = 0; i < 200000; i++) {"
-    "    int64_t cs[36];"
-    "    for (int k = 0; k < 36; k++) cs[k] = (int64_t)xs64();"
-    "    cs[2] = (int64_t)(xs64() % 13);"
-    "    if (xs64() & 1) cs[9] = fbits(pick_float());"
-    "    if (xs64() & 1) cs[11] = fbits(pick_float());"
-    "    int64_t val = (int64_t)(xs64() & 1), od = (int64_t)(xs64() & 1);"
-    "    float cr = bitsf((uint32_t)cs[9]), ac = bitsf((uint32_t)cs[11]);"
-    "    int rounded = (cs[1] & 8) != 0 && cr > 0.0f && (am_sdk_s_chrome_flags(cs[2]) & 32) != 0;"
-    "    int64_t want = (!rounded && ac <= 0.0f) ? (val ? 1 : (od ? 2 : 0)) : 0;"
-    "    assert(am_sdk_s_clip_plan(cs, 36, val, od) == want);"
-    "  }"
-    (:eq "clip_plan" ("NULL, 36, 1, 0" "0"))))
+    (:eq "compositor_plan" ("NULL, 36, fbits(1.0f), 0, 0, 0, 0, 0, 0, out" "0"))))
 
 ;; Emit part 5 of the C11 unit (rational px -> q4 and the Activity viewport state machine).
 (def- c11-unit-src-5 () -> str
@@ -871,7 +858,7 @@
     (c11-unit-src-8) (c11-unit-src-67)
     (sfx/c11-unit-src-9) (sfx/c11-unit-src-10) (sfx2/c11-unit-src-13) (sfx2/c11-style)
     "  printf(\"[OK] test_android_sdk_leaf_s (C11 caller ASan/UBSan + header parity\""
-    "         \" + ABI boundary checks: all 57 leaves verified%s)\\n\","
+    "         \" + ABI boundary checks: all 56 leaves verified%s)\\n\","
     "         full ? \", exhaustive 2^32 f32_round sweep\" : \"\");"
     "  return 0;"
     "}"))
@@ -1051,7 +1038,7 @@
           "[SKIP] test_android_sdk_leaf_s (Valgrind): valgrind not found"
           (exec-ok! (list vg "-q" "--error-exitcode=97" "--leak-check=full" pbin)
             "test_android_sdk_leaf_s (Valgrind)"
-            (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 57 leaves)") 0))))))
+            (print "[OK] test_android_sdk_leaf_s (Valgrind memcheck: 0 errors, 0 leaks, 56 leaves)") 0))))))
 
 ;; Compile and run C11 unit + ASan/UBSan suite against host am_sdk_leaf_s.o and --emit-header.
 (def- run-c11-checks ((root str) (wd str) (host-obj str) (emitted-h str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1105,7 +1092,9 @@
         (:imp "java.util.*")
         "  public interface AnimatorUpdateListener { void onAnimationUpdate(ValueAnimator a); }"
         "  public static boolean animatorsEnabled = true;"
-        "  public static boolean areAnimatorsEnabled() { return animatorsEnabled; }"
+        "  public static boolean areAnimatorsEnabled() {"
+        "    if (android.os.Build.VERSION.SDK_INT < 26) throw new NoSuchMethodError();"
+        "    return animatorsEnabled;" "  }"
         "  private float v0, v1, cur; private boolean cancelled;"
         "  private final List<AnimatorUpdateListener> ul = new ArrayList<AnimatorUpdateListener>();"
         "  private final List<AnimatorListener> ll = new ArrayList<AnimatorListener>();"
@@ -1117,13 +1106,32 @@
         "  public void addListener(AnimatorListener l) { ll.add(l); }"
         (:get ("Object" "getAnimatedValue" "Float.valueOf(cur)"))
         "  public void start() { cancelled = false; cur = v0; }"
+        "  public void pulse(float f) {"
+        "    if (cancelled) return;"
+        "    cur = v0 + (v1 - v0) * f; applyFrame(f);"
+        "    for (AnimatorUpdateListener l : ul) l.onAnimationUpdate(this);"
+        "    if (f == 1f) for (AnimatorListener l : ll) l.onAnimationEnd(this);" "  }"
+        (:pnoop "applyFrame(float f)")
         "  public void cancel() {"
         "    if (!cancelled) { cancelled = true; for (AnimatorListener l : ll) l.onAnimationCancel(this); }" "  }")
+      ("public class PropertyValuesHolder"
+        "  final String property; final float value;"
+        "  private PropertyValuesHolder(String p, float v) { property = p; value = v; }"
+        "  public static PropertyValuesHolder ofFloat(String p, float v) { return new PropertyValuesHolder(p, v); }")
       ("public class ObjectAnimator extends ValueAnimator"
         (:imp "android.view.View")
         "  final View target; final String prop; final float val;"
         "  ObjectAnimator(View t, String p, float v) { target = t; prop = p; val = v; }"
         "  public static ObjectAnimator ofFloat(View t, String p, float v) { return new ObjectAnimator(t, p, v); }"
+        "  private PropertyValuesHolder[] properties; private float sx, sy;"
+        "  public static ObjectAnimator ofPropertyValuesHolder(View v, PropertyValuesHolder... props) {"
+        "    ObjectAnimator a = new ObjectAnimator(v, null, 0f); a.properties = props; return a;" "  }"
+        "  public void start() { super.start(); sx = target.getScaleX(); sy = target.getScaleY(); }"
+        "  protected void applyFrame(float f) {"
+        "    for (PropertyValuesHolder h : properties) {"
+        "      if (View.SCALE_X.equals(h.property)) target.setScaleX(sx + (h.value - sx) * f);"
+        "      if (View.SCALE_Y.equals(h.property)) target.setScaleY(sy + (h.value - sy) * f);"
+        "    }" "  }"
         "  public void apply() { if (View.TRANSLATION_Z.equals(prop)) target.setTranslationZ(val); }")
       ("public class StateListAnimator"
         "  private ObjectAnimator pressedAnim;"
@@ -1204,11 +1212,19 @@
         "  public int getIdentifier(String n, String d, String p) {"
         "    lookups++; return n.equals(\"hero\") || n.equals(\"raw/hero\") ? 101 : 0;" "  }"
         "  public InputStream openRawResource(int id) throws IOException { throw new FileNotFoundException(); }"))
+    (pkg "android.provider"
+      ("public class Settings"
+        "  public static class Global {"
+        "    public static final String ANIMATOR_DURATION_SCALE = \"animator_duration_scale\";"
+        "    public static float getFloat(Object resolver, String key, float fallback) {"
+        "      return ANIMATOR_DURATION_SCALE.equals(key) && !android.animation.ValueAnimator.animatorsEnabled ? 0f : fallback;"
+        "    }" "  }"))
     (pkg "android.content"
       ("public class Context"
         (:imp "android.content.res.*" "android.view.inputmethod.InputMethodManager")
         "  private final Resources res = new Resources(); private final AssetManager am = new AssetManager();"
         "  public final InputMethodManager ime = new InputMethodManager();"
+        "  public Object getContentResolver() { return this; }"
         "  public <T> T getSystemService(Class<T> c) { return c.cast(ime); }"
         (:get ("Context" "getApplicationContext" "this") ("Resources" "getResources" "res")
               ("AssetManager" "getAssets" "am") ("String" "getPackageName" "\"com.alien.touch.sdk\"")))
@@ -1246,6 +1262,7 @@
         "    if (android.os.Build.VERSION.SDK_INT < 33) throw new NoSuchMethodError(); return back; }"
         "  public void setOnKeyListener(DialogInterface.OnKeyListener l) { keys = l; }"
         "  public void show() { if (failShow) throw new IllegalStateException(\"no window\"); shown = true; }"
+        "  public void traverse() { if (shown) root.attached = true; }"
         "  public void dismiss() { shown = false; root.detach(); }")
       ("public class Instrumentation"
         (:imp "android.content.Context" "android.os.Bundle")
@@ -1267,6 +1284,10 @@
 (def- emit-stubs-gfx-text ((dir str)) -> i64 (!fs !exec)
   (java-stubs! dir
     (pkg "android.graphics"
+      ("public class Matrix"
+        "  private final boolean identity;"
+        "  public Matrix(boolean identity) { this.identity = identity; }"
+        "  public boolean isIdentity() { return identity; }")
       ("public final class Color"
         (:int "BLACK = 0xFF000000, WHITE = 0xFFFFFFFF, TRANSPARENT = 0")
         "  public static int red(int c) { return (c >> 16) & 0xFF; }"
@@ -1395,9 +1416,14 @@
         "  public ViewPropertyAnimator translationY(float f) { return this; }"
         "  public ViewPropertyAnimator setDuration(long d) { return this; }"
         "  public ViewPropertyAnimator withEndAction(Runnable r) { end = r; return this; }"
-        "  public void start() { cancelled = false; }"
+        "  public void start() { cancelled = false; v.transientState = true; }"
+        "  public void finish() {"
+        "    if (cancelled) return;"
+        "    v.setAlpha(a); v.transientState = false;"
+        "    Runnable action = end; end = null; if (action != null) action.run();"
+        "  }"
         "  public void cancel() {"
-        "    cancelled = true; end = null; Runnable h = onCancel; onCancel = null; if (h != null) h.run();" "  }"
+        "    cancelled = true; end = null; v.transientState = false; Runnable h = onCancel; onCancel = null; if (h != null) h.run();" "  }"
         "  public static Runnable onCancel;")
       ("public interface WindowInsetsController"
         "  int APPEARANCE_LIGHT_STATUS_BARS = 8, APPEARANCE_LIGHT_NAVIGATION_BARS = 16;"
@@ -1437,7 +1463,11 @@
         (:int "NO_ID = -1, VISIBLE = 0, GONE = 8"
               "IMPORTANT_FOR_ACCESSIBILITY_AUTO = 0, IMPORTANT_FOR_ACCESSIBILITY_YES = 1"
               "IMPORTANT_FOR_ACCESSIBILITY_NO = 2, IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS = 4")
-        "  public static final String TRANSLATION_Z = \"translationZ\";"
+        "  public static final String TRANSLATION_Z = \"translationZ\", SCALE_X = \"scaleX\", SCALE_Y = \"scaleY\";"
+        "  public int layouts, recordings, layoutRequests;"
+        "  public android.graphics.Matrix getMatrix() {"
+        "    return new android.graphics.Matrix(tx == 0f && ty == 0f && rot == 0f && sx == 1f && sy == 1f);"
+        "  }"
         "  private static int nextId = 1; public static int generateViewId() { return nextId++; }"
         "  public interface OnClickListener { void onClick(View v); }"
         "  public interface OnTouchListener { boolean onTouch(View v, MotionEvent ev); }"
@@ -1485,19 +1515,20 @@
                "removeOnLayoutChangeListener(OnLayoutChangeListener l)"
                "setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener l)" "requestApplyInsets()"
                "getWindowVisibleDisplayFrame(android.graphics.Rect r)"
-               "sendAccessibilityEvent(int t)" "draw(Canvas c)")
+               "sendAccessibilityEvent(int t)")
+        "  public void draw(Canvas c) { recordings++; }"
         (:pnoop "onLayout(boolean ch, int l, int t, int r, int b)"
                 "onScrollChanged(int l, int t, int ol, int ot)" "dispatchDraw(Canvas c)")
         (:ret ("boolean" "removeCallbacks(Runnable r)" "true"))
         "  void setParent(ViewParent p) { parent = p; }"
         "  public void setLayoutParams(ViewGroup.LayoutParams p) { lp = p; requestLayout(); }"
-        "  public void requestLayout() { layoutReq = true; }"
+        "  public void requestLayout() { layoutReq = true; layoutRequests++; }"
         "  public void measure(int ws, int hs) { onMeasure(ws, hs); }"
         "  protected void onMeasure(int ws, int hs) {"
         "    setMeasuredDimension(MeasureSpec.getSize(ws), MeasureSpec.getSize(hs));" "  }"
         "  protected void setMeasuredDimension(int w, int h) { measW = w; measH = h; }"
         "  public void layout(int l, int t, int r, int b) {"
-        "    left = l; top = t; right = r; bottom = b; layoutReq = false; onLayout(true, l, t, r, b);" "  }"
+        "    layouts++; left = l; top = t; right = r; bottom = b; layoutReq = false; onLayout(true, l, t, r, b);" "  }"
         "  public void offsetLeftAndRight(int dx) { left += dx; right += dx; }"
         "  public void offsetTopAndBottom(int dy) { top += dy; bottom += dy; }"
         "  public void scrollTo(int x, int y) {"
@@ -1537,9 +1568,12 @@
         "  public View getChildAt(int i) { return kids.get(i); }"
         "  public void addView(View v) { addView(v, kids.size()); }"
         "  public void addView(View v, LayoutParams lp) { v.setLayoutParams(lp); addView(v, kids.size()); }"
-        "  public void addView(View v, int idx) { kids.add(idx, v); v.setParent(this); v.attached = true; }"
+        "  public void addView(View v, int idx) { kids.add(idx, v); v.setParent(this); }"
         "  public View findFocus() {"
         "    for (View v : kids) { View f = v.findFocus(); if (f != null) return f; } return super.findFocus();" "  }"
+        "  @Override public boolean hasTransientState() {"
+        "    for (View v : kids) if (v.hasTransientState()) return true;"
+        "    return super.hasTransientState();" "  }"
         "  public boolean hasFocus() { return findFocus() != null; }"
         "  public void clearFocus() {"
         "    View f = findFocus(); if (f == null || f == this) super.clearFocus(); else f.clearFocus();" "  }"
@@ -1661,6 +1695,9 @@
     "    if (args.length == 1 && args[0].equals(\"style\")) {"
     "      int code = styleProbe(); System.out.println(\"STYLE \" + code); System.exit(code);"
     "    }"
+    "    if (args.length == 1 && \"draw\".equals(args[0])) {"
+    "      int res = drawChecks(); System.out.println(\"DRAW \" + res); System.exit(res);"
+    "    }"
     "    if (Boolean.getBoolean(\"alien.sdk.bench\")) {"
     "      timeImmediateUpdates(new AndroidViewTypes.NodeRecord(new android.view.View(new Context()),"
     "          AmProtocol.VIEW_BOX), \"plain JVM\"); return;"
@@ -1670,6 +1707,8 @@
     "    if (t.finishCode != Activity.RESULT_OK) {"
     "      throw new AssertionError(\"BackendReuseTest failed:\\n\" + t.finishResult.getString(\"stack\"));"
     "    }"
+    "    int draw = drawChecks(); chk(draw == 0, \"Android draw gates exit \" + draw);"
+    "    System.out.println(\"[OK] Android draw (API 24..36 stubs): 130 animation pulses, 0 layouts/recordings; clips 3 -> 1\");"
     "    /* 2. Direct live JNI boundary checks across scroll, modal, image, layout, touch FSM */"
     (:chk ("velQ4(Long.MIN_VALUE, 1L) == -512" "MIN_VALUE vel")
           ("velQ4(Long.MAX_VALUE, 1L) == 512" "MAX_VALUE vel")
@@ -1762,7 +1801,7 @@
     "    final AndroidViewTypes.TextFieldState tfs = new AndroidViewTypes.TextFieldState();"
     "    final android.widget.EditText et = new android.widget.EditText(ctx) {"
     "      @Override public void setText(CharSequence s) {"
-    "        super.setText(s); AndroidViewChromeStyle.applyBackground(bgRec, null);"
+    "        super.setText(s); AndroidViewChromeStyle.applyBackground(bgRec, new AndroidViewTypes.ViewPool());"
     "      }"
     "    };"
     "    et.setText(\"1234567890\"); et.setSelection(10);"
@@ -1879,6 +1918,13 @@
 ;; Return part 4 of the live JVM test runner (float32 unit/viewport/velocity/density/xformApply parity).
 (def- jvm-runner-part-4 () -> str
   (j-code!
+    "  private static FrameLayout windowRoot(Context c) {"
+    "    FrameLayout window = new FrameLayout(c); window.attached = true; return window;"
+    "  }"
+    "  private static int drawChecks() {"
+    "    Context ctx = new Context(); int code = feedbackProbe(ctx);"
+    "    return code == 0 ? clipProbe(ctx) : 100 + code;"
+    "  }"
     "  /* Original Java applyTransformValues decision logic (reference for xformApply). */"
     "  private static int refApply(float[] v, int dirty) {"
     "    int m = 0, nd = dirty & ~60;"
@@ -1970,18 +2016,23 @@
     "    }"
     "    chk(pivotHits > 5000, \"compositor lazy pivot coverage \" + pivotHits);"
     "    runCompositorGates(); runM3TintChecks();"
-    "    long[] cst = new long[TextMeasureCache.NODE_WORDS];"
+    "    long[] cst = new long[TextMeasureCache.NODE_WORDS], clipOut = new long[5];"
     "    for (int i = 0; i < 50000; i++) {"
     "      for (int k = 0; k < cst.length; k++) cst[k] = rc.nextLong();"
     "      cst[2] = rc.nextInt(13);"
-    "      if (rc.nextBoolean()) cst[9] = Float.floatToRawIntBits(pickF(rc));"
-    "      if (rc.nextBoolean()) cst[11] = Float.floatToRawIntBits(pickF(rc));"
-    "      int val = rc.nextInt(2), od = rc.nextInt(2);"
-    "      float curRad = Float.intBitsToFloat((int) cst[9]), appClipRad = Float.intBitsToFloat((int) cst[11]);"
-    "      boolean rounded = (cst[1] & TextMeasureCache.NF_HAS_RAD) != 0L && curRad > 0f"
-    "          && (TextMeasureCache.scalarOp(3, (int) cst[2], 0, 0, 0, 0) & 32) != 0;"
-    "      int want = (!rounded && appClipRad <= 0f) ? (val != 0 ? 1 : (od != 0 ? 2 : 0)) : 0;"
-    "      chk(TextMeasureCache.clipPlan(cst, val, od) == want, \"clipPlan #\" + i);"
+    "      float curRad = pickF(rc), oldRad = (i & 2) == 0 ? 0f : Math.abs(pickF(rc));"
+    "      if (Float.isNaN(oldRad)) oldRad = 0f;"
+    "      cst[9] = Float.floatToRawIntBits(curRad); cst[11] = Float.floatToRawIntBits(oldRad);"
+    "      boolean clip = (i & 1) != 0;"
+    "      int dirty = (clip ? 512 : 0) | ((i & 4) != 0 ? 256 : 0);"
+    "      boolean chromeRound = (TextMeasureCache.scalarOp(3, (int) cst[2], 0, 0, 0, 0) & 32) != 0;"
+    "      float radius = (cst[1] & TextMeasureCache.NF_HAS_RAD) != 0 && curRad > 0f && (clip || chromeRound) ? curRad : 0f;"
+    "      int want = radius == oldRad ? (radius > 0f ? 0 : clip ? 2 : (dirty & 256) != 0 ? 4 : 0)"
+    "          : radius > 0f ? 1 : clip ? 2 : 3;"
+    "      int act = TextMeasureCache.bgClipPlan(cst, dirty, oldRad > 0f ? 49 : 33, clipOut);"
+    "      int wantedDirty = want == 1 || want == 2 ? dirty | 256 : want == 3 ? dirty & ~256 : dirty;"
+    "      chk(act == want && clipOut[0] == wantedDirty && Float.intBitsToFloat((int) cst[11]) == radius"
+    "          && (act != 1 || Float.intBitsToFloat((int) clipOut[1]) == radius), \"rounded/bounds clip #\" + i);"
     "    }"
     "    for (int p = -2; p < 130; p++) {"
     "      boolean styled = p == AmProtocol.PROP_BG_RGBA || p == AmProtocol.PROP_BORDER_W_Q4"
@@ -2318,7 +2369,7 @@
   (let* ((src (read-file jni-c))
          (all (region-call-stats (s/split-lines src) 0 0))
          (so (jni-fn-body src "TextMeasureCache_stateOp("))
-         (ok (and (fx>= (at all 0) 40) (fx= (at all 1) 0)
+         (ok (and (fx>= (at all 0) 38) (fx= (at all 1) 0)
                   (s/contains so "(out != NULL && (*env)->IsSameObject(env, st, out)))")
                   (s/contains so "return (fn == 10) ? (jint)((a3 & 0x3FFFFFF) << 3) : -1;")
                   (s/contains so "am_sdk_s_gesture_op(buf, n, a0, a1, a2, a3, a4, a5, ob); ro = (r < 0); }")
@@ -2464,8 +2515,9 @@
                     (print (s/trim (at r-pr 1)))
                     (let ((lw (run-wave3-loader root wd javac java so))
                           (la (compile-activities root wd javac stubs cls))
+                          (md (sfx2/check-draw-mutants root wd java javac cls so))
                           (ms (sfx2/check-style-mutants root wd java javac cls so (host-linux-target) link)))
-                      (if (or (fx< lw 0) (fx< la 0) (fx< ms 0)) -1 as))))))))))))
+                      (if (or (fx< lw 0) (fx< la 0) (fx< md 0) (fx< ms 0)) -1 as))))))))))))
 
 ;; Run all Android SDK Typed Alien-S gates inside an isolated temporary directory.
 (def- run-all ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
@@ -2491,7 +2543,7 @@
                                          (fx+ s3 s4)))))
                 (let ((tot (fx+ s0 (fx+ s1 (fx+ android (fx+ s2 host-obj-ok))))))
                   (if (fx= tot 0)
-                    (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 57 hidden, 0 UND, "
+                    (print (cat "[PASS] test_android_sdk_leaf_s (4 ELF64 targets, 56 hidden, 0 UND, "
                                 "C11 caller ASan/UBSan, live JVM -Xcheck:jni BackendReuseTest + Wave3Loader)"))
                     (print "[PASS-WITH-SKIPS] test_android_sdk_leaf_s (verified; see [SKIP] lines above)"))
                   0))))
