@@ -1505,9 +1505,12 @@
   (let* ((hdr (read-file "ext/touch/ios/am_ios_reconciler.h"))
          (guarded (s/contains hdr "#if defined(__has_feature)\n#if __has_feature(modules)\n#if __building_module(AlienTouchUIKit)"))
          (gcc (sh/which "gcc"))
+         ;; The compiler's own macros say what it is. A banner without "clang" in it could belong to
+         ;; anything, and Clang defines __GNUC__ too, so the check wants both halves.
          (gnu (and (not (null gcc))
-                   (let ((v (sh/exec-cmd (list gcc "--version") "")))
-                     (and (= (at v 0) 0) (not (s/contains (at v 1) "clang")))))))
+                   (let ((v (sh/exec-cmd (list gcc "-E" "-dM" "-x" "c" "-") "")))
+                     (and (= (at v 0) 0) (s/contains (at v 1) "#define __GNUC__ ")
+                          (not (s/contains (at v 1) "#define __clang__")))))))
     (if (not gnu)
       (progn (print "[SKIP] CLI iOS public header under GCC: GNU gcc not found")
              (check guarded "iOS public header guards __has_feature for older GCC"))

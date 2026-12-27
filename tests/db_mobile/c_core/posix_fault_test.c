@@ -1,5 +1,5 @@
 /* C entry points of the Alien POSIX fault suite: a hook variable of the store and the sync calls that the linker wraps. */
-#if !defined(_GNU_SOURCE)
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "adm_core.h"
@@ -15,18 +15,15 @@ typedef void (*AdmTestSyncHook)(int fd, bool data);
 #if defined(ADM_TEST_WRAP_SYNC)
 static AdmTestSyncHook g_sync_hook;
 bool adm_fault_set_sync(AdmTestSyncHook hook) { g_sync_hook = hook; return true; }
-extern int __real_fsync(int fd);
-extern int __real_fdatasync(int fd);
-int __wrap_fsync(int fd) {
-    int rc = __real_fsync(fd);
-    if (rc == 0 && g_sync_hook != NULL) g_sync_hook(fd, false);
-    return rc;
-}
-int __wrap_fdatasync(int fd) {
-    int rc = __real_fdatasync(fd);
-    if (rc == 0 && g_sync_hook != NULL) g_sync_hook(fd, true);
-    return rc;
-}
+#define SYNC_WRAP(name, data) \
+    extern int __real_##name(int fd); \
+    int __wrap_##name(int fd) { \
+        int rc = __real_##name(fd); \
+        if (rc == 0 && g_sync_hook) g_sync_hook(fd, data); \
+        return rc; \
+    }
+SYNC_WRAP(fsync, false)
+SYNC_WRAP(fdatasync, true)
 #else
 bool adm_fault_set_sync(AdmTestSyncHook hook) { (void)hook; return false; }
 #endif

@@ -146,7 +146,8 @@
 (def- buf-free ((b int)) -> i64 !ffi (c-free (buf-d b)) (c-free b) 0)
 
 ;; dir/name. A path past the 1023 bytes the C generator's buffers held ends the run, because truncating it would
-;; collapse every output onto one file and still exit 0.
+;; collapse every output onto one file and still exit 0. Each mode asks for its longest name before it writes
+;; anything, so a directory that's merely long can't open a manifest or leave half a set behind first.
 (def- path-of ((dir str) (name str)) -> str (!io !ffi)
   (let ((p (cat dir "/" name)))
     (need (fx<= (len p) 1023) "output path is too long")
@@ -740,6 +741,7 @@
 ;; (Alien's group limit), and 4,097 groups without a cache and with an 11-bit cache (over Alien's limit). libwebp
 ;; decodes all three, because the normal cap covers the Huffman tables of any image within the raster limits.
 (def- groups-mode ((dir str)) -> i64 (!io !fs !ffi)
+  (path-of dir "vp8l_groups4097_cache11.webp")
   (let ((b (bitw-new)))
     (groups-one b dir (make-groupcase "vp8l_groups4096_cache11.webp" 256 256 4096 11 1))
     (groups-one b dir (make-groupcase "vp8l_groups4097.webp" 260 256 4097 0 1))
@@ -1083,6 +1085,7 @@
 ;; The Section 9.2 acceptance set: one stored block per row, a sync flush per row, empty stored blocks between rows,
 ;; and a 1x1 image with 1 MiB of valid extra DEFLATE blocks (empty stored blocks) inside the stream.
 (def- acceptance ((dir str)) -> i64 (!io !fs !ffi)
+  (path-of dir "acc_empty_stored_blocks.png")
   (let* ((w 64) (h 48) (row (fx+ 1 (fx* w 3))) (raw (mem (fx* row h))) (state (seed-cell 77)) (z (buf-new)))
     (acceptance-rows raw state row 0 h)
     (c-free state)
@@ -1199,6 +1202,7 @@
 ;; The golden vectors and their manifest. Exit code 3 means the VP8L set does not cover all four transforms, and 4
 ;; means the set outgrew its budget; the manifest keeps the lines written before either check.
 (def- golden ((dir str)) -> i64 (!io !fs !ffi)
+  (path-of dir "png_small_idat_ct6_bd16_adam7.png")
   (let ((fd (fd-open (path-of dir "golden.manifest") 21 438)))
     (need (fx>= fd 0) "cannot write manifest")
     (let ((g (run-new fd)))
@@ -1229,7 +1233,7 @@
                   "VP8L set must contain files with and without a color cache")
             (need (fx= (run-maxlen g) 15) "VP8L set must contain a 15-bit Huffman code")
             (mani g (cat "# total " (str (run-total g)) " bytes"))
-            (need (and (fx= (word g 48) 0) (fx= (fd-close fd) 0)) "cannot close manifest")
+            (let ((closed (fx= (fd-close fd) 0))) (need (and (fx= (word g 48) 0) closed) "cannot close manifest"))
             (print (cat "golden_gen: wrote " (str (run-total g)) " bytes of fixtures (VP8L transforms 0x"
                         (hex-n (run-seen g)) ", cache on " (str (run-cache-on g)) ", off " (str (run-cache-off g)) ")"))
             (let ((total (run-total g))) (c-free g) (if (fx<= total (fx* 900 1024)) 0 4))))))))

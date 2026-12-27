@@ -1,6 +1,6 @@
 /* adm_core.c with access to its static functions and private structs for r2_mmap_whitebox_suite.aln. The two engine stubs run on
  * the engine's thread, which is foreign to the suite's Alien runtime. */
-#if !defined(_GNU_SOURCE)
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "adm_core.c"
@@ -42,7 +42,7 @@ static uint32_t g_saved_n;
 uint32_t r2wb_fill_table(AdmDbHandle *db) {
     uint32_t n = db->mapped_seg_count;
     if (n > ADM_MAX_SEG_META) return 0;
-    for (uint32_t i = 0; i < n; i++) g_saved[i] = db->mapped_segs[i];
+    memcpy(g_saved, db->mapped_segs, n * sizeof(*g_saved));
     g_saved_n = n;
     if (!db_ensure_mapped_cap(db, ADM_MAX_SEG_META)) return 0;
     for (uint32_t i = n; i < ADM_MAX_SEG_META; i++) {
@@ -54,5 +54,5 @@ uint32_t r2wb_fill_table(AdmDbHandle *db) {
 }
 void r2wb_restore_table(AdmDbHandle *db) {
     db->mapped_seg_count = g_saved_n;
-    for (uint32_t i = 0; i < g_saved_n; i++) db->mapped_segs[i] = g_saved[i];
+    memcpy(db->mapped_segs, g_saved, g_saved_n * sizeof(*g_saved));
 }

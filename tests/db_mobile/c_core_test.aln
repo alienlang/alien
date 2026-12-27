@@ -1937,8 +1937,11 @@
                    (run-planted-build root wd cc nil hc-obj "planted_plain" (list vg "-q" "--error-exitcode=99" "--exit-on-first-error=yes")
                                       (list (vec conf 0 "[PASS]") (vec conf 4 "uninitialised value"))))))
     (if (fx= (fx+ asan-bad (fx+ plain-bad vg-bad)) 0)
-      (print (cat "[PASS] planted memory faults in the Alien fakes are reported (ASan " (if (at san 3) "6/6" "skipped") ", alignment 1/1, Memcheck "
-                  (if (null vg) "skipped)" "1/1)")))
+      ;; A run that couldn't plant every fault hasn't passed the check, however clean the rest was, so the
+      ;; summary carries the skip instead of leaving it in a line further up the log.
+      (print (cat (if (and (at san 3) (not (null vg))) "[PASS] " "[SKIP] ")
+                  "planted memory faults in the Alien fakes are reported (ASan " (if (at san 3) "6/6" "skipped") ", alignment 1/1, Memcheck "
+                  (if (null vg) "skipped: valgrind not found)" "1/1)")))
       nil)
     (fx+ asan-bad (fx+ plain-bad vg-bad))))
 

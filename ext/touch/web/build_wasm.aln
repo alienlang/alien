@@ -779,6 +779,32 @@
     (print (cat file ": raw=" (str raw) " gzip=" (str gz) " stack=" (str stack) " bytes"))
     0)))
 
+;; Symbols from wasm-ld map rows. The header names the Out and Symbol columns, while input rows put an object
+;; path between them and output rows start at Out, so only a row that's blank across that span carries a symbol.
+;; A temporary directory can therefore contain any symbol-like text without changing the verdict.
+(def- map-symbols ((lines (list str)) (out i64) (sym i64)) -> (list str)
+  (if (null lines)
+    nil
+    (let ((line (car lines)))
+      (if (and (> (len line) sym) (s/blank-p (sub line out sym)))
+        (cons (s/trim (sub line sym (len line))) (map-symbols (cdr lines) out sym))
+        (map-symbols (cdr lines) out sym)))))
+
+;; True when any name in xs starts with prefix.
+(def- any-prefix ((prefix str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (s/starts-with (car xs) prefix) (any-prefix prefix (cdr xs)))))
+
+;; The gesture leaves must stay out of the AOT core, which no host calls them through. The linker map is the
+;; record to ask, because it lists what survived --gc-sections and the published module has its names stripped.
+;; A leaf that the core does need stands as the positive control, so an empty or unreadable map can't pass.
+(def- check-aot-link-map ((map str)) -> bool !fs-ro
+  (let* ((lines (s/split-lines (read-file map))) (head (if (null lines) "" (car lines)))
+         (out (string-find head "Out" 0)) (sym (string-find head "Symbol" 0))
+         (_ (need (and (>= out 0) (> sym out)) "AOT core linker map has no core leaf in it"))
+         (symbols (map-symbols (cdr lines) out sym)))
+    (need (includes "am_core_s_vp_admit" symbols) "AOT core linker map has no core leaf in it")
+    (need (not (any-prefix "am_core_s_prim_" symbols)) "AOT core links a gesture leaf")))
+
 ;; Stage the AOT-only core build (am_vm bytecode verifier/interpreter dead-stripped via -DAM_WASM_AOT_ONLY).
 (def- build-aot-core ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (alien str))
   -> i64 (!fs-ro !fs !io !exec !try)
@@ -797,8 +823,9 @@
       ;; Remove padded LEB slots from the mixed C/Alien-S AOT module.
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--compress-relocations" "--merge-data-segments" "--lto-O3"
-                             "-mllvm" "-inline-threshold=-10" "-o" wasm)
+                             "-mllvm" "-inline-threshold=-10" (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
                        (append (prefix-names "--export=am_rt_" (without "mk_effect" (rt-names (rt-exports)))) objects))))
+    (check-aot-link-map (cat tmp "/aot_core.map"))
     (check-aot-exports (read-file wasm))
     (check-bound-sources core (bound-sources))
     (let* ((bytes (strip-custom-sections (read-file wasm) t))

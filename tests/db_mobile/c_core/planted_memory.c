@@ -11,7 +11,7 @@ static __attribute__((noinline)) void *bad_copy(void *p, size_t n) {
     uint8_t frame[256];
     if (n < 2u || n > sizeof(frame)) return p;
     uint8_t *b = ADM_PLANT == 1 ? frame : malloc(n);
-    if (b == NULL) abort();
+    if (!b) abort();
     memcpy(b, p, ADM_PLANT == 3 ? n - 1u : n);
     if (ADM_PLANT == 3) b = realloc(b, n - 1u);
     void *volatile bad = b;
@@ -24,23 +24,26 @@ static __attribute__((noinline)) void *bad_copy(void *p, size_t n) {
 extern void *__real_adm_host_cmd_ptr(void *ctx);
 void *__wrap_adm_host_cmd_ptr(void *ctx) {
     void *p = __real_adm_host_cmd_ptr(ctx);
-    return (LENT && p != NULL && memcmp(p, "ADMQ", 4u) == 0) ? bad_copy(p, adm_get_le32((const uint8_t *)p + 8)) : p;
+    return LENT && p && !memcmp(p, "ADMQ", 4u) ? bad_copy(p, adm_get_le32((const uint8_t *)p + 8)) : p;
 }
 
 /* The command that the mock engine reads into a block of its own. */
 extern int32_t __real_adm_host_wait_cmd(void *ctx, void *out);
 int32_t __wrap_adm_host_wait_cmd(void *ctx, void *out) {
     uint8_t cmd[24], *to = out;
-    if (__real_adm_host_wait_cmd(ctx, cmd) == 0) return 0;
+    if (!__real_adm_host_wait_cmd(ctx, cmd)) return 0;
     memcpy(to, cmd, ADM_PLANT == 4 ? 4u : 8u);
     memcpy(to + 8, cmd + 8, 16u);
     return 1;
 }
 
-/* The context of the durability-lost callback. */
+/* The durability-lost context. Fault 5 copies its 24 bytes into a wider block and hands over the second one, so
+ * alignment alone is wrong. */
 extern int32_t __real_adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *ctx);
 int32_t __wrap_adm_db_set_durability_lost_cb(AdmDbHandle *h, AdmDurabilityLostFn cb, void *ctx) {
-    return __real_adm_db_set_durability_lost_cb(h, cb, ADM_PLANT == 5 ? (uint8_t *)ctx + 1 : ctx);
+    static uint8_t wide[32];
+    if (ADM_PLANT == 5) memcpy(wide + 1, ctx, 24u);
+    return __real_adm_db_set_durability_lost_cb(h, cb, ADM_PLANT == 5 ? wide + 1 : ctx);
 }
 
 /* The file name that the fstatat hook of the wrap suite reads. */

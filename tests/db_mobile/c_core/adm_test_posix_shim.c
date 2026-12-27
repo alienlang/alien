@@ -1,5 +1,5 @@
 /* What the Alien suites of tests/db_mobile/ cannot reach from Alien: a variadic call, errno, two macros and static storage. */
-#if !defined(_GNU_SOURCE)
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "adm_core.h"

@@ -208,9 +208,12 @@
              (_ (mock-set-short-region env sarr 1 2 buf))
              (shorts (and (fx= (ffi-read-u16 sraw 2) 513) (fx= (ffi-read-u16 sraw 4) 1027) (fx= (ffi-read-u16 sraw 0) 0)))
              (empty (mock-new-byte-array env 0))
+             ;; A negative length while a slot is still free. Past the cap either rule refuses it, so the
+             ;; case wouldn't show which one did, and a mock that dropped its length check would pass.
+             (neg-len (mock-new-byte-array env -1))
+             (neg-slots (wd env 8))
              (_ (fill-allocs env 32))
              (past-cap (mock-new-byte-array env 1))
-             (neg-len (mock-new-byte-array env -1))
              (_ (wd! env 16 256))
              (raised (mock-exception-check env))
              (_ (mock-exception-clear env))
@@ -220,7 +223,7 @@
              (ok (and copied render-ok bad-ranges shorts (fx= (mock-get-array-length env 0) 0)
                       (fx= (mock-get-array-length env arr) 8)
                       (not (= empty 0)) (fx= (arr-len empty) 0) (not (= (arr-data empty) 0))
-                      (= past-cap 0) (= neg-len 0) (fx= (wd env 24) 8)
+                      (= past-cap 0) (= neg-len 0) (fx= neg-slots 1) (fx= (wd env 24) 8)
                       raised (not (mock-exception-check env))
                       (not (= (ffi-read-ptr env 0) 0)))))
         (free-allocs env 0)
