@@ -188,11 +188,9 @@
 
   ;; Formats a BigInt (non-fixnum exact integer) if within 4300 digits, returning nil when it exceeds 4300 digits.
   (def- bigint-str ((v JsonInt)) -> (? str)
-    (let ((neg (< v 0)))
-      (if (if neg (> v -340282366920938463463374607431768211456) (< v 340282366920938463463374607431768211456))
-        (number-to-string v)
-        (let ((bound (pow-int-loop 10 4300 1)))
-          (if (if neg (> v (- 0 bound)) (< v bound)) (number-to-string v) nil)))))
+    (let ((av (if (< v 0) (- 0 v) v)))
+      (if (or (< av 340282366920938463463374607431768211456) (< av (pow-int-loop 10 4300 1)))
+        (number-to-string v) nil)))
 
   ;; Appends an exact integer directly into out (param-0 __pwf; inline fixnums via strbuf-push-i64!, BigInts <= 4300 digits).
   (def- (write-int a) ((out !strbuf) (raw a)) -> !strbuf
@@ -302,17 +300,33 @@
         (fill-shape-keys (cdr ks) (fx+ i 1) plain kv1 pv1
           (let ((nk (fx+ kbytes (fx+ (len key) 4)))) (if (fx> nk 65537) 65537 nk))))))
 
-  ;; Upgrades a map member's tag-1 vec shape to 5-slot (vec 1 elem e0 e1 enc) for compact 2-string arrays (<=64B each).
+  ;; Returns t iff every shaped key of m holds a bounded scalar, so pre-encoding m cannot traverse a nested DAG.
+  (def- (flat-map-p v) ((m (map str v)) (kvec (vec str)) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((x (sjson-node (map-get m (vec-ref kvec i)))))
+        (and (or (and (stringp x) (fx<= (len x) 256)) (fixnump x) (f64p x) (sjsonatom-p x) (null x) (eq x t))
+             (flat-map-p m kvec (fx+ i 1) n)))))
+
+  ;; Upgrades a member shape with the sampled value's compact bytes: 5-slot 2-string arrays and 8-slot flat maps.
+  ;; Identity (eq) is the only reuse key, and flatness bounds the pre-encode, so shared subobjects skip re-walking.
   (def- (pair-shape a sh) ((raw a) (kid sh)) -> sh
     (let ((v (sjson-node raw)) (kv (sjson-node kid)))
-      (if (and (vecp v) (fx= (len v) 2) (vecp kv) (fx= (at kv 0) 1)
+      (cond
+        ((and (mapp v) (vecp kv) (fx= (at kv 0) 0) (fx= (at kv 1) 0) (fx<= (at kv 2) 8)
+              (flat-map-p v (sjson-node (at kv 3)) 0 (at kv 2)))
+         (let* (((o1 !strbuf) (write-members-shaped (strbuf-new 128) v (sjson-node (at kv 3)) (sjson-node (at kv 4))
+                                (sjson-node (at kv 5)) (fxor (fxshl (at kv 2) 16) (fxshl 1 36))))
+                (enc (strbuf-to-str o1)))
+           (if (fx>= (len enc) 2)
+             (sjson-node (vec 0 0 (at kv 2) (at kv 3) (at kv 4) (at kv 5) v enc)) kid)))
+        ((and (vecp v) (fx= (len v) 2) (vecp kv) (fx= (at kv 0) 1)
                (stringp (sjson-node (at v 0))) (stringp (sjson-node (at v 1)))
                (fx<= (len (sjson-node (at v 0))) 64) (fx<= (len (sjson-node (at v 1))) 64))
         (let* (((o1 !strbuf) (write-quoted (strbuf-push-byte! (strbuf-new 64) 91) (sjson-node (at v 0))))
                ((o2 !strbuf) (if (fx= (strbuf-len o1) 1) o1 (write-quoted (strbuf-push-byte! o1 44) (sjson-node (at v 1)))))
                (enc (if (fx= (strbuf-len o2) 1) "" (strbuf-to-str (strbuf-push-byte! o2 93)))))
-          (if (fx>= (len enc) 5) (sjson-node (vec 1 (at kv 1) (at v 0) (at v 1) enc)) kid))
-        kid)))
+          (if (fx>= (len enc) 5) (sjson-node (vec 1 (at kv 1) (at v 0) (at v 1) enc)) kid)))
+        (t kid))))
 
   ;; Builds aligned child shapes (vec sh) and accumulates saturated estimated byte length for map m's keys.
   (def- (fill-kid-shapes v sh) ((m (map str v)) (kv (vec str)) (i i64) (n i64) (depth i64) (levels i64)
@@ -464,8 +478,9 @@
                                   (t (write-compact o1 val dep (vec-ref cvec i))))))
                              ((and (mapp val) (fx< dep 16) (vecp cs) (fx= (at cs 0) 0) (fx= (at cs 1) 0)
                                    (fx= (len val) (at cs 2)) (fx<= (at cs 2) 65535))
-                              (write-members-shaped o1 (sjson-node val) (sjson-node (at cs 3)) (sjson-node (at cs 4))
-                                (sjson-node (at cs 5)) (fxor (fxshl (at cs 2) 16) (fxshl (fx+ dep 1) 36))))
+                              (if (and (fx= (len cs) 8) (eq val (at cs 6))) (strbuf-push-str! o1 (at cs 7))
+                                (write-members-shaped o1 (sjson-node val) (sjson-node (at cs 3)) (sjson-node (at cs 4))
+                                  (sjson-node (at cs 5)) (fxor (fxshl (at cs 2) 16) (fxshl (fx+ dep 1) 36)))))
                              (t (write-compact o1 val dep (vec-ref cvec i))))))
                      (if (fx= (strbuf-len o2) 1) o2 (write-members-shaped o2 m kvec pvec cvec nx))))))
               (fail-with out 4)))))))
@@ -541,64 +556,58 @@
                       ((fx= (strbuf-len oq) 1) oq)
                       (pretty (strbuf-push-u16! oq 8250))
                       (t (strbuf-push-byte! oq 58))))))))
-        (cond
-          ((and (fx> cls 0) (fx= (strbuf-len o2) 1)) o2)
-          ((fx> (strbuf-len o2) 67108864) (fail-with o2 3))
-          (t o2)))))
+        o2)))
 
   ;; Expands to one scalar write for the O(1)-stack deep encoder.
   (defmacro deep-enc-scalar (v out)
-    `(cond ((stringp ,v) (write-quoted ,out (sjson-node ,v))) ((numberp ,v) (write-int ,out ,v))
-           ((eq ,v '__sjson_true) (strbuf-push-u32! ,out 1702195828))
-           ((eq ,v '__sjson_false) (strbuf-push-byte! (strbuf-push-u32! ,out 1936482662) 101))
-           ((eq ,v '__sjson_null) (strbuf-push-u32! ,out 1819047278)) (t (write-atom ,out ,v))))
+    `(cond ((stringp ,v) (write-quoted ,out (sjson-node ,v))) ((numberp ,v) (write-int ,out ,v)) (t (write-atom ,out ,v))))
 
   ;; Strictly self-tail-recursive deep JSON emitter (O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; A size check at the loop head covers every push below (the map opener keeps its own, before sorting keys).
   (def- (write-deep-loop a) ((stk (list (EncWork a))) (pretty bool) (out !strbuf)) -> !strbuf
-    (if (null stk)
-      out
+    (cond
+      ((fx> (strbuf-len out) 67108864) (fail-with out 3))
+      ((null stk) out)
+      (t
       (let ((w (car stk))
             (rest (cdr stk)))
         (match w
           ((EWVal raw depth indent)
            (let ((v (sjson-node raw)))
              (cond
+               ((and (fx>= depth 128) (or (vecp v) (mapp v))) (fail-with out 1))
                ((vecp v)
                 (cond
-                  ((fx>= depth 128) (fail-with out 1))
                   ((fx= (len v) 0)
                    (let (((o1 !strbuf) (strbuf-push-u16! out 23899)))
-                     (if (fx> (strbuf-len o1) 67108864) (fail-with o1 3) (write-deep-loop rest pretty o1))))
+                     (write-deep-loop rest pretty o1)))
                   (t (let (((o1 !strbuf) (if pretty (strbuf-push-u16! out 2651) (strbuf-push-byte! out 91))))
-                       (if (fx> (strbuf-len o1) 67108864) (fail-with o1 3)
-                         (write-deep-loop (cons (EWVec v 0 (len v) (fx+ depth 1) (if pretty (fx+ indent 2) 0)) rest) pretty o1))))))
+                       (write-deep-loop (cons (EWVec v 0 (len v) (fx+ depth 1) (if pretty (fx+ indent 2) 0)) rest) pretty o1)))))
                ((mapp v)
                 (cond
-                  ((fx>= depth 128) (fail-with out 1))
                   ((fx= (len v) 0)
                    (let (((o1 !strbuf) (strbuf-push-u16! out 32123)))
-                     (if (fx> (strbuf-len o1) 67108864) (fail-with o1 3) (write-deep-loop rest pretty o1))))
+                     (write-deep-loop rest pretty o1)))
                   (t (let (((o1 !strbuf) (if pretty (strbuf-push-u16! out 2683) (strbuf-push-byte! out 123))))
                        (if (fx> (strbuf-len o1) 67108864) (fail-with o1 3)
                          (let ((ks (map-keys v)))
                            (write-deep-loop (cons (EWMap v ks t (keys-class ks 0) (fx+ depth 1) (if pretty (fx+ indent 2) 0)) rest) pretty o1)))))))
                (t (let (((o1 !strbuf) (deep-enc-scalar v out)))
-                    (cond ((fx= (strbuf-len o1) 1) o1) ((fx> (strbuf-len o1) 67108864) (fail-with o1 3)) (t (write-deep-loop rest pretty o1))))))))
+                    (if (fx= (strbuf-len o1) 1) o1 (write-deep-loop rest pretty o1)))))))
           ((EWVec v i n depth indent)
            (if (fx>= i n)
              (let (((o1 !strbuf) (if pretty (strbuf-push-byte! (push-spaces (strbuf-push-byte! out 10) (fx- indent 2)) 93) (strbuf-push-byte! out 93))))
-               (if (fx> (strbuf-len o1) 67108864) (fail-with o1 3) (write-deep-loop rest pretty o1)))
+               (write-deep-loop rest pretty o1))
              (let (((o1 !strbuf) (cond (pretty (if (fx= i 0) (push-spaces out indent) (push-spaces (strbuf-push-u16! out 2604) indent)))
                                        ((fx= i 0) out) (t (strbuf-push-byte! out 44)))))
-               (if (fx> (strbuf-len o1) 67108864) (fail-with o1 3)
-                 (write-deep-loop (cons (EWVal (at v i) depth indent) (cons (EWVec v (fx+ i 1) n depth indent) rest)) pretty o1)))))
+               (write-deep-loop (cons (EWVal (at v i) depth indent) (cons (EWVec v (fx+ i 1) n depth indent) rest)) pretty o1))))
           ((EWMap m ks first cls depth indent)
            (if (null ks)
              (let (((o1 !strbuf) (if pretty (strbuf-push-byte! (push-spaces (strbuf-push-byte! out 10) (fx- indent 2)) 125) (strbuf-push-byte! out 125))))
-               (if (fx> (strbuf-len o1) 67108864) (fail-with o1 3) (write-deep-loop rest pretty o1)))
+               (write-deep-loop rest pretty o1))
              (let* ((rk (car ks)) ((o1 !strbuf) (deep-enc-key-prefix rk first cls indent pretty out)))
                (if (fx= (strbuf-len o1) 1) o1
-                 (write-deep-loop (cons (EWVal (get m rk) depth indent) (cons (EWMap m (cdr ks) nil cls depth indent) rest)) pretty o1)))))))))
+                 (write-deep-loop (cons (EWVal (get m rk) depth indent) (cons (EWMap m (cdr ks) nil cls depth indent) rest)) pretty o1))))))))))
 
   ;; Encodes any Alien value into compact RFC 8259 JSON in out (param-0 __pwf), recording failure codes 1..8 on error.
   (def- (write-compact a sh) ((out !strbuf) (raw a) (depth i64) (shape sh)) -> !strbuf
@@ -974,13 +983,14 @@
       ((and (fx<= (fx+ i 8) hi) (let ((b (byte s i))) (or (fx= b 123) (fx= b 91))))
        (bind ((ok bool) val (next i64))
              (parse-value s i (if (fx< (fx+ i 128) hi) (fx+ i 128) hi) 0 (vec-make 0 ""))
-         (if (and ok (fx>= (fx- next i) 8) (cont-seen prev (sub s i next) 0))
+         (let ((raw (if ok (sub s i next) "")))
+           (if (and (fx>= (len raw) 8) (cont-seen prev raw 0))
            (seed-containers s next hi (fx- budget 1) prev
              (let ((sl (cont-slot (u64-and (bytes-u64-at s i) 72057594037927935))))
                (if (fx= (len (vec-ref sc sl)) 0)
-                 (let (((sc1 (!vec str)) (put sc sl (sub s i next)))) (put sc1 (fx+ sl 1) (sjson-node val)))
+                 (let (((sc1 (!vec str)) (put sc sl raw))) (put sc1 (fx+ sl 1) (sjson-node val)))
                  sc)))
-           (seed-containers s (fx+ i 1) hi (fx- budget 1) prev sc))))
+           (seed-containers s (fx+ i 1) hi (fx- budget 1) prev sc)))))
       (t (seed-containers s (fx+ i 1) hi budget prev sc))))
 
   ;; Looks up an exact cached container, rejecting most misses on the last four bytes before the full compare.
@@ -1073,23 +1083,19 @@
            (has-frac (and (fx< p2 n) (fx= (byte s p2) 46))))
       (if (and has-frac (or (fx>= (fx+ p2 1) n) (not (digit-p (byte s (fx+ p2 1))))))
         (bad-token "sjson: expected digit after decimal point at offset " (fx+ p2 1))
-        (let ((p3 (if has-frac (scan-digits s (fx+ p2 2) n) p2)))
+        (let* ((p3 (if has-frac (scan-digits s (fx+ p2 2) n) p2))
+               (exp (and (fx< p3 n) (or (fx= (byte s p3) 101) (fx= (byte s p3) 69)))))
           (cond
-            ((and (fx< p3 n) (or (fx= (byte s p3) 101) (fx= (byte s p3) 69)))
-             (let* ((pe1 (fx+ p3 1))
-                    (pe2 (if (and (fx< pe1 n) (or (fx= (byte s pe1) 43) (fx= (byte s pe1) 45))) (fx+ pe1 1) pe1)))
-               (if (or (fx>= pe2 n) (not (digit-p (byte s pe2))))
-                 (bad-token "sjson: expected digit in exponent at offset " pe2)
-                 (let* ((p4 (scan-digits s (fx+ pe2 1) n))
-                        (fv (f64 (sub s start p4))))
-                   (if (f64-finite-p fv)
-                     (values t (sjson-node fv) p4)
+            ((or exp has-frac)
+             (let ((p4 (if (not exp) p3
+                         (let* ((pe1 (fx+ p3 1))
+                                (pe2 (if (and (fx< pe1 n) (or (fx= (byte s pe1) 43) (fx= (byte s pe1) 45))) (fx+ pe1 1) pe1)))
+                           (if (or (fx>= pe2 n) (not (digit-p (byte s pe2)))) (fx- 0 pe2)
+                             (scan-digits s (fx+ pe2 1) n))))))
+               (if (fx< p4 0) (bad-token "sjson: expected digit in exponent at offset " (fx- 0 p4))
+                 (let ((fv (f64 (sub s start p4))))
+                   (if (f64-finite-p fv) (values t (sjson-node fv) p4)
                      (bad-token "sjson: number overflows f64 range at offset " start))))))
-            (has-frac
-             (let ((fv (f64 (sub s start p3))))
-               (if (f64-finite-p fv)
-                 (values t (sjson-node fv) p3)
-                 (bad-token "sjson: number overflows f64 range at offset " start))))
             ((fx> (fx- p3 p1) 4300)
              (bad-token "sjson: integer literal exceeds 4300 digits at offset " start))
             (t (values t (sjson-node (string-to-number (sub s start p3))) p3)))))))
@@ -1334,14 +1340,6 @@
                 (let ((sc1 (if seed-p (seed-work (list v0 v1) 128 (vec-make 1184 "")) sc)))
                   (parse-array-loop s n1 n (fxor 2 (fxshl depth 32)) (list v1 v0) sc1))))))))))
 
-  ;; Parses a JSON array starting immediately after '[' at incremented nesting depth.
-  (def- (parse-array v) ((s str) (i i64) (n i64) (depth i64) (sc (vec str))) -> (values bool v i64)
-    (let ((p0 (skip-ws s i n)))
-      (cond
-        ((fx>= p0 n) (values nil (sjson-node "sjson: unterminated array") p0))
-        ((fx= (byte s p0) 93) (values t (sjson-node #()) (fx+ p0 1)))
-        (t (parse-array-items s p0 n depth sc)))))
-
   ;; Cold whitespace/error continuation after a parsed object key when s[k-next..k-next+2) is not compact `:` + non-WS.
   (def- (parse-colon-val-slow v) ((s str) (k-next i64) (n i64) (depth i64) (sc (vec str))) -> (values bool v i64)
     (let ((p1 (skip-ws-slow s k-next)))
@@ -1434,13 +1432,6 @@
                                    (parse-object-loop s p4 n (fx+ dcnt 1) m2 sc))))
                               (t (bad-token "sjson: expected ',' or '}' in object at offset " p3)))))))))))))))))
 
-  ;; Parses a JSON object starting immediately after '{' at incremented nesting depth.
-  (def- (parse-object v) ((s str) (i i64) (n i64) (depth i64) (sc (vec str))) -> (values bool v i64)
-    (let ((p0 (skip-ws s i n)))
-      (cond ((fx>= p0 n) (values nil (sjson-node "sjson: unterminated object") p0))
-            ((fx= (byte s p0) 125) (values t (sjson-node (map)) (fx+ p0 1)))
-            (t (let (((m0 (!map str v)) (make-map))) (parse-object-loop s p0 n (fxshl depth 32) m0 sc))))))
-
   ;; Error result for a bad literal or a byte that cannot start a value.
   (def- (bad-token v) ((msg str) (i i64)) -> (values bool v i64) (values nil (sjson-node (cat msg (str i))) i))
 
@@ -1459,41 +1450,30 @@
               (values t k (skip-ws s (fx+ p1 1) n))))))))
 
   ;; Strictly self-tail-recursive deep JSON value parser (mode 0 = read value at i, mode 1 = deliver cur at i).
+  ;; Scalars return from parse-value before the tail call, and only containers push a heap frame, so stack stays O(1).
   (def- (parse-deep-step a) ((s str) (i i64) (n i64) (depth i64) (mode i64) (cur a)
                              (frames (list (DecFrame a)))) -> (values bool a i64)
     (cond
       ((fx= mode 0)
        (if (fx>= i n) (values nil (sjson-node "sjson: unexpected end of input") i)
-         (case (byte s i)
-           (34 (bind ((ok bool) (text str) (next i64)) (parse-string s (fx+ i 1) n (vec-make 0 ""))
-                 (if (not ok) (values nil (sjson-node text) next) (parse-deep-step s next n depth 1 (sjson-node text) frames))))
-           (123 (if (fx>= depth 128) (values nil (sjson-node "sjson: nesting depth exceeds 128") i)
-                  (let ((p0 (skip-ws s (fx+ i 1) n)))
+         (let ((b (byte s i)))
+           (if (and (fx>= depth 128) (or (fx= b 123) (fx= b 91)))
+             (values nil (sjson-node "sjson: nesting depth exceeds 128") i)
+             (case b
+           (123 (let ((p0 (skip-ws s (fx+ i 1) n)))
                     (cond
                       ((fx>= p0 n) (values nil (sjson-node "sjson: unterminated object") p0))
                       ((fx= (byte s p0) 125) (parse-deep-step s (fx+ p0 1) n depth 1 (sjson-node (map)) frames))
                       (t (bind ((kok bool) (k str) (vp i64)) (deep-read-obj-key s p0 n)
                            (if (not kok) (values nil (sjson-node k) vp)
-                             (parse-deep-step s vp n (fx+ depth 1) 0 cur (cons (DFObj (map) 0 k p0) frames)))))))))
-           (91 (if (fx>= depth 128) (values nil (sjson-node "sjson: nesting depth exceeds 128") i)
-                 (let ((p0 (skip-ws s (fx+ i 1) n)))
+                             (parse-deep-step s vp n (fx+ depth 1) 0 cur (cons (DFObj (map) 0 k p0) frames))))))))
+           (91 (let ((p0 (skip-ws s (fx+ i 1) n)))
                    (cond
                      ((fx>= p0 n) (values nil (sjson-node "sjson: unterminated array") p0))
                      ((fx= (byte s p0) 93) (parse-deep-step s (fx+ p0 1) n depth 1 (sjson-node #()) frames))
-                     (t (parse-deep-step s p0 n (fx+ depth 1) 0 cur (cons (DFArr nil 0) frames)))))))
-           (116 (if (and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 1702195828))
-                  (parse-deep-step s (fx+ i 4) n depth 1 (sjson-node '__sjson_true) frames)
-                  (bad-token "sjson: invalid literal at offset " i)))
-           (102 (if (and (fx<= (fx+ i 5) n) (fx= (bytes-u32-at s i) 1936482662) (fx= (byte s (fx+ i 4)) 101))
-                  (parse-deep-step s (fx+ i 5) n depth 1 (sjson-node '__sjson_false) frames)
-                  (bad-token "sjson: invalid literal at offset " i)))
-           (110 (if (and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 1819047278))
-                  (parse-deep-step s (fx+ i 4) n depth 1 (sjson-node '__sjson_null) frames)
-                  (bad-token "sjson: invalid literal at offset " i)))
-           ((45 48 49 50 51 52 53 54 55 56 57)
-            (bind ((ok bool) val (next i64)) (parse-number s i n)
-              (if (not ok) (values nil val next) (parse-deep-step s next n depth 1 val frames))))
-           (else (bad-token "sjson: unexpected token at offset " i)))))
+                     (t (parse-deep-step s p0 n (fx+ depth 1) 0 cur (cons (DFArr nil 0) frames))))))
+           (else (bind ((ok bool) val (next i64)) (parse-value s i n depth (vec-make 0 ""))
+                   (if (not ok) (values nil val next) (parse-deep-step s next n depth 1 val frames)))))))))
       ((null frames) (values t cur i))
       (t
        (let ((fr (car frames)) (rest (cdr frames)))
@@ -1529,22 +1509,26 @@
                              (parse-deep-step s vp n depth 0 cur (cons (DFObj m2 (fx+ cnt 1) nk p4) rest)))))))
                     (t (bad-token "sjson: expected ',' or '}' in object at offset " p3))))))))))))
 
-  ;; Enters the O(1)-stack deep JSON parser without widening parse-value's shallow fast-path frame.
-  (def- (parse-deep-entry v) ((s str) (i i64) (n i64) (depth i64)) -> (values bool v i64)
-    (parse-deep-step s i n depth 0 (sjson-node nil) nil))
-
   ;; Parses one RFC 8259 JSON value at s[i..n) through a byte jump table and inline 32-bit literal loads.
   (def- (parse-value v) ((s str) (i i64) (n i64) (depth i64) (sc (vec str))) -> (values bool v i64)
     (if (fx>= i n)
       (values nil (sjson-node "sjson: unexpected end of input") i)
-      (case (byte s i)
+      (let ((b (byte s i)))
+        (case b
         (34
          (bind ((ok bool) (text str) (next i64)) (parse-string s (fx+ i 1) n sc)
            (values ok (sjson-node text) next)))
-        (123 (cond ((fx>= depth 128) (values nil (sjson-node "sjson: nesting depth exceeds 128") i))
-                   ((fx>= depth 16) (parse-deep-entry s i n depth)) (t (parse-object s (fx+ i 1) n (fx+ depth 1) sc))))
-        (91 (cond ((fx>= depth 128) (values nil (sjson-node "sjson: nesting depth exceeds 128") i))
-                  ((fx>= depth 16) (parse-deep-entry s i n depth)) (t (parse-array s (fx+ i 1) n (fx+ depth 1) sc))))
+        ((123 91) (cond ((fx>= depth 128) (values nil (sjson-node "sjson: nesting depth exceeds 128") i))
+                        ((fx>= depth 16) (parse-deep-step s i n depth 0 (sjson-node nil) nil))
+                        (t (let ((p0 (skip-ws s (fx+ i 1) n)))
+                             (cond
+                               ((fx>= p0 n)
+                                (values nil (sjson-node (if (fx= b 123) "sjson: unterminated object" "sjson: unterminated array")) p0))
+                               ((fx= b 123)
+                                (if (fx= (byte s p0) 125) (values t (sjson-node (map)) (fx+ p0 1))
+                                  (let (((m0 (!map str v)) (make-map))) (parse-object-loop s p0 n (fxshl (fx+ depth 1) 32) m0 sc))))
+                               ((fx= (byte s p0) 93) (values t (sjson-node #()) (fx+ p0 1)))
+                               (t (parse-array-items s p0 n (fx+ depth 1) sc)))))))
         (116 (if (and (fx<= (fx+ i 4) n) (fx= (bytes-u32-at s i) 1702195828))
                (values t (sjson-node '__sjson_true) (fx+ i 4)) (bad-token "sjson: invalid literal at offset " i)))
         (102 (if (and (fx<= (fx+ i 5) n) (fx= (bytes-u32-at s i) 1936482662) (fx= (byte s (fx+ i 4)) 101))
@@ -1553,7 +1537,7 @@
                (values t (sjson-node '__sjson_null) (fx+ i 4)) (bad-token "sjson: invalid literal at offset " i)))
         ((48 49 50 51 52 53 54 55 56 57) (parse-pos-number s i n))
         (45 (parse-number s i n))
-        (else (bad-token "sjson: unexpected token at offset " i)))))
+        (else (bad-token "sjson: unexpected token at offset " i))))))
 
   ;; Decodes a strict RFC 8259 JSON string, returning (ok . value) or (err . message) without raising on bad input.
   (def (decode s v) ((src s)) -> (DecodeResult v)
