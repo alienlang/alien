@@ -470,6 +470,35 @@
     (ck "chain word masks on a cyclic graph with a swapped delta, 125 nodes (stride 4)"
         (chain-ok? (chain-cyclic (dl/dl-empty) 0 190 125 7) "B" "A" 5728 15 6103 "45cd3a0611ae8988bc58a7196612a5b5677b7a55129738969c637561006218d5"))))
 
+;; Compares the aggregate database's digest and join budget with the canonical plan.
+(def- same-aggregate? ((actual (r/Result dl/DlDb str)) (expected (r/Result dl/DlDb str))) -> bool
+  (match actual
+    ((r/Err _) nil)
+    ((r/Ok db)
+     (match expected
+       ((r/Err _) nil)
+       ((r/Ok ref)
+        (and (fx= (dl/dl-rel-count db "a") 1)
+             (fx= (dl/dl-db-join-steps db) (dl/dl-db-join-steps ref))
+             (equal (dl/dl-db-digest db) (dl/dl-db-digest ref))))))))
+
+;; Evaluates the same aggregate plan with and without interner maps.
+(def- sparse-interner-ok? () -> bool
+  (let ((lim (dl/default-datalog-limits))
+        (src "p(other, \"skip\", 1). p(keep, \"wanted\", 7). p(keep, \"wanted\", 9).
+              a(count(X), sum(X)) :- p(keep, \"wanted\", X), X > 7."))
+    (match (dl/dl-parse src)
+      ((r/Err _) nil)
+      ((r/Ok prog)
+       (match (dl/dl-stratify prog lim)
+         ((r/Err _) nil)
+         ((r/Ok plan)
+          (let* ((tab (ast/dlplan-interner plan))
+                 (sparse (ast/make-dlinterner (map) (map) (map) (ast/dlinterner-vals tab) (ast/dlinterner-count tab)))
+                 (splan (ast/make-dlplan sparse (ast/dlplan-preds plan) (ast/dlplan-pred-map plan)
+                          (ast/dlplan-facts plan) (ast/dlplan-rules plan) (ast/dlplan-strata plan))))
+            (same-aggregate? (dl/dl-eval-plan splan lim) (dl/dl-eval-plan plan lim)))))))))
+
 ;; Joins failure labels for error reporting.
 (def- join-errs ((xs (list str)) (sb !strbuf)) -> str
   (if (null xs) (strbuf-to-str sb)
@@ -488,7 +517,8 @@
                (t-bounds-and-caps)
                (t-sort-tuples)
                (t-o1-stack)
-               (t-chain-strides))))
+               (t-chain-strides)
+               (ck "empty interner maps resolve rule constants at their original IDs" (sparse-interner-ok?)))))
     (if (null (cdr tl))
       (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
       (error (cat "datalog_w8h_test failed:" (join-errs (reverse (cdr tl)) (strbuf-new 256)))))))

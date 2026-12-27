@@ -9,11 +9,11 @@
   (import query.datalog_parse :as par)
   (import query.datalog_arena :as ar)
   (export ValTable make-valtable valtable-kinds valtable-ivals valtable-svals valtable-count
-          build-val-table cmp-ids eval-cmp cmp-ids-m! eval-cmp-m! cmp-op-code
+          build-val-table build-vt-opt cmp-ids eval-cmp cmp-ids-m! eval-cmp-m! cmp-op-code
           CCond make-ccond ccond-op ccond-lhs ccond-rhs
           CNeg make-cneg cneg-pred-id cneg-srcs
           VarMap make-varmap varmap-vmap varmap-count
-          lookup-val-id num-body-vars encode-term encode-term-vec encode-conds encode-negs
+          complete-interner lookup-val-id num-body-vars encode-term encode-term-vec encode-conds encode-negs
           encode-head-srcs split-body load-facts check-plan-valid? filter-query-rows
           group-idx-specs mark-dedup-preds
           list-to-i32 add-lit-bvars plan-order-loop partition-conds partition-negs
@@ -45,25 +45,42 @@
     (svals (vec str))
     (count i64))
 
-  ;; Populates ValTable arrays from DlInterner's pvec in one linear pass.
+  ;; Populates ValTable arrays from DlInterner's pvec in one linear pass (lazily allocates svs on first Sym/Str, never trusting maps).
   (def- fill-val-table ((pv (pvec ast/DlVal)) (i i64) (n i64)
                         (ks !i32-vec) (ivs !i64-vec) (svs (!vec str))) -> ValTable
     (if (fx>= i n)
       (make-valtable ks ivs svs n)
       (match (pvec-ref pv i)
         ((ast/DlInt v)
-         (fill-val-table pv (fx+ i 1) n (i32-vec-set ks i 0) (i64-vec-set ivs i (ast/lim-i64 v)) svs))
+         (fill-val-table pv (fx+ i 1) n ks (i64-vec-set ivs i (ast/lim-i64 v)) svs))
         ((ast/DlSym s)
-         (fill-val-table pv (fx+ i 1) n (i32-vec-set ks i 1) ivs (vec-set svs i s)))
+         (let (((svs1 (!vec str)) (if (fx= (vec-len svs) 0) (vec-make n "") svs)))
+           (fill-val-table pv (fx+ i 1) n (i32-vec-set ks i 1) ivs (vec-set svs1 i s))))
         ((ast/DlStr s)
-         (fill-val-table pv (fx+ i 1) n (i32-vec-set ks i 2) ivs (vec-set svs i s))))))
+         (let (((svs1 (!vec str)) (if (fx= (vec-len svs) 0) (vec-make n "") svs)))
+           (fill-val-table pv (fx+ i 1) n (i32-vec-set ks i 2) ivs (vec-set svs1 i s)))))))
 
-  ;; Builds a ValTable snapshot from an interner.
+  ;; Scans rule heads and comparisons before allocating a value table.
+  (def- build-vt-for-rules ((rules (vec ast/DlRule)) (ri i64) (nr i64) (ci i64) (tab ast/DlInterner)) -> ValTable
+    (if (fx>= ri nr)
+      (make-valtable (i32-vec-make 0 0) (i64-vec-make 0 0) (vec) 0)
+      (let* ((rl (vec-ref rules ri)) (cs (ast/dlrule-conds rl)))
+        (cond
+          ((and (fx= ci 0) (par/rule-has-agg? rl)) (build-val-table tab))
+          ((fx>= ci (vec-len cs)) (build-vt-for-rules rules (fx+ ri 1) nr 0 tab))
+          ((match (ast/dlcond-op (vec-ref cs ci)) ((ast/CmpEq) nil) ((ast/CmpNe) nil) (_ t)) (build-val-table tab))
+          (t (build-vt-for-rules rules ri nr (fx+ ci 1) tab))))))
+
+  ;; Builds a dense value table only when aggregation or an ordering comparison needs it.
+  (def build-vt-opt ((rules (vec ast/DlRule)) (tab ast/DlInterner)) -> ValTable
+    (build-vt-for-rules rules 0 (vec-len rules) 0 tab))
+
+  ;; Builds a ValTable snapshot from an interner (defers str-vec allocation until a DlSym/DlStr actually appears in vals).
   (def build-val-table ((tab ast/DlInterner)) -> ValTable
     (let* ((n (ast/dlinterner-count tab))
            ((ks !i32-vec) (i32-vec-make n 0))
            ((ivs !i64-vec) (i64-vec-make n 0))
-           ((svs (!vec str)) (vec-make n "")))
+           ((svs (!vec str)) (vec)))
       (fill-val-table (ast/dlinterner-vals tab) 0 n ks ivs svs)))
 
   ;; Bytewise string comparison returning -1, 0, or 1.
@@ -76,10 +93,9 @@
            (cond ((fx< ba bb) -1) ((fx> ba bb) 1) (t (str-cmp a b (fx+ i 1) la lb)))))))
 
   ;; Returns atom kind (0=Int, 1=Sym, 2=Str) for any base or dynamically interned atom ID.
-  (def- atom-kind ((vt ValTable) (id i64)) -> i64
-    (if (fx< id (valtable-count vt))
-      (i32-vec-ref (valtable-kinds vt) id)
-      0))
+  (defmacro atom-kind (vt id)
+    `(let ((ak--id ,id) (ak--vt ,vt))
+       (if (fx< ak--id (valtable-count ak--vt)) (i32-vec-ref (valtable-kinds ak--vt) ak--id) 0)))
 
   ;; Inline macro reading 61-bit integer value for an integer atom ID without consuming unique m.
   (defmacro read-ival (m vt id)
@@ -164,26 +180,46 @@
     (vmap (map str i64))
     (count i64))
 
+  ;; Indexes caller-supplied values at their existing IDs without copying the value vector.
+  (def- index-interner-vals ((vals (pvec ast/DlVal)) (i i64) (n i64)
+                            (syms (map str i64)) (strs (map str i64)) (ints (map i64 i64))) -> ast/DlInterner
+    (if (fx>= i n)
+      (ast/make-dlinterner syms strs ints vals n)
+      (let ((next (fx+ i 1)))
+        (match (pvec-ref vals i)
+          ((ast/DlSym s) (index-interner-vals vals next n (if (map-has syms s) syms (map-put syms s i)) strs ints))
+          ((ast/DlStr s) (index-interner-vals vals next n syms (if (map-has strs s) strs (map-put strs s i)) ints))
+          ((ast/DlInt v)
+           (let ((k (ast/lim-i64 v)))
+             (index-interner-vals vals next n syms strs (if (map-has ints k) ints (map-put ints k i)))))))))
+
+  ;; Completes sparse interner maps once so rule encoding can use the original atom IDs.
+  (def complete-interner ((tab ast/DlInterner)) -> ast/DlInterner
+    (let ((syms (ast/dlinterner-sym-ids tab))
+          (strs (ast/dlinterner-str-ids tab))
+          (ints (ast/dlinterner-int-ids tab))
+          (n (ast/dlinterner-count tab)))
+      (if (fx< (fx+ (fx+ (len syms) (len strs)) (len ints)) n)
+        (index-interner-vals (ast/dlinterner-vals tab) 0 n syms strs ints)
+        tab)))
+
   ;; Looks up an already-interned DlVal's ID from tab (guaranteed present after dl-stratify).
   (def lookup-val-id ((tab ast/DlInterner) (v ast/DlVal)) -> i64
-    (match v
-      ((ast/DlSym s) (get-or (ast/dlinterner-sym-ids tab) s 0))
-      ((ast/DlStr s) (get-or (ast/dlinterner-str-ids tab) s 0))
-      ((ast/DlInt n) (get-or (ast/dlinterner-int-ids tab) (ast/lim-i64 n) 0))))
-
-  ;; Assigns or retrieves a variable's dense slot ID.
-  (def- intern-var ((vm VarMap) (nm str)) -> (pair VarMap i64)
-    (if (has (varmap-vmap vm) nm)
-      (cons vm (get (varmap-vmap vm) nm))
-      (let ((id (varmap-count vm)))
-        (cons (make-varmap (put (varmap-vmap vm) nm id) (fx+ id 1)) id))))
+    (let ((hit (match v
+                 ((ast/DlSym s) (map-get (ast/dlinterner-sym-ids tab) s))
+                 ((ast/DlStr s) (map-get (ast/dlinterner-str-ids tab) s))
+                 ((ast/DlInt n) (map-get (ast/dlinterner-int-ids tab) (ast/lim-i64 n))))))
+      (if (null hit) 0 hit)))
 
   ;; Assigns slots to all variables in a term vector.
   (def- num-term-vars ((args (vec ast/DlTerm)) (i i64) (n i64) (vm VarMap)) -> VarMap
     (if (fx>= i n)
       vm
       (match (vec-ref args i)
-        ((ast/DlVar vn) (num-term-vars args (fx+ i 1) n (car (intern-var vm vn))))
+        ((ast/DlVar vn)
+         (let* ((m (varmap-vmap vm))
+                (vm1 (if (map-has m vn) vm (let ((id (varmap-count vm))) (make-varmap (map-put m vn id) (fx+ id 1))))))
+           (num-term-vars args (fx+ i 1) n vm1)))
         (_ (num-term-vars args (fx+ i 1) n vm)))))
 
   ;; Assigns slots to all variables in a rule's body literals.
@@ -197,7 +233,7 @@
   ;; Encodes a DlTerm as >=0 var slot or <0 constant (-1 - atom_id).
   (def encode-term ((tm ast/DlTerm) (vmap (map str i64)) (tab ast/DlInterner)) -> i64
     (match tm
-      ((ast/DlVar vn) (get-or vmap vn 0))
+      ((ast/DlVar vn) (let ((v (map-get vmap vn))) (if (null v) 0 v)))
       ((ast/DlConst v) (fx- -1 (lookup-val-id tab v)))))
 
   ;; Encodes term vector into an i32-vec of sources.
@@ -275,7 +311,7 @@
                      (ar/rel-insert-full-buf m1 pid 320))))))
         (load-facts-loop m2 facts (fx+ i 1) n))))
 
-  ;; Loads pre-interned EDB facts into arena m (direct fast path for binary facts).
+  ;; Loads pre-interned EDB facts into arena m (1-line wrapper avoids exported code duplication).
   (def load-facts ((m !i32-vec) (facts (vec ast/DlFactRow)) (i i64) (n i64)) -> !i32-vec
     (load-facts-loop m facts i n))
 
@@ -290,30 +326,23 @@
 
   ;; Materializes srcs[i..ar) into arena scratch m[dst-off..dst-off+ar).
   (def- write-env-srcs! ((m !i32-vec) (srcs i32-vec) (i i64) (ar i64) (dst-off i64)) -> !i32-vec
-    (if (fx>= i ar)
-      m
+    (if (fx>= i ar) m
       (let ((v (env-src m (i32-vec-ref srcs i))))
         (write-env-srcs! (i32-vec-set m (fx+ dst-off i) v) srcs (fx+ i 1) ar dst-off))))
 
-  ;; Read-only evaluation of CCond vector against m[64..319].
+  ;; Evaluates CCond vector against m[64..319].
   (def- agg-conds-ok? ((m &i32-vec) (cs (vec CCond)) (i i64) (n i64) (vt ValTable)) -> bool
-    (if (fx>= i n)
-      t
-      (let* ((c (vec-ref cs i))
-             (a (env-src m (ccond-lhs c)))
-             (b (env-src m (ccond-rhs c))))
-        (if (eval-cmp m (ccond-op c) vt a b)
+    (if (fx>= i n) t
+      (let ((c (vec-ref cs i)))
+        (if (eval-cmp m (ccond-op c) vt (env-src m (ccond-lhs c)) (env-src m (ccond-rhs c)))
           (agg-conds-ok? m cs (fx+ i 1) n vt)
           nil))))
 
-  ;; Read-only evaluation of CNeg vector against Full relations in m (zero scratch writes).
+  ;; Evaluates CNeg vector against Full relations in m (zero scratch writes).
   (def- agg-negs-ok? ((m &i32-vec) (ns (vec CNeg)) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
+    (if (fx>= i n) t
       (let ((ng (vec-ref ns i)))
-        (if (ar/rel-contains-srcs? m (cneg-pred-id ng) (cneg-srcs ng))
-          nil
-          (agg-negs-ok? m ns (fx+ i 1) n)))))
+        (if (ar/rel-contains-srcs? m (cneg-pred-id ng) (cneg-srcs ng)) nil (agg-negs-ok? m ns (fx+ i 1) n)))))
 
   ;; Compiled positive literal for in-place scanning: splits columns into pre-bound checks vs newly bound vars.
   (struct ScanLit
@@ -324,25 +353,17 @@
     (bind-cols i32-vec)
     (bind-vars i32-vec))
 
-  ;; Packs an i64 list into an i32-vec.
-  (def- list-i32-loop ((xs (list i64)) (i i64) (dst !i32-vec)) -> i32-vec
-    (if (null xs) dst (list-i32-loop (cdr xs) (fx+ i 1) (i32-vec-set dst i (car xs)))))
-
-  ;; Converts an i64 list into an i32-vec.
-  (def- list-i32 ((xs (list i64))) -> i32-vec
-    (list-i32-loop xs 0 (i32-vec-make (len xs) 0)))
-
   ;; Classifies columns 0..ar-1 of literal args into bind vs check relative to bset.
   (def- split-scan-cols ((args (vec ast/DlTerm)) (i i64) (ar i64) (vmap (map str i64)) (tab ast/DlInterner)
                          (bset (map i64 bool)) (cc (list i64)) (cs (list i64))
                          (bc (list i64)) (bv (list i64)))
     -> (tuple i32-vec i32-vec i32-vec i32-vec (map i64 bool))
     (if (fx>= i ar)
-      (vec (list-i32 (reverse cc)) (list-i32 (reverse cs)) (list-i32 (reverse bc)) (list-i32 (reverse bv)) bset)
+      (vec (list-to-i32 (reverse cc)) (list-to-i32 (reverse cs)) (list-to-i32 (reverse bc)) (list-to-i32 (reverse bv)) bset)
       (let ((src (encode-term (vec-ref args i) vmap tab)))
-        (if (or (fx< src 0) (has bset src))
+        (if (or (fx< src 0) (map-has bset src))
           (split-scan-cols args (fx+ i 1) ar vmap tab bset (cons i cc) (cons src cs) bc bv)
-          (split-scan-cols args (fx+ i 1) ar vmap tab (put bset src t) cc cs (cons i bc) (cons src bv))))))
+          (split-scan-cols args (fx+ i 1) ar vmap tab (map-put bset src t) cc cs (cons i bc) (cons src bv))))))
 
   ;; Compiles positive body literals into ScanLit vector tracking cumulative bound variables.
   (def- compile-scan-lits ((pos (vec ast/DlLit)) (i i64) (n i64) (pmap (map str i64))
@@ -354,26 +375,25 @@
              (args (ast/dllit-args lt))
              (ar (vec-len args))
              (sp (split-scan-cols args 0 ar vmap tab bset nil nil nil nil))
-             (sl (make-scanlit (get pmap (ast/dllit-pred lt)) ar
+             (sl (make-scanlit (map-get pmap (ast/dllit-pred lt)) ar
                    (vec-ref sp 0) (vec-ref sp 1) (vec-ref sp 2) (vec-ref sp 3))))
         (compile-scan-lits pos (fx+ i 1) n pmap vmap tab (vec-ref sp 4) (cons sl acc)))))
 
-  ;; Binds newly-bound variables of a ScanLit row into m[64..319].
+  ;; Binds newly-bound variables of a row at rbase into m[64..319].
   (def- bind-scan-vars! ((m !i32-vec) (rbase i64) (bcols i32-vec) (bvars i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n)
-      m
+    (if (fx>= i n) m
       (let ((v (i32-vec-ref m (fx+ rbase (i32-vec-ref bcols i))))
             (slot (i32-vec-ref bvars i)))
         (bind-scan-vars! (i32-vec-set m (fx+ 64 slot) v) rbase bcols bvars (fx+ i 1) n))))
 
-  ;; Checks constrained columns of a ScanLit row read-only against m[64..319].
-  (def- check-scan-cols? ((m &i32-vec) (rbase i64) (ccols i32-vec) (csrcs i32-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
+  ;; Checks constrained columns of a row at rbase read-only against m[64..319] (5 params => 0 LICM pressure).
+  (def- check-scan-cols? ((m &i32-vec) (rbase i64) (ccols i32-vec) (csrcs i32-vec) (i i64)) -> bool
+    (if (fx< i 0)
       t
       (let ((rv (i32-vec-ref m (fx+ rbase (i32-vec-ref ccols i))))
             (ev (env-src m (i32-vec-ref csrcs i))))
         (if (fx= rv ev)
-          (check-scan-cols? m rbase ccols csrcs (fx+ i 1) n)
+          (check-scan-cols? m rbase ccols csrcs (fx- i 1))
           nil))))
 
   ;; ---------------------------------------------------------------------------
@@ -384,7 +404,6 @@
   (struct AggPlan
     (hpred i64)
     (kinds i32-vec)
-    (srcs i32-vec)
     (key-srcs i32-vec)
     (agg-kinds i32-vec)
     (agg-srcs i32-vec)
@@ -395,21 +414,21 @@
   ;; Compiles an aggregation rule head into an AggPlan.
   (def- compile-agg-plan ((hpred i64) (hargs (vec ast/DlHeadTerm)) (i i64) (n i64)
                           (vmap (map str i64)) (tab ast/DlInterner)
-                          (ks (list i64)) (ss (list i64)) (gks (list i64))
+                          (ks (list i64)) (gks (list i64))
                           (aks (list i64)) (ass (list i64))) -> AggPlan
     (if (fx>= i n)
       (let ((ngk (len gks)) (nagg (len aks)))
-        (make-aggplan hpred (list-i32 (reverse ks)) (list-i32 (reverse ss))
-          (list-i32 (reverse gks)) (list-i32 (reverse aks)) (list-i32 (reverse ass))
+        (make-aggplan hpred (list-to-i32 (reverse ks))
+          (list-to-i32 (reverse gks)) (list-to-i32 (reverse aks)) (list-to-i32 (reverse ass))
           ngk nagg (fx+ ngk (fxshl nagg 1))))
       (match (vec-ref hargs i)
         ((ast/HTTerm tm)
          (let ((s (encode-term tm vmap tab)))
-           (compile-agg-plan hpred hargs (fx+ i 1) n vmap tab (cons 0 ks) (cons s ss) (cons s gks) aks ass)))
+           (compile-agg-plan hpred hargs (fx+ i 1) n vmap tab (cons 0 ks) (cons s gks) aks ass)))
         ((ast/HTAgg op vn)
-         (let ((k (match op ((ast/AggCount) 1) ((ast/AggSum) 2) ((ast/AggMin) 3) ((ast/AggMax) 4)))
-               (s (get-or vmap vn 0)))
-           (compile-agg-plan hpred hargs (fx+ i 1) n vmap tab (cons k ks) (cons s ss) gks (cons k aks) (cons s ass)))))))
+         (let* ((k (match op ((ast/AggCount) 1) ((ast/AggSum) 2) ((ast/AggMin) 3) ((ast/AggMax) 4)))
+                (sv (map-get vmap vn)) (s (if (null sv) 0 sv)))
+           (compile-agg-plan hpred hargs (fx+ i 1) n vmap tab (cons k ks) gks (cons k aks) (cons s ass)))))))
 
   ;; Read-only comparison of ngk words at m[off1..] and m[off2..].
   (def- gkeys-eq? ((m &i32-vec) (off1 i64) (off2 i64) (i i64) (ngk i64)) -> bool
@@ -424,11 +443,7 @@
       (if (fx= ent 0)
         slot
         (let ((base (fx+ gdata (fx* (fx- ent 1) stride))))
-          (if (cond
-                ((fx= ngk 2) (and (fx= (i32-vec-ref m base) (i32-vec-ref m 384))
-                                  (fx= (i32-vec-ref m (fx+ base 1)) (i32-vec-ref m 385))))
-                ((fx= ngk 1) (fx= (i32-vec-ref m base) (i32-vec-ref m 384)))
-                (t (gkeys-eq? m base 384 0 ngk)))
+          (if (if (fx= ngk 1) (fx= (i32-vec-ref m base) (i32-vec-ref m 384)) (gkeys-eq? m base 384 0 ngk))
             (fx- 0 ent)
             (ght-probe m gdata stride ngk ght mask (fxand (fx+ slot 1) mask)))))))
 
@@ -491,8 +506,9 @@
                   (i32-vec-set (i32-vec-set (i32-vec-set m4 (h-ght) noff) (h-gmask) nmask) (h-ghord) nord)))))))))
 
   ;; Writes 61-bit signed fixnum v as (lo, hi) at m[off..off+1].
-  (def- store-i64 ((m !i32-vec) (off i64) (v i64)) -> !i32-vec
-    (i32-vec-set (i32-vec-set m off (fxand v 1073741823)) (fx+ off 1) (fxshr v 30)))
+  (defmacro store-i64 (m off v)
+    `(let ((si--o ,off) (si--v ,v))
+       (i32-vec-set (i32-vec-set ,m si--o (fxand si--v 1073741823)) (fx+ si--o 1) (fxshr si--v 30))))
 
   ;; Inline macro reading 61-bit signed fixnum stored as (lo, hi) at m[off..off+1] without consuming m.
   (defmacro load-i64 (m off)
@@ -519,106 +535,85 @@
              (init-group-aggs! (i32-vec-set (i32-vec-set m p id) (fx+ p 1) 0)
                base (fx+ ai 1) nagg akinds asrcs vt)))))))
 
-  ;; Updates aggregate slots 0..nagg-1 for an existing group at base+ngk (fast inline integer min/max path).
+  ;; Updates each aggregate slot for an existing group, stopping at the first invalid sum.
   (def- update-group-aggs! ((m !i32-vec) (base i64) (ai i64) (nagg i64)
                             (akinds i32-vec) (asrcs i32-vec) (vt ValTable)) -> !i32-vec
-    (if (or (fx>= ai nagg) (not (fx= (i32-vec-ref m (ar/h-err)) 0)))
+    (if (fx>= ai nagg)
       m
       (let ((k (i32-vec-ref akinds ai))
-            (p (fx+ base (fxshl ai 1))))
-        (cond
-          ((fx= k 1)
-           (let* ((lo (i32-vec-ref m p))
-                  ((m1 !i32-vec)
-                   (if (fx< lo 1073741823) (i32-vec-set m p (fx+ lo 1)) (let ((nv (fx+ (load-i64 m p) 1))) (store-i64 m p nv)))))
-             (update-group-aggs! m1 base (fx+ ai 1) nagg akinds asrcs vt)))
-          ((fx= k 2)
-           (let ((id (env-src m (i32-vec-ref asrcs ai))))
-             (if (not (fx= (atom-kind vt id) 0))
-               (i32-vec-set m (ar/h-err) (ar/err-sum-type))
-               (let ((cur (load-i64 m p))
-                     (add (read-ival m vt id)))
-                 (if (or (and (fx> add 0) (fx> cur (fx- 1152921504606846975 add)))
-                         (and (fx< add 0) (fx< cur (fx- -1152921504606846976 add))))
-                   (i32-vec-set m (ar/h-err) (ar/err-sum-ovf))
-                   (update-group-aggs! (store-i64 m p (fx+ cur add)) base (fx+ ai 1) nagg akinds asrcs vt))))))
-          ((fx= k 3)
-           (let* ((id (env-src m (i32-vec-ref asrcs ai)))
-                  (cur (i32-vec-ref m p))
-                  (vc (valtable-count vt))
-                  (better
-                    (cond
-                      ((fx= id cur) nil)
-                      ((and (fx< id vc) (fx< cur vc)
-                            (fx= (i32-vec-ref (valtable-kinds vt) id) 0)
-                            (fx= (i32-vec-ref (valtable-kinds vt) cur) 0))
-                       (fx< (i64-vec-ref (valtable-ivals vt) id) (i64-vec-ref (valtable-ivals vt) cur)))
-                      (t (fx< (cmp-ids m vt id cur) 0)))))
-             (update-group-aggs! (if better (i32-vec-set m p id) m) base (fx+ ai 1) nagg akinds asrcs vt)))
-          (t
-           (let* ((id (env-src m (i32-vec-ref asrcs ai)))
-                  (cur (i32-vec-ref m p))
-                  (vc (valtable-count vt))
-                  (better
-                    (cond
-                      ((fx= id cur) nil)
-                      ((and (fx< id vc) (fx< cur vc)
-                            (fx= (i32-vec-ref (valtable-kinds vt) id) 0)
-                            (fx= (i32-vec-ref (valtable-kinds vt) cur) 0))
-                       (fx> (i64-vec-ref (valtable-ivals vt) id) (i64-vec-ref (valtable-ivals vt) cur)))
-                      (t (fx> (cmp-ids m vt id cur) 0)))))
-             (update-group-aggs! (if better (i32-vec-set m p id) m) base (fx+ ai 1) nagg akinds asrcs vt)))))))
+            (p (fx+ base (fxshl ai 1)))
+            (next (fx+ ai 1)))
+        (if (fx= k 1)
+          ;; Every witness consumes a step unless the body has no literals and admits one witness.
+          ;; The 500M join-step cap keeps the count within the low word.
+          (let (((m1 !i32-vec) (i32-vec-set m p (fx+ (i32-vec-ref m p) 1))))
+            (update-group-aggs! m1 base next nagg akinds asrcs vt))
+          (let ((id (env-src m (i32-vec-ref asrcs ai))))
+            (if (fx= k 2)
+              (let ((in-base (fx< id (valtable-count vt))))
+                (if (and in-base (not (fx= (i32-vec-ref (valtable-kinds vt) id) 0)))
+                  (i32-vec-set m (ar/h-err) (ar/err-sum-type))
+                  (let ((cur (load-i64 m p))
+                        (add (if in-base (i64-vec-ref (valtable-ivals vt) id) (ar/arena-get-int m id))))
+                    (if (or (and (fx> add 0) (fx> cur (fx- 1152921504606846975 add)))
+                            (and (fx< add 0) (fx< cur (fx- -1152921504606846976 add))))
+                      (i32-vec-set m (ar/h-err) (ar/err-sum-ovf))
+                      (update-group-aggs! (store-i64 m p (fx+ cur add)) base next nagg akinds asrcs vt)))))
+              (let* ((cur (i32-vec-ref m p))
+                     (is-min (fx= k 3))
+                     (vc (valtable-count vt))
+                     (vks (valtable-kinds vt))
+                     (better
+                       (cond
+                         ((fx= id cur) nil)
+                         ((and (fx< id vc) (fx< cur vc) (fx= (i32-vec-ref vks id) 0) (fx= (i32-vec-ref vks cur) 0))
+                          (let* ((ivs (valtable-ivals vt)) (v (i64-vec-ref ivs id)) (c (i64-vec-ref ivs cur)))
+                            (if is-min (fx< v c) (fx> v c))))
+                         (t (let ((order (cmp-ids m vt id cur))) (if is-min (fx< order 0) (fx> order 0)))))))
+                (update-group-aggs! (if better (i32-vec-set m p id) m) base next nagg akinds asrcs vt))))))))
 
-  ;; Fast direct-indexed 1-key aggregation update using dense gmap[0..dom) (ZERO hashing, ZERO scratch writes!).
-  (def- agg-record-dense1! ((m !i32-vec) (ap AggPlan) (vt ValTable) (gmap i64) (key i64)) -> !i32-vec
-    (let* ((gidx (i32-vec-ref m (fx+ gmap key)))
-           (stride (aggplan-stride ap))
-           (nagg (aggplan-nagg ap)))
-      (if (fx>= gidx 0)
-        (let ((abase (fx+ (i32-vec-ref m (h-gdata)) (fx+ (fx* gidx stride) 1))))
-          (update-group-aggs! m abase 0 nagg (aggplan-agg-kinds ap) (aggplan-agg-srcs ap) vt))
-        (let ((gcnt (i32-vec-ref m (h-gcnt))))
-          (if (fx>= gcnt (i32-vec-ref m (ar/h-mtup)))
-            (i32-vec-set m (ar/h-err) (ar/err-max-tuples))
-            (let* ((ncnt (fx+ gcnt 1))
-                   ((m1 !i32-vec) (ensure-gdata m gcnt ncnt stride)))
-              (if (not (fx= (i32-vec-ref m1 (ar/h-err)) 0))
-                m1
-                (let* ((gbase (fx+ (i32-vec-ref m1 (h-gdata)) (fx* gcnt stride)))
-                       ((m2 !i32-vec) (i32-vec-set (i32-vec-set m1 gbase key) (fx+ gmap key) gcnt))
-                       ((m3 !i32-vec) (init-group-aggs! m2 (fx+ gbase 1) 0 nagg
-                                        (aggplan-agg-kinds ap) (aggplan-agg-srcs ap) vt)))
-                  (i32-vec-set m3 (h-gcnt) ncnt)))))))))
-
-  ;; Records one matched body witness into the in-arena group table (direct array if ngk=1 & gmap>=0, else hash table).
+  ;; Records one matched body witness into the in-arena group table (direct array for dense one-key groups, hash table otherwise).
   (def- agg-record-in-arena! ((m !i32-vec) (ap AggPlan) (vt ValTable)) -> !i32-vec
-    (if (not (fx= (i32-vec-ref m (ar/h-err)) 0))
-      m
-      (let ((ngk (aggplan-ngk ap))
-            (gmask (i32-vec-ref m (h-gmask))))
+    (let ((ngk (aggplan-ngk ap))
+            (gmask (i32-vec-ref m (h-gmask)))
+            (nagg (aggplan-nagg ap))
+            (stride (aggplan-stride ap)))
         (if (and (fx= ngk 1) (fx= gmask -2))
-          (let ((key (env-src m (i32-vec-ref (aggplan-key-srcs ap) 0)))
-                (gmap (i32-vec-ref m (h-ght))))
-            (agg-record-dense1! m ap vt gmap key))
-          (let* ((nagg (aggplan-nagg ap))
-                 (stride (aggplan-stride ap))
-                 (gcnt (i32-vec-ref m (h-gcnt)))
+          (let* ((key (env-src m (i32-vec-ref (aggplan-key-srcs ap) 0)))
+                 (gmap (i32-vec-ref m (h-ght)))
+                 (gidx (i32-vec-ref m (fx+ gmap key))))
+            (if (fx>= gidx 0)
+              (let ((abase (fx+ (i32-vec-ref m (h-gdata)) (fx+ (fx* gidx stride) 1))))
+                (update-group-aggs! m abase 0 nagg (aggplan-agg-kinds ap) (aggplan-agg-srcs ap)
+                  vt))
+              (let ((gcnt (i32-vec-ref m (h-gcnt))))
+                (if (fx>= gcnt (i32-vec-ref m (ar/h-mtup)))
+                  (i32-vec-set m (ar/h-err) (ar/err-max-tuples))
+                  (let* ((ncnt (fx+ gcnt 1))
+                         ((m1 !i32-vec) (ensure-gdata m gcnt ncnt stride)))
+                    (if (not (fx= (i32-vec-ref m1 (ar/h-err)) 0)) m1
+                      (let* ((gbase (fx+ (i32-vec-ref m1 (h-gdata)) (fx* gcnt stride)))
+                             ((m2 !i32-vec) (i32-vec-set (i32-vec-set m1 gbase key) (fx+ gmap key) gcnt))
+                             ((m3 !i32-vec) (init-group-aggs! m2 (fx+ gbase 1) 0 nagg
+                                              (aggplan-agg-kinds ap) (aggplan-agg-srcs ap) vt)))
+                        (i32-vec-set m3 (h-gcnt) ncnt))))))))
+          (let* ((gcnt (i32-vec-ref m (h-gcnt)))
+                 (ght (i32-vec-ref m (h-ght)))
                  ((m0 !i32-vec) (write-env-srcs! m (aggplan-key-srcs ap) 0 ngk 384))
-                 (ght (i32-vec-ref m0 (h-ght)))
                  (res
                    (cond
                      ((fx= ngk 0) (if (fx> gcnt 0) -1 0))
                      ((fx>= ght 0)
                       (let ((h (ar/hash-buf m0 384 ngk))
-                            (mask (i32-vec-ref m0 (h-gmask)))
                             (gdata (i32-vec-ref m0 (h-gdata))))
-                        (ght-probe m0 gdata stride ngk ght mask (fxand h mask))))
+                        (ght-probe m0 gdata stride ngk ght gmask (fxand h gmask))))
                      (t 0))))
             (cond
               ((fx< res 0)
                (let* ((gidx (fx- (fx- 0 res) 1))
                       (abase (fx+ (i32-vec-ref m0 (h-gdata)) (fx+ (fx* gidx stride) ngk))))
-                 (update-group-aggs! m0 abase 0 nagg (aggplan-agg-kinds ap) (aggplan-agg-srcs ap) vt)))
+                 (update-group-aggs! m0 abase 0 nagg (aggplan-agg-kinds ap) (aggplan-agg-srcs ap)
+                   vt)))
               ((fx>= gcnt (i32-vec-ref m0 (ar/h-mtup)))
                (i32-vec-set m0 (ar/h-err) (ar/err-max-tuples)))
               (t
@@ -638,18 +633,26 @@
                         (let ((mask (i32-vec-ref m5 (h-gmask))))
                           (if (or (fx< ght 0) (fx>= (fx* ncnt 10) (fx* (fx+ mask 1) 6)))
                             (ensure-ght m5 ncnt stride ngk)
-                            (i32-vec-set m5 (fx+ ght res) ncnt)))))))))))))))
+                            (i32-vec-set m5 (fx+ ght res) ncnt))))))))))))))
 
-  ;; Fast 1-literal aggregation scan keeping rem and tups in registers (0 per-row h-steps arena stores!).
+  ;; Scans the innermost literal with its step budget in registers. A leading constant mismatch skips row binding.
   (def- agg-scan-1lit! ((m !i32-vec) (row i64) (cnt i64) (tups i64) (ar i64) (rem i64) (sl ScanLit)
                         (conds (vec CCond)) (negs (vec CNeg)) (ap AggPlan) (vt ValTable)) -> !i32-vec
     (cond
-      ((fx>= row cnt) (i32-vec-set m (ar/h-steps) rem))
-      ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) (i32-vec-set m (ar/h-steps) rem))
+      ((or (fx>= row cnt) (not (fx= (i32-vec-ref m (ar/h-err)) 0))) (i32-vec-set m (ar/h-steps) rem))
       ((fx<= rem 0) (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
       (t
        (let* ((rbase (fx+ tups (fx* row ar)))
-              (bcols (scanlit-bind-cols sl))
+              (ccols (scanlit-chk-cols sl))
+              (csrcs (scanlit-chk-srcs sl))
+              (ncc (i32-vec-len ccols))
+              ((m3 !i32-vec)
+               (if (and (fx> ncc 0)
+                        (let ((src (i32-vec-ref csrcs 0)))
+                          (and (fx< src 0)
+                               (not (fx= (i32-vec-ref m (fx+ rbase (i32-vec-ref ccols 0))) (fx- -1 src))))))
+                 m
+                 (let* ((bcols (scanlit-bind-cols sl))
               (bvars (scanlit-bind-vars sl))
               (nb (i32-vec-len bcols))
               ((m1 !i32-vec)
@@ -666,68 +669,64 @@
                          (v1 (i32-vec-ref m (fx+ rbase (i32-vec-ref bcols 1))))
                          ((ma !i32-vec) (i32-vec-set m (fx+ 64 (i32-vec-ref bvars 0)) v0)))
                     (i32-vec-set ma (fx+ 64 (i32-vec-ref bvars 1)) v1)))
-                 (t (bind-scan-vars! m rbase bcols bvars 0 nb))))
-              (ccols (scanlit-chk-cols sl))
-              (ncc (i32-vec-len ccols))
-              ((m2 !i32-vec)
-               (if (and (or (fx= ncc 0) (check-scan-cols? m1 rbase ccols (scanlit-chk-srcs sl) 0 ncc))
-                        (or (fx= (vec-len conds) 0) (agg-conds-ok? m1 conds 0 (vec-len conds) vt))
-                        (or (fx= (vec-len negs) 0) (agg-negs-ok? m1 negs 0 (vec-len negs))))
-                 (agg-record-in-arena! m1 ap vt)
-                 m1)))
-         (agg-scan-1lit! m2 (fx+ row 1) cnt tups ar (fx- rem 1) sl conds negs ap vt)))))
+                 (t (bind-scan-vars! m rbase bcols bvars 0 nb)))))
+                   (if (and (or (fx= ncc 0) (check-scan-cols? m1 rbase ccols csrcs (fx- ncc 1)))
+                            (or (fx= (vec-len conds) 0) (agg-conds-ok? m1 conds 0 (vec-len conds) vt))
+                            (or (fx= (vec-len negs) 0) (agg-negs-ok? m1 negs 0 (vec-len negs))))
+                     (agg-record-in-arena! m1 ap vt)
+                     m1)))))
+         (agg-scan-1lit! m3 (fx+ row 1) cnt tups ar (fx- rem 1) sl conds negs ap vt)))))
 
   ;; Explicit continuation frame for O(1)-stack multi-literal aggregation and naive scans on Wasm32.
   (struct ScanFrame (row i64) (cnt i64) (d i64) (ar i64) (li i64))
 
-  ;; Self-tail-recursive O(1)-stack body scan VM for aggregation rules (mode 0=enter li, 1=row, 2=pop frame).
-  (def- agg-scan-vm! ((m !i32-vec) (mode i64) (li i64) (row i64) (cnt i64) (d i64) (ar i64)
+  ;; Evaluates filters and records the witness for an aggregate rule with no positive literals.
+  (defmacro agg-vm-leaf! (m conds negs ap vt)
+    `(let (((avl--m !i32-vec) ,m))
+       (if (and (agg-conds-ok? avl--m ,conds 0 (vec-len ,conds) ,vt)
+                (agg-negs-ok? avl--m ,negs 0 (vec-len ,negs)))
+         (agg-record-in-arena! avl--m ,ap ,vt)
+         avl--m)))
+
+  ;; Self-tail-recursive O(1)-stack agg body scan VM (delegates innermost literal to zero-alloc agg-scan-1lit!).
+  (def- agg-scan-vm! ((m !i32-vec) (mode i64) (li i64) (row i64) (cnt i64) (d i64) (ar i64) (rem i64)
                       (stk (list ScanFrame)) (slits (vec ScanLit)) (nli i64)
                       (conds (vec CCond)) (negs (vec CNeg)) (ap AggPlan) (vt ValTable)) -> !i32-vec
     (cond
-      ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) m)
+      ((not (fx= (i32-vec-ref m (ar/h-err)) 0)) (i32-vec-set m (ar/h-steps) rem))
       ((fx= mode 2)
-       (if (null stk) m
+       (if (null stk) (i32-vec-set m (ar/h-steps) rem)
          (let ((f (car stk)))
            (agg-scan-vm! m 1 (scanframe-li f) (scanframe-row f) (scanframe-cnt f)
-             (scanframe-d f) (scanframe-ar f) (cdr stk) slits nli conds negs ap vt))))
+             (scanframe-d f) (scanframe-ar f) rem (cdr stk) slits nli conds negs ap vt))))
       ((fx= mode 0)
        (if (fx>= li nli)
-         (let (((m1 !i32-vec) (if (and (agg-conds-ok? m conds 0 (vec-len conds) vt)
-                                       (agg-negs-ok? m negs 0 (vec-len negs)))
-                                (agg-record-in-arena! m ap vt) m)))
-           (agg-scan-vm! m1 2 0 0 0 0 0 stk slits nli conds negs ap vt))
-         (let* ((sl (vec-ref slits li)) (d0 (ar/rdesc m (scanlit-pred-id sl))) (cnt0 (i32-vec-ref m (fx+ d0 1))))
-           (if (fx<= cnt0 0)
-             (agg-scan-vm! m 2 0 0 0 0 0 stk slits nli conds negs ap vt)
-             (agg-scan-vm! m 1 li 0 cnt0 d0 (scanlit-arity sl) stk slits nli conds negs ap vt)))))
+         (agg-scan-vm! (agg-vm-leaf! m conds negs ap vt) 2 0 0 0 0 0 rem stk slits nli conds negs ap vt)
+         (let* ((sl (vec-ref slits li)) (d0 (ar/rdesc m (scanlit-pred-id sl)))
+                (cnt0 (i32-vec-ref m (fx+ d0 1))))
+           (cond
+             ((fx<= cnt0 0) (agg-scan-vm! m 2 0 0 0 0 0 rem stk slits nli conds negs ap vt))
+             ((fx= li (fx- nli 1))
+              (let* ((tups0 (i32-vec-ref m (fx+ d0 3))) (ar0 (scanlit-arity sl))
+                     ((m1 !i32-vec) (agg-scan-1lit! m 0 cnt0 tups0 ar0 rem sl conds negs ap vt))
+                     (nrem (i32-vec-ref m1 (ar/h-steps))))
+                (agg-scan-vm! m1 2 0 0 0 0 0 nrem stk slits nli conds negs ap vt)))
+             (t (agg-scan-vm! m 1 li 0 cnt0 d0 (scanlit-arity sl) rem stk slits nli conds negs ap vt))))))
       (t
-       (if (fx>= row cnt)
-         (agg-scan-vm! m 2 0 0 0 0 0 stk slits nli conds negs ap vt)
-         (let ((rem (i32-vec-ref m (ar/h-steps))))
-           (if (fx<= rem 0)
-             (i32-vec-set m (ar/h-err) (ar/err-max-steps))
-             (let* (((m0 !i32-vec) (i32-vec-set m (ar/h-steps) (fx- rem 1)))
-                    (sl (vec-ref slits li)) (rbase (fx+ (i32-vec-ref m0 (fx+ d 3)) (fx* row ar)))
-                    (bcols (scanlit-bind-cols sl))
-                    ((m1 !i32-vec) (bind-scan-vars! m0 rbase bcols (scanlit-bind-vars sl) 0 (i32-vec-len bcols)))
-                    (ccols (scanlit-chk-cols sl)) (ncc (i32-vec-len ccols)) (nx (fx+ row 1)))
-               (if (and (fx> ncc 0) (not (check-scan-cols? m1 rbase ccols (scanlit-chk-srcs sl) 0 ncc)))
-                 (agg-scan-vm! m1 1 li nx cnt d ar stk slits nli conds negs ap vt)
-                 (let ((stk1 (if (fx< nx cnt) (cons (make-scanframe nx cnt d ar li) stk) stk)))
-                   (agg-scan-vm! m1 0 (fx+ li 1) 0 0 0 0 stk1 slits nli conds negs ap vt))))))))))
-
-  ;; Dispatches ScanLit 0..nli-1 in place on m !i32-vec in O(1) call stack, preserving the 1-literal fast path.
-  (def- agg-scan-lits! ((m !i32-vec) (slits (vec ScanLit)) (li i64) (nli i64)
-                        (conds (vec CCond)) (negs (vec CNeg)) (ap AggPlan) (vt ValTable)) -> !i32-vec
-    (if (and (fx= li 0) (fx= nli 1) (fx= (i32-vec-ref m (ar/h-err)) 0))
-      (let* ((sl (vec-ref slits 0))
-             (d (ar/rdesc m (scanlit-pred-id sl)))
-             (cnt (i32-vec-ref m (fx+ d 1))))
-        (if (fx<= cnt 0) m
-          (let ((tups (i32-vec-ref m (fx+ d 3))) (rem0 (i32-vec-ref m (ar/h-steps))))
-            (agg-scan-1lit! m 0 cnt tups (scanlit-arity sl) rem0 sl conds negs ap vt))))
-      (agg-scan-vm! m 0 li 0 0 0 0 nil slits nli conds negs ap vt)))
+       (cond
+         ((fx>= row cnt) (agg-scan-vm! m 2 0 0 0 0 0 rem stk slits nli conds negs ap vt))
+         ((fx<= rem 0)
+          (i32-vec-set (i32-vec-set m (ar/h-steps) 0) (ar/h-err) (ar/err-max-steps)))
+         (t
+          (let* ((sl (vec-ref slits li))
+                 (rbase (fx+ (i32-vec-ref m (fx+ d 3)) (fx* row ar)))
+                 (bcols (scanlit-bind-cols sl))
+                 ((m1 !i32-vec) (bind-scan-vars! m rbase bcols (scanlit-bind-vars sl) 0 (i32-vec-len bcols)))
+                 (ccols (scanlit-chk-cols sl)) (ncc (i32-vec-len ccols)) (nx (fx+ row 1)) (nrem (fx- rem 1)))
+            (if (and (fx> ncc 0) (not (check-scan-cols? m1 rbase ccols (scanlit-chk-srcs sl) (fx- ncc 1))))
+              (agg-scan-vm! m1 1 li nx cnt d ar nrem stk slits nli conds negs ap vt)
+              (let ((stk1 (if (fx< nx cnt) (cons (make-scanframe nx cnt d ar li) stk) stk)))
+                (agg-scan-vm! m1 0 (fx+ li 1) 0 0 0 0 nrem stk1 slits nli conds negs ap vt)))))))))
 
   ;; Materializes group g's finalized head tuple into m[320..320+har), interning count/sum ints in place.
   (def- fill-agg-head! ((m !i32-vec) (gbase i64) (ngk i64) (i i64) (har i64) (ki i64) (ai i64)
@@ -794,7 +793,7 @@
              (cnegs (apply vec (encode-negs negs 0 (vec-len negs) pmap vmap tab nil)))
              (hpred (get pmap (ast/dlrule-head-pred rl)))
              (hargs (ast/dlrule-head-args rl))
-             (ap (compile-agg-plan hpred hargs 0 (vec-len hargs) vmap tab nil nil nil nil nil))
+             (ap (compile-agg-plan hpred hargs 0 (vec-len hargs) vmap tab nil nil nil nil))
              (dom (i32-vec-ref m (ar/h-natoms)))
              (use-dense (and (fx= (aggplan-ngk ap) 1) (fx> dom 0) (fx<= dom 65536)
                              (fx<= (fx+ (i32-vec-ref m (ar/h-top)) (fx+ 32 (fxshl dom 1))) (i32-vec-ref m (ar/h-max)))))
@@ -810,7 +809,8 @@
                     (let (((mb !i32-vec) (ar/fill-i32 ma goff dom -1)))
                       (i32-vec-set (i32-vec-set (i32-vec-set mb (h-ght) goff) (h-ghord) dord) (h-gmask) -2))))
                 m0a))
-             ((m1 !i32-vec) (agg-scan-lits! m0 slits 0 (vec-len slits) conds cnegs ap vt))
+             (rem0 (i32-vec-ref m0 (ar/h-steps)))
+             ((m1 !i32-vec) (agg-scan-vm! m0 0 0 0 0 0 0 rem0 nil slits (vec-len slits) conds cnegs ap vt))
              (gcnt (i32-vec-ref m1 (h-gcnt)))
              ((m2 !i32-vec) (if (and (fx= (i32-vec-ref m1 (ar/h-err)) 0) (fx> gcnt 0))
                               (commit-arena-groups! m1 0 gcnt ap (ast/dlinterner-int-ids tab))
@@ -840,7 +840,7 @@
                ((m2 !i32-vec) (if (fx> har 0) (ar/blit-within m1 320 dst har) m1)))
           (i32-vec-set m2 (h-gcnt) ncnt)))))
 
-  ;; Self-tail-recursive O(1)-stack naive body scan VM (mode 0=enter li, 1=row, 2=pop frame).
+  ;; Self-tail-recursive O(1)-stack naive body scan VM (separate from agg-scan-vm! so dead-code shaking drops it when unused!).
   (def- naive-scan-vm! ((m !i32-vec) (mode i64) (li i64) (row i64) (cnt i64) (d i64) (ar i64)
                         (stk (list ScanFrame)) (slits (vec ScanLit)) (nli i64)
                         (conds (vec CCond)) (negs (vec CNeg)) (hsrcs i32-vec) (vt ValTable)) -> !i32-vec
@@ -876,12 +876,12 @@
                     (bcols (scanlit-bind-cols sl))
                     ((m1 !i32-vec) (bind-scan-vars! m0 rbase bcols (scanlit-bind-vars sl) 0 (i32-vec-len bcols)))
                     (ccols (scanlit-chk-cols sl)) (ncc (i32-vec-len ccols)) (nx (fx+ row 1)))
-               (if (and (fx> ncc 0) (not (check-scan-cols? m1 rbase ccols (scanlit-chk-srcs sl) 0 ncc)))
+               (if (and (fx> ncc 0) (not (check-scan-cols? m1 rbase ccols (scanlit-chk-srcs sl) (fx- ncc 1))))
                  (naive-scan-vm! m1 1 li nx cnt d ar stk slits nli conds negs hsrcs vt)
                  (let ((stk1 (if (fx< nx cnt) (cons (make-scanframe nx cnt d ar li) stk) stk)))
                    (naive-scan-vm! m1 0 (fx+ li 1) 0 0 0 0 stk1 slits nli conds negs hsrcs vt))))))))))
 
-  ;; Dispatches naive literal li..nli-1 in O(1) call stack, pushing projected head tuples into the temp slab.
+  ;; Dispatches naive literal li..nli-1 in O(1) call stack, pushing projected head tuples into temp slab.
   (def- naive-scan-lits! ((m !i32-vec) (slits (vec ScanLit)) (li i64) (nli i64)
                           (conds (vec CCond)) (negs (vec CNeg)) (hsrcs i32-vec) (vt ValTable)) -> !i32-vec
     (naive-scan-vm! m 0 li 0 0 0 0 nil slits nli conds negs hsrcs vt))
@@ -1005,8 +1005,6 @@
       ((and (fx= i 0) (fx= n 3))
        (let ((a (i32-vec-ref v 0)) (b (i32-vec-ref v 1)) (c (i32-vec-ref v 2)))
          (and (fx>= a 0) (fx< a nvals) (fx>= b 0) (fx< b nvals) (fx>= c 0) (fx< c nvals))))
-      ((and (fx= i 0) (fx= n 1))
-       (let ((a (i32-vec-ref v 0))) (and (fx>= a 0) (fx< a nvals))))
       ((fx>= i n) t)
       (t (let ((id (i32-vec-ref v i)))
            (if (or (fx< id 0) (fx>= id nvals)) nil (check-fact-ids v (fx+ i 1) n nvals))))))
@@ -1025,38 +1023,32 @@
           nil
           (check-plan-facts facts (fx+ i 1) n preds np nvals)))))
 
-  ;; Validates body literals of one rule against pmap and preds.
+  ;; Validates body literals of one rule against pmap and preds (single map-get lookup).
   (def- check-plan-body ((body (vec ast/DlLit)) (i i64) (n i64)
                          (pmap (map str i64)) (preds (vec ast/DlPredMeta)) (np i64)) -> bool
     (if (fx>= i n)
       t
       (let* ((lt (vec-ref body i))
-             (nm (ast/dllit-pred lt)))
-        (if (not (has pmap nm))
+             (pid (map-get pmap (ast/dllit-pred lt))))
+        (if (or (null pid) (fx< pid 0) (fx>= pid np)
+                (not (fx= (vec-len (ast/dllit-args lt)) (ast/dlpredmeta-arity (vec-ref preds pid)))))
           nil
-          (let ((pid (get pmap nm)))
-            (if (or (fx< pid 0) (fx>= pid np)
-                    (not (fx= (vec-len (ast/dllit-args lt)) (ast/dlpredmeta-arity (vec-ref preds pid)))))
-              nil
-              (check-plan-body body (fx+ i 1) n pmap preds np)))))))
+          (check-plan-body body (fx+ i 1) n pmap preds np)))))
 
-  ;; Validates all rules in a caller-supplied DlPlan (known preds, arities, and <= 256 vars).
+  ;; Validates all rules in a caller-supplied DlPlan (known preds, arities, and <= 256 vars; single map-get lookup).
   (def- check-plan-rules ((rules (vec ast/DlRule)) (i i64) (n i64)
                           (pmap (map str i64)) (preds (vec ast/DlPredMeta)) (np i64)) -> bool
     (if (fx>= i n)
       t
       (let* ((rl (vec-ref rules i))
-             (hp (ast/dlrule-head-pred rl))
+             (pid (map-get pmap (ast/dlrule-head-pred rl)))
              (body (ast/dlrule-body rl)))
-        (if (not (has pmap hp))
+        (if (or (null pid) (fx< pid 0) (fx>= pid np)
+                (not (fx= (vec-len (ast/dlrule-head-args rl)) (ast/dlpredmeta-arity (vec-ref preds pid))))
+                (not (check-plan-body body 0 (vec-len body) pmap preds np))
+                (fx> (varmap-count (num-body-vars body 0 (vec-len body) (make-varmap (map) 0))) 256))
           nil
-          (let ((pid (get pmap hp)))
-            (if (or (fx< pid 0) (fx>= pid np)
-                    (not (fx= (vec-len (ast/dlrule-head-args rl)) (ast/dlpredmeta-arity (vec-ref preds pid))))
-                    (not (check-plan-body body 0 (vec-len body) pmap preds np))
-                    (fx> (varmap-count (num-body-vars body 0 (vec-len body) (make-varmap (map) 0))) 256))
-              nil
-              (check-plan-rules rules (fx+ i 1) n pmap preds np)))))))
+          (check-plan-rules rules (fx+ i 1) n pmap preds np)))))
 
   ;; Verifies every integer in v lies within [0, bound).
   (def- vec-ids-ok? ((v (vec i64)) (i i64) (n i64) (bound i64)) -> bool
@@ -1156,8 +1148,8 @@
       (match (vec-ref args i)
         ((ast/DlConst _) (count-bound-cols args (fx+ i 1) n bvars vmap (fx+ bcol 1) shared))
         ((ast/DlVar vn)
-         (let ((vid (get-or vmap vn 0)))
-           (if (has bvars vid)
+         (let* ((vv (map-get vmap vn)) (vid (if (null vv) 0 vv)))
+           (if (map-has bvars vid)
              (count-bound-cols args (fx+ i 1) n bvars vmap (fx+ bcol 1) (fx+ shared 1))
              (count-bound-cols args (fx+ i 1) n bvars vmap bcol shared)))))))
 
@@ -1186,7 +1178,9 @@
     (if (fx>= i n)
       bvars
       (match (vec-ref args i)
-        ((ast/DlVar vn) (add-lit-bvars-loop args (fx+ i 1) n vmap (put bvars (get-or vmap vn 0) t)))
+        ((ast/DlVar vn)
+         (let ((vv (map-get vmap vn)))
+           (add-lit-bvars-loop args (fx+ i 1) n vmap (map-put bvars (if (null vv) 0 vv) t))))
         (_ (add-lit-bvars-loop args (fx+ i 1) n vmap bvars)))))
 
   ;; Marks all variables in literal args as bound in bvars.
@@ -1210,8 +1204,8 @@
     (plan-order-core pos k n placed bvars vmap acc))
 
   ;; True iff a term source is ready under bvars (constants are always ready).
-  (def- src-ready? ((src i64) (bvars (map i64 bool))) -> bool
-    (or (fx< src 0) (has bvars src)))
+  (defmacro src-ready? (src bvars)
+    `(let ((sr--s ,src)) (or (fx< sr--s 0) (map-has ,bvars sr--s))))
 
   ;; True iff all sources in i32-vec srcs are ready under bvars.
   (def- all-srcs-ready? ((srcs i32-vec) (i i64) (n i64) (bvars (map i64 bool))) -> bool

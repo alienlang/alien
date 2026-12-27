@@ -51,10 +51,11 @@
     (head Term)
     (body (list Term)))
 
-  ;; Indexed logic program grouping clauses by functor/arity in declaration order.
+  ;; Indexed logic program grouping clauses by functor -> arity in declaration order.
   (struct SldProgram
     (clauses (list Clause))
-    (index (map str (list Clause))))
+    (index (map str (map i64 (list Clause))))
+    (has-wild bool))
 
   ;; ---------------------------------------------------------------------------
   ;; Limits & Term constructors
@@ -282,14 +283,14 @@
 
   ;; Looks up direct binding of variable id in s with a single map lookup.
   (def subst-lookup ((s Subst) (id int)) -> (r/Option Term)
-    (let ((v (get (subst-bindings s) id)))
+    (let ((v (map-get (subst-bindings s) id)))
       (if (null v) (r/None) (r/Some v))))
 
   ;; Extends s with binding id -> tm and records previous binding on the undo trail (single lookup).
   (def subst-bind ((s Subst) (id int) (tm Term)) -> Subst
     (let* ((b (subst-bindings s))
-           (prev (get b id)))
-      (make-subst (put b id tm)
+           (prev (map-get b id)))
+      (make-subst (map-put b id tm)
                   (cons (cons id prev) (subst-trail s))
                   (fx+ (subst-trail-len s) 1))))
 
@@ -300,7 +301,7 @@
       (let* ((ent (car tr))
              (vid (car ent))
              (prev (cdr ent))
-             (nb (if (null prev) (del b vid) (put b vid prev))))
+             (nb (if (null prev) (map-del b vid) (map-put b vid prev))))
         (undo-loop nb (cdr tr) (fx- tlen 1) mark))))
 
   ;; Reverts s to an earlier trail mark obtained from subst-mark (safe on wide/negative ints).
@@ -328,12 +329,12 @@
       (values tm steps "unify: max-steps exceeded")
       (match tm
         ((TVar id)
-         (if (has seen id)
+         (if (map-has seen id)
            (values tm steps "unify: cyclic substitution detected")
-           (let ((nxt (get b id)))
+           (let ((nxt (map-get b id)))
              (if (null nxt)
                (values tm (fx- steps 1) nil)
-               (walk-term-seen b nxt (put seen id t) (fx- steps 1))))))
+               (walk-term-seen b nxt (map-put seen id t) (fx- steps 1))))))
         (_ (values tm steps nil)))))
 
   ;; Dereferences top-level TVar chains, allocating a visited map only to follow a third variable.
@@ -342,7 +343,7 @@
       (values tm steps "unify: max-steps exceeded")
       (match tm
         ((TVar id0)
-         (let ((v0 (get b id0)) (s1 (fx- steps 1)))
+         (let ((v0 (map-get b id0)) (s1 (fx- steps 1)))
            (cond
              ((null v0) (values tm s1 nil))
              ((fx<= s1 0) (values v0 s1 "unify: max-steps exceeded"))
@@ -350,136 +351,112 @@
                   ((TVar id1)
                    (if (= id1 id0)
                      (values v0 s1 "unify: cyclic substitution detected")
-                     (let ((v1 (get b id1)) (s2 (fx- s1 1)))
+                     (let ((v1 (map-get b id1)) (s2 (fx- s1 1)))
                        (cond
                          ((null v1) (values v0 s2 nil))
                          ((fx<= s2 0) (values v1 s2 "unify: max-steps exceeded"))
                          (t (match v1
-                              ((TVar _) (walk-term-seen b v1 (put (put (map) id0 t) id1 t) s2))
+                              ((TVar _) (walk-term-seen b v1 (map-put (map-put (map) id0 t) id1 t) s2))
                               (_ (values v1 s2 nil))))))))
                   (_ (values v0 s1 nil)))))))
         (_ (values tm steps nil)))))
 
-  ;; Outcome of DAG-safe occurs check.
-  (data OccRes
-    (OccFound (steps i64))
-    (OccClear (steps i64))
-    (OccErr (msg str)))
-
-  ;; Invariant parameters for occurs-cur keeping the inner loop within 6 register arguments.
-  (struct OccCtx (target int) (b (map int Term)) (max-depth i64))
+  ;; Register-returned occurs-check outcome: tag (0=clear, 1=found, 2=err), remaining steps, error string.
+  (type OccVal (values i64 i64 (? str)))
 
   ;; Pushes args[i..stop] at depth d onto occurs-check worklist.
   (def- push-occ-args ((args (vec Term)) (i i64) (stop i64) (d i64) (wl (list (pair Term i64))))
     -> (list (pair Term i64))
     (if (fx< i stop) wl (push-occ-args args (fx- i 1) stop d (cons (cons (vec-ref args i) d) wl))))
 
-  ;; Iterative DAG-safe occurs check using affine !map when variable IDs outside 0..59 occur.
-  (def- occurs-map ((ctx OccCtx) (wl (list (pair Term i64))) (vbits i64)
-                    (visited (!map int bool)) (steps i64)) -> OccRes
+  ;; Iterative DAG-safe occurs check using affine !map when bound variable IDs outside 0..59 occur.
+  (def- occurs-map ((target int) (b (map int Term)) (md i64) (wl (list (pair Term i64))) (vbits i64)
+                    (visited (!map int bool)) (steps i64)) -> OccVal
     (cond
-      ((null wl) (OccClear steps))
-      ((fx<= steps 0) (OccErr "unify: max-steps exceeded"))
+      ((null wl) (values 0 steps nil))
+      ((fx<= steps 0) (values 2 0 "unify: max-steps exceeded"))
       (t
        (let* ((it (car wl)) (tm (car it)) (d (cdr it)) (rest (cdr wl)))
-         (if (fx> d (occctx-max-depth ctx))
-           (OccErr "unify: max-depth exceeded")
+         (if (fx> d md)
+           (values 2 steps "unify: max-depth exceeded")
            (match tm
              ((TVar id)
               (cond
-                ((= id (occctx-target ctx)) (OccFound (fx- steps 1)))
+                ((= id target) (values 1 (fx- steps 1) nil))
                 ((and (fixnump id) (let ((i (fx+ id 0))) (and (fx>= i 0) (fx< i 60)))
                    (not (fx= (fxand vbits (fxshl 1 (fx+ id 0))) 0)))
-                 (occurs-map ctx rest vbits visited (fx- steps 1)))
-                ((has visited id) (occurs-map ctx rest vbits visited (fx- steps 1)))
-                (t (let ((nxt (get (occctx-b ctx) id)))
-                     (occurs-map ctx (if (null nxt) rest (cons (cons nxt (fx+ d 1)) rest))
-                       vbits (put visited id t) (fx- steps 1))))))
+                 (occurs-map target b md rest vbits visited (fx- steps 1)))
+                ((map-has visited id) (occurs-map target b md rest vbits visited (fx- steps 1)))
+                (t (let ((nxt (map-get b id)))
+                     (occurs-map target b md (if (null nxt) rest (cons (cons nxt (fx+ d 1)) rest))
+                       vbits (map-put visited id t) (fx- steps 1))))))
              ((TApp _ args)
-              (occurs-map ctx (push-occ-args args (fx- (vec-len args) 1) 0 (fx+ d 1) rest)
+              (occurs-map target b md (push-occ-args args (fx- (vec-len args) 1) 0 (fx+ d 1) rest)
                 vbits visited (fx- steps 1)))
-             (_ (occurs-map ctx rest vbits visited (fx- steps 1)))))))))
+             (_ (occurs-map target b md rest vbits visited (fx- steps 1)))))))))
 
   ;; Zero-map DAG-safe occurs check for vars in 0..59 (checks 60-bit register bitset BEFORE map lookup).
-  (def- occurs-bits ((ctx OccCtx) (tm Term) (d i64) (wl (list (pair Term i64))) (vbits i64) (steps i64)) -> OccRes
+  (def- occurs-bits ((target int) (b (map int Term)) (md i64) (tm Term) (d i64)
+                     (wl (list (pair Term i64))) (vbits i64) (steps i64)) -> OccVal
     (cond
-      ((fx<= steps 0) (OccErr "unify: max-steps exceeded"))
-      ((fx> d (occctx-max-depth ctx)) (OccErr "unify: max-depth exceeded"))
+      ((fx<= steps 0) (values 2 0 "unify: max-steps exceeded"))
+      ((fx> d md) (values 2 steps "unify: max-depth exceeded"))
       (t
        (let ((s1 (fx- steps 1)))
          (match tm
            ((TVar id)
-             (cond
-               ((= id (occctx-target ctx)) (OccFound s1))
-               ((and (fixnump id) (let ((i (fx+ id 0))) (and (fx>= i 0) (fx< i 60))))
-                (let ((bit (fxshl 1 (fx+ id 0))))
-                  (if (not (fx= (fxand vbits bit) 0))
-                    (if (null wl) (OccClear s1)
-                      (occurs-bits ctx (car (car wl)) (cdr (car wl)) (cdr wl) vbits s1))
-                    (let ((nxt (get (occctx-b ctx) id))
-                          (vb2 (fxor vbits bit)))
-                      (cond
-                        ((not (null nxt))
-                         (occurs-bits ctx nxt (fx+ d 1) wl vb2 s1))
-                        ((null wl) (OccClear s1))
-                        (t
-                         (occurs-bits ctx (car (car wl)) (cdr (car wl)) (cdr wl) vb2 s1)))))))
-               (t
-                (let ((nxt (get (occctx-b ctx) id)))
-                  (cond
-                    ((not (null nxt))
-                     (occurs-map ctx (cons (cons nxt (fx+ d 1)) wl) vbits (put (map) id t) s1))
-                    ((null wl) (OccClear s1))
-                    (t
-                     (occurs-bits ctx (car (car wl)) (cdr (car wl)) (cdr wl) vbits s1)))))))
+            (if (= id target)
+              (values 1 s1 nil)
+              (let* ((i (lim-i64 id))
+                     (bit (if (and (fixnump id) (fx>= i 0) (fx< i 60)) (fxshl 1 i) 0))
+                     (nxt (if (fx= (fxand vbits bit) 0) (map-get b id) nil))
+                     (vb (fxor vbits bit)))
+                (cond
+                  ((null nxt)
+                   (if (null wl) (values 0 s1 nil)
+                     (occurs-bits target b md (car (car wl)) (cdr (car wl)) (cdr wl) vb s1)))
+                  ((fx= bit 0)
+                   (occurs-map target b md (cons (cons nxt (fx+ d 1)) wl) vbits (map-put (map) id t) s1))
+                  (t (occurs-bits target b md nxt (fx+ d 1) wl vb s1))))))
            ((TApp _ args)
             (let ((alen (vec-len args)))
               (cond
                 ((fx= alen 0)
-                 (if (null wl) (OccClear s1)
-                   (occurs-bits ctx (car (car wl)) (cdr (car wl)) (cdr wl) vbits s1)))
-                ((fx= alen 1) (occurs-bits ctx (vec-ref args 0) (fx+ d 1) wl vbits s1))
-                ((fx= alen 2)
-                 (let ((d1 (fx+ d 1)))
-                   (occurs-bits ctx (vec-ref args 0) d1 (cons (cons (vec-ref args 1) d1) wl) vbits s1)))
-                (t (let ((d1 (fx+ d 1)))
-                     (occurs-bits ctx (vec-ref args 0) d1 (push-occ-args args (fx- alen 1) 1 d1 wl) vbits s1))))))
-           (_
-            (if (null wl) (OccClear s1)
-              (occurs-bits ctx (car (car wl)) (cdr (car wl)) (cdr wl) vbits s1))))))))
-
-  ;; Fast-path occurs check avoiding map and OccCtx allocation for trivial leaf terms.
-  (def- occurs-fast ((target int) (b (map int Term)) (tm Term) (steps i64) (md i64)) -> OccRes
-    (if (fx<= steps 0)
-      (OccErr "unify: max-steps exceeded")
-      (match tm
-        ((TAtom _) (OccClear (fx- steps 1)))
-        ((TInt _) (OccClear (fx- steps 1)))
-        ((TVar id)
-          (if (= id target)
-            (OccFound (fx- steps 1))
-            (let ((nxt (get b id)))
-              (cond
-                ((null nxt) (OccClear (fx- steps 1)))
-                ((and (fixnump id) (let ((i (fx+ id 0))) (and (fx>= i 0) (fx< i 60))))
-                 (occurs-bits (make-occctx target b md) nxt 1 nil (fxshl 1 (fx+ id 0)) (fx- steps 1)))
+                 (if (null wl) (values 0 s1 nil)
+                   (occurs-bits target b md (car (car wl)) (cdr (car wl)) (cdr wl) vbits s1)))
                 (t
-                 (occurs-map (make-occctx target b md) (list (cons nxt 1)) 0 (put (map) id t) (fx- steps 1)))))))
-        ((TApp _ args)
-         (if (fx= (vec-len args) 0)
-           (OccClear (fx- steps 1))
-           (occurs-bits (make-occctx target b md) tm 0 nil 0 steps))))))
+                 (let* ((d1 (fx+ d 1))
+                        (pending
+                          (cond
+                            ((fx= alen 1) wl)
+                            ((fx= alen 2) (cons (cons (vec-ref args 1) d1) wl))
+                            (t (push-occ-args args (fx- alen 1) 1 d1 wl)))))
+                   (occurs-bits target b md (vec-ref args 0) d1 pending vbits s1))))))
+           (_
+            (if (null wl) (values 0 s1 nil)
+              (occurs-bits target b md (car (car wl)) (cdr (car wl)) (cdr wl) vbits s1))))))))
+
+  ;; Fast-path occurs check avoiding map and heap ADT allocations for trivial leaf terms.
+  (def- occurs-fast ((target int) (b (map int Term)) (tm Term) (steps i64) (md i64)) -> OccVal
+    (if (fx<= steps 0)
+      (values 2 0 "unify: max-steps exceeded")
+      (match tm
+        ((TVar _) (occurs-bits target b md tm 0 nil 0 steps))
+        ((TApp _ _) (occurs-bits target b md tm 0 nil 0 steps))
+        (_ (values 0 (fx- steps 1) nil)))))
 
   ;; Checks whether variable id occurs anywhere inside tm under substitution s (DAG-safe).
   (def occurs-in-limits? ((id int) (tm Term) (s Subst) (lim UnifyLimits)) -> (r/Result bool str)
     (match (validate-unify-limits lim)
       ((r/Err e) (r/Err e))
       ((r/Ok vlim)
-       (match (occurs-fast id (subst-bindings s) tm
-                (lim-i64 (unifylimits-max-steps vlim)) (lim-i64 (unifylimits-max-depth vlim)))
-         ((OccFound _) (r/Ok t))
-         ((OccClear _) (r/Ok nil))
-         ((OccErr e) (r/Err e))))))
+       (bind ((tag i64) (_st i64) (err (? str)))
+             (occurs-fast id (subst-bindings s) tm
+               (lim-i64 (unifylimits-max-steps vlim)) (lim-i64 (unifylimits-max-depth vlim)))
+         (cond
+           ((fx= tag 1) (r/Ok t))
+           ((fx= tag 0) (r/Ok nil))
+           (t (r/Err (if (null err) "unify: occurs error" err))))))))
 
   ;; Checks occurs-in? under default-unify-limits.
   (def occurs-in? ((id int) (tm Term) (s Subst)) -> (r/Result bool str)
@@ -495,87 +472,83 @@
     (rhs Term)
     (depth i64))
 
-  ;; Internal unification outcome distinguishing normal logical failure from hard limit exhaustion.
+  ;; Internal unification outcome allocated ONCE at loop exit (never per step!).
   (data UnifyStepRes
     (UOk (subst Subst) (steps i64))
     (UFail (reason str) (steps i64))
     (ULimit (reason str)))
 
-  ;; Pushes corresponding argument equations from i down to 0 at depth d.
-  (def- push-eq-items ((a (vec Term)) (b (vec Term)) (i i64) (d i64) (wl (list EqItem))) -> (list EqItem)
-    (if (fx< i 0)
+  ;; Pushes corresponding argument equations from i down to stop at depth d.
+  (def- push-eq-items ((a (vec Term)) (b (vec Term)) (i i64) (stop i64) (d i64) (wl (list EqItem))) -> (list EqItem)
+    (if (fx< i stop)
       wl
-      (push-eq-items a b (fx- i 1) d (cons (make-eqitem (vec-ref a i) (vec-ref b i) d) wl))))
+      (push-eq-items a b (fx- i 1) stop d (cons (make-eqitem (vec-ref a i) (vec-ref b i) d) wl))))
 
-  ;; Validates binding vid to walked term tm (occurs check + max-vars), returning UOk with updated Subst or UFail/ULimit.
-  (def- unify-bind-check ((vid int) (tm Term) (s Subst) (steps i64) (md i64) (mv i64)) -> UnifyStepRes
-    (match (occurs-fast vid (subst-bindings s) tm steps md)
-      ((OccErr e) (ULimit e))
-      ((OccFound st2) (UFail "unify: occurs check failed" st2))
-      ((OccClear st2)
-       (if (fx>= (len (subst-bindings s)) mv)
-         (ULimit "unify: max-vars exceeded")
-         (UOk (subst-bind s vid tm) st2)))))
+  ;; Advances unify-loop to the next pending equation in wl or returns UOk (avoids extra null-lhs loop round-trip).
+  (defmacro unify-next (wl s st md mv)
+    `(if (null ,wl)
+       (UOk ,s ,st)
+       (let ((un--nx (car ,wl)))
+         (unify-loop (eqitem-lhs un--nx) (eqitem-rhs un--nx) (eqitem-depth un--nx) (cdr ,wl) ,s ,st ,md ,mv))))
 
-  ;; Core explicit-worklist Robinson unification engine (100% self-tail-recursive for Wasm32 --wasm-no-tail-call).
-  (def- unify-worklist ((wl (list EqItem)) (s Subst) (steps i64) (md i64) (mv i64)) -> UnifyStepRes
+  ;; Core explicit-worklist Robinson unification engine (active eq in registers; 0 allocs on occurs/bind/arity 0..1, direct arity 2!).
+  (def- unify-loop ((lhs Term) (rhs Term) (d i64) (wl (list EqItem))
+                    (s Subst) (steps i64) (md i64) (mv i64)) -> UnifyStepRes
     (cond
-      ((null wl) (UOk s steps))
       ((fx<= steps 0) (ULimit "unify: max-steps exceeded"))
+      ((fx> d md) (ULimit "unify: max-depth exceeded"))
       (t
-       (let* ((it (car wl))
-              (d (eqitem-depth it))
-              (rest (cdr wl)))
-         (if (fx> d md)
-           (ULimit "unify: max-depth exceeded")
-           (let ((b (subst-bindings s)))
-             (bind ((l1 Term) (st1 i64) (e1 (? str))) (walk-term b (eqitem-lhs it) (fx- steps 1))
-               (if (not (null e1))
-                 (ULimit e1)
-                 (bind ((r1 Term) (st2 i64) (e2 (? str))) (walk-term b (eqitem-rhs it) st1)
-                   (if (not (null e2))
-                     (ULimit e2)
-                   (match l1
-                     ((TVar vl)
-                      (if (match r1 ((TVar vr) (= vl vr)) (_ nil))
-                        (unify-worklist rest s st2 md mv)
-                        (match (unify-bind-check vl r1 s st2 md mv)
-                          ((UOk s2 st3) (unify-worklist rest s2 st3 md mv))
-                          (other other))))
-                     (_
-                      (match r1
-                        ((TVar vr)
-                         (match (unify-bind-check vr l1 s st2 md mv)
-                           ((UOk s2 st3) (unify-worklist rest s2 st3 md mv))
-                           (other other)))
-                        ((TAtom sr)
-                         (match l1
-                           ((TAtom sl)
-                            (if (equal sl sr)
-                              (unify-worklist rest s st2 md mv)
-                              (UFail "unify: atom mismatch" st2)))
-                           (_ (UFail "unify: term mismatch" st2))))
-                        ((TInt nr)
-                         (match l1
-                           ((TInt nl)
-                            (if (= nl nr)
-                              (unify-worklist rest s st2 md mv)
-                              (UFail "unify: integer mismatch" st2)))
-                           (_ (UFail "unify: term mismatch" st2))))
-                        ((TApp fr ar)
-                         (match l1
-                           ((TApp fl al)
+       (let ((b (subst-bindings s)))
+         (bind ((l1 Term) (st1 i64) (e1 (? str))) (walk-term b lhs (fx- steps 1))
+           (if (not (null e1))
+             (ULimit e1)
+             (bind ((r1 Term) (st2 i64) (e2 (? str))) (walk-term b rhs st1)
+               (if (not (null e2))
+                 (ULimit e2)
+                 (bind ((vid (? int)) (other Term))
+                       (match l1
+                         ((TVar v) (values v r1))
+                         (_ (match r1 ((TVar v) (values v l1)) (_ (values nil l1)))))
+                   (if (not (null vid))
+                     (if (match other ((TVar v) (= vid v)) (_ nil))
+                       (unify-next wl s st2 md mv)
+                       (bind ((otag i64) (st3 i64) (oerr (? str))) (occurs-fast vid b other st2 md)
+                         (cond
+                           ((fx= otag 2) (ULimit (if (null oerr) "unify: limit exceeded" oerr)))
+                           ((fx= otag 1) (UFail "unify: occurs check failed" st3))
+                           ((fx>= (len b) mv) (ULimit "unify: max-vars exceeded"))
+                           (t (let ((s2 (subst-bind s vid other))) (unify-next wl s2 st3 md mv))))))
+                     (match r1
+                      ((TAtom sr)
+                       (match l1
+                         ((TAtom sl) (if (equal sl sr) (unify-next wl s st2 md mv) (UFail "unify: atom mismatch" st2)))
+                         (_ (UFail "unify: term mismatch" st2))))
+                      ((TInt nr)
+                       (match l1
+                         ((TInt nl) (if (= nl nr) (unify-next wl s st2 md mv) (UFail "unify: integer mismatch" st2)))
+                         (_ (UFail "unify: term mismatch" st2))))
+                      ((TApp fr ar)
+                       (match l1
+                         ((TApp fl al)
+                          (let ((alen (vec-len al)))
                             (cond
                               ((not (equal fl fr)) (UFail "unify: functor mismatch" st2))
-                              ((not (fx= (vec-len al) (vec-len ar))) (UFail "unify: arity mismatch" st2))
-                              (t (unify-worklist
-                                   (push-eq-items al ar (fx- (vec-len al) 1) (fx+ d 1) rest)
-                                   s st2 md mv))))
-                           (_ (UFail "unify: term mismatch" st2)))))))))))))))))
+                              ((not (fx= alen (vec-len ar))) (UFail "unify: arity mismatch" st2))
+                              ((fx= alen 0) (unify-next wl s st2 md mv))
+                              (t
+                               (let* ((d1 (fx+ d 1))
+                                      (pending
+                                        (cond
+                                          ((fx= alen 1) wl)
+                                          ((fx= alen 2) (cons (make-eqitem (vec-ref al 1) (vec-ref ar 1) d1) wl))
+                                          (t (push-eq-items al ar (fx- alen 1) 1 d1 wl)))))
+                                 (unify-loop (vec-ref al 0) (vec-ref ar 0) d1 pending s st2 md mv))))))
+                         (_ (UFail "unify: term mismatch" st2))))
+                       (_ (UFail "unify: term mismatch" st2)))))))))))))
 
-  ;; Solves a prepared equation worklist using validated limits.
-  (def- unify-equations ((wl (list EqItem)) (s Subst) (vlim UnifyLimits)) -> (r/Result Subst str)
-    (match (unify-worklist wl s (lim-i64 (unifylimits-max-steps vlim))
+  ;; Unifies initial equation (t1 = t2) plus pending wl under validated limits.
+  (def- unify-run ((t1 Term) (t2 Term) (wl (list EqItem)) (s Subst) (vlim UnifyLimits)) -> (r/Result Subst str)
+    (match (unify-loop t1 t2 0 wl s (lim-i64 (unifylimits-max-steps vlim))
              (lim-i64 (unifylimits-max-depth vlim)) (lim-i64 (unifylimits-max-vars vlim)))
       ((UOk sf _) (r/Ok sf))
       ((UFail msg _) (r/Err msg))
@@ -585,7 +558,7 @@
   (def unify-limits ((t1 Term) (t2 Term) (s Subst) (lim UnifyLimits)) -> (r/Result Subst str)
     (match (validate-unify-limits lim)
       ((r/Err e) (r/Err e))
-      ((r/Ok vlim) (unify-equations (list (make-eqitem t1 t2 0)) s vlim))))
+      ((r/Ok vlim) (unify-run t1 t2 nil s vlim))))
 
   ;; Unifies two terms under initial substitution s with default-unify-limits.
   (def unify ((t1 Term) (t2 Term) (s Subst)) -> (r/Result Subst str)
@@ -601,7 +574,11 @@
   (def unify-all-limits ((eqs (list (pair Term Term))) (s Subst) (lim UnifyLimits)) -> (r/Result Subst str)
     (match (validate-unify-limits lim)
       ((r/Err e) (r/Err e))
-      ((r/Ok vlim) (unify-equations (pairs-to-eqs eqs nil) s vlim))))
+      ((r/Ok vlim)
+       (if (null eqs)
+         (r/Ok s)
+         (let ((p0 (car eqs)))
+           (unify-run (car p0) (cdr p0) (pairs-to-eqs (cdr eqs) nil) s vlim))))))
 
   ;; Simultaneously unifies a list of term equations under default-unify-limits.
   (def unify-all ((eqs (list (pair Term Term))) (s Subst)) -> (r/Result Subst str)
@@ -636,17 +613,17 @@
                 (let ((bit (fxshl 1 (fx+ id 0))))
                   (if (not (fx= (fxand abits bit) 0))
                     (r/Err "unify: cyclic substitution detected")
-                    (let ((nxt (get (applyctx-b ctx) id)))
+                    (let ((nxt (map-get (applyctx-b ctx) id)))
                       (if (null nxt)
                         (apply-loop ctx nil tm d abits active stk (fx+ nodes 1) (fx- steps 1))
                         (apply-loop ctx t nxt (fx+ d 1) (fxor abits bit) active (cons (AFPopVar id) stk)
                           nodes (fx- steps 1)))))))
-               ((has active id) (r/Err "unify: cyclic substitution detected"))
+               ((map-has active id) (r/Err "unify: cyclic substitution detected"))
                (t
-                (let ((nxt (get (applyctx-b ctx) id)))
+                (let ((nxt (map-get (applyctx-b ctx) id)))
                   (if (null nxt)
                     (apply-loop ctx nil tm d abits active stk (fx+ nodes 1) (fx- steps 1))
-                    (apply-loop ctx t nxt (fx+ d 1) abits (put active id t) (cons (AFPopVar id) stk)
+                    (apply-loop ctx t nxt (fx+ d 1) abits (map-put active id t) (cons (AFPopVar id) stk)
                       nodes (fx- steps 1)))))))
             ((TAtom _) (apply-loop ctx nil tm d abits active stk (fx+ nodes 1) (fx- steps 1)))
             ((TInt _) (apply-loop ctx nil tm d abits active stk (fx+ nodes 1) (fx- steps 1)))
@@ -662,7 +639,7 @@
          ((AFPopVar id)
           (if (and (fixnump id) (let ((i (fx+ id 0))) (and (fx>= i 0) (fx< i 60))))
             (apply-loop ctx nil tm d (fx- abits (fxshl 1 (fx+ id 0))) active (cdr stk) nodes (fx- steps 1))
-            (apply-loop ctx nil tm d abits (del active id) (cdr stk) nodes (fx- steps 1))))
+            (apply-loop ctx nil tm d abits (map-del active id) (cdr stk) nodes (fx- steps 1))))
          ((AFApp fn done args idx fd)
           (let ((ndone (cons tm done)) (alen (vec-len args)))
             (if (fx< idx alen)
@@ -691,19 +668,15 @@
   ;; Minimal recursive-descent Term parser (f(X0, a, 1, [1, 2 | X1]))
   ;; ---------------------------------------------------------------------------
 
-  ;; Term parser state carrying source, offset, variable name->ID map, node count, and narrowed limits.
-  (struct TParseSt
+  ;; Invariant term parser context allocated once per term-parse call (zero per-token struct allocs!).
+  (struct TParseCtx
     (src str)
     (len i64)
-    (pos i64)
-    (vmap (map str i64))
-    (next-var i64)
-    (nodes i64)
     (max-depth i64)
     (max-vars i64)
     (max-nodes i64))
 
-  ;; Skips ASCII whitespace in TParseSt.
+  ;; Skips ASCII whitespace in src.
   (def- tp-skip ((src str) (i i64) (n i64)) -> i64
     (if (and (fx< i n)
              (let ((c (byte src i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
@@ -721,26 +694,20 @@
       (tp-scan-id src (fx+ i 1) n)
       i))
 
-  ;; Parses signed 61-bit fixnum digits starting at j.
-  (def- tp-scan-int ((src str) (i i64) (n i64) (neg bool) (acc i64)) -> (r/Result (pair i64 i64) str)
+  ;; Parses signed 61-bit fixnum digits starting at j, returning (values val next-pos err).
+  (def- tp-scan-int ((src str) (i i64) (n i64) (neg bool) (acc i64)) -> (values i64 i64 (? str))
     (if (or (fx>= i n) (fx< (byte src i) 48) (fx> (byte src i) 57))
-      (r/Ok (cons (if neg (fx- 0 acc) acc) i))
+      (values (if neg (fx- 0 acc) acc) i nil)
       (let ((d (fx- (byte src i) 48)))
         (cond
           ((or (fx> acc 115292150460684697)
                (and (fx= acc 115292150460684697) (if neg (fx> d 6) (fx> d 5))))
-           (r/Err "unify: integer literal out of range"))
+           (values 0 i "unify: integer literal out of range"))
           ((and neg (fx= acc 115292150460684697) (fx= d 6))
            (if (and (fx< (fx+ i 1) n) (fx>= (byte src (fx+ i 1)) 48) (fx<= (byte src (fx+ i 1)) 57))
-             (r/Err "unify: integer literal out of range")
-             (r/Ok (cons -1152921504606846976 (fx+ i 1)))))
+             (values 0 i "unify: integer literal out of range")
+             (values -1152921504606846976 (fx+ i 1) nil)))
           (t (tp-scan-int src (fx+ i 1) n neg (fx+ (fx* acc 10) d)))))))
-
-  ;; Updates cursor pos and node count in one struct allocation.
-  (def- tp-pos-nodes ((st TParseSt) (p i64) (nodes i64)) -> TParseSt
-    (make-tparsest (tparsest-src st) (tparsest-len st) p (tparsest-vmap st)
-      (tparsest-next-var st) nodes (tparsest-max-depth st)
-      (tparsest-max-vars st) (tparsest-max-nodes st)))
 
   ;; Explicit continuation frames for O(1)-call-stack Term parsing.
   (data TParseFrame
@@ -749,86 +716,86 @@
     (TPFListTail (acc (list Term))))
 
   ;; Single self-tail-recursive Term parser machine: mode 0=parse term, mode 1=return val to ks.
-  (def- tp-loop ((st TParseSt) (mode i64) (depth i64) (val Term) (ks (list TParseFrame))) -> (r/Result (pair Term TParseSt) str)
-    (let ((s (tparsest-src st))
-          (n (tparsest-len st)))
+  (def- tp-loop ((ctx TParseCtx) (pos i64) (vm (!map str i64)) (nv i64) (nodes i64)
+                 (mode i64) (depth i64) (val Term) (ks (list TParseFrame))) -> (r/Result Term str)
+    (let ((s (tparsectx-src ctx))
+          (n (tparsectx-len ctx)))
       (cond
         ((fx= mode 0)
-         (let ((p (tp-skip s (tparsest-pos st) n))
-               (md (tparsest-max-depth st)) (mn (tparsest-max-nodes st)) (nodes (tparsest-nodes st)))
+         (let ((p (tp-skip s pos n)))
            (cond
-             ((fx> depth md) (r/Err "unify: max-depth exceeded"))
-             ((fx>= nodes mn) (r/Err "unify: max-term-nodes exceeded"))
+             ((fx> depth (tparsectx-max-depth ctx)) (r/Err "unify: max-depth exceeded"))
+             ((fx>= nodes (tparsectx-max-nodes ctx)) (r/Err "unify: max-term-nodes exceeded"))
              ((fx>= p n) (r/Err "unify: unexpected end of input"))
              (t
-              (let ((ch (byte s p)) (n1 (fx+ nodes 1))
-                    (vm (tparsest-vmap st)) (nv (tparsest-next-var st)) (mv (tparsest-max-vars st)))
+              (let ((ch (byte s p)) (n1 (fx+ nodes 1)))
                 (cond
                   ((fx= ch 91)
                    (let ((p1 (tp-skip s (fx+ p 1) n)))
                      (if (and (fx< p1 n) (fx= (byte s p1) 93))
-                       (tp-loop (make-tparsest s n (fx+ p1 1) vm nv n1 md mv mn) 1 depth (t-nil) ks)
-                       (tp-loop (make-tparsest s n p1 vm nv n1 md mv mn) 0 (fx+ depth 1) val
+                       (tp-loop ctx (fx+ p1 1) vm nv n1 1 depth (t-nil) ks)
+                       (tp-loop ctx p1 vm nv n1 0 (fx+ depth 1) val
                          (cons (TPFList (fx+ depth 1) nil) ks)))))
                   ((or (and (fx>= ch 65) (fx<= ch 90)) (fx= ch 95))
                    (let* ((e (tp-scan-id s (fx+ p 1) n)) (nm (sub s p e)))
                      (if (equal nm "_")
-                       (if (fx>= nv mv) (r/Err "unify: max-vars exceeded")
-                         (tp-loop (make-tparsest s n e vm (fx+ nv 1) n1 md mv mn) 1 depth (TVar nv) ks))
-                       (let ((existing (get vm nm)))
+                       (if (fx>= nv (tparsectx-max-vars ctx)) (r/Err "unify: max-vars exceeded")
+                         (tp-loop ctx e vm (fx+ nv 1) n1 1 depth (TVar nv) ks))
+                       (let ((existing (map-get vm nm)))
                          (cond
                            ((not (null existing))
-                            (tp-loop (make-tparsest s n e vm nv n1 md mv mn) 1 depth (TVar existing) ks))
-                           ((fx>= nv mv) (r/Err "unify: max-vars exceeded"))
-                           (t (tp-loop (make-tparsest s n e (put vm nm nv) (fx+ nv 1) n1 md mv mn)
-                                1 depth (TVar nv) ks)))))))
+                            (tp-loop ctx e vm nv n1 1 depth (TVar existing) ks))
+                           ((fx>= nv (tparsectx-max-vars ctx)) (r/Err "unify: max-vars exceeded"))
+                           (t (tp-loop ctx e (map-put vm nm nv) (fx+ nv 1) n1 1 depth (TVar nv) ks)))))))
                   ((and (fx>= ch 97) (fx<= ch 122))
                    (let* ((e (tp-scan-id s (fx+ p 1) n)) (nm (sub s p e)) (p1 (tp-skip s e n)))
                      (if (and (fx< p1 n) (fx= (byte s p1) 40))
                        (let ((p2 (tp-skip s (fx+ p1 1) n)))
                          (if (and (fx< p2 n) (fx= (byte s p2) 41))
-                           (tp-loop (make-tparsest s n (fx+ p2 1) vm nv n1 md mv mn) 1 depth (TApp nm (vec)) ks)
-                           (tp-loop (make-tparsest s n p2 vm nv n1 md mv mn) 0 (fx+ depth 1) val
+                           (tp-loop ctx (fx+ p2 1) vm nv n1 1 depth (TApp nm (vec)) ks)
+                           (tp-loop ctx p2 vm nv n1 0 (fx+ depth 1) val
                              (cons (TPFArgs nm (fx+ depth 1) nil 0) ks))))
-                       (tp-loop (make-tparsest s n e vm nv n1 md mv mn) 1 depth (TAtom nm) ks))))
+                       (tp-loop ctx e vm nv n1 1 depth (TAtom nm) ks))))
                   ((or (and (fx>= ch 48) (fx<= ch 57)) (fx= ch 45))
                    (let* ((neg (fx= ch 45)) (j (if neg (fx+ p 1) p)))
                      (if (or (fx>= j n) (fx< (byte s j) 48) (fx> (byte s j) 57))
                        (r/Err "unify: expected integer digits")
-                       (match (tp-scan-int s j n neg 0)
-                         ((r/Err err) (r/Err err))
-                         ((r/Ok ipr)
-                          (tp-loop (make-tparsest s n (cdr ipr) vm nv n1 md mv mn) 1 depth (TInt (car ipr)) ks))))))
+                       (bind ((iv i64) (np i64) (ierr (? str))) (tp-scan-int s j n neg 0)
+                         (if (not (null ierr))
+                           (r/Err ierr)
+                           (tp-loop ctx np vm nv n1 1 depth (TInt iv) ks))))))
                   (t (r/Err "unify: unexpected character in term"))))))))
-        ((null ks) (r/Ok (cons val st)))
+        ((null ks)
+         (if (fx< (tp-skip s pos n) n)
+           (r/Err "unify: trailing characters after term")
+           (r/Ok val)))
         (t
-         (let ((f (car ks)) (rest (cdr ks)) (p1 (tp-skip s (tparsest-pos st) n)))
+         (let ((f (car ks)) (rest (cdr ks)) (p1 (tp-skip s pos n)))
            (match f
              ((TPFArgs fn adep acc cnt)
               (let ((nacc (cons val acc)) (ncnt (fx+ cnt 1)))
                 (cond
                   ((and (fx< p1 n) (fx= (byte s p1) 44))
-                   (tp-loop (tparsest-with-pos st (fx+ p1 1)) 0 adep val (cons (TPFArgs fn adep nacc ncnt) rest)))
+                   (tp-loop ctx (fx+ p1 1) vm nv nodes 0 adep val (cons (TPFArgs fn adep nacc ncnt) rest)))
                   ((and (fx< p1 n) (fx= (byte s p1) 41))
-                   (tp-loop (tparsest-with-pos st (fx+ p1 1)) 1 (fx- adep 1) (TApp fn (list-rev-to-vec nacc ncnt)) rest))
+                   (tp-loop ctx (fx+ p1 1) vm nv nodes 1 (fx- adep 1) (TApp fn (list-rev-to-vec nacc ncnt)) rest))
                   (t (r/Err "unify: expected ',' or ')' in term")))))
              ((TPFList ldep acc)
-              (let ((nacc (cons val acc))
-                    (nodes (tparsest-nodes st)))
+              (let ((nacc (cons val acc)))
                 (cond
                   ((and (fx< p1 n) (fx= (byte s p1) 44))
-                   (tp-loop (tp-pos-nodes st (fx+ p1 1) (fx+ nodes 1)) 0 (fx+ ldep 1) val
+                   (tp-loop ctx (fx+ p1 1) vm nv (fx+ nodes 1) 0 (fx+ ldep 1) val
                      (cons (TPFList (fx+ ldep 1) nacc) rest)))
                   ((and (fx< p1 n) (fx= (byte s p1) 93))
-                   (if (fx>= nodes (tparsest-max-nodes st))
+                   (if (fx>= nodes (tparsectx-max-nodes ctx))
                      (r/Err "unify: max-term-nodes exceeded")
-                     (tp-loop (tp-pos-nodes st (fx+ p1 1) (fx+ nodes 1)) 1 (fx- ldep 1) (t-list-rev nacc (t-nil)) rest)))
+                     (tp-loop ctx (fx+ p1 1) vm nv (fx+ nodes 1) 1 (fx- ldep 1) (t-list-rev nacc (t-nil)) rest)))
                   ((and (fx< p1 n) (fx= (byte s p1) 124))
-                   (tp-loop (tparsest-with-pos st (fx+ p1 1)) 0 ldep val (cons (TPFListTail nacc) rest)))
+                   (tp-loop ctx (fx+ p1 1) vm nv nodes 0 ldep val (cons (TPFListTail nacc) rest)))
                   (t (r/Err "unify: expected ',', '|', or ']' in list")))))
              ((TPFListTail acc)
               (if (and (fx< p1 n) (fx= (byte s p1) 93))
-                (tp-loop (tparsest-with-pos st (fx+ p1 1)) 1 depth (t-list-rev acc val) rest)
+                (tp-loop ctx (fx+ p1 1) vm nv nodes 1 depth (t-list-rev acc val) rest)
                 (r/Err "unify: expected ']' after list tail")))))))))
 
   ;; Parses a single Term from text under explicit UnifyLimits.
@@ -838,17 +805,11 @@
       ((r/Ok vlim)
        (if (fx> (len src) 1048576)
          (r/Err "unify: input source exceeds 1 MiB")
-         (let ((st0 (make-tparsest src (len src) 0 (map) 0 0
-                      (lim-i64 (unifylimits-max-depth vlim))
-                      (lim-i64 (unifylimits-max-vars vlim))
-                      (lim-i64 (unifylimits-max-term-nodes vlim)))))
-           (match (tp-loop st0 0 0 (t-nil) nil)
-             ((r/Err e) (r/Err e))
-             ((r/Ok pr)
-              (let ((p (tp-skip src (tparsest-pos (cdr pr)) (len src))))
-                (if (fx< p (len src))
-                  (r/Err "unify: trailing characters after term")
-                  (r/Ok (car pr)))))))))))
+         (tp-loop (make-tparsectx src (len src)
+                    (lim-i64 (unifylimits-max-depth vlim))
+                    (lim-i64 (unifylimits-max-vars vlim))
+                    (lim-i64 (unifylimits-max-term-nodes vlim)))
+           0 (map) 0 0 0 0 (t-nil) nil)))))
 
   ;; Parses a single Term from text under default-unify-limits.
   (def term-parse ((src str)) -> (r/Result Term str)
@@ -858,36 +819,34 @@
   ;; Bounded Backtracking SLD Resolution (explicit choice-point stack)
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns canonical functor/arity dispatch key for a goal or clause head term, fast-pathing arity 0..4.
-  (def- term-key ((tm Term)) -> str
+  ;; Returns (values functor arity) dispatch key for a goal or clause head term with ZERO string allocation.
+  (def- term-fa ((tm Term)) -> (values str i64)
     (match tm
-      ((TApp fn args)
-       (let ((k (vec-len args)))
-         (case k
-           ((0) (cat fn "/0"))
-           ((1) (cat fn "/1"))
-           ((2) (cat fn "/2"))
-           ((3) (cat fn "/3"))
-           ((4) (cat fn "/4"))
-           (else (cat fn "/" (str k))))))
-      ((TAtom nm) (cat nm "/0"))
-      (_ "")))
+      ((TApp fn args) (values fn (vec-len args)))
+      ((TAtom nm) (values nm 0))
+      (_ (values "" -1))))
 
   ;; Returns an empty SLD logic program.
-  (def sld-program-empty () -> SldProgram (make-sldprogram nil (map)))
+  (def sld-program-empty () -> SldProgram (make-sldprogram nil (map) nil))
 
-  ;; Appends one clause to the end of its functor/arity bucket (rebuilt cleanly via sld-build-program).
-  (def- build-idx-loop ((rev-cs (list Clause)) (idx (!map str (list Clause)))) -> (map str (list Clause))
+  ;; Builds 2-level functor -> arity -> clauses index preserving declaration order, tracking wildcard clauses.
+  (def- build-idx-loop ((rev-cs (list Clause)) (idx (!map str (map i64 (list Clause)))) (hw bool))
+    -> (values (map str (map i64 (list Clause))) bool)
     (if (null rev-cs)
-      idx
-      (let* ((c (car rev-cs))
-             (k (term-key (clause-head c)))
-             (prev (get idx k)))
-        (build-idx-loop (cdr rev-cs) (put idx k (cons c prev))))))
+      (values idx hw)
+      (let ((c (car rev-cs)))
+        (bind ((fn str) (ar i64)) (term-fa (clause-head c))
+          (if (fx< ar 0)
+            (build-idx-loop (cdr rev-cs) idx t)
+            (let* ((am0 (map-get idx fn))
+                   (am (if (null am0) (map) am0))
+                   (prev (map-get am ar)))
+              (build-idx-loop (cdr rev-cs) (map-put idx fn (map-put am ar (cons c prev))) hw)))))))
 
   ;; Builds an indexed SldProgram preserving exact clause order in cs.
   (def sld-build-program ((cs (list Clause))) -> SldProgram
-    (make-sldprogram cs (build-idx-loop (reverse cs) (map))))
+    (bind ((idx (map str (map i64 (list Clause)))) (hw bool)) (build-idx-loop (reverse cs) (map) nil)
+      (make-sldprogram cs idx hw)))
 
   ;; Adds a Horn clause head :- body to prog (appended in declaration order).
   (def sld-add-clause ((prog SldProgram) (head Term) (body (list Term))) -> SldProgram
@@ -911,9 +870,9 @@
          (match tm
            ((TVar id)
             (cond
-              ((has seen id) (collect-vars-work rest seen (fx- rem-nodes 1) max-vars))
+              ((map-has seen id) (collect-vars-work rest seen (fx- rem-nodes 1) max-vars))
               ((fx>= (len seen) max-vars) (r/Err "unify: max-vars exceeded"))
-              (t (collect-vars-work rest (put seen id t) (fx- rem-nodes 1) max-vars))))
+              (t (collect-vars-work rest (map-put seen id t) (fx- rem-nodes 1) max-vars))))
            ((TApp _ args)
             (collect-vars-work (prepend-args args (fx- (vec-len args) 1) rest)
               seen (fx- rem-nodes 1) max-vars))
@@ -921,7 +880,7 @@
 
   ;; Finds the smallest non-negative integer >= nv not present in query-vars (collision-free & overflow-free).
   (def- alloc-fresh-id ((nv i64) (qvars (map int bool))) -> i64
-    (if (has qvars nv) (alloc-fresh-id (fx+ nv 1) qvars) nv))
+    (if (map-has qvars nv) (alloc-fresh-id (fx+ nv 1) qvars) nv))
 
   ;; Iterative renaming frame for fresh clause standardization-apart across head and body in one !map pass.
   (data RenFrame
@@ -932,35 +891,83 @@
   ;; Invariant parameters for clause renaming.
   (struct RenCtx (qvars (map int bool)) (md i64) (mv i64) (mn i64))
 
+  ;; Register-returned clause rename result: clause, next-var, var-count, steps, optional error.
+  (type RenVal (values Clause i64 i64 i64 (? str)))
+
+  ;; Scans args[i..alen): returns 0 if any TApp, 1 if ground leaves only, 2 if leaves with >=1 TVar.
+  (def- classify-args ((args (vec Term)) (i i64) (alen i64) (kind i64)) -> i64
+    (if (fx>= i alen) kind
+      (match (vec-ref args i)
+        ((TApp _ _) 0)
+        ((TVar _) (classify-args args (fx+ i 1) alen 2))
+        (_ (classify-args args (fx+ i 1) alen kind)))))
+
+  ;; Renames a flat leaf-only argument vector directly into out (!vec Term) with zero RFApp/list allocations.
+  (def- rename-leaf-args ((ctx RenCtx) (args (vec Term)) (i i64) (alen i64) (out (!vec Term))
+                          (rm (map int i64)) (nv i64) (vc i64))
+    -> (values (vec Term) (map int i64) i64 i64 (? str))
+    (if (fx>= i alen)
+      (values out rm nv vc nil)
+      (let ((a (vec-ref args i)))
+        (match a
+          ((TVar id)
+           (let ((existing (map-get rm id)))
+             (cond
+               ((not (null existing))
+                (rename-leaf-args ctx args (fx+ i 1) alen (put out i (TVar existing)) rm nv vc))
+               ((fx>= vc (renctx-mv ctx))
+                (values out rm nv vc "unify: max-vars exceeded"))
+               (t
+                (let ((fid (alloc-fresh-id nv (renctx-qvars ctx))))
+                  (rename-leaf-args ctx args (fx+ i 1) alen (put out i (TVar fid))
+                    (map-put rm id fid) (fx+ fid 1) (fx+ vc 1)))))))
+          (_ (rename-leaf-args ctx args (fx+ i 1) alen (put out i a) rm nv vc))))))
+
+  ;; Returns a RenVal error tuple cleanly (shrinks Wasm32 code size across error exits).
+  (def- ren-err ((msg str)) -> RenVal
+    (values (make-clause (TAtom "") nil) 0 0 0 msg))
+
   ;; Unified self-tail-recursive clause renamer (enter?=t descends into tm, nil delivers to stk; O(1) Wasm32 stack).
-  (def- rename-loop ((ctx RenCtx) (enter? bool) (tm Term) (d i64) (rm (!map int i64)) (nv i64) (vc i64)
-                     (nodes i64) (steps i64) (stk (list RenFrame))) -> (r/Result (tuple Clause i64 i64 i64) str)
+  (def- rename-loop ((ctx RenCtx) (enter? bool) (tm Term) (d i64) (rm (map int i64)) (nv i64) (vc i64)
+                     (nodes i64) (steps i64) (stk (list RenFrame))) -> RenVal
     (if enter?
       (cond
-        ((fx> d (renctx-md ctx)) (r/Err "unify: max-depth exceeded"))
-        ((fx<= steps 0) (r/Err "unify: max-steps exceeded"))
-        ((fx>= nodes (renctx-mn ctx)) (r/Err "unify: max-term-nodes exceeded"))
+        ((fx> d (renctx-md ctx)) (ren-err "unify: max-depth exceeded"))
+        ((fx<= steps 0) (ren-err "unify: max-steps exceeded"))
+        ((fx>= nodes (renctx-mn ctx)) (ren-err "unify: max-term-nodes exceeded"))
         (t
          (let ((n1 (fx+ nodes 1))
                (s1 (fx- steps 1)))
            (match tm
              ((TVar id)
-              (let ((existing (get rm id)))
+              (let ((existing (map-get rm id)))
                 (cond
                   ((not (null existing))
                    (rename-loop ctx nil (TVar existing) d rm nv vc n1 s1 stk))
-                  ((fx>= vc (renctx-mv ctx))
-                   (r/Err "unify: max-vars exceeded"))
+                  ((fx>= vc (renctx-mv ctx)) (ren-err "unify: max-vars exceeded"))
                   (t
                    (let ((fid (alloc-fresh-id nv (renctx-qvars ctx))))
-                     (rename-loop ctx nil (TVar fid) d (put rm id fid) (fx+ fid 1) (fx+ vc 1) n1 s1 stk))))))
+                     (rename-loop ctx nil (TVar fid) d (map-put rm id fid) (fx+ fid 1) (fx+ vc 1) n1 s1 stk))))))
              ((TAtom _) (rename-loop ctx nil tm d rm nv vc n1 s1 stk))
              ((TInt _) (rename-loop ctx nil tm d rm nv vc n1 s1 stk))
              ((TApp fn args)
-              (if (fx= (vec-len args) 0)
-                (rename-loop ctx nil tm d rm nv vc n1 s1 stk)
-                (rename-loop ctx t (vec-ref args 0) (fx+ d 1) rm nv vc n1 s1
-                  (cons (RFApp fn nil args 1 d) stk))))))))
+              (let ((alen (vec-len args)))
+                (if (fx= alen 0)
+                  (rename-loop ctx nil tm d rm nv vc n1 s1 stk)
+                  (let ((ak (if (and (fx< d (renctx-md ctx)) (fx>= s1 alen) (fx<= (fx+ n1 alen) (renctx-mn ctx)))
+                              (classify-args args 0 alen 1) 0)))
+                    (cond
+                      ((fx= ak 1)
+                       (rename-loop ctx nil tm d rm nv vc (fx+ n1 alen) (fx- s1 alen) stk))
+                      ((fx= ak 2)
+                       (bind ((nargs (vec Term)) (rm2 (map int i64)) (nv2 i64) (vc2 i64) (rerr (? str)))
+                             (rename-leaf-args ctx args 0 alen (vec-make alen (vec-ref args 0)) rm nv vc)
+                         (if (not (null rerr))
+                           (ren-err rerr)
+                           (rename-loop ctx nil (TApp fn nargs) d rm2 nv2 vc2 (fx+ n1 alen) (fx- s1 alen) stk))))
+                      (t
+                       (rename-loop ctx t (vec-ref args 0) (fx+ d 1) rm nv vc n1 s1
+                         (cons (RFApp fn nil args 1 d) stk))))))))))))
       (match (car stk)
         ((RFApp fn done args idx fd)
          (let ((ndone (cons tm done)) (alen (vec-len args)))
@@ -970,20 +977,34 @@
              (rename-loop ctx nil (TApp fn (list-rev-to-vec ndone alen)) fd rm nv vc nodes steps (cdr stk)))))
         ((RFClauseHead body)
          (if (null body)
-           (r/Ok (vec (make-clause tm nil) nv vc steps))
+           (values (make-clause tm nil) nv vc steps nil)
            (rename-loop ctx t (car body) 0 rm nv vc nodes steps (list (RFClauseBody tm nil (cdr body))))))
         ((RFClauseBody head done rem)
          (let ((ndone (cons tm done)))
            (if (null rem)
-             (r/Ok (vec (make-clause head (reverse ndone)) nv vc steps))
+             (values (make-clause head (reverse ndone)) nv vc steps nil)
              (rename-loop ctx t (car rem) 0 rm nv vc nodes steps (list (RFClauseBody head ndone (cdr rem))))))))))
 
-  ;; Standardizes clause c apart using collision-free fresh IDs, charging nodes to steps.
+  ;; Standardizes clause c apart using collision-free fresh IDs, charging nodes to steps (0-alloc fast path on ground unit facts!).
   (def- rename-clause ((c Clause) (next-var i64) (var-count i64) (steps i64)
-                       (qvars (map int bool)) (md i64) (mv i64) (mn i64))
-    -> (r/Result (tuple Clause i64 i64 i64) str)
-    (rename-loop (make-renctx qvars md mv mn) t (clause-head c) 0 (map) next-var var-count 0 steps
-      (list (RFClauseHead (clause-body c)))))
+                       (qvars (map int bool)) (md i64) (mv i64) (mn i64)) -> RenVal
+    (let* ((hd (clause-head c)) (bd (clause-body c))
+           (gcost
+             (if (and (null bd) (fx> steps 0) (fx> mn 0))
+               (match hd
+                 ((TApp _ args)
+                  (let ((alen (vec-len args)))
+                    (if (and (fx> alen 0) (fx>= md 1) (fx> steps alen) (fx<= (fx+ alen 1) mn)
+                             (fx= (classify-args args 0 alen 1) 1))
+                      (fx+ alen 1) 0)))
+                 ((TAtom _) 1)
+                 ((TInt _) 1)
+                 (_ 0))
+               0)))
+      (if (fx> gcost 0)
+        (values c next-var var-count (fx- steps gcost) nil)
+        (rename-loop (make-renctx qvars md mv mn) t hd 0 (map) next-var var-count 0 steps
+          (list (RFClauseHead bd))))))
 
   ;; Choice-point frame saved on the explicit backtracking stack.
   (struct ChoicePoint
@@ -1002,26 +1023,28 @@
     (max-vars i64)
     (max-nodes i64))
 
-  ;; Filters program clauses to those with wildcard ("") or matching key k, preserving declaration order.
-  (def- filter-clauses-key ((cs (list Clause)) (k str) (acc (list Clause))) -> (list Clause)
+  ;; Filters program clauses to those with wildcard (ar<0) or matching (fn, ar), preserving declaration order.
+  (def- filter-clauses-fa ((cs (list Clause)) (fn str) (ar i64) (acc (list Clause))) -> (list Clause)
     (if (null cs)
       (reverse acc)
-      (let* ((c (car cs))
-             (ck (term-key (clause-head c))))
-        (filter-clauses-key (cdr cs) k (if (or (equal ck "") (equal ck k)) (cons c acc) acc)))))
+      (let ((c (car cs)))
+        (bind ((cfn str) (car-ar i64)) (term-fa (clause-head c))
+          (filter-clauses-fa (cdr cs) fn ar
+            (if (or (fx< car-ar 0) (and (fx= car-ar ar) (equal cfn fn))) (cons c acc) acc))))))
 
-  ;; Looks up candidate clauses matching goal g after dereferencing top-level variables.
-  (def- clauses-for-goal ((prog SldProgram) (g Term) (s Subst) (steps i64)) -> (r/Result (pair (list Clause) i64) str)
+  ;; Looks up candidate clauses matching goal g after dereferencing top-level variables (zero heap allocation!).
+  (def- clauses-for-goal ((prog SldProgram) (g Term) (s Subst) (steps i64)) -> (values (list Clause) i64 (? str))
     (bind ((g1 Term) (st1 i64) (e (? str))) (walk-term (subst-bindings s) g steps)
       (if (not (null e))
-        (r/Err e)
-        (let ((k (term-key g1)))
-          (if (equal k "")
-            (r/Ok (cons (sldprogram-clauses prog) st1))
-            (let ((idx (sldprogram-index prog)))
-              (if (null (get idx ""))
-                (r/Ok (cons (get idx k) st1))
-                (r/Ok (cons (filter-clauses-key (sldprogram-clauses prog) k nil) st1)))))))))
+        (values nil st1 e)
+        (bind ((fn str) (ar i64)) (term-fa g1)
+          (cond
+            ((fx< ar 0) (values (sldprogram-clauses prog) st1 nil))
+            ((sldprogram-has-wild prog)
+             (values (filter-clauses-fa (sldprogram-clauses prog) fn ar nil) st1 nil))
+            (t
+             (let ((am (map-get (sldprogram-index prog) fn)))
+               (values (if (null am) nil (map-get am ar)) st1 nil))))))))
 
   ;; Self-tail-recursive bounded SLD resolution loop (bt?=t pops next choicepoint; O(1) stack on Wasm32 --wasm-no-tail-call).
   (def- sld-loop ((prog SldProgram) (bt? bool) (goals (list Term)) (clauses (list Clause))
@@ -1061,26 +1084,25 @@
               (md (sldbudgets-max-depth bud))
               (mv (sldbudgets-max-vars bud))
               (mn (sldbudgets-max-nodes bud)))
-         (match (rename-clause c next-var var-count (fx- steps 1) qvars md mv mn)
-           ((r/Err e) (r/Err e))
-           ((r/Ok rtup)
-            (let ((rc (vec-ref rtup 0))
-                  (nv2 (vec-ref rtup 1))
-                  (vc2 (vec-ref rtup 2))
-                  (st1 (vec-ref rtup 3)))
-              (match (unify-worklist (list (make-eqitem g (clause-head rc) 0)) s st1 md mv)
-                ((ULimit msg) (r/Err msg))
-                ((UFail _ st2)
-                 (sld-loop prog t nil nil s nv2 vc2 depth stk2 sols nsols st2 depth-hit qvars bud))
-                ((UOk s2 st2)
-                 (let ((ngoals (append (clause-body rc) rest-g)))
-                   (if (null ngoals)
-                     (sld-loop prog nil nil nil s2 nv2 vc2 (fx+ depth 1) stk2 sols nsols st2 depth-hit qvars bud)
-                     (match (clauses-for-goal prog (car ngoals) s2 st2)
-                       ((r/Err e) (r/Err e))
-                       ((r/Ok cpr)
-                        (sld-loop prog nil ngoals (car cpr) s2 nv2 vc2 (fx+ depth 1)
-                          stk2 sols nsols (cdr cpr) depth-hit qvars bud))))))))))))))
+         (bind ((rc Clause) (nv2 i64) (vc2 i64) (st1 i64) (rerr (? str)))
+               (rename-clause c next-var var-count (fx- steps 1) qvars md mv mn)
+           (if (not (null rerr))
+             (r/Err rerr)
+             (match (unify-loop g (clause-head rc) 0 nil s st1 md mv)
+               ((ULimit msg) (r/Err msg))
+               ((UFail _ st2)
+                (sld-loop prog t nil nil s nv2 vc2 depth stk2 sols nsols st2 depth-hit qvars bud))
+               ((UOk s2 st2)
+                (let* ((cb (clause-body rc))
+                       (ngoals (cond ((null cb) rest-g) ((null (cdr cb)) (cons (car cb) rest-g)) (t (append cb rest-g)))))
+                  (if (null ngoals)
+                    (sld-loop prog nil nil nil s2 nv2 vc2 (fx+ depth 1) stk2 sols nsols st2 depth-hit qvars bud)
+                    (bind ((cs2 (list Clause)) (st3 i64) (cerr (? str)))
+                          (clauses-for-goal prog (car ngoals) s2 st2)
+                      (if (not (null cerr))
+                        (r/Err cerr)
+                        (sld-loop prog nil ngoals cs2 s2 nv2 vc2 (fx+ depth 1)
+                          stk2 sols nsols st3 depth-hit qvars bud)))))))))))))
 
   ;; Resolves goals after limit validation, using the caller's solution quota.
   (def- sld-query-goals-checked ((prog SldProgram) (goals (list Term)) (vlim UnifyLimits) (msol i64))
@@ -1096,11 +1118,12 @@
          (match (collect-vars-work goals (map) mn mv)
            ((r/Err e) (r/Err e))
            ((r/Ok qvars)
-            (match (clauses-for-goal prog (car goals) (subst-empty) ms)
-              ((r/Err e) (r/Err e))
-              ((r/Ok cpr)
-               (sld-loop prog nil goals (car cpr) (subst-empty) 0 (len qvars) 0 nil nil 0
-                 (cdr cpr) nil qvars (make-sldbudgets md msol mv mn))))))))))
+            (bind ((cs0 (list Clause)) (st0 i64) (cerr (? str)))
+                  (clauses-for-goal prog (car goals) (subst-empty) ms)
+              (if (not (null cerr))
+                (r/Err cerr)
+                (sld-loop prog nil goals cs0 (subst-empty) 0 (len qvars) 0 nil nil 0
+                  st0 nil qvars (make-sldbudgets md msol mv mn))))))))))
 
   ;; Solves a conjunction of goal terms under prog and explicit UnifyLimits, returning up to max-solutions Substs.
   (def sld-query-goals-limits ((prog SldProgram) (goals (list Term)) (lim UnifyLimits)) -> (r/Result (list Subst) str)

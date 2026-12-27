@@ -955,6 +955,71 @@
       (check "wasm_agg_120_lit_body" ok-agg "1")
       (check "wasm_naive_120_lit_body" ok-nv "1"))))
 
+;; Builds n duplicate arity-3 DlFactRows cycling across 4 unique rows into dst.
+(def- mk-dup-ar3-rows ((i i64) (n i64) (dst (!vec ast/DlFactRow))) -> (vec ast/DlFactRow)
+  (if (fx>= i n) dst
+    (let* ((k (fxand i 3))
+           ((v !i32-vec) (i32-vec-make 3 0))
+           ((v1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set v 0 k) 1 (fx+ k 4)) 2 (fx+ k 8))))
+      (mk-dup-ar3-rows (fx+ i 1) n (vec-set dst i (ast/make-dlfactrow 0 v1))))))
+
+;; Appends integer atoms [i..n) into vals and int-ids map for test DlInterner construction.
+(def- mk-int-interner ((i i64) (n i64) (im (map i64 i64)) (vs (pvec ast/DlVal))) -> ast/DlInterner
+  (if (fx>= i n) (ast/make-dlinterner (map) (map) im vs n)
+    (mk-int-interner (fx+ i 1) n (map-put im i i) (pvec-push vs (ast/DlInt i)))))
+
+;; Regression tests for W7 R2: C1 (head constant atom 1 == -2 sentinel collision),
+;; H1 (caller-supplied DlPlan with DlSym in vals and empty interner maps + order comparison),
+;; and H2 (duplicate-heavy arity-3 EDB staying under tight max-tuples and arena-memory ceiling).
+(def- suite-w7-r2 ((acc TestAcc)) -> TestAcc
+  (let* (;; H1: caller-supplied DlPlan with DlSym vals, empty interner maps, and X < Y comparison
+         (vals0 (pvec-push (pvec-push (pvec-empty) (ast/DlSym "alpha")) (ast/DlSym "beta")))
+         (tab0 (ast/make-dlinterner (map) (map) (map) vals0 2))
+         (pm0 (vec (ast/make-dlpredmeta 0 "p" 2) (ast/make-dlpredmeta 1 "q" 2)))
+         (pmap0 (map-put (map-put (map) "p" 0) "q" 1))
+         (r0 (let (((v !i32-vec) (i32-vec-make 2 0))) (i32-vec-set (i32-vec-set v 0 0) 1 1)))
+         (r1 (let (((v !i32-vec) (i32-vec-make 2 0))) (i32-vec-set (i32-vec-set v 0 1) 1 0)))
+         (facts0 (vec (ast/make-dlfactrow 0 r0) (ast/make-dlfactrow 0 r1)))
+         (rl0 (ast/make-dlrule "q" (vec (dl/dl-ht-var "X") (dl/dl-ht-var "Y"))
+                (vec (ast/make-dllit "p" (vec (ast/DlVar "X") (ast/DlVar "Y")) nil))
+                (vec (ast/make-dlcond (ast/CmpLt) (ast/DlVar "X") (ast/DlVar "Y")))))
+         (st0 (vec (ast/make-dlstratum (vec 1) (vec 0) nil)))
+         (pl0 (ast/make-dlplan tab0 pm0 pmap0 facts0 (vec rl0) st0))
+         (h1-ok (match (dl/dl-eval-plan pl0 (dl/default-datalog-limits))
+                  ((r/Ok db)
+                   (let ((rows (dl/dl-rel-tuples db "q")))
+                     (and (pairp rows) (null (cdr rows))
+                          (equal (dl/dl-format-val (vec-ref (car rows) 0)) "alpha")
+                          (equal (dl/dl-format-val (vec-ref (car rows) 1)) "beta"))))
+                  (_ nil)))
+         ;; H2: 4,000 duplicate arity-3 facts repeating 4 unique rows evaluated under tight max-tuples=128
+         (tab2 (mk-int-interner 0 12 (map) (pvec-empty)))
+         (pm2 (vec (ast/make-dlpredmeta 0 "t" 3) (ast/make-dlpredmeta 1 "r" 3)))
+         (pmap2 (map-put (map-put (map) "t" 0) "r" 1))
+         (f2-0 (ast/make-dlfactrow 0 (i32-vec-make 3 0)))
+         (facts2 (mk-dup-ar3-rows 0 4000 (vec-make 4000 f2-0)))
+         (rl2 (ast/make-dlrule "r" (vec (dl/dl-ht-var "A") (dl/dl-ht-var "B") (dl/dl-ht-var "C"))
+                (vec (ast/make-dllit "t" (vec (ast/DlVar "A") (ast/DlVar "B") (ast/DlVar "C")) nil))
+                (vec)))
+         (pl2 (ast/make-dlplan tab2 pm2 pmap2 facts2 (vec rl2) (vec (ast/make-dlstratum (vec 1) (vec 0) nil))))
+         (h2-lim (dl/dataloglimits-with-max-tuples (dl/default-datalog-limits) 128))
+         (h2-ok (match (dl/dl-eval-plan pl2 h2-lim)
+                  ((r/Ok db) (fx= (dl/dl-rel-count db "r") 4))
+                  (_ nil))))
+    (-> acc
+      ;; C1: atom ID 0 is 'zero', atom ID 1 is 'one' (encoded as -1 - 1 = -2); test head col 0, col 1, and 3-way join
+      (check-oracle-src "c1_head_const_atom1_col0"
+        "a(zero, one). a(one, two). b(one, three). b(two, four). r(one, Z) :- a(X, Y), b(Y, Z)."
+        "r" 2)
+      (check-oracle-src "c1_head_const_atom1_col1"
+        "a(zero, one). a(one, two). b(one, three). b(two, four). r(X, one) :- a(X, Y), b(Y, Z)."
+        "r" 2)
+      (check-oracle-src "c1_head_const_atom1_bin3"
+        "a(zero, one). b(one, two). c(two, three). r(one, W) :- a(X, Y), b(Y, Z), c(Z, W)."
+        "r" 1)
+      (check "h1_caller_plan_dlsym_empty_maps" h1-ok "1")
+      (check "h2_dup_heavy_arena_ceiling" h2-ok "4"))))
+
 ;; Main pure entrypoint returning canonical status string + SHA-256 parity digest.
 (def main () -> str
   (let* ((acc0 (make-testacc 0 0 "" nil))
@@ -968,7 +1033,8 @@
          (acc8 (suite-sld acc7))
          (acc9 (suite-rev-dl acc8))
          (acc10 (suite-rev-unify acc9))
-         (accf (suite-wasm-stack acc10))
+         (acc11 (suite-wasm-stack acc10))
+         (accf (suite-w7-r2 acc11))
          (digest (ast/dl-bytes-hex (sha256 (string-join (reverse (testacc-log accf)) "")))))
     (if (fx= (testacc-failed accf) 0)
       (cat "ALL_TESTS_PASSED " (str (testacc-passed accf)) " checks DIGEST=" digest)
