@@ -6,7 +6,6 @@
 ;;; omission-safe quantile statistics.
 
 (module ml.serve_pool
-  (import str :as strx)
   (import ml.math_pure :as mp)
   (import ml.recsys_serving_contracts :as rsk)
   (export WorkerSlot make-workerslot workerslot-p
@@ -63,20 +62,19 @@
   ;; Worker Pool Construction & Accessors
 
   ;; Appends N initial healthy WorkerSlots to pv.
-  (def- init-workers-loop ((i i64) (n i64) (max-infl i64) (transports (list str))
-                           (ver i64) (acc (pvec WorkerSlot))) -> (pvec WorkerSlot)
+  (def- init-loop ((i i64) (n i64) (max-infl i64) (transports (list str))
+                   (ver i64) (acc (pvec WorkerSlot))) -> (pvec WorkerSlot)
     (if (fx>= i n) acc
       (let* ((tr (if (pairp transports) (car transports) "unix"))
-             (rem-tr (if (pairp transports) (cdr transports) nil))
              (ws (make-workerslot i 'healthy 0 max-infl 0 0 tr ver)))
-        (init-workers-loop (fx+ i 1) n max-infl rem-tr ver (pvec-push acc ws)))))
+        (init-loop (fx+ i 1) n max-infl (cdr transports) ver (pvec-push acc ws)))))
 
   ;; Initializes a PoolState with num-workers healthy instances at version ver.
   (def pool-init ((num-workers i64) (max-inflight i64) (transports (list str))
                   (ver i64)) -> PoolState
     (let ((n (if (fx< num-workers 1) 1 num-workers))
           (mi (if (fx< max-inflight 1) 1 max-inflight)))
-      (make-poolstate (init-workers-loop 0 n mi transports ver (pvec-empty)) 0 mi)))
+      (make-poolstate (init-loop 0 n mi transports ver (pvec-empty)) 0 mi)))
 
   ;; Returns total worker count in the pool.
   (def pool-size ((ps PoolState)) -> i64 (pvec-len (poolstate-workers ps)))
@@ -215,23 +213,23 @@
   (def pool-mark-unhealthy ((ps PoolState) (wid i64)) -> PoolState (mark-worker ps wid 'unhealthy 0 nil nil))
 
   ;; Sums inflight count across all workers in pv.
-  (def- total-inflight-loop ((ws (pvec WorkerSlot)) (i i64) (n i64) (acc i64)) -> i64
+  (def- inflight-loop ((ws (pvec WorkerSlot)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
-      (total-inflight-loop ws (fx+ i 1) n (fx+ acc (workerslot-inflight (pvec-ref ws i))))))
+      (inflight-loop ws (fx+ i 1) n (fx+ acc (workerslot-inflight (pvec-ref ws i))))))
 
   ;; Returns total in-flight micro-batches across all workers.
   (def pool-total-inflight ((ps PoolState)) -> i64
-    (let ((ws (poolstate-workers ps))) (total-inflight-loop ws 0 (pvec-len ws) 0)))
+    (let ((ws (poolstate-workers ps))) (inflight-loop ws 0 (pvec-len ws) 0)))
 
   ;; Counts workers currently in 'healthy status.
-  (def- healthy-count-loop ((ws (pvec WorkerSlot)) (i i64) (n i64) (acc i64)) -> i64
+  (def- healthy-loop ((ws (pvec WorkerSlot)) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (let ((ok (eq (workerslot-status (pvec-ref ws i)) 'healthy)))
-        (healthy-count-loop ws (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+        (healthy-loop ws (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
 
   ;; Returns number of healthy workers in the pool.
   (def pool-healthy-count ((ps PoolState)) -> i64
-    (let ((ws (poolstate-workers ps))) (healthy-count-loop ws 0 (pvec-len ws) 0)))
+    (let ((ws (poolstate-workers ps))) (healthy-loop ws 0 (pvec-len ws) 0)))
 
   ;; Checks whether at least one healthy worker has inflight < max-inflight.
   (def- has-capacity-loop ((ws (pvec WorkerSlot)) (i i64) (n i64)) -> bool
@@ -267,29 +265,31 @@
   (def pool-update-all-versions ((ps PoolState) (new-ver i64)) -> PoolState
     (let ((ws (poolstate-workers ps))) (poolstate-with-workers ps (update-versions-loop ws 0 (pvec-len ws) new-ver))))
 
+  ;; Returns the worker slots and their count.
+  (def- pool-slots ((ps PoolState)) -> (values (pvec WorkerSlot) i64)
+    (let ((ws (poolstate-workers ps))) (values ws (pvec-len ws))))
+
   ;; Updates active version only for worker IDs in wids (leaving non-committed workers at their true version).
-  (def- update-worker-versions-loop ((ws (pvec WorkerSlot)) (wids (list i64))
-                                     (new-ver i64)) -> (pvec WorkerSlot)
+  (def- set-versions-loop ((ws (pvec WorkerSlot)) (n i64) (wids (list i64)) (new-ver i64)) -> (pvec WorkerSlot)
     (if (null wids) ws
-      (let* ((wid (car wids)) (n (pvec-len ws)))
-        (if (or (fx< wid 0) (fx>= wid n))
-          (update-worker-versions-loop ws (cdr wids) new-ver)
-          (update-worker-versions-loop (pvec-set ws wid (workerslot-with-version (pvec-ref ws wid) new-ver))
-                                       (cdr wids) new-ver)))))
+      (let ((wid (car wids)))
+        (set-versions-loop
+          (if (and (fx>= wid 0) (fx< wid n)) (pvec-set ws wid (workerslot-with-version (pvec-ref ws wid) new-ver)) ws)
+          n (cdr wids) new-ver))))
 
   ;; Updates active version only for workers that actually committed new-ver.
   (def pool-update-worker-versions ((ps PoolState) (wids (list i64)) (new-ver i64)) -> PoolState
-    (poolstate-with-workers ps (update-worker-versions-loop (poolstate-workers ps) wids new-ver)))
+    (bind (ws n) (pool-slots ps) (poolstate-with-workers ps (set-versions-loop ws n wids new-ver))))
 
   ;; Formats one WorkerSlot as a compact JSON object.
   (def- fmt-worker-json ((s WorkerSlot)) -> str
     (cat "{\"id\":" (str (workerslot-id s))
-         ",\"status\":\"" (symbol-to-string (workerslot-status s)) "\""
-         ",\"inflight\":" (str (workerslot-inflight s))
+         ",\"status\":\"" (symbol-to-string (workerslot-status s))
+         "\",\"inflight\":" (str (workerslot-inflight s))
          ",\"total_batches\":" (str (workerslot-total-batches s))
          ",\"restarts\":" (str (workerslot-restart-count s))
-         ",\"transport\":\"" (workerslot-transport s) "\""
-         ",\"version\":" (str (workerslot-version s)) "}"))
+         ",\"transport\":\"" (workerslot-transport s)
+         "\",\"version\":" (str (workerslot-version s)) "}"))
 
   ;; Formats all workers in pv as a JSON array string.
   (def- fmt-workers-loop ((ws (pvec WorkerSlot)) (i i64) (n i64) (acc (list str))) -> str
@@ -299,7 +299,7 @@
 
   ;; Formats the full worker pool status as a JSON array string for /v1/workers and diagnostics.
   (def format-pool-workers-json ((ps PoolState)) -> str
-    (let ((ws (poolstate-workers ps))) (fmt-workers-loop ws 0 (pvec-len ws) (list "["))))
+    (bind (ws n) (pool-slots ps) (fmt-workers-loop ws 0 n (list "["))))
 
   ;; Two-Phase Atomic Reload Barrier State Machine
 
@@ -312,16 +312,17 @@
   (def- all-in-list-p ((need (list i64)) (got (list i64))) -> bool
     (cond ((null need) t) ((not (mem-i64-p (car need) got)) nil) (t (all-in-list-p (cdr need) got))))
 
-  ;; True when every expected worker answered. Small sides stay on the list, and a large check looks
-  ;; for its first worker before indexing anything, so a partial reload that's already missing worker
-  ;; zero costs one scan of the replies and allocates no tree at all. A macro, because the smallest
-  ;; reloads shouldn't pay a call just to learn that they're small.
-  (defmacro acks-complete-p (exp acks)
-    `(let ((__sp_exp ,exp) (__sp_acks ,acks))
-       (cond ((null __sp_exp) t)
-             ((null __sp_acks) nil)
-             ((or (not (len-gt-8-p __sp_exp)) (not (len-gt-8-p __sp_acks))) (all-in-list-p __sp_exp __sp_acks))
-             (t (and (mem-i64-p (car __sp_exp) __sp_acks) (all-present-p (cdr __sp_exp) (id-set __sp_acks 0)))))))
+  ;; True when tx is in phase, has no failure and all of its (non-empty) expected workers are in acks. Small
+  ;; sides stay on the list, and a large check looks for its first worker before indexing anything, so a partial
+  ;; reload that's already missing worker zero costs one scan and allocates no tree at all. A macro, because the
+  ;; smallest reloads shouldn't pay a call just to learn that they're small.
+  (defmacro acked-p (tx phase acks)
+    `(let ((__sp_exp (reloadtxn-expected-ids ,tx)))
+       (and (eq (reloadtxn-phase ,tx) ,phase) (fx= (len (reloadtxn-failed-msg ,tx)) 0) (not (null __sp_exp))
+            (let ((__sp_acks ,acks))
+              (cond ((or (not (len-gt-8-p __sp_exp)) (not (len-gt-8-p __sp_acks))) (all-in-list-p __sp_exp __sp_acks))
+                    (t (and (mem-i64-p (car __sp_exp) __sp_acks)
+                            (all-present-p (cdr __sp_exp) (id-set __sp_acks 0)))))))))
 
   ;; Begins a two-phase atomic reload transaction across expected-ids.
   (def reload-begin ((txn-id i64) (bundle-dir str) (target-ver i64)
@@ -348,9 +349,7 @@
 
   ;; Returns t iff the transaction is in 'staging with non-empty expected workers, zero errors, and all staged.
   (def reload-stage-complete-p ((tx ReloadTxn)) -> bool
-    (let ((exp (reloadtxn-expected-ids tx)))
-      (and (eq (reloadtxn-phase tx) 'staging) (fx= (len (reloadtxn-failed-msg tx)) 0) (not (null exp))
-           (acks-complete-p exp (reloadtxn-staged-ok tx)))))
+    (acked-p tx 'staging (reloadtxn-staged-ok tx)))
 
   ;; Transitions a staged ReloadTxn into the 'draining phase (holding new requests until inflight == 0).
   (def reload-enter-draining ((tx ReloadTxn)) -> ReloadTxn
@@ -369,15 +368,13 @@
 
   ;; Returns t iff the transaction is in 'committing with non-empty expected workers and all committed.
   (def reload-commit-complete-p ((tx ReloadTxn)) -> bool
-    (let ((exp (reloadtxn-expected-ids tx)))
-      (and (eq (reloadtxn-phase tx) 'committing) (fx= (len (reloadtxn-failed-msg tx)) 0) (not (null exp))
-           (acks-complete-p exp (reloadtxn-committed-ok tx)))))
+    (acked-p tx 'committing (reloadtxn-committed-ok tx)))
 
   ;; Removes all occurrences of x from xs.
-  (def- remove-i64-loop ((x i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+  (def- remove-loop ((x i64) (xs (list i64)) (acc (list i64))) -> (list i64)
     (cond ((null xs) (reverse acc))
-          ((fx= (car xs) x) (remove-i64-loop x (cdr xs) acc))
-          (t (remove-i64-loop x (cdr xs) (cons (car xs) acc)))))
+          ((fx= (car xs) x) (remove-loop x (cdr xs) acc))
+          (t (remove-loop x (cdr xs) (cons (car xs) acc)))))
 
   ;; Returns t iff worker wid is part of this reload transaction's expected-ids.
   (def reload-expected-p ((tx ReloadTxn) (wid i64)) -> bool (mem-i64-p wid (reloadtxn-expected-ids tx)))
@@ -386,10 +383,10 @@
   (def reload-remove-expected ((tx ReloadTxn) (wid i64)) -> ReloadTxn
     (make-reloadtxn (reloadtxn-id tx) (reloadtxn-phase tx) (reloadtxn-bundle-dir tx)
                     (reloadtxn-target-version tx)
-                    (remove-i64-loop wid (reloadtxn-expected-ids tx) nil)
-                    (remove-i64-loop wid (reloadtxn-staged-ok tx) nil)
+                    (remove-loop wid (reloadtxn-expected-ids tx) nil)
+                    (remove-loop wid (reloadtxn-staged-ok tx) nil)
                     (reloadtxn-failed-msg tx)
-                    (remove-i64-loop wid (reloadtxn-committed-ok tx) nil)))
+                    (remove-loop wid (reloadtxn-committed-ok tx) nil)))
 
   ;; Pure Open-Loop Poisson Arrival Math & Quantile Statistics (Load Generator)
 
@@ -412,14 +409,9 @@
              (u (car pr)) (s1 (cdr pr))
              (neg-ln (f64- 0.0 (mp/log u)))
              (ns-f (f64/ (f64* neg-ln 1000000000.0) target-qps))
-             (max-ns 1000000000000000000)
-             (ns-i (cond
-                     ((or (not (f64= (f64- ns-f ns-f) 0.0))
-                          (not (f64< ns-f 1.0e18)))
-                      max-ns)
-                     ((f64< ns-f 1.0) 1)
-                     (t (f64->int ns-f)))))
-        (cons (if (fx< ns-i 1) 1 ns-i) s1))))
+             ;; ns-f is never negative, and the not-less test also catches NaN and infinity.
+             (ns-i (cond ((not (f64< ns-f 1.0e18)) 1000000000000000000) ((f64< ns-f 1.0) 1) (t (f64->int ns-f)))))
+        (cons ns-i s1))))
 
   ;; Returns median of three i64 values for Quickselect pivot selection.
   (def- med3-i64 ((a i64) (b i64) (c i64)) -> i64

@@ -59,6 +59,11 @@
     (check "F32 scalar decodes" (equal (checked "F32 scalar" (pt/tensor-floats (get ts "f") 1)) (list 1.0)))
     (check "BF16 value decodes" (equal (checked "BF16 scalar" (pt/tensor-floats (get ts "b") 1)) (list 1.0)))
     (check "F16 value decodes" (equal (checked "F16 scalar" (pt/tensor-floats (get ts "h") 1)) (list 1.0)))
+    (let ((empty-i64 (checked "empty I64" (pt/parse-safetensors (st "{\"x\":{\"dtype\":\"I64\",\"shape\":[0],\"data_offsets\":[0,0]}}" "")))))
+      (rejects-with "empty non-float tensor rejected by tensor-floats"
+        (pt/tensor-floats (get (pt/ptcheckpoint-tensors empty-i64) "x") 10) "expected a bounded floating-point tensor"))
+    (rejects-with "nonempty U8 tensor rejected by tensor-floats"
+      (pt/tensor-floats (get ts "u") 10) "expected a bounded floating-point tensor")
     (rejects "truncated file" (sub raw 0 (fx- (len raw) 1)))
     (rejects "too-short header" "{ }")
     (rejects "unsigned header length overflow" (cat (bytes-u64 -1) "{}"))

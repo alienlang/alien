@@ -23,10 +23,6 @@
 
   ;; Small pure helpers and 256-bit byte-set operations
 
-  ;; Tail accumulator building a list of n copies of v.
-  (def- rep-go ((v any) (n i64) (acc (list any))) -> (list any)
-    (if (fx<= n 0) acc (rep-go v (fx- n 1) (cons v acc))))
-
   ;; Builds integers [a, b).
   (def- range ((a i64) (b i64)) -> (list i64) (range-go a (fx- b 1) nil))
 
@@ -98,86 +94,62 @@
   (def- bs-word () -> any
     (bs-add (bs-union (bs-union (bs-range 65 90) (bs-range 97 122)) (bs-digit)) 95))
 
-  ;; Pure-Alien Regex Parser -> AST
+  ;; Pure-Alien Regex Parser -> AST. Every parse step returns (value . next-index), or an error message string.
 
-  ;; Parses a single backslash escape at index i (after '\'): returns (ok bs next-i) or (err msg).
-  (def- parse-esc ((pat str) (i i64)) -> (list any)
+  ;; Parses one backslash escape at index i (after '\') of a regex atom, or of a char class when cc is t, into a byte (a
+  ;; single) or a byte set (a \d \w \s shorthand).
+  (def- parse-esc ((pat str) (i i64) (cc bool)) -> any
     (if (fx>= i (len pat))
-      (list 'err "dangling backslash in regex")
+      (if cc "dangling backslash in char class" "dangling backslash in regex")
       (let ((c (byte pat i)))
-        (cond ((fx= c 100) (list 'ok (bs-digit) (fx+ i 1)))
-              ((fx= c 68) (list 'ok (bs-negate (bs-digit)) (fx+ i 1)))
-              ((fx= c 119) (list 'ok (bs-word) (fx+ i 1)))
-              ((fx= c 87) (list 'ok (bs-negate (bs-word)) (fx+ i 1)))
-              ((fx= c 115) (list 'ok (bs-space) (fx+ i 1)))
-              ((fx= c 83) (list 'ok (bs-negate (bs-space)) (fx+ i 1)))
-              ((fx= c 110) (list 'ok (bs-single 10) (fx+ i 1)))
-              ((fx= c 114) (list 'ok (bs-single 13) (fx+ i 1)))
-              ((fx= c 116) (list 'ok (bs-single 9) (fx+ i 1)))
-              ((fx= c 120)
-               (if (fx> (fx+ i 3) (len pat))
-                 (list 'err "truncated \\xHH escape")
-                 (let ((h1 (_cu/hex-val (byte pat (fx+ i 1)))) (h2 (_cu/hex-val (byte pat (fx+ i 2)))))
-                   (if (or (fx< h1 0) (fx< h2 0))
-                     (list 'err "invalid hex in \\xHH escape")
-                     (list 'ok (bs-single (fx+ (fx* h1 16) h2)) (fx+ i 3))))))
-              (t (list 'ok (bs-single c) (fx+ i 1)))))))
+        (if (fx= c 120)
+          (if (fx> (fx+ i 3) (len pat))
+            (if cc "truncated \\xHH in char class" "truncated \\xHH escape")
+            (let ((h1 (_cu/hex-val (byte pat (fx+ i 1)))) (h2 (_cu/hex-val (byte pat (fx+ i 2)))))
+              (if (or (fx< h1 0) (fx< h2 0))
+                (if cc "invalid \\xHH in char class" "invalid hex in \\xHH escape")
+                (cons (fx+ (fx* h1 16) h2) (fx+ i 3)))))
+          (let* ((up (fxand c 223)) ; \d \w \s, negated when upper case
+                 (set (cond ((fx= up 68) (bs-digit)) ((fx= up 87) (bs-word)) ((fx= up 83) (bs-space)) (t nil))))
+            (cons (cond ((null set) (cond ((fx= c 110) 10) ((fx= c 114) 13) ((fx= c 116) 9) (t c)))
+                        ((fx< c 97) (bs-negate set))
+                        (t set))
+                  (fx+ i 1)))))))
 
-  ;; Parses one character-class item (literal or escape) at i: (ok is-single val-or-bs next-i) or (err msg).
-  (def- parse-cc-item ((pat str) (i i64)) -> (list any)
-    (let ((c (byte pat i)))
-      (if (fx= c 92)
-        (if (fx>= (fx+ i 1) (len pat))
-          (list 'err "dangling backslash in char class")
-          (let ((nx (byte pat (fx+ i 1))))
-            (cond ((or (fx= nx 100) (fx= nx 68) (fx= nx 119) (fx= nx 87) (fx= nx 115) (fx= nx 83))
-                   (let ((er (parse-esc pat (fx+ i 1))))
-                     (if (eq (car er) 'err) er (list 'ok nil (nth 1 er) (nth 2 er)))))
-                  ((fx= nx 110) (list 'ok t 10 (fx+ i 2)))
-                  ((fx= nx 114) (list 'ok t 13 (fx+ i 2)))
-                  ((fx= nx 116) (list 'ok t 9 (fx+ i 2)))
-                  ((fx= nx 120)
-                   (if (fx> (fx+ i 4) (len pat))
-                     (list 'err "truncated \\xHH in char class")
-                     (let ((h1 (_cu/hex-val (byte pat (fx+ i 2)))) (h2 (_cu/hex-val (byte pat (fx+ i 3)))))
-                       (if (or (fx< h1 0) (fx< h2 0))
-                         (list 'err "invalid \\xHH in char class")
-                         (list 'ok t (fx+ (fx* h1 16) h2) (fx+ i 4))))))
-                  (t (list 'ok t nx (fx+ i 2))))))
-        (list 'ok t c (fx+ i 1)))))
+  ;; Parses one character-class item (literal or escape) at i into a byte or a byte set.
+  (def- parse-cc-item ((pat str) (i i64)) -> any
+    (let ((c (byte pat i))) (if (fx= c 92) (parse-esc pat (fx+ i 1) t) (cons c (fx+ i 1)))))
 
-  ;; Parses a bracket character class [...] starting after '[': (ok ast next-i) or (err msg).
-  (def- parse-class ((pat str) (i i64)) -> (list any)
-    (let* ((n (len pat))
-           (neg (and (fx< i n) (fx= (byte pat i) 94)))
-           (i0 (if neg (fx+ i 1) i)))
-      (parse-class-go pat i0 n neg (bs-empty) t)))
+  ;; Parses a bracket character class [...] starting after '['.
+  (def- parse-class ((pat str) (i i64)) -> any
+    (let* ((n (len pat)) (neg (and (fx< i n) (fx= (byte pat i) 94))))
+      (parse-class-go pat (if neg (fx+ i 1) i) n neg (bs-empty) t)))
 
   ;; Loop scanning items and a-b ranges inside [...].
-  (def- parse-class-go ((pat str) (i i64) (n i64) (neg bool) (acc any) (first bool)) -> (list any)
+  (def- parse-class-go ((pat str) (i i64) (n i64) (neg bool) (acc any) (first bool)) -> any
     (cond
-      ((fx>= i n) (list 'err "unterminated character class"))
+      ((fx>= i n) "unterminated character class")
       ((and (not first) (fx= (byte pat i) 93))
-       (list 'ok (list 'cs (if neg (bs-negate acc) acc)) (fx+ i 1)))
+       (cons (list 'cs (if neg (bs-negate acc) acc)) (fx+ i 1)))
       (t
        (let ((it (parse-cc-item pat i)))
-         (if (eq (car it) 'err)
+         (if (stringp it)
            it
-           (let ((is1 (nth 1 it)) (v (nth 2 it)) (j (nth 3 it)))
-             (if (and is1 (fx< (fx+ j 1) n) (fx= (byte pat j) 45) (not (fx= (byte pat (fx+ j 1)) 93)))
+           (let ((v (car it)) (j (cdr it)))
+             (if (and (fixnump v) (fx< (fx+ j 1) n) (fx= (byte pat j) 45) (not (fx= (byte pat (fx+ j 1)) 93)))
                (let ((it2 (parse-cc-item pat (fx+ j 1))))
-                 (cond ((eq (car it2) 'err) it2)
-                       ((not (nth 1 it2)) (list 'err "invalid range endpoint in char class"))
-                       ((fx> v (nth 2 it2)) (list 'err "reversed range in char class"))
-                       (t (parse-class-go pat (nth 3 it2) n neg (bs-union acc (bs-range v (nth 2 it2))) nil))))
-               (parse-class-go pat j n neg (if is1 (bs-add acc v) (bs-union acc v)) nil))))))))
+                 (cond ((stringp it2) it2)
+                       ((not (fixnump (car it2))) "invalid range endpoint in char class")
+                       ((fx> v (car it2)) "reversed range in char class")
+                       (t (parse-class-go pat (cdr it2) n neg (bs-union acc (bs-range v (car it2))) nil))))
+               (parse-class-go pat j n neg (if (fixnump v) (bs-add acc v) (bs-union acc v)) nil))))))))
 
-  ;; Parses an unsigned decimal integer starting at i, saturating above 64 to prevent 61-bit fixnum wrap.
-  (def- parse-dec ((pat str) (i i64) (acc i64) (any-d bool)) -> (list i64)
+  ;; Parses an unsigned decimal integer starting at i, saturating above 64 to prevent 61-bit fixnum wrap: the
+  ;; value (-1 without digits) and the next index.
+  (def- parse-dec ((pat str) (i i64) (acc i64) (any-d bool)) -> (values i64 i64)
     (if (and (fx< i (len pat)) (fx>= (byte pat i) 48) (fx<= (byte pat i) 57))
-      (let ((nxt (if (fx> acc 64) 65 (fx+ (fx* acc 10) (fx- (byte pat i) 48)))))
-        (parse-dec pat (fx+ i 1) nxt t))
-      (list (if any-d acc -1) i)))
+      (parse-dec pat (fx+ i 1) (if (fx> acc 64) 65 (fx+ (fx* acc 10) (fx- (byte pat i) 48))) t)
+      (values (if any-d acc -1) i)))
 
   ;; Repeats AST node a exactly k times as right-nested concatenation.
   (def- ast-rep-exact ((a any) (k i64)) -> any
@@ -185,98 +157,91 @@
 
   ;; Repeats optional AST node a up to k times as a right-nested optional chain (eps | a (eps | ...)).
   (def- ast-rep-opt ((a any) (k i64)) -> any
-    (cond ((fx<= k 0) (list 'eps))
-          ((fx= k 1) (list 'alt (list 'eps) a))
-          (t (list 'alt (list 'eps) (list 'cat a (ast-rep-opt a (fx- k 1)))))))
+    (if (fx<= k 0) (list 'eps) (list 'alt (list 'eps) (if (fx= k 1) a (list 'cat a (ast-rep-opt a (fx- k 1)))))))
 
-  ;; Parses bounded quantifier {m}, {m,}, or {m,n} starting after '{': (ok ast next-i) or (err msg).
-  (def- parse-brace ((pat str) (i i64) (atom any)) -> (list any)
-    (let* ((d1 (parse-dec pat i 0 nil)) (m (nth 0 d1)) (j (nth 1 d1)) (n (len pat)))
-      (cond
-        ((or (fx< m 0) (fx> m 64) (fx>= j n)) (list 'err "invalid {m,n} quantifier"))
-        ((fx= (byte pat j) 125) (list 'ok (ast-rep-exact atom m) (fx+ j 1)))
-        ((not (fx= (byte pat j) 44)) (list 'err "expected ',' or '}' in quantifier"))
-        ((and (fx< (fx+ j 1) n) (fx= (byte pat (fx+ j 1)) 125))
-         (let ((req (ast-rep-exact atom m)) (st (list 'star atom)))
-           (list 'ok (if (fx= m 0) st (list 'cat req st)) (fx+ j 2))))
-        (t
-         (let* ((d2 (parse-dec pat (fx+ j 1) 0 nil)) (hi (nth 0 d2)) (k (nth 1 d2)))
-           (if (or (fx< hi m) (fx> hi 64) (fx>= k n) (not (fx= (byte pat k) 125)))
-             (list 'err "invalid upper bound in {m,n} quantifier")
-             (let ((req (ast-rep-exact atom m)) (opt (ast-rep-opt atom (fx- hi m))))
-               (list 'ok (cond ((fx= m 0) opt) ((fx= hi m) req) (t (list 'cat req opt))) (fx+ k 1)))))))))
+  ;; Parses bounded quantifier {m}, {m,}, or {m,n} starting after '{'.
+  (def- parse-brace ((pat str) (i i64) (atom any)) -> any
+    (bind (m j) (parse-dec pat i 0 nil)
+      (let ((n (len pat)))
+        (cond
+          ((or (fx< m 0) (fx> m 64) (fx>= j n)) "invalid {m,n} quantifier")
+          ((fx= (byte pat j) 125) (cons (ast-rep-exact atom m) (fx+ j 1)))
+          ((not (fx= (byte pat j) 44)) "expected ',' or '}' in quantifier")
+          (t
+           (bind (hi k) (parse-dec pat (fx+ j 1) 0 nil)
+             (let ((open (and (fx= k (fx+ j 1)) (fx< k n) (fx= (byte pat k) 125))))
+               (if (and (not open) (or (fx< hi m) (fx> hi 64) (fx>= k n) (not (fx= (byte pat k) 125))))
+                 "invalid upper bound in {m,n} quantifier"
+                 (let ((req (ast-rep-exact atom m)) (opt (if open (list 'star atom) (ast-rep-opt atom (fx- hi m)))))
+                   (cons (cond ((fx= m 0) opt) ((fx= hi m) req) (t (list 'cat req opt))) (fx+ k 1)))))))))))
 
   ;; Parses one regex atom (group, class, escape, wildcard, or literal) with bounded paren nesting depth.
-  (def- parse-atom ((pat str) (i i64) (depth i64)) -> (list any)
+  (def- parse-atom ((pat str) (i i64) (depth i64)) -> any
     (let ((c (byte pat i)) (n (len pat)))
       (cond
         ((fx= c 40)
          (if (fx>= depth 128)
-           (list 'err "regex nesting depth exceeded (> 128)")
+           "regex nesting depth exceeded (> 128)"
            (let* ((nc (and (fx< (fx+ i 2) n) (fx= (byte pat (fx+ i 1)) 63) (fx= (byte pat (fx+ i 2)) 58)))
                   (r (parse-alt pat (if nc (fx+ i 3) (fx+ i 1)) (fx+ depth 1))))
-             (cond ((eq (car r) 'err) r)
-                   ((or (fx>= (nth 2 r) n) (not (fx= (byte pat (nth 2 r)) 41))) (list 'err "unclosed '(' in regex"))
-                   (t (list 'ok (nth 1 r) (fx+ (nth 2 r) 1)))))))
+             (cond ((stringp r) r)
+                   ((or (fx>= (cdr r) n) (not (fx= (byte pat (cdr r)) 41))) "unclosed '(' in regex")
+                   (t (cons (car r) (fx+ (cdr r) 1)))))))
         ((fx= c 91) (parse-class pat (fx+ i 1)))
-        ((fx= c 92)
-         (let ((er (parse-esc pat (fx+ i 1))))
-           (if (eq (car er) 'err) er (list 'ok (list 'cs (nth 1 er)) (nth 2 er)))))
-        ((fx= c 46) (list 'ok (list 'cs (bs-negate (bs-add (bs-single 10) 13))) (fx+ i 1)))
-        (t (list 'ok (list 'cs (bs-single c)) (fx+ i 1))))))
+        (t
+         (let ((r (cond ((fx= c 92) (parse-esc pat (fx+ i 1) nil))
+                        ((fx= c 46) (cons (bs-negate (bs-add (bs-single 10) 13)) (fx+ i 1)))
+                        (t (cons c (fx+ i 1))))))
+           (if (stringp r) r
+             (cons (list 'cs (if (fixnump (car r)) (bs-single (car r)) (car r))) (cdr r))))))))
 
   ;; Parses an atom plus at most one trailing quantifier (*, +, ?, {m,n}); rejects chained quantifiers to prevent blowup.
-  (def- parse-quant ((pat str) (i i64) (depth i64)) -> (list any)
+  (def- parse-quant ((pat str) (i i64) (depth i64)) -> any
     (let ((r (parse-atom pat i depth)))
-      (if (eq (car r) 'err) r (parse-quant-once pat (nth 1 r) (nth 2 r)))))
-
-  ;; Consumes at most one trailing quantifier on ast starting at index i, rejecting chained quantifiers.
-  (def- parse-quant-once ((pat str) (ast any) (i i64)) -> (list any)
-    (if (fx>= i (len pat))
-      (list 'ok ast i)
-      (let* ((c (byte pat i))
-             (qr (cond ((fx= c 42) (list 'ok (list 'star ast) (fx+ i 1)))
-                       ((fx= c 43) (list 'ok (list 'cat ast (list 'star ast)) (fx+ i 1)))
-                       ((fx= c 63) (list 'ok (list 'alt (list 'eps) ast) (fx+ i 1)))
-                       ((fx= c 123) (parse-brace pat (fx+ i 1) ast))
-                       (t nil))))
-        (cond
-          ((null qr) (list 'ok ast i))
-          ((eq (car qr) 'err) qr)
-          ((and (fx< (nth 2 qr) (len pat))
-                (let ((nx (byte pat (nth 2 qr)))) (or (fx= nx 42) (fx= nx 43) (fx= nx 63) (fx= nx 123))))
-           (list 'err "chained quantifiers are not allowed"))
-          (t qr)))))
+      (if (or (stringp r) (fx>= (cdr r) (len pat))) r
+        (let* ((ast (car r)) (i1 (cdr r)) (c (byte pat i1))
+               (qr (cond ((fx= c 42) (cons (list 'star ast) (fx+ i1 1)))
+                         ((fx= c 43) (cons (list 'cat ast (list 'star ast)) (fx+ i1 1)))
+                         ((fx= c 63) (cons (list 'alt (list 'eps) ast) (fx+ i1 1)))
+                         ((fx= c 123) (parse-brace pat (fx+ i1 1) ast))
+                         (t nil))))
+          (cond
+            ((null qr) r)
+            ((stringp qr) qr)
+            ((and (fx< (cdr qr) (len pat))
+                  (let ((nx (byte pat (cdr qr)))) (or (fx= nx 42) (fx= nx 43) (fx= nx 63) (fx= nx 123))))
+             "chained quantifiers are not allowed")
+            (t qr))))))
 
   ;; Pairwise-folds adjacent AST nodes with associative binary tag ('cat or 'alt) in one tail-recursive pass.
   (def- fold-bin-pass ((tag sym) (xs (list any)) (acc (list any))) -> (list any)
     (cond
       ((null xs) (reverse acc))
       ((null (cdr xs)) (reverse (cons (car xs) acc)))
-      (t (fold-bin-pass tag (cdr (cdr xs)) (cons (list tag (car xs) (car (cdr xs))) acc)))))
+      (t (fold-bin-pass tag (cddr xs) (cons (list tag (car xs) (cadr xs)) acc)))))
 
   ;; Builds a balanced O(log N)-depth binary AST from non-empty xs so collect-bs/ast-nfa-budget/ast->nfa never blow stack.
   (def- fold-bin-bal ((tag sym) (xs (list any))) -> any
     (cond ((null xs) (list 'eps)) ((null (cdr xs)) (car xs)) (t (fold-bin-bal tag (fold-bin-pass tag xs nil)))))
 
   ;; Parses a concatenation sequence until '|', ')', or end of pattern, folding into a balanced 'cat tree.
-  (def- parse-cat-go ((pat str) (i i64) (depth i64) (acc (list any))) -> (list any)
+  (def- parse-cat-go ((pat str) (i i64) (depth i64) (acc (list any))) -> any
     (if (or (fx>= i (len pat)) (fx= (byte pat i) 124) (fx= (byte pat i) 41))
-      (list 'ok (fold-bin-bal 'cat (reverse acc)) i)
+      (cons (fold-bin-bal 'cat (reverse acc)) i)
       (let ((r (parse-quant pat i depth)))
-        (if (eq (car r) 'err) r (parse-cat-go pat (nth 2 r) depth (cons (nth 1 r) acc))))))
+        (if (stringp r) r (parse-cat-go pat (cdr r) depth (cons (car r) acc))))))
 
   ;; Parses an alternation (branch | branch | ...) into a balanced 'alt tree.
-  (def- parse-alt ((pat str) (i i64) (depth i64)) -> (list any)
-    (let ((r (parse-cat-go pat i depth nil)))
-      (if (eq (car r) 'err) r (parse-alt-tail pat (list (nth 1 r)) (nth 2 r) depth))))
+  (def- parse-alt ((pat str) (i i64) (depth i64)) -> any (parse-alt-go pat nil i depth))
 
-  ;; Tail loop for '|' branches.
-  (def- parse-alt-tail ((pat str) (acc (list any)) (i i64) (depth i64)) -> (list any)
-    (if (and (fx< i (len pat)) (fx= (byte pat i) 124))
-      (let ((r (parse-cat-go pat (fx+ i 1) depth nil)))
-        (if (eq (car r) 'err) r (parse-alt-tail pat (cons (nth 1 r) acc) (nth 2 r) depth)))
-      (list 'ok (fold-bin-bal 'alt (reverse acc)) i)))
+  ;; Tail loop over the branches of parse-alt.
+  (def- parse-alt-go ((pat str) (acc (list any)) (i i64) (depth i64)) -> any
+    (let ((r (parse-cat-go pat i depth nil)))
+      (if (stringp r) r
+        (let ((acc1 (cons (car r) acc)) (j (cdr r)))
+          (if (and (fx< j (len pat)) (fx= (byte pat j) 124))
+            (parse-alt-go pat acc1 (fx+ j 1) depth)
+            (cons (fold-bin-bal 'alt (reverse acc1)) j))))))
 
   ;; Counts consecutive backslash bytes immediately preceding index idx (at or after floor-i).
   (def- count-bs-before ((s str) (idx i64) (floor-i i64) (acc i64)) -> i64
@@ -284,24 +249,22 @@
       (count-bs-before s (fx- idx 1) floor-i (fx+ acc 1))
       acc))
 
-  ;; Returns t iff the trailing '$' at end-1 is an unescaped anchor (preceded by an even number of backslashes).
-  (def- trailing-anchor-dollar-p ((s str) (start i64) (end i64)) -> bool
-    (and (fx> end start)
-         (fx= (byte s (fx- end 1)) 36)
-         (fx= (fxand (count-bs-before s (fx- end 1) start 0) 1) 0)))
+  ;; Strips a leading ^ and an unescaped trailing $ (preceded by an even number of backslashes) from pattern p.
+  (def- strip-anchors ((p str)) -> str
+    (let* ((n (len p))
+           (a (if (and (fx> n 0) (fx= (byte p 0) 94)) 1 0))
+           (dollar (and (fx> n a) (fx= (byte p (fx- n 1)) 36) (fx= (fxand (count-bs-before p (fx- n 1) a 0) 1) 0))))
+      (sub p a (if dollar (fx- n 1) n))))
 
-  ;; Parses a full regex string (stripping optional unescaped ^ / $ anchors) into an AST.
+  ;; Parses a full regex string (stripping optional unescaped ^ / $ anchors) into (ok . AST) or (err . msg).
   (def- parse-regex ((pat str)) -> (pair sym any)
-    (let* ((n0 (len pat))
-           (s0 (if (and (fx> n0 0) (fx= (byte pat 0) 94)) 1 0))
-           (e0 (if (trailing-anchor-dollar-p pat s0 n0) (fx- n0 1) n0))
-           (clean (sub pat s0 e0))
-           (r (parse-alt clean 0 0)))
-      (cond ((eq (car r) 'err) (cons 'err (nth 1 r)))
-            ((not (fx= (nth 2 r) (len clean))) (cons 'err "unexpected ')' in regex"))
-            (t (cons 'ok (nth 1 r))))))
+    (let* ((clean (strip-anchors pat)) (r (parse-alt clean 0 0)))
+      (cond ((stringp r) (cons 'err r))
+            ((not (fx= (cdr r) (len clean))) (cons 'err "unexpected ')' in regex"))
+            (t (cons 'ok (car r))))))
 
-  ;; Alphabet Equivalence Partitioning -> Thompson NFA -> Minimized Live DFA
+  ;; Alphabet Equivalence Partitioning -> Thompson NFA -> Minimized Live DFA. The budgeted steps below return
+  ;; a result vector, or an error message string.
 
   ;; Collects all distinct byte sets appearing in AST into map key -> bs.
   (def- collect-bs ((ast any) (m any)) -> any
@@ -321,14 +284,14 @@
     (if (null items) m (collect-bs-optseq (cdr items) (collect-bs (cdr (car items)) m))))
 
   ;; Builds equivalence-class partition over 0..255 from the list of byte sets: (k b2c-i64vec rep-i64vec).
-  (def- build-classes ((bss (list any))) -> (list any)
+  (def- build-classes ((bss (list any))) -> (vec any)
     (build-cls-bytes bss 0 (length bss) (map) 0 nil nil))
 
   ;; Assigns equivalence class ids for bytes b..255 without holding an affine vec across byte-sig.
   (def- build-cls-bytes ((bss (list any)) (b i64) (nb i64) (sigmap any) (nc i64)
-                         (cids (list i64)) (reps (list i64))) -> (list any)
+                         (cids (list i64)) (reps (list i64))) -> (vec any)
     (if (fx>= b 256)
-      (list nc (list->i64v (reverse cids)) (list->i64v (reverse reps)))
+      (vec nc (list->i64v (reverse cids)) (list->i64v (reverse reps)))
       (let* ((sig (byte-sig bss b (strbuf-new nb)))
              (ex (map-get-or sigmap sig -1)))
         (if (fx>= ex 0)
@@ -348,75 +311,54 @@
   (def- list->i64v-go ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
     (if (null xs) v (list->i64v-go (cdr xs) (put v i (car xs)) (fx+ i 1))))
 
-  ;; Appends one NFA state (eps-list sym-bs sym-tgt) to builder (n eps-pv sym-pv): returns (id builder).
-  (def- nfa-add ((nb any) (eps (list i64)) (bs any) (tgt i64)) -> (list any)
-    (let ((id (nth 0 nb)))
-      (list id (list (fx+ id 1) (pvec-push (nth 1 nb) eps) (pvec-push (nth 2 nb) (cons bs tgt))))))
+  ;; Appends one NFA state with a bs-labelled edge to tgt to builder #(n eps-pv sym-pv); its id is the old n.
+  (def- nfa-sym ((nb (vec any)) (bs any) (tgt i64)) -> (vec any)
+    (vec (fx+ (at nb 0) 1) (pvec-push (at nb 1) nil) (pvec-push (at nb 2) (cons bs tgt))))
 
-  ;; Adds an epsilon edge from u to v in NFA builder.
-  (def- nfa-eps ((nb any) (u i64) (v i64)) -> any
-    (let ((ep (nth 1 nb)))
-      (list (nth 0 nb) (pvec-set ep u (cons v (pvec-ref ep u))) (nth 2 nb))))
+  ;; Appends k empty NFA states.
+  (def- nfa-grow ((nb (vec any)) (k i64)) -> (vec any)
+    (if (fx<= k 0) nb (nfa-grow (nfa-sym nb nil -1) (fx- k 1))))
 
-  ;; Compiles regex AST into Thompson NFA: returns (start end builder).
-  (def- ast->nfa ((ast any) (nb any)) -> (list any)
-    (let ((tag (car ast)))
+  ;; Adds the epsilon edges es = (u1 v1 u2 v2 ...) to the NFA builder.
+  (def- nfa-link ((nb (vec any)) (es (list i64))) -> (vec any)
+    (if (null es) nb
+      (let ((u (car es)) (ep (at nb 1)))
+        (nfa-link (vec (at nb 0) (pvec-set ep u (cons (cadr es) (pvec-ref ep u))) (at nb 2)) (cddr es)))))
+
+  ;; Compiles regex AST into Thompson NFA: returns #(start end builder).
+  (def- ast->nfa ((ast any) (nb (vec any))) -> (vec any)
+    (let* ((tag (car ast)) ((n i64) (at nb 0)) (n1 (fx+ n 1)))
       (cond
-        ((eq tag 'eps)
-         (let* ((a (nfa-add nb nil nil -1)) (b (nfa-add (nth 1 a) nil nil -1)))
-           (list (nth 0 a) (nth 0 b) (nfa-eps (nth 1 b) (nth 0 a) (nth 0 b)))))
-        ((eq tag 'cs)
-         (let* ((b (nfa-add nb nil nil -1)) (a (nfa-add (nth 1 b) nil (nth 1 ast) (nth 0 b))))
-           (list (nth 0 a) (nth 0 b) (nth 1 a))))
-        ((eq tag 'cat)
-         (let* ((r1 (ast->nfa (nth 1 ast) nb)) (r2 (ast->nfa (nth 2 ast) (nth 2 r1))))
-           (list (nth 0 r1) (nth 1 r2) (nfa-eps (nth 2 r2) (nth 1 r1) (nth 0 r2)))))
-        ((eq tag 'alt)
-         (let* ((r1 (ast->nfa (nth 1 ast) nb)) (r2 (ast->nfa (nth 2 ast) (nth 2 r1)))
-                (s (nfa-add (nth 2 r2) (list (nth 0 r1) (nth 0 r2)) nil -1))
-                (e (nfa-add (nth 1 s) nil nil -1))
-                (b1 (nfa-eps (nth 1 e) (nth 1 r1) (nth 0 e))))
-           (list (nth 0 s) (nth 0 e) (nfa-eps b1 (nth 1 r2) (nth 0 e)))))
-        ((eq tag 'optseq) (optseq->nfa (nth 1 ast) nb))
+        ((eq tag 'optseq) (optseq->nfa-go (nth 1 ast) n n n1 (nfa-grow nb 2)))
+        ((eq tag 'eps) (vec n n1 (nfa-link (nfa-grow nb 2) (list n n1))))
+        ((eq tag 'cs) (vec n1 n (nfa-sym (nfa-grow nb 1) (nth 1 ast) n)))
         (t
-         (let* ((r1 (ast->nfa (nth 1 ast) nb))
-                (e (nfa-add (nth 2 r1) nil nil -1))
-                (s (nfa-add (nth 1 e) (list (nth 0 r1) (nth 0 e)) nil -1))
-                (b1 (nfa-eps (nth 1 s) (nth 1 r1) (nth 0 r1))))
-           (list (nth 0 s) (nth 0 e) (nfa-eps b1 (nth 1 r1) (nth 0 e))))))))
+         (let* ((r1 (ast->nfa (nth 1 ast) nb)) (s1 (at r1 0)) (e1 (at r1 1))
+                (r2 (if (eq tag 'star) r1 (ast->nfa (nth 2 ast) (at r1 2)))) (s2 (at r2 0)) (e2 (at r2 1))
+                (nb2 (at r2 2)) ((a i64) (at nb2 0)) (b (fx+ a 1)))
+           (cond
+             ((eq tag 'cat) (vec s1 e2 (nfa-link nb2 (list e1 s2))))
+             ((eq tag 'star) (vec b a (nfa-link (nfa-grow nb2 2) (list b a b s1 e1 s1 e1 a))))
+             (t (vec a b (nfa-link (nfa-grow nb2 2) (list a s2 a s1 e1 b e2 b))))))))))
 
-  ;; Compiles a linear shared-continuation NFA fragment for object field items ((is-req . kv-ast) ...).
-  (def- optseq->nfa ((items (list any)) (nb any)) -> (list any)
-    (let* ((q0 (nfa-add nb nil nil -1))
-           (p0 (nfa-add (nth 1 q0) nil nil -1)))
-      (optseq->nfa-go items (nth 0 q0) (nth 0 q0) (nth 0 p0) (nth 1 p0))))
-
-  ;; Steps shared-continuation states (qj = none emitted yet, pj = at least one emitted) linearly across fields.
-  (def- optseq->nfa-go ((items (list any)) (start-q i64) (qj i64) (pj i64) (nb any)) -> (list any)
+  ;; Compiles object field items ((is-req . kv-ast) ...) linearly through shared-continuation states (qj = none emitted
+  ;; yet, pj = at least one emitted).
+  (def- optseq->nfa-go ((items (list any)) (start-q i64) (qj i64) (pj i64) (nb (vec any))) -> (vec any)
     (if (null items)
-      (let* ((e (nfa-add nb nil nil -1))
-             (b1 (nfa-eps (nth 1 e) qj (nth 0 e)))
-             (b2 (nfa-eps b1 pj (nth 0 e))))
-        (list start-q (nth 0 e) b2))
-      (let* ((it (car items))
-             (is-req (car it))
-             (r (ast->nfa (cdr it) nb))
-             (ks (nth 0 r)) (ke (nth 1 r))
-             (sp (nfa-add (nth 2 r) nil (bs-single 32) ks))
-             (cm (nfa-add (nth 1 sp) nil (bs-single 44) (nth 0 sp)))
-             (qn (nfa-add (nth 1 cm) nil nil -1))
-             (pn (nfa-add (nth 1 qn) nil nil -1))
-             (b1 (nfa-eps (nth 1 pn) qj ks))
-             (b2 (nfa-eps b1 pj (nth 0 cm)))
-             (b3 (nfa-eps b2 ke (nth 0 pn)))
-             (b4 (if is-req b3 (nfa-eps (nfa-eps b3 qj (nth 0 qn)) pj (nth 0 pn)))))
-        (optseq->nfa-go (cdr items) start-q (nth 0 qn) (nth 0 pn) b4))))
+      (let (((e i64) (at nb 0))) (vec start-q e (nfa-link (nfa-grow nb 1) (list qj e pj e))))
+      (let* ((it (car items)) (r (ast->nfa (cdr it) nb)) (ks (at r 0)) (nb1 (at r 2))
+             ((sp i64) (at nb1 0)) (cm (fx+ sp 1)) (qn (fx+ sp 2)) (pn (fx+ sp 3)))
+        (optseq->nfa-go (cdr items) start-q qn pn
+                        (nfa-link (nfa-grow (nfa-sym (nfa-sym nb1 (bs-single 32) ks) (bs-single 44) sp) 2)
+                                  (cons qj (cons ks (cons pj (cons cm (cons (at r 1) (cons pn
+                                    (if (car it) nil (list qj qn pj pn)))))))))))))
 
   ;; Walks epsilon edges from work to compute sorted core closure (symbol-bearing states + end-s) under budget rem.
-  (def- eps-walk ((ep any) (sp any) (end-s i64) (work (list i64)) (seen !map) (core (list i64)) (rem i64)) -> (list any)
+  (def- eps-walk ((ep any) (sp any) (end-s i64) (work (list i64)) (seen !map) (core (list i64)) (rem i64))
+    -> (or str (vec any))
     (cond
-      ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
-      ((null work) (let ((cs (s/sort-i64s core))) (list 'ok (cons cs (csv cs)) rem)))
+      ((fx< rem 0) "DFA construction budget exceeded")
+      ((null work) (let ((cs (s/sort-i64s core))) (vec (cons cs (csv cs)) rem)))
       (t
        (let ((u (car work)))
          (if (has seen u)
@@ -426,31 +368,31 @@
                        (if keep (cons u core) core) (fx- rem 1))))))))
 
   ;; Returns lazily memoized (core-list . set-key) for NFA state u, charging budget rem only on cache miss.
-  (def- eps-one ((ep any) (sp any) (end-s i64) (u i64) (cmemo any) (rem i64)) -> (list any)
+  (def- eps-one ((ep any) (sp any) (end-s i64) (u i64) (cmemo any) (rem i64)) -> (or str (vec any))
     (if (has cmemo u)
-      (list 'ok (get cmemo u) cmemo rem)
+      (vec (get cmemo u) cmemo rem)
       (let* (((s0 !map) (map))
              (w (eps-walk ep sp end-s (list u) s0 nil rem)))
-        (if (eq (car w) 'err) w (let ((ck (nth 1 w))) (list 'ok ck (put cmemo u ck) (nth 2 w)))))))
+        (if (stringp w) w (let ((ck (at w 0))) (vec ck (put cmemo u ck) (at w 1)))))))
 
   ;; Unions lazily memoized core epsilon-closures for multi-state move targets seeds under budget rem.
   (def- eps-union ((ep any) (sp any) (end-s i64) (seeds (list i64)) (cs (list i64))
-                   (cmemo any) (seen !map) (acc (list i64)) (rem i64)) -> (list any)
+                   (cmemo any) (seen !map) (acc (list i64)) (rem i64)) -> (or str (vec any))
     (cond
-      ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
+      ((fx< rem 0) "DFA construction budget exceeded")
       ((not (null cs))
        (let ((x (car cs)))
          (if (has seen x)
            (eps-union ep sp end-s seeds (cdr cs) cmemo seen acc (fx- rem 1))
            (eps-union ep sp end-s seeds (cdr cs) cmemo (put seen x t) (cons x acc) (fx- rem 1)))))
-      ((null seeds) (let ((sr (s/sort-i64s acc))) (list 'ok (cons sr (csv sr)) cmemo rem)))
+      ((null seeds) (let ((sr (s/sort-i64s acc))) (vec (cons sr (csv sr)) cmemo rem)))
       (t
        (let ((r1 (eps-one ep sp end-s (car seeds) cmemo rem)))
-         (if (eq (car r1) 'err) r1
-           (eps-union ep sp end-s (cdr seeds) (car (nth 1 r1)) (nth 2 r1) seen acc (nth 3 r1)))))))
+         (if (stringp r1) r1
+           (eps-union ep sp end-s (cdr seeds) (car (at r1 0)) (at r1 1) seen acc (at r1 2)))))))
 
   ;; Marks every element of xs in map seen.
-  (def- mark-all ((xs (list i64)) (seen any)) -> any
+  (def- mark-all ((xs (list any)) (seen any)) -> any
     (if (null xs) seen (mark-all (cdr xs) (put seen (car xs) t))))
 
   ;; Collects equivalence class ids 0..k-1 whose representative byte belongs to byte set bs.
@@ -460,14 +402,14 @@
 
   ;; Buckets all outgoing NFA moves of core set ss by class in one pass (in-place !vec bmap) under exact budget rem.
   (def- bucket-ss ((sp any) (ss (list i64)) (cids (list i64)) (tgt i64) (k i64) (reps i64-vec)
-                   (bm any) (bmap !vec) (touched (list i64)) (rem i64)) -> (list any)
+                   (bm any) (bmap !vec) (touched (list i64)) (rem i64)) -> (or str (vec any))
     (cond
-      ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
+      ((fx< rem 0) "DFA construction budget exceeded")
       ((not (null cids))
        (let* ((c (car cids)) (prev (at bmap c)))
          (bucket-ss sp ss (cdr cids) tgt k reps bm (put bmap c (cons tgt prev))
                     (if (null prev) (cons c touched) touched) (fx- rem 1))))
-      ((null ss) (list 'ok bmap touched bm rem))
+      ((null ss) (vec bmap touched bm rem))
       (t
        (let* ((u (car ss)) (edge (pvec-ref sp u)) (t0 (cdr edge)))
          (if (fx< t0 0)
@@ -478,7 +420,7 @@
                  (bucket-ss sp (cdr ss) cs t0 k reps bm bmap touched (if (null cs) (fx- rem 1) rem)))
                (let* ((bs (car edge)) (bk (bs-key bs)) (bh (has bmem bk))
                       (r0 (fx- rem (if bh 1 k))))
-                 (if (fx< r0 0) (list 'err "DFA construction budget exceeded")
+                 (if (fx< r0 0) "DFA construction budget exceeded"
                    (let* ((cs (if bh (get bmem bk) (bs-cids bs reps 0 k nil)))
                           (bm1 (cons (put um u cs) (if bh bmem (put bmem bk cs)))))
                      (bucket-ss sp (cdr ss) cs t0 k reps bm1 bmap touched (if (null cs) (fx- r0 1) r0))))))))))))
@@ -488,11 +430,11 @@
     (cond ((null xs) nil) ((fx= (car xs) x) t) ((fx> (car xs) x) nil) (t (mem-i x (cdr xs)))))
 
   ;; Powerset construction from NFA over K equivalence classes under deterministic work budget: (ok num-s tr acc) or (err msg).
-  (def- nfa->raw-dfa ((start i64) (end-s i64) (nb any) (k i64) (reps i64-vec)) -> (list any)
-    (let* ((ep (nth 1 nb)) (sp (nth 2 nb))
+  (def- nfa->raw-dfa ((start i64) (end-s i64) (nb (vec any)) (k i64) (reps i64-vec)) -> (or str (vec any))
+    (let* ((ep (at nb 1)) (sp (at nb 2))
            (r0 (eps-one ep sp end-s start (map) 500000)))
-      (if (eq (car r0) 'err) r0
-        (let* ((ck0 (nth 1 r0)) (s0 (car ck0)) (k0 (cdr ck0)) (cm0 (nth 2 r0)) (rem0 (nth 3 r0)))
+      (if (stringp r0) r0
+        (let* ((ck0 (at r0 0)) (s0 (car ck0)) (k0 (cdr ck0)) (cm0 (at r0 1)) (rem0 (at r0 2)))
           (powerset-bfs ep sp end-s k reps cm0 (cons (map) (map)) (list (cons 0 s0)) nil (put (map) k0 0)
                         (pvec-empty) (pvec-push (pvec-empty) (if (mem-i end-s s0) 1 0)) 1 rem0)))))
 
@@ -504,39 +446,39 @@
 
   ;; BFS loop for powerset construction (capped at 4096 raw states and exact deterministic step budget).
   (def- powerset-bfs ((ep any) (sp any) (end-s i64) (k i64) (reps i64-vec) (cmemo any) (bm any) (qf (list any))
-                      (qb (list any)) (idmap any) (tr-pv any) (acc-pv any) (nstates i64) (rem i64)) -> (list any)
+                      (qb (list any)) (idmap any) (tr-pv any) (acc-pv any) (nstates i64) (rem i64)) -> (or str (vec any))
     (cond
-      ((and (null qf) (null qb)) (list 'ok nstates tr-pv acc-pv))
+      ((and (null qf) (null qb)) (vec nstates tr-pv acc-pv))
       ((null qf) (powerset-bfs ep sp end-s k reps cmemo bm (reverse qb) nil idmap tr-pv acc-pv nstates rem))
-      ((fx> nstates 4096) (list 'err "DFA state explosion (> 4096 raw states)"))
-      ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
+      ((fx> nstates 4096) "DFA state explosion (> 4096 raw states)")
+      ((fx< rem 0) "DFA construction budget exceeded")
       (t
        (let* (((b0 !vec) (vec-make k nil))
               (bk (bucket-ss sp (cdr (car qf)) nil -1 k reps bm b0 nil (fx- rem (fx+ 1 (fxshr k 3))))))
-         (if (eq (car bk) 'err) bk
-           (let* ((bmap (nth 1 bk)) (touched (nth 2 bk)) (bm1 (nth 3 bk))
-                  (r (expand-buckets ep sp end-s (s/sort-i64s touched) bmap cmemo idmap qb acc-pv nstates nil (nth 4 bk))))
-             (if (eq (car r) 'err) r
-               (powerset-bfs ep sp end-s k reps (nth 1 r) bm1 (cdr qf) (nth 3 r) (nth 2 r)
-                             (pvec-push tr-pv (nth 6 r)) (nth 4 r) (nth 5 r) (nth 7 r)))))))))
+         (if (stringp bk) bk
+           (let* ((bmap (at bk 0)) (touched (at bk 1)) (bm1 (at bk 2))
+                  (r (expand-buckets ep sp end-s (s/sort-i64s touched) bmap cmemo idmap qb acc-pv nstates nil (at bk 3))))
+             (if (stringp r) r
+               (powerset-bfs ep sp end-s k reps (at r 0) bm1 (cdr qf) (at r 2) (at r 1)
+                             (pvec-push tr-pv (at r 5)) (at r 3) (at r 4) (at r 6)))))))))
 
   ;; Resolves non-empty class buckets cs into descending RLE runs under exact work budget rem.
   (def- expand-buckets ((ep any) (sp any) (end-s i64) (cs (list i64)) (bmap any) (cmemo any) (idmap any)
-                        (qb (list any)) (acc-pv any) (nstates i64) (runs (list any)) (rem i64)) -> (list any)
-    (if (null cs) (list 'ok cmemo idmap qb acc-pv nstates runs rem)
+                        (qb (list any)) (acc-pv any) (nstates i64) (runs (list any)) (rem i64)) -> (or str (vec any))
+    (if (null cs) (vec cmemo idmap qb acc-pv nstates runs rem)
       (let* ((c (car cs)) (mv (at bmap c))
              (er (if (null (cdr mv))
                    (eps-one ep sp end-s (car mv) cmemo rem)
                    (let (((s0 !map) (map))) (eps-union ep sp end-s mv nil cmemo s0 nil rem)))))
-        (if (eq (car er) 'err) er
-          (let* ((ck (nth 1 er)) (ns (car ck)) (nk (cdr ck)) (cm1 (nth 2 er))
-                 (rem2 (fx- (nth 3 er) (fx+ 1 (fxshr (len nk) 5)))))
-            (if (fx< rem2 0) (list 'err "DFA construction budget exceeded")
+        (if (stringp er) er
+          (let* ((ck (at er 0)) (ns (car ck)) (nk (cdr ck)) (cm1 (at er 1))
+                 (rem2 (fx- (at er 2) (fx+ 1 (fxshr (len nk) 5)))))
+            (if (fx< rem2 0) "DFA construction budget exceeded"
               (let ((ex (map-get-or idmap nk -1)))
                 (cond
                   ((fx>= ex 0)
                    (expand-buckets ep sp end-s (cdr cs) bmap cm1 idmap qb acc-pv nstates (add-run runs c ex) rem2))
-                  ((fx>= nstates 4096) (list 'err "DFA state explosion (> 4096 raw states)"))
+                  ((fx>= nstates 4096) "DFA state explosion (> 4096 raw states)")
                   (t
                    (expand-buckets ep sp end-s (cdr cs) bmap cm1 (put idmap nk nstates)
                                    (cons (cons nstates ns) qb) (pvec-push acc-pv (if (mem-i end-s ns) 1 0))
@@ -551,81 +493,83 @@
     (if (fx>= i n) out (pvec->i64v-go pv (fx+ i 1) n (put out i (pvec-ref pv i)))))
 
   ;; Seeds seen vector and affine BFS work-stack from accepting states acc-v[0..n), charging 1 budget unit per seed.
-  (def- rev-bfs-seed ((acc-v i64-vec) (i i64) (n i64) (seen !i64-vec) (stk !i64-vec) (sp i64) (rev any) (rem i64)) -> (list any)
-    (cond ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
+  (def- rev-bfs-seed ((acc-v i64-vec) (i i64) (n i64) (seen !i64-vec) (stk !i64-vec) (sp i64) (rev any) (rem i64))
+    -> (or str (vec any))
+    (cond ((fx< rem 0) "DFA construction budget exceeded")
           ((fx>= i n) (rev-bfs rev stk sp nil seen rem))
           ((fx= (i64-vec-ref acc-v i) 1)
            (rev-bfs-seed acc-v (fx+ i 1) n (put seen i 1) (put stk sp i) (fx+ sp 1) rev (fx- rem 1)))
           (t (rev-bfs-seed acc-v (fx+ i 1) n seen stk sp rev rem))))
 
   ;; Computes live-state vector (1 = reaches accept, 0 = dead) via reverse BFS over RLE runs under budget rem.
-  (def- live-states ((n i64) (tr-v vec) (acc-v i64-vec) (rem i64)) -> (list any)
+  (def- live-states ((n i64) (tr-v vec) (acc-v i64-vec) (rem i64)) -> (or str (vec any))
     (let* (((rev0 !vec) (vec-make n nil))
-           (rv (if (fx<= n 0) (list 'ok rev0 rem) (build-rev-adj n tr-v 0 (at tr-v 0) rev0 (fx- rem 1)))))
-      (if (eq (car rv) 'err) rv (rev-bfs-seed acc-v 0 n (i64-vec-make n 0) (i64-vec-make n 0) 0 (nth 1 rv) (nth 2 rv)))))
+           (rv (if (fx<= n 0) (vec rev0 rem) (build-rev-adj n tr-v 0 (at tr-v 0) rev0 (fx- rem 1)))))
+      (if (stringp rv) rv (rev-bfs-seed acc-v 0 n (i64-vec-make n 0) (i64-vec-make n 0) 0 (at rv 0) (at rv 1)))))
 
   ;; Builds reverse adjacency vector rev[tgt] -> list of src states from RLE runs under budget rem.
-  (def- build-rev-adj ((n i64) (tr-v vec) (s i64) (rs (list any)) (adj !vec) (rem i64)) -> (list any)
-    (cond ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
+  (def- build-rev-adj ((n i64) (tr-v vec) (s i64) (rs (list any)) (adj !vec) (rem i64)) -> (or str (vec any))
+    (cond ((fx< rem 0) "DFA construction budget exceeded")
           ((not (null rs))
            (let* ((t0 (cdr (car rs))) (prev (at adj t0)))
              (build-rev-adj n tr-v s (cdr rs) (if (and (pairp prev) (fx= (car prev) s)) adj (put adj t0 (cons s prev))) (fx- rem 1))))
-          ((fx>= (fx+ s 1) n) (list 'ok adj rem))
+          ((fx>= (fx+ s 1) n) (vec adj rem))
           (t (build-rev-adj n tr-v (fx+ s 1) (at tr-v (fx+ s 1)) adj (fx- rem 1)))))
 
   ;; Reverse BFS marking all states reachable backwards from accepting states (exact parent budget: 1/seed + 1/edge).
   ;; @opt-hot
-  (def- rev-bfs ((rev vec) (stk !i64-vec) (sp i64) (es (list i64)) (seen !i64-vec) (rem i64)) -> (list any)
-    (cond ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
+  (def- rev-bfs ((rev vec) (stk !i64-vec) (sp i64) (es (list i64)) (seen !i64-vec) (rem i64)) -> (or str (vec any))
+    (cond ((fx< rem 0) "DFA construction budget exceeded")
           ((pairp es)
            (let ((v (car es)))
              (if (fx= (i64-vec-ref seen v) 0)
                (rev-bfs rev (put stk sp v) (fx+ sp 1) (cdr es) (put seen v 1) (fx- rem 1))
                (rev-bfs rev stk sp (cdr es) seen (fx- rem 1)))))
           ((fx> sp 0) (let* ((sp1 (fx- sp 1)) (u (i64-vec-ref stk sp1))) (rev-bfs rev stk sp1 (at rev u) seen rem)))
-          (t (list 'ok seen rem))))
+          (t (vec seen rem))))
 
   ;; Minimizes live states via Moore partition refinement over RLE runs under budget rem, remapping start 0 to 0.
-  (def- minimize-dfa ((n i64) (k i64) (tr-v vec) (acc-v i64-vec) (live i64-vec) (rem i64)) -> (list any)
-    (let* ((ip (init-part 0 n live acc-v (i64-vec-make n -1) nil 0 0)) (live-ids (nth 1 ip))
-           (rf (refine-part n live-ids tr-v (nth 0 ip) (nth 2 ip) (nth 3 ip) rem)))
-      (if (eq (car rf) 'err) rf
-        (let* ((fin-grp (nth 1 rf)) (g0 (i64-vec-ref fin-grp 0))
+  (def- minimize-dfa ((n i64) (k i64) (tr-v vec) (acc-v i64-vec) (live i64-vec) (rem i64)) -> (or str (vec any))
+    (let* ((ip (init-part 0 n live acc-v (i64-vec-make n -1) nil 0 0)) (live-ids (at ip 1))
+           (rf (refine-part n live-ids tr-v (at ip 0) (at ip 2) (at ip 3) rem)))
+      (if (stringp rf) rf
+        (let* ((fin-grp (at rf 0)) (g0 (i64-vec-ref fin-grp 0))
                (remap (order-groups live-ids fin-grp (put (i64-vec-make (_cu/imax n 2) -1) g0 0) 1))
-               (m (nth 0 remap)) (g2id (nth 1 remap))
+               (m (at remap 0)) (g2id (at remap 1))
                (reps-v (group-reps-v live-ids fin-grp g2id (i64-vec-make m -1))))
-          (list 'ok m (build-min-tr m k tr-v fin-grp g2id reps-v 0 (pvec-empty))
+          (vec m (build-min-tr m k tr-v fin-grp g2id reps-v 0 (pvec-empty))
                 (build-min-acc m acc-v reps-v 0 (i64-vec-make m 0)))))))
 
   ;; Builds initial partition vector (-1 = dead, 0/1 = accept), ascending live-ids, multi-group flags, and group count.
-  (def- init-part ((i i64) (n i64) (live i64-vec) (acc-v i64-vec) (grp !i64-vec) (ids (list i64)) (c0 i64) (c1 i64)) -> (list any)
+  (def- init-part ((i i64) (n i64) (live i64-vec) (acc-v i64-vec) (grp !i64-vec) (ids (list i64)) (c0 i64) (c1 i64)) -> (vec any)
     (cond ((fx>= i n)
            (let (((m0 !i64-vec) (put (put (i64-vec-make (_cu/imax n 2) 0) 0 (if (fx> c0 1) 1 0)) 1 (if (fx> c1 1) 1 0))))
-             (list grp (reverse ids) m0 (fx+ (if (fx> c0 0) 1 0) (if (fx> c1 0) 1 0)))))
+             (vec grp (reverse ids) m0 (fx+ (if (fx> c0 0) 1 0) (if (fx> c1 0) 1 0)))))
           ((fx= (i64-vec-ref live i) 0) (init-part (fx+ i 1) n live acc-v grp ids c0 c1))
           (t (let ((a (i64-vec-ref acc-v i)))
                (init-part (fx+ i 1) n live acc-v (put grp i a) (cons i ids)
                           (if (fx= a 0) (fx+ c0 1) c0) (if (fx= a 1) (fx+ c1 1) c1))))))
 
   ;; Refines partition until group count stabilizes under exact RLE work budget rem.
-  (def- refine-part ((n i64) (ids (list i64)) (tr-v vec) (grp i64-vec) (multi i64-vec) (prev-nc i64) (rem i64)) -> (list any)
+  (def- refine-part ((n i64) (ids (list i64)) (tr-v vec) (grp i64-vec) (multi i64-vec) (prev-nc i64) (rem i64))
+    -> (or str (vec any))
     (let ((rem0 (fx- rem (fx+ 1 (fxshr n 4)))))
-      (if (fx< rem0 0) (list 'err "DFA construction budget exceeded")
+      (if (fx< rem0 0) "DFA construction budget exceeded"
         (let ((res (split-step ids tr-v grp multi (map) (i64-vec-make n -1) (i64-vec-make n 0) 0 rem0)))
-          (cond ((eq (car res) 'err) res)
-                ((fx= (nth 3 res) prev-nc) (list 'ok grp))
-                (t (refine-part n ids tr-v (nth 1 res) (nth 2 res) (nth 3 res) (nth 4 res))))))))
+          (cond ((stringp res) res)
+                ((fx= (at res 2) prev-nc) (vec grp))
+                (t (refine-part n ids tr-v (at res 0) (at res 1) (at res 2) (at res 3))))))))
 
   ;; One Moore refinement pass assigning new group ids by coalesced RLE signature under exact work budget rem.
   (def- split-step ((ids (list i64)) (tr-v vec) (grp i64-vec) (multi i64-vec) (sig2g !map)
-                    (ngrp !i64-vec) (nmulti !i64-vec) (nc i64) (rem i64)) -> (list any)
-    (cond ((fx< rem 0) (list 'err "DFA construction budget exceeded"))
-          ((null ids) (list 'ok ngrp nmulti nc rem))
+                    (ngrp !i64-vec) (nmulti !i64-vec) (nc i64) (rem i64)) -> (or str (vec any))
+    (cond ((fx< rem 0) "DFA construction budget exceeded")
+          ((null ids) (vec ngrp nmulti nc rem))
           (t (let* ((s (car ids)) (g (i64-vec-ref grp s)))
                (if (fx= (i64-vec-ref multi g) 0)
                  (split-step (cdr ids) tr-v grp multi sig2g (put ngrp s nc) nmulti (fx+ nc 1) (fx- rem 1))
                  (let* ((rs (at tr-v s)) (rem1 (fx- rem (fx+ 1 (length rs)))))
-                   (if (fx< rem1 0) (list 'err "DFA construction budget exceeded")
+                   (if (fx< rem1 0) "DFA construction budget exceeded"
                      (let* ((sig (cat (str g) "|" (state-sig-go rs grp -1 -1 -1 nil))) (ex (map-get-or sig2g sig -1)))
                        (if (fx>= ex 0)
                          (split-step (cdr ids) tr-v grp multi sig2g (put ngrp s ex) (put nmulti ex 1) nc rem1)
@@ -644,8 +588,8 @@
 
   ;; Assigns contiguous new ids 0..m-1 into flat i64-vec g2id with start group fixed to 0.
   ;; @opt-hot
-  (def- order-groups ((ids (list i64)) (grp i64-vec) (g2id !i64-vec) (nxt i64)) -> (list any)
-    (if (null ids) (list nxt g2id)
+  (def- order-groups ((ids (list i64)) (grp i64-vec) (g2id !i64-vec) (nxt i64)) -> (vec any)
+    (if (null ids) (vec nxt g2id)
       (let ((g (i64-vec-ref grp (car ids))))
         (if (fx>= (i64-vec-ref g2id g) 0) (order-groups (cdr ids) grp g2id nxt)
           (order-groups (cdr ids) grp (put g2id g nxt) (fx+ nxt 1))))))
@@ -697,15 +641,10 @@
       (let ((tag (car ast)))
         (cond
           ((or (eq tag 'eps) (eq tag 'cs)) (fx- rem 2))
-          ((eq tag 'star) (ast-nfa-budget (nth 1 ast) (fx- rem 2)))
-          ((eq tag 'cat)
-           (let ((r1 (ast-nfa-budget (nth 1 ast) rem)))
-             (if (fx< r1 0) -1 (ast-nfa-budget (nth 2 ast) r1))))
-          ((eq tag 'alt)
-           (let ((r1 (ast-nfa-budget (nth 1 ast) (fx- rem 2))))
-             (if (fx< r1 0) -1 (ast-nfa-budget (nth 2 ast) r1))))
           ((eq tag 'optseq) (ast-nfa-budget-optseq (nth 1 ast) (fx- rem 3)))
-          (t rem)))))
+          (t
+           (let ((r1 (ast-nfa-budget (nth 1 ast) (if (eq tag 'cat) rem (fx- rem 2)))))
+             (if (or (eq tag 'star) (fx< r1 0)) r1 (ast-nfa-budget (nth 2 ast) r1))))))))
 
   ;; Decrements NFA state budget across optseq field items (4 overhead states + kv cost per field).
   (def- ast-nfa-budget-optseq ((items (list any)) (rem i64)) -> i64
@@ -720,21 +659,21 @@
       (let* ((bsmap (collect-bs ast (map)))
              (bss (map-vals bsmap (map-keys bsmap) nil))
              (cls (build-classes bss))
-             (k (nth 0 cls)) (b2c (nth 1 cls)) (reps (nth 2 cls))
-             (nf (ast->nfa ast (list 0 (pvec-empty) (pvec-empty))))
-             (raw (nfa->raw-dfa (nth 0 nf) (nth 1 nf) (nth 2 nf) k reps)))
-        (if (eq (car raw) 'err) (cons 'err (nth 1 raw))
-          (let* ((nr (nth 1 raw))
-                 (tr-v (pvec->vec-go (nth 2 raw) 0 nr (vec-make nr nil)))
-                 (acc-v (pvec->i64v-go (nth 3 raw) 0 nr (i64-vec-make nr 0)))
+             (k (at cls 0)) (b2c (at cls 1)) (reps (at cls 2))
+             (nf (ast->nfa ast (vec 0 (pvec-empty) (pvec-empty))))
+             (raw (nfa->raw-dfa (at nf 0) (at nf 1) (at nf 2) k reps)))
+        (if (stringp raw) (cons 'err raw)
+          (let* ((nr (at raw 0))
+                 (tr-v (pvec->vec-go (at raw 1) 0 nr (vec-make nr nil)))
+                 (acc-v (pvec->i64v-go (at raw 2) 0 nr (i64-vec-make nr 0)))
                  (lr (live-states nr tr-v acc-v 500000)))
-            (cond ((eq (car lr) 'err) (cons 'err (nth 1 lr)))
-                  ((fx= (i64-vec-ref (nth 1 lr) 0) 0) (cons 'err "regex matches empty language (no accepting path)"))
-                  (t (let ((mn (minimize-dfa nr k tr-v acc-v (nth 1 lr) (nth 2 lr))))
-                       (if (eq (car mn) 'err) (cons 'err (nth 1 mn))
-                         (let ((m (nth 1 mn)))
-                           (cons 'ok (map 'num-states m 'start 0 'accept (nth 3 mn)
-                                          'trans (expand-byte-trans m (nth 2 mn) b2c) 'k k 'b2c b2c))))))))))))
+            (cond ((stringp lr) (cons 'err lr))
+                  ((fx= (i64-vec-ref (at lr 0) 0) 0) (cons 'err "regex matches empty language (no accepting path)"))
+                  (t (let ((mn (minimize-dfa nr k tr-v acc-v (at lr 0) (at lr 1))))
+                       (if (stringp mn) (cons 'err mn)
+                         (let ((m (at mn 0)))
+                           (cons 'ok (map 'num-states m 'start 0 'accept (at mn 2)
+                                          'trans (expand-byte-trans m (at mn 1) b2c) 'k k 'b2c b2c))))))))))))
 
   ;; Compiles a regex string into a minimized live byte-level DFA: (ok . dfa) or (err . msg).
   (def sd-compile-regex ((pattern str)) -> (pair sym any)
@@ -791,33 +730,29 @@
   (def- vec->list ((x any) (i i64) (n i64) (acc (list any))) -> (list any)
     (if (fx>= i n) (reverse acc) (vec->list x (fx+ i 1) n (cons (at x i) acc))))
 
-  ;; Strips leading ^ and unescaped trailing $ from an embedded string pattern.
-  (def- strip-anchors ((p str)) -> str
-    (let* ((n (len p))
-           (a (if (and (fx> n 0) (fx= (byte p 0) 94)) 1 0))
-           (b (if (trailing-anchor-dollar-p p a n) (fx- n 1) n)))
-      (sub p a b)))
+  ;; Reads the optional non-negative integer schema bound key of sc (integral f64 allowed, BigInts and values > max-cap
+  ;; rejected): the bound, dflt when absent, or an error message naming "kind key".
+  (def- schema-bound ((sc any) (kind str) (key str) (max-cap i64) (dflt i64)) -> (or i64 str)
+    (if (not (has sc key)) dflt
+      (let* ((v (get sc key))
+             (iv (cond ((f64p v)
+                        (cond ((or (not (f64= (f64- v v) 0.0)) (f64< v 0.0)) -1)
+                              ((f64> v (f64 max-cap)) -2)
+                              (t (let ((n (int v))) (if (f64= (f64 n) v) n -1)))))
+                       ((or (not (numberp v)) (< v 0)) -1)
+                       ((> v max-cap) -2)
+                       (t (int v)))))
+        (cond ((fx>= iv 0) iv)
+              ((fx= iv -1) (cat kind " " key " must be a non-negative integer"))
+              (t (cat kind " " key " exceeds " (str max-cap) " limit"))))))
 
-  ;; Validates a non-negative integer schema bound (accepts integral f64, rejects BigInts/values > max-cap).
-  (def- parse-schema-bound ((v any) (max-cap i64) (label str)) -> (pair sym any)
-    (cond
-      ((f64p v)
-       (cond
-         ((or (not (f64= v v)) (not (f64= (f64- v v) 0.0)) (f64< v 0.0))
-          (cons 'err (cat label " must be a non-negative integer")))
-         ((f64> v (f64 max-cap))
-          (cons 'err (cat label " exceeds " (str max-cap) " limit")))
-         (t
-          (let ((iv (int v)))
-            (if (f64= (f64 iv) v)
-              (cons 'ok iv)
-              (cons 'err (cat label " must be a non-negative integer")))))))
-      ((numberp v)
-       (cond
-         ((< v 0) (cons 'err (cat label " must be a non-negative integer")))
-         ((> v max-cap) (cons 'err (cat label " exceeds " (str max-cap) " limit")))
-         (t (cons 'ok (int v)))))
-      (t (cons 'err (cat label " must be a non-negative integer")))))
+  ;; The numeric schema minimum as f64, or -1.0 when absent, non-numeric or non-finite.
+  (def- schema-min ((sc any)) -> f64
+    (let ((mn (get sc "minimum")))
+      (if (or (f64p mn) (numberp mn)) (let ((x (f64 mn))) (if (f64= (f64- x x) 0.0) x -1.0)) -1.0)))
+
+  ;; Joins reversed regex branches as "(r1|r2|...)".
+  (def- alt-group ((rev (list str))) -> str (cat "(" (string-join (reverse rev) "|") ")"))
 
   ;; Compiles a JSON Schema map node into a bounded regex string (<= 64 KiB, depth <= 64): (ok . regex) or (err . msg).
   (def- schema-node->re ((sc any) (depth i64)) -> (pair sym any)
@@ -830,40 +765,33 @@
       ((not (null (get sc "enum")))
        (let ((es (to-list (get sc "enum"))))
          (if (null es) (cons 'err "empty enum") (enum-re es nil 2))))
-      ((not (null (get sc "oneOf")))
-       (compile-alt-schemas (to-list (get sc "oneOf")) (fx+ depth 1) nil 2))
-      ((not (null (get sc "anyOf")))
-       (compile-alt-schemas (to-list (get sc "anyOf")) (fx+ depth 1) nil 2))
+      ((not (null (schema-alts sc))) (compile-alt-schemas (to-list (schema-alts sc)) (fx+ depth 1) nil 2))
       (t
        (let ((ty (map-get-or sc "type" "")))
          (cond
            ((equal ty "null") (cons 'ok "null"))
            ((equal ty "boolean") (cons 'ok "(true|false)"))
            ((equal ty "integer")
-            (let ((mn (get sc "minimum")))
-              (cons 'ok (cond ((not (or (and (f64p mn) (f64= (f64- mn mn) 0.0))
-                                        (and (numberp mn) (f64= (f64- (f64 mn) (f64 mn)) 0.0)))) "-?(0|[1-9][0-9]{0,9})")
-                              ((not (f64< (f64 mn) 100.0)) "[1-9][0-9]{2,9}")
-                              ((not (f64< (f64 mn) 10.0)) "[1-9][0-9]{1,9}")
-                              ((not (f64< (f64 mn) 1.0)) "[1-9][0-9]{0,9}")
-                              ((not (f64< (f64 mn) 0.0)) "(0|[1-9][0-9]{0,9})")
-                              (t "-?(0|[1-9][0-9]{0,9})")))))
+            (let ((mn (schema-min sc)))
+              (cons 'ok (cond ((f64< mn 0.0) "-?(0|[1-9][0-9]{0,9})")
+                              ((f64< mn 1.0) "(0|[1-9][0-9]{0,9})")
+                              ((f64< mn 10.0) "[1-9][0-9]{0,9}")
+                              ((f64< mn 100.0) "[1-9][0-9]{1,9}")
+                              (t "[1-9][0-9]{2,9}")))))
            ((equal ty "number")
-            (let ((mn (get sc "minimum")))
-              (cons 'ok (if (and (or (and (f64p mn) (f64= (f64- mn mn) 0.0))
-                                     (and (numberp mn) (f64= (f64- (f64 mn) (f64 mn)) 0.0)))
-                                 (not (f64< (f64 mn) 0.0)))
-                          "(0|[1-9][0-9]{0,9})(\\.[0-9]{1,4})?"
-                          "-?(0|[1-9][0-9]{0,9})(\\.[0-9]{1,4})?"))))
+            (cons 'ok (cat (if (f64< (schema-min sc) 0.0) "-?" "") "(0|[1-9][0-9]{0,9})(\\.[0-9]{1,4})?")))
            ((equal ty "string") (string-schema->re sc))
            ((equal ty "array") (array-schema->re sc (fx+ depth 1)))
            ((equal ty "object") (object-schema->re sc (fx+ depth 1)))
            (t (cons 'err (cat "unsupported JSON schema type: " (str ty)))))))))
 
+  ;; The oneOf, else anyOf, branch array of a schema node, or nil.
+  (def- schema-alts ((sc any)) -> any (let ((one (get sc "oneOf"))) (if (null one) (get sc "anyOf") one)))
+
   ;; Joins JSON-encoded enum values with '|', enforcing the 64 KiB regex cap before concatenating.
   (def- enum-re ((es (list any)) (acc (list str)) (used i64)) -> (pair sym any)
     (if (null es)
-      (cons 'ok (cat "(" (string-join (reverse acc) "|") ")"))
+      (cons 'ok (alt-group acc))
       (let* ((s0 (re-escape (j/encode (car es))))
              (u1 (fx+ used (fx+ (len s0) (if (null acc) 0 1)))))
         (if (fx> u1 65536)
@@ -873,7 +801,7 @@
   ;; Compiles oneOf / anyOf branch list into "(r1|r2|...)", enforcing the 64 KiB regex cap.
   (def- compile-alt-schemas ((bs (list any)) (depth i64) (acc (list str)) (used i64)) -> (pair sym any)
     (if (null bs)
-      (if (null acc) (cons 'err "empty oneOf/anyOf") (cons 'ok (cat "(" (string-join (reverse acc) "|") ")")))
+      (if (null acc) (cons 'err "empty oneOf/anyOf") (cons 'ok (alt-group acc)))
       (let ((r (schema-node->re (car bs) depth)))
         (if (eq (car r) 'err)
           r
@@ -889,62 +817,52 @@
         (if (fx> (len pat) 65536)
           (cons 'err "schema pattern exceeds 64 KiB limit")
           (cons 'ok (cat "\"(" (strip-anchors pat) ")\"")))
-        (let* ((has-mn (has sc "minLength"))
-               (has-mx (has sc "maxLength"))
-               (mn-r (if has-mn (parse-schema-bound (get sc "minLength") 64 "string minLength") (cons 'ok -1)))
-               (mx-r (if has-mx (parse-schema-bound (get sc "maxLength") 64 "string maxLength") (cons 'ok -1))))
+        (let* ((lo0 (schema-bound sc "string" "minLength" 64 -1)) (hi (schema-bound sc "string" "maxLength" 64 -1)))
           (cond
-            ((eq (car mn-r) 'err) mn-r)
-            ((eq (car mx-r) 'err) mx-r)
+            ((stringp lo0) (cons 'err lo0))
+            ((stringp hi) (cons 'err hi))
             (t
-             (let* ((hi (if has-mx (cdr mx-r) -1))
-                    (lo (cond (has-mn (cdr mn-r)) ((and has-mx (fx= hi 0)) 0) (t 1))))
+             (let ((lo (cond ((fx>= lo0 0) lo0) ((fx= hi 0) 0) (t 1))))
                (cond
-                 ((and has-mx (fx> lo hi)) (cons 'err "string minLength exceeds maxLength"))
-                 ((and has-mx (fx= hi 0)) (cons 'ok "\"\""))
+                 ((and (fx>= hi 0) (fx> lo hi)) (cons 'err "string minLength exceeds maxLength"))
+                 ((fx= hi 0) (cons 'ok "\"\""))
                  (t
-                  (let* ((body "[ !#-\\[\\]-~]")
-                         (q (cond (has-mx (cat "{" (str lo) "," (str hi) "}"))
-                                  ((fx<= lo 0) "*")
-                                  ((fx= lo 1) "+")
-                                  (t (cat "{" (str lo) ",}")))))
-                    (cons 'ok (cat "\"" body q "\""))))))))))))
+                  (cons 'ok (cat "\"[ !#-\\[\\]-~]"
+                                 (cond ((fx>= hi 0) (cat "{" (str lo) "," (str hi) "}"))
+                                       ((fx= lo 0) "*")
+                                       ((fx= lo 1) "+")
+                                       (t (cat "{" (str lo) ",}")))
+                                 "\"")))))))))))
 
-  ;; Validates array minItems/maxItems bounds: returns (list 'ok lo hi) or (list 'err msg).
-  (def- parse-array-bounds ((sc any)) -> (list any)
-    (let* ((has-mn (has sc "minItems"))
-           (has-mx (has sc "maxItems"))
-           (mn-r (if has-mn (parse-schema-bound (get sc "minItems") 64 "array minItems") (cons 'ok 0)))
-           (mx-r (if has-mx (parse-schema-bound (get sc "maxItems") 1000000 "array maxItems") (cons 'ok -1))))
+  ;; Validates array minItems/maxItems into (lo . hi), hi = -1 when unbounded, or an error message.
+  (def- parse-array-bounds ((sc any)) -> (or str (pair i64 i64))
+    (let ((lo (schema-bound sc "array" "minItems" 64 0)) (hi (schema-bound sc "array" "maxItems" 1000000 -1)))
       (cond
-        ((eq (car mn-r) 'err) (list 'err (cdr mn-r)))
-        ((eq (car mx-r) 'err) (list 'err (cdr mx-r)))
-        (t
-         (let ((lo (cdr mn-r)) (hi-raw (cdr mx-r)))
-           (if (and has-mx (fx> lo hi-raw))
-             (list 'err "array minItems exceeds maxItems")
-             (let ((hi (if has-mx (if (fx> lo 16) (_cu/imin 64 hi-raw) (_cu/imin 16 hi-raw)) -1)))
-               (list 'ok lo hi))))))))
+        ((stringp lo) lo)
+        ((stringp hi) hi)
+        ((fx< hi 0) (cons lo -1))
+        ((fx> lo hi) "array minItems exceeds maxItems")
+        (t (cons lo (_cu/imin (if (fx> lo 16) 64 16) hi))))))
 
   ;; Compiles array schema with typed items and optional minItems/maxItems, enforcing the 64 KiB cap.
   (def- array-schema->re ((sc any) (depth i64)) -> (pair sym any)
-    (let ((br (parse-array-bounds sc)))
-      (if (eq (car br) 'err)
-        (cons 'err (nth 1 br))
-        (let* ((it (get sc "items"))
-               (ir (if (null it) (cons 'err "array schema missing items") (schema-node->re it depth))))
-          (if (eq (car ir) 'err)
-            ir
-            (let* ((ire (cdr ir)) (ilen (len ire)) (lo (nth 1 br)) (hi (nth 2 br))
-                   (mult (if (and (fx>= lo 2) (fx< hi 0)) 3 2)))
-              (cond
-                ((fx= hi 0) (cons 'ok "\\[\\]"))
-                ((fx> (fx+ (fx* mult ilen) 28) 65536) (cons 'err "schema regex exceeds 64 KiB limit"))
-                ((and (fx= lo 0) (fx< hi 0)) (cons 'ok (cat "\\[(|" ire "(, " ire ")*)\\]")))
-                ((and (fx>= lo 1) (fx< hi 0))
-                 (cons 'ok (cat "\\[" ire (if (fx= lo 1) "" (cat "(, " ire "){" (str (fx- lo 1)) "}")) "(, " ire ")*\\]")))
-                ((fx= lo 0) (cons 'ok (cat "\\[(|" ire "(, " ire "){0," (str (fx- hi 1)) "})\\]")))
-                (t (cons 'ok (cat "\\[" ire "(, " ire "){" (str (fx- lo 1)) "," (str (fx- hi 1)) "}\\]"))))))))))
+    (let ((br (parse-array-bounds sc)) (it (get sc "items")))
+      (if (stringp br)
+        (cons 'err br)
+        (let ((ir (if (null it) (cons 'err "array schema missing items") (schema-node->re it depth)))
+              (lo (car br)) (hi (cdr br)))
+          (cond
+            ((eq (car ir) 'err) ir)
+            ((fx= hi 0) (cons 'ok "\\[\\]"))
+            ((fx> (fx+ (fx* (if (and (fx>= lo 2) (fx< hi 0)) 3 2) (len (cdr ir))) 28) 65536)
+             (cons 'err "schema regex exceeds 64 KiB limit"))
+            (t
+             (let* ((ire (cdr ir)) (opt (fx= lo 0)) (op (if opt "\\[(|" "\\[")) (n0 (if opt 0 (fx- lo 1))))
+               (cons 'ok (cond
+                           ((fx>= hi 0)
+                            (cat op ire "(, " ire "){" (str n0) "," (str (fx- hi 1)) (if opt "})\\]" "}\\]")))
+                           ((fx< lo 2) (cat op ire "(, " ire (if opt ")*)\\]" ")*\\]")))
+                           (t (cat op ire "(, " ire "){" (str n0) "}(, " ire ")*\\]")))))))))))
 
   ;; Removes duplicate keys from ks preserving first occurrence order.
   (def- dedup-keys ((ks (list any)) (seen any) (acc (list any))) -> (list any)
@@ -956,27 +874,23 @@
           (dedup-keys (cdr ks) (put seen k t) (cons k acc))))))
 
   ;; Extracts deduplicated ordered property keys and required-key set for an object schema.
-  (def- obj-keys-and-rset ((sc any) (props any)) -> (pair (list any) any)
+  (def- obj-keys-and-rset ((sc any) (props any)) -> (values (list any) any)
     (let* ((reqs (dedup-keys (to-list (get sc "required")) (map) nil))
-           (rset (list->set reqs (map)))
+           (rset (mark-all reqs (map)))
            (pord (dedup-keys (to-list (get sc "propertyOrder")) (map) nil))
            (keys (if (not (null pord)) pord (append reqs (filter-not-in (map-keys props) rset nil)))))
-      (cons keys rset)))
+      (values keys rset)))
 
   ;; Compiles object schema with ordered required + optional typed fields into a bounded regex (<= 64 KiB).
   (def- object-schema->re ((sc any) (depth i64)) -> (pair sym any)
     (let ((props (get sc "properties")))
       (if (not (mapp props))
         (cons 'err "object schema missing properties map")
-        (let* ((kr (obj-keys-and-rset sc props))
-               (kvs (compile-obj-kv-list (car kr) props (cdr kr) depth nil 4)))
-          (if (eq (car kvs) 'err) kvs
-            (let ((hd (compile-obj-head (cdr kvs) nil 6)))
-              (if (eq (car hd) 'err) hd (cons 'ok (cat "\\{" (cdr hd) "\\}")))))))))
-
-  ;; Marks every string in xs inside a map set.
-  (def- list->set ((xs (list any)) (m any)) -> any
-    (if (null xs) m (list->set (cdr xs) (put m (car xs) t))))
+        (bind (keys rset) (obj-keys-and-rset sc props)
+          (let ((kvs (compile-obj-kv-list keys props rset depth nil 4)))
+            (if (eq (car kvs) 'err) kvs
+              (let ((hd (compile-obj-head (cdr kvs) nil 6)))
+                (if (eq (car hd) 'err) hd (cons 'ok (cat "\\{" (cdr hd) "\\}"))))))))))
 
   ;; Filters out keys already present in rset.
   (def- filter-not-in ((xs (list str)) (rset any) (acc (list str))) -> (list str)
@@ -1005,7 +919,7 @@
   ;; Emits exact prefix-branching regex for leading optional fields, aborting before exceeding 64 KiB.
   (def- compile-obj-head ((items (list any)) (branches (list str)) (used i64)) -> (pair sym any)
     (if (null items)
-      (cons 'ok (if (null branches) "" (cat "(" (string-join (reverse (cons "" branches)) "|") ")")))
+      (cons 'ok (if (null branches) "" (alt-group (cons "" branches))))
       (let* ((it (car items)) (is-req (car it)) (kv (cdr it)) (u0 (fx+ used (fx+ (len kv) 1))))
         (if (fx> u0 65536) (cons 'err "schema regex exceeds 64 KiB limit")
           (let ((tr (compile-obj-tail (cdr items) nil u0 65536)))
@@ -1014,7 +928,7 @@
                 (cond
                   ((fx> u1 65536) (cons 'err "schema regex exceeds 64 KiB limit"))
                   (is-req
-                   (cons 'ok (if (null branches) branch (cat "(" (string-join (reverse (cons branch branches)) "|") ")"))))
+                   (cons 'ok (if (null branches) branch (alt-group (cons branch branches)))))
                   (t (compile-obj-head (cdr items) (cons branch branches) u1))))))))))
 
   ;; Builds a balanced literal byte-sequence AST directly from raw string s.
@@ -1026,25 +940,25 @@
     (if (fx>= i n) (fold-bin-bal 'cat (reverse acc))
       (lit-str->ast-go s (fx+ i 1) n (cons (list 'cs (bs-single (byte s i))) acc))))
 
-  ;; Compiles a leaf JSON Schema node via schema-node->re + parse-regex under NFA state budget.
-  (def- leaf-schema->ast ((sc any) (budget i64) (depth i64)) -> (list any)
-    (let ((rr (schema-node->re sc depth)))
-      (if (eq (car rr) 'err) (list 'err (cdr rr))
-        (let ((pr (parse-regex (cdr rr))))
-          (if (eq (car pr) 'err) (list 'err (cdr pr))
-            (let ((rem1 (ast-nfa-budget (cdr pr) budget)))
-              (if (fx< rem1 0) (list 'err "schema NFA state limit exceeded (> 8192 states)")
-                (list 'ok (cdr pr) (fx- budget rem1)))))))))
+  ;; Compiles a leaf JSON Schema node via schema-node->re + parse-regex under NFA state budget. Like the other *->ast
+  ;; steps below it returns (ast . states-used), or an error message string.
+  (def- leaf-schema->ast ((sc any) (budget i64) (depth i64)) -> (or str (pair any i64))
+    (let* ((rr (schema-node->re sc depth)) (pr (if (eq (car rr) 'err) rr (parse-regex (cdr rr)))))
+      (if (eq (car pr) 'err) (str (cdr pr)) (fit-budget (cdr pr) budget))))
 
-  ;; Compiles a JSON Schema map node directly to an AST (linear optseq objects, depth <= 64): (ok ast used) or (err msg).
-  (def- schema-node->ast ((sc any) (budget i64) (depth i64)) -> (list any)
+  ;; Charges ast against budget: (ast . states-used), or the state limit error.
+  (def- fit-budget ((ast any) (budget i64)) -> (or str (pair any i64))
+    (let ((rem (ast-nfa-budget ast budget)))
+      (if (fx< rem 0) "schema NFA state limit exceeded (> 8192 states)" (cons ast (fx- budget rem)))))
+
+  ;; Compiles a JSON Schema map node directly to an AST (linear optseq objects, depth <= 64).
+  (def- schema-node->ast ((sc any) (budget i64) (depth i64)) -> (or str (pair any i64))
     (cond
-      ((fx> depth 64) (list 'err "schema nesting depth exceeded (> 64)"))
-      ((fx<= budget 0) (list 'err "schema NFA state limit exceeded (> 8192 states)"))
-      ((not (mapp sc)) (list 'err "JSON schema node must be a map/object"))
+      ((fx> depth 64) "schema nesting depth exceeded (> 64)")
+      ((fx<= budget 0) "schema NFA state limit exceeded (> 8192 states)")
+      ((not (mapp sc)) "JSON schema node must be a map/object")
       ((or (has sc "const") (not (null (get sc "enum")))) (leaf-schema->ast sc budget depth))
-      ((not (null (get sc "oneOf"))) (compile-alt-asts (to-list (get sc "oneOf")) budget (fx+ depth 1) nil 0))
-      ((not (null (get sc "anyOf"))) (compile-alt-asts (to-list (get sc "anyOf")) budget (fx+ depth 1) nil 0))
+      ((not (null (schema-alts sc))) (compile-alt-asts (to-list (schema-alts sc)) budget (fx+ depth 1) nil 0))
       (t
        (let ((ty (map-get-or sc "type" "")))
          (cond ((equal ty "object") (object-schema->ast sc budget (fx+ depth 1)))
@@ -1052,76 +966,66 @@
                (t (leaf-schema->ast sc budget depth)))))))
 
   ;; Compiles oneOf / anyOf branches into a balanced 'alt AST under NFA state budget.
-  (def- compile-alt-asts ((bs (list any)) (rem i64) (depth i64) (acc (list any)) (used i64)) -> (list any)
+  (def- compile-alt-asts ((bs (list any)) (rem i64) (depth i64) (acc (list any)) (used i64)) -> (or str (pair any i64))
     (if (null bs)
-      (if (null acc) (list 'err "empty oneOf/anyOf") (list 'ok (fold-bin-bal 'alt (reverse acc)) used))
-      (let* ((ov (if (null acc) 0 2)) (rem0 (fx- rem ov)))
-        (if (fx<= rem0 0) (list 'err "schema NFA state limit exceeded (> 8192 states)")
-          (let ((r (schema-node->ast (car bs) rem0 depth)))
-            (if (eq (car r) 'err) r
-              (compile-alt-asts (cdr bs) (fx- rem0 (nth 2 r)) depth (cons (nth 1 r) acc) (fx+ used (fx+ ov (nth 2 r))))))))))
+      (if (null acc) "empty oneOf/anyOf" (cons (fold-bin-bal 'alt (reverse acc)) used))
+      (let* ((ov (if (null acc) 0 2)) (rem0 (fx- rem ov))
+             (r (if (fx<= rem0 0) "schema NFA state limit exceeded (> 8192 states)"
+                  (schema-node->ast (car bs) rem0 depth))))
+        (if (stringp r) r
+          (compile-alt-asts (cdr bs) (fx- rem0 (cdr r)) depth (cons (car r) acc) (fx+ used (fx+ ov (cdr r))))))))
 
   ;; Compiles an object schema linearly into a shared-continuation (optseq ...) AST under NFA state budget.
-  (def- object-schema->ast ((sc any) (budget i64) (depth i64)) -> (list any)
+  (def- object-schema->ast ((sc any) (budget i64) (depth i64)) -> (or str (pair any i64))
     (let ((props (get sc "properties")))
       (cond
-        ((not (mapp props)) (list 'err "object schema missing properties map"))
-        ((fx< budget 7) (list 'err "schema NFA state limit exceeded (> 8192 states)"))
+        ((not (mapp props)) "object schema missing properties map")
+        ((fx< budget 7) "schema NFA state limit exceeded (> 8192 states)")
         (t
-         (let* ((kr0 (obj-keys-and-rset sc props))
-                (kr (compile-obj-ast-list (car kr0) props (cdr kr0) (fx- budget 7) depth nil 0)))
-           (if (eq (car kr) 'err) kr
-             (list 'ok (list 'cat (list 'cs (bs-single 123)) (list 'cat (list 'optseq (nth 1 kr)) (list 'cs (bs-single 125))))
-                   (fx+ 7 (nth 2 kr)))))))))
+         (bind (keys rset) (obj-keys-and-rset sc props)
+           (let ((kr (compile-obj-ast-list keys props rset (fx- budget 7) depth nil 0)))
+             (if (stringp kr) kr
+               (cons (list 'cat (list 'cs (bs-single 123)) (list 'cat (list 'optseq (car kr)) (list 'cs (bs-single 125))))
+                     (fx+ 7 (cdr kr))))))))))
 
   ;; Compiles object property list linearly into ((is-req . kv-ast) ...) under NFA state budget.
-  (def- compile-obj-ast-list ((ks (list any)) (props any) (rset any) (rem i64) (depth i64) (acc (list any)) (used i64)) -> (list any)
-    (if (null ks) (list 'ok (reverse acc) used)
+  (def- compile-obj-ast-list ((ks (list any)) (props any) (rset any) (rem i64) (depth i64) (acc (list any)) (used i64))
+    -> (or str (pair any i64))
+    (if (null ks) (cons (reverse acc) used)
       (let* ((k (car ks)) (ps (get props k)))
-        (if (null ps) (list 'err (cat "required property missing from properties: " (str k)))
+        (if (null ps) (cat "required property missing from properties: " (str k))
           (let* ((kp (cat (j/encode k) ": ")) (ov (fx+ 4 (fx* 2 (len kp)))))
-            (if (fx< rem ov) (list 'err "schema NFA state limit exceeded (> 8192 states)")
+            (if (fx< rem ov) "schema NFA state limit exceeded (> 8192 states)"
               (let ((vr (schema-node->ast ps (fx- rem ov) depth)))
-                (if (eq (car vr) 'err) vr
-                  (let ((fu (fx+ ov (nth 2 vr))))
+                (if (stringp vr) vr
+                  (let ((fu (fx+ ov (cdr vr))))
                     (compile-obj-ast-list (cdr ks) props rset (fx- rem fu) depth
-                                          (cons (cons (not (null (get rset k))) (list 'cat (lit-str->ast kp) (nth 1 vr))) acc)
+                                          (cons (cons (not (null (get rset k))) (list 'cat (lit-str->ast kp) (car vr))) acc)
                                           (fx+ used fu)))))))))))
 
   ;; Compiles an array schema directly to an AST with top-down NFA budget division (prevents nested-array blowup).
-  (def- array-schema->ast ((sc any) (budget i64) (depth i64)) -> (list any)
-    (let ((br (parse-array-bounds sc)))
-      (if (eq (car br) 'err) br
-        (let ((it (get sc "items")) (lo (nth 1 br)) (hi (nth 2 br)))
-          (cond
-            ((null it) (list 'err "array schema missing items"))
-            ((fx= hi 0)
-             (if (fx< budget 4) (list 'err "schema NFA state limit exceeded (> 8192 states)")
-               (list 'ok (list 'cat (list 'cs (bs-single 91)) (list 'cs (bs-single 93))) 4)))
-            (t
-             (let ((cb (fx/ budget (cond ((fx>= hi 1) hi) ((fx= lo 0) 2) (t (fx+ lo 1))))))
-               (if (fx< cb 2) (list 'err "schema NFA state limit exceeded (> 8192 states)")
-                 (let ((ir (schema-node->ast it cb depth)))
-                   (if (eq (car ir) 'err) ir
-                     (let* ((ast (build-array-ast (nth 1 ir) lo hi)) (rem1 (ast-nfa-budget ast budget)))
-                       (if (fx< rem1 0) (list 'err "schema NFA state limit exceeded (> 8192 states)")
-                         (list 'ok ast (fx- budget rem1))))))))))))))
+  (def- array-schema->ast ((sc any) (budget i64) (depth i64)) -> (or str (pair any i64))
+    (let ((br (parse-array-bounds sc)) (it (get sc "items")))
+      (cond
+        ((stringp br) br)
+        ((null it) "array schema missing items")
+        ((fx= (cdr br) 0) (fit-budget (list 'cat (list 'cs (bs-single 91)) (list 'cs (bs-single 93))) budget))
+        (t
+         (let* ((lo (car br)) (hi (cdr br)) (cb (fx/ budget (cond ((fx>= hi 1) hi) ((fx= lo 0) 2) (t (fx+ lo 1))))))
+           (if (fx< cb 2) "schema NFA state limit exceeded (> 8192 states)"
+             (let ((ir (schema-node->ast it cb depth)))
+               (if (stringp ir) ir (fit-budget (build-array-ast (car ir) lo hi) budget)))))))))
 
-  ;; Assembles the exact AST for a JSON array with item AST ia and validated bounds [lo, hi] (hi < 0 = unbounded).
+  ;; Assembles the exact AST for a JSON array with item AST ia and validated bounds [lo, hi] (hi < 0 = unbounded): one
+  ;; item, then (lo - 1) required and star or (hi - lo) optional separated items, all skippable when lo = 0.
   (def- build-array-ast ((ia any) (lo i64) (hi i64)) -> any
-    (let* ((ob (list 'cs (bs-single 91))) (cb (list 'cs (bs-single 93))) (si (list 'cat (lit-str->ast ", ") ia))
-           (inner
-             (cond
-               ((and (fx= lo 0) (fx< hi 0)) (list 'alt (list 'eps) (list 'cat ia (list 'star si))))
-               ((and (fx= lo 1) (fx< hi 0)) (list 'cat ia (list 'star si)))
-               ((fx< hi 0) (list 'cat ia (list 'cat (ast-rep-exact si (fx- lo 1)) (list 'star si))))
-               ((and (fx= lo 0) (fx= hi 1)) (list 'alt (list 'eps) ia))
-               ((fx= lo 0) (list 'alt (list 'eps) (list 'cat ia (ast-rep-opt si (fx- hi 1)))))
-               ((and (fx= lo 1) (fx= hi 1)) ia)
-               ((fx= lo 1) (list 'cat ia (ast-rep-opt si (fx- hi 1))))
-               ((fx= hi lo) (list 'cat ia (ast-rep-exact si (fx- lo 1))))
-               (t (list 'cat ia (list 'cat (ast-rep-exact si (fx- lo 1)) (ast-rep-opt si (fx- hi lo))))))))
-      (list 'cat ob (list 'cat inner cb))))
+    (let* ((si (list 'cat (lit-str->ast ", ") ia)) (l1 (_cu/imax lo 1))
+           (req (if (fx> l1 1) (ast-rep-exact si (fx- l1 1)) nil))
+           (opt (cond ((fx< hi 0) (list 'star si)) ((fx> hi l1) (ast-rep-opt si (fx- hi l1))) (t nil)))
+           (rest (cond ((null req) opt) ((null opt) req) (t (list 'cat req opt))))
+           (items (if (null rest) ia (list 'cat ia rest))))
+      (list 'cat (list 'cs (bs-single 91))
+            (list 'cat (if (fx= lo 0) (list 'alt (list 'eps) items) items) (list 'cs (bs-single 93))))))
 
   ;; Compiles a JSON Schema (raw JSON string or Alien map) into a bounded regex string.
   (def sd-schema->regex ((schema any)) -> (pair sym any)
@@ -1134,7 +1038,7 @@
     (let ((sc-r (if (stringp schema) (j/decode schema) (cons 'ok schema))))
       (if (eq (car sc-r) 'err) sc-r
         (let ((ar (schema-node->ast (cdr sc-r) 8192 0)))
-          (if (eq (car ar) 'err) (cons 'err (nth 1 ar)) (sd-compile-ast (nth 1 ar)))))))
+          (if (stringp ar) (cons 'err ar) (sd-compile-ast (car ar)))))))
 
   ;; Builds an OpenAI-style oneOf function/tool-calling JSON Schema from (list (map "name" ... "parameters" ...)).
   (def sd-tool-schema ((tools (list any))) -> any
@@ -1169,39 +1073,29 @@
       ((not (null (get kset b))) (u2b-fill-extra m kset (fx+ b 1) cp))
       (t (u2b-fill-extra (put m (_iu/utf8-cp cp) b) kset (fx+ b 1) (fx+ cp 1)))))
 
-  ;; Decodes one JSON string literal starting after opening '"' at index i: (decoded-str next-i).
-  (def- scan-jstr ((txt str) (i i64) (n i64) (acc (list str))) -> (list any)
-    (if (fx>= i n)
-      (list (bytes-concat (reverse acc)) i)
-      (let ((c (byte txt i)))
-        (cond
-          ((fx= c 34) (list (bytes-concat (reverse acc)) (fx+ i 1)))
-          ((fx= c 92)
-           (if (fx>= (fx+ i 1) n)
-             (list (bytes-concat (reverse acc)) n)
-             (let ((nx (byte txt (fx+ i 1))))
-               (cond
-                 ((fx= nx 117)
-                  (let ((cp (_iu/parse-hex4 txt (fx+ i 2) n)))
-                    (cond
-                      ((fx< cp 0) (scan-jstr txt (fx+ i 2) n (cons "u" acc)))
-                      ((and (fx>= cp 55296) (fx<= cp 56319) (fx<= (fx+ i 12) n)
-                            (fx= (byte txt (fx+ i 6)) 92) (fx= (byte txt (fx+ i 7)) 117))
-                       (let ((lo (_iu/parse-hex4 txt (fx+ i 8) n)))
-                         (if (and (fx>= lo 56320) (fx<= lo 57343))
-                           (let ((full (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))))
-                             (scan-jstr txt (fx+ i 12) n (cons (_iu/utf8-cp full) acc)))
-                           (scan-jstr txt (fx+ i 6) n (cons (_iu/utf8-cp 65533) acc)))))
-                      (t (scan-jstr txt (fx+ i 6) n (cons (_iu/utf8-cp (if (and (fx>= cp 55296) (fx<= cp 57343)) 65533 cp)) acc))))))
-                 ((fx= nx 98) (scan-jstr txt (fx+ i 2) n (cons (bytes-byte 8) acc)))
-                 ((fx= nx 102) (scan-jstr txt (fx+ i 2) n (cons (bytes-byte 12) acc)))
-                 ((fx= nx 110) (scan-jstr txt (fx+ i 2) n (cons "\n" acc)))
-                 ((fx= nx 114) (scan-jstr txt (fx+ i 2) n (cons "\r" acc)))
-                 ((fx= nx 116) (scan-jstr txt (fx+ i 2) n (cons "\t" acc)))
-                 (t (scan-jstr txt (fx+ i 2) n (cons (sub txt (fx+ i 1) (fx+ i 2)) acc)))))))
-          (t
-           (let ((j (scan-jstr-plain txt (fx+ i 1) n)))
-             (scan-jstr txt j n (cons (sub txt i j) acc))))))))
+  ;; Decodes one JSON string literal starting after opening '"' at index i: (decoded-str . next-i).
+  (def- scan-jstr ((txt str) (i i64) (n i64) (acc (list str))) -> (values str i64)
+    (let ((c (if (fx>= i n) 34 (byte txt i))))
+      (cond
+        ((or (fx= c 34) (and (fx= c 92) (fx>= (fx+ i 1) n)))
+         (values (bytes-concat (reverse acc)) (_cu/imin n (fx+ i 1))))
+        ((not (fx= c 92))
+         (let ((j (scan-jstr-plain txt (fx+ i 1) n)))
+           (scan-jstr txt j n (cons (sub txt i j) acc))))
+        (t
+         (let* ((nx (byte txt (fx+ i 1))) (cp (if (fx= nx 117) (_iu/parse-hex4 txt (fx+ i 2) n) -1)))
+           (if (fx< cp 0)
+             (scan-jstr txt (fx+ i 2) n
+                        (cons (cond ((fx= nx 98) (bytes-byte 8)) ((fx= nx 102) (bytes-byte 12)) ((fx= nx 110) "\n")
+                                    ((fx= nx 114) "\r") ((fx= nx 116) "\t") (t (sub txt (fx+ i 1) (fx+ i 2)))) acc))
+             (let ((lo (if (and (fx>= cp 55296) (fx<= cp 56319) (fx<= (fx+ i 12) n)
+                                (fx= (byte txt (fx+ i 6)) 92) (fx= (byte txt (fx+ i 7)) 117))
+                         (_iu/parse-hex4 txt (fx+ i 8) n) -1)))
+               (if (and (fx>= lo 56320) (fx<= lo 57343))
+                 (scan-jstr txt (fx+ i 12) n
+                            (cons (_iu/utf8-cp (fx+ 65536 (fx+ (fxshl (fx- cp 55296) 10) (fx- lo 56320)))) acc))
+                 (scan-jstr txt (fx+ i 6) n
+                            (cons (_iu/utf8-cp (if (and (fx>= cp 55296) (fx<= cp 57343)) 65533 cp)) acc))))))))))
 
   ;; Advances past plain unescaped bytes inside a JSON string.
   (def- scan-jstr-plain ((txt str) (i i64) (n i64)) -> i64
@@ -1228,42 +1122,38 @@
         (if (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9)) (jskip txt (fx+ i 1) n) i))))
 
   ;; Parses an unsigned token ID in tokenizer.json starting at i, returning -1 on missing digits or overflow (> 262143).
-  (def- jint ((txt str) (i i64) (n i64) (acc i64) (any-d bool)) -> (list i64)
+  (def- jint ((txt str) (i i64) (n i64) (acc i64) (any-d bool)) -> (values i64 i64)
     (if (and (fx< i n) (fx>= (byte txt i) 48) (fx<= (byte txt i) 57))
-      (let* ((v (if (or (fx< acc 0) (fx> acc 26214)) -1 (fx+ (fx* acc 10) (fx- (byte txt i) 48))))
-             (nxt (if (fx> v 262143) -1 v)))
-        (jint txt (fx+ i 1) n nxt t))
-      (list (if any-d acc -1) i)))
+      (let ((v (if (or (fx< acc 0) (fx> acc 26214)) -1 (fx+ (fx* acc 10) (fx- (byte txt i) 48)))))
+        (jint txt (fx+ i 1) n (if (fx> v 262143) -1 v) t))
+      (values (if any-d acc -1) i)))
 
   ;; Scans `"vocab": { ... }` pairs into raw-map (id -> raw-bytes) and max-id (-1 on malformed vocab or invalid token id).
-  (def- scan-hf-vocab ((txt str) (i i64) (n i64) (u2b any) (rmap any) (mx i64)) -> (list any)
-    (let ((p (jskip txt i n)))
+  (def- scan-hf-vocab ((txt str) (i i64) (n i64) (u2b any) (rmap any) (mx i64)) -> (values any i64)
+    (let* ((p (jskip txt i n)) (c (if (fx>= p n) 0 (byte txt p))))
       (cond
-        ((fx>= p n) (list rmap -1))
-        ((fx= (byte txt p) 125) (list rmap mx))
-        ((fx= (byte txt p) 44) (scan-hf-vocab txt (fx+ p 1) n u2b rmap mx))
-        ((not (fx= (byte txt p) 34)) (list rmap -1))
+        ((fx= c 125) (values rmap mx))
+        ((fx= c 44) (scan-hf-vocab txt (fx+ p 1) n u2b rmap mx))
+        ((not (fx= c 34)) (values rmap -1))
         (t
-         (let* ((sr (scan-jstr txt (fx+ p 1) n nil)) (raw (bpe->raw-go (nth 0 sr) 0 (len (nth 0 sr)) u2b nil))
-                (p1 (jskip txt (nth 1 sr) n))
-                (ir (if (and (fx< p1 n) (fx= (byte txt p1) 58)) (jint txt (jskip txt (fx+ p1 1) n) n 0 nil) (list -1 p1)))
-                (id (nth 0 ir)))
-           (if (fx< id 0) (list rmap -1) (scan-hf-vocab txt (nth 1 ir) n u2b (put rmap id raw) (_cu/imax mx id))))))))
+         (bind (tok j) (scan-jstr txt (fx+ p 1) n nil)
+           (let* ((raw (bpe->raw-go tok 0 (len tok) u2b nil)) (p1 (jskip txt j n)))
+             (if (or (fx>= p1 n) (not (fx= (byte txt p1) 58))) (values rmap -1)
+               (bind (id j2) (jint txt (jskip txt (fx+ p1 1) n) n 0 nil)
+                 (if (fx< id 0) (values rmap -1)
+                   (scan-hf-vocab txt j2 n u2b (put rmap id raw) (_cu/imax mx id)))))))))))
 
   ;; Scans `"added_tokens": [ ... ]` to find max special id (-1 on invalid id) and EOS ids.
-  (def- scan-added-tokens ((txt str) (i i64) (mx i64) (eos (list i64))) -> (list any)
-    (let ((p (string-find txt "\"id\":" i)))
-      (if (fx< p 0) (list mx (reverse eos))
-        (let* ((ir (jint txt (jskip txt (fx+ p 5) (len txt)) (len txt) 0 nil)) (id (nth 0 ir)) (base (nth 1 ir)))
-          (if (fx< id 0) (list -1 nil)
-            (let* ((cp-rel (string-find (sub txt base (_cu/imin (len txt) (fx+ base 90))) "\"content\":" 0))
-                   (is-eos (and (fx>= cp-rel 0) (fx< cp-rel 80)
-                                (let ((c0 (jskip txt (fx+ base (fx+ cp-rel 10)) (len txt))))
-                                  (if (and (fx< c0 (len txt)) (fx= (byte txt c0) 34))
-                                    (let ((cs (nth 0 (scan-jstr txt (fx+ c0 1) (len txt) nil))))
-                                      (or (equal cs "<|eot_id|>") (equal cs "<|end_of_text|>")))
-                                    nil)))))
-              (scan-added-tokens txt base (_cu/imax mx id) (if is-eos (cons id eos) eos))))))))
+  (def- scan-added-tokens ((txt str) (i i64) (mx i64) (eos (list i64))) -> (values i64 (list i64))
+    (let ((p (string-find txt "\"id\":" i)) (n (len txt)))
+      (if (fx< p 0) (values mx (reverse eos))
+        (bind (id base) (jint txt (jskip txt (fx+ p 5) n) n 0 nil)
+          (if (fx< id 0) (values -1 nil)
+            (let* ((cp-rel (string-find (sub txt base (_cu/imin n (fx+ base 90))) "\"content\":" 0))
+                   (c0 (if (and (fx>= cp-rel 0) (fx< cp-rel 80)) (jskip txt (fx+ base (fx+ cp-rel 10)) n) n)))
+              (bind (cs _j) (if (and (fx< c0 n) (fx= (byte txt c0) 34)) (scan-jstr txt (fx+ c0 1) n nil) (values "" 0))
+                (scan-added-tokens txt base (_cu/imax mx id)
+                                   (if (or (equal cs "<|eot_id|>") (equal cs "<|end_of_text|>")) (cons id eos) eos)))))))))
 
   ;; Returns t iff every byte of raw is printable ASCII excluding '"' (34) and '\' (92).
   (def- pure-json-str-p ((raw str)) -> bool (let ((n (len raw))) (and (fx> n 0) (pure-jstr-go raw 0 n))))
@@ -1357,15 +1247,13 @@
         (let ((br (jskip txt (fx+ vp 8) n)))
           (if (or (fx>= br n) (not (fx= (byte txt br) 123)))
             (cons 'err "sd-load-vocab-hf: malformed \"vocab\" object in tokenizer.json")
-            (let* ((vr (scan-hf-vocab txt (fx+ br 1) n (build-u2b) (map) 0)) (rmap (nth 0 vr)) (mx0 (nth 1 vr)))
+            (bind (rmap mx0) (scan-hf-vocab txt (fx+ br 1) n (build-u2b) (map) 0)
               (if (fx< mx0 0) (cons 'err "sd-load-vocab-hf: invalid or out-of-range token id")
-                (let* ((aslice (extract-added-slice txt n))
-                       (ar (if (fx> (len aslice) 0) (scan-added-tokens aslice 0 mx0 nil) (list mx0 nil)))
-                       (mx1 (nth 0 ar)))
-                  (if (or (fx< mx1 0) (fx> (_cu/imax mx0 mx1) (fx+ (fx* (map-len rmap) 2) 4096)))
+                ;; An absent added_tokens array scans as "" and keeps mx0.
+                (bind (mx1 eos) (scan-added-tokens (extract-added-slice txt n) 0 mx0 nil)
+                  (if (or (fx< mx1 0) (fx> mx1 (fx+ (fx* (map-len rmap) 2) 4096)))
                     (cons 'err "sd-load-vocab-hf: invalid, sparse, or out-of-range token id")
-                    (cons 'ok (finalize-vocab (fx+ (_cu/imax mx0 mx1) 1) rmap
-                                              (if (null (nth 1 ar)) (list 128009 128001) (nth 1 ar)))))))))))))
+                    (cons 'ok (finalize-vocab (fx+ mx1 1) rmap (if (null eos) (list 128009 128001) eos))))))))))))
 
   ;; Decodes a list of token ids back into a UTF-8 string using vocab.
   (def sd-decode-tokens ((vocab any) (ids (list i64))) -> str (decode-go (get vocab 'toks) (get vocab 'v) ids nil))
@@ -1529,13 +1417,12 @@
           (t (unique-byte trans s-base (fx+ b 1) found))))
 
   ;; Follows forced single-byte chain from state s: returns (literal-bytes . target-state).
-  (def- forced-chain ((trans i64-vec) (acc i64-vec) (s i64) (seen any) (chunks (list str)) (steps i64)) -> (pair str i64)
-    (if (or (fx>= steps 128) (fx= (i64-vec-ref acc s) 1) (not (null (get seen s))))
-      (cons (bytes-concat (reverse chunks)) s)
-      (let ((ub (unique-byte trans (fx* s 256) 0 -1)))
-        (if (fx< ub 0) (cons (bytes-concat (reverse chunks)) s)
-          (forced-chain trans acc (i64-vec-ref trans (fx+ (fx* s 256) ub))
-                        (put seen s t) (cons (bytes-byte ub) chunks) (fx+ steps 1))))))
+  (def- forced-chain ((trans i64-vec) (acc i64-vec) (s i64) (seen any) (chunks (list str)) (steps i64)) -> (values str i64)
+    (let ((ub (if (or (fx>= steps 128) (fx= (i64-vec-ref acc s) 1) (not (null (get seen s)))) -1
+                (unique-byte trans (fx* s 256) 0 -1))))
+      (if (fx< ub 0) (values (bytes-concat (reverse chunks)) s)
+        (forced-chain trans acc (i64-vec-ref trans (fx+ (fx* s 256) ub))
+                      (put seen s t) (cons (bytes-byte ub) chunks) (fx+ steps 1)))))
 
   ;; Greedy longest-prefix match tokenizer over vocab's tok-map for Jump-Forward literals.
   (def- greedy-tok ((lit str) (tmap any) (i i64) (n i64) (acc (list i64))) -> (list i64)
@@ -1552,11 +1439,9 @@
   ;; Builds Jump-Forward map state -> (forced-tok-list . target-state) for states with >= 2 forced bytes.
   (def- build-jumps ((dfa any) (tmap any) (s i64) (m i64) (jmap any)) -> any
     (if (fx>= s m) jmap
-      (let* ((fc (forced-chain (get dfa 'trans) (get dfa 'accept) s (map) nil 0)) (lit (car fc)) (tgt (cdr fc)))
-        (if (fx>= (len lit) 2)
-          (let ((ts (greedy-tok lit tmap 0 (len lit) nil)))
-            (build-jumps dfa tmap (fx+ s 1) m (if (null ts) jmap (put jmap s (cons ts tgt)))))
-          (build-jumps dfa tmap (fx+ s 1) m jmap)))))
+      (bind (lit tgt) (forced-chain (get dfa 'trans) (get dfa 'accept) s (map) nil 0)
+        (let ((ts (if (fx>= (len lit) 2) (greedy-tok lit tmap 0 (len lit) nil) nil)))
+          (build-jumps dfa tmap (fx+ s 1) m (if (null ts) jmap (put jmap s (cons ts tgt))))))))
 
   ;; Pre-indexes a minimized DFA against vocab: builds per-state GPU bitmasks, next_state table, and Jump-Forward map.
   (def sd-index-dfa ((dfa any) (vocab any)) -> any
@@ -1745,19 +1630,8 @@
   (def- prefill-prompt! ((sess rt/RtSession) (e any) (row i64) (toks (list i64)) (p0 i64) (rem i64)) -> i64 (!io !net !try)
     (let* ((ch (_cu/imin rem (sv/sv-engine-get e 'tmax)))
            (last (fx= ch rem))
-           (out (sv/sv-step! sess e (list (list row p0 (take-n toks ch) last)))))
-      (if last (car out) (prefill-prompt! sess e row (drop-n toks ch) (fx+ p0 ch) (fx- rem ch)))))
-
-  ;; Takes first n items of xs.
-  (def- take-n ((xs (list any)) (n i64)) -> (list any) (take-n-go xs n nil))
-
-  ;; Tail accumulator for take-n.
-  (def- take-n-go ((xs (list any)) (n i64) (acc (list any))) -> (list any)
-    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n-go (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-  ;; Drops first n items of xs.
-  (def- drop-n ((xs (list any)) (n i64)) -> (list any)
-    (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+           (out (sv/sv-step! sess e (list (list row p0 (_cu/list-take-i64-loop toks ch nil) last)))))
+      (if last (car out) (prefill-prompt! sess e row (_cu/drop-n toks ch) (fx+ p0 ch) (fx- rem ch)))))
 
   ;; Unpacks [steps, B] history tape into B per-sequence lists (prepended with firsts).
   (def- unpack-tape ((tape (list i64)) (firsts (list i64)) (b i64) (steps i64)) -> (list any)
@@ -1773,6 +1647,10 @@
   (def- unpack-tape-s ((tv i64-vec) (r i64) (b i64) (t0 i64) (steps i64) (acc (list i64))) -> (list i64)
     (if (fx>= t0 steps) (reverse acc)
       (unpack-tape-s tv r b (fx+ t0 1) steps (cons (i64-vec-ref tv (fx+ (fx* t0 b) r)) acc))))
+
+  ;; Writes xs followed by n copies of fill into the i32 buffer h at off.
+  (def- set-padded! ((sess rt/RtSession) (h i64) (off i64) (xs (list i64)) (fill i64) (n i64)) -> any (!io !net !try)
+    (sv/sv-set-i32! sess h off (append xs (_cu/rep-go fill n nil))))
 
   ;; Runs 100% on-GPU zero-sync CUDA-Graph batched decode (constrained when constrained-p is t):
   ;; captures ONE graph (SV_PREP -> Forward -> [Mask] -> Sample -> [Advance] -> Feed) and replays max-new-1 steps
@@ -1794,12 +1672,12 @@
            (plens (prompt-lens prompts nil))
            (_m0 (sv/sv-set-i32! sess meta 0 firsts))
            (_m1 (sv/sv-set-i32! sess meta tmax (range 0 b)))
-           (_m2 (sv/sv-set-i32! sess meta sb (append (range 0 b) (rep-go 0 (fx- ns b) nil))))
-           (_m3 (sv/sv-set-i32! sess meta (fx+ sb ns) (append plens (rep-go 0 (fx- ns b) nil))))
-           (_m4 (sv/sv-set-i32! sess meta (fx+ sb (fx* 2 ns)) (append (rep-go 1 b nil) (rep-go 0 (fx- ns b) nil))))
-           (_m5 (sv/sv-set-i32! sess meta (fx+ sb (fx* 3 ns)) (append (range 0 b) (rep-go 0 (fx- ns b) nil))))
+           (_m2 (set-padded! sess meta sb (range 0 b) 0 (fx- ns b)))
+           (_m3 (set-padded! sess meta (fx+ sb ns) plens 0 (fx- ns b)))
+           (_m4 (set-padded! sess meta (fx+ sb (fx* 2 ns)) (_cu/rep-go 1 b nil) 0 (fx- ns b)))
+           (_m5 (set-padded! sess meta (fx+ sb (fx* 3 ns)) (range 0 b) 0 (fx- ns b)))
            (_rm (if (and (not (null gr)) (fx> (get gr 'row-map) 0))
-                  (sv/sv-set-i32! sess (get gr 'row-map) 0 (append (range 0 b) (rep-go -1 (fx- rmax b) nil))) t))
+                  (set-padded! sess (get gr 'row-map) 0 (range 0 b) -1 (fx- rmax b)) t))
            (_tr (l3/l3-call! sess "L3_TRIM_POOL"))
            (_gp (l3/l3-call! sess "GRAMMAR_PREPARE"))
            (_cb (cg/cg-begin! sess))
