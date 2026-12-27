@@ -18,7 +18,7 @@
     opus-ramp-vals opus-bidx-vals opus-widths-vals qcos-table-vals
     sinc-kernel-vals subharm-mult-vals subharm-thr-vals
     w-in-pack-vals b-in-pack-vals w-gru-pack-vals u-gru-pack-vals b-gru-pack-vals w-out-pack-vals
-    rnn-vad-packed-weights-vals
+    b85-words packed-weights-onto rnn-vad-packed-weights-vals
     rnn-vad-weight-const-regions rnn-vad-weight-const-inits
     rnn-vad-compact-const-regions rnn-vad-compact-const-inits)
 
@@ -32,263 +32,178 @@
   ;; Pi in f64 matching `webrtc::rnn_vad::kPi`.
   (def- k-pi () -> f64 3.14159265358979323846)
 
-  ;; Decode one ASCII hex nibble (`0-9`, `A-F`, `a-f`).
-  (def- hex-nib ((c i64)) -> i64
+  ;; Decode one base-85 digit byte (`42 + d`, with `$` = 17 and `#` = 50); raises on any invalid byte.
+  (def- b85-digit ((c i64)) -> i64
     (cond
-      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-      (t (fx- c 87))))
+      ((fx= c 35) 50)
+      ((fx= c 36) 17)
+      ((and (fx>= c 42) (fx<= c 126) (not (fx= c 59)) (not (fx= c 92))) (fx- c 42))
+      (t (error "b85-words: invalid base-85 digit"))))
 
-  ;; Decode unsigned byte (`0..255`) at element index `idx` from uppercase hex string `hx`.
-  (def- hex-u8 ((hx str) (idx i64)) -> i64
-    (let ((p (fxshl idx 1)))
-      (fxor (fxshl (hex-nib (byte hx p)) 4) (hex-nib (byte hx (fx+ p 1))))))
+  ;; Append the base-85 digits `s[i .. e)` to the number `w`, rejecting invalid digits and > 32-bit overflow.
+  (def- b85-num ((s str) (i i64) (e i64) (w i64)) -> i64
+    (if (fx>= i e)
+      (if (fx> w 4294967295) (error "b85-words: 32-bit word overflow") w)
+      (b85-num s (fx+ i 1) e (fx+ (fx* w 85) (b85-digit (byte s i))))))
 
-  ;; Decode signed `int8` byte at element index `idx` from uppercase hex string `hx`, scaled by `1/256.0`.
-  (def- hex-s8-scaled ((hx str) (idx i64)) -> f64
-    (let* ((u (hex-u8 hx idx))
-           (s (if (fx>= u 128) (fx- u 256) u)))
-      (fe/f32-round (f64* (f64 s) 0.00390625))))
+  ;; Prepend the signed 32-bit words of the base-85 text `s[0 .. i)` (5 digits per word; LF, CRLF, or lone CR separators skipped) to `acc`.
+  (def b85-words ((s str) (i i64) (acc (list ev/Val))) -> (list ev/Val)
+    (cond
+      ((or (fx< i 0) (fx> i (len s))) (error "b85-words: index out of bounds"))
+      ((fx= i 0) acc)
+      ((or (fx= (byte s (fx- i 1)) 10) (fx= (byte s (fx- i 1)) 13)) (b85-words s (fx- i 1) acc))
+      ((fx< i 5) (error "b85-words: truncated 5-digit group"))
+      (t (let ((u (b85-num s (fx- i 5) i 0)))
+           (b85-words s (fx- i 5) (cons (ev/VI (if (fx> u 2147483647) (fx- u 4294967296) u)) acc))))))
 
-  ;; Pack 4 unsigned bytes `(b0, b1, b2, b3)` little-endian into a signed 32-bit `ev/VI` word.
-  (def- pack-u8x4-vi ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) -> ev/Val
-    (let ((u (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
-      (ev/VI (ev/wrap32 u))))
+  ;; ---- Verbatim RNNoise `int8` weight tensors ----
 
-  ;; ---- Verbatim RNNoise `int8` weight tensors (hex-encoded two's-complement bytes) ----
+  ;; Tensors are little-endian words of 4 `int8` in base 85 (4,584 B in all vs 18,336 B f32). Contiguous rows let the
+  ;; unpacked `rv_w` hit the paired YMM and streaming NEON GEMV kernels.
 
-  ;; Raw `kInputDenseWeights` (42 * 24 = 1008 int8 weights, row-major `[i][o]`).
-  (def- raw-input-dense-w () -> str
-    (cat
-      "F600FD01F8FA03F30100FDF9FBFD06FFFA00FAFCFFFE0101F902150AFBEC18172508FE21FA160DFE32080D01F11EF61E"
-      "0003051B0104FD293823FE31F30B0DFED105F0C4F14DEF1AFD0EEB13FBEDF3000A0E091FF3D7F6041612D0FAF63EFDEE"
-      "F20C1AE4030E19F3ED060524FDBFF4001FF9F765FC1A1011F4F40EDCFD05F115021EFD26FC01FA07F90E26EAE2FDF903"
-      "D9BA8219225EBDEADF53D18A044621193E80B48A8F31F49CEE8EDF2B203D28F79602249CD8FB14B53DCDF77EE5CC05E8"
-      "EB828EF40F6AFE4983320D88232304C31D8406CBBB8340A7249599F91B79454DDD235F83CF61D3D5E917E4BF8A020882"
-      "1B9F5C05375211C78D250896D229FE15D408B7C6D92259A15F8B78C61F7B01E093923C88D5B6055B1A157252AD827B16"
-      "F0BD19AD2E30DE8784C1DDF71F527B06FD755DFEF3DC7C90FA9AFBDFF12CBB81E9D8DEAB4453FF28085476C6C99A7BC9"
-      "F2852CC1F21523101882F38E2314DC3DF7612213E0934C9863892D83CDE4F8BBF87DD3A37167D7AE34077E00D86837C6"
-      "1184A3C608D30138856CD1E9737F11BCF374AED42D43889BF183788F11D0B77EC0AA8AED70FFBEE5C279AAC63259DAB5"
-      "5F910C8F02BC02A2875BFB004F2BF9EE4F23DA2F01D353CE662037A00F86BB2DE55BC2E22EA116B89FFF0E861C7F3D82"
-      "7909448831C45A032B443622F61C15E8CA168FF452FEEFF77F0874A400BADF7B4274B6FC4AB8EAD101ADC484017AC7D5"
-      "31288280F8E31CE88587BAA3DB820B83DB0BE1CD84748008E76D4BF407080A757C80801DE66515805708D917807F814A"
-      "C94A707F04372CA47B22A32FEBA41131875C0782837CB603C512A503F709387407E32157EB80F3394A09E3C39FEBA1F4"
-      "8E10527DF90AE8094D809AE703820A0DEE331A7FB123330CCEE801F916514178E2DA557AFC96F51B35290898BEDA840A"
-      "0C4C7593090B02EE0371F0B1D985EC80020DDFC60A54980D406D0136F41C183F8276AE2EF4F10ED53C16E0EDD25B9518"
-      "A21AD17D063AF1B5E6DADD67F0EFF33FFE2DD3B7E946A933EF354C0EEEE1F2670815E4DFECD1062728E207B4371FECEB"
-      "C50119F51105F3D900B432DFE3CEF0F5F4FFD228F641ED15D7E0ADEDFC31C476E8D20966EC08ED191FFDDB0019071D02"
-      "D97FC0EC4073E22464237A7F7F817F81137FA7B1E027817DB07E811A0862F8C7A6CE7E3D7F822896BC6883890B0A8142"
-      "C8F482981B4B268482835485D38E807F679B847FF5E9855C85187E29FED9E5A22890D07F3A0E26B5C049756489F50620"
-      "82F22379F636C459FD45E7EC2BAADE181B07AF9DE9F0E60D239F50E3F387F4BFA246A782A15821601DA64572B2415AD1"
-      "D15901F403081E0502E2FF06F90AFC2EE5D816FAEF2D18F717F2C1E6F4C71B1937B4D11522211A110E06091A19E7E7EE"))
+  ;; `kInputDenseWeights` (42 * 24, row-major `[i][o]`).
+  (def- w-in-b85 () -> str
+    "*`E,ux2wsjzGLBx{|/Q*{D-Nr*EW<+->NaE1M~WB4x_iw{aKbG*FfDr3zpcO2d6EM7T0JV:/iL`{aKA5iC3{a2apMs0L685*D,^]3|rMj+#^RFz]xrsvnxHL
+sDSQ}x58,H5[+MG*D4/2Jkc*K/S5ubpgi~T1.MS46W4}n,YwT*u?d,C+A_x]2:xQZuOpUSV^GJd20VQYV[@v}#OnX|82ZK]yO/9R#9#9.d:{VsRn_2VtZ]$u
+x]+XqAlNQAUgl4uhc_$8k?N_H_j5vQz<mTwBp|FQT<xtcngR|Zgc?<zSmDOA+gRcFi}D<7Z<em{1/oc:isc?0]rr#vim*MTq~#9QUlprjG?_RlDTETs1=:bA
+a_wqJUbjgDybNcF,10>r{i|dOXO>s]q}{uFSe3T0a>DUw79*=?ilkDnjjBS~h1CE$/9qzeWz@rG=tyh{06gucZz`h.T7_yrfM:R<^aXbmb:RE4*7P89if.#i
+iq#$*<*.S?u6aF-fOoa@nH<xk[}|NiX3QERRgmcBvGIycsqLk?irFF-dP+kFW|z7a^/z}8*Do~^vnSJ89J@aQlD`9v]Sw*38eHiSrtnyfe81ksU1F?^Ss+]0
+Um_Yy+0`_}4~_qGt#>3$x]0m:ydJ2c^rcuuQo2L@{<pf?mQe>?Tc0}wnf$}CSCf:1t]/aa^^u>@T4*Cll8K/k,h@,VxUs/jO^JKc3R{coS82ba1bT0zAzMSK
+R{S-.^k+P69DKhE9kU>RSm>YB+:N]9+8ZaUOG|^-F*H]8<_7mnh{M.zx_1]LRA^`C-9_iutO6xz.:@dqRrC6$-xB6>z,]g2Pa>:KQE/eb2}oWyZsG5~-JI6R
+YKKY6vT3k/c:2iASO/*Liwz=5.IL3.$HIbd>AbL=9*BJUnRV6JvPSjK1v#F[RO8}6dRQBgKJVD1>Y4I>e0u{7:]Et7.##kTKLk-Uq{PUa6X7~kcs>#Fup5fY
+xkmnUp.5IcqhVYFy-pAn74A7o1.+EevK5E~P8Z6>JmZxU2F@g{*ARPx*chUiv1n515r`u:R|WGVS^i?,c2E0kRF`m12V3IJj@|3U=j}e[Z@7H@V:fT#?IoRX
+[+O}XTR9G$TrNe_R}<[7R}aD1Gh_PA7FW4o^H:26S0jB3d<lJNJBLSc4BzUzPyMv<FrE>uv5yqB1~MAL#ciAD.Qm9Ns.~Hvge*EZS~D2=Hv8aPNglrPmBArJ
+xM{4K+`myX,?<cj92Z1YzJ7iOyMGUWt8-^22/y`p1+0KR/T$oC2I?]avl`jW")
 
-  ;; Raw `kInputDenseBias` (24 int8 biases).
-  (def- raw-input-dense-b () -> str "26FA7F7F7FD5814E7F057F7B7F7F80B4821C7F7DE27FA7EC")
+  ;; `kInputDenseBias` (24).
+  (def- b-in-b85 () -> str
+    "R}7DJC=g{OQdl<Td+3a^RFN>pv/5Hv")
 
-  ;; Raw `kHiddenGruWeights` (24 * 72 = 1728 int8 weights, `[i][q*24 + o]`).
-  (def- raw-hidden-gru-w () -> str
-    (cat
-      "841785DFA1FC08AC04658974FC7B67CD1D848ECF1F094B8000CF25CE2EEBC19836522115467FF7B1D9E9816B7AA0D2EE"
-      "D90DE4D00E38CC31FF8719EEDCCCC7E23684E6D10A270C0209818066150BC0B9598F91361F5E79D81E289349F76CA402"
-      "81747F7F865F7FDB811C590A1898C2BDF2260EB916D714CE273F567FEE4F04CD0221758FB238A52522D3D4EA15F0381E"
-      "ACB126B67F09E702523D19E61A0B75BF0CC62AC2A30B0B7C8550830BA62A5E0493FF55CC2DE6E54DFB1E5A005FF9351D"
-      "AE16F74A02F4B77261C07AB32B5B567E6A485AD52E60CD15164416294F4BD297178C7F856639550AE3227D7E7C51F136"
-      "60802784674A7E7FCEB986C05DB547697A7B7E7A8121C1B67CB92129C8130641295A8CFDD24BF362B6D64AA1A0511820"
-      "ED854A376D730020210CEC097F7FC34FD0CACF65F71B964A774D5782E87F7C1F227F2803A67F1739CB7FBBA8DF7F13D2"
-      "F7830D828F7FD72E6AC203F66F31DEE8EC900B65CEDE3241C09646D03C0986D30F90E6FC0127173AD3B07F523A1EA289"
-      "33A75F951E7F7D3ACCD6DAEC867327E605490DD92BE9EC83172335C3BE48EC2108230407121310D3CEB91FE3D7E50A0E"
-      "1B09E96206A25C7F8E3BE69CC281EFABC47ED6FA2188E68281DD8EE119829C82C0D2E11E19B6919FAF988EEDF78CBB16"
-      "1E3B08CD109F12FCA750CE0324BD3845E66BF63AE4FCC7B89100B5890EB5CFBECF088716CA791E36E682853805301581"
-      "F51719AE06E7774E04981B3DD025F3CC32CE2CFFEAD5C5B2BDE0E609FD28101303F714FADB1C2711EDF60106C54A2F03"
-      "89008095E7EABBE991D6A3885AABCA8A4CB17C65B3B5EFB98E44374FFF85EC7FBF8580A97B098DF207FC7FB18D7DE459"
-      "AD315977BBFB0CCF3C39E89D924CAD7D49510B08D301530DBAFE61709F35F7A27C2CCFE8344C92BA8EF448FC8E2BD551"
-      "66ACE53ED8343A7CDDCD85D538B5DEDD965DD50EF02E3E9F151ECB15F5DFECA104820C2D146C550B14D86304E7EEE9F4"
-      "82C9ECD4CD5B817FD4077F4E267DFAA299497E82123BD26A4C74E14BFC5C6620E1492AEBE4397FF895737CA2FC801DC7"
-      "46AE32F3D42643A306D9D238441B3D1A12B87F1612E17F3DBFDA01BDFF08B72E8CA23ACF47D8C1AEECC45D4C459622E1"
-      "04E76BEE2D04C37E36828329132C209E7DE87DA0830F57FCA612D81CBB4316292707D0D40C45F3022CDA6FF982EAF74A"
-      "80DCF985F1B1A5DB8186681E0762DB6F8CD17FD376918588B3C0837C4D6F4D128F75F743B37E31EC84272984DE72A982"
-      "62EC3BEFE87D6B362321D40CE37DB9E4C18E1CEF79DC7F5986CFEED0111813C0800D562D0DCF37543050D9638146DF1E"
-      "327EBF8BF3ECE87F73B8983F7ED639112E15776E9CC4903EDF1C1AEAC4DFCA4E19208E562C1A2B4C791361FEFDB7BC06"
-      "8C06D59F2E8088E189E31010828082D2F7FD5CE1B482FD95F4E9BB05331BD617BA80E3161D82C932B9FD7F2CE5BAC1BE"
-      "BA6856731DA429A62CF5E414F5C1F02B1F11B7E1FFEFF5D938127C48F21C458783227F3F56B0828384D17C4D7CED17F9"
-      "CE6080A366CBDCA977835C82766648FE7D0A617C837D47ECD18C87FCF7E04F84DC2180B67D177FE38DE07CA720952BEF"
-      "1818121DF3F1DC3EA504D75F1CE9062E54424D44BAFFE9FA4146EB094DF4028A040994543402340DF63A921242A1E946"
-      "1FFD3838FDF901E5D0C329FC0AC220F9E809D0C4FC4FECDAB444CF9F00F1059CCFA19D8DF7D80A680D387FE593A28A9A"
-      "D4AB347FFC0E3E7986E6B1D6DE0119DAB1C6E1E1A6E28520C87D427CFF035B99F9174EEE0945BB4CDADFFE9E126A5437"
-      "57D123844029F22E19FE78EB5213B1DBFDF8F01513FBE49027FAE235BB352E7F7B4E141CF9494811D8296F3920A11D1C"
-      "D9BF36ECC11DBD032CC7D10B3DEAD43D309C147D60E8F003BB824A83092DBD85C5B876452D32C7430DBE962F3E16FFEA"
-      "E7D883037D2066C8E7B5E27A3CF324B707AC7C288A11A98AF803E56FD828CD7F7DD3E2CA2E50FFE265EF121A3607F401"
-      "817B86E5B5400A19F1D47F8105ACAFF913E67E0F74820EB42C3E92847DE3A9FDBB525A39857B64EDCDE04525C78084B8"
-      "F333F9D3B70563E68BA09304E1F4001FD6E50CAF7627530E29826BAE5E8C86D193AC80DDC84208BF132AD2B893292B81"
-      "8F3A7F2AB5FF4175C98F857C2BA08DED440F5E034B0022092A6ED05CB463EF1B200D7D32EF38043522F8635082EBBFF5"
-      "D22CAFFD877B42AFAC777F54692DBED6E920E70C6F7F587D1E1881F7CA7F8C8958465E8823A30F16EB199285D308937D"
-      "86AA8208F288D3D34583860651567D5F364D36857EAB8B380B00C3A5F4FE8FFDF186C1A50A54917D5D153EB28C0DC71C"
-      "847E6E0C0F5F0FED839F34F965091483E6C8484D0C8216E32F3E5F70452061ADF8FB43C1854F3B00FAEF0491CC1B4100"))
+  ;; `kHiddenGruWeights` (24 * 72) in gate-major `[q][i][o]` order.
+  (def- w-gru-b85 () -> str
+    "qqDu+aBni}OPaZ<l+MM-lf<c*S=p:sJz>OFeeS[o$Wj/0oZpmOA`}YM*r9c5dX8Ae*yBuGs{-EdgWKx/hLNY?QsgF`7$PDnZm#W/Tw,-}-EB2~RaWO,$a|au
+$kSnt4B?S+-:/0MC`.d<JgJWPA|^OslysGCm}#8t{A|1X<b|7NDUkz+V=~.YIm4:ERyJfY#NDwwa@1__z^^5?T0.t=V@*GPgEj:|1>N:J$KR7m<82}QSSKsK
+Z.8stu4H?MUwrXiV]_~0J^Uj_ejZ{=N48j`^J-XDtp1o6e{xiM{16RHDC[:`nNtD8R}CqTC=NV~^JKBkSyyCcLF>9_fiQs.9+$5ml]@ncb88jeBX>^0rHO[_
+U/0V#p#V:O3kgCcMznh4m|xl1Ut^}@m6o>@gh@X|8ZWF$E/i5=J1jd=3xKPE]IO72rSE+C/7vubmav+-rNcH^Z$ZEJAC$.9URN<[>Lau9T@gF7BvtHJz.{OP
+3G9$4>$Gf+Hn>O`8mLYd?zy*Rz`e-t]Hoy=#6JNhWUllqKOEMmsj]?*[bvr0TQwuP91UP_ucrLQp]hMr1.M+|XZHBYT:gj6T}]/N@Ec$d?l^{?9C0EfuVq_i
+skJ5>2./aCS^l$Gz?6t0.}Ea#csze9b.{_EmG*]mq:$#sgKm9ReL2rHSUi:>{WIm,bEv#tE7K4wo+WhV.6Sk}RBC~D_ANBI{T-|V_A@x_RHISBcBK+83?8VR
+l?gmC[282I0m?R>c:riDLX}j0vjIk#R}2ZtpXN[k-EeI+f~-6[eRT}`l=wtP-eVB9+LE[]kc=e5C-1Uq*3^QI3K*b+TRDCaR|}+/gt]MOKq5[CQIL<ndha5E
+Sukcs448#.++AaL<Gd:K`=[Z/mV.5oZ*gOO<muT*v4^.@s|Y>2oj^U_TL.qZrS~iOS}7N:3xbYh]B?Z+vGm[D1D,Y+a{8/TC<bt3=`Kjtkt*76|+2PWcPtJc
+CQ1e.S3hvq`R]fDw{<|/c.2c_Fuk*s><AtaQxj4Cn_$B1qD>Y*.k=sW]9Fv|BJ|}m4M4v_u[PTkysbEk^<z-Ri~]g7v_L}pRh~CH7G3=:#ooZ}][Q-Y{2aMf
+R+]>I/u*CF?qkhjuwW|zTRSC.S~WnRVwjf{S3H@s>OJ|./W#NtMTlpS>3<gZ+qa-t1b9Wf1HBz_:EP4p8Cd`8gD@MK^Xcj}`#Pd8SvEzY{ggaNQ|vJ:uyuS_
+-9}/QVHENNE9[du.>e5L/|GEU@m?^>Ru4=^P|$iBo*=Iup29zSr#qnf4PSpY$E4QdRtN^s3,27y/Y5Uq<Q-J*3-1gz+5,@qjLcZLQT2HzdsCZ67+/3-VZ.$O
+T]eVV{Vnq3<NoFvvCCZ}5}?kCeCoLZ7a|UHOdH/AR+ma0vGdkq+0~U4,yTIKyXX8/V$c{5UpNYZ11d8kTy*GGRHX{l-~^WRv:<Y@z2+g{T4w`0BqEIor}m=]
+m5bbq:*M]nvV^odruKB~mQ?3H*ayOiRxelfkupr:X32]R62N]5uRFB53f`a1B1|41Ns}cKcd9MzR]Kc0nZYUb1*^5F7<c?U>vJ+M{Sax8In<@I]qEwN4Dm}T
+SmvJ59.b]?y/r9Qtqe.=JRO^m>{7EKhhrb]4vhk?,?c@`mq*93r~kq`.U_FUkv?KY{+G_>+<|iI@?.}4<zmIXeK+X7-9U9c04l#szI{c4/U#[Z+y4Pk+,*Bl
+PHQc/lXKfh#ir0{RKH$4,[jU-.B*D_1*Ia>^-^e98Rd=?-`_*`+Ly0~xfko5x7vRE^R6Ka<@HRj2No-61=`q5=k2N03@}w-7$PChnKnOS*z#qqz8F}EB2._/
+vu]uO$Sdj2.4QOOsUTg*vr@J1Fk,=Yu>Lc+CEVS=Eo#CHBRq,={jHRl,8.PMO/u}l_LJDf0fnyE84LLSrXBLIp.Oq?{7p?bTV^Y,dafX_s3ztw_p[NgvssbP
+</ysbs]>$^{-oY:z/vWfi?eq#pHh`>Qy`A/[BTmwv#=#xBb<h+]2[a-$lXW2ux2`<+$5ht-mv*P=t8jdR$/$3+@bVgM{q2{S0KLxk$^u~r{Dq62JDUV*_H^]
+n4tott-w#1+R,UC3{}{ub@9XM.]Fi~Gp[IE2}7CM:=B]#$-Gx6Cq9ANx}]pN,hT1$n0s6M,2@k*Hdb|YTo$ai<8jqmN3tmgagWGIh3n4y*0E~:X]k7U*0z[S")
 
-  ;; Raw `kHiddenGruRecurrentWeights` (24 * 72 = 1728 int8 weights, `[s][q*24 + o]`).
-  (def- raw-hidden-gru-u () -> str
-    (cat
-      "4153233818DEE4FE7D132AF77CCB18A90B23AFDD83E17BEB21A571A32DFA3526A408E557042B2B0A8080D27FDAD319A9"
-      "130534A0E9E37982E8ECFE45CE0647AF835AA201DA245911C447D012F12CEE3B0B72CD206E01046DE87F1B3C58182DC5"
-      "4BDC0839E0E70D7EA7C3B47F12C2BC178F057E2BA81AB2124B1509B614297E8AF109747E8122FA7E80CBCAC987467FF4"
-      "BC52E768827EEBE67CB581880D3DC094C1BFD4DDC3D96DB671FD6CE27D78277D80A19D6F091972B5A4CAF4E0DA0A1F0A"
-      "3F33289D4A043280DCDDF5E482F942C682EAADC381317EF8073E24F5E0D43F742941817E3FE2A04AA47F26EE8044FB65"
-      "FC553A4F00C60877BAFFB1BC72E4A6FA90027FF80A37C5827F7D504823CA5F84844F17D2C3819C63B308A905FE315507"
-      "B95235D716EAA3990634C80EF891551036208AE83DCB60BAFBEFBDACF9AE95A015ADC6320C82FFE4228273115B018148"
-      "0B7EAF0660F84D0FFA3FE514859355B1EF7EA402C3140E11797B1E39787F392A75624327ECBA64077D7A2810B17D5329"
-      "96C718371BBE91D4F9D5BE792A80D3230F8122DDDED8EEFA3F6F1F747F1318B9D9220B13D81B0C6AF638AE96FECECC72"
-      "82DED5BC0A4C398A8025984C7D03B47FE354A2F1377D4F7FC78368BC7E7EB3332D219373F5015F87FBF7828E27448295"
-      "CDD618F833E5D542D33E9E934543008380311F7E8602C9BD82BA8083B31910F89A0BB55226FB0513222F81A315189FEE"
-      "1F2722EC167B07B3AFD2F701172781D5F8CE0AEB3BF7FCF3E52C7F34D146D53465CF1B2D312183377214FF4CE8A06918"
-      "7E4BEB970DD6287EE2D9A17DC10B067D7DF2052AC3FC31580695E413E32F7E06D2A7EE5BECFA76EBEA27730BD63649C9"
-      "B33EE5C59DF481D838FD84A5479106ED52E8DD66D6078282831262CC7F69CC28AD7E866D057F3006058364F01D55A708"
-      "04293E813E7A557A9508835D817F661313BE29D6727FD08BE3FAB79AFDED00582A578BEC027A1C3F4742785D7CD53167"
-      "1F5AA5EA821AE8EB33825799BBF6BEE914612419811EECC11E338C1728D924ADB3E7CE6E0E0D937DBFC9A97C82E0B894"
-      "7F7F83843D7966808110647F84BC48A3802BA3ED839F8FDF537FD47FB57F102C328617762E131A800A0463F2AEF31E7D"
-      "39413CB923621C07012B59464B79C55282CBF08CBF34CC0050232DC32E086B1BE68A5A39F607F100D9FC0C1DFF74544F"
-      "777DC51CFAE7D5025A4F4367AE02FA7D1349009770EF686B7C6A1338D4379006D9AD7EA39E3988E9DA02E1D06A7F7F45"
-      "106E47683EF4EA2ADBA222FFE0F484D1F33CB5BE3A81FE404C9649CFE17F7E1F107F926BF0CB1445F2833BD40F787D7D"
-      "2B0613C67F7F2B105261817FA3D758004DF1741084E1FD5FD882CA82ADF8C50643E3047CF670E4F855EB2D5406F80B48"
-      "2054C24D02DC4B1FCE747E77A8C9F2DB7E2894FAFA3940E4B41E8BA31FA4D4C05E3A4172292F472AE6638239FB4AED8F"
-      "FF43EB7E01FD213CAE25D05972DA7F8E233AFB15D27985D57F737B7A9B7E7F51345981662A75F7FE7D7F6E607842467C"
-      "3754DAC67781F0B17B1281CEDA78AB0107C86CB3FE1525010D97BB1CA92198CD7E2903871C473A56F87F5EC97D28ED7F"
-      "DFA9E90791BC09548937AE4EDBECF7E935F30FD2747E8138827DF9FF2D1A7D791D2FAA1E0A4C83F9175CF4D9EE5C9FF8"
-      "ABD731CE7BDB82E20E4FCFBF09DCDAA055E8F325E7FBC08137C4EEC3C17F38430F7C48787F28F67218E92E4ECB7D567C"
-      "5600265D157F7B4BB80D302153CD0FE0CFDF78400709413C15EBC3CB8F549F65258EE529497EF63B3DF146F352FC4538"
-      "5EA5CE5CB6D035F9957F1C1EE6EBC34D5240A5837A987F7B7A7B4C827FFAB00728BEBF36FE1760C04A02CBF485273CEC"
-      "10EF9F17FCCB8620F0CAA12B47FFBDDF2912481CAD1F9CA5E50A8096024CF32A2270ED2C28F7F5415CD583022FE0197A"
-      "E30C65F882E92B077DEC8452FE0DB796731F74E9D4B954032F5B7F7FF15F075D0571CE360B0D8111482BE905BA140FE5"
-      "63459386A2107F0074682D6CDE5748F2762E2A6DE65F5D7F3C7FA3CA8622973837677DB9CE5FB87F6B15497E3D7F7F18"
-      "C25A495AD2B284487BD6329511E0C2A77C0150FE7577BF81A187CC67424BFDC2817FB67C4F312869BDB9BA2B7F77FC42"
-      "2B175B820F3F8970670F9D1F814574D2BD0282E31E1EBB9ED1A9BA8117B71EF95ECCBF62D3613517F7EACCD106FFABF1"
-      "C3F2446EF687E7DDF1A2851B4B30BEC8D45D6D43DC18468208817E340BE078F3E6E4837F6ACE7C2482F400E94CB982F4"
-      "EFAE0C7C3921044DD247DE487D807CE8804B8845D337217FDF0497D7C5A57B2C817FBD341983BF64E77B060B85A4DF7E"
-      "EFFC1D217F600357D0EEBA7B3A81FDCCFFDCD77F33CCE52EAD39097E7F5E4FDB81D8433452BE7AF3B77FF8B02ED004CA"))
+  ;; `kHiddenGruRecurrentWeights` (24 * 72) in gate-major `[q][s][o]` order.
+  (def- u-gru-b85 () -> str
+    "<-_Ho{xMxZyO?r2`GWp4q?8.$ud7]L0-|7n=@=cr4X4y@M-9u`=E/n?iI_y8KfrC4t<RSSUt$|fYnfNtqC9<^d_jgAxl~g4OHnC>Ra|m?A}k97vX*OcJl+uP
+o8?RC[JB-h.ipR$/?=tothgTIev`fN<HNWv7ZW*06^_Hl,I}O=/:MsZ7A}c+fdktsVN4HDB^R5_S-fE4wb9+LRw}SXT@UXkygnFUD[Qw-03e@d^Xk0KvdtF$
+Zp@CwRXWk_RJ5H[R9U1z7U,KtFGKitkdV<D73ZL]M$3VJ+~1W:w@@7],lLcLuM@c4uof@F[B4}{u4cu020r`2hEi=xS18|Q87mEFO{5upS8]1[wvhn9R<8*h
+3?*GV*wQT:K:,Q~RSX,SZW9#sLVE9^l^sN{44Jg~LZj8b@$<{@n${E[RF?GWB~BsY4.}JsPLObcpdiRkzWWL`sHYj.QI0ghD:O.jJzF2J{zLXkH~LRKQz-PR
+,X8>OE*p=+CBQX=u:jZ*mUbz5<7cX,h|bQ.?]K#<Pb*$vNz^x$C4tlSQ{kdFGpK9Yz26X63c]cyB~QDcTDLq$QdqN8ZITG17nHFA8OIL,?:|},*nf-7Q>b`x
+U?P/B*7YZ#LkBFKwsusFM1@8fRyQOMKHc72hbv4xR1+W^Kmkf<8.`C2?V~.`MOO0>qE9[n2qt-_jV0H-?c-5bSsy^=oBc`}8C=>=:znKrJJEj@-X:}IRl-{]
+^W34[6At`XF?9gi-@m_9S0{s}`Ga:F<F4M>RUbS~S-m4t1_R]}7}7bh0*iO#rke[>R=0AoMt<#YdDv5trCY9o-?T`8CQMV[P?u:pf`zUSzYWFxys`I5T,Tb^
+aV43+]]~e^:E6O$s#|oH/]iXSACgnP$f9]-nE7QjQ4zr25Uh8vq07Leza<+vfY2{E:^MXcO6Ik*UU:2]Wn@-/Z.MLXuuvo*cWtpv*_k-Pn^f1juX1{=xMSGN
+0KPMh,1J>lGXSNDuc`6t-cmfejdwMJSWkUlQE,A]H.`NS0=~iOnpeEQVyZ{x1ZC6taa2[SM^7OXRHY3VR/b?/Ymxb0eWN8E,B@:}@]q>KD]<x#WCG,K*?mC@
+<+y.#,3Cmw^XTG~u.qHtm5G/d@F]o.ib8Y5/:i?dR}D-4*3RsS/B[PCHrJ{C^Yp$,g|x8.NgDiv7[~6I<S1l0X?x[CiwOKWc:3EplIQ^]*W^S*cbdeo*IATd
+|@z1yQ-y#h3rgt?z:MHSp.AVlyw1pcGyfYYB@2704baJAr+41$>gD$==I0AbSt^WD,R4/#$#c|#gpR~axcRD7uxcbUypsux,Cx.sDVFLkZOIG/u,e+p+/~qe
+k4sPT<9}qMe^J3US.8t$R[}Ar1t@,~Sv9-JN8Hmr47`y]m`Iy8s4@HP]+H-k:t0~fx?K:-R}ZqN5gmvYtuLI6x[j_R4`gUUE|2rdQk8auku32[S1WT^90:D>
+]SZolSyQMI@T$cDbFJoK*V`kV/ZyL>dU*dJVUQ~pR`YwmRnt@Gjrhn`x[KGl#UHBbS$7@+s[zHjigBTZhui<^ysX{TA>XhjTXDtQmVPf=J+A4o+o_m?,HEVa
+,6`Ri.x2q50fq[^b~[*J*r:D?/RxVvOEGNleSZ*904?,DL120?ZNN=INv$r7yhh]5?Rt9[YOj}nT2nA6RWUCyf~gG::t71E:}G1L8TE,R$qWA7BiPoR1qxc5
+i]BCro[idl_:nn5v9AeLK/$cTSzF?b[gi7[FB7jnv,4yy>B4}WH-Se4K87zjT#4l1S@j0rRz94J^Ri.WvI~:gqrOLghh*392o,g<<NqF/*CgEo3F_u*CT$QB
+KUlzX7mQar|*+$umFq8VgBy2y>uZEzT-/e},9-JGQs/R|y~QMoE.dNBA7>:|RmBK-=Ejb1Fs#R}Wmxl01/U-Cn_8C|3=zXQl0]c[UKJ~#Ef`hsjg9SuS3nb=
+lA*zXrn,y<ga,dl]eJ966:pG,Seh9PkS``eJb$zh7QZ[B=A44yx:/@><1EjL1#L764P#2D8+}5]qwK.d31^et_=Aa9R}1c^GvOj5$^?CP/_:K*+vRX7s^`0C
+G+Vx@AD4C|YzyyD_x.I1{hW`LSeZMXSe.r7z/d*fIhg5w1Q,aVmNUwVwc$cxQsv:QBi~_+AMctktg@x8@GX]nRs-l+RU8-CpSD73:moxQx?#5Tbt`g`jxy0M")
 
-  ;; Raw `kHiddenGruBias` (3 * 24 = 72 int8 biases, `[q*24 + o]`).
-  (def- raw-hidden-gru-b () -> str
-    (cat
-      "7C7DC782357B7FB54466FE747C7F7C7D7E7BF0307D7E4E550B7EE2E2C0FD97E3EF453F02E0F6C271CC70937007D84935"
-      "3E06FE000064F01AE8381AF6DF29466DE37F22BE31351B3E"))
+  ;; `kHiddenGruBias` (3 * 24, `[q*24 + o]`).
+  (def- b-gru-b85 () -> str
+    "T,iCndFEWeO]5uHRF6Wu9g|OEEMS*trx>Lys6]hd*gK6KNYqP6N9P@k$4lO3*E39m2azADy2>y#M4>~<g3A0n={cI?")
 
-  ;; Raw `kOutputDenseWeights` (24 int8 weights).
-  (def- raw-output-dense-w () -> str "7F7F7F7F7F147F8282CA0E7D82827F83827F8181C7E27F50")
+  ;; `kOutputDenseWeights` (24).
+  (def- w-out-b85 () -> str
+    "R}2{}Sz+SjR:OMXT@JT2S^{E/Ct7TO")
+
+  ;; Prepend the packed weight words to `acc` (the full RNNoise blob starts with these same tensors): words
+  ;; `[0..251]=W_in, [252..257]=B_in, [258..689]=W_gru, [690..1121]=U_gru, [1122..1139]=B_gru, [1140..1145]=W_out`.
+  (def- b85-all ((s str) (acc (list ev/Val))) -> (list ev/Val) (b85-words s (len s) acc))
+  (def packed-weights-onto ((acc (list ev/Val))) -> (list ev/Val)
+    (let* ((a1 (b85-all (b-gru-b85) (b85-all (w-out-b85) acc)))
+           (a2 (b85-all (w-gru-b85) (b85-all (u-gru-b85) a1))))
+      (b85-all (w-in-b85) (b85-all (b-in-b85) a2))))
+
+  ;; All 1146 packed weight words.
+  (def rnn-vad-packed-weights-vals () -> (list ev/Val) (packed-weights-onto nil))
 
   ;; Exact pre-scaled `kOutputDenseBias[0]` (`-50 / 256.0`).
   (def output-dense-bias-f64 () -> f64 (f64* -50.0 0.00390625))
 
-  ;; ---- SIMD128 `[out_tile_4][in_elem]` column-major tile packers (§3.1) ----
+  ;; ---- SIMD128 `[out_tile_4][in_elem]` column-major tile packers (section 3.1) ----
 
-  ;; Linear decode of `n` scaled `int8` entries from `hx` into `ev/Val` list.
-  (def- pack-linear-loop ((hx str) (i i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= i n) (reverse acc)
-      (pack-linear-loop hx (fx+ i 1) n (cons (ev/VF (hex-s8-scaled hx i)) acc))))
+  ;; `int8` lane at bit `sh` of packed word `u`, scaled by `1/256`.
+  (def- s8-val ((u i64) (sh i64)) -> ev/Val
+    (let ((b (fxand (fxshr u sh) 255))) (ev/VF (f64* (f64 (if (fx>= b 128) (fx- b 256) b)) 0.00390625))))
 
-  ;; Pack input dense weights into `W_in_pack[g * 42 + i][l] = kWeightsScale * W[i * 24 + 4*g + l]`.
-  (def- pack-win-loop ((hx str) (g i64) (i i64) (l i64) (acc (list ev/Val))) -> (list ev/Val)
+  ;; Prepend the `rows * 6` packed words of `s` from word `base` to `acc`, transposed to `[g][i]` tile order and scaled:
+  ;; `M_pack[g * rows + i][l] = M[i][4*g + l] / 256` (called with the last tile `g = 5`, `i = rows - 1`).
+  (def- pack-tiles ((s str) (base i64) (rows i64) (g i64) (i i64) (acc (list ev/Val))) -> (list ev/Val)
     (cond
-      ((fx>= g 6) (reverse acc))
-      ((fx>= i 42) (pack-win-loop hx (fx+ g 1) 0 0 acc))
-      ((fx>= l 4) (pack-win-loop hx g (fx+ i 1) 0 acc))
-      (t (let ((src-ix (fx+ (fx* i 24) (fx+ (fxshl g 2) l))))
-           (pack-win-loop hx g i (fx+ l 1) (cons (ev/VF (hex-s8-scaled hx src-ix)) acc))))))
+      ((fx< g 0) acc)
+      ((fx< i 0) (pack-tiles s base rows (fx- g 1) (fx- rows 1) acc))
+      (t (let* ((w (fx+ base (fx+ (fx* i 6) g))) (p (fx+ (fx* 5 w) (fx/ w 24))) (u (b85-num s p (fx+ p 5) 0)))
+           (pack-tiles s base rows g (fx- i 1)
+                       (cons (s8-val u 0) (cons (s8-val u 8) (cons (s8-val u 16) (cons (s8-val u 24) acc)))))))))
 
-  ;; Pack GRU weight matrix (`W` or `U`) into `M_pack[(q * 6 + g) * 24 + i][l] = scale * M[i * 72 + q * 24 + 4*g + l]`.
-  (def- pack-gru-loop ((hx str) (q i64) (g i64) (i i64) (l i64) (acc (list ev/Val))) -> (list ev/Val)
-    (cond
-      ((fx>= q 3) (reverse acc))
-      ((fx>= g 6) (pack-gru-loop hx (fx+ q 1) 0 0 0 acc))
-      ((fx>= i 24) (pack-gru-loop hx q (fx+ g 1) 0 0 acc))
-      ((fx>= l 4) (pack-gru-loop hx q g (fx+ i 1) 0 acc))
-      (t (let ((src-ix (fx+ (fx* i 72) (fx+ (fx* q 24) (fx+ (fxshl g 2) l)))))
-           (pack-gru-loop hx q g i (fx+ l 1) (cons (ev/VF (hex-s8-scaled hx src-ix)) acc))))))
+  ;; Pack the three gate matrices of `rows` rows in `s`.
+  (def- pack-gates ((s str) (rows i64)) -> (list ev/Val)
+    (let ((q (fx* 6 rows)) (i (fx- rows 1)))
+      (pack-tiles s 0 rows 5 i (pack-tiles s q rows 5 i (pack-tiles s (fx* 2 q) rows 5 i nil)))))
 
   ;; Packed `W_in_pack` (1008 floats = 6 tiles * 42 inputs * 4 lanes).
-  (def w-in-pack-vals () -> (list ev/Val) (pack-win-loop (raw-input-dense-w) 0 0 0 nil))
+  (def w-in-pack-vals () -> (list ev/Val) (pack-tiles (w-in-b85) 0 42 5 41 nil))
 
   ;; Packed `B_in_pack` (24 floats = 6 tiles * 4 lanes).
-  (def b-in-pack-vals () -> (list ev/Val) (pack-linear-loop (raw-input-dense-b) 0 24 nil))
+  (def b-in-pack-vals () -> (list ev/Val) (pack-tiles (b-in-b85) 0 1 5 0 nil))
 
   ;; Packed `W_gru_pack` (1728 floats = 3 gates * 6 tiles * 24 inputs * 4 lanes).
-  (def w-gru-pack-vals () -> (list ev/Val) (pack-gru-loop (raw-hidden-gru-w) 0 0 0 0 nil))
+  (def w-gru-pack-vals () -> (list ev/Val) (pack-gates (w-gru-b85) 24))
 
   ;; Packed `U_gru_pack` (1728 floats = 3 gates * 6 tiles * 24 states * 4 lanes).
-  (def u-gru-pack-vals () -> (list ev/Val) (pack-gru-loop (raw-hidden-gru-u) 0 0 0 0 nil))
+  (def u-gru-pack-vals () -> (list ev/Val) (pack-gates (u-gru-b85) 24))
 
   ;; Packed `B_gru_pack` (72 floats = 3 gates * 6 tiles * 4 lanes).
-  (def b-gru-pack-vals () -> (list ev/Val) (pack-linear-loop (raw-hidden-gru-b) 0 72 nil))
+  (def b-gru-pack-vals () -> (list ev/Val) (pack-gates (b-gru-b85) 1))
 
   ;; Packed `W_out_pack` (24 floats = 6 tiles * 4 lanes).
-  (def w-out-pack-vals () -> (list ev/Val) (pack-linear-loop (raw-output-dense-w) 0 24 nil))
-
-  ;; Pack `n` linear `int8` bytes (multiple of 4) from `hx` as `n/4` signed `i32` words onto `acc`.
-  (def- pack-u8-linear ((hx str) (i i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)
-    (if (fx>= i n) acc
-      (pack-u8-linear hx (fx+ i 4) n
-        (cons (pack-u8x4-vi (hex-u8 hx i) (hex-u8 hx (fx+ i 1))
-                            (hex-u8 hx (fx+ i 2)) (hex-u8 hx (fx+ i 3))) acc))))
-
-  ;; Pack `W_in` in contiguous row-major `[i][0..23]` (`42` inputs * `6` tiles * `4` lanes = 252 `i32` words)
-  ;; so unpacked `rv_w` hits 256-bit YMM paired GEMV (`emit_x64_gemv`) and contiguous NEON streaming (`emit_a64_gemv`).
-  (def- pack-u8-win ((hx str) (acc (list ev/Val))) -> (list ev/Val)
-    (pack-u8-linear hx 0 1008 acc))
-
-  ;; Pack GRU weight matrix (`W` or `U`) in gate-major `[q][i][0..23]` (`3` gates * `24` cols * `6` tiles = 432 `i32` words).
-  (def- pack-u8-gru ((hx str) (q i64) (i i64) (g i64) (acc (list ev/Val))) -> (list ev/Val)
-    (cond
-      ((fx>= q 3) acc)
-      ((fx>= i 24) (pack-u8-gru hx (fx+ q 1) 0 0 acc))
-      ((fx>= g 6) (pack-u8-gru hx q (fx+ i 1) 0 acc))
-      (t (let ((b (fx+ (fx* i 72) (fx+ (fx* q 24) (fxshl g 2)))))
-           (pack-u8-gru hx q i (fx+ g 1)
-             (cons (pack-u8x4-vi (hex-u8 hx b) (hex-u8 hx (fx+ b 1))
-                                 (hex-u8 hx (fx+ b 2)) (hex-u8 hx (fx+ b 3))) acc))))))
-
-  ;; All 6 RNNoise int8 weight tensors packed 4x signed `int8` per `i32` (`1146` words = 4,584 B vs 18,336 B f32):
-  ;; `[0..251]=W_in, [252..257]=B_in, [258..689]=W_gru, [690..1121]=U_gru, [1122..1139]=B_gru, [1140..1145]=W_out`.
-  (def rnn-vad-packed-weights-vals () -> (list ev/Val)
-    (let* ((a1 (pack-u8-win (raw-input-dense-w) nil))
-           (a2 (pack-u8-linear (raw-input-dense-b) 0 24 a1))
-           (a3 (pack-u8-gru (raw-hidden-gru-w) 0 0 0 a2))
-           (a4 (pack-u8-gru (raw-hidden-gru-u) 0 0 0 a3))
-           (a5 (pack-u8-linear (raw-hidden-gru-b) 0 72 a4))
-           (a6 (pack-u8-linear (raw-output-dense-w) 0 24 a5)))
-      (reverse a6)))
+  (def w-out-pack-vals () -> (list ev/Val) (pack-tiles (w-out-b85) 0 1 5 0 nil))
 
   ;; ---- Verbatim 201-entry `TansigApproximated` LUT (`rnn_activations.h`) ----
 
-  ;; Entries `0..100` of `rnnoise::kTansigTable`.
-  (def- tansig-lut-part1 () -> (list f64)
-    (list
-      0.000000 0.039979 0.079830 0.119427 0.158649 0.197375 0.235496 0.272905 0.309507 0.345214
-      0.379949 0.413644 0.446244 0.477700 0.507977 0.537050 0.564900 0.591519 0.616909 0.641077
-      0.664037 0.685809 0.706419 0.725897 0.744277 0.761594 0.777888 0.793199 0.807569 0.821040
-      0.833655 0.845456 0.856485 0.866784 0.876393 0.885352 0.893698 0.901468 0.908698 0.915420
-      0.921669 0.927473 0.932862 0.937863 0.942503 0.946806 0.950795 0.954492 0.957917 0.961090
-      0.964028 0.966747 0.969265 0.971594 0.973749 0.975743 0.977587 0.979293 0.980869 0.982327
-      0.983675 0.984921 0.986072 0.987136 0.988119 0.989027 0.989867 0.990642 0.991359 0.992020
-      0.992631 0.993196 0.993718 0.994199 0.994644 0.995055 0.995434 0.995784 0.996108 0.996407
-      0.996682 0.996937 0.997172 0.997389 0.997590 0.997775 0.997946 0.998104 0.998249 0.998384
-      0.998508 0.998623 0.998728 0.998826 0.998916 0.999000 0.999076 0.999147 0.999213 0.999273
-      0.999329))
+  ;; `rnnoise::kTansigTable` in units of `1e-6`, 4 base-85 digits per entry, 30 entries per line.
+  (def- tansig-b85 () -> str
+    "*****/WG*5.9*:W,*?{Q*EE/*J#X*Oka*Tq@*YlG*^[~*c?L*gjy*l4**pD$*tF>*x9u*{t.+*Jj+-h1+0w$+3xG+6ko+9Q|+<+$+>Ly+@b_+Blj+Dko+F`C
++HJf+J+X+KXC+L|Q+NCU+OWw+Pe2+QkU+RkZ+Sea+TZ8+UIP+V3r+Vnd+WPA+X-v+X#p+Y3E+Y[^+Z+z+ZNU+ZnT+[74+[RV+[kt+#.F+#D,+#X2+#j`+#{m
++]6a+]ED+]Rr+]_I+]jy+]u^+^*T+^3^+^<.+^Cp+^K++^Qb+^Wn+^]Q+^be+^gW+^k~+^p3+^sx+^wO+^zc+^}c+_+O+_-~+_0H+_2W+_4X+_6L+_83+_9e
++_$7+_<U+_=i+_>v+_?{+_@z+_Aq+_Bc+_CP+_D7+_Do+_EN+_E}+_FT+_F}+_GM+_Gp+_H$+_HX+_Hs+_I8+_IO+_Id+_Ix+_J5+_JF+_JU+_Jd+_Jq+_J}
++_K4+_K>+_KH+_KP+_KY+_K`+_Kg+_Kn+_Kt+_Ky+_K~+_L.+_L2+_L6+_L:+_L=+_L@+_LC+_LF+_LH+_LK+_LM+_LO+_LP+_LR+_LT+_LU+_LV+_LX+_LY
++_LZ+_L[+_L#+_L#+_L]+_L^+_L^+_L_+_L`+_L`+_L`+_La+_La+_Lb+_Lb+_Lb+_Lc+_Lc+_Lc+_Lc+_Lc+_Ld+_Ld+_Ld+_Ld+_Ld+_Ld+_Le+_Le+_Le
++_Le+_Le+_Le+_Le+_Le+_Le+_Le+_Le+_Le+_Le+_Lf+_Lf+_Lf+_Lf+_Lf+_Lf+_Lf+_Lf+_Lf+_Lf+_Lf")
 
-  ;; Entries `101..200` of `rnnoise::kTansigTable`.
-  (def- tansig-lut-part2 () -> (list f64)
-    (list
-      0.999381 0.999428 0.999472 0.999513 0.999550 0.999585 0.999617 0.999646 0.999673 0.999699
-      0.999722 0.999743 0.999763 0.999781 0.999798 0.999813 0.999828 0.999841 0.999853 0.999865
-      0.999875 0.999885 0.999893 0.999902 0.999909 0.999916 0.999923 0.999929 0.999934 0.999939
-      0.999944 0.999948 0.999952 0.999956 0.999959 0.999962 0.999965 0.999968 0.999970 0.999973
-      0.999975 0.999977 0.999978 0.999980 0.999982 0.999983 0.999984 0.999986 0.999987 0.999988
-      0.999989 0.999990 0.999990 0.999991 0.999992 0.999992 0.999993 0.999994 0.999994 0.999994
-      0.999995 0.999995 0.999996 0.999996 0.999996 0.999997 0.999997 0.999997 0.999997 0.999997
-      0.999998 0.999998 0.999998 0.999998 0.999998 0.999998 0.999999 0.999999 0.999999 0.999999
-      0.999999 0.999999 0.999999 0.999999 0.999999 0.999999 0.999999 0.999999 0.999999 1.000000
-      1.000000 1.000000 1.000000 1.000000 1.000000 1.000000 1.000000 1.000000 1.000000 1.000000))
+  ;; Prepend entries `0 .. k` of the base-85 table `s` to `acc`.
+  (def- tansig-loop ((s str) (k i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx< k 0)
+      acc
+      (let ((p (fx+ (fx* 4 k) (fx/ k 30))))
+        (tansig-loop s (fx- k 1)
+                     (cons (ev/VF (fe/f32-round (f64/ (f64 (b85-num s p (fx+ p 4) 0)) 1000000.0))) acc)))))
 
   ;; Exact 201-entry `TansigApproximated` LUT as `ev/Val` list.
-  (def tansig-lut-vals () -> (list ev/Val)
-    (fc/vf-list (append (tansig-lut-part1) (tansig-lut-part2)) nil))
+  (def tansig-lut-vals () -> (list ev/Val) (tansig-loop (tansig-b85) 200 nil))
 
   ;; ---- 22x22 DCT table, half-Vorbis window, Opus 20-band ramp, sub-harmonic pitch tables ----
 

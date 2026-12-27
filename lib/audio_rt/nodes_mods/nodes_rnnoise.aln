@@ -14,6 +14,8 @@
     w8b-neural-ns-program w10c-neural-voice-program rnnoise-trace-program)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x stmts onto b-when b-let let-f let-v let-i set-f set-v st-f st-v
+    st-i out for when-m if-m splice))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_rnn_vad_fft :as rvfft)
@@ -21,301 +23,196 @@
   (import audio_rt.nodes_rnnoise_feat :as rnf)
   (import audio_rt.nodes_agc :as nagc)
 
+  (ir-builders)
+
   ;; ---- 6-Tile Register-Resident `TF32x4` GEMV & GRU Inference ----
 
   ;; Load 6 `TF32x4` bias vectors `a0..a5` from `rn_w[b-ix + 0..20]`.
-  (def- emit-load6-bias ((b-ix ir/IExpr)) -> (list ir/Stmt)
-    (let ((v4 (ir/TF32x4)))
-      (list
-        (ir/SLet "a0" v4 (ir/XLoad v4 "rn_w" b-ix))
-        (ir/SLet "a1" v4 (ir/XLoad v4 "rn_w" (ir/IAdd b-ix (ir/IConst 4))))
-        (ir/SLet "a2" v4 (ir/XLoad v4 "rn_w" (ir/IAdd b-ix (ir/IConst 8))))
-        (ir/SLet "a3" v4 (ir/XLoad v4 "rn_w" (ir/IAdd b-ix (ir/IConst 12))))
-        (ir/SLet "a4" v4 (ir/XLoad v4 "rn_w" (ir/IAdd b-ix (ir/IConst 16))))
-        (ir/SLet "a5" v4 (ir/XLoad v4 "rn_w" (ir/IAdd b-ix (ir/IConst 20)))))))
+  (def- load6-bias ((after (list ir/Stmt)) (b-ix ir/IExpr)) -> (list ir/Stmt)
+    (onto after
+      (let-v "a0" (ld "rn_w" b-ix))
+      (let-v "a1" (ld "rn_w" (+ b-ix 4)))
+      (let-v "a2" (ld "rn_w" (+ b-ix 8)))
+      (let-v "a3" (ld "rn_w" (+ b-ix 12)))
+      (let-v "a4" (ld "rn_w" (+ b-ix 16)))
+      (let-v "a5" (ld "rn_w" (+ b-ix 20)))))
 
   ;; Emit 6-tile parallel `TF32x4` GEMV step: `a0..a5 += splat(src-rn[iv]) * rn_w[w-base + 24*iv + {0..20}]`.
-  (def- emit-gemv6-step ((fused bool) (src-rn str) (iv str) (w-base ir/IExpr)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (b0 (ir/IAdd w-base (ir/IMulc 24 (ir/IVar iv)))))
-      (list
-        (ir/SLet "xv" v4 (ir/XSplat v4 (ir/XLoad f32 src-rn (ir/IVar iv))))
-        (ir/SSet "a0" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" b0) (ir/XVar "a0")))
-        (ir/SSet "a1" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd b0 (ir/IConst 4))) (ir/XVar "a1")))
-        (ir/SSet "a2" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd b0 (ir/IConst 8))) (ir/XVar "a2")))
-        (ir/SSet "a3" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd b0 (ir/IConst 12))) (ir/XVar "a3")))
-        (ir/SSet "a4" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd b0 (ir/IConst 16))) (ir/XVar "a4")))
-        (ir/SSet "a5" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd b0 (ir/IConst 20))) (ir/XVar "a5"))))))
+  (def- gemv6-step ((after (list ir/Stmt)) (fused bool) (src-rn str) (iv str) (w-base ir/IExpr)) -> (list ir/Stmt)
+    (let ((b0 (ix-x (+ w-base (* 24 (ir/IVar iv))))))
+      (onto after
+        (let-v "xv" (splat (ld src-rn (ir/IVar iv))))
+        (set-v "a0" (mac fused "xv" (ld "rn_w" b0) "a0"))
+        (set-v "a1" (mac fused "xv" (ld "rn_w" (+ b0 4)) "a1"))
+        (set-v "a2" (mac fused "xv" (ld "rn_w" (+ b0 8)) "a2"))
+        (set-v "a3" (mac fused "xv" (ld "rn_w" (+ b0 12)) "a3"))
+        (set-v "a4" (mac fused "xv" (ld "rn_w" (+ b0 16)) "a4"))
+        (set-v "a5" (mac fused "xv" (ld "rn_w" (+ b0 20)) "a5")))))
 
   ;; Reusable tiled GRU emitter (`N = 24 * ntiles`, `SIGMOID`/`SIGMOID`/`RELU`), reading `in-rn[0..m-1]` and updating `st-rn[0..n-1]` via `safe-v4`.
-  (def- emit-rnnoise-gru ((fused bool) (pfx str) (m i64) (n i64) (in-rn str) (st-rn str)
+  (def- rnnoise-gru ((after (list ir/Stmt)) (fused bool) (pfx str) (m i64) (n i64) (in-rn str) (st-rn str)
                           (w-in-off i64) (w-rec-off i64) (b-off i64)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (ntiles (fx/ n 24)) (n4 (fx/ n 4))
-           (g4 (ir/IMulc 4 (ir/IVar "g")))
-           (t24 (ir/IMulc 24 (ir/IVar "t")))
-           (qt (ir/IAdd (ir/IMulc ntiles (ir/IVar "q")) (ir/IVar "t")))
-           (b-ix (ir/IAdd (ir/IConst b-off) (ir/IAdd (ir/IMulc n (ir/IVar "q")) t24)))
-           (wi-ix (ir/IAdd (ir/IConst w-in-off) (ir/IMulc (fx* m 24) qt)))
-           (wr-ix (ir/IAdd (ir/IConst w-rec-off) (ir/IMulc (fx* n 24) qt))))
-      (list
+    (let* ((ntiles (fx/ n 24)) (n4 (fx/ n 4)) (g4 (ix-x (* 4 "g"))) (t24 (ix-x (* 24 "t")))
+           (qt (ix-x (+ (* ntiles "q") "t")))
+           (b-ix (ix-x (+ (ir/IConst b-off) (+ (* n "q") t24))))
+           (wi-ix (ix-x (+ (ir/IConst w-in-off) (* (fx* m 24) qt))))
+           (wr-ix (ix-x (+ (ir/IConst w-rec-off) (* (fx* n 24) qt)))))
+      (onto after
         ;; Snapshot `h_old` into `rn_gh` and `rn_ghr` (`q=0,1` read `h_old`; `q=2` reads `h_old * r`)
-        (ir/SFor "g" n4
-          (list
-            (ir/SLet "h0" v4 (ir/XLoad v4 st-rn g4))
-            (ir/SStore v4 "rn_gh" g4 (ir/XVar "h0"))
-            (ir/SStore v4 "rn_ghr" g4 (ir/XVar "h0"))))
+        (for "g" n4 (let-v "h0" (ld st-rn g4)) (st-v "rn_gh" g4 "h0") (st-v "rn_ghr" g4 "h0"))
         ;; 3-gate loop (`q = 0`: z, `q = 1`: r, `q = 2`: candidate h)
-        (ir/SFor "q" 3
-          (list
-            (ir/SFor "t" ntiles
-              (append (emit-load6-bias b-ix)
-                (append
-                  (list
-                    (ir/SFor "j" m (emit-gemv6-step fused in-rn "j" wi-ix))
-                    (ir/SFor "j" n (emit-gemv6-step fused "rn_ghr" "j" wr-ix)))
-                  (append (fc/emit-store6 "rn_gt")
-                    (list
-                      (ir/SIf (ir/XICmp (ir/ILtS) i32 (ir/XIdx (ir/IVar "q")) (rnf/ki32 2))
-                        (list
-                          (ir/SFor "o" 24
-                            (append (rnf/emit-sigmoid-rn (cat pfx "g") (ir/XLoad f32 "rn_gt" (ir/IVar "o")) "gv")
-                              (list
-                                (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "q")) (rnf/ki32 0))
-                                  (list (ir/SStore f32 "rn_gz" (ir/IAdd t24 (ir/IVar "o")) (ir/XVar "gv")))
-                                  (list (ir/SStore f32 "rn_gr" (ir/IAdd t24 (ir/IVar "o")) (ir/XVar "gv"))))))))
-                        (list
-                          ;; Candidate ReLU + GRU state commit: `h_new = z * h_old + (1 - z) * max(0, c)`
-                          (ir/SFor "g" 6
-                            (let ((go (ir/IAdd t24 g4)))
-                              (list
-                                (ir/SLet "cv" v4 (ir/XFBin (ir/FPmax) v4 (ir/XLoad v4 "rn_gt" g4) (rnf/kf32x4 0.0)))
-                                (ir/SLet "zv" v4 (ir/XLoad v4 "rn_gz" go))
-                                (ir/SLet "hv" v4 (ir/XLoad v4 "rn_gh" go))
-                                (ir/SLet "hn" v4 (rnf/fmac fused v4 (ir/XFBin (ir/FSub) v4 (rnf/kf32x4 1.0) (ir/XVar "zv"))
-                                                           (ir/XVar "cv")
-                                                           (ir/XFBin (ir/FMul) v4 (ir/XVar "zv") (ir/XVar "hv"))))
-                                (ir/SStore v4 st-rn go (rnf/safe-v4 (ir/XVar "hn")))))))))))))
-            ;; After all tiles of `q = 1` complete, compute `rn_ghr = rn_gh * rn_gr` for `q = 2`
-            (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XIdx (ir/IVar "q")) (rnf/ki32 1))
-              (list
-                (ir/SFor "g" n4
-                  (list (ir/SStore v4 "rn_ghr" g4
-                                   (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "rn_gh" g4) (ir/XLoad v4 "rn_gr" g4))))))
-              nil))))))
+        (for "q" 3
+          (for "t" ntiles
+            (load6-bias b-ix)
+            (for "j" m (gemv6-step fused in-rn "j" wi-ix))
+            (for "j" n (gemv6-step fused "rn_ghr" "j" wr-ix))
+            (splice (fc/emit-store6 "rn_gt"))
+            (if-m (i< (idx "q") 2)
+              (stmts
+                (for "o" 24
+                  (splice (rnf/emit-sigmoid-rn (cat pfx "g") (f-x (ld "rn_gt" "o")) "gv"))
+                  (if-m (i= (idx "q") 0)
+                    (stmts (st-f "rn_gz" (+ t24 "o") "gv"))
+                    (stmts (st-f "rn_gr" (+ t24 "o") "gv")))))
+              (stmts
+                ;; Candidate ReLU + GRU state commit: `h_new = z * h_old + (1 - z) * max(0, c)`
+                (for "g" 6
+                  (b-let ((go (ix-x (+ t24 g4))))
+                    (let-v "cv" (max (ld "rn_gt" g4) 0.0))
+                    (let-v "zv" (ld "rn_gz" go))
+                    (let-v "hv" (ld "rn_gh" go))
+                    (let-v "hn" (mac fused (- 1.0 "zv") "cv" (* "zv" "hv")))
+                    (st-v st-rn go (safe "hn")))))))
+          ;; After all tiles of `q = 1` complete, compute `rn_ghr = rn_gh * rn_gr` for `q = 2`
+          (when-m (i= (idx "q") 1) (for "g" n4 (st-v "rn_ghr" g4 (* (ld "rn_gh" g4) (ld "rn_gr" g4)))))))))
 
   ;; Emit `denoise_out` (`96 -> 22`, `SIGMOID`): 5 `TF32x4` tiles (`0..19`) + 2 SIMD4 dot products (`20..21`).
-  (def- emit-denoise-out ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4))
-          (j20 (ir/IAdd (ir/IConst 85372) (ir/IMulc 20 (ir/IVar "j"))))
-          (g4 (ir/IMulc 4 (ir/IVar "g"))))
-      (list
-        (ir/SFor "sdo" 1
-          (list
-            (ir/SLet "a0" v4 (ir/XLoad v4 "rn_w" (ir/IConst 87484)))
-            (ir/SLet "a1" v4 (ir/XLoad v4 "rn_w" (ir/IConst 87488)))
-            (ir/SLet "a2" v4 (ir/XLoad v4 "rn_w" (ir/IConst 87492)))
-            (ir/SLet "a3" v4 (ir/XLoad v4 "rn_w" (ir/IConst 87496)))
-            (ir/SLet "a4" v4 (ir/XLoad v4 "rn_w" (ir/IConst 87500)))
-            (ir/SFor "j" 96
-              (list
-                (ir/SLet "xv" v4 (ir/XSplat v4 (ir/XLoad f32 "rn_h_den" (ir/IVar "j"))))
-                (ir/SSet "a0" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" j20) (ir/XVar "a0")))
-                (ir/SSet "a1" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd j20 (ir/IConst 4))) (ir/XVar "a1")))
-                (ir/SSet "a2" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd j20 (ir/IConst 8))) (ir/XVar "a2")))
-                (ir/SSet "a3" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd j20 (ir/IConst 12))) (ir/XVar "a3")))
-                (ir/SSet "a4" (rnf/fmac fused v4 (ir/XVar "xv") (ir/XLoad v4 "rn_w" (ir/IAdd j20 (ir/IConst 16))) (ir/XVar "a4")))))
-            (ir/SStore v4 "rn_g" (ir/IConst 0) (ir/XVar "a0"))
-            (ir/SStore v4 "rn_g" (ir/IConst 4) (ir/XVar "a1"))
-            (ir/SStore v4 "rn_g" (ir/IConst 8) (ir/XVar "a2"))
-            (ir/SStore v4 "rn_g" (ir/IConst 12) (ir/XVar "a3"))
-            (ir/SStore v4 "rn_g" (ir/IConst 16) (ir/XVar "a4"))
-            (ir/SLet "v20" v4 (rnf/kf32x4 0.0))
-            (ir/SLet "v21" v4 (rnf/kf32x4 0.0))
-            (ir/SFor "g" 24
-              (list
-                (ir/SLet "hv" v4 (ir/XLoad v4 "rn_h_den" g4))
-                (ir/SSet "v20" (rnf/fmac fused v4 (ir/XVar "hv") (ir/XLoad v4 "rn_w" (ir/IAdd (ir/IConst 87292) g4)) (ir/XVar "v20")))
-                (ir/SSet "v21" (rnf/fmac fused v4 (ir/XVar "hv") (ir/XLoad v4 "rn_w" (ir/IAdd (ir/IConst 87388) g4)) (ir/XVar "v21")))))
-            (ir/SStore f32 "rn_g" (ir/IConst 20)
-                       (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "rn_w" (ir/IConst 87504)) (ir/XHadd v4 (ir/XVar "v20"))))
-            (ir/SStore f32 "rn_g" (ir/IConst 21)
-                       (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "rn_w" (ir/IConst 87505)) (ir/XHadd v4 (ir/XVar "v21"))))))
-        (ir/SFor "o" 22
-          (append (rnf/emit-sigmoid-rn "do" (ir/XLoad f32 "rn_g" (ir/IVar "o")) "gv")
-                  (list (ir/SStore f32 "rn_g" (ir/IVar "o") (ir/XVar "gv"))))))))
+  (def- denoise-out ((after (list ir/Stmt)) (fused bool)) -> (list ir/Stmt)
+    (let ((j20 (ix-x (+ 85372 (* 20 "j")))) (g4 (ix-x (* 4 "g"))))
+      (onto after
+        (for "sdo" 1
+          (let-v "a0" (ld "rn_w" 87484)) (let-v "a1" (ld "rn_w" 87488)) (let-v "a2" (ld "rn_w" 87492))
+          (let-v "a3" (ld "rn_w" 87496)) (let-v "a4" (ld "rn_w" 87500))
+          (for "j" 96
+            (let-v "xv" (splat (ld "rn_h_den" "j")))
+            (set-v "a0" (mac fused "xv" (ld "rn_w" j20) "a0"))
+            (set-v "a1" (mac fused "xv" (ld "rn_w" (+ j20 4)) "a1"))
+            (set-v "a2" (mac fused "xv" (ld "rn_w" (+ j20 8)) "a2"))
+            (set-v "a3" (mac fused "xv" (ld "rn_w" (+ j20 12)) "a3"))
+            (set-v "a4" (mac fused "xv" (ld "rn_w" (+ j20 16)) "a4")))
+          (st-v "rn_g" 0 "a0") (st-v "rn_g" 4 "a1") (st-v "rn_g" 8 "a2") (st-v "rn_g" 12 "a3") (st-v "rn_g" 16 "a4")
+          (let-v "v20" 0.0) (let-v "v21" 0.0)
+          (for "g" 24
+            (let-v "hv" (ld "rn_h_den" g4))
+            (set-v "v20" (mac fused "hv" (ld "rn_w" (+ 87292 g4)) "v20"))
+            (set-v "v21" (mac fused "hv" (ld "rn_w" (+ 87388 g4)) "v21")))
+          (st-f "rn_g" 20 (+ (ld "rn_w" 87504) (hadd "v20")))
+          (st-f "rn_g" 21 (+ (ld "rn_w" 87505) (hadd "v21"))))
+        (for "o" 22 (splice (rnf/emit-sigmoid-rn "do" (f-x (ld "rn_g" "o")) "gv")) (st-f "rn_g" "o" "gv")))))
 
   ;; Emit full `compute_rnn` (`rnn.c:133-152`): reads `rn_feat[0..41]`, updates GRU states, writes `rn_g[0..21]` and `rn_f[1] = vad_prob`.
   (def emit-rnnoise-rnn ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (v4 (ir/TF32x4)) (g4 (ir/IMulc 4 (ir/IVar "g"))))
-      (append
-        (list
-          ;; 1. `input_dense` (`42 -> 24`, `TANSIG`): `rn_w[0..1007]`, bias `rn_w[1008..1031]`
-          (ir/SFor "sid" 1
-            (append (emit-load6-bias (ir/IConst 1008))
-              (append (list (ir/SFor "j" 42 (emit-gemv6-step fused "rn_feat" "j" (ir/IConst 0))))
-                      (fc/emit-store6 "rn_d0"))))
-          (ir/SFor "o" 24
-            (append (rnf/emit-tansig-rn "id" (ir/XLoad f32 "rn_d0" (ir/IVar "o")) "tv")
-                    (list (ir/SStore f32 "rn_d0" (ir/IVar "o") (ir/XVar "tv"))))))
-        (append (emit-rnnoise-gru fused "vg" 24 24 "rn_d0" "rn_h_vad" 1032 2760 4488)
-          (append
-            (list
-              ;; 3. `vad_output` (`24 -> 1`, `SIGMOID`): `rn_w[4560..4583]`, bias `rn_w[4584]`
-              (ir/SLet "vacc" v4 (rnf/kf32x4 0.0))
-              (ir/SFor "g" 6
-                (list (ir/SSet "vacc" (rnf/fmac fused v4 (ir/XLoad v4 "rn_h_vad" g4)
-                                                (ir/XLoad v4 "rn_w" (ir/IAdd (ir/IConst 4560) g4)) (ir/XVar "vacc")))))
-              (ir/SLet "vsum" f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "rn_w" (ir/IConst 4584)) (ir/XHadd v4 (ir/XVar "vacc")))))
-            (append (rnf/emit-sigmoid-rn "vo" (ir/XVar "vsum") "vp")
-              (append
-                (list
-                  (ir/SStore f32 "rn_f" (ir/IConst 1) (rnf/safe-f (ir/XVar "vp")))
-                  ;; 4. Assemble `rn_nin[0..89]` = `rn_d0[24]` + `rn_h_vad[24]` + `rn_feat[42]`
-                  (ir/SFor "g" 6
-                    (list
-                      (ir/SStore v4 "rn_nin" g4 (ir/XLoad v4 "rn_d0" g4))
-                      (ir/SStore v4 "rn_nin" (ir/IAdd (ir/IConst 24) g4) (ir/XLoad v4 "rn_h_vad" g4))))
-                  (ir/SFor "i" 42 (list (ir/SStore f32 "rn_nin" (ir/IAdd (ir/IConst 48) (ir/IVar "i"))
-                                                   (ir/XLoad f32 "rn_feat" (ir/IVar "i"))))))
-                (append (emit-rnnoise-gru fused "ng" 90 48 "rn_nin" "rn_h_noise" 4588 17548 24460)
-                  (append
-                    (list
-                      ;; 6. Assemble `rn_din[0..113]` = `rn_h_vad[24]` + `rn_h_noise[48]` + `rn_feat[42]`
-                      (ir/SFor "g" 6 (list (ir/SStore v4 "rn_din" g4 (ir/XLoad v4 "rn_h_vad" g4))))
-                      (ir/SFor "g" 12 (list (ir/SStore v4 "rn_din" (ir/IAdd (ir/IConst 24) g4) (ir/XLoad v4 "rn_h_noise" g4))))
-                      (ir/SFor "i" 42 (list (ir/SStore f32 "rn_din" (ir/IAdd (ir/IConst 72) (ir/IVar "i"))
-                                                       (ir/XLoad f32 "rn_feat" (ir/IVar "i"))))))
-                    (append (emit-rnnoise-gru fused "dg" 114 96 "rn_din" "rn_h_den" 24604 57436 85084)
-                            (emit-denoise-out fused)))))))))))
+    (let ((g4 (ix-x (* 4 "g"))))
+      (stmts
+        ;; 1. `input_dense` (`42 -> 24`, `TANSIG`): `rn_w[0..1007]`, bias `rn_w[1008..1031]`
+        (for "sid" 1
+          (load6-bias (ir/IConst 1008))
+          (for "j" 42 (gemv6-step fused "rn_feat" "j" (ir/IConst 0)))
+          (splice (fc/emit-store6 "rn_d0")))
+        (for "o" 24 (splice (rnf/emit-tansig-rn "id" (f-x (ld "rn_d0" "o")) "tv")) (st-f "rn_d0" "o" "tv"))
+        (rnnoise-gru fused "vg" 24 24 "rn_d0" "rn_h_vad" 1032 2760 4488)
+        ;; 3. `vad_output` (`24 -> 1`, `SIGMOID`): `rn_w[4560..4583]`, bias `rn_w[4584]`
+        (let-v "vacc" 0.0)
+        (for "g" 6 (set-v "vacc" (mac fused (ld "rn_h_vad" g4) (ld "rn_w" (+ 4560 g4)) "vacc")))
+        (let-f "vsum" (+ (ld "rn_w" 4584) (hadd "vacc")))
+        (splice (rnf/emit-sigmoid-rn "vo" (ir/XVar "vsum") "vp"))
+        (st-f "rn_f" 1 (safe "vp"))
+        ;; 4. Assemble `rn_nin[0..89]` = `rn_d0[24]` + `rn_h_vad[24]` + `rn_feat[42]`
+        (for "g" 6 (st-v "rn_nin" g4 (ld "rn_d0" g4)) (st-v "rn_nin" (+ 24 g4) (ld "rn_h_vad" g4)))
+        (for "i" 42 (st-f "rn_nin" (+ 48 "i") (ld "rn_feat" "i")))
+        (rnnoise-gru fused "ng" 90 48 "rn_nin" "rn_h_noise" 4588 17548 24460)
+        ;; 6. Assemble `rn_din[0..113]` = `rn_h_vad[24]` + `rn_h_noise[48]` + `rn_feat[42]`
+        (for "g" 6 (st-v "rn_din" g4 (ld "rn_h_vad" g4)))
+        (for "g" 12 (st-v "rn_din" (+ 24 g4) (ld "rn_h_noise" g4)))
+        (for "i" 42 (st-f "rn_din" (+ 72 "i") (ld "rn_feat" "i")))
+        (rnnoise-gru fused "dg" 114 96 "rn_din" "rn_h_den" 24604 57436 85084)
+        (denoise-out fused))))
 
   ;; ---- Pitch Filter, Gain Smoothing & Frame Synthesis ----
 
   ;; Exact `denoise.c:pitch_filter` + `lastg` smoothing (`alpha = 0.6f`) + `interp_band_gain` scaling of `X`.
   (def emit-pitch-filter ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)))
-      (append
-        (list
-          (ir/SFor "i" 22
-            (list
-              (ir/SLet "ep" f32 (ir/XLoad f32 "rn_exp" (ir/IVar "i")))
-              (ir/SLet "gi" f32 (ir/XLoad f32 "rn_g" (ir/IVar "i")))
-              (ir/SLet "rv" f32 (rnf/kf32 1.0))
-              (ir/SIf (ir/XFCmp (ir/FLe) f32 (ir/XVar "ep") (ir/XVar "gi"))
-                (list
-                  (ir/SLet "e2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "ep") (ir/XVar "ep")))
-                  (ir/SLet "g2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "gi") (ir/XVar "gi")))
-                  (ir/SLet "num" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "e2") (ir/XFBin (ir/FSub) f32 (rnf/kf32 1.0) (ir/XVar "g2"))))
-                  (ir/SLet "den" f32 (rnf/fmac fused f32 (ir/XVar "g2") (ir/XFBin (ir/FSub) f32 (rnf/kf32 1.0) (ir/XVar "e2")) (rnf/kf32 0.001)))
-                  (ir/SSet "rv" (ir/XFUn (ir/FSqrt) f32
-                                         (ir/XFBin (ir/FPmin) f32 (rnf/kf32 1.0)
-                                                   (ir/XFBin (ir/FPmax) f32 (rnf/kf32 0.0) (ir/XFBin (ir/FDiv) f32 (ir/XVar "num") (ir/XVar "den")))))))
-                nil)
-              (ir/SStore f32 "rn_tmp22" (ir/IVar "i")
-                         (ir/XFBin (ir/FMul) f32 (ir/XVar "rv")
-                                   (ir/XFUn (ir/FSqrt) f32 (ir/XFBin (ir/FDiv) f32 (ir/XLoad f32 "rn_ex" (ir/IVar "i"))
-                                                                     (ir/XFBin (ir/FAdd) f32 (rnf/kf32 1.0e-8) (ir/XLoad f32 "rn_ep" (ir/IVar "i"))))))))))
-        (append (rnf/emit-interp-band-gain fused "rn_tmp22" "rn_gf")
-          (append
-            (list
-              (ir/SFor "i" 481
-                (list
-                  (ir/SLet "rf" f32 (ir/XLoad f32 "rn_gf" (ir/IVar "i")))
-                  (ir/SStore f32 "rn_xre" (ir/IVar "i") (rnf/fmac fused f32 (ir/XVar "rf") (ir/XLoad f32 "rn_pre" (ir/IVar "i"))
-                                                                  (ir/XLoad f32 "rn_xre" (ir/IVar "i"))))
-                  (ir/SStore f32 "rn_xim" (ir/IVar "i") (rnf/fmac fused f32 (ir/XVar "rf") (ir/XLoad f32 "rn_pim" (ir/IVar "i"))
-                                                                  (ir/XLoad f32 "rn_xim" (ir/IVar "i")))))))
-            (append (rnf/emit-band-energy fused "rn_xre" "rn_xim" "rn_tmp22")
-              (append
-                (list
-                  (ir/SFor "i" 22
-                    (list
-                      (ir/SStore f32 "rn_tmp22" (ir/IVar "i")
-                                 (ir/XFUn (ir/FSqrt) f32 (ir/XFBin (ir/FDiv) f32 (ir/XLoad f32 "rn_ex" (ir/IVar "i"))
-                                                                   (ir/XFBin (ir/FAdd) f32 (rnf/kf32 1.0e-8) (ir/XLoad f32 "rn_tmp22" (ir/IVar "i")))))))))
-                (append (rnf/emit-interp-band-gain fused "rn_tmp22" "rn_gf")
-                  (append
-                    (list
-                      (ir/SFor "i" 481
-                        (list
-                          (ir/SLet "nf" f32 (ir/XLoad f32 "rn_gf" (ir/IVar "i")))
-                          (ir/SStore f32 "rn_xre" (ir/IVar "i") (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rn_xre" (ir/IVar "i")) (ir/XVar "nf")))
-                          (ir/SStore f32 "rn_xim" (ir/IVar "i") (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rn_xim" (ir/IVar "i")) (ir/XVar "nf")))))
-                      ;; Gain smoothing `g[i] = max(g[i], 0.6 * lastg[i])`
-                      (ir/SFor "i" 22
-                        (list
-                          (ir/SLet "gs" f32 (ir/XFBin (ir/FPmax) f32 (ir/XLoad f32 "rn_g" (ir/IVar "i"))
-                                                      (ir/XFBin (ir/FMul) f32 (rnf/kf32 0.6) (ir/XLoad f32 "rn_lastg" (ir/IVar "i")))))
-                          (ir/SStore f32 "rn_g" (ir/IVar "i") (ir/XVar "gs"))
-                          (ir/SStore f32 "rn_lastg" (ir/IVar "i") (rnf/safe-f (ir/XVar "gs"))))))
-                    (append (rnf/emit-interp-band-gain fused "rn_g" "rn_gf")
-                      (list
-                        (ir/SFor "i" 481
-                          (list
-                            (ir/SLet "gf" f32 (ir/XLoad f32 "rn_gf" (ir/IVar "i")))
-                            (ir/SStore f32 "rn_xre" (ir/IVar "i") (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rn_xre" (ir/IVar "i")) (ir/XVar "gf")))
-                            (ir/SStore f32 "rn_xim" (ir/IVar "i") (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rn_xim" (ir/IVar "i")) (ir/XVar "gf"))))))))))))))))
+    (stmts
+      (for "i" 22
+        (let-f "ep" (ld "rn_exp" "i")) (let-f "gi" (ld "rn_g" "i")) (let-f "rv" 1.0)
+        (when-m (f<= "ep" "gi")
+          (let-f "e2" (* "ep" "ep"))
+          (let-f "g2" (* "gi" "gi"))
+          (let-f "num" (* "e2" (- 1.0 "g2")))
+          (let-f "den" (mac fused "g2" (- 1.0 "e2") 0.001))
+          (set-f "rv" (sqrt (min 1.0 (max 0.0 (/ "num" "den"))))))
+        (st-f "rn_tmp22" "i" (* "rv" (sqrt (/ (ld "rn_ex" "i") (+ 1.0e-8 (ld "rn_ep" "i")))))))
+      (splice (rnf/emit-interp-band-gain fused "rn_tmp22" "rn_gf"))
+      (for "i" 481
+        (let-f "rf" (ld "rn_gf" "i"))
+        (st-f "rn_xre" "i" (mac fused "rf" (ld "rn_pre" "i") (ld "rn_xre" "i")))
+        (st-f "rn_xim" "i" (mac fused "rf" (ld "rn_pim" "i") (ld "rn_xim" "i"))))
+      (splice (rnf/emit-band-energy fused "rn_xre" "rn_xim" "rn_tmp22"))
+      (for "i" 22 (st-f "rn_tmp22" "i" (sqrt (/ (ld "rn_ex" "i") (+ 1.0e-8 (ld "rn_tmp22" "i"))))))
+      (splice (rnf/emit-interp-band-gain fused "rn_tmp22" "rn_gf"))
+      (for "i" 481
+        (let-f "nf" (ld "rn_gf" "i")) (st-f "rn_xre" "i" (* (ld "rn_xre" "i") "nf"))
+        (st-f "rn_xim" "i" (* (ld "rn_xim" "i") "nf")))
+      ;; Gain smoothing `g[i] = max(g[i], 0.6 * lastg[i])`
+      (for "i" 22
+        (let-f "gs" (max (ld "rn_g" "i") (* 0.6 (ld "rn_lastg" "i"))))
+        (st-f "rn_g" "i" "gs") (st-f "rn_lastg" "i" (safe "gs")))
+      (splice (rnf/emit-interp-band-gain fused "rn_g" "rn_gf"))
+      (for "i" 481
+        (let-f "gf" (ld "rn_gf" "i")) (st-f "rn_xre" "i" (* (ld "rn_xre" "i") "gf"))
+        (st-f "rn_xim" "i" (* (ld "rn_xim" "i") "gf")))))
 
   ;; Exact `denoise.c:frame_synthesis`: 960-pt IFFT + half-Vorbis window + 480-sample OLA -> FloatS16 `rn_out[0..479]`.
   (def emit-frame-synthesis ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)))
-      (append (rvfft/emit-irfft960 fused "rn960" "rn_xre" "rn_xim" "rn_zre" "rn_zim" "rn_fre" "rn_fim" "rn_xwin")
-        (append (rnf/emit-apply-window "rn_xwin")
-          (list
-            (ir/SFor "i" 480
-              (list
-                (ir/SStore f32 "rn_out" (ir/IVar "i")
-                           (rnf/safe-f (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "rn_xwin" (ir/IVar "i"))
-                                                 (ir/XLoad f32 "rn_smem" (ir/IVar "i")))))
-                (ir/SStore f32 "rn_smem" (ir/IVar "i")
-                           (rnf/safe-f (ir/XLoad f32 "rn_xwin" (ir/IAdd (ir/IConst 480) (ir/IVar "i"))))))))))))
+    (stmts
+      (splice (rvfft/emit-irfft960 fused "rn960" "rn_xre" "rn_xim" "rn_zre" "rn_zim" "rn_fre" "rn_fim" "rn_xwin"))
+      (splice (rnf/emit-apply-window "rn_xwin"))
+      (for "i" 480
+        (st-f "rn_out" "i" (safe (+ (ld "rn_xwin" "i") (ld "rn_smem" "i"))))
+        (st-f "rn_smem" "i" (safe (ld "rn_xwin" (+ 480 "i")))))))
 
   ;; Full 480-sample RNNoise block: unpack-once -> HPF -> features -> (if active: RNN + pitch_filter + gains) -> frame_synthesis (FloatS16 in `rn_out[0..479]`, raw VAD in `rn_f[1]`, smoothed VAD in `rn_f[2]`).
   (def emit-rnnoise-block ((fused bool)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (append (rnf/emit-rnnoise-unpack-once)
-        (append (rnf/emit-hp-biquad)
-          (append (rnf/emit-compute-frame-features fused)
-            (append
-              (list
-                (ir/SIf (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "rn_i" (ir/IConst 2)) (rnf/ki32 0))
-                  (append (emit-rnnoise-rnn fused) (emit-pitch-filter fused))
-                  (list (ir/SStore f32 "rn_f" (ir/IConst 1) (rnf/kf32 0.0))))
-                ;; Update smoothed VAD `0.7 * prev + 0.3 * vad_prob`
-                (ir/SStore f32 "rn_f" (ir/IConst 2)
-                           (rnf/safe-f (rnf/fmac fused f32 (rnf/kf32 0.3) (ir/XLoad f32 "rn_f" (ir/IConst 1))
-                                                 (ir/XFBin (ir/FMul) f32 (rnf/kf32 0.7) (ir/XLoad f32 "rn_f" (ir/IConst 2)))))))
-              (emit-frame-synthesis fused)))))))
+    (stmts
+      (splice (rnf/emit-rnnoise-unpack-once)) (splice (rnf/emit-hp-biquad))
+      (splice (rnf/emit-compute-frame-features fused))
+      (if-m (i= (ld "rn_i" 2) 0)
+        (stmts (splice (emit-rnnoise-rnn fused)) (splice (emit-pitch-filter fused)))
+        (stmts (st-f "rn_f" 1 0.0)))
+      ;; Update smoothed VAD `0.7 * prev + 0.3 * vad_prob`
+      (st-f "rn_f" 2 (safe (mac fused 0.3 (ld "rn_f" 1) (* 0.7 (ld "rn_f" 2)))))
+      (splice (emit-frame-synthesis fused))))
 
   ;; ---- Public Certified Program Builders ----
 
   ;; Shared 480-sample `SKFrame` readout step (`rn_out_f[ri]` + optional `out1` expression) and ring cursor advance.
-  (def- rn-readout-body ((out1 (? ir/Expr))) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (head (list (ir/SLet "ri" i32 (ir/XLoad i32 "rn_rd" (ir/IConst 0)))
-                       (ir/SOut 0 (ir/XLoad f32 "rn_out_f" (ir/IClamp 0 479 (ir/IVar "ri"))))))
-           (mid (if-some (e1 out1) (list (ir/SOut 1 e1)) nil))
-           (tail (list (ir/SLet "rn" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (rnf/ki32 1)))
-                       (ir/SStore i32 "rn_rd" (ir/IConst 0)
-                                  (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rn") (rnf/ki32 480))
-                                              (ir/XVar "rn") (rnf/ki32 0))))))
-      (append head (append mid tail))))
+  (def- rn-readout-body ((after (list ir/Stmt)) (out1 (? ir/Expr))) -> (list ir/Stmt)
+    (onto after
+      (let-i "ri" (ld "rn_rd" 0)) (out 0 (ld "rn_out_f" (clamp 0 479 "ri"))) (b-when out1 (out 1 out1))
+      (let-i "rn" (+ "ri" 1)) (st-i "rn_rd" 0 (sel (i< "rn" 480) "rn" 0))))
 
   ;; Shared normalized `rn_out -> rn_out_f` (`1/32768`) conversion loop + cursor reset.
-  (def- rn-scale-out-stmts () -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (list
-        (ir/SFor "i" 480
-          (list (ir/SStore f32 "rn_out_f" (ir/IVar "i")
-                           (rnf/safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rn_out" (ir/IVar "i"))
-                                                 (rnf/kf32 (f64/ 1.0 32768.0)))))))
-        (ir/SStore i32 "rn_rd" (ir/IConst 0) (rnf/ki32 0)))))
+  (def- rn-scale-out-stmts ((after (list ir/Stmt))) -> (list ir/Stmt)
+    (onto after
+      (for "i" 480 (st-f "rn_out_f" "i" (safe (* (ld "rn_out" "i") (con (f64/ 1.0 32768.0))))))
+      (st-i "rn_rd" 0 0)))
 
   ;; Shared RNNoise 48 kHz / 480-frame 2-step program constructor.
-  (def- build-rnnoise-prog ((kname str) (owner str) (n-out i64) (fused bool)
-                            (regs (list ir/Region)) (blk-body (list ir/Stmt)) (out1 (? ir/Expr))
-                            (resets (list sc/ResetInit)) (consts (list sc/ConstInit))) -> sc/Program
+  (def- build-rnnoise-prog ((kname str) (owner str) (n-out i64) (fused bool) (regs (list ir/Region))
+                            (blk-body (list ir/Stmt)) (out1 (? ir/Expr)) (resets (list sc/ResetInit))
+                            (consts (list sc/ConstInit))) -> sc/Program
     (let* ((st-blk (ir/make-step owner (ir/SKBlock 480) 1 0 blk-body))
-           (st-fr (ir/make-step owner (ir/SKFrame) 0 n-out (rn-readout-body out1)))
+           (st-fr (ir/make-step owner (ir/SKFrame) 0 n-out (rn-readout-body nil out1)))
            (kern (ir/make-kernel kname 480 1 n-out (list 48000) 6 8 4 fused 268435456 regs (list st-blk st-fr)))
            (ows (if (fx= n-out 1) (list (sc/WireOut 1 0)) (list (sc/WireOut 1 0) (sc/WireOut 1 1)))))
       (sc/program-build kern 480 nil nil nil nil (list (list (sc/WireIn 0)) nil) ows resets consts nil)))
@@ -323,61 +220,45 @@
   ;; Certified `W8b_neural_ns` Program (`adsp_w8b_neural_ns`, 48 kHz, 480 fr, `1 in -> 1 out`, latency 480 fr).
   (def w8b-neural-ns-program ((fused bool)) -> sc/Program
     (let ((regs (append (rnw/rnnoise-const-regions)
-                  (append (rnf/rnnoise-state-regions "rn")
-                          (list (ir/make-region "rn_rd" (ir/EI32) 4 16 (ir/KState) "rn"))))))
+                        (append (rnf/rnnoise-state-regions "rn")
+                                (list (ir/make-region "rn_rd" (ir/EI32) 4 16 (ir/KState) "rn"))))))
       (build-rnnoise-prog "adsp_w8b_neural_ns" "rn" 1 fused regs
-                          (append (emit-rnnoise-block fused) (rn-scale-out-stmts))
+                          (stmts (splice (emit-rnnoise-block fused)) (rn-scale-out-stmts))
                           nil nil (rnw/rnnoise-const-inits))))
 
   ;; Certified `W10c_neural_voice` Program (`adsp_w10c_neural_voice`, 48 kHz, 480 fr, `1 in -> 2 out`: ch0 = denoised + AGC2 speech audio, ch1 = sample-held smoothed VAD `0.7*prev + 0.3*vad_prob`).
   (def w10c-neural-voice-program ((fused bool)) -> sc/Program
-    (let* ((f32 (ir/TF32))
-           (regs (append (rnw/rnnoise-const-regions)
-                   (append (nagc/agc-const-regions)
-                     (append (rnf/rnnoise-state-regions "vc")
-                       (append (nagc/agc-state-regions "vc")
-                               (list (ir/make-region "rn_rd" (ir/EI32) 4 16 (ir/KState) "vc")))))))
-           (blk-body (append (list (ir/SFor "srn" 1 (emit-rnnoise-block fused))
-                                   (ir/SFor "sagc" 1 (nagc/emit-agc2-frame fused 48000 480 "rn_out"
-                                                                           (ir/XLoad f32 "rn_f" (ir/IConst 2)))))
-                             (rn-scale-out-stmts))))
-      (build-rnnoise-prog "adsp_w10c_neural_voice" "vc" 2 fused regs blk-body
-                          (ir/XLoad f32 "rn_f" (ir/IConst 2))
-                          (nagc/agc-resets) (append (rnw/rnnoise-const-inits) (nagc/agc-const-inits)))))
+    (let* ((regs (append (rnw/rnnoise-const-regions)
+                         (append (nagc/agc-const-regions)
+                                 (append (rnf/rnnoise-state-regions "vc")
+                                         (append (nagc/agc-state-regions "vc")
+                                                 (list (ir/make-region "rn_rd" (ir/EI32) 4 16 (ir/KState) "vc")))))))
+           (blk-body (stmts
+                       (for "srn" 1 (splice (emit-rnnoise-block fused)))
+                       (for "sagc" 1 (splice (nagc/emit-agc2-frame fused 48000 480 "rn_out" (f-x (ld "rn_f" 2)))))
+                       (rn-scale-out-stmts))))
+      (build-rnnoise-prog "adsp_w10c_neural_voice" "vc" 2 fused regs blk-body (f-x (ld "rn_f" 2)) (nagc/agc-resets)
+                          (append (rnw/rnnoise-const-inits) (nagc/agc-const-inits)))))
 
   ;; Diagnostic parity trace Program (`adsp_rnnoise_trace`, 48 kHz, 480 fr, `1 in -> 2 out`):
   ;; ch0 = denoised audio `[-1, 1]`; ch1 packs per-frame telemetry:
   ;; `[0..21]=Ex, [22..63]=features[0..41], [64..85]=g[0..21], [86]=vad_prob, [87]=silence, [88]=memid, [89]=last_period, [90]=E`.
   (def rnnoise-trace-program ((fused bool)) -> sc/Program
-    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-           (regs (append (rnw/rnnoise-const-regions)
-                   (append (rnf/rnnoise-state-regions "tr")
-                           (list (ir/make-region "rn_rd" (ir/EI32) 4 16 (ir/KState) "tr")
-                                 (ir/make-region "rn_tr" (ir/EF32) 480 16 (ir/KState) "tr")))))
-           (blk-body
-             (append (emit-rnnoise-block fused)
-               (list
-                 (ir/SFor "i" 480
-                   (list
-                     (ir/SStore f32 "rn_out_f" (ir/IVar "i")
-                                (rnf/safe-f (ir/XFBin (ir/FMul) f32 (ir/XLoad f32 "rn_out" (ir/IVar "i"))
-                                                      (rnf/kf32 (f64/ 1.0 32768.0)))))
-                     (ir/SStore f32 "rn_tr" (ir/IVar "i") (rnf/kf32 0.0))))
-                 (ir/SFor "i" 22
-                   (list
-                     (ir/SStore f32 "rn_tr" (ir/IVar "i") (rnf/safe-f (ir/XLoad f32 "rn_ex" (ir/IVar "i"))))
-                     (ir/SStore f32 "rn_tr" (ir/IAdd (ir/IConst 64) (ir/IVar "i"))
-                                (rnf/safe-f (ir/XSelect f32 (ir/XICmp (ir/IEqI) i32 (ir/XLoad i32 "rn_i" (ir/IConst 2)) (rnf/ki32 0))
-                                                        (ir/XLoad f32 "rn_g" (ir/IVar "i")) (rnf/kf32 0.0))))))
-                 (ir/SFor "i" 42
-                   (list (ir/SStore f32 "rn_tr" (ir/IAdd (ir/IConst 22) (ir/IVar "i"))
-                                    (rnf/safe-f (ir/XLoad f32 "rn_feat" (ir/IVar "i"))))))
-                 (ir/SStore f32 "rn_tr" (ir/IConst 86) (rnf/safe-f (ir/XLoad f32 "rn_f" (ir/IConst 1))))
-                 (ir/SStore f32 "rn_tr" (ir/IConst 87) (ir/XCvt (ir/CvtS) i32 f32 (ir/XLoad i32 "rn_i" (ir/IConst 2))))
-                 (ir/SStore f32 "rn_tr" (ir/IConst 88) (ir/XCvt (ir/CvtS) i32 f32 (ir/XLoad i32 "rn_i" (ir/IConst 1))))
-                 (ir/SStore f32 "rn_tr" (ir/IConst 89) (ir/XCvt (ir/CvtS) i32 f32 (ir/XLoad i32 "rn_i" (ir/IConst 3))))
-                 (ir/SStore f32 "rn_tr" (ir/IConst 90) (rnf/safe-f (ir/XLoad f32 "rn_f" (ir/IConst 3))))
-                 (ir/SStore i32 "rn_rd" (ir/IConst 0) (rnf/ki32 0))))))
-      (build-rnnoise-prog "adsp_rnnoise_trace" "tr" 2 fused regs blk-body
-                          (ir/XLoad f32 "rn_tr" (ir/IClamp 0 479 (ir/IVar "ri")))
-                          nil (rnw/rnnoise-const-inits)))))
+    (let* ((regs (append (rnw/rnnoise-const-regions)
+                         (append (rnf/rnnoise-state-regions "tr")
+                                 (list (ir/make-region "rn_rd" (ir/EI32) 4 16 (ir/KState) "tr")
+                                       (ir/make-region "rn_tr" (ir/EF32) 480 16 (ir/KState) "tr")))))
+           (blk-body (stmts
+                       (splice (emit-rnnoise-block fused))
+                       (for "i" 480
+                         (st-f "rn_out_f" "i" (safe (* (ld "rn_out" "i") (con (f64/ 1.0 32768.0)))))
+                         (st-f "rn_tr" "i" 0.0))
+                       (for "i" 22
+                         (st-f "rn_tr" "i" (safe (ld "rn_ex" "i")))
+                         (st-f "rn_tr" (+ 64 "i") (safe (sel (i= (ld "rn_i" 2) 0) (ld "rn_g" "i") 0.0))))
+                       (for "i" 42 (st-f "rn_tr" (+ 22 "i") (safe (ld "rn_feat" "i"))))
+                       (st-f "rn_tr" 86 (safe (ld "rn_f" 1))) (st-f "rn_tr" 87 (i->f (ld "rn_i" 2)))
+                       (st-f "rn_tr" 88 (i->f (ld "rn_i" 1))) (st-f "rn_tr" 89 (i->f (ld "rn_i" 3)))
+                       (st-f "rn_tr" 90 (safe (ld "rn_f" 3))) (st-i "rn_rd" 0 0))))
+      (build-rnnoise-prog "adsp_rnnoise_trace" "tr" 2 fused regs blk-body (f-x (ld "rn_tr" (clamp 0 479 "ri"))) nil
+                          (rnw/rnnoise-const-inits)))))

@@ -21,11 +21,15 @@
   (import num.fft :as fft)
   (import num.dsp_spectral :as dsx)
   (import audio_rt.ir :as ir)
+  (import audio_rt.nodes_fft :only (ir-builders ix-x v-x stmts onto b-when b-let let-f let-v let-i let-m set-f set-v
+    st-f st-v st-i out for splice))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_fft :as nfft)
+
+  (ir-builders)
 
   ;; 2 * pi in f64.
   (def- two-pi () -> f64 6.283185307179586476925286766559)
@@ -52,67 +56,51 @@
   (def stft-ola-program ((n i64) (fused bool)) -> sc/Program
     (if (fx= (nfft/fft-size-log2 n) 0)
       (error "audio_rt.nodes_spectral: stft-ola requires n in {64, 128, 256, 512, 1024, 2048, 4096}")
-      (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (hop (fxshr n 1))
-           (hop-k (_cu/ilog2-i64 hop 0))
-           (pfx (cat "stft" (str n)))
-           (scale (fc/kf32x4 (f64/ 1.0 (f64 n))))
-           (regs (append (nfft/fft-const-regions pfx n)
-                         (list (ir/make-region "win" (ir/EF32) n 16 (ir/KConst) "")
-                               (ir/make-region "frame_in" (ir/EF32) n 16 (ir/KState) "stft")
-                               (ir/make-region "ola" (ir/EF32) hop 16 (ir/KState) "stft")
-                               (ir/make-region "out_buf" (ir/EF32) hop 16 (ir/KState) "stft")
-                               (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "stft")
-                               (ir/make-region "re" (ir/EF32) n 16 (ir/KScratch) "stft")
-                               (ir/make-region "im" (ir/EF32) n 16 (ir/KScratch) "stft"))))
-           (consts (append (nfft/fft-const-inits pfx n)
-                           (list (sc/make-constinit "win" (hann-vals 0 n t nil)))))
-           (shift-load
-             (list
-               ;; Shift second half of `frame_in` down to first half, load new `hop` samples into second half.
-               (ir/SFor "i" hop
-                 (list
-                   (ir/SStore f32 "frame_in" (ir/IVar "i")
-                              (fc/safe-t f32 (ir/XLoad f32 "frame_in" (ir/IAdd (ir/IVar "i") (ir/IConst hop)))))
-                   (ir/SStore f32 "frame_in" (ir/IAdd (ir/IVar "i") (ir/IConst hop))
-                              (fc/safe-t f32 (ir/XBlockIn 0 (ir/IVar "i"))))))))
-           (synth-ola
-             (list
-               ;; Scale the real IFFT output, apply the synthesis window and save the overlap tail.
-               (ir/SFor "i" (fxshr hop 2)
-                 (let ((ix (ir/IMulc 4 (ir/IVar "i")))
-                       (hx (ir/IAdd (ir/IConst hop) (ir/IMulc 4 (ir/IVar "i")))))
-                   (list
-                     (ir/SLet "z0" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "sp_re" ix) scale))
-                     (ir/SLet "z1" v4 (ir/XFBin (ir/FMul) v4 (ir/XLoad v4 "sp_re" hx) scale))
-                     (ir/SLet "y0" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "z0") (ir/XLoad v4 "win" ix)))
-                     (ir/SLet "y1" v4 (ir/XFBin (ir/FMul) v4 (ir/XVar "z1") (ir/XLoad v4 "win" hx)))
-                     (ir/SStore v4 "out_buf" ix (fc/safe-t v4 (ir/XFBin (ir/FAdd) v4 (ir/XLoad v4 "ola" ix) (ir/XVar "y0"))))
-                     (ir/SStore v4 "ola" ix (fc/safe-t v4 (ir/XVar "y1"))))))
-               (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
-           (regs2 (append regs (list (ir/make-region "sp_re" (ir/EF32) n 16 (ir/KScratch) "stft")
-                                     (ir/make-region "sp_im" (ir/EF32) n 16 (ir/KScratch) "stft"))))
-           (blk-body
-             (append shift-load
-               (append (nfft/emit-fft-perm-load-win n (cat pfx "_perm") "frame_in" "win" "re" "im")
-                 (append (nfft/emit-fft-stages n nil fused "re" "im" (cat pfx "_tw"))
-                   ;; Gather directly into the inverse workspace, avoiding a spectrum copy.
-                   (append (nfft/emit-fft-perm-load-bufs n (cat pfx "_perm") "re" "im" "sp_re" "sp_im")
-                     (append (nfft/emit-fft-stages n t fused "sp_re" "sp_im" (cat pfx "_tw")) synth-ola))))))
-           (fr-body (list
-                      (ir/SLet "ri" i32 (ir/XLoad i32 "rd_idx" (ir/IConst 0)))
-                      (ir/SOut 0 (ir/XLoad f32 "out_buf" (ir/IMask hop-k (ir/IVar "ri"))))
-                      (ir/SStore i32 "rd_idx" (ir/IConst 0)
-                                 (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1))
-                                           (ir/XInt i32 (fx- hop 1))))))
-           (st-blk (ir/make-step "stft" (ir/SKBlock hop) 1 0 blk-body))
-           (st-fr (ir/make-step "stft" (ir/SKFrame) 0 1 fr-body))
-           (kern (ir/make-kernel (cat "adsp_stft_" (str n)) hop 1 1 (list 48000) 6 8 4 fused 16777216
-                                 regs2 (list st-blk st-fr))))
-      (sc/program-build kern n nil nil nil nil
-                        (list (list (sc/WireIn 0)) nil)
-                        (list (sc/WireOut 1 0))
-                        nil consts nil))))
+      (let* ((hop (fxshr n 1)) (hop-k (_cu/ilog2-i64 hop 0)) (pfx (cat "stft" (str n)))
+             (scale (v-x (con (f64/ 1.0 (f64 n)))))
+             (regs (append (nfft/fft-const-regions pfx n)
+                           (list (ir/make-region "win" (ir/EF32) n 16 (ir/KConst) "")
+                                 (ir/make-region "frame_in" (ir/EF32) n 16 (ir/KState) "stft")
+                                 (ir/make-region "ola" (ir/EF32) hop 16 (ir/KState) "stft")
+                                 (ir/make-region "out_buf" (ir/EF32) hop 16 (ir/KState) "stft")
+                                 (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "stft")
+                                 (ir/make-region "re" (ir/EF32) n 16 (ir/KScratch) "stft")
+                                 (ir/make-region "im" (ir/EF32) n 16 (ir/KScratch) "stft"))))
+             (consts (append (nfft/fft-const-inits pfx n) (list (sc/make-constinit "win" (hann-vals 0 n t nil)))))
+             (regs2 (append regs
+                            (list (ir/make-region "sp_re" (ir/EF32) n 16 (ir/KScratch) "stft")
+                                  (ir/make-region "sp_im" (ir/EF32) n 16 (ir/KScratch) "stft"))))
+             (blk-body (stmts
+                         ;; Shift second half of `frame_in` down to first half, load new `hop` samples into second half.
+                         (for "i" hop
+                           (st-f "frame_in" "i" (safe (ld "frame_in" (+ "i" (ir/IConst hop)))))
+                           (st-f "frame_in" (+ "i" (ir/IConst hop)) (safe (in 0 "i"))))
+                         (splice (nfft/emit-fft-perm-load-win n (cat pfx "_perm") "frame_in" "win" "re" "im"))
+                         (splice (append (nfft/emit-fft-stages n nil fused "re" "im" (cat pfx "_tw"))
+                                         ;; Gather directly into the inverse workspace, avoiding a spectrum copy.
+                                         (stmts
+                                           (splice (nfft/emit-fft-perm-load-bufs n (cat pfx "_perm") "re" "im" "sp_re"
+                                                                                 "sp_im"))
+                                           (splice (nfft/emit-fft-stages n t fused "sp_re" "sp_im" (cat pfx "_tw")))
+                                           ;; Scale the real IFFT output, apply the synthesis window and save the overlap tail.
+                                           (for "i" (fxshr hop 2)
+                                             (b-let ((ix (ix-x (* 4 "i"))) (hx (ix-x (+ (ir/IConst hop) (* 4 "i")))))
+                                               (let-v "z0" (* (ld "sp_re" ix) scale))
+                                               (let-v "z1" (* (ld "sp_re" hx) scale))
+                                               (let-v "y0" (* "z0" (ld "win" ix)))
+                                               (let-v "y1" (* "z1" (ld "win" hx)))
+                                               (st-v "out_buf" ix (safe (+ (ld "ola" ix) "y0")))
+                                               (st-v "ola" ix (safe "y1"))))
+                                           (st-i "rd_idx" 0 0))))))
+             (fr-body (stmts
+                        (let-i "ri" (ld "rd_idx" 0)) (out 0 (ld "out_buf" (mask hop-k "ri")))
+                        (st-i "rd_idx" 0 (and (+ "ri" 1) (con (fx- hop 1))))))
+             (st-blk (ir/make-step "stft" (ir/SKBlock hop) 1 0 blk-body))
+             (st-fr (ir/make-step "stft" (ir/SKFrame) 0 1 fr-body))
+             (kern (ir/make-kernel (cat "adsp_stft_" (str n)) hop 1 1 (list 48000) 6 8 4 fused 16777216 regs2
+                                   (list st-blk st-fr))))
+        (sc/program-build kern n nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil consts
+                          nil))))
 
   ;; ---- 2. W4 Uniformly Partitioned Stereo Convolution Reverb (`B = 128`, `N = 256`, latency = `128`) ----
 
@@ -190,59 +178,31 @@
                                (cons (ev/VF (fe/f32-round v)) acc))))))
 
   ;; Emit W4 FDL push + transposed register-accumulated stereo complex MAC (`33` vector bin groups x `P` partitions).
-  (def- emit-w4-fdl-mac ((n-parts i64) (fdl-cap i64) (fused bool)) -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (cap-m1 (fx- fdl-cap 1))
-           (slot-stride (fx* 4 fdl-cap))
-           (h-stride (fx* 4 n-parts))
-           (fdl-wr-ix (ir/IAdd (ir/IMulc slot-stride (ir/IVar "j"))
-                               (ir/IMulc 4 (ir/IClamp 0 cap-m1 (ir/IVar "pos")))))
-           (fdl-rd-ix (ir/IAdd (ir/IMulc slot-stride (ir/IVar "j"))
-                               (ir/IMulc 4 (ir/IClamp 0 cap-m1 (ir/IVar "slot")))))
-           (h-ix (ir/IAdd (ir/IMulc h-stride (ir/IVar "j")) (ir/IMulc 4 (ir/IVar "p"))))
-           (bin-ix (ir/IMulc 4 (ir/IVar "j"))))
-      (list
-        (ir/SLet "pos" i32 (ir/XIBin (ir/IAnd) i32 (ir/XLoad i32 "fdl_pos" (ir/IConst 0)) (ir/XInt i32 cap-m1)))
+  (def- w4-fdl-mac ((after (list ir/Stmt)) (n-parts i64) (fdl-cap i64) (fused bool)) -> (list ir/Stmt)
+    (let* ((cap-m1 (fx- fdl-cap 1)) (slot-stride (fx* 4 fdl-cap)) (h-stride (fx* 4 n-parts))
+           (fdl-wr-ix (ix-x (+ (* slot-stride "j") (* 4 (clamp 0 cap-m1 "pos")))))
+           (fdl-rd-ix (ix-x (+ (* slot-stride "j") (* 4 (clamp 0 cap-m1 "slot")))))
+           (h-ix (ix-x (+ (* h-stride "j") (* 4 "p")))) (bin-ix (ix-x (* 4 "j"))))
+      (onto after
+        (let-i "pos" (and (ld "fdl_pos" 0) (con cap-m1)))
         ;; Push current stereo spectra into transposed FDL `[j][pos]` and accumulate all `P` partitions per `j`.
-        (ir/SFor "j" 33
-          (list
-            (ir/SStore v4 "fdl_lr" fdl-wr-ix (fc/safe-t v4 (ir/XLoad v4 "xl_r" bin-ix)))
-            (ir/SStore v4 "fdl_lm" fdl-wr-ix (fc/safe-t v4 (ir/XLoad v4 "xl_m" bin-ix)))
-            (ir/SStore v4 "fdl_rr" fdl-wr-ix (fc/safe-t v4 (ir/XLoad v4 "xr_r" bin-ix)))
-            (ir/SStore v4 "fdl_rm" fdl-wr-ix (fc/safe-t v4 (ir/XLoad v4 "xr_m" bin-ix)))
-            (ir/SLet "alr" v4 (fc/kf32x4 0.0))
-            (ir/SLet "alm" v4 (fc/kf32x4 0.0))
-            (ir/SLet "arr" v4 (fc/kf32x4 0.0))
-            (ir/SLet "arm" v4 (fc/kf32x4 0.0))
-            (ir/SFor "p" n-parts
-              (list
-                (ir/SLet "slot" i32
-                         (ir/XIBin (ir/IAnd) i32
-                                   (ir/XIBin (ir/ISubW) i32 (ir/XVar "pos") (ir/XIdx (ir/IVar "p")))
-                                   (ir/XInt i32 cap-m1)))
-                (ir/SLet "xlr" v4 (ir/XLoad v4 "fdl_lr" fdl-rd-ix))
-                (ir/SLet "xlm" v4 (ir/XLoad v4 "fdl_lm" fdl-rd-ix))
-                (ir/SLet "hlr" v4 (ir/XLoad v4 "h_lr" h-ix))
-                (ir/SLet "hlm" v4 (ir/XLoad v4 "h_lm" h-ix))
-                (ir/SSet "alr" (fc/fmac fused v4 nil (ir/XVar "xlr") (ir/XVar "hlr") (ir/XVar "alr")))
-                (ir/SSet "alr" (fc/fmac fused v4 t (ir/XVar "xlm") (ir/XVar "hlm") (ir/XVar "alr")))
-                (ir/SSet "alm" (fc/fmac fused v4 nil (ir/XVar "xlr") (ir/XVar "hlm") (ir/XVar "alm")))
-                (ir/SSet "alm" (fc/fmac fused v4 nil (ir/XVar "xlm") (ir/XVar "hlr") (ir/XVar "alm")))
-                (ir/SLet "xrr" v4 (ir/XLoad v4 "fdl_rr" fdl-rd-ix))
-                (ir/SLet "xrm" v4 (ir/XLoad v4 "fdl_rm" fdl-rd-ix))
-                (ir/SLet "hrr" v4 (ir/XLoad v4 "h_rr" h-ix))
-                (ir/SLet "hrm" v4 (ir/XLoad v4 "h_rm" h-ix))
-                (ir/SSet "arr" (fc/fmac fused v4 nil (ir/XVar "xrr") (ir/XVar "hrr") (ir/XVar "arr")))
-                (ir/SSet "arr" (fc/fmac fused v4 t (ir/XVar "xrm") (ir/XVar "hrm") (ir/XVar "arr")))
-                (ir/SSet "arm" (fc/fmac fused v4 nil (ir/XVar "xrr") (ir/XVar "hrm") (ir/XVar "arm")))
-                (ir/SSet "arm" (fc/fmac fused v4 nil (ir/XVar "xrm") (ir/XVar "hrr") (ir/XVar "arm")))))
-            (ir/SStore v4 "yl_r" bin-ix (ir/XVar "alr"))
-            (ir/SStore v4 "yl_m" bin-ix (ir/XVar "alm"))
-            (ir/SStore v4 "yr_r" bin-ix (ir/XVar "arr"))
-            (ir/SStore v4 "yr_m" bin-ix (ir/XVar "arm"))))
-        (ir/SStore i32 "fdl_pos" (ir/IConst 0)
-                   (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "pos") (ir/XInt i32 1))
-                             (ir/XInt i32 cap-m1))))))
+        (for "j" 33
+          (st-v "fdl_lr" fdl-wr-ix (safe (ld "xl_r" bin-ix)))
+          (st-v "fdl_lm" fdl-wr-ix (safe (ld "xl_m" bin-ix)))
+          (st-v "fdl_rr" fdl-wr-ix (safe (ld "xr_r" bin-ix)))
+          (st-v "fdl_rm" fdl-wr-ix (safe (ld "xr_m" bin-ix)))
+          (let-v "alr" 0.0) (let-v "alm" 0.0) (let-v "arr" 0.0) (let-v "arm" 0.0)
+          (for "p" n-parts
+            (let-i "slot" (and (- "pos" (idx "p")) (con cap-m1)))
+            (let-v "xlr" (ld "fdl_lr" fdl-rd-ix)) (let-v "xlm" (ld "fdl_lm" fdl-rd-ix)) (let-v "hlr" (ld "h_lr" h-ix))
+            (let-v "hlm" (ld "h_lm" h-ix)) (set-v "alr" (mac fused "xlr" "hlr" "alr"))
+            (set-v "alr" (msub fused "xlm" "hlm" "alr")) (set-v "alm" (mac fused "xlr" "hlm" "alm"))
+            (set-v "alm" (mac fused "xlm" "hlr" "alm")) (let-v "xrr" (ld "fdl_rr" fdl-rd-ix))
+            (let-v "xrm" (ld "fdl_rm" fdl-rd-ix)) (let-v "hrr" (ld "h_rr" h-ix)) (let-v "hrm" (ld "h_rm" h-ix))
+            (set-v "arr" (mac fused "xrr" "hrr" "arr")) (set-v "arr" (msub fused "xrm" "hrm" "arr"))
+            (set-v "arm" (mac fused "xrr" "hrm" "arm")) (set-v "arm" (mac fused "xrm" "hrr" "arm")))
+          (st-v "yl_r" bin-ix "alr") (st-v "yl_m" bin-ix "alm") (st-v "yr_r" bin-ix "arr") (st-v "yr_m" bin-ix "arm"))
+        (st-i "fdl_pos" 0 (and (+ "pos" 1) (con cap-m1))))))
 
   ;; Convert `ev/Val` float list to plain `f64` list for `table_set` / `sched-table-set`.
   (def- ev-vals-to-f64 ((vs (list ev/Val)) (acc (list f64))) -> (list f64)
@@ -264,114 +224,102 @@
   ;; Shared builder for W4 stereo uniformly partitioned convolution reverb (`B = 128`, `N = 256`, `latency = 128`).
   ;; When `use-tables` is `t`, `h_lr..h_rm` are runtime-loadable `KTable`s (`table_id = 0..3`, zero baked IR bytes
   ;; in `.wasm` / `.o`); when `nil`, `h_lr..h_rm` are compile-time `KConst` tables from `(ir-l, ir-r)`.
-  (def- build-w4-conv-program ((kname str) (ir-l (? f64-vec)) (ir-r (? f64-vec))
-                               (n-parts i64) (use-tables bool) (fused bool)) -> sc/Program
+  (def- build-w4-conv-program ((kname str) (ir-l (? f64-vec)) (ir-r (? f64-vec)) (n-parts i64) (use-tables bool)
+                               (fused bool)) -> sc/Program
     (if (or (fx<= n-parts 0) (fx> n-parts 16384))
       (error "audio_rt.nodes_spectral: w4-conv-reverb requires n-parts in 1..16384")
-      (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-           (fdl-cap (next-pow2 n-parts 1))
-           (fdl-len (fx* 132 fdl-cap))
-           (h-len (fx* 132 n-parts))
-           (hk (if use-tables (ir/KTable) (ir/KConst)))
-           (consts
-             (if use-tables
-               (nfft/fft-const-inits "w4" 256)
-               (let* ((plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m))))
-                      (vl (if-some (x ir-l) x (f64-vec-make 1 0.0)))
-                      (vr (if-some (x ir-r) x (f64-vec-make 1 0.0)))
-                      (pl (ir-all-parts vl 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0)))
-                      (pr (ir-all-parts vr 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0) (f64-vec-make (fx* n-parts 129) 0.0))))
-                 (append (nfft/fft-const-inits "w4" 256)
-                         (list (sc/make-constinit "h_lr" (flatten-h-transposed (car pl) n-parts nil 0 0 0 nil))
-                               (sc/make-constinit "h_lm" (flatten-h-transposed (cdr pl) n-parts t 0 0 0 nil))
-                               (sc/make-constinit "h_rr" (flatten-h-transposed (car pr) n-parts nil 0 0 0 nil))
-                               (sc/make-constinit "h_rm" (flatten-h-transposed (cdr pr) n-parts t 0 0 0 nil)))))))
-           (tables
-             (if use-tables
-               (list (sc/make-tablespec 0 "h_lr" "h_lr" h-len 0 nil)
-                     (sc/make-tablespec 1 "h_lm" "h_lm" h-len 0 nil)
-                     (sc/make-tablespec 2 "h_rr" "h_rr" h-len 0 nil)
-                     (sc/make-tablespec 3 "h_rm" "h_rm" h-len 0 nil))
-               nil))
-           (regs (append (nfft/fft-const-regions "w4" 256)
-                         (list (ir/make-region "h_lr" (ir/EF32) h-len 16 hk "")
-                               (ir/make-region "h_lm" (ir/EF32) h-len 16 hk "")
-                               (ir/make-region "h_rr" (ir/EF32) h-len 16 hk "")
-                               (ir/make-region "h_rm" (ir/EF32) h-len 16 hk "")
-                               (ir/make-region "in_l" (ir/EF32) 256 16 (ir/KState) "conv")
-                               (ir/make-region "in_r" (ir/EF32) 256 16 (ir/KState) "conv")
-                               (ir/make-region "fdl_lr" (ir/EF32) fdl-len 16 (ir/KState) "conv")
-                               (ir/make-region "fdl_lm" (ir/EF32) fdl-len 16 (ir/KState) "conv")
-                               (ir/make-region "fdl_rr" (ir/EF32) fdl-len 16 (ir/KState) "conv")
-                               (ir/make-region "fdl_rm" (ir/EF32) fdl-len 16 (ir/KState) "conv")
-                               (ir/make-region "fdl_pos" (ir/EI32) 4 16 (ir/KState) "conv")
-                               (ir/make-region "out_l" (ir/EF32) 128 16 (ir/KState) "conv")
-                               (ir/make-region "out_r" (ir/EF32) 128 16 (ir/KState) "conv")
-                               (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "conv")
-                               (ir/make-region "re" (ir/EF32) 256 16 (ir/KScratch) "conv")
-                               (ir/make-region "im" (ir/EF32) 256 16 (ir/KScratch) "conv")
-                               (ir/make-region "xl_r" (ir/EF32) 132 16 (ir/KScratch) "conv")
-                               (ir/make-region "xl_m" (ir/EF32) 132 16 (ir/KScratch) "conv")
-                               (ir/make-region "xr_r" (ir/EF32) 132 16 (ir/KScratch) "conv")
-                               (ir/make-region "xr_m" (ir/EF32) 132 16 (ir/KScratch) "conv")
-                               (ir/make-region "yl_r" (ir/EF32) 132 16 (ir/KScratch) "conv")
-                               (ir/make-region "yl_m" (ir/EF32) 132 16 (ir/KScratch) "conv")
-                               (ir/make-region "yr_r" (ir/EF32) 132 16 (ir/KScratch) "conv")
-                               (ir/make-region "yr_m" (ir/EF32) 132 16 (ir/KScratch) "conv")
-                               (ir/make-region "pk_r" (ir/EF32) 256 16 (ir/KScratch) "conv")
-                               (ir/make-region "pk_m" (ir/EF32) 256 16 (ir/KScratch) "conv"))))
-           (ols-in
-             (list
-               ;; Pre-fill scratch regions unconditionally for `check.aln` sweep dominance (zero persistent state).
-               (ir/SFor "i" 33
-                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (fc/kf32x4 0.0)))
-                   (list (ir/SStore v4 "xl_r" ix zv) (ir/SStore v4 "xl_m" ix zv)
-                         (ir/SStore v4 "xr_r" ix zv) (ir/SStore v4 "xr_m" ix zv))))
-               (ir/SFor "i" 64
-                 (let ((ix (ir/IMulc 4 (ir/IVar "i"))) (zv (fc/kf32x4 0.0)))
-                   (list (ir/SStore v4 "pk_r" ix zv) (ir/SStore v4 "pk_m" ix zv))))
-               ;; Shift previous 128 samples into [0..127] and load new 128 block samples into [128..255].
-               (ir/SFor "i" 128
-                 (let ((hi (ir/IAdd (ir/IVar "i") (ir/IConst 128))))
-                   (list
-                     (ir/SStore f32 "in_l" (ir/IVar "i") (fc/safe-t f32 (ir/XLoad f32 "in_l" hi)))
-                     (ir/SStore f32 "in_r" (ir/IVar "i") (fc/safe-t f32 (ir/XLoad f32 "in_r" hi)))
-                     (ir/SStore f32 "in_l" hi (fc/safe-t f32 (ir/XBlockIn 0 (ir/IVar "i"))))
-                     (ir/SStore f32 "in_r" hi (fc/safe-t f32 (ir/XBlockIn 1 (ir/IVar "i")))))))))
-           (ols-out
-             (list
-               ;; Overlap-save valid second half [128..255] -> `out_l`, `out_r`.
-               (ir/SFor "i" 32
-                 (let ((ix (ir/IMulc 4 (ir/IVar "i")))
-                       (hi (ir/IAdd (ir/IConst 128) (ir/IMulc 4 (ir/IVar "i")))))
-                   (list
-                     (ir/SStore v4 "out_l" ix (fc/safe-t v4 (ir/XLoad v4 "re" hi)))
-                     (ir/SStore v4 "out_r" ix (fc/safe-t v4 (ir/XLoad v4 "im" hi))))))
-               (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
-           (blk-body
-             (append ols-in
-               (append (nfft/emit-fft-perm-load-bufs 256 "w4_perm" "in_l" "in_r" "re" "im")
-                 (append (nfft/emit-fft-stages 256 nil fused "re" "im" "w4_tw")
-                   (append (nfft/emit-stereo-fft-unpack 256 "re" "im" "xl_r" "xl_m" "xr_r" "xr_m")
-                     (append (emit-w4-fdl-mac n-parts fdl-cap fused)
-                       (append (nfft/emit-stereo-ifft-pack 256 "yl_r" "yl_m" "yr_r" "yr_m" "pk_r" "pk_m")
-                         (append (nfft/emit-fft-perm-load-bufs 256 "w4_perm" "pk_r" "pk_m" "re" "im")
-                           (append (nfft/emit-fft-stages 256 t fused "re" "im" "w4_tw")
-                             (append (nfft/emit-fft-scale 256 "re" "im") ols-out))))))))))
-           (fr-body (list
-                      (ir/SLet "ri" i32 (ir/XLoad i32 "rd_idx" (ir/IConst 0)))
-                      (ir/SOut 0 (ir/XLoad f32 "out_l" (ir/IMask 7 (ir/IVar "ri"))))
-                      (ir/SOut 1 (ir/XLoad f32 "out_r" (ir/IMask 7 (ir/IVar "ri"))))
-                      (ir/SStore i32 "rd_idx" (ir/IConst 0)
-                                 (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1))
-                                           (ir/XInt i32 127)))))
-           (st-blk (ir/make-step "conv" (ir/SKBlock 128) 2 0 blk-body))
-           (st-fr (ir/make-step "conv" (ir/SKFrame) 0 2 fr-body))
-           (kern (ir/make-kernel kname 128 2 2 (list 44100 48000) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
-      (sc/program-build kern 128 nil tables nil nil
-                        (list (list (sc/WireIn 0) (sc/WireIn 1)) nil)
-                        (list (sc/WireOut 1 0) (sc/WireOut 1 1))
-                        nil consts nil))))
+      (let* ((fdl-cap (next-pow2 n-parts 1)) (fdl-len (fx* 132 fdl-cap)) (h-len (fx* 132 n-parts))
+             (hk (if use-tables (ir/KTable) (ir/KConst)))
+             (consts (if use-tables
+                       (nfft/fft-const-inits "w4" 256)
+                       (let* ((plan (match (fft/fft-plan-create 256) ((res/Ok pl) pl) ((res/Err m) (error m))))
+                              (vl (if-some (x ir-l) x (f64-vec-make 1 0.0)))
+                              (vr (if-some (x ir-r) x (f64-vec-make 1 0.0)))
+                              (pl (ir-all-parts vl 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0)
+                                                (f64-vec-make (fx* n-parts 129) 0.0)))
+                              (pr (ir-all-parts vr 0 n-parts plan (f64-vec-make (fx* n-parts 129) 0.0)
+                                                (f64-vec-make (fx* n-parts 129) 0.0))))
+                         (append (nfft/fft-const-inits "w4" 256)
+                                 (list (sc/make-constinit "h_lr"
+                                                          (flatten-h-transposed (car pl) n-parts nil 0 0 0 nil))
+                                       (sc/make-constinit "h_lm" (flatten-h-transposed (cdr pl) n-parts t 0 0 0 nil))
+                                       (sc/make-constinit "h_rr"
+                                                          (flatten-h-transposed (car pr) n-parts nil 0 0 0 nil))
+                                       (sc/make-constinit "h_rm" (flatten-h-transposed (cdr pr) n-parts t 0 0 0 nil)))))))
+             (tables (if use-tables
+                       (list (sc/make-tablespec 0 "h_lr" "h_lr" h-len 0 nil)
+                             (sc/make-tablespec 1 "h_lm" "h_lm" h-len 0 nil)
+                             (sc/make-tablespec 2 "h_rr" "h_rr" h-len 0 nil)
+                             (sc/make-tablespec 3 "h_rm" "h_rm" h-len 0 nil))
+                       nil))
+             (regs (append (nfft/fft-const-regions "w4" 256)
+                           (list (ir/make-region "h_lr" (ir/EF32) h-len 16 hk "")
+                                 (ir/make-region "h_lm" (ir/EF32) h-len 16 hk "")
+                                 (ir/make-region "h_rr" (ir/EF32) h-len 16 hk "")
+                                 (ir/make-region "h_rm" (ir/EF32) h-len 16 hk "")
+                                 (ir/make-region "in_l" (ir/EF32) 256 16 (ir/KState) "conv")
+                                 (ir/make-region "in_r" (ir/EF32) 256 16 (ir/KState) "conv")
+                                 (ir/make-region "fdl_lr" (ir/EF32) fdl-len 16 (ir/KState) "conv")
+                                 (ir/make-region "fdl_lm" (ir/EF32) fdl-len 16 (ir/KState) "conv")
+                                 (ir/make-region "fdl_rr" (ir/EF32) fdl-len 16 (ir/KState) "conv")
+                                 (ir/make-region "fdl_rm" (ir/EF32) fdl-len 16 (ir/KState) "conv")
+                                 (ir/make-region "fdl_pos" (ir/EI32) 4 16 (ir/KState) "conv")
+                                 (ir/make-region "out_l" (ir/EF32) 128 16 (ir/KState) "conv")
+                                 (ir/make-region "out_r" (ir/EF32) 128 16 (ir/KState) "conv")
+                                 (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "conv")
+                                 (ir/make-region "re" (ir/EF32) 256 16 (ir/KScratch) "conv")
+                                 (ir/make-region "im" (ir/EF32) 256 16 (ir/KScratch) "conv")
+                                 (ir/make-region "xl_r" (ir/EF32) 132 16 (ir/KScratch) "conv")
+                                 (ir/make-region "xl_m" (ir/EF32) 132 16 (ir/KScratch) "conv")
+                                 (ir/make-region "xr_r" (ir/EF32) 132 16 (ir/KScratch) "conv")
+                                 (ir/make-region "xr_m" (ir/EF32) 132 16 (ir/KScratch) "conv")
+                                 (ir/make-region "yl_r" (ir/EF32) 132 16 (ir/KScratch) "conv")
+                                 (ir/make-region "yl_m" (ir/EF32) 132 16 (ir/KScratch) "conv")
+                                 (ir/make-region "yr_r" (ir/EF32) 132 16 (ir/KScratch) "conv")
+                                 (ir/make-region "yr_m" (ir/EF32) 132 16 (ir/KScratch) "conv")
+                                 (ir/make-region "pk_r" (ir/EF32) 256 16 (ir/KScratch) "conv")
+                                 (ir/make-region "pk_m" (ir/EF32) 256 16 (ir/KScratch) "conv"))))
+             (blk-body (stmts
+                         ;; Pre-fill scratch regions unconditionally for `check.aln` sweep dominance (zero persistent state).
+                         (for "i" 33
+                           (b-let ((ix (ix-x (* 4 "i"))) (zv (fc/kf32x4 0.0)))
+                             (st-v "xl_r" ix zv)
+                             (st-v "xl_m" ix zv)
+                             (st-v "xr_r" ix zv)
+                             (st-v "xr_m" ix zv)))
+                         (for "i" 64
+                           (b-let ((ix (ix-x (* 4 "i"))) (zv (fc/kf32x4 0.0)))
+                             (st-v "pk_r" ix zv)
+                             (st-v "pk_m" ix zv)))
+                         ;; Shift previous 128 samples into [0..127] and load new 128 block samples into [128..255].
+                         (for "i" 128
+                           (b-let ((hi (ix-x (+ "i" 128))))
+                             (st-f "in_l" "i" (safe (ld "in_l" hi)))
+                             (st-f "in_r" "i" (safe (ld "in_r" hi)))
+                             (st-f "in_l" hi (safe (in 0 "i")))
+                             (st-f "in_r" hi (safe (in 1 "i")))))
+                         (splice (nfft/emit-fft-perm-load-bufs 256 "w4_perm" "in_l" "in_r" "re" "im"))
+                         (splice (nfft/emit-fft-stages 256 nil fused "re" "im" "w4_tw"))
+                         (splice (nfft/emit-stereo-fft-unpack 256 "re" "im" "xl_r" "xl_m" "xr_r" "xr_m"))
+                         (w4-fdl-mac n-parts fdl-cap fused)
+                         (splice (nfft/emit-stereo-ifft-pack 256 "yl_r" "yl_m" "yr_r" "yr_m" "pk_r" "pk_m"))
+                         (splice (nfft/emit-fft-perm-load-bufs 256 "w4_perm" "pk_r" "pk_m" "re" "im"))
+                         (splice (nfft/emit-fft-stages 256 t fused "re" "im" "w4_tw"))
+                         (splice (nfft/emit-fft-scale 256 "re" "im"))
+                         ;; Overlap-save valid second half [128..255] -> `out_l`, `out_r`.
+                         (for "i" 32
+                           (b-let ((ix (ix-x (* 4 "i"))) (hi (ix-x (+ 128 (* 4 "i")))))
+                             (st-v "out_l" ix (safe (ld "re" hi)))
+                             (st-v "out_r" ix (safe (ld "im" hi)))))
+                         (st-i "rd_idx" 0 0)))
+             (fr-body (stmts
+                        (let-i "ri" (ld "rd_idx" 0)) (out 0 (ld "out_l" (mask 7 "ri")))
+                        (out 1 (ld "out_r" (mask 7 "ri"))) (st-i "rd_idx" 0 (and (+ "ri" 1) 127))))
+             (st-blk (ir/make-step "conv" (ir/SKBlock 128) 2 0 blk-body))
+             (st-fr (ir/make-step "conv" (ir/SKFrame) 0 2 fr-body))
+             (kern (ir/make-kernel kname 128 2 2 (list 44100 48000) 6 8 4 fused 67108864 regs (list st-blk st-fr))))
+        (sc/program-build kern 128 nil tables nil nil (list (list (sc/WireIn 0) (sc/WireIn 1)) nil)
+                          (list (sc/WireOut 1 0) (sc/WireOut 1 1)) nil consts nil))))
 
   ;; Build W4 stereo uniformly partitioned convolution reverb with compile-time `KConst` IR spectra.
   (def w4-conv-reverb-program ((kname str) (ir-l f64-vec) (ir-r f64-vec) (n-parts i64) (fused bool)) -> sc/Program
@@ -422,33 +370,20 @@
         (mel-pack-one data row-off b0 (fx+ k 1) bw n-bins (cons (ev/VF (fe/f32-round w)) wacc)))))
 
   ;; Pure IEEE-754 natural log `ln(max(x, 1e-10))` (`f32`, mantissa reduced to `[sqrt(0.5), sqrt(2)]` so `|f| <= 0.1716` and `f^9 / 9 < 1.5e-8`, < 1 ULP across the full positive domain including near 1.0) -> `"ln_y"`.
-  (def- emit-ln-f32 ((fused bool) (x-e ir/Expr)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (list
-        (ir/SLet "lx" f32 (ir/XFBin (ir/FPmax) f32 (ir/XGuard f32 x-e (fc/kf32 1.0e-10)) (fc/kf32 1.0e-10)))
-        (ir/SLet "lb" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "lx"))))
-        (ir/SLet "lex0" f32 (ir/XCvt (ir/CvtS) i32 f32
-                              (ir/XIBin (ir/ISubW) i32 (ir/XIBin (ir/IShrU) i32 (ir/XVar "lb") (ir/XInt i32 23))
-                                        (ir/XInt i32 127))))
-        (ir/SLet "lmb" i32 (ir/XIBin (ir/IOr) i32 (ir/XIBin (ir/IAnd) i32 (ir/XVar "lb") (ir/XInt i32 8388607))
-                                     (ir/XInt i32 1065353216)))
-        (ir/SLet "lm0" f32 (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "lmb")) (fc/kf32 1.0)))
-        (ir/SLet "lhi" (ir/TMask) (ir/XFCmp (ir/FLt) f32 (fc/kf32 1.4142135623730951) (ir/XVar "lm0")))
-        (ir/SLet "lm" f32 (ir/XSelect f32 (ir/XVar "lhi")
-                                      (ir/XFBin (ir/FMul) f32 (ir/XVar "lm0") (fc/kf32 0.5)) (ir/XVar "lm0")))
-        (ir/SLet "lex" f32 (ir/XSelect f32 (ir/XVar "lhi")
-                                       (ir/XFBin (ir/FAdd) f32 (ir/XVar "lex0") (fc/kf32 1.0)) (ir/XVar "lex0")))
-        (ir/SLet "lf" f32 (ir/XFBin (ir/FDiv) f32 (ir/XFBin (ir/FSub) f32 (ir/XVar "lm") (fc/kf32 1.0))
-                                    (ir/XFBin (ir/FAdd) f32 (ir/XVar "lm") (fc/kf32 1.0))))
-        (ir/SLet "lf2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "lf") (ir/XVar "lf")))
-        (ir/SLet "lp" f32 (fc/fmac fused f32 nil (ir/XVar "lf2")
-                                (fc/fmac fused f32 nil (ir/XVar "lf2")
-                                      (fc/fmac fused f32 nil (ir/XVar "lf2") (fc/kf32 0.14285714285714285) (fc/kf32 0.2))
-                                      (fc/kf32 0.3333333333333333))
-                                (fc/kf32 1.0)))
-        (ir/SLet "ln_y" f32 (fc/fmac fused f32 nil (ir/XVar "lex") (fc/kf32 0.6931471805599453)
-                                  (ir/XFBin (ir/FMul) f32 (fc/kf32 2.0)
-                                            (ir/XFBin (ir/FMul) f32 (ir/XVar "lf") (ir/XVar "lp"))))))))
+  (def- ln-f32 ((after (list ir/Stmt)) (fused bool) (x-e ir/Expr)) -> (list ir/Stmt)
+    (onto after
+      (let-f "lx" (max (guard x-e 1.0e-10) 1.0e-10))
+      (let-i "lb" (f->bits (canon "lx")))
+      (let-f "lex0" (i->f (- (shr "lb" 23) 127)))
+      (let-i "lmb" (or (and "lb" 8388607) 1065353216))
+      (let-f "lm0" (guard (bits->f "lmb") 1.0))
+      (let-m "lhi" (f< 1.4142135623730951 "lm0"))
+      (let-f "lm" (sel "lhi" (* "lm0" 0.5) "lm0"))
+      (let-f "lex" (sel "lhi" (+ "lex0" 1.0) "lex0"))
+      (let-f "lf" (/ (- "lm" 1.0) (+ "lm" 1.0)))
+      (let-f "lf2" (* "lf" "lf"))
+      (let-f "lp" (mac fused "lf2" (mac fused "lf2" (mac fused "lf2" 0.14285714285714285 0.2) 0.3333333333333333) 1.0))
+      (let-f "ln_y" (mac fused "lex" 0.6931471805599453 (* 2.0 (* "lf" "lp"))))))
 
   ;; Build a certified streaming log-mel feature extractor (`SKBlock hop` over `n-fft` periodic Hann window,
   ;; outputting `n-mels` log-mel energies serialized on output channel 0 once per hop; requires `hop >= n-mels`
@@ -459,84 +394,51 @@
        (error "audio_rt.nodes_spectral: logmel requires n-fft in {64, 128, 256, 512, 1024, 2048, 4096}"))
       ((or (fx<= hop 0) (fx> hop n-fft)) (error "audio_rt.nodes_spectral: logmel requires 1 <= hop <= n-fft"))
       ((or (fx<= n-mels 0) (fx> n-mels hop)) (error "audio_rt.nodes_spectral: logmel requires 1 <= n-mels <= hop"))
-      (t
-       (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
-              (n-bins (fx+ (fxshr n-fft 1) 1))
-              (fb (match (dsx/dsp-mel-filterbank (f64 sr-hz) n-fft n-mels fmin fmax nil t)
-                    ((res/Ok f) f) ((res/Err m) (error (cat "audio_rt.nodes_spectral: " m)))))
-              (fb-data (dsx/dspframes-data fb))
-              (bw (mel-max-bw fb-data 0 n-mels n-bins 1))
-              (packed (mel-pack-rows fb-data 0 n-mels n-bins bw nil nil))
-              (pfx (cat "lm" (str n-fft)))
-              (shift-len (fx- n-fft hop))
-              (mel-cap (next-pow2 n-mels 1))
-              (regs (append (nfft/fft-const-regions pfx n-fft)
-                            (list (ir/make-region "win" (ir/EF32) n-fft 16 (ir/KConst) "")
-                                  (ir/make-region "mel_b0" (ir/EI32) n-mels 16 (ir/KConst) "")
-                                  (ir/make-region "mel_w" (ir/EF32) (fx* n-mels bw) 16 (ir/KConst) "")
-                                  (ir/make-region "hist" (ir/EF32) n-fft 16 (ir/KState) "logmel")
-                                  (ir/make-region "mels" (ir/EF32) mel-cap 16 (ir/KState) "logmel")
-                                  (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "logmel")
-                                  (ir/make-region "re" (ir/EF32) n-fft 16 (ir/KScratch) "logmel")
-                                  (ir/make-region "im" (ir/EF32) n-fft 16 (ir/KScratch) "logmel")
-                                  (ir/make-region "pwr" (ir/EF32) n-bins 16 (ir/KScratch) "logmel"))))
-              (consts (append (nfft/fft-const-inits pfx n-fft)
-                              (list (sc/make-constinit "win" (hann-vals 0 n-fft nil nil))
-                                    (sc/make-constinit "mel_b0" (car packed))
-                                    (sc/make-constinit "mel_w" (cdr packed)))))
-              (shift-in
-                (append
-                  (if (fx> shift-len 0)
-                    (list (ir/SFor "i" shift-len
-                            (list (ir/SStore f32 "hist" (ir/IVar "i")
-                                             (fc/safe-t f32 (ir/XLoad f32 "hist" (ir/IAdd (ir/IVar "i") (ir/IConst hop))))))))
-                    nil)
-                  (list (ir/SFor "i" hop
-                          (list (ir/SStore f32 "hist" (ir/IAdd (ir/IConst shift-len) (ir/IVar "i"))
-                                           (fc/safe-t f32 (ir/XBlockIn 0 (ir/IVar "i")))))))))
-              (pwr-mel
-                (list
-                  (ir/SFor "k" n-bins
-                    (list
-                      (ir/SLet "xr" f32 (ir/XLoad f32 "re" (ir/IVar "k")))
-                      (ir/SLet "xm" f32 (ir/XLoad f32 "im" (ir/IVar "k")))
-                      (ir/SStore f32 "pwr" (ir/IVar "k")
-                                 (fc/fmac fused f32 nil (ir/XVar "xr") (ir/XVar "xr")
-                                       (ir/XFBin (ir/FMul) f32 (ir/XVar "xm") (ir/XVar "xm"))))))
-                  (ir/SFor "m" n-mels
-                    (append
-                      (list
-                        (ir/SLet "b0" i32 (ir/XLoad i32 "mel_b0" (ir/IVar "m")))
-                        (ir/SLet "acc" f32 (fc/kf32 0.0))
-                        (ir/SFor "k" bw
-                          (list
-                            (ir/SLet "pv" f32 (ir/XLoad f32 "pwr"
-                                                        (ir/IClamp 0 (fx- n-bins 1) (ir/IAdd (ir/IVar "b0") (ir/IVar "k")))))
-                            (ir/SLet "wv" f32 (ir/XLoad f32 "mel_w"
-                                                        (ir/IAdd (ir/IMulc bw (ir/IVar "m")) (ir/IVar "k"))))
-                            (ir/SSet "acc" (fc/fmac fused f32 nil (ir/XVar "pv") (ir/XVar "wv") (ir/XVar "acc"))))))
-                      (append
-                        (emit-ln-f32 fused (ir/XVar "acc"))
-                        (list (ir/SStore f32 "mels" (ir/IVar "m") (fc/safe-t f32 (ir/XVar "ln_y")))))))
-                  (ir/SStore i32 "rd_idx" (ir/IConst 0) (ir/XInt i32 0))))
-              (blk-body
-                (append shift-in
-                  (append (nfft/emit-fft-perm-load-win n-fft (cat pfx "_perm") "hist" "win" "re" "im")
-                    (append (nfft/emit-fft-stages n-fft nil fused "re" "im" (cat pfx "_tw")) pwr-mel))))
-              (fr-body (list
-                         (ir/SLet "ri" i32 (ir/XLoad i32 "rd_idx" (ir/IConst 0)))
-                         (ir/SOut 0 (ir/XSelect f32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "ri") (ir/XInt i32 n-mels))
-                                                (ir/XLoad f32 "mels" (ir/IClamp 0 (fx- mel-cap 1) (ir/IVar "ri")))
-                                                (fc/kf32 0.0)))
-                         (ir/SLet "rnxt" i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "ri") (ir/XInt i32 1)))
-                         (ir/SStore i32 "rd_idx" (ir/IConst 0)
-                                    (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar "rnxt") (ir/XInt i32 hop))
-                                                (ir/XVar "rnxt") (ir/XInt i32 0)))))
-              (st-blk (ir/make-step "logmel" (ir/SKBlock hop) 1 0 blk-body))
-              (st-fr (ir/make-step "logmel" (ir/SKFrame) 0 1 fr-body))
-              (kern (ir/make-kernel (cat "adsp_logmel_" (str n-fft) "_" (str n-mels)) hop 1 1
-                                    (list sr-hz) 6 8 4 fused 16777216 regs (list st-blk st-fr))))
-         (sc/program-build kern n-fft nil nil nil nil
-                           (list (list (sc/WireIn 0)) nil)
-                           (list (sc/WireOut 1 0))
-                           nil consts nil))))))
+      (t (let* ((n-bins (fx+ (fxshr n-fft 1) 1))
+                (fb (match (dsx/dsp-mel-filterbank (f64 sr-hz) n-fft n-mels fmin fmax nil t)
+                           ((res/Ok f) f)
+                           ((res/Err m) (error (cat "audio_rt.nodes_spectral: " m)))))
+                (fb-data (dsx/dspframes-data fb)) (bw (mel-max-bw fb-data 0 n-mels n-bins 1))
+                (packed (mel-pack-rows fb-data 0 n-mels n-bins bw nil nil))
+                (pfx (cat "lm" (str n-fft))) (shift-len (fx- n-fft hop)) (mel-cap (next-pow2 n-mels 1))
+                (regs (append (nfft/fft-const-regions pfx n-fft)
+                              (list (ir/make-region "win" (ir/EF32) n-fft 16 (ir/KConst) "")
+                                    (ir/make-region "mel_b0" (ir/EI32) n-mels 16 (ir/KConst) "")
+                                    (ir/make-region "mel_w" (ir/EF32) (fx* n-mels bw) 16 (ir/KConst) "")
+                                    (ir/make-region "hist" (ir/EF32) n-fft 16 (ir/KState) "logmel")
+                                    (ir/make-region "mels" (ir/EF32) mel-cap 16 (ir/KState) "logmel")
+                                    (ir/make-region "rd_idx" (ir/EI32) 4 16 (ir/KState) "logmel")
+                                    (ir/make-region "re" (ir/EF32) n-fft 16 (ir/KScratch) "logmel")
+                                    (ir/make-region "im" (ir/EF32) n-fft 16 (ir/KScratch) "logmel")
+                                    (ir/make-region "pwr" (ir/EF32) n-bins 16 (ir/KScratch) "logmel"))))
+                (consts (append (nfft/fft-const-inits pfx n-fft)
+                                (list (sc/make-constinit "win" (hann-vals 0 n-fft nil nil))
+                                      (sc/make-constinit "mel_b0" (car packed))
+                                      (sc/make-constinit "mel_w" (cdr packed)))))
+                (blk-body (stmts
+                            (b-when (fx> shift-len 0)
+                              (for "i" shift-len (st-f "hist" "i" (safe (ld "hist" (+ "i" (ir/IConst hop)))))))
+                            (for "i" hop (st-f "hist" (+ (ir/IConst shift-len) "i") (safe (in 0 "i"))))
+                            (splice (nfft/emit-fft-perm-load-win n-fft (cat pfx "_perm") "hist" "win" "re" "im"))
+                            (splice (nfft/emit-fft-stages n-fft nil fused "re" "im" (cat pfx "_tw")))
+                            (for "k" n-bins
+                              (let-f "xr" (ld "re" "k")) (let-f "xm" (ld "im" "k"))
+                              (st-f "pwr" "k" (mac fused "xr" "xr" (* "xm" "xm"))))
+                            (for "m" n-mels
+                              (let-i "b0" (ld "mel_b0" "m")) (let-f "acc" 0.0)
+                              (for "k" bw
+                                (let-f "pv" (ld "pwr" (clamp 0 (fx- n-bins 1) (+ "b0" "k"))))
+                                (let-f "wv" (ld "mel_w" (+ (* bw "m") "k"))) (set-f "acc" (mac fused "pv" "wv" "acc")))
+                              (ln-f32 fused (ir/XVar "acc")) (st-f "mels" "m" (safe "ln_y")))
+                            (st-i "rd_idx" 0 0)))
+                (fr-body (stmts
+                           (let-i "ri" (ld "rd_idx" 0))
+                           (out 0 (sel (i< "ri" (con n-mels)) (ld "mels" (clamp 0 (fx- mel-cap 1) "ri")) 0.0))
+                           (let-i "rnxt" (+ "ri" 1))
+                           (st-i "rd_idx" 0 (sel (i< "rnxt" (con hop)) "rnxt" 0))))
+                (st-blk (ir/make-step "logmel" (ir/SKBlock hop) 1 0 blk-body))
+                (st-fr (ir/make-step "logmel" (ir/SKFrame) 0 1 fr-body))
+                (kern (ir/make-kernel (cat "adsp_logmel_" (str n-fft) "_" (str n-mels))
+                                      hop 1 1 (list sr-hz) 6 8 4 fused 16777216 regs (list st-blk st-fr))))
+           (sc/program-build kern n-fft nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil
+                             consts nil))))))

@@ -13,6 +13,8 @@
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import ml.math_pure :as mp)
+(import audio_rt.ir :as ir)
+(import audio_rt.nodes_fft :as nf)
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_synth_p3 :as syn)
 (import audio_rt.nodes_fx_p3 :as fx)
@@ -246,5 +248,23 @@
 (def- t-stamps () -> bool
   (let ((top 1125899906842624)) (and (stamped 7 3 8 0) (stamped (fx- top 1) 3 top 0) (stamped 7 (fx- top 1) 8 0) (stamped top 3 1 1) (stamped 7 top 1 1))))
 
+;; ---- 8. Shorthand macro hygiene and t-comparison placement (pure, --strict-types) ----
+(nf/ir-builders)
+(def- t-shorthand-hygiene () -> bool
+  (let* ((ty# 1) (c0 0) (c1 1)
+         ;; Caller variable named ty# must not be captured by ty-x or let-t (single and nested).
+         (e1 (nf/ty-x c0 (ir/XInt (ir/TI32) ty#)))
+         (ok1 (match e1 ((ir/XInt (ir/TI32) v) (equal v 1)) (_ nil)))
+         (s1 (nf/stmts (nf/let-t c0 "x" (ir/XInt (ir/TI32) ty#))))
+         (ok2 (match s1 ((cons (ir/SLet "x" (ir/TF32) (ir/XInt (ir/TI32) v)) nil) (equal v 1)) (_ nil)))
+         (e2 (nf/ty-x c0 (sel (t< "a" "b") (nf/ty-x c1 (ir/XInt (ir/TI32) ty#)) "y")))
+         (ok3 (match e2
+                ((ir/XSelect (ir/TF32) (ir/XFCmp (ir/FLt) (ir/TF32) _ _) (ir/XInt (ir/TI32) v) _) (equal v 1))
+                (_ nil)))
+         ;; t< at root of ty-x works identically for literal 0/1 and runtime codes.
+         (ok4 (and (equal (nf/ty-x 0 (t< "a" "b")) (nf/ty-x c0 (t< "a" "b")))
+                   (equal (nf/ty-x 1 (t< "a" "b")) (nf/ty-x c1 (t< "a" "b"))))))
+    (and ok1 ok2 ok3 ok4)))
+
 ;; Entry point: 0 when every group passes.
-(def main () -> i64 (first-fail (list (t-wave) (t-fm) (t-grains) (t-ladder) (t-tape) (t-shimmer) (t-stamps)) 1))
+(def main () -> i64 (first-fail (list (t-wave) (t-fm) (t-grains) (t-ladder) (t-tape) (t-shimmer) (t-stamps) (t-shorthand-hygiene)) 1))

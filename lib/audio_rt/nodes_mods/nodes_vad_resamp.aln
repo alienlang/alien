@@ -19,7 +19,10 @@
     emit-resamp-48-to-8)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.nodes_fft :only (ir-builders ix-x i-x stmts onto let-f let-i set-i st-i for))
   (import audio_rt.fft_common :as fc)
+
+  (ir-builders)
 
   ;; Exact C `(int16_t)` sign-extended wrap of an `i32` expression: `(x << 16) >> 16`.
   (def s16-wrap ((x ir/Expr)) -> ir/Expr
@@ -30,19 +33,12 @@
   ;; section 10.3 exact rule `round-half-even(clamp(x * 32768.0f, -32768.0f, 32767.0f))` via branchless
   ;; IEEE-754 `1.5 * 2^23 = 12582912.0f` magic-number RNE (ULP = 1.0 across `[-32768, 32767]`, auto-vectorizable!).
   (def emit-float-blk-to-pcm16 ((n i64) (dst-rn str)) -> (list ir/Stmt)
-    (let ((f32 (ir/TF32)) (i32 (ir/TI32)))
-      (list
-        (ir/SFor "i" n
-          (list
-            (ir/SLet "xf" f32 (ir/XGuard f32 (ir/XBlockIn 0 (ir/IVar "i")) (fc/kf32 0.0)))
-            (ir/SLet "sc" f32
-                     (ir/XFBin (ir/FPmin) f32
-                               (ir/XFBin (ir/FPmax) f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "xf") (fc/kf32 32768.0))
-                                         (fc/kf32 -32768.0))
-                               (fc/kf32 32767.0)))
-            (ir/SLet "rr" f32 (ir/XFBin (ir/FSub) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "sc") (fc/kf32 12582912.0))
-                                        (fc/kf32 12582912.0)))
-            (ir/SStore i32 dst-rn (ir/IVar "i") (ir/XCvt (ir/CvtFI32) f32 i32 (ir/XVar "rr"))))))))
+    (stmts
+      (for "i" n
+        (let-f "xf" (guard (in 0 "i") 0.0))
+        (let-f "sc" (min (max (* "xf" 32768.0) -32768.0) 32767.0))
+        (let-f "rr" (- (+ "sc" 12582912.0) 12582912.0))
+        (st-i dst-rn "i" (f->i "rr")))))
 
   ;; Bit-exact `WebRtcVad_Downsampling` (`in-len` -> `in-len / 2`, Q13 allpass `5243, 1392`, state `st-rn[st-off..+1]`).
   (def emit-vad-downsample2 ((in-rn str) (out-rn str) (st-rn str) (st-off i64) (in-len i64)) -> (list ir/Stmt)
@@ -78,178 +74,115 @@
             (ir/SStore i32 st-rn (ir/IConst (fx+ st-off 1)) (ir/XVar "ds1")))))))
 
   ;; One 3-stage WebRTC allpass update step on prefixed state locals `<p>0..<p>3` with coeffs `(c0, c1, c2)` and `x0`.
-  (def- emit-ap3-step-p ((p str) (c0 i64) (c1 i64) (c2 i64) (x0 ir/Expr)) -> (list ir/Stmt)
-    (let ((i32 (ir/TI32))
-          (s0 (cat p "0")) (s1 (cat p "1")) (s2 (cat p "2")) (s3 (cat p "3"))
-          (d0 (cat p "d0")) (u1 (cat p "u1")) (d1r (cat p "d1r")) (d1 (cat p "d1"))
-          (u0 (cat p "u0")) (d2r (cat p "d2r")) (d2 (cat p "d2")))
-      (list
-        (ir/SLet d0 i32 (ir/XIBin (ir/IShrS) i32
-                                  (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/ISubW) i32 x0 (ir/XVar s1)) (fc/ki32 8192))
-                                  (fc/ki32 14)))
-        (ir/SLet u1 i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar s0) (ir/XIBin (ir/IMulW) i32 (ir/XVar d0) (fc/ki32 c0))))
-        (ir/SSet s0 x0)
-        (ir/SLet d1r i32 (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/ISubW) i32 (ir/XVar u1) (ir/XVar s2)) (fc/ki32 14)))
-        (ir/SLet d1 i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar d1r) (fc/ki32 0))
-                                    (ir/XIBin (ir/IAddW) i32 (ir/XVar d1r) (fc/ki32 1)) (ir/XVar d1r)))
-        (ir/SLet u0 i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar s1) (ir/XIBin (ir/IMulW) i32 (ir/XVar d1) (fc/ki32 c1))))
-        (ir/SSet s1 (ir/XVar u1))
-        (ir/SLet d2r i32 (ir/XIBin (ir/IShrS) i32 (ir/XIBin (ir/ISubW) i32 (ir/XVar u0) (ir/XVar s3)) (fc/ki32 14)))
-        (ir/SLet d2 i32 (ir/XSelect i32 (ir/XICmp (ir/ILtS) i32 (ir/XVar d2r) (fc/ki32 0))
-                                    (ir/XIBin (ir/IAddW) i32 (ir/XVar d2r) (fc/ki32 1)) (ir/XVar d2r)))
-        (ir/SSet s3 (ir/XIBin (ir/IAddW) i32 (ir/XVar s2) (ir/XIBin (ir/IMulW) i32 (ir/XVar d2) (fc/ki32 c2))))
-        (ir/SSet s2 (ir/XVar u0)))))
+  (def- ap3-step-p ((after (list ir/Stmt)) (p str) (c0 i64) (c1 i64) (c2 i64) (x0 ir/Expr)) -> (list ir/Stmt)
+    (let ((s0 (cat p "0")) (s1 (cat p "1")) (s2 (cat p "2")) (s3 (cat p "3")) (d0 (cat p "d0")) (u1 (cat p "u1"))
+          (d1r (cat p "d1r")) (d1 (cat p "d1")) (u0 (cat p "u0")) (d2r (cat p "d2r")) (d2 (cat p "d2")))
+      (onto after
+        (let-i d0 (sar (+ (- x0 (ir/XVar s1)) 8192) 14))
+        (let-i u1 (+ (ir/XVar s0) (* (ir/XVar d0) (con c0))))
+        (set-i s0 x0)
+        (let-i d1r (sar (- (ir/XVar u1) (ir/XVar s2)) 14))
+        (let-i d1 (sel (i< (ir/XVar d1r) 0) (+ (ir/XVar d1r) 1) (ir/XVar d1r)))
+        (let-i u0 (+ (ir/XVar s1) (* (ir/XVar d1) (con c1))))
+        (set-i s1 (ir/XVar u1))
+        (let-i d2r (sar (- (ir/XVar u0) (ir/XVar s3)) 14))
+        (let-i d2 (sel (i< (ir/XVar d2r) 0) (+ (ir/XVar d2r) 1) (ir/XVar d2r)))
+        (set-i s3 (+ (ir/XVar s2) (* (ir/XVar d2) (con c2))))
+        (set-i s2 (ir/XVar u0)))))
 
   ;; Load 4 allpass state slots `st-rn[off..+3]` into `<p>0..<p>3`.
-  (def- ap3-load ((p str) (st-rn str) (off i64)) -> (list ir/Stmt)
-    (let ((i32 (ir/TI32)))
-      (list
-        (ir/SLet (cat p "0") i32 (ir/XLoad i32 st-rn (ir/IConst off)))
-        (ir/SLet (cat p "1") i32 (ir/XLoad i32 st-rn (ir/IConst (fx+ off 1))))
-        (ir/SLet (cat p "2") i32 (ir/XLoad i32 st-rn (ir/IConst (fx+ off 2))))
-        (ir/SLet (cat p "3") i32 (ir/XLoad i32 st-rn (ir/IConst (fx+ off 3)))))))
+  (def- ap3-load ((after (list ir/Stmt)) (p str) (st-rn str) (off i64)) -> (list ir/Stmt)
+    (onto after
+      (let-i (cat p "0") (ld st-rn (ir/IConst off)))
+      (let-i (cat p "1") (ld st-rn (ir/IConst (fx+ off 1))))
+      (let-i (cat p "2") (ld st-rn (ir/IConst (fx+ off 2))))
+      (let-i (cat p "3") (ld st-rn (ir/IConst (fx+ off 3))))))
 
   ;; Store `<p>0..<p>3` back to `st-rn[off..+3]`.
-  (def- ap3-store ((p str) (st-rn str) (off i64)) -> (list ir/Stmt)
-    (let ((i32 (ir/TI32)))
-      (list
-        (ir/SStore i32 st-rn (ir/IConst off) (ir/XVar (cat p "0")))
-        (ir/SStore i32 st-rn (ir/IConst (fx+ off 1)) (ir/XVar (cat p "1")))
-        (ir/SStore i32 st-rn (ir/IConst (fx+ off 2)) (ir/XVar (cat p "2")))
-        (ir/SStore i32 st-rn (ir/IConst (fx+ off 3)) (ir/XVar (cat p "3"))))))
+  (def- ap3-store ((after (list ir/Stmt)) (p str) (st-rn str) (off i64)) -> (list ir/Stmt)
+    (onto after
+      (st-i st-rn (ir/IConst off) (ir/XVar (cat p "0")))
+      (st-i st-rn (ir/IConst (fx+ off 1)) (ir/XVar (cat p "1")))
+      (st-i st-rn (ir/IConst (fx+ off 2)) (ir/XVar (cat p "2")))
+      (st-i st-rn (ir/IConst (fx+ off 3)) (ir/XVar (cat p "3")))))
 
   ;; Fused bit-exact `WebRtcSpl_DownBy2ShortToInt(in, 480, tmp[256..495], st_48_24[0..7])` in ONE 240-iter loop.
-  (def- emit-down2-short-to-int ((in-rn str) (tmp-rn str) (st-rn str) (st-off i64)) -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32))
-           (ev-ix (ir/IMulc 2 (ir/IVar "i")))
-           (od-ix (ir/IAdd ev-ix (ir/IConst 1)))
-           (out-ix (ir/IAdd (ir/IConst 256) (ir/IVar "i")))
-           (x-ev (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShl) i32 (ir/XLoad i32 in-rn ev-ix) (fc/ki32 15)) (fc/ki32 16384)))
-           (x-od (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShl) i32 (ir/XLoad i32 in-rn od-ix) (fc/ki32 15)) (fc/ki32 16384))))
-      (list
-        (ir/SFor "dw" 1
-          (append (ap3-load "a" st-rn st-off)
-            (append (ap3-load "b" st-rn (fx+ st-off 4))
-              (append
-                (list
-                  (ir/SFor "i" 240
-                    (append (list (ir/SLet "te" i32 x-ev) (ir/SLet "to" i32 x-od))
-                      (append (emit-ap3-step-p "a" 3050 9368 15063 (ir/XVar "te"))
-                        (append (emit-ap3-step-p "b" 821 6110 12382 (ir/XVar "to"))
-                          (list (ir/SStore i32 tmp-rn out-ix
-                                           (ir/XIBin (ir/IAddW) i32 (ir/XIBin (ir/IShrS) i32 (ir/XVar "a3") (fc/ki32 1))
-                                                     (ir/XIBin (ir/IShrS) i32 (ir/XVar "b3") (fc/ki32 1))))))))))
-                (append (ap3-store "a" st-rn st-off) (ap3-store "b" st-rn (fx+ st-off 4))))))))))
+  (def- down2-short-to-int ((after (list ir/Stmt)) (in-rn str) (tmp-rn str) (st-rn str) (st-off i64)) -> (list ir/Stmt)
+    (let* ((ev-ix (ix-x (* 2 "i"))) (od-ix (ix-x (+ ev-ix 1))) (out-ix (ix-x (+ 256 "i")))
+           (x-ev (i-x (+ (shl (ld in-rn ev-ix) 15) 16384)))
+           (x-od (i-x (+ (shl (ld in-rn od-ix) 15) 16384))))
+      (onto after
+        (for "dw" 1
+          (ap3-load "a" st-rn st-off) (ap3-load "b" st-rn (fx+ st-off 4))
+          (for "i" 240
+            (let-i "te" x-ev) (let-i "to" x-od)
+            (ap3-step-p "a" 3050 9368 15063 (ir/XVar "te"))
+            (ap3-step-p "b" 821 6110 12382 (ir/XVar "to"))
+            (st-i tmp-rn out-ix (+ (sar "a3" 1) (sar "b3" 1))))
+          (ap3-store "a" st-rn st-off) (ap3-store "b" st-rn (fx+ st-off 4))))))
 
   ;; Fused bit-exact `WebRtcSpl_LPBy2IntToInt(tmp[256..495], 240, tmp[16..255], st_24_24[0..15])` in 2 loops (not 4).
-  (def- emit-lp2-int-to-int ((tmp-rn str) (st-rn str) (st-off i64)) -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32))
-           (in-ev (ir/IAdd (ir/IConst 256) (ir/IMulc 2 (ir/IVar "i"))))
-           (in-od (ir/IAdd (ir/IConst 257) (ir/IMulc 2 (ir/IVar "i"))))
-           (out-ev (ir/IAdd (ir/IConst 16) (ir/IMulc 2 (ir/IVar "i"))))
-           (out-od (ir/IAdd (ir/IConst 17) (ir/IMulc 2 (ir/IVar "i")))))
-      (list
-        (ir/SFor "p12" 1
-          (append (list (ir/SLet "cur" i32 (ir/XLoad i32 st-rn (ir/IConst (fx+ st-off 12)))))
-            (append (ap3-load "a" st-rn st-off)
-              (append (ap3-load "b" st-rn (fx+ st-off 4))
-                (append
-                  (list
-                    (ir/SFor "i" 120
-                      (append (list (ir/SLet "te" i32 (ir/XLoad i32 tmp-rn in-ev)))
-                        (append (emit-ap3-step-p "a" 3050 9368 15063 (ir/XVar "cur"))
-                          (append (emit-ap3-step-p "b" 821 6110 12382 (ir/XVar "te"))
-                            (list
-                              (ir/SStore i32 tmp-rn out-ev
-                                         (ir/XIBin (ir/IShrS) i32
-                                                   (ir/XIBin (ir/IAddW) i32
-                                                             (ir/XIBin (ir/IShrS) i32 (ir/XVar "a3") (fc/ki32 1))
-                                                             (ir/XIBin (ir/IShrS) i32 (ir/XVar "b3") (fc/ki32 1)))
-                                                   (fc/ki32 15)))
-                              (ir/SSet "cur" (ir/XLoad i32 tmp-rn in-od))))))))
-                  (append (ap3-store "a" st-rn st-off) (ap3-store "b" st-rn (fx+ st-off 4))))))))
-        (ir/SFor "p34" 1
-          (append (ap3-load "a" st-rn (fx+ st-off 8))
-            (append (ap3-load "b" st-rn (fx+ st-off 12))
-              (append
-                (list
-                  (ir/SFor "i" 120
-                    (append (list (ir/SLet "te" i32 (ir/XLoad i32 tmp-rn in-ev))
-                                  (ir/SLet "to" i32 (ir/XLoad i32 tmp-rn in-od)))
-                      (append (emit-ap3-step-p "a" 3050 9368 15063 (ir/XVar "te"))
-                        (append (emit-ap3-step-p "b" 821 6110 12382 (ir/XVar "to"))
-                          (list
-                            (ir/SStore i32 tmp-rn out-od
-                                       (ir/XIBin (ir/IShrS) i32
-                                                 (ir/XIBin (ir/IAddW) i32
-                                                           (ir/XIBin (ir/IShrS) i32 (ir/XVar "a3") (fc/ki32 1))
-                                                           (ir/XIBin (ir/IShrS) i32 (ir/XVar "b3") (fc/ki32 1)))
-                                                 (fc/ki32 15)))))))))
-                (append (ap3-store "a" st-rn (fx+ st-off 8)) (ap3-store "b" st-rn (fx+ st-off 12))))))))))
+  (def- lp2-int-to-int ((after (list ir/Stmt)) (tmp-rn str) (st-rn str) (st-off i64)) -> (list ir/Stmt)
+    (let* ((in-ev (ix-x (+ 256 (* 2 "i")))) (in-od (ix-x (+ 257 (* 2 "i")))) (out-ev (ix-x (+ 16 (* 2 "i"))))
+           (out-od (ix-x (+ 17 (* 2 "i")))))
+      (onto after
+        (for "p12" 1
+          (let-i "cur" (ld st-rn (ir/IConst (fx+ st-off 12))))
+          (ap3-load "a" st-rn st-off) (ap3-load "b" st-rn (fx+ st-off 4))
+          (for "i" 120
+            (let-i "te" (ld tmp-rn in-ev))
+            (ap3-step-p "a" 3050 9368 15063 (ir/XVar "cur"))
+            (ap3-step-p "b" 821 6110 12382 (ir/XVar "te"))
+            (st-i tmp-rn out-ev (sar (+ (sar "a3" 1) (sar "b3" 1)) 15))
+            (set-i "cur" (ld tmp-rn in-od)))
+          (ap3-store "a" st-rn st-off) (ap3-store "b" st-rn (fx+ st-off 4)))
+        (for "p34" 1
+          (ap3-load "a" st-rn (fx+ st-off 8)) (ap3-load "b" st-rn (fx+ st-off 12))
+          (for "i" 120
+            (let-i "te" (ld tmp-rn in-ev)) (let-i "to" (ld tmp-rn in-od))
+            (ap3-step-p "a" 3050 9368 15063 (ir/XVar "te"))
+            (ap3-step-p "b" 821 6110 12382 (ir/XVar "to"))
+            (st-i tmp-rn out-od (sar (+ (sar "a3" 1) (sar "b3" 1)) 15)))
+          (ap3-store "a" st-rn (fx+ st-off 8)) (ap3-store "b" st-rn (fx+ st-off 12))))))
 
   ;; Build 8-tap FIR dot product expression `16384 + sum_{k=0..7} c[k] * tmp[base + k]`.
   (def- fir8-expr ((tmp-rn str) (base ir/IExpr) (cs (list i64)) (k i64) (acc ir/Expr)) -> ir/Expr
     (if (null cs)
       acc
-      (let* ((i32 (ir/TI32))
-             (term (ir/XIBin (ir/IMulW) i32 (fc/ki32 (car cs))
-                             (ir/XLoad i32 tmp-rn (ir/IAdd base (ir/IConst k))))))
-        (fir8-expr tmp-rn base (cdr cs) (fx+ k 1) (ir/XIBin (ir/IAddW) i32 acc term)))))
+      (let* ((term (i-x (* (con (car cs)) (ld tmp-rn (+ base (ir/IConst k)))))))
+        (fir8-expr tmp-rn base (cdr cs) (fx+ k 1) (i-x (+ acc term))))))
 
   ;; Bit-exact `WebRtcSpl_Resample48khzTo32khz(tmp[8..255], tmp[0..159], 80)` with 8-sample state copy.
-  (def- emit-resamp-3to2 ((tmp-rn str) (st-rn str) (st-off i64)) -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32))
-           (c0 (list 778 -2050 1087 23285 12903 -3783 441 222))
+  (def- resamp-3to2 ((after (list ir/Stmt)) (tmp-rn str) (st-rn str) (st-off i64)) -> (list ir/Stmt)
+    (let* ((c0 (list 778 -2050 1087 23285 12903 -3783 441 222))
            (c1 (list 222 441 -3783 12903 23285 1087 -2050 778))
-           (in-base (ir/IAdd (ir/IConst 8) (ir/IMulc 3 (ir/IVar "m"))))
-           (out0 (ir/IMulc 2 (ir/IVar "m")))
-           (out1 (ir/IAdd out0 (ir/IConst 1))))
-      (list
-        (ir/SFor "i" 8
-          (list
-            (ir/SStore i32 tmp-rn (ir/IAdd (ir/IConst 8) (ir/IVar "i"))
-                       (ir/XLoad i32 st-rn (ir/IAdd (ir/IConst st-off) (ir/IVar "i"))))
-            (ir/SStore i32 st-rn (ir/IAdd (ir/IConst st-off) (ir/IVar "i"))
-                       (ir/XLoad i32 tmp-rn (ir/IAdd (ir/IConst 248) (ir/IVar "i"))))))
-        (ir/SFor "m" 80
-          (list
-            (ir/SLet "y0" i32 (fir8-expr tmp-rn in-base c0 0 (fc/ki32 16384)))
-            (ir/SLet "y1" i32 (fir8-expr tmp-rn (ir/IAdd in-base (ir/IConst 1)) c1 0 (fc/ki32 16384)))
-            (ir/SStore i32 tmp-rn out0 (ir/XVar "y0"))
-            (ir/SStore i32 tmp-rn out1 (ir/XVar "y1")))))))
+           (in-base (ix-x (+ 8 (* 3 "m")))) (out0 (ix-x (* 2 "m"))) (out1 (ix-x (+ out0 1))))
+      (onto after
+        (for "i" 8
+          (st-i tmp-rn (+ 8 "i") (ld st-rn (+ (ir/IConst st-off) "i")))
+          (st-i st-rn (+ (ir/IConst st-off) "i") (ld tmp-rn (+ 248 "i"))))
+        (for "m" 80
+          (let-i "y0" (fir8-expr tmp-rn in-base c0 0 (fc/ki32 16384)))
+          (let-i "y1" (fir8-expr tmp-rn (ix-x (+ in-base 1)) c1 0 (fc/ki32 16384)))
+          (st-i tmp-rn out0 "y0") (st-i tmp-rn out1 "y1")))))
 
   ;; Fused bit-exact `WebRtcSpl_DownBy2IntToShort(tmp[0..159], 160, out[0..79], st_16_8[0..7])` in ONE 80-iter loop.
-  (def- emit-down2-int-to-short ((tmp-rn str) (out-rn str) (st-rn str) (st-off i64)) -> (list ir/Stmt)
-    (let* ((i32 (ir/TI32))
-           (ev-ix (ir/IMulc 2 (ir/IVar "i")))
-           (od-ix (ir/IAdd ev-ix (ir/IConst 1))))
-      (list
-        (ir/SFor "ds12" 1
-          (append (ap3-load "a" st-rn st-off)
-            (append (ap3-load "b" st-rn (fx+ st-off 4))
-              (append
-                (list
-                  (ir/SFor "i" 80
-                    (append (list (ir/SLet "te" i32 (ir/XLoad i32 tmp-rn ev-ix))
-                                  (ir/SLet "to" i32 (ir/XLoad i32 tmp-rn od-ix)))
-                      (append (emit-ap3-step-p "a" 3050 9368 15063 (ir/XVar "te"))
-                        (append (emit-ap3-step-p "b" 821 6110 12382 (ir/XVar "to"))
-                          (list
-                            (ir/SLet "s" i32
-                                     (ir/XIBin (ir/IShrS) i32
-                                               (ir/XIBin (ir/IAddW) i32
-                                                         (ir/XIBin (ir/IShrS) i32 (ir/XVar "a3") (fc/ki32 1))
-                                                         (ir/XIBin (ir/IShrS) i32 (ir/XVar "b3") (fc/ki32 1)))
-                                               (fc/ki32 15)))
-                            (ir/SStore i32 out-rn (ir/IVar "i") (ir/XIUn (ir/ISat16) i32 (ir/XVar "s")))))))))
-                (append (ap3-store "a" st-rn st-off) (ap3-store "b" st-rn (fx+ st-off 4))))))))))
+  (def- down2-int-to-short ((after (list ir/Stmt)) (tmp-rn str) (out-rn str) (st-rn str) (st-off i64)) -> (list ir/Stmt)
+    (let* ((ev-ix (ix-x (* 2 "i"))) (od-ix (ix-x (+ ev-ix 1))))
+      (onto after
+        (for "ds12" 1
+          (ap3-load "a" st-rn st-off) (ap3-load "b" st-rn (fx+ st-off 4))
+          (for "i" 80
+            (let-i "te" (ld tmp-rn ev-ix)) (let-i "to" (ld tmp-rn od-ix))
+            (ap3-step-p "a" 3050 9368 15063 (ir/XVar "te"))
+            (ap3-step-p "b" 821 6110 12382 (ir/XVar "to"))
+            (let-i "s" (sar (+ (sar "a3" 1) (sar "b3" 1)) 15))
+            (st-i out-rn "i" (sat16 "s")))
+          (ap3-store "a" st-rn st-off) (ap3-store "b" st-rn (fx+ st-off 4))))))
 
   ;; Bit-exact `WebRtcSpl_Resample48khzTo8khz` (`in[0..479]` -> `out[0..79]` using 40-int state `st-rn` and 512-int `tmp-rn`).
   (def emit-resamp-48-to-8 ((in-rn str) (out-rn str) (st-rn str) (tmp-rn str)) -> (list ir/Stmt)
-    (append
-      (emit-down2-short-to-int in-rn tmp-rn st-rn 0)
-      (append
-        (emit-lp2-int-to-int tmp-rn st-rn 8)
-        (append
-          (emit-resamp-3to2 tmp-rn st-rn 24)
-          (emit-down2-int-to-short tmp-rn out-rn st-rn 32))))))
+    (stmts
+      (down2-short-to-int in-rn tmp-rn st-rn 0) (lp2-int-to-int tmp-rn st-rn 8)
+      (resamp-3to2 tmp-rn st-rn 24)
+      (down2-int-to-short tmp-rn out-rn st-rn 32))))

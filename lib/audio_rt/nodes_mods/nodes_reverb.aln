@@ -9,12 +9,16 @@
     w10a-music-chain-program)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.nodes_fft :only (ir-builders ix-x f-x v-x stmts onto let-f let-v let-i let-m set-v st-v st-i out
+    splice))
   (import audio_rt.fft_common :as fc)
   (import audio_rt.f32_exact :as fe)
   (import audio_rt.eval :as ev)
   (import audio_rt.sched :as sc)
   (import audio_rt.nodes_synth :as nsyn)
   (import audio_rt.nodes_dyn :as ndyn)
+
+  (ir-builders)
 
   ;; Fused multiply-add when `fused`, else `(a * b) + c`.
   (def- fmac ((fused bool) (ty ir/Ty) (a ir/Expr) (b ir/Expr) (c ir/Expr)) -> ir/Expr
@@ -61,51 +65,37 @@
 
   ;; Read one lane `lane` (`0..3`) from interleaved `TF32x4` comb ring buffer `buf` at delay `d` behind `wp`.
   (def- comb-rd ((buf str) (d i64) (lane i64)) -> ir/Expr
-    (let ((slot (ir/IMask 11 (ir/IAdd (ir/IVar "wp") (ir/IConst (fx- 2048 d))))))
-      (ir/XLoad (ir/TF32) buf (ir/IAdd (ir/IMulc 4 slot) (ir/IConst lane)))))
+    (let ((slot (ix-x (mask 11 (+ "wp" (ir/IConst (fx- 2048 d))))))) (f-x (ld buf (+ (* 4 slot) (ir/IConst lane))))))
 
   ;; Pack 4 comb reads from interleaved buffer `buf` at `(d0..d3)`, run damped LP feedback in `TF32x4`,
   ;; update `st[st-off..+3]`, and write all 4 lanes back in one single aligned `TF32x4` store at `4 * (wp & 2047)`.
-  (def- emit-comb-group4 ((fused bool) (st str) (st-off i64) (vname str) (buf str)
-                          (d0 i64) (d1 i64) (d2 i64) (d3 i64)) -> (list ir/Stmt)
-    (let* ((v4 (ir/TF32x4))
-           (r0 (comb-rd buf d0 0)) (r1 (comb-rd buf d1 1))
-           (r2 (comb-rd buf d2 2)) (r3 (comb-rd buf d3 3))
-           (ov (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XSplat v4 r0) r1) r2) r3))
-           (fv (cat vname "_f"))
-           (wv (cat vname "_w"))
-           (wr-ix (ir/IMulc 4 (ir/IMask 11 (ir/IVar "wp")))))
-      (list
-        (ir/SLet vname v4 ov)
-        (ir/SLet fv v4
-                 (fc/safe-t v4 (fmac fused v4 (ir/XLoad v4 st (ir/IConst st-off)) (ir/XVar "vd1")
-                                  (ir/XFBin (ir/FMul) v4 (ir/XVar vname) (ir/XVar "vd2")))))
-        (ir/SStore v4 st (ir/IConst st-off) (ir/XVar fv))
-        (ir/SLet wv v4 (fc/safe-t v4 (fmac fused v4 (ir/XVar fv) (ir/XVar "vfb") (ir/XVar "vin"))))
-        (ir/SStore v4 buf wr-ix (ir/XVar wv)))))
+  (def- comb-group4 ((after (list ir/Stmt)) (fused bool) (st str) (st-off i64) (vname str) (buf str) (d0 i64)
+                          (d1 i64) (d2 i64) (d3 i64)) -> (list ir/Stmt)
+    (let* ((r0 (comb-rd buf d0 0)) (r1 (comb-rd buf d1 1)) (r2 (comb-rd buf d2 2)) (r3 (comb-rd buf d3 3))
+           (ov (v-x (ins 3 (ins 2 (ins 1 (splat r0) r1) r2) r3)))
+           (fv (cat vname "_f")) (wv (cat vname "_w")) (wr-ix (ix-x (* 4 (mask 11 "wp")))))
+      (onto after
+        (let-v vname ov)
+        (let-v fv (safe (ma fused (ld st (ir/IConst st-off)) "vd1" (* (ir/XVar vname) "vd2"))))
+        (st-v st (ir/IConst st-off) (ir/XVar fv))
+        (let-v wv (safe (ma fused (ir/XVar fv) "vfb" "vin")))
+        (st-v buf wr-ix (ir/XVar wv)))))
 
   ;; Emit 4 fused stereo 2-lane `TF32x4` series allpass stages (`ap0..3`, feedback `0.5`, lane 0 = L, lane 1 = R)
   ;; mutating `vxy`, with `safe-t` guards on both delay writes and `vxy` to contain comb-sum overflow and flush subnormals.
-  (def- emit-allpass4-stereo ((fused bool) (pfx str) (llens (list i64)) (rlens (list i64))
+  (def- allpass4-stereo ((after (list ir/Stmt)) (fused bool) (pfx str) (llens (list i64)) (rlens (list i64))
                               (i i64) (acc (list ir/Stmt))) -> (list ir/Stmt)
     (if (null llens)
-      acc
-      (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
-             (bits (if (fx= i 0) 10 9))
-             (cap (fxshl 1 bits))
-             (ap (cat pfx "_ap" (str i)))
-             (bv (cat "ap_b" (str i)))
-             (sl (ir/IMask bits (ir/IAdd (ir/IVar "wp") (ir/IConst (fx- cap (car llens))))))
-             (sr (ir/IMask bits (ir/IAdd (ir/IVar "wp") (ir/IConst (fx- cap (car rlens))))))
-             (bl (ir/XLoad f32 ap (ir/IMulc 4 sl)))
-             (br (ir/XLoad f32 ap (ir/IAdd (ir/IMulc 4 sr) (ir/IConst 1))))
-             (wr-ix (ir/IMulc 4 (ir/IMask bits (ir/IVar "wp")))))
-        (emit-allpass4-stereo fused pfx (cdr llens) (cdr rlens) (fx+ i 1)
-          (append acc
-            (list
-              (ir/SLet bv v4 (ir/XInsert v4 1 (ir/XInsert v4 0 (fc/kf32x4 0.0) bl) br))
-              (ir/SStore v4 ap wr-ix (fc/safe-t v4 (fmac fused v4 (ir/XVar bv) (fc/kf32x4 0.5) (ir/XVar "vxy"))))
-              (ir/SSet "vxy" (fc/safe-t v4 (ir/XFBin (ir/FSub) v4 (ir/XVar bv) (ir/XVar "vxy"))))))))))
+      (splice after acc)
+      (let* ((bits (if (fx= i 0) 10 9)) (cap (fxshl 1 bits)) (ap (cat pfx "_ap" (str i))) (bv (cat "ap_b" (str i)))
+             (sl (ix-x (mask bits (+ "wp" (ir/IConst (fx- cap (car llens)))))))
+             (sr (ix-x (mask bits (+ "wp" (ir/IConst (fx- cap (car rlens)))))))
+             (bl (f-x (ld ap (* 4 sl)))) (br (f-x (ld ap (+ (* 4 sr) 1)))) (wr-ix (ix-x (* 4 (mask bits "wp")))))
+        (allpass4-stereo after fused pfx (cdr llens) (cdr rlens) (fx+ i 1)
+                              (stmts
+                                (splice acc) (let-v bv (ins 1 (ins 0 0.0 bl) br))
+                                (st-v ap wr-ix (safe (ma fused (ir/XVar bv) 0.5 "vxy")))
+                                (set-v "vxy" (safe (- (ir/XVar bv) "vxy"))))))))
 
   ;; Lower Freeverb (2 in -> 2 out) at sample rate `sr` (`44100` or `48000 Hz`).
   ;; All parameter-only calculations sit in `head` before any `SStore` so `opt_licm` hoists them out of frame loops.
@@ -113,68 +103,32 @@
                             (width-p i64) (freeze-p i64)) -> (list ir/Stmt)
     (if (not (or (fx= sr 44100) (fx= sr 48000)))
       (error (cat "audio_rt.nodes_reverb: unsupported Freeverb sample rate " (str sr)))
-      (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
-             (st (cat pfx "_st"))
-             (wp-rn (cat pfx "_wp"))
-             (cl (comb-lens-l sr)) (cr (comb-lens-r sr))
-             (head
-               (list
-                 (ir/SLet "frz" (ir/TMask) (ir/XFCmp (ir/FLe) f32 (fc/kf32 0.5) (fc/ld-param freeze-p)))
-                 (ir/SLet "room" f32 (fc/clamp-f (fc/ld-param room-p) 0.0 1.0 0.5))
-                 (ir/SLet "dmp" f32 (fc/clamp-f (fc/ld-param damp-p) 0.0 1.0 0.5))
-                 (ir/SLet "wet" f32 (fc/clamp-f (fc/ld-param wet-p) 0.0 1.0 0.33))
-                 (ir/SLet "dry" f32 (fc/clamp-f (fc/ld-param dry-p) 0.0 1.0 0.4))
-                 (ir/SLet "wid" f32 (fc/clamp-f (fc/ld-param width-p) 0.0 1.0 1.0))
-                 (ir/SLet "fb" f32 (ir/XSelect f32 (ir/XVar "frz") (fc/kf32 1.0)
-                                               (fmac fused f32 (ir/XVar "room") (fc/kf32 0.28) (fc/kf32 0.7))))
-                 (ir/SLet "d1" f32 (ir/XSelect f32 (ir/XVar "frz") (fc/kf32 0.0)
-                                               (ir/XFBin (ir/FMul) f32 (ir/XVar "dmp") (fc/kf32 0.4))))
-                 (ir/SLet "d2" f32 (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0) (ir/XVar "d1")))
-                 (ir/SLet "vfb" v4 (ir/XSplat v4 (ir/XVar "fb")))
-                 (ir/SLet "vd1" v4 (ir/XSplat v4 (ir/XVar "d1")))
-                 (ir/SLet "vd2" v4 (ir/XSplat v4 (ir/XVar "d2")))
-                 (ir/SLet "ws" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "wet") (fc/kf32 3.0)))
-                 (ir/SLet "w1" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "ws")
-                                             (fmac fused f32 (ir/XVar "wid") (fc/kf32 0.5) (fc/kf32 0.5))))
-                 (ir/SLet "w2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "ws")
-                                             (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (fc/kf32 1.0) (ir/XVar "wid"))
-                                                       (fc/kf32 0.5))))
-                 (ir/SLet "dg" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "dry") (fc/kf32 2.0)))
-                 (ir/SLet "inl" f32 (fc/safe-t f32 (ir/XIn 0)))
-                 (ir/SLet "inr" f32 (fc/safe-t f32 (ir/XIn 1)))
-                 ;; Select literal 0.0 when frozen so `FLT_MAX + FLT_MAX -> Inf * 0.0 -> NaN` cannot corrupt tail!
-                 (ir/SLet "mono" f32
-                          (ir/XSelect f32 (ir/XVar "frz") (fc/kf32 0.0)
-                                      (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "inl") (ir/XVar "inr"))
-                                                (fc/kf32 0.015))))
-                 (ir/SLet "vin" v4 (ir/XSplat v4 (ir/XVar "mono")))
-                 (ir/SLet "wp" i32 (ir/XLoad i32 wp-rn (ir/IConst 0)))))
-             (cl0 (emit-comb-group4 fused st 0 "ol0" (cat pfx "_cl03") (nth 0 cl) (nth 1 cl) (nth 2 cl) (nth 3 cl)))
-             (cl1 (emit-comb-group4 fused st 4 "ol1" (cat pfx "_cl47") (nth 4 cl) (nth 5 cl) (nth 6 cl) (nth 7 cl)))
-             (cr0 (emit-comb-group4 fused st 8 "or0" (cat pfx "_cr03") (nth 0 cr) (nth 1 cr) (nth 2 cr) (nth 3 cr)))
-             (cr1 (emit-comb-group4 fused st 12 "or1" (cat pfx "_cr47") (nth 4 cr) (nth 5 cr) (nth 6 cr) (nth 7 cr)))
-             (sum-ap
-               (append
-                 (list
-                   (ir/SLet "yl0" f32 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "ol0") (ir/XVar "ol1"))))
-                   (ir/SLet "yr0" f32 (ir/XHadd v4 (ir/XFBin (ir/FAdd) v4 (ir/XVar "or0") (ir/XVar "or1"))))
-                   (ir/SLet "vxy" v4 (ir/XInsert v4 1 (ir/XInsert v4 0 (fc/kf32x4 0.0) (ir/XVar "yl0")) (ir/XVar "yr0"))))
-                 (append (emit-allpass4-stereo fused pfx (ap-lens-l sr) (ap-lens-r sr) 0 nil)
-                         (list
-                           (ir/SLet "yl" f32 (ir/XExtract v4 0 (ir/XVar "vxy")))
-                           (ir/SLet "yr" f32 (ir/XExtract v4 1 (ir/XVar "vxy")))))))
-             (mix-out
-               (list
-                 (ir/SStore i32 wp-rn (ir/IConst 0)
-                            (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wp") (ir/XInt i32 1))
-                                      (ir/XInt i32 2047)))
-                 (ir/SOut 0 (fc/safe-t f32 (fmac fused f32 (ir/XVar "yl") (ir/XVar "w1")
-                                              (fmac fused f32 (ir/XVar "yr") (ir/XVar "w2")
-                                                    (ir/XFBin (ir/FMul) f32 (ir/XVar "inl") (ir/XVar "dg"))))))
-                 (ir/SOut 1 (fc/safe-t f32 (fmac fused f32 (ir/XVar "yr") (ir/XVar "w1")
-                                              (fmac fused f32 (ir/XVar "yl") (ir/XVar "w2")
-                                                    (ir/XFBin (ir/FMul) f32 (ir/XVar "inr") (ir/XVar "dg")))))))))
-        (append head (append cl0 (append cl1 (append cr0 (append cr1 (append sum-ap mix-out)))))))))
+      (let* ((st (cat pfx "_st")) (wp-rn (cat pfx "_wp")) (cl (comb-lens-l sr)) (cr (comb-lens-r sr)))
+        (stmts
+          (let-m "frz" (f<= 0.5 (fc/ld-param freeze-p)))
+          (let-f "room" (fc/clamp-f (fc/ld-param room-p) 0.0 1.0 0.5))
+          (let-f "dmp" (fc/clamp-f (fc/ld-param damp-p) 0.0 1.0 0.5))
+          (let-f "wet" (fc/clamp-f (fc/ld-param wet-p) 0.0 1.0 0.33))
+          (let-f "dry" (fc/clamp-f (fc/ld-param dry-p) 0.0 1.0 0.4))
+          (let-f "wid" (fc/clamp-f (fc/ld-param width-p) 0.0 1.0 1.0))
+          (let-f "fb" (sel "frz" 1.0 (ma fused "room" 0.28 0.7)))
+          (let-f "d1" (sel "frz" 0.0 (* "dmp" 0.4))) (let-f "d2" (- 1.0 "d1")) (let-v "vfb" (splat "fb"))
+          (let-v "vd1" (splat "d1")) (let-v "vd2" (splat "d2")) (let-f "ws" (* "wet" 3.0))
+          (let-f "w1" (* "ws" (ma fused "wid" 0.5 0.5))) (let-f "w2" (* "ws" (* (- 1.0 "wid") 0.5)))
+          (let-f "dg" (* "dry" 2.0)) (let-f "inl" (safe (ir/XIn 0))) (let-f "inr" (safe (ir/XIn 1)))
+          ;; Select literal 0.0 when frozen so `FLT_MAX + FLT_MAX -> Inf * 0.0 -> NaN` cannot corrupt tail!
+          (let-f "mono" (sel "frz" 0.0 (* (+ "inl" "inr") 0.015)))
+          (let-v "vin" (splat "mono")) (let-i "wp" (ld wp-rn 0))
+          (comb-group4 fused st 0 "ol0" (cat pfx "_cl03") (nth 0 cl) (nth 1 cl) (nth 2 cl) (nth 3 cl))
+          (comb-group4 fused st 4 "ol1" (cat pfx "_cl47") (nth 4 cl) (nth 5 cl) (nth 6 cl) (nth 7 cl))
+          (comb-group4 fused st 8 "or0" (cat pfx "_cr03") (nth 0 cr) (nth 1 cr) (nth 2 cr) (nth 3 cr))
+          (comb-group4 fused st 12 "or1" (cat pfx "_cr47") (nth 4 cr) (nth 5 cr) (nth 6 cr) (nth 7 cr))
+          (let-f "yl0" (hadd (+ "ol0" "ol1"))) (let-f "yr0" (hadd (+ "or0" "or1")))
+          (let-v "vxy" (ins 1 (ins 0 0.0 "yl0") "yr0"))
+          (allpass4-stereo fused pfx (ap-lens-l sr) (ap-lens-r sr) 0 nil)
+          (let-f "yl" (lane 0 "vxy")) (let-f "yr" (lane 1 "vxy")) (st-i wp-rn 0 (and (+ "wp" 1) 2047))
+          (out 0 (safe (ma fused "yl" "w1" (ma fused "yr" "w2" (* "inl" "dg")))))
+          (out 1 (safe (ma fused "yr" "w1" (ma fused "yl" "w2" (* "inr" "dg")))))))))
 
   ;; Lower 48 kHz Freeverb (2 in -> 2 out), 0-ULP bit-identical to the canonical W5 lowering.
   (def lower-freeverb ((fused bool) (pfx str) (room-p i64) (damp-p i64) (wet-p i64) (dry-p i64)
