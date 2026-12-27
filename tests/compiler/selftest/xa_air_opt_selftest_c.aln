@@ -2537,31 +2537,37 @@
         (and (equal h0-op "br") (equal h1-op "jump") (equal l1-tgt "h2") (equal l2-tgt "h0"))
         "bigo-c09-chain-cu"))))
 
-;; Check CORE-10 (`xa-air-opt-cp-rw-blks`) block + writeback ordering in RO and RMW modes.
+;; Check CORE-10 (`xa-air-opt-cp-rw-blks`) block + multi-writeback intra-batch ordering in RO and RMW modes.
 (def- xa-air-opt-bigo-c10-checks ()
   (let* ((b0 (xa-air-mk-blk -1 "b0" nil (vec) (xa-air-mk-term "jump" (list (xa-air-bref "ex0" nil)) nil nil) nil))
          (b1 (xa-air-mk-blk -1 "b1" nil (vec) (xa-air-mk-term "jump" (list (xa-air-bref "ex1" nil)) nil nil) nil))
          (fx (vec (vec) (map) (map)))
-         (cands (list (vec "k0" nil nil "i64" 8 '(const 0))))
-         (matm (put (map) "k0" (cons '(var "p") nil)))
-         (ro (xa-air-opt-cp-rw-blks (list b0 b1) nil (map) cands '(t) nil '((var "v0")) matm "b0" "h" fx (map) (map) nil nil))
-         (rw (xa-air-opt-cp-rw-blks (list b0 b1) t (map) cands '(t) nil '((var "v0")) matm "b0" "h" fx (map) (map) nil nil))
-         (t0 (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 0))))))
-         (t1 (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 1)))))))
+         (cands (list (vec "k0" nil nil "i64" 8 '(const 0)) (vec "k1" nil nil "i64" 8 '(const 8))))
+         (matm (put (put (map) "k0" (cons '(var "p") nil)) "k1" (cons '(var "q") nil)))
+         (ro (xa-air-opt-cp-rw-blks (list b0 b1) nil (map) cands '(t t) nil '((var "v0") (var "v1")) matm "b0" "h" fx (map) (map) nil nil))
+         (rw (xa-air-opt-cp-rw-blks (list b0 b1) t (map) cands '(t t) nil '((var "v0") (var "v1")) matm "b0" "h" fx (map) (map) nil nil))
+         (t0a (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 0))))))
+         (t0b (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 2))))))
+         (e0 (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 3))))))
+         (t1a (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 1))))))
+         (t1b (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 4))))))
+         (e1 (nth 1 (car (xa-air-term-args (xa-air-blk-term (vec-ref rw 5)))))))
     (list
       (xa-air-opt-licm-st-check (equal (xa-airopt-bigo-vbnames ro 0 (vec-len ro) nil) '("b0" "b1")) "bigo-c10-ro-order")
       (xa-air-opt-licm-st-check
-        (and (fx= (vec-len rw) 4)
-             (equal (xa-airopt-bigo-vbnames rw 0 4 nil) (list "b0" "b1" t0 t1))
-             (not (equal t0 t1)))
+        (and (fx= (vec-len rw) 6)
+             (equal (xa-airopt-bigo-vbnames rw 0 6 nil) (list "b0" "b1" t0a t0b t1a t1b))
+             (equal e0 "ex0") (equal e1 "ex1")
+             (not (equal t0a t0b)) (not (equal t1a t1b)) (not (equal t0a t1a)))
         "bigo-c10-rmw-wb-order"))))
 
-;; Check CORE-11 (`xa-air-ra-bridge-hcase-refs-insts`) ordering with empty and non-nil initial accumulators.
+;; Check CORE-11 (`xa-air-ra-bridge-hcase-refs-insts`) multi-target batch order and seeded accumulators.
 (def- xa-air-opt-bigo-c11-checks ()
-  (let* ((bmap (put (put (put (map) "t0" 0) "t1" 1) "t2" 2))
-         (bpvids (vec '(10) '(11) '(12)))
+  (let* ((bmap (put (put (put (put (map) "t0" 0) "t1" 1) "t2" 2) "t3" 3))
+         (bpvids (vec '(10) '(11) '(12) '(13)))
          (vmap (put (put (map) "a" 20) "b" 21))
-         (insts (vec (xa-air-mk-inst nil 'h.case (list (xa-air-bref "t0" '((var "a")))) nil nil nil)
+         (insts (vec (xa-air-mk-inst nil 'h.case
+                       (list (xa-air-bref "t0" '((var "a"))) (xa-air-bref "t3" '((var "b")))) nil nil nil)
                      (xa-air-mk-inst nil "l.add" nil nil nil nil)
                      (xa-air-mk-inst nil "h.case" (list (xa-air-bref "t1" '((var "b")))) nil nil nil)
                      (xa-air-mk-inst nil "l.sub" nil nil nil nil)
@@ -2569,19 +2575,19 @@
          (r-empty (xa-air-ra-bridge-hcase-refs-insts (vec) 0 0 bmap bpvids vmap nil nil))
          (r-init-e (xa-air-ra-bridge-hcase-refs-insts (vec) 0 0 bmap bpvids vmap '(9) '((9 ((1 . 2))))))
          (r-nil (xa-air-ra-bridge-hcase-refs-insts insts 0 5 bmap bpvids vmap nil nil))
-         (r-seed (xa-air-ra-bridge-hcase-refs-insts insts 0 5 bmap bpvids vmap '(8 9) '((8 ((1 . 2)))))))
+         (r-seed (xa-air-ra-bridge-hcase-refs-insts insts 0 5 bmap bpvids vmap '(8 9) '((8 ((1 . 2))) (9 ((3 . 4)))))))
     (list
       (xa-air-opt-licm-st-check (and (null (car r-empty)) (null (cdr r-empty))) "bigo-c11-empty")
       (xa-air-opt-licm-st-check
         (and (equal (car r-init-e) '(9)) (equal (cdr r-init-e) '((9 ((1 . 2))))))
         "bigo-c11-empty-seed")
       (xa-air-opt-licm-st-check
-        (and (equal (car r-nil) '(0 1 2))
-             (equal (cdr r-nil) '((0 ((10 . 20))) (1 ((11 . 21))) (2 ((12 . 20))))))
+        (and (equal (car r-nil) '(0 3 1 2))
+             (equal (cdr r-nil) '((0 ((10 . 20))) (3 ((13 . 21))) (1 ((11 . 21))) (2 ((12 . 20))))))
         "bigo-c11-order")
       (xa-air-opt-licm-st-check
-        (and (equal (car r-seed) '(8 9 0 1 2))
-             (equal (cdr r-seed) '((8 ((1 . 2))) (0 ((10 . 20))) (1 ((11 . 21))) (2 ((12 . 20))))))
+        (and (equal (car r-seed) '(8 9 0 3 1 2))
+             (equal (cdr r-seed) '((8 ((1 . 2))) (9 ((3 . 4))) (0 ((10 . 20))) (3 ((13 . 21))) (1 ((11 . 21))) (2 ((12 . 20))))))
         "bigo-c11-seeded-order"))))
 
 ;; Combined regression checks for P1 compiler Big-O fixes CORE-06 through CORE-11.
