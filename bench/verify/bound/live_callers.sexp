@@ -291,26 +291,26 @@
     (call "lib/dw/column.aln" dw-zone-build-str
       (tmin (truncate-str-min (car mm)))))
   (root "dw.column/dw-zone-span-below-p"
-    (call "lib/dw/aql_exec_agg.aln" dense-int-dom
+    (call "lib/dw/aql_exec_mods/aql_exec_agg.aln" dense-int-dom
       (and (fx> nn 0) (fx>= mx mn) (c/dw-zone-span-below-p mn mx max-span)))
-    (call "lib/dw/aql_exec_ext.aln" disjoint-st-lp
+    (call "lib/dw/aql_exec_mods/aql_exec_ext.aln" disjoint-st-lp
       ((or (fx< zmx zmn) (not (c/dw-zone-span-below-p zmn zmx 131072))) nil))
-    (call "lib/dw/aql_exec_fast.aln" scan-seg-bounds
+    (call "lib/dw/aql_exec_mods/aql_exec_fast.aln" scan-seg-bounds
       (if (or (fx= seen 0) (not (c/dw-zone-span-below-p mn mx 4096))) nil _))
-    (call "lib/dw/aql_exec_fast.aln" scan-items-bounds
+    (call "lib/dw/aql_exec_mods/aql_exec_fast.aln" scan-items-bounds
       (if (or (fx= seen 0) (not (c/dw-zone-span-below-p smin smax 4096))) nil _))
-    (call "lib/dw/aql_exec_fast.aln" dw-fast-build-star-ht-items
+    (call "lib/dw/aql_exec_mods/aql_exec_fast.aln" dw-fast-build-star-ht-items
       (and (fx>= kmax kmin) (c/dw-zone-span-below-p kmin kmax 131072)))
-    (call "lib/dw/aql_exec_fused_join.aln" dw-fj-col-direct-range
+    (call "lib/dw/aql_exec_mods/aql_exec_fused_join.aln" dw-fj-col-direct-range
       (and (fx<= mn mx) (c/dw-zone-span-below-p mn mx 524288)))
-    (call "lib/dw/aql_exec_fused_join.aln" dw-fj-mp-col-range
+    (call "lib/dw/aql_exec_mods/aql_exec_fused_join.aln" dw-fj-mp-col-range
       (and (fx<= mn mx) (c/dw-zone-span-below-p mn mx 524288)))
-    (call "lib/dw/aql_exec_par_ext.aln" dw-par-try-glob-unfilt-fast
+    (call "lib/dw/aql_exec_mods/aql_exec_par_ext.aln" dw-par-try-glob-unfilt-fast
       (and (fx= nl 0) (fx> nn 0) (fx>= mx mn) (c/dw-zone-span-below-p mn mx 262144))))
   (root "dw.column/dw-zone-flt-inf-p"
-    (call "lib/dw/aql_exec_util.aln" meta-agg-one
+    (call "lib/dw/aql_exec_mods/aql_exec_util.aln" meta-agg-one
       ((c/dw-zone-flt-inf-p fl) nil))
-    (call "lib/dw/aql_exec_util.aln" meta-agg-one
+    (call "lib/dw/aql_exec_mods/aql_exec_util.aln" meta-agg-one
       ((c/dw-zone-flt-inf-p fl) nil)))
   (through "dw.column/flt-zone-nonnull-p" "dw.column/dw-zone-may-match")
   (through "dw.column/flt-zone-lo-rank" "dw.column/dw-zone-may-match")
@@ -328,7 +328,7 @@
       (may-hit (dwc/dw-zone-may-match zm (dwc/ZmBetween) (dws/DwValI64 mn) (dws/DwValI64 mx))))
     (call "lib/db/dw_htap_delta.aln" suppress-stripes
       (may-hit (c/dw-zone-may-match zm (c/ZmBetween) (s/DwValI64 mn) (s/DwValI64 mx))))
-    (call "lib/dw/aql_exec_vec.aln" outside-key-range-p
+    (call "lib/dw/aql_exec_mods/aql_exec_vec.aln" outside-key-range-p
       (and (fx>= kc 0) (fx< kc (pvec-len zs)) (not (c/dw-zone-may-match (pvec-ref zs kc) (c/ZmBetween) (s/DwValI64 (vec-ref rng 1)) (s/DwValI64 (vec-ref rng 2))))))
     (call "lib/dw/exec_agg.aln" q1-stripes-loop
       (and (c/dw-zone-may-match zt (c/ZmBetween) (s/DwValI64 (q1cfg-t0 cfg)) (s/DwValI64 (q1cfg-t1 cfg))) _ _))
@@ -463,5 +463,5 @@
 
 ("dw.aql_exec_vec"
   (root "dw.aql_exec_vec/outside-key-range-p"
-    (call "lib/dw/aql_exec_vec.aln" collect-work-lp
+    (call "lib/dw/aql_exec_mods/aql_exec_vec.aln" collect-work-lp
       (if (or (outside-key-range-p st rng) (es/dw-stripe-pruned-p sc st pred)) _ _))))
