@@ -1,0 +1,188 @@
+;;; Spatial tree, clustering and boosted tree cases for win64_num_stats_sci_parity_test.aln.
+
+(import result :as res)
+(import stats.trees :as tr)
+(import stats.trees_kmeans :as km)
+(import ns_show :as w)
+
+;; Neighbour indices and squared distances, in the order the search returned them.
+(def- neighbours ((r (res/Result tr/Neighbors str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok n) (list (tr/neighbors-indices n) (tr/neighbors-distance2 n)))))
+
+;; A batch of neighbour lists.
+(def- neighbour-batch ((r (res/Result (vec tr/Neighbors) str)) (i i64)) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok ns) (if (fx>= i (len ns)) nil (cons (neighbours (res/Ok (at ns i))) (neighbour-batch r (fx+ i 1)))))))
+
+;; Queries of one tree: nearest neighbours at several counts, radii that take none, some and all, and batches.
+(def- queries ((tree tr/KDTree) (q f64-vec) (qs f64-vec) (nq i64)) -> any
+  (list (neighbours (tr/kdtree-knn tree q 1)) (neighbours (tr/kdtree-knn tree q 5))
+    (neighbours (tr/kdtree-knn tree q 17)) (neighbours (tr/kdtree-radius tree q 0.0))
+    (neighbours (tr/kdtree-radius tree q 0.25)) (neighbours (tr/kdtree-radius tree q 1.0))
+    (neighbours (tr/kdtree-radius tree q 100.0))
+    (neighbour-batch (tr/kdtree-knn-batch tree qs nq 4) 0)
+    (neighbour-batch (tr/kdtree-radius-batch tree qs nq 0.5) 0)))
+
+;; k-d trees at one, two, three, eight and sixteen dimensions, which take different layouts, and on points with
+;; duplicates and exact ties, where the order of equal distances decides the bytes.
+(def- kdtree-cases () -> str
+  (let* ((square (w/must (tr/kdtree-build (w/fv (list 0.0 0.0 1.0 0.0 0.0 1.0 1.0 1.0)) 4 2)))
+         (big (w/must (tr/kdtree-build (w/gen 19200 181) 2400 8)))
+         (big-par (w/must (tr/kdtree-build-par (w/gen 19200 181) 2400 8)))
+         (q8 (w/gen 8 182)) (qs (w/gen 400 195)) (near6 (neighbour-batch (tr/kdtree-knn-batch big qs 50 6) 0))
+         (within (neighbour-batch (tr/kdtree-radius-batch big qs 50 0.7) 0)))
+    (cat (w/check "nearest corner"
+           (tr/neighbors-indices (w/must (tr/kdtree-knn square (w/fv (list 0.9 0.1)) 1))) (i32-vec-from-list (list 1)))
+      (w/line "ties and duplicates"
+        (list (neighbours (tr/kdtree-knn square (w/fv (list 0.5 0.5)) 4))
+          (neighbours (tr/kdtree-radius square (w/fv (list 0.5 0.5)) 0.7071067811865476))
+          (queries (w/must (tr/kdtree-build (f64-vec-make 200 0.5) 100 2)) (w/fv (list 0.5 0.5)) (w/gen 6 183) 3)))
+      (w/line "one dimension" (queries (w/must (tr/kdtree-build (w/gen 384 184) 384 1)) (w/fv (list 0.0)) (w/gen 5 185) 5))
+      (w/line "two dimensions" (queries (w/must (tr/kdtree-build (w/gen 2000 186) 1000 2)) (w/fv (list 0.1 -0.2)) (w/gen 12 187) 6))
+      (w/line "three dimensions" (queries (w/must (tr/kdtree-build (w/gen 3000 188) 1000 3)) (w/gen 3 189) (w/gen 18 190) 6))
+      (w/line "eight dimensions" (queries big q8 (w/gen 48 191) 6))
+      (w/line "sixteen dimensions" (queries (w/must (tr/kdtree-build (w/gen 9600 192) 600 16)) (w/gen 16 193) (w/gen 64 194) 4))
+      (w/holds "a parallel tree answers as one thread does"
+        (w/same? (neighbours (tr/kdtree-knn big-par q8 25)) (neighbours (tr/kdtree-knn big q8 25)))
+        (neighbours (tr/kdtree-knn big q8 25)))
+      (w/check "parallel nearest batch agrees with one thread" (neighbour-batch (tr/kdtree-knn-batch-par big qs 50 6) 0) near6)
+      (w/check "parallel radius batch agrees with one thread" (neighbour-batch (tr/kdtree-radius-batch-par big qs 50 0.7) 0) within)
+      (w/line "one point and far queries"
+        (let ((one (w/must (tr/kdtree-build (w/fv (list 3.0 -4.0)) 1 2))))
+          (list (neighbours (tr/kdtree-knn one (w/fv (list 0.0 0.0)) 1))
+            (neighbours (tr/kdtree-radius one (w/fv (list 0.0 0.0)) 4.0))
+            (neighbours (tr/kdtree-radius one (w/fv (list 0.0 0.0)) 5.0))
+            (neighbour-batch (tr/kdtree-knn-batch one (w/gen 6 196) 3 1) 0)
+            (neighbour-batch (tr/kdtree-radius-batch one (w/gen 6 196) 3 6.0) 0)
+            (neighbours (tr/kdtree-knn big (f64-vec-make 8 1.0e6) 3))
+            (neighbours (tr/kdtree-radius big (f64-vec-make 8 1.0e6) 1.0))))))))
+
+;; Centres, labels, inertia and the number of updates.
+(def- clustered ((r (res/Result tr/KMeans str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok k) (list (tr/kmeans-dimensions k) (tr/kmeans-iterations k) (tr/kmeans-inertia k)
+                  (tr/kmeans-centers k) (tr/kmeans-labels k)))))
+
+;; k-means, whose seeded start, assignments and centre updates all have to agree. Labels print whole, because a
+;; point that changed cluster is the difference worth catching. The wide fit holds 5,000 rows of eight, past the
+;; 4,096 rows and 32,768 cells at which the parallel fit starts, and the prediction batch holds 2,500 rows, past
+;; the 2,048 at which parallel assignment starts. Here and below, Linux runs the parts of a parallel call on worker
+;; threads, and stock Windows, which has none, runs the same parts one after another.
+(def- kmeans-cases () -> str
+  (let* ((x (w/gen 2400 201)) (wide (w/gen 40000 202))
+         (fit (w/must (tr/kmeans-fit x 600 4 7 30 42 nil))))
+    (cat (w/check "one cluster takes every point"
+           (tr/kmeans-labels (w/must (tr/kmeans-fit x 600 4 1 10 1 nil))) (i32-vec-make 600 0))
+      (w/line "clusters" (list (clustered (res/Ok fit)) (clustered (tr/kmeans-fit x 600 4 7 30 43 nil))
+                           (clustered (tr/kmeans-fit x 600 4 2 30 42 nil))
+                           (clustered (tr/kmeans-fit wide 5000 8 12 20 7 nil))))
+      (w/line "iterations" (list (clustered (tr/kmeans-fit x 600 4 7 1 42 nil))
+                             (clustered (tr/kmeans-fit x 600 4 7 2 42 nil))
+                             (clustered (tr/kmeans-fit x 600 4 600 3 42 nil))))
+      (w/holds "parallel clustering agrees with one thread"
+        (w/same? (clustered (tr/kmeans-fit-par wide 5000 8 12 20 7)) (clustered (tr/kmeans-fit wide 5000 8 12 20 7 nil)))
+        (tr/kmeans-inertia (w/must (tr/kmeans-fit wide 5000 8 12 20 7 nil))))
+      (w/check "parallel prediction agrees with one thread"
+        (tr/kmeans-predict-par fit (w/gen 10000 203) 2500) (tr/kmeans-predict fit (w/gen 10000 203) 2500 nil))
+      (w/check "parallel clustering for a fixed count agrees with one thread"
+        (clustered (tr/kmeans-fit-fixed-par wide 5000 8 7 5 42)) (clustered (km/kmeans-fit-fixed wide 5000 8 7 5 42 nil)))
+      (w/line "duplicates and constants"
+        (list (clustered (tr/kmeans-fit (f64-vec-make 200 0.5) 100 2 4 10 3 nil))
+          (clustered (tr/kmeans-fit (w/fv (list 0.0 0.0 0.0 0.0 10.0 10.0 10.0 10.0)) 4 2 2 20 42 nil)))))))
+
+;; Targets from i: a step in the first feature plus a slope in the second, so there is a split worth finding.
+(def- targets ((x f64-vec) (out !f64-vec) (i i64) (dim i64)) -> f64-vec
+  (if (fx>= i (len out)) out
+    (let ((a (f64-vec-ref x (fx* i dim))) (b (f64-vec-ref x (fx+ (fx* i dim) 1))))
+      (targets x (f64-vec-set out i (f64+ (if (f64> a 0.1) 3.0 -2.0) (f64* 1.7 b))) (fx+ i 1) dim))))
+
+;; Class labels from i. The border runs across the first two features, so no single split separates the classes.
+(def- labels ((x f64-vec) (out !f64-vec) (i i64) (dim i64)) -> f64-vec
+  (if (fx>= i (len out)) out
+    (let ((a (f64-vec-ref x (fx* i dim))) (b (f64-vec-ref x (fx+ (fx* i dim) 1))))
+      (labels x (f64-vec-set out i (if (f64> (f64+ a (f64* 0.8 b)) 0.2) 1.0 0.0)) (fx+ i 1) dim))))
+
+;; Number of different values from lane i on.
+(def- distinct ((v f64-vec) (i i64) (seen (map str bool))) -> i64
+  (if (fx>= i (len v)) (len seen) (distinct v (fx+ i 1) (put seen (str (f64-vec-ref v i)) t))))
+
+;; Training loss, tree count and predictions on held-out rows.
+(def- boosted ((r (res/Result tr/GBDT str)) (test f64-vec) (rows i64)) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok g) (list (tr/gbdt-tree-count g) (tr/gbdt-train-loss g) (tr/gbdt-predict g test rows)
+                  (tr/gbdt-predict-raw g test rows)))))
+
+;; Gradient boosting. Split choices are comparisons of histogram sums, so a last-bit difference in a bin changes
+;; the tree, and the predictions then differ almost everywhere. The parallel fits get 16,384 rows of eight, which
+;; is the 131,072 cells at which the parallel histogram starts and well past the 4,096 rows the parallel ensemble
+;; builder wants, with a full depth-five leaf budget, and parallel prediction gets 2,000 rows, past its 1,024.
+(def- gbdt-cases () -> str
+  (let* ((x (w/gen 8000 211)) (y (targets x (f64-vec-make 1000 0.0) 0 8))
+         (bin (labels x (f64-vec-make 1000 0.0) 0 8)) (test (w/gen 800 212))
+         (big (w/gen 131072 216)) (big-y (targets big (f64-vec-make 16384 0.0) 0 8))
+         (big-bin (labels big (f64-vec-make 16384 0.0) 0 8)) (many (w/gen 16000 217))
+         (opts (tr/make-gbdtoptions 40 4 16 3 0.25 0.3 0.0)) (popts (tr/make-gbdtoptions 10 5 32 3 0.25 0.3 0.0)))
+    (cat (w/line "regression" (list (boosted (tr/gbdt-fit-reg x y 1000 8 opts) test 100)
+                                (boosted (tr/gbdt-fit-reg x y 1000 8 (tr/make-gbdtoptions 10 1 2 1 0.5 0.0 0.0)) test 100)
+                                (boosted (tr/gbdt-fit-reg x y 1000 8 (tr/make-gbdtoptions 20 6 32 5 0.1 1.0 0.01)) test 100)
+                                (boosted (tr/gbdt-fit-reg x y 1000 8 (tr/make-gbdtoptions 5 10 64 1 0.3 0.0 0.0)) test 100)))
+      (w/line "classification" (list (boosted (tr/gbdt-fit-bin x bin 1000 8 opts) test 100)
+                                  (boosted (tr/gbdt-fit-bin x bin 1000 8 (tr/make-gbdtoptions 60 3 8 10 0.1 1.0 0.0)) test 100)))
+      (let ((serial (boosted (tr/gbdt-fit-reg big big-y 16384 8 popts) test 100)))
+        (w/holds "parallel boosting agrees with one thread"
+          (w/same? (boosted (tr/gbdt-fit-reg-par big big-y 16384 8 popts) test 100) serial) serial))
+      (let* ((fit (tr/gbdt-fit-bin big big-bin 16384 8 popts)) (g (w/must fit)) (odds (w/must (tr/gbdt-predict g many 2000)))
+             (kinds (distinct odds 0 (map))))
+        (cat (w/check "parallel classification agrees with one thread"
+               (boosted (tr/gbdt-fit-bin-par big big-bin 16384 8 popts) test 100) (boosted fit test 100))
+          (w/holds "classification gives many different answers" (fx> kinds 100) kinds)
+          (w/check "parallel prediction of odds agrees with one thread" (tr/gbdt-predict-par g many 2000) (res/Ok odds))
+          (w/check "parallel prediction of scores agrees with one thread" (tr/gbdt-predict-raw-par g many 2000) (tr/gbdt-predict-raw g many 2000))))
+      (w/line "constant and tied"
+        (list (boosted (tr/gbdt-fit-reg (f64-vec-make 800 0.5) (f64-vec-make 100 2.0) 100 8 opts) test 100)
+          (boosted (tr/gbdt-fit-reg x (f64-vec-make 1000 2.0) 1000 8 opts) test 100)
+          (boosted (tr/gbdt-fit-bin x (f64-vec-make 1000 1.0) 1000 8 opts) test 100)))
+      (w/line "one feature"
+        (boosted (tr/gbdt-fit-reg (w/gen 500 213) (w/gen 500 214) 500 1 (tr/make-gbdtoptions 15 4 16 4 0.2 1.0 0.0))
+          (w/gen 50 215) 50)))))
+
+;; Subnormals, huge coordinates and refusals. The huge points are scaled, not shifted, because 1e139 plus a value near
+;; one is 1e139 again, and points that are all the same have no distances.
+(def- edge-cases () -> str
+  (let* ((empty (f64-vec-make 0 0.0)) (bad (w/fv (list (w/nan) 0.0))) (v (w/gen 8 221))
+         (o (tr/make-gbdtoptions 2 1 2 1 0.1 0.0 0.0))
+         (far (w/must (tr/kmeans-fit (f64-vec-scale (w/gen 200 222) 1.0e139) 100 2 3 10 5 nil)))
+         (spread (w/must (tr/kdtree-knn (w/must (tr/kdtree-build (f64-vec-scale (w/gen 200 223) 1.0e139) 100 2)) (w/fv (list 2.5e138 -5.0e138)) 4)))
+         (tiny (w/must (tr/kdtree-build (w/fv (list 0.0 0.0 (bits->f64 1) 0.0 1.0 1.0)) 3 2))))
+    (cat (w/line "subnormal points"
+           (list (neighbours (tr/kdtree-knn tiny (w/fv (list 0.0 0.0)) 3))
+             (neighbours (tr/kdtree-radius tiny (w/fv (list 0.0 0.0)) (bits->f64 1)))))
+      (w/holds "huge points form clusters"
+        (and (f64> (tr/kmeans-inertia far) 1.0e277) (f64< (tr/kmeans-inertia far) 1.0e281)) (clustered (res/Ok far)))
+      (w/holds "huge points have different distances"
+        (f64< (f64-vec-ref (tr/neighbors-distance2 spread) 0) (f64-vec-ref (tr/neighbors-distance2 spread) 3)) (neighbours (res/Ok spread)))
+      (w/refused "refusals" (list (tree-refusal (tr/kdtree-build empty 0 2)) (tree-refusal (tr/kdtree-build bad 1 2))
+                           (tree-refusal (tr/kdtree-build v 3 2))
+                           (neighbours (tr/kdtree-knn tiny (w/fv (list 0.0)) 1))
+                           (neighbours (tr/kdtree-knn tiny (w/fv (list 0.0 0.0)) 0))
+                           (neighbours (tr/kdtree-radius tiny (w/fv (list 0.0 0.0)) -1.0))
+                           (neighbours (tr/kdtree-knn tiny (w/fv (list (w/nan) 0.0)) 1))
+                           (neighbours (tr/kdtree-knn tiny (w/fv (list 0.0 0.0)) 99))
+                           (clustered (tr/kmeans-fit v 2 2 0 5 3 nil))
+                           (clustered (tr/kmeans-fit (w/fv (list (w/inf) 0.0)) 1 2 1 5 3 nil))
+                           (boosted (tr/gbdt-fit-bin v v 4 1 o) v 4)
+                           (boosted (tr/gbdt-fit-reg v bad 2 2 o) v 2)
+                           (boosted (tr/gbdt-fit-reg empty empty 0 1 o) v 2))))))
+
+;; Error of a tree that must not be built.
+(def- tree-refusal ((r (res/Result tr/KDTree str))) -> any
+  (match r ((res/Err e) (res/Err e)) ((res/Ok _) "built")))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (kdtree-cases) (kmeans-cases) (gbdt-cases) (edge-cases))))

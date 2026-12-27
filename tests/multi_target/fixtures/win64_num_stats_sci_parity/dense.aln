@@ -1,0 +1,187 @@
+;;; Dense linear algebra cases for win64_num_stats_sci_parity_test.aln: blocked products, LU, Cholesky, QR,
+;;; symmetric eigenvalues and the SVD, on generated, ill-conditioned, rank-deficient and hostile matrices.
+
+(import num.linalg :as la)
+(import result :as res)
+(import ns_show :as w)
+
+;; Shape and every entry of a matrix.
+(def- whole ((m la/Matrix)) -> any (list (la/matrix-rows m) (la/matrix-cols m) (la/matrix-data m)))
+
+;; Shape and a digest of every entry, for a matrix too large to print whole.
+(def- hashed ((m la/Matrix)) -> any (list (la/matrix-rows m) (la/matrix-cols m) (w/digest (la/matrix-data m))))
+
+;; A fallible matrix, whole or hashed, with its error kept as text.
+(def- shown ((r (res/Result la/Matrix str)) (f (fn (la/Matrix) any))) -> any
+  (match r ((res/Ok m) (f m)) ((res/Err e) (res/Err e))))
+
+;; Generated matrix.
+(def- gen-mat ((rows i64) (cols i64) (seed i64)) -> la/Matrix
+  (w/must (la/mat-new rows cols (w/gen (fx* rows cols) seed))))
+
+;; Add lift to the diagonal lanes from i, which makes a generated matrix safely nonsingular.
+(def- lift-diag ((v !f64-vec) (i i64) (n i64) (lift f64)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((k (fx+ (fx* i n) i))) (lift-diag (f64-vec-set v k (f64+ (f64-vec-ref v k) lift)) (fx+ i 1) n lift))))
+
+;; Diagonally dominant generated square matrix.
+(def- dominant ((n i64) (seed i64)) -> la/Matrix
+  (w/must (la/mat-new n n (lift-diag (w/gen (fx* n n) seed) 0 n (f64 n)))))
+
+;; Hilbert matrix entries from i, the classic ill-conditioned case.
+(def- hilbert-into ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i (fx* n n)) v
+    (hilbert-into (f64-vec-set v i (f64/ 1.0 (f64 (fx+ (fx+ (/ i n) (fxmod i n)) 1)))) (fx+ i 1) n)))
+
+;; Products and elementwise work across the shapes a blocked kernel treats differently: one entry, a row, a column,
+;; tall and wide, and tails past the block edges. The kernel tiles rows and columns by 256, and rows by 128 from 384
+;; columns on, so one product goes past the first pair and one past the second. The parallel products are large
+;; enough to use the thread pool on Linux; on stock Windows, which has no worker threads, the same strips run one
+;; after another in the caller.
+(def- product-cases () -> str
+  (let* ((a (gen-mat 37 29 11)) (b (gen-mat 29 23 12)) (big-a (gen-mat 129 97 13)) (big-b (gen-mat 97 65 14))
+         (serial (w/must (la/mat-mul big-a big-b))) (parallel (w/must (la/mat-mul-par big-a big-b)))
+         (wide-a (gen-mat 397 300 27)) (wide-b (gen-mat 300 389 28)) (wide (w/must (la/mat-mul wide-a wide-b))))
+    (cat (w/check "exact product"
+           (shown (la/mat-mul (w/must (la/mat-from-lists (list (list 1.0 2.0 3.0) (list 4.0 5.0 6.0))))
+                              (w/must (la/mat-from-lists (list (list 7.0 8.0) (list 9.0 10.0) (list 11.0 12.0))))) whole)
+           (list 2 2 (w/fv (list 58.0 64.0 139.0 154.0))))
+      (w/check "identity product" (shown (la/mat-mul a (w/must (la/mat-eye 29))) whole) (whole a))
+      (w/line "generated product" (shown (la/mat-mul a b) whole))
+      (w/line "row by column" (shown (la/mat-mul (gen-mat 1 61 15) (gen-mat 61 1 16)) whole))
+      (w/line "column by row" (shown (la/mat-mul (gen-mat 17 1 17) (gen-mat 1 19 18)) whole))
+      (w/line "tall product" (shown (la/mat-mul (gen-mat 211 7 19) (gen-mat 7 213 20)) hashed))
+      (w/line "wide product" (shown (la/mat-mul (gen-mat 7 211 21) (gen-mat 211 9 22)) whole))
+      (w/holds "parallel product agrees with one thread" (w/same? (hashed serial) (hashed parallel)) (hashed serial))
+      (w/line "product past one tile" (shown (la/mat-mul (gen-mat 300 290 29) (gen-mat 290 301 30)) hashed))
+      (w/check "tiled parallel product agrees with one thread" (shown (la/mat-mul-par wide-a wide-b) hashed) (hashed wide))
+      (w/line "transpose" (shown (la/mat-transpose a) hashed))
+      (w/line "add sub scale" (list (shown (la/mat-add a (gen-mat 37 29 23)) hashed)
+                                (shown (la/mat-sub a (gen-mat 37 29 23)) hashed)
+                                (shown (la/mat-scale a -0.30000000000000004) hashed)
+                                (shown (la/mat-scale a 0.0) hashed) (shown (la/mat-scale a -0.0) hashed)))
+      (w/line "matrix vector" (la/mat-vec-mul a (w/gen 29 24)))
+      (w/line "norms trace dot" (list (la/mat-norm-fro a) (la/mat-norm-inf a) (la/mat-trace (dominant 31 25))
+                                  (la/mat-dot a (gen-mat 37 29 26)) (la/mat-get a 36 28) (la/mat-get a 37 0) (la/mat-get a 0 -1)))
+      (w/line "empty shapes" (list (shown (la/mat-zeros 0 0) whole) (shown (la/mat-eye 0) whole) (shown (la/mat-zeros 0 5) whole)
+                               (shown (la/mat-mul (w/must (la/mat-zeros 3 0)) (w/must (la/mat-zeros 0 4))) whole)
+                               (la/mat-det (w/must (la/mat-eye 0))) (la/mat-norm-fro (w/must (la/mat-zeros 0 0))))))))
+
+;; One LU factorization, factors and permutation together.
+(def- lu-shown ((r (res/Result la/LuFactor str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok f) (list (la/lufactor-n f) (la/lufactor-sign f) (la/lufactor-piv f) (hashed (la/lufactor-l f)) (hashed (la/lufactor-u f))))))
+
+;; Permutation of a factorization that must succeed.
+(def- pivots ((m la/Matrix)) -> any (la/lufactor-piv (w/must (la/lu m))))
+
+;; Solves, determinants and inverses, including a matrix that needs pivoting and one that has no inverse. Above 24
+;; rows the factorization works in panels of 16 columns. The dominant matrix never swaps a row; the plain one of the
+;; same size does, so its swaps also have to reach the columns left and right of the panel.
+(def- solve-cases () -> str
+  (let* ((small (w/must (la/mat-from-lists (list (list 2.0 1.0) (list 1.0 3.0)))))
+         (pivot (w/must (la/mat-from-lists (list (list 0.0 0.0 1.0) (list 0.0 2.0 0.0) (list 3.0 0.0 0.0)))))
+         (a (dominant 43 31)) (x (w/gen 43 32)) (b (w/must (la/mat-vec-mul a x)))
+         (plain (gen-mat 43 43 34)) (pb (w/must (la/mat-vec-mul plain x)))
+         (hilbert (w/must (la/mat-new 8 8 (hilbert-into (f64-vec-make 64 0.0) 0 8))))
+         (singular (w/must (la/mat-from-lists (list (list 1.0 2.0 3.0) (list 2.0 4.0 6.0) (list 1.0 1.0 1.0))))))
+    (cat (w/near "known solve" (f64-vec-ref (w/must (la/lu-solve small (w/fv (list 5.0 10.0)))) 1) 3.0 1.0e-15)
+      (w/near "known determinant" (w/must (la/mat-det small)) 5.0 1.0e-15)
+      (w/near "known inverse entry" (w/must (la/mat-get (w/must (la/mat-inv small)) 0 0)) 0.6 1.0e-15)
+      (w/line "pivoting" (list (lu-shown (la/lu pivot)) (la/lu-solve pivot (w/fv (list 1.0 2.0 3.0))) (la/mat-det pivot)))
+      (w/line "generated lu" (lu-shown (la/lu a)))
+      (w/near "solve recovers the planted answer"
+        (f64-vec-ref (w/must (la/lu-solve a b)) 17) (f64-vec-ref x 17) 1.0e-12)
+      (w/line "generated solve" (la/lu-solve a b))
+      (w/holds "the plain matrix swaps rows" (not (equal (pivots plain) (pivots a))) (pivots plain))
+      (w/line "plain lu" (lu-shown (la/lu plain)))
+      (w/near "a solve with swaps recovers the planted answer"
+        (f64-vec-ref (w/must (la/lu-solve plain pb)) 17) (f64-vec-ref x 17) 1.0e-11)
+      (w/line "plain solve, inverse and determinant" (list (la/lu-solve plain pb) (shown (la/mat-inv plain) hashed) (la/mat-det plain)))
+      (w/line "many right hand sides" (shown (la/lu-solve-mat a (gen-mat 43 11 33)) hashed))
+      (w/line "generated inverse and determinant" (list (shown (la/mat-inv a) hashed) (la/mat-det a)))
+      (w/line "hilbert" (list (la/mat-det hilbert) (shown (la/mat-inv hilbert) whole)
+                           (la/lu-solve hilbert (w/fv (list 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))) (la/mat-cond hilbert)))
+      (w/line "singular" (list (lu-shown (la/lu singular)) (la/mat-det singular) (la/lu-solve singular (w/fv (list 1.0 2.0 3.0)))
+                           (shown (la/mat-inv singular) whole) (la/mat-rank singular) (la/mat-cond singular)))
+      (w/check "rank of a doubled row" (la/mat-rank (w/must (la/mat-from-lists (list (list 1.0 2.0) (list 2.0 4.0))))) (res/Ok 1)))))
+
+;; One decomposition result of each kind, dismantled so every lane prints.
+(def- qr-shown ((r (res/Result la/QrFactor str))) -> any
+  (match r ((res/Err e) (res/Err e)) ((res/Ok f) (list (hashed (la/qrfactor-q f)) (whole (la/qrfactor-r f))))))
+
+;; A symmetric eigendecomposition.
+(def- eig-shown ((r (res/Result la/SymEigResult str))) -> any
+  (match r ((res/Err e) (res/Err e))
+    ((res/Ok f) (list (la/symeigresult-values f) (hashed (la/symeigresult-vectors f))))))
+
+;; A singular value decomposition.
+(def- svd-shown ((r (res/Result la/SvdResult str))) -> any
+  (match r ((res/Err e) (res/Err e))
+    ((res/Ok f) (list (hashed (la/svdresult-u f)) (la/svdresult-s f) (hashed (la/svdresult-vt f))))))
+
+;; Cholesky, QR, eigenvalues and singular values. Sign conventions matter here more than anywhere else in the
+;; library, because a flipped eigenvector is still correct and still different bytes.
+(def- decomposition-cases () -> str
+  (let* ((b (gen-mat 31 19 41))
+         (spd (w/must (la/mat-add (w/must (la/mat-mul (w/must (la/mat-transpose b)) b))
+                                  (w/must (la/mat-scale (w/must (la/mat-eye 19)) 2.5)))))
+         (sym (let ((a (gen-mat 23 23 42))) (w/must (la/mat-add a (w/must (la/mat-transpose a))))))
+         (low (w/must (la/mat-mul (gen-mat 27 4 43) (gen-mat 4 21 44)))))
+    (cat (w/check "known cholesky"
+           (shown (la/chol (w/must (la/mat-from-lists (list (list 4.0 2.0) (list 2.0 10.0))))) whole)
+           (list 2 2 (w/fv (list 2.0 0.0 1.0 3.0))))
+      (w/line "generated cholesky" (list (shown (la/chol spd) whole) (la/chol-solve spd (w/gen 19 45))))
+      (w/refused "cholesky refusals" (list (shown (la/chol (w/must (la/mat-from-lists (list (list 1.0 2.0) (list 2.0 1.0))))) whole)
+                                     (shown (la/chol (gen-mat 5 5 46)) whole)
+                                     (shown (la/chol (w/must (la/mat-zeros 3 3))) whole)))
+      (w/line "qr tall" (list (qr-shown (la/qr b)) (la/qr-solve b (w/gen 31 47))))
+      (w/line "qr wide and square" (list (qr-shown (la/qr (gen-mat 9 25 48))) (qr-shown (la/qr (dominant 13 49)))))
+      (w/line "qr dependent columns"
+        (let ((c (gen-mat 12 3 50))) (list (qr-shown (la/qr (w/must (la/mat-mul c (gen-mat 3 8 51))))) (la/qr-solve c (w/gen 12 52)))))
+      (w/near "known eigenvalue"
+        (f64-vec-ref (la/symeigresult-values (w/must (la/sym-eig (w/must (la/mat-from-lists (list (list 2.0 1.0) (list 1.0 2.0))))))) 1)
+        3.0 1.0e-14)
+      (w/line "generated eigenvalues" (eig-shown (la/sym-eig sym)))
+      (w/line "repeated eigenvalues" (list (eig-shown (la/sym-eig (w/must (la/mat-eye 6))))
+                                       (eig-shown (la/sym-eig (w/must (la/mat-zeros 5 5))))
+                                       (eig-shown (la/sym-eig (let ((a (gen-mat 4 4 53))) (w/must (la/mat-add a (w/must (la/mat-transpose a)))))))))
+      (w/near "known singular value"
+        (f64-vec-ref (la/svdresult-s (w/must (la/svd (w/must (la/mat-from-lists (list (list 3.0 0.0) (list 0.0 -2.0) (list 0.0 0.0))))))) 1)
+        2.0 1.0e-14)
+      (w/line "generated svd" (list (svd-shown (la/svd b)) (svd-shown (la/svd (gen-mat 9 25 54)))))
+      (w/line "low rank svd" (list (svd-shown (la/svd low)) (la/mat-rank low) (la/mat-rank-tol low 1.0e-8)
+                               (la/mat-rank-tol low 0.0) (la/mat-cond low) (la/mat-cond (w/must (la/mat-eye 7)))))
+      (w/line "one entry" (list (svd-shown (la/svd (gen-mat 1 1 55))) (eig-shown (la/sym-eig (gen-mat 1 1 56)))
+                            (qr-shown (la/qr (gen-mat 1 1 57))))))))
+
+;; Entries at the ends of the format, and the refusals. A subnormal or a signed zero is finite, so it goes through
+;; the kernels rather than being turned away, and scaling by a huge number must overflow the same lanes on both.
+(def- edge-cases () -> str
+  (let* ((tiny (bits->f64 1)) (sub (bits->f64 4503599627370495)) (big (bits->f64 9218868437227405311))
+         (a (w/must (la/mat-new 3 3 (w/fv (list tiny -0.0 sub 1.0 -1.0 0.5 -0.0 sub -2.0)))))
+         (huge (w/must (la/mat-new 2 2 (w/fv (list big 1.0e308 -1.0e308 3.0)))))
+         (small (w/must (la/mat-new 2 2 (w/fv (list 1.0e-308 tiny 0.0 -1.0e-308))))))
+    (cat (w/line "subnormals and signed zeros" (list (shown (la/mat-mul a a) whole) (la/mat-norm-fro a) (la/mat-norm-inf a)
+                                                  (la/mat-vec-mul a (w/fv (list 1.0 -1.0 2.0))) (la/mat-det a)))
+      (w/line "overflow and underflow" (list (la/mat-norm-fro huge) (la/mat-norm-fro small) (shown (la/mat-scale huge 10.0) whole)
+                                         (shown (la/mat-scale small 1.0e-20) whole) (la/mat-dot huge huge)
+                                         (la/mat-det huge) (la/mat-cond huge)))
+      (w/line "limits" (list (la/mat-eps) (la/mat-max-elems)))
+      (w/refused "refusals" (list (la/mat-new 2 2 (w/fv (list 1.0 (w/nan) 0.0 1.0)))
+                           (la/mat-new 2 2 (w/fv (list 1.0 (w/inf) 0.0 1.0)))
+                           (la/mat-new 2 2 (w/fv (list 1.0 2.0 3.0)))
+                           (la/mat-new -1 2 (w/fv nil)) (la/mat-zeros 100000 100000)
+                           (shown (la/mat-from-lists (list (list 1.0) (list 1.0 2.0))) whole)
+                           (shown (la/mat-mul (gen-mat 3 4 61) (gen-mat 5 2 62)) whole)
+                           (shown (la/mat-add (gen-mat 3 4 63) (gen-mat 4 3 64)) whole)
+                           (la/mat-trace (gen-mat 3 4 65)) (la/lu-solve (gen-mat 3 4 66) (w/gen 3 67))
+                           (la/mat-vec-mul (gen-mat 3 4 68) (w/gen 3 69))
+                           (shown (la/mat-scale a (w/nan)) whole) (shown (la/mat-scale a (w/inf)) whole)
+                           (la/mat-rank-tol a -1.0) (la/mat-rank-tol a (w/nan))
+                           (la/mat-cond (w/must (la/mat-zeros 0 0))) (eig-shown (la/sym-eig (gen-mat 4 4 53))))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (product-cases) (solve-cases) (decomposition-cases) (edge-cases))))

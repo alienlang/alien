@@ -1,0 +1,196 @@
+;;; Ordinary differential equation cases for win64_num_stats_sci_parity_test.aln: RK45, the stiff Rosenbrock
+;;; method with and without a user Jacobian, and velocity Verlet.
+
+(import ml.math_pure :as m)
+(import num.ode :as ode)
+(import result :as res)
+(import ns_show :as w)
+
+;; Harmonic oscillator.
+(def- ho ((tt f64) (y f64-vec)) -> f64-vec
+  (w/fv (list (f64-vec-ref y 1) (f64- 0.0 (f64-vec-ref y 0)))))
+
+;; Scalar exponential decay, the one-dimensional path.
+(def- decay ((tt f64) (y f64-vec)) -> f64-vec (w/fv (list (f64* -1.7 (f64-vec-ref y 0)))))
+
+;; Lorenz system, which is three dimensional and chaotic, so a last-bit difference grows where it can be seen.
+(def- lorenz ((tt f64) (y f64-vec)) -> f64-vec
+  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)) (c (f64-vec-ref y 2)))
+    (w/fv (list (f64* 10.0 (f64- b a))
+            (f64- (f64* a (f64- 28.0 c)) b)
+            (f64- (f64* a b) (f64* 2.6666666666666665 c))))))
+
+;; Kepler two-body problem.
+(def- kepler ((tt f64) (y f64-vec)) -> f64-vec
+  (let* ((qx (f64-vec-ref y 0)) (qy (f64-vec-ref y 1)) (r2 (f64+ (f64* qx qx) (f64* qy qy)))
+         (r3 (f64* r2 (f64sqrt r2))))
+    (w/fv (list (f64-vec-ref y 2) (f64-vec-ref y 3) (f64- 0.0 (f64/ qx r3)) (f64- 0.0 (f64/ qy r3))))))
+
+;; Kepler acceleration for Verlet.
+(def- kepler-acc ((q f64-vec)) -> f64-vec
+  (let* ((qx (f64-vec-ref q 0)) (qy (f64-vec-ref q 1)) (r2 (f64+ (f64* qx qx) (f64* qy qy)))
+         (r3 (f64* r2 (f64sqrt r2))))
+    (w/fv (list (f64- 0.0 (f64/ qx r3)) (f64- 0.0 (f64/ qy r3))))))
+
+;; Robertson chemical kinetics, the standard stiff problem.
+(def- robertson ((tt f64) (y f64-vec)) -> f64-vec
+  (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)) (c (f64-vec-ref y 2)))
+    (w/fv (list (f64+ (f64* -0.04 a) (f64* 1.0e4 (f64* b c)))
+            (f64- (f64- (f64* 0.04 a) (f64* 1.0e4 (f64* b c))) (f64* 3.0e7 (f64* b b)))
+            (f64* 3.0e7 (f64* b b))))))
+
+;; Analytic Robertson Jacobian, row major.
+(def- robertson-jac ((tt f64) (y f64-vec)) -> f64-vec
+  (let ((b (f64-vec-ref y 1)) (c (f64-vec-ref y 2)))
+    (w/fv (list -0.04 (f64* 1.0e4 c) (f64* 1.0e4 b)
+            0.04 (f64- (f64* -1.0e4 c) (f64* 6.0e7 b)) (f64* -1.0e4 b)
+            0.0 (f64* 6.0e7 b) 0.0))))
+
+;; Van der Pol oscillator of the given stiffness.
+(def- vdp ((mu f64)) -> ode/OdeFn
+  (lambda ((tt f64) (y f64-vec)) -> f64-vec
+    (let ((a (f64-vec-ref y 0)) (b (f64-vec-ref y 1)))
+      (w/fv (list b (f64- (f64* mu (f64* (f64- 1.0 (f64* a a)) b)) a))))))
+
+;; Lanes from i of a chain of coupled oscillators: each mass feels its neighbours, and the ends are fixed.
+(def- chain-into ((y f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((q (f64-vec-ref y i)) (left (if (fx= i 0) 0.0 (f64-vec-ref y (fx- i 1))))
+           (right (if (fx= i (fx- n 1)) 0.0 (f64-vec-ref y (fx+ i 1)))))
+      (chain-into y (f64-vec-set (f64-vec-set out i (f64-vec-ref y (fx+ n i)))
+                      (fx+ n i) (f64- (f64+ (f64- left q) (f64- right q)) (f64* 0.01 (f64-vec-ref y (fx+ n i)))))
+        (fx+ i 1) n))))
+
+;; Thirty-two coupled masses, which is wide enough for the vectorized stages and their tails.
+(def- chain ((tt f64) (y f64-vec)) -> f64-vec (chain-into y (f64-vec-make 64 0.0) 0 32))
+
+;; Status, every counter, and the trajectory. The counters are the point as much as the values are: an error
+;; estimate that differed in its last bit would accept or reject another step.
+(def- shown ((r (res/Result ode/OdeResult str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok s) (list (ode/oderesult-status s) (ode/ode-status-name (ode/oderesult-status s)) (ode/oderesult-dim s)
+                  (ode/oderesult-nfev s) (ode/oderesult-njev s) (ode/oderesult-nlu s)
+                  (ode/oderesult-naccept s) (ode/oderesult-nreject s)
+                  (ode/oderesult-t s) (ode/oderesult-y s)))))
+
+;; The same, with the trajectory hashed instead of printed.
+(def- hashed ((r (res/Result ode/OdeResult str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok s) (list (ode/oderesult-status s) (ode/oderesult-dim s) (ode/oderesult-nfev s) (ode/oderesult-njev s)
+                  (ode/oderesult-nlu s) (ode/oderesult-naccept s) (ode/oderesult-nreject s)
+                  (w/digest (ode/oderesult-t s)) (w/digest (ode/oderesult-y s))))))
+
+;; Lane k of row i.
+(def- yat ((r ode/OdeResult) (i i64) (k i64)) -> f64
+  (f64-vec-ref (ode/oderesult-y r) (fx+ (fx* i (ode/oderesult-dim r)) k)))
+
+;; RK45 at one, two, three, four and sixty-four dimensions, forwards and backwards, with dense output, both step
+;; controllers, a first step, a largest step and tolerances from loose to tight.
+(def- rk45-cases () -> str
+  (let* ((te (w/fv (list 0.0 1.0 2.5 5.0 7.5 10.0))) (y0 (w/fv (list 1.0 0.0))) (e (f64-vec-make 0 0.0))
+         (r1 (w/must (ode/ode-rk45 ho 0.0 10.0 y0 te (ode/ode-opts-full 1.0e-10 1.0e-12 100000 (w/inf) 0.0 0.0)))))
+    (cat (w/near "oscillator at 2.5" (yat r1 2 0) (m/cos 2.5) 1.0e-8)
+      (w/near "decay at 3"
+        (yat (w/must (ode/ode-rk45 decay 0.0 3.0 (w/fv (list 2.0)) (w/fv (list 3.0)) (ode/ode-opts 1.0e-11 1.0e-13))) 0 0)
+        (f64* 2.0 (m/exp -5.1)) 1.0e-9)
+      (w/line "oscillator dense" (shown (res/Ok r1)))
+      (w/line "oscillator pi controller" (shown (ode/ode-rk45 ho 0.0 10.0 y0 te (ode/ode-opts 1.0e-10 1.0e-12))))
+      (w/line "oscillator free steps" (hashed (ode/ode-rk45 ho 0.0 40.0 y0 e (ode/ode-opts 1.0e-9 1.0e-11))))
+      (w/line "backwards" (hashed (ode/ode-rk45 ho 10.0 0.0 (w/fv (list (m/cos 10.0) (f64- 0.0 (m/sin 10.0)))) e
+                                    (ode/ode-opts 1.0e-10 1.0e-12))))
+      (w/line "backwards dense" (shown (ode/ode-rk45 ho 10.0 0.0 (w/fv (list (m/cos 10.0) (f64- 0.0 (m/sin 10.0))))
+                                         (w/fv (list 10.0 6.0 2.0 0.0)) (ode/ode-opts 1.0e-10 1.0e-12))))
+      (w/line "lorenz" (shown (ode/ode-rk45 lorenz 0.0 20.0 (w/fv (list 1.0 1.0 1.0))
+                                (w/gen-range 21 0.0 20.0) (ode/ode-opts 1.0e-10 1.0e-12))))
+      (w/line "lorenz free" (hashed (ode/ode-rk45 lorenz 0.0 12.0 (w/fv (list -8.0 7.0 27.0)) e (ode/ode-opts 1.0e-8 1.0e-10))))
+      (w/line "kepler eccentric" (hashed (ode/ode-rk45 kepler 0.0 31.41592653589793 (w/fv (list 1.0 0.0 0.0 1.2)) e
+                                            (ode/ode-opts 1.0e-11 1.0e-13))))
+      (w/line "chain of masses" (list (hashed (ode/ode-rk45 chain 0.0 12.0 (w/gen 64 41) e (ode/ode-opts 1.0e-9 1.0e-11)))
+                                  (shown (ode/ode-rk45 chain 0.0 3.0 (w/gen 64 41) (w/fv (list 0.0 1.5 3.0))
+                                           (ode/ode-opts 1.0e-9 1.0e-11)))))
+      (w/line "tolerances and steps" (list (hashed (ode/ode-rk45 ho 0.0 10.0 y0 e (ode/ode-opts 1.0e-3 1.0e-6)))
+                                       (hashed (ode/ode-rk45 ho 0.0 10.0 y0 e (ode/ode-opts 1.0e-13 1.0e-15)))
+                                       (hashed (ode/ode-rk45 ho 0.0 10.0 y0 e (ode/ode-opts-full 1.0e-8 1.0e-10 100000 0.05 0.0 0.0)))
+                                       (hashed (ode/ode-rk45 ho 0.0 10.0 y0 e (ode/ode-opts-full 1.0e-8 1.0e-10 100000 (w/inf) 1.0e-6 0.0)))
+                                       (hashed (ode/ode-rk45 ho 0.0 10.0 y0 e (ode/ode-opts-full 1.0e-8 1.0e-10 100000 (w/inf) 2.0 0.04)))
+                                       (hashed (ode/ode-rk45 ho 0.0 1.0e-9 y0 e (ode/ode-opts 1.0e-10 1.0e-14)))))
+      (w/line "zero span and one step" (list (shown (ode/ode-rk45 ho 1.0 1.0 y0 e (ode/ode-opts 1.0e-6 1.0e-9)))
+                                         (shown (ode/ode-rk45 ho 0.0 0.001 y0 e (ode/ode-opts 1.0e-3 1.0e-6))))))))
+
+;; The stiff method, whose Jacobian, LU factorization and step rejections all have to agree.
+(def- stiff-cases () -> str
+  (let* ((te (w/fv (list 0.0 0.4 4.0 40.0))) (y0 (w/fv (list 1.0 0.0 0.0))) (e (f64-vec-make 0 0.0))
+         (o (ode/ode-opts-full 1.0e-9 1.0e-15 100000 (w/inf) 0.0 0.0))
+         (r1 (w/must (ode/ode-rosenbrock robertson 0.0 40.0 y0 te o)))
+         (lam (w/fv (list -1.0 -10.0 -100.0 -1000.0 -10000.0 -100000.0)))
+         (lin (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-mul lam y))))
+    (cat (w/near "robertson y1 at 40" (yat r1 3 0) 0.7158270687194128 1.0e-7)
+      (w/near "robertson mass" (f64+ (f64+ (yat r1 2 0) (yat r1 2 1)) (yat r1 2 2)) 1.0 1.0e-12)
+      (w/line "robertson" (shown (res/Ok r1)))
+      (w/line "robertson user jacobian" (shown (ode/ode-rosenbrock-jac robertson robertson-jac 0.0 40.0 y0 te o)))
+      (w/line "robertson long" (shown (ode/ode-rosenbrock robertson 0.0 4000.0 y0 (w/fv (list 40.0 400.0 4000.0)) o)))
+      (w/line "van der pol stiff" (hashed (ode/ode-rosenbrock (vdp 1000.0) 0.0 300.0 (w/fv (list 2.0 0.0)) e
+                                             (ode/ode-opts-full 1.0e-6 1.0e-9 20000 (w/inf) 0.0 0.04))))
+      (w/line "van der pol mild" (list (hashed (ode/ode-rosenbrock (vdp 10.0) 0.0 40.0 (w/fv (list 2.0 0.0)) e (ode/ode-opts 1.0e-9 1.0e-11)))
+                                   (hashed (ode/ode-rk45 (vdp 10.0) 0.0 40.0 (w/fv (list 2.0 0.0)) e (ode/ode-opts 1.0e-9 1.0e-11)))))
+      (w/line "six decay modes" (shown (ode/ode-rosenbrock lin 0.0 1.0 (f64-vec-make 6 1.0) (w/fv (list 0.0 0.05 0.5 1.0))
+                                         (ode/ode-opts-full 1.0e-9 1.0e-12 100000 (w/inf) 0.0 0.0))))
+      (w/line "stiff oscillator and chain"
+        (list (hashed (ode/ode-rosenbrock ho 0.0 20.0 (w/fv (list 1.0 0.0)) e (ode/ode-opts 1.0e-9 1.0e-11)))
+          (hashed (ode/ode-rosenbrock chain 0.0 2.0 (w/gen 64 42) e (ode/ode-opts 1.0e-7 1.0e-9)))
+          (shown (ode/ode-rosenbrock decay 0.0 3.0 (w/fv (list 2.0)) (w/fv (list 1.0 3.0)) (ode/ode-opts 1.0e-10 1.0e-12))))))))
+
+;; Verlet over many fixed steps, where drift would show.
+(def- verlet-cases () -> str
+  (let* ((r (w/must (ode/ode-verlet kepler-acc (w/fv (list 1.0 0.0)) (w/fv (list 0.0 1.2)) 0.0 0.001 50000 1000))))
+    (cat (w/check "verlet samples" (len (ode/verletresult-t r)) 51)
+      (w/line "kepler verlet" (list (ode/verletresult-status r) (ode/verletresult-dim r) (ode/verletresult-nfev r)
+                                (ode/verletresult-t r) (ode/verletresult-q r) (ode/verletresult-v r)))
+      (w/line "verlet steps" (list (verlet-shown (ode/ode-verlet kepler-acc (w/fv (list 1.0 0.0)) (w/fv (list 0.0 1.0)) 0.0 0.1 63 1))
+                               (verlet-shown (ode/ode-verlet kepler-acc (w/fv (list 1.0 0.0)) (w/fv (list 0.0 1.0)) 5.0 0.01 100 100))
+                               (verlet-shown (ode/ode-verlet kepler-acc (w/fv (list 1.0 0.0)) (w/fv (list 0.0 1.0)) 0.0 0.01 0 1)))))))
+
+;; One Verlet result, hashed.
+(def- verlet-shown ((r (res/Result ode/VerletResult str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok s) (list (ode/verletresult-status s) (ode/verletresult-nfev s) (w/digest (ode/verletresult-t s))
+                  (w/digest (ode/verletresult-q s)) (w/digest (ode/verletresult-v s))))))
+
+;; Callbacks that return NaN, an infinity part way through, or the wrong length, plus bad arguments. The statuses
+;; and the trajectories up to the failure both have to match.
+(def- edge-cases () -> str
+  (let* ((y0 (w/fv (list 1.0 0.0))) (e (f64-vec-make 0 0.0)) (o (ode/ode-opts 1.0e-6 1.0e-9))
+         (nanf (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 2 (w/nan))))
+         (shortf (lambda ((tt f64) (y f64-vec)) -> f64-vec (f64-vec-make 1 0.0)))
+         (latef (lambda ((tt f64) (y f64-vec)) -> f64-vec (if (f64> tt 1.0) (f64-vec-make 2 (w/inf)) (ho tt y))))
+         (tiny (lambda ((tt f64) (y f64-vec)) -> f64-vec (w/fv (list (bits->f64 1) (f64- 0.0 (bits->f64 3)))))))
+    (cat (w/line "bad callbacks" (list (shown (ode/ode-rk45 nanf 0.0 1.0 y0 e o)) (shown (ode/ode-rk45 shortf 0.0 1.0 y0 e o))
+                                   (shown (ode/ode-rosenbrock nanf 0.0 1.0 y0 e o))
+                                   (hashed (ode/ode-rk45 latef 0.0 2.0 y0 e o))
+                                   (hashed (ode/ode-rosenbrock latef 0.0 2.0 y0 e o))
+                                   (shown (ode/ode-rk45 ho 0.0 100.0 y0 e (ode/ode-opts-full 1.0e-6 1.0e-9 5 1.0 0.0 0.0)))))
+      (w/line "subnormal state" (list (shown (ode/ode-rk45 tiny 0.0 1.0 (w/fv (list (bits->f64 1) -0.0)) (w/fv (list 0.0 1.0)) o))
+                                  (shown (ode/ode-rk45 ho 0.0 1.0 (w/fv (list -0.0 -0.0)) (w/fv (list 0.0 1.0)) o))))
+      (w/line "unknown status" (ode/ode-status-name 99))
+      (w/refused "refusals" (list (shown (ode/ode-rk45 ho 0.0 1.0 y0 e (ode/ode-opts 0.0 1.0e-9)))
+                           (shown (ode/ode-rk45 ho 0.0 1.0 y0 e (ode/ode-opts -1.0 1.0e-9)))
+                           (shown (ode/ode-rk45 ho 0.0 1.0 y0 e (ode/ode-opts-full 1.0e-6 1.0e-9 0 1.0 0.0 0.0)))
+                           (shown (ode/ode-rk45 ho 0.0 1.0 y0 e (ode/ode-opts-full 1.0e-6 1.0e-9 10 0.0 0.0 0.0)))
+                           (shown (ode/ode-rk45 ho 0.0 1.0 y0 e (ode/ode-opts-full 1.0e-6 1.0e-9 10 1.0 5.0 0.0)))
+                           (shown (ode/ode-rk45 ho 0.0 1.0 y0 e (ode/ode-opts-full 1.0e-6 1.0e-9 10 1.0 0.0 0.5)))
+                           (shown (ode/ode-rk45 ho 0.0 (w/inf) y0 e o))
+                           (shown (ode/ode-rk45 ho (w/nan) 1.0 y0 e o))
+                           (shown (ode/ode-rk45 ho 0.0 1.0 (f64-vec-make 0 0.0) e o))
+                           (shown (ode/ode-rk45 ho 0.0 1.0 (w/fv (list (w/nan) 1.0)) e o))
+                           (shown (ode/ode-rk45 ho 0.0 1.0 y0 (w/fv (list 0.5 0.2)) o))
+                           (shown (ode/ode-rk45 ho 0.0 1.0 y0 (w/fv (list 0.5 2.0)) o))
+                           (shown (ode/ode-rosenbrock ho 0.0 1.0 (f64-vec-make 5000 0.0) e o))
+                           (verlet-shown (ode/ode-verlet kepler-acc (f64-vec-make 2 1.0) (f64-vec-make 3 0.0) 0.0 0.1 10 1))
+                           (verlet-shown (ode/ode-verlet kepler-acc (f64-vec-make 2 1.0) (f64-vec-make 2 0.0) 0.0 0.0 10 1)))))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (rk45-cases) (stiff-cases) (verlet-cases) (edge-cases))))

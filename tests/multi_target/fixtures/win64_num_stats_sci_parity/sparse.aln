@@ -1,0 +1,229 @@
+;;; Sparse matrix and Krylov solver cases for win64_num_stats_sci_parity_test.aln.
+
+(import num.sparse :as sp)
+(import result :as res)
+(import ns_show :as w)
+
+;; Coordinates from i in [0, lim), generated so duplicates and unsorted columns both occur.
+(def- idx-into ((v !i64-vec) (i i64) (n i64) (seed i64) (lim i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((s (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647)))
+      (idx-into (i64-vec-set v i (fxmod (fxshr s 4) lim)) (fx+ i 1) n s lim))))
+
+;; Generated coordinates.
+(def- idx ((n i64) (seed i64) (lim i64)) -> i64-vec (idx-into (i64-vec-make n 0) 0 n seed lim))
+
+;; Generated m by n matrix of cnt coordinate entries. The low bits of the generator repeat early, so a matrix that has
+;; to keep most of many entries needs odd dimensions: 40,000 entries for 512 by 512 fall on 8,192 places.
+(def- gen-csr ((m i64) (n i64) (cnt i64) (seed i64)) -> sp/CsrMatrix
+  (w/must (sp/csr-from-coo m n (idx cnt seed m) (idx cnt (fx+ seed 7) n) (w/gen cnt (fx+ seed 13)))))
+
+;; Shape, row pointers, column indices and every stored value.
+(def- whole ((a sp/CsrMatrix)) -> any
+  (list (sp/csrmatrix-nrows a) (sp/csrmatrix-ncols a) (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a) (sp/csrmatrix-data a)))
+
+;; Shape, count and the whole structure, with a digest of the values. The indices print whole because hashing
+;; the values alone would let a moved entry pass when its value travelled with it.
+(def- hashed ((a sp/CsrMatrix)) -> any
+  (list (sp/csrmatrix-nrows a) (sp/csrmatrix-ncols a) (sp/csr-nnz a) (sp/csrmatrix-indptr a) (sp/csrmatrix-indices a)
+    (w/digest (sp/csrmatrix-data a))))
+
+;; A fallible matrix in the given form.
+(def- shown ((r (res/Result sp/CsrMatrix str)) (f (fn (sp/CsrMatrix) any))) -> any
+  (match r ((res/Ok a) (f a)) ((res/Err e) (res/Err e))))
+
+;; Assembly, which sorts columns and sums duplicates in an order the two targets must agree on, plus conversions.
+(def- build-cases () -> str
+  (let* ((a (w/must (sp/csr-from-coo 3 4 (i64-vec-from-list (list 2 0 1 0 2 0 1)) (i64-vec-from-list (list 3 1 2 1 0 0 0))
+                                     (w/fv (list 5.0 1.0 2.0 3.0 4.0 7.0 0.0)))))
+         (g (gen-csr 61 47 900 11)) (p (w/must (sp/csr-poisson-2d 24 31))))
+    (cat (w/check "duplicates summed" (sp/csrmatrix-data a) (w/fv (list 7.0 4.0 0.0 2.0 4.0 5.0)))
+      (w/line "assembled" (list (whole a) (sp/csr-validate a) (sp/csr-check a) (sp/csr-diagonal a)
+                             (sp/csr-get a 0 1) (sp/csr-get a 2 2) (sp/csr-to-dense a)))
+      (w/line "generated assembly" (hashed g))
+      (w/check "transpose twice" (shown (sp/csr-transpose (w/must (sp/csr-transpose g))) hashed) (hashed g))
+      (w/line "transpose" (shown (sp/csr-transpose g) hashed))
+      (w/check "csc round trip" (shown (sp/csc-to-csr (w/must (sp/csr-to-csc g))) hashed) (hashed g))
+      (w/line "csc form" (match (sp/csr-to-csc a)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok c) (list (sp/cscmatrix-nrows c) (sp/cscmatrix-ncols c) (sp/cscmatrix-indptr c)
+                                     (sp/cscmatrix-indices c) (sp/cscmatrix-data c)))))
+      (w/line "poisson" (list (hashed p) (sp/csr-nnz p) (sp/csr-uniform8-balanced-p p)))
+      (w/line "from dense" (list (shown (sp/csr-from-dense 4 5 (w/gen 20 12)) whole)
+                             (shown (sp/csr-from-dense 2 3 (w/fv (list 0.0 -0.0 1.0 2.0 0.0 -3.0))) whole)))
+      (w/line "empty and identity" (list (shown (sp/csr-from-coo 0 0 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0)) whole)
+                                     (shown (sp/csr-identity 6) whole) (shown (sp/csr-identity 0) whole)
+                                     (shown (sp/csr-from-coo 5 5 (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0)) whole))))))
+
+;; Products, sums and norms. The parallel product takes two paths. On the matrix of a grid it only checks the shape in
+;; parallel and then applies the stencil; on any other matrix of 64 rows and 32,768 entries it multiplies eight strips
+;; of rows and joins them. Both must give the same lanes as one thread, because a row is never split. The strips run
+;; on worker threads on Linux and one after another on stock Windows, which has none.
+(def- operation-cases () -> str
+  (let* ((a (gen-csr 61 47 900 21)) (b (gen-csr 47 39 700 22)) (x (w/gen 47 23))
+         (p (w/must (sp/csr-poisson-2d 160 160))) (xp (w/gen 25600 24))
+         (serial (w/must (sp/csr-spmv p xp))) (parallel (w/must (sp/csr-spmv-par p xp)))
+         (loose (gen-csr 521 509 40000 28)) (xl (w/gen 509 29))
+         (n2 (w/must (sp/csr-from-dense 2 3 (w/fv (list 1.0 -2.0 0.0 3.0 0.0 -4.0))))))
+    (cat (w/near "known frobenius norm" (w/must (sp/csr-norm n2 'fro)) (f64sqrt 30.0) 1.0e-15)
+      (w/check "a matrix minus itself is empty" (sp/csr-nnz (w/must (sp/csr-add a (w/must (sp/csr-scale a -1.0))))) 0)
+      (w/line "spmv" (list (sp/csr-spmv a x) (sp/csr-spmv (w/must (sp/csr-transpose a)) (w/gen 61 25))))
+      (w/holds "parallel spmv on a grid agrees with one thread" (w/same? serial parallel) (w/digest serial))
+      (w/holds "the matrix without a grid fills eight strips" (fx>= (sp/csr-nnz loose) 32768) (sp/csr-nnz loose))
+      (w/check "parallel spmv in strips agrees with one thread" (sp/csr-spmv-par loose xl) (sp/csr-spmv loose xl))
+      (w/check "parallel spmv into a buffer agrees with one thread"
+        (sp/csr-spmv-par-into loose xl (f64-vec-make 521 9.0)) (w/must (sp/csr-spmv loose xl)))
+      (w/line "spmm" (list (shown (sp/csr-spmm a b) hashed) (shown (sp/csr-spmm b (gen-csr 39 53 600 27)) hashed)
+                       (shown (sp/csr-spmm (w/must (sp/csr-poisson-2d 18 18)) (w/must (sp/csr-poisson-2d 18 18))) hashed)))
+      (w/line "add axpby scale" (list (shown (sp/csr-add a (gen-csr 61 47 800 26)) hashed)
+                                  (shown (sp/csr-axpby 2.5 a -0.75 (gen-csr 61 47 800 26)) hashed)
+                                  (shown (sp/csr-axpby 0.0 a 0.0 a) hashed)
+                                  (shown (sp/csr-scale a -0.0) hashed) (shown (sp/csr-scale a 1.0e300) hashed)))
+      (w/line "norms" (list (sp/csr-norm a 'fro) (sp/csr-norm a 'inf) (sp/csr-norm a 'one) (sp/csr-norm a 'max)
+                        (sp/csr-norm (w/must (sp/csr-scale n2 1.0e300)) 'fro)
+                        (sp/csr-norm (w/must (sp/csr-scale n2 1.0e-300)) 'fro)
+                        (sp/csr-norm a 'bogus)))
+      (w/line "into a buffer" (sp/csr-spmv-into a x (f64-vec-make 61 9.0))))))
+
+;; Two advection entries per row, for a non-symmetric system.
+(def- conv-rows ((v !i64-vec) (k i64) (nn i64)) -> i64-vec
+  (if (fx>= k nn) v (conv-rows (i64-vec-set (i64-vec-set v (fx* 2 k) k) (fx+ (fx* 2 k) 1) k) (fx+ k 1) nn)))
+
+;; Upwind columns: the west neighbour, or the diagonal on the west boundary.
+(def- conv-cols ((v !i64-vec) (k i64) (nn i64) (n i64)) -> i64-vec
+  (if (fx>= k nn) v
+    (conv-cols (i64-vec-set (i64-vec-set v (fx* 2 k) k) (fx+ (fx* 2 k) 1) (if (fx> (fxmod k n) 0) (fx- k 1) k)) (fx+ k 1) nn n)))
+
+;; Advection weights.
+(def- conv-vals ((v !f64-vec) (k i64) (nn i64) (n i64)) -> f64-vec
+  (if (fx>= k nn) v
+    (conv-vals (f64-vec-set (f64-vec-set v (fx* 2 k) 0.9) (fx+ (fx* 2 k) 1) (if (fx> (fxmod k n) 0) -0.9 0.0)) (fx+ k 1) nn n)))
+
+;; Upwind convection and diffusion on an n by n grid.
+(def- conv-diff ((n i64)) -> sp/CsrMatrix
+  (let ((nn (fx* n n)))
+    (w/must (sp/csr-add (w/must (sp/csr-poisson-2d n n))
+                       (w/must (sp/csr-from-coo nn nn (conv-rows (i64-vec-make (fx* 2 nn) 0) 0 nn)
+                                                (conv-cols (i64-vec-make (fx* 2 nn) 0) 0 nn n)
+                                                (conv-vals (f64-vec-make (fx* 2 nn) 0.0) 0 nn n)))))))
+
+;; Row numbers from i.
+(def- count-up ((v !i64-vec) (i i64) (n i64)) -> i64-vec (if (fx>= i n) v (count-up (i64-vec-set v i i) (fx+ i 1) n)))
+
+;; Whole numbers from 1 to 23 that change from row to row.
+(def- varied-vals ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (varied-vals (f64-vec-set v i (f64 (fx+ 1 (fxmod (fx* i 7) 23)))) (fx+ i 1) n)))
+
+;; A plus a diagonal that differs from row to row, so dividing by the diagonal changes the direction of a step.
+(def- varied ((a sp/CsrMatrix)) -> sp/CsrMatrix
+  (let* ((n (sp/csrmatrix-nrows a)) (ids (count-up (i64-vec-make n 0) 0 n)))
+    (w/must (sp/csr-add a (w/must (sp/csr-from-coo n n ids ids (varied-vals (f64-vec-make n 0.0) 0 n)))))))
+
+;; Answer, iteration count, residual and status of one solve. The counts matter as much as the answer, because a
+;; solver that took another path to the same place would otherwise look the same.
+(def- solved ((r (res/Result sp/SolveResult str))) -> any
+  (match r
+    ((res/Err e) (res/Err e))
+    ((res/Ok s) (list (sp/solveresult-status s) (sp/solve-status-name (sp/solveresult-status s))
+                  (sp/solveresult-iterations s) (sp/solveresult-residual s) (w/digest (sp/solveresult-x s))))))
+
+;; A solve with the Jacobi preconditioner beside the one without. They must differ, or the preconditioner did nothing.
+(def- jacobi-pair ((name str) (plain any) (jacobi any)) -> str (w/holds name (not (equal plain jacobi)) (list plain jacobi)))
+
+;; Every Krylov method on a symmetric and a non-symmetric system, with each preconditioner, a warm start, restarts
+;; and the statuses for a cap, a zero right hand side and a breakdown. The grid matrices have one value all along the
+;; diagonal, which makes Jacobi a plain scaling, so each method also gets a system whose diagonal varies.
+(def- solver-cases () -> str
+  (let* ((p (w/must (sp/csr-poisson-2d 30 30))) (b (w/gen 900 31)) (o (sp/solve-opts 1.0e-10 0.0 5000 30))
+         (e (f64-vec-make 0 0.0)) (cd (conv-diff 20)) (b2 (w/gen 400 32))
+         (vp (varied p)) (vcd (varied cd))
+         (warm (sp/solveresult-x (w/must (sp/sparse-cg p b e (sp/solve-opts 1.0e-4 0.0 5000 30)))))
+         (ind (w/must (sp/csr-from-coo 2 2 (i64-vec-from-list (list 0 1)) (i64-vec-from-list (list 0 1)) (w/fv (list 1.0 -1.0))))))
+    (cat (w/check "conjugate gradients converged"
+           (sp/solveresult-status (w/must (sp/sparse-cg p b e o))) 0)
+      (w/holds "the residual is small"
+        (f64< (sp/solveresult-residual (w/must (sp/sparse-cg p b e o))) 1.0e-8)
+        (sp/solveresult-residual (w/must (sp/sparse-cg p b e o))))
+      (w/line "symmetric solvers" (list (solved (sp/sparse-cg p b e o)) (solved (sp/sparse-pcg p b e 'jacobi o))
+                                    (solved (sp/sparse-pcg p b e 'sgs o)) (solved (sp/sparse-bicgstab p b e 'none o))
+                                    (solved (sp/sparse-bicgstab p b e 'sgs o)) (solved (sp/sparse-gmres p b e 'sgs o))
+                                    (solved (sp/sparse-gmres p b e 'none (sp/solve-opts 1.0e-10 0.0 5000 7)))))
+      (w/line "non-symmetric solvers" (list (solved (sp/sparse-bicgstab cd b2 e 'jacobi o))
+                                        (solved (sp/sparse-bicgstab cd b2 e 'none o))
+                                        (solved (sp/sparse-gmres cd b2 e 'none o))
+                                        (solved (sp/sparse-gmres cd b2 e 'jacobi (sp/solve-opts 1.0e-10 0.0 5000 5)))
+                                        (solved (sp/sparse-gmres cd b2 e 'sgs o))))
+      (jacobi-pair "conjugate gradients on a varying diagonal"
+        (solved (sp/sparse-pcg vp b e 'none o)) (solved (sp/sparse-pcg vp b e 'jacobi o)))
+      (jacobi-pair "bicgstab on a varying diagonal"
+        (solved (sp/sparse-bicgstab vcd b2 e 'none o)) (solved (sp/sparse-bicgstab vcd b2 e 'jacobi o)))
+      (jacobi-pair "gmres on a varying diagonal"
+        (solved (sp/sparse-gmres vcd b2 e 'none o)) (solved (sp/sparse-gmres vcd b2 e 'jacobi o)))
+      (w/line "gauss-seidel on a varying diagonal"
+        (list (solved (sp/sparse-pcg vp b e 'sgs o)) (solved (sp/sparse-bicgstab vcd b2 e 'sgs o)) (solved (sp/sparse-gmres vcd b2 e 'sgs o))))
+      (w/line "starts and tolerances" (list (solved (sp/sparse-pcg p b warm 'jacobi o))
+                                        (solved (sp/sparse-cg p b (w/gen 900 33) o))
+                                        (solved (sp/sparse-cg p b e (sp/solve-opts 0.0 1.0e-6 5000 30)))
+                                        (solved (sp/sparse-cg p (w/must (sp/csr-spmv p (f64-vec-make 900 1.0))) e o))))
+      (w/line "statuses" (list (solved (sp/sparse-cg p b e (sp/solve-opts 1.0e-10 0.0 2 30)))
+                           (solved (sp/sparse-gmres p (f64-vec-make 900 0.0) e 'none o))
+                           (solved (sp/sparse-cg ind (w/fv (list 1.0 1.0)) e o))
+                           (solved (sp/sparse-bicgstab ind (w/fv (list 1.0 1.0)) e 'none o))
+                           (sp/solve-status-name 99) (sp/solve-status-name -1)))
+      (w/line "one unknown" (solved (sp/sparse-cg (w/must (sp/csr-from-dense 1 1 (w/fv (list 4.0)))) (w/fv (list 8.0)) e o))))))
+
+;; Corrupt structure built by hand, hostile values and bad options. None of these may raise.
+(def- edge-cases () -> str
+  (let* ((i3 (i64-vec-from-list (list 0 1 2))) (v3 (w/fv (list 1.0 2.0 3.0)))
+         (good (w/must (sp/csr-from-coo 3 3 i3 i3 v3))) (x3 (w/fv (list 1.0 1.0 1.0)))
+         (bad (list (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 2 1 3)) (i32-vec-from-list (list 0 1 2)) v3)
+                (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 1 2 5)) (i32-vec-from-list (list 0 1 2)) v3)
+                (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 1 2 3)) (i32-vec-from-list (list 0 7 2)) v3)
+                (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 1 2 3)) (i32-vec-from-list (list 0 -1 2)) v3)
+                (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 1 2)) (i32-vec-from-list (list 0 1 2)) v3)
+                (sp/make-csrmatrix 3 3 (i32-vec-from-list (list 0 2 3 3)) (i32-vec-from-list (list 2 1 2)) v3))))
+    (cat (w/refused "corrupt structure" (validated bad))
+      (w/line "corrupt structure in use" (each-bad bad x3))
+      (w/line "limits" (list (sp/sparse-max-nnz) (sp/sparse-max-dim)))
+      (w/line "subnormals" (let ((a (w/must (sp/csr-from-coo 2 2 (i64-vec-from-list (list 0 0 1)) (i64-vec-from-list (list 0 1 1))
+                                                              (w/fv (list (bits->f64 1) (bits->f64 4503599627370495) -0.0))))))
+                         (list (whole a) (sp/csr-spmv a (w/fv (list 1.0 1.0))) (sp/csr-norm a 'fro)
+                           (shown (sp/csr-spmm a a) whole))))
+      (w/refused "refusals" (list (shown (sp/csr-from-coo 3 3 (i64-vec-from-list (list 0 3 1)) i3 v3) whole)
+                           (shown (sp/csr-from-coo 3 3 i3 i3 (w/fv (list 1.0 (w/nan) 3.0))) whole)
+                           (shown (sp/csr-from-coo 3 3 i3 i3 (w/fv (list 1.0 (w/inf) 3.0))) whole)
+                           (shown (sp/csr-from-coo -1 3 i3 i3 v3) whole)
+                           (sp/csr-spmv good (f64-vec-make 2 1.0))
+                           (sp/csr-spmv good (w/fv (list 1.0 (w/nan) 1.0)))
+                           (sp/csr-spmv (w/must (sp/csr-scale good 1.0e300)) (f64-vec-make 3 1.0e300))
+                           (shown (sp/csr-spmm good (w/must (sp/csr-identity 4))) whole)
+                           (shown (sp/csr-scale good (w/nan)) whole) (sp/csr-get good 3 0)
+                           (shown (sp/csr-poisson-2d 0 5) whole)
+                           (solved (sp/sparse-cg good x3 (f64-vec-make 0 0.0) (sp/solve-opts -1.0 0.0 10 30)))
+                           (solved (sp/sparse-cg good x3 (f64-vec-make 0 0.0) (sp/solve-opts 0.0 0.0 10 30)))
+                           (solved (sp/sparse-gmres good x3 (f64-vec-make 0 0.0) 'none (sp/solve-opts 1.0e-8 0.0 10 0)))
+                           (solved (sp/sparse-pcg good x3 (f64-vec-make 0 0.0) 'ilu (sp/solve-opts 1.0e-8 0.0 10 30))))))))
+
+;; Verdict of the full check on each corrupt matrix.
+(def- validated ((bad (list sp/CsrMatrix))) -> (list any)
+  (if (null bad) nil (cons (sp/csr-validate (car bad)) (validated (cdr bad)))))
+
+;; What each corrupt matrix does to the operations that read its structure. Only the full check looks at the order of
+;; the columns, so the last matrix, which is unsorted, may still go through some of them.
+(def- each-bad ((bad (list sp/CsrMatrix)) (x f64-vec)) -> any
+  (if (null bad) nil
+    (let ((a (car bad)))
+      (cons (list (sp/csr-spmv a x) (shown (sp/csr-transpose a) whole) (shown (sp/csr-add a a) whole))
+        (each-bad (cdr bad) x)))))
+
+;; The check of a known answer must take equal zeros and refuse a zero whose sign changed, alone and in a vector.
+(def- sign-case () -> str !try
+  (let ((verdict (lambda ((got any) (want any)) -> any (at (xa-try (lambda () -> str (w/check "zero" got want))) 0))))
+    (w/holds "a changed sign of zero is refused"
+      (and (eq (verdict -0.0 -0.0) 'ok) (eq (verdict 0.0 -0.0) 'err) (eq (verdict -0.0 0.0) 'err)
+           (eq (verdict (res/Ok (w/fv (list 1.0 -0.0))) (res/Ok (w/fv (list 1.0 0.0)))) 'err))
+      (list 0.0 -0.0))))
+
+;; Print every case.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat (sign-case) (build-cases) (operation-cases) (solver-cases) (edge-cases))))
