@@ -10,7 +10,6 @@
   (extern-c c-shell-store "adm_shell_store" ((shell c-ptr)) -> c-ptr)
   (extern-c c-shell-close "adm_shell_destroy" ((shell c-ptr)) -> i32)
   (extern-c c-shell-mmap "adm_shell_set_mmap_enabled" ((shell c-ptr) (on bool)) -> i32)
-  (extern-c c-class "adm_fault_set_class" ((store c-ptr) (cls i32)) -> void)
   (extern-c c-db-create "adm_db_create" ((sh c-ptr) (name c-str) (dur i32) (budget u64) (req c-ptr) (len u64) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
   (extern-c c-db-create-sealed "adm_db_create_sealed" ((sh c-ptr) (name c-str) (dur i32) (budget u64) (seal c-ptr) (req c-ptr) (len u64) (resp c-ptr) (cap u64) (out c-ptr)) -> i32)
   (extern-c c-db-open "adm_db_open" ((sh c-ptr) (name c-str) (rw i32) (db c-ptr) (w c-ptr) (d c-ptr)) -> i32)
@@ -23,7 +22,6 @@
   (extern-c c-db-gen "adm_db_manifest_generation" ((db c-ptr) (out c-ptr)) -> i32)
   (extern-c c-db-mapped "adm_db_mapped_segment_count" ((db c-ptr)) -> u32)
   (extern-c c-db-flush "adm_db_flush" ((db c-ptr) (out c-ptr)) -> i32)
-  (extern-c c-wipe "adm_fault_wipe" ((p c-ptr) (n u64)) -> void)
 
   ;; Own the configuration strings until shell teardown; native FFI output is bounded.
   (struct Engine (shell int) (root-c int) (dir-c int) (buf int) (n int))
@@ -39,12 +37,12 @@
       (let* ((rc (c-shell-direct cfg out)) (sh (ffi-read-ptr out 0)))
         (tf/xfree out) (tf/xfree cfg)
         (fx/require chk (and (fx= rc 0) (not (= sh 0)) (or (not mmap) (fx= (c-shell-mmap sh t) 0))) label)
-        (c-class (c-shell-store sh) 2)
+        (tf/set-class! (c-shell-store sh) 2)
         (make-engine sh root container resp (ffi-ptr-add resp 4194304)))))
 
   ;; Force a strict RO open without stabilization when inspecting the live generation.
   (def set-readonly ((e Engine) (ro bool)) -> i64 !ffi
-    (c-class (c-shell-store (engine-shell e)) (if ro 0 2)) 0)
+    (tf/set-class! (c-shell-store (engine-shell e)) (if ro 0 2)) 0)
 
   ;; Teardown must not leak a shell when switching to another boot or corruption case.
   (def shell-close ((chk int) (e Engine) (label str)) -> bool (!io !ffi)
@@ -190,7 +188,7 @@
              (fill-keys cfg (fx+ i 1)))))
 
   ;; Preserve the original test's explicit zeroization before deallocation.
-  (def free-seal ((cfg int)) -> i64 !ffi (c-wipe cfg 128) (tf/xfree cfg))
+  (def free-seal ((cfg int)) -> i64 !ffi (tf/mem-set cfg 0 128) (tf/xfree cfg))
 
   ;; All seal opens are sequential or fork-local, so the key fixture can stay stable.
   (def set-min-generation ((cfg int) (gen int)) -> i64 !ffi (ffi-write-u64 cfg 56 gen) 0)

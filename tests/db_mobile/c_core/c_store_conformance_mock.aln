@@ -1,0 +1,218 @@
+;;; tests/db_mobile/c_core/c_store_conformance_mock.aln -- Mock engine and the threads of c_store_conformance_suite.aln.
+;;;
+;;; Threads 0 to 2 play the engines of the suite's three mock shells: c_store_conformance_shim.c offers them the context of each
+;;; serve loop, and they answer with canned ADMR frames. A shell that a fault keeps from being destroyed blocks only its own
+;;; thread. Threads 3 to 6 are the concurrent callers of run-mt4.
+
+(module c_store_conformance_mock
+  (import adm_test_ffi :as tf)
+  (import adm_test_threads :as th)
+  (import adm_abi :only (abi-const))
+  (export mock-start mock-stop mock-ops set-resp! trap-next! cancel-on-publish! cancel-fired-p override-read! run-mt4 watch-lost!)
+
+  (extern-c c-ops "conf_mock_ops" ((cell c-ptr)) -> c-ptr)
+  (extern-c c-wait-cmd "adm_host_wait_cmd" ((ctx c-ptr) (cmd c-ptr)) -> i32)
+  (extern-c c-cmd-ptr "adm_host_cmd_ptr" ((ctx c-ptr)) -> c-ptr)
+  (extern-c c-post "adm_host_post_reply" ((ctx c-ptr) (rc i64)) -> i32)
+  (extern-c c-cancel "adm_db_request_ckpt_cancel" ((db c-ptr)) -> void)
+  (extern-c c-exec "adm_db_exec_raw" ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c c-lost-cb "adm_db_set_durability_lost_cb" ((db c-ptr) (cb c-ptr) (ctx c-ptr)) -> i32)
+
+  ;; State of the mock (word 1 of the suites, 440 bytes): 0 cell shared with the C shim, 8 op-70 count, 16 trap the next EXEC,
+  ;; 24 database to cancel at OP-MANIFEST-PUBLISHED, 32 override the next READ, 40 its reply, 48.. 24 responses as (address,
+  ;; length). Responses: 0..6 ops 1..5, 6 and 68, 7 any other op, 8..15 successive ops 70, 16..20 requests tagged 31h..34h and 5Ah.
+  ;; 432 the AdmEngineOps.
+  (def- mk () -> int !ffi (tf/word 1))
+
+  ;; The entry of response idx.
+  (def- resp-slot ((idx i64)) -> int !ffi (ffi-ptr-add (mk) (fx+ 48 (fx* 16 idx))))
+
+  ;; One engine thread per mock shell of the suite.
+  (def- engines () -> i64 3)
+
+  ;; Starts the threads; the engine threads run the mock from now on.
+  (def mock-start () -> i64 (!io !ffi !try !actors)
+    (let ((st (tf/set-word! 1 (tf/xalloc 440))) (cell (th/cell-new)))
+      (ffi-write-ptr st 0 cell) (ffi-write-ptr st 432 (c-ops cell))
+      (start-engines (th/threads-start (fx+ (engines) 4) thread-main) st 0)))
+
+  ;; Hands the engine threads i.. their job.
+  (def- start-engines ((ts int) (st int) (i i64)) -> i64 !ffi
+    (if (fx= i (engines)) 0 (progn (th/service-start ts i 1 st) (start-engines ts st (fx+ i 1)))))
+
+  ;; Ends and joins the threads and frees the mock; true iff every serve loop had returned and no thread raised. A serve loop that
+  ;; still runs belongs to a shell that was not destroyed. Its thread cannot be joined, so nothing is freed then.
+  (def mock-stop () -> bool !ffi
+    (let* ((st (mk)) (cell (ffi-read-ptr st 0)))
+      (th/cell-lock cell)
+      (let ((idle (= (ffi-read-u64 cell 152) 0)))
+        (if idle (ffi-write-u64 cell 128 1) nil)
+        (th/cell-unlock cell)
+        (if idle
+          (let ((ok (th/threads-stop))) (free-resps 0) (th/cell-free cell) (tf/xfree st) (tf/set-word! 1 0) ok)
+          nil))))
+
+  ;; Frees the responses i.. .
+  (def- free-resps ((i i64)) -> i64 !ffi (if (fx= i 24) 0 (progn (tf/xfree (ffi-read-ptr (resp-slot i) 0)) (free-resps (fx+ i 1)))))
+
+  ;; The AdmEngineOps of the mock.
+  (def mock-ops () -> int !ffi (ffi-read-ptr (mk) 432))
+
+  ;; Makes the n bytes at p, which now belong to the mock, response idx.
+  (def set-resp! ((idx i64) (p int) (n i64)) -> i64 !ffi
+    (let ((s (resp-slot idx))) (tf/xfree (ffi-read-ptr s 0)) (ffi-write-ptr s 0 p) (ffi-write-i64 s 8 n) 0))
+
+  ;; Make the next EXEC trap. The engine reads the switches after a command, which orders them after these writes.
+  (def trap-next! ((on bool)) -> i64 !ffi (ffi-write-i64 (mk) 16 (if on 1 0)) 0)
+
+  ;; Make the engine cancel the checkpoint of db when OP-MANIFEST-PUBLISHED arrives.
+  (def cancel-on-publish! ((db int)) -> i64 !ffi (ffi-write-ptr (mk) 24 db) 0)
+
+  ;; True iff that has happened.
+  (def cancel-fired-p () -> bool !ffi (= (ffi-read-ptr (mk) 24) 0))
+
+  ;; Make the next READ answer rc.
+  (def override-read! ((rc int)) -> i64 !ffi (ffi-write-i64 (mk) 40 rc) (ffi-write-i64 (mk) 32 1) 0)
+
+  ;; ---- The engine ----
+
+  ;; Serves one shell after the other, until mock-stop offers 1 in place of a context, to all threads. Cell words as in the C shim.
+  (def- engine-main ((st int)) -> i64 !ffi
+    (let* ((cell (ffi-read-ptr st 0)) (ctx (take-context cell)))
+      (if (= ctx 1)
+        0
+        (let ((cmd (tf/xalloc-dirty 24)) (slots (tf/xalloc 384)))
+          (th/watch! 1)
+          (let ((err (serve-cmds st ctx cmd slots 1)))
+            (free-slots slots 0) (tf/xfree cmd)
+            (if (fx= err 0) 0 (th/cell-put! cell 1 err))
+            (th/cell-swap-when! cell 2 0 ctx)
+            (th/watch! -1)
+            (engine-main st))))))
+
+  ;; Takes an offered context, freeing the word for the next one; leaves the 1 that ends all threads.
+  (def- take-context ((cell int)) -> int !ffi
+    (th/cell-lock cell)
+    (let ((ctx (th/cell-await cell 0 0 nil)))
+      (if (= ctx 1) nil (ffi-write-u64 cell 128 0))
+      (th/cell-unlock cell)
+      ctx))
+
+  ;; A handle's slot (24 bytes, 16 of them): 0 pending response, 8 its length, 16 nonzero while it is pending.
+  (def- free-slots ((slots int) (i i64)) -> i64 !ffi
+    (if (fx= i 16)
+      (tf/xfree slots)
+      (progn (tf/xfree (ffi-read-ptr slots (fx* 24 i))) (free-slots slots (fx+ i 1)))))
+
+  ;; Answers commands until shutdown (returns 0) or a simulated trap (returns its error index). nh is the next handle.
+  (def- serve-cmds ((st int) (ctx int) (cmd int) (slots int) (nh i64)) -> i64 !ffi
+    (if (fx= (c-wait-cmd ctx cmd) 0)
+      0
+      (let* ((op (ffi-read-i64 cmd 0)) (n (ffi-read-i64 cmd 16)) (s (ffi-ptr-add slots (* 24 (mod (ffi-read-u64 cmd 8) 16)))))
+        (th/watch! 0)
+        (cond
+          ((= op (abi-const "ADM_CMD_OPEN"))
+           (ffi-write-i64 slots (fx+ 16 (fx* 24 (fxmod nh 16))) 0) (c-post ctx nh) (serve-cmds st ctx cmd slots (fx+ nh 1)))
+          ((= op (abi-const "ADM_CMD_EXEC"))
+           (let ((err (exec-cmd st ctx s n))) (if (fx= err 0) (serve-cmds st ctx cmd slots nh) err)))
+          ((= op (abi-const "ADM_CMD_READ")) (c-post ctx (read-cmd st ctx s n)) (serve-cmds st ctx cmd slots nh))
+          ((= op (abi-const "ADM_CMD_CLOSE")) (ffi-write-i64 s 16 0) (c-post ctx 0) (serve-cmds st ctx cmd slots nh))
+          ((= op (abi-const "ADM_CMD_SHUTDOWN")) (c-post ctx 0) 0)
+          (t (serve-cmds st ctx cmd slots nh))))))
+
+  ;; EXEC of an n-byte request: queues a copy of its response in slot s. Returns the error index of a trap, or 0.
+  (def- exec-cmd ((st int) (ctx int) (s int) (n int)) -> i64 !ffi
+    (cond
+      ((not (= (ffi-read-i64 st 16) 0)) 1)
+      ((not (= (ffi-read-i64 s 16) 0)) (c-post ctx (abi-const "ADM_ABI_ERR_RESP_PENDING")) 0)
+      (t
+       (let* ((r (resp-slot (resp-index st (c-cmd-ptr ctx) n))) (len (tf/read-size-bounded (ffi-ptr-add r 8) 131072)))
+         (if (fx<= len 0)
+           2
+           (let ((copy (tf/xalloc-dirty len)))
+             (tf/mem-copy copy (ffi-read-ptr r 0) len)
+             (tf/xfree (ffi-read-ptr s 0))
+             (ffi-write-ptr s 0 copy) (ffi-write-i64 s 8 len) (ffi-write-i64 s 16 1)
+             (c-post ctx len)
+             0))))))
+
+  ;; Index of the response to the n-byte request at req.
+  (def- resp-index ((st int) (req int) (n int)) -> i64 !ffi
+    (if (= req 0) 0 (tf/will-read req (tf/i64-of n) 1))
+    (let ((op (if (and (not (= req 0)) (>= n 16)) (ffi-read-u32 req 12) 0)) (tag (if (and (not (= req 0)) (>= n 17)) (ffi-read-u8 req 16) 0)))
+      (cond
+        ((and (fx>= op 1) (fx<= op 6)) (fx- op 1))
+        ((fx= op 67) 4)
+        ((fx= op 68)
+         (let ((db (ffi-read-ptr st 24))) (if (= db 0) nil (progn (ffi-write-ptr st 24 0) (c-cancel db))))
+         6)
+        ((fx= op 70) (let ((k (ffi-read-u8 st 8))) (ffi-write-u8 st 8 (fxmod (fx+ k 1) 8)) (fx+ 8 k)))
+        ((and (fx>= tag 49) (fx<= tag 52)) (fx+ 16 (fx- tag 49)))
+        ((fx= tag 90) 20)
+        (t 7))))
+
+  ;; READ into an n-byte buffer: the reply, which is the length of the delivered response or a negative code.
+  (def- read-cmd ((st int) (ctx int) (s int) (n int)) -> int !ffi
+    (let ((len (ffi-read-i64 s 8)) (dst (c-cmd-ptr ctx)))
+      (cond
+        ((not (= (ffi-read-i64 st 32) 0)) (ffi-write-i64 st 32 0) (ffi-read-i64 st 40))
+        ((= (ffi-read-i64 s 16) 0) (abi-const "ADM_ABI_ERR_NO_RESP"))
+        ((< n len) (- 0 len))
+        (t (if (= dst 0) nil (tf/mem-copy dst (ffi-read-ptr s 0) (tf/read-size-bounded (ffi-ptr-add s 8) 131072)))
+           (ffi-write-i64 s 16 0)
+           len))))
+
+  ;; ---- The callers ----
+
+  ;; A caller (32 bytes): 0 database, 8 its 24-byte request, 16 the tag of its replies, 24 set to 1 after 256 correct replies.
+  ;; With that many, ThreadSanitizer sees a reply that is posted without its lock in nearly every run.
+  (def- caller-main ((a int)) -> i64 !ffi
+    (let* ((resp (tf/xalloc-dirty 256)) (rl (tf/xalloc 8)) (ok (calls-ok a resp rl 256)))
+      (tf/xfree rl) (tf/xfree resp)
+      (ffi-write-i64 a 24 (if ok 1 0))
+      0))
+
+  ;; Runs rem calls; true iff each got a valid response with the tag of this caller.
+  (def- calls-ok ((a int) (resp int) (rl int) (rem i64)) -> bool !ffi
+    (or (fx= rem 0)
+        (and (progn (ffi-write-i64 rl 0 0) (fx= (c-exec (ffi-read-ptr a 0) (ffi-read-ptr a 8) 24 resp 256 rl) 0))
+             (let ((n (tf/read-size-bounded rl 256))) (and (fx>= n 69) (tf/admr-ok-status resp n)))
+             (fx= (ffi-read-u8 resp 21) (ffi-read-i64 a 16))
+             (calls-ok a resp rl (fx- rem 1)))))
+
+  ;; Runs one caller per (database . request) of xs at once. Tags count up from tag; true iff every reply was that of its caller.
+  (def run-mt4 ((xs (list (pair int int))) (tag i64)) -> bool !ffi
+    (let ((n (len xs)) (a (tf/xalloc (fx* 32 (len xs)))))
+      (start-callers a 0 xs tag)
+      (let ((ok (finish-callers a 0 n t))) (tf/xfree a) ok)))
+
+  ;; Starts one caller for each of xs, counted from i.
+  (def- start-callers ((a int) (i i64) (xs (list (pair int int))) (tag i64)) -> i64 !ffi
+    (if (null xs)
+      0
+      (let ((p (ffi-ptr-add a (fx* 32 i))))
+        (ffi-write-ptr p 0 (car (car xs))) (ffi-write-ptr p 8 (cdr (car xs))) (ffi-write-i64 p 16 (fx+ tag i))
+        (th/job-start (tf/word 0) (fx+ i (engines)) 2 p)
+        (start-callers a (fx+ i 1) (cdr xs) tag))))
+
+  ;; Joins the callers i to n - 1; true iff ok and all of their replies were right.
+  (def- finish-callers ((a int) (i i64) (n i64) (ok bool)) -> bool !ffi
+    (if (fx= i n)
+      ok
+      (let ((done (th/job-finish (tf/word 0) (fx+ i (engines)))))
+        (finish-callers a (fx+ i 1) n (and ok done (= (ffi-read-i64 a (fx+ 24 (fx* 32 i))) 1))))))
+
+  ;; The two jobs: 1 engine, 2 caller.
+  (def- jobs ((job i64) (arg int)) -> i64 (!io !ffi !try) (if (fx= job 1) (engine-main arg) (caller-main arg)))
+
+  ;; Body of all threads.
+  (def- thread-main ((cell int)) -> i64 (!io !ffi !try) (th/serve cell jobs))
+
+  ;; Counts a durability-lost report in rec: 0 calls, 8 first and 16 last lost LSN of the latest one.
+  (def- on-lost ((rec int) (from int) (to int)) -> i64 !ffi
+    (tf/will-write rec 24 8)
+    (ffi-write-u64 rec 0 (+ (ffi-read-u64 rec 0) 1)) (ffi-write-u64 rec 8 from) (ffi-write-u64 rec 16 to) 0)
+
+  ;; Makes db report lost LSNs to rec3, which must live as long as db.
+  (def watch-lost! ((db int) (rec3 int)) -> i64 !ffi
+    (c-lost-cb db (ffi-callback on-lost ((rec c-ptr) (from u64) (to u64)) -> void) rec3)))

@@ -4,6 +4,7 @@
 
 (module c_core_int_search_full
   (import adm_test_ffi :as tf)
+  (import c_core_int_threads :as thr)
   (import c_core_int_helpers :as h)
   (export run-search-deferred-admf-test run-search-tests run-full-tests)
 
@@ -28,7 +29,6 @@
   (extern-c c-db-rresp "adm_db_read_response" ((db c-ptr) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
   (extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
   (extern-c c-db-destroy "adm_db_destroy" ((sh c-ptr) (nm c-str)) -> i32)
-  (extern-c c-conc-rd "int_run_concurrent_readers" ((db c-ptr) (req c-ptr) (rlen u64) (iters i32)) -> i32)
 
   ;; Generate 8 random salt bytes from adm_shell_random_bytes.
   (def- rand-salt8 ((chk int) (lbl str)) -> str (!io !ffi)
@@ -355,7 +355,7 @@
       (tf/xfree resp) (tf/xfree rlen) (tf/xfree odb) (tf/xfree ow) (tf/xfree od) 0))
 
   ;; Test undersized pump recovery, duplicate-key status=911 drain, and concurrent per-handle readers.
-  (def- full-test-pump-and-concurrency ((chk int) (db int) (resp int) (rcap i64)) -> i64 (!io !ffi)
+  (def- full-test-pump-and-concurrency ((chk int) (db int) (resp int) (rcap i64)) -> i64 (!io !ffi !try !actors)
     (let* ((tiny (tf/xalloc 4)) (rlen (tf/xalloc 8)) (nl (tf/xalloc 8)) (nl2 (tf/xalloc 8))
            (pl (tf/xalloc 8)) (dn (tf/xalloc 8)) (nn (tf/xalloc 8))
            (w30 (h/build-write-3col-rows (list (vec 30 "small-buffer-pump-recovery" 30)) 104857600)) (p30 (tf/xalloc-bytes w30))
@@ -388,7 +388,7 @@
         (tf/chk-ok chk (cdr f30) "full: pk=30 committed once and readable"))
       (let* ((creq (tf/finish-admq 18 (strbuf-to-str (tf/mv-int! (tf/mv-int! (tf/mv-list! (strbuf-new 32) 2) 1) 10))))
              (creqp (tf/xalloc-bytes creq)))
-        (tf/chk-ok chk (fx= (c-conc-rd db creqp (len creq) 12) 0) "full: concurrent per-handle ops had 0 errors")
+        (tf/chk-ok chk (= (thr/run-readers db creqp (len creq) 12) 0) "full: concurrent per-handle ops had 0 errors")
         (tf/xfree creqp))
       (tf/xfree tiny) (tf/xfree rlen) (tf/xfree nl) (tf/xfree nl2)
       (tf/xfree pl) (tf/xfree dn) (tf/xfree nn) (tf/xfree p30) (tf/xfree p31) 0))
@@ -401,7 +401,7 @@
       (h/exec-ok db 70 (strbuf-to-str b2) resp 262144 rlen)))
 
   ;; Run Profile 3 (full) E2E suite: search + vector sidecar + ADMH v1 bit-exact reopen + concurrency.
-  (def run-full-tests ((chk int) (sh int)) -> i64 (!io !ffi)
+  (def run-full-tests ((chk int) (sh int)) -> i64 (!io !ffi !try !actors)
     (let* ((resp (tf/xalloc 262144)) (rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
            (salt (rand-salt8 chk "full: random salt"))
            (cm (h/build-create-3col-table "items" salt)) (cp (tf/xalloc-bytes cm)))

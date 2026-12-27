@@ -1,0 +1,131 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/c_core/adm_abi_check.aln -- Compile-only check of adm_abi.aln against the C headers, run by c_core_test.aln.
+;;;
+;;;   build/alien-run --lib-dir lib tests/db_mobile/c_core/adm_abi_check.aln <core-dir> <cc> ...
+;;;
+;;; Turns every table number into one C11 static assertion and pipes the result to each <cc> -fsyntax-only -Werror. Controls then
+;;; change every number, one row at a time in the source, and each compiler must report each changed row by name.
+
+(import sh :as sh)
+(import str :as s)
+(import adm_abi :only (abi-table))
+
+;; The hosts of a triple, in its order.
+(def- hosts () -> (list str)
+  '("defined(__linux__) && defined(__x86_64__)" "defined(__linux__) && defined(__aarch64__)" "defined(__APPLE__)"))
+
+;; One assertion named after its row: C expression, operator, value.
+(def- assertion ((name str) (expr str) (op str) (v any)) -> str
+  (cat "_Static_assert((long long)(" expr ")" op (str v) ", \"row " name "\");\n"))
+
+;; The assertion for each host of triple vs, or the one that all hosts share.
+(def- assertions ((name str) (expr str) (op str) (v any)) -> str
+  (if (pairp v) (per-host name expr op v (hosts)) (assertion name expr op v)))
+
+;; The same for the hosts hs that remain, one value of vs each; nil has no assertion.
+(def- per-host ((name str) (expr str) (op str) (vs any) (hs (list str))) -> str
+  (if (null hs)
+    ""
+    (cat (if (null (car vs)) "" (cat "#if " (car hs) "\n" (assertion name expr op (car vs)) "#endif\n"))
+         (per-host name expr op (cdr vs) (cdr hs)))))
+
+;; The assertions of the members ms of struct st: offset, then size.
+(def- member-lines ((st str) (ms (list any))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car (car ms))) (name (cat st "." m)))
+      (cat (assertions name (cat "offsetof(" st ", " m ")") "==" (nth 1 (car ms)))
+           (assertions (cat "sizeof " name) (cat "sizeof(((" st " *)0)->" m ")") "==" (nth 2 (car ms)))
+           (member-lines st (cdr ms))))))
+
+;; The assertions of the struct rows and of the constant rows.
+(def- struct-lines ((rs (list any))) -> str
+  (if (null rs)
+    ""
+    (let ((st (car (car rs))))
+      (cat (assertions (cat "sizeof " st) (cat "sizeof(" st ")") "==" (nth 1 (car rs))) (member-lines st (cddr (car rs)))
+           (struct-lines (cdr rs))))))
+
+;; The assertions of the constant rows: equality, or an upper bound for a row that ends in <=.
+(def- const-lines ((rs (list any))) -> str
+  (if (null rs)
+    ""
+    (let ((r (car rs)))
+      (cat (assertions (car r) (car r) (if (null (cddr r)) "==" "<=") (nth 1 r)) (const-lines (cdr rs))))))
+
+;; The translation unit of the table. The product header comes first, so it must also compile on its own.
+(def- source ((tb any)) -> str
+  (cat "#include \"adm_core.h\"\n#include <dirent.h>\n#include <errno.h>\n#include <fcntl.h>\n#include <poll.h>\n#include <signal.h>\n"
+       "#include <sys/file.h>\n#include <sys/stat.h>\n#include <sys/utsname.h>\n#include <sys/wait.h>\n#include <time.h>\n#include <unistd.h>\n"
+       (struct-lines (nth 0 tb)) (const-lines (nth 1 tb))))
+
+;; Compiles src with cc; returns #(status stdout stderr). No error limit, so that the controls see every report.
+(def- compile-src ((cc str) (dir str) (src str)) -> any !exec
+  (sh/exec-cmd (list cc "-std=c11" "-D_GNU_SOURCE" "-Wall" "-Wextra" "-Werror" (cat "-I" dir)
+                     (if (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang") "-ferror-limit=0" "-fmax-errors=0")
+                     "-fsyntax-only" "-x" "c" "-") src))
+
+;; Table number v changed: a value that an exact row and a <= row must both reject.
+(def- drift ((v any) (up bool)) -> any
+  (cond ((null v) nil) ((pairp v) (cons (drift (car v) up) (if (null (cdr v)) nil (drift (cdr v) up)))) (up (+ v 1)) (t (- v 1024))))
+
+;; The member rows ms with every offset and size changed.
+(def- drift-members ((ms (list any))) -> (list any)
+  (if (null ms) nil (cons (list (car (car ms)) (drift (nth 1 (car ms)) t) (drift (nth 2 (car ms)) t)) (drift-members (cdr ms)))))
+
+;; The struct rows rs with every number changed.
+(def- drift-structs ((rs (list any))) -> (list any)
+  (if (null rs)
+    nil
+    (cons (cons (car (car rs)) (cons (drift (nth 1 (car rs)) t) (drift-members (cddr (car rs))))) (drift-structs (cdr rs)))))
+
+;; The constant rows rs with every value changed; a <= row gets a bound of 1.
+(def- drift-consts ((rs (list any))) -> (list any)
+  (if (null rs)
+    nil
+    (let ((r (car rs)))
+      (cons (cons (car r) (cons (if (null (cddr r)) (drift (nth 1 r) t) 1) (cddr r))) (drift-consts (cdr rs))))))
+
+;; Number of times that needle occurs in hay from i on, plus n.
+(def- count-of ((hay str) (needle str) (i i64) (n i64)) -> i64
+  (let ((k (string-find hay needle i))) (if (fx< k 0) n (count-of hay needle (fx+ k (len needle)) (fx+ n 1)))))
+
+;; Number of assertions of the changed source that err, the compiler's output, does not report by name. host is text that only
+;; this host's condition contains; the lines of the other hosts are preprocessed away.
+(def- missed ((lines (list str)) (err str) (host str) (skip bool) (n i64)) -> i64 !io
+  (if (null lines)
+    n
+    (let ((l (car lines)))
+      (cond
+        ((s/starts-with l "#if ") (missed (cdr lines) err host (not (s/contains l host)) n))
+        ((equal l "#endif") (missed (cdr lines) err host nil n))
+        ((or skip (not (s/starts-with l "_Static_assert("))) (missed (cdr lines) err host skip n))
+        (t
+         (let* ((k (string-find l "\"row " 0)) (tag (sub l (fx+ k 1) (fx- (len l) 3))) (hit (or (s/contains err (cat tag "\n")) (s/contains err (cat tag "\"")))))
+           (if hit nil (print (cat "[FAIL] a changed " tag " is accepted")))
+           (missed (cdr lines) err host skip (if hit n (fx+ n 1)))))))))
+
+;; Text that only this host's condition contains.
+(def- this-host () -> str !exec
+  (let ((u (at (sh/exec-cmd (list "uname" "-sm") "") 1)))
+    (cond ((s/contains u "Darwin") "__APPLE__") ((s/contains u "x86_64") "__x86_64__") (t "__aarch64__"))))
+
+;; Checks every compiler; returns the number of failures.
+(def- check-all ((dir str) (ccs (list str)) (tb any) (bad i64)) -> i64 (!io !exec)
+  (if (null ccs)
+    bad
+    (let* ((cc (car ccs)) (src (source tb)) (r (compile-src cc dir src)) (ok (fx= (at r 0) 0))
+           (dsrc (source (list (drift-structs (nth 0 tb)) (drift-consts (nth 1 tb))))) (d (compile-src cc dir dsrc))
+           (m (if ok (missed (s/split-lines dsrc) (cat (at d 2) "\n") (this-host) nil 0) 1)))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "the Alien ABI table matches adm_core.h and the system headers (" cc ", "
+                  (str (count-of src "_Static_assert(" 0 0)) " assertions)" (if ok "" (cat "\n" (at r 2)))))
+      (if (fx= m 0) (print (cat "[PASS] every changed row is rejected (" cc ")")) nil)
+      (check-all dir (cdr ccs) tb (fx+ bad (fx+ (if ok 0 1) m))))))
+
+;; Entry: exits 0 iff every compiler accepts the table and rejects every changed row.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let ((av (cdr (sys-argv))))
+    (cond
+      ((or (null av) (null (cdr av))) (print-err "usage: adm_abi_check.aln <core-dir> <cc> ...") 2)
+      ((fx= (check-all (car av) (cdr av) (abi-table) 0) 0) 0)
+      (t 1))))

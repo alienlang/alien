@@ -1865,7 +1865,6 @@
           "#include <stdio.h>" "#include <stdlib.h>" "#include <string.h>"
           "#include <sys/wait.h>" "#include <unistd.h>"
           "extern int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size);"
-          "extern void adm_t_fuzz_set_force_fail(int v);"
           (:fn "static int expect_sigabrt(void (*fn)(void))"
             "fflush(NULL); pid_t p = fork(); if (p < 0) return 0; if (p == 0) { fn(); _exit(42); }"
             "int st = 0; pid_t r; do { r = waitpid(p, &st, 0); } while (r < 0 && errno == EINTR);"
@@ -1873,7 +1872,7 @@
           "static void case_fail_arg(void) { (void)LLVMFuzzerTestOneInput(NULL, 1u); }"
           (:fn "static void case_fail_oracle(void)"
             "static const uint8_t b[] = \"ADMN\";"
-            "adm_t_fuzz_set_force_fail(1); (void)LLVMFuzzerTestOneInput(b, 4u);")
+            "setenv(\"ADM_FUZZ_FORCE_FAIL\", \"1\", 1); (void)LLVMFuzzerTestOneInput(b, 4u);")
           (:fn "int main(void)"
             "static const uint8_t s1[] = \"ADMN\", s2[] = \"24 1 8:1 / / rw - ext4 /dev/sda1 rw\\n\";"
             "uint8_t *big = (uint8_t *)calloc(1u, 1048577u);" (:req 1 "big")
@@ -1896,6 +1895,61 @@
               (progn (print (cat "[PASS] c_hostile_fuzz_libfuzzer_smoke"
                                  " (normal=0, >1MiB=0, invalid-arg=SIGABRT, oracle-fail=SIGABRT)")) 0)
               (progn (print-err (cat "[FAIL] libfuzzer smoke rc=" (str (at rr 0)) " " (at rr 2))) 1))))))))
+
+;; Link each suite of plants, #(suite kind report), with objs and fault kind of planted_memory.c, run it under the command prefix
+;; pre and require it to fail with that report, or to pass for kind 0, which plants nothing; returns the number of wrong results.
+(def- run-plants ((wd str) (link (list str)) (objs (list str)) (pre (list str)) (plants (list (vec any))) (bad i64)) -> i64 (!io !fs-ro !exec)
+  (if (null plants)
+    bad
+    (let* ((unit (at (car plants) 0)) (kind (str (at (car plants) 1))) (report (at (car plants) 2)) (exe (sh/path-join wd (cat "planted_" unit kind)))
+           (rc (sh/exec-cmd (append link (cons (cat "-DADM_PLANT=" kind) (cons (sh/path-join wd (cat unit ".o")) (append objs (list "-pthread" "-lm" "-o" exe))))) ""))
+           (ran (fx= (at rc 0) 0))
+           (env (list (cons "ASAN_OPTIONS" "halt_on_error=1:abort_on_error=1:detect_stack_use_after_return=1") (cons "TMPDIR" wd)))
+           (rr (if ran (sh/exec-env env (append pre (list exe)) nil) rc))
+           (seen (and ran (if (equal kind "0") (fx= (at rr 0) 0) (not (fx= (at rr 0) 0))) (s/contains (cat (at rr 1) (at rr 2)) report))))
+      (if seen nil (print-err (cat "[FAIL] " unit " with planted fault " kind ", expected " report ": rc=" (str (at rr 0)) " " (at rr 1) (at rr 2))))
+      (run-plants wd link objs pre (cdr plants) (if seen bad (fx+ bad 1))))))
+
+;; Build the C side of both suites with use-cc and the sanitizer flags san-fl, and run the plants on it; tag names the objects.
+(def- run-planted-build ((root str) (wd str) (use-cc str) (san-fl (list str)) (hc-obj str) (tag str) (pre (list str)) (plants (list (vec any)))) -> i64
+      (!io !fs-ro !exec)
+  (let* ((base (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") (cons "-DADM_NO_NATIVE_ENGINE" san-fl)))
+         (srcs (list "ext/db_mobile/core/adm_store_posix.c" "ext/db_mobile/core/adm_core.c" "tests/db_mobile/c_core/adm_test_posix_shim.c"
+                     "tests/db_mobile/c_core/c_store_wrap_shim.c" "tests/db_mobile/c_core/c_store_conformance_shim.c"))
+         (objs (shared-c-objs wd tag base (append (map-root-paths root srcs nil) (cons hc-obj (leaf-objs wd))) nil))
+         (link (append base (list "-Wl,--wrap=adm_host_cmd_ptr" "-Wl,--wrap=adm_host_wait_cmd" "-Wl,--wrap=adm_db_set_durability_lost_cb"
+                                  "-Wl,--wrap=adm_wrap_hooks" "-Wl,--wrap=fstatat" "-Wl,--wrap=syscall" "-Wl,--wrap=pread"
+                                  (sh/path-join root "tests/db_mobile/c_core/planted_memory.c")))))
+    (if (null objs) 1 (run-plants wd link objs pre plants 0))))
+
+;; The Alien fakes use memory that the engine lends them, but Alien code is not instrumented: prove that ASan, Memcheck and the
+;; alignment check see the faults of planted_memory.c.
+(def- run-planted-memory-check ((root str) (wd str) (cc str) (hc-obj str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((san (probe-san cc nil)) (vg (sh/sys-which "valgrind")) (conf "c_store_conformance_test") (wrap "c_store_wrap_test")
+         (dead "AddressSanitizer: stack-use-after-return") (freed "AddressSanitizer: heap-use-after-free") (short "AddressSanitizer: heap-buffer-overflow")
+         (asan-bad (if (at san 3)
+                     (run-planted-build root wd (at san 0) (at san 1) hc-obj "planted_asan" nil
+                                        (list (vec conf 1 dead) (vec conf 2 freed) (vec conf 3 short) (vec wrap 1 dead) (vec wrap 2 freed) (vec wrap 3 short)))
+                     (progn (print "[SKIP] planted ASan faults: no compiler with ASan found") 0)))
+         (plain-bad (run-planted-build root wd cc nil hc-obj "planted_plain" nil (list (vec conf 5 "[FAIL] misaligned pointer"))))
+         (vg-bad (if (null vg)
+                   (progn (print "[SKIP] planted Memcheck fault: valgrind not found") 0)
+                   (run-planted-build root wd cc nil hc-obj "planted_plain" (list vg "-q" "--error-exitcode=99" "--exit-on-first-error=yes")
+                                      (list (vec conf 0 "[PASS]") (vec conf 4 "uninitialised value"))))))
+    (if (fx= (fx+ asan-bad (fx+ plain-bad vg-bad)) 0)
+      (print (cat "[PASS] planted memory faults in the Alien fakes are reported (ASan " (if (at san 3) "6/6" "skipped") ", alignment 1/1, Memcheck "
+                  (if (null vg) "skipped)" "1/1)")))
+      nil)
+    (fx+ asan-bad (fx+ plain-bad vg-bad))))
+
+;; Check the Alien ABI table of the suites against the C headers with cc and with the sanitizing compiler.
+(def- run-abi-check ((root str) (cc str)) -> i64 (!io !fs-ro !exec)
+  (let* ((san-cc (at (probe-san cc t) 0)) (dir (sh/path-join root "tests/db_mobile/c_core"))
+         (r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                       (sh/path-join dir "adm_abi_check.aln") (sh/path-join root "ext/db_mobile/core") cc)
+                                 (if (equal san-cc cc) nil (list san-cc))) "")))
+    (print (s/rstrip-nl (at r 1)))
+    (if (fx= (at r 0) 0) 0 (progn (print-err (cat "[FAIL] adm_abi_check: " (at r 2))) 1))))
 
 ;; Run a table of #(name linux-only srcs-rel extra-defs extra-link) C11 no-engine unit suites.
 (def- run-c-unit-specs ((root str) (wd str) (cc str) (hc-obj str) (os str)
@@ -1943,6 +1997,7 @@
                  (r3 (if (null hc-obj)
                        1
                        (run-steps
+                         (run-abi-check root cc)
                          (run-leaf-s-6target-check root wd cc)
                          (cs/run-core-s-name-check root wd cc hc-obj)
                          (cs/run-core-s-walk-checks root wd cc (native/host-alien-target))
@@ -1950,6 +2005,9 @@
                          (run-hc-crc32c-check root wd cc hc-obj)
                          (run-wave5a-store-check root wd cc hc-obj)
                          (run-c-unit-specs root wd cc hc-obj os-name units)
+                         (if (equal os-name "Linux")
+                           (run-planted-memory-check root wd cc hc-obj)
+                           (progn (print "[SKIP] planted memory faults: Linux ELF --wrap unavailable") 0))
                          (run-libfuzzer-smoke root wd cc hc-obj)
                          (run-integration root wd cc hc-obj)))))
             (sh/rm-rf wd)

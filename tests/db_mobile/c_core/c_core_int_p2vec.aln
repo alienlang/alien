@@ -3,6 +3,7 @@
 
 (module c_core_int_p2vec
   (import adm_test_ffi :as tf)
+  (import c_core_int_threads :as thr)
   (import c_core_int_helpers :as h)
   (export run-p2vec-serve-loop-child run-r2-p2-vector-host-tests)
 
@@ -42,8 +43,6 @@
             ((h c-ptr) (p c-str) (op bool) (rfds u32) (opfd c-ptr) (ol c-ptr) (lcap u64)) -> i32)
   (extern-c c-st-vcommit "adm_store_vec_export_commit" ((pfd i32) (lf c-str) (d c-ptr) (n u64)) -> i32)
   (extern-c c-srv-ops "int_serve_loop_ops" () -> c-ptr)
-  (extern-c c-v-race "int_run_p2vec_race"
-            ((db c-ptr) (p c-str) (r27 c-ptr) (r27n u64) (out2 c-ptr)) -> i32)
 
   ;; Seed 2 rows, optional search def, and 2-vector HNSW shard on sid=2.
   (def- p2vec-seed-vec2 ((chk int) (db int) (resp int) (rcap i64) (with-search bool) (pfx str)) -> i64 (!io !ffi)
@@ -176,7 +175,7 @@
                      "p2vec: import beneath 0111 traverse-only ancestor SUCCEEDS")
           (tf/chk-ok chk (fx= (c-vec-drp db 6) 0) "p2vec: drop sid=6 after 0111 test")
           (tf/chk-ok chk (fx= (c-chmod ad 448) 0) "p2vec: restore ancestor 0700")))
-      (let* ((sth (c-db-sth db)) (efd-off (tf/offsetof-ed-fd)) (sav (ffi-read-i32 sth efd-off)))
+      (let* ((sth (c-db-sth db)) (efd-off (tf/offsetof-ed-fd)) (sav (tf/handle-ed-fd sth)))
         (ffi-write-i32 sth efd-off -1) (ffi-write-i32 opfd 0 -1)
         (tf/chk-ok chk (fx= (c-st-vsplit sth (cat ed-dir "/manifest.0") t 3 opfd oleaf 64) -1)
                    "p2vec: ed_fd < 0 still rejects <edition_dir> via pinned (st_dev, st_ino) on Linux")
@@ -207,11 +206,11 @@
 
   ;; Run 6 iterations of barrier-synchronized reopen vs raw act=27 short-buffer race.
   (def- p2vec-race-loop ((chk int) (db int) (exp-path str) (m27p int) (m27n i64) (m-pre i64)
-                        (iter i64) (resp int) (rcap i64) (out2 int) (dlen int)) -> i64 (!io !ffi)
+                        (iter i64) (resp int) (rcap i64) (out2 int) (dlen int)) -> i64 (!io !ffi !try !actors)
     (if (fx>= iter 6)
       0
       (progn
-        (tf/chk-ok chk (fx= (c-v-race db exp-path m27p m27n out2) 1) "p2vec: spawn barrier race threads")
+        (tf/chk-ok chk (thr/run-p2vec-race db exp-path m27p m27n out2) "p2vec: spawn barrier race threads")
         (let ((rro (ffi-read-i32 out2 0)) (rraw (ffi-read-i32 out2 4)))
           (if (fx= rraw -11) (c-db-rresp db resp rcap dlen) 0)
           (tf/chk-ok chk (or (and (fx= rro 0) (fx= rraw -1))
@@ -244,7 +243,7 @@
 
   ;; Test barrier race, vec_staging orphan sweep, read-only handle guards, and mmap_override=2 heap fallback.
   (def- p2vec-test-race-and-ro-heap ((chk int) (sh int) (db int) (ed-dir str) (exp-path str)
-                                     (flt-off i64) (resp int) (rcap i64)) -> i64 (!io !ffi)
+                                     (flt-off i64) (resp int) (rcap i64)) -> i64 (!io !ffi !try !actors)
     (let* ((rsh (tf/xalloc 4)) (rlv (tf/xalloc 8)) (lc (tf/xalloc 8)) (sc (tf/xalloc 8))
            (out2 (tf/xalloc 8)) (dlen (tf/xalloc 8)) (rlen (tf/xalloc 8))
            (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4)) (onom (tf/xalloc 24))
@@ -300,7 +299,7 @@
         (check-blocked-vec-acts chk db (cdr xs) resp rlen))))
 
   ;; Run full R2 P2 vector host integration suite on Profile 3 shell sh.
-  (def run-r2-p2-vector-host-tests ((chk int) (sh int) (root str) (tmpdir str) (flt-off i64)) -> i64 (!io !fs-ro !ffi !try)
+  (def run-r2-p2-vector-host-tests ((chk int) (sh int) (root str) (tmpdir str) (flt-off i64)) -> i64 (!io !fs-ro !ffi !try !actors)
     (let* ((resp (tf/xalloc 262144)) (rlen (tf/xalloc 8)) (sb (tf/xalloc 8))
            (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
            (lc (tf/xalloc 8)) (sc (tf/xalloc 8)) (rsh (tf/xalloc 4)) (rlv (tf/xalloc 8))

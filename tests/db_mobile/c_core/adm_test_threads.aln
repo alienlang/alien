@@ -1,0 +1,181 @@
+;;; tests/db_mobile/c_core/adm_test_threads.aln -- Real threads for the native db_mobile suites, which are plain Alien programs.
+;;;
+;;; An ffi-callback of a program may run only on its main thread and on threads made by spawn. On a hosted target those are
+;;; pthreads with their own errno, stack and pthread_self(). The runtime joins one only when a later spawn finds it dead, and the
+;;; sanitizers reject a second join. So a process starts its threads once, gives them jobs, and joins them in threads-stop.
+;;;
+;;; All hand-offs use a pthread mutex, which orders memory for ThreadSanitizer too; Alien atomics are invisible to it.
+
+(module adm_test_threads
+  (import adm_test_ffi :as tf)
+  (import adm_abi :only (abi-const abi-get abi-set! abi-size))
+  (export cell-new cell-free cell-alive cell-lock cell-unlock cell-get cell-put! cell-add! cell-await cell-swap-when! cell-wait-change
+          cell-wait-5s threads-start threads-stop serve job-start job-finish service-start watch!)
+
+  (extern-c c-mu-init "pthread_mutex_init" ((m c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-mu-free "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+  (extern-c c-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c c-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c c-cv-init "pthread_cond_init" ((c c-ptr) (attr c-ptr)) -> i32)
+  (extern-c c-cv-free "pthread_cond_destroy" ((c c-ptr)) -> i32)
+  (extern-c c-cv-wait "pthread_cond_wait" ((c c-ptr) (m c-ptr)) -> i32)
+  (extern-c c-cv-all "pthread_cond_broadcast" ((c c-ptr)) -> i32)
+  (extern-c c-cv-timedwait "pthread_cond_timedwait" ((c c-ptr) (m c-ptr) (abstime c-ptr)) -> i32)
+  (extern-c c-gettime "clock_gettime" ((id i32) (ts c-ptr)) -> i32)
+  (extern-c c-self "pthread_self" () -> u64)
+  (extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+  (extern-c c-alarm "alarm" ((secs u32)) -> u32)
+  (extern-c c-abort "abort" () -> void)
+
+  ;; ---- Cells: a mutex, a condition variable at 64 and eight 64-bit words at 128. adm_abi.aln bounds the first two. ----
+
+  ;; Allocates a cell of zero words; aborts when the C library cannot make one.
+  (def cell-new () -> int !ffi
+    (let* ((c (tf/xalloc 192)) (ok (and (not (= c 0)) (fx= (c-mu-init c 0) 0) (fx= (c-cv-init (ffi-ptr-add c 64) 0) 0))))
+      (if ok nil (c-abort))
+      c))
+
+  ;; Frees a cell that no thread uses any more.
+  (def cell-free ((c int)) -> i64 !ffi (c-cv-free (ffi-ptr-add c 64)) (c-mu-free c) (tf/xfree c))
+
+  ;; For callbacks of the engine: ASan reports a call that comes after cell-free. The last word of a cell is never written.
+  (def cell-alive ((c int)) -> i64 !ffi (tf/will-read-field c (at-word 7) 8))
+
+  ;; Offset of word i.
+  (def- at-word ((i i64)) -> i64 (fx+ 128 (fx* 8 i)))
+
+  ;; Takes the mutex, for a step that spans several words.
+  (def cell-lock ((c int)) -> i64 !ffi (c-lock c))
+
+  ;; Releases the mutex and wakes every waiter, whose word may have changed.
+  (def cell-unlock ((c int)) -> i64 !ffi (c-cv-all (ffi-ptr-add c 64)) (c-unlock c))
+
+  ;; Word i of cell c.
+  (def cell-get ((c int) (i i64)) -> int !ffi (c-lock c) (let ((v (ffi-read-u64 c (at-word i)))) (c-unlock c) v))
+
+  ;; Stores v in word i and returns it.
+  (def cell-put! ((c int) (i i64) (v int)) -> int !ffi (cell-lock c) (ffi-write-u64 c (at-word i) v) (cell-unlock c) v)
+
+  ;; Adds n to word i and returns the sum.
+  (def cell-add! ((c int) (i i64) (n i64)) -> int !ffi
+    (cell-lock c)
+    (let ((v (+ (ffi-read-u64 c (at-word i)) n))) (ffi-write-u64 c (at-word i) v) (cell-unlock c) v))
+
+  ;; Waits, with the mutex held, until word i equals v (want t) or differs from v (want nil); returns the word.
+  (def cell-await ((c int) (i i64) (v int) (want bool)) -> int !ffi
+    (let* ((w (ffi-read-u64 c (at-word i))) (eq (= w v)))
+      (if (if want eq (not eq)) w (progn (c-cv-wait (ffi-ptr-add c 64) c) (cell-await c i v want)))))
+
+  ;; Waits without a limit until word i differs from v; returns it. For idle threads.
+  (def cell-wait-change ((c int) (i i64) (v int)) -> int !ffi (c-lock c) (let ((w (cell-await c i v nil))) (c-unlock c) w))
+
+  ;; Waits until word i is old and makes it new in one step, so that no other thread can write it in between.
+  (def cell-swap-when! ((c int) (i i64) (old int) (new int)) -> i64 !ffi
+    (cell-lock c) (cell-await c i old t) (ffi-write-u64 c (at-word i) new) (cell-unlock c))
+
+  ;; Waits like cell-await, but for 5 seconds at most, and takes the mutex itself; true iff the word got there. For every
+  ;; hand-off inside a test, so that a fault in the engine fails the test instead of hanging it.
+  (def cell-wait-5s ((c int) (i i64) (v int) (want bool)) -> bool !ffi
+    (let ((ts (tf/xalloc-dirty (abi-size "struct timespec"))))
+      (c-gettime (abi-const "CLOCK_REALTIME") ts)
+      (abi-set! "struct timespec" "tv_sec" ts (+ (abi-get "struct timespec" "tv_sec" ts) 5))
+      (c-lock c)
+      (let ((ok (await-until c i v want ts))) (c-unlock c) (tf/xfree ts) ok)))
+
+  ;; Waits until the word is there or the time ts has come, with the mutex held.
+  (def- await-until ((c int) (i i64) (v int) (want bool) (ts int)) -> bool !ffi
+    (cond
+      ((there-p c i v want) t)
+      ((fx= (c-cv-timedwait (ffi-ptr-add c 64) c ts) 0) (await-until c i v want ts))
+      (t (there-p c i v want))))
+
+  ;; True iff word i equals v (want t) or differs from v (want nil).
+  (def- there-p ((c int) (i i64) (v int) (want bool)) -> bool !ffi
+    (if (= (ffi-read-u64 c (at-word i)) v) want (not want)))
+
+  ;; ---- Threads: one cell each, with words 0 job (0: idle), 1 argument, 2 result (1: the job returned), 3 pthread_t. ----
+
+  ;; The job that ends a thread.
+  (def- job-stop () -> i64 65535)
+
+  ;; Body of a thread: runs (jobs job argument) for every job of cell c until threads-stop. A job that raises has no result.
+  (def serve ((c int) (jobs (fn (i64 int) i64 (!io !ffi !try)))) -> i64 (!io !ffi !try)
+    (cell-put! c 3 (c-self))
+    (serve-next c jobs))
+
+  ;; Runs the next job. The result is stored before the thread turns idle, so that job-finish finds it.
+  (def- serve-next ((c int) (jobs (fn (i64 int) i64 (!io !ffi !try)))) -> i64 (!io !ffi !try)
+    (let ((job (cell-wait-change c 0 0)))
+      (if (= job (job-stop))
+        0
+        (let ((r (xa-try (lambda () -> i64 (funcall jobs (if (fixnump job) job 0) (cell-get c 1))))))
+          (if (eq (at r 0) 'ok) (cell-put! c 2 1) (print-err (cat "[FAIL] a suite thread raised: " (str (at r 1)))))
+          (cell-put! c 0 0)
+          (serve-next c jobs)))))
+
+  ;; Starts n threads that run body, a function which calls serve on its cell, unless this process has them already; returns
+  ;; the threads: a block, kept in word 0 of the suites, of n, the cell of the watchdog and the cells of the threads.
+  (def threads-start ((n i64) (body (fn (int) i64 (!io !ffi !try)))) -> int (!io !ffi !try !actors)
+    (let ((old (tf/word 0)))
+      (if (= old 0)
+        (let ((b (tf/xalloc (fx* 8 (fx+ n 2)))))
+          (ffi-write-i64 b 0 n) (ffi-write-ptr b 8 (cell-new))
+          (start-from b 0 n body)
+          (tf/set-word! 0 b))
+        old)))
+
+  ;; Starts the threads i to n - 1. A thread without a job counts as one whose last job returned.
+  (def- start-from ((b int) (i i64) (n i64) (body (fn (int) i64 (!io !ffi !try)))) -> i64 (!io !ffi !try !actors)
+    (if (fx= i n)
+      0
+      (let ((c (cell-new)))
+        (cell-put! c 2 1) (ffi-write-ptr b (fx+ 16 (fx* 8 i)) c)
+        (spawn body (list c))
+        (start-from b (fx+ i 1) n body))))
+
+  ;; The cell of thread i (from 0) of block b.
+  (def- thread ((b int) (i i64)) -> int !ffi (ffi-read-ptr b (fx+ 16 (fx* 8 i))))
+
+  ;; The watchdog of all threads. Word 0 of its cell counts what is in progress: jobs, serve loops of the mock engine and
+  ;; threads-stop. While there is anything, SIGALRM ends the process 60 seconds after the last call, so a deadlock fails the test
+  ;; well before the time limits of its runners (120 and 300 seconds). d is 1 to begin, 0 to report progress and -1 to end.
+  (def watch! ((d i64)) -> i64 !ffi
+    (let ((c (ffi-read-ptr (tf/word 0) 8)))
+      (cell-lock c)
+      (let ((n (+ (ffi-read-u64 c (at-word 0)) d))) (ffi-write-u64 c (at-word 0) n) (c-alarm (if (= n 0) 0 60)))
+      (cell-unlock c)))
+
+  ;; Ends and joins the threads of this process, if it has any, once they are idle; true iff the last job of each returned.
+  (def threads-stop () -> bool !ffi
+    (let ((b (tf/word 0)))
+      (if (= b 0)
+        t
+        (progn
+          (watch! 1)
+          (let ((ok (stop-from b 0 (ffi-read-i64 b 0) t)))
+            (watch! -1)
+            (cell-free (ffi-read-ptr b 8)) (tf/xfree b) (tf/set-word! 0 0)
+            ok)))))
+
+  ;; Ends the threads i to n - 1; ok is the verdict on those before.
+  (def- stop-from ((b int) (i i64) (n int) (ok bool)) -> bool !ffi
+    (if (= i n)
+      ok
+      (let* ((c (thread b i)) (th (cell-wait-change c 3 0)))
+        (cell-swap-when! c 0 0 (job-stop))
+        (c-join th 0)
+        (let ((returned (= (cell-get c 2) 1))) (cell-free c) (stop-from b (fx+ i 1) n (and ok returned))))))
+
+  ;; Gives job (> 0) with argument arg to the idle thread i. The watchdog runs until job-finish.
+  (def job-start ((b int) (i i64) (job i64) (arg int)) -> i64 !ffi (watch! 1) (service-start b i job arg))
+
+  ;; The same for a job that lasts until threads-stop and calls watch! itself while it has work.
+  (def service-start ((b int) (i i64) (job i64) (arg int)) -> i64 !ffi
+    (let ((c (thread b i))) (cell-put! c 1 arg) (cell-put! c 2 0) (cell-put! c 0 job) 0))
+
+  ;; Waits for the job of thread i; true iff it returned.
+  (def job-finish ((b int) (i i64)) -> bool !ffi
+    (let ((c (thread b i)))
+      (c-lock c) (cell-await c 0 0 t) (c-unlock c)
+      (watch! -1)
+      (= (cell-get c 2) 1))))

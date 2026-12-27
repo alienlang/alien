@@ -3,6 +3,7 @@
 
 (module c_core_int_core
   (import adm_test_ffi :as tf)
+  (import c_core_int_threads :as thr)
   (import c_core_int_helpers :as h)
   (export run-core-tests run-r2-mmap-tests run-r2-p2-adms-v2-tests)
 
@@ -51,11 +52,6 @@
   (extern-c c-va-cap "int_ext_set_va_cap" ((cap u64)) -> i32)
   (extern-c c-madv-rst "adm_test_reset_madv_counts" () -> void)
   (extern-c c-madv-get "adm_test_get_madv_counts" ((n c-ptr) (r c-ptr) (w c-ptr)) -> void)
-  (extern-c c-dur-fence "int_run_dur_fence" ((sh c-ptr) (db c-ptr) (orc c-ptr)) -> i32)
-  (extern-c c-busy-race "int_run_busy_ckpt_race" ((db c-ptr) (out2 c-ptr)) -> i32)
-  (extern-c c-fork-flk "int_fork_flock_holder" ((root c-str) (tmp c-str) (nm c-str) (opid c-ptr)) -> i32)
-  (extern-c c-kill-flk "int_kill_and_wait_sigkill" ((pid i32)) -> i32)
-  (extern-c c-kill-st "int_kill_and_wait_selftest" ((pid i32) (okc c-ptr) (owc c-ptr)) -> i32)
 
   ;; Generate 8 random salt bytes from adm_shell_random_bytes.
   (def- rand-salt8 ((chk int) (lbl str)) -> str (!io !ffi)
@@ -120,7 +116,7 @@
            (cmsg (h/build-create-2col-table "items" "title" 0 nil 0 8388608 salt1))
            (cp (tf/xalloc-bytes cmsg))
            (rlen (tf/xalloc 8)) (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4))
-           (tiny (tf/xalloc 8)) (nlen (tf/xalloc 8)) (dlen (tf/xalloc 8)) (opid (tf/xalloc 4)))
+           (tiny (tf/xalloc 8)) (nlen (tf/xalloc 8)) (dlen (tf/xalloc 8)))
       (tf/chk-ok chk (fx= (c-db-create sh "real_e2e_db" 2 8388608 cp (len cmsg) resp rcap rlen) 0)
                  "public adm_db_create executes OP-CREATE + S4 storage")
       (tf/xfree cp)
@@ -158,23 +154,17 @@
         (tf/chk-ok chk (cdr f42) "row 42 survived close & public adm_db_open reopen")
         (check-direct-get-range-42 chk db resp rcap)
         (tf/chk-ok chk (fx= (c-db-close db) 0) "close reopened real_e2e_db"))
-      (let ((kc (tf/xalloc 4)) (wc (tf/xalloc 4)))
-        (tf/chk-ok chk (and (not (fx= (c-kill-st 0 kc wc) 0)) (fx= (ffi-read-i32 kc 0) 0) (fx= (ffi-read-i32 wc 0) 0))
-                   "sigkill guard rejects pid=0 without calling kill or waitpid")
-        (tf/chk-ok chk (and (not (fx= (c-kill-st -1 kc wc) 0)) (fx= (ffi-read-i32 kc 0) 0) (fx= (ffi-read-i32 wc 0) 0))
-                   "sigkill guard rejects pid=-1 without calling kill or waitpid")
-        (tf/xfree kc) (tf/xfree wc))
-      (ffi-write-i32 opid 0 -1)
-      (let* ((fok (fx= (c-fork-flk root tmpdir "real_e2e_db" opid) 1))
-             (cpid (ffi-read-i32 opid 0)))
-        (tf/chk-ok chk (and fok (fx> cpid 0)) "child acquired cross-process flock")
-        (if (and fok (fx> cpid 0))
+      (tf/chk-ok chk (thr/kill-guard-holds 0) "sigkill guard rejects pid=0 without calling kill or waitpid")
+      (tf/chk-ok chk (thr/kill-guard-holds -1) "sigkill guard rejects pid=-1 without calling kill or waitpid")
+      (let ((cpid (thr/fork-lock-holder root tmpdir "real_e2e_db")))
+        (tf/chk-ok chk (fx> cpid 0) "child acquired cross-process flock")
+        (if (fx> cpid 0)
           (progn
             (let ((ldb (tf/xalloc 8)))
               (tf/chk-ok chk (fx= (c-db-open sh "real_e2e_db" 1 ldb ow od) -5)
                          "cross-process flock blocks parent open with ADM_ERR_LOCKED")
               (tf/xfree ldb))
-            (tf/chk-ok chk (fx= (c-kill-flk cpid) 1) "child killed by SIGKILL"))
+            (tf/chk-ok chk (thr/kill-holder cpid) "child killed by SIGKILL"))
           nil))
       (tf/chk-ok chk (fx= (c-db-open sh "real_e2e_db" 1 odb ow od) 0) "parent opens & recovers after SIGKILL")
       (let ((db (ffi-read-ptr odb 0)))
@@ -183,7 +173,7 @@
       (tf/chk-ok chk (fx= (c-db-destroy sh "real_e2e_db") 0) "destroy real_e2e_db")
       (tf/chk-ok chk (fx= (c-db-open sh "real_e2e_db" 1 odb ow od) -3) "open after destroy -> NOT_FOUND")
       (tf/xfree rlen) (tf/xfree odb) (tf/xfree ow) (tf/xfree od)
-      (tf/xfree tiny) (tf/xfree nlen) (tf/xfree dlen) (tf/xfree opid) 0))
+      (tf/xfree tiny) (tf/xfree nlen) (tf/xfree dlen) 0))
 
   ;; Parse ADMR write response [pub_lsn, dur_frame, ...] and check exact expected values.
   (def- check-write-lsns ((resp int) (rlen i64) (want-pub i64) (want-dur i64)) -> bool !ffi
@@ -196,7 +186,7 @@
         (and (fx>= (cdr i2) 0) (= (car i1) want-pub) (= (car i2) want-dur)))))
 
   ;; Test NORMAL-mode pump, concurrent durability-lost callback quiescence fence, and NONE-mode 0-flush lifecycle.
-  (def- core-test-pump-and-none ((chk int) (sh int) (flt-off i64) (resp int) (rcap i64)) -> i64 (!io !ffi)
+  (def- core-test-pump-and-none ((chk int) (sh int) (flt-off i64) (resp int) (rcap i64)) -> i64 (!io !ffi !try !actors)
     (let* ((psalt (rand-salt8 chk "pump: random salt"))
            (cmsg (h/build-create-2col-ext "notes" "body" 0 0 nil 0 1 2 8388608 11 psalt))
            (cp (tf/xalloc-bytes cmsg))
@@ -230,9 +220,9 @@
         (tf/chk-ok chk (and (car f100) (cdr f100) (car f101) (cdr f101)) "pump: pk 100..101 survived checkpoint+reopen")
         (tf/chk-ok chk (fx= (c-db-write pdb p102 (len w102) 0 resp rcap rlen) 0) "fence: stage unflushed row 102")
         (tf/xfree p102)
-        (let ((fok (c-dur-fence sh pdb frc)))
+        (let ((fok (thr/run-dur-fence sh pdb frc)))
           (tf/chk-ok chk (fx= (ffi-read-i32 frc 0) -15) "fence: injected flush failure returns ADM_ERR_DURABILITY_LOST")
-          (tf/chk-ok chk (fx= fok 1) "fence: unreg blocked until callback exited (0 UAF)"))
+          (tf/chk-ok chk fok "fence: unreg blocked until callback exited (0 UAF)"))
         (tf/chk-ok chk (fx= (c-db-close pdb) 0) "pump: final close")
         (tf/chk-ok chk (fx= (c-db-destroy sh "pump_normal_db") 0) "pump: destroy normal db"))
       (let* ((nsalt (rand-salt8 chk "none: random salt"))
@@ -378,7 +368,7 @@
       (tf/xfree rlen) (tf/xfree oa) (tf/xfree ob) (tf/xfree ow) (tf/xfree od) 0))
 
   ;; Run all profile 1 (core) E2E tests.
-  (def run-core-tests ((chk int) (sh int) (root str) (tmpdir str) (flt-off i64)) -> i64 (!io !ffi)
+  (def run-core-tests ((chk int) (sh int) (root str) (tmpdir str) (flt-off i64)) -> i64 (!io !ffi !try !actors)
     (let ((resp (tf/xalloc 262144)))
       (core-test-basic-and-sigkill chk sh root tmpdir resp 262144)
       (core-test-pump-and-none chk sh flt-off resp 262144)
@@ -419,7 +409,7 @@
         (tf/chk-ok chk (fx>= (c-db-mapped db) 1) "R2: mapped checkpoint attaches replacement ADRS via ext-bytes")
         (tf/chk-ok chk (and (fx= (c-db-get db 1 7 pkb 1024 pkl) 0) (> (ffi-read-u64 pkl 0) 0))
                    "R2: same-handle point lookup succeeds immediately after mapped checkpoint rebase")
-        (let* ((sth (c-db-sth db)) (efd (if (= sth 0) -1 (ffi-read-i32 sth (tf/offsetof-ed-fd)))))
+        (let* ((sth (c-db-sth db)) (efd (if (= sth 0) -1 (tf/handle-ed-fd sth))))
           (if (fx>= efd 0)
             (progn
               (tf/chk-ok chk (fx= (c-symlinkat "seg-1-0.adms" efd "seg-99-0.adms") 0) "R2: create symlink fixture")
@@ -542,7 +532,7 @@
                (lrc (if (= sth 0) -1 (c-st-list sth fnames 64 fcnt)))
                (lseg (if (fx= lrc 0) (find-latest-seg fnames 0 (tf/read-size-bounded fcnt 64) "") "")))
           (tf/chk-ok chk (not (equal lseg "")) "P2: located latest ADMS v2 segment on disk")
-          (let ((fd (tf/fd-openat (ffi-read-i32 sth (tf/offsetof-ed-fd)) lseg (tf/flag-id 7) 0)))
+          (let ((fd (tf/fd-openat (tf/handle-ed-fd sth) lseg (tf/o-rdwr-nofollow) 0)))
             (tf/chk-ok chk (fx>= fd 0) "P2: open latest segment to inject mid-block bit flip")
             (if (fx>= fd 0)
               (progn
@@ -622,7 +612,7 @@
         (seed-v2-batches chk db (fx+ b0 100) pad resp rlen))))
 
   ;; Run R2 P2 ADMS v2 opts validation, busy race, madvise checks, heap lazy checkpoints, and readback/quarantine tests.
-  (def run-r2-p2-adms-v2-tests ((chk int) (sh int) (flt-off i64)) -> i64 (!io !ffi)
+  (def run-r2-p2-adms-v2-tests ((chk int) (sh int) (flt-off i64)) -> i64 (!io !ffi !try !actors)
     (let* ((resp (tf/xalloc 262144)) (pkb (tf/xalloc 2048)) (rgb (tf/xalloc 16384))
            (rlen (tf/xalloc 8)) (pkl (tf/xalloc 8)) (rgl (tf/xalloc 8)) (fl (tf/xalloc 8))
            (odb (tf/xalloc 8)) (ow (tf/xalloc 4)) (od (tf/xalloc 4)) (b2 (tf/xalloc 8))
@@ -652,7 +642,7 @@
         (tf/chk-ok chk (fx= (c-db-sfmt db 9) -1) "P2: adm_db_set_seg_format(9) fails bad arg")
         (seed-v2-batches chk db 1 (tf/repeat-byte 113 512) resp rlen)
         (tf/chk-ok chk (fx= (c-db-flush db fl) 0) "P2: flush before ADMS v2 checkpoint")
-        (tf/chk-ok chk (fx= (c-busy-race db b2) 1) "P2: spawn checkpoint thread")
+        (tf/chk-ok chk (thr/run-busy-ckpt db b2) "P2: spawn checkpoint thread")
         (tf/chk-ok chk (fx= (ffi-read-i32 b2 0) -20)
                    "P2: mid-flight adm_db_set_seg_format returns ADM_ERR_BUSY immediately before op_mu")
         (tf/chk-ok chk (fx= (ffi-read-i32 b2 4) 0) "P2: paused ADMS v2 checkpoint completed cleanly")

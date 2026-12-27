@@ -2,15 +2,19 @@
 ;;; for Pure-Alien native C-ABI tests under tests/db_mobile/.
 
 (module adm_test_ffi
-  (export xalloc xfree xalloc-cstr xalloc-bytes mem-copy mem-set mem-eq read-cstr write-cstr-at
-          str-contains str-starts-with str-ends-with bytes-of repeat-byte
-          host-sysname is-darwin-p is-linux-p flag-id o-rdonly-dir o-create-trunc-wr o-create-excl-wr o-wronly-cloexec
-          fd-open fd-open-mode fd-openat fd-close fd-write-all fcntl-cmd unlinkat-p count-open-fds
-          file-exists-p mkdir-700 rmdir-p unlink-p lstat-kind file-size is-reg-0600-nlink1 dev-maj-min
-          flip-byte-at write-slot-umask0 errno-is-wouldblock flock-try-ex waitpid-eintr read-dir-checked
-          rm-rf rm-rf-ok write-file-flags write-file-exact mktemp-dir find-ed-dir
+  (import adm_abi :only (abi-off abi-width abi-get abi-set! abi-size abi-const))
+  (export xalloc xalloc-dirty xfree xalloc-cstr xalloc-bytes mem-copy mem-set mem-eq will-read will-write will-read-field will-write-field read-cstr write-cstr-at
+          str-contains str-starts-with str-ends-with bytes-of repeat-byte word set-word! i64-of
+          host-sysname is-darwin-p is-linux-p clock-monotonic f-fullfsync errno eio enospc enoent eintr-p
+          o-rdonly o-rdonly-dir o-rdonly-nofollow o-rdwr-nofollow o-wronly o-wronly-append o-create-trunc-rdwr o-create-trunc
+          o-create-trunc-wr o-create-excl-wr
+          fd-open fd-open-mode fd-openat fd-close fd-write-all fd-is-dir fcntl-cmd unlinkat-p count-open-fds
+          file-exists-p mkdir-700 rmdir-p unlink-p lstat-kind file-size is-reg-0600-nlink1 dev-maj-min getenv
+          flip-byte-at write-slot-umask0 errno-is-wouldblock flock-try-ex waitpid-eintr kill-child killed-p exited-ok-p
+          dirent-name read-dir-checked rm-rf rm-rf-ok write-file-flags write-file-exact mktemp-dir find-ed-dir
           chk-new chk-free chk-inc chk-ok chk-checks chk-fails chk-skips chk-skip-inc
-          adm-crc32c adm-crc32c-update sizeof-store sizeof-store-handle find-faults-off offsetof-ed-fd handle-cached-m
+          adm-crc32c adm-crc32c-update sizeof-store sizeof-store-handle find-faults-off offsetof-ed-fd handle-ed-fd handle-cached-m
+          faults arm-fault! disarm-fault! fault-write fault-flush set-class! class-power
           store-root-ready handle-set-empty-ef-cache
           store-create-edition store-detect-class store-parse-mountinfo-class read-size-bounded
           make-valid-slot make-create-files build-ed-path
@@ -19,42 +23,42 @@
           cur-u8 cur-u32 cur-u64 cur-i64 cur-mv-list cur-mv-int cur-mv-bool cur-mv-str cur-mv-bytes cur-mv-null cur-mv-skip)
 
   (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
   (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-memmove "memmove" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c c-strnlen "strnlen" ((p c-ptr) (max u64)) -> u64)
   (extern-c c-memset "memset" ((dst c-ptr) (v i32) (n u64)) -> c-ptr)
   (extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
   (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
-  (extern-c c-t-open "adm_t_open" ((path c-str) (flags i32) (mode u32)) -> i32)
   (extern-c c-t-openat "adm_t_openat" ((dfd i32) (nm c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-t-errno "adm_t_errno" () -> c-ptr)
+  (extern-c c-t-dev-split "adm_t_dev_split" ((dev u64) (out2 c-ptr)) -> void)
+  (extern-c c-t-words "adm_t_words" () -> c-ptr)
   (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-abort "abort" () -> void)
   (extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
-  (extern-c c-t-fcntl "adm_t_fcntl_cmd" ((fd i32) (cmd i32)) -> i32)
-  (extern-c c-t-unlinkat "adm_t_unlinkat" ((dfd i32) (nm c-str) (is-dir i32)) -> i32)
-  (extern-c c-t-flag "adm_t_flag" ((id i32)) -> i32)
-  (extern-c c-t-lstat "adm_t_lstat_kind" ((p c-str) (osz c-ptr)) -> i32)
-  (extern-c c-t-opendir "adm_t_opendir" ((p c-str)) -> c-ptr)
-  (extern-c c-t-readdir "adm_t_readdir_next" ((dp c-ptr) (out c-ptr) (cap u64)) -> i32)
-  (extern-c c-t-closedir "adm_t_closedir" ((dp c-ptr)) -> i32)
-  (extern-c c-t-fsz "adm_t_file_size" ((p c-str)) -> i64)
-  (extern-c c-t-r600 "adm_t_is_reg_0600_nlink1" ((p c-str)) -> i32)
-  (extern-c c-t-devmm "adm_t_dev_maj_min" ((p c-str) (out2 c-ptr)) -> i32)
-  (extern-c c-t-flip "adm_t_flip_byte_at" ((p c-str) (off i64) (mask i32)) -> i32)
-  (extern-c c-t-wslot0 "adm_t_write_slot_umask0" ((h c-ptr) (idx i32) (s c-ptr) (n u64)) -> i32)
-  (extern-c c-t-ewb "adm_t_errno_is_wouldblock" ((e i32)) -> i32)
-  (extern-c c-t-flk "adm_t_flock_try_ex" ((fd i32) (oerr c-ptr)) -> i32)
-  (extern-c c-t-wpid "adm_t_waitpid_eintr" ((pid i32) (ost c-ptr)) -> i32)
-  (extern-c c-t-tmpdir "adm_t_tmpdir" () -> c-ptr)
-  (extern-c c-t-sz-st "adm_t_sizeof_store" () -> u64)
-  (extern-c c-t-sz-sh "adm_t_sizeof_store_handle" () -> u64)
-  (extern-c c-t-off-flt "adm_t_offsetof_faults" () -> u64)
-  (extern-c c-t-off-edfd "adm_t_offsetof_ed_fd" () -> u64)
-  (extern-c c-t-cm "adm_t_handle_cached_m" ((h c-ptr) (out4 c-ptr)) -> i32)
-  (extern-c c-t-rr "adm_t_store_root_ready" ((st c-ptr)) -> i32)
-  (extern-c c-t-efc "adm_t_handle_set_empty_ef_cache" ((h c-ptr)) -> void)
-  (extern-c c-t-st-cr "adm_t_store_create_edition"
+  (extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c c-fsync "fsync" ((fd i32)) -> i32)
+  (extern-c c-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
+  (extern-c c-flock "flock" ((fd i32) (op i32)) -> i32)
+  (extern-c c-unlinkat "unlinkat" ((dfd i32) (nm c-str) (flags i32)) -> i32)
+  (extern-c c-umask "umask" ((mask u32)) -> u32)
+  (extern-c c-getenv "getenv" ((nm c-str)) -> c-ptr)
+  (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+  (extern-c c-waitpid "waitpid" ((pid i32) (ost c-ptr) (opts i32)) -> i32)
+  (extern-c c-stat "stat" ((p c-str) (st c-ptr)) -> i32)
+  (extern-c c-lstat "lstat" ((p c-str) (st c-ptr)) -> i32)
+  (extern-c c-fstat "fstat" ((fd i32) (st c-ptr)) -> i32)
+  (extern-c c-opendir "opendir" ((p c-str)) -> c-ptr)
+  (extern-c c-readdir "readdir" ((dp c-ptr)) -> c-ptr)
+  (extern-c c-closedir "closedir" ((dp c-ptr)) -> i32)
+  (extern-c c-wslot "adm_store_handle_write_manifest_slot" ((h c-ptr) (idx i32) (s c-ptr) (n u64)) -> i32)
+  (extern-c c-st-create "adm_store_create_edition"
             ((st c-ptr) (nm c-str) (dm u32) (dc u32) (hb u64) (cf c-ptr) (oid c-ptr) (ocap u64)) -> i32)
-  (extern-c c-t-det-cls "adm_t_store_detect_class" ((st c-ptr)) -> u32)
-  (extern-c c-t-mi-cls "adm_t_store_parse_mountinfo_class" ((txt c-str) (maj u64) (min u64)) -> u32)
+  (extern-c c-st-class "adm_store_detect_class" ((st c-ptr)) -> u32)
+  (extern-c c-mi-class "adm_store_parse_mountinfo_class" ((txt c-str) (maj u64) (min u64)) -> u32)
   (extern-c c-access "access" ((path c-str) (mode i32)) -> i32)
   (extern-c c-mkdir "mkdir" ((path c-str) (mode u32)) -> i32)
   (extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
@@ -67,6 +71,20 @@
   ;; Allocate an exact-size zeroed libc heap buffer for ASan/Valgrind boundary tracking.
   (def xalloc ((n i64)) -> int !ffi
     (c-calloc 1 (if (fx> n 0) n 1)))
+
+  ;; An exact-size block of A5h bytes for memory that the engine, or a C library call, must initialize or fill: zeros would hide
+  ;; that it does not. So xalloc is only for blocks that the suite fills itself or that must start as zeros. The first byte is A5h xor x xor x, where x is read from the new block, so Memcheck treats all copies of it as uninitialized.
+  (def xalloc-dirty ((n i64)) -> int !ffi
+    (let ((p (c-malloc (if (fx> n 0) n 1))))
+      (if (= p 0)
+        0
+        (progn (ffi-write-u8 p 0 (fxxor 165 (fxxor (ffi-read-u8 p 0) (ffi-read-u8 p 0)))) (repeat-block p 1 n)))))
+
+  ;; Repeats the first have bytes of the n-byte block p up to its end, doubling the copied part each time.
+  (def- repeat-block ((p int) (have i64) (n i64)) -> int !ffi
+    (if (fx>= have n)
+      p
+      (progn (c-memcpy (ffi-ptr-add p have) p (if (fx< (fx- n have) have) (fx- n have) have)) (repeat-block p (fx* 2 have) n))))
 
   ;; Free a non-null libc heap buffer.
   (def xfree ((p int)) -> i64 !ffi
@@ -98,12 +116,46 @@
   (def mem-eq ((a int) (b int) (n i64)) -> bool !ffi
     (if (fx<= n 0) t (fx= (c-memcmp a b n) 0)))
 
+  ;; ---- Memory that the engine owns or may still use. Loads and stores of Alien code are not instrumented, so ASan and TSan do
+  ;; not see that they touch freed, dead, foreign or concurrently used memory, and UBSan does not see a misaligned pointer; the C
+  ;; code of a fake would be reported. The rule for callbacks, fakes, threads and the helpers of this module: before Alien reads
+  ;; or writes through a pointer that comes from the engine, the pointer is checked for the alignment of its C type and the range
+  ;; goes through a libc call that the sanitizers intercept. read-cstr, mem-copy, mem-set and mem-eq do the latter themselves;
+  ;; will-read and will-write do both for plain loads and stores. planted_memory.c keeps faults of each kind as a check. The
+  ;; suites' own accesses to a store by the offset of its faults are not covered. ----
+
+  ;; Ends the process unless p has alignment align, which its C type requires (1: bytes).
+  (def- check-aligned ((p int) (align i64)) -> i64 !ffi
+    (if (= (mod p align) 0) 0 (progn (say-misaligned) (c-abort) 0)))
+
+  ;; Reports without !io, which callbacks of the engine do not have.
+  (def- say-misaligned () -> i64 !ffi
+    (let* ((s "[FAIL] misaligned pointer from the engine\n") (b (xalloc-bytes s))) (c-write 2 b (len s)) (xfree b)))
+
+  ;; Announce a read of the n bytes at p, a pointer to a type of that alignment. memcpy does not judge uninitialized bytes.
+  (def will-read ((p int) (n i64) (align i64)) -> i64 !ffi
+    (check-aligned p align)
+    (if (fx> n 0) (let ((b (c-malloc n))) (mem-copy b p n) (xfree b)) 0))
+
+  ;; Announce a write of the n bytes at p in the same way: moves them onto themselves, which changes nothing.
+  (def will-write ((p int) (n i64) (align i64)) -> i64 !ffi
+    (check-aligned p align)
+    (if (fx> n 0) (progn (c-memmove p p n) 0) 0))
+
+  ;; Announce a read of the n bytes at offset off of the struct at s. All structs of the engine that Alien reads have alignment 8.
+  (def will-read-field ((s int) (off i64) (n i64)) -> i64 !ffi (check-aligned s 8) (will-read (ffi-ptr-add s off) n 1))
+
+  ;; Announce a write of the n bytes at offset off of the struct at s.
+  (def will-write-field ((s int) (off i64) (n i64)) -> i64 !ffi (check-aligned s 8) (will-write (ffi-ptr-add s off) n 1))
+
   ;; Read a NUL-terminated C string from ptr up to max-len bytes (returns "" if null).
   (def read-cstr ((p int) (max-len i64)) -> str !ffi
     (if (= p 0)
       ""
-      (let ((s (ffi-read-cstr p max-len)))
-        (if (null s) "" s))))
+      (progn
+        (c-strnlen p max-len)
+        (let ((s (ffi-read-cstr p max-len)))
+          (if (null s) "" s)))))
 
   ;; Write NUL-terminated string s into ptr at byte offset off.
   (def write-cstr-at ((p int) (off i64) (s str)) -> i64 !ffi
@@ -141,15 +193,19 @@
   (def repeat-byte ((ch i64) (cnt i64)) -> str
     (repeat-byte-loop (strbuf-new cnt) ch cnt))
 
-  ;; Query POSIX uname(2) sysname (offset 0 of struct utsname).
-  (def host-sysname () -> str !ffi
-    (let ((buf (xalloc 2048)))
-      (if (= buf 0)
-        ""
-        (let* ((rc (c-uname buf))
-               (nm (if (fx= rc 0) (read-cstr buf 256) "")))
-          (xfree buf)
-          nm))))
+  ;; The name at offset off of struct utsname, or "".
+  (def- uname-field ((off i64)) -> str !ffi
+    (let* ((buf (xalloc (abi-const "sizeof(struct utsname)"))) (rc (c-uname buf))
+           (nm (if (fx= rc 0) (read-cstr (ffi-ptr-add buf off) 256) "")))
+      (xfree buf)
+      nm))
+
+  ;; The operating system, "Linux" or "Darwin".
+  (def host-sysname () -> str !ffi (uname-field (abi-const "offsetof(struct utsname, sysname)")))
+
+  ;; Position of this host in the triples of adm_abi.aln. The two Linux hosts share the machine offset.
+  (def- host-kind () -> i64 !ffi
+    (cond ((is-darwin-p) 2) ((equal (uname-field (or (at (abi-const "offsetof(struct utsname, machine)") 0) 0)) "aarch64") 1) (t 0)))
 
   ;; True when running on macOS/Darwin.
   (def is-darwin-p () -> bool !ffi
@@ -159,35 +215,90 @@
   (def is-linux-p () -> bool !ffi
     (equal (host-sysname) "Linux"))
 
-  ;; Return header-derived OS flag constant by id (see adm_test_posix_shim.c adm_t_flag).
-  (def flag-id ((id i64)) -> i64 !ffi (c-t-flag id))
+  ;; One of the process-wide words: 0 suite threads (adm_test_threads), 1 mock engine or C hooks of the seal suite, 2 checkpoint
+  ;; tamper state, 3 pwrite hook state, 4 host kind, 5 pread limit and 6 limited preads of the wrap suite, 7 the Alien hooks of
+  ;; the wrap and seal suites.
+  (def word ((i i64)) -> int !ffi (ffi-read-u64 (c-t-words) (fx* 8 i)))
 
-  ;; Header-derived O_RDONLY | O_DIRECTORY | O_CLOEXEC open(2) flags.
-  (def o-rdonly-dir () -> i64 !ffi (c-t-flag 1))
+  ;; Stores v in process-wide word i and returns it.
+  (def set-word! ((i i64) (v int)) -> int !ffi (ffi-write-u64 (c-t-words) (fx* 8 i) v) v)
 
-  ;; Header-derived O_CREAT | O_TRUNC | O_WRONLY | O_NOFOLLOW | O_CLOEXEC flags.
-  (def o-create-trunc-wr () -> i64 !ffi (c-t-flag 2))
+  ;; This host's number of a triple of adm_abi.aln (-1: the row does not apply to it). Word 4 keeps the host kind plus 1.
+  (def- host-pick ((v (vec (? i64)))) -> i64 !ffi
+    (let ((k (ffi-read-u8 (c-t-words) 32)))
+      (if (fx= k 0) (progn (set-word! 4 (fx+ (host-kind) 1)) (host-pick v)) (or (at v (fx- k 1)) -1))))
 
-  ;; Header-derived O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC flags.
-  (def o-create-excl-wr () -> i64 !ffi (c-t-flag 3))
+  ;; Header-checked open(2) flags; the names spell out all flags of each set except this one, O_CLOEXEC.
+  (def- cloexec ((flags i64)) -> i64 !ffi (fxor flags (host-pick (abi-const "O_CLOEXEC"))))
 
-  ;; Header-derived O_WRONLY | O_CLOEXEC flags.
-  (def o-wronly-cloexec () -> i64 !ffi (c-t-flag 4))
+  ;; flags for a file that open(2) may create.
+  (def- creating ((flags i64)) -> i64 !ffi (cloexec (fxor flags (host-pick (abi-const "O_CREAT")))))
 
-  ;; Open path with fixed-arity open(2) wrapper and mode 0.
-  (def fd-open ((path str) (flags i64)) -> i64 !ffi (c-t-open path flags 0))
+  ;; Read, following a symlink.
+  (def o-rdonly () -> i64 !ffi (cloexec (abi-const "O_RDONLY")))
 
-  ;; Open path with fixed-arity open(2) wrapper and explicit mode.
-  (def fd-open-mode ((path str) (flags i64) (mode i64)) -> i64 !ffi (c-t-open path flags mode))
+  ;; Open a directory.
+  (def o-rdonly-dir () -> i64 !ffi (cloexec (host-pick (abi-const "O_DIRECTORY"))))
 
-  ;; Open path relative to directory fd via fixed-arity openat(2) wrapper.
+  ;; Read, refusing a symlink.
+  (def o-rdonly-nofollow () -> i64 !ffi (cloexec (host-pick (abi-const "O_NOFOLLOW"))))
+
+  ;; Read and write in place, refusing a symlink.
+  (def o-rdwr-nofollow () -> i64 !ffi (cloexec (fxor (abi-const "O_RDWR") (host-pick (abi-const "O_NOFOLLOW")))))
+
+  ;; Overwrite in place.
+  (def o-wronly () -> i64 !ffi (cloexec (abi-const "O_WRONLY")))
+
+  ;; Append.
+  (def o-wronly-append () -> i64 !ffi (cloexec (fxor (abi-const "O_WRONLY") (host-pick (abi-const "O_APPEND")))))
+
+  ;; Create or empty, for reading back.
+  (def o-create-trunc-rdwr () -> i64 !ffi (creating (fxor (abi-const "O_RDWR") (host-pick (abi-const "O_TRUNC")))))
+
+  ;; Create or empty.
+  (def o-create-trunc () -> i64 !ffi (creating (fxor (abi-const "O_WRONLY") (host-pick (abi-const "O_TRUNC")))))
+
+  ;; Create or empty, refusing a symlink.
+  (def o-create-trunc-wr () -> i64 !ffi (fxor (o-create-trunc) (host-pick (abi-const "O_NOFOLLOW"))))
+
+  ;; Create, failing if the file exists.
+  (def o-create-excl-wr () -> i64 !ffi (creating (fxor (abi-const "O_WRONLY") (host-pick (abi-const "O_EXCL")))))
+
+  ;; clock_gettime(2) id of the monotonic clock.
+  (def clock-monotonic () -> i64 !ffi (host-pick (abi-const "CLOCK_MONOTONIC")))
+
+  ;; fcntl(2) command F_FULLFSYNC of macOS; -1 on Linux.
+  (def f-fullfsync () -> i64 !ffi (host-pick (abi-const "F_FULLFSYNC")))
+
+  ;; errno of the last failed call.
+  (def errno () -> i64 !ffi (ffi-read-i32 (c-t-errno) 0))
+
+  ;; Errno value of a failed device.
+  (def eio () -> i64 (abi-const "EIO"))
+
+  ;; Errno value of a full disk.
+  (def enospc () -> i64 (abi-const "ENOSPC"))
+
+  ;; Errno value of a missing file.
+  (def enoent () -> i64 (abi-const "ENOENT"))
+
+  ;; True iff e means that a signal interrupted the call, which should be repeated.
+  (def eintr-p ((e i64)) -> bool (fx= e (abi-const "EINTR")))
+
+  ;; Open path with mode 0, for a file that exists.
+  (def fd-open ((path str) (flags i64)) -> i64 !ffi (fd-open-mode path flags 0))
+
+  ;; Open path with an explicit mode for the file it may create.
+  (def fd-open-mode ((path str) (flags i64) (mode i64)) -> i64 !ffi (fd-openat (host-pick (abi-const "AT_FDCWD")) path flags mode))
+
+  ;; Open path relative to directory fd.
   (def fd-openat ((dfd i64) (nm str) (flags i64) (mode i64)) -> i64 !ffi (c-t-openat dfd nm flags mode))
 
-  ;; Invoke fixed-arity fcntl(fd, cmd) wrapper.
-  (def fcntl-cmd ((fd i64) (cmd i64)) -> i64 !ffi (c-t-fcntl fd cmd))
+  ;; fcntl(fd, cmd) without a third argument.
+  (def fcntl-cmd ((fd i64) (cmd i64)) -> i64 !ffi (c-fcntl fd cmd))
 
-  ;; Invoke unlinkat(dfd, nm, AT_REMOVEDIR|0) wrapper.
-  (def unlinkat-p ((dfd i64) (nm str) (is-dir bool)) -> i64 !ffi (c-t-unlinkat dfd nm (if is-dir 1 0)))
+  ;; Unlink nm, or remove it if it is a directory, relative to directory fd.
+  (def unlinkat-p ((dfd i64) (nm str) (is-dir bool)) -> i64 !ffi (c-unlinkat dfd nm (if is-dir (host-pick (abi-const "AT_REMOVEDIR")) 0)))
 
   ;; Close a file descriptor when non-negative.
   (def fd-close ((fd i64)) -> i64 !ffi
@@ -200,15 +311,15 @@
       (let ((n (c-write fd (ffi-ptr-add p off) rem)))
         (if (fx<= n 0) nil (fd-write-all fd p (fx+ off n) (fx- rem n))))))
 
-  ;; Count currently open file descriptors in [0..1024) via header-derived fcntl(fd, F_GETFD).
+  ;; Count currently open file descriptors in [0..1024) via fcntl(fd, F_GETFD).
   (def- count-fds-loop ((fd i64) (fgetfd i64) (acc i64)) -> i64 !ffi
     (if (fx>= fd 1024)
       acc
-      (count-fds-loop (fx+ fd 1) fgetfd (if (fx>= (c-t-fcntl fd fgetfd) 0) (fx+ acc 1) acc))))
+      (count-fds-loop (fx+ fd 1) fgetfd (if (fx>= (c-fcntl fd fgetfd) 0) (fx+ acc 1) acc))))
 
   ;; Return the count of open file descriptors in [0..1024).
   (def count-open-fds () -> i64 !ffi
-    (count-fds-loop 0 (c-t-flag 8) 0))
+    (count-fds-loop 0 (abi-const "F_GETFD") 0))
 
   ;; Return true iff path exists via access(path, F_OK).
   (def file-exists-p ((path str)) -> bool !ffi
@@ -226,53 +337,117 @@
   (def unlink-p ((path str)) -> bool !ffi
     (fx= (c-unlink path) 0))
 
-  ;; Classify path via lstat (no symlink follow): 0=ENOENT, 1=REG, 2=DIR, 3=LNK, 4=OTHER, -1=ERR.
-  (def lstat-kind ((path str) (out-sz int)) -> i64 !ffi (c-t-lstat path out-sz))
+  ;; v as an i64, or -1 when it needs more than 61 bits.
+  (def i64-of ((v int)) -> i64 (if (fixnump v) v -1))
+
+  ;; Unsigned member of n = 1, 2, 4 or 8 bytes at p + off, whose width depends on the host.
+  (def- read-uint ((p int) (off i64) (n i64)) -> int !ffi
+    (cond ((fx= n 2) (ffi-read-u16 p off)) ((fx= n 4) (ffi-read-u32 p off)) (t (ffi-read-u64 p off))))
+
+  ;; Metadata of a file: st_mode, st_nlink, st_size and st_dev.
+  (struct Stat (mode i64) (nlink i64) (size i64) (dev int))
+
+  ;; Reads struct stat at p after a stat call returned rc, and frees p; nil when the call failed, with its errno still in place.
+  (def- stat-of ((p int) (rc i64)) -> (? Stat) !ffi
+    (let ((e (errno))
+          (r (if (fx= rc 0)
+               (make-stat (i64-of (read-uint p (host-pick (abi-off "struct stat" "st_mode")) (host-pick (abi-width "struct stat" "st_mode"))))
+                          (i64-of (read-uint p (host-pick (abi-off "struct stat" "st_nlink")) (host-pick (abi-width "struct stat" "st_nlink"))))
+                          (i64-of (ffi-read-i64 p (host-pick (abi-off "struct stat" "st_size"))))
+                          (read-uint p (abi-off "struct stat" "st_dev") (host-pick (abi-width "struct stat" "st_dev"))))
+               nil)))
+      (xfree p)
+      (ffi-write-i32 (c-t-errno) 0 e)
+      r))
+
+  ;; Metadata of path, following a symlink.
+  (def- stat-path ((path str)) -> (? Stat) !ffi (let ((p (xalloc-dirty (host-pick (abi-size "struct stat"))))) (stat-of p (c-stat path p))))
+
+  ;; Metadata of path itself, even if it is a symlink.
+  (def- lstat-path ((path str)) -> (? Stat) !ffi (let ((p (xalloc-dirty (host-pick (abi-size "struct stat"))))) (stat-of p (c-lstat path p))))
+
+  ;; File type of st_mode m: 1=REG, 2=DIR, 3=LNK, 4=OTHER.
+  (def- mode-kind ((m i64)) -> i64
+    (let ((f (fxand m (abi-const "S_IFMT"))))
+      (cond ((fx= f (abi-const "S_IFREG")) 1) ((fx= f (abi-const "S_IFDIR")) 2) ((fx= f (abi-const "S_IFLNK")) 3) (t 4))))
+
+  ;; Classify path via lstat (no symlink follow): 0=ENOENT, 1=REG, 2=DIR, 3=LNK, 4=OTHER, -1=ERR. out-sz (unless 0) gets the size.
+  (def lstat-kind ((path str) (out-sz int)) -> i64 !ffi
+    (let* ((st (lstat-path path)) (e (if (null st) (errno) 0)))
+      (if (= out-sz 0) nil (ffi-write-i64 out-sz 0 (if (null st) 0 (stat-size st))))
+      (cond ((not (null st)) (mode-kind (stat-mode st))) ((fx= e (abi-const "ENOENT")) 0) (t -1))))
 
   ;; Return stat(2) file size or -1 on error.
-  (def file-size ((path str)) -> i64 !ffi (c-t-fsz path))
+  (def file-size ((path str)) -> i64 !ffi (let ((st (stat-path path))) (if (null st) -1 (stat-size st))))
 
   ;; Return true iff path is a regular file with mode 0600 and st_nlink == 1.
-  (def is-reg-0600-nlink1 ((path str)) -> bool !ffi (fx= (c-t-r600 path) 1))
+  (def is-reg-0600-nlink1 ((path str)) -> bool !ffi
+    (let ((st (stat-path path)))
+      (and (not (null st)) (fx= (mode-kind (stat-mode st)) 1) (fx= (fxand (stat-mode st) 511) 384) (fx= (stat-nlink st) 1))))
+
+  ;; Return true iff fd is an open directory.
+  (def fd-is-dir ((fd i64)) -> bool !ffi
+    (let* ((p (xalloc-dirty (host-pick (abi-size "struct stat")))) (st (stat-of p (c-fstat fd p))))
+      (and (not (null st)) (fx= (mode-kind (stat-mode st)) 2))))
 
   ;; Read Linux st_dev (major, minor) into out2[0..1]; returns true on success.
-  (def dev-maj-min ((path str) (out2 int)) -> bool !ffi (fx= (c-t-devmm path out2) 1))
+  (def dev-maj-min ((path str) (out2 int)) -> bool !ffi
+    (let ((st (if (is-linux-p) (stat-path path) nil)))
+      (if (null st) nil (progn (c-t-dev-split (stat-dev st) out2) t))))
 
   ;; Flip byte at offset off in path with XOR mask and fsync; returns true on success.
-  (def flip-byte-at ((path str) (off i64) (mask i64)) -> bool !ffi (fx= (c-t-flip path off mask) 1))
+  (def flip-byte-at ((path str) (off i64) (mask i64)) -> bool !ffi
+    (let ((fd (fd-open path (o-rdwr-nofollow))) (b (xalloc 1)))
+      (if (fx< fd 0)
+        (progn (xfree b) nil)
+        (let ((ok (and (fx= (c-pread fd b 1 off) 1)
+                       (progn (ffi-write-u8 b 0 (fxxor (ffi-read-u8 b 0) mask)) (fx= (c-pwrite fd b 1 off) 1)))))
+          (c-fsync fd) (c-close fd) (xfree b)
+          ok))))
 
   ;; Call adm_store_handle_write_manifest_slot under umask(0) and restore umask.
-  (def write-slot-umask0 ((h int) (idx i64) (s int) (n i64)) -> i64 !ffi (c-t-wslot0 h idx s n))
+  (def write-slot-umask0 ((h int) (idx i64) (s int) (n i64)) -> i64 !ffi
+    (let* ((old (c-umask 0)) (rc (c-wslot h idx s n))) (c-umask old) rc))
 
   ;; Return true iff errno value e equals EWOULDBLOCK or EAGAIN.
-  (def errno-is-wouldblock ((e i64)) -> bool !ffi (fx= (c-t-ewb e) 1))
+  (def errno-is-wouldblock ((e i64)) -> bool !ffi (or (fx= e (host-pick (abi-const "EWOULDBLOCK"))) (fx= e (host-pick (abi-const "EAGAIN")))))
 
   ;; Try non-blocking exclusive flock(fd, LOCK_EX|LOCK_NB), storing captured errno into out-errno.
-  (def flock-try-ex ((fd i64) (out-errno int)) -> i64 !ffi (c-t-flk fd out-errno))
+  (def flock-try-ex ((fd i64) (out-errno int)) -> i64 !ffi
+    (let* ((rc (c-flock fd (abi-const "LOCK_EX | LOCK_NB"))) (e (if (fx= rc 0) 0 (errno)))) (ffi-write-i32 out-errno 0 e) rc))
 
   ;; Wait for child pid retrying on EINTR, storing status into out-st.
-  (def waitpid-eintr ((pid i64) (out-st int)) -> i64 !ffi (c-t-wpid pid out-st))
+  (def waitpid-eintr ((pid i64) (out-st int)) -> i64 !ffi
+    (let ((r (c-waitpid pid out-st 0))) (if (and (fx< r 0) (eintr-p (errno))) (waitpid-eintr pid out-st) r)))
 
-  ;; Loop reading directory entries via error-distinguishing POSIX readdir; returns (ok . entries).
-  (def- read-dir-loop ((dp int) (buf int) (acc (list str))) -> (pair bool (list str)) !ffi
-    (let ((st (c-t-readdir dp buf 1024)))
+  ;; SIGKILL one child. A pid that is not positive names a process group or every process, so it is refused.
+  (def kill-child ((pid i64)) -> i64 !ffi (if (fx<= pid 0) -1 (c-kill pid (abi-const "SIGKILL"))))
+
+  ;; True iff wait status st means killed by SIGKILL.
+  (def killed-p ((st i64)) -> bool (fx= (fxand st 127) (abi-const "SIGKILL")))
+
+  ;; True iff wait status st means exited with code 0.
+  (def exited-ok-p ((st i64)) -> bool (fx= (fxand st 65535) 0))
+
+  ;; Offset of the name in a directory entry.
+  (def dirent-name () -> i64 !ffi (host-pick (abi-const "offsetof(struct dirent, d_name)")))
+
+  ;; Loop reading directory entries; returns (ok . entries). A NULL entry is the end only if errno stays 0.
+  (def- read-dir-loop ((dp int) (ep int) (acc (list str))) -> (pair bool (list str)) !ffi
+    (ffi-write-i32 ep 0 0)
+    (let ((de (c-readdir dp)))
       (cond
-        ((fx= st 1) (read-dir-loop dp buf (cons (read-cstr buf 1024) acc)))
-        ((fx= st 0) (cons t acc))
+        ((not (= de 0)) (read-dir-loop dp ep (cons (read-cstr (ffi-ptr-add de (dirent-name)) 1024) acc)))
+        ((fx= (ffi-read-i32 ep 0) 0) (cons t acc))
         (t (cons nil nil)))))
 
   ;; Read all directory entries via POSIX opendir/readdir/closedir, failing closed on any errno or close error.
   (def read-dir-checked ((path str)) -> (pair bool (list str)) !ffi
-    (let ((dp (c-t-opendir path)))
+    (let ((dp (c-opendir path)))
       (if (= dp 0)
         (cons nil nil)
-        (let ((buf (xalloc 1024)))
-          (if (= buf 0)
-            (progn (c-t-closedir dp) (cons nil nil))
-            (let* ((res (read-dir-loop dp buf nil))
-                   (crc (c-t-closedir dp)))
-              (xfree buf)
-              (if (and (car res) (fx= crc 0)) res (cons nil nil))))))))
+        (let* ((res (read-dir-loop dp (c-t-errno) nil)) (crc (c-closedir dp)))
+          (if (and (car res) (fx= crc 0)) res (cons nil nil))))))
 
   ;; Recursively remove directory entries without following symlinks; propagates errors.
   (def- rm-rf-entries ((dir str) (xs (list str))) -> bool (!fs-ro !ffi !try)
@@ -289,7 +464,7 @@
   (def rm-rf-ok ((path str)) -> bool (!fs-ro !ffi !try)
     (if (equal path "")
       t
-      (let ((k (c-t-lstat path 0)))
+      (let ((k (lstat-kind path 0)))
         (cond
           ((fx= k 0) t)
           ((fx= k 2)
@@ -308,7 +483,7 @@
 
   ;; Write raw buffer p[0..n) to path with explicit open(2) flags and mode 0600.
   (def write-file-flags ((path str) (flags i64) (p int) (n i64)) -> bool !ffi
-    (let ((fd (c-t-open path flags 384)))
+    (let ((fd (fd-open-mode path flags 384)))
       (if (fx< fd 0)
         nil
         (let ((ok (fd-write-all fd p 0 n))
@@ -319,9 +494,12 @@
   (def write-file-exact ((path str) (p int) (n i64)) -> bool !ffi
     (write-file-flags path (o-create-trunc-wr) p n))
 
+  ;; getenv(3): address of the value, or 0.
+  (def getenv ((nm str)) -> int !ffi (c-getenv nm))
+
   ;; Create a unique temporary directory under $TMPDIR (or /tmp when unset/empty) using mkdtemp(3).
   (def mktemp-dir ((prefix str)) -> str !ffi
-    (let* ((base (read-cstr (c-t-tmpdir) 512))
+    (let* ((base (read-cstr (getenv "TMPDIR") 512))
            (dir (if (equal base "") "/tmp" base))
            (tmpl (cat dir "/" prefix "XXXXXX"))
            (buf (xalloc-cstr tmpl))
@@ -390,39 +568,92 @@
   (def adm-crc32c-update ((seed i64) (p int) (n i64)) -> i64 !ffi
     (if (or (= p 0) (fx<= n 0)) seed (c-crc32c-upd-hw seed p n)))
 
-  ;; Return header-derived sizeof(AdmStore).
-  (def sizeof-store () -> i64 !ffi (let ((n (c-t-sz-st))) (if (fixnump n) n 0)))
+  ;; Header-checked size of AdmStore.
+  (def sizeof-store () -> i64 !ffi (host-pick (abi-size "AdmStore")))
 
-  ;; Return header-derived sizeof(AdmStoreHandle).
-  (def sizeof-store-handle () -> i64 !ffi (let ((n (c-t-sz-sh))) (if (fixnump n) n 0)))
+  ;; Header-checked size of AdmStoreHandle.
+  (def sizeof-store-handle () -> i64 (abi-size "AdmStoreHandle"))
 
-  ;; Return header-derived offsetof(AdmStore, faults).
-  (def find-faults-off () -> i64 !ffi (let ((n (c-t-off-flt))) (if (fixnump n) n -1)))
+  ;; Header-checked offset of AdmStore.faults.
+  (def find-faults-off () -> i64 !ffi (host-pick (abi-off "AdmStore" "faults")))
 
-  ;; Return header-derived offsetof(AdmStoreHandle, ed_fd).
-  (def offsetof-ed-fd () -> i64 !ffi (let ((n (c-t-off-edfd))) (if (fixnump n) n -1)))
+  ;; Header-checked offset of AdmStoreHandle.ed_fd.
+  (def offsetof-ed-fd () -> i64 (abi-off "AdmStoreHandle" "ed_fd"))
+
+  ;; The AdmFaultHooks of the AdmStore at st.
+  (def faults ((st int)) -> int !ffi (ffi-ptr-add st (find-faults-off)))
+
+  ;; The same, announcing a write of the fields fail_op to fail_once.
+  (def- fail-fields ((st int)) -> int !ffi
+    (let ((f (faults st)) (from (abi-off "AdmFaultHooks" "fail_op")))
+      (will-write-field f from (fx- (fx+ (abi-off "AdmFaultHooks" "fail_once") 1) from))
+      f))
+
+  ;; Arm one failure (op of AdmFaultOp, errno e) of the next call on the file named by the C string at name (0: any file).
+  (def arm-fault! ((st int) (op i64) (name int) (e i64)) -> i64 !ffi
+    (let ((f (fail-fields st)))
+      (abi-set! "AdmFaultHooks" "fail_op" f op) (abi-set! "AdmFaultHooks" "fail_match_name" f name)
+      (abi-set! "AdmFaultHooks" "fail_errno" f e) (abi-set! "AdmFaultHooks" "fail_countdown" f 0)
+      (abi-set! "AdmFaultHooks" "fail_once" f 1)
+      0))
+
+  ;; AdmFaultOp of a file write.
+  (def fault-write () -> i64 (abi-const "ADM_FAULT_FILE_WRITE"))
+
+  ;; AdmFaultOp of a file flush.
+  (def fault-flush () -> i64 (abi-const "ADM_FAULT_FILE_FLUSH"))
+
+  ;; Take back an armed failure that did not fire.
+  (def disarm-fault! ((st int)) -> i64 !ffi
+    (let ((f (fail-fields st)))
+      (abi-set! "AdmFaultHooks" "fail_op" f (abi-const "ADM_FAULT_NONE")) (abi-set! "AdmFaultHooks" "fail_once" f 0)
+      0))
+
+  ;; Force the durability class of the store at st.
+  (def set-class! ((st int) (cls i64)) -> i64 !ffi
+    (will-write-field (faults st) 0 (abi-width "AdmFaultHooks" "override_class"))
+    (abi-set! "AdmFaultHooks" "override_class" (faults st) cls)
+    0)
+
+  ;; Durability class of storage that survives a power loss.
+  (def class-power () -> i64 (abi-const "ADM_DUR_CLASS_POWER"))
+
+  ;; The edition directory descriptor of the AdmStoreHandle at h.
+  (def handle-ed-fd ((h int)) -> i64 !ffi
+    (will-read-field h (offsetof-ed-fd) 4)
+    (ffi-read-i32 h (offsetof-ed-fd)))
 
   ;; Read AdmStoreHandle cached_m0/m1 pointers and lengths into out4[0..3]; returns true on success.
-  (def handle-cached-m ((h int) (out4 int)) -> bool !ffi (fx= (c-t-cm h out4) 1))
+  (def handle-cached-m ((h int) (out4 int)) -> bool !ffi
+    (will-read-field h (abi-off "AdmStoreHandle" "cached_m0") 32)
+    (ffi-write-u64 out4 0 (abi-get "AdmStoreHandle" "cached_m0" h)) (ffi-write-u64 out4 8 (abi-get "AdmStoreHandle" "cached_m0_len" h))
+    (ffi-write-u64 out4 16 (abi-get "AdmStoreHandle" "cached_m1" h)) (ffi-write-u64 out4 24 (abi-get "AdmStoreHandle" "cached_m1_len" h))
+    t)
 
-  ;; Return true iff AdmStore.root_ready is set.
-  (def store-root-ready ((st int)) -> bool !ffi (fx= (c-t-rr st) 1))
+  ;; Return true iff AdmStore.ancestry_flushed_class is ADM_DUR_CLASS_TERM.
+  (def store-root-ready ((st int)) -> bool !ffi
+    (will-read-field st (abi-off "AdmStore" "ancestry_flushed_class") 1)
+    (fx= (abi-get "AdmStore" "ancestry_flushed_class" st) 1))
 
   ;; Mark AdmStoreHandle engine file cache as empty and populated.
-  (def handle-set-empty-ef-cache ((h int)) -> i64 !ffi (c-t-efc h) 0)
+  (def handle-set-empty-ef-cache ((h int)) -> i64 !ffi
+    (will-write-field h (abi-off "AdmStoreHandle" "cached_eng_valid") 1)
+    (will-write-field h (abi-off "AdmStoreHandle" "cached_eng_cnt") 8)
+    (abi-set! "AdmStoreHandle" "cached_eng_valid" h 1) (abi-set! "AdmStoreHandle" "cached_eng_cnt" h 0) 0)
 
-  ;; Call adm_store_create_edition via exact uint8_t-narrowing C-ABI wrapper.
+  ;; adm_store_create_edition. A uint8_t argument (dm, dc) is passed as a zero-extended u32.
   (def store-create-edition ((st int) (nm str) (dm i64) (dc i64) (hb int) (cf int) (oid int) (ocap i64)) -> i64 !ffi
-    (c-t-st-cr st nm dm dc hb cf oid ocap))
+    (c-st-create st nm dm dc hb cf oid ocap))
 
-  ;; Call adm_store_detect_class via exact uint8_t-widening C-ABI wrapper.
-  (def store-detect-class ((st int)) -> i64 !ffi (c-t-det-cls st))
+  ;; adm_store_detect_class. The upper bits of a uint8_t result are undefined.
+  (def store-detect-class ((st int)) -> i64 !ffi (fxand (c-st-class st) 255))
 
-  ;; Call adm_store_parse_mountinfo_class via exact uint8_t-widening C-ABI wrapper.
-  (def store-parse-mountinfo-class ((txt str) (maj i64) (min i64)) -> i64 !ffi (c-t-mi-cls txt maj min))
+  ;; adm_store_parse_mountinfo_class, whose result is a uint8_t too.
+  (def store-parse-mountinfo-class ((txt str) (maj i64) (min i64)) -> i64 !ffi (fxand (c-mi-class txt maj min) 255))
 
   ;; Read native 64-bit size_t output at p and bounds-check against cap; returns -1 if out of [0..cap].
   (def read-size-bounded ((p int) (cap i64)) -> i64 !ffi
+    (will-read p 8 1)
     (let ((v (ffi-read-u64 p 0)))
       (if (and (>= v 0) (<= v cap) (fixnump v)) v -1)))
 
@@ -550,7 +781,8 @@
   (def admr-status ((resp int) (rlen i64)) -> i64 !ffi
     (if (fx< rlen 21)
       -1
-      (let* ((m0 (ffi-read-u8 resp 0))
+      (let* ((_seen (will-read resp rlen 1))
+             (m0 (ffi-read-u8 resp 0))
              (m1 (ffi-read-u8 resp 1))
              (m2 (ffi-read-u8 resp 2))
              (m3 (ffi-read-u8 resp 3))

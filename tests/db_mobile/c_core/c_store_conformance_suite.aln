@@ -5,6 +5,7 @@
 ;;; multi-thread shell_call_cmd, and section 10 AlienTouch bridge validation.
 
 (import adm_test_ffi :as tf)
+(import c_store_conformance_mock :as mock)
 (import c_store_conformance_part2 :as p2)
 
 (extern-c c-symlink "symlink" ((tgt c-str) (lnk c-str)) -> i32)
@@ -61,16 +62,6 @@
 (extern-c c-db-cancel "adm_db_request_ckpt_cancel" ((db c-ptr)) -> void)
 (extern-c c-db-close "adm_db_close" ((db c-ptr)) -> i32)
 (extern-c c-db-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
-(extern-c c-mock-ops "conf_mock_ops" () -> c-ptr)
-(extern-c c-set-mresp "conf_set_mock_resp" ((idx i32) (buf c-ptr) (n u64)) -> void)
-(extern-c c-rst-mresp "conf_reset_mock_resps" () -> void)
-(extern-c c-set-trap "conf_set_trap_next" ((v i32)) -> void)
-(extern-c c-set-cdb "conf_set_cancel_db" ((db c-ptr)) -> void)
-(extern-c c-cdb-clr "conf_cancel_db_cleared" () -> i32)
-(extern-c c-set-rovr "conf_set_read_override" ((rc i64)) -> void)
-(extern-c c-run-mt4 "conf_run_mt4"
-          ((d0 c-ptr) (r0 c-ptr) (d1 c-ptr) (r1 c-ptr) (d2 c-ptr) (r2 c-ptr) (d3 c-ptr) (r3 c-ptr) (rlen u64)) -> i32)
-(extern-c c-set-dlcb "conf_set_dur_lost_cb" ((db c-ptr) (rec3 c-ptr)) -> i32)
 
 ;; Frame an ADMR status=0 response around ADMP body bytes and install it at mock response table index idx.
 (def- register-mock-admr ((idx i64) (body str)) -> i64 !ffi
@@ -88,9 +79,7 @@
          (p (tf/xalloc tot)))
     (ffi-write-bytes p (len hdr) hdr)
     (ffi-write-i32 p (len hdr) (tf/adm-crc32c p (len hdr)))
-    (c-set-mresp idx p tot)
-    (tf/xfree p)
-    0))
+    (mock/set-resp! idx p tot)))
 
 ;; Build a 64 KiB ADMN manifest slot string for mock engine responses.
 (def- make-slot-str ((gen i64) (seg-name str) (seg-crc i64)) -> str !ffi
@@ -593,6 +582,7 @@
 
 ;; Hint callback for Section 10 AlienTouch bridge validation [calls@0, gen@8, tag@16].
 (def conf-on-hint ((ctx int) (sid int) (tag int) (gen int)) -> i64 !ffi
+  (tf/will-write ctx 160 8)
   (ffi-write-i64 ctx 0 (fx+ (ffi-read-i64 ctx 0) 1))
   (ffi-write-u64 ctx 8 gen)
   (tf/write-cstr-at ctx 16 (tf/read-cstr tag 120))
@@ -638,7 +628,7 @@
           (c-st-fini bst) (tf/unlink-p ldir) (tf/xfree oo) (tf/xfree shb))
         nil))
     (ffi-write-ptr cfg 0 pr) (ffi-write-ptr cfg 8 pb) (ffi-write-u64 cfg 16 14680064) (ffi-write-i32 cfg 24 2)
-    (tf/chk-ok chk (fx= (c-sh-ops cfg (c-mock-ops) osh) 0) "shell create")
+    (tf/chk-ok chk (fx= (c-sh-ops cfg (mock/mock-ops) osh) 0) "shell create")
     (let ((sh (ffi-read-ptr osh 0)))
       (tf/chk-ok chk (fx= (c-db-prof sh) 1) "profile level 1")
       (ffi-write-i32 (c-sh-st sh) flt-off 2)
@@ -654,14 +644,14 @@
         (tf/chk-ok chk (and (fx= (c-db-exec db1 ureq 24 tiny 8 need) -11) (>= (ffi-read-u64 need 0) 69)) "undersized resp_cap yields CAPACITY_EXCEEDED")
         (tf/chk-ok chk (and (fx= (c-db-rresp db1 resp 256 got) 0) (= (ffi-read-u64 got 0) (ffi-read-u64 need 0)) (fx= (ffi-read-u8 resp 21) 90))
                    "adm_db_read_response drains pending response")
-        (ffi-write-u64 need 0 999) (c-set-rovr -9223372036854775808)
+        (ffi-write-u64 need 0 999) (mock/override-read! -9223372036854775808)
         (tf/chk-ok chk (and (fx= (c-db-rresp db1 tiny 8 need) -11) (= (ffi-read-u64 need 0) 0)) "read_response handles INT64_MIN")
-        (ffi-write-u64 need 0 999) (c-set-rovr -4194305)
+        (ffi-write-u64 need 0 999) (mock/override-read! -4194305)
         (tf/chk-ok chk (and (fx= (c-db-rresp db1 tiny 8 need) -11) (= (ffi-read-u64 need 0) 0)) "read_response clamps > ADMR_MAX")
         (tf/chk-ok chk (fx= (c-st-list (c-db-sth db1) 0 8 lcnt) -1) "list_engine_files rejects NULL names with cap > 0")
-        (c-set-cdb db1)
+        (mock/cancel-on-publish! db1)
         (tf/chk-ok chk (fx= (c-db-ckpt db1 resp 131072 rlen) 0) "R319: checkpoint #1 completes OK")
-        (tf/chk-ok chk (fx= (c-cdb-clr) 1) "R319: OP-MANIFEST-PUBLISHED hook invoked cancel")
+        (tf/chk-ok chk (mock/cancel-fired-p) "R319: OP-MANIFEST-PUBLISHED hook invoked cancel")
         (tf/chk-ok chk (fx= (c-db-ckpt db1 resp 131072 rlen) 0) "R319: checkpoint #2 succeeds OK")
         (c-db-cancel db1)
         (tf/chk-ok chk (fx= (c-db-ckpt db1 resp 131072 rlen) -20) "R319: idle pre-cancel returns BUSY")
@@ -669,7 +659,7 @@
         (tf/chk-ok chk (fx= (c-db-close db1) 0) "close db1 before MT test"))
       (tf/chk-ok chk (fx= (c-sh-del sh) 0) "destroy first shell"))
     (ffi-write-u64 cfg 16 67108864) (ffi-write-i32 cfg 24 4)
-    (tf/chk-ok chk (fx= (c-sh-ops cfg (c-mock-ops) osh) 0) "create MT shell")
+    (tf/chk-ok chk (fx= (c-sh-ops cfg (mock/mock-ops) osh) 0) "create MT shell")
     (let ((sh2 (ffi-read-ptr osh 0)) (md0 (tf/xalloc 8)) (md1 (tf/xalloc 8)) (md2 (tf/xalloc 8)) (md3 (tf/xalloc 8)))
       (ffi-write-i32 (c-sh-st sh2) flt-off 2)
       (tf/chk-ok chk (fx= (c-db-create sh2 "db3" 2 6291456 cp (len creq) resp 131072 rlen) 0) "create db3")
@@ -684,17 +674,17 @@
         (ffi-write-bytes r1 4 "ADMQ") (ffi-write-i32 r1 4 1) (ffi-write-i32 r1 8 24) (ffi-write-i32 r1 12 99) (ffi-write-u8 r1 16 50)
         (ffi-write-bytes r2 4 "ADMQ") (ffi-write-i32 r2 4 1) (ffi-write-i32 r2 8 24) (ffi-write-i32 r2 12 99) (ffi-write-u8 r2 16 51)
         (ffi-write-bytes r3 4 "ADMQ") (ffi-write-i32 r3 4 1) (ffi-write-i32 r3 8 24) (ffi-write-i32 r3 12 99) (ffi-write-u8 r3 16 52)
-        (tf/chk-ok chk (fx= (c-run-mt4 d0 r0 d1 r1 d2 r2 d3 r3 24) 1) "4 mt producers received exact non-corrupted replies")
+        (tf/chk-ok chk (mock/run-mt4 (list (cons d0 r0) (cons d1 r1) (cons d2 r2) (cons d3 r3)) 49) "4 mt producers received exact non-corrupted replies")
         (tf/xfree r0) (tf/xfree r1) (tf/xfree r2) (tf/xfree r3)
         (tf/chk-ok chk (fx= (c-db-close d1) 0) "close mt db2")
         (tf/chk-ok chk (fx= (c-db-close d2) 0) "close mt db3")
         (tf/chk-ok chk (fx= (c-db-close d3) 0) "close mt db4")
         (tf/mem-set fr 153 24)
-        (tf/chk-ok chk (fx= (c-set-dlcb d0 lost) 0) "set dur lost cb")
+        (tf/chk-ok chk (fx= (mock/watch-lost! d0 lost) 0) "set dur lost cb")
         (tf/chk-ok chk (fx= (c-st-alog (c-db-sth d0) 1 10 fr 24) 0) "append unconfirmed lsn 10")
         (let ((st2 (c-sh-st sh2)))
           (ffi-write-i32 st2 (fx+ flt-off 160) 2) (ffi-write-ptr st2 (fx+ flt-off 168) plog) (ffi-write-u8 st2 (fx+ flt-off 184) 1))
-        (c-set-trap 1)
+        (mock/trap-next! t)
         (tf/chk-ok chk (fx= (c-db-exec d0 ureq 24 resp 64 rlen) -14) "trap yields UNKNOWN_OUTCOME")
         (tf/chk-ok chk (and (= (ffi-read-u64 lost 0) 1) (= (ffi-read-u64 lost 8) 1) (= (ffi-read-u64 lost 16) 10))
                    "trap drain emitted durability-lost range [1..10]")
@@ -702,7 +692,7 @@
         (tf/chk-ok chk (fx= (c-db-close d0) 0) "close drained db1"))
       (tf/chk-ok chk (fx= (c-sh-del sh2) 0) "destroy shell after drain & close")
       (tf/xfree md0) (tf/xfree md1) (tf/xfree md2) (tf/xfree md3))
-    (c-set-trap 0)
+    (mock/trap-next! nil)
     (test-bridge-hints chk)
     (tf/xfree pr) (tf/xfree pb) (tf/xfree cfg) (tf/xfree osh) (tf/xfree resp) (tf/xfree rlen)
     (tf/xfree ureq) (tf/xfree tiny) (tf/xfree need) (tf/xfree got) (tf/xfree odb1) (tf/xfree odb2)
@@ -710,13 +700,14 @@
     0))
 
 ;; Entrypoint: run all 14 Section 11 storage & shell conformance test groups.
-(def main () -> i64 (!io !fs-ro !ffi !try)
+(def main () -> i64 (!io !fs-ro !ffi !try !actors)
   (let ((tmpdir (tf/mktemp-dir "adm_conf_"))
         (chk (tf/chk-new))
         (flt-off (tf/find-faults-off)))
     (if (or (equal tmpdir "") (fx< flt-off 0))
       (progn (print-err "[FAIL] mkdtemp or offsetof(AdmStore, faults) failed") (tf/chk-free chk) 1)
       (progn
+        (mock/mock-start)
         (init-mock-responses)
         (test-codecs chk)
         (test-mountinfo-class chk)
@@ -732,7 +723,7 @@
         (p2/test-store-boundary-regressions chk tmpdir flt-off)
         (p2/test-store-guard-regressions chk tmpdir flt-off)
         (p2/test-wave2a-exports chk)
-        (c-rst-mresp)
+        (tf/chk-ok chk (mock/mock-stop) "every mock shell was shut down and the engine threads ended")
         (tf/chk-ok chk (tf/rm-rf-ok tmpdir) "cleanup temp dir ok")
         (let ((checks (tf/chk-checks chk))
               (fails (tf/chk-fails chk)))

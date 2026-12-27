@@ -26,7 +26,6 @@
 (extern-c c-st-fini "adm_store_destroy" ((st c-ptr)) -> void)
 (extern-c c-st-open "adm_store_open_edition" ((st c-ptr) (nm c-str) (opts c-ptr) (out c-ptr)) -> i32)
 (extern-c c-st-close "adm_store_handle_close" ((h c-ptr)) -> void)
-(extern-c c-fuzz-ff "adm_t_fuzz_get_force_fail" () -> i32)
 
 ;; One bit-step of Castagnoli CRC32C (polynomial 0x82F63B78) over 8 bits.
 (def- crc-byte-loop ((c i64) (b i64)) -> i64
@@ -132,7 +131,8 @@
       (tf/store-parse-mountinfo-class (tf/read-cstr sbuf 513) 8 1)
       0)))
 
-;; C-ABI libFuzzer target wrapper (invoked by LLVMFuzzerTestOneInput under -DADM_FUZZ_LIBFUZZER).
+;; One libFuzzer input, for LLVMFuzzerTestOneInput of adm_test_posix_shim.c, which aborts unless this returns 0. The smoke test
+;; plants a failed oracle with the environment variable ADM_FUZZ_FORCE_FAIL.
 (def fuzz-one-input-c ((data int) (sz int)) -> i64 (!io !ffi)
   (cond
     ((and (= data 0) (> sz 0)) -1)
@@ -145,7 +145,7 @@
          (progn (tf/xfree scratch) (tf/chk-free chk) -1)
          (progn
            (fuzz-one-input chk data sz scratch)
-           (if (not (fx= (c-fuzz-ff) 0)) (tf/chk-ok chk nil "intentional libFuzzer oracle error") nil)
+           (if (not (= (tf/getenv "ADM_FUZZ_FORCE_FAIL") 0)) (tf/chk-ok chk nil "intentional libFuzzer oracle error") nil)
            (let ((fails (tf/chk-fails chk)))
              (tf/xfree scratch) (tf/chk-free chk)
              (if (fx= fails 0) 0 1))))))))

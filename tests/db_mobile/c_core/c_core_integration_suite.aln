@@ -4,6 +4,7 @@
 ;;; rejection (--expect-reject), and ADME v1 sealed E2E (--seal-only / -DADM_HAS_SEAL).
 
 (import adm_test_ffi :as tf)
+(import adm_test_threads :as th)
 (import c_core_int_direct :as dir)
 (import c_core_int_core :as co)
 (import c_core_int_search_full :as sf)
@@ -18,7 +19,7 @@
 (extern-c c-db-prof "adm_db_profile_level" ((sh c-ptr)) -> i32)
 (extern-c c-db-open "adm_db_open" ((sh c-ptr) (nm c-str) (rw i32) (out c-ptr) (ow c-ptr) (od c-ptr)) -> i32)
 (extern-c c-prof-lvl "adm_profile_level" () -> i64)
-(extern-c c-has-seal "int_has_seal" () -> i32)
+(extern-c c-has-seal "int_has_seal" () -> bool)
 
 ;; Run --expect-reject mode: assert profile_core_native fails closed on a search-indexed DB.
 (def- run-expect-reject ((dir-arg str) (db-name str) (flt-off i64)) -> i64 (!io !ffi)
@@ -50,7 +51,7 @@
     (fx= (at res 0) 0)))
 
 ;; Run main integration workflow for default, --keep-root, or --seal-only modes.
-(def- run-main-suite ((exe str) (keep-root bool) (keep-dir str) (seal-only bool) (flt-off i64)) -> i64 (!io !fs-ro !exec !ffi !try)
+(def- run-main-suite ((exe str) (keep-root bool) (keep-dir str) (seal-only bool) (flt-off i64)) -> i64 (!io !fs-ro !exec !ffi !try !actors)
   (let ((tmpdir (if keep-root keep-dir (tf/mktemp-dir "adm_int_")))
         (chk (tf/chk-new)))
     (if (equal tmpdir "")
@@ -74,19 +75,20 @@
           (tf/chk-ok chk (and (fx>= prof 1) (fx<= prof 3)) "valid profile level 1..3")
           (ffi-write-i32 (c-sh-st sh) flt-off 2)
           (cond
-            ((and (fx= (c-has-seal) 1) seal-only)
+            ((and (c-has-seal) seal-only)
              (sl/run-sealed-e2e-tests chk sh root flt-off))
             ((fx= prof 1)
              (co/run-core-tests chk sh root tmpdir flt-off)
              (co/run-r2-mmap-tests chk sh flt-off)
              (co/run-r2-p2-adms-v2-tests chk sh flt-off)
-             (if (fx= (c-has-seal) 1) (sl/run-sealed-e2e-tests chk sh root flt-off) 0))
+             (if (c-has-seal) (sl/run-sealed-e2e-tests chk sh root flt-off) 0))
             ((fx= prof 2)
              (sf/run-search-tests chk sh root "search_e2e_db" keep-root))
             (t
              (sf/run-full-tests chk sh)
              (sf/run-search-deferred-admf-test chk sh root "full_c1_defopen_db")
              (pv/run-r2-p2-vector-host-tests chk sh root tmpdir flt-off)))
+          (th/threads-stop)
           (tf/chk-ok chk (fx= (c-sh-del sh) 0) "adm_shell_destroy ok after all DBs closed")
           (if (not keep-root) (tf/chk-ok chk (tf/rm-rf-ok tmpdir) "cleanup temp root dir ok") nil)
           (tf/xfree cfg) (tf/xfree pr) (tf/xfree pt) (tf/xfree osh)
@@ -97,7 +99,7 @@
               (progn (print (cat "[PASS] c_core_integration_test(" pname ") (" (str checks) " checks, 0 failures)")) 0))))))))
 
 ;; Entrypoint: dispatch CLI modes (--expect-reject, --child-direct, --child-p2vec-srv, --keep-root, --seal-only, default).
-(def main () -> i64 (!io !fs-ro !exec !ffi !try)
+(def main () -> i64 (!io !fs-ro !exec !ffi !try !actors)
   (let* ((argv (sys-argv))
          (argc (len argv))
          (exe (if (fx>= argc 1) (nth 0 argv) ""))
@@ -113,6 +115,7 @@
       ((and (fx= argc 3) (equal a1 "--child-direct"))
        (let ((chk (tf/chk-new)))
          (dir/run-direct-shell-test chk (cat a2 "/AlienDB-Mobile-v1") a2 flt-off)
+         (th/threads-stop)
          (let ((fails (tf/chk-fails chk))) (tf/chk-free chk) (if (fx= fails 0) 0 1))))
       ((and (fx= argc 3) (equal a1 "--child-p2vec-srv"))
        (let ((chk (tf/chk-new)))

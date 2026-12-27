@@ -1,0 +1,332 @@
+;;; tests/db_mobile/c_core/c_core_int_threads.aln -- Concurrent callers, callbacks and the killed lock holder of
+;;; c_core_integration_suite.aln: calls into the native engine that need a second real thread or process.
+
+(module c_core_int_threads
+  (import adm_test_ffi :as tf)
+  (import adm_test_threads :as th)
+  (import adm_abi :only (abi-const abi-set! abi-size))
+  (export run-dur-fence run-wrong-thread watch-self-close run-readers run-seal-xthread run-p2vec-race run-busy-ckpt
+          fork-lock-holder kill-holder kill-guard-holds)
+
+  (extern-c c-usleep "usleep" ((us u32)) -> i32)
+  (extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+  (extern-c c-fork "fork" () -> i32)
+  (extern-c c-exit "_exit" ((code i32)) -> void)
+  (extern-c c-pause "pause" () -> i32)
+  (extern-c c-fd-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-fd-read "read" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c c-lost-cb "adm_db_set_durability_lost_cb" ((db c-ptr) (cb c-ptr) (ctx c-ptr)) -> i32)
+  (extern-c c-thr-flush "adm_db_flush" ((db c-ptr) (olsn c-ptr)) -> i32)
+  (extern-c c-thr-get "adm_db_get_pk" ((db c-ptr) (tid i64) (pk i64) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
+  (extern-c c-thr-exec "adm_db_exec_raw" ((db c-ptr) (rq c-ptr) (rql u64) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c c-thr-write "adm_db_write_raw"
+            ((db c-ptr) (rq c-ptr) (rql u64) (fl i32) (rp c-ptr) (rpc u64) (rpl c-ptr)) -> i32)
+  (extern-c c-thr-close "adm_db_close" ((db c-ptr)) -> i32)
+  (extern-c c-thr-destroy "adm_shell_destroy" ((sh c-ptr)) -> i32)
+  (extern-c c-thr-store "adm_shell_store" ((sh c-ptr)) -> c-ptr)
+  (extern-c c-thr-ckpt "adm_db_maintain_checkpoint" ((db c-ptr) (rp c-ptr) (cap u64) (olen c-ptr)) -> i32)
+  (extern-c c-thr-fmt "adm_db_set_seg_format" ((db c-ptr) (f i32)) -> i32)
+  (extern-c c-thr-seal "adm_db_sync_seal" ((db c-ptr) (dir i32) (p c-ptr) (n u64) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
+  (extern-c c-thr-unseal "adm_db_sync_open" ((db c-ptr) (dir i32) (p c-ptr) (n u64) (out c-ptr) (cap u64) (olen c-ptr)) -> i32)
+  (extern-c c-thr-reopen "adm_db_vec_reopen_file"
+            ((db c-ptr) (sid i64) (tid i64) (path c-str) (mx u64) (fl u32) (olive c-ptr) (oshards c-ptr)) -> i32)
+  (extern-c c-ckpt-hook "adm_test_set_ckpt_post_flush_hook" ((hook c-ptr) (ctx c-ptr)) -> void)
+  (extern-c c-hold-init "adm_store_init" ((st c-ptr) (root c-str) (container c-str)) -> i32)
+  (extern-c c-hold-open "adm_store_open_edition" ((st c-ptr) (name c-str) (opts c-ptr) (h c-ptr)) -> i32)
+
+  ;; An argument block of 64-bit words, all blocks and buffers being exact libc allocations.
+  (def- args ((xs (list int))) -> int !ffi (let ((p (tf/xalloc (fx* 8 (len xs))))) (put-args p 0 xs) p))
+
+  ;; Stores xs in the words i.. of p.
+  (def- put-args ((p int) (i i64) (xs (list int))) -> i64 !ffi
+    (if (null xs) i (progn (ffi-write-u64 p (fx* 8 i) (car xs)) (put-args p (fx+ i 1) (cdr xs)))))
+
+  ;; Word i of the argument block p.
+  (def- arg ((p int) (i i64)) -> int !ffi (ffi-read-u64 p (fx* 8 i)))
+
+  ;; The two threads of this process.
+  (def- pool () -> int (!io !ffi !try !actors) (th/threads-start 2 thread-main))
+
+  ;; Body of both threads.
+  (def- thread-main ((cell int)) -> i64 (!io !ffi !try) (th/serve cell jobs))
+
+  ;; The jobs, each with the address of its argument block or cell.
+  (def- jobs ((job i64) (a int)) -> i64 (!io !ffi !try)
+    (case job
+      ((1) (fence-unregister a))
+      ((2) (fence-release a))
+      ((3) (wrong-thread a))
+      ((4) (reader a))
+      ((5) (seal-xthread a))
+      ((6) (race-reopen a))
+      ((7) (race-raw a))
+      (else (busy-ckpt a))))
+
+  ;; True iff rl holds the length of a valid ADMR response with status 0 in the cap bytes at p.
+  (def- admr-ok ((p int) (rl int) (cap i64)) -> bool !ffi
+    (let ((n (tf/read-size-bounded rl cap))) (and (fx>= n (abi-const "ADM_ADMP_MIN_BYTES")) (tf/admr-ok-status p n))))
+
+  ;; ---- 1. Unregistering a durability-lost callback must wait until the running callback has returned. ----
+  ;; Cell words: 0 the callback runs, 1 it may return, 2 the unregistration came back before that, 3 aborted, 4 address of the
+  ;; magic word, which the unregistering thread frees, 5 what the callback read there (0: not released in time), 6 the database.
+
+  ;; What the callback must find: the word is overwritten and freed once the unregistration has returned.
+  (def- magic () -> int 14627333965257922168)
+
+  ;; The callback, on the main thread inside adm_db_flush: waits for the release, then reads the magic word.
+  (def- on-fence-lost ((c int) (_from int) (_to int)) -> i64 !ffi
+    (th/cell-alive c)
+    (th/cell-put! c 0 1)
+    (let ((released (th/cell-wait-5s c 1 0 nil)))
+      (th/cell-lock c)
+      (let ((p (ffi-read-ptr c 160)))
+        (if (= p 0) 0 (tf/will-read p 8 8))
+        (ffi-write-u64 c 168 (if (and released (not (= p 0))) (ffi-read-u64 p 0) 0)))
+      (th/cell-unlock c)))
+
+  ;; Unregisters the callback while it runs, then destroys what it still needs if the engine did not wait.
+  (def- fence-unregister ((c int)) -> i64 !ffi
+    (if (or (not (th/cell-wait-5s c 0 0 nil)) (= (th/cell-get c 3) 1))
+      0
+      (progn
+        (c-lost-cb (th/cell-get c 6) 0 0)
+        (th/cell-lock c)
+        (if (= (ffi-read-u64 c 136) 0) (ffi-write-u64 c 144 1) nil)
+        (let ((p (ffi-read-ptr c 160))) (tf/will-write p 8 8) (ffi-write-u64 p 0 16045725885737590445) (tf/xfree p) (ffi-write-ptr c 160 0))
+        (th/cell-unlock c))))
+
+  ;; Lets the callback return after 25 ms, in which the unregistration has time to come back too early.
+  (def- fence-release ((c int)) -> i64 !ffi
+    (if (or (not (th/cell-wait-5s c 0 0 nil)) (= (th/cell-get c 3) 1)) 0 (progn (c-usleep 25000) (th/cell-put! c 1 1) 0)))
+
+  ;; Flushes db with a failing fsync, whose status goes to out-rc, while one thread unregisters the callback and another one
+  ;; releases it. True iff the unregistration waited and the callback read intact memory.
+  (def run-dur-fence ((sh int) (db int) (out-rc int)) -> bool (!io !ffi !try !actors)
+    (let* ((ts (pool)) (c (th/cell-new)) (m (tf/xalloc 8)) (st (c-thr-store sh)))
+      (ffi-write-u64 m 0 (magic))
+      (th/cell-put! c 4 m) (th/cell-put! c 6 db)
+      (let ((set (fx= (c-lost-cb db (ffi-callback on-fence-lost ((c c-ptr) (from u64) (to u64)) -> void) c) 0)))
+        (th/job-start ts 0 1 c) (th/job-start ts 1 2 c)
+        (tf/arm-fault! st (tf/fault-flush) 0 (tf/eio))
+        (ffi-write-i32 out-rc 0 (c-thr-flush db 0))
+        (tf/disarm-fault! st)
+        (let ((ran (= (th/cell-get c 0) 1)))
+          (if ran nil (progn (th/cell-put! c 3 1) (th/cell-put! c 0 1)))
+          (let* ((d0 (th/job-finish ts 0)) (d1 (th/job-finish ts 1))
+                 (ok (and set ran d0 d1 (= (th/cell-get c 2) 0) (= (th/cell-get c 5) (magic)) (= (th/cell-get c 4) 0))))
+            (c-lost-cb db 0 0)
+            (tf/xfree (th/cell-get c 4)) (th/cell-free c)
+            ok)))))
+
+  ;; ---- 2. A direct shell belongs to its creator; and closing from inside the durability-lost callback. ----
+
+  ;; Statuses of get, close and destroy on a thread that does not own the shell go to out3; true iff the thread ran.
+  (def run-wrong-thread ((sh int) (db int) (out3 int)) -> bool (!io !ffi !try !actors)
+    (let* ((ts (pool)) (a (args (list sh db out3))))
+      (th/job-start ts 0 3 a)
+      (let ((ok (th/job-finish ts 0))) (tf/xfree a) ok)))
+
+  ;; The three calls of run-wrong-thread, with exact buffers.
+  (def- wrong-thread ((a int)) -> i64 !ffi
+    (let ((buf (tf/xalloc-dirty 64)) (n (tf/xalloc 8)) (out (arg a 2)))
+      (ffi-write-i32 out 0 (c-thr-get (arg a 1) 1 42 buf 64 n))
+      (ffi-write-i32 out 4 (c-thr-close (arg a 1)))
+      (ffi-write-i32 out 8 (c-thr-destroy (arg a 0)))
+      (tf/xfree n) (tf/xfree buf)
+      0))
+
+  ;; Registers a durability-lost callback that closes db. rec (16 bytes, live until the callback is cleared): 0 database, 8 calls,
+  ;; 12 status of the last close.
+  (def watch-self-close ((db int) (rec int)) -> i64 !ffi
+    (ffi-write-ptr rec 0 db) (ffi-write-i64 rec 8 0)
+    (c-lost-cb db (ffi-callback on-self-close ((rec c-ptr) (from u64) (to u64)) -> void) rec))
+
+  ;; The callback: close must refuse, since the handle is in use by its own caller.
+  (def- on-self-close ((rec int) (_from int) (_to int)) -> i64 !ffi
+    (tf/will-write rec 16 8)
+    (ffi-write-i32 rec 8 (fx+ (ffi-read-i32 rec 8) 1))
+    (ffi-write-i32 rec 12 (c-thr-close (ffi-read-ptr rec 0)))
+    0)
+
+  ;; ---- 3. Two threads that use one handle at once. ----
+
+  ;; Runs the rlen-byte request iters times on each thread, with a flush after every fourth; returns the number of failures.
+  (def run-readers ((db int) (req int) (rlen i64) (iters i64)) -> int (!io !ffi !try !actors)
+    (let* ((ts (pool)) (a (args (list db req rlen iters 1))) (b (args (list db req rlen iters 1))))
+      (th/job-start ts 0 4 a) (th/job-start ts 1 4 b)
+      (th/job-finish ts 0) (th/job-finish ts 1)
+      (let ((errs (+ (arg a 4) (arg b 4)))) (tf/xfree a) (tf/xfree b) errs)))
+
+  ;; One thread of run-readers.
+  (def- reader ((a int)) -> i64 !ffi
+    (let* ((resp (tf/xalloc-dirty 65536)) (rl (tf/xalloc 8)) (errs (read-loop a resp rl 0 0)))
+      (tf/xfree rl) (tf/xfree resp)
+      (ffi-write-i64 a 32 errs)
+      0))
+
+  ;; Runs the requests i.. and returns errs plus the number of failures.
+  (def- read-loop ((a int) (resp int) (rl int) (i i64) (errs i64)) -> i64 !ffi
+    (if (>= i (arg a 3))
+      errs
+      (progn
+        (ffi-write-i64 rl 0 0)
+        (let* ((ok (and (fx= (c-thr-exec (arg a 0) (arg a 1) (arg a 2) resp 65536 rl) 0) (admr-ok resp rl 65536)))
+               (flushed (or (not (fx= (fxmod i 4) 0)) (fx= (c-thr-flush (arg a 0) 0) 0))))
+          (read-loop a resp rl (fx+ i 1) (fx+ errs (fx+ (if ok 0 1) (if flushed 0 1))))))))
+
+  ;; ---- 4. A sealed database used and closed by a thread that did not open it. ----
+
+  ;; Writes with request wreq, reads with greq (the response goes to out, at most cap bytes, and its length to out-len), seals and
+  ;; opens the frame admc, then closes db. True iff every step worked.
+  (def run-seal-xthread ((db int) (wreq int) (wlen i64) (greq int) (glen i64) (admc int) (alen i64) (out int) (cap i64) (out-len int)) -> bool
+       (!io !ffi !try !actors)
+    (let* ((ts (pool)) (a (args (list db wreq wlen greq glen admc alen out cap out-len 0))))
+      (ffi-write-i64 out-len 0 0)
+      (th/job-start ts 0 5 a)
+      (let ((ok (and (th/job-finish ts 0) (= (arg a 10) 1)))) (tf/xfree a) ok)))
+
+  ;; The thread of run-seal-xthread; word 10 of its block tells the verdict.
+  (def- seal-xthread ((a int)) -> i64 !ffi
+    (let* ((db (arg a 0)) (cap (abi-const "ADM_ADMR_MAX_BYTES")) (rp (tf/xalloc-dirty cap)) (rl (tf/xalloc 8))
+           (ok (and (fx= (c-thr-write db (arg a 1) (arg a 2) 1 rp cap rl) 0) (admr-ok rp rl cap)
+                    (fx= (c-thr-exec db (arg a 3) (arg a 4) rp cap rl) 0) (admr-ok rp rl cap)
+                    (<= (ffi-read-u64 rl 0) (arg a 8)))))
+      (if ok
+        (progn
+          (tf/mem-copy (arg a 7) rp (tf/read-size-bounded rl cap))
+          (ffi-write-u64 (arg a 9) 0 (ffi-read-u64 rl 0)))
+        nil)
+      (tf/xfree rl) (tf/xfree rp)
+      (ffi-write-i64 a 80 (if (and ok (sync-roundtrip db (arg a 5) (tf/i64-of (arg a 6))) (fx= (c-thr-close db) 0)) 1 0))
+      0))
+
+  ;; Seals the n-byte frame admc for a peer and opens it again; true iff it comes back unchanged.
+  (def- sync-roundtrip ((db int) (admc int) (n i64)) -> bool !ffi
+    (let* ((env (tf/xalloc-dirty 256)) (pt (tf/xalloc-dirty 128)) (en (tf/xalloc 8)) (pn (tf/xalloc 8))
+           (ok (and (fx= (c-thr-seal db 1 admc n env 256 en) 0) (fx= (c-thr-unseal db 1 env (ffi-read-u64 en 0) pt 128 pn) 0)
+                    (= (ffi-read-u64 pn 0) n) (tf/mem-eq pt admc n))))
+      (tf/xfree env) (tf/xfree pt) (tf/xfree en) (tf/xfree pn)
+      ok))
+
+  ;; ---- 5. A vector file reopened while a raw request leaves a pending response. ----
+
+  ;; Lets both threads go at once; their statuses go to out2 (reopen, raw request). True iff both were there in time and ran.
+  ;; Cell words: 0 threads that are ready, 1 go (1) or give up (2), 2 a thread gave up on its own.
+  (def run-p2vec-race ((db int) (path str) (r27 int) (r27n i64) (out2 int)) -> bool (!io !ffi !try !actors)
+    (let* ((ts (pool)) (c (th/cell-new)) (p (tf/xalloc-cstr path)) (a (args (list c db p r27 r27n out2))))
+      (th/job-start ts 0 6 a) (th/job-start ts 1 7 a)
+      (let ((ready (th/cell-wait-5s c 0 2 t)))
+        (th/cell-put! c 1 (if ready 1 2))
+        (let* ((d0 (th/job-finish ts 0)) (d1 (th/job-finish ts 1)) (ok (and ready d0 d1 (= (th/cell-get c 2) 0))))
+          (tf/xfree a) (tf/xfree p) (th/cell-free c)
+          ok))))
+
+  ;; Reports the thread as ready and waits for the word to go; true iff it may.
+  (def- go-p ((c int)) -> bool !ffi
+    (th/cell-add! c 0 1)
+    (if (th/cell-wait-5s c 1 0 nil) (= (th/cell-get c 1) 1) (progn (th/cell-put! c 2 1) nil)))
+
+  ;; Reopens the vector file.
+  (def- race-reopen ((a int)) -> i64 !ffi
+    (let ((live (tf/xalloc 8)) (shards (tf/xalloc 8)) (path (tf/read-cstr (arg a 2) 4096)))
+      (if (go-p (arg a 0)) (ffi-write-i32 (arg a 5) 0 (c-thr-reopen (arg a 1) 12 1 path 4194304 1 live shards)) nil)
+      (tf/xfree live) (tf/xfree shards)
+      0))
+
+  ;; Sends the raw request with a buffer that is too short, which leaves its response pending.
+  (def- race-raw ((a int)) -> i64 !ffi
+    (let ((tiny (tf/xalloc-dirty 8)) (n (tf/xalloc 8)))
+      (if (go-p (arg a 0)) (ffi-write-i32 (arg a 5) 4 (c-thr-exec (arg a 1) (arg a 3) (arg a 4) tiny 8 n)) nil)
+      (tf/xfree n) (tf/xfree tiny)
+      0))
+
+  ;; ---- 6. A format change while a checkpoint is in flight. ----
+  ;; Cell words: 0 the checkpoint is at its hook (2: it ended without), 1 it may go on, 2 it went on alone after 5 seconds.
+
+  ;; The hook after the flush of a segment: holds the checkpoint until the format change has been tried.
+  (def- on-ckpt-pause ((_db int) (_seg int) (c int)) -> i64 !ffi
+    (th/cell-alive c)
+    (th/cell-put! c 0 1)
+    (if (th/cell-wait-5s c 1 0 nil) 0 (progn (th/cell-put! c 2 1) 0)))
+
+  ;; Runs the checkpoint, and reports one that ended without its hook.
+  (def- busy-ckpt ((a int)) -> i64 !ffi
+    (let ((resp (tf/xalloc-dirty 262144)) (rl (tf/xalloc 8)))
+      (ffi-write-i32 (arg a 2) 4 (c-thr-ckpt (arg a 1) resp 262144 rl))
+      (tf/xfree rl) (tf/xfree resp)
+      (if (= (th/cell-get (arg a 0) 0) 0) (th/cell-put! (arg a 0) 0 2) 0)
+      0))
+
+  ;; Statuses of adm_db_set_seg_format, called while the checkpoint pauses, and of the checkpoint go to out2. True iff it paused until the first one returned.
+  (def run-busy-ckpt ((db int) (out2 int)) -> bool (!io !ffi !try !actors)
+    (let* ((ts (pool)) (c (th/cell-new)) (a (args (list c db out2))))
+      (ffi-write-i32 out2 0 -999) (ffi-write-i32 out2 4 -999)
+      (c-ckpt-hook (ffi-callback on-ckpt-pause ((db c-ptr) (seg c-ptr) (c c-ptr)) -> void) c)
+      (th/job-start ts 0 8 a)
+      (let ((paused (and (th/cell-wait-5s c 0 0 nil) (= (th/cell-get c 0) 1))))
+        (if paused (ffi-write-i32 out2 0 (c-thr-fmt db 1)) nil)
+        (th/cell-put! c 1 1)
+        (let ((ok (and (th/job-finish ts 0) paused (= (th/cell-get c 2) 0))))
+          (c-ckpt-hook 0 0)
+          (tf/xfree a) (th/cell-free c)
+          ok))))
+
+  ;; ---- 7. A child process that holds the lock of a database until it is killed. ----
+
+  ;; Forks the holder; returns its pid once it has the database open, or -1.
+  (def fork-lock-holder ((root str) (container str) (name str)) -> i64 !ffi
+    (let ((fds (tf/xalloc-dirty 8)))
+      (if (not (fx= (c-pipe fds) 0))
+        (progn (tf/xfree fds) -1)
+        (let ((rd (ffi-read-i32 fds 0)) (wr (ffi-read-i32 fds 4)) (pid (c-fork)))
+          (tf/xfree fds)
+          (if (fx= pid 0)
+            (progn (tf/fd-close rd) (hold-lock root container name wr))
+            (let ((b (tf/xalloc 1)))
+              (tf/fd-close wr)
+              (let ((ready (and (fx> pid 0) (fx= (read-byte rd b) 1) (fx= (ffi-read-u8 b 0) 82))))
+                (tf/fd-close rd) (tf/xfree b)
+                (cond (ready pid) ((fx> pid 0) (progn (kill-holder pid) -1)) (t -1)))))))))
+
+  ;; read(2) of one byte, repeated when a signal interrupts it.
+  (def- read-byte ((fd i64) (b int)) -> i64 !ffi
+    (let ((n (c-fd-read fd b 1))) (if (and (fx< n 0) (tf/eintr-p (tf/errno))) (read-byte fd b) n)))
+
+  ;; The child: opens the database for writing, reports with one byte and sleeps until the parent kills it.
+  (def- hold-lock ((root str) (container str) (name str) (fd i64)) -> i64 !ffi
+    (let ((st (tf/xalloc-dirty (tf/sizeof-store))) (h (tf/xalloc-dirty (tf/sizeof-store-handle))) (opts (tf/xalloc (abi-size "AdmStoreOpenOpts"))) (b (tf/xalloc 1)))
+      (if (fx= (c-hold-init st root container) 0) nil (c-exit 2))
+      (tf/set-class! st (tf/class-power))
+      (abi-set! "AdmStoreOpenOpts" "require_writable" opts 1)
+      (if (fx= (c-hold-open st name opts h) 0) nil (c-exit 3))
+      (ffi-write-u8 b 0 82)
+      (c-fd-write fd b 1)
+      (tf/fd-close fd)
+      (sleep-forever)))
+
+  ;; Sleeps until SIGKILL; pause returns after any other signal.
+  (def- sleep-forever () -> i64 !ffi (c-pause) (sleep-forever))
+
+  ;; Kills and reaps with the given functions, which also get p; true iff the child was killed by SIGKILL. A pid that is not
+  ;; positive must reach neither function, since it would name a process group or every process.
+  (def- kill-with ((pid i64) (p int) (kill (fn (i64 int) i64 !ffi)) (reap (fn (i64 int) i64 !ffi))) -> bool !ffi
+    (and (fx> pid 0) (fx= (funcall kill pid p) 0) (fx= (funcall reap pid p) pid) (tf/killed-p (ffi-read-i32 p 0))))
+
+  ;; kill for kill-holder.
+  (def- real-kill ((pid i64) (_p int)) -> i64 !ffi (tf/kill-child pid))
+
+  ;; waitpid for kill-holder.
+  (def- real-reap ((pid i64) (p int)) -> i64 !ffi (tf/waitpid-eintr pid p))
+
+  ;; Kills and reaps the holder; true iff SIGKILL ended it.
+  (def kill-holder ((pid i64)) -> bool !ffi
+    (let* ((p (tf/xalloc 4)) (ok (kill-with pid p real-kill real-reap))) (tf/xfree p) ok))
+
+  ;; True iff pid is refused without a call of either function.
+  (def kill-guard-holds ((pid i64)) -> bool !ffi
+    (let* ((p (tf/xalloc 8)) (done (kill-with pid p count-call count-call)) (calls (ffi-read-i32 p 4)))
+      (tf/xfree p)
+      (and (not done) (fx= calls 0))))
+
+  ;; Stands in for kill and waitpid, and counts its calls in the second word at p.
+  (def- count-call ((_pid i64) (p int)) -> i64 !ffi (ffi-write-i32 p 4 (fx+ (ffi-read-i32 p 4) 1)) -1))

@@ -18,10 +18,8 @@
   (extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
   (extern-c c-fsync "fsync" ((fd i32)) -> i32)
   (extern-c c-fstat-sz "lseek" ((fd i32) (off i64) (wh i32)) -> i64)
-  (extern-c c-set-tcb "int_set_tamper_cb"
-            ((cb (c-fn ((ed-fd i32) (sn c-ptr) (user c-ptr)) -> void)) (user c-ptr)) -> void)
-  (extern-c c-get-tuser "int_get_tamper_user" () -> c-ptr)
-  (extern-c c-clr-tcb "int_clear_tamper_hook" () -> void)
+  (extern-c c-ckpt-hook "adm_test_set_ckpt_post_flush_hook" ((hook c-ptr) (ctx c-ptr)) -> void)
+  (extern-c c-tamper-sth "adm_db_store_handle" ((db c-ptr)) -> c-ptr)
 
   ;; Parse ADMP MvReal (tag 4 + le64 IEEE-754 bits) at pos, returning (bits-int . next-pos) or (0 . -1).
   (def cur-mv-real ((p int) (end i64) (pos i64)) -> (pair int i64) !ffi
@@ -269,7 +267,7 @@
 
   ;; Hash rel || 0x00 || size_le64 || file_bytes with non-CRC32C 64-bit digest via O_NOFOLLOW; returns >= 0 or -1 on error.
   (def- hash-reg-file-bound ((path str) (rel str) (exp-sz i64)) -> int !ffi
-    (let ((fd (tf/fd-open path (tf/flag-id 6))))
+    (let ((fd (tf/fd-open path (tf/o-rdonly-nofollow))))
       (if (fx< fd 0)
         -1
         (let* ((rlen (len rel))
@@ -449,11 +447,12 @@
              (tf/xfree buf) ok))))
       (t nil)))
 
-  ;; C callback invoked by adm_test_set_ckpt_post_flush_hook on main thread for tamper modes 1,2,3,5,6,7,8,9.
-  (def tamper-cb-fn ((ed-fd i64) (sn-ptr int) (ts int)) -> i64 !ffi
+  ;; Post-flush checkpoint hook, on the main thread, for tamper modes 1,2,3,5,6,7,8,9.
+  (def- tamper-cb-fn ((db int) (sn-ptr int) (ts int)) -> i64 !ffi
     (if (= ts 0)
       0
-      (let* ((mode (ffi-read-i64 ts 0))
+      (let* ((_ctx (tf/will-write ts 24 8)) (sth (c-tamper-sth db)) (ed-fd (if (= sth 0) -1 (tf/handle-ed-fd sth)))
+             (mode (ffi-read-i64 ts 0))
              (sn (tf/read-cstr sn-ptr 256)))
         (if (or (fx<= mode 0) (equal sn "")
                 (and (fx= mode 6) (not (tf/str-ends-with sn "-2.adms"))))
@@ -462,8 +461,8 @@
                  (fd
                    (cond
                      ((fx= mode 9)
-                      (tf/fd-open (cat (tf/read-cstr edp 1024) "/" sn) (tf/flag-id 7)))
-                     ((fx>= ed-fd 0) (tf/fd-openat ed-fd sn (tf/flag-id 7) 0))
+                      (tf/fd-open (cat (tf/read-cstr edp 1024) "/" sn) (tf/o-rdwr-nofollow)))
+                     ((fx>= ed-fd 0) (tf/fd-openat ed-fd sn (tf/o-rdwr-nofollow) 0))
                      (t -1))))
             (if (fx< fd 0)
               0
@@ -473,27 +472,28 @@
                 (if ok (ffi-write-i64 ts 8 (fx+ (ffi-read-i64 ts 8) 1)) nil)
                 0)))))))
 
-  ;; Install post-flush checkpoint tamper mode (1,2,3,5,6,7,8,9) and reset applied counter.
+  ;; Install post-flush checkpoint tamper mode (1,2,3,5,6,7,8,9) and reset applied counter. Word 2 of the suites keeps the
+  ;; state (24 bytes): 0 mode, 8 applied mutations, 16 edition directory.
   (def install-tamper-mode ((mode i64) (ed-dir str)) -> i64 !ffi
-    (let* ((old-ts (c-get-tuser))
-           (ts (if (= old-ts 0) (tf/xalloc 24) old-ts))
+    (let* ((old-ts (tf/word 2))
+           (ts (if (= old-ts 0) (tf/set-word! 2 (tf/xalloc 24)) old-ts))
            (old-p (ffi-read-ptr ts 16))
            (new-p (if (equal ed-dir "") 0 (tf/xalloc-cstr ed-dir))))
       (if (not (= old-p 0)) (tf/xfree old-p) nil)
       (ffi-write-i64 ts 0 mode)
       (ffi-write-i64 ts 8 0)
       (ffi-write-ptr ts 16 new-p)
-      (c-set-tcb (ffi-callback tamper-cb-fn ((ed-fd i32) (sn c-ptr) (user c-ptr)) -> void) ts)
+      (c-ckpt-hook (ffi-callback tamper-cb-fn ((db c-ptr) (sn c-ptr) (user c-ptr)) -> void) ts)
       0))
 
   ;; Clear post-flush checkpoint tamper hook (preserves applied counter until next install).
   (def clear-tamper-mode () -> i64 !ffi
-    (c-clr-tcb)
-    (let ((ts (c-get-tuser)))
+    (c-ckpt-hook 0 0)
+    (let ((ts (tf/word 2)))
       (if (not (= ts 0)) (ffi-write-i64 ts 0 0) nil)
       0))
 
   ;; Return number of files actually mutated and fsynced by the current/last tamper hook.
   (def tamper-applied () -> i64 !ffi
-    (let ((ts (c-get-tuser)))
+    (let ((ts (tf/word 2)))
       (if (= ts 0) 0 (ffi-read-i64 ts 8)))))
