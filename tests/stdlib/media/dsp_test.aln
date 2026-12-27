@@ -96,6 +96,13 @@
          (assert! (near? pass 1.0 1.0e-6) (cat "butterworth passband gain " (f64->str pass)))
          (assert! (near? corner 0.7071067811865476 1.0e-9) (cat "butterworth corner gain " (f64->str corner))))))
 
+;; A positive a2 of 2^-54 puts the roots strictly inside the unit circle when a1 = -1.
+(def- test-sos-stability-boundary () -> bool
+  (let* ((stable (oks (dsp/dsp-sos-new (f64-vec-from-list (list 1.0 0.0 0.0 1.0 -1.0 5.551115123125783e-17))) "stable"))
+         (unit (oks (dsp/dsp-sos-new (f64-vec-from-list (list 1.0 0.0 0.0 1.0 -1.0 0.0))) "unit")))
+    (and (assert! (dsp/dsp-sos-stable-p stable) "SOS poles strictly inside unit circle")
+         (assert! (not (dsp/dsp-sos-stable-p unit)) "SOS pole at 1 is not stable"))))
+
 ;; Butterworth orders 1..16, both kinds, several corners; plus bit-exact scipy coefficients.
 (def- test-butter () -> bool
   (let* ((orders (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))
@@ -104,7 +111,8 @@
          (_c (map-orders orders 21000.0 48000.0 'lowpass))
          (s3 (dsp/dsp-sos-coefs (oks (dsp/dsp-butter-sos 3 100.0 2000.0 'lowpass) "b3")))
          (s8 (dsp/dsp-sos-coefs (oks (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) "b8"))))
-    (and (assert! (equal s3 (f64-vec-from-list (list 0.00289819463372143 0.00579638926744286 0.00289819463372143 1.0 -0.726542528005361 0.0
+    (and (test-sos-stability-boundary)
+         (assert! (equal s3 (f64-vec-from-list (list 0.00289819463372143 0.00579638926744286 0.00289819463372143 1.0 -0.726542528005361 0.0
                                                      1.0 1.0 0.0 1.0 -1.647552215703991 0.7323389172728038)))
                   "butter(3, 100, fs=2000) equals scipy bit for bit")
          (assert! (f64= (f64-vec-ref s8 4) (f64-vec-ref s8 4)) "butter 8 finite")

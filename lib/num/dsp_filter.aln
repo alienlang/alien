@@ -92,14 +92,16 @@
   (def dsp-sos-stable-p ((s Sos)) -> bool
     (and (fx= (len (sos-check s)) 0) (stable-loop (sos-coefs s) 0 (sos-sections s))))
 
-  ;; Stability triangle test over sections s..n.
+  ;; Stability triangle test over sections s..n, using exact subtraction near the |a1| = 1 + a2 boundary.
   (def- stable-loop ((c f64-vec) (s i64) (n i64)) -> bool
     (if (fx>= s n)
       t
       (let* ((o (fx* s 6))
-             (a1 (f64/ (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 3))))
+             (a1 (dc/dsp-fabs (f64/ (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 3)))))
              (a2 (f64/ (f64-vec-ref c (fx+ o 5)) (f64-vec-ref c (fx+ o 3)))))
-        (and (f64< (dc/dsp-fabs a2) 1.0) (f64< (dc/dsp-fabs a1) (f64+ 1.0 a2)) (stable-loop c (fx+ s 1) n)))))
+        (and (f64< (dc/dsp-fabs a2) 1.0)
+             (if (f64< a1 0.5) (f64< a1 (f64+ 1.0 a2)) (f64< (f64- a1 1.0) a2))
+             (stable-loop c (fx+ s 1) n)))))
 
   ;; ---------------------------------------------------------------------------
   ;; RBJ Audio EQ Cookbook biquads
