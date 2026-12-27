@@ -168,20 +168,17 @@
         (mark-aggs-cols aggs (fx+ i 1) n nc
                         (if (not (null ex)) (mark-expr-cols ex nc m) (add-col-mark (p/dwaggspec-col sp) nc m))))))
 
-  (def- mark-all-cols ((i i64) (nc i64) (m !u8-vec)) -> !u8-vec
-    (if (fx>= i nc) m (mark-all-cols (fx+ i 1) nc (u8-vec-set m i 1))))
-
   ;; Extract (pushed-pred, needed-col-mask) for single-table Parquet query plans (conservatively marks all if complex).
   (def- extract-plan-pushdown ((pl p/DwPlan) (nc i64)) -> (pair (? p/DwPred) u8-vec)
     (match pl
-      ((p/PlanScan _ _ pp) (cons pp (mark-all-cols 0 nc (u8-vec-make nc 0))))
+      ((p/PlanScan _ _ pp) (cons pp (u8-vec-make nc 1)))
       ((p/PlanFilter (p/PlanScan _ _ pp) pr)
        (let ((mp (if (null pp) pr (p/PredAnd pp pr))))
-         (cons mp (mark-all-cols 0 nc (u8-vec-make nc 0)))))
+         (cons mp (u8-vec-make nc 1))))
       ((p/PlanProject (p/PlanScan _ _ pp) es _)
        ;; Keep all columns for general PlanProject(PlanScan) so row materialization never touches placeholder chunks;
        ;; PlanHashAgg(PlanScan) safely projects strictly referenced columns without full row materialization!
-       (cons pp (mark-all-cols 0 nc (u8-vec-make nc 0))))
+       (cons pp (u8-vec-make nc 1)))
       ((p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs)
        (cons pp (mark-aggs-cols aggs 0 (pvec-len aggs) nc
                                 (mark-i64-pvec gcs 0 (pvec-len gcs) nc
@@ -191,7 +188,7 @@
       ((p/PlanLimit inp _ _) (extract-plan-pushdown inp nc))
       ((p/PlanFilter inp _) (extract-plan-pushdown inp nc))
       ((p/PlanProject inp _ _) (extract-plan-pushdown inp nc))
-      (_ (cons nil (mark-all-cols 0 nc (u8-vec-make nc 0))))))
+      (_ (cons nil (u8-vec-make nc 1)))))
 
   (def- mask->col-list ((m u8-vec) (i i64) (n i64) (acc (list i64))) -> (list i64)
     (if (fx>= i n) (reverse acc)

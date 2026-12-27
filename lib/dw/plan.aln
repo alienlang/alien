@@ -290,7 +290,10 @@
 
   ;; Flatten nested PredAnd into a list of conjuncts in O(1) stack.
   (def dw-pred-split-and ((p DwPred)) -> (list DwPred)
-    (pred-split-and-lp (list p) nil))
+    (match p
+      ((PredAnd l r) (pred-split-and-lp (list l r) nil))
+      (PredTrue nil)
+      (_ (list p))))
 
   ;; Collect predicate list into a pvec for O(log N) balanced folding.
   (def- pred-list->pvec ((ps (list DwPred)) (acc (pvec DwPred))) -> (pvec DwPred)
@@ -308,6 +311,7 @@
     (cond
       ((null ps) (PredTrue))
       ((null (cdr ps)) (car ps))
+      ((null (cdr (cdr ps))) (PredAnd (car ps) (car (cdr ps))))
       (t (let ((pv (pred-list->pvec ps (pvec-empty))))
            (fold-and-balanced pv 0 (pvec-len pv))))))
 

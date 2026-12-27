@@ -58,12 +58,17 @@
                   (bind ((q i64) (u i64)) (rd-uvar s (fx+ p1 1) end 14 (fxor (fxand b0 127) (fxshl (fxand b1 127) 7)))
                     (if (fx< q 0) (values -1 0) (values q (zz-i64 u))))))))))))
 
+  ;; Read the common one- and two-byte i32 encodings before entering the bounded varint loop.
   (def- rd-zz32 ((s str) (p i64) (end i64)) -> (values i64 i64)
     (if (fx>= p end) (values -1 0)
       (let ((b (byte s p)))
         (if (fx< b 128) (values (fx+ p 1) (zz-i64 b))
-          (bind ((q i64) (u i64)) (rd-uvar32 s (fx+ p 1) end 7 (fxand b 127))
-            (if (fx< q 0) (values -1 0) (values q (zz-i64 u))))))))
+          (let ((p1 (fx+ p 1)))
+            (if (fx>= p1 end) (values -1 0)
+              (let* ((b1 (byte s p1)) (u0 (fxor (fxand b 127) (fxshl (fxand b1 127) 7))))
+                (if (fx< b1 128) (values (fx+ p1 1) (zz-i64 u0))
+                  (bind ((q i64) (u i64)) (rd-uvar32 s (fx+ p1 1) end 14 u0)
+                    (if (fx< q 0) (values -1 0) (values q (zz-i64 u))))))))))))
 
   (def- rd-zz16 ((s str) (p i64) (end i64)) -> (values i64 i64)
     (bind ((q i64) (u i64)) (rd-uvar s p end 0 0)
@@ -591,10 +596,15 @@
       (t nil)))
 
   ;; True when `ng` bit-width-1 bit-packed bytes at `buf[p..p+ng)` have all `rem` remaining bits set to 1.
+  ;; Check four full bit-packed groups at a time, leaving partial groups to the scalar check.
   (def- bp1-all-ones-p ((buf str) (p i64) (ng i64) (rem i64)) -> (values bool i64)
     (cond
       ((fx<= ng 0) (values t rem))
       ((fx<= rem 0) (values nil 0))
+      ((and (fx>= ng 4) (fx>= rem 32))
+       (if (fx= (bytes-u32-at buf p) 4294967295)
+         (bp1-all-ones-p buf (fx+ p 4) (fx- ng 4) (fx- rem 32))
+         (values nil 0)))
       ((fx>= rem 8) (if (fx= (byte buf p) 255) (bp1-all-ones-p buf (fx+ p 1) (fx- ng 1) (fx- rem 8)) (values nil 0)))
       (t
        (let ((mask (fx- (fxshl 1 rem) 1)))
