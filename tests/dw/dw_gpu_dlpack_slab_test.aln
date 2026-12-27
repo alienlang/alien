@@ -53,6 +53,7 @@
                 (list "dense" "jagged.0.values" "jagged.0.lengths" "jagged.0.offsets" "jagged.0.weights"
                       "jagged.1.values" "jagged.1.lengths" "jagged.1.offsets") 0 total)
               (r/err-p (slab/dw-gpu-slab-plan 2 64 8 groups 4607))
+              (match (slab/dw-gpu-slab-plan 129 1 7 nil 1024) ((r/Ok q) (= (slab/dwgpuslabplan-total-bytes q) 512)) ((r/Err _) nil))
               (r/err-p (slab/dw-gpu-slab-bind p 0))
               (r/err-p (slab/dw-gpu-slab-bind p 257))
               (r/err-p (slab/dw-gpu-slab-bind p 18446744073709551360))

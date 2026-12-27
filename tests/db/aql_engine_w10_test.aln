@@ -124,6 +124,8 @@
             (ck "enc-text-escape-order" (increasing (list (dbt/DbText "a") (dbt/DbText (cat "a" (bytes-byte 0)))
                                                           (dbt/DbText (cat "a" (bytes-byte 0) "b")) (dbt/DbText "ab"))))
             (ck "enc-nul-free" (nul-free key 0))
+            (ck "enc-escape-separator" (and (increasing (list (dbt/DbText (bytes-byte 0)) (dbt/DbText (bytes-byte 1)) (dbt/DbText (bytes-byte 2)) (dbt/DbText (bytes-byte 3))))
+                                             (not (equal (cx/cidx-enc-one (dbt/DbText (bytes-byte 1))) (cat "4" (bytes-byte 2) (bytes-byte 1))))))
             (ck "seek-full" (equal (cx/cidx-seek c0 (list (dbt/DbText "eng") (dbt/DbReal 2.5))) (list 1)))
             (ck "prefix-ieee-order" (equal (cx/cidx-prefix-scan c0 (list (dbt/DbText "eng")) -1) (list 2 4 1 8)))
             (ck "prefix-limit" (equal (cx/cidx-prefix-scan c0 (list (dbt/DbText "eng")) 2) (list 2 4)))

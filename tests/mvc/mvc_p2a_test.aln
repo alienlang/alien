@@ -449,6 +449,9 @@
          (_rc1 (job/job-claim-next! repo "retryq" 500))
          (_t7 (mdl/repo-set-test-clock-ms! repo 1100))
          (rf1 (job/job-fail-or-retry! repo rj-id 1 "boom1" 200))
+         ;; The job is pending again with lease-until 0: at t=0 only the status check can fence a write.
+         (_t7b (mdl/repo-set-test-clock-ms! repo 0))
+         (cmp-pending (job/job-complete! repo rj-id 1))
          ;; Backoff = 200 * 2^1 = 400 -> run-at = 1500; not claimable at 1499, claimable at 1500!
          (_t8 (mdl/repo-set-test-clock-ms! repo 1499))
          (rc-early (job/job-claim-next! repo "retryq" 500))
@@ -475,6 +478,7 @@
       (chk "poison-removed-from-jobs" (match pj-gone ((res/Ok j) (null j)) ((res/Err _) nil)))
       (chk "poison-in-dlq" (match dlq1 ((res/Ok ds) (and (fx= (len ds) 1) (fx= (job/mvcdlqjob-attempts (car ds)) 1))) ((res/Err _) nil)))
       (chk "retry-ok" (res/ok-p rf1))
+      (chk "fence-pending-job" (match cmp-pending ((res/Err e) (is-conflict-p e)) ((res/Ok _) nil)))
       (chk "retry-not-before-backoff" (match rc-early ((res/Ok j) (null j)) ((res/Err _) nil)))
       (chk "retry-due-at-backoff" (match rc-due ((res/Ok j) (and (not (null j)) (fx= (job/mvcjob-attempts j) 2))) ((res/Err _) nil)))
       (chk "jobs-stop" _stop))))

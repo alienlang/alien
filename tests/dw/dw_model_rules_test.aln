@@ -1,0 +1,227 @@
+;;; tests/dw/dw_model_rules_test.aln -- The warehouse decisions a handwritten model used to describe, checked on the
+;;; shipped code: every optimizer rewrite against the unoptimized plan through the reference evaluator (NULLs,
+;;; duplicates and unmatched rows included), set operations, windows, a CTE, CASE and IN, the ASOF executor, the
+;;; bloom and bitset filters, HLL merging, Iceberg transforms, deletes, file pruning and the GC planner, and SQL
+;;; identifier quoting. Expected rows for the direct cases are written here.
+;;;   build/alien --lib-dir lib --lib-dir tests/dw --strict-types -O2 --file tests/dw/dw_model_rules_test.aln --run main
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.ref_eval :as ref)
+(import dw.aql_exec_vec :as vec)
+(import dw.exec_join :as join)
+(import dw.exec_window :as win)
+(import dw.iceberg_ext :as icex)
+(import dw.codec_iceberg :as ice)
+(import dw.sql_render :as sql)
+(import dw_test_helpers :as th)
+
+;; Abort with label unless ok holds.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: dw model rules: " label))))
+;; Unwrap a warehouse result.
+(def- ok ((r (res/Result (list (pvec s/DwVal)) s/DwErr))) -> (list (pvec s/DwVal)) (th/ok-or-err r))
+;; A pvec from a list.
+(def- pv ((xs (list i64))) -> (pvec i64) (s/dw-pvec-from-list xs))
+;; An integer value, or NULL for the sentinel -999.
+(def- v ((n i64)) -> s/DwVal (if (fx= n -999) (s/DwValNull) (s/DwValI64 n)))
+;; Rows of two integer columns from pairs.
+(def- rows2 ((xs (list (pair i64 i64)))) -> (list (list s/DwVal))
+  (if (null xs) nil (cons (list (v (car (car xs))) (v (cdr (car xs)))) (rows2 (cdr xs)))))
+
+;; Left keys repeat, one key and one value are NULL, and 4 matches nothing. The right side repeats 1 and has a NULL key.
+(def- tables () -> (map str c/DwTable)
+  (let* ((sc (th/schema-or-die "t" (list (s/make-dwcoldef "k" (s/DwI64) t) (s/make-dwcoldef "x" (s/DwI64) t)) "t"))
+         (mk (lambda ((xs (list (pair i64 i64)))) -> c/DwTable
+               (c/dw-build-table-from-rows (s/dw-sbbf-make-table) sc (th/rows-pvec (rows2 xs)) 0))))
+    (map-put (map-put (map-put (map-put (make-map) "l" (mk (list (cons 1 10) (cons 1 11) (cons 2 -999) (cons 3 30) (cons 4 40) (cons -999 50))))
+      "r" (mk (list (cons 1 100) (cons 1 101) (cons 2 200) (cons 3 -999) (cons -999 500))))
+      "j" (mk (list (cons 1 7) (cons 1 8) (cons 2 7))))
+      "k" (mk (list (cons 1 7) (cons 2 8) (cons 2 7))))))
+
+;; Sort keys for the first n columns, NULLs first, so row order cannot hide a difference.
+(def- sort-keys ((n i64) (i i64) (acc (pvec p/DwSortKey))) -> (pvec p/DwSortKey)
+  (if (fx= i n) acc (sort-keys n (fx+ i 1) (pvec-push acc (p/make-dwsortkey i nil t)))))
+;; Rows of a plan, sorted and printed. The vectorized evaluator that queries run must agree with the reference one.
+(def- eval-rows ((pl p/DwPlan) (n i64)) -> str
+  (let* ((sorted (p/PlanSort pl (sort-keys n 0 (pvec-empty))))
+         (a (th/rows-str (ok (ref/dw-ref-eval-plan (s/dw-default-config) (tables) sorted)) ""))
+         (b (th/rows-str (ok (vec/dw-vec-eval-plan (s/dw-default-config) (tables) sorted)) "")))
+    (if (equal a b) a (error (cat "FAIL: dw model rules: vectorized " b " against reference " a)))))
+;; The optimizer must not change the rows of pl, which has n columns.
+(def- same ((label str) (pl p/DwPlan) (n i64)) -> bool
+  (chk label (equal (eval-rows pl n) (eval-rows (p/dw-optimize-plan pl) n))))
+
+;; A scan of t, a comparison of column c, and a join on the first column.
+(def- scan ((t str)) -> p/DwPlan (p/PlanScan t (pv (list 0 1)) nil))
+(def- cmp ((op p/DwCmpOp) (col i64) (n i64)) -> p/DwPred (p/PredCmp op (p/ExprCol col) (p/ExprLit (s/DwValI64 n))))
+(def- jn ((kind p/DwJoinKind)) -> p/DwPlan (p/PlanHashJoin kind (scan "l") (scan "r") (pv (list 0)) (pv (list 0)) nil nil))
+
+;; Every rewrite dw-optimize-plan performs, plus the ones it must not: a right-side IS NULL stays a left join, and
+;; a projection is left alone.
+(def- optimizer-tests () -> bool
+  (let ((gt (cmp (p/CmpGt) 1 10)) (lt (cmp (p/CmpLt) 1 40)))
+    (and (same "filter merge" (p/PlanFilter (p/PlanFilter (p/PlanDistinct (scan "l")) gt) lt) 2)
+         (same "filter into scan" (p/PlanFilter (scan "l") (p/PredAnd gt lt)) 2)
+         (same "unsatisfiable" (p/PlanFilter (scan "l") (p/PredAnd gt (p/PredFalse))) 2)
+          (same "or false is satisfiable" (p/PlanFilter (scan "l") (p/PredOr gt (p/PredFalse))) 2)
+         (same "left case is not strict" (p/PlanFilter (jn (p/JoinLeft)) (p/PredCmp (p/CmpEq) (p/ExprCase (p/PredIsNull (p/ExprCol 3)) (p/ExprLit (s/DwValI64 1)) (p/ExprCol 3)) (p/ExprLit (s/DwValI64 1)))) 4)
+         (same "unsatisfiable literal" (p/PlanFilter (scan "l") (p/PredCmp (p/CmpEq) (p/ExprLit (s/DwValI64 1)) (p/ExprLit (s/DwValI64 2)))) 2)
+         (same "inner left pushdown" (p/PlanFilter (jn (p/JoinInner)) gt) 4)
+         (same "inner right pushdown" (p/PlanFilter (jn (p/JoinInner)) (cmp (p/CmpGt) 3 100)) 4)
+         (same "inner both sides and a remainder"
+               (p/PlanFilter (jn (p/JoinInner)) (p/PredAnd gt (p/PredAnd (cmp (p/CmpGt) 3 100) (p/PredCmp (p/CmpLt) (p/ExprCol 1) (p/ExprCol 3))))) 4)
+         (same "semi left pushdown" (p/PlanFilter (jn (p/JoinSemi)) gt) 2)
+         (same "anti left pushdown" (p/PlanFilter (jn (p/JoinAnti)) gt) 2)
+         (same "left null-rejecting becomes inner" (p/PlanFilter (jn (p/JoinLeft)) (cmp (p/CmpGt) 3 100)) 4)
+         (same "left is-null stays left" (p/PlanFilter (jn (p/JoinLeft)) (p/PredIsNull (p/ExprCol 3))) 4)
+         (same "left right-side or stays" (p/PlanFilter (jn (p/JoinLeft)) (p/PredOr (p/PredIsNull (p/ExprCol 3)) (cmp (p/CmpGt) 3 150))) 4)
+         (same "projection untouched"
+               (p/PlanProject (p/PlanFilter (scan "l") gt) (s/dw-pvec-from-list (list (p/ExprCol 1))) (s/dw-pvec-from-list (list "x"))) 1)
+         (same "sort and limit" (p/PlanLimit (p/PlanSort (scan "l") (sort-keys 1 0 (pvec-empty))) 3 1) 2)
+         (chk "bloom eligibility is inner and semi only"
+              (and (p/dw-plan-bloom-eligible-p (p/JoinInner)) (p/dw-plan-bloom-eligible-p (p/JoinSemi))
+                   (not (p/dw-plan-bloom-eligible-p (p/JoinLeft))) (not (p/dw-plan-bloom-eligible-p (p/JoinAnti)))
+                   (not (p/dw-plan-bloom-eligible-p (p/JoinNullAwareAnti))))))))
+
+;; A set operation, a window, a CTE, CASE, OR and IN, each with its expected rows written here.
+(def- algebra-tests () -> bool
+  (let* ((one (lambda ((t str)) -> p/DwPlan (p/PlanScan t (pv (list 0)) nil)))
+         (win-specs (s/dw-pvec-from-list (list (p/make-dwwinspec (p/WinRowNumber) -1 (pvec-empty) (sort-keys 1 0 (pvec-empty)) -1 -1 0 (s/DwValNull) "n")
+                                               (p/make-dwwinspec (p/WinRank) -1 (pvec-empty) (sort-keys 1 0 (pvec-empty)) -1 -1 0 (s/DwValNull) "r")
+                                               (p/make-dwwinspec (p/WinDenseRank) -1 (pvec-empty) (sort-keys 1 0 (pvec-empty)) -1 -1 0 (s/DwValNull) "d"))))
+         (case-e (p/ExprCase (cmp (p/CmpGt) 1 15) (p/ExprLit (s/DwValI64 1)) (p/ExprLit (s/DwValI64 0)))))
+    (and (chk "union" (equal (eval-rows (p/PlanSetOp (p/SetUnion) (one "l") (one "r")) 1) "[NULL][1][2][3][4]"))
+         (chk "union commutes" (equal (eval-rows (p/PlanSetOp (p/SetUnion) (one "l") (one "r")) 1)
+                                      (eval-rows (p/PlanSetOp (p/SetUnion) (one "r") (one "l")) 1)))
+         (chk "union all keeps every row" (fx= (len (ok (ref/dw-ref-eval-plan (s/dw-default-config) (tables)
+                                                            (p/PlanSetOp (p/SetUnionAll) (one "l") (one "r"))))) 11))
+         (chk "intersect" (equal (eval-rows (p/PlanSetOp (p/SetIntersect) (one "l") (one "r")) 1) "[NULL][1][2][3]"))
+         (chk "except" (equal (eval-rows (p/PlanSetOp (p/SetExcept) (one "l") (one "r")) 1) "[4]"))
+         (chk "window numbers"
+              (equal (eval-rows (p/PlanWindow (p/PlanFilter (one "l") (p/PredIsNotNull (p/ExprCol 0))) win-specs) 4)
+                     "[1,1,1,1][1,2,1,1][2,3,3,2][3,4,4,3][4,5,5,4]"))
+         (chk "cte"
+              (equal (eval-rows (p/PlanWith "q" (s/dw-pvec-from-list (list "k" "x")) (p/PlanFilter (scan "l") (cmp (p/CmpGt) 1 15))
+                                  (p/PlanHashJoin (p/JoinInner) (p/PlanScan "q" (pv (list 0 1)) nil) (p/PlanScan "q" (pv (list 0 1)) nil)
+                                    (pv (list 0)) (pv (list 0)) nil nil)) 4)
+                     "[3,30,3,30][4,40,4,40]"))
+         (chk "case takes else on unknown"
+              (equal (eval-rows (p/PlanProject (scan "l") (s/dw-pvec-from-list (list (p/ExprCol 0) case-e))
+                                  (s/dw-pvec-from-list (list "k" "c"))) 2)
+                     "[NULL,1][1,0][1,0][2,0][3,1][4,1]"))
+         (chk "or and in under three-valued logic"
+              (and (equal (eval-rows (p/PlanFilter (scan "l") (p/PredOr (cmp (p/CmpEq) 0 1) (p/PredIsNull (p/ExprCol 1)))) 2)
+                          "[1,10][1,11][2,NULL]")
+                   (equal (eval-rows (p/PlanFilter (scan "l") (p/PredIn (p/ExprCol 0)
+                                                                 (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 4) (s/DwValNull))) nil)) 2)
+                          "[1,10][1,11][4,40]")))
+         (chk "topn descending"
+              (equal (th/rows-str (ok (ref/dw-ref-eval-plan (s/dw-default-config) (tables)
+                                         (p/PlanTopN (p/PlanFilter (scan "l") (p/PredIsNotNull (p/ExprCol 1)))
+                                           (pvec-push (pvec-empty) (p/make-dwsortkey 1 t nil)) 3 0))) "")
+                     "[NULL,50][4,40][3,30]"))
+         (chk "two-key join needs both keys"
+              (equal (eval-rows (p/PlanHashJoin (p/JoinInner) (scan "j") (scan "k") (pv (list 0 1)) (pv (list 0 1)) nil nil) 4)
+                     "[1,7,1,7][2,7,2,7]")))))
+
+;; ASOF through its executor: availability, both directions, ties by sequence, and the tolerance edge.
+(def- asof-tests () -> bool
+  (let* ((k0 (pv (list 0)))
+         (l (th/row-list (list (list (s/DwValI64 1) (s/DwValI64 10)))))
+         (r (th/row-list (list (list (s/DwValI64 1) (s/DwValI64 9) (s/DwValI64 11))
+                               (list (s/DwValI64 1) (s/DwValI64 9) (s/DwValI64 22))
+                               (list (s/DwValI64 1) (s/DwValI64 12) (s/DwValI64 33)) (list (s/DwValI64 1) (s/DwValI64 12) (s/DwValI64 44)))))
+         (run (lambda ((op p/DwAsofOp) (hast bool) (tol i64) (tie p/DwAsofTie)) -> str
+                (th/rows-str (ok (join/dw-exec-asof-join-rows t l r 3 k0 k0 1 1 op hast tol -1 -1 tie)) ""))))
+    (and (chk "asof backward ties" (and (equal (run (p/AsofLe) nil 0 (p/TieLastSeq)) "[1,10,1,9,22]")
+                                        (equal (run (p/AsofLe) nil 0 (p/TieFirstSeq)) "[1,10,1,9,11]")))
+         (chk "asof forward and tolerance edge"
+              (and (equal (run (p/AsofGe) t 2 (p/TieLastSeq)) "[1,10,1,12,44]")
+                   (equal (run (p/AsofGe) t 2 (p/TieFirstSeq)) "[1,10,1,12,33]")
+                   (equal (run (p/AsofGe) t 1 (p/TieLastSeq)) "[1,10,NULL,NULL,NULL]")
+                   (equal (run (p/AsofLe) t 1 (p/TieLastSeq)) "[1,10,1,9,22]")
+                   (equal (run (p/AsofLe) t 0 (p/TieLastSeq)) "[1,10,NULL,NULL,NULL]"))))))
+
+;; Key vector from a list.
+(def- keys ((xs (list i64)) (i i64) (out !i64-vec)) -> i64-vec
+  (if (null xs) out (keys (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+(def- key-vec ((xs (list i64))) -> i64-vec (keys xs 0 (i64-vec-make (len xs) 0)))
+;; Indices an i32 selection holds, printed.
+(def- sel-str ((xs i32-vec) (i i64) (acc str)) -> str
+  (if (fx= i (i32-vec-len xs)) acc (sel-str xs (fx+ i 1) (cat acc (str (i32-vec-ref xs i)) ","))))
+
+;; The bitset is exact on both sides of its range, the bloom filter never drops a built key, and merged HLL
+;; registers are the register-wise maximum.
+(def- filter-tests () -> bool
+  (let* ((build (key-vec (list -5 -5 0 7 100))) (probe (key-vec (list -6 -5 -4 0 7 8 100 101)))
+         (flt (th/ok-or-err (win/dw-bitset-build-i64 build 4194304)))
+         (bf (th/ok-or-err (win/dw-bloom-build-i64 build 0.01 7)))
+         (a (th/ok-or-err (win/dw-hll-fast-build-range (key-vec (list 1 2 3 4 5)) 0 5 10 42)))
+         (b (th/ok-or-err (win/dw-hll-fast-build-range (key-vec (list 4 5 6 7)) 0 4 10 42)))
+         (ab (th/ok-or-err (win/dw-hll-fast-build-range (key-vec (list 1 2 3 4 5 6 7)) 0 7 10 42))))
+    (and (chk "bitset exact" (equal (sel-str (win/dw-bitset-filter-sel-i64 flt probe) 0 "") "1,3,4,6,"))
+         (chk "bitset span cap"
+              (and (match (win/dw-bitset-build-i64 (key-vec (list 0 4194304)) 4194304) ((res/Err _) t) (_ nil))
+                   (match (win/dw-bitset-build-i64 (key-vec (list 0 4194303)) 4194304) ((res/Ok _) t) (_ nil))))
+         (chk "bloom keeps built keys" (equal (sel-str (th/ok-or-err (win/dw-bloom-filter-sel-i64 bf build)) 0 "") "0,1,2,3,4,"))
+         (chk "hll merge is the union"
+              (and (equal (th/ok-or-err (win/dw-hll-fast-merge a b)) ab) (equal (th/ok-or-err (win/dw-hll-fast-merge b a)) ab)
+                   (equal (th/ok-or-err (win/dw-hll-fast-merge a a)) a))))))
+
+;; Truncate over a sweep of values and widths, bucket range, delete causality at the equal sequence, file
+;; pruning, and the GC planner beside a sibling table.
+(def- trunc-loop ((v i64)) -> bool
+  (or (fx> v 500)
+      (and (trunc-widths v (list 1 2 3 7 10 100 1048576)) (trunc-loop (fx+ v 7)))))
+(def- trunc-widths ((v i64) (ws (list i64))) -> bool
+  (or (null ws)
+      (let* ((w (car ws)) (t (th/ok-or-err (icex/dw-iceberg-apply-transform-i64 (icex/IcePartTruncate w) v))))
+        (and (chk (cat "truncate " (str v) " by " (str w))
+                  (and (fx<= t v) (fx< v (fx+ t w)) (fx= (fxmod t w) 0))) (trunc-widths v (cdr ws))))))
+(def- bucket-loop ((v i64)) -> bool
+  (or (fx> v 2000)
+      (let ((b (th/ok-or-err (icex/dw-iceberg-apply-transform-i64 (icex/IcePartBucket 13) v))))
+        (and (chk "bucket range" (and (fx>= b 0) (fx< b 13))) (bucket-loop (fx+ v 37))))))
+
+(def- iceberg-tests () -> bool
+  (let* ((rows (th/row-list (list (list (s/DwValI64 1)) (list (s/DwValI64 2)) (list (s/DwValI64 3)))))
+         (pos (lambda ((seq i64)) -> (pvec icex/DwIcePosDelete)
+                (pvec-push (pvec-empty) (icex/make-dwiceposdelete "f" 0 seq))))
+         (eqd (lambda ((seq i64)) -> (pvec icex/DwIceEqDelete)
+                (pvec-push (pvec-empty) (icex/dw-iceberg-make-eq-del-1 0 (s/DwValI64 2) seq))))
+         (del (lambda ((ps (pvec icex/DwIcePosDelete)) (es (pvec icex/DwIceEqDelete))) -> str
+                (th/rows-str (icex/dw-iceberg-apply-deletes "f" 5 rows ps es) "")))
+         (files (s/dw-pvec-from-list (list (icex/make-dwicepartfile "a" (put (map) "d" "1"))
+                                           (icex/make-dwicepartfile "b" (put (map) "d" "2"))
+                                           (icex/make-dwicepartfile "c" (map)) (icex/make-dwicepartfile "e" (put (map) "d" "10")))))
+         (gc (ice/dw-lakehouse-plan-gc (s/dw-pvec-from-list (list "tbl/s1" "tbl/s2" "tbl2/s1" "tbl/metadata/v1.json" "tbl/snapshots/v1" "tbl/version-hint.text" "tbl/metadata2/x" "tbl/s2"))
+               (s/dw-pvec-from-list (list "tbl/s1")) "tbl/")))
+    (and (trunc-loop -500) (bucket-loop -2000)
+         (chk "positional delete at the equal sequence applies"
+              (and (equal (del (pos 5) (pvec-empty)) "[2][3]") (equal (del (pos 4) (pvec-empty)) "[1][2][3]")))
+         (chk "equality delete at the equal sequence does not"
+              (and (equal (del (pvec-empty) (eqd 5)) "[1][2][3]") (equal (del (pvec-empty) (eqd 6)) "[1][3]")))
+         (chk "file pruning keeps matches and files without the field"
+              (let ((kept (th/ok-or-err (icex/dw-iceberg-prune-files files "d" (icex/IcePartIdentity) (s/DwValI64 1))))
+                    (tr (th/ok-or-err (icex/dw-iceberg-prune-files files "d" (icex/IcePartTruncate 10) (s/DwValI64 19)))))
+                (and (fx= (pvec-len kept) 2) (equal (icex/dwicepartfile-path (pvec-ref kept 0)) "a")
+                     (equal (icex/dwicepartfile-path (pvec-ref kept 1)) "c")
+                     (fx= (pvec-len tr) 2) (equal (icex/dwicepartfile-path (pvec-ref tr 0)) "c") (equal (icex/dwicepartfile-path (pvec-ref tr 1)) "e"))))
+         (chk "gc planner"
+              (and (match gc ((res/Ok ks) (and (fx= (pvec-len ks) 2) (equal (pvec-ref ks 0) "tbl/s2") (equal (pvec-ref ks 1) "tbl/metadata2/x"))) (_ nil))
+                   (match (ice/dw-lakehouse-plan-gc (s/dw-pvec-from-list (list "tbl/s1")) (s/dw-pvec-from-list (list "tbl/s1")) "tbl")
+                     ((res/Err _) t) (_ nil))
+                   (match (ice/dw-lakehouse-plan-gc (s/dw-pvec-from-list (list "tbl/s1")) (pvec-empty) "tbl/") ((res/Err _) t) (_ nil)))))))
+
+;; Simple lowercase names stay bare; quoting doubles an inner quote, so names that differ stay different, and empty or control names are refused.
+(def- sql-tests () -> bool
+  (let ((q (lambda ((n str)) -> str (match (sql/sql-quote-ident n) ((res/Ok x) x) ((res/Err _) "ERR")))))
+    (chk "sql quoting"
+         (and (equal (q "a") "a") (equal (q "A") "\"A\"") (equal (q "a\"b") "\"a\"\"b\"") (not (equal (q "a\"b") (q "a\"\"b")))
+              (equal (q "A\"") "\"A\"\"\"") (equal (q "\"A") "\"\"\"A\"") (equal (q "\"") "\"\"\"\"")
+              (not (equal (q "A") (q "A\""))) (equal (q "") "ERR") (equal (q (cat "A" (bytes-byte 1))) "ERR")))))
+
+(def main () -> i64 !io
+  (if (and (optimizer-tests) (algebra-tests) (asof-tests) (filter-tests) (iceberg-tests) (sql-tests))
+    (progn (print "PASS dw_model_rules_test") 0) 1))
