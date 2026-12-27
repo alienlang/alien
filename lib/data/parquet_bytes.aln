@@ -143,12 +143,16 @@
       (t (r/Ok (make-seg base n (strbuf-to-str (bss-bytes s p k wd 0 0 (strbuf-new (fx* k wd))))
                          (fixed-offsets defs mx dense base wd 0 n 0 (i64-vec-make (fx+ n 1) 0)) nil)))))
 
+  ;; Length-sum loop with the limit and extent hoisted out of the per-value path.
+  (def- length-sum-loop ((v i64-vec) (i i64) (n i64) (lim i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let ((x (i64-vec-ref v i)))
+        (if (or (not (fixnump x)) (fx< x 0) (fx> x lim) (fx> acc (fxshl lim 4))) -1
+          (length-sum-loop v (fx+ i 1) n lim (fx+ acc x))))))
+
   ;; Checks decoded lengths: each in [0, 64 MiB]; returns their sum or -1.
   (def- length-sum ((v i64-vec) (i i64) (acc i64)) -> i64
-    (if (fx= i (len v)) acc
-      (let ((x (i64-vec-ref v i)))
-        (if (or (not (fixnump x)) (fx< x 0) (fx> x (w/string-limit)) (fx> acc (fx* 16 (w/string-limit)))) -1
-          (length-sum v (fx+ i 1) (fx+ acc x))))))
+    (length-sum-loop v i (len v) (w/string-limit) acc))
 
   ;; Spaced offsets from dense lengths.
   (def- length-offsets ((lens i64-vec) (defs i64-vec) (mx i64) (dense bool) (base i64) (i i64) (n i64) (k i64)
@@ -165,7 +169,7 @@
   (def- lengths ((s str) (p i64) (end i64) (k i64)) -> (r/Result (pair i64 i64-vec) str)
     (let ((e (d/scan s p end k 32)))
       (if (fx< e 0) (r/Err "parquet: malformed delta length stream")
-        (r/Ok (cons e (d/fill s p k 32 (i64-vec-make k 0) 0))))))
+        (r/Ok (cons e (d/fill-in s p k 32 (i64-vec-make k 0) 0))))))
 
   ;; DELTA_LENGTH_BYTE_ARRAY: lengths, then all payloads back to back, borrowed from the page buffer.
   (def delta-length-seg ((s str) (p i64) (end i64) (k i64) (base i64) (n i64) (defs i64-vec) (mx i64) (dense bool))
@@ -178,23 +182,27 @@
            (r/Ok (make-seg base n s (length-offsets lens defs mx dense base 0 n 0 q
                                                     (i64-vec-set (i64-vec-make (fx+ n 1) 0) 0 q)) nil)))))))
 
-  ;; Checks that every prefix fits the previous value; the first prefix must be zero.
-  (def- prefixes-ok? ((pre i64-vec) (suf i64-vec) (i i64) (prev i64)) -> bool
-    (or (fx= i (len pre))
-        (let ((x (i64-vec-ref pre i)))
-          (and (fixnump x) (fx>= x 0) (fx<= x prev) (fx<= (fx+ x (i64-vec-ref suf i)) (w/string-limit))
-               (prefixes-ok? pre suf (fx+ i 1) (fx+ x (i64-vec-ref suf i)))))))
+  ;; One fused validation pass over DELTA_BYTE_ARRAY lengths: it checks every suffix range, every prefix
+  ;; against the previous value (the first prefix therefore must be zero) and both running totals, and fills
+  ;; the dense value lengths. Returns (values lengths suffix-total total); a negative suffix total is failure.
+  (def- delta-lengths-check ((pre i64-vec) (suf i64-vec) (i i64) (n i64) (lim i64) (prev i64)
+                             (stotal i64) (total i64) (all !i64-vec)) -> (values i64-vec i64 i64)
+    (if (fx= i n) (values (let ((done all)) done) stotal total)
+      (let* ((x (i64-vec-ref pre i)) (y (i64-vec-ref suf i)) (cap (fxshl lim 4)))
+        (if (or (not (fixnump x)) (not (fixnump y)) (fx< y 0) (fx> y lim)
+                (fx< x 0) (fx> x prev) (fx> (fx+ x y) lim) (fx> stotal cap) (fx> total cap))
+          (values (let ((done all)) done) -1 -1)
+          (delta-lengths-check pre suf (fx+ i 1) n lim (fx+ x y) (fx+ stotal y) (fx+ total (fx+ x y))
+                               (i64-vec-set all i (fx+ x y)))))))
 
-  ;; Materializes DELTA_BYTE_ARRAY values: each is a prefix of the previous value followed by a stored suffix.
-  (def- front-coded ((s str) (q i64) (pre i64-vec) (suf i64-vec) (i i64) (prev str) (out !strbuf)) -> !strbuf
-    (if (fx= i (len pre)) out
+  ;; Materializes DELTA_BYTE_ARRAY values directly into the output builder: each prefix is a back-reference
+  ;; to the previous value already in the builder and each suffix is a bulk slice, so no value is allocated.
+  (def- front-coded ((s str) (q i64) (pre i64-vec) (suf i64-vec) (i i64) (n i64) (prev i64) (out !strbuf)) -> !strbuf
+    (if (fx= i n) out
       (let* ((a (i64-vec-ref pre i)) (k (i64-vec-ref suf i)) (q2 (fx+ q k))
-             (v (if (fx= a 0) (sub s q q2) (cat (sub prev 0 a) (sub s q q2)))))
-        (front-coded s q2 pre suf (fx+ i 1) v (strbuf-push-str! out v)))))
-
-  ;; Sums prefix and suffix lengths into dense value lengths.
-  (def- add-lengths ((a i64-vec) (b i64-vec) (i i64) (out !i64-vec)) -> !i64-vec
-    (if (fx= i (len a)) out (add-lengths a b (fx+ i 1) (i64-vec-set out i (fx+ (i64-vec-ref a i) (i64-vec-ref b i))))))
+             ((o1 !strbuf) (if (fx= a 0) out (strbuf-push-backref! out prev a))))
+        (front-coded s q2 pre suf (fx+ i 1) n (fx+ a k)
+                     (if (fx= k 0) o1 (strbuf-push-slice! o1 s q q2))))))
 
   ;; True when every value length equals wd (FIXED_LEN_BYTE_ARRAY under DELTA_BYTE_ARRAY).
   (def- widths-equal? ((v i64-vec) (wd i64) (i i64)) -> bool
@@ -210,16 +218,16 @@
        (match (lengths s (car pv) end k)
          ((r/Err e) (r/Err e))
          ((r/Ok sv)
-          (let* ((pre (cdr pv)) (suf (cdr sv)) (q (car sv)) (stotal (length-sum suf 0 0))
-                 (all (add-lengths pre suf 0 (i64-vec-make k 0))) (total (length-sum all 0 0)))
+          (let ((pre (cdr pv)) (suf (cdr sv)) (q (car sv)))
+            (bind ((all i64-vec) (stotal i64) (total i64))
+              (delta-lengths-check pre suf 0 k (w/string-limit) 0 0 0 (i64-vec-make k 0))
             (cond
-              ((or (fx< stotal 0) (fx> stotal (fx- end q)) (fx< total 0) (fx> total (w/string-limit))
-                   (and (fx> k 0) (not (fx= (i64-vec-ref pre 0) 0))) (not (prefixes-ok? pre suf 0 0)))
+              ((or (fx< stotal 0) (fx> stotal (fx- end q)) (fx< total 0) (fx> total (w/string-limit)))
                (r/Err "parquet: invalid DELTA_BYTE_ARRAY prefixes or lengths"))
               ((and (fx> wd 0) (not (widths-equal? all wd 0))) (r/Err "parquet: delta fixed-length value has wrong width"))
               ((fx> total room) (r/Err (w/budget-error "bytes")))
-              (t (r/Ok (make-seg base n (strbuf-to-str (front-coded s q pre suf 0 "" (strbuf-new total)))
-                                 (length-offsets all defs mx dense base 0 n 0 0 (i64-vec-make (fx+ n 1) 0)) nil))))))))))
+              (t (r/Ok (make-seg base n (strbuf-to-str (front-coded s q pre suf 0 k 0 (strbuf-new total)))
+                                 (length-offsets all defs mx dense base 0 n 0 0 (i64-vec-make (fx+ n 1) 0)) nil)))))))))))
 
   ;; Gathers dictionary lengths for dense indices into spaced offsets.
   (def- gather-offsets ((dict Seg) (idx i64-vec) (defs i64-vec) (mx i64) (dense bool) (base i64) (i i64) (n i64)

@@ -19,7 +19,7 @@
           sat-add-fx chunk-lpt-w job-lpt-w id-order sort-weights-desc lpt-sort-jobs
           plans-list-max-raw sort-plans-desc reorder-plans pack-lpt-buckets bkts-to-plans
           decode-plan-i64 decode-plan-i32 decode-bkt-i64 decode-bkt-i32
-          decode-bkt-i64-plans decode-bkt-i32-plans)
+          decode-bkt-i64-plans decode-bkt-i32-plans uncomp-1span-vals)
 
   ;; Decoded values by level entry. Ints hold BOOLEAN (0/1) and INT64 (full 64-bit lanes); I32s holds physical
   ;; INT32 values in native 32-bit storage; Floats hold FLOAT and DOUBLE widened to f64 with canonical NaNs, plus
@@ -78,9 +78,22 @@
   (defmacro present? (dense defs i mx)
     `(or ,dense (fx= (i64-vec-ref ,defs ,i) ,mx)))
 
-  ;; Counts entries at the maximum definition level in [i, stop).
+  ;; One present entry as 0/1, for the unrolled count below.
+  (defmacro present-01 (defs i mx)
+    `(if (fx= (i64-vec-ref ,defs ,i) ,mx) 1 0))
+
+  ;; Counts entries at the maximum definition level in [i, stop), eight lanes at a time so the common
+  ;; nullable page does not pay a loop branch and a carried dependency per entry.
   (def count-present ((defs i64-vec) (mx i64) (i i64) (stop i64) (acc i64)) -> i64
-    (if (fx= i stop) acc (count-present defs mx (fx+ i 1) stop (if (fx= (i64-vec-ref defs i) mx) (fx+ acc 1) acc))))
+    (cond
+      ((fx<= (fx+ i 8) stop)
+       (count-present defs mx (fx+ i 8) stop
+                      (fx+ acc (fx+ (fx+ (fx+ (present-01 defs i mx) (present-01 defs (fx+ i 1) mx))
+                                         (fx+ (present-01 defs (fx+ i 2) mx) (present-01 defs (fx+ i 3) mx)))
+                                    (fx+ (fx+ (present-01 defs (fx+ i 4) mx) (present-01 defs (fx+ i 5) mx))
+                                         (fx+ (present-01 defs (fx+ i 6) mx) (present-01 defs (fx+ i 7) mx)))))))
+      ((fx>= i stop) acc)
+      (t (count-present defs mx (fx+ i 1) stop (fx+ acc (present-01 defs i mx))))))
 
   ;; The physical byte width of a fixed-size type (0 for BOOLEAN and BYTE_ARRAY).
   (def- type-width ((ty i64) (wd i64)) -> i64
@@ -319,7 +332,7 @@
   (def- ints64 ((s str) (q i64) (defs i64-vec) (mx i64) (out !i64-vec) (i i64) (stop i64)) -> !i64-vec
     (cond ((fx= i stop) out)
           ((fx= (i64-vec-ref defs i) mx)
-           (ints64 s (fx+ q 8) defs mx (i64-vec-set out i (bytes-i64-at s q)) (fx+ i 1) stop))
+           (ints64 s (fx+ q 8) defs mx (i64-vec-set out i (u64->i64 (bytes-u64-at s q))) (fx+ i 1) stop))
           (t (ints64 s q defs mx out (fx+ i 1) stop))))
 
   ;; PLAIN BOOLEAN: bit k of the LSB-first packed values.
@@ -402,7 +415,7 @@
                        (else (if dense (str-to-i64-into! s q out base (fx- stop base)) (ints64 s q defs mx out base stop)))))
         ((or (fx= enc 2) (fx= enc 8)) (gather-ints dv (prep-aux pr) nil 0 defs mx dense out base stop))
         ((fx= enc 3) (gather-ints dv (prep-aux pr) t 0 defs mx dense out base stop))
-        ((fx= enc 5) (let (((v !i64-vec) (d/fill s q k (if (fx= ty 1) 32 64) out base)))
+        ((fx= enc 5) (let (((v !i64-vec) (d/fill-in s q k (if (fx= ty 1) 32 64) out base)))
                        (if dense v (spread v defs mx base (fx- stop 1) (fx- (fx+ base k) 1)))))
         (t (bss-ints s q k (if (fx= ty 1) 4 8) 0 defs mx dense out base stop)))))
 
@@ -708,6 +721,20 @@
   ;; The NaN table of dictionary values keyed by dictionary index.
   (def dict-nan-map ((v (? Vals))) -> (map i64 int)
     (if (null v) (map) (match v ((Floats _a ns) ns) (_ (map)))))
+
+  ;; One uncompressed numeric page as a bulk copy, matching the single-chunk and parallel readers: the
+  ;; sequential reader used to zero-fill a chunk vector and then overwrite it lane by lane instead. A
+  ;; NaN-bearing DOUBLE page returns nil, since the streaming path already canonicalizes those in place.
+  (def uncomp-1span-vals ((s str) (ty i64) (spans (list p/PlainSpan)) (n i64)) -> (? Vals)
+    (if (not (and (pairp spans) (null (cdr spans)) (fx= (p/plainspan-codec (car spans)) 0) (fx<= n 8388608)))
+      nil
+      (let ((q (p/plainspan-q (car spans))))
+        (cond
+          ((fx= ty 1) (I32s (bytes-to-i32-vec s q n)))
+          ((fx= ty 2) (Ints (bytes-to-i64-vec s q n)))
+          ((fx= ty 5) (let* ((fv (bytes-to-f64-vec s q n)) (sum (f64-vec-sum fv)))
+                        (if (f64= sum sum) (Floats fv (map)) nil)))
+          (t nil)))))
 
   ;; Streams required PLAIN INT64 pages into !i64-vec out using ONE reusable scratch !u8-vec (per-span codec 0/1/7).
   (def stream-plain-ints ((s str) (xs (list p/PlainSpan)) (base i64) (scratch !u8-vec) (out !i64-vec)) -> !i64-vec

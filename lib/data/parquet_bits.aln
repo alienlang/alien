@@ -304,11 +304,42 @@
     (if (or (fx= (fx+ i k) n) (fx= k cap) (not (fx= (i64-vec-ref v (fx+ i k)) x))) k
       (run-length v i n x (fx+ k 1) cap)))
 
-  ;; Packs one group of 8 values (zero padded past n) LSB-first into wd bytes.
-  (def- pack-group ((v i64-vec) (i i64) (n i64) (wd i64) (j i64) (acc int) (b !strbuf)) -> !strbuf
+  ;; Packs one group of 8 values (zero padded past n) LSB-first through a fixnum bit accumulator: at most
+  ;; 7 + wd bits are live at once, so widths up to 32 never touch exact-integer arithmetic or allocate.
+  (def- pack-group-bits ((v i64-vec) (i i64) (n i64) (wd i64) (j i64) (word i64) (nb i64) (b !strbuf)) -> !strbuf
+    (cond
+      ((fx>= nb 8) (pack-group-bits v i n wd j (fxshr word 8) (fx- nb 8) (strbuf-push-byte! b (fxand word 255))))
+      ((fx= j 8) b)
+      (t (let ((x (if (fx< (fx+ i j) n) (i64-vec-ref v (fx+ i j)) 0)))
+           (pack-group-bits v i n wd (fx+ j 1) (fx+ word (fxshl x nb)) (fx+ nb wd) b)))))
+
+  ;; Emits the low k bytes of a fixnum word, least significant first.
+  (def- emit-fx-bytes ((x i64) (k i64) (b !strbuf)) -> !strbuf
+    (if (fx= k 0) b (emit-fx-bytes (fxshr x 8) (fx- k 1) (strbuf-push-byte! b (fxand x 255)))))
+
+  ;; A full narrow group (width at most 7, the definition-level case) in one word: eight lanes and wd bytes,
+  ;; with no per-value accumulator state to carry.
+  (def- pack-group-small ((v i64-vec) (i i64) (wd i64) (b !strbuf)) -> !strbuf
+    (emit-fx-bytes (fx+ (fx+ (fx+ (i64-vec-ref v i) (fxshl (i64-vec-ref v (fx+ i 1)) wd))
+                             (fx+ (fxshl (i64-vec-ref v (fx+ i 2)) (fxshl wd 1))
+                                  (fxshl (i64-vec-ref v (fx+ i 3)) (fx* wd 3))))
+                        (fx+ (fx+ (fxshl (i64-vec-ref v (fx+ i 4)) (fxshl wd 2))
+                                  (fxshl (i64-vec-ref v (fx+ i 5)) (fx* wd 5)))
+                             (fx+ (fxshl (i64-vec-ref v (fx+ i 6)) (fx* wd 6))
+                                  (fxshl (i64-vec-ref v (fx+ i 7)) (fx* wd 7)))))
+                   wd b))
+
+  ;; Exact-integer packer for widths past 32, which no Parquet stream uses but the exported encoder still admits.
+  (def- pack-group-wide ((v i64-vec) (i i64) (n i64) (wd i64) (j i64) (acc int) (b !strbuf)) -> !strbuf
     (if (fx= j 8) (emit-bytes acc wd b)
       (let ((x (if (fx< (fx+ i j) n) (i64-vec-ref v (fx+ i j)) 0)))
-        (pack-group v i n wd (fx+ j 1) (+ acc (* x (expt2 (fx* j wd)))) b))))
+        (pack-group-wide v i n wd (fx+ j 1) (+ acc (* x (expt2 (fx* j wd)))) b))))
+
+  ;; Packs one group of 8 values (zero padded past n) LSB-first into wd bytes.
+  (def- pack-group ((v i64-vec) (i i64) (n i64) (wd i64) (b !strbuf)) -> !strbuf
+    (cond ((and (fx>= wd 1) (fx<= wd 7) (fx<= (fx+ i 8) n)) (pack-group-small v i wd b))
+          ((and (fx>= wd 0) (fx<= wd 32)) (pack-group-bits v i n wd 0 0 0 b))
+          (t (pack-group-wide v i n wd 0 0 b))))
 
   ;; Exact power of two for the packer, tail-recursive and guarded against negative shifts.
   (def- expt2-loop ((k i64) (acc int)) -> int
@@ -335,7 +366,7 @@
 
   ;; Writes the requested number of bit-packed groups.
   (def- literal-groups ((v i64-vec) (i i64) (n i64) (wd i64) (g i64) (b !strbuf)) -> !strbuf
-    (if (fx= g 0) b (literal-groups v (fx+ i 8) n wd (fx- g 1) (pack-group v i n wd 0 0 b))))
+    (if (fx= g 0) b (literal-groups v (fx+ i 8) n wd (fx- g 1) (pack-group v i n wd b))))
 
   ;; Greedy hybrid encoder: runs of at least 8 equal values become RLE runs, everything else is bit-packed in
   ;; groups of 8. A bit-packed run only ends at a multiple of 8 values or at the end of the input; stepping i by
