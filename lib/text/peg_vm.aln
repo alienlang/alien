@@ -708,8 +708,10 @@
   ;; Expands one 256-bit set at sets[sbase..sbase+7] into 256 flat u8 bytes at out[dbase..dbase+255].
   (def- expand-one-bset ((sets i32-vec) (sbase i64) (dbase i64) (b i64) (out !u8-vec)) -> !u8-vec
     (if (fx>= b 256) out
-      (let ((on (if (fx= (fxand (i32-vec-ref sets (fx+ sbase (fxshr b 5))) (fxshl 1 (fxand b 31))) 0) 0 1)))
-        (expand-one-bset sets sbase dbase (fx+ b 1) (u8-vec-set out (fx+ dbase b) on)))))
+      (let ((w (i32-vec-ref sets (fx+ sbase (fxshr b 5)))))
+        (cond ((and (fx= (fxand b 31) 0) (fx= w 0)) (expand-one-bset sets sbase dbase (fx+ b 32) out))
+              ((fx= (fxand w (fxshl 1 (fxand b 31))) 0) (expand-one-bset sets sbase dbase (fx+ b 1) out))
+              (t (expand-one-bset sets sbase dbase (fx+ b 1) (u8-vec-set out (fx+ dbase b) 1)))))))
 
   ;; Expands all ns 256-bit sets into a flat ns*256 u8-vec for single-load character-class membership tests.
   (def- expand-bsets ((sets i32-vec) (sid i64) (ns i64) (out !u8-vec)) -> u8-vec
@@ -1575,12 +1577,12 @@
            (nb (if need-memo (calc-memo-buckets n (syn/peglimits-max-memo-entries lim) memo-on) 0))
            (memo-sz (fx* nb 12))
            (max-stk (fx* (syn/peglimits-max-stack-depth lim) 6))
-           (init-stk (syn/min-i64 max-stk 6144))
+           (init-stk (syn/min-i64 max-stk (syn/max-i64 96 (syn/min-i64 6144 n))))
            (max-cap (syn/min-i64 (fx* (syn/peglimits-max-nodes lim) 4) 33554430))
-           (init-cap (syn/min-i64 max-cap (syn/max-i64 256 (syn/min-i64 n (if find-mode 65536 262144)))))
+           (init-cap (syn/min-i64 max-cap (syn/max-i64 32 (syn/min-i64 n (if find-mode 65536 262144)))))
            (max-mcap (syn/min-i64 max-cap 16777216))
            (init-mcap (if need-memo
-                        (syn/min-i64 max-mcap (syn/max-i64 1024 (syn/min-i64 (if find-mode n (fx+ (fxshl n 1) n))
+                        (syn/min-i64 max-mcap (syn/max-i64 128 (syn/min-i64 (if find-mode n (fx+ (fxshl n 1) n))
                                                                    (if find-mode 65536 2621440))))
                         0))
            (msteps (syn/peglimits-max-steps lim))

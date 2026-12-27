@@ -837,6 +837,100 @@
                               ((r/Err e) (equal (car (peg/pegerror-expected e)) "limit: max-nodes exceeded")) ((r/Ok _) nil)))))
     (and nest-err-ok dep-a dep-b dep-c wsgap-ok hc-ok intern-ok pair2-cnt-ok cf6-gate-ok ek3-ok wrap2-cnt-ok)))
 
+;; Compiles src with FastPlan optimization disabled, giving the canonical VM oracle.
+(def- must-canon ((src str)) -> peg/PegGrammar
+  (match (peg/peg-compile-opts src (peg/pegcompileopts-with-optimize (peg/default-compile-opts) nil))
+    ((r/Ok g) g) ((r/Err e) (error e))))
+
+;; Renders a full parse as its exact AST, or ERR, for FastPlan versus canonical comparison.
+(def- parse-sig ((g peg/PegGrammar) (inp str)) -> str
+  (match (peg/peg-parse g inp) ((r/Ok nd) (peg/peg-format-ast nd)) ((r/Err _) "ERR")))
+
+;; Checks that src parses inp to want exactly, and that the FastPlan AST equals the canonical VM AST.
+(def- swar-case? ((src str) (inp str) (want str)) -> bool
+  (let ((g (must-compile src)))
+    (and (equal (parse-sig g inp) want) (equal (parse-sig g inp) (parse-sig (must-canon src) inp)))))
+
+;; True iff FastPlan code contains a span of the given kind, so a sweep cannot pass by quietly taking the table path.
+(def- span-kind? ((c i32-vec) (pc i64) (kind i64)) -> bool
+  (cond ((fx>= pc (i32-vec-len c)) nil)
+        ((and (fx= (i32-vec-ref c pc) 6) (fx= (fxand (i32-vec-ref c (fx+ pc 2)) 15) kind)) t)
+        (t (span-kind? c (fx+ pc 4) kind))))
+
+;; Builds one sweep input. Mode 0/1 put b at pos behind a two-byte d1/d2 chain, mode 2 puts b last, mode 3 repeats b.
+(def- sw-inp ((sb !strbuf) (i i64) (n i64) (pos i64) (d1 i64) (d2 i64) (fill i64) (b i64) (mode i64)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (sw-inp (strbuf-push-byte! sb
+              (cond ((and (fx< i pos) (fx>= i (fx- pos 2))) (if (fx= mode 1) d2 d1))
+                    ((fx< i pos) fill)
+                    ((fx= mode 2) (if (fx= i (fx- n 1)) b fill))
+                    ((fx= mode 3) b)
+                    (t (if (fx= i pos) b fill))))
+            (fx+ i 1) n pos d1 d2 fill b mode)))
+
+;; Compares FastPlan and canonical end offsets for every input mode at one (n, pos, byte) point.
+(def- sw-modes? ((g peg/PegGrammar) (c peg/PegGrammar) (o peg/PegParseOpts) (n i64) (pos i64)
+                  (d1 i64) (d2 i64) (fill i64) (b i64) (mode i64)) -> bool
+  (or (fx>= mode 4)
+      (let ((inp (sw-inp (strbuf-new (fx+ n 1)) 0 n pos d1 d2 fill b mode)))
+        (and (fx= (vm/vm-match-at g inp pos o) (vm/vm-match-at c inp pos o))
+             (sw-modes? g c o n pos d1 d2 fill b (fx+ mode 1))))))
+
+;; Sweeps every probe byte at one (n, pos) point.
+(def- sw-bytes? ((g peg/PegGrammar) (c peg/PegGrammar) (o peg/PegParseOpts) (n i64) (pos i64)
+                  (d1 i64) (d2 i64) (fill i64) (bs (vec i64)) (bi i64)) -> bool
+  (or (fx>= bi (vec-len bs))
+      (and (sw-modes? g c o n pos d1 d2 fill (vec-ref bs bi) 0)
+           (sw-bytes? g c o n pos d1 d2 fill bs (fx+ bi 1)))))
+
+;; Sweeps every start position pos in 0..n for one input length.
+(def- sw-pos? ((g peg/PegGrammar) (c peg/PegGrammar) (o peg/PegParseOpts) (n i64) (pos i64)
+                (d1 i64) (d2 i64) (fill i64) (bs (vec i64))) -> bool
+  (or (fx> pos n)
+      (and (sw-bytes? g c o n pos d1 d2 fill bs 0) (sw-pos? g c o n (fx+ pos 1) d1 d2 fill bs))))
+
+;; Sweeps input lengths n in 0..40, which covers scalar, one chunk, two chunks, and every overlapping-tail alignment.
+(def- sw-n? ((g peg/PegGrammar) (c peg/PegGrammar) (o peg/PegParseOpts) (n i64)
+              (d1 i64) (d2 i64) (fill i64) (bs (vec i64))) -> bool
+  (or (fx> n 40) (and (sw-pos? g c o n 0 d1 d2 fill bs) (sw-n? g c o (fx+ n 1) d1 d2 fill bs))))
+
+;; Runs the full sweep for one span grammar after proving its FastPlan really carries the span kind under test.
+(def- sw-sweep? ((src str) (kind i64) (d1 i64) (d2 i64) (fill i64) (bs (vec i64))) -> bool
+  (let ((g (must-compile src)))
+    (and (span-kind? (opt/fastplan-code (must-fastplan g)) 8 kind)
+         (sw-n? g (must-canon src) (peg/pegparseopts-with-full-match (peg/default-parse-opts) nil) 0 d1 d2 fill bs))))
+
+;; Regression checks for the SWAR not2 borrow leak, plus exhaustive not2 and rg2 span sweeps against the canonical VM.
+(def- verify-swar-spans? () -> bool
+  (let* ((csv "S <- <f: [^,\\n]+> (',' <f: [^,\\n]+>)*\n")
+         (g-csv (must-compile csv))
+         (prefix-ok
+           (and (match (peg/peg-parse-prefix g-csv "10,20,30,-1")
+                  ((r/Ok nd) (and (fx= (peg/pegnode-end nd) 11)
+                                  (equal (peg/peg-format-ast nd) (parse-sig (must-canon csv) "10,20,30,-1"))))
+                  ((r/Err _) nil))
+                ;; A prefix parse must keep the negative field rather than stopping at the comma before it.
+                (match (peg/peg-parse-prefix g-csv "10,20,30,-1,")
+                  ((r/Ok nd) (fx= (peg/pegnode-end nd) 11)) ((r/Err _) nil)))))
+    (and prefix-ok
+         ;; The reported borrow-leak repros. Each one puts a delimiter just before the span and delimiter^1 at its start.
+         (swar-case? csv "10,20,30,-1" "(S 0..11 (f 0..2 \"10\") (f 3..5 \"20\") (f 6..8 \"30\") (f 9..11 \"-1\"))")
+         (swar-case? csv "abc,-def" "(S 0..8 (f 0..3 \"abc\") (f 4..8 \"-def\"))")
+         (swar-case? "S <- 'amount,' <neg: [^,\\n]+> / <raw: .*>\n" "amount,-1" "(S 0..9 (neg 7..9 \"-1\"))")
+         (swar-case? "S <- 'color=' '\"' <v: [^\"\\n]*> '\"'\n" "color=\"#fff\"" "(S 0..12 (v 7..11 \"#fff\"))")
+         (swar-case? "S <- <a: [^:\\n]+> ':' <b: [^:\\n]+>\n" "abcd:;ef" "(S 0..8 (a 0..4 \"abcd\") (b 5..8 \";ef\"))")
+         (swar-case? "S <- <a: [^ \\n]+> ' ' <b: [^ \\n]+>\n" "abcd !ef" "(S 0..8 (a 0..4 \"abcd\") (b 5..8 \"!ef\"))")
+         ;; Chained borrow: the comma borrows through both following '-' bytes under the old subtraction mask.
+         (swar-case? "S <- '\"' ',' <v: [^,\\n]+>\n" "\",--cd\"" "(S 0..7 (v 2..7 \"--cd\\\"\"))")
+         ;; not2 probes cover d, d^1, and d^0x80 for both delimiters, plus 0x00, 0x7F, 0x80, and 0xFF.
+         (sw-sweep? "S <- [^,\\n]*\n" 7 44 10 97 (vec 44 45 172 10 11 138 0 127 128 255))
+         (sw-sweep? "S <- [^\\x80\\xff]*\n" 7 128 255 97 (vec 128 129 0 255 254 127 64))
+         ;; rg2 probes cover lo-1/lo/hi/hi+1 for both ranges, the byte extremes, single-byte ranges, and ranges pinned
+         ;; to 0x00 and 0x7F where lo-1 or a second range cannot exist.
+         (sw-sweep? "S <- [a-z0-9]*\n" 8 48 97 109 (vec 47 48 57 58 96 97 122 123 0 127 128 255))
+         (sw-sweep? "S <- [bx]*\n" 8 98 120 98 (vec 97 98 99 119 120 121 0 127 128 255))
+         (sw-sweep? "S <- [\\x00-\\x00\\x7f-\\x7f]*\n" 8 0 127 0 (vec 0 1 126 127 128 255)))))
+
 ;; Entry point returning pass marker when all FastPlan optimization and security checks succeed.
 (def main () -> str
   (cond
@@ -847,4 +941,5 @@
     ((not (verify-table-free-spans?)) "FAIL: table-free-spans")
     ((not (verify-pair2-invariants?)) "FAIL: pair2-invariants")
     ((not (verify-mutant-killers?)) "FAIL: mutant-killers")
+    ((not (verify-swar-spans?)) "FAIL: swar-spans")
     (t "PEG_OPT_REGRESS_OK ALL_TESTS_PASSED")))

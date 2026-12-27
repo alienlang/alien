@@ -1,7 +1,6 @@
 ;;; lib/text/peg_fast.aln -- Compact L1i-resident FastPlan VM (O(1) stack on Wasm32 --wasm-no-tail-call),
 ;;; 64-bit packed buffers, zero-stack flat/LR loops, SIMD scanners, opcode fusion, and flat AST builder.
 ;;; 100% pure (`--caps none --strict-types`). Imports `result`, `text.peg_syntax`, and `text.peg_opt`.
-
 (module text.peg_fast
   (import result :as r)
   (import text.peg_syntax :as syn)
@@ -10,7 +9,6 @@
           fastout-err-pos fastout-steps-used fastout-cap-log
           SealedFastPlan compile-and-seal-fastplan seal-fastplan sealed-fastplan-plan run-sealed-fast-vm
           optimize-fastplan run-fast-vm build-ast-flat build-ast-flat64 fast-limit-error)
-
   ;; Packs an EV_LEAF event (tag 0: pos:27 | span:16 | cid:14).
   (defmacro mk-ev-leaf (pos span cid) `(fxor ,pos (fxor (fxshl ,span 27) (fxshl ,cid 43))))
   ;; Packs an EV_OPEN event (tag 1: pos:27 | cid:28).
@@ -53,7 +51,6 @@
   ;; Writes a 4-word stride-4 FastPlan instruction at pc into unique !i32-vec c (non-acyclic cold helper).
   (def- fset4! ((c !i32-vec) (pc i64) (w0 i64) (w1 i64) (w2 i64) (w3 i64)) -> !i32-vec
     (if (fx< pc 0) (fset4! c pc w0 w1 w2 w3) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set c pc w0) (fx+ pc 1) w1) (fx+ pc 2) w2) (fx+ pc 3) w3)))
-
   ;; Pass-1 peephole on resolved stride-4 code (0 PC shifts).
   (def- peephole-fcode ((code !i32-vec) (pc i64) (end i64)) -> !i32-vec
     (if (fx>= pc end) code
@@ -99,13 +96,11 @@
                  (peephole-fcode (fset4! code pc 31 pa pb (fx+ pc 8)) (fx+ pc 8) end))
                (peephole-fcode code (fx+ pc 4) end))))
           (t (peephole-fcode code (fx+ pc 4) end))))))
-
   ;; @opt-hot True iff byte set at sbase matches the exact set of non-negative entries in luts[lbase..lbase+255].
   (def- bset-matches-lut? ((bsets u8-vec) (sbase i64) (luts i32-vec) (lbase i64) (b i64)) -> bool
     (or (fx>= b 256)
         (and (eq (not (fx= (u8-vec-ref bsets (fx+ sbase b)) 0)) (fx>= (i32-vec-ref luts (fx+ lbase b)) 0))
              (bset-matches-lut? bsets sbase luts lbase (fx+ b 1)))))
-
   ;; Pass-2 jump-target-safe superinstruction fusion without shifting any PC.
   (def- fuse-fcode ((code !i32-vec) (tgts u8-vec) (bsets u8-vec) (luts i32-vec) (pc i64) (end i64)) -> !i32-vec
     (if (fx>= pc end) code
@@ -146,7 +141,6 @@
                 (fx= (fx- (fxshr (i32-vec-ref code (fx+ pc 10)) 12) 1) (fx- (fxshr a 9) 1)))
            (fuse-fcode (i32-vec-set code pc 40) tgts bsets luts (fx+ pc 8) end))
           (t (fuse-fcode code tgts bsets luts (fx+ pc 4) end))))))
-
   ;; Pass-3 fusion (Fusion E+): fuses CLOSE_CAP(cid, nx) targeting SP_TC(oc>0)+DELIM(k=2, fused next-char)+CALL_SWITCH into op=57.
   (def- fuse-close-sptc ((code !i32-vec) (pc i64) (end i64)) -> !i32-vec
     (if (fx>= pc end) code
@@ -162,7 +156,6 @@
               (fuse-close-sptc (i32-vec-set (i32-vec-set code pc 57) (fx+ pc 3) tpc) (fx+ pc 4) end)
               (fuse-close-sptc code (fx+ pc 4) end)))
           (fuse-close-sptc code (fx+ pc 4) end)))))
-
   ;; Pass-4: pre-tags CALL_SWITCH (22->86/150) and PEEK_SET+CALL_SWITCH (54->118) for single-site fsep-drive! entry.
   (def- fuse-loop-entries ((code !i32-vec) (pc i64) (end i64)) -> !i32-vec
     (if (fx>= pc end) code
@@ -188,14 +181,12 @@
                        (fx<= (fxshr (i32-vec-ref code (fx+ rtpc 9)) 16) 4095))))
            (fuse-loop-entries (i32-vec-set code pc 86) (fx+ pc 4) end))
           (t (fuse-loop-entries code (fx+ pc 4) end))))))
-
   ;; Compact 4-field instruction check helper using 6-arg 2-word self-recursion (zero wrapper, non-inlined on x64/Wasm32).
   (def- lr2-eq4? ((code &i32-vec) (pc i64) (op i64) (a i64) (b i64) (c i64)) -> bool
     (if (fx< op 0)
       (and (fx= (i32-vec-ref code pc) a) (fx= (i32-vec-ref code (fx+ pc 1)) b))
       (and (fx= (i32-vec-ref code pc) op) (fx= (i32-vec-ref code (fx+ pc 1)) a)
            (lr2-eq4? code (fx+ pc 2) -1 b c 0))))
-
   ;; Verifies atom LUT mlb maps u-ch->unary, o-ch->group(add-pc), [lo..hi]->leaf; pk0=lo:8|hi:8|lcid:10|uch:8|ucid:10|och:8|cch:8.
   (def- lr2-check-lut? ((code &i32-vec) (luts &i32-vec) (end i64) (mlb i64) (u-lb i64) (add-pc i64)
                         (join-pc i64) (leaf-op i64) (pk0 i64) (b i64)) -> bool
@@ -223,7 +214,6 @@
                   (lr2-eq4? code tpc leaf-op (if is-ret (fxor lo 256) lo) hi (fx+ lcid 1))))
             (t (fx< tpc 0)))
           (lr2-check-lut? code luts end mlb u-lb add-pc join-pc leaf-op pk0 (fx+ b 1))))))
-
   ;; Unified level-0 (lvl=0: cid) / level-1 (lvl=1: cid | 4096) operator scanner into ONE 256-entry LUT; stores count or -1 at out[meta].
   (def- lr2-fill-ops! ((code &i32-vec) (luts &i32-vec) (end i64) (lvl i64) (lb i64) (ret-pc i64)
                        (sub-or-ulb i64) (add-pc i64) (pk0 i64) (out !i32-vec) (off0 i64) (meta i64) (b i64) (cnt i64)) -> !i32-vec
@@ -248,7 +238,6 @@
                 (lr2-fill-ops! code luts end lvl lb ret-pc sub-or-ulb add-pc pk0
                   (i32-vec-set out (fx+ off0 b) v) off0 meta (fx+ b 1) (fx+ cnt 1)))
               (i32-vec-set out meta -1)))))))
-
   ;; @opt-hot Scans luts[sub-lb..sub-lb+255] once for leaf/unary/group bytes; sb packs sub-lb<<9|b, res packs lch|uch<<9|och<<18.
   (def- lr2-find-3ch ((code &i32-vec) (luts &i32-vec) (sb i64) (res i64)) -> i64
     (let ((b (fxand sb 511)))
@@ -262,14 +251,12 @@
             (cond ((and (fx= op 104) (fx= (fxand res 511) 511)) (fxor (fxand res -512) b))
                   ((and (fx> oc 0) (fx= (fxand (fxshr res 9) 511) 511)) (fxor (fxand res -261633) (fxshl b 9)))
                   ((and (fx= oc 0) (fx= (fxshr res 18) 511)) (fxor (fxand res 262143) (fxshl b 18))) (t res)))))))
-
   ;; Copies luts[0..olen) and writes reversed nested-container descriptor words into dst[idx..dlen) (cold, avoids SIMD fcopy-i32 inline).
   (def- write-nest-descs! ((dst !i32-vec) (src i32-vec) (i i64) (olen i64) (xs (list i64)) (idx i64)) -> !i32-vec
     (cond
       ((fx< i olen) (write-nest-descs! (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) olen xs idx))
       ((null xs) dst)
       (t (write-nest-descs! (i32-vec-set dst idx (car xs)) src i olen (cdr xs) (fx- idx 1)))))
-
   ;; Pre-verifies op=30 simple-escape stub at pc (BCE-clean via end = i32-vec-len code); sets bit 24 + sid/step in code[pc+2].
   (def- preverify-op30! ((code !i32-vec) (bsets u8-vec) (luts i32-vec) (pc i64)) -> !i32-vec
     (let ((end (i32-vec-len code)))
@@ -293,7 +280,6 @@
                 (i32-vec-set code (fx+ pc 2) (fxor (fxand db 16391) (fxor (fxshl sid 3) (fxor (if has-j2 32768 0) 16777216))))
                 code))
             code)))))
-
   ;; Pre-verifies op=27 nested array/object container at pc (BCE-clean); prepends 5 descriptor words on hit.
   (def- preverify-op27 ((code &i32-vec) (tgts u8-vec) (luts i32-vec) (pc i64) (dacc (list i64))) -> (list i64)
     (let ((end (i32-vec-len code)))
@@ -340,7 +326,6 @@
                           (cons (fxor cc-id (fxor (fxshl oc-id 10) (fxshl rkcid 20)))
                             (cons (fxor (fxand da 65535) (fxshl ncb 16)) (cons w1 (cons w0 dacc)))))
                         dacc)))))))))))
-
   ;; Compact compile-time pre-verification driver batching op=27 5-word descriptors in O(L + 5K); returns FastPlan directly (0 IPA pair clone!).
   (def- preverify-fcode! ((code !i32-vec) (tgts u8-vec) (bsets u8-vec) (luts i32-vec)
                          (pc i64) (end i64) (dacc (list i64)) (dlen i64) (fp opt/FastPlan)) -> opt/FastPlan
@@ -357,7 +342,6 @@
                (preverify-fcode! code tgts bsets luts (fx+ pc 4) end dacc dlen fp)
                (preverify-fcode! (i32-vec-set code (fx+ pc 4) (fx- -12 (fxshl dlen 5))) tgts bsets luts (fx+ pc 8) end nd (fx+ dlen 5) fp))))
           (t (preverify-fcode! code tgts bsets luts (fx+ pc 4) end dacc dlen fp))))))
-
   ;; Verifies byte-set psid covers [b..hi] plus unary/open bytes packed in m1 (tiny leaf loop avoiding lr2-stmt-ok? peel bloat).
   (def- lr2-bset-ok? ((bsets u8-vec) (sbase i64) (b i64) (hi i64) (m1 i64)) -> bool
     (cond
@@ -365,7 +349,6 @@
                        (not (fx= (u8-vec-ref bsets (fx+ sbase (fxand (fxshr m1 18) 255))) 0))))
       ((fx= (u8-vec-ref bsets (fx+ sbase b)) 0) nil)
       (t (lr2-bset-ok? bsets sbase (fx+ b 1) hi m1))))
-
   ;; Verifies CALL at pc is a jump-target-safe direct-LR statement loop eligible for op=214.
   (def- lr2-stmt-ok? ((code &i32-vec) (tgts u8-vec) (bsets u8-vec) (luts i32-vec)
                       (pc i64) (end i64) (meta-off i64)) -> bool
@@ -380,7 +363,6 @@
                 (fx= (i32-vec-ref code (fx+ pc 12)) 17) (fx= (i32-vec-ref code (fx+ pc 13)) (fx- pc 4))
                 (fx= (i32-vec-ref code (fx+ pc 16)) 16) (fx>= psid 0) (fx<= (fx+ sbase 256) (u8-vec-len bsets))
                 (lr2-bset-ok? bsets sbase (fxand m0 255) (fxand (fxshr m0 8) 255) (i32-vec-ref luts (fx+ meta-off 1)))))))
-
   ;; Rewrites CALL(a=add-pc, c=0) sites to op=214 (cf=6 verified statement loop) or op=182 (cf=5 single expression).
   (def- lr2-tag-calls! ((code !i32-vec) (tgts u8-vec) (bsets u8-vec) (luts i32-vec)
                         (pc i64) (add-pc i64) (meta-off i64)) -> !i32-vec
@@ -391,7 +373,6 @@
          (let ((op2 (if (lr2-stmt-ok? code tgts bsets luts pc end meta-off) 214 182)))
            (lr2-tag-calls! (i32-vec-set (i32-vec-set code pc op2) (fx+ pc 3) meta-off) tgts bsets luts (fx+ pc 4) add-pc meta-off)))
         (t (lr2-tag-calls! code tgts bsets luts (fx+ pc 4) add-pc meta-off)))))
-
   ;; Detects a verified 2-level direct-LR precedence rule at add-pc; returns expanded luts with meta at end, or luts unchanged.
   (def- try-fuse-lr2-luts ((code &i32-vec) (luts i32-vec) (end i64) (add-pc i64)) -> i32-vec
     (let ((llen (i32-vec-len luts)))
@@ -430,7 +411,6 @@
                           (if (fx<= (i32-vec-ref nl2 meta) 0) luts
                             (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set nl2 meta m0) (fx+ meta 1) m1) (fx+ meta 2) cch) (fx+ meta 3) llen)))))
                     luts)))))))))
-
   ;; Scans rule-pcs[i..n) for the first verified 2-level direct-LR rule and tail-calls preverify-fcode! (0 copy, 0 IPA pair clone!).
   (def- fuse-lr2-rules ((code !i32-vec) (tgts u8-vec) (bsets u8-vec) (luts i32-vec)
                         (rpcs i32-vec) (end i64) (i i64) (n i64) (fp opt/FastPlan)) -> opt/FastPlan
@@ -439,7 +419,6 @@
         (if (fx> (i32-vec-len nluts) llen0)
           (preverify-fcode! (lr2-tag-calls! code tgts bsets nluts 8 add-pc (fx+ llen0 256)) tgts bsets nluts 8 end nil (i32-vec-len nluts) fp)
           (fuse-lr2-rules code tgts bsets luts rpcs end (fx+ i 1) n fp)))))
-
   ;; Runs jump-target-safe peephole and superinstruction fusion on a compiled FastPlan (unchanged on malformed code).
   (def optimize-fastplan ((fp opt/FastPlan)) -> opt/FastPlan
     (let* ((code0 (opt/fastplan-code fp)) (end (i32-vec-len code0)))
@@ -456,22 +435,18 @@
           (if (opt/fastplan-has-lr fp)
             (fuse-lr2-rules c5 tgts bsets luts0 rpcs end 0 (i32-vec-len rpcs) fp)
             (preverify-fcode! c5 tgts bsets luts0 8 end nil (i32-vec-len luts0) fp))))))
-
   ;; Grows unique !i32-vec by 1.5x (at least need) clamped to hard-max (preserves tail-call to SIMD fcopy-i32).
   (def- fgrow-i32 ((src !i32-vec) (copy-n i64) (need i64) (hard-max i64)) -> !i32-vec
     (let* ((cur (i32-vec-len src)) (nc (syn/min-i64 (syn/max-i64 (if (fx> cur 0) (fx+ cur (fxshr cur 1)) 64) need) hard-max)))
       (fcopy-i32 (i32-vec-make nc 0) src 0 (syn/min-i64 copy-n (syn/min-i64 cur nc)))))
-
   ;; Grows unique !i64-vec by 1.5x (at least need) clamped to hard-max; returns src unchanged if need > hard-max.
   (def- fgrow-i64 ((src !i64-vec) (copy-n i64) (need i64) (hard-max i64)) -> !i64-vec
     (if (fx> need hard-max) src
       (let* ((cur (i64-vec-len src)) (nc (syn/min-i64 (syn/max-i64 (if (fx> cur 0) (fx+ cur (fxshr cur 1)) 64) need) hard-max)))
         (fcopy-i64 (i64-vec-make nc 0) src 0 (syn/min-i64 copy-n (syn/min-i64 cur nc))))))
-
   ;; Cold helper growing cap !i64-vec to >= need (leaving cap unchanged when need > max-cap).
   (def- fgrow-cap-cold ((cap !i64-vec) (clen i64) (need i64) (aux FastAux)) -> !i64-vec
     (fgrow-i64 cap clen need (fxand (fastaux-max-cap aux) 1073741823)))
-
   ;; Borrow-safe 6-op u64 JSON-string special mask (bits 7,15..63 set for <32, >=128, '"'(34), '\\'(92); lowest bit exact).
   (defmacro swar-jstr-u64 (w)
     (let ((c20 (* 32 72340172838076673)) (c22 (* 34 72340172838076673))
@@ -480,7 +455,6 @@
               (sj--b (u64-or sj--a (u64- (u64-xor sj--w ,c22) ,c01)))
               (sj--c (u64-or sj--b (u64- (u64-xor sj--w ,c5c) ,c01))))
          (u64-and sj--c ,c80))))
-
   ;; @opt-hot Pure ro-fns 16B/8B/1B SWAR JSON-string body scanner (zero bytes-find-json-special).
   (def- fscan-jstr ((inp str) (pos i64) (n i64)) -> i64
     (cond
@@ -563,7 +537,43 @@
                  ((fx= fw--b 32) (let ((fw--p1 (fx+ fw--p 1))) (if (or (fx>= fw--p1 fw--n) (fx> (byte ,inp fw--p1) 32)) fw--p1 (fskip-ws ,inp fw--n fw--p1))))
                  (t (fskip-ws ,inp fw--n fw--p)))))))
 
-  ;; Dispatches a classified 0+ span scan (0=bset, 1=ws, 2=json-str, 3=range, 4=not-byte, 5=ascii, 6=not-html).
+  ;; Borrowing SWAR equality mask for full chunks, where only the lowest set bit matters and that bit is exact.
+  (defmacro swar-eq-m (w bc) `(let ((se--x (fxxor ,w ,bc))) (fxand (fxand (fx- se--x 282578800148737) (fxxor se--x -1)) 36170086419038336)))
+  ;; Carry-free exact equality mask for the overlapping tail, where prefix lanes get masked after the fact.
+  (defmacro swar-eq-x (w bc) `(let ((se--x (fxxor ,w ,bc))) (fxand (fxxor (fxor (fx+ (fxand se--x 35887507618889599) 35887507618889599) se--x) -1) 36170086419038336)))
+  ;; SWAR range mask over 7-bit lanes: high bit set for bytes inside the range encoded by broadcasts p and q.
+  (defmacro swar-rg-m (a p q) `(fxand (fx- ,a ,p) (fxxor (fx- ,a ,q) -1)))
+  ;; Broadcasts one byte value into all 7 lanes of a 56-bit word.
+  (defmacro swar-bc (c) `(fx* 282578800148737 (fxand ,c 255)))
+  ;; Finds the first byte in inp[pos..n) equal to one of two broadcasts, 14 bytes per step with an overlapping tail.
+  (def- fspan-not2 ((inp str) (n i64) (pos i64) (d i64)) -> i64
+    (let ((b1 (swar-bc (fxand d 255))) (b2 (swar-bc (fxand (fxshr d 8) 255))))
+    (cond
+      ((fx<= (fx+ pos 14) n)
+       (let* ((w0 (bytes-u56-at inp pos)) (m0 (fxor (swar-eq-m w0 b1) (swar-eq-m w0 b2))))
+         (if (not (fx= m0 0)) (fx+ pos (fxshr (i64-ctz m0) 3))
+           (let* ((w1 (bytes-u56-at inp (fx+ pos 7))) (m1 (fxor (swar-eq-m w1 b1) (swar-eq-m w1 b2))))
+             (if (not (fx= m1 0)) (fx+ (fx+ pos 7) (fxshr (i64-ctz m1) 3)) (fspan-not2 inp n (fx+ pos 14) d))))))
+      ((fx>= pos n) n)
+      ((fx>= n 7)
+       (let* ((st (if (fx<= (fx+ pos 7) n) pos (fx- n 7))) (w (bytes-u56-at inp st))
+              (m (fxand (fxor (swar-eq-x w b1) (swar-eq-x w b2)) (fxshl -1 (fxshl (fx- pos st) 3)))))
+         (cond ((not (fx= m 0)) (fx+ st (fxshr (i64-ctz m) 3))) ((fx<= (fx+ pos 7) n) (fspan-not2 inp n (fx+ pos 7) d)) (t n))))
+      (t (let ((b (byte inp pos))) (if (or (fx= b (fxand d 255)) (fx= b (fxand (fxshr d 8) 255))) pos (fspan-not2 inp n (fx+ pos 1) d)))))))
+  ;; Scans bytes inside two ASCII ranges, 7 bytes per step with an overlapping tail; d packs the raw ranges for tiny inputs.
+  (def- fspan-rg2 ((inp str) (n i64) (pos i64) (d i64)) -> i64
+    (let ((p1 (fx- 0 (swar-bc (fx- 128 (fxand d 127))))) (q1 (fx- 0 (swar-bc (fx- 127 (fxand (fxshr d 7) 127)))))
+          (p2 (fx- 0 (swar-bc (fx- 128 (fxand (fxshr d 14) 127))))) (q2 (fx- 0 (swar-bc (fx- 127 (fxand (fxshr d 21) 127))))))
+    (cond
+      ((fx>= pos n) pos)
+      ((fx>= n 7)
+       (let* ((st (if (fx<= (fx+ pos 7) n) pos (fx- n 7))) (w (bytes-u56-at inp st)) (a (fxand w 35887507618889599))
+              (m (fxand (fxand 36170086419038336 (fxor w (fxxor (fxor (swar-rg-m a p1 q1) (swar-rg-m a p2 q2)) -1))) (fxshl -1 (fxshl (fx- pos st) 3)))))
+         (cond ((not (fx= m 0)) (fx+ st (fxshr (i64-ctz m) 3))) ((fx<= (fx+ pos 7) n) (fspan-rg2 inp n (fx+ pos 7) d)) (t n))))
+      (t (let ((b (byte inp pos)))
+           (if (or (and (fx>= b (fxand d 127)) (fx<= b (fxand (fxshr d 7) 127))) (and (fx>= b (fxand (fxshr d 14) 127)) (fx<= b (fxand (fxshr d 21) 127))))
+             (fspan-rg2 inp n (fx+ pos 1) d) pos))))))
+  ;; Dispatches a classified 0+ span scan (0=bset, 1=ws, 2=json-str, 3=range, 4=not-byte, 5=ascii, 6=not-html, 7=not2, 8=rg2).
   (def- fspan-scan ((inp str) (n i64) (pos i64) (sets u8-vec) (sid i64) (ke i64)) -> i64
     (case (fxand ke 15)
       (1 (fskip-ws inp n pos)) (2 (fscan-jstr inp pos n))
@@ -571,6 +581,8 @@
       (4 (let ((r (bytes-find-byte-in inp pos n (fxshr ke 4)))) (if (fx< r 0) n r)))
       (5 (bytes-find-non-ascii inp pos))
       (6 (let ((r (bytes-find-html-special inp pos))) (if (fx< r 0) n r)))
+      (7 (fspan-not2 inp n pos (fxand sid 4294967295)))
+      (8 (fspan-rg2 inp n pos sid))
       (else (fspan-bset inp n pos sets (fxshl sid 8)))))
 
   ;; @opt-hot Inline little-endian word comparison for 2..7 byte literals without table lookups or runtime calls.
@@ -1475,7 +1487,7 @@
                    (3 (let ((c1 (fxshr a 4))) (if (and (fx>= (fxand a 7) 2) (or (fx= c1 0) (vchk c1 nc 2))) -2 -1)))
                    (4 (if (vchk a nsets 0) -2 -1))
                    ((6 7) (let ((k (fxand b 15)))
-                            (if (and (or (and (fx>= k 1) (fx<= k 6)) (vchk a nsets 0))
+                            (if (and (or (and (fx>= k 1) (fx<= k 8)) (vchk a nsets 0))
                                      (or (fx= bs 6) (fx= c 0) (vchk c nc 2))) -2 -1)))
                    ((9 10 11 12) (if (and (vchk b cl 1) (or (fx= (fxand bs 1) 1) (vchk a nsets 0))) -2 -1))
                    (13 (if (and (fx>= a 0) (vchk b cl 3)) a -1))
