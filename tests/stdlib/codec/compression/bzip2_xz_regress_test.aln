@@ -696,6 +696,49 @@
          (equal (xz/xz-decode-opts emp4096 zlim) (res/Ok ""))
          (all-threads-eq? ts (res/Ok "") (lambda ((th i64)) -> (res/Result str str) (xz/xz-decode-opts-par emp4096 zlim th))))))
 
+;; Rewrites an LZMA-Alone header to declare an exact output size.
+(def- alone-known ((wire str) (n i64)) -> str
+  (cat (sub wire 0 5) (bytes-u32 n) (bytes-u32 0) (sub wire 13 (len wire))))
+
+;; Pins flat decoding for known-size LZMA-Alone streams and XZ blocks past the old 16 MiB ceiling, including
+;; the fast-loop trailer boundary and declared sizes that disagree with the range payload.
+(def- check-flat-decoding () -> bool
+  (let* ((small (stress-payload 0 900 12345 (strbuf-new 4096)))
+         (edge (b/repeat-pattern "flat-alone-0123456789abcdef\n" 4096))
+         (big (stress-payload 0 30000 67890 (strbuf-new 65536)))
+         (huge (cat (prng-bytes 24576 13579 (strbuf-new 24576))
+                    (b/repeat-pattern "xz-flat-past-16mib-0123456789abcdef\n" 17801216)))
+         (dlim (lim/default-limits)))
+    (and (match (lz/lzma-encode small)
+           ((res/Ok w) (equal (lz/lzma-decode (alone-known w (len small))) (res/Ok small)))
+           ((res/Err _) nil))
+         (match (lz/lzma-encode edge)
+           ((res/Ok w) (equal (lz/lzma-decode (alone-known w 4096)) (res/Ok edge)))
+           ((res/Err _) nil))
+         (match (lz/lzma-encode big)
+           ((res/Ok w)
+            (and (equal (lz/lzma-decode (alone-known w (len big))) (res/Ok big))
+                 (res/err-p (lz/lzma-decode (alone-known w (fx- (len big) 1))))
+                 (res/err-p (lz/lzma-decode (alone-known w (fx+ (len big) 1))))
+                 (res/err-p (lz/lzma-decode (alone-known (sub w 0 40) 67108864)))))
+           ((res/Err _) nil))
+         (let* ((blk8 (prng-bytes 8192 999 (strbuf-new 8192)))
+                (dup16 (cat blk8 blk8)))
+           (match (lz/lzma-encode dup16)
+             ((res/Ok w)
+              (let ((w8k (cat (sub w 0 1) (bytes-u32 8192) (bytes-u32 16384) (bytes-u32 0) (sub w 13 (len w))))
+                    (w4k (cat (sub w 0 1) (bytes-u32 4096) (bytes-u32 16384) (bytes-u32 0) (sub w 13 (len w)))))
+                (and (equal (lz/lzma-decode w8k) (res/Ok dup16))
+                     (res/err-p (lz/lzma-decode w4k)))))
+             ((res/Err _) nil)))
+         (match (xz/xz-encode-opts huge 4 12 33554432 dlim)
+           ((res/Ok w)
+            ;; Pin that the compressed payload satisfies flat-ok?'s 1024:1 bound so >16 MiB
+            ;; flat decoding actually executes instead of falling back to the ring path.
+            (and (fx>= (fxshl (fx- (len w) 64) 10) (len huge))
+                 (equal (xz/xz-decode w) (res/Ok huge))))
+           ((res/Err _) nil)))))
+
 ;; Returns a stable marker when every regression and mutant-killer check passes.
 (def main () -> str
   (if (and (check-bzip2-eob-and-limits)
@@ -707,5 +750,6 @@
            (check-bzip2-par-r3)
            (check-xz-par)
            (check-xz-par-mutants)
-           (check-xz-par-r3))
+           (check-xz-par-r3)
+           (check-flat-decoding))
     "BZIP2_XZ_REGRESS_OK" "BZIP2_XZ_REGRESS_FAILURE"))

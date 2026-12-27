@@ -46,6 +46,15 @@
   (def- first-strbuf ((limit i64) (payload i64)) -> !strbuf
     (strbuf-new (b/min-size limit (if (fx< payload 2048) 65536 (b/min-size 16777216 (fx* payload 128))))))
 
+  ;; True when an exact output size is safe to preallocate flat: at most the 64 MiB string limit and no
+  ;; more than 1024x the checked payload that declares it.
+  (defmacro flat-ok? (n payload)
+    `(let ((fo-n ,n)) (and (fx>= fo-n 2) (fx<= fo-n 67108864) (fx<= fo-n (fxshl ,payload 10)))))
+
+  ;; Allocates a flat output vector with room for the fast loop's model trailer, or a bounded history ring.
+  (defmacro decode-ring (flat n win payload)
+    `(let ((dr-n ,n)) (if ,flat (u8-vec-make (fx+ dr-n (if (fx>= dr-n 4096) 32768 8)) 0) (first-ring ,win ,payload))))
+
   ;; Grows the circular history ring on demand up to win (prior to reaching win, index p sits at p).
   (def- reserve ((ring !u8-vec) (need i64) (win i64)) -> !u8-vec
     (let ((size (u8-vec-len ring)))
@@ -61,14 +70,9 @@
 
   ;; @opt-hot Forward 7-byte word copy inside ring (valid whenever dst - src >= 7 and neither wraps).
   (def- copy-fwd-u56 ((ring !u8-vec) (src i64) (dst i64) (left i64)) -> !u8-vec
-    (cond
-      ((fx>= left 7) (copy-fwd-u56 (u8-vec-set-u56 ring dst (u8-vec-u56-at ring src)) (fx+ src 7) (fx+ dst 7) (fx- left 7)))
-      ((fx>= left 4) (copy-fwd-u56 (u8-vec-set-u32 ring dst (u8-vec-u32-at ring src)) (fx+ src 4) (fx+ dst 4) (fx- left 4)))
-      ((fx>= left 2)
-       (let (((r0 !u8-vec) (u8-vec-set-u16 ring dst (u8-vec-u16-at ring src))))
-         (if (fx= left 3) (u8-vec-set r0 (fx+ dst 2) (u8-vec-ref r0 (fx+ src 2))) r0)))
-      ((fx= left 1) (u8-vec-set ring dst (u8-vec-ref ring src)))
-      (t ring)))
+    (if (fx>= left 7)
+      (copy-fwd-u56 (u8-vec-set-u56 ring dst (u8-vec-u56-at ring src)) (fx+ src 7) (fx+ dst 7) (fx- left 7))
+      (copy-fwd-u32 ring src dst left)))
 
   ;; @opt-hot Forward 4-byte word copy inside ring (valid whenever dst - src >= 4 and neither wraps).
   (def- copy-fwd-u32 ((ring !u8-vec) (src i64) (dst i64) (left i64)) -> !u8-vec
@@ -109,14 +113,9 @@
         ((fx<= (fx+ rpos k) from) (u8-vec-copy ring rpos ring from k))
         (t (copy-match-wrap rpos from k size ring)))))
 
-  ;; @opt-hot Inner 4x-unrolled 8-byte ring->strbuf flush via u64 loads/stores (BCE-guarded by flush-ring-u64).
+  ;; @opt-hot Inner 8-byte ring->strbuf flush via u64 loads/stores (BCE-guarded by flush-ring-u64).
   (def- flush-ring-u64-loop ((r &u8-vec) (i i64) (end i64) (dst !strbuf)) -> !strbuf
     (cond
-      ((fx<= (fx+ i 32) end)
-       (let* (((d1 !strbuf) (strbuf-push-u64! dst (u8-vec-u64-at r i)))
-              ((d2 !strbuf) (strbuf-push-u64! d1 (u8-vec-u64-at r (fx+ i 8))))
-              ((d3 !strbuf) (strbuf-push-u64! d2 (u8-vec-u64-at r (fx+ i 16)))))
-         (flush-ring-u64-loop r (fx+ i 32) end (strbuf-push-u64! d3 (u8-vec-u64-at r (fx+ i 24))))))
       ((fx<= (fx+ i 8) end) (flush-ring-u64-loop r (fx+ i 8) end (strbuf-push-u64! dst (u8-vec-u64-at r i))))
       ((fx= i end) dst)
       (t (flush-ring-u64-loop r (fx+ i 1) end (strbuf-push-byte! dst (u8-vec-ref r i))))))
@@ -533,7 +532,7 @@
             (,kw (u64-shr ,w ds-sh)) (,kp (u64+ ,p ds-rm)) (,kr (u64-shl ds-r0 ds-sh))
             (,kc (u64-or (u64-shl ds-c0 ds-sh) (u64-and ,w (u64- (u64-shl 1 ds-sh) 1))))) ,body))
 
-  ;; Fast-path 4x/2x-unrolled 100% branchless direct-bit + rev4 tail-loop (fixnum i64 params keep nogc __pwf + BMI2!).
+  ;; Fast-path 4x-unrolled 100% branchless direct-bit + rev4 tail-loop (fixnum i64 params keep nogc __pwf + BMI2!).
   (def- dec-dist-far-go! ((s str) (w i64) (p i64) (range i64) (code i64) (n i64) (acc i64) (kss i64) (v !i32-vec)) -> !i32-vec
     (cond
       ((fx>= n 4)
@@ -543,11 +542,6 @@
              (direct-step-u64 w3 p3 r3 c3 a3 w4 p4 r4 c4 a4
                (dec-dist-far-go! s (lz-u64-fx w4 4294967295) (lz-u64-fx p4 2147483647) (lz-u64-fx r4 4294967295)
                                  (lz-u64-fx c4 72057594037927935) (fx- n 4) (lz-u64-fx a4 268435455) kss v))))))
-      ((fx>= n 2)
-       (direct-step-u64 (u64-or w 0) (u64-or p 0) (u64-or range 0) (u64-or code 0) (u64-or acc 0) w1 p1 r1 c1 a1
-         (direct-step-u64 w1 p1 r1 c1 a1 w2 p2 r2 c2 a2
-           (dec-dist-far-go! s (lz-u64-fx w2 4294967295) (lz-u64-fx p2 2147483647) (lz-u64-fx r2 4294967295)
-                             (lz-u64-fx c2 72057594037927935) (fx- n 2) (lz-u64-fx a2 268435455) kss v))))
       ((fx> n 0)
        (direct-step-u64 (u64-or w 0) (u64-or p 0) (u64-or range 0) (u64-or code 0) (u64-or acc 0) w1 p1 r1 c1 a1
          (dec-dist-far-go! s (lz-u64-fx w1 4294967295) (lz-u64-fx p1 2147483647) (lz-u64-fx r1 4294967295)
@@ -959,8 +953,8 @@
          (let ((n (cdr sz)) (q (car sz)))
            (if (fx= n 0) (out/Decoded "" q)
              (let* ((win (b/min-size dict n)) (pr (m/make-props 3 0 2 93))
-                    (flat (and (fx>= n 2) (fx<= n 16777216) (fx<= n (fxshl (fx- q p) 10))))
-                    ((rg !u8-vec) (if flat (u8-vec-make (fx+ n (if (fx>= n 4096) 32768 8)) 0) (first-ring win (fx- q p))))
+                    (flat (flat-ok? n (fx- q p)))
+                    ((rg !u8-vec) (decode-ring flat n win (fx- q p)))
                     (rlen (if (and flat (fx>= n 4096)) n (u8-vec-len rg)))
                     (seg (make-segment s p 0 nil pr q n win flat)))
                (dec-loop seg s p 0 (pack-cfg pr nil) p 0 0 0 0 rlen 0 0 (i32-vec-make 16 0) rg
@@ -983,7 +977,10 @@
     (let ((lo (bytes-u32-at s 5)) (hi (bytes-u32-at s 9)))
       (cond ((fx= hi 0) lo) ((and (fx= hi 4294967295) (fx= lo 4294967295)) -1) (t 67108865))))
 
-  ;; Validates all LZMA1 header fields before starting the range decoder or allocating history.
+  ;; Validates all LZMA1 header fields before starting the range decoder or allocating history. A known-size
+  ;; standard-properties stream decodes flat like an LZMA2 block, because the exact output vector is also the
+  ;; history and it admits the dedicated fast loop; other properties keep the bounded ring, which stays hotter
+  ;; in cache when that loop cannot run.
   (def lzma-decode-opts ((s str) (lim lim/CodecLimits)) -> (res/Result str str)
     (cond ((not (lim/valid-limits? lim)) (res/Err "lzma: invalid codec limits"))
           ((fx< (len s) 18) (res/Err "lzma: truncated LZMA-Alone header or payload"))
@@ -1002,12 +999,13 @@
                                (if (fx= code0 4294967295)
                                  (res/Err "lzma: invalid or truncated range payload")
                                  (let* (((v !i32-vec) (reset-model prop)) (win (b/min-size dict cap))
-                                        ((ring !u8-vec) (first-ring win (fx- end 13)))
-                                        (rlen (u8-vec-len ring))
-                                        (flim (fast-limit rlen win n cap 0)))
-                                   (match (dec-loop (make-segment s end n t prop end cap win nil)
+                                        (flat (and (fx= (byte s 0) 93) (flat-ok? n (fx- end 13))))
+                                        ((ring !u8-vec) (decode-ring flat n win (fx- end 13)))
+                                        (rlen (if (and flat (fx>= n 4096)) n (u8-vec-len ring)))
+                                        (flim (if flat n (fast-limit rlen win n cap 0))))
+                                   (match (dec-loop (make-segment s end n t prop end cap win flat)
                                                     s end flim (pack-cfg prop t) 18 4294967295 code0
-                                                    0 0 rlen 0 0 v ring (first-strbuf cap (fx- end 13)))
+                                                    0 0 rlen 0 0 v ring (if flat (strbuf-new 0) (first-strbuf cap (fx- end 13))))
                                      ((out/Invalid err) (res/Err err))
                                      ((out/Decoded data _) (res/Ok data)))))))))))))))
 
