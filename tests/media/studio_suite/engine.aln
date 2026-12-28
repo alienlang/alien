@@ -1,0 +1,71 @@
+;;; tests/media/studio_suite/engine.aln -- Engine expression, step-program run, and entrypoint for studio_suite.aln.
+
+(module studio_suite.engine
+  (export xa-cli-main)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import str :as s)
+  (import web_bridge :as b)
+  (import web_test_helpers :as h)
+  (import studio_suite.support :only (st ref))
+  (import studio_suite.view :only (exact-cases bad-frames frame-cases check-exact check-frames all-queries))
+  (import studio_suite.core :only (load-steps hook-steps query-steps check-replies golden-steps refusal-steps argument-steps raw-steps fault-steps check-core))
+  (import studio_suite.codec :only (sample-steps path-steps option-steps grade-steps big-steps check-paths check-codecs))
+  (import studio_suite.page :only (ui-steps check-ui))
+  (import studio_suite.cli :only (parse-args check-cli find-engine))
+  (import studio_suite.xmp :only (xmp-png))
+
+  ;; Expression: name and version of the engine that runs the steps.
+  (def- engine-x () -> any
+    (b/jcond (b/r "Bun") (b/jcat (list "Bun " (b/ropt (list "Bun" "version")))) (b/jcat (list "Node " (b/r "NODE_VERSION")))))
+
+  ;; Run both step programs against dist on engine bin and check every output.
+  (def- run-suite ((root str) (bin str) (dist str)) -> i64 (!io !fs !exec !try)
+    (sh/with-temp-dir "studio-suite"
+      (lambda ((tmp str))
+        (let* ((qs (all-queries))
+               (xmp (s/repeat "x" 309400))
+               (fx (sh/path-join tmp "xmp.png"))
+               (_ (write-file fx (xmp-png xmp)))
+               (o (b/run-steps (list bin) root
+                    (append (list (b/s-out "engine" (engine-x))) (load-steps dist) (hook-steps)
+                      (list (b/s-try "u" (list "st" "fmtBytes") (list 1)) (b/s-out "uninit" (ref (list "u" "err")))
+                            (b/s-wasm-mod "cm" (b/r "cw")) (st "" "initStudioCore" (list (b/r "cm"))) (b/s-let "qr" (b/jvec)))
+                      (query-steps qs nil) (list (b/s-out "qr" (b/r "qr"))) (golden-steps) (refusal-steps) (argument-steps)
+                      (raw-steps) (fault-steps)
+                      (sample-steps) (list (st "rawpx" "toRgba8" (list (b/r "raw"))) (st "wbpx" "toRgba8" (list (b/r "wb"))))
+                      (path-steps) (option-steps) (grade-steps) (big-steps fx))
+                    "studio codec run"))
+               (ui (b/run-steps (list bin) root (ui-steps dist) "studio page run")))
+          (check-replies qs (get o "qr") 0)
+          (check-core o)
+          (check-paths o)
+          (let ((enc (check-codecs o (len xmp))))
+            (check-ui ui (fx+ (sh/file-size (sh/path-join dist "alien_media_full.wasm"))
+                              (sh/file-size (sh/path-join dist "studio_core.wasm"))))
+            (print (cat "[PASS] studio_suite (" (j/jget-str o "engine" "?") "): " (str (len qs))
+                        " view queries (native and Wasm), goldens, refusals, trap "
+                        "recovery, 0 leaked allocations, codec end-to-end (" enc "), and the page on a fake DOM"))
+            0)))))
+
+  ;; CLI entrypoint: [--engine BIN] [OUT_DIR], where OUT_DIR is the output of build_studio.aln. The native checks need no
+  ;; engine, so they run even when the rest is skipped. Exits 2 on bad arguments.
+  (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((p (parse-args (cdr (sys-argv)) nil nil))
+           (eng (nth 0 p))
+           (dist (or (nth 1 p) "examples/media/studio/dist"))
+           (bad (nth 2 p)))
+      (if (not (null bad))
+        (progn (print-err (cat "[FAIL] studio_suite: " bad "; usage: studio_suite.aln [--engine BIN] [OUT_DIR]")) 2)
+        (let ((bin (find-engine eng)) (root (h/resolve-root "tests/web/desktop_e2e_shim.mjs")))
+          (check-cli)
+          (check-exact (exact-cases))
+          (check-frames (frame-cases) (bad-frames))
+          (cond
+            ((not (sh/file-p (sh/path-join dist "studio_core.wasm")))
+             (print-err (cat "[FAIL] studio_suite: no bundle in " dist "; run examples/media/studio/build_studio.aln")) 1)
+            ((and (null bin) (not (null eng))) (print-err (cat "[FAIL] studio_suite: engine not found: " eng)) 1)
+            ((null bin) (print "[SKIP] studio_suite: node or bun not found; only the native studio_view checks ran") 0)
+            ((null root) (print-err "[FAIL] studio_suite: run from the Alien checkout") 1)
+            (t (run-suite root bin (sh/abs-path dist))))))))
+)

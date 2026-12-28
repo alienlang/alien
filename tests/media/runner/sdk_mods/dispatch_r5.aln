@@ -1,0 +1,78 @@
+;;; tests/media/runner/sdk_mods/dispatch_r5.aln -- R5 env-dispatch cells, sandbox probe source, and the pool-cap matrix step for the media SDK phase.
+
+(module runner.sdk_mods.dispatch_r5
+  (export r5-env-run r5-sandbox-probe-src r5-cap-step)
+  (import codec_parity_driver :as dispatch)
+  (import sh :as sh)
+  (import runner.suites :only (field uint? uval schema-bad))
+  (import runner.support :only (timeout-path words terminal-record hex64? show))
+
+  ;; Runs one R5 env-dispatch cell (env-val "" for default AVX2, "2" for SSSE3, "1" for scalar); returns 64-hex digest or "".
+  (def r5-env-run ((bin str) (env-val str)) -> str (!io !fs-ro !exec)
+    (let* ((r (dispatch/run-tier (timeout-path) bin env-val))
+           (rec (terminal-record (at r 1)))
+           (ws (words rec 0 nil)))
+      (if (and (= (at r 0) 0) (fx= (length ws) 2) (equal (nth 0 ws) "MEDIA_R5_SIMD_OK") (hex64? (nth 1 ws)))
+        (nth 1 ws)
+        (progn (print (cat "[FAIL] r5_simd_test env ALIEN_NO_HW_MEDIA=" (if (fx= (len env-val) 0) "<unset>" env-val) " (rc=" (str (at r 0)) ")"))
+               (show (at r 1) (at r 2)) ""))))
+
+  ;; Pure sandbox mode-2 probe source (no !try/!io) testing R5 immutability and 1080p fuel exhaustion.
+  (def r5-sandbox-probe-src () -> str
+    (cat
+      "(def main-sb-ok () -> str\n"
+      "  (let* ((raw (u8-vec-make 64 11))\n"
+      "         (prev (u8-vec-make 64 22))\n"
+      "         (u0 (u8-vec-make 256 120))\n"
+      "         (i0 (i32-vec-make 64 17))\n"
+      "         (w0 (i64-vec-make 128 99))\n"
+      "         (q1 (i64-vec-make 64 4))\n"
+      "         (r-png (u8-vec-png-unfilter-row 4 4 u0 0 raw 0 prev 0 64))\n"
+      "         (r-vp8l (i32-vec-vp8l-xform 0 i0 0 i0 0 64))\n"
+      "         (r-idct (i32-vec-jpeg-idct8x8 i0 0 4 w0 0))\n"
+      "         (r-fdct (i64-vec-jpeg-fdct8x8 w0 64 u0 0 16 q1 0))\n"
+      "         (r-lpf (u8-vec-vp8-lpf 0 (u8-vec-set u0 128 130) 128 16 16 1315841)))\n"
+      "    (if (and (fx= (u8-vec-ref u0 0) 120) (fx= (i32-vec-ref i0 0) 17) (fx= (i64-vec-ref w0 0) 99)\n"
+      "             (not (fx= (u8-vec-ref r-png 0) 120)) (fx>= (i32-vec-ref r-vp8l 0) -2147483648)\n"
+      "             (fx>= (i32-vec-ref r-idct 0) -2147483648) (fx>= (i64-vec-ref r-fdct 0) 0)\n"
+      "             (fx>= (u8-vec-ref r-lpf 128) 0))\n"
+      "      \"R5_SB_OK\"\n"
+      "      (error \"R5_SB_FAIL\"))))\n"
+      "(def main-sb-fuel () -> str\n"
+      "  (let* ((rb 7680)\n"
+      "         (dst (u8-vec-make rb 0))\n"
+      "         (raw (u8-vec-make rb 1))\n"
+      "         (prev (u8-vec-make rb 2))\n"
+      "         (out (u8-vec-png-unfilter-row 4 4 dst 0 raw 0 prev 0 rb)))\n"
+      "    (str (u8-vec-ref out 0))))\n"))
+
+  ;; Checks one ALIEN_POOL_MAX_WORKERS setting in an isolated child; returns (fails skips ref-sum ref-fut).
+  (def r5-cap-step ((bin str) (cases (list (list str))) (ref-sum str) (ref-fut str) (fails i64) (skips i64)) -> (list i64) (!io !fs-ro !exec)
+    (if (null cases)
+      (list fails skips)
+      (let* ((c (car cases))
+             (val (nth 0 c))
+             (max-th (uval (nth 1 c) 0 0))
+             (r (sh/exec-in-dir "." (list (cons "ALIEN_POOL_MAX_WORKERS" val)) (list (timeout-path) "120" bin "--call" "main") ""))
+             (rec (terminal-record (at r 1)))
+             (th-s (field rec "threads"))
+             (sum-s (field rec "sum"))
+             (fut-s (field rec "fut"))
+             (next-sum (if (fx= (len ref-sum) 0) sum-s ref-sum))
+             (next-fut (if (fx= (len ref-fut) 0) fut-s ref-fut)))
+        (cond
+          ((or (not (= (at r 0) 0)) (fx> (len (schema-bad rec "MEDIA_R5_POOL_CAP_OK" nil "")) 0))
+           (progn (print (cat "[FAIL] r5_pool_cap_test ALIEN_POOL_MAX_WORKERS=" val " (rc=" (str (at r 0)) ")"))
+                  (show (at r 1) (at r 2))
+                  (r5-cap-step bin (cdr cases) next-sum next-fut (+ fails 1) skips)))
+          ((or (not (equal sum-s next-sum)) (not (equal fut-s next-fut)))
+           (progn (print (cat "[FAIL] r5_pool_cap_test ALIEN_POOL_MAX_WORKERS=" val ": sum/fut mismatch (" rec ")"))
+                  (r5-cap-step bin (cdr cases) next-sum next-fut (+ fails 1) skips)))
+          ((equal th-s "-1")
+           (progn (print (cat "[SKIP] r5_pool_cap_test ALIEN_POOL_MAX_WORKERS=" val ": /proc/self/status Threads unavailable"))
+                  (r5-cap-step bin (cdr cases) next-sum next-fut fails (+ skips 1))))
+          ((or (not (uint? th-s)) (fx< (uval th-s 0 0) 1) (fx> (uval th-s 0 0) max-th))
+           (progn (print (cat "[FAIL] r5_pool_cap_test ALIEN_POOL_MAX_WORKERS=" val ": threads=" th-s " exceeds cap " (str max-th)))
+                  (r5-cap-step bin (cdr cases) next-sum next-fut (+ fails 1) skips)))
+          (t (r5-cap-step bin (cdr cases) next-sum next-fut fails skips))))))
+)

@@ -1,0 +1,67 @@
+;;; tests/media/runner/hygiene_mods/scanner_kw.aln -- Keyword matching for the media definition line cap.
+
+(module runner.hygiene_mods.scanner_kw
+  (export tok-delim? bar-unesc-byte kw-at? def-kw-at?)
+
+  ;; True iff byte b is Alien whitespace or form delimiter following a keyword token.
+  (def tok-delim? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 40) (fx= b 41) (fx= b 59) (fx= b 34) (fx= b 39) (fx= b 96) (fx= b 44)))
+
+  ;; Advances past whitespace and ';...\n' line comments starting at index p.
+  (def- skip-ws-cmt ((src str) (p i64) (n i64) (in-c bool)) -> i64
+    (if (fx>= p n)
+      p
+      (let ((b (byte src p)))
+        (cond
+          (in-c (skip-ws-cmt src (fx+ p 1) n (not (fx= b 10))))
+          ((or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)) (skip-ws-cmt src (fx+ p 1) n nil))
+          ((fx= b 59) (skip-ws-cmt src (fx+ p 1) n t))
+          (t p)))))
+
+  ;; Lowercases an ASCII byte (A-Z -> a-z).
+  (def- ascii-lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; True iff src at index p matches lowercase keyword kw (of length k) under ASCII case folding.
+  (def- kw-ci-match? ((src str) (p i64) (kw str) (i i64) (k i64)) -> bool
+    (cond
+      ((fx>= i k) t)
+      ((fx= (ascii-lower-byte (byte src (fx+ p i))) (byte kw i))
+       (kw-ci-match? src p kw (fx+ i 1) k))
+      (t nil)))
+
+  ;; Unescapes one byte following '\' inside a |...| symbol, matching Alien's reader (n->LF, t->TAB, r->CR, else literal).
+  (def bar-unesc-byte ((b i64)) -> i64
+    (cond ((fx= b 110) 10) ((fx= b 116) 9) ((fx= b 114) 13) (t b)))
+
+  ;; Matches a |...| bar-quoted symbol starting just after opening '|' against lowercase keyword kw
+  ;; (with '\' unescaping and ASCII case folding), requiring a closing unescaped '|' right after kw.
+  (def- bar-kw-match? ((src str) (p i64) (n i64) (kw str) (i i64) (k i64)) -> bool
+    (if (fx>= p n)
+      nil
+      (let ((b (byte src p)))
+        (cond
+          ((fx= b 124) (fx= i k))
+          ((fx>= i k) nil)
+          ((fx= b 92)
+           (if (fx>= (fx+ p 1) n)
+             nil
+             (and (fx= (ascii-lower-byte (bar-unesc-byte (byte src (fx+ p 1)))) (byte kw i))
+                  (bar-kw-match? src (fx+ p 2) n kw (fx+ i 1) k))))
+          (t (and (fx= (ascii-lower-byte b) (byte kw i))
+                  (bar-kw-match? src (fx+ p 1) n kw (fx+ i 1) k)))))))
+
+  ;; True iff src at index p (after '(' + ws/comments) matches lowercase keyword kw (bare or |...| bar-quoted).
+  (def kw-at? ((src str) (p i64) (n i64) (kw str)) -> bool
+    (let ((k (len kw)))
+      (if (and (fx< p n) (fx= (byte src p) 124))
+        (bar-kw-match? src (fx+ p 1) n kw 0 k)
+        (and (fx<= (fx+ p k) n) (kw-ci-match? src p kw 0 k)
+             (or (fx= (fx+ p k) n) (tok-delim? (byte src (fx+ p k))))))))
+
+  ;; True iff src at index p (right after '(') begins a definition keyword (def, def-, defun, defun-local, defmacro).
+  (def def-kw-at? ((src str) (p i64) (n i64)) -> bool
+    (let ((q (skip-ws-cmt src p n nil)))
+      (or (kw-at? src q n "def") (kw-at? src q n "def-") (kw-at? src q n "defun")
+          (kw-at? src q n "defun-local") (kw-at? src q n "defmacro"))))
+)
