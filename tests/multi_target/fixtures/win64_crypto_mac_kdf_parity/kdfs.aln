@@ -1,0 +1,163 @@
+;;; Key derivation and session MAC cases for win64_crypto_mac_kdf_parity_test.aln: the boot key hierarchy and TPM 2.0.
+;;; Answers come from Python hmac and hashlib over the constructions of RFC 5869 and of TPM 2.0 Part 1 Section 11.4.9
+;;; (KDFa) and Part 3 (policies and frames), written out again there. A refused input differs from an accepted one in one field.
+
+(import cmk_show :as w)
+(import os.boot_kdf :as bk)
+(import os.keystore_tpm_wire :as t)
+
+;; A 32-byte key, a 32-byte field, and the parties of a TPM session.
+(def- key () -> str (w/raw "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
+(def- field () -> str (w/rep 32 76))
+(def- caller () -> str (w/raw "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"))
+(def- tpm () -> str (w/raw "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"))
+(def- auth () -> str (w/rep 32 113))
+
+;; Boot subkeys: one step, chains of steps, and each refusal.
+(def- derive-cases () -> str
+  (let ((one (lambda ((k str) (d str)) -> str (w/outcome (bk/bpk-kdf-derive k d))))
+        (path (lambda ((k str) (ds (list str))) -> str (w/outcome (bk/bpk-kdf-chain k ds)))))
+    (cat
+      (w/check "boot salt" (bk/bpk-kdf-salt) "alien.crypto_safe.v1")
+      (w/check "boot info" (w/hex (bk/bpk-kdf-info "dsk")) "67636d2d7369763235360064736b")
+      (w/check "boot derive" (one (key) "dsk") "ok 0081b6f7be31a58fd8bb1c8d8007e68b6afd971873f4c822aa1eaf79de32de40")
+      (w/check "boot derive 1-byte domain" (one (key) "d") "ok d9b0ed6a3f51e69ba760ed824e5aed77823c4a3f5587b0375eaac26aaef5f014")
+      (w/check "boot derive long domain" (one (key) (w/pat 300)) "ok 68ec27c4eb2a0381eb4aaed79835ccd54990fb4eacd88ad3ee0965d220e9d6c8")
+      (w/check "boot derive key 31 bytes" (one (w/cut (key) 1) "dsk") "err ERR_ARG: derivation key must be 32 bytes")
+      (w/check "boot derive key 33 bytes" (one (cat (key) "x") "dsk") "err ERR_ARG: derivation key must be 32 bytes")
+      (w/check "boot derive empty domain" (one (key) "") "err ERR_ARG: derivation domain must be non-empty")
+      (w/check "boot chain of none" (path (key) nil) "ok 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+      (w/check "boot chain of two" (path (key) (list "a" "b")) "ok c70d3a4e3747c99ec575b20fcc0b4d062e4c3debd89ed17333a3eb84c4429798")
+      (w/check "boot chain other order" (path (key) (list "b" "a")) "ok ebfe0dd0deced89b35a03f3177208388cc40a637f5947702502bc270850a117a")
+      (w/check "boot chain key 31 bytes" (path (w/cut (key) 1) nil) "err ERR_ARG: derivation key must be 32 bytes")
+      (w/check "boot chain key 33 bytes" (path (cat (key) "x") nil) "err ERR_ARG: derivation key must be 32 bytes")
+      (w/check "boot chain empty last domain" (path (key) (list "a" "")) "err ERR_ARG: derivation domain must be non-empty"))))
+
+;; Boot domains that take one field of a fixed length. An empty domain is the refusal, which bpk-kdf-derive turns into an error.
+(def- domain-cases () -> str
+  (cat
+    (w/check "domain cdi-auth" (w/hex (bk/bpk-kdf-dom-cdi-auth (field))) "414f53484431006364692d617574684c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c")
+    (w/check "domain cdi-auth 31 bytes" (w/hex (bk/bpk-kdf-dom-cdi-auth (w/rep 31 76))) "empty")
+    (w/check "domain cdi-auth 33 bytes" (w/hex (bk/bpk-kdf-dom-cdi-auth (w/rep 33 76))) "empty")
+    (w/check "domain nv-auth ceremony" (w/hex (bk/bpk-kdf-dom-nv-auth 0 (field))) "414f53484431006e762d61757468004c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c")
+    (w/check "domain nv-auth vendor" (w/hex (bk/bpk-kdf-dom-nv-auth 1 (field))) "414f53484431006e762d61757468014c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c")
+    (w/check "domain nv-auth writer 2" (w/hex (bk/bpk-kdf-dom-nv-auth 2 (field))) "empty")
+    (w/check "domain nv-auth writer -1" (w/hex (bk/bpk-kdf-dom-nv-auth -1 (field))) "empty")
+    (w/check "domain nv-auth 31 bytes" (w/hex (bk/bpk-kdf-dom-nv-auth 0 (w/rep 31 76))) "empty")
+    (w/check "domain nv-auth 33 bytes" (w/hex (bk/bpk-kdf-dom-nv-auth 0 (w/rep 33 76))) "empty")
+    (w/check "domain nv-rec" (w/hex (bk/bpk-kdf-dom-nv-rec (field))) "414f53484431006e762d7265634c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c")
+    (w/check "domain nv-rec 31 bytes" (w/hex (bk/bpk-kdf-dom-nv-rec (w/rep 31 76))) "empty")
+    (w/check "domain nv-rec 33 bytes" (w/hex (bk/bpk-kdf-dom-nv-rec (w/rep 33 76))) "empty")
+    (w/check "domain tpm-bind" (w/hex (bk/bpk-kdf-dom-tpm-bind (field))) "414f534844310074706d2d62696e644c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c")
+    (w/check "domain tpm-bind 31 bytes" (w/hex (bk/bpk-kdf-dom-tpm-bind (w/rep 31 76))) "empty")
+    (w/check "domain tpm-bind 33 bytes" (w/hex (bk/bpk-kdf-dom-tpm-bind (w/rep 33 76))) "empty")
+    (w/check "domain kek-root" (w/hex (bk/bpk-kdf-dom-kek-root (w/rep 16 76))) "414f53484b3100616c69656e66732d6b656b2d726f6f744c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c")
+    (w/check "domain kek-root 15 bytes" (w/hex (bk/bpk-kdf-dom-kek-root (w/rep 15 76))) "empty")
+    (w/check "domain kek-root 17 bytes" (w/hex (bk/bpk-kdf-dom-kek-root (w/rep 17 76))) "empty")
+    (w/check "domain freshness" (w/hex (bk/bpk-kdf-dom-freshness)) "414f53484b310066726573686e657373")))
+
+;; Boot domains with numbers, at both limits of each number.
+(def- numbered-domain-cases () -> str
+  (cat
+    (w/check "domain dsk epoch 0" (w/hex (bk/bpk-kdf-dom-dsk (field) 0)) "414f53484b310064736b4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c00000000")
+    (w/check "domain dsk epoch 2^32-1" (w/hex (bk/bpk-kdf-dom-dsk (field) 4294967295)) "414f53484b310064736b4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4cffffffff")
+    (w/check "domain dsk byte order" (w/hex (bk/bpk-kdf-dom-dsk (field) 16909060)) "414f53484b310064736b4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c04030201")
+    (w/check "domain dsk epoch 2^32" (w/hex (bk/bpk-kdf-dom-dsk (field) 4294967296)) "empty")
+    (w/check "domain dsk epoch -1" (w/hex (bk/bpk-kdf-dom-dsk (field) -1)) "empty")
+    (w/check "domain dsk salt 31 bytes" (w/hex (bk/bpk-kdf-dom-dsk (w/rep 31 76) 0)) "empty")
+    (w/check "domain dsk salt 33 bytes" (w/hex (bk/bpk-kdf-dom-dsk (w/rep 33 76) 0)) "empty")
+    (w/check "domain app lowest" (w/hex (bk/bpk-kdf-dom-app 1 0 "a")) "414f53484b3100617070010000000000000000ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb")
+    (w/check "domain app highest" (w/hex (bk/bpk-kdf-dom-app 255 4503599627370495 "app")) "414f53484b3100617070ffffffffffffff0f00a172cedcae47474b615c54d510a5d84a8dea3032e958587430b413538be3f333")
+    (w/check "domain app class 0" (w/hex (bk/bpk-kdf-dom-app 0 0 "a")) "empty")
+    (w/check "domain app class 256" (w/hex (bk/bpk-kdf-dom-app 256 0 "a")) "empty")
+    (w/check "domain app number -1" (w/hex (bk/bpk-kdf-dom-app 1 -1 "a")) "empty")
+    (w/check "domain app number 2^52" (w/hex (bk/bpk-kdf-dom-app 1 4503599627370496 "a")) "empty")
+    (w/check "domain app without a name" (w/hex (bk/bpk-kdf-dom-app 1 0 "")) "empty")))
+
+;; Eight words 1 to 8 with word i replaced by v.
+(def- eight ((i i64) (v i64)) -> i64-vec
+  (let* (((a !i64-vec) (bk/bpk-kdf-secret-from-bytes (w/raw "0100000002000000030000000400000005000000060000000700000008000000")))) (i64-vec-set a i v)))
+
+;; The wipeable word form of a key: packing, unpacking, wiping, and the test for a wiped buffer.
+(def- word-cases () -> str
+  (cat
+    (w/check "key to words" (w/words (bk/bpk-kdf-secret-from-bytes (key))) "8[67305985 134678021 202050057 269422093 336794129 404166165 471538201 538910237]")
+    (w/check "key to words 31 bytes" (w/words (bk/bpk-kdf-secret-from-bytes (w/cut (key) 1))) "0[]")
+    (w/check "key to words 33 bytes" (w/words (bk/bpk-kdf-secret-from-bytes (cat (key) "x"))) "0[]")
+    (w/check "words to key" (w/outcome (bk/bpk-kdf-secret-to-bytes (bk/bpk-kdf-secret-from-bytes (key)))) "ok 0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20")
+    (w/check "words to key word 2^32-1" (w/outcome (bk/bpk-kdf-secret-to-bytes (eight 3 4294967295))) "ok 010000000200000003000000ffffffff05000000060000000700000008000000")
+    (w/check "words to key first word 2^32" (w/outcome (bk/bpk-kdf-secret-to-bytes (eight 0 4294967296))) "err ERR_ARG: secret word out of u32 range")
+    (w/check "words to key last word 2^32" (w/outcome (bk/bpk-kdf-secret-to-bytes (eight 7 4294967296))) "err ERR_ARG: secret word out of u32 range")
+    (w/check "words to key word -1" (w/outcome (bk/bpk-kdf-secret-to-bytes (eight 4 -1))) "err ERR_ARG: secret word out of u32 range")
+    (w/check "words to key 7 words" (w/outcome (bk/bpk-kdf-secret-to-bytes (i64-vec-make 7 1))) "err ERR_ARG: secret word buffer must hold 8 words")
+    (w/check "words to key 9 words" (w/outcome (bk/bpk-kdf-secret-to-bytes (i64-vec-make 9 1))) "err ERR_ARG: secret word buffer must hold 8 words")
+    (w/check "wiped words" (w/words (bk/bpk-kdf-zero-words! (i64-vec-make 8 7))) "8[0 0 0 0 0 0 0 0]")
+    (w/check "zero test 8 zeros" (w/flag (bk/bpk-kdf-words-zero-p (i64-vec-make 8 0))) "yes")
+    (w/check "zero test last word set" (w/flag (bk/bpk-kdf-words-zero-p (i64-vec-set (i64-vec-make 8 0) 7 1))) "no")
+    (w/check "zero test first word set" (w/flag (bk/bpk-kdf-words-zero-p (i64-vec-set (i64-vec-make 8 0) 0 1))) "no")
+    (w/check "zero test 7 zeros" (w/flag (bk/bpk-kdf-words-zero-p (i64-vec-make 7 0))) "no")
+    (w/check "zero test 9 zeros" (w/flag (bk/bpk-kdf-words-zero-p (i64-vec-make 9 0))) "no")))
+
+;; KDFa of the session for a number of bits, and the verdict on a MAC of the answer. A change that makes one raise is wrong, too.
+(def- kdf ((bits i64)) -> str !try (w/attempt (lambda () -> str (w/hex (t/tpm-kdfa-sha256 (auth) "ATH" (tpm) (caller) bits)))))
+(def- ok ((mac str)) -> str !try
+  (w/attempt (lambda () -> str (w/flag (t/tpm-verify-rsp-hmac (w/raw "5c7361397636b5f293945edda0d613b8f3b5653243e26e689ba61a7fa16d5293") (auth) (w/raw "7a04098748d838755e80c30387472303a28a2147a2149df69e0359ed6184edf2") (tpm) (caller) 1 mac)))))
+
+;; KDFa over one and several HMAC blocks, with a number of bits that is not a whole number of bytes, and the session keys and MACs.
+(def- session-cases () -> str !try
+  (let* ((skey (w/raw "5c7361397636b5f293945edda0d613b8f3b5653243e26e689ba61a7fa16d5293")) (rph (w/raw "7a04098748d838755e80c30387472303a28a2147a2149df69e0359ed6184edf2")) (good (w/raw "c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb5101")))
+    (cat
+      (w/check "kdfa 256 bits" (kdf 256) "5c7361397636b5f293945edda0d613b8f3b5653243e26e689ba61a7fa16d5293")
+      (w/check "kdfa 257 bits" (kdf 257) "01e33dd51685d773856caaa2f8adc10192f5762ba5b183808d2899c0294248275a")
+      (w/check "kdfa 521 bits" (kdf 521) "00878a6ccb0f4fa85cd371dc498e6a8de8dfa9471d7313918853f2ef6cbbaf9990b5cc2b898e8aad34a500f4cd0e49fa32bb49721cf26f9a07492fbc3e44da30fc67")
+      (w/check "kdfa 1024 bits" (kdf 1024) "8015d2f089244ab17cffefd6351be9578b1e6adf1c4fb0a79570b19ec425e2cad0b03e303b9b19d103416d47657af0af6a152d2f9e9f967e488f78e226a20c79ccfa0d19eed9c0124c322cf3e68e3759dbb9d8870f6e60fa915871c2a6dbc1d65dda0dfbf09aabd06ed941292e26c548612ca81db3dc4253c339e89e7a523946")
+      (w/check "kdfa 8 bits" (kdf 8) "36")
+      (w/check "kdfa 1 bit" (kdf 1) "01")
+      (w/check "kdfa 0 bits" (kdf 0) "empty")
+      (w/check "kdfa -8 bits" (kdf -8) "empty")
+      (w/check "session key" (w/hex (t/tpm-session-key (auth) (tpm) (caller))) "5c7361397636b5f293945edda0d613b8f3b5653243e26e689ba61a7fa16d5293")
+      (w/check "command parameter hash" (w/hex (t/tpm-cp-hash 311 "names" "params")) "83d6d83d16cb6cdb194c5ab7747f85d109dc9a2bdfce6d546181daf9dfcfff02")
+      (w/check "response parameter hash" (w/hex (t/tpm-rp-hash 0 311 "params")) "7a04098748d838755e80c30387472303a28a2147a2149df69e0359ed6184edf2")
+      (w/check "command mac" (w/hex (t/tpm-cmd-hmac skey (auth) (w/raw "83d6d83d16cb6cdb194c5ab7747f85d109dc9a2bdfce6d546181daf9dfcfff02") (caller) (tpm) 1)) "dbca056d4f971ca645c9a15c7af53c96ddd2fb03bff58c6b76c1a9516c514b2d")
+      (w/check "response mac" (w/hex (t/tpm-rsp-hmac skey (auth) rph (tpm) (caller) 1)) "c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb5101")
+      (w/check "verify" (ok good) "yes")
+      (w/check "verify first byte changed" (ok (w/flip good 0)) "no")
+      (w/check "verify last byte changed" (ok (w/flip good 31)) "no")
+      (w/check "verify 31 bytes" (ok (w/cut good 1)) "no")
+      (w/check "verify 33 bytes" (ok (cat good "x")) "no")
+      (w/check "verify other attributes" (w/flag (t/tpm-verify-rsp-hmac skey (auth) rph (tpm) (caller) 0 good)) "no")
+      (w/check "authorization entry" (w/hex (t/tpm-auth-entry 33554432 (caller) 1 good)) "020000000020404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f010020c6ff439c124bff4113441d2853a97442ffc3b1ea1893fa0cbb17a2c220fb5101")
+      (w/check "password entry" (w/hex (t/tpm-pw-auth)) "400000090000000000"))))
+
+;; Pinned names of the inventory handles from i on, joined.
+(def- names ((hs (list i64)) (ev i64)) -> str (if (null hs) "" (cat (t/tpm-inv-pinned-name (car hs) ev) (names (cdr hs) ev))))
+
+;; Names and policy digests of NV indices and of the sealed seed.
+(def- policy-cases () -> str
+  (let ((name (w/raw "000bc5ad4fff1c110ae4a864db5729363aee2950435b97ba41c5b1869e1442abb868")) (a (w/rep 32 170)) (b (w/rep 32 187)))
+    (cat
+      (w/check "nv public" (w/hex (t/tpm-nv-public 27373569 262148 a 8)) "01a1b001000b000400040020aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0008")
+      (w/check "nv name" (w/hex (t/tpm-nv-name 27373568 570697732 "" 1)) "000bc5ad4fff1c110ae4a864db5729363aee2950435b97ba41c5b1869e1442abb868")
+      (w/check "policy branch" (w/hex (t/tpm-policy-branch name 311)) "76e03b3ae81dc1187594e83f8ecb6e84c6415a5b2d9e0b4dffb5a6b22f9eee06")
+      (w/check "policy or of none" (w/hex (t/tpm-policy-or nil)) "0000000000000000000000000000000000000000000000000000000000000000")
+      (w/check "policy or of one" (w/hex (t/tpm-policy-or (list a))) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+      (w/check "policy or of two" (w/hex (t/tpm-policy-or (list a b))) "548ef4ac9f498ee80669b97a2eb1d2d628495da1c2796dbdb7beb8c200a9be34")
+      (w/check "pcr selection" (w/hex (t/tpm-seed-pcr-selection)) "00000001000b03941000")
+      (w/check "seed policy" (w/hex (t/tpm-seed-policy (w/rep 32 162) (w/rep 32 164) (w/rep 32 167))) "0a228c737c2ca8fc5b584c24d3cbee359d23c74ba609e31ec3a07e5c24426b5c")
+      (w/check "evidence size 163" (w/flag (t/tpm-ev-size-ok-p 163)) "yes")
+      (w/check "evidence size 179" (w/flag (t/tpm-ev-size-ok-p 179)) "yes")
+      (w/check "evidence size 195" (w/flag (t/tpm-ev-size-ok-p 195)) "yes")
+      (w/check "evidence size 162" (w/flag (t/tpm-ev-size-ok-p 162)) "no")
+      (w/check "evidence size 196" (w/flag (t/tpm-ev-size-ok-p 196)) "no")
+      (w/check "inventory of 20 handles" (w/nums (t/tpm-inv-handles)) "27373568 27373569 27373570 27373571 27373572 27373573 27373574 27373575 27373576 27373577 27373578 27373579 27373580 27373581 27373582 27373583 27373584 27373585 27373586 27373587 ")
+      (w/check "inventory names" (w/sum (names (t/tpm-inv-handles) 163)) "680:2e7dd280a8410f4458f33cb6020b053031adb052b2edffc6743e6563ae9ee88f")
+      (w/check "inventory name of evidence 195" (w/hex (t/tpm-inv-pinned-name 27373574 195)) "000b1f63ba4144394ecdbb5098d58bd063dbf6d079d62611bb469b587cc2f13eba3e")
+      (w/check "inventory name evidence size 164" (w/hex (t/tpm-inv-pinned-name 27373574 164)) "empty")
+      (w/check "inventory name past the last handle" (w/hex (t/tpm-inv-pinned-name 27373588 163)) "empty")
+      (w/check "inventory name before the first handle" (w/hex (t/tpm-inv-pinned-name 27373567 163)) "empty"))))
+
+;; Print every case of this program.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish
+    (cat (w/group "derive" derive-cases) (w/group "domains" domain-cases) (w/group "numbered domains" numbered-domain-cases)
+      (w/group "words" word-cases) (w/group "sessions" session-cases) (w/group "policies" policy-cases))))

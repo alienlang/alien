@@ -1,0 +1,157 @@
+;;; One-time MAC, checksum and digest cases for win64_crypto_mac_kdf_parity_test.aln.
+;;; Poly1305 answers come from RFC 8439 Section 2.5.2 and Appendix A.3 and from Python integers; CRC-32 and CRC-32C from
+;;; their published check values, RFC 3720 Appendix B.4 and a bitwise Python loop; digests from Python hashlib. Every
+;;; damaged frame carries a checksum that is right for its bytes, so only the named rule can refuse it.
+
+(import acr_tls_poly1305 :as mac)
+(import archive_crc :as zip)
+(import browser.storage_alienfs :as fs)
+(import cmk_show :as w)
+(import game.schema_hash :as sh)
+(import os.vault_kvm_tpm_bridge :as tpm)
+(import result :as res)
+
+;; Tag of msg, or the error of a refused key.
+(def- tag ((key str) (msg str)) -> str !try (w/tried (lambda () -> str (mac/poly1305-tag key msg))))
+
+;; Poly1305 on published carry and reduction vectors, on each side of a block, and with keys of a wrong length.
+(def- poly-cases () -> str !try
+  (let ((key (w/raw "85d6be7857556d337f4452fe42d506a80103808afb0db2fd4abff6af4149f51b")) (two (cat (w/raw "02") (w/rep 31 0))))
+    (cat
+      (w/check "poly1305 RFC 8439 2.5.2" (tag key "Cryptographic Forum Research Group") "ok a8061dc1305136c6c22b8baf0c0127a9")
+      (w/check "poly1305 A.3 #7 h wraps past 2^130" (tag two (w/rep 16 255)) "ok 03000000000000000000000000000000")
+      (w/check "poly1305 A.3 #8 carry out of s" (tag (cat (w/raw "02") (w/rep 15 0) (w/rep 16 255)) (cat (w/raw "02") (w/rep 15 0)))
+        "ok 03000000000000000000000000000000")
+      (w/check "poly1305 A.3 #9 carry over limbs" (tag (cat (w/raw "01") (w/rep 31 0)) (cat (w/rep 16 255) (w/raw "f0") (w/rep 15 255) (w/raw "11") (w/rep 15 0)))
+        "ok 05000000000000000000000000000000")
+      (w/check "poly1305 A.3 #10 h equals p" (tag (cat (w/raw "01") (w/rep 31 0)) (cat (w/rep 16 255) (w/raw "fb") (w/rep 15 254) (w/rep 16 1)))
+        "ok 00000000000000000000000000000000")
+      (w/check "poly1305 A.3 #11 no reduction" (tag two (cat (w/raw "fd") (w/rep 15 255))) "ok faffffffffffffffffffffffffffffff")
+      (w/check "poly1305 clamps r" (tag (w/rep 32 255) (w/pat 48)) "ok 368972d4b9111c74b0b3ef3951bd203e")
+      (w/check "poly1305 0 bytes" (tag key "") "ok 0103808afb0db2fd4abff6af4149f51b")
+      (w/check "poly1305 15 bytes" (tag key (w/pat 15)) "ok d1f28598bc850caae6c4579b04bb4fa0")
+      (w/check "poly1305 16 bytes" (tag key (w/pat 16)) "ok a18a0de2ba299128303a398e28bde4f0")
+      (w/check "poly1305 17 bytes" (tag key (w/pat 17)) "ok 37477d65160c3ca0466aac5780785ef5")
+      (w/check "poly1305 1000 bytes" (tag key (w/pat 1000)) "ok 9a13d5a6fb403f8a900089e8362f6172")
+      (w/check "poly1305 key 31 bytes" (tag (w/cut key 1) "") "raised Poly1305 requires a 32-byte key")
+      (w/check "poly1305 key 33 bytes" (tag (cat key "x") "") "raised Poly1305 requires a 32-byte key"))))
+
+;; ZIP CRC-32, the bitwise CRC-32C of the TPM anchor and the table CRC-32C of the browser store.
+(def- crc-cases () -> str
+  (cat
+    (w/check "crc32 empty" (w/num (zip/crc32 "")) "0")
+    (w/check "crc32 check value" (w/num (zip/crc32 "123456789")) "3421780262")
+    (w/check "crc32 1 byte" (w/num (zip/crc32 (w/raw "ff"))) "4278190080")
+    (w/check "crc32 1000 bytes" (w/num (zip/crc32 (w/pat 1000))) "1914128038")
+    (w/check "anchor crc32c empty" (w/num (tpm/vlt-kvm-crc32c "")) "0")
+    (w/check "anchor crc32c check value" (w/num (tpm/vlt-kvm-crc32c "123456789")) "3808858755")
+    (w/check "anchor crc32c RFC 3720 zeros" (w/num (tpm/vlt-kvm-crc32c (w/rep 32 0))) "2324772522")
+    (w/check "anchor crc32c RFC 3720 ones" (w/num (tpm/vlt-kvm-crc32c (w/rep 32 255))) "1655221059")
+    (w/check "store crc32c check value" (w/num (fs/alienfs-crc32c "123456789")) "3808858755")
+    (w/check "store crc32c 1000 bytes" (w/num (fs/alienfs-crc32c (w/pat 1000))) "301359648")))
+
+;; The game schema digest over each of its fields, and lowercase hex of every byte value.
+(def- schema-cases () -> str
+  (let ((of (lambda ((id str) (ver i64) (contract str) (body str)) -> str (w/hex (sh/ag-compute-schema-hash id ver contract body)))))
+    (cat
+      (w/check "schema hash" (of "snake" 1 "contract" "body") "aa9518d00584fafa57b46fd46e6797afaba8ec78323066e3830c161534c759ae")
+      (w/check "schema hash of empty fields" (of "" 0 "" "") "c3bff8a3a6287ad8f62d2b34242d21def3c71efa2d372f89a97a027411e84c37")
+      (w/check "schema hash of the largest version" (of "snake" 4294967295 "contract" "body") "2793d7525b6596b09e0c20863d7738956c0a14c23abb3a901a566d14bb750c4d")
+      (w/check "lowercase hex of all bytes" (w/sum (sh/bytes->hex-lower (cat (w/pat 251) (w/raw "fbfcfdfeff")))) "512:27c42d288cbbe6d00a4271cfd2ffece908818b629437be956bb70e2a20ac20b8")
+      (w/check "lowercase hex of a byte" (sh/bytes->hex-lower (w/raw "a09f")) "a09f"))))
+
+;; Every field of a decoded TPM anchor, or the exact refusal.
+(def- anchor ((raw str)) -> str
+  (match (tpm/vlt-kvm-tpm-decode-anchor raw)
+    ((res/Err e) (cat "err " e))
+    ((res/Ok a)
+     (cat "ok " (w/nums (list (tpm/kvmtpmanchor-version a) (tpm/kvmtpmanchor-digest-written a) (tpm/kvmtpmanchor-nv-gen a) (tpm/kvmtpmanchor-wctr a) (tpm/kvmtpmanchor-crc32c a)))
+       (w/hex (tpm/kvmtpmanchor-digest a))))))
+
+;; The 72-byte TPM anchor: its encoder, its decoder at each limit, and one broken rule at a time.
+(def- anchor-cases () -> str
+  (let* ((good (w/raw "414f5354504d4131010000000100000005000000000000000900000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ffaf74e8400000000")) (top (w/raw "ffffffffffff0f00")) (over (w/raw "0000000000001000")) (dig (w/pat 32))
+         (sealed (lambda ((off i64) (v str) (crc i64)) -> str (w/patch (w/patch good off v) 64 (bytes-u32 crc)))))
+    (cat
+      (w/check "anchor encode" (w/outcome (tpm/vlt-kvm-tpm-encode-anchor 5 9 1 dig)) "ok 414f5354504d4131010000000100000005000000000000000900000000000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ffaf74e8400000000")
+      (w/check "anchor encode digest 31 bytes" (w/outcome (tpm/vlt-kvm-tpm-encode-anchor 5 9 1 (w/pat 31))) "err ERR_ARG: anchor digest must be 32 B")
+      (w/check "anchor encode digest 33 bytes" (w/outcome (tpm/vlt-kvm-tpm-encode-anchor 5 9 1 (w/pat 33))) "err ERR_ARG: anchor digest must be 32 B")
+      (w/check "anchor decode" (anchor good) "ok 1 1 5 9 2219767802 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+      (w/check "anchor nv-gen 2^52-1" (anchor (sealed 16 top 3853443111)) "ok 1 1 4503599627370495 9 3853443111 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+      (w/check "anchor nv-gen 2^52" (anchor (sealed 16 over 3814523057)) "err ERR_CORRUPT: AOSTPMA1 u64 exceeds 52-bit bound")
+      (w/check "anchor nv-gen 2^56" (anchor (sealed 16 (w/raw "0000000000000001") 1361738526)) "err ERR_CORRUPT: AOSTPMA1 u64 exceeds 52-bit bound")
+      (w/check "anchor wctr 2^52-1" (anchor (sealed 24 top 3001276939)) "ok 1 1 5 4503599627370495 3001276939 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+      (w/check "anchor wctr 2^52" (anchor (sealed 24 over 1563066472)) "err ERR_CORRUPT: AOSTPMA1 u64 exceeds 52-bit bound")
+      (w/check "anchor 71 bytes" (anchor (w/cut good 1)) "err ERR_FORMAT: AOSTPMA1 must be exactly 72 B")
+      (w/check "anchor 73 bytes" (anchor (cat good (w/raw "00"))) "err ERR_FORMAT: AOSTPMA1 must be exactly 72 B")
+      (w/check "anchor magic" (anchor (sealed 7 "2" 255160403)) "err ERR_FORMAT: bad AOSTPMA1 magic")
+      (w/check "anchor version 2" (anchor (sealed 8 (w/raw "02") 595453699)) "err ERR_FORMAT: unsupported AOSTPMA1 version")
+      (w/check "anchor reserved byte" (anchor (w/flip good 71)) "err ERR_FORMAT: AOSTPMA1 reserved bytes must be zero")
+      (w/check "anchor checksum" (anchor (w/flip good 64)) "err ERR_CORRUPT: AOSTPMA1 CRC-32C mismatch")
+      (w/check "anchor digest changed" (anchor (w/flip good 63)) "err ERR_CORRUPT: AOSTPMA1 CRC-32C mismatch")
+      (w/check "anchor binding digest" (w/hex (tpm/vlt-kvm-tpm-vault-binding-digest 9 (w/pat 100))) "b48c8c674b977ac365e9f80f52b7144fdcfe9e92a73fbffae97e5eaf69b98371"))))
+
+;; Generation and boot number of a decoded store frame, or the exact refusal. The module exports no accessor for the payload
+;; or the checksum of a frame, so an accepted frame shows only these two fields.
+(def- opened ((r (res/Result fs/OpfsFrame str))) -> str
+  (match r ((res/Err e) (cat "err " e)) ((res/Ok f) (cat "ok " (w/nums (list (fs/opfsframe-gen f) (fs/opfsframe-boot-id f)))))))
+
+;; Length and digest of an encoded frame, or the exact refusal.
+(def- framed ((r (res/Result str str))) -> str (match r ((res/Err e) (cat "err " e)) ((res/Ok b) (cat "ok " (w/sum b)))))
+
+;; The browser store frame at each limit of generation, boot number and size.
+(def- store-cases () -> str
+  (let* ((good (w/raw "414f534f5046533105000000000000000600000000000000070000007061796c6f616483ddf694")) (dec (lambda ((b str)) -> str (opened (fs/alienfs-opfs-decode b))))
+         (at-limit (cat (w/raw "414f534f5046533105000000000000000600000000000000e0ff0300") (w/rep 262112 0) (w/raw "62068e30")))
+         (past-limit (cat (w/raw "414f534f5046533105000000000000000600000000000000e1ff0300") (w/rep 262113 0) (w/raw "c598d339"))))
+    (cat
+      (w/check "store encode" (w/outcome (fs/alienfs-opfs-encode 5 6 "payload")) "ok 414f534f5046533105000000000000000600000000000000070000007061796c6f616483ddf694")
+      (w/check "store encode empty payload" (w/outcome (fs/alienfs-opfs-encode 0 0 "")) "ok 414f534f504653310000000000000000000000000000000000000000b34b8caa")
+      (w/check "store encode largest numbers" (w/outcome (fs/alienfs-opfs-encode 4503599627370495 4503599627370495 "")) "ok 414f534f50465331ffffffffffff0f00ffffffffffff0f0000000000be3fda25")
+      (w/check "store encode generation 2^52" (w/outcome (fs/alienfs-opfs-encode 4503599627370496 6 "")) "err ERR_ARG: generation out of safe u52 range")
+      (w/check "store encode generation -1" (w/outcome (fs/alienfs-opfs-encode -1 6 "")) "err ERR_ARG: generation out of safe u52 range")
+      (w/check "store encode boot 2^52" (w/outcome (fs/alienfs-opfs-encode 5 4503599627370496 "")) "err ERR_ARG: boot_id out of safe u52 range")
+      (w/check "store encode boot -1" (w/outcome (fs/alienfs-opfs-encode 5 -1 "")) "err ERR_ARG: boot_id out of safe u52 range")
+      (w/check "store encode 262112 bytes" (framed (fs/alienfs-opfs-encode 5 6 (w/rep 262112 0))) "ok 262144:9135fdc99b5b6b3c58a055f1c92b8894c39bb20a110324f14d809619b22695d5")
+      (w/check "store encode 262113 bytes" (framed (fs/alienfs-opfs-encode 5 6 (w/rep 262113 0))) "err ERR_QUOTA: AOSOPFS1 frame exceeds 256 KiB per-origin ceiling")
+      (w/check "store decode" (dec good) "ok 5 6 ")
+      (w/check "store decode 32 bytes" (dec (w/raw "414f534f5046533105000000000000000600000000000000000000005a9ae4e7")) "ok 5 6 ")
+      (w/check "store decode 31 bytes" (dec (w/raw "414f534f5046533105000000000000000600000000000000000000005a9ae4")) "err ERR_CORRUPT: AOSOPFS1 frame shorter than 32 B")
+      (w/check "store decode 262144 bytes" (dec at-limit) "ok 5 6 ")
+      (w/check "store decode 262145 bytes" (dec past-limit) "err ERR_QUOTA: AOSOPFS1 frame exceeds 256 KiB cap")
+      (w/check "store decode magic" (dec (w/raw "414f534f5046533205000000000000000600000000000000070000007061796c6f61642e362477")) "err ERR_CORRUPT: invalid AOSOPFS1 magic")
+      (w/check "store decode largest generation" (dec (w/raw "414f534f50465331ffffffffffff0f000600000000000000070000007061796c6f61642d650d31")) "ok 4503599627370495 6 ")
+      (w/check "store decode generation 2^52" (dec (w/raw "414f534f5046533100000000000010000600000000000000070000007061796c6f616482ad7967")) "err ERR_ARG: AOSOPFS1 header integer exceeds safe u52")
+      (w/check "store decode boot 2^52" (dec (w/raw "414f534f5046533105000000000000000000000000001000070000007061796c6f616481f14e0f")) "err ERR_ARG: AOSOPFS1 header integer exceeds safe u52")
+      (w/check "store decode payload length" (dec (w/raw "414f534f5046533105000000000000000600000000000000080000007061796c6f61641be4a9d2")) "err ERR_CORRUPT: AOSOPFS1 payload length mismatch")
+      (w/check "store decode checksum" (dec (w/flip good 38)) "err ERR_CORRUPT: AOSOPFS1 Castagnoli CRC-32C mismatch")
+      (w/check "store decode payload changed" (dec (w/flip good 28)) "err ERR_CORRUPT: AOSOPFS1 Castagnoli CRC-32C mismatch"))))
+
+;; Recovery from two slots, and the quota rule at every limit.
+(def- slot-cases () -> str
+  (let* ((old (w/raw "414f534f5046533105000000000000000100000000000000070000007061796c6f616425a062b5")) (new (w/raw "414f534f5046533106000000000000000200000000000000070000007061796c6f61641db48099")) (twin (w/raw "414f534f5046533105000000000000000300000000000000070000007061796c6f61641a4ff8c2")) (torn (w/cut new 1))
+         (pick (lambda ((a str) (b str)) -> str (opened (fs/alienfs-opfs-select-ab a b))))
+         (fits (lambda ((origin i64) (total i64)) -> str (w/flag (fs/alienfs-origin-quota-ok? origin total)))))
+    (cat
+      (w/check "slots newer second" (pick old new) "ok 6 2 ")
+      (w/check "slots newer first" (pick new old) "ok 6 2 ")
+      (w/check "slots of equal age" (pick old twin) "ok 5 3 ")
+      (w/check "slots torn second" (pick old torn) "ok 5 1 ")
+      (w/check "slots torn first" (pick torn old) "ok 5 1 ")
+      (w/check "slots empty first" (pick "" new) "ok 6 2 ")
+      (w/check "slots empty second" (pick new "") "ok 6 2 ")
+      (w/check "slots both empty" (pick "" "") "err ERR_CORRUPT: both A/B OPFS slots invalid (empty)")
+      (w/check "slots both torn" (pick torn torn) "err ERR_CORRUPT: both A/B OPFS slots invalid (ERR_CORRUPT: AOSOPFS1 payload length mismatch)")
+      (w/check "quota 32 of 32" (fits 32 32) "yes")
+      (w/check "quota origin 31" (fits 31 32) "no")
+      (w/check "quota origin 262144" (fits 262144 4194304) "yes")
+      (w/check "quota origin 262145" (fits 262145 4194304) "no")
+      (w/check "quota total 4194305" (fits 262144 4194305) "no")
+      (w/check "quota origin equals total" (fits 1000 1000) "yes")
+      (w/check "quota origin above total" (fits 1001 1000) "no"))))
+
+;; Print every case of this program.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish
+    (cat (w/group "poly1305" poly-cases) (w/group "checksums" crc-cases) (w/group "schema" schema-cases)
+      (w/group "anchor" anchor-cases) (w/group "store" store-cases) (w/group "slots" slot-cases))))

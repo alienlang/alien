@@ -1,0 +1,75 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/crypto/win64_crypto_mac_kdf_parity_test.aln -- MACs, key derivation, packet AEAD and
+;;; signed wire frames give known answers on Linux and Windows x64
+;;; win64_crypto_tls_parity_test.aln and win64_crypto_tls_auth_parity_test.aln cover the primitives, TLS, tokens and
+;;; certificates. This suite takes ten pure modules that no Win64 program imported directly before, in four programs:
+;;; 1. macs: Poly1305 of acr_tls_poly1305, CRC-32 of archive_crc, the digest of game.schema_hash, the TPM anchor of
+;;;    os.vault_kvm_tpm_bridge and the store frame of browser.storage_alienfs, both sealed with CRC-32C.
+;;; 2. kdfs: the boot key hierarchy of os.boot_kdf, and KDFa, session MACs, policies and names of os.keystore_tpm_wire.
+;;; 3. quic: AEAD, header protection, key schedule, key update, packets and secret slots of acr_quic_crypto.
+;;; 4. wires: Roughtime messages, Merkle roots and signed answers of os.time_auth, frames and creation proofs of
+;;;    os.keystore_tpm_wire, and frames and queue limits of os.vault_sync_relay.
+;;; Not covered, although in the same modules or imported by them:
+;;; - acr_quic_crypto: certificates, identity keys, key exchange and the TLS handshake codecs.
+;;; - os.vault_kvm_tpm_bridge: the vault image check, with and without a floor for its write counter.
+;;; - browser.storage_alienfs: payload and checksum of a decoded frame, which have no public accessor.
+;;; - os.time_auth: quorum rounds and certificate times.
+;;; - os.keystore_tpm_wire: the command encoders other than the ones named in `wires`, the two tests for an absent handle, and
+;;;   the public templates, which only show through the verdicts and names built from them.
+;;; - os.vault_sync_relay: draining a relay into a vault (vlt-relay-drain-into).
+;;; - os.vault_sync: all 16 vlt-sync functions (genesis, join-pending-peer, mark- and clear-reconcile-pending, ack-outbox,
+;;;   state-digest, hlc-tick-local, hlc-merge-remote, emit-upsert, emit-tombstone, apply-frame, propose-epoch-ctrl,
+;;;   sign-epoch-ack, verify-finality-cert, apply-epoch-ctrl, compact-tombstones). `wires` uses only its frame record.
+;;; Each expected answer is a published vector or comes from a Python program that shares no code with the library; each line
+;;; prints the value that was computed. The key and nonce lengths of `quic` and the 2^52 limits of the relay frames are tested
+;;; on both sides; some other limits have a case on one side only. A refused input differs from an accepted one in
+;;; the named field only, or is cut short.
+;;; The harness compiles, links, runs and compares. A Linux run at -O1 proves the answers; Linux at -O2 and Windows at both
+;;; levels must print the same bytes. The comparison must refuse damaged copies of the output of every single build.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/crypto/win64_crypto_mac_kdf_parity_test.aln [--no-skip]
+;;; Env, exit codes and skips: header of win64_parity_harness.aln. Wine stands in for Windows, in a private prefix.
+
+(import mt_test_helpers :only (tally3-check))
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str) (list "quic" "wires" "macs" "kdfs"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_crypto_mac_kdf_parity")
+
+;; One run for each build, below the runner if there is one.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 60 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe")))) (jobs env (cdr bs) vars runner)))))
+
+;; Judge the run of each build: it passed without errors, its output equals the reference of the same program, and the
+;; comparison refuses damaged copies of that output. A build without a reference in `wants` proves the answers itself and
+;; becomes the reference.
+(def- judge ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (wants (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st wants)
+    (let* ((b (car bs)) (r (car rs)) (got (at r 1)) (clean (and (fx= (at r 0) 0) (equal (at r 2) ""))) (first (null (get-or wants (h/title b) nil)))
+           (st1 (tally3-check (h/check-run st (cat (h/label b) " gives the known answers") r) (cat (h/label b) " writes no errors") (equal (at r 2) "")))
+           (st2 (if first st1 (tally3-check st1 (cat (h/label b) " prints the same bytes") (h/same? (get-or wants (h/title b) "") got))))
+           (st3 (tally3-check st2 (cat (h/label b) " fails when its output is changed") (and clean (h/tampering-refused? got)))))
+      (judge st3 (cdr bs) (cdr rs) (if first (put wants (h/title b) (if clean got "no reference")) wants)))))
+
+;; Run builds, as many at once as the harness lets this suite use, and judge them.
+(def- run-and-judge ((st (list i64)) (env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str)) (wants (map str str)))
+  -> (pair (list i64) (map str str)) (!io !fs-ro !exec !actors !try)
+  (judge st bs (h/run-files env (h/compilers) (jobs env bs vars runner)) wants))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (linux (append (h/builds names "-O1" nil) (h/builds names "-O2" nil))) (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append linux wins)) (st (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (run-and-judge st env linux nil nil (map))))
+    (if (not (equal (h/tools-no-linker tools) "")) (car ref)
+      (let ((linked (h/link-all (car ref) env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) linked
+          (car (run-and-judge linked env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref))))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_crypto_mac_kdf_parity" (cdr (sys-argv)) 520 suite))

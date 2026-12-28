@@ -1,0 +1,92 @@
+;;; Checked transcript lines and byte helpers for win64_crypto_mac_kdf_parity_test.aln.
+;;; A program can print a case only through `check`, which prints the value that the library computed, never a constant.
+;;; A wrong case does not stop the program: `finish` prints every line and then fails, so each fault shows under its name.
+
+(module cmk_show
+  (import result :as res)
+  (import str :as s)
+  (export check raw hex sum pat rep flip patch cut octets words flag num nums bytes-or-nil outcome attempt tried group finish)
+
+  ;; One case: the computed text beside its name when it equals the independent answer, else a line that starts with WRONG.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name " = " got "\n") (cat "WRONG " name ": got " got ", want " want "\n")))
+
+  ;; Bytes of a hex literal. A malformed literal is an error of the fixture.
+  (def raw ((text str)) -> str
+    (let ((b (s/hex-to-bytes text)))
+      (if (and (stringp b) (fx= (fx* (len b) 2) (len text))) b (error "invalid fixture hex"))))
+
+  ;; Lowercase hex of bytes, or `empty`, which is how several functions refuse their input.
+  (def hex ((b str)) -> str (if (equal b "") "empty" (s/bytes-to-hex b)))
+
+  ;; Length and SHA-256 of bytes too long to print.
+  (def sum ((b str)) -> str (cat (str (len b)) ":" (hex (sha256 b))))
+
+  ;; Append the bytes i to n of the pattern i mod 251.
+  (def- pat-from ((b !strbuf) (i i64) (n i64)) -> str
+    (if (fx>= i n) (strbuf-to-str b) (pat-from (strbuf-push-byte! b (fxmod i 251)) (fx+ i 1) n)))
+
+  ;; n bytes of the pattern i mod 251.
+  (def pat ((n i64)) -> str (pat-from (strbuf-new n) 0 n))
+
+  ;; Append n copies of byte v.
+  (def- rep-from ((b !strbuf) (n i64) (v i64)) -> str
+    (if (fx<= n 0) (strbuf-to-str b) (rep-from (strbuf-push-byte! b v) (fx- n 1) v)))
+
+  ;; n copies of byte v.
+  (def rep ((n i64) (v i64)) -> str (rep-from (strbuf-new n) n v))
+
+  ;; b with the bytes from offset i on replaced by v, at the same length.
+  (def patch ((b str) (i i64) (v str)) -> str (cat (sub b 0 i) v (sub b (fx+ i (len v)) (len b))))
+
+  ;; b with the lowest bit of byte i changed.
+  (def flip ((b str) (i i64)) -> str (patch b i (bytes-byte (fxxor (byte b i) 1))))
+
+  ;; b without its last n bytes.
+  (def cut ((b str) (n i64)) -> str (sub b 0 (fx- (len b) n)))
+
+  ;; Copy bytes i and later into a byte vector.
+  (def- octets-from ((b str) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i (len b)) out (octets-from b (fx+ i 1) (u8-vec-set out i (byte b i)))))
+
+  ;; Byte vector of a string.
+  (def octets ((b str)) -> !u8-vec (octets-from b 0 (u8-vec-make (len b) 0)))
+
+  ;; Text of the words i and later.
+  (def- words-from ((v i64-vec) (i i64)) -> str
+    (if (fx>= i (len v)) "" (cat (if (fx= i 0) "" " ") (str (i64-vec-ref v i)) (words-from v (fx+ i 1)))))
+
+  ;; Number of words, then the words.
+  (def words ((v i64-vec)) -> str (cat (str (len v)) "[" (words-from v 0) "]"))
+
+  ;; Text of a verdict.
+  (def flag ((b bool)) -> str (if b "yes" "no"))
+
+  ;; Text of a number.
+  (def num ((n i64)) -> str (str n))
+
+  ;; Text of numbers with a space after each.
+  (def nums ((ns (list i64))) -> str (if (null ns) "" (cat (str (car ns)) " " (nums (cdr ns)))))
+
+  ;; Hex of bytes, or `nil` for a refusal that has no text.
+  (def bytes-or-nil ((b (? str))) -> str (if (null b) "nil" (cat "ok " (hex b))))
+
+  ;; Bytes or the exact error text of a result.
+  (def outcome ((r (res/Result str str))) -> str (match r ((res/Ok b) (cat "ok " (hex b))) ((res/Err e) (cat "err " e))))
+
+  ;; Text that f returns, or the text of the error that it raises.
+  (def attempt ((f (fn () str))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (cat "raised " (s/rstrip-nl (str (at r 1)))))))
+
+  ;; Hex of the bytes that f returns, or the text of the error that it raises.
+  (def tried ((f (fn () str))) -> str !try (attempt (lambda () -> str (cat "ok " (hex (funcall f))))))
+
+  ;; Cases of one group. A group that raises becomes one wrong case, so the lines of the other groups are not lost.
+  (def group ((name str) (f (fn () str (!try)))) -> str !try
+    (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (at r 1) (cat "WRONG group " name ": raised " (str (at r 1)) "\n"))))
+
+  ;; Print every case and a last line that shows that nothing is missing. The exit code is 1 when a case is wrong.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases)
+      (if (fx>= (string-find (cat "\n" cases) "\nWRONG " 0) 0) (progn (print-err "a case is wrong") 1)
+        (progn (write-stdout "complete\n") 0)))))
