@@ -5,6 +5,8 @@
   (import sh :as sh)
 
   ;; What that program prints: the :on-error value of each export, no JNI call and no write, then the states after it.
+  ;; The accepted nativeExifOrientation makes 10 JNI calls: ExceptionCheck, GetArrayLength, ExceptionCheck, GetByteArrayRegion
+  ;; and ExceptionCheck to copy the data in, then ExceptionCheck, FindClass, ExceptionCheck, ThrowNew and DeleteLocalRef to throw.
   (def- attach-want () -> str
     (cat "started: AbiVersion=1\n"
          "no memory: AbiVersion=0\n"
@@ -20,6 +22,7 @@
          "no memory: JNI calls=0, changed words=0\n"
          "memory back: AbiVersion=1\n"
          "not shut down: amm_error=2: amm: unsupported image format\n"
+         "not shut down: JNI calls=10\n"
          "Shutdown=0\n"
          "shut down: amm_error=9: amm: runtime is shut down\n"
          "loaded again: amm_error=9: amm: runtime is shut down\n"))
