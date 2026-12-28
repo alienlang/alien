@@ -4,7 +4,7 @@
 ;;;   exactly baseline ARMv8-A plus the features its tier's dispatch checks (the assembler rejects anything
 ;;;   else, LSE atomics and FP16 arithmetic included), and must hold no fused multiply-add or estimate.
 ;;; - x86-64: no fused multiply-add even where the ISA offers it (-march=x86-64-v3).
-;;; - wasm32: the freestanding units compile and link with wasm-ld, every kernel exported (the kernels suite
+;;; - wasm32: the freestanding units compile and link with wasm-ld, every kernel kept (the kernels suite
 ;;;   runs the vectors through the wasm32 build under node and bun).
 ;;; - FP environment: tests/ml_mobile/harness/rt_fenv_test.aln natively and on AArch64 under qemu-aarch64.
 ;;; - Dispatch: tests/ml_mobile/harness/rt_dispatch_test.aln natively and under the qemu-aarch64 CPU models cortex-a53 (no

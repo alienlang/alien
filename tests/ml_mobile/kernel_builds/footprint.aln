@@ -7,7 +7,7 @@
   (import str :as s)
   (import mlm_test_common :as tc)
   (import kernel_builds.common :only (units base-flags mk-flags skip cold-unit-p file-bytes))
-  (import kernel_builds.wasm :only (wasm-objs-tag wasm-run-obj wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports))
+  (import kernel_builds.wasm :only (wasm-objs-tag wasm-run-obj wasm-kernel-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports))
 
   ;; Host-sysroot-stubbed Apple/Android glue reserve (Section 7.11, 4,000 B).
   (def- kernel-unlanded-reserve () -> i64 4000)
@@ -174,12 +174,12 @@
                   (t (footprint-a64 cl lld dir open-src metal-src))))
            (cond
              ((or (null wcl) (null wld)) (skip "footprint wasm32: no wasm32 clang or wasm-ld"))
-             (t (fx+ (footprint-wasm wld dir "s" (wasm-simd-exports) "wasm32 SIMD128 (custom sections stripped)" open-src)
-                     (footprint-wasm wld dir "r" (wasm-relaxed-exports)
+             (t (fx+ (footprint-wasm wld dir "s" "wasm32 SIMD128 (custom sections stripped)" open-src)
+                     (footprint-wasm wld dir "r"
                          "wasm32 Relaxed-SIMD (custom sections stripped)" open-src)))))))
 
   ;; Link the five stripped wasm32 profile modules of one tier (tag "s" SIMD128, "r" Relaxed-SIMD) and gate them.
-  (def- footprint-wasm ((wld str) (dir str) (tag str) (tier-exps (list str)) (label str) (open-src str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- footprint-wasm ((wld str) (dir str) (tag str) (label str) (open-src str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((ws (cat dir (cat "/ampk-" (cat tag "-stripped.wasm")))) (tws (cat dir (cat "/ampk-" (cat tag
         "-text-stripped.wasm"))))
            (sws (cat dir (cat "/ampk-" (cat tag "-speech-stripped.wasm")))) (kws (cat dir (cat "/ampk-" (cat tag
@@ -193,11 +193,11 @@
            (to (tc/with-run-obj (wasm-objs-tag us dir tag) (wasm-run-obj dir tag "text")))
            (so (tc/with-run-obj (wasm-objs-tag us dir tag) (wasm-run-obj dir tag "speech")))
            (ko (wasm-objs-tag (kernel-units us) dir tag))
-           (vls (tc/fp-link-wasm wbase (append (wasm-vision-exports) tier-exps) vws vo e10 "vision"))
-           (ls (tc/fp-link-wasm wspeech (append (wasm-exports) tier-exps) ws (wasm-objs-tag us dir tag) e10 "full"))
-           (tls (tc/fp-link-wasm wbase (append (wasm-text-exports) tier-exps) tws to e10 "text"))
-           (sls (tc/fp-link-wasm wspeech (append (wasm-speech-exports) tier-exps) sws so e10 "speech"))
-           (kex (cons "--allow-undefined" (append (wasm-kernel-exports) tier-exps)))
+           (vls (tc/fp-link-wasm wbase (wasm-vision-exports) vws vo e10 "vision"))
+           (ls (tc/fp-link-wasm wspeech (wasm-exports) ws (wasm-objs-tag us dir tag) e10 "full"))
+           (tls (tc/fp-link-wasm wbase (wasm-text-exports) tws to e10 "text"))
+           (sls (tc/fp-link-wasm wspeech (wasm-speech-exports) sws so e10 "speech"))
+           (kex (cons "--allow-undefined" (wasm-kernel-exports)))
            (kls (tc/fp-link-wasm flags kex kws ko e10 "kernels")))
       (if (and (fx= (at ls 0) 0) (fx= (at tls 0) 0) (fx= (at sls 0) 0) (fx= (at vls 0) 0) (fx= (at kls 0) 0))
         (gate-footprint label (file-bytes kws) (file-bytes tws) (file-bytes sws) (file-bytes vws) (file-bytes ws))

@@ -210,7 +210,7 @@
   (def- asm-symbol ((name str) (apple bool)) -> str
     (if (and apple (s/starts-with name "_")) (sub name 1 (len name)) name))
 
-  ;; Only exported wrappers can forward their zero-fill tail through a compiler-generated outline.
+  ;; Only the wrappers in the tier table can forward their zero-fill tail through a compiler-generated outline.
   (def- stack-level ((nm str)) -> i64
     (cond ((has-word (list "ampk_dot_q8_0_l2_rg_a8_32_i8mm" "ampk_dot_q8_0_l2_a8_32_i8mm"
                            "ampk_dot_q4_0_l2_a8_32_i8mm" "ampk_dot_q4_k_4r_a8_256_i8mm" "ampk_dot_q6_k_4r_a8_256_i8mm")

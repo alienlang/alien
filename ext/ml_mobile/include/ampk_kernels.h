@@ -31,7 +31,7 @@ typedef struct {
     ampk_dot_qk_4r_fn *dot_q4_k_4r, *dot_q6_k_4r; ampk_dot_f32_fn *dot_f32;
 } ampk_tier;
 
-/* Tier tables, and the kernels that a table borrows from another object. */
+/* Tier tables, and the kernels that a table borrows from another object. A tier keeps its other kernels static. */
 extern const ampk_tier ampk_tier_scalar, ampk_tier_neon, ampk_tier_dotprod, ampk_tier_i8mm, ampk_tier_wasm, ampk_tier_wasm_relaxed;
 #define AMPK_DECL_Q(Q, S) ampk_dot_qa8_fn ampk_dot_##Q##_a8_32_##S; ampk_dot_qa8_l1_fn ampk_dot_##Q##_l1_a8_32_##S; \
     ampk_dot_qa8_l1_mt_fn ampk_dot_##Q##_l1_mt_a8_32_##S, ampk_dot_##Q##_l2_a8_32_##S

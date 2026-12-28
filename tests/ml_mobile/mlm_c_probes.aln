@@ -15,17 +15,6 @@
   (import str :as s)
   (export probe)
 
-  ;; The kernel signatures: name, result, function type of ampk_kernels.h and parameters. A count is uint32_t, so that one
-  ;; import fits both widths of size_t.
-  (def- signatures () -> (list (list str))
-    '(("quant" "int" "ampk_quant_a8_32_fn" "const float *" "uint32_t" "uint8_t *")
-      ("dot_f32" "float" "ampk_dot_f32_fn" "const float *" "const float *" "uint32_t")
-      ("dot_qa" "float" "ampk_dot_qa8_fn" "const uint8_t *" "const uint8_t *" "uint32_t")
-      ("dot_l3" "float" "ampk_dot_qa8_l3_fn" "const uint8_t *" "const uint8_t *" "const uint8_t *" "uint32_t")
-      ("dot_l1" "void" "ampk_dot_qa8_l1_fn" "const uint8_t *" "const uint8_t *" "const uint8_t *" "uint32_t" "float *")
-      ("dot_mt" "void" "ampk_dot_qa8_l1_mt_fn" "const uint8_t *" "const uint8_t *" "const uint8_t *const *" "uint32_t"
-       "uint32_t" "float *")))
-
   ;; The functions of ampk_math.h that take or return a float: name without its ampk_ prefix, result and parameters.
   (def- float-functions () -> (list (list str))
     '(("f16_to_f32" "float" "uint16_t") ("f32_to_f16" "uint32_t" "float")
@@ -48,42 +37,45 @@
 
   ;; The C function hx_NAME, which passes its parameters on to callee. A float crosses as its binary32 word: Alien would
   ;; convert it to an f64, which quiets a signaling NaN. A void function has to call in a statement, not in a return.
-  (def- entry ((name str) (result str) (callee str) (before (list str)) (tys (list str))) -> str
+  (def- entry ((name str) (result str) (callee str) (tys (list str))) -> str
     (let ((word (equal result "float")) (call (cat callee "(" (string-join (params tys 0 nil) ", ") ")")))
-      (cat (if word "uint32_t" result) " hx_" name "(" (string-join (append before (params tys 0 t)) ", ") ") { "
+      (cat (if word "uint32_t" result) " hx_" name "(" (string-join (params tys 0 t) ", ") ") { "
            (cond ((equal result "void") call) (word (cat "return ampk_f32_bits(" call ")")) (t (cat "return (" result ")" call)))
            "; }")))
-
-  ;; One entry per kernel signature, which calls its first argument with the others.
-  (def- typed-lines ((rows (list (list str)))) -> (list str)
-    (if (null rows)
-      nil
-      (let ((r (car rows)))
-        (cons (entry (car r) (nth 1 r) (if (equal (car r) "quant") "HX_QUANT(f)" "f") (list (cat (nth 2 r) " f")) (cdr (cddr r)))
-              (typed-lines (cdr rows))))))
 
   ;; One entry per function of ampk_math.h with a float in its signature.
   (def- word-lines ((rows (list (list str)))) -> (list str)
     (if (null rows)
       nil
       (let ((r (car rows)))
-        (cons (entry (car r) (nth 1 r) (cat "ampk_" (car r)) nil (cddr r)) (word-lines (cdr rows))))))
+        (cons (entry (car r) (nth 1 r) (cat "ampk_" (car r)) (cddr r)) (word-lines (cdr rows))))))
 
-  ;; Tells rt_tier_calls.aln whether this build checks function types. With AMPK_TEST_WRONG_QUANT_RETURN the quantizer entry
-  ;; calls a function whose result is signed, which UBSan has to refuse.
-  (def- typed-head () -> (list str)
+  ;; One entry per kernel signature, which calls the kernel f through its function type of ampk_kernels.h, and hx_typed_calls,
+  ;; which tells rt_tier_calls.aln whether this build checks that type. A count is uint32_t, so that one import fits both
+  ;; widths of size_t. A float crosses as its binary32 word. hx_dot has two signatures: op 0 is the f32 dot, any other op a
+  ;; quantized one. With AMPK_TEST_WRONG_QUANT_RETURN the quantizer entry calls a function whose result is signed, which UBSan
+  ;; has to refuse.
+  (def- typed-lines () -> (list str)
     (list "#include \"ampk_kernels.h\""
           "#ifndef __has_feature"
           "#define __has_feature(x) 0"
           "#endif"
           "int hx_typed_calls(void) { return __has_feature(undefined_behavior_sanitizer); }"
-          "#ifdef AMPK_TEST_WRONG_QUANT_RETURN"
-          "static ptrdiff_t wrong_quant(const float *x, size_t k, uint8_t *out) {"
+          "ptrdiff_t hx_wrong_quant(const float *x, size_t k, uint8_t *out) {"
           "    return (ptrdiff_t)ampk_quant_a8_32_scalar(x, k, out); }"
-          "#define HX_QUANT(f) (f = (ampk_quant_a8_32_fn *)wrong_quant)"
-          "#else"
-          "#define HX_QUANT(f) f"
-          "#endif"))
+          "int hx_quant(ampk_quant_a8_32_fn *f, void *x, uint32_t k, void *out) {"
+          "#ifdef AMPK_TEST_WRONG_QUANT_RETURN"
+          "    f = (ampk_quant_a8_32_fn *)hx_wrong_quant;"
+          "#endif"
+          "    return (int)f(x, k, out); }"
+          "uint32_t hx_dot(void *f, void *a, void *b, uint32_t n, uint32_t op) {"
+          "    return ampk_f32_bits(op ? ((ampk_dot_qa8_fn *)f)(a, b, n) : ((ampk_dot_f32_fn *)f)(a, b, n)); }"
+          "uint32_t hx_dot_l3(ampk_dot_qa8_l3_fn *f, void *q, void *h, void *a, uint32_t nb) {"
+          "    return ampk_f32_bits(f(q, h, a, nb)); }"
+          "void hx_dot_l1(ampk_dot_qa8_l1_fn *f, void *q, void *s, void *a, uint32_t nb, void *out) {"
+          "    f(q, s, a, nb, out); }"
+          "void hx_dot_mt(ampk_dot_qa8_l1_mt_fn *f, void *q, void *s, void *a, uint32_t m, uint32_t nb, void *out) {"
+          "    f(q, s, a, m, nb, out); }"))
 
   ;; The pool calls its task through ampk_par_task_fn, and UBSan checks the type of a C function only. So each callback of
   ;; rt_pool_callbacks.aln gets a C entry: 0 is huge, 1 noop, 2 exact, and any other number has none.
@@ -101,7 +93,7 @@
       nil
       (let ((leaf (cat "mlm_pool_" (car names))) (tys (list "void *" "uint32_t" "uint32_t" "uint32_t")))
         (cons (cat "int " leaf "(" (string-join tys ", ") ");")
-              (cons (entry (cat "pool_" (car names)) "int" leaf nil tys) (pool-entries (cdr names)))))))
+              (cons (entry (cat "pool_" (car names)) "int" leaf tys) (pool-entries (cdr names)))))))
 
   ;; For a thread that runs no Alien code: a start routine that calls nativeLastError on the environment it is given, and a
   ;; NewStringUTF that copies the text over that environment.
@@ -217,7 +209,7 @@
   ;; The lines of probe `name`.
   (def- probe-lines ((name str)) -> (list str)
     (cond
-      ((equal name "typed") (append (typed-head) (typed-lines (signatures))))
+      ((equal name "typed") (typed-lines))
       ((equal name "math") (append (math-lines) (word-lines (float-functions)) (quad-lines)))
       ((equal name "pool") (pool-lines))
       ((equal name "jni") (jni-lines))

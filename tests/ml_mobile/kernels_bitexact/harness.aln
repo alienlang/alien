@@ -369,7 +369,7 @@
                        " --export=ampk_find_tier"
                        " --export=ampk_fenv_enter --export=ampk_fenv_leave --export=ampk_fenv_read"
                        " --export=hx_arch --export=hx_fenv_set --export=hx_ptr_width"
-                       " --export=hx_dot_qa --export=hx_dot_f32 --export=__indirect_function_table"
+                       " --export=hx_dot --export=__indirect_function_table"
                        " --export=hx_dot_l3 --export=hx_typed_calls --export=hx_quant --export=hx_dot_l1 --export=hx_dot_mt"
                        " --export=hx_f16_to_f32 --export=hx_f32_to_f16 --export=hx_fmax --export=hx_fmin"
                        " --export=hx_relu --export=hx_exp_f32 --export=hx_silu_f32 --export=hx_dot_f16_f32"

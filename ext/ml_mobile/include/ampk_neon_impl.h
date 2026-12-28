@@ -57,9 +57,11 @@ AMPK_NEON_INLINE void ampk_neon_pf4(const uint8_t *p, size_t rs, size_t off2) {
 
 #if !defined(AMPK_NEON_HELPERS_ONLY)
 #if defined(AMPK_NEON_DOTPROD)
+#define AMPK_NEON_KERNEL AMPK_NEON_COLD
 #define AMPK_NEON_L2_INLINE AMPK_NEON_INLINE
 static inline int32x4_t n_dot16(int32x4_t acc, int8x16_t a, int8x16_t b) { return vdotq_s32(acc, a, b); }
 #else
+#define AMPK_NEON_KERNEL AMPK_NEON_COLD static
 #define AMPK_NEON_L2_INLINE AMPK_NEON_COLD_NOINLINE static
 static inline int32x4_t n_dot16(int32x4_t acc, int8x16_t a, int8x16_t b) {
     return vpadalq_s16(vpadalq_s16(acc, vmull_s8(vget_low_s8(a), vget_low_s8(b))), vmull_s8(vget_high_s8(a), vget_high_s8(b)));
@@ -177,13 +179,13 @@ size_t n_q_l2_core(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a
 }
 
 #define AMPK_NEON_DEF_Q(Q, IS_Q4) \
-    AMPK_NEON_COLD float AMPK_TIER_FN(ampk_dot_##Q##_a8_32_)(const uint8_t *w, const uint8_t *a, size_t nb) { return n_q_l0_core(w, a, nb, IS_Q4); } \
-    AMPK_NEON_COLD size_t AMPK_TIER_FN(ampk_dot_##Q##_l1_mt_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { return n_q_l1_mt_core(wq, ws, a, m, nb, o, IS_Q4); } \
-    AMPK_NEON_COLD size_t AMPK_TIER_FN(ampk_dot_##Q##_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float o[4]) { return n_q_l1_mt_core(wq, ws, &a, 1u, nb, o, IS_Q4); }
+    AMPK_NEON_KERNEL float AMPK_TIER_FN(ampk_dot_##Q##_a8_32_)(const uint8_t *w, const uint8_t *a, size_t nb) { return n_q_l0_core(w, a, nb, IS_Q4); } \
+    AMPK_NEON_KERNEL size_t AMPK_TIER_FN(ampk_dot_##Q##_l1_mt_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { return n_q_l1_mt_core(wq, ws, a, m, nb, o, IS_Q4); } \
+    AMPK_NEON_KERNEL size_t AMPK_TIER_FN(ampk_dot_##Q##_l1_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float o[4]) { return n_q_l1_mt_core(wq, ws, &a, 1u, nb, o, IS_Q4); }
 AMPK_NEON_DEF_Q(q8_0, 0)
 AMPK_NEON_DEF_Q(q4_0, 1)
 #undef AMPK_NEON_DEF_Q
-AMPK_NEON_COLD size_t AMPK_TIER_FN(ampk_dot_q8_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) {
+AMPK_NEON_KERNEL size_t AMPK_TIER_FN(ampk_dot_q8_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) {
 #if defined(AMPK_NEON_DOTPROD)
     if (nb == 0u) { ampk_zero_f32(o, m * 8u); return 0; }
     for (size_t tk = 0u; tk < m; tk++) dp_q8_l2_tok1(wq, ws, a[tk], nb, o + tk * 8u);
@@ -192,7 +194,7 @@ AMPK_NEON_COLD size_t AMPK_TIER_FN(ampk_dot_q8_0_l2_a8_32_)(const uint8_t *wq, c
     return n_q_l2_core(wq, ws, a, m, nb, o, 0);
 #endif
 }
-AMPK_NEON_COLD size_t AMPK_TIER_FN(ampk_dot_q4_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { return n_q_l2_core(wq, ws, a, m, nb, o, 1); }
+AMPK_NEON_KERNEL size_t AMPK_TIER_FN(ampk_dot_q4_0_l2_a8_32_)(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a, size_t m, size_t nb, float *o) { return n_q_l2_core(wq, ws, a, m, nb, o, 1); }
 static inline void n_q4k_tok1(const uint8_t *hb, const uint8_t *qb, const uint8_t *ab, uint8x16_t lm, int32x4_t z, float *acc) {
     int32_t sum_s = 0, sum_m = 0;
     AMPK_NEON_NOUNROLL for (unsigned p = 0u; p < 4u; p++) {
@@ -232,9 +234,9 @@ AMPK_NEON_COLD_NOINLINE static void n_qk_mt_core(int is_q6, const uint8_t *hdr, 
 }
 AMPK_NEON_COLD_NOINLINE static float n_qk_1tok(int is_q6, const uint8_t *h, size_t hs, const uint8_t *q, size_t qs, const uint8_t *a, size_t nb) { float r = 0.0f; n_qk_mt_core(is_q6, h, hs, q, qs, &a, 1u, nb, &r); return r; }
 #define AMPK_NEON_DEF_QK(NAME, IS_Q6, HO, QO, BB, HB, QB) \
-    AMPK_NEON_COLD size_t AMPK_TIER_FN(ampk_dot_##NAME##_mt_a8_256_)(const uint8_t *h, size_t hs, const uint8_t *q, size_t qs, const uint8_t *const *a, size_t m, size_t nb, float *o) { n_qk_mt_core(IS_Q6, h, hs, q, qs, a, m, nb, o); return 0; } \
-    AMPK_NEON_COLD float AMPK_TIER_FN(ampk_dot_##NAME##_a8_256_)(const uint8_t *w, const uint8_t *a, size_t nb) { return nb ? n_qk_1tok(IS_Q6, w + (HO), BB, w + (QO), BB, a, nb) : 0.0f; } \
-    AMPK_NEON_COLD float AMPK_TIER_FN(ampk_dot_##NAME##_l3_a8_256_)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb) { return n_qk_1tok(IS_Q6, wh, HB, wq, QB, a, nb); }
+    AMPK_NEON_KERNEL size_t AMPK_TIER_FN(ampk_dot_##NAME##_mt_a8_256_)(const uint8_t *h, size_t hs, const uint8_t *q, size_t qs, const uint8_t *const *a, size_t m, size_t nb, float *o) { n_qk_mt_core(IS_Q6, h, hs, q, qs, a, m, nb, o); return 0; } \
+    AMPK_NEON_KERNEL float AMPK_TIER_FN(ampk_dot_##NAME##_a8_256_)(const uint8_t *w, const uint8_t *a, size_t nb) { return nb ? n_qk_1tok(IS_Q6, w + (HO), BB, w + (QO), BB, a, nb) : 0.0f; } \
+    AMPK_NEON_KERNEL float AMPK_TIER_FN(ampk_dot_##NAME##_l3_a8_256_)(const uint8_t *wq, const uint8_t *wh, const uint8_t *a, size_t nb) { return n_qk_1tok(IS_Q6, wh, HB, wq, QB, a, nb); }
 AMPK_NEON_DEF_QK(q4_k, 0, 0u, 16u, AMPK_Q4_K_BYTES, AMPK_Q4_K_HDR_BYTES, AMPK_Q4_K_Q_BYTES)
 AMPK_NEON_DEF_QK(q6_k, 1, 192u, 0u, AMPK_Q6_K_BYTES, AMPK_Q6_K_HDR_BYTES, AMPK_Q6_K_Q_BYTES)
 #undef AMPK_NEON_DEF_QK
