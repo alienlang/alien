@@ -143,16 +143,22 @@
   (def- cps-loop ((s str) (i i64) (acc (list i64))) -> (list i64)
     (if (fx>= i (len s)) acc (bind ((cp i64) (j i64)) (utf8-next s i) (cps-loop s j (cons cp acc)))))
 
-  ;; Finds the byte whose table entry is cp in [lo, 256), or -1.
-  (def- table-find ((tbl str) (cp i64) (k i64)) -> i64
-    (cond ((fx>= k 256) -1) ((fx= (hex4 tbl (fx* k 4)) cp) k) (t (table-find tbl cp (fx+ k 1)))))
+  ;; The 4 uppercase hexadecimal digits of cp (0..65535) as the little-endian word an encoding table stores.
+  (def- cp-hex ((cp i64)) -> i64
+    (let* ((x (fxor (fxshr cp 8) (fxshl (fxand cp 255) 16))) (d (fxor (fxand (fxshr x 4) 983055) (fxshl (fxand x 983055) 8))))
+      (fx+ (fx+ d 808464432) (fx* 7 (fxand (fxshr (fx+ d 101058054) 4) 16843009)))))
+
+  ;; First byte in [k, hi) whose table entry is the digits word key, or -1 (no table repeats a code point in the ranges searched).
+  (def- tbl-key ((tbl str) (key i64) (k i64) (hi i64)) -> i64
+    (cond ((fx>= k hi) -1) ((fx= (bytes-u32-at tbl (fx* k 4)) key) k) (t (tbl-key tbl key (fx+ k 1) hi))))
 
   ;; WinAnsi byte for a code point (ASCII and Latin-1 map directly, cp1252 extras by table), or 63 ('?').
   (def winansi-of-cp ((cp i64)) -> i64
     (cond ((and (fx>= cp 32) (fx< cp 127)) cp)
           ((and (fx>= cp 160) (fx< cp 256)) cp)
           ((or (fx= cp 9) (fx= cp 10) (fx= cp 13)) cp)
-          (t (let ((k (table-find (win-table) cp 128))) (if (and (fx>= k 128) (fx< k 160)) k 63)))))
+          ((or (fx< cp 128) (fx> cp 8482)) 63)
+          (t (let ((k (tbl-key (win-table) (cp-hex cp) 128 160))) (if (fx< k 0) 63 k)))))
 
   ;; Byte-by-byte tail check for short (< 7 B) strings when a 4-byte visible-ASCII word hits HT/LF/CR or an invalid byte.
   (def- wa-id-tail? ((s str) (i i64) (n i64)) -> bool
@@ -186,7 +192,7 @@
        (if (wa-ok7? (bytes-u56-at s i))
          (wa-id-swar? s (fx+ i 7) n)
          nil))
-      ((fx>= n 7) (wa-ok7? (bytes-u56-at s (fx- n 7))))
+      ((fx>= n 7) (wa-id-swar? s (fx- n 7) n))
       ((fx<= (fx+ i 4) n)
        (let ((w0 (bytes-u32-at s i)))
          (if (fx= (fxand (fxor (fx+ w0 16843009) (fx- w0 538976288)) 2155905152) 0)
@@ -236,13 +242,14 @@
   ;; Converts UTF-8 text to WinAnsi bytes (unmappable characters become '?').
   (def utf8-to-winansi ((s str)) -> str
     (let ((n (len s)))
-      (if (if (fx< n 32) (wa-id-swar? s 0 n) (winansi-ascii-id? s 0 n 0))
-        s
-        (strbuf-to-str (wa-loop s 0 (strbuf-new n))))))
+      (if (if (fx< n 32) (wa-id-swar? s 0 n) (winansi-ascii-id? s 0 n 0)) s (strbuf-to-str (wa-loop s 0 n (strbuf-new n))))))
 
-  ;; Builder loop of utf8-to-winansi.
-  (def- wa-loop ((s str) (i i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i (len s)) sb (bind ((cp i64) (j i64)) (utf8-next s i) (wa-loop s j (strbuf-push-byte! sb (winansi-of-cp cp))))))
+  ;; Builder loop of utf8-to-winansi; printable ASCII needs no decoding.
+  (def- wa-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb
+      (let ((b (byte s i)))
+        (if (and (fx>= b 32) (fx< b 127)) (wa-loop s (fx+ i 1) n (strbuf-push-byte! sb b))
+          (bind ((cp i64) (j i64)) (utf8-next s i) (wa-loop s j n (strbuf-push-byte! sb (winansi-of-cp cp))))))))
 
   ;; Decodes single-byte text through an encoding table into UTF-8.
   (def bytes-to-utf8 ((s str) (tbl str)) -> str (strbuf-to-str (b2u-loop s tbl 0 (strbuf-new (fx+ (len s) 8)))))
@@ -251,60 +258,69 @@
   (def- b2u-loop ((s str) (tbl str) (i i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i (len s)) sb (b2u-loop s tbl (fx+ i 1) (utf8-push sb (enc-cp tbl (byte s i))))))
 
-  ;; PDFDocEncoding byte for a code point, or -1 when the character is not representable.
+  ;; PDFDocEncoding byte for a code point, or -1 when the character is not representable. Printable ASCII, 1..23 without 22
+  ;; and Latin-1 from 161 on without 173 keep their value; the other characters have bytes 24..160.
   (def pdfdoc-of-cp ((cp i64)) -> i64
     (cond ((and (fx>= cp 32) (fx< cp 127)) cp)
-          ((fx= cp 0) -1)
-          (t (table-find (pdfdoc-table) cp 1))))
+          ((and (fx> cp 160) (fx< cp 256) (not (fx= cp 173))) cp)
+          ((fx< cp 24) (if (and (fx> cp 0) (not (fx= cp 22))) cp -1))
+          ((fx> cp 64258) -1)
+          (t (tbl-key (pdfdoc-table) (cp-hex cp) 24 161))))
 
-  ;; True when every byte maps to a defined PDFDocEncoding character (printable ASCII always does).
-  (def- pdfdoc-ok? ((s str) (i i64)) -> bool
-    (if (fx>= i (len s)) t
-      (let ((b (byte s i)))
-        (and (or (and (fx>= b 32) (fx< b 127)) (not (fx= (hex4 (pdfdoc-table) (fx* b 4)) 0)))
-             (pdfdoc-ok? s (fx+ i 1))))))
+  ;; End of the run of printable ASCII from i, which PDFDocEncoding and UTF-8 write as the same bytes.
+  (def- plain-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (and (fx>= b 32) (fx< b 127)))) (plain-end s (fx+ i 1) n) i))
+
+  ;; True when PDFDocEncoding defines every byte of s[i..n), checked before any output buffer is reserved.
+  (def- pdfdoc-ok? ((s str) (i i64) (n i64)) -> bool
+    (let ((k (plain-end s i n))) (cond ((fx>= k n) t) ((fx= (hex4 (pdfdoc-table) (fx* (byte s k) 4)) 0) nil) (t (pdfdoc-ok? s (fx+ k 1) n)))))
+
+  ;; Decodes the PDFDocEncoding bytes s[i..n) into UTF-8.
+  (def- pdfdoc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb
+      (let ((b (byte s i))) (pdfdoc-loop s (fx+ i 1) n (utf8-push sb (if (and (fx>= b 32) (fx< b 127)) b (hex4 (pdfdoc-table) (fx* b 4))))))))
+
+  ;; The UTF-16 code unit at i, high byte first when be.
+  (defmacro u16-unit (s i be)
+    `(let ((uu--v (bytes-u16-at ,s ,i))) (if ,be (fxor (fxshr uu--v 8) (fxshl (fxand uu--v 255) 8)) uu--v)))
 
   ;; UTF-16 decode of s[i..) (big-endian when be) into UTF-8; nil on odd length or an unpaired surrogate.
   (def- utf16-loop ((s str) (i i64) (be bool) (sb !strbuf)) -> (? str)
     (cond
       ((fx= i (len s)) (strbuf-to-str sb))
       ((fx> (fx+ i 2) (len s)) nil)
-      (t (let ((u (if be (bytes-u16be-at s i) (bytes-u16-at s i))))
+      (t (let ((u (u16-unit s i be)))
            (cond
-             ((and (fx>= u 55296) (fx< u 56320))
-              (if (fx> (fx+ i 4) (len s)) nil
-                (let ((lo (if be (bytes-u16be-at s (fx+ i 2)) (bytes-u16-at s (fx+ i 2)))))
-                  (if (and (fx>= lo 56320) (fx< lo 57344))
+             ((fx< u 128) (utf16-loop s (fx+ i 2) be (strbuf-push-byte! sb u)))
+             ((or (fx< u 55296) (fx> u 57343)) (utf16-loop s (fx+ i 2) be (utf8-push sb u)))
+             ((or (fx>= u 56320) (fx> (fx+ i 4) (len s))) nil)
+             (t (let ((lo (u16-unit s (fx+ i 2) be)))
+                  (if (fx= (fxand lo 64512) 56320)
                     (utf16-loop s (fx+ i 4) be (utf8-push sb (fx+ 65536 (fx+ (fxshl (fx- u 55296) 10) (fx- lo 56320)))))
-                    nil))))
-             ((and (fx>= u 56320) (fx< u 57344)) nil)
-             (t (utf16-loop s (fx+ i 2) be (utf8-push sb u))))))))
+                    nil))))))))
 
   ;; Decodes a PDF text string with pypdf's rules: a UTF-16 byte-order mark, a leading NUL (UTF-16BE) or a NUL
   ;; second byte (UTF-16LE), else PDFDocEncoding. Returns the UTF-8 text and t, or the raw bytes and nil when the
   ;; bytes are not valid text in the detected encoding.
   (def decode-text-string ((s str)) -> (values str bool)
-    (let* ((n (len s))
-           (b0 (if (fx> n 0) (byte s 0) 1))
-           (bom (fxor (fxshl b0 8) (if (fx> n 1) (byte s 1) 1)))
-           (start (if (or (fx= bom 65279) (fx= bom 65534)) 2 0))
-           (u (cond ((or (fx> start 0) (fx= b0 0) (fx= (fxand bom 255) 0))
-                     (utf16-loop s start (or (fx= bom 65279) (fx= b0 0)) (strbuf-new n)))
-                    ((pdfdoc-ok? s 0) (bytes-to-utf8 s (pdfdoc-table)))
-                    (t nil))))
-      (if (null u) (values s nil) (values u t))))
+    (let* ((n (len s)) (k (plain-end s 0 n)))
+      (if (fx>= k n) (values s t)
+        (let* ((b0 (byte s 0)) (bom (fxor (fxshl b0 8) (if (fx> n 1) (byte s 1) 1)))
+               (start (if (or (fx= bom 65279) (fx= bom 65534)) 2 0))
+               (u (cond ((or (fx> start 0) (fx= b0 0) (fx= (fxand bom 255) 0))
+                         (utf16-loop s start (or (fx= bom 65279) (fx= b0 0)) (strbuf-new n)))
+                        ((pdfdoc-ok? s k n) (strbuf-to-str (pdfdoc-loop s 0 n (strbuf-new (fx+ n 8)))))
+                        (t nil))))
+          (if (null u) (values s nil) (values u t))))))
 
   ;; True when every character of s from offset i is representable in PDFDocEncoding (NUL is not).
-  ;; Printable ASCII is always representable, so only other bytes pay for UTF-8 decoding and the table probe.
   (def- all-pdfdoc? ((s str) (i i64)) -> bool
-    (if (fx>= i (len s)) t
-      (let ((b (byte s i)))
-        (if (and (fx>= b 32) (fx< b 127)) (all-pdfdoc? s (fx+ i 1))
-          (bind ((cp i64) (j i64)) (utf8-next s i) (and (fx>= (pdfdoc-of-cp cp) 0) (all-pdfdoc? s j)))))))
+    (let ((k (plain-end s i (len s))))
+      (if (fx>= k (len s)) t (bind ((cp i64) (j i64)) (utf8-next s k) (if (fx< (pdfdoc-of-cp cp) 0) nil (all-pdfdoc? s j))))))
 
-  ;; Writes the UTF-8 text s[i..) as PDFDocEncoding bytes.
-  (def- pdfdoc-into ((sb !strbuf) (s str) (i i64)) -> !strbuf
-    (if (fx>= i (len s)) sb (bind ((cp i64) (j i64)) (utf8-next s i) (pdfdoc-into (strbuf-push-byte! sb (pdfdoc-of-cp cp)) s j))))
+  ;; Writes the UTF-8 text s[i..n), whose characters all have one, as PDFDocEncoding bytes.
+  (def- pdfdoc-into ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb (bind ((cp i64) (j i64)) (utf8-next s i) (pdfdoc-into s j n (strbuf-push-byte! sb (pdfdoc-of-cp cp))))))
 
   ;; Writes the UTF-8 text s[i..) as UTF-16BE (surrogate pairs above U+FFFF).
   (def- utf16be-into ((sb !strbuf) (s str) (i i64)) -> !strbuf
@@ -318,12 +334,11 @@
   (def- push-be16 ((sb !strbuf) (v i64)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! sb (fxshr v 8)) (fxand v 255)))
 
   ;; True when text starts with U+00FE U+00FF or U+00FF U+00FE (a UTF-16 byte-order mark in PDFDocEncoding), or with
-  ;; U+00EF U+00BB U+00BF, whose bytes EF BB BF are the UTF-8 mark of PDF 2.0 that pypdf 7 strips.
+  ;; U+00EF U+00BB U+00BF, whose bytes EF BB BF are the UTF-8 mark of PDF 2.0 that pypdf 7 strips (compared as UTF-8 words).
   (def- bom-prefix? ((s str)) -> bool
-    (bind ((a i64) (i i64)) (if (fx> (len s) 0) (utf8-next s 0) (values -1 0))
-      (bind ((b i64) (j i64)) (if (fx< i (len s)) (utf8-next s i) (values -1 i))
-        (or (and (fx= a 254) (fx= b 255)) (and (fx= a 255) (fx= b 254))
-            (and (fx= a 239) (fx= b 187) (fx< j (len s)) (bind ((c i64) (_k i64)) (utf8-next s j) (fx= c 191)))))))
+    (and (fx>= (len s) 4)
+         (let ((w (bytes-u32-at s 0)))
+           (or (fx= w 3217276611) (fx= w 3200499651) (and (fx= w 3150098371) (fx>= (len s) 6) (fx= (bytes-u16-at s 4) 49090))))))
 
   ;; True when encode-text-string writes s as UTF-16BE: some character has no PDFDocEncoding byte, or the
   ;; PDFDocEncoding bytes would read back as a byte-order mark.
@@ -332,8 +347,9 @@
   ;; Encodes UTF-8 text as a PDF text string: PDFDocEncoding when every character fits and the bytes cannot be taken
   ;; for a byte-order mark, else UTF-16BE with a BOM.
   (def encode-text-string ((s str)) -> str
-    (strbuf-to-str
-      (if (text-string-utf16? s)
-        (utf16be-into (push-be16 (strbuf-new (fx+ (fx* 2 (len s)) 2)) 65279) s 0)
-        (pdfdoc-into (strbuf-new (len s)) s 0))))
+    (let* ((n (len s)) (k (plain-end s 0 n)))
+      (if (fx>= k n) s
+        (strbuf-to-str
+          (if (and (all-pdfdoc? s k) (not (bom-prefix? s))) (pdfdoc-into s 0 n (strbuf-new n))
+            (utf16be-into (push-be16 (strbuf-new (fx+ (fx* 2 n) 2)) 65279) s 0))))))
   )

@@ -1,8 +1,10 @@
 ;;; Wave-8T differential, carry-free SWAR, carry-trap, CMap, pre-baked widths, bounded-chunk, and O(1)-stack Form parity test.
 
+(import pdf_enc :as pe)
 (import pdf_obj :as po)
 (import pdf_read :as rd)
 (import pdf_text :as tx)
+(import pdf_write :as pw)
 (import result :as r)
 
 ;; Raises on failed assertion so every backend exits non-zero on mismatch.
@@ -515,10 +517,255 @@
     (same (shown "4E01FEFFFE70") "e4b881efb9b0efbbbf" "EF BB lead")
     (same (shown "4E00058F0900FFFD") "e4b880d68fe0a480efbfbd" "neighbours")))
 
+;; Value of a hexadecimal digit by position in the two digit alphabets, or -1.
+(def- ref-digit ((b i64)) -> i64
+  (let ((u (bytes-find-byte "0123456789ABCDEF" 0 b))) (if (fx>= u 0) u (bytes-find-byte "0123456789abcdef" 0 b))))
+
+;; Reference hex-string reader, one byte at a time: "O<bytes>@end" or "E<text>@offset".
+(def- ref-hex ((s str) (i i64) (n i64) (hi i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (cat "Epdf: unterminated hex string@" (str n))
+    (let* ((b (byte s i)) (v (ref-digit b)))
+      (cond
+        ((fx= b 62) (cat "O" (strbuf-to-str (if (fx< hi 0) sb (strbuf-push-byte! sb (fxshl hi 4)))) "@" (str (fx+ i 1))))
+        ((fx>= (bytes-find-byte (cat (bytes-byte 0) "\t\n\r " (bytes-byte 12)) 0 b) 0) (ref-hex s (fx+ i 1) n hi sb))
+        ((fx< v 0) (cat "Epdf: invalid hex string digit@" (str i)))
+        ((fx< hi 0) (ref-hex s (fx+ i 1) n v sb))
+        (t (ref-hex s (fx+ i 1) n -1 (strbuf-push-byte! sb (fxor (fxshl hi 4) v))))))))
+
+;; parse-hex-at in the form of ref-hex.
+(def- hex-out ((s str) (i i64) (n i64)) -> str
+  (bind (o j) (po/parse-hex-at s i n)
+    (cat (match o ((po/PStr v) (cat "O" v)) ((po/PErr m) (cat "E" m)) (_ "?")) "@" (str j))))
+
+;; Fails unless parse-hex-at agrees with ref-hex on s[i..n).
+(def- check-hex ((s str) (i i64) (n i64) (msg str)) -> i64
+  (let ((want (ref-hex s i n -1 (strbuf-new 64))) (got (hex-out s i n)))
+    (if (equal want got) 0 (error (cat "pdf_text_w8t_test FAIL: hex " msg " n=" (str n) " want " want " got " got)))))
+
+;; Every byte value at each offset of a 24-digit body, so every lane of a digit group sees every byte.
+(def- sweep-hex-bytes ((p i64) (b i64)) -> i64
+  (cond
+    ((fx>= p 18) 0)
+    ((fx>= b 256) (sweep-hex-bytes (fx+ p 1) 0))
+    (t (let* ((ds "0123456789abcdefABCDEF98") (s (cat (sub ds 0 p) (bytes-byte b) (sub ds p 24) ">")) (_ (check-hex s 0 (len s) (cat "byte " (str b) " at " (str p)))))
+         (sweep-hex-bytes p (fx+ b 1))))))
+
+;; hex-run itself takes a whole group with digit k of the alphabet in lane p, and stops after it at a byte that is no digit.
+(def- sweep-hex-groups ((p i64) (k i64)) -> i64
+  (cond
+    ((fx>= p 8) 0)
+    ((fx>= k 22) (sweep-hex-groups (fx+ p 1) 0))
+    (t (let* ((g (cat (sub "70f3A5c1" 0 p) (sub "0123456789abcdefABCDEF" k (fx+ k 1)) (sub "70f3A5c1" (fx+ p 1) 8))) (s (cat g "0123456g"))
+              (got (strbuf-to-str (po/hex-run s 0 8 (strbuf-new 8)))) (_ (assert-eq (equal (cat "O" got "@9") (ref-hex (cat g ">") 0 9 -1 (strbuf-new 8))) (cat "digit group " g))))
+         (sweep-hex-groups p (fx+ k 1))))))
+
+;; Separator sep before digit k of an m-digit body, for m up to 20: pending digits, line ends and every length mod 8.
+(def- sweep-hex-seps ((seps (list str)) (m i64) (k i64)) -> i64
+  (cond
+    ((null seps) 0)
+    ((fx> m 20) (sweep-hex-seps (cdr seps) 0 0))
+    ((fx> k m) (sweep-hex-seps seps (fx+ m 1) 0))
+    (t (let* ((ds "fEdC0123456789aBcDeF") (s (cat "<" (sub ds 0 k) (car seps) (sub ds k m) ">" "00>"))
+              (_ (check-hex s 1 (len s) "separator")) (_ (check-hex s 1 (fx+ m 1) "short n")) (_ (check-hex s 1 (fx+ (len s) 9) "long n")))
+         (sweep-hex-seps seps m (fx+ k 1))))))
+
+;; Bodies past the 256-byte look-ahead for the closing bracket, wrapped after an even or odd digit count, and unterminated.
+(def- check-hex-long () -> i64
+  (let* ((ds (rep-str "0123456789abcdef" 64 (strbuf-new 1024)))
+         (even (cat (rep-str (cat (sub ds 0 64) "\n") 12 (strbuf-new 800)) ">"))
+         (odd (cat (rep-str (cat (sub ds 0 63) "\n") 12 (strbuf-new 800)) ">"))
+         (_ (check-hex (cat ds ">") 0 1025 "long")) (_ (check-hex ds 0 1024 "unterminated")) (_ (check-hex (sub ds 0 1021) 0 1021 "unterminated group")) (_ (check-hex ds 0 1019 "short long n")) (_ (check-hex (cat ds "x") 0 1025 "late error"))
+         (_ (check-hex even 0 (len even) "wrapped")) (_ (check-hex odd 0 (len odd) "odd wrapped")))
+    (check-hex (cat (sub ds 0 250) ">" ds) 0 1275 "close in look-ahead")))
+
+;; Kind and value of a number object.
+(def- num-out ((o po/Obj)) -> str (cat (po/obj-kind o) ":" (po/serialize o)))
+
+;; Number tokens that are short but malformed, or at the 15-digit limits of the single-pass scanners.
+(def- check-num-table ((xs (list (pair str str)))) -> i64
+  (if (null xs) 0
+    (let* ((tok (car (car xs))) (got (num-out (po/parse-number tok 0 (len tok))))
+           (_ (assert-eq (equal got (cdr (car xs))) (cat "number " tok ": " got)))
+           (got2 (bind (o _j) (po/parse-content-value (cat " " tok " ") 0 (fx+ (len tok) 2) 0 (po/default-limits)) (num-out o)))
+           (_ (assert-eq (equal got2 (cdr (car xs))) (cat "content number " tok ": " got2))))
+      (check-num-table (cdr xs)))))
+
+;; The table of check-num-table.
+(def- num-cases () -> (list (pair str str))
+  (list (cons "12" "int:12") (cons "-12" "int:-12") (cons "+7" "int:7") (cons "-" "int:0") (cons "+" "int:0") (cons "12a" "int:0")
+        (cons "1-2" "int:0") (cons "--5" "int:0") (cons "." "real:0") (cons "-." "real:0") (cons "1." "real:1") (cons ".5" "real:0.5")
+        (cons "-.5" "real:-0.5") (cons "+.25" "real:0.25") (cons "1.2.3" "real:0") (cons "1.2a" "real:0") (cons "1a.2" "int:0")
+        (cons "-3.75" "real:-3.75") (cons "999999999999999" "int:999999999999999") (cons "-1234567890123456" "int:-1234567890123456")
+        (cons "12345678901234567890" "int:999999999999999999") (cons "00000000000000000012" "int:12") (cons "0.00000000000000025" "real:0")
+        (cons "123456789012.3456" "real:123456789012.3456")
+        (cons "+1234567890123456" "int:1234567890123456") (cons "-123456789012.3456" "real:-123456789012.3456") (cons "+123456789012.3456" "real:123456789012.3456")
+        (cons "-123456789012345x" "int:0") (cons "-1234567890123.4x" "real:0") (cons "-1234567890.1.2345" "real:0") (cons "-999999999999999" "int:-999999999999999")))
+
+;; Decimals of 1..15 digits: parse-number and the single-pass content scanner give the same 64 bits, at the same end.
+(def- sweep-decimals ((k i64) (x i64)) -> i64
+  (if (fx>= k 600) 0
+    (let* ((x1 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)) (x2 (fxand (fx+ (fx* x1 1103515245) 12345) 2147483647))
+           (ds (str (fx+ (fx* x1 400000) (fxand x2 262143)))) (w (fx+ 1 (fxmod k (len ds)))) (p (fxmod (fxshr x2 9) (fx+ w 1)))
+           (tok (cat (if (fx= (fxand k 3) 1) "-" "") (sub ds 0 p) "." (sub ds p w))) (n (len tok))
+           (a (f64->bits (po/obj-num (po/parse-number tok 0 n) 9.0)))
+           (b (bind (o j) (po/parse-content-value (cat "%c\n" tok " ") 0 (fx+ n 4) 0 (po/default-limits)) (if (fx= j (fx+ n 3)) (f64->bits (po/obj-num o 8.0)) (u64 1))))
+           (ref (f64 (cat (if (fx= (fxand k 3) 1) "-0" "0") (sub ds 0 p) "." (sub ds p w) "0")))
+           (_ (assert-eq (and (u64= a b) (f64= (po/obj-num (po/parse-number tok 0 n) 9.0) ref)) (cat "decimal " tok))))
+      (sweep-decimals (fx+ k 1) x2))))
+
+;; Code point to byte map of codes [k, hi) of an encoding table (undefined entries skipped).
+(def- rev-table ((tbl str) (k i64) (hi i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (fx>= k hi) m (let ((cp (pe/enc-cp tbl k))) (rev-table tbl (fx+ k 1) hi (if (fx= cp 0) m (put m cp k))))))
+
+;; WinAnsi byte of cp by the reverse map of codes 128..159.
+(def- ref-win ((m (map i64 i64)) (cp i64)) -> i64
+  (if (or (and (fx>= cp 32) (fx< cp 127)) (and (fx>= cp 160) (fx< cp 256)) (fx= cp 9) (fx= cp 10) (fx= cp 13)) cp (get-or m cp 63)))
+
+;; winansi-of-cp and pdfdoc-of-cp against the reverse maps for every code point in [cp, hi).
+(def- sweep-cps ((win (map i64 i64)) (pd (map i64 i64)) (cp i64) (hi i64)) -> i64
+  (cond
+    ((fx>= cp hi) 0)
+    ((and (fx= (pe/winansi-of-cp cp) (ref-win win cp)) (fx= (pe/pdfdoc-of-cp cp) (get-or pd cp -1)))
+     (sweep-cps win pd (fx+ cp 1) hi))
+    (t (error (cat "pdf_text_w8t_test FAIL: byte of code point " (str cp))))))
+
+;; sweep-cps around every power of two from 2^17 up, on both sides of zero, so code points that only share their low bits
+;; with a table entry are refused.
+(def- sweep-far-cps ((win (map i64 i64)) (pd (map i64 i64)) (k i64)) -> i64
+  (if (fx> k 58) 0
+    (let* ((b (fxshl 1 k)) (_ (sweep-cps win pd b (fx+ b 400))) (_ (sweep-cps win pd (fx+ b 8180) (fx+ b 8500))) (_ (sweep-cps win pd (fx+ b 64250) (fx+ b 64262)))
+           (_ (sweep-cps win pd (fx- 0 b) (fx- 400 b))) (_ (sweep-cps win pd (fx- 8180 b) (fx- 8500 b))) (_ (sweep-cps win pd (fx- 64250 b) (fx- 64262 b))))
+      (sweep-far-cps win pd (fx+ k 1)))))
+
+;; UTF-16BE bytes of a code point.
+(def- u16be ((cp i64)) -> str
+  (let ((two (lambda ((u i64)) -> str (cat (bytes-byte (fxshr u 8)) (bytes-byte (fxand u 255))))))
+    (if (fx< cp 65536) (two cp) (cat (two (fx+ 55296 (fxshr (fx- cp 65536) 10))) (two (fx+ 56320 (fxand cp 1023)))))))
+
+;; Text round trip of pre + cp + "b": the PDFDocEncoding byte when there is one (else UTF-16BE with a mark), the WinAnsi byte, and decoding back.
+(def- check-cp-text ((win (map i64 i64)) (pd (map i64 i64)) (pre str) (cp i64)) -> i64
+  (let* ((s (cat pre (pe/utf8-of-cp cp) "b")) (d (get-or pd cp -1)) (enc (pe/encode-text-string s))
+         (want (if (fx>= d 0) (cat pre (bytes-byte d) "b") (cat (u16be 65279) (if (equal pre "") "" (cat (bytes-byte 0) pre)) (u16be cp) (u16be 98))))
+         (_ (assert-eq (equal enc want) (cat "encode-text-string of U+" (str cp))))
+         (_ (assert-eq (eq (pe/text-string-utf16? s) (fx< d 0)) (cat "text-string-utf16? of U+" (str cp))))
+         (_ (assert-eq (equal (pe/utf8-to-winansi s) (cat pre (bytes-byte (ref-win win cp)) "b")) (cat "utf8-to-winansi of U+" (str cp)))))
+    (bind (u ok) (pe/decode-text-string enc) (assert-eq (and ok (equal u s)) (cat "decode-text-string of U+" (str cp))))))
+
+;; check-cp-text for code points [cp, hi), as the first and as a later character.
+(def- sweep-cp-text ((win (map i64 i64)) (pd (map i64 i64)) (cp i64) (hi i64)) -> i64
+  (if (fx>= cp hi) 0
+    (let* ((_ (check-cp-text win pd "a" cp)) (_ (check-cp-text win pd "" cp))) (sweep-cp-text win pd (fx+ cp 1) hi))))
+
+;; Single-byte PDF text strings: byte b after pre decodes to its table character, or the bytes come back undecoded.
+(def- sweep-pd-bytes ((pre str) (b i64)) -> i64
+  (if (fx>= b 256) 0
+    (let* ((s (cat pre (bytes-byte b) "yzabcdef")) (cp (pe/enc-cp (pe/enc-table "PDFDocEncoding") b)) (bad (fx= cp 0)))
+      (bind (u ok) (pe/decode-text-string s)
+        (let ((_ (assert-eq (and (eq ok (not bad)) (equal u (if bad s (cat pre (pe/utf8-of-cp cp) "yzabcdef")))) (cat "PDFDocEncoding byte " (str b)))))
+          (sweep-pd-bytes pre (fx+ b 1)))))))
+
+;; sweep-pd-bytes with the byte in every lane of the second 7-byte word.
+(def- sweep-pd-lanes ((p i64)) -> i64
+  (if (fx>= p 7) 0 (let ((_ (sweep-pd-bytes (sub "abcdefghijklm" 0 (fx+ 7 p)) 0))) (sweep-pd-lanes (fx+ p 1)))))
+
+;; decode-text-string of raw is txt, or raw itself when txt is nil.
+(def- check-dts ((raw str) (txt (? str)) (msg str)) -> i64
+  (bind (u ok) (pe/decode-text-string raw) (assert-eq (if (null txt) (and (not ok) (equal u raw)) (and ok (equal u txt))) (cat "text string " msg))))
+
+;; Byte-swapped UTF-16.
+(def- swap16 ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= (fx+ i 1) (len s)) (strbuf-to-str sb) (swap16 s (fx+ i 2) (strbuf-push-byte! (strbuf-push-byte! sb (byte s (fx+ i 1))) (byte s i)))))
+
+;; UTF-16 text strings in both byte orders at the ASCII, 0xD800, 0xDC00 and 0xE000 edges, unpaired surrogates and odd lengths.
+(def- check-utf16-strings () -> i64
+  (let* ((good (cat (u16be 65) (u16be 127) (u16be 128) (u16be 255) (u16be 2047) (u16be 55295) (u16be 57344) (u16be 65533) (u16be 128640) (u16be 1114111) (u16be 122)))
+         (want (cat "A" (bytes-byte 127) (pe/utf8-of-cp 128) (pe/utf8-of-cp 255) (pe/utf8-of-cp 2047) (pe/utf8-of-cp 55295) (pe/utf8-of-cp 57344)
+                    (pe/utf8-of-cp 65533) (pe/utf8-of-cp 128640) (pe/utf8-of-cp 1114111) "z"))
+         (be (u16be 65279)) (le (swap16 be 0 (strbuf-new 2))) (hi (u16be 55296)) (lo (u16be 56320))
+         (_ (check-dts (cat be good) want "BE")) (_ (check-dts (cat le (swap16 good 0 (strbuf-new 64))) want "LE"))
+         (_ (check-dts good want "BE by leading NUL")) (_ (check-dts (swap16 good 0 (strbuf-new 64)) want "LE by second NUL"))
+         (_ (check-dts be "" "mark only")) (_ (check-dts (cat be good "x") nil "odd length")) (_ (check-dts (cat be hi) nil "high at end"))
+         (_ (check-dts (cat be hi (u16be 65)) nil "high then letter")) (_ (check-dts (cat be hi (u16be 57344)) nil "high then U+E000"))
+         (_ (check-dts (cat be hi hi) nil "high then high")) (_ (check-dts (cat be lo) nil "lone low")) (_ (check-dts (cat be lo lo) nil "low then low")) (_ (check-dts (cat be (u16be 57343) (u16be 65)) nil "last low")))
+    (check-dts (cat be hi "a") nil "high then one byte")))
+
+;; Strings whose PDFDocEncoding bytes would read back as a byte-order mark become UTF-16BE; their prefixes do not.
+(def- check-bom-text () -> i64
+  (let* ((c (lambda ((cp i64)) -> str (pe/utf8-of-cp cp))) (m1 (cat (c 254) (c 255))) (m2 (cat (c 255) (c 254))) (m3 (cat (c 239) (c 187) (c 191)))
+         (_ (assert-eq (and (pe/text-string-utf16? m1) (pe/text-string-utf16? (cat m2 "x")) (pe/text-string-utf16? (cat m3 "x"))) "byte-order mark text"))
+         (_ (assert-eq (not (or (pe/text-string-utf16? (c 254)) (pe/text-string-utf16? (cat (c 254) "x")) (pe/text-string-utf16? (cat "x" m1))
+                                (pe/text-string-utf16? (cat (c 239) (c 187))) (pe/text-string-utf16? (cat (c 239) (c 187) (c 190))) (pe/text-string-utf16? "")))
+                       "byte-order mark prefix"))
+         (_ (assert-eq (equal (pe/encode-text-string m1) (cat (u16be 65279) (u16be 254) (u16be 255))) "encoded mark"))
+         (_ (assert-eq (equal (pe/encode-text-string (cat m3 "x")) (cat (u16be 65279) (u16be 239) (u16be 187) (u16be 191) (u16be 120))) "encoded UTF-8 mark")))
+    (assert-eq (equal (pe/encode-text-string (cat (c 239) (c 187))) (cat (bytes-byte 239) (bytes-byte 187))) "encoded mark prefix")))
+
+;; Plain text of n bytes round trips as itself, and one byte that is not plain at any offset is still converted.
+(def- sweep-plain-text ((n i64) (k i64)) -> i64
+  (cond
+    ((fx> n 48) 0)
+    ((fx>= k n) (sweep-plain-text (fx+ n 1) 0))
+    (t (let* ((s (sub (rep-str "Ab\t1~\r\n \"\\" 8 (strbuf-new 90)) 0 n)) (e (cat (sub s 0 k) (pe/utf8-of-cp 233) (sub s k n))) (w (cat (sub s 0 k) (bytes-byte 233) (sub s k n)))
+              (v (sub "Quote \"a\" ~ and \\ back slash, forty eight bytes!!" 0 n))
+              (_ (assert-eq (and (equal (pe/encode-text-string s) s) (eq (pe/utf8-to-winansi s) s)) "plain text"))
+              (_ (assert-eq (and (eq (pe/encode-text-string v) v) (bind (u ok) (pe/decode-text-string v) (and ok (eq u v)))) "printable text is not copied"))
+              (_ (check-dts s s "plain")) (_ (check-dts w e "Latin-1 letter"))
+              (_ (assert-eq (and (equal (pe/encode-text-string e) w) (equal (pe/utf8-to-winansi e) w)) (cat "letter at " (str k)))))
+         (sweep-plain-text n (fx+ k 1))))))
+
+;; A character that converts, then one that does not, each after k plain bytes: the later one still decides the whole string.
+(def- sweep-mixed-text ((k i64)) -> i64
+  (if (fx> k 9)
+    0
+    (let* ((p (sub "Section 1" 0 k))
+           (e (bytes-byte 233))
+           (_ (check-dts (cat p e p (bytes-byte 127) p) nil "undefined byte after a letter"))
+           (_ (check-dts (cat p e p e p) (cat p (pe/utf8-of-cp 233) p (pe/utf8-of-cp 233) p) "two letters"))
+           (s (cat p (pe/utf8-of-cp 233) p (pe/utf8-of-cp 20013)))
+           (enc (pe/encode-text-string s))
+           (_ (assert-eq (and (pe/text-string-utf16? s) (fx= (len enc) (fx* 2 (fx+ 3 (fx* 2 k)))) (string-eq-at enc 0 (u16be 65279))) "character without a byte after a letter"))
+           (_ (check-dts enc s "mixed text back")))
+      (sweep-mixed-text (fx+ k 1)))))
+
+;; Encoding checks against tables read back through enc-cp.
+(def- check-encodings () -> i64
+  (let* ((win (rev-table (pe/enc-table "WinAnsiEncoding") 128 160 (map))) (pd (rev-table (pe/enc-table "PDFDocEncoding") 0 256 (map)))
+         (_ (sweep-cps win pd -70000 80000)) (_ (sweep-cps win pd 1114000 1114200)) (_ (sweep-far-cps win pd 17))
+         (_ (assert-eq (and (fx= (pe/winansi-of-cp -1099511619412) 63) (fx= (pe/pdfdoc-of-cp -1099511619412) -1)) "negative code point with the low bits of U+20AC"))
+         (_ (sweep-cp-text win pd 1 420)) (_ (sweep-cp-text win pd 700 740)) (_ (sweep-cp-text win pd 8200 8500)) (_ (sweep-cp-text win pd 64255 64262))
+         (_ (sweep-cp-text win pd 65530 65540)) (_ (sweep-pd-bytes "ab" 0)) (_ (sweep-pd-lanes 0)) (_ (sweep-pd-bytes (rep-str "word " 9 (strbuf-new 48)) 0))
+         (_ (assert-eq (equal (pe/utf8-to-winansi (cat "a" (bytes-byte 255) (bytes-byte 226) (bytes-byte 130) "z")) "a???z") "ill-formed UTF-8"))
+         (_ (check-utf16-strings)) (_ (check-bom-text)) (_ (sweep-mixed-text 0)))
+    (sweep-plain-text 0 0)))
+
+;; An indirect reference is one object at the top level, and three operands in a content stream.
+(def- check-references () -> i64
+  (let ((_ (assert-eq (equal (match (po/parse-object "5 0 R") ((r/Ok o) (po/serialize o)) ((r/Err e) e)) "5 0 R") "top-level reference")))
+    (assert-eq (equal (bind (o j) (po/parse-content-value " 5 0 R" 0 6 0 (po/default-limits)) (cat (num-out o) "@" (str j))) "int:5@2") "content streams have no references")))
+
+;; k pages of text with a bookmark titled in Latin-1 on each.
+(def- write-pages ((k i64) (w pw/Writer)) -> pw/Writer
+  (if (fx<= k 0) w
+    (write-pages (fx- k 1) (pw/bookmark (cat "R" (pe/utf8-of-cp 233) "sum" (pe/utf8-of-cp 233) " " (str k)) (fxand k 1) 700.0
+                             (pw/text 72.0 700.0 (cat "Page " (str k) " " (pe/utf8-of-cp 8364)) (pw/add-page 612.0 792.0 w))))))
+
+;; Exact bytes of a k-page document as a digest (its /ID covers only the first 64 objects).
+(def- check-writer ((k i64) (want str)) -> i64
+  (match (pw/render (write-pages k (pw/set-compress nil 0 (pw/set-info "Title" (cat "T" (pe/utf8-of-cp 254)) (pw/new-writer)))))
+    ((r/Ok s) (let ((dg (hex-str (sha256 s) 0 (strbuf-new 64)))) (assert-eq (equal dg want) (cat "writer " (str k) " pages: " dg))))
+    ((r/Err e) (error e))))
+
+;; Differential checks of hex strings, number tokens, text encodings, references and writer bytes.
+(def- check-objects-and-encodings () -> i64
+  (let* ((_ (sweep-hex-bytes 0 0)) (_ (sweep-hex-groups 0 0)) (_ (sweep-hex-seps (list "" "\n" "\r\n" " " "\t" (bytes-byte 0) (bytes-byte 12) "\n\n" (bytes-byte 11) "%") 0 0)) (_ (check-hex-long))
+         (_ (check-num-table (num-cases))) (_ (sweep-decimals 0 7)) (_ (check-encodings)) (_ (check-references))
+         (_ (check-writer 2 "209d5fa2c466ed904b59a48ca46cde0004f2af4f665405b2552b34aa7bd5ead8")))
+    (check-writer 60 "4ba4520edf499c70b480f78f0e44d6090d89385764cae4381c112aeefa19d2f8")))
+
 ;; Entrypoint executing all Wave-8T differential, SWAR, carry-trap, CMap, bounded-chunk, Form XObject, and golden assertions.
 (def main () -> str
   (bind (dg cnt) (compute-golden)
-    (let* ((_ (progn (check-classic-tables) (check-prev-merge) (check-object-streams) (check-cmap-tokens) (check-cmap-edges) (check-space-and-widths) (check-rtl-leads)))
+    (let* ((_ (progn (check-classic-tables) (check-prev-merge) (check-object-streams) (check-cmap-tokens) (check-cmap-edges) (check-space-and-widths) (check-rtl-leads) (check-objects-and-encodings)))
            (_ (assert-eq (fx= cnt 3836) (cat "expected 3836 cases, got " (str cnt))))
            (_ (assert-eq (equal dg "a7abd1135d0d9f4c0be4bf4539981b1ba01c7d74c4554fbd17fde7746cd1c304")
                          (cat "golden digest mismatch (cnt=" (str cnt) "): got " dg))))

@@ -1825,6 +1825,59 @@ vsubnE:10955+65024 yucy:1102")
             (and (is-err? (h/html-parse-opts-std "<p>a" (lim 5))) (not (is-err? (h/html-parse-opts-std "<p>a" (lim 6)))) (is-err? (h/html-parse-opts-std "<p>a<b>c" (lim 7)))
                  (not (is-err? (h/html-parse-opts-std "<p>a<b>c" (lim 8)))))))))))
 
+;; True when the lowercase word w (any case) starts at i of s, before whitespace, `/` or `>`.
+(def- ref-word? ((s str) (i i64) (w str)) -> bool
+  (let ((e (fx+ i (len w))))
+    (and (fx< e (len s)) (equal (bytes-ascii-downcase (sub s i e)) w) (fx>= (bytes-find-byte "\t\n\r />" 0 (byte s e)) 0))))
+
+;; Reference script end: one byte at a time, with the dashes just seen (0..2) and depth 0 (plain), 1 (escaped) or 2 (double escaped).
+(def- ref-script-end ((s str) (i i64) (depth i64) (dashes i64)) -> i64
+  (if (fx>= i (len s)) -1
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx= depth 0) (string-eq-at s i "<!--")) (ref-script-end s (fx+ i 4) 1 2))
+        ((and (fx< depth 2) (string-eq-at s i "</") (ref-word? s (fx+ i 2) "script")) i)
+        ((and (fx= depth 2) (string-eq-at s i "</") (ref-word? s (fx+ i 2) "script")) (ref-script-end s (fx+ i 9) 1 0))
+        ((and (fx= depth 1) (fx= c 60) (ref-word? s (fx+ i 1) "script")) (ref-script-end s (fx+ i 8) 2 0))
+        ((and (fx> depth 0) (fx= c 62) (fx= dashes 2)) (ref-script-end s (fx+ i 1) 0 0))
+        (t (ref-script-end s (fx+ i 1) depth (cond ((not (fx= c 45)) 0) ((fx< dashes 2) (fx+ dashes 1)) (t 2))))))))
+
+;; Compares script ends for a comment opened after pad bytes, a run of ln plain bytes, each middle part, and a second run.
+(def- script-ends-eq? ((mids (list str)) (all (list str)) (pad i64) (lns (list i64))) -> bool
+  (cond
+    ((null lns) (or (fx>= pad 8) (script-ends-eq? all all (fx+ pad 1) (list 0 1 2 7 8 9 16 249 256 257 264))))
+    ((null mids) (script-ends-eq? all all pad (cdr lns)))
+    (t (let* ((run (sub (dbl-str "a>b=c;d,e(f)g h\n" 6) 0 (car lns)))
+              (s (cat (sub "01234567" 0 pad) "<!--" run (car mids) run "</script>" run "-->x</SCRIPT >")) (w (ref-script-end s 0 0 0)))
+         (and (fx= (tok/tok-script-end-pos s 0 (len s)) w)
+              ;; Cut short, the scan stops at the end it is given.
+              (let ((cut (sub s 0 (fx- (len s) 9)))) (fx= (tok/tok-script-end-pos s 0 (len cut)) (ref-script-end cut 0 0 0)))
+              (script-ends-eq? (cdr mids) all pad lns))))))
+
+;; Name of byte b in the middle of a mixed-case name, as the tokenizer must write it.
+(def- names-eq? ((b i64)) -> bool
+  (or (fx>= b 256)
+      (let ((want (cond ((fx= b 0) (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189))) ((and (fx>= b 65) (fx<= b 90)) (bytes-byte (fx+ b 32))) (t (bytes-byte b))))
+            (s (cat "Q" (bytes-byte b) "aZ" (bytes-byte b) "Q")))
+        (and (equal (tok/tok-name-string s 1 5) (cat want "az" want)) (equal (tok/tok-name-string s 2 4) "az") (equal (tok/tok-name-string s 3 3) "") (names-eq? (fx+ b 1))))))
+
+;; Skipped runs of escaped script text and rewritten names against byte-at-a-time references.
+(def- script-run-regress ((fails (list str))) -> (list str) !try
+  (let ((mids (list "-->" "--" "->" "-" "--!>" ">" "<b>" "< " "<script>" "<script" "</script>" "</b>" "<!--" "<script >-->" "--><!--" "--><script>")))
+    (->> fails
+      (probe "script ends around skipped runs of escaped text"
+        (lambda () -> bool (script-ends-eq? mids mids 0 (list 0 1 2 7 8 9 16 249 256 257 264))))
+      (probe "esc-run stops at a dash, a less-than, its window and the given end"
+        (lambda () -> bool
+          (let ((s (cat (dbl-str "a>" 7) "-<" (dbl-str "b" 3) "<-")))
+            (and (fx= (tok/esc-run s 0 266) 256) (fx= (tok/esc-run s 1 266) 256) (fx= (tok/esc-run s 9 266) 256) (fx= (tok/esc-run s 0 100) 100) (fx= (tok/esc-run s 250 254) 254)
+                 (fx= (tok/esc-run s 257 268) 257) (fx= (tok/esc-run s 258 268) 266) (fx= (tok/esc-run s 258 262) 262) (fx= (tok/esc-run (cat (dbl-str "c" 9) "-") 3 513) 259)))))
+      (probe "lowercased names with NUL replaced" (lambda () -> bool (names-eq? 0)))
+      (probe "script text of an escaped script element"
+        (lambda () -> bool
+          (let* ((js (cat "<!--\n" (dbl-str "var a = b(1) > 2; " 5) "// -- </b> --\n//-->")) (d (doc-of (h/html-parse-fragment (cat "<script>" js "</script><p DATA-Ab=1>x")))))
+            (equal (res/result-unwrap-or (h/html-serialize d) "") (cat "<script>" js "</script><p data-ab=\"1\">x</p>"))))))))
+
 ;; Runs every finding's checks and reports the failures by id.
 (def main () -> str !try
   (let ((fails (reverse (->> nil (h1) (h2) (h3) (h4) (m1) (m2) (m3) (m4) (nth-universal) (r361) (m5) (stack-safety)
@@ -1836,6 +1889,6 @@ vsubnE:10955+65024 yucy:1102")
                              (wasm-o1-stack-regress) (ptw-fastpath-regress) (ptw-fastpath-regress-2)
                              (fp-unpacked-regress) (strarr-bigo-regress) (tok-fuel-regress)
                              (ser-escape-regress) (ser-buffer-regress) (svg-case-regress) (ent-names-regress)
-                             (no-doctype-regress) (tag-name-end-regress) (elements-regress)))))
+                             (no-doctype-regress) (tag-name-end-regress) (elements-regress) (script-run-regress)))))
     (if (null fails) "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED"
       (error (cat "REGRESSIONS FAILED (" (str (length fails)) "): " (string-join fails "; "))))))
