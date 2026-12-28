@@ -1,0 +1,61 @@
+;;; tests/media/studio_suite/codec_mods/source_steps.aln -- Steps for every decodeStudioSource path and for the options it accepts or refuses.
+
+(module studio_suite.codec_mods.source_steps
+  (export path-steps option-steps)
+  (import str :as s)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (st ref bytes-x errs argss-of opt1 gif-bytes bmp-bytes))
+  (import studio_suite.codec_mods.decode_steps :only (source crop-steps thumb-steps))
+
+  ;; Every decode path: crops and thumbnails of the EXIF-6 JPEG, the sticker PNG, and the WebP, and the GIF and BMP full
+  ;; decodes with their thumbnail and crop fallbacks.
+  (def path-steps () -> (list any)
+    (let ((ex (ref (list "sm" "exif6" "bytes"))) (pg (ref (list "sm" "sticker" "bytes")))
+          (gif (bytes-x (gif-bytes))) (bmp (bytes-x (bmp-bytes))) (ao (cons "autoOrient" (b/jt)))
+          (scale (lambda ((n i64)) -> any (cons "thumbScale" n))) (crop (lambda ((c str)) -> any (cons "crop" c))))
+      (append (thumb-steps pg ex) (crop-steps "crop-jpg-" ex "rawpx" 192 128) (crop-steps "crop-png-" pg "sr" 160 160)
+        (crop-steps "crop-webp-" (ref (list "sm" "webp" "bytes")) "wbpx" 192 144)
+        (list (source "th2" ex (list ao (scale 2)) (list "meta-mode" "meta-exif"))
+              (source "th4" ex (list ao (scale 4)) (list "meta-mode")) (source "th8" ex (list ao (scale 8)) (list "meta-mode"))
+              (source "raw-th2" ex (list (scale 2)) (list "meta-mode" "meta-exif"))
+              (source "raw-full" ex nil (list "meta-mode" "meta-exif"))
+              (source "pth2" pg (list ao (scale 2)) nil) (source "pth4" pg (list ao (scale 4)) nil)
+              (source "pth8" pg (list ao (scale 8)) nil)
+              (source "wth2" (ref (list "sm" "webp" "bytes")) (list ao (scale 2)) (list "meta-mode"))
+              (source "gif" gif (list ao) (list "meta-probe" "meta-summary-badge" "meta-source" "meta-exif-bytes" "meta-icc-bytes"
+                                                 "meta-xmp-bytes"))
+              (source "gif-th" gif (list ao (scale 2)) (list "meta-mode" "thumb-detail"))
+              (source "gif-cr" gif (list ao (crop "center50")) (list "meta-mode" "crop-detail"))
+              (source "bmp" bmp (list ao) (list "meta-probe" "meta-summary-badge" "meta-source"))
+              (source "bmp-th" bmp (list ao (scale 2)) (list "meta-mode" "thumb-detail"))
+              (source "bmp-cr" bmp (list ao (crop "center50")) (list "meta-mode" "crop-detail"))))))
+
+  ;; Options that decodeStudioSource accepts for the EXIF-6 sample as [width, height, mode], then the ones it refuses by
+  ;; error name.
+  (def option-steps () -> (list any)
+    (let ((ex (ref (list "sm" "exif6" "bytes"))) (cid (lambda ((n i64)) -> any (cons "crop" (s/repeat "x" n))))
+          (lone (cons "crop" (b/jparse "\"\\ud800\""))))
+      (list (b/s-let "sizes" (b/jvec))
+            (b/s-each "o"
+              (b/jlist (list (b/jundef) (b/jmap nil) (opt1 "autoOrient" 1) (opt1 "autoOrient" "no") (opt1 "autoOrient" 0)
+                             (opt1 "autoOrient" (b/jn))
+                             (opt1 "crop" (b/jn)) (opt1 "crop" 7) (opt1 "crop" (b/jundef)) (opt1 "thumbScale" (b/jundef))
+                             (opt1 "thumbScale" 0) (opt1 "thumbScale" -2147483648)
+                             (b/jmap (list (cons "thumbScale" 2) (cons "crop" "")))
+                             (b/jmap (list (cons "thumbScale" 2) (cid 32)))
+                             (b/jmap (list (cons "thumbScale" 2) (cons "autoOrient" 1) (cons "crop" "tl50")))
+                             (b/jmap (list (cons "thumbScale" -8) (cons "autoOrient" 1) (cons "crop" "tl50")))
+                             (b/jmap (list (cons "thumbScale" 2) (cons "autoOrient" 1) lone))))
+              (list (st "d" "decodeStudioSource" (list (b/r "media") ex (b/r "o")))
+                    (b/s-push "sizes" (b/jlist (list (ref (list "d" "decoded" "width")) (ref (list "d" "decoded" "height"))
+                                                     (ref (list "d" "q" "mode")))))))
+            (b/s-out "opts" (b/r "sizes"))
+            (errs "opts-bad" "decodeStudioSource"
+              (argss-of (lambda ((o any)) -> (list any) (list (b/r "media") ex o))
+                (list (opt1 "thumbScale" 3) (opt1 "thumbScale" 2.5) (opt1 "thumbScale" "2") (opt1 "thumbScale" (b/jn))
+                      (opt1 "thumbScale" (b/jnan))
+                      (opt1 "thumbScale" 2147483648) (opt1 "thumbScale" 4294967298) (opt1 "thumbScale" -2147483649)
+                      (opt1 "thumbScale" (b/bi 2))
+                      (opt1 "crop" "unknown") (opt1 "crop" "") (opt1 "crop" "Full") (b/jmap (list lone))
+                      (b/jmap (list (cons "thumbScale" 2) (cid 33)))) nil))
+            (errs "opts-null" "decodeStudioSource" (list (list (b/r "media") ex (b/jn))))))))

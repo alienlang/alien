@@ -1,0 +1,37 @@
+;;; tests/media/tile/png_mods/streaming_trailer.aln -- Trailing data after the Adler-32 trailer of a streamed PNG.
+
+(module tile.png_mods.streaming_trailer
+  (export test-png-stream-trailing-data)
+  (import result :as res)
+  (import png :as png)
+  (import tile.helpers :only (adler32-zeros check err-text make-raw-png png-chunk repeat-byte repeat-str u16le u32be
+          unwrap-ok))
+  (import tile.png_mods.common :only (cut-idat))
+
+  ;; Builds a stored-block zlib stream of zero scanlines, keeping the streaming path available without Huffman hardware.
+  (def- stored-zero-stream ((n i64)) -> str
+    (let* ((block-size 60000)
+           (tail-size (fxmod n block-size))
+           (block (cat (bytes-byte 0) (u16le block-size) (u16le (fxxor block-size 65535)) (repeat-byte 0 block-size)))
+           (tail (cat (bytes-byte 1) (u16le tail-size) (u16le (fxxor tail-size 65535)) (repeat-byte 0 tail-size))))
+      (cat (bytes-byte 120) (bytes-byte 1) (repeat-str block (fx/ n block-size)) tail (u32be (adler32-zeros n)))))
+
+  ;; The regular and palette streaming paths must reject a byte after Adler-32 in the last IDAT.
+  (def test-png-stream-trailing-data () -> i64 (!io)
+    (let* ((w 1023) (h 513)
+           ;; 525,312 filtered bytes exceed both streaming thresholds. Split IDAT to force the scanned PNG path.
+           (z (stored-zero-stream (fx* (fx+ w 1) h)))
+           (idats (cut-idat z 0 60000 nil))
+           (idats-with-tail (cut-idat (cat z (bytes-byte 0)) 0 60000 nil))
+           (pal (png-chunk "PLTE" (repeat-byte 17 3)))
+           (gray (lambda ((chunks (list str))) -> str (make-raw-png w h 8 0 0 chunks)))
+           (indexed (lambda ((chunks (list str))) -> str (make-raw-png w h 8 3 0 (cons pal chunks)))))
+      (unwrap-ok (png/png-decode-image (funcall gray idats)) "direct stream with exact Adler-32 trailer")
+      (unwrap-ok (png/png-decode-image (funcall indexed idats)) "pal8 stream with exact Adler-32 trailer")
+      (let ((direct (png/png-decode-image (funcall gray idats-with-tail)))
+            (pal8 (png/png-decode-image (funcall indexed idats-with-tail)))
+            (want "png: zlib: trailing data after stream"))
+        (check (and (equal (err-text direct) want) (equal (err-text pal8) want))
+               (cat "trailing bytes after Adler-32 (direct: "
+                    (if (res/ok-p direct) "accepted" (err-text direct)) ", pal8: "
+                    (if (res/ok-p pal8) "accepted" (err-text pal8)) ")"))))))

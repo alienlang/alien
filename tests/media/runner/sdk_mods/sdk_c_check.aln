@@ -1,0 +1,66 @@
+;;; tests/media/runner/sdk_mods/sdk_c_check.aln -- Object builds and the pass or skip verdict of the native C11 SDK check.
+
+(module runner.sdk_mods.sdk_c_check
+  (import sh :as sh)
+  (import runner.support :only (timeout-path show))
+  (import runner.sdk_mods.c_sdk :only (sdk-c-clang sdk-c-leaf sdk-host-target sdk-c-matrix))
+  (export sdk-c-check)
+
+  ;; Build the Typed Alien-S atomic context leaf (.als), optionally with --tsan-atomics.
+  (def- sdk-c-state-leaf ((alien str) (htgt str) (wdir str) (tsan bool) (name str)) -> (tuple i64 str str) (!fs-ro !exec)
+    (sh/exec-cmd (append (list (timeout-path) "120" alien "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--verify-ir")
+                         (append (if tsan (list "--tsan-atomics") nil)
+                                 (list "--file" "tests/media/sdk_c_state.als" "--out-obj" (sh/path-join wdir name)))) ""))
+
+  ;; Builds the per-profile Alien --lib objects and native C headers, the Pure-Alien driver + worker, and the Typed Alien-S leaves; returns a failure tag or "".
+  (def- sdk-c-objects ((alien str) (htgt str) (wdir str)) -> str (!io !fs-ro !exec)
+    (let* ((lib0 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p0.o") "--lib"
+                                    "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
+                                    "--emit-header" (sh/path-join wdir "p0/amm_native.h")
+                                    "--file" "lib/media_mods/media_ffi_decode_native.aln") ""))
+           (lib1 (sh/exec-cmd (list (timeout-path) "300" alien "-O2" "--out-obj" (sh/path-join wdir "amm_p1.o") "--lib"
+                                    "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_" "--lib-dir" "lib"
+                                    "--emit-header" (sh/path-join wdir "p1/amm_native.h")
+                                    "--file" "lib/media_mods/media_ffi_full_native.aln") ""))
+           (drv (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
+                                   "--target" htgt "--lib-dir" "lib" "--file" "tests/media/sdk_c_driver.aln"
+                                   "--out-obj" (sh/path-join wdir "sdk_c_driver.o")) ""))
+           (wrk (sh/exec-cmd (list (timeout-path) "180" alien "-O2" "--lib" "--lib-prefix" "sdkb_" "--strict-types"
+                                   "--verify-ir" "--caps" "ffi" "--target" htgt "--lib-dir" "lib" "--file"
+                                   "tests/media/sdk_c_worker.aln" "--out-obj" (sh/path-join wdir "sdk_c_worker.o")) ""))
+           (st0 (sdk-c-state-leaf alien htgt wdir nil "sdk_c_state.o"))
+           (st1 (sdk-c-state-leaf alien htgt wdir t "sdk_c_state_tsan.o"))
+           (leaf (sdk-c-leaf alien htgt wdir "-O2" "amm_core_leaf_s.o"))
+           (small (sdk-c-leaf alien htgt wdir "-Os" "amm_core_leaf_os.o")))
+      (cond ((not (= (at lib0 0) 0)) (progn (show (at lib0 1) (at lib0 2)) "amm_p0.o"))
+            ((not (= (at lib1 0) 0)) (progn (show (at lib1 1) (at lib1 2)) "amm_p1.o"))
+            ((not (= (at drv 0) 0)) (progn (show (at drv 1) (at drv 2)) "sdk_c_driver.o"))
+            ((not (= (at wrk 0) 0)) (progn (show (at wrk 1) (at wrk 2)) "sdk_c_worker.o"))
+            ((not (= (at st0 0) 0)) (progn (show (at st0 1) (at st0 2)) "sdk_c_state.o"))
+            ((not (= (at st1 0) 0)) (progn (show (at st1 1) (at st1 2)) "sdk_c_state_tsan.o"))
+            ((not (= (at leaf 0) 0)) (progn (show (at leaf 1) (at leaf 2)) "amm_core_leaf_s.o"))
+            ((not (= (at small 0) 0)) (progn (show (at small 1) (at small 2)) "amm_core_leaf_os.o"))
+            (t ""))))
+
+  ;; Verifies the native C11 ext/media_mobile SDK through the Pure-Alien sdk_c_driver.aln caller. Returns (failures skips).
+  (def sdk-c-check ((alien str) (tmp str)) -> (list i64) (!io !fs !fs-ro !exec)
+    (let ((gcc (sh/which "gcc"))
+          (htgt (sdk-host-target)))
+      (cond
+        ((null gcc)
+         (progn (print "[SKIP] sdk_c_test: gcc not found") (list 0 1)))
+        ((equal htgt "")
+         (progn (print "[SKIP] sdk_c_test: unsupported host target for amm_core_leaf_s.o") (list 0 1)))
+        (t
+         (let* ((wdir (sh/path-join tmp "sdk_c"))
+                (_ (sh/mkdir-p (sh/path-join wdir "p0")))
+                (_ (sh/mkdir-p (sh/path-join wdir "p1")))
+                (bad (sdk-c-objects alien htgt wdir)))
+           (if (fx> (len bad) 0)
+             (progn (print (cat "[FAIL] sdk_c_test: " bad " build failed")) (list 1 0))
+             (let ((r (sdk-c-matrix wdir gcc (sdk-c-clang))))
+               (if (= (nth 0 r) 0)
+                 (print (cat "[PASS] sdk_c_test: Pure-Alien driver, gcc AMM_PROFILE=0/1 (-O2/-Os leaves) + -fshort-enums + prod (all 7 AMM_TESTING"
+                             " modes), clang, ASan+UBSan, TSan, valgrind" (if (> (nth 1 r) 0) " (minus the [SKIP] gates above)" "")))
+                 nil)
+               r))))))))

@@ -1273,7 +1273,23 @@
       "tests/stdlib/media/wav_checked_mods/validation_errors_1_to_6.aln"
       "tests/stdlib/media/wav_checked_mods/validation_errors_7_to_12.aln"
       "tests/stdlib/media/wav_checked_mods/validation_formats.aln"
-    ))
+        "tests/game/bench_w4_core_mods/observation_faults.aln"
+    "tests/game/bench_w4_core_mods/observation_fixtures.aln"
+    "tests/game/bench_w4_core_mods/observation_parity.aln"
+    "tests/game/bench_w4_core_mods/observation_reports.aln"
+    "tests/media/runner/sdk_mods/sdk_c_check.aln"
+    "tests/media/runner/sdk_mods/sdk_run.aln"
+    "tests/media/runner/sdk_mods/sdk_scripts.aln"
+    "tests/media/runner/sdk_mods/sdk_simd.aln"
+    "tests/media/studio_suite/codec_mods/grade_steps.aln"
+    "tests/media/studio_suite/codec_mods/output_checks.aln"
+    "tests/media/studio_suite/codec_mods/sample_steps.aln"
+    "tests/media/studio_suite/codec_mods/source_steps.aln"
+    "tests/media/tile/png_mods/streaming_blocks.aln"
+    "tests/media/tile/png_mods/streaming_sizes.aln"
+    "tests/media/tile/png_mods/streaming_steps.aln"
+    "tests/media/tile/png_mods/streaming_trailer.aln"
+))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

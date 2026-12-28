@@ -4,203 +4,28 @@
 
 (module studio_suite.codec
   (export sample-steps path-steps option-steps grade-steps big-steps check-paths check-codecs)
-  (import sjson :as j)
-  (import str :as s)
-  (import web_bridge :as b)
-  (import studio_suite.support :only (st md ref bytes-x errs argss-of opt1 gif-bytes bmp-bytes eq-outs copies
-          native-bytes))
-  (import studio_suite.core :only (inst-report))
-  (import studio_suite.codec_mods.decode_steps :only (dims-of meta-of probed source crop-steps thumb-steps))
-  (import studio_suite.codec_mods.fallback_steps :only (fallback-steps))
-  (import studio_suite.codec_mods.checks :only (check-crops check-sized check-encoders))
+  (import studio_suite.codec_mods.grade_steps :as grade)
+  (import studio_suite.codec_mods.output_checks :as checks)
+  (import studio_suite.codec_mods.sample_steps :as samples)
+  (import studio_suite.codec_mods.source_steps :as sources)
 
-  ;; Steps checking the import lists, the pixels of the three samples, and their probes, metadata, and decodes, raw and
-  ;; auto-oriented.
-  (def sample-steps () -> (list any)
-    (let ((ex (ref (list "sm" "exif6" "bytes"))) (pg (ref (list "sm" "sticker" "bytes"))) (wp (ref (list "sm" "webp" "bytes")))
-          (imports (lambda ((m any)) -> any
-                     (b/jlen (b/jinvoke (ref (list "WebAssembly" "Module")) "imports" (b/jlist (list m)))))))
-      (list (b/s-wasm-mod "mm" (b/r "mw")) (b/s-out "imports" (b/jlist (list (imports (b/r "mm")) (imports (b/r "cm")))))
-            (st "p0" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 0)) 98304))
-            (st "p1" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 1)) 102400))
-            (st "p2" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 2)) 110592))
-            (b/s-out "sample-px" (b/jlist (list (b/sha256-of (b/r "p0")) (b/sha256-of (b/r "p1")) (b/sha256-of (b/r "p2")))))
-            (st "lim" "studioDecodeLimits" (list 1)) (b/s-out "limits" (b/jstr (b/r "lim")))
-            (b/s-new "media" (list "sdk" "AlienMediaWasm") (list (b/r "mw") (ref (list "st" "STUDIO_WASM_OPTS"))))
-            (st "sm" "generateBuiltinSamples" (list (b/r "media")))
-            (b/s-out "sdk-ids" (b/jmap-arr (b/jlist (list "FMT_PNG" "FMT_WEBP_LL" "FMT_WEBP_VP8" "FMT_JPEG" "PIX_GRAY8"
-                                                          "PIX_RGB8" "PIX_RGBA8"
-                                                          "ERR_UNSUPPORTED_FORMAT")) "x"
-                                           (ref (list "sdk" (b/jcat (list "AMM_" (b/r "x")))))))
-            (b/s-out "names" (b/jmap-arr (b/jentries (b/r "sm")) "kv" (ref (list "kv" 1 "name"))))
-            (b/s-out "sizes" (b/jmap-arr (b/jentries (b/r "sm")) "kv" (b/jgt (b/jlen (ref (list "kv" 1 "bytes"))) 200)))
-            (probed "pr-exif" ex) (probed "pr-png" pg) (probed "pr-webp" wp)
-            (md "raw" "decode" (list ex (opt1 "autoOrient" (b/jf)))) (b/s-out "exif-raw" (dims-of "raw"))
-            (md "ori" "decode" (list ex (opt1 "autoOrient" (b/jt)))) (b/s-out "exif-ori" (dims-of "ori"))
-            (md "stk" "decode" (list pg (opt1 "autoOrient" (b/jt)))) (st "sr" "toRgba8" (list (b/r "stk")))
-            (b/s-out "sticker" (b/jlist (list (dims-of "stk") (ref (list "sr" 3)) (ref (list "sr" 51523))
-                                              (b/jbufeq (b/r "sr") (b/r "p1")))))
-            (md "wb" "decode" (list wp (opt1 "autoOrient" (b/jt)))) (b/s-out "webp" (dims-of "wb"))
-            (md "eo" "exifOrientation" (list ex)) (b/s-out "exif-ori-tag" (b/r "eo"))
-            (md "mt" "extractMeta" (list ex)) (b/s-out "meta" (meta-of "mt"))
-            (md "ms" "extractMeta" (list pg)) (b/s-out "meta-none" (meta-of "ms"))
-            (b/s-out "meta-none-bytes" (b/jlist (list (ref (list "ms" "totalBytes")) (b/jlen (ref (list "ms" "exif")))))))))
+  ;; Steps for the imports, pixels, probes, metadata, and full decodes of the three samples.
+  (def sample-steps () -> (list any) (samples/sample-steps))
 
-  ;; Every decode path: crops and thumbnails of the EXIF-6 JPEG, the sticker PNG, and the WebP, and the GIF and BMP full
-  ;; decodes with their thumbnail and crop fallbacks.
-  (def path-steps () -> (list any)
-    (let ((ex (ref (list "sm" "exif6" "bytes"))) (pg (ref (list "sm" "sticker" "bytes")))
-          (gif (bytes-x (gif-bytes))) (bmp (bytes-x (bmp-bytes))) (ao (cons "autoOrient" (b/jt)))
-          (scale (lambda ((n i64)) -> any (cons "thumbScale" n))) (crop (lambda ((c str)) -> any (cons "crop" c))))
-      (append (thumb-steps pg ex) (crop-steps "crop-jpg-" ex "rawpx" 192 128) (crop-steps "crop-png-" pg "sr" 160 160)
-        (crop-steps "crop-webp-" (ref (list "sm" "webp" "bytes")) "wbpx" 192 144)
-        (list (source "th2" ex (list ao (scale 2)) (list "meta-mode" "meta-exif"))
-              (source "th4" ex (list ao (scale 4)) (list "meta-mode")) (source "th8" ex (list ao (scale 8)) (list "meta-mode"))
-              (source "raw-th2" ex (list (scale 2)) (list "meta-mode" "meta-exif"))
-              (source "raw-full" ex nil (list "meta-mode" "meta-exif"))
-              (source "pth2" pg (list ao (scale 2)) nil) (source "pth4" pg (list ao (scale 4)) nil)
-              (source "pth8" pg (list ao (scale 8)) nil)
-              (source "wth2" (ref (list "sm" "webp" "bytes")) (list ao (scale 2)) (list "meta-mode"))
-              (source "gif" gif (list ao) (list "meta-probe" "meta-summary-badge" "meta-source" "meta-exif-bytes" "meta-icc-bytes"
-                                                 "meta-xmp-bytes"))
-              (source "gif-th" gif (list ao (scale 2)) (list "meta-mode" "thumb-detail"))
-              (source "gif-cr" gif (list ao (crop "center50")) (list "meta-mode" "crop-detail"))
-              (source "bmp" bmp (list ao) (list "meta-probe" "meta-summary-badge" "meta-source"))
-              (source "bmp-th" bmp (list ao (scale 2)) (list "meta-mode" "thumb-detail"))
-              (source "bmp-cr" bmp (list ao (crop "center50")) (list "meta-mode" "crop-detail"))))))
+  ;; Steps for the crop, thumbnail, and fallback paths of every sample format.
+  (def path-steps () -> (list any) (sources/path-steps))
 
-  ;; Options that decodeStudioSource accepts for the EXIF-6 sample as [width, height, mode], then the ones it refuses by
-  ;; error name.
-  (def option-steps () -> (list any)
-    (let ((ex (ref (list "sm" "exif6" "bytes"))) (cid (lambda ((n i64)) -> any (cons "crop" (s/repeat "x" n))))
-          (lone (cons "crop" (b/jparse "\"\\ud800\""))))
-      (list (b/s-let "sizes" (b/jvec))
-            (b/s-each "o"
-              (b/jlist (list (b/jundef) (b/jmap nil) (opt1 "autoOrient" 1) (opt1 "autoOrient" "no") (opt1 "autoOrient" 0)
-                             (opt1 "autoOrient" (b/jn))
-                             (opt1 "crop" (b/jn)) (opt1 "crop" 7) (opt1 "crop" (b/jundef)) (opt1 "thumbScale" (b/jundef))
-                             (opt1 "thumbScale" 0) (opt1 "thumbScale" -2147483648)
-                             (b/jmap (list (cons "thumbScale" 2) (cons "crop" "")))
-                             (b/jmap (list (cons "thumbScale" 2) (cid 32)))
-                             (b/jmap (list (cons "thumbScale" 2) (cons "autoOrient" 1) (cons "crop" "tl50")))
-                             (b/jmap (list (cons "thumbScale" -8) (cons "autoOrient" 1) (cons "crop" "tl50")))
-                             (b/jmap (list (cons "thumbScale" 2) (cons "autoOrient" 1) lone))))
-              (list (st "d" "decodeStudioSource" (list (b/r "media") ex (b/r "o")))
-                    (b/s-push "sizes" (b/jlist (list (ref (list "d" "decoded" "width")) (ref (list "d" "decoded" "height"))
-                                                     (ref (list "d" "q" "mode")))))))
-            (b/s-out "opts" (b/r "sizes"))
-            (errs "opts-bad" "decodeStudioSource"
-              (argss-of (lambda ((o any)) -> (list any) (list (b/r "media") ex o))
-                (list (opt1 "thumbScale" 3) (opt1 "thumbScale" 2.5) (opt1 "thumbScale" "2") (opt1 "thumbScale" (b/jn))
-                      (opt1 "thumbScale" (b/jnan))
-                      (opt1 "thumbScale" 2147483648) (opt1 "thumbScale" 4294967298) (opt1 "thumbScale" -2147483649)
-                      (opt1 "thumbScale" (b/bi 2))
-                      (opt1 "crop" "unknown") (opt1 "crop" "") (opt1 "crop" "Full") (b/jmap (list lone))
-                      (b/jmap (list (cons "thumbScale" 2) (cid 33)))) nil))
-            (errs "opts-null" "decodeStudioSource" (list (list (b/r "media") ex (b/jn)))))))
+  ;; Steps for the options that decodeStudioSource accepts and refuses.
+  (def option-steps () -> (list any) (sources/option-steps))
 
-  ;; All six camera presets and all four encoders over the oriented sample, then the refused preset id.
-  (def grade-steps () -> (list any)
-    (let ((w (ref (list "ori" "width"))) (h (ref (list "ori" "height"))))
-      (list (st "base" "toRgba8" (list (b/r "ori"))) (b/s-let "dg" (b/jvec)) (b/s-let "gl" (b/jvec)) (b/s-let "enc" (b/jvec))
-            (b/s-for "i" 0 6 (list (st "gr" "applyCameraPreset" (list (b/r "media") (b/r "base") w h (b/r "i")))
-                                   (b/s-push "dg" (b/sha256-of (b/r "gr"))) (b/s-push "gl" (b/jlen (b/r "gr")))))
-            (b/s-out "presets" (b/jlist (list (b/jlen (b/juniq (b/r "dg"))) (b/r "gl"))))
-            (st "gr" "applyCameraPreset" (list (b/r "media") (b/r "base") w h 5))
-            (b/s-each "f" (b/jlist (list 1 2 3 4))
-              (list (st "en" "encodeRgbaFrame" (list (b/r "media") (b/r "gr") w h (b/r "f") 80))
-                    (md "rt" "decode" (list (b/r "en") (opt1 "autoOrient" (b/jt))))
-                    (b/s-push "enc" (b/jlist (list (b/jslice (b/r "en") 0 12) (b/jlen (b/r "en")) (ref (list "rt" "width"))
-                                                   (ref (list "rt" "height")))))))
-            (b/s-out "enc" (b/r "enc"))
-            (st "ga" "applyCameraPreset" (list (b/r "media") (b/r "sr") 160 160 1))
-            (st "go" "applyCameraPreset" (list (b/r "media") (b/u8 60) 3 5 1))
-            (b/s-out "graded-alpha" (b/jlist (list (ref (list "ga" 3)) (ref (list "ga" 51523)) (b/jbufeq (b/r "ga") (b/r "sr"))
-                                                   (b/jlen (b/r "go")))))
-            (b/s-let "q" (b/jvec))
-            (b/s-each "f" (b/jlist (list 3 4))
-              (list (st "lo" "encodeRgbaFrame" (list (b/r "media") (b/r "base") w h (b/r "f") 10))
-                    (st "hi" "encodeRgbaFrame" (list (b/r "media") (b/r "base") w h (b/r "f") 95))
-                    (b/s-push "q" (b/jlt (b/jlen (b/r "lo")) (b/jlen (b/r "hi"))))))
-            (b/s-out "quality" (b/r "q")))))
+  ;; Steps for the camera presets and encoders over the oriented sample.
+  (def grade-steps () -> (list any) (grade/grade-steps))
 
-  ;; 5 MP JPEG, PNG, and grade round trips, then the PNG fixture at path xmp-png with over 300 KiB of XMP.
-  (def big-steps ((xmp-png str)) -> (list any)
-    (list (b/s-let "u32" (b/jconstruct (b/r "Uint32Array") (b/jlist (list 4915200))))
-          (b/s-call0 (list "u32" "fill") (list 4290805824)) (b/s-new "big" "Uint8Array" (list (ref (list "u32" "buffer"))))
-          (st "lim" "studioDecodeLimits" (list (b/jt)))
-          (st "bj" "encodeRgbaFrame" (list (b/r "media") (b/r "big") 2560 1920 4 75))
-          (md "bjd" "decode" (list (b/r "bj") (b/r "lim"))) (b/s-out "big-jpg" (dims-of "bjd"))
-          (st "bp" "encodeRgbaFrame" (list (b/r "media") (b/r "big") 2560 1920 1 80))
-          (md "bpd" "decode" (list (b/r "bp") (b/r "lim")))
-          (b/s-out "big-png" (b/jlist (list (dims-of "bpd") (b/jbufeq (ref (list "bpd" "pixels")) (b/r "big")))))
-          (st "bg" "applyCameraPreset" (list (b/r "media") (b/r "big") 2560 1920 1)) (b/s-out "big-grade" (b/jlen (b/r "bg")))
-          (b/s-read "xp" xmp-png "bin")
-          (source "big-xmp" (b/r "xp") nil (list "meta-xmp-preview" "meta-xmp-bytes" "meta-summary-badge"))
-          (b/s-out "big-xmp-meta" (b/jlist (list (ref (list "d" "meta" "hasXmp")) (b/jlen (ref (list "d" "meta" "xmp"))))))
-          (b/s-sync (fallback-steps)) (b/s-out "insts" (inst-report)) (b/s-call0 (list "media" "dispose") nil)))
+  ;; Steps for the 5 MP round trips and the large-XMP PNG at path xmp-png.
+  (def big-steps ((xmp-png str)) -> (list any) (grade/big-steps xmp-png))
 
-  ;; Check the samples, metadata, thumbnails, and crops of the end-to-end run.
-  (def check-paths ((o any)) -> bool
-    (eq-outs o
-      (list
-        (cons "names" "[\"portrait-exif6.jpg\",\"alpha-sticker.png\",\"gradient-photo.webp\"]")
-        (cons "exif-raw" "[192,128,6,false]") (cons "exif-ori" "[128,192,6,true]") (cons "exif-ori-tag" "6")
-        (cons "webp" "[192,144,1,false]") (cons "sticker" "[[160,160,1,false],0,255,true]")
-        (cons "meta-none-bytes" "[0,0]")
-        (cons "meta-none" "[false,false,false,0,0,null]") (cons "imports" "[0,0]") (cons "sizes" "[true,true,true]")
-        (cons "sample-px" (cat "[\"eafe04b47b2d5f648d3f8bc2f7bfddcca48ede107be80dfe5444205850764044\","
-                               "\"0fdb82ebe1e695b9d0cba2d1714a15727e26264eb9e80ba060affa33add4069a\","
-                               "\"a2d90e20974015a93432f9e4bd6cb6175cf4ce759b95fe65bc7eb0e749907af1\"]"))
-        (cons "limits" (j/encode (cat "{\"maxWidth\":4096,\"maxHeight\":4096,\"maxPixels\":16777216,\"maxBytes\":67108864,"
-                                      "\"maxInputBytes\":16777216,\"maxOutputBytes\":67108864,\"autoOrient\":true}")))
-        (cons "thumb-default" "[[80,80,1,false],[40,40,1,false],[20,20,1,false],[64,96,6,true]]")
-        (cons "pr-exif" "[4,192,128,3,6]") (cons "pr-png" "[1,160,160,4,1]") (cons "pr-webp" "[3,192,144,3,1]")
-        (cons "meta" (cat "[true,true,false,94,94,\"<x:xmpmeta xmlns:x=\\\"adobe:ns:meta/\\\">Alien Mobile Media Studio v2 "
-                          "(EXIF-6 Portrait)</x:xmpmeta>\"]"))
-        (cons "gif" "[2,2,1,false,true,16,128,240,\"GIF 2x2 (4ch Alpha/Anim)\",\"None\",\"src (36 B)\",\"None\",\"None\",\"None\"]")
-        (cons "gif-th" (cat "[2,2,1,false,true,16,128,240,\"Full (Thumb N/A)\","
-                            "\"Thumbnail decode unsupported for this format; showing full frame\"]"))
-        (cons "gif-cr" (cat "[2,2,1,false,true,16,128,240,\"Full (ROI N/A)\","
-                            "\"Region decode supports JPEG/PNG/WebP; showing full frame\"]"))
-        (cons "bmp" "[4,4,1,false,true,40,120,200,\"BMP 4x4 (3ch)\",\"None\",\"src (102 B)\"]")
-        (cons "bmp-th" (cat "[4,4,1,false,true,40,120,200,\"Full (Thumb N/A)\","
-                            "\"Thumbnail decode unsupported for this format; showing full frame\"]"))
-        (cons "bmp-cr" (cat "[4,4,1,false,true,40,120,200,\"Full (ROI N/A)\","
-                            "\"Region decode supports JPEG/PNG/WebP; showing full frame\"]"))
-        (cons "opts" (cat "[[192,128,0],[192,128,0],[128,192,0],[128,192,0],[192,128,0],[192,128,0],[192,128,0],[192,128,0],[192,128,0],"
-                          "[192,128,0],[192,128,0],[192,128,0],[96,64,1],[96,64,1],[64,96,1],[96,64,3],[64,96,1]]"))
-        (cons "opts-bad" (copies 14 "\"RangeError\"" nil)) (cons "opts-null" "[\"TypeError\"]")
-        (cons "fb-thumb" "[2,1,[[\"thumb\",2,4,true],[\"full\",true]]]")
-        (cons "fb-thumb-raw" "[2,1,[[\"thumb\",4,2,false],[\"full\",false]]]")
-        (cons "fb-crop" "[4,1,[[\"region\",4,2,4,2],[\"full\",true]]]") (cons "fb-full" "[0,1,[[\"full\",false]]]")
-        (cons "fb-full-ao" "[0,1,[[\"full\",true]]]") (cons "fb-corrupt" "[3,[[\"thumb\",2,4,true]]]")
-        (cons "fb-corrupt-crop" "[3,[[\"region\",4,2,4,2]]]") (cons "fb-no-code" "[null,[[\"thumb\",4,2,false]]]")
-        (cons "sdk-args" (cat "[[73728,192,128,2,4,88,false],[102400,160,160,3,1,90,false],[82944,192,144,2,3,84,false],"
-                              "[3,5,3,4,3,5,2,42],27]"))
-        (cons "sdk-ids" "[1,2,3,4,1,2,3,2]")
-        (cons "icc-texts" (cat "[\"10 B\",\"20 B\",\"30 B\",\"60 B\",\"hi\",\"n (2.0 KiB)\",\"Vivid (7.3 ms)\","
-                               "\"Decode: 1.0 ms | Grade: 7.3 ms\"]"))))
-    (let ((raw "\"1 (Normal) [Raw]\",\"Detected orientation: 1 (Normal) | Applied: No\""))
-      (check-crops o "crop-jpg-" 192 128
-        (cat "\"6 (Rotate 90 CW) (Stored orientation)\","
-             "\"Detected orientation: 6 (Rotate 90 CW) | Applied: No (Stored orientation)\""))
-      (check-crops o "crop-png-" 160 160 raw) (check-crops o "crop-webp-" 192 144 raw)))
+  ;; Checks the samples, metadata, thumbnails, and crops in output o.
+  (def check-paths ((o any)) -> bool (checks/check-paths o))
 
-  ;; Check thumbnails, crops, presets, encoders, and 5 MP frames; returns the encoder size report.
-  (def check-codecs ((o any) (xmp-len i64)) -> str
-    (check-sized o
-      (list (vec "th2" "[64,96,6,true,false]" "[\"Thumb 1/2\",\"6 (Rotate 90 CW) [Applied]\"]")
-            (vec "th4" "[32,48,6,true,false]" "[\"Thumb 1/4\"]") (vec "th8" "[16,24,6,true,false]" "[\"Thumb 1/8\"]")
-            (vec "raw-th2" "[96,64,6,false,false]" "[\"Thumb 1/2\",\"6 (Rotate 90 CW) [Raw]\"]")
-            (vec "raw-full" "[192,128,6,false,false]" "[\"Full\",\"6 (Rotate 90 CW) [Raw]\"]")
-            (vec "pth2" "[80,80,1,false,false]" "[]") (vec "pth4" "[40,40,1,false,false]" "[]")
-            (vec "pth8" "[20,20,1,false,false]" "[]")
-            (vec "wth2" "[96,72,1,false,false]" "[\"Thumb 1/2\"]")
-            (vec "big-xmp" "[8,8,1,false,false]"
-                 (cat "[\"" (s/repeat "x" 512) "...\",\"" (native-bytes xmp-len) "\",\"" (native-bytes xmp-len) "\"]"))))
-    (eq-outs o (list (cons "presets" "[6,[98304,98304,98304,98304,98304,98304]]") (cons "graded-alpha" "[0,255,false,60]")
-                     (cons "quality" "[true,true]") (cons "big-xmp-meta" (cat "[true," (str xmp-len) "]"))
-                     (cons "big-jpg" "[2560,1920,1,false]") (cons "big-png" "[[2560,1920,1,false],true]")
-                     (cons "big-grade" "19660800")))
-    (check-encoders (get o "enc") 0 (list "[137,80,78,71" "[82,73,70,70" "[82,73,70,70" "[255,216,255") nil)))
+  ;; Checks the thumbnails, presets, encoders, and 5 MP frames in output o and returns the encoder size report.
+  (def check-codecs ((o any) (xmp-len i64)) -> str (checks/check-codecs o xmp-len)))

@@ -1,0 +1,32 @@
+;;; tests/game/bench_w4_core_mods/observation_fixtures.aln -- Worker JSON builders and the parse-and-report pipeline for the observation checks.
+
+(module bench_w4_core_mods.observation_fixtures
+  (import bench_w4_core :as core)
+  (import result :as res)
+  (export arm-json worker-json sample-valid-node parse-and-build)
+
+  ;; Builds a valid JSON arm string with given samples and checksums.
+  (def arm-json ((s str) (c str)) -> str
+    (cat "{\"samples\":[" s "],\"checksums\":[" c "]}"))
+
+  ;; Builds a complete valid worker JSON string with configurable fields.
+  (def worker-json ((rt str) (w str) (t str) (r str) (ag1 str) (jg1 str) (ag2 str) (jg2 str)) -> str
+    (cat "{\"runtime\":" rt ",\"warmup\":" w ",\"ticks\":" t ",\"runs\":" r
+         ",\"alien_g1\":" ag1 ",\"js_g1\":" jg1 ",\"alien_g2\":" ag2 ",\"js_g2\":" jg2 "}"))
+
+  ;; Default valid Node 300-tick / 7-run worker payload exercising ties (8.0 vs 9.0 -> speedup 1.13).
+  (def sample-valid-node () -> str
+    (let ((ag1 (arm-json "9.5,8.0,7.5,8.0,8.25,7.75,8.0" "6801931.069121754,6801931.069121754,6801931.069121754,6801931.069121754,6801931.069121754,6801931.069121754,6801931.069121754"))
+          (jg1 (arm-json "9.0,9.5,8.5,9.0,9.25,8.75,9.0" "6801931.069121756,6801931.069121756,6801931.069121756,6801931.069121756,6801931.069121756,6801931.069121756,6801931.069121756"))
+          (ag2 (arm-json "10.0,10.005,11.0,9.75,10.005,10.5,9.9" "335502.04191720847,335502.04191720847,335502.04191720847,335502.04191720847,335502.04191720847,335502.04191720847,335502.04191720847"))
+          (jg2 (arm-json "12.0,14.175,15.0,13.0,14.175,14.5,14.0" "335502.04191720847,335502.04191720847,335502.04191720847,335502.04191720847,335502.04191720847,335502.04191720847,335502.04191720847")))
+      (worker-json "\"Node v24.19.0\"" "20" "300" "7" ag1 jg1 ag2 jg2)))
+
+  ;; Parses and builds a report from raw JSON text.
+  (def parse-and-build ((w i64) (tk i64) (rn i64) (raw str)) -> (res/Result str str)
+    (match (core/parse-observation w tk rn raw)
+      ((res/Err e) (res/Err e))
+      ((res/Ok obs)
+       (match (core/build-report obs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok doc) (res/Ok (core/format-report doc))))))))

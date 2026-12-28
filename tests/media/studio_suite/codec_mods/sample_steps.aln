@@ -1,0 +1,39 @@
+;;; tests/media/studio_suite/codec_mods/sample_steps.aln -- Steps over the three built-in samples: pixels, probes, metadata and full decodes.
+
+(module studio_suite.codec_mods.sample_steps
+  (export sample-steps)
+  (import web_bridge :as b)
+  (import studio_suite.support :only (st md ref opt1))
+  (import studio_suite.codec_mods.decode_steps :only (dims-of meta-of probed))
+
+  ;; Steps checking the import lists, the pixels of the three samples, and their probes, metadata, and decodes, raw and
+  ;; auto-oriented.
+  (def sample-steps () -> (list any)
+    (let ((ex (ref (list "sm" "exif6" "bytes"))) (pg (ref (list "sm" "sticker" "bytes"))) (wp (ref (list "sm" "webp" "bytes")))
+          (imports (lambda ((m any)) -> any
+                     (b/jlen (b/jinvoke (ref (list "WebAssembly" "Module")) "imports" (b/jlist (list m)))))))
+      (list (b/s-wasm-mod "mm" (b/r "mw")) (b/s-out "imports" (b/jlist (list (imports (b/r "mm")) (imports (b/r "cm")))))
+            (st "p0" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 0)) 98304))
+            (st "p1" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 1)) 102400))
+            (st "p2" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 2)) 110592))
+            (b/s-out "sample-px" (b/jlist (list (b/sha256-of (b/r "p0")) (b/sha256-of (b/r "p1")) (b/sha256-of (b/r "p2")))))
+            (st "lim" "studioDecodeLimits" (list 1)) (b/s-out "limits" (b/jstr (b/r "lim")))
+            (b/s-new "media" (list "sdk" "AlienMediaWasm") (list (b/r "mw") (ref (list "st" "STUDIO_WASM_OPTS"))))
+            (st "sm" "generateBuiltinSamples" (list (b/r "media")))
+            (b/s-out "sdk-ids" (b/jmap-arr (b/jlist (list "FMT_PNG" "FMT_WEBP_LL" "FMT_WEBP_VP8" "FMT_JPEG" "PIX_GRAY8"
+                                                          "PIX_RGB8" "PIX_RGBA8"
+                                                          "ERR_UNSUPPORTED_FORMAT")) "x"
+                                           (ref (list "sdk" (b/jcat (list "AMM_" (b/r "x")))))))
+            (b/s-out "names" (b/jmap-arr (b/jentries (b/r "sm")) "kv" (ref (list "kv" 1 "name"))))
+            (b/s-out "sizes" (b/jmap-arr (b/jentries (b/r "sm")) "kv" (b/jgt (b/jlen (ref (list "kv" 1 "bytes"))) 200)))
+            (probed "pr-exif" ex) (probed "pr-png" pg) (probed "pr-webp" wp)
+            (md "raw" "decode" (list ex (opt1 "autoOrient" (b/jf)))) (b/s-out "exif-raw" (dims-of "raw"))
+            (md "ori" "decode" (list ex (opt1 "autoOrient" (b/jt)))) (b/s-out "exif-ori" (dims-of "ori"))
+            (md "stk" "decode" (list pg (opt1 "autoOrient" (b/jt)))) (st "sr" "toRgba8" (list (b/r "stk")))
+            (b/s-out "sticker" (b/jlist (list (dims-of "stk") (ref (list "sr" 3)) (ref (list "sr" 51523))
+                                              (b/jbufeq (b/r "sr") (b/r "p1")))))
+            (md "wb" "decode" (list wp (opt1 "autoOrient" (b/jt)))) (b/s-out "webp" (dims-of "wb"))
+            (md "eo" "exifOrientation" (list ex)) (b/s-out "exif-ori-tag" (b/r "eo"))
+            (md "mt" "extractMeta" (list ex)) (b/s-out "meta" (meta-of "mt"))
+            (md "ms" "extractMeta" (list pg)) (b/s-out "meta-none" (meta-of "ms"))
+            (b/s-out "meta-none-bytes" (b/jlist (list (ref (list "ms" "totalBytes")) (b/jlen (ref (list "ms" "exif"))))))))))

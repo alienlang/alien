@@ -1,0 +1,63 @@
+;;; tests/game/bench_w4_core_mods/observation_reports.aln -- Accepted Node and Bun report layouts, medians and zero timings.
+
+(module bench_w4_core_mods.observation_reports
+  (import result :as res)
+  (import bench_w4_core_mods.common :only (expect))
+  (import bench_w4_core_mods.observation_fixtures :only (arm-json worker-json sample-valid-node parse-and-build))
+  (export check-reports)
+
+  ;; Checks the text of accepted reports: runtime, speedup, checksums, upper-mid medians, and zero timings.
+  (def check-reports () -> bool
+    (let* ((a1 (arm-json "8.0" "100.0"))
+           (a1-neg0 (arm-json "8.0" "-0.0"))
+           (a1-zero (arm-json "0" "100.0"))
+           (a1-tiny (arm-json "0.0004" "100.0"))
+           (a1-slow (arm-json "1000.0" "100.0"))
+           (a1-fast (arm-json "0.001" "100.0"))
+           (a2-even (arm-json "12.0,4.0" "100.0,100.0"))
+           (a4-even (arm-json "10.0,2.0,8.0,4.0" "100.0,100.0,100.0,100.0")))
+      (and
+        ;; Valid Node 300/7 report with exact speedup tie 9.0/8.0 = 1.125 -> 1.13.
+        (match (parse-and-build 20 300 7 (sample-valid-node))
+          ((res/Err e) (expect nil (cat "valid node report failed: " e)))
+          ((res/Ok txt)
+           (expect (and (fx>= (string-find txt "\"runtime\": \"Node v24.19.0\"," 0) 0)
+                        (fx>= (string-find txt "\"speedup_alien_vs_js\": 1.13" 0) 0)
+                        (fx>= (string-find txt "\"checksum\": 6801931.0691," 0) 0)
+                        (fx>= (string-find txt "\"checksum\": 335502.0419," 0) 0))
+             (cat "valid node report layout mismatch:\n" txt))))
+        ;; Even run counts (n=2 and n=4) MUST select upper-mid index floor(n/2) matching legacy JS measureRuns.
+        (match (parse-and-build 0 10 4 (worker-json "\"Node v24.0.0\"" "0" "10" "4" a4-even a4-even a4-even a4-even))
+          ((res/Err e) (expect nil (cat "even runs=4 report failed: " e)))
+          ((res/Ok txt)
+           (expect (and (fx>= (string-find txt "\"median_ms\": 8," 0) 0)
+                        (fx>= (string-find txt "\"min_ms\": 2," 0) 0)
+                        (fx>= (string-find txt "\"max_ms\": 10," 0) 0))
+             (cat "even runs=4 upper-mid median mismatch:\n" txt))))
+        (match (parse-and-build 0 10 2 (worker-json "\"Node v24.0.0\"" "0" "10" "2" a2-even a2-even a2-even a2-even))
+          ((res/Err e) (expect nil (cat "even runs=2 report failed: " e)))
+          ((res/Ok txt)
+           (expect (and (fx>= (string-find txt "\"median_ms\": 12," 0) 0)
+                        (fx>= (string-find txt "\"min_ms\": 4," 0) 0)
+                        (fx>= (string-find txt "\"max_ms\": 12," 0) 0))
+             (cat "even runs=2 upper-mid median mismatch:\n" txt))))
+        ;; Valid Bun 1-run report + -0.0 checksum normalization + speedup 0.00 (0.001 / 1000.0).
+        (match (parse-and-build 0 10 1 (worker-json "\"Bun 1.3.11\"" "0" "10" "1" a1-neg0 a1-neg0 a1-slow a1-fast))
+          ((res/Err e) (expect nil (cat "valid bun report failed: " e)))
+          ((res/Ok txt)
+           (expect (and (fx>= (string-find txt "\"runtime\": \"Bun 1.3.11\"," 0) 0)
+                        (fx>= (string-find txt "\"checksum\": 0," 0) 0)
+                        (fx>= (string-find txt "\"checksum_raw\": 0" 0) 0)
+                        (fx>= (string-find txt "\"speedup_alien_vs_js\": 0" 0) 0))
+             (cat "valid bun -0.0 / zero-speedup mismatch:\n" txt))))
+        ;; Legacy 0 printing preserved: sub-0.0005 ms and 0 ms timings print as 0 (not refused!),
+        ;; and speedup_alien_vs_js prints null when alien median_ms == 0 (matching JS JSON.stringify(+(x/0).toFixed(2))).
+        (match (parse-and-build 0 10 1 (worker-json "\"Node v24.0.0\"" "0" "10" "1" a1-tiny a1 a1 a1-zero))
+          ((res/Err e) (expect nil (cat "legacy 0 timing should be preserved: " e)))
+          ((res/Ok txt)
+           (expect (and (fx>= (string-find txt "\"median_ms\": 0," 0) 0)
+                        (fx>= (string-find txt "\"min_ms\": 0," 0) 0)
+                        (fx>= (string-find txt "\"max_ms\": 0," 0) 0)
+                        (fx>= (string-find txt "\"speedup_alien_vs_js\": null" 0) 0)
+                        (fx>= (string-find txt "\"speedup_alien_vs_js\": 0" 0) 0))
+             (cat "legacy 0 timing layout mismatch:\n" txt))))))))
