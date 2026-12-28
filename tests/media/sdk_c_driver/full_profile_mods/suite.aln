@@ -1,0 +1,82 @@
+;;; tests/media/sdk_c_driver/full_profile_mods/suite.aln -- Full-profile driver entrypoints and shutdown checks.
+
+(module sdk_c_driver.full_profile_mods.suite
+  (export test-profile-full post-shutdown-full pre-shutdown-meta)
+  (import sdk_c_driver.support
+    :only (e-ok e-arg e-unsup pix-rgb pix-rgba fmt-png chk zalloc free-all hex-buf
+           u32@ u64@ ptr@ meta-new guarded-copy b-guarded-free))
+  (import sdk_c_driver.full_profile_mods.encode :only (enc-expect test-webp-lossless-early-stop))
+  (import sdk_c_driver.full_profile_mods.spatial :only (test-full-probe test-full-region test-full-thumb-contract))
+  (import sdk_c_driver.full_profile_mods.metadata :only (test-full-meta-exif test-full-meta-oom))
+  (import sdk_c_driver.full_profile_mods.camera :only (test-full-nv21))
+  (import sdk_c_driver.full_profile_mods.roundtrips :only (enc test-full-roundtrips test-full-output-caps))
+  (import sdk_c_driver.full_profile_mods.orient_thumb
+    :only (jpeg-ori6 test-full-orient test-full-thumb-orient test-full-thumb-preview))
+
+  (extern-c amm-meta-free "amm_meta_free" ((m c-ptr)) -> void)
+  (extern-c amm-buffer-free "amm_buffer_free" ((b c-ptr)) -> void)
+  (extern-c amm-nv21 "amm_camera_nv21_grade"
+            ((nv c-ptr) (n u64) (sw u32) (sh u32) (ys u32) (uvs u32) (dw u32) (dh u32) (preset u32) (seed u32)
+             (out c-ptr) (cap u64)) -> i32)
+  (extern-c amm-meta "amm_extract_meta" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
+
+  ;; Probe, region, and thumbnail groups over a freshly encoded PNG of the test raster (copied before the guard).
+  (def- test-full-probe-region-thumb ((rgb int) (rgba int) (w i64) (h i64)) -> i64 (!io !ffi)
+    (let ((r (enc rgba 128 w h (pix-rgba) (fmt-png) 75 0)))
+      (chk (= (at r 0) (e-ok)) "png encode for probe/region/thumb")
+      (let ((g (guarded-copy (at r 1) (at r 2))))
+        (amm-buffer-free (at r 1))
+        (test-full-probe g (at r 2) w h)
+        (test-full-region g (at r 2) rgba w)
+        (test-full-thumb-contract g (at r 2))
+        (b-guarded-free g (at r 2))
+        (test-full-thumb-orient)
+        (test-full-thumb-preview rgb 96 w h))))
+
+  ;; Metadata groups (the OOM group only in AMM_TESTING builds).
+  (def- test-full-meta ((rgb int) (w i64) (h i64) (testing bool)) -> i64 (!io !ffi)
+    (let ((o6 (jpeg-ori6 rgb 96 w h 85)))
+      (test-full-meta-exif o6)
+      (if testing (test-full-meta-oom o6) 0)
+      (free-all (list (at o6 0)))))
+
+  ;; Writes the 8x4 RGB / RGBA gradient raster at pixel i.
+  (def- raster-step ((rgb int) (rgba int) (w i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let* ((x (fxmod i w)) (y (fx/ i w))
+             (r (fxand (fx* x 31) 255)) (g (fxand (fx* y 63) 255)) (b (fxand (fx* (fx+ x y) 19) 255)))
+        (ffi-write-u8 rgb (fx* i 3) r) (ffi-write-u8 rgb (fx+ (fx* i 3) 1) g) (ffi-write-u8 rgb (fx+ (fx* i 3) 2) b)
+        (ffi-write-u8 rgba (fx* i 4) r) (ffi-write-u8 rgba (fx+ (fx* i 4) 1) g)
+        (ffi-write-u8 rgba (fx+ (fx* i 4) 2) b) (ffi-write-u8 rgba (fx+ (fx* i 4) 3) 255)
+        (raster-step rgb rgba w (fx+ i 1) n))))
+
+  ;; AMM_PROFILE=1 suite over the 8x4 gradient raster.
+  (def test-profile-full ((testing bool)) -> i64 (!io !ffi)
+    (let* ((w 8) (h 4) (rgb (zalloc 96)) (rgba (zalloc 128)) (_ (raster-step rgb rgba w 0 32)))
+      (test-full-roundtrips rgb rgba w h)
+      (test-full-output-caps rgb w h)
+      (test-webp-lossless-early-stop)
+      (test-full-orient rgb w h)
+      (test-full-nv21)
+      (test-full-probe-region-thumb rgb rgba w h)
+      (test-full-meta rgb w h testing)
+      (free-all (list rgb rgba))))
+
+  ;; AMM_PROFILE >= 1 post-shutdown checks: meta_free after shutdown, unknown format, and bad NV21 stride.
+  (def post-shutdown-full ((psm int)) -> i64 (!io !ffi)
+    (let ((nvd (zalloc 6)) (rgbad (zalloc 16)))
+      (amm-meta-free psm)
+      (chk (and (= (ptr@ psm 24) 0) (= (u32@ psm 0) 56)) "post-shutdown meta_free")
+      (enc-expect (enc 0 0 1 1 (pix-rgb) 99 75 0) (e-unsup) 0 "post-shutdown unknown format")
+      (chk (= (amm-nv21 nvd 6 16 16 1 16 8 8 0 1 rgbad 1) (e-arg)) "post-shutdown nv21 bad stride")
+      (free-all (list nvd rgbad psm))))
+
+  ;; AMM_PROFILE >= 1: metadata extracted before shutdown stays owned by the caller.
+  (def pre-shutdown-meta () -> int (!io !ffi)
+    (let* ((psm (meta-new)) (px (hex-buf "0a141e28323c46505a646e78" 12)) (o6 (jpeg-ori6 px 12 2 2 85)))
+      (chk (and (= (amm-meta (at o6 0) (at o6 1) psm) (e-ok)) (not (= (ptr@ psm 24) 0)) (= (u64@ psm 32) 26))
+           "pre-shutdown meta")
+      (free-all (list px (at o6 0)))
+      psm))
+)

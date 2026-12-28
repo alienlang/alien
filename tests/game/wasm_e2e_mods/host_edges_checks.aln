@@ -1,0 +1,68 @@
+;;; tests/game/wasm_e2e_mods/host_edges_checks.aln -- Host-edge assertions and rollback convergence checks for test_games_wasm_e2e.aln.
+
+(module wasm_e2e_mods.host_edges_checks
+  (export shell-log check-host-edges verify-rollback-conv)
+  (import sjson :as j)
+  (import e2e_mods.e2e_support :only (chk))
+
+  ;; Context calls of the frame in subsystems-shell-steps: name, five arguments and the style or blend mode in effect.
+  (def shell-log () -> str
+    (cat "[[\"stop\",0,\"rgba(255,0,0,1.000)\"],[\"stop\",1,\"rgba(0,0,255,1.000)\"],"
+         "[\"fillRect\",0,0,100,50,null,null],[\"beginPath\",null,null,null,null,null,\"source-over\"],"
+         "[\"roundRect\",1,2,20,6,2,\"source-over\"],"
+         "[\"fill\",null,null,null,null,null,\"rgba(255,0,0,1.000)\"],"
+         "[\"stroke\",null,null,null,null,null,\"rgba(255,255,255,1.000)\"],"
+         "[\"beginPath\",null,null,null,null,null,\"lighter\"],"
+         "[\"arc\",5,6,7,0,6.283185307179586,\"lighter\"],"
+         "[\"fill\",null,null,null,null,null,\"rgba(255,0,0,1.000)\"],"
+         "[\"beginPath\",null,null,null,null,null,\"source-over\"],"
+         "[\"arc\",5,6,7,0,6.283185307179586,\"source-over\"],"
+         "[\"fill\",null,null,null,null,null,\"rgba(255,255,255,1.000)\"],"
+         "[\"fillText\",\"ABCD\",1,2,null,null,\"center\"],[\"trigger\",7,1.5,0.5,-0.5,null,null]]"))
+
+  ;; Fail unless field key of the results is the text want.
+  (def- chk-text ((sub any) (key str) (want str)) -> bool
+    (let ((got (j/jget-str sub key "missing")))
+      (chk (equal got want) (cat key ": got " got " want " want))))
+
+  ;; Check the host against callbacks that enter or grow the core, dirty staging memory, odd arrays and value types, bad
+  ;; allocations and repeated colors, and the voice timers and patches of the AudioWorklet processor.
+  (def check-host-edges ((sub any)) -> bool
+    (let ((draws (lambda ((arc str)) -> str
+                   (cat "[[\"beginPath\",null,null,null,null,null,\"source-over\"]," arc
+                        ",[\"fill\",null,null,null,null,null,\"rgba(255,255,255,1.000)\"],"
+                        "[\"fillText\",\"ABCD\",1,2,null,null,\"center\"],[\"trigger\",7],[\"vibrate\",30]]"))))
+      (chk-text sub "agovOk" "[true,true,true,true]")
+      (chk-text sub "stale" "[\"null\",\"null\",\"null\",8,8,\"null\",\"null\",\"null\",64,64]")
+      (chk-text sub "strict" "[false,false,true,true,false]")
+      (chk-text sub "holeRow" "{\"keysDown\":0,\"keysPressed\":0,\"ptrX\":0,\"ptrY\":0,\"dtUs\":16670}")
+      (chk (j/jget-bool sub "aginOk" nil) "text and booleans must not become pointer or touch positions")
+      (chk-text sub "ticks" "[0,0,0,0,0,16.5,1]")
+      (chk-text sub "reenterLog" (draws "[\"arc\",5,6,7,0,6.283185307179586,\"source-over\"]"))
+      (chk-text sub "growLog" (draws "[\"arc\",5]"))
+      (chk (fx= (j/jget-int sub "growBytes" 0) 131072) "memory must grow during the replay and in the sound callback")
+      (chk (and (j/jget-bool sub "stageKept" nil) (j/jget-bool sub "negTouchOk" nil) (fx= (j/jget-int sub "fpGrown" -1) 0))
+           "cue render staging, negative touch count or FramePacer heap growth")
+      (chk-text sub "fills" (cat "[\"rgba(255,0,0,1.000)\",{},\"rgba(17,34,44,1.000)\",\"rgba(17,34,51,0.784)\",\"rgba(255,255,255,1.000)\","
+                                 "\"rgba(255,255,255,1.000)\",{},\"rgba(255,255,255,1.000)\"]"))
+      (let ((case1 "[null,false,[\"error Error: web core allocation failed\"]]"))
+        (chk-text sub "badAlloc" (cat "[" case1 "," case1 "," case1 "]")))
+      (chk-text sub "wkRelease" "[[64,0],[65,0],[82,0],[83,0]]")
+      (chk-text sub "wkArp" "[[128,0.68],[129,0.55],[16,0.0030589583333333337],[80,0.22],[17,0.0015294791666666668],[81,0.26]]")
+      (chk-text sub "wkBadPatch" "[]")
+      (chk-text sub "wkPatchState" "[0,0,0.55,0,0.26]")
+      (chk-text sub "wkPatch" "[[128,0.5],[129,0.25]]")))
+
+  ;; Verify rollback convergence results across Plasma Rift, Hyperion 3D, and Void Sentinel 3D.
+  (def verify-rollback-conv ((xs (vec any)) (i i64)) -> bool
+    (if (fx>= i (len xs))
+      t
+      (let ((c (at xs i)))
+        (chk (and (j/jget-bool c "mono" nil) (j/jget-bool c "badIgn" nil)
+                  (fx> (j/jget-int c "snapLen" 0) 64)
+                  (j/jget-bool c "hashEq" nil) (j/jget-bool c "bytesEq" nil)
+                  (fx>= (j/jget-int c "totalRb" 0) 10) (fx<= (j/jget-int c "maxResim" 99) 16))
+             (cat "rollback convergence failed for " (j/jget-str c "id" "")))
+        (verify-rollback-conv xs (fx+ i 1)))))
+
+)

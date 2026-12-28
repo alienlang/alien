@@ -3,199 +3,21 @@
 
 (module sdk_c_driver.full_profile
   (export enc test-profile-full post-shutdown-full pre-shutdown-meta)
-  (import sdk_c_driver.support :only (e-ok e-arg e-unsup e-limit pix-rgb pix-rgba fmt-png fmt-ll fmt-vp8 fmt-jpeg
-          chk zalloc free-all hex-buf has-sub mem-eq last-err u8@ u32@ u64@ ptr@ u32! u8! img-data img-len img-w img-h
-          img-ori img-applied img-new lim-new lim-with meta-new guarded-copy b-guarded-free))
-  (import sdk_c_driver.full_profile_mods.encode :only (enc-slots enc-expect test-webp-lossless-early-stop))
-  (import sdk_c_driver.full_profile_mods.spatial :only (test-full-probe test-full-region test-full-thumb-contract thumb-orient))
-  (import sdk_c_driver.full_profile_mods.metadata :only (test-full-meta-exif test-full-meta-oom))
-  (import sdk_c_driver.full_profile_mods.camera :only (test-full-nv21))
-
-  (extern-c amm-meta-free "amm_meta_free" ((m c-ptr)) -> void)
-  (extern-c amm-image-free "amm_image_free" ((img c-ptr)) -> void)
-  (extern-c amm-buffer-free "amm_buffer_free" ((b c-ptr)) -> void)
-  (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
-  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
-  (extern-c amm-nv21 "amm_camera_nv21_grade"
-            ((nv c-ptr) (n u64) (sw u32) (sh u32) (ys u32) (uvs u32) (dw u32) (dh u32) (preset u32) (seed u32)
-             (out c-ptr) (cap u64)) -> i32)
-  (extern-c amm-meta "amm_extract_meta" ((d c-ptr) (n u64) (out c-ptr)) -> i32)
-  (extern-c amm-thumb "amm_decode_thumbnail"
-            ((d c-ptr) (n u64) (mw u32) (mh u32) (lim c-ptr) (out c-ptr)) -> i32)
-  (extern-c amm-thumb-ex "amm_decode_thumbnail_ex"
-            ((d c-ptr) (n u64) (mw u32) (mh u32) (preview u32) (lim c-ptr) (out c-ptr)) -> i32)
-
-  ;; Prepends a 34-byte APP1 Exif segment (little-endian TIFF, IFD0 orientation=ori) to a JPEG; returns (ptr len).
-  (def- inject-exif-ori ((jpg int) (n int) (ori i64)) -> (list int) (!io !ffi)
-    (let* ((total (+ 38 (- n 2)))
-           (p (hex-buf "ffd8ffe10022457869660000" 12))
-           (out (zalloc total))
-           (tiff (hex-buf (cat "49492a00080000000100" "12010300010000000000000000000000") 26)))
-      (ffi-memcpy out p 12)
-      (ffi-memcpy (ffi-ptr-add out 12) tiff 26)
-      (u8! out 30 ori)
-      (ffi-memcpy (ffi-ptr-add out 38) (ffi-ptr-add jpg 2) (- n 2))
-      (free-all (list p tiff))
-      (list out total)))
+  (import sdk_c_driver.full_profile_mods.roundtrips :as rt)
+  (import sdk_c_driver.full_profile_mods.suite :as suite)
 
   ;; Start normal encodes with empty output slots.
   (def enc ((px int) (n i64) (w i64) (h i64) (pf i64) (fmt i64) (q i64) (lim int)) -> (list int) (!io !ffi)
-    (enc-slots px n w h pf fmt q lim nil))
-
-  ;; Short-limits and RGBA-into-JPEG/VP8 rejections, then PNG / WebP-LL (exact) / WebP-VP8 round-trips.
-  (def- test-full-roundtrips ((rgb int) (rgba int) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let ((short (u32! (zalloc 4) 0 4)) (dec (img-new)))
-      (chk (= (at (enc rgba 128 w h (pix-rgba) (fmt-png) 75 short) 0) (e-arg)) "encode short limits")
-      (chk (= (at (enc rgba 128 w h (pix-rgba) (fmt-jpeg) 75 0) 0) (e-arg)) "encode RGBA JPEG")
-      (chk (= (at (enc rgba 128 w h (pix-rgba) (fmt-vp8) 75 0) 0) (e-arg)) "encode RGBA VP8")
-      (roundtrip rgba 128 w h (pix-rgba) (fmt-png) t dec "png")
-      (roundtrip rgba 128 w h (pix-rgba) (fmt-ll) t dec "webp-ll")
-      (roundtrip rgb 96 w h (pix-rgb) (fmt-vp8) nil dec "webp-vp8")
-      (free-all (list short dec))))
-
-  ;; Encode then decode one format, checking dimensions and (when exact) byte-identical pixels.
-  (def- roundtrip ((px int) (n i64) (w i64) (h i64) (pf i64) (fmt i64) (exact bool) (dec int) (tag str)) -> i64 (!io !ffi)
-    (let ((r (enc px n w h pf fmt 75 0)))
-      (chk (= (at r 0) (e-ok)) (cat "roundtrip encode " tag))
-      (chk (and (= (amm-decode (at r 1) (at r 2) 0 dec) (e-ok)) (= (img-w dec) w) (= (img-h dec) h))
-           (cat "roundtrip decode " tag))
-      (if exact (chk (and (= (img-len dec) n) (mem-eq (img-data dec) px n)) (cat "roundtrip exact " tag)) 0)
-      (amm-image-free dec)
-      (amm-buffer-free (at r 1))
-      0))
-
-  ;; Large (128 MiB) and tight (64 B / 80 B / 20 B) max_output_bytes plus JPEG q=0.
-  (def- test-full-output-caps ((rgb int) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let ((lbig (lim-with 40 134217728)) (lsmall (lim-with 40 64)) (l80 (lim-with 40 80))
-          (l20 (lim-with 40 20)) (px1 (hex-buf "0a141eff" 4)) (any 1073741824))
-      (enc-expect (enc rgb 96 w h (pix-rgb) (fmt-jpeg) 0 lbig) (e-ok) any "jpeg q=0 128 MiB cap")
-      (enc-expect (enc rgb 96 w h (pix-rgb) (fmt-vp8) 75 lbig) (e-ok) any "vp8 128 MiB cap")
-      (enc-expect (enc-slots rgb 96 w h (pix-rgb) (fmt-jpeg) 95 lsmall t) (e-limit) 0 "jpeg 64 B cap")
-      (chk (and (has-sub (last-err) "max_output_bytes") (has-sub (last-err) "have 64"))
-           "jpeg output limit reports the configured cap")
-      (enc-expect (enc-slots rgb 96 w h (pix-rgb) (fmt-vp8) 75 lsmall t) (e-limit) 0 "vp8 64 B cap")
-      (enc-expect (enc px1 4 1 1 (pix-rgba) (fmt-ll) 75 l80) (e-ok) 80 "webp-ll 80 B cap")
-      (enc-expect (enc-slots px1 4 1 1 (pix-rgba) (fmt-ll) 75 l20 t) (e-limit) 0 "webp-ll 20 B cap")
-      (enc-expect (enc px1 4 1 1 (pix-rgba) (fmt-ll) 75 lbig) (e-ok) any "webp-ll 128 MiB cap")
-      (free-all (list lbig lsmall l80 l20 px1))))
-
-  ;; Encodes rgb (w x h) as JPEG at quality q and returns the orientation-6 injected (ptr len).
-  (def- jpeg-ori6 ((rgb int) (n i64) (w i64) (h i64) (q i64)) -> (list int) (!io !ffi)
-    (let ((r (enc rgb n w h (pix-rgb) (fmt-jpeg) q 0)))
-      (chk (= (at r 0) (e-ok)) "jpeg encode for exif injection")
-      (let ((o6 (inject-exif-ori (at r 1) (at r 2) 6)))
-        (amm-buffer-free (at r 1))
-        o6)))
-
-  ;; JPEG EXIF orientation 6 parse plus auto_orient=0/1 decode dimensions and orientation flags.
-  (def- test-full-orient ((rgb int) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let* ((o6 (jpeg-ori6 rgb 96 w h 85)) (po (u8! (zalloc 1) 0 1)) (dec (img-new)))
-      (chk (and (= (amm-exif (at o6 0) (at o6 1) po) (e-ok)) (= (u8@ po 0) 6)) "exif orientation 6")
-      (orient-decode o6 dec 0 w h)
-      (orient-decode o6 dec 1 w h)
-      (free-all (list (at o6 0) po dec))))
-
-  ;; One auto_orient decode of the orientation-6 JPEG.
-  (def- orient-decode ((o6 (list int)) (dec int) (ao i64) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let ((lim (u8! (lim-new) 44 ao)))
-      (chk (and (= (amm-decode (at o6 0) (at o6 1) lim dec) (e-ok))
-                (= (img-w dec) (if (fx= ao 1) h w)) (= (img-h dec) (if (fx= ao 1) w h))
-                (= (img-ori dec) 6) (= (img-applied dec) ao)) (cat "orient-6 decode auto_orient=" (str ao)))
-      (amm-image-free dec)
-      (free-all (list lim))))
-
-  ;; Fills p[i..n) with (i * 7) & 255.
-  (def- fill-ramp7 ((p int) (i i64) (n i64)) -> i64 !ffi
-    (if (fx>= i n) 0 (progn (ffi-write-u8 p i (fxand (fx* i 7) 255)) (fill-ramp7 p (fx+ i 1) n))))
-
-  ;; Thumbnail of a 16x12 orientation-6 JPEG under auto_orient=0/1.
-  (def- test-full-thumb-orient () -> i64 (!io !ffi)
-    (let* ((rgb16 (zalloc 576)) (_ (fill-ramp7 rgb16 0 576)) (o6 (jpeg-ori6 rgb16 576 16 12 90)) (th (img-new)))
-      (thumb-orient o6 th 0)
-      (thumb-orient o6 th 1)
-      (free-all (list rgb16 (at o6 0) th))))
-
-  ;; Checks the additive C entry against the old symbol, including the source byte in the v1 struct.
-  (def- test-full-thumb-preview ((rgb int) (n i64) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let* ((r (enc rgb n w h (pix-rgb) (fmt-jpeg) 85 0))
-           (_ (chk (and (= (at r 0) (e-ok)) (> (at r 2) 2) (<= (at r 2) 65471)) "encode embedded JPEG"))
-           (jpeg (at r 1)) (jn (f64->int (f64 (at r 2)))) (offset (fx+ 68 jn))
-           (head (hex-buf (cat "ffd8ffe10000457869660000"
-                               "49492a000800000001001201030001000000010000001a000000"
-                               "020001020400010000003800000002020400010000000000000000000000") 68))
-           (photo (zalloc (fx+ offset (fx- jn 2))))
-           (size (fx+ offset (fx- jn 2))) (out-n (fx* 3 (fx* w h))) (main (img-new)) (preview (img-new)))
-      (u8! head 4 (fxshr (fx- offset 4) 8))
-      (u8! head 5 (fxand (fx- offset 4) 255))
-      (u32! head 60 jn)
-      (ffi-memcpy photo head 68)
-      (ffi-memcpy (ffi-ptr-add photo 68) jpeg jn)
-      (ffi-memcpy (ffi-ptr-add photo offset) (ffi-ptr-add jpeg 2) (fx- jn 2))
-      (chk (and (= (amm-thumb photo size w h 0 main) (e-ok)) (= (u8@ main 42) 0)) "C thumbnail defaults to main")
-      (chk (and (= (amm-thumb-ex photo size w h 1 0 preview) (e-ok)) (= (u8@ preview 42) 1)
-                (= (img-len main) out-n) (= (img-len preview) out-n) (mem-eq (img-data main) (img-data preview) out-n))
-           "C thumbnail reports embedded source and matching pixels")
-      (amm-image-free main)
-      (amm-image-free preview)
-      (amm-buffer-free jpeg)
-      (free-all (list photo head main preview))))
-
-  ;; Probe, region, and thumbnail groups over a freshly encoded PNG of the test raster (copied before the guard).
-  (def- test-full-probe-region-thumb ((rgb int) (rgba int) (w i64) (h i64)) -> i64 (!io !ffi)
-    (let ((r (enc rgba 128 w h (pix-rgba) (fmt-png) 75 0)))
-      (chk (= (at r 0) (e-ok)) "png encode for probe/region/thumb")
-      (let ((g (guarded-copy (at r 1) (at r 2))))
-        (amm-buffer-free (at r 1))
-        (test-full-probe g (at r 2) w h)
-        (test-full-region g (at r 2) rgba w)
-        (test-full-thumb-contract g (at r 2))
-        (b-guarded-free g (at r 2))
-        (test-full-thumb-orient)
-        (test-full-thumb-preview rgb 96 w h))))
-
-  ;; Metadata groups (the OOM group only in AMM_TESTING builds).
-  (def- test-full-meta ((rgb int) (w i64) (h i64) (testing bool)) -> i64 (!io !ffi)
-    (let ((o6 (jpeg-ori6 rgb 96 w h 85)))
-      (test-full-meta-exif o6)
-      (if testing (test-full-meta-oom o6) 0)
-      (free-all (list (at o6 0)))))
-
-  ;; Writes the 8x4 RGB / RGBA gradient raster at pixel i.
-  (def- raster-step ((rgb int) (rgba int) (w i64) (i i64) (n i64)) -> i64 !ffi
-    (if (fx>= i n)
-      0
-      (let* ((x (fxmod i w)) (y (fx/ i w))
-             (r (fxand (fx* x 31) 255)) (g (fxand (fx* y 63) 255)) (b (fxand (fx* (fx+ x y) 19) 255)))
-        (ffi-write-u8 rgb (fx* i 3) r) (ffi-write-u8 rgb (fx+ (fx* i 3) 1) g) (ffi-write-u8 rgb (fx+ (fx* i 3) 2) b)
-        (ffi-write-u8 rgba (fx* i 4) r) (ffi-write-u8 rgba (fx+ (fx* i 4) 1) g)
-        (ffi-write-u8 rgba (fx+ (fx* i 4) 2) b) (ffi-write-u8 rgba (fx+ (fx* i 4) 3) 255)
-        (raster-step rgb rgba w (fx+ i 1) n))))
+    (rt/enc px n w h pf fmt q lim))
 
   ;; AMM_PROFILE=1 suite over the 8x4 gradient raster.
   (def test-profile-full ((testing bool)) -> i64 (!io !ffi)
-    (let* ((w 8) (h 4) (rgb (zalloc 96)) (rgba (zalloc 128)) (_ (raster-step rgb rgba w 0 32)))
-      (test-full-roundtrips rgb rgba w h)
-      (test-full-output-caps rgb w h)
-      (test-webp-lossless-early-stop)
-      (test-full-orient rgb w h)
-      (test-full-nv21)
-      (test-full-probe-region-thumb rgb rgba w h)
-      (test-full-meta rgb w h testing)
-      (free-all (list rgb rgba))))
+    (suite/test-profile-full testing))
 
   ;; AMM_PROFILE >= 1 post-shutdown checks: meta_free after shutdown, unknown format, and bad NV21 stride.
   (def post-shutdown-full ((psm int)) -> i64 (!io !ffi)
-    (let ((nvd (zalloc 6)) (rgbad (zalloc 16)))
-      (amm-meta-free psm)
-      (chk (and (= (ptr@ psm 24) 0) (= (u32@ psm 0) 56)) "post-shutdown meta_free")
-      (enc-expect (enc 0 0 1 1 (pix-rgb) 99 75 0) (e-unsup) 0 "post-shutdown unknown format")
-      (chk (= (amm-nv21 nvd 6 16 16 1 16 8 8 0 1 rgbad 1) (e-arg)) "post-shutdown nv21 bad stride")
-      (free-all (list nvd rgbad psm))))
+    (suite/post-shutdown-full psm))
 
   ;; AMM_PROFILE >= 1: metadata extracted before shutdown stays owned by the caller.
   (def pre-shutdown-meta () -> int (!io !ffi)
-    (let* ((psm (meta-new)) (px (hex-buf "0a141e28323c46505a646e78" 12)) (o6 (jpeg-ori6 px 12 2 2 85)))
-      (chk (and (= (amm-meta (at o6 0) (at o6 1) psm) (e-ok)) (not (= (ptr@ psm 24) 0)) (= (u64@ psm 32) 26))
-           "pre-shutdown meta")
-      (free-all (list px (at o6 0)))
-      psm)))
+    (suite/pre-shutdown-meta)))

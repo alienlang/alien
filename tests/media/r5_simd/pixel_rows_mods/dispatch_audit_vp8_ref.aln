@@ -1,0 +1,79 @@
+;;; tests/media/r5_simd/pixel_rows_mods/dispatch_audit_vp8_ref.aln -- Slow DC Huffman table and scalar VP8 reference checks.
+
+(module r5_simd.pixel_rows_mods.dispatch_audit_vp8_ref
+  (export mk-w21-dc-slow-tab chk-vp8-near-w chk-vp8-near-edge)
+  (import media_simd_helpers :as simd)
+  (import r5_simd.common :only (chk))
+
+  ;; Fills 12 canonical huffval bytes into both DC slow tables (offsets 8320 and 8832).
+  (def- fill-w21-dc-vals ((k i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx>= k 12) dst
+      (fill-w21-dc-vals (fx+ k 1) (u8-vec-set (u8-vec-set dst (fx+ 8320 k) k) (fx+ 8832 k) k))))
+
+  ;; Builds minimal 9216-byte flt=19 mode=3 DC table with 12 canonical 11-bit codes (sym 0..11) for slow-path testing.
+  (def mk-w21-dc-slow-tab ((i i64) (dst !u8-vec)) -> !u8-vec
+    (cond
+      ((fx>= i 16) (fill-w21-dc-vals 0 dst))
+      ((fx= i 10)
+       (mk-w21-dc-slow-tab 11 (u8-vec-set-u32 (u8-vec-set-u32 dst 8232 12) 8744 12)))
+      (t
+       (let ((o0 (fx+ 8192 (fxshl i 2)))
+             (o1 (fx+ 8704 (fxshl i 2))))
+         (mk-w21-dc-slow-tab (fx+ i 1) (u8-vec-set-u32 (u8-vec-set-u32 dst o0 4294967295) o1 4294967295))))))
+
+  ;; Independent scalar VP8YuvToRgb_C nearest reference for Wave 45 flt=10 bpp=15 no_fancy=1 verification (exact BT.601).
+  (def- ref-vp8-near-row ((y-pl u8-vec) (uv-scr u8-vec) (y-st i64) (uv-st i64) (w i64) (r i64) (x i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= x w)
+      out
+      (let* ((y (u8-vec-ref y-pl (fx+ (fx* r y-st) x)))
+             (cx (fxshr x 1))
+             (cy (fxshr r 1))
+             (u (u8-vec-ref uv-scr (fx+ (fx* (fx+ 1 cy) uv-st) cx)))
+             (v (u8-vec-ref uv-scr (fx+ (fx* (fx+ 11 cy) uv-st) cx)))
+             (ym (fxshr (fx* y 19077) 8))
+             (r0 (fxshr (fx+ (fx+ ym (fxshr (fx* v 26149) 8)) -14234) 6))
+             (g0 (fxshr (fx+ (fx- (fx- ym (fxshr (fx* u 6419) 8)) (fxshr (fx* v 13320) 8)) 8708) 6))
+             (b0 (fxshr (fx+ (fx+ ym (fxshr (fx* u 33050) 8)) -17685) 6))
+             (rc
+               (cond
+                 ((fx< r0 0) 0)
+                 ((fx> r0 255) 255)
+                 (t r0)))
+             (gc
+               (cond
+                 ((fx< g0 0) 0)
+                 ((fx> g0 255) 255)
+                 (t g0)))
+             (bc
+               (cond
+                 ((fx< b0 0) 0)
+                 ((fx> b0 255) 255)
+                 (t b0)))
+             (o (fxshl (fx+ (fx* r w) x) 2))
+             ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out o rc) (fx+ o 1) gc) (fx+ o 2) bc) (fx+ o 3) 255)))
+        (ref-vp8-near-row y-pl uv-scr y-st uv-st w r (fx+ x 1) o1))))
+
+  ;; Checks Wave 45 flt=10 bpp=15 no_fancy=1 (bit 18, dmode=3) bit-exact against scalar VP8YuvToRgb_C for width w (2 rows).
+  (def chk-vp8-near-w ((w i64) (seed i64)) -> i64
+    (let* ((yst (if (fx> w 48) w 48)) (uvst (if (fx> w 48) (fxshr (fx+ w 1) 1) 24))
+           (yp (simd/make-rand-u8 (fx* 2 yst) seed))
+           (uv (simd/make-rand-u8 (fx* 20 uvst) (fx+ seed 13)))
+           (meta (fxor (fxshl 2 8) (fxor 262144 (fxshl yst 24))))
+           (got (u8-vec-png-unfilter-row 10 15 (u8-vec-make (fxshl (fx* 2 w) 2) 0) 0 yp meta uv uvst w))
+           ((ref0 !u8-vec) (ref-vp8-near-row yp uv yst uvst w 0 0 (u8-vec-make (fxshl (fx* 2 w) 2) 0)))
+           (ref (ref-vp8-near-row yp uv yst uvst w 1 0 ref0)))
+      (chk (equal (simd/u8->str got) (simd/u8->str ref)) "flt10 bpp15 no_fancy exact RGB+A parity")))
+
+  ;; Checks Wave 45 flt=10 bpp=15 tight-stride unaligned-doff canary preservation for odd widths.
+  (def chk-vp8-near-edge ((w i64) (seed i64)) -> i64
+    (let* ((uvst (fxshr (fx+ w 1) 1))
+           (yp (simd/make-rand-u8 (fx* 19 w) seed))
+           (uv (simd/make-rand-u8 (fx* 20 uvst) (fx+ seed 29)))
+           (meta (fxor 1 (fxor (fxshl 3 8) (fxor 262144 (fxshl w 24)))))
+           (dlen (fx+ 3 (fx+ (fxshl (fx* 3 w) 2) 5)))
+           (got (u8-vec-png-unfilter-row 10 15 (u8-vec-make dlen 165) 3 yp meta uv uvst w))
+           (ok-pre (and (fx= (u8-vec-ref got 0) 165) (fx= (u8-vec-ref got 2) 165)))
+           (ok-post (and (fx= (u8-vec-ref got (fx- dlen 5)) 165) (fx= (u8-vec-ref got (fx- dlen 1)) 165))))
+      (chk (and ok-pre ok-post (fx= (u8-vec-ref got 6) 255)) "flt10 bpp15 tight-stride canary")))
+
+)
