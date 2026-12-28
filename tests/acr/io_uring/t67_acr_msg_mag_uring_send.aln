@@ -107,13 +107,16 @@
       (send dst (list 'b i "t67-burst-payload-0123456789"))
       (burst-to dst (fx+ i 1) n))))
 
-;; Drain n burst messages from main's mailbox and return their sequence sum.
-(def- drain-burst ((i i64) (n i64) (acc i64)) -> i64 !actors
+;; Drain n burst messages from main's mailbox and return (pair sequence-sum peak-pool-nodes). The pool
+;; is sampled while the drain is still freeing nodes into it, because the idle trim can take it back to
+;; the warm floor before a sample taken after the drain, if main is paused in between.
+(def- drain-burst ((i i64) (n i64) (acc i64) (peak i64)) -> (pair i64 i64) (!io !actors)
   (if (fx>= i n)
-    acc
-    (let ((r (recv-timeout 30000)))
-      (assert-ok "burst drain timeout" (pairp r))
-      (drain-burst (fx+ i 1) n (fx+ acc (nth 1 (cdr r)))))))
+    (cons acc peak)
+    (let* ((r (recv-timeout 30000))
+           (_ok (assert-ok "burst drain timeout" (pairp r)))
+           (seen (if (or (fx= (fxmod (fx+ i 1) 128) 0) (fx= (fx+ i 1) n)) (uring-stat 42) 0)))
+      (drain-burst (fx+ i 1) n (fx+ acc (nth 1 (cdr r))) (if (fx> seen peak) seen peak)))))
 
 ;; Idle in 100 ms steps until the global pool is within the 256-node warm floor or tries run out.
 (def- await-trim ((tries i64)) -> i64 (!io !actors)
@@ -128,12 +131,13 @@
          (n 500)
          (_s (progn (spawn burst-to (list me 0 n)) (spawn burst-to (list me 0 n))
                     (spawn burst-to (list me 0 n)) (spawn burst-to (list me 0 n))))
-         (sum (drain-burst 0 (fx* 4 n) 0))
-         (c0 (uring-stat 42))
+         (drained (drain-burst 0 (fx* 4 n) 0 0))
+         (sum (car drained))
+         (c0 (cdr drained))
          (t0 (sys-time-ns))
          (_nap (recv-timeout 60))
-         (short-ms (elapsed-ms t0))
          (c1 (uring-stat 42))
+         (short-ms (elapsed-ms t0))
          (c2 (await-trim 30))
          (trim-ms (elapsed-ms t0)))
     (assert-ok "burst checksum" (fx= sum (fx* 4 (fx/ (fx* n (fx- n 1)) 2))))
