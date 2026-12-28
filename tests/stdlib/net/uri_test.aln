@@ -258,15 +258,44 @@
   (cond ((fx= n 0) out) ((fx= n 1) (cat out piece))
         (t (repeat (cat piece piece) (fxshr n 1) (if (fx= (fxand n 1) 1) (cat out piece) out)))))
 
+;; Put a slash in each lane of the first four words of a 128-byte component.
+(def- component-scan-offset-tests ((pad str) (i i64) (f (list str))) -> (list str)
+  (if (fx= i 32) f
+    (let ((prefix (sub pad 0 i)) (suffix (sub pad (fx+ i 1) (len pad))))
+      (component-scan-offset-tests pad (fx+ i 1)
+        (check (cat "component slash at byte " (str i))
+          (text? (u/uri-encode-component (cat prefix "/" suffix)) (cat prefix "%2F" suffix))
+          f)))))
+
+;; Encode every byte at every offset of pad, whose other bytes are all unreserved.
+(def- component-byte-tests ((pad str) (b i64) (i i64) (f (list str))) -> (list str)
+  (cond
+    ((fx= b 256) f)
+    ((fx= i (len pad)) (component-byte-tests pad (fx+ b 1) 0 f))
+    (t (let* ((prefix (sub pad 0 i)) (suffix (sub pad (fx+ i 1) (len pad))) (hx "0123456789ABCDEF")
+              (got (u/uri-encode-component (cat prefix (bytes-byte b) suffix)))
+              (plain (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                       (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
+              (piece (if plain (bytes-byte b) (cat "%" (sub hx (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub hx (fxand b 15) (fx+ (fxand b 15) 1))))))
+         (component-byte-tests pad b (fx+ i 1)
+           (check (cat "component byte " (str b) " at " (str i) " of " (str (len pad)))
+             (if (fx= b 0) (err? got) (text? got (cat prefix piece suffix))) f))))))
+
 ;; Build a composite with no emitted bytes; repeated visits must still have a bounded cost.
 (def- undefined-items ((n i64) (out (list (? str)))) -> (list (? str))
   (if (fx= n 0) out (undefined-items (fx- n 1) (cons nil out))))
 
 ;; Boundary checks include an exact limit and overflow across several individually valid values.
 (def- cap-tests ((f (list str))) -> (list str)
-  (let* ((max-text (repeat "a" 65536 "")) (big (cat max-text "x")) (pct-triples (repeat "/" 21846 "")))
+  (let* ((max-text (repeat "a" 65536 "")) (big (cat max-text "x")) (pct-triples (repeat "/" 21846 ""))
+         (prefix (repeat "aBc01234" 20 "")))
     (->> f
       (check "exact component ceiling" (text? (u/uri-encode-component max-text) max-text))
+      (check "UUID component" (let ((id "550e8400-e29b-41d4-a716-446655440000")) (text? (u/uri-encode-component id) id)))
+      (check "component scanner resumes at a non-alphanumeric byte"
+        (and (text? (u/uri-encode-component (cat prefix "-._~/")) (cat prefix "-._~%2F"))
+             (text? (u/uri-encode-component (cat prefix (bytes-byte 225))) (cat prefix "%E1"))
+             (err? (u/uri-encode-component (cat prefix (bytes-byte 0))))))
       (check "URI input ceiling" (err? (u/uri-parse big)))
       (check "decode input ceiling" (err? (u/uri-decode-component big)))
       (check "component exact expansion ceiling" (err? (u/uri-encode-component pct-triples)))
@@ -492,5 +521,9 @@
        "hello" "Hello World!" "half" "50%" "var" "value" "who" "fred" "base" "http://example.com/home/"
        "path" "/foo/bar" "list" '("red" "green" "blue") "keys" (map "semi" ";" "dot" "." "comma" ",")
        "v" "6" "x" "1024" "y" "768" "empty" "" "empty_keys" (map) "undef" nil) 0)
-                    uri-tests dynamic-tests cap-tests review-tests span-resolve-tests query-reencode-tests)))
+                    uri-tests dynamic-tests cap-tests (component-scan-offset-tests (repeat "aBc01234" 16 "") 0)
+                    (component-byte-tests "a-_.~Z9" 0 0) (component-byte-tests "a-_.~Z90" 0 0)
+                    ;; Two words, then a tail that reloads the last 8 bytes.
+                    (component-byte-tests "550e8400-e2_b.4~4" 0 0)
+                    review-tests span-resolve-tests query-reencode-tests)))
     (if (null failures) "ALL_TESTS_PASSED" (cat "URI FAIL: " (format-sexp (reverse failures))))))
