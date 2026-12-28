@@ -1,0 +1,79 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; New coverage of os.calendar, os.time and audio_rt.sched, not cron/datetime/template/cli
+;;; which existing Win64 suites already cover. Three focused pure-Alien programs assert
+;;; independent Python calendar/datetime/struct and integer-model vectors before printing
+;;; actual values. Every refusal frame changes only its named rule; capacity edges are N/N+1.
+;;; The landed harness owns bounds, compiler sharing, exact DLL validation, private Wine
+;;; prefixes, fail-closed --no-skip and cleanup. All four builds reject transcript tampering.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_sched_time_fmt_parity_test.aln --no-skip
+
+(import mt_test_helpers :only (tally3-check))
+(import win64_parity_harness :as h)
+
+;; Largest import graph first; no hardcoded compiler concurrency.
+(def- programs () -> (list str) (list "scheduler" "clock" "calendar"))
+
+;; Only these three files are entry points; w.aln is a shared assertion helper.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_sched_time_fmt_parity")
+
+;; Disjoint command logs and single-worker pools; no caller-owned cache is required.
+(def- compile-jobs ((env h/Env) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) 100 (h/file-of env b ".cc")
+              (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" (fixtures) (h/build-opt b)
+                            "--file" (cat (fixtures) "/" (h/build-name b) ".aln"))
+                (if (h/build-win b) (list "--target" "win64" "--out-obj" (h/file-of env b ".obj"))
+                  (list "--bin" (h/file-of env b ".exe")))))
+        (compile-jobs env (cdr bs))))))
+
+;; Adapt bounded results to the landed check-compiled shape.
+(def- compiled ((bs (list h/Build)) (rs (list h/Run))) -> (list any)
+  (if (null bs) nil
+    (let ((b (car bs)) (r (car rs)))
+      (cons (vec (h/label b) (at r 0) (at r 1) (at r 2)) (compiled (cdr bs) (cdr rs))))))
+
+;; Serial execution prevents competing initialization of a private Wine prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Every build rejects all five harness mutations, including CRLF and loss of completion.
+(def- checked ((st (list i64)) (b h/Build) (r h/Run) (want str)) -> (list i64) !io
+  (let* ((ok (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same? want (at r 1))))
+         (st1 (h/check-run st (cat (h/label b) " runs") r))
+         (st2 (tally3-check st1 (cat (h/label b) " gives byte-identical complete output") ok)))
+    (tally3-check st2 (cat (h/label b) " refuses all transcript tampering")
+      (and ok (h/tampering-refused? (at r 1))))))
+
+;; Only successful, complete, independently asserted Linux O1 transcripts become references.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (r (car rs)) (text (at r 1))
+           (ok (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same? text text))))
+      (references (checked st b r text) (cdr bs) (cdr rs) (if ok (put out (h/title b) text) out)))))
+
+;; Compare every other target/optimization tuple to the checked reference of its program.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (compare (checked st (car bs) (car rs) (get-or refs (h/title (car bs)) "")) (cdr bs) (cdr rs) refs)))
+
+;; Build each tuple once through run-files with harness-standard compiler sharing.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t))) (all (append l1 l2 wins))
+         (st1 (h/check-compiled (list 0 0 0) env all (compiled all (h/run-files env (h/compilers) (compile-jobs env all)))))
+         (ref (references st1 l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+         (st2 (compare (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (compare st3 wins (h/run-files env 1 (jobs env wins (h/wine-vars env tools) (list (h/tools-runner tools)))) (cdr ref)))))))
+
+;; Standard suite budget and strict tool preflight come from the landed harness.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_sched_time_fmt_parity" (cdr (sys-argv)) 520 suite))
