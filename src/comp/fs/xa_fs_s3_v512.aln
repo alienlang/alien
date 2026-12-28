@@ -790,27 +790,24 @@
 ;; MIR name of the private probe leaf.
 (def xa-s3-v512-probe-nm () "xa_cpu_x64_probe")
 
-;; True when expression `e` (or a binding pair `((x (cpu-has-avx512)))`) contains a zero-arg CPU check call.
-(def- xa-v5-has-chk-expr-p (e)
+;; True when any expression along spine `xs` (or saved outer spines `st`) contains a zero-arg CPU check call.
+(def- xa-v5-has-chk-wl-p (xs st)
   (cond
-    ((not (pairp e)) nil)
-    ((and (null (cdr e)) (symbolp (car e)) (let ((id (xa-v5-id (car e)))) (or (fx= id 96) (fx= id 97)))) t)
-    ((and (pairp (car e)) (xa-v5-has-chk-expr-p (car e))) t)
-    (t (xa-v5-has-chk-list-p (cdr e)))))
-
-;; True when any element in expression list `xs` contains a CPU check call.
-(def- xa-v5-has-chk-list-p (xs)
-  (cond
-    ((not (pairp xs)) nil)
-    ((xa-v5-has-chk-expr-p (car xs)) t)
-    (t (xa-v5-has-chk-list-p (cdr xs)))))
+    ((pairp xs)
+     (let ((e (car xs)))
+       (cond
+         ((not (pairp e)) (xa-v5-has-chk-wl-p (cdr xs) st))
+         ((and (null (cdr e)) (symbolp (car e)) (let ((id (xa-v5-id (car e)))) (or (fx= id 96) (fx= id 97)))) t)
+         (t (xa-v5-has-chk-wl-p e (cons (cdr xs) st))))))
+    ((null st) nil)
+    (t (xa-v5-has-chk-wl-p (car st) (cdr st)))))
 
 ;; True when any `def`/`def-` body in source `forms` calls a CPU check (ignoring parameter lists and non-call headers).
 (def- xa-v5-has-chk-p (forms)
   (if (null forms) nil
     (let ((f (car forms)))
       (if (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (fx>= (xa-list-len f) 6)
-               (xa-v5-has-chk-list-p (cdr (cdr (cdr (cdr (cdr f)))))))
+               (xa-v5-has-chk-wl-p (cdr (cdr (cdr (cdr (cdr f))))) nil))
         t
         (xa-v5-has-chk-p (cdr forms))))))
 
