@@ -1,0 +1,291 @@
+;;; check_vlm_ffi.aln -- Live whitebox driver for the compiled vlm_ffi.aln library object.
+;;;
+;;; run_vlm_host_gates.aln links this standalone program against the separate --lib object built
+;;; from check_vlm_ffi_drv.aln (which wraps ext/ml/vlm/vlm_ffi.aln) and against the mock-engine
+;;; libalien_vlm_cuda.so. Every drv_* call below therefore crosses the real export-c trampoline
+;;; of that library object, the driver checks alien_last_error() after each one, and the engine
+;;; calls land in the shared library through the same vlm_* symbols a C program would use.
+;;;
+;;; Linker --wrap interposers count the vlm_smart_resize and vlm_seq_alloc calls the library
+;;; object makes, so a rejected input that still reached the engine would show up here. A second
+;;; binary also wraps malloc and takes the "oom" argument. Only that binary runs the allocation
+;;; failure cases, which fail the first and then the second 8-byte malloc of each resize wrapper.
+;;; The counters live in environment variables because Alien has no mutable globals and the
+;;; interposers run on calls that come back from the library object. The lifecycle calls use
+;;; linker aliases (--defsym) because the compiler reserves the alien_* names for the object it
+;;; is building, while the aliases still land on the library object's real alien_lib_init and
+;;; alien_last_error.
+;;;
+;;; The coverage has edges worth naming. This driver, the library object and the Pure-Alien engine
+;;; carry no C sanitizer instrumentation, and neither do the Pure-Alien CUDA mocks, so only the runtimes
+;;; the runner links in can see anything. AddressSanitizer intercepts malloc, free and memset
+;;; wherever the call comes from, which is why the struct buffers below take their exact sizes:
+;;; the engine clears VlmDeviceCaps and VlmError through libc memset, so a clear that ran long
+;;; would hit a heap redzone, and leak detection still accounts for every buffer. A plain Alien
+;;; field store past either end wouldn't be seen, though, and UndefinedBehaviorSanitizer has no
+;;; emitted checks in this binary at all. The Alien caller also can't vouch for callee-saved
+;;; registers. It keeps no sentinels live across these calls, and the compiler reloads its root
+;;; registers after any call that can re-enter Alien, so a trampoline that clobbered a C caller's
+;;; saved registers could go unnoticed here. The C driver this replaces never planted sentinels
+;;; either, so what went away is incidental coverage that depended on what that compiler happened
+;;; to keep in registers, not a check anyone wrote.
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c lib-init "vlm_chk_lib_init" () -> i32)
+(extern-c last-error "vlm_chk_last_error" () -> c-ptr)
+(extern-c drv-alloc-buf "drv_alloc_buf" ((n i64)) -> i64)
+(extern-c drv-free-buf "drv_free_buf" ((p i64)) -> i64)
+(extern-c drv-smart-resize-h "drv_smart_resize_h" ((h i64) (w i64) (mn i64) (mx i64)) -> i64)
+(extern-c drv-smart-resize-w "drv_smart_resize_w" ((h i64) (w i64) (mn i64) (mx i64)) -> i64)
+(extern-c drv-query-caps "drv_query_caps" ((dev i64) (caps i64) (err i64)) -> i64)
+(extern-c drv-engine-create "drv_engine_create" ((dev i64) (cfg i64) (plan i64) (out i64) (err i64)) -> i64)
+(extern-c drv-engine-destroy "drv_engine_destroy" ((eng i64)) -> i64)
+(extern-c drv-load-model-dir "drv_load_model_dir" ((eng i64) (dir c-str) (err i64)) -> i64)
+(extern-c drv-seq-alloc "drv_seq_alloc" ((eng i64) (slots i64) (seed i64) (out i64) (err i64)) -> i64)
+(extern-c drv-seq-free "drv_seq_free" ((eng i64) (handle i64) (err i64)) -> i64)
+(extern-c drv-encode-images "drv_encode_images" ((eng i64) (req i64) (man i64) (err i64)) -> i64)
+(extern-c drv-prefill "drv_prefill" ((eng i64) (req i64) (err i64)) -> i64)
+(extern-c drv-decode "drv_decode" ((eng i64) (req i64) (err i64)) -> i64)
+(extern-c real-smart-resize "__real_vlm_smart_resize"
+          ((h u32) (w u32) (mn u32) (mx u32) (ho c-ptr) (wo c-ptr)) -> i32)
+(extern-c real-seq-alloc "__real_vlm_seq_alloc"
+          ((eng c-ptr) (slots u32) (seed u64) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c real-malloc "__real_malloc" ((n u64)) -> c-ptr)
+
+;; VLM_OK and VLM_ERR_INVALID_ARG from ext/ml/vlm/alien_vlm_cuda.h. The runner pins both enum
+;; lines, both structs this driver allocates, and every generated drv_* prototype from the start
+;; of its line before it links anything, so a header change stops the gate instead of drifting
+;; past this driver.
+(defmacro vlm-ok () 0)
+(defmacro vlm-err-invalid-arg () -1)
+;; VlmDeviceCaps holds device_id first and cc_major second, each an int32.
+(defmacro caps-cc-major-off () 4)
+;; Exactly sizeof(VlmDeviceCaps) and sizeof(VlmError). The driver deliberately asks for no slack,
+;; so the heap redzone starts where each struct ends and AddressSanitizer catches an intercepted
+;; memset that clears even a byte too many. The runner pins both structs whole, so these sizes
+;; can't drift away from the header without stopping the gate.
+(defmacro caps-bytes () 48)
+(defmacro err-bytes () 200)
+
+;; Read one counter. The driver clears all six first, and unset still reads as zero.
+(def- state ((name str)) -> i64 !ffi
+  (int (or (ffi-read-cstr (c-getenv name) 16) "0")))
+
+;; Store one counter for the driver and the interposers to share.
+(def- state! ((name str) (v i64)) -> i64 !ffi
+  (progn (c-setenv name (str v) 1) v))
+
+;; Add one to a counter and return the new value.
+(def- bump ((name str)) -> i64 !ffi
+  (state! name (fx+ (state name) 1)))
+
+;; Clear every counter before anything else runs. The environment belongs to whoever launched
+;; the gate, so inherited values could otherwise inflate the check total, invent a failure, or
+;; arm the malloc interposer during library initialization.
+(def- reset-state () -> i64 !ffi
+  (state! "VLM_CHK_CHECKS" 0)
+  (state! "VLM_CHK_FAILS" 0)
+  (state! "VLM_CHK_SR_CALLS" 0)
+  (state! "VLM_CHK_SA_CALLS" 0)
+  (state! "VLM_CHK_FAIL_MALLOC8_AT" 0)
+  (state! "VLM_CHK_MALLOC8_SEEN" 0))
+
+;; Count one engine resize call, then pass it through unchanged.
+(def- wrap-smart-resize ((h i64) (w i64) (mn i64) (mx i64) (ho int) (wo int)) -> i64 !ffi
+  (bump "VLM_CHK_SR_CALLS")
+  (real-smart-resize h w mn mx ho wo))
+
+;; Count one engine sequence allocation, then pass it through unchanged.
+(def- wrap-seq-alloc ((eng int) (slots i64) (seed int) (out int) (err int)) -> i64 !ffi
+  (bump "VLM_CHK_SA_CALLS")
+  (real-seq-alloc eng slots seed out err))
+
+;; Fail exactly the armed 8-byte malloc and serve every other request normally. The ordinary
+;; binary does not wrap malloc at all, so nothing here can disturb its sanitizer accounting.
+(def- wrap-malloc ((n int)) -> int !ffi
+  (let ((at (state "VLM_CHK_FAIL_MALLOC8_AT")))
+    (if (and (fx> at 0) (= n 8))
+      (if (fx= (bump "VLM_CHK_MALLOC8_SEEN") at) 0 (real-malloc n))
+      (real-malloc n))))
+
+(export-c "vlm_chk_wrap_vlm_smart_resize" wrap-smart-resize
+          ((h u32) (w u32) (mn u32) (mx u32) (ho c-ptr) (wo c-ptr)) -> i32)
+(export-c "vlm_chk_wrap_vlm_seq_alloc" wrap-seq-alloc
+          ((eng c-ptr) (slots u32) (seed u64) (out c-ptr) (err c-ptr)) -> i32)
+(export-c "vlm_chk_wrap_malloc" wrap-malloc ((n u64)) -> c-ptr)
+
+;; One check that the library recorded no error for the call that just returned.
+(def- check-no-err ((name str)) -> i64 (!io !ffi)
+  (bump "VLM_CHK_CHECKS")
+  (let ((e (last-error)))
+    (if (= e 0)
+      0
+      (progn
+        (print-err (cat "[FAIL] ffi " name ": unexpected alien_last_error='"
+                        (or (ffi-read-cstr e 256) "?") "'"))
+        (bump "VLM_CHK_FAILS")
+        1))))
+
+;; One equality check plus the no-error check that follows every library call.
+(def- expect-eq ((name str) (got i64) (want i64)) -> i64 (!io !ffi)
+  (bump "VLM_CHK_CHECKS")
+  (if (fx= got want)
+    nil
+    (progn
+      (print-err (cat "[FAIL] ffi " name ": got=" (str got) " want=" (str want)))
+      (bump "VLM_CHK_FAILS")))
+  (check-no-err name))
+
+;; Non-positive sizes fail closed, and freeing NULL or a negative pointer stays safe.
+(def- check-alloc () -> i64 (!io !ffi)
+  (expect-eq "alloc_0" (drv-alloc-buf 0) 0)
+  (expect-eq "alloc_neg" (drv-alloc-buf -1) 0)
+  (let ((p (drv-alloc-buf 64)))
+    (bump "VLM_CHK_CHECKS")
+    (if (fx> p 0)
+      nil
+      (progn (print-err (cat "[FAIL] ffi alloc_64 returned " (str p))) (bump "VLM_CHK_FAILS")))
+    (check-no-err "alloc_64")
+    (expect-eq "free_ok" (drv-free-buf p) 0))
+  (expect-eq "free_null" (drv-free-buf 0) 0)
+  (expect-eq "free_neg" (drv-free-buf -7) 0))
+
+;; Valid resizes reach the engine twice. Zero, negative and over-u32 inputs reach it never.
+(def- check-resize () -> i64 (!io !ffi)
+  (state! "VLM_CHK_SR_CALLS" 0)
+  (expect-eq "sr_h_19" (drv-smart-resize-h 19 19 3136 12845056) 84)
+  (expect-eq "sr_w_19" (drv-smart-resize-w 19 19 3136 12845056) 84)
+  (expect-eq "sr_calls_valid" (state "VLM_CHK_SR_CALLS") 2)
+  (state! "VLM_CHK_SR_CALLS" 0)
+  (expect-eq "sr_h_zero_h" (drv-smart-resize-h 0 19 3136 12845056) -1)
+  (expect-eq "sr_h_zero_w" (drv-smart-resize-h 19 0 3136 12845056) -1)
+  (expect-eq "sr_h_zero_min" (drv-smart-resize-h 19 19 0 12845056) -1)
+  (expect-eq "sr_h_zero_max" (drv-smart-resize-h 19 19 3136 0) -1)
+  (expect-eq "sr_h_neg" (drv-smart-resize-h -5 19 3136 12845056) -1)
+  (expect-eq "sr_h_hi32" (drv-smart-resize-h 4294967296 19 3136 12845056) -1)
+  (expect-eq "sr_w_zero_w" (drv-smart-resize-w 19 0 3136 12845056) -1)
+  (expect-eq "sr_w_neg" (drv-smart-resize-w 19 -5 3136 12845056) -1)
+  (expect-eq "sr_w_hi32" (drv-smart-resize-w 19 4294967296 3136 12845056) -1)
+  (expect-eq "sr_calls_rejected_0" (state "VLM_CHK_SR_CALLS") 0))
+
+;; Run one resize wrapper with the nth 8-byte malloc failing, then disarm before checking.
+;; Disarming first keeps the driver's own bookkeeping out of the allocation count.
+(def- resize-oom ((height-p bool) (at i64)) -> i64 !ffi
+  (state! "VLM_CHK_MALLOC8_SEEN" 0)
+  (state! "VLM_CHK_FAIL_MALLOC8_AT" at)
+  (let ((rc (if height-p
+              (drv-smart-resize-h 19 19 3136 12845056)
+              (drv-smart-resize-w 19 19 3136 12845056))))
+    (state! "VLM_CHK_FAIL_MALLOC8_AT" 0)
+    rc))
+
+;; Both buffers of both wrappers get a failure. Neither wrapper may call the engine or leak
+;; the buffer that did arrive, and leak detection in the ordinary binary covers the same code.
+(def- check-resize-oom () -> i64 (!io !ffi)
+  (state! "VLM_CHK_SR_CALLS" 0)
+  (expect-eq "sr_h_oom1" (resize-oom t 1) -1)
+  (expect-eq "sr_h_oom2" (resize-oom t 2) -1)
+  (expect-eq "sr_w_oom1" (resize-oom nil 1) -1)
+  (expect-eq "sr_w_oom2" (resize-oom nil 2) -1)
+  (expect-eq "sr_oom_no_c_call" (state "VLM_CHK_SR_CALLS") 0))
+
+;; A live capability query, then i32 range and negative-pointer rejection for caps and create.
+(def- check-caps-create ((caps i64) (err i64)) -> i64 (!io !ffi)
+  (expect-eq "query_caps_ok" (drv-query-caps 0 caps err) (vlm-ok))
+  (expect-eq "query_caps_cc" (ffi-read-i32 caps (caps-cc-major-off)) 8)
+  (expect-eq "query_caps_hi31" (drv-query-caps 2147483648 caps err) -1)
+  (expect-eq "query_caps_lo31" (drv-query-caps -2147483649 caps err) -1)
+  (expect-eq "query_caps_neg_ptr" (drv-query-caps 0 -1 err) -1)
+  (expect-eq "query_caps_neg_err" (drv-query-caps 0 0 -1) -1)
+  (expect-eq "create_null_cfg" (drv-engine-create 0 0 0 0 err) (vlm-err-invalid-arg))
+  (expect-eq "create_hi31" (drv-engine-create 2147483648 0 0 0 0) -1)
+  (expect-eq "create_lo31" (drv-engine-create -2147483649 0 0 0 0) -1)
+  (expect-eq "create_neg_ptr" (drv-engine-create 0 -1 0 0 0) -1)
+  (expect-eq "create_neg_plan" (drv-engine-create 0 0 -1 0 0) -1)
+  (expect-eq "create_neg_out" (drv-engine-create 0 0 0 -1 0) -1)
+  (expect-eq "create_neg_err" (drv-engine-create 0 0 0 0 -1) -1))
+
+;; Destroy tolerates NULL and a negative handle. Model loading rejects negative pointers.
+(def- check-destroy-load ((err i64)) -> i64 (!io !ffi)
+  (expect-eq "destroy_null" (drv-engine-destroy 0) 0)
+  (expect-eq "destroy_neg" (drv-engine-destroy -3) 0)
+  (expect-eq "load_dir_null" (drv-load-model-dir 0 "/nonexistent" err) (vlm-err-invalid-arg))
+  (expect-eq "load_dir_neg" (drv-load-model-dir -1 "/nonexistent" 0) -1)
+  (expect-eq "load_dir_neg_err" (drv-load-model-dir 0 "/nonexistent" -1) -1))
+
+;; Bad slot counts, negative seeds and negative pointers never reach the engine. A live call
+;; and a zero seed each reach it exactly once.
+(def- check-seq-alloc ((err i64)) -> i64 (!io !ffi)
+  (state! "VLM_CHK_SA_CALLS" 0)
+  (expect-eq "seq_alloc_slots0" (drv-seq-alloc 0 0 1 0 err) -1)
+  (expect-eq "seq_alloc_slots_neg" (drv-seq-alloc 0 -1 1 0 err) -1)
+  (expect-eq "seq_alloc_slots_hi32" (drv-seq-alloc 0 4294967296 1 0 err) -1)
+  (expect-eq "seq_alloc_seed_neg" (drv-seq-alloc 0 16 -1 0 err) -1)
+  (expect-eq "seq_alloc_seed_neg2" (drv-seq-alloc 0 16 -987654321 0 err) -1)
+  (expect-eq "seq_alloc_neg_ptr" (drv-seq-alloc -1 16 1 0 0) -1)
+  (expect-eq "seq_alloc_neg_out" (drv-seq-alloc 0 16 1 -1 0) -1)
+  (expect-eq "seq_alloc_neg_err" (drv-seq-alloc 0 16 1 0 -1) -1)
+  (expect-eq "seq_alloc_rejected_0_calls" (state "VLM_CHK_SA_CALLS") 0)
+  (expect-eq "seq_alloc_live_null_eng" (drv-seq-alloc 0 16 42 0 err) (vlm-err-invalid-arg))
+  (expect-eq "seq_alloc_live_1_call" (state "VLM_CHK_SA_CALLS") 1)
+  (state! "VLM_CHK_SA_CALLS" 0)
+  (expect-eq "seq_alloc_seed0_live" (drv-seq-alloc 0 16 0 0 err) (vlm-err-invalid-arg))
+  (expect-eq "seq_alloc_seed0_1_call" (state "VLM_CHK_SA_CALLS") 1))
+
+;; The remaining wrappers each make one live NULL-engine call, then reject every negative
+;; pointer position they own.
+(def- check-rest ((err i64)) -> i64 (!io !ffi)
+  (expect-eq "seq_free_null" (drv-seq-free 0 0 err) (vlm-err-invalid-arg))
+  (expect-eq "seq_free_neg" (drv-seq-free -1 0 0) -1)
+  (expect-eq "seq_free_neg_handle" (drv-seq-free 0 -1 0) -1)
+  (expect-eq "seq_free_neg_err" (drv-seq-free 0 0 -1) -1)
+  (expect-eq "encode_null" (drv-encode-images 0 0 0 err) (vlm-err-invalid-arg))
+  (expect-eq "encode_neg" (drv-encode-images -1 0 0 0) -1)
+  (expect-eq "encode_neg_req" (drv-encode-images 0 -1 0 0) -1)
+  (expect-eq "encode_neg_man" (drv-encode-images 0 0 -1 0) -1)
+  (expect-eq "encode_neg_err" (drv-encode-images 0 0 0 -1) -1)
+  (expect-eq "prefill_null" (drv-prefill 0 0 err) (vlm-err-invalid-arg))
+  (expect-eq "prefill_neg" (drv-prefill -1 0 0) -1)
+  (expect-eq "prefill_neg_req" (drv-prefill 0 -1 0) -1)
+  (expect-eq "prefill_neg_err" (drv-prefill 0 0 -1) -1)
+  (expect-eq "decode_null" (drv-decode 0 0 err) (vlm-err-invalid-arg))
+  (expect-eq "decode_neg" (drv-decode -1 0 0) -1)
+  (expect-eq "decode_neg_req" (drv-decode 0 -1 0) -1)
+  (expect-eq "decode_neg_err" (drv-decode 0 0 -1) -1))
+
+;; Zeroed struct buffers go back before the verdict, so leak detection sees a clean exit.
+(def- run-checks ((oom-p bool)) -> i64 (!io !ffi)
+  (check-alloc)
+  (check-resize)
+  (if oom-p (check-resize-oom) 0)
+  (let* ((caps (drv-alloc-buf (caps-bytes)))
+         (err (drv-alloc-buf (err-bytes))))
+    (if (or (fx<= caps 0) (fx<= err 0))
+      (progn (print-err "[FAIL] ffi struct buffer allocation failed") (bump "VLM_CHK_FAILS") 1)
+      (progn
+        (ffi-memset caps 0 (caps-bytes))
+        (ffi-memset err 0 (err-bytes))
+        (check-caps-create caps err)
+        (check-destroy-load err)
+        (check-seq-alloc err)
+        (check-rest err)
+        (drv-free-buf caps)
+        (drv-free-buf err)
+        0))))
+
+;; Initialize the library object, run every wrapper, then report the exact check count.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (reset-state)
+  (lib-init)
+  (run-checks (and (fx> (len (sys-argv)) 1) (equal (at (sys-argv) 1) "oom")))
+  (let ((checks (state "VLM_CHK_CHECKS")) (fails (state "VLM_CHK_FAILS")))
+    (if (fx= fails 0)
+      (progn
+        (print (cat "[OK] AlienVLM live FFI C-ABI whitebox: " (str checks) "/" (str checks)
+                    " checks PASSED (0 raises, 0 leaks)"))
+        0)
+      (progn
+        (print-err (cat "[FAIL] AlienVLM live FFI C-ABI whitebox: " (str fails) "/" (str checks)
+                        " failed"))
+        1))))

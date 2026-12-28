@@ -1,0 +1,142 @@
+;;; check_gate_z.aln -- GPU-free whitebox checks for bench/ml/vlm/gate_z_preload.c.
+;;;
+;;; run_vlm_host_gates.aln compiles the interposer itself with ThreadSanitizer or with
+;;; AddressSanitizer and UndefinedBehaviorSanitizer, then links this driver against it twice.
+;;; The multithreaded binary also links the mock-next shared library, and its workers live in
+;;; check_gate_z_workers.aln because foreign pthreads need a library object. The other binary
+;;; links no next library at all and takes the "no-next" argument, so every hook must fail
+;;; closed there. Nothing about the interposer moves into Alien: it's still the same C object,
+;;; carrying the same sanitizer instrumentation, resolving the same symbols at run time. That
+;;; instrumentation covers the interposer alone, because the Alien driver, workers and mock next
+;;; library carry none of it and a race inside those objects wouldn't be reported. Neither side
+;;; plants callee-saved register sentinels either, so these checks don't prove that a hook or a
+;;; trampoline hands a C caller's saved registers back intact. The old C driver kept no sentinels
+;;; of its own, which means the loss is the incidental coverage its compiler supplied.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c gz-arm "vlm_gate_z_arm" ((on i32)) -> void)
+(extern-c gz-hook-counts "vlm_gate_z_hook_counts" ((out c-ptr)) -> void)
+(extern-c gz-counts "vlm_gate_z_counts" ((dev c-ptr) (pin c-ptr) (drv c-ptr)) -> u64)
+(extern-c run-workers "vlm_chk_gate_z_workers" ((n i64) (iters i64)) -> i64)
+(extern-c cuda-malloc "cudaMalloc" ((p c-ptr) (sz u64)) -> i32)
+(extern-c cuda-malloc-async "cudaMallocAsync" ((p c-ptr) (sz u64) (st c-ptr)) -> i32)
+(extern-c cuda-malloc-managed "cudaMallocManaged" ((p c-ptr) (sz u64) (fl u32)) -> i32)
+(extern-c cuda-host-alloc "cudaHostAlloc" ((p c-ptr) (sz u64) (fl u32)) -> i32)
+(extern-c cuda-malloc-host "cudaMallocHost" ((p c-ptr) (sz u64)) -> i32)
+(extern-c cu-mem-alloc "cuMemAlloc_v2" ((p c-ptr) (sz u64)) -> i32)
+(extern-c cu-mem-create "cuMemCreate" ((h c-ptr) (sz u64) (prop c-ptr) (fl u64)) -> i32)
+(extern-c cu-mem-map "cuMemMap" ((ptr u64) (sz u64) (off u64) (h u64) (fl u64)) -> i32)
+
+(defmacro n-threads () 8)
+(defmacro n-iters () 2000)
+
+;; Call hook i once. The no-next run walks the hooks in their counter order.
+(def- hook-rc ((mem int) (i i64)) -> i64 !ffi
+  (cond
+    ((fx= i 0) (cuda-malloc mem 16))
+    ((fx= i 1) (cuda-malloc-async mem 16 0))
+    ((fx= i 2) (cuda-malloc-managed mem 16 0))
+    ((fx= i 3) (cuda-host-alloc mem 16 0))
+    ((fx= i 4) (cuda-malloc-host mem 16))
+    ((fx= i 5) (cu-mem-alloc mem 16))
+    ((fx= i 6) (cu-mem-create mem 16 0 0))
+    (t (cu-mem-map 0 16 0 0 0))))
+
+;; Every hook must return 3 when there's no next library behind the interposer.
+(def- check-no-next-hooks ((mem int) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 8)
+    0
+    (let ((rc (hook-rc mem i)))
+      (if (fx= rc 3)
+        (check-no-next-hooks mem (fx+ i 1))
+        (progn
+          (print-err (cat "[FAIL] gate_z no-next hook[" (str i) "]: got=" (str rc) " want=3"))
+          1)))))
+
+;; Armed, with nothing to forward to, the interposer refuses all eight hooks and counts none
+;; of them. Sentinels in the output words prove it wrote the zeroes rather than leaving them.
+(def- run-no-next ((mem int)) -> i64 (!io !ffi)
+  (gz-arm 1)
+  (if (not (fx= (check-no-next-hooks mem 0) 0))
+    1
+    (progn
+      (ffi-write-i64 mem 64 99)
+      (ffi-write-i64 mem 72 99)
+      (ffi-write-i64 mem 80 99)
+      (let ((tot (gz-counts (ffi-ptr-add mem 64) (ffi-ptr-add mem 72) (ffi-ptr-add mem 80))))
+        (if (and (= tot 0) (= (ffi-read-i64 mem 64) 0) (= (ffi-read-i64 mem 72) 0)
+                 (= (ffi-read-i64 mem 80) 0))
+          (progn (print "[OK] AlienVLM gate_z_preload NULL-next fail-closed: 8/8 hooks returned rc=3") 0)
+          (progn (print-err "[FAIL] gate_z no-next counts non-zero") 1))))))
+
+;; Each hook should hold exactly one count per worker round, no more and no less.
+(def- check-hook-counts ((mem int) (want i64) (i i64)) -> i64 (!io !ffi)
+  (if (fx= i 8)
+    0
+    (let ((got (ffi-read-i64 mem (fx* i 8))))
+      (if (= got want)
+        (check-hook-counts mem want (fx+ i 1))
+        (progn
+          (print-err (cat "[FAIL] gate_z hook[" (str i) "]: got=" (str got) " want=" (str want)))
+          1)))))
+
+;; The grouped totals split three device, two pinned and three driver hooks.
+(def- check-totals ((mem int) (want i64)) -> i64 (!io !ffi)
+  (let* ((tot (gz-counts (ffi-ptr-add mem 64) (ffi-ptr-add mem 72) (ffi-ptr-add mem 80)))
+         (dev (ffi-read-i64 mem 64))
+         (pin (ffi-read-i64 mem 72))
+         (drv (ffi-read-i64 mem 80)))
+    (if (and (= tot (fx* 8 want)) (= dev (fx* 3 want)) (= pin (fx* 2 want)) (= drv (fx* 3 want)))
+      0
+      (progn
+        (print-err (cat "[FAIL] gate_z totals mismatch: tot=" (str tot) " dev=" (str dev)
+                        " pin=" (str pin) " drv=" (str drv)))
+        1))))
+
+;; Disarming stops the counting without stopping the forwarding, and re-arming starts the
+;; counters again from zero.
+(def- check-disarm-rearm ((mem int) (want i64)) -> i64 (!io !ffi)
+  (gz-arm 0)
+  (cond
+    ((not (fx= (cuda-malloc mem 32) 0)) (progn (print-err "[FAIL] gate_z disarmed hook failed") 1))
+    ((not (= (gz-counts 0 0 0) (fx* 8 want)))
+     (progn (print-err "[FAIL] gate_z counted while disarmed") 1))
+    (t (progn
+         (gz-arm 1)
+         (if (= (gz-counts 0 0 0) 0)
+           0
+           (progn (print-err "[FAIL] gate_z re-arm did not reset counts") 1))))))
+
+;; Eight pthreads run all eight hooks 2,000 times each under ThreadSanitizer, which watches
+;; the interposer's atomics while the exact counts catch anything it dropped or doubled.
+(def- run-mt ((mem int)) -> i64 (!io !ffi)
+  (gz-arm 1)
+  (let ((bad (run-workers (n-threads) (n-iters))) (want (fx* (n-threads) (n-iters))))
+    (cond
+      ((fx= bad -1) (progn (print-err "[FAIL] gate_z pthread_create") 1))
+      ((fx= bad -2) (progn (print-err "[FAIL] gate_z pthread_join") 1))
+      ((fx> bad 0)
+       (progn
+         (print-err (cat "[FAIL] gate_z worker[" (str (fx- bad 1)) "] saw non-zero rc"))
+         1))
+      (t (progn
+           (gz-hook-counts mem)
+           (if (and (fx= (check-hook-counts mem want 0) 0) (fx= (check-totals mem want) 0)
+                    (fx= (check-disarm-rearm mem want) 0))
+             (progn
+               (print (cat "[OK] AlienVLM gate_z_preload MT stress: 8/8 hooks x " (str want)
+                           " calls = " (str (fx* 8 want)) " (disarm/re-arm OK)"))
+               0)
+             1))))))
+
+;; The argument picks the binary's job, because only one of them has a next library to find.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((mem (c-calloc 1 256)))
+    (if (= mem 0)
+      (progn (print-err "[FAIL] gate_z buffer allocation failed") 1)
+      (let ((rc (if (and (fx> (len (sys-argv)) 1) (equal (at (sys-argv) 1) "no-next"))
+                  (run-no-next mem)
+                  (run-mt mem))))
+        (c-free mem)
+        rc))))
