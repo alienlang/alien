@@ -1,11 +1,8 @@
-// examples/alienpic/web/db.mjs -- Browser & Node Wasm32 bridge connecting
-// standalone AlienPic's touch.bridge.db.v1 native effect & alienpic.db_bridge view directly to
-// pure AlienDB Mobile (ADML v1 WAL + 60-bit HLC LWW registers + fold-v1 BM25 search, alienpic_db.wasm).
-// Zero server, persisted via ADML v1 WAL hex in localStorage (swappable 1:1 to AlienDB Mobile OPFS).
+// AlienPic's browser and Node bridge to alienpic_db.wasm, persisted as ADML v1 WAL hex.
 
 const TE = new TextEncoder();
 const TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const WAL_STORAGE_KEY = "alienpic:adml:v1";
+const KEY = "alienpic:adml:v1";
 const SPAN_MAX = 1 << 24;
 const FNS = ["alien_lib_init", "alien_wasm_alloc", "alien_wasm_free", "alienpic_db_call"];
 const fail = (m) => { throw new Error("alienpic_db: " + m); };
@@ -29,7 +26,7 @@ const isOpen = (r) => isState(r) || isErr(r), isPhotos = (r) => rows(r, PHOTO) |
 const isSearch = (r) => T.i(r?.count) && rows(r.hits, { ...ROW, score_milli: "i" })
   && (r.ok === true ? r.count >= r.hits.length : isErr(r) && !r.count && !r.hits.length);
 
-/** Instantiate a zero-import core with every required export. */
+/** Instantiate a zero-import core. */
 function bootCore(mod) {
   if (WebAssembly.Module.imports(mod).length) fail("imports");
   const ex = new WebAssembly.Instance(mod, {}).exports;
@@ -71,7 +68,7 @@ function callCore(h, input, need) {
   return out ?? callCore(h, input, -1 - n);
 }
 
-/** Compile alienpic_db.wasm into a handle over h = { mod, core }. */
+/** Compile alienpic_db.wasm. */
 export async function instantiateAlienPicDb(wasmBytes) {
   const h = { mod: await WebAssembly.compile(wasmBytes), core: null };
   const call = (op, env, ok) => {
@@ -98,9 +95,9 @@ export async function instantiateAlienPicDb(wasmBytes) {
   };
 }
 
-/** Attach AlienDB to an AlienPicHost; a stored WAL is replaced only if corrupt (ok:false), never after a trap. */
+/** Attach AlienDB. A WAL is replaced only if corrupt, never after a trap. */
 export async function attachAlienPicDb(opts = {}) {
-  const { host, storage = globalThis.localStorage, key = WAL_STORAGE_KEY } = opts;
+  const { host, storage = globalThis.localStorage, key = KEY } = opts;
   const res = opts.db || opts.wasmBytes ? null : await fetch(new URL("./alienpic_db.wasm", import.meta.url));
   if (res && !res.ok) fail("fetch " + res.status);
   const db = opts.db || await instantiateAlienPicDb(opts.wasmBytes || await res.arrayBuffer());
@@ -126,13 +123,21 @@ export async function attachAlienPicDb(opts = {}) {
     el.textContent = cur.label;
   };
 
-  const emit = (evs) => {
+  const seq = new Map();
+  const send = ([op, a1, a2, s]) => {
     const hit = findDbNode();
-    if (!hit || host.state !== "READY") return;
-    const handler = hit.node.b?.[18] ?? 80;
-    for (const [op, a1, a2, s] of evs)
-      host.enqueue({ kind: 18, target: hit.id, handler, arg0: op, arg1: a1, arg2: a2, arg3: host.epoch(), str: s });
+    if (hit && host.state === "READY")
+      host.enqueue({ kind: 18, target: hit.id, handler: hit.node.b?.[18] ?? 80,
+        arg0: op, arg1: a1, arg2: a2, arg3: host.epoch(), str: s });
   };
+  // A like, save or follow waits a microtask, and a newer write of the same field drops its answer.
+  const emit = (evs) => evs.forEach((e) => {
+    const key = [1, 2, 3, 6].includes(e[0]) && `${e[0] === 6 ? 1 : e[0]}:${e[1]}`;
+    if (!key) return send(e);
+    const n = (seq.get(key) || 0) + 1;
+    seq.set(key, n);
+    queueMicrotask(() => seq.get(key) === n && send(e));
+  });
 
   const sess = {
     state: () => cur, walHex: () => cur.wal_hex,
@@ -140,7 +145,15 @@ export async function attachAlienPicDb(opts = {}) {
     search: (query, limit = 12) => db.search(cur.wal_hex, query, limit),
     applyFlatJson(body) {
       let r;
-      try { r = db.bridge(cur.wal_hex, body); } catch { return { status: -26, detail: "" }; }
+      try { r = db.bridge(cur.wal_hex, body); } catch { r = { status: -26, detail: "", ev: [] }; }
+      const [json, ...text] = body.split("\n");
+      if (r.status && !json.includes('"query":"search:')) {
+        // A comment refusal sends no lists or comments. 10001 names no photo.
+        let photo = 0;
+        try { photo = Math.min(+/^comment:([0-9]+):/.exec(JSON.parse(json).query)[1] + 1, 10001); } catch {}
+        emit([[9, photo, 0, text.join("\n")], ...cur.ev.filter((e) => photo ? e[0] === 5 || e[0] === 8 : e[0] !== 4)]);
+        return { status: r.status, detail: "db:" };
+      }
       if (r.state) { cur = r.state; saveWal(); updateEl(); }
       emit(r.ev);
       return { status: r.status, detail: r.detail };

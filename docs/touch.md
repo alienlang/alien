@@ -153,6 +153,12 @@ Every checked `AM_PROFILE_UI_V1` AlienTouch app defines a state `struct` plus th
 - **Ordered host effects:** Return `(cons next-state effects)` where `effects` is `nil` or a `(vec Effect)` created
   with `(make-effect kind payload)` (e.g. kind `3` haptic feedback `"light"` / `"medium"`, kind `6` native service
   dispatch such as `touch.bridge.db.v1`, `native.share`, `native.clipboard`, or `native.open_url`).
+  - The payload of kind `6` is `<service>\n<body>`: a service id of 1 to 64 bytes from `a-z 0-9 . _ -`, a newline, and
+    a body of at most 8,192 bytes of UTF-8 without NUL. The core refuses anything else, so a host splits at the first
+    newline. An app can't escape text of the user for JSON, because it can't tell where a character starts. Send such
+    text on the lines after the JSON, as [AlienPic](../examples/alienpic/alienpic.aln) does with `db-text`, and let the
+    host read only the first line as JSON. A host also answers every effect except log (`2`) and haptic (`3`): the core
+    keeps at most 256 open, and then refuses each event that would start another.
 - **Headless runtime API ([`lib/touch/runtime_mods/app.aln`](../lib/touch/runtime_mods/app.aln)):**
   - `app-init` / `app-init-profile` initialize an `(AppRuntime s)` from an `(AppSpec s)`.
   - `app-step` ingests `AMEV v1` event bytes and produces a staged `(pair (AppRuntime s) PatchEnvelope)` carrying the `AMBP v1` patch buffer.

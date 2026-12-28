@@ -18,15 +18,17 @@
 ;;   rx = reactions (+ (* pid 8) r) for r in 1..4, and followed profiles (- -1 u) for u in 0..11
 ;;   cp / ct = user-posted comment post-ids & texts (parallel lists, capped at 16)
 ;;   xf = #(post sc tx ty s0 t0x t0y f0x f0y anim)  [shared by feed pinch & lightbox]
-;;   dr = comment composer draft, ts = live status toast, sq = live BM25 search query
+;;   dr = comment composer draft of photo_pid, ts = live status toast, sq = live BM25 search query
+;;   fp / ft = comment drafts by photo (parallel lists, newest first, capped at 63)
 (struct State (m (vec i64)) (lk (list i64)) (sv (list i64)) (rx (list i64))
-              (cp (list i64)) (ct (list str)) (xf (vec i64)) (dr str) (ts str) (sq str))
+              (cp (list i64)) (ct (list str)) (xf (vec i64)) (dr str) (ts str) (sq str)
+              (fp (list i64)) (ft (list str)))
 
 (def ix () -> (vec i64) (vec -1 256 0 0 256 0 0 0 0 0))
 
 ;; Initialize AlienPic in Cosmic Dark theme, All Worlds filter, 10,000-photo feed.
 (def init () -> State
-  (make-State (vec 1 -1 0 1 -1 0 -1 -1 0 0 0 0 0 -1 0) nil nil nil nil nil (ix) "" "" ""))
+  (make-State (vec 1 -1 0 1 -1 0 -1 -1 0 0 0 0 0 -1 0) nil nil nil nil nil (ix) "" "" "" nil nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure Helpers (ID sets, 12 alien creators, comments, reactions, Q5/Q16 pinch/pan)
@@ -56,25 +58,39 @@
 (def take-s ((xs (list str)) (n i64)) -> (list str)
   (if (or (nilp xs) (<= n 0)) nil (cons (car xs) (take-s (cdr xs) (- n 1)))))
 
+;; Paired lists without the newest entry of pid, or of pid with this text when txt is not empty. Drafts hold
+;; one entry a photo, and a refusal drops its own comment only.
+(def drop-one ((ps (list i64)) (ts (list str)) (pid i64) (txt str))
+  (cond ((or (nilp ps) (nilp ts)) (cons nil nil))
+        ((and (= (car ps) pid) (or (str-eq txt "") (str-eq (car ts) txt))) (cons (cdr ps) (cdr ts)))
+        (t (let ((r (drop-one (cdr ps) (cdr ts) pid txt)))
+             (cons (cons (car ps) (car r)) (cons (car ts) (cdr r)))))))
+
+;; The drafts with txt as the draft of pid, newest first. Empty text, or no photo, keeps no draft of pid.
+(def set-dr ((ps (list i64)) (ts (list str)) (pid i64) (txt str))
+  (let ((r (drop-one ps ts pid "")))
+    (if (or (< pid 0) (str-eq txt "")) r
+      (cons (take-i (cons pid (car r)) 63) (take-s (cons txt (cdr r)) 63)))))
+
 ;; Idempotent set membership update for AlienDB hydration replay.
 (def set-id ((xs (list i64)) (id i64) (want bool)) -> (list i64)
   (let ((has (= (has-id xs id) 1)))
     (if (= (if has 1 0) (if want 1 0)) xs (tog-id xs id 63 nil nil))))
 
-;; Sanitize user comment string for flat 3-key touch.bridge.db.v1 JSON payload (strip JSON-unsafe/ctrl bytes).
-(def db-clean ((s str) (i i64) (n i64) (acc str)) -> str
-  (if (or (>= i n) (>= i 96))
-    acc
-    (let ((ch (str-slice-bytes s i (+ i 1))))
-      (db-clean s (+ i 1) n
-                (if (or (str-eq ch "\"") (str-eq ch "\\") (str-eq ch "\n") (str-eq ch "\r") (str-eq ch "\t"))
-                  acc
-                  (str-cat acc ch))))))
+;; Followed profiles are the negative ids in rx. The store keeps those, but not the reactions.
+(def drop-follows ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (cond ((nilp xs) acc) ((< (car xs) 0) (drop-follows (cdr xs) acc)) (t (drop-follows (cdr xs) (cons (car xs) acc)))))
 
-;; Emit a flat <=3-key touch.bridge.db.v1 native effect aligned with ALIEN-DB-MOBILE-STORAGE-DESIGN §10.
-(def db-eff ((q str)) -> Effect
-  (make-effect 6 (str-cat "touch.bridge.db.v1\n{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\""
-                          (str-cat q "\"}"))))
+;; A touch.bridge.db.v1 request: the start of one line of flat JSON, and the rest of the body.
+(def db-body ((s str)) -> Effect
+  (make-effect 6 (str-cat "touch.bridge.db.v1\n{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":\"" s)))
+
+(def db-eff ((q str)) -> Effect (db-body (str-cat q "\"}")))
+
+;; The query q followed by text of the user. The text goes on the lines after the JSON, as typed, and the store appends it
+;; to q. Inside the JSON it would need escapes, and the app can't add them: a slice inside a character is an error, and
+;; nothing here tells where one starts. The store takes 280 bytes, and callers refuse more, because cutting loses the rest.
+(def db-text ((q str) (s str)) -> Effect (db-body (str-cat q (str-cat "\"}\n" s))))
 
 ;; Frozen Contract v1.0 pinch-anchor & parent-space pan solver (bounds [256, 1024]).
 ;; mode: 0 = lightbox pinch, 1 = feed transient pinch, 2 = lightbox pan.
@@ -159,10 +175,10 @@
 ;; ---------------------------------------------------------------------------
 
 (def sm ((s State) (m (vec i64)) (xf (vec i64)) (dr str) (ts str)) -> State
-  (make-State m (State-lk s) (State-sv s) (State-rx s) (State-cp s) (State-ct s) xf dr ts (State-sq s)))
+  (make-State m (State-lk s) (State-sv s) (State-rx s) (State-cp s) (State-ct s) xf dr ts (State-sq s) (State-fp s) (State-ft s)))
 
 (def smq ((s State) (m (vec i64)) (ts str) (sq str)) -> State
-  (make-State m (State-lk s) (State-sv s) (State-rx s) (State-cp s) (State-ct s) (State-xf s) (State-dr s) ts sq))
+  (make-State m (State-lk s) (State-sv s) (State-rx s) (State-cp s) (State-ct s) (State-xf s) (State-dr s) ts sq (State-fp s) (State-ft s)))
 
 (def sync-peer-eff ((ep i64)) -> Effect
   (let ((pp (% (+ (* ep 7) 5) 24))
@@ -170,44 +186,41 @@
     (db-eff (str-cat "sync_remote:like:"
               (str-cat (int->str pp) (str-cat ":1:" (str-cat (int->str hm) ":2")))))))
 
+;; The toast if there is one, else the text d.
+(def or-ts ((s State) (d str)) -> str (if (str-eq (State-ts s) "") d (State-ts s)))
+
+;; The draft kept for a photo, or "".
+(def dr-of ((s State) (pid i64)) -> str (find-cm (State-fp s) (State-ft s) pid 0))
+
 (def pop-nav ((s State)) -> State
   (let* ((m (State-m s)) (nm (vec-get m 8))
          (next-nm (case nm (3 2) (4 1) (t 0))))
-    (sm s (vec-set m 8 next-nm) (ix) "" "")))
+    (sm s (vec-set m 8 next-nm) (ix) (dr-of s (vec-get m 6)) "")))
 
 (def open-photo ((s State) (pid i64)) -> State
   (let* ((m (State-m s)) (nm (vec-get m 8))
          (next-nm (if (or (= nm 2) (= nm 4)) 3 1)))
-    (sm s (vec-set (vec-set m 6 pid) 8 next-nm) (ix) "" "")))
+    (sm s (vec-set (vec-set m 6 pid) 8 next-nm) (ix) (dr-of s pid) "")))
 
 (def open-sheet ((s State) (pid i64)) -> State
   (let ((m (State-m s)))
-    (sm s (vec-set (vec-set m 6 pid) 8 5) (ix) "" "")))
+    (sm s (vec-set (vec-set m 6 pid) 8 5) (ix) (dr-of s pid) "")))
 
 (def open-prof ((s State) (u i64)) -> State
   (let* ((m (State-m s)) (nm (vec-get m 8))
          (next-nm (if (or (= nm 1) (= nm 3) (= nm 4)) 4 2)))
     (if (and (or (= nm 2) (= nm 4)) (= u (vec-get m 7))) s
-      (sm s (vec-set (vec-set m 7 u) 8 next-nm) (ix) "" ""))))
+      (sm s (vec-set (vec-set m 7 u) 8 next-nm) (ix) (State-dr s) ""))))
+
+;; The value of a digit, or -1.
+(def- dl-dig ((ch str) (d i64)) -> i64
+  (cond ((str-eq ch (str-slice-bytes "0123456789" d (+ d 1))) d) ((= d 9) -1) (t (dl-dig ch (+ d 1)))))
 
 ;; Parse positive integer suffix after prefix length in canonical deep-link route, or -1.
 (def- dl-int ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (>= i n)
-    acc
-    (let* ((ch (str-slice-bytes s i (+ i 1)))
-           (digit (cond
-             ((str-eq ch "0") 0)
-             ((str-eq ch "1") 1)
-             ((str-eq ch "2") 2)
-             ((str-eq ch "3") 3)
-             ((str-eq ch "4") 4)
-             ((str-eq ch "5") 5)
-             ((str-eq ch "6") 6)
-             ((str-eq ch "7") 7)
-             ((str-eq ch "8") 8)
-             ((str-eq ch "9") 9)
-             (t -1))))
-      (if (< digit 0) -1 (dl-int s (+ i 1) n (+ (* acc 10) digit))))))
+  (if (>= i n) acc
+    (let ((d (dl-dig (str-slice-bytes s i (+ i 1)) 0)))
+      (if (< d 0) -1 (dl-int s (+ i 1) n (+ (* acc 10) d))))))
 
 ;; Handle Wave 3 AM_EV_DEEP_LINK canonical routes (/photo/<id>, /profile/<uid>).
 (def- handle-deep-link ((s State) (route str)) -> State
@@ -237,7 +250,7 @@
          (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) (if on ":1" ":0"))))))
     (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m)
                       nl (State-sv s) (State-rx s) (State-cp s) (State-ct s) (State-xf s) (State-dr s)
-                      (if swipe (if on "Swiped: Liked!" "Swiped: Unliked") "") (State-sq s))
+                      (if swipe (if on "Swiped: Liked!" "Swiped: Unliked") "") (State-sq s) (State-fp s) (State-ft s))
           (if on (vec (make-effect 3 "medium") (make-effect 1 "550") dbe)
                  (vec (make-effect 3 "light") dbe)))))
 
@@ -251,13 +264,13 @@
              (swipe "Swiped: Unsaved")
              (t "Unsaved"))))
     (cons (make-State (State-m s) (State-lk s) ns (State-rx s) (State-cp s) (State-ct s) (State-xf s)
-                      (State-dr s) msg (State-sq s))
+                      (State-dr s) msg (State-sq s) (State-fp s) (State-ft s))
           (vec (make-effect 3 "light")
                (db-eff (str-cat "save:" (str-cat (int->str pid) (if saved ":1" ":0"))))))))
 
 (def update ((s State) (ev Event))
   (let* ((m (State-m s)) (lk (State-lk s)) (sv (State-sv s)) (rx (State-rx s))
-         (cp (State-cp s)) (ct (State-ct s)) (xf (State-xf s))
+         (cp (State-cp s)) (ct (State-ct s)) (xf (State-xf s)) (fp (State-fp s)) (ft (State-ft s))
          (sp (vec-get m 6)) (pr (vec-get m 7))
          (hid (ev-handler-id ev)) (grp (/ hid 100000)) (pid (% hid 100000))
          (hap (vec (make-effect 3 "light"))))
@@ -279,31 +292,34 @@
        (cons (sm s (vec-set m 9 (mob-clamp (ev-arg3 ev) 0 16384)) xf (State-dr s) (State-ts s)) nil))
       ((EvTextChange _ _ _ _ _ _ _ txt)
        (if (= hid 11)
-         (if (str-eq txt "")
-           (cons (smq s (vec-set (vec-set m 12 0) 13 -1) "" "") nil)
+         (if (or (str-eq txt "") (> (str-byte-len txt) 280))
+           (cons (smq s (vec-set (vec-set m 12 0) 13 -1) (if (str-eq txt "") "" "Search is too long") txt) nil)
            (cons (smq s m (str-cat "Searching " txt) txt)
-                 (vec (db-eff (str-cat "search:" (db-clean txt 0 (str-byte-len txt) ""))))))
-         (cons (sm s m xf txt (State-ts s)) nil)))
+                 (vec (db-text "search:" txt))))
+         (let ((d (set-dr fp ft sp txt)))
+           (cons (make-State m lk sv rx cp ct xf txt (State-ts s) (State-sq s) (car d) (cdr d)) nil))))
       ((EvTimer _ _ _ _ _ _ _ _)
        (let ((rf (= (vec-get m 2) 1)))
          (cons (sm s (vec-set (vec-set (vec-set m 2 0) 5 0) 3 (+ (vec-get m 3) (if rf 1 0)))
                    xf (State-dr s) (if rf "Synced" (State-ts s))) nil)))
-      ((EvEffectResult _ _ code _ _ _ _ detail)
+      ;; arg1 is the effect id and arg2 the status.
+      ((EvEffectResult _ _ _ _ code _ _ detail)
        (cond
-         ((and (= code 0) (> (str-byte-len detail) 2) (str-eq (str-slice-bytes detail 0 3) "db:"))
-          (cons (sm s (vec-set m 11 (+ (vec-get m 11) 1)) xf (State-dr s) (State-ts s)) nil))
+         ;; An answer of the store. If it refused a write, the host sends op 9.
+         ((and (> (str-byte-len detail) 2) (str-eq (str-slice-bytes detail 0 3) "db:"))
+          (cons (if (= code 0) (sm s (vec-set m 11 (+ (vec-get m 11) 1)) xf (State-dr s) (State-ts s)) s) nil))
          ((and (= code 0) (> (str-byte-len detail) 4) (str-eq (str-slice-bytes detail 0 5) "bm25:"))
           (cons s nil))
          ((= code -25) (cons s nil))
          (t (cons (sm s m xf (State-dr s)
-                      (case code (0 "Done!") (-30 "Cancel") (-31 "Copy") (t "Err"))) nil))))
+                      (case code (0 "Done!") (-30 "Cancelled") (-31 "Not available here") (t "That didn't work"))) nil))))
       (_
        (case grp
          (1 (toggle-like s pid nil))
          (2 (let ((on (liked? lk pid))
                   (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) ":1")))))
               (cons (make-State (vec-set (vec-set m 4 pid) 5 255)
-                                (if on lk (tog-id lk pid 63 nil nil)) sv rx cp ct xf (State-dr s) "" (State-sq s))
+                                (if on lk (tog-id lk pid 63 nil nil)) sv rx cp ct xf (State-dr s) "" (State-sq s) fp ft)
                     (vec (make-effect 3 "medium") (make-effect 1 "550") dbe))))
          (3 (cons (sm s m (step-xf xf pid ev 1) (State-dr s) (State-ts s)) nil))
          (4 (cons (if (= pid 99999) (pop-nav s) (open-photo s pid)) nil))
@@ -312,7 +328,7 @@
           (case hid
             (1 (cons (sm s (vec-set m 0 (- 1 (vec-get m 0))) xf (State-dr s) "") hap))
             (2 (refresh s m))
-            ((3 4 5 6 7 8 9) (cons (sm s (vec-set (vec-set m 1 (- hid 4)) 5 0) (ix) "" "") nil))
+            ((3 4 5 6 7 8 9) (cons (sm s (vec-set (vec-set m 1 (- hid 4)) 5 0) (ix) (State-dr s) "") nil))
             (10 (cons (sm s (vec-set m 10 (- 1 (vec-get m 10))) xf (State-dr s) "") hap))
             (12 (cons (smq s (vec-set (vec-set m 12 0) 13 -1) "" "") hap))
             (20 (cons (pop-nav s) nil))
@@ -331,22 +347,23 @@
              (let ((ns (if (and (= hid 26) (<= (vec-get xf 1) 320)) 640 256)))
                (cons (sm s m (vec -1 ns 0 0 ns 0 0 0 0 1) (State-dr s) "") (if (= hid 26) hap nil))))
             (29 (let ((d (State-dr s)))
-                  (if (str-eq d "")
-                    (cons (sm s m xf "" "Type a comment first") nil)
-                    (cons (make-State m lk sv rx
+                  (cond
+                    ((str-eq d "") (cons (sm s m xf "" "Type a comment first") nil))
+                    ((> (str-byte-len d) 280) (cons (sm s m xf d "This comment is too long") nil))
+                    (t (let ((r (set-dr fp ft sp "")))
+                         (cons (make-State m lk sv rx
                                       (cons sp (take-i cp 15)) (cons d (take-s ct 15))
-                                      xf "" "Comment posted!" (State-sq s))
+                                      xf "" "Comment posted!" (State-sq s) (car r) (cdr r))
                           (vec (make-effect 3 "light")
-                               (db-eff (str-cat "comment:" (str-cat (int->str sp)
-                                         (str-cat ":" (db-clean d 0 (str-byte-len d) ""))))))))))
+                               (db-text (str-cat "comment:" (str-cat (int->str sp) ":")) d))))))))
             ((30 31 32 33)
              (let ((rkey (+ (* sp 8) (- hid 29))))
-               (cons (make-State m lk sv (tog-id rx rkey 63 nil nil) cp ct xf (State-dr s) "" (State-sq s)) hap)))
+               (cons (make-State m lk sv (tog-id rx rkey 63 nil nil) cp ct xf (State-dr s) "" (State-sq s) fp ft) hap)))
             (40 (if (< pr 0) (cons s nil)
                   (let* ((nr (tog-id rx (- -1 pr) 63 nil nil))
                          (fol (= (has-id nr (- -1 pr)) 1)))
                     (cons (make-State m lk sv nr cp ct xf (State-dr s)
-                                      (if fol "Following!" "Unfollowed") (State-sq s))
+                                      (if fol "Following!" "Unfollowed") (State-sq s) fp ft)
                           (vec (make-effect 3 "light")
                                (db-eff (str-cat "follow:" (str-cat (int->str pr) (if fol ":1" ":0")))))))))
             ((50 51 52 53 54 55 56 57 58 59 60 61)
@@ -354,20 +371,42 @@
             (80
              (let ((op (ev-arg0 ev)) (id (ev-arg1 ev)) (a2 (ev-arg2 ev)) (txt (ev-text ev)))
                (case op
-                 ((1 6) (let ((need-tog (= (= (% id 7) 0) (= op 6))))
-                      (cons (make-State m (set-id lk id need-tog) sv rx cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil)))
-                 (2 (cons (make-State m lk (set-id sv id t) rx cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil))
-                 (3 (cons (make-State m lk sv (set-id rx (- -1 id) t) cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil))
+                 ;; Op 1 is a stored like and op 6 a stored unlike. A photo of every seventh starts liked.
+                 ((1 6) (cons (make-State m (set-id lk id (= (= (% id 7) 0) (= op 6))) sv rx cp ct xf (State-dr s) (State-ts s) (State-sq s) fp ft) nil))
+                 ;; a2 is 1 when another device took the photo or the profile back off the list.
+                 (2 (cons (make-State m lk (set-id sv id (= a2 0)) rx cp ct xf (State-dr s) (State-ts s) (State-sq s) fp ft) nil))
+                 (3 (cons (make-State m lk sv (set-id rx (- -1 id) (= a2 0)) cp ct xf (State-dr s) (State-ts s) (State-sq s) fp ft) nil))
                  (4 (if (str-eq txt "") (cons s nil)
-                      (cons (make-State m lk sv rx (cons id (take-i cp 15)) (cons txt (take-s ct 15)) xf (State-dr s) (State-ts s) (State-sq s)) nil)))
+                      (cons (make-State m lk sv rx (cons id (take-i cp 15)) (cons txt (take-s ct 15)) xf (State-dr s) (State-ts s) (State-sq s) fp ft) nil)))
                  (5 (cons (sm s (vec-set m 11 id) xf (State-dr s) (State-ts s)) nil))
                  (7 (cons (sm s (vec-set (vec-set m 12 id) 13 a2) xf (State-dr s)
                               (if (> id 0)
                                 (str-cat "BM25: " (str-cat (int->str id) (str-cat " hits · " txt)))
                                 "BM25: 0 hits")) nil))
-                 (8 (cons (sm s (vec-set m 14 id) xf (State-dr s)
+                 ;; The count only grows. One that the page has already, or an older one that was still queued when a refusal
+                 ;; sent the newest, is no news: it leaves the count and the toast alone.
+                 (8 (cons (if (<= id (vec-get m 14)) s
+                            (sm s (vec-set m 14 id) xf (State-dr s)
                               (str-cat "HLC Sync #" (str-cat (int->str id)
-                                (str-cat " (peer #" (str-cat (int->str a2) ")"))))) nil))
+                                (str-cat " (peer #" (str-cat (int->str a2) ")")))))) nil))
+                 ;; The store refused a write, and sends its likes and lists next. id is one more than the photo of a refused
+                 ;; comment, or past the last photo when the request named no photo of the app, in which case the text
+                 ;; belongs to the photo that the page last opened. It goes after whatever draft that photo already has,
+                 ;; so a second refused comment does not replace the first, and it is there when the photo is opened
+                 ;; again even if Back came first. A refresh ends here, because its timer would replace the toast.
+                 ;; Only the refused comment leaves the page, and a comment refusal touches no like, save or
+                 ;; follow. One posted after it can already be stored, and the host does not send the comments
+                 ;; again, so clearing them would lose it until a restart. Known limits of this example: the
+                 ;; page holds 16 comments, so a refused 17th evicts the oldest until a restart, and refused
+                 ;; text that duplicates a stored comment removes the first match until a restart.
+                 (9 (let* ((pid (if (<= id 10000) (- id 1) sp)) (old (find-cm fp ft pid 0))
+                            (bad (or (= id 0) (str-eq txt "")))
+                            (c (if bad (cons cp ct) (drop-one cp ct pid txt)))
+                            (d (if bad (cons fp ft)
+                                 (set-dr fp ft pid (if (str-eq old "") txt (str-cat old (str-cat "\n\n" txt)))))))
+                      (cons (make-State (vec-set m 2 0) (if (= id 0) nil lk) (if (= id 0) nil sv)
+                                      (if (= id 0) (drop-follows rx nil) rx) (car c) (cdr c) xf
+                                      (find-cm (car d) (cdr d) sp 0) "Not saved" (State-sq s) (car d) (cdr d)) nil)))
                  (t (cons s nil)))))
             (t (cons s nil)))))))))
 
@@ -478,7 +517,7 @@
          (tot (+ 4 (mob-clamp (count-cm cp pid 0) 0 2))))
     (v-node 1 6 nil nil
       (vec
-        (tx 1 fg 240 (str-cat "Comments (" (str-cat (int->str tot) ")")))
+        (tx 1 fg 240 (let ((ttl (str-cat "Comments (" (str-cat (int->str tot) ")")))) (if (= (vec-get (State-m s) 8) 5) (or-ts s ttl) ttl)))
         (v-node 2 2 nil nil
           (vec (v-node 6 1 (vec (make-prop 1 card) (make-prop 2 fg) (make-prop 3 256)
                                 (make-prop 5 160) (make-prop 16 1)
@@ -576,7 +615,7 @@
           (vec (av-img 1 u 1152)
                (v-node 1 2 nil nil
                  (vec (tx 1 fg 288 (str-cat (u-name u) (str-cat "  " (u-handle u))))
-                      (tx 2 sub 208 (u-bio u))
+                      (tx 2 sub 208 (or-ts s (u-bio u)))
                       (tx 3 fg 192 (str-cat "833 posts · " (str-cat (int->str fcnt) " followers · 20 albums"))))
                  (vs -1 0 1) nil))
           (make-style -1 1920 0 536870911 0 536870911 160 160 160 160 192 0 1 -1 1 0 255) nil)

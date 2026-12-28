@@ -187,14 +187,14 @@ fun standIn() {
   fun <T> on(name: String, body: () -> T): T {
     var result: Result<T>? = null; thread(name = name) { result = runCatching(body) }.join(); return result!!.getOrThrow()
   }
-  val out = IntArray(3); val start = CountDownLatch(1); var shell = 0L; var db = 0L; var gone = false
+  val out = IntArray(3); val ready = CountDownLatch(1); val start = CountDownLatch(1); var shell = 0L; var db = 0L; var gone = false
   val owner = thread(name = \"AlienDB-Mobile\") {
     shell = Fake.call(\"nativeShellCreate\", \"\") as Long
-    db = Fake.call(\"nativeDbOpen\", \"shellHandle\", shell, \"a\", true, out) as Long; start.await()
+    db = Fake.call(\"nativeDbOpen\", \"shellHandle\", shell, \"a\", true, out) as Long; ready.countDown(); start.await()
     Fake.call(\"nativeDbCloseWithLoss\", \"dbHandle\", db, LongArray(3)); Fake.call(\"nativeShellDestroy\", \"shellHandle\", shell)
     gone = runCatching { Fake.call(\"nativeDbFlush\", \"dbHandle\", db, LongArray(1)) }.isFailure
   }
-  while (db == 0L) Thread.sleep(1)
+  need(ready.await(20, TimeUnit.SECONDS), \"the owner thread opens no database\")
   val calls = rows(\"second-thread\", { Fake.call(\"nativeDbFlush\", \"dbHandle\", db, LongArray(1)) },
     { Fake.call(\"nativeProfileLevel\", \"shellHandle\", shell) })
   for (call in calls) need(runCatching { on(\"AlienDB-Mobile\", call) }.isFailure, \"a second thread of the same name is accepted\")
