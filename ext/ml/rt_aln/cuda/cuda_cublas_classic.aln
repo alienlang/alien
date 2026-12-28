@@ -1,0 +1,484 @@
+;;; Pure-Alien CUDA GEMM state and classic cuBLAS execution.
+;;; The runtime owner serializes transitions and threads returned state, including
+;;; on error. Driver selection is static; the backend token contains data only.
+(module cuda_cublas_classic
+  (import sh :as sh)
+  (export cublas-env-options CublasFp4Driver cb-driver-call DriverReply make-DriverReply
+          CbSession CbSession-id CbSession-context CbSession-backend CbSession-data
+          CbResult CbResult-session CbResult-code CbResult-status CbResult-site CbResult-value
+          CbIds session-ids open-session CudaStream CudaStream-owner CudaStream-key CudaStream-raw
+          CudaView make-CudaView CudaView-owner CudaView-handle CudaView-base CudaView-bytes
+          CudaView-offset CudaView-length CudaView-dtype
+          address? range? view-address overlap? dim? checked-bytes f32-scalar?
+          ok fail ok? carry session-put option blocked bind-context invoke acquire drain
+          stream-record stream-put stream-create stream-destroy capture-begin capture-end capture-release
+          capturing? workspace workspace-bytes workspace-ensure classic-prepare classic-gemm
+          classic-plan cuda-fatal-codes release-handle release-streams finish-session)
+
+  ;; Each operation returns the updated backend token, API domain, status and payload.
+  ;; A nonzero status must not transfer ownership. CUDA and cuBLAS status spaces differ.
+  (struct DriverReply (backend any) (domain sym) (status int) (value any))
+  (trait (CublasFp4Driver d !e)
+    (cb-driver-call ((driver d) (backend any) (op sym) (args (vec any))) -> DriverReply !e))
+
+  ;; One dispatcher owns one monotonically advanced ID supply. Never fork this token.
+  (struct CbIds (last int))
+  (struct CbSession (id int) (context int) (backend any) (data (map sym any)))
+  (struct CbResult (session CbSession) (code sym) (status int) (site sym) (value any))
+  (struct CudaStream (owner int) (key int) (raw int))
+  ;; A view is a byte interval into a live allocation vouched for by the slot owner.
+  ;; The slot owner retains backing storage through all asynchronous uses.
+  (struct CudaView (owner int) (handle int) (base int) (bytes int)
+                   (offset int) (length int) (dtype sym))
+
+  ;; The dispatcher starts with no sessions; IDs are exact integers, not CUDA handles.
+  (def session-ids () -> CbIds (make-CbIds 0))
+
+  ;; Reads configuration at the host boundary; only the exact string "1" enables FP32 reduction.
+  (def cublas-env-options ((opts (map sym any))) -> (map sym any) !exec
+    (put opts 'fp32-reduction (sh/getenv "ALIEN_ML_GEMM_FP32_REDUCTION")))
+
+  ;; Creates host state only. The first CUDA operation will bind the validated context.
+  (def open-session ((ids CbIds) (context int) (backend any) (opts (map sym any)))
+    -> (pair CbIds CbSession)
+    (let ((id (+ (CbIds-last ids) 1)))
+      (cons (make-CbIds id)
+            (make-CbSession id context backend
+              (map 'opts opts 'streams (map) 'next-stream 0 'poison nil 'closed nil)))))
+
+  ;; CUdeviceptr/opaque handles are unsigned 64-bit even on hosts with signed pointers.
+  (def address? ((v any)) -> bool
+    (and (integerp v) (> v 0) (< v 18446744073709551616)))
+
+  ;; A half-open interval can end exactly at 2^64; the start may never be NULL.
+  (def range? ((addr any) (bytes any)) -> bool
+    (and (address? addr) (integerp bytes) (>= bytes 0) (< bytes 18446744073709551616)
+         (<= (+ addr bytes) 18446744073709551616)))
+
+  ;; Computes an ABI-safe byte or element product without a narrow intermediate.
+  (def checked-bytes ((a int) (b int)) -> (? int)
+    (let ((p (* a b)))
+      (if (and (>= a 0) (>= b 0) (< p 18446744073709551616)) p nil)))
+
+  ;; cuBLAS classic and this FP4 interface use signed 32-bit dimensions.
+  (def dim? ((v any)) -> bool (and (integerp v) (>= v 0) (<= v 2147483647)))
+
+  ;; Includes round-to-f32 overflow and rejects NaN and both infinities.
+  (def f32-scalar? ((v any)) -> bool
+    (and (f64p v)
+         (fx< (fxand (f64->f32-bits v) 2147483647) 2139095040)))
+
+  ;; Resolves a validated view and enforces both allocation and view bounds.
+  (def view-address ((s CbSession) (v CudaView) (need int) (align int)) -> (? int)
+    (let* ((base (CudaView-base v)) (off (CudaView-offset v)) (n (CudaView-length v))
+           (addr (+ base off)))
+      (if (and (= (CudaView-owner v) (CbSession-id s)) (address? (CudaView-handle v))
+               (range? base (CudaView-bytes v)) (>= off 0) (>= need 0) (>= n need)
+               (<= (+ off n) (CudaView-bytes v)) (range? addr n)
+               (> align 0) (= (mod addr align) 0))
+        addr nil)))
+
+  ;; Real byte intervals, not slot identity: touching endpoints do not alias. An empty view still
+  ;; counts as one byte at its address, like cb_ov_pair in rt_cublas_leaves.aln.
+  (def overlap? ((a (? int)) (an (? int)) (b (? int)) (bn (? int))) -> bool
+    (and (not (or (null a) (null an) (null b) (null bn)))
+         (< a (+ b (if (> bn 0) bn 1))) (< b (+ a (if (> an 0) an 1)))))
+
+  ;; Constructs a successful transition without losing its updated state.
+  (def ok ((s CbSession) (v any)) -> CbResult (make-CbResult s 'OK 0 'none v))
+  ;; Constructs an error preserving the original status domain's numerical value.
+  (def fail ((s CbSession) (code sym) (status int) (site sym)) -> CbResult
+    (make-CbResult s code status site nil))
+  ;; Success is a symbolic code, never Alien truthiness of a status integer.
+  (def ok? ((r CbResult)) -> bool (eq (CbResult-code r) 'OK))
+  ;; Cleanup can change state but must not replace the first reported error.
+  (def carry ((first CbResult) (after CbResult)) -> CbResult
+    (if (ok? first) after
+      (fail (CbResult-session after) (CbResult-code first) (CbResult-status first) (CbResult-site first))))
+
+  ;; Updates an immutable host field while retaining the driver token.
+  (def session-put ((s CbSession) (k sym) (v any)) -> CbSession
+    (make-CbSession (CbSession-id s) (CbSession-context s) (CbSession-backend s)
+      (put (CbSession-data s) k v)))
+  ;; Session options are snapshotted by the caller, including the reduction environment value.
+  (def option ((s CbSession) (key sym) (fallback any)) -> any
+    (map-get-or (get (CbSession-data s) 'opts) key fallback))
+
+  ;; Check before interpreting any request, including on cached-refusal and no-op paths.
+  (def blocked ((s CbSession)) -> (? CbResult)
+    (let ((p (get (CbSession-data s) 'poison)))
+      (cond (p (fail s 'ERR_POISONED (car p) (cdr p)))
+            ((get (CbSession-data s) 'closed) (fail s 'ERR_CLOSED 0 'session))
+            (t nil))))
+
+  ;; CUresults that leave the context unusable: every code of the canonical ad-is-sticky-cu
+  ;; (ext/ml/diffusion/ad_cuda_ffi.aln) and 999, CUDA_ERROR_UNKNOWN. This list also has 46 device
+  ;; unavailable, 803 driver mismatch, 810 MPS client terminated and 911 external device.
+  (def cuda-fatal-codes () -> (list int)
+    '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911 999))
+
+  ;; Only CUDA-domain statuses poison automatically; cuBLAS reuses some of these numbers.
+  (def- fatal-cuda? ((n int)) -> bool (not (null (member n (cuda-fatal-codes)))))
+
+  ;; Every driver call flows through this gate, including cleanup and status bookkeeping.
+  (def (invoke d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (op sym) (args (vec any))) -> CbResult !e
+    (let ((b (blocked s)))
+      (if b b
+        (let* ((r (cb-driver-call d (CbSession-backend s) op args))
+               (status (DriverReply-status r))
+               (next (make-CbSession (CbSession-id s) (CbSession-context s)
+                       (DriverReply-backend r) (CbSession-data s))))
+          (if (= status 0) (ok next (DriverReply-value r))
+            (fail (if (and (eq (DriverReply-domain r) 'cuda) (fatal-cuda? status))
+                    (session-put next 'poison (cons status op)) next)
+              'ERR_CUDA status op))))))
+
+  ;; Creation success with a NULL or out-of-range handle is a driver protocol error.
+  (def (acquire d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (op sym) (args (vec any))) -> CbResult !e
+    (let ((r (invoke d s op args)))
+      (if (and (ok? r) (not (address? (CbResult-value r))))
+        (fail (CbResult-session r) 'ERR_CUDA 0 op) r)))
+
+  ;; Binding is explicit at every entry that can touch a CUDA resource.
+  (def (bind-context d !e :where (CublasFp4Driver d !e)) ((d d) (s CbSession)) -> CbResult !e
+    (if (address? (CbSession-context s))
+      (invoke d s 'bind-context (vec (CbSession-context s)))
+      (fail s 'ERR_INVALID_ARG 0 'context)))
+
+  ;; Stream lookup authenticates both session and generation before exposing its raw handle.
+  (def stream-record ((s CbSession) (stream CudaStream)) -> any
+    (if (and (= (CudaStream-owner stream) (CbSession-id s)) (address? (CudaStream-raw stream)))
+      (let ((row (get (get (CbSession-data s) 'streams) (CudaStream-key stream))))
+        (if (and row (= (get row 'raw) (CudaStream-raw stream))) row nil))
+      nil))
+
+  ;; This update is internal to a transition on an already validated stream.
+  (def stream-put ((s CbSession) (stream CudaStream) (field sym) (v any)) -> CbSession
+    (let* ((rows (get (CbSession-data s) 'streams)) (k (CudaStream-key stream)))
+      (session-put s 'streams (put rows k (put (get rows k) field v)))))
+
+  ;; New streams are forbidden during capture and cannot recycle an old generation.
+  (def (stream-create d !e :where (CublasFp4Driver d !e)) ((d d) (s CbSession)) -> CbResult !e
+    (cond ((blocked s))
+          ((capturing? s) (fail s 'ERR_CAPTURE 0 'stream-create))
+          (t (let* ((b (bind-context d s))
+                    (r (if (ok? b) (acquire d (CbResult-session b) 'stream-create (vec)) b)))
+               (if (not (ok? r)) r
+                 (let* ((s1 (CbResult-session r)) (raw (CbResult-value r))
+                        (k (+ 1 (get (CbSession-data s1) 'next-stream)))
+                        (next (session-put s1 'next-stream k))
+                        (rows (get (CbSession-data next) 'streams)))
+                   (ok (session-put next 'streams (put rows k (map 'raw raw)))
+                       (make-CudaStream (CbSession-id next) k raw))))))))
+
+  ;; Captures are tracked over the whole context because frees synchronize other streams.
+  (def capturing? ((s CbSession)) -> bool
+    (capturing-rows? (stream-rows s)))
+
+  ;; Snapshot the owning rows independently of later backend transitions.
+  (def- stream-rows ((s CbSession)) -> (list any)
+    (let ((rows (get (CbSession-data s) 'streams)))
+      (stream-rows-loop rows (map-keys rows) nil)))
+
+  ;; Collects rows from the stable key snapshot without keeping a callback.
+  (def- stream-rows-loop ((rows (map int any)) (keys (list int)) (acc (list any))) -> (list any)
+    (if (null keys) acc (stream-rows-loop rows (cdr keys) (cons (get rows (car keys)) acc))))
+
+  ;; Scans live rows, including streams not used for GEMM yet.
+  (def- capturing-rows? ((rows (list any))) -> bool
+    (and (not (null rows)) (or (get (car rows) 'capture) (capturing-rows? (cdr rows)))))
+
+  ;; All owning streams must drain before any device free, handle destruction or teardown.
+  (def (drain d !e :where (CublasFp4Driver d !e)) ((d d) (s CbSession)) -> CbResult !e
+    (cond ((blocked s))
+          ((capturing? s) (fail s 'ERR_CAPTURE 0 'drain))
+          (t (drain-rows d s (stream-rows s)))))
+
+  ;; Stops on the first sync failure. No free is safe after a failed drain.
+  (def- (drain-rows d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (rows (list any))) -> CbResult !e
+    (if (null rows) (ok s nil)
+      (let ((r (invoke d s 'stream-sync (vec (get (car rows) 'raw)))))
+        (if (ok? r) (drain-rows d (CbResult-session r) (cdr rows)) r))))
+
+  ;; Beginning capture pins the graph workspace until explicit graph release.
+  (def (capture-begin d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream)) -> CbResult !e
+    (capture-transition d s stream 'capture-begin))
+
+  ;; A failed end leaves capture ownership unknown; keep all resources pinned.
+  (def (capture-end d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream)) -> CbResult !e
+    (capture-transition d s stream 'capture-end))
+
+  ;; The driver owns the graph token. Release must destroy every executable using it.
+  (def (capture-release d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream)) -> CbResult !e
+    (capture-transition d s stream 'capture-release))
+
+  ;; Enforces begin -> end -> release, even when CUDA rejects a transition. An end that reports
+  ;; success without a graph is a failed end: there would be nothing for release to destroy.
+  (def- (capture-transition d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream) (op sym)) -> CbResult !e
+    (let ((b (blocked s)))
+      (if b b
+        (let ((row (stream-record s stream)) (begin (eq op 'capture-begin)) (end (eq op 'capture-end)))
+          (cond ((null row) (fail s 'ERR_INVALID_ARG 0 'stream))
+                ((cond (begin (or (capturing? s) (get row 'pinned)))
+                       (end (not (get row 'capture)))
+                       (t (or (capturing? s) (not (get row 'pinned)))))
+                 (fail s 'ERR_CAPTURE 0 op))
+                (t (let* ((ctx (bind-context d s))
+                          (ready (if (and (ok? ctx) (not (or begin end))) (drain d (CbResult-session ctx)) ctx))
+                          (raw (vec (CudaStream-raw stream)))
+                          (r (cond ((not (ok? ready)) ready)
+                                   (end (acquire d (CbResult-session ready) op raw))
+                                   (t (invoke d (CbResult-session ready) op raw)))))
+                     (if (not (ok? r)) r
+                       (ok (stream-put (stream-put (CbResult-session r) stream 'capture begin)
+                             stream 'pinned (or begin end)) (CbResult-value r))))))))))
+
+  ;; A workspace is an owned pointer paired with its capacity in bytes.
+  (def workspace ((row any) (kind sym)) -> int
+    (let ((w (get row kind))) (if w (car w) 0)))
+  ;; Capacity, not presence alone, controls capture eligibility.
+  (def workspace-bytes ((row any) (kind sym)) -> int
+    (let ((w (get row kind))) (if w (cdr w) 0)))
+
+  ;; Workspace buffers are fixed per stream. Never grow or free one during capture.
+  (def (workspace-ensure d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream) (kind sym) (bytes int)) -> CbResult !e
+    (let ((b (blocked s)))
+      (if b b
+        (let ((row (stream-record s stream)))
+          (cond ((or (null row) (<= bytes 0) (>= bytes 18446744073709551616))
+                 (fail s 'ERR_INVALID_ARG 0 'workspace))
+                ((>= (workspace-bytes row kind) bytes) (ok s (workspace row kind)))
+                ((capturing? s) (fail s 'ERR_CAPTURE 0 'mem-alloc))
+                ((> (workspace row kind) 0) (fail s 'ERR_UNSUPPORTED 0 'workspace-capacity))
+                (t (let ((r (acquire d s 'mem-alloc (vec (CudaStream-raw stream) bytes))))
+                     (if (not (ok? r)) r
+                       (let* ((p (CbResult-value r)) (s1 (CbResult-session r))
+                              (next (stream-put s1 stream kind (cons p bytes))))
+                         (if (and (range? p bytes) (= (mod p 256) 0)) (ok next p)
+                           ;; Keep ownership so teardown can retire the bad allocation safely.
+                           (fail (stream-put next stream kind (cons p 0)) 'ERR_CUDA 0 'mem-alloc)))))))))))
+
+  ;; The classic ABI accepts f32/f64 or matched half inputs with an optional f32 BMM_EX output.
+  (def- item-bytes ((dtype sym)) -> int
+    (cond ((eq dtype 'f64) 8) ((eq dtype 'f32) 4)
+          ((or (eq dtype 'f16) (eq dtype 'bf16)) 2) (t 0)))
+
+  ;; Builds a row-major GEMM/BMM plan. Strides passed to cuBLAS are signed 64-bit element counts.
+  ;; Refusals come in C's order, so an empty or K=0 batch cannot hide a missing BMM_EX function.
+  ;; A half GEMM needs GEMM_EX only when it launches; geometry reports that as missing-ex.
+  (def classic-plan ((s CbSession) (q (map sym any)) (a CudaView) (b CudaView) (out CudaView)) -> CbResult
+    (let* ((kind (map-get-or q 'kind 'gemm)) (m (get q 'm)) (n (get q 'n)) (k (get q 'k))
+           (batch (if (eq kind 'gemm) 1 (get q 'batch))) (alpha (map-get-or q 'alpha 1.0))
+           (dt (CudaView-dtype a)) (ot (CudaView-dtype out)) (sz (item-bytes dt)) (osz (item-bytes ot))
+           (no-bmm-ex (not (option s 'bmm-ex t))))
+      (cond ((not (or (eq kind 'gemm) (eq kind 'bmm) (eq kind 'bmm-ex)))
+             (fail s 'ERR_INVALID_ARG 0 'classic-shape))
+            ((and (eq kind 'bmm-ex) no-bmm-ex) (fail s 'ERR_UNSUPPORTED 0 'classic-ex))
+            ((or (= sz 0) (not (eq dt (CudaView-dtype b)))
+                 (if (eq kind 'bmm-ex)
+                   (or (eq dt 'f64) (not (or (eq dt ot) (and (= sz 2) (eq ot 'f32)))))
+                   (not (eq dt ot))))
+             (fail s 'ERR_INVALID_ARG 0 'classic-dtype))
+            ((and (eq kind 'bmm) (= sz 2) no-bmm-ex) (fail s 'ERR_UNSUPPORTED 0 'classic-ex))
+            ((or (not (and (dim? m) (dim? n) (dim? k) (dim? batch) (f32-scalar? alpha)))
+                 (not (or (null (get q 'ta)) (eq (get q 'ta) t)))
+                 (not (or (null (get q 'tb)) (eq (get q 'tb) t)))
+                 (and (not (eq kind 'bmm-ex)) (not (f64= alpha 1.0))))
+             (fail s 'ERR_INVALID_ARG 0 'classic-shape))
+            (t (classic-geometry s q a b out kind batch m n k alpha dt ot sz osz)))))
+
+  ;; Validates exact touched ranges, then emits the column-major B,A launch order.
+  ;; Every non-empty product refuses an output that overlaps any byte of the A or B view, before a
+  ;; K=0 or zero-alpha fill could erase an input. C does this for BMM_EX only: its GEMM and BMM
+  ;; compare just the slot and base pointer, and skip even that when K=0.
+  (def- classic-geometry ((s CbSession) (q (map sym any)) (a CudaView) (b CudaView) (out CudaView)
+                         (kind sym) (batch int) (m int) (n int) (k int) (alpha f64)
+                         (dt sym) (ot sym) (sz int) (osz int)) -> CbResult
+    (let* ((sa (* m k)) (sb (* k n)) (sc (* m n))
+           (ab (checked-bytes (* sa batch) sz)) (bb (checked-bytes (* sb batch) sz))
+           (cb (checked-bytes (* sc batch) osz))
+           (ap (if (null ab) nil (view-address s a ab sz))) (bp (if (null bb) nil (view-address s b bb sz)))
+           (cp (if (null cb) nil (view-address s out cb osz)))
+           (ta (get q 'ta)) (tb (get q 'tb))
+           (has-ex (option s (if (eq kind 'gemm) 'gemm-ex 'bmm-ex) t))
+           (tf32 (and (eq dt 'f32) (option s 'tf32 nil) (not (option s 'mock-policy nil)) has-ex))
+           (half (= sz 2)))
+      (cond ((or (null ap) (null bp) (null cp)) (fail s 'ERR_INVALID_ARG 0 'classic-view))
+            ((or (= m 0) (= n 0) (= batch 0)) (ok s (map 'tag 'noop)))
+            ((or (overlap? cp (CudaView-length out) ap (CudaView-length a))
+                 (overlap? cp (CudaView-length out) bp (CudaView-length b)))
+             (fail s 'ERR_INVALID_ARG 0 'classic-view))
+            ((or (= k 0) (and (eq kind 'bmm-ex) (f64= (f32-bits->f64 (f64->f32-bits alpha)) 0.0)))
+             (ok s (map 'tag 'zero 'out cp 'bytes cb)))
+            (t (let ((mode (cond (half (if (equal (option s 'fp32-reduction "") "1") 16 0))
+                                 (tf32 0) (t 2)))
+                     (tag (cond ((or half tf32 (eq kind 'bmm-ex)) (if (eq kind 'gemm) 'gemm-ex 'bmm-ex))
+                                ((eq dt 'f64) (if (eq kind 'gemm) 'dgemm 'dbmm))
+                                (t (if (eq kind 'gemm) 'sgemm 'sbmm)))))
+                 (ok s (map 'tag tag 'mode mode 'compute (cond (tf32 77) (half 68) (t 69))
+                            'algo (if (or half tf32) 99 -1) 'tf32 tf32 'kind kind 'dt dt 'out-dt ot
+                            'missing-ex (and half (not has-ex))
+                            'n n 'm m 'k k 'batch batch 'alpha (f32-bits->f64 (f64->f32-bits alpha))
+                            'x bp 'y ap 'out cp 'tx (if tb 1 0) 'ty (if ta 1 0)
+                            'ldx (if tb k n) 'ldy (if ta m k) 'ldout n
+                            'sx sb 'sy sa 'sout sc)))))))
+
+  ;; Outside capture, prepares a per-stream classic handle, eager pool and optional private pool.
+  (def (classic-prepare d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream) (graph bool)) -> CbResult !e
+    (cond ((blocked s))
+          ((null (stream-record s stream)) (fail s 'ERR_INVALID_ARG 0 'stream))
+          ((capturing? s) (fail s 'ERR_CAPTURE 0 'classic-prepare))
+          (t (let ((r (bind-context d s)))
+               (if (ok? r) (classic-ready d (CbResult-session r) stream graph) r)))))
+
+  ;; Initializes pedantic math and binds the stream before attaching a workspace.
+  (def- (classic-ready d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream) (graph bool)) -> CbResult !e
+    (let* ((row (stream-record s stream)) (h (map-get-or row 'classic 0))
+           (create (if (> h 0) (ok s h) (acquire d s 'classic-create (vec)))))
+      (if (not (ok? create)) create
+        (let* ((h (CbResult-value create)) (s1 (stream-put (CbResult-session create) stream 'classic h))
+               (bound (if (get row 'classic-bound) (ok s1 nil)
+                        (invoke d s1 'classic-stream (vec h (CudaStream-raw stream)))))
+               (math (if (and (ok? bound) (not (get row 'classic-bound)))
+                       (invoke d (CbResult-session bound) 'classic-math (vec h 2)) bound)))
+          (if (not (ok? math)) math
+            (classic-pools d (stream-put (CbResult-session math) stream 'classic-bound t) stream h graph))))))
+
+  ;; cuBLAS resets its workspace when binding a stream. This handle never changes streams.
+  (def- (classic-pools d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream) (h int) (graph bool)) -> CbResult !e
+    (let ((row (stream-record s stream)))
+      (cond ((not (option s 'classic-workspace t))
+             (if graph (fail s 'ERR_UNSUPPORTED 0 'classic-workspace) (ok s h)))
+            (t (let* ((a (workspace-ensure d s stream 'classic-ws 33554432))
+                      (w (if (and (ok? a) (not (get row 'classic-attached)))
+                           (invoke d (CbResult-session a) 'classic-workspace (vec h (CbResult-value a) 33554432)) a)))
+                 (if (not (ok? w)) w
+                   (let* ((s1 (stream-put (CbResult-session w) stream 'classic-attached t))
+                          (g (if graph (workspace-ensure d s1 stream 'classic-graph 33554432) (ok s1 nil))))
+                     (if (ok? g) (ok (CbResult-session g) h) g))))))))
+
+  ;; Leaves normal mode at pedantic; a failed restore makes subsequent launches unsafe.
+  (def- restore-status ((r CbResult) (restore CbResult)) -> CbResult
+    (let ((both (carry r restore)))
+      (if (or (ok? restore) (blocked (CbResult-session restore))) both
+        (fail (session-put (CbResult-session both) 'poison (cons (CbResult-status both) (CbResult-site both)))
+              (CbResult-code both) (CbResult-status both) (CbResult-site both)))))
+
+  ;; Nonfatal math-mode entry refusal falls back to the previous pedantic mode.
+  (def- (classic-launch d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream) (h int) (p (map sym any))) -> CbResult !e
+    (let* ((mode (get p 'mode)) (change (not (= mode 2)))
+           (entered (if change (invoke d s 'classic-math (vec h mode)) (ok s nil)))
+           (s1 (CbResult-session entered))
+           (tag (if (and (not (ok? entered)) (get p 'tf32))
+                  (cond ((eq (get p 'kind) 'gemm) 'sgemm) ((eq (get p 'kind) 'bmm) 'sbmm) (t 'bmm-ex))
+                  (get p 'tag)))
+           (plan (if (and (not (ok? entered)) (get p 'tf32)) (put (put p 'compute 69) 'algo -1) p))
+           (r (if (blocked s1) entered (invoke d s1 tag (vec h (CudaStream-raw stream) plan)))))
+      (if (and change (ok? entered) (not (blocked (CbResult-session r))))
+        (restore-status r (invoke d (CbResult-session r) 'classic-math (vec h 2))) r)))
+
+  ;; Capture readiness is decided before binding the context or touching cuBLAS.
+  (def (classic-gemm d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream) (q (map sym any)) (a CudaView) (b CudaView) (out CudaView)) -> CbResult !e
+    (cond ((blocked s))
+          ((null (stream-record s stream)) (fail s 'ERR_INVALID_ARG 0 'stream))
+          (t (let* ((r (classic-plan s q a b out)) (p (CbResult-value r)))
+               (cond ((not (ok? r)) r)
+                     ((eq (get p 'tag) 'noop) (ok s nil))
+                     ((get p 'missing-ex) (fail s 'ERR_UNSUPPORTED 0 'classic-ex))
+                     ((and (capturing? s) (not (get (stream-record s stream) 'capture)))
+                      (fail s 'ERR_CAPTURE 0 'stream))
+                     ((eq (get p 'tag) 'zero)
+                      (let ((bnd (bind-context d s)))
+                        (if (ok? bnd) (invoke d (CbResult-session bnd) 'mem-zero
+                                       (vec (CudaStream-raw stream) (get p 'out) (get p 'bytes))) bnd)))
+                     (t (classic-execute d s stream p)))))))
+
+  ;; Switches to a private graph pool for recording, restoring the eager pool afterward.
+  ;; The caller has refused every stream but the capturing one. An attached pool implies a live
+  ;; handle and an eager pool. The graph pool is checked by capacity because a rejected allocation
+  ;; stays owned with capacity 0.
+  (def- (classic-execute d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream) (p (map sym any))) -> CbResult !e
+    (let* ((row (stream-record s stream)) (capt (get row 'capture)) (h (map-get-or row 'classic 0))
+           (graph (workspace row 'classic-graph)) (eager (workspace row 'classic-ws)))
+      (if (and capt (not (and (get row 'classic-attached) (>= (workspace-bytes row 'classic-graph) 33554432))))
+        (fail s 'ERR_CAPTURE 0 'classic-workspace)
+        (let* ((ctx (bind-context d s))
+               (prep (cond ((not (ok? ctx)) ctx)
+                           (capt (invoke d (CbResult-session ctx) 'classic-workspace (vec h graph 33554432)))
+                           (t (classic-ready d (CbResult-session ctx) stream nil))))
+               (r (if (ok? prep) (classic-launch d (CbResult-session prep) stream
+                                  (if capt h (CbResult-value prep)) p) prep)))
+          (if (and capt (ok? prep) (not (blocked (CbResult-session r))))
+            (restore-status r (invoke d (CbResult-session r) 'classic-workspace (vec h eager 33554432))) r)))))
+
+  ;; Callers must already have drained all live streams before dropping a handle.
+  (def (release-handle d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (op sym) (h int)) -> CbResult !e
+    (if (address? h) (invoke d s op (vec h)) (ok s nil)))
+
+  ;; Returns whether an owning graph forbids retiring the stream resources.
+  (def- pinned? ((rows (list any))) -> bool
+    (and (not (null rows)) (or (get (car rows) 'pinned) (pinned? (cdr rows)))))
+
+  ;; Destroy is retryable on recoverable errors; successful individual drops are recorded.
+  (def (stream-destroy d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream)) -> CbResult !e
+    (cond ((blocked s))
+          ((null (stream-record s stream)) (fail s 'ERR_INVALID_ARG 0 'stream))
+          ((or (capturing? s) (get (stream-record s stream) 'pinned)) (fail s 'ERR_CAPTURE 0 'stream-destroy))
+          (t (let* ((b (bind-context d s)) (r (if (ok? b) (drain d (CbResult-session b)) b)))
+               (if (ok? r) (drop-stream d (CbResult-session r) stream) r)))))
+
+  ;; Invalidates classic before freeing any attached pool. No resource is freed twice on retry.
+  (def- (drop-stream d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream)) -> CbResult !e
+    (let* ((r (release-handle d s 'classic-destroy (map-get-or (stream-record s stream) 'classic 0)))
+           (s1 (if (ok? r) (stream-put (stream-put (stream-put (CbResult-session r) stream 'classic 0)
+                             stream 'classic-bound nil) stream 'classic-attached nil) (CbResult-session r)))
+           (w (if (ok? r) (drop-pools d s1 stream '(classic-ws classic-graph fp4-ws fp4-graph)) r))
+           (drop (if (ok? w) (invoke d (CbResult-session w) 'stream-destroy (vec (CudaStream-raw stream))) w)))
+      (if (ok? drop)
+        (let ((s2 (CbResult-session drop)))
+          (ok (session-put s2 'streams (del (get (CbSession-data s2) 'streams) (CudaStream-key stream))) nil))
+        drop)))
+
+  ;; Frees only live owned pointers and records each successful deletion immediately.
+  (def- (drop-pools d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (stream CudaStream) (keys (list sym))) -> CbResult !e
+    (if (null keys) (ok s nil)
+      (let* ((key (car keys)) (ptr (workspace (stream-record s stream) key))
+             (r (release-handle d s 'mem-free ptr)))
+        (if (ok? r) (drop-pools d (stream-put (CbResult-session r) stream key nil) stream (cdr keys)) r))))
+
+  ;; Entire-session teardown uses this preflight before dropping any descriptors or handles.
+  (def (release-streams d !e :where (CublasFp4Driver d !e)) ((d d) (s CbSession)) -> CbResult !e
+    (cond ((blocked s))
+          ((pinned? (stream-rows s)) (fail s 'ERR_CAPTURE 0 'teardown))
+          (t (let ((r (bind-context d s))) (if (ok? r) (drain d (CbResult-session r)) r)))))
+
+  ;; Final step after the caller drops its drained Lt resources.
+  (def (finish-session d !e :where (CublasFp4Driver d !e)) ((d d) (s CbSession)) -> CbResult !e
+    (let ((r (drop-streams d s (map-keys (get (CbSession-data s) 'streams)))))
+      (if (ok? r) (ok (session-put (CbResult-session r) 'closed t) nil) r)))
+
+  ;; Drops every drained stream, retaining remaining ownership if cleanup fails.
+  (def- (drop-streams d !e :where (CublasFp4Driver d !e))
+    ((d d) (s CbSession) (keys (list int))) -> CbResult !e
+    (if (null keys) (ok s nil)
+      (let* ((k (car keys)) (raw (get (get (get (CbSession-data s) 'streams) k) 'raw))
+             (r (drop-stream d s (make-CudaStream (CbSession-id s) k raw))))
+        (if (ok? r) (drop-streams d (CbResult-session r) (cdr keys)) r)))))
